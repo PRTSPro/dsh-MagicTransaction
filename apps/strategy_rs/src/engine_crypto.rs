@@ -531,6 +531,17 @@ pub struct RulesCtx {
     /// 数量按 step 取整过的笔数 / 价格按 tick 取整过的笔数
     pub size_step_rounded_n: usize,
     pub price_tick_rounded_n: usize,
+    /// **单笔量子误差**（bp，DEF-20261022-16）：只统计**真被 step 取整**的成交笔
+    /// ⇒ `0.5 × step_size × 成交价 / 单笔名义 × 1e4`。
+    ///
+    /// 为什么要有它：不建模 step/tick/minNotional 时，1 万 USDT 档下 BTC 一笔 ≈200 USDT 的
+    /// 仓位只能取 2~3 步（163 / 245 USDT），**单笔名义的离散度是量级级**的 —— 而连续量引擎
+    /// 的读数是完全连续的。再给一句 `unmodeled` 常量名回答不了"这一轮到底差多少"。
+    pub quant_err_bp: Vec<f64>,
+    /// 误差最大的那笔：`(符号, bp)`（产物里点名，便于回查是哪只币）
+    pub quant_err_worst: Option<(String, f64)>,
+    /// 因 `min_notional` 被**拒单**的符号（去重；DEF-20261022-16 的 `untradable_symbols`）
+    pub min_notional_blocked: Vec<String>,
     /// 目标名义/权益、保证金/权益的样本（P0-3 回显；只留聚合 + top5，不逐笔膨胀）
     pub sizing: SizingStats,
 }
@@ -716,6 +727,27 @@ pub struct CryptoSummary {
     pub liq_trigger: LiqTriggerStats,
     /// **未建模滑点的暴露度**（老板 2026-10-24 口径：把"偏乐观"变成可观测指标）
     pub fill_slip: FillSlipExposure,
+    /// **量化误差的分布**（DEF-20261022-16）：`n` 笔被 step 取整的成交里，
+    /// 单笔量子误差（`0.5×step×价/名义`）的中位与最大 bp —— 回答"这一轮的读数离连续量有多远"。
+    pub quant: QuantStats,
+}
+
+/// **量化误差统计**（`crypto.order_filters.quantization` 的引擎侧来源，DEF-20261022-16）。
+///
+/// 口径（写死，别在别处再算一遍）：
+/// * 单笔量子误差（bp）= `0.5 × step_size × 成交价 / 单笔名义 × 1e4` ——
+///   即"取整最多让这一笔偏离半步"的相对量；`step_notional = step × 价`。
+/// * **只统计真被取整的成交笔**（`size` 落在 step 网格之外的那些）；落在网格上的笔误差为 0，
+///   计入分母会把中位数稀释成 0，反而看不出问题。
+/// * `max_bp` / `worst_symbol` 用于**点名最差的币**（高价币在小资金档最容易中招：BTC 一步 ≈81.7 USDT）。
+#[derive(Debug, Clone, Default)]
+pub struct QuantStats {
+    pub n: usize,
+    pub median_bp: f64,
+    pub max_bp: f64,
+    pub worst_symbol: String,
+    /// 因 `min_notional` 被拒的符号（去重、按名排序）
+    pub untradable_symbols: Vec<String>,
 }
 
 /// **未建模滑点的暴露度**（`crypto.fill_slippage_exposure` 的引擎侧来源）。
@@ -1068,6 +1100,16 @@ fn date_of(b: &Bar) -> &str {
 
 /// 加密回测主流程。
 pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
+    // 🔴 **decisions 列白名单**（DEF-20261026-20）：契约外的列 ⇒ `bad_args` 点名。
+    //    加密域的同一场事故：策略写 `0.15 AS stop_loss` 以为设了硬止损，实际引擎零引用。
+    crate::input::check_decision_contract_columns(store.decision_all_columns())?;
+    // 🔴 **决策能力列消费矩阵**（DEF-20261026-08）：加密消费 `weight`/`leverage`/`close_frac`
+    //    全部能力列 ⇒ 本域恒通过。这一句的意义是**让矩阵成为契约**（哪天加密少读一列，
+    //    这里会自动开始拒单），而不是"加密不用查"。
+    crate::input::check_decision_columns(
+        crate::input::DecisionDomain::Crypto,
+        &store.decision_columns(),
+    )?;
     let decisions = store.decisions()?;
     if decisions.is_empty() {
         return Err("rejected: 决策序列里没有 buy/sell 事件".into());
@@ -1878,6 +1920,27 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         sizing: rules.sizing.clone(),
         liq_trigger: ctr.liq_trig,
         fill_slip: ctr.fill_slip,
+        quant: {
+            let mut v = rules.quant_err_bp.clone();
+            v.sort_by(|a, b| a.total_cmp(b));
+            let n = v.len();
+            QuantStats {
+                n,
+                median_bp: if n == 0 { 0.0 } else { v[n / 2] },
+                max_bp: v.last().copied().unwrap_or(0.0),
+                worst_symbol: rules
+                    .quant_err_worst
+                    .as_ref()
+                    .map(|(s, _)| s.clone())
+                    .unwrap_or_default(),
+                untradable_symbols: {
+                    let mut s = rules.min_notional_blocked.clone();
+                    s.sort();
+                    s.dedup();
+                    s
+                },
+            }
+        },
     })
 }
 
@@ -2237,6 +2300,16 @@ fn apply_order_rules(
             let stepped = sim_core::fmt::round_n((size / r.step_size).floor() * r.step_size, 6);
             if (stepped - size).abs() > 1e-12 {
                 rules.size_step_rounded_n += 1;
+                // **单笔量子误差**（DEF-20261022-16）：半步 / 单笔名义，单位 bp。
+                // 名义用**取整后**的规模（那才是实盘能下出去的量）。
+                let notional = stepped * px;
+                if notional > 0.0 {
+                    let bp = 0.5 * r.step_size * px / notional * 1e4;
+                    rules.quant_err_bp.push(bp);
+                    if rules.quant_err_worst.as_ref().is_none_or(|(_, w)| bp > *w) {
+                        rules.quant_err_worst = Some((code.to_string(), bp));
+                    }
+                }
             }
             size = stepped;
         }
@@ -2264,6 +2337,8 @@ fn apply_order_rules(
                 r.min_notional
             );
             rules.filter_rejects.push(msg.clone());
+            // DEF-20261022-16：点名"这只币在本轮资金档下下不出单"
+            rules.min_notional_blocked.push(code.to_string());
             return Err(format!("下单过滤器拒单：{msg}"));
         }
     }
@@ -2840,6 +2915,46 @@ mod tests {
             bars.to_string_lossy().to_string(),
             dec.to_string_lossy().to_string(),
         )
+    }
+
+    /// **DEF-20261026-20 判据（加密侧，端到端能变红）**：decisions 带契约外列（`stop_loss`）
+    /// ⇒ `run()` 必须 `bad_args` 点名；去掉该列 ⇒ 照常成交（反向用例）。
+    ///
+    /// 加密侧是这场事故的**首发现场**：`crypto_boll_ub_4h.py` 写 `{sl} AS stop_loss`，
+    /// 实测把 sl 0.15→0.01→0 三段读数逐位相同（那道止损从未存在）。
+    ///
+    /// **能变红**：删掉 `engine_crypto::run` 开头那句 `check_decision_contract_columns` ⇒ 红。
+    /// 注意与能力列矩阵**互不影响**：`stop_loss` 不在能力列矩阵里，改那张矩阵不会让本用例变色。
+    #[test]
+    fn unknown_decision_column_is_rejected_and_named() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        // ① 契约外列 ⇒ bad_args 点名
+        let (b, d) = fixture_dec_cols(
+            &bars,
+            "ts_code, time, action, stop_loss",
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',0.15"],
+        );
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let e = run(&store, &cfg()).expect_err("契约外列必须拒跑");
+        assert!(e.starts_with("bad_args:"), "{e}");
+        assert!(e.contains("stop_loss"), "文案必须点名该列：{e}");
+        assert!(
+            e.contains("manage") || e.contains("信号 SQL"),
+            "文案必须告诉调用侧止损该写在哪：{e}"
+        );
+
+        // ② 契约列（`weight`）⇒ 照常成交
+        let (b2, d2) = fixture_dec_cols(
+            &bars,
+            "ts_code, time, action, weight",
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',0.1"],
+        );
+        let store2 = Store::open_ex(&b2, &d2, None).expect("open");
+        let s = run(&store2, &cfg()).expect("契约列必须照常跑");
+        assert_eq!(s.trades.len(), 1, "应恰好 1 笔成交：{:?}", s.trades);
     }
 
     /// 决策带**任意可选列**的 fixture（契约 v7 用）：`cols` 给定决策表的列名/列序，
@@ -5308,6 +5423,94 @@ mod tests {
         let t = &s.trades[0];
         assert_eq!(t.size, 300.0, "数量必须向下取到 0.25 的整数倍");
         assert_eq!(s.size_step_rounded_n, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// **DEF-20261022-16 判据（量化误差的量化指标）**：取整发生后，`QuantStats` 必须给出
+    /// **可判读的 bp 数**（中位/最大 + 最差符号），而不是只有一个 `size_step_rounded_n` 计数。
+    ///
+    /// 手算（价格 100、step 0.25、本金 100,000、weight 0.3001）：
+    /// `size = 30,010/100 = 300.1` → 向下取整到 **300.0** ⇒ 单笔名义 30,000；
+    /// 量子误差 = `0.5 × 0.25 × 100 / 30,000 × 1e4 = 4.1667 bp`。
+    ///
+    /// **能变红**：把 `quant_err_bp` 的 push 删掉（只留计数）⇒ `n_orders`/`worst_quant_bp` 归零 ⇒ 红；
+    /// 把公式写成 `step×价/名义`（漏了 0.5）⇒ bp 翻倍 ⇒ 红。
+    #[test]
+    fn quantization_error_is_quantified_for_small_capital() {
+        let path = tmp_json(
+            "flt_quant",
+            r#"{"symbols":{"BTCUSDT":{"step_size":0.25,"min_qty":0.25,
+                 "tick_size":1.0,"min_notional":0.0}}}"#,
+        );
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.3001"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.symbol_filters = Some(path.clone());
+        let s = run(&store, &c).expect("run");
+
+        assert_eq!(s.quant.n, 1, "应恰好 1 笔被 step 取整：{:?}", s.quant);
+        assert!(
+            (s.quant.max_bp - 4.166_7).abs() < 0.01,
+            "最差量子误差应为 4.1667 bp（手算 0.5×0.25×100/30000×1e4），实得 {}",
+            s.quant.max_bp
+        );
+        assert!(
+            (s.quant.median_bp - s.quant.max_bp).abs() < 1e-12,
+            "只有一笔时中位=最大"
+        );
+        assert_eq!(s.quant.worst_symbol, "BTCUSDT", "必须点名最差的币");
+        assert!(
+            s.quant.untradable_symbols.is_empty(),
+            "本用例 min_notional=0 ⇒ 没有下不出单的币：{:?}",
+            s.quant.untradable_symbols
+        );
+
+        // 对照：**没给过滤器** ⇒ 恒等映射 ⇒ 不得编出任何一个 bp 数（`modeled=false`）
+        let store2 = Store::open_ex(&b, &d, None).expect("open");
+        let mut c2 = cfg();
+        c2.capital = 100_000.0;
+        let s2 = run(&store2, &c2).expect("run");
+        assert_eq!(s2.quant.n, 0, "未给 --symbol-filters 时不得报量子误差");
+        assert_eq!(s2.quant.max_bp, 0.0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// **DEF-20261022-16 判据（下不出单的币要点名）**：本金太小 ⇒ 某只币连 `min_notional`
+    /// 都够不上 ⇒ 必须进 `untradable_symbols`（而不是"安静地少交易一笔"）。
+    ///
+    /// **能变红**：把 `min_notional_blocked.push` 删掉 ⇒ `untradable_symbols` 空 ⇒ 红。
+    #[test]
+    fn min_notional_blocks_are_named_as_untradable() {
+        let path = tmp_json(
+            "flt_untradable",
+            r#"{"symbols":{"BTCUSDT":{"step_size":0.0001,"min_qty":0.0,
+                 "tick_size":0.1,"min_notional":50000.0}}}"#,
+        );
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.15"]; // 名义 ≈15,000 < 50,000
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.symbol_filters = Some(path.clone());
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 0, "不该成交：{:?}", s.trades);
+        assert_eq!(
+            s.quant.untradable_symbols,
+            vec!["BTCUSDT".to_string()],
+            "被 minNotional 挡住的币必须点名"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

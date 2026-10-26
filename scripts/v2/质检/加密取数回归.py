@@ -192,10 +192,17 @@ def case_r1() -> None:
                 f"应 {365 - n_cover_days} 天，实 {len(r.get('raw_missing_days') or ())}")
         n_fail = con.execute("SELECT count(*) FROM import_log WHERE dataset='kline' "
                              "AND symbol=? AND status='fail'", [sym]).fetchone()[0]
-        if n_fail == 365 - n_cover_days:
-            ok("R1 账本：缺口记 fail（可被 C6 看见）", f"fail={n_fail}")
+        #: 窗外缺口（c1 本来就不负责的日子）现在记 `unfetched` 而不是 `fail`
+        #: （DEF-20261026-04：原始层"从没取过" ≠ "取了但失败"，混记会把 C6 灌成噪声）。
+        #: 本判据守的是**缺口必须落账、可被查询**，不是"必须记成 fail" ⇒ 两者相加比期望。
+        n_unfetched = con.execute("SELECT count(*) FROM import_log WHERE dataset='kline' "
+                                  "AND symbol=? AND status='unfetched'", [sym]).fetchone()[0]
+        if n_fail + n_unfetched == 365 - n_cover_days:
+            ok("R1 账本：缺口落账（fail/unfetched，可被查询）",
+               f"fail={n_fail} unfetched={n_unfetched}")
         else:
-            bad("R1 账本：缺口记 fail（可被 C6 看见）", f"应 {365 - n_cover_days}，实 {n_fail}")
+            bad("R1 账本：缺口落账（fail/unfetched，可被查询）",
+                f"应 {365 - n_cover_days}，实 fail={n_fail} + unfetched={n_unfetched}")
         # 断言加强（独立复核点名过原版太弱）：**行只许落在 cover 覆盖到的那 100 天里**，
         # 缺的日子**一行都不许有**（"写错日子/写 0 值"都在这一条里被抓）。
         covered_days = {d for u, _s, _e in units if u and u[0] not in missing for d in u}

@@ -67,9 +67,15 @@ class Report:
         self.checks = []
         self.notes = []
 
-    def add(self, name, ok, detail="", warn=False):
-        self.checks.append({"check": name, "status": "WARN" if (warn and ok) else ("PASS" if ok else "FAIL"),
-                            "detail": detail})
+    def add(self, name, ok, detail="", warn=False, soft=False):
+        """`warn=True`：**通过**但值得报出来（WARN 级观察，不拉低 verdict 的 failure）；
+        `soft=True`（2026-10-26 新增，DEF-20261023-07）：**没通过**但降级为 WARN —— 只给
+        "时点未到/水位未覆盖"这类**非缺陷**情形用；真缺陷一律不加 soft（否则等于放宽判据）。"""
+        if ok:
+            status = "WARN" if warn else "PASS"
+        else:
+            status = "WARN" if soft else "FAIL"
+        self.checks.append({"check": name, "status": status, "detail": detail})
         return ok
 
     def note(self, s):
@@ -265,14 +271,42 @@ def _fp(df, cols) -> str:
     return hashlib.md5("\n".join(rows).encode("utf-8")).hexdigest()
 
 
+def r5_verdict(same: bool, is_newest: bool, wm_present: bool, input_changed: bool) -> str:
+    """R5 单日三态判定 —— **纯函数**（`--self-test` 直接覆盖，含"三态可分"）。
+
+    存在理由（2026-10-26，DEF-20261023-07）：R5 = "重算 vs 库内比指纹"，但**两种完全不同的
+    情形读数一样（都红）**：① 派生逻辑跑错；② 派生时点（22:40 批次）之后又有新研报入库
+    （`研报机械` 22:40 派生完，23 点后的入库在次日凌晨才会被派生）⇒ 每天固定一条假红。
+
+    分档：
+      · `same` ⇒ **OK**（无论别的条件）；
+      · 不一致 + 是**最新一日** + （无侧车水位 / 输入在这之后变过）⇒ **PENDING**
+        （"还没到派生时点"，显式打印，不判红 —— 但由独立的 R5b 把它变成可见的 WARN）；
+      · 其余 ⇒ **FAIL**（旧日不一致 = 派生确实没跟上；最新日但**输入没变**却对不上 = 派生跑错）。
+
+    ⚠️ 不许把这个函数改成"不一致就 PENDING"：那等于把 R5 关掉（缺陷单明令禁止）。
+    """
+    if same:
+        return "OK"
+    if is_newest and (not wm_present or input_changed):
+        return "PENDING"
+    return "FAIL"
+
+
 def r5_derived(con, rep, days=5):
     dates = [r[0] for r in con.execute("""SELECT DISTINCT CAST(pub_date AS VARCHAR) FROM rep_master
                                           ORDER BY 1 DESC LIMIT ?""", [days]).fetchall()]
     if not dates:
         rep.add("R5 派生一致性", False, "无数据")
         return
-    bad = []
+    newest = dates[0]
+    try:
+        wm = SUM.load_derive_watermark()
+    except Exception:                                       # noqa: BLE001
+        wm = {}
+    bad, pending = [], []
     for day in dates:
+        same = True
         df = SUM.load(con, day)
         fresh = SUM.derive(df, day)
         fresh["rep_eps_revision"] = SUM.eps_revision(con, day)
@@ -284,9 +318,37 @@ def r5_derived(con, rep, days=5):
             got = con.execute("SELECT " + ", ".join(cols) + " FROM " + table +
                               " WHERE pub_date = ?", [day]).fetchdf()
             if _fp(fdf, cols) != _fp(got, cols):
-                bad.append("%s %s" % (day, table))
-    rep.add("R5 派生 vs 重算（最近 %d 日）" % len(dates), not bad,
-            "不一致：%s" % "；".join(bad[:6]) if bad else "%d 日 × 5 表一致" % len(dates))
+                same = False
+                break
+        if same:
+            continue
+        rec = wm.get(R.iso_day(day)) or {}
+        cur = SUM.input_watermark(con, day)
+        changed = (not rec) or (rec.get("input_n") != cur["input_n"]) \
+            or (rec.get("input_wm") != cur["input_wm"])
+        v = r5_verdict(False, R.iso_day(day) == R.iso_day(newest), bool(rec), changed)
+        (bad if v == "FAIL" else pending).append("%s %s" % (day, v))
+    det = "%d 日 × 5 表一致" % len(dates)
+    if pending:
+        det = "；".join(pending[:4]) + "（PENDING = 当日派生时点未到：入库发生在派生之后，重算必不同）"
+        if not bad:
+            rep.note("R5 跳过当日比对（PENDING）：%s —— 由 R5b 单独报派生水位" % "；".join(pending[:4]))
+    if bad:
+        det = "不一致：%s" % "；".join(bad[:6])
+    rep.add("R5 派生 vs 重算（最近 %d 日）" % len(dates), not bad, det)
+    # R5b（独立一条，缺陷单要求"不许把当天的可见性藏进 PENDING 里"）：
+    #   当日派生水位 = 侧车里记的输入身份 是否等于**当前**输入身份；缺/落后 ⇒ 可见的 WARN
+    rec = wm.get(R.iso_day(newest)) or {}
+    cur = SUM.input_watermark(con, newest)
+    up_to_date = bool(rec) and rec.get("input_n") == cur["input_n"] \
+        and rec.get("input_wm") == cur["input_wm"]
+    rep.add("R5b 当日派生水位", up_to_date,
+            ("派生已覆盖当日全部入库（built_at=%s，%d 篇）" % (rec.get("built_at"), rec.get("input_n"))
+             if up_to_date else
+             "派生**未**覆盖当日全部入库（侧车 %s / 当前 %d 篇 %s）⇒ 跑 `%%PY%% scripts\\v2\\落地\\研报汇总.py`"
+             % ("缺" if not rec else "%s 篇 @%s" % (rec.get("input_n"), rec.get("built_at")),
+                cur["input_n"], cur["input_wm"])),
+            soft=True)
 
 
 def r6_rules(rep):
@@ -373,9 +435,34 @@ def cmd_self_test() -> int:
     except Exception as e:                                              # noqa: BLE001
         print("研报质检 self-test: FAIL（R4 牙口自检无法执行：%s）" % str(e)[:80])
         return 1
-    print("研报质检 self-test: PASS（口径自检 + 表清单一致 + R4 牙口命中 1/3）")
+    r5f = _self_test_r5()
+    if r5f:
+        print("研报质检 self-test: FAIL（R5 三态）")
+        for f in r5f:
+            print("  -", f)
+        return 1
+    print("研报质检 self-test: PASS（口径自检 + 表清单一致 + R4 牙口命中 1/3 + R5 三态 7 例）")
     return 0
 
+
+def _self_test_r5() -> list:
+    """R5 三态的**纯函数牙口**（DEF-20261023-07）：必须三态可分，且不许把 FAIL 混进 PENDING。"""
+    fails = []
+    cases = [
+        # (same, is_newest, wm_present, input_changed) → 期望
+        ((True, True, False, True), "OK", "一致就是 OK（其它条件无关）"),
+        ((True, False, True, False), "OK", "旧日一致 ⇒ OK"),
+        ((False, False, True, False), "FAIL", "**旧日**不一致 ⇒ FAIL（不管侧车怎么说）"),
+        ((False, False, False, True), "FAIL", "旧日无侧车也不许 PENDING"),
+        ((False, True, True, True), "PENDING", "最新日 + 输入在派生之后变过 ⇒ PENDING（假红来源）"),
+        ((False, True, False, True), "PENDING", "最新日 + 无侧车水位 ⇒ PENDING（本判据上线前的日）"),
+        ((False, True, True, False), "FAIL", "**最新日但输入没变**却对不上 ⇒ FAIL（真跑错，不许放宽）"),
+    ]
+    for args, want, why in cases:
+        got = r5_verdict(*args)
+        if got != want:
+            fails.append("R5 三态 %s → %s（期望 %s，%s）" % (args, got, want, why))
+    return fails
 
 def emit(as_json, rep, t0):
     dt = time.time() - t0

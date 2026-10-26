@@ -229,6 +229,21 @@ def _ledger_status(recs: list, api_count: int) -> str:
     return "ok" if recs else "empty"
 
 
+def _ledger_status_with_raw(recs: list, api_count: int,
+                            raw_info: dict | None) -> tuple[str, str]:
+    """账本状态 + **原始层写失败降级**（DEF-20261024-01）→ `(status, 降级说明或 "")`。
+
+    · 原始层落盘失败数 > 0 且湖里**有行** ⇒ `partial`（该日进湖成功、但不可从原始层重建）；
+    · 其余一律沿用 `_ledger_status`（`ok` / `empty`），**不因为原始层而把有数据说成没数据**。
+    """
+    status = _ledger_status(recs, api_count)
+    n_failed = int(((raw_info or {}).get("failed") or 0))
+    if recs and n_failed > 0:
+        return "partial", (f"🔴 原始层写失败 {n_failed} 个分片 ⇒ 该日不可从原始层重建"
+                           "（lake 有数据、原始层缺字节）")
+    return status, ""
+
+
 def _empty_reason(r: Any) -> str | None:
     """响应体是否「空壳」：返回理由字符串；不是空壳 ⇒ None。
 
@@ -683,6 +698,15 @@ def land(con, name: str, start: str, end: str, *, rows: list | None = None,
     key = f"{_iso(start)}~{_iso(end)}"
     status = _ledger_status(recs, api_count)
     bits = []
+    # 🔴 2026-10-26（DEF-20261024-01）：**原始层写失败必须进账本，不许静默**。
+    #    起因：三层架构硬性约定 3b「进 lake 必须先落原始层」，而写盘失败只被
+    #    `原始层._raw_land` 捕获并打印一行 ⚠️ ⇒ 湖里有整天的数据、原始层却是空壳/缺失，
+    #    该日**不可从原始层重建**（实测 2026-10-23 的 em_margin 被这条吞掉）。
+    #    ⇒ 账本降级 `partial`（A2 三向对账不受影响：它只读 rows/api_count），
+    #    并在 note 里点名 —— 判据侧 A8「原始层应答体 ⇄ 湖」会继续报红，两条线互为兜底。
+    status, _raw_note = _ledger_status_with_raw(recs, api_count, raw_info)
+    if _raw_note:
+        bits.append(_raw_note)
     if dup_groups:
         bits.append(f"重复键组 {dup_groups}")
     if status == "empty":
@@ -1174,6 +1198,15 @@ def _self_test() -> int:
             tuple(k2) == ("2026-10-09~2026-11-07", "empty"), k2)
     except Exception as e:                                       # noqa: BLE001
         chk("🔴 空应答不 DELETE 既有行（内存库）", False, f"{type(e).__name__}: {e}")
+
+    # 🔴 DEF-20261024-01：原始层写失败 ⇒ 账本降级 `partial` 并点名（不许"湖里有、账本说 ok"）
+    _r1 = _ledger_status_with_raw([{"x": 1}], 1, {"failed": 0})
+    _r2 = _ledger_status_with_raw([{"x": 1}], 1, {"failed": 2})
+    _r3 = _ledger_status_with_raw([], 0, {"failed": 2})
+    chk("🔴 原始层写失败 ⇒ 账本 partial 且点名（NULL 修补：湖有数据但不可从原始层重建）；"
+        "空应答仍记 empty（不因原始层把没数据说成有）",
+        _r1 == ("ok", "") and _r2[0] == "partial" and "原始层写失败 2" in _r2[1]
+        and _r3[0] == "empty", f"{_r1} / {_r2} / {_r3}")
 
     print("东财落地 自检：" + ("全部通过" if ok else "有 FAIL"))
     return 0 if ok else 1

@@ -335,6 +335,35 @@ guard_argv(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS, command="脚本名")
 同一轮的对拍**抓到 1 个既有缺陷**（不是本轮引入）：`公告事件派生.py --起 2026-10-20`（带横线）
 把日期喂成 `"2026--1-0-20"` ⇒ `ConversionException` rc=1 ⇒ 已加 `norm_date()` + 5 例回归（自检 6/6）。
 
+### 6.5 帮助 / 值域 / 子命令作用域（2026-10-26，DEF-20261023-05）
+
+**三条已落地的口径**（Python 侧；判据是能变红的实测，见下）：
+
+| # | 口径 | 为什么 | 现状 |
+|:--|:--|:--|:--|
+| H1 | **`--help` 走 stdout 且 rc=0** | `--help` 是**被请求的输出**，不是旁路人读视图；`cmd --help > f.txt` / `\| less` 必须拿得到 | Python CLI：✅（`日志.py` / `strategy` 均实测 stdout 非空、stderr 0 字节、rc=0） |
+| H2 | **子命令级 `--help` 有自己的作用域** | 修前 `日志.py --help` / `list --help` / `tail --help` **三者逐字节相同**（都是整份模块 docstring）；`strategy backtest --help` 更直接 **rc=2「未知参数 --help」** | ✅ 两者都改成"该子命令的用法块 + 它实际认的旗标表"，且**从单一来源机械抽取**（`日志.py` 从 `KNOWN[sub]`、`strategy` 从 `USAGE`）⇒ 帮助不可能说过解析器不认的旗标 |
+| H3 | **值域/格式错 ⇒ rc=2 `bad_args`**（rc=3 只留内部错） | 修前 `日志.py list --days abc` ⇒ **rc=3** + Python traceback ⇒ 自动化分不清"我参数敲错"与"工具坏了" | ✅ `日志.py` 全部数值旗标走 `_num_opt()`：改前 7 个旗标各写一遍 `int(...)`，现在**值域说明与报错共用一份**（`_VALUE_DOMAIN`），报错带合法范围 |
+
+**实测（2026-10-26，可复跑）**：
+
+```
+%PY% scripts\v2\日志.py --help              | wc -c   ⇒ 2871 B（stdout；stderr 0 B）   rc=0
+%PY% scripts\v2\日志.py list --help         | wc -c   ⇒  765 B  ← 与根帮助**不同**（sha256 不同）
+%PY% scripts\v2\日志.py list --days abc                     ⇒ rc=2「--days 必须是整数（得到 'abc'；整数 ≥1…）」
+cd apps && %PY% -m strategy backtest --help | wc -c  ⇒ 2869 B（stdout；stderr 0 B）  rc=0
+cd apps && %PY% -m strategy bogus --help                     ⇒ rc=0 + 「未知子命令 bogus … 全局用法：python -m strategy --help」
+```
+
+**⚠️ 已知冲突（未自行拍板，登记在此）**：`md_tools`（Rust）一侧的 `--help` 走 **stderr**，
+而 §1.1 把「人读视图 → stderr」**写死并用「契约兼容性」域 A5（`md_tools help` 的 stdout 必须为空）强制**。
+⇒ 缺陷单 `20261023-05` 的 A 项（要求 md_tools 的 `--help` 去 stdout）与 A5 **直接冲突**：
+改实现必红 A5，改 A5 就是**改契约**。本轮的处置：
+
+1. **只把 H1/H2/H3 落到 Python 侧**（`日志.py` / `strategy`），md_tools 行为**一行未动**；
+2. 冲突写进本节 + 缺陷单不得因"部分达成"关单（该单在 Rust 侧仍 open）；
+3. 要动 md_tools 的流路由，必须**同时**改 §1.1 与 A5 并拿到老板表态 —— 属**放宽/改契约**，不是实现细节。
+
 ## 7. 统一入口 `adata`（2026-10-20 CLI 升级轮批 A）
 
 **问题**：Python 侧 129 个独立脚本 + Rust 侧 12 个子命令，此前只能靠"记住路径 / 翻目录"找命令，

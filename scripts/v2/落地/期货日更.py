@@ -4,13 +4,15 @@ r"""
 ============================================================
 2026-10-13 新增（期货域 阶段 1）。**期货独立成域**，不触碰 A 股/加密任何库。
 
-落什么（5 张表，`ts` 一律 **Asia/Shanghai naive**）：
+落什么（**6 张表** = 5 张业务表 + 1 张证据表，`ts` 一律 **Asia/Shanghai naive**）：
 
     fut_kline      symbol × freq × ts   OHLC + 成交量(手) + 持仓量(手) + 结算价(仅日线)
     fut_contract   合约清单快照（每次覆盖写：价格/成交量/成交额/持仓量/涨跌停）
     fut_variety    品种级参数（乘数/tick/保证金/手续费/夜盘）+ **1 万元档**筛选结论
     fut_main       主力映射（当日快照口径：按持仓量最大；含 prev/switched）
     fut_import_log 幂等账本（"已入库"的唯一判据；ok/partial/empty/fail）
+    fut_oi_daily   **逐日**逐合约持仓量（2026-10-26 新增；给质检 F6 提供"同日"证据，
+                   因为 `fut_contract` 只有单份快照，回核历史日必然跨日 ⇒ 假红。见 DEF-20261026-01）
 
 ## 范围（老板 2026-10-13 要求）
 
@@ -106,6 +108,9 @@ COLS = {
              "oi", "volume", "prev_symbol", "switched", "updated_at"),
     "import_log": ("dataset", "symbol", "freq", "trade_date", "rows", "status",
                    "elapsed_ms", "created_at", "note"),
+    # 逐日逐合约持仓量（2026-10-26 新增：给 F6 提供**同日**证据，见 DDL 注释）
+    "oi_daily": ("trading_day", "symbol", "variety", "exch", "price", "volume",
+                 "amount", "open_interest", "updated_at", "source"),
 }
 
 #: 短名 → 库内**表名**（DDL 用 `fut_` 前缀：与 A 股/加密的同名表在跨库查询时不必猜库；
@@ -116,6 +121,7 @@ TABLE = {
     "variety": "fut_variety",
     "main": "fut_main",
     "import_log": "fut_import_log",
+    "oi_daily": "fut_oi_daily",
 }
 
 
@@ -179,6 +185,15 @@ CREATE TABLE IF NOT EXISTS fut_main (
 CREATE TABLE IF NOT EXISTS fut_import_log (
     dataset VARCHAR, symbol VARCHAR, freq VARCHAR, trade_date DATE,
     rows BIGINT, status VARCHAR, elapsed_ms BIGINT, created_at TIMESTAMP, note VARCHAR
+);
+-- 🔴 2026-10-26（DEF-20261026-01）：**逐日**逐合约持仓量快照。
+--    `fut_contract` 只有**单份**快照（每次覆盖写）⇒ 拿它核"某日主力是否当日持仓量最大"必然跨日、
+--    周末/夜盘一旦刷新就假红。本表把"当日那份证据"按 `trading_day` 固化下来，
+--    ⇒ 质检 F6 才有**同日 + 全覆盖**的证据可用（852 合约/日，体量可忽略）。
+CREATE TABLE IF NOT EXISTS fut_oi_daily (
+    trading_day DATE, symbol VARCHAR, variety VARCHAR, exch VARCHAR,
+    price DOUBLE, volume DOUBLE, amount DOUBLE, open_interest DOUBLE,
+    updated_at TIMESTAMP, source VARCHAR
 );
 """
 
@@ -382,6 +397,34 @@ def heal_main_links(con, *, quiet: bool = False) -> int:
         if not quiet:
             log(f"  fut_main 链接修复 [{day}]：改写 {len(fix)} / {len(out_rows)} 行")
     return total
+
+
+def settle_oi_daily(con, rows: list[dict], *, trading_day: str) -> int:
+    r"""把**这一次**拉到的逐合约持仓量按 `trading_day` 固化进 `fut_oi_daily`。
+
+    为什么必须有（2026-10-26，DEF-20261026-01）：`fut_contract` 是**单份覆盖写**的快照，
+    而 `fut_main` 是**逐日**的行。用快照回核历史某日主力 ⇒ 快照已被后来的 run（周末/夜盘）
+    刷新 ⇒ **跨日比较** ⇒ 近换月必然假红（实测 10-23 有 4 条假红：B/BC/LU/NR）。
+    把"当日那份证据"按日固化后，质检 `F6` 才能拿到**同日 + 全合约覆盖**的证据。
+    ⚠️ 语义与 `pick_main` **同一次快照同一天**（同一 `trading_day`、同一批 `rows`）——
+    两边必须一起写，否则又会出现"证据与结论不同刻"的老问题。
+
+    幂等：同一 `trading_day` 重跑 = 先删该日再插（`bulk_replace`），**不做跨日覆盖**。
+    """
+    if not rows:
+        return 0
+    td = datetime.strptime(str(trading_day).replace("-", ""), "%Y%m%d").date()
+    out = [{
+        "trading_day": td, "symbol": r["symbol"], "variety": r["variety"], "exch": r["exch"],
+        "price": r.get("price"), "volume": r.get("volume"), "amount": r.get("amount"),
+        "open_interest": r.get("open_interest"), "updated_at": r.get("updated_at"),
+        "source": r.get("source"),
+    } for r in rows]
+    n = bulk_replace(con, "oi_daily", "trading_day = ?", [td], out)
+    if VERIFY:
+        verify_rows(con, "oi_daily", "trading_day = ?", [td], n)
+    log(f"  fut_oi_daily[{td}]：{n} 个合约的**当日**持仓量已固化（F6 的同日证据）")
+    return n
 
 
 def settle_main(con, rows: list[dict]) -> int:
@@ -728,6 +771,43 @@ def self_test() -> int:
                   _q() == want, f"{_q()}"))
     con.close()
 
+    # ⑤ **DEF-20261026-01 的载体回归**：`fut_oi_daily` 必须**按日**固化（同日重跑 = 覆盖当日、
+    #    **不许**串到别的日期）。它是质检 F6「同日持仓量」的唯一正本 —— 串日 = 假红的根因复发。
+    con = _dd.connect()
+    con.execute("CREATE TABLE fut_oi_daily (trading_day DATE, symbol VARCHAR, variety VARCHAR,"
+                " exch VARCHAR, price DOUBLE, volume DOUBLE, amount DOUBLE,"
+                " open_interest DOUBLE, updated_at TIMESTAMP, source VARCHAR)")
+
+    def _oi(day: str, sym: str, oi: float) -> dict:
+        return {"trading_day": date.fromisoformat(day), "symbol": sym, "variety": "C",
+                "exch": "DCE", "price": 2200.0, "volume": 1.0, "amount": 1.0,
+                "open_interest": oi, "updated_at": datetime(2026, 10, 13, 17, 40),
+                "source": "em_list:113"}
+
+    settle_oi_daily(con, [_oi("2026-10-13", "C2701.DCE", 1000.0),
+                          _oi("2026-10-13", "C2705.DCE", 500.0)], trading_day="20261013")
+    settle_oi_daily(con, [_oi("2026-10-14", "C2701.DCE", 900.0),
+                          _oi("2026-10-14", "C2705.DCE", 1600.0)], trading_day="20261014")
+    got = con.execute("select trading_day, symbol, open_interest from fut_oi_daily"
+                      " order by 1, 2").fetchall()
+
+    def _oi_q(day, sym):
+        return [float(r[2]) for r in got if str(r[0]) == day and r[1] == sym]
+
+    cases.append(("fut_oi_daily 按日固化：两日互不覆盖",
+                  _oi_q("2026-10-13", "C2705.DCE") == [500.0]
+                  and _oi_q("2026-10-14", "C2705.DCE") == [1600.0], f"{got}"))
+    settle_oi_daily(con, [_oi("2026-10-13", "C2701.DCE", 700.0),
+                          _oi("2026-10-13", "C2705.DCE", 800.0)], trading_day="20261013")
+    got2 = con.execute("select trading_day, symbol, open_interest from fut_oi_daily"
+                       " order by 1, 2").fetchall()
+    cases.append(("fut_oi_daily 同日重跑 = 覆盖当日，且**不动**别的日期（幂等、不串日）",
+                  len(got2) == 4
+                  and [float(r[2]) for r in got2 if str(r[0]) == "2026-10-13"] == [700.0, 800.0]
+                  and [float(r[2]) for r in got2 if str(r[0]) == "2026-10-14"] == [900.0, 1600.0],
+                  f"{got2}"))
+    con.close()
+
     bad = [n for n, ok, _ in cases if not ok]
     for n, ok, det in cases:
         print(f"  {'✓' if ok else '✗'} {n}" + (f"   [{det}]" if (det and not ok) else ""), flush=True)
@@ -835,6 +915,8 @@ def main(argv: list[str]) -> int:
         mains = pick_main(disc["rows"], today_open=today_td)
         if con is not None:
             settle_main(con, mains)
+            # 🔴 同一批 `rows`、同一个 `trading_day` ⇒ 质检 F6 才有"同日证据"（DEF-20261026-01）
+            settle_oi_daily(con, disc["rows"], trading_day=today_td)
         vari = screen_varieties(disc["rows"], now=now, margin=marg)
         out["contracts"] = len(disc["rows"])
         out["varieties_total"] = len(vari)

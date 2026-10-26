@@ -140,6 +140,10 @@ pub struct Store {
     dec_has_prio: bool,
     /// 契约 v4：决策带 `reduce_only` 列（仅加密 manage 平仓单会写 true）
     dec_has_reduce_only: bool,
+    /// decisions 的**完整列清单**（`DESCRIBE decisions` 的原样顺序）—— 列白名单校验用
+    /// （[`check_decision_contract_columns`]，DEF-20261026-20）。为什么不复用上面那组
+    /// `dec_has_*`：那些是"能力列在不在"，回答不了"有没有**契约外**的列"（开放集合）。
+    dec_all_cols: Vec<String>,
     /// 分钟成交快照是否挂载（--bars-intraday；挂载时成交 bar 查找走它）
     has_intraday: bool,
 }
@@ -304,6 +308,223 @@ pub fn parse_bar_rows_limit(raw: Option<&str>) -> Result<BarRowsLimit, String> {
     })
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// 决策「能力列」× 三域消费矩阵（唯一真相 —— DEF-20261026-08，2026-10-26）
+// ══════════════════════════════════════════════════════════════════════════════
+//
+// 病灶：`Decision` 是**三域共享**的解析结构（6 个可选能力列），但三个引擎的**消费矩阵**
+// 不完整 —— 期货 `engine_fut.rs` 全文不读 `weight`（`FutDecision` 只有 5 字段）：
+// 解析层把列读进来、消费层不碰 ⇒ **静默丢弃**，仓位按 `qty`/`frac`/`size_fraction` 另算，
+// 而报告里一切正常（`DEF-20261022-02` 在加密域已吃过一次：实测 50 笔成交 / **1,511 拒单**）。
+//
+// 判据（fail-closed）：**本域不消费的列出现在决策文件里 ⇒ `bad_args`**，文案给出域、列名、
+// 替代写法与"要补实现走功能单"。**不是**"实现了但不生效"，而是"没实现就明说"。
+//
+// ⚠️ 为什么按**列存在**判而不是"该列有非空值"：列存在 = 决策文件明确声称要按它下仓位；
+// 值全 NULL 的列也不会改变行为，但让口径含糊（同一个文件在 A 域按 weight、在 B 域按 qty）。
+// 实测（2026-10-26 探针，`_probe_dec_cols2.py`）：存量三域 `decisions_final.parquet`
+// **都不带** `weight`/`leverage`/`close_frac`（除加密，而加密本就消费它们）⇒ 本守卫不会
+// 误伤任何历史 run。
+
+/// 决策能力列 —— **哪个引擎真的消费它**
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecisionFieldSpec {
+    pub column: &'static str,
+    pub ashare: bool,
+    pub crypto: bool,
+    pub fut: bool,
+    /// 本域不消费时的替代写法（写进 bad_args 文案，别让调用侧只能猜）
+    pub hint: &'static str,
+}
+
+/// 三域引擎对决策能力列的**消费矩阵**（唯一真相；新增一列 ⇒ 只改这里 + 三个引擎补实现或补拒单）
+pub const DECISION_FIELD_SPECS: &[DecisionFieldSpec] = &[
+    DecisionFieldSpec {
+        column: "qty",
+        ashare: true,
+        crypto: true,
+        fut: true,
+        hint: "",
+    },
+    DecisionFieldSpec {
+        column: "frac",
+        ashare: true,
+        crypto: true,
+        fut: true,
+        hint: "",
+    },
+    DecisionFieldSpec {
+        column: "weight",
+        ashare: true,
+        crypto: true,
+        // 🔴 本格就是 DEF-20261026-08：期货**没实现** weight（`FutDecision` 5 字段）。
+        //    语义对期货是成立的（名义额 / 权益），所以不是"不适用"而是**能力缺口**；
+        //    补实现要先定保证金口径，属功能单，本格保持 false（fail-closed 而不是静默忽略）。
+        fut: false,
+        hint: "期货暂未实现 `weight`（要先定「保证金占用 vs 名义额/权益」的口径，属功能单）；\
+               本域请用 `qty`（整手）或 `frac`（占可用资金的保证金比例）",
+    },
+    DecisionFieldSpec {
+        column: "leverage",
+        // A 股无杠杆概念（现货多头 + T+1），期货杆杆写在品种保证金率（`--specs`）里
+        ashare: false,
+        crypto: true,
+        fut: false,
+        hint: "杠杆只在加密永续引擎消费（`--leverage` 全局 / `leverage` 列逐笔）；\
+               期货的杠杆由 `--specs` 的 `margin_rate` 决定，A 股无杠杆概念",
+    },
+    DecisionFieldSpec {
+        column: "close_frac",
+        ashare: false,
+        crypto: true,
+        fut: false,
+        hint: "部分平仓比例只在加密引擎消费；A 股/期货请用 `qty`/`frac` 表达减仓",
+    },
+    DecisionFieldSpec {
+        column: "reduce_only",
+        ashare: true,
+        crypto: true,
+        fut: true,
+        hint: "",
+    },
+];
+
+// ⚠️ **`prio` 故意不在本矩阵里**（2026-10-26 查证后决定，别"顺手补上"）：//   ① 它是**排序提示**、不是仓位/方向能力列（不改变任何成交口径）；
+//   ② `engine_fut` 对它的引用是 **0 次** —— 期货按 `step` 排序（装配层已把顺序写进 `step`），
+//      而 `prio` 列在**存量期货 decisions 里都存在**（实测探针 24 份，值恒 NULL）；
+//   ③ 若按"列存在即拒"把它纳入矩阵，那 24 份历史 run 会**全部 rc=2** ⇒ 违反"改动不许破既有 run"。
+//   ⇒ 要收紧它属于"改判据"（需老板拍板 + 重冻基线），不是本单能自走的修复。
+
+/// 引擎所属的**市场域**（消费矩阵校验用；与 `main.rs::Market` 一一对应）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionDomain {
+    AShare,
+    Crypto,
+    Fut,
+}
+
+impl DecisionDomain {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AShare => "A 股",
+            Self::Crypto => "加密",
+            Self::Fut => "期货",
+        }
+    }
+
+    fn supports(self, s: &DecisionFieldSpec) -> bool {
+        match self {
+            Self::AShare => s.ashare,
+            Self::Crypto => s.crypto,
+            Self::Fut => s.fut,
+        }
+    }
+}
+
+/// **消费矩阵校验**：决策文件里出现本域**不消费**的能力列 ⇒ `bad_args`。
+///
+/// `present` = 决策文件里实际存在的列名（[`Store::decision_columns`]，期货侧由
+/// `FutStore::open` 自己传 DESCRIBE 的结果）。未知列名一律忽略（由各引擎的必需列校验负责）。
+pub fn check_decision_columns(domain: DecisionDomain, present: &[&str]) -> Result<(), String> {
+    let bad: Vec<&DecisionFieldSpec> = DECISION_FIELD_SPECS
+        .iter()
+        .filter(|s| present.contains(&s.column) && !domain.supports(s))
+        .collect();
+    if bad.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> = bad
+        .iter()
+        .map(|s| format!("`{}`（{}）", s.column, s.hint))
+        .collect();
+    Err(format!(
+        "bad_args: 决策文件带 {} 列，但 **{}引擎不消费**它 —— 拒绝静默忽略：\
+         该列会被读进来却不影响任何仓位，而报告一切正常（假读数）。\
+         要么删掉该列，要么按提示换成本域支持的写法；\
+         要补实现请走功能单（引擎缺能力 ≠ 参数不生效）。",
+        lines.join(" / "),
+        domain.as_str()
+    ))
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// decisions **列白名单**（DEF-20261026-20，2026-10-26）—— 与上面的「能力列消费矩阵」**分开**
+// ══════════════════════════════════════════════════════════════════════════════
+//
+// 病灶（`stop_loss` 事件）：策略可以在信号 SQL 里多写一列（如 `0.15 AS stop_loss`），
+// **全链路无人读** ⇒ 策略作者以为"设了 15% 硬止损"，实际回测里没有这道止损，
+// 且不报错、不告警、产物里还留着该列 ⇒ **风控被高估**（实测：把 15% 改 1% 再改关闭，
+// 三段读数**逐位相同**）。
+//
+// 🔴 **为什么它是独立的一套判据、不并进 `DECISION_FIELD_SPECS`**（Lead 2026-10-26 明确要求）：
+//   · 能力列是**封闭集合**（`qty/frac/weight/leverage/close_frac/reduce_only`）——
+//     "引擎**读不读**它"，答案是逐域已知、可穷举的；拒单口径是"本域没实现"。
+//   · 未知列是**开放集合**（谁都能起个名字）—— 只能答"它**不在契约里**"，
+//     拒单口径是"这一列不存在，请改契约或改用诊断列前缀"。
+//   两者失败原因不同、给调用侧的动作不同 ⇒ **两张表、两条判据**，各自能单独变红。
+//
+// 白名单与 Python 侧 `scripts\v2\策略契约\契约校验.py::DECISION_COLUMNS` **必须一致**
+// （判据：`input::tests::decision_allowlist_matches_python_contract` 直接读那份 py 源码对拍）。
+
+/// decisions 的**契约列**（13 列；与 Python 契约校验同一份口径）
+pub const DECISION_CONTRACT_COLUMNS: &[&str] = &[
+    "ts_code",
+    "time",
+    "action",
+    "qty",
+    "prio",
+    "frac",
+    "weight",
+    "leverage",
+    "close_frac",
+    "reduce_only",
+    "note",
+    "signal",
+    "step",
+];
+
+/// **诊断列**前缀规则：`c<三位数字>_*`（如 `c000_hold_days`）。
+///
+/// 为什么给这一族开绿灯：参数扫描（`strategy sweep`）会按变体名生成 `c000_<参数名>` 列，
+/// 存量 9 份 sweep 产物就带这种列（实测 4210 份 decisions 里 9 份）。它是**策略自用中间量**，
+/// 引擎不读、也不得冒充风控字段（`stop_loss` 这名字看着像风控，所以**不许**走这条豁免）。
+/// 规则与 Python 契约校验的 `DIAG_COL_RE = ^c\d{3}_` 逐字一致。
+pub fn is_diagnostic_decision_column(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() >= 5 && b[0] == b'c' && b[1..4].iter().all(u8::is_ascii_digit) && b[4] == b'_'
+}
+
+/// **列白名单校验**：decisions 出现契约里没有、也不是诊断列的列 ⇒ `bad_args` 点名。
+///
+/// 与 [`check_decision_columns`]（能力列消费矩阵）**互补且独立**：那套管"读不读"，
+/// 这套管"存不存在"。两套都调用的地方 = 三个引擎的入口。
+///
+/// 实测覆盖面（2026-10-26 探针，全量 **4210 份** `decisions_final.parquet`）：
+/// 列并集 = 13 契约列 + `c000_hold_days`/`c001_hold_days`（诊断列，放行）
+/// ⇒ **本守卫不会误伤任何存量 run**。
+pub fn check_decision_contract_columns(present: &[String]) -> Result<(), String> {
+    let unknown: Vec<&str> = present
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|c| !DECISION_CONTRACT_COLUMNS.contains(c) && !is_diagnostic_decision_column(c))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "bad_args: decisions 带 {} 列，但**它们不是契约列**（引擎不读 ⇒ 写了等于失效，\
+         拒绝静默忽略）：契约列 = {DECISION_CONTRACT_COLUMNS:?}。\
+         ⚠️ 止损/止盈**没有**引擎列 —— 必须在策略 `manage()` 或信号 SQL 里自己实现\
+         （bar 内触及 → 次根开盘平仓）；想留策略自用诊断列请用 `c<三位数字>_` 前缀\
+         （例：`c000_myvar`，引擎不读它、也不会当成风控字段）。",
+        unknown
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    ))
+}
+
 /// 读环境变量 → **生效值**：三引擎的 bars 阀（[`Store::load_bars_default`]）与
 /// `main.rs` 的 intraday 阀都只走这里。
 ///
@@ -398,11 +619,20 @@ impl Store {
         let mut dec_has_prio = false;
         let mut dec_has_reduce_only = false;
         let mut bars_has_raw = false;
+        // decisions 的**完整列清单**（列白名单校验用，DEF-20261026-20）
+        let mut dec_all_cols: Vec<String> = Vec::new();
         for (view, req) in [
             ("bars", "ts_code,time,open,high,low,close,vol,amount"),
             ("decisions", "ts_code,time,action"),
         ] {
             let n = cols_of(view)?;
+            if view == "decisions" {
+                dec_all_cols = n
+                    .split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+            }
             // 必需列 = **必须包含**（不是"恰好这些"）：双视图 bars 另带 raw_*/adj_factor/d8，
             // lake 路径带 close_raw —— 额外列一律放行
             for c in req.split(',') {
@@ -581,12 +811,53 @@ impl Store {
             dec_has_close_frac,
             dec_has_prio,
             dec_has_reduce_only,
+            dec_all_cols,
             has_intraday,
         })
     }
 
     pub fn codes(&self) -> &[String] {
         &self.codes
+    }
+
+    /// 决策文件里**实际存在**的「能力列」（`qty`/`frac`/`weight`/`leverage`/`close_frac`/
+    /// `reduce_only`/`prio`）。
+    /// 用途：三域的**消费矩阵**校验（[`check_decision_columns`]，DEF-20261026-08）——
+    /// 某个引擎不消费的列出现在决策文件里 ⇒ `bad_args`，而不是"解析层读进来、消费层不碰"
+    /// 的**静默丢弃**（那会让仓位按另一个口径算出来，而报告一切正常）。
+    pub fn decision_columns(&self) -> Vec<&'static str> {
+        let mut v: Vec<&'static str> = Vec::new();
+        if self.dec_has_qty {
+            v.push("qty");
+        }
+        if self.dec_has_frac {
+            v.push("frac");
+        }
+        if self.dec_has_weight {
+            v.push("weight");
+        }
+        if self.dec_has_leverage {
+            v.push("leverage");
+        }
+        if self.dec_has_close_frac {
+            v.push("close_frac");
+        }
+        if self.dec_has_reduce_only {
+            v.push("reduce_only");
+        }
+        // ⚠️ `prio` **不返回**：它是排序提示、不是仓位能力列；`engine_fut` 从不读它，
+        //    而存量期货 decisions 都带该列 ⇒ 纳入校验会误伤 24 份历史 run
+        //    （详见 [`DECISION_FIELD_SPECS`] 后面的说明）。
+        v
+    }
+
+    /// 决策文件的**完整列清单**（`DESCRIBE decisions` 原样）—— **列白名单**校验用
+    /// （[`check_decision_contract_columns`]，DEF-20261026-20）。
+    ///
+    /// 与 [`Self::decision_columns`] 的分工：那个只报"能力列在不在"（封闭集合），
+    /// 这个报**全部**列，用来抓"契约外/装饰列"（开放集合，如 `stop_loss`）。
+    pub fn decision_all_columns(&self) -> &[String] {
+        &self.dec_all_cols
     }
 
     /// 决策（非 hold），按 (time, ts_code, action DESC=卖先于买) 升序 —— 全局时序
@@ -1157,5 +1428,272 @@ mod tests {
         // 2 个 String 的堆分配（10 字节内容按 16~32 B 取整）⇒ 计入后约 200~280 B/行
         assert_eq!(BAR_ROWS_LIMIT_MAX, 100_000_000);
         assert_eq!(BAR_ROWS_LIMIT_ENV, "ADATA_BAR_ROWS_LIMIT");
+    }
+
+    /// **DEF-20261026-08 判据（穷举：列 × 三域）**：决策能力列的消费矩阵逐格断言 ——
+    /// 支持 ⇒ 放行；不支持 ⇒ `bad_args`（文案点名**域 + 列 + 替代写法**），**不允许第三种结果**。
+    ///
+    /// 修前（2026-10-26 实测）：期货引擎全文 0 次 `weight`（`FutDecision` 5 字段），
+    /// 解析层读进来、消费层不碰 ⇒ **静默丢弃**，仓位按 qty/frac 另算、报告一切正常。
+    ///
+    /// **能变红**：把 `DECISION_FIELD_SPECS` 里任意一格改错（例如把 `weight` 的 `fut`
+    /// 改成 `true`）⇒ 该格立刻红。
+    #[test]
+    fn decision_field_matrix_is_enforced_per_domain() {
+        let domains = [
+            DecisionDomain::AShare,
+            DecisionDomain::Crypto,
+            DecisionDomain::Fut,
+        ];
+        // 前提：矩阵覆盖全部**仓位/方向能力列**（`Store::decision_columns` 可能产出的全集；
+        // `prio` 故意不在其中 —— 见矩阵后的说明）
+        let cols: Vec<&str> = DECISION_FIELD_SPECS.iter().map(|s| s.column).collect();
+        for need in [
+            "qty",
+            "frac",
+            "weight",
+            "leverage",
+            "close_frac",
+            "reduce_only",
+        ] {
+            assert!(
+                cols.contains(&need),
+                "消费矩阵漏了能力列 {need}（引擎读了却不声明 ⇒ 又回到静默丢弃）"
+            );
+        }
+        let mut cells = 0usize;
+        for s in DECISION_FIELD_SPECS {
+            for d in domains {
+                let supported = match d {
+                    DecisionDomain::AShare => s.ashare,
+                    DecisionDomain::Crypto => s.crypto,
+                    DecisionDomain::Fut => s.fut,
+                };
+                // 不给替代写法就意味着"本域支持"（否则拒单文案没法指导调用侧）
+                if !supported {
+                    assert!(
+                        !s.hint.is_empty(),
+                        "{} 在 {:?} 不支持却没写替代写法（文案错了等于没拒）",
+                        s.column,
+                        d
+                    );
+                }
+                let got = check_decision_columns(d, &[s.column]);
+                if supported {
+                    assert!(
+                        got.is_ok(),
+                        "{} 在 {:?} 应当放行，却拒了：{}",
+                        s.column,
+                        d,
+                        got.expect_err("is_ok")
+                    );
+                } else {
+                    let e = got.expect_err("不支持 ⇒ 必须 bad_args（静默丢弃 = 假读数）");
+                    assert!(e.starts_with("bad_args:"), "{e}");
+                    assert!(e.contains(s.column), "文案没点名列 {}：{e}", s.column);
+                    assert!(e.contains(d.as_str()), "文案没点名域（{:?}）：{e}", d);
+                    assert!(e.contains(s.hint), "文案没给替代写法（{}）：{e}", s.column);
+                }
+                cells += 1;
+            }
+        }
+        assert_eq!(cells, DECISION_FIELD_SPECS.len() * 3);
+        // 正例：没有任何列 ⇒ 恒放行（防"一刀切拒绝所有决策文件"）
+        for d in domains {
+            assert!(check_decision_columns(d, &[]).is_ok(), "{d:?} 空列集应放行");
+        }
+        // 未知列名一律忽略（由各引擎的必需列校验负责，这里不越权）
+        assert!(check_decision_columns(DecisionDomain::Fut, &["signal", "note"]).is_ok());
+    }
+
+    /// **DEF-20261026-08 判据（结构侧）**：`Store::decision_columns()` 里的每个字面量
+    /// 都必须登记在 `DECISION_FIELD_SPECS` —— 否则"引擎读了、矩阵没声明"= 又一条静默丢弃。
+    ///
+    /// **能变红**：给 `Decision` 加一个能力列并在 `decision_columns()` 里 push 它、
+    /// 却不往矩阵加条目 ⇒ 立刻红。
+    #[test]
+    fn decision_columns_accessor_is_fully_declared_in_matrix() {
+        let src = include_str!("input.rs");
+        let start = src
+            .find("pub fn decision_columns(")
+            .expect("找不到 decision_columns");
+        let rest = &src[start..];
+        let end = rest
+            .find("\n    }\n")
+            .expect("decision_columns 之后没有收尾");
+        let body = &rest[..end];
+        let mut found: Vec<String> = Vec::new();
+        for line in body.lines() {
+            if let Some(rest) = line.trim().strip_prefix("v.push(\"") {
+                if let Some(name) = rest.split('"').next() {
+                    found.push(name.to_string());
+                }
+            }
+        }
+        assert!(
+            found.len() >= 6,
+            "只扫到 {} 个能力列（decision_columns 结构变了？）",
+            found.len()
+        );
+        let declared: Vec<&str> = DECISION_FIELD_SPECS.iter().map(|s| s.column).collect();
+        let missing: Vec<&String> = found
+            .iter()
+            .filter(|c| !declared.contains(&c.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "decision_columns() 里这些列没在 DECISION_FIELD_SPECS 声明（矩阵不完整 ⇒ 静默丢弃）：{missing:?}"
+        );
+    }
+
+    /// **DEF-20261026-08 判据（结构性对拍：矩阵 vs 引擎源码）**：
+    /// 矩阵说「某域消费某列」，该域的引擎源码里就必须真的对该列取值（`.列名`）；
+    /// 说不消费 ⇒ 源码里不许出现。
+    ///
+    /// 为什么需要（第一版教训，**实测**）：只对着矩阵自己断言"表说支持 ⇒ 放行"是**自指**的
+    /// —— 把 `weight` 的 `fut` 改成 `true`，`decision_field_matrix_is_enforced_per_domain`
+    /// 照样全绿（实测 rc=0）。这一条把真相来源换成**引擎源码**（独立证据）。
+    ///
+    /// **能变红**：把 `weight` 的 `fut` 改成 `true`（`engine_fut.rs` 里 `.weight` 出现 0 次）
+    /// ⇒ 立刻红；或给 `engine_fut` 加了 `.leverage` 却没改矩阵 ⇒ 同样红。
+    #[test]
+    fn decision_matrix_matches_engine_source_usage() {
+        let srcs: [(DecisionDomain, &str); 3] = [
+            (DecisionDomain::AShare, include_str!("engine.rs")),
+            (DecisionDomain::Crypto, include_str!("engine_crypto.rs")),
+            (DecisionDomain::Fut, include_str!("engine_fut.rs")),
+        ];
+        let mut cells = 0usize;
+        for s in DECISION_FIELD_SPECS {
+            for (d, src) in srcs {
+                let claimed = match d {
+                    DecisionDomain::AShare => s.ashare,
+                    DecisionDomain::Crypto => s.crypto,
+                    DecisionDomain::Fut => s.fut,
+                };
+                // 引擎读决策列的统一写法 = `.列名`（`d.weight` / `decisions[..].weight`）
+                let used = src.contains(&format!(".{}", s.column));
+                assert_eq!(
+                    claimed, used,
+                    "消费矩阵与引擎源码不一致：`{}` 在 {:?} 表说 {}，而源码里 `.{{col}}` 出现={}",
+                    s.column, d, claimed, used
+                );
+                cells += 1;
+            }
+        }
+        assert_eq!(cells, DECISION_FIELD_SPECS.len() * 3);
+    }
+
+    /// **DEF-20261026-20 判据（列白名单，纯函数）**：
+    /// 契约 13 列 ⇒ 放行；`c<三位数字>_*` 诊断列 ⇒ 放行；其余 ⇒ `bad_args` **点名**。
+    ///
+    /// **能变红**：从 `DECISION_CONTRACT_COLUMNS` 里删一列 ⇒ "13 列全集应放行" 立刻红；
+    /// 把 `is_diagnostic_decision_column` 写成恒 false ⇒ 诊断列用例红。
+    #[test]
+    fn decision_contract_allowlist_rejects_unknown_and_allows_diagnostics() {
+        let all: Vec<String> = DECISION_CONTRACT_COLUMNS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            all.len(),
+            13,
+            "契约列数变了（Python 侧也是 13），同步改两边"
+        );
+        assert!(
+            check_decision_contract_columns(&all).is_ok(),
+            "13 列全集必须放行"
+        );
+
+        // 诊断列家族放行（存量 sweep 产物就带这种列）
+        for d in ["c000_hold_days", "c001_hold_days", "c999_x"] {
+            assert!(
+                check_decision_contract_columns(&[d.to_string()]).is_ok(),
+                "{d} 是诊断列，必须放行"
+            );
+        }
+        // 但"像风控字段"的名字一律不许走诊断豁免
+        for bad in [
+            "stop_loss",
+            "take_profit",
+            "sl",
+            "tp",
+            "stop",
+            "c12_x",
+            "c1234_x",
+        ] {
+            let e = check_decision_contract_columns(&[bad.to_string()])
+                .expect_err(&format!("{bad} 不是契约列也不是诊断列 ⇒ 必须拒"));
+            assert!(e.starts_with("bad_args:"), "{e}");
+            assert!(e.contains(bad), "{bad}: 文案必须点名该列：{e}");
+            assert!(
+                e.contains("manage") || e.contains("信号 SQL"),
+                "{bad}: 文案必须说清止损该写在哪：{e}"
+            );
+            assert!(
+                e.contains("c<三位数字>_"),
+                "{bad}: 文案必须给出诊断列的合法写法：{e}"
+            );
+        }
+        // 混合：只点名非法的那一列，不误报诊断列
+        let mixed: Vec<String> = ["ts_code", "time", "action", "c000_hold_days", "stop_loss"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let e = check_decision_contract_columns(&mixed).expect_err("stop_loss 必须被点名");
+        assert!(e.contains("stop_loss"), "{e}");
+        assert!(!e.contains("c000_hold_days"), "诊断列不该被点名：{e}");
+    }
+
+    /// **反漂移判据（跨语言）**：Rust 的 `DECISION_CONTRACT_COLUMNS` 必须与 Python 侧
+    /// `scripts\v2\策略契约\契约校验.py::DECISION_COLUMNS` **逐字一致**（同集合、同 13 项）。
+    ///
+    /// 为什么这么判：两处各自维护一份白名单 = 迟早漂移，而**漂移的后果方向相反**——
+    /// Python 放行 + Rust 拒 ⇒ 引擎跑不了；Rust 放行 + Python 拒 ⇒ 契约校验报了但引擎照跑。
+    /// 这里直接读那份 py 源码解析元组，**不用手抄**。
+    ///
+    /// **能变红**：往 Rust 常量里加一列（或改 Python 侧那 13 列）⇒ 立刻红。
+    #[test]
+    fn decision_allowlist_matches_python_contract() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("scripts")
+            .join("v2")
+            .join("策略契约")
+            .join("契约校验.py");
+        let src = std::fs::read_to_string(&p).unwrap_or_else(|e| {
+            panic!(
+                "读不到 Python 契约校验（{}）：{e} —— 本判据靠它做跨语言对拍",
+                p.display()
+            )
+        });
+        // 截 `DECISION_COLUMNS: tuple[str, ...] = ( ... )` 这一段
+        let start = src
+            .find("DECISION_COLUMNS")
+            .unwrap_or_else(|| panic!("{} 里找不到 DECISION_COLUMNS", p.display()));
+        let rest = &src[start..];
+        let open = rest.find('(').expect("DECISION_COLUMNS 后面没有 `(`");
+        let close = rest[open..]
+            .find(')')
+            .expect("DECISION_COLUMNS 元组没有收尾 `)`");
+        let inside = &rest[open + 1..open + close];
+        let py: Vec<String> = inside
+            .split(',')
+            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))
+            .collect();
+        let mut py_sorted = py.clone();
+        py_sorted.sort();
+        let mut rs_sorted: Vec<String> = DECISION_CONTRACT_COLUMNS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        rs_sorted.sort();
+        assert_eq!(
+            rs_sorted, py_sorted,
+            "Rust 的 DECISION_CONTRACT_COLUMNS 与 Python 契约校验的 DECISION_COLUMNS 不一致 ——\n\
+             两边必须同一份口径（改一处要同时改另一处）"
+        );
     }
 }

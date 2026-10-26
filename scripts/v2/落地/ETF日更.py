@@ -820,6 +820,60 @@ def _self_test() -> int:
         except Exception:                                         # noqa: BLE001
             local_ok2 = False
         ck(f"④b 200+空体 **不**误判成挑战页（计数器不动，n={_CHAL['n']}）", local_ok2)
+
+        # ── ⑤ 多网关只在"**非挑战页**的故障"上生效（2026-10-26，DEF-20261026-05）────────
+        #   设计要求（别搞反）：挑战页 ⇒ **不换备路、不重试**（换域名继续刷只会把备路也刷死，
+        #   实测 03:42 老域名还 200、05:35 就一起被挡）。但**普通网络错误**（超时/连接重置/
+        #   源侧 5xx 但回了 JSON）必须**落到备路**，否则 GWS 等于白配。
+        class _SBoom:
+            def get(self, *a, **k):
+                raise ConnectionError("模拟主域名连接重置")
+
+        class _SGood:
+            def get(self, *a, **k):
+                return _Resp2()
+
+        calls = {"n": 0}
+
+        class _SFirstBoom:
+            """第一次（主域名）抛网络错，第二次（备路）回正常 JSON。"""
+
+            def get(self, *a, **k):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise ConnectionError("模拟主域名连接重置")
+                return _Resp2()
+
+        globals()["sess"] = lambda: _SFirstBoom()
+        try:
+            bars5 = fetch("510880.SH", "", "", "bfq", 260, retries=1)
+            ck(f"⑤ 主域名网络错 ⇒ 自动走备路并成功（请求 {calls['n']} 次，拿回 {len(bars5)} 根）",
+               bool(bars5) and calls["n"] >= 2)
+        except Exception as e:                                      # noqa: BLE001
+            ck(f"⑤ 主域名网络错应走备路成功，实得 {type(e).__name__}: {e}", False)
+        globals()["sess"] = lambda: _SBoom()
+        try:
+            fetch("510880.SH", "", "", "bfq", 260, retries=1)
+            ck("⑤b 两路都网络错 ⇒ 抛错且错误文案带主机名", False)
+        except SourceChallenge:
+            ck("⑤b 两路都网络错 **不该**报成挑战页（挑战页是「被封」专用通道）", False)
+        except Exception as e:                                      # noqa: BLE001
+            msg = str(e)
+            ck(f"⑤b 两路都网络错 ⇒ 抛错且点名主机（{msg[:60]}）",
+               ("gtimg.cn" in msg or "qq.com" in msg) and _CHAL["n"] == 0)
+        globals()["sess"] = lambda: _SGood()                        # 备路复原，后面的用例照旧
+
+        # ── ⑥ 两路都是挑战页 ⇒ 一次调用只记 **1** 次熔断（不换路、不重试），文案点名主机 ──
+        _CHAL["n"] = 0
+        globals()["sess"] = lambda: _S501()
+        try:
+            fetch("510300.SH", "", "", fq="bfq", count=5, retries=3)
+            ck("⑥ 两路都挑战页 ⇒ 必须抛 SourceChallenge", False)
+        except SourceChallenge as e:
+            ck(f"⑥ 两路都挑战页 ⇒ SourceChallenge 且文案点名主机、只记 1 次（n={_CHAL['n']}；{str(e)[:40]}）",
+               "gtimg.cn" in str(e) and _CHAL["n"] == 1)
+        except Exception as e:                                      # noqa: BLE001
+            ck(f"⑥ 两路都挑战页 ⇒ 应抛 SourceChallenge，实得 {type(e).__name__}: {e}", False)
     finally:
         sess, _CHAL["n"] = _save_sess, _save_n
 

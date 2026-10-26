@@ -302,6 +302,18 @@ pub fn run(
     intraday: Option<&HashMap<String, Vec<Bar>>>,
     cfg: &Cfg,
 ) -> Result<Summary, String> {
+    // 🔴 **decisions 列白名单**（DEF-20261026-20）：契约外的列（`stop_loss` 之类）⇒ `bad_args`。
+    //    修前：策略写 `0.15 AS stop_loss` 全链路无人读、也不报错 ⇒ 作者以为设了止损，
+    //    实际那道止损不存在（实测把 15% 改 1% 再改关闭，三段读数**逐位相同**）。
+    //    与下面那条「能力列消费矩阵」是**两套独立判据**（开放集合 vs 封闭集合）。
+    crate::input::check_decision_contract_columns(store.decision_all_columns())?;
+    // 🔴 **决策能力列消费矩阵**（DEF-20261026-08）：A 股不消费 `leverage` / `close_frac`
+    //    （现货多头 + T+1，没有杠杆/部分平仓语义）⇒ 出现即 `bad_args`，不许"读进来不碰"。
+    //    实测（2026-10-26 探针）：存量 A 股 `decisions_final.parquet` 都不带这两列 ⇒ 零误伤。
+    crate::input::check_decision_columns(
+        crate::input::DecisionDomain::AShare,
+        &store.decision_columns(),
+    )?;
     let mut decisions = store.decisions()?;
     // ---------- P6：挂单读入（`--pending-in`）----------
     // 上一段未成交的决策在这里接回来，与本段决策一起按 (time, ts_code, action DESC) 排序处理。
@@ -3809,6 +3821,79 @@ mod tests {
         )
         .unwrap();
         (bars, dec, dir.to_string_lossy().to_string())
+    }
+
+    /// **DEF-20261026-20 判据（A 股侧，端到端能变红）**：decisions 带契约外列（`stop_loss`）
+    /// ⇒ `run()` 必须 `bad_args` **点名该列**；同一条决策**去掉该列**后必须照常跑出结果
+    /// （证明不是"一刀切拒绝所有决策文件"）。
+    ///
+    /// 修前实测（缺陷单 §2）：把 `sl` 从 0.15 改 0.01 再改 0，三段读数**逐位相同** ——
+    /// 那一列全链路无人读、也不报错 ⇒ 策略作者以为设了止损，实际没有。
+    ///
+    /// **能变红**：删掉 `engine::run` 开头那句 `check_decision_contract_columns` ⇒ 本用例红。
+    #[test]
+    fn unknown_decision_column_is_rejected_and_named() {
+        let bars = [
+            "'000001.SZ','2026-01-05 00:00:00',10.0,10.5,9.8,10.0,1000.0,10000.0",
+            "'000001.SZ','2026-01-06 00:00:00',10.0,10.5,9.8,10.2,1000.0,10000.0",
+        ];
+        // ① 带契约外列 ⇒ bad_args 点名
+        let dir = std::env::temp_dir().join(format!("strategy_rs_stoploss_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let con = duckdb::Connection::open(":memory:").unwrap();
+        let b = dir.join("b.parquet").to_string_lossy().to_string();
+        let d = dir.join("d.parquet").to_string_lossy().to_string();
+        let rows = |rs: &[&str]| -> String {
+            rs.iter()
+                .map(|r| format!("({r})"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, open, high, low, close, vol, amount)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(&bars),
+                b.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action, stop_loss)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(&["'000001.SZ','2026-01-05 00:00:00','buy',0.15"]),
+                d.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        let store = Store::open_ex(&b, &d, None).expect("open（列校验在 run 里）");
+        let e = run(&store, None, &F).expect_err("契约外列必须拒跑");
+        assert!(e.starts_with("bad_args:"), "{e}");
+        assert!(e.contains("stop_loss"), "文案必须点名该列：{e}");
+        assert!(
+            e.contains("manage") || e.contains("信号 SQL"),
+            "文案必须告诉调用侧止损该写在哪：{e}"
+        );
+
+        // ② 契约列集合 ⇒ 照常成交（反向用例）
+        let dec_ok = dir.join("d_ok.parquet").to_string_lossy().to_string();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action, qty)) \
+                 TO '{}' (FORMAT PARQUET)",
+                rows(&["'000001.SZ','2026-01-05 00:00:00','buy',100"]),
+                dec_ok.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        let store = Store::open_ex(&b, &dec_ok, None).expect("open");
+        let s = run(&store, None, &F).expect("契约列必须照常跑");
+        assert_eq!(s.trades.len(), 1, "应恰好 1 笔成交：{:?}", s.trades);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// **P4 判据**：`weight` 协议给出**等权组合**（不再几何递减），且非法权重被拒。

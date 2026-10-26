@@ -55,7 +55,18 @@ MAX_DESC = 500
 MAX_WHEN = 600
 #: 收集「仍写着无效 whenToUse」的技能名（汇总成**一条** WARN 用；逐条打 21 行会训练人忽略告警）
 _WHEN_UNUSED: list[str] = []
-MAX_LINES = 120
+# ── SKILL.md 行数预算（**两档**：WARN 提示精简 / MAX 硬上限判红）──────────────────
+# 🔴 2026-10-26（DEF-20261026-19，**老板明确拍板**）：硬上限 120 → **300**。
+#   起因：22 个技能里 **10 个正好卡在 120**、2 个 119 —— 那不是"刚好写满"，是**被压到天花板**，
+#   "铁律 + 路由 + 常见坑一句话"被迫拆成 2~3 个 references，读一份技能要先跳文件。
+#   🔴 这是**放宽判据**，按项目纪律必须有老板签字：本单 `工作区\缺陷单\20261026-19\缺陷单.md`
+#    §5「老板已拍板，属放宽，留痕在此」即签字依据；本改动**只此一处放宽**，其余判据未动。
+# 为什么还要 WARN 档：老板要的是"允许写到 300"，不是"鼓励都写到 300"。
+#   没有中间档 ⇒ 120→300 等于**取消一切精简引导**，22 个技能很可能一起长到 250+；
+#   对照教训 = `AGENTS.md` 曾涨到 836 行 / 122 KB（每次会话先烧十几万字符）。
+#   故：**120 从"告警线"原样保留为 WARN**（比旧判据更宽松，不构成"顺手变严"的偷渡）。
+WARN_LINES = 120         # 超过只提示「考虑下沉 references」，不判红
+MAX_LINES = 300          # 超过判红（硬边界保留 —— 带自检的负例见 judge_lines / --self-test）
 
 # 技能在别处的**手工副本**（2026-10-01 review #57 纳入自动校验）：(副本相对路径, 正本相对 CANON 路径)
 EXTRA_COPIES = [
@@ -87,6 +98,93 @@ def _lint_scalar(key: str, raw: str, lineno: int):
     if raw.startswith("'") and raw.count("'") % 2:
         errs.append(f"第 {lineno} 行 {key}: 单引号标量内 ' 须写成 ''（当前奇偶不配）")
     return errs
+
+
+def judge_lines(nlines: int) -> 'tuple[list[str], list[str]]':
+    """SKILL.md 行数判据 → (errors, warnings)。
+
+    **纯函数**（不读盘）⇒ `--self-test` 直接喂数字就能自证两块都活着：
+    301 ⇒ 红 / 150 ⇒ 只 WARN / 120 ⇒ 静默 / 20 ⇒ 静默（反向控制）。
+
+    🔴 语义变更（DEF-20261026-19，老板 2026-10-26 拍板）：**120 → WARN、300 → FAIL**。
+    改前是"120 只 WARN、没有硬上限"—— 即旧实现的"上限"其实**不会让门禁变红**，
+    这正是 10 个技能敢集体顶格的原因；现在把硬边界补上（**这一半是变严**，不受"放宽"授权约束）。
+    """
+    if nlines > MAX_LINES:
+        return ([f"SKILL.md {nlines} 行 > 硬上限 {MAX_LINES}（DEF-20261026-19 的硬边界；"
+                 f"把高频段下沉 references/ 或拆技能，别把 SKILL.md 写成文档）"], [])
+    if nlines > WARN_LINES:
+        return ([], [f"SKILL.md {nlines} 行 > {WARN_LINES}（**WARN 档**：允许，但请考虑把"
+                     f"背景/案例/长表格下沉 references/；硬上限 {MAX_LINES}）"])
+    return ([], [])
+
+
+def self_test() -> int:
+    """`--self-test`：**行数两档**的正负例自证（DEF-20261026-19，离线毫秒级）。
+
+    为什么把 120 / 300 两个数**写死在这里**：本判据的语义就是"谁想再动预算，必须显式改两处"。
+    常量改了而这里没改 ⇒ 本自检当场红（= 逼一次显式决定 + 留下 diff），
+    不允许"阈值被顺手调大而没人发现"（这正是 DEF-20261026-19 出单的原因）。
+
+    产物：纯函数档位穿越 6 例 + 真路径 2 例（造 301 行 / 150 行的夹具目录跑 `audit_skill`）。
+    """
+    fails: list[str] = []
+
+    def chk(name: str, cond: bool, detail: str = "") -> None:
+        print(("  ✓ " if cond else "  ✗ ") + name + ("" if cond or not detail else f"   [{detail}]"))
+        if not cond:
+            fails.append(name)
+
+    print(f"[自检] 行数预算 WARN_LINES={WARN_LINES} / MAX_LINES={MAX_LINES}")
+    chk("阈值常量 WARN_LINES == 120", WARN_LINES == 120, f"实际 {WARN_LINES}")
+    chk("阈值常量 MAX_LINES == 300", MAX_LINES == 300, f"实际 {MAX_LINES}")
+    chk("两档不倒挂（WARN < MAX）", WARN_LINES < MAX_LINES)
+
+    # ① 纯函数：档位穿越
+    chk("20 行 ⇒ 无红无警（反向控制）", judge_lines(20) == ([], []), str(judge_lines(20)))
+    chk("120 行 ⇒ 无红无警（旧上限值现为静默）", judge_lines(120) == ([], []), str(judge_lines(120)))
+    e150, w150 = judge_lines(150)
+    chk("150 行 ⇒ 只 WARN 不判红", (not e150) and len(w150) == 1, f"errors={e150} warns={w150}")
+    e300, w300 = judge_lines(300)
+    chk("300 行 ⇒ 不判红（硬上限含等号）", (not e300) and len(w300) == 1, f"errors={e300} warns={w300}")
+    e301, w301 = judge_lines(301)
+    chk("301 行 ⇒ 判红且不重复告警", len(e301) == 1 and not w301, f"errors={e301} warns={w301}")
+
+    # ② 真路径：造夹具技能目录，`audit_skill` 必须点名该技能
+    import shutil as _shutil
+
+    from 路径 import tempdir                      # 共享层：绝不落仓根（DEF-20261021-01）
+    base = Path(tempdir("技能体检_selftest"))
+    made: list[Path] = []
+    try:
+        def _fixture(name: str, nlines: int) -> Path:
+            d = base / name
+            d.mkdir(parents=True, exist_ok=True)
+            made.append(d)
+            body = "\n".join(f"L{i}" for i in range(max(nlines - 4, 0)))
+            (d / "SKILL.md").write_text(
+                f"---\nname: {name}\ndescription: '自检夹具'\n---\n{body}\n", encoding="utf-8")
+            return d / "SKILL.md"
+
+        p301 = _fixture("zz_selftest_301", MAX_LINES + 1)
+        got = len(p301.read_text(encoding="utf-8").splitlines())
+        chk(f"夹具行数真的是 {MAX_LINES + 1}", got == MAX_LINES + 1, f"实际 {got}")
+        r301 = audit_skill(p301)
+        chk("301 行夹具 ⇒ audit_skill 判 FAIL 并点名该技能",
+            (r301["ok"] is False) and any("硬上限" in e for e in r301["errors"])
+            and r301["name"] == "zz_selftest_301", str(r301["errors"])[:200])
+
+        p150 = _fixture("zz_selftest_150", 150)
+        r150 = audit_skill(p150)
+        chk("150 行夹具 ⇒ audit_skill 不判红、只给 WARN 档提示",
+            (r150["ok"] is True) and any("WARN 档" in w for w in r150["warnings"]),
+            f"ok={r150['ok']} errors={r150['errors']} warns={r150['warnings']}"[:240])
+    finally:
+        for d in made:
+            _shutil.rmtree(d, ignore_errors=True)
+
+    print(f"[自检] {'通过 ✓' if not fails else '失败 ✗ ' + str(len(fails)) + ' 例'}")
+    return 0 if not fails else 1
 
 
 def audit_skill(p: Path):
@@ -132,8 +230,9 @@ def audit_skill(p: Path):
     if vals.get("whenToUse"):
         _WHEN_UNUSED.append(name)
     nlines = len(text.splitlines())
-    if nlines > MAX_LINES:
-        warns.append(f"SKILL.md {nlines} 行 > {MAX_LINES}（约定 SKILL.md=铁律+路由，细节下沉 references/）")
+    _e_lines, _w_lines = judge_lines(nlines)     # 阈值与档位只在 judge_lines 里定义（单一来源）
+    errs.extend(_e_lines)
+    warns.extend(_w_lines)
     # 引用完整性：doc-sync 这类技能会**跨技能**引用别人的 references\x.md（按名字，不带路径），
     # 故判据取"该引用文件在任一技能里存在"= 有效；全仓都不存在 = 真悬空（改名/删除未同步）。
     known_refs = {f.name for s in CANON.iterdir() if s.is_dir()
@@ -254,7 +353,11 @@ def main() -> int:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--sync", action="store_true", help="把 .agents/skills 镜像到 .dsh/skills")
     ap.add_argument("--check", action="store_true", help="只验镜像一致性（不一致 rc=1）")
+    ap.add_argument("--self-test", action="store_true",
+                    help="行数预算两档的正负例自证（301 必红 / 150 只 WARN），离线毫秒级")
     args = ap.parse_args()
+    if args.self_test:
+        return self_test()
     if args.sync:
         return do_sync()
     skills = [audit_skill(p) for p in sorted(CANON.glob("*/SKILL.md"))] if CANON.exists() else []

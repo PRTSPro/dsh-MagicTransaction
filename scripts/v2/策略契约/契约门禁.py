@@ -28,6 +28,7 @@ r"""策略契约的**门禁载体**（2026-10-21 审查 D1 修复）。
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -72,6 +73,72 @@ def _run(argv: list[str], timeout: int = 900) -> tuple[int, str]:
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
 
+# ───────── ③ 口径单一来源（静态）：`converge` 缺省必须两处同值（DEF-20261026-14）─────────
+# 起因：`converge`（manage 两遍迭代上限）这个数**演进过 1 → 3 → 4**，于是仓里同时存在
+#   "docstring 说默认 1" / "注释说默认 3 轮" / "代码 4" 三种说法。**说明对不对**已登记在
+#   `.agents\docs\策略层契约.md` §9.1（归 apps/strategy 所有者修）；本段只守**行为**：
+#   两条实现路径（pipeline 的 `pl`、CLI 的旗标表）缺省一旦分叉 ⇒ 同一组参数两遍跑出不同轮数。
+# ⚠️ 解析不到也算 FAIL（"读不到 ≠ 没分叉"，与本仓其他判据同口径）。
+CONVERGE_SOURCES: tuple[tuple[str, str], ...] = (
+    (r"apps\strategy\pipeline.py", r'get\("converge",\s*([0-9]+)'),
+    (r"apps\strategy\cli.py", r'get\("--converge",\s*([0-9.]+)'),
+)
+#: 该口径的**名字**（报错文案用）
+CONVERGE_TAG = "converge（manage 两遍迭代上限）"
+
+
+def judge_defaults(values_by_file: dict[str, list[str]]) -> list[str]:
+    """纯函数：`{来源: [缺省值...]}` → errors。
+
+    三条判据：① 每个来源都必须解析到值（空 = FAIL）；② **同一来源内多值** = 实现自相矛盾 ⇒ FAIL；
+    ③ **跨来源必须同值**（按数值比，`4` 与 `4.0` 视为同值）⇒ 不等 FAIL。
+    """
+    errs: list[str] = []
+    parsed: dict[str, float] = {}
+    for src, vals in values_by_file.items():
+        if not vals:
+            errs.append(f"{CONVERGE_TAG}：在 `{src}` 里**解析不到缺省值**（读不到 ≠ 没分叉）⇒ FAIL")
+            continue
+        uniq = {float(v) for v in vals}
+        if len(uniq) > 1:
+            errs.append(f"{CONVERGE_TAG}：`{src}` 内出现**多个**缺省值 {sorted(uniq)} ⇒ 实现自相矛盾")
+        parsed[src] = min(uniq)
+    if len(set(parsed.values())) > 1:
+        detail = "、".join(f"{k}={v:g}" for k, v in sorted(parsed.items()))
+        errs.append(f"{CONVERGE_TAG} 缺省**跨实现分叉**（{detail}）⇒ 同一组参数两遍会跑出不同轮数")
+    return errs
+
+
+def check_defaults(root: Path = ROOT) -> tuple[bool, str, list[str]]:
+    """读源码取值 → `(ok, 一句话明细, errors)`。负例自证由 `_prove_can_red()` 当场跑。"""
+    vals: dict[str, list[str]] = {}
+    for rel, pat in CONVERGE_SOURCES:
+        p = root / rel
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            return False, f"{rel} 读不到（{type(e).__name__}）", [f"{CONVERGE_TAG}：读不到 {rel} ⇒ FAIL"]
+        vals[rel] = [m.group(1) for m in re.finditer(pat, text)]
+    errs = judge_defaults(vals)
+    shown = "、".join(f"{Path(k).name}={sorted({float(v) for v in vs})}" for k, vs in vals.items())
+    return (not errs), shown, errs
+
+
+def _prove_can_red() -> tuple[bool, str]:
+    """**判据自证（无条件执行）**：合成一对源码，同值必须过、不同值必须红。
+
+    为什么放主路径而不是 `--self-test` 旗标：「写了自检但门禁不带旗标」是本仓复发 4 次的老病，
+    本脚本没有自检旗标（`KNOWN_FLAGS` 只有 --full/--json/--help），所以自证**必须**在这里跑。
+    两例都是纯字符串，毫秒级、无副作用。
+    """
+    same = judge_defaults({"a.py": ["4"], "b.py": ["4.0"]})
+    diff = judge_defaults({"a.py": ["4"], "b.py": ["3"]})
+    missing = judge_defaults({"a.py": [], "b.py": ["4"]})
+    ok = (not same) and bool(diff) and bool(missing)
+    return ok, f"同值→{'过' if not same else '红(错)'}／分叉→{'红' if diff else '过(错)'}／" \
+               f"解析不到→{'红' if missing else '过(错)'}"
+
+
 def main(argv: list[str]) -> int:
     _g = _guard(argv)
     if _g is not None:
@@ -107,10 +174,16 @@ def main(argv: list[str]) -> int:
     rows = int(sweep.get("rows") or 0)
     # 抽到 0 个文件 ⇒ **不许当通过**（判不了 ≠ 过关；与"缺依赖⇒rc=0"同族）
     empty = files == 0
-    ok = (rc1 == 0) and (rc2 == 0) and failed == 0 and not empty
+
+    # ---------- ③ 口径单一来源（静态，~0s） ----------
+    rc3_ok, d3_shown, e3 = check_defaults()
+    red_proof_ok, red_proof = _prove_can_red()
+    ok = (rc1 == 0) and (rc2 == 0) and failed == 0 and not empty and rc3_ok and red_proof_ok
 
     data = {"self_test_rc": rc1, "sweep_rc": rc2, "files": files, "rows": rows,
             "failed": failed, "by_domain": sweep.get("by_domain") or {},
+            "defaults_ok": rc3_ok, "defaults": d3_shown, "defaults_errors": e3,
+            "red_proof_ok": red_proof_ok, "red_proof": red_proof,
             "full": full, "ok": ok,
             "self_test_tail": tail1[0],
             "failures": (sweep.get("failures") or [])[:3]}
@@ -128,8 +201,12 @@ def main(argv: list[str]) -> int:
     if data["failures"]:
         for f in data["failures"]:
             print(f"  ✗ {f}")
+    print(f"  ③ 口径单一来源：{d3_shown}（{'一致' if rc3_ok else '分叉/解析不到'}）；"
+          f"判据自证 {red_proof}")
+    for e in e3:
+        print(f"  ✗ {e}")
     print(f"结论：{'PASS' if ok else 'FAIL'} —— 契约自检 rc={rc1}｜映射抽样 rc={rc2}"
-          f"｜文件 {files}｜失败 {failed}")
+          f"｜文件 {files}｜失败 {failed}｜口径单一来源 {'OK' if rc3_ok else 'FAIL'}")
     return 0 if ok else 1
 
 

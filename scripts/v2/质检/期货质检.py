@@ -12,7 +12,9 @@ r"""期货域质检（ducklake_fut，Asia/Shanghai + 夜盘归下一交易日）
                         （结构性判据看不见"量级错"，本仓已有前车之鉴：科创板 vol 放大 100 倍
                         与北交所整块消失曾静默 9 个交易日）
     F5 账本一致性       fut_import_log 的 rows 与 fut_kline 实际行数**逐 (symbol,freq,day) 相等**
-    F6 主力映射自洽     main_symbol 属于同品种、存在于合约清单、且是该品种当日持仓量最大者
+    F6 主力映射自洽     main_symbol 属于同品种、存在于合约清单、且是该品种**当日**持仓量最大者
+                        （证据 = 同日 OI：`fut_oi_daily` → 当日 kline → 同日快照自校验；
+                         三级都无 ⇒ WARN 报数，绝不拿跨日证据判红也不静默通过）
     F7 参数口径         in_scope ⇒ 保证金 ≤ 门槛且费率非空；公司保证金 ≥ 交易所保证金；
                         fee_mode 值域；**未核交易所参数的品种数如实报**（WARN，不当 FAIL）
     F8 原始层覆盖       fut 域原始层最新日 vs lake 水位（落后超容差 = WARN；覆盖判据在
@@ -22,7 +24,7 @@ r"""期货域质检（ducklake_fut，Asia/Shanghai + 夜盘归下一交易日）
 用法：
     python 期货质检.py            # 离线判据（秒级）
     python 期货质检.py --json
-    python 期货质检.py --self-test   # **负例自证**：内存库注入 **13 例**坏数据（+ 6 例日历边界），判据必须逐条报红
+    python 期货质检.py --self-test   # **负例自证**：内存库注入若干例坏数据（例数动态打印，别写死数字）+ 6 例日历边界，判据必须逐条报红/报 WARN
 退出码：0 通过（含仅 WARN）/ 1 有 FAIL / 2 bad_args
 """
 from __future__ import annotations
@@ -267,6 +269,99 @@ def f5_ledger(con) -> tuple[str, str, list[str]]:
     return ("FAIL" if diff else "PASS"), det, [str(x) for x in diff[:5]]
 
 
+def _f6_notmax(con, latest) -> tuple[list, int, str]:
+    r"""F6 的「主力 = 当日持仓量最大」子判据 —— **同日证据链**（2026-10-26 修 DEF-20261026-01）。
+
+    🔴 修前：拿 `fut_contract` 的**单份快照**（`updated_at` 只有一份值）去核 `fut_main` 某日的行。
+    快照一旦被后来的 run 刷新（周末/夜盘 run），它就**晚于**被核的那天 ⇒ 近换月时持仓量排名变了
+    ⇒ **必然假红**（10-23 实测 B/BC/LU/NR 四条；同期 A 股主链已到 10-23，库里数据没错）。
+
+    ⚠️ 缺陷单原建议「改用当日 kline 的逐合约 OI」**单独不够**：实测 10-23 的 `fut_kline` 只覆盖
+    **51 个合约 / 82 个主力品种里 10 个**，那 4 条违例品种的 kline **一行都没有** ⇒ 照原建议改，
+    它们只是"没证据所以不报"，F6 的**实际覆盖面会从 82 品种掉到~10** （= 判据变松，不是修好）。
+    ⇒ 本实现走**三级同日证据**，且**只认同源比较**（不混源、不跨日）：
+
+      ① `fut_oi_daily`（**2026-10-26 新增表**，落地时逐日落的逐合约 OI）：同日 + 全合约覆盖；
+      ② 当日 `fut_kline` 逐合约 OI：同日，但只覆盖库内落了合约的品种（覆盖有限，如实报）；
+      ③ `fut_contract` 快照：**仅当**它对该品种主力合约的 OI 与 `fut_main.oi`（落地那一刻记下的
+         同日值）**逐值相等** ⇒ 自证"它就是建 `fut_main` 时用的那一份证据"；不等 = 快照已被刷新
+         ⇒ 跨日证据，**不可用**。
+
+    三级都拿不到 ⇒ 计入 `unverified`，调用方判 **WARN**（报数 + 补数命令），
+    **绝不静默当通过**、也**绝不拿跨日证据判红**（告警疲劳会训练人忽略整个域）。
+
+    返回 `(违例列表 [(variety, main_symbol, 主力OI, 当日上限, 证据名)], 无证据品种数, 证据说明)`。
+    """
+    have = {str(r[0]) for r in con.execute(
+        "select table_name from information_schema.tables where table_catalog='fut'").fetchall()}
+    mains = con.execute("select variety, main_symbol, oi from fut.fut_main"
+                        " where trading_day = ? and rule = 'oi_max'", [latest]).fetchall()
+    if not mains:
+        return [], 0, "无 oi_max 主力行"
+
+    def _tops(sql: str, params: list = ()) -> dict:
+        return {str(v): (None if m is None else float(m), int(n))
+                for v, m, n in con.execute(sql, params).fetchall()}
+
+    # 每个来源 = (名字, {variety: (当日上限, 合约数)}, {symbol: 当日 OI})
+    sources: list[tuple[str, dict, dict]] = []
+    if "fut_oi_daily" in have:
+        t = _tops("select variety, max(open_interest), count(*) from fut.fut_oi_daily"
+                  " where trading_day = ? and open_interest > 0 group by 1", [latest])
+        if t:
+            s = {str(a): float(b) for a, b in con.execute(
+                "select symbol, max(open_interest) from fut.fut_oi_daily"
+                " where trading_day = ? and open_interest > 0 group by 1", [latest]).fetchall()}
+            sources.append(("oi_daily", t, s))
+    t = _tops("""select c.variety, max(k.open_interest), count(distinct k.symbol)
+                 from fut.fut_kline k join fut.fut_contract c on c.symbol = k.symbol
+                 where k.trading_day = ? and k.open_interest > 0
+                 group by 1 having count(distinct k.symbol) >= 2""", [latest])
+    if t:
+        s = {str(a): float(b) for a, b in con.execute(
+            "select symbol, max(open_interest) from fut.fut_kline"
+            " where trading_day = ? and open_interest > 0 group by 1", [latest]).fetchall()}
+        sources.append(("kline", t, s))
+    t = _tops("select variety, max(open_interest), count(*) from fut.fut_contract group by 1")
+    s = {str(a): (None if b is None else float(b)) for a, b in con.execute(
+        "select symbol, open_interest from fut.fut_contract").fetchall()}
+    sources.append(("snapshot", t, s))
+
+    bad, unverified, used = [], 0, {}
+    for variety, main_symbol, m_oi in mains:
+        variety, main_symbol = str(variety), str(main_symbol)
+        m_oi = None if m_oi is None else float(m_oi)
+        chosen = None
+        for name, tops, sym in sources:
+            if variety not in tops or tops[variety][0] is None:
+                continue
+            if name == "snapshot":
+                # 自校验：快照对**该品种主力**的 OI 必须等于落地时记的 `fut_main.oi`，
+                # 否则这份快照是"后来某次 run 刷新的"，与被核那天无关 ⇒ 不可用。
+                if m_oi is None or sym.get(main_symbol) is None \
+                        or abs(sym[main_symbol] - m_oi) > 1e-6:
+                    continue
+            elif main_symbol not in sym:
+                continue        # 只认同源比较：主力自身必须在该来源里有同日 OI
+            chosen = (name, tops[variety], sym)
+            break
+        if chosen is None:
+            unverified += 1
+            continue
+        name, (top_oi, n_c), sym = chosen
+        used[name] = used.get(name, 0) + 1
+        cur = sym.get(main_symbol)
+        if cur is None or top_oi is None:
+            unverified += 1
+            continue
+        if cur < top_oi - 1e-6:
+            bad.append((variety, main_symbol, cur, top_oi, name))
+    note = "、".join(f"{k} {v} 品种" for k, v in sorted(used.items())) or "无"
+    if unverified:
+        note += f"；无同日证据 {unverified} 品种（跑一次 `%PY% scripts\\v2\\落地\\期货日更.py --refresh-contracts` 建立 fut_oi_daily）"
+    return bad, unverified, note
+
+
 def f6_main(con) -> tuple[str, str, list[str]]:
     r"""F6 主力自洽 —— **口径（2026-10-13 接续轮修正）**：只在**最新一个交易日**上核。
 
@@ -279,6 +374,13 @@ def f6_main(con) -> tuple[str, str, list[str]]:
     ⚠️ 这不是放松：**同日**比较才是"主力 = 当日持仓量最大者"的原意；
     `fut_contract` 只留一份快照 ⇒ 历史主力**本来就无法**用当前快照验证（要验得先把
     逐日快照累积起来，属未来工作）。判据仍能红：`test` 里 `main=True` 那条正例覆盖。
+
+    🔴 **2026-10-26 第三轮（DEF-20261026-01）**：「只在最新日上核」还不够 —— 最新**行情**日与
+    快照**不同天**时（周末/夜盘 run 会把快照刷成"晚于被核那天"），旧实现照样跨日比较 ⇒ 每周末假红
+    （实测 10-23 B/BC/LU/NR 四条）。⇒ 「主力=当日最大」这一子判据改走 `_f6_notmax` 的
+    **同日证据链**（`fut_oi_daily` → 当日 kline → 同日快照自校验），并新增 `fut_oi_daily`
+    （落地时逐日落的逐合约 OI）**把"同日"这件事变成可验证的事实**。
+    ⚠️ 覆盖面**没有变松**：本子判据的覆盖面在输出里逐日如实报（`ev_note`），且无证据时判 WARN 不是 PASS。
     """
     bad: list[str] = []
     # 🔴 2026-10-21 23:00 质检实测（**误报机理**）：`fut_main` 里有 **未来日**的行
@@ -312,19 +414,11 @@ def f6_main(con) -> tuple[str, str, list[str]]:
     """, [latest]).fetchone()[0]
     if wrongvar:
         bad.append(f"[{latest}] main_symbol 品种不匹配 {wrongvar} 条")
-    # 主力 = 同品种持仓量最大者（当日快照口径，`rule='oi_max'`）
-    notmax = con.execute("""
-        with top as (
-            select variety, max(open_interest) oi from fut.fut_contract group by 1
-        )
-        select m.variety, m.main_symbol, c.open_interest, t.oi
-        from fut.fut_main m
-        join fut.fut_contract c on c.symbol = m.main_symbol
-        join top t on t.variety = m.variety
-        where m.rule='oi_max' and c.open_interest < t.oi and m.trading_day = ?
-    """, [latest]).fetchall()
+    # 主力 = 同品种**当日**持仓量最大者（`rule='oi_max'`）—— 证据必须与 `fut_main` **同交易日**
+    notmax, unverified, ev_note = _f6_notmax(con, latest)
     if notmax:
-        bad.append(f"[{latest}] 主力非持仓量最大 {len(notmax)} 条（例 {notmax[:2]}）")
+        bad.append(f"[{latest}] 主力非持仓量最大 {len(notmax)} 条（例 "
+                   + str([(v, s, a, b) for v, s, a, b, _ in notmax[:2]]) + f"；证据 {ev_note}）")
     # ④ `prev_symbol` / `switched` 与 `main_symbol` 历史自洽（**FUT-20261014-01 的回归判据**）
     #    🔴 起因：2026-10-14 生产模式实测 —— 82 品种 × 2 天 **164 行全部** `prev_symbol == main_symbol`、
     #    `switched` 恒 false，当天真换月的 5 个品种只标对 2 个。根因是落地脚本拿
@@ -346,8 +440,14 @@ def f6_main(con) -> tuple[str, str, list[str]]:
         bad.append(f"[全历史] prev_symbol/switched 与 main_symbol 历史不符 {len(link)} 条"
                    f"（例 {[(r[0], r[1], r[3], r[4]) for r in link[:2]]}）")
     n = con.execute("select count(*) from fut.fut_main").fetchone()[0]
-    return ("FAIL" if bad else "PASS"), (f"{n} 条主力映射（最新 {latest} 自洽{_future_note}）" if not bad
-                                         else "; ".join(bad) + _future_note), bad
+    # 同日证据缺失 ⇒ **WARN（报数）**，不静默当通过、也不拿跨日证据判红（DEF-20261026-01）
+    lvl = "FAIL" if bad else ("WARN" if unverified else "PASS")
+    if bad:
+        return lvl, "; ".join(bad) + _future_note, bad
+    det = f"{n} 条主力映射（最新 {latest} 自洽{_future_note}；当日 OI 证据：{ev_note}）"
+    if unverified:
+        det += f"；⚠️ 同日持仓量证据缺 {unverified} 品种 ⇒ 该子判据未核（{ev_note}）"
+    return lvl, det, bad
 
 
 def f7_params(con) -> tuple[str, str, list[str]]:
@@ -433,6 +533,9 @@ CREATE TABLE fut_main (trading_day DATE, variety VARCHAR, main_symbol VARCHAR, s
     rule VARCHAR, oi DOUBLE, volume DOUBLE, prev_symbol VARCHAR, switched BOOLEAN, updated_at TIMESTAMP);
 CREATE TABLE fut_import_log (dataset VARCHAR, symbol VARCHAR, freq VARCHAR, trade_date DATE,
     rows BIGINT, status VARCHAR, elapsed_ms BIGINT, created_at TIMESTAMP, note VARCHAR);
+CREATE TABLE fut_oi_daily (trading_day DATE, symbol VARCHAR, variety VARCHAR, exch VARCHAR,
+    price DOUBLE, volume DOUBLE, amount DOUBLE, open_interest DOUBLE,
+    updated_at TIMESTAMP, source VARCHAR);
 CREATE TABLE fut_variety (variety VARCHAR, exch VARCHAR, name VARCHAR, multiplier DOUBLE,
     multiplier_src VARCHAR, price_tick DOUBLE, unit VARCHAR, margin_rate DOUBLE, margin_exch DOUBLE,
     margin_basis VARCHAR, night_close VARCHAR, fee_open DOUBLE, fee_close DOUBLE,
@@ -453,13 +556,28 @@ def _st_con():
 
 def _st_env(con, *, bad_day=False, dup=False, big=False, ohlc=False, ledger=False,
             main=False, param=False, partial=False, unlogged=False, stale_main=False,
-            link_bad=False, weekend_tail=False, weekend_tail_bad=False, future_main=False):
-    """造一个**最小合法集**，再按开关注入一类坏数据。"""
+            link_bad=False, weekend_tail=False, weekend_tail_bad=False, future_main=False,
+            kline_oi_bad=False, no_kline_evidence=False, oi_daily="", stale_snapshot=False):
+    """造一个**最小合法集**，再按开关注入一类坏数据。
+
+    2026-10-26（DEF-20261026-01）新增的 `F6` 同日证据夹具：
+      · 基础集里 `fut_kline` **同时**给 C2701（主力，OI 1000）与 C2705（OI 500）各一行、
+        且 `fut_main.oi` 记 **1000**（落地时记的同日值）⇒ F6 的三级证据都"可用且自洽"；
+      · `main=True`：快照/kline 里 C2705 的 OI 抬到 2000 > 主力 1000 ⇒ **F6 必须红**；
+      · `kline_oi_bad=True`：只有 **kline** 里 C2705 抬到 1500（快照仍 500）⇒ 证明 kline 证据有牙口；
+      · `no_kline_evidence=True`：不给 C2705 的 kline 行融入侵 —— 与 `stale_snapshot` 合用，
+        模拟"周末 run 把快照刷到两天后"⇒ 快照**不该**被当成证据 ⇒ 只能是 WARN（无证据），**不许判红**；
+      · `oi_daily="ok"/"bad"`：`fut_oi_daily` 有当日行且与主力一致 / 与主力冲突（次大者上限更高）。
+    """
     con.execute("DELETE FROM fut.fut_kline; DELETE FROM fut.fut_contract; DELETE FROM fut.fut_main;"
-                " DELETE FROM fut.fut_variety; DELETE FROM fut.fut_import_log")
+                " DELETE FROM fut.fut_variety; DELETE FROM fut.fut_import_log;"
+                " DELETE FROM fut.fut_oi_daily")
     # 2026-10-13（周二）为开市日；夜盘 10-12 21:05 归 10-13
     td_ok = "2026-10-13"
     td_bad = "2026-10-12"
+    # 快照时刻：正常 = 当日 17:40 落地那一刻（与 `fut_main` 同刻 ⇒ 快照可自证为同日证据）；
+    # `stale_snapshot` = 两天后（模拟周末/夜盘 run 刷新过快照 ⇒ 快照**跨日、不可用**）
+    snap_ts = datetime(2026, 10, 15, 3, 51) if stale_snapshot else datetime(2026, 10, 13, 17, 40)
     td = td_bad if bad_day else td_ok
     con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
                 ["C2701.DCE", "1m", datetime(2026, 10, 12, 21, 5), date.fromisoformat(td),
@@ -481,47 +599,70 @@ def _st_env(con, *, bad_day=False, dup=False, big=False, ohlc=False, ledger=Fals
         con.execute("INSERT INTO fut.fut_kline SELECT *, 'sina' FROM _b")
     # 周五夜盘的**周六凌晨尾巴**（FUT-DOMAIN-01 确立的口径：归**下一个开市日** = 周一 10-12）。
     # 这一对是 FUT-JUDGE-02 的回归：修前 `_expected_td` 在"非开市自然日"上给 **周五** ⇒ 正例被误判红。
-    if weekend_tail or weekend_tail_bad:
-        pass  # 见下方「账本插入之后」的块（必须同时补账本行，否则 F5 漏记判红——那是 F5 的正确行为）
-    if dup:
-        con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
-                    ["C2701.DCE", "1m", datetime(2026, 10, 12, 21, 5), date.fromisoformat(td_ok),
-                     2200.0, 2201.0, 2199.0, 2200.5, 10.0, None, 1000.0, None])
-    con.execute("INSERT INTO fut.fut_contract VALUES (?,?,?,?,?,?,?,?,?,?,?,'t')",
-                ["C2701.DCE", "C", "DCE", "玉米2701", 2200.0, 1.0, 2.2e8, 1000.0, 2300.0, 2100.0,
-                 datetime(2026, 10, 13)])
-    con.execute("INSERT INTO fut.fut_contract VALUES (?,?,?,?,?,?,?,?,?,?,?,'t')",
-                ["C2705.DCE", "C", "DCE", "玉米2705", 2250.0, 1.0, 1.0e8,
-                 (2000.0 if main else 500.0), 2400.0, 2100.0, datetime(2026, 10, 13)])
-    con.execute("INSERT INTO fut.fut_main VALUES (?,?,?,?,?,?,?,?,?,?)",
-                [date.fromisoformat(td_ok), "C", "C2701.DCE", "C2705.DCE", "oi_max",
-                 None, None, None, False, datetime(2026, 10, 13)])
-    con.execute("INSERT INTO fut.fut_variety VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                ["C", "DCE", "玉米", 10.0, "spec:exchange", 1.0, "吨/手",
-                 (0.05 if param else 0.10), 0.07, "company", "23:00", 1.2, 1.2, 1.2, "by_lot", "t",
-                 22000.0, (2500.0 if not param else 2600.0), True, "", "C2701.DCE", 2.2e8,
-                 datetime(2026, 10, 13), "t"])
-    n = con.execute("select count(*) from fut.fut_kline").fetchone()[0]
-    n = (n + 1) if ledger else n
-    con.execute("INSERT INTO fut.fut_import_log VALUES ('kline','C2701.DCE','1m',?,?, 'ok',0,?,'')",
-                [date.fromisoformat(td_ok), n, datetime(2026, 10, 13)])
-    if not ledger:
-        con.execute("INSERT INTO fut.fut_import_log VALUES ('kline','C2701.DCE','5m',?,?, 'ok',0,?,'')",
-                    [date.fromisoformat(td_ok), con.execute(
-                        "select count(*) from fut.fut_kline where freq='5m'").fetchone()[0],
-                     datetime(2026, 10, 13)])
-    con.execute("DELETE FROM fut.fut_import_log WHERE rows = 0")
-    # 周五夜盘的**周六凌晨尾巴**（FUT-DOMAIN-01 确立的口径：归**下一个开市日** = 周一 10-12）。
-    # 这一对是 FUT-JUDGE-02 的回归：修前 `_expected_td` 在"非开市自然日"上给 **周五** ⇒ 正例被误判红。
-    # ⚠️ 必须**连账本行一起补**（否则 F5 的「湖内有、账本没有 ⇒ 漏记」会正确地判红；
-    #    那是 F5 在正常工作，不是被测行为）。freq 用 1m 以免扰动夹具里 5m 的算术约定。
+    # ⚠️ 账本行由下方「逐组账本」统一补（否则 F5 的「湖内有、账本没有 ⇒ 漏记」会正确地判红；
+    #    那是 F5 在正常工作，不是被测行为）。
     if weekend_tail or weekend_tail_bad:
         tail_td = date.fromisoformat("2026-10-09" if weekend_tail_bad else "2026-10-12")
         con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
                     ["C2701.DCE", "1m", datetime(2026, 10, 10, 0, 5), tail_td,
                      2200.0, 2201.0, 2199.0, 2200.5, 10.0, None, 1000.0, None])
-        con.execute("INSERT INTO fut.fut_import_log VALUES ('kline','C2701.DCE','1m',?,1,'ok',0,?,'')",
-                    [tail_td, datetime(2026, 10, 13)])
+    if dup:
+        con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
+                    ["C2701.DCE", "1m", datetime(2026, 10, 12, 21, 5), date.fromisoformat(td_ok),
+                     2200.0, 2201.0, 2199.0, 2200.5, 10.0, None, 1000.0, None])
+    con.execute("INSERT INTO fut.fut_contract VALUES (?,?,?,?,?,?,?,?,?,?,?,'t')",
+                ["C2701.DCE", "C", "DCE", "玉米2701", 2200.0, 1.0, 2.2e8,
+                 (1200.0 if stale_snapshot else 1000.0), 2300.0, 2100.0,
+                 snap_ts])
+    con.execute("INSERT INTO fut.fut_contract VALUES (?,?,?,?,?,?,?,?,?,?,?,'t')",
+                ["C2705.DCE", "C", "DCE", "玉米2705", 2250.0, 1.0, 1.0e8,
+                 (2000.0 if main else 500.0), 2400.0, 2100.0, snap_ts])
+    con.execute("INSERT INTO fut.fut_main VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [date.fromisoformat(td_ok), "C", "C2701.DCE", "C2705.DCE", "oi_max",
+                 1000.0, None, None, False, datetime(2026, 10, 13)])
+    # 🔴 F6 的同日证据（2026-10-26 DEF-20261026-01）：**当日** kline 里给次主力一行，
+    #    OI 与快照/落地时刻一致 ⇒ 三级证据链里 ② 可用；`kline_oi_bad` 时只把 kline 抬高（快照不动）
+    #    ⇒ 用来证明「kline 证据自己也能判红」。`no_kline_evidence` 时**不给**这行（只剩快照/oi_daily）。
+    if not no_kline_evidence:
+        con.execute("INSERT INTO fut.fut_kline VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'sina')",
+                    ["C2705.DCE", "1m", datetime(2026, 10, 12, 21, 6), date.fromisoformat(td),
+                     2250.0, 2251.0, 2249.0, 2250.5, 10.0, None,
+                     (1500.0 if kline_oi_bad else (2000.0 if main else 500.0)), None])
+    # `fut_oi_daily`（落地时逐日落的逐合约 OI）：`ok` = 与主力一致；`bad` = 次主力更高
+    if oi_daily:
+        hi = 2000.0 if (oi_daily == "bad" or main) else 500.0
+        rows = [{"trading_day": date.fromisoformat(td_ok), "symbol": "C2701.DCE", "variety": "C",
+                 "exch": "DCE", "price": 2200.0, "volume": 1.0, "amount": 2.2e8,
+                 "open_interest": 1000.0, "updated_at": snap_ts, "source": "t"},
+                {"trading_day": date.fromisoformat(td_ok), "symbol": "C2705.DCE", "variety": "C",
+                 "exch": "DCE", "price": 2250.0, "volume": 1.0, "amount": 1.0e8,
+                 "open_interest": hi, "updated_at": snap_ts, "source": "t"}]
+        con.register("_oid", __import__("pandas").DataFrame(rows))
+        con.execute("INSERT INTO fut.fut_oi_daily SELECT * FROM _oid")
+        con.unregister("_oid")
+    con.execute("INSERT INTO fut.fut_variety VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ["C", "DCE", "玉米", 10.0, "spec:exchange", 1.0, "吨/手",
+                 (0.05 if param else 0.10), 0.07, "company", "23:00", 1.2, 1.2, 1.2, "by_lot", "t",
+                 22000.0, (2500.0 if not param else 2600.0), True, "", "C2701.DCE", 2.2e8,
+                 datetime(2026, 10, 13), "t"])
+    con.execute("DELETE FROM fut.fut_import_log WHERE rows = 0")
+    # 账本：按 **(symbol, freq, trading_day) 逐组**记 ok，行数取自库内实际（2026-10-26 改）——
+    # 原先只给 C2701/1m 记一行"全库行数"，夹具一旦多一个合约/频次就与 F5 的口径打架。
+    # 只补**账本里还没有的键**（`partial` 那类在途行留给它自己，尾部 `unlogged` 故意漏记）。
+    con.execute("""
+        INSERT INTO fut.fut_import_log
+        SELECT 'kline', k.symbol, k.freq, k.trading_day, count(*), 'ok', 0,
+               TIMESTAMP '2026-10-13 17:40:00', ''
+        FROM fut.fut_kline k
+        WHERE NOT EXISTS (SELECT 1 FROM fut.fut_import_log l
+                          WHERE l.symbol = k.symbol AND l.freq = k.freq
+                            AND l.trade_date = k.trading_day)
+        GROUP BY k.symbol, k.freq, k.trading_day
+    """)
+    if ledger:      # 只把主力那条 1m 账本行 +1 ⇒ F5 的「ok 日行数不符」必须判红
+        con.execute("UPDATE fut.fut_import_log SET rows = rows + 1"
+                    " WHERE symbol='C2701.DCE' AND freq='1m' AND trade_date=?",
+                    [date.fromisoformat(td_ok)])
     # ── 在途日（2026-10-13 接续轮加的夹具）：夜盘/盘中跑过一次 ⇒ 账本记 `partial` ──
     #    这是**设计内的合法状态**（`logged_days` 只认 ok ⇒ 下次重取）⇒ F5 **不许**因此判红。
     if partial:
@@ -579,6 +720,18 @@ def self_test() -> int:
         ("湖内有账本没有（漏记）⇒ F5 红", {"unlogged": True}, [("F5", "FAIL")]),
         ("在途日（账本 partial）⇒ F5 **不**判红", {"partial": True}, []),
         ("主力非持仓量最大 ⇒ F6 红", {"main": True}, [("F6", "FAIL")]),
+        # ── 2026-10-26（DEF-20261026-01）F6 同日证据链的四条自证（两正两反）───────────────
+        # ① 只有 kline 证据能动（快照仍说次主力 500 < 主力 1000）⇒ 证明 kline 那一级真有牙口
+        ("kline 当日 OI 显示次主力更大 ⇒ F6 红（不只看快照）",
+         {"kline_oi_bad": True}, [("F6", "FAIL")]),
+        # ② `fut_oi_daily` 与主力冲突 ⇒ 红（新增表也是 fail-closed，不是装饰）
+        ("fut_oi_daily 显示次主力更高 ⇒ F6 红", {"oi_daily": "bad"}, [("F6", "FAIL")]),
+        # ③ `fut_oi_daily` 与主力一致、快照被刷到两天后 ⇒ **不许**判红（跨日证据不可用）
+        ("快照跨日 + fut_oi_daily 一致 ⇒ F6 不判红",
+         {"oi_daily": "ok", "stale_snapshot": True, "no_kline_evidence": True}, []),
+        # ④ 三级证据全无（快照跨日 + 无 kline + 无 oi_daily）⇒ **WARN 报数**，不许红也不许绿
+        ("无任何同日证据 ⇒ F6 为 WARN（报数，不判红也不当通过）",
+         {"stale_snapshot": True, "no_kline_evidence": True}, [("F6", "WARN")]),
         # 2026-10-21 23:00：fut_main 里存在**未来日**行（生产 2026-12-31 · 82 品种）⇒ 旧口径取
         # max(trading_day) 会假红。修好后：未来日行**不许**把 F6 判红；但真实最新日错了仍须判红。
         ("未来日主力行（2026-12-31 非最大）⇒ F6 **不**判红", {"future_main": True}, []),

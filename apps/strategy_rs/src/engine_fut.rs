@@ -449,6 +449,17 @@ impl FutStore {
 
         // ② decisions（按 action 值域 fail-closed：未知 action 直接拒，不许当 buy —— 加密域踩过）
         let dcols = cols("d")?;
+        // 🔴 **决策能力列消费矩阵**（DEF-20261026-08，2026-10-26）：
+        //    本引擎的 `FutDecision` 只有 5 字段（time/action/qty/frac/reduce_only/step），
+        //    **不读 `weight`/`leverage`/`close_frac`**。原先这三列出现时**静默丢弃**
+        //    ⇒ 仓位按 `qty`/`frac`/`size_fraction` 另算，而报告一切正常（假读数）。
+        //    现在一律 `bad_args`（矩阵本体在 `input::DECISION_FIELD_SPECS`，三域共用一份）。
+        //    实测（2026-10-26 探针）：存量期货 `decisions_final.parquet` 都不带这三列 ⇒ 零误伤。
+        let present: Vec<&str> = dcols.iter().map(|s| s.as_str()).collect();
+        // 🔴 **decisions 列白名单**（DEF-20261026-20）：契约外的列（`stop_loss` 之类）⇒ `bad_args`，
+        //    与下面那条「能力列消费矩阵」是**两套独立判据**（开放集合 vs 封闭集合）。
+        crate::input::check_decision_contract_columns(&dcols)?;
+        crate::input::check_decision_columns(crate::input::DecisionDomain::Fut, &present)?;
         let opt = |name: &str, ty: &str| -> String {
             if dcols.iter().any(|x| x == name) {
                 format!("CAST({name} AS {ty})")
@@ -1316,6 +1327,124 @@ mod tests {
     fn spec_row() -> Vec<&'static str> {
         // 类螺纹：乘数 10、tick 1、保证金 10%、开/平昨 1 元/手（按手）、平今缺档
         vec!["'T1.X',10.0,1.0,0.10,1.0,1.0,NULL,'by_lot'"]
+    }
+
+    /// **DEF-20261026-20 判据（期货侧，端到端能变红）**：decisions 带契约外列 ⇒
+    /// `FutStore::open` 必须 `bad_args` 点名；诊断列 `c000_hold_days` ⇒ 放行（存量 sweep 产物
+    /// 就带这种列 —— 实测 4210 份 decisions 里 9 份）。
+    ///
+    /// **能变红**：删掉 `FutStore::open` 里那句 `check_decision_contract_columns` ⇒ 红。
+    #[test]
+    fn unknown_decision_column_is_rejected_and_named() {
+        // ① 契约外列 ⇒ 拒跑并点名
+        let dir = tmpdir("fut_stoploss");
+        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0,0.15"];
+        let (b, d, s) = fixture_with_dec_cols(
+            &dir,
+            "ts_code, time, action, qty, frac, reduce_only, step, stop_loss",
+            &dec,
+        );
+        let e = FutStore::open(&b, &d, &s).expect_err("契约外列必须拒跑");
+        assert!(e.starts_with("bad_args:"), "{e}");
+        assert!(e.contains("stop_loss"), "文案必须点名该列：{e}");
+        std::fs::remove_dir_all(&dir).ok();
+
+        // ② 诊断列 `c000_hold_days`（sweep 变体列）⇒ 放行，且不影响成交
+        let dir = tmpdir("fut_diagcol");
+        let (b, d, s) = fixture_with_dec_cols(
+            &dir,
+            "ts_code, time, action, qty, frac, reduce_only, step, c000_hold_days",
+            &["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0,5"],
+        );
+        let store = FutStore::open(&b, &d, &s).expect("诊断列必须放行（存量 sweep 产物就带它）");
+        let mut cfg = FutCfg::default();
+        cfg.capital = 10_000.0;
+        cfg.slippage_ticks = 0.0;
+        let sum = run(&store, &cfg).expect("run");
+        assert_eq!(sum.trades.len(), 1, "{:?}", sum.trades);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 造一份 **decisions 列清单可自定义** 的 fixture（DEF-20261026-08 负例用）
+    fn fixture_with_dec_cols(
+        dir: &std::path::Path,
+        dec_cols: &str,
+        dec: &[&str],
+    ) -> (String, String, String) {
+        let con = C2::open_in_memory().unwrap();
+        let b = dir.join("bars.parquet");
+        let d = dir.join("decisions.parquet");
+        let s = dir.join("specs.parquet");
+        for (path, cols, body) in [
+            (
+                &b,
+                "ts_code, time, trading_day, open, high, low, close, vol, in_universe",
+                &vec![
+                    "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3010.0,2990.0,3000.0,10.0,true",
+                    "'T1.X','2026-10-13 09:01:00','20261013',3000.0,3010.0,2990.0,3005.0,10.0,true",
+                ][..],
+            ),
+            (&d, dec_cols, dec),
+            (
+                &s,
+                "symbol, multiplier, price_tick, margin_rate, fee_open, fee_close, \
+                 fee_close_today, fee_mode",
+                &spec_row()[..],
+            ),
+        ] {
+            let p = q(&path.to_string_lossy());
+            let rows: Vec<String> = body.iter().map(|r| format!("({r})")).collect();
+            let sql = format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v({cols})) TO '{p}' (FORMAT PARQUET)",
+                rows.join(",")
+            );
+            con.execute(&sql, []).unwrap();
+        }
+        (
+            b.to_string_lossy().into_owned(),
+            d.to_string_lossy().into_owned(),
+            s.to_string_lossy().into_owned(),
+        )
+    }
+
+    /// **DEF-20261026-08 判据（负例，能变红）**：期货 decisions 带 `weight` / `leverage` /
+    /// `close_frac` 列 ⇒ `bad_args`（文案点名**期货 + 列名 + 替代写法**）。
+    ///
+    /// 修前实测：`engine_fut.rs` 全文 "weight" 出现 **0 次**（`FutDecision` 只有 5 字段），
+    /// 决策列被静默丢弃 ⇒ 仓位按 `qty`/`frac`/`size_fraction` 另算，而报告一切正常。
+    ///
+    /// **能变红**：把 `input::DECISION_FIELD_SPECS` 里 `weight` 的 `fut` 改成 `true`
+    /// （= 假装期货消费 weight）⇒ 本用例立刻红。
+    #[test]
+    fn unsupported_decision_columns_are_rejected_not_silently_dropped() {
+        for (col, alt) in [
+            ("weight", "qty"),
+            ("leverage", "margin_rate"),
+            ("close_frac", "frac"),
+        ] {
+            let dir = tmpdir(&format!("fut_dec_{col}"));
+            let cols = format!("ts_code, time, action, qty, frac, reduce_only, step, {col}");
+            // 第 8 列（该能力列）给个真值 —— 证明"给了也不许当没看见"
+            let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0,0.5"];
+            let (b, d, s) = fixture_with_dec_cols(&dir, &cols, &dec);
+            let e = FutStore::open(&b, &d, &s)
+                .expect_err(&format!("期货不消费 {col} ⇒ 必须 bad_args，不许静默丢弃"));
+            assert!(e.starts_with("bad_args:"), "{col}: {e}");
+            assert!(e.contains(col), "{col}: 文案须点名列名: {e}");
+            assert!(e.contains("期货"), "{col}: 文案须点名域: {e}");
+            assert!(e.contains(alt), "{col}: 文案须给替代写法（含 {alt}）: {e}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        // 对照组：**不带**这三列 ⇒ 正常打开（防"一刀切拒掉所有决策文件"）
+        let dir = tmpdir("fut_dec_ok");
+        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
+        let (b, d, s) = fixture_with_dec_cols(
+            &dir,
+            "ts_code, time, action, qty, frac, reduce_only, step",
+            &dec,
+        );
+        FutStore::open(&b, &d, &s).expect("不带未支持列时必须放行");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// **单日手算对拍**：开仓 → 次日平仓，逐项与手算值核对。

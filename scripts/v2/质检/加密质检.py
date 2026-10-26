@@ -45,6 +45,11 @@ r"""
                               判据有而产线无 = 该档**没人维护**（2026-10-15 的 30m，只有 29 只）。
                               **不连库**（源码 AST 解析；不 import —— 落地脚本模块级会开日志
                               运行段 ⇒ 会撞日志域 L7），故库挂不上时它也照样给结论。
+    C11 频段水位/池齐整度     （2026-10-26，DEF-20261024-05）C1~C10 都看不见"同一天入库的各频段
+                              水位不齐 + 策略池 5m 逐时刻覆盖不全" ⇒ 40 只取交集只剩 87 根。
+                              a) 逐 freq 的 `max(ts)` 与 `1m` 差 ≤ 26h（1d 允许超前）；
+                              b) 策略池（策略文件里 `crypto:` 清单的众数，现 40 只）① 逐只 5m 末根
+                                 落后该标的 1m ≤ 26h；② 近 20 天池内**全齐**时刻占比 ≥ 99%
 
 用法：
     python 加密质检.py                 # 离线全检（秒级）
@@ -54,7 +59,7 @@ r"""
     python 加密质检.py --online --funding-xcheck 5 # 资金费对拍抽样只数（缺省 2）
     python 加密质检.py --no-baseline   # 不读不写"缺口收敛"基线（纯只读跑一次；收敛判据本次未验）
     python 加密质检.py --selftest      # 离线判据自证（C3 缺口分档+收敛 / C7 覆盖 / C4 资金费结构 /
-                                       #   C4b 点级完整性 / C9 周期契约 / C10 标记价可用率，不连库）
+                                       #   C4b 点级完整性 / C9 周期契约 / C10 标记价可用率 / C11 齐整度，不连库）
 """
 from __future__ import annotations
 
@@ -1121,6 +1126,119 @@ def c10_funding_mark_price(con, rep: Report) -> None:
     rep.add("C10", "资金费标记价可用率", got["status"], detail + "；" + fix)
 
 
+# ---------------------------------------------------------------- C11 频段水位 / 5m 齐整度
+#
+# 🔴 2026-10-26 新增（缺陷单 DEF-20261024-05）：C1~C10 全绿过，而**同一天入库的各频段水位差 1~2 天**、
+#   40 只策略池的 5m 逐时刻覆盖率只有 82.7%（20 天窗口 4418/5345），下游 `replay_parity.py`
+#   取 40 只交集只剩 **87 根** ⇒ "分钟级多标的"策略在库内根本跑不出正确读数，而**没有任何判据看见**。
+#   两条子判据（都按"**当日同源**"口径，不与自然日/墙体时间纠缠）：
+#     C11a 频段水位：每个 freq 的 `max(ts)` 与 `1m` 的 `max(ts)` 差 ≤ 26h（逐个 freq 报，1d 允许超前）
+#     C11b 策略池齐整度：① **逐只** 5m 末根落后该标的 1m 末根 ≤ 26h；
+#                        ② 池内**全齐**时刻占"池内出现过的时刻" ≥ 99%
+#   ⚠️ 阈值 26h 与 99% 来自缺陷单验收，**不许为了变绿下调**（要先补数据，见 detail 里的补数命令）。
+
+C11_FREQ_LAG_H = 26.0          # 频段水位 vs 1m 的容差（小时）
+C11_COVER_MIN = 0.99           # 策略池"全齐时刻"占比下限
+C11_WINDOW_DAYS = 20           # 齐整度回看窗口（与缺陷单验收同窗）
+
+
+def strategy_pool(limit: int = 40, root=None) -> list:
+    """**策略池** = `apps\\strategy\\examples\\crypto\\*.py` 里出现**次数最多**的 `crypto:` 清单。
+
+    为什么要从策略文件里取（而不是在判据里写死一份 40 只）：缺陷单的原话是"**策略池** 40 只"，
+    写死一份就是又造一个会漂的第二事实源（策略换池 ⇒ 判据还在核旧池，静默假绿）。
+    取"众数"是机械口径：当前 8 个加密策略里 7 个共用同一份 40 只清单，众数 = 它。
+    读不到（目录/正则变了）⇒ 返回 `[]`，C11b 记 **SKIP 并说明**（不当通过）。
+    """
+    import glob                                                     # noqa: PLC0415
+    import re                                                       # noqa: PLC0415
+    from pathlib import Path as _P                                  # noqa: PLC0415
+    base = root or (_P(__file__).resolve().parents[3] / "apps" / "strategy"
+                    / "examples" / "crypto")
+    cnt: dict = {}
+    for p in sorted(glob.glob(str(base / "*.py"))):
+        try:
+            txt = open(p, encoding="utf-8", errors="ignore").read()
+        except OSError:
+            continue
+        for m in re.finditer(r'"universe"\s*:\s*\[(.*?)\]\s*,', txt, re.S):
+            mm = re.search(r"crypto:([^\"']+)", m.group(1))
+            if not mm:
+                continue
+            syms = tuple(s.strip() for s in mm.group(1).split(",") if s.strip())
+            if len(syms) >= 10:                      # 忽略"只有 1~3 只"的 demo/最小例
+                cnt[syms] = cnt.get(syms, 0) + 1
+    if not cnt:
+        return []
+    best = max(cnt.items(), key=lambda kv: (kv[1], len(kv[0])))[0]
+    return list(best)[:limit]
+
+
+def c11_freq_coverage(con, rep: Report, *, pool=None) -> None:
+    """C11：频段水位（a）+ 策略池 5m 齐整度（b）。见上方常量区的来由。"""
+    wm = kline_watermarks(con)              # {(symbol, freq): max(ts)}
+    per_freq: dict = {}
+    for (_s, _f), _t in wm.items():
+        if _t and (_f not in per_freq or _t > per_freq[_f]):
+            per_freq[_f] = _t
+    base = per_freq.get("1m")
+    if not base:
+        rep.add("C11a", "频段水位（vs 1m）", "SKIP", "库里没有 1m 数据 ⇒ 无从对表")
+        return
+    lag, bad = {}, []
+    for f, mx in sorted(per_freq.items()):
+        h = (base - mx).total_seconds() / 3600.0      # >0 = 落后于 1m；1d 常超前 ⇒ 负值
+        lag[f] = round(h, 1)
+        if h > C11_FREQ_LAG_H:
+            bad.append(f"{f} 落后 {h:.1f}h")
+    det = f"1m={base}；逐频段滞后(h) " + " ".join(f"{k}:{v}" for k, v in lag.items())
+    fix = ("补数：`%PY% scripts\\v2\\落地\\加密日更.py --symbols all --freqs \"<落后档>\" "
+           f"--start <该档末根+1天> --from-raw`（原始层若在；否则先 --raw-only 同窗口）")
+    rep.add("C11a", "频段水位（vs 1m）", "FAIL" if bad else "PASS",
+            (det + "；超容差：" + "、".join(bad) + f"（容差 {C11_FREQ_LAG_H:.0f}h）；" + fix)
+            if bad else det)
+
+    pool = [s.upper() for s in (pool or strategy_pool())]
+    if not pool:
+        rep.add("C11b", "策略池 5m 齐整度", "SKIP",
+                "读不到策略池（`apps\\strategy\\examples\\crypto\\*.py` 的 `crypto:` 清单）"
+                "⇒ 本判据本次未核（不当通过）")
+        return
+    # ① 逐只：5m 末根 vs 该标的**自己的** 1m 末根（同源同标的，不用全局水位）
+    stale = []
+    for sym in pool:
+        m5 = wm.get((sym, "5m"))
+        m1 = wm.get((sym, "1m"))
+        if m1 is None:
+            continue                     # 该标的没有 1m ⇒ 由 C7 覆盖判据管，这里不重复报
+        if m5 is None:
+            stale.append(f"{sym}(无5m)")
+        elif (m1 - m5).total_seconds() / 3600.0 > C11_FREQ_LAG_H:
+            stale.append(f"{sym}(5m 落后 {(m1 - m5).total_seconds() / 3600.0:.0f}h)")
+    # ② 逐时刻：池内**全齐**的时刻占比（窗口 = 1m 水位往回 C11_WINDOW_DAYS 天）
+    lit = ",".join("'" + s.replace("'", "''") + "'" for s in pool)
+    lo = base - __import__("datetime").timedelta(days=C11_WINDOW_DAYS)
+    full = con.execute(f"""
+        select count(*) from (select ts from kline where freq='5m' and symbol in ({lit})
+                              and ts >= ? group by ts having count(distinct symbol) = ?)
+    """, [lo, len(pool)]).fetchone()[0]
+    union = con.execute(f"""
+        select count(distinct ts) from kline where freq='5m' and symbol in ({lit}) and ts >= ?
+    """, [lo]).fetchone()[0]
+    cov = (full / union) if union else 0.0
+    bad2 = (cov < C11_COVER_MIN) or bool(stale)
+    det = (f"池 {len(pool)} 只（策略 `crypto:` 众数清单）；近 {C11_WINDOW_DAYS} 天"
+           f"全齐时刻 {full:,}/{union:,} = {cov:.1%}（下限 {C11_COVER_MIN:.0%}）；"
+           f"末根落后 >{C11_FREQ_LAG_H:.0f}h 的 {len(stale)} 只")
+    if stale:
+        det += "，例：" + "、".join(stale[:6])
+    if bad2:
+        det += ("；下游后果：池内取交集后序列被削（实测 replay_parity 只剩 87 根）。"
+                "补数：`%PY% scripts\\v2\\落地\\加密日更.py --symbols all --freqs \"5m\" "
+                f"--start <池内最早缺日> --from-raw`")
+    rep.add("C11b", "策略池 5m 齐整度", "FAIL" if bad2 else "PASS", det)
+
+
 # ---------------------------------------------------------------- C5 统计类内部一致
 
 def c5_internal(con, rep: Report) -> None:
@@ -1786,6 +1904,76 @@ def _selftest_db_cases() -> list:
     ]
 
 
+def _selftest_c11_cases() -> list:
+    """C11 的**库上能变红**回归（DEF-20261024-05）：内存 DuckDB 里造两种现场。
+
+    ① **齐整**：3 只池标的的 5m / 1m 末根一致、逐时刻全覆盖 ⇒ C11a/C11b 必须 PASS；
+    ② **不齐（缺陷单现场）**：某只池标的的 5m 末根比它自己的 1m 落后 52h（= BTCUSDT 的真实形状）、
+       且 5m 有一段整块缺 ⇒ C11b **必须 FAIL 并点名该标的**；另把 15m 水位后退 30h ⇒ C11a **必须 FAIL**。
+    负例化身：把 `C11_FREQ_LAG_H` 调大到 100 / 把 `C11_COVER_MIN` 调低到 0.1 ⇒ ② 会变绿 ⇒ 本项判红。
+    """
+    import datetime as _dt                                           # noqa: PLC0415
+    import duckdb as _dd                                             # noqa: PLC0415
+    cases: list = []
+    base = _dt.datetime(2026, 10, 24, 23, 55)
+
+    def _mk(sym, freq, rows):
+        return [(sym, freq, ts) for ts in rows]
+
+    def _build(*, broken: bool):
+        con = _dd.connect()
+        con.execute("CREATE TABLE kline (symbol VARCHAR, freq VARCHAR, ts TIMESTAMP, "
+                    "open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, "
+                    "quote_volume DOUBLE, trades BIGINT, taker_buy DOUBLE, taker_sell DOUBLE)")
+        ins = []
+        pool = ["AAAUSDT", "BBBUSDT", "CCCUSDT"]
+        n5 = 60                                     # 近 5 小时 × 12 = 60 根 5m
+        ts5 = [base - _dt.timedelta(minutes=5 * i) for i in range(n5)][::-1]
+        for s in pool:
+            # 1m：完整（每只都有，末根 = base）
+            ts1 = [base - _dt.timedelta(minutes=i) for i in range(300)][::-1]
+            for t in ts1:
+                ins.append((s, "1m", t))
+            use = ts5
+            if broken and s == "AAAUSDT":
+                # 🔴 缺陷现场：5m 末根落后 52h + 中间断一段
+                use = [t - _dt.timedelta(hours=52) for t in ts5 if t <= ts5[-20]]
+            for t in use:
+                ins.append((s, "5m", t))
+        for r in ins:
+            con.execute("INSERT INTO kline (symbol, freq, ts) VALUES (?,?,?)", list(r))
+        if broken:      # 15m 水位后退 30h ⇒ C11a 必须红（齐整那组不许有这行）
+            con.execute("INSERT INTO kline (symbol, freq, ts) VALUES ('AAAUSDT','15m',?)",
+                        [base - _dt.timedelta(hours=30)])
+        else:
+            con.execute("INSERT INTO kline (symbol, freq, ts) VALUES ('AAAUSDT','15m',?)", [base])
+        return con
+
+    for label, broken, want_a, want_b in (
+            ("C11① 齐整（3 只池标的 5m/1m 末根一致 + 全齐）⇒ a/b 都 PASS", False, "PASS", "PASS"),
+            ("C11② 现场（5m 落后 52h + 15m 后退 30h）⇒ a/b 都必须 FAIL", True, "FAIL", "FAIL")):
+        con = _build(broken=broken)
+        rep = Report()
+        try:
+            c11_freq_coverage(con, rep, pool=["AAAUSDT", "BBBUSDT", "CCCUSDT"])
+        finally:
+            con.close()
+        got = {c["id"]: c["status"] for c in rep.checks}
+        det = {c["id"]: c["detail"] for c in rep.checks}
+        hit = (got.get("C11a") == want_a and got.get("C11b") == want_b
+               and (want_b != "FAIL" or "AAAUSDT" in det.get("C11b", "")))
+        cases.append((label, hit, f"a={got.get('C11a')} b={got.get('C11b')}"))
+    # 阈值不许被调松（调松 ⇒ ② 会变绿 ⇒ 本项红）
+    cases.append(("C11③ 阈值没被放宽（26h / 99%）",
+                  C11_FREQ_LAG_H <= 26.0 and C11_COVER_MIN >= 0.99,
+                  f"lag={C11_FREQ_LAG_H}h cover_min={C11_COVER_MIN:.0%}"))
+    # 策略池解析：当前 8 个加密策略里 7 个共用同一份 40 只清单 ⇒ 必须解出 40 只
+    pool = strategy_pool()
+    cases.append(("C11④ 策略池解析 = 40 只（策略文件 `crypto:` 清单众数；解不到 ⇒ b 会记 SKIP）",
+                  len(pool) == 40, f"n={len(pool)}"))
+    return cases
+
+
 def selftest() -> int:
     """离线判据自证（**不连库、不联网、秒级**）：C7 覆盖 + C4 资金费结构。
 
@@ -2202,6 +2390,9 @@ def selftest() -> int:
     #   · 重复行出现在**最后一块**（25 只 × C2_CHUNK=20 ⇒ 2 块）⇒ 少扫一块就漏 ⇒ 必须 FAIL；
     #   · 缺一天 / 根数不足 / 账本 ok 的缺口 ⇒ 三个桶各自必须判红（口径不许放宽）。
     cases += _selftest_db_cases()
+    # C11（2026-10-26，DEF-20261024-05）：频段水位 + 策略池齐整度 —— 内存库里搭一份
+    # "5m 逐标的不齐"的现场，判据**必须变红**（这是本单唯一能反复证明"判据有牙口"的方式）。
+    cases += _selftest_c11_cases()
 
     bad = 0
     out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")
@@ -2284,6 +2475,10 @@ def main(argv: list) -> int:
                  cid="C7", cname="水位新鲜度")
         rep.step("c7_symbol_staleness", c7_symbol_staleness, con, rep, wmax=_wm,
                  cid="C7", cname="逐标的水位落后")  # DEF-20261017-03：**逐标的**水位（全局水位看不见落后标的）
+    # C11（2026-10-26，DEF-20261024-05）：频段间水位差 + 策略池 5m 逐时刻齐整度 ——
+    # C1~C10 全绿过而"40 只取交集只剩 87 根"，因为**没有任何判据看过这件事**。
+    rep.step("c11_freq_coverage", c11_freq_coverage, con, rep,
+             cid="C11", cname="频段水位 / 策略池齐整度")
     if online:
         rep.step("c8_online", c8_online, con, rep, symbols, seed, funding_n,
                  cid="C8", cname="抽样对拍")

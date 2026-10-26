@@ -199,8 +199,44 @@ _HOOKS_INSTALLED = False
 _ORIG_EXCEPTHOOK = None
 
 
+class LogDirError(ValueError):
+    """日志根非法（**相对路径** / **仿冒盘符冒号**）—— fail-closed：宁可整体报错，也不写到 cwd 下。"""
+
+
+#: "仿冒盘符冒号"家族：全角 `：`(U+FF1A) / 私用区 `\uF03A` / 小型 `﹕`(U+FE55) / 修饰 `꞉`(U+A789)。
+#: 实测（2026-10-26）：`Path("E：\\A-data\\logs")` 的 `is_absolute()=False`、`drive=''`
+#: ⇒ 被当成**相对路径** ⇒ 在 cwd（仓根）下造出畸形目录树。2026-10-23 仓根真长出来一个
+#: 名字是 `E` + U+F03A 的目录，里面是 `E：\A-data\logs\...` 的 7 个 `.jsonl.tmp`（DEF-20261023-11）。
+_FAKE_DRIVE_COLON = ("\uff1a", "\uf03a", "\ufe55", "\ua789")
+
+
 def _log_dir(root=None) -> Path:
-    return Path(root or os.environ.get("ADATA_LOG_DIR") or DEFAULT_DIR)
+    """日志根解析 —— **只收绝对路径**，且不许含仿冒盘符冒号（DEF-20261023-11）。
+
+    修前：`return Path(root or os.environ.get("ADATA_LOG_DIR") or DEFAULT_DIR)` —— **不做任何校验**。
+    畸形来源未定位（外部调用把 `E：` 当相对路径传进来，或 GBK 解码把全角冒号变成 U+F03A），
+    但**根因是结构性的**：`Path()` 对这类字符串**不报错**，写入侧也没有"必须绝对"的断言，
+    于是"换个 cwd 就写到别处"在主路径上是**可能存在**的（本次恰好落在仓根）。
+
+    ⇒ 现在 fail-closed：**相对路径 / 仿冒冒号 / 空串**一律抛 `LogDirError`，绝不静默落到 cwd。
+    调用方：写入侧 `setup()` 直接冒泡（脚本启动即失败，比"写错地方"便宜得多）；
+    CLI 侧 `_cli_main` 转成 `bad_args` rc=2。
+    """
+    raw = root if root is not None else (os.environ.get("ADATA_LOG_DIR") or DEFAULT_DIR)
+    s = str(raw)
+    bad = [c for c in _FAKE_DRIVE_COLON if c in s]
+    if bad:
+        raise LogDirError(
+            "日志根含**仿冒盘符冒号** " + str([hex(ord(c)) for c in bad]) + f"（{s!r}）"
+            " —— Windows 盘符必须用半角 ':'；这类字符会被 Path 当成相对路径，"
+            "于是在 cwd 下造出畸形目录（2026-10-23 仓根 `E` + U+F03A 事故）")
+    p = Path(s)
+    if not p.is_absolute():
+        raise LogDirError(
+            f"日志根必须是**绝对路径**（得到 {s!r}）—— 相对路径按 cwd 解析，"
+            "换个工作目录就会写到别处（DEF-20261023-11 的根因）；"
+            f"仓内缺省应为 {DEFAULT_DIR}，或显式设 ADATA_LOG_DIR 为绝对路径")
+    return p
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -2389,6 +2425,63 @@ def _max_files_opt(sub: str, opts) -> int:
         raise SystemExit(2)
 
 
+#: 各数值旗标的**值域说明**（子命令级帮助与值域报错**共用一份** ⇒ 不会"帮助说 1-365、代码收 -1"）
+_VALUE_DOMAIN = {
+    "--days": "整数 ≥1（窗口天数）",
+    "--limit": "整数 ≥1（最多显示条数）",
+    "-n": "整数 ≥1（追最新几条）",
+    "--max-files": "整数 ≥1（单日文件数上限，防仪器出量程）",
+    "--keep-days": "整数 ≥1（保留天数；0 会清空历史，显式拒绝）",
+    "--total-gb": "数值 >0（总量上限，GB）",
+    "--max-age": "数值 ≥0（秒；0 = 不设门槛，见旧即封）",
+}
+
+
+def _num_opt(sub: str, opts, key: str, default, cast=int, minimum=None):
+    """**值域错 ⇒ rc=2 bad_args**（DEF-20261023-05 C）。
+
+    修前：`int(opts.get("--days"))` 抛 ValueError ⇒ 一路冒到 `_cli_main` 的兜底
+    `except Exception` ⇒ **rc=3**「内部错误」+ Python traceback。
+    但"我参数敲错"与"工具坏了"必须能区分（`CLI接口规范` 退出码语义）——
+    格式/值域错 = **rc=2**，rc=3 只留真正的内部错。
+    """
+    raw = opts.get(key)
+    if raw is None:
+        return default
+    _kind = {int: "整数", float: "数值"}.get(cast, getattr(cast, "__name__", "数"))
+    try:
+        v = cast(raw)
+    except (TypeError, ValueError):
+        print("bad_args: logs " + sub + " " + key + " 必须是" + _kind +
+              "（得到 " + repr(raw) + "；" + _VALUE_DOMAIN.get(key, "") + "）", file=sys.stderr)
+        raise SystemExit(2)
+    if minimum is not None and v < minimum:
+        print("bad_args: logs " + sub + " " + key + " 必须 ≥" + str(minimum) +
+              "（得到 " + repr(raw) + "；" + _VALUE_DOMAIN.get(key, "") + "）", file=sys.stderr)
+        raise SystemExit(2)
+    return v
+
+
+def _sub_usage(sub: str) -> str:
+    """子命令级帮助（**从 `SUBCOMMANDS` + `KNOWN` 机械生成**，与解析器同源 ⇒ 不会漂移）。
+
+    DEF-20261023-05 C'：修前 `logs --help` / `logs list --help` / `logs tail --help`
+    **三者逐字节相同**（都是整份模块 docstring），用户拿不到"这个子命令有哪些旗标"。
+    本函数把 `KNOWN[sub]`（= 解析器认的旗标表）直接渲染成表 ⇒ 帮助**不可能**说过解析器不认的旗标。
+    """
+    summary = dict(SUBCOMMANDS).get(sub, "")
+    lines = ["logs " + sub + (" —— " + summary if summary else ""), "", "用法："]
+    lines.append("  python scripts\\v2\\日志.py " + sub + " [旗标...] [位置参数...]")
+    lines += ["", "可选旗标（本子命令解析器实际认的集合）："]
+    for flag, takes in KNOWN[sub].items():
+        desc = _VALUE_DOMAIN.get(flag) or ("开关（不带值）" if not takes else "需要值")
+        lines.append("  " + flag.ljust(14) + ("<值>  " if takes else "      ") + desc)
+    lines += ["", "  公共：-h / --help 打印本帮助（rc=0）",
+              "  退出码：0 成功 / 1 失败（数据侧） / 2 用法错（未知旗标、值域非法） / 3 内部错",
+              "全局用法（各子命令一览）：python scripts\\v2\\日志.py --help"]
+    return "\n".join(lines)
+
+
 def _emit_env(command: str, ok: bool, data: dict, code: str = "", msg: str = "") -> None:
     env = {"schema": 1, "ok": bool(ok), "command": command}
     if ok:
@@ -2404,7 +2497,7 @@ def _parse(sub: str, argv):
     while i < len(argv):
         a = argv[i]
         if a in ("-h", "--help"):
-            print((USAGE or "").strip())
+            print(_sub_usage(sub))                               # 子命令作用域（不再复读根帮助）
             raise SystemExit(0)
         if a.startswith("-"):
             if a not in known:
@@ -2438,8 +2531,8 @@ def _run_rows(runs, limit: int):
 
 def cmd_list(argv) -> int:
     opts, pos = _parse("list", argv)
-    days = int(opts.get("--days", DEFAULT_DAYS))
-    limit = int(opts.get("--limit", 40))
+    days = _num_opt("list", opts, "--days", DEFAULT_DAYS, int, 1)
+    limit = _num_opt("list", opts, "--limit", 40, int, 1)
     cap = _max_files_opt("list", opts)
     cmd = opts.get("--command")
     # 按需读：不带 --command 时只解析显示所需的 K 行（顺序=新→旧 ⇒ 行集与全量扫描逐位一致）。
@@ -2493,7 +2586,7 @@ def cmd_tail(argv) -> int:
         if opts.get("--json"):
             _emit_env("logs tail", False, {}, "rejected", "找不到运行 " + want)
         return 1
-    n = int(opts.get("-n", 30))
+    n = _num_opt("tail", opts, "-n", 30, int, 1)
     evs = read_events(run, level=opts.get("--level"), limit=n, tail=True)
     if not opts.get("--json"):
         print("run_id：" + run.run_id + "    " + run.command + "    " + run.day +
@@ -2511,7 +2604,7 @@ def cmd_tail(argv) -> int:
 
 def cmd_stats(argv) -> int:
     opts, pos = _parse("stats", argv)
-    days = int(opts.get("--days", DEFAULT_DAYS))
+    days = _num_opt("stats", opts, "--days", DEFAULT_DAYS, int, 1)
     cap = _max_files_opt("stats", opts)
     # stats 是**聚合**读数 ⇒ 不能按需读，一律按上限扫全窗口（截断时必须显式报警，见下）
     runs = iter_runs(days=days, day=opts.get("--day"), max_files=cap)
@@ -2593,8 +2686,8 @@ def cmd_grep(argv) -> int:
     except re.error as e:
         print("bad_args: 正则非法：" + str(e), file=sys.stderr)
         raise SystemExit(2)
-    days = int(opts.get("--days", DEFAULT_DAYS))
-    limit = int(opts.get("--limit", 50))
+    days = _num_opt("grep", opts, "--days", DEFAULT_DAYS, int, 1)
+    limit = _num_opt("grep", opts, "--limit", 50, int, 1)
     cap = _max_files_opt("grep", opts)
     runs = iter_runs(days=days, max_files=cap)
     if opts.get("--run"):
@@ -2627,11 +2720,12 @@ def cmd_grep(argv) -> int:
 
 def cmd_prune(argv) -> int:
     opts, pos = _parse("prune", argv)
-    keep = int(opts.get("--keep-days", DEFAULT_KEEP_DAYS))
+    keep = _num_opt("prune", opts, "--keep-days", DEFAULT_KEEP_DAYS, int, 1)
     if keep < 1:
         print("bad_args: --keep-days 必须 ≥1（0 会清空全部历史，显式拒绝）", file=sys.stderr)
         raise SystemExit(2)
-    total_gb = float(opts.get("--total-gb", _env_float("ADATA_LOG_TOTAL_GB", DEFAULT_TOTAL_GB)))
+    total_gb = _num_opt("prune", opts, "--total-gb",
+                        _env_float("ADATA_LOG_TOTAL_GB", DEFAULT_TOTAL_GB), float, 0)
     dry = not bool(opts.get("--yes"))
     res = prune(keep_days=keep, total_gb=total_gb, dry_run=dry)
     if not opts.get("--json"):
@@ -2651,13 +2745,9 @@ def cmd_prune(argv) -> int:
 def cmd_seal(argv) -> int:
     """`logs seal` —— 把够老的 `.tmp` 段封口（fsync + rename）并写指纹；语义与判据见 L9/L10。"""
     opts, pos = _parse("seal", argv)
-    try:
-        max_age = float(opts.get("--max-age")) if opts.get("--max-age") is not None else DEFAULT_SEAL_AGE
-    except Exception:                                            # noqa: BLE001
-        print("bad_args: --max-age 必须是秒数", file=sys.stderr)
-        raise SystemExit(2)
+    max_age = _num_opt("seal", opts, "--max-age", DEFAULT_SEAL_AGE, float, 0)
     day = opts.get("--day")
-    days = int(opts.get("--days", 2) or 2)
+    days = _num_opt("seal", opts, "--days", 2, int, 1)
     dry = bool(opts.get("--dry-run"))
     if opts.get("--backfill"):                                  # 补指纹（不封口）：**只补缺失**
         force = bool(opts.get("--force"))
@@ -2764,6 +2854,12 @@ def _cli_main(argv) -> int:
                 "path": cmd_path}[sub](argv[1:])
     except SystemExit as e:
         return int(e.code or 0)
+    except LogDirError as e:
+        # 日志根非法 = **用法/配置错 ⇒ rc=2**（不是内部错）：不打印 traceback，
+        # 并把"该怎么改"写进消息（DEF-20261023-11）。
+        print("bad_args: " + str(e), file=sys.stderr)
+        _emit_env("logs " + sub, False, {}, "bad_args", str(e))
+        return 2
     except Exception as e:                                       # noqa: BLE001
         print("error: " + type(e).__name__ + ": " + str(e), file=sys.stderr)
         traceback.print_exc()

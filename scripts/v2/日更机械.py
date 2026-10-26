@@ -1413,10 +1413,17 @@ def build_steps(phase: str, day: str, today: str):
         #    所以到 23:00 时，原始层里躺着的是**当天落下来的全部 8 档**。
         #    入库若跟着"当前小时的轮转档"走 ⇒ 只有 2 档被 land，其余 6 档永远不入库。
         #    ⇒ n1 的 `--freqs` = 档位轮转表的**并集**（全档），由自检 ⑬c 钉死。
-        #    `--start` 取 **7 天**（不是 3 天）：c1 的窗口是"UTC 今天往前 2 天"，跨 UTC 日会让
-        #    昨晚 23:00 之后那几轮落的数据掉出 3 天窗口 ⇒ 永久不入库。7 天覆盖有余量，
-        #    重复 request 由 `import_log` 幂等跳过（实测不会重复写）。
-        _NIGHT_WINDOW_DAYS = 7
+        #    `--start` 取 **2 天窗（today-1 → today）**（DEF-20261026-04，2026-10-26 定）：
+        #    ① c1（`crypto_round_plan`）的窗口是 `CRYPTO_WINDOW_DAYS=1` ⇒ 每小时只 land **当天(UTC)**；
+        #       跨 UTC 0 点那几轮落的数据属 D-1 ⇒ 若 n1 只回放 `today`，**D-1 尾巴永远不入库**
+        #       （库里"当天最多落后 1 天"是刻意的，但"跨 UTC 日就丢一截"不是）。
+        #    ② 原值 **7 天** 是"c1 窗口 3 天 + 两阶段同轮"时代的余量；2026-10-20 拆族后它只是
+        #       **每轮重复回放同一批**（幂等但白跑），且把"窗口不一致"的病根藏住了 ——
+        #       加密侧 `加密日更.py` 已把"窗外没取过"分流成 `unfetched`（不记 fail），
+        #       根因（两链窗口不一致）必须在这里收口。
+        #    ⇒ 判据 = 自检 ⑬c'：n1 的 `--start`..`--end` 必须是 **1 天跨度且 end = 今天(UTC)**，
+        #       谁把它改回 7 天窗（或改成和 c1 一样的 1 天）当场红。
+        _NIGHT_WINDOW_DAYS = 2
         _end = datetime.now(timezone.utc).date()
         _cs2 = (_end - timedelta(days=_NIGHT_WINDOW_DAYS - 1)).isoformat()
         _ALL_FREQS = "1m,5m,15m,30m,1h,4h,8h,1d"
@@ -2033,6 +2040,20 @@ def _selftest() -> int:
         len(_n1_freqs.split(",")) == 8
         and set(_n1_freqs.split(",")) == {f for g in CRYPTO_FREQ_ROTATION for f in g},
         f"n1 --freqs={_n1_freqs!r} 轮转并集={sorted({f for g in CRYPTO_FREQ_ROTATION for f in g})}")
+    # ⑬c' **n1 窗口与 c1 覆盖面对齐**（DEF-20261026-04，2026-10-26）：n1 只回放 [today-1, today]。
+    #   负例：改回 7 天窗（`_NIGHT_WINDOW_DAYS = 7`）⇒ 跨度 6 ≠ 1 ⇒ 红；改成只有 today
+    #   （跨度 0）⇒ 也红（跨 UTC 0 点落的那批永远不入库）。
+    _n1_argv = _nst["n1"][2] if "n1" in _nst else []
+    _n1_start = _n1_argv[_n1_argv.index("--start") + 1] if "--start" in _n1_argv else ""
+    _n1_end = _n1_argv[_n1_argv.index("--end") + 1] if "--end" in _n1_argv else ""
+    try:
+        _n1_span = (datetime.fromisoformat(_n1_end) - datetime.fromisoformat(_n1_start)).days
+    except ValueError:
+        _n1_span = -1
+    _today_utc = datetime.now(timezone.utc).date().isoformat()
+    chk("⑬c' n1 回放窗口 = today-1 → today（1 天跨度；改回 7 天窗或缩成 0 天都红）",
+        _n1_span == 1 and _n1_end == _today_utc,
+        f"n1 --start={_n1_start!r} --end={_n1_end!r} 跨度={_n1_span} 今天(UTC)={_today_utc}")
 
     # ⑫ 轮转表副本 vs 正本（**跨文件契约**）：`crypto_round_plan()` 在本文件里持有一份
     #    `CRYPTO_FREQ_ROTATION`（必须如此：两阶段要**同一组档位**，不能让子进程各按自己的启动时刻解析）。

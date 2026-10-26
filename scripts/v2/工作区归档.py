@@ -70,6 +70,12 @@ DEFAULT_COOL_DAYS = 4
 #: 永不归档（判据/台账/盘点自身）
 KEEP_ALWAYS = ("缺陷单", "_归档盘点_20261024", "工作区归档_20261024")
 #: 当前在役落点（回测临时 run 目录，见 apps\strategy\cli.py:1199）
+#:
+#: ⚠️ 2026-10-26（DEF-20261026-17）：`回测` **仍然不进归档**，但原因变了 ——
+#: 它现在有自己的回收入口 `strategy runs prune`（缺省 dry-run；`--apply` 先移到
+#: `G:\A-data_archive\回测runs_pruned_<日期>\`，可回滚）。**不用本工具的整目录归档**，
+#: 是因为 run 是"高频新增、逐个退役"的子目录：搬整个 `回测` 只会造一个巨大 junction，
+#: 而 prune 是 run 粒度 + 带保留策略（keep-last / older-than）的。
 KEEP_DEFAULT = ("回测",)
 
 

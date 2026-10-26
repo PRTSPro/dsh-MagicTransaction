@@ -188,6 +188,7 @@ _PY: list[dict] = [
     dict(domain="qc", verb="知识库检索验收", kind="py", entry="scripts/v2/质检/知识库检索验收.py", stability="稳定", writes=False, machine=False, dry=False, doc="知识库检索验收（B5，2026-10-06）—— 30 题金题集上的机械判据。"),
     dict(domain="qc", verb="知识库质检", kind="py", entry="scripts/v2/质检/知识库质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="知识库域质检（E:\\投资知识库，2026-10-06 新增 —— 门禁第 16 域）"),
     dict(domain="qc", verb="研报质检", kind="py", entry="scripts/v2/质检/研报质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="研报域质检（ducklake_rep）—— R1~R8，已挂 门禁.py「研报域质检」。"),
+    dict(domain="qc", verb="磁盘水位", kind="py", entry="scripts/v2/质检/磁盘水位.py", stability="稳定", writes=False, machine=True, dry=False, doc="磁盘水位：工作区/回测中间件/缓存/盘可用空间的**秒级**水位判据（DEF-20261026-18，门禁「磁盘水位」域）；WARN 只标注、FAIL 判红。"),
     dict(domain="qc", verb="缺口归因", kind="py", entry="scripts/v2/质检/缺口归因.py", stability="工作台", writes=False, machine=True, dry=False, doc="差额精确归因(动态):事实层 1min 行数 − 业务层 minute_1_adj 行数 的逐项对平"),
     dict(domain="qc", verb="缺陷单体检", kind="py", entry="scripts/v2/质检/缺陷单体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="缺陷单体检 —— `工作区\\缺陷单\\<YYYYMMDD>-NN\\` 缺陷单库的机械判据（门禁「缺陷单域」）。"),
     dict(domain="qc", verb="落地前门禁", kind="py", entry="scripts/v2/质检/落地前门禁.py", stability="稳定", writes=False, machine=True, dry=False, doc="落地前门禁 —— 批次**写入之前**的通用判据（移植 CHESHI staging/checker.py 的判据集，按本仓口径本地化）。"),

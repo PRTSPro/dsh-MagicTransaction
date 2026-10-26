@@ -76,6 +76,7 @@ $MD crypto query --symbol ETHUSDT --freq 1d --out eth.csv
 
 ## 4. 加密回测
 
+> 🔴 **研发/回测加密策略前必读**：绩效口径（逐日盯市 / 并发真限制 / 波动拖累）、契约坑（signal −1 做空、禁 import、vol vs volume、资金费 fail-closed）、三层验收与「时间错开」判据 → `references\策略研发与回测口径.md`（2026-10-26 沉淀；完整版 `报告\策略研发\加密策略研发与回测口径手册_20261026.md`）。
 **策略层直跑**（推荐）：`CONFIG.bars="crypto:1h"` + `universe=["crypto:BTCUSDT,ETHUSDT"]`，`freq` 配 `60min`（语义差异与 fail-closed 边界 → `references\表结构与引擎口径.md` §8）。手搓 decisions 用引擎原生命令：
 `$ST backtest --market crypto --bars bars.parquet --decisions dec.parquet --leverage 10`
 

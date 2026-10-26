@@ -244,6 +244,16 @@ fn dispatch() -> ExitCode {
 }
 
 struct BacktestArgs {
+    /// **argv 里出现过的所有旗标名**（含别名，如 `--liq-vs-fill-order` / `--no-xdxr`）。
+    ///
+    /// DEF-20261026-07（2026-10-26）：域守卫原先靠每个旗标各自的 `*_explicit: bool` 字段
+    /// —— 于是"新加旗标忘了加标记"就等于"没守"，且判据要靠人一个个记得写。
+    /// 现在改成**解析循环统一登记**（唯一插入点，加旗标时不需要顺手改哪个 bool），
+    /// 守卫表 [`FLAG_SPECS`] 只查 `seen` 里有没有这个字面量。
+    ///
+    /// ⚠️ 判据仍是「用户**显式给过**」而不是「值非缺省」—— 显式传 `--leverage 1` 在 A 股里
+    /// 同样是错的用法，该报错而不是放行（这条口子 2026-10-02 就有了，别退化）。
+    seen: std::collections::BTreeSet<String>,
     bars: String,
     /// 分钟成交快照（可选；双快照模式 —— 成交 bar 查找走它，其余仍用日线 bars）
     bars_intraday: String,
@@ -264,7 +274,6 @@ struct BacktestArgs {
     /// `--risk-config` 是否**显式给过**（异域见到即拒 —— 与其它域专属旗标同规矩）。
     /// 语义层面的理由：加密/期货的风控规则还没实现（`.agents\docs\策略层契约.md` P2 范围 = A股先落地），
     /// 若静默接受就是"参数被吃掉且结论变了却无信号"——本仓反复踩过的那类错。
-    risk_explicit: bool,
     /// 账户续跑源（P3 地基，2026-10-19）：`account.json`（`Pf::snapshot_full` 全精度 dump）。
     /// 空串 = 从零开始（旧 run 逐位不变）。
     resume_from: String,
@@ -277,11 +286,9 @@ struct BacktestArgs {
     /// P6：把本次仍未成交（"决策后无可用 bar（区间末端）"）的决策写出。空串 = 不写。
     pending_out: String,
     /// 三个 P6 旗标是否显式给过（异域见到即拒，与 `--risk-config` 同规矩）
-    p6_explicit: bool,
     /// 两个续跑旗标是否**显式给过**（异域见到即拒 —— 与 `--risk-config` 同规矩：
     /// 加密/期货引擎是各自独立的账本（`PfCrypto`/`PfFut`），A 股 `Pf` 的快照喂过去没有意义，
     /// 静默忽略就是"参数被吃掉且结论变了却无信号"）。
-    resume_explicit: bool,
     trial: bool,
     emit_state: String,
     /// 除权除息事件表（目录或单文件；空串 = 关闭会计层）
@@ -303,8 +310,6 @@ struct BacktestArgs {
     /// off 只用于与改动前的 run 做**逐位对拍**或敏感性分析。生效状态回显在
     /// `fut.costs.roll_cost` 与 `fut.unmodeled` 两处（不许沉默）。
     roll_cost: bool,
-    /// 期货：`--roll-cost` 是否**显式给过**（异域见到即拒 —— 与另三域旗标同规矩）
-    roll_cost_explicit: bool,
     /// 加密：默认杠杆（决策无覆盖时）
     leverage: f64,
     /// 加密：固定资金费率（per-8h 小数）—— **仅在未给 --funding 时生效**
@@ -345,24 +350,18 @@ struct BacktestArgs {
     // ---- 杠杆/强平口径加固（2026-10-23，杠杆体系 P0/P1；全部缺省 = 现行为）----
     /// 加密：**未覆盖符号**的强平费兜底（`off` 缺省 / `exchange_worst` / 数值）。
     liq_fee_fallback: sim_core::crypto::LiqFeeFallback,
-    liq_fee_fallback_explicit: bool,
     /// 加密：**部分强平**开关（减到安全区而不是整笔了结）
     liq_partial: bool,
     /// 加密：部分强平的安全区缓冲（占维持保证金比例；仅 `--liq-partial` 时有意义）
     liq_partial_buffer: f64,
-    liq_partial_buffer_explicit: bool,
     /// 加密：**目标名义倍数**（P0-3）：`目标名义 = 权益 × weight × notional_lev`，缺省 1.0
     notional_lev: f64,
-    notional_lev_explicit: bool,
     /// 加密：**逐标的杠杆档位表**（P0-2；JSON）
     leverage_brackets: String,
-    leverage_brackets_explicit: bool,
     /// 加密：**逐标的下单过滤器**（P1-2；step/tick/minNotional，JSON）
     symbol_filters: String,
-    symbol_filters_explicit: bool,
     /// 加密：**强平判定价口径**（`extreme` 缺省 = 现行为 / `close` = 用 bar 收盘价，偏乐观）
     liq_trigger: sim_core::crypto::LiqTrigger,
-    liq_trigger_explicit: bool,
     /// 加密：**同一根 bar 内「强平」与「当根开盘撮合」的先后次序**（`--liq-order`，
     /// 缺陷单 DEF-20261024-02，2026-10-24；**老板同日裁决把缺省改成 `fill_first`**）。
     ///
@@ -371,11 +370,9 @@ struct BacktestArgs {
     /// （2026-10-24 之前的历史口径，**只用于复现旧 run**，用它会 stderr 警告 +
     /// 产物 `deprecated=true`）。
     liq_order: sim_core::crypto::LiqOrder,
-    liq_order_explicit: bool,
     /// 加密：**剧烈 bar 阈值**（振幅 `(high−low)/open`），只用于观测项
     /// `crypto.fill_slippage_exposure`，**不影响任何成交**。缺省 `0.15`。
     violent_bar_threshold: f64,
-    violent_bar_threshold_explicit: bool,
     /// 加密：关闭强平检查（对拍用 —— 无约束场景不该被强平打断）
     no_liquidation: bool,
     /// 加密：**目标权重双向**（DEF-20261022-18，2026-10-23）。
@@ -390,8 +387,6 @@ struct BacktestArgs {
     rebalance_tol: f64,
     /// `--weight-rebalance` / `--rebalance-tol` 是否**显式给过**（异域见到即拒，
     /// 与其它域专属旗标同规矩：参数被静默吃掉 = 结论变了却无信号）
-    weight_rebalance_explicit: bool,
-    rebalance_tol_explicit: bool,
     /// A 股：成本覆盖四件套（佣金率 / 最低佣金 / 印花税 / 滑点 bp）。None = 用
     /// sim_core::portfolio::defaults（0.00025 / 5.0 / 0.0005 / 1.0）。
     ///
@@ -405,32 +400,20 @@ struct BacktestArgs {
     min_commission: Option<f64>,
     stamp_tax: Option<f64>,
     slippage_bp: Option<f64>,
-    // ---- 「用户**显式**给过该旗标」标记（2026-10-02 审查 rust-strategy-02）----
+    // ---- 异域旗标守卫的登记口径（2026-10-02 审查 rust-strategy-02；2026-10-26 重构）----
     //
-    // 为什么需要：解析层对所有旗标一视同仁，而 A 股/加密两个引擎各读各的
-    // ⇒ 异域旗标被**静默忽略**（实测 A 股带 8 个加密旗标与不带时结果逐字节相同、rc=0）。
-    // 参数被静默吃掉是最坏的一类错 —— 结论变了但没有任何信号。
-    // 有了标记，`run_backtest` 就能在分派时 fail-closed。
-    // 注意：判据是「用户显式给过」，不是「值非缺省」—— 显式传 `--leverage 1`
-    // 也算给了（在 A 股里同样是错的用法，该报错而不是放行）。
-    leverage_explicit: bool,
-    funding_rate_explicit: bool,
-    funding_explicit: bool,
-    xdxr_explicit: bool,
-    defer_max_explicit: bool,
-    limit_tol_explicit: bool,
-    sell_fill_explicit: bool,
-    commission_rate_explicit: bool,
-    min_commission_explicit: bool,
-    stamp_tax_explicit: bool,
-    slippage_bp_explicit: bool,
-    /// 期货专属旗标的显式标记（用于三域互斥守卫：A 股/加密路径见到它们即 bad_args，
-    /// 不许静默忽略 —— 见 `run_backtest` 里的两处 fail-closed 白名单）
-    specs_explicit: bool,
-    slippage_ticks_explicit: bool,
+    // 为什么需要守卫：解析层对所有旗标一视同仁，而三个引擎各读各的 ⇒ 异域旗标被**静默忽略**
+    // （实测 A 股带 8 个加密旗标与不带时结果逐字节相同、rc=0）。参数被静默吃掉是最坏的一类错
+    // —— 结论变了但没有任何信号。
+    //
+    // 🔴 **登记口径（DEF-20261026-07，2026-10-26 起）**：不再为每个旗标各开一个
+    // `*_explicit: bool`（那种写法下"新加旗标忘了加标记"= 没守，且判据要靠人逐个记得写，
+    // 实测就漏了 `--maint-tiers` 在 A 股/期货两格）。**唯一登记点 = `BacktestArgs.seen`**
+    // （解析循环对 `--xxx` 字面量统一 insert）＋ 支持矩阵 `FLAG_SPECS`。
+    // 判据是「用户**显式给过**」而不是「值非缺省」：显式传 `--leverage 1` 在 A 股里同样是
+    // 错的用法，该报错而不是放行。
+    /// 期货：关闭「合约掉出主力 ⇒ 平旧仓」（缺省开）
     no_roll: bool,
-    no_roll_explicit: bool,
-    close_pref_explicit: bool,
 }
 
 fn cmd_backtest(args: &[String]) -> ExitCode {
@@ -482,6 +465,7 @@ fn cmd_backtest(args: &[String]) -> ExitCode {
 
 fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
     let mut a = BacktestArgs {
+        seen: std::collections::BTreeSet::new(),
         bars: String::new(),
         bars_intraday: String::new(),
         decisions: String::new(),
@@ -495,14 +479,11 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         json: false,
         max_positions: 0,
         risk: String::new(),
-        risk_explicit: false,
         resume_from: String::new(),
         emit_account: String::new(),
         as_of: String::new(),
         pending_in: String::new(),
         pending_out: String::new(),
-        p6_explicit: false,
-        resume_explicit: false,
         trial: false,
         emit_state: String::new(),
         // 默认吃标准事件表；表不存在时引擎静默降级为"无事件"（旧回测行为不变）
@@ -530,54 +511,28 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         liq_fee_explicit: false,
         // 杠杆/强平口径加固（2026-10-23）：全部缺省 = 现行为（零回归）
         liq_fee_fallback: sim_core::crypto::LiqFeeFallback::Off,
-        liq_fee_fallback_explicit: false,
         liq_partial: false,
         liq_partial_buffer: 0.05,
-        liq_partial_buffer_explicit: false,
         notional_lev: 1.0,
-        notional_lev_explicit: false,
         leverage_brackets: String::new(),
-        leverage_brackets_explicit: false,
         symbol_filters: String::new(),
-        symbol_filters_explicit: false,
         liq_trigger: sim_core::crypto::LiqTrigger::Extreme,
-        liq_trigger_explicit: false,
         // 🔴 缺省 = **正确语义**（老板 2026-10-24 裁决：错误口径不该当缺省）。
         //    旧口径降级为 LegacyLiqFirst（`--liq-order legacy_liq_first`，仅供复现旧 run）。
         liq_order: sim_core::crypto::LiqOrder::FillFirst,
-        liq_order_explicit: false,
         // 观测项阈值（剧烈 bar = 振幅 > 15%）；不影响成交
         violent_bar_threshold: sim_core::crypto::VIOLENT_BAR_THRESHOLD,
-        violent_bar_threshold_explicit: false,
         // 目标权重双向（DEF-20261022-18）：缺省关 = 既有行为
         weight_rebalance: false,
         rebalance_tol: 0.0,
-        weight_rebalance_explicit: false,
-        rebalance_tol_explicit: false,
         // 显式标记一律从 false 起 —— 只有解析到该旗标才置位（见结构体上的说明）
-        leverage_explicit: false,
-        funding_rate_explicit: false,
-        funding_explicit: false,
-        xdxr_explicit: false,
-        specs_explicit: false,
-        slippage_ticks_explicit: false,
         no_roll: false,
-        no_roll_explicit: false,
         // 换月价差缺省**开**（把连续码拼接点的假收益改回真值；见 FutCfg::roll_cost）
         roll_cost: true,
-        roll_cost_explicit: false,
-        close_pref_explicit: false,
-        defer_max_explicit: false,
-        limit_tol_explicit: false,
-        sell_fill_explicit: false,
         commission_rate: None,
         min_commission: None,
         stamp_tax: None,
         slippage_bp: None,
-        commission_rate_explicit: false,
-        min_commission_explicit: false,
-        stamp_tax_explicit: false,
-        slippage_bp_explicit: false,
     };
     let mut i = 0usize;
     let take = |i: &mut usize, name: &str| -> Result<String, String> {
@@ -587,6 +542,12 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             .ok_or_else(|| format!("bad_args: {name} 缺少值"))
     };
     while i < args.len() {
+        // 先记下"这一项是不是旗标"（`take` 会把 `i` 推到值上，事后就看不出谁是旗标了）
+        let seen_here = if args[i].starts_with("--") {
+            Some(args[i].clone())
+        } else {
+            None
+        };
         let k = args[i].as_str();
         match k {
             "--bars" => a.bars = take(&mut i, "--bars")?,
@@ -607,14 +568,12 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 }
             }
             "--defer-max" => {
-                a.defer_max_explicit = true;
                 let v = take(&mut i, "--defer-max")?;
                 a.defer_max = v
                     .parse()
                     .map_err(|_| format!("bad_args: --defer-max 非整数: {v}"))?;
             }
             "--limit-tol" => {
-                a.limit_tol_explicit = true;
                 let v = take(&mut i, "--limit-tol")?;
                 a.limit_tol = v
                     .parse()
@@ -655,7 +614,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                             ));
                         }
                         a.commission_rate = Some(r);
-                        a.commission_rate_explicit = true;
                     }
                     "--min-commission" => {
                         if r > 100.0 {
@@ -664,7 +622,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                             ));
                         }
                         a.min_commission = Some(r);
-                        a.min_commission_explicit = true;
                     }
                     "--stamp-tax" => {
                         if r > 0.1 {
@@ -673,7 +630,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                             ));
                         }
                         a.stamp_tax = Some(r);
-                        a.stamp_tax_explicit = true;
                     }
                     _ => {
                         if r > 1000.0 {
@@ -682,12 +638,10 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                             ));
                         }
                         a.slippage_bp = Some(r);
-                        a.slippage_bp_explicit = true;
                     }
                 }
             }
             "--sell-fill" => {
-                a.sell_fill_explicit = true;
                 let v = take(&mut i, "--sell-fill")?;
                 a.sell_fill = Some(match v.as_str() {
                     "next_open" => FillMode::NextOpen,
@@ -716,41 +670,34 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     .map_err(|_| format!("bad_args: --max-positions 非整数: {v}"))?;
             }
             "--risk-config" => {
-                a.risk_explicit = true;
                 a.risk = take(&mut i, "--risk-config")?;
             }
             "--resume-from" => {
-                a.resume_explicit = true;
                 a.resume_from = take(&mut i, "--resume-from")?;
             }
             "--emit-account" => {
-                a.resume_explicit = true;
                 a.emit_account = take(&mut i, "--emit-account")?;
             }
             "--as-of" => {
-                a.p6_explicit = true;
                 a.as_of = take(&mut i, "--as-of")?;
             }
             "--pending-in" => {
-                a.p6_explicit = true;
                 a.pending_in = take(&mut i, "--pending-in")?;
             }
             "--pending-out" => {
-                a.p6_explicit = true;
                 a.pending_out = take(&mut i, "--pending-out")?;
             }
             "--trial" => a.trial = true,
             "--emit-state" => a.emit_state = take(&mut i, "--emit-state")?,
             "--xdxr" => {
-                a.xdxr_explicit = true;
                 a.xdxr = take(&mut i, "--xdxr")?;
             }
             "--no-xdxr" => {
-                // 🔴 **必须置 `xdxr_explicit`**（2026-10-02 交付评估 F8）：加密路径的
-                // fail-closed 白名单只查这个标记（见下方 `(a.xdxr_explicit, "--xdxr")`），
-                // 原先 `--no-xdxr` 不置 ⇒ `--market crypto ... --no-xdxr` **rc=0 静默忽略**
+                // 🔴 `--no-xdxr` **必须同样被域守卫看见**（2026-10-02 交付评估 F8）：
+                // 加密路径原先不认这个标记 ⇒ `--market crypto ... --no-xdxr` **rc=0 静默忽略**
                 // —— 正是 rust-strategy-02「两域旗标互串」漏掉的第 5 个 A 股旗标。
-                a.xdxr_explicit = true;
+                // 现在统一由 `seen` 登记（`--xdxr` / `--no-xdxr` 两个字面量都登记在
+                // `FLAG_SPECS` 的同一条 `names` 里）⇒ 不再有"哪个臂忘了置标记"这种坑。
                 a.xdxr = String::new();
             }
             "--market" => {
@@ -758,11 +705,9 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 a.market = Market::parse(&v)?;
             }
             "--specs" => {
-                a.specs_explicit = true;
                 a.specs = take(&mut i, "--specs")?;
             }
             "--slippage-ticks" => {
-                a.slippage_ticks_explicit = true;
                 let v = take(&mut i, "--slippage-ticks")?;
                 a.slippage_ticks = v
                     .parse()
@@ -776,13 +721,11 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             }
             "--no-roll" => {
                 a.no_roll = true;
-                a.no_roll_explicit = true;
             }
             "--roll-cost" => {
                 // 2026-10-14 缺陷单 F-3 ②：换月价差（展期价差）记账开关。
                 // 只认 on|off（**fail-closed**：写 true/1/yes 一律拒 —— 静默按缺省处理
                 // 就是"看着生效了其实没生效"，本仓反复吃过这个亏）。
-                a.roll_cost_explicit = true;
                 let v = take(&mut i, "--roll-cost")?;
                 a.roll_cost = match v.as_str() {
                     "on" => true,
@@ -797,7 +740,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 };
             }
             "--close-pref" => {
-                a.close_pref_explicit = true;
                 let v = take(&mut i, "--close-pref")?;
                 if v != "prev" && v != "today" {
                     return Err(format!(
@@ -808,7 +750,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 a.close_pref = v;
             }
             "--leverage" => {
-                a.leverage_explicit = true;
                 let v = take(&mut i, "--leverage")?;
                 a.leverage = v
                     .parse()
@@ -821,7 +762,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 }
             }
             "--funding-rate" => {
-                a.funding_rate_explicit = true;
                 let v = take(&mut i, "--funding-rate")?;
                 a.funding_rate = v
                     .parse()
@@ -829,7 +769,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             }
             "--no-funding" => a.no_funding = true,
             "--funding" => {
-                a.funding_explicit = true;
                 a.funding = take(&mut i, "--funding")?;
             }
             // 加密成本覆盖（对拍/敏感性分析用；不传 = 用缺省费率）
@@ -890,7 +829,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             // 目标权重双向（DEF-20261022-18，2026-10-23）：加密专属，异域见到即拒
             "--weight-rebalance" => {
                 a.weight_rebalance = true;
-                a.weight_rebalance_explicit = true;
             }
             "--rebalance-tol" => {
                 let v = take(&mut i, "--rebalance-tol")?;
@@ -903,7 +841,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     ));
                 }
                 a.rebalance_tol = r;
-                a.rebalance_tol_explicit = true;
             }
             // 逐符号维持保证金档位 + 强平清算费表（2026-10-15 D-MMR / D-LIQFEE）
             "--maint-tiers" => a.maint_tiers = take(&mut i, "--maint-tiers")?,
@@ -912,7 +849,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             "--liq-fee-fallback" => {
                 let v = take(&mut i, "--liq-fee-fallback")?;
                 a.liq_fee_fallback = sim_core::crypto::LiqFeeFallback::parse(&v)?;
-                a.liq_fee_fallback_explicit = true;
             }
             "--liq-partial" => {
                 a.liq_partial = true;
@@ -928,7 +864,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     ));
                 }
                 a.liq_partial_buffer = r;
-                a.liq_partial_buffer_explicit = true;
             }
             "--notional-lev" => {
                 let v = take(&mut i, "--notional-lev")?;
@@ -943,20 +878,16 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     ));
                 }
                 a.notional_lev = r;
-                a.notional_lev_explicit = true;
             }
             "--leverage-brackets" => {
                 a.leverage_brackets = take(&mut i, "--leverage-brackets")?;
-                a.leverage_brackets_explicit = true;
             }
             "--symbol-filters" => {
                 a.symbol_filters = take(&mut i, "--symbol-filters")?;
-                a.symbol_filters_explicit = true;
             }
             "--liq-trigger" => {
                 let v = take(&mut i, "--liq-trigger")?;
                 a.liq_trigger = sim_core::crypto::LiqTrigger::parse(&v)?;
-                a.liq_trigger_explicit = true;
             }
             // DEF-20261024-02（2026-10-24）：本根 bar 内「强平」与「开盘撮合」的先后。
             // **缺省 `fill_first` = 正确语义**（老板 2026-10-24 裁决）；`legacy_liq_first`
@@ -965,7 +896,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             "--liq-order" | "--liq-vs-fill-order" => {
                 let v = take(&mut i, "--liq-order")?;
                 a.liq_order = sim_core::crypto::LiqOrder::parse(&v)?;
-                a.liq_order_explicit = true;
             }
             // 观测项阈值（剧烈 bar = 振幅 > 它）：只影响产物 `fill_slippage_exposure`，不影响成交
             "--violent-bar-threshold" => {
@@ -979,13 +909,15 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     ));
                 }
                 a.violent_bar_threshold = r;
-                a.violent_bar_threshold_explicit = true;
             }
             "--json" => a.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("bad_args: 未知参数 {other}"));
             }
             other => return Err(format!("bad_args: 未预期的位置参数 {other}")),
+        }
+        if let Some(f) = seen_here {
+            a.seen.insert(f);
         }
         i += 1;
     }
@@ -1002,12 +934,720 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         return Err("bad_args: --trial 须配合 --emit-state <dir>".into());
     }
     // 参数被静默吃掉是最坏的一类错（本项目反复踩过）：缓冲区只在开部分强平时有意义
-    if a.liq_partial_buffer_explicit && !a.liq_partial {
+    if a.seen.contains("--liq-partial-buffer") && !a.liq_partial {
         return Err(
             "bad_args: --liq-partial-buffer 只在 --liq-partial 打开时有意义（拒绝静默忽略）".into(),
         );
     }
     Ok(a)
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 旗标 × 市场域 **支持矩阵**（唯一真相 —— DEF-20261026-07，2026-10-26）
+// ══════════════════════════════════════════════════════════════════════════════
+//
+// 为什么要有这张表：原先三个域各有一条**手写**的「本域不接受哪些旗标」数组
+// （52 旗标 × 3 域 = 156 格），而测试只覆盖 2 格 ⇒ 实测出 `--maint-tiers` 喂
+// A 股/期货 **rc=0 静默忽略**（同族旗标里 `--liq-order` 却守住了）。这不是"又忘了一格"，
+// 是**表靠手写维护、没有任何穷举判据**：每加一个旗标就有 3 格需要人记得去守。
+//
+// 现在：支持矩阵只在本表声明一次，三条域守卫由 [`check_flag_domains`] **生成**；
+// 穷举判据 = `tests::every_flag_is_effective_or_bad_args_in_every_market`
+// （52 旗标 × 3 域逐格「要么支持、要么 bad_args」，不允许第三种结果）
+// ＋ `tests::every_parse_arm_flag_is_declared_in_flag_specs`（解析层新增旗标却没登记 ⇒ 变红）。
+//
+// ⚠️ 判据是「**用户显式给过**」而不是「值非缺省」：显式传 `--leverage 1` 在 A 股里同样是
+// 错的用法，该报错而不是放行（2026-10-02 `rust-strategy-02` 定的口径，别退化）。
+// ⚠️ 本表**只加不猜**：一个旗标在某域"没有对应语义"才填 false；"暂时没实现但语义成立"
+// （如期货的 `weight`）也填 false —— 静默忽略比报错危险得多，缺的能力走功能单。
+
+/// 一个 CLI 旗标在三个市场域的支持情况
+struct FlagSpec {
+    /// 报错文案里显示的名字（别名用 ` / ` 连接，如 `--liq-order / --liq-vs-fill-order`）
+    name: &'static str,
+    /// 解析层认的**全部**字面量（含别名）；`given` 的判据 = argv 里出现过任意一个
+    names: &'static [&'static str],
+    ashare: bool,
+    crypto: bool,
+    fut: bool,
+    /// 穷举回归用的探测值（`None` = 开关型旗标，不取值）
+    /// —— **只在 `tests::every_flag_is_effective_or_bad_args_in_every_market` 里读**，
+    /// 生产路径不用（所以非 test 编译期允许它"未被读取"；删了它穷举用例就没法构造 argv）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    probe: Option<&'static str>,
+    /// 探测时**必须先给的**其它旗标（解析层的连带校验，如 `--liq-partial-buffer`
+    /// 只在 `--liq-partial` 打开时有意义；`--trial` 必须配 `--emit-state`）—— 同上，只在回归里读
+    #[cfg_attr(not(test), allow(dead_code))]
+    pre: &'static [&'static str],
+    /// 拒绝时挂在旗标名后的附加说明（`""` = 不额外解释，靠域尾文案）
+    note: &'static str,
+}
+
+impl FlagSpec {
+    fn supports(&self, m: Market) -> bool {
+        match m {
+            Market::AShare => self.ashare,
+            Market::Crypto => self.crypto,
+            Market::Fut => self.fut,
+        }
+    }
+
+    /// 「谁支持它」的中文标签 —— 用于文案里的「**X 专属**旗标」
+    fn support_label(&self) -> &'static str {
+        match (self.ashare, self.crypto, self.fut) {
+            (true, true, true) => "通用",
+            (true, true, false) => "A 股/加密",
+            (true, false, true) => "A 股/期货",
+            (false, true, true) => "加密/期货",
+            (true, false, false) => "A 股",
+            (false, true, false) => "加密",
+            (false, false, true) => "期货",
+            (false, false, false) => "无",
+        }
+    }
+
+    fn given(&self, seen: &std::collections::BTreeSet<String>) -> bool {
+        self.names.iter().any(|n| seen.contains(*n))
+    }
+}
+
+/// **旗标 × 市场域支持矩阵**（唯一真相；改这里就等于改守卫，没有第二处）
+static FLAG_SPECS: &[FlagSpec] = &[
+    // ---------- 三个域都支持 ----------
+    FlagSpec {
+        name: "--bars",
+        names: &["--bars"],
+        ashare: true,
+        crypto: true,
+        fut: true,
+        probe: Some("x.parquet"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--decisions",
+        names: &["--decisions"],
+        ashare: true,
+        crypto: true,
+        fut: true,
+        probe: Some("y.parquet"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--capital",
+        names: &["--capital"],
+        ashare: true,
+        crypto: true,
+        fut: true,
+        probe: Some("100000"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--size-fraction",
+        names: &["--size-fraction"],
+        ashare: true,
+        crypto: true,
+        fut: true,
+        probe: Some("0.5"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--fill-mode",
+        names: &["--fill-mode"],
+        ashare: true,
+        crypto: true,
+        fut: true,
+        probe: Some("next_open"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--max-positions",
+        names: &["--max-positions"],
+        ashare: true,
+        crypto: true,
+        fut: true,
+        probe: Some("10"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--emit-state",
+        names: &["--emit-state"],
+        ashare: true,
+        crypto: true,
+        fut: true,
+        probe: Some("tmp_state"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--trial",
+        names: &["--trial"],
+        ashare: true,
+        crypto: true,
+        fut: true,
+        probe: None,
+        pre: &["--emit-state", "tmp_state"],
+        note: "",
+    },
+    FlagSpec {
+        name: "--top",
+        names: &["--top"],
+        ashare: true,
+        crypto: true,
+        fut: true,
+        probe: Some("5"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--json",
+        names: &["--json"],
+        ashare: true,
+        crypto: true,
+        fut: true,
+        probe: None,
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--market",
+        names: &["--market"],
+        ashare: true,
+        crypto: true,
+        fut: true,
+        probe: Some("ashare"),
+        pre: &[],
+        note: "",
+    },
+    // ---------- A 股专属 ----------
+    FlagSpec {
+        name: "--defer-max",
+        names: &["--defer-max"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("3"),
+        pre: &[],
+        note: "涨跌停顺延是 A 股规则（加密 7×24；期货有涨跌停但无「顺延」语义）",
+    },
+    FlagSpec {
+        name: "--limit-tol",
+        names: &["--limit-tol"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("0.01"),
+        pre: &[],
+        note: "涨跌停判定容差 · A 股专属",
+    },
+    FlagSpec {
+        name: "--sell-fill",
+        names: &["--sell-fill"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("next_open"),
+        pre: &[],
+        note: "A 股停牌/跌停顺延下的卖出成交方式 · 加密/期货无此规则",
+    },
+    FlagSpec {
+        name: "--xdxr",
+        names: &["--xdxr"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("tmp_xdxr"),
+        pre: &[],
+        note: "除权除息会计层 · 加密/期货无复权概念",
+    },
+    FlagSpec {
+        name: "--no-xdxr",
+        names: &["--no-xdxr"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: None,
+        pre: &[],
+        note: "同上 —— 关掉除权除息会计层 · 加密/期货本就没有",
+    },
+    FlagSpec {
+        name: "--commission-rate",
+        names: &["--commission-rate"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("0.00025"),
+        pre: &[],
+        note: "A 股佣金率 · 加密用 --taker-rate/--maker-rate，期货用规格表三档",
+    },
+    FlagSpec {
+        name: "--min-commission",
+        names: &["--min-commission"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("5"),
+        pre: &[],
+        note: "A 股最低佣金 · 加密/期货无此概念",
+    },
+    FlagSpec {
+        name: "--stamp-tax",
+        names: &["--stamp-tax"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("0.0005"),
+        pre: &[],
+        note: "A 股印花税 · 加密/期货无此税种",
+    },
+    FlagSpec {
+        name: "--slippage-bp",
+        names: &["--slippage-bp"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("1"),
+        pre: &[],
+        note: "A 股按 bp 计滑点 · 加密用 --slippage（比例），期货用 --slippage-ticks（跳）",
+    },
+    FlagSpec {
+        name: "--risk-config",
+        names: &["--risk-config"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("{}"),
+        pre: &[],
+        note: "风控 P2 目前只在 A 股/ETF 落地，加密/期货的规则尚未实现",
+    },
+    FlagSpec {
+        name: "--resume-from",
+        names: &["--resume-from"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("acc.json"),
+        pre: &[],
+        note: "P3 账户续跑只在 A 股落地（`Pf` 快照格式与加密/期货的账本不通用）",
+    },
+    FlagSpec {
+        name: "--emit-account",
+        names: &["--emit-account"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("acc.json"),
+        pre: &[],
+        note: "同上 —— `Pf` 全精度账户 dump · 加密/期货账本格式不通用",
+    },
+    FlagSpec {
+        name: "--as-of",
+        names: &["--as-of"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("20261001"),
+        pre: &[],
+        note: "P6 模拟盘（逐日推进 + 挂单跨日）只在 A 股落地，加密/期货引擎未接挂单机制",
+    },
+    FlagSpec {
+        name: "--pending-in",
+        names: &["--pending-in"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("pending_in.json"),
+        pre: &[],
+        note: "同上 —— 跨日挂单只在 A 股落地",
+    },
+    FlagSpec {
+        name: "--pending-out",
+        names: &["--pending-out"],
+        ashare: true,
+        crypto: false,
+        fut: false,
+        probe: Some("pending_out.json"),
+        pre: &[],
+        note: "同上 —— 跨日挂单只在 A 股落地",
+    },
+    // ---------- A 股/加密（期货没有分钟快照机制）----------
+    FlagSpec {
+        name: "--bars-intraday",
+        names: &["--bars-intraday"],
+        ashare: true,
+        crypto: true,
+        fut: false,
+        probe: Some("z.parquet"),
+        pre: &[],
+        note: "期货的分钟粒度直接物化成 bars 即可",
+    },
+    // ---------- 加密专属 ----------
+    FlagSpec {
+        name: "--leverage",
+        names: &["--leverage"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("3"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--funding-rate",
+        names: &["--funding-rate"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("0.0001"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--funding",
+        names: &["--funding"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("f.parquet"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--no-funding",
+        names: &["--no-funding"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: None,
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--taker-rate",
+        names: &["--taker-rate"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("0.0005"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--maker-rate",
+        names: &["--maker-rate"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("0.0002"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--slippage",
+        names: &["--slippage"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("0.0005"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--exit-fill",
+        names: &["--exit-fill"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("maker"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--liq-fee-rate",
+        names: &["--liq-fee-rate"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("0.01"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--liq-forfeit-margin",
+        names: &["--liq-forfeit-margin"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: None,
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--no-liquidation",
+        names: &["--no-liquidation"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: None,
+        pre: &[],
+        note: "",
+    },
+    // 🔴 本格就是 2026-10-26 实测漏掉的两格（喂 A 股/期货曾 rc=0 静默忽略）——
+    //    期货**有**保证金/强平概念，用户传逐符号档位表会以为在约束强平，实际完全未建模。
+    FlagSpec {
+        name: "--maint-tiers",
+        names: &["--maint-tiers"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("tiers.json"),
+        pre: &[],
+        note: "逐符号维持保证金档位只有加密永续引擎消费；期货的保证金率走 `--specs`（品种级 margin_rate），别混用",
+    },
+    FlagSpec {
+        name: "--weight-rebalance",
+        names: &["--weight-rebalance"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: None,
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--rebalance-tol",
+        names: &["--rebalance-tol"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("0.01"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--liq-fee-fallback",
+        names: &["--liq-fee-fallback"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("off"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--liq-partial",
+        names: &["--liq-partial"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: None,
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--liq-partial-buffer",
+        names: &["--liq-partial-buffer"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("0.05"),
+        pre: &["--liq-partial"],
+        note: "",
+    },
+    FlagSpec {
+        name: "--notional-lev",
+        names: &["--notional-lev"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("1"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--leverage-brackets",
+        names: &["--leverage-brackets"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("brackets.json"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--symbol-filters",
+        names: &["--symbol-filters"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("filters.json"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--liq-trigger",
+        names: &["--liq-trigger"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("extreme"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--liq-order / --liq-vs-fill-order",
+        names: &["--liq-order", "--liq-vs-fill-order"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("fill_first"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--violent-bar-threshold",
+        names: &["--violent-bar-threshold"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("0.15"),
+        pre: &[],
+        note: "",
+    },
+    // ---------- 期货专属 ----------
+    FlagSpec {
+        name: "--specs",
+        names: &["--specs"],
+        ashare: false,
+        crypto: false,
+        fut: true,
+        probe: Some("specs.parquet"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--slippage-ticks",
+        names: &["--slippage-ticks"],
+        ashare: false,
+        crypto: false,
+        fut: true,
+        probe: Some("1"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--no-roll",
+        names: &["--no-roll"],
+        ashare: false,
+        crypto: false,
+        fut: true,
+        probe: None,
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--roll-cost",
+        names: &["--roll-cost"],
+        ashare: false,
+        crypto: false,
+        fut: true,
+        probe: Some("on"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--close-pref",
+        names: &["--close-pref"],
+        ashare: false,
+        crypto: false,
+        fut: true,
+        probe: Some("prev"),
+        pre: &[],
+        note: "",
+    },
+];
+
+/// 市场域的中文名（文案用）
+fn market_label(m: Market) -> &'static str {
+    match m {
+        Market::AShare => "A 股",
+        Market::Crypto => "加密",
+        Market::Fut => "期货",
+    }
+}
+
+/// 各域尾文案：说清"为什么这些参数在本域没有语义"＋"该怎么改"。
+///
+/// 文案错了等于没拒 —— 所以每条都要点名**该改去哪**，而不是只说"不支持"。
+fn flag_guard_tail(m: Market) -> &'static str {
+    match m {
+        Market::AShare => {
+            "A 股没有杠杆/资金费/强平/整手保证金概念，这些参数此前被**静默忽略**、\
+             结果与不传时逐字节相同。要么去掉它们，要么加 `--market crypto`（或 `--market fut`）。"
+        }
+        Market::Crypto => {
+            "加密 7×24、无涨跌停/停牌/复权/除权除息、无三档手续费/整手/换月，\
+             这些参数在本域没有对应语义。要么去掉它们，要么把 `--market` 改回 `ashare`（或 `fut`）。"
+        }
+        Market::Fut => {
+            "期货的口径是**整手 / 三档手续费 / 品种保证金率 / 按 tick 滑点**，\
+             这些参数没有对应语义（此前会静默忽略 ⇒ 结论变了却无任何信号）。\
+             要么去掉它们，要么改回 `--market ashare|crypto`。"
+        }
+    }
+}
+
+/// **域守卫**：本市场域不支持、但用户显式给了的旗标 ⇒ `bad_args`（rc=2）。
+///
+/// 判据（穷举测试逐格钉住）：**要么生效、要么 bad_args，不存在第三种结果**。
+/// 允许的第三种结果是"rc=0 但没生效" —— 那正是 2026-10-26 实测到的 `--maint-tiers`。
+fn check_flag_domains(a: &BacktestArgs) -> Result<(), String> {
+    let bad: Vec<&FlagSpec> = FLAG_SPECS
+        .iter()
+        .filter(|s| !s.supports(a.market) && s.given(&a.seen))
+        .collect();
+    if bad.is_empty() {
+        return Ok(());
+    }
+    // 按「谁支持它」分组：一次报清（而不是报第一个就返回 —— 否则用户改一个跑一次）
+    let mut groups: Vec<(&'static str, Vec<String>)> = Vec::new();
+    for s in &bad {
+        let label = s.support_label();
+        let item = if s.note.is_empty() {
+            s.name.to_string()
+        } else {
+            format!("{}（{}）", s.name, s.note)
+        };
+        match groups.iter_mut().find(|(l, _)| *l == label) {
+            Some((_, v)) => v.push(item),
+            None => groups.push((label, vec![item])),
+        }
+    }
+    let lines: Vec<String> = groups
+        .into_iter()
+        .map(|(label, items)| format!("{} 是 **{label}专属**旗标", items.join(" / ")))
+        .collect();
+    Err(format!(
+        "bad_args: {}，不能用于 {}回测（`--market {}`）：{}",
+        lines.join("；"),
+        market_label(a.market),
+        market_flag_value(a.market),
+        flag_guard_tail(a.market)
+    ))
+}
+
+/// `--market` 的规范取值（文案里让调用侧能直接抄）
+fn market_flag_value(m: Market) -> &'static str {
+    match m {
+        Market::AShare => "ashare",
+        Market::Crypto => "crypto",
+        Market::Fut => "fut",
+    }
 }
 
 /// 从挂单文件（JSON 数组）peek 出标的名 —— 只读 `ts_code` 字段，不做完整解析
@@ -1086,163 +1726,20 @@ fn run_backtest_domains(
 ) -> Result<serde_json::Value, String> {
     // 市场域分派：加密走独立引擎（`engine_crypto`），A 股走原路径。
     // **两条路径零共享代码**（除数据结构与 Store 读取）—— 见 `Market` 的注释。
+    //
+    // 🔴 **域守卫 = 唯一入口（`FLAG_SPECS` 驱动）** —— DEF-20261026-07（2026-10-26）：
+    //    这里原先是**三条手写数组**（各自维护"本域不接受哪些旗标"，52 旗标 × 3 域 = 156 格），
+    //    实测（2026-10-26 同一台机）抓出 `--maint-tiers` 喂 A 股/期货 ⇒ **rc=0 静默忽略**，
+    //    而同族的 `--liq-order` 却守住了。根因不是"忘了一格"，是**没有穷举判据的表**。
+    //    现在支持矩阵只在 `FLAG_SPECS` 声明一次，三个域走**同一套判断**
+    //    （不存在"某个域忘了加分支"这种失败模式），穷举判据 =
+    //    `tests::every_flag_is_effective_or_bad_args_in_every_market`（52 × 3 逐格）。
+    check_flag_domains(a)?;
     if a.market == Market::Crypto {
-        // 风控（P2，2026-10-19）：只做了 A 股/ETF ⇒ 加密见到即拒。
-        // **单独判定**（不并入下面的通用 bad 列表）：那段文案会把新旗标说成"A 股/期货专属"，
-        // 误导调用侧去改 --market 而不是去掉旗标。文案错了等于没拒。
-        if a.risk_explicit {
-            return Err("bad_args: --risk-config 目前只支持 A 股/ETF（P2 范围）；加密/期货的风控规则尚未实现，拒绝静默忽略 —— 要么去掉该旗标，要么改回 --market ashare。".to_string());
-        }
-        if a.p6_explicit {
-            return Err("bad_args: --as-of/--pending-in/--pending-out 目前只支持 A 股/ETF（P6 模拟盘地基：逐日推进 + 挂单跨日）；加密/期货引擎是独立实现（engine_crypto/engine_fut），未接入挂单机制 —— 拒绝静默忽略。".to_string());
-        }
-        if a.resume_explicit {
-            return Err("bad_args: --resume-from/--emit-account 目前只支持 A 股/ETF（P3 地基：A 股 `Pf` 账户快照）；加密/期货的账本是独立实现（`PfCrypto`/`PfFut`），快照格式不通用 —— 拒绝静默忽略。".to_string());
-        }
-        // 🔴 **加密专属旗标不得出现在 A 股 run 里，反之亦然**（2026-10-02 全项目审查
-        //    `rust-strategy-02` 修的真 bug）：解析层对所有旗标一视同仁，而两个引擎各读各的
-        //    ⇒ **静默忽略**，用户以为参数生效了：
-        //      · A 股丢 `--leverage` / `--funding-rate` / `--no-funding` / `--funding` /
-        //        `--taker-rate` / `--maker-rate` / `--slippage` / `--no-liquidation`（实测与
-        //        不带这些旗标**逐字节相同**、rc=0）
-        //      · 加密丢 `--xdxr` / `--defer-max` / `--limit-tol` / `--sell-fill`
-        //    参数被静默吃掉是最坏的一类错：结论变了但没有任何信号。
-        //    fail-closed（bad_args）比"忽略"诚实 —— 调用侧要么去掉旗标，要么改 --market。
-        let bad: Vec<&str> = [
-            (a.xdxr_explicit, "--xdxr"),
-            (a.defer_max_explicit, "--defer-max"),
-            (a.limit_tol_explicit, "--limit-tol"),
-            (a.sell_fill_explicit, "--sell-fill"),
-            (a.commission_rate_explicit, "--commission-rate"),
-            (a.min_commission_explicit, "--min-commission"),
-            (a.stamp_tax_explicit, "--stamp-tax"),
-            (a.slippage_bp_explicit, "--slippage-bp"),
-            // 期货专属（2026-10-13）：见到即拒。**反向守卫同样要补** —— 只挡一个方向
-            // 等于把「两域旗标静默互串」这个已修过的 bug 换个方向再犯一次。
-            (a.specs_explicit, "--specs"),
-            (a.slippage_ticks_explicit, "--slippage-ticks"),
-            (a.no_roll_explicit, "--no-roll"),
-            (a.roll_cost_explicit, "--roll-cost"),
-            (a.close_pref_explicit, "--close-pref"),
-        ]
-        .iter()
-        .filter(|(set, _)| *set)
-        .map(|(_, name)| *name)
-        .collect();
-        if !bad.is_empty() {
-            return Err(format!(
-                "bad_args: {} 是 **A 股/期货专属**旗标，不能用于 `--market crypto`（加密 7×24、\
-                 无涨跌停/停牌/复权/除权除息，这些参数没有对应语义）。\
-                 要么去掉它们，要么把 --market 改回 ashare。",
-                bad.join(" / ")
-            ));
-        }
         return run_backtest_crypto(a);
     }
     if a.market == Market::Fut {
-        // 风控（P2，2026-10-19）：只做了 A 股/ETF ⇒ 期货见到即拒（单独判定，理由同加密分支）
-        if a.risk_explicit {
-            return Err("bad_args: --risk-config 目前只支持 A 股/ETF（P2 范围）；加密/期货的风控规则尚未实现，拒绝静默忽略 —— 要么去掉该旗标，要么改回 --market ashare。".to_string());
-        }
-        if a.resume_explicit {
-            return Err("bad_args: --resume-from/--emit-account 目前只支持 A 股/ETF（P3 地基：A 股 `Pf` 账户快照）；加密/期货的账本是独立实现（`PfCrypto`/`PfFut`），快照格式不通用 —— 拒绝静默忽略。".to_string());
-        }
-        // 期货专属旗标与另两域的**互斥守卫**（照加密域 rust-strategy-02 的教训：
-        // 参数被静默吃掉是最坏的一类错 —— 结论变了却没有任何信号）
-        let bad: Vec<&str> = [
-            (a.xdxr_explicit, "--xdxr"),
-            (a.defer_max_explicit, "--defer-max"),
-            (a.limit_tol_explicit, "--limit-tol"),
-            (a.sell_fill_explicit, "--sell-fill"),
-            (a.commission_rate_explicit, "--commission-rate"),
-            (a.min_commission_explicit, "--min-commission"),
-            (a.stamp_tax_explicit, "--stamp-tax"),
-            (a.slippage_bp_explicit, "--slippage-bp"),
-            (a.leverage_explicit, "--leverage"),
-            (a.funding_rate_explicit, "--funding-rate"),
-            (a.no_funding, "--no-funding"),
-            (a.funding_explicit, "--funding"),
-            (a.taker_rate.is_some(), "--taker-rate"),
-            (a.maker_rate.is_some(), "--maker-rate"),
-            (a.slippage.is_some(), "--slippage"),
-            (a.exit_fill.is_some(), "--exit-fill"),
-            (a.liq_fee_rate.is_some(), "--liq-fee-rate"),
-            (a.liq_forfeit_margin, "--liq-forfeit-margin"),
-            (a.no_liquidation, "--no-liquidation"),
-            // 目标权重双向（DEF-20261022-18）：加密引擎专属，期货没有 weight 协议
-            (a.weight_rebalance_explicit, "--weight-rebalance"),
-            (a.rebalance_tol_explicit, "--rebalance-tol"),
-            // 杠杆/强平口径加固（2026-10-23）：加密永续专属，期货没有 leverageBracket/保险清算费
-            (a.liq_fee_fallback_explicit, "--liq-fee-fallback"),
-            (a.liq_partial, "--liq-partial"),
-            (a.liq_partial_buffer_explicit, "--liq-partial-buffer"),
-            (a.notional_lev_explicit, "--notional-lev"),
-            (a.leverage_brackets_explicit, "--leverage-brackets"),
-            (a.symbol_filters_explicit, "--symbol-filters"),
-            (a.liq_trigger_explicit, "--liq-trigger"),
-            // DEF-20261024-02：bar 内「强平 vs 开盘撮合」次序 —— 加密永续专属（别的域没有强平）
-            (a.liq_order_explicit, "--liq-order / --liq-vs-fill-order"),
-            (a.violent_bar_threshold_explicit, "--violent-bar-threshold"),
-        ]
-        .iter()
-        .filter(|(set, _)| *set)
-        .map(|(_, name)| *name)
-        .collect();
-        if !bad.is_empty() {
-            return Err(format!(
-                "bad_args: {} 属于 A 股/加密专属旗标，不能用于 `--market fut`。\
-                 期货的口径是**整手 / 三档手续费 / 品种保证金率 / 按 tick 滑点**，\
-                 这些参数没有对应语义（此前会静默忽略 ⇒ 结论变了却无任何信号）。\
-                 要么去掉它们，要么改回 --market ashare|crypto。",
-                bad.join(" / ")
-            ));
-        }
         return run_backtest_fut(a);
-    }
-    // A 股方向：加密专属旗标一律拒绝（见上）
-    let bad_crypto: Vec<&str> = [
-        (a.leverage_explicit, "--leverage"),
-        (a.funding_rate_explicit, "--funding-rate"),
-        (a.no_funding, "--no-funding"),
-        (a.funding_explicit, "--funding"),
-        (a.taker_rate.is_some(), "--taker-rate"),
-        (a.maker_rate.is_some(), "--maker-rate"),
-        (a.slippage.is_some(), "--slippage"),
-        (a.exit_fill.is_some(), "--exit-fill"),
-        (a.liq_fee_rate.is_some(), "--liq-fee-rate"),
-        (a.liq_forfeit_margin, "--liq-forfeit-margin"),
-        (a.no_liquidation, "--no-liquidation"),
-        // 目标权重双向（DEF-20261022-18）：加密引擎专属
-        (a.weight_rebalance_explicit, "--weight-rebalance"),
-        (a.rebalance_tol_explicit, "--rebalance-tol"),
-        // 杠杆/强平口径加固（2026-10-23）：加密永续专属（A 股没有杠杆/强平/逐标的档位）
-        (a.liq_fee_fallback_explicit, "--liq-fee-fallback"),
-        (a.liq_partial, "--liq-partial"),
-        (a.liq_partial_buffer_explicit, "--liq-partial-buffer"),
-        (a.notional_lev_explicit, "--notional-lev"),
-        (a.leverage_brackets_explicit, "--leverage-brackets"),
-        (a.symbol_filters_explicit, "--symbol-filters"),
-        // DEF-20261024-02（2026-10-24）：bar 内「强平 vs 开盘撮合」次序，A 股没有强平
-        (a.liq_order_explicit, "--liq-order / --liq-vs-fill-order"),
-        (a.violent_bar_threshold_explicit, "--violent-bar-threshold"),
-        // 期货专属（2026-10-13）：见到即拒（静默忽略 = 结论变了却无任何信号）
-        (a.specs_explicit, "--specs"),
-        (a.slippage_ticks_explicit, "--slippage-ticks"),
-        (a.no_roll_explicit, "--no-roll"),
-        (a.roll_cost_explicit, "--roll-cost"),
-        (a.close_pref_explicit, "--close-pref"),
-    ]
-    .iter()
-    .filter(|(set, _)| *set)
-    .map(|(_, name)| *name)
-    .collect();
-    if !bad_crypto.is_empty() {
-        return Err(format!(
-            "bad_args: {} 是 **加密/期货专属**旗标，不能用于 A 股回测（缺省 --market 即 ashare）。\
-             A 股没有杠杆/资金费/强平/整手保证金概念，这些参数此前被**静默忽略**、结果与不传时逐字节相同。\
-             要么去掉它们，要么加 `--market crypto`（或 `--market fut`）。",
-            bad_crypto.join(" / ")
-        ));
     }
     let intraday_path = if a.bars_intraday.is_empty() {
         None
@@ -2069,6 +2566,32 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 "rejects_n": s.order_filter_rejects_n as u64,
                 "size_step_rounded_n": s.size_step_rounded_n as u64,
                 "price_tick_rounded_n": s.price_tick_rounded_n as u64,
+                // 🔴 **量化误差的量化指标**（DEF-20261022-16，2026-10-26）：原先这里只有
+                //    `costs.unmodeled` 里的一句常量名 `step_tick_min_notional` —— 回答不了
+                //    "这一轮到底差多少"。现在把"取整离连续量有多远"变成两个 bp 数，
+                //    并点名最差的币与"资金档下根本下不出单"的币。
+                //    ⚠️ 只在**真做了取整/拒单**时有数：没给 `--symbol-filters` 时引擎是
+                //    恒等映射，编一个数就是假读数（`note` 里说清"未建模 ≠ 误差 0"）。
+                "quantization": {
+                    "modeled": cfg.symbol_filters.is_some() && s.order_filters_uncovered.is_empty(),
+                    "formula": "单笔量子误差(bp) = 0.5 × step_size × 成交价 / 单笔名义 × 1e4",
+                    "n_orders": s.quant.n as u64,
+                    "quant_err_bp_median": sim_core::fmt::round_n(s.quant.median_bp, 2),
+                    "worst_quant_bp": sim_core::fmt::round_n(s.quant.max_bp, 2),
+                    "worst_symbol": s.quant.worst_symbol.clone(),
+                    "min_notional_blocks_n": s.order_filter_rejects_n as u64,
+                    "untradable_symbols": s.quant.untradable_symbols.clone(),
+                    "note": if cfg.symbol_filters.is_none() {
+                        "未给 `--symbol-filters` ⇒ 数量/价格是**连续量**（引擎恒等映射）：\
+                         本块全 0 不代表误差为 0，只代表**未建模**（见 costs.unmodeled）"
+                    } else if !s.order_filters_uncovered.is_empty() {
+                        "部分标的没有过滤器 ⇒ 它们的取整/minNotional 未建模；\
+                         `symbols_uncovered` 已点名"
+                    } else {
+                        "全部涉及标的都有交易所过滤器 ⇒ 取整与 minNotional 均已建模；\
+                         本块的 bp 数是**实际发生**的量子误差分布"
+                    },
+                },
             },
             // 🔴 **P0-3 名义杠杆**（2026-10-23 老板追加）：`weight` 定仓下"实际几倍"的四件套。
             //    **逐字定义见 `SizingStats` 的表格**（2026-10-23 修正：`max_position_leverage`
@@ -2527,6 +3050,353 @@ mod fmt {
             .expect("解析应成功");
             let e = crate::run_backtest(&c).expect_err("文件不存在，必然失败");
             assert!(!e.contains("专属"), "不该被异域旗标校验拦下：{e}");
+        }
+
+        /// **DEF-20261026-07 判据（穷举矩阵）**：每个「旗标 × 市场」组合只能是
+        /// 「支持（能解析 + 守卫放行）」或「`bad_args`」，**不允许第三种结果"rc=0 但没生效"**。
+        ///
+        /// 修前实测（2026-10-26，同一台机）：`--maint-tiers` 喂 A 股 / 期货两格 ⇒ **rc=0 静默忽略**
+        /// （期货侧 `perf`/`stats`/`fut` 与不带该旗标逐位相同），而同族的 `--liq-order` 守住了。
+        /// 本用例把 `FLAG_SPECS` 的每一格都跑一遍，上面那两格现在必须是 `bad_args`。
+        ///
+        /// **能变红**：把 `FLAG_SPECS` 里任意一格的 `ashare/crypto/fut` 改错（例如把
+        /// `--maint-tiers` 的 `fut` 改成 `true`）⇒ 该格判据立刻红。
+        #[test]
+        fn every_flag_is_effective_or_bad_args_in_every_market() {
+            let markets = [
+                (crate::Market::AShare, "ashare"),
+                (crate::Market::Crypto, "crypto"),
+                (crate::Market::Fut, "fut"),
+            ];
+            let mut checked = 0usize;
+            for spec in crate::FLAG_SPECS {
+                for (mkt, mname) in markets {
+                    // argv = 该旗标必须先带的其它旗标 + 本旗标 + 探测值 + 基础参数
+                    // （`--market` 放**最后** ⇒ 它就是生效值；同名旗标以最后出现的为准）
+                    let mut argv: Vec<String> = Vec::new();
+                    for p in spec.pre {
+                        argv.push((*p).to_string());
+                    }
+                    argv.push(spec.names[0].to_string());
+                    if let Some(v) = spec.probe {
+                        argv.push(v.to_string());
+                    }
+                    for s in [
+                        "--bars",
+                        "x.parquet",
+                        "--decisions",
+                        "y.parquet",
+                        "--market",
+                        mname,
+                    ] {
+                        argv.push(s.to_string());
+                    }
+                    let a = crate::parse_backtest(&argv).unwrap_or_else(|e| {
+                        panic!("{} 在 {mname} 下应当能解析：{e}\nargv={argv:?}", spec.name)
+                    });
+                    assert_eq!(a.market, mkt, "{}：--market 应以最后一个为准", spec.name);
+                    // 判据的前置条件：argv 里给了，就必须进 `seen`（否则守卫根本看不见）
+                    assert!(
+                        spec.names.iter().any(|n| a.seen.contains(*n)),
+                        "{}：argv 给了却不进 seen ⇒ 守卫会看不见它（{mname}）",
+                        spec.name
+                    );
+                    let got = crate::check_flag_domains(&a);
+                    if spec.supports(mkt) {
+                        assert!(
+                            got.is_ok(),
+                            "{} 在 {mname} 应当生效，却被拒：{}",
+                            spec.name,
+                            got.expect_err("is_ok")
+                        );
+                    } else {
+                        let e = got.expect_err("本域不支持 ⇒ 必须 bad_args（静默忽略 = 假读数）");
+                        assert!(
+                            e.starts_with("bad_args:"),
+                            "{} 在 {mname}：拒单文案必须以 bad_args 开头：{e}",
+                            spec.name
+                        );
+                        // 文案要点名是哪个旗标（否则用户不知道该删哪个）
+                        assert!(
+                            e.contains(spec.names[0]),
+                            "{} 在 {mname}：拒单文案没点名该旗标：{e}",
+                            spec.name
+                        );
+                        assert!(
+                            !e.contains("未知参数"),
+                            "{} 在 {mname}：不许退化成「未知参数」（那是解析层文案）：{e}",
+                            spec.name
+                        );
+                        assert!(
+                            e.contains(mname),
+                            "{} 在 {mname}：拒单文案要点名当前市场：{e}",
+                            spec.name
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+            assert_eq!(checked, crate::FLAG_SPECS.len() * 3);
+            assert!(
+                checked >= 150,
+                "矩阵规模缩水到 {checked} 格 —— 表被删条目了？"
+            );
+        }
+
+        /// **DEF-20261026-07 判据（结构性对拍）**：支持矩阵必须与**引擎接线**一致 ——
+        /// 表说「某域支持某旗标」，该旗标对应的 Cfg 字段就必须出现在**那个域**的
+        /// `run_backtest_*` 函数体里；反之（表说不支持）就不许出现。
+        ///
+        /// 为什么需要这一条（第一版穷举用例的教训，**实测**）：只对着 `FLAG_SPECS` 自己断言
+        /// 「表说支持 ⇒ 守卫放行」是**自指**的 —— 把 `--maint-tiers` 的 `fut` 改成 `true`，
+        /// 用例照样全绿（实测 rc=0）。所以必须要有一个**独立于表**的真相来源：
+        /// `Cfg` / `CryptoCfg` / `FutCfg` 三个结构体字面量就是"哪个引擎真读哪些参数"的现场证据。
+        ///
+        /// **能变红**：把 `--maint-tiers` 的 `fut` 改成 `true` ⇒ `maint_tiers:` 不在
+        /// `run_backtest_fut` 里 ⇒ 立刻红；把某旗标从某引擎的 Cfg 里摘掉而表没改 ⇒ 同样红。
+        ///
+        /// 覆盖不到的一小撮（视图/选择器/非 Cfg 接线，如 `--emit-state` 走 `state_*::emit`）
+        /// 列在 `NO_WIRING` 里，由下面那条「冻结矩阵」用例兜底。
+        #[test]
+        fn support_matrix_matches_engine_cfg_wiring() {
+            fn body(src: &str, marker: &str) -> String {
+                let start = src
+                    .find(marker)
+                    .unwrap_or_else(|| panic!("源码里找不到 {marker}"));
+                let rest = &src[start..];
+                let end = rest.find("\nfn ").unwrap_or(rest.len());
+                // 去注释：只留代码（注释里点名字段/旗标很常见，留着会制造假红/假绿）
+                rest[..end]
+                    .lines()
+                    .map(|l| l.split("//").next().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            fn wiring_field(name: &str) -> Option<String> {
+                let base = name.split(" / ").next().unwrap_or(name);
+                let f = base.trim_start_matches('-').replace('-', "_");
+                // 旗标名 ↔ Cfg 字段名**不同名**的少数几处（只在这个方向上是显式的：
+                // 新增旗标默认按「`--a-b` ⇒ `a_b:`」去核，写错就会红，不会静默漏检）
+                const FIELD_OVERRIDE: &[(&str, &str)] = &[
+                    ("no_funding", "funding_enabled"),
+                    ("no_roll", "roll_close"),
+                    ("risk_config", "risk"),
+                    ("no_xdxr", "xdxr"),
+                ];
+                if let Some((_, to)) = FIELD_OVERRIDE.iter().find(|(from, _)| *from == f) {
+                    return Some((*to).to_string());
+                }
+                // 这些旗标的"生不生效"不在 Cfg 字面量里（视图 / 选择器 / 走别的函数接线），
+                // 支持情况由下面「冻结矩阵」用例兜底。
+                const NO_WIRING: &[&str] = &[
+                    "bars",
+                    "decisions",
+                    "market",
+                    "json",
+                    "top",
+                    "trial",
+                    "emit_state",
+                    "bars_intraday",
+                    "no_liquidation",
+                    "specs",
+                ];
+                if NO_WIRING.contains(&f.as_str()) {
+                    None
+                } else {
+                    Some(f)
+                }
+            }
+
+            let src = include_str!("main.rs");
+            let bodies = [
+                (
+                    "A 股",
+                    crate::Market::AShare,
+                    body(src, "fn run_backtest_domains("),
+                ),
+                (
+                    "加密",
+                    crate::Market::Crypto,
+                    body(src, "fn run_backtest_crypto("),
+                ),
+                (
+                    "期货",
+                    crate::Market::Fut,
+                    body(src, "fn run_backtest_fut("),
+                ),
+            ];
+            let mut checked = 0usize;
+            let mut wrong: Vec<String> = Vec::new();
+            for spec in crate::FLAG_SPECS {
+                let Some(field) = wiring_field(spec.name) else {
+                    continue;
+                };
+                for (label, mkt, code) in &bodies {
+                    let wired = code.contains(&format!("{field}:"))
+                        || code.contains(&format!("\"{field}\""));
+                    if spec.supports(*mkt) != wired {
+                        wrong.push(format!(
+                            "{} 在 {label}：表说 supports={}，引擎接线 wired={wired}",
+                            spec.name,
+                            spec.supports(*mkt)
+                        ));
+                    }
+                }
+                checked += 1;
+            }
+            assert!(
+                checked >= 35,
+                "结构化对拍只覆盖了 {checked} 个旗标 —— 覆盖率塌了（NO_WIRING 被乱加？）"
+            );
+            assert!(
+                wrong.is_empty(),
+                "支持矩阵与引擎接线不一致（表错或接线错，二者必有一错）：\n  {}",
+                wrong.join("\n  ")
+            );
+        }
+
+        /// **DEF-20261026-07 判据（冻结矩阵）**：把 55 个旗标 × 3 域的**支持状态**冻结成
+        /// 指纹（`旗标|ACF`，出现哪个字母 = 该域支持）。改 `FLAG_SPECS` 任意一格 ⇒ 与本指纹
+        /// 不符 ⇒ 红。
+        ///
+        /// 为什么要冻结（而不是"信任表"）：上一轮实测证明自指断言抓不到"表被改错"。
+        /// 指纹的**唯一增加方式**是**显式**改这里 ⇒ 任何一格变动都会出现在 diff 里，
+        /// 该被问一句"你凭什么说它在这一域生效"。（与缺陷单域 D6「验收判据指纹只增不改」同款。）
+        #[test]
+        fn flag_support_matrix_matches_frozen_fingerprint() {
+            const FROZEN: &[&str] = &[
+                "--bars|ACF",
+                "--decisions|ACF",
+                "--capital|ACF",
+                "--size-fraction|ACF",
+                "--fill-mode|ACF",
+                "--max-positions|ACF",
+                "--emit-state|ACF",
+                "--trial|ACF",
+                "--top|ACF",
+                "--json|ACF",
+                "--market|ACF",
+                "--defer-max|A",
+                "--limit-tol|A",
+                "--sell-fill|A",
+                "--xdxr|A",
+                "--no-xdxr|A",
+                "--commission-rate|A",
+                "--min-commission|A",
+                "--stamp-tax|A",
+                "--slippage-bp|A",
+                "--risk-config|A",
+                "--resume-from|A",
+                "--emit-account|A",
+                "--as-of|A",
+                "--pending-in|A",
+                "--pending-out|A",
+                "--bars-intraday|AC",
+                "--leverage|C",
+                "--funding-rate|C",
+                "--funding|C",
+                "--no-funding|C",
+                "--taker-rate|C",
+                "--maker-rate|C",
+                "--slippage|C",
+                "--exit-fill|C",
+                "--liq-fee-rate|C",
+                "--liq-forfeit-margin|C",
+                "--no-liquidation|C",
+                "--maint-tiers|C",
+                "--weight-rebalance|C",
+                "--rebalance-tol|C",
+                "--liq-fee-fallback|C",
+                "--liq-partial|C",
+                "--liq-partial-buffer|C",
+                "--notional-lev|C",
+                "--leverage-brackets|C",
+                "--symbol-filters|C",
+                "--liq-trigger|C",
+                "--liq-order / --liq-vs-fill-order|C",
+                "--violent-bar-threshold|C",
+                "--specs|F",
+                "--slippage-ticks|F",
+                "--no-roll|F",
+                "--roll-cost|F",
+                "--close-pref|F",
+            ];
+            let mut got: Vec<String> = crate::FLAG_SPECS
+                .iter()
+                .map(|s| {
+                    let mut m = String::new();
+                    if s.ashare {
+                        m.push('A');
+                    }
+                    if s.crypto {
+                        m.push('C');
+                    }
+                    if s.fut {
+                        m.push('F');
+                    }
+                    format!("{}|{m}", s.name)
+                })
+                .collect();
+            got.sort();
+            let want: Vec<String> = {
+                let mut v: Vec<String> = FROZEN.iter().map(|s| s.to_string()).collect();
+                v.sort();
+                v
+            };
+            let added: Vec<&String> = got.iter().filter(|g| !want.contains(g)).collect();
+            let removed: Vec<&String> = want.iter().filter(|w| !got.contains(w)).collect();
+            assert!(
+                added.is_empty() && removed.is_empty(),
+                "支持矩阵与冻结指纹不符 ——\n  表里新增/改动：{added:?}\n  指纹里有而表里没有：{removed:?}\n\
+                 （真要改支持面 ⇒ 同时改 `FLAG_SPECS` 与 `FROZEN`，并在缺陷单/文档里说明理由）"
+            );
+            assert_eq!(want.len(), 55, "冻结矩阵条目数变了");
+        }
+
+        /// **反漂移判据（另一半）**：解析层 match 臂里出现的每个 `--flag` 字面量都必须
+        /// 登记在 `FLAG_SPECS`，否则守卫看不见它 —— 那正是本单的根因（表靠手写、没有穷举判据）。
+        ///
+        /// 做法：`include_str!("main.rs")` 读源码本身，截「`fn parse_backtest` 的函数体」
+        /// （到下一个顶层 `fn ` 为止），**只扫含 `=>` 的行**（= match 臂；注释里的旗标提及
+        /// 不含 `=>`，不会被误当成声明）。
+        ///
+        /// **能变红**：在解析层加一个臂 `"--foo" => …` 而不往 `FLAG_SPECS` 加条目 ⇒ 立刻红。
+        #[test]
+        fn every_parse_arm_flag_is_declared_in_flag_specs() {
+            let src = include_str!("main.rs");
+            let start = src
+                .find("fn parse_backtest(")
+                .expect("找不到 parse_backtest");
+            let body = &src[start..];
+            let end = body.find("\nfn ").expect("parse_backtest 之后没有顶层 fn");
+            let body = &body[..end];
+            let mut declared: Vec<&str> = crate::FLAG_SPECS
+                .iter()
+                .flat_map(|s| s.names.iter().copied())
+                .collect();
+            declared.sort_unstable();
+            let mut missing: Vec<String> = Vec::new();
+            let mut scanned = 0usize;
+            for line in body.lines().filter(|l| l.contains("=>")) {
+                for tok in line.split('"') {
+                    // 只认「以 -- 开头且不含空格」的字面量（`--liq-order / --liq-vs-fill-order`
+                    // 那种带空格的是文案展示名，不是解析层认的名字）
+                    if tok.starts_with("--") && !tok.contains(' ') {
+                        scanned += 1;
+                        if !declared.contains(&tok) {
+                            missing.push(tok.to_string());
+                        }
+                    }
+                }
+            }
+            assert!(
+                scanned >= 40,
+                "解析臂里只扫到 {scanned} 个旗标字面量 —— 扫描逻辑失效（解析结构被改写了？）"
+            );
+            assert!(
+                missing.is_empty(),
+                "这些旗标解析层认、却没登记进 FLAG_SPECS（守卫看不见 ⇒ 异域静默忽略）：{missing:?}"
+            );
         }
     }
 }

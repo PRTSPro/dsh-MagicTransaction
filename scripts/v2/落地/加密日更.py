@@ -178,6 +178,16 @@ FUNDING_LOOKBACK_DAYS = 30
 
 ALL_DATASETS = ("kline", "funding", "open_interest", "long_short", "taker_ratio", "symbol_meta")
 
+#: 🔴 小时链 c1（`日更机械.py --phase crypto`）的取数窗口天数 = **编排正本里的值**。
+#: 这里镜像一份是为了让 `--from-raw` 能判断"某天原始层没字节，到底该算 c1 没跑(fail)
+#: 还是窗口根本不覆盖(unfetched)" —— 见 `raw_missing_status`（DEF-20261026-04）。
+#: ⚠️ 两侧一旦不一致 ⇒ 自检报红（`--self-test` 会解析 `日更机械.py` 的值对拍）。
+C1_WINDOW_DAYS = 1
+
+#: `--from-raw` 记账状态：原始层**从没取过**这一段（结构性缺口，不是取坏了）。
+#: 刻意**不叫** `fail`：C6 只数 `status='fail'`，灌进去会让"每晚几百条 fail"变成常态噪声。
+RAW_UNFETCHED_STATUS = "unfetched"
+
 #: 全历史回补起点：Binance U 本位合约 2019-09 上线
 FULL_START = "2019-09-01"
 
@@ -740,6 +750,53 @@ def _day_dt(d) -> datetime:
     return datetime(d.year, d.month, d.day)
 
 
+def raw_missing_status(day, *, today_utc, window_days: int = C1_WINDOW_DAYS) -> str:
+    r"""`--from-raw` 里"原始层**没取过**这一天"该记什么状态 —— **纯函数**（`--self-test` 覆盖）。
+
+    🔴 2026-10-26（DEF-20261026-04）：两种完全不同的事被同一条通道报成 fail：
+
+      · **`never_fetched`（从没取过）**：原始层里该 ident 压根没有覆盖这一天的分片
+        —— 典型成因是**两条链的窗口不一致**：小时链 c1 只取 `CRYPTO_WINDOW_DAYS` 天，
+        而夜里 n1 `--from-raw` 按 7 天窗口回放 ⇒ 那 5 天**永远不会**有字节。
+        把它记成 `fail` 纯属**结构性灌水**：它会每晚固定出现、永不消退，还会污染
+        `加密质检 C6` 的 fail 计数与 `--from-raw` 的 verdict。
+      · **`fetched_but_short`（取了但缺）**：有相交分片但字节不全/被截断 —— 这是**真丢数**，
+        必须继续 fail-closed（这条通道一点没松：回放侧 `RawMissingError` 一字未改）。
+
+    分流规则（**故意留一道内侧红线**）：落在**小时链覆盖窗之内**的日子仍记 `fail`
+    —— 那是"c1 今晚真的没跑"，不是窗口口径问题；只有窗外（c1 本来就不负责）才记 `unfetched`。
+    窗口取 `window_days + 1`（c1 的窗口 + 尾日补完那一天的余量），宁严不松。
+    """
+    edge = today_utc - timedelta(days=int(window_days))
+    return "fail" if day >= edge else "unfetched"
+
+
+def _mark_raw_missing(con, dataset: str, symbol: str, missing: list, *,
+                      freq: str = "") -> int:
+    r"""把"原始层**从没取过**的日子"分流记账（DEF-20261026-04）。返回记成 `unfetched` 的日数。
+
+    · `fail`：落在小时链 c1 覆盖窗内 —— c1 本该取到却没有 ⇒ **真问题**，照旧 fail（内侧红线）；
+    · `unfetched`：窗外 —— c1 的窗口本来就不覆盖，n1 用 7 天窗回放必然扑空 ⇒ 结构性缺口，
+      不记 fail（否则每晚几百条、C6 计数被灌水、cryptonight 每晚恒 FAIL）。
+
+    ⚠️ **不是"放宽"**：`unfetched` 的行仍然**逐日**落在 `import_log` 里（可数、可查），只是不再冒充
+    "取坏了"；真丢数（有分片但字节不全）仍由回放侧 `RawMissingError` ⇒ `fail`，一字未改。
+    """
+    if not missing:
+        return 0
+    today = _utcnow().date()
+    by_status: dict = {}
+    for d in missing:
+        by_status.setdefault(raw_missing_status(d, today_utc=today), []).append(d)
+    for st, ds in by_status.items():
+        mark_many(con, dataset, symbol, ds, 0, st, 0, freq=freq)
+    n_unf = len(by_status.get(RAW_UNFETCHED_STATUS, []))
+    n_fail = len(by_status.get("fail", []))
+    log(f"  ⚠️ {dataset} {symbol}{('/' + freq) if freq else ''}：原始层**没取过** {len(missing)} 日"
+        f"（记 unfetched {n_unf} / c1 窗内记 fail {n_fail}；窗口口径见 DEF-20261026-04）")
+    return n_unf
+
+
 def raw_replay_units(http, ident: str, days: list) -> tuple:
     r"""`--from-raw` 专用：按**原始层实际记录过的请求窗口**把待补日切成可回放的单元。
 
@@ -798,11 +855,12 @@ def raw_replay_units(http, ident: str, days: list) -> tuple:
             continue
         units.append((seg, s, s_end))
     missing = sorted(want - covered)
-    # 覆盖不到的段**照样下发**（让回放客户端 fail-closed 点名 `raw_missing` 并记 fail），
-    # 但按原切分（短段逐日/长段整段）—— 这些段本来就没有字节，一条宽的报一次更清楚、也不写 0。
-    for run in contiguous_runs(missing):
-        for u in raw_day_runs(run):
-            units.append((u, _day_dt(u[0]), _day_dt(u[-1]) + timedelta(days=1)))
+    # 🔴 2026-10-26（DEF-20261026-04）：**不再**把"原始层没取过"的日子当成回放单元下发。
+    #    旧行为是"照样下发 ⇒ 回放客户端 fail-closed 点名 raw_missing ⇒ 记 fail"，
+    #    于是 7 天窗 vs 2 天覆盖时每晚固定几百条结构性 fail（C6 被灌水、cryptonight 每晚 FAIL）。
+    #    现在：这些日子由调用方按 `raw_missing_status()` 分流记账（c1 窗内 = fail，
+    #    窗外 = unfetched），**既不少报缺口、也不把"没取过"记成"取坏了"**。
+    #    ⚠️ 真丢数（有相交分片但字节不全）仍走回放侧的 RawMissingError ⇒ 照旧 fail-closed。
     units.sort(key=lambda x: (x[1], x[0][0]))
     return units, missing
 
@@ -935,6 +993,9 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
     #    `--from-raw` 时它按**原始层实际记录过的窗口**切段（每个标的 cover 不同 ⇒ 整年窗口
     #    会被 fail-closed 整段拒掉），网络侧仍是 `_units_for_days`（逐位不变）。
     units, raw_missing = _units_for_http(http, f"{symbol}.klines.{freq}", todo)
+    # 🔴 DEF-20261026-04：原始层"从没取过"的日 **不进回放单元**（见 `raw_replay_units`），
+    #    这里分流记账：c1 窗内 ⇒ fail（小时链真没跑）；窗外 ⇒ `unfetched`（结构性缺口）。
+    unfetched = _mark_raw_missing(con, "kline", symbol, raw_missing, freq=freq)
     for unit, s, s_end in units:
         if len(unit) > 1:
             wide += 1
@@ -1033,7 +1094,9 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
             # 与"跳过覆盖""未跑"一样，必须可数、可上报，不许静默消失。
             "zero_tail_dropped": zero_total,
             # `--from-raw` 且原始层没有任何窗口覆盖的日（显式上报；网络侧恒空）
-            "raw_missing_days": raw_missing}
+            "raw_missing_days": raw_missing,
+            # 其中"原始层从没取过 ⇒ 记 unfetched（不记 fail）"的日数（DEF-20261026-04）
+            "raw_unfetched": unfetched}
 
 
 def per_symbol_todo_days(days: list, wm, *, lookback_days: int = FUNDING_LOOKBACK_DAYS,
@@ -1245,6 +1308,7 @@ def land_funding(con, http, symbol: str, days: list, *, force: bool,
     wide = 0
     # 同 `land_kline`：`--from-raw` 时按原始层记录过的窗口切段（2026-10-20，规格书 §3.1）
     units, raw_missing = _units_for_http(http, f"{symbol}.funding", todo)
+    unfetched = _mark_raw_missing(con, "funding", symbol, raw_missing)
     for unit, s, s_end in units:
         if len(unit) > 1:
             wide += 1
@@ -1293,7 +1357,8 @@ def land_funding(con, http, symbol: str, days: list, *, force: bool,
                 failed += len(unit)
     return {"ok": ok, "skipped": len(days) - len(todo), "failed": failed,
             "deferred": deferred, "rows": row_total, "wide_chunks": wide,
-            "no_gain": no_gain, "raw_missing_days": raw_missing}
+            "no_gain": no_gain, "raw_missing_days": raw_missing,
+            "raw_unfetched": unfetched}
 
 
 def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) -> dict:
@@ -1722,7 +1787,6 @@ def _fmt_ds_line(agg: dict) -> str:
     return (f"ok={agg.get('ok', 0)} skipped={agg.get('skipped', 0)} "
             f"failed={agg.get('failed', 0)} deferred={agg.get('deferred', 0)} "
             f"rows={agg.get('rows', 0)} ({agg.get('elapsed_s', 0)}s)")
-
 
 def sort_by_watermark(pairs: list) -> list:
     """按**水位升序**给标的排序 —— Q9(a)「账本即游标，缺口驱动轮转」（工单 §2，老板已批）。
@@ -2714,6 +2778,69 @@ def self_test() -> int:
     else:
         ok = False
         print(f"  ✗ vision②：显式清单分支变了：{_exp20}（SQL={_stub20b.sqls}）")
+
+    # ════════════ DEF-20261026-04：`never_fetched` vs `fetched_but_short` 的分流 ════════════
+    # 这一段的本质：**"原始层从没取过" ≠ "取了但缺"**。两者混在一条 `缺原始层` 通道里，
+    # 每晚固定几百条 fail（c1 只取 1 天、n1 按 7 天回放 ⇒ 那 6 天永远没字节）⇒ C6 计数被灌水、
+    # cryptonight 每晚恒 FAIL。分档后：窗外记 `unfetched`（照旧逐日落账本、但不冒充 fail），
+    # c1 窗内**仍记 fail**（那是小时链真没跑，内侧红线不许松）。
+    _T = _d("2026-10-26").date()
+    _cases21 = [
+        (_T, "fail", "当天 = c1 窗内 ⇒ fail（小时链本该取到）"),
+        (_T - timedelta(days=1), "fail", "昨天 = c1 窗内（含尾日补完余量）⇒ fail"),
+        (_T - timedelta(days=2), "unfetched", "前天 = 窗外 ⇒ unfetched（结构性没取，不记 fail）"),
+        (_T - timedelta(days=6), "unfetched", "7 天窗的最外沿 ⇒ unfetched（本缺陷的主战场）"),
+    ]
+    _b21 = [(d, raw_missing_status(d, today_utc=_T), w) for d, w, _ in _cases21
+            if raw_missing_status(d, today_utc=_T) != w]
+    if _b21:
+        ok = False
+        print(f"  ✗ 原始层缺日分流① 判错：{_b21}")
+    else:
+        print("  ✓ 原始层缺日分流①：c1 窗内(今/昨) ⇒ fail；窗外(前天~7天外沿) ⇒ unfetched"
+              "（负例：把窗口判据删掉一律记 unfetched ⇒ 内侧红线丢失且本项判红）")
+    # ①b `C1_WINDOW_DAYS` 必须与**编排正本**（`日更机械.py`）同值 —— 漂移了这条分流就错档
+    try:
+        _m_src = (Path(__file__).resolve().parents[3] / "scripts" / "v2" / "日更机械.py").read_text(
+            encoding="utf-8", errors="ignore")
+        _m_val = None
+        for _ln in _m_src.splitlines():
+            _s = _ln.strip()
+            if _s.startswith("CRYPTO_WINDOW_DAYS") and "=" in _s:
+                _m_val = int("".join(ch for ch in _s.split("=", 1)[1].strip() if ch.isdigit()))
+                break
+        if _m_val == C1_WINDOW_DAYS:
+            print(f"  ✓ 原始层缺日分流①b：`C1_WINDOW_DAYS={C1_WINDOW_DAYS}` 与 "
+                  f"`日更机械.CRYPTO_WINDOW_DAYS={_m_val}` 一致（两侧漂移会被本项抓住）")
+        else:
+            ok = False
+            print(f"  ✗ 原始层缺日分流①b：本文件 C1_WINDOW_DAYS={C1_WINDOW_DAYS} ≠ "
+                  f"日更机械.CRYPTO_WINDOW_DAYS={_m_val}（编排改了窗口，这里的判档必须跟）")
+    except Exception as _e21:                                  # noqa: BLE001
+        ok = False
+        print(f"  ✗ 原始层缺日分流①b：读不到编排正本 {Path(__file__).resolve().parents[2]}"
+              f"/scripts/v2/日更机械.py（{type(_e21).__name__}: {_e21}）")
+    # ② `raw_replay_units` **不再**把"没取过"的日当成回放单元下发（否则回放必抛 RawMissingError ⇒ fail）
+    _files21 = {}
+    _day21 = _d("2026-10-20").date()
+    _s_ms21 = CS.dt_to_ms(datetime(_day21.year, _day21.month, _day21.day))
+    _files21[(_day21.isoformat(), "XUSDT.klines.1m")] = (
+        {"chunks": [{"index": 0, "params": {
+            "symbol": "XUSDT", "interval": "1m", "limit": 1500,
+            "startTime": _s_ms21, "endTime": _s_ms21 + 86_400_000 - 1000}}],
+         "chunks_n": 1, "partial": False, "landed_at": "2026-10-21T00:10:00+0000",
+         "cover": {"start": _day21.isoformat(), "end": _day21.isoformat(), "src": "payload"}},
+        json.dumps([_kl(_s_ms21 + i * _SPAN) for i in range(3)]).encode("utf-8"))
+    _want21 = sorted([_day21] + [_day21 - timedelta(days=i) for i in (1, 2, 3)])   # 前 3 天**没有**字节
+    _u21, _m21 = raw_replay_units(CS.RawReplayClient(store=_MemStore(_files21)),
+                                  "XUSDT.klines.1m", _want21)
+    if len(_u21) == 1 and len(_m21) == 3 and _u21[0][0] == [_day21]:
+        print(f"  ✓ 原始层缺日分流②：4 天窗口里只有 1 天有字节 ⇒ 只下发 1 个单元、"
+              f"缺 {len(_m21)} 天**作为 missing 返回**（旧实现会把它们也下发 ⇒ 全记 fail）")
+    else:
+        ok = False
+        print(f"  ✗ 原始层缺日分流②：单元 {[u[0] for u in _u21]} / 缺 {_m21}"
+              f"（应为 1 个逐日单元 + 3 天 missing）")
 
     print("自检：全部通过" if ok else "自检：**有失败**")
     return 0 if ok else 1
@@ -3778,6 +3905,9 @@ def main(argv: list) -> int:
                         # `--from-raw`：原始层没有任何窗口覆盖的日（显式计数，见 raw_replay_units）
                         agg["raw_missing"] = (agg.get("raw_missing", 0)
                                               + len(r.get("raw_missing_days") or ()))
+                        # DEF-20261026-04：其中"原始层从没取过 ⇒ 记 unfetched 而非 fail"的日数
+                        agg["raw_unfetched"] = (agg.get("raw_unfetched", 0)
+                                                + int(r.get("raw_unfetched") or 0))
                 elif ds == "funding":
                     # 同上（资金费独立水位；它不受 30 天限制，可全历史）。
                     # 🔴 2026-10-18（E-07）：`gaps=` 传**点级**中间洞 —— 不然"某天少一个结算点"
@@ -3805,6 +3935,8 @@ def main(argv: list) -> int:
                     agg["no_gain"] = agg.get("no_gain", 0) + r.get("no_gain", 0)
                     agg["raw_missing"] = (agg.get("raw_missing", 0)
                                           + len(r.get("raw_missing_days") or ()))
+                    agg["raw_unfetched"] = (agg.get("raw_unfetched", 0)
+                                            + int(r.get("raw_unfetched") or 0))
         agg["elapsed_s"] = round(time.time() - t_ds, 1)
         summary["datasets"][ds] = agg
         summary["failed"] += agg.get("failed", 0)
@@ -3820,6 +3952,12 @@ def main(argv: list) -> int:
             log(f"[{ds}] ⚠️ {agg['zero_tail_dropped']} 根**零量持平 bar 拒绝入库**"
                 f"（volume=0 且 quote_volume=0，≥1 个完整 UTC 日无成交 ⇒ 退市/结算中；"
                 f"明细见上方逐条 ⚠️ 行）")
+        if agg.get("raw_unfetched"):
+            # DEF-20261026-04：**结构性缺口不许静默**。这些日子不是"取坏了"，是"从来没取过"
+            # （c1 的窗口不覆盖它们）⇒ 记 unfetched、不进 fail。要真补，得两步同窗口：
+            # `--raw-only --start <lo> --end <hi>` 先落层，再 `--from-raw` 同窗口入库。
+            log(f"[{ds}] ⚠️ {agg['raw_unfetched']} 个 (标的×日) 原始层**从没取过** ⇒ 记 unfetched"
+                f"（**不记 fail**；补法 = 两步同窗口：先 --raw-only 后 --from-raw）")
         if agg.get("budget_exhausted"):
             # 如实报"没跑完"，与"失败"分开 —— 否则看日志的人分不清"源坏了"与"时间不够"
             log(f"[{ds}] {_fmt_ds_line(agg)} "

@@ -393,6 +393,42 @@ def _self_test() -> int:
                      ("2026-10-19~2026-10-19", "ok", 88)],
                     ["20261016", "20261019"]) == [], ""),
     ]
+    # ── A8 **端到端**负例（2026-10-26，DEF-20261024-01 验收③）──────────────────────
+    # 上面几例只钉 `raw_body_summary` 的解析；验收③ 要的是"把该日 raw 换成空壳 ⇒ 判据判红"。
+    # 这里把 `原始层` 模块整体换桩（`check_raw_cross` 内部是 `import 原始层` ⇒ 桩生效），
+    # 在内存库里摆出"湖有 10-23、原始层 10-23 是空壳、10-22 正常"的现场。
+    import sys as _sys8
+    import types as _types8
+    _REAL_DAY = b'{"version":"x","result":{"pages":1,"data":[{"SECUCODE":"000001.SZ"}]}}'
+    _SHELL = (b'{"version":null,"result":null,"success":false,"message":"empty","code":9201}')
+    _stub_bodies = {("2026-10-23", n): _SHELL for n in DAY_MODE}
+    _stub_bodies.update({("2026-10-22", n): _REAL_DAY for n in DAY_MODE})
+    _stub8 = _types8.SimpleNamespace(
+        read=lambda domain, day, ident: _stub_bodies.get((day, ident)),
+        read_meta=lambda domain, day, ident: ({"params": {"batch": f"{day}~{day}"}}
+                                              if (day, ident) in _stub_bodies else {}))
+    _saved_mod = _sys8.modules.get("原始层")
+    _c8 = duckdb.connect()
+    try:
+        for _n in DAY_MODE:
+            _c8.execute(f"CREATE TABLE em_{_n} (trade_date DATE)")
+            for _d in ("2026-10-22", "2026-10-23"):
+                _c8.execute(f"INSERT INTO em_{_n} VALUES (CAST(? AS DATE))", [_d])
+        _sys8.modules["原始层"] = _stub8
+        _res8 = check_raw_cross(_c8, "2026-10-23", ["20261022", "20261023"])
+    finally:
+        _c8.close()
+        if _saved_mod is not None:
+            _sys8.modules["原始层"] = _saved_mod
+        else:
+            _sys8.modules.pop("原始层", None)
+    checks.append(("🔴 A8 端到端：湖有该日 + 原始层**空壳** ⇒ 必须判红（不是只看文件在）",
+                   bool(_res8) and all(not ok for ok, _m, _de in _res8.values()),
+                   (list(_res8.values())[0][1][:110] if _res8 else "无结果")))
+    checks.append(("A8 端到端：空壳日被**点名**进 shell_days（红得有据，不是一刀切）",
+                   bool(_res8) and all(_de["shell_days"] == ["2026-10-23"]
+                                       for _ok, _m, _de in _res8.values()),
+                   f"shell_days={[v[2]['shell_days'] for v in _res8.values()][:2]}"))
     bad = [c for c in checks if not c[1]]
     print(f"【东财质检 自检】{len(checks)} 项（不连库、不联网）")
     for name, ok, detail in checks:

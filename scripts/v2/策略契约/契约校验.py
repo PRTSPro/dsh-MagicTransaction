@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,62 @@ KINDS = ("order_intent", "fill", "account_snapshot")
 DOMAINS = ("ashare", "etf", "crypto", "fut")
 DIRECTIONAL_DOMAINS = ("crypto", "fut")   # 目标方向协议域
 EDGE_DOMAINS = ("ashare", "etf")          # 买卖边沿域
+
+# ────────────── decisions 决策列白名单（DEF-20261026-20，2026-10-26）──────────────
+# 🔴 起因：策略可以在 `signals(ctx)` 的 SQL 里多输出一列（实测
+#   `apps/strategy/examples/crypto/crypto_boll_ub_4h.py` 的 `{sl} AS stop_loss`），
+#   而 **全链路无人读它**（Rust 三引擎 grep 全 0、runner/pipeline 无处理）⇒
+#   "我设了 15% 止损" 实际不存在，**不报错、不告警、产物里还留着该字段**。
+#   决定性证据（出单时实测）：`sl=0.15 / 0.01 / 0.0` 三次回测**逐位相同**。
+#   根因不在某一行代码，在**决策列没有白名单** ⇒ "写错列名"与"写对列名"运行时不可区分。
+#
+# 白名单口径 = **契约文档声明的列集合**，不是"引擎恰好读的那些"：
+#   `ts_code` 标的 · `time` 决策时刻 · `action` 买/卖 · `qty` 数量 · `prio` 同刻排序 ·
+#   `frac` 现金/保证金比例 · `weight` 目标权重 · `leverage` 杠杆 · `close_frac` 平仓比例 ·
+#   `reduce_only` 只减仓 · `note` 备注（`sig:open` 等）· `signal` 信号原值 · `step` 网格步长
+# 实测依据（2026-10-26 全仓 5,857 份 `decisions_final.parquet` 的列集合 UNION）：
+#   **13 列全覆盖 + 仅 11 份带 `c0NN_*` 诊断列**（`c000_hold_days` / `c001_top_n` …）。
+#   ⇒ `c<三位数字>_*` 是既有的人工诊断列家族，**登记放行但计数可见**（见 `DIAG_COL_RE`），
+#     其余未声明列一律判错。这样 `stop_loss` 必红，而历史诊断列不误伤。
+DECISION_COLUMNS: tuple[str, ...] = (
+    "ts_code", "time", "action", "qty", "prio", "frac", "weight", "leverage",
+    "close_frac", "reduce_only", "note", "signal", "step",
+)
+#: 诊断列家族（策略自用的中间量，引擎不读、也**不得**冒充风控字段）
+DIAG_COL_RE = re.compile(r"^c\d{3}_")
+
+
+def check_decision_columns(cols, allow_extra=()) -> tuple[list[str], list[str]]:
+    """decisions 列集合校验 → `(errors, notes)`。**纯函数**（自检直接喂列名）。
+
+    - 未声明列且不在 `allow_extra` 里 ⇒ `errors` 点名（**这正是 `stop_loss` 变红的地方**）；
+    - `c<三位数字>_*` ⇒ 放行，但计入 `notes`（诊断列不是契约列，读产物的人要知道）；
+    - `allow_extra` = 逃生门（显式白名单）。⚠️ 用它**必须在调用侧留痕**（写进 run.json），
+      否则等于把"静默失效"换成"静默放行"。
+    """
+    errors: list[str] = []
+    notes: list[str] = []
+    known = set(DECISION_COLUMNS)
+    allow = {str(c) for c in allow_extra}
+    diag: list[str] = []
+    missing = [c for c in ("ts_code", "time", "action") if c not in set(map(str, cols))]
+    if missing:
+        errors.append(f"decisions 缺必需列：{missing}（没有它引擎读不到决策）")
+    for c in map(str, cols):
+        if c in known or c in allow:
+            continue
+        if DIAG_COL_RE.match(c):
+            diag.append(c)
+            continue
+        errors.append(
+            f"decisions 列 `{c}` **不是契约列**（引擎不读它，写了等于失效）"
+            f" ⇒ 契约列 = {list(DECISION_COLUMNS)}；"
+            f"若确为策略诊断列请用 `c<三位数字>_` 前缀或显式 --allow-extra-cols")
+    if diag:
+        notes.append(f"诊断列 {len(diag)} 个（引擎不读，仅供人看）：{diag[:6]}"
+                     + (" …" if len(diag) > 6 else ""))
+    return errors, notes
+
 
 
 # ---------------------------------------------------------------- schema 装载
@@ -390,6 +447,28 @@ SELF_TEST_CASES: list[tuple[str, str, dict[str, Any], bool]] = [
 ]
 
 
+#: decisions 列契约自检夹具：`(用例名, 列集合, allow_extra, 期望通过?)`
+#: 🔴 负例里 `stop_loss` 那条**就是 DEF-20261026-20 的钉子**：它必须被点名判错；
+#:    把白名单改成"不过滤未知列"，这条会立刻从"失败"变"通过" ⇒ 自检红。
+DECISION_COL_CASES: list[tuple[str, tuple[str, ...], tuple[str, ...], bool]] = [
+    ("正例·契约 13 列全集", DECISION_COLUMNS, (), True),
+    ("正例·实测最常见组合（7 列）",
+     ("action", "frac", "note", "prio", "qty", "time", "ts_code"), (), True),
+    # 决定性负例：策略以为自己设了止损（crypto_boll_ub_4h.py 的 `{sl} AS stop_loss`）
+    ("负例·多一列 `stop_loss`（引擎不读 ⇒ 静默失效）",
+     ("action", "note", "prio", "qty", "stop_loss", "time", "ts_code"), (), False),
+    ("负例·`stop_loss` 大小写变体（`Stop_Loss` 同样不算契约列）",
+     ("action", "qty", "Stop_Loss", "time", "ts_code"), (), False),
+    ("负例·缺必需列 ts_code", ("action", "qty", "time"), (), False),
+    ("负例·空列集合", (), (), False),
+    # 既有诊断列家族：实测 11/5857 份 decisions 带它 ⇒ 放行但不静默（计入 notes）
+    ("正例·`c000_hold_days` 诊断列放行（计入 notes）",
+     ("action", "c000_hold_days", "frac", "note", "prio", "qty", "time", "ts_code"), (), True),
+    ("正例·--allow-extra-cols 逃生门显式放行",
+     ("action", "my_own_col", "qty", "time", "ts_code"), ("my_own_col",), True),
+]
+
+
 def self_test(verbose: bool = False) -> int:
     """跑全部正负例；任何一条与期望不符即返回 1（证明判据**能红**）。"""
     schemas = load_schemas()
@@ -403,8 +482,19 @@ def self_test(verbose: bool = False) -> int:
                   f"实际{'通过' if got_ok else '失败'}（{errs[:2]}）")
         elif verbose:
             print(f"  ✓ {kind} · {name}（{'通过' if got_ok else f'{len(errs)} 条错误'}）")
-    total = len(SELF_TEST_CASES)
-    neg = sum(1 for *_, ok in SELF_TEST_CASES if not ok)
+    # decisions 列契约（DEF-20261026-20）：与三凭证同一把尺（期望 vs 实际），**换一组夹具**
+    for name, cols, allow, expect_ok in DECISION_COL_CASES:
+        errs, _notes = check_decision_columns(cols, allow_extra=allow)
+        got_ok = not errs
+        if got_ok != expect_ok:
+            bad += 1
+            print(f"  ✗ decisions · {name}: 期望{'通过' if expect_ok else '失败'}，"
+                  f"实际{'通过' if got_ok else '失败'}（{errs[:2]}）")
+        elif verbose:
+            print(f"  ✓ decisions · {name}（{'通过' if got_ok else f'{len(errs)} 条错误'}）")
+    total = len(SELF_TEST_CASES) + len(DECISION_COL_CASES)
+    neg = (sum(1 for *_, ok in SELF_TEST_CASES if not ok)
+           + sum(1 for *_, ok in DECISION_COL_CASES if not ok))
     if bad:
         print(f"自检失败：{bad}/{total} 条与期望不符（负例 {neg} 条，正例 {total - neg} 条）")
         return 1
@@ -437,10 +527,35 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--self-test", action="store_true", help="跑正负例自检（判据能红）")
     ap.add_argument("--verbose", action="store_true", help="自检逐条打印")
     ap.add_argument("--json", action="store_true", help="机器可读输出（末行 schema=1）")
+    ap.add_argument("--decision-cols",
+                    help="校验一份 decisions 的**列集合**（逗号分隔）：未声明列 ⇒ rc=2 点名"
+                         "（DEF-20261026-20：`stop_loss` 这类引擎不读的列会静默失效）")
+    ap.add_argument("--allow-extra-cols", default="",
+                    help="配合 --decision-cols：显式放行的额外列（逗号分隔，**调用侧必须留痕**）")
     a = ap.parse_args(argv)
 
     if a.self_test:
         return self_test(verbose=a.verbose)
+
+    if a.decision_cols is not None:
+        cols = tuple(c.strip() for c in a.decision_cols.split(",") if c.strip())
+        allow = tuple(c.strip() for c in (a.allow_extra_cols or "").split(",") if c.strip())
+        errs, notes = check_decision_columns(cols, allow_extra=allow)
+        if a.json:
+            print(json.dumps({"schema": 1, "ok": not errs, "command": "decisions列契约",
+                              "columns": list(cols), "unknown": list(errs), "notes": notes},
+                             ensure_ascii=False))
+        if errs:
+            for e in errs:
+                print(f"  ✗ {e}", file=sys.stderr)
+            print(f"decisions 列契约失败：{len(errs)} 条（rc=2 = 参数/契约错，不是内部错）",
+                  file=sys.stderr)
+            return 2
+        for n in notes:
+            print(f"  ⚠ {n}")
+        if not a.json:
+            print(f"decisions 列契约通过：{len(cols)} 列全在契约内")
+        return 0
 
     if not a.kind or not (a.json_file or a.json_lines):
         ap.error("需要 --kind 与 --json-file/--json-lines（或 --self-test）")

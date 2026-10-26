@@ -184,6 +184,42 @@ def eps_revision(con, day: str) -> pd.DataFrame:
     return con.execute(q, [day]).fetchdf()
 
 
+#: 派生水位（侧车）—— 记录"这天的派生是**拿着一份什么输入**建的"。
+#: 存在理由（2026-10-26，DEF-20261023-07）：`研报质检` 的 R5 是"重算 vs 库内比指纹"，
+#: 但它分不清**「派生跑错」**与**「派生时点之后又有新研报入库」**（22:40 派生完、23 点还在入库）
+#: ⇒ 每天固定一条假红。把输入身份（篇数 + 账本 `last_run_at`）和构建时刻记下来，
+#: 判据才能三态可分：**一致 = OK / 输入还在长 = PENDING / 输入没变却对不上 = FAIL**。
+DERIVE_WM = Path(r"E:\A-data\_state") / "研报" / "派生水位.json"
+
+
+def input_watermark(con, day: str) -> dict:
+    """当日**派生输入**的身份：篇数 + 账本最后一次运行时刻（两侧都变才算"输入变了"）。"""
+    n = con.execute("SELECT count(*) FROM rep_master WHERE pub_date = ?", [day]).fetchone()[0]
+    ts = con.execute("SELECT max(last_run_at) FROM rep_import_log WHERE pub_date = ?",
+                     [day]).fetchone()[0]
+    return {"input_n": int(n or 0), "input_wm": "" if ts is None else str(ts)}
+
+
+def load_derive_watermark() -> dict:
+    try:
+        return json.loads(DERIVE_WM.read_text(encoding="utf-8"))
+    except Exception:                                              # noqa: BLE001
+        return {}
+
+
+def record_derive_watermark(con, day: str) -> dict:
+    """把**这一次**派生用的输入身份 + 构建时刻写进侧车（原子落盘：`.tmp` → `os.replace`）。"""
+    wm = load_derive_watermark()
+    row = dict(input_watermark(con, day))
+    row["built_at"] = datetime.now().replace(microsecond=0).isoformat(sep=" ")
+    wm[R.iso_day(day)] = row
+    DERIVE_WM.parent.mkdir(parents=True, exist_ok=True)
+    tmp = DERIVE_WM.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(wm, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, DERIVE_WM)
+    return row
+
+
 def write_frames(con, day: str, frames: dict) -> dict:
     """按日幂等写派生表（DELETE 当日 → INSERT → 读回核对）。"""
     out = {}
@@ -627,6 +663,8 @@ def main() -> int:
                 fr = derive(df, d)
                 fr["rep_eps_revision"] = eps_revision(con, d)
                 report["derived"][d] = write_frames(con, d, fr)
+                # 🔴 派生水位（2026-10-26）：给质检 R5 提供"这份派生是拿什么输入建的"（DEF-20261023-07）
+                report.setdefault("derive_watermark", {})[d] = record_derive_watermark(con, d)
             if not args.no_sum:
                 s = build_summary(con, d, args.window, args.top)
                 p1, p2 = write_summary(d, s, render_summary_md(s))

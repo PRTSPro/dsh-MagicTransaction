@@ -56,7 +56,9 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 _KNOWN_FLAGS = ("--起", "--止", "--md-scope", "--md-limit", "--json", "--只索引", "--间隔",
-                "--补漏", "--只做md", "--dry-run")
+                "--补漏", "--只做md", "--dry-run",
+                # 2026-10-26（DEF-20261024-07）：时间片切分的离线自证（不联网、不连库）
+                "--self-test")
 # ⚠️ 2026-10-06 移除死开关 `--md`：全仓无任何调用点，而它**不接受也不生效**（静默忽略）
 # ⇒ 与其让人以为"传了就做 md"，不如让未知参数 fail fast（rc=2）。做 md 用 `--md-scope key|all`。
 _KNOWN_SWITCHES = ()
@@ -449,6 +451,10 @@ def fetch_page(day: str, page: int, retries: int = 3, plate: str = ""):
 
     `plate` ∈ {"", "sz", "sh", "bj"}：空=全市场；三值构成**精确分区**（实测 `sz+sh+bj == total`），
     用于绕过"单查询最多 100 页/3000 条"的深度上限（见 `fetch_day`）。
+
+    🔴 2026-10-26（DEF-20261024-07）：请求的**日内外时间片**从模块级 `_SLICE["se"]` 读
+    （空 = 整日，与改前逐字节一致）。刻意**不加第 5 个参数**：`落地回归.py` 的 C-1c/C-1i
+    会用 4 参签名替换本函数，加参会把回归打红（那条约束比"参数更干净"更重要）。
     """
     data = {
         "pageNum": str(page), "pageSize": str(PAGE_SIZE), "column": "szse",
@@ -457,7 +463,7 @@ def fetch_page(day: str, page: int, retries: int = 3, plate: str = ""):
         "sortName": "", "sortType": "", "isHLtitle": "true",
     }
     d0 = f"{day[:4]}-{day[4:6]}-{day[6:]}"
-    data["seDate"] = f"{d0}~{d0}"
+    data["seDate"] = _SLICE["se"] or f"{d0}~{d0}"
     for attempt in range(retries + 1):
         throttle_page()
         try:
@@ -478,6 +484,66 @@ def fetch_page(day: str, page: int, retries: int = 3, plate: str = ""):
                 f"节流升至 {RATE['cur']:.1f}s")
             time.sleep(wait)
     return [], 0, 1
+
+
+#: 当前请求的**日内外时间片**（`seDate` 串；空 = 整日）。由 `_fetch_day` 在切片时设置，
+#: `fetch_page` 读它拼 `seDate` —— 见 `fetch_page` docstring 里"为什么不加参数"。
+_SLICE: dict = {"se": ""}
+
+
+def _se_str(day: str, lo: int, hi: int) -> str:
+    """分钟区间 `[lo, hi)` → `seDate` 串（**右端减 1 秒**，保证相邻两片**互不重叠**）。"""
+    d0 = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+
+    def hm(m: int) -> str:
+        return f"{m // 60:02d}:{m % 60:02d}"
+
+    return f"{d0} {hm(lo)}:00~{d0} {hm(hi - 1)}:59"
+
+
+def plan_time_slices(probe_total, *, lo: int = 0, hi: int = 1440,
+                     cap: int | None = None, first_total: int | None = None,
+                     max_depth: int = 4, _depth: int = 0) -> list:
+    """把 `[lo, hi)` 分钟区间**递归二分**到每片声明 ≤ `cap`；返回 `[(lo, hi, total)]`（纯逻辑）。
+
+    🔴 2026-10-26（DEF-20261024-07）：按 `plate` 分流后，**单分区仍可能 > 3000 条**
+    （实测 sz 在峰值日 3,357~4,063），撞源侧「单查询 100 页/3000 条」硬上限 ⇒ 每天固定
+    缺几百~上千条公告（`ann_import_log` 连续 5 个交易日 partial）。
+    日内外时间片**实测可用且精确**（2026-10-26 探针，2026-08-28 / sz：
+    `00:00:00~12:00:00` 声明 3,848 + `12:00:00~23:59:59` 声明 215 = **4,063 = 整日声明**，
+    两片之和逐条相等 ⇒ 切分不重不漏）⇒ 就按时间递归二分，直到每片 ≤ cap。
+
+    `probe_total(lo, hi)` = 取该片**声明条数**（页 1 的 `totalAnnouncement`）；
+    `first_total` 可把"已经探过的整段声明数"喂进来，省一次请求。
+
+    🔴 **深度上限 `max_depth`（缺省 4 ⇒ 最多 16 片）是安全阀**：每次探测 = 1 个源请求（2.5s 节流）。
+    若源侧根本不理 `seDate`（每片都报同一个大数），无上限的递归会探 1,440 次 ≈ 1 小时、
+    还会把本机 IP 送进限流。到深度上限就**原样返回该片**（总量仍 > cap），由调用方对拍发现
+    "和 ≠ 整日声明" ⇒ 当天记 partial，如实登记"源侧硬限制"（**不许**当全量）。
+    """
+    cap = SLICE_MAX_ITEMS if cap is None else cap
+    t = first_total if first_total is not None else probe_total(lo, hi)
+    if t <= cap or hi - lo <= 1 or _depth >= max_depth:
+        return [(lo, hi, t)]
+    mid = (lo + hi) // 2
+    left = plan_time_slices(probe_total, lo=lo, hi=mid, cap=cap, max_depth=max_depth,
+                            _depth=_depth + 1)
+    right = plan_time_slices(probe_total, lo=mid, hi=hi, cap=cap, max_depth=max_depth,
+                             _depth=_depth + 1)
+    return left + right
+
+
+def _probe_total(day: str, plate: str = "", se: str = "") -> int:
+    """只取"该查询的声明条数"（页 1）。**不改任何取数语义**，只为决定要不要切时间片。"""
+    _SLICE["se"] = se
+    try:
+        _, total, _ = fetch_page(day, 1, plate=plate)
+        return int(total or 0)
+    except Exception as e:                                       # noqa: BLE001
+        log(f"  ⚠️ {day}{'/' + plate if plate else ''} 声明量探测失败（{str(e)[:60]}）⇒ 按不切片继续")
+        return 0
+    finally:
+        _SLICE["se"] = ""
 
 
 def fetch_day(day: str) -> tuple:
@@ -518,16 +584,49 @@ def _fetch_day(day: str) -> tuple:
     else:
         rows, sizes, dropped, gaps, short_mid, parts = [], [], [], [], [], []
         for plate in ("sz", "sh", "bj"):
-            r2, st2, sz2, dr2, gp2, sm2 = _fetch_pages(day, plate, t_day, gap_base=len(gaps))
-            parts.append(f"{plate} {st2}")
-            rows += r2
-            sizes += sz2
-            dropped += dr2
-            gaps += [f"{plate}#{g}" for g in gp2]
-            short_mid += [f"{plate}#{p}" for p in sm2]
+            # 🔴 2026-10-26（DEF-20261024-07）：先探该分区的声明量；**超源侧上限就按时间片再切**
+            #    （实测 sz 峰值日 4,063 > 3,000 ⇒ 旧实现只能拿到 3,000，每天固定缺几百条）。
+            p_total = _probe_total(day, plate)
+            if p_total > SLICE_MAX_ITEMS:
+                plan = plan_time_slices(
+                    lambda lo, hi: _probe_total(day, plate, _se_str(day, lo, hi)),
+                    first_total=p_total)
+                got_sum, n_rows0 = 0, len(rows)
+                for lo, hi, t in plan:
+                    _SLICE["se"] = _se_str(day, lo, hi)
+                    try:
+                        r2, st2, sz2, dr2, gp2, sm2 = _fetch_pages(day, plate, t_day,
+                                                                  gap_base=len(gaps))
+                    finally:
+                        _SLICE["se"] = ""          # 一定复位：否则后面的分区会用错窗口
+                    rows += r2
+                    sizes += sz2
+                    dropped += dr2
+                    gaps += [f"{plate}#{g}" for g in gp2]
+                    short_mid += [f"{plate}#{p}" for p in sm2]
+                    got_sum += max(int(st2 or 0), int(t or 0))
+                parts.append(f"{plate} {p_total}⇒{len(plan)} 片")
+                log(f"  {day}/{plate} 声明 {p_total:,} 条 > 源侧单查询 {SLICE_MAX_ITEMS:,} ⇒ "
+                    f"按时间片切 {len(plan)} 片（各片声明和 {got_sum:,}"
+                    f"{' = 整日声明 ✓' if got_sum == p_total else ' ≠ 整日声明 ⚠️ 需人工核'}）")
+                # 对拍（缺陷单要求）：切分后各片声明之和必须等于整日声明，否则说明端点语义
+                # 不是"左闭右开" ⇒ 可能重/漏，当天按 partial 记账（不许当全量）。
+                if got_sum != p_total:
+                    gaps.append(f"{plate}#slice_mismatch")
+                _slice_log = len(rows) - n_rows0
+                log(f"  {day}/{plate} 时间片入库 {_slice_log:,} 行")
+            else:
+                r2, st2, sz2, dr2, gp2, sm2 = _fetch_pages(day, plate, t_day, gap_base=len(gaps))
+                rows += r2
+                sizes += sz2
+                dropped += dr2
+                gaps += [f"{plate}#{g}" for g in gp2]
+                short_mid += [f"{plate}#{p}" for p in sm2]
+                parts.append(f"{plate} {st2}")
         src_total = total0
         log(f"  {day} 声明 {total0:,} 条 > {PLATE_SPLIT_MIN} ⇒ 按 plate 分流"
-            f"（{' / '.join(parts)}）；单查询上限 3000 条，残余缺口由完整性门记录")
+            f"（{' / '.join(parts)}）；单查询上限 {SLICE_MAX_ITEMS} 条，超限分区已按时间片再切，"
+            f"残余缺口由完整性门记录")
     seen, out = set(), []
     for r in rows:
         if r["ann_id"] in seen:
@@ -641,6 +740,9 @@ def _fetch_pages(day: str, plate: str, t_day: float, gap_base: int = 0) -> tuple
 MAX_GAP_PAGES = 8                   # **单日**允许跳过的页数上限（按天累计，见 _fetch_pages 的 gap_base）
 SOURCE_MAX_PAGES = 100              # 🔴 源侧单查询**最多服务 100 页**（=3000 条，实测 2026-10-05）：
                                     # 第 101 页起整页重复返回最后一页 ⇒ 超出的部分拿不到（记 partial）
+#: 单查询的**条数**上限（= 100 页 × 30）。超过它的分区/时间片必须继续切，
+#: 否则必然固定缺 `声明 − 3000` 条（DEF-20261024-07：8-25~8-29 每天缺 357~1,063 条）。
+SLICE_MAX_ITEMS = SOURCE_MAX_PAGES * PAGE_SIZE
 PLATE_SPLIT_MIN = 2700              # 声明量超过它 ⇒ 按 plate 分流（单查询 100 页/3000 条上限）
 TOL_RATIO = 0.002                   # 完整性门容差：仅容忍"取数期间源列表抖动"（撤回/更正）
 MIN_BODY_CHARS = 50                 # 正文少于这么多字符 ⇒ 判"无文本层"（扫描件），不记 ok（见 do_markdown）
@@ -1144,6 +1246,77 @@ def dry_run(ws: str, we: str, days: list, md_scope: str, md_limit: int, argv, as
 
 
 # ---------------------------------------------------------------- 主流程
+def _self_test() -> int:
+    """时间片切分的**离线自证**（2026-10-26，DEF-20261024-07；不联网、不连库、秒级）。
+
+    钉住三件事（都能变红）：
+      ① `_se_str` 相邻两片**不重叠**（右端减 1 秒）：`00:00:00~11:59:59` + `12:00:00~23:59:59`；
+      ② `plan_time_slices` 在"整日超上限、但切开就够"的真实形态下**必须切成多片**，
+         且各片声明之和 == 整日声明（切分不重不漏）；
+      ③ **超不动就如实返回**（每分钟仍 > 上限 ⇒ 返回原子分片），不许把它当"已切好"静默通过。
+    """
+    checks = []
+
+    def ck(name, cond, det=""):
+        checks.append((name, bool(cond), det))
+
+    a = _se_str("20260828", 0, 720)
+    b = _se_str("20260828", 720, 1440)
+    ck("① 时间片两端格式与**不重叠**（右端 −1 秒）",
+       a == "2026-08-28 00:00:00~2026-08-28 11:59:59"
+       and b == "2026-08-28 12:00:00~2026-08-28 23:59:59", f"{a} | {b}")
+
+    # ② 真实形态（2026-10-26 探针实测 2026-08-28 / sz：整日声明 4,063，其中绝大部分在凌晨发布）
+    #    用"分段线性发布密度"造一个**可加**的模拟源（累计量取整做差 ⇒ 各片之和恰好等于整日）。
+    _edges = [0, 240, 720, 1440]          # 00:00 / 04:00 / 12:00 / 24:00
+    _dens = [3.0, 0.5, 0.1]               # 条/分钟：夜里最密、盘中稀
+
+    def _cum(minute: int) -> float:
+        tot = 0.0
+        for _i, (_a, _b) in enumerate(zip(_edges, _edges[1:])):
+            if minute <= _a:
+                break
+            tot += _dens[_i] * (min(minute, _b) - _a)
+        return tot
+
+    _scale = 4063 / _cum(1440)
+
+    def probe_real(lo, hi):
+        return int(round(_cum(hi) * _scale)) - int(round(_cum(lo) * _scale))
+
+    plan = plan_time_slices(probe_real, first_total=4063)
+    total_sum = sum(t for _lo, _hi, t in plan)
+    ck("② 超上限 ⇒ 切多片，且各片声明之和 == 整日声明（不重不漏）",
+       len(plan) >= 2 and total_sum == 4063 and all(t <= SLICE_MAX_ITEMS for _l, _h, t in plan),
+       f"{len(plan)} 片 / 和 {total_sum}：" + " ".join(f"{l}-{h}:{t}" for l, h, t in plan))
+
+    # 正例：本来就 ≤ 上限 ⇒ 不许切（多切 = 白白多请求 + 多写原始层分片）
+    plan_ok = plan_time_slices(lambda lo, hi: 100, first_total=100)
+    ck("②b 声明 ≤ 上限 ⇒ 不切（1 片，行为与改前一致）",
+       len(plan_ok) == 1 and plan_ok[0] == (0, 1440, 100), str(plan_ok))
+
+    # ③ 负例：每分钟都超上限（源侧不理 seDate / 真硬限制）⇒ **深度上限**截住，且如实返回
+    #    （各片仍 > 上限 ⇒ 调用方对拍发现"和 ≠ 整日"⇒ 当天记 partial；不许静默当全量）
+    _probes = []
+
+    def probe_bad(lo, hi):
+        _probes.append((lo, hi))
+        return 5000
+
+    plan_bad = plan_time_slices(probe_bad, first_total=5000)
+    ck("③ 切到深度上限仍超上限 ⇒ 如实返回（≤16 片、各片仍 > 上限；探测次数有上限，不刷爆源侧）",
+       len(plan_bad) <= 16 and len(_probes) <= 31
+       and all(t > SLICE_MAX_ITEMS for _l, _h, t in plan_bad),
+       f"{len(plan_bad)} 片 / 探测 {len(_probes)} 次（深度 4 ⇒ 最多 31 次 ≈ 78s，且到点即停）")
+
+    bad = [c for c in checks if not c[1]]
+    print(f"【公告日更 时间片自检】{len(checks)} 项")
+    for name, okv, det in checks:
+        print(("  ✓ " if okv else "  ✗ ") + f"{name}｜{det}")
+    print(f"结论：{'全部通过' if not bad else 'FAIL ' + str(len(bad))}")
+    return 0 if not bad else 1
+
+
 def main() -> int:
     # 诊断开关：`AD_ANN_DEBUG=1` 时每 60s 把所有线程栈打进 stderr（默认不启用，零开销）。
     # 用途：挂死类问题靠"读数冻结"只能猜到"卡在网络"，猜不出**卡在哪一行/哪个线程**
@@ -1167,6 +1340,9 @@ def main() -> int:
     import duckdb
     argv = sys.argv
     as_json = "--json" in argv
+
+    if "--self-test" in argv:                       # 2026-10-26：时间片切分自证（不联网、不连库）
+        return _self_test()
 
     def emit(ok, data=None, code="", msg=""):
         if as_json:
