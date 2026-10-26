@@ -131,6 +131,7 @@
 | qc | 稳定 | `scripts/v2/质检/因子诊断.py` | `%PY% scripts\v2\质检\因子诊断.py` | argparse | — | — | ✓ | ✓ | 因子诊断（C3 regime 分层 + C5 分组缩尾）—— 只做**条件诊断**，不做择时。 |
 | qc | 稳定 | `scripts/v2/质检/备份体检.py` | `%PY% scripts\v2\质检\备份体检.py` | argparse | — | — | ✓ | ✓ | 备份域体检：备份**到底在不在工作**（不是"配置得对不对"）。 |
 | qc | 稳定 | `scripts/v2/质检/契约兼容性.py` | `%PY% scripts\v2\质检\契约兼容性.py` | argparse | — | — | ✓ | ✓ | 契约兼容性门禁（2026-10-04 新增，AGENTS.md 契约冻结约定的机器判据） |
+| qc | 稳定 | `scripts/v2/质检/实盘容器体检.py` | `%PY% scripts\v2\质检\实盘容器体检.py` | argparse | — | — | ✓ | ✓ | 实盘容器体检 —— 容器里的 Linux 制品**是不是当前源码编出来的**。 |
 | qc | 稳定 | `scripts/v2/质检/工作区归档体检.py` | `%PY% scripts\v2\质检\工作区归档体检.py` | argparse | — | — | ✓ | ✓ | 工作区归档体检 —— `G:\A-data_archive\归档台账.jsonl` 与 E 盘  |
 | qc | 稳定 | `scripts/v2/质检/必驻层体检.py` | `%PY% scripts\v2\质检\必驻层体检.py` | argparse | — | — | ✓ | ✓ | 必驻层（AGENTS.md）体检 —— 防止"必驻层重新膨胀成第二个 docs" |
 | qc | 工作台 | `scripts/v2/质检/性能验收.py` | `%PY% scripts\v2\质检\性能验收.py` | guard | — | — | ✓ | ✓ | T4 验收 + 性能矩阵:业务层(DuckLake) vs 事实层(parquet_v2) |

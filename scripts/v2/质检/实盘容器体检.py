@@ -7,7 +7,7 @@
   C0 docker 可用性：`docker version` 跑不通 ⇒ **SKIP**（rc=0，判读行写 SKIP）
   C1 基础镜像 `adata-rust:linux` 存在
   C2 基础镜像内 `/out/strategy` 与 `/out/md_tools` 都在
-  C3 基础镜像内 `strategy backtest --help` 必含 `REQUIRED_BACKTEST_FLAGS`（现 `--liq-order`）
+  C3 基础镜像内 `strategy backtest --help` 必含 `REQUIRED_BACKTEST_FLAGS`（现 `liq-order` 一项）
   C4 运行时镜像 `adata-live-crypto:dev` / `adata-live-ashare:dev` 存在
   C5 运行时镜像内 `strategy backtest --help` 同样必含 `REQUIRED_BACKTEST_FLAGS`
   C6 运行时镜像 CreatedAt ≥ 基础镜像 CreatedAt（旧 base 构建的运行时镜像必红）

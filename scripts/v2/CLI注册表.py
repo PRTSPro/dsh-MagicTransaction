@@ -144,6 +144,7 @@ _PY: list[dict] = [
     dict(domain="qc", verb="财务可重建性", kind="py", entry="scripts/v2/质检/财务可重建性.py", stability="稳定", writes=False, machine=True, dry=False, doc="财务可重建性 —— tsh_* 九表键集必须仍被事实层覆盖（把「fin 不可重建」变成可判红的判据）。"),
     dict(domain="qc", verb="反模式扫描", kind="py", entry="scripts/v2/质检/反模式扫描.py", stability="稳定", writes=False, machine=True, dry=False, doc="反模式扫描 —— 7 类禁用写法（executemany/OR IGNORE/DATE ?/count(*) rows/LEFT ASOF/表函数括号/视图 glob）的棘轮判据。"),
     dict(domain="qc", verb="lake元数据体检", kind="py", entry="scripts/v2/质检/lake元数据体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="lake 元数据体检 —— 9 lake 的 catalog WAL / data_path 在役 / 列注册 / 抽样文件在盘（只读 sqlite）。"),
+    dict(domain="qc", verb="实盘容器", kind="py", entry="scripts/v2/质检/实盘容器体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="实盘容器体检 —— 容器里的 Linux 制品是不是当前源码编出来的（能力可观测面：镜像内 strategy backtest --help 必含 REQUIRED_BACKTEST_FLAGS）。"),
     dict(domain="qc", verb="陷阱台账", kind="py", entry="scripts/v2/质检/陷阱台账.py", stability="稳定", writes=True, machine=True, dry=False, doc="陷阱台账 —— 已知陷阱每条必须登记 status/载体/judge/review_due（--write-index 刷新索引）。"),
     dict(domain="qc", verb="制品新鲜度", kind="py", entry="scripts/v2/质检/制品新鲜度.py", stability="稳定", writes=False, machine=True, dry=False, doc="制品新鲜度门禁：release 二进制必须比它依赖的源码新。"),
     dict(domain="qc", verb="加密取数回归", kind="py", entry="scripts/v2/质检/加密取数回归.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密取数回归 —— 2026-10-20「脚本升级」三条验收判据的机械版（**离线、可判红**）。"),
