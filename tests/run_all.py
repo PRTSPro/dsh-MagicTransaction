@@ -278,6 +278,11 @@ SUITES = [
     # 的列（`0.15 AS stop_loss` 根本进不了 decisions 文件）⇒ 这里钉写入侧：差集报警、
     # stderr 点名、产物 `extra_cols`、契约白名单与 `scripts\v2\策略契约\契约校验.py` 漂移检测，
     # 外加**存量 4,209 份 decisions 零误伤**抽样（`ADATA_DECISION_COLS_FULL=1` 跑全量）。
+    # DEF-20261026-14 判据③：`bars_intraday` 的收盘确认位移必须读**域表**（`day_offset_s`），
+    # 不许硬编码 15h —— crypto 是 7×24 无收盘（域表写 23:59:59），硬编码会让它前视 ≤8h59m。
+    # 判据：缺省/A股/ETF/期货/未注册 ⇒ 54000s（逐位不变）；crypto ⇒ 86399s 且**必须与 A 股不同**。
+    ("close_confirm_offset", "test_close_confirm_offset.py",
+     "bars_intraday 收盘确认位移读域表（DEF-20261026-14：crypto 23:59:59 / 其余 15h 不变）"),
     ("decision_cols", "test_decision_cols.py",
      "decisions 列契约写入侧（DEF-20261026-20：被丢弃列必须出声 / 契约漂移 / 存量零误伤）"),
     # DEF-20261022-19 推荐 A：`--converge-tol`（缺省 0 = 逐位不变）。判据 = 容差语义

@@ -8,6 +8,8 @@ cli 只是薄壳。结果只留 perf/stats 等窄指标 —— 方案 §6.4：**
 - 有 `manage(ctx)`：**两遍** —— 试跑（--trial --emit-state）→ manage 逐事件 → merge →
   终跑；`converge`（默认 1）>1 时按 manage 决策被拒情况迭代收敛。
 """
+
+
 from __future__ import annotations
 
 import hashlib
@@ -23,6 +25,32 @@ from .sources import (INTRADAY_KLINE_RETIRED_MSG, KLINE_RETIRED_MSG,  # noqa: F4
                       DEFAULT_DOMAIN, DEFAULT_DOMAIN_KEY, DOMAINS, domain_manage,
                       market_spec, resolve_domain)
 
+
+#: 🔴 DEF-20261026-14：`converge` 的**唯一**缺省定义点。
+#: 此前 `pipeline.py` 两处各写一遍 `pl.get("converge", 4)`，而模块 docstring 写"默认 1"、
+#: 另一处注释写"默认 3 轮" —— 三种说法。改这里 ⇒ CLI（`--converge`）与 pipeline 同步变。
+MANAGE_CONVERGE_DEFAULT = 4
+
+
+def close_confirm_offset_s(domain_key: str = "") -> float:
+    """日线信号 → **收盘确认时刻**的位移秒数（`bars_intraday` 双快照路径用）。
+
+    🔴 DEF-20261026-14（2026-10-27）：原实现是**三处硬编码 `pd.Timedelta(hours=15)`**。
+    对 A 股/ETF 是对的（15:00 收盘），但 **crypto 域是 7×24 无收盘** —— 域表 `day_offset_s`
+    早就写了 `23*3600+59*60+59`，三处硬编码把它绕过去了。crypto 若走这条路径，补 15h 会让
+    决策时刻落在 T 15:00 而真实可交易决策应在 T 23:59:59 ⇒ **前视 ≤8h59m**。
+
+    未注册域 / 空 key ⇒ **15h**（既有行为逐位不变）。
+    """
+    key = domain_key or "ashare"
+    # ⚠️ `DOMAINS` 是 **dict**（key → DomainSpec），不是 list —— 直接 `for d in DOMAINS`
+    # 会遍历字符串 key，`getattr("crypto", "key", None)` 恒 None ⇒ 悄悄退回 15h（实测踩过）。
+    d = DOMAINS.get(key) if isinstance(DOMAINS, dict) else None
+    if d is None:
+        return 15 * 3600.0
+    off = getattr(d, "day_offset_s", None)
+    return float(off) if off is not None else 15 * 3600.0
+
 # --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
 # ⚠️ 这个头**自足**（不依赖本文件已导入什么）：早期版本用裸 `sys`/`Path`，
 #    碰上 `import sys as _sys_enc` 或只有 `pathlib.Path` 的文件就没绑定 ⇒ NameError，
@@ -32,6 +60,14 @@ import pathlib as _pl_p
 _sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[2] / "scripts" / "v2"))
 from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
 
+
+#: 🔴 DEF-20261026-14：`converge` 的**唯一**缺省定义点。
+#: 此前 `pipeline.py` 两处各写一遍 `pl.get("converge", 4)`（L491/L1962），
+#: 而模块 docstring 还写着'默认 1'、L1711 注释写'默认 3 轮' —— 三种说法。
+#: 改这里 ⇒ CLI（`--converge`）与 pipeline 同步变；别在别处再写数字。
+MANAGE_CONVERGE_DEFAULT = 4
+
+
 #: 仓库根（`apps\strategy\pipeline.py` → `E:\A-data`）—— 只用于定位**产物型资产**
 #: （如 `报告\元数据\crypto\mmr_tiers.json`：逐符号维持保证金档位，D-MMR 的输入）。
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -40,7 +76,6 @@ STRATEGY_EXE = os.environ.get(
     "STRATEGY_EXE",
     r"E:\A-data\scripts\md_tools\target\release\strategy.exe",
 )
-
 
 # ETF 公司行为事件表（2026-10-11 新增）：ETF 事实层是「原始价 + 复权因子」双视图，撮合走原始价，
 # 而 A 股除权除息事件表 parquet_v2\xdxr **不含 ETF** ⇒ 份额折算/分红当日持仓市值凭空跳空。
@@ -65,7 +100,6 @@ CRYPTO_WANT_FREQ = {
 #: ⚠️ 提阈值 = **放宽**告警口径（红线），本文件里不许自行调大。
 _MANAGE_SLOW_EVENTS = 20000
 _MANAGE_SLOW_SECS = 60.0
-
 
 def check_crypto_freq_guard(bars_freq: str, config_freq: Any) -> str:
     """守卫②：`CONFIG.freq` 与 `bars="crypto:<freq>"` 的粒度必须一致（纯函数，便于单测）。
@@ -488,7 +522,7 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
             index_code=pl.get("index_code", "000300.SH"),
             capital=(res.get("effective_params") or {}).get("capital"),
             defaults_applied=(res.get("effective_params") or {}).get("defaults_applied"),
-            converge=int(pl.get("converge", 4)) if strat.manage is not None else None,
+            converge=int(pl.get("converge", MANAGE_CONVERGE_DEFAULT)) if strat.manage is not None else None,
             comparison_md=pl.get("comparison_md"),
             # 段标注（DEF-20261022-09）：sweep 传 in_sample/out_of_sample，手工 backtest 缺省
             # `unsegmented`（= "管线不知道这段有没有被拿去调参"的诚实缺省）。
@@ -1857,7 +1891,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 # 补 15h 后决策时刻 = T 15:00 → 次根 = T+1 09:35，与两遍路径语义一致。
                 from .managed import bars_time_type, write_decisions
                 _d = _d.copy()
-                _d["time"] = pd.to_datetime(_d["time"]) + pd.Timedelta(hours=15)
+                _d["time"] = pd.to_datetime(_d["time"]) + pd.Timedelta(seconds=close_confirm_offset_s(getattr(_dom, "key", "") or ""))
                 write_decisions(_d, bars, dec, t_ty=bars_time_type(bars_intraday))
         if bars_intraday and not is_intraday_lake_spec(intraday_in):
             # 显式 parquet 分钟快照路径的类型统一（2026-10-01 全项目 review 修复 #26）：
@@ -1871,7 +1905,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             _t = bars_time_type(bars_intraday)
             _d = pd.read_parquet(dec).copy()
             if "DATE" not in _t.upper():
-                _d["time"] = pd.to_datetime(_d["time"]) + pd.Timedelta(hours=15)
+                _d["time"] = pd.to_datetime(_d["time"]) + pd.Timedelta(seconds=close_confirm_offset_s(getattr(_dom, "key", "") or ""))
             write_decisions(_d, bars, dec, t_ty=_t)
         if bars_intraday:                    # 双快照模式：成交 bar 查找走分钟快照
             size_extra = size_extra + ["--bars-intraday", bars_intraday]
@@ -1925,7 +1959,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 5min 撮合层 NextOpen 找 > 15:00 的首根 = T+1 09:35 桶 —— T+1 开盘语义在分钟层保持。
         # entries.time 带时刻后 merge 的 _to_td 不再 normalize，manage 的分钟卖出决策可直达引擎。
         entries_df["time"] = (pd.to_datetime(entries_df["time"])
-                              + pd.Timedelta(hours=15))
+                              + pd.Timedelta(seconds=close_confirm_offset_s(getattr(_dom, "key", "") or "")))
     # 试跑只喂**开仓类**决策（manage 接管出场：平仓类不进试跑，否则试跑持仓被信号平掉）。
     # - A 股/ETF/期货（单向或既有口径）：开仓类 == `action=='buy'` —— **既有行为逐位不变**
     # - 加密（双向，2026-10-03）：开仓类由 runner 标 `note='sig:open'`。⚠️ 只按
@@ -1959,7 +1993,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                   or (strat.params or {}).get("max_positions") or 0)
     # 收敛默认 3 轮（契约 §4 修订）：试跑无出场 → manage 首轮决策基于"未出场"状态，
     # 需至少两轮才到不动点（相邻两轮决策集一致 + manage_rejects=0）
-    converge = max(1, int(pl.get("converge", 4)))
+    converge = max(1, int(pl.get("converge", MANAGE_CONVERGE_DEFAULT)))
     extra = size_extra + (["--bars-intraday", bars_intraday] if bars_intraday else []) \
         + (["--max-positions", str(max_pos)] if max_pos else [])
 
