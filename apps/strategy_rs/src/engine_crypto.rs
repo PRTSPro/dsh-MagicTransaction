@@ -2429,10 +2429,7 @@ impl BarExec<'_> {
         // ⚠️ 判定放在 `blocked` 之后：本根刚被强平的标的仍按"不得重开"拒（那是**风险**
         //    语义，不能因为"恰好空仓"就吞掉）。**持反向仓**的 `reduce_only` 不是空仓，
         //    不落这里（它要真的平仓，见 `execute` 的反向分支）。
-        if cfg.target_portfolio
-            && d.reduce_only
-            && !self.pf.positions.contains_key(&d.ts_code)
-        {
+        if cfg.target_portfolio && d.reduce_only && !self.pf.positions.contains_key(&d.ts_code) {
             self.ctr.target_noop_n += 1;
             return Ok(());
         }
@@ -6397,17 +6394,27 @@ mod tests {
         let mut dec: Vec<String> = Vec::new();
         // ① 建仓
         for i in 0..20 {
-            dec.push(format!("'L{i:02}USDT','2026-10-01 00:00:00','buy',0.025,false"));
-            dec.push(format!("'S{i:02}USDT','2026-10-01 00:00:00','sell',0.025,false"));
+            dec.push(format!(
+                "'L{i:02}USDT','2026-10-01 00:00:00','buy',0.025,false"
+            ));
+            dec.push(format!(
+                "'S{i:02}USDT','2026-10-01 00:00:00','sell',0.025,false"
+            ));
         }
         // ② 换名单：退 10 多 / 10 空（目标方向写 0 + reduce_only ⇒ 平掉）
         for i in 0..10 {
-            dec.push(format!("'L{i:02}USDT','2026-10-01 00:01:00','sell',0.0,true"));
-            dec.push(format!("'S{i:02}USDT','2026-10-01 00:01:00','buy',0.0,true"));
+            dec.push(format!(
+                "'L{i:02}USDT','2026-10-01 00:01:00','sell',0.0,true"
+            ));
+            dec.push(format!(
+                "'S{i:02}USDT','2026-10-01 00:01:00','buy',0.0,true"
+            ));
         }
         // ③ 新进 10 多 + 10 空
         for i in 0..10 {
-            dec.push(format!("'B{i:02}USDT','2026-10-01 00:01:00','buy',0.025,false"));
+            dec.push(format!(
+                "'B{i:02}USDT','2026-10-01 00:01:00','buy',0.025,false"
+            ));
             dec.push(format!(
                 "'B{:02}USDT','2026-10-01 00:01:00','sell',0.025,false",
                 i + 10
@@ -6415,16 +6422,24 @@ mod tests {
         }
         // ④ 池外标的 signal=0（从未持有 ⇒ 缺省口径"reduce_only 当前空仓"拒单）
         for i in 0..10 {
-            dec.push(format!("'X{i:02}USDT','2026-10-01 00:01:00','sell',0.0,true"));
+            dec.push(format!(
+                "'X{i:02}USDT','2026-10-01 00:01:00','sell',0.0,true"
+            ));
         }
         // ⑤ 目标下调一半（**目标方向协议**：action 写目标方向，weight 写新的目标权重）
         for i in 10..20 {
-            dec.push(format!("'L{i:02}USDT','2026-10-01 00:02:00','buy',0.0125,false"));
-            dec.push(format!("'S{i:02}USDT','2026-10-01 00:02:00','sell',0.0125,false"));
+            dec.push(format!(
+                "'L{i:02}USDT','2026-10-01 00:02:00','buy',0.0125,false"
+            ));
+            dec.push(format!(
+                "'S{i:02}USDT','2026-10-01 00:02:00','sell',0.0125,false"
+            ));
         }
         for i in 0..20 {
             let act = if i < 10 { "buy" } else { "sell" };
-            dec.push(format!("'B{i:02}USDT','2026-10-01 00:02:00','{act}',0.0125,false"));
+            dec.push(format!(
+                "'B{i:02}USDT','2026-10-01 00:02:00','{act}',0.0125,false"
+            ));
         }
         (bars, dec)
     }
@@ -6453,7 +6468,10 @@ mod tests {
     }
 
     fn count_reason(s: &CryptoSummary, needle: &str) -> usize {
-        s.rejects.iter().filter(|r| r.reason.contains(needle)).count()
+        s.rejects
+            .iter()
+            .filter(|r| r.reason.contains(needle))
+            .count()
     }
 
     /// **判据①（红→绿）：账本跟住目标组合。**
@@ -6498,8 +6516,11 @@ mod tests {
         );
         // 缺省模式三个计数恒 0（既有 run 的产物只多一个全 0 块）
         assert_eq!(
-            (off.target_portfolio.noop_n, off.target_portfolio.reduce_n,
-             off.target_portfolio.increase_n),
+            (
+                off.target_portfolio.noop_n,
+                off.target_portfolio.reduce_n,
+                off.target_portfolio.increase_n
+            ),
             (0, 0, 0)
         );
         assert!(!off.target_portfolio.enabled);
@@ -6552,13 +6573,19 @@ mod tests {
             count_reason(&off, "仓位已满"),
             10,
             "缺省排序下 10 笔新空单先开、槽位不够（实测 {:?}）",
-            off.rejects.iter().map(|r| r.reason.clone()).collect::<Vec<_>>()
+            off.rejects
+                .iter()
+                .map(|r| r.reason.clone())
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             count_reason(&on, "仓位已满"),
             0,
             "目标组合模式先净减后净增 ⇒ 腾出的槽位当根复用（实测 {:?}）",
-            on.rejects.iter().map(|r| r.reason.clone()).collect::<Vec<_>>()
+            on.rejects
+                .iter()
+                .map(|r| r.reason.clone())
+                .collect::<Vec<_>>()
         );
         // 两种模式都要真的开出 40 只（不是"少开几笔所以不撞上限"）
         assert_eq!(on.open_positions, 40);
@@ -6594,5 +6621,4 @@ mod tests {
             s.target_portfolio.ending_actual_exposure
         );
     }
-
 }

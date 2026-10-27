@@ -100,6 +100,17 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
                   `costs.maint_tiers.symbols_uncovered` 里**点名**（不静默）；缺省不传 ⇒
                   管线自动带该文件（payload 键 maint_tiers 可覆盖，置空串关闭）。
   --no-liquidation 关闭强平检查（对拍用：无约束场景不该被强平打断）
+  --target-portfolio  **账本口径的目标组合重设**（DEF-20261023-03 主体，**缺省关**）：
+                  带 `weight` 的决策按「目标名义 = 权益 × |w| × --notional-lev」把**账本**
+                  调向目标（Δ>0 补、Δ<0 减、|Δ|/权益 ≤ --rebalance-tol 不动手）；
+                  同一成交时刻的一批决策**先净减、后净增**（腾出的槽位当根复用）；
+                  `reduce_only` 在**空仓**上 = 无操作（不是「当前空仓」拒单）。
+                  🔴 **不放宽 --max-positions**：目标只数真超过槽位仍拒单（该改配置）。
+                  产物 `crypto.target_portfolio` 回显 ending_target/actual_exposure、
+                  deviation 与 within_20pct（判据带 0.20 来自缺陷单原文）。
+                  **不传 ⇒ 与引入前逐位相同**（既有 run 的产物只多一个全 0 块）。
+  --rebalance-tol R 再平衡死区（占权益比例，缺省 0 = 严格贴合目标）：
+                  `--weight-rebalance` 与 `--target-portfolio` 共用同一个死区参数。
   --liq-order MODE 同一根 bar 内「强平」与「当根开盘撮合」的先后（DEF-20261024-02）：
                   liq_first（**缺省 = 历史 run 口径**，逐位可复现）= 先用整根 bar 极值判强平，
                   于是「上一根触发止损、本根开盘卖」的仓位会被按爆仓价了结（**偏悲观**）；
@@ -3178,9 +3189,7 @@ fn human_view_fut(data: &serde_json::Value, top: usize) -> String {
                 "  {}{}{}{}{}{}\n",
                 // 期货按**交易日**聚合（夜盘归下一交易日）—— 别用 time 的自然日
                 fmt::pad_r(
-                    t.get("trading_day")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(""),
+                    t.get("trading_day").and_then(|v| v.as_str()).unwrap_or(""),
                     13
                 ),
                 fmt::pad_r(t.get("symbol").and_then(|v| v.as_str()).unwrap_or(""), 11),
@@ -4040,7 +4049,14 @@ mod stats_interface_tests {
         // （A 股版式读 `ts_code`/`qty` ⇒ 标的名恒空、手数恒 0）
         assert_eq!(
             trade_row(&out, "close"),
-            vec!["2024-01-03", "MA0.CZCE", "close", "3", "2450.0000", "150.00"],
+            vec![
+                "2024-01-03",
+                "MA0.CZCE",
+                "close",
+                "3",
+                "2450.0000",
+                "150.00"
+            ],
             "期货成交行的列必须来自 trading_day/symbol/action/lots/price/pnl：\n{out}"
         );
         assert_eq!(
@@ -4063,7 +4079,10 @@ mod stats_interface_tests {
             out.contains("卖出 1（"),
             "旧产物（只有 closes）也必须读出卖出数：\n{out}"
         );
-        assert!(!out.contains("卖出 0（"), "旧产物的卖出数不许变成 0：\n{out}");
+        assert!(
+            !out.contains("卖出 0（"),
+            "旧产物的卖出数不许变成 0：\n{out}"
+        );
     }
 
     /// A 股/加密/期货三个人读视图必须**共用**同一条别名读取（防"只修了期货"）。
