@@ -1701,6 +1701,66 @@ fn fill_slip_not_applicable(domain: &str) -> serde_json::Value {
     })
 }
 
+// ════════════════════════════════════════════════════════════════════════════════════
+// 三域共用的产物装配（DEF-20261026-12）
+//
+// 缺陷原形（2026-10-26 出单）：`perf` / `stats` 在三个域里**各抄一份**（合 1,172 行），
+// 于是同名不同义：
+//   · 卖出笔数：A 股叫 `sells`，加密/期货叫 `closes` ⇒ `human_view` 落到 A 股版式
+//     按 `stats.sells` 读，**期货的"卖出"恒 0**（静态推断，本轮实跑确证）；
+//   · `stats.decisions`：A股/加密 = `trades + rejects`，期货 = `decisions_total`；
+//   · `total_fees` 精度 2 位 vs 4 位（各自域的成本量级不同，**这条保留**）；
+//   · `perf` 块三段逐字节相同 —— 三份拷贝的病不是"多打几行"，而是"改一处忘两处"，
+//     且没有任何判据会红。
+//
+// 处置口径（与「契约冻结清单」同款纪律：**只加键、不改义**，3,904 个历史 run 仍可比）：
+//   · `sells` **三域都给**（新键）；加密/期货的旧键 `closes` 原样保留一个周期；
+//   · `decisions` 的**值**一个都不动（改义会毁掉历史可比性），改为在产物里带
+//     `decisions_semantics` —— 同名不同义从引擎侧就**机器可读**，消费侧不必靠域猜；
+//   · `perf` 收敛到 [`perf_json`] 一处装配（源码级判据 `perf_block_is_assembled_once`）。
+// ════════════════════════════════════════════════════════════════════════════════════
+
+/// **`perf` 块的唯一装配点**（DEF-20261026-12 判据②）：三域共用 ⇒ 产出逐字节相同。
+///
+/// 判据 `perf_block_is_assembled_once` 用 `include_str!("main.rs")` 数 `"total_return"`
+/// 的出现次数，**必须是 1** —— 谁再把这段抄回某个域，判据当场红。
+fn perf_json(m: &sim_core::perf::Metrics) -> serde_json::Value {
+    json!({
+        "total_return": sim_core::fmt::round_n(m.total_return, 6),
+        "annualized": sim_core::fmt::round_n(m.annualized, 6),
+        "max_drawdown": sim_core::fmt::round_n(m.max_drawdown, 6),
+        "sharpe": sim_core::fmt::round_n(m.sharpe, 4),
+        "annual_days": m.annual_days, "obs": m.obs,
+    })
+}
+
+/// `stats.decisions` 的**语义标记**（三域同名不同义，见本段开头的处置口径）。
+///
+/// A 股/加密：`trades + rejects`（加密另有 `decisions_real` —— 强平不对应决策、
+/// 且一条决策成交后复查强平会产生 2 笔成交，故该口径在强平过的 run 里必然虚高）；
+/// 期货：`decisions_total`（决策行数，`holds` 单独计）。
+const DECISIONS_SEMANTICS_TRADES_REJECTS: &str = "trades + rejects";
+const DECISIONS_SEMANTICS_DECISIONS_TOTAL: &str = "decisions_total";
+
+/// **卖出/平仓笔数**的规范读取：`sells ← sells | closes`（DEF-20261026-12）。
+///
+/// 为什么要兼容 `closes`：3,904 个历史 run 的 `metrics.stats` 里加密/期货只有 `closes`，
+/// 而人读视图与下游报告都可能回放旧产物。新产物两个键都有（同值），旧产物靠这条别名。
+fn stats_sells(stats: &serde_json::Value) -> Option<u64> {
+    stats
+        .get("sells")
+        .or_else(|| stats.get("closes"))
+        .and_then(serde_json::Value::as_u64)
+}
+
+/// 人读视图里的卖出笔数：**缺失时写「—」而不是编 0**（"没有这个量"与"一笔都没卖"是两件事）。
+fn sells_disp(stats: &serde_json::Value) -> String {
+    match stats_sells(stats) {
+        Some(n) => n.to_string(),
+        None => "—".into(),
+    }
+}
+
 fn run_backtest(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     // 🔴 bars 内存阀的**覆盖口**（DEF-20261025-02，2026-10-25）：在三个域分派**之前**
     // 解析一次 ——
@@ -1981,15 +2041,11 @@ fn run_backtest_domains(
         // 不许崩」）：A 股没有杠杆/爆仓 ⇒「开盘撮合 vs 强平」的次序问题不存在。字段名与加密域
         // `crypto.fill_slippage_exposure` 对齐（同一把尺子），`applicable=false` 说明为何是 0/null。
         "fill_slippage_exposure": fill_slip_not_applicable("ashare"),
-        "perf": {
-            "total_return": sim_core::fmt::round_n(m.total_return, 6),
-            "annualized": sim_core::fmt::round_n(m.annualized, 6),
-            "max_drawdown": sim_core::fmt::round_n(m.max_drawdown, 6),
-            "sharpe": sim_core::fmt::round_n(m.sharpe, 4),
-            "annual_days": m.annual_days, "obs": m.obs,
-        },
+        "perf": perf_json(&m),
         "stats": {
             "decisions": (s.trades.len() + s.rejects.len()) as u64,
+            // `decisions` 的语义标记（DEF-20261026-12）：同名不同义的三个量必须机器可读
+            "decisions_semantics": DECISIONS_SEMANTICS_TRADES_REJECTS,
             "trades": s.trades.len() as u64,
             "rejects": s.rejects.len() as u64,
             "sells": sells as u64, "wins": wins as u64, "losses": losses as u64,
@@ -2307,15 +2363,12 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                    "funding_rate": a.funding_rate, "funding_enabled": !a.no_funding},
         // 顶层同名键（与 A 股/期货的占位块同位置，便于"同一把尺子"消费）
         "fill_slippage_exposure": fill_slip_json.clone(),
-        "perf": {
-            "total_return": sim_core::fmt::round_n(m.total_return, 6),
-            "annualized": sim_core::fmt::round_n(m.annualized, 6),
-            "max_drawdown": sim_core::fmt::round_n(m.max_drawdown, 6),
-            "sharpe": sim_core::fmt::round_n(m.sharpe, 4),
-            "annual_days": m.annual_days, "obs": m.obs,
-        },
+        "perf": perf_json(&m),
         "stats": {
             "decisions": (s.trades.len() + s.rejects.len()) as u64,
+            // `decisions` 的语义标记（DEF-20261026-12）：与 A 股同为 `trades + rejects`，
+            // 但加密**多一个真决策口径** `decisions_real`（见下）—— 标记写全，消费侧不必猜。
+            "decisions_semantics": DECISIONS_SEMANTICS_TRADES_REJECTS,
             // 🔴 **真决策数**（2026-10-02 交付评估 F6）：强平流水不对应任何决策，
             // 且一条决策在 ③c 成交后复查强平时会产生 **2 笔成交** ⇒ 上面那个
             // `trades + rejects` 口径在强平过的 run 里**必然虚高**
@@ -2329,6 +2382,10 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             //    但必须可见 —— 否则"策略算错给出 0"会静默变成"没信号"。
             //    非 0 时 `trades + rejects + frac_zero_n` 才等于真决策数（口径见 docs）。
             "frac_zero_n": s.frac_zero_n as u64,
+            // 🔴 `sells` 与 `closes` **同值**（DEF-20261026-12）：`sells` 是三域统一的新键
+            //    （A 股一直是这个名字），`closes` 保留一个周期供 333 份历史加密 run 回放。
+            //    两个键都在 ⇒ 谁读哪个都拿到同一个数，不再出现"同一把尺子两个名字"。
+            "sells": closes as u64,
             "closes": closes as u64, "wins": wins as u64, "losses": losses as u64,
             "win_rate": if closes > 0.0 { wins / closes } else { 0.0 },
             "total_fees": sim_core::fmt::round_n(s.fees_total, 4),
@@ -2817,19 +2874,19 @@ fn run_backtest_fut(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                    "specs": a.specs, "fill_mode": format!("{:?}", a.fill_mode)},
         // 观测项占位（同上：期货无强平 ⇒ 不适用，给 0/null，不许崩）
         "fill_slippage_exposure": fill_slip_not_applicable("fut"),
-        "perf": {
-            "total_return": sim_core::fmt::round_n(m.total_return, 6),
-            "annualized": sim_core::fmt::round_n(m.annualized, 6),
-            "max_drawdown": sim_core::fmt::round_n(m.max_drawdown, 6),
-            "sharpe": sim_core::fmt::round_n(m.sharpe, 4),
-            "annual_days": m.annual_days, "obs": m.obs,
-        },
+        "perf": perf_json(&m),
         "stats": {
             "decisions": s.decisions_total as u64,
+            // `decisions` 的语义标记（DEF-20261026-12）：期货这一格与 A 股/加密**不同义**
+            // （期货给的是决策行数，`holds` 单独计）—— 标记是这条分叉的唯一机器可读出口。
+            "decisions_semantics": DECISIONS_SEMANTICS_DECISIONS_TOTAL,
             "decisions_real": s.decisions_total as u64,
             "holds": s.holds_total as u64,
             "trades": s.trades.len() as u64,
             "rejects": s.rejects.len() as u64,
+            // `sells` 与 `closes` 同值（DEF-20261026-12）：人读视图按 `sells` 读 ⇒ 期货的
+            // 「卖出」不再恒 0（旧产物只有 `closes`，见 `stats_sells` 的别名读取）。
+            "sells": closes as u64,
             "closes": closes as u64, "wins": wins as u64, "losses": losses as u64,
             "win_rate": if closes > 0.0 { wins / closes } else { 0.0 },
             "total_fees": sim_core::fmt::round_n(s.fees_total, 4),
@@ -2915,7 +2972,8 @@ fn human_view_crypto(data: &serde_json::Value, top: usize) -> String {
         stats.get("decisions").unwrap_or(&json!(0)),
         stats.get("trades").unwrap_or(&json!(0)),
         stats.get("rejects").unwrap_or(&json!(0)),
-        stats.get("closes").unwrap_or(&json!(0)),
+        // `sells ← sells | closes`（DEF-20261026-12）：加密 333 份历史 run 只有 `closes`
+        sells_disp(&stats),
         stats.get("wins").unwrap_or(&json!(0)),
         stats.get("losses").unwrap_or(&json!(0)),
         g(&stats, "win_rate") * 100.0,
@@ -2960,6 +3018,125 @@ fn human_view_crypto(data: &serde_json::Value, top: usize) -> String {
                 fmt::pad_r(t.get("action").and_then(|v| v.as_str()).unwrap_or(""), 10),
                 fmt::pad_l(&fmt::num(t.get("size"), 6), 14),
                 fmt::pad_l(&fmt::num(t.get("price"), 6), 14),
+                fmt::pad_l(
+                    &pnl.map(|v| group_fixed(v, 2)).unwrap_or_else(|| "-".into()),
+                    14
+                ),
+            ));
+        }
+    }
+    let rejects = data
+        .get("rejects")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or(&empty);
+    if !rejects.is_empty() {
+        out.push_str(&format!("  ── 拒单（前 {top} 条）──\n"));
+        for r in rejects.iter().take(top) {
+            out.push_str(&format!(
+                "  {}{}{}\n",
+                fmt::pad_r(
+                    r.get("decision_time")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    21
+                ),
+                fmt::pad_r(r.get("symbol").and_then(|v| v.as_str()).unwrap_or(""), 11),
+                r.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
+            ));
+        }
+    }
+    out
+}
+
+/// **期货人读视图**（DEF-20261026-12 判据①）。
+///
+/// 为什么必须单独一份而不是复用 A 股版式：期货成交的字段是
+/// `symbol` / `lots`（整数手）/ `trading_day`（夜盘归下一交易日）/ `action`
+/// （open/increase/reduce/close/roll/liquidation），而 A 股版式读的是
+/// `ts_code` / `qty` / `side` / `defers` ⇒ 期货落到 A 股版式时
+/// **标的列恒空、数量列恒 0、"买/卖"靠 `side=="buy"` 猜**（`roll`/`liquidation`
+/// 这类没有买卖方向的成交会被打成"卖"）。加上 `stats.sells` 在期货产物里原本不存在
+/// ⇒ **「卖出」恒 0**（本单的实测负例）。
+///
+/// 口径：年化 244（国内期货与 A 股同口径，**不是**加密的 365）；成本显示 4 位小数
+/// （期货手续费是"元/手"量级，2 位会把小额费率抹平）；额外给保证金占用与换月成本。
+fn human_view_fut(data: &serde_json::Value, top: usize) -> String {
+    let g = |o: &serde_json::Value, k: &str| -> f64 {
+        o.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0)
+    };
+    let perf = data.get("perf").cloned().unwrap_or(json!({}));
+    let stats = data.get("stats").cloned().unwrap_or(json!({}));
+    let fu = data.get("fut").cloned().unwrap_or(json!({}));
+    let cfg = data.get("config").cloned().unwrap_or(json!({}));
+    let pct = |v: f64| format!("{:+.2}%", v * 100.0);
+    let mut out = String::new();
+    out.push_str("═══ 期货回测 · 绩效 ═══\n");
+    out.push_str(&format!(
+        "  总收益 {}   年化(244) {}   最大回撤 {}   夏普 {:.3}\n",
+        pct(g(&perf, "total_return")),
+        pct(g(&perf, "annualized")),
+        pct(-g(&perf, "max_drawdown")),
+        g(&perf, "sharpe"),
+    ));
+    out.push_str(&format!(
+        "  期末权益 {}（起始 {}）  权益点 {}  收益观测 {}  保证金占用 {}\n",
+        group_fixed(g(&stats, "equity_final"), 2),
+        group_fixed(g(&cfg, "capital"), 2),
+        stats.get("equity_points").unwrap_or(&json!(0)),
+        perf.get("obs").unwrap_or(&json!(0)),
+        group_fixed(g(&fu, "margin_final"), 2),
+    ));
+    out.push_str(&format!(
+        "  决策 {} = 成交 {} + 拒单 {}   卖出 {}（胜 {} 负 {}，胜率 {:.1}%）\n",
+        stats.get("decisions").unwrap_or(&json!(0)),
+        stats.get("trades").unwrap_or(&json!(0)),
+        stats.get("rejects").unwrap_or(&json!(0)),
+        // 就是这一格：期货产物此前只有 `closes`，按 `sells` 读 ⇒ 恒 0（本单实测负例）
+        sells_disp(&stats),
+        stats.get("wins").unwrap_or(&json!(0)),
+        stats.get("losses").unwrap_or(&json!(0)),
+        g(&stats, "win_rate") * 100.0,
+    ));
+    out.push_str(&format!(
+        "  手续费 {}   换月 {} 次 / 价差 {}   强平 {} 次   持仓 {} 只\n",
+        group_fixed(g(&stats, "total_fees"), 4),
+        fu.get("roll_events").unwrap_or(&json!(0)),
+        group_fixed(g(&fu, "roll_cost_total"), 4),
+        fu.get("liquidations").unwrap_or(&json!(0)),
+        fu.get("open_positions").unwrap_or(&json!(0)),
+    ));
+
+    let empty: Vec<serde_json::Value> = Vec::new();
+    let trades = data
+        .get("trades")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or(&empty);
+    if !trades.is_empty() {
+        out.push_str(&format!("  ── 成交明细（前 {top} 笔）──\n"));
+        out.push_str(&format!(
+            "  {}{}{}{}{}{}\n",
+            fmt::pad_r("交易日", 13),
+            fmt::pad_r("标的", 11),
+            fmt::pad_r("动作", 12),
+            fmt::pad_l("手数", 10),
+            fmt::pad_l("价格", 14),
+            fmt::pad_l("盈亏", 14),
+        ));
+        for t in trades.iter().take(top) {
+            let pnl = t.get("pnl").and_then(serde_json::Value::as_f64);
+            out.push_str(&format!(
+                "  {}{}{}{}{}{}\n",
+                // 期货按**交易日**聚合（夜盘归下一交易日）—— 别用 time 的自然日
+                fmt::pad_r(
+                    t.get("trading_day")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    13
+                ),
+                fmt::pad_r(t.get("symbol").and_then(|v| v.as_str()).unwrap_or(""), 11),
+                fmt::pad_r(t.get("action").and_then(|v| v.as_str()).unwrap_or(""), 12),
+                fmt::pad_l(&fmt::num(t.get("lots"), 0), 10),
+                fmt::pad_l(&fmt::num(t.get("price"), 4), 14),
                 fmt::pad_l(
                     &pnl.map(|v| group_fixed(v, 2)).unwrap_or_else(|| "-".into()),
                     14
@@ -3448,13 +3625,17 @@ mod fmt {
 fn human_view(data: &serde_json::Value, top: usize) -> String {
     // 加密域走独立人读视图（绩效表头/字段语义都不同：年化 365、无除权除息、
     // 有资金费与强平计数）。用同一个 value 的两个 `market` 分支而不是两套 envelope。
-    if data
+    //
+    // 🔴 期货域**必须也分流**（DEF-20261026-12）：它的成交字段是 `symbol`/`lots`/`trading_day`，
+    //    而 A 股版式读 `ts_code`/`qty` ⇒ 期货落到 A 股版式时数量列恒 0、标的名恒空。
+    match data
         .get("config")
         .and_then(|c| c.get("market"))
         .and_then(serde_json::Value::as_str)
-        == Some("crypto")
     {
-        return human_view_crypto(data, top);
+        Some("crypto") => return human_view_crypto(data, top),
+        Some("fut") => return human_view_fut(data, top),
+        _ => {}
     }
     let g = |o: &serde_json::Value, k: &str| -> f64 {
         o.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0)
@@ -3483,7 +3664,8 @@ fn human_view(data: &serde_json::Value, top: usize) -> String {
         stats.get("decisions").unwrap_or(&json!(0)),
         stats.get("trades").unwrap_or(&json!(0)),
         stats.get("rejects").unwrap_or(&json!(0)),
-        stats.get("sells").unwrap_or(&json!(0)),
+        // `sells ← sells | closes`（DEF-20261026-12）：旧产物只有 `closes` 时也不会显示 0
+        sells_disp(&stats),
         stats.get("wins").unwrap_or(&json!(0)),
         stats.get("losses").unwrap_or(&json!(0)),
         g(&stats, "win_rate") * 100.0,
@@ -3594,4 +3776,252 @@ fn human_view(data: &serde_json::Value, top: usize) -> String {
         }
     }
     out
+}
+// ════════════════════════════════════════════════════════════════════════════════════
+// DEF-20261026-12 回归：三域 `stats` 接口同义 + 期货人读视图卖出数 + `perf` 单一装配
+//
+// 独立于 `mod fmt` 内的既有测试（那些测的是格式化小工具）；本模块测的是**产物接口**。
+// 每条判据都写清"改回旧写法会怎么红"，否则它就不是判据。
+//
+// ⚠️ 源码级判据一律先经 [`production_source`] 截掉**本段注释起**的全部内容 ——
+// 否则测试自己写的字面量会把 `include_str!` 的计数顶高（首版就踩了：`sells` 数成 4）。
+// ⚠️ 指纹选 `"annual_days":` / `"sharpe":`（带冒号的**装配形式**），不选 `"total_return"`
+// —— 后者在三个人读视图里各有一次 `g(&perf, "total_return")`，天然不是唯一。
+// ════════════════════════════════════════════════════════════════════════════════════
+#[cfg(test)]
+mod stats_interface_tests {
+    use super::*;
+
+    /// 生产代码（= `main.rs` 去掉本回归段）—— 源码级判据的唯一取数口。
+    fn production_source() -> &'static str {
+        let src = include_str!("main.rs");
+        match src.find("// DEF-20261026-12 回归：三域") {
+            Some(i) => &src[..i],
+            None => src,
+        }
+    }
+
+    /// **判据②：`perf` 只有一处装配。**
+    ///
+    /// 能变红：把 `"perf": perf_json(&m)` 换回任何一段手写 `json!({ "annual_days": … })`
+    /// ⇒ 计数变 2 ⇒ 断言失败（本单修之前是 **3** 次，三域各一份）。
+    #[test]
+    fn perf_block_is_assembled_once() {
+        let src = production_source();
+        for key in ["\"annual_days\":", "\"sharpe\":", "\"obs\":"] {
+            let n = src.matches(key).count();
+            assert_eq!(
+                n, 1,
+                "`perf` 块必须只有一处装配（`perf_json`）—— 装配键 {key} 出现 {n} 次；\
+                 三份拷贝会让「加一个绩效字段只改一域」变成静默分叉"
+            );
+        }
+        // 三个域都必须**调用**那个唯一装配点（少一域 = 该域自己又抄了一份）
+        assert_eq!(
+            src.matches("\"perf\": perf_json(&m)").count(),
+            3,
+            "三域都必须走 `perf_json(&m)`"
+        );
+    }
+
+    /// **判据②的产物面**：`perf` 的键集被钉死，任何域想偷偷多塞一个绩效字段都红。
+    #[test]
+    fn perf_json_key_set_is_frozen() {
+        let m = sim_core::perf::Metrics {
+            total_return: 0.1234567,
+            annualized: 0.2,
+            max_drawdown: 0.1,
+            sharpe: 1.5,
+            obs: 42,
+            annual_days: 244.0,
+        };
+        let v = perf_json(&m);
+        let mut keys: Vec<&str> = v
+            .as_object()
+            .expect("perf 必须是对象")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "annual_days",
+                "annualized",
+                "max_drawdown",
+                "obs",
+                "sharpe",
+                "total_return"
+            ],
+            "perf 键集变了 ⇒ 三域又分叉了"
+        );
+        // 同一份 Metrics 两次装配必须**逐字节**相同（无隐藏状态）
+        assert_eq!(v.to_string(), perf_json(&m).to_string());
+        // 精度：total_return 6 位、sharpe 4 位（与三域历史产物一致，改精度 = 改历史可比性）
+        assert_eq!(v["total_return"].as_f64().unwrap(), 0.123457);
+        assert_eq!(v["sharpe"].as_f64().unwrap(), 1.5);
+        assert_eq!(v["obs"].as_u64().unwrap(), 42);
+    }
+
+    /// **判据①：三域都产出 `sells`。**
+    ///
+    /// 能变红：把加密/期货那两行 `sells` 删掉 ⇒ 计数变 1 ⇒ 断言失败
+    /// （= 本单根因复活：人读视图按 `sells` 读，期货恒 0）。
+    #[test]
+    fn all_three_domains_emit_the_same_sells_key() {
+        let src = production_source();
+        assert_eq!(
+            src.matches("\"sells\":").count(),
+            3,
+            "`sells` 必须三域各给一次（A股/加密/期货）"
+        );
+        assert_eq!(
+            src.matches("\"closes\":").count(),
+            2,
+            "`closes` 只在加密/期货保留一个周期（A 股历史上没有这个键）"
+        );
+        assert_eq!(
+            src.matches("\"decisions_semantics\":").count(),
+            3,
+            "`stats.decisions` 同名不同义 ⇒ 三域都必须带语义标记"
+        );
+    }
+
+    /// **判据①的读侧**：`sells ← sells | closes`，且**不编 0**。
+    #[test]
+    fn stats_sells_aliases_closes_and_never_fabricates_zero() {
+        // 新产物：两个键同值
+        let new = json!({"sells": 7u64, "closes": 7u64});
+        assert_eq!(stats_sells(&new), Some(7));
+        assert_eq!(sells_disp(&new), "7");
+        // 旧产物（333 份加密 run / 8 份期货 run）：只有 closes
+        let legacy = json!({"closes": 11u64});
+        assert_eq!(stats_sells(&legacy), Some(11), "旧产物必须靠别名读出来");
+        assert_eq!(sells_disp(&legacy), "11");
+        // 真的没有这个量 ⇒ 「—」，**不是 0**（"没卖过"与"没有这个字段"是两件事）
+        let none = json!({"trades": 3u64});
+        assert_eq!(stats_sells(&none), None);
+        assert_eq!(sells_disp(&none), "—");
+    }
+
+    /// 期货人读视图的**最小夹具**（字段形状与 `run_backtest_fut` 的产物一致）。
+    ///
+    /// ⚠️ 这是**夹具**，与生产装配可能漂 —— 生产侧的守卫是
+    /// [`all_three_domains_emit_the_same_sells_key`] + 真实期货 run 的端到端对拍
+    /// （`工作区\缺陷清零_20261027\engine-rs\_e2e_12_fut_human.sh`）。
+    fn fut_payload(stats: serde_json::Value) -> serde_json::Value {
+        json!({
+            "config": {"market": "fut", "capital": 100_000.0,
+                       "size_fraction": 0.95, "max_positions": 5,
+                       "specs": "specs.parquet", "fill_mode": "NextOpen"},
+            "fill_slippage_exposure": fill_slip_not_applicable("fut"),
+            "perf": perf_json(&sim_core::perf::Metrics {
+                total_return: 0.05, annualized: 0.10, max_drawdown: 0.02,
+                sharpe: 1.25, obs: 100, annual_days: 244.0,
+            }),
+            "stats": stats,
+            "fut": {"realized_pnl": 1234.5, "liquidations": 0u64,
+                    "equity_carry_days": 0u64, "open_positions": 2u64,
+                    "open_symbols": ["MA0.CZCE", "SA0.CZCE"],
+                    "margin_final": 8000.0, "bankrupt": false,
+                    "costs": {"slippage_ticks": 1.0, "close_pref": "today",
+                              "roll_close": true, "roll_cost": true,
+                              "roll_cost_total": 0.0, "roll_events": 0u64,
+                              "roll_charged": 0u64, "liquidation_enabled": true,
+                              "fee_basis": "specs"},
+                    "unmodeled": []},
+            "state": serde_json::Value::Null,
+            "trades": [
+                {"decision_time": "2024-01-02 14:59:00", "symbol": "MA0.CZCE",
+                 "time": "2024-01-02 15:00:00", "trading_day": "2024-01-02",
+                 "action": "open", "side": "buy", "lots": 3, "price": 2400.0,
+                 "fee": 7.2, "pnl": serde_json::Value::Null},
+                {"decision_time": "2024-01-03 14:59:00", "symbol": "MA0.CZCE",
+                 "time": "2024-01-03 15:00:00", "trading_day": "2024-01-03",
+                 "action": "close", "side": "sell", "lots": 3, "price": 2450.0,
+                 "fee": 7.2, "pnl": 150.0}
+            ],
+            "rejects": [],
+            "equity": [["2024-01-02", 100000.0, 100000.0, 0.0, 0.0]],
+        })
+    }
+
+    /// 与 `run_backtest_fut` 的 stats 块同形（DEF-20261026-12 之后：两个键同值）。
+    fn fut_stats() -> serde_json::Value {
+        json!({"decisions": 4u64, "decisions_semantics": DECISIONS_SEMANTICS_DECISIONS_TOTAL,
+               "decisions_real": 4u64, "holds": 1u64, "trades": 2u64, "rejects": 0u64,
+               "sells": 1u64, "closes": 1u64, "wins": 1u64, "losses": 0u64,
+               "win_rate": 1.0, "total_fees": 14.4, "cash_final": 100150.0,
+               "equity_final": 100150.0, "equity_points": 1u64, "codes": 2u64})
+    }
+
+    /// 从人读视图里取某个动作的成交行，按**空白切分**还原列（不依赖补位宽度）。
+    fn trade_row(out: &str, action: &str) -> Vec<String> {
+        out.lines()
+            .find(|l| l.split_whitespace().nth(2) == Some(action))
+            .unwrap_or_else(|| panic!("视图里找不到动作 {action} 的成交行：\n{out}"))
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// **判据①（实跑负例的单元版）：期货人读视图的「卖出」= 真实卖出笔数，不是 0。**
+    ///
+    /// 能变红：把 `human_view` 里的 `Some("fut") => return human_view_fut(...)` 删掉
+    /// ⇒ 落到 A 股版式 ⇒ 没有「期货回测」标题、没有 244 年化口径（断言失败）。
+    #[test]
+    fn fut_human_view_reports_real_sell_count() {
+        let out = human_view(&fut_payload(fut_stats()), 5);
+        assert!(
+            out.contains("期货回测 · 绩效"),
+            "期货必须走自己的版式（当前输出：\n{out}）"
+        );
+        assert!(
+            out.contains("年化(244)"),
+            "期货年化口径 = 244，不是 365：\n{out}"
+        );
+        assert!(
+            out.contains("卖出 1（"),
+            "期货卖出笔数必须是真的 1 笔：\n{out}"
+        );
+        // 成交明细必须用期货字段：交易日 + 标的 + 动作 + **手数(lots)** + 价格 + 盈亏
+        // （A 股版式读 `ts_code`/`qty` ⇒ 标的名恒空、手数恒 0）
+        assert_eq!(
+            trade_row(&out, "close"),
+            vec!["2024-01-03", "MA0.CZCE", "close", "3", "2450.0000", "150.00"],
+            "期货成交行的列必须来自 trading_day/symbol/action/lots/price/pnl：\n{out}"
+        );
+        assert_eq!(
+            trade_row(&out, "open"),
+            vec!["2024-01-02", "MA0.CZCE", "open", "3", "2400.0000", "-"],
+            "未平仓的 pnl 必须写 `-`（不是编 0）：\n{out}"
+        );
+    }
+
+    /// **旧产物兼容（= 本单实测负例的形态）**：stats 里只有 `closes` 时卖出数也要对。
+    #[test]
+    fn fut_human_view_reads_legacy_closes_key() {
+        let legacy = json!({"decisions": 4u64, "decisions_real": 4u64, "holds": 1u64,
+                            "trades": 2u64, "rejects": 0u64,
+                            "closes": 1u64, "wins": 1u64, "losses": 0u64,
+                            "win_rate": 1.0, "total_fees": 14.4, "cash_final": 100150.0,
+                            "equity_final": 100150.0, "equity_points": 1u64, "codes": 2u64});
+        let out = human_view(&fut_payload(legacy), 5);
+        assert!(
+            out.contains("卖出 1（"),
+            "旧产物（只有 closes）也必须读出卖出数：\n{out}"
+        );
+        assert!(!out.contains("卖出 0（"), "旧产物的卖出数不许变成 0：\n{out}");
+    }
+
+    /// A 股/加密/期货三个人读视图必须**共用**同一条别名读取（防"只修了期货"）。
+    #[test]
+    fn all_human_views_use_the_shared_sells_reader() {
+        let src = production_source();
+        assert_eq!(
+            src.matches("sells_disp(&stats)").count(),
+            3,
+            "三个人读视图必须共用 `sells_disp`（少一个就是又一处按域手读）"
+        );
+    }
 }
