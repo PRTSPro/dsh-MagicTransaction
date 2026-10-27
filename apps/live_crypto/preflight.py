@@ -41,8 +41,12 @@ BAR_MS = 300_000
 #: 策略池 5m 齐整度下限（与 `加密质检` C11b 同口径：近 20 天、≥99%）
 POOL_FULL_RATIO_MIN = 0.99
 POOL_WINDOW_DAYS = 20
-#: `magic_last_bar` 允许落后几根 5m bar（2 根 = 10 分钟，与 bars_cache.MAX_LAG_BARS 同源）
-MAX_BAR_LAG = 2
+#: `magic_last_bar` 允许落后几根 5m bar。
+#: ⚠️ **不是** `bars_cache.MAX_LAG_BARS`（那个是"缓存 vs 本轮拉取"的 10 分钟口径，另一件事）。
+#: 这里判的是"引擎有没有在处理新的已收盘 bar"：bar 每 5 分钟收盘、引擎每 60s 跑一轮，
+#: 正常时落后 **1~2 根**；一次容器重启（40s）就可能摸到 2 根 ⇒ 阈值定 2 会**误红**。
+#: 定 3 根 = 容忍一次重启/一次网络抖动，但仍能在 15 分钟内抓住真停摆（`ROUND_GAP_MAX_S` 同档）。
+MAX_BAR_LAG = 3
 #: 对账新鲜度上限（与 selfcheck C3 缺省同源）
 RECONCILE_STALE_S = 660.0
 #: 轮次账本文件名（`magic.run_round` 每轮 append 一行）
