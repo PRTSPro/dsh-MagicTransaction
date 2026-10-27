@@ -257,125 +257,223 @@ LITERAL_RULES = [
     ("root", re.compile(r"""Path\(\s*r?["'](?:E|F|G):[\\/]A-data""")),
     ("raw", re.compile(r"""Path\(\s*r?["']D:[\\/]A-data[\\/]raw""")),
     ("fact", re.compile(r"""Path\(\s*r?["']D:[\\/]A-data[\\/]fact""")),
+    # 🔴 2026-10-27（DEF-20261026-31 判据②）：**Rust 侧也要管**。
+    # Rust 没有 `Path("...")` 这种调用形态，字面量直接出现在 `&str` / `String` / `Path::new` 里，
+    # 所以按「引号包着的三层根」匹配。只扫非注释行（见 `_strip_rust_comments`）。
+    ("rs-root", re.compile(r"""["'](?:E|F|G):[\\/]A-data""")),
+    ("rs-raw", re.compile(r"""["']D:[\\/]A-data[\\/]raw""")),
+    ("rs-fact", re.compile(r"""["']D:[\\/]A-data[\\/]fact""")),
 ]
 
 #: 🔴 棘轮基线（`--dump-baseline` **机械生成**；手改 = 放宽判据）：
 #: {相对路径: 该文件当前允许的命中条数}。只许减少；减少时判 WARN 提示收紧。
 #: 迁移办法：把某文件的字面量改成 `from 路径 import ROOT` 派生 ⇒ 重跑 `--dump-baseline` ⇒ 基线变小。
 LITERAL_BASELINE = {
-    "apps/sim_train/config.py": 1,
-    "apps/sim_train_rs/tests/gen_web_cases.py": 2,
-    "apps/sim_train_rs/tests/gen_write_cases.py": 2,
-    "apps/strategy/tests/check_dispatch_single_source.py": 1,
-    "apps/strategy/tests/test_ashare_costs.py": 1,
-    "apps/strategy/tests/test_ashare_xcheck.py": 1,
-    "apps/strategy/tests/test_bars_rows_limit.py": 1,
-    "apps/strategy/tests/test_crypto.py": 2,
-    "apps/strategy/tests/test_crypto_freq_whitelist.py": 1,
-    "apps/strategy/tests/test_crypto_manage.py": 2,
-    "apps/strategy/tests/test_crypto_sizing_weight.py": 1,
-    "apps/strategy/tests/test_crypto_sources_warmup.py": 1,
-    "apps/strategy/tests/test_crypto_sources_zero_vol.py": 1,
-    "apps/strategy/tests/test_crypto_xcheck.py": 1,
-    "apps/strategy/tests/test_engine_behaviors.py": 1,
-    "apps/strategy/tests/test_fut.py": 5,
-    "apps/strategy/tests/test_layers.py": 2,
-    "apps/strategy/tests/test_universe_crypto_symbols.py": 3,
-    "scripts/v2/CLI注册表.py": 1,
-    "scripts/v2/元数据/元数据清洗.py": 1,
-    "scripts/v2/元数据/同步元数据表.py": 1,
-    "scripts/v2/内存守卫.py": 1,
-    "scripts/v2/回看.py": 1,
-    "scripts/v2/备份删除窗口.py": 2,
-    "scripts/v2/工作区归档.py": 1,
-    "scripts/v2/日志.py": 1,
-    "scripts/v2/日更机械.py": 1,
-    "scripts/v2/期货规则.py": 1,
-    "scripts/v2/研报规则.py": 1,
-    "scripts/v2/缺陷单.py": 1,
-    "scripts/v2/落地/ETF公司行为.py": 1,
-    "scripts/v2/落地/中证成分区间重建.py": 1,
-    "scripts/v2/落地/中证调样公告落地.py": 1,
-    "scripts/v2/落地/交易日历刷新.py": 1,
-    "scripts/v2/落地/公告PDF归档.py": 1,
-    "scripts/v2/落地/公告事件派生.py": 1,
-    "scripts/v2/落地/公告日更.py": 1,
-    "scripts/v2/落地/分钟腾讯日更.py": 1,
-    "scripts/v2/落地/加密杠杆与下单规则.py": 1,
-    "scripts/v2/落地/复权因子xdxr.py": 1,
-    "scripts/v2/落地/复权因子落地.py": 1,
-    "scripts/v2/落地/快讯日更.py": 1,
-    "scripts/v2/落地/指数成分月度落地.py": 1,
-    "scripts/v2/落地/指数日线腾讯.py": 1,
-    "scripts/v2/落地/日切片落地.py": 1,
-    "scripts/v2/落地/研报日更.py": 1,
-    "scripts/v2/落地/研报汇总.py": 1,
-    "scripts/v2/落地/补落调样公告.py": 1,
-    "scripts/v2/落地/财务数据落地.py": 1,
-    "scripts/v2/补拉原始层.py": 1,
-    "scripts/v2/质检/CLI体检.py": 1,
-    "scripts/v2/质检/ETF质检.py": 1,
-    "scripts/v2/质检/_common.py": 2,
-    "scripts/v2/质检/lake元数据体检.py": 1,
-    "scripts/v2/质检/lake视图路径.py": 1,
-    "scripts/v2/质检/业务层重建.py": 1,
-    "scripts/v2/质检/事实台账.py": 1,
-    "scripts/v2/质检/仓根洁净度.py": 1,
-    "scripts/v2/质检/公告质检.py": 2,
-    "scripts/v2/质检/内容指纹.py": 1,
-    "scripts/v2/质检/判据自检.py": 1,
-    "scripts/v2/质检/制品新鲜度.py": 1,
-    "scripts/v2/质检/加密口径对拍.py": 1,
-    "scripts/v2/质检/加密质检.py": 2,
-    "scripts/v2/质检/原始层开关一致性.py": 1,
-    "scripts/v2/质检/原始层接入.py": 1,
-    "scripts/v2/质检/原始层质检.py": 1,
-    "scripts/v2/质检/发现回归.py": 1,
-    "scripts/v2/质检/台账体检.py": 1,
-    "scripts/v2/质检/因子对拍.py": 1,
-    "scripts/v2/质检/因子扩库转录.py": 1,
-    "scripts/v2/质检/因子扩库金标.py": 1,
-    "scripts/v2/质检/因子算子金标生成.py": 1,
-    "scripts/v2/质检/备份体检.py": 2,
-    "scripts/v2/质检/契约兼容性.py": 1,
-    "scripts/v2/质检/工作区归档体检.py": 1,
-    "scripts/v2/质检/必驻层体检.py": 1,
-    "scripts/v2/质检/性能验收.py": 2,
-    "scripts/v2/质检/技能体检.py": 1,
-    "scripts/v2/质检/文本完整性.py": 1,
-    "scripts/v2/质检/文档守卫.py": 1,
-    "scripts/v2/质检/日志质检.py": 1,
-    "scripts/v2/质检/日更自动化体检.py": 1,
-    "scripts/v2/质检/暖机声明同步.py": 1,
-    "scripts/v2/质检/期货口径对拍.py": 1,
-    "scripts/v2/质检/期货史实单日对拍.py": 1,
-    "scripts/v2/质检/期货平今平昨对拍.py": 1,
-    "scripts/v2/质检/期货强平对拍.py": 1,
-    "scripts/v2/质检/期货换月对拍.py": 1,
-    "scripts/v2/质检/期货质检.py": 1,
-    "scripts/v2/质检/未定义名检查.py": 1,
-    "scripts/v2/质检/架构边界.py": 1,
-    "scripts/v2/质检/模块级引用顺序检查.py": 1,
-    "scripts/v2/质检/池库体检.py": 2,
-    "scripts/v2/质检/注册表同构判据.py": 1,
-    "scripts/v2/质检/生成T9金标.py": 1,
-    "scripts/v2/质检/知识库质检.py": 1,
-    "scripts/v2/质检/研报质检.py": 1,
-    "scripts/v2/质检/磁盘水位.py": 1,
-    "scripts/v2/质检/缺陷单体检.py": 1,
-    "scripts/v2/质检/自检覆盖.py": 1,
-    "scripts/v2/质检/落地前门禁.py": 1,
-    "scripts/v2/质检/落地回归.py": 2,
-    "scripts/v2/质检/财务可重建性.py": 2,
-    "scripts/v2/质检/跨域写登记.py": 1,
-    "scripts/v2/质检/通道巡检.py": 1,
-    "scripts/v2/质检/量级合理性.py": 1,
-    "scripts/v2/质检/门禁.py": 1,
-    "scripts/v2/质检/门禁可信度.py": 1,
-    "scripts/v2/质检/门禁域清单生成.py": 1,
-    "scripts/v2/质检/陷阱台账.py": 1,
-    "scripts/v2/质检/预设体检.py": 1,
-}
+        "apps/live_crypto/intraday.py": 1,
+        "apps/live_crypto/strategy_bridge.py": 1,
+        "apps/sim_train/config.py": 3,
+        "apps/sim_train/tests/smoke_test.py": 1,
+        "apps/sim_train_rs/src/market.rs": 1,
+        "apps/sim_train_rs/src/session.rs": 1,
+        "apps/sim_train_rs/tests/gen_web_cases.py": 2,
+        "apps/sim_train_rs/tests/gen_write_cases.py": 2,
+        "apps/strategy/cli.py": 1,
+        "apps/strategy/dblink.py": 3,
+        "apps/strategy/examples/crypto/_retired/crypto_funding_carry_1h.py": 1,
+        "apps/strategy/examples/crypto/_retired/crypto_scalp_bracket_5m.py": 1,
+        "apps/strategy/examples/crypto/_retired/crypto_scalp_bracket_wide_5m.py": 1,
+        "apps/strategy/examples/crypto/_retired/crypto_scalp_dip_bounce.py": 1,
+        "apps/strategy/examples/crypto/_retired/crypto_scalp_dual_lev_1m.py": 1,
+        "apps/strategy/examples/crypto/_retired/crypto_scalp_dual_lev_5m.py": 1,
+        "apps/strategy/examples/crypto/_retired/crypto_short_vol15m.py": 1,
+        "apps/strategy/examples/crypto/crypto_panic_rev_5m.py": 2,
+        "apps/strategy/pipeline.py": 1,
+        "apps/strategy/reports.py": 3,
+        "apps/strategy/snapshot.py": 1,
+        "apps/strategy/tests/check_dispatch_single_source.py": 1,
+        "apps/strategy/tests/run_tests.py": 3,
+        "apps/strategy/tests/test_account_loop.py": 2,
+        "apps/strategy/tests/test_artifact_contract.py": 2,
+        "apps/strategy/tests/test_ashare_costs.py": 3,
+        "apps/strategy/tests/test_ashare_xcheck.py": 3,
+        "apps/strategy/tests/test_backtest_cli.py": 1,
+        "apps/strategy/tests/test_bars_rows_limit.py": 1,
+        "apps/strategy/tests/test_converge_tol.py": 1,
+        "apps/strategy/tests/test_crypto.py": 7,
+        "apps/strategy/tests/test_crypto_exclude.py": 2,
+        "apps/strategy/tests/test_crypto_freq_whitelist.py": 2,
+        "apps/strategy/tests/test_crypto_manage.py": 3,
+        "apps/strategy/tests/test_crypto_sizing_weight.py": 1,
+        "apps/strategy/tests/test_crypto_sources_warmup.py": 3,
+        "apps/strategy/tests/test_crypto_sources_zero_vol.py": 3,
+        "apps/strategy/tests/test_crypto_xcheck.py": 3,
+        "apps/strategy/tests/test_decision_cols.py": 2,
+        "apps/strategy/tests/test_domains_registry.py": 2,
+        "apps/strategy/tests/test_engine_behaviors.py": 1,
+        "apps/strategy/tests/test_etf_factor_parity.py": 2,
+        "apps/strategy/tests/test_etf_source.py": 1,
+        "apps/strategy/tests/test_fut.py": 8,
+        "apps/strategy/tests/test_fut_manage_primitives.py": 1,
+        "apps/strategy/tests/test_layers.py": 3,
+        "apps/strategy/tests/test_loader_restricted_ns.py": 1,
+        "apps/strategy/tests/test_loop.py": 1,
+        "apps/strategy/tests/test_manage.py": 1,
+        "apps/strategy/tests/test_manage_anchor_failclosed.py": 1,
+        "apps/strategy/tests/test_manage_slow_warn.py": 1,
+        "apps/strategy/tests/test_reports.py": 1,
+        "apps/strategy/tests/test_result_interface_parity.py": 1,
+        "apps/strategy/tests/test_stress.py": 1,
+        "apps/strategy/tests/test_sweep.py": 1,
+        "apps/strategy/tests/test_universe.py": 1,
+        "apps/strategy/tests/test_universe_crypto_symbols.py": 4,
+        "apps/strategy/tests/test_verify.py": 2,
+        "apps/strategy/tests/test_weight_rebalance.py": 2,
+        "apps/strategy/universe.py": 1,
+        "apps/strategy_rs/src/engine_crypto.rs": 1,
+        "apps/strategy_rs/src/paths.rs": 4,
+        "apps/strategy_rs/src/pool.rs": 3,
+        "scripts/md_tools/build.py": 2,
+        "scripts/md_tools/src/alpha.rs": 3,
+        "scripts/md_tools/src/backup.rs": 4,
+        "scripts/md_tools/src/crypto.rs": 1,
+        "scripts/md_tools/src/ind.rs": 10,
+        "scripts/md_tools/src/kb.rs": 1,
+        "scripts/md_tools/src/lake.rs": 1,
+        "scripts/md_tools/src/main.rs": 7,
+        "scripts/md_tools/src/paths.rs": 10,
+        "scripts/md_tools/src/rep.rs": 5,
+        "scripts/md_tools/src/status.rs": 2,
+        "scripts/v2/CLI注册表.py": 1,
+        "scripts/v2/_dsh解码.py": 4,
+        "scripts/v2/lakedb.py": 1,
+        "scripts/v2/交易日历.py": 1,
+        "scripts/v2/元数据/元数据清洗.py": 3,
+        "scripts/v2/元数据/同步元数据表.py": 2,
+        "scripts/v2/内存守卫.py": 1,
+        "scripts/v2/回看.py": 11,
+        "scripts/v2/备份删除窗口.py": 2,
+        "scripts/v2/复盘.py": 1,
+        "scripts/v2/工作区归档.py": 1,
+        "scripts/v2/日志.py": 1,
+        "scripts/v2/日更机械.py": 3,
+        "scripts/v2/期货规则.py": 1,
+        "scripts/v2/研报规则.py": 1,
+        "scripts/v2/缺陷单.py": 1,
+        "scripts/v2/落地/ETF公司行为.py": 1,
+        "scripts/v2/落地/ETF日更.py": 1,
+        "scripts/v2/落地/东财落地.py": 2,
+        "scripts/v2/落地/中证成分区间重建.py": 3,
+        "scripts/v2/落地/中证调样公告落地.py": 3,
+        "scripts/v2/落地/交易日历刷新.py": 1,
+        "scripts/v2/落地/公告PDF归档.py": 2,
+        "scripts/v2/落地/公告事件派生.py": 2,
+        "scripts/v2/落地/公告日更.py": 3,
+        "scripts/v2/落地/分钟单位修正_688.py": 1,
+        "scripts/v2/落地/分钟腾讯日更.py": 3,
+        "scripts/v2/落地/加密归档源.py": 1,
+        "scripts/v2/落地/加密日更.py": 2,
+        "scripts/v2/落地/加密杠杆与下单规则.py": 1,
+        "scripts/v2/落地/复权因子xdxr.py": 3,
+        "scripts/v2/落地/复权因子落地.py": 3,
+        "scripts/v2/落地/快讯日更.py": 1,
+        "scripts/v2/落地/指数成分月度落地.py": 1,
+        "scripts/v2/落地/指数日线腾讯.py": 2,
+        "scripts/v2/落地/日切片落地.py": 3,
+        "scripts/v2/落地/期货日更.py": 1,
+        "scripts/v2/落地/派生频率落地.py": 3,
+        "scripts/v2/落地/研报日更.py": 2,
+        "scripts/v2/落地/研报汇总.py": 2,
+        "scripts/v2/落地/筹码分布.py": 1,
+        "scripts/v2/落地/行业分类.py": 1,
+        "scripts/v2/落地/补落调样公告.py": 2,
+        "scripts/v2/落地/财务免费源日更.py": 3,
+        "scripts/v2/落地/财务公告流.py": 2,
+        "scripts/v2/落地/财务指标工厂.py": 1,
+        "scripts/v2/落地/财务数据落地.py": 3,
+        "scripts/v2/落地/财务时点事件落地.py": 4,
+        "scripts/v2/落地/财务视图重铸.py": 1,
+        "scripts/v2/补拉原始层.py": 1,
+        "scripts/v2/质检/CLI体检.py": 1,
+        "scripts/v2/质检/ETF质检.py": 1,
+        "scripts/v2/质检/_common.py": 3,
+        "scripts/v2/质检/_缺口账本.py": 1,
+        "scripts/v2/质检/lake元数据体检.py": 1,
+        "scripts/v2/质检/lake视图路径.py": 2,
+        "scripts/v2/质检/t4_因子表.py": 1,
+        "scripts/v2/质检/t5_业务层.py": 2,
+        "scripts/v2/质检/t6_指标库.py": 1,
+        "scripts/v2/质检/t9_口径回归.py": 1,
+        "scripts/v2/质检/业务层重建.py": 1,
+        "scripts/v2/质检/东财质检.py": 2,
+        "scripts/v2/质检/事实台账.py": 1,
+        "scripts/v2/质检/仓根洁净度.py": 1,
+        "scripts/v2/质检/健康检查.py": 1,
+        "scripts/v2/质检/元数据一致性.py": 1,
+        "scripts/v2/质检/公告质检.py": 2,
+        "scripts/v2/质检/共享层边界.py": 1,
+        "scripts/v2/质检/内容指纹.py": 1,
+        "scripts/v2/质检/判据自检.py": 1,
+        "scripts/v2/质检/制品新鲜度.py": 1,
+        "scripts/v2/质检/加密口径对拍.py": 1,
+        "scripts/v2/质检/加密质检.py": 3,
+        "scripts/v2/质检/原始层开关一致性.py": 1,
+        "scripts/v2/质检/原始层接入.py": 1,
+        "scripts/v2/质检/原始层质检.py": 1,
+        "scripts/v2/质检/发现回归.py": 1,
+        "scripts/v2/质检/台账体检.py": 1,
+        "scripts/v2/质检/因子对拍.py": 1,
+        "scripts/v2/质检/因子扩库转录.py": 1,
+        "scripts/v2/质检/因子扩库金标.py": 1,
+        "scripts/v2/质检/因子算子金标生成.py": 1,
+        "scripts/v2/质检/因子组合层.py": 1,
+        "scripts/v2/质检/因子统计.py": 1,
+        "scripts/v2/质检/因子诊断.py": 2,
+        "scripts/v2/质检/备份体检.py": 2,
+        "scripts/v2/质检/契约兼容性.py": 2,
+        "scripts/v2/质检/工作区归档体检.py": 1,
+        "scripts/v2/质检/必驻层体检.py": 1,
+        "scripts/v2/质检/性能验收.py": 3,
+        "scripts/v2/质检/技能体检.py": 1,
+        "scripts/v2/质检/挂载硬编码收敛.py": 1,
+        "scripts/v2/质检/文本完整性.py": 1,
+        "scripts/v2/质检/文档守卫.py": 1,
+        "scripts/v2/质检/新池脚手架.py": 2,
+        "scripts/v2/质检/日志质检.py": 1,
+        "scripts/v2/质检/日更自动化体检.py": 1,
+        "scripts/v2/质检/暖机声明同步.py": 1,
+        "scripts/v2/质检/期货口径对拍.py": 1,
+        "scripts/v2/质检/期货史实单日对拍.py": 3,
+        "scripts/v2/质检/期货平今平昨对拍.py": 3,
+        "scripts/v2/质检/期货强平对拍.py": 5,
+        "scripts/v2/质检/期货换月对拍.py": 2,
+        "scripts/v2/质检/期货质检.py": 1,
+        "scripts/v2/质检/未定义名检查.py": 1,
+        "scripts/v2/质检/架构边界.py": 1,
+        "scripts/v2/质检/模块级引用顺序检查.py": 1,
+        "scripts/v2/质检/池库体检.py": 7,
+        "scripts/v2/质检/注册表同构判据.py": 1,
+        "scripts/v2/质检/生成T9金标.py": 1,
+        "scripts/v2/质检/知识库检索验收.py": 1,
+        "scripts/v2/质检/知识库质检.py": 1,
+        "scripts/v2/质检/研报质检.py": 4,
+        "scripts/v2/质检/磁盘水位.py": 1,
+        "scripts/v2/质检/缺口归因.py": 2,
+        "scripts/v2/质检/缺陷单体检.py": 1,
+        "scripts/v2/质检/自检覆盖.py": 2,
+        "scripts/v2/质检/落地前门禁.py": 2,
+        "scripts/v2/质检/落地回归.py": 3,
+        "scripts/v2/质检/财务可重建性.py": 2,
+        "scripts/v2/质检/财务质检.py": 6,
+        "scripts/v2/质检/跨域写登记.py": 1,
+        "scripts/v2/质检/通道巡检.py": 3,
+        "scripts/v2/质检/量级合理性.py": 3,
+        "scripts/v2/质检/门禁.py": 2,
+        "scripts/v2/质检/门禁可信度.py": 1,
+        "scripts/v2/质检/门禁域清单生成.py": 2,
+        "scripts/v2/质检/陷阱台账.py": 1,
+        "scripts/v2/质检/预设体检.py": 1,
+        "scripts/v2/远端部署.py": 1
+    }
 
 
 def _strip_comments_and_docstrings(p, text):
@@ -419,6 +517,42 @@ def _strip_comments_and_docstrings(p, text):
     return out
 
 
+def _strip_rust_comments(text: str):
+    """Rust 源码 → 逐行去掉 `//` 之后的内容与 `/* */` 块（**只为判字面量，不做完整词法**）。
+
+    为什么要单独一条：`_strip_comments_and_docstrings` 是按 Python 的 `#` / 三引号写的，
+    直接拿去剥 Rust 会把 `//` 当代码 ⇒ 注释里写一句 `E:/A-data` 就误判成"新增了硬编码"。
+    ⚠️ 刻意**不处理字符串里的 `//`**（如 URL `https://…`）：那种行只会**多**剥一点，
+       最多漏报一处字面量，不会误报 —— 棘轮宁可漏报也不许误报（误报会训练人放宽基线）。
+    """
+    out, in_block = [], False
+    for ln in text.splitlines():
+        s = ln
+        if in_block:
+            k = s.find("*/")
+            if k < 0:
+                out.append("")
+                continue
+            s = s[k + 2:]
+            in_block = False
+        while True:
+            a, b = s.find("/*"), s.find("//")
+            if b >= 0 and (a < 0 or b < a):
+                s = s[:b]
+                break
+            if a >= 0:
+                k = s.find("*/", a + 2)
+                if k < 0:
+                    s = s[:a]
+                    in_block = True
+                    break
+                s = s[:a] + " " * (k + 2 - a) + s[k + 2:]
+                continue
+            break
+        out.append(s)
+    return out
+
+
 def scan_path_literals(root=None):
     """扫 `LITERAL_SCAN_DIRS` 下的 .py，找**硬编码三层根字面量**。返回 `{n_files, hits, by_file}`。"""
     root = _ROOT if root is None else root
@@ -427,7 +561,8 @@ def scan_path_literals(root=None):
         base = root / d
         if not base.is_dir():
             continue
-        for p in sorted(base.rglob("*.py")):
+        # 🔴 2026-10-27：`.py` + `.rs` 一起扫（此前只扫 .py ⇒ Rust 侧 77 处字面量无人管）
+        for p in sorted([q for q in base.rglob("*.py")] + [q for q in base.rglob("*.rs")]):
             if any(x in p.parts for x in LITERAL_SKIP_DIRS):
                 continue
             rel = str(p.relative_to(root)).replace("\\", "/")
@@ -438,7 +573,9 @@ def scan_path_literals(root=None):
                 text = p.read_text(encoding="utf-8-sig", errors="replace")
             except OSError:
                 continue
-            for i, ln in enumerate(_strip_comments_and_docstrings(p, text), 1):
+            lines = (_strip_rust_comments(text) if p.suffix == ".rs"
+                     else _strip_comments_and_docstrings(p, text))
+            for i, ln in enumerate(lines, 1):
                 if not ln.strip():
                     continue
                 for kind, rx in LITERAL_RULES:
@@ -534,10 +671,23 @@ def _self_test(verbose=False):
             encoding="utf-8")
         lines = _strip_comments_and_docstrings(sample, sample.read_text(encoding="utf-8"))
         kinds = [k for k, rx in LITERAL_RULES if any(rx.search(ln) for ln in lines)]
-        chk("⑤ 只认代码：注释/docstring/纯字符串不算，三条根规则都命中",
-            kinds == ["root", "raw", "fact"], kinds)
+        # 🔴 2026-10-27（DEF-20261026-31 判据②）：多了 3 条 Rust 规则 ⇒ 期望 6 条全命中。
+        # 夹具里 `D = "E:/A-data"` 那行在 Python 语义下"不是 Path(...) 不算"，
+        # 但在 Rust 语义下它**正是**最典型的硬编码形态 ⇒ `rs-root` 必须命中它（这是变严，不是放松）。
+        chk("⑤ 只认代码：注释/docstring/纯字符串不算，六条根规则（含 3 条 Rust）都命中",
+            kinds == ["root", "raw", "fact", "rs-root", "rs-raw", "rs-fact"], kinds)
         got = [i for i, ln in enumerate(lines, 1) if any(rx.search(ln) for _k, rx in LITERAL_RULES)]
-        chk("⑤b 命中的行号 = 3/4/5（注释与 docstring 已剔除）", got == [3, 4, 5], got)
+        chk("⑤b 命中的行号 = 3/4/5/6（注释与 docstring 已剔除）", got == [3, 4, 5, 6], got)
+        # ⑤c：**Rust 注释里的字面量不许算**（否则 // 后面写个例子就判红 = 误报）
+        NL, Q = chr(10), chr(34)   # 避免嵌套引号/换行转义
+        rs = ("// 例子：E:/A-data/ducklake 只是注释" + NL
+              + "fn f() { let p = " + Q + "E:/A-data/ducklake" + Q + "; }" + NL
+              + "/* 块注释 D:/A-data/raw */" + NL)
+        rlines = _strip_rust_comments(rs)
+        rhits = [i for i, ln in enumerate(rlines, 1)
+                 if any(rx.search(ln) for _k, rx in LITERAL_RULES)]
+        chk("⑤c Rust 的 // 与 /* */ 注释里的字面量必须不算（只留第 2 行）",
+            rhits == [2], rhits)
     finally:
         import shutil
         shutil.rmtree(td, ignore_errors=True)
