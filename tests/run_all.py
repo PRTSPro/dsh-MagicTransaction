@@ -320,6 +320,10 @@ SUITES = [
     # 按 `market` 分叉 + **真 CLI 端到端**（rc=2 点名非法标的、不出现「域=ashare」）+ 回退钉子。
     ("domain_probe_gate", "test_domain_probe_gate.py",
      "判域探针与加密旗标守卫（DEF-20261025-06：BadArgs 不许吞 / 文案指向真因 / 端到端点名）"),
+    # DEF-20261027-11：布林腿 4h 桶投影前视（`s.time = g.t4_end` 在"截断在桶中间"时把不完整桶
+    # 当桶末 ⇒ 截断版提前出信号）。判据 = 截断 vs 全量 布林腿不一致=0 + 就地抹掉判据必须变红 + 完整数据逐行一致；~35~100s（真库 5m，bars 不完整则打印理由 SKIP）。
+    ("boll_trunc_pit", "test_boll_trunc_pit.py",
+     "布林腿 4h 桶投影 PIT（DEF-20261027-11：截断 vs 全量 布林腿不一致=0 + 负例自证 + 回测读数不变）"),
 ]
 
 
