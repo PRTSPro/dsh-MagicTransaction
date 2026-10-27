@@ -145,9 +145,6 @@ LIBRARY_REGISTRY = {
 #:   · 锚仍 open ⇒ **W12 WARN**（每次运行点名，不可能再静默）。
 #: 判据逻辑见 `_bare_def_state()`；`--write-doc` 会把锚一起写进 CLI清单 §3b。
 BARE_JSON_REGISTRY = {
-    "scripts/v2/落地/实时快照.py": {
-        "why": "输出快照 payload（bars 子集 + 覆盖率），通道健康检查直接吃",
-        "def": "DEF-20261026-41"},
     # ⚠️ 2026-10-26 摘除 2 条（W6 提示"登记已过期"）：`落地/ETF日更.py` 与
     # `质检/因子对拍.py` 的 `--json` 已改成 envelope（源码里有 `"schema": 1`）⇒ 登记必须摘，
     # 否则它就是一条"过期豁免"（本判据 2026-10-26 起把过期登记也判 W12/W6 可见）。

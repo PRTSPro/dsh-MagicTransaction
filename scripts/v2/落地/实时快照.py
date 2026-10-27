@@ -278,7 +278,11 @@ def main(argv) -> int:
         meta = {k: v for k, v in res.items() if k != "bars"}
         meta["n_bars"] = len(res["bars"])
         meta["sample"] = {c: res["bars"][c] for c in list(res["bars"])[:3]}
-        print(json.dumps(meta, ensure_ascii=False))
+        # 🔴 DEF-20261026-41：走 **envelope**（schema=1）—— CLI 契约对 Python 侧同样成立。
+        # 消费方不受影响：`apps/live/quotes.py` 是 `from 实时快照 import fetch_snapshot`
+        # （**import 函数**，不解析本脚本的 stdout）。
+        print(json.dumps({"schema": 1, "ok": bool(res["bars"]),
+                          "command": "实时快照", "data": meta}, ensure_ascii=False))
     else:
         sys.stderr.write(f"通道={res['source']} 取到 {len(res['bars'])}/{len(codes)}"
                          f"（覆盖 {res['coverage']*100:.1f}%）请求 {res['requests']} 次"
