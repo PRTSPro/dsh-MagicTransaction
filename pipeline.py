@@ -139,6 +139,54 @@ def _strip_flag_pairs(extra: list[str], flags: set[str]) -> list[str]:
     return out
 
 
+def manage_once_requested(pl: dict[str, Any] | None,
+                          params: dict[str, Any] | None) -> bool:
+    r"""**单轮 manage 模式**是否启用（DEF-20261023-04 ②，2026-10-27）。
+
+    两个等价入口（`pl` 优先 = CLI `--manage-once`；`params` = `--params '{"manage_once":true}'`
+    或策略 CONFIG 声明）—— 后者让这个开关**在 CLI 接线前就能用**（判据/实测都不必等合并）。
+
+    单轮模式 = **只跑真实本金的两遍**：把幻想试跑锚点遍（`--capital 1e9 / --size-fraction 1e-4`）
+    换成"真实本金 + 只买一遍"，并**跳过 converge 迭代**（`converge` 强制 1）。
+    ⚠️ 不是"一遍都不跑"：manage 的全部决策来自 `ctx.held` / `ctx.pos`（止损 = 比对
+    `mark_price`/`entry_price`），没有持仓表 ⇒ 0 条决策。实测 `crypto_funding_xs`
+    （`stop_pct=0.08`、OOS 351 天）：去掉锚点遍后 manage 决策 **690 → 0**、止损一条都不发。
+    """
+    if pl and pl.get("manage_once"):
+        return True
+    return bool((params or {}).get("manage_once"))
+
+
+def manage_once_guard(stage: str, prims: list[str]) -> None:
+    """单轮模式的**准入判据**（fail-closed，比两遍版更严）。
+
+    为什么必须拦：单轮模式按设计不做收敛迭代，而**状态反馈型原语**
+    （`target_weight/value/qty/notional`、`reduce`）的决策量是"参考态"的连续函数 ——
+    两遍管线靠"相邻两轮决策集逐位相等"把参考态缺陷暴露出来，单轮模式下这个检查
+    根本不存在（`converged` 恒 False 是**构造性**的，不是证据）。
+    ⇒ 这类 manage 用单轮模式 = 拿一个没有收敛证据的读数冒充结论。
+    本函数把它变成 rc=2（点名原语 + 指路两遍版），而**不是**去放宽 D1 那条守卫。
+
+    `stage="source"`：花掉第一遍回测之前的静态粗筛（`loader.feedback_primitive_calls`）；
+    `stage="runtime"`：`ManageResult.primitives` 的运行期兜底（别名/动态调用只有运行期可见）。
+    """
+    if not prims:
+        return
+    if stage == "source":
+        raise BadArgs(
+            f"`--manage-once`（单轮模式）不支持**状态反馈型原语**：策略 manage 里出现了 "
+            f"{list(prims)}。这些原语的决策量是参考态的连续函数（目标权重的差额、"
+            f"`reduce(1-tgt/cur)` 的比例），单轮模式不做收敛迭代 ⇒ 拿不到"
+            f"「决策集与账户一致」的证据，读数不可用。"
+            f"处置：① 止损/止盈类只管**减仓/清仓**的 manage 用 `ctx.close(sym)` 就不会命中本判据；"
+            f"② 必须用目标类原语 ⇒ 去掉 `--manage-once`，走两遍管线"
+            f"（`--crypto-anchor prev` / `--manage-state-mode prev` + `--converge`）。")
+    raise BadArgs(
+        f"`--manage-once`（单轮模式）运行期发现 manage 调用了**状态反馈型原语** {list(prims)}"
+        f"（静态扫描看不见别名/动态调用）⇒ 与静态判据同口径拒跑：单轮模式无法给出收敛证据。"
+        f"去掉 `--manage-once` 走两遍管线，或把该原语换成 `ctx.close()` 这类离散减仓。")
+
+
 def _run_exe(exe: str, bars: str, decisions: str, fill_mode: str, defer_max: str,
              extra: list[str] | None = None) -> dict[str, Any]:
     """调 strategy.exe backtest，返回 envelope data（失败 → BadArgs）。"""
@@ -1994,6 +2042,15 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 收敛默认 3 轮（契约 §4 修订）：试跑无出场 → manage 首轮决策基于"未出场"状态，
     # 需至少两轮才到不动点（相邻两轮决策集一致 + manage_rejects=0）
     converge = max(1, int(pl.get("converge", MANAGE_CONVERGE_DEFAULT)))
+    # ---------- 单轮 manage 模式（DEF-20261023-04 ②，2026-10-27）----------
+    # `converge` **强制 1**：单轮模式按设计不做收敛迭代（第 2 轮起才有"决策集是否稳定"可谈）。
+    # 注意：这不是把 D1（不收敛 + 状态反馈型原语 ⇒ 拒跑）放宽 —— 单轮模式在**花掉第一遍
+    # 回测之前**就把那类原语拒了（`manage_once_guard`，比两遍版更严，见下方锚点段）。
+    _manage_once = manage_once_requested(pl, strat.params)
+    if _manage_once and converge != 1:
+        print(f"[info] --manage-once（单轮模式）：跳过 converge 迭代（{converge} → 1 轮）；"
+              f"止损/止盈类纯减仓 manage 不依赖收敛", file=sys.stderr, flush=True)
+        converge = 1
     extra = size_extra + (["--bars-intraday", bars_intraday] if bars_intraday else []) \
         + (["--max-positions", str(max_pos)] if max_pos else [])
 
@@ -2037,12 +2094,37 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     #    ⇒ 试跑轮剥离 `--maint-tiers`（只剥这一个：`--leverage-brackets`/`--symbol-filters`
     #    是"拒单"而非"报错"，留着还能暴露"幻想态下会被拒多少单"）。
     _trial_crypto_extra = _strip_flag_pairs(crypto_extra, {"--maint-tiers"})
-    _run_exe(exe, bars, entries_buy, fill_mode, defer_max,
-             ["--capital", "1000000000", "--size-fraction", "0.0001",
-              "--trial", "--emit-state", str(state_dir)]
-             + trial_extra + _trial_crypto_extra)
-    if len(_trial_crypto_extra) != len(crypto_extra):
-        keep["trial_stripped_flags"] = ["--maint-tiers"]
+    #: 单轮模式的锚点块（进产物 `manage.anchor`；两遍版不写这个键 ⇒ 既有 run 的 key 集不变）
+    _once_anchor: dict[str, Any] | None = None
+    if _manage_once:
+        # ---------- 单轮模式：锚点遍改用**真实本金**（DEF-20261023-04 ②）----------
+        # ① 准入判据先去前：状态反馈型原语（target_*/reduce）在单轮模式下拿不到收敛证据
+        #    ⇒ 花掉任何回测之前就 rc=2（比两遍版更严，不放宽 D1）。
+        from .loader import feedback_primitive_calls as _fb_calls0
+        try:
+            _mo_src = Path(strategy_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            _mo_src = ""
+        manage_once_guard("source", _fb_calls0(_mo_src))
+        # ② 锚点遍 = 真实本金 + 只买一遍（**不带** `--capital 1e9 / --size-fraction 1e-4`）。
+        #    幻想态的唯一来源就是这两个旗标（引擎的 `--trial` 只是回显标记）；真实本金下
+        #    名义额 ~5000 USD/笔，档位表/过滤器/杠杆上限**都可以照常全开**（更接近终跑）。
+        #    副产品：锚点持仓的 `entry_price` 是**真实成交价**（幻想态是 1e9 规模下的价格事实，
+        #    对止损类 manage 的比对更贴题）。
+        _anchor_dir = out_dir / "manage_anchor"
+        _run_exe(exe, bars, entries_buy, fill_mode, defer_max,
+                 extra + crypto_extra + ["--emit-state", str(_anchor_dir)])
+        state_dir = _anchor_dir
+        _once_anchor = {"kind": "real_entries_only", "capital": pl.get("capital"),
+                        "trial_flags": False, "crypto_flags": True,
+                        "dir": str(state_dir)}
+    else:
+        _run_exe(exe, bars, entries_buy, fill_mode, defer_max,
+                 ["--capital", "1000000000", "--size-fraction", "0.0001",
+                  "--trial", "--emit-state", str(state_dir)]
+                 + trial_extra + _trial_crypto_extra)
+        if len(_trial_crypto_extra) != len(crypto_extra):
+            keep["trial_stripped_flags"] = ["--maint-tiers"]
 
     mgr = None
     rounds: list[dict[str, Any]] = []
@@ -2094,11 +2176,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # 这里**不改行为**，只把"该策略用了 target_* 但参考态不是 prev"写成产物字段——
     # 静默失效是本项目反复踩的坑，至少要让它可见。
     if _anchor_keys:
-        _ref_is_real = any(str(pl.get(_k)) == "prev" for _k in _anchor_keys)
-        _ref_mode = next((str(pl.get(_k)) for _k in _anchor_keys if pl.get(_k)), "trial")
+        _ref_is_real = _manage_once or any(str(pl.get(_k)) == "prev" for _k in _anchor_keys)
+        _ref_mode = ("once(real)" if _manage_once
+                     else next((str(pl.get(_k)) for _k in _anchor_keys if pl.get(_k)), "trial"))
     else:
-        _ref_is_real = (_rd.manage_state_mode_applies and _st_mode == "prev")
-        _ref_mode = _st_mode
+        _ref_is_real = _manage_once or (_rd.manage_state_mode_applies and _st_mode == "prev")
+        _ref_mode = "once(real)" if _manage_once else _st_mode
     _ref_warn = None
     try:
         _src_txt = Path(strategy_path).read_text(encoding="utf-8", errors="replace")
@@ -2193,13 +2276,20 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 参考态"，在这里再 fail-closed 一次（此时还没有任何真实回测读数落盘）。
         used_primitives |= set(getattr(mgr, "primitives", ()) or ())
         _tgt_run = sorted(used_primitives & set(_TGT_PRIMS))
+        # 单轮模式的运行期兜底（DEF-20261023-04 ②）：**先于** D2 判，因为 D2 的文案说的是
+        # "幻想参考态"，而单轮模式的参考态是真实本金 —— 撞上别名/动态调用时给对的指路。
+        if _manage_once and (used_primitives & set(_FB_PRIMS)):
+            manage_once_guard("runtime", sorted(used_primitives & set(_FB_PRIMS)))
         if _anchor_keys and _tgt_run and _ref_mode != "prev":
             raise BadArgs(_d2_msg.format(prims=_tgt_run, mode=_ref_mode))
         final = merge(entries_df, mgr, day_offset_s=_day_off_s, out_diag=_audit_m)
         # 拒单键的 time 变换必须与 merge 同源（2026-10-01 修复，见 _mgr_time_keys 注释；
         # 2026-10-02 交付评估 B5：`_day_off_s` 也一并同源，否则加密侧剪枝静默归零）
         _is_ts = entries_have_clock(entries_df)
-        more_first = i == 0 or (i + 1 < converge)
+        # `more_first` = "还会有下一轮" ⇒ 才需要 `--emit-state` 与 `--trial`。
+        # 单轮模式**恒无下一轮** ⇒ 终跑轮不再被标 `--trial`、也不再白写一份 state
+        # （产物 `manage.state_dir` 指向真实本金的锚点目录）。
+        more_first = (i == 0 or (i + 1 < converge)) and not _manage_once
         nxt_state = str(out_dir / f"manage_state_r{i + 1}")
         run_extra = extra + (["--trial", "--emit-state", nxt_state] if more_first else [])
         write_decisions(final, bars, final_path, t_ty=t_ty, out_diag=_audit_w)
@@ -2250,7 +2340,18 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     #    这里补两件事：① stderr 告警；② 把**未收敛的原因**二分开（打满上限 / 稳定但拒单未清零）
     #    —— 两者处置完全不同，混成一句"未收敛"等于没说。
     #    ⚠️ rc 不动（既有绿 run 不得因为这条变红：那是口径变更，须老板拍板）。
-    if not converged:
+    if not converged and _manage_once:
+        # 单轮模式：`converged=False` 是**构造性**的（没有第 2 轮可比），不是"跑满了还没稳定"
+        # ⇒ 不出"未收敛"告警（那会把每次单轮 run 都说成可疑），但**也不谎报 True**：
+        # 产物里 `manage.mode="once"` + 这条 note 一起说明"本次没有收敛证据"。
+        # ⚠️ 这不是放宽 D1：单轮模式的准入判据（`manage_once_guard`）在**花掉第一遍回测之前**
+        #    就把状态反馈型原语拒了，触发 D1 的那类 manage 根本进不来。
+        res_converge_note = ("manage_once（单轮模式）：按设计不做收敛迭代 ⇒ "
+                             "`converged` 恒 false，本次**没有**收敛证据；"
+                             "止损/止盈类纯减仓 manage 不依赖收敛（准入已拒状态反馈型原语）")
+        print(f"[info] manage 单轮模式：跑了 1 轮（无收敛迭代）—— 产物 `manage.mode=once`；"
+              f"与两遍版的决策差异请用 decisions_final.parquet 对比", file=sys.stderr)
+    elif not converged:
         _last = rounds[-1] if rounds else {}
         _why = ("达上限仍未稳定（相邻两轮决策集不同）"
                 if not _last.get("stable")
@@ -2324,6 +2425,13 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # DEF-20261022-19（推荐 A）：**只有显式传了容差才写这个键** ⇒ 缺省 run 的
         # metrics.json key 集与改动前完全一致（既有 run 重放可逐字节对拍）。
         _manage_block["converge_tol"] = _ctol
+    if _manage_once:
+        # DEF-20261023-04 ②：单轮模式的**口径留痕**（只在启用时写，两遍版 key 集不变）。
+        # `mode=once` 是判读"这条读数能不能当结论"的第一眼依据；`anchor` 说明参考态来源
+        # （真实本金 / 只买一遍），`converge_skipped` 说明没跑第 2 轮。
+        _manage_block["mode"] = "once"
+        _manage_block["anchor"] = dict(_once_anchor or {})
+        _manage_block["converge_skipped"] = True
     res = _build_result(
         keep=keep, bars_intraday=bars_intraday, decisions=final_path,
         decision_rows=info["rows"], signals=signals_info,

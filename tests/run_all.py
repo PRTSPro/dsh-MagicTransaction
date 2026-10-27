@@ -264,6 +264,21 @@ SUITES = [
     # `--keep-inputs` 显式保留；另给 `strategy runs prune`（缺省 dry-run、--apply 先移归档区）。
     ("run_inputs_pruned", "test_run_inputs_pruned.py",
      "run 目录生命周期（DEF-20261026-17：删大件/留证据、keep-inputs 逃生口、prune dry-run 不动盘）"),
+    # ================= 2026-10-27 缺陷清零轮 · 产物生命周期 / 物化缓存 ====================
+    # DEF-20261026-15 + DEF-20261022-15（run 目录生命周期）：marker 状态标记、`报告\回测` 反向索引、
+    # 回收计划（缺省要证据 ⇒ **失败 run 的 inputs 永不进候选**）、`runs scan` / `runs prune`、
+    # `metrics/run.json` 的 `run_id`+`report_dir`（一步定位正式产物）。
+    # 判据全部带对照：`--no-evidence` 才放行的对照组、`auto_gc` plan vs apply 的目录数对比
+    # （N 从 20 → 30 目录数恒 = keep_last ⇒ **不随 N 线性增长**）、TOCTOU 复核。
+    ("runs_lifecycle", "test_runs_lifecycle.py",
+     "run 目录生命周期（DEF-20261026-15/-22-15：marker/反向索引/证据回收/auto_gc/报告字段）"),
+    # DEF-20261026-16（物化缓存）：`_cache/mat` 内容寻址 + run 目录只留 `*.ref.json` 指针。
+    # 判据 = 指纹 miss 的 12 条单项负例（池/区间/窗口/频率/universe_mode/预热/fin_sql/口径/水位/域/role）
+    # + 同参数 5 次只 1 份 + run 目录 ≤5MB + 撞 key 不同字节 ⇒ 不复用（sha_mismatch）
+    # + 水位 fail-closed + `ADATA_MAT_CACHE=0` 回落 + verify/restore 自愈 + LRU 淘汰
+    # + **边界等式**（缓存接管集合 == pruner 清理集合，funding 绝不被接管）。
+    ("matcache", "test_matcache.py",
+     "物化缓存（DEF-20261026-16：指纹 miss 12 项 / 5 次 1 份 / sha 兜底 / 水位 fail-closed / 回滚）"),
     # ================= 2026-10-25 缺陷单 DEF-20261025-02：bars 内存阀的覆盖口 ==============
     # 病灶：`input.rs` 的 `BAR_ROWS_LIMIT = 15_000_000` 是**写死常量**，`main.rs` 的 intraday
     # 又另写一份 ⇒ 加密 1m 全窗（40 只 × 990 天 = 57,024,000 行）只能 rejected。
@@ -290,6 +305,21 @@ SUITES = [
     # + 产物留痕（缺省不多键）+ **负对照**（缺省 vs 显式 0 的 decisions_final sha256 相同）。
     ("converge_tol", "test_converge_tol.py",
      "收敛容差 --converge-tol（DEF-20261022-19A：缺省 0 逐位不变 / 正负例 / 留痕）"),
+    # ================= 2026-10-27（strategy-py）两张单的钉子 ======================
+    # DEF-20261023-04 ②：单轮 manage 模式（`--manage-once` / `--params manage_once`）。
+    # 病灶：两遍管线在"纯减仓 manage（止损/止盈）"上照样跑满 converge（OOS 实测 4 轮），
+    # 而后面几轮买的是**对这类 manage 无意义**的收敛证据。判据 = 准入 fail-closed（状态反馈型
+    # 原语在单轮模式下拿不到收敛证据 ⇒ rc=2，比两遍版更严）+ 源码级钉子（先拒后花钱 / 单轮分支
+    # 里不许出现 1e9 幻想本金 / 终跑轮不带 --trial / 产物键只在启用时写）+ 端到端（真库、2 标的）
+    # 单轮 vs 两遍的产物差异（`manage.mode/anchor/converge_skipped` 只单轮有）。
+    ("manage_once", "test_manage_once.py",
+     "单轮 manage 模式（DEF-20261023-04②：准入 fail-closed / 真实本金锚点 / 产物留痕 / 端到端）"),
+    # DEF-20261025-06：判域探针**吞掉策略自身的 BadArgs** ⇒ 数据源退化成 lake（域=ashare）
+    # ⇒ 下游报「--taker-rate 只对加密域生效」把排查方向带偏（现场是 universe 里混了 `牛来USDT`）。
+    # 判据 = 负对照（旧写法必须吞成 'lake' 且文案确实说「域=ashare」）+ 探针上抛 + 旗标文案
+    # 按 `market` 分叉 + **真 CLI 端到端**（rc=2 点名非法标的、不出现「域=ashare」）+ 回退钉子。
+    ("domain_probe_gate", "test_domain_probe_gate.py",
+     "判域探针与加密旗标守卫（DEF-20261025-06：BadArgs 不许吞 / 文案指向真因 / 端到端点名）"),
 ]
 
 

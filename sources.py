@@ -2364,6 +2364,72 @@ def market_spec(market: Any) -> DomainSpec | None:
     return None
 
 
+def probe_bars_for_domain(bars_arg: str, config_getter) -> str:
+    r"""判域用的「生效数据源」（**唯一来源**：命令行 `--bars` > 策略 `CONFIG.bars` > `"lake"`）。
+
+    ## 为什么单独成函数（DEF-20261025-06 ①）
+
+    cli 在**判域之前**要定下"本轮生效数据源"，而策略的 CONFIG 是从策略文件里现读的 ——
+    读它就可能抛错。原实现是 `except Exception: _eff_bars_for_domain = "lake"`，
+    于是**策略自身的校验错被吞掉**：
+
+    ```
+    策略 CONFIG.universe = ["crypto:…,牛来USDT"]      # 库内现存的非 ASCII 合约
+      → loader 本会点名「非法符号 ['牛来USDT']」
+      → 但探针把它吞了，改判数据源 = "lake"（域=ashare）
+      → 下游的加密旗标守卫报
+        「['--taker-rate'] 只对加密域（--market crypto）生效；…（域=ashare）」
+      → 排查方向被带到 --market/--taker-rate，真实原因（universe 里的那个符号）一个字没提
+    ```
+
+    ⇒ 现口径：`BadArgs`（= 策略**自己**的输入错，rc=2 就是这个）**一律上抛**；
+    其余异常仍回落 `"lake"`（探测失败不该让整条命令换一种死法 —— 既有兜底不变）。
+
+    `config_getter`：**无参可调用**，返回策略 CONFIG 的 dict（由调用侧注入，避免 sources
+    反向依赖 loader；cli 传 `lambda: loader.load(strategy).config`）。策略文件里的
+    `CONFIG["bars"]` 缺失/空串 ⇒ `"lake"`（与缺省域声明同源，见 `DEFAULT_DOMAIN.spec_default`）。
+    """
+    b = (bars_arg or "").strip()
+    if b:
+        return b                       # 显式 --bars 优先，且**不读**策略文件（少一次 import 副作用）
+    try:
+        return str((config_getter() or {}).get("bars") or "lake")
+    except BadArgs:
+        # 🔴 DEF-20261025-06：策略自身的校验错（非法 universe 符号 / CONFIG 语法 …）不许吞。
+        raise
+    except Exception:                  # noqa: BLE001 —— 探测失败回落缺省源（既有行为）
+        return "lake"
+
+
+def crypto_flags_domain_error(bars_spec: str, market: str | None,
+                              flags: "list[str]") -> str | None:
+    r"""加密专属旗标 + 非加密域 ⇒ **指向真因**的错误文案（`None` = 没问题）。
+
+    修前（DEF-20261025-06 §2）只有一句话：「{flags} 只对加密域（--market crypto）生效；
+    本轮生效数据源是 'lake'（域=ashare）」。当策略 `CONFIG.market="crypto"` 而 `bars`
+    落到缺省 `lake` 时，这句话把用户推向 `--market`/`--taker-rate` —— **而真正要改的是
+    `--bars` / `CONFIG.bars`**（本次出单现场就为此多花两轮）。所以按 `market` 分叉：
+
+    - `market == "crypto"`（策略自认加密）⇒ 「**数据源配错**」+ 明确「与 universe 的标的无关」；
+    - 否则 ⇒ 原口径（确实不是加密策略，旗标用错地方）。
+
+    ⚠️ 判域仍用 `bars`（**单一来源** `resolve_domain`）；本函数只决定**文案**，不改判域结果，
+    也不做任何"标的合法性"校验 —— 中文命名在加密域是**正常现象**（老板 2026-10-25 口径），
+    按字符集判非法会把库内真实合约误杀（见 `tests\test_universe_crypto_symbols.py`）。
+    """
+    dom = resolve_domain(bars_spec)
+    if getattr(dom, "key", None) == "crypto":
+        return None
+    _k = str((dom.key if dom is not None else "") or "未注册")
+    if str(market or "").strip().lower() == "crypto":
+        return (f"{list(flags)} 只对**加密域**生效；策略 CONFIG.market='crypto'（它自认是加密策略），"
+                f"但本轮生效数据源 {bars_spec!r} 解析成 {_k!r} ⇒ **数据源配错**："
+                f"传 `--bars crypto:<周期>`（或让策略 CONFIG.bars 与之保持一致）后重跑。"
+                f"⚠️ 与 universe 里的标的名**无关**（不要从这里找原因）。")
+    return (f"{list(flags)} 只对加密域（--market crypto）生效；本轮生效数据源是 {bars_spec!r}"
+            f"（域={_k}） ⇒ 传了也不会被读（拒绝静默忽略）。")
+
+
 def domain_manage(dom: DomainSpec):
     """按 `manage_ref` 解析 manage 入口（**延迟 import**，见字段注释）。
 
