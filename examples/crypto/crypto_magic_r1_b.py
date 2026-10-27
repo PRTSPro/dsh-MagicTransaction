@@ -55,8 +55,11 @@ CONFIG = {
 
 REQUIRES = {"fields": [], "warmup_bars": 0}
 
+# 主栅格（分钟）—— 与 CONFIG["bars"]="crypto:5m" 一致，供「4h 桶末根」推断用（别写死 3h55m）
+BAR_MINUTES = 5
 
-def _layer_cte(name, syms, drop, bbw, bbk, hold, sl, arm, trail, start, bar_minutes=5):
+
+def _layer_cte(name, syms, drop, bbw, bbk, hold, sl, arm, trail, start, bar_minutes=BAR_MINUTES):
     """原版 crypto_panic_rev_5m_2layer::_layer_cte —— 逐字复制，不改口径"""
     W = "OVER (PARTITION BY ts_code ORDER BY time)"
     WR = "OVER (PARTITION BY ts_code ORDER BY time ROWS BETWEEN {bw} PRECEDING AND CURRENT ROW)".format(bw=bbw - 1)
@@ -176,6 +179,9 @@ def signals(ctx):
     volx = float(p["volx"]); brthr = float(p["br_thr"])
     en_p = int(p["panic_en"]); en_ub = int(p["ub_en"]); en_lb = int(p["lb_en"])
     start = str(p["trade_start"]); lev = float(p["leverage"])
+    # 4h 桶的「末根」偏移：4h − 一根 bar（5m ⇒ "235 minutes"）。栅格变了要跟着变，
+    # 否则桶尾判定永不成立 ⇒ 该腿永远用上一桶（= 系统性迟一个桶）。
+    bend = "%d minutes" % (4 * 60 - int(p.get("bar_minutes", BAR_MINUTES)))
 
     sql = "WITH RECURSIVE" + _panic_sql(p) + """
     , b5 AS (
@@ -247,10 +253,19 @@ def signals(ctx):
              coalesce(pb.w_p, 0) AS w_p,
              coalesce(pb.lev_p, {lev}) AS lev_p,
              coalesce(pb.drop_x, 0) AS drop_x,
-             CASE WHEN s.time = g.t4_end THEN g.held_up ELSE gp.held_up END AS held_up,
-             CASE WHEN s.time = g.t4_end THEN g.held_dn ELSE gp.held_dn END AS held_dn,
-             CASE WHEN s.time = g.t4_end THEN g.prio_up ELSE gp.prio_up END AS prio_up,
-             CASE WHEN s.time = g.t4_end THEN g.prio_dn ELSE gp.prio_dn END AS prio_dn
+             -- 🔴 DEF-20261027-11：桶必须**完整**才可用本桶信号。数据截断在桶中间时
+             -- t4_end 只是"当前最后一根"，用它算信号 = 前视（实盘每轮只看到截至现在）。
+             -- 完整桶末根 = t4 + (4h − 一根 bar)；`{bend}` 由栅格 BAR_MINUTES 算出（5m ⇒ 235 分钟
+             -- = 3h55m；1m ⇒ 239 分钟），**不写死 3h55m**（否则换栅格会永远用上一桶）。
+             -- 判据：`工作区/缺陷清零_20261027/parity/parity_boll_trunc.py`（截断测试布林腿不一致 = 0）。
+             CASE WHEN s.time = g.t4_end AND g.t4_end >= g.t4 + INTERVAL '{bend}'
+                  THEN g.held_up ELSE gp.held_up END AS held_up,
+             CASE WHEN s.time = g.t4_end AND g.t4_end >= g.t4 + INTERVAL '{bend}'
+                  THEN g.held_dn ELSE gp.held_dn END AS held_dn,
+             CASE WHEN s.time = g.t4_end AND g.t4_end >= g.t4 + INTERVAL '{bend}'
+                  THEN g.prio_up ELSE gp.prio_up END AS prio_up,
+             CASE WHEN s.time = g.t4_end AND g.t4_end >= g.t4 + INTERVAL '{bend}'
+                  THEN g.prio_dn ELSE gp.prio_dn END AS prio_dn
       FROM b5 s
       LEFT JOIN p_bar pb ON pb.ts_code = s.ts_code AND pb.time = s.time
       LEFT JOIN leg4 g  ON g.ts_code  = s.ts_code AND g.t4  = s.t4
@@ -282,5 +297,5 @@ def signals(ctx):
     ORDER BY time, ts_code
     """.format(bwm1=bw-1, bk=bk, ub_thr=ub_thr, lb_thr=lb_thr, ubma=ub_ma, ubhold=ub_hold,
                ub_w=ub_w, lb_w=lb_w, volx=volx, brthr=brthr,
-               enub=en_ub, enlb=en_lb, start=start, lev=lev)
+               enub=en_ub, enlb=en_lb, start=start, lev=lev, bend=bend)
     return ctx.sql_signal(sql)
