@@ -149,15 +149,20 @@ def check_image(tag: str, *, timeout_s: float = 1800.0) -> dict:
         tail = [ln for ln in out.strip().splitlines() if ln.strip()][-2:]
         return {"id": "R6 镜像可构建", "state": "blocked",
                 "detail": f"docker build rc={rc}｜{' / '.join(tail)[:200]}"}
-    run = ["docker", "run", "--rm", "--entrypoint", "python",
-           f"adata-live-crypto:{tag}", "apps/live_crypto/tests/run_all.py"]
-    rc2, out2 = _run(run, timeout=timeout_s)
-    tail2 = [ln for ln in out2.strip().splitlines() if ln.strip()][-1:] or [""]
-    if rc2 != 0:
-        bad = [ln.strip() for ln in out2.splitlines() if ln.strip().startswith("·")]
-        return {"id": "R6 镜像内跑用例", "state": "blocked",
-                "detail": f"rc={rc2}｜{(bad[0] if bad else tail2[0])[:200]}"}
-    return {"id": "R6 镜像内跑用例", "state": "ok", "detail": tail2[0][:200]}
+    # 两个入口都要跑：交易面（live_crypto）+ 容器健康面（live_core，2026-10-28 起也是门禁域）
+    details, bads = [], []
+    for runner in ("apps/live_crypto/tests/run_all.py", "apps/live_core/tests/run_all.py"):
+        run = ["docker", "run", "--rm", "--entrypoint", "python",
+               f"adata-live-crypto:{tag}", runner]
+        rc2, out2 = _run(run, timeout=timeout_s)
+        tail2 = [ln for ln in out2.strip().splitlines() if ln.strip()][-1:] or [""]
+        if rc2 != 0:
+            bad = [ln.strip() for ln in out2.splitlines() if ln.strip().startswith("·")]
+            bads.append(f"{runner}: rc={rc2}｜{(bad[0] if bad else tail2[0])[:160]}")
+        details.append(f"{runner.split('/')[1]}: {tail2[0][:60]}")
+    if bads:
+        return {"id": "R6 镜像内跑用例", "state": "blocked", "detail": "；".join(bads)[:400]}
+    return {"id": "R6 镜像内跑用例", "state": "ok", "detail": "；".join(details)[:400]}
 
 
 BLOCKING = ("R1", "R2", "R3", "R5", "R6")
