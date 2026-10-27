@@ -1230,6 +1230,72 @@ def classify_red(name: str, rc, text: str) -> dict:
     return {"kind": "未知", "evidence": "无归因登记（先复跑该域看 errors 全文）", "next": ""}
 
 
+def exit_code_of(failed, partial, warned, fail_on_warn: bool = False) -> int:
+    """门禁**整体退出码**（纯函数；`--self-test` ⑬ 钉死 —— DEF-20261026-23 ②）。
+
+    | 情形 | rc | 为什么 |
+    |:--|:--|:--|
+    | 有域失败（或 `--fail-on-warn` 且有 WARN） | **1** | 真失败一律不降级 |
+    | 只有「未跑完」(rc=4) | **4** | 不是失败、**也不是成功**（不返回 0） |
+    | 全绿 | 0 | — |
+
+    🔴 写死成纯函数的原因：这三个分支以前散在两处（JSON 出口 / 人读出口），
+    改一处漏一处就变成"人读说 4、机器读 0"。自检直接断言四个组合。
+    """
+    if failed or (fail_on_warn and warned):
+        return 1
+    if partial:
+        return RC_PARTIAL
+    return 0
+
+
+def _self_test(verbose: bool = False) -> list:
+    """门禁侧判据自证（DEF-20261026-23 ②/①）：rc 四态映射、PARTIAL 不冒充失败、红归因。
+
+    为什么门禁也要自检：这一轮改的是**判据的判据**（"什么算失败""这条红是谁造成的"），
+    改错会让**所有域**的结论一起错，而且错法很隐蔽（`0 次全绿`照样打得出来）。
+    """
+    fails, total = [], [0]
+
+    def chk(name, ok, detail=""):
+        total[0] += 1
+        if verbose:
+            print(("  ✓ " if ok else "  ✗ ") + name + (f"   [实际] {detail}" if detail else ""))
+        if not ok:
+            fails.append(f"{name}   [实际] {detail}")
+
+    # ① 退出码映射（5 例）
+    for rc, want in ((0, "PASS"), (RC_PARTIAL, "PARTIAL"), (1, "FAIL"), (2, "bad_args"),
+                     (124, "TIMEOUT")):
+        chk(f"① verdict_of_rc({rc}) == {want}", verdict_of_rc(rc) == want, verdict_of_rc(rc))
+
+    # ② 整体退出码（4 例；核心：**只有 PARTIAL ⇒ 4，绝不能 0**，失败优先于 PARTIAL）
+    cases = [
+        ("全绿 ⇒ 0", exit_code_of([], [], []), 0),
+        ("只有未跑完 ⇒ 4（不是 0、不是 1）", exit_code_of([], ["x"], []), RC_PARTIAL),
+        ("有真失败 ⇒ 1（不许被 4 盖掉）", exit_code_of(["x"], ["y"], []), 1),
+        ("--fail-on-warn + WARN ⇒ 1", exit_code_of([], [], ["w"], True), 1),
+    ]
+    for name, got, want in cases:
+        chk("② " + name, got == want, got)
+
+    # ③ 红归因（4 例）：指纹命中才算；命中不了必须落「未知」而不是猜成数据缺口
+    _r = classify_red("池库体检", 1, "中证调样公告·详情：本地 389 份，**原始层只有 372 份**")
+    chk("③ 池库体检 + 原始层缺口文本 ⇒ 数据未补（并给下一步命令）",
+        _r["kind"] == _KIND_DATA_GAP and "补落调样公告" in _r["next"], (_r["kind"], _r["next"]))
+    _r = classify_red("池库体检", 1, "Traceback ... KeyError: 'weight'")
+    chk("③b 池库体检 + **不是**数据缺口的文本 ⇒ 未知（判据可能失效）",
+        _r["kind"] == "未知", _r["kind"])
+    _r = classify_red("策略层测试", 1, "FAIL test_x")
+    chk("③c 未登记的域 ⇒ 未知（不猜）", _r["kind"] == "未知", _r["kind"])
+    _r = classify_red("某域", RC_PARTIAL, "")
+    chk("③d rc=4 ⇒ 未跑完（不论文本）", _r["kind"] == _KIND_PARTIAL, _r["kind"])
+
+    if verbose:
+        print(f"【门禁 判据自证】{total[0]} 例，失败 {len(fails)} 例")
+    return fails
+
+
 def _dw(s: str) -> int:
     """显示宽度（中文/全角算 2）。"""
     import unicodedata as _u
@@ -1502,6 +1568,8 @@ def main() -> int:
     ap.add_argument("--only", help="只跑名字含该子串的域（如 --only 策略）")
     ap.add_argument("--status", action="store_true",
                     help="只看「各域上次真跑」台账（读 logs，秒级，不跑任何域；rc 恒 0）")
+    ap.add_argument("--self-test", action="store_true",
+                    help="判据自证（rc 四态映射 / PARTIAL 不冒充失败 / 红归因，秒级；不跑任何域）")
     ap.add_argument("--status-days", type=int, default=7, metavar="N",
                     help="--status 的回看窗口天数（缺省 7）")
     ap.add_argument("--timeout", type=int, default=1800, metavar="SEC",
@@ -1513,6 +1581,13 @@ def main() -> int:
 
     if a.status:                       # 2026-10-20：交付前"看台账"而不是"重跑一遍"
         return _print_status(a.status_days, a.json)
+
+    if a.self_test:                    # 2026-10-27（DEF-20261026-23 ②）：判据的判据也要能自证
+        _st = _self_test(verbose=not a.json)
+        if a.json:
+            print(json.dumps({"schema": 1, "ok": not _st, "command": "门禁 --self-test",
+                              "data": {"fails": _st}}, ensure_ascii=False))
+        return 0 if not _st else 1
 
     picked = []
     for name, argv, cwd, why, fast in GATES:
@@ -1658,9 +1733,7 @@ def main() -> int:
                                    "skipped_marked": [n for n, _, _, _, _, _, hs, _ in rows if hs]}},
                          ensure_ascii=False))
         # 退出码：有域失败 ⇒ 1；**只有"未跑完" ⇒ 4**（不是 0，也不是 1：语义单列）；否则 0
-        if failed or (a.fail_on_warn and warned):
-            return 1
-        return RC_PARTIAL if partial else 0
+        return exit_code_of(failed, partial, warned, a.fail_on_warn)
 
     print("=" * 96)
     print(f"{'域':<24} {'退出码':<7} {'判读':<9} {'耗时':<8} 结论")
@@ -1687,9 +1760,9 @@ def main() -> int:
         return 1
     if a.fail_on_warn and warned:
         print(f"\n--fail-on-warn：{len(warned)} 个域报 WARN ⇒ 判失败")
-        return 1
-    if partial:
-        return RC_PARTIAL
+    _rc = exit_code_of(failed, partial, warned, a.fail_on_warn)
+    if _rc != 0:
+        return _rc
     print("全部门禁通过 ✓" + (f"（其中 {len(warned)} 个域 WARN，见上）" if warned else ""))
     return 0
 
