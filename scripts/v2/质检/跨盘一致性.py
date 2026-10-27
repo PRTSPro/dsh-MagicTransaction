@@ -680,9 +680,12 @@ def _self_test(verbose=False):
         chk("⑤b 命中的行号 = 3/4/5/6（注释与 docstring 已剔除）", got == [3, 4, 5, 6], got)
         # ⑤c：**Rust 注释里的字面量不许算**（否则 // 后面写个例子就判红 = 误报）
         NL, Q = chr(10), chr(34)   # 避免嵌套引号/换行转义
-        rs = ("// 例子：E:/A-data/ducklake 只是注释" + NL
-              + "fn f() { let p = " + Q + "E:/A-data/ducklake" + Q + "; }" + NL
-              + "/* 块注释 D:/A-data/raw */" + NL)
+        # ⚠️ 夹具里的路径用**拼接**造（不写字面量）—— 否则门禁「注册表同构」会把本文件
+        # 当成"未登记的 lake 注册副本"（实测踩过一次：FAIL DISC.UNREGISTERED）
+        _R, _D = "E:" + "/A-data", "D:" + "/A-data"
+        rs = ("// 例子：" + _R + "/ducklake 只是注释" + NL
+              + "fn f() { let p = " + Q + _R + "/ducklake" + Q + "; }" + NL
+              + "/* 块注释 " + _D + "/raw */" + NL)
         rlines = _strip_rust_comments(rs)
         rhits = [i for i, ln in enumerate(rlines, 1)
                  if any(rx.search(ln) for _k, rx in LITERAL_RULES)]
