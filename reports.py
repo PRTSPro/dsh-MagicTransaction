@@ -1030,6 +1030,17 @@ def write_run_artifacts(
         # ⇒ 复现凭据静默缺失，且真正的 resolve 缺陷被掩盖。
         "pool_error": pool_error,
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        # 🔴 DEF-20261022-15 判据②（2026-10-27 补齐字面字段）：**一步反查正式产物**。
+        # 修复前 metrics.json 只有 `out_dir`（指向 `工作区\回测\runs\<策略>_<时刻>\` 这个**临时**
+        # 中间目录），要拿到 `benchmark_curve.csv` 得按 `created_at` 反推目录；`artifact_dir`
+        # 是 10-23 的回填补丁，而缺陷单字面要的是 `report_dir` + `run_id` —— 这里在**写盘时**
+        # 就给全（不依赖事后回填），三者**同值同源**：
+        #   `run_id`     = 产物目录名（`<YYYYMMDD>_<HHMMSS>_<起>-<止>_<mode>`，可被
+        #                  `parse_run_dir_name` 解析，同秒重跑会带 `_r2` 后缀）；
+        #   `report_dir` = 正式产物目录绝对路径（= pipeline 回填的 `artifact_dir`）；
+        # `run_id` 进 `metrics.json`/`run.json` 后，"这条 run 叫什么"不再需要人从路径里猜。
+        "run_id": run_dir.name,
+        "report_dir": str(run_dir),
     }
     if _is_crypto:
         # 🔴 `crypto.bankrupt`（权益**曾穿零**）**写进 run.json**（2026-10-03 review

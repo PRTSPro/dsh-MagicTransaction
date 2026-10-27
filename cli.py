@@ -116,6 +116,34 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
                                 列出运行记录（名称/模式/区间/收益/回撤/夏普/成交）
                                 `--file` = 按**源策略文件**筛（文件名或路径子串）：
                                 变体沿用 CONFIG.name 时会与基线共用产物目录，靠它分辨
+  python -m strategy runs scan [--root DIR] [--report-root DIR] [--json]
+                                盘点**临时** run 目录（`工作区\回测\runs\`）：目录数 / 实占 /
+                                每个目录的状态（success / success-no-report / unknown）、
+                                正式产物证据（marker 的 artifact_dir 或 `run.json.out_dir`
+                                反向索引）、`inputs\` 残留。**只读**。
+  python -m strategy runs prune [--root DIR] [--report-root DIR] [--keep-last N]
+                                [--older-than 天] [--per-strategy] [--protect-hours H]
+                                [--evidence|--no-evidence] [--plan|--apply] [--json]
+                                **缺省 --plan**（一个字节都不动）；`--apply` 是**先移到归档区
+                                再删源**（`G:\A-data_archive\回测runs_gc_<日期>\` + `_台账.jsonl`，
+                                可回滚）。🔴 缺省**要证据**（`--evidence`）：正式产物
+                                `报告\回测\<策略>\<run>\` 不存在 ⇒ 不是候选 ⇒
+                                **失败/跑崩 run 的 `inputs\` 永远保留**（DEF-20261026-15）。
+
+  物化缓存（DEF-20261026-16；口径正本 apps/strategy/matcache.py）：
+  python -m strategy mat list [--json]
+  python -m strategy mat prune [--max-gb N] [--min-age-days D] [--plan|--apply] [--json]
+  python -m strategy mat verify --run <run目录> [--json]
+  python -m strategy mat restore --run <run目录> [--json]
+      bars/ind/entries 按**内容寻址**只存一份（`_cache/mat/<域>/<key[:2]>/<key>.<role>.parquet`），
+      run 目录留 `inputs\<原名>.ref.json` 指针（`spec` **整份存** ⇒ 缓存淘汰后仍可重建）。
+      🔴 **缺省 `off`**（不设 `ADATA_MAT_CACHE` ⇒ 旧行为，一个字节都不碰）；启用要显式选档：
+      `ADATA_MAT_CACHE=pointer`（实体搬进缓存 + 留指针，省盘最多，用前 `mat restore`）或
+      `ADATA_MAT_CACHE=link`（与 run 目录**硬链接同一 inode**：物理 1 份、文件照常可读）。
+      为什么缺省关：`pointer` 会把 `inputs/` 从实体变指针，而"拿上一次 run 的 bars 当本轮
+      `--bars`/`--ind`"是既有用法 ⇒ 全消费方清单/判据没补齐前，缺省开就是开洞（见 matcache.py）。
+      `ADATA_MAT_CACHE_ROOT` 可换缓存根（测试夹具）。`mat verify` 三态：entity / cached /
+      broken（**不可复现**，rc=1）。
 
 快照导出（2026-09-25 固化；基础层=行情定格 / 衍生层=fin-sql 插件，两件套成对）：
   python -m strategy snapshot --pool pool:csi800_mainboard
@@ -203,6 +231,10 @@ def _err(cmd: str, code: str, msg: str, as_json: bool, exit_code: int) -> int:
 
 
 def _print_human(cmd: str, data: dict[str, Any]) -> None:
+    # 这三组的「人读视图」由命令自己打（`_runs_scan` / `_runs_prune` / `_mat` 是表格 + 说明），
+    # 别在这里再 dump 一遍原始 JSON（2026-10-27：DEF-15/16 新增命令时踩到，输出双份）。
+    if cmd.startswith(("runs scan", "runs prune", "mat ")):
+        return
     if cmd == "loop status" or cmd == "loop resume":
         print(f"循环 {data.get('name')}  第 {data.get('round')} 轮  "
               f"最后步={data.get('last_step') or '—'}  下一步={data.get('next_step') or '—'}  "
@@ -740,8 +772,8 @@ def _resolve_strategy_path(raw: str) -> str:
 #   这里从 `USAGE` **机械抽取**该子命令的用法块（含紧随的缩进说明行）+
 #   该块上方的中文标签行 ⇒ 改 USAGE 即改子命令帮助，**物理上不可能漂移**。
 KNOWN_SUBCOMMANDS = ("paper", "backtest", "diagnose", "gates", "sweep", "stress",
-                     "snapshot", "returns", "runs", "study", "verify", "loop")
-_TWO_WORD = ("loop", "runs", "study", "verify")
+                     "snapshot", "returns", "runs", "study", "verify", "loop", "mat")
+_TWO_WORD = ("loop", "runs", "study", "verify", "mat")
 
 
 def _resolve_sub(argv: list[str]) -> str:
@@ -837,13 +869,15 @@ def main(argv: list[str] | None = None) -> int:
     if "--help" in argv or "-h" in argv:
         return _print_sub_help(argv)
 
-    cmd = (" ".join(argv[:2]) if len(argv) >= 2 and argv[0] in ("loop", "runs", "study", "verify")
+    cmd = (" ".join(argv[:2]) if len(argv) >= 2 and argv[0] in ("loop", "runs", "study", "verify", "mat")
            else (argv[0] if argv else ""))
     try:
         if len(argv) >= 2 and argv[0] == "loop":
             return _loop(argv[1:], cmd, as_json)
         if len(argv) >= 2 and argv[0] == "runs":
             return _runs(argv[1:], cmd, as_json)
+        if len(argv) >= 2 and argv[0] == "mat":
+            return _mat(argv[1:], cmd, as_json)
         if len(argv) >= 2 and argv[0] == "study":
             return _study(argv[1:], cmd, as_json)
         if len(argv) >= 2 and argv[0] == "verify":
@@ -1010,6 +1044,91 @@ def _paper(args: list[str], cmd: str, as_json: bool) -> int:
           f"期末现金 {data['baseline']['cash_final']}（对比不作判据，理由见 --help）")
     print(f"  账户目录：{adir_p}（cursor.json / account.json / pending.json / days/）")
     return 0
+
+
+def _run_meta_for_governance(artifact_dir: str | None, res: dict, pl: dict) -> dict:
+    """取本 run 的元数据（物化缓存 spec 与 marker 的证据源）。
+
+    **优先读产物区那份 `run.json`** —— 它是产物层写的权威记录（含 `pool` 的成员指纹、
+    `start`/`end`、`bars` 基名），比在 CLI 侧重新拼一遍可靠。`--no-report` 时退回最小集
+    （只剩 start/end/bars：spec 会弱一些，但 `sha256` 内容比对仍然拦得住误复用）。
+    """
+    if artifact_dir:
+        p = os.path.join(str(artifact_dir), "run.json")
+        if os.path.isfile(p):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict) and d:
+                    return d
+            except Exception:                        # noqa: BLE001 —— 读不到就退回最小集
+                pass
+    bars = res.get("bars_source") or {}
+    return {"start": res.get("start"), "end": res.get("end"),
+            "bars": f"bars.{bars.get('freq') or 'day'}.parquet",
+            "pool": res.get("pool") or {}}
+
+
+def _post_run_governance(*, res: dict, pl: dict, out_dir: str, strategy: str,
+                         mode: str) -> dict:
+    r"""回测**成功**之后的三件治理活：物化缓存 → run 标记 → run 目录回收计划。
+
+    | 步骤 | 缺陷单 | 干了什么 | 失败时 |
+    |:--|:--|:--|:--|
+    | ① 物化缓存 | DEF-20261026-16 | `inputs/` 里的 bars/ind/funding 收进 `_cache/mat`，原地留指针 | 告警（原地保留实体） |
+    | ② run 标记 | DEF-20261026-15 / -22-15 | `run.marker.json`：status + `run_id` + `artifact_dir` | 告警 |
+    | ③ 回收计划 | DEF-20261026-15 / -22-15 | `auto_gc()`：**缺省只出计划**（`ADATA_RUNS_GC=plan`） | 告警 |
+
+    三条纪律：
+    1. **绝不阻断回测**：每步独立 `try/except`，异常只进 stderr + 返回值（产物已经落盘了）；
+    2. **只碰中间件**：`inputs/` 下可缓存前缀的 parquet + run 目录的 marker；
+       `decisions*` / `manage_state*` / `metrics.json` / `run.json` 一件不动；
+    3. **缺省不删任何东西**：③ 的 `apply` 要显式 `ADATA_RUNS_GC=apply`（删数据 = 老板拍板项）。
+    """
+    gov: dict[str, Any] = {}
+    artifact = res.get("artifact_dir") or res.get("run_dir")
+    artifact = os.path.abspath(str(artifact)) if artifact else None
+    run_id = os.path.basename(artifact) if artifact else None
+    stem = res.get("strategy_stem") or os.path.splitext(os.path.basename(strategy))[0]
+    # ① 物化缓存
+    try:
+        from . import matcache as _mc
+
+        gov["mat_cache"] = _mc.pack_run(
+            out_dir, run_meta=_run_meta_for_governance(artifact, res, pl),
+            bars_source=res.get("bars_source"), inputs_block=res.get("inputs"),
+            strategy_path=strategy)
+    except Exception as e:                           # noqa: BLE001 —— 治理失败不阻断回测
+        gov["mat_cache"] = {"mode": "error", "reason": f"{type(e).__name__}: {e}"}
+        print(f"[warn] 物化缓存入账失败（不阻断回测）：{type(e).__name__}: {e}", file=sys.stderr)
+    # ② run 标记（成功才有；失败的 run 由调用方在异常路径处理 —— 缺 marker = 不是回收候选）
+    try:
+        from . import runs_lifecycle as _rl
+
+        status = "success" if (artifact and os.path.isdir(artifact)) else "success-no-report"
+        gov["marker"] = _rl.write_marker(
+            out_dir, status=status, artifact_dir=artifact, run_id=run_id,
+            strategy_stem=stem,
+            extra={"mode": mode, "inputs_pruned": res.get("inputs_pruned"),
+                   "mat_cache": {k: gov["mat_cache"].get(k)
+                                 for k in ("mode", "stored", "reused", "freed_mb", "reason")
+                                 if k in gov["mat_cache"]}})
+    except Exception as e:                           # noqa: BLE001
+        gov["marker"] = {"error": f"{type(e).__name__}: {e}"}
+        print(f"[warn] run.marker.json 写入失败（不阻断回测）：{type(e).__name__}: {e}",
+              file=sys.stderr)
+    # ③ 回收计划（缺省 plan：只出数字不删）
+    try:
+        from . import runs_lifecycle as _rl
+
+        g = _rl.auto_gc()
+        gov["runs_gc"] = g
+        if g.get("candidates_n"):
+            print(f"[gc] 临时 run 目录：{g['candidates_n']} 个候选 / {g['reclaim_mb']} MB"
+                  f"（模式 {g['mode']}；真回收 `strategy runs prune --apply`）", file=sys.stderr)
+    except Exception as e:                           # noqa: BLE001
+        gov["runs_gc"] = {"mode": "error", "reason": f"{type(e).__name__}: {e}"}
+    return gov
 
 
 def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
@@ -1375,6 +1494,10 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         except Exception:                    # noqa: BLE001 —— 读回失败不阻断回测结果
             pass
 
+    # ---- 产物治理后置钩子（DEF-20261026-16 / DEF-20261026-15 / DEF-20261022-15）----
+    # 顺序固定：先缓存（要读 `inputs/` 实体）→ 再写 marker（要把缓存结果记进去）→ 最后出回收计划。
+    gov = _post_run_governance(res=res, pl=pl, out_dir=out_dir, strategy=strategy, mode=mode)
+
     data = {
         "strategy": strategy,
         # 🔴 DEF-20261023-01（2026-10-23）：`strategy_name` **统一为 `CONFIG.name`**（= 产物目录名）。
@@ -1406,6 +1529,8 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "effective_params": res.get("effective_params"),
         "cli_defaulted": cli_defaulted,
         "report_error": res.get("report_error"),
+        # 产物治理（三件，纯新增键；`--json` 里可直接判读，人读在 `runs scan` 里看全量）
+        "governance": gov,
     }
     _ok(cmd, data, as_json)
     return 0
@@ -1870,34 +1995,100 @@ def _run_trace(root_abs: str, rec: dict) -> dict:
     return out
 
 
+def _runs_scan(args: list[str], cmd: str, as_json: bool) -> int:
+    r"""DEF-20261026-15 / DEF-20261022-15：盘点**临时** run 目录（`工作区\回测\runs\`）—— **只读**。
+
+    为什么要它：这些目录是过程中间件（正式产物在 `报告\回测\<策略>\<run>\`），但"哪个能回收"
+    过去只能靠人逐个 `ls`：成功与跑崩在目录里长得一样，正式产物在哪要扫 4000+ 个 `run.json`
+    才能反推。本命令把三件事一次说清：**状态**（marker / 反向索引）、**体积**、**`inputs\` 残留**。
+
+    证据链（**不猜命名**）：`run.marker.json` 的 `artifact_dir` > `报告\回测\*\*\run.json` 的
+    `out_dir` 反向索引 > 无证据（`unknown`，绝不自动回收）。人机双接口：`--json` 出 envelope。
+    """
+    from . import runs_lifecycle as _rl
+
+    root = _rl.runs_root()
+    report_root = None
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k == "--root":
+            root = _get(args, "--root", i); i += 2
+        elif k == "--report-root":
+            report_root = _get(args, "--report-root", i); i += 2
+        elif k.startswith("-"):
+            raise BadArgs(f"未知参数 {k}")
+        else:
+            raise BadArgs(f"多余的位置参数 {k!r}")
+    if not os.path.isdir(root):
+        raise BadArgs(f"runs 目录不存在：{root}")
+    sc = _rl.scan(root, report_root=report_root)
+    rows = sc.pop("rows")
+    sc["top_big"] = [{"name": r["name"], "mb": round(r["bytes"] / 1024 ** 2, 1),
+                      "status": r["status"], "artifact": bool(r["artifact_exists"])}
+                     for r in sorted(rows, key=lambda r: r["bytes"], reverse=True)[:10]]
+    sc["failed_with_inputs"] = [
+        {"name": r["name"], "inputs_mb": round(r["inputs_bytes"] / 1024 ** 2, 2),
+         "status": r["status"]}
+        for r in rows if r["inputs_files"] and r["status"] != "success"][:20]
+    _ok(cmd, sc, as_json)
+    if not as_json:
+        print(f"  runs 根 {sc['root']}（{sc['dirs']} 个目录 / {sc['bytes_mb']} MB）")
+        print(f"  状态：success {sc['n_success']} / success-no-report {sc['n_success_no_report']}"
+              f" / unknown {sc['n_unknown']}　marker {sc['n_marker']}"
+              f"　正式产物存在 {sc['n_artifact_exists']}")
+        print(f"  inputs 残留：{sc['n_inputs_retained']} 个目录 / {sc['inputs_bytes_mb']} MB"
+              f"（其中非 success {len(sc['failed_with_inputs'])} 个 —— **回收默认不碰**）")
+        print(f"  缓存实体（指针指向）：{sc['cached_bytes_mb']} MB"
+              f"　反向索引 {'命中缓存' if sc['index_cached'] else '本次重建'}")
+    return 0
+
+
 def _runs_prune(args: list[str], cmd: str, as_json: bool) -> int:
-    r"""DEF-20261026-17（P1）：`工作区\回测\runs` 里旧 run 的**回收入口**。
+    r"""DEF-20261026-17（P1）+ DEF-20261026-15：`工作区\回测\runs` 里旧 run 的**回收入口**。
 
     为什么需要：普通回测路径原先从不清理（`sweep`/`stress` 才有 `_clean_inputs`），
     而归档规则又把整个 `回测` 当"在役落点"保护 ⇒ 临时中间件区事实上变成永久区
     （2026-10-26 实测 731 个目录 / 157 GB）。
 
-    三条纪律：
+    四条纪律：
     - **`--plan` 是缺省行为**（不删任何东西，只列候选 + 可回收量）；
-    - `--apply` **先移到归档区再删源**（`G:\A-data_archive\回测runs_pruned\<日期>\`），可回滚；
-    - 排序键优先 `metrics.json` 的 `created_at`，没有就退回目录 mtime（不猜内容）。
+    - `--apply` **先移到归档区再删源**（`G:\A-data_archive\回测runs_gc\<日期>\` + `_台账.jsonl`），
+      可回滚；
+    - 排序键优先 marker 的 `finished_at` → `metrics.json.created_at` → 目录 mtime（不猜内容）；
+    - 🔴 **缺省要证据**（`--evidence`，2026-10-27 加）：正式产物目录不存在 ⇒ **不是候选**。
+      这一条是 DEF-20261026-15 的验收判据 —— **失败/跑崩 run 仍保留 `inputs\`**（它们是唯一证据）。
+      老 run 的"正式产物在哪"由 `报告\回测\*\*\run.json` 的 `out_dir` 反向索引提供（`runs scan` 同源）。
     """
-    root = os.path.join(_REPO_ROOT, "工作区", "回测", "runs")
-    older_than = 14.0
-    keep_last = 20
+    from . import runs_lifecycle as _rl
+
+    root = _rl.runs_root()
+    report_root = None
+    older_than = _rl.DEFAULT_OLDER_THAN_DAYS
+    keep_last = _rl.DEFAULT_KEEP_LAST
     per_strategy = False
+    protect_hours = _rl.DEFAULT_PROTECT_HOURS
+    require_artifact = True
     apply_ = False
     i = 0
     while i < len(args):
         k = args[i]
         if k == "--root":
             root = _get(args, "--root", i); i += 2
+        elif k == "--report-root":
+            report_root = _get(args, "--report-root", i); i += 2
         elif k == "--older-than":
             older_than = float(_get(args, "--older-than", i)); i += 2
         elif k == "--keep-last":
             keep_last = int(_get(args, "--keep-last", i)); i += 2
+        elif k == "--protect-hours":
+            protect_hours = float(_get(args, "--protect-hours", i)); i += 2
         elif k == "--per-strategy":
             per_strategy = True; i += 1
+        elif k == "--evidence":
+            require_artifact = True; i += 1
+        elif k == "--no-evidence":
+            require_artifact = False; i += 1
         elif k == "--apply":
             apply_ = True; i += 1
         elif k == "--plan":
@@ -1909,81 +2100,152 @@ def _runs_prune(args: list[str], cmd: str, as_json: bool) -> int:
     if not os.path.isdir(root):
         raise BadArgs(f"runs 目录不存在：{root}")
 
-    def _created(p: str) -> float:
-        mp = os.path.join(p, "metrics.json")
-        if os.path.exists(mp):
-            try:
-                with open(mp, encoding="utf-8") as f:
-                    c = json.load(f).get("created_at")
-                if c:
-                    return datetime.fromisoformat(str(c).replace("Z", "+00:00")).timestamp()
-            except Exception:                                   # noqa: BLE001
-                pass
-        return os.path.getmtime(p)
-
-    def _stem(name: str) -> str:
-        """`<策略>_<YYYYMMDD>_<HHMMSS>` → `<策略>`（per-strategy 分组用）。"""
-        parts = name.rsplit("_", 2)
-        return parts[0] if len(parts) == 3 and parts[1].isdigit() else name
-
-    rows = []
-    with os.scandir(root) as it:
-        for e in it:
-            if e.is_dir(follow_symlinks=False):
-                rows.append({"name": e.name, "path": e.path, "ts": _created(e.path)})
-    rows.sort(key=lambda r: r["ts"], reverse=True)
-
-    keep: set[str] = set()
-    if per_strategy:
-        seen: dict[str, int] = {}
-        for r in rows:
-            s = _stem(r["name"])
-            if seen.get(s, 0) < keep_last:
-                keep.add(r["name"]); seen[s] = seen.get(s, 0) + 1
-    else:
-        keep = {r["name"] for r in rows[:keep_last]}
-    cutoff = datetime.now().timestamp() - older_than * 86400
-    cand = [r for r in rows if r["name"] not in keep and r["ts"] < cutoff]
-
-    total_mb = 0.0
-    for r in cand:
-        try:
-            for dp, _dn, fs in os.walk(r["path"]):
-                for f in fs:
-                    try:
-                        total_mb += os.path.getsize(os.path.join(dp, f)) / 1024 / 1024
-                    except OSError:
-                        pass
-        except OSError:
-            pass
-
+    idx = _rl.artifact_index(report_root)
+    sc = _rl.scan(root, report_root=report_root, index=idx)
+    pl_ = _rl.plan(sc["rows"], keep_last=keep_last, older_than_days=older_than,
+                   per_strategy=per_strategy, protect_hours=protect_hours,
+                   require_artifact=require_artifact)
+    reasons: dict[str, int] = {}
+    for s in pl_["skipped"]:
+        reasons[s["why"]] = reasons.get(s["why"], 0) + 1
     payload = {"root": root, "apply": apply_, "older_than_days": older_than,
                "keep_last": keep_last, "per_strategy": per_strategy,
-               "runs_total": len(rows), "candidates": len(cand),
-               "reclaim_mb": round(total_mb, 1),
-               "top": [{"name": r["name"],
-                        "age_days": round((datetime.now().timestamp() - r["ts"]) / 86400, 1)}
-                       for r in cand[:20]]}
+               "protect_hours": protect_hours, "require_artifact": require_artifact,
+               "evidence_source": ("run.marker.json + 报告\\回测 反向索引"
+                                   if require_artifact else "无（--no-evidence）"),
+               "runs_total": len(sc["rows"]), "candidates": pl_["candidates_n"],
+               "reclaim_mb": pl_["reclaim_mb"],
+               "candidates_inputs_mb": pl_["candidates_inputs_mb"],
+               "skipped_by_reason": reasons,
+               "top": [{"name": r["name"], "age_days": r["age_days"], "status": r["status"],
+                        "mb": round(r["bytes"] / 1024 ** 2, 1)}
+                       for r in pl_["candidates"][:20]]}
     if not apply_:
         _ok(cmd, payload, as_json)
         if not as_json:
             print(f"  （dry-run：未移动任何东西。执行加 --apply）")
+            if reasons:
+                print("  跳过：" + "　".join(f"{k}={v}" for k, v in sorted(reasons.items())))
         return 0
 
-    # 归档根可覆盖（测试用临时目录；生产缺省 G 盘）—— 与 `ADATA_*` 家族同风格
-    _arch_root = os.environ.get("ADATA_ARCHIVE_ROOT") or r"G:\A-data_archive"
-    dest_root = os.path.join(_arch_root, f"回测runs_pruned_{datetime.now():%Y%m%d}")
-    os.makedirs(dest_root, exist_ok=True)
-    moved, failed = 0, []
-    for r in cand:
-        try:
-            shutil.move(r["path"], os.path.join(dest_root, r["name"]))
-            moved += 1
-        except Exception as e:                                   # noqa: BLE001
-            failed.append(f"{r['name']}: {type(e).__name__}: {e}")
-    payload.update(moved=moved, failed=failed[:10], archive=dest_root)
+    arch = os.path.join(_rl.archive_root(), f"回测runs_gc_{datetime.now():%Y%m%d}")
+    res = _rl.apply(pl_["candidates"], archive=arch, reason="runs_prune",
+                    dry=os.environ.get("ADATA_PRUNE_DRY") == "1")
+    payload.update(moved=res["moved"], failed=[f["name"] + ": " + f["error"]
+                                               for f in res["failed"]][:10],
+                   archive=res["archive"], skipped=list(res["skipped"])[:10],
+                   ledger=res.get("ledger"))
     _ok(cmd, payload, as_json)
-    return 0 if not failed else 1
+    return 0 if not res["failed"] else 1
+
+
+def _mat(args: list[str], cmd: str, as_json: bool) -> int:
+    r"""`mat` 命令组：**物化缓存**的人机双接口（DEF-20261026-16；口径正本 `matcache.py`）。
+
+    ```
+    mat list                     缓存现状（条目数 / 体积 / 按域按 role 的占用 / 口径版本串）
+    mat prune --max-gb N --min-age-days D [--apply]   按 LRU 淘汰（缺省 --plan，不删）
+    mat verify --run <run目录>    三态核验：entity / cached / broken（broken ⇒ rc=1）
+    mat restore --run <run目录>   把指针指向的实体拷回 `inputs\`（sha 不一致就**不落盘**）
+    ```
+
+    为什么 verify 要分三态（本单与 DEF-20261022-15 的共同教训）："没有字段"与"字段说干净"
+    必须可区分 —— `cached`（可用）与 `broken`（不可复现）如果都只显示"没实体"，读的人会以为
+    一样。`broken` 一律 rc=1，能被调用方与门禁判红。
+    """
+    from . import matcache as _mc
+
+    sub = args[0] if args else ""
+    rest = args[1:]
+    if sub == "list":
+        i = 0
+        while i < len(rest):
+            if rest[i].startswith("-"):
+                raise BadArgs(f"未知参数 {rest[i]}")
+            raise BadArgs(f"多余的位置参数 {rest[i]!r}")
+        st = _mc.stats()
+        st["entries_detail"] = [
+            {"key": d.get("key"), "role": d.get("role"), "domain": d.get("domain"),
+             "bytes_mb": round(int(d.get("bytes") or 0) / 1024 ** 2, 2),
+             "sha256": str(d.get("sha256") or "")[:16], "uses": d.get("uses"),
+             "last_used": d.get("last_used"), "data_epoch": d.get("data_epoch")}
+            for d in sorted(_mc.load_entries(), key=lambda d: -int(d.get("bytes") or 0))]
+        _ok(cmd, st, as_json)
+        if not as_json:
+            print(f"  缓存根 {st['root']}（{'启用' if st['enabled'] else '已关闭'}，口径 {st['price_view']}）")
+            print(f"  {st['entries']} 条 / {st['bytes_mb']} MB"
+                  + (f"　按域 {st['by_domain_mb']}" if st["by_domain_mb"] else "")
+                  + (f"　按 role {st['by_role_mb']}" if st["by_role_mb"] else ""))
+        return 0
+    if sub == "prune":
+        max_gb = None
+        min_age = None
+        apply_ = False
+        i = 0
+        while i < len(rest):
+            k = rest[i]
+            if k == "--max-gb":
+                max_gb = float(_get(rest, "--max-gb", i)); i += 2
+            elif k == "--min-age-days":
+                min_age = float(_get(rest, "--min-age-days", i)); i += 2
+            elif k == "--apply":
+                apply_ = True; i += 1
+            elif k == "--plan":
+                i += 1
+            elif k.startswith("-"):
+                raise BadArgs(f"未知参数 {k}")
+            else:
+                raise BadArgs(f"多余的位置参数 {k!r}")
+        if max_gb is None and min_age is None:
+            raise BadArgs("mat prune 至少给一条淘汰判据（--max-gb N 或 --min-age-days D）")
+        res = _mc.prune(max_gb=max_gb, min_age_days=min_age, apply_=apply_)
+        _ok(cmd, res, as_json)
+        if not as_json:
+            print(f"  候选 {res['candidates']} 条 / {res['reclaim_mb']} MB"
+                  f"（现有 {res['entries']} 条 / {res['entries_bytes_mb']} MB）")
+            print("  （dry-run：未删任何东西。执行加 --apply）" if not apply_
+                  else f"  已删 {res['removed']} 条")
+        return 0
+    if sub in ("verify", "restore"):
+        run = ""
+        i = 0
+        while i < len(rest):
+            k = rest[i]
+            if k in ("--run", "--root"):
+                v = _get(rest, k, i)
+                if k == "--run":
+                    run = v
+                i += 2
+            elif k.startswith("-"):
+                raise BadArgs(f"未知参数 {k}")
+            else:
+                raise BadArgs(f"多余的位置参数 {k!r}")
+        if not run:
+            raise BadArgs(f"mat {sub} 缺少 --run <run目录>")
+        if not os.path.isdir(run):
+            raise BadArgs(f"run 目录不存在：{run}")
+        if sub == "verify":
+            res = _mc.verify_run(run)
+            res["ok"] = not res["broken"]
+            _ok(cmd, res, as_json)
+            if not as_json:
+                print(f"  实体 {len(res['entity'])} / 指针可用 {len(res['cached'])}"
+                      f" / **不可复现 {len(res['broken'])}**（指针 {res['refs_n']} 个）")
+                for b in res["broken"]:
+                    print(f"    ✗ {b['basename']}（key {b.get('key')}）：{b.get('why')}")
+                if res["broken"]:
+                    print("    ⇒ 缓存条目已淘汰：按 spec 重跑同参数即可重建，或"
+                          " `mat restore` 前先确认缓存根（本条 rc=1）")
+            return 0 if res["ok"] else 1
+        res = _mc.restore_run(run)
+        _ok(cmd, res, as_json)
+        if not as_json:
+            print(f"  已拷回 {len(res['restored'])} 件"
+                  + (f"　缺失 {len(res['missing'])}" if res["missing"] else "")
+                  + (f"　sha 不符 {len(res['sha_mismatch'])}" if res["sha_mismatch"] else "")
+                  + (f"　跳过 {len(res['skipped'])}" if res["skipped"] else ""))
+        return 0 if not res["sha_mismatch"] else 1
+    raise BadArgs("mat 缺少子命令（list | prune | verify | restore）")
 
 
 def _runs(args: list[str], cmd: str, as_json: bool) -> int:
@@ -1996,8 +2258,10 @@ def _runs(args: list[str], cmd: str, as_json: bool) -> int:
     """
     if args and args[0] == "prune":
         return _runs_prune(args[1:], "runs prune", as_json)
+    if args and args[0] == "scan":
+        return _runs_scan(args[1:], "runs scan", as_json)
     if not args or args[0] != "list":
-        raise BadArgs("runs 缺少子命令（list | prune）")
+        raise BadArgs("runs 缺少子命令（list | scan | prune）")
     name, root, want_file = "", "", ""
     i = 1
     while i < len(args):

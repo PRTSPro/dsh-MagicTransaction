@@ -87,15 +87,33 @@ def case3_metrics_backfill(tmp: Path) -> None:
         bad("③ metrics 回填", json.dumps(m, ensure_ascii=False)[:120])
 
 
+def _mk_evidence(run_dir: Path, report_root: Path, name: str) -> Path:
+    """造「正式产物已存在」的证据（DEF-20261026-15 之后 `runs prune` 缺省要证据）。
+
+    证据链与生产同款：`报告\\回测\\<策略>\\<run>\\run.json` 的 `artifact_dir` +
+    `metrics.json` 的 `out_dir`（反向索引读这两个键）。没有证据的目录**不是回收候选**
+    —— 这是"失败 run 保留 inputs"的实现方式，所以夹具必须自己给出证据，否则
+    `--apply` 什么都不搬（那是**正确**行为，不是测试失败）。
+    """
+    art = report_root / name.rsplit("_", 2)[0] / f"{name}_full"
+    art.mkdir(parents=True, exist_ok=True)
+    (art / "run.json").write_text(json.dumps({"out_dir": str(run_dir),
+                                              "artifact_dir": str(art)}), encoding="utf-8")
+    (art / "metrics.json").write_text(json.dumps({"run_id": art.name,
+                                                  "out_dir": str(run_dir)}),
+                                      encoding="utf-8")
+    return art
+
+
 def case4_plan_does_not_touch(tmp: Path) -> None:
     root = tmp / "runs"
+    rep = tmp / "rep4"
     for i in range(6):
         _mk_run(root, f"p{i}_20260101_00000{i}", age_days=40)
+        _mk_evidence(root / f"p{i}_20260101_00000{i}", rep, f"p{i}_20260101_00000{i}")
     before = sorted(p.name for p in root.iterdir())
-    sys.argv = ["strategy", "runs", "prune", "--root", str(root),
-                "--keep-last", "2", "--older-than", "1", "--plan"]
     from strategy.cli import main as cli_main
-    rc = cli_main(["runs", "prune", "--root", str(root),
+    rc = cli_main(["runs", "prune", "--root", str(root), "--report-root", str(rep),
                    "--keep-last", "2", "--older-than", "1", "--plan"])
     after = sorted(p.name for p in root.iterdir())
     if rc == 0 and before == after:
@@ -106,16 +124,19 @@ def case4_plan_does_not_touch(tmp: Path) -> None:
 
 def case5_apply_moves(tmp: Path) -> None:
     root = tmp / "runs2"
+    rep = tmp / "rep5"
     arch = tmp / "arch"
     os.environ["ADATA_ARCHIVE_ROOT"] = str(arch)
     try:
         for i in range(6):
             _mk_run(root, f"q{i}_20260101_00000{i}", age_days=40)
+            _mk_evidence(root / f"q{i}_20260101_00000{i}", rep, f"q{i}_20260101_00000{i}")
         from strategy.cli import main as cli_main
-        rc = cli_main(["runs", "prune", "--root", str(root), "--keep-last", "2",
-                       "--older-than", "1", "--apply"])
+        rc = cli_main(["runs", "prune", "--root", str(root), "--report-root", str(rep),
+                       "--keep-last", "2", "--older-than", "1", "--apply"])
         left = sorted(p.name for p in root.iterdir())
         moved = [p for sub in arch.iterdir() for p in sub.iterdir()] if arch.exists() else []
+        moved = [p for p in moved if p.is_dir()]
         if rc == 0 and len(left) == 2 and len(moved) == 4:
             ok("⑤ --apply 移走旧 run（保留 keep-last），归档区收到 4 个", f"left={left}")
         else:
