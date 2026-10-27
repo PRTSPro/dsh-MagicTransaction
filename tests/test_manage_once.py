@@ -161,6 +161,17 @@ def main() -> int:
        manage_once_requested({}, {"manage_once": True}) is True)
     ok("显式 false 不会误开", manage_once_requested({"manage_once": False},
                                                   {"manage_once": False}) is False)
+    ok("false-value trap：`\"0\"` / `\"false\"` 不许被当成真（开关静默开启 = 静默跳过收敛）",
+       manage_once_requested({}, {"manage_once": "0"}) is False
+       and manage_once_requested({}, {"manage_once": "false"}) is False)
+    ok("字符串 `\"true\"` / `\"1\"` 认（--params 走 JSON 时常见）",
+       manage_once_requested({}, {"manage_once": "true"}) is True
+       and manage_once_requested({"manage_once": 1}, {}) is True)
+    try:
+        manage_once_requested({}, {"manage_once": "maybe"})
+        ok("拼不出来 ⇒ BadArgs 点名（不猜）", False, "没有抛")
+    except BadArgs as e:
+        ok("拼不出来 ⇒ BadArgs 点名（不猜）", "manage_once" in str(e), str(e)[:80])
     ok("负对照：`ctx.close(sym)` 这类纯减仓不命中状态反馈型原语（止损类不会被误拒）",
        feedback_primitive_calls(TRIVIAL_MANAGE) == [], feedback_primitive_calls(TRIVIAL_MANAGE))
     ok("正对照：`ctx.target_weight(...)` 命中（判据本身有牙）",

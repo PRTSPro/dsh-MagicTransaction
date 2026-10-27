@@ -139,6 +139,26 @@ def _strip_flag_pairs(extra: list[str], flags: set[str]) -> list[str]:
     return out
 
 
+def _bool_flag(v: Any, name: str) -> bool:
+    """把开关值解析成 bool —— **不许猜**（false-value trap：`"0"` / `"false"` 曾被当成真）。
+
+    本仓踩过的形态：`frac` 的 `0.0` 被 `or` 吞掉（commit d90c349）。开关更危险：
+    `--params '{"manage_once":"0"}'` 若按"非空即真"解释 ⇒ **静默开启**"跳过收敛迭代"，
+    而它恰恰会把 `converged` 变成构造性 False。⇒ 认得的拼法才认，其余 fail-closed 点名。
+    """
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return bool(v)
+    s = str(v).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("", "0", "false", "no", "off", "none", "null"):
+        return False
+    raise BadArgs(f"{name} 取值无法解释为开关：{v!r}"
+                  f"（认得：true/false/1/0/yes/no/on/off）")
+
+
 def manage_once_requested(pl: dict[str, Any] | None,
                           params: dict[str, Any] | None) -> bool:
     r"""**单轮 manage 模式**是否启用（DEF-20261023-04 ②，2026-10-27）。
@@ -152,9 +172,11 @@ def manage_once_requested(pl: dict[str, Any] | None,
     `mark_price`/`entry_price`），没有持仓表 ⇒ 0 条决策。实测 `crypto_funding_xs`
     （`stop_pct=0.08`、OOS 351 天）：去掉锚点遍后 manage 决策 **690 → 0**、止损一条都不发。
     """
-    if pl and pl.get("manage_once"):
-        return True
-    return bool((params or {}).get("manage_once"))
+    if pl and pl.get("manage_once") is not None:
+        return _bool_flag(pl.get("manage_once"), "manage_once")
+    if params and params.get("manage_once") is not None:
+        return _bool_flag(params.get("manage_once"), "manage_once")
+    return False
 
 
 def manage_once_guard(stage: str, prims: list[str]) -> None:
