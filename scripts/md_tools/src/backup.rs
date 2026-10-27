@@ -59,7 +59,15 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// 编译期缺省仓根（**只在 `ADATA_ROOT` 未设时**等于运行时值；`paths.rs::ROOT` 的别名）。
+/// 🔴 2026-10-27（DEF-20261026-38 判据③ / DEF-20261026-31 §3.3）：**不要直接用这个常量**，
+/// 用 [`src_root()`] —— 容器化/换盘时 `ADATA_ROOT` 一变，写死的路径就全错。
 const SRC_ROOT: &str = "E:/A-data";
+
+/// **运行时**仓根：`ADATA_ROOT` 优先，缺省 = [`SRC_ROOT`]。未设时与改前**逐位相同**。
+fn src_root() -> String {
+    crate::paths::repo_root()
+}
 const DEFAULT_DEST: &str = "G:/A-data_snapshots";
 /// 🔴 **三层架构（2026-10-17）**：快照的**数据源**表 —— `快照内前缀 → 源路径`。
 ///
@@ -1763,9 +1771,10 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let a = parse_argv(rest, "light")?;
     let t0 = Instant::now();
     let started_at = local_iso();
-    let src = Path::new(SRC_ROOT);
+    let _src_root = src_root();
+    let src = Path::new(&_src_root);
     if !src.exists() {
-        return Err(format!("rejected: 源根不存在 {SRC_ROOT}").into());
+        return Err(format!("rejected: 源根不存在 {_src_root}").into());
     }
     fs::create_dir_all(&a.dest)?;
     // 看门狗在这里起（覆盖**扫描 + 拷贝**两段）—— BACKUP-HANG-20261014 的正面修法，见其 docstring
@@ -2084,7 +2093,7 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let bytes_total_actual = bytes_total_actual + healed_bytes;
 
     let git_head = std::process::Command::new("git")
-        .args(["-C", SRC_ROOT, "rev-parse", "HEAD"])
+        .args(["-C", &src_root(), "rev-parse", "HEAD"])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -2141,7 +2150,7 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "started_at": started_at,
         "finished_at": local_iso(),
         "seconds": (secs * 10.0).round() / 10.0,
-        "source": SRC_ROOT,
+        "source": src_root(),
         // 🔴 三层架构（2026-10-17）：D 盘两层的**实际来源**（快照内前缀 → 源路径）。
         //    记进清单的作用：`verify`/`restore`/体检能回答"这份快照到底备了哪两层"，
         //    而不是靠猜（快照生成本身也会因源缺失而 fail-closed，见 cmd_snapshot）。
@@ -2904,7 +2913,7 @@ pub fn cmd_verify(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            let src = PathBuf::from(format!("{SRC_ROOT}/{name}"));
+            let src = PathBuf::from(format!("{}/{name}", src_root()));
             if !src.exists() {
                 continue;
             }
@@ -3055,7 +3064,7 @@ fn parse_restore(rest: &[String]) -> Result<RestoreArgs, Box<dyn std::error::Err
     let mut a = RestoreArgs {
         stamp: String::new(),
         dest: PathBuf::from(DEFAULT_DEST),
-        to: PathBuf::from(SRC_ROOT),
+        to: PathBuf::from(src_root()),
         to_data: PathBuf::from(DEFAULT_DATA_DEST),
         yes: false,
         verify: false,
@@ -3237,7 +3246,8 @@ pub fn cmd_restore(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let in_place = same_path(&to, Path::new(SRC_ROOT));
+    let _src_root2 = src_root();
+    let in_place = same_path(&to, Path::new(&_src_root2));
     if in_place && !a.yes && !a.dry_run {
         return Err(
             "bad_args: 目标是**在役仓库**（原路径 E:/A-data）；覆盖写必须显式 --yes（建议先 --dry-run 看计划）"
@@ -5954,5 +5964,22 @@ mod retention_guard_tests {
         let dels = retention_deletes(&snaps, 4, false);
         assert_eq!(dels.len(), 1, "{dels:?}");
         assert!(dels[0].starts_with(&ymd(today - 3)));
+    }
+}
+
+#[cfg(test)]
+mod src_root_tests {
+    /// 🔴 DEF-20261026-38 判据③ / DEF-20261026-31 §3.3：`src_root()` 未设 `ADATA_ROOT` 时
+    /// **必须逐位等于**编译期常量 —— 否则 `_snapshot.json` 的 `source` 会漂，
+    /// 而恢复侧按它校验"快照是不是同一个仓的"（source 一变，全部旧快照都会被判成异源）。
+    ///
+    /// 变红方式：把 `src_root()` 改成返回别的（如 `"E:/A-data/"` 带尾斜杠）⇒ 本条立刻红。
+    #[test]
+    fn backup_src_root_defaults_to_const() {
+        if std::env::var("ADATA_ROOT").is_err() {
+            assert_eq!(super::src_root(), super::SRC_ROOT);
+        }
+        // 设了 `ADATA_ROOT` ⇒ 必须跟它走（去尾分隔符后）
+        assert_eq!(crate::paths::repo_root(), super::src_root());
     }
 }
