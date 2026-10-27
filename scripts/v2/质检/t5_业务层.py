@@ -174,6 +174,38 @@ def board_shortfall(base: dict, act: dict, *, min_abs: int = 50,
     return out_bad
 
 
+def board_loss_kind(b: int, a: int, *, min_abs: int = 50, min_frac: float = 0.2) -> str:
+    """板块缺失档位（**纯函数**）→ `"fatal"` / `"gap"` / `""`。
+
+    · `fatal` = **整板 100% 归零**（`a == 0`）：缺陷单 §5① 的"整板 100% 缺失一律 FAIL"
+      ⇒ **不接受任何例外豁免**（`board_missing_fail` 再断言一次，不是靠调用方自觉）；
+    · `gap`   = 整板级部分缺失（剩 ≤20% 且缺口 > `min_abs`）⇒ **可以**登记缺口账本，但登记必须
+      带复核日、到期自动重新变红；
+    · `""`    = 不算（343→300 这种是停牌噪声，不是整板断更）。
+    """
+    b, a = int(b or 0), int(a or 0)
+    if b <= 0 or a >= b:
+        return ""
+    if a == 0:
+        return "fatal"
+    return "gap" if (a <= b * min_frac and (b - a) > min_abs) else ""
+
+
+def board_missing_fail(b: int, a: int, registered: bool) -> bool:
+    """该板块缺失**必须判红**吗？（`registered` = 缺口账本里有有效的已接受条目）
+
+    🔴 唯一的分界线：**100% 归零不看登记**（登记只能吸收"部分缺失"）。这条是 DEF-20261026-27
+    的护栏：北交所 347 只整板消失 20 个交易日，当时四条判据各自用例外/豁免/自指/反向盲
+    "合法化"了它 ⇒ 现在把"整板归零"从例外通道里挖出来。
+    """
+    kind = board_loss_kind(b, a)
+    if kind == "fatal":
+        return True
+    if kind == "gap":
+        return not registered
+    return False
+
+
 def self_test():
     """`--self-test`：内存 DuckDB 造 5 频合成数据，验证 C-02 判据**能红能绿**（不连生产库）。"""
     import duckdb as _dd
@@ -265,6 +297,18 @@ def self_test():
         .parameters["min_abs"].default <= 50, "threshold")
     chk("板块缺失判据的回看窗口 ≥60 个入库日（只回看 2 天 = 整板归零后永久沉默）",
         BOARD_BASELINE_DAYS >= 60, f"{BOARD_BASELINE_DAYS}")
+    # ⑥g 档位与豁免边界（DEF-20261026-27 护栏）：**整板 100% 归零不接受豁免**
+    chk("档位：整板归零=fatal / 剩 17%=gap / 剩 87%=不算",
+        (board_loss_kind(343, 0), board_loss_kind(343, 60), board_loss_kind(343, 300))
+        == ("fatal", "gap", ""),
+        f"{board_loss_kind(343, 0)}/{board_loss_kind(343, 60)}/{board_loss_kind(343, 300)}")
+    chk("⑥g **整板 100% 归零即使已登记缺口账本也必须判红**（例外只吸收部分缺失）",
+        board_missing_fail(343, 0, True) is True
+        and board_missing_fail(343, 60, True) is False       # 部分缺失：登记后可不再红
+        and board_missing_fail(343, 60, False) is True       # 部分缺失：没登记就红
+        and board_missing_fail(343, 300, False) is False,    # 停牌噪声：不红
+        f"零/已登记={board_missing_fail(343, 0, True)}、60/已登记="
+        f"{board_missing_fail(343, 60, True)}、60/未登记={board_missing_fail(343, 60, False)}")
     print(f"  ==> T5 自检 {'PASS' if not fails else f'FAIL（{len(fails)} 项）: ' + '；'.join(fails)}")
     return 0 if not fails else 1
 
@@ -523,13 +567,17 @@ def main():
         lg = _gapjudge("biz", [m for m, _b, _a in board_bad])
         hard = list(lg["unregistered"]) + list(lg["open"]) + [k for k, _ in lg["expired"]]
         for mkt, b, a in board_bad:
+            _reg = mkt not in hard
             msg = (f"板块 .{mkt} **整板缺失**: 近 {len(days)} 个入库日峰值 {b} 只 → "
                    f"最新入库日({d1}) {a} 只（缺 {b - a}，{(b - a) / b:.0%}）")
-            if mkt in hard:
+            if board_missing_fail(b, a, _reg):
                 extra = ""
                 if mkt in exempt:
                     extra = (f"；⚠ `板块豁免.txt` 里有 .{mkt}，但该文件**已不再单独生效**"
                              f"（无复核日的永久静音 = DEF-20261026-27 的病因）")
+                if board_loss_kind(b, a) == "fatal" and _reg:
+                    extra += (f"；⚠ 缺口账本 biz 里 .{mkt} 已登记（{_gapsum(lg)}），但"
+                              f"**整板 100% 归零不接受豁免**（例外只吸收部分缺失）⇒ 仍然判红")
                 fails.append(msg + extra
                              + f"；处置二选一：① 接得上源 ⇒ 补数后 build-biz 重跑该板块；"
                                f"② 物理接不上 ⇒ 登记 `_state\\缺口账本\\biz.json`"
@@ -551,16 +599,23 @@ def main():
             for mkt, n_uni in sorted(uni.items()):
                 n_act = act.get(mkt, 0)
                 gap = n_uni - n_act
-                if gap > 50 and gap > n_uni * 0.2:
+                if board_missing_fail(n_uni, n_act, mkt not in hard) and (
+                        gap > 50 and gap > n_uni * 0.2):
                     msg = (f"板块 .{mkt} 最新入库日({d1})只有 {n_act}/{n_uni} 只"
                            f"（缺 {gap}，{gap / n_uni:.0%}）—— 整板断更？"
                            f"修复后需 build-biz 重跑该板块")
-                    if mkt in hard:
-                        fails.append(msg + "；**账实不符**：`biz.stock_universe.has_data` 仍标称 "
-                                     f"{n_uni} 只有数据 ⇒ 修正 has_data（或标 no_data_reason）"
-                                     f"，或按上一条登记缺口")
-                    else:
-                        out(f"    [已登记缺口] {msg}（has_data 陈旧性已登记，复核日见账本）")
+                    fails.append(msg + "；**账实不符**：`biz.stock_universe` 按 `has_data` 仍标称 "
+                                 f"{n_uni} 只有数据 —— ⚠️ `has_data` 的口径是**历史上有过数据**"
+                                 f"（不是'现在还活着'），所以正确处置**不是**把 has_data 改 0："
+                                 f"① 先看 `data_last`（BJ 实测 2026-09-18 就不再前进）；"
+                                 f"② 能接源 ⇒ 补数后 build-biz 重跑该板块；"
+                                 f"③ 接不上 ⇒ 登记缺口账本 + 在池/因子端显式排除该板块"
+                                 f"（别让'有数据但最新日全空'的标的混进等权/排序）")
+                elif gap > 50 and gap > n_uni * 0.2:
+                    msg = (f"板块 .{mkt} 最新入库日({d1})只有 {n_act}/{n_uni} 只"
+                           f"（缺 {gap}，{gap / n_uni:.0%}）—— 整板断更？"
+                           f"修复后需 build-biz 重跑该板块")
+                    out(f"    [已登记缺口] {msg}（has_data 陈旧性已登记，复核日见账本）")
     con.close()
 
     for f in fails:                     # 独立跑时要能直接看到原因（可读性硬性约定 3）
