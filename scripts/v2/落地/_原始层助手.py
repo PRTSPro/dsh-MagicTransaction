@@ -234,11 +234,18 @@ def cover_of_chunks(shards: list, payload: bytes = b"") -> dict | None:
     为什么要并集（兜底路径）：一份文件可能由多页拼成（Binance 1m × 多日 = 多页），
     每页各带一个请求区间；覆盖判据要回答的是"**这份文件里有没有 D 那天的字节**"。
     认不出（无时间参数、也不认形态）⇒ 返回 None，`原始层.write` 会退到"按首片参数推"。
+
+    🔴 2026-10-27（DEF-20261027-08）：**字节推出来的 cover 必须与请求窗口取交集**。
+        实测（`0GUSDT.funding.gz.meta`）：请求窗口是 `10-24 00:00 ~ 10-24 23:59:59`，
+        但资金费按**结算时刻**记，窗口末那条结算落在 `10-25 00:00` ⇒ 按载荷 min/max 推出的
+        `cover` 声称覆盖到 **10-25** ⇒ `.meta.partial=True`（而 `10-25` 其实并不完整）
+        ⇒ `--from-raw` 拒收、`--raw-only` 重取**还会产出同样的 cover** ⇒ 那批文件
+        **永远清不掉**（实测 542 个 funding 卡在 10-25 这一天，重取两轮纹丝不动）。
+        钳到窗口内才是"这份字节到底覆盖了哪几天"的真话。**这是修口径，不是放宽判据**
+        （拒收 partial 的规则一个字没改；改的是"什么叫 partial"）。
     """
-    got = cover_of_payload(payload) if payload else None
-    if got:
-        return got
     import 原始层 as _R
+
     los, his = [], []
     for s in shards or []:
         g = _R.cover_from_params(dict(getattr(s, "params", None) or {}))
@@ -248,10 +255,20 @@ def cover_of_chunks(shards: list, payload: bytes = b"") -> dict | None:
             los.append(g["start"])
         if g.get("end"):
             his.append(g["end"])
-    if not los and not his:
+    win = (min(los), max(his)) if (los or his) else None
+
+    got = cover_of_payload(payload) if payload else None
+    if got:
+        if win:
+            s0, e0 = got.get("start"), got.get("end")
+            ns = max(s0, win[0]) if s0 else win[0]
+            ne = min(e0, win[1]) if e0 else win[1]
+            if ns <= ne:                     # 交集非空才钳；空交集说明形态异常，保持原样交给判据
+                got = {**got, "start": ns, "end": ne}
+        return got
+    if not win:
         return None
-    return {"start": min(los) if los else min(his), "end": max(his) if his else max(los),
-            "src": "chunks"}
+    return {"start": win[0], "end": win[1], "src": "chunks"}
 
 
 # ---------------------------------------------------------------- 「只增不减」的对照数

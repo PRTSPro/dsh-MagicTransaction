@@ -391,12 +391,22 @@ def write(domain: str, date: str, ident: str, payload: bytes, *,
         except Exception:  # noqa: BLE001
             old_sha = ""
         if old_sha == sha:
-            return {"path": str(path), "bytes": size, "sha256": sha,
-                    "new": False, "changed": False}
+            # 🔴 DEF-20261027-08（2026-10-27）：字节相同 ⇒ **不重写 .gz**（幂等），
+            # 但 **.meta 必须照写** —— 它是**描述**（cover / partial / note / params），不是字节。
+            #
+            # 实测死锁（542 个 funding 卡了两轮纹丝不动）：cover 钳制修好后重取出来的字节
+            # 与旧文件**逐字节相同** ⇒ 原实现在这里提前 return、连 .meta 都不写
+            # ⇒ 旧的 `partial=true` 永远留着 ⇒ `--from-raw` 永远拒收 ⇒ 永远清不掉。
+            # 修法：跳过 .gz 写入，继续往下把新的 .meta 写掉。
+            _note(f"[raw:{domain}] 字节未变 {name}（只刷新 .meta：cover/partial/note）")
+            blob = b""
 
-    blob = gzip.compress(payload, compresslevel=6)
+    if not (existed and old_sha == sha):
+        blob = gzip.compress(payload, compresslevel=6)
+    gz_size = len(blob) if blob else (path.stat().st_size if path.exists() else 0)
     try:
-        _atomic_write(path, blob)
+        if blob:
+            _atomic_write(path, blob)
     except OSError as e:  # 磁盘满 / 权限
         _note(f"[raw:{domain}] ⚠️ 写原始层失败：{path}（{e}）")
         if _strict():
@@ -407,7 +417,7 @@ def write(domain: str, date: str, ident: str, payload: bytes, *,
     mt = float(mtime if mtime is not None else time.time())
     _atomic_write(path.with_name(path.name + ".meta"), json.dumps({
         "domain": domain, "date": str(date), "ident": ident,
-        "payload_sha256": sha, "payload_bytes": size, "gz_bytes": len(blob),
+        "payload_sha256": sha, "payload_bytes": size, "gz_bytes": gz_size,
         "url": url, "params": meta_chunks[0].get("params", {}),
         "params_last": meta_chunks[-1].get("params", {}),
         "chunks": meta_chunks, "chunks_n": len(meta_chunks),
@@ -417,14 +427,17 @@ def write(domain: str, date: str, ident: str, payload: bytes, *,
     }, ensure_ascii=False, indent=1).encode("utf-8"))
 
     changed = bool(existed and old_sha and old_sha != sha)
-    _index_append(domain, date, {
-        "ident": ident, "sha256": sha, "payload_bytes": size, "gz_bytes": len(blob),
-        "url": url, "note": note, "src_mtime": mt,
-        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "new": not existed, "changed": changed,
-    })
+    # ⚠️ 索引只在「新文件」或「内容真的变了」时追加 —— 字节相同的那条路径现在会往下走
+    #    （为了刷新 .meta，见上面 DEF-20261027-08），但**不许**因此给索引多记一行（自检 ⑩ 钉着）。
+    if changed or not existed:
+            _index_append(domain, date, {
+            "ident": ident, "sha256": sha, "payload_bytes": size, "gz_bytes": len(blob),
+            "url": url, "note": note, "src_mtime": mt,
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "new": not existed, "changed": changed,
+        })
     _note(f"[raw:{domain}] {'改写' if changed else '落盘'} {name} "
-          f"（{size:,} B → gz {len(blob):,} B）")
+          f"（{size:,} B → gz {gz_size:,} B）")
     return {"path": str(path), "bytes": size, "sha256": sha,
             "new": not existed, "changed": changed}
 
