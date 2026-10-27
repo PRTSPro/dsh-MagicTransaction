@@ -57,6 +57,7 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
                               [--capital 100000] [--converge 4] [--converge-tol 0]
                               [--max-positions N]
                               [--manage-state-mode trial|prev]   # A股/ETF 的 manage 参考态
+                              [--manage-once]                    # 单轮 manage（只跑真实本金两遍）
                               [--crypto-anchor trial|prev]      # 加密/期货 的 manage 锚点
                               [--mode full|rolling|signal]      # ⚠ rolling 只是**目录标签**
                               [--bars lake] [--ind F] [--out-dir DIR] [--report-root DIR]
@@ -71,6 +72,9 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
       `--crypto-anchor prev` = 用**上一轮真实态**做 manage 参考态（目标权重/缩量原语必须带它，
       否则参考态是 capital=1e9 的幻想试跑 ⇒ 目标差额按假权益算）。缺省 trial。
       `--manage-state-mode` 是 A股/ETF 的同名开关（两域机制不同，别混用：传错域一律 rc=2）。
+      `--manage-once`（DEF-20261023-04 ②）：单轮 manage —— 只跑真实本金的两遍、跳过 converge
+      迭代（止损/止盈类"纯减仓"manage 用；`target_*/reduce` 这类**状态反馈型原语**在单轮模式下
+      会 rc=2 拒跑，因为它们要的参考态只有多轮才收敛得出）。
       缺省即文档五件套（next_open/close/3/1e5/converge=4）；未显式指定的项在 --json 的
       `cli_defaulted` 里回报。manage 策略要的 ind 快照由管线自建，调用侧无需准备。
       🔴 `--converge-tol T`（DEF-20261022-19，2026-10-27）：**收敛判据的容差**，缺省 0 =
@@ -121,6 +125,8 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
                                 每个目录的状态（success / success-no-report / unknown）、
                                 正式产物证据（marker 的 artifact_dir 或 `run.json.out_dir`
                                 反向索引）、`inputs\` 残留。**只读**。
+                                （子命令级 --help 一次只打一块：`runs prune --help` 看回收口）
+  临时 run 目录回收（缺省只出计划，一个字节都不动）：
   python -m strategy runs prune [--root DIR] [--report-root DIR] [--keep-last N]
                                 [--older-than 天] [--per-strategy] [--protect-hours H]
                                 [--evidence|--no-evidence] [--plan|--apply] [--json]
@@ -132,6 +138,8 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
 
   物化缓存（DEF-20261026-16；口径正本 apps/strategy/matcache.py）：
   python -m strategy mat list [--json]
+                                （本命令组另有 `mat prune` / `mat verify` / `mat restore`，
+                                各自 `--help` 看参数；`mat prune` 缺省 --plan 不删任何东西）
   python -m strategy mat prune [--max-gb N] [--min-age-days D] [--plan|--apply] [--json]
   python -m strategy mat verify --run <run目录> [--json]
   python -m strategy mat restore --run <run目录> [--json]
@@ -1201,6 +1209,10 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         elif k == "--liq-partial":
             given.add(k)
             i += 1
+        elif k == "--manage-once":
+            # DEF-20261023-04 ②：单轮 manage 模式（只跑真实本金的两遍、跳过收敛迭代）
+            given.add(k)
+            i += 1
         elif k.startswith("-"):
             raise BadArgs(f"未知参数 {k}")
         else:
@@ -1254,20 +1266,14 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     # 原先**只看命令行 `--bars`** ⇒ 不传 `--bars` 时判 False ⇒ 注入 A 股专属
     # `--sell-fill close` ⇒ 加密/期货引擎 fail-closed 拒跑（实测 rc=2）。
     # 与 AGENTS.md 记的「产线改口径、判据只改一半」是同一个坑。
-    _eff_bars_for_domain = (strs["--bars"] or "").strip()
-    if not _eff_bars_for_domain:
-        try:      # 与下方 pl 组装**同源**（都从 CONFIG["bars"] 取）；探测失败回落 lake
-            from .loader import load as _load_probe0
-            _eff_bars_for_domain = str(
-                (_load_probe0(strategy).config or {}).get("bars") or "lake")
-        except BadArgs:
-            # 🔴 DEF-20261025-06：策略**自身**的校验错误（非法 universe 符号等）**不许吞**。
-            # 原实现 `except Exception` 把它换成 "lake" ⇒ 判域退化成 ashare ⇒ 下游报
-            # 「--taker-rate 只对加密域生效」这种**指向错误方向**的文案，而加载期那条
-            # 本来会点名非法符号。这里直接上抛，让用户看到真正的原因。
-            raise
-        except Exception:  # noqa: BLE001
-            _eff_bars_for_domain = "lake"
+    # 与下方 pl 组装**同源**（都从 CONFIG["bars"] 取）；`BadArgs` 上抛、其余异常回落 lake ——
+    # 这条策略（DEF-20261025-06）现在有**唯一实现** = `sources.probe_bars_for_domain`，
+    # cli 不再自带第二份（判据 `tests/test_domain_probe_gate.py` §0/§1/§4 钉住）。
+    from .loader import load as _load_probe0
+    from .sources import probe_bars_for_domain as _probe_bars
+
+    _eff_bars_for_domain = _probe_bars(
+        strs["--bars"], lambda: _load_probe0(strategy).config)
     fill_mode = strs["--fill-mode"] or "next_open"
     # 🔴 加密/期货域不吃 `--sell-fill`（引擎 fail-closed：A 股专属旗标）—— 2026-10-07 修加密：
     # 此前 CLI **恒**补缺省 "close" ⇒ `--bars crypto:5m` 的回测一条都跑不起来
@@ -1382,13 +1388,20 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "--liq-order", "--liq-vs-fill-order", "--violent-bar-threshold",
     ) if k in given]
     if _crypto_flags_given:
-        from .sources import resolve_domain as _rd3
-        _d3 = _rd3(_eff_bars_for_domain or "lake")
-        if getattr(_d3, "key", None) != "crypto":
-            raise BadArgs(
-                f"{_crypto_flags_given} 只对加密域（--market crypto）生效；本轮生效数据源是 "
-                f"{_eff_bars_for_domain or 'lake'!r}（域={getattr(_d3, 'key', None) or '未注册'}）"
-                f" ⇒ 传了也不会被读（拒绝静默忽略）。")
+        # 🔴 DEF-20261025-06：判域**结果**不变（仍是 `resolve_domain(bars)` 单一来源），
+        # 只有**文案**按真因分叉 —— 策略 CONFIG.market=crypto 而 bars 落到别的域时，
+        # 要改的是 `--bars`/`CONFIG.bars`，不是 `--market`/`--taker-rate`
+        # （出单现场为此多花两轮；原文案还顺带把锅甩给 universe 里的标的）。
+        from .sources import crypto_flags_domain_error as _cfde
+        try:
+            _mk = str((_load_probe0(strategy).config or {}).get("market") or "")
+        except BadArgs:
+            raise           # 策略自身的校验错（非法 universe 符号等）照旧上抛
+        except Exception:   # noqa: BLE001
+            _mk = ""
+        _dmsg = _cfde(_eff_bars_for_domain or "lake", _mk, _crypto_flags_given)
+        if _dmsg:
+            raise BadArgs(_dmsg)
     for _flag, _pk in (("--leverage", "leverage"), ("--liq-fee-rate", "liq_fee_rate"),
                        ("--maint-tiers", "maint_tiers"), ("--exit-fill", "exit_fill")):
         if strs[_flag]:
@@ -1403,6 +1416,8 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
                 raise BadArgs(f"{_flag} 须为数字，得到 {strs[_flag]!r}") from None
     if "--liq-partial" in given:
         pl["liq_partial"] = True
+    if "--manage-once" in given:
+        pl["manage_once"] = True      # 单轮 manage（DEF-20261023-04 ②，见 pipeline.manage_once_guard）
     if strs["--liq-fee-fallback"]:
         pl["liq_fee_fallback"] = strs["--liq-fee-fallback"]
     if strs["--liq-trigger"]:

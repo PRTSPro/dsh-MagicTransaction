@@ -79,9 +79,23 @@ def reports_root(repo_root: str | Path | None = None) -> str:
 
 
 def archive_root() -> str:
-    """归档根（`--apply` 的去处；可回滚）。"""
+    """归档根（`--apply` 的去处；可回滚）。
+
+    单一来源 = `scripts\v2\路径.py::ARCHIVE_ROOT`（环境变量 `ADATA_ARCHIVE_ROOT` 逃生）；
+    本模块的 `ENV_ARCHIVE_ROOT` 仍优先（测试夹具用）。**不再自带盘符字面量**
+    （门禁「跨盘一致性」D1 会判新文件带 `X:\A-data…` 字面量）。
+    """
     p = os.environ.get(ENV_ARCHIVE_ROOT, "").strip()
-    return os.path.abspath(p) if p else r"G:\A-data_archive"
+    if p:
+        return os.path.abspath(p)
+    import sys as _sys_rl
+    import pathlib as _pl_rl
+    _v2 = str(_pl_rl.Path(__file__).resolve().parents[2] / "scripts" / "v2")
+    if _v2 not in _sys_rl.path:
+        _sys_rl.path.insert(0, _v2)
+    from 路径 import ARCHIVE_ROOT as _AR   # noqa: PLC0415
+
+    return str(_AR)
 
 
 # ---------------------------------------------------------------- 标记

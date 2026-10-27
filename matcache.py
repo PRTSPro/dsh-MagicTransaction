@@ -313,6 +313,25 @@ def epoch_of_inputs(inputs_block: dict | None) -> tuple[str, str]:
     return f"{lake}:{after}", ""
 
 
+def _norm_domain(raw: str) -> str:
+    """把产物里的**源名**归一到**域 key**（`lake`/`lake2` → `ashare`；`crypto` → `crypto`…）。
+
+    为什么要归一：`bars_source.market/source` 记的是源名（`lake2` 是 A 股业务层的别名），
+    而缓存目录按**域**分桶（`<domain>/<key[:2]>/`）。不归一的话同一个 A 股域会散在
+    `lake` / `lake2` / `ashare` 三个桶里，按域统计与按域淘汰就都做不了。
+    解析不出来的源名（显式 parquet 快照等）**原样保留** —— 不猜。
+    """
+    try:
+        from .sources import resolve_domain
+
+        d = resolve_domain(raw)
+        if d is not None and getattr(d, "key", None):
+            return str(d.key)
+    except Exception:                             # noqa: BLE001 —— 取证失败按原名保留
+        pass
+    return str(raw)
+
+
 def spec_from_run(run_meta: dict, bars_source: dict | None, inputs_block: dict | None,
                   *, role: str, strategy_path: str | None = None) -> tuple[MatSpec | None, str]:
     """从 run 自己的产物取证出 `MatSpec`；取证不全 ⇒ `(None, 原因)`（**不入缓存**）。
@@ -322,15 +341,16 @@ def spec_from_run(run_meta: dict, bars_source: dict | None, inputs_block: dict |
     """
     rm = run_meta or {}
     bs = bars_source or {}
-    domain = str(bs.get("market") or bs.get("source") or "").strip()
+    domain = _norm_domain(str(bs.get("market") or bs.get("source") or "").strip())
     freq = str(bs.get("freq") or "").strip()
     if not domain:
         return None, "no_domain（产物里没有 bars_source.market/source）"
     if not freq:
         # 域内可能不写 freq（A 股日线）：退回 bars 文件名里的频率段
+        # `bars.day.parquet` → `day`；`bars.crypto.5m.parquet` → `5m`（取 `.parquet` 前那一段）
         bn = str(rm.get("bars") or "")
         parts = bn.split(".")
-        freq = parts[1] if len(parts) >= 3 else "day"
+        freq = parts[-2] if len(parts) >= 2 else "day"
     epoch, why = epoch_of_inputs(inputs_block)
     if not epoch:
         return None, f"{why} ⇒ 按 fail-closed 不入缓存"
