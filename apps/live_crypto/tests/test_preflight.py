@@ -43,10 +43,22 @@ def chk(name: str, got, want) -> None:
 
 
 def mkstate(d: Path, *, bar_lag_bars: int = 0, rec_age_s: float = 0.0,
-            zero: bool = True, rec: bool = True) -> Path:
+            zero: bool = True, rec: bool = True, rounds_age_s: float = 0.0,
+            rounds_failed: int = 0, rounds: int = 3) -> Path:
+    """造一个"看起来正常"的状态目录（含**轮次账本**，2026-10-28 新增 P8 需要它）。"""
+    import time as _t
+
     now = int(time.time() * 1000)
     if bar_lag_bars is not None:
         (d / "magic_last_bar").write_text(str(now - bar_lag_bars * BAR), encoding="utf-8")
+    if rounds:
+        base = _t.time() - rounds_age_s   # 秒（不是 ms）
+        with (d / "magic_rounds.jsonl").open("w", encoding="utf-8") as fh:
+            for i in range(rounds):
+                fh.write(json.dumps({
+                    "ts": _t.strftime("%Y-%m-%dT%H:%M:%S", _t.localtime(base - i * 300)),
+                    "bar": "2026-10-27T23:30:00", "failed": (rounds_failed if i == 0 else 0),
+                    "placed": 0, "rejected": 0}) + "\n")
     if rec:
         ts = time.strftime("%Y-%m-%dT%H:%M:%S",
                            time.localtime(time.time() - rec_age_s))
@@ -272,6 +284,25 @@ def test_warn_does_not_block():
         [c["id"] for c in res["checks"] if c["state"] == "warn"], ["P5 池数据"])
 
 
+def test_rounds():
+    print("=== I P8 轮次连续性 ===")
+    import time as _t
+
+    with tempfile.TemporaryDirectory() as d:
+        res = P.preflight(state=mkstate(Path(d)))
+        chk("I1 有新鲜轮次 ⇒ P8 ok", ids(res)["P8 轮次连续"]["state"], "ok")
+    with tempfile.TemporaryDirectory() as d:
+        res = P.preflight(state=mkstate(Path(d), rounds_age_s=1800))
+        chk("I2 最后轮次 30 分钟前 ⇒ P8 阻塞", ids(res)["P8 轮次连续"]["state"], "blocked")
+    with tempfile.TemporaryDirectory() as d:
+        res = P.preflight(state=mkstate(Path(d), rounds_failed=2))
+        chk("I3 最近有失败轮 ⇒ P8 阻塞", ids(res)["P8 轮次连续"]["state"], "blocked")
+    with tempfile.TemporaryDirectory() as d:
+        res = P.preflight(state=mkstate(Path(d), rounds=0))
+        chk("I4 没有轮次账本 ⇒ unknown（不许当绿）",
+            ids(res)["P8 轮次连续"]["state"], "unknown")
+
+
 def main() -> int:
     test_tradable()
     test_blockers()
@@ -281,6 +312,7 @@ def main() -> int:
     test_sizing_equity()
     test_p7_green_with_boss_numbers()
     test_warn_does_not_block()
+    test_rounds()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 

@@ -45,6 +45,10 @@ POOL_WINDOW_DAYS = 20
 MAX_BAR_LAG = 2
 #: 对账新鲜度上限（与 selfcheck C3 缺省同源）
 RECONCILE_STALE_S = 660.0
+#: 轮次账本文件名（`magic.run_round` 每轮 append 一行）
+MAGIC_ROUNDS_FILE = "magic_rounds.jsonl"
+#: 两轮之间允许的最大间隔（正常 5 分钟一根 bar；给 15 分钟容差）
+ROUND_GAP_MAX_S = 900.0
 
 
 def _ok(name: str, detail: str, **kw) -> dict:
@@ -133,6 +137,54 @@ def check_reconcile(state: Path) -> dict:
         return _bad("P4 对账", f"对账**停更** {age / 60:.1f} 分钟 > {RECONCILE_STALE_S / 60:.0f} 分钟"
                               f"（文件停在 ts={rec.get('ts')}）")
     return _ok("P4 对账", f"零异常，{age / 60:.1f} 分钟前")
+
+
+def check_rounds(state: Path, now_ms: int) -> dict:
+    """P8 轮次连续性：读 `magic_rounds.jsonl`，判「调度器还在跑、且没连续失败」。
+
+    为什么 P3（bar 闸新鲜度）不够：P3 只看**最后处理的 bar**。
+    如果调度器活着但每轮都失败（缺行情/凭据/缓存），P3 会一直停在旧 bar ——
+    看上去像"没信号"，实际是"跑一轮挂一轮"。本判据直接看**轮次账本**。
+
+    判据（都不看"有没有下单"——没信号时不下单是正确的）：
+    * 最近一行 `ts` 距现在 > `ROUND_GAP_MAX_S` ⇒ 调度器停了；
+    * 最近 6 轮里出现 `failed > 0` ⇒ 连续失败，点名最近的失败轮。
+    """
+    f = state / MAGIC_ROUNDS_FILE
+    if not f.exists():
+        return _unknown("P8 轮次连续", f"{f} 不存在（magic 还没跑过）")
+    rows = []
+    try:
+        with f.open("r", encoding="utf-8") as fh:
+            for ln in fh:
+                ln = ln.strip()
+                if ln:
+                    try:
+                        rows.append(json.loads(ln))
+                    except ValueError:
+                        continue
+    except OSError as e:
+        return _unknown("P8 轮次连续", f"读不了 {f}：{type(e).__name__}")
+    if not rows:
+        return _unknown("P8 轮次连续", f"{f} 是空的")
+    last = rows[-1]
+    try:
+        import datetime as _dt
+        ts = _dt.datetime.fromisoformat(str(last.get("ts"))).timestamp()
+    except (TypeError, ValueError):
+        return _unknown("P8 轮次连续", f"最后一行 ts 读不懂：{last.get('ts')!r}")
+    gap_s = now_ms / 1000 - ts
+    recent = rows[-6:]
+    fails = [r for r in recent if int(r.get("failed") or 0) > 0]
+    detail = (f"共 {len(rows)} 轮｜最近 6 轮 failed={sum(int(r.get('failed') or 0) for r in recent)}"
+              f"｜最后 {gap_s / 60:.1f} 分钟前（bar={last.get('bar')}）")
+    if gap_s > ROUND_GAP_MAX_S:
+        return _bad("P8 轮次连续", detail + f"｜间隔 > {ROUND_GAP_MAX_S / 60:.0f} 分钟 ⇒ 调度器停摆",
+                    gap_s=round(gap_s, 1))
+    if fails:
+        return _bad("P8 轮次连续", detail + f"｜最近失败轮：{[r.get('ts') for r in fails][-3:]}",
+                    failed=len(fails))
+    return _ok("P8 轮次连续", detail)
 
 
 def check_pool_data(now_ms: int) -> dict:
@@ -258,6 +310,7 @@ def preflight(*, state: Path | None = None, now_ms: int | None = None,
         check_exec_switch(),
         check_bar_freshness(st, now),
         check_reconcile(st),
+        check_rounds(st, now),
         check_pool_data(now),
         check_strategy(),
         check_strategy_vs_limits(),
