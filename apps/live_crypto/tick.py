@@ -15,6 +15,9 @@ r"""tick.py —— 加密实盘的**一轮**：读账户 → 定目标 → 风�
 而服务器上现在只有 A 股 mini lake ⇒ **本版不接策略**。接策略 = 加密数据面落地（下一轮）。
 **不许**在这里塞一个"看起来像策略"的假逻辑 —— 那会让 14 天对账监测变成对假信号的验证。
 
+🔴 **目标缺席 ≠ 零目标**（DEF-20261027-22，2026-10-27）：上面三种来源**都拿不到**目标时，
+本轮**不动任何仓位**（不是"全部平掉"）。要平某个标的，必须显式写 `{"SYMBOL": 0}`。
+
 ## 对账（14 天晋级判据的载体）
 
 每轮都跑 `reconcile.reconcile()`，把裁决写到 `<state>/reconcile.json`
@@ -93,9 +96,11 @@ def load_targets(state: Path) -> dict[str, float]:
             return dict(r["targets"])
         except Exception as e:                              # noqa: BLE001
             print(f"[warn] 策略出目标失败：{type(e).__name__}: {str(e)[:200]}"
-                  f" —— 本轮按空目标（只平仓）处理", file=sys.stderr)
+                  f" —— 本轮**不动任何仓位**（缺目标 ≠ 零目标，DEF-20261027-22）",
+                  file=sys.stderr)
             return {}
-    print("[targets] **没有任何目标来源** ⇒ 空目标（只平仓、不开仓）", file=sys.stderr)
+    print("[targets] **没有任何目标来源** ⇒ 本轮不动任何仓位（缺目标 ≠ 零目标；"
+          "要平仓请显式给 `{\"SYMBOL\": 0}`）", file=sys.stderr)
     return {}
 
 
