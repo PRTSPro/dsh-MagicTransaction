@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-10-24",
+ "seeded_at": "2026-10-27",
  "entries": {
   "0c3b3ffb5923": {
    "title": "已知陷阱（历史踩过，勿重蹈）",
@@ -2560,6 +2560,16 @@
    "judge": "apps/strategy_rs/src/engine_crypto.rs::close_uses_open_price_when_fill_first",
    "review_due": "2027-06-30",
    "note": "2026-10-24 老板二次裁决：缺省改为 fill_first（正确语义），旧次序降级 legacy_liq_first（三处打标、仅复现旧 run）；新增 fill_slippage_exposure 观测项"
+  },
+  "ba59ed15007f": {
+   "title": "陷阱：多 Agent 共用一个工作树时，`git commit --amend` 会**改掉别人的提交**",
+   "line": 2395,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-24",
+   "note": null
   }
  }
 }
