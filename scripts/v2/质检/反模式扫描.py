@@ -184,8 +184,28 @@ ALLOW: list[dict] = [
      "reason": "写 `CREATE OR REPLACE TEMP TABLE ev`（临时表，非 DuckLake）"},
     {"rel": "scripts/v2/质检/落地回归.py", "sha12": "9cd602a98d59", "kind": "executemany",
      "reason": "离线回归夹具：往 `duckdb.connect()` 的**内存库**灌 import_log 造场景"},
-    {"rel": "apps/strategy/tests/test_reports.py", "sha12": "692da9684cd3", "kind": "executemany",
-     "reason": "单测夹具：内存库造 parquet 输入（20 行级），非产线写路径"},
+    {"rel": "apps/strategy/tests/test_reports.py", "sha12": "692da9684cd3", "kind": "executemany", "n": 2,
+     "reason": "单测夹具：内存库造 parquet 输入（20 行级），非产线写路径；**2 处同内容**（L496/L576，"
+               "run_id/report_dir 与 缓存 两组用例各建一次夹具）"},
+    # 2026-10-27 新增（DEF-20261024-08 / -15 的测试夹具）：都是**夹具里的内存库**，非产线写路径。
+    {"rel": "apps/strategy/tests/test_crypto_pool.py", "sha12": "c4c6f5f5bab9", "kind": "executemany",
+     "reason": "自检夹具：往 `duckdb.connect()` 的**内存库**灌 crypto.kline 造 PIT 场景"},
+    {"rel": "apps/strategy/tests/test_crypto_pool.py", "sha12": "468f0c2b20a9", "kind": "executemany",
+     "reason": "自检夹具：内存库灌 crypto.symbol_meta（同上，同一夹具的第二张表）"},
+    {"rel": "apps/strategy/tests/test_reports.py", "sha12": "30c7795e6407", "kind": "executemany",
+     "reason": "同文件第 3 处（run_id/report_dir 用例）：仍是内存库造输入，非产线写路径"},
+    # `crypto_pool.py` 的 `--self-test` 夹具（同一份代码在 tests/ 与模块自检里各有一份）：
+    {"rel": "apps/strategy/crypto_pool.py", "sha12": "c4c6f5f5bab9", "kind": "executemany",
+     "reason": "`--self-test` 的合成库（`duckdb.connect()` 内存库造 crypto.kline），非产线写路径"},
+    {"rel": "apps/strategy/crypto_pool.py", "sha12": "468f0c2b20a9", "kind": "executemany",
+     "reason": "`--self-test` 的合成库（内存库灌 crypto.symbol_meta），非产线写路径"},
+    # 2026-10-27 C14（账本↔库逐日行数对账）新增的自检夹具：内存库造 import_log。
+    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "e116d6dfe6bf", "kind": "executemany",
+     "reason": "C14 自检夹具：`duckdb.connect()` 内存库灌 import_log 造账本场景，非产线写路径"},
+    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "2b577cd4f1d1", "kind": "executemany",
+     "reason": "C14 自检夹具：内存库造 kline(symbol,freq,ts) 造短存场景，非产线写路径"},
+    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "8f2761d2d292", "kind": "executemany",
+     "reason": "C14 自检夹具：内存库灌 kline（整日全缺用例），非产线写路径"},
 ]
 
 

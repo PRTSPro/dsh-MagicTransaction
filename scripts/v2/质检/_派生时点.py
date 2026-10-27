@@ -41,6 +41,14 @@ import re
 import sys
 from pathlib import Path
 
+# 🔴 GBK 控制台（计划任务/管道重定向）下打印 `⇒` 会 UnicodeEncodeError 崩掉 —— 已知陷阱 #14。
+# 2026-10-27 实测：`--selftest` 在门禁聚合器（判据自检.py）里跑时正是这么崩的。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
+
 _KNOWN_FLAGS = ("--selftest", "--help")
 CMD = "_派生时点"
 

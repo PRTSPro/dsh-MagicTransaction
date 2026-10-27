@@ -1,162 +1,162 @@
 {
-  "_schema": 1,
-  "_doc": "事实台账 —— 文档里反复出现的『结构计数/口径值』的单一正本。docs/skills 里凡出现这些值，必须与这里同值；值变了改这里一处，然后跑 `python scripts\\v2\\质检\\事实台账.py --漂移` 找出全部文案漂移处。新增事实见 references\\事实台账.md。",
-  "_维护规则": [
-    "值只由『权威来源』给出 —— 不允许从别的文档抄（那正是漂移的来源）",
-    "实测日期必填；口径未变而数字自然增长（体量/水位/快照份数）不必追，见 doc-sync SKILL 铁律 5",
-    "声明方（claims）是本仓内『会写这个数』的路径，只用于扫描收窄，不是白名单",
-    "退役/历史意义上的旧值必须用 note 说明，否则会被判漂移"
-  ],
-  "facts": {
-    "在役lake数": {
-      "value": 9,
-      "unit": "个",
-      "authority": "python -c \"import sys;sys.path.insert(0,r'E:\\A-data\\scripts\\v2');import lakedb;print([k for k in lakedb.LAKES])\"",
-      "authority_note": "LAKES 注册项 10 条，其中 bt 已退役（catalog 不存在）⇒ 在役 9：biz/fin/idx/pools/ind/crypto/ann/rep/fut",
-      "measured": "2026-10-14",
-      "claims": [
-        {
-          "file": "AGENTS.md",
-          "pattern": "(在役|在册)[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
-          "mode": "exact"
-        },
-        {
-          "file": ".agents/docs/投资系统总纲.md",
-          "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
-          "mode": "exact"
-        },
-        {
-          "file": ".agents/docs/备份体系.md",
-          "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
-          "mode": "exact"
-        },
-        {
-          "file": "README.md",
-          "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
-          "mode": "exact"
-        },
-        {
-          "file": ".agents/docs/高频任务配方.md",
-          "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
-          "mode": "exact"
-        }
-      ],
-      "known_legit": [
-        "备份体系.md 记录历史时点的『当时在役 5 lake / 2026-10-02 起为 6 个』—— 历史说明，不是漂移",
-        "备份体系.md『条目 0（在役库全 lake 化后仓库已无单体库）』—— 同名不同义，指的是单体库条目数",
-        "「第 7 个在役库」（公告库加入时的序号，历史陈述）",
-        "「第 8 个在役库」（研报库加入时的序号，历史陈述）",
-        "「在役第 6 个 lake」（加密库加入时的序号，历史陈述）",
-        "「在役第 7 个 lake」/「在役第 8 个 lake」（各自加入时的序号，历史陈述）",
-        "「在役 7 个 lake 全部随 light 档」旧口径转述（同句含『现行是』时为旧记）",
-        "「6 个在役 lake 挂载」（2026-10-05 时点的恢复演练结论，历史陈述）",
-        "「条目 0」（同名不同义：指单体库条目数，不是 lake 数）",
-        "「条目 0」（同名不同义：指『单体库条目数』=0，不是 lake 数）"
-      ],
-      "history": "2026-10-11 记为「停在 6、共 26 处」；2026-10-14 实测仍不一致：`在役 7 个 lake` 42 处/13 文件、`在役 7 库` 8 处、`在役 8 个 lake` 5 处、`在役九个` 1 处、`八个在役 lake` 1 处 —— 其中 7/8 均为旧值"
+ "_schema": 1,
+ "_doc": "事实台账 —— 文档里反复出现的『结构计数/口径值』的单一正本。docs/skills 里凡出现这些值，必须与这里同值；值变了改这里一处，然后跑 `python scripts\\v2\\质检\\事实台账.py --漂移` 找出全部文案漂移处。新增事实见 references\\事实台账.md。",
+ "_维护规则": [
+  "值只由『权威来源』给出 —— 不允许从别的文档抄（那正是漂移的来源）",
+  "实测日期必填；口径未变而数字自然增长（体量/水位/快照份数）不必追，见 doc-sync SKILL 铁律 5",
+  "声明方（claims）是本仓内『会写这个数』的路径，只用于扫描收窄，不是白名单",
+  "退役/历史意义上的旧值必须用 note 说明，否则会被判漂移"
+ ],
+ "facts": {
+  "在役lake数": {
+   "value": 9,
+   "unit": "个",
+   "authority": "python -c \"import sys;sys.path.insert(0,r'E:\\A-data\\scripts\\v2');import lakedb;print([k for k in lakedb.LAKES])\"",
+   "authority_note": "LAKES 注册项 10 条，其中 bt 已退役（catalog 不存在）⇒ 在役 9：biz/fin/idx/pools/ind/crypto/ann/rep/fut",
+   "measured": "2026-10-14",
+   "claims": [
+    {
+     "file": "AGENTS.md",
+     "pattern": "(在役|在册)[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+     "mode": "exact"
     },
-    "门禁域数": {
-      "value": 87,
-      "unit": "个",
-      "authority": "%PY% scripts\\v2\\质检\\门禁域清单生成.py --check  # 末行「✓ 门禁域清单与 GATES 一致（N 域）」里的 N 就是域数；不一致时 rc=1",
-      "authority_note": "门禁自身不硬编码域数（门禁.py 用 len(rows)/len(GATES)）。2026-10-26 实测 AST 解析 `门禁.py::GATES` = **83**（+本次新增的「CLI 统一入口」「台账体检」两域）。⚠️ 旧值 61 的权威命令是 `%PY% -c \"…\"` 那一串转义引号，**在 shell 下 rc=1 打不开**（DEF-20261026-26 的实锤：判据自己先坏了）。本值现由**门禁自身完整性 I4** 机械核对：`门禁.py --only <任一路径>` 启动时会比 `len(GATES)`，不一致当场 rc=1。",
-      "measured": 87,
-      "claims": [
-        {
-          "file": "README.md",
-          "pattern": "全项目门禁（\\*\\*(\\d+)\\s*个域"
-        },
-        {
-          "file": ".agents/docs/高频任务配方.md",
-          "pattern": "\\*\\*(\\d+)\\s*个域\\*\\*"
-        },
-        {
-          "file": ".agents/docs/投资系统总纲.md",
-          "pattern": "门禁\\s*(\\d+)\\s*域"
-        },
-        {
-          "file": ".agents/skills/data-cli/SKILL.md",
-          "pattern": "门禁\\.py --fast\\`?（\\*\\*(\\d+)\\s*个域"
-        },
-        {
-          "file": ".agents/docs/日更编排.md",
-          "pattern": "门禁全量（(\\d+)\\s*域"
-        }
-      ],
-      "history": "10-11 报告记『14/15/18/19/20/21 六种说法』；10-13 实测 34；2026-10-14 10:38 实测 36（--fast）；2026-10-19 实测 61 —— 台账自己停在 46，反把总纲的 50 报成漂移（判据先过期的实例）；**2026-10-26 实测 81 → 同日加两个域后 83**（DEF-20261026-26：台账停在 61 差 20 个域、且其 authority 命令 rc=1 打不开 —— 从此改由门禁 I4 自动核对）"
+    {
+     "file": ".agents/docs/投资系统总纲.md",
+     "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+     "mode": "exact"
     },
-    "池数": {
-      "value": 45,
-      "unit": "个",
-      "authority": "scripts\\md_tools\\target\\release\\strategy.exe pool list  # 数据行数（表头+分隔线各 1 行）",
-      "authority_note": "2026-10-14 实测 47 行输出 ⇒ 45 池；文档多处仍写 44（2026-10-11 值）",
-      "measured": "2026-10-14",
-      "claims": [
-        {
-          "file": ".agents/docs/ETF域迁移与池子系统.md",
-          "pattern": "实测 (\\d+) 池\\*\\*"
-        },
-        {
-          "file": ".agents/docs/投资系统总纲.md",
-          "pattern": "在役\\s*\\d+\\s*池",
-          "mode": "exact"
-        },
-        {
-          "file": "AGENTS.md",
-          "pattern": "在役\\s*\\d+\\s*池",
-          "mode": "exact"
-        }
-      ],
-      "known_legit": [
-        "『首批 etf_all/etf_liquid/etf_industry』等池名枚举不是计数，模式已用『在役 N 池』限定"
-      ],
-      "history": "2026-10-11 实测 44；2026-10-14 实测 45（新增池）"
+    {
+     "file": ".agents/docs/备份体系.md",
+     "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+     "mode": "exact"
     },
-    "技能数": {
-      "value": 22,
-      "unit": "个",
-      "authority": "Get-ChildItem E:\\A-data\\.agents\\skills -Directory  # 每个目录一个技能（SKILL.md 存在于全部）",
-      "authority_note": ".agents\\README.md 技能表与 AGENTS.md 技能清单段必须同值；技能体检.py 校验 name=目录名",
-      "measured": "2026-10-18",
-      "claims": [],
-      "coverage_note": "技能清单以『名字枚举』形式书写，没有可靠的数字锚 → 本事实**不做数字扫描**，靠 .agents\\README.md 与 AGENTS.md 两处清单逐名对照（属人工判据）"
+    {
+     "file": "README.md",
+     "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+     "mode": "exact"
     },
-    "git跟踪md数": {
-      "value": 131,
-      "unit": "篇",
-      "authority": "git -c core.quotePath=false ls-files '*.md'",
-      "authority_note": "doc-sync 的分工与工作量估算基准；2026-10-02 文档同步曾记『97 篇』，2026-10-14 上午记 128 篇",
-      "measured": "2026-10-14",
-      "decay": "grows",
-      "claims": []
-    },
-    "SKILL行数上限": {
-      "value": 120,
-      "unit": "行",
-      "authority": "scripts\\v2\\质检\\技能体检.py 的 MAX_LINES 常量",
-      "authority_note": "三处口径已统一（AGENTS.md / 技能体检.py / 技能体系.md）；历史上曾出现 ≤100 / 120 两种写法",
-      "measured": "2026-10-14",
-      "claims": [
-        {
-          "file": "AGENTS.md",
-          "pattern": "上限\\s*\\d+\\s*行",
-          "mode": "exact"
-        },
-        {
-          "file": ".agents/docs/技能体系.md",
-          "pattern": "上限\\s*\\d+\\s*行",
-          "mode": "exact"
-        }
-      ]
-    },
-    "xdxr事件行数": {
-      "value": 66867,
-      "unit": "条",
-      "authority": "duckdb: SELECT count(*) FROM read_parquet('E:/A-data/parquet_v2/xdxr/*.parquet')",
-      "authority_note": "随日更/回补增长 ⇒ 数字增长不必追（见 doc-sync SKILL 铁律 5）；只有口径变（列名/过滤规则）才需全链路改",
-      "measured": "2026-10-03",
-      "decay": "grows",
-      "claims": []
+    {
+     "file": ".agents/docs/高频任务配方.md",
+     "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+     "mode": "exact"
     }
+   ],
+   "known_legit": [
+    "备份体系.md 记录历史时点的『当时在役 5 lake / 2026-10-02 起为 6 个』—— 历史说明，不是漂移",
+    "备份体系.md『条目 0（在役库全 lake 化后仓库已无单体库）』—— 同名不同义，指的是单体库条目数",
+    "「第 7 个在役库」（公告库加入时的序号，历史陈述）",
+    "「第 8 个在役库」（研报库加入时的序号，历史陈述）",
+    "「在役第 6 个 lake」（加密库加入时的序号，历史陈述）",
+    "「在役第 7 个 lake」/「在役第 8 个 lake」（各自加入时的序号，历史陈述）",
+    "「在役 7 个 lake 全部随 light 档」旧口径转述（同句含『现行是』时为旧记）",
+    "「6 个在役 lake 挂载」（2026-10-05 时点的恢复演练结论，历史陈述）",
+    "「条目 0」（同名不同义：指单体库条目数，不是 lake 数）",
+    "「条目 0」（同名不同义：指『单体库条目数』=0，不是 lake 数）"
+   ],
+   "history": "2026-10-11 记为「停在 6、共 26 处」；2026-10-14 实测仍不一致：`在役 7 个 lake` 42 处/13 文件、`在役 7 库` 8 处、`在役 8 个 lake` 5 处、`在役九个` 1 处、`八个在役 lake` 1 处 —— 其中 7/8 均为旧值"
+  },
+  "门禁域数": {
+   "value": 87,
+   "unit": "个",
+   "authority": "%PY% scripts\\v2\\质检\\门禁域清单生成.py --check  # 末行「✓ 门禁域清单与 GATES 一致（N 域）」里的 N 就是域数；不一致时 rc=1",
+   "authority_note": "门禁自身不硬编码域数（门禁.py 用 len(rows)/len(GATES)）。2026-10-26 实测 AST 解析 `门禁.py::GATES` = **83**（+本次新增的「CLI 统一入口」「台账体检」两域）。⚠️ 旧值 61 的权威命令是 `%PY% -c \"…\"` 那一串转义引号，**在 shell 下 rc=1 打不开**（DEF-20261026-26 的实锤：判据自己先坏了）。本值现由**门禁自身完整性 I4** 机械核对：`门禁.py --only <任一路径>` 启动时会比 `len(GATES)`，不一致当场 rc=1。",
+   "measured": "2026-10-27",
+   "claims": [
+    {
+     "file": "README.md",
+     "pattern": "全项目门禁（\\*\\*(\\d+)\\s*个域"
+    },
+    {
+     "file": ".agents/docs/高频任务配方.md",
+     "pattern": "\\*\\*(\\d+)\\s*个域\\*\\*"
+    },
+    {
+     "file": ".agents/docs/投资系统总纲.md",
+     "pattern": "门禁\\s*(\\d+)\\s*域"
+    },
+    {
+     "file": ".agents/skills/data-cli/SKILL.md",
+     "pattern": "门禁\\.py --fast\\`?（\\*\\*(\\d+)\\s*个域"
+    },
+    {
+     "file": ".agents/docs/日更编排.md",
+     "pattern": "门禁全量（(\\d+)\\s*域"
+    }
+   ],
+   "history": "10-11 报告记『14/15/18/19/20/21 六种说法』；10-13 实测 34；2026-10-14 10:38 实测 36（--fast）；2026-10-19 实测 61 —— 台账自己停在 46，反把总纲的 50 报成漂移（判据先过期的实例）；**2026-10-26 实测 81 → 同日加两个域后 83**（DEF-20261026-26：台账停在 61 差 20 个域、且其 authority 命令 rc=1 打不开 —— 从此改由门禁 I4 自动核对）"
+  },
+  "池数": {
+   "value": 45,
+   "unit": "个",
+   "authority": "scripts\\md_tools\\target\\release\\strategy.exe pool list  # 数据行数（表头+分隔线各 1 行）",
+   "authority_note": "2026-10-14 实测 47 行输出 ⇒ 45 池；文档多处仍写 44（2026-10-11 值）",
+   "measured": "2026-10-14",
+   "claims": [
+    {
+     "file": ".agents/docs/ETF域迁移与池子系统.md",
+     "pattern": "实测 (\\d+) 池\\*\\*"
+    },
+    {
+     "file": ".agents/docs/投资系统总纲.md",
+     "pattern": "在役\\s*\\d+\\s*池",
+     "mode": "exact"
+    },
+    {
+     "file": "AGENTS.md",
+     "pattern": "在役\\s*\\d+\\s*池",
+     "mode": "exact"
+    }
+   ],
+   "known_legit": [
+    "『首批 etf_all/etf_liquid/etf_industry』等池名枚举不是计数，模式已用『在役 N 池』限定"
+   ],
+   "history": "2026-10-11 实测 44；2026-10-14 实测 45（新增池）"
+  },
+  "技能数": {
+   "value": 22,
+   "unit": "个",
+   "authority": "Get-ChildItem E:\\A-data\\.agents\\skills -Directory  # 每个目录一个技能（SKILL.md 存在于全部）",
+   "authority_note": ".agents\\README.md 技能表与 AGENTS.md 技能清单段必须同值；技能体检.py 校验 name=目录名",
+   "measured": "2026-10-18",
+   "claims": [],
+   "coverage_note": "技能清单以『名字枚举』形式书写，没有可靠的数字锚 → 本事实**不做数字扫描**，靠 .agents\\README.md 与 AGENTS.md 两处清单逐名对照（属人工判据）"
+  },
+  "git跟踪md数": {
+   "value": 131,
+   "unit": "篇",
+   "authority": "git -c core.quotePath=false ls-files '*.md'",
+   "authority_note": "doc-sync 的分工与工作量估算基准；2026-10-02 文档同步曾记『97 篇』，2026-10-14 上午记 128 篇",
+   "measured": "2026-10-14",
+   "decay": "grows",
+   "claims": []
+  },
+  "SKILL行数上限": {
+   "value": 120,
+   "unit": "行",
+   "authority": "scripts\\v2\\质检\\技能体检.py 的 MAX_LINES 常量",
+   "authority_note": "三处口径已统一（AGENTS.md / 技能体检.py / 技能体系.md）；历史上曾出现 ≤100 / 120 两种写法",
+   "measured": "2026-10-14",
+   "claims": [
+    {
+     "file": "AGENTS.md",
+     "pattern": "上限\\s*\\d+\\s*行",
+     "mode": "exact"
+    },
+    {
+     "file": ".agents/docs/技能体系.md",
+     "pattern": "上限\\s*\\d+\\s*行",
+     "mode": "exact"
+    }
+   ]
+  },
+  "xdxr事件行数": {
+   "value": 66867,
+   "unit": "条",
+   "authority": "duckdb: SELECT count(*) FROM read_parquet('E:/A-data/parquet_v2/xdxr/*.parquet')",
+   "authority_note": "随日更/回补增长 ⇒ 数字增长不必追（见 doc-sync SKILL 铁律 5）；只有口径变（列名/过滤规则）才需全链路改",
+   "measured": "2026-10-03",
+   "decay": "grows",
+   "claims": []
   }
+ }
 }
