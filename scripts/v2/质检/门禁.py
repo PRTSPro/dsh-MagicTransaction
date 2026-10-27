@@ -132,6 +132,14 @@ GATES = [
     #    秒级面板背不动），而 `build-biz --auto` 的 P 集合是**全历史** ⇒ 同一件事两个口径
     #    （"status 绿、build-biz 还有活"）。本条用**非归档月的全历史日文件** vs `biz.import_log`
     #    对账（0.8s；归档月跳过=已知限制，`--archived` 才读 213 个包、分钟级、一次性用）。
+    # 🔴 2026-10-27（DEF-20261027-09）：**策略死参数**（缺省 WARN，--strict 才 FAIL）。
+    #    起因：`crypto_magic_r1.py` 声明 `depth_prio` 但 SQL 从不读 ⇒ `=1` 与 `=0` 生成的
+    #    signals SQL 逐字节相同、回测 perf 逐位相同 ⇒ "旋钮转不动"却看不出来。
+    #    判法保守（字面只出现一次 ⇒ 死参数），已排除 5 类误报（引擎读的参数）；
+    #    存量策略的死参数属"看见它"，不卡日更 ⇒ 缺省 WARN。
+    ("策略死参数", [str(ROOT / "scripts" / "v2" / "质检" / "策略死参数.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "CONFIG.params 声明了但文件里没人读的键（缺省 WARN；--strict 判红）", True),
     ("待处理日全集", [str(ROOT / "scripts" / "v2" / "质检" / "待处理日全集.py")],
      str(ROOT / "scripts" / "v2" / "质检"),
      "非归档月全历史：事实层日文件 − import_log（与 build-biz --auto 的 P 集合同源）", True),
