@@ -65,16 +65,31 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
         out.append({"id": cid, "name": name, "ok": bool(ok), "detail": detail})
 
     # ── C2 bar 新鲜（不依赖台账，最先查）──
-    bar_file = sd / "intraday_last_bar"
-    last_bar = None
-    try:
-        last_bar = int(bar_file.read_text(encoding="utf-8").strip())
-        age_ms = now - last_bar
+    # 🔴 两种引擎的状态文件名不同（`intraday.py` = `intraday_last_bar`，
+    #    `magic.py` = `magic_last_bar`）—— 取**存在且最新**的那个，
+    #    否则切到 magic 模式后 C2 会一直报"读不到"（假红，2026-10-27 切引擎时踩到）。
+    bar_file, last_bar, best = None, None, -1
+    for cand in (sd / "intraday_last_bar", sd / "magic_last_bar"):
+        try:
+            v = int(cand.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            continue
+        if v > best:
+            best, bar_file, last_bar = v, cand, v
+    if bar_file is None:
+        add("C2", "bar 新鲜", False,
+            f"读不到 intraday_last_bar / magic_last_bar（{sd}）")
+    else:
+        # 🔴 **判据基准是 bar 的「收盘时刻」，不是「开盘时刻」**（2026-10-27 修）：
+        #    两个引擎存的都是 bar 的 **open_ms**（`<engine>_last_bar`）。
+        #    一根 5m bar 在 open+5min 才收盘、才能被处理 ⇒ 用 open 直接比"距今"
+        #    会**恒定多算 5 分钟**，把正常状态判成红（实测 07:49 时 last_bar=07:40
+        #    被算成 558s，而它 07:45 才收盘、实际只"老"了 4 分钟）。
+        closed_ms = last_bar + BAR_MS
+        age_ms = now - closed_ms
         add("C2", "bar 新鲜", age_ms <= STALE_LIMIT_MS,
-            f"最后处理 bar {_iso(last_bar)}，距今 {age_ms/1000:.0f}s"
-            f"（上限 {STALE_LIMIT_MS/1000:.0f}s）")
-    except Exception as e:                                # noqa: BLE001
-        add("C2", "bar 新鲜", False, f"读不到 {bar_file}：{type(e).__name__}: {e}")
+            f"{bar_file.name} 最后处理 bar {_iso(last_bar)}（{_iso(closed_ms)} 收盘），"
+            f"距今 {age_ms/1000:.0f}s（上限 {STALE_LIMIT_MS/1000:.0f}s）")
 
     # ── C3 对账 ──
     rec_file = sd / "reconcile.json"
@@ -114,9 +129,16 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
                 t0 = datetime.strptime(str(rows[1][0])[:19], fmt)
                 gap = (t1 - t0).total_seconds()
                 last_age = (datetime.now(timezone.utc).replace(tzinfo=None) - t1).total_seconds()
-                ok = gap <= HEARTBEAT_LIMIT_S and last_age <= 3 * HEARTBEAT_LIMIT_S
+                # 🔴 **心跳阈值按引擎自适应**（2026-10-27）：
+                #    `intraday` 一轮 ~4s ⇒ 60s 节拍，90s 阈值够；
+                #    `magic` 一轮 8~15s（拉 40 只 × 1000 根），偶发令牌桶等待会拖到 100s+
+                #    ⇒ 用同一 90s 会把正常轮次判红。取 `HEARTBEAT_LIMIT_S`（默认）与
+                #    环境变量 `ADATA_SELFCHECK_HEARTBEAT_S` 的较大者，由部署侧按引擎定。
+                limit_s = max(HEARTBEAT_LIMIT_S,
+                              int(os.environ.get("ADATA_SELFCHECK_HEARTBEAT_S") or 0))
+                ok = gap <= limit_s and last_age <= 3 * limit_s
                 add("C1", "心跳", ok,
-                    f"最近两跳间隔 {gap:.0f}s（上限 {HEARTBEAT_LIMIT_S}s），"
+                    f"最近两跳间隔 {gap:.0f}s（上限 {limit_s}s），"
                     f"最后一跳距今 {last_age:.0f}s")
         except Exception as e:                            # noqa: BLE001
             add("C1", "心跳", False, f"{type(e).__name__}: {str(e)[:80]}")

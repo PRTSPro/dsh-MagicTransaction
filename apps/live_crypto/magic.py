@@ -79,28 +79,29 @@ def klines_to_frame(rows_by_sym: dict[str, list], *, now_ms: int) -> "Any":
     转成 `BAR_COLUMNS` 口径的 DataFrame（**只留已收盘 bar**）。
 
     币安 klines 行格式（USDⓈ-M）：
-        [0] openTime  [1] open  [2] high  [3] low  [4] close
-        [5] volume    [6] closeTime  [7] quoteAssetVolume  …
-    `time` 用 **openTime**（与回测 bars 同义）；`amount` 用 **quoteAssetVolume**。
+    ⚠️ **`fetch_bars` 返回的已经是解析好的 dict**（`{t,o,h,l,c,v,ct,amt}`），
+    **不是**币安原始 klines 数组 —— 2026-10-27 部署时踩过：
+    按 `r[6]` 取值报 `KeyError: 6`（dict 没有整数键）。
+    `time` 用 **openTime**（与回测 bars 同义）；`amount` 用 `amt` = quoteAssetVolume。
     """
     import pandas as pd                                # noqa: PLC0415
 
     recs = []
-    for sym, rows in rows_by_sym.items():
-        for r in rows or []:
+    for sym, bars in rows_by_sym.items():
+        for b in bars or []:
             try:
-                close_ms = int(r[6])
-                if close_ms > now_ms:               # 🔴 未收盘的不要（前视）
+                if int(b.get("ct") or 0) > now_ms:      # 🔴 未收盘的不要（前视）
                     continue
                 recs.append({
                     "ts_code": sym,
-                    "time": datetime.fromtimestamp(int(r[0]) / 1000, tz=timezone.utc)
+                    "time": datetime.fromtimestamp(int(b["t"]) / 1000, tz=timezone.utc)
                             .replace(tzinfo=None),
-                    "open": float(r[1]), "high": float(r[2]),
-                    "low": float(r[3]), "close": float(r[4]),
-                    "vol": float(r[5]), "amount": float(r[7]),
+                    "open": float(b["o"]), "high": float(b["h"]),
+                    "low": float(b["l"]), "close": float(b["c"]),
+                    "vol": float(b.get("v") or 0.0),
+                    "amount": float(b.get("amt") or 0.0),
                 })
-            except (IndexError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError):
                 continue
     if not recs:
         return pd.DataFrame(columns=["ts_code", "time", "open", "high", "low",
@@ -179,6 +180,155 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
             "rows": int(n_rows), "seconds": round(time.time() - t0, 2)}
 
 
+def _st_snapshot(client) -> None:
+    """只读账户并写一条 `equity` 心跳（不下单、不碰 bar 闸）。早退路径专用。"""
+    from . import ledger as led_mod                     # noqa: PLC0415
+    try:
+        st = _state()
+        led = led_mod.Ledger((st / "ledger.duckdb") if st else led_mod.default_path())
+        acct = client.account()
+        led.snapshot_account(
+            equity=float(acct.get("totalMarginBalance") or acct.get("totalWalletBalance") or 0),
+            wallet=float(acct.get("totalWalletBalance") or 0),
+            available=float(acct.get("availableBalance") or 0),
+            unrealized=float(acct.get("totalUnrealizedProfit") or 0),
+            margin_used=float(acct.get("totalPositionInitialMargin") or 0),
+            positions=[])
+    except Exception:                                    # noqa: BLE001
+        pass                                             # 心跳失败不阻断本轮
+
+
+def run_round(*, env: str = "testnet", strategy_path: str | None = None,
+              dry_run: bool = False, limit: int = DEFAULT_LIMIT) -> dict:
+    """一轮完整执行：拉 bars → 算目标 → 差额下单 → 台账 → 对账。
+
+    与 `tick.run_round` 的分工：**目标来源不同**（这里调策略自己的 `signals()`，
+    取 5m 目标权重），**执行部分完全同款**（`executor.plan_orders` + `execute`）。
+
+    🔴 **bar 幂等闸**（`<state>/magic_last_bar`）：同一根 5m bar 只处理一次。
+    与 `intraday.py` 同款 —— 否则 60s 调度会在同一根 bar 上重复下单。
+    """
+    from . import executor as ex                        # noqa: PLC0415
+    from . import ledger as led_mod                     # noqa: PLC0415
+    from . import risk as risk_mod                      # noqa: PLC0415
+    from .binance_um import UmClient                    # noqa: PLC0415
+    from .intraday import _iso, _reconcile, _utc_date, fetch_bars, load_spec  # noqa: PLC0415
+    from .tick import _price_of, sync_fills, top_liquid_symbols        # noqa: PLC0415
+
+    t0 = time.time()
+    st = _state()
+    prof = (os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip()
+    limits = risk_mod.RiskLimits.from_env()   # 与 tick 同款
+    exec_on = (os.environ.get("ADATA_CRYPTO_EXEC") or "").strip().lower() == "on"
+    out: dict[str, Any] = {"schema": 1, "ok": True, "env": env, "engine": "magic",
+                           "dry_run": bool(dry_run), "exec_on": exec_on,
+                           "risk_profile": prof}
+
+    spec = load_spec(strategy_path)
+    out["strategy"] = spec["name"]
+    # `budget_s=300` + `bucket=make_bucket()`：与 `intraday.py` 同款。
+    # 缺省 120s 预算撑不住 40 只 klines（2026-10-27 实测：`limit=1000` 时
+    # 报 `weight 令牌桶等待 117.1s 超出本轮预算（剩 33.8s）`）；
+    # `make_bucket()` 在**共享出口 IP**（我们走自建 VLESS 节点）下不采信 IP 级用量校准 ——
+    # 否则别人的流量会把我们的桶吃光（实测就是这个现象）。
+    from .intraday import make_bucket                   # noqa: PLC0415
+    client = UmClient(env=env, recv_window_ms=60_000, budget_s=300.0,
+                      bucket=make_bucket())
+    bars_by_sym, meta = fetch_bars(client, spec["symbols"], INTERVAL, limit=limit)
+    now_ms = int(time.time() * 1000)
+    df = klines_to_frame(bars_by_sym, now_ms=now_ms)
+    cur_bar_ms = int(df["time"].max().replace(tzinfo=timezone.utc).timestamp() * 1000) \
+        if len(df) else 0
+    out["bars"] = {"symbols": len(bars_by_sym), "rows": len(df),
+                   "errors": meta.get("errors") or {}, "limit": limit}
+    out["cur_bar"] = {"open_ms": cur_bar_ms, "iso": _iso(cur_bar_ms) if cur_bar_ms else None}
+
+    # ── bar 幂等闸 ──
+    stamp = st / "magic_last_bar"
+    try:
+        last = int(stamp.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        last = 0
+    if cur_bar_ms and cur_bar_ms <= last and not dry_run:
+        # 🔴 **早退也要写心跳**（2026-10-27 实测）：`selfcheck` 的 C1 判「台账 `equity`
+        #    两条记录的间隔」，而本函数原先在早退时不写 equity ⇒ 心跳变成**每 5 分钟一条**
+        #    （只有新 bar 才写）⇒ C1 恒红（实测 273s > 180s）。
+        #    代价：每轮多一次 `account()`（weight 5），60 秒一轮 ⇒ 5 weight/min，可忽略。
+        _st_snapshot(client)
+        out.update({"skipped": True,
+                    "reason": f"bar {_iso(cur_bar_ms)} 已处理（快路径，未拉行情）"})
+        out["seconds"] = round(time.time() - t0, 2)
+        return out
+
+    res = targets_from_bars(df, str(strategy_path), st / "magic_work")
+    out.update({"targets": res["targets"], "as_of": res["as_of"],
+                "gross": res["gross"], "targets_seconds": res["seconds"]})
+
+    led = led_mod.Ledger((st / "ledger.duckdb") if st else led_mod.default_path())
+    acct = client.account()
+    positions = client.position_risk()
+    equity = float(acct.get("totalMarginBalance") or acct.get("totalWalletBalance") or 0)
+    out["account"] = {"equity": equity,
+                      "wallet": float(acct.get("totalWalletBalance") or 0),
+                      "available": float(acct.get("availableBalance") or 0),
+                      "margin_used": float(acct.get("totalPositionInitialMargin") or 0)}
+    led.snapshot_account(equity=equity,
+                         wallet=out["account"]["wallet"],
+                         available=out["account"]["available"],
+                         unrealized=float(acct.get("totalUnrealizedProfit") or 0),
+                         margin_used=out["account"]["margin_used"],
+                         positions=[{"symbol": p.get("symbol"),
+                                     "amt": p.get("positionAmt"),
+                                     "entry_price": p.get("entryPrice"),
+                                     "mark_price": p.get("markPrice"),
+                                     "unrealized": p.get("unRealizedProfit"),
+                                     "leverage": p.get("leverage"),
+                                     "margin": p.get("positionInitialMargin")}
+                                    for p in positions
+                                    if float(p.get("positionAmt") or 0) != 0])
+
+    tgts = res["targets"]
+    if exec_on:
+        px = _price_of(client, list(tgts))
+        plans = ex.plan_orders(tgts, equity=equity, positions=positions,
+                               price_of=px, limits=limits)
+        allowed = top_liquid_symbols(client, limits.top_n)
+        out["allowed_symbols"] = {"n": len(allowed), "top": sorted(allowed)[:5]}
+        r = ex.execute(plans, client=client, ledger=led, limits=limits,
+                       utc_date=_utc_date(now_ms), dry_run=dry_run,
+                       allowed_symbols=allowed)
+        out["exec"] = {"summary": r.summary(), "placed": r.placed,
+                       "rejected": r.rejected, "failed": r.failed, "skipped": r.skipped}
+    else:
+        out["exec"] = {"note": "ADATA_CRYPTO_EXEC != on ⇒ 本轮不下单（只对账）"}
+
+    syms = sorted({*(p.get("symbol") for p in positions
+                     if float(p.get("positionAmt") or 0) != 0),
+                   *tgts.keys(),
+                   *(o.get("symbol") for o in led.recent_orders() if o.get("symbol"))})
+    out["fills_sync"] = sync_fills(client, led, [s for s in syms if s], days=1)
+
+    if not dry_run:
+        stamp.write_text(str(cur_bar_ms), encoding="utf-8")
+    try:
+        out["reconcile"] = _reconcile(client, led, spec, env=env,
+                                      symbols=sorted(tgts))
+    except Exception as e:                              # noqa: BLE001
+        out["reconcile"] = {"error": f"{type(e).__name__}: {str(e)[:120]}"}
+    try:
+        led.record_run(date=_utc_date(now_ms),
+                       strategy=f"{spec['name']}({INTERVAL})",
+                       verdict="OK",
+                       summary={"targets": len(tgts),
+                                "placed": len((out.get("exec") or {}).get("placed") or []),
+                                "risk_profile": prof, "dry_run": bool(dry_run or not exec_on)},
+                       seconds=time.time() - t0)
+    except Exception:                                   # noqa: BLE001
+        pass
+    out["seconds"] = round(time.time() - t0, 2)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="live_crypto.magic",
@@ -187,33 +337,38 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--env", default="testnet", help="testnet | live")
     ap.add_argument("--limit", type=int, default=DEFAULT_LIMIT,
                     help=f"每只标的拉多少根 5m（默认 {DEFAULT_LIMIT}，币安上限 1500）")
-    ap.add_argument("--dry-run", action="store_true", help="只算目标，不下单")
+    ap.add_argument("--dry-run", action="store_true", help="只算目标，不下单、不推进 bar 闸")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
-    # 只算目标（本轮先交付这一步；下单在 tick 侧接 executor，见 run_round）
-    from .binance_um import UmClient                       # noqa: PLC0415
-    from .intraday import fetch_bars, load_spec            # noqa: PLC0415
-
-    spec = load_spec(a.strategy)
-    client = UmClient(env=a.env)
-    bars_by_sym, meta = fetch_bars(client, spec["symbols"], INTERVAL, limit=a.limit)
-    now_ms = int(time.time() * 1000)
-    df = klines_to_frame(bars_by_sym, now_ms=now_ms)
-    res = targets_from_bars(df, a.strategy, _state() / "magic_work")
-    out = {"schema": 1, "ok": True, "strategy": spec["name"], "env": a.env,
-           "bars": {"symbols": len(bars_by_sym), "rows": len(df),
-                    "errors": len(meta.get("errors") or {}), "limit": a.limit},
-           **res}
+    res = run_round(env=a.env, strategy_path=a.strategy,
+                    dry_run=a.dry_run, limit=a.limit)
     if a.json:
-        print(json.dumps(out, ensure_ascii=False, default=str))
+        print(json.dumps(res, ensure_ascii=False, default=str))
     else:
-        print(f"=== {spec['name']} {INTERVAL} · as_of {res['as_of']} ===")
-        print(f"bars {len(df)} 行 / {len(bars_by_sym)} 只（错误 {len(meta.get('errors') or {})}）")
-        print(f"目标 {len(res['targets'])} 只  gross={res['gross']}  ({res['seconds']}s)")
-        for s, w in sorted(res["targets"].items(), key=lambda x: -abs(x[1]))[:10]:
+        print(f"=== {res.get('strategy')} {INTERVAL} · bar {res.get('cur_bar', {}).get('iso')} "
+              f"· env={res['env']} · exec={'on' if res['exec_on'] else 'off'}"
+              f"{'·dry' if res['dry_run'] else ''} ===")
+        if res.get("skipped"):
+            print(f"  [skip] {res['reason']}")
+            return 0
+        acct = res.get("account") or {}
+        print(f"权益 {acct.get('equity')}  可用 {acct.get('available')}  "
+              f"保证金占用 {acct.get('margin_used')}")
+        print(f"行情 {res['bars']['symbols']} 只 · {res['bars']['rows']} 根"
+              f"（错误 {len(res['bars']['errors'])}）")
+        print(f"目标 {len(res.get('targets') or {})} 只  gross={res.get('gross')}")
+        for s, w in sorted((res.get("targets") or {}).items(), key=lambda x: -abs(x[1]))[:8]:
             print(f"  {s:14s} {w:+.4f}")
-    return 0
+        e = res.get("exec") or {}
+        if e.get("summary"):
+            print(f"下单 {e['summary']}")
+        elif e.get("note"):
+            print(f"  {e['note']}")
+        rec = res.get("reconcile") or {}
+        print(f"对账 {rec.get('verdict')}({rec.get('n_anomalies')})")
+        print(f"用时 {res['seconds']}s")
+    return 0 if res.get("ok") else 1
 
 
 if __name__ == "__main__":

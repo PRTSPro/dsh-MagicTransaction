@@ -217,7 +217,12 @@ def fetch_bars(client: UmClient, symbols: list[str], interval: str,
                         continue
                     bars.append({"t": int(r[0]), "o": float(r[1]), "h": float(r[2]),
                                  "l": float(r[3]), "c": float(r[4]), "v": float(r[5]),
-                                 "ct": ct})
+                                 "ct": ct,
+                                 # 成交额（币安 klines 第 8 列 quoteAssetVolume）。
+                                 # 2026-10-27 加：`magic.py` 的多腿策略要用它算 4h 桶成交额
+                                 # （`sum(amount) AS amt4` + `volx` 闸门）。
+                                 # `intraday.py` 自己不消费这个字段 —— 加它是**纯增量**，行为不变。
+                                 "amt": (float(r[7]) if len(r) > 7 else 0.0)})
                 except (IndexError, TypeError, ValueError):
                     continue
             bars.sort(key=lambda b: b["t"])

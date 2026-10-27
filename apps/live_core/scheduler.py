@@ -151,6 +151,30 @@ def _crypto_intraday_tick(st: Path, dry: bool) -> None:
     _run(cmd, st, "crypto.intraday", timeout=240.0)
 
 
+def _crypto_magic_tick(st: Path, dry: bool) -> None:
+    """**5m 目标权重**一轮（`ADATA_CRYPTO_MODE=magic`，2026-10-27 新增）。
+
+    给 `crypto_magic_r1_b` 这类**多腿 5m 目标权重**策略用（恐慌反转 + 布林上/下轨）。
+    与 `intraday` 的分工：
+    * `intraday` = **事件制**（每笔自带生命周期，`sl/trail/expiry`）；
+    * `magic`    = **目标权重制**（每根 bar 算一次目标，与持仓比差额下单）。
+    两者都是 5m、都用引擎自己的 `<state>/*_last_bar` 幂等闸。
+
+    安全边界与 intraday 同款：`ADATA_CRYPTO_EXEC != on` ⇒ 只算不下单；
+    风控档由 `risk.RiskLimits.from_env()` + `risk.guard_profile()` 卡（`intraday` 档 testnet-only）。
+    """
+    py = os.environ.get("ADATA_PY") or sys.executable
+    strat = os.environ.get("ADATA_CRYPTO_STRATEGY_FILE") or ""
+    cmd = [py, "-m", "live_crypto.magic",
+           "--env", os.environ.get("BINANCE_ENV", "testnet"),
+           "--limit", os.environ.get("ADATA_CRYPTO_MAGIC_LIMIT", "1500")]
+    if strat:
+        cmd += ["--strategy", strat]
+    if dry:
+        cmd.append("--dry-run")
+    _run(cmd, st, "crypto.magic", timeout=300.0)
+
+
 def _crypto_tick(st: Path, dry: bool) -> None:
     """加密实盘：**每 N 分钟一轮**（对账为主），**下单只在 UTC 日首次**（日频调仓）。
 
@@ -165,8 +189,12 @@ def _crypto_tick(st: Path, dry: bool) -> None:
     if mode == "intraday":
         _crypto_intraday_tick(st, dry)
         return
+    if mode == "magic":
+        _crypto_magic_tick(st, dry)
+        return
     if mode != "daily":
-        _log(st, f"[crypto] 未知 ADATA_CRYPTO_MODE={mode!r}（daily|intraday）⇒ 本轮不跑")
+        _log(st, f"[crypto] 未知 ADATA_CRYPTO_MODE={mode!r}"
+                 f"（daily|intraday|magic）⇒ 本轮不跑")
         return
     interval_min = float(os.environ.get("ADATA_CRYPTO_RECONCILE_MIN", "15") or 15)
     stamp = st / "crypto_last_tick"
