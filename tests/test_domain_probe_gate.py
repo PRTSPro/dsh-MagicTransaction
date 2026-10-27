@@ -218,17 +218,44 @@ def main() -> int:
         ok("反例：同一策略只把该标的换成合法符号 ⇒ **不再**报「非法符号」（证明 rc=2 起因确实是它）",
            "非法符号" not in blob2 and SYM not in blob2, blob2[-300:])
 
-    print("== 4. 回退钉子：cli.py 的判域探针必须上抛 BadArgs ==")
+    print("== 4. 回退钉子：判域探针必须上抛 BadArgs（形态可迁移，语义不许回退） ==")
+    # 2026-10-27（Lead 合并 `cli_补丁` ①②后）：判据从 cli 的**内联写法**搬到了**单一来源**
+    # `sources.probe_bars_for_domain`。⇒ 本节按"两种合法形态"判，**只判语义**：
+    #   · 新形态：cli 调 `probe_bars_for_domain(...)` ⇒ 顺序钉子落在 sources 那个函数里；
+    #   · 旧形态：cli 内联 try/except ⇒ 顺序钉子落在 cli 的探针块里。
+    # 两种都不许出现"只有 `except Exception` 全吞"的那一种（那就是本单的病灶）。
     src = CLI.read_text(encoding="utf-8", errors="replace")
-    m = re.search(r"_eff_bars_for_domain = \(strs\[\"--bars\"\].*?\n(?=    fill_mode = )",
-                  src, re.S)
-    ok("能定位到判域探针块（源码结构没大改）", m is not None)
-    blk = m.group(0) if m else ""
-    _i_bad = blk.find("except BadArgs:")
-    _i_all = blk.find("except Exception:")
-    ok("探针块里有 `except BadArgs: raise`（本单的修复本体）", _i_bad >= 0, blk[:200])
-    ok("且它**先于** `except Exception`（顺序反了 = 又被全吞）",
-       0 <= _i_bad < _i_all if _i_all >= 0 else _i_bad >= 0, (_i_bad, _i_all))
+    _uses_helper = "probe_bars_for_domain" in src
+    ok("cli 的判域走**单一来源**（`sources.probe_bars_for_domain` 或内联上抛，二选一）",
+       _uses_helper or "except BadArgs:" in src, "既没调 helper 也没有 except BadArgs")
+    if _uses_helper:
+        _src2 = Path(r"E:\A-data\apps\strategy\sources.py").read_text(
+            encoding="utf-8", errors="replace")
+        # 只看**代码**：函数 docstring 里为了讲清病灶，原文引过旧的 `except Exception` 写法，
+        # 不剥掉会让"顺序钉子"读到 docstring 的那一处（第一版就踩了：bad=111867 > all=110947）。
+        _mfn = re.search(r"def probe_bars_for_domain\(.*?(?=\ndef |\Z)", _src2, re.S)
+        _blk = re.sub(r'r?""".*?"""', "", _mfn.group(0), flags=re.S) if _mfn else ""
+        ok("能定位 `sources.probe_bars_for_domain` 的代码体", bool(_blk), _mfn is None)
+        _i_bad = _blk.find("except BadArgs:")
+        _i_all = _blk.find("except Exception:")
+        ok("单一来源里 `except BadArgs: raise` 在（本单的修复本体）", _i_bad > 0, _blk[-260:])
+        ok("且它**先于** `except Exception`（顺序反了 = 又被全吞）",
+           0 < _i_bad < _i_all, (_i_bad, _i_all))
+        ok("cli 不再自带第二份探针实现（同一策略两处实现 = 漂移源）",
+           "_eff_bars_for_domain = (strs[\"--bars\"] or \"\").strip()" not in src)
+    else:
+        m = re.search(r"_eff_bars_for_domain = \(strs\[\"--bars\"\].*?\n(?=    fill_mode = )",
+                      src, re.S)
+        ok("能定位到判域探针块（源码结构没大改）", m is not None)
+        blk = m.group(0) if m else ""
+        _i_bad = blk.find("except BadArgs:")
+        _i_all = blk.find("except Exception:")
+        ok("探针块里有 `except BadArgs: raise`（本单的修复本体）", _i_bad >= 0, blk[:200])
+        ok("且它**先于** `except Exception`（顺序反了 = 又被全吞）",
+           0 <= _i_bad < _i_all if _i_all >= 0 else _i_bad >= 0, (_i_bad, _i_all))
+    ok("🔴 那条**确切的**病灶写法不在树上（`except Exception` 之后直接 `_eff_bars_for_domain = \"lake\"`）",
+       not re.search(r"except Exception:[^\n]*\n\s+_eff_bars_for_domain = \"lake\"", src),
+       "有人在 cli 里把它改回去了")
 
     print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 1 if FAIL else 0
