@@ -727,6 +727,34 @@ def _ledger_files_recent(n: int) -> list:
     return [t[2] for t in items[:max(int(n), 0)]]
 
 
+def exit_code(failed_any, pending_any, busy_any, yield_failed: bool = False) -> int:
+    """**整轮退出码**（纯函数，自检 ⑬g 钉死；缺陷单 DEF-20261027-08 验收 ③）。
+
+    | rc | 含义 | 变化 |
+    |:--|:--|:--|
+    | 0 | 全成功 | 不变 |
+    | 1 | **真失败**（`failed_any`）或撞锁（`busy_any`） | 不变 |
+    | 2 | bad_args（argparse 自己给，不经本函数） | 不变 |
+    | 3 | 让路失败 / 等不到空闲 / 内部错（`yield_failed`） | 不变 |
+    | **4** | **未跑完（verdict=PARTIAL）** | 🆕 2026-10-27 |
+
+    🔴 为什么把 PARTIAL 单列（老板 2026-10-27 令）：原先把「未跑完」和「真失败」都返回 1
+    ⇒ 计划任务看到的 `LastRC` 分不出"设计允许的滚动推进"与"坏了"；日志里 0 条 ERROR 而
+    rc 连续 24h 非 0，两边读出来的是相反结论（本单 §4 仪表失真）。
+    ⚠️ **不是放宽**：4 仍然**非 0** ⇒ 计划任务照样标红、门禁照旧判红；只是把两类分开。
+      真失败**优先级最高**（同时有真失败与未跑完 ⇒ 1，不许被 4 盖掉）。
+    """
+    if yield_failed:
+        return 3
+    if failed_any:
+        return 1
+    if pending_any:
+        return 4
+    if busy_any:
+        return 1
+    return 0
+
+
 def summarize(results: list) -> tuple[str, list, list, list, list]:
     """→ (verdict, failed_any, hard, warn)。
 
@@ -1467,6 +1495,29 @@ CRYPTO_SYMBOLS_EST = 525
 #: （1.24×）而实测覆盖率只有 20~45% —— 这就是"判据自己腐烂"的典型形态。
 CRYPTO_TAIL_DAYS = 1
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 🔴 2026-10-27（缺陷单 DEF-20261027-08 验收 ③）：**小时链单轮墙钟上限 1800s**
+#
+# 现场（本单 §1/§4）：`--phase crypto` 每轮实测 948~1696s **且**撞锁那轮 2412s
+#   （`机械_crypto_20261027-114014_busy.json`）—— 因为锁等待预算沿用全局 `--wait-writers=2400`
+#   而步超时 3000s ⇒ **结构上允许一轮跑到 ~5400s**，远超 1 小时节拍（`MultipleInstancesPolicy=
+#   IgnoreNew`：单轮 > 3600s 时下一小时的触发被**静默丢掉**，事后只看到"少了一轮"）。
+#
+# 新口径（三道闸，任一条回退 ⇒ 自检 ⑬f 当场红）：
+#   ① `crypto` phase 的**锁等待预算**收到 `CRYPTO_LOCK_WAIT_S`（240s）：等不到就以 rc=3 让路，
+#      一小时后再来 —— 不再用 40 分钟等一把锁（等锁 ≠ 干活，且台账上看不出"在等"）；
+#   ② c1 步超时 3000 → `CRYPTO_STEP_TIMEOUT_S`（1500s）；
+#   ③ c1 带 `--round-budget`（`加密日更.py`，本轮新增）：**整轮**预算 1400s，到点自停并写
+#      "未跑(预算)" 标记 ⇒ 记 PARTIAL（rc=4，见 `exit_code`）而不是被超时杀掉（rc=124 会被
+#      误判成"真失败"）。kline 排在最前 ⇒ 它的 400s 窗口不受影响（⑬e 容量模型照旧成立）。
+#   ⇒ 240 + 1500 = **1740 ≤ 1800**（⑬f 求和判据）。
+# ⚠️ 这三条**不是放宽**：判定口径（谁改回 3600 节拍内"能跑多久就跑多久"）只变紧；代价是
+#   每轮预算从"理论 2000s+"降到 1400s 的**确定性**，多出来的工作留给下一轮（滚动推进本来就是设计）。
+CRYPTO_ROUND_MAX_S = 1800
+CRYPTO_LOCK_WAIT_S = 240
+CRYPTO_STEP_TIMEOUT_S = 1500
+CRYPTO_ROUND_BUDGET_S = 1400
+
 
 def crypto_round_plan(now: datetime | None = None) -> tuple[str, str, str]:
     """本轮 crypto 的 `(start, end, freqs_csv)` —— **一次解析、c1/c1b 共用**（纯函数，自检可注入 `now`）。
@@ -1543,8 +1594,11 @@ def build_steps(phase: str, day: str, today: str):
             ("c1", "加密取数（只落原始层 · --raw-only）",
              P("落地", "加密日更.py") + ["--symbols", "all", "--freqs", _cf,
                                           "--start", _cs, "--end", _ce,
-                                          "--budget", "400", "--pause", "0.15", "--raw-only"],
-             [], False, 3000),
+                                          "--budget", "400", "--pause", "0.15", "--raw-only",
+                                          # 🔴 DEF-20261027-08 ③：整轮墙钟预算（到点自停 + 写
+                                          #    「未跑(预算)」标记 ⇒ PARTIAL，而不是被步超时杀掉）
+                                          "--round-budget", str(CRYPTO_ROUND_BUDGET_S)],
+             [], False, CRYPTO_STEP_TIMEOUT_S),
             # ── 🔴 2026-10-20 老板令：**每小时的机械只落原始层**，入库/归档/质检全部移出 ────────
             # 原阶段二（c1b `--from-raw` 入库）在这里，2026-10-20 起移到 `cryptonight` phase
             # （23:00 质检任务调用）。为什么：每小时一轮里 c1b 是**唯一写 duckdb 的步**，
@@ -2305,6 +2359,45 @@ def _selftest() -> int:
     _sum = sum(_tmo.values())
     chk("crypto 一轮的步超时之和 ≤ 3600s（每小时一轮 ⇒ 超了会静默丢槽）",
         _sum <= 3600, f"合计 {_sum}s：{_tmo}")
+
+    # ⑬f **单轮墙钟 ≤ 1800s**（2026-10-27，DEF-20261027-08 验收 ③）—— 比 ⑬ 的 3600s 更严：
+    #   锁等待（`CRYPTO_LOCK_WAIT_S`）+ 步超时之和都必须在这个上限内；且 c1 必须带
+    #   `--round-budget`（否则到点是被超时杀掉 ⇒ rc=124 会被当"真失败"）。
+    chk(f"⑬f 小时链单轮墙钟上界 = 锁等待 {CRYPTO_LOCK_WAIT_S}s + 步超时 {_sum}s "
+        f"≤ {CRYPTO_ROUND_MAX_S}s（谁把等待预算/步超时调回去 ⇒ 当场红）",
+        CRYPTO_LOCK_WAIT_S + _sum <= CRYPTO_ROUND_MAX_S,
+        f"{CRYPTO_LOCK_WAIT_S} + {_sum} = {CRYPTO_LOCK_WAIT_S + _sum}s（上限 {CRYPTO_ROUND_MAX_S}s）")
+    _c1_argv_f = build_steps("crypto", "20260101", "2026-01-01")[0][2]
+    _rb = (_c1_argv_f[_c1_argv_f.index("--round-budget") + 1]
+           if "--round-budget" in _c1_argv_f else "")
+    chk("⑬f' c1 带 `--round-budget`，且 整轮预算 < 步超时 ≤ 单轮上限（否则到点被超时杀 ⇒ rc=124 假失败）",
+        _rb == str(CRYPTO_ROUND_BUDGET_S)
+        and CRYPTO_ROUND_BUDGET_S < _sum <= CRYPTO_ROUND_MAX_S,
+        f"--round-budget={_rb!r} 步超时={_sum}s 上限={CRYPTO_ROUND_MAX_S}s")
+    chk("⑬f'' crypto phase 的锁等待上限单独收紧（不再吃全局 2400s ⇒ 光等锁就吃光整轮）",
+        CRYPTO_LOCK_WAIT_S < DEFAULT_WAIT_S
+        and "min(int(a.wait_writers), CRYPTO_LOCK_WAIT_S)" in open(__file__, encoding="utf-8").read(),
+        f"{CRYPTO_LOCK_WAIT_S}s < 全局 {DEFAULT_WAIT_S}s；调用点已接（源码断言）")
+
+    # ⑬g **退出码语义**（2026-10-27 老板令：PARTIAL 单列 rc=4，1/2/3 一律不变）——
+    #   ⚠️ 这条是"账本口径"，不许拿它替代判据：真失败必须仍 rc=1（优先于 4）。
+    chk("⑬g 只有 pending ⇒ **rc=4**（未跑完，与真失败分开）",
+        exit_code([], ["c1"], [], False) == 4, exit_code([], ["c1"], [], False))
+    chk("⑬g 负例：有一处**真失败** ⇒ 仍 **rc=1**（4 不许把 1 盖掉，即便同时有 pending）",
+        exit_code(["c1"], ["c2"], [], False) == 1
+        and exit_code(["c1"], [], [], False) == 1,
+        (exit_code(["c1"], ["c2"], [], False), exit_code(["c1"], [], [], False)))
+    chk("⑬g 撞锁（busy）⇒ 仍 rc=1；让路失败 ⇒ 仍 rc=3（3 不许被 4 顶替）",
+        exit_code([], [], ["c1"], False) == 1
+        and exit_code([], ["c1"], [], True) == 3
+        and exit_code([], [], [], True) == 3,
+        (exit_code([], [], ["c1"], False), exit_code([], ["c1"], [], True)))
+    chk("⑬g 全成功 ⇒ rc=0（未跑完/撞锁/失败任一存在都不许是 0）",
+        exit_code([], [], [], False) == 0
+        and all(exit_code(*a_, False) != 0 for a_ in
+                (([], ["c"], []), (["f"], [], []), ([], [], ["b"]))),
+        exit_code([], [], [], False))
+
 
     # ⑦ 结论口径（2026-10-14 实测事故的回归）：**非关键步 rc=1 必须让整轮 FAIL**
     #    事故形态：c1 失败被降级成 warn ⇒ 打印"结论 PASS：失败 0"、rc=0
@@ -3079,10 +3172,20 @@ def main() -> int:
     if not a.no_writer_guard:
         _lk = _key_of(a.phase, a.lock_key)
         set_lock_key(_lk)                       # A 案：锁只覆盖本 phase 要写的域
+        # 🔴 2026-10-27（DEF-20261027-08 ③）：`crypto` phase 的**锁等待预算**单独收到 240s。
+        #    理由：小时链一轮的墙钟上限已被定成 1800s（`CRYPTO_ROUND_MAX_S`），而全局缺省
+        #    等待预算是 2400s ⇒ 光等锁就能吃掉整轮（实测 11:40 那轮 2412s、什么都没干）。
+        #    "等锁"不是在干活，而且台账上看不出"在等" ⇒ 让路快失败（rc=3）、一小时后再来。
+        #    ⚠️ 只在**用户没显式指定** `--wait-writers` 时生效（显式值一律尊重）。
+        _eff_wait = a.wait_writers
+        if a.phase == "crypto" and int(a.wait_writers) == int(DEFAULT_WAIT_S):
+            _eff_wait = min(int(a.wait_writers), CRYPTO_LOCK_WAIT_S)
         print(f"  写锁：key={_lk} name={a.lock_name or a.phase} priority={a.priority}"
-              f"（等待预算 {a.wait_writers}s / 让路预算 {a.yield_max}s）", flush=True)
+              f"（等待预算 {_eff_wait}s / 让路预算 {a.yield_max}s"
+              + (f"；crypto phase 上限 {CRYPTO_LOCK_WAIT_S}s" if _eff_wait != a.wait_writers else "")
+              + "）", flush=True)
         res = acquire_queued(name=a.lock_name or a.phase, phase=a.phase, priority=a.priority,
-                             max_wait=a.wait_writers, yield_max=a.yield_max, poll=a.poll,
+                             max_wait=_eff_wait, yield_max=a.yield_max, poll=a.poll,
                              check_external=lambda k=_lk: other_writer_running() + lockfile_holders(k))
         lock_info = {k: v for k, v in res.items() if k not in ("me",)}
         if not res["ok"]:
@@ -3250,7 +3353,11 @@ def main() -> int:
            "failed": failed_any, "failed_critical": failed_crit, "ok": sorted(done_ok),
            "pending": pending_any, "busy": busy_any,
            "lock": {k: v for k, v in (lock_info or {}).items() if k != "blocker"},
-           "priority": a.priority, "yields": yields}
+           "priority": a.priority, "yields": yields,
+           # 退出码**写进台账**（2026-10-27，DEF-20261027-08）：事后只看台账就能分清
+           # 「未跑完(4)」与「真失败(1)」，不必再反推 rc/verdict 的组合。
+           "exit_code": exit_code(failed_any, pending_any, busy_any,
+                                  yield_failed=yield_abort is not None)}
     # 🔴 2026-10-24（老板 grill 选项 A：保留逃生口，但每次使用必须留痕）：
     # `--no-writer-guard` 关掉的是「进程名启发式」这半条守卫（文件锁仍独占），
     # 属**有限放宽**。此前它只打在 stdout 一行里，台账查不到 ⇒ 事后无法回答
@@ -3297,9 +3404,9 @@ def main() -> int:
     if failed_any:
         print("失败步：" + ", ".join(failed_any))
     if pending_any:
-        # ⚠️ 未跑完**不是成功**：rc 仍然非 0（1），只是 verdict 单列 PARTIAL、且不进 failed。
+        # ⚠️ 未跑完**不是成功**：rc=4（仍非 0，计划任务照样标红），verdict 单列 PARTIAL、不进 failed。
         #    这条不许改成 rc=0 —— "只做三成却报成功"正是 2026-10-14 那轮刻意防掉的静默降级。
-        print("未跑完（下轮续，非失败）：" + ", ".join(pending_any))
+        print("未跑完（下轮续，非失败；rc=4 与真失败 rc=1 分开）：" + ", ".join(pending_any))
     if busy_any:
         # ⚠️ 撞锁**不是成功、也不是"脚本坏了"**：verdict=SKIP(busy)、不进 failed、rc 仍非 0。
         #    病根在"有写方没走 --with-lock"（见 classify_busy 的 docstring 与 日更编排.md §3.1）。
@@ -3319,15 +3426,14 @@ def main() -> int:
     if LOG:
         try:
             # 日志契约：正常收尾（否则每次留 run.abort WARN）。
-            # 退出码：有失败 ⇒ 1；未跑完 ⇒ 也是 1（**不是 0**）；撞锁 ⇒ 也是 1（**不是 0**）；
-            # 让路失败 ⇒ 3（"等不到空闲"同码位）。
-            LOG.done(3 if yield_abort is not None
-                     else (1 if (failed_any or pending_any or busy_any) else 0))
+            # 退出码与实际退出码**同源**（`exit_code` 纯函数，自检 ⑬g 钉死）：
+            #   有失败/撞锁 ⇒ 1；未跑完 ⇒ 4；让路失败 ⇒ 3；全成功 ⇒ 0。
+            LOG.done(exit_code(failed_any, pending_any, busy_any,
+                               yield_failed=yield_abort is not None))
         except Exception:                                           # noqa: BLE001
             pass
-    if yield_abort is not None:
-        return 3
-    return 1 if (failed_any or pending_any or busy_any) else 0
+    return exit_code(failed_any, pending_any, busy_any,
+                     yield_failed=yield_abort is not None)
 
 
 if __name__ == "__main__":

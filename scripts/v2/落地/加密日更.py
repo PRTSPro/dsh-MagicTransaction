@@ -112,6 +112,9 @@ _KNOWN_FLAGS = (
     # 静态站通道（2026-10-20，规格书 §3.4）：`--source vision` = data.binance.vision 的
     # 月度/日度 ZIP（不占 API weight）。**缺省仍 api** ⇒ 不带这两个旗标时行为逐位不变。
     "--source", "--vision-threads",
+    # 整轮墙钟预算（缺陷单 DEF-20261027-08 ③）：`--raw-only` 的**整轮**上限（秒），
+    # 到点后剩余数据集/单元一律记「未跑(预算)」并**正常收尾**（PARTIAL），而不是被上层超时杀掉。
+    "--round-budget",
 )
 
 CMD = "加密日更"
@@ -3005,6 +3008,14 @@ def run_raw_only(a: dict, freqs: tuple, datasets: tuple, days: list, *, force: b
                 f"不在收线前落的层永远是半截；并进后它只要重取一次就完整，之后按 .meta 跳过）")
     http = CS.HttpClient(budget_s=float(a["budget"]) or RAW_ONLY_BUDGET_S,
                          pause=float(a["pause"]), raw_domain="crypto")
+    # 🔴 **整轮墙钟预算**（2026-10-27，DEF-20261027-08 ③）：`--round-budget N`（秒，0 = 不设）。
+    #   为什么必须有：`--budget` 是**按数据集**算的（~10 个数据集 × 400s = 理论上 4000s），
+    #   而小时链一轮的墙钟上限是 1800s ⇒ 不加这道闸时，"每轮跑不完"是**结构性**的，
+    #   且到点只会被上层步超时杀掉（rc=124 ⇒ 看起来像真失败，与"下轮续"混在一起）。
+    #   实现：每个数据集开新预算窗口前，把窗口钳到「整轮剩余时间」；剩余 ≤0 ⇒ 该数据集
+    #   整体记「未跑(预算)」（deferred，计入 PARTIAL 而非失败），**正常收尾**。
+    _round_budget = float(a.get("round_budget") or 0.0)
+    _ds_budget = float(a["budget"]) or RAW_ONLY_BUDGET_S
     symbols, pool_counts = resolve_symbols(http, a["symbols"])
     log(f"[raw-only] 标的 {len(symbols)}｜窗口 {days[0]} ~ {days[-1]}（{len(days)} 日）"
         f"｜周期={'/'.join(freqs)}｜数据集={'/'.join(datasets)}"
@@ -3014,6 +3025,7 @@ def run_raw_only(a: dict, freqs: tuple, datasets: tuple, days: list, *, force: b
     summary: dict = {"mode": "raw-only", "symbols": len(symbols), "days": len(days),
                      "freqs": list(freqs), "datasets": {}, "rows": 0, "failed": 0,
                      "skipped_days": 0, "force": bool(force),
+                     "round_budget_s": _round_budget, "per_dataset_budget_s": _ds_budget,
                      "proxy": http.proxy or "direct"}
     if pool_counts is not None:
         summary["pool"] = pool_counts
@@ -3026,6 +3038,18 @@ def run_raw_only(a: dict, freqs: tuple, datasets: tuple, days: list, *, force: b
     for ds in datasets:
         acc = _acc(ds)
         t_ds = time.time()
+        # 整轮预算：本数据集的窗口 = min(按数据集预算, 整轮剩余)；剩余没了 ⇒ 整集记「未跑」。
+        _round_left = (_round_budget - (time.time() - t0)) if _round_budget > 0 else None
+        if _round_left is not None:
+            if _round_left <= 0:
+                acc["deferred"] += 1
+                acc["elapsed_s"] = 0.0
+                log(f"  ⏱ {ds} 整轮预算 {_round_budget:.0f}s 已用尽 ⇒ 本数据集未跑（下轮续）")
+                continue
+            if _round_left < _ds_budget:
+                http.budget_s = _round_left
+        else:
+            http.budget_s = _ds_budget
         http.new_budget_window(ds)      # 每集独立窗口（与缺省路径同语义）
         if ds == "symbol_meta":
             # 一次全量快照（1 个请求，`raw_key=exchange_info` 由 `contract_table` 设）。
@@ -3122,7 +3146,8 @@ def run_raw_only(a: dict, freqs: tuple, datasets: tuple, days: list, *, force: b
         f"= **{summary['rows_per_s']} 行/s**｜请求 {http.calls} 次"
         f"｜原始层 {http.raw_files} 份文件/{http.raw_written} 个分片"
         f"｜跳过已有 {summary['skipped_days']} (标的×日)"
-        f"｜失败 {summary['failed']}｜未跑(预算) {sum(v.get('deferred', 0) for v in summary['datasets'].values())}")
+        f"｜失败 {summary['failed']}｜未跑(预算) {sum(v.get('deferred', 0) for v in summary['datasets'].values())}"
+        + (f"｜整轮预算 {_round_budget:.0f}s" if _round_budget > 0 else ""))
     _pending = sum(v.get("deferred", 0) for v in summary["datasets"].values())
     bad_ok = (not summary["failed"]) and not http.raw_failed and not _pending
     emit_json(bad_ok, summary,
@@ -3440,7 +3465,7 @@ def parse_args(argv: list) -> dict:
          "end": "", "datasets": "", "budget": 0.0, "pause": 0.15, "force_days": "",
          "no_verify": False, "funding_backfill": False, "chunk_days": "365",
          "raw_only": False, "from_raw": False, "purge_zero_tails": False,
-         "source": "api", "vision_threads": ""}
+         "source": "api", "vision_threads": "", "round_budget": "0"}
     i = 0
     while i < len(argv):
         x = argv[i]
@@ -3467,7 +3492,7 @@ def parse_args(argv: list) -> dict:
             pass                                   # 已在 main 里置 JSON_MODE
         elif x in ("--symbols", "--freqs", "--start", "--end", "--datasets",
                    "--budget", "--pause", "--force-days", "--chunk-days",
-                   "--source", "--vision-threads"):
+                   "--source", "--vision-threads", "--round-budget"):
             v = argv[i + 1] if i + 1 < len(argv) else ""
             a[x[2:].replace("-", "_")] = v
             i += 1
