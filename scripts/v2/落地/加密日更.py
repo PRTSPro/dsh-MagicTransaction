@@ -3044,7 +3044,7 @@ def run_raw_only(a: dict, freqs: tuple, datasets: tuple, days: list, *, force: b
             if _round_left <= 0:
                 acc["deferred"] += 1
                 acc["elapsed_s"] = 0.0
-                log(f"  ⏱ {ds} 整轮预算 {_round_budget:.0f}s 已用尽 ⇒ 本数据集未跑（下轮续）")
+                log(f"  ⏱ {ds} 整轮预算 {_round_budget:.0f}s 已用尽 ⇒ 本数据集未跑(预算)（下轮续）")
                 continue
             if _round_left < _ds_budget:
                 http.budget_s = _round_left
