@@ -699,6 +699,38 @@ def _self_test(verbose=False):
     j = judge_literals({"n_files": 1, "hits": [], "by_file": {}}, {"gone.py": 2})
     chk("⑥ 基线里的文件已无字面量 ⇒ WARN（不是 FAIL）", j["verdict"] == "WARN", j["verdict"])
 
+    # ⑦ **端到端**（2026-10-27，DEF-20261026-38 判据③ 的牙齿）：真在临时树里造一个
+    #    "新文件写 `Path(r"E:\A-data")`" ⇒ `scan_path_literals` 必须扫到、`judge_literals` 必须判红。
+    #    为什么要它：⑤ 只测"规则能不能匹到某一行"，测不到**遍历面**（LITERAL_SCAN_DIRS）、
+    #    也测不到"基线比对"这一环 —— 而真实事故形态是"某天新加一个 .py 顺手写了盘符"，
+    #    坏的是整条链路（遍历 → 剥注释/docstring → 六条规则 → 比基线）。这一例把整条链路钉住。
+    # ⚠️ 夹具路径仍用拼接造（同 ⑤c：本文件不许出现字面量，否则「注册表同构」域判红）。
+    import tempfile as _tf
+    td2 = _P(os.path.join(_tf.gettempdir(), f"_xdisk_e2e_{os.getpid()}"))
+    try:
+        (td2 / "scripts" / "v2").mkdir(parents=True, exist_ok=True)
+        (td2 / "scripts" / "v2" / "newbie.py").write_text(
+            "# -*- coding: utf-8 -*-\nROOT = Path(r\"" + _R + "\")   # 新写的硬编码\n",
+            encoding="utf-8")
+        f2 = scan_path_literals(td2)
+        j2 = judge_literals(f2, {"scripts/v2/known.py": 1})
+        chk("⑦ 端到端：临时树里**新文件**带 `Path(r\"E:\\A-data\")` ⇒ D1 判红并点名文件",
+            j2["verdict"] == "FAIL" and "newbie.py" in " ".join(j2["fails"]),
+            (j2["verdict"], j2["fails"][:1]))
+        # ⑦b 同一处登记进基线后 ⇒ 不再红（棘轮语义：存量登记、**只防新增**）
+        j3 = judge_literals(f2, {"scripts/v2/newbie.py": 1})
+        chk("⑦b 同一处字面量登记进基线 ⇒ 不判红（棘轮只防新增，不追存量）",
+            j3["verdict"] != "FAIL", j3["verdict"])
+        # ⑦c 注释/docstring 里的字面量**不许**在端到端链路里判红（否则逼人删说明文字）
+        (td2 / "scripts" / "v2" / "newbie.py").write_text(
+            "# ROOT = Path(r\"" + _R + "\")\n'''例子：Path(r\"" + _R + "\")'''\nprint(1)\n",
+            encoding="utf-8")
+        f3 = scan_path_literals(td2)
+        chk("⑦c 端到端：只有注释/docstring 提到字面量 ⇒ 零命中", len(f3["hits"]) == 0, f3["hits"])
+    finally:
+        import shutil as _sh
+        _sh.rmtree(td2, ignore_errors=True)
+
     if verbose:
         print(f"【{COMMAND} 判据自证】{total[0]} 例，失败 {len(fails)} 例")
     return fails
@@ -737,6 +769,15 @@ def main() -> int:
     except SystemExit as e:
         return 0 if e.code in (0, None) else 2
 
+    # 🔴 2026-10-27（DEF-20261023-05 B）：`--json` 时**人读视图静音**。
+    # 判据（`CLI体检.F17`）= 「**整段** stdout 能一次 `json.loads`」——
+    # 修前本脚本把 7 段人读报告和信封都写 stdout，实测 2432 B 里只有**末行**是信封
+    # ⇒ 消费方只能"取末行"，脆（这正是本单 B 项的现象）。`--dump-baseline` 与错误信息
+    # 保持原样（它们本身就是机器输出）。
+    def _say(*args, **kw):
+        if not a.json:
+            print(*args, **kw)
+
     # --- 0 判据自证（无条件执行）---
     st = _self_test()
     if st:
@@ -757,111 +798,111 @@ def main() -> int:
         print("bad_args: 参照根不存在 %s（迁移窗口才需要 --a；不给则跳过 A 段）" % a.a)
         return 2
 
-    print("路径与跨盘一致性体检（只读）")
-    print("  B = %s（目标/活库）" % a.b)
-    print("  A = %s" % (a.a if a.a else "（未给 ⇒ A 段尺寸锁步 SKIP；迁移/回滚窗口请显式 --a）"))
+    _say("路径与跨盘一致性体检（只读）")
+    _say("  B = %s（目标/活库）" % a.b)
+    _say("  A = %s" % (a.a if a.a else "（未给 ⇒ A 段尺寸锁步 SKIP；迁移/回滚窗口请显式 --a）"))
 
     actionable = []
 
     # ── A) 全树尺寸锁步（只有给了参照根才跑）──
     sz = {"same": 0, "diff": 0, "a_only": 0, "a_only_rows": [], "b_only": 0, "rows": []}
-    print("\n=== A) 全树尺寸锁步（按快照范围）===")
+    _say("\n=== A) 全树尺寸锁步（按快照范围）===")
     if a.a is None:
-        print("    SKIP：未给 --a（本段只在迁移/回滚窗口有意义）")
+        _say("    SKIP：未给 --a（本段只在迁移/回滚窗口有意义）")
     else:
         sz = check_sizes(a.a, a.b)
         # 语境提示（2026-10-05 MIG-E-02）：A 是迁库前冻结副本 ⇒ 切换之后 A↔B 的大小差异
         # 主要是**活库的正常增长**；本段差异只在「迁移/回滚窗口内」才是处置项。
         # 而 A2) 的「目标缺文件」永远是处置项 —— 那是活库真的少了东西。
-        print("    同大小 %s / A 独有(**目标缺=漏拷**) %d / B 独有(目标增长,提示) %d / **大小不同 %d**"
-              % (format(sz["same"], ","), sz["a_only"], sz["b_only"], sz["diff"]))
+        _say("    同大小 %s / A 独有(**目标缺=漏拷**) %d / B 独有(目标增长,提示) %d / **大小不同 %d**"
+             % (format(sz["same"], ","), sz["a_only"], sz["b_only"], sz["diff"]))
         for r in sorted(sz["rows"], key=lambda x: x["rel"]):
             tag = "可解释" if r["reason"] else "**需处置**"
-            print("      %-58s A=%12s B=%12s  %s" % (r["rel"][-58:], format(r["a"], ","),
-                                                     format(r["b"], ",") if r["b"] >= 0 else "-", tag))
+            _say("      %-58s A=%12s B=%12s  %s" % (r["rel"][-58:], format(r["a"], ","),
+                                                    format(r["b"], ",") if r["b"] >= 0 else "-", tag))
             if r["reason"]:
-                print("           └ %s" % r["reason"])
+                _say("           └ %s" % r["reason"])
             else:
                 actionable.append(r)
         # 🔴 GATE-NEW-03：参照根有、目标根没有 = **漏拷**（本脚本的存在理由），
         # 必须逐条可见并进 actionable；旧实现只把 a_only 计数打印掉。
         a_only_rows = [r for r in sz["a_only_rows"] if not r["reason"]]
         for r in sorted(a_only_rows, key=lambda x: x["rel"])[:30]:
-            print("      %-58s A=%12s B=%12s  **需处置(目标缺文件)**"
-                  % (r["rel"][-58:], format(r["a"], ","), "-"))
+            _say("      %-58s A=%12s B=%12s  **需处置(目标缺文件)**"
+                 % (r["rel"][-58:], format(r["a"], ","), "-"))
         if len(a_only_rows) > 30:
-            print("      ...（A 独有共 %d 个，只列前 30）" % len(a_only_rows))
+            _say("      ...（A 独有共 %d 个，只列前 30）" % len(a_only_rows))
         actionable.extend(a_only_rows)
 
     # ── B) 内容损坏扫描（--full 才跑）──
     bad, notesonly = [], []
-    print("\n=== B) 内容损坏扫描（B 侧全树文本文件）===")
+    _say("\n=== B) 内容损坏扫描（B 侧全树文本文件）===")
     if not a.full:
-        print("    SKIP：未给 --full（分钟级；与门禁「文本完整性」域重叠约 8 成，按需跑）")
+        _say("    SKIP：未给 --full（分钟级；与门禁「文本完整性」域重叠约 8 成，按需跑）")
     else:
         bad, notesonly = check_corruption(a.b)
-        print("    有问题的文件 %d 个；仅有提示的 %d 个（0x0C 换页符，合法转义）"
-              % (len(bad), len(notesonly)))
+        _say("    有问题的文件 %d 个；仅有提示的 %d 个（0x0C 换页符，合法转义）"
+             % (len(bad), len(notesonly)))
         for x in bad[:20]:
-            print("      %s" % x["rel"])
+            _say("      %s" % x["rel"])
             for p in x["problems"]:
-                print("           └ %s" % p)
+                _say("           └ %s" % p)
         for x in notesonly[:5]:
-            print("      (提示) %s  %s" % (x["rel"], x["notes"]))
+            _say("      (提示) %s  %s" % (x["rel"], x["notes"]))
 
     # ── C) 快照来源甄别（切后 source 必须 = 活库根；DEF-20261026-38 起参与 ok）──
-    print("\n=== C) 快照来源甄别（%s）===" % a.snap)
+    _say("\n=== C) 快照来源甄别（%s）===" % a.snap)
     exp = a.snap_source.replace("\\", "/").rstrip("/")
     exp = exp[0].upper() + exp[1:]
     total, wrong, pre = check_snapshots(a.snap, exp, a.cutover)
     if total is None:
-        print("    目录不存在，跳过（不当绿：快照盘掉盘时这里看不见）")
+        _say("    目录不存在，跳过（不当绿：快照盘掉盘时这里看不见）")
     else:
         post_n = total - sum(pre.values())
-        print("    共 %d 份（切后 %d / 切前 %d）；切后来源非 %s 的 **%d 份**"
-              % (total, post_n, sum(pre.values()), exp, len(wrong)))
+        _say("    共 %d 份（切后 %d / 切前 %d）；切后来源非 %s 的 **%d 份**"
+             % (total, post_n, sum(pre.values()), exp, len(wrong)))
         if pre:
-            print("    切前（<%s）按来源分组：%s —— 历史正常，不判"
-                  % (a.cutover, ", ".join("%s×%d" % (k, v) for k, v in sorted(pre.items()))))
+            _say("    切前（<%s）按来源分组：%s —— 历史正常，不判"
+                 % (a.cutover, ", ".join("%s×%d" % (k, v) for k, v in sorted(pre.items()))))
         for w in wrong[:10]:
-            print("      %s  source=%s" % (w["stamp"], w["source"]))
+            _say("      %s  source=%s" % (w["stamp"], w["source"]))
         if wrong:
-            print("      ⚠️ 这些是**切换之后**打的、来源却不是 %s ⇒ 拿它做恢复 = 空操作，"
-                  "而 verify 会全绿" % exp)
+            _say("      ⚠️ 这些是**切换之后**打的、来源却不是 %s ⇒ 拿它做恢复 = 空操作，"
+                 "而 verify 会全绿" % exp)
 
     # ── D) 路径字面量棘轮（DEF-20261026-38 新增）──
-    print("\n=== D) 路径字面量棘轮（除 路径.py 外不得**新增**硬编码三层根）===")
+    _say("\n=== D) 路径字面量棘轮（除 路径.py 外不得**新增**硬编码三层根）===")
     lf = scan_path_literals()
     lj = judge_literals(lf)
-    print("    扫描 %d 个 .py ⇒ 命中 %d 处 / 基线 %d 条（已登记 %d 处）"
-          % (lj["n_files"], lj["n_hits"], len(LITERAL_BASELINE), lj["n_registered"]))
+    _say("    扫描 %d 个源文件（.py + .rs）⇒ 命中 %d 处 / 基线 %d 条（已登记 %d 处）"
+         % (lj["n_files"], lj["n_hits"], len(LITERAL_BASELINE), lj["n_registered"]))
     for x in lj["fails"]:
-        print("      ✗ " + x)
+        _say("      ✗ " + x)
     for x in lj["warns"]:
-        print("      ⚠ " + x)
+        _say("      ⚠ " + x)
 
     # ── E) 三层就位自检（直接调正本，不复制逻辑）──
-    print("\n=== E) 三层就位自检（scripts\\v2\\路径.py::check）===")
+    _say("\n=== E) 三层就位自检（scripts\\v2\\路径.py::check）===")
     try:
         pc = _paths_check()
-        print("    仓根 %s / 原始层 %s(%s) / 事实层 %s(%s) / lake %d/9"
-              % (pc["root"], pc["raw_root"], "✓" if pc["raw_exists"] else "✗",
-                 pc["fact_root"], "✓" if pc["fact_exists"] else "✗", len(pc["ducklake_present"])))
+        _say("    仓根 %s / 原始层 %s(%s) / 事实层 %s(%s) / lake %d/9"
+             % (pc["root"], pc["raw_root"], "✓" if pc["raw_exists"] else "✗",
+                pc["fact_root"], "✓" if pc["fact_exists"] else "✗", len(pc["ducklake_present"])))
         if pc["legacy_junction_dirs"]:
-            print("    ✗ E 侧遗留 junction %d 个：%s"
-                  % (len(pc["legacy_junction_dirs"]), pc["legacy_junction_dirs"][:5]))
+            _say("    ✗ E 侧遗留 junction %d 个：%s"
+                 % (len(pc["legacy_junction_dirs"]), pc["legacy_junction_dirs"][:5]))
         if pc["raw_is_junction"] or pc["fact_is_junction"]:
-            print("    ✗ 原始层/事实层本身是 junction（终态不得有）")
+            _say("    ✗ 原始层/事实层本身是 junction（终态不得有）")
     except Exception as e:                                  # noqa: BLE001
         pc = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-        print("    ✗ 三层自检抛错：%s" % pc["error"])
+        _say("    ✗ 三层自检抛错：%s" % pc["error"])
 
     ok = (not actionable) and (not bad) and (not wrong) and (not lj["fails"]) and bool(pc.get("ok"))
-    print("\n结论：%s" % ("干净（差异全部可解释；字面量棘轮无新增；三层就位）" if ok else
+    _say("\n结论：%s" % ("干净（差异全部可解释；字面量棘轮无新增；三层就位）" if ok else
                         "有需处置项：尺寸 %d / 损坏 %d / 快照来源 %d / 字面量新增 %d / 三层 %s"
                         % (len(actionable), len(bad), len(wrong), len(lj["fails"]),
                            "OK" if pc.get("ok") else "FAIL")))
-    print("==> %s %s" % (COMMAND, "PASS" if ok else "FAIL"))
+    _say("==> %s %s" % (COMMAND, "PASS" if ok else "FAIL"))
     if a.json:
         print(json.dumps({"schema": 1, "ok": ok, "command": COMMAND,
                           "data": {"sizes": {"same": sz["same"], "diff": sz["diff"],

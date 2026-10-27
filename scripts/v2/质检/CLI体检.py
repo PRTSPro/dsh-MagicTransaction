@@ -869,6 +869,11 @@ def probe_entry(path: Path, root: Path, timeout: float, subcommands=()) -> dict:
     hello = (r["out"] + r["err"]).strip()
     res["help"] = dict(rc=r["rc"], secs=r["secs"], timedout=r["timedout"], os_error=r["os_error"],
                        empty=not hello,
+                       # 🔴 2026-10-27（DEF-20261023-05 A）：**流路由**要看两个流各自多少字节，
+                       #    合并成一个 `hello` 就看不出「帮助全打到 stderr」——
+                       #    而那正是缺陷原文（`cmd --help > f.txt` 拿不到内容）。
+                       out_bytes=len(r["out"].encode("utf-8")),
+                       err_bytes=len(r["err"].encode("utf-8")),
                        # 🔴 2026-10-20 复盘：**只认「用法/usage」行**。
                        #    上一版还允许"至少提到一个 --旗标"就过关 —— 实测 129 个入口里 **12 个
                        #    纯靠这条通过**（帮助是一段说明、根本没有用法），那等于没判。
@@ -900,6 +905,125 @@ def probe_entry(path: Path, root: Path, timeout: float, subcommands=()) -> dict:
                                     or bool(_REJECT_PAT.search(btxt))),
                         sample=btxt.splitlines()[-1][:160] if btxt else "")
     return res
+
+
+# ── 帮助与流路由探针（2026-10-27，DEF-20261023-05 的 A/B/C/C'）───────────────────
+# 为什么需要**登记式**探针：F5 只判「`--help` 有输出且像用法」、F6 只判「未知旗标 rc=2」，
+# 而本单暴露的四件事都**不在**这两条的判据面里，且只有真起进程才看得见：
+#   ① A  `--help` 打到 stderr ⇒ `cmd --help > f.txt` 拿到空文件（`--help | less` 同理）；
+#   ② B  `--json` 时人读视图没静音 ⇒ 合并流后只能"取末行"解析信封（脆；prod 验收实测 1476 B 噪声）；
+#   ③ C  值域/格式错走 rc=3（内部错）+ traceback，而不是 rc=2 bad_args；
+#   ④ C' 带子命令的脚本 `xxx list --help` 与根 `--help` **逐字节相同**（子命令作用域缺失）。
+# ⚠️ 探针**必须便宜**（门禁快档每次都跑）：只登记**实测** 0.x~6 秒级、纯只读的调用；
+#    重活命令（`日志.py stats` 要扫全库、`CLI体检.py --json` 自己就是分钟级）一律不许进表。
+# ⚠️ 探针的目标文件不存在时**跳过**（自检夹具树里通常没有这些文件；这不是"跳过判据"，
+#    真实仓里 6 个目标全存在，缺失会被 F11 注册表核对抓）。
+ROUTE_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    # F17：`--json` 必须**独占 stdout**（整段可一次 json.loads）且 stderr 为空
+    ("scripts/v2/日志.py", ("list", "--limit", "1", "--json")),
+    ("scripts/v2/路径.py", ("--json",)),
+    ("scripts/v2/质检/磁盘水位.py", ("--json",)),
+    ("scripts/v2/质检/跨盘一致性.py", ("--json",)),
+    ("scripts/v2/内存守卫.py", ("--check", "--json")),
+    ("scripts/v2/缺陷单.py", ("list", "--status", "open", "--json")),
+)
+
+BADARGS_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    # F18：**值域/格式错**必须 rc=2（bad_args）—— rc=3 只留给"内部错误"
+    ("scripts/v2/日志.py", ("list", "--days", "abc")),
+    ("scripts/v2/日志.py", ("list", "--limit", "0")),
+    ("scripts/v2/质检/CLI体检.py", ("--jobs", "abc")),
+    ("scripts/v2/质检/磁盘水位.py", ("--min-free", "abc")),
+    ("scripts/v2/缺陷单.py", ("list", "--status", "bogus")),
+)
+
+SUBHELP_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    # F19：子命令 `--help` 必须有**作用域**（rc=0、有输出、且 ≠ 根 --help）
+    ("scripts/v2/日志.py", ("list",)),
+    ("scripts/v2/日志.py", ("prune",)),
+)
+
+
+def _sha(s: str) -> str:
+    import hashlib
+    return hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()
+
+
+def stream_routing_checks(root: Path, timeout: float) -> tuple[list[str], list[str]]:
+    """F17 / F18 / F19：用户视角的三条流路由判据（`--help` 那条 F16 在逐脚本动态段里判）。
+
+    返回 `(fails, warns)`；id 与缺陷单 **DEF-20261023-05** 的 A/B/C/C' 一一对应，
+    这样门禁红了以后能直接说出"哪一条契约坏了"，不用人去猜。
+    """
+    fails: list[str] = []
+    warns: list[str] = []
+
+    # ── F17 ↔ B：`--json` 静音人读视图
+    for rel, extra in ROUTE_PROBES:
+        p = root / rel
+        if not p.is_file():
+            continue
+        r = _run([PY, str(p), *extra], timeout, root)
+        cmd = f"{rel} {' '.join(extra)}".strip()
+        if r["timedout"]:
+            warns.append(f"W15 流路由探针超时 {cmd}（>{timeout}s）—— 探针表只许放便宜调用")
+            continue
+        if r["os_error"]:
+            warns.append(f"W15 流路由探针起不来 {cmd}: {str(r['err'])[:80]}")
+            continue
+        if r["err"]:
+            fails.append(
+                f"F17 `--json` 时人读视图没静音 {cmd}"
+                f"（stderr {len(r['err'].encode('utf-8'))} B）—— 合并流后只能取末行解析信封，"
+                f"脆弱；人读提示要么静音，要么搬进 envelope 字段。首行：{(r['err'].splitlines() or [''])[0][:100]}")
+            continue
+        try:
+            json.loads(r["out"])
+        except Exception:
+            fails.append(
+                f"F17 `--json` 的 stdout 不是**一个**信封 {cmd}"
+                f"（整段 json.loads 失败；首行：{(r['out'].splitlines() or [''])[0][:100]}）"
+                f"—— `--json` 时不许再打人读视图")
+    # ── F18 ↔ C：值域/格式错 ⇒ rc=2（bad_args），不是 3、也不是 traceback
+    for rel, extra in BADARGS_PROBES:
+        p = root / rel
+        if not p.is_file():
+            continue
+        r = _run([PY, str(p), *extra], timeout, root)
+        cmd = f"{rel} {' '.join(extra)}".strip()
+        if r["timedout"]:
+            warns.append(f"W15 值域探针超时 {cmd}（>{timeout}s）")
+            continue
+        txt = (r["err"] or "") + (r["out"] or "")
+        if r["rc"] != 2:
+            fails.append(f"F18 值域/格式错没走 bad_args {cmd}：rc={r['rc']} ≠ 2"
+                         f"（规范 §2：rc=3 只留内部错误；应 rc=2 并给合法值/范围。"
+                         f"输出首行：{(txt.splitlines() or [''])[0][:100]}）")
+        elif "Traceback (most recent call last)" in txt:
+            fails.append(f"F18 rc=2 但打了 traceback {cmd}（坏参数不该让用户看栈）")
+    # ── F19 ↔ C'：子命令 `--help` 有作用域
+    for rel, extra in SUBHELP_PROBES:
+        p = root / rel
+        if not p.is_file():
+            continue
+        cmd = f"{rel} {' '.join(extra)}".strip()
+        rr = _run([PY, str(p), "--help"], timeout, root)
+        rs = _run([PY, str(p), *extra, "--help"], timeout, root)
+        if rs["timedout"] or rr["timedout"]:
+            warns.append(f"W15 子命令帮助探针超时 {cmd}")
+            continue
+        if rs["rc"] != 0:
+            fails.append(f"F19 子命令 `--help` rc={rs['rc']} ≠ 0 {cmd}"
+                         f"（用户照 `xxx <子命令> --help` 敲就该 rc=0；"
+                         f"输出首行：{((rs['err'] or rs['out']).splitlines() or [''])[0][:100]}）")
+            continue
+        if not (rs["out"] or "").strip():
+            fails.append(f"F19 子命令 `--help` 无输出 {cmd}（应打印该子命令的用法/旗标）")
+            continue
+        if _sha(rr["out"] + rr["err"]) == _sha(rs["out"] + rs["err"]):
+            fails.append(f"F19 子命令 `--help` 与根 `--help` **逐字节相同** {cmd}"
+                         f"（缺子命令作用域：用户看不出这个子命令收什么旗标/参数）")
+    return fails, warns
 
 
 # ──────────────────────────────────────────────────── md_tools（Rust 侧）
@@ -1251,6 +1375,19 @@ def judge(root: Path, jobs: int = 8, timeout: float = 45.0, static_only: bool = 
             elif h["secs"] > HELP_MAX_SECS:
                 warns.append(f"W3 --help 耗时 {h['secs']}s {rel}（>{HELP_MAX_SECS}s：help 前面有重活，"
                              f"Agent 每次读用法都要付这个代价）")
+            # ── F16 `--help` 必须走 stdout（2026-10-27，DEF-20261023-05 A）────────────
+            # 反例有两种，都要点名：
+            #   ① 帮助**只**打 stderr ⇒ `cmd --help > f.txt` 拿到 0 字节（F5 的 `empty` 看的是
+            #      out+err 合并，所以这种形态能骗过 F5 —— 这正是本单报上来的实测现象）；
+            #   ② 帮助主体在 stdout、但末尾又往 stderr 补提示 ⇒ 重定向后内容被割裂。
+            if not h["timedout"] and not h["os_error"] and h["rc"] == 0 and not h["empty"]:
+                if not h.get("out_bytes"):
+                    fails.append(f"F16 --help 没走 stdout（stdout 0 B / stderr "
+                                 f"{h.get('err_bytes')} B）{rel} —— 人读帮助一律走 stdout，"
+                                 f"否则 `cmd --help > f.txt` 拿不到内容")
+                elif h.get("err_bytes"):
+                    fails.append(f"F16 --help 往 stderr 写了 {h['err_bytes']} B {rel}"
+                                 f"（`cmd --help > f.txt` 会丢这部分；人读帮助只走 stdout）")
             # ── W9 / W10：帮助 ↔ 参数面（2026-10-20 批 B，先 WARN）──
             # F7 管的是"调用点 ⊆ 白名单"，这里管的是"**帮助** ⊆ 白名单"两侧：
             #   W9  脚本接受、帮助没提 ⇒ Agent 照 help 写命令会漏旗标
@@ -1296,6 +1433,13 @@ def judge(root: Path, jobs: int = 8, timeout: float = 45.0, static_only: bool = 
         warns.append(f"W10 帮助提到但脚本不接受（{len(_w10)} 个脚本）："
                      + "；".join(_w10[:6]) + ("…" if len(_w10) > 6 else "")
                      + "（照着 help 写会 bad_args；若指别的命令请写明，或登记 HELP_SCOPE_EXEMPT）")
+
+    # ── F17/F18/F19 流路由（2026-10-27，DEF-20261023-05 B/C/C'）─────────────
+    # 放在逐脚本动态段之后：这三条是**用户视角**的端到端契约，坏一条就要点出是哪一条。
+    if not static_only:
+        _rf, _rw = stream_routing_checks(root, timeout)
+        fails.extend(_rf)
+        warns.extend(_rw)
 
     # ── md_tools ────────────────────────────────────────────
     md = md_tools_facts(md_src)
@@ -1753,6 +1897,58 @@ ap.add_argument("--json", action="store_true")
 a = ap.parse_args()
 print(json.dumps({"schema": 1, "ok": True, "command": "alias_gap", "data": {}}))
 sys.exit(0)
+'''
+
+#: F16~F19 的**正例夹具**（DEF-20261023-05）：一支"照规范写"的 `日志.py`。
+#: 负例在 CASES 里用 `.replace(...)` 各改坏一处 —— 这样四条判据的"牙齿"都咬在同一支已知正确的样本上，
+#: 谁红就能立刻说是哪一条契约坏了（而不是"脚手架坏了"）。
+_LOG_FIX = '''# -*- coding: utf-8 -*-
+"""日志（夹具）：用法：日志.py {list|prune} [--limit N] [--days N] [--json]"""
+import json
+import sys
+
+for _s in (sys.stdout, sys.stderr):
+    _s.reconfigure(encoding="utf-8", errors="replace")
+_KNOWN_FLAGS = ("--json", "--limit", "--days")
+SUB = ("list", "prune")
+
+
+def _usage(sub=None):
+    if sub:
+        return "用法：日志.py %s [--limit N] [--days N] [--json]" % sub
+    return "用法：日志.py {list|prune} …（根帮助；子命令 --help 看细节）"
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(_usage())
+        return 0
+    if argv[0] in SUB:
+        rest = argv[1:]
+        if any(x in ("-h", "--help") for x in rest):
+            print(_usage(argv[0]))
+            return 0
+        for flag, low in (("--limit", 1), ("--days", 1)):
+            if flag in rest:
+                try:
+                    n = int(rest[rest.index(flag) + 1])
+                except (IndexError, ValueError):
+                    print("bad_args: %s 必须是整数（整数 ≥%d）" % (flag, low), file=sys.stderr)
+                    return 2
+                if n < low:
+                    print("bad_args: %s 必须 ≥%d" % (flag, low), file=sys.stderr)
+                    return 2
+        if "--json" in rest:
+            print(json.dumps({"schema": 1, "ok": True, "command": "日志", "data": {}}))
+            return 0
+        print("人读视图（夹具）")
+        return 0
+    print("未知参数：%s（--help 看用法）" % argv[0], file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
 '''
 
 CASES = [
@@ -2442,6 +2638,47 @@ COMMANDS = [
 ]
 ''',
     }, {"F11"}, set()),
+
+    # ── F16~F19 流路由夹具（2026-10-27，DEF-20261023-05 A/B/C/C'）──────────────
+    # 一支"照规范写"的 `日志.py` + 四条负例各改坏一处。
+    # 为什么必须**用同名同路径**：`stream_routing_checks` 的探针表指向真实仓里的
+    # `scripts/v2/日志.py`，探针目标不存在时按设计跳过 —— 那次自检就是假绿。
+    ("route_all_ok", {
+        "scripts/v2/日志.py": _LOG_FIX,
+    }, set(), set()),
+
+    ("route_help_stderr", {
+        # A 的牙齿：根 `--help` 打到 **stderr** ⇒ `日志.py --help > f.txt` 拿到空文件。
+        # ⚠️ 这种形态能骗过 F5（F5 的 `empty` 看 out+err 合并）⇒ 只能靠 F16 抓。
+        "scripts/v2/日志.py": _LOG_FIX.replace(
+            "    if not argv or argv[0] in (\"-h\", \"--help\"):\n        print(_usage())",
+            "    if not argv or argv[0] in (\"-h\", \"--help\"):\n"
+            "        print(_usage(), file=sys.stderr)"),
+    }, {"F16"}, set()),
+
+    ("route_json_noisy", {
+        # B 的牙齿：`--json` 时人读视图没静音（打到 stderr）⇒ 合并流后只能取末行解析
+        "scripts/v2/日志.py": _LOG_FIX.replace(
+            '        if "--json" in rest:\n            print(json.dumps(',
+            '        if "--json" in rest:\n            print("人读视图", file=sys.stderr)\n'
+            '            print(json.dumps('),
+    }, {"F17"}, set()),
+
+    ("route_badargs_rc3", {
+        # C 的牙齿：值域错返回 **rc=3**（内部错）而不是 rc=2 bad_args
+        "scripts/v2/日志.py": _LOG_FIX.replace(
+            'print("bad_args: %s 必须是整数（整数 ≥%d）" % (flag, low), file=sys.stderr)\n'
+            "                    return 2",
+            'print("error: %s=%s" % (flag, rest[rest.index(flag) + 1]), file=sys.stderr)\n'
+            "                    return 3"),
+    }, {"F18"}, set()),
+
+    ("route_subhelp_same", {
+        # C' 的牙齿：子命令 `--help` 直接复用根帮助 ⇒ 与根 `--help` 逐字节相同
+        "scripts/v2/日志.py": _LOG_FIX.replace(
+            "        if any(x in (\"-h\", \"--help\") for x in rest):\n            print(_usage(argv[0]))",
+            "        if any(x in (\"-h\", \"--help\") for x in rest):\n            print(_usage())"),
+    }, {"F19"}, set()),
 ]
 
 
@@ -2474,36 +2711,49 @@ _BENIGN_W = {"F9/F10", "W2", "W3", "W5", "W6", "W7", "W8"}
 
 
 def self_test(timeout: float = 4.0) -> int:
-    """42 例：正例必过 / 负例必红（每条判据都有能变红的样本）。
+    """48 例：正例必过 / 负例必红（每条判据都有能变红的样本）。
 
     其中 1 例是 DEF-20261026-41 的 F12（未登记裸 dict ⇒ FAIL）、1 例是 W12（已登记+活锚 ⇒ WARN），
     另有 4 例锚存活状态直接断言（`_def_state_for` 用临时缺陷单库，**不依赖真实单状态** ——
     否则真单一关单，自检就跟着变红）。
+    **4 例是 DEF-20261023-05 的 A/B/C/C'**（F16 帮助走 stdout / F17 `--json` 静音 /
+    F18 值域错 rc=2 / F19 子命令 help 作用域），正例 `route_all_ok` 证明这几条探针在本机真能跑绿。
     """
     bad = 0
     n = 0
     global _DEF_LIVE
     _DEF_LIVE = {"DEF-20261026-41"}      # 夹具目录里没有真缺陷单库 ⇒ 注入"活锚"
-    for name, files, want_f, want_w in CASES:
-        n += 1
-        tmp = Path(tempfile.mkdtemp(prefix=f"cli_check_{name}_"))
-        try:
-            got_f, got_w = _verdict_of(tmp, files, timeout)
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-        # **fail 集合必须精确相等**：2026-10-20 对抗审查指出首版用 `want ⊆ got` 是超集判定 ⇒
-        # 交叉污染（A 判据的失败被 B 用例吞掉）看不出来，"有牙齿"是假象。
-        ok_f = (got_f == want_f)
-        unexpected_w = got_w - _BENIGN_W - want_w
-        missing_w = want_w - got_w
-        ok_w = (not unexpected_w) and (not missing_w)
-        status = "PASS" if (ok_f and ok_w) else "FAIL"
-        if status == "FAIL":
-            bad += 1
-        print(f"  {status} {name:<22} fail={sorted(got_f)} warn={sorted(got_w)}"
-              + ("" if status == "PASS" else
-                 f"  ← 期望 fail={sorted(want_f)} warn⊇{sorted(want_w)}；"
-                 f"多出 {sorted(unexpected_w)} 缺 {sorted(missing_w)}"))
+    # 🔴 2026-10-27（gov-cli）：`bare_json_registered_live` 用例**必须自带登记**，不许读真实
+    #    `BARE_JSON_REGISTRY` —— 真实登记会随锚单关单被摘除（实测：DEF-20261026-41 关单后
+    #    登记被摘，该用例从 W12 变成 F12 红），于是自检跟着真单状态红绿摆。
+    #    这正是 `_DEF_LIVE` 当初修掉的同一种病，只是漏了登记表这一半。
+    _reg_saved = dict(BARE_JSON_REGISTRY)
+    BARE_JSON_REGISTRY["scripts/v2/落地/实时快照.py"] = {
+        "def": "DEF-20261026-41", "why": "自检夹具：假登记，专门验证「已登记+活锚」⇒ W12 通道"}
+    try:
+        for name, files, want_f, want_w in CASES:
+            n += 1
+            tmp = Path(tempfile.mkdtemp(prefix=f"cli_check_{name}_"))
+            try:
+                got_f, got_w = _verdict_of(tmp, files, timeout)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            # **fail 集合必须精确相等**：2026-10-20 对抗审查指出首版用 `want ⊆ got` 是超集判定 ⇒
+            # 交叉污染（A 判据的失败被 B 用例吞掉）看不出来，"有牙齿"是假象。
+            ok_f = (got_f == want_f)
+            unexpected_w = got_w - _BENIGN_W - want_w
+            missing_w = want_w - got_w
+            ok_w = (not unexpected_w) and (not missing_w)
+            status = "PASS" if (ok_f and ok_w) else "FAIL"
+            if status == "FAIL":
+                bad += 1
+            print(f"  {status} {name:<22} fail={sorted(got_f)} warn={sorted(got_w)}"
+                  + ("" if status == "PASS" else
+                     f"  ← 期望 fail={sorted(want_f)} warn⊇{sorted(want_w)}；"
+                     f"多出 {sorted(unexpected_w)} 缺 {sorted(missing_w)}"))
+    finally:
+        BARE_JSON_REGISTRY.clear()
+        BARE_JSON_REGISTRY.update(_reg_saved)
     print(f"CLI体检 self-test：{n - bad}/{n} 例通过" + ("" if bad == 0 else f"（{bad} 例不过）"))
     if bad == 0 and not _anchor_selftest():
         bad += 1
