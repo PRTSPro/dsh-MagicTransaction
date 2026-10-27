@@ -1717,6 +1717,107 @@ def force_utf8(stream=None) -> None:
             pass
 
 
+def trigger_info() -> dict:
+    r"""谁发起了这次运行（DEF-20261026-40）。**只读、无副作用、失败一律降级**。
+
+    为什么需要（实测事故，不是设想）：2026-10-26 20:59:35 有一轮 `--phase derive` 真实写了生产库
+    （8e 财务时点事件 + 9b 删 55 文件），而 `run.start` 里只有 `argv`/`cwd` ——
+    **`cwd=C:\WINDOWS\system32`、不在 10 个计划任务之列、无任何来源字段** ⇒ 事后**无法归属**。
+    审计时连"这次写是谁发起的"都答不出来，而"能不能归属"是复盘/追责/并发写判读的前提。
+
+    口径（挑不出歧义就报 `unknown`，绝不猜）：
+      · `task`   —— 优先取环境变量 `ADATA_TASK`（计划任务自报，唯一能拿到**任务名**的通道：
+        Windows Task Scheduler **不暴露 PID↔任务名映射**，进程树只能看出"经不经过 taskeng"）；
+        没有就报 `None` 并在 `hint` 里写明"计划任务未设 ADATA_TASK ⇒ 任务名不可知"。
+      · `via`    —— 父进程链判定：`taskeng/taskhostw/svchost`（计划任务）/ `pwsh/powershell/cmd/bash`
+        （交互终端）/ `python`（被父 Python 拉起，如 `日更机械` 的子步）/ `explorer`（手点）/ `未知`。
+      · `ppid` / `parent` / `chain` —— 父进程 pid、名字+命令行、以及整条链（父→子）。
+      · `session` —— `SESSIONNAME`（Console = 本机登录会话；RDP-* = 远程）/ 用户名。
+      · `unknown` —— 判不出来时为 True（父进程拿不到、名字不在已知集、或 cwd 是系统目录
+        `C:\WINDOWS\…` 且没有 `ADATA_TASK`）—— 这种运行会**额外落一条 WARN 事件**
+        `run.trigger_unknown`，让它可见而不是静默混过去。
+      · `clock` —— 本机时区偏移（分钟），用于事后判断"这次写发生在哪个墙钟点"。
+    """
+    out: dict = {"task": None, "via": "未知", "ppid": None, "parent": None,
+                 "chain": [], "session": None, "unknown": True, "hint": ""}
+    try:
+        t = (os.environ.get("ADATA_TASK") or "").strip()
+        if t:
+            out["task"] = t[:80]
+    except Exception:                                          # noqa: BLE001
+        pass
+    try:
+        out["session"] = (os.environ.get("SESSIONNAME")
+                          or os.environ.get("USERNAME") or None)
+    except Exception:                                          # noqa: BLE001
+        pass
+    chain: list[str] = []
+    via = "未知"
+    try:
+        out["ppid"] = os.getppid()
+    except Exception:                                          # noqa: BLE001
+        pass
+    try:
+        import psutil                                     # 已有依赖（健康检查/内存守卫都在用）
+        p = psutil.Process(os.getpid()).parent()
+        for _ in range(5):                                # 最多 5 层，够覆盖 任务→cmd→python
+            if p is None:
+                break
+            try:
+                nm = (p.name() or "").lower()
+            except Exception:                             # noqa: BLE001
+                break
+            try:
+                cl = " ".join(p.cmdline() or [])[:300]
+            except Exception:                             # noqa: BLE001
+                cl = ""
+            if not chain:
+                out["parent"] = {"pid": p.pid, "name": nm, "cmdline": cl}
+            chain.append(f"{nm}({p.pid})")
+            low = nm + " " + cl.lower()
+            if any(k in nm for k in ("taskeng", "taskhostw", "taskhost", "schtasks")) or \
+                    ("svchost" in nm and "schedule" in cl.lower()):
+                via = "计划任务"
+                break
+            if any(k in nm for k in ("pwsh", "powershell", "cmd.exe", "cmd", "bash", "sh.exe",
+                                     "wt.exe", "windowsterminal", "conhost")):
+                via = "交互终端"
+                break
+            if any(k in nm for k in ("explorer",)):
+                via = "资源管理器手点"
+                break
+            if "python" in nm or "md_tools" in nm:
+                via = "父 Python 进程"
+                # 继续往上找：最终来源可能还是计划任务（`日更机械` 拉子步就是这种形态）
+            try:
+                p = p.parent()
+            except Exception:                             # noqa: BLE001
+                break
+    except Exception as e:                                # noqa: BLE001
+        out["hint"] = f"父进程链取不到（{type(e).__name__}）⇒ 来源不可知"
+    out["via"] = via if (chain or out["task"]) else "未知"
+    out["chain"] = chain
+    # 病态形态：cwd 在系统目录 + 没有任务名自报 ⇒ 归属不了（20:59 那次就是这一形态）
+    try:
+        cwd = os.getcwd().lower()
+        if out["task"] is None and (("\\windows\\" in cwd) or cwd.rstrip("\\").endswith("\\windows")):
+            out["unknown"] = True
+            out["hint"] = (out["hint"] + "；" if out["hint"] else "") + \
+                "cwd 在系统目录且无 `ADATA_TASK` ⇒ 归属不了（计划任务请设 ADATA_TASK=<任务名>）"
+        elif out["task"] is not None or via != "未知":
+            out["unknown"] = False
+    except Exception:                                          # noqa: BLE001
+        pass
+    if out["task"] is None and out["unknown"]:
+        out["hint"] = (out["hint"] + "；" if out["hint"] else "") + \
+            "计划任务未设 `ADATA_TASK` ⇒ 任务名不可知（PID↔任务名映射 Windows 不提供）"
+    try:
+        out["clock"] = -int(datetime.now().astimezone().utcoffset().total_seconds() // 60)
+    except Exception:                                          # noqa: BLE001
+        pass
+    return out
+
+
 def setup(command: str, *, level=None, console=None, file=None,
           dir=None, max_mb=None, console_stream=None, run_start: bool = True, argv=None) -> Log:
     """建立/复用本进程的日志句柄。幂等；任何失败都降级为 console-only，绝不抛异常。
@@ -1769,11 +1870,24 @@ def setup(command: str, *, level=None, console=None, file=None,
         log.level = _norm_level(level)
         _LOGS[name] = log
         if run_start:
+            # 🔴 `trigger`（DEF-20261026-40）：**什么时候、被谁**拉起来的 —— 20:59 那次写生产库
+            #    的 derive 轮次事后无法归属，就是因为台账里只有 argv/cwd。**只加字段，旧台账照读**。
+            _trig = trigger_info()
             log.event("run.start", "开始：" + name, data={
                 "argv": list((argv if argv is not None else sys.argv[1:]) or []),
                 "cwd": os.getcwd(), "level": log.level,
                 "file": _RUN.path.name if _RUN.path else None,
+                "trigger": _trig,
             })
+            if _trig.get("unknown"):
+                # 病态案例必须**有信号**（验收判据 ①）：单落一条 WARN 事件，不污染人读输出，
+                # 但 `日志.py grep 'trigger_unknown'` 与 stats 的 WARN 计数都看得见。
+                log._emit("WARN", "运行来源不可归属：" + (_trig.get("hint") or "无来源字段"),
+                          event="run.trigger_unknown", quiet=True,
+                          data={"via": _trig.get("via"), "ppid": _trig.get("ppid"),
+                                "chain": _trig.get("chain"), "session": _trig.get("session"),
+                                "cwd": os.getcwd(),
+                                "argv": list(sys.argv[1:])})
         return log
 
 

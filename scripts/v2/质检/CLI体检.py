@@ -385,8 +385,8 @@ def static_facts(path: Path, root: Path) -> dict:
     """单个文件的静态事实（不执行任何东西）。"""
     rel = path.relative_to(root).as_posix()
     rec = dict(rel=rel, lines=0, parse_error="", help_path="", declared=[], reconf=False,
-               json_flag=False, schema_lit=False, entry=False, guard_scope="", imported_by=[],
-               doc_first="", reject_path=False)
+               json_flag=False, schema_lit=False, schema_strong=True, entry=False,
+               guard_scope="", imported_by=[], doc_first="", reject_path=False)
     try:
         src = _read_text(path)
     except OSError as e:
@@ -413,6 +413,10 @@ def static_facts(path: Path, root: Path) -> dict:
     reconf = False
     json_flag = False
     schema_lit = False
+    #: 「envelope 证据**够硬**」= `schema` 出现在**结构位置**（dict 键 / `["schema"]` 下标 /
+    #: `schema=` 关键字 / 共享 helper 名）。`schema_lit` 则是"源码里出现过这个字符串常量"，
+    #: 它会把**文档字符串里举的例子**也算成证据（DEF-20261026-41 的假绿通道，2026-10-27 修）。
+    schema_strong = False
     entry = False
     help_cmp = False
     reject_lit = False
@@ -485,9 +489,11 @@ def static_facts(path: Path, root: Path) -> dict:
             # 判据看的是**契约**，不是 `"schema"` 这七个字符落在哪个文件里。
             if nm in ("emit_verdict", "emit_ok", "emit_fail", "emit", "envelope"):
                 schema_lit = True
+                schema_strong = True
             # `json.dumps(dict(schema=SCHEMA, …))` 这种**关键字**写法也算（只查字面量会漏）
             if any(kw.arg == "schema" for kw in node.keywords):
                 schema_lit = True
+                schema_strong = True
             if nm in ("exit", "SystemExit"):
                 exit_used = True
         if isinstance(node, ast.Attribute) and node.attr == "argv":
@@ -497,6 +503,15 @@ def static_facts(path: Path, root: Path) -> dict:
                 json_flag = True
             if node.value == "schema":
                 schema_lit = True
+        # `schema` 的**结构位置**（DEF-20261026-41 的假绿通道：文档字符串里举例也算 Constant）
+        if isinstance(node, ast.Dict):
+            for _k in node.keys:
+                if isinstance(_k, ast.Constant) and _k.value == "schema":
+                    schema_strong = True
+        if isinstance(node, ast.Subscript):
+            _sl = node.slice
+            if isinstance(_sl, ast.Constant) and _sl.value == "schema":
+                schema_strong = True
 
                 if node.value in ("GetoptError",):
                     getopt_err_lit = True
@@ -569,6 +584,7 @@ def static_facts(path: Path, root: Path) -> dict:
         argparse_ok=bool(argparse_parser and argparse_parse), getopt_ok=getopt_ok,
         argparse_strict=argparse_strict,
         reconf=reconf, json_flag=("--json" in declared), schema_lit=schema_lit,
+        schema_strong=schema_strong,
         entry=entry, help_cmp=help_cmp, argv_used=argv_used, reject_path=reject_lit,
         exit_used=exit_used,
         declared=sorted(declared),
@@ -1191,6 +1207,13 @@ def judge(root: Path, jobs: int = 8, timeout: float = 45.0, static_only: bool = 
                              f"BARE_JSON_REGISTRY 并绑**仍 open** 的 DEF 锚）")
         elif rel in BARE_JSON_REGISTRY:
             warns.append(f"W6 数据流 JSON 登记已过期 {rel}（现在有 envelope 了，请摘除登记）")
+        # W13（2026-10-27 新增，DEF-20261026-41 的假绿通道）：`schema_lit` 只证明"源码里出现过
+        # 这个字符串常量"—— **文档字符串里举的例子**也算。所以当证据只来自非结构位置时点名：
+        # 判据仍按 F12 绿（不引入新的红），但"绿"的含义被写清楚了（warn 是可见性，不是拦截）。
+        if e["json_flag"] and e["schema_lit"] and not e.get("schema_strong", True):
+            warns.append(f"W13 envelope 证据可能来自**别人**的输出 {rel}（`\"schema\"` 没出现在 "
+                         f"dict 键 / `[\"schema\"]` 下标 / `schema=` 关键字里 ⇒ 本脚本输出的可能仍是"
+                         f"裸 dict；请人读一眼 `--json` 的末行）")
         if not e["doc_first"]:
             warns.append(f"W2 无说明（docstring 首行为空） {rel}")
         # 只要静态 F2/F3 都过就真跑（F3 可由 import 已兜底的共享模块继承 —— 首版漏了这一支，
@@ -1914,6 +1937,30 @@ print(json.dumps({"bars": 1}))
 sys.exit(0)
 ''',
     }, set(), {"W12"}),
+
+    # 🔴 W13（2026-10-27 新增，DEF-20261026-41 的**假绿通道**）：`schema_lit` 只要求"源码里有一个
+    #    值等于 `schema` 的字符串常量"—— 于是**解析别人 envelope 的脚本**（`if "schema" in payload:`）
+    #    也算"自己走了 envelope"，而它自己的 `--json` 输出还是裸 dict。
+    #    本夹具钉住：这种情况 F12 不红（不引入假红），但必须点名 W13（可见性）。
+    #    反证：把 `schema_strong` 的 dict-键/下标/关键字判定删掉 ⇒ 本夹具不再出 W13 ⇒ 这条红。
+    ("schema_only_in_parsing", {
+        "scripts/v2/doccmp_envelope.py": '''# -*- coding: utf-8 -*-
+"""脚本：--json 输出**裸 dict**，源码里的 "schema" 只是用来解析**别人**的输出。
+
+用法：doccmp_envelope.py [--json]
+"""
+import argparse, json, sys
+for _s in (sys.stdout, sys.stderr):
+    _s.reconfigure(encoding="utf-8", errors="replace")
+ap = argparse.ArgumentParser(description=__doc__)
+ap.add_argument("--json", action="store_true")
+a = ap.parse_args()
+payload = json.loads('{"schema": 1, "data": {"n": 1}}')
+if "schema" in payload:
+    print(json.dumps({"n": payload["data"]["n"]}))
+sys.exit(0)
+''',
+    }, set(), {"W13"}),
 
     ("library_exempt", {
         "scripts/v2/_cli.py": FIX_CLI,

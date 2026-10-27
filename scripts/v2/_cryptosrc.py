@@ -1302,6 +1302,26 @@ def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
     span = INTERVAL_MS[period]
     rows: list[tuple] = []
     cur_end = end_ms
+    # 🔴 DEF-20261027-03 / -08（2026-10-27 实测定位）：统计族**只认「已收线」的 UTC 日**。
+    #
+    # 未钳时会发生什么（这就是"半截文件"的真正成因，不是网络故障）：
+    #   调用方传 `--end 今天(UTC)` ⇒ `endTime = 今天 23:59:59`，而请求发生在当天中途
+    #   ⇒ 源只可能给到"当前时刻"的数据，但落盘分片的 `cover` 是按**请求参数**推的
+    #   ⇒ `.meta.cover` 声称覆盖整天 ⇒ `.meta.partial=True`
+    #   ⇒ 回放侧 fail-closed（`RawMissingError`）**一律拒收** ⇒ 整条入库链停摆。
+    # 实测：原始层 `crypto` 存量 **8,572 份** partial（kline 2900 / long_short 2610 /
+    #   open_interest 1668 / funding 1393），其中 **95% 落在 10-24~10-27**；
+    #   样例 meta：`endTime=2026-10-27 23:59:59 UTC` 而 `landed_at=2026-10-27T00:16Z`。
+    #
+    # 为什么钳在这里（而不是调用侧）：本函数是全部 4 个统计族（oi / long_short /
+    #   taker / top_*）的**唯一**分页入口 —— 钳一处即全覆盖，调用方不必各自记得。
+    # 为什么不影响 kline：分钟级 K 线走 `_page_binance_klines`，**不需要"收线"**
+    #   （它按 1m/5m 粒度取到当前时刻是正常的），故那条路径一字未动。
+    # 代价（已知且可接受）：统计族**当天取不到**，库里最多落后 1 个 UTC 日 ——
+    #   这与 `.agents\docs\加密域数据源与完整性.md` 的既定口径一致，且如实写在 C7/C11 判据的容差里。
+    _today0_ms = dt_to_ms(datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0))
+    if cur_end >= _today0_ms:
+        cur_end = _today0_ms - 1
     pages = 0
     # 覆盖性断言用的**实际最早时间戳**（见函数末尾；CD-05）
     oldest_seen: int | None = None

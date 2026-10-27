@@ -16,9 +16,10 @@
 `_self_test()` 在主路径**无条件执行**（不是 `--self-test` 旗标 —— 门禁跑本脚本时不带旗标，
 带旗标的自检历史上从没被执行过，见 `质检\\自检覆盖.py` 的来由）。
 """
-_KNOWN_FLAGS = ('--json',)   # CLI 参数白名单（2026-09-30 审计 P0-2）
+_KNOWN_FLAGS = ('--json', '--long-run-hours')   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import json
+import os
 import sys
 import time
 from datetime import date, datetime
@@ -29,6 +30,16 @@ from _common import (V2, V2_GLOB, ADJ_DIR, STATE, duck, out,
 #: 🔴 仓根走**单一来源**（DEF-20261026-38）：本文件原写 8 处 `Path(r"E:\A-data\…")` ——
 #: 换盘/异机恢复时字面量会指到别处，而"读到别的树"是静默失败（历史上 E→D 迁库踩过两次）。
 from 路径 import ROOT  # noqa: E402 —— `_common` 已把 scripts\v2 放进 sys.path
+
+#: 长跑进程阈值（DEF-20261026-40）：> N 小时还在跑的计算进程 = 孤儿嫌疑，**只报不杀**。
+#: 实测来由：2026-10-26 21:36 的进程表里 4 个 python.exe 全部启动于 2026-10-25 12:28:35
+#: （`工作区\加密1m数据评估_20261025\_run1m.py` ×2 + `strategy backtest` ×2，累计 CPU 数万秒），
+#: 已跑 >33 小时；而当时的健康检查只数「落地拉取进程」，**看不见它们** ——
+#: 孤儿进程占 CPU/内存会把后续重活推向 85% 内存红线（AGENTS.md 硬约束 8），
+#: 且会让"某次门禁红是不是并发写造成的"无法判断。
+LONG_RUN_H = 6.0
+#: 长跑扫描的进程名匹配（计算口径：python 系 + 引擎制品）；`tasklist` 之外不需要额外权限。
+LONG_RUN_NAMES = ("python", "pythonw", "md_tools")
 
 JUNK_DIRS = [
     ("T0 迁移临时库", ROOT / "工作区" / "架构迁移_20260917" / "_T0临时库"),
@@ -55,6 +66,60 @@ def dir_size(p: Path):
 
 def fmt_gb(n):
     return f"{n / 1024**3:.1f} GB" if n is not None else "不存在"
+
+
+def long_running_procs(min_hours: float = LONG_RUN_H) -> list:
+    """列出运行时长 > `min_hours` 小时的 python/引擎进程（DEF-20261026-40；**只报不杀**）。
+
+    口径与排除项（每一条都是"否则读数是假的"）：
+      · 只看 `python*` / `md_tools*` 名字 —— 本仓的计算/回测/落地全走这两类；
+      · **排除自己和自己的祖先链**：门禁/日更机械自己也是 python，算进去就是每轮恒 WARN；
+      · 用 `create_time`（墙钟）而非 CPU 时间：孤儿进程的特征是"挂着不动"，CPU 可能很低；
+      · `psutil` 不可用 / 取不到的进程 ⇒ **跳过并计数**（`errors`），不假装"没有孤儿"；
+      · 返回值只做展示（pid / 名字 / 小时 / CPU 秒 / 命令行前 120 字）—— **不杀、不告警驱动动作**。
+    """
+    try:
+        import psutil
+    except Exception as e:                                          # noqa: BLE001
+        return [{"error": f"psutil 不可用（{type(e).__name__}）"}]
+    now = time.time()
+    skip_pids = set()
+    try:
+        me = psutil.Process(os.getpid())
+        skip_pids.add(me.pid)
+        skip_pids.update(p.pid for p in me.parents())
+    except Exception:                                               # noqa: BLE001
+        skip_pids.add(os.getpid())
+    hot, errs = [], 0
+    for p in psutil.process_iter(["pid", "name", "create_time", "cmdline"]):
+        try:
+            if p.pid in skip_pids:
+                continue
+            nm = (p.info.get("name") or "").lower()
+            if not any(k in nm for k in LONG_RUN_NAMES):
+                continue
+            ct = p.info.get("create_time") or 0
+            hours = (now - ct) / 3600.0 if ct else 0.0
+            if hours < min_hours:
+                continue
+            try:
+                cpu = p.cpu_times()
+                cpu_s = round(cpu.user + cpu.system, 1)
+            except Exception:                                       # noqa: BLE001
+                cpu_s = None
+            hot.append({"pid": p.pid, "name": p.info.get("name"),
+                        "hours": round(hours, 1), "cpu_s": cpu_s,
+                        "cmdline": (" ".join(p.info.get("cmdline") or []))[:120]})
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            errs += 1
+            continue
+        except Exception:                                           # noqa: BLE001
+            errs += 1
+            continue
+    hot.sort(key=lambda x: -x["hours"])
+    if errs:
+        hot.append({"error": f"{errs} 个进程取不到信息（AccessDenied/消失）—— 读数可能少报"})
+    return hot
 
 
 #: 交易日历（SSE；日更脚本同源）—— 数据新鲜度按**交易日**判，不按日历天（2026-10-04 修）
@@ -286,6 +351,17 @@ def _self_test(verbose: bool = False):
 def main():
     t0 = time.time()
     report = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "checks": {}, "warns": [], "fails": []}
+
+    # `--long-run-hours N`（DEF-20261026-40 的可证伪入口）：判据的**回归**就是把它调小到
+    # 1 分钟再跑一次 —— 那么"刚起来的 python"也会被列出来 ⇒ 证明这条判据真的在看进程表。
+    a_long_h = LONG_RUN_H
+    for _i, _x in enumerate(sys.argv[1:]):
+        if _x == "--long-run-hours" and _i + 2 <= len(sys.argv[1:]):
+            try:
+                a_long_h = float(sys.argv[1:][_i + 1])
+            except (ValueError, IndexError):
+                print("bad_args: --long-run-hours 需要数字", file=sys.stderr)
+                return 2
 
     # --- 0 判据自证（无条件执行；见 `_self_test` 的说明）---
     _st = _self_test()
@@ -539,6 +615,29 @@ def main():
     report["checks"]["落地拉取进程"] = pullers
     if pullers > 2:
         report["warns"].append(f"落地拉取进程 {pullers} 个——疑似重复拉取,同一 token 并行会互相限频")
+    # --- 4b 长跑进程（DEF-20261026-40）---
+    # 为什么放在"落地拉取进程"后面：那两个数回答的是不同问题 ——
+    #   「落地拉取进程」= 有没有重复拉取（数据侧）；「长跑进程」= 有没有**孤儿计算进程**（资源侧）。
+    # 实测缺口：2026-10-26 4 个 python 已跑 >33 小时，而旧判据只看前者 ⇒ 完全看不见。
+    # 只报不杀：杀进程要人判（可能是正在跑的回测），本判据只让它**可见**。
+    _lh = float(os.environ.get("ADATA_HEALTH_LONG_RUN_H") or a_long_h)
+    try:
+        hot = long_running_procs(_lh)
+    except Exception as e:                                          # noqa: BLE001
+        hot = [{"error": f"长跑扫描失败（{type(e).__name__}: {e}）"}]
+    _bad = [x for x in hot if "error" not in x]
+    report["checks"][f"长跑进程(>{_lh:g}h)"] = (
+        f"{len(_bad)} 个" + (f"（最久 {_bad[0]['hours']}h）" if _bad else ""))
+    for _x in hot:
+        if "error" in _x:
+            report["warns"].append(f"长跑进程扫描不完整：{_x['error']}")
+    if _bad:
+        report["warns"].append(
+            f"有 {len(_bad)} 个计算进程已运行 >{_lh:g} 小时（孤儿嫌疑，**只报不杀**）："
+            + "；".join(f"pid {x['pid']} {x['hours']}h cpu={x['cpu_s']}s {x['cmdline'][:60]}"
+                       for x in _bad[:4])
+            + ("…" if len(_bad) > 4 else "")
+            + "（处置：确认是不是正在跑的回测/评估；不要的直接 kill，占着内存会把后续重活推向 85% 红线）")
     # ⚠️ 2026-10-26（同轮修）：原判据 `fac_max < str(last_data)[:10]` 拿 `'20261026'`
     # （`YYYYMMDD`）跟 `'2026-10-26'`（`YYYY-MM-DD`）**比字符串** ⇒ 第 5 个字符 `'1'`(0x31)
     # 永远大于 `'-'`(0x2d) ⇒ 这条"因子落后"**从未触发过**（格式不一致造成的恒绿）。
@@ -647,6 +746,6 @@ if __name__ == "__main__":
     import os as _os_cli, sys as _sys_cli
     _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.abspath(__file__))))
     from _cli import guard_argv as _guard_argv
-    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=(), command='健康检查',
+    _guard_argv(_KNOWN_FLAGS, __doc__, value_flags=('--long-run-hours',), command='健康检查',
                 allow_positional=False)
     raise SystemExit(run_log(main))

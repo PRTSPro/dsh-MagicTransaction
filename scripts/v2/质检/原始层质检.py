@@ -1224,6 +1224,91 @@ def etf_check(con) -> dict:
     return out
 
 
+# ---------------------------------------------------------------- RW-1d 板块双向对拍
+#
+# 🔴 2026-10-27 新增（缺陷单 DEF-20261026-27 ③）：**RW-1 的口径是单向的**
+#   ——「lake 有数据的日子／标的 ⇒ 原始层必须有文件」。
+#   于是「lake 整块缺一个板块」永远不进候选：现场北交所 347 只自 2026-09-21 起整板消失
+#   连续 20 个交易日，RW-1 一次都没报过（它连"这一天应该有 BJ"都不知道）。
+#   本条补上**另一半方向**：同一天里两个数据面的**板块集合**必须相等。
+#     · 原始层有、lake 没有 ⇒ **漏入库**（BJ 源一旦接上，lake 不入库当天就红 ——
+#       这正是本单要求"反向口径"的用处：先有外部锚，才可能发现库里少了）
+#     · lake 有、原始层没有 ⇒ 原始层缺该板块（RW-1 细判的板块级汇总，便于一眼定位）
+#   ⚠️ **口径边界（别误读成"改好了"）**：本条**发现不了**"raw 与 lake 同时缺 BJ"——
+#   两边都空就是相等。那一半由 `t5_业务层.py` 的板块基线判据抓（拿 `stock_universe`
+#   的标称口径判整板塌方）。两个判据方向互补，缺任一半都留着一个盲区。
+BOARD_SUFFIX = (("BJ", ".BJ"), ("SH", ".SH"), ("SZ", ".SZ"))
+
+
+def board_of(text: str) -> str:
+    """代码/文件名 → 板块（`SH`/`SZ`/`BJ`）；认不出返回 `""`（**不猜**）。"""
+    up = str(text).upper()
+    for name, suf in BOARD_SUFFIX:
+        if suf in up:
+            return name
+    return ""
+
+
+def board_pair_gap(raw_boards: dict, lake_boards: dict) -> dict:
+    """**纯函数**（`--self-test` ⑮ 覆盖）：板块集合**双向**对拍。
+
+    → `{"raw_only": [(板块, 原始层数, lake 数)], "lake_only": [...]}`
+    「两边都是 0」不算缺口（那说明该板块本来就没有数据，交给别的判据），只有一边为 0
+    而另一边有数据才点名 —— 这样不会因为"某板块库内从无数据"天天假红。
+    """
+    raw_only, lake_only = [], []
+    for b in sorted(set(raw_boards) | set(lake_boards)):
+        r, l = int(raw_boards.get(b, 0) or 0), int(lake_boards.get(b, 0) or 0)
+        if r and not l:
+            raw_only.append((b, r, l))
+        elif l and not r:
+            lake_only.append((b, r, l))
+    return {"raw_only": raw_only, "lake_only": lake_only}
+
+
+def board_pair_check(con, day: str | None = None) -> dict:
+    """RW-1d：取「原始层与 lake **都有数据**的最近一天」，比对板块集合。
+
+    只查一天（`lake_last_day` 19s + 一天的分组计数）：这是**方向性判据**，不是逐日账本 ——
+    逐日缺口已由 RW-1（日级/标识级）覆盖，这里只看"板块这一层有没有整块掉"。
+    读不到任何一边 ⇒ `skipped` 如实说明（**不当通过**，也不制造假红）。
+    """
+    if not RAW.stats()["enabled"]:
+        return {"skipped": "原始层开关关闭（RW-1d 需要原始层做外部锚）"}
+    rule = next((r for r in RULES.RULES if r["domain"] == "ashare_minute"), None)
+    if not rule:
+        return {"skipped": "规则表里没有 ashare_minute 域"}
+    raw_days = raw_days_of("ashare_minute")
+    if not raw_days:
+        return {"skipped": "原始层没有 ashare_minute 的日目录"}
+    last = day or lake_last_day(con, rule["key"], rule["table"], rule.get("date_col", ""))
+    if not last:
+        return {"skipped": "lake 的 biz.minute_1_adj 没有数据"}
+    cand = [d for d in sorted(raw_days, reverse=True) if d <= last][:5]
+    if not cand:
+        return {"skipped": f"原始层最新日 {max(raw_days)} 早于 lake 最新日 {last}"}
+    alias = lake_attach(con, rule["key"], ro=True, use=False)
+    for d in cand:
+        raw_b: dict = {}
+        for _day, ident, _p in RAW.iter_stored("ashare_minute", since=d, until=d):
+            b = board_of(ident)
+            if b:
+                raw_b[b] = raw_b.get(b, 0) + 1
+        if not raw_b:
+            continue
+        rows = con.execute(
+            f'SELECT upper(right("{rule["id_col"]}", 2)) b, count(DISTINCT "{rule["id_col"]}")'
+            f' FROM {alias}."{rule["table"]}" WHERE CAST("{rule.get("date_col", "trade_date")}"'
+            f' AS DATE) = CAST(? AS DATE) GROUP BY 1', [d]).fetchall()
+        lake_b = {str(b): int(n) for b, n in rows if b}
+        if not lake_b:
+            continue
+        out = {"day": d, "raw": raw_b, "lake": lake_b}
+        out.update(board_pair_gap(raw_b, lake_b))
+        return out
+    return {"skipped": f"原始层与 lake 找不到两边都有数据的同一天（原始层最近 {cand[0]}）"}
+
+
 def ledger_stale(ledger: dict) -> dict:
     """**已接受缺口的陈旧条目**（B-03）：该缺口现在已经不需要了，条目却还在替它遮掩。
 
@@ -1730,6 +1815,58 @@ def _self_test() -> int:
                   "OK" if good14 else "FAIL（跨作用域仍被误拒 or 同作用域保护被放宽）")
             ok &= bool(good14)
 
+            # ⑮ RW-1d 板块**双向**对拍（2026-10-27 加，DEF-20261026-27 ③）─────────────
+            #    RW-1 的口径是单向「lake 有 ⇒ 原始层必须有」，于是"lake 整块缺一个板块"
+            #    **永远不进候选**：现场北交所 347 只自 2026-09-21 起整板消失 20 个交易日，
+            #    RW-1 一次都没报过。本条补的是另一半方向。
+            #    负例化身：① 把 `board_pair_gap` 的 `raw_only` 分支删掉 ⇒ ⑮/⑮e FAIL
+            #      （"原始层有、库里整块没有"再也看不见 —— 那正是本单要补的那半边）；
+            #      ② 把"两边都 0"也报成缺口 ⇒ ⑮d FAIL（该板块库内从无数据 ⇒ 天天假红）。
+            g15 = board_pair_gap({"SH": 10, "SZ": 20}, {"SH": 10, "SZ": 20})
+            g15b = board_pair_gap({"SH": 10, "SZ": 20, "BJ": 343}, {"SH": 10, "SZ": 20})
+            g15c = board_pair_gap({"SH": 10}, {"SH": 10, "SZ": 20})
+            g15d = board_pair_gap({"SH": 10, "BJ": 0}, {"SH": 10, "BJ": 0})
+            print(f"  ⑮ 板块双向：相等⇒无缺口／原始层有 lake 无 ⇒ "
+                  f"{[b for b, _r, _l in g15b['raw_only']]}／lake 有原始层无 ⇒ "
+                  f"{[b for b, _r, _l in g15c['lake_only']]}／两边都 0 不报 ⇒ "
+                  f"{not g15d['raw_only'] and not g15d['lake_only']}：",
+                  "OK" if (not g15["raw_only"] and not g15["lake_only"]
+                           and [b for b, _r, _l in g15b["raw_only"]] == ["BJ"]
+                           and [b for b, _r, _l in g15c["lake_only"]] == ["SZ"]
+                           and not g15d["raw_only"] and not g15d["lake_only"]) else "FAIL")
+            ok &= bool(not g15["raw_only"] and not g15["lake_only"]
+                       and [b for b, _r, _l in g15b["raw_only"]] == ["BJ"]
+                       and [b for b, _r, _l in g15c["lake_only"]] == ["SZ"]
+                       and not g15d["raw_only"] and not g15d["lake_only"])
+
+            # ⑮e 集成（**全合成**：临时 raw 根 + 内存 DuckDB）：一天里原始层有 BJ/SH/SZ、
+            #     lake 只有 SH/SZ ⇒ 真判据（`board_pair_check`）必须点名 BJ 漏入库。
+            #     ⚠️ 只打桩 `lake_attach`/`lake_last_day`（本该连真 lake 的两个入口），
+            #        其余（raw 目录扫描 + 板块归一 + 双向比较）走**生产代码本体**。
+            import duckdb as _dd15
+            _raw15 = tmp / "ashare_minute" / d1
+            _raw15.mkdir(parents=True, exist_ok=True)
+            for _n in ("600000.SH.min.1m.gz", "000001.SZ.min.1m.gz", "920001.BJ.min.1m.gz"):
+                (_raw15 / _n).write_bytes(b"")
+            _con15 = _dd15.connect()
+            _con15.execute("CREATE SCHEMA biz")
+            _con15.execute("CREATE TABLE biz.minute_1_adj (ts_code VARCHAR, trade_time TIMESTAMP)")
+            for _c in ("600000.SH", "000001.SZ"):
+                _con15.execute("INSERT INTO biz.minute_1_adj VALUES (?, CAST(? AS TIMESTAMP))",
+                               [_c, f"{d1} 09:31:00"])
+            _sv15 = (globals()["lake_attach"], globals()["lake_last_day"])
+            globals()["lake_attach"] = lambda con, key, ro=True, use=False: "biz"
+            globals()["lake_last_day"] = lambda *a, **k: d1
+            try:
+                r15 = board_pair_check(_con15)
+            finally:
+                globals()["lake_attach"], globals()["lake_last_day"] = _sv15
+                _con15.close()
+            _bj15 = [b for b, _r, _l in r15.get("raw_only") or []]
+            print(f"  ⑮e 集成（合成一天）：原始层 {r15.get('raw')} / lake {r15.get('lake')} "
+                  f"⇒ raw_only={_bj15}：", "OK" if _bj15 == ["BJ"] else f"FAIL（{r15}）")
+            ok &= bool(_bj15 == ["BJ"])
+
         finally:
             _me.lake_days = real
     finally:
@@ -1796,6 +1933,12 @@ def main(argv: list[str]) -> int:
     except Exception as e:  # noqa: BLE001
         print(f"⚠️ etf 逐日判据执行异常：{type(e).__name__}: {e}")
         etf = {"error": f"{type(e).__name__}: {e}"}
+    # RW-1d 板块**双向**对拍（DEF-20261026-27 ③）：单向口径看不见"整块板块没入库"
+    try:
+        bp = board_pair_check(con) if not _ONLY_RULE else {}
+    except Exception as e:  # noqa: BLE001
+        print(f"⚠️ RW-1d 板块双向对拍执行异常：{type(e).__name__}: {e}")
+        bp = {"error": f"{type(e).__name__}: {e}"}
     stale = ledger_stale(ledger)
 
     if prune:
@@ -1875,6 +2018,19 @@ def main(argv: list[str]) -> int:
                      f"（判 {etf['judged_days']} 天 / 查 {etf['codes_checked']} 个"
                      + ("，**已截断**" if etf.get("truncated") else "") + "）"
                      + f"；例：{etf['missing'][:3]}")
+    # RW-1d 板块双向对拍（DEF-20261026-27 ③）
+    if bp.get("error"):
+        fails.append(f"RW-1d 板块双向对拍未能执行：{bp['error']} —— 判据没跑就不能算通过")
+    elif bp.get("raw_only"):
+        fails.append(
+            f"RW-1d 板块双向（{bp.get('day')}）：原始层有、lake **整块没有** ⇒ 漏入库："
+            + "、".join(f"{b}（原始层 {r} 只 / lake {l} 只）" for b, r, l in bp["raw_only"])
+            + "；原始层板块 " + str(bp.get("raw")) + " / lake 板块 " + str(bp.get("lake")))
+    elif bp.get("lake_only"):
+        fails.append(
+            f"RW-1d 板块双向（{bp.get('day')}）：lake 有、原始层**整块没有** ⇒ 原始层缺板块："
+            + "、".join(f"{b}（原始层 {r} 只 / lake {l} 只）" for b, r, l in bp["lake_only"])
+            + "；原始层板块 " + str(bp.get("raw")) + " / lake 板块 " + str(bp.get("lake")))
     for name, v in rw3.items():
         lag = v.get("lag_days")
         # 🔴 2026-10-23（DEF-20261021-05）：**整域最近 N 天全是空壳** ⇒ 直接判 FAIL。
@@ -1942,7 +2098,7 @@ def main(argv: list[str]) -> int:
     if as_json:
         print(json.dumps({"schema": 1, "ok": not fails,
                           "data": {"rw1": rw1, "rw2": rw2, "rw3": rw3,
-                                   "rw1c_etf": etf, "ledger": str(LEDGER),
+                                   "rw1c_etf": etf, "rw1d_boards": bp, "ledger": str(LEDGER),
                                    "ledger_stale": stale, "cover_probe": cover_stat,
                                    "warns": warns},
                           "error": {"code": "raw_gap", "message": "; ".join(fails)}
@@ -2003,6 +2159,23 @@ def main(argv: list[str]) -> int:
               f"判 {etf.get('judged_days', 0)} 天 / 查 {etf.get('codes_checked', 0)} 个"
               f" / 缺 {etf.get('missing_total', 0)} 个"
               + ("（**已截断**）" if etf.get("truncated") else ""))
+    if _ONLY_RULE:
+        pass
+    elif bp.get("error"):
+        print(f"  {'板块双向 RW-1d':<18} ⚠️ {bp['error'][:70]}")
+    elif bp.get("skipped"):
+        print(f"  {'板块双向 RW-1d':<18} – {bp['skipped']}")
+    else:
+        flag = "✓" if not (bp.get("raw_only") or bp.get("lake_only")) else "✗"
+        _extra = ""
+        if bp.get("raw_only"):
+            _extra = " ⇒ **原始层有、lake 没有（漏入库）**：" + str(
+                [(b, f"原{r}", f"湖{l}") for b, r, l in bp["raw_only"]])
+        elif bp.get("lake_only"):
+            _extra = " ⇒ **lake 有、原始层没有**：" + str(
+                [(b, f"原{r}", f"湖{l}") for b, r, l in bp["lake_only"]])
+        print(f"  {'板块双向 RW-1d':<18} {flag} {bp.get('day')}：原始层板块 {bp.get('raw')} "
+              f"/ lake 板块 {bp.get('lake')}{_extra}")
     for name, v in rw3.items():
         if v.get("error"):
             continue

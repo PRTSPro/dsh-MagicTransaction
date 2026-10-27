@@ -263,6 +263,42 @@ def a4_markdown(con, rep: Report) -> None:
 
 
 # ---------------------------------------------------------------- A5
+def a5_daily_diff(fin_days: dict, dv_days: dict) -> list:
+    """**纯函数**（`--self-test` 覆盖）：逐日行数对拍 → 不一致的日期（升序）。
+
+    🔴 2026-10-27（DEF-20261026-25 ③）：把 A5 的"逐日"部分从内联代码里**提成可离线证伪的
+    纯函数**。缺陷单要求"把 fin 删一天再跑派生 ⇒ A5 必须红"，而那条回归在真库上做要**写生产湖**
+    ⇒ 改成"纯函数 + 夹具"，同一规则在不碰生产数据的前提下被钉住。
+    方向要**双向**：`set | set`（左边有/右边有都算），不是 `set & set` ——
+    只比交集会漏掉"整天多出来"与"整天没了"这两种漂移。
+    """
+    out = []
+    for d in set(fin_days) | set(dv_days):
+        if int(fin_days.get(d, 0) or 0) != int(dv_days.get(d, 0) or 0):
+            out.append(str(d))
+    return sorted(out)
+
+
+def a5_level(*, n_fin: int, n_dv: int, only_fin: int, only_dv: int,
+             diff_days: list) -> str:
+    """**纯函数**（`--self-test` 覆盖）：A5 的三态**规则**。
+
+    FAIL = 行数不等 / 有不可复现残留（fin 有而投影无）/ 逐日行数不齐；
+    WARN = **只有**"投影有、fin 无"（= 派生没跑，重跑即可，不动一行数据）；
+    PASS = 全一致。
+
+    🔴 规则写死在这里，**不许降级**：`only_fin > 0` 必须是 FAIL（DEF-20261026-25 的核心 ——
+    残留行意味着 fin 不是任何一次重跑的纯函数，重建/对拍永远对不上）；
+    逐日行数不齐即使**总数相等**也必须是 FAIL（行在两日之间挪动同样是漂移）。
+    负例化身 = `--self-test` ②a/②b/②c：把这三条降成 WARN/PASS ⇒ 自检当场红。
+    """
+    if n_fin != n_dv or only_fin > 0 or diff_days:
+        return "FAIL"
+    if only_dv > 0:
+        return "WARN"
+    return "PASS"
+
+
 def a5_derivation(con, rep: Report, days: int = 3) -> None:
     """以 ann_master 重放投影，与 fin 三表在**有覆盖的窗口**比对（见文件头判据说明）。"""
     import duckdb
@@ -292,7 +328,7 @@ def a5_derivation(con, rep: Report, days: int = 3) -> None:
     lake_attach(con2, "fin", alias="fin", ro=True, use=False)
     parts = derive.project(con2, ws, we)
 
-    msgs, fail, warn = [], 0, 0
+    msgs, levels, broken = [], [], False
     for table in ("ann_forecast", "ann_express", "ann_disclosure"):
         df = parts.get(table)
         con2.register("dv", df if df is not None else
@@ -303,7 +339,6 @@ def a5_derivation(con, rep: Report, days: int = 3) -> None:
         n_fin, n_dv = q1(con2, f"""SELECT count(*) FROM fin.{table} WHERE ann_date IN ({in_list})""")[0], \
             q1(con2, f"""SELECT count(*) FROM dv WHERE ann_date IN ({in_list})""")[0]
         if n_fin != n_dv:
-            fail += 1
             msgs.append(f"{table}: 行数不等（fin {n_fin:,} vs 投影 {n_dv:,}）—— 疑漏插或重复")
         # 🔴 2026-10-26 新增（DEF-20261026-25）：**逐日行数表** —— 只给总数看不出
         # "漂移集中在哪些日子"。漂移的典型成因是**增量派生**：`公告事件派生.py` 只重刷
@@ -317,13 +352,16 @@ def a5_derivation(con, rep: Report, days: int = 3) -> None:
             vd = {str(r[0]): int(r[1]) for r in con2.execute(
                 f"SELECT CAST(ann_date AS VARCHAR), count(*) FROM dv "
                 f"WHERE ann_date IN ({in_list}) GROUP BY 1").fetchall()}
-            diff_days = sorted(d for d in set(fd) | set(vd) if fd.get(d, 0) != vd.get(d, 0))
+            # 逐日对拍走**纯函数**（`--self-test` ② 用它做夹具回归），不在这里另写一份口径
+            diff_days = a5_daily_diff(fd, vd)
             if diff_days:
                 msgs.append(f"{table}: 逐日不等 {len(diff_days)} 天（{ws}~{we}）"
                             + "、".join(f"{d}(fin {fd.get(d, 0)}/投影 {vd.get(d, 0)})"
                                         for d in diff_days[:6])
                             + (" …" if len(diff_days) > 6 else ""))
         except Exception as e:                                    # noqa: BLE001
+            diff_days = []
+            broken = True          # 算不出 ≠ 一致（fail-closed：不许静默当通过）
             msgs.append(f"{table}: 逐日行数表算不出（{type(e).__name__}: {str(e)[:60]}）")
         only_fin = q1(con2, f"""SELECT count(*) FROM fin.{table} f
             WHERE f.ann_date IN ({in_list})
@@ -348,18 +386,21 @@ def a5_derivation(con, rep: Report, days: int = 3) -> None:
                 resid = ""
         con2.unregister("dv")
         if only_fin:
-            fail += 1
             msgs.append(f"{table}: fin 有 {only_fin} 行不在投影里（**不可复现残留**）{resid}")
         if only_dv:
-            warn += 1
             msgs.append(f"{table}: 投影有 {only_dv} 行未派生进 fin")
+        # 三态由**纯函数**定（规则与夹具回归同源，见 `a5_level` docstring）
+        levels.append(a5_level(n_fin=n_fin, n_dv=n_dv, only_fin=only_fin,
+                               only_dv=only_dv, diff_days=diff_days))
     con2.close()
     scope = f"{ws}~{we} 已覆盖 {len(covered)} 天"
     fix = ("修复：`%PY% scripts\\v2\\落地\\公告事件派生.py --full-window --json`（**全窗重投影**，"
            "把 ann_master 的当前状态整段写回 fin；幂等，带覆盖门与写后读回）")
-    if fail:
-        rep.add("A5", "派生一致性", "FAIL", f"{scope}：" + "；".join(msgs[:6]) + "；" + fix)
-    elif warn:
+    if broken or "FAIL" in levels:
+        rep.add("A5", "派生一致性", "FAIL",
+                f"{scope}：" + "；".join(msgs[:6]) + "；" + fix
+                + ("；⚠ 逐日判据未算全 ⇒ 按不通过处理（fail-closed）" if broken else ""))
+    elif "WARN" in levels:
         rep.add("A5", "派生一致性", "WARN",
                 f"{scope}：" + "；".join(msgs[:6]) + "；" + fix)
     else:
@@ -534,7 +575,28 @@ def _self_test() -> int:
     r6 = _run([_good])
     ck("⑥ 全 ok ⇒ PASS", r6["status"] == "PASS", f"{r6['status']}｜{r6['detail'][:100]}")
 
-    print("公告质检自检：%s" % ("通过（A3 六例）" if ok else "不通过"))
+    # ── ⑦ A5 **逐日对拍**的离线回归（2026-10-27，DEF-20261026-25 ③）────────────────
+    #   缺陷单要求的"把 fin 删一天再跑派生 ⇒ A5 必须红"在真库上做要**写生产湖**；
+    #   这里用**纯函数 + 夹具**把同一条规则钉住（规则本体 = `a5_daily_diff` / `a5_level`，
+    #   生产路径 `a5_derivation` 调的就是同一对函数）。
+    #   负例化身：把 `a5_level` 的 `only_fin > 0` 或 `diff_days` 从那行 `if` 里删掉 ⇒ ⑦b/⑦c 红。
+    ck("⑦ A5 逐日对拍：某日 fin 少 139 行 ⇒ 点名该日（DEF-20261026-25 的现场形态）",
+       a5_daily_diff({"20260828": 5474}, {"20260828": 6613}) == ["20260828"],
+       str(a5_daily_diff({"20260828": 5474}, {"20260828": 6613})))
+    ck("⑦a A5 逐日对拍：某日 fin **整日没有**（删一天夹具）⇒ 也点名",
+       a5_daily_diff({"20260827": 6057}, {"20260827": 6057, "20260828": 6537}) == ["20260828"],
+       str(a5_daily_diff({"20260827": 6057}, {"20260827": 6057, "20260828": 6537})))
+    ck("⑦b A5 三态：逐日全一致 ⇒ PASS",
+       a5_level(n_fin=100, n_dv=100, only_fin=0, only_dv=0, diff_days=[]) == "PASS")
+    ck("⑦c🔴 A5 三态：fin 独有残留行 ⇒ **必须 FAIL**（不许降成 WARN —— 那是不可复现行）",
+       a5_level(n_fin=100, n_dv=100, only_fin=1, only_dv=0, diff_days=[]) == "FAIL")
+    ck("⑦d🔴 A5 三态：总数相等但行在两日之间挪动 ⇒ **仍 FAIL**（总数会掩盖逐日漂移）",
+       a5_level(n_fin=100, n_dv=100, only_fin=0, only_dv=0, diff_days=["20260828"]) == "FAIL")
+    ck("⑦e A5 三态：只有「投影有、fin 无」（派生没跑）⇒ WARN，重跑即可",
+       a5_level(n_fin=100, n_dv=103, only_fin=0, only_dv=3, diff_days=["20260828"]) == "WARN"
+       or a5_level(n_fin=100, n_dv=100, only_fin=0, only_dv=3, diff_days=[]) == "WARN")
+
+    print("公告质检自检：%s" % ("通过（A3 六例 + A5 六例）" if ok else "不通过"))
     return 0 if ok else 1
 
 

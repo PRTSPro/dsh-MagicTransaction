@@ -19,10 +19,19 @@
 >   D5 证据不可改 —— 同目录 `证据_*` 逐文件 sha256 与基线一致（基线 `_state\\质检\\缺陷单指纹.json`）
 >   D6 验收判据指纹 —— frontmatter 的 `acceptance:` 行 sha256 与基线一致
 >      （**改它 = 改"什么算合格"，必须走老板**；确需改由人跑 `--accept <id>` 签字）
-> 判据（WARN，不判红）：`open` 超过 `--stale-days`（缺省 14）天仍未清。
+>   D7 过期未清（**2026-10-27 收严，DEF-20261026-37**）—— `open`/`fixing` 超过 `--stale-days`
+>      （缺省 14）天**且没有有效复核日** ⇒ FAIL。收严前的口径是"过期只 WARN"，
+>      而 WARN 不驱动任何流程 ⇒ 实测积压 38 张 open、最老 10 天，4 天内会集体越线而**无人被拦**。
+>      **出处=合规的`review_by`**（frontmatter 可选键，`YYYY-MM-DD`）：
+>        · `review_by` ≥ 今天 ⇒ 已排期，**不 WARN 不 FAIL**（= 缺陷单 §6 验收判据 ① 的另一种合格形态：
+>          "open 数降到 ≤10 **或** 每张都有 block 理由+复核日"）；
+>        · `review_by` < 今天 ⇒ FAIL（排期到了还没清 = 过期未复核，比"没排期"更该拦）；
+>        · 没有 `review_by` 或写不成日期 ⇒ FAIL（宁可让台账欠账显性化，也不许它静默烂在库底）。
+>      ⚠️ 这条**只变严不变松**：原来过期最多 WARN，现在要么清、要么排期、要么红。
 >
 > 用法：%PY% scripts\\v2\\质检\\缺陷单体检.py [--json] [--self-test] [--stale-days N] [--accept ID ... --by <签字人> --why <理由>]
 >   ⚠️ `--accept` 必须带 `--by/--why`（2026-10-24 起）：签字流水落 `_state\\质检\\缺陷单签字.jsonl`，只增不改。
+>   ⚠️ 排期写法：在 `缺陷单.md` 的 frontmatter 里加一行 `review_by: 2026-11-10`（ASCII 键，值 `YYYY-MM-DD`）。
 > 退出码：0 PASS / 1 FAIL（--self-test 时 0 = 全部用例通过）/ 2 用法错误
 """
 from __future__ import annotations
@@ -192,8 +201,20 @@ def check_fingerprints(tickets: list[dict], base: dict, accept: set[str]) -> tup
     return fails, new_state
 
 
-def check_stale(tickets: list[dict], stale_days: int, today: date) -> list[str]:
+def check_stale(tickets: list[dict], stale_days: int, today: date) -> tuple[list[str], list[str], list[str]]:
+    """D7 过期未清 → (fails, warns, scheduled)。
+
+    口径（2026-10-27 收严，DEF-20261026-37；**只变严不变松**）：
+      · 未 `open`/`fixing` ⇒ 不管；
+      · 未过期（age ≤ stale_days）⇒ 不管（**不给"还早"的单添噪音**）；
+      · 过期 + `review_by` ≥ 今天 ⇒ 已排期（单列 `scheduled`，不进 fails/warns）；
+      · 过期 + `review_by` < 今天 ⇒ **FAIL**（排期到了还没清）；
+      · 过期 + 没有/写不成 `review_by` ⇒ **FAIL**（无复核日 ⇒ 没人会被叫醒）。
+    返回三元组的第三个元素是"已排期"的行，只做可见性（人读打印 + `--json` 的 facts）。
+    """
+    fails: list[str] = []
     warns: list[str] = []
+    scheduled: list[str] = []
     for t in tickets:
         f = t["front"]
         if f.get("status") not in ("open", "fixing"):
@@ -203,10 +224,28 @@ def check_stale(tickets: list[dict], stale_days: int, today: date) -> list[str]:
         except ValueError:
             continue
         age = (today - opened).days
-        if age > stale_days:
-            warns.append(f"W {t['dir']}：`{f.get('status')}` 已 {age} 天未清（> {stale_days}）—— "
-                         f"要么清、要么 `close`/`accepted` 说清楚")
-    return warns
+        if age <= stale_days:
+            continue
+        rb_raw = (f.get("review_by") or "").strip()
+        if rb_raw:
+            try:
+                rb = datetime.strptime(rb_raw, "%Y-%m-%d").date()
+            except ValueError:
+                fails.append(f"D7 {t['dir']}：`{f.get('status')}` 已 {age} 天未清（> {stale_days}）"
+                             f"且 `review_by`={rb_raw!r} 不是 YYYY-MM-DD —— 排期写不成日期就等于没排期")
+                continue
+            if rb >= today:
+                scheduled.append(f"S {t['dir']}：`{f.get('status')}` 已 {age} 天（> {stale_days}），"
+                                 f"**已排期复核至 {rb.isoformat()}**")
+            else:
+                fails.append(f"D7 {t['dir']}：`{f.get('status')}` 已 {age} 天未清，"
+                             f"复核日 {rb.isoformat()} **已过** —— 排期到了还没清，要么清、"
+                             f"要么把 `review_by` 推到新的复核日")
+            continue
+        fails.append(f"D7 {t['dir']}：`{f.get('status')}` 已 {age} 天未清（> {stale_days}）"
+                     f"且**没有复核日** ⇒ 要么清、要么在 frontmatter 写 `review_by: YYYY-MM-DD`；"
+                     f"确属不修就 `accepted` 并写清理由（收严前这条只 WARN ⇒ 积压无人拦）")
+    return fails, warns, scheduled
 
 
 def self_test() -> int:
@@ -264,11 +303,40 @@ def self_test() -> int:
         cases.append(("负例：closed 无「**关闭（」留痕必须判红",
                       any("没有「**关闭" in x for x in f7), str(f7[:1])))
 
-        # 正例：过期 open 只 WARN（⚠️ 先把上一条用例改成的 closed 还原 —— 夹具顺序错会让这条假绿）
+        # D7（2026-10-27 收严）：过期**且无复核日** ⇒ FAIL（旧口径是"只 WARN"）
+        # ⚠️ 先把上一条用例改成 closed 的夹具还原（夹具顺序错会让这条假绿）
         (good / "缺陷单.md").write_text(body, encoding="utf-8")
         t8, _ = inspect(tmp)
-        w = check_stale(t8, stale_days=0, today=date(2026, 11, 1))
-        cases.append(("正例：过期只 WARN（不判红）", len(w) > 0, str(w[:1])))
+        f8, w8, s8 = check_stale(t8, stale_days=0, today=date(2026, 11, 1))
+        cases.append(("负例 D7：过期且无 `review_by` 必须判红（旧口径只 WARN ⇒ 积压无人拦）",
+                      len(f8) > 0 and len(s8) == 0, str(f8[:1]) + str(w8[:1])))
+        # 正例 D7：过期但**已排期到未来** ⇒ 不算 stale（验收判据 ① 的另一种合格形态）
+        (good / "缺陷单.md").write_text(
+            body.replace("area: 质检", "area: 质检\nreview_by: 2026-12-31"), encoding="utf-8")
+        t9, _ = inspect(tmp)
+        f9, w9, s9 = check_stale(t9, stale_days=0, today=date(2026, 11, 1))
+        cases.append(("正例 D7：过期但 `review_by` 在未来 ⇒ 不判红、单列「已排期」",
+                      not f9 and len(s9) == 1, str(f9[:1]) + str(s9[:1])))
+        # 负例 D7：复核日**已过** ⇒ 判红（比没排期更该拦）
+        (good / "缺陷单.md").write_text(
+            body.replace("area: 质检", "area: 质检\nreview_by: 2026-10-01"), encoding="utf-8")
+        t10, _ = inspect(tmp)
+        f10, _, _ = check_stale(t10, stale_days=0, today=date(2026, 11, 1))
+        cases.append(("负例 D7：复核日已过仍未清 ⇒ 判红",
+                      any("已过" in x for x in f10), str(f10[:1])))
+        # 负例 D7：复核日写成非日期 ⇒ 判红（排期写不成日期 = 没排期）
+        (good / "缺陷单.md").write_text(
+            body.replace("area: 质检", "area: 质检\nreview_by: 下个月吧"), encoding="utf-8")
+        t11, _ = inspect(tmp)
+        f11, _, _ = check_stale(t11, stale_days=0, today=date(2026, 11, 1))
+        cases.append(("负例 D7：`review_by` 不是 YYYY-MM-DD ⇒ 判红",
+                      any("不是 YYYY-MM-DD" in x for x in f11), str(f11[:1])))
+        # 正例 D7：未过期 ⇒ 不进任何桶（不给"还早"的单添噪音）
+        (good / "缺陷单.md").write_text(body, encoding="utf-8")
+        t12, _ = inspect(tmp)
+        f12, w12, s12 = check_stale(t12, stale_days=14, today=date(2026, 10, 20))
+        cases.append(("正例 D7：未过期 ⇒ 不进 fails/warns/scheduled",
+                      not f12 and not w12 and not s12, f"{f12}{w12}{s12}"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("== 缺陷单体检 --self-test ==")
@@ -348,11 +416,14 @@ def main() -> int:
     if accept and not fails:
         _write_signature_log(accept, base, new_state, signer, sign_why)
 
-    warns = check_stale(tickets, stale_days, date.today())
+    stale_fails, warns, sched = check_stale(tickets, stale_days, date.today())
+    fails.extend(stale_fails)
     counts = {s: sum(1 for t in tickets if t["front"].get("status") == s) for s in STATUSES}
     facts = {"n": len(tickets), "counts": counts,
              "ids": [t["front"].get("id", "?") for t in tickets],
-             "stale_warns": len(warns)}
+             "stale_warns": len(warns), "stale_fails": len(stale_fails),
+             "stale_scheduled": len(sched), "stale_days": stale_days,
+             "scheduled": sched}
     if as_json:
         print(json.dumps({"schema": 1, "ok": not fails, "problems": fails, "warns": warns,
                           "facts": facts}, ensure_ascii=False))
@@ -361,6 +432,8 @@ def main() -> int:
     print(f"  在库 {facts['n']} 张：open {counts['open']} / fixing {counts['fixing']} / "
           f"closed {counts['closed']} / accepted {counts['accepted']}｜"
           f"证据文件 {sum(len(t['evidence']) for t in tickets)} 个（指纹已核）")
+    for s in sched:
+        print(f"  {s}")
     for w in warns:
         print(f"  {w}")
     if fails:
@@ -371,8 +444,9 @@ def main() -> int:
     # 基线只在**没有 FAIL** 时落盘（否则会把坏状态固化成"合法"）
     BASELINE.parent.mkdir(parents=True, exist_ok=True)
     BASELINE.write_text(json.dumps(new_state, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"\n==> PASS：D1~D6 全过（指纹基线 {BASELINE}）"
-          + (f"；{len(warns)} 条 WARN（过期未清）" if warns else ""))
+    print(f"\n==> PASS：D1~D7 全过（指纹基线 {BASELINE}）"
+          + (f"；{len(sched)} 张已排期复核（未过期或已约复核日）" if sched else "")
+          + (f"；{len(warns)} 条 WARN" if warns else ""))
     return 0
 
 

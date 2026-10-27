@@ -217,6 +217,35 @@ class SourceChallenge(RuntimeError):
     """源侧返回 **HTML 挑战页**（WAF/封禁）—— 主机级或 IP 级故障，不是单标的取数失败。"""
 
 
+#: 🔴 **2026-10-26（DEF-20261026-28 ③）「部分成功不得写事实层」闸门** ——
+#:   现场：`etf_basic` 2,515 只，而 2026-10-20~10-23 事实层**每天只剩 3~4 只**。
+#:   成因不是"没判"，是**写完才判**：封禁期逐标的失败 12 次才触发 `CHALLENGE_ABORT_N`，
+#:   而失败**不是**挑战页形态时（连接重置/超时/空体）一轮下来只取到零星几只，
+#:   代码照样把这几只写进事实层 ⇒ 下游 ETF 池/轮动在这 4 天只剩 3 个标的，
+#:   而 ETF质检 当时全绿（E1 只看累计行数 + 最新日 ⇒ 结构性看不见，DEF-20261026-28）。
+#:   ⇒ 闸门口径 = **本轮成功率 = 取到数据的标的 / 本轮"应能取到"的标的**；
+#:     分母**扣掉** `empty_dead`（长期无数据）与 `empty_never`（从无历史）—— 那两类是
+#:     源侧"确实没有"，不是失败，不参与判分母（否则退市票多的日子会假拦）。
+#:     低于 `MIN_SUCCESS_FRAC` ⇒ **整轮不写事实层**（rc=1），与挑战页熔断同一 fail-closed 语义：
+#:     **半个池子的数据比没有更坏**（它会被下游当成"今天就这样"）。
+#:   ⚠️ 这条**不许**为了让某次补数变绿而调低 —— `--self-test` ⑦e 把它钉在 ≥0.9。
+MIN_SUCCESS_FRAC = 0.9
+
+
+def partial_success_block(pulled_n: int, denom: int, *,
+                          min_frac: float = MIN_SUCCESS_FRAC) -> tuple[bool, float]:
+    """**纯函数**（`--self-test` ⑥ 覆盖）：部分成功闸门 → `(blocked, frac)`。
+
+    `denom` = 本轮**应能取到**的标的数（调用方已扣掉 empty_dead / empty_never）。
+    `denom <= 0` ⇒ 无从判定 ⇒ **不拦**（名录/事实层本身有问题，由别的判据报，别在这里制造假红）。
+    显式小样本（`--codes A,B,C`）天然安全：分母就是选中的那几只。
+    """
+    if denom <= 0:
+        return False, 1.0
+    frac = pulled_n / denom
+    return (frac < min_frac), frac
+
+
 def tp_key(ts_code):
     base = ts_code.split(".")[0]
     return ("sh" if base[0] in "569" else "sz") + base
@@ -510,6 +539,22 @@ def main() -> int:
         print(f"  注：空返回里 {len(empty_never)} 只在事实层**从无历史**（名录有、行情一行都没有），"
               f"单列不算失败：{empty_never[:10]}")
 
+    # ── 部分成功闸门（DEF-20261026-28 ③）：失败面太大 ⇒ **整轮不写事实层** ─────────────
+    #    现场复现：2026-10-20~10-23 只取到 3~4 只 / 2,515 只（0.1~0.2%）也照样写进了事实层
+    #    ⇒ 下游以为"ETF 就 3 只"，E1/E1b 全绿。这里在**写盘之前**拦（不是写完再报）。
+    _denom = len(codes) - len(empty_dead) - len(empty_never)
+    _blocked, _frac = partial_success_block(len(pulled), _denom)
+    if _blocked:
+        print(f"⛔ 部分成功闸门：本轮取到数据 **{len(pulled)} / {_denom}** 只 = {_frac:.1%}，"
+              f"低于下限 {MIN_SUCCESS_FRAC:.0%} ⇒ **整轮不写事实层**（半个池子比没有更坏："
+              f"下游会把它当成「今天就这样」）。\n"
+              f"   排查：① 源侧是否在封禁/限流（看上面失败明细与挑战页计数）；"
+              f"② 过 1~2 小时用 `--workers 1 --pause 1.0` 小流量重试；"
+              f"③ 只想补个别标的用 `--codes A,B,C`（分母随之变成你选的那几只）。\n"
+              f"   本条判据 = DEF-20261026-28（阈值 `MIN_SUCCESS_FRAC` 由 `--self-test` ⑥ 钉住，"
+              f"**不许调低**）。", file=sys.stderr)
+        return 1
+
     events = {}
     for code, bars in pulled.items():
         if code in qfq_map:
@@ -728,7 +773,8 @@ def _self_test() -> int:
     负例化身（改回旧行为立刻红）：
       · `fetch` 空返回改回 `return []` ⇒ ① FAIL（那正是 A-02 的静默姿势）；
       · 原始层目录日改回"运行日/请求日" ⇒ ② FAIL（窗口制源必须按响应最新交易日归档）；
-      · 空返回分类不分"死码" ⇒ ③ FAIL（每天一批固定假红会把告警训成噪声）。
+      · 空返回分类不分"死码" ⇒ ③ FAIL（每天一批固定假红会把告警训成噪声）；
+      · 部分成功闸门改回"取到多少写多少" ⇒ ⑦/⑦a FAIL（DEF-20261026-28 ③）。
     """
     import gzip as _gz
     import shutil
@@ -921,6 +967,23 @@ def _self_test() -> int:
             ck(f"⑥ 两路都挑战页 ⇒ 应抛 SourceChallenge，实得 {type(e).__name__}: {e}", False)
     finally:
         sess, _CHAL["n"] = _save_sess, _save_n
+
+    # ── ⑦ 部分成功闸门（2026-10-26，DEF-20261026-28 ③）────────────────────────────
+    #   负例化身：把 `partial_success_block` 改成恒 `return False, 1.0`（或把
+    #   `MIN_SUCCESS_FRAC` 调到 0.001）⇒ ⑦/⑦a 立刻 FAIL —— 那就回到"取到 3 只也只管写"
+    #   的旧姿态（10-20~10-23 每天只剩 3~4 只、ETF质检全绿）。
+    _b, _f = partial_success_block(3, 2515)
+    ck(f"⑦ 现场形态 3/2515 = {_f:.2%} ⇒ **必须拦**（10-20~10-23 那 4 天）", _b)
+    _b, _f = partial_success_block(4, 2000)
+    ck(f"⑦a 4/2000 = {_f:.2%} ⇒ 仍必须拦（「零星几只」不是成功）", _b)
+    _b, _f = partial_success_block(1990, 2000)
+    ck(f"⑦b 1990/2000 = {_f:.1%} ⇒ **不拦**（正常零星失败不许误伤日更）", not _b)
+    _b, _f = partial_success_block(3, 3)
+    ck("⑦c 显式小样本（`--codes` 手选 3 只、全成功）⇒ 不拦", not _b)
+    _b, _f = partial_success_block(0, 0)
+    ck("⑦d 分母 ≤0（名录/事实层本身坏了）⇒ 不拦，交别的判据报", not _b)
+    ck(f"⑦e 阈值没被放宽（MIN_SUCCESS_FRAC={MIN_SUCCESS_FRAC} ≥ 0.9；现场是 0.12%）",
+       MIN_SUCCESS_FRAC >= 0.9)
 
     print("自检：" + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

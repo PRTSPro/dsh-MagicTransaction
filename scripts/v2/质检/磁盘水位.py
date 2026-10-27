@@ -15,10 +15,29 @@ r"""磁盘水位：工作区 / 回测中间件 / 缓存 / 盘可用空间的**�
 | 指标 | 采集方式 | WARN | FAIL |
 |:--|:--|--:|--:|
 | `工作区\回测\runs` 目录数 | `os.scandir` **一层** | > 300 | > 600 |
-| 抽样最近 20 个 run 的 `inputs\` 平均体积 | 只看 `st_size` | > 20 MB | > 40 MB |
+| **已完成** run（有 `metrics.json`）的 `inputs\` **最大**体积 | 枚举全部 run，逐个 `st_size` | 任一个 > 20 MB | 任一个 > 40 MB |
+| **未完成** run（无 `metrics.json`）带 `inputs\` 的**个数 / 总量** | 同上（体积量到 `MEASURE_CAP`=50 个） | > 20 个 / > 2 GB | > 50 个 / > 5 GB |
+| 未完成 run 的**单 run** 体积 | 同上 | 任一个 > 20 MB | **不判红**（保留原始件是刻意的） |
 | `_cache\mat` 总量（物化缓存，P1 尚未落地） | 递归（约千级 key） | > 150 GB | > 250 GB |
 | E 盘可用 | `shutil.disk_usage` | < 80 GB | < 50 GB |
 | `工作区` 根下**游离** `回测runs` 之类误落点名 | 一层 + junction 判定 | 存在即 WARN | — |
+
+## 两个桶 + 不抽样（2026-10-27 改口径，DEF-20261027-02）
+
+原口径「抽样最近 20 个 run 的 `inputs\` **均值**」会在**同一现状**下红绿交替：实测 26 分钟内
+49.91 MB（抽 2 个 ⇒ FAIL）→ 19.88 MB（抽 1 个 ⇒ WARN），差别只是新来一个空 run 目录把
+`macd_csi1000_*` 挤出了"最近 20 个"。一个会自己变色的判据等于教人「过一会儿再跑一次就绿了」。
+
+现口径把"run 在囤数据"拆成**两个语义不同的桶**（**阈值一个都没动**：20 / 40 MB、300 / 600 目录）：
+
+1. **已完成 run**（目录里有 `metrics.json`）：成功路径会 `_prune_run_inputs` ⇒
+   **任何 `inputs\` > 阈值就是 prune 没生效** ⇒ 用**最大**（不是均值）判，> 40 MB 直接 FAIL。
+   语义比旧口径**更严**（旧：20 个里凑够均值才红；新：1 个就红）。
+2. **未完成/中断 run**（无 `metrics.json`）：保留 `inputs\` 是**刻意**的（失败 run 要留原始件复盘），
+   但它们没有 TTL ⇒ 按**个数 / 总量**判 WARN / FAIL，单 run 体积只到 WARN。
+3. **分母是全量**：`runs` 目录一层 `scandir` 枚举**所有** run（478 个目录 = 毫秒级），
+   带 `inputs\` 的一个都不漏 ⇒ 不再有"挤进挤出"造成的跳变；体积递归只量到
+   `MEASURE_CAP`=50 个（新→旧），超出时显式打 `measured/with_inputs`（**超了也不静默**）。
 
 ## 为什么这么快（设计约束：门禁每轮都跑，必须秒级）
 
@@ -39,8 +58,10 @@ r"""磁盘水位：工作区 / 回测中间件 / 缓存 / 盘可用空间的**�
 ## 判据自检（`--self-test`，离线毫秒级）
 
 真造目录树 + 纯函数喂合成事实，**每个阈值两侧各一例**（299/301/601 个目录、
-19.9/20.1/40.1 MB、149/151/251 GB、可用 49/79/100 GB、误落点存在/是 junction/不存在）——
-把任一阈值往上调 ⇒ 对应负例当场红。
+19.9/20.1/45 MB、19/21/51 个未完成 run、1.9/2.1/5.1 GB、149/151/251 GB、可用 49/79/100 GB、
+误落点存在/是 junction/不存在）—— 把任一阈值往上调 ⇒ 对应负例当场红。
+**两个桶各有一对正反例**（DEF-20261027-02 的验收判据）：已完成 run 真造 45 MB `inputs\` ⇒ **FAIL**；
+未完成 run 真造 45 MB ⇒ **WARN**。把口径改回旧的"抽样均值"⇒ 后者变成 FAIL、前者可能变绿 ⇒ 两条当场红。
 
 ## 用法
 
@@ -69,10 +90,23 @@ COMMAND = "磁盘水位"
 
 # ── 阈值（**唯一来源**；`--self-test` 里写死期望值 ⇒ 谁想调大必须同时改自检并留 diff）──
 RUNS_WARN, RUNS_FAIL = 300, 600                      # `工作区\回测\runs` 目录数
-SAMPLE_RUNS = 20                                     # 抽样 run 数（按目录名倒序 = 最新）
-INPUT_MB_WARN, INPUT_MB_FAIL = 20.0, 40.0            # 抽样 run 的 inputs\ 平均体积
+#: 体积递归的**上限**（不是抽样窗）：枚举是**全量**（`scan_inputs` 看每一个 run 有没有 inputs\），
+#: 只有"量体积"这一步限量。为什么还要限：真出现几百个囤数据的 run 时递归会到秒级，而门禁每轮都跑。
+MEASURE_CAP = 50
+DONE_MB_WARN, DONE_MB_FAIL = 20.0, 40.0              # **已完成** run（有 metrics.json）的**最大** inputs 体积
+PARTIAL_N_WARN, PARTIAL_N_FAIL = 20, 50              # **未完成** run 带 inputs 的**个数**
+PARTIAL_GB_WARN, PARTIAL_GB_FAIL = 2.0, 5.0          # **未完成** run 带 inputs 的**总量**（GB）
+INPUT_MB_WARN = DONE_MB_WARN                         # 未完成桶的**单 run** 体积只到 WARN（同一 20 MB 线）
 CACHE_GB_WARN, CACHE_GB_FAIL = 150.0, 250.0          # `_cache\mat` 总量
 FREE_GB_WARN, FREE_GB_FAIL = 80.0, 50.0              # E 盘可用（WARN 是下界、FAIL 更低）
+#: 「已跑完产物层」的**终态标记**（DEF-20261027-02 的口径校准，2026-10-27 实测）：
+#: 缺陷单原写「有 `metrics.json`」，但实测 `工作区\回测\runs` 下 **478 个 run 一个都没有**
+#: （`metrics.json` 跟着**报告产物目录**走，不在 run 目录里；`find -name metrics.json` = 0）。
+#: 所以改成"任一终态标记在"：两遍管线落 `decisions_final.parquet`（13 个），
+#: 单遍落 `entries*.parquet`，`metrics.json` 留着以备将来落进 run 目录。
+#: ⚠️ 这只是**识别口径**的校准，不是放宽：真正的红/绿由下面的桶阈值判，而"未识别为已完成"
+#:    的 run 一律进未完成桶（个数/总量照样能升 FAIL），所以方向是**更严**。
+DONE_MARKERS = ("metrics.json", "decisions_final.parquet", "entries.parquet", "entries_buy.parquet")
 #: 已知**误落点**点名（`工作区` 根一层）：DEF-20261022-15 把 runs 写到了 `工作区\回测runs`
 #: （少一层目录），71.93 GB / 1,442 个目录。留着目录名当判据，是为了"下次再误落"当天可见。
 MISPLACED_NAMES = ("回测runs", "回测_runs", "回测中间件", "回测临时")
@@ -142,39 +176,71 @@ def dir_bytes(p: Path) -> int:
     return total
 
 
-def sample_inputs(runs: Path, n: int = SAMPLE_RUNS) -> dict:
-    r"""抽样**最近** n 个 run 的 `inputs\` 平均体积（MB）。
+def scan_inputs(runs: Path, cap: int = MEASURE_CAP) -> dict:
+    r"""枚举**全部** run，按 `metrics.json` 分两桶，量出 `inputs\` 的体积（DEF-20261027-02）。
 
-    为什么抽最近 n 个而不是全量：全量 = 432 个目录 × 递归 = 秒级；而"当前单 run 多大"
-    这个问题的最新值才有意义（老 run 的形态可能早变了）。目录名带 `YYYYMMDD_HHMMSS` ⇒ 倒序即最新。
+    为什么改成"全量枚举 + 限量量体积"（旧实现是"抽样最近 20 个算均值"，已删）：
+    旧口径的**分母会自己变** —— 新来一个空 run 目录就能把"囤数据"那个挤出窗口，
+    同一现状 26 分钟内读出 49.91 MB(FAIL) 与 19.88 MB(WARN)。一个会自己变色的判据=没判据。
 
-    🔴 **只统计 `inputs\` 非空的 run**（2026-10-26 实测校准）：`apps\strategy\tests` 会造出
-    `t_cli_single_*` 这类**空 inputs** 的夹具 run，且它们目录名最新 ⇒ 计入分母会把均值**稀释**成
-    "看着还行"（实测同一时刻：含空目录 34.6 MB / 只算非空 56.1 MB）。分母必须是"真的囤了数据"的 run，
-    否则本项在"夹具 run 很多"时反而**漏报**。
+    现口径：
+      · **分母 = 全部 run**（一层 `scandir`，478 个 = 毫秒级）⇒ 带 `inputs\` 的一个都不漏；
+      · 每个 run 只做 2 次 `stat`（`inputs\` 在不在、`metrics.json` 在不在），**不递归**；
+      · 体积递归只对**真的带 inputs** 的 run 做，且**限量 `cap` 个**（新→旧）；
+      · 超限量时 `truncated=True` 并把 `measured / with_inputs` 一起报出来（**不许静默**）。
+      · `inputs\` 为空（0 字节）= 没囤数据，不计入任何桶（老的"只算非空"口径保留）。
+
+    返回：{runs_seen, with_inputs, empty_inputs, no_inputs, measured, cap, truncated,
+           done:{n, max_mb, sum_mb, rows}, partial:{n, sum_gb, max_mb, rows}}
     """
-    out = {"sampled": 0, "avg_mb": 0.0, "with_inputs": 0, "empty_inputs": 0}
+    out = {"runs_seen": 0, "with_inputs": 0, "empty_inputs": 0, "no_inputs": 0,
+           "measured": 0, "cap": cap, "truncated": False,
+           "done": {"n": 0, "max_mb": 0.0, "sum_mb": 0.0, "rows": []},
+           "partial": {"n": 0, "sum_gb": 0.0, "max_mb": 0.0, "rows": []}}
     if not runs.is_dir():
         return out
     try:
         names = sorted((e.name for e in os.scandir(runs) if e.is_dir(follow_symlinks=False)),
-                       reverse=True)[:n]
+                       reverse=True)
     except OSError:
         return out
-    out["sampled"] = len(names)
-    tot = 0
+    out["runs_seen"] = len(names)
     for nm in names:
-        d = runs / nm / "inputs"
-        if not d.is_dir():
-            continue
-        size = dir_bytes(d)
-        if size <= 0:                       # 空夹具 run 不计入分母（见 docstring）
-            out["empty_inputs"] += 1
+        d = runs / nm
+        inp = d / "inputs"
+        try:
+            if not inp.is_dir():
+                out["no_inputs"] += 1
+                continue
+        except OSError:
+            out["no_inputs"] += 1
             continue
         out["with_inputs"] += 1
-        tot += size
-    if out["with_inputs"]:
-        out["avg_mb"] = round(tot / out["with_inputs"] / 1e6, 2)
+        if out["measured"] >= cap:
+            out["truncated"] = True
+            continue
+        size = dir_bytes(inp)
+        out["measured"] += 1
+        if size <= 0:                       # 空夹具 run 不计入分母（t_cli_single_* 这类）
+            out["empty_inputs"] += 1
+            continue
+        mb = round(size / 1e6, 2)
+        try:
+            done = any((d / mk).is_file() for mk in DONE_MARKERS)
+        except OSError:
+            done = False
+        if done:
+            b = out["done"]
+            b["n"] += 1
+            b["sum_mb"] = round(b["sum_mb"] + mb, 2)
+            b["max_mb"] = max(b["max_mb"], mb)
+            b["rows"].append((nm, mb))
+        else:
+            b = out["partial"]
+            b["n"] += 1
+            b["sum_gb"] = round(b["sum_gb"] + mb / 1000.0, 4)
+            b["max_mb"] = max(b["max_mb"], mb)
+            b["rows"].append((nm, mb))
     return out
 
 
@@ -222,7 +288,7 @@ def collect(root: Path) -> dict:
     return {
         "root": str(root),
         "runs": count_subdirs(runs),
-        "inputs": sample_inputs(runs),
+        "inputs": scan_inputs(runs),
         "cache": cache_stats(root),
         "disk": disk_stats(root),
         "misplaced": misplaced_dirs(root),
@@ -254,23 +320,54 @@ def judge(facts: dict) -> dict:
         if not r.get("exists"):
             skips.append(f"`{RUNS_DIR}` 不存在（没跑过回测？）—— 本项没验")
 
-    # ② 抽样 run 的 inputs 平均体积
+    # ② run 的 inputs 体积 —— **两个桶**（DEF-20261027-02；阈值一个都没动）
+    #    已完成（有 metrics.json）：成功路径该 prune ⇒ 用**最大**判，> 40 MB 即 FAIL（比旧"均值"更严）；
+    #    未完成（无 metrics.json）：留原始件是刻意的 ⇒ 单 run 体积只到 WARN，个数/总量才升 FAIL。
     i = facts.get("inputs") or {}
-    n_in = int(i.get("with_inputs") or 0)
-    avg = float(i.get("avg_mb") or 0.0)
+    dn = (i.get("done") or {}).get("n", 0)
+    pt = (i.get("partial") or {}).get("n", 0)
+    n_in = int(dn) + int(pt)
     if n_in == 0:
-        rows.append(("run inputs 均值", f"无可抽样 run（空 inputs {i.get('empty_inputs', 0)} 个）",
-                     f"> {INPUT_MB_WARN} / > {INPUT_MB_FAIL} MB", "SKIP"))
-        skips.append("没有可抽样的 run 的 inputs\\ ⇒ 单 run 体积**没验**")
+        rows.append(("run inputs 体积", f"无带 inputs 的 run（枚举 {i.get('runs_seen', 0)} 个 run）",
+                     f"已完成 > {DONE_MB_FAIL} MB / 未完成 个数 > {PARTIAL_N_WARN} 个 / 总量 > {PARTIAL_GB_WARN} GB",
+                     "SKIP"))
+        skips.append(f"没有带 `inputs\\` 的 run（枚举了 {i.get('runs_seen', 0)} 个）—— 单 run 体积**没验**")
     else:
-        v = "FAIL" if avg > INPUT_MB_FAIL else ("WARN" if avg > INPUT_MB_WARN else "PASS")
-        rows.append(("run inputs 均值", f"{avg} MB（抽 {n_in} 个）",
-                     f"> {INPUT_MB_WARN} / > {INPUT_MB_FAIL} MB", v))
-        if v == "FAIL":
-            fails.append(f"抽样 {n_in} 个 run 的 `inputs\\` 平均 {avg} MB > {INPUT_MB_FAIL} MB"
-                         f" ⇒ run 目录在囤数据（该走物化缓存，别每 run 存一份）")
-        elif v == "WARN":
-            warns.append(f"抽样 {n_in} 个 run 的 `inputs\\` 平均 {avg} MB > {INPUT_MB_WARN} MB（硬线 {INPUT_MB_FAIL} MB）")
+        _dd = i.get("done") or {}
+        _pp = i.get("partial") or {}
+        dmax = float(_dd.get("max_mb") or 0.0)
+        pn, pg, pmax = int(_pp.get("n") or 0), float(_pp.get("sum_gb") or 0.0), float(_pp.get("max_mb") or 0.0)
+        # 已完成桶
+        if dn:
+            v = "FAIL" if dmax > DONE_MB_FAIL else ("WARN" if dmax > DONE_MB_WARN else "PASS")
+            rows.append(("已完成 run 的 inputs 最大", f"{dmax} MB（{dn} 个已完成 run）",
+                         f"> {DONE_MB_WARN} / > {DONE_MB_FAIL} MB", v))
+            if v == "FAIL":
+                fails.append(f"{dn} 个**已完成** run 的 `inputs\\` 最大 {dmax} MB > {DONE_MB_FAIL} MB"
+                             f" ⇒ 成功路径的 prune 没生效（DEF-20261026-17；该走物化缓存，别每 run 存一份）")
+            elif v == "WARN":
+                warns.append(f"已完成 run 的 `inputs\\` 最大 {dmax} MB > {DONE_MB_WARN} MB"
+                             f"（硬线 {DONE_MB_FAIL} MB）—— prune 之后本该是 0")
+        else:
+            rows.append(("已完成 run 的 inputs 最大", f"无已完成 run（{i.get('runs_seen', 0)} 个 run 都没终态标记）",
+                         f"> {DONE_MB_WARN} / > {DONE_MB_FAIL} MB", "SKIP"))
+        # 未完成桶（单 run 体积只到 WARN；个数/总量可升 FAIL）
+        if pn:
+            v = "FAIL" if (pn > PARTIAL_N_FAIL or pg > PARTIAL_GB_FAIL) else (
+                "WARN" if (pn > PARTIAL_N_WARN or pg > PARTIAL_GB_WARN or pmax > INPUT_MB_WARN) else "PASS")
+            rows.append(("未完成 run 的 inputs", f"{pn} 个 / {round(pg, 2)} GB / 单 run 最大 {pmax} MB",
+                         f"个数 > {PARTIAL_N_WARN}/>{PARTIAL_N_FAIL} · 总量 > {PARTIAL_GB_WARN}/{PARTIAL_GB_FAIL} GB"
+                         f" · 单 run > {INPUT_MB_WARN} MB", v))
+            if v == "FAIL":
+                fails.append(f"**未完成** run 带 `inputs\\` 的 {pn} 个 / {round(pg, 2)} GB"
+                             f"（硬线 {PARTIAL_N_FAIL} 个 / {PARTIAL_GB_FAIL} GB）⇒ 中断 run 的原始件没有 TTL"
+                             f"（清理入口：`strategy runs prune` / `工作区归档.py --plan`）")
+            elif v == "WARN":
+                warns.append(f"未完成 run 带 `inputs\\` 的 {pn} 个 / {round(pg, 2)} GB / 单 run 最大 {pmax} MB"
+                             f"（硬线 {PARTIAL_N_FAIL} 个 / {PARTIAL_GB_FAIL} GB）—— 保留是刻意的，但**没有 TTL**")
+        if i.get("truncated"):
+            warns.append(f"带 `inputs\\` 的 run {i.get('with_inputs', 0)} 个 > 量体积上限 {i.get('cap')} 个"
+                         f"（只量了最新的 {i.get('measured')} 个）—— 读数只覆盖较新的一批，别当全量")
 
     # ③ `_cache\mat` 总量
     c = facts.get("cache") or {}
@@ -319,9 +416,9 @@ def judge(facts: dict) -> dict:
 
 
 def _self_test() -> int:
-    """判据自证：**阈值两侧各一例**（真目录树 3 例 + 纯函数 10 例）。
+    """判据自证：**阈值两侧各一例**（真目录树 3 例 + 纯函数 14 例）。
 
-    真目录树只测"数目录"这一项（造 601 个空目录 ≈ 0.05s；其余靠合成事实，
+    真目录树只测"数目录 / 分桶"这两项（造 601 个空目录 ≈ 0.05s；其余靠合成事实，
     否则要在临时盘上造 250 GB 缓存 —— 判据自检不许自己变成事故源）。
     """
     checks: list[tuple[str, bool, str]] = []
@@ -329,9 +426,25 @@ def _self_test() -> int:
     def chk(name: str, ok: bool, detail: str = "") -> None:
         checks.append((name, bool(ok), "" if ok else detail))
 
+    def _inp(**kw) -> dict:
+        """合成一份 `scan_inputs()` 的返回（默认：1 个已完成 run、1 MB，健康态）。"""
+        d = {"runs_seen": 30, "with_inputs": 1, "empty_inputs": 0, "no_inputs": 29,
+             "measured": 1, "cap": MEASURE_CAP, "truncated": False,
+             "done": {"n": 1, "max_mb": 1.0, "sum_mb": 1.0, "rows": []},
+             "partial": {"n": 0, "sum_gb": 0.0, "max_mb": 0.0, "rows": []}}
+        for k, v in kw.items():
+            if k in ("done", "partial"):
+                d[k] = {**d[k], **v}
+                continue
+            d[k] = v
+        d["with_inputs"] = d["done"]["n"] + d["partial"]["n"]
+        d["measured"] = d["with_inputs"]
+        d["runs_seen"] = max(d["runs_seen"], d["with_inputs"])
+        return d
+
     base = {"root": str(ROOT),
             "runs": {"path": "x", "exists": True, "dirs": 10, "junctions": 0, "error": None},
-            "inputs": {"sampled": 20, "avg_mb": 1.0, "with_inputs": 20},
+            "inputs": _inp(),
             "cache": {"path": "x", "exists": True, "gb": 1.0},
             "disk": {"path": "E:", "free_gb": 500.0, "total_gb": 512.0, "error": None},
             "misplaced": []}
@@ -343,41 +456,66 @@ def _self_test() -> int:
         j = judge({**base, "runs": {**base["runs"], "dirs": n}})
         chk(f"② runs 目录数 {n} ⇒ {want}", j["verdict"] == want, j["verdict"])
 
-    # ② run inputs 均值：19.9 / 20.1 / 40.1 MB
-    for mb, want in ((INPUT_MB_WARN - 0.1, "PASS"), (INPUT_MB_WARN + 0.1, "WARN"),
-                     (INPUT_MB_FAIL + 0.1, "FAIL")):
-        j = judge({**base, "inputs": {**base["inputs"], "avg_mb": mb}})
-        chk(f"③ inputs 均值 {mb} MB ⇒ {want}", j["verdict"] == want, j["verdict"])
+    # ② **已完成** run（有 metrics.json）的**最大** inputs：19.9 / 20.1 / 45（阈值 20 / 40）
+    #    🔴 DEF-20261027-02 验收判据 ①：已完成 run 带 45 MB inputs ⇒ **FAIL**。
+    #    **改回旧口径（抽样均值 / 未完成桶也算 FAIL 面）这条立刻绿 ⇒ 当场红**。
+    for mb, want in ((DONE_MB_WARN - 0.1, "PASS"), (DONE_MB_WARN + 0.1, "WARN"), (45.0, "FAIL")):
+        j = judge({**base, "inputs": _inp(done={"n": 1, "max_mb": mb, "sum_mb": mb})})
+        chk(f"③ 已完成 run 的 inputs 最大 {mb} MB ⇒ {want}", j["verdict"] == want, j["verdict"])
 
-    # ③ 缓存：149 / 151 / 251 GB，以及"不存在 ⇒ SKIP 不判红"
+    # ③ **未完成** run（无 metrics.json）单 run 带 45 MB ⇒ **WARN 而不是 FAIL**
+    #    🔴 DEF-20261027-02 验收判据 ②（正例）。旧口径把它算进均值 ⇒ 会 FAIL；
+    #    新口径里"保留原始件"是刻意的，只有个数/总量才升 FAIL。
+    j = judge({**base, "inputs": _inp(partial={"n": 1, "max_mb": 45.0, "sum_gb": 0.045})})
+    chk("④ 未完成 run 带 45 MB inputs ⇒ WARN（不判红 —— 保留原始件是刻意的）",
+        j["verdict"] == "WARN" and not j["fails"], j["verdict"])
+
+    # ④ **未完成** 桶的个数 / 总量档：19/21/51 个、1.9/2.1/5.1 GB
+    for n, want in ((PARTIAL_N_WARN - 1, "PASS"), (PARTIAL_N_WARN + 1, "WARN"),
+                    (PARTIAL_N_FAIL + 1, "FAIL")):
+        j = judge({**base, "inputs": _inp(partial={"n": n, "max_mb": 1.0, "sum_gb": 0.001 * n})})
+        chk(f"⑤ 未完成 run 个数 {n} ⇒ {want}", j["verdict"] == want, j["verdict"])
+    for gb, want in ((PARTIAL_GB_WARN - 0.1, "PASS"), (PARTIAL_GB_WARN + 0.1, "WARN"),
+                     (PARTIAL_GB_FAIL + 0.1, "FAIL")):
+        j = judge({**base, "inputs": _inp(partial={"n": 3, "max_mb": 1.0, "sum_gb": gb})})
+        chk(f"⑥ 未完成 run 总量 {gb} GB ⇒ {want}", j["verdict"] == want, j["verdict"])
+
+    # ⑤ 量体积超上限 ⇒ WARN 点名（"读数只覆盖较新的一批"，不许静默当全量）
+    j = judge({**base, "inputs": _inp(with_inputs=80, measured=MEASURE_CAP, truncated=True,
+                                      done={"n": 1, "max_mb": 1.0, "sum_mb": 1.0})})
+    chk("⑦ 带 inputs 的 run 超过量体积上限 ⇒ WARN 且点名 truncated",
+        any("量体积上限" in w for w in j["warns"]), str(j["warns"][:1]))
+
+    # ⑥ 缓存：149 / 151 / 251 GB，以及"不存在 ⇒ SKIP 不判红"
     for gb, want in ((CACHE_GB_WARN - 1, "PASS"), (CACHE_GB_WARN + 1, "WARN"),
                      (CACHE_GB_FAIL + 1, "FAIL")):
         j = judge({**base, "cache": {**base["cache"], "gb": gb}})
-        chk(f"④ 缓存 {gb} GB ⇒ {want}", j["verdict"] == want, j["verdict"])
+        chk(f"⑧ 缓存 {gb} GB ⇒ {want}", j["verdict"] == want, j["verdict"])
     j = judge({**base, "cache": {"path": "x", "exists": False, "gb": 0.0}})
-    chk("⑤ 缓存目录不存在 ⇒ 只记「未落地」、不判红（也不假装验过）",
+    chk("⑨ 缓存目录不存在 ⇒ 只记「未落地」、不判红（也不假装验过）",
         j["verdict"] == "SKIP" and not j["fails"], j["verdict"])
 
-    # ④ 盘可用：100 / 79 / 49 GB（**下界**方向：越小越坏）
+    # ⑦ 盘可用：100 / 79 / 49 GB（**下界**方向：越小越坏）
     for free, want in ((100.0, "PASS"), (FREE_GB_WARN - 1, "WARN"), (FREE_GB_FAIL - 1, "FAIL")):
         j = judge({**base, "disk": {**base["disk"], "free_gb": free}})
-        chk(f"⑥ 盘可用 {free} GB ⇒ {want}", j["verdict"] == want, j["verdict"])
+        chk(f"⑩ 盘可用 {free} GB ⇒ {want}", j["verdict"] == want, j["verdict"])
 
-    # ⑤ 误落点名：未归档 ⇒ WARN；已归档 junction ⇒ 不告警
+    # ⑧ 误落点名：未归档 ⇒ WARN；已归档 junction ⇒ 不告警
     j = judge({**base, "misplaced": [{"path": "x/回测runs", "junction": False}]})
-    chk("⑦ 工作区误落目录（未归档）⇒ WARN", j["verdict"] == "WARN", j["verdict"])
+    chk("⑪ 工作区误落目录（未归档）⇒ WARN", j["verdict"] == "WARN", j["verdict"])
     j = judge({**base, "misplaced": [{"path": "x/回测runs", "junction": True}]})
-    chk("⑧ 误落点名已是 junction（已归档）⇒ 不告警",
+    chk("⑫ 误落点名已是 junction（已归档）⇒ 不告警",
         j["verdict"] == "PASS", j["verdict"])
 
-    # ⑥ 读取失败不许当绿
+    # ⑨ 读取失败不许当绿
     j = judge({**base, "runs": {**base["runs"], "error": "PermissionError"}})
-    chk("⑨ runs 读不到 ⇒ FAIL（读不到 ≠ 没膨胀）", j["verdict"] == "FAIL", j["verdict"])
+    chk("⑬ runs 读不到 ⇒ FAIL（读不到 ≠ 没膨胀）", j["verdict"] == "FAIL", j["verdict"])
     j = judge({**base, "disk": {"path": "E:", "free_gb": -1.0, "total_gb": 0.0,
                                 "error": "OSError"}})
-    chk("⑩ 盘可用读不到 ⇒ FAIL", j["verdict"] == "FAIL", j["verdict"])
+    chk("⑭ 盘可用读不到 ⇒ FAIL", j["verdict"] == "FAIL", j["verdict"])
 
-    # ⑦ 真目录树：造 601 / 301 / 299 个空目录（真跑 count_subdirs）
+    # ⑩ 真目录树：造 601 / 301 / 299 个空目录（真跑 count_subdirs）；
+    #    并真造 3 个 run 树验**分桶**：已完成 45 MB ⇒ FAIL、未完成 45 MB ⇒ WARN、未完成 1 KB ⇒ PASS
     import shutil as _shutil
 
     made = []
@@ -390,18 +528,36 @@ def _self_test() -> int:
             made.append(d)
             for k in range(cnt):
                 (d / f"run_{k:04d}").mkdir(exist_ok=True)
-            j = judge({**base, "runs": count_subdirs(d), "inputs": {**base["inputs"],
-                                                                   "with_inputs": 0}})
-            chk(f"⑪ 真目录树 {cnt} 个目录 ⇒ {want}",
+            j = judge({**base, "runs": count_subdirs(d), "inputs": _inp()})
+            chk(f"⑮ 真目录树 {cnt} 个目录 ⇒ {want}",
                 j["rows"][0][3] == want, f"实测行={j['rows'][0]}")
+        blob = b"x" * 1024
+        for idx, (label, with_done, nfiles, want) in enumerate((
+                ("已完成 run 真造 45 MB inputs", True, 45 * 1000, "FAIL"),
+                ("未完成 run 真造 45 MB inputs", False, 45 * 1000, "WARN"),
+                ("未完成 run 真造 1 MB inputs", False, 1000, "PASS"))):
+            d = Path(tempdir("磁盘水位_selftest")) / f"runs_bucket_{idx}"
+            run = d / "r20261027_000000"
+            (run / "inputs").mkdir(parents=True, exist_ok=True)
+            made.append(d)
+            for k in range(nfiles):
+                (run / "inputs" / f"f{k:05d}.bin").write_bytes(blob)
+            if with_done:
+                (run / "metrics.json").write_text("{}", encoding="utf-8")
+            got = scan_inputs(d)
+            j = judge({**base, "runs": count_subdirs(d), "inputs": got})
+            chk(f"⑯ {label} ⇒ {want}（分桶实测：done {got['done']['n']} / "
+                f"partial {got['partial']['n']}）",
+                j["verdict"] == want, f"实测 verdict={j['verdict']} 行={j['rows'][1]}")
     finally:
         for d in made:
             _shutil.rmtree(d, ignore_errors=True)
 
     ok = 0
     print(f"【{COMMAND} 自检】{len(checks)} 例（阈值：runs {RUNS_WARN}/{RUNS_FAIL} · "
-          f"inputs {INPUT_MB_WARN}/{INPUT_MB_FAIL} MB · cache {CACHE_GB_WARN}/{CACHE_GB_FAIL} GB · "
-          f"free {FREE_GB_WARN}/{FREE_GB_FAIL} GB）")
+          f"已完成 run 最大 inputs {DONE_MB_WARN}/{DONE_MB_FAIL} MB · "
+          f"未完成 run {PARTIAL_N_WARN}/{PARTIAL_N_FAIL} 个 · {PARTIAL_GB_WARN}/{PARTIAL_GB_FAIL} GB · "
+          f"cache {CACHE_GB_WARN}/{CACHE_GB_FAIL} GB · free {FREE_GB_WARN}/{FREE_GB_FAIL} GB）")
     for name, passed, detail in checks:
         print(("  ✓ " if passed else "  ✗ ") + name + (f"   [实际] {detail}" if detail else ""))
         ok += bool(passed)
@@ -412,7 +568,8 @@ def _self_test() -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=f"{COMMAND}：工作区/缓存/回测中间件/盘可用的秒级水位判据")
     ap.add_argument("--json", action="store_true", help="envelope schema=1")
-    ap.add_argument("--self-test", action="store_true", help="判据自证（阈值两侧各一例，13 例）")
+    ap.add_argument("--self-test", action="store_true",
+                    help="判据自证（阈值两侧各一例 + 两桶正负例，20 例）")
     ap.add_argument("--root", default=str(ROOT), help="仓根（默认 E:\\A-data；自检/对拍用）")
     try:
         a = ap.parse_args(argv)

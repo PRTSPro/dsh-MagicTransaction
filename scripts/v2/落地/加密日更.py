@@ -726,7 +726,21 @@ def _stats_window(days: list):
     而窗口两端都含 `_utcnow()` ⇒ 不允许两处各写一遍。
     """
     floor = (_utcnow() - timedelta(days=RECENT_ONLY_DAYS - 1)).date()
-    in_win = [d for d in days if d >= floor]
+    # 🔴 DEF-20261027-03/-08（2026-10-27 实测定位）：统计族**只认「已收线」的 UTC 日**。
+    #
+    # 病根就在下一行：`e = 最后一天 + 1 天`。若 `in_win` 含**今天**（UTC 还没过完），
+    # `e` 会落到"明天 00:00"，调用方再传 `e - 1s` = **今天 23:59:59** ⇒ 请求窗口跨到未收线日
+    # ⇒ 源只可能给到"当前时刻"，而落盘分片的 `cover` 按**请求参数**推 ⇒ 声称覆盖整天
+    # ⇒ `.meta.partial=True` ⇒ 回放侧 fail-closed 一律拒收 ⇒ 整条入库链停摆。
+    #
+    # 实测（这就是"半截文件"的成因，**不是网络故障**）：原始层 `crypto` 存量 8,572 份
+    # partial（kline 2900 / long_short 2610 / open_interest 1668 / funding 1393），
+    # 95% 落在 10-24~10-27；样例 `endTime=2026-10-27 23:59:59Z` 而 `landed_at=10-27T00:16Z`。
+    #
+    # ⇒ 把"今天"从统计族窗口里排除。代价（既定口径，非新代价）：统计族**当天取不到**，
+    # 库里最多落后 1 个 UTC 日 —— 与 C7/C11 判据的容差一致。
+    _today_utc = _utcnow().date()
+    in_win = [d for d in days if d >= floor and d < _today_utc]
     if not in_win:
         return None
     s = datetime(in_win[0].year, in_win[0].month, in_win[0].day)
