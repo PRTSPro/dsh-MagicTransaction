@@ -138,6 +138,9 @@ def plan_orders(targets: dict[str, float], *, equity: float,
                 limits: risk_mod.RiskLimits, absent: str = "skip") -> list[dict]:
     """目标权重 → 差额订单清单（**纯函数**，不发单、不读盘）。
 
+    `equity` 会先经 `risk.sizing_equity()` 收口（= `min(真实权益, equity_cap)`），
+    所以"按哪个权益算仓位"全仓只有一处。
+
     `targets`：{symbol: 目标权重}（正=多，**0.0 = 显式平掉**）。
     `positions`：币安 `positionRisk` 的行（要 `symbol`/`positionAmt`/`markPrice`）。
     差额口径：目标名义 = equity × weight；差额 = 目标名义 − 当前名义（`positionAmt × markPrice`）。
@@ -161,6 +164,7 @@ def plan_orders(targets: dict[str, float], *, equity: float,
     """
     if absent not in ("skip", "close"):
         raise ValueError(f"absent 只能是 skip|close，收到 {absent!r}")
+    equity = risk_mod.sizing_equity(equity, limits)      # 🔴 唯一收口（2026-10-28）
     cur = {p["symbol"]: p for p in positions or []}
     out: list[dict] = []
     for sym in sorted(set(targets) | {s for s in cur if abs(float(cur[s].get("positionAmt") or 0)) > 0}):
@@ -239,7 +243,7 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
     # 🔴 权益**只有一处实现**（`account.account_snapshot`）：读不到可信权益会抛，
     #    由调用方转成早退 —— 绝不让"权益 0 ⇒ 每张差额单都是全部卖出"这条面成立。
     acct = account_snapshot(client)
-    equity = acct["equity"]
+    equity = risk_mod.sizing_equity(acct["equity"], limits)   # 🔴 与 plan_orders 同一收口
     positions_live = client.position_risk()
     gross = sum(abs(float(p.get("positionAmt") or 0) * float(p.get("markPrice") or 0))
                 for p in positions_live)

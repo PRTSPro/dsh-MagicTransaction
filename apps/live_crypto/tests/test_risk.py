@@ -70,8 +70,11 @@ chk("白名单为空 ⇒ 全拒（fail-closed）",
     R.evaluate(intent(), acct(allowed_symbols=frozenset())).code, R.R_SYMBOL)
 
 # ⑤ 杠杆
-chk("杠杆超限", R.evaluate(intent(leverage=2.0), acct()).code, R.R_LEVERAGE)
-chk("杠杆 = 上限放行", R.evaluate(intent(leverage=1.0), acct()).ok, True)
+# ⚠️ 用**缺省值**做基准，不写字面量：老板 2026-10-28 把保守档杠杆缺省从 1 抬到 2
+#    （策略层 lev=2、回测按 2x），写死 1.0 的断言会因此误红两次。
+_LEV_DEF = R.RiskLimits().max_leverage
+chk("杠杆超限", R.evaluate(intent(leverage=_LEV_DEF + 1), acct()).code, R.R_LEVERAGE)
+chk("杠杆 = 上限放行", R.evaluate(intent(leverage=_LEV_DEF), acct()).ok, True)
 
 # ⑥ 单笔名义
 chk("名义超限", R.evaluate(intent(notional=2_001.0), acct()).code, R.R_NOTIONAL)
@@ -109,8 +112,9 @@ lim2 = R.RiskLimits.from_env({"ADATA_RISK_MAX_NOTIONAL": "800"})
 chk("env 收紧生效", lim2.max_notional, 800.0)
 lim3 = R.RiskLimits.from_env({"ADATA_RISK_MAX_NOTIONAL": "abc"})
 chk("env 非法值 ⇒ 缺省（不放宽）", lim3.max_notional, 2_000.0)
-lim4 = R.RiskLimits.from_env({"ADATA_RISK_MAX_LEVERAGE": "3"})
-chk("杠杆 env 放宽无效", lim4.max_leverage, 1.0)
+lim4 = R.RiskLimits.from_env({"ADATA_RISK_MAX_LEVERAGE": "99"})
+chk("杠杆 env 放宽无效（只许更严：env 大 ⇒ 仍是缺省）",
+    lim4.max_leverage, R.RiskLimits().max_leverage)
 
 # ⑫ 判定快照带读数（进台账可复算）
 d = R.evaluate(intent(), acct())

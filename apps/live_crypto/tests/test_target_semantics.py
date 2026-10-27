@@ -173,7 +173,8 @@ def test_guard_profile_single_source():
         (5.0, 3.80))
 
     lim = R.load_limits_for_trading("live", "conservative")
-    chk("D3 conservative 档 + live ⇒ 放行（保守档不受限）", lim.max_leverage, 1.0)
+    chk("D3 conservative 档 + live ⇒ 放行（保守档不受限）",
+        lim.max_leverage, R.RiskLimits().max_leverage)
 
     try:
         R.load_limits_for_trading("testnet", "yolo")

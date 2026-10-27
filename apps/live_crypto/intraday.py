@@ -702,7 +702,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         if max_new_entries is not None and n_new >= max_new_entries:
             entries.append({"symbol": c["symbol"], "skipped": "本轮新开上限"})
             continue
-        notional = acct["equity"] * float(layer["weight"])
+        notional = risk_mod.sizing_equity(acct["equity"], limits) * float(layer["weight"])
         price = float(bars_by_sym[c["symbol"]][-1]["c"])
         intent = risk_mod.OrderIntent(symbol=c["symbol"], side="BUY", notional=notional,
                                       reduce_only=False, leverage=float(layer["lev"]))

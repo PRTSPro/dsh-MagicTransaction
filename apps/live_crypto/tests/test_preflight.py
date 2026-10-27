@@ -212,12 +212,53 @@ def test_strategy_vs_limits():
             os.environ["ADATA_RISK_PROFILE"] = old_p
 
 
+def test_sizing_equity():
+    print("=== F 下单基数 = min(真实权益, equity_cap) ===")
+    from live_crypto.risk import RiskLimits, sizing_equity
+
+    lim = RiskLimits(equity_cap=4444.0)
+    chk("F1 真实权益更大 ⇒ 用 cap", sizing_equity(5000.0, lim), 4444.0)
+    chk("F2 真实权益更小 ⇒ 用真实", sizing_equity(3000.0, lim), 3000.0)
+    chk("F3 cap<=0 ⇒ 不设上限（老行为）", sizing_equity(5000.0, RiskLimits(equity_cap=0.0)), 5000.0)
+
+
+def test_p7_green_with_boss_numbers():
+    print("=== G 老板拍板值下 P7 应转绿 ===")
+    import os
+
+    magic = str(Path(__file__).resolve().parents[3] / "apps" / "strategy" / "examples"
+                / "crypto" / "crypto_magic_r1_b.py")
+    keys = ("ADATA_CRYPTO_STRATEGY_FILE", "ADATA_RISK_PROFILE", "ADATA_RISK_EQUITY_CAP",
+            "ADATA_RISK_MAX_NOTIONAL", "ADATA_RISK_MAX_LEVERAGE")
+    old = {k: os.environ.get(k) for k in keys}
+    try:
+        os.environ.update({"ADATA_CRYPTO_STRATEGY_FILE": magic,
+                           "ADATA_RISK_PROFILE": "conservative",
+                           "ADATA_RISK_EQUITY_CAP": "4444",
+                           "ADATA_RISK_MAX_NOTIONAL": "2000",
+                           "ADATA_RISK_MAX_LEVERAGE": "2"})
+        c = P.check_strategy_vs_limits()
+        chk("G1 0.45 × 4444 = 2000 = 单笔上限 ⇒ P7 转绿", c["state"], "ok")
+        chk("G2 明细里报出可表达 0.450", "0.450" in c["detail"], True)
+        os.environ["ADATA_RISK_MAX_LEVERAGE"] = "1"
+        c2 = P.check_strategy_vs_limits()
+        chk("G3 杠杆退回 1x ⇒ 立刻红（判据真的看这个数）", c2["state"], "blocked")
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def main() -> int:
     test_tradable()
     test_blockers()
     test_unknown_is_not_tradable()
     test_strategy_source()
     test_strategy_vs_limits()
+    test_sizing_equity()
+    test_p7_green_with_boss_numbers()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 

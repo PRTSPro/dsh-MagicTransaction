@@ -66,10 +66,16 @@ R_GROSS = "GROSS_EXCEEDED"
 class RiskLimits:
     """限额。缺省 = 老板拍板的保守档；`from_env()` 只许更严。"""
 
+    #: 下单**基数上限**（老板 2026-10-28 拍板：设 4444 ⇒ 0.45 腿 = 2000 = 单笔上限）。
+    #: ⚠️ 2026-10-28 之前它是个**没人读**的字段（`.env.example` 却写它是"权益基数"）——
+    #: 典型"配置说谎"。现在由 `sizing_equity()` 统一消费。
     equity_cap: float = 10_000.0
     max_notional: float = 2_000.0
     max_gross_ratio: float = 1.0
-    max_leverage: float = 1.0
+    #: 杠杆上限。**2.0 = 老板 2026-10-28 拍板**（策略层 `lev: 2.0`、回测按 2x 算；
+    #: 给 1 会让实盘与回测分叉）。⚠️ 注意 `from_env()` 是"环境变量只许更严"
+    #: （`min(缺省, env)`）⇒ 想**抬**任何限额只能改这里的缺省，改 `.env` 没用（这是刻意的）。
+    max_leverage: float = 2.0
     top_n: int = 30
     daily_loss_halt: float = 0.05
     max_orders_per_day: int = 60
@@ -152,6 +158,21 @@ def guard_profile(profile: str, binance_env: str) -> None:
     if p not in ("conservative", "intraday"):
         raise RuntimeError(f"未知风控档 ADATA_RISK_PROFILE={profile!r}"
                            "（只许 conservative | intraday）")
+
+
+def sizing_equity(equity: float, limits: RiskLimits) -> float:
+    """**下单基数** = `min(账户真实权益, equity_cap)`。
+
+    🔴 唯一实现（2026-10-28）：`plan_orders` / `execute` 的 AccountState / intraday 的下注基数
+    都必须走这里，否则"按哪个权益算仓位"又会分裂成三份。
+
+    方向永远是**收紧**：`equity_cap <= 0` 视为不设上限（老行为）；否则只会把基数**调小**。
+    """
+    eq = float(equity or 0.0)
+    cap = float(getattr(limits, "equity_cap", 0.0) or 0.0)
+    if cap > 0 and eq > cap:
+        return cap
+    return eq
 
 
 def load_limits_for_trading(binance_env: str | None = None,

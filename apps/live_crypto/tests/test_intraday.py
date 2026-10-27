@@ -184,7 +184,9 @@ chk("env 放宽 gross 无效（取更严）", le.max_gross_ratio, 3.80)
 chk("env 放宽杠杆无效（取更严）", le.max_leverage, 5.0)
 le2 = R.RiskLimits.from_env({"ADATA_RISK_PROFILE": "intraday", "ADATA_RISK_MAX_GROSS": "2.0"})
 chk("env 收紧 gross 生效", le2.max_gross_ratio, 2.0)
-chk("conservative 档不被 intraday 污染", R.RiskLimits.from_env({}).max_leverage, 1.0)
+# 用缺省值做基准（老板 2026-10-28 把保守档杠杆缺省抬到 2）
+chk("conservative 档不被 intraday 污染",
+    R.RiskLimits.from_env({}).max_leverage, R.RiskLimits().max_leverage)
 
 # ───────────────────── S6：端到端（fake 交易所 + 临时台账）─────────────────────
 print("=== S6 端到端 ===")
