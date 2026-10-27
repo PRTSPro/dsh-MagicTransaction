@@ -646,6 +646,11 @@ def _doc_first_line(tree: ast.AST) -> str:
 
 
 # ──────────────────────────────────────────────────── 调用点旗标（F7 安全网）
+#: `docker run` 的编排旗标：出现在同一 argv 里只属于容器，不属于被调脚本（DEF-20261028-04 假红）。
+_DOCKER_FLAGS = frozenset({"--rm", "--entrypoint", "--name", "--network", "--detach",
+                           "--privileged", "--restart", "--user", "--workdir", "-it", "-d"})
+
+
 def _flags_direct(node: ast.AST) -> set[str]:
     """只取**直接元素**里的旗标字面量（List/Tuple/Set 的元素）。
 
@@ -658,10 +663,19 @@ def _flags_direct(node: ast.AST) -> set[str]:
     """
     out: set[str] = set()
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        _is_docker_argv = any(
+            isinstance(e, ast.Constant) and e.value == "docker" for e in node.elts)
         for e in node.elts:
             if isinstance(e, ast.Constant) and e.value == "--":
                 break
             if _is_flag(e.value if isinstance(e, ast.Constant) else None):
+                # 🔴 2026-10-28（DEF-20261028-04 误报）：`["docker","run","--rm","--entrypoint",
+                #    "python", img, runner]` 里的 `--rm/--entrypoint` 属于 **docker**，不属于
+                #    被调脚本（runner 变量指向 …/run_all.py）⇒ 曾把这两面旗标算给
+                #    `scripts/v2/质检/run_all.py`，F7 假红。判据：同一 argv 里出现字面量
+                #    `docker` ⇒ 容器编排旗标不计入被调脚本。
+                if _is_docker_argv and e.value in _DOCKER_FLAGS:
+                    continue
                 out.add(e.value)
     return out
 
