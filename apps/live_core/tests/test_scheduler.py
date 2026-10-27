@@ -131,6 +131,66 @@ def main() -> int:
         chk("--once-strict 失败原因写进日志", "--once-strict：本轮失败" in log6, True)
         chk("--once-strict 轮次成功 ⇒ rc=0", rc7, 0)
 
+        # ── 调度器 → magic 的胶水（2026-10-28）─────────────────────────────────
+        #    生产入口是 `_crypto_magic_tick`（起子进程 `python -m live_crypto.magic`），
+        #    单独测 magic.run_round 覆盖不到这条缝。
+        import live_core.scheduler as S2
+
+        # G1 子进程 rc 必须进 `_LAST_ROUND`，否则 --once-strict 在 magic 模式下永远"没判据"
+        seen = {}
+        orig_run = S2._run
+
+        def _fake_run(cmd, st_, label, timeout):
+            seen["cmd"] = cmd
+            seen["label"] = label
+            return 1                      # 模拟"magic 子进程失败"
+
+        S2._run = _fake_run
+        S2._LAST_ROUND.clear()
+        try:
+            st8 = tmp / "s8"
+            st8.mkdir(parents=True, exist_ok=True)
+            S2._crypto_magic_tick(st8, dry=False)
+        finally:
+            S2._run = orig_run
+        chk("G1 magic 子进程失败 ⇒ _LAST_ROUND.ok=False", S2._LAST_ROUND.get("ok"), False)
+        chk("G2 传给子进程的是 live_crypto.magic",
+            "live_crypto.magic" in " ".join(seen.get("cmd") or []), True)
+
+        # G3 `--once-strict` 在 magic 模式下据此返回 3
+        os.environ["ADATA_CRYPTO_MODE"] = "magic"
+        S2._LAST_ROUND.clear()
+        S2._run = _fake_run
+        try:
+            st9 = tmp / "s9"
+            rc9 = S2.main(["--role", "crypto", "--state", str(st9), "--once-strict"])
+        finally:
+            S2._run = orig_run
+            os.environ.pop("ADATA_CRYPTO_MODE", None)
+        chk("G3 magic 模式下 --once-strict 轮次失败 ⇒ rc=3", rc9, 3)
+
+        # G4 `_run` 必须给子进程显式传 ADATA_STATE_DIR（否则 --state 起的调度器写错目录）
+        cap = {}
+
+        class _P:
+            returncode = 0
+            stdout = "ok"
+            stderr = ""
+
+        orig_sp = S2.subprocess.run
+
+        def _fake_sp(cmd, **kw):
+            cap.update(kw)
+            return _P()
+
+        S2.subprocess.run = _fake_sp
+        try:
+            S2._run([sys.executable, "-c", "pass"], tmp / "s10", "probe", 5.0)
+        finally:
+            S2.subprocess.run = orig_sp
+        chk("G4 子进程 env 里 ADATA_STATE_DIR = 本次 state",
+            (cap.get("env") or {}).get("ADATA_STATE_DIR"), str(tmp / "s10"))
+
         print(f"=== {_pass} PASS / {_fail} FAIL ===")
         return 1 if _fail else 0
     finally:

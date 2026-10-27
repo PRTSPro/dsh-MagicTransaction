@@ -113,8 +113,16 @@ def _utc_date(ms: int | None = None) -> str:
 # ───────────────────────── 策略参数（唯一来源 = 策略文件）─────────────────────────
 
 def load_spec(strategy_path: str | None = None) -> dict[str, Any]:
-    """从**策略文件本身**读参数（不复制一份常量 —— 那是最容易与回测分叉的地方）。"""
-    p = Path(strategy_path) if strategy_path else (_root() / DEFAULT_STRATEGY_REL)
+    """从**策略文件本身**读参数（不复制一份常量 —— 那是最容易与回测分叉的地方）。
+
+    🔴 缺省解析顺序（2026-10-28 修）：**显式路径 → `ADATA_CRYPTO_STRATEGY_FILE` → 内置缺省**。
+    原先只看内置缺省 ⇒ 容器里 `ADATA_CRYPTO_MODE=magic` 却没设 `ADATA_CRYPTO_STRATEGY_FILE` 时，
+    **会静默跑成另一支策略**（内置缺省是恐慌反转，不是 magic_r1_b）——"跑的不是我以为的那支"
+    是最难查的一类故障，所以这里必须把环境变量算进来。
+    """
+    env_p = (os.environ.get("ADATA_CRYPTO_STRATEGY_FILE") or "").strip()
+    p = Path(strategy_path) if strategy_path else (
+        Path(env_p) if env_p else (_root() / DEFAULT_STRATEGY_REL))
     if not p.exists():
         raise FileNotFoundError(f"策略文件不存在：{p}")
     apps = str(_root() / "apps")

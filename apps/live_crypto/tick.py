@@ -543,7 +543,21 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
     #    「真跑过」与「只是只读轮」。不带 ⇒ 14 天全只读也能刷成 READY。
     _run_summary = dict(out.get("exec", {}).get("summary") or {})
     _run_summary.update({"dry_run": bool(dry_run or not exec_on), "exec_on": bool(exec_on)})
-    led.record_run(date=utc_date, strategy=os.environ.get("ADATA_CRYPTO_STRATEGY", "unspecified"),
+    # 🔴 策略名必须是**真在跑那支**（2026-10-28）：`ADATA_CRYPTO_STRATEGY` **不选策略**
+    #    （选策略的是 `ADATA_CRYPTO_STRATEGY_FILE`），照它记会出现"记着 A、跑的是 B"。
+    #    优先从策略文件读名字，读不到才回落环境变量；来源写进 summary 便于追。
+    try:
+        from .intraday import load_spec as _ls               # noqa: PLC0415
+
+        _strat_name = str(_ls(None).get("name") or "")
+        _strat_src = "spec"
+    except Exception:                                        # noqa: BLE001
+        _strat_name, _strat_src = "", "env"
+    if not _strat_name:
+        _strat_name = os.environ.get("ADATA_CRYPTO_STRATEGY", "unspecified")
+        _strat_src = "env"
+    _run_summary["strategy_source"] = _strat_src
+    led.record_run(date=utc_date, strategy=_strat_name,
                    verdict="OK" if out["exec"]["summary"]["failed"] == 0 and zero else "ATTENTION",
                    summary=_run_summary, seconds=secs)
     out["seconds"] = round(secs, 2)

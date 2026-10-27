@@ -101,8 +101,13 @@ def _pid_alive(pid: int) -> bool:
 def _run(cmd: list[str], st: Path, label: str, timeout: float) -> int:
     _log(st, f"[{label}] 开始：{' '.join(cmd)}")
     t0 = time.time()
+    # 🔴 子进程必须**显式**继承本次实际用的 state 目录（2026-10-28）：
+    #    调度器用 `--state X` 启动时，子进程只看环境变量会落到 `/state`（或 `.`）
+    #    ⇒ 写到另一个目录，父进程读不到、bar 闸也对不上。
+    env = dict(os.environ)
+    env["ADATA_STATE_DIR"] = str(st)
     try:
-        p = subprocess.run(cmd, timeout=timeout, capture_output=True,
+        p = subprocess.run(cmd, timeout=timeout, capture_output=True, env=env,
                            text=True, encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:
         _log(st, f"[{label}] 超时（>{timeout:.0f}s）—— 不重试本轮，等下个周期")
@@ -116,6 +121,11 @@ def _run(cmd: list[str], st: Path, label: str, timeout: float) -> int:
         for ln in (p.stderr or "").strip().splitlines()[-6:]:
             _log(st, f"[{label}] ! {ln}")
     return p.returncode
+
+
+#: `--once` 的退出码判据：每个 tick 函数把本轮结果写进这里
+#: （`ok=True/False` + 可选的 `reason`）。**不写** ⇒ 该 role 没有 ok 判据，`--once` 打日志后返回 0。
+_LAST_ROUND: dict = {}
 
 
 # ────────────────────────────── 角色任务 ──────────────────────────────
@@ -172,12 +182,10 @@ def _crypto_magic_tick(st: Path, dry: bool) -> None:
         cmd += ["--strategy", strat]
     if dry:
         cmd.append("--dry-run")
-    _run(cmd, st, "crypto.magic", timeout=300.0)
-
-
-#: `--once` 的退出码判据：每个 tick 函数把本轮结果写进这里
-#: （`ok=True/False` + 可选的 `reason`）。**不写** ⇒ 该 role 没有 ok 判据，`--once` 打日志后返回 0。
-_LAST_ROUND: dict = {}
+    rc = _run(cmd, st, "crypto.magic", timeout=300.0)
+    # 子进程的 rc 必须进 `_LAST_ROUND`，否则 `--once-strict` 在 magic 模式下永远"没有 ok 判据"
+    # （那会看起来像通过 —— 比红更坏）。
+    _LAST_ROUND.update(ok=(rc == 0), reason=(f"magic rc={rc}" if rc else ""))
 
 
 def _crypto_tick(st: Path, dry: bool) -> None:
@@ -272,6 +280,15 @@ def main(argv: list[str] | None = None) -> int:
     version.record_start(a.role, state=st)
     _log(st, f"[{a.role}] 调度器启动 pid={os.getpid()} state={st} "
               f"tz={'UTC' if a.role == 'crypto' else 'Asia/Shanghai'} interval={a.interval}s")
+    if a.role == "crypto":
+        # 🔴 **一眼看出这容器在跑哪支**（2026-10-28）：compose 里没设 ADATA_CRYPTO_MODE 时
+        #    缺省是 daily，而大家以为在跑的可能是 magic/intraday —— 这种"跑的不是那支"
+        #    必须能从日志第一屏读出来，不能靠猜。
+        _log(st, f"[crypto] mode={(os.environ.get('ADATA_CRYPTO_MODE') or 'daily').strip().lower()}"
+                 f"｜strategy={(os.environ.get('ADATA_CRYPTO_STRATEGY_FILE') or '(内置缺省)')}"
+                 f"｜exec={os.environ.get('ADATA_CRYPTO_EXEC', 'off')}"
+                 f"｜risk_profile={(os.environ.get('ADATA_RISK_PROFILE') or 'conservative')}"
+                 f"｜env={os.environ.get('BINANCE_ENV', 'testnet')}")
 
     def _stop(_sig, _frm):
         _STOP.set()

@@ -491,7 +491,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="live_crypto.magic",
         description="5m 目标权重执行器（crypto_magic_r1_b 这类多腿策略）")
-    ap.add_argument("--strategy", required=True, help="策略文件路径")
+    # ⚠️ **不要** required：调度器（`live_core.scheduler::_crypto_magic_tick`）未必给这个参数，
+    #    而 required=True 会让子进程**直接 argparse 失败 rc=2**（2026-10-28 实测——容器里
+    #    `ADATA_CRYPTO_STRATEGY_FILE` 没设时 magic 一轮都跑不起来，日志只有一行 rc=2）。
+    #    缺省解析与 `run_round(strategy_path=None)` 同源：env `ADATA_CRYPTO_STRATEGY_FILE` → 内置缺省。
+    ap.add_argument("--strategy", default=None,
+                    help="策略文件路径（缺省读 ADATA_CRYPTO_STRATEGY_FILE，再缺省用内置默认策略）")
     ap.add_argument("--env", default="testnet", help="testnet | live")
     ap.add_argument("--limit", type=int, default=DEFAULT_LIMIT,
                     help=f"每只标的拉多少根 5m（默认 {DEFAULT_LIMIT}，币安上限 1500）")

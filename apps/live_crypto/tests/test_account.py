@@ -119,6 +119,28 @@ def test_single_source():
         chk(f"F2 {f} 调用 account_snapshot", "account_snapshot" in src, True)
 
 
+def test_strategy_resolution():
+    print("=== G 策略缺省解析：显式 → 环境变量 → 内置缺省 ===")
+    import os
+
+    from live_crypto.intraday import load_spec
+
+    magic = str(REPO / "apps" / "strategy" / "examples" / "crypto" / "crypto_magic_r1_b.py")
+    old = os.environ.pop("ADATA_CRYPTO_STRATEGY_FILE", None)
+    try:
+        chk("G1 无 env ⇒ 内置缺省（panic 那支）",
+            load_spec(None)["name"], "crypto_panic_rev_5m_2layer")
+        os.environ["ADATA_CRYPTO_STRATEGY_FILE"] = magic
+        chk("G2 有 env ⇒ 用 env 指定（不再静默跑成另一支）",
+            load_spec(None)["name"], "crypto_magic_r1_b")
+        chk("G3 显式路径优先于 env",
+            load_spec(magic)["name"], "crypto_magic_r1_b")
+    finally:
+        os.environ.pop("ADATA_CRYPTO_STRATEGY_FILE", None)
+        if old is not None:
+            os.environ["ADATA_CRYPTO_STRATEGY_FILE"] = old
+
+
 def main() -> int:
     test_equity_source()
     test_zero_equity_refused()
@@ -126,6 +148,7 @@ def main() -> int:
     test_readonly_path_allows_zero()
     test_liquidation_hazard_is_real()
     test_single_source()
+    test_strategy_resolution()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 
