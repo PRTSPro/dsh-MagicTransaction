@@ -481,6 +481,22 @@ fn fact_missing_days(conn: &Connection, months_back: usize) -> Result<Vec<String
 /// 业务层:DuckLake(catalog=SQLite,数据=parquet)import_log(1min)
 fn sec_biz(basis_fact: Option<&str>) -> Section {
     let name = "biz_1min";
+    // 🔴 DEF-20261026-31（2026-10-27）：这里原本是**硬编码 ATTACH**（`E:/A-data/ducklake/catalog.db`）
+    // ⇒ `ADATA_LAKE_ROOT` 对 biz 不生效；而其它节走 `lake_ro_open` 已经生效 ⇒
+    // 只有这一节"看起来还行"，是最难发现的**半同构**。改用运行期规格：
+    // 未设变量时 `rebase_root` 原样返回 ⇒ 与改前逐位相同。
+    let spec = match crate::lake_spec_rt("biz") {
+        Ok(s) => s,
+        Err(e) => {
+            return Section {
+                name,
+                st: St::Missing,
+                latest: String::new(),
+                note: format!("biz 库不可用（{e}）"),
+                detail: serde_json::json!({"error": e.to_string()}),
+            };
+        }
+    };
     let conn = match (|| -> Result<Connection, duckdb::Error> {
         let c = Connection::open_in_memory()?;
         c.execute("SET autoinstall_known_extensions = false", [])?;
@@ -488,8 +504,10 @@ fn sec_biz(basis_fact: Option<&str>) -> Section {
         c.execute("LOAD ducklake", [])?;
         c.execute("LOAD sqlite", [])?;
         c.execute(
-            "ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS dkl \
-             (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)",
+            &format!(
+                "ATTACH '{}' AS dkl (DATA_PATH '{}', READ_ONLY)",
+                spec.catalog, spec.data
+            ),
             [],
         )?;
         c.execute("USE dkl", [])?;

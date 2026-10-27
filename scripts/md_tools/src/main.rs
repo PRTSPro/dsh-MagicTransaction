@@ -575,6 +575,7 @@ pub(crate) const DUCKLAKE_DATA: &str = "E:/A-data/ducklake/data";
 
 /// 分 catalog 形态的库注册表（与 scripts\v2\lakedb.py 的 LAKES 同构，2026-09-29 DuckLake 化）。
 /// `legacy` = 迁移前的单体 .duckdb；ADATA_DB_MODE=legacy 时回落到它（回滚开关）。
+#[derive(Debug)]
 pub(crate) struct LakeSpec {
     pub key: &'static str,
     pub catalog: &'static str,
@@ -672,6 +673,46 @@ pub(crate) fn lake_spec(key: &str) -> Result<&'static LakeSpec, Box<dyn std::err
     })
 }
 
+/// 运行期 lake 规格（**拥有所有权**）：`ADATA_LAKE_ROOT` 生效时把编译期常量里的仓根前缀换掉，
+/// 未设时与 `LAKES` **逐位相同**。
+///
+/// 🔴 2026-10-27（DEF-20261026-31）：`LakeSpec` 全是 `&'static str` ⇒ **类型层面就不允许**
+/// 运行期值 ⇒ `ADATA_LAKE_ROOT` 在 Rust 侧被完全忽略（同一变量 Python 侧认它并 fail-closed）。
+/// 这里不动 `const LAKES`（它仍是缺省表与测试基准），只加一层「重定基」。
+#[derive(Debug)]
+pub(crate) struct LakeSpecRt {
+    pub key: &'static str,
+    pub catalog: String,
+    pub data: String,
+    pub alias: &'static str,
+    pub legacy: Option<String>,
+}
+
+/// 把编译期常量里的仓根前缀换成运行时 lake 根；`root == paths::ROOT` ⇒ **原样返回**。
+///
+/// 用 `replacen(…, 1)` 而不是 `strip_prefix`：`catalog` 带 `ducklake:sqlite:` 前缀、
+/// `data`/`legacy` 是裸路径 —— 一次替换两种形态都对，且只换第一处（不会误伤路径中段）。
+pub(crate) fn rebase_root(p: &str, root: &str) -> String {
+    if root == paths::ROOT {
+        p.to_string()
+    } else {
+        p.replacen(paths::ROOT, root, 1)
+    }
+}
+
+/// 按 key 取**运行期** lake 规格（错误文案与 [`lake_spec`] 逐字相同）。
+pub(crate) fn lake_spec_rt(key: &str) -> Result<LakeSpecRt, Box<dyn std::error::Error>> {
+    let l = lake_spec(key)?;
+    let lr = paths::lake_root();
+    Ok(LakeSpecRt {
+        key: l.key,
+        catalog: rebase_root(l.catalog, &lr),
+        data: rebase_root(l.data, &lr),
+        alias: l.alias,
+        legacy: l.legacy.map(|p| rebase_root(p, &lr)),
+    })
+}
+
 /// 数据库形态开关：ADATA_DB_MODE=legacy → 回落迁移前单体库
 pub(crate) fn db_mode() -> &'static str {
     match std::env::var("ADATA_DB_MODE") {
@@ -687,12 +728,14 @@ pub(crate) fn lake_attach(
     alias: &str,
     read_only: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let spec = lake_spec(key)?;
+    // 用**运行期**规格（DEF-20261026-31）：`ADATA_LAKE_ROOT` 生效时路径跟着走；
+    // 未设时 `lake_root() == paths::ROOT` ⇒ `rebase_root` 原样返回 ⇒ 与改前逐位相同。
+    let spec = lake_spec_rt(key)?;
     let alias = if alias.is_empty() { spec.alias } else { alias };
     conn.execute("LOAD ducklake", [])?;
     conn.execute("LOAD sqlite", [])?;
     if db_mode() == "legacy"
-        && let Some(p) = spec.legacy
+        && let Some(p) = spec.legacy.as_deref()
     {
         let ro = if read_only { " (READ_ONLY)" } else { "" };
         conn.execute(&format!("ATTACH '{p}' AS {alias}{ro}"), [])?;
@@ -1535,6 +1578,52 @@ fn real_main() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    /// 🔴 DEF-20261026-31（2026-10-27）：`ADATA_LAKE_ROOT` 的重定基必须**只在设了变量时**改路径。
+    ///
+    /// 变红方式（三条都能独立打红）：
+    /// - 把 `rebase_root` 的 `root == paths::ROOT` 早返回删掉 ⇒ 第 1 条断言红（缺省不再逐位相同）；
+    /// - 把 `replacen` 改成 `replace` ⇒ 第 3 条红（路径中段被误换）；
+    /// - 把 `lake_spec_rt` 里的 `lake_root()` 改成 `ROOT` ⇒ `ADATA_LAKE_ROOT` 整条失效
+    ///   （端到端的判据在 `_def31_verify.sh`：设空目录 ⇒ `biz_1min` 必须是 missing）。
+    #[test]
+    fn lake_root_rebases_only_when_env_differs() {
+        // 1) 缺省（root == paths::ROOT）⇒ **原样返回**，一个字节都不许变
+        let cat = "ducklake:sqlite:E:/A-data/ducklake/catalog.db";
+        assert_eq!(super::rebase_root(cat, super::paths::ROOT), cat);
+        let data = "E:/A-data/ducklake/data";
+        assert_eq!(super::rebase_root(data, super::paths::ROOT), data);
+
+        // 2) 设了根 ⇒ 两种形态都要换（catalog 带 `ducklake:sqlite:` 前缀，data 是裸路径）
+        let root = "/data/lakes";
+        assert_eq!(
+            super::rebase_root(cat, root),
+            "ducklake:sqlite:/data/lakes/ducklake/catalog.db"
+        );
+        assert_eq!(super::rebase_root(data, root), "/data/lakes/ducklake/data");
+
+        // 3) 只换**第一处**（路径中段若恰好含同一串，不许被误伤）
+        let odd = "E:/A-data/ducklake/E:/A-data/data";
+        assert_eq!(
+            super::rebase_root(odd, root),
+            "/data/lakes/ducklake/E:/A-data/data"
+        );
+    }
+
+    /// `lake_spec_rt` 必须**保留常量表的全部字段**（别名/legacy 不许丢），
+    /// 否则 `db_mode()==legacy` 的回退会静默失效。
+    #[test]
+    fn lake_spec_rt_keeps_alias_and_legacy() {
+        let s = super::lake_spec_rt("biz").expect("biz 必须在 LAKES 里");
+        let c = super::lake_spec("biz").expect("biz 必须在 LAKES 里");
+        assert_eq!(s.key, c.key);
+        assert_eq!(s.alias, c.alias);
+        assert_eq!(s.legacy.is_some(), c.legacy.is_some());
+        // 未知库的错误文案必须与 lake_spec 逐字一致（调用方/用户都按那句话排错）
+        let e_rt = super::lake_spec_rt("nope").unwrap_err().to_string();
+        let e_c = super::lake_spec("nope").unwrap_err().to_string();
+        assert_eq!(e_rt, e_c);
+    }
+
     /// 2026-09-27 修复回归锁定:入库口径必须排除「不可能值」——
     /// 任一价 <=0 或 vol<0 不得进业务层(事实层 101 行 low=0 曾透传污染 day_adj/ind_day)。
     /// 同时锁定 fact_valid 对账口径与入库 WHERE 一致,否则 dropped 可为负。

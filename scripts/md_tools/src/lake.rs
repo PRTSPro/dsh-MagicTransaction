@@ -13,7 +13,7 @@
 //! 独立 inode，不受影响——即"清理不破坏任何已完成的快照备份"。
 //!
 //! 挂日更序列：⑨ 快照备份之后（或与 ⑨b 镜像刷新退役同批）。
-use crate::{LAKES, LakeSpec, emit, out, take_val};
+use crate::{LAKES, emit, out, take_val};
 use duckdb::Connection;
 use serde_json::json;
 
@@ -126,10 +126,15 @@ pub fn cmd_lake_maintain(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         }
         i += 1;
     }
-    let targets: Vec<&LakeSpec> = if key == "all" {
-        LAKES.iter().collect()
+    // 用**运行期**规格（DEF-20261026-31）：`ADATA_LAKE_ROOT` 生效时路径跟着走；
+    // 未设时 `rebase_root` 原样返回 ⇒ 与改前逐位相同。
+    let targets: Vec<crate::LakeSpecRt> = if key == "all" {
+        LAKES
+            .iter()
+            .map(|l| crate::lake_spec_rt(l.key))
+            .collect::<Result<Vec<_>, _>>()?
     } else {
-        vec![crate::lake_spec(&key)?]
+        vec![crate::lake_spec_rt(&key)?]
     };
     let mut rows = Vec::new();
     let mut tot_files = 0i64;

@@ -78,6 +78,18 @@ pub fn repo_root() -> String {
     resolve_root("ADATA_ROOT", ROOT)
 }
 
+/// **运行时** lake 根：`ADATA_LAKE_ROOT` 优先，缺省 = [`ROOT`]。
+///
+/// 与 Python 正本 `scripts\v2\lakedb.py::LAKE_ROOT` **同变量名、同语义**
+/// （容器里代码在镜像 `/opt/adata`、数据挂在卷 `/data/lakes` ⇒ 两者必须能分开）。
+/// 🔴 2026-10-27（DEF-20261026-31）：此前 Rust 侧**根本没有**这个解析器 ⇒ `md_tools status`
+/// 在 `ADATA_LAKE_ROOT=<空目录>` 下仍读 `E:` 真库（Python 侧却 fail-closed）——
+/// 同一变量两侧行为相反，是最难查的那种不一致。调用点见 `main.rs::lake_spec_rt`。
+#[allow(dead_code)]
+pub fn lake_root() -> String {
+    resolve_root("ADATA_LAKE_ROOT", ROOT)
+}
+
 /// 环境变量解析（**纯函数**：getter 注入 ⇒ 测试不碰进程全局环境，避免测试并行竞态）。
 fn resolve_root_with(key: &str, default: &str, get: impl Fn(&str) -> Option<String>) -> String {
     match get(key) {
