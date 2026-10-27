@@ -3997,9 +3997,11 @@ def main(argv: list) -> int:
         log(f"原始层：{http.raw_files} 份文件 / {http.raw_written} 个分片（源原样字节）")
 
     # `--from-raw` 的**缺原始层点名**：必须显式、可数、可处置（不许"跑完了但少了几段"）
+    _raw_missing = 0
     if from_raw:
         summary["from_raw"] = http.stats()
         if http.missing:
+            _raw_missing = len(http.missing)
             log(f"✗ 缺原始层 {len(http.missing)} 处（已按 fail 记 import_log；"
                 f"补 `--raw-only` 落这些天的字节后重跑即可）：")
             for _m in http.missing[:10]:
@@ -4007,16 +4009,30 @@ def main(argv: list) -> int:
                     f"（窗口 {_m['startTime']}~{_m['endTime']}）")
             if len(http.missing) > 10:
                 log(f"    …… 另 {len(http.missing) - 10} 处见 --json 的 from_raw.missing_detail")
-            emit_json(False, summary, code="raw_missing",
-                      msg=f"缺原始层 {len(http.missing)} 处（先跑 --raw-only；不是源侧故障）")
-            notify_backup()
-            return 1
+            # 🔴 DEF-20261027-08（2026-10-27）：**不再整轮放弃**。
+            # 原实现在这里直接 `emit_json(False…) + return 1` ⇒ 只要有一处 partial，
+            # **这一轮的全部标的都不入库**。实测代价：192 处 `open_interest` 的 partial
+            # 让 300+ 只标的连续 4 天进不了库（`ducklake_crypto` 1h/4h/8h 停在 10-23）。
+            # 口径没变也不该变：`partial` = 半截文件，**本来就不该入库**（不假造数据）；
+            # 但它只该让"那一个单元"跳过，不该让其余好数据白跑。
+            # ⇒ 这里只**记数**，入库继续；末尾仍以 rc=1 + `code=raw_missing` 退出
+            #   （**退出码语义一个字没改**，变的是"库不再干等"）。
 
     if summary["failed"]:
         log(f"完成（有失败）：rows={summary.get('rows', 0)}｜{summary['failed']} 项失败，"
             f"见上方 ✗ 行；重跑本命令会自动重做失败项")
         emit_json(False, summary, code="partial_fail",
                   msg=f"{summary['failed']} 项失败（import_log 已记 fail，重跑自动重做）")
+        notify_backup()
+        return 1
+
+    # 缺原始层：**入库已经跑完了**（DEF-20261027-08），这里只决定退出码与 code。
+    # 放在 `failed` 之后 ⇒ 真失败优先；文案要让人一眼看出"库已更新，缺的是那几个单元"。
+    if _raw_missing:
+        log(f"完成（**缺原始层 {_raw_missing} 处**）：rows={summary.get('rows', 0)}｜"
+            f"缺的单元已跳过、其余**已入库**；补 `--raw-only` 落那几天的字节后重跑即可")
+        emit_json(False, summary, code="raw_missing",
+                  msg=f"缺原始层 {_raw_missing} 处（其余已入库；先跑 --raw-only 补齐，不是源侧故障）")
         notify_backup()
         return 1
 
