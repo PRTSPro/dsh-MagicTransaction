@@ -1556,6 +1556,11 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 优先级：`pl["maint_tiers"]`（显式，含显式关闭 `""`）> 产物文件存在即自动启用 > 不用。
         # ⚠️ 自动启用会**改加密回测的强平判定**（收紧方向、产物里 `costs.maint_tiers` 可见）
         #    —— 这是 D-MMR 的修复本体，不是静默漂移。
+        # 🔴 DEF-20261027-12（2026-10-27）：把"仓内真值用了哪一份 / 缺了哪几份"记进产物
+        #    （`keep["crypto_meta"]`），让"在新目录跑 ⇒ 静默退回引擎缺省"这件事**可被检索/判据抓**，
+        #    而不是只靠 stderr 告警（告警会被日志淹没）。这是**加字段**（契约只许加不许改）。
+        _meta_used: list[str] = []
+        _meta_missing: list[str] = []
         if "maint_tiers" in pl:
             if pl.get("maint_tiers"):
                 crypto_extra += ["--maint-tiers", str(pl["maint_tiers"])]
@@ -1571,12 +1576,14 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 _mt = _mtd / _name
                 if _mt.exists():
                     crypto_extra += ["--maint-tiers", str(_mt)]
+                    _meta_used.append(_name)
                     break
             else:
                 # 🔴 DEF-20261027-12（2026-10-27）：**缺真值表必须出声**（此前是静默跳过）。
                 # `报告\` 是 gitignore 的 ⇒ 在新 clone / git worktree / 拷到别的目录里跑时，
                 # 这两份真值文件不存在，档位静默退回引擎缺省 ⇒ 同一份代码两个目录读数差 ~3%
                 # （实测 total_return 0.020521 vs 0.021108，各自稳定）。只告警、不改行为。
+                _meta_missing.append("mmr_tiers_binance.json")
                 print(f"[crypto] ⚠️ 缺维持保证金真值表：{_mtd / 'mmr_tiers_binance.json'} 不存在 ⇒ "
                       f"档位退回**引擎缺省**，本 run 的强平/费用读数与其他目录的 run **不可直接比**"
                       f"（报告\\元数据\\ 不在 git 里）", file=sys.stderr)
@@ -1649,12 +1656,28 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 _cand = Path(REPO_ROOT) / "报告" / "元数据" / "crypto" / f"{_k}.json"
                 if _cand.exists():
                     crypto_extra += [_flag, str(_cand)]
+                    _meta_used.append(f"{_k}.json")
                 else:
                     # 🔴 DEF-20261027-12（2026-10-27）：缺真值文件要出声（同 mmr_tiers 那条）。
                     # 缺 `symbol_filters.json` ⇒ 下单不量化、MIN_NOTIONAL 不生效 ⇒ 成交/费用全变。
+                    _meta_missing.append(f"{_k}.json")
                     print(f"[crypto] ⚠️ 缺交易规则真值：{_cand} 不存在 ⇒ {_flag} 退回**引擎缺省**"
                           f"（报单不按 stepSize/minNotional 卡），本 run 的成交/费用读数与其他目录的 run"
                           f"**不可直接比**（报告\\元数据\\ 不在 git 里）", file=sys.stderr)
+        # 🔴 DEF-20261027-12：把真值来源记进产物（**加字段**，不改既有键）——
+        #    `meta_source="repo"` = 三份仓内真值都在；`"partial"` = 缺了一部分（读数不可跨目录比）；
+        #    `"default"` = 全缺（新 clone/拷目录的典型形态）。判据可据此对"拿缺省读数当结论"判红。
+        if _meta_missing:
+            keep["crypto_meta"] = {
+                "meta_source": "partial" if _meta_used else "default",
+                "used": sorted(set(_meta_used)),
+                "missing": sorted(set(_meta_missing)),
+                "note": "报告\\元数据\\ 不在版本控制里；meta_source != 'repo' ⇒ 本 run 的"
+                        "强平/费用/报单读数与本仓真值环境下的 run **不可直接比**",
+            }
+        else:
+            keep["crypto_meta"] = {"meta_source": "repo", "used": sorted(set(_meta_used)),
+                                   "missing": []}
         # 守卫①：**两域不混跑**。universe 里同时出现 crypto: 与 pool:/裸代码 = 配置矛盾
         # （一个回测只能属于一个市场），fail-closed 而不是"忽略另一边的项"。
         from .universe import crypto_symbols_of
