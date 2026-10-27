@@ -123,7 +123,7 @@ CONFIG = {
 REQUIRES = {"fields": [], "warmup_bars": 0}
 
 
-def _layer_cte(name, syms, drop, bbw, bbk, hold, sl, arm, trail, start):
+def _layer_cte(name, syms, drop, bbw, bbk, hold, sl, arm, trail, start, bar_minutes=5):
     W = "OVER (PARTITION BY ts_code ORDER BY time)"
     WR = "OVER (PARTITION BY ts_code ORDER BY time ROWS BETWEEN {bw} PRECEDING AND CURRENT ROW)".format(bw=bbw - 1)
     return """
@@ -134,7 +134,7 @@ def _layer_cte(name, syms, drop, bbw, bbk, hold, sl, arm, trail, start):
       FROM bars WHERE ts_code IN ({syms})
     ), {n}_s AS (
       SELECT *, lead(open,1) {W} AS entry_px, time AS entry_time,
-             lead(time, {hold}) {W} AS exit_max_time
+             time + INTERVAL '{hold_m} minutes' AS exit_max_time
       FROM {n}_base
     ), {n}_cand AS (
       SELECT ts_code, entry_time AS trig_time, entry_px, exit_max_time, r1 AS drop_r
@@ -172,7 +172,7 @@ def _layer_cte(name, syms, drop, bbw, bbk, hold, sl, arm, trail, start):
       FROM {n}_walk w JOIN {n}_numbered n ON n.ts_code = w.ts_code AND n.rn = w.rn + 1
     ), {n}_final AS (
       SELECT ts_code, trig_time, entry_px, drop_r, ex_time FROM {n}_walk WHERE kept
-    )""".format(n=name, W=W, WR=WR, bw=bbw - 1, hold=hold, sl=sl, arm=arm, trail=trail,
+    )""".format(n=name, W=W, WR=WR, bw=bbw - 1, hold=hold, hold_m=hold * bar_minutes, sl=sl, arm=arm, trail=trail,
                 drop=drop, bbk=bbk, start=start,
                 syms=",".join("'%s'" % s for s in syms))
 

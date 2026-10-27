@@ -180,18 +180,20 @@ def _sql(p):
                    " ROWS BETWEEN %d PRECEDING AND CURRENT ROW), 0)) AS rsi" % (rsi_w - 1, rsi_w - 1))
         rsi_cond = "(rsi IS NOT NULL AND rsi < %s)" % rsi_max
     W = "OVER (PARTITION BY ts_code ORDER BY time)"
+    BAR_MIN = 5   # 5m 栅格：固定时长 = 根数 x 5 分钟（修复 DEF-20261027-10 前视）
     if confirm:
         entry_time = "lead(time, 1) " + W
         entry_px = "lead(open, 2) " + W
         confirm_cond = "next_yang"      # 在 base 里先算成列（窗口函数不能进 WHERE）
         # 确认版的持有期从**确认根**起算（否则实际只持 hold-1 根 —— 2026-10-23 验收指出）
-        extra_cols = (",\n             lead(close > open, 1) " + W + " AS next_yang,\n"
-                      "             lead(time, " + str(hold + 1) + ") " + W + " AS confirm_exit_max")
+        extra_cols = (",\n             lead(close > open, 1) " + W + " AS next_yang")
+        exit_min = (hold + 1) * BAR_MIN
     else:
         entry_time = "time"
         entry_px = "lead(open, 1) " + W
         confirm_cond = "TRUE"
         extra_cols = ""
+        exit_min = hold * BAR_MIN
 
     head = """
     WITH RECURSIVE base AS (
@@ -200,7 +202,7 @@ def _sql(p):
       FROM bars
     ), s AS (
       SELECT *, %(ep)s AS entry_px, %(et)s AS entry_time,
-             coalesce(%(exm)s, lead(time, %(hold)d) %(W)s) AS exit_max_time
+             time + INTERVAL '%(exm_min)d minutes' AS exit_max_time
       FROM base
     ), cand AS (
       SELECT ts_code, entry_time AS trig_time, entry_px, exit_max_time, r1 AS drop_r
@@ -212,7 +214,7 @@ def _sql(p):
     ),""" % dict(bb=bb_cols, vol=vol_col, rsi=rsi_col, ep=entry_px, et=entry_time,
                  hold=hold, drop=drop, bbc=bb_cond, vc=vol_cond, rc=rsi_cond,
                  cc=confirm_cond, start=start, W=W, x=extra_cols,
-                 exm=("confirm_exit_max" if confirm else "NULL"))
+                 exm_min=exit_min)
     if btc_gate:
         # BTC regime 闸门：只保留 BTC 位于 MA(btc_ma) 之上的事件。LEFT JOIN 避免缺 BTC 时整表空。
         head = head.replace(
