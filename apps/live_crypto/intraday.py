@@ -307,12 +307,14 @@ def _positions_live(client: UmClient) -> list[dict]:
 
 
 def _equity_of(client: UmClient) -> dict[str, float]:
-    a = client.account()
-    return {"equity": float(a.get("totalMarginBalance") or a.get("totalWalletBalance") or 0),
-            "wallet": float(a.get("totalWalletBalance") or 0),
-            "available": float(a.get("availableBalance") or 0),
-            "unrealized": float(a.get("totalUnrealizedProfit") or 0),
-            "margin_used": float(a.get("totalPositionInitialMargin") or 0)}
+    """账户权益 —— **唯一实现在 `account.account_snapshot`**（2026-10-28 收拢）。
+
+    原来这里自己算一遍，与 magic/tick 各写一份；三份实现就是三份"权益读成 0 ⇒ 清仓"的风险。
+    现在委托过去：读不到可信权益会抛 `AccountUnavailable`，由调用方转成 `ok=False` 早退。
+    """
+    from .account import account_snapshot                            # noqa: PLC0415
+
+    return account_snapshot(client)
 
 
 def _fill_px(client: UmClient, symbol: str, order: dict) -> tuple[float, str]:

@@ -234,8 +234,12 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
     tag = str(round_tag).strip() if round_tag else time.strftime("%H%M%S")
 
     # 账户状态（风控输入）：权益/总敞口/日初权益/当日笔数
-    acct = client.account()
-    equity = float(acct.get("totalMarginBalance") or acct.get("totalWalletBalance") or 0)
+    from .account import account_snapshot                                 # noqa: PLC0415
+
+    # 🔴 权益**只有一处实现**（`account.account_snapshot`）：读不到可信权益会抛，
+    #    由调用方转成早退 —— 绝不让"权益 0 ⇒ 每张差额单都是全部卖出"这条面成立。
+    acct = account_snapshot(client)
+    equity = acct["equity"]
     positions_live = client.position_risk()
     gross = sum(abs(float(p.get("positionAmt") or 0) * float(p.get("markPrice") or 0))
                 for p in positions_live)

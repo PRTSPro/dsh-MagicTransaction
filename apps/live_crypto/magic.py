@@ -223,14 +223,13 @@ def _st_snapshot(client) -> None:
     try:
         st = _state()
         led = led_mod.Ledger((st / "ledger.duckdb") if st else led_mod.default_path())
-        acct = client.account()
-        led.snapshot_account(
-            equity=float(acct.get("totalMarginBalance") or acct.get("totalWalletBalance") or 0),
-            wallet=float(acct.get("totalWalletBalance") or 0),
-            available=float(acct.get("availableBalance") or 0),
-            unrealized=float(acct.get("totalUnrealizedProfit") or 0),
-            margin_used=float(acct.get("totalPositionInitialMargin") or 0),
-            positions=[])
+        from .account import account_snapshot                     # noqa: PLC0415
+
+        # 心跳也走**同一口径**：读不到可信权益就**不写**（写一条 0 会把 C1 心跳判据污染成"正常"）
+        acct = account_snapshot(client)
+        led.snapshot_account(equity=acct["equity"], wallet=acct["wallet"],
+                             available=acct["available"], unrealized=acct["unrealized"],
+                             margin_used=acct["margin_used"], positions=[])
     except Exception:                                    # noqa: BLE001
         pass                                             # 心跳失败不阻断本轮
 
@@ -355,17 +354,26 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                              "symbols": (res.get("absent") or [])[:10]}
 
     led = led_mod.Ledger((st / "ledger.duckdb") if st else led_mod.default_path())
-    acct = client.account()
+    # 🔴 权益读取收进 `account.account_snapshot`（2026-10-28）：读成 0 时**抛**，
+    #    不让"权益 0 ⇒ 目标全 0 ⇒ 把仓位全卖光"这条静默清仓面存在。
+    from .account import AccountUnavailable, account_snapshot        # noqa: PLC0415
+
+    try:
+        acct = account_snapshot(client)
+    except AccountUnavailable as e:
+        # 不下单、也不写 equity 心跳（本轮**没有可信权益**，写一条 0 会把 C1 心跳判据污染成"正常"）
+        out.update(ok=False, code="ACCOUNT_UNAVAILABLE", reason=str(e)[:200])
+        out["account"] = {"equity": None, "wallet": None, "available": None, "margin_used": None}
+        out["seconds"] = round(time.time() - t0, 2)
+        return out
     positions = client.position_risk()
-    equity = float(acct.get("totalMarginBalance") or acct.get("totalWalletBalance") or 0)
-    out["account"] = {"equity": equity,
-                      "wallet": float(acct.get("totalWalletBalance") or 0),
-                      "available": float(acct.get("availableBalance") or 0),
-                      "margin_used": float(acct.get("totalPositionInitialMargin") or 0)}
+    equity = acct["equity"]
+    out["account"] = {"equity": equity, "wallet": acct["wallet"],
+                      "available": acct["available"], "margin_used": acct["margin_used"]}
     led.snapshot_account(equity=equity,
                          wallet=out["account"]["wallet"],
                          available=out["account"]["available"],
-                         unrealized=float(acct.get("totalUnrealizedProfit") or 0),
+                         unrealized=acct["unrealized"],
                          margin_used=out["account"]["margin_used"],
                          positions=[{"symbol": p.get("symbol"),
                                      "amt": p.get("positionAmt"),

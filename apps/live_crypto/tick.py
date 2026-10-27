@@ -430,7 +430,15 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
     led = led_mod.Ledger((st / "ledger.duckdb") if st else led_mod.default_path())
     acct = client.account()
     positions = client.position_risk()
-    equity = float(acct.get("totalMarginBalance") or acct.get("totalWalletBalance") or 0)
+    # 权益读取走唯一实现（读成 0 时它抛，绝不返回 0 让上层清仓）——
+    # 2026-10-28 收拢：原先这里与 magic/intraday 各写一遍。
+    from .account import AccountUnavailable, account_snapshot        # noqa: PLC0415
+
+    try:
+        snap = account_snapshot(client)
+    except AccountUnavailable as e:
+        return {"ok": False, "code": "ACCOUNT_UNAVAILABLE", "reason": str(e)[:200], **out}
+    equity = snap["equity"]
     wallet = float(acct.get("totalWalletBalance") or 0)
     avail = float(acct.get("availableBalance") or 0)
     unreal = float(acct.get("totalUnrealizedProfit") or 0)
