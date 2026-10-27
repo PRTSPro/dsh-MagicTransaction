@@ -8,7 +8,7 @@ r"""run_all.py —— `apps/live_crypto/tests/` 的**统一入口**（门禁「�
 
 ## 为什么要有它（DEF-20261027-19，2026-10-27）
 
-此前 `apps/live_crypto/tests/` 有 **12 个**测试文件、266+ 例，而门禁 87 个域里**一条都不指向它**
+此前 `apps/live_crypto/tests/` 有 **12 个**测试文件、266+ 例，而门禁（当时 87 个域）里**一条都不指向它**
 （`grep live_crypto scripts/v2/质检/门禁.py` = 0 命中）；镜像构建只手工挑了 3 个文件
 （`Dockerfile.crypto:53-55`）。⇒ 其余 9 个测试——恰恰是 4 次生产事故的回归用例——**只能靠人记得跑**。
 本入口把"跑全部"变成一条命令，再由门禁域自动拉起 ⇒ 不依赖记忆。
@@ -26,18 +26,22 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 
-#: 快档：全部离线用例（不联网、不读生产台账、不连服务器）
-CASES = sorted(p.name for p in HERE.glob("test_*.py"))
-#: 慢档：需要制品/数据/网络对拍，默认不跑（`--with-parity` 才跑）
-SLOW = ["replay_parity.py"]
+#: 快档：全部离线用例（不联网、不读生产台账、不连服务器）+ replay_parity 的**合成 bars 自测**
+#: （`--self-test` 不读库，0.9s；这是 DEF-20261027-19 要的"最小对拍"）
+CASES = [(p.name, []) for p in sorted(HERE.glob("test_*.py"))]
+CASES.append(("replay_parity.py", ["--self-test"]))
+#: 慢档：需要**真实数据/制品**的对拍，默认不跑（`--with-parity` 才跑）
+#:   · replay_parity 全量 = 引擎 vs 策略 SQL（读本地 crypto 5m 库）
+#:   · window_parity = magic 窗口充分性（DEF-20261027-14 常驻判据，约 2~4 分钟）
+SLOW = [("replay_parity.py", []), ("window_parity.py", [])]
 #: 单文件超时（秒）：快档单文件都在 30s 内；给 180s 是防病态卡死而不是常态
 TIMEOUT_S = 180
 
 
-def _run(name: str) -> tuple[int, float, str]:
+def _run(name: str, extra: list[str] | None = None) -> tuple[int, float, str]:
     t0 = time.time()
     try:
-        p = subprocess.run([sys.executable, str(HERE / name)], cwd=str(REPO),
+        p = subprocess.run([sys.executable, str(HERE / name), *(extra or [])], cwd=str(REPO),
                            capture_output=True, timeout=TIMEOUT_S)
     except subprocess.TimeoutExpired:
         return 1, time.time() - t0, f"超时 >{TIMEOUT_S}s"
@@ -51,12 +55,13 @@ def main(argv: list[str] | None = None) -> int:
     if "--help" in args or "-h" in args:
         print(__doc__)
         return 0
-    names = list(CASES)
+    cases: list[tuple[str, list[str]]] = list(CASES)
     if "--with-parity" in args:
-        names += [n for n in SLOW if (HERE / n).exists()]
+        cases += [(n, a) for n, a in SLOW if (HERE / n).exists()]
     if "--list" in args:
-        print("\n".join(names))
+        print("\n".join(f"{n} {' '.join(a)}".strip() for n, a in cases))
         return 0
+    names = cases
     if not names:
         print(f"❌ 一个用例都没找到（{HERE}）：干净克隆会静默全绿 —— 这本身是缺陷")
         return 1
@@ -64,10 +69,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"=== 加密实盘测试（{len(names)} 个文件）@ {HERE} ===")
     bad: list[tuple[str, int, str]] = []
     t_all = time.time()
-    for n in names:
-        rc, sec, tail = _run(n)
+    for n, extra in names:
+        rc, sec, tail = _run(n, extra)
         mark = "✓" if rc == 0 else "✗"
-        print(f"  {mark} {n:<30} rc={rc} {sec:5.1f}s  {tail}")
+        label = n + (" " + " ".join(extra) if extra else "")
+        print(f"  {mark} {label:<34} rc={rc} {sec:5.1f}s  {tail}")
         if rc != 0:
             bad.append((n, rc, tail))
     total = time.time() - t_all

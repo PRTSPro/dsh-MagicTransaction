@@ -202,6 +202,114 @@ def replay(bars: dict, times: list[int]) -> list[dict]:
     return events
 
 
+def compare(bars: dict, times: list[int], *, start: str = "?", end: str = "?") -> dict:
+    """跑基准 + 引擎，返回差异报告（`main()` 与 `--self-test` 共用同一份比对口径）。"""
+    from live_crypto import intraday as I
+
+    base = benchmark(bars, times)
+    # 基准事件：signal=1 是触发（trig），signal=0 且不是该标的**首行**的是出场（ex）
+    first_t = {}
+    for d in base:
+        first_t.setdefault(d["ts_code"], d["time"])
+    b_trig = {(d["ts_code"], _ms(d["time"])) for d in base
+              if d["signal"] == 1 and d["weight"] is not None}
+    b_exit = {(d["ts_code"], _ms(d["time"])) for d in base
+              if d["signal"] == 0 and d["time"] > first_t[d["ts_code"]]}
+    mine = replay(bars, times)
+    m_trig = {(e["symbol"], e["trig_bar"]) for e in mine}
+    m_exit = {(e["symbol"], e["exit_bar"]) for e in mine if e["exit_bar"] is not None}
+    m_open_end = {(e["symbol"], e["trig_bar"]) for e in mine if e["exit_bar"] is None}
+
+    d_trig = sorted(b_trig ^ m_trig)
+    d_exit = sorted(b_exit ^ m_exit)
+    return {
+        "window": {"start": start, "end": end, "bars": len(times),
+                   "symbols": len(bars), "warm_bars_skipped": 121},
+        "benchmark": {"n_trig": len(b_trig), "n_exit": len(b_exit)},
+        "engine": {"n_trig": len(m_trig), "n_exit": len(m_exit),
+                   "n_open_at_end": len(m_open_end)},
+        "diff": {"n_trig": len(d_trig), "n_exit": len(d_exit),
+                 "trig": [{"symbol": s, "bar": I._iso(t)} for s, t in d_trig[:20]],
+                 "exit": [{"symbol": s, "bar": I._iso(t)} for s, t in d_exit[:20]]},
+        "ok": (not d_trig) and (not d_exit),
+    }
+
+
+def synth_bars(*, n_bars: int = 420, seed: int = 20261027) -> tuple[dict, list[int]]:
+    """**确定性**合成 5m bars（不读库、不联网），专门用来喂 `--self-test`。
+
+    设计要点（为什么不能"随便造个随机游走"）：对拍必须有**真事件**才有意义，
+    全零 vs 全零的"一致"是假绿。所以：
+    * 平时只给 ±0.2% 的微噪声 ⇒ 布林带很窄；
+    * 在第 `DROP_AT` 根给前 `DROP_N` 只标的**单根急跌 6%** ⇒ 跌幅闸与布林闸**必同时命中**；
+    * 之后价格缓慢回归 ⇒ 移动止盈/到期会自然产生出场事件（出场侧也参与对拍）。
+
+    随机数用固定 seed ⇒ 同一份输入永远得到同一串事件（可复现，不随墙钟腐烂）。
+    """
+    import random
+    from datetime import datetime, timezone
+
+    from live_crypto import intraday as I
+
+    spec = I.load_spec()
+    syms = sorted(spec["symbols"])
+    rng = random.Random(seed)
+    # 起点取一个**晚于策略 trade_start** 的时刻（策略 SQL 带时间过滤，取太早会两边都空）
+    t0 = int(datetime(2026, 10, 1, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    DROP_AT, DROP_N, DROP_PCT = 300, 4, 0.06
+    bars: dict[str, list[dict]] = {}
+    for k, sym in enumerate(syms):
+        px = 100.0 + k          # 各标的价位错开，避免"所有标的一模一样"掩盖差异
+        bs: list[dict] = []
+        for i in range(n_bars):
+            t = t0 + i * BAR
+            o = px
+            c = px * (1.0 + rng.uniform(-0.002, 0.002))
+            if i == DROP_AT and k < DROP_N:
+                c = px * (1.0 - DROP_PCT)      # 单根急跌 ⇒ 触发
+            bs.append({"t": t, "o": o, "h": max(o, c), "l": min(o, c), "c": c,
+                       "v": 10.0, "ct": t + BAR - 1})
+            px = c
+        bars[sym] = bs
+    times = [t0 + i * BAR for i in range(n_bars)]
+    return bars, times
+
+
+def self_test() -> int:
+    """`--self-test`：合成 bars 上的**最小对拍**（门禁「加密实盘测试」域会跑它）。
+
+    判据三条，缺一不可（少了第 2、3 条就会退化成"两边都空也算过"的假绿）：
+      ① 两边事件集合完全一致（`ok`）；
+      ② 基准真的产生了触发（≥ `DROP_N` 条）—— 证明这份夹具**确实走到了**信号路径；
+      ③ 至少有一笔出场（否则"出场侧一致"没被验证）。
+    """
+    bars, times = synth_bars()
+    res = compare(bars, times, start="synthetic", end="synthetic")
+    n_trig = res["benchmark"]["n_trig"]
+    n_exit = res["benchmark"]["n_exit"]
+    print("=== replay_parity --self-test（合成 bars，确定性 seed）===")
+    print(f"  夹具：{res['window']['bars']} 根 × {res['window']['symbols']} 只")
+    print(f"  基准：触发 {n_trig} / 出场 {n_exit}｜引擎：触发 {res['engine']['n_trig']} / "
+          f"出场 {res['engine']['n_exit']}")
+    bad = 0
+    if not res["ok"]:
+        bad += 1
+        print(f"  ✗ 事件集合有差异：触发 {res['diff']['n_trig']} / 出场 {res['diff']['n_exit']}")
+        for k in ("trig", "exit"):
+            for d in res["diff"][k][:10]:
+                print(f"     [{k}] {d['symbol']} {d['bar']}")
+    else:
+        print("  ✓ 事件集合逐条一致")
+    if n_trig < 4:
+        bad += 1
+        print(f"  ✗ 夹具没造出触发（{n_trig} < 4）—— 这份自测是假绿")
+    if n_exit < 1:
+        bad += 1
+        print(f"  ✗ 夹具没造出出场（{n_exit} < 1）—— 出场侧没被验证")
+    print("==> " + ("PASS" if bad == 0 else f"FAIL {bad} 条"))
+    return 0 if bad == 0 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="replay_parity",
                                  description="5m 事件引擎回放对拍（引擎 vs 策略 SQL）")
@@ -210,7 +318,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bars", default=None,
                     help="一次性抓好的 REST parquet（推荐：齐整序列；缺省则读库里 5m 并取交集）")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--self-test", action="store_true",
+                    help="跑**合成 bars** 的最小对拍（不读库/不联网；门禁域用这个）")
     a = ap.parse_args(argv)
+
+    if a.self_test:
+        return self_test()
 
     from live_crypto import intraday as I
 
