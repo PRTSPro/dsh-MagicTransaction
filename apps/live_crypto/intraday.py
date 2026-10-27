@@ -80,6 +80,19 @@ DEFAULT_STRATEGY_REL = "apps/strategy/examples/crypto/crypto_panic_rev_5m_2layer
 
 # ───────────────────────────── 工具 ─────────────────────────────
 
+def reconcile_window_since(days: int = 2, now: "datetime | None" = None) -> str:
+    """对账窗口的起点（ISO 秒级字符串）。**纯函数** —— 自测可注入 `now`，不碰时钟。
+
+    🔴 DEF-20261024-06：`fetch_exchange_truth(trades_days=N)` 只拉交易所**最近 N 天**的成交，
+    而 `led.fills_since()` 不带参数 = **全部历史** ⇒ 超过 N 天的本地记录会被对账器判成
+    `MISSING_ORDER`（实测 2 笔 BTCUSDT 550012337/338，交易所侧完好存在）
+    ⇒ `zero_anomaly=False` ⇒ **H5 永远红、容器永远 unhealthy**。
+    修法就是"本地侧套**同一个**窗口"—— 所以这个窗口只能是**一个**定义点。
+    """
+    base = now or datetime.now(timezone.utc)
+    return (base - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+
+
 def _root() -> Path:
     return Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
 
@@ -783,7 +796,7 @@ def _reconcile(client: UmClient, led, spec: dict, *, env: str,
     #    全被对账器判成 `MISSING_ORDER（交易所没有）` ⇒ `zero_anomaly=False`
     #    ⇒ **H5 永远红 ⇒ 容器永远 unhealthy**。
     #    ⚠️ `positions` 仍用**全历史**聚合（持仓是累计量），只有 orders/trades 套窗口。
-    _win = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")
+    _win = reconcile_window_since(2)   # 单一定义点：本地与交易所**必须**套同一个窗
     # 🔴 **第二个同源 bug（同轮实测）**：`fetch_exchange_truth` 不传 `symbols` 时，它只查
     #    **"当前有挂单 + 当前有持仓"** 的标的 —— 已平仓的标的（如 BTC）**压根不查它的成交**
     #    ⇒ 本地那几笔成交必然报 `MISSING_ORDER`（实测 8 条里 8 条都是这种）。
