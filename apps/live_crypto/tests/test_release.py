@@ -128,6 +128,22 @@ def test_skip_tests_is_unknown():
     chk("E2 点名 R2", [u["id"] for u in res["unknown"]], ["R2 快档测试"])
 
 
+def test_image_check_is_blocking():
+    print("=== G 镜像检查：开了就得算数（blocking）===")
+    o = patch(git_info=CLEAN_GIT, check_tests=OK_TESTS, check_gate=OK_GATE,
+              check_data=OK_DATA, check_artifacts=OK_ART,
+              check_image=lambda tag, **k: {"id": "R6 镜像内跑用例", "state": "blocked",
+                                            "detail": "镜像里 15/1 红"})
+    try:
+        res = R.release(with_image=True)
+        res_off = R.release(with_image=False)
+    finally:
+        restore(o)
+    chk("G1 镜像红 ⇒ 整体 blocked", res["verdict"], "blocked")
+    chk("G2 点名 R6", [b["id"] for b in res["blockers"]], ["R6 镜像内跑用例"])
+    chk("G3 不开 --with-image 时不做镜像检查", res_off["verdict"], "ready")
+
+
 def test_tag_shape():
     print("=== F tag 形状 ===")
     from datetime import datetime
@@ -142,6 +158,7 @@ def main() -> int:
     test_dirty_tree_blocks()
     test_missing_artifact_blocks()
     test_advisory_does_not_block()
+    test_image_check_is_blocking()
     test_skip_tests_is_unknown()
     test_tag_shape()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")

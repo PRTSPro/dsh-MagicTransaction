@@ -135,18 +135,45 @@ def check_artifacts() -> dict:
     return {"id": "R5 发布件", "state": "ok", "detail": f"{len(ARTIFACTS)} 个发布件齐；{env_note}"}
 
 
-BLOCKING = ("R1", "R2", "R3", "R5")
+def check_image(tag: str, *, timeout_s: float = 1800.0) -> dict:
+    """R6（可选、blocking）：**真构建镜像 + 在镜像里跑全部用例**。
+
+    为什么值得多花几分钟：宿主绿 ≠ 镜像绿。2026-10-28 实测过一次 ——
+    `test_preflight` 在宿主 15/15 全绿，在镜像里 16/1 红（因为没有 lake，P5 恒 unknown）。
+    这类"环境依赖"只有**在要发的那份镜像里跑**才抓得到。
+    """
+    build = ["docker", "build", "-f", "docker/Dockerfile.crypto", "-t",
+             f"adata-live-crypto:{tag}", "."]
+    rc, out = _run(build, timeout=timeout_s)
+    if rc != 0:
+        tail = [ln for ln in out.strip().splitlines() if ln.strip()][-2:]
+        return {"id": "R6 镜像可构建", "state": "blocked",
+                "detail": f"docker build rc={rc}｜{' / '.join(tail)[:200]}"}
+    run = ["docker", "run", "--rm", "--entrypoint", "python",
+           f"adata-live-crypto:{tag}", "apps/live_crypto/tests/run_all.py"]
+    rc2, out2 = _run(run, timeout=timeout_s)
+    tail2 = [ln for ln in out2.strip().splitlines() if ln.strip()][-1:] or [""]
+    if rc2 != 0:
+        bad = [ln.strip() for ln in out2.splitlines() if ln.strip().startswith("·")]
+        return {"id": "R6 镜像内跑用例", "state": "blocked",
+                "detail": f"rc={rc2}｜{(bad[0] if bad else tail2[0])[:200]}"}
+    return {"id": "R6 镜像内跑用例", "state": "ok", "detail": tail2[0][:200]}
 
 
-def release(*, skip_tests: bool = False) -> dict:
+BLOCKING = ("R1", "R2", "R3", "R5", "R6")
+
+
+def release(*, skip_tests: bool = False, with_image: bool = False) -> dict:
     gi = git_info()
+    tag = image_tag(gi.get("sha"))
     checks = [check_git(gi), check_tests(skip=skip_tests), check_gate(),
               check_data(), check_artifacts()]
+    if with_image:
+        checks.append(check_image(tag))
     blockers = [c for c in checks
                 if c["state"] == "blocked" and c["id"][:2] in BLOCKING]
     unknowns = [c for c in checks if c["state"] == "unknown" and c["id"][:2] in BLOCKING]
     verdict = "blocked" if blockers else ("unknown" if unknowns else "ready")
-    tag = image_tag(gi.get("sha"))
     return {
         "schema": 1, "verdict": verdict, "git": gi, "tag": tag,
         "checks": checks,
@@ -168,10 +195,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="live_core.release",
                                  description="发布判断：能不能发 / 发什么版本 / 怎么回滚")
     ap.add_argument("--skip-tests", action="store_true", help="跳过快档测试（只做静态检查）")
+    ap.add_argument("--with-image", action="store_true",
+                    help="真构建镜像 + 在镜像里跑全部用例（最强判据，几分钟）")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--write-manifest", default=None, help="把清单写到这个路径（JSON）")
     a = ap.parse_args(argv)
-    res = release(skip_tests=a.skip_tests)
+    res = release(skip_tests=a.skip_tests, with_image=a.with_image)
     if a.write_manifest:
         Path(a.write_manifest).write_text(
             json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
