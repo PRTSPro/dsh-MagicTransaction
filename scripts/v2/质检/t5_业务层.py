@@ -281,10 +281,27 @@ def main():
     one_max = con.execute(
         "SELECT MAX(trade_date) FROM biz.import_log WHERE freq='1min'").fetchone()[0]
     fl = fact_last_day()
+    pendings = []          # DEF-20261019-05：PENDING（未到派生时点）—— 不算红，但必须显式打印
     if fl and one_max and fl > one_max.strftime("%Y-%m-%d"):
-        out(f"  [!] 事实层领先业务层: 事实层 {fl} vs 业务层已入库 {one_max}"
-            f"(该日未跑 build-biz,抽验退到共同日)")
-        fails.append(f"业务层落后事实层({fl} > {one_max}),需 build-biz --date {fl.replace('-', '')}")
+        # 🔴 2026-10-27（缺陷单 DEF-20261019-05）：**区分「未到派生时点」与「派生已跑但仍落后」**。
+        #   旧实现无条件 fails.append ⇒ 23:00 档（派生族 01:30 才跑）每晚必红，读数与真事故**一模一样**
+        #   （2026-10-19 实测：全量门禁 5 个红里 3 个是这一条）。现在交给 `_派生时点.classify_lag`：
+        #     · 落后 ≥2 个日切片 ⇒ FAIL（原样，不解释）
+        #     · 派生族**已跑过**该日（或更晚）仍落后 ⇒ FAIL（比旧口径更严）
+        #     · 只有"落后 1 天 + 派生确实还没跑" ⇒ PENDING（打印 + verdict 记 WARN，不判红）
+        from _派生时点 import classify_lag as _classify_lag, derive_last_success_days as _dsd
+        _bd = one_max.strftime("%Y-%m-%d")
+        _after = sorted(p.stem for p in V2_1MIN.glob("*/*.parquet")
+                        if p.stem.count("-") == 2 and p.stem > _bd)
+        _st = _classify_lag(fl, _bd, slices_after=len(_after), derive_days=_dsd())
+        _msg = (f"业务层落后事实层({fl} > {one_max}),需 build-biz --date {fl.replace('-', '')}"
+                f"｜判定 {_st['state']}：{_st['why']}")
+        if _st["state"] == "PENDING":
+            out(f"  [PENDING] {_msg}")
+            pendings.append(_msg)
+        else:
+            out(f"  [!] {_msg}")
+            fails.append(_msg)
     DAY_F = latest_day_file(one_max)
     if DAY_F.stem.count("-") == 2:
         DAY_DATE, DAY_YEAR = DAY_F.stem, DAY_F.stem[:4]
@@ -548,9 +565,11 @@ def main():
 
     for f in fails:                     # 独立跑时要能直接看到原因（可读性硬性约定 3）
         out(f"  [FAIL] {f}")
-    verdict = "FAIL" if fails else "PASS"
+    for p in pendings:                  # PENDING 不算红，但**必须**在读数里出现（DEF-20261019-05）
+        out(f"  [PENDING·不计红] {p}")
+    verdict = "FAIL" if fails else ("WARN" if pendings else "PASS")
     out(f"  ==> T5 {verdict}")
-    return verdict, fails
+    return verdict, fails + [f"PENDING：{p}" for p in pendings]
 
 
 if __name__ == "__main__":

@@ -40,6 +40,9 @@ FAC = FACT_ROOT.as_posix() + "/adj_factor/*.parquet"
 
 
 _LAST_NOTES: list[str] = []   # run_all 归档 notes 载体（见 _run_all_entry）
+#: T8 的 PENDING 标记（DEF-20261019-05）：残差全部由「事实层领先、派生尚未跑到该日」解释时置位，
+#: `_run_all_entry` 据此返回 WARN（**不是 PASS**）—— 不算红，但必须在读数里看得见。
+_LAST_PENDING: list[str] = []
 
 
 # ── 统一日志（2026-10-12 接入）：人读 print 照旧（_LOG.tee 先写原流），逐行同时落盘 logs\
@@ -102,6 +105,37 @@ def main(as_json=False):
     matched = comp == diff
     print(f"对账判定         : {'✓ 完全对平' if matched else f'✗ 未对平,残差 {diff - comp:+,}'}"
           f"  ({time.time() - t0:.0f}s)")
+    # 🔴 2026-10-27（缺陷单 DEF-20261019-05）：**残差先分「未到派生时点」与「真缺口」**。
+    #   病：23:00 质检档早于派生族（01:30）⇒ 事实层已经进了当天、业务层还没 build-biz ⇒
+    #   残差 = 该日整日行数，T8 每晚结构性红；而派生**真失败**的那晚读数一模一样。
+    #   口径 = `_派生时点.classify_lag`（落后 ≥2 切片 ⇒ FAIL；派生已跑过该日仍落后 ⇒ FAIL；
+    #   只有"落后 1 天 + 派生确实还没跑" ⇒ PENDING ⇒ 本域记 WARN）。
+    _LAST_PENDING.clear()
+    pending = False
+    if not matched:
+        try:
+            from _派生时点 import classify_lag, derive_last_success_days
+            _biz_day = con.execute(
+                "SELECT MAX(strftime(trade_date, '%Y-%m-%d')) FROM biz.import_log "
+                "WHERE freq='1min'").fetchone()[0]
+            from pathlib import Path as _P
+            from 路径 import FACT_ROOT as _FR
+            _slices = sorted(p.stem for p in (_FR / "1min").glob("*/*.parquet")
+                             if p.stem.count("-") == 2)
+            _fact_day = _slices[-1] if _slices else ""
+            _st = classify_lag(_fact_day, _biz_day or "",
+                               slices_after=sum(1 for d in _slices if d > (_biz_day or "")),
+                               derive_days=derive_last_success_days())
+            if _st["state"] == "PENDING":
+                pending = True
+                _LAST_PENDING.append(f"PENDING（未到派生时点）：残差 {diff - comp:+,} 行；{_st['why']}")
+                print(f"判定             : [PENDING] {_st['why']}")
+            else:
+                print(f"判定             : [FAIL] {_st['why']}")
+        except Exception as _e:                                    # noqa: BLE001
+            # 判定链本身出错 ⇒ **保持 FAIL**（fail-closed：判不了就不许当"没到点"）
+            print(f"判定             : [FAIL] 派生时点判定不可用（{type(_e).__name__}: "
+                  f"{str(_e)[:80]}）⇒ 按未对平处理")
     # 2026-10-01（全项目 review #67）：把关键数字回填给 run_all 的归档 notes ——
     # 此前 T8 的 `_run_all_entry` 恒返回空 notes，归档档里 T8 FAIL 只有"FAIL"没有原因，
     # 事后无法归因（其余 T 模块都给了 notes）。
@@ -111,6 +145,7 @@ def main(as_json=False):
         f"无因子 {n_nofac:,} + 不可能值 {n_bad:,} = {comp:,}"
         + ("" if matched else f"；✗ 残差 {diff - comp:+,}")
     )
+    _LAST_NOTES.extend(_LAST_PENDING)
 
     rows = con.execute(f"""
         WITH fac AS (SELECT DISTINCT ts_code,
@@ -143,6 +178,9 @@ def _run_all_entry():
     修复「归档丢 FAIL 原因」：此前恒返回 `[]`，T8 FAIL 的归档档事后无法归因。
     """
     ok = main()
+    # DEF-20261019-05：残差若全部由「事实层领先、派生未跑到该日」解释 ⇒ WARN（不是 PASS、不是 FAIL）
+    if not ok and _LAST_PENDING:
+        return "WARN", list(_LAST_NOTES)
     return ("PASS" if ok else "FAIL"), list(_LAST_NOTES)
 
 
