@@ -203,7 +203,16 @@ def plan_orders(targets: dict[str, float], *, equity: float,
                     "exposure_delta": exposure_delta,
                     "cur_notional": round(cur_notional, 2),
                     "tgt_notional": round(tgt_notional, 2), "price": px})
-    return out
+    # 🔴 **先减后加**（2026-10-28 实测缺陷，换仓轮）：
+    #    轮级闸是逐单推进的（DEF-20261027-17），而"减仓"只有先执行才能把敞口腾出来。
+    #    按标的字母序排时，`BTC BUY` 会排在 `SOL SELL` 前面 ⇒ 满仓换仓时买单被判
+    #    `GROSS_EXCEEDED`（实测：权益 5000 / 现敞口 4700，BTC 补 1050 被拒，而同一轮
+    #    卖 SOL 1500 在后面）。这不是"风控太严"，是**执行顺序把合法的换仓变成越界**。
+    #    ⚠️ 只调顺序、不改任何限额；减仓单本来就绕过开仓类限额，先跑不会放松任何东西。
+    orders = [p for p in out if p.get("action") == "order"]
+    rest = [p for p in out if p.get("action") != "order"]
+    orders.sort(key=lambda p: (0 if (p.get("exposure_delta") or 0) < 0 else 1, p["symbol"]))
+    return orders + rest
 
 
 def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
