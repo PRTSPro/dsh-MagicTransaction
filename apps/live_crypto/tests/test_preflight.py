@@ -251,6 +251,27 @@ def test_p7_green_with_boss_numbers():
                 os.environ[k] = v
 
 
+def test_warn_does_not_block():
+    print("=== H warn 不参与判定（容器里没有数据湖是常态）===")
+    import tempfile
+
+    orig, orig_p7 = P.check_pool_data, P.check_strategy_vs_limits
+    P.check_pool_data = lambda now_ms: P._warn("P5 池数据", "容器没有 5m 湖")
+    P.check_strategy_vs_limits = lambda: P._ok("P7 权重自洽", "桩：自洽")
+    os.environ["ADATA_CRYPTO_EXEC"] = "on"
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            res = P.preflight(state=mkstate(Path(d)))
+    finally:
+        P.check_pool_data, P.check_strategy_vs_limits = orig, orig_p7
+        os.environ.pop("ADATA_CRYPTO_EXEC", None)
+    chk("H1 有 warn 仍可 tradable（其余全过时）", res["verdict"], "tradable")
+    chk("H2 warn 既不算 blocker 也不算 unknown",
+        (res["blockers"], res["unknown"]), ([], []))
+    chk("H3 但 warn 仍然显示在 checks 里（不静默）",
+        [c["id"] for c in res["checks"] if c["state"] == "warn"], ["P5 池数据"])
+
+
 def main() -> int:
     test_tradable()
     test_blockers()
@@ -259,6 +280,7 @@ def main() -> int:
     test_strategy_vs_limits()
     test_sizing_equity()
     test_p7_green_with_boss_numbers()
+    test_warn_does_not_block()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 

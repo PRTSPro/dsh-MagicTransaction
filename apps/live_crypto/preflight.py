@@ -59,6 +59,15 @@ def _unknown(name: str, detail: str, **kw) -> dict:
     return {"id": name, "state": "unknown", "detail": detail, **kw}
 
 
+def _warn(name: str, detail: str, **kw) -> dict:
+    """**提示**：不影响 verdict，但必须显示出来。
+
+    用来表达"这条判据在本环境**不适用**"（例：容器里没有数据湖，而实盘走 REST 取行情）。
+    ⚠️ 与 `unknown` 的区别：`unknown` 是"我该判但判不了"；`warn` 是"这条本来就不该拦"。
+    """
+    return {"id": name, "state": "warn", "detail": detail, **kw}
+
+
 # ─────────────────────────── 逐项检查 ───────────────────────────
 def check_risk_profile() -> dict:
     """P1 风控档 × 环境：`intraday` 档只能 testnet（`guard_profile` 是唯一判据）。"""
@@ -146,7 +155,12 @@ def check_pool_data(now_ms: int) -> dict:
                           f"AND symbol IN ({q})").fetchone()[0]
         if end is None:
             con.close()
-            return _bad("P5 池数据", "库里没有池内标的的 5m 数据")
+            # 🔴 容器里的 lake **只有 1d+funding，没有 5m**（省体积），而**实盘走 REST 取行情、
+            #    不读这个库** ⇒ 这条在容器里本来就不该拦。2026-10-28 首次在生产跑 preflight 时
+            #    它红着，若当 blocking 就会变成"永远红"（习惯性红 = 判据失效）。
+            return _warn("P5 池数据", "本机 lake 没有池内 5m 数据"
+                                      "（容器只有 1d+funding；实盘走 REST 取行情，不读此库）"
+                                      "⇒ 本项不参与判定")
         start = con.execute("SELECT ?::TIMESTAMP - (? * INTERVAL 1 DAY)",
                             [end, POOL_WINDOW_DAYS]).fetchone()[0]
         rows = con.execute(
@@ -250,6 +264,7 @@ def preflight(*, state: Path | None = None, now_ms: int | None = None,
     ]
     blockers = [c for c in checks if c["state"] == "blocked"]
     unknowns = [c for c in checks if c["state"] == "unknown"]
+    # `warn` **不参与** verdict（它是"本环境不适用"，不是"不通过"）
     if blockers:
         verdict = "blocked"
     elif unknowns and strict:
@@ -264,7 +279,7 @@ def preflight(*, state: Path | None = None, now_ms: int | None = None,
             "checks": checks}
 
 
-_ICON = {"ok": "✓", "blocked": "✗", "unknown": "?"}
+_ICON = {"ok": "✓", "blocked": "✗", "unknown": "?", "warn": "·"}
 
 
 def main(argv: list[str] | None = None) -> int:
