@@ -1,0 +1,254 @@
+# -*- coding: utf-8 -*-
+r"""preflight.py —— 「**现在能不能让 magic 引擎正确稳定地跑**」的**单一答案**。
+
+跑法：
+    %PY% -m live_crypto.preflight                 # 人读
+    %PY% -m live_crypto.preflight --json          # 机器读（envelope schema=1）
+    %PY% -m live_crypto.preflight --strict        # unknown 也当 blocked（发布前/切 live 前用）
+
+## 为什么要这个模块（2026-10-28）
+
+此前回答这个问题要拼 **五族判据**：`health`（H1~H6，容器级）、`selfcheck`（C1~C9，进程级）、
+`soak`（S1~S6，14 天晋级）、`加密质检`（C1~C14，数据面）、`window_parity`（信号口径）。
+它们的**阈值互相矛盾**（心跳 3600s vs 90s；对账 ∞ vs 660s），而且都只回答自己那一小块。
+⇒ 值班时"现在能不能跑"这个**唯一该被问的问题**没人回答。
+
+本模块把它们收成一个 verdict：`tradable` / `blocked` / `unknown` + **blockers 点名**。
+
+## 三态语义（不是两态，别把它拍扁）
+
+| 状态 | 含义 | 退出码 |
+|:--|:--|:--|
+| `tradable` | 所有能判的项都过 | 0 |
+| `blocked` | **有确定不过的项** | 1 |
+| `unknown` | 关键项**判不了**（缺数据/缺状态/依赖不可用） | 2（`--strict` 时按 blocked） |
+
+🔴 **`unknown` 不许当 `tradable`** —— 这正是本仓反复踩的"不适用=绿"（DEF-20261027-18 同族）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+BAR_MS = 300_000
+#: 策略池 5m 齐整度下限（与 `加密质检` C11b 同口径：近 20 天、≥99%）
+POOL_FULL_RATIO_MIN = 0.99
+POOL_WINDOW_DAYS = 20
+#: `magic_last_bar` 允许落后几根 5m bar（2 根 = 10 分钟，与 bars_cache.MAX_LAG_BARS 同源）
+MAX_BAR_LAG = 2
+#: 对账新鲜度上限（与 selfcheck C3 缺省同源）
+RECONCILE_STALE_S = 660.0
+
+
+def _ok(name: str, detail: str, **kw) -> dict:
+    return {"id": name, "state": "ok", "detail": detail, **kw}
+
+
+def _bad(name: str, detail: str, **kw) -> dict:
+    return {"id": name, "state": "blocked", "detail": detail, **kw}
+
+
+def _unknown(name: str, detail: str, **kw) -> dict:
+    return {"id": name, "state": "unknown", "detail": detail, **kw}
+
+
+# ─────────────────────────── 逐项检查 ───────────────────────────
+def check_risk_profile() -> dict:
+    """P1 风控档 × 环境：`intraday` 档只能 testnet（`guard_profile` 是唯一判据）。"""
+    from . import risk as R
+
+    prof = (os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip().lower()
+    env = (os.environ.get("BINANCE_ENV") or "testnet").strip().lower()
+    try:
+        lim = R.load_limits_for_trading(env, prof)
+    except RuntimeError as e:
+        return _bad("P1 风控档", f"{prof} + {env} ⇒ 拒绝：{e}", profile=prof, env=env)
+    return _ok("P1 风控档",
+               f"{prof} + {env}｜单笔≤{lim.max_notional:g} 总敞口≤{lim.max_gross_ratio:g}× "
+               f"杠杆≤{lim.max_leverage:g} 日笔数≤{lim.max_orders_per_day}",
+               profile=prof, env=env)
+
+
+def check_exec_switch() -> dict:
+    """P2 执行开关：`ADATA_CRYPTO_EXEC=on` 才会真下单；off 是安全态但"不交易"。"""
+    on = (os.environ.get("ADATA_CRYPTO_EXEC") or "").strip().lower() in ("1", "true", "on", "yes")
+    if on:
+        return _ok("P2 执行开关", "EXEC=on（会真下单）", exec_on=True)
+    return _bad("P2 执行开关", "EXEC 未开 ⇒ 本轮只对账、不下单（安全态，但不是「在跑」）",
+                exec_on=False)
+
+
+def check_bar_freshness(state: Path, now_ms: int) -> dict:
+    """P3 bar 闸新鲜度：`magic_last_bar` 落后太多 ⇒ 引擎没在算。"""
+    f = state / "magic_last_bar"
+    if not f.exists():
+        return _bad("P3 bar 闸", f"{f} 不存在 ⇒ magic 一次都没跑过（或状态目录不对）")
+    try:
+        last = int(f.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError) as e:
+        return _bad("P3 bar 闸", f"读不懂 {f}：{type(e).__name__}: {e}")
+    lag = (now_ms - last) // BAR_MS
+    if lag > MAX_BAR_LAG:
+        return _bad("P3 bar 闸", f"最后处理的 bar 距今 {lag} 根（上限 {MAX_BAR_LAG}）⇒ 引擎没在算",
+                    lag_bars=int(lag))
+    return _ok("P3 bar 闸", f"最后处理的 bar 距今 {lag} 根", lag_bars=int(lag))
+
+
+def check_reconcile(state: Path) -> dict:
+    """P4 对账新鲜度 + 内容（与 selfcheck C3 / health H5 同一份时限口径）。"""
+    f = state / "reconcile.json"
+    if not f.exists():
+        return _bad("P4 对账", f"{f} 不存在 ⇒ 从未对过账")
+    try:
+        rec = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return _bad("P4 对账", f"读不懂：{type(e).__name__}: {e}")
+    if not rec.get("zero_anomaly"):
+        return _bad("P4 对账", f"最近一次对账**有异常**：verdict={rec.get('verdict')!r} "
+                              f"n={rec.get('n_anomalies')!r}")
+    try:
+        from live_core.health import reconcile_age_s
+    except Exception:                                    # noqa: BLE001
+        return _unknown("P4 对账", "内容正常，但拿不到新鲜度判据（live_core 不可导入）")
+    age = reconcile_age_s(rec)
+    if age is None:
+        return _bad("P4 对账", f"缺 ts（ts={rec.get('ts')!r}）⇒ 无法判新鲜度")
+    if age > RECONCILE_STALE_S:
+        return _bad("P4 对账", f"对账**停更** {age / 60:.1f} 分钟 > {RECONCILE_STALE_S / 60:.0f} 分钟"
+                              f"（文件停在 ts={rec.get('ts')}）")
+    return _ok("P4 对账", f"零异常，{age / 60:.1f} 分钟前")
+
+
+def check_pool_data(now_ms: int) -> dict:
+    """P5 策略池 5m 齐整度（C11b 同口径）：本机有 lake 才判，没有就 unknown。"""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "v2"))
+        import duckdb                                          # noqa: PLC0415
+
+        from lakedb import lake_attach                          # noqa: PLC0415
+    except Exception as e:                                     # noqa: BLE001
+        return _unknown("P5 池数据", f"lake 栈不可用（{type(e).__name__}）⇒ 本轮不判数据面")
+    try:
+        from .intraday import load_spec                          # noqa: PLC0415
+
+        syms = list(load_spec()["symbols"])
+        q = ",".join("'%s'" % s for s in syms)
+        con = duckdb.connect()
+        lake_attach(con, "crypto", ro=True, use=True)
+        end = con.execute(f"SELECT max(ts) FROM crypto.kline WHERE freq='5m' "
+                          f"AND symbol IN ({q})").fetchone()[0]
+        if end is None:
+            con.close()
+            return _bad("P5 池数据", "库里没有池内标的的 5m 数据")
+        start = con.execute("SELECT ?::TIMESTAMP - (? * INTERVAL 1 DAY)",
+                            [end, POOL_WINDOW_DAYS]).fetchone()[0]
+        rows = con.execute(
+            f"SELECT ts, count(*) n FROM crypto.kline WHERE freq='5m' AND symbol IN ({q}) "
+            f"AND ts >= ? AND ts < ? GROUP BY 1", [start, end]).fetchall()
+        con.close()
+    except Exception as e:                                     # noqa: BLE001
+        return _unknown("P5 池数据", f"查库失败（{type(e).__name__}: {str(e)[:80]}）")
+    if not rows:
+        return _bad("P5 池数据", "窗口内一条记录都没有")
+    full = sum(1 for _, n in rows if n == len(syms))
+    ratio = full / len(rows)
+    lag_days = (now_ms / 1000 - end.replace(tzinfo=__import__("datetime").timezone.utc)
+                .timestamp()) / 86400
+    detail = (f"近 {POOL_WINDOW_DAYS} 天全齐 {full}/{len(rows)} = {ratio:.1%}"
+              f"（下限 {POOL_FULL_RATIO_MIN:.0%}）｜库内末根 {end}（落后 {lag_days:.1f} 天）")
+    if ratio + 1e-9 < POOL_FULL_RATIO_MIN:
+        return _bad("P5 池数据", detail, ratio=ratio)
+    return _ok("P5 池数据", detail, ratio=ratio)
+
+
+def check_strategy() -> dict:
+    """P6 策略可载入 + 形状（腿数 / 符号数；不跑策略，只验契约）。
+
+    ⚠️ **必须与引擎同源解析**：`magic` 的策略路径来自 `ADATA_CRYPTO_STRATEGY_FILE`
+    （`--strategy` 的缺省值），只有它没给时才回落到 `intraday.DEFAULT_STRATEGY_REL`。
+    这里若直接用 `load_spec(None)` 会报出**另一个策略**（默认那支 panic），
+    值班时就会对着错误的策略名判断"在跑的那支对不对"——那是比不知道更坏的答案。
+    """
+    try:
+        from .intraday import DEFAULT_STRATEGY_REL, load_spec        # noqa: PLC0415
+        from .magic import DEFAULT_LIMIT, INTERVAL                    # noqa: PLC0415
+
+        sp = (os.environ.get("ADATA_CRYPTO_STRATEGY_FILE") or "").strip() or None
+        spec = load_spec(sp)
+        src = "ADATA_CRYPTO_STRATEGY_FILE" if sp else f"缺省 {DEFAULT_STRATEGY_REL}"
+    except Exception as e:                                     # noqa: BLE001
+        return _bad("P6 策略", f"载入失败：{type(e).__name__}: {str(e)[:80]}")
+    legs = len(spec.get("layers") or {})
+    return _ok("P6 策略", f"{spec.get('name')}｜{len(spec.get('symbols') or [])} 只｜"
+                          f"腿 {legs}｜{INTERVAL}｜窗口 limit={DEFAULT_LIMIT}｜来源 {src}",
+               strategy=spec.get("name"), legs=legs)
+
+
+def preflight(*, state: Path | None = None, now_ms: int | None = None,
+              strict: bool = False) -> dict:
+    """跑全部检查，返回 `{verdict, blockers, checks}`。**纯只读**。"""
+    st = Path(state) if state is not None else Path(
+        os.environ.get("ADATA_STATE_DIR") or os.environ.get("LIVE_DATA") or ".")
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    checks = [
+        check_risk_profile(),
+        check_exec_switch(),
+        check_bar_freshness(st, now),
+        check_reconcile(st),
+        check_pool_data(now),
+        check_strategy(),
+    ]
+    blockers = [c for c in checks if c["state"] == "blocked"]
+    unknowns = [c for c in checks if c["state"] == "unknown"]
+    if blockers:
+        verdict = "blocked"
+    elif unknowns and strict:
+        verdict = "blocked"
+    elif unknowns:
+        verdict = "unknown"
+    else:
+        verdict = "tradable"
+    return {"schema": 1, "verdict": verdict, "state_dir": str(st),
+            "blockers": [{"id": c["id"], "detail": c["detail"]} for c in blockers],
+            "unknown": [{"id": c["id"], "detail": c["detail"]} for c in unknowns],
+            "checks": checks}
+
+
+_ICON = {"ok": "✓", "blocked": "✗", "unknown": "?"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="live_crypto.preflight",
+                                 description="magic 引擎「现在能不能正确稳定地跑」的唯一答案")
+    ap.add_argument("--state", default=None, help="状态目录（缺省 ADATA_STATE_DIR / LIVE_DATA / .）")
+    ap.add_argument("--strict", action="store_true", help="unknown 也当 blocked（发布前用）")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    res = preflight(state=Path(a.state) if a.state else None, strict=a.strict)
+    if a.json:
+        print(json.dumps(res, ensure_ascii=False))
+        return {"tradable": 0, "blocked": 1, "unknown": 2}[res["verdict"]]
+    print(f"=== magic 预检（state={res['state_dir']}）===")
+    for c in res["checks"]:
+        print(f"  {_ICON[c['state']]} {c['id']:<10} {c['detail']}")
+    print(f"\n结论：**{res['verdict'].upper()}**")
+    if res["blockers"]:
+        print("  阻塞项：")
+        for b in res["blockers"]:
+            print(f"    ✗ {b['id']}：{b['detail']}")
+    if res["unknown"]:
+        print(f"  ⚠ 判不了的项（**不等于通过**，`--strict` 下按 blocked）：")
+        for u in res["unknown"]:
+            print(f"    ? {u['id']}：{u['detail']}")
+    return {"tradable": 0, "blocked": 1, "unknown": 2}[res["verdict"]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

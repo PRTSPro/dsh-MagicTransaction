@@ -1,0 +1,186 @@
+# -*- coding: utf-8 -*-
+r"""test_preflight.py —— `preflight`（「现在能不能跑」的唯一答案）的回归。
+
+跑法：`%PY% apps\live_crypto\tests\test_preflight.py`
+
+## 判据取向
+
+`preflight` 的价值全在**三态语义**上：`unknown` 不许冒充 `tradable`
+（那是本仓反复踩的"不适用=绿"）。所以每条用例都钉一个**状态迁移**：
+
+| 用例 | 造的状态 | 要求 |
+|:--|:--|:--|
+| A | 齐全且新鲜 | `tradable`（rc=0） |
+| B | bar 闸落后 / 对账停更 / EXEC 关 | 各自 `blocked` 且**点名** |
+| C | 判不了的项 | `unknown`；`--strict` 时升级为 `blocked` |
+| D | 策略路径与引擎同源 | `ADATA_CRYPTO_STRATEGY_FILE` 生效（否则报错策略名） |
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+from live_crypto import preflight as P  # noqa: E402
+
+PASS = FAIL = 0
+BAR = 300_000
+
+
+def chk(name: str, got, want) -> None:
+    global PASS, FAIL
+    if got == want:
+        PASS += 1
+    else:
+        FAIL += 1
+        print(f"  [FAIL] {name}: got={got!r} want={want!r}")
+
+
+def mkstate(d: Path, *, bar_lag_bars: int = 0, rec_age_s: float = 0.0,
+            zero: bool = True, rec: bool = True) -> Path:
+    now = int(time.time() * 1000)
+    if bar_lag_bars is not None:
+        (d / "magic_last_bar").write_text(str(now - bar_lag_bars * BAR), encoding="utf-8")
+    if rec:
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S",
+                           time.localtime(time.time() - rec_age_s))
+        (d / "reconcile.json").write_text(json.dumps(
+            {"zero_anomaly": zero, "verdict": "ZERO_ANOMALY" if zero else "ANOMALIES_FOUND",
+             "n_anomalies": 0 if zero else 2, "ts": ts}), encoding="utf-8")
+    return d
+
+
+def ids(res) -> dict:
+    return {c["id"]: c for c in res["checks"]}
+
+
+def test_tradable():
+    print("=== A 齐全且新鲜 ⇒ tradable ===")
+    with tempfile.TemporaryDirectory() as d:
+        st = mkstate(Path(d))
+        os.environ["ADATA_CRYPTO_EXEC"] = "on"
+        os.environ["ADATA_RISK_PROFILE"] = "conservative"
+        os.environ["BINANCE_ENV"] = "testnet"
+        try:
+            res = P.preflight(state=st)
+        finally:
+            os.environ.pop("ADATA_CRYPTO_EXEC", None)
+        m = ids(res)
+        chk("A1 P1 风控档 ok", m["P1 风控档"]["state"], "ok")
+        chk("A2 P3 bar 闸 ok", m["P3 bar 闸"]["state"], "ok")
+        chk("A3 P4 对账 ok", m["P4 对账"]["state"], "ok")
+        chk("A4 结论 tradable", res["verdict"], "tradable")
+
+
+def test_blockers():
+    print("=== B 各类阻塞必须被点名 ===")
+    os.environ["ADATA_RISK_PROFILE"] = "intraday"
+    os.environ["BINANCE_ENV"] = "live"
+    try:
+        res = P.preflight(state=Path(tempfile.mkdtemp()), now_ms=int(time.time() * 1000))
+        chk("B1 intraday 档 + live ⇒ P1 阻塞", ids(res)["P1 风控档"]["state"], "blocked")
+        chk("B2 结论 blocked", res["verdict"], "blocked")
+    finally:
+        os.environ["ADATA_RISK_PROFILE"] = "conservative"
+        os.environ["BINANCE_ENV"] = "testnet"
+
+    with tempfile.TemporaryDirectory() as d:
+        st = mkstate(Path(d), bar_lag_bars=10)          # 落后 10 根
+        os.environ["ADATA_CRYPTO_EXEC"] = "on"
+        try:
+            res = P.preflight(state=st)
+        finally:
+            os.environ.pop("ADATA_CRYPTO_EXEC", None)
+        chk("B3 bar 落后 10 根 ⇒ P3 阻塞", ids(res)["P3 bar 闸"]["state"], "blocked")
+
+    with tempfile.TemporaryDirectory() as d:
+        st = mkstate(Path(d), rec_age_s=3 * 3600)       # 对账停更 3 小时
+        os.environ["ADATA_CRYPTO_EXEC"] = "on"
+        try:
+            res = P.preflight(state=st)
+        finally:
+            os.environ.pop("ADATA_CRYPTO_EXEC", None)
+        chk("B4 对账停更 3h ⇒ P4 阻塞", ids(res)["P4 对账"]["state"], "blocked")
+
+    with tempfile.TemporaryDirectory() as d:
+        st = mkstate(Path(d), zero=False)               # 对账有异常
+        os.environ["ADATA_CRYPTO_EXEC"] = "on"
+        try:
+            res = P.preflight(state=st)
+        finally:
+            os.environ.pop("ADATA_CRYPTO_EXEC", None)
+        chk("B5 对账有异常 ⇒ P4 阻塞", ids(res)["P4 对账"]["state"], "blocked")
+
+    with tempfile.TemporaryDirectory() as d:
+        res = P.preflight(state=mkstate(Path(d)))       # EXEC 未设
+        chk("B6 EXEC 未开 ⇒ P2 阻塞（安全态不等于在跑）",
+            ids(res)["P2 执行开关"]["state"], "blocked")
+
+
+def test_unknown_is_not_tradable():
+    print("=== C unknown 不许冒充 tradable ===")
+    with tempfile.TemporaryDirectory() as d:
+        st = mkstate(Path(d), rec_age_s=10.0)
+        rec = json.loads((st / "reconcile.json").read_text(encoding="utf-8"))
+        rec.pop("ts")                                    # 缺 ts ⇒ 判不了新鲜度（blocked，不是 unknown）
+        (st / "reconcile.json").write_text(json.dumps(rec), encoding="utf-8")
+        os.environ["ADATA_CRYPTO_EXEC"] = "on"
+        try:
+            res = P.preflight(state=st)
+            strict = P.preflight(state=st, strict=True)
+        finally:
+            os.environ.pop("ADATA_CRYPTO_EXEC", None)
+        chk("C1 缺 ts ⇒ P4 blocked（缺判据不许当绿）", ids(res)["P4 对账"]["state"], "blocked")
+        chk("C2 结论不是 tradable", res["verdict"] != "tradable", True)
+    # 直接构造 unknown：把 P5 的查库打断（模拟"lake 不可用"）
+    orig = P.check_pool_data
+    P.check_pool_data = lambda now_ms: P._unknown("P5 池数据", "模拟不可用")
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["ADATA_CRYPTO_EXEC"] = "on"
+            try:
+                res = P.preflight(state=mkstate(Path(d)))
+                strict = P.preflight(state=mkstate(Path(d)), strict=True)
+            finally:
+                os.environ.pop("ADATA_CRYPTO_EXEC", None)
+            chk("C3 有 unknown ⇒ 结论 unknown", res["verdict"], "unknown")
+            chk("C4 --strict 下 unknown 升级为 blocked", strict["verdict"], "blocked")
+            chk("C5 unknown 被单列出来（没被吞）",
+                [u["id"] for u in res["unknown"]], ["P5 池数据"])
+    finally:
+        P.check_pool_data = orig
+
+
+def test_strategy_source():
+    print("=== D 策略路径必须与引擎同源 ===")
+    with tempfile.TemporaryDirectory() as d:
+        # ⚠️ `parents[2]` 是 `apps/`；仓库根是 `parents[3]`（2026-10-28 写错过一次）
+        os.environ["ADATA_CRYPTO_STRATEGY_FILE"] = str(
+            Path(__file__).resolve().parents[3] / "apps" / "strategy" / "examples"
+            / "crypto" / "crypto_magic_r1_b.py")
+        try:
+            c = P.check_strategy()
+        finally:
+            os.environ.pop("ADATA_CRYPTO_STRATEGY_FILE", None)
+        chk("D1 用 env 指定的策略（不是默认那支）", c["strategy"], "crypto_magic_r1_b")
+        chk("D2 两层（majors/alts；「三腿」指 ub/lb/panic 三条信号，不是层数）",
+            c["legs"], 2)
+
+
+def main() -> int:
+    test_tradable()
+    test_blockers()
+    test_unknown_is_not_tradable()
+    test_strategy_source()
+    print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
