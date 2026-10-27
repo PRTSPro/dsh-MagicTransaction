@@ -1974,7 +1974,13 @@ def cmd_台账(root: Path, a) -> int:
                "severity": sev, "kind": kind, "title": a.title.strip(),
                "evidence": (getattr(a, "evidence", "") or "").strip(),
                "action": a.action_txt.strip(), "accept": a.accept.strip(),
-               "ref": (getattr(a, "ref", "") or "").strip(), "status": "open", "note": "", "closed": ""}
+               "ref": (getattr(a, "ref", "") or "").strip(),
+               # 🔵 2026-10-28（IMP-20261027-04）：每条**带复核日**（缺省 = 登记日 +14 天）。
+               #    原本 track 只有"登记日"，`audit` 只报"多少条 >14 天"，**不逼人表态** ⇒
+               #    实测 121 条 open 里 93 条 >3 天、停滞面 77%，台账变成"丢进去就不再被追问"的垃圾场。
+               #    带复核日之后：到期就必须表态（做 / block / drop），并且是**逐条**的（无批量通道）。
+               "review_by": _review_by_of(a, d),
+               "status": "open", "note": "", "closed": ""}
         items.append(rec)
         ledger_save(root, items)
         ledger_render(root, items)
@@ -1987,12 +1993,44 @@ def cmd_台账(root: Path, a) -> int:
             if kind == "approved":
                 print("  ⚠️ kind=approved ⇒ **当天必须清**（跨天即判红；卡外部就 `台账 block --why '理由 + 触发条件'`）")
         return 0
-    if act in ("block", "kind"):
+    if act in ("block", "kind", "reaffirm"):
         tid = getattr(a, "id", "") or ""
         hit = next((x for x in items if x.get("id") == tid), None)
         if hit is None:
             print("rejected: 台账里没有 id=%s" % tid, file=sys.stderr)
             return 1
+        if act == "reaffirm":
+            # 🔵 2026-10-28（IMP-20261027-04）：**复核后继续跟踪**（到期表态的第四种合法选择）。
+            #    没有它，到期的人只有"升 approved / block / drop"三条路 ⇒ 会为了消 Warning 而 drop 真问题。
+            #    要求：必须写理由（为什么还不能做）+ 新的复核日（缺省 +90 天），并留痕到 note。
+            if (hit.get("status") or "open") != "open":
+                print("rejected: %s 已是 %s（对已关项复核没有意义）" % (tid, hit.get("status")),
+                      file=sys.stderr)
+                return 1
+            why = (getattr(a, "why", "") or "").strip()
+            if len(why) < 10:
+                print("bad_args: reaffirm 必须给 --why（≥10 字：为什么现在不做、下一步第一步是什么）",
+                      file=sys.stderr)
+                return 2
+            nxt = (getattr(a, "review_by", "") or "").strip()
+            if not nxt:
+                nxt = (date.fromisoformat(hit.get("review_by") or _today().isoformat())
+                       + timedelta(days=90)).isoformat()
+            if not DAY_RE.match(nxt):
+                print("bad_args: --review-by 必须是 YYYY-MM-DD", file=sys.stderr)
+                return 2
+            if nxt <= _today().isoformat():
+                print("bad_args: 新的复核日必须晚于今天（顺延不能就地归零）", file=sys.stderr)
+                return 2
+            hit["review_by"] = nxt
+            hit["note"] = ("[复核 %s] %s" % (_today().isoformat(), why))[:400]
+            ledger_save(root, items)
+            ledger_render(root, items)
+            if getattr(a, "json", False):
+                _env("复盘 台账 reaffirm", True, hit)
+            else:
+                print("%s 复核 → 顺延到 %s（%s）" % (tid, nxt, why[:70]))
+            return 0
         if act == "block":
             why = (getattr(a, "why", "") or "").strip()
             if not why:
@@ -2061,7 +2099,9 @@ def cmd_台账(root: Path, a) -> int:
         if getattr(a, "json", False):
             _env("复盘 台账 audit", True, {"threshold_days": to["days"], "n_track_open": to["n_track_open"],
                                           "n_overdue": to["n_overdue"], "rate": round(to["rate"], 4),
-                                          "by_severity": to["by_severity"], "rows": rows})
+                                          "by_severity": to["by_severity"], "rows": rows,
+                                          "n_past_review": to["n_past_review"],
+                                          "past_review": to["past_review"][:50]})
         else:
             print("track 超期审计（阈值 >%d 天；**本命令只读数，不改台账**）" % to["days"])
             print("  open track %d 条，其中超期 **%d** 条（%.0f%%）｜high %d / mid %d / low %d"
@@ -2072,6 +2112,13 @@ def cmd_台账(root: Path, a) -> int:
                               ("标题", False)],
                              [[r["id"], r["date"], r["age"], r["severity"], r["title"]]
                               for r in rows[: (getattr(a, "limit", 0) or 40)]]))
+            print("  🔵 **过复核日** %d 条（每条缺省 登记日+14 天到期；到期必须表态 —— IMP-20261027-04）"
+                  % to["n_past_review"])
+            if to["past_review"]:
+                print(_table([("id", False), ("登记", False), ("复核日", False), ("严重度", False),
+                              ("标题", False)],
+                             [[r["id"], r["date"], r["review_by"], r["severity"], r["title"]]
+                              for r in to["past_review"][: (getattr(a, "limit", 0) or 40)]]))
             print("  逐条分类（**没有批量 drop 通道** —— 老板 2026-10-26 03:12 拍板）：")
             print("    · 要做 ⇒ `台账 kind --id <id> --kind approved`（进当日收尾清单，跨天判红）")
             print("    · 卡外部 ⇒ `台账 block --id <id> --why '理由 + 触发条件'`")
@@ -2219,6 +2266,29 @@ def check_closeout(items: list, today=None) -> dict:
     return {"reds": reds, "warns": warns}
 
 
+def _review_by_of(a, d: str) -> str:
+    """台账项的**复核日**：给 `--review-by` 就用它，否则 `登记日 +14 天`（IMP-20261027-04）。"""
+    rb = str(getattr(a, "review_by", "") or "").strip()
+    if rb:
+        return rb if DAY_RE.match(rb) else ""
+    try:
+        return (date.fromisoformat(d) + timedelta(days=14)).isoformat()
+    except ValueError:
+        return ""
+
+
+def _review_by_effective(x: dict) -> str:
+    """取一条台账项的复核日；**老条目没有该字段** ⇒ 按「登记日 +14」推（否则存量永久躲过复核）。"""
+    rb = str(x.get("review_by") or "").strip()
+    if rb:
+        return rb
+    d = str(x.get("date") or "")
+    try:
+        return (date.fromisoformat(d) + timedelta(days=14)).isoformat()
+    except ValueError:
+        return ""
+
+
 def check_track_overdue(items: list, today=None, days: int = 14, stale_days: int = 3) -> dict:
     r"""**track 超期率**（IMP-20261024-07 / 老板 2026-10-26 03:12 拍板）。
 
@@ -2236,7 +2306,7 @@ def check_track_overdue(items: list, today=None, days: int = 14, stale_days: int
       `n_overdue`（>14，触发"逐条分类"）与 `n_stale`（>3，可见的"停滞面"）分别读数。
     """
     today = today or _today()
-    track_open, overdue, stale = [], [], 0
+    track_open, overdue, stale, past_review = [], [], 0, []
     for x in items:
         if (x.get("kind") or "track") != "track" or (x.get("status") or "open") != "open":
             continue
@@ -2252,10 +2322,19 @@ def check_track_overdue(items: list, today=None, days: int = 14, stale_days: int
             overdue.append({"id": x.get("id"), "date": d, "age": age,
                             "severity": x.get("severity") or "mid",
                             "title": (x.get("title") or "")[:60]})
+        # 🔵 2026-10-28（IMP-20261027-04）：**过复核日**（逐条期限，缺省 登记日+14）—— 与
+        #    ">14 天"的区别：这里逼的是"到期表态"，到期日随登记日走，不会因为日历推移而永远为 0。
+        rb = _review_by_effective(x)
+        if rb and rb <= today.isoformat():
+            past_review.append({"id": x.get("id"), "date": d, "review_by": rb,
+                                "severity": x.get("severity") or "mid",
+                                "title": (x.get("title") or "")[:60]})
     overdue.sort(key=lambda r: (-{"high": 3, "mid": 2, "low": 1}.get(r["severity"], 0), -r["age"]))
+    past_review.sort(key=lambda r: (r["review_by"], -{"high": 3, "mid": 2, "low": 1}.get(r["severity"], 0)))
     n = len(track_open)
     return {"days": days, "stale_days": stale_days, "n_track_open": n, "n_overdue": len(overdue),
             "n_stale": stale,
+            "n_past_review": len(past_review), "past_review": past_review,
             "rate": (len(overdue) / n) if n else 0.0,
             "stale_rate": (stale / n) if n else 0.0,
             "by_severity": {s: sum(1 for r in overdue if r["severity"] == s)
@@ -2316,6 +2395,13 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
                      "逐条分类见 `复盘.py 台账 audit`"
                      % (to["stale_rate"] * 100, to["stale_days"], to["n_stale"], to["n_track_open"],
                         to["days"], to["n_overdue"]))
+    # 🔵 2026-10-28（IMP-20261027-04）：**过复核日**是"逐条期限"口径（缺省 登记日+14），
+    #    与">14 天"的区别是它会随登记日滚动到期，不会因为日历推移永远为 0。到期必须表态。
+    if to["n_past_review"]:
+        warns.append("track **过复核日 %d 条**（逐条期限已到，必须表态：做 ⇒ kind approved / 卡外部 ⇒ block / "
+                     "不做 ⇒ drop，均带理由）：%s"
+                     % (to["n_past_review"],
+                        "｜".join("%s(%s)" % (r["id"], r["review_by"]) for r in to["past_review"][:5])))
     # ⑯ 工作树未提交（IMP-20261016-01；2026-10-19 复盘实测该判据此前是**空壳**：读取点存在、
     #    产出点从来没有 ⇒ 永远报 "0 项"）。只 WARN 不判红：正在开发中的当天改动不该判红，
     #    "过了夜还没提交"才是交付风险（本仓已复发 4 次：10-16 / 10-17 / 10-19 各一批）。
@@ -2382,10 +2468,10 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
         print("  ④ 收尾：已批未实施跨天 %d 条（判红量）｜其余跨天未闭环 %d 条（WARN）"
               % (len(co["reds"]), len(co["warns"])))
         print("  ④c track 停滞/超期：>%d 天 %d/%d 条（%.0f%%）｜**超期(>%d 天) %d 条**"
-              "（high %d / mid %d / low %d）%s"
+              "（high %d / mid %d / low %d）｜**过复核日 %d 条**%s"
               % (to["stale_days"], to["n_stale"], to["n_track_open"], to["stale_rate"] * 100,
                  to["days"], to["n_overdue"], to["by_severity"]["high"], to["by_severity"]["mid"],
-                 to["by_severity"]["low"],
+                 to["by_severity"]["low"], to["n_past_review"],
                  " ⇒ 逐条分类：`复盘.py 台账 audit`" if to["n_overdue"] or to["n_stale"] else ""))
         print("  ④b 工作树：%s" % (
             "不可用（%s）" % (gs.get("dirty_reason") or "-") if not gs.get("dirty_available")
@@ -2935,6 +3021,37 @@ def self_test() -> tuple:
                                  accept="做完并 close", evidence="", ref="", severity="high",
                                  kind="approved", date=y, json=True)
         chk("⑭b add --kind approved 落盘", cmd_台账(root, ns3) == 0)
+        # 🔵 2026-10-28（IMP-20261027-04）：每条台账必须**带复核日**（缺省 登记日+14）；且过复核日
+        #    的条目必须被 `check_track_overdue` 数出来 —— 否则"到期表态"是句空话。
+        _it_l, _ = ledger_load(root)
+        _one = next((x for x in _it_l if x.get("kind") == "approved"), {})
+        chk("⑭e 台账项自带 `review_by`（缺省 = 登记日 +14 天）",
+            bool(_one.get("review_by")) and _one["review_by"] > _one.get("date", ""),
+            "%s → %s" % (_one.get("date"), _one.get("review_by")))
+        _fake = [{"id": "IMP-19000101-01", "date": "2026-01-01", "kind": "track", "status": "open",
+                  "severity": "high", "title": "假件"},
+                 {"id": "IMP-19000101-02", "date": "2026-01-01", "kind": "track", "status": "open",
+                  "severity": "low", "title": "假件2", "review_by": "2099-01-01"}]
+        _to2 = check_track_overdue(_fake, today=date(2026, 10, 28))
+        chk("⑭e 过复核日必须数得出来（老条目无字段 ⇒ 按 登记日+14 推；显式远期复核日不数）",
+            _to2["n_past_review"] == 1 and _to2["past_review"][0]["id"] == "IMP-19000101-01",
+            str(_to2["past_review"])[:180])
+        # reaffirm：到期表态的第 4 条路 —— 顺延必须**写理由**且新复核日**必须晚于今天**（不许就地归零）
+        _it3, _ = ledger_load(root)
+        _tid = next((x.get("id") for x in _it3 if (x.get("status") or "open") == "open"), "")
+        chk("⑭e reaffirm 缺 --why（<10 字）必须拒（不许无理由顺延）",
+            cmd_台账(root, argparse.Namespace(action="reaffirm", id=_tid, why="回头再看",
+                                             review_by="", json=False)) == 2)
+        chk("⑭e reaffirm 复核日不许 ≤ 今天（就地归零 = 变相 drop）",
+            cmd_台账(root, argparse.Namespace(action="reaffirm", id=_tid, why="理由够十个字了吧",
+                                             review_by=_today().isoformat(), json=False)) == 2)
+        _rc_re = cmd_台账(root, argparse.Namespace(action="reaffirm", id=_tid,
+                                                  why="本轮无链窗口不足，下一步第一步先做 P0 部分", json=False))
+        _it4, _ = ledger_load(root)
+        _hit4 = next((x for x in _it4 if x.get("id") == _tid), {})
+        chk("⑭e reaffirm 生效：复核日顺延 + note 留痕 + 仍 open",
+            _rc_re == 0 and _hit4.get("status") == "open" and _hit4.get("review_by", "") > _today().isoformat()
+            and "复核" in (_hit4.get("note") or ""), str(_hit4)[:200])
         it3, _ = ledger_load(root)
         ap = [x for x in it3 if x.get("title") == "已批的活"]
         chk("⑭b kind=approved 写进了台账", ap and ap[0].get("kind") == "approved", str(ap[:1]))
@@ -3842,6 +3959,8 @@ def main() -> int:
     q.add_argument("--kind", default="track", choices=["approved", "track"],
                    help="approved = 老板已批/已下达（**要求当天清**，跨天判红）；track = 长期跟踪（缺省）")
     q.add_argument("--date", default="")
+    q.add_argument("--review-by", dest="review_by", default="",
+                   help="复核日 YYYY-MM-DD（缺省 = 登记日 +14 天）；到期必须表态：做/block/drop（IMP-20261027-04）")
     q.add_argument("--json", action="store_true")
     q = nest.add_parser("list")
     q.add_argument("--open", dest="open_only", action="store_true")
@@ -3860,6 +3979,12 @@ def main() -> int:
     q = nest.add_parser("kind", help="改 kind（approved ⇄ track）")
     q.add_argument("--id", required=True)
     q.add_argument("--kind", dest="to_kind", required=True, choices=["approved", "track"])
+    q.add_argument("--json", action="store_true")
+    q = nest.add_parser("reaffirm",
+                        help="复核后继续跟踪（到期表态的第 4 条路：顺延复核日 + 写清为什么现在不做）")
+    q.add_argument("--id", required=True)
+    q.add_argument("--why", required=True)
+    q.add_argument("--review-by", dest="review_by", default="")
     q.add_argument("--json", action="store_true")
     q = nest.add_parser("close")
     q.add_argument("--id", required=True)
