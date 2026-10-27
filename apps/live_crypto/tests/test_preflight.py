@@ -62,6 +62,11 @@ def ids(res) -> dict:
 
 def test_tradable():
     print("=== A 齐全且新鲜 ⇒ tradable ===")
+    # 🔴 P5（池数据）在**没有 lake 的环境**（容器/干净克隆）里恒为 unknown ⇒ 会把结论压成
+    #    unknown。本用例验的是"状态机"，不该依赖宿主有没有数据湖 —— 2026-10-28 在镜像里
+    #    跑出 16/1 红，就是这条没桩住（宿主绿、容器红）。
+    orig_p5 = P.check_pool_data
+    P.check_pool_data = lambda now_ms: P._ok("P5 池数据", "桩：100%")
     with tempfile.TemporaryDirectory() as d:
         st = mkstate(Path(d))
         os.environ["ADATA_CRYPTO_EXEC"] = "on"
@@ -71,6 +76,7 @@ def test_tradable():
             res = P.preflight(state=st)
         finally:
             os.environ.pop("ADATA_CRYPTO_EXEC", None)
+        P.check_pool_data = orig_p5
         m = ids(res)
         chk("A1 P1 风控档 ok", m["P1 风控档"]["state"], "ok")
         chk("A2 P3 bar 闸 ok", m["P3 bar 闸"]["state"], "ok")
