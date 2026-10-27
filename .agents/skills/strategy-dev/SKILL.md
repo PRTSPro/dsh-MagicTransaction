@@ -67,6 +67,9 @@ description: A-data 策略开发手册(E:\A-data,对策略文件本身负责—�
 11. **长文件改动一律用 `edit`（定点替换）,禁止 read→write 回写**:`read` 的返回**可能被截断**
    （实测 834 行的 `pipeline.py` 只回 781 行）⇒ 拼回去 `write` 会**静默截断文件**。
    判据:`lines.length == totalLines` 才允许整文件重写。
+ 12. 🔴 **引擎没有 `stop_loss`/`take_profit` 列**:信号 SQL 写 `… AS stop_loss` 会被**静默丢弃**
+    （实测某策略的 15% 硬止损**从未生效**）;止损止盈一律在 `manage()` 或信号状态机里实现。
+    2026-10-27 起写入侧会点名告警并落 `run.json.extra_cols`;引擎侧带该列 ⇒ `rc=2`。正本 → `docs\策略层契约.md` §9.3
 
 ## 1. 命令面(loop 研发循环)
 

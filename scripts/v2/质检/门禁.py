@@ -1226,6 +1226,29 @@ def _print_status(days: int, as_json: bool) -> int:
                              "repro": runs[last_full_id]["repro"].get(name, "")})
         reds.sort(key=lambda r: r["domain"])
 
+    # 🔴 「全绿不可达」的**量化归因**（2026-10-27 加，DEF-20261026-23 的验收判据 ①）：
+    #   14 天 21 次全量档 0 次全绿 —— 只说"0"没有信息量，必须回答三个问题：
+    #     ① 每次全量档差几条？（`timeline[].reds` + `min_reds`）
+    #     ② 差的那几条是**稳定红**（真缺陷，得修）还是**抖动**（时序/抽样/排期，得修判据/排期）？
+    #     ③ 抖动域是谁？—— **G4 只看"连续 3 次红"，看不到"红绿交替"**，而红绿交替才是判据
+    #        腐烂的早期形态（DEF-20261027-02 磁盘水位就是这种病：同一现状 26 分钟内 FAIL→WARN）。
+    #   本段**只加读数**：不改任何域的 rc、不改 green 的定义（`all(rc == 0)` 照旧）。
+    def _run_ts(rid: str) -> str:
+        return max([ts for _, ts in runs[rid]["doms"].values() if ts] or [""])
+
+    full_seq = sorted(full_ids, key=_run_ts)
+    timeline = [{"run_id": _rid, "ts": _run_ts(_rid), "domains": len(runs[_rid]["doms"]),
+                 "reds": sum(1 for rc, _ in runs[_rid]["doms"].values() if rc != 0)}
+                for _rid in full_seq]
+    hist: dict[str, list[int]] = {}
+    for _rid in full_seq:
+        for _nm, (_rc, _ts) in runs[_rid]["doms"].items():
+            hist.setdefault(_nm, []).append(1 if _rc else 0)
+    flap = {n: v for n, v in hist.items() if v and 0 in v and 1 in v}
+    steady_red = {n: v for n, v in hist.items() if v and all(v)}
+    _red_counts = [t["reds"] for t in timeline]
+    min_reds = min(_red_counts) if _red_counts else None
+
     rows = []
     for gate in GATES:
         name = gate[0]
@@ -1270,9 +1293,29 @@ def _print_status(days: int, as_json: bool) -> int:
                                    "green_full_runs": len(green_full), "domains": rows,
                                    "last_full": ({"run_id": last_full_id, "n_red": len(reds),
                                                   "reds": reds} if last_full_id else None),
+                                   # 2026-10-27（DEF-20261026-23 ①）：全绿可达性的量化读数
+                                   "timeline": timeline, "min_reds": min_reds,
+                                   "flap": {n: {"red": sum(v), "green": len(v) - sum(v),
+                                                "n": len(v)} for n, v in sorted(flap.items())},
+                                   "steady_red": {n: {"red": sum(v), "n": len(v)}
+                                                  for n, v in sorted(steady_red.items())},
                                    "overdue": n_over}}, ensure_ascii=False))
         return 0
     print(f"窗口 {days} 天：门禁 run {len(runs)} 次；全量档 {len(full_ids)} 次（全绿 {len(green_full)} 次）")
+    if timeline:
+        _seq = [t["reds"] for t in timeline]
+        print(f"全量档逐次红域数（时间序）：{', '.join(str(x) for x in _seq)}"
+              + (f" —— **最少差 {min_reds} 条**才能全绿" if min_reds is not None else ""))
+        if steady_red:
+            print("  稳定红（窗口内每次全量档都红 = 真缺陷，得修）："
+                  + "；".join(f"{n}({sum(v)}/{len(v)})" for n, v in
+                              sorted(steady_red.items(), key=lambda kv: -len(kv[1]))[:8]))
+        if flap:
+            print("  抖动（同一域既有红又有绿 = **判据读数不稳**，G4 的『连续 3 次红』看不见它）："
+                  + "；".join(f"{n}(红 {sum(v)}/绿 {len(v) - sum(v)})" for n, v in
+                              sorted(flap.items(), key=lambda kv: -len(kv[1]))[:8]))
+        if not steady_red and not flap:
+            print("  （窗口内没有域在红绿之间摆动 —— 每条红都是稳定的）")
     if last_full_id:
         print(f"最近一次全量档：{last_full_id} —— 逐域 rc≠0 {len(reds)} 个"
               + ("（这就是「不全绿」的归因；下面每条都带复现命令）" if reds else "（= 全绿）"))

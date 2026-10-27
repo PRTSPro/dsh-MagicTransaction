@@ -27,6 +27,13 @@
 {"schema": 1, "ok": false, "command": "build-biz", "error": {"code": "...", "message": "..."}}
 ```
 
+> 🔴 **本契约对 Python CLI 同样成立**（2026-10-26 补，DEF-20261026-41）：147 个 Python CLI
+> 的 `--json` 末行必须同样是 `{"schema":1,…}`。机器判据 = `质检\CLI体检.py` 的
+> **F12**（未登记裸 dict ⇒ FAIL；登记必须绑**仍 open** 的 DEF 锚）与
+> **W13**（「走了 envelope」的证据必须来自结构位置 —— dict 键 / `["schema"]` 下标 / `schema=`
+> 关键字 / 共享 `emit_*` helper；**解析别人输出的 `if "schema" in payload:` 不算**）。
+> 冻结面的完整表格见 `.agents\docs\契约冻结清单.md` §A2。
+
 ⚠️ `command` 一律填**子命令名**（`build-biz` / `kb stats` / `kb find` / `alpha bench` / `alpha check` /
 `alpha runs list` / `alpha picks` …）—— 2026-10-08 审查 L11-03：alpha 各子命令此前一律填笼统的
 `"alpha"`，机器侧分辨不出是哪个子命令（已逐个改具体名，与 kb 口径一致）。

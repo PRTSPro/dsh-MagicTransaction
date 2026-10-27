@@ -569,7 +569,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=f"{COMMAND}：工作区/缓存/回测中间件/盘可用的秒级水位判据")
     ap.add_argument("--json", action="store_true", help="envelope schema=1")
     ap.add_argument("--self-test", action="store_true",
-                    help="判据自证（阈值两侧各一例 + 两桶正负例，20 例）")
+                    help="判据自证（阈值两侧各一例 + 两桶正负例，32 例）")
     ap.add_argument("--root", default=str(ROOT), help="仓根（默认 E:\\A-data；自检/对拍用）")
     try:
         a = ap.parse_args(argv)
