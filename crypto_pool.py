@@ -88,6 +88,7 @@ import os
 import re
 import sys
 from datetime import date, timedelta
+from pathlib import Path
 
 try:                                     # 包内导入（正常路径）
     from .errors import BadArgs
@@ -103,7 +104,9 @@ except ImportError:                      # 直接 `python crypto_pool.py` 跑（
 __all__ = [
     "PREFIX", "parse_roll_spec", "is_roll_spec", "canonical_rule",
     "RollRule", "rebalance_dates", "resolve_roll", "members_at",
-    "build_intervals", "daily_expand", "fingerprints", "audit", "materialize",
+    "members_on", "members_on_date", "build_intervals", "daily_expand",
+    "fingerprints", "audit", "materialize",
+    "strategy_uses_in_universe", "require_in_universe", "check_opens_in_members",
     "RollError",
 ]
 
@@ -323,8 +326,12 @@ def rebalance_dates(rule, start, end) -> list[date]:
 
 
 def _lakedb():
-    """取 v2 共享层 lakedb（与 `universe.py` 同一做法；路径单一来源，不另抄盘符）。"""
-    v2 = os.path.join(os.environ.get("ADATA_ROOT") or r"E:\A-data", "scripts", "v2")
+    """取 v2 共享层 lakedb（与 `universe.py` 同一做法；路径单一来源，不另抄盘符）。
+
+    仓根：容器里由 `ADATA_ROOT` 给，本机从 `__file__` 反推（`<仓根>/apps/strategy/crypto_pool.py`）。
+    """
+    root = os.environ.get("ADATA_ROOT") or str(Path(__file__).resolve().parents[2])
+    v2 = os.path.join(root, "scripts", "v2")
     if v2 not in sys.path:
         sys.path.insert(0, v2)
     import lakedb
@@ -564,6 +571,49 @@ def _lb_delta(rule: RollRule, d: date) -> date:
     m += 1
     day = min(d.day, _days_in_month(y, m))
     return date(y, m, day)
+
+
+def members_on_date(intervals, day) -> list:
+    r"""区间表 → **该日实际在池**的成员（字典序）。
+
+    🔴 **与 `members_at(day)` 是两件事**（2026-10-27 实测踩过，务必分清）：
+
+    | 函数 | 回答的问题 | 依赖 |
+    |:--|:--|:--|
+    | `members_at(day)` | 「**假如**在 `day` 当天重排，会选出谁」（窗口 `[day-LOOKBACK, day)`） | 只要 `day` |
+    | `members_on_date(intervals, day)` / `members_on(...)` | 「`day` **实际**是哪些成员」（由**最近一次**已发生的重排段决定） | 需要**回测区间的** `intervals` |
+
+    误用后果（真实案例）：拿 `members_at("2025-04-15")` 当"当日成员"去比对决策，
+    会把成员误判成非成员（实测 3 个日期里 1 个漏判、1 个多判 2 只）。
+    """
+    d = _parse_d8(day, "day")
+    return sorted({str(sym) for sym, vf, vt in intervals
+                   if _parse_d8(vf, "valid_from") <= d <= _parse_d8(vt, "valid_to")})
+
+
+def members_on(rule, day, start, end, *, con=None) -> dict:
+    """便捷入口：在**回测区间 `[start, end]`** 下解析规则，取 `day` 当日的实际成员。
+
+    ⚠️ `start`/`end` 必须是**那次回测自己的窗口**：重排段从 `start` 起算（首段 = `start`），
+    换个 `start` 就换了一套重排段 ⇒ 成员可能不同。只给 `day`（拿不到区间）时只能退化成
+    `members_at` 的口径（"假设当天重排"），那**不是**当日成员。
+
+    返回 `{"day", "symbols", "n", "window": [start, end], "rebalance_dates"}`。
+    """
+    r = _as_rule(rule)
+    s, e = _parse_d8(start, "start"), _parse_d8(end, "end")
+    d = _parse_d8(day, "day")
+    if not (s <= d <= e):
+        raise RollError(
+            f"members_on 的 day={d} 不在回测区间 [{s}, {e}] 内 —— 区间外的成员无从谈起"
+            f"（重排段只在区间内定义）；若要「假如当天重排」的假设集，用 members_at()")
+    res = resolve_roll(r, s, e, con=con)
+    syms = members_on_date(res["intervals"], d)
+    return {"day": d.isoformat(), "symbols": syms, "n": len(syms),
+            "window": [s.isoformat(), e.isoformat()],
+            "rule": r.canonical,
+            "rebalance_dates": res["rebalance_dates"],
+            "members_sha256": res["members_sha256"]}
 
 
 def _days_in_month(y: int, m: int) -> int:
@@ -931,7 +981,131 @@ def resolve_roll_universe(universe, start, end, *, con=None) -> dict | None:
     return resolve_roll(specs[0], start, end, con=con)
 
 
-# ============================================================ 段 8 · 自检（合成小样本逐条手算对拍）
+# ============================================================ 段 9 · 消费端守卫（pipeline 用）
+
+
+#: 策略源码里"真的用到了 `in_universe` 这一列"的判据（纯词边界匹配）。
+_IN_UNIVERSE_RE = re.compile(r"\bin_universe\b")
+#: 报错文案里最多列几个违约（诊断用，不是把整张表打印一遍）
+_VIOL_MAX = 12
+
+
+def strategy_uses_in_universe(src: str) -> dict:
+    r"""静态扫描策略源码：**是否真的用了 `bars.in_universe`**（滚动池的成员约束靠它）。
+
+    为什么需要这道闸（2026-10-27 实测，缺陷单 DEF-20261024-08）：`universe_mode="daily"` 在
+    **A股/加密域只是"给策略一列"**，引擎**不读**它（全仓只有 `engine_fut.rs` 读，且只用于
+    换月平仓）⇒ 策略 SQL 不写 `WHERE in_universe` 时，滚动池**对决策完全无效**，
+    只决定"读进哪些标的"（= 并集）。实测：一份没写这列的滚动池回测，459 条开仓里
+    **85 条（18.5%）落在当日非成员**，而产物指纹一切正常（`members_sha256` 两侧一致）——
+    **判据全绿、结论无效**，正是本项目最怕的形状。
+
+    口径与已知局限（写清，免得被当成沙箱）：
+    · 跳过**整行 `#` Python 注释**（免得"注释里提了一句"就骗过判据）；
+    · SQL 字符串里的 `--` 行注释**不剥**（策略 SQL 里极少提这个列名；真提了 ⇒ 是假通过，
+      由 `check_opens_in_members()`（决策后兜底）兜住）；
+    · 用**词边界**匹配：`in_universe_x` / `my_in_universe` 不算。
+    """
+    text = src or ""
+    hits = []
+    for i, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        if _IN_UNIVERSE_RE.search(line):
+            hits.append({"line": i, "text": line.strip()[:120]})
+    return {"found": bool(hits), "n": len(hits), "hits": hits[:_VIOL_MAX]}
+
+
+def require_in_universe(src: str, rule=None) -> dict:
+    """**守卫 A（静态早失败）**：滚动池策略没消费 `in_universe` ⇒ `RollError`（= bad_args / rc=2）。
+
+    早于装配与引擎（成本 ≈ 0）：一条"忘了过滤"的策略在这里就被点名叫停，
+    而不是跑完 20 分钟回测才拿到一份"池子没生效"的读数。
+    """
+    scan = strategy_uses_in_universe(src)
+    if scan["found"]:
+        return scan
+    _r = (rule.canonical if isinstance(rule, RollRule)
+          else str(rule or "crypto_roll:…"))
+    raise RollError(
+        f"滚动池的**逐日成员约束靠 `bars.in_universe` 这一列**，但策略 SQL/signals 里"
+        f"一处都没用到它（规则 {_r}）⇒ 池子对决策**完全无效**，只会把并集全买一遍。\n"
+        f"  修法（任选其一，写在策略的 signals/SQL 里）：\n"
+        f"    ① `FROM bars WHERE in_universe`（最简）\n"
+        f"    ② `FROM bars` 子查询里加 `CASE WHEN in_universe THEN … END`（保留非成员的历史行）\n"
+        f"  为什么不用引擎兜底：A股/加密引擎**不读** `in_universe`（只有期货引擎用它做换月平仓），"
+        f"域内既有的 A 股池策略（`examples\\ashare\\payoff_short_ashare.py`）同样是自己过滤的。\n"
+        f"  ⚠️ 注意：`members_at(day)` 是「假如当天重排」的假设集，**不是**当日成员；"
+        f"当日成员用 `members_on(rule, day, start, end)` 或 `--members-on`。")
+
+
+def check_opens_in_members(decisions, intervals, start, end, *,
+                           max_violations: int = _VIOL_MAX) -> dict:
+    """**守卫 B（决策后兜底）**：开仓腿必须落在**当日成员**内（平仓腿放行）。
+
+    为什么 A 之外还要 B：静态扫描只能证明"列名出现过"，证不了"条件写对了"
+    （`OR in_universe` / `NOT in_universe` / 只对某个子查询生效 都骗得过 A）。
+
+    开仓腿判据（按可靠性排序，取第一个存在的列）：
+      · `reduce_only`：加密决策**必带**（`False` = 开仓腿；引擎契约见 `test_crypto.py` §9）；
+      · `note`：含 `open`（加密的 `sig:open`）；
+      · `action == "buy"`（最后兜底；⚠️ 双向域里 `sell` 也可能是开空，故**不作为首选**）。
+
+    `decisions` 可传路径（parquet）或 DataFrame。返回 `{"ok", "n_opens", "n_violations",
+    "violations", "n_closes", "closes_outside"}` —— **平仓在池外是正常的**（标的掉出池仍须能平），
+    只统计不判红。
+    """
+    import duckdb
+    s = _parse_d8(start, "start")
+    e = _parse_d8(end, "end")
+    con = duckdb.connect()
+    try:
+        if isinstance(decisions, str):
+            q = f"SELECT * FROM read_parquet({_q(decisions)})"
+        else:                                     # pandas.DataFrame
+            con.register("_dec", decisions)
+            q = "SELECT * FROM _dec"
+        cols = [r[0] for r in con.execute(f"DESCRIBE ({q})").fetchall()]
+        if not {"ts_code", "time"} <= set(cols):
+            raise RollError(f"decisions 缺 ts_code/time 列，得到 {cols}")
+        if "reduce_only" in cols:
+            is_open = "COALESCE(reduce_only, FALSE) = FALSE"
+        elif "note" in cols:
+            is_open = "lower(CAST(note AS VARCHAR)) LIKE '%open%'"
+        elif "action" in cols:
+            is_open = "lower(CAST(action AS VARCHAR)) = 'buy'"
+        else:
+            raise RollError(f"decisions 无法判定开/平仓腿（列 {cols}）："
+                            f"须有 reduce_only / note / action 之一")
+        rows = con.execute(
+            f"SELECT ts_code, CAST(time AS DATE) AS d, {is_open} AS is_open FROM ({q}) "
+            f"WHERE ts_code IS NOT NULL AND time IS NOT NULL").fetchall()
+    finally:
+        con.close()
+    ivs = [tuple(x) for x in intervals]
+    opens = [(str(r[0]), r[1]) for r in rows if r[2]]
+    closes = [(str(r[0]), r[1]) for r in rows if not r[2]]
+    cache: dict = {}
+
+    def _mem(d) -> set:
+        key = d.isoformat()
+        if key not in cache:
+            cache[key] = set(members_on_date(ivs, d))
+        return cache[key]
+
+    viol = [(s_, d) for s_, d in opens if str(s_) not in _mem(d)]
+    clo = [(s_, d) for s_, d in closes if str(s_) not in _mem(d)]
+    return {
+        "ok": not viol,
+        "rule_window": [s.isoformat(), e.isoformat()],
+        "n_opens": len(opens), "n_violations": len(viol),
+        "violations": [{"symbol": s_, "day": d.isoformat()} for s_, d in viol[:max_violations]],
+        "n_closes": len(closes), "closes_outside": len(clo),
+        "note": "平仓在池外属正常（标的掉出池仍须能平）；只有开仓腿判红",
+    }
+
+
+# ============================================================ 段 10 · 自检（合成小样本逐条手算对拍）
 
 
 def _fixture_con():
@@ -1208,12 +1382,76 @@ def self_test(*, verbose: bool = True) -> dict:
             [d.isoformat() for d, s in res["daily"] if not s])
         say(f"  规则 {res['rule']}\n  成员指纹 members_sha256={res['members_sha256'][:16]}… "
             f"daily_sha256={res['daily_sha256'][:16]}… n_intervals={res['n_intervals']}")
+
+        # ---- S7 `members_at`（假设集）≠ `members_on`（当日成员）----
+        # 2026-10-27 实测踩过：把 `members_at(day)` 当"当日成员"去比对决策，3 个日期里
+        # 1 个漏判、1 个多判 2 只 ⇒ 差 1 只就会被读成"引擎开了非成员仓"。
+        say("S7 `members_at`（假如当天重排）≠ 当日成员（这条最容易误读）")
+        rmon = parse_roll_spec("crypto_roll:3:2d:month:adv", buffer_days=30, cov_ratio=0.8)
+        day0 = "2024-01-08"          # 月频 ⇒ 本段只有 01-03 一个重排日
+        m_on = members_on(rmon, day0, "2024-01-03", "2024-01-10", con=con)
+        m_at = sorted(members_at(rmon, day0, con=con)["symbols"])   # 排名字典序比集合
+        rec("S7a 当日成员（区间展开）≠ members_at 的假设集", sorted(m_on["symbols"]) != m_at,
+            {"members_on": m_on["symbols"], "members_at": m_at})
+        rec("S7b 当日成员恒等于**该段重排日**的成员（01-08 沿用 01-03 那一段）",
+            sorted(m_on["symbols"]) == sorted(members_at(rmon, "2024-01-03", con=con)["symbols"]),
+            {"on_0108": m_on["symbols"],
+             "at_0103": members_at(rmon, "2024-01-03", con=con)["symbols"]})
+        bad_window = None
+        try:
+            members_on(rmon, "2024-02-01", "2024-01-03", "2024-01-10", con=con)
+        except RollError as e:
+            bad_window = str(e)[:60]
+        rec("S7c day 不在回测区间内 ⇒ fail-closed（不猜一个窗口）", bad_window is not None,
+            bad_window)
+
+        # ---- S8 守卫 A：策略没消费 `in_universe` 必须 fail-closed ----
+        say("S8 守卫 A（静态早失败）：滚动池策略必须用 `bars.in_universe`")
+        without = 'def signals(ctx):\n    return ctx.sql("SELECT ts_code, time, 1 AS signal FROM bars")\n'
+        with_col = ('def signals(ctx):\n    return ctx.sql("SELECT ts_code, time, 1 AS signal '
+                    'FROM bars WHERE in_universe")\n')
+        commented = "# 记得用 in_universe！\ndef signals(ctx):\n    return ctx.sql(\"SELECT 1 FROM bars\")\n"
+        caught_a = False
+        try:
+            require_in_universe(without, rule)
+        except RollError:
+            caught_a = True
+        rec("S8a 没写 ⇒ 报 RollError（rc=2）", caught_a)
+        rec("S8b 写了 ⇒ 通过", require_in_universe(with_col, rule)["found"])
+        rec("S8c 只在 Python 注释里写了一句 ⇒ 仍算没写（不许被注释骗过）",
+            not strategy_uses_in_universe(commented)["found"],
+            strategy_uses_in_universe(commented))
+
+        # ---- S9 守卫 B：决策的开仓腿必须落在当日成员内（平仓放行）----
+        say("S9 守卫 B（决策后兜底）：开仓 ⊆ 当日成员；平仓允许在池外")
+        import pandas as pd
+        mem_0108 = members_on_date(res["intervals"], "2024-01-08")
+        outsider = next(s for s in res["codes"] if s not in mem_0108)
+        insider = mem_0108[0]
+        df_bad = pd.DataFrame([
+            # 开仓腿：一个成员 + 一个非成员（必须被抓）
+            {"ts_code": insider, "time": "2024-01-08 10:00:00", "reduce_only": False},
+            {"ts_code": outsider, "time": "2024-01-08 11:00:00", "reduce_only": False},
+            # 平仓腿：非成员（**正常**，掉出池要能平）
+            {"ts_code": outsider, "time": "2024-01-09 12:00:00", "reduce_only": True},
+        ])
+        ck = check_opens_in_members(df_bad, res["intervals"], "2024-01-03", "2024-01-10")
+        rec("S9a 非成员开仓被抓（点名 symbol + day）",
+            (not ck["ok"]) and ck["n_violations"] == 1
+            and ck["violations"][0]["symbol"] == outsider,
+            {"n_violations": ck["n_violations"], "violations": ck["violations"]})
+        rec("S9b 非成员**平仓**不判红（只统计）",
+            ck["closes_outside"] == 1 and ck["n_closes"] == 1, {"closes_outside": ck["closes_outside"]})
+        df_ok = df_bad[df_bad["reduce_only"]]          # 只剩平仓腿 ⇒ 没有开仓
+        rec("S9c 只有平仓腿 ⇒ ok（不会因为平仓在池外误报）",
+            check_opens_in_members(df_ok, res["intervals"],
+                                   "2024-01-03", "2024-01-10")["ok"])
     finally:
         con.close()
     return out
 
 
-# ============================================================ 段 9 · CLI
+# ============================================================ 段 11 · CLI
 
 
 def _main(argv=None) -> int:
@@ -1228,7 +1466,11 @@ def _main(argv=None) -> int:
     ap.add_argument("--spec", default="crypto_roll:top40:6M", help="滚动池规则声明")
     ap.add_argument("--start", default="20230101", help="起始日 YYYYMMDD")
     ap.add_argument("--end", default="20261022", help="截止日 YYYYMMDD")
-    ap.add_argument("--members-at", default=None, help="只算某一天的成员（YYYY-MM-DD）")
+    ap.add_argument("--members-at", default=None,
+                    help="【假设集】假如在这一天重排会选出谁（YYYY-MM-DD）")
+    ap.add_argument("--members-on", default=None,
+                    help="【当日成员】该日实际在池的标的（YYYY-MM-DD）—— 必须配 --start/--end "
+                         "= 那次回测自己的窗口；两者混用是最常见的误读")
     ap.add_argument("--materialize", action="store_true", help="落 parquet + meta json")
     ap.add_argument("--out-dir", default=None, help="落盘目录（--materialize 必填）")
     ap.add_argument("--max-dates", type=int, default=24, help="审计抽样重排日数上限")
@@ -1250,6 +1492,17 @@ def _main(argv=None) -> int:
             print(json.dumps(r, ensure_ascii=False, indent=1) if a.json
                   else f"{a.members_at} 成员 {len(r['symbols'])} 只（合格池 {r['n_eligible']}）："
                        f"{', '.join(r['symbols'])}")
+            return 0
+        if a.members_on:
+            r = members_on(rule, a.members_on, a.start, a.end)
+            if a.json:
+                print(json.dumps(r, ensure_ascii=False, indent=1))
+            else:
+                print(f"{r['day']} 当日成员 {r['n']} 只（回测窗口 {r['window'][0]}~{r['window'][1]}，"
+                      f"重排日 {', '.join(r['rebalance_dates'])}）：\n  {', '.join(r['symbols'])}")
+                print("  ⚠️ 当日成员取决于**回测窗口起点**（首段 = start）；"
+                      "只给日期而不给那次回测的 start/end，得到的会是别的池子。",
+                      file=sys.stderr)
             return 0
         if a.audit:
             r = audit(rule, a.start, a.end, max_dates=a.max_dates)
