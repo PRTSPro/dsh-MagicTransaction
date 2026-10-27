@@ -177,6 +177,40 @@ pub struct CryptoCfg {
     /// 而振幅 >15% 的 bar 上真实市价单会差得多 ⇒ 必须让"结论对未建模滑点有多敏感"**可观测**，
     /// 而不是靠"偏乐观"三个字压着不修（老板 2026-10-24 口径）。
     pub violent_bar_threshold: f64,
+    /// **目标组合重设模式**（`--target-portfolio`，缺陷单 DEF-20261023-03 的主体，2026-10-27）。
+    ///
+    /// ## 它解决什么
+    ///
+    /// 本引擎的仓位语义是「**目标方向 + 一个 frac/weight，动作只在信号边沿产生**」。
+    /// 一个"每日重排的横截面组合"（多 20 / 空 20、等权、每天换名单）在引擎里会被当成
+    /// 40 只**各自独立**的方向信号，于是实测出现三类系统性失真（缺陷单 §1）：
+    /// ①「仓位已满」拒单 1640（换手过渡期新仓先开、旧仓后平 ⇒ 槽位被临时挤爆）；
+    /// ②「reduce_only：当前空仓」拒单 1621（池外标的 `signal=0` 被当成"发一条平仓决策"）；
+    /// ③ 实际总敞口 ≈0.1%（目标 100%）—— 逐笔补买兑现不了组合目标。
+    ///
+    /// ## 语义（**账本口径**，不是"目标口径"）
+    ///
+    /// 开 ⇒ 每根有决策的 bar 把**账本**调向目标组合：
+    /// * 对带 `weight` 的决策：`目标名义 = 权益 × |weight| × notional_lev`，
+    ///   `Δ = 目标 − 当前同向市值`；`Δ > 0` 补、`Δ < 0` 减（走 [`PfCrypto::close`]）、
+    ///   `|Δ|/权益 ≤ rebalance_tol` 不动手。与 [`CryptoCfg::weight_rebalance`] 的区别是
+    ///   **它不需要再开那个开关**，且**执行次序**被改成"先净减、后净增"（见下）。
+    /// * `reduce_only` 且当前**空仓** ⇒ **无操作**（不是拒单）：目标组合模式下
+    ///   `signal=0` 的语义就是"不在目标里 ⇒ 平"，空仓时平仓没有可执行内容。
+    /// * **执行次序**：同一成交时刻的一批决策里，**净减少敞口**的先跑（平/减/反手），
+    ///   净增加的随后 ⇒ 腾出的槽位与保证金**当根就能复用**，不必等到下一根。
+    ///   这是 ① 类拒单的**结构性**解法（不是放宽 `max_positions`）。
+    ///
+    /// ## 边界（**逐条写清，别指望它做更多**）
+    ///
+    /// * 🔴 **不放宽 `max_positions`**：老板 2026-10-26 决策（红线③不自治）。目标只数
+    ///   超过槽位数时仍然拒单 —— 那说明**配置**与**目标组合**矛盾，该改配置，不该悄悄放行。
+    /// * 🔴 **只处理"当根 bar 有决策"的标的**：某个标的从策略输出里**整行消失**（而不是
+    ///   给一行 `weight=0`/`reduce_only`）时，引擎**不会**自动平它 —— 那需要"持仓全集"
+    ///   这一份额外输入，属另开的单。策略侧的正确写法是：不在目标里就显式给一行 `weight=0`。
+    /// * 🔴 **缺省 `false` ⇒ 与引入前逐位相同**：本模式下所有分支都在 `target_portfolio`
+    ///   开关之内，且不改任何既有分支的判定（回归用例 `target_portfolio_off_is_bit_identical`）。
+    pub target_portfolio: bool,
 }
 
 impl Default for CryptoCfg {
@@ -214,6 +248,8 @@ impl Default for CryptoCfg {
             liq_order: rules::LiqOrder::FillFirst,
             // 观测项阈值（剧烈 bar = 振幅 > 15%）；不影响成交
             violent_bar_threshold: rules::VIOLENT_BAR_THRESHOLD,
+            // 目标组合重设模式（DEF-20261023-03）：缺省关 ⇒ 与引入前逐位相同
+            target_portfolio: false,
         }
     }
 }
@@ -696,7 +732,7 @@ impl ExposureObs {
 ///
 /// ⚠️ 真值在**口径层** `sim_core::crypto::{EXPOSURE_RATIO_UNUSABLE, EXPOSURE_RATIO_LOW}`
 /// —— 产物回显（`main.rs`）也要引用同一对数，写两处就会漂。这里只是本地别名，**不带数值**。
-use sim_core::crypto::{EXPOSURE_RATIO_LOW, EXPOSURE_RATIO_UNUSABLE};
+use sim_core::crypto::{EXPOSURE_RATIO_LOW, EXPOSURE_RATIO_UNUSABLE, TARGET_PORTFOLIO_DEV_TOL};
 
 /// 敞口观测的**成品**（进 `CryptoSummary` → `--json` 的 `crypto.exposure`）
 #[derive(Debug, Clone, Default)]
@@ -762,6 +798,122 @@ impl ExposureStats {
         };
         st.warning = matches!(st.status, "low" | "unusable");
         st
+    }
+}
+
+/// **目标组合模式的执行次序**（DEF-20261023-03 判据②的结构性解法）：
+/// 把一批同时刻决策里**净减少敞口**的排到前面（稳定分区，两类内部保持原序）。
+///
+/// 为什么需要：`max_positions` 管的是"当前持仓只数"，而换手过渡期里
+/// "旧仓还没平、新仓已经开"会让瞬时只数超过目标只数 ⇒ 实测单轮 **1640** 条
+/// 「仓位已满」拒单（缺陷单 §1）。先减后增让腾出的槽位**当根就能复用** ——
+/// 这是**结构性**解法，**不放宽 `max_positions`**（老板 2026-10-26 决策：红线③不自治）。
+///
+/// 判定口径（与 `execute` 的语义同源，都看**账本当前状态**而不是决策侧静态推断）：
+/// * 持**反向**仓 ⇒ 走"平旧"分支 ⇒ 归"减"；
+/// * `reduce_only` 且当前**有同向仓** ⇒ 平/减（同向 reduce_only 本身会被 `execute` 拒，
+///   归"减"类不影响结果，只是不占增仓的槽位）；
+/// * 带 `weight` 且 `目标名义 < 当前同向市值` ⇒ 减（Δ≤0 在本模式下走减仓，见 [`open_by_weight`]）；
+/// * 其余（空仓开仓 / 同向加仓）⇒ 归"增"。
+fn reorder_target_portfolio(
+    list: Vec<usize>,
+    decisions: &[Decision],
+    plans: &[Plan],
+    bars_mem: &HashMap<String, Vec<Bar>>,
+    pf: &PfCrypto,
+    marks: &BTreeMap<String, f64>,
+    cfg: &CryptoCfg,
+) -> Vec<usize> {
+    // 权益口径与 `open_by_weight` 同源（`marks` 已含本根 close；不是前视）
+    let eq = pf.equity(marks);
+    let mut reduces: Vec<usize> = Vec::with_capacity(list.len());
+    let mut others: Vec<usize> = Vec::with_capacity(list.len());
+    for pi in list {
+        let d = &decisions[plans[pi].di];
+        let bar = plans[pi]
+            .fill
+            .and_then(|bi| bars_mem.get(&d.ts_code).and_then(|v| v.get(bi)));
+        let want_long = d.action == "buy";
+        let reduce = match pf.positions.get(&d.ts_code) {
+            // 反向仓 ⇒ 平旧（真正的减）
+            Some(p) if (p.direction > 0) != want_long => true,
+            // 同向仓 + reduce_only ⇒ 平/减
+            Some(_) if d.reduce_only => true,
+            // 同向仓 + 目标权重下移 ⇒ 减
+            Some(p) => match (d.weight, bar) {
+                (Some(w), Some(b)) if eq.is_finite() && eq > 0.0 => {
+                    let target = eq * w.abs() * cfg.notional_lev;
+                    target < p.size * b.exec_close()
+                }
+                _ => false,
+            },
+            // 空仓 ⇒ 只可能开/加（或"空仓平仓"的 no-op，归哪类都不产生成交）
+            None => false,
+        };
+        if reduce {
+            reduces.push(pi);
+        } else {
+            others.push(pi);
+        }
+    }
+    reduces.extend(others);
+    reduces
+}
+
+/// **目标组合重设模式**的生效证据（缺陷单 DEF-20261023-03 主体的判据④）。
+///
+/// 判据（缺陷单 §6）：
+/// * ① **总敞口与目标偏差 < 20%** ⇒ `deviation ≤ dev_tol`（`within_20pct = true`）；
+/// * ② 两类拒单（「仓位已满」/「reduce_only 当前空仓」）显著下降 ⇒ 由 `noop_n`（后者的
+///   替代形态）与拒单列表本身回答，本结构不重复计数；
+/// * ③ **缺省不开 ⇒ v1 原版两段读数逐位不变** ⇒ 由 `enabled=false` 时全零 + 回归用例保证；
+/// * ④ 产物里能看到"目标敞口 vs 实际敞口" ⇒ `ending_target_exposure` / `ending_actual_exposure`。
+///
+/// ⚠️ `enabled=false`（缺省）时**所有字段恒 0/false** ⇒ 既有 run 的产物只多一个"全 0"块
+/// （与 `crypto.exposure` 的 `applicable=false` 同款纪律：不编数）。
+#[derive(Debug, Clone, Default)]
+pub struct TargetPortfolioStats {
+    pub enabled: bool,
+    /// 生效的死区（占权益比例，来自 `--rebalance-tol`）
+    pub tol: f64,
+    /// 「不在目标里 ⇒ 平」但当前**空仓**的决策条数（无操作，**不是拒单**）
+    pub noop_n: usize,
+    /// 本模式产生的减仓/平仓成交笔数
+    pub reduce_n: usize,
+    /// 本模式产生的开/加仓成交笔数
+    pub increase_n: usize,
+    /// 末态目标总敞口（`Σ|w|×notional_lev`，每标的取最近一次声明）
+    pub ending_target_exposure: f64,
+    /// 末态实际总敞口（`Σ|size×mark|/权益`）
+    pub ending_actual_exposure: f64,
+    /// 偏差 = `|实际/目标 − 1|`；目标为 0 ⇒ `None`（"没有目标"与"偏差 0"是两件事）
+    pub deviation: Option<f64>,
+    /// 偏差是否落在判据带内（`≤ sim_core::crypto::TARGET_PORTFOLIO_DEV_TOL`）
+    pub within_20pct: bool,
+    /// 判据带本身（回显，别让消费侧自己猜阈值）
+    pub dev_tol: f64,
+}
+
+impl TargetPortfolioStats {
+    fn build(cfg: &CryptoCfg, ctr: &RunCounters, ending_actual: f64) -> Self {
+        let target = ctr.exposure.ending_target_exposure();
+        let deviation = if target > 0.0 {
+            Some(((ending_actual / target) - 1.0).abs())
+        } else {
+            None
+        };
+        Self {
+            enabled: cfg.target_portfolio,
+            tol: cfg.rebalance_tol,
+            noop_n: ctr.target_noop_n,
+            reduce_n: ctr.target_reduce_n,
+            increase_n: ctr.target_increase_n,
+            ending_target_exposure: target,
+            ending_actual_exposure: ending_actual,
+            deviation,
+            within_20pct: deviation.is_some_and(|d| d <= TARGET_PORTFOLIO_DEV_TOL),
+            dev_tol: TARGET_PORTFOLIO_DEV_TOL,
+        }
     }
 }
 
@@ -887,6 +1039,8 @@ pub struct CryptoSummary {
     /// **目标敞口 vs 实际敞口**（DEF-20261023-03 的兜底观测）：不改成交路径，只把
     /// "设计要 100% 敞口、账本只有 0.1%"这件事变成可判读的数 + 告警位。
     pub exposure: ExposureStats,
+    /// **目标组合重设模式**的生效证据（DEF-20261023-03 主体，`--target-portfolio`）
+    pub target_portfolio: TargetPortfolioStats,
 }
 
 /// **量化误差统计**（`crypto.order_filters.quantization` 的引擎侧来源，DEF-20261022-16）。
@@ -1921,6 +2075,16 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         //    是靠**真实双标的跑批**抓到的 —— 回归用例见
         //    `multi_symbol_fills_use_own_symbol_prices`。
         if is_last_of_time && let Some(list) = due.remove(t) {
+            // 🔴 **目标组合模式的执行次序**（DEF-20261023-03 判据②的结构性解法）：
+            //    同一时刻的一批决策里，**净减少敞口**的先跑、净增加的随后 ⇒ 腾出的
+            //    槽位与保证金当根就能复用（旧口径下"新仓先开、旧仓后平"会把
+            //    `max_positions` 临时挤爆，实测单轮 1640 条「仓位已满」拒单）。
+            //    缺省（`target_portfolio=false`）**不进这一支** ⇒ 次序与引入前逐位相同。
+            let list = if cfg.target_portfolio {
+                reorder_target_portfolio(list, &decisions, &plans, &bars_mem, &pf, &marks, cfg)
+            } else {
+                list
+            };
             for pi in list {
                 // ③/③b/③c 的执行体**只有一份**（[`BarExec::run`]）——
                 // ②' 的 `fill_first` 预成交走同一段代码，否则计数器/拒单口径必然分叉。
@@ -2037,6 +2201,11 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         0.0
     };
     let exposure_stats = ExposureStats::build(&ctr.exposure, actual_exposure, pf.positions.len());
+    // **目标组合重设模式**的生效证据（DEF-20261023-03 主体）——
+    // 末态两个敞口与 `exposure` 同源（同一 `actual_exposure` / 同一 `last_target_abs`），
+    // 这里只把「偏差」与「是否在判据带内」显式算出来，供消费侧一眼判读。
+    // ⚠️ 必须在 `CryptoSummary` 字面量**之前**算（`ctr.fill_slip` 会被字面量移走）。
+    let target_pf_stats = TargetPortfolioStats::build(cfg, &ctr, actual_exposure);
     if exposure_stats.warning {
         // 显式播报（管线会转发引擎的 `WARN:` 行）：这条 run 的目标敞口没兑现，
         // 任何"合格/不合格"的读数都不可用。**不改任何成交**，只是别让人拿它下结论。
@@ -2109,6 +2278,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         liq_trigger: ctr.liq_trig,
         fill_slip: ctr.fill_slip,
         exposure: exposure_stats,
+        target_portfolio: target_pf_stats,
         quant: {
             let mut v = rules.quant_err_bp.clone();
             v.sort_by(|a, b| a.total_cmp(b));
@@ -2162,6 +2332,13 @@ struct RunCounters {
     fill_slip: FillSlipExposure,
     /// 目标敞口观测（DEF-20261023-03 兜底）：逐决策记"声明的目标"（不管最后成没成交）
     exposure: ExposureObs,
+    // ---------------- 目标组合重设模式（DEF-20261023-03 主体，`--target-portfolio`） ----------------
+    /// 「不在目标里 ⇒ 平」但**当前空仓**的决策条数（**无操作**，不是拒单）
+    target_noop_n: usize,
+    /// 本模式真正产生的**减仓/平仓**成交笔数（`reduce`/`close`）
+    target_reduce_n: usize,
+    /// 本模式真正产生的**开/加仓**成交笔数（`open`/`increase`）
+    target_increase_n: usize,
 }
 
 /// **单条成交计划的执行上下文** —— ③/③b/③c 的**唯一**执行路径。
@@ -2241,6 +2418,24 @@ impl BarExec<'_> {
             });
             return Ok(());
         }
+        // 🔴 **目标组合模式：空仓上的"平仓"= 无操作，不是拒单**（DEF-20261023-03 判据②）。
+        //
+        // 为什么这是语义修正而不是"少查一点"：目标组合模式下 `signal=0`/`reduce_only`
+        // 表达的是「该标的**不在目标里**」，而不是"发一条平仓指令" —— 账本本来就没有
+        // 这个标的时，这条决策的**可执行内容为零**。旧口径把它记成
+        // 「reduce_only：当前空仓 —— 该决策的本意是平仓，拒单（不开新仓）」，
+        // 实测单轮 1621 条（缺陷单 §1），把真正的执行失败淹掉。
+        //
+        // ⚠️ 判定放在 `blocked` 之后：本根刚被强平的标的仍按"不得重开"拒（那是**风险**
+        //    语义，不能因为"恰好空仓"就吞掉）。**持反向仓**的 `reduce_only` 不是空仓，
+        //    不落这里（它要真的平仓，见 `execute` 的反向分支）。
+        if cfg.target_portfolio
+            && d.reduce_only
+            && !self.pf.positions.contains_key(&d.ts_code)
+        {
+            self.ctr.target_noop_n += 1;
+            return Ok(());
+        }
         // 🔴 显式 `frac == 0` ⇒ **不开仓 + 计数**（语义见 `RunCounters::frac_zero_n`）。
         //    判定"会不会开/加新仓"用与 `execute()` 同源的 2 行规则：
         //    持反向仓 ⇒ 走平旧分支（不吃 frac，照常执行）；否则开/加 ⇒ 跳过。
@@ -2285,6 +2480,15 @@ impl BarExec<'_> {
                 // ⇒ 把它成交的名义额累加进去。`reduce`/`close` 不计（那是减仓，不是"兑现目标"）。
                 if d.weight.is_some() && (tr.action == "open" || tr.action == "increase") {
                     self.ctr.exposure.note_fill(tr.size * tr.price);
+                }
+                // 目标组合模式的两个方向计数（DEF-20261023-03 主体）：判据要回答
+                // "账本真的被调向目标了吗" —— 补了多少笔、减了多少笔都是证据。
+                if cfg.target_portfolio && d.weight.is_some() {
+                    match tr.action.as_str() {
+                        "open" | "increase" => self.ctr.target_increase_n += 1,
+                        "reduce" | "close" => self.ctr.target_reduce_n += 1,
+                        _ => {}
+                    }
                 }
                 // **未建模滑点暴露度**（老板 2026-10-24）：只在"平/减仓成交"上统计
                 // （开/加仓的滑点不是这条口径的产物；强平单另有 `--liq-trigger` 口径）。
@@ -2923,7 +3127,11 @@ fn open_by_weight(
         )));
     }
     // ---------- Δ ≤ 0：缺省拒单（契约 v7 已发布行为，逐字保留）----------
-    if !cfg.weight_rebalance {
+    //
+    // 🔴 `--target-portfolio`（DEF-20261023-03）把这一格从"拒单"变成"减到目标"：
+    //    目标组合模式的**定义**就是"超出目标的减、不足的补"，Δ≤0 拒单等于该模式不成立。
+    //    死区仍用 `rebalance_tol`（缺省 0 ⇒ 严格贴合）；`weight_rebalance` 的语义**不变**。
+    if !cfg.weight_rebalance && !cfg.target_portfolio {
         return Err(format!(
             "目标权重已满足（target {target:.2} ≤ 现有市值 {cur:.2}，weight {w}）"
         ));
@@ -3051,6 +3259,8 @@ mod tests {
             // `LegacyLiqFirst`（见 `close_uses_open_price_when_fill_first`）
             liq_order: rules::LiqOrder::FillFirst,
             violent_bar_threshold: 0.15,
+            // 目标组合重设模式：测试基线也走"关"（= 引入前行为）
+            target_portfolio: false,
         }
     }
 
@@ -6139,4 +6349,250 @@ mod tests {
         assert_eq!(flat.open_positions, 0);
         let _ = std::fs::remove_file(&tiers);
     }
+
+    // ══════════════════════════════════════════════════════════════════════════════
+    // DEF-20261023-03 主体：**目标组合重设模式**（`--target-portfolio`）
+    //
+    // 夹具复刻缺陷单 §1 的失真（40 只 / 多 20 空 20 / 每日换名单 / 目标下调），
+    // 三条判据各自能红：
+    //   ① **总敞口跟不住目标**：目标下调一半（1.0 → 0.5）时，缺省模式的 `Δ<0` 是**拒单**
+    //      ⇒ 账本停在 1.0，偏差 100%；打开模式后减到 0.5，偏差 ≈ 0。
+    //   ② 「reduce_only：当前空仓」：池外标的 `signal=0` 在缺省模式记拒单，开启后是 no-op。
+    //   ③ 「仓位已满」：**只在 `liquidation_enabled=false` 的场景里可见** —— 默认
+    //      `--liq-order fill_first` 会把"反向决策"提前到强平之前成交，同刻的平仓
+    //      本来就先跑完了，槽位压力被那一步吸收（诚实标注，不假装是模式的功劳）。
+    // ══════════════════════════════════════════════════════════════════════════════
+
+    /// 40 只横截面组合的夹具：多 20 / 空 20，等权 `weight=±0.025`（目标总敞口 = 1.0）。
+    ///
+    /// 时间轴 3 根 bar（00:00 / 00:01 / 00:02），价格恒定 100 ⇒ 撮合价与权益可手算。
+    /// * `00:00`：建仓 20 多（`L*`）+ 20 空（`S*`）；
+    /// * `00:01`：**换名单** —— 退 10 多 / 10 空、进 10 多 / 10 空（`B00..B19`，
+    ///   标的名排最前 ⇒ 旧排序里先开、先撞槽位）；外加 10 只**从未持有**的标的
+    ///   （`X*`）发 `reduce_only` 平仓 = 缺陷单的「reduce_only 当前空仓」类；
+    /// * `00:02`：**目标下调一半**（`weight` 0.025 → 0.0125，`action` 仍是目标方向）——
+    ///   目标总敞口 1.0 → 0.5。缺省模式下 40 条决策全是 `Δ<0` ⇒ 全部拒单，
+    ///   账本停在 1.0（偏差 100%）；目标组合模式减到 0.5。
+    fn xs_fixture() -> (Vec<String>, Vec<String>) {
+        let mut codes: Vec<String> = Vec::new();
+        for p in ["L", "S", "B"] {
+            for i in 0..20 {
+                codes.push(format!("{p}{i:02}USDT"));
+            }
+        }
+        for i in 0..10 {
+            codes.push(format!("X{i:02}USDT"));
+        }
+        let mut bars: Vec<String> = Vec::new();
+        for c in &codes {
+            // 4 根 bar：最后一根给 `00:02` 的决策当成交 bar（`fill_mode=next_open`
+            // 要求"严格晚于决策时刻"；只有 3 根时那批决策会落成「区间末端」拒单）
+            for m in ["00:00:00", "00:01:00", "00:02:00", "00:03:00"] {
+                bars.push(format!(
+                    "'{c}','2026-10-01 {m}',100.0,100.0,100.0,100.0,0,0"
+                ));
+            }
+        }
+        // decisions：(ts_code, time, action, weight, reduce_only)
+        let mut dec: Vec<String> = Vec::new();
+        // ① 建仓
+        for i in 0..20 {
+            dec.push(format!("'L{i:02}USDT','2026-10-01 00:00:00','buy',0.025,false"));
+            dec.push(format!("'S{i:02}USDT','2026-10-01 00:00:00','sell',0.025,false"));
+        }
+        // ② 换名单：退 10 多 / 10 空（目标方向写 0 + reduce_only ⇒ 平掉）
+        for i in 0..10 {
+            dec.push(format!("'L{i:02}USDT','2026-10-01 00:01:00','sell',0.0,true"));
+            dec.push(format!("'S{i:02}USDT','2026-10-01 00:01:00','buy',0.0,true"));
+        }
+        // ③ 新进 10 多 + 10 空
+        for i in 0..10 {
+            dec.push(format!("'B{i:02}USDT','2026-10-01 00:01:00','buy',0.025,false"));
+            dec.push(format!(
+                "'B{:02}USDT','2026-10-01 00:01:00','sell',0.025,false",
+                i + 10
+            ));
+        }
+        // ④ 池外标的 signal=0（从未持有 ⇒ 缺省口径"reduce_only 当前空仓"拒单）
+        for i in 0..10 {
+            dec.push(format!("'X{i:02}USDT','2026-10-01 00:01:00','sell',0.0,true"));
+        }
+        // ⑤ 目标下调一半（**目标方向协议**：action 写目标方向，weight 写新的目标权重）
+        for i in 10..20 {
+            dec.push(format!("'L{i:02}USDT','2026-10-01 00:02:00','buy',0.0125,false"));
+            dec.push(format!("'S{i:02}USDT','2026-10-01 00:02:00','sell',0.0125,false"));
+        }
+        for i in 0..20 {
+            let act = if i < 10 { "buy" } else { "sell" };
+            dec.push(format!("'B{i:02}USDT','2026-10-01 00:02:00','{act}',0.0125,false"));
+        }
+        (bars, dec)
+    }
+
+    /// `liquidation_on`：默认配置（`fill_first` 预成交生效）还是关掉强平的那一档。
+    fn xs_run(target_portfolio: bool, liquidation_on: bool) -> CryptoSummary {
+        let (bars, dec) = xs_fixture();
+        let bars_ref: Vec<&str> = bars.iter().map(String::as_str).collect();
+        let dec_ref: Vec<&str> = dec.iter().map(String::as_str).collect();
+        let (b, d) = fixture_dec_cols(
+            &bars_ref,
+            "ts_code, time, action, weight, reduce_only",
+            &dec_ref,
+        );
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        // 目标组合 40 只 + 槽位 40：**恰好够** —— 任何"新仓先开"都会撞上限
+        c.max_positions = 40;
+        // 杠杆 2x：`weight` 是**名义额**占权益的比例（与杠杆正交），目标总名义 1.0 ⇒
+        // 保证金占用 50%，不会因为"现金刚好用光"干扰本用例要验的**槽位**语义
+        //（lev=1 时 40×0.025 的名义额恰好吃掉全部现金，第 40 笔会撞"保证金不足"）
+        c.leverage = 2.0;
+        c.liquidation_enabled = liquidation_on;
+        c.target_portfolio = target_portfolio;
+        run(&store, &c).expect("run")
+    }
+
+    fn count_reason(s: &CryptoSummary, needle: &str) -> usize {
+        s.rejects.iter().filter(|r| r.reason.contains(needle)).count()
+    }
+
+    /// **判据①（红→绿）：账本跟住目标组合。**
+    ///
+    /// 目标下调一半（1.0 → 0.5）时：缺省模式的 `Δ<0` 是**拒单** ⇒ 账本停在 1.0（偏差 100%）；
+    /// 目标组合模式减到 0.5（偏差 ≈ 0，判据带 20%）。
+    ///
+    /// 能变红：把 `open_by_weight` 里的 `|| cfg.target_portfolio` 去掉 ⇒ 开启侧也停在 1.0；
+    /// 把减仓分支的 `pf.close` 去掉 ⇒ 同上。
+    #[test]
+    fn target_portfolio_tracks_target_exposure() {
+        let off = xs_run(false, true);
+        let on = xs_run(true, true);
+        // 目标总敞口 = Σ|w|×lev（每标的最近声明）⇒ 40 × 0.0125 = 0.5
+        for (label, s) in [("off", &off), ("on", &on)] {
+            let t = s.target_portfolio.ending_target_exposure;
+            assert!(
+                (t - 0.5).abs() < 1e-9,
+                "{label} 侧的目标总敞口应为 0.5（实测 {t}）"
+            );
+        }
+        let dev_off = off.target_portfolio.deviation.expect("目标非 0 ⇒ 有偏差值");
+        let dev_on = on.target_portfolio.deviation.expect("目标非 0 ⇒ 有偏差值");
+        assert!(
+            dev_off > 0.20,
+            "缺省模式的敞口偏差必须超出判据带（实测 {dev_off:.4}）—— 否则夹具没有区分力"
+        );
+        assert!(
+            dev_on <= sim_core::crypto::TARGET_PORTFOLIO_DEV_TOL,
+            "开启后敞口偏差 {dev_on:.4} 必须落在判据带 {} 内（target {:.4} / actual {:.4}）",
+            sim_core::crypto::TARGET_PORTFOLIO_DEV_TOL,
+            on.target_portfolio.ending_target_exposure,
+            on.target_portfolio.ending_actual_exposure
+        );
+        assert!(on.target_portfolio.within_20pct);
+        assert!(!off.target_portfolio.within_20pct);
+        // 能力证据：减仓真的发生过（不是"全 no-op 混过判据"）
+        assert!(
+            on.target_portfolio.reduce_n >= 40,
+            "40 只目标下调应产生 ≥40 笔减仓，实测 {}",
+            on.target_portfolio.reduce_n
+        );
+        // 缺省模式三个计数恒 0（既有 run 的产物只多一个全 0 块）
+        assert_eq!(
+            (off.target_portfolio.noop_n, off.target_portfolio.reduce_n,
+             off.target_portfolio.increase_n),
+            (0, 0, 0)
+        );
+        assert!(!off.target_portfolio.enabled);
+    }
+
+    /// **判据②（红→绿）：「reduce_only 当前空仓」拒单 → 无操作。**
+    ///
+    /// 能变红：去掉 `BarExec::run` 里那段 `target_portfolio && reduce_only && 空仓` 的
+    /// 早返回 ⇒ 开启侧重新出现 10 条该拒单。
+    #[test]
+    fn target_portfolio_turns_flat_close_into_noop() {
+        let off = xs_run(false, true);
+        let on = xs_run(true, true);
+        assert_eq!(
+            count_reason(&off, "reduce_only：当前空仓"),
+            10,
+            "缺省模式：10 只池外标的各一条「reduce_only 当前空仓」（缺陷单的 1621 类）"
+        );
+        assert_eq!(
+            count_reason(&on, "reduce_only：当前空仓"),
+            0,
+            "目标组合模式：空仓上的平仓是**无操作**，不是拒单"
+        );
+        assert_eq!(on.target_portfolio.noop_n, 10, "10 条应记进 noop_n");
+    }
+
+    /// **判据③（红→绿）：「仓位已满」拒单 → 0（先净减、后净增）。**
+    ///
+    /// ⚠️ 必须在 `liquidation_enabled=false` 这一档验：默认 `fill_first` 会把反向决策
+    /// 提前到强平之前成交，同刻平仓本来就先跑完了 ⇒ 槽位压力被那一步吸收，**两种模式都是 0**
+    /// （下面也断言了这一点，免得读者以为"默认配置下也是模式修好的"）。
+    ///
+    /// 能变红：把 `reorder_target_portfolio` 的调用去掉 ⇒ 开启侧出现 10 条「仓位已满」。
+    #[test]
+    fn target_portfolio_orders_reduces_before_increases() {
+        // 默认配置（fill_first 预成交）：槽位压力已被预成交吸收 ⇒ 两侧都 0
+        let off_liq = xs_run(false, true);
+        let on_liq = xs_run(true, true);
+        assert_eq!(
+            count_reason(&off_liq, "仓位已满"),
+            0,
+            "默认 fill_first 下同刻平仓已先跑完 ⇒ 缺省也不该有「仓位已满」"
+        );
+        assert_eq!(count_reason(&on_liq, "仓位已满"), 0);
+
+        // 关掉强平（无预成交）：旧排序把新开的 `sell` 排在同刻平仓之前 ⇒ 撞槽位
+        let off = xs_run(false, false);
+        let on = xs_run(true, false);
+        assert_eq!(
+            count_reason(&off, "仓位已满"),
+            10,
+            "缺省排序下 10 笔新空单先开、槽位不够（实测 {:?}）",
+            off.rejects.iter().map(|r| r.reason.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            count_reason(&on, "仓位已满"),
+            0,
+            "目标组合模式先净减后净增 ⇒ 腾出的槽位当根复用（实测 {:?}）",
+            on.rejects.iter().map(|r| r.reason.clone()).collect::<Vec<_>>()
+        );
+        // 两种模式都要真的开出 40 只（不是"少开几笔所以不撞上限"）
+        assert_eq!(on.open_positions, 40);
+    }
+
+    /// **判据③（零回归）：缺省（不传 `--target-portfolio`）⇒ 与引入本模式之前逐位相同。**
+    ///
+    /// 做法：把缺省跑法的**全部可观测输出**冻成字面量。任何"顺手改了缺省路径"的改动都会红。
+    #[test]
+    fn target_portfolio_off_is_bit_identical() {
+        let s = xs_run(false, true);
+        // 成交 40（建仓）+ 20（换名单平旧）+ 20（新进） = 80；目标下调那一批 40 条全拒
+        assert_eq!(s.trades.len(), 80, "缺省成交笔数冻结");
+        // 拒单：10（reduce_only 空仓）+ 40（目标已满足，Δ<0） = 50
+        assert_eq!(s.rejects.len(), 50, "缺省拒单笔数冻结");
+        assert_eq!(
+            count_reason(&s, "目标权重已满足"),
+            40,
+            "缺省模式：目标下调 = 拒单（契约 v7 已发布行为，逐字保留）"
+        );
+        assert_eq!(s.open_positions, 40, "缺省末态持仓只数冻结（敞口停在 1.0）");
+        // 价格恒定 ⇒ 无浮盈 ⇒ 权益 = 本金 − 手续费（逐点精确，不靠近似）
+        let eq_wo_fee = 100_000.0 - s.fees_total;
+        assert!(
+            s.equity.iter().all(|e| (e.2 - eq_wo_fee).abs() < 1e-6),
+            "价格恒定 ⇒ 权益应恒为 本金−手续费 {eq_wo_fee}：{:?}",
+            s.equity
+        );
+        // 末态实际敞口 = 1.0（= 建仓时的目标）—— 目标下调后**没有跟上**
+        assert!(
+            (s.target_portfolio.ending_actual_exposure - 1.0).abs() < 1e-3,
+            "缺省末态实际敞口应为 1.0（实测 {}）",
+            s.target_portfolio.ending_actual_exposure
+        );
+    }
+
 }

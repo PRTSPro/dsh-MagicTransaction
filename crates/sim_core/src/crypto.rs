@@ -360,6 +360,15 @@ pub const VIOLENT_BAR_THRESHOLD: f64 = 0.15;
 pub const EXPOSURE_RATIO_UNUSABLE: f64 = 0.2;
 pub const EXPOSURE_RATIO_LOW: f64 = 0.5;
 
+/// **目标组合重设模式**的判据带（缺陷单 DEF-20261023-03 判据①的原文阈值）：
+/// `|实际总敞口 / 目标总敞口 − 1| ≤ 0.20` ⇒ 视为"账本已经跟住目标组合"。
+///
+/// 为什么是 0.20：缺陷单 §6 原文（"总敞口与目标偏差 < 20%"），**由出单方给定**，
+/// 不是本仓调出来的数 —— 改它等于改判据，必须走缺陷单 D6 的"判据指纹"流程。
+/// 放在口径层是因为它要被**两处**引用：引擎判级（`TargetPortfolioStats::build`）与
+/// 产物回显（`main.rs` 的 `crypto.target_portfolio.dev_tol`），两边必须是同一个数。
+pub const TARGET_PORTFOLIO_DEV_TOL: f64 = 0.20;
+
 /// 年化天数：加密 7×24 → **365**（A 股是 244，两者不可混用）
 pub const BARS_PER_YEAR: u32 = 365;
 /// 一天的 1m bar 数：1440（A 股是 240）

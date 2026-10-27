@@ -383,8 +383,19 @@ struct BacktestArgs {
     /// **缺省 false ⇒ 既有 run 逐位不变**（判据：`verify repro` 结构多重集全等）。
     weight_rebalance: bool,
     /// 加密：再平衡死区（占权益比例）—— `|目标−现有|/权益 ≤ 该值` ⇒ 不动手（no-op）。
-    /// 只在 `--weight-rebalance` 打开时有意义；缺省 0 = 严格贴合目标。
+    /// 只在 `--weight-rebalance` 或 `--target-portfolio` 打开时有意义；缺省 0 = 严格贴合目标。
     rebalance_tol: f64,
+    /// 加密：**目标组合重设模式**（缺陷单 DEF-20261023-03 的主体，2026-10-27）。
+    ///
+    /// 引擎的仓位语义是"目标方向 + 一个 frac/weight，动作只在信号边沿产生"，
+    /// 表达不了"每日重排的横截面组合"。打开后**账本口径**地调向目标组合：
+    /// 对带 `weight` 的决策 `Δ = 权益×|w|×notional_lev − 当前同向市值`，
+    /// `Δ>0` 补、`Δ<0` 减、`|Δ|/权益 ≤ rebalance_tol` 不动手；同一时刻的一批决策
+    /// **先净减、后净增**（腾出的槽位当根复用）；`reduce_only` 在空仓上**无操作**而非拒单。
+    ///
+    /// 🔴 **不放宽 `max_positions`**（老板 2026-10-26 决策：红线③不自治）。
+    /// **缺省 false ⇒ 与引入前逐位相同**（引擎侧所有新分支都在开关之内）。
+    target_portfolio: bool,
     /// `--weight-rebalance` / `--rebalance-tol` 是否**显式给过**（异域见到即拒，
     /// 与其它域专属旗标同规矩：参数被静默吃掉 = 结论变了却无信号）
     /// A 股：成本覆盖四件套（佣金率 / 最低佣金 / 印花税 / 滑点 bp）。None = 用
@@ -525,6 +536,7 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         // 目标权重双向（DEF-20261022-18）：缺省关 = 既有行为
         weight_rebalance: false,
         rebalance_tol: 0.0,
+        target_portfolio: false,
         // 显式标记一律从 false 起 —— 只有解析到该旗标才置位（见结构体上的说明）
         no_roll: false,
         // 换月价差缺省**开**（把连续码拼接点的假收益改回真值；见 FutCfg::roll_cost）
@@ -842,6 +854,10 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 }
                 a.rebalance_tol = r;
             }
+            // 目标组合重设模式（DEF-20261023-03 主体，2026-10-27）：加密专属，异域见到即拒。
+            // 打开后 `weight` 决策按"账本调向目标组合"执行（超出减、不足补），
+            // 且同刻一批决策**先净减后净增**（腾槽位）；死区用 `--rebalance-tol`。
+            "--target-portfolio" => a.target_portfolio = true,
             // 逐符号维持保证金档位 + 强平清算费表（2026-10-15 D-MMR / D-LIQFEE）
             "--maint-tiers" => a.maint_tiers = take(&mut i, "--maint-tiers")?,
             // ---------- 杠杆/强平口径加固（2026-10-23，P0/P1） ----------
@@ -1426,6 +1442,16 @@ static FLAG_SPECS: &[FlagSpec] = &[
         crypto: true,
         fut: false,
         probe: Some("0.01"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--target-portfolio",
+        names: &["--target-portfolio"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: None,
         pre: &[],
         note: "",
     },
@@ -2209,6 +2235,8 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         // 目标权重双向（DEF-20261022-18，2026-10-23）：缺省关 ⇒ 既有 run 逐位不变
         weight_rebalance: a.weight_rebalance,
         rebalance_tol: a.rebalance_tol,
+        // 目标组合重设模式（DEF-20261023-03 主体）：缺省关 ⇒ 既有 run 逐位不变
+        target_portfolio: a.target_portfolio,
         funding_rate: a.funding_rate,
         funding: if a.funding.is_empty() {
             None
@@ -2447,6 +2475,28 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 "noop_n": s.rebalance_noop_n as u64,
                 // 由 weight 下移产生的**减仓**成交数（`reduce`/`close`）—— 能力真的生效的证据
                 "reduce_n": s.rebalance_reduce_n as u64,
+            },
+            // 🔴 **目标组合重设模式**（DEF-20261023-03 主体，`--target-portfolio`）：
+            // `enabled=false`（缺省）时本块**全 0 / null** ⇒ 既有 run 的产物只多一个"全 0"块。
+            // 判据（缺陷单 §6）：`deviation ≤ dev_tol`（缺省 0.20）⇒ 账本跟住了目标组合；
+            // `noop_n` = "不在目标里 ⇒ 平"但空仓的**无操作**条数（旧口径下是
+            // 「reduce_only：当前空仓」拒单，实测单轮 1621 条）。
+            "target_portfolio": {
+                "enabled": s.target_portfolio.enabled,
+                "tol": s.target_portfolio.tol,
+                "dev_tol": s.target_portfolio.dev_tol,
+                "noop_n": s.target_portfolio.noop_n as u64,
+                "reduce_n": s.target_portfolio.reduce_n as u64,
+                "increase_n": s.target_portfolio.increase_n as u64,
+                "ending_target_exposure": sim_core::fmt::round_n(
+                    s.target_portfolio.ending_target_exposure, 6),
+                "ending_actual_exposure": sim_core::fmt::round_n(
+                    s.target_portfolio.ending_actual_exposure, 6),
+                // 目标为 0 ⇒ null（"没有目标"与"偏差 0"是两件事）
+                "deviation": s.target_portfolio.deviation
+                    .map(|v| sim_core::fmt::round_n(v, 6)),
+                "within_20pct": s.target_portfolio.within_20pct,
+                "order_rule": "同一成交时刻的一批决策：净减少敞口先跑、净增加随后（腾出的槽位当根复用）",
             },
 
             // 🔴 由**账本末态**直接给（2026-10-02 审查 CE-07 修）：
@@ -3527,6 +3577,8 @@ mod fmt {
                 "--maint-tiers|C",
                 "--weight-rebalance|C",
                 "--rebalance-tol|C",
+                // DEF-20261023-03 主体（目标组合重设模式）：加密专属
+                "--target-portfolio|C",
                 "--liq-fee-fallback|C",
                 "--liq-partial|C",
                 "--liq-partial-buffer|C",
@@ -3571,7 +3623,7 @@ mod fmt {
                 "支持矩阵与冻结指纹不符 ——\n  表里新增/改动：{added:?}\n  指纹里有而表里没有：{removed:?}\n\
                  （真要改支持面 ⇒ 同时改 `FLAG_SPECS` 与 `FROZEN`，并在缺陷单/文档里说明理由）"
             );
-            assert_eq!(want.len(), 55, "冻结矩阵条目数变了");
+            assert_eq!(want.len(), 56, "冻结矩阵条目数变了");
         }
 
         /// **反漂移判据（另一半）**：解析层 match 臂里出现的每个 `--flag` 字面量都必须
