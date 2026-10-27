@@ -344,7 +344,7 @@ GATES = [
     # 本域跑快档（13.5s / 实测）；`replay_parity` 需要对拍制品，留在 `--with-parity` 手工档。
     ("加密实盘测试（快档）", [str(ROOT / "apps" / "live_crypto" / "tests" / "run_all.py")],
      str(ROOT / "apps" / "live_crypto" / "tests"),
-     "加密实盘 13 个用例文件 + replay_parity 合成 bars 自测（14 例/~28s）：目标语义/轮级闸/cid/对账窗/soak/selfcheck/bars缓存/流动性/数量量化/引擎vs策略SQL，任一红即域红", True),
+     "加密实盘 14 个用例文件 + replay_parity 合成 bars 自测（15 例/~36s）：目标语义/轮级闸/cid/对账窗/soak/selfcheck/bars缓存/流动性/数量量化/引擎vs策略SQL，任一红即域红", True),
     ("Rust 四环 test", [str(ROOT / "scripts" / "md_tools" / "build.py"), "test", "--release"],
      str(ROOT), "md_tools/sim_train_rs/sim_core/strategy_rs 全量单测", True),
     ("Rust lint 门 clippy", [str(ROOT / "scripts" / "md_tools" / "build.py"), "clippy", "--release"],
