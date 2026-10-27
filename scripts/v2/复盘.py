@@ -831,6 +831,183 @@ def scan_text_encoding(root: Path) -> list:
     return bad
 
 
+#: 🔴 2026-10-28 新增：**护栏放宽必须留痕**（`[night-auth]` + 原判据→新判据→回滚命令）。
+#: 起因（当场抓到的实例）：`6fa282c`（subject = `fix(crypto-tests): live_dryrun 三处"自己造的假象"`）
+#: 把两处与主题无关的高危修复扫进同一个提交：`派生频率落地.py`（DEF-20261028-02 真 bug）**和**
+#: `t5_业务层.py` 新增 `_BOARD_SIGNED = {".BJ": ("KE-004", "2026-11-22")}`（**放宽判据 = 红线**）。
+#: 提交正文**一个字都没提** t5、没有 `[night-auth]`、没有回滚命令 ⇒ 复盘想回答"护栏有没有变"
+#: 时，只能靠人逐个 diff 去翻 —— 而"安全边界不许由被约束者自己松绑"的前提是**松绑看得见**。
+#: 判据只认两种"放宽通道"（精度优先，避免把"变严"误判成放宽）：
+#:   ① 判据/落地代码里**新增**的豁免白名单常量（名字含 SIGNED/KNOWN/EXEMPT/ALLOW/WHITELIST/ACCEPTED）；
+#:   ② 缺口类登记文件（`_state\判据\已知异常.json` / `_state\缺口账本\*` / `_state\原始层\已接受缺口.json`）
+#:      里**新增**的任意行（登记一条就能把红降成 WARN，见 IMP-20261019-07）。
+#: 留痕要求：subject 含 `[night-auth]`，或正文同时含「回滚」与「原判据/新判据」。
+#: 时效口径（新单先生效）：**24 小时内 = FAIL**（当场违规，必须立刻补留痕）；更早 = WARN（存量，逐条追溯）。
+RELAX_CONST_RE = re.compile(
+    r"^\+\s*(?:_)?[A-Z][A-Z0-9_]*"
+    r"(?:SIGNED|KNOWN|EXEMPT|EXEMPTIONS|ALLOW|WHITELIST|ALLOWLIST|ACCEPTED)"
+    r"\s*(?::[^=\n]+)?=\s*\{")
+RELAX_LEDGER_FILES = ("_state/判据/已知异常.json", "_state/原始层/已接受缺口.json")
+RELAX_LEDGER_PREFIXES = ("_state/缺口账本/",)
+TRACE_SUBJECT = "[night-auth]"
+
+
+def scan_relax_trace(root: Path, days: int = 14, fresh_hours: int = 24) -> list:
+    """扫近 `days` 天提交：**放宽判据/登记缺口**的改动有没有留痕？→ `[{hash,time,subject,why,fresh}]`。
+
+    只读（`git log`/`git show`），不改任何东西。判据本身的理由见 `RELAX_CONST_RE` 上方注释。
+    留痕的两种合法形态：① 该提交自带 `[night-auth]`（或正文写全 回滚 + 原判据/新判据）；
+    ② 事后补一条**追溯**提交，正文含「补留痕/追溯留痕」并点名原 hash（披露可以晚，但不能没有）。
+    """
+    if not (root / ".git").exists():
+        return []
+    try:
+        p = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=false", "log",
+                            "--no-merges", "--since=%d days ago" % int(days),
+                            "--date=format:%Y-%m-%d %H:%M",
+                            "--pretty=format:\x01%h\x1f%ad\x1f%s\x1f%b\x1e", "--", "."],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=180)
+        # 第二次调用专取「每个提交改了哪些文件」：`--name-only` 的路径跟在提交头**之后**，
+        # 与 `%b` 混在同一段里无法区分 ⇒ 必须单独一次调用（用 `\x01` 当记录分隔符，路径在头行之后）。
+        p2 = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=false", "log",
+                             "--no-merges", "--since=%d days ago" % int(days),
+                             "--name-only", "--pretty=format:\x01%h", "--", "."],
+                            capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", timeout=180)
+    except Exception:                                                   # noqa: BLE001
+        return []
+    if p.returncode != 0:
+        return []
+    paths_by_hash: dict = {}
+    for chunk in (p2.stdout or "").split("\x01"):
+        if not chunk.strip():
+            continue
+        lines = [x.strip() for x in chunk.splitlines() if x.strip()]
+        if not lines:
+            continue
+        paths_by_hash[lines[0]] = [x.replace("\\", "/") for x in lines[1:]]
+    recs = []
+    for rec in (p.stdout or "").split("\x1e"):
+        # ⚠️ 只能 strip 换行：Python 把 `\x1c`~`\x1f` 也当空白，用 `rec.strip()` 会把
+        #    分隔符吃掉 ⇒ 空 body 的提交只剩 3 段、被下面的长度检查静默跳过（2026-10-28 自检抓到）。
+        rec = rec.strip("\n\r")
+        if not rec.strip():
+            continue
+        parts = rec.split("\x1f")
+        if len(parts) < 3:
+            continue
+        parts += [""] * (4 - len(parts))
+        h = parts[0].strip().lstrip("\x01")
+        tm, subj, body = parts[1].strip(), parts[2].strip(), parts[3]
+        paths = paths_by_hash.get(h) or []
+        recs.append((h, tm, subj, body, paths))
+    # 第一遍：算出「已披露」集合（两种合法形态）：
+    #   ① 该提交自带 `[night-auth]`（或正文写全 回滚 + 原判据/新判据）；
+    #   ② 事后补一条**追溯**提交（正文含「补留痕/追溯留痕」并点名原 hash）；
+    #   ③ 窗口内**有带留痕的提交改过同一批文件**（同一处放宽已被披露过 —— 实测形态：
+    #      `6fa282c` 把 t5 的放宽扫进无关提交，3 分钟后另一会话的 `[night-auth]` 提交把 t5 写清楚了）。
+    covered: set = set()
+    traced_paths: set = set()
+    for h, _tm, subj, body, paths in recs:
+        traced = (TRACE_SUBJECT in subj or TRACE_SUBJECT in body
+                  or ("回滚" in body and ("原判据" in body or "新判据" in body)))
+        if traced:
+            covered.add(h)
+            traced_paths.update(paths)
+        _txt = subj + "\n" + body
+        if "留痕" in _txt:
+            covered.add(h)
+            for other in re.findall(r"\b[0-9a-f]{7,40}\b", _txt):
+                covered.add(other)
+    out = []
+    now = datetime.now()
+    for h, tm, subj, body, paths in recs:
+        if h in covered:
+            continue
+        # 只看"可能是放宽通道"的文件，避免对每个提交都跑一次 git show（14 天窗口下会慢一个量级）
+        if not any(_relax_candidate_path(x) for x in paths):
+            continue
+        why, tgt = _relax_reason(root, h)
+        if not why or tgt in traced_paths:
+            continue
+        try:
+            age_h = (now - datetime.strptime(tm, "%Y-%m-%d %H:%M")).total_seconds() / 3600.0
+        except ValueError:
+            age_h = 9999.0
+        out.append({"hash": h, "time": tm, "subject": subj[:100], "why": why,
+                    "fresh": age_h <= float(fresh_hours)})
+    return out
+
+
+def _relax_candidate_path(p: str) -> bool:
+    """该路径是否属于"可能写豁免/登记"的文件（粗筛，只用来省 git show 的次数）。"""
+    q = p.replace("\\", "/")
+    return (q.startswith("scripts/v2/") and q.endswith(".py")) or \
+        any(q.endswith(f) for f in RELAX_LEDGER_FILES) or \
+        any(q.startswith(pre) for pre in RELAX_LEDGER_PREFIXES)
+
+
+def _relax_reason(root: Path, h: str) -> tuple:
+    """该提交是否属"放宽通道"写入？是则返回 `(一句理由, 命中文件路径)`，否则 `("", "")`。"""
+    try:
+        p = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=false",
+                            "show", "--unified=0", "--format=",
+                            "--no-color", h],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=120)
+    except Exception:                                                   # noqa: BLE001
+        return "", ""
+    if p.returncode != 0:
+        return "", ""
+    cur = ""
+    hits = []
+    for ln in (p.stdout or "").splitlines():
+        if ln.startswith("diff --git "):
+            cur = ln.rsplit(" b/", 1)[-1].strip().strip('"')
+            continue
+        if not ln.startswith("+") or ln.startswith("+++"):
+            continue
+        norm = cur.replace("\\", "/")
+        if any(norm.endswith(f) for f in RELAX_LEDGER_FILES) or \
+                any(norm.startswith(pre) for pre in RELAX_LEDGER_PREFIXES):
+            # 缺口登记：**新增**一行就是一次"把红降级"的动作，必须留痕
+            if ln.strip() not in ("+", "+]", "+}", "+[", "+{}"):
+                hits.append(("缺口登记 %s" % norm.split("/")[-1], norm))
+                break
+            continue
+        if RELAX_CONST_RE.match(ln):
+            hits.append(("新增豁免白名单 %s" % (norm.split("/")[-1] or "?"), norm))
+            break
+    return hits[0] if hits else ("", "")
+
+
+def git_activity(root: Path, minutes: int = 90) -> dict:
+    """近 `minutes` 分钟**有没有别的会话在写**（并发写者提示）。
+
+    🔴 为什么需要（2026-10-28 实测）：`体检` 03:01 报「脏 0 项」，03:05 同一棵树上就有 7 项脏 ——
+    另一个会话正在 2~3 分钟一个提交地推 `apps/live_crypto`。读数本身没错，**错在它被当成"干净"**。
+    工作树判据是**快照**，多会话共享同一工作树时（本机常态）必须把"此刻有人在写"一并报出。
+    """
+    if not (root / ".git").exists():
+        return {"available": False}
+    try:
+        p = subprocess.run(["git", "-C", str(root), "log", "--no-merges",
+                            "--since=%d minutes ago" % int(minutes),
+                            "--date=format:%H:%M", "--pretty=format:%h|%ad|%s", "-n", "50"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=60)
+    except Exception:                                                   # noqa: BLE001
+        return {"available": False}
+    if p.returncode != 0:
+        return {"available": False}
+    rows = [x for x in (p.stdout or "").splitlines() if "|" in x]
+    if not rows:
+        return {"available": True, "n": 0, "latest": "", "latest_subject": ""}
+    h, t, s = rows[0].split("|", 2)
+    return {"available": True, "n": len(rows), "latest": t, "latest_subject": s[:80]}
+
+
 def scan_git(root: Path, d: str) -> dict:
     nxt = (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
     if not (root / ".git").exists():
@@ -2159,6 +2336,22 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
         fails.append("subprocess `text=True` 缺 `encoding=` 共 %d 处（locale 解码会在 _readerthread 里炸，"
                      "主流程只看到空读数）：%s ⇒ 补 `encoding=\"utf-8\", errors=\"replace\"`"
                      % (len(enc_bad), "｜".join(enc_bad[:5])))
+    # ⑲ 护栏放宽**留痕**判据（2026-10-28 新增）：见 scan_relax_trace() 的 docstring。
+    #    24h 内 = FAIL（当场违规必须立刻补 `[night-auth]` 或 revert）；更早 = WARN（存量逐条追溯）。
+    #    ⚠️ 这条是**变严**：它不禁止放宽，只要求"放宽看得见"（原判据→新判据→为什么→回滚命令）。
+    relax = scan_relax_trace(root)
+    _rf = [x for x in relax if x["fresh"]]
+    _ro = [x for x in relax if not x["fresh"]]
+    for x in _rf:
+        fails.append("护栏放宽**没有留痕**（24h 内）：%s「%s」%s ⇒ 立刻补一条 `[night-auth]` commit"
+                     "（正文写 原判据→新判据→为什么→回滚命令），或 revert"
+                     % (x["hash"], x["subject"], x["why"]))
+    if _ro:
+        warns.append("护栏放宽**存量无留痕** %d 条（>24h）：%s ⇒ 逐条追溯补留痕（别让放宽只存在于 diff 里）"
+                     % (len(_ro), "｜".join("%s「%s」（%s）" % (x["hash"], x["subject"], x["why"])
+                                            for x in _ro[:3])))
+    # ⑳ 并发写者（2026-10-28 实测：03:01 报「脏 0 项」，03:05 同树 7 项脏 —— 另一会话在推）
+    act = git_activity(root)
     n_open = sum(1 for x in items if x.get("status") == "open")
     n_appr = sum(1 for x in items if (x.get("kind") or "track") == "approved" and x.get("status") == "open")
     info = {"root": str(root), "self_test": {"rc": st_rc, "fails": st_fail},
@@ -2169,6 +2362,9 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
                     "by_repo": gs.get("by_repo") or {},
                     "crossday": (gs.get("dirty_crossday") or [])[:10]},
             "enc_antipattern": enc_bad[:10],
+            "relax_trace": {"n": len(relax), "fresh": [x["hash"] for x in _rf],
+                            "items": relax[:8]},
+            "git_activity": act,
             "closeout": co, "track_overdue": {k: to[k] for k in
                                               ("days", "stale_days", "n_track_open", "n_overdue",
                                                "n_stale", "rate", "stale_rate", "by_severity")},
@@ -2198,6 +2394,15 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
                 "，".join("%s=%s" % (k, v) for k, v in (gs.get("by_repo") or {}).items()) or "主仓 only")))
         print("  ④d 子进程编码反模式（text=True 缺 encoding=）：%s" % (
             "0 处" if not enc_bad else "**%d 处**：%s" % (len(enc_bad), "｜".join(enc_bad[:3]))))
+        print("  ④e 护栏放宽留痕：%s" % (
+            "0 条" if not relax else "**%d 条无留痕**（%d 条 ≤24h 判红）：%s" % (
+                len(relax), len(_rf),
+                "｜".join("%s「%s」" % (x["hash"], x["subject"][:40]) for x in relax[:3]))))
+        print("  ④f 并发写者：%s" % (
+            "读不到（非 git 仓）" if not act.get("available")
+            else ("近 90 分钟**无**提交 ⇒ 工作树读数可当稳定" if not act.get("n")
+                  else "近 90 分钟 **%d 条**提交（最新 %s「%s」）⇒ 工作树读数只是**快照**，"
+                       "别把「脏 0 项」当「没人写」" % (act["n"], act["latest"], act["latest_subject"]))))
         for f in fails:
             print("  ✗ " + f)
         for w in warns:
@@ -2596,6 +2801,64 @@ def self_test() -> tuple:
         chk("㉓ text=True 缺 encoding 的调用必须被抓（正例）",
             len(_hits) == 1 and _hits[0].startswith("scripts/v2/bad.py"), str(_hits))
         chk("㉓ 带 encoding 的调用不得误报（负例）", all("good.py" not in h for h in _hits), str(_hits))
+
+        # ㉔ **护栏放宽必须留痕**（2026-10-28 新增；现场 = `6fa282c` 把 t5 的 `_BOARD_SIGNED`
+        #    扫进一个 subject 写「live_dryrun 三处假象」的提交，正文一字未提 ⇒ 护栏放宽在账面上不可见）。
+        #    正例：加了白名单常量又没有 `[night-auth]` ⇒ 必报；负例：带 `[night-auth]`、以及
+        #    "只加了普通代码（没有任何豁免常量）"⇒ 都不许误报。
+        if shutil.which("git"):
+            rfix = tmp / "relaxfix" / "scripts" / "v2" / "质检"
+            rfix.mkdir(parents=True, exist_ok=True)
+            repo = tmp / "relaxfix"
+
+            def _gc(msg: str, path: Path, content: str) -> None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "-A"], capture_output=True, timeout=60)
+                subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                                "commit", "-q", "-m", msg], capture_output=True, timeout=60)
+
+            subprocess.run(["git", "init", "-q", str(repo)], capture_output=True, timeout=60)
+            _gc("chore: 初始化", repo / "README.md", "x\n")
+            # 正例①：无留痕地新增豁免白名单
+            _gc("fix(crypto): 演练工具三处假象",
+                rfix / "t5_业务层.py",
+                "_BOARD_SIGNED = {'.BJ': ('KE-004', '2026-11-22')}\n")
+            _rl1 = scan_relax_trace(repo)
+            chk("㉔ 无留痕地新增豁免白名单 ⇒ 必须报出（正例）",
+                len(_rl1) == 1 and "白名单" in _rl1[0]["why"] and _rl1[0]["fresh"] is True,
+                str(_rl1)[:240])
+            _bad_hash = _rl1[0]["hash"] if _rl1 else ""
+            # 负例①：同一文件随后有一条带 [night-auth] 的提交 ⇒ 该处放宽已被披露，不再报
+            _gc("[night-auth] fix(qc): t5 已签字豁免（红线）",
+                rfix / "t5_业务层.py",
+                "_BOARD_SIGNED = {'.BJ': ('KE-004', '2026-11-22')}\n_OTHER = {'.SH': ('KE-9', '2026-12-01')}\n")
+            chk("㉔ 同文件的放宽随后被 [night-auth] 提交披露 ⇒ 原提交不再报（负例，实测形态）",
+                all(x["hash"] != _bad_hash for x in scan_relax_trace(repo)),
+                str(scan_relax_trace(repo))[:240])
+            # 负例②：只是普通代码追加（没有任何豁免常量）⇒ 不报
+            _gc("fix(qc): 收紧判据（变严不需要留痕）", rfix / "t6.py", "fails.append('x')\n")
+            chk("㉔ 变严类改动不得被当成放宽（负例，防红墙）",
+                all("t6" not in x["why"] and "收紧" not in x["subject"]
+                    for x in scan_relax_trace(repo)), str(scan_relax_trace(repo))[:200])
+            # 正例②：缺口登记文件新增一行 = 一次把红降级的动作 ⇒ 必须留痕
+            _gc("data: 登记公告缺口",
+                repo / "_state" / "缺口账本" / "ann.json",
+                '{"k": "2026-08-25", "missing": 5, "accepted": true}\n')
+            _rl2 = scan_relax_trace(repo)
+            _gap_hash = [x["hash"] for x in _rl2 if "缺口登记" in x["why"]]
+            chk("㉔ 缺口登记新增一行而没留痕 ⇒ 必须报出（正例②）",
+                len(_gap_hash) == 1, str(_rl2)[:240])
+            # 负例③：事后补一条**追溯**提交（正文含「追溯留痕」+ 点名原 hash）⇒ 该条不再报
+            _gc("chore(qc): 追溯留痕 —— 补 %s 的护栏放宽说明" % (_gap_hash[0] if _gap_hash else "-"),
+                rfix / "t6.py", "fails.append('y')\n")
+            chk("㉔ 事后追溯留痕点名原 hash ⇒ 原提交不再报（披露可以晚，不能没有）",
+                all(x["hash"] not in _gap_hash for x in scan_relax_trace(repo)),
+                str(scan_relax_trace(repo))[:240])
+            chk("㉔ 并发写者读数：近 90 分钟有提交 ⇒ n>0（工作树读数是快照）",
+                git_activity(repo)["n"] >= 1, str(git_activity(repo))[:160])
+        else:
+            chk("㉔ git 不可用 ⇒ 跳过（不误报）", True, "no git")
 
         # ⑲ **会话收尾自己的 git 读数**（2026-10-22 复盘实测的第二个空壳判据）：
         #    `build_wrap` 原实现从 `证据.json` 取 `dev.git.dirty`，而口径顺序是

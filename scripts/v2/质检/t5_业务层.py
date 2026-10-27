@@ -206,7 +206,7 @@ def board_missing_fail(b: int, a: int, registered: bool) -> bool:
     return False
 
 
-#: 🔴 2026-10-28（DEF-20261028-02）：**老板已签字的整板缺口**，带**到期日** —— 到期自动恢复判红。
+#: 🔴 2026-10-28（DEF-20261028-03）：**老板已签字的整板缺口**，带**到期日** —— 到期自动恢复判红。
 #    KE-004（`_state\判据\已知异常.json`）：北交所（.BJ）分钟数据 2026-09-21 起整板断更 =
 #    **源侧能力缺口**（腾讯 m1 不覆盖 BJ / `east_m1` 连接被拒 / `tdx_bars` 协议失效），
 #    老板 2026-10-23 签 `accepted`，复查日 **2026-11-22**。
@@ -342,7 +342,7 @@ def self_test():
         and board_missing_fail(343, 300, False) is False,    # 停牌噪声：不红
         f"零/已登记={board_missing_fail(343, 0, True)}、60/已登记="
         f"{board_missing_fail(343, 60, True)}、60/未登记={board_missing_fail(343, 60, False)}")
-    # ⑥h DEF-20261028-02：**老板已签字的整板缺口**只报 WARN，且到期自动恢复判红
+    # ⑥h DEF-20261028-03：**老板已签字的整板缺口**只报 WARN，且到期自动恢复判红
     _d_ok, _d_late = _date(2026, 10, 28), _date(2026, 11, 23)
     _s1 = board_signed_ok("BJ", _d_ok)
     chk("⑥h 签字豁免：KE-004 未到期 ⇒ 豁免（老板 2026-10-23 签 accepted）",
@@ -371,7 +371,7 @@ def main():
         "SELECT MAX(trade_date) FROM biz.import_log WHERE freq='1min'").fetchone()[0]
     fl = fact_last_day()
     pendings = []          # DEF-20261019-05：PENDING（未到派生时点）—— 不算红，但必须显式打印
-    warns = []             # DEF-20261028-02：**已签字接受**的已知缺口 —— 报 WARN，不判红
+    warns = []             # DEF-20261028-03：**已签字接受**的已知缺口 —— 报 WARN，不判红
     if fl and one_max and fl > one_max.strftime("%Y-%m-%d"):
         # 🔴 2026-10-27（缺陷单 DEF-20261019-05）：**区分「未到派生时点」与「派生已跑但仍落后」**。
         #   旧实现无条件 fails.append ⇒ 23:00 档（派生族 01:30 才跑）每晚必红，读数与真事故**一模一样**

@@ -225,7 +225,7 @@ def insert_chunk(con, freq, tab, n, lo, hi, date_expr, day_dates):
     con.execute("BEGIN TRANSACTION")
     try:
         # ① 源侧应有（同一条 SQL 外包 count；不另写一份分桶逻辑 ⇒ 不会口径漂移）
-        # 🔴 2026-10-28（DEF-20261028-01）：这里**必须用调用方给的 `date_expr`**，不能写死
+        # 🔴 2026-10-28（DEF-20261028-02）：这里**必须用调用方给的 `date_expr`**，不能写死
         #    `CAST(trade_time AS DATE)` —— 日K分支（`day_sql()`）只产出 `trade_date`，没有
         #    `trade_time` ⇒ 每个新交易日的日K插入都 Binder Error（10-27 18:30 首次真红）。
         #    潜伏原因：10-26 加这段写后核对时没带回归，而当时所有日子都已派生 ⇒ 不插入就永不触发。
@@ -409,7 +409,7 @@ def self_test():
     chk("C02-2c 1min 该日无行 ⇒ None（不删不写，点名人工确认）", ok is None, detail)
     con2.close()
 
-    # ── DEF-20261028-01 回归：`insert_chunk` 的**两个分支都要真插一次** ────────────────
+    # ── DEF-20261028-02 回归：`insert_chunk` 的**两个分支都要真插一次** ────────────────
     # 病灶：源侧应有行数的外包 count 写死 `CAST(trade_time AS DATE)`，而日K分支（`day_sql()`）
     # 只产出 `trade_date` ⇒ 每个新交易日的日K插入都 Binder Error（2026-10-27 18:30 起实红，
     # 潜伏一天因为当时所有历史日都已派生、`insert_chunk` 根本没被调用）。
