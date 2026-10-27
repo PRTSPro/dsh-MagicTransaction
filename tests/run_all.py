@@ -234,6 +234,14 @@ SUITES = [
     # 减仓成交 + 零拒单 + 死区。判据能变红：引擎退回"Δ≤0 拒单" ⇒ 两组逐字相同。
     ("weight_rebalance", "test_weight_rebalance.py",
      "目标权重双向（DEF-20261022-18：开/关成交笔数必须不同 / 减仓生效不被买回 / 零拒单 / 死区）"),
+    # DEF-20261023-03（主体）：**账本口径的目标组合重设** `--target-portfolio` 的 Python 接线。
+    # 病灶：引擎能力有了，但 `run_backtest_pipeline` 不把 `CONFIG.params.target_portfolio`
+    # 翻成引擎旗标 ⇒ 策略文件**够不到**那个能力（只有手搓 strategy.exe 能用）。
+    # 判据 = 缺省不带键（引擎回显 enabled=False / 无 wgt:rebalance 行 / 只有建仓一笔）
+    #      + CONFIG 声明后真传进引擎（enabled=True / 目标下调真减仓 / 末态名义额贴新目标）
+    #      + 域守卫纯函数（ashare/fut 开 ⇒ BadArgs）+ **负例自证**（monkeypatch 摘掉旗标 ⇒ 判据红）。
+    ("target_portfolio", "test_target_portfolio_wiring.py",
+     "目标组合重设接线（DEF-20261023-03：缺省不加旗标 / CONFIG 声明即生效 / 域守卫 / 负例自证）"),
     # ================= 2026-10-26 缺陷清理轮（strategy-py）：期货 manage 原语记账 ==========
     # DEF-20261026-09：`FutManageResult` 原**没有** `primitives` 字段 ⇒ `pipeline` 的 D1/D2
     # 两条 fail-closed 对期货是**死代码**（`getattr(mgr,"primitives",())` 恒空）、产物

@@ -101,6 +101,23 @@ CRYPTO_WANT_FREQ = {
 _MANAGE_SLOW_EVENTS = 20000
 _MANAGE_SLOW_SECS = 60.0
 
+
+def check_target_portfolio_domain(domain_key: str, on: bool) -> None:
+    """域守卫（**纯函数**，便于单测）：`target_portfolio`（DEF-20261023-03 主体）只有加密域实现。
+
+    为什么抽成纯函数：A 股/期货的端到端夹具很贵（要造 `ducklake_biz` / `ducklake_fut`），
+    而这条守卫是**纯声明判断** —— 把它抽出来，判据就能在不连库的情况下跑（秒级），
+    且 `run_backtest_pipeline` 里的调用点与判据**共用同一份实现**（不会"测试绿、生产分叉"）。
+
+    为什么不用 `_rd.supports_weight_rebalance`：那是**另一个**能力位（目标口径再平衡），
+    混用会让"哪天加密支持了 A 却写着 B"变成静默错。
+    """
+    if on and domain_key != "crypto":
+        raise BadArgs(
+            f"target_portfolio 目前只支持加密域（--market crypto），本轮回测是 "
+            f"{domain_key!r}；A 股/期货/ETF 的「账本口径目标组合重设」尚未实现"
+            f"（别让它静默失效）")
+
 def check_crypto_freq_guard(bars_freq: str, config_freq: Any) -> str:
     """守卫②：`CONFIG.freq` 与 `bars="crypto:<freq>"` 的粒度必须一致（纯函数，便于单测）。
 
@@ -1916,7 +1933,58 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             crypto_extra += ["--rebalance-tol", str(_rt)]
         keep["weight_rebalance"] = {"enabled": True, "tol": _rt}
 
+    # ---------- 目标组合重设（DEF-20261023-03 主体，2026-10-27，**opt-in**） ----------
+    # 与上一条的 `weight_rebalance` 是**两件事**（口径见 `docs\策略层契约.md` §2.7）：
+    #   · weight_rebalance = **目标**口径：目标下移就减，但决策只在策略给出的那几根 bar 上发生；
+    #   · target_portfolio = **账本**口径：每根有决策的 bar 把账本调向目标组合，且同一成交时刻
+    #     的一批决策**先净减、后净增**（腾出的槽位当根复用）、`reduce_only` 在空仓上 = 无操作。
+    # 三档优先级与 weight_rebalance 同一套：调用侧 pl > CONFIG 顶层 > CONFIG.params。
+    # 🔴 缺省（不带这个键）⇒ 引擎旗标一个都不加、runner 行为不变 ⇒ **既有 run 逐位不变**
+    #    （判据：本文件对应的 tests\test_target_portfolio_wiring.py 判据① + 引擎侧
+    #     `engine_crypto::tests::target_portfolio_off_is_bit_identical`）。
+    _tp_raw = (pl.get("target_portfolio") if pl.get("target_portfolio") is not None
+               else (strat.config.get("target_portfolio")
+                     if strat.config.get("target_portfolio") is not None
+                     else (strat.params or {}).get("target_portfolio")))
+    _tp_on = bool(_tp_raw) if _tp_raw is not None else False
+    if _tp_on:
+        # 域守卫：目前只有加密引擎实现了本模式（引擎侧 FLAG_SPECS 同样是 crypto-only，
+        # 异域传 `--target-portfolio` 会 rc=2）。抽成**纯函数** [`check_target_portfolio_domain`]
+        # 是为了能在不连库的情况下单测（A 股/期货夹具很贵，而这条守卫是纯声明判断）。
+        # ⚠️ 没复用 `_rd.supports_weight_rebalance`：那是**另一个**能力位（目标口径再平衡），
+        #    混用会让"哪天加密支持了 A 却写着 B"变成静默错；新增注册表字段超出本次写权。
+        check_target_portfolio_domain(_rd.key, True)
+        if not (0.0 <= _rt < 1.0):      # 与 weight_rebalance 共用同一个死区参数
+            raise BadArgs(f"rebalance_tol 须在 [0,1)（占权益比例），得到 {_rt}")
+        crypto_extra += ["--target-portfolio"]
+        # 死区旗标**只加一次**：两条能力共用 `--rebalance-tol`，同时开会重复传参
+        if _rt > 0.0 and not _wr_on:
+            crypto_extra += ["--rebalance-tol", str(_rt)]
+        keep["target_portfolio"] = {"enabled": True, "tol": _rt}
+    # runner 侧：本模式要求**每根 bar 都出决策**（否则"账本调向目标"没有决策可执行）——
+    # 与 `weight_rebalance=True` 走同一条 `wgt:rebalance` 生成路径。缺省（两者都关）⇒ False。
+    _rb_emit = _wr_on or _tp_on
+
     # ---------- 单遍路径（无 manage：零回归） ----------
+    # 🔴 **守卫 B 的实现（DEF-20261024-08）**：两条路径（单遍 / 两遍）各有一份"喂给引擎的
+    # 决策文件"，口径必须**同一处**判 —— 否则迟早只改一边（本仓的 `_build_result` 就是
+    # 为"两份字典靠人同步"这个病而建的）。所以抽成闭包，两处都调它。
+    def _check_roll_opens(dec_path, s0, e0) -> None:
+        if _roll_res is None:
+            return
+        from .crypto_pool import check_opens_in_members
+        _ck = check_opens_in_members(dec_path, _roll_res["intervals"], s0, e0)
+        if _ck["ok"]:
+            return
+        _v = "、".join(f"{x['symbol']}@{x['day']}" for x in _ck["violations"])
+        raise BadArgs(
+            f"滚动池的逐日成员约束**被绕过**：{_ck['n_violations']}/{_ck['n_opens']} 条开仓"
+            f"落在当日非成员上（前 {len(_ck['violations'])} 条：{_v}）。\n"
+            f"  规则 {_roll_res['rule']}  区间 {_ck['rule_window'][0]}~{_ck['rule_window'][1]}\n"
+            f"  可能原因：① 策略 SQL 里 `in_universe` 写了但条件写反/被 OR 掉；"
+            f"② 只对某个子查询生效；③ 用了 `ctx.bars()`/pandas 绕过了该列。\n"
+            f"  正确口径：开仓必须 ⊆ 当日成员（平仓腿允许在池外：本轮 "
+            f"{_ck['closes_outside']}/{_ck['n_closes']} 条，属正常）。")
     if strat.manage is None:
         dec = str(out_dir / "decisions.parquet")
         # 🔴 **加密单遍也必须走目标方向协议**（2026-10-07 修，实测踩到）：
@@ -1935,8 +2003,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                               # `E:\A-data\apps\.tmp`，实测堆过 19 文件 / 47.54GB（D7_溢写证据.md）。
                               # 口径与 `sources.py` 的 `<dest>/tmp` 一致：产物目录内的 tmp/。
                               tmp_dir=Path(out_dir) / "tmp",
-                              # DEF-20261022-18：目标权重日频再平衡（缺省关 ⇒ 逐行不变）
-                              weight_rebalance=_wr_on)
+                              # DEF-20261022-18 / DEF-20261023-03：目标权重日频再平衡
+                              # **或**目标组合重设 ⇒ 每根 bar 都出决策（缺省两者都关 ⇒ 逐行不变）
+                              weight_rebalance=_rb_emit)
         if start or end:
             # 单遍路径决策裁剪（2026-09-25 补齐，对齐两遍 _clip 语义）：信号 SQL 仍可
             # 全量算（含预热状态演化），窗外决策不进引擎；冷启动语义由策略信号自己声明
@@ -2014,8 +2083,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                           allow_short=_rd.allow_short,
                           # D7（2026-10-15）：同单遍路径 —— 溢写落 `<out_dir>/tmp`，不落 apps\.tmp
                           tmp_dir=Path(out_dir) / "tmp",
-                          # DEF-20261022-18：目标权重日频再平衡（缺省关 ⇒ 逐行不变）
-                          weight_rebalance=_wr_on)
+                          # DEF-20261022-18 / DEF-20261023-03：同上（缺省两者都关 ⇒ 逐行不变）
+                          weight_rebalance=_rb_emit)
     entries_df = _clip(pd.read_parquet(entries))
     if is_intraday_lake_spec(intraday_in):   # 分钟快照：种子=buy 边沿 (码,日) 对（出场/重试/defer 由 41 日窗覆盖）
         bars_intraday, _m = materialize_intraday(
@@ -2039,10 +2108,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     #   期货**刻意保持 False**（走 buy 分支）—— 期货虽同为目标方向协议，但这是既有行为，
     #   改成 True 属语义变更（试跑锚点集会变 ⇒ 决策集变），须单独走对拍（表里已写明）。
     if _rd.trial_entry_by_note:
-        # DEF-20261022-18：日频再平衡行（`wgt:rebalance`）在试跑里也算"开仓类"——
-        # 否则目标权重策略的锚点态会**没有持仓**（manage 的出场决策全落空）。
-        # 缺省关时集合只有 `sig:open` ⇒ 既有行为逐位不变。
-        _entry_notes = ("sig:open", "wgt:rebalance") if _wr_on else ("sig:open",)
+        # DEF-20261022-18 / DEF-20261023-03：日频再平衡行（`wgt:rebalance`）在试跑里也算"开仓类"——
+        # 否则目标权重 / 目标组合策略的锚点态会**没有持仓**（manage 的出场决策全落空）。
+        # 缺省（两条能力都关）时集合只有 `sig:open` ⇒ 既有行为逐位不变。
+        _entry_notes = ("sig:open", "wgt:rebalance") if _rb_emit else ("sig:open",)
         buys = entries_df.loc[entries_df["note"].astype(str).isin(_entry_notes)]
         _no_entry_msg = ("信号未产生任何开仓边沿（note='sig:open' 行）—— 检查 signals 的"
                          "目标方向取值（1=持多 / -1=持空）与预热门槛")
