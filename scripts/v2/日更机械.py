@@ -2378,6 +2378,26 @@ def _selftest() -> int:
         CRYPTO_LOCK_WAIT_S < DEFAULT_WAIT_S
         and "min(int(a.wait_writers), CRYPTO_LOCK_WAIT_S)" in open(__file__, encoding="utf-8").read(),
         f"{CRYPTO_LOCK_WAIT_S}s < 全局 {DEFAULT_WAIT_S}s；调用点已接（源码断言）")
+    # ⑬f''' **调用点 ↔ 子脚本参数守卫**（2026-10-27 现场事故的回归，**必须留着**）：
+    #   13:00 那轮 c1 直接 `bad_args: 加密日更 多余的位置参数 '1400'` —— 因为 `--round-budget`
+    #   只加进了 `_KNOWN_FLAGS` 与手写 parse_args，**漏了 `guard_argv(value_flags=…)`**
+    #   ⇒ 守卫把 `1400` 当位置参数（整轮 0.4s 就 FAIL）。CLI体检 的 F7（旗标 ⊆ 白名单）
+    #   抓不到这一层：它只看"旗标登记了没"，不看"旗标带不带值"。
+    #   ⇒ 在编排器这一侧按**子脚本源码声明**机械核对：本轮 argv 里所有"带值的旗标"
+    #      必须出现在子脚本的 `value_flags=()` 里。
+    _child_src = (ROOT / "scripts" / "v2" / "落地" / "加密日更.py").read_text(encoding="utf-8")
+    _m_vf = re.search(r"value_flags=\((.*?)\)", _child_src, re.S)
+    _child_vf = set(re.findall(r'"(--[a-z0-9-]+)"', _m_vf.group(1))) if _m_vf else set()
+    _c1_argv2 = build_steps("crypto", "20260101", "2026-01-01")[0][2]
+    _valued = set()
+    for _i, _tok in enumerate(_c1_argv2[:-1]):
+        if _tok.startswith("--") and not _c1_argv2[_i + 1].startswith("--"):
+            _valued.add(_tok)
+    _miss = sorted(_valued - _child_vf)
+    chk("⑬f''' c1 argv 的**带值旗标**全在子脚本 `guard_argv(value_flags=…)` 里（漏一个 ⇒ 子进程 bad_args）",
+        bool(_child_vf) and not _miss,
+        f"缺：{_miss}；子脚本 value_flags {len(_child_vf)} 个")
+
 
     # ⑬g **退出码语义**（2026-10-27 老板令：PARTIAL 单列 rc=4，1/2/3 一律不变）——
     #   ⚠️ 这条是"账本口径"，不许拿它替代判据：真失败必须仍 rc=1（优先于 4）。

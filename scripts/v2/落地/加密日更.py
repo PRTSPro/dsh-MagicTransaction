@@ -4106,6 +4106,6 @@ if __name__ == "__main__":
     _guard(_KNOWN_FLAGS, __doc__,
            value_flags=("--symbols", "--freqs", "--start", "--end", "--datasets",
                         "--budget", "--pause", "--force-days", "--chunk-days",
-                        "--source", "--vision-threads"),
+                        "--source", "--vision-threads", "--round-budget"),
            command=CMD, allow_positional=False)
     sys.exit(_LOG.run(main, sys.argv[1:]))
