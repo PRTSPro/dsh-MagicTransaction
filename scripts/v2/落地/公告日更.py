@@ -591,7 +591,8 @@ def _fetch_day(day: str) -> tuple:
             if p_total > SLICE_MAX_ITEMS:
                 plan = plan_time_slices(
                     lambda lo, hi: _probe_total(day, plate, _se_str(day, lo, hi)),
-                    first_total=p_total)
+                    first_total=p_total, cap=SLICE_TARGET_ITEMS,
+                    max_depth=SLICE_MAX_DEPTH)
                 got_sum, n_rows0 = 0, len(rows)
                 for lo, hi, t in plan:
                     _SLICE["se"] = _se_str(day, lo, hi)
@@ -744,6 +745,13 @@ SOURCE_MAX_PAGES = 100              # 🔴 源侧单查询**最多服务 100 页
 #: 单查询的**条数**上限（= 100 页 × 30）。超过它的分区/时间片必须继续切，
 #: 否则必然固定缺 `声明 − 3000` 条（DEF-20261024-07：8-25~8-29 每天缺 357~1,063 条）。
 SLICE_MAX_ITEMS = SOURCE_MAX_PAGES * PAGE_SIZE
+#: 🔴 2026-10-27（DEF-20261024-07 收口）：切分的**目标密度**，故意比源侧上限更小。
+#: 实测（2026-08-28 / sz）：声明 4,063 按上限 3,000 切 5 片后，入库仍只有 3,220（缺 843 ⇒ 87%）——
+#: 源侧 `totalAnnouncement` 是**探测那一刻**的数字，列表接口按页翻时条目还会增（当日仍在补录）
+#: ⇒ "声明 ≤ 3000" 不保证"实际取数 ≤ 3000"。留 1/3 余量把这种漂移吃掉。
+SLICE_TARGET_ITEMS = 2000
+#: 切分递归的深度安全阀（每层 ÷2；6 ⇒ 最多 64 片）。原 4（16 片）在峰值日不够。
+SLICE_MAX_DEPTH = 6
 PLATE_SPLIT_MIN = 2700              # 声明量超过它 ⇒ 按 plate 分流（单查询 100 页/3000 条上限）
 TOL_RATIO = 0.002                   # 完整性门容差：仅容忍"取数期间源列表抖动"（撤回/更正）
 MIN_BODY_CHARS = 50                 # 正文少于这么多字符 ⇒ 判"无文本层"（扫描件），不记 ok（见 do_markdown）
