@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-10-27",
+ "seeded_at": "2026-10-28",
  "entries": {
   "0c3b3ffb5923": {
    "title": "已知陷阱（历史踩过，勿重蹈）",
@@ -2569,6 +2569,16 @@
    "carrier": null,
    "judge": null,
    "review_due": "2027-02-24",
+   "note": null
+  },
+  "aa010c2d2798": {
+   "title": "两阶段落地（`--raw-only` / `--from-raw`）的窗口口径必须**逐字一致**",
+   "line": 2417,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-25",
    "note": null
   }
  }

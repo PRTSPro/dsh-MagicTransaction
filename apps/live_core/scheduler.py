@@ -175,6 +175,11 @@ def _crypto_magic_tick(st: Path, dry: bool) -> None:
     _run(cmd, st, "crypto.magic", timeout=300.0)
 
 
+#: `--once` 的退出码判据：每个 tick 函数把本轮结果写进这里
+#: （`ok=True/False` + 可选的 `reason`）。**不写** ⇒ 该 role 没有 ok 判据，`--once` 打日志后返回 0。
+_LAST_ROUND: dict = {}
+
+
 def _crypto_tick(st: Path, dry: bool) -> None:
     """加密实盘：**每 N 分钟一轮**（对账为主），**下单只在 UTC 日首次**（日频调仓）。
 
@@ -224,6 +229,7 @@ def _crypto_tick(st: Path, dry: bool) -> None:
     try:
         res = crypto_tick.run_tick(env=env, dry_run=(dry or not exec_on or did_exec_today))
     except Exception as e:                                  # noqa: BLE001 —— 不许杀调度器
+        _LAST_ROUND.update(ok=False, reason=f"{type(e).__name__}: {str(e)[:120]}")
         _log(st, f"[crypto] tick 异常 {type(e).__name__}: {str(e)[:200]}")
         return
     finally:
@@ -231,6 +237,7 @@ def _crypto_tick(st: Path, dry: bool) -> None:
             stamp.write_text(str(time.time()), encoding="utf-8")
         except OSError:
             pass
+    _LAST_ROUND.update(ok=bool(res.get("ok")), reason=str(res.get("reason") or "")[:120])
     acct = res.get("account") or {}
     rc = res.get("reconcile") or {}
     _log(st, f"[crypto] tick ok={res.get('ok')} 权益={acct.get('equity')} "
@@ -249,6 +256,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--state", default=None, help="状态目录（缺省 ADATA_STATE_DIR 或 /state）")
     ap.add_argument("--interval", type=float, default=60.0, help="轮询间隔秒（缺省 60）")
     ap.add_argument("--once", action="store_true", help="只跑一轮就退出（冒烟/测试用）")
+    ap.add_argument("--once-strict", action="store_true",
+                    help="只跑一轮，且**把本轮结论带进退出码**（失败 rc=3；冒烟/发布判据用）")
     ap.add_argument("--dry-run", action="store_true", help="忽略时间条件，立刻跑一次任务")
     return ap
 
@@ -282,8 +291,9 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 tick(st, a.dry_run)
             except Exception as e:                  # noqa: BLE001 —— 任务异常不许杀调度器
+                _LAST_ROUND.update(ok=False, reason=f"{type(e).__name__}: {str(e)[:120]}")
                 _log(st, f"[{a.role}] 本轮异常 {type(e).__name__}: {e}（继续下一轮）")
-            if a.once:
+            if a.once or a.once_strict:
                 break
             _STOP.wait(a.interval)
     finally:
@@ -292,7 +302,21 @@ def main(argv: list[str] | None = None) -> int:
             lock.unlink()
         except OSError:
             pass
-    return 0
+    # 长跑模式：优雅退出恒 0（行为一位不变）
+    # `--once`：**也恒 0** —— 既有契约「调度器不自杀」（`test_scheduler.py` 钉住）：
+    #   一次交易所抖动不该让容器进入重启循环。
+    if not a.once_strict:
+        return 0
+    # `--once-strict`：冒烟/发布判据专用 —— **把本轮结论带进退出码**
+    if not _LAST_ROUND:
+        _log(st, f"[{a.role}] --once-strict：本 role 没有 ok 判据 ⇒ 无法判断本轮成败，按 0 返回"
+                 f"（**这不等于通过**）")
+        return 0
+    if _LAST_ROUND.get("ok"):
+        return 0
+    _log(st, f"[{a.role}] --once-strict：本轮失败 ⇒ rc=3"
+             f"（reason={_LAST_ROUND.get('reason') or '未给出'}）")
+    return 3
 
 
 if __name__ == "__main__":

@@ -104,6 +104,33 @@ def main() -> int:
         chk("crypto 开关关闭时明确记账", "不下单" in log, True)
         chk("crypto --dry-run rc=0", rc, 0)
 
+        # ── `--once-strict`：**退出码带本轮结论**（2026-10-28 加）────────────────────
+        #    与 `--once` 的区别是刻意的：`--once` 保「调度器不自杀」（失败仍 rc=0），
+        #    `--once-strict` 给冒烟/发布判据用 —— 轮次失败必须能被外部看见。
+        st6 = tmp / "s6"
+        rc6 = scheduler.main(["--role", "crypto", "--state", str(st6), "--once-strict",
+                              "--dry-run"])
+        log6 = (st6 / "scheduler.log").read_text(encoding="utf-8")
+
+        # 桩掉 tick 让它"报成功"，验 rc=0 的那一侧（否则本机没交易所 ⇒ 恒失败）
+        import live_core.scheduler as S
+        orig_tick = S._crypto_tick
+
+        def _ok_tick(st, dry):
+            S._LAST_ROUND.update(ok=True)
+
+        S._crypto_tick = _ok_tick
+        try:
+            st7 = tmp / "s7"
+            rc7 = scheduler.main(["--role", "crypto", "--state", str(st7), "--once-strict",
+                                  "--dry-run"])
+        finally:
+            S._crypto_tick = orig_tick
+
+        chk("--once-strict 轮次失败 ⇒ rc=3（不再静默绿）", rc6, 3)
+        chk("--once-strict 失败原因写进日志", "--once-strict：本轮失败" in log6, True)
+        chk("--once-strict 轮次成功 ⇒ rc=0", rc7, 0)
+
         print(f"=== {_pass} PASS / {_fail} FAIL ===")
         return 1 if _fail else 0
     finally:

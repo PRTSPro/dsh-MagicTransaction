@@ -344,7 +344,12 @@ GATES = [
     # 本域跑快档（13.5s / 实测）；`replay_parity` 需要对拍制品，留在 `--with-parity` 手工档。
     ("加密实盘测试（快档）", [str(ROOT / "apps" / "live_crypto" / "tests" / "run_all.py")],
      str(ROOT / "apps" / "live_crypto" / "tests"),
-     "加密实盘 14 个用例文件 + replay_parity 合成 bars 自测（15 例/~36s）：目标语义/轮级闸/cid/对账窗/soak/selfcheck/bars缓存/流动性/数量量化/引擎vs策略SQL，任一红即域红", True),
+     "加密实盘 14 个用例文件 + replay_parity 合成 bars 自测（15 例/~36s）：目标语义/轮级闸/cid/对账窗/soak/selfcheck/bars缓存/流动性/数量量化/全链路下单/preflight/发布判断/引擎vs策略SQL，任一红即域红", True),
+    # 🔴 2026-10-28 新增：`apps\live_core\tests\` 原有 3 个文件 43 例，**一条门禁都不指向它**（与 DEF-20261027-19 同族）。
+    ("加密容器健康（live_core）",
+     [str(ROOT / "apps" / "live_core" / "tests" / "run_all.py")],
+     str(ROOT / "apps" / "live_core" / "tests"),
+     "容器健康面 3 个用例文件 43 例（health H1~H6 / 业务面 H6 / 调度器 --once / --once-strict）：健康检查必须 fail-closed、调度器不许自杀、--once-strict 才带本轮结论，任一红即域红", True),
     ("Rust 四环 test", [str(ROOT / "scripts" / "md_tools" / "build.py"), "test", "--release"],
      str(ROOT), "md_tools/sim_train_rs/sim_core/strategy_rs 全量单测", True),
     ("Rust lint 门 clippy", [str(ROOT / "scripts" / "md_tools" / "build.py"), "clippy", "--release"],
