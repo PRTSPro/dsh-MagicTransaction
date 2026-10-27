@@ -191,7 +191,7 @@ DOMAIN_DIRS = ("ashare", "crypto", "fut")
 
 
 def _domain_of_universe(universe: Any) -> str:
-    """从 `CONFIG.universe` 推断域：`crypto:` ⇒ crypto、`fut:` ⇒ fut，否则 ashare。
+    """从 `CONFIG.universe` 推断域：`crypto:`/`crypto_roll:` ⇒ crypto、`fut:` ⇒ fut，否则 ashare。
 
     （与 `universe.resolve` 的判据同源：三域语法刻意不重叠，前缀是唯一入口。
     ⚠️ **不按数据源猜市场** —— 本项目记录过"按数据源推断市场"把全 A 股篮子
@@ -200,7 +200,10 @@ def _domain_of_universe(universe: Any) -> str:
     items = universe if isinstance(universe, (list, tuple)) else [universe]
     for x in items:
         s = str(x).strip().lower()
-        if s.startswith("crypto:"):
+        if s.startswith("crypto:") or s.startswith("crypto_roll:"):
+            # `crypto_roll:`（DEF-20261024-08）也是加密域：它是加密符号的规则型成员集，
+            # 不认这一条 ⇒ 放在 `examples\crypto\` 下的滚动池策略会被判成"域：ashare"
+            # 并报"策略域与目录不符"（错误指向目录，病灶其实在域推断）。
             return "crypto"
         if s.startswith("fut:"):
             return "fut"
@@ -231,7 +234,8 @@ def _check_domain_dir(source: str, cfg: dict) -> None:
                       f"得到 {sub!r}：{source}")
     want = _domain_of_universe(cfg.get("universe"))
     if sub != want:
-        why = {"crypto": "含 `crypto:` 前缀", "fut": "含 `fut:` 前缀"}.get(
+        why = {"crypto": "含 `crypto:`/`crypto_roll:` 前缀",
+               "fut": "含 `fut:` 前缀"}.get(
             want, "无 `crypto:`/`fut:` 前缀")
         raise BadArgs(
             f"策略域与目录不符：universe 推断为 **{want}**（{why}），"

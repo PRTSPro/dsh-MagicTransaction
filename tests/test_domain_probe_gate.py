@@ -44,7 +44,7 @@ for _s in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-APP = Path(r"E:\A-data\apps")
+APP = Path(__file__).resolve().parents[2]   # <仓根>/apps（不写死盘符：门禁「跨盘一致性」D1）
 sys.path.insert(0, str(APP))
 
 from strategy.errors import BadArgs  # noqa: E402
@@ -229,7 +229,7 @@ def main() -> int:
     ok("cli 的判域走**单一来源**（`sources.probe_bars_for_domain` 或内联上抛，二选一）",
        _uses_helper or "except BadArgs:" in src, "既没调 helper 也没有 except BadArgs")
     if _uses_helper:
-        _src2 = Path(r"E:\A-data\apps\strategy\sources.py").read_text(
+        _src2 = (APP / "strategy" / "sources.py").read_text(
             encoding="utf-8", errors="replace")
         # 只看**代码**：函数 docstring 里为了讲清病灶，原文引过旧的 `except Exception` 写法，
         # 不剥掉会让"顺序钉子"读到 docstring 的那一处（第一版就踩了：bad=111867 > all=110947）。

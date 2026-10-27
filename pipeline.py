@@ -1524,6 +1524,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             raise BadArgs(
                 f"{_lev_hit} 目前只支持加密域（--market crypto），本轮回测是 {_rd.key!r}；"
                 f"A 股/期货/ETF 没有逐标的杠杆档位与保险清算费（别让它静默失效）")
+    # 规则型滚动成员（DEF-20261024-08）的解析结果：非加密域 / 非 roll 时恒为 None。
+    # ⚠️ 必须在数据源分派**之前**声明 —— 下面的 `universe_mode="daily"` 守卫要读它。
+    _roll_res: dict | None = None
     if _dom is None:
         # 显式 parquet 快照路径：不做任何域装配（旧链的 `else`，既有行为）
         bars = str(bars_in)
@@ -1643,6 +1646,29 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         from .universe import crypto_symbols_of
         _uni = strat.config.get("universe") or []
         _cs = crypto_symbols_of(_uni)
+        # ── 规则型滚动成员（DEF-20261024-08，2026-10-27）──────────────────────────
+        # `CONFIG["universe"] = ["crypto_roll:top40:6M"]` ⇒ 成员**随日期变化**：
+        # 装配成区间制成员 + 强制 `universe_mode="daily"`（**不给**用户选 union 的机会 ——
+        # union 等于把三年的成员并成一份，那正是本缺陷要修的"幸存者清单"）。
+        # 规则的解析/计算/审计全在 `crypto_pool.py`，这里只接线（口径不双写）。
+        from .crypto_pool import resolve_roll_universe, require_in_universe
+        from .loader import strategy_source_text
+        _roll_res = resolve_roll_universe(_uni, start, end)
+        if _roll_res is not None:
+            if pl.get("codes"):
+                raise BadArgs(
+                    "crypto_roll 与 pl['codes'] 不能同时给：滚动池的成员集只由规则决定"
+                    "（两套来源并存 ⇒ 产物里说不清这一轮跑的到底是哪一份池子）")
+            universe_mode = "daily"
+            pl["universe_mode"] = "daily"   # 让产物/池指纹侧（`_emit_report`）读到同一口径
+            # 🔴 **守卫 A（静态早失败，DEF-20261024-08 · 2026-10-27 实测）**：
+            # `universe_mode="daily"` 在 A股/加密域只是**给策略一列** —— 引擎**不读**
+            # `in_universe`（全仓只有 `engine_fut.rs` 读，且只用于换月平仓）。策略 SQL 不写
+            # `WHERE in_universe` 时，滚动池**对决策完全无效**（只决定读进哪些标的 = 并集）。
+            # 实测反例：一份没写这列的滚动池回测，459 条开仓里 **85 条（18.5%）落在当日非成员**，
+            # 而产物指纹（`members_sha256` 两侧一致）**全绿** ⇒ 判据全绿、结论无效。
+            # 放在装配与引擎之前：成本 ≈ 0，一条"忘了过滤"的策略不用跑二十分钟才知道。
+            require_in_universe(strategy_source_text(strat), _roll_res["rule"])
         _other = [u for u in ([_uni] if isinstance(_uni, str) else _uni)
                   if not str(u).startswith("crypto:")]
         if _cs and _other:
@@ -1653,7 +1679,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 比对基准 = 模块级 `CRYPTO_WANT_FREQ`（原先写死在函数里，声明层判据够不着）。
         check_crypto_freq_guard(_cf, strat.config.get("freq"))
         bars, bars_src_meta = materialize_bars_crypto(
-            strat, out_dir, period=(start, end), freq=_cf, codes=pl.get("codes"),
+            strat, out_dir, period=(start, end), freq=_cf,
+            # 滚动池：标的 = 全期并集（多读一些不影响决策，逐日约束由 in_universe 列表达）
+            codes=(list(_roll_res["codes"]) if _roll_res else pl.get("codes")),
+            intervals=(_roll_res["intervals"] if _roll_res else None),
+            universe_mode=("daily" if _roll_res else "union"),
+            universe_roll=(_roll_res["meta"] if _roll_res else None),
             # 默认排除"未走完的 UTC 当日"（2026-10-02 交付评估 D2）：
             # 库里的当日 bar 是日更时刻的残缺快照，进回测会让末根 close 失真且不可复现。
             allow_partial_day=bool(pl.get("allow_partial_day")),
@@ -1683,7 +1714,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 现在策略只需说"用库里的真实费率"。口径：列契约 symbol/funding_time/funding_rate/
         # mark_price（引擎 load_funding 的硬契约），非法行丢弃并计数（meta.dropped_bad_rows）。
         if isinstance(_fund, str) and _fund.strip().lower() in ("live", "library"):
-            _fcodes = pl.get("codes") or strat.config.get("crypto_symbols")
+            _fcodes = ((_roll_res or {}).get("codes")
+                       or pl.get("codes") or strat.config.get("crypto_symbols"))
             if _is_all_syms(_fcodes):
                 _fcodes = (bars_src_meta or {}).get("symbols_resolved")
             else:
@@ -1842,7 +1874,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     # （2026-10-18：判据从 `market == "crypto"` 改为读 `forbids_*_msg`，空串 = 本域允许）。
     if bars_intraday is not None and _rd.forbids_intraday_msg:
         raise BadArgs(_rd.forbids_intraday_msg)
-    if universe_mode == "daily" and _rd.forbids_universe_daily_msg:
+    if universe_mode == "daily" and _rd.forbids_universe_daily_msg and _roll_res is None:
+        # 加密域的 `daily` **只对 `crypto_roll:` 开放**（区间来自规则计算、可审计、
+        # 有成员指纹），其余情形保持原样 fail-closed —— 守卫**不放松**，只是多了一个
+        # 受控且可自证的来源（DEF-20261024-08）。
         raise BadArgs(_rd.forbids_universe_daily_msg)
 
     def _clip(df):
@@ -2049,6 +2084,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         if bars_intraday:                    # 双快照模式：成交 bar 查找走分钟快照
             size_extra = size_extra + ["--bars-intraday", bars_intraday]
         d = _run_exe(exe, bars, dec, fill_mode, defer_max, size_extra + crypto_extra)
+        # 🔴 **守卫 B（单遍路径，DEF-20261024-08）**：引擎真吃的那份决策里，开仓腿必须 ⊆ 当日成员。
+        # 放在 `_build_result/_emit_report` 之前 —— 违规的 run 不该装成"一份结果"落进 `报告\回测`。
+        _check_roll_opens(dec, start, end)
         # 单遍路径：`extra=None`（没有 `entries`/`manage` 块）。共同键全部由 `_build_result`
         # 一处产出 —— 见该函数的 docstring（DEF-20261026-10）。
         res = _build_result(
@@ -2523,6 +2561,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         _manage_block["mode"] = "once"
         _manage_block["anchor"] = dict(_once_anchor or {})
         _manage_block["converge_skipped"] = True
+    # 🔴 **守卫 B（决策后兜底，DEF-20261024-08 · 2026-10-27 实测）**：
+    # 静态扫描只能证明"列名出现过"，证不了"条件写对了"（`OR in_universe` / `NOT in_universe` /
+    # 只对某个子查询生效 都骗得过守卫 A）。这里用**真正交给引擎的那份决策**做兜底：
+    # 开仓腿必须落在**当日成员**内，否则报错点名（平仓腿放行 —— 标的掉出池仍须能平）。
+    # 只对滚动池生效（`_roll_res` 非空）；A 股池 / A 股既有 run 一个字节都不受影响。
+    _check_roll_opens(final_path, start, end)
     res = _build_result(
         keep=keep, bars_intraday=bars_intraday, decisions=final_path,
         decision_rows=info["rows"], signals=signals_info,

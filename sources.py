@@ -851,7 +851,10 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
                             allow_partial_day: bool = False,
                             cols: Any = None,
                             warm: Any = None,
-                            excl: Any = None) -> tuple[str, dict]:
+                            excl: Any = None,
+                            intervals: Any = None,
+                            universe_mode: str = "union",
+                            universe_roll: Any = None) -> tuple[str, dict]:
     r"""`bars="crypto[:<freq>]"`：从 `ducklake_crypto.kline` 装配 bars 宽表。
 
     **标的必须显式声明**（fail-closed）—— 取 `codes` 参数（pipeline 的 `pl["codes"]`）
@@ -897,6 +900,12 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     剔除根数记 `meta["zero_volume_dropped"]`（>0 才写）。其它周期**刻意不过滤** ——
     分钟级"某根没成交"是合法行情（段注释 ① 有实测数字）。
 
+    **规则型滚动成员**（2026-10-27，缺陷单 DEF-20261024-08）：`intervals=` +
+    `universe_mode="daily"` 时，本函数在 bars 上追加 **`in_universe`** 列（当日是否在池），
+    与 A 股 `universe_mode="daily"` 同义。成员由 `crypto_pool.resolve_roll` 按规则算出
+    （PIT：重排日只用过去数据），`universe_roll=` 把规则/指纹/覆盖自证写进 meta。
+    ⚠️ 不给 `codes` 时按 `intervals` 的并集取标的（并集 = 本轮回测可能出现过的全部标的）。
+
     **标的排除**（2026-10-22，缺陷单 DEF-20261022-22）：`excl=` 显式传入，或
     `CONFIG["exclude_symbols"]` / `CONFIG["params"]["exclude_symbols"]`（优先级同
     `bars_warmup`）。被排除的标的**在装配处就消失** ⇒ 不进决策、不进资金费表、
@@ -917,6 +926,10 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     if isinstance(spec_codes, str):
         spec_codes = [spec_codes]
     syms = [str(c).strip().upper() for c in (spec_codes or []) if str(c).strip()]
+    # 规则型滚动成员（DEF-20261024-08）：区间表的并集就是本轮要读进来的全部标的
+    # （逐日"谁在池里"由 `in_universe` 列表达，见下面 daily 段）。
+    if intervals and not syms:
+        syms = sorted({str(_r[0]) for _r in intervals})
     all_mode = len(syms) == 1 and syms[0] in ("ALL", "*")
     if not syms:
         raise BadArgs('加密 bars 源要求显式声明标的：在策略 CONFIG 写 '
@@ -1070,6 +1083,43 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
         #    查出来的（恒相等），跑它只会自我确认。
         got = {r[0] for r in con.execute(
             f"SELECT DISTINCT ts_code FROM read_parquet({_q(out)})").fetchall()}
+        # ---- 逐日成分列 `in_universe`（DEF-20261024-08，2026-10-27）----
+        # 与 A 股 `materialize_bars_lake` 的 daily 段**同构**（区间 × 实际时点 → 成员对 →
+        # 等值 LEFT JOIN 回 bars），差别只有一处：加密的 `time` 是**bar 起点**（1d 是当日
+        # 00:00、5m 是那根 5m 的开端），而成员区间是**按日**的 ⇒ 用 `CAST(time AS DATE)` 连接。
+        # 语义：当天在池 ⇒ True（当日全部 bar 一致），掉出池 ⇒ False（策略/引擎据此不交易）。
+        if universe_mode == "daily":
+            if not intervals:
+                raise BadArgs(
+                    'universe_mode="daily" 需要逐日成员区间（intervals），本轮没有传入 —— '
+                    '加密域的逐日成分只能由 `crypto_roll:` 规则提供（见 crypto_pool.py）')
+            import pandas as pd
+            _iv = pd.DataFrame(list(intervals), columns=["ts_code", "valid_from", "valid_to"])
+            _iv["valid_from"] = pd.to_datetime(_iv["valid_from"])
+            _iv["valid_to"] = pd.to_datetime(_iv["valid_to"])
+            if _iv["valid_to"].isna().any():
+                raise BadArgs(
+                    "加密逐日成分的 valid_to 不可为空（开区间没有定义结束日）："
+                    "crypto_roll 产出的区间总是闭区间 —— 检查传入的 intervals 来源")
+            con.register("uni_iv", _iv)
+            staged = str(tmp / f"bars.crypto.{freq}.uni.parquet")
+            con.execute(f"""
+            COPY (
+              WITH mem AS (
+                SELECT DISTINCT iv.ts_code, CAST(t.d AS DATE) AS d
+                FROM uni_iv iv,
+                     unnest(generate_series(CAST(iv.valid_from AS DATE),
+                                            CAST(iv.valid_to AS DATE),
+                                            INTERVAL 1 DAY)) AS t(d)
+              )
+              SELECT b.*, (m.ts_code IS NOT NULL) AS in_universe
+              FROM read_parquet({_q(out)}) b
+              LEFT JOIN mem m
+                ON m.ts_code = b.ts_code AND m.d = CAST(b.time AS DATE)
+              ORDER BY b.ts_code, b.time      -- 行序确定 → parquet sha 可复现（勿省）
+            ) TO {_q(staged)} (FORMAT PARQUET)
+            """)
+            os.replace(staged, out)          # 原子替换（同目录 rename）
     finally:
         con.close()
 
@@ -1104,6 +1154,13 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     if want_cols:
         # 派生列**只在真开了才写进 meta**（不开关时 meta 与旧版逐字节相同）
         meta["extra_cols"] = list(want_cols)
+    if universe_mode == "daily" or universe_roll:
+        # UI 留痕（DEF-20261024-08）：本轮的"可交易集合"是逐日的，成员指纹必须进产物
+        # （**只在声明了才写** ⇒ 既有 crypto: 清单 / crypto:ALL 的 run meta 逐字节不变）
+        meta["universe_mode"] = universe_mode
+        if universe_roll:
+            meta["universe_roll"] = universe_roll
+        meta["universe_intervals"] = len(intervals or [])
     if zero_dropped:
         # DEF-20261022-01：剔除的零量持平 bar 根数 —— **>0 才写**，故既有 run 的 meta 逐字节不变。
         meta["zero_volume_dropped"] = int(zero_dropped)

@@ -160,6 +160,20 @@ def _crypto_spec_diag(spec: str) -> str:
 
 SPEC_KINDS = ("pool", "csv", "code")
 
+# ---- 规则型滚动成员（`crypto_roll:`，DEF-20261024-08 · 2026-10-27）----
+# **语法权威仍在本文件**（与 pool:/csv:/crypto:/fut: 并列），但只回答"这个串合不合法"：
+# 不开库、不算成员（loader 加载期就是这种轻量校验）。解析/计算在 `crypto_pool.py`。
+# 为什么单开一条前缀而不是 `crypto:roll:...`：`crypto:` 后面跟的是**逗号分隔的符号表**，
+# 塞进 `:` 会让 `_CRYPTO_RE` 与逐符号诊断（DEF-20261016-06）的语义打架，
+# 而且"crypto: 项 = 字面量清单"这条既有契约会被破坏（存量 run 的语义不能变）。
+_ROLL_PREFIX = "crypto_roll:"
+
+
+def _roll_rule(spec: str):
+    """`crypto_roll:` 声明 → 规则对象（非法即 BadArgs，文案可直接执行）。"""
+    from .crypto_pool import parse_roll_spec
+    return parse_roll_spec(spec)
+
 
 def _norm_code(raw: str) -> str:
     """6 位/剥零代码 → ts_code。与 Rust pool.rs to_ts_code 同规则（对拍测试锁定）：
@@ -182,7 +196,8 @@ def _norm_code(raw: str) -> str:
 def validate_universe(universe: object) -> list[str]:
     """CONFIG.universe 语法校验（loader 加载期调用）：str 或 list[str] → 归一为 list[str]。
 
-    每项必须是 pool:<名> / csv:<路径> / 裸 ts_code（6 位带后缀）/ **crypto:<SYM[,SYM]>**（加密域）之一。
+    每项必须是 pool:<名> / csv:<路径> / 裸 ts_code（6 位带后缀）/ **crypto:<SYM[,SYM]>**（加密域）/
+    **crypto_roll:<N>:<LOOKBACK>[:<REBALANCE>][:<METRIC>]**（加密域规则型滚动成员，DEF-20261024-08）之一。
     **空列表放行**（= 不声明池、以快照标的为准 —— 测试夹具/快照直给场景）；
     解析不在这里（加载期不开库）—— resolve() 才做，且空 universe 在解析时拒绝。
 
@@ -197,7 +212,10 @@ def validate_universe(universe: object) -> list[str]:
     for it in items:
         if not isinstance(it, str) or not it:
             raise BadArgs(f"CONFIG.universe 元素须为非空 str：{it!r}")
-        if (_POOL_RE.match(it) or _CSV_RE.match(it) or _TSCODE_RE.match(it)
+        if it.startswith(_ROLL_PREFIX):
+            _roll_rule(it)          # 合法性判据 = crypto_pool.parse_roll_spec（不猜、不静默通过）
+            out.append(it)
+        elif (_POOL_RE.match(it) or _CSV_RE.match(it) or _TSCODE_RE.match(it)
                 or _CRYPTO_RE.match(it) or _FUT_RE.match(it)):
             out.append(it)
         elif it.startswith("crypto:"):
@@ -210,7 +228,7 @@ def validate_universe(universe: object) -> list[str]:
             raise BadArgs(
                 f"CONFIG.universe 语法非法：{it!r}"
                 "（须 pool:<名> | csv:<路径> | 裸 ts_code 600000.SH | "
-                "crypto:BTCUSDT,ETHUSDT | fut:MA2701.CZCE,RB0.SHFE）"
+                "crypto:BTCUSDT,ETHUSDT | crypto_roll:top40:6M | fut:MA2701.CZCE,RB0.SHFE）"
             )
     return out
 
@@ -406,6 +424,7 @@ def resolve(universe: object, start: str, end: str, *, daily: bool = False) -> d
     all_codes: set[str] = set()
     members: list[dict] = []
     intervals: list[tuple] = []
+    roll_meta: dict | None = None          # 规则型滚动池的留痕（进 run.json 的 pool 段）
     _d0, _d1 = date.fromisoformat(s[:10]), date.fromisoformat(e[:10])
     for spec in specs:
         ivs: list[tuple] = []
@@ -418,6 +437,33 @@ def resolve(universe: object, start: str, end: str, *, daily: bool = False) -> d
             pit = False
             src = spec
             ivs = [(c, _d0, _d1) for c in codes]
+        elif spec.startswith(_ROLL_PREFIX):
+            # 规则型滚动成员（DEF-20261024-08）：成员**随日期变化** ⇒ pit=True，
+            # 区间由规则现算（`crypto_pool.resolve_roll`，只读加密库）。
+            # 这里**不复刻**任何排名逻辑：口径与审计都在 crypto_pool，双写必然漂移。
+            if roll_meta is not None:
+                raise BadArgs(
+                    f"一次回测只允许**一条** crypto_roll 规则（已解析过 {roll_meta['rule']}），"
+                    f"又遇到 {spec!r} —— 两条规则并集既无 in_universe 语义也无成员指纹可言")
+            from .crypto_pool import resolve_roll
+            _rr = resolve_roll(spec, s, e)
+            codes = list(_rr["codes"])
+            pit = True
+            src = spec
+            ivs = list(_rr["intervals"])
+            roll_meta = {
+                "rule": _rr["rule"],
+                "rule_sha256": _rr["meta"]["rule_sha256"],
+                "members_sha256": _rr["members_sha256"],     # 成员指纹（区间级）
+                "daily_sha256": _rr["daily_sha256"],         # 成员指纹（逐日展开级）
+                "union_sha256": _rr["union_sha256"],
+                "n_intervals": _rr["n_intervals"],
+                "n_symbols": _rr["n_symbols"],
+                "n_rebalances": len(_rr["rebalance_dates"]),
+                "rebalance_dates": _rr["rebalance_dates"],
+                "short_rebalances": _rr["short_rebalances"],
+                "coverage": _rr["meta"]["coverage"],
+            }
         elif spec.startswith("crypto:"):
             # 🔴 **显式识别 crypto: 项**（2026-10-02 全项目审查 SP-04 修）。
             #
@@ -475,6 +521,11 @@ def resolve(universe: object, start: str, end: str, *, daily: bool = False) -> d
         all_codes.update(codes)
         intervals.extend(ivs)
     out = {"codes": sorted(all_codes), "members": members, "period": [start, end]}
+    if roll_meta is not None:
+        # 滚动池的成员表**无论 daily 与否都回传**（它就是"逐日成员"本身，
+        # 调用方若只要代码集可以忽略；回测产物靠它回显成员指纹）
+        out["universe_roll"] = roll_meta
+        out["intervals"] = intervals
     if daily:
         out["universe_mode"] = "daily"
         out["intervals"] = intervals

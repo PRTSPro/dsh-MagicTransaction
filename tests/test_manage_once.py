@@ -60,7 +60,7 @@ for _s in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-APP = Path(r"E:\A-data\apps")
+APP = Path(__file__).resolve().parents[2]   # <仓根>/apps（不写死盘符：门禁「跨盘一致性」D1）
 sys.path.insert(0, str(APP))
 
 from strategy.errors import BadArgs  # noqa: E402
@@ -69,7 +69,7 @@ from strategy.pipeline import manage_once_guard, manage_once_requested  # noqa: 
 
 PASS = FAIL = 0
 PIPELINE = APP / "strategy" / "pipeline.py"
-CRYPTO_CAT = Path(r"E:\A-data\ducklake_crypto\catalog.db")
+CRYPTO_CAT = APP.parent / "ducklake_crypto" / "catalog.db"   # 仓根下（不写死盘符）
 
 #: 夹具：加密 1d、2 标的、20 交易日一段的方向翻转 ⇒ 半年约 10 笔开仓；manage 是**纯减仓**止损。
 FIXTURE = '''# -*- coding: utf-8 -*-
