@@ -47,7 +47,7 @@ def mk(days: list[int], *, zero: bool = True, n_per_day: int = 1,
             recs.append((f"{d}T{8 + i:02}:00:00", z, "ZERO_ANOMALY" if z else "ANOMALIES_FOUND",
                          0 if z else 2))
         if runs is None or k in runs:
-            runs_rows.append((d.replace("-", ""), "OK", "{}"))
+            runs_rows.append((d.replace("-", ""), "OK", '{"dry_run": false, "exec_on": true}'))
     return {"reconcile": recs, "runs": runs_rows}
 
 
@@ -106,6 +106,31 @@ multi = mk(list(range(1, 15)), n_per_day=3, runs=list(range(1, 15)))
 r = soak.judge(multi, days=14)
 chk("一天多次且全绿 ⇒ READY", r["ready"], True)
 chk("记录条数是 3 倍", len(multi["reconcile"]), 42)
+
+# ⑩ 🔴 DEF/B2 回归（2026-10-27）：14 天**全是只读轮**不许判 READY。
+#    旧实现只看 `runs.date`、从不读 `summary.dry_run` ⇒ 完全不交易也能刷满这条硬门槛
+#    （实测：14 天 summary={"dry_run":true} ⇒ status=READY, no_exec_days=[]）。
+dry_all = mk(list(range(1, 15)), runs=list(range(1, 15)))
+dry_all["runs"] = [(d, "OK", '{"dry_run": true, "exec_on": false}') for d, _, _ in dry_all["runs"]]
+r = soak.judge(dry_all, days=14)
+chk("B2 14 天全只读 ⇒ 不 ready", r["ready"], False)
+chk("B2 状态 BLOCKED", r["status"], "BLOCKED")
+chk("B2 点名 14 个只读日", len(r["no_exec_days"]), 14)
+
+# ⑪ 一天只读 + 其余真执行 ⇒ 只点名那一天（不许"有一天真跑就全放行"）
+mixed = mk(list(range(1, 15)), runs=list(range(1, 15)))
+_dry_day = days_ago(3).replace("-", "")
+mixed["runs"] = [(d, "OK", '{"dry_run": true}' if d == _dry_day else '{"dry_run": false}')
+                 for d, _, _ in mixed["runs"]]
+r = soak.judge(mixed, days=14)
+chk("B2 混合：只点名那天", r["no_exec_days"], [days_ago(3)])
+
+# ⑫ 全是"说不清"（summary 无 dry_run 字段）⇒ 不许判 READY（S6 根本没被验证过）
+unk = mk(list(range(1, 15)), runs=list(range(1, 15)))
+unk["runs"] = [(d, "OK", "{}") for d, _, _ in unk["runs"]]
+r = soak.judge(unk, days=14)
+chk("B2 全 unknown ⇒ 不 ready（不把'没判'当'判过'）", r["ready"], False)
+chk("B2 unknown 天数被记下", len(r["exec_unknown_days"]), 14)
 
 print(f"=== {_pass} PASS / {_fail} FAIL ===")
 sys.exit(1 if _fail else 0)

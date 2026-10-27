@@ -61,6 +61,31 @@ def collect(ledger_path: Path) -> dict:
     return {"reconcile": rec, "runs": runs}
 
 
+def _summary_dry(summary) -> bool | None:
+    """从 `runs.summary` 里读出「这一轮是不是只读轮」。`None` = 该行没这个字段（旧数据）。
+
+    🔴 DEF-20261027-18 的同族（2026-10-27 修，B2）：S6 原先只拿 `runs.date` 判"这天有没有跑过"，
+    而 `intraday` / `magic` 在 `ADATA_CRYPTO_EXEC=off` 时**照样写 runs 行**（`dry_run` 只进
+    `summary` 文本）。结果：**14 天全是只读轮也能刷成 READY** —— 唯一的晋级硬门槛可以在
+    完全不交易的条件下满足。现在按 `summary.dry_run` 判；缺字段的老行如实标 unknown（不冒充 exec）。
+    """
+    if summary is None:
+        return None
+    obj = summary
+    if isinstance(summary, (str, bytes)):
+        try:
+            obj = json.loads(summary)
+        except (ValueError, TypeError):
+            return None
+    if not isinstance(obj, dict):
+        return None
+    if "dry_run" in obj:
+        return bool(obj.get("dry_run"))
+    if "exec_on" in obj:
+        return not bool(obj.get("exec_on"))
+    return None
+
+
 def judge(data: dict, days: int = 14, allow_gap: int = 0) -> dict:
     """**纯函数**判读（便于自测喂合成数据）。"""
     if data.get("error"):
@@ -108,12 +133,39 @@ def judge(data: dict, days: int = 14, allow_gap: int = 0) -> dict:
         fails.append(f"S3/S4 有异常的对账日 {len(bad_days)} 天：{bad_days[:5]}")
 
     # S6：每日至少一次"非只读"运行（runs 表的 date 是 UTC 紧凑日）
-    exec_days = {str(r[0]) for r in runs if r and r[0]}
-    norm_exec = {f"{e[:4]}-{e[4:6]}-{e[6:]}" if len(e) == 8 and e.isdigit() else e
-                 for e in exec_days}
-    no_exec = [day for day in window if day not in norm_exec and day in by_day]
+    # 🔴 2026-10-27（B2）：**必须读 `summary.dry_run`**，光看 date 会让"14 天全只读"也 READY。
+    def _norm(s: str) -> str:
+        return f"{s[:4]}-{s[4:6]}-{s[6:]}" if len(s) == 8 and s.isdigit() else s
+
+    runs_by_day: dict[str, list] = {}
+    for row in runs:
+        if not row or not row[0]:
+            continue
+        runs_by_day.setdefault(_norm(str(row[0])), []).append(
+            _summary_dry(row[2] if len(row) > 2 else None))
+    no_exec: list[str] = []
+    exec_unknown: list[str] = []
+    for day in window:
+        flags = runs_by_day.get(day) or []
+        if not flags:
+            # 有对账记录（说明引擎当天在跑）却一条 runs 都没有 ⇒ 同样归"没执行"
+            if day in by_day:
+                no_exec.append(day)
+            continue                                  # 连对账都没有 = 缺日，归 S5
+        if any(f is False for f in flags):
+            continue                                  # 这天有真执行
+        if any(f is True for f in flags):
+            no_exec.append(day)                       # 全天只有只读轮 ⇒ 红
+        else:
+            exec_unknown.append(day)                  # 老数据没有该字段 ⇒ 不冒充 exec
     if no_exec:
         fails.append(f"S6 这些天只有只读监测、没有开过执行开关：{no_exec[:5]}")
+    # 全是"说不清"（旧数据/写入方没升级）⇒ **不许**判 READY：S6 这条根本没被验证过。
+    # 这跟"不适用=绿"是同一类病，所以宁可红，也不把"没判"当"判过"。
+    if exec_unknown and not any(f is False for flags in runs_by_day.values() for f in flags
+                                if f is not None):
+        fails.append(f"S6 无法判定：{len(exec_unknown)} 天的 runs.summary 都没有 dry_run 字段"
+                     f"（写入方未升级到记录执行开关状态）")
 
     ready = not fails
     # `NOT_READY` = "系统还没跑满窗口"（时间不够，不是问题）；窗口已满但判据红 = `BLOCKED`。
@@ -123,6 +175,7 @@ def judge(data: dict, days: int = 14, allow_gap: int = 0) -> dict:
     return {"ready": ready, "status": status, "fails": fails, "days": detail,
             "window": window, "covered": n_cov, "missing": missing,
             "bad_days": bad_days, "no_exec_days": no_exec,
+            "exec_unknown_days": exec_unknown,
             "span_ok": span_ok,
             "n_reconcile_rows": len(recs), "n_run_rows": len(runs)}
 

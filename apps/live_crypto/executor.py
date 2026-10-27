@@ -57,6 +57,11 @@ class ExecResult:
         d = {"placed": len(self.placed), "rejected": len(self.rejected),
              "failed": len(self.failed), "skipped": len(self.skipped),
              "seconds": round(self.seconds, 2)}
+        # 「持有但没有任何目标」的标的数（DEF-20261027-22）：>0 说明本轮**看不清**这些仓位，
+        # 是数据/策略异常的信号，**必须能被判据看见**（不是 quietly skip）。
+        nt = sum(1 for s in self.skipped if s.get("reason") == "no_target")
+        if nt:
+            d["no_target"] = nt
         if self.lev_errors:
             d["lev_errors"] = len(self.lev_errors)
         return d
@@ -111,26 +116,66 @@ def min_notional(symbol_info: dict) -> Decimal:
     return Decimal("50")
 
 
-def build_client_order_id(utc_date: str, symbol: str, seq: int) -> str:
-    """`<YYYYMMDD>-<SYMBOL>-<seq>`（≤36 字符、只含 `[A-Za-z0-9_-]`，符合官方规则）。"""
-    return f"{utc_date}-{symbol}-{seq}"
+def build_client_order_id(utc_date: str, symbol: str, seq: int,
+                          tag: str | None = None) -> str:
+    """`<YYYYMMDD>-<SYMBOL>[-<tag>]-<seq>`（≤36 字符、只含 `[A-Za-z0-9_-]`）。
+
+    🔴 `tag` = **本轮标识**（DEF-20261027-23，2026-10-27 加）：没有它时 cid 只由
+    `(UTC 日期, 标的, 轮内序号)` 决定，而序号**每轮重置** ⇒ magic 每 5 分钟一轮，
+    同一天里"两轮第一个动的是同一只"就会产出**完全相同的 cid** ⇒
+    台账 `record_intent` 静默 return（新单不落库）、`record_order_result` 按 cid 覆盖
+    ⇒ **N 笔压成 1 行**、`orders_today` 少算、单日笔数闸失效。
+    加 6 位 `HHMMSS` 后，同一轮内仍确定性、跨轮唯一，且人眼可读。
+    """
+    core = f"{utc_date}-{symbol}"
+    if tag:
+        return f"{core}-{tag}-{seq}"
+    return f"{core}-{seq}"
 
 
 def plan_orders(targets: dict[str, float], *, equity: float,
                 positions: list[dict], price_of: dict[str, float],
-                limits: risk_mod.RiskLimits) -> list[dict]:
+                limits: risk_mod.RiskLimits, absent: str = "skip") -> list[dict]:
     """目标权重 → 差额订单清单（**纯函数**，不发单、不读盘）。
 
-    `targets`：{symbol: 目标权重}（正=多，0=平掉）。
+    `targets`：{symbol: 目标权重}（正=多，**0.0 = 显式平掉**）。
     `positions`：币安 `positionRisk` 的行（要 `symbol`/`positionAmt`/`markPrice`）。
     差额口径：目标名义 = equity × weight；差额 = 目标名义 − 当前名义（`positionAmt × markPrice`）。
+
+    ## 🔴 「缺席」与「显式 0」是两件事（DEF-20261027-22，2026-10-27 修）
+
+    旧实现把 `targets.get(sym, 0.0)` 用于**所有**"持有但不在 targets 里"的标的 ⇒
+    **策略异常/某标的缺数据 = 市价全平**（且 `reduce_only=True` 绕过全部风控）。
+    2026-10-27 实测：`plan_orders({}, 有 3 个持仓)` 产出 **3 张全平单**。
+
+    现在由 `absent` 决定（默认 `"skip"` = fail-closed）：
+
+    | 情形 | 语义 | 动作 |
+    |:--|:--|:--|
+    | `sym in targets`（含 `0.0`） | 策略**显式**表态 | 按差额下单（0 ⇒ 平仓） |
+    | `sym not in targets` 但有持仓 | **数据缺失/策略没表态** | `skip(reason=no_target)`，**不平仓** |
+
+    ⚠️ 为什么不能简单地"缺席就不动"就完事：那样**真正掉出池的持仓会永远不平**。
+    正解是让**策略产物显式区分"零目标"与"无目标"**（`magic._targets_from_decisions` 已按此改）；
+    `absent="close"` 只留给"我确知目标集是全集"的调用方，**不要**在数据可能缺的路径上用。
     """
+    if absent not in ("skip", "close"):
+        raise ValueError(f"absent 只能是 skip|close，收到 {absent!r}")
     cur = {p["symbol"]: p for p in positions or []}
     out: list[dict] = []
     for sym in sorted(set(targets) | {s for s in cur if abs(float(cur[s].get("positionAmt") or 0)) > 0}):
-        w = float(targets.get(sym, 0.0))
         pos = cur.get(sym) or {}
         amt = float(pos.get("positionAmt") or 0.0)
+        if sym not in targets:
+            # 「缺席」≠「零目标」。默认不碰；把事实报出去让判据/人看见。
+            if absent == "skip":
+                out.append({"symbol": sym, "action": "skip", "reason": "no_target",
+                            "cur_notional": round(amt * float(price_of.get(sym)
+                                                            or pos.get("markPrice") or 0.0), 2)})
+                continue
+            w = 0.0
+        else:
+            w = float(targets.get(sym) or 0.0)
         px = float(price_of.get(sym) or pos.get("markPrice") or 0.0)
         if px <= 0:
             out.append({"symbol": sym, "action": "skip", "reason": "no_price"})
@@ -145,8 +190,17 @@ def plan_orders(targets: dict[str, float], *, equity: float,
             continue
         side = "BUY" if delta > 0 else "SELL"
         reduce_only = (delta < 0 and cur_notional > 0 and tgt_notional <= 0)
+        # 🔴 敞口带符号（DEF-20261027-21）：已有仓位时 `delta` 的符号**就是**敞口变化；
+        #    无仓却要 SELL 是"开空"（本系统只做多，但别把它误当减仓）。
+        if cur_notional > 0:
+            exposure_delta = delta
+        elif delta > 0:
+            exposure_delta = delta
+        else:
+            exposure_delta = abs(delta)
         out.append({"symbol": sym, "action": "order", "side": side,
                     "notional": abs(delta), "reduce_only": reduce_only,
+                    "exposure_delta": exposure_delta,
                     "cur_notional": round(cur_notional, 2),
                     "tgt_notional": round(tgt_notional, 2), "price": px})
     return out
@@ -154,16 +208,21 @@ def plan_orders(targets: dict[str, float], *, equity: float,
 
 def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             utc_date: str, dry_run: bool = False,
-            allowed_symbols: frozenset[str] | None = None) -> ExecResult:
+            allowed_symbols: frozenset[str] | None = None,
+            round_tag: str | None = None) -> ExecResult:
     """按计划下单。**逐笔隔离**：一笔失败不影响其它。
 
     🔴 `allowed_symbols` 必须由调用方按**流动性**算出来（`tick.top_liquid_symbols`）。
     ⚠️ 曾经把它写成"= 本次计划里的标的"——那让白名单检查形同虚设（自证自），
     2026-10-23 自查发现并改掉。传 None 时**全部拒绝**（fail-closed），不是全部放行。
+
+    `round_tag`：本轮标识（`HHMMSS` 级），进 cid 防同日跨轮复用（DEF-20261027-23）。
+    缺省由本函数按当前时刻生成 —— **不建议**省，否则同日多轮会撞 cid。
     """
     t0 = time.time()
     res = ExecResult()
     seq = 0
+    tag = str(round_tag).strip() if round_tag else time.strftime("%H%M%S")
 
     # 账户状态（风控输入）：权益/总敞口/日初权益/当日笔数
     acct = client.account()
@@ -193,11 +252,14 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             lev_errors.append(f"{sym}: {type(e).__name__}: {str(e)[:120]}")
 
     allowed = allowed_symbols if allowed_symbols is not None else frozenset()
-    state = risk_mod.AccountState(
-        equity=equity, gross_notional=gross, day_start_equity=day_start,
-        orders_today=ledger.orders_today(utc_date),
-        allowed_symbols=allowed,
-    )
+    # 🔴 轮级闸（DEF-20261027-17）：状态**随单推进**，不再轮初拍一次后用到底。
+    gate = risk_mod.RoundGate(
+        limits=limits,
+        state=risk_mod.AccountState(
+            equity=equity, gross_notional=gross, day_start_equity=day_start,
+            orders_today=ledger.orders_today(utc_date),
+            allowed_symbols=allowed,
+        ))
 
     for p in plans:
         if p["action"] != "order":
@@ -210,8 +272,10 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
         actual_lev = lev_by_sym.get(sym) or float(limits.max_leverage)
         intent = risk_mod.OrderIntent(
             symbol=sym, side=side, notional=notional,
-            reduce_only=bool(p.get("reduce_only")), leverage=actual_lev)
-        d = risk_mod.evaluate(intent, state, limits)
+            reduce_only=bool(p.get("reduce_only")), leverage=actual_lev,
+            exposure_delta=(None if p.get("exposure_delta") is None
+                            else float(p["exposure_delta"])))
+        d = gate.consider(intent)
         if not d.ok:
             ledger.record_risk(d.code, sym, side, notional,
                                {"reason": d.reason, "snapshot": d.snapshot})
@@ -232,12 +296,18 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             continue
 
         seq += 1
-        cid = build_client_order_id(utc_date, sym, seq)
+        cid = build_client_order_id(utc_date, sym, seq, tag=tag)
         if dry_run:
             res.placed.append({"symbol": sym, "side": side, "qty": str(qty), "cid": cid,
                                "dry_run": True})
             continue
-        ledger.record_intent(cid, sym, side, float(qty), reduce_only=bool(p.get("reduce_only")))
+        # 🔴 cid 撞车 = 台账会静默吞掉这笔单（DEF-20261027-23）⇒ 当**失败**处理，不下单。
+        #    fail-closed：宁可这单不发，也不发一笔台账记不下的单。
+        if not ledger.record_intent(cid, sym, side, float(qty),
+                                    reduce_only=bool(p.get("reduce_only"))):
+            res.failed.append({"symbol": sym, "cid": cid, "code": "DUPLICATE_CID",
+                               "error": f"cid {cid} 已存在 ⇒ 台账无法记录，本单不发"})
+            continue
         try:
             r = client.place_order(symbol=sym, side=side, order_type="MARKET",
                                    new_client_order_id=cid, quantity=qty,

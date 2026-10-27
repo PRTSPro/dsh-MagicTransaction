@@ -15,6 +15,7 @@ import json
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -36,6 +37,15 @@ def check_(name: str, cond: bool, detail: str = "") -> None:
         print(f"  FAIL {name}  {detail}")
 
 
+def _iso_now(now_ms: int) -> str:
+    """把注入的 `now_ms` 变成 reconcile.json 里的 `ts` 形状（C3 现在判新鲜度，必须给）。
+
+    ⚠️ **必须用本地时间**：真实写入方（tick/intraday）用的是 `time.strftime(...)`（本地），
+    读取方 `reconcile_age_s` 也按本地解释。用 UTC 造数据会在 UTC+8 机器上凭空多出 8 小时。
+    """
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now_ms / 1000))
+
+
 def _mkstate(tmp: Path, *, last_bar_ms: int | None, reconcile: dict | None) -> Path:
     if last_bar_ms is not None:
         (tmp / "intraday_last_bar").write_text(str(last_bar_ms), encoding="utf-8")
@@ -54,7 +64,8 @@ def main() -> int:
     print("=== S1 全新状态 ⇒ 全绿 ===")
     with tempfile.TemporaryDirectory() as d:
         sd = _mkstate(Path(d), last_bar_ms=now - 60_000,
-                      reconcile={"zero_anomaly": True, "verdict": "ZERO_ANOMALY", "n_anomalies": 0})
+                      reconcile={"zero_anomaly": True, "verdict": "ZERO_ANOMALY", "n_anomalies": 0,
+                                 "ts": _iso_now(now)})
         res = check(sd, now_ms=now)
         m = _ids(res)
         check_("S1 C2 bar 新鲜 = ✓", m["C2"]["ok"], m["C2"]["detail"])
@@ -63,7 +74,8 @@ def main() -> int:
     print("=== S2 bar 太旧 ⇒ C2 必红（引擎没在算）===")
     with tempfile.TemporaryDirectory() as d:
         sd = _mkstate(Path(d), last_bar_ms=now - 20 * 60_000,
-                      reconcile={"zero_anomaly": True, "verdict": "ZERO_ANOMALY"})
+                      reconcile={"zero_anomaly": True, "verdict": "ZERO_ANOMALY",
+                                 "ts": _iso_now(now)})
         m = _ids(check(sd, now_ms=now))
         check_("S2 C2 判红", not m["C2"]["ok"], m["C2"]["detail"])
 
@@ -71,9 +83,21 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         sd = _mkstate(Path(d), last_bar_ms=now - 60_000,
                       reconcile={"zero_anomaly": False, "verdict": "ANOMALIES_FOUND",
-                                 "n_anomalies": 3})
+                                 "n_anomalies": 3, "ts": _iso_now(now)})
         m = _ids(check(sd, now_ms=now))
         check_("S3 C3 判红", not m["C3"]["ok"], m["C3"]["detail"])
+
+    print("=== S3b 对账文件停在旧值 ⇒ C3 必红（DEF-20261027-18 的负例）===")
+    # 内容仍是 zero_anomaly、只是不再更新 —— 旧实现会判绿（"对账永久绿"正是这个形态）
+    with tempfile.TemporaryDirectory() as d:
+        stale = {"zero_anomaly": True, "verdict": "ZERO_ANOMALY", "n_anomalies": 0,
+                 "ts": _iso_now(now - 3 * 3600_000)}
+        m = _ids(check(_mkstate(Path(d), last_bar_ms=now - 60_000, reconcile=stale), now_ms=now))
+        check_("S3b 陈旧对账判红", not m["C3"]["ok"], m["C3"]["detail"])
+    with tempfile.TemporaryDirectory() as d:
+        no_ts = {"zero_anomaly": True, "verdict": "ZERO_ANOMALY"}
+        m = _ids(check(_mkstate(Path(d), last_bar_ms=now - 60_000, reconcile=no_ts), now_ms=now))
+        check_("S3c 缺 ts 判红（无法判新鲜度不许当绿）", not m["C3"]["ok"], m["C3"]["detail"])
 
     print("=== S4 状态文件缺失 ⇒ C2/C3 都红（不静默放过）===")
     with tempfile.TemporaryDirectory() as d:
@@ -83,7 +107,7 @@ def main() -> int:
 
     print("=== S5 判据齐全（C1~C7 都出现）===")
     with tempfile.TemporaryDirectory() as d:
-        sd = _mkstate(Path(d), last_bar_ms=now, reconcile={"zero_anomaly": True})
+        sd = _mkstate(Path(d), last_bar_ms=now, reconcile={"zero_anomaly": True, "ts": _iso_now(now)})
         ids = {c["id"] for c in check(sd, now_ms=now)["checks"]}
         check_("S5 含 C1~C7", ids >= {"C1", "C2", "C3", "C4", "C5", "C6", "C7"},
               f"实际 {sorted(ids)}")

@@ -532,8 +532,8 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     now = int(now_ms if now_ms is not None else time.time() * 1000)
 
     prof = (os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip().lower()
-    risk_mod.guard_profile(prof, env)                    # 🔴 testnet-only fail-closed
-    limits = risk_mod.RiskLimits.from_env()
+    # 唯一落点：from_env + testnet-only 守卫（DEF-20261027-20，三入口同款）
+    limits = risk_mod.load_limits_for_trading(env, prof)
 
     spec = spec_override or load_spec(strategy_path)
     bar_ms = int(spec["bar_ms"])
@@ -679,6 +679,14 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     n_orders_today = led.orders_today(_utc_date(now))
     allowed = frozenset(spec["symbols"])
     n_new = 0
+    # 🔴 轮级闸（DEF-20261027-17）：与 `executor.execute` 同一份实现、同一份语义。
+    #    旧实现每候选重建 `AccountState` 再手工 `gross += notional` —— 与 executor 的
+    #    "轮初拍一次不推进"正好是同一件事的两套写法，任一漏改就是静默不一致。
+    gate = risk_mod.RoundGate(
+        limits=limits,
+        state=risk_mod.AccountState(equity=acct["equity"], gross_notional=gross,
+                                   day_start_equity=day_start,
+                                   orders_today=n_orders_today, allowed_symbols=allowed))
     for c in accepted:
         layer = spec["layers"][c["layer"]]
         if max_new_entries is not None and n_new >= max_new_entries:
@@ -688,10 +696,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         price = float(bars_by_sym[c["symbol"]][-1]["c"])
         intent = risk_mod.OrderIntent(symbol=c["symbol"], side="BUY", notional=notional,
                                       reduce_only=False, leverage=float(layer["lev"]))
-        state_ = risk_mod.AccountState(equity=acct["equity"], gross_notional=gross,
-                                       day_start_equity=day_start,
-                                       orders_today=n_orders_today, allowed_symbols=allowed)
-        d = risk_mod.evaluate(intent, state_, limits)
+        d = gate.consider(intent)
         if not d.ok:
             led.record_risk(d.code, c["symbol"], "BUY", notional,
                             {"reason": d.reason, "snapshot": d.snapshot})
@@ -752,7 +757,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         led.open_event(rec)
         opens.append(rec)
         n_new += 1
-        gross += notional
+        # 敞口推进已由 `gate.consider()` 承担（DEF-20261027-17：轮内累计的**唯一落点**）
         entries.append(placed)
     out["entries"] = entries
 

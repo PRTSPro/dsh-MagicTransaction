@@ -338,6 +338,13 @@ GATES = [
     ("实盘测试（快档）", [str(ROOT / "apps" / "live" / "tests" / "run_all.py")],
      str(ROOT / "apps" / "live" / "tests"),
      "实盘 36 例离线用例（钉版不污染/日历口径时效/逐账本隔离/快照复用/现金约束/回填留痕/as-of 超卖），LIVE_DATA=临时目录", True),
+    # 2026-10-27 新增（DEF-20261027-19）：加密实盘 11 个测试文件 / 300+ 例，此前**门禁 0 命中**
+    # （`grep live_crypto 门禁.py` = 0），镜像构建只手工跑 3 个 ⇒ 其余 9 个（正是 4 次生产事故的
+    # 回归用例，含 `test_order_qty`/`test_decision_exec`/`test_bars_cache`）只能靠人记得跑。
+    # 本域跑快档（13.5s / 实测）；`replay_parity` 需要对拍制品，留在 `--with-parity` 手工档。
+    ("加密实盘测试（快档）", [str(ROOT / "apps" / "live_crypto" / "tests" / "run_all.py")],
+     str(ROOT / "apps" / "live_crypto" / "tests"),
+     "加密实盘 11 个用例文件全跑（目标语义/轮级闸/cid/对账窗/soak/selfcheck/bars缓存/流动性/数量量化），任一文件红即域红", True),
     ("Rust 四环 test", [str(ROOT / "scripts" / "md_tools" / "build.py"), "test", "--release"],
      str(ROOT), "md_tools/sim_train_rs/sim_core/strategy_rs 全量单测", True),
     ("Rust lint 门 clippy", [str(ROOT / "scripts" / "md_tools" / "build.py"), "clippy", "--release"],

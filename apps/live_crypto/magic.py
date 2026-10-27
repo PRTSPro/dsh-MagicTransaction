@@ -158,6 +158,8 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
         #      · 最新那根 `signal=1` ⇒ 目标 = 它所在信号段的 `w_tgt`（往回找最近的非占位 weight）
         #      · 最新那根 `signal=0` ⇒ 无目标（平掉）
         #    直接 `signal × weight` 相乘会把占位值当成 0.000001 的目标 ⇒ 静默建出错误仓位。
+        #    ⚠️ 2026-10-27（DEF-20261027-22）：`signal=0` 必须落**显式 0.0**（平的意图），
+        #       不能靠"从 targets 里消失"表达 —— 那与"缺数据"无法区分，执行层只能当全平。
         latest = con.execute(
             "SELECT max(time) FROM read_parquet(?)", [dec_pq]).fetchone()[0]
         cols = {r[0] for r in con.execute(
@@ -179,17 +181,40 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
     finally:
         con.close()
 
-    targets: dict[str, float] = {}
-    for sym, sig, w_src in rows:
-        if int(sig) == 0 or w_src is None:
-            continue                          # 无信号 / 该信号段没有真实权重 ⇒ 不设目标
-        w = float(sig) * float(w_src)
-        if abs(w) > 1e-9:
-            targets[sym] = w
-    return {"targets": targets, "as_of": str(latest),
+    targets, absent = map_targets(rows)
+    return {"targets": targets, "absent": absent, "as_of": str(latest),
             "sizing": "weight" if size_col == "weight" else "frac_legacy",
             "gross": round(sum(abs(v) for v in targets.values()), 6),
             "rows": int(n_rows), "seconds": round(time.time() - t0, 2)}
+
+
+def map_targets(rows) -> "tuple[dict[str, float], list[str]]":
+    """`(sym, signal, w_src)` 行 → `(targets, absent)`。**纯函数**，不读盘不联网。
+
+    这是"策略说什么"到"执行层该怎么动"的**唯一翻译点**，所以抽出来单测
+    （`tests/test_target_semantics.py`）。三条语义（DEF-20261027-22）：
+
+    | 行 | 语义 | 产出 |
+    |:--|:--|:--|
+    | `signal = 0` | 策略**明确说没有仓位** | `targets[sym] = 0.0` ⇒ **要平仓** |
+    | `signal = 1` 且回溯到真实权重 | 持仓目标 | `targets[sym] = 权重` |
+    | `signal IS NULL` / `signal=1` 但回溯不到权重 | **数据异常** | 进 `absent` ⇒ 本轮不动它 |
+
+    🔴 旧实现把前两种与第三种都做成"从 targets 里消失"⇒ 执行层无从区分，
+    只能把"缺席"当全平 ⇒ **一次数据抖动就把全部持仓市价平掉**。
+    """
+    targets: dict[str, float] = {}
+    absent: list[str] = []
+    for sym, sig, w_src in rows:
+        if sig is None or (int(sig) != 0 and w_src is None):
+            absent.append(str(sym))
+            continue
+        if int(sig) == 0:
+            targets[str(sym)] = 0.0            # 显式平仓（真的出场）
+            continue
+        w = float(sig) * float(w_src)
+        targets[str(sym)] = w if abs(w) > 1e-9 else 0.0
+    return targets, sorted(absent)
 
 
 def _st_snapshot(client) -> None:
@@ -211,7 +236,8 @@ def _st_snapshot(client) -> None:
 
 
 def run_round(*, env: str = "testnet", strategy_path: str | None = None,
-              dry_run: bool = False, limit: int = DEFAULT_LIMIT) -> dict:
+              dry_run: bool = False, limit: int = DEFAULT_LIMIT,
+              now_ms: int | None = None) -> dict:
     """一轮完整执行：拉 bars → 算目标 → 差额下单 → 台账 → 对账。
 
     与 `tick.run_round` 的分工：**目标来源不同**（这里调策略自己的 `signals()`，
@@ -219,6 +245,11 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
 
     🔴 **bar 幂等闸**（`<state>/magic_last_bar`）：同一根 5m bar 只处理一次。
     与 `intraday.py` 同款 —— 否则 60s 调度会在同一根 bar 上重复下单。
+
+    `now_ms`：**注入时钟**（缺省 = 墙钟）。给测试用 —— 2026-10-27 实测
+    `tests/test_bars_cache.py` 的 T9f/T9l 是**随墙钟腐烂的红**：
+    假行情锚点写死在某一时刻，而引擎取真实 `now` 算 `lag_bars` ⇒ 隔几小时必红。
+    有了这个参数，端到端用例才能既确定、又真跑完整一轮。
     """
     from . import executor as ex                        # noqa: PLC0415
     from . import ledger as led_mod                     # noqa: PLC0415
@@ -230,7 +261,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     t0 = time.time()
     st = _state()
     prof = (os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip()
-    limits = risk_mod.RiskLimits.from_env()   # 与 tick 同款
+    limits = risk_mod.load_limits_for_trading(env)   # 与 tick/intraday 同款（含 testnet-only 守卫）
     exec_on = (os.environ.get("ADATA_CRYPTO_EXEC") or "").strip().lower() == "on"
     out: dict[str, Any] = {"schema": 1, "ok": True, "env": env, "engine": "magic",
                            "dry_run": bool(dry_run), "exec_on": exec_on,
@@ -247,7 +278,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     client = UmClient(env=env, recv_window_ms=60_000, budget_s=300.0,
                       bucket=make_bucket())
     bars_by_sym, meta = fetch_bars(client, spec["symbols"], INTERVAL, limit=limit)
-    now_ms = int(time.time() * 1000)
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     df = klines_to_frame(bars_by_sym, now_ms=now_ms)
     cur_bar_ms = int(df["time"].max().replace(tzinfo=timezone.utc).timestamp() * 1000) \
         if len(df) else 0
@@ -318,6 +349,10 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     res = targets_from_bars(win, str(strategy_path), st / "magic_work")
     out.update({"targets": res["targets"], "as_of": res["as_of"],
                 "gross": res["gross"], "targets_seconds": res["seconds"]})
+    # 「策略没表态」的标的（signal IS NULL / 回溯不到真实权重）——**不是零目标**。
+    # 它们若有持仓，本轮不会动（fail-closed），且这个数必须进轮明细让判据看见。
+    out["targets_absent"] = {"n": len(res.get("absent") or []),
+                             "symbols": (res.get("absent") or [])[:10]}
 
     led = led_mod.Ledger((st / "ledger.duckdb") if st else led_mod.default_path())
     acct = client.account()
@@ -351,9 +386,13 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         # 绝对下限（倍率 × 单笔最大名义）+ **live 公开端点的真量**，不再用 testnet 假量/跨市场 top_n。
         allowed = liquidity_whitelist(client, limits, state=st)
         out["allowed_symbols"] = {"n": len(allowed), "top": sorted(allowed)[:5]}
+        # `round_tag` = 本根 bar 的时刻（HHMMSS）：同一根 bar 内确定性、跨 bar 唯一
+        # ⇒ 不再出现"同日两轮同标的撞 cid"（DEF-20261027-23）。
         r = ex.execute(plans, client=client, ledger=led, limits=limits,
                        utc_date=_utc_date(now_ms), dry_run=dry_run,
-                       allowed_symbols=allowed)
+                       allowed_symbols=allowed,
+                       round_tag=time.strftime("%H%M%S", time.gmtime(cur_bar_ms / 1000))
+                       if cur_bar_ms else None)
         out["exec"] = {"summary": r.summary(), "placed": r.placed,
                        "rejected": r.rejected, "failed": r.failed, "skipped": r.skipped}
     else:

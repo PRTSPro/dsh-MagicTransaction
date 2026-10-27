@@ -16,23 +16,31 @@ r"""risk.py —— 加密实盘的**下单前风控闸门**（纯函数，无副
 1. **fail-closed**：任何输入不合法（NaN / inf / 负名义 / 未知方向 / 权益不可解释）
    ⇒ **拒单**，不是"放过去再报错"。行情/账户读不到时最危险的事是继续下单。
 2. **只停开仓、不阻止减仓**（与 A 股侧 P2 急停口径一致）：
-   `reduce_only=True` 的指令**绕过**全部"开仓类"限额（名义/杠杆/日亏/笔数/总敞口），
-   只保留输入合法性与权益可解释性检查 —— 否则一道日亏闸门会把止损也一起锁死。
+   **净减敞口**的指令（`signed_exposure() < 0`）**绕过**全部"开仓类"限额
+   （名义/杠杆/日亏/笔数/总敞口），只保留输入合法性、权益可解释性、白名单检查 ——
+   否则一道日亏闸门会把止损也一起锁死。
+   🔴 **2026-10-27 修（DEF-20261027-21）**：判据原来按 `reduce_only` 标志，
+   而调用方只在"目标清零（全平）"时才置它 ⇒ **部分减仓被当开仓拒**（满仓时降不了仓）。
+   现在判据是"敞口往哪个方向走"，`reduce_only` 只保留它本来的语义（交易所下单标志）。
 3. **上限只许更严**：三层（环境变量 → 本模块 `RiskLimits` 缺省 → 调用点）取**最严**值，
    `from_env()` 里做 min();调高必须显式改 `.env` 且老板拍板（生产约束红线）。
+4. **轮内必须随单推进**（2026-10-27 修，DEF-20261027-17）：`evaluate()` 是纯函数、只读快照，
+   所以"一轮 N 单"必须用 [`RoundGate`] 逐单推进状态；直接对同一个 `AccountState` 反复
+   `evaluate()` 会让 N 张单各自合法而合计越界。
 
 用法：
 
-    lim = RiskLimits.from_env()
-    d = evaluate(intent, account, lim)
-    if not d.ok:  # 拒单，记台账 + 报告红标
+    lim = load_limits_for_trading(env)      # 可下单限额（含 testnet-only 守卫，三入口唯一落点）
+    gate = RoundGate(limits=lim, state=acct)
+    for it in intents:
+        d = gate.consider(it)               # 拒单也留痕；受理则状态自动推进
         ...
 """
 from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 
 # ── 规则码（台账/报告/告警都用它，别用自由文本）────────────────────────────
@@ -146,6 +154,27 @@ def guard_profile(profile: str, binance_env: str) -> None:
                            "（只许 conservative | intraday）")
 
 
+def load_limits_for_trading(binance_env: str | None = None,
+                            profile: str | None = None) -> "RiskLimits":
+    """构造**可下单**的限额：`from_env()` + `guard_profile()` —— 三条引擎入口的**唯一落点**。
+
+    🔴 为什么要有它（DEF-20261027-20）：`guard_profile()` 原先只在 `intraday.py` 一处被调用，
+    而 `magic.py` / `tick.py` 同样读 `ADATA_RISK_PROFILE`、同样把档位杠杆 `set_leverage` 下发
+    ⇒ `intraday` 档的 5x/3.80 **只在 1/3 条路径上**受 testnet-only 守卫保护，而
+    `scheduler.py` 的注释却声称"已由 guard_profile 卡住"。
+    现在**所有要下单的入口**都从这里拿限额 ⇒ 加第四颗引擎只要用它就自动继承守卫。
+
+    ⚠️ 只读盘点/报告类路径**不该**调它（会因非 testnet 而 raise）—— 那类路径用
+    `RiskLimits.from_env()` 直接读配置即可。这是刻意分开的：**能下单** 与 **能看配置** 是两件事。
+    """
+    env = (binance_env if binance_env is not None
+           else os.environ.get("BINANCE_ENV") or "").strip()
+    prof = (profile if profile is not None
+            else os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip()
+    guard_profile(prof, env)
+    return RiskLimits.from_env(profile=prof)
+
+
 @dataclass(frozen=True)
 class AccountState:
     """账户读数（来自交易所真值，不是本地估算 —— 对账前置）。"""
@@ -160,13 +189,38 @@ class AccountState:
 
 @dataclass(frozen=True)
 class OrderIntent:
-    """一条**意向单**（风控只判它，不下单）。"""
+    """一条**意向单**（风控只判它，不下单）。
+
+    `exposure_delta` 是本轮新增的**关键字段**（DEF-20261027-21）：
+    「这笔单让总敞口变化多少」（正=变大，负=变小）。由**计划层**（`executor.plan_orders`）
+    按"目标名义 − 当前名义"给出 —— 因为只有它同时知道持仓与目标。
+
+    * 给 `None` ⇒ 退化为旧口径：`reduce_only ? -notional : +notional`（**向后兼容**，
+      但新代码不该依赖它：一个 `SELL` 既可能是"部分减仓"也可能是"开空"，看符号看不出来）。
+    * 为什么不让 `risk.py` 自己猜：它没有持仓输入（纯函数、不读盘），猜就是又一次"缝落在产物上"。
+    """
 
     symbol: str
     side: str                 # "BUY" / "SELL"
-    notional: float           # 名义额（USDT）
+    notional: float           # 名义额（USDT，正值）
     reduce_only: bool = False
     leverage: float = 1.0
+    exposure_delta: float | None = None   #: 本单对**总敞口**的带符号影响
+
+
+def signed_exposure(intent: OrderIntent) -> float:
+    """这笔单让总敞口变化多少（正=变大，负=变小）。
+
+    优先级：显式 `exposure_delta` > `reduce_only` 旧口径 > 按方向（BUY 加 / SELL 减）。
+    ⚠️ 最后那条只为向后兼容**绝不**该成为默认路径：本仓三颗引擎都是多头语义，
+    SELL 一律是减仓，但将来支持做空时"SELL 减敞口"就会是错的 —— 那时必须由计划层给值。
+    """
+    n = float(intent.notional)
+    if intent.exposure_delta is not None:
+        return float(intent.exposure_delta)
+    if intent.reduce_only:
+        return -n
+    return -n if str(intent.side or "").strip().upper() == "SELL" else n
 
 
 @dataclass(frozen=True)
@@ -224,9 +278,13 @@ def evaluate(intent: OrderIntent, acct: AccountState, lim: RiskLimits | None = N
                         f"{intent.symbol} 不在流动性前 {lim.top_n} 白名单（白名单 {len(acct.allowed_symbols)} 个）",
                         snap)
 
-    # ── 以下全是「开仓类」限额：reduce_only 单**一律绕过**（只停开仓、不锁止损）──
-    if intent.reduce_only:
-        return Decision(True, "OK", "减仓单：绕过开仓类限额", snap)
+    # ── 以下全是「开仓类」限额：**净减敞口**的单**一律绕过**（只停开仓、不锁止损）──
+    # 🔴 2026-10-27（DEF-20261027-21）：判据从 `reduce_only` 改为**敞口方向**。
+    #    旧口径下"部分减仓"（0<目标<现有）拿不到 reduce_only 票 ⇒ 满仓时永远降不了仓；
+    #    而"目标清零=全平"反而能过 ⇒ 系统只会全平、不会减仓（行为倒置）。
+    expo = signed_exposure(intent)
+    if expo < 0:
+        return Decision(True, "OK", f"净减敞口 {expo:.2f}：绕过开仓类限额", snap)
 
     if float(intent.leverage) > lim.max_leverage + 1e-12:
         return Decision(False, R_LEVERAGE,
@@ -250,10 +308,55 @@ def evaluate(intent: OrderIntent, acct: AccountState, lim: RiskLimits | None = N
         return Decision(False, R_ORDER_COUNT,
                         f"当日订单 {acct.orders_today} ≥ 上限 {lim.max_orders_per_day}", snap)
 
-    gross_after = float(acct.gross_notional or 0.0) + float(intent.notional)
+    gross_after = float(acct.gross_notional or 0.0) + expo
     cap = lim.max_gross_ratio * equity
     if gross_after > cap + 1e-9:
         return Decision(False, R_GROSS,
                         f"总敞口 {gross_after:.2f} > {lim.max_gross_ratio:g}×权益 {cap:.2f}", snap)
 
     return Decision(True, "OK", "", snap)
+
+
+@dataclass
+class RoundGate:
+    """**一轮内的风控闸**：轮内累计的唯一落点（DEF-20261027-17）。
+
+    为什么必须存在：`evaluate()` 是纯函数、只读快照。调用方若在轮初拍一次 `AccountState`
+    然后对每张单反复 `evaluate()`，N 张单会**各自合法而合计越界**
+    （2026-10-27 实测：轮初 gross=19k/上限 19k，9 张 2.2k 的单全部通过 ⇒ 实际敞口 20k+）。
+
+    用法（三颗引擎统一）：
+
+        gate = RoundGate(limits=lim, state=acct)
+        for intent in intents:
+            d = gate.consider(intent)   # 受理则状态推进；拒单留痕在 .decisions
+            if d.ok: place(...)
+
+    口径（与台账/报告对得上）：
+    * 受理 ⇒ `gross_notional += signed_exposure(intent)`（**下限 0**：敞口不会变成负数）；
+    * 受理 ⇒ `orders_today += 1`（减仓单同样算一笔真实订单；它本来就绕过笔数闸）；
+    * 拒单 ⇒ 状态**不变**（拒单没发出去，不该占额度）。
+    """
+
+    limits: "RiskLimits"
+    state: "AccountState"
+    decisions: list = field(default_factory=list)
+
+    def consider(self, intent: "OrderIntent") -> "Decision":
+        d = evaluate(intent, self.state, self.limits)
+        self.decisions.append(d)
+        if d.ok:
+            gross = max(0.0, float(self.state.gross_notional or 0.0) + signed_exposure(intent))
+            self.state = replace(self.state,
+                                 gross_notional=gross,
+                                 orders_today=int(self.state.orders_today) + 1)
+        return d
+
+    # ── 只读视图（给报告/测试用，不改状态）──
+    @property
+    def n_accepted(self) -> int:
+        return sum(1 for d in self.decisions if d.ok)
+
+    @property
+    def n_rejected(self) -> int:
+        return sum(1 for d in self.decisions if not d.ok)

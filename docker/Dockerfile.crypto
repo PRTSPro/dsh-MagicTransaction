@@ -54,7 +54,11 @@ print('deps ok', d.__version__)" \
  && python apps/live_crypto/tests/test_soak.py > /dev/null && echo "soak selftest ok" \
  && python apps/live_crypto/tests/test_intraday.py > /dev/null && echo "intraday selftest ok"
 
+# 🔴 H5 现在判**对账新鲜度**（DEF-20261027-18，2026-10-27）：阈值 1800s = 6 根 5m bar。
+#    为什么不取 11 分钟：容器 healthcheck 一红就重启，而冷启动要 seed bars 缓存
+#    （每轮 ≤45s、多轮才满）；阈值太紧会变成「种子没完 ⇒ unhealthy ⇒ 重启 ⇒ 还是没种完」的死循环。
+#    11 分钟的口径留给 `selfcheck` C3（不触发重启，可天天跑）。
 HEALTHCHECK --interval=5m --timeout=60s --retries=3 --start-period=2m \
-    CMD ["python", "-m", "live_core.health", "--role", "crypto"]
+    CMD ["python", "-m", "live_core.health", "--role", "crypto", "--reconcile-stale-s", "1800"]
 
 ENTRYPOINT ["python", "-m", "live_core.scheduler", "--role", "crypto"]

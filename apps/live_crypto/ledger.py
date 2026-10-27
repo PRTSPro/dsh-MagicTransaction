@@ -118,20 +118,26 @@ class Ledger:
     # -- 写入 ------------------------------------------------------------------
     def record_intent(self, client_order_id: str, symbol: str, side: str, qty: float,
                       *, price: float | None = None, order_type: str = "MARKET",
-                      reduce_only: bool = False) -> None:
-        """记录**意向**（在下单前调用 —— 崩溃后要能回答"我发过没有"）。"""
+                      reduce_only: bool = False) -> bool:
+        """记录**意向**（在下单前调用 —— 崩溃后要能回答"我发过没有"）。
+
+        返回 `True` = 新写入；`False` = **该 cid 已存在**（2026-10-27 起返回值有意义：
+        旧实现静默 `return`，而"同一 cid 再次出现"其实意味着 **键设计坏了**，
+        调用方必须当失败处理 —— 见 DEF-20261027-23 与 `executor.execute`）。
+        """
         con = self._con()
         try:
             exists = con.execute(
                 "SELECT count(*) FROM orders WHERE client_order_id = ?",
                 [client_order_id]).fetchone()[0]
             if exists:
-                return                                  # 幂等：同 cid 不重复记意向
+                return False                            # 重复 cid：由调用方决定怎么处置
             con.execute(
                 "INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 [client_order_id, None, symbol, side, order_type, float(qty),
                  None if price is None else float(price), bool(reduce_only),
                  "INTENT", _now(), None, None])
+            return True
         finally:
             con.close()
 

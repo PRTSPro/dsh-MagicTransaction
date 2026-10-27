@@ -404,7 +404,9 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
     st = state or _state()
     st.mkdir(parents=True, exist_ok=True)
     utc_date = _utc_date()
-    limits = risk_mod.RiskLimits.from_env()
+    # 🔴 可下单限额 = from_env + testnet-only 守卫（DEF-20261027-20：三入口统一走这一处，
+    #    否则 `intraday` 档的 5x/3.80 只在 intraday 引擎上受守卫，magic/daily 静默放行）。
+    limits = risk_mod.load_limits_for_trading(env)
 
     # 0) 执行开关：**未显式打开就只跑对账，不下单**（默认安全）
     exec_on = os.environ.get("ADATA_CRYPTO_EXEC", "off").strip().lower() in ("1", "true", "on", "yes")
@@ -453,7 +455,8 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
         allowed = liquidity_whitelist(client, limits, state=st)
         out["allowed_symbols"] = {"n": len(allowed), "top": sorted(allowed)[:5]}
         res = ex.execute(plans, client=client, ledger=led, limits=limits,
-                         utc_date=utc_date, dry_run=dry_run, allowed_symbols=allowed)
+                         utc_date=utc_date, dry_run=dry_run, allowed_symbols=allowed,
+                         round_tag=time.strftime("%H%M%S"))
         out["exec"] = {"summary": res.summary(), "placed": res.placed,
                        "rejected": res.rejected, "failed": res.failed,
                        "skipped": res.skipped}
@@ -523,9 +526,13 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
                         "checked": payload.get("checked")}
 
     secs = time.time() - t0
+    # 🔴 `summary` 必须带 `dry_run` / `exec_on`（B2，2026-10-27）：soak 的 S6 靠它区分
+    #    「真跑过」与「只是只读轮」。不带 ⇒ 14 天全只读也能刷成 READY。
+    _run_summary = dict(out.get("exec", {}).get("summary") or {})
+    _run_summary.update({"dry_run": bool(dry_run or not exec_on), "exec_on": bool(exec_on)})
     led.record_run(date=utc_date, strategy=os.environ.get("ADATA_CRYPTO_STRATEGY", "unspecified"),
                    verdict="OK" if out["exec"]["summary"]["failed"] == 0 and zero else "ATTENTION",
-                   summary=out.get("exec", {}).get("summary") or {}, seconds=secs)
+                   summary=_run_summary, seconds=secs)
     out["seconds"] = round(secs, 2)
     out["ok"] = out["exec"]["summary"]["failed"] == 0 and zero
     return out

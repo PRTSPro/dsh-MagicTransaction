@@ -119,7 +119,35 @@ def _check_heartbeat(st: Path, max_age_s: float) -> str | None:
     return None
 
 
-def _check_reconcile(st: Path) -> str | None:
+def reconcile_age_s(rec: dict | None, *, now: float | None = None) -> float | None:
+    """`reconcile.json` 里的 `ts` 距今多少秒（**纯函数**，读不懂就给 None）。
+
+    🔴 为什么单独抽出来（DEF-20261027-18，2026-10-27）：
+    对账是**唯一**能发现「台账 ≠ 交易所」的判据，而 H5 / selfcheck C3 都只看
+    `zero_anomaly` 的**内容**、不看**新鲜度** —— 引擎一旦不再写这个文件，
+    它就会永远停在最后一次成功值上，而两边都报绿（`reconcile.json` 的 `ts`
+    其实一直是写着的，只是没有消费者）。
+
+    这里是"时限"的**唯一定义点**：`health`（H5，可选）与 `selfcheck`（C3，默认开）
+    都调它，避免又出现"两个地方各判一个阈值"。
+
+    ⚠️ **时区口径**：`ts` 由写入方用 `time.strftime("%Y-%m-%dT%H:%M:%S")` 写，是**写入方本地时间**；
+    这里按**读者本地时间**解释。容器内（`TZ=UTC`，读写同容器）自洽；跨时区读别人的 state
+    会凭空偏几小时 ⇒ **偏大只会判红**（不会静默判绿），可接受但有据可查。
+    """
+    if not isinstance(rec, dict):
+        return None
+    ts = rec.get("ts")
+    if not ts:
+        return None
+    try:
+        t = time.mktime(time.strptime(str(ts)[:19], "%Y-%m-%dT%H:%M:%S"))
+    except (ValueError, OverflowError):
+        return None
+    return max(0.0, (time.time() if now is None else float(now)) - t)
+
+
+def _check_reconcile(st: Path, *, stale_s: float = 0.0) -> str | None:
     f = st / "reconcile.json"
     if not f.exists():
         return f"H5 尚未跑过对账：{f}（加密实盘上线前必须有对账记录）"
@@ -127,12 +155,22 @@ def _check_reconcile(st: Path) -> str | None:
         rec = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         return f"H5 对账文件读不懂：{e}"
-    if rec.get("zero_anomaly") is True:
-        return None
-    if rec.get("verdict") == "ZERO_ANOMALY":
-        return None
-    return (f"H5 最近一次对账**有异常**：verdict={rec.get('verdict')!r} "
-            f"n_anomalies={rec.get('n_anomalies')!r} —— 对不上账不许报 healthy")
+    # 内容判据（原有口径，不动）
+    if rec.get("zero_anomaly") is not True and rec.get("verdict") != "ZERO_ANOMALY":
+        return (f"H5 最近一次对账**有异常**：verdict={rec.get('verdict')!r} "
+                f"n_anomalies={rec.get('n_anomalies')!r} —— 对不上账不许报 healthy")
+    # 新鲜度判据（DEF-20261027-18）：**默认关闭**（stale_s=0），只显式开启时生效。
+    # 为什么不默认开：`docker healthcheck` 一红就重启容器，而冷启动/种子期本来就不出对账,
+    # 会变成「数据没到 ⇒ unhealthy ⇒ 重启 ⇒ 还是没到」的死循环（health.py:6-8 的老坑）。
+    # 日常靠 `selfcheck` C3（默认开）+ `magic` 轮内的陈旧告警来抓，不拿容器健康当探针。
+    if stale_s and stale_s > 0:
+        age = reconcile_age_s(rec)
+        if age is None:
+            return "H5 对账文件缺 ts ⇒ 无法判新鲜度（不许当绿的）"
+        if age > stale_s:
+            return (f"H5 对账**不再更新**：{age / 60:.1f} 分钟 > {stale_s / 60:.0f} 分钟 —— "
+                    f"引擎可能已停写对账（文件停在旧值，内容仍是 zero_anomaly）")
+    return None
 
 
 def judge_business(role: str, *, n_rows: int | None, err: str | None) -> str | None:
@@ -182,7 +220,8 @@ def _check_business(role: str) -> str | None:
 
 
 def check(role: str, state: Path | None = None, *, max_beat_age_s: float = 3600.0,
-          no_heartbeat: bool = False, no_business: bool = False) -> int:
+          no_heartbeat: bool = False, no_business: bool = False,
+          reconcile_stale_s: float = 0.0) -> int:
     st = state or Path(os.environ.get("ADATA_STATE_DIR") or "/state")
     errs: list[str] = []
     ok: list[str] = []
@@ -220,7 +259,7 @@ def check(role: str, state: Path | None = None, *, max_beat_age_s: float = 3600.
 
     # H5 对账（仅加密）
     if role == "crypto":
-        e = _check_reconcile(st)
+        e = _check_reconcile(st, stale_s=reconcile_stale_s)
         (errs if e else ok).append(e or "H5 最近对账零异常")
 
     # H6 业务面（结构性：湖可查 + 目标表非空；新鲜度不归这里）
@@ -257,10 +296,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-heartbeat", action="store_true", help="不判 H4（外部触发型角色）")
     ap.add_argument("--no-business", action="store_true",
                     help="不判 H6 业务面（无业务湖的环境：构建期冒烟/单测）")
+    ap.add_argument("--reconcile-stale-s", type=float, default=0.0,
+                    help="H5 新鲜度阈值（秒；**0 = 关闭**，见 _check_reconcile 的注释："
+                         "容器 healthcheck 一红就重启，冷启动期会死循环）")
     a = ap.parse_args(argv)
     st = Path(a.state) if a.state else None
     return check(a.role, st, max_beat_age_s=a.max_beat_age, no_heartbeat=a.no_heartbeat,
-                 no_business=a.no_business)
+                 no_business=a.no_business, reconcile_stale_s=a.reconcile_stale_s)
 
 
 if __name__ == "__main__":

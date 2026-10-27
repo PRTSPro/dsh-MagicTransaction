@@ -41,6 +41,35 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 BAR_MS = 300_000           # 5m
 STALE_LIMIT_MS = 8 * 60_000
 HEARTBEAT_LIMIT_S = 90
+#: C3 对账新鲜度阈值（DEF-20261027-18）：缺省 11 分钟 = 2 根 5m bar + 60s 余量
+#: （老板 2026-10-27 拍板的口径：对账死了要在个位数分钟内被发现，而不是等 14 天 soak）。
+#: 可用 `ADATA_RECONCILE_STALE_S` 覆盖（daily 引擎 15 分钟一轮，需要调大）。
+RECONCILE_STALE_S = float(os.environ.get("ADATA_RECONCILE_STALE_S") or 660.0)
+
+
+def _load_reconcile_age():
+    """把「ts 距今多少秒」的**唯一定义点**（`live_core.health.reconcile_age_s`）接进来。
+
+    H5 与 C3 必须用同一份时限口径 —— 两处各写一个阈值正是 DEF-20261027-18 的成因。
+    容器里 `PYTHONPATH=/opt/adata/apps` 直接可导入；以脚本方式直接跑时把 `apps/` 补进
+    sys.path 再试一次。**真导不到就返回 None，由 C3 判红**（判据缺失 ≠ 通过）。
+    """
+    try:
+        from live_core.health import reconcile_age_s  # noqa: PLC0415
+        return reconcile_age_s
+    except Exception:                                     # noqa: BLE001
+        pass
+    apps = Path(__file__).resolve().parents[1]
+    if str(apps) not in sys.path:
+        sys.path.insert(0, str(apps))
+    try:
+        from live_core.health import reconcile_age_s  # noqa: PLC0415
+        return reconcile_age_s
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
+_reconcile_age_s = _load_reconcile_age()
 
 
 def _state_dir() -> Path:
@@ -94,12 +123,33 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
             f"{bar_file.name} 最后处理 bar {_iso(last_bar)}（{_iso(closed_ms)} 收盘），"
             f"距今 {age_ms/1000:.0f}s（上限 {STALE_LIMIT_MS/1000:.0f}s）")
 
-    # ── C3 对账 ──
+    # ── C3 对账（内容 + **新鲜度**）──
+    # 🔴 DEF-20261027-18（2026-10-27 修）：原来只判 `zero_anomaly` 的**内容**。
+    #    引擎一旦不再写这个文件（magic 的两条早退路径都在 `_reconcile` 之前 return），
+    #    文件就永远停在最后一次成功值上 ⇒ C3 永久绿。现在补 ts 判据：
+    #    缺 ts / ts 读不懂 / 超阈值 都判红。`ts` 一直是有写的，只是从来没消费者。
     rec_file = sd / "reconcile.json"
     try:
         rec = json.loads(rec_file.read_text(encoding="utf-8"))
-        add("C3", "对账", bool(rec.get("zero_anomaly")),
-            f"verdict={rec.get('verdict')} n={rec.get('n_anomalies')} ts={rec.get('ts')}")
+        content_ok = bool(rec.get("zero_anomaly"))
+        age = _reconcile_age_s(rec) if _reconcile_age_s is not None else None
+        if _reconcile_age_s is None:
+            add("C3", "对账", False,
+                "新鲜度判据不可用（live_core.health 导入失败）—— 判据缺失不许当绿")
+        elif not content_ok:
+            add("C3", "对账", False,
+                f"verdict={rec.get('verdict')} n={rec.get('n_anomalies')} ts={rec.get('ts')}")
+        elif age is None:
+            add("C3", "对账", False,
+                f"对账文件缺 ts / 读不懂（ts={rec.get('ts')!r}）⇒ 无法判新鲜度，不许当绿")
+        elif age > RECONCILE_STALE_S:
+            add("C3", "对账", False,
+                f"对账**不再更新** {age / 60:.1f} 分钟 > {RECONCILE_STALE_S / 60:.0f} 分钟"
+                f"（文件停在 ts={rec.get('ts')}，内容仍是 zero_anomaly ⇒ 旧值假绿）")
+        else:
+            add("C3", "对账", True,
+                f"verdict={rec.get('verdict')} n={rec.get('n_anomalies')} "
+                f"ts={rec.get('ts')}（{age / 60:.1f} 分钟前）")
     except Exception as e:                                # noqa: BLE001
         add("C3", "对账", False, f"读不到 {rec_file}：{type(e).__name__}: {e}")
 

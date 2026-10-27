@@ -416,7 +416,8 @@ def test_run_round_end_to_end() -> None:
             bum.UmClient = lambda *a, **kw: fake               # magic 内部临时 import 的正是它
             # ① 冷启动 + seed 失败：本轮只落 1000 根增量 ⇒ 21 桶 ⇒ **必须** fail-closed
             fake.fail_paged = True
-            r1 = magic_mod.run_round(env="testnet", strategy_path=str(strat), limit=1000)
+            r1 = magic_mod.run_round(env="testnet", strategy_path=str(strat), limit=1000,
+                                     now_ms=now)
             _check("T9a 补不满 ⇒ 本轮 skipped（不下单）", r1.get("skipped") is True,
                    f"skipped={r1.get('skipped')} reason={r1.get('reason')}")
             _check("T9b 补不满 ⇒ cache.ok=False", (r1.get("cache") or {}).get("ok") is False,
@@ -427,7 +428,8 @@ def test_run_round_end_to_end() -> None:
                    not (Path(d) / "magic_last_bar").exists(), "magic_last_bar 被写入了")
             # ② seed 恢复 ⇒ 同一根 bar 的这一轮自愈出窗（不需要等下一根 bar）
             fake.fail_paged = False
-            r2 = magic_mod.run_round(env="testnet", strategy_path=str(strat), limit=1000)
+            r2 = magic_mod.run_round(env="testnet", strategy_path=str(strat), limit=1000,
+                                     now_ms=now)
             _check("T9e 补满后本轮不再 skipped", not r2.get("skipped"),
                    f"reason={r2.get('reason')}")
             _check("T9f 补满后 cache.ok=True", (r2.get("cache") or {}).get("ok") is True,
@@ -455,7 +457,8 @@ def test_run_round_end_to_end() -> None:
             fake.fail_all = True
             now2 = now + 5 * 60_000                            # 推一根 bar（否则被幂等闸快路径跳过）
             fake.now_ms = now2
-            r4 = magic_mod.run_round(env="testnet", strategy_path=str(strat), limit=1000)
+            r4 = magic_mod.run_round(env="testnet", strategy_path=str(strat), limit=1000,
+                                     now_ms=now)
             _check("T9m 行情全挂 ⇒ 仍然 skipped（不拿过期 bar 出目标）",
                    r4.get("skipped") is True, f"skipped={r4.get('skipped')} reason={r4.get('reason')}")
             _check("T9n 行情全挂 ⇒ 没有目标", not (r4.get("targets") or {}), str(r4.get("targets")))
