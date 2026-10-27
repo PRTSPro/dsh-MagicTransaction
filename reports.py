@@ -281,6 +281,84 @@ def _benchmark_daily_ew(bars_path: str, start: str, end: str,
     return (round(float(v[0]), 6) if v and v[0] is not None else None), basis
 
 
+#: 基准表里的**固定标签**（不含粒度的那些）。`pool_equal_weight_daily` 的标签随粒度变，
+#: 见 [`_bench_label`]。
+_BENCH_LABELS: dict[str, str] = {
+    "pool_equal_weight": "同池等权 buy&hold（锚定首日成分）",
+    "pool_equal_weight_daily": "同池等权**日度再平衡**",
+    # DEF-20261023-09：分钟级 run 上旧字段是**逐 bar**口径，这个才是日度
+    "pool_equal_weight_daily_true": "同池等权**日度再平衡（按日归并）**",
+}
+
+
+def _bench_label(key: str, val: dict | None) -> str:
+    """基准表的**标签**（报告 `report.md` 的左列）—— 旧字段的标签必须随 bars 粒度变。
+
+    DEF-20261023-09（2026-10-27 补）：`basis` 列早在 10-26 就随粒度如实写了（`_benchmark_daily_ew`
+    在 sub-daily bars 上会写"逐 bar … 非日度口径"），但**左列标签写死**「同池等权**日度再平衡**」
+    ⇒ 只看左列的人（包括只扫表格的 Agent）仍会把它当日度基准用，等于文案缺陷只修了一半。
+    这里让标签读同一个 `basis`：它说"非日度"就换标签，**读数一个都不动**。
+    """
+    bl = _BENCH_LABELS.get(key, f"指数 {key.replace('index_', '')}")
+    if key == "pool_equal_weight_daily" and "非日度" in str((val or {}).get("basis") or ""):
+        return "同池等权**逐 bar 再平衡**（⚠️ 非日度口径；日度口径见 *_true）"
+    return bl
+
+
+#: 三域 `stats` 的**分叉键**（DEF-20261026-12，2026-10-27 读侧归一）。
+#:
+#: 实测（存量 4,000+ run 的 `metrics.stats` 键并集，按生效 bars 分域）：A 股/ETF 写
+#: `sells`（卖出笔数），加密（333 份）/期货（8 份）写 `closes` —— **同一个量两个名字**，
+#: 而报告层原先按 A 股键名读 ⇒ 非 A 股域一律读到 0/缺键（静默错）。
+#: 这里的口径：**只加键、不改义**（老键原样留着，一个比特不动），把规范名与来源一起写进
+#: 新块 `stats_norm`，让下游（人读/Rust/Agent）不必猜域。
+STATS_ALIASES: dict[str, tuple[str, ...]] = {
+    "sells": ("sells", "closes"),
+    "holds": ("holds",),                  # 只有期货域有：保持/续持笔数
+}
+
+#: `stats.decisions` 在三个域**语义不同**（同一个键名，三种含义）—— 跨域对比前必须知道：
+#:   · A 股/ETF：trades + rejects（成交笔数 + 拒单笔数）
+#:   · 加密：`decisions_real`（引擎实际收到的决策条数）
+#:   · 期货：`decisions_total`（同上，键名不同）
+#: 这条**不能在 Python 侧"修好"**：读数在引擎里，改的是 Rust 的装配（DEF-20261026-12 §5.2）。
+#: 能做的是**别让它静默**：给 `decisions_semantics` 一句人话，并显式标注"不可跨域比"。
+STATS_DECISIONS_SEMANTICS: dict[str, str] = {
+    "ashare": "trades + rejects（成交笔数 + 拒单笔数）—— 不可与加密/期货的 decisions 直接比",
+    "etf": "trades + rejects（成交笔数 + 拒单笔数）—— 不可与加密/期货的 decisions 直接比",
+    "crypto": "decisions_real（引擎实收决策条数）—— 不可与 A 股/ETF 的 decisions 直接比",
+    "fut": "decisions_total（引擎实收决策条数）—— 不可与 A 股/ETF 的 decisions 直接比",
+}
+
+
+def normalize_stats(stats: dict | None, domain: str | None) -> dict:
+    """把三域 `stats` 的**分叉键**归一到规范名，返回可直接落产物的 `stats_norm` 块。
+
+    - `sells`：取 `sells`（A股/ETF）或 `closes`（加密/期货），并记 `sells_source`；
+    - `holds`：期货有、其它域**没有这个量** ⇒ `None`（显式"没有"比缺键可判读）；
+    - `decisions`：原值透传；`decisions_semantics` 写明它在**本域**是什么意思。
+    - `domain` 未知 ⇒ 语义写"未注册域"，不猜。
+
+    ⚠️ 这是**只读派生块**：`stats` 一个键都不改、不改义（历史 run 的可比性不动）。
+    """
+    st = stats or {}
+    dom = str(domain or "")
+    out: dict = {}
+    for canon, alias in STATS_ALIASES.items():
+        val, src = None, None
+        for a in alias:
+            if st.get(a) is not None:
+                val, src = st.get(a), a
+                break
+        out[canon] = val
+        if src is not None:
+            out[f"{canon}_source"] = src
+    out["decisions"] = st.get("decisions")
+    out["decisions_semantics"] = STATS_DECISIONS_SEMANTICS.get(
+        dom, f"未注册域 {dom!r}：语义未知，别跨域比")
+    return out
+
+
 #: 基准「可信度」标注的阈值（DEF-20261023-02，2026-10-26）。
 #:
 #: 🔴 **只标注、不改算**：基准是结论尺子（老板的三条数值线全靠它），换算法 ⇒ 历史结论不可比。
@@ -1097,8 +1175,12 @@ def write_run_artifacts(
     run_meta["benchmark_error"] = "；".join(bench_errors) if bench_errors else None
 
     # ---- 机器接口（**放最后写**：window_perf / funnel / benchmarks 要一次写全）----
+    # `stats_norm`（DEF-20261026-12 读侧半边）：三域 `stats` 的分叉键归一（sells/closes、
+    # holds、decisions 语义）。**纯新增块** —— `stats` 一动不动，历史 run 的可比性不变。
+    stats_norm = normalize_stats(stats, getattr(_md, "key", None))
     metrics = {**slim, "run": run_meta, "window_perf": window_perf,
-               "funnel": funnel, "benchmarks": benchmarks, "sample": sample_block}
+               "funnel": funnel, "benchmarks": benchmarks, "sample": sample_block,
+               "stats_norm": stats_norm}
     _write_text_atomic(run_dir / "metrics.json",
                        json.dumps(metrics, ensure_ascii=False, indent=1))
     _write_text_atomic(run_dir / "run.json",
@@ -1187,6 +1269,12 @@ def write_run_artifacts(
         f"| 最大回撤 | {pct(-(perf.get('max_drawdown') or 0))} |",
         f"| 夏普 | {perf.get('sharpe')} |",
         f"| 成交 / 拒单 | {stats.get('trades')} / {stats.get('rejects')} |",
+        # 🔴 DEF-20261026-12（2026-10-27）：**卖出笔数**必须按域取键。
+        #    A 股/ETF 写在 `stats.sells`，加密/期货写在 `stats.closes` —— 同一个量两个名字。
+        #    人读视图按 A 股键名读 ⇒ 非 A 股域恒显示 0/“—”（看着像"这策略一次都没卖"）。
+        #    这里读的是 `stats_norm.sells`（归一块），并在缺失时如实写 `—`（不编 0）。
+        (f"| 卖出笔数 | {stats_norm.get('sells')} |" if stats_norm.get("sells") is not None
+         else "| 卖出笔数 | —（本域 stats 无该量） |"),
         f"| 胜率（卖出口径） | {pct(stats.get('win_rate'))} |",
         f"| 期末权益 | {stats.get('equity_final')} |",
         f"| 总费用 | {stats.get('total_fees')} |", "",
@@ -1219,11 +1307,7 @@ def write_run_artifacts(
         lines += ["## 基准对照（区间累计收益）", "", "| 基准 | 收益 | 口径 |", "|:--|--:|:--|",
                   f"| **策略（本 run）** | {pct(_wp.get('total_return'))} | 窗口口径 |"]
         for _bk, _bv in benchmarks.items():
-            _bl = {"pool_equal_weight": "同池等权 buy&hold（锚定首日成分）",
-                   "pool_equal_weight_daily": "同池等权**日度再平衡**",
-                   # DEF-20261023-09：分钟级 run 上旧字段是**逐 bar**口径，这个才是日度
-                   "pool_equal_weight_daily_true": "同池等权**日度再平衡（按日归并）**"}.get(
-                       _bk, f"指数 {_bk.replace('index_', '')}")
+            _bl = _bench_label(_bk, _bv)
             lines += [f"| {_bl} | {pct(_bv.get('return'))} | {_bv.get('basis') or '—'} |"]
         # DEF-20261025-05：列语义就地写清（与 benchmark_curve.csv 文件头同一句话）。
         # 空行必须留：表格后紧跟 blockquote 时 GitHub 风味渲染会把引用并进表格。

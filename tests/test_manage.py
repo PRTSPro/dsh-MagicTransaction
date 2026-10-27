@@ -302,7 +302,12 @@ def main() -> int:
             spath = os.path.join(d, "s.py")
             with open(spath, "w", encoding="utf-8", newline="") as f:
                 f.write(MANAGED_SRC)
-            res = run_backtest_pipeline({"strategy": spath, "bars": bars, "out_dir": d, "report_root": None})
+            # 🔴 `keep_inputs=True`（DEF-20261027-04 同族）：`bars.parquet` 与 `out_dir` 是**同一个
+            #    临时目录**，而成功 run 之后 `pipeline._prune_run_inputs` 会删掉 `bars*`（DEF-20261026-17）
+            #    ⇒ 本用例的第二、第三条 run 会撞 `BadArgs: bars 快照不存在`（不是业务失败，是夹具被清）。
+            #    pruner 的唯一逃生口 = `keep_inputs`（CLI `--keep-inputs`），这里显式打开。
+            res = run_backtest_pipeline({"strategy": spath, "bars": bars, "out_dir": d,
+                                         "report_root": None, "keep_inputs": True})
             mg = res["manage"]
             # 前瞻规划：每仓一条卖出决策；round2 状态（持仓仅 D2）事件 = 1 持仓日 ∪ 5 交易日 = 6
             ok("manage 元数据上报", mg["events"] == 6 and mg["decisions"] == 2
@@ -336,7 +341,7 @@ def main() -> int:
             with open(bpath, "w", encoding="utf-8", newline="") as f:
                 f.write(CONVERGE_SRC)
             res2 = run_backtest_pipeline({"strategy": bpath, "bars": bars, "out_dir": d, "report_root": None,
-                                          "converge": 2})
+                                          "converge": 2, "keep_inputs": True})
             # 幽灵卖单（未持有标的）首轮被剪（空操作）→ 重跑拒单清零 → 次轮稳定收敛
             ok("剪枝 + converge 收敛（幽灵卖单按 pruned 上报）",
                res2["manage"]["rounds"] == 2 and res2["manage"]["manage_rejects"] == 0
@@ -351,7 +356,7 @@ def main() -> int:
             # 显式钉住成交口径：本用例验的是「信号下跌沿自动卖」的单遍行为，与成交时点无关；
             # 缺省改成文档口径（next_open）后，合成 bars 末端没有下一根可供成交 ⇒ 卖单被拒。
             res3 = run_backtest_pipeline({"strategy": ppath, "bars": bars, "out_dir": d,
-                                          "report_root": None,
+                                          "report_root": None, "keep_inputs": True,
                                           "fill_mode": "close", "defer_max": 0})
             ok("无 manage 走单遍（无 manage 键）", "manage" not in res3)
             ok("无 manage：信号下跌沿自动卖", res3["stats"]["trades"] == 4, res3["stats"])

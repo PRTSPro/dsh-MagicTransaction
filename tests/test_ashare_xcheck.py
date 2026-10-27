@@ -124,6 +124,10 @@ def main() -> int:
         "strategy": str(spath), "bars": "lake", "out_dir": str(tmp / "run"),
         "report_root": None,                 # 不落产物区（测试不该写 报告\回测\）
         "start": START, "end": END,
+        # 🔴 `keep_inputs`（DEF-20261027-04 同族）：下面的**诊断**要读
+        # `run/inputs/bars.day.parquet`，而成功 run 后 `_prune_run_inputs` 会删它
+        # （DEF-20261026-17）⇒ 不开这个逃生口，诊断段自己就崩溃、把真失败藏起来。
+        "keep_inputs": True,
         "fill_mode": "next_close", "sell_fill": "close", "defer_max": 0,
         "capital": 1_000_000,
     })

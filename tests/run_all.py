@@ -273,6 +273,18 @@ SUITES = [
     # 二进制实测 36 FAIL 自证）；另含 intraday 阀同源、九种非法值、缺省留痕块。
     ("bars_rows_limit", "test_bars_rows_limit.py",
      "bars 内存阀覆盖口（DEF-20261025-02：缺省 15M 不变 / env 可调 / 非法值 fail-closed / 留痕）"),
+    # ================= 2026-10-27 缺陷清理轮（strat-fix）的两条新判据 =====================
+    # DEF-20261026-20 的 **Python 半边**：引擎侧白名单（2026-10-26）看不见"在写入侧就被丢掉"
+    # 的列（`0.15 AS stop_loss` 根本进不了 decisions 文件）⇒ 这里钉写入侧：差集报警、
+    # stderr 点名、产物 `extra_cols`、契约白名单与 `scripts\v2\策略契约\契约校验.py` 漂移检测，
+    # 外加**存量 4,209 份 decisions 零误伤**抽样（`ADATA_DECISION_COLS_FULL=1` 跑全量）。
+    ("decision_cols", "test_decision_cols.py",
+     "decisions 列契约写入侧（DEF-20261026-20：被丢弃列必须出声 / 契约漂移 / 存量零误伤）"),
+    # DEF-20261022-19 推荐 A：`--converge-tol`（缺省 0 = 逐位不变）。判据 = 容差语义
+    # （tol=0 时 1e-7 的差也算不收敛 / 方向与空值变化永远不收敛）+ CLI 值域 fail-closed
+    # + 产物留痕（缺省不多键）+ **负对照**（缺省 vs 显式 0 的 decisions_final sha256 相同）。
+    ("converge_tol", "test_converge_tol.py",
+     "收敛容差 --converge-tol（DEF-20261022-19A：缺省 0 逐位不变 / 正负例 / 留痕）"),
 ]
 
 

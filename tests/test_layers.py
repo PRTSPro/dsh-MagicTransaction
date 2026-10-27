@@ -27,11 +27,17 @@ r"""管线层**跨层透传面** 与 **两遍 manage 收敛上限** 断言（202
 0 处断言 False；而 `:320` 的注释写着 `converged=False`（**旧语义残留、与 `:329` 相反**，
 本文件顺带把它改对了）。"不收敛"这条路径 = 审查 B6 的场景，**零覆盖**。
 
-## RED-待修 约定（本文件唯一一条）
+## RED-待修 约定（**2026-10-27 起本文件已清零** —— DEF-20261027-04）
 
-`weight` 的两遍路径**现状就是红的**（真 bug，归 Lead 修 `managed.py`）。按本批纪律：
-用例照写、**不放宽断言**、标 `[RED-待修]`、**不计 FAIL**（免得整条套件被一条已知 bug 挡住），
-并把条数记进 `SKIP`（门禁总表能看到 `⚠ SKIP n`）。**修好后自动转 `[PASS]`** —— 不需要改本文件。
+历史上本文件有两条 `ok_pending`（weight 的两遍路径丢失）。2026-10-22 `managed._opt_cols`
+把 weight/leverage/close_frac 条件透传补齐后，那两条**已自动转 PASS**；2026-10-27 本单把它们
+**升级成硬断言 `ok`**（判据从"记录已知失败"变"必须过"：再丢掉 weight 就 FAIL、把套件打红，
+而不是记一条 SKIP 混过去）。`ok_pending` 机制保留（下一张已知缺陷还要用）。
+
+⚠️ 与 DEF-20261026-17 的交互（DEF-20261027-04 的真根因）：`entries.parquet` 被
+`pipeline._prune_run_inputs` 当"可重建大中间件"在成功 run 后删除 ⇒ 本文件需要 entries 的
+用例必须显式 `keep_inputs=True`，否则 `_cols()` 抛
+`_duckdb.IOException: No files found that match the pattern`，把"已知待修"表现成"套件崩溃"。
 
 跑法：`%PY% apps\strategy\tests\test_layers.py`（依赖 `strategy.exe`；缺 ⇒ FAIL，同 *_xcheck 口径）
 """
@@ -170,6 +176,24 @@ def _cols(path: str) -> "list[str]":
         con.close()
 
 
+def _entries_cols(res: dict) -> "list[str] | None":
+    """取 `entries` 的列；**文件不在就返回 None**（不抛异常）。
+
+    🔴 DEF-20261027-04（2026-10-27）：`entries.parquet` 自 DEF-20261026-17 起是
+    「成功 run 落盘后删除的可重建大中间件」（`pipeline._prune_run_inputs`，
+    `_INPUT_BIG_PREFIXES` 含 `entries`）⇒ 本文件原先直接 `_cols(res["entries"])`，
+    pruner 落地后**必然**抛 `_duckdb.IOException: No files found that match the pattern`。
+    代价不是"少一条断言"，而是把**已知待修**表现成**套件崩溃**：后面的 `ok_pending`
+    一条都执行不到 ⇒ 整条「策略层测试」域恒红、真缺陷被挡在后面看不见。
+    ⇒ 需要 entries 的用例显式传 `keep_inputs=True`（pruner 的唯一逃生口 = `--keep-inputs`）；
+       万一还是缺，这里返回 None 让调用侧走 `ok_pending` 并写明理由（**不再抛异常**）。
+    """
+    p = Path(str(res.get("entries") or ""))
+    if not str(p) or not p.exists():
+        return None
+    return _cols(str(p))
+
+
 def _buy_notional(res: dict) -> "dict[str, float]":
     """每笔买入的**成交名义**（qty × price）—— 判"仓位口径真的生效"用。"""
     out = {}
@@ -211,30 +235,33 @@ def case_weight(tmp: Path) -> None:
        max(notional_n.values()) > 3 * max(notional_w.values()),
        {"weight": notional_w, "no_weight": notional_n})
 
-    print("\n[2] ① weight 跨层透传 —— **两遍**路径（带 manage；RED-待修）")
+    print("\n[2] ① weight 跨层透传 —— **两遍**路径（带 manage）")
     d_two = tempfile.mkdtemp(prefix="_adata_w_two_", dir=tmp)
+    # 🔴 `keep_inputs=True`（DEF-20261027-04）：`entries.parquet` 属 `_INPUT_BIG_PREFIXES`，
+    #    成功 run 落盘后会被 `_prune_run_inputs` 删掉（DEF-20261026-17 省空间）。
+    #    本段要证明"信号层产物**本身**带 weight ⇒ 必须留住 entries，否则断言无从执行。
     r2 = _run(_write_src(tmp, "w_mg.py", weight=True, manage=True), bars, Path(d_two),
-              fill_mode="close", defer_max=0)
-    entries_cols = _cols(r2["entries"])
+              fill_mode="close", defer_max=0, keep_inputs=True)
+    entries_cols = _entries_cols(r2)
     final_cols = _cols(r2["decisions"])
     ok("两遍：entries（信号层产物）本身带 weight（证明丢失发生在 merge 之后）",
-       "weight" in entries_cols, entries_cols)
-    ok_pending(
-        "两遍：decisions_final 也带 weight 列（merge 不得丢策略声明的列）",
-        "weight" in final_cols,
-        f"decisions_final 列 = {final_cols}（`managed.py:936` 的 `_cols` 不含 weight）",
-        note="真 bug（MINE-01 同族：切两遍路径就把逐笔仓位静默退回 size_fraction）；"
-             "修法 = `_cols` 按需追加 weight + entries/manage 两侧同口径透传。归 Lead 改 managed.py。",
-    )
+       bool(entries_cols) and "weight" in entries_cols,
+       f"entries 列 = {entries_cols}"
+       f"（文件是否存在 = {Path(str(r2.get('entries') or '')).exists()}；"
+       f"若为 False ⇒ `keep_inputs` 逃生口坏了（被 `_prune_run_inputs` 删掉））")
+    # 🔴 2026-10-27（DEF-20261027-04）：下面两条原为 `ok_pending`（记 SKIP 不挡套件）。
+    #    `managed._opt_cols` 补 `weight` 后已转 PASS ⇒ **升级成硬断言**：
+    #    再丢掉 weight（如把 `_cols.extend(_opt_cols)` 那行删掉）必须让本套件 FAIL，
+    #    而不是再记一条 SKIP 混过去。负例留痕见 `工作区\缺陷单清理_20261027\strat-fix\`。
+    ok("两遍：decisions_final 也带 weight 列（merge 不得丢策略声明的列）",
+       "weight" in final_cols,
+       f"decisions_final 列 = {final_cols}（期望含 weight，来自 `managed._opt_cols`）")
     notional_2 = _buy_notional(r2)
-    ok_pending(
-        "两遍：生效仓位仍是 权益 × 0.25（现状退回 size_fraction ⇒ 名义放大约 3.8 倍）",
-        len(notional_2) == 2
-        and all(abs(v / 1_000_000.0 - 0.25) <= 0.02 for v in notional_2.values()),
-        f"实测买入名义 {notional_2}（≈{sorted(round(v / 1e6, 3) for v in notional_2.values())} 权益）"
-        f"；单遍同策略为 {notional_w}",
-        note="同一策略只是多了个 `def manage(ctx): return None` ⇒ 结果就该逐位相同。",
-    )
+    ok("两遍：生效仓位仍是 权益 × 0.25（退回 size_fraction 会放大到 ≈3.8 倍）",
+       len(notional_2) == 2
+       and all(abs(v / 1_000_000.0 - 0.25) <= 0.02 for v in notional_2.values()),
+       f"实测买入名义 {notional_2}（≈{sorted(round(v / 1e6, 3) for v in notional_2.values())} 权益）"
+       f"；单遍同策略为 {notional_w}")
 
 
 # ---------------------------------------------------------------- ① risk / step

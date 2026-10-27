@@ -110,6 +110,11 @@ def main() -> int:
     def run(fees, tag: str) -> dict:
         pl = {"strategy": str(spath), "bars": "lake", "out_dir": str(tmp / tag),
               "report_root": None, "start": START, "end": END,
+              # 🔴 `keep_inputs`（DEF-20261027-04 同族）：本用例后面要读
+              # `<out_dir>/inputs/bars.day.parquet` 复核成交价，而成功 run 之后
+              # `pipeline._prune_run_inputs` 会删掉 bars/ind/entries（DEF-20261026-17）
+              # ⇒ 不打开这个逃生口，判据就变成"文件不存在"的崩溃。
+              "keep_inputs": True,
               "fill_mode": "next_close", "sell_fill": "close", "defer_max": 0,
               "capital": 1_000_000}
         if fees is not None:

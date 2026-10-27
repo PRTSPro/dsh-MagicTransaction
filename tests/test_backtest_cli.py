@@ -379,6 +379,11 @@ def main() -> int:
                            # 🔴 DEF-20261023-08 ①：**必须**显式给 `--report-root`。
                            # 只传 `--out-dir`（临时）时，产物落盘走 `reports` 的缺省根
                            # = 真产物区 `报告\回测\t_cli_managed\` ⇒ 污染正式交付检索面。
+                           # 🔴 `--keep-inputs`（DEF-20261027-04 同族）：本段判据要读
+                           # `inputs/ind.day.parquet` 与 `inputs/bars.day.parquet`，
+                           # 而成功 run 后 `_prune_run_inputs` 会删 bars/ind/entries
+                           # （DEF-20261026-17）⇒ 不开就跑成"文件不存在"的崩溃。
+                           '--keep-inputs',
                            '--report-root', os.path.join(root, 'rep_auto'), '--json'])
         ok('manage 策略不给 --ind 也能跑（ind 由管线自建）', rc == 0, out.strip()[-400:])
         if rc != 0:
@@ -499,6 +504,9 @@ def main() -> int:
         rc, out = run_cli(['backtest', '--strategy', MT, '--start', '20260901', '--end', '20260930',
                            '--capital', '1000000',
                            '--out-dir', os.path.join(root4, 'w_mt'),
+                           # 下面 `_w(...)` 要读 `w_mt/inputs/bars.day.parquet`（权重段需要 bars）
+                           # ⇒ DEF-20261027-04 同族：必须 `--keep-inputs`，否则文件被 pruner 删掉。
+                           '--keep-inputs',
                            '--report-root', os.path.join(root4, 'rep_mt'), '--json'])
         ok('目标权重夹具可跑（rc=0）', rc == 0, out.strip()[-300:])
         if rc == 0:
@@ -798,6 +806,9 @@ def main() -> int:
             rc, out = run_cli(['backtest', '--strategy', FRAC_MANAGED, '--start', '20260901',
                                '--end', '20261010', '--params', json.dumps(params),
                                '--out-dir', os.path.join(_tf2, tag, 'w'),
+                               # G2 要读 `entries.parquet`（与 decisions_final 的 frac 逐位比）
+                               # ⇒ DEF-20261027-04 同族：必须 `--keep-inputs`。
+                               '--keep-inputs',
                                '--report-root', os.path.join(_tf2, tag, 'rep'), '--json'])
             d = _env(out).get('data') or {}
             rd = d.get('run_dir') or ''

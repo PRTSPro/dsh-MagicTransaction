@@ -808,16 +808,24 @@ def fmt_times(times: "Any", t_ty: str) -> "Any":
 
 
 def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
-                    out: str | os.PathLike, t_ty: str | None = None) -> str:
+                    out: str | os.PathLike, t_ty: str | None = None,
+                    *, out_diag: dict | None = None) -> str:
     """最终决策序列落盘：time 列按 **bars 快照类型** CAST（引擎的 bars/decisions 类型一致性检查）。
 
     t_ty 显式给定时跳过探测（双快照模式：决策 CAST 成 intraday 的 TIMESTAMP 类型，
     而非 --bars 日线的 DATE —— 引擎在有 intraday 时按 decisions↔intraday 检查一致性）。
+
+    `out_diag`（DEF-20261026-20，缺省 None）：落盘前**最后一道**列审计 —— 本函数同样只
+    COPY 已声明列，非契约列在这里也会被丢掉。传 dict 即回填 `{"stage","extra_cols",…}`。
     """
     if t_ty is None:
         t_ty = bars_time_type(bars_path)
     import duckdb
     d = df.copy()
+    # 🔴 DEF-20261026-20：落盘前的最后一道列审计（`sel` 只挑已声明列 ⇒ 其余列在这里消失）。
+    if out_diag is not None:
+        from .decision_cols import warn_extra
+        out_diag.update(warn_extra("write", d.columns))
     d["time"] = fmt_times(d["time"], t_ty)
     if "qty" in d.columns:
         d["qty"] = d["qty"].astype("Int64")
@@ -884,7 +892,8 @@ def entries_have_clock(entries: pd.DataFrame) -> bool:
 
 def merge(entries: pd.DataFrame, mgr: ManageResult,
           bars_has_clock: bool = False, *,
-          day_offset_s: float = ASHARE_DAY_OFFSET_S) -> pd.DataFrame:
+          day_offset_s: float = ASHARE_DAY_OFFSET_S,
+          out_diag: dict | None = None) -> pd.DataFrame:
     """entries（信号边沿）+ manage 决策 → 最终决策序列（契约 §4）。
 
     - **只保留 entry 的 buy 行**：manage 存在时出场由 manage 接管（信号下跌沿不自动卖）
@@ -893,6 +902,11 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     - time 列与 entries 同 dtype（引擎要求 bars/decisions 时间类型一致）
     - `day_offset_s`：日结决策（纯日期串）补的偏移秒数 —— A 股 `15:00`（缺省，
       **既有行为逐位不变**）/ 加密 `23:59:59`（见 [`CRYPTO_DAY_OFFSET_S`]，pipeline 按 market 传）
+    - `out_diag`（DEF-20261026-20，**仅关键字、缺省 None**）：传入一个 dict 即回填本段的
+      **列审计**（`{"stage","extra_cols","diag_cols"}`）。这里返回 DataFrame（不改返回类型
+      —— 调用方含测试与 loop），所以用出参带回。它抓的是 **manage() 自己多写的列**
+      （如决策 dict 里塞 `stop_loss`）：下面的 `_cols` 投影会把它们**静默丢掉**，
+      引擎根本看不到 ⇒ 必须在这一层（= drop 现场）点出来。
     """
     if entries.empty:
         raise BadArgs("entries 为空（信号未产生任何买入边沿？）")
@@ -1040,6 +1054,16 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         df["step"] = pd.to_numeric(df["step"], errors="coerce").astype("Int64")
     else:
         df["step"] = pd.NA
+    # 🔴 **列审计**（DEF-20261026-20，2026-10-27）：`_cols` 投影就是"静默丢列"的现场。
+    #    两侧（entries 侧信号列 + manage 侧决策列）里凡是**不在 decisions 契约**的列，
+    #    从这里起就再也不会出现在产物里 ⇒ 引擎白名单也无从发现 ⇒ 必须现在出声。
+    #    `step` 按设计不落盘（见上面的长注释），`INTENTIONAL_DROP` 里已登记，不算异常。
+    if out_diag is not None:
+        from .decision_cols import warn_extra
+        _seen_cols = list(df.columns)
+        if not mgr.decisions.empty:
+            _seen_cols += [c for c in mgr.decisions.columns if c not in _seen_cols]
+        out_diag.update(warn_extra("merge", _seen_cols))
     parts = [df[_cols + ["step"]]]
     if not mgr.decisions.empty:
         mg = mgr.decisions.copy()

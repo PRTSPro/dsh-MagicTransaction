@@ -120,7 +120,7 @@ def signals(ctx):
                 THEN 1 ELSE 0 END AS signal,
            {wgt} AS weight,
            (ma_b + {k} * sd_b) / NULLIF(close, 0) AS prio,
-           {lev} AS leverage, 0.0 AS stop_loss
+           {lev} AS leverage
     FROM kk
     ORDER BY time, ts_code
     """.format(wm1=w-1, vlm1=vl-1, tnm1=tn-1, k=k, thr=thr, volx=volx, br=br, mh=min_hold,

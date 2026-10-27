@@ -515,6 +515,38 @@ def _emit_report(res: dict, *, strat, strategy_path: str, bars: str, out_dir, pl
               file=sys.stderr)
 
 
+def _patch_extra_cols(run_dir: "str | None", *audits: "dict | None") -> dict:
+    r"""把 **decisions 列审计**（DEF-20261026-20）补进 `run.json` / `metrics.json`。
+
+    为什么必须进产物，而不是只打一行 stderr：本单的病根是**静默** —— 策略作者以为
+    `AS stop_loss` 设了风控，而该列在 Python 写入侧就被丢掉（引擎白名单看不到它）。
+    警告只在跑的那一刻出现在终端里，事后看产物的人（含 Agent）仍会以为它生效过。
+    ⇒ 落到产物（`extra_cols` / `extra_cols_sites`），让"这个 run 写过但没生效的列"可事后核。
+
+    **只写非空项**（`merge_audits` 的语义）⇒ 干净 run 的 `run.json` / `metrics.json`
+    key 集与改动前**完全一致**（既有 run 的可比性不受影响）。
+    回填机制沿用 `_patch_sizing_ref` / `_patch_artifact_trace`（读 → 合 → `.tmp` → `os.replace`）。
+    """
+    from .decision_cols import merge_audits
+    info = merge_audits(*audits)
+    if not info or not run_dir:
+        return info
+    for name in ("run.json", "metrics.json"):
+        p = Path(run_dir) / name
+        if not p.exists():
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d.update(info)
+            tmp = p.with_suffix(p.suffix + ".tmp")
+            tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception as e:                       # noqa: BLE001 —— 回填失败不阻断回测
+            print(f"[warn] decisions 列审计回填 {name} 失败：{type(e).__name__}: {e}",
+                  file=sys.stderr)
+    return info
+
+
 def _patch_sizing_ref(run_dir: "str | None", meta: dict) -> None:
     """把「权益反馈轮」信息补进产物（run.json / metrics.json）。
 
@@ -745,6 +777,70 @@ def _decisions_digest(final) -> str:
     sub = d[["_t", "action", "ts_code", "qty"]]
     lines = ["|".join(str(v) for v in row) for row in sub.itertuples(index=False, name=None)]
     return hashlib.sha1("\n".join(sorted(lines)).encode("utf-8")).hexdigest()
+
+
+#: `--converge-tol` 允许的**键列**（必须逐位相同的列；数值列才走容差）。
+#: 键列漏一个 ⇒ 两轮"看起来稳"但决策集其实换了行 ⇒ 假收敛，所以这里宁多勿少。
+_CONVERGE_KEY_COLS: tuple[str, ...] = ("ts_code", "action", "note")
+#: 走**相对容差**比较的数值列（决策量本身）。
+_CONVERGE_NUM_COLS: tuple[str, ...] = ("qty", "frac", "weight", "leverage",
+                                       "close_frac", "prio")
+
+
+def _decisions_close(a, b, tol: float) -> bool:
+    """两轮决策集是否**在容差内**等价（`--converge-tol` 非 0 时的稳判据）。
+
+    为什么需要它（DEF-20261022-19 的病灶）：原判据是"相邻两轮决策集**逐位相同**"。
+    只要 manage 里有**连续量**（`reduce(1 - tgt/cur)` 的比例、目标权重的差额），这条不动点
+    条件基本不可能成立 ⇒ 实测 `btc_ts_momentum2.py` prev 锚点 **4/4 轮不收敛**
+    （pruned 146→158→8→70），研究侧被卡死。
+
+    口径（刻意保守，且在 `tol=0` 时与 `_decisions_digest` **等价**）：
+      ① **行数相同**、② 键列（`ts_code/action/note`）+ 时间列**逐位相同**、
+      ③ 数值列的**相对差** ≤ tol（`|x−y| ≤ tol × max(|x|,|y|)`；两端都空算相等）。
+    ⇒ `tol=0` 就退化成"逐位相同"（浮点 `x==y`），因此**默认路径一个比特都不变**
+    （负对照：既有 run 的 `decisions_final.parquet` sha256 不变）。
+    """
+    import numpy as np
+    import pandas as pd
+    if a is None or b is None:
+        return False
+    if len(a) != len(b):
+        return False
+    if len(a) == 0:
+        return True
+    x = a.reset_index(drop=True)
+    y = b.reset_index(drop=True)
+    xt = pd.to_datetime(x["time"]).astype("int64").to_numpy()
+    yt = pd.to_datetime(y["time"]).astype("int64").to_numpy()
+    if not np.array_equal(xt, yt):
+        return False
+    for c in _CONVERGE_KEY_COLS:
+        xa = x[c].astype(str).to_numpy() if c in x.columns else np.array([""] * len(x))
+        ya = y[c].astype(str).to_numpy() if c in y.columns else np.array([""] * len(y))
+        if not np.array_equal(xa, ya):
+            return False
+    for c in _CONVERGE_NUM_COLS:
+        if c not in x.columns and c not in y.columns:
+            continue
+        xa = (pd.to_numeric(x[c], errors="coerce").to_numpy(dtype="float64")
+              if c in x.columns else np.full(len(x), np.nan))
+        ya = (pd.to_numeric(y[c], errors="coerce").to_numpy(dtype="float64")
+              if c in y.columns else np.full(len(y), np.nan))
+        both_nan = np.isnan(xa) & np.isnan(ya)
+        if bool(np.any(np.isnan(xa) ^ np.isnan(ya))):
+            return False                       # 一侧有值一侧空 = 语义变了，不是精度差
+        if tol <= 0.0:
+            same = (xa[~both_nan].view(np.uint64) == ya[~both_nan].view(np.uint64))
+            if not bool(np.all(same)):
+                return False
+            continue
+        diff = np.abs(xa - ya)
+        scale = np.maximum(np.abs(xa), np.abs(ya))
+        ok = both_nan | (diff <= tol * np.maximum(scale, 1e-12))
+        if not bool(np.all(ok)):
+            return False
+    return True
 
 
 def _run_account_loop(
@@ -1792,6 +1888,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         _emit_report(res, strat=strat, strategy_path=strategy_path, bars=bars, out_dir=out_dir,
                      pl=pl, start=start, end=end, fill_mode=fill_mode)
         res["inputs_pruned"] = _prune_run_inputs(str(out_dir), pl, res.get("run_dir"))
+        # DEF-20261026-20：信号 SQL 里"写了但引擎不读"的列 ⇒ 进产物（`extra_cols`）
+        res.update(_patch_extra_cols(res.get("run_dir"), info.get("cols_audit")))
         return res
 
     # ---------- 两遍路径（manage 契约 §4） ----------
@@ -1919,6 +2017,20 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     final_path = str(out_dir / "decisions_final.parquet")
     prev_sig = None
     converged = False
+    #: decisions 列审计（DEF-20261026-20）：merge/落盘两段的发现回填到这两个 dict，
+    #: 与 `info["cols_audit"]`（信号 SQL 段）一起进 run.json / metrics.json 的 `extra_cols`。
+    _audit_m: dict[str, Any] = {}
+    _audit_w: dict[str, Any] = {}
+    #: **收敛判据的容差**（DEF-20261022-19 推荐 A，2026-10-27）：缺省 0 = 逐位不变
+    #: （`_decisions_digest` 原口径，一个比特都不动）；>0 时改判「行数 + 键列逐位 + 数值列
+    #: 相对差 ≤ tol」⇒ 连续量型 manage（`reduce(1-tgt/cur)` 之类）终于能判稳。
+    #: 只影响**显式传 `--converge-tol` 的 run**；tol 会写进产物（`manage.converge_tol`）。
+    _ctol = float(pl.get("converge_tol") or 0.0)
+    _prev_final = None
+    if _ctol:
+        print(f"[info] converge_tol={_ctol:g}：收敛判据改为「行数+键列逐位 + 数值列相对差 ≤ tol」"
+              f"（缺省 0 = 逐位不变；本 run 的判据与历史 run **不严格可比**）",
+              file=sys.stderr, flush=True)
     #: 本次 run 里 manage **实际调用过**的状态反馈型原语（跨轮并集；判据见 DEF-20261022-11/-12）
     used_primitives: set[str] = set()
     # 管理输入状态（契约 §4 修订）：**首轮用幻想试跑（风控惰性），此后固定为第一轮产物**
@@ -2049,14 +2161,14 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         _tgt_run = sorted(used_primitives & set(_TGT_PRIMS))
         if _anchor_keys and _tgt_run and _ref_mode != "prev":
             raise BadArgs(_d2_msg.format(prims=_tgt_run, mode=_ref_mode))
-        final = merge(entries_df, mgr, day_offset_s=_day_off_s)
+        final = merge(entries_df, mgr, day_offset_s=_day_off_s, out_diag=_audit_m)
         # 拒单键的 time 变换必须与 merge 同源（2026-10-01 修复，见 _mgr_time_keys 注释；
         # 2026-10-02 交付评估 B5：`_day_off_s` 也一并同源，否则加密侧剪枝静默归零）
         _is_ts = entries_have_clock(entries_df)
         more_first = i == 0 or (i + 1 < converge)
         nxt_state = str(out_dir / f"manage_state_r{i + 1}")
         run_extra = extra + (["--trial", "--emit-state", nxt_state] if more_first else [])
-        write_decisions(final, bars, final_path, t_ty=t_ty)
+        write_decisions(final, bars, final_path, t_ty=t_ty, out_diag=_audit_w)
         d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra + crypto_extra)
         # 剪枝：被拒的 manage 决策（未成交锚点/已被风控先行卖出）是空操作 → 删除后重跑
         keys = _rejected_manage_keys(d, mgr.decisions, t_ty, _is_ts, _day_off_s,
@@ -2066,18 +2178,24 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             # 同 action 的信号腿被一起删；实测该轮 39 个 sig:open / 102 个 sig:close 从未执行）
             _n_sig0 = _n_sig_rows(final)
             mgr = _prune_mgr_decisions(mgr, keys, t_ty, _is_ts, _day_off_s)
-            final = merge(entries_df, mgr, day_offset_s=_day_off_s)
+            final = merge(entries_df, mgr, day_offset_s=_day_off_s, out_diag=_audit_m)
             if _n_sig_rows(final) != _n_sig0:   # fail-closed：剪枝不得动信号腿
                 raise BadArgs(f"manage 剪枝误删信号腿：{_n_sig0} → {_n_sig_rows(final)}")
-            write_decisions(final, bars, final_path, t_ty=t_ty)
+            write_decisions(final, bars, final_path, t_ty=t_ty, out_diag=_audit_w)
             d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra + crypto_extra)
         sig = _decisions_digest(final)
-        stable = sig == prev_sig
+        # 收敛判据（DEF-20261022-19）：tol=0（缺省）= 原样逐位比较；>0 才走容差比较。
+        stable = (_decisions_close(_prev_final, final, _ctol) if _ctol > 0.0
+                  else sig == prev_sig)
         mr = _count_manage_rejects(d, mgr.decisions, t_ty, _is_ts, _day_off_s,
                                    _rd.reject_code_key)
-        rounds.append({"round": i + 1, "manage_rejects": mr, "pruned": len(keys),
-                       "stable": bool(stable)})
+        _rnd = {"round": i + 1, "manage_rejects": mr, "pruned": len(keys),
+                "stable": bool(stable)}
+        if _ctol > 0.0:
+            _rnd["converge_tol"] = _ctol
+        rounds.append(_rnd)
         prev_sig = sig
+        _prev_final = final
         if ref_state is None and more_first and _st_mode != "prev":
             ref_state = nxt_state          # 第一轮产物 = 参考状态（无风控覆盖的真实路径）
             # ⚠️ `prev` 模式下**不冻结**参考态：state_in 随轮次推进（见循环开头）
@@ -2168,6 +2286,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         #: 事后判读"这条读数有没有被参考态/收敛性污染"时先看它是否为空。
         "primitives_used": sorted(used_primitives),
     }
+    if _ctol > 0.0:
+        # DEF-20261022-19（推荐 A）：**只有显式传了容差才写这个键** ⇒ 缺省 run 的
+        # metrics.json key 集与改动前完全一致（既有 run 重放可逐字节对拍）。
+        _manage_block["converge_tol"] = _ctol
     res = _build_result(
         keep=keep, bars_intraday=bars_intraday, decisions=final_path,
         decision_rows=info["rows"], signals=signals_info,
@@ -2179,4 +2301,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     _emit_report(res, strat=strat, strategy_path=strategy_path, bars=bars, out_dir=out_dir,
                  pl=pl, start=start, end=end, fill_mode=fill_mode)
     res["inputs_pruned"] = _prune_run_inputs(str(out_dir), pl, res.get("run_dir"))
+    # DEF-20261026-20：三段（信号 SQL / 两遍合并 / 落盘前）的列审计合一进产物。
+    # 信号段的审计由 `run_to_parquet` 回传（`info["cols_audit"]`），另两段由 `_audit_m/_audit_w`。
+    res.update(_patch_extra_cols(res.get("run_dir"), info.get("cols_audit"),
+                                 _audit_m, _audit_w))
     return res

@@ -27,7 +27,10 @@ CONFIG = {
     "universe": ["crypto:BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,TRBUSDT,DOGEUSDT,BCHUSDT,LINKUSDT,AVAXUSDT,LTCUSDT,BNBUSDT,OPUSDT,ADAUSDT,1000SHIBUSDT,INJUSDT,FILUSDT,APEUSDT,DOTUSDT,APTUSDT,RUNEUSDT,DYDXUSDT,COMPUSDT,GALAUSDT,ETCUSDT,CRVUSDT,NEARUSDT,ATOMUSDT,1000LUNCUSDT,XLMUSDT,GMTUSDT,LPTUSDT,MASKUSDT,OGNUSDT,UNIUSDT,AXSUSDT,AAVEUSDT,SANDUSDT,LDOUSDT,SNXUSDT,SUSHIUSDT"],
     "params": {
         "ratio_thr": 1.05, "hold_bars": 3, "weight": 0.08, "leverage": 2.0,
-        "cap": 8, "sl": 0.15, "trade_start": "2024-02-01",
+        # 🔴 DEF-20261026-20（2026-10-27）：`sl` 原先只写进一个**引擎不读**的 `stop_loss` 列
+        #    ⇒「设了 15% 止损」是假的（sl=0.15/0.01/0.0 三次回测**逐位相同**）。
+        #    现在：装饰列已删，`sl>0` 直接拒跑（fail-fast），默认 0.0 与历史读数等价。
+        "cap": 8, "sl": 0.0, "trade_start": "2024-02-01",
     },
 }
 
@@ -39,6 +42,13 @@ def signals(ctx):
     thr = float(p["ratio_thr"]); hold = int(p["hold_bars"])
     w = float(p["weight"]); lev = float(p["leverage"]); cap = int(p["cap"])
     sl = float(p.get("sl", 0.0)); start = str(p["trade_start"])
+    # 🔴 DEF-20261026-20：**引擎不提供止损列**，原先那个 stop_loss 装饰列无人读（已删）。
+    #    装饰列已删；`sl>0` 现在 fail-fast，不再给出"看起来有风控"的读数。
+    if sl > 0:
+        raise ValueError(
+            f"本策略不支持 sl={sl}：引擎**不读** stop_loss 列（DEF-20261026-20），"
+            f"把它当止损等于风控静默失效（历史 run 全部如此，sl=0.15/0.01/0.0 逐位相同）。"
+            f"要止损请在信号 SQL 里写 high/low 状态机（见 crypto_boll_ub_4h_v2）或 manage()。")
     sql = """
     WITH base AS (
       SELECT ts_code, time, close,
@@ -74,8 +84,8 @@ def signals(ctx):
       FROM st WHERE time >= TIMESTAMP '{start}'
     )
     SELECT ts_code, time, CASE WHEN held THEN 1 ELSE 0 END AS signal,
-           {w} AS weight, ratio AS prio, {lev} AS leverage, {sl} AS stop_loss
+           {w} AS weight, ratio AS prio, {lev} AS leverage
     FROM k
     ORDER BY time, ts_code
-    """.format(thr=thr, holdm1=hold - 1, w=w, lev=lev, start=start, sl=sl)
+    """.format(thr=thr, holdm1=hold - 1, w=w, lev=lev, start=start)
     return ctx.sql_signal(sql)

@@ -541,7 +541,116 @@ def main() -> int:
            _curve_final(curve) is not None and abs(_curve_final(curve) - (-0.70)) < 1e-9,
            f"{_curve_final(curve)}")
 
-    # ---------------------------------------------------------------- [sample]
+    # ------------------------------------------------- [基准粒度 DEF-20261023-09]
+    # 🔴 病灶：`_benchmark_daily_ew` 的 SQL 是「按 `time` 分组 + lag」，**假设 time 是日粒度**。
+    #    bars 是 5m 时它就是「逐 5m bar 横截面等权再平衡再连乘」（一天 288 次"再平衡"），
+    #    而字段名/文案都写「日度」。实测同一 run：−35.48%（逐 bar）vs −43.93%（按日归并），
+    #    差 8.45pct，且**日线 run 上两者必须逐位相同**（否则就是"修口径把日线 run 也改了"）。
+    # 判据（合成 5m bars，可手算）：
+    #   · 粒度画像认出 sub_daily（3 根/日）；
+    #   · 按日归并的最新字段 == 独立 oracle（−12.5%，1e-9）；
+    #   · 旧字段与它**确实不同**（打回逐 bar 口径即 FAIL）；
+    #   · 日线 bars 上两者**浮点逐位相同**（连坐判据）；
+    #   · 文案：旧字段 basis 明写「逐 bar / 非日度」，报告左列标签也跟着换（10-27 补）。
+    print("[基准粒度] minute bars 上 pool_equal_weight_daily ≠ 日度口径（DEF-20261023-09）")
+    with tempfile.TemporaryDirectory() as root:
+        import duckdb as _dq2
+        from strategy.reports import (_bars_granularity, _bench_label,
+                                      _benchmark_daily_ew, _benchmark_daily_ew_true)
+        # 2 只标的 × 2 天 × 3 根（5m）：当日**末价**与逐 bar 路径给出不同答案
+        #   day1 末价 A=120 B=80 ；day2 末价 A=60 B=100
+        #   ⇒ 日度口径只算 day2：avg(-50%, +25%) = **−12.5%**
+        #   ⇒ 逐 bar 口径还要吃 day1 的两次横截面（+0% / −1.01%）⇒ 约 −13.38%
+        px = {"A": [100.0, 110.0, 120.0, 60.0, 60.0, 60.0],
+              "B": [100.0, 90.0, 80.0, 100.0, 100.0, 100.0]}
+        rows = []
+        for k, code in enumerate(("A", "B")):
+            for i, p in enumerate(px[code]):
+                day, bar = divmod(i, 3)
+                t = (f"2025-01-0{day + 1} {9 + bar:02d}:00:00")
+                rows.append((code, t, p, p, p, p, 1.0, 1.0))
+        bp5 = os.path.join(root, "b5.parquet")
+        c = _dq2.connect()
+        c.execute("CREATE TABLE t(ts_code VARCHAR, time TIMESTAMP, open DOUBLE, high DOUBLE, "
+                  "low DOUBLE, close DOUBLE, vol DOUBLE, amount DOUBLE)")
+        c.executemany("INSERT INTO t VALUES (?,?,?,?,?,?,?,?)", rows)
+        c.execute(f"COPY t TO '{bp5.replace(chr(92), '/')}' (FORMAT PARQUET)")
+        c.close()
+
+        g = _bars_granularity(bp5, "20250101", "20250102")
+        ok("粒度画像认出 sub_daily（3 根/标的/日）",
+           g["sub_daily"] is True and abs(g["bars_per_day"] - 3.0) < 1e-9, g)
+
+        v_bar, basis_bar = _benchmark_daily_ew(bp5, "20250101", "20250102")
+        v_day, basis_day = _benchmark_daily_ew_true(bp5, "20250101", "20250102")
+        ok("🔴 按日归并 == 独立 oracle −12.5%（1e-9）",
+           v_day is not None and abs(v_day - (-0.125)) < 1e-9, f"得到 {v_day}")
+        ok("🔴 旧字段（逐 bar）与日度口径**确实不同**（相同 ⇒ 说明粒度没被识别/没按日归并）",
+           v_bar is not None and abs(v_bar - v_day) > 1e-6, {"逐bar": v_bar, "日度": v_day})
+        ok("文案：旧字段 basis 明写「逐 bar」+「非日度」（打回固定文案即 FAIL）",
+           "逐 bar" in basis_bar and "非日度" in basis_bar, basis_bar)
+        ok("文案：新字段 basis 明写「按日归并」", "按日归并" in basis_day, basis_day)
+        ok("报告左列标签跟着换（只看左列的人也不会把它当日度基准）",
+           "逐 bar" in _bench_label("pool_equal_weight_daily", {"basis": basis_bar})
+           and "日度再平衡" in _bench_label("pool_equal_weight_daily", {"basis": "当日成分日度等权再平衡"}),
+           _bench_label("pool_equal_weight_daily", {"basis": basis_bar}))
+
+        # ---- 连坐判据：日线 bars 上两个函数必须**浮点逐位相同** ----
+        bp1 = os.path.join(root, "b1.parquet")
+        rows1 = [(code, f"2025-01-0{day + 1} 00:00:00", px[code][day * 3 + 2],
+                  px[code][day * 3 + 2], px[code][day * 3 + 2], px[code][day * 3 + 2], 1.0, 1.0)
+                 for code in ("A", "B") for day in (0, 1)]
+        c = _dq2.connect()
+        c.execute("CREATE TABLE t1(ts_code VARCHAR, time TIMESTAMP, open DOUBLE, high DOUBLE, "
+                  "low DOUBLE, close DOUBLE, vol DOUBLE, amount DOUBLE)")
+        c.executemany("INSERT INTO t1 VALUES (?,?,?,?,?,?,?,?)", rows1)
+        c.execute(f"COPY t1 TO '{bp1.replace(chr(92), '/')}' (FORMAT PARQUET)")
+        c.close()
+        g1 = _bars_granularity(bp1, "20250101", "20250102")
+        d_old = _benchmark_daily_ew(bp1, "20250101", "20250102")[0]
+        d_new = _benchmark_daily_ew_true(bp1, "20250101", "20250102")[0]
+        ok("日线 bars 的粒度画像：sub_daily=False（1 根/日）",
+           g1["sub_daily"] is False and abs(g1["bars_per_day"] - 1.0) < 1e-9, g1)
+        ok("🔴 日线 bars 上两个函数**逐位相同**（新口径不许把日线 run 也改了）",
+           d_old is not None and d_new is not None and d_old == d_new,
+           {"old": d_old, "new": d_new})
+
+
+    # ------------------------------------------------- [stats 三域分叉 DEF-20261026-12]
+    # 🔴 病灶：三个引擎各自装配 stats ⇒ 同一个量三种键名/语义：
+    #     卖出笔数 = A股/ETF `sells` vs 加密/期货 `closes`（实测 333 份加密 + 8 份期货 run）；
+    #     `stats.decisions` = A股 trades+rejects vs 期货 decisions_total（键名同、含义不同）。
+    #   人读视图按 A 股键名读 ⇒ 非 A 股域的"卖出数"恒 0/缺键（静默错）。
+    # 本轮 Python 侧落点 = **只加不改义**：新品块 `metrics.stats_norm`（规范名 + 来源 + 语义），
+    # 报告里加一行「卖出笔数」按域取值。判据：三域形状各自归一到同一规范名、A股/加密不同键
+    # 都能落到 `sells`、`stats` 本体一个键都不被改（历史 run 的可比性不动）。
+    print("[stats_norm] 三域 stats 分叉键归一（DEF-20261026-12 读侧）")
+    from strategy.reports import normalize_stats
+    a = {"sells": 12, "trades": 20, "rejects": 3, "decisions": 23}
+    c = {"closes": 186, "trades": 374, "rejects": 42, "decisions": 416,
+         "decisions_real": 416}
+    f = {"closes": 9, "holds": 4, "trades": 7, "rejects": 0, "decisions": 11}
+    na = normalize_stats(a, "ashare")
+    nc = normalize_stats(c, "crypto")
+    nf = normalize_stats(f, "fut")
+    ok("A 股：sells 直接取 `sells`，来源记 `sells`",
+       na["sells"] == 12 and na["sells_source"] == "sells", na)
+    ok("🔴 加密：`closes` 归一到 `sells`（按 A 股键名读会得到 0/缺键 —— 正是本单的病）",
+       nc["sells"] == 186 and nc["sells_source"] == "closes", nc)
+    ok("🔴 期货：同款归一 + `holds` 只有期货有（其它域给 None，不编 0）",
+       nf["sells"] == 9 and nf["holds"] == 4 and na["holds"] is None, {"fut": nf, "ashare": na})
+    ok("`decisions` 原值透传，但**语义句**按域不同（禁止跨域当同一个数比）",
+       na["decisions"] == 23 and nc["decisions"] == 416
+       and "trades + rejects" in na["decisions_semantics"]
+       and "decisions_real" in nc["decisions_semantics"]
+       and "decisions_total" in nf["decisions_semantics"],
+       {"ashare": na["decisions_semantics"], "crypto": nc["decisions_semantics"]})
+    ok("未注册域不猜语义（写「语义未知」）",
+       "语义未知" in normalize_stats({}, "bogus")["decisions_semantics"],
+       normalize_stats({}, "bogus")["decisions_semantics"])
+    ok("归一**不动原 stats**（只读派生：历史 run 的可比性不变）",
+       a == {"sells": 12, "trades": 20, "rejects": 3, "decisions": 23}, a)
+
     # 🔴 DEF-20261022-09（2026-10-22，high）：产物层此前**没有任何东西**说明"这段数据是
     # 拿来调参的还是拿来验证的" ⇒ 生产模式把 W1（训练）与 W2（**完全落在 W1 内部**的第二窗口）
     # 当"训练+验证"，在同一批数据上试了 10 个 score_pow × 7 个 short_lev 后宣布"两窗口同向"，
@@ -629,9 +738,10 @@ def main() -> int:
            mu.get("perf") == res_s["perf"] and mi.get("perf") == res_s["perf"], mu.get("perf"))
         ok("③ 顶层键集 = 既有块 + slim 透传（sample 与既有块同权；两轮产物键集相同）",
            set(mi) == set(mu)
-           and {"run", "perf", "stats", "window_perf", "funnel", "benchmarks", "sample"} <= set(mi)
+           and {"run", "perf", "stats", "window_perf", "funnel", "benchmarks", "sample",
+                "stats_norm"} <= set(mi)
            and set(mi) - {"run", "perf", "stats", "window_perf", "funnel", "benchmarks",
-                          "sample"} == {"rejects", "decisions"}, sorted(set(mi)))
+                          "sample", "stats_norm"} == {"rejects", "decisions"}, sorted(set(mi)))
 
     print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP={SKIP}")
     return 1 if FAIL else 0

@@ -54,7 +54,8 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
                               [--params '<JSON>'] [--params-file F]        # params_override（键须已声明）
                               [--universe-mode union|daily]                # 区间制池逐日成分用 daily
                               [--fill-mode next_open] [--sell-fill close] [--defer-max 3]
-                              [--capital 100000] [--converge 4] [--max-positions N]
+                              [--capital 100000] [--converge 4] [--converge-tol 0]
+                              [--max-positions N]
                               [--manage-state-mode trial|prev]   # A股/ETF 的 manage 参考态
                               [--crypto-anchor trial|prev]      # 加密/期货 的 manage 锚点
                               [--mode full|rolling|signal]      # ⚠ rolling 只是**目录标签**
@@ -72,6 +73,13 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
       `--manage-state-mode` 是 A股/ETF 的同名开关（两域机制不同，别混用：传错域一律 rc=2）。
       缺省即文档五件套（next_open/close/3/1e5/converge=4）；未显式指定的项在 --json 的
       `cli_defaulted` 里回报。manage 策略要的 ind 快照由管线自建，调用侧无需准备。
+      🔴 `--converge-tol T`（DEF-20261022-19，2026-10-27）：**收敛判据的容差**，缺省 0 =
+      相邻两轮决策集**逐位相同**（原口径，一个比特都不变）。T>0 时改按「行数 + 键列
+      （ts_code/action/note/time）逐位 + 数值列（qty/frac/weight/leverage/close_frac/prio）
+      相对差 ≤ T」判稳，并把 T 写进产物 `manage.converge_tol`。给"连续量型 manage"
+      （`reduce(1-tgt/cur)` / 目标权重差额）一个显式逃生口 —— 那族策略的不动点条件基本
+      不可能成立（实测 btc_ts_momentum2 prev 锚点 4/4 轮不收敛）。⚠️ 带 T 的 run 与历史
+      run 的 converged 语义**不严格可比**，换个 T 重跑读数会变。
       产物：报告/回测/<策略名>/<时刻>_<区间>_<模式>/（九件套），可 `runs list` 检索。
       🔴 中间产物（bars/ind/decisions/manage_state）默认落
       `工作区\回测\runs\<策略文件名>_<时刻>\`（**约定的临时目录**，可整体清理；
@@ -1056,7 +1064,7 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
             given.add(k)
             i += 2
         elif k in ("--defer-max", "--capital", "--converge", "--max-positions",
-                   "--sizing-ref-rounds"):
+                   "--sizing-ref-rounds", "--converge-tol"):
             try:
                 nums[k] = float(_get(args, k, i))
             except ValueError:
@@ -1175,6 +1183,12 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
               file=sys.stderr, flush=True)
     if defer_max < 0 or converge < 1:
         raise BadArgs(f"--defer-max 须 ≥0、--converge 须 ≥1（得到 {defer_max} / {converge}）")
+    # 🔴 **收敛容差**（DEF-20261022-19 推荐 A，2026-10-27）：缺省 0 = 逐位不变（原口径）。
+    #    >0 时按「行数 + 键列逐位 + 数值列相对差 ≤ tol」判稳 —— 给"连续量型 manage"
+    #    （`reduce(1-tgt/cur)` / 目标权重差额）一个显式逃生口，**默认路径一个比特都不变**。
+    _ctol = float(nums.get("--converge-tol", 0.0))
+    if not (0.0 <= _ctol <= 1.0):
+        raise BadArgs(f"--converge-tol 须在 [0,1]（相对容差；0=逐位不变），得到 {_ctol}")
     # 权益反馈轮（2026-10-11）：策略声明 CONFIG["sizing_ref"] 时才生效；1 = 关闭（单轮近似口径）。
     _sr_rounds = int(nums.get("--sizing-ref-rounds", 2.0))
     if _sr_rounds < 1:
@@ -1205,6 +1219,9 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         # 双快照：日线信号 + 分钟成交/出场（2026-10-11）。取值同 pipeline：
         # lake[:5min|:15min|:30min] 或显式 parquet 快照路径。
         pl["bars_intraday"] = strs["--bars-intraday"]
+    if _ctol > 0.0:
+        # 只在**显式给了**才进 pl：pl 会进产物/回显，缺省值不该凭空多出一个键。
+        pl["converge_tol"] = _ctol
     if strs["--pool"]:
         pl["universe"] = [s.strip() for s in strs["--pool"].split(",") if s.strip()]
     if um:

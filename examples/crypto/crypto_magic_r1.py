@@ -270,7 +270,7 @@ def signals(ctx):
       FROM sg
     )
     SELECT ts_code, time, sig AS signal, weight_out AS weight,
-           prio, lev_out AS leverage, 0.0 AS stop_loss
+           prio, lev_out AS leverage
     FROM sg2
     ORDER BY time, ts_code
     """.format(bwm1=bw-1, bk=bk, ub_thr=ub_thr, lb_thr=lb_thr, ubma=ub_ma, ubhold=ub_hold,

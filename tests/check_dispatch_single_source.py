@@ -48,6 +48,7 @@ r"""**域分派单一来源**判据（task-3，2026-10-18）—— 「域知识�
   · 引擎旗标字面量（`["--market", "fut"]`）：是**对外 CLI 契约**，不是分派（不匹配本判据任何规则）。
 
 跑法：`%PY% E:\A-data\apps\strategy\tests\check_dispatch_single_source.py`
+      `%PY% …\check_dispatch_single_source.py --self-test`（判据自检：负例必须变红）
 退出码 0 = 单一来源达成（阶段 2/3 完成）；1 = 仍有直调/字面分派（阶段 1 的当前态 = 22 处）。
 """
 from __future__ import annotations
@@ -246,7 +247,134 @@ def scan_one(p: Path) -> dict[str, list[str]]:
     return out
 
 
+def tally_rule5(seen: dict[str, list[str]],
+                whitelist: dict[str, tuple[int, str]] | None = None
+                ) -> tuple[int, int, list[str]]:
+    """规则⑤ 的**判定逻辑本体**：`{片段: [命中记录]}` → `(待收敛+过期, 白名单命中, 输出行)`。
+
+    为什么抽成函数：`--self-test` 要能在**不碰真 pipeline.py** 的前提下验证
+    「多一处 ⇒ 红」「少一处 ⇒ 红（白名单过期）」「刚好 ⇒ 绿」三条 —— 判据自己也得有判据，
+    否则"白名单"很容易退化成永久绿灯（2026-10-27，DEF-20261026-11 补）。
+
+    `whitelist`（缺省 = 生产用 `WIRING_PENDING`）可注入合成白名单：自检必须能只测**一条**
+    规则，否则"其余条目整段消失 ⇒ 过期"会把每次都算成红（自检自己就永远是红的）。
+    """
+    wl = WIRING_PENDING if whitelist is None else whitelist
+    red5, pending, lines = 0, 0, []
+    for seg, recs in sorted(seen.items()):
+        want, why = wl.get(seg, (0, ""))
+        if len(recs) > want:
+            red5 += len(recs) - want
+            for r in recs[want:]:
+                lines.append(f"   ✗ [待收敛] {r}")
+                if not why:
+                    lines.append("       （不在待迁白名单里：域能力请写成 sources.DOMAINS 字段）")
+        elif len(recs) < want:
+            # 数量变少 ⇒ 白名单条目已过期（该处迁走了/删了）⇒ 必须摘除，否则白名单会
+            # 永远给同一段代码开绿灯。
+            red5 += want - len(recs)
+            lines.append(f"   ✗ [白名单过期] {seg!r} 声明 {want} 处、实际 {len(recs)} 处"
+                         f" —— 已迁走/已删，请从 WIRING_PENDING 摘除（理由原为：{why}）")
+        else:
+            pending += len(recs)
+            for r in recs:
+                lines.append(f"   · [待迁·白名单] {r}")
+                lines.append(f"       ↳ 为什么暂时不迁：{why}")
+    # 片段**整段消失**（一次都不再命中）同样是过期 —— 不摘除等于留了永久绿灯。
+    for seg, (want, why) in wl.items():
+        if seg not in seen:
+            red5 += want
+            lines.append(f"   ✗ [白名单过期] {seg!r} 声明 {want} 处、实际 0 处"
+                         f" —— 该片段已不存在，请从 WIRING_PENDING 摘除（理由原为：{why}）")
+    return red5, pending, lines
+
+
+#: `--self-test` 的合成用例：(名字, 源码, 期望命中数)。前三条**必须命中**（判据要能变红），
+#: 后四条**必须不命中**（判据不许误伤）。
+_SELFTEST_CASES: tuple[tuple[str, str, int], ...] = (
+    ("表字段 == 域字面量", '_x = _rd.key == "crypto"\n', 1),
+    ("表字段 != 域字面量", '_x = _rd.key != "crypto"\n', 1),
+    ("表字段 not in 域元组", '_x = _rd.key not in ("ashare", "etf")\n', 1),
+    ("下标访问不算表字段", '_x = d["key"] == "crypto"\n', 0),
+    ("注释里的同款片段不算（AST 扫描，不是 grep）",
+     '# _rd.key == "crypto"\n_x = 1\n', 0),
+    ("非域字面量的比较不算", '_x = _rd.key == "some_strategy_param"\n', 0),
+    ("读表字段（能力守卫）不算", '_x = _rd.supports_exclude_symbols\n', 0),
+)
+
+
+def self_test() -> int:
+    """判据自检：**负例必须变红**（DEF-20261026-11 的验收判据 ①）。
+
+    三组断言：
+      A. 扫描器对 7 个合成片段命中/不命中（含 `_rd.key == "crypto"` 这种表字段比较）；
+      B. 端到端：把含 `_rd.key == "crypto"` 的临时文件命名为 `pipeline.py`（= 判红文件名）
+         ⇒ 计入 `KEY_CMP_RED_FILES` ⇒ `tally_rule5` 必须报红；同内容不命名 pipeline.py
+         ⇒ 只作信息项（渲染层口径）；
+      C. 白名单三条计数律：恰好 1 处 = 绿、2 处 = 红、0 处 = 红（白名单过期）。
+    """
+    import tempfile
+
+    bad: list[str] = []
+    for name, src, want in _SELFTEST_CASES:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "snippet.py"
+            p.write_text(src, encoding="utf-8")
+            got = len(scan_key_cmp(p))
+        if got != want:
+            bad.append(f"A.{name}: 期望命中 {want} 处，实得 {got} 处（源码 {src.strip()!r}）")
+
+    # B. 端到端：文件名决定"判红 vs 信息项"
+    e2e_src = ('def f(_rd):\n'
+               '    if _rd.key == "crypto":\n'
+               '        return 1\n'
+               '    return 0\n')
+    with tempfile.TemporaryDirectory() as td:
+        red_p = Path(td) / "pipeline.py"           # ← 判红文件（KEY_CMP_RED_FILES）
+        info_p = Path(td) / "report.py"            # ← 渲染层（只报计数）
+        red_p.write_text(e2e_src, encoding="utf-8")
+        info_p.write_text(e2e_src, encoding="utf-8")
+        seg_red = {seg: [rec] for seg, rec in scan_key_cmp(red_p)}
+        seg_info = {seg: [rec] for seg, rec in scan_key_cmp(info_p)}
+    # 片段不在白名单里 ⇒ 多出来的必须判红
+    n_red, _, _ = tally_rule5(seg_red, whitelist={})
+    if n_red != 1:
+        bad.append(f"B.人为在 pipeline.py 加一处表字段比较 ⇒ 应判红 1 处，实得 {n_red} 处"
+                   f"（片段 = {sorted(seg_red)}）")
+    if not seg_info:
+        bad.append("B.同一片段在渲染层文件里必须仍被**识别**（只降级为信息项，不是看不见）")
+
+    # C. 白名单三条计数律（用**合成白名单**：只测一条规则，不让"其余条目消失"污染计数）
+    if not WIRING_PENDING:
+        bad.append("C.白名单已空（阶段 C 落地后应删掉本段自检，而不是让 C 静默跳过）")
+    else:
+        _seg = next(iter(WIRING_PENDING))
+        _wl = {_seg: (1, "自检用合成条目")}
+        if tally_rule5({_seg: ["rec"]}, whitelist=_wl)[0] != 0:
+            bad.append("C.恰好 1 处（= 白名单声明）应判绿")
+        if tally_rule5({_seg: ["rec", "rec"]}, whitelist=_wl)[0] != 1:
+            bad.append("C.多 1 处应判红 1 处（防照抄同款片段混进白名单）")
+        if tally_rule5({}, whitelist=_wl)[0] == 0:
+            bad.append("C.白名单片段整段消失应判红（不许留永久绿灯）")
+
+    print("=" * 78)
+    print(f"判据自检（规则⑤ 表字段比较）：{len(_SELFTEST_CASES)} 个片段 + 端到端 + 白名单计数律")
+    print("=" * 78)
+    for b in bad:
+        print(f"  ✗ {b}")
+    if bad:
+        print(f"\n结果：PASS=0 FAIL={len(bad)}（判据自身失效 —— 它对靶子不再敏感）")
+        return 1
+    print("  ✓ 负例 `_rd.key == \"crypto\"` 在 pipeline.py 里被识别并判红；"
+          "下标/注释/非域字面量不误伤")
+    print("  ✓ 白名单多一处/少一处都判红（不会退化成永久绿灯）")
+    print(f"\n结果：PASS={len(_SELFTEST_CASES) + 6} FAIL=0")
+    return 0
+
+
 def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        return self_test()
     print("=" * 78)
     print("域分派单一来源判据 —— 域知识只许出现在 sources.DOMAINS（AST 扫描，非文本 grep）")
     print("=" * 78)
@@ -308,31 +436,9 @@ def main() -> int:
             else:
                 info5 += 1
                 print(f"   （信息项·渲染层按域分块）{rec}")
-    for seg, recs in sorted(seen.items()):
-        want, why = WIRING_PENDING.get(seg, (0, ""))
-        if len(recs) > want:
-            red5 += len(recs) - want
-            for r in recs[want:]:
-                print(f"   ✗ [待收敛] {r}")
-                if not why:
-                    print("       （不在待迁白名单里：域能力请写成 sources.DOMAINS 字段）")
-        elif len(recs) < want:
-            # 数量变少 ⇒ 白名单条目已过期（该处迁走了/删了）⇒ 必须摘除，否则白名单会
-            # 永远给同一段代码开绿灯。
-            red5 += want - len(recs)
-            print(f"   ✗ [白名单过期] {seg!r} 声明 {want} 处、实际 {len(recs)} 处"
-                  f" —— 已迁走/已删，请从 WIRING_PENDING 摘除（理由原为：{why}）")
-        else:
-            pending += len(recs)
-            for r in recs:
-                print(f"   · [待迁·白名单] {r}")
-                print(f"       ↳ 为什么暂时不迁：{why}")
-    # 片段**整段消失**（一次都不再命中）同样是过期 —— 不摘除等于留了永久绿灯。
-    for seg, (want, why) in WIRING_PENDING.items():
-        if seg not in seen:
-            red5 += want
-            print(f"   ✗ [白名单过期] {seg!r} 声明 {want} 处、实际 0 处"
-                  f" —— 该片段已不存在，请从 WIRING_PENDING 摘除（理由原为：{why}）")
+    red5, pending, _lines = tally_rule5(seen)
+    for _ln in _lines:
+        print(_ln)
     print(f"\n   小结：待迁白名单 {pending} 处 / 待收敛 或 过期共 {red5} 处 / "
           f"渲染层信息项 {info5} 处")
     red += red5

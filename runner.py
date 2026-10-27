@@ -233,6 +233,14 @@ def run_to_parquet(
             f"SELECT column_name FROM (DESCRIBE ({sig.sql}))").fetchall()]
     except duckdb.Error as e:
         raise BadArgs(f"信号 SQL 无法编译：{e}") from e
+    # 🔴 **被丢弃的列必须出声**（DEF-20261026-20 的 Python 半边，2026-10-27）：
+    #    信号 SQL 的其余列**一个都不会进 decisions**（下面两个分支的 COPY 都只挑已声明列），
+    #    所以 `{sl} AS stop_loss` 这类"以为设了风控"的列在**这里**就消失了 —— 引擎侧
+    #    白名单（2026-10-26 落地）根本看不到它，必须在写入侧点出来。
+    #    口径是**警告 + 产物字段**（`extra_cols`），不 fail-closed：SQL 里算中间量再投影
+    #    是合法写法（存量策略到处这么写），判错等于改口径。详见 `decision_cols` 模块 docstring。
+    from .decision_cols import SIGNAL_SQL_COLS, warn_extra
+    _cols_audit = warn_extra("signals", cols, consumed=SIGNAL_SQL_COLS)
     qty_expr = "qty" if "qty" in cols else "NULL::BIGINT"
     # 可选 prio 列（契约 v3，2026-09-29）：信号 SQL 输出 prio 即直通（深度选股排序键）
     prio_expr = "prio" if "prio" in cols else "NULL::DOUBLE"
@@ -411,4 +419,8 @@ def run_to_parquet(
         raise BadArgs(f"全量信号链路执行失败：{e}") from e
     finally:
         con.close()
-    return {"path": out_path, "rows": rows, "seconds": time.perf_counter() - t0}
+    return {"path": out_path, "rows": rows, "seconds": time.perf_counter() - t0,
+            # DEF-20261026-20：本条决策链上"写了但引擎不读"的列（会被丢弃）
+            "extra_cols": _cols_audit["extra_cols"],
+            "diag_cols": _cols_audit["diag_cols"],
+            "cols_audit": _cols_audit}
