@@ -59,8 +59,16 @@ r"""
                                  `import_log` 最新 `trade_date` ⇒ **黑户 bar**（写侧绕过账本）判红。
                               ⚠️ 逐档判红线 = `max(3 只, 2% 标的)`；阈值**不许**放宽（自检 ⑤ 钉住）。
 
+    C13 日更 c1 推进量        （2026-10-27，DEF-20261027-08）读**日更机械自己的台账**：
+                               连续 3 轮「完成量」（原始层新增文件数 / rows）不增**且仍在 defer**
+                               ⇒ FAIL（"下轮续"必须真前进）；单轮墙钟 > 1800s ⇒ FAIL。
+    C14 账本↔库 逐日行数对账  （2026-10-27，DEF-20261026-21 判据②）`import_log` 说「这 (标的×档)
+                               这日 ok、落了 N 行」，库里就必须是 N 行：短存 / 活跃标的整日全缺
+                               ⇒ FAIL；停更标的的"0 行"只报事实（C7 已按逐标的水位管）。
+                               ⚠️ 只判 `status='ok'` 的单位 —— partial/fail 日必然不等（未走完）。
+
 用法：
-    python 加密质检.py                 # 离线全检（秒级）
+    python 加密质检.py                 # 离线全检（秒级；含 C1~C14）
     python 加密质检.py --online        # 加抽样对拍（需代理可达交易所）
     python 加密质检.py --json          # 机器接口（envelope schema=1）
     python 加密质检.py --symbols BTCUSDT,ETHUSDT   # 限定标的（缺省：库内全部）
@@ -1143,11 +1151,21 @@ def c10_funding_mark_price(con, rep: Report) -> None:
 #     C11a 频段水位：每个 freq 的 `max(ts)` 与 `1m` 的 `max(ts)` 差 ≤ 26h（逐个 freq 报，1d 允许超前）
 #     C11b 策略池齐整度：① **逐只** 5m 末根落后该标的 1m 末根 ≤ 26h；
 #                        ② 池内**全齐**时刻占"池内出现过的时刻" ≥ 99%
-#   ⚠️ 阈值 26h 与 99% 来自缺陷单验收，**不许为了变绿下调**（要先补数据，见 detail 里的补数命令）。
+#                        ③ 该**全齐时刻的绝对根数** ≥ 5000（2026-10-27 加，见 `C11_POOL_MIN_BARS`：
+#                           占比的分母会被缺口缩小 ⇒ 只有占比一条时"窗里只剩 5 天"也能全绿）
+#   ⚠️ 阈值 26h / 99% / 5000 根来自缺陷单验收，**不许为了变绿下调**（要先补数据，见 detail 里的补数命令）。
 
 C11_FREQ_LAG_H = 26.0          # 频段水位 vs 1m 的容差（小时）
 C11_COVER_MIN = 0.99           # 策略池"全齐时刻"占比下限
 C11_WINDOW_DAYS = 20           # 齐整度回看窗口（与缺陷单验收同窗）
+#: 🔴 池内**交集根数**的绝对下限（2026-10-27 新增，DEF-20261024-05 验收 ② 的原话
+#: 「策略池 40 只在最近 20 天内的 5m 时间集交集 ≥ 5000 根」）。
+#: 为什么在"占比 ≥ 99%"之外**还要**一条绝对数：占比的分母是"池内出现过的时刻"，而
+#: **那个分母本身会被缺口缩小** —— 若 20 天窗里其实只有 5 天有数据，`union` 就只有 1440，
+#: 40 只全齐时占比 = **100%** 却只有 1440 根（下游取交集直接没用）。实测 2026-10-24 现场
+#: 就是这种"占比口径还能绿、绝对根数已废"的形态（4418/5345 = 82.7%，交集 4418 根）。
+#: 20 天 × 288 根 = **5760** 是窗内上限 ⇒ 5000 根 ≈ 追平到 87%（与缺陷单同值，**不许下调**）。
+C11_POOL_MIN_BARS = 5000
 
 
 def strategy_pool(limit: int = 40, root=None) -> list:
@@ -1234,14 +1252,15 @@ def c11_freq_coverage(con, rep: Report, *, pool=None) -> None:
         select count(distinct ts) from kline where freq='5m' and symbol in ({lit}) and ts >= ?
     """, [lo]).fetchone()[0]
     cov = (full / union) if union else 0.0
-    bad2 = (cov < C11_COVER_MIN) or bool(stale)
+    bad2 = (cov < C11_COVER_MIN) or bool(stale) or (full < C11_POOL_MIN_BARS)
     det = (f"池 {len(pool)} 只（策略 `crypto:` 众数清单）；近 {C11_WINDOW_DAYS} 天"
-           f"全齐时刻 {full:,}/{union:,} = {cov:.1%}（下限 {C11_COVER_MIN:.0%}）；"
+           f"全齐时刻 {full:,}/{union:,} = {cov:.1%}（下限 {C11_COVER_MIN:.0%}；"
+           f"**交集根数下限 {C11_POOL_MIN_BARS:,}**）；"
            f"末根落后 >{C11_FREQ_LAG_H:.0f}h 的 {len(stale)} 只")
     if stale:
         det += "，例：" + "、".join(stale[:6])
     if bad2:
-        det += ("；下游后果：池内取交集后序列被削（实测 replay_parity 只剩 87 根）。"
+        det += (f"；下游后果：池内取交集后序列被削（{full:,} 根 / 下限 {C11_POOL_MIN_BARS:,}）。"
                 "补数：`%PY% scripts\\v2\\落地\\加密日更.py --symbols all --freqs \"5m\" "
                 f"--start <池内最早缺日> --from-raw`")
     rep.add("C11b", "策略池 5m 齐整度", "FAIL" if bad2 else "PASS", det)
@@ -1420,26 +1439,41 @@ def c12_raw_lake(con, rep: Report, *, wmax: dict | None = None, raw_root=None) -
 #   而 `ducklake_crypto` 的 1h/4h/8h 停在 4 天前 —— **"一直在续"和"根本没动"读数上不可区分**。
 #   ⇒ 本条读**日更机械自己的台账**（`_state\日更\机械_crypto_*.json`），看 c1 的**完成量**有没有前进。
 #   ⚠️ 它不是"再看一眼库内水位"（那是 C11，锚在库里，全库一起停时会互相印证为绿）。
+#
+#   2026-10-27 二次加固（本单验收 ①③）：
+#    · 完成量取 **原始层新增文件数**（`原始层 N 份文件`）为主、`rows=` 为备 —— 文件数只有
+#      **真取到**才会写（跳过已有不算），所以"连续 3 轮文件数 = 0 且仍在 defer" = 空转；
+#    · 单轮墙钟 > `C13_ROUND_MAX_S`(1800s) ⇒ FAIL（本单验收 ③；账本里 `elapsed_s` 一直有，
+#      但**从来没有判据看它** —— 2026-10-27 实测跑到 1696s / 撞锁那轮 2412s）。
+#      ⚠️ 存量 / 增量分界 = `C13_ROUND_MAX_SINCE`：该时刻**之前**的轮次是在旧口径下跑的
+#      （锁等待预算 2400s），只报 WARN；**该时刻之后**超 1800s ⇒ FAIL。这条分界**不许往后挪**。
 
 C13_ROUNDS = 6          # 回看最近 N 轮小时链
 C13_STALL = 3           # 连续 N 轮完成量不增 ⇒ FAIL（"续跑"必须真前进）
+C13_ROUND_MAX_S = 1800.0        # 小时链单轮墙钟上限（本单验收 ③）
+C13_ROUND_MAX_SINCE = "2026-10-27T13:30"   # 超时判据的存量/增量分界（= 收紧锁等待的落地时刻）
 
 
 def c1_progress(rounds: int = C13_ROUNDS, root=None) -> dict:
-    """从日更台账取最近 `rounds` 轮 c1 的完成量 ⇒ `{"rows":[(ts, n_rows, n_files)], "note":str}`。
+    """从日更台账取最近 `rounds` 轮 ⇒ `{"rounds":[{…}], "dir":str}`（另留旧键 `rows`）。
 
-    口径：`n_rows` 取台账 tail 里的 `rows=`（加密日更 `--raw-only` 的收尾行），
-    `n_files` 取「原始层 N 份文件」。两者都是**单调应增**的量；取不到就给 None（不编数）。
-    读不到台账目录（路径变了）⇒ 返回空表，调用侧记 SKIP 并说明 —— **不当通过**。
+    每轮的字段（**取不到就给 None，不编数**）：
+      `ts`（started）· `rows`（`rows=`）· `files`（`原始层 N 份文件`）·
+      `deferred`（`未跑(预算) N`）· `failed`（`失败 N`）· `elapsed_s`（**整轮**墙钟）·
+      `has_c1`（这一轮到底跑没跑 c1 —— `SKIP(busy)`/让路失败的台账没有 c1 步）·
+      `verdict`（台账结论）。
+    读不到台账目录（路径变了）⇒ 空表，调用侧记 SKIP 并说明 —— **不当通过**。
     """
     import glob                                                    # noqa: PLC0415
     import re                                                      # noqa: PLC0415
     from pathlib import Path as _P                                 # noqa: PLC0415
     base = root or (_P(__file__).resolve().parents[3] / "_state" / "日更")
     files = sorted(glob.glob(str(_P(base) / "机械_crypto_*.json")))
-    out: list = []
     pat_rows = re.compile(r"rows=(\d+)")
     pat_files = re.compile(r"原始层\s*(\d+)\s*份文件")
+    pat_defer = re.compile(r"未跑\(预算\)\s*(\d+)")
+    pat_fail = re.compile(r"失败\s*(\d+)")
+    got: list = []
     for f in files[-rounds:]:
         try:
             import json                                            # noqa: PLC0415
@@ -1448,39 +1482,239 @@ def c1_progress(rounds: int = C13_ROUNDS, root=None) -> dict:
             continue
         step = next((s for s in (d.get("steps") or []) if s.get("id") == "c1"), None)
         tail = " ".join((step or {}).get("tail") or [])
-        m1, m2 = pat_rows.search(tail), pat_files.search(tail)
-        out.append((str(d.get("started") or "")[:19],
-                    int(m1.group(1)) if m1 else None,
-                    int(m2.group(1)) if m2 else None))
-    return {"rows": out, "dir": str(base)}
+        m_rows, m_files = pat_rows.search(tail), pat_files.search(tail)
+        m_def, m_fail = pat_defer.search(tail), pat_fail.search(tail)
+        try:
+            el = float(d.get("elapsed_s"))
+        except (TypeError, ValueError):
+            el = None
+        got.append({"ts": str(d.get("started") or "")[:19],
+                    "verdict": str(d.get("verdict") or ""),
+                    "has_c1": step is not None,
+                    "rows": int(m_rows.group(1)) if m_rows else None,
+                    "files": int(m_files.group(1)) if m_files else None,
+                    "deferred": int(m_def.group(1)) if m_def else None,
+                    "failed": int(m_fail.group(1)) if m_fail else None,
+                    "elapsed_s": el})
+    return {"rounds": got, "dir": str(base),
+            # 旧接口（0.1 版 C13 用元组表；留一路兼容，别让外部读的人突然炸）
+            "rows": [(r["ts"], r["rows"], r["files"]) for r in got]}
+
+
+def round_progress(r: dict):
+    """单轮**完成量**：原始层新增文件数优先，没有就退回 rows；两者都取不到 ⇒ None。"""
+    if r.get("files") is not None:
+        return int(r["files"])
+    if r.get("rows") is not None:
+        return int(r["rows"])
+    return None
+
+
+def c1_stall(rounds_in: list, *, stall: int = C13_STALL) -> dict:
+    """**纯函数**：判"续跑有没有真的前进" ⇒ `{"kind": "none"|"stall"|"same"|"ok", "detail":str}`。
+
+    三条口径（都不许放宽）：
+      ① **stall（空转）**：最近 `stall` 轮的完成量**全为 0**，且这些轮里至少有一轮
+         `deferred>0`（还有待办）或**根本没跑 c1**（撞锁 busy / 让路失败 —— 也是"没前进"）。
+         ⇒ 这正是缺陷现场的形态："每轮都说下轮续，但原始层/库里都不动"。
+         ⚠️ 若全为 0 **且** `deferred=0`、`failed=0`，那是"已经追平、无事可做"的正常稳态 ⇒ 不判红
+         （判它红就是给一个会永久红的假判据）。
+      ② **same（同一批反复做）**：最近 `stall` 轮 rows **完全相同且 > 0** —— 2026-10-27 首版口径，
+         原样保留（不许放宽）。
+      ③ 其余 ⇒ ok。
+    """
+    rs = list(rounds_in or [])[-stall:]
+    if len(rs) < 2:
+        return {"kind": "none", "detail": f"只有 {len(rs)} 轮可用（<2）⇒ 判不了"}
+    prog = [round_progress(r) for r in rs]
+    known = [p for p in prog if p is not None]
+    if not known:
+        # 三轮都取不到完成量 ⇒ 要么台账格式变了，要么**根本没跑 c1**（撞锁 busy / 让路失败）。
+        # 后者是"链没在推进"的硬事实 ⇒ 必须判红（缺陷现场就是"每轮都在等锁、什么都没做"）。
+        if all(not r.get("has_c1") for r in rs):
+            return {"kind": "stall",
+                    "detail": f"连续 {len(rs)} 轮**根本没跑 c1**（撞锁/让路失败，台账里没有 c1 步）"
+                              f" ⇒ 小时链没在推进"}
+        return {"kind": "none", "detail": f"{len(rs)} 轮都取不到完成量 ⇒ 判不了"}
+    # ① 空转
+    if len(known) == len(rs) and all(p == 0 for p in prog):
+        still = any((r.get("deferred") or 0) > 0 or not r.get("has_c1") for r in rs)
+        if still:
+            return {"kind": "stall",
+                    "detail": f"连续 {len(rs)} 轮完成量**全为 0**，而仍有"
+                              f"{'待办(defer)' if any((r.get('deferred') or 0) > 0 for r in rs) else ''}"
+                              f"{'/没跑 c1' if any(not r.get('has_c1') for r in rs) else ''}"
+                              f" ⇒ 「下轮续」没有前进"}
+        return {"kind": "ok", "detail": f"连续 {len(rs)} 轮完成量 0 且无待办（已追平的稳态）"}
+    # ② 同一批反复做（首版口径，保留）
+    rows = [r.get("rows") for r in rs]
+    if len(rows) >= 2 and None not in rows and len(set(rows)) == 1 and rows[0] > 0:
+        return {"kind": "same",
+                "detail": f"连续 {len(rows)} 轮 rows **完全相同**（rows={rows[0]}）⇒ 同一批被反复重做"}
+    return {"kind": "ok", "detail": "完成量在变"}
 
 
 def c13_c1_progress(rep: Report, *, rounds: int = C13_ROUNDS, stall: int = C13_STALL,
+                    max_round_s: float = C13_ROUND_MAX_S, since: str = C13_ROUND_MAX_SINCE,
                     root=None) -> None:
-    """C13：连续 `stall` 轮 c1 的完成量不增 ⇒ FAIL（"下轮续"必须真的在推进）。
-
-    三态：
-    - 台账 < 2 份 或 全取不到 rows ⇒ **SKIP**（说明读不到，不当通过）；
-    - 最近 `stall` 轮 rows **完全相同**（且不为 0）⇒ **FAIL**，点名那几轮的 ts 与读数；
-    - 其余 ⇒ PASS，并把最近几轮的 rows 打进 det（供人眼看趋势）。
-    """
+    """C13：①「下轮续」必须真前进（连续 `stall` 轮不增 ⇒ FAIL）；②单轮墙钟 ≤ `max_round_s`。"""
     prog = c1_progress(rounds=rounds, root=root)
-    rows = [r for r in prog["rows"] if r[1] is not None]
-    if len(rows) < 2:
+    allr = prog["rounds"]
+    if len(allr) < 2:
         rep.add("C13", "日更 c1 推进量", "SKIP",
-                f"读不到足够的日更台账（{prog['dir']}，取到 {len(prog['rows'])} 份、"
-                f"其中带 rows 的 {len(rows)} 份）—— 不当通过")
+                f"读不到足够的日更台账（{prog['dir']}，取到 {len(allr)} 份）—— 不当通过")
         return
-    tail_n = rows[-stall:] if len(rows) >= stall else rows
-    vals = [r[1] for r in tail_n]
-    det = "最近 " + " / ".join(f"{r[0][5:16]} rows={r[1]}" for r in rows[-4:])
-    if len(vals) >= 2 and len(set(vals)) == 1 and vals[0] > 0:
+    det = "最近 " + " / ".join(
+        f"{r['ts'][5:16]}"
+        f"{'' if r['has_c1'] else '(无c1:' + (r['verdict'] or '?') + ')'}"
+        f" files={r['files']} rows={r['rows']} defer={r['deferred']} {r['elapsed_s']:.0f}s"
+        for r in allr[-4:])
+    st = c1_stall(allr, stall=stall)
+    if st["kind"] in ("stall", "same"):
         rep.add("C13", "日更 c1 推进量", "FAIL",
-                f"连续 {len(vals)} 轮 c1 完成量**完全相同**（rows={vals[0]}）⇒ 「下轮续」没在推进，"
-                f"小时链在空转。{det}｜处置：看 c1 的 `--budget`/步骤超时是否错配"
-                f"（`日更机械.py:1543-1547`：--budget 400 按数据集 × ~10 个 > 步骤超时 3000s）")
+                f"{st['detail']}｜{det}｜处置：看 c1 的 `--budget`/步骤超时/锁等待是否错配"
+                f"（`日更机械.py` 的 crypto phase），或源侧是否在限流")
         return
-    rep.add("C13", "日更 c1 推进量", "PASS", det)
+    # ② 单轮墙钟（存量/增量分界见 `C13_ROUND_MAX_SINCE`）
+    over_new = [r for r in allr
+                if r.get("elapsed_s") is not None and r["elapsed_s"] > max_round_s
+                and r["ts"] >= since]
+    over_old = [r for r in allr
+                if r.get("elapsed_s") is not None and r["elapsed_s"] > max_round_s
+                and r["ts"] < since]
+    if over_new:
+        rep.add("C13", "日更 c1 推进量", "FAIL",
+                f"{len(over_new)} 轮墙钟超 {max_round_s:.0f}s（分界 {since} 之后 ⇒ 真回归）："
+                + "、".join(f"{r['ts'][5:16]} {r['elapsed_s']:.0f}s" for r in over_new[:4])
+                + f"｜{det}｜处置：查锁等待预算/步超时是否被调大，或某步在等外部源")
+        return
+    if over_old:
+        rep.add("C13", "日更 c1 推进量", "WARN",
+                f"{st['detail']}；另有 {len(over_old)} 轮墙钟超 {max_round_s:.0f}s 但**在分界 {since} "
+                f"之前**（旧口径存量，只报不判）："
+                + "、".join(f"{r['ts'][5:16]} {r['elapsed_s']:.0f}s" for r in over_old[:3])
+                + f"｜{det}")
+        return
+    rep.add("C13", "日更 c1 推进量", "PASS", f"{st['detail']}；{det}")
+
+
+# ---------------------------------------------------------------- C14 账本↔库 逐日行数对账
+#
+# 🔴 2026-10-27 新增（缺陷单 DEF-20261026-21 判据 ②）：C12 只看**末根 bar 日**
+#   （"库内某 (标的×档) 的最后一根 ≤ 账本最新 trade_date"），**不是逐日行数对账** ——
+#   所以"账本说某日 ok 落了 1440 行，库里只有 900 行"这种**半截落库**它看不见。
+#   本条的判据形态（逐 (标的×档×日) 单位，只判 `status='ok'` —— partial/fail 日必然不等，
+#   判它们等于把"未走完"当缺陷）：
+#     ① **短存**：`0 < 库里行数 < 账本 rows` ⇒ **写侧吞行** ⇒ FAIL（现场实测 0 例）；
+#     ② **整日全缺**：库里 0 行，而该 (标的×档) 在本窗内**还有别的日子有数据**（=标的活跃）
+#        ⇒ 那一日凭空消失 ⇒ FAIL（实测 0 例）；
+#     ③ 停更标的的"0 行"（标的本窗内一条都没有）只报事实 —— 那是 C7 逐标的水位判据的活；
+#     ④ 账本 `ok` 但 `rows=0` 也只报事实 —— 那是 C3 的「断了」桶的活（账本 ok 库里无行）。
+#   另加一条 (档,日) 汇总口径（缺陷单建议的原话）：`sum(账本 rows)` 与 `count(*) 实存`
+#   差 > 0 **且** > `C14_MAX_DIFF_FRAC`(1%) ⇒ FAIL（兜"许多单位各差一点"的形态）。
+#   ⚠️ 阈值不许放宽：① 是零容忍（实测基线就是 0 例），④ 的 1% 是缺陷单给的口径。
+
+C14_WINDOW_DAYS = 15           # 回看天数（与 C12_SCAN_DAYS 同窗，便于两处对照读）
+C14_MAX_DIFF_FRAC = 0.01       # (档,日) 汇总差占比上限（缺陷单原话：>0 且 >1% 判 FAIL）
+
+
+def import_log_reconcile(agg: list, *, max_diff_frac: float = C14_MAX_DIFF_FRAC) -> dict:
+    """**纯函数**：把逐 (freq, day) 的账本/实存汇总判成 PASS/FAIL（`--selftest` 直接覆盖）。
+
+    `agg` 每项 = dict：
+      `freq` / `day` / `units`（该 (档,日) 的 ok 单位数）/ `pos_units`（其中 rows>0）/…
+      `led_rows` / `lake_rows`（**同一批"仍在取数的标的"**的账本行数与实存行数；
+      停更标的的 0 行不进汇总 —— 那类是 C7/C3 的活，见 `c14_ledger_lake` 的 SQL 注释）/
+      `short_units`（0<lake<led）/ `zero_active`（lake=0 且标的活跃）/
+      `zero_stale`（lake=0 且标的本窗无数据）/ `led_zero`（账本 ok 但 rows=0）/ `over_units`。
+    返回 `{"status": "PASS"|"FAIL", "detail": str, "bad": [...]}`
+    """
+    bad: list = []
+    short_u = zero_a = 0
+    led_all = lake_all = 0
+    zero_s = led_z = over_u = 0
+    for a in agg or ():
+        led, lak = int(a.get("led_rows") or 0), int(a.get("lake_rows") or 0)
+        led_all += led
+        lake_all += lak
+        short_u += int(a.get("short_units") or 0)
+        zero_a += int(a.get("zero_active") or 0)
+        zero_s += int(a.get("zero_stale") or 0)
+        led_z += int(a.get("led_zero") or 0)
+        over_u += int(a.get("over_units") or 0)
+        if int(a.get("short_units") or 0) > 0:
+            bad.append(f"{a['freq']} {a['day']}：{a['short_units']} 个单位**短存**"
+                       f"（账本 {led} 行 / 库里 {lak} 行）")
+        if int(a.get("zero_active") or 0) > 0:
+            bad.append(f"{a['freq']} {a['day']}：{a['zero_active']} 个**活跃标的整日全缺**"
+                       f"（账本记 ok）")
+        diff = led - lak
+        if diff > 0 and led and diff / led > max_diff_frac:
+            bad.append(f"{a['freq']} {a['day']}：汇总差 {diff:,}/{led:,} 行 = "
+                       f"{diff / led:.1%} > {max_diff_frac:.0%}")
+    n_units = sum(int(a.get("pos_units") or 0) for a in agg or ())
+    det = (f"{len(agg or ())} 个 (档,日)、{n_units:,} 个 ok 单位；账本 {led_all:,} 行 vs 实存 "
+           f"{lake_all:,} 行（差 {led_all - lake_all:,}）")
+    if zero_s or led_z or over_u:
+        det += (f"；只报事实：停更标的的 0 行 {zero_s} 个单位（C7 管）、"
+                f"账本 ok 但 rows=0 {led_z} 个（C3「断了」桶管）、库里多于账本 {over_u} 个（C12b 管）")
+    if bad:
+        return {"status": "FAIL", "bad": bad,
+                "detail": det + "｜**账实不符**：" + "；".join(bad[:4])
+                          + "｜处置：`加密日更.py --from-raw` 重放该日（原始层若在），"
+                            "并查落地 `bulk_replace` 的写后读回（`verify_rows`）"}
+    return {"status": "PASS", "bad": [], "detail": det}
+
+
+def c14_ledger_lake(con, rep: Report, *, days: int = C14_WINDOW_DAYS) -> None:
+    """C14：`import_log` 逐日行数 ↔ 库里实存的**逐单位**对账。见上方口径段。"""
+    from datetime import date as _d, timedelta as _td                 # noqa: PLC0415
+    lo = datetime.now(timezone.utc).date() - _td(days=days)
+    rows = con.execute(r"""
+        WITH led AS (
+          SELECT symbol, freq, trade_date, rows, status,
+                 row_number() OVER (PARTITION BY symbol, freq, trade_date
+                                    ORDER BY created_at DESC) rk
+          FROM import_log WHERE dataset = 'kline' AND trade_date >= ?
+        ), u AS (SELECT symbol, freq, trade_date, rows FROM led WHERE rk = 1 AND status = 'ok'),
+        lac AS (SELECT symbol, freq, CAST(ts AS DATE) d, count(*) n
+                FROM kline WHERE ts >= CAST(? AS TIMESTAMP) GROUP BY 1, 2, 3),
+        act AS (SELECT DISTINCT symbol, freq FROM lac),
+        j AS (SELECT u.freq f, u.trade_date d, u.rows led_rows, coalesce(l.n, 0) lake_rows,
+                     (a.symbol IS NOT NULL) active
+              FROM u LEFT JOIN lac l
+                ON l.symbol = u.symbol AND l.freq = u.freq AND l.d = u.trade_date
+              LEFT JOIN act a ON a.symbol = u.symbol AND a.freq = u.freq)
+        SELECT f, d, count(*) units,
+               count(*) FILTER (WHERE led_rows > 0) pos_units,
+               -- 汇总口径**只含"仍在取数的标的"**（`active`）：
+               --   停更/下架标的（如 1000000BOBUSDT / PUMPBTCUSDT / PROMPTUSDT）的账本 ok 行
+               --   库里必然没有行 —— 那是 C7 逐标的水位 + C3「账本 ok 但库里无行」桶的活；
+               --   混进汇总会把这两类已知形态重复判红（实测 2026-10-27：3 只 × 96~288 行
+               --   ⇒ 15m 1.6% / 1h 5.9%，与"写侧吞行"长得一样，真缺陷反而被噪声盖住）。
+               --   ⚠️ 这不是放宽：**活跃标的**一行都不许少（`zero_active` 零容忍），
+               --   停更标的的 0 行仍逐个数出来打进 detail。
+               sum(led_rows) FILTER (WHERE led_rows > 0 AND (lake_rows > 0 OR active)) led_rows,
+               sum(lake_rows) FILTER (WHERE led_rows > 0 AND (lake_rows > 0 OR active)) lake_rows,
+               count(*) FILTER (WHERE led_rows > 0 AND lake_rows > 0 AND lake_rows < led_rows)
+                 short_units,
+               count(*) FILTER (WHERE led_rows > 0 AND lake_rows = 0 AND active) zero_active,
+               count(*) FILTER (WHERE led_rows > 0 AND lake_rows = 0 AND NOT active) zero_stale,
+               count(*) FILTER (WHERE led_rows = 0) led_zero,
+               count(*) FILTER (WHERE lake_rows > led_rows) over_units
+        FROM j GROUP BY 1, 2 ORDER BY 1, 2
+    """, [lo, datetime(lo.year, lo.month, lo.day)]).fetchall()
+    agg = [{"freq": r[0], "day": str(r[1]), "units": r[2], "pos_units": r[3],
+            "led_rows": r[4], "lake_rows": r[5], "short_units": r[6],
+            "zero_active": r[7], "zero_stale": r[8], "led_zero": r[9],
+            "over_units": r[10]} for r in rows]
+    if not agg:
+        rep.add("C14", "账本↔库 逐日行数对账", "SKIP",
+                f"`import_log` 近 {days} 天没有 kline 的 ok 单位 ⇒ 无从对账（本次未核，不当通过）")
+        return
+    got = import_log_reconcile(agg)
+    rep.add("C14", "账本↔库 逐日行数对账", got["status"],
+            got["detail"] + f"｜窗口 = 近 {days} 天（{lo} 起）")
 
 
 # ---------------------------------------------------------------- C5 统计类内部一致
@@ -2149,29 +2383,29 @@ def _selftest_db_cases() -> list:
 
 
 def _selftest_c11_cases() -> list:
-    """C11 的**库上能变红**回归（DEF-20261024-05）：内存 DuckDB 里造两种现场。
+    """C11 的**库上能变红**回归（DEF-20261024-05）：内存 DuckDB 里造三种现场。
 
     ① **齐整**：3 只池标的的 5m / 1m 末根一致、逐时刻全覆盖 ⇒ C11a/C11b 必须 PASS；
-    ② **不齐（缺陷单现场）**：某只池标的的 5m 末根比它自己的 1m 落后 52h（= BTCUSDT 的真实形状）、
-       且 5m 有一段整块缺 ⇒ C11b **必须 FAIL 并点名该标的**；另把 15m 水位后退 30h ⇒ C11a **必须 FAIL**。
-    负例化身：把 `C11_FREQ_LAG_H` 调大到 100 / 把 `C11_COVER_MIN` 调低到 0.1 ⇒ ② 会变绿 ⇒ 本项判红。
+    ② **不齐（缺陷单现场）**：某只池标的的 5m 末根比它自己的 1m 落后 ~52h、
+       且 5m 有一段整块缺 ⇒ C11b **必须 FAIL 并点名该标的**；另把 15m 水位后退 30h ⇒ C11a **必须 FAIL**；
+    ③ **占比绿但根数废**（2026-10-27 加）：窗内只有 5 天数据（1440 根）、3 只全齐 ⇒
+       占比 100%，**绝对交集 1440 < 5000** ⇒ C11b **必须 FAIL**（旧口径在这里是绿的 = 假绿）。
+    负例化身：把 `C11_FREQ_LAG_H` 调大到 100 / `C11_COVER_MIN` 调低到 0.1 / `C11_POOL_MIN_BARS`
+    调到 1000 ⇒ ②③ 各自会变绿 ⇒ 本组判红。
     """
     import datetime as _dt                                           # noqa: PLC0415
     import duckdb as _dd                                             # noqa: PLC0415
     cases: list = []
     base = _dt.datetime(2026, 10, 24, 23, 55)
 
-    def _mk(sym, freq, rows):
-        return [(sym, freq, ts) for ts in rows]
-
-    def _build(*, broken: bool):
+    def _build(*, broken: bool, span_days: int = 20):
         con = _dd.connect()
         con.execute("CREATE TABLE kline (symbol VARCHAR, freq VARCHAR, ts TIMESTAMP, "
                     "open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, "
                     "quote_volume DOUBLE, trades BIGINT, taker_buy DOUBLE, taker_sell DOUBLE)")
         ins = []
         pool = ["AAAUSDT", "BBBUSDT", "CCCUSDT"]
-        n5 = 60                                     # 近 5 小时 × 12 = 60 根 5m
+        n5 = span_days * 288                        # 每 UTC 日 288 根 5m
         ts5 = [base - _dt.timedelta(minutes=5 * i) for i in range(n5)][::-1]
         for s in pool:
             # 1m：完整（每只都有，末根 = base）
@@ -2180,23 +2414,26 @@ def _selftest_c11_cases() -> list:
                 ins.append((s, "1m", t))
             use = ts5
             if broken and s == "AAAUSDT":
-                # 🔴 缺陷现场：5m 末根落后 52h + 中间断一段
+                # 🔴 缺陷现场：5m 末根落后 ~52h + 其余整块缺
                 use = [t - _dt.timedelta(hours=52) for t in ts5 if t <= ts5[-20]]
             for t in use:
                 ins.append((s, "5m", t))
-        for r in ins:
-            con.execute("INSERT INTO kline (symbol, freq, ts) VALUES (?,?,?)", list(r))
-        if broken:      # 15m 水位后退 30h ⇒ C11a 必须红（齐整那组不许有这行）
+        con.executemany("INSERT INTO kline (symbol, freq, ts) VALUES (?,?,?)", ins)
+        if broken:      # 15m 水位后退 30h ⇒ C11a 必须红（其余两组不许有这行）
             con.execute("INSERT INTO kline (symbol, freq, ts) VALUES ('AAAUSDT','15m',?)",
                         [base - _dt.timedelta(hours=30)])
         else:
             con.execute("INSERT INTO kline (symbol, freq, ts) VALUES ('AAAUSDT','15m',?)", [base])
         return con
 
-    for label, broken, want_a, want_b in (
-            ("C11① 齐整（3 只池标的 5m/1m 末根一致 + 全齐）⇒ a/b 都 PASS", False, "PASS", "PASS"),
-            ("C11② 现场（5m 落后 52h + 15m 后退 30h）⇒ a/b 都必须 FAIL", True, "FAIL", "FAIL")):
-        con = _build(broken=broken)
+    for label, kw, want_a, want_b in (
+            ("C11① 齐整（3 只池标的 5m/1m 末根一致 + 20 天全覆盖 5760 根）⇒ a/b 都 PASS",
+             {"broken": False}, "PASS", "PASS"),
+            ("C11② 现场（5m 落后 ~52h + 15m 后退 30h）⇒ a/b 都必须 FAIL",
+             {"broken": True}, "FAIL", "FAIL"),
+            ("C11③ 占比 100% 但交集只有 1440 根（窗内仅 5 天）⇒ b **必须 FAIL**（旧口径此处假绿）",
+             {"broken": False, "span_days": 5}, "PASS", "FAIL")):
+        con = _build(**kw)
         rep = Report()
         try:
             c11_freq_coverage(con, rep, pool=["AAAUSDT", "BBBUSDT", "CCCUSDT"])
@@ -2205,12 +2442,17 @@ def _selftest_c11_cases() -> list:
         got = {c["id"]: c["status"] for c in rep.checks}
         det = {c["id"]: c["detail"] for c in rep.checks}
         hit = (got.get("C11a") == want_a and got.get("C11b") == want_b
-               and (want_b != "FAIL" or "AAAUSDT" in det.get("C11b", "")))
-        cases.append((label, hit, f"a={got.get('C11a')} b={got.get('C11b')}"))
-    # 阈值不许被调松（调松 ⇒ ② 会变绿 ⇒ 本项红）
-    cases.append(("C11③ 阈值没被放宽（26h / 99%）",
-                  C11_FREQ_LAG_H <= 26.0 and C11_COVER_MIN >= 0.99,
-                  f"lag={C11_FREQ_LAG_H}h cover_min={C11_COVER_MIN:.0%}"))
+               and (want_b != "FAIL"
+                    or "AAAUSDT" in det.get("C11b", "")
+                    or "1,440" in det.get("C11b", "") or "1440" in det.get("C11b", "")))
+        cases.append((label, hit, f"a={got.get('C11a')} b={got.get('C11b')}｜"
+                                  f"{det.get('C11b', '')[:120]}"))
+    # 阈值不许被调松（调松 ⇒ ②/③ 会变绿 ⇒ 本项红）
+    cases.append(("C11③' 阈值没被放宽（26h / 99% / 交集 ≥5000 根）",
+                  C11_FREQ_LAG_H <= 26.0 and C11_COVER_MIN >= 0.99
+                  and C11_POOL_MIN_BARS >= 5000,
+                  f"lag={C11_FREQ_LAG_H}h cover_min={C11_COVER_MIN:.0%} "
+                  f"min_bars={C11_POOL_MIN_BARS}"))
     # 策略池解析：当前 8 个加密策略里 7 个共用同一份 40 只清单 ⇒ 必须解出 40 只
     pool = strategy_pool()
     cases.append(("C11④ 策略池解析 = 40 只（策略文件 `crypto:` 清单众数；解不到 ⇒ b 会记 SKIP）",
@@ -2309,6 +2551,174 @@ def _selftest_c12_cases() -> list:
                       and got.get("C12a") == "SKIP", f"{got}"))
     return cases
 
+
+
+
+def _selftest_c13_cases() -> list:
+    """C13 的**能变红**回归（DEF-20261027-08 验收 ①③）。全部离线（临时台账目录 + 纯函数）。
+
+    为什么必须做成"读真台账文件"而不是只测纯函数：本条判据的全部价值在于**它能不能从
+    `_state\日更\机械_crypto_*.json` 里读出"这轮到底干了多少"** —— 解析口径错了，
+    纯函数再对也是假判据。故这里写真的 JSON 台账到临时目录，再调真 `c13_c1_progress`。
+
+    负例化身（改回旧行为 ⇒ 本组红）：
+      · 去掉"全 0 且仍在 defer ⇒ stall"这条 ⇒ ①⑦ 会变绿（现场那种"永远下轮续"又回到盲区）；
+      · 把"全 0 但无待办"也判红 ⇒ ② 会红（追平后的稳态被当成故障）；
+      · 把墙钟判据去掉 / 分界写错 ⇒ ⑤⑥ 之一必红。
+    """
+    import json as _json                                             # noqa: PLC0415
+    import tempfile as _tf                                           # noqa: PLC0415
+    from pathlib import Path as _P13                                 # noqa: PLC0415
+    cases: list = []
+    since = C13_ROUND_MAX_SINCE
+
+    def _ledger(root, stamp, *, files, rows, defer, elapsed, has_c1=True, failed=0,
+                verdict="PARTIAL"):
+        # 同一 stamp 会被覆盖成同一个文件名 ⇒ 每一轮的 stamp 必须不同（见各用例的时:分）
+        seg_files = "" if files is None else f"｜原始层 {files} 份文件/3054 个分片"
+        tail = [f"[raw-only] 完成：rows={rows}｜142.2s = **422.0 行/s**｜请求 3054 次"
+                f"{seg_files}｜跳过已有 1519 (标的×日)"
+                f"｜失败 {failed}｜未跑(预算) {defer}"]
+        steps = ([{"id": "c1", "name": "加密取数", "rc": 1, "state": "fail",
+                   "critical": False, "pending": True, "elapsed_s": elapsed, "tail": tail}]
+                 if has_c1 else [])
+        doc = {"schema": 1, "started": stamp, "phase": "crypto", "verdict": verdict,
+               "elapsed_s": elapsed, "steps": steps}
+        (_P13(root) / f"机械_crypto_{stamp.replace(':', '').replace('-', '')}.json"
+         ).write_text(_json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+    def _run(builder):
+        with _tf.TemporaryDirectory() as d:
+            builder(d)
+            rep = Report()
+            c13_c1_progress(rep, root=d)
+            c = rep.checks[0]
+            return c["status"], c["detail"]
+
+    def _mk(rows_):
+        """`[(时:分, files, rows, defer, elapsed, has_c1)]` → builder（首项固定日期前缀）。"""
+        def b(root):
+            for hhmm, fi, rw, df, el, hc in rows_:
+                _ledger(root, f"2026-10-27T{hhmm}:03", files=fi, rows=rw, defer=df,
+                        elapsed=el, has_c1=hc)
+        return b
+
+    st_after_hm = since[11:]                             # 分界之后的时:分
+    st_before_hm = "11:40"                               # 分界之前（旧口径存量）
+    s1, d1 = _run(_mk([("07:00", 0, 0, 1705, 1442.4, True),
+                       ("08:00", 0, 0, 1705, 1443.1, True),
+                       ("09:00", 0, 0, 1705, 1441.8, True)]))
+    cases.append(("C13① 现场：连续 3 轮 files=0/rows=0 **且仍在 defer** ⇒ FAIL（旧口径此处绿）",
+                  s1 == "FAIL" and "前进" in d1, f"{s1}｜{d1[:120]}"))
+    s2, d2 = _run(_mk([("07:00", 0, 0, 0, 900.0, True),
+                       ("08:00", 0, 0, 0, 900.0, True),
+                       ("09:00", 0, 0, 0, 900.0, True)]))
+    cases.append(("C13② 全 0 但**无待办**（已追平的稳态）⇒ PASS（不许把稳态判红）",
+                  s2 == "PASS", f"{s2}｜{d2[:120]}"))
+    s3, d3 = _run(_mk([("07:00", None, 1000, 5, 900.0, True),
+                       ("08:00", None, 1000, 5, 900.0, True),
+                       ("09:00", None, 1000, 5, 900.0, True)]))
+    cases.append(("C13③ 首版口径：连续 3 轮 rows 完全相同(>0) ⇒ FAIL（同一批被反复重做）",
+                  s3 == "FAIL" and "相同" in d3, f"{s3}｜{d3[:120]}"))
+    s4, d4 = _run(_mk([("07:00", 3054, 608574, 1705, 1442.4, True),
+                       ("08:00", 3582, 55416, 2173, 1696.1, True),
+                       ("09:00", 2383, 83582, 2843, 1544.3, True)]))
+    cases.append(("C13④ 真实现场（files 3054→3582→2383，墙钟 1442/1696/1544s）⇒ PASS",
+                  s4 == "PASS", f"{s4}｜{d4[:120]}"))
+    s5, d5 = _run(_mk([("07:00", 3054, 608574, 100, 2412.8, True),
+                       ("08:00", 3582, 55416, 100, 2413.2, True),
+                       (st_after_hm, 2383, 83582, 100, 2414.0, True)]))
+    cases.append((f"C13⑤ 单轮墙钟 2412s **且分界({since})之后** ⇒ FAIL（本单验收 ③）",
+                  s5 == "FAIL" and "墙钟" in d5, f"{s5}｜{d5[:120]}"))
+    s6, d6 = _run(_mk([(st_before_hm, 3054, 608574, 100, 2412.8, True),
+                       ("11:41", 3582, 55416, 100, 2413.2, True),
+                       ("11:42", 2383, 83582, 100, 2414.0, True)]))
+    cases.append((f"C13⑥ 同一读数但**分界之前**（旧口径存量）⇒ WARN（只报不判）",
+                  s6 == "WARN" and "存量" in d6, f"{s6}｜{d6[:120]}"))
+    s7, d7 = _run(_mk([("07:00", 0, 0, 0, 2412.8, False),
+                       ("08:00", 0, 0, 0, 2413.2, False),
+                       ("09:00", 0, 0, 0, 2414.0, False)]))
+    cases.append(("C13⑦ 连续 3 轮**根本没跑 c1**（撞锁 busy 台账）⇒ FAIL（不许当稳态）",
+                  s7 == "FAIL", f"{s7}｜{d7[:120]}"))
+    cases.append((f"C13⑧ 阈值没被放宽（单轮上限 {C13_ROUND_MAX_S:.0f}s / 连续 {C13_STALL} 轮）",
+                  C13_ROUND_MAX_S <= 1800.0 and C13_STALL <= 3,
+                  f"max_round={C13_ROUND_MAX_S}s stall={C13_STALL}"))
+    return cases
+
+
+def _selftest_c14_cases() -> list:
+    """C14 的**能变红**回归（DEF-20261026-21 判据②）。纯函数 + 内存 DuckDB（不连 lake）。
+
+    负例化身：
+      · 去掉"短存"这条 ⇒ ① 会变绿；· 把 `zero_active` 也算成"停更只报事实" ⇒ ② 会变绿；
+      · 把 `C14_MAX_DIFF_FRAC` 调大到 0.5 ⇒ ④ 会变绿。
+    """
+    import datetime as _dt                                           # noqa: PLC0415
+    cases: list = []
+
+    def _agg(**kw):
+        base = {"freq": "1h", "day": "2026-10-26", "units": 3, "pos_units": 3,
+                "led_rows": 72, "lake_rows": 72, "short_units": 0, "zero_active": 0,
+                "zero_stale": 0, "led_zero": 0, "over_units": 0}
+        base.update(kw)
+        return base
+
+    g1 = import_log_reconcile([_agg(short_units=1, lake_rows=48)])
+    cases.append(("C14① 账本说 72 行、库里只有 48 行（**短存**）⇒ FAIL 且点名档×日",
+                  g1["status"] == "FAIL" and "短存" in g1["detail"], g1["detail"][:130]))
+    g2 = import_log_reconcile([_agg(zero_active=1, lake_rows=48)])
+    cases.append(("C14② 活跃标的**整日全缺**（账本记 ok）⇒ FAIL",
+                  g2["status"] == "FAIL" and "整日全缺" in g2["detail"], g2["detail"][:130]))
+    g3 = import_log_reconcile([_agg(zero_stale=27, led_zero=9, over_units=3)])
+    cases.append(("C14③ 停更标的的 0 行 / 账本 ok 但 rows=0 / 库里多于账本 ⇒ **只报事实**不判红",
+                  g3["status"] == "PASS" and "C7 管" in g3["detail"], g3["detail"][:150]))
+    g4 = import_log_reconcile([_agg(led_rows=1000, lake_rows=970)])
+    cases.append(("C14④ (档,日) 汇总差 30/1000 = 3% > 1% ⇒ FAIL（缺陷单建议的汇总口径）",
+                  g4["status"] == "FAIL" and "汇总差" in g4["detail"], g4["detail"][:130]))
+    g5 = import_log_reconcile([_agg(led_rows=1000, lake_rows=995)])
+    cases.append(("C14⑤ 汇总差 0.5% ≤ 1% 且无短存单位 ⇒ PASS（不误报）",
+                  g5["status"] == "PASS", g5["detail"][:130]))
+    cases.append((f"C14⑥ 阈值没被放宽（汇总差线 ≤ {C14_MAX_DIFF_FRAC:.0%}、窗口 {C14_WINDOW_DAYS} 天）",
+                  C14_MAX_DIFF_FRAC <= 0.01, f"max_diff_frac={C14_MAX_DIFF_FRAC}"))
+
+    # ⑦ 真 SQL 路径：内存库里造 3 只 × 2 日 1h，账本都记 ok；**删掉某只某日** ⇒ 必须 FAIL；
+    #    补回 ⇒ 必须 PASS。这条同时钉住"窗口/活跃标的判定"这两处 SQL 口径。
+    import duckdb as _dd                                             # noqa: PLC0415
+    d_hi = datetime.now(timezone.utc).date() - timedelta(days=1)
+    d_lo = d_hi - timedelta(days=1)
+
+    def _mk14(drop=False):
+        c = _dd.connect()
+        c.execute("CREATE TABLE kline (symbol VARCHAR, freq VARCHAR, ts TIMESTAMP)")
+        c.execute("CREATE TABLE import_log (dataset VARCHAR, symbol VARCHAR, freq VARCHAR, "
+                  "trade_date DATE, rows BIGINT, status VARCHAR, created_at TIMESTAMP)")
+        ins, led = [], []
+        for s in ("AAAUSDT", "BBBUSDT", "CCCUSDT"):
+            for d in (d_lo, d_hi):
+                led.append(("kline", s, "1h", d, 24, "ok",
+                            _dt.datetime.combine(d, _dt.time(1, 0))))
+                if drop and s == "CCCUSDT" and d == d_hi:
+                    continue                                     # 🔴 整日凭空消失
+                for h in range(24):
+                    ins.append((s, "1h", _dt.datetime.combine(d, _dt.time(h, 0))))
+        if ins:
+            c.executemany("INSERT INTO kline VALUES (?,?,?)", ins)
+        c.executemany("INSERT INTO import_log VALUES (?,?,?,?,?,?,?)", led)
+        return c
+
+    for label, drop, want in (
+            ("C14⑦ 库里少了一只标的的一整天（账本仍记 ok 24 行）⇒ **真 SQL** 判据必须 FAIL",
+             True, "FAIL"),
+            ("C14⑦' 数据齐 ⇒ 真 SQL 判据 PASS（不误报）", False, "PASS")):
+        con = _mk14(drop)
+        rep = Report()
+        try:
+            c14_ledger_lake(con, rep)
+        finally:
+            con.close()
+        got = rep.checks[0]
+        cases.append((label, got["status"] == want, f"{got['status']}｜{got['detail'][:130]}"))
+    return cases
 
 def selftest() -> int:
     """离线判据自证（**不连库、不联网、秒级**）：C7 覆盖 + C4 资金费结构。
@@ -2732,6 +3142,10 @@ def selftest() -> int:
     # C12（2026-10-26，DEF-20261026-21）：原始层→库 对账 —— 现场形状（原始层到 10-26、
     # 库 1h/4h/8h 停在 10-23）必须红；"只差 1 天"与"零星 1 只"必须绿。
     cases += _selftest_c12_cases()
+    # C13（2026-10-27，DEF-20261027-08）：读**真台账文件**判「续跑有没有前进」+ 单轮墙钟。
+    cases += _selftest_c13_cases()
+    # C14（2026-10-27，DEF-20261026-21 判据②）：账本逐日行数 ↔ 库里实存（纯函数 + 内存库真 SQL）。
+    cases += _selftest_c14_cases()
 
     bad = 0
     out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")
@@ -2826,6 +3240,10 @@ def main(argv: list) -> int:
     # C11/C12 的锚都在"数据在哪"，本条看"任务在不在动"（"永远未跑完"是判据盲区）。
     rep.step("c13_c1_progress", c13_c1_progress, rep,
              cid="C13", cname="日更 c1 推进量")
+    # C14（2026-10-27，DEF-20261026-21 判据②）：**账本逐日行数 ↔ 库里实存**的逐单位对账 ——
+    # C12b 只看"末根 bar 日 vs 账本最新 trade_date"，看不见"账本说落了 N 行、库里只有 M 行"。
+    rep.step("c14_ledger_lake", c14_ledger_lake, con, rep,
+             cid="C14", cname="账本↔库 逐日行数对账")
     if online:
         rep.step("c8_online", c8_online, con, rep, symbols, seed, funding_n,
                  cid="C8", cname="抽样对拍")
