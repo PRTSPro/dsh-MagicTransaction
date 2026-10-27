@@ -33,7 +33,9 @@ CASES.append(("replay_parity.py", ["--self-test"]))
 #: 慢档：需要**真实数据/制品**的对拍，默认不跑（`--with-parity` 才跑）
 #:   · replay_parity 全量 = 引擎 vs 策略 SQL（读本地 crypto 5m 库）
 #:   · window_parity = magic 窗口充分性（DEF-20261027-14 常驻判据，约 2~4 分钟）
-SLOW = [("replay_parity.py", []), ("window_parity.py", [])]
+#:   · live_dryrun = **真行情 + 假交易所**（走 Binance 公开端点，不下真单，需网络）
+SLOW = [("replay_parity.py", []), ("window_parity.py", []),
+        ("live_dryrun.py", ["--symbols", "4"])]
 #: 单文件超时（秒）：快档单文件都在 30s 内；给 180s 是防病态卡死而不是常态
 TIMEOUT_S = 180
 
