@@ -10,16 +10,19 @@ r"""selfcheck.py —— 加密实盘的**运行体检**（一条命令回答"策
 2026-10-24 那次事故里，容器 `healthy`、日志每 5 分钟一行、对账零异常 ——
 但**到期平仓连续失败 96 次**，仓位挂了一整天。手工看日志根本看不出来。
 
-## 六条判据（每条都能单独变红）
+## 九条判据（每条都能单独变红；C6 只报不判）
 
 | 判据 | 查什么 | 红了说明 |
 |:--|:--|:--|
 | **C1 心跳** | 台账 `equity` 最近两条间隔 ≤ 90s | 调度器停了 / 卡死 |
-| **C2 bar 新鲜** | `intraday_last_bar` 距现在 ≤ 8 分钟（5m bar + 容差） | bar 不推进 = 引擎没在算 |
+| **C2 bar 新鲜** | `intraday_last_bar` / `magic_last_bar` 距现在 ≤ 8 分钟（5m bar + 容差） | bar 不推进 = 引擎没在算 |
 | **C3 对账** | `reconcile.json` 的 `zero_anomaly` | 账对不上 |
 | **C4 卡仓** | 没有 `status='open'` 且已过 `planned_exit_ms + 2根` 的事件 | **到期了没平掉**（10-24 事故正是这个） |
 | **C5 下单失败** | 最近 24h `orders.status='ERROR'` 计数 | 下单被拒在反复重试 |
 | **C6 风控事件** | 最近 24h `risk_events` 计数（只报告不判红） | 有单被风控挡住 |
+| **C7 信号未落单** | 最近 30 轮里"有目标却 0 下单"且 exec 开着 | 策略算出目标但引擎没落地（10-24 那类静默失败） |
+| **C8 持仓在白名单外**（2026-10-27 加，**只报不拦**） | 最新持仓快照里 `amt≠0` 的标的是否都在 `<state>/liquidity.json` 的 narrowed 白名单内 | 标的掉出白名单 ⇒ **平仓单会被 R_SYMBOL 拒**（老板 2026-10-27 选"保持 fail-closed + 只报警"） |
+| **C9 bars 缓存覆盖**（2026-10-27 加） | `bars_cache.stats()`：每只标的最少 4h 桶数 ≥ 60、水位落后 ≤ 2 根 bar | 窗口不够 ⇒ 策略 4h 腿口径失真（DEF-20261027-14，magic 引擎专用） |
 
 退出码：`0` 全绿 / `1` 有红。`--json` 给 envelope。
 """
@@ -109,7 +112,19 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
     except Exception as e:                                # noqa: BLE001
         add("C7", "信号未落单", False, f"无法判定：{type(e).__name__}: {str(e)[:80]}")
 
-    # ── 台账相关 C1 / C4 / C5 / C6 ──
+    # ── C9 bars 缓存覆盖（2026-10-27 加，DEF-20261027-14）──
+    #    同样放在台账分支之前：它只读 `<state>/magic_work/bars_cache.parquet`，不依赖台账。
+    #    只在 magic 引擎（有 `magic_last_bar`）时判；别的引擎没有这个缓存 ⇒ 明说"未启用"，
+    #    **不**判红（判据不适用 ≠ 通过，所以叙述里写清原因）。
+    if (sd / "magic_last_bar").exists():
+        try:
+            add("C9", "bars 缓存覆盖", *_check_bars_cache(sd))
+        except Exception as e:                            # noqa: BLE001
+            add("C9", "bars 缓存覆盖", False, f"无法判定：{type(e).__name__}: {str(e)[:80]}")
+    else:
+        add("C9", "bars 缓存覆盖", True, "未启用 magic 引擎（无 magic_last_bar）⇒ 本判据不适用")
+
+    # ── 台账相关 C1 / C4 / C5 / C6 / C8 ──
     lp = _ledger_path()
     con = None
     try:
@@ -123,6 +138,7 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
         add("C4", "无卡仓", False, msg + "（无法判定是否卡仓）")
         add("C5", "无下单失败", False, msg + "（无法判定下单错误）")
         add("C6", "风控事件(仅报告)", False, msg)
+        add("C8", "持仓在白名单外", False, msg + "（无法判定持仓是否可平）")
         return {"ok": False, "checks": out, "state_dir": str(sd), "ledger": str(lp)}
 
     try:
@@ -192,6 +208,12 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
             add("C6", "风控事件(仅报告)", True, f"近 24h {n_risk} 条")
         except Exception:                                 # noqa: BLE001
             add("C6", "风控事件(仅报告)", True, "（本版无 risk_events 时间列，跳过）")
+
+        # C8 持仓在白名单外（2026-10-27 加；老板口径 = **只报不拦**）
+        try:
+            add("C8", "持仓在白名单外", *_check_position_in_whitelist(con, sd))
+        except Exception as e:                            # noqa: BLE001
+            add("C8", "持仓在白名单外", False, f"无法判定：{type(e).__name__}: {str(e)[:80]}")
     finally:
         con.close()
 
@@ -258,6 +280,64 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
     return False, (f"最近 {len(recs)} 轮里有 {len(bad)} 轮「有目标但 0 下单」"
                    f"（最近一次 {r.get('ts')}：目标 {r.get('targets')} 只、"
                    f"placed=0、rejected={r.get('rejected')}、failed={r.get('failed')}）")
+
+
+def _check_bars_cache(state_dir: Path) -> tuple[bool, str]:
+    """C9：策略窗口够不够（`bars_cache.stats()` 的 `ok`）。
+
+    为什么单独一条判据：`limit` 调到天上也不够 60 个 4h 桶（DEF-20261027-14），
+    而窗口不够时策略**照常算、照常出目标**，只是口径与回测不同 —— C1~C7 全绿也抓不到。
+    缓存覆盖不足时引擎会 fail-closed 不交易；这里再判一次，是为了让"**不交易的原因**"可追溯。
+    """
+    from . import bars_cache                                  # noqa: PLC0415
+
+    s = bars_cache.stats(state_dir=state_dir)
+    ok = bool(s.get("ok"))
+    return ok, (f"4h 桶 中位 {s.get('buckets_4h_median')} / 最小 {s.get('buckets_4h_min')}"
+                f"（需 ≥ {bars_cache.MIN_BUCKETS_4H}）· 水位落后 {s.get('lag_bars')} 根"
+                f"（需 ≤ 2）· {s.get('symbols')} 只 · {str(s.get('detail') or '')[:120]}")
+
+
+def _check_position_in_whitelist(con, state_dir: Path, *, recent_min: int = 30) -> tuple[bool, str]:
+    """C8：最近 `recent_min` 分钟内的持仓快照里 `amt≠0` 的标的，是否都在
+    `<state>/liquidity.json` 的白名单内。
+
+    背景（DEF-20261027-13）：`risk.evaluate()` 的**减仓单也要过白名单**（设计意图：池算错了
+    宁可人工介入）。因此标的掉出白名单 = **平仓单会被 `R_SYMBOL` 拒**，属于"可能卡仓"。
+    老板 2026-10-27 口径：**不放开拦截，但必须提前报警** ⇒ 本判据只报不拦（不改任何 gate）。
+
+    🔴 **为什么只看"最近 N 分钟"的快照**（2026-10-27 部署后实测到的假阳性）：
+    `positions` 表**只在有仓时写行**（`magic` 用 `[p for p in positions if amt≠0]`）⇒
+    持仓平掉之后**不会**再写一行"0 仓"，表里最后一行永远是"上一笔持仓"。
+    原实现取 `max(ts)` 全表 ⇒ 会把**已经平掉 40 小时**的 COMPUSDT 当成当前持仓，
+    报"C8 红/或持仓 1 只"（实测 2026-10-27T11:12：快照 10-25T18:05，滞后 2467 分钟）。
+    现在：只认 `now - recent_min` 内的快照；没有 ⇒ **视为无仓**（口径写进 detail，可追溯）。
+    """
+    liq_file = state_dir / "liquidity.json"
+    try:
+        liq = json.loads(liq_file.read_text(encoding="utf-8"))
+    except Exception as e:                                    # noqa: BLE001
+        return False, (f"读不到 {liq_file.name}（{type(e).__name__}）⇒ 无法判定持仓是否可平"
+                       "（不许静默放过）")
+    allowed = set(liq.get("allowed") or [])
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    since = (now - timedelta(minutes=int(recent_min))).strftime("%Y-%m-%dT%H:%M:%S")
+    row = con.execute("SELECT max(ts) FROM positions").fetchone()
+    ts_all = row[0] if row else None
+    rows = con.execute(
+        "SELECT symbol, amt FROM positions WHERE ts >= ? AND abs(amt) > 0", [since]).fetchall()
+    tail = f"｜白名单 {len(allowed)} 只 source={liq.get('source')} floor={liq.get('floor')}"
+    if not rows:
+        return True, (f"近 {int(recent_min)} 分钟无持仓快照 ⇒ 视为无仓（快照只在有仓时写；"
+                      f"表内最后快照 {ts_all}）{tail}")
+    held = {str(s) for s, _ in rows}
+    outside = sorted(held - allowed)
+    ts_last = con.execute(
+        "SELECT max(ts) FROM positions WHERE ts >= ?", [since]).fetchone()[0]
+    if outside:
+        return False, (f"持仓 {len(held)} 只里 {len(outside)} 只不在白名单 ⇒ 平仓单会被 R_SYMBOL 拒："
+                       f"{outside[:5]}（快照 {ts_last}）{tail}")
+    return True, f"持仓 {len(held)} 只均在白名单内（快照 {ts_last}）{tail}"
 
 
 def main(argv: list[str] | None = None) -> int:

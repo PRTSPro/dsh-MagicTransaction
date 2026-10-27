@@ -146,6 +146,213 @@ def top_liquid_symbols(client: UmClient, n: int) -> frozenset[str]:
     return frozenset(r["symbol"] for r in usdt[:n] if r.get("symbol"))
 
 
+# ────────────────── 流动性白名单（2026-10-27 老板拍板改口径，DEF-20261027-13）──────────────────
+#
+# ## 为什么不再用 `top_liquid_symbols` 当唯一口径
+#
+# 旧口径 = `/fapi/v1/ticker/24hr` 跨**全市场**取前 `top_n` 名。两个坑（实测）：
+#   ① 服务器跑 **testnet**，而 testnet 的 `quoteVolume` 是**假量**（BTCUSDT 报 1.07 万亿 USDT/24h，
+#      前 10 里混着 QUSDT/AINUSDT/BULLAUSDT 这类 testnet 专有标的）⇒ 白名单等于"随机 30 只"；
+#   ② 即便换成真实量，"跨 751 只 USDT 永续取前 30"（第 30 名 ≈ 234M USDT/日）对**40 只加密池**
+#      也**过窄**：池内只有 6 只进得去（DOGE 第 37、LINK 58、GMT 504）⇒ 策略大部分腿不可交易。
+#
+# ## 新口径（老板 2026-10-27 明确同意）
+#
+# **绝对下限 = 倍率 × 单笔最大名义**（缺省 20 × 10000 = 200000？见下），量能取 **live 公开端点**：
+#   · 下限 = `ADATA_LIQUIDITY_FLOOR_MULT`（缺省 20）× `limits.max_notional`；
+#     语义 = "单笔最大名义只占它 1/20 日成交额以内"（我们 5000 权益、单笔 ≤ 4500 ⇒ 门槛 90k USDT/日，
+#     池内 30+ 只达标；GMT/SNX/MASK 这类日成交 < 5M 的仍会被挡 —— 挡的是**真垃圾**，不是中尾巴）。
+#   · 量能来源 **live 公开端点**（`https://fapi.binance.com/fapi/v1/ticker/24hr`，无鉴权只读）：
+#     本地库没有 5m/24h 口径，交易所公开端点是同一语义且零成本。
+#     拿不到 ⇒ 回退到 ≤ `ADATA_LIQUIDITY_STALE_MAX_S`（缺省 6h）的**上一次真量缓存**；
+#     还是没有 ⇒ **空集 ⇒ 全部拒单（fail-closed）**。
+#   · 旧口径保留可回切：`ADATA_LIQUIDITY_RULE=top_n`（此时仍可 `ADATA_LIQUIDITY_SOURCE=env` 走原路径）。
+#
+# ⚠️ 这属"改生产风控约束"（红线③）：本文件的口径变更**经老板 2026-10-27 明确同意**，
+#    变更留痕见缺陷单 `工作区\缺陷单\20261027-13\` 与本轮报告。
+
+LIQ_RULE_DEFAULT = "min_quote_volume"      # min_quote_volume | top_n
+LIQ_STATE_FILE = "liquidity.json"          # 每轮落盘（供 selfcheck C8 判"持仓掉出白名单"）
+LIQ_VOL_CACHE_FILE = "liquidity_volumes.json"
+LIVE_BASE_URL = "https://fapi.binance.com"
+
+
+def _liq_env_float(name: str, default: float, *, lo: float = 0.0) -> float:
+    try:
+        v = float(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return default
+    return v if v >= lo else default
+
+
+def liq_rule(limits) -> dict:
+    """白名单口径（纯配置解析，不联网）：`{"rule", "floor", "source", "ttl_s", "stale_max_s"}`。
+
+    ## 下限怎么算（这是本条口径的**唯一可调点**，改它 = 改风控，要留痕）
+
+    `floor = ADATA_LIQUIDITY_FLOOR_MULT（缺省 20） × ADATA_LIQUIDITY_ORDER_NOTIONAL（缺省 2250）`
+    = **45000 USDT/日**；也可直接给绝对值 `ADATA_LIQUIDITY_FLOOR_USDT`。
+
+    * 2250 = 本策略单笔最大名义（`0.45 × 权益 5000`，见策略文件 CONFIG["params"] 的 `ub_w/lb_w` 与恐慌腿 0.45）；
+    * 语义 = "单笔最大名义只占它 1/20 日成交额以内" ⇒ 挡住的是**真垃圾/停牌**（<45k/日），
+      不是"中尾巴"。⚠️ 权益放大 ≥2 倍、或换更激进的策略时，记得同步
+      `ADATA_LIQUIDITY_ORDER_NOTIONAL`（或直接设 `FLOOR_USDT`），否则下限会偏松。
+    """
+    rule = (os.environ.get("ADATA_LIQUIDITY_RULE") or LIQ_RULE_DEFAULT).strip().lower()
+    if rule not in ("min_quote_volume", "top_n"):
+        rule = LIQ_RULE_DEFAULT
+    mult = _liq_env_float("ADATA_LIQUIDITY_FLOOR_MULT", 20.0, lo=1.0)
+    order_notional = _liq_env_float("ADATA_LIQUIDITY_ORDER_NOTIONAL", 2250.0, lo=1.0)
+    floor_abs = os.environ.get("ADATA_LIQUIDITY_FLOOR_USDT")
+    if floor_abs not in (None, ""):
+        floor = _liq_env_float("ADATA_LIQUIDITY_FLOOR_USDT", mult * order_notional, lo=1.0)
+    else:
+        floor = float(mult) * float(order_notional)
+    source = (os.environ.get("ADATA_LIQUIDITY_SOURCE") or
+              ("live" if rule == "min_quote_volume" else "env")).strip().lower()
+    if source not in ("live", "env"):
+        source = "live"
+    return {"rule": rule, "floor": floor,
+            "floor_mult": float(mult), "order_notional": float(order_notional),
+            "source": source,
+            "ttl_s": _liq_env_float("ADATA_LIQUIDITY_TTL_S", 3600.0, lo=60.0),
+            "stale_max_s": _liq_env_float("ADATA_LIQUIDITY_STALE_MAX_S", 21600.0, lo=60.0)}
+
+
+def filter_by_floor(volumes: dict, floor: float) -> frozenset[str]:
+    """纯函数：24h 成交额 ≥ floor 的**真实存在**的 USDT 永续集合（`volumes` 里没有的标的不在内）。"""
+    out = set()
+    for sym, v in (volumes or {}).items():
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if sym and str(sym).endswith("USDT") and fv >= float(floor):
+            out.add(str(sym))
+    return frozenset(out)
+
+
+def pick_top_n(volumes: dict, n: int) -> frozenset[str]:
+    """纯函数：按 24h 成交额降序取前 n（旧口径，`ADATA_LIQUIDITY_RULE=top_n` 时用）。"""
+    items = sorted(((s, float(v)) for s, v in (volumes or {}).items()
+                    if str(s).endswith("USDT")), key=lambda x: -x[1])
+    return frozenset(s for s, _ in items[:max(0, int(n))])
+
+
+def quote_volumes(client: UmClient | None, *, source: str) -> dict[str, float]:
+    """拿 `{symbol: 24h quoteVolume}`。
+
+    `source="live"` ⇒ **新建**一个指向 live 公开端点的只读客户端（**不签名、不要 key**）；
+    `source="env"` ⇒ 用调用方给的交易环境客户端（旧行为）。
+    拿不到返回 `{}`（由调用方决定回退/拒单），**不抛**。
+    """
+    rows = None
+    errors = []
+    targets = []
+    if source == "live":
+        try:
+            from .intraday import make_bucket                  # noqa: PLC0415  防循环导入
+            live = UmClient(env="live", base_url=LIVE_BASE_URL, recv_window_ms=60_000,
+                            budget_s=60.0, bucket=make_bucket())
+            live.ban_guard = False          # 公开只读：不参与跨进程封禁（那是交易侧的额度）
+            targets.append(live)
+        except Exception as e:                                  # noqa: BLE001
+            errors.append(f"建 live 客户端失败：{type(e).__name__}: {e}")
+    if client is not None:
+        targets.append(client)          # live 失败时用交易环境兜一次（旧路径/同源口径）
+    for cl in targets:
+        try:
+            rows = cl._request("GET", "/fapi/v1/ticker/24hr", [],     # noqa: SLF001
+                               signed=False, weight=40)
+            if rows:
+                break
+        except Exception as e:                                  # noqa: BLE001
+            errors.append(f"{getattr(cl, 'env', '?')}: {type(e).__name__}: {str(e)[:80]}")
+            rows = None
+    if not rows:
+        return {}
+    if not isinstance(rows, list):
+        rows = [rows] if isinstance(rows, dict) else []
+    out: dict[str, float] = {}
+    for r in rows:
+        sym = str(r.get("symbol") or "")
+        if not sym.endswith("USDT"):
+            continue
+        try:
+            out[sym] = float(r.get("quoteVolume") or 0)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _read_json(p: Path) -> dict:
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_json_atomic(p: Path, obj: dict) -> None:
+    """原子落盘（临时文件 + os.replace）；写失败**不抛**（白名单是观测+风控输入，失败由 C8 判红）。"""
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def liquidity_whitelist(client: UmClient | None, limits, *, state: Path | None = None,
+                        now_ts: float | None = None) -> frozenset[str]:
+    """当期流动性白名单（并落 `<state>/liquidity.json` 供 selfcheck C8 用）。
+
+    回退链：live 实时量 → ≤stale_max_s 的缓存量 → 空集（fail-closed）。
+    """
+    cfg = liq_rule(limits)
+    st = state if state is not None else _state()
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    vol_file = st / LIQ_VOL_CACHE_FILE
+    cache = _read_json(vol_file)
+    volumes: dict = {}
+    source_used = ""
+    fail = None
+
+    if cfg["rule"] == "top_n":
+        volumes = quote_volumes(client, source=cfg["source"])
+        source_used = cfg["source"]
+        allowed = pick_top_n(volumes, int(getattr(limits, "top_n", 30)))
+    else:
+        fresh = False
+        cached = cache.get("volumes") if isinstance(cache.get("volumes"), dict) else {}
+        age = now_ts - float(cache.get("ts_epoch") or 0)
+        if cached and age <= cfg["ttl_s"]:
+            volumes, source_used, fresh = cached, f"cache({age:.0f}s)", True
+        else:
+            volumes = quote_volumes(client, source=cfg["source"])
+            if volumes:
+                source_used = cfg["source"]
+                _write_json_atomic(vol_file, {"ts_epoch": now_ts, "source": cfg["source"],
+                                              "n": len(volumes), "volumes": volumes})
+            elif cached and age <= cfg["stale_max_s"]:
+                volumes, source_used = cached, f"stale-cache({age/3600:.1f}h)"
+                fail = "live 取量失败，回退过期缓存"
+            else:
+                fail = "live 取量失败且无可用缓存 ⇒ 空集（fail-closed）"
+        allowed = filter_by_floor(volumes, cfg["floor"])
+
+    _write_json_atomic(st / LIQ_STATE_FILE, {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "ts_epoch": now_ts,
+        "rule": cfg["rule"], "source": source_used, "floor": cfg["floor"],
+        "floor_mult": cfg["floor_mult"], "max_notional": float(limits.max_notional),
+        "n_volumes": len(volumes), "n_allowed": len(allowed),
+        "allowed": sorted(allowed), "fail": fail,
+    })
+    if fail:
+        print(f"[warn] 流动性白名单：{fail}", file=sys.stderr)
+    return allowed
+
+
 def sync_fills(client: UmClient, led, symbols: list[str], days: int = 1) -> dict:
     """把**交易所成交**拉回本地台账（对账的另一半）。
 
@@ -242,7 +449,8 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
         px = _price_of(client, list(tgts))
         plans = ex.plan_orders(tgts, equity=equity, positions=positions,
                               price_of=px, limits=limits)
-        allowed = top_liquid_symbols(client, limits.top_n)
+        # 2026-10-27 口径变更（DEF-20261027-13）：绝对下限 + live 真量，见 liquidity_whitelist()
+        allowed = liquidity_whitelist(client, limits, state=st)
         out["allowed_symbols"] = {"n": len(allowed), "top": sorted(allowed)[:5]}
         res = ex.execute(plans, client=client, ledger=led, limits=limits,
                          utc_date=utc_date, dry_run=dry_run, allowed_symbols=allowed)
@@ -308,7 +516,7 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
     tmp.write_text(json.dumps({"zero_anomaly": zero, "verdict": payload.get("verdict"),
                                "n_anomalies": int(n_anom),
                                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                               "env": env}, ensure_ascii=False), encoding="utf-8")
+                               "env": env, "engine": "tick"}, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, rec_file)
     out["reconcile"] = {"zero_anomaly": zero, "verdict": payload.get("verdict"),
                         "n_anomalies": int(n_anom),

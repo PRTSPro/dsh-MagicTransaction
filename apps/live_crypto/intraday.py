@@ -783,7 +783,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
 
 
 def _reconcile(client: UmClient, led, spec: dict, *, env: str,
-               symbols: list[str] | None = None) -> dict:
+               symbols: list[str] | None = None, engine: str = "intraday") -> dict:
     """本地台账 vs 交易所（**口径与 `tick.py` 一致**，别自己另发明一套）。
 
     三条独立价值（2026-10-23 定，见 `tick.py` 注释）：orders/trades = 过程账（真对账）；
@@ -844,7 +844,7 @@ def _reconcile(client: UmClient, led, spec: dict, *, env: str,
         tmp.write_text(json.dumps({"zero_anomaly": zero, "verdict": payload.get("verdict"),
                                    "n_anomalies": int(n_anom),
                                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                   "env": env, "engine": "intraday"}, ensure_ascii=False),
+                                   "env": env, "engine": str(engine)}, ensure_ascii=False),
                        encoding="utf-8")
         os.replace(tmp, rec_file)
     except OSError as e:                                        # noqa: BLE001

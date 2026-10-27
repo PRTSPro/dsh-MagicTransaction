@@ -85,13 +85,18 @@ python -m live doctor --strategy X          # 上线前自检
 | 步 | 看什么 | 判据 |
 |:--|:--|:--|
 | ① 在跑吗 | `docker logs --tail 20 adata-crypto \| grep -v 已处理` | 有 `=== <策略> 5m · bar <时间> ===` = 真在处理 bar |
-| ② 行情到位吗 | 同上 | `行情 40/40 只到位（错误 0）` |
-| ③ bar 推进吗 | `cat /srv/adata/state/crypto/intraday_last_bar` | 每 5 分钟前进 |
-| ④ 条件满足吗 | 查库算**历史触发频率** | 稀有事件策略几小时没信号**属正常**（实测：某策略 12 天里 5 天零触发） |
-| ⑤ 被挡了吗 | 日志 `事件仓 开N 平N` / 台账 `risk_events` | 有开仓但被拒 ⇒ 风控/资金 |
-| ⑥ 对账红吗 | `cat /srv/adata/state/crypto/reconcile.json` | `zero_anomaly:false` 会拖垮 H5 |
+| ⓪ 先跑自检 | `docker exec adata-crypto python -m live_crypto.selfcheck` | **C1~C9 全绿再谈信号**；C9 红 = 窗口不够（引擎 fail-closed 不交易），C8 红 = 持仓掉出白名单（平不掉） |
+| ① 在跑吗 | `docker logs --tail 20 adata-crypto \| grep -v 已处理` | 有 `=== <策略> 5m · bar <时间> ===` = 真在处理 bar |
+| ② 行情到位吗 | 同上 | `行情 40 只 · 39960 根（错误 0）` |
+| ③ bar 推进吗 | `cat /srv/adata/state/crypto/magic_last_bar`（magic）/ `intraday_last_bar`（intraday） | 每 5 分钟前进 |
+| ④ 条件满足吗 | 查**历史触发频率**（不是"今天有没有"） | 稀疏策略 2 小时 0 目标**很正常**：实测 `crypto_magic_r1_b` **71% 的 5m bar 全市场零目标**、任取 2 小时 64% 概率全零、零持仓时间占 **74.5%** |
+| ⑤ 被挡了吗 | 日志 `下单 {...}` / 台账 `risk_events` / `<state>/liquidity.json` | 有目标但 `rejected>0` ⇒ 风控（**白名单口最常**：`R_SYMBOL`） |
+| ⑥ 对账红吗 | `cat /srv/adata/state/crypto/reconcile.json` | `zero_anomaly:false` 会拖垮 H5；`engine` 字段应等于当前引擎 |
 
 🔴 **不要用"别的策略每天都有信号"推断这个坏了** —— 先算它自己的历史触发频率。
+🔴 **magic 的窗口来自 `<state>/magic_work/bars_cache.parquet`**（21 天滚动，≥60 个 4h 桶），
+**不再等于 `--limit`**；冷启动/缓存坏了会 **fail-closed 不交易**（日志 `bars 缓存/行情不可用`），
+用 `python -m apps.live_crypto.bars_cache stats` 看覆盖。
 
 **容器 unhealthy / 连不上**：`health --role <r>` 看 H1~H5 哪条红；
 连不上按 `references\容器化与远端.md` §1 四步（env → host key → docker 组 → 密码兜底）。

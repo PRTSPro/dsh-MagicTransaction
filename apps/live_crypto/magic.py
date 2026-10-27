@@ -13,12 +13,21 @@ r"""magic.py —— **5m 目标权重**实盘执行器（`crypto_magic_r1_b` 这
 `crypto_magic_r1_b` 是 **5m 目标权重 + 三条腿**（恐慌反转 / 布林上轨 / 布林下轨），
 所以需要这颗：**每根 5m bar 算一次目标权重，与当前持仓比差额下单**。
 
-## 零本地库依赖（2026-10-25 老板问「部署后策略需要的历史数据怎么解决」后的方向）
+## 本地 **bars 缓存**（2026-10-27 修 DEF-20261027-14；**窗口与币安单次上限解耦**）
 
-* 服务器 `ducklake_crypto` **只有 `1d`**（实测），没有 5m；
-* 本模块**完全不读 lake**：每轮从币安 `GET /fapi/v1/klines` 拉 `limit=1500` 根
-  5m（≈5.2 天），**足够**满足策略 `bars_warmup_bars=600` + `band_w=20`；
-* 拉了就写临时 parquet，喂给 `strategy.runner.run_to_parquet` ⇒ **信号逻辑一行不重写**。
+* ⚠️ 原先的写法「每轮拉 `limit=1500` 根就够（≈5.2 天）」是**错的**（缺陷单 DEF-20261027-14）：
+  币安 `klines` **单次**上限 1500 根 = 31 个 4h 桶，而策略的 `ma50b`/`amt60b` 要
+  **50/60 个 4h 桶 = 2400/2880 根** ⇒ 结构性不足，怎么调 `limit` 都补不上
+  （后果：`amt60b` 中位偏 21.1%、`c4>ma50b` 翻转 19.5%、布林下轨段 `signal` 整段变 0）。
+* 现在：本轮 klines **只当增量** → `bars_cache.merge()` 落
+  `<state>/magic_work/bars_cache.parquet`（滚动 21 天 = **6048 根/只 = 126 个 4h 桶**），
+  策略窗口从缓存读（`bars_cache.read_window()`）⇒ 60 桶可达，余量 2.1 倍。
+* **fail-closed**：缓存缺失/损坏/覆盖不足 ⇒ **本轮不下单**（打 warn + 往 `magic_rounds.jsonl`
+  写 `cache.ok=false`），**绝不**退化成"用当轮短窗算目标"——那正是这条缺陷的形态。
+* 冷启动：`bars_cache.seed()` 用 `startTime` 分页（1500/页）补齐，**只补缺的区间**、
+  走同一个 `UmClient._request`（复用代理/令牌桶/预算/重试）。轮内自愈每轮 ≤45s，分几轮补满；
+  也可手工一次补齐：`%PY% -m apps.live_crypto.bars_cache seed --env live`。
+* `--limit` / `ADATA_CRYPTO_MAGIC_LIMIT` **语义不变**（每轮增量拉多少），但它不再是窗口大小。
 
 ## 与回测等价（唯一正确性来源）
 
@@ -45,6 +54,7 @@ bars(实时 5m) → StrategyContext → strategy.signals(ctx) → decisions
 """
 from __future__ import annotations
 
+from . import bars_cache  # noqa: E402  —— 实盘 bars 缓存（DEF-20261027-14）
 from .intraday import _iso  # noqa: E402  —— 时间戳格式化复用同一份实现，避免两处漂移
 
 import argparse
@@ -215,7 +225,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     from . import risk as risk_mod                      # noqa: PLC0415
     from .binance_um import UmClient                    # noqa: PLC0415
     from .intraday import _iso, _reconcile, _utc_date, fetch_bars, load_spec  # noqa: PLC0415
-    from .tick import _price_of, sync_fills, top_liquid_symbols        # noqa: PLC0415
+    from .tick import _price_of, liquidity_whitelist, sync_fills       # noqa: PLC0415
 
     t0 = time.time()
     st = _state()
@@ -258,11 +268,54 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         #    代价：每轮多一次 `account()`（weight 5），60 秒一轮 ⇒ 5 weight/min，可忽略。
         _st_snapshot(client)
         out.update({"skipped": True,
-                    "reason": f"bar {_iso(cur_bar_ms)} 已处理（快路径，未拉行情）"})
+                    "reason": f"bar {_iso(cur_bar_ms)} 已处理（快路径：已拉 {len(df)} 根行情，未重算/未下单）"})
         out["seconds"] = round(time.time() - t0, 2)
         return out
 
-    res = targets_from_bars(df, str(strategy_path), st / "magic_work")
+    # ── bars 缓存（DEF-20261027-14）：窗口与"币安单次上限"解耦 ──
+    #    🔴 顺序不能变：merge（落增量）→ 覆盖不足则做一次**有界** seed → read_window（覆盖不足会抛）
+    cache_p = bars_cache.cache_path(st)
+    try:
+        if not len(df) or not cur_bar_ms:
+            # 🔴 **本轮一根行情都没拿到**（klines 全失败）⇒ 绝不能拿缓存里的旧 bar 出目标：
+            #    那等于"用过期信号下今天的单"，比不交易危险得多（缓存上线后新增的风险面，2026-10-27 自查）。
+            raise bars_cache.BarsCacheError(
+                "本轮 klines 没有任何已收盘 bar（行情全失败）⇒ 拒绝拿过期 bar 出目标")
+        cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms)
+        if not cinfo.get("ok"):
+            # 冷启动 / 长停机：每轮只花 45s 补种子（分几轮自动补满；期间 fail-closed 不交易）
+            out["cache_seed"] = bars_cache.seed(
+                client, spec["symbols"], path=cache_p, now_ms=now_ms,
+                days=bars_cache.KEEP_DAYS,
+                time_limit_s=bars_cache.DEFAULT_SEED_TIME_LIMIT_S)
+            cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms)
+        win = bars_cache.read_window(cache_p, symbols=spec["symbols"], now_ms=now_ms)
+        win_max = int(win["time"].max().replace(tzinfo=timezone.utc).timestamp() * 1000)
+        if win_max < cur_bar_ms:
+            # 窗口最新 bar **早于**本轮行情 ⇒ 缓存没跟上（写盘/裁剪出问题）⇒ 不拿旧 bar 出目标
+            raise bars_cache.BarsCacheError(
+                f"缓存窗口最新 bar {_iso(win_max)} 早于本轮行情 {_iso(cur_bar_ms)} ⇒ 拒绝出目标")
+    except Exception as e:                              # noqa: BLE001  —— 一律 fail-closed
+        out["cache"] = {"ok": False, "bars_median": 0, "buckets_4h_median": 0.0,
+                        "buckets_4h_min": 0.0, "lag_bars": -1,
+                        "detail": f"{type(e).__name__}: {str(e)[:200]}"}
+        print(f"[warn] bars 缓存不可用 ⇒ 本轮不下单（fail-closed，DEF-20261027-14）："
+              f"{out['cache']['detail']}", file=sys.stderr)
+        _st_snapshot(client)                            # 心跳照写（selfcheck C1 靠它）
+        out.update({"skipped": True,
+                    "reason": "bars 缓存/行情不可用（fail-closed：本轮不计算不下单）"})
+        _append_round_log(st, out, cur_bar_ms=cur_bar_ms, exec_on=exec_on, dry_run=dry_run)
+        out["seconds"] = round(time.time() - t0, 2)
+        return out
+    out["cache"] = {"ok": bool(cinfo.get("ok")), "rows": int(cinfo.get("rows") or 0),
+                    "bars_median": int(cinfo.get("bars_median") or 0),
+                    "buckets_4h_median": float(cinfo.get("buckets_4h_median") or 0.0),
+                    "buckets_4h_min": float(cinfo.get("buckets_4h_min") or 0.0),
+                    "lag_bars": int(cinfo.get("lag_bars") or 0),
+                    "window_bars": int(len(win)),
+                    "detail": str(cinfo.get("detail") or "")[:200]}
+
+    res = targets_from_bars(win, str(strategy_path), st / "magic_work")
     out.update({"targets": res["targets"], "as_of": res["as_of"],
                 "gross": res["gross"], "targets_seconds": res["seconds"]})
 
@@ -294,7 +347,9 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         px = _price_of(client, list(tgts))
         plans = ex.plan_orders(tgts, equity=equity, positions=positions,
                                price_of=px, limits=limits)
-        allowed = top_liquid_symbols(client, limits.top_n)
+        # 流动性白名单：2026-10-27 老板拍板改口径（DEF-20261027-13）——
+        # 绝对下限（倍率 × 单笔最大名义）+ **live 公开端点的真量**，不再用 testnet 假量/跨市场 top_n。
+        allowed = liquidity_whitelist(client, limits, state=st)
         out["allowed_symbols"] = {"n": len(allowed), "top": sorted(allowed)[:5]}
         r = ex.execute(plans, client=client, ledger=led, limits=limits,
                        utc_date=_utc_date(now_ms), dry_run=dry_run,
@@ -314,7 +369,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         stamp.write_text(str(cur_bar_ms), encoding="utf-8")
     try:
         out["reconcile"] = _reconcile(client, led, spec, env=env,
-                                      symbols=sorted(tgts))
+                                      symbols=sorted(tgts), engine="magic")
     except Exception as e:                              # noqa: BLE001
         out["reconcile"] = {"error": f"{type(e).__name__}: {str(e)[:120]}"}
     try:
@@ -348,6 +403,13 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
     ⇒ 每轮落一条明细，交给 `selfcheck` 的 **C7** 判。
 
     字段刻意少而稳（只有能判死活的那些）：`ts/bar/targets/placed/rejected/failed/exec_on/dry`。
+
+    ## 2026-10-27 新增 `cache` 字段（DEF-20261027-14）
+
+    `{"ok","rows","bars_median","buckets_4h_median","buckets_4h_min","lag_bars","window_bars","detail"}`
+    —— 窗口质量必须**每轮可追溯**：策略窗口来自缓存，缓存覆盖不足时本轮"不下单"是
+    **fail-closed 正确行为**，但如果没有这条明细，`selfcheck` 只能看到"一直没目标"，
+    分不清"没信号"和"缓存坏了"（这正是缺陷单 §4 说的「判据抓不到」）。
     """
     rec = {
         "ts": _iso(int(time.time() * 1000)),
@@ -362,6 +424,7 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         "dry": bool(dry_run or not exec_on),
         "reconcile": ((out.get("reconcile") or {}).get("verdict")
                       if isinstance(out.get("reconcile"), dict) else None),
+        "cache": out.get("cache"),
     }
     path = st / "magic_rounds.jsonl"
     try:
@@ -405,6 +468,14 @@ def main(argv: list[str] | None = None) -> int:
               f"保证金占用 {acct.get('margin_used')}")
         print(f"行情 {res['bars']['symbols']} 只 · {res['bars']['rows']} 根"
               f"（错误 {len(res['bars']['errors'])}）")
+        c = res.get("cache")
+        if isinstance(c, dict):
+            print(f"缓存 ok={c.get('ok')} 窗口 {c.get('window_bars')} 根"
+                  f"（中位 {c.get('bars_median')} 根/只）· 完整 4h 桶 中位 "
+                  f"{c.get('buckets_4h_median')}/最小 {c.get('buckets_4h_min')}"
+                  f" · 水位落后 {c.get('lag_bars')} 根")
+            if not c.get("ok"):
+                print(f"  [warn] {c.get('detail')}")
         print(f"目标 {len(res.get('targets') or {})} 只  gross={res.get('gross')}")
         for s, w in sorted((res.get("targets") or {}).items(), key=lambda x: -abs(x[1]))[:8]:
             print(f"  {s:14s} {w:+.4f}")

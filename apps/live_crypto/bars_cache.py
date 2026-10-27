@@ -1,0 +1,649 @@
+# -*- coding: utf-8 -*-
+r"""bars_cache.py —— 实盘 5m **bars 滚动缓存**（缺陷单 **DEF-20261027-14** 的正修）。
+
+## 0. 一句话：把"历史深度"从"单次请求上限"里解耦
+
+`magic.py` 原先的策略窗口 = **每轮从币安拉的 `limit` 根 klines**。而策略的两条 4h 腿要：
+
+| 需求（策略文件 `crypto_magic_r1_b.py`） | 需要根数（5m） | 币安 klines 单次上限 | 结论 |
+|:--|--:|--:|:--|
+| `bars_warmup_bars=600` / 恐慌腿 `bb_w=120` | 600 / 120 | 1500 | 够 |
+| 布林 `band_w=20`（20 个 4h 桶） | 960 | 1500 | 够 |
+| **`ma50b`（50 个 4h 桶）** | **2400** | 1500 | ❌ 结构性不足 |
+| **`amt60b`（60 个 4h 桶）** | **2880** | 1500 | ❌ 结构性不足 |
+
+币安对 `/fapi/v1/klines` 的**单次** `limit` 硬上限是 **1500**（= 31 个 4h 桶）⇒ 无论把
+`ADATA_CRYPTO_MAGIC_LIMIT` 调成多少都凑不到 60 桶。实测后果（缺陷单 §1）：
+999 根 ⇒ 21 桶 ⇒ `amt60b` 中位偏 **21.1%**、`c4 > ma50b` 方向翻转 **19.5%**、
+布林下轨段的 **1152~1200 根持仓**（4~5 天）一旦滑出窗口 `signal` 就**整段变 0**
+（建不起仓 / 提前平仓），布林上轨另有 1/13 段因桶内帧被截断整段消失。
+
+⇒ **修法**：每轮 klines 只当**增量**落盘，策略窗口从**本地缓存**读：
+
+```
+每轮 limit=1500 根 ──merge──> <state>/magic_work/bars_cache.parquet ──read_window──> targets_from_bars()
+                                      ↑ 滚动保留 21 天 = 6048 根/只 = 126 个 4h 桶
+                                      └ 冷启动 seed()：startTime 分页（1500/页）补齐
+```
+
+**为什么 126 桶就够了**：60 桶是硬需求，21 天给 **126 桶（2.1 倍余量）**；
+多出来的余量不是浪费 —— 策略里 `up_t` / `dn_trig_t` / `dn_back_t` 都是
+`UNBOUNDED PRECEDING` 的**状态量**（一次触发后一直持有直到价格回到 `ma4`），
+窗口越长越接近回测的长窗口语义（21 天 ≈ 下轨段实测最长 4.2 天的 5 倍）。
+
+## 1. 落盘位置与列口径（契约）
+
+* 文件：`<state>/magic_work/bars_cache.parquet`，`state = ADATA_STATE_DIR`（与 `magic.py::_state()`
+  **同源**；不写死盘符/绝对路径 —— 容器里是 `/srv/adata/state/crypto`，本机是 `_state\加密`）；
+* 列：`ts_code,time,open,high,low,close,vol,amount` —— **与 `magic.klines_to_frame` 完全一致**：
+  `time` 是 bar 的 **openTime（UTC naive）**，`amount` 是币安 `quoteAssetVolume`（第 8 列）。
+  本模块**不另写一份转换**：`seed()` 反过来调 `magic.klines_to_frame`，列口径单一来源；
+* 去重键 `(ts_code,time)`，**新覆盖旧**（`keep="last"`）；
+* 滚动保留 **21 天（逐标的各自 21 天）**；
+* 写盘 = **临时文件 + `os.replace`**（原子；`.agents/docs/已知陷阱.md` 第 8 条：绝不文本模式截断式写）。
+
+## 2. fail-closed（这是本模块最重要的一条）
+
+缓存**缺失 / 损坏 / 读不出 / 覆盖不足 60 桶** ⇒ 抛 `BarsCacheError`，
+由 `magic.run_round()` 决定"**本轮不交易**"。**绝不**静默退化成"用当轮短窗算目标"
+—— 那把 DEF-20261027-14 的错目标重新装回去，还是**看不见**的那种。
+
+`stats()` 是唯一的例外：它是**观测**接口（`selfcheck` C9 用），**永不抛**，
+坏了一律 `ok=False` + `detail` 写清原因（判红，不是崩）。
+
+## 3. 接口契约（Lead 侧 `selfcheck` C9 按这个形状写，别改）
+
+```python
+stats(cache_path) -> {
+    "ok": bool,                  # = (buckets_4h_min >= 60) and (lag_bars <= 2)
+    "symbols": int,
+    "buckets_4h_median": float,  # 完整 4h 桶数的中位数（跨标的）
+    "buckets_4h_min": float,     # 最差标的的完整 4h 桶数
+    "lag_bars": int,             # 水位落后当前最后一根已收盘 bar 几根（0 = 新鲜）
+    "detail": str,
+}
+```
+`ok` 的判据**只认** `buckets_4h_min >= MIN_BUCKETS_4H(60)` 且 `0 <= lag_bars <= MAX_LAG_BARS(2)`。
+无数据时 `lag_bars` 取 `MAX_LAG_BARS + 1`（让"只查滞后"的消费方也判红）。
+
+## 4. 冷启动（`seed`）
+
+`seed(client, symbols, days=21)` 只用**缓存里缺的区间**发请求（首部缺口 + 尾部缺口两段），
+按 `startTime + endTime + limit=1500` 逐页**前进**（下一页从上一页最大 openTime + 5m 开始）。
+请求一律走 `binance_um.UmClient._request`（复用代理纪律 / 令牌桶 / 墙钟预算 / 重试 / 封禁退避），
+**本模块不碰 HTTP**。冷启动 40 只 × 21 天 ≈ **200 次请求**，一次性。
+
+轮内自愈：`magic.run_round()` 发现覆盖不足时会调 `seed(..., time_limit_s=45)`，
+**每轮只花 45 秒**、每 5 只落一次盘 ⇒ 冷启动分几轮自动补齐，期间引擎 fail-closed 不交易
+（`magic_rounds.jsonl` 的 `cache.ok=false` 留痕）。也可以手工一次补齐：
+`%PY% -m apps.live_crypto.bars_cache seed --env live`。
+
+## 5. 与 `--limit` 的关系（行为变化要说清）
+
+`--limit` / `ADATA_CRYPTO_MAGIC_LIMIT` **语义不变**（每轮增量拉多少根），但它**不再是**
+策略窗口大小 —— 窗口来自缓存。反过来：`limit` 越接近 1500，缓存越不容易出现空洞。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+# ────────────────────────────── 常量（口径一处定义） ──────────────────────────────
+
+BAR_MS = 300_000                     # 5m
+BARS_PER_DAY = 86_400_000 // BAR_MS  # 288
+BARS_PER_4H = 4 * 60 * 60 * 1000 // BAR_MS   # 48
+DEFAULT_KEEP_DAYS = 21               # 6048 根/只 = 126 个 4h 桶（≥60，余量 2.1 倍）
+#: 保留天数可被环境变量覆盖（缺省 21 天 = Lead 定的口径）。⚠️ 放大只会把"窗口头部的状态暖机区"
+#: 往前挪，**消不掉**它 —— 任何有限窗口的头部状态都是冷的（见模块头 §0 与对拍报告）。
+KEEP_DAYS = int(os.environ.get("ADATA_BARS_CACHE_DAYS") or DEFAULT_KEEP_DAYS)
+MIN_BUCKETS_4H = 60                  # 策略 `amt60b` 的硬需求（`ma50b` 要 50）
+MAX_LAG_BARS = 2                     # 水位最多落后几根（C9 判据）
+CACHE_COLUMNS = ("ts_code", "time", "open", "high", "low", "close", "vol", "amount")
+PAGE_LIMIT_MAX = 1500                # 币安 klines 单次上限（与 intraday.fetch_bars 同口径）
+KLINE_WEIGHT = 2                     # klines `limit > 100` 的 IP weight（同 intraday 注释口径）
+DEFAULT_SEED_TIME_LIMIT_S = 45.0     # 轮内自愈种子的时间上限（不拖垮本轮 300s 预算）
+DEFAULT_MAGIC_STRATEGY_REL = "apps/strategy/examples/crypto/crypto_magic_r1_b.py"   # CLI seed 缺省读写哪只池子
+CONTRACT_KEYS = ("ok", "symbols", "buckets_4h_median", "buckets_4h_min", "lag_bars", "detail")
+
+try:                                  # GBK 控制台下不炸（项目铁律 14）
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:                     # pragma: no cover
+    pass
+
+
+class BarsCacheError(RuntimeError):
+    """缓存不可用（缺失 / 损坏 / 列不符 / 覆盖不足）—— **fail-closed**。
+
+    调用方（`magic.run_round`）见到它必须"本轮不计算不下单"，
+    **不许**退化成"用当轮短窗算目标"（那正是 DEF-20261027-14 的原始错误）。
+    """
+
+
+# ────────────────────────────── 路径 / 时间小工具 ──────────────────────────────
+
+def _state_dir() -> Path:
+    """与 `magic.py::_state()` **同源**：`ADATA_STATE_DIR` → `LIVE_DATA` → 当前目录。
+
+    刻意不写死盘符/绝对路径（判据 = 门禁「跨盘一致性」；容器里 state 是 `/srv/adata/state/crypto`）。
+    """
+    return Path(os.environ.get("ADATA_STATE_DIR") or os.environ.get("LIVE_DATA") or ".")
+
+
+def cache_path(state_dir: Any = None) -> Path:
+    """`<state>/magic_work/bars_cache.parquet`（`state_dir` 省略 ⇒ 环境变量）。"""
+    st = Path(state_dir) if state_dir else _state_dir()
+    return st / "magic_work" / "bars_cache.parquet"
+
+
+def last_closed_open_ms(now_ms: int | None = None) -> int:
+    """**最后一根已收盘** 5m bar 的 `openTime`（毫秒）。
+
+    口径与 `magic.klines_to_frame` 的 `close_time ≤ now` 一致：正在走的那根不算。
+    """
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    return (now // BAR_MS) * BAR_MS - BAR_MS
+
+
+def _iso(ms: int) -> str:
+    return datetime.fromtimestamp(int(ms) / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _to_ms(times: Any) -> Any:
+    """`datetime64[任意单位]` → int64 **毫秒**。
+
+    ⚠️ **别假设 ns**：pandas 3.x 的默认 datetime64 单位是 **us**（本机实测 3.0.6），
+    `astype("int64")` 得到的是微秒 ⇒ 除 1e6 会差 1000 倍。统一显式转 `datetime64[ms]`。
+    """
+    return times.astype("datetime64[ms]").astype("int64")
+
+
+def _empty() -> Any:
+    """空缓存帧（**dtype 先摆正**，否则 `time` 是 object，后面所有时间运算都会炸）。"""
+    import pandas as pd                                  # noqa: PLC0415
+
+    return pd.DataFrame({
+        "ts_code": pd.Series(dtype="object"),
+        "time": pd.Series(dtype="datetime64[ms]"),
+        "open": pd.Series(dtype="float64"),
+        "high": pd.Series(dtype="float64"),
+        "low": pd.Series(dtype="float64"),
+        "close": pd.Series(dtype="float64"),
+        "vol": pd.Series(dtype="float64"),
+        "amount": pd.Series(dtype="float64"),
+    })
+
+
+def _norm(df: Any, *, where: str) -> Any:
+    """校验 + 规范化：列必须齐、`time` 统一成 **UTC naive datetime64[ms]**、其余转 float。"""
+    import pandas as pd                                  # noqa: PLC0415
+
+    if df is None:
+        return _empty()
+    if len(df) == 0:
+        return _empty()
+    missing = [c for c in CACHE_COLUMNS if c not in df.columns]
+    if missing:
+        raise BarsCacheError(f"{where} 缺列 {missing}（要求 {list(CACHE_COLUMNS)}）")
+    out = df.loc[:, list(CACHE_COLUMNS)].copy()
+    try:
+        t = pd.to_datetime(out["time"])
+        if getattr(t.dt, "tz", None) is not None:        # tz-aware ⇒ 归到 UTC 再去掉时区
+            t = t.dt.tz_convert("UTC").dt.tz_localize(None)
+        out["time"] = t.astype("datetime64[ms]")
+    except Exception as e:                               # noqa: BLE001
+        raise BarsCacheError(f"{where} 的 time 列无法解析成时间戳：{type(e).__name__}: {e}") from None
+    for c in ("open", "high", "low", "close", "vol", "amount"):
+        try:
+            out[c] = pd.to_numeric(out[c], errors="raise").astype("float64")
+        except Exception as e:                           # noqa: BLE001
+            raise BarsCacheError(f"{where} 的 {c} 列不是数值：{type(e).__name__}: {e}") from None
+    t_ms = _to_ms(out["time"])
+    bad = int((~t_ms.mod(BAR_MS).eq(0)).sum())
+    if bad:                                              # 5m 栅格对不齐 ⇒ 说明喂错了数据
+        raise BarsCacheError(f"{where} 有 {bad} 根 time 不落在 5m 栅格上（mod {BAR_MS} != 0）")
+    out["ts_code"] = out["ts_code"].astype("object")
+    return out.sort_values(["ts_code", "time"], kind="stable").reset_index(drop=True)
+
+
+def _write_atomic(df: Any, path: Path) -> None:
+    """临时文件 + `os.replace`（原子）。中途崩了也不会留下半截 parquet 冒充完整文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        df.to_parquet(tmp, index=False)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():                                 # 正常路径下已经 replace 掉了
+            try:
+                tmp.unlink()
+            except OSError:                              # pragma: no cover
+                pass
+
+
+# ────────────────────────────── 读 / 写 ──────────────────────────────
+
+def load(path: Any = None) -> Any:
+    """读缓存 → DataFrame（`path` 省略 ⇒ 默认位置）。**读不出 ⇒ `BarsCacheError`**。"""
+    p = Path(path) if path else cache_path()
+    if not p.exists():
+        raise BarsCacheError(f"bars 缓存不存在：{p}（先跑 seed 或等一轮 merge）")
+    try:
+        import pandas as pd                              # noqa: PLC0415
+
+        df = pd.read_parquet(p)
+    except Exception as e:                               # noqa: BLE001
+        raise BarsCacheError(
+            f"bars 缓存读不出（文件损坏？）：{p} — {type(e).__name__}: {str(e)[:200]}") from None
+    df = _norm(df, where=f"缓存文件 {p.name}")
+    return df.drop_duplicates(subset=["ts_code", "time"], keep="last").reset_index(drop=True)
+
+
+def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
+          symbols: Sequence[str] | None = None,
+          keep_days: int = KEEP_DAYS, now_ms: int | None = None) -> dict:
+    """把本轮 klines 合进缓存并落盘；返回**统计字典**（含 `ok`）。
+
+    * `(ts_code,time)` 去重、**新覆盖旧**；
+    * 滚动保留 `keep_days` 天（**逐标的各自**保留最近 N 天 —— 不用全局水位，
+      免得一只标的滞后就把别的标的的历史一起裁掉）；
+    * `symbols` 给了 ⇒ 顺手把**已不在池子里**的标的清掉（标的换掉/退市时不会
+      留下一条永远滞后的旧数据把 `lag_bars` 拖红）。
+    """
+    import pandas as pd                                  # noqa: PLC0415
+
+    p = Path(path) if path else cache_path(state_dir)
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    add = _norm(new_df, where="merge(new_df)")
+
+    old = load(p) if p.exists() else _empty()
+    df = pd.concat([old, add], ignore_index=True) if len(add) else old
+    if len(df) == 0:                                     # 空 + 空 ⇒ 不建文件
+        return _stats_of(df, now_ms=now, min_buckets=MIN_BUCKETS_4H, path=p)
+    # ① 去重（新覆盖旧）：concat 顺序 = 旧在前、新在后 ⇒ keep="last" 取新
+    df = df.drop_duplicates(subset=["ts_code", "time"], keep="last")
+    # ② 标的裁剪（可选）
+    if symbols:
+        keep = {str(s) for s in symbols}
+        df = df[df["ts_code"].isin(keep)]
+        if len(df) == 0:                                 # pragma: no cover - 换池子瞬间
+            return _stats_of(df, now_ms=now, min_buckets=MIN_BUCKETS_4H, path=p)
+    # ③ 滚动裁剪：逐标的保留各自最近 keep_days 天
+    t_ms = _to_ms(df["time"])
+    newest = t_ms.groupby(df["ts_code"]).transform("max")
+    df = df[t_ms >= (newest - int(keep_days) * 86_400_000)]
+    df = df.sort_values(["ts_code", "time"], kind="stable").reset_index(drop=True)
+
+    _write_atomic(df, p)
+    return _stats_of(df, now_ms=now, min_buckets=MIN_BUCKETS_4H, path=p)
+
+
+# ────────────────────────────── 统计 / 覆盖判据 ──────────────────────────────
+
+def _bucket_counts(df: Any) -> Any:
+    """逐标的统计 **完整 4h 桶**数（桶内恰好 48 根）。
+
+    「完整」才算 —— 策略里 `t4_end >= t4 + 235 分钟` 才允许用本桶信号
+    （`crypto_magic_r1_b.py` 的 `{bend}`），桶内帧被截断的桶**不能**当作可用桶。
+    4h 对齐口径与策略 SQL 的 `time_bucket(INTERVAL '4 hours', time)` 一致（epoch 对齐）。
+    """
+    import pandas as pd                                  # noqa: PLC0415
+
+    if df is None or len(df) == 0:
+        return pd.Series(dtype="int64")
+    grp = df.assign(_b=df["time"].dt.floor("4h")).groupby(["ts_code", "_b"])["time"].nunique()
+    return (grp == BARS_PER_4H).groupby(level=0).sum().astype("int64")
+
+
+def verify(df: Any, symbols: Sequence[str] | None = None, *,
+           min_buckets: int = MIN_BUCKETS_4H) -> dict:
+    """逐标的覆盖检查 → `{"missing": [...], "buckets": {sym: n}, "min": n}`（**不抛**）。"""
+    syms = [str(s) for s in (symbols if symbols is not None else
+                             (sorted(set(df["ts_code"])) if df is not None and len(df) else []))]
+    cnt = _bucket_counts(df)
+    b = {s: int(cnt.get(s, 0)) for s in syms}
+    missing = [s for s, n in b.items() if n < int(min_buckets)]
+    return {"missing": missing, "buckets": b,
+            "min": int(min(b.values())) if b else 0}
+
+
+def _stats_of(df: Any, *, now_ms: int, min_buckets: int = MIN_BUCKETS_4H,
+              path: Any = None) -> dict:
+    """统计字典（`merge` 的返回值 / `stats()` 的内核）。无数据 ⇒ 也返回完整形状。"""
+    import pandas as pd                                  # noqa: PLC0415
+
+    res: dict[str, Any] = {"ok": False, "symbols": 0, "rows": int(len(df) if df is not None else 0),
+                           "bars_median": 0, "buckets_4h_median": 0.0, "buckets_4h_min": 0.0,
+                           "lag_bars": MAX_LAG_BARS + 1, "detail": ""}
+    if path is not None:
+        res["path"] = str(path)
+    if df is None or len(df) == 0:
+        res["detail"] = "缓存为空（无任何 bar）"
+        return res
+
+    cnt = _bucket_counts(df)
+    bars = df.groupby("ts_code")["time"].nunique()
+    last_ms = _to_ms(df.groupby("ts_code")["time"].max())
+    expect = last_closed_open_ms(now_ms)
+    lag = ((expect - last_ms) // BAR_MS).astype("int64")
+
+    res["symbols"] = int(len(bars))
+    res["bars_median"] = int(bars.median())
+    res["buckets_4h_median"] = round(float(cnt.median()) if len(cnt) else 0.0, 2)
+    res["buckets_4h_min"] = round(float(cnt.min()) if len(cnt) else 0.0, 2)
+    # 水位：取**最差**标的（一只滞后就得报，不许用中位数掩盖）
+    res["lag_bars"] = int(lag.max())
+    res["bars_min"] = int(bars.min())
+    stale = sorted(str(s) for s in lag[lag > MAX_LAG_BARS].index)
+    short = sorted(str(s) for s in cnt[cnt < int(min_buckets)].index)
+    res["stale_symbols"] = stale[:10]
+    res["short_symbols"] = short[:10]
+
+    ok_b = bool(len(cnt)) and int(cnt.min()) >= int(min_buckets)
+    ok_l = 0 <= int(res["lag_bars"]) <= MAX_LAG_BARS
+    res["ok"] = bool(ok_b and ok_l)
+    bits: list[str] = []
+    if not len(cnt):
+        bits.append("无完整 4h 桶")
+    elif not ok_b:
+        bits.append(f"完整 4h 桶不足：最小 {int(cnt.min())} < {min_buckets}"
+                    f"（{len(short)} 只，如 {short[:3]}）")
+    if not ok_l:
+        bits.append(f"水位落后 {res['lag_bars']} 根 > {MAX_LAG_BARS}"
+                    f"（{len(stale)} 只，如 {stale[:3]}）")
+    res["detail"] = ("；".join(bits) if bits else
+                     f"{res['symbols']} 只 · 完整 4h 桶 min {int(cnt.min())}/中位 "
+                     f"{res['buckets_4h_median']:g} · 水位落后 {res['lag_bars']} 根")
+    return res
+
+
+def stats(path: Any = None, *, state_dir: Any = None, now_ms: int | None = None,
+          min_buckets: int = MIN_BUCKETS_4H) -> dict:
+    """**观测接口**（`selfcheck` C9）—— 形状见模块头 §3，**永不抛**。
+
+    `ok` = `buckets_4h_min >= 60` 且 `lag_bars <= 2`；坏缓存/缺文件 ⇒ `ok=False` + `detail`。
+    """
+    p = Path(path) if path else cache_path(state_dir)
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    try:
+        df = load(p)
+    except BarsCacheError as e:
+        out = {"ok": False, "symbols": 0, "buckets_4h_median": 0.0, "buckets_4h_min": 0.0,
+               "lag_bars": MAX_LAG_BARS + 1, "detail": str(e)[:400]}
+        return {k: out[k] for k in CONTRACT_KEYS}
+    except Exception as e:                               # noqa: BLE001  观测接口不许崩
+        out = {"ok": False, "symbols": 0, "buckets_4h_median": 0.0, "buckets_4h_min": 0.0,
+               "lag_bars": MAX_LAG_BARS + 1,
+               "detail": f"统计失败：{type(e).__name__}: {str(e)[:300]}"}
+        return {k: out[k] for k in CONTRACT_KEYS}
+    full = _stats_of(df, now_ms=now, min_buckets=min_buckets, path=p)
+    return {k: full[k] for k in CONTRACT_KEYS}
+
+
+def read_window(path: Any = None, *, state_dir: Any = None,
+                symbols: Sequence[str] | None = None, now_ms: int | None = None,
+                min_buckets: int = MIN_BUCKETS_4H) -> Any:
+    """取出喂给 `targets_from_bars()` 的窗口；**覆盖不足 ⇒ `BarsCacheError`**（fail-closed）。
+
+    * 只返回**已收盘** bar；
+    * 给了 `symbols` ⇒ 每只都要有：在缓存里查不到 = 0 桶 = 报不足（不静默跳过）；
+    * 返回整段缓存（默认 21 天）而不是"刚好 60 桶"：策略的 `UNBOUNDED PRECEDING`
+      状态量（`up_t` / `dn_trig_t`）越长越接近回测长窗口语义。
+    """
+    p = Path(path) if path else cache_path(state_dir)
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    df = load(p)                                         # 缺失/损坏 ⇒ BarsCacheError
+    if symbols is not None:
+        keep = [str(s) for s in symbols]
+        have = set(df["ts_code"]) if len(df) else set()
+        absent = [s for s in keep if s not in have]
+        df = df[df["ts_code"].isin(set(keep))] if len(df) else df
+        if absent:
+            raise BarsCacheError(
+                f"缓存里没有这些标的的 bar（{len(absent)} 只：{absent[:5]}）⇒ 覆盖不足，拒绝出窗")
+    if len(df) == 0:
+        raise BarsCacheError(f"缓存里没有任何可用 bar：{p}")
+    # 只留已收盘（防御：缓存理论上已过滤过；这里再兜一层，时钟回拨/脏数据都挡住）
+    closed_max = last_closed_open_ms(now)
+    t_ms = _to_ms(df["time"])
+    df = df[t_ms <= closed_max]
+    if len(df) == 0:
+        raise BarsCacheError(f"缓存的 bar 全部未收盘（最新 {_iso(int(t_ms.max()))}）⇒ 无法出窗")
+    cov = verify(df, [str(s) for s in symbols] if symbols is not None else None,
+                 min_buckets=min_buckets)
+    if cov["missing"]:
+        raise BarsCacheError(
+            f"完整 4h 桶不足 {min_buckets} 个：最小 {cov['min']} 个，{len(cov['missing'])} 只不达标"
+            f"（{cov['missing'][:5]}）⇒ 拒绝出窗（宁可本轮不交易，也不拿短窗算目标）")
+    return df.sort_values(["ts_code", "time"], kind="stable").reset_index(drop=True)
+
+
+# ────────────────────────────── 冷启动 / 尾部补齐 ──────────────────────────────
+
+def _rows_to_dicts(rows: Sequence[Sequence[Any]] | None) -> list[dict]:
+    """币安 klines **原始数组** → `intraday.fetch_bars` 的 dict 口径 `{t,o,h,l,c,v,ct,amt}`。
+
+    口径来源 = `apps/live_crypto/intraday.py::fetch_bars`（`amt` = 第 8 列 quoteAssetVolume）。
+    产出直接喂 `magic.klines_to_frame`（列口径的**唯一实现**，本模块不再抄一份）。
+    """
+    out: list[dict] = []
+    for r in rows or []:
+        try:
+            out.append({"t": int(r[0]), "o": float(r[1]), "h": float(r[2]), "l": float(r[3]),
+                        "c": float(r[4]), "v": float(r[5]), "ct": int(r[6]),
+                        "amt": (float(r[7]) if len(r) > 7 else 0.0)})
+        except (IndexError, TypeError, ValueError):
+            continue
+    return out
+
+
+def _klines_df(rows_by_sym: dict[str, list[dict]], *, now_ms: int) -> Any:
+    """`{sym: [dict]}` → BAR_COLUMNS 帧（**复用 `magic.klines_to_frame`**，避免两处漂移）。"""
+    from .magic import klines_to_frame                   # noqa: PLC0415  延迟导入：破循环依赖
+
+    return klines_to_frame(rows_by_sym, now_ms=now_ms)
+
+
+def _existing_span(old: Any) -> dict[str, tuple[int, int]]:
+    """`{sym: (min_ms, max_ms)}`（缓存里已有的区间）。"""
+    if old is None or len(old) == 0:
+        return {}
+    t_ms = _to_ms(old["time"])
+    gb = t_ms.groupby(old["ts_code"])
+    lo, hi = gb.min(), gb.max()
+    return {str(k): (int(lo[k]), int(hi[k])) for k in lo.index}
+
+
+def _missing_spans(have: tuple[int, int] | None, a: int, b: int) -> list[tuple[int, int]]:
+    """目标区间 `[a,b]` 相对已有区间 `have` 的**缺口**（首部一段 + 尾部一段）。"""
+    if a > b:
+        return []
+    if have is None:
+        return [(a, b)]
+    lo, hi = have
+    spans: list[tuple[int, int]] = []
+    if lo > a:                                           # 首部缺口
+        spans.append((a, min(lo - BAR_MS, b)))
+    if hi < b:                                           # 尾部缺口（含停机造成的空洞，连续补）
+        spans.append((max(hi + BAR_MS, a), b))
+    return [(x, y) for x, y in spans if x <= y]
+
+
+def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: Any = None,
+         days: int = KEEP_DAYS, now_ms: int | None = None, interval: str = "5m",
+         page_limit: int = PAGE_LIMIT_MAX, time_limit_s: float | None = DEFAULT_SEED_TIME_LIMIT_S,
+         max_pages_per_symbol: int | None = None, save_every: int = 5,
+         progress: bool = False) -> dict:
+    """冷启动/尾部补齐：**只补缓存里缺的区间**，按页前进（`startTime`+`endTime`+`limit`）。
+
+    请求**一律**走 `binance_um.UmClient._request`（复用代理/令牌桶/预算/重试/封禁退避）。
+
+    返回 `{"pages","bars","errors","partial","done",...,"stats"}`：
+    `partial=True` 表示"因时间上限/预算没补完"，**不是失败** —— 下一轮从缺口继续。
+    """
+    p = Path(path) if path else cache_path(state_dir)
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    end_ms = last_closed_open_ms(now)
+    start_ms = end_ms - (int(days) * BARS_PER_DAY - 1) * BAR_MS
+    syms = [str(s).strip() for s in spec_symbols if str(s).strip()]
+    out: dict[str, Any] = {"path": str(p), "days": int(days), "symbols": len(syms),
+                           "pages": 0, "bars": 0, "errors": {}, "partial": False,
+                           "done": [], "range": [_iso(start_ms), _iso(end_ms)],
+                           "seconds": 0.0}
+    if not syms:
+        out["stats"] = stats(p, state_dir=state_dir, now_ms=now)
+        return out
+
+    old = load(p) if p.exists() else _empty()
+    have = _existing_span(old)
+    t0 = time.time()
+    buf: dict[str, list[dict]] = {}
+    stop = False
+
+    def flush() -> None:
+        nonlocal buf
+        if not buf:
+            return
+        df = _klines_df(buf, now_ms=now)
+        buf = {}
+        if len(df):
+            merge(df, path=p, keep_days=days, now_ms=now)
+
+    for i, sym in enumerate(syms):
+        if stop:
+            break
+        if time_limit_s is not None and (time.time() - t0) > float(time_limit_s):
+            out["partial"] = True
+            break
+        spans = _missing_spans(have.get(sym), start_ms, end_ms)
+        if not spans:
+            out["done"].append(sym)
+            continue
+        pages_used = 0
+        try:
+            for a, b in spans:
+                cur = a
+                while cur <= b:
+                    if time_limit_s is not None and (time.time() - t0) > float(time_limit_s):
+                        out["partial"] = True
+                        stop = True
+                        break
+                    if max_pages_per_symbol is not None and pages_used >= int(max_pages_per_symbol):
+                        out["partial"] = True
+                        stop = True
+                        break
+                    rows = client._request(                       # noqa: SLF001  复用客户端的重试/预算/桶
+                        "GET", "/fapi/v1/klines",
+                        [("symbol", sym), ("interval", interval),
+                         ("startTime", int(cur)), ("endTime", int(b)),
+                         ("limit", int(page_limit))],
+                        signed=False, weight=KLINE_WEIGHT)
+                    pages_used += 1
+                    out["pages"] += 1
+                    bars = _rows_to_dicts(rows)
+                    if not bars:
+                        break
+                    buf.setdefault(sym, []).extend(bars)
+                    out["bars"] += len(bars)
+                    last_t = max(int(x["t"]) for x in bars)
+                    if last_t < cur:                      # 防御：不前进就停（免得空转）
+                        break
+                    cur = last_t + BAR_MS
+                    if len(bars) < int(page_limit):
+                        break
+                if stop:
+                    break
+        except Exception as e:                            # noqa: BLE001
+            name = type(e).__name__
+            out["errors"][sym] = f"{name}: {str(e)[:160]}"
+            if "Budget" in name:                          # 本轮预算耗尽 ⇒ 收手（下轮续）
+                out["partial"] = True
+                stop = True
+            continue
+        else:
+            out["done"].append(sym)
+        if progress:
+            print(f"  [seed] {i + 1}/{len(syms)} {sym} pages={pages_used} "
+                  f"total_bars={out['bars']}", file=sys.stderr)
+        if save_every and (len(out["done"]) % int(save_every) == 0):
+            flush()                                       # 分段落盘：崩了也不丢已经拿到的
+
+    flush()
+    out["seconds"] = round(time.time() - t0, 1)
+    out["seek_left"] = max(0, len(syms) - len(out["done"]) - len(out["errors"]))
+    out["stats"] = stats(p, state_dir=state_dir, now_ms=now)
+    return out
+
+
+# ────────────────────────────── CLI（人机双接口里的"人"那一半） ──────────────────────────────
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="live_crypto.bars_cache",
+        description="magic 引擎的 5m bars 滚动缓存（DEF-20261027-14）：stats / seed")
+    ap.add_argument("cmd", choices=["stats", "seed", "path"])
+    ap.add_argument("--state", default=None, help="state 目录（缺省 = ADATA_STATE_DIR）")
+    ap.add_argument("--days", type=int, default=KEEP_DAYS, help="seed 补多少天")
+    ap.add_argument("--env", default="testnet", help="testnet | live")
+    ap.add_argument("--symbols", default="", help="逗号分隔；缺省从策略文件读 universe")
+    ap.add_argument("--strategy", default=None, help="策略文件（缺省 = 当前生产的 magic 策略）")
+    ap.add_argument("--time-limit", type=float, default=None, help="seed 墙钟上限秒（缺省不限）")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+
+    p = cache_path(a.state)
+    if a.cmd == "path":
+        print(str(p))
+        return 0
+    if a.cmd == "stats":
+        st = stats(p)
+        if a.json:
+            print(json.dumps(st, ensure_ascii=False))
+        else:
+            print(f"缓存 {p}")
+            print(f"  ok={st['ok']} 标的={st['symbols']} 完整4h桶 中位={st['buckets_4h_median']:g}"
+                  f" 最小={st['buckets_4h_min']:g} 水位落后={st['lag_bars']} 根")
+            print(f"  {st['detail']}")
+        return 0 if st["ok"] else 1
+
+    # ── seed ──
+    from .binance_um import UmClient                      # noqa: PLC0415
+    from .intraday import load_spec, make_bucket          # noqa: PLC0415
+    from .magic import _root as _magic_root                # noqa: PLC0415  根推导只留一份
+
+    if a.symbols:
+        syms = [s.strip() for s in a.symbols.split(",") if s.strip()]
+        strat = a.strategy
+    else:
+        strat = (a.strategy or os.environ.get("ADATA_CRYPTO_STRATEGY_FILE")
+                 or str(_magic_root() / DEFAULT_MAGIC_STRATEGY_REL))
+        spec = load_spec(strat)
+        syms = spec["symbols"]
+        strat = spec["path"]
+    client = UmClient(env=a.env, recv_window_ms=60_000, budget_s=1800.0, bucket=make_bucket())
+    res = seed(client, syms, path=p, days=a.days, interval="5m",
+               time_limit_s=a.time_limit, progress=not a.json)
+    res["strategy"] = strat
+    if a.json:
+        print(json.dumps(res, ensure_ascii=False, default=str))
+    else:
+        print(f"seed: 标的 {res['symbols']} · 页 {res['pages']} · bar {res['bars']} 条"
+              f" · 缺 {len(res['errors'])} 只 · {'未补完' if res['partial'] else '补完'}"
+              f" · {res['seconds']}s")
+        if res["errors"]:
+            print(f"  错误：{list(res['errors'].items())[:3]}")
+        st = res.get("stats") or {}
+        print(f"  缓存 ok={st.get('ok')} 完整4h桶 最小={st.get('buckets_4h_min')}"
+              f" 水位落后={st.get('lag_bars')} 根 — {st.get('detail')}")
+    return 0 if (not res["errors"] and not res["partial"]) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
