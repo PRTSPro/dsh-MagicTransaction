@@ -2770,6 +2770,29 @@ def self_test() -> tuple:
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+    # ---- 工作树子命令（DEF-20261027-06）：脏 ⇒ 看得见 / 提交后 ⇒ 干净 ----
+    # 用**临时 git 仓**做夹具（不碰真仓）；这三条变了就说明 git_dirty 的取数或子仓合并坏了。
+    try:
+        import subprocess as _sp                                    # noqa: PLC0415
+        _wt = tmp / "wtrepo"
+        _wt.mkdir(parents=True, exist_ok=True)
+        _sp.run(["git", "init", "-q", str(_wt)], capture_output=True)
+        (_wt / "a.txt").write_text("x", encoding="utf-8")
+        _d1 = git_dirty(_wt)
+        chk("工作树：新仓里未跟踪文件必须被看见", bool(_d1.get("items")),
+            f"items={_d1.get('items')}")
+        _sp.run(["git", "-C", str(_wt), "add", "-A"], capture_output=True)
+        _sp.run(["git", "-C", str(_wt), "-c", "user.email=a@b", "-c", "user.name=a",
+                 "commit", "-qm", "x"], capture_output=True)
+        _d2 = git_dirty(_wt)
+        chk("工作树：提交后必须报干净", not _d2.get("items"), f"items={_d2.get('items')}")
+        chk("工作树：by_repo 必须含三个独立仓键",
+            all(k in (_d2.get("by_repo") or {}) for k in SUB_REPOS),
+            f"by_repo={_d2.get('by_repo')}")
+    except Exception as _e:                                          # noqa: BLE001
+        chk("工作树自检未抛异常", False, f"{type(_e).__name__}: {_e}")
+
     return (0 if not fails else 1), fails, n
 
 
@@ -3430,6 +3453,45 @@ def build_wrap(root: Path, d: str, external: bool = True, with_audit: bool = Tru
     return w
 
 
+def cmd_工作树(root: Path, a) -> int:
+    """四仓工作树未提交项 —— **生产/开发模式收尾自检**（DEF-20261027-06）。
+
+    为什么单独一条命令：生产会话"自述全部完成"后工作树仍脏，**已复发 4 次**
+    （10-16 / 10-17 / 10-19 / 10-26），此前只有次日 03:00 的复盘会看见 ——
+    那靠的是"另一班的记性"，不是判据。本条把**同一个真值**（`git_dirty()`，已含 `SUB_REPOS`
+    三个独立仓）暴露成收尾时能自己跑、rc 直接判的一条命令。
+
+    口径与 `体检` / `证据包 ⑥` **完全一致**（都读 `git_dirty()`），不另写一份解码器。
+    退出码：0 = 四仓干净；1 = 有未提交项（或 git 不可用）。
+    """
+    g = git_dirty(root)
+    if not g.get("available"):
+        print(f"工作树：不可用（{g.get('reason')}）")
+        return 1
+    items = g.get("items") or []
+    cross = g.get("crossday") or []
+    by_repo = g.get("by_repo") or {}
+    if getattr(a, "json", False):
+        import json as _json                                         # noqa: PLC0415
+        print(_json.dumps({"schema": 1, "ok": not items, "command": "复盘 工作树",
+                           "data": {"items": items, "crossday": cross,
+                                    "by_repo": by_repo}}, ensure_ascii=False))
+    else:
+        head = f"四仓工作树：{len(items)} 项未提交"
+        if cross:
+            head += f"（其中**跨夜** {len(cross)} 项 —— 过了夜还没提交 = 交付风险）"
+        print(head)
+        for ln in items[:30]:
+            print("  " + ln)
+        if len(items) > 30:
+            print(f"  …… 另 {len(items) - 30} 项")
+        if by_repo:
+            print("  按仓：" + " · ".join(f"{k}={v}" for k, v in by_repo.items()))
+        print("⇒ 收尾前必须：提交 / 或登记为未完成（**别在报告里说「全部完成」**）"
+              if items else "✓ 四仓工作树干净 —— 可以在报告里说「完成」")
+    return 0 if not items else 1
+
+
 def cmd_会话收尾(root: Path, a) -> int:
     d = getattr(a, "date", "") or (_today() - timedelta(days=1)).isoformat()
     if not DAY_RE.match(d):
@@ -3556,6 +3618,9 @@ def main() -> int:
     p.add_argument("--no-audit", action="store_true",
                    help="缺会话审计证据包时不自愈（默认自愈：调 .agents\\Agent\\会话审计\\lib\\证据包.py）")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("工作树", help="四仓工作树未提交项（收尾自检，rc 0=干净）")
+    p.add_argument("--json", action="store_true")
+
 
     a = ap.parse_args()
     if a.self_test:
@@ -3579,6 +3644,8 @@ def main() -> int:
             rc = 2
         else:
             rc = cmd_台账(root, a)
+    elif a.sub == "工作树":
+        rc = cmd_工作树(root, a)
     elif a.sub == "会话收尾":
         rc = cmd_会话收尾(root, a)
     elif a.sub == "体检":
