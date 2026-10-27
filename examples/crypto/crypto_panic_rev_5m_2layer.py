@@ -106,7 +106,6 @@ CONFIG = {
         "alts_lev": 3.0,
         "alts_weight": 0.45,   # = 0.15 保证金 x 3 倍
         "alts_cap": 4,
-        "exit_mode": "asym",
         "max_positions": 6,
         "depth_prio": 1,
         # 引擎侧真实约束

@@ -93,7 +93,6 @@ CONFIG = {
         "alts_hold_min": 60,
         "alts_sl": 0.12, "alts_tp": 0.0, "alts_arm": 0.0, "alts_trail": 0.006,
         "alts_lev": 2.205, "alts_weight": 0.1103, "alts_cap": 4,
-        "exit_mode": "asym", "max_positions": 6, "depth_prio": 1,
         # 引擎侧真实约束
         "leverage": 1.0, "notional_lev": 1.0,
         "leverage_brackets": "E:\\A-data\\报告\\元数据\\crypto\\leverage_brackets.json",

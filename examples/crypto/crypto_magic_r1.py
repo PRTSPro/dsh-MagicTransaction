@@ -41,7 +41,6 @@ CONFIG = {
         "alts_drop_thr": 0.02, "alts_bb_w": 120, "alts_bb_k": 2.0,
         "alts_hold_bars": 12, "alts_sl": 0.02, "alts_arm": 0.02, "alts_trail": 0.015,
         "alts_lev": 3.0, "alts_weight": 0.10, "alts_cap": 2,
-        "depth_prio": 1,
         "panic_en": 1, "ub_en": 1, "lb_en": 1,
     },
 }
