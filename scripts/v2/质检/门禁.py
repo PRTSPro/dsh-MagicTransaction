@@ -12,7 +12,9 @@ r"""全项目统一门禁（2026-10-01 全项目 review #28 新增）
     python scripts\v2\质检\门禁.py              # 全部（数据层 T1~T10 约 3~5 分钟）
     python scripts\v2\质检\门禁.py --fast       # 跳过数据层全量质检（仅结构/契约/测试类，约 1 分钟）
     python scripts\v2\质检\门禁.py --json
-退出码：0 全过 / 1 有域失败 / 2 bad_args
+退出码：0 全过 / 1 有域失败 / 2 bad_args / **4 有域「未跑完」（rc=4 PARTIAL，不是失败）**
+         —— 4 是 2026-10-27 新增的一档（DEF-20261026-23 ②）：把「没跑完」与「失败」分开，
+         **不返回 0**（只做三成不许报成功），也**不把失败降级成 4**（失败仍 1）。
 """
 import argparse
 import json
@@ -1159,6 +1161,75 @@ _DATA_FRESH_H = 48      # 数据类：48h 内必须有一次**全量档且全绿
 _STRUCT_FRESH_H = 168   # 结构/代码类：7 天内有一次全量档全绿即可
 
 
+# ── 域 rc → 判读四态（DEF-20261026-23 ②；2026-10-27）────────────────────────────
+# 退出码语义沿用 `.agents\docs\CLI接口规范.md` §2，并**只加不改**地补一档 4：
+#   0=PASS · 1=FAIL · 2=bad_args · 3=让路失败/内部错 · **4=PARTIAL（未跑完；既不是成功也不是失败）**
+# 为什么要有它：`日更机械 --phase crypto` 每小时那轮的正常形态是「预算用尽、下轮续」，
+# 历史上与真失败共用 rc=1 ⇒ 一天 24 条「失败」噪声把真红淹掉（DEF-20261026-23 现象②）。
+# 🔴 分开的**唯一**目的：让「未跑完」不再冒充「失败」。反向不成立 —— 真失败(1)/撞锁(1)/
+#    让路失败(3) **一律不降级**，判定发生地是 `日更机械.py::main` 末段，带正负例自证。
+RC_PARTIAL = 4
+
+
+def verdict_of_rc(rc) -> str:
+    """域退出码 → 判读（**只按 rc 判**，不猜输出文本）。"""
+    if rc == 0:
+        return "PASS"
+    if rc == RC_PARTIAL:
+        return "PARTIAL"
+    if rc == 2:
+        return "bad_args"
+    if rc == 124:
+        return "TIMEOUT"
+    return "FAIL"
+
+
+# ── 「这条红是谁造成的」归因表（DEF-20261026-23 ①；2026-10-27）──────────────────
+# 老板 2026-10-27 定：池库体检这类红必须能区分「**数据未补**」与「**判据失效**」——
+# 前者等补数、后者要改判据，处置完全相反；而 `--status` 以前只说"红了"，人得自己翻 logs。
+# 🔴 口径：每条 = (类别, 指纹正则, 下一步命令)，**指纹必须当场在台账文本里命中才算数**；
+#    命中不了 ⇒ 归「未知」并要求人工复核（**不猜、不按记忆登记**）。
+_KIND_DATA_GAP = "数据未补"
+_KIND_PARTIAL = "未跑完"
+_RED_ATTRIBUTION = {
+    # 池库体检：原始层缺 17 份中证调样公告详情 + 8 份附件（2026-10-27 实测 errors 原文）
+    "池库体检": (_KIND_DATA_GAP, re.compile(r"原始层只有|补落调样公告|缺 \d+ 份"),
+                 "%PY% scripts\\v2\\落地\\补落调样公告.py"),
+    # 加密域质检：C11*/C12* 库内落后（补数中）
+    "加密域质检": (_KIND_DATA_GAP, re.compile(r"C11[ab]?|C12[ab]?|库内落后|落后|缺口"),
+                   "%PY% scripts\\v2\\落地\\加密日更.py --from-raw"),
+    # ETF 域质检：E6（源侧封禁期补不了）
+    "ETF 域质检": (_KIND_DATA_GAP, re.compile(r"E6|塌方|封禁"),
+                   "%PY% scripts\\v2\\质检\\ETF质检.py"),
+    # 东财域质检：em_margin 台账连续空批（源侧空批）
+    "东财域质检": (_KIND_DATA_GAP, re.compile(r"空批"),
+                   "%PY% scripts\\v2\\落地\\东财落地.py"),
+}
+# 「未跑完 / 不是失败」的文本指纹（与 `日更机械.py` 的人读串一致；**只在 rc≠0 时**用来区分
+# 「没跑完」与「真失败」—— 与 `日更机械.classify_pending` 同族，但这里只做归因展示，不判 rc）。
+_PARTIAL_PAT = re.compile(r"未跑完|PARTIAL|撞上别的写方|database is locked|让路失败")
+
+
+def classify_red(name: str, rc, text: str) -> dict:
+    """给一条红归因：`{kind, evidence, next}`。**文本命中才算**，命中不了 = 未知。"""
+    text = text or ""
+    if rc == RC_PARTIAL or (rc != 0 and _PARTIAL_PAT.search(text)):
+        return {"kind": _KIND_PARTIAL,
+                "evidence": "该域报「未跑完/撞锁/让路失败」—— 不是失败，等下一轮续",
+                "next": ""}
+    ent = _RED_ATTRIBUTION.get(name)
+    if ent:
+        kind, rx, nxt = ent
+        m = rx.search(text)
+        if m:
+            return {"kind": kind, "evidence": f"台账文本命中指纹 {m.group(0)!r}", "next": nxt}
+        return {"kind": "未知",
+                "evidence": f"登记为「{kind}」但台账文本**没命中指纹** {rx.pattern!r}"
+                            f" ⇒ 判据可能已失效或形态变了，人工复核",
+                "next": ""}
+    return {"kind": "未知", "evidence": "无归因登记（先复跑该域看 errors 全文）", "next": ""}
+
+
 def _dw(s: str) -> int:
     """显示宽度（中文/全角算 2）。"""
     import unicodedata as _u
@@ -1204,7 +1275,8 @@ def _print_status(days: int, as_json: bool) -> int:
                     rid = e.get("run_id") or ""
                     if not rid.endswith("-门禁"):
                         continue
-                    rec = runs.setdefault(rid, {"argv": [], "doms": {}, "concl": {}, "repro": {}})
+                    rec = runs.setdefault(rid, {"argv": [], "doms": {}, "concl": {},
+                                                "repro": {}, "errors": {}})
                     ev = e.get("event")
                     if ev == "run.start":
                         rec["argv"] = (e.get("data") or {}).get("argv") or []
@@ -1215,6 +1287,10 @@ def _print_status(days: int, as_json: bool) -> int:
                         rec["concl"][name] = _d.get("conclusion") or ""
                         if _d.get("repro"):
                             rec["repro"][name] = _d["repro"]
+                        # 2026-10-27（DEF-20261026-23 ①）：失败域的输出全文（门禁落 8000 字）
+                        # 是**归因的证据源** —— 没有它，"数据未补 vs 判据失效"只能靠人翻日志。
+                        if _d.get("errors"):
+                            rec["errors"][name] = _d["errors"]
     # 「全量档」= argv 里没有子集旗标 **且 实际跑到的域数 ≥ 40**。
     # 🔴 第二个条件不可省（2026-10-20 实测踩到）：一个被中途杀掉、只跑了 16 个域且恰好都绿的 run，
     #    argv 是干净的 `[]` ⇒ 单看 argv 会把它判成"全量档全绿"，从而给那 16 个域记上一条**假绿**。
@@ -1224,6 +1300,11 @@ def _print_status(days: int, as_json: bool) -> int:
                 and not any(x in r["argv"] for x in ("--fast", "--only", "--affect", "--sec"))}
     green_full = {rid for rid in full_ids
                   if all(rc == 0 for rc, _ in runs[rid]["doms"].values())}
+    # 「不是全绿，但**没有真失败**」= 有域报 4(PARTIAL 未跑完)。单列出来是为了让
+    # 「未跑完」不再和「失败」挤在同一个 `0 次全绿` 里（DEF-20261026-23 现象②）。
+    partial_full = {rid for rid in full_ids
+                    if rid not in green_full
+                    and all(rc in (0, RC_PARTIAL) for rc, _ in runs[rid]["doms"].values())}
 
     # 🔴 归因（DEF-20261026-23 ③）：**「不全绿」必须能一步归到具体域 + 具体命令**。
     # 原实现只报 green_full 的计数 —— 14 天 19 次全量 0 次全绿，人看到的只有"0"，
@@ -1237,7 +1318,15 @@ def _print_status(days: int, as_json: bool) -> int:
     if last_full_id:
         for name, (rc, ts) in runs[last_full_id]["doms"].items():
             if rc != 0:
+                _txt = " ".join([
+                    runs[last_full_id]["concl"].get(name) or "",
+                    runs[last_full_id]["errors"].get(name) or "",
+                ])
+                _att = classify_red(name, rc, _txt)
                 reds.append({"domain": name, "rc": rc, "ts": ts,
+                             "verdict": verdict_of_rc(rc),
+                             "kind": _att["kind"], "kind_evidence": _att["evidence"],
+                             "next": _att["next"],
                              "conclusion": runs[last_full_id]["concl"].get(name, ""),
                              "repro": runs[last_full_id]["repro"].get(name, "")})
         reds.sort(key=lambda r: r["domain"])
@@ -1254,7 +1343,9 @@ def _print_status(days: int, as_json: bool) -> int:
 
     full_seq = sorted(full_ids, key=_run_ts)
     timeline = [{"run_id": _rid, "ts": _run_ts(_rid), "domains": len(runs[_rid]["doms"]),
-                 "reds": sum(1 for rc, _ in runs[_rid]["doms"].values() if rc != 0)}
+                 "reds": sum(1 for rc, _ in runs[_rid]["doms"].values() if rc != 0),
+                 "partials": sum(1 for rc, _ in runs[_rid]["doms"].values() if rc == RC_PARTIAL),
+                 "green": _rid in green_full}
                 for _rid in full_seq]
     hist: dict[str, list[int]] = {}
     for _rid in full_seq:
@@ -1264,6 +1355,24 @@ def _print_status(days: int, as_json: bool) -> int:
     steady_red = {n: v for n, v in hist.items() if v and all(v)}
     _red_counts = [t["reds"] for t in timeline]
     min_reds = min(_red_counts) if _red_counts else None
+
+    # 🔴 验收判据落地（DEF-20261026-23 ⑥.1，2026-10-27）：「**连续 3 天**全量档出现
+    #    ≥1 次全绿」—— 这是出单时就写下的验收判据，此前**没有任何命令能直接回答**
+    #    （人只能自己翻 logs 数全量档）。这里做成机械读数：按**本地日期**归日，
+    #    逐日数「全量档次数 / 其中全绿次数」。
+    # ⚠️ 它不参与任何 rc（`--status` 恒 rc=0）：「达成/未达成」是**显示**，不是判据 ——
+    #    要让它变绿只能把真红修掉，不许靠改这条捷径（否则正是"放宽判据"）。
+    ac_days = 3
+    ac_per_day = []
+    for _i in range(ac_days):
+        _d = (_dt.date.today() - _dt.timedelta(days=_i)).isoformat()
+        _ids = [rid for rid in full_ids if _run_ts(rid)[:10] == _d]
+        ac_per_day.append({"date": _d, "full_runs": len(_ids),
+                           "green_runs": sum(1 for rid in _ids if rid in green_full)})
+    _dwg = sum(1 for x in ac_per_day if x["green_runs"] >= 1)
+    acceptance = {"criterion": "连续 3 天全量档 ≥1 次全绿（DEF-20261026-23 ⑥.1）",
+                  "window_days": ac_days, "per_day": ac_per_day,
+                  "days_with_green": _dwg, "ok": _dwg == ac_days}
 
     rows = []
     for gate in GATES:
@@ -1306,7 +1415,11 @@ def _print_status(days: int, as_json: bool) -> int:
     if as_json:
         print(json.dumps({"schema": 1, "ok": True, "command": "门禁 --status",
                           "data": {"window_days": days, "runs": len(runs), "full_runs": len(full_ids),
-                                   "green_full_runs": len(green_full), "domains": rows,
+                                   "green_full_runs": len(green_full),
+                                   # 2026-10-27（DEF-20261026-23 ②）：**不是全绿但没有真失败**
+                                   # 的全量档数（含 rc=4 PARTIAL）。恒 ≤ full_runs - green_full_runs。
+                                   "partial_full_runs": len(partial_full),
+                                   "domains": rows,
                                    "last_full": ({"run_id": last_full_id, "n_red": len(reds),
                                                   "reds": reds} if last_full_id else None),
                                    # 2026-10-27（DEF-20261026-23 ①）：全绿可达性的量化读数
@@ -1315,9 +1428,16 @@ def _print_status(days: int, as_json: bool) -> int:
                                                 "n": len(v)} for n, v in sorted(flap.items())},
                                    "steady_red": {n: {"red": sum(v), "n": len(v)}
                                                   for n, v in sorted(steady_red.items())},
+                                   # 2026-10-27（DEF-20261026-23 ⑥.1）：本单验收判据的机械读数
+                                   "acceptance_3d": acceptance,
                                    "overdue": n_over}}, ensure_ascii=False))
         return 0
-    print(f"窗口 {days} 天：门禁 run {len(runs)} 次；全量档 {len(full_ids)} 次（全绿 {len(green_full)} 次）")
+    print(f"窗口 {days} 天：门禁 run {len(runs)} 次；全量档 {len(full_ids)} 次（全绿 {len(green_full)} 次"
+          + (f"；另有 {len(partial_full)} 次「无真失败但有未跑完」" if partial_full else "") + "）")
+    print(f"验收判据（DEF-20261026-23 ⑥.1）：连续 {ac_days} 天全量档 ≥1 次全绿 —— "
+          f"{_dwg}/{ac_days} 天" + ("（达成 ✓）" if acceptance["ok"] else "（**未达成**）")
+          + "｜" + "；".join(f"{x['date'][5:]} 全量 {x['full_runs']} 次/绿 {x['green_runs']} 次"
+                            for x in ac_per_day))
     if timeline:
         _seq = [t["reds"] for t in timeline]
         print(f"全量档逐次红域数（时间序）：{', '.join(str(x) for x in _seq)}"
@@ -1337,6 +1457,10 @@ def _print_status(days: int, as_json: bool) -> int:
               + ("（这就是「不全绿」的归因；下面每条都带复现命令）" if reds else "（= 全绿）"))
         for r in reds[:12]:
             print(f"    ✗ {_pad(r['domain'], 24)} rc={r['rc']}  {(r['conclusion'] or '（无结论行）')[:70]}")
+            # 2026-10-27（DEF-20261026-23 ①）：**先回答"这条红要不要我动手"**，再给复现命令。
+            print(f"        归因：{r['kind']} —— {r['kind_evidence']}")
+            if r["next"]:
+                print(f"        下一步：{r['next']}")
             if r["repro"]:
                 print(f"        复现：{r['repro']}")
     print("≡" * 62)
@@ -1450,6 +1574,7 @@ def main() -> int:
         print(f"（已回收 _state\\tmp 里 7 天前的临时残留 {_swept} 个 —— 见 `_sweep_safe_tmp`）")
 
     rows, warned, failed = [], [], []
+    partial: list = []
     for name, argv, cwd, why in picked:
         t0 = time.time()
         # 🔴 2026-10-14 加超时（起因：实测门禁在「Rust 四环 test」卡死 22 分钟、
@@ -1494,6 +1619,7 @@ def main() -> int:
         tail = [ln.strip() for ln in out_all.splitlines() if ln.strip()][-1:] or ["（无输出）"]
         concl = scan_conclusion(out_all)      # 2026-10-20：可归因摘要（结论行优先，见 scan_conclusion）
         has_warn, has_skip = scan_verdict(out_all)
+        _vd = verdict_of_rc(rc)
         rows.append((name, rc, round(el, 1), why, tail[0][:90], has_warn, has_skip, concl[:160]))
         # 统一日志：逐域一条结构化事件（谁跑多久、rc 几、WARN/SKIP 判读、尾行）
         # —— 人读表已由 tee 收进日志，这条让它能被 日志.py stats/grep 按域直接筛（域级耗时对比）
@@ -1503,33 +1629,44 @@ def main() -> int:
         #    「20:59 那次 derive 无法归属」，同一形态在门禁台账上是"只知道某个域 rc=1、
         #    不知道该跑哪条命令去复现"。**只加字段，不改 rc、不改任何判据。**
         _LOG.event("gate.domain", f"{name} rc={rc}", quiet=True,
-                   rc=rc, seconds=round(el, 1), warn=has_warn, skip=has_skip, why=why,
+                   rc=rc, verdict=_vd, seconds=round(el, 1), warn=has_warn, skip=has_skip, why=why,
                    tail=tail[0][:200], conclusion=concl[:200],
                    carrier=_carrier_of(argv), repro=_repro_cmd(argv),
                    errors=(out_all[:8000] if rc != 0 else None))
-        if rc != 0:
+        # 🔴 rc=4(PARTIAL) **不进 failed**：那是"没跑完"，与"失败了"处置完全不同
+        #    （等下一轮续 vs 立刻查）。它会单列进 `partial`，并让门禁整体返回 4 ——
+        #    **不返回 0**：只做了三成却报成功，正是 2026-10-14 刻意防掉的静默降级。
+        if rc == RC_PARTIAL:
+            partial.append((name, rc, out_all))
+        elif rc != 0:
             failed.append((name, rc, out_all))
         elif has_warn:
             warned.append(name)
 
     if a.json:
-        print(json.dumps({"schema": 1, "ok": not (failed or (a.fail_on_warn and warned)),
+        print(json.dumps({"schema": 1, "ok": not (failed or partial or (a.fail_on_warn and warned)),
                           "command": "全项目门禁",
                           "data": {"gates": [{"name": n, "rc": rc, "seconds": s, "why": w,
                                               "tail": t, "conclusion": cd,
+                                              "verdict": verdict_of_rc(rc),
                                               "warn": hw, "skip": hs}
                                              for n, rc, s, w, t, hw, hs, cd in rows],
                                    "failed": [n for n, _, _ in failed],
+                                   # 2026-10-27（DEF-20261026-23 ②）：rc=4「未跑完」单列
+                                   "partial": [n for n, _, _ in partial],
                                    "warned": warned,
                                    "skipped_marked": [n for n, _, _, _, _, _, hs, _ in rows if hs]}},
                          ensure_ascii=False))
-        return 1 if (failed or (a.fail_on_warn and warned)) else 0
+        # 退出码：有域失败 ⇒ 1；**只有"未跑完" ⇒ 4**（不是 0，也不是 1：语义单列）；否则 0
+        if failed or (a.fail_on_warn and warned):
+            return 1
+        return RC_PARTIAL if partial else 0
 
     print("=" * 96)
     print(f"{'域':<24} {'退出码':<7} {'判读':<9} {'耗时':<8} 结论")
     print("-" * 96)
     for n, rc, s, w, t, hw, hs, cd in rows:
-        mark = "✓" if rc == 0 else "✗"
+        mark = "✓" if rc == 0 else ("⋯" if rc == RC_PARTIAL else "✗")
         tag = ("WARN" if hw else "") + ("+SKIP" if hs else "")
         print(f"{n:<24} {mark} {rc:<5} {tag:<9} {s:>6.1f}s  {(cd if rc != 0 else t)}")
     print("=" * 96)
@@ -1537,6 +1674,11 @@ def main() -> int:
     if warned:
         print(f"\n⚠️ {len(warned)} 个域报 WARN（rc=0，按契约不算失败）：{', '.join(warned)}")
         print("   —— 判读行含 WARN/SKIP，请逐条看明细；要让它变红加 --fail-on-warn")
+    if partial:
+        # 2026-10-27（DEF-20261026-23 ②）：**未跑完 ≠ 失败**，但**也不是成功**（不返回 0）。
+        print(f"\n⋯ {len(partial)} 个域**未跑完**（rc=4 PARTIAL，不是失败）："
+              f"{', '.join(n for n, _, _ in partial)}")
+        print("   —— 处置：等下一轮续跑即可；门禁整体返回 **4**（不是 0：没跑完不许报成功）")
     if failed:
         print(f"\n失败 {len(failed)} 个域 —— 输出尾部：")
         for n, rc, out in failed:
@@ -1546,6 +1688,8 @@ def main() -> int:
     if a.fail_on_warn and warned:
         print(f"\n--fail-on-warn：{len(warned)} 个域报 WARN ⇒ 判失败")
         return 1
+    if partial:
+        return RC_PARTIAL
     print("全部门禁通过 ✓" + (f"（其中 {len(warned)} 个域 WARN，见上）" if warned else ""))
     return 0
 
