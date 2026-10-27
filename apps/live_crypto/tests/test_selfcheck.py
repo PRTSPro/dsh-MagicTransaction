@@ -81,11 +81,47 @@ def main() -> int:
         check_("S4 C2 缺失判红", not m["C2"]["ok"], m["C2"]["detail"])
         check_("S4 C3 缺失判红", not m["C3"]["ok"], m["C3"]["detail"])
 
-    print("=== S5 判据齐全（六条都出现）===")
+    print("=== S5 判据齐全（C1~C7 都出现）===")
     with tempfile.TemporaryDirectory() as d:
         sd = _mkstate(Path(d), last_bar_ms=now, reconcile={"zero_anomaly": True})
         ids = {c["id"] for c in check(sd, now_ms=now)["checks"]}
-        check_("S5 含 C1~C6", ids >= {"C1", "C2", "C3", "C4", "C5", "C6"}, f"实际 {sorted(ids)}")
+        check_("S5 含 C1~C7", ids >= {"C1", "C2", "C3", "C4", "C5", "C6", "C7"},
+              f"实际 {sorted(ids)}")
+
+    print("=== S6 C7：有信号但一单没下 ⇒ 必红（2026-10-27 老板令加）===")
+    import json as _json
+
+    import apps.live_crypto.selfcheck as _sc
+
+    def _mk_rounds(recs) -> Path:
+        d = Path(tempfile.mkdtemp())
+        (d / "magic_last_bar").write_text("1792921500000", encoding="utf-8")
+        (d / "magic_rounds.jsonl").write_text(
+            "\n".join(_json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+        return d
+
+    ok1, _ = _sc._check_signal_no_fill(_mk_rounds([
+        {"ts": "t", "targets": 3, "placed": 0, "rejected": 3, "failed": 0,
+         "exec_on": True, "dry": False}]))
+    check_("S6 有目标但 placed=0 ⇒ 红", not ok1)
+
+    ok2, _ = _sc._check_signal_no_fill(_mk_rounds([
+        {"ts": "t", "targets": 3, "placed": 3, "exec_on": True, "dry": False}]))
+    check_("S6 有目标且已下单 ⇒ 绿", ok2)
+
+    ok3, _ = _sc._check_signal_no_fill(_mk_rounds([
+        {"ts": "t", "targets": 3, "placed": 0, "exec_on": True, "dry": True}]))
+    check_("S6 只算不下（dry）⇒ 绿", ok3)
+
+    ok4, _ = _sc._check_signal_no_fill(_mk_rounds([
+        {"ts": "t", "targets": 3, "placed": 0, "exec_on": False, "dry": False}]))
+    check_("S6 EXEC=off ⇒ 绿（安全态不算故障）", ok4)
+
+    # 判据缺失不许静默放过：引擎在跑（有 magic_last_bar）却没有明细 ⇒ 红
+    d5 = Path(tempfile.mkdtemp())
+    (d5 / "magic_last_bar").write_text("1792921500000", encoding="utf-8")
+    ok5, _ = _sc._check_signal_no_fill(d5)
+    check_("S6 引擎在跑但缺明细 ⇒ 红（不许静默放过）", not ok5)
 
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1

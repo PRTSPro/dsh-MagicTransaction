@@ -45,6 +45,8 @@ bars(实时 5m) → StrategyContext → strategy.signals(ctx) → decisions
 """
 from __future__ import annotations
 
+from .intraday import _iso  # noqa: E402  —— 时间戳格式化复用同一份实现，避免两处漂移
+
 import argparse
 import json
 import os
@@ -325,8 +327,54 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                        seconds=time.time() - t0)
     except Exception:                                   # noqa: BLE001
         pass
+    _append_round_log(st, out, cur_bar_ms=cur_bar_ms, exec_on=exec_on, dry_run=dry_run)
     out["seconds"] = round(time.time() - t0, 2)
     return out
+
+
+#: 每轮摘要留多少条（滚动；够 `selfcheck` 的 C7 回看最近若干轮即可）
+ROUND_LOG_MAX = 500
+
+
+def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
+                      exec_on: bool, dry_run: bool) -> None:
+    """把本轮**关键指标**追加到 `<state>/magic_rounds.jsonl`（滚动保留 `ROUND_LOG_MAX` 条）。
+
+    ## 为什么要这个文件（2026-10-27 老板令「加一条判据」）
+
+    台账 `runs` 表按 `(date, strategy)` **去重**（一天只留最后一条）⇒ 无法回答
+    「这一天里有没有出现过『有信号但一单没下』」。而这类**静默失败**正是本项目
+    踩过的病（10-24 那笔到期平仓连错 96 次、日志全绿）。
+    ⇒ 每轮落一条明细，交给 `selfcheck` 的 **C7** 判。
+
+    字段刻意少而稳（只有能判死活的那些）：`ts/bar/targets/placed/rejected/failed/exec_on/dry`。
+    """
+    rec = {
+        "ts": _iso(int(time.time() * 1000)),
+        "bar": _iso(cur_bar_ms) if cur_bar_ms else None,
+        "strategy": out.get("strategy"),
+        "targets": len(out.get("targets") or {}),
+        "gross": out.get("gross"),
+        "placed": len((out.get("exec") or {}).get("placed") or []),
+        "rejected": len((out.get("exec") or {}).get("rejected") or []),
+        "failed": len((out.get("exec") or {}).get("failed") or []),
+        "exec_on": bool(exec_on),
+        "dry": bool(dry_run or not exec_on),
+        "reconcile": ((out.get("reconcile") or {}).get("verdict")
+                      if isinstance(out.get("reconcile"), dict) else None),
+    }
+    path = st / "magic_rounds.jsonl"
+    try:
+        lines = []
+        if path.exists():
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines.append(json.dumps(rec, ensure_ascii=False))
+        path.write_text("\n".join(lines[-ROUND_LOG_MAX:]) + "\n", encoding="utf-8")
+    except Exception as e:                              # noqa: BLE001
+        # 🔴 **不许全静默**（2026-10-27 自查）：`selfcheck` 的 C7 判据**完全依赖**这个文件，
+        #    写失败若一声不响 ⇒ C7 会退化成"无明细"或"看到旧数据"。
+        #    不阻断交易（明细是观测，不是业务），但必须留痕。
+        print(f"[warn] magic_rounds.jsonl 写入失败：{type(e).__name__}: {e}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -100,6 +100,15 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
     except Exception as e:                                # noqa: BLE001
         add("C3", "对账", False, f"读不到 {rec_file}：{type(e).__name__}: {e}")
 
+    # ── C7 有信号但一单没下（2026-10-27 老板令加；防 10-24 那类静默失败）──
+    # 🔴 **放在台账分支之前**：C7 只读 `<state>/magic_rounds.jsonl`，**不依赖台账**。
+    #    原先写在台账 `try` 块里 ⇒ 台账打不开时第 117 行直接 return，C7 **整个消失**，
+    #    而 `all()` 只看存在的判据 ⇒ 又变成"判据缺失静默放过"（S5 抓到，2026-10-27）。
+    try:
+        add("C7", "信号未落单", *_check_signal_no_fill(sd, lookback=_c7_lookback()))
+    except Exception as e:                                # noqa: BLE001
+        add("C7", "信号未落单", False, f"无法判定：{type(e).__name__}: {str(e)[:80]}")
+
     # ── 台账相关 C1 / C4 / C5 / C6 ──
     lp = _ledger_path()
     con = None
@@ -189,6 +198,66 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
     ok = all(c["ok"] for c in out)
     return {"ok": ok, "checks": out, "state_dir": str(sd), "ledger": str(lp),
             "now": _iso(now)}
+
+
+def _c7_lookback() -> int:
+    """C7 回看多少轮（缺省 30 轮 ≈ 30 分钟@60s 调度）。"""
+    try:
+        return max(1, int(os.environ.get("ADATA_SELFCHECK_C7_LOOKBACK") or 30))
+    except ValueError:
+        return 30
+
+
+def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool, str]:
+    """C7：最近 `lookback` 轮里，**出现过目标>0 却一单没下**（且 exec 开着）⇒ 红。
+
+    ## 这条判的是哪类病（老板 2026-10-27 令）
+
+    「策略算出目标 → 引擎却什么都没做 → 日志全绿」是**本项目反复踩的静默失败**：
+    10-24 那笔到期平仓连错 96 次（日志只显示 `expiry None → None`）、
+    以及更早的"信号出了但风控全拒"。C1~C6 都抓不到这类 —— 它们只看基础设施，
+    不看"**业务结果**"。
+
+    数据源 = `<state>/magic_rounds.jsonl`（`magic.py` 每轮落一条明细；
+    台账 `runs` 按天去重，回答不了这个问题）。
+
+    判红条件（三条同时成立）：
+      ① `targets > 0`（策略确实算出了目标）；
+      ② `placed == 0`（一单没下）；
+      ③ `exec_on == true` 且 `dry == false`（不是"只算不下"的安全态）。
+    `rejected`/`failed` 只用于**说清原因**，不参与判定 —— 目标是"没落地"这件事本身。
+    """
+    path = state_dir / "magic_rounds.jsonl"
+    if not path.exists():
+        # 文件不存在：如果根本没跑过 magic 引擎（无 magic_last_bar），这不算错；
+        # 跑了却没有明细 ⇒ 无法判定 ⇒ **报红**（判据缺失不许静默放过）。
+        if not (state_dir / "magic_last_bar").exists():
+            return True, "未启用 magic 引擎（无 magic_rounds.jsonl / magic_last_bar）"
+        return False, "magic 引擎在跑但缺 magic_rounds.jsonl ⇒ 无法判定（不许静默放过）"
+    try:
+        lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        recs = [json.loads(ln) for ln in lines[-lookback:]]
+    except Exception as e:                                # noqa: BLE001
+        return False, f"magic_rounds.jsonl 读不懂：{type(e).__name__}: {str(e)[:60]}"
+
+    bad = []
+    for r in recs:
+        if int(r.get("targets") or 0) <= 0:
+            continue
+        if int(r.get("placed") or 0) > 0:
+            continue
+        if not r.get("exec_on") or r.get("dry"):
+            continue
+        bad.append(r)
+
+    if not bad:
+        n_with_sig = sum(1 for r in recs if int(r.get("targets") or 0) > 0)
+        return True, (f"最近 {len(recs)} 轮：有信号 {n_with_sig} 轮，均已落单或属只算不下"
+                      if recs else "无明细")
+    r = bad[-1]
+    return False, (f"最近 {len(recs)} 轮里有 {len(bad)} 轮「有目标但 0 下单」"
+                   f"（最近一次 {r.get('ts')}：目标 {r.get('targets')} 只、"
+                   f"placed=0、rejected={r.get('rejected')}、failed={r.get('failed')}）")
 
 
 def main(argv: list[str] | None = None) -> int:
