@@ -127,6 +127,14 @@ GATES = [
      str(ROOT / "scripts" / "v2"), "任何操作不得让系统内存 >85%（老板 2026-10-14 定，全系统适用）", True),
     ("数据层质检 T1~T10", [str(ROOT / "scripts" / "v2" / "质检" / "run_all.py"), "--no-archive"],
      str(ROOT / "scripts" / "v2" / "质检"), "结构/对账/质量/因子/业务/指标/指数/缺口/口径/统计", False),
+    # 🔴 2026-10-27（DEF-20261026-35）：**待处理日全集**。
+    #    起因：`md_tools status` 的中段缺日只扫最近 2 个月（改了全历史 ⇒ 实测 29.5s，
+    #    秒级面板背不动），而 `build-biz --auto` 的 P 集合是**全历史** ⇒ 同一件事两个口径
+    #    （"status 绿、build-biz 还有活"）。本条用**非归档月的全历史日文件** vs `biz.import_log`
+    #    对账（0.8s；归档月跳过=已知限制，`--archived` 才读 213 个包、分钟级、一次性用）。
+    ("待处理日全集", [str(ROOT / "scripts" / "v2" / "质检" / "待处理日全集.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "非归档月全历史：事实层日文件 − import_log（与 build-biz --auto 的 P 集合同源）", True),
     ("池库体检", [str(ROOT / "scripts" / "v2" / "质检" / "池库体检.py")],
      str(ROOT / "scripts" / "v2" / "质检"), "pit 真伪/区间守恒/顶段断崖断言", True),
     ("加密域质检", [str(ROOT / "scripts" / "v2" / "质检" / "加密质检.py")],

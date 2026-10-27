@@ -570,6 +570,16 @@ fn sec_biz(basis_fact: Option<&str>) -> Section {
     };
     let mut missing_days: Vec<String> = Vec::new();
     if !latest.is_empty() {
+        // 🔴 DEF-20261026-35（2026-10-27）：**故意保留"最近 2 个月"**。
+        //
+        // 试过改成全历史（`usize::MAX`），实测 **status 从秒级变成 29.5s**（215 个月目录 /
+        // 4300+ 目录项，在 D 盘上逐月 `read_dir` 并不便宜）—— 而 `status` 是秒级面板，
+        // 被多个计划任务与门禁频繁调用，29s 不可接受（先把看门的人逼走，比看不见更糟）。
+        //
+        // ⇒ 口径分工：**status 只看近 2 个月**（够它回答"最近有没有断"）；
+        //   **全历史缺口由门禁域「待处理日全集」判**（`scripts\v2\质检\待处理日全集.py`，
+        //   与 `build-biz --auto` 的 P 集合同源，同一个判据只写一份）。
+        //   归档月仍跳过（有 `data.parquet` 时没有日文件可比 —— 已知限制，见单 §5）。
         missing_days = fact_missing_days(&conn, 2).unwrap_or_default();
     }
     if !missing_days.is_empty() {
