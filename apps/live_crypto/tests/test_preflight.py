@@ -65,8 +65,11 @@ def test_tradable():
     # 🔴 P5（池数据）在**没有 lake 的环境**（容器/干净克隆）里恒为 unknown ⇒ 会把结论压成
     #    unknown。本用例验的是"状态机"，不该依赖宿主有没有数据湖 —— 2026-10-28 在镜像里
     #    跑出 16/1 红，就是这条没桩住（宿主绿、容器红）。
-    orig_p5 = P.check_pool_data
+    orig_p5, orig_p7 = P.check_pool_data, P.check_strategy_vs_limits
     P.check_pool_data = lambda now_ms: P._ok("P5 池数据", "桩：100%")
+    # P7 也桩：它读**真实策略文件 + 真实限额**，而本组验的是状态机
+    # （2026-10-28：真跑 P7 会把 A4 压成 blocked —— 那个 blocked 是真的，但不属于本组）
+    P.check_strategy_vs_limits = lambda: P._ok("P7 权重自洽", "桩：自洽")
     with tempfile.TemporaryDirectory() as d:
         st = mkstate(Path(d))
         os.environ["ADATA_CRYPTO_EXEC"] = "on"
@@ -76,7 +79,7 @@ def test_tradable():
             res = P.preflight(state=st)
         finally:
             os.environ.pop("ADATA_CRYPTO_EXEC", None)
-        P.check_pool_data = orig_p5
+        P.check_pool_data, P.check_strategy_vs_limits = orig_p5, orig_p7
         m = ids(res)
         chk("A1 P1 风控档 ok", m["P1 风控档"]["state"], "ok")
         chk("A2 P3 bar 闸 ok", m["P3 bar 闸"]["state"], "ok")
@@ -146,7 +149,9 @@ def test_unknown_is_not_tradable():
         chk("C2 结论不是 tradable", res["verdict"] != "tradable", True)
     # 直接构造 unknown：把 P5 的查库打断（模拟"lake 不可用"）
     orig = P.check_pool_data
+    orig_p7c = P.check_strategy_vs_limits
     P.check_pool_data = lambda now_ms: P._unknown("P5 池数据", "模拟不可用")
+    P.check_strategy_vs_limits = lambda: P._ok("P7 权重自洽", "桩：自洽")
     try:
         with tempfile.TemporaryDirectory() as d:
             os.environ["ADATA_CRYPTO_EXEC"] = "on"
@@ -160,7 +165,7 @@ def test_unknown_is_not_tradable():
             chk("C5 unknown 被单列出来（没被吞）",
                 [u["id"] for u in res["unknown"]], ["P5 池数据"])
     finally:
-        P.check_pool_data = orig
+        P.check_pool_data, P.check_strategy_vs_limits = orig, orig_p7c
 
 
 def test_strategy_source():
@@ -179,11 +184,40 @@ def test_strategy_source():
             c["legs"], 2)
 
 
+def test_strategy_vs_limits():
+    print("=== E 策略权重 × 限额自洽（P7）===")
+    import os
+
+    magic = str(Path(__file__).resolve().parents[3] / "apps" / "strategy" / "examples"
+                / "crypto" / "crypto_magic_r1_b.py")
+    old_s = os.environ.get("ADATA_CRYPTO_STRATEGY_FILE")
+    old_p = os.environ.get("ADATA_RISK_PROFILE")
+    try:
+        os.environ["ADATA_CRYPTO_STRATEGY_FILE"] = magic
+        os.environ["ADATA_RISK_PROFILE"] = "conservative"
+        c = P.check_strategy_vs_limits()
+        # 保守档：单笔 2000 / 权益基数 10000 ⇒ 单腿最多 0.20，而策略要 0.45 ⇒ 必须红
+        chk("E1 保守档下 magic_r1_b 权重超限 ⇒ 阻塞", c["state"], "blocked")
+        chk("E2 报出『每一张开仓单都会被拒』", "R_NOTIONAL" in c["detail"], True)
+        chk("E3 报出杠杆不一致 2x vs 1x", "层杠杆 2" in c["detail"], True)
+        chk("E4 明确两类修法都要老板拍板", "拍板" in c["detail"], True)
+    finally:
+        if old_s is None:
+            os.environ.pop("ADATA_CRYPTO_STRATEGY_FILE", None)
+        else:
+            os.environ["ADATA_CRYPTO_STRATEGY_FILE"] = old_s
+        if old_p is None:
+            os.environ.pop("ADATA_RISK_PROFILE", None)
+        else:
+            os.environ["ADATA_RISK_PROFILE"] = old_p
+
+
 def main() -> int:
     test_tradable()
     test_blockers()
     test_unknown_is_not_tradable()
     test_strategy_source()
+    test_strategy_vs_limits()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 

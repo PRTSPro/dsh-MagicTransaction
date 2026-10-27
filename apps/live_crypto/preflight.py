@@ -191,6 +191,48 @@ def check_strategy() -> dict:
                strategy=spec.get("name"), legs=legs)
 
 
+def check_strategy_vs_limits() -> dict:
+    """P7 策略权重 / 杠杆 与风控限额**自洽**（2026-10-28）。
+
+    核心一句：**单腿权重 × 权益 不能超过单笔名义上限**，否则每一张开仓单都会被拒，
+    而现象只是"引擎在跑、日志全绿、就是不交易"。
+    """
+    try:
+        from .intraday import load_spec                            # noqa: PLC0415
+
+        spec = load_spec(None)
+        legs = spec.get("layers") or {}
+        if not legs:
+            return _unknown("P7 权重自洽", "策略没有 layers 声明，判不了")
+        from .risk import load_limits_for_trading                   # noqa: PLC0415
+
+        prof = (os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip().lower()
+        env = (os.environ.get("BINANCE_ENV") or "testnet").strip().lower()
+        lim = load_limits_for_trading(env, prof)
+    except Exception as e:                                         # noqa: BLE001
+        return _unknown("P7 权重自洽", f"判不了（{type(e).__name__}: {str(e)[:80]}）")
+
+    max_w = max(float((v or {}).get("weight") or 0) for v in legs.values())
+    max_lev = max(float((v or {}).get("lev") or 1) for v in legs.values())
+    # 权益按**上限**算（这是最乐观的假设：真账户更小 ⇒ 可表达的权重更小）
+    expressible = (lim.max_notional / lim.equity_cap) if lim.equity_cap > 0 else 0.0
+    detail = (f"{spec.get('name')}｜最大腿权重 {max_w:g}｜层杠杆 {max_lev:g}｜"
+              f"限额 单笔≤{lim.max_notional:g} 权益基数≤{lim.equity_cap:g} "
+              f"杠杆≤{lim.max_leverage:g} ⇒ 单腿最多能表达 {expressible:.3f}")
+    bad = []
+    if max_w > expressible + 1e-9:
+        bad.append(f"权重 {max_w:g} > 可表达 {expressible:.3f}"
+                   f"（单腿名义 {max_w * lim.equity_cap:.0f} > 上限 {lim.max_notional:g}）"
+                   f"⇒ **每一张开仓单都会被 R_NOTIONAL 拒**")
+    if max_lev > lim.max_leverage + 1e-9:
+        bad.append(f"层杠杆 {max_lev:g} > 限额 {lim.max_leverage:g}"
+                   f"⇒ 策略按 {max_lev:g}x 下注，风控只允许 {lim.max_leverage:g}x")
+    if bad:
+        return _bad("P7 权重自洽", detail + "｜" + "；".join(bad)
+                    + "｜修法二选一（**均属改生产约束，须老板拍板**）：抬限额 或 降策略权重")
+    return _ok("P7 权重自洽", detail)
+
+
 def preflight(*, state: Path | None = None, now_ms: int | None = None,
               strict: bool = False) -> dict:
     """跑全部检查，返回 `{verdict, blockers, checks}`。**纯只读**。"""
@@ -204,6 +246,7 @@ def preflight(*, state: Path | None = None, now_ms: int | None = None,
         check_reconcile(st),
         check_pool_data(now),
         check_strategy(),
+        check_strategy_vs_limits(),
     ]
     blockers = [c for c in checks if c["state"] == "blocked"]
     unknowns = [c for c in checks if c["state"] == "unknown"]
