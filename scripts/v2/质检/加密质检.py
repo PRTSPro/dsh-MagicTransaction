@@ -1412,6 +1412,77 @@ def c12_raw_lake(con, rep: Report, *, wmax: dict | None = None, raw_root=None) -
                 "FAIL" if fresh else ("WARN" if ghost else "PASS"), det)
 
 
+# ---------------------------------------------------------------- C13 日更 c1 推进量
+#
+# 🔴 2026-10-27 新增（缺陷单 DEF-20261027-08）：**「永远未跑完」在判据里是盲区**。
+#   现场：小时链 `--phase crypto` 每轮 1442s / 3054 请求，结论写「未跑完（下轮续，非失败）」，
+#   连续 ≥24 小时 rc=1 而日志里 **0 条 ERROR** ⇒ 计划任务红、日志绿，谁看谁糊涂；
+#   而 `ducklake_crypto` 的 1h/4h/8h 停在 4 天前 —— **"一直在续"和"根本没动"读数上不可区分**。
+#   ⇒ 本条读**日更机械自己的台账**（`_state\日更\机械_crypto_*.json`），看 c1 的**完成量**有没有前进。
+#   ⚠️ 它不是"再看一眼库内水位"（那是 C11，锚在库里，全库一起停时会互相印证为绿）。
+
+C13_ROUNDS = 6          # 回看最近 N 轮小时链
+C13_STALL = 3           # 连续 N 轮完成量不增 ⇒ FAIL（"续跑"必须真前进）
+
+
+def c1_progress(rounds: int = C13_ROUNDS, root=None) -> dict:
+    """从日更台账取最近 `rounds` 轮 c1 的完成量 ⇒ `{"rows":[(ts, n_rows, n_files)], "note":str}`。
+
+    口径：`n_rows` 取台账 tail 里的 `rows=`（加密日更 `--raw-only` 的收尾行），
+    `n_files` 取「原始层 N 份文件」。两者都是**单调应增**的量；取不到就给 None（不编数）。
+    读不到台账目录（路径变了）⇒ 返回空表，调用侧记 SKIP 并说明 —— **不当通过**。
+    """
+    import glob                                                    # noqa: PLC0415
+    import re                                                      # noqa: PLC0415
+    from pathlib import Path as _P                                 # noqa: PLC0415
+    base = root or (_P(__file__).resolve().parents[3] / "_state" / "日更")
+    files = sorted(glob.glob(str(_P(base) / "机械_crypto_*.json")))
+    out: list = []
+    pat_rows = re.compile(r"rows=(\d+)")
+    pat_files = re.compile(r"原始层\s*(\d+)\s*份文件")
+    for f in files[-rounds:]:
+        try:
+            import json                                            # noqa: PLC0415
+            d = json.loads(_P(f).read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        step = next((s for s in (d.get("steps") or []) if s.get("id") == "c1"), None)
+        tail = " ".join((step or {}).get("tail") or [])
+        m1, m2 = pat_rows.search(tail), pat_files.search(tail)
+        out.append((str(d.get("started") or "")[:19],
+                    int(m1.group(1)) if m1 else None,
+                    int(m2.group(1)) if m2 else None))
+    return {"rows": out, "dir": str(base)}
+
+
+def c13_c1_progress(rep: Report, *, rounds: int = C13_ROUNDS, stall: int = C13_STALL,
+                    root=None) -> None:
+    """C13：连续 `stall` 轮 c1 的完成量不增 ⇒ FAIL（"下轮续"必须真的在推进）。
+
+    三态：
+    - 台账 < 2 份 或 全取不到 rows ⇒ **SKIP**（说明读不到，不当通过）；
+    - 最近 `stall` 轮 rows **完全相同**（且不为 0）⇒ **FAIL**，点名那几轮的 ts 与读数；
+    - 其余 ⇒ PASS，并把最近几轮的 rows 打进 det（供人眼看趋势）。
+    """
+    prog = c1_progress(rounds=rounds, root=root)
+    rows = [r for r in prog["rows"] if r[1] is not None]
+    if len(rows) < 2:
+        rep.add("C13", "日更 c1 推进量", "SKIP",
+                f"读不到足够的日更台账（{prog['dir']}，取到 {len(prog['rows'])} 份、"
+                f"其中带 rows 的 {len(rows)} 份）—— 不当通过")
+        return
+    tail_n = rows[-stall:] if len(rows) >= stall else rows
+    vals = [r[1] for r in tail_n]
+    det = "最近 " + " / ".join(f"{r[0][5:16]} rows={r[1]}" for r in rows[-4:])
+    if len(vals) >= 2 and len(set(vals)) == 1 and vals[0] > 0:
+        rep.add("C13", "日更 c1 推进量", "FAIL",
+                f"连续 {len(vals)} 轮 c1 完成量**完全相同**（rows={vals[0]}）⇒ 「下轮续」没在推进，"
+                f"小时链在空转。{det}｜处置：看 c1 的 `--budget`/步骤超时是否错配"
+                f"（`日更机械.py:1543-1547`：--budget 400 按数据集 × ~10 个 > 步骤超时 3000s）")
+        return
+    rep.add("C13", "日更 c1 推进量", "PASS", det)
+
+
 # ---------------------------------------------------------------- C5 统计类内部一致
 
 def c5_internal(con, rep: Report) -> None:
@@ -2751,6 +2822,10 @@ def main(argv: list) -> int:
     # C11 与 C7 的锚都在库内（库整体停更时互相印证为绿），本条是唯一的外部锚。
     rep.step("c12_raw_lake", c12_raw_lake, con, rep, wmax=_wm,
              cid="C12", cname="原始层→库 对账")
+    # C13（2026-10-27，DEF-20261027-08）：**读日更台账**看 c1 有没有真在推进 ——
+    # C11/C12 的锚都在"数据在哪"，本条看"任务在不在动"（"永远未跑完"是判据盲区）。
+    rep.step("c13_c1_progress", c13_c1_progress, rep,
+             cid="C13", cname="日更 c1 推进量")
     if online:
         rep.step("c8_online", c8_online, con, rep, symbols, seed, funding_n,
                  cid="C8", cname="抽样对拍")

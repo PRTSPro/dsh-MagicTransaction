@@ -352,7 +352,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 
 ## 环境与运行
 
-- 解释器：`E:\A-data\.venv\Scripts\python.exe`（v2 配方统一用 `%PY%`）
+- 解释器：`E:\A-data\.venv\Scripts\python.exe`（v2 配方统一用 `%PY%`）；🔴 **但 10 条计划任务/日更链走 `C:\adata-venv\Scripts\python.exe`**（老板 2026-10-27：日更要写 `D:\A-data\`，E 盘环境写 D 盘被 ACL 拒 ⇒ 环境挂 C 盘拿用户级权限；改日更脚本按它验，别假设与 `.venv` 等价）
 - 代理环境变量 `HTTP_PROXY/HTTPS_PROXY` 本机不可用 → 脚本已内置清空；requests 还会读注册表代理，
   故 https 请求必须 `Session().trust_env = False`（见 SKILL.md 铁律 1）
 - 全部脚本使用 `E:\A-data` 内的**绝对路径**，可在任意工作目录运行
