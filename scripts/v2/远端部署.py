@@ -173,6 +173,17 @@ def cmd_ssh(a) -> int:
 
 def cmd_put(a) -> int:
     import time
+    # 🔴 MSYS/git-bash 会把**看起来像 POSIX 绝对路径的命令行参数**改写成 Windows 路径：
+    #    实测 `--remote-dir /srv/adata` 传到 python 里变成
+    #    `C:/Users/…/bash-win32-x64/srv/adata` ⇒ `mkdir -p` 在服务器家目录下建了个 `C:` 目录、
+    #    文件传到那儿去了，而 sftp.put **照样报成功**（"传上去了"是假的，2026-10-28 实测）。
+    #    ⇒ 长得像 Windows 路径就直接拒，要求设 MSYS_NO_PATHCONV=1 或改用 ssh + 引号 heredoc。
+    _rd = str(getattr(a, "remote_dir", "") or "")
+    if not _rd.startswith("/") and (":" in _rd[:3] or "\\" in _rd):
+        return _fail("bad_args",
+                     f"--remote-dir 被 shell 改写成 Windows 路径（{_rd[:60]}…）⇒ 拒执行。"
+                     f"处置：在 bash/MSYS 下加 MSYS_NO_PATHCONV=1，或改用 ssh + 引号 heredoc",
+                     a.json, 2)
     cfg = _cfg()
     files = [Path(x) for x in a.files]
     for f in files:

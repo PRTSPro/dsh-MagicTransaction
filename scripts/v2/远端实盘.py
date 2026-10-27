@@ -49,6 +49,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -242,7 +243,9 @@ def cmd_deploy(a) -> int:
             return _fail("remote deploy", "bad_args",
                          "--role both 需要 --no-upload（两镜像上传请分两次跑，"
                          "避免一次 2GB+ 传输中断全废）", a.json, 2)
-        tar = f"{images[0]}-{a.version}.tar"
+        # 🔴 镜像 tar 放**临时目录**、成功即删（2026-10-28）：原先写在仓库根，
+        #    每次部署留一个 1.2GB 的 tar（两次部署就 2.4GB），而且它不会被 git 忽略。
+        tar = os.path.join(tempfile.gettempdir(), f"{images[0]}-{a.version}.tar")
         steps.append(("save", ["docker", "save", "-o", tar, f"{images[0]}:{a.version}"]))
         steps.append(("scp", ["scp", "-P", str(cfg["port"]),
                               *(["-i", str(cfg["key"])] if cfg.get("key") else []),
@@ -276,6 +279,11 @@ def cmd_deploy(a) -> int:
             _emit("remote deploy", {"ok": False, "failed_at": name, "steps": log}, a.json)
             return 1
     _audit("deploy", {"version": a.version, "roles": roles}, 0)
+    if not a.no_upload:
+        try:
+            os.unlink(tar)                       # 上传完就删，别在磁盘上留 1.2GB
+        except OSError:
+            pass
     _emit("remote deploy", {"ok": True, "version": a.version, "steps": log}, a.json,
           f"✓ 已部署 {a.version}（{len(log)} 步全绿）")
     return 0

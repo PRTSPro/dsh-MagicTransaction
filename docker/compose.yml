@@ -34,6 +34,8 @@ services:
       #    找 `/srv/adata/state/live.duckdb`（不存在）⇒ 一上线就报 unhealthy（2026-10-23 实测）。
       #    `environment` 优先级高于 `env_file`，这里改写回容器内路径。
       ADATA_STATE_DIR: /state
+      # 镜像版本传进容器：`version.json` 靠它回答"跑的是哪版"（2026-10-28）
+      ADATA_VERSION: ${ADATA_VERSION:-latest}
       ADATA_DATA_DIR: /data
       # 🔴 代码根 ≠ 数据根：代码在镜像 /opt/adata（只读），最小数据集在卷 /data/lakes
       #    （`lakedb.LAKE_ROOT`，2026-10-23 新增；不设它容器会去读镜像里的空 lake）
@@ -72,6 +74,8 @@ services:
       ADATA_ROOT: /opt/adata
       # 同 ashare：`.env` 里的同名变量是宿主路径（给 volume 用），容器内必须改写
       ADATA_STATE_DIR: /state
+      # 镜像版本传进容器：`version.json` 靠它回答"跑的是哪版"（2026-10-28）
+      ADATA_VERSION: ${ADATA_VERSION:-latest}
       ADATA_DATA_DIR: /data
       # 加密域数据面：`ducklake_crypto`（kline 1d + funding，57MB）与 A 股**同一 lake 根**
       ADATA_LAKE_ROOT: /data/lakes

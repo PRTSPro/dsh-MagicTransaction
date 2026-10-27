@@ -63,7 +63,13 @@ def record_start(role: str, *, image: str | None = None, git_sha: str | None = N
     rec = {
         "schema": SCHEMA,
         "role": role,
-        "image": image or os.environ.get("ADATA_IMAGE", "unknown"),
+        # 🔴 镜像名来源（2026-10-28）：`ADATA_IMAGE` 优先；否则用 `ADATA_VERSION` 按角色拼
+        #    （compose 里 `image: adata-live-<role>:${ADATA_VERSION}`）。都没有才是 `unknown`。
+        #    实测：容器里原先只传了 `ADATA_VERSION` 给 compose、**没传进容器**
+        #    ⇒ `version.json` 一直写 `unknown`，而这文件的唯一用途就是"回答跑的是哪版"。
+        "image": (image or os.environ.get("ADATA_IMAGE")
+                  or (f"adata-live-{role}:{os.environ['ADATA_VERSION']}"
+                      if os.environ.get("ADATA_VERSION") else "unknown")),
         "git_sha": git_sha or os.environ.get("ADATA_GIT_SHA", "unknown"),
         "git_dirty": git_dirty if git_dirty is not None
                      else os.environ.get("ADATA_GIT_DIRTY", "").lower() in ("1", "true", "yes"),
