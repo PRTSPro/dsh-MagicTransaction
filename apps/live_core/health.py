@@ -16,6 +16,14 @@ r"""health.py —— **容器级**健康检查（`docker healthcheck` 的载体�
 | H3 | 台账文件可**只读打开**并 `SELECT 1` | 文件在但库坏了 = 最危险的"假活" |
 | H4 | 心跳 `<state>/heartbeat.json` 新鲜（调度器在跑；`--max-beat-age` 内） | 进程活着但调度线程死了，Docker 看不见 |
 | H5（仅 crypto） | 最近一次对账文件存在且**不是** `anomalies` 状态 | 对不上账还报 healthy = 骗人 |
+| H6 | **业务面可查且非空**（ashare=`biz.day_adj`，crypto=`crypto.kline`） | 2026-10-27 实测事故：服务器 biz 湖的 `ducklake_data_file` **0 行**（catalog 里还硬绑着 Windows 路径 `E:/A-data/工作区/实盘容器化_20261023/_cryptolake/ducklake/data/`）⇒ `biz.day_adj` 查不到、`live daily` 每天崩，而 H1~H5 全绿 ⇒ 容器报 healthy（DEF-20261027-05）|
+
+### H6 判什么、不判什么（别又变成"数据恢复靠重启"）
+
+* **判**：业务湖**能不能查** + 目标表**有没有行** —— 这是**结构性**故障，日更延迟不会让它变红，
+  所以不会出现「数据没到 ⇒ unhealthy ⇒ docker 重启 ⇒ 数据还是没到」的循环。
+* **不判**：数据新鲜度/水位（"今天该不该出单"归 `live daily` 的守门 rc=1）。
+* 无湖环境（构建期冒烟、单元测试）用 `--no-business` 关掉。
 
 ## 退出码（docker healthcheck 只认 0/1）
 
@@ -127,8 +135,54 @@ def _check_reconcile(st: Path) -> str | None:
             f"n_anomalies={rec.get('n_anomalies')!r} —— 对不上账不许报 healthy")
 
 
+def judge_business(role: str, *, n_rows: int | None, err: str | None) -> str | None:
+    """H6 的**纯函数**判据（便于单测；不碰湖、不碰网络）。
+
+    `n_rows=None` + `err=None` ⇒ 未取到（缺依赖）⇒ 不判红（与 H3 的"没装 duckdb 就跳过"同口径）。
+    返回 None = 绿；返回字符串 = 红（写清是"查不了"还是"空表"）。
+    """
+    table = "biz.day_adj" if role == "ashare" else "crypto.kline"
+    if err:
+        return (f"H6 业务面**查不了**：{table} —— {err}"
+                f"（不是数据延迟，是湖/catalog/挂载的结构性故障）")
+    if n_rows is None:
+        return None
+    if n_rows <= 0:
+        return f"H6 业务表是**空表**：{table} = 0 行 ⇒ 业务 CLI 必然崩（部署最小数据集没进去）"
+    return None
+
+
+def _check_business(role: str) -> str | None:
+    """H6：业务湖能 attach + 目标表有行（DEF-20261027-05）。"""
+    try:
+        import duckdb
+    except ImportError:                                       # pragma: no cover
+        return judge_business(role, n_rows=None, err=None)     # 没装 duckdb ⇒ 不判红
+    lake = "biz" if role == "ashare" else "crypto"
+    table = "day_adj" if role == "ashare" else "kline"
+    err: str | None = None
+    n: int | None = None
+    try:
+        import lakedb                                       # 容器内 PYTHONPATH 已含 scripts/v2
+        con = duckdb.connect()
+        try:
+            con.execute("SET autoinstall_known_extensions=false;"
+                        " SET autoload_known_extensions=false")
+            lakedb.lake_attach(con, lake, ro=True, use=True)
+            n = int(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+        finally:
+            con.close()
+    except Exception as e:                                    # noqa: BLE001
+        msg = f"{type(e).__name__}: {e}"
+        low = msg.lower()
+        if "lock" in low or "being used" in low or "conflicting" in low:
+            return None                                       # 写者持锁：不判红（与 H3 同口径）
+        err = msg[:240]
+    return judge_business(role, n_rows=n, err=err)
+
+
 def check(role: str, state: Path | None = None, *, max_beat_age_s: float = 3600.0,
-          no_heartbeat: bool = False) -> int:
+          no_heartbeat: bool = False, no_business: bool = False) -> int:
     st = state or Path(os.environ.get("ADATA_STATE_DIR") or "/state")
     errs: list[str] = []
     ok: list[str] = []
@@ -169,6 +223,11 @@ def check(role: str, state: Path | None = None, *, max_beat_age_s: float = 3600.
         e = _check_reconcile(st)
         (errs if e else ok).append(e or "H5 最近对账零异常")
 
+    # H6 业务面（结构性：湖可查 + 目标表非空；新鲜度不归这里）
+    if not no_business:
+        e = _check_business(role)
+        (errs if e else ok).append(e or f"H6 业务面可查且非空（role={role}）")
+
     if errs:
         print(f"[{role}] 健康检查 FAIL（{len(errs)} 条）")
         return _fail(errs)
@@ -196,9 +255,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--state", default=None)
     ap.add_argument("--max-beat-age", type=float, default=3600.0, help="心跳过期阈值（秒）")
     ap.add_argument("--no-heartbeat", action="store_true", help="不判 H4（外部触发型角色）")
+    ap.add_argument("--no-business", action="store_true",
+                    help="不判 H6 业务面（无业务湖的环境：构建期冒烟/单测）")
     a = ap.parse_args(argv)
     st = Path(a.state) if a.state else None
-    return check(a.role, st, max_beat_age_s=a.max_beat_age, no_heartbeat=a.no_heartbeat)
+    return check(a.role, st, max_beat_age_s=a.max_beat_age, no_heartbeat=a.no_heartbeat,
+                 no_business=a.no_business)
 
 
 if __name__ == "__main__":

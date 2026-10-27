@@ -33,6 +33,10 @@ import argparse
 import json
 import subprocess
 import sys
+from pathlib import Path
+
+#: 仓库根（本文件在 `scripts\v2\质检\`，上溯三级）—— C7 要去 `_state\远端实盘.json` 读配置
+ROOT = Path(__file__).resolve().parents[3]
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -121,6 +125,84 @@ def help_flags(img: str, cmd: str = "/out/strategy backtest --help") -> set[str]
     return parse_flags(out) if rc == 0 else set()
 
 
+def classify_business(state: str, rows, detail: str = "") -> tuple[bool, str]:
+    """C7 的**纯函数**判据：服务器容器里的业务面是不是真的能用（DEF-20261027-05）。
+
+    `state` ∈ {ok, empty, error, skip}；返回 (是否算通过, 判读文案)。
+    🔴 `skip` 只在「本机没配置远端」时成立（开发机情形）；**配置了但连不上 = error = 判红**，
+    不许把"连不上"当成"没这项能力"。
+    """
+    if state == "ok":
+        return True, detail or f"服务器业务面可查（{rows} 行）"
+    if state == "skip":
+        return True, f"SKIP：{detail or '本机未配置远端实盘（_state/远端实盘.json 不存在）'}"
+    if state == "empty":
+        return False, (f"服务器业务表**空**（{rows} 行）—— {detail}"
+                       f"；`live daily` 每天会崩，先修数据面再谈容器健康")
+    return False, f"服务器业务面**查不了** —— {detail}"
+
+
+def remote_business(*, timeout: float = 150.0) -> dict:
+    """SSH 到服务器，在 A 股容器里查 `biz.day_adj` 的行数（只读）。
+
+    **为什么必须由门禁从外面查**：容器自己的 `docker healthcheck` 在 2026-10-27 那场事故里
+    报的是 `Up (healthy)` —— 因为它只看进程/卷，不看业务面。这道判据是外部视角的第二只眼。
+    """
+    cfg_path = ROOT / "_state" / "远端实盘.json"
+    if not cfg_path.exists():
+        return {"state": "skip", "rows": None,
+                "detail": f"未配置远端实盘（{cfg_path.name} 不存在）"}
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_remote_live", ROOT / "scripts" / "v2" / "远端实盘.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)                      # noqa: SLF001
+    except Exception as e:                                # noqa: BLE001
+        return {"state": "error", "rows": None, "detail": f"载入远端实盘.py 失败：{e}"}
+    try:
+        cfg = mod._load_cfg()                             # noqa: SLF001
+    except Exception as e:                                # noqa: BLE001
+        return {"state": "error", "rows": None, "detail": f"远端配置读不出：{e}"}
+    if not (cfg.get("host") and cfg.get("user")):
+        return {"state": "skip", "rows": None, "detail": "远端配置缺 host/user（fail-closed 不猜）"}
+    cname = cfg.get("ashare_container") or "adata-ashare"
+    probe = (
+        "import json,sys\n"
+        "try:\n"
+        " import duckdb\n"
+        " sys.path.insert(0,'/opt/adata/scripts/v2')\n"
+        " import lakedb\n"
+        " c=duckdb.connect()\n"
+        " c.execute('SET autoinstall_known_extensions=false; SET autoload_known_extensions=false')\n"
+        " lakedb.lake_attach(c,'biz',ro=True,use=True)\n"
+        " n=int(c.execute('SELECT count(*) FROM day_adj').fetchone()[0])\n"
+        " print(json.dumps({'ok':True,'rows':n}))\n"
+        "except Exception as e:\n"
+        " print(json.dumps({'ok':False,'err':type(e).__name__+': '+str(e)[:300]}))\n"
+    )
+    import shlex
+
+    cmd = f"docker exec {shlex.quote(cname)} python -c {shlex.quote(probe)}"
+    try:
+        p = mod._ssh(cfg, cmd, timeout=timeout)           # noqa: SLF001
+    except Exception as e:                                # noqa: BLE001
+        return {"state": "error", "rows": None, "detail": f"ssh 探测失败：{e}"}
+    out = (p.stdout or "").strip().splitlines()
+    if not out:
+        return {"state": "error", "rows": None,
+                "detail": f"容器内探测无输出（rc={p.returncode}）：{(p.stderr or '')[:200]}"}
+    try:
+        payload = json.loads(out[-1])
+    except Exception:                                     # noqa: BLE001
+        return {"state": "error", "rows": None, "detail": f"探测输出不是 JSON：{out[-1][:200]}"}
+    if not payload.get("ok"):
+        return {"state": "error", "rows": None, "detail": payload.get("err") or "未知错误"}
+    rows = int(payload.get("rows") or 0)
+    return {"state": "ok" if rows > 0 else "empty", "rows": rows,
+            "detail": f"{cname}.biz.day_adj = {rows} 行"}
+
+
 def probe(base_image: str = BASE_IMAGE) -> dict:
     out = {"checks": [], "skipped": False, "flags_base": [], "flags_runtime": {}}
 
@@ -162,6 +244,13 @@ def probe(base_image: str = BASE_IMAGE) -> dict:
             f"缺 {miss_rt}（该镜像用的是旧 base ⇒ 重建它）" if miss_rt else "全在")
         ok_o, why = classify_order(c_rt, created_base)
         chk(f"C6 {img} 不早于基础镜像", ok_o, why)
+
+    # C7 服务器业务面（DEF-20261027-05）：容器 healthy 但 biz.day_adj 0 行 ⇒ 必须判红
+    rb = remote_business()
+    ok_b, why_b = classify_business(rb["state"], rb.get("rows"), rb.get("detail", ""))
+    chk("C7 服务器业务面可查且非空", ok_b, why_b)
+    if rb["state"] == "skip":
+        out["remote_skipped"] = True
     return out
 
 
@@ -193,6 +282,18 @@ def _self_test() -> int:
     toks = parse_flags("--liq-order=first --market crypto -h, --help.")
     chk("⑧ `--foo=BAR` / `-h, --help.` 形态能解析",
         {"--liq-order", "--market", "--help"} <= toks, f"(toks={sorted(toks)})")
+
+    # ⑨~⑫ C7 业务面（DEF-20261027-05）：这四条就是 2026-10-27 现场的分类
+    chk("⑨ 有行 ⇒ 放行", classify_business("ok", 12345)[0])
+    ok_e, why_e = classify_business("empty", 0, "biz.day_adj")
+    chk("⑩ **空表 ⇒ 判红**（当日现场：容器 healthy 但 day_adj 0 行）",
+        (not ok_e) and ("空" in why_e), f"({why_e[:40]}…)")
+    ok_x, why_x = classify_business("error", None, "DATA_PATH 不匹配")
+    chk("⑪ **查不了 ⇒ 判红**（catalog 绑死 Windows 路径那类）",
+        (not ok_x) and ("查不了" in why_x), f"({why_x[:40]}…)")
+    ok_s, why_s = classify_business("skip", None, "未配置")
+    chk("⑫ 未配置远端 ⇒ SKIP 不判红（但判读行要写 SKIP）",
+        ok_s and why_s.startswith("SKIP"), why_s[:40])
 
     print("自检：" + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

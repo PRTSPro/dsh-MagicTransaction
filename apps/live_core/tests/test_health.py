@@ -64,7 +64,7 @@ def main() -> int:
         # ── health 全绿路径 ─────────────────────────────────────────
         make_ledger(st / "live.duckdb")
         health.beat(st, "t")
-        rc = health.check("ashare", st)
+        rc = health.check("ashare", st, no_business=True)
         chk("全绿 rc=0", rc, 0)
 
         # ── H1 role 不符（两个实盘状态卷混用）─────────────────────
@@ -103,7 +103,8 @@ def main() -> int:
         (st5 / "heartbeat.json").write_text(
             json.dumps({"ts": time.time() - 7200}), encoding="utf-8")
         chk("H4 心跳过期 ⇒ rc=1", health.check("ashare", st5, max_beat_age_s=3600), 1)
-        chk("H4 --no-heartbeat 可跳过", health.check("ashare", st5, no_heartbeat=True), 0)
+        chk("H4 --no-heartbeat 可跳过",
+            health.check("ashare", st5, no_heartbeat=True, no_business=True), 0)
 
         # ── H5 对账（仅 crypto）────────────────────────────────────
         st6 = tmp / "s6"
@@ -114,7 +115,7 @@ def main() -> int:
         chk("H5 未跑过对账 ⇒ rc=1", health.check("crypto", st6), 1)
         (st6 / "reconcile.json").write_text(
             json.dumps({"zero_anomaly": True, "verdict": "ZERO_ANOMALY"}), encoding="utf-8")
-        chk("H5 零异常 ⇒ rc=0", health.check("crypto", st6), 0)
+        chk("H5 零异常 ⇒ rc=0", health.check("crypto", st6, no_business=True), 0)
         (st6 / "reconcile.json").write_text(
             json.dumps({"zero_anomaly": False, "verdict": "ANOMALIES", "n_anomalies": 3}),
             encoding="utf-8")
@@ -122,7 +123,7 @@ def main() -> int:
 
         # ── ashare 不判 H5（不该被 crypto 的判据拖红）──────────────
         chk("ashare 无 reconcile 也 healthy",
-            health.check("ashare", st5, no_heartbeat=True), 0)
+            health.check("ashare", st5, no_heartbeat=True, no_business=True), 0)
 
         print(f"=== {_pass} PASS / {_fail} FAIL ===")
         return 1 if _fail else 0
