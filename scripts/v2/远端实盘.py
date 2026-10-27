@@ -245,15 +245,20 @@ def cmd_deploy(a) -> int:
                          "避免一次 2GB+ 传输中断全废）", a.json, 2)
         # 🔴 镜像 tar 放**临时目录**、成功即删（2026-10-28）：原先写在仓库根，
         #    每次部署留一个 1.2GB 的 tar（两次部署就 2.4GB），而且它不会被 git 忽略。
+        # ⚠️ `tar`（绝对路径）只给本机 save/scp 用；**远端命令里必须用 basename**
+        #    （2026-10-28 实测回归：把绝对 Windows 路径塞进 ssh 命令 ⇒ 反斜杠被吃、
+        #      远端变成 `open C:Users…tar: no such file`）。
         tar = os.path.join(tempfile.gettempdir(), f"{images[0]}-{a.version}.tar")
+        tar_name = os.path.basename(tar)
         steps.append(("save", ["docker", "save", "-o", tar, f"{images[0]}:{a.version}"]))
         steps.append(("scp", ["scp", "-P", str(cfg["port"]),
                               *(["-i", str(cfg["key"])] if cfg.get("key") else []),
-                              tar, f"{cfg['user']}@{cfg['host']}:{d}/"]))
+                              tar, f"{cfg['user']}@{cfg['host']}:{d}/{tar_name}"]))
         steps.append(("load", ["ssh", "-p", str(cfg["port"]),
                                *(["-i", str(cfg["key"])] if cfg.get("key") else []),
                                f"{cfg['user']}@{cfg['host']}",
-                               f"cd {shlex.quote(d)} && docker load -i {tar} && rm -f {tar}"]))
+                               f"cd {shlex.quote(d)} && docker load -i {tar_name} "
+                               f"&& rm -f {tar_name}"]))
     # 🔴 只 up 指定的 service（原先 `up -d` 会把另一个容器一起重启）
     steps.append(("up", ["ssh", "-p", str(cfg["port"]),
                          *(["-i", str(cfg["key"])] if cfg.get("key") else []),
