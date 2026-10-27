@@ -1572,6 +1572,14 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 if _mt.exists():
                     crypto_extra += ["--maint-tiers", str(_mt)]
                     break
+            else:
+                # 🔴 DEF-20261027-12（2026-10-27）：**缺真值表必须出声**（此前是静默跳过）。
+                # `报告\` 是 gitignore 的 ⇒ 在新 clone / git worktree / 拷到别的目录里跑时，
+                # 这两份真值文件不存在，档位静默退回引擎缺省 ⇒ 同一份代码两个目录读数差 ~3%
+                # （实测 total_return 0.020521 vs 0.021108，各自稳定）。只告警、不改行为。
+                print(f"[crypto] ⚠️ 缺维持保证金真值表：{_mtd / 'mmr_tiers_binance.json'} 不存在 ⇒ "
+                      f"档位退回**引擎缺省**，本 run 的强平/费用读数与其他目录的 run **不可直接比**"
+                      f"（报告\\元数据\\ 不在 git 里）", file=sys.stderr)
         # 🔴 **杠杆/强平口径加固（2026-10-23，杠杆体系 P0/P1/P2）**：全部 **opt-in**。
         # 优先级与其它加密键一致：`pl`（CLI/API）> `CONFIG` 顶层 > `CONFIG.params`。
         # 缺省一个都不传 ⇒ 引擎行为与引入前逐位一致（零回归）。
@@ -1641,6 +1649,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 _cand = Path(REPO_ROOT) / "报告" / "元数据" / "crypto" / f"{_k}.json"
                 if _cand.exists():
                     crypto_extra += [_flag, str(_cand)]
+                else:
+                    # 🔴 DEF-20261027-12（2026-10-27）：缺真值文件要出声（同 mmr_tiers 那条）。
+                    # 缺 `symbol_filters.json` ⇒ 下单不量化、MIN_NOTIONAL 不生效 ⇒ 成交/费用全变。
+                    print(f"[crypto] ⚠️ 缺交易规则真值：{_cand} 不存在 ⇒ {_flag} 退回**引擎缺省**"
+                          f"（报单不按 stepSize/minNotional 卡），本 run 的成交/费用读数与其他目录的 run"
+                          f"**不可直接比**（报告\\元数据\\ 不在 git 里）", file=sys.stderr)
         # 守卫①：**两域不混跑**。universe 里同时出现 crypto: 与 pool:/裸代码 = 配置矛盾
         # （一个回测只能属于一个市场），fail-closed 而不是"忽略另一边的项"。
         from .universe import crypto_symbols_of
