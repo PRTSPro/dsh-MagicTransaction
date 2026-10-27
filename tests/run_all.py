@@ -275,7 +275,8 @@ SUITES = [
     # DEF-20261026-16（物化缓存）：`_cache/mat` 内容寻址 + run 目录只留 `*.ref.json` 指针。
     # 判据 = 指纹 miss 的 12 条单项负例（池/区间/窗口/频率/universe_mode/预热/fin_sql/口径/水位/域/role）
     # + 同参数 5 次只 1 份 + run 目录 ≤5MB + 撞 key 不同字节 ⇒ 不复用（sha_mismatch）
-    # + 水位 fail-closed + `ADATA_MAT_CACHE=0` 回落 + verify/restore 自愈 + LRU 淘汰
+    # + 水位 fail-closed + `ADATA_MAT_CACHE` 三档（缺省 off = 旧行为 / pointer / link）
+    # + verify/restore 自愈 + LRU 淘汰 + funding 不进可缓存集合（边界等式）
     # + **边界等式**（缓存接管集合 == pruner 清理集合，funding 绝不被接管）。
     ("matcache", "test_matcache.py",
      "物化缓存（DEF-20261026-16：指纹 miss 12 项 / 5 次 1 份 / sha 兜底 / 水位 fail-closed / 回滚）"),
