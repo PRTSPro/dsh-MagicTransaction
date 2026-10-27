@@ -225,8 +225,12 @@ def insert_chunk(con, freq, tab, n, lo, hi, date_expr, day_dates):
     con.execute("BEGIN TRANSACTION")
     try:
         # ① 源侧应有（同一条 SQL 外包 count；不另写一份分桶逻辑 ⇒ 不会口径漂移）
+        # 🔴 2026-10-28（DEF-20261028-01）：这里**必须用调用方给的 `date_expr`**，不能写死
+        #    `CAST(trade_time AS DATE)` —— 日K分支（`day_sql()`）只产出 `trade_date`，没有
+        #    `trade_time` ⇒ 每个新交易日的日K插入都 Binder Error（10-27 18:30 首次真红）。
+        #    潜伏原因：10-26 加这段写后核对时没带回归，而当时所有日子都已派生 ⇒ 不插入就永不触发。
         exp = {d: int(c) for d, c in con.execute(
-            f"SELECT CAST(trade_time AS DATE) d, count(*) FROM ({sql}) GROUP BY 1").fetchall()}
+            f"SELECT {date_expr} d, count(*) FROM ({sql}) GROUP BY 1").fetchall()}
         before = _day_counts(con, tab, date_expr, day_dates)      # ② 插入前基数
         con.execute(f"INSERT INTO {tab} {sql}")
         after = _day_counts(con, tab, date_expr, day_dates)
@@ -321,6 +325,8 @@ def self_test():
       C03-2  `--force` 不带 `--date` ⇒ rc=2（子进程实跑；校验在建连之前，不碰库）
       C02-1  `stale_candidates` 能捞出「1min 记账更新」的日子
       C02-2  `day_identity` 内容级复核：一致 True / 旧值留库 False / 1min 无行 None
+      C32-1  `insert_chunk` **日K分支**（n=None）真插一次：账实相符（修前 100% Binder Error）
+      C32-2  `insert_chunk` **5min 桶分支**真插一次（防只顾日K把桶分支改坏）
     """
     from datetime import date
     import subprocess
@@ -402,6 +408,46 @@ def self_test():
     ok, detail = day_identity(con2, "minute_5_adj", 5, date(2026, 10, 15))
     chk("C02-2c 1min 该日无行 ⇒ None（不删不写，点名人工确认）", ok is None, detail)
     con2.close()
+
+    # ── DEF-20261028-01 回归：`insert_chunk` 的**两个分支都要真插一次** ────────────────
+    # 病灶：源侧应有行数的外包 count 写死 `CAST(trade_time AS DATE)`，而日K分支（`day_sql()`）
+    # 只产出 `trade_date` ⇒ 每个新交易日的日K插入都 Binder Error（2026-10-27 18:30 起实红，
+    # 潜伏一天因为当时所有历史日都已派生、`insert_chunk` 根本没被调用）。
+    # ⚠️ 只测 SQL 字符串或只测桶分支都拦不住 ⇒ 这条必须是行为级、必须覆盖 n=None。
+    con3 = duckdb.connect()
+    prepare_schema(con3, False)
+    con3.execute("CREATE TABLE import_log (freq VARCHAR, trade_date DATE, rows BIGINT,"
+                 " imported_at TIMESTAMP, dropped BIGINT)")
+    con3.execute("CREATE TABLE minute_1_adj (ts_code VARCHAR, trade_time TIMESTAMP,"
+                 " open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, vol BIGINT, amount DOUBLE)")
+    con3.execute(
+        "INSERT INTO minute_1_adj VALUES"
+        " ('a.SH', TIMESTAMP '2026-10-15 09:35:00', 10, 12,  9, 11, 100, 1000.0),"
+        " ('a.SH', TIMESTAMP '2026-10-15 09:40:00', 11, 13, 10, 12,  50,  600.0),"
+        " ('b.SZ', TIMESTAMP '2026-10-15 14:59:00',  5,  6,  4,  5,  70,  350.0)")
+    d0 = date(2026, 10, 15)
+    lo, hi = day_range(d0)
+    try:
+        insert_chunk(con3, "1day", "day_adj", None, lo, hi, "trade_date", [d0])
+        ok_day, why = True, ""
+    except Exception as e:                      # noqa: BLE001 —— 自检要把真实异常原样报出来
+        ok_day, why = False, f"{type(e).__name__}: {e}"
+    n_day = con3.execute("SELECT count(*) FROM day_adj").fetchone()[0]
+    n_day_log = con3.execute("SELECT count(*) FROM import_log WHERE freq='1day'").fetchone()[0]
+    id_ok, id_detail = day_identity(con3, "day_adj", None, d0)
+    chk("C32-1 insert_chunk 日K分支（n=None）跑通 + 账实相符",
+        ok_day and n_day == 2 and n_day_log == 1 and id_ok is True,
+        f"ok={ok_day} rows={n_day} log={n_day_log} {why or id_detail}")
+    try:
+        insert_chunk(con3, "5min", "minute_5_adj", 5, lo, hi, "CAST(trade_time AS DATE)", [d0])
+        ok_5, why5 = True, ""
+    except Exception as e:                      # noqa: BLE001
+        ok_5, why5 = False, f"{type(e).__name__}: {e}"
+    n5 = con3.execute("SELECT count(*) FROM minute_5_adj").fetchone()[0]
+    n5_log = con3.execute("SELECT count(*) FROM import_log WHERE freq='5min'").fetchone()[0]
+    chk("C32-2 insert_chunk 5min 桶分支跑通（防只顾日K把桶分支改坏）",
+        ok_5 and n5 == 3 and n5_log == 1, f"ok={ok_5} rows={n5} log={n5_log} {why5}")
+    con3.close()
     con.close()
 
     print(f"  ==> 自检 {'PASS' if not fails else f'FAIL（{len(fails)} 项）: ' + '；'.join(fails)}")

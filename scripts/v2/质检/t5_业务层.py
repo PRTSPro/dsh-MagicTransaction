@@ -206,9 +206,42 @@ def board_missing_fail(b: int, a: int, registered: bool) -> bool:
     return False
 
 
+#: 🔴 2026-10-28（DEF-20261028-02）：**老板已签字的整板缺口**，带**到期日** —— 到期自动恢复判红。
+#    KE-004（`_state\判据\已知异常.json`）：北交所（.BJ）分钟数据 2026-09-21 起整板断更 =
+#    **源侧能力缺口**（腾讯 m1 不覆盖 BJ / `east_m1` 连接被拒 / `tdx_bars` 协议失效），
+#    老板 2026-10-23 签 `accepted`，复查日 **2026-11-22**。
+#    为什么必须在这里接（而不是让它天天 FAIL）：
+#      ① 每轮都红 ⇒ `5g` 失败 ⇒ 编排器把 `7/7b/7g/9/9b` 全跳 ⇒ **指标与快照永久停摆**
+#         （2026-10-28 02:16 实测：T5 红后 ⑦ 被 skip，只能人工补跑）；
+#      ② 门禁可信度 G4 也在报「长期红会训练人忽略告警」；
+#      ③ 但**不能**改无条件豁免：到期日一到必须重新变红（复查权在老板），且**只认这一块板**。
+#    ⇒ 语义 = 「已知且已签字的事实」报 WARN（带 KE 号与复查日），不是静默放过。
+#    ⚠️ 与 `量级合理性._ledger_known` 的 `KNOWN = {"M3:2026-09-21": "2026-11-22"}` 同一口径
+#       （同一件事、同一签字、同一复查日），改期时两处一起改。
+_BOARD_SIGNED = {".BJ": ("KE-004", "2026-11-22")}
+
+
+def board_signed_ok(mkt: str, today=None) -> tuple:
+    """该板块的整板缺口是否落在**老板已签字**且**未到期**的豁免里 → `(是否豁免, 说明)`。
+
+    纯函数（`--self-test` 覆盖）：只认 `_BOARD_SIGNED` 里点名的板块；过了复查日 ⇒ 不豁免。
+    """
+    from datetime import date as _date
+    ent = _BOARD_SIGNED.get("." + str(mkt).lstrip(".").upper())
+    if not ent:
+        return False, ""
+    ke, due = ent
+    t = today or _date.today()
+    d = _date(int(due[:4]), int(due[5:7]), int(due[8:10]))
+    if t > d:
+        return False, f"{ke} 已到期（复查日 {due}）"
+    return True, f"老板已签字接受（{ke}，复查日 {due}）"
+
+
 def self_test():
     """`--self-test`：内存 DuckDB 造 5 频合成数据，验证 C-02 判据**能红能绿**（不连生产库）。"""
     import duckdb as _dd
+    from datetime import date as _date     # ⑥h：签字豁免的到期判定要用显式日期（不依赖今天）
 
     tables = (("minute_1_adj", "trade_time"), ("minute_5_adj", "trade_time"),
               ("minute_15_adj", "trade_time"), ("minute_30_adj", "trade_time"),
@@ -309,6 +342,18 @@ def self_test():
         and board_missing_fail(343, 300, False) is False,    # 停牌噪声：不红
         f"零/已登记={board_missing_fail(343, 0, True)}、60/已登记="
         f"{board_missing_fail(343, 60, True)}、60/未登记={board_missing_fail(343, 60, False)}")
+    # ⑥h DEF-20261028-02：**老板已签字的整板缺口**只报 WARN，且到期自动恢复判红
+    _d_ok, _d_late = _date(2026, 10, 28), _date(2026, 11, 23)
+    _s1 = board_signed_ok("BJ", _d_ok)
+    chk("⑥h 签字豁免：KE-004 未到期 ⇒ 豁免（老板 2026-10-23 签 accepted）",
+        _s1[0] is True and "KE-004" in _s1[1], f"{_s1}")
+    _s2 = board_signed_ok("BJ", _d_late)
+    chk("⑥h 签字豁免：**过了复查日 2026-11-22 ⇒ 自动不豁免**（复查权在老板）",
+        _s2[0] is False and "到期" in _s2[1], f"{_s2}")
+    chk("⑥h 签字豁免：只认 .BJ，其他板块不沾光；未签字的整板归零仍判红",
+        board_signed_ok("SH", _d_ok)[0] is False
+        and board_signed_ok("SZ", _d_ok)[0] is False
+        and board_missing_fail(2315, 0, True) is True, "scope")
     print(f"  ==> T5 自检 {'PASS' if not fails else f'FAIL（{len(fails)} 项）: ' + '；'.join(fails)}")
     return 0 if not fails else 1
 
@@ -326,6 +371,7 @@ def main():
         "SELECT MAX(trade_date) FROM biz.import_log WHERE freq='1min'").fetchone()[0]
     fl = fact_last_day()
     pendings = []          # DEF-20261019-05：PENDING（未到派生时点）—— 不算红，但必须显式打印
+    warns = []             # DEF-20261028-02：**已签字接受**的已知缺口 —— 报 WARN，不判红
     if fl and one_max and fl > one_max.strftime("%Y-%m-%d"):
         # 🔴 2026-10-27（缺陷单 DEF-20261019-05）：**区分「未到派生时点」与「派生已跑但仍落后」**。
         #   旧实现无条件 fails.append ⇒ 23:00 档（派生族 01:30 才跑）每晚必红，读数与真事故**一模一样**
@@ -568,9 +614,15 @@ def main():
         hard = list(lg["unregistered"]) + list(lg["open"]) + [k for k, _ in lg["expired"]]
         for mkt, b, a in board_bad:
             _reg = mkt not in hard
+            _signed, _why = board_signed_ok(mkt)
             msg = (f"板块 .{mkt} **整板缺失**: 近 {len(days)} 个入库日峰值 {b} 只 → "
                    f"最新入库日({d1}) {a} 只（缺 {b - a}，{(b - a) / b:.0%}）")
-            if board_missing_fail(b, a, _reg):
+            if _signed:
+                # 已签字 + 未到期 ⇒ 报 WARN 但不判红（到期自动回到下面的 FAIL 分支）
+                _m = f"{msg}（{_why}）⇒ WARN，不判红"
+                out("    [已签字接受] " + _m)
+                warns.append(_m)
+            elif board_missing_fail(b, a, _reg):
                 extra = ""
                 if mkt in exempt:
                     extra = (f"；⚠ `板块豁免.txt` 里有 .{mkt}，但该文件**已不再单独生效**"
@@ -599,7 +651,13 @@ def main():
             for mkt, n_uni in sorted(uni.items()):
                 n_act = act.get(mkt, 0)
                 gap = n_uni - n_act
-                if board_missing_fail(n_uni, n_act, mkt not in hard) and (
+                _signed_u, _why_u = board_signed_ok(mkt)
+                if _signed_u:
+                    _m = (f"板块 .{mkt} 最新入库日({d1}) 只有 {n_act}/{n_uni} 只"
+                          f"（{_why_u}）⇒ WARN（has_data 是『历史上有过数据』的口径，不改它）")
+                    out("    [已签字接受] " + _m)
+                    warns.append(_m)
+                elif board_missing_fail(n_uni, n_act, mkt not in hard) and (
                         gap > 50 and gap > n_uni * 0.2):
                     msg = (f"板块 .{mkt} 最新入库日({d1})只有 {n_act}/{n_uni} 只"
                            f"（缺 {gap}，{gap / n_uni:.0%}）—— 整板断更？"
@@ -622,9 +680,12 @@ def main():
         out(f"  [FAIL] {f}")
     for p in pendings:                  # PENDING 不算红，但**必须**在读数里出现（DEF-20261019-05）
         out(f"  [PENDING·不计红] {p}")
-    verdict = "FAIL" if fails else ("WARN" if pendings else "PASS")
+    for w in warns:                     # 已签字接受 ≠ 静默：每轮都要在读数里露出 KE 号与复查日
+        out(f"  [WARN·已签字接受] {w}")
+    verdict = "FAIL" if fails else ("WARN" if (pendings or warns) else "PASS")
     out(f"  ==> T5 {verdict}")
-    return verdict, fails + [f"PENDING：{p}" for p in pendings]
+    return verdict, (fails + [f"PENDING：{p}" for p in pendings]
+                     + [f"WARN：{w}" for w in warns])
 
 
 if __name__ == "__main__":

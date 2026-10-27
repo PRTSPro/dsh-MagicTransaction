@@ -51,7 +51,8 @@ PUBLIC = ("/fapi/v1/klines", "/fapi/v1/ticker/24hr", "/fapi/v1/ticker/price",
           "/fapi/v1/exchangeInfo")
 
 
-def _make_client(equity: float, pretend: dict[str, float] | None = None):
+def _make_client(equity: float, pretend: dict[str, float] | None = None,
+                 budget_s: float = 900.0):
     """构造"真行情、假交易所"客户端。返回 (client, 记录器)。"""
     from live_crypto import binance_um as B
 
@@ -105,11 +106,22 @@ def _make_client(equity: float, pretend: dict[str, float] | None = None):
             rec["blocked"].append({"method": "DELETE", "path": "/fapi/v1/order"})
             raise AssertionError("live_dryrun: 不许撤单")
 
-    return ReadOnlyMarketClient(env="live", recv_window_ms=10_000), rec
+    def make(budget: float = budget_s):
+        """每次 new 一个**新客户端**（= 一份新的墙钟预算与令牌桶）。
+
+        🔴 为什么必须分开：`UmClient` 的墙钟预算缺省 120s，播种 40 只 × 6048 根要 200+ 请求，
+        会把预算吃干 ⇒ 紧接着 `fetch_bars` 一分不剩、40 只全失败
+        （实测症状："本轮 klines 没有任何已收盘 bar（行情全失败）"，看着像被封禁，其实是自己耗光）。
+        生产里 `run_round` 也是每次新建客户端，这个形态与之一致。
+        """
+        return ReadOnlyMarketClient(env="live", recv_window_ms=60_000,
+                                    budget_s=budget, bucket=None)
+
+    return make, rec
 
 
 def run(*, n_symbols: int | None, equity: float = 5000.0,
-        pretend: dict[str, float] | None = None) -> dict:
+        pretend: dict[str, float] | None = None, state: Path | None = None) -> dict:
     """播种缓存（真行情）→ 跑一轮 `magic.run_round`（真策略 + 真闸 + 假交易所）。"""
     from live_crypto import bars_cache, magic
     from live_crypto.intraday import load_spec     # ⚠️ load_spec 在 intraday，不在 magic
@@ -123,10 +135,13 @@ def run(*, n_symbols: int | None, equity: float = 5000.0,
     if n_symbols:
         syms = syms[:n_symbols]
     now_ms = int(time.time() * 1000)
-    client, rec = _make_client(equity, pretend)
+    make, rec = _make_client(equity, pretend)
 
-    td = tempfile.mkdtemp(prefix="dryrun_")
-    state = Path(td)
+    # `state` 给了就**复用**（缓存增量补齐）：40 只 × 6048 根要 200+ 请求，
+    # 一次性打完会触发限频（2026-10-28 实测：播种突发后本轮 klines 全失败）。
+    # 复用时 `seed` 只补"缓存里缺的区间" ⇒ 重跑几次即可播满，且与生产的持久缓存同形态。
+    state = Path(state) if state else Path(tempfile.mkdtemp(prefix="dryrun_"))
+    state.mkdir(parents=True, exist_ok=True)
     os.environ["ADATA_STATE_DIR"] = str(state)      # magic/_state 与 bars_cache 同源
     os.environ["ADATA_CRYPTO_EXEC"] = "on"
 
@@ -134,7 +149,8 @@ def run(*, n_symbols: int | None, equity: float = 5000.0,
     t0 = time.time()
     # ⚠️ 缺省 `time_limit_s=45` 只够每只翻一页（1500 根 = 30 个 4h 桶），
     #    达不到 60 桶 ⇒ 会被 fail-closed 拒窗。演练必须把窗口**真播满**。
-    seed_meta = bars_cache.seed(client, syms, state_dir=state, days=bars_cache.KEEP_DAYS,
+    seed_client = make(900.0)
+    seed_meta = bars_cache.seed(seed_client, syms, state_dir=state, days=bars_cache.KEEP_DAYS,
                                 now_ms=now_ms, interval="5m",
                                 time_limit_s=900.0, max_pages_per_symbol=12,
                                 progress=False)
@@ -146,7 +162,8 @@ def run(*, n_symbols: int | None, equity: float = 5000.0,
     from live_crypto import intraday as I
 
     orig, orig_ls = B.UmClient, I.load_spec
-    B.UmClient = lambda *a, **k: client              # noqa: ARG005
+    # 每轮一个新客户端（新预算）——与生产 `run_round` 同形态
+    B.UmClient = lambda *a, **k: make(300.0)          # noqa: ARG005
     if n_symbols:
         I.load_spec = lambda _p=None: dict(spec, symbols=syms)   # 子集口径一致
     t1 = time.time()
@@ -175,10 +192,16 @@ def run(*, n_symbols: int | None, equity: float = 5000.0,
         "state_dir": str(state),
     }
     problems = []
+    # ⚠️ `seed_meta["bars"]` 是**本次新增**的根数（热缓存时接近 0），不是缓存总量
+    #    ⇒ 别拿它判窗口充分性（2026-10-28 在热缓存上误判过一次）。
+    #    窗口够不够由引擎自己 fail-closed（`BarsCacheError`）判 —— 那才是唯一判据。
     if info.get("symbols") != len(syms):
         problems.append(f"缓存播种不全：{info.get('symbols')}/{len(syms)} 只")
-    if info.get("bars") is None or int(info["bars"] or 0) < 2880 * len(syms):
-        problems.append(f"缓存 bar 数不足 60 个 4h 桶：{info.get('bars')}")
+    if (res.get("bars") or {}).get("symbols") != len(syms):
+        problems.append(f"本轮取到的标的不足：{(res.get('bars') or {}).get('symbols')}/{len(syms)}"
+                        f"（errors={(res.get('bars') or {}).get('errors')}）")
+    if not (res.get("exec") or {}).get("summary"):
+        problems.append("引擎本轮 fail-closed、没有走到执行层（多半是缓存窗口不足）")
     if rec["blocked"]:
         problems.append(f"访问了非只读端点：{rec['blocked'][:3]}")
     if not res.get("ok", True):
@@ -201,6 +224,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--equity", type=float, default=5000.0)
     ap.add_argument("--pretend-pos", default="", metavar="SYM:QTY[,SYM:QTY]",
                     help="注入合成持仓（演练\"有仓时会下什么单\"；不查真实账户）")
+    ap.add_argument("--state", default=None,
+                    help="复用状态目录（缓存增量补齐；不给则用临时目录）")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     os.environ["ADATA_CRYPTO_EXEC"] = "on"          # 只影响内存里的"是否执行"，交易所是假的
@@ -209,7 +234,8 @@ def main(argv: list[str] | None = None) -> int:
         if ":" in kv:
             s, q = kv.split(":", 1)
             pretend[s.strip()] = float(q)
-    res = run(n_symbols=None if a.full else a.symbols, equity=a.equity, pretend=pretend)
+    res = run(n_symbols=None if a.full else a.symbols, equity=a.equity, pretend=pretend,
+              state=Path(a.state) if a.state else None)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
         return 1 if res["problems"] else 0
