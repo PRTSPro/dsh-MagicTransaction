@@ -26,10 +26,27 @@ r"""
     → PDF 正文不进原始层(ann_md\ 已是正文持久层;raw 只存 JSON 响应)
 
 源实测特征(2026-10-05,详见 工作区\公告库建设_20261005\设计方案_公告库_20261005.md):
-    · pageSize **硬固定 30/页**(填别的值只回 30,非标值直接返回非 JSON)
+    · pageSize **硬固定 30/页**(填别的值都只回 30,非标值直接返回非 JSON)
     · 限流敏感:1.1s 间隔连发 ~6 次即 504;**2.5s 间隔连发 5 页 5/5 成功**,静默 90s 恢复
     · 当日总量由 `totalAnnouncement` 声明 ⇒ 用作完整性门
     · 静态 PDF = http://static.cninfo.com.cn/<adjunctUrl>
+
+🔴 源侧**单查询 100 页 / 3,000 条**硬上限(2026-10-05 实测;第 101 页起整页重复最后一页)。
+   绕它的三条轴 2026-10-27 全部重测(DEF-20261024-07,证据 `工作区\缺陷清零_20261027\data-gap\`):
+     ① **`plate` 子板块**:`szmb`(深主板)/`szcy`(创业板)**精确二分 sz**(五个交易日逐日
+        验证 `szmb + szcy == sz`);而 `shmb` **只是**沪市主板(8-28:1,477 / sh 2,236),
+        **不是** sh 的完整分解(缺科创板+B股)⇒ 半截分解**绝不进 `PLATE_PARTS`**(会静默丢板块);
+     ② **`stock=<6位代码>,<orgId>`**(`;` 分隔 = **并集**):只给代码无效;**一次最多 50 只**
+        —— 51 只起源侧**静默丢弃过滤、直接回整板**(实测 3 次复现)⇒ 必须按
+        「Σ各批声明 == 父板块声明」对拍,否则会把整板数据当成"分好批了";
+        orgId 全市场一张表:`/new/data/szse_stock.json`(6,262 只,含沪深北);
+     ③ ~~`seDate` 日内外时间片~~ **无效(2026-10-27 证伪)**:当日绝大多数公告的
+        `announcementTime` 是 `00:00:00`(源按日分组)⇒ 起点 00:00 的切片**原样返回整块**
+        (8-28/sz:`00:00:00~00:21:59` 声明 3,843,而整日 4,063),只有"起点非 00:00"的切片
+        能筛出带真实时刻的那少数条目(8-28 只有 220 条)⇒ 旧实现靠它最多捞回 220 条,
+        "切 5 片 / 切 7 片入库都是 3,220"就是这么来的。
+     ⇒ 分解顺序 = **子板块(便宜且精确)→ 证券分批(50 只/批,兜底)→ 时间片(只清残留)
+       → 都不成立就如实记 partial**(绝不把源侧上限当全量)。
 
 用法:
     python 公告日更.py                              # 日更:上次成功日-1 ~ 今天(元数据;幂等)
@@ -46,6 +63,8 @@ r"""
 ⚠️ 单日页数 = ceil(源总量 / 30)（**源 pageSize 硬固定 30**，实测填 50/100/200 都只回 30）
    ⇒ 平日 ~75 页、半年报高峰 ~218 页；按自适应节流 2.5s 计，日更 3~9 分钟/日，
    回填 2026 全年约 2.6 万页 ≈ 18 小时（**分窗口、可断点续跑**，每窗口幂等）。
+   ⚠️ 单查询封顶 3,000 条 ⇒ 声明 > 2,700 的日子要分流+细化(见上面三条轴),请求数会比
+   `ceil(总量/30)` 多几个"每片首页"(半年报高峰日:5 个板块/子板块各 1 次 ≈ +2 分钟)。
 """
 import sys
 
@@ -456,10 +475,14 @@ def fetch_page(day: str, page: int, retries: int = 3, plate: str = ""):
     🔴 2026-10-26（DEF-20261024-07）：请求的**日内外时间片**从模块级 `_SLICE["se"]` 读
     （空 = 整日，与改前逐字节一致）。刻意**不加第 5 个参数**：`落地回归.py` 的 C-1c/C-1i
     会用 4 参签名替换本函数，加参会把回归打红（那条约束比"参数更干净"更重要）。
+
+    🔴 2026-10-27（DEF-20261024-07 收口）：**证券批次**同理从 `_STOCK["v"]` 读（空 = 不按
+    证券过滤）。为什么要它：时间片切不动 sz（见模块 docstring 轴③），而 `stock` 多值
+    `代码,orgId;…` 是**精确并集** ⇒ 这是唯一结构上"不重不漏"的切分轴（上限 50 只/次）。
     """
     data = {
         "pageNum": str(page), "pageSize": str(PAGE_SIZE), "column": "szse",
-        "tabName": "fulltext", "plate": plate, "stock": "", "searchkey": "", "secid": "",
+        "tabName": "fulltext", "plate": plate, "stock": _STOCK["v"], "searchkey": "", "secid": "",
         "category": "", "trade": "", "seDate": f"{day}~{day}",
         "sortName": "", "sortType": "", "isHLtitle": "true",
     }
@@ -490,6 +513,23 @@ def fetch_page(day: str, page: int, retries: int = 3, plate: str = ""):
 #: 当前请求的**日内外时间片**（`seDate` 串；空 = 整日）。由 `_fetch_day` 在切片时设置，
 #: `fetch_page` 读它拼 `seDate` —— 见 `fetch_page` docstring 里"为什么不加参数"。
 _SLICE: dict = {"se": ""}
+
+#: 当前请求的**证券批次**（`stock` 串 = `代码,orgId;代码,orgId`；空 = 不按证券过滤）。
+#: 与 `_SLICE` 同一条理由（不加参数 ⇒ 不打破 `落地回归` C-1c/C-1i 的 4 参替换）。
+_STOCK: dict = {"v": ""}
+
+#: 父板块 → **精确子板块**分解（入表判据：`Σ子板块声明 == 父板块声明`，五个交易日逐日实测成立）。
+#: 🔴 只有"精确分解"才许进来：`shmb` 只覆盖沪市主板（8-28：1,477 / sh 2,236，缺科创板+B股）
+#: ⇒ **不在表里**，sh 超限时走证券分批兜底（半截分解会静默丢板块，比不分更坏）。
+PLATE_PARTS = {"sz": ("szmb", "szcy")}
+#: `stock` 多值上限（2026-10-27 实测：50 只可用、51 只源侧**静默丢弃过滤**返回整板 4,063，
+#: 换新会话同样如此 ⇒ 是条数上限，不是字符数上限；949 字符可用、944 字符 51 只却不行）。
+SOURCE_MAX_SECS = 50
+#: 全市场证券清单（沪深北一张表，6,262 条；`stock` 过滤**必须带 orgId**，只给代码返回 0 条）。
+URL_STOCKLIST = "http://www.cninfo.com.cn/new/data/szse_stock.json"
+#: 板块 → 6 位代码前缀（`bj` 取"不属于 sz/sh 的那些"：430/83x/87x/920）。
+PLATE_PREFIX = {"sz": ("000", "001", "002", "003", "200", "201", "300", "301", "302"),
+                "sh": ("600", "601", "603", "605", "688", "689", "900")}
 
 
 def _se_str(day: str, lo: int, hi: int) -> str:
@@ -534,9 +574,10 @@ def plan_time_slices(probe_total, *, lo: int = 0, hi: int = 1440,
     return left + right
 
 
-def _probe_total(day: str, plate: str = "", se: str = "") -> int:
-    """只取"该查询的声明条数"（页 1）。**不改任何取数语义**，只为决定要不要切时间片。"""
+def _probe_total(day: str, plate: str = "", se: str = "", stock: str = "") -> int:
+    """只取"该查询的声明条数"（页 1）。**不改任何取数语义**，只为决定要不要切。"""
     _SLICE["se"] = se
+    _STOCK["v"] = stock
     try:
         _, total, _ = fetch_page(day, 1, plate=plate)
         return int(total or 0)
@@ -545,6 +586,69 @@ def _probe_total(day: str, plate: str = "", se: str = "") -> int:
         return 0
     finally:
         _SLICE["se"] = ""
+        _STOCK["v"] = ""
+
+
+# ---------------------------------------------------------------- 证券分批（唯一"精确"切分轴）
+_STOCKLIST: dict = {"rows": None, "err": ""}
+
+
+def stock_list() -> list:
+    """全市场证券清单 → `[(6位代码, orgId)]`（**进程内缓存**；取不到返回 `[]`，不抛）。
+
+    为什么要它：时间片切不动 sz（见模块 docstring 轴③），而 `stock=代码,orgId;…` 是唯一
+    结构上"不重不漏"的切分轴。清单来源 `/new/data/szse_stock.json` 是**全市场**一张表
+    （沪深北 6,262 只，含 `orgId`）—— 不要为沪/北另找端点（`sse_stock.json` 实测非 JSON）。
+    """
+    if _STOCKLIST["rows"] is not None:
+        return _STOCKLIST["rows"]
+    rows: list = []
+    try:
+        throttle_page()
+        r = request_with_watchdog("GET", URL_STOCKLIST)
+        j = r.json() or {}
+        for s in (j.get("stockList") or []):
+            c = str(s.get("code") or "").strip()
+            o = str(s.get("orgId") or "").strip()
+            if len(c) == 6 and c.isdigit() and o and o.isalnum():
+                rows.append((c, o))
+    except Exception as e:                                        # noqa: BLE001
+        _STOCKLIST["err"] = f"{type(e).__name__}: {str(e)[:60]}"
+        log(f"  ⚠️ 证券清单取不到（{_STOCKLIST['err']}）⇒ 超上限分区退回时间片（残余记 partial）")
+    _STOCKLIST["rows"] = rows
+    return rows
+
+
+def plate_codes(plate: str) -> list:
+    """该板块的证券清单（按 6 位代码前缀过滤；`bj` = 不属于 sz/sh 的那些）。"""
+    allrows = stock_list()
+    if not allrows:
+        return []
+    if plate in PLATE_PREFIX:
+        pre = PLATE_PREFIX[plate]
+        return [(c, o) for c, o in allrows if c[:3] in pre]
+    if plate == "bj":
+        pre = PLATE_PREFIX["sz"] + PLATE_PREFIX["sh"]
+        return [(c, o) for c, o in allrows if c[:3] not in pre]
+    return list(allrows)
+
+
+def plan_stock_batches(codes: list, *, max_secs: int = SOURCE_MAX_SECS) -> list:
+    """证券清单 → 批次（每批 ≤ `max_secs` 只；纯逻辑，不联网）→ `[[(code, orgId), …], …]`。
+
+    🔴 上限是**条数**不是字符数（2026-10-27 实测三次复现）：51 只起源侧**静默丢弃过滤**、
+    直接返回整板 ⇒ 那批"看起来取了"其实是无过滤的整板数据。所以调用方**必须**用
+    「Σ各批声明 == 父板块声明」对拍，不符就记 partial（`_fetch_plate` 的 `stock_mismatch`）。
+    """
+    out = []
+    for i in range(0, len(codes or []), max(1, int(max_secs))):
+        out.append(list(codes[i:i + max(1, int(max_secs))]))
+    return out
+
+
+def stock_param(batch: list) -> str:
+    """批次 → 源侧 `stock` 串（`代码,orgId;代码,orgId`）。**只给代码无效**（实测回 0 条）。"""
+    return ";".join(f"{c},{o}" for c, o in batch)
 
 
 def fetch_day(day: str) -> tuple:
@@ -556,6 +660,106 @@ def fetch_day(day: str) -> tuple:
         return _fetch_day(day)
 
 
+def _absorb(acc: dict, tag: str, r2: list, sz2: list, dr2: list, gp2: list, sm2: list) -> None:
+    """把一次 `_fetch_pages` 的结果并进当天的累加器（页号/短页都带 `tag#` 前缀，免得混）。"""
+    acc["rows"] += r2
+    acc["sizes"] += sz2
+    acc["dropped"] += dr2
+    acc["gaps"] += [f"{tag}#{g}" for g in gp2]
+    acc["short_mid"] += [f"{tag}#{p}" for p in sm2]
+
+
+def _fetch_plate(day: str, plate: str, t_day: float, acc: dict) -> None:
+    """取一个板块；声明量超源侧单查询上限时**逐级分解**（顺序即代价顺序）。
+
+    ① **子板块**（`PLATE_PARTS`，例如 sz ⇒ szmb+szcy）：最便宜且精确 —— 判据是
+       `Σ子板块声明 == 父板块声明` 且每个子板块本身 ≤ 上限；不成立就往下走（绝不半截分解）。
+    ② **证券分批**（`stock` 50 只/批）：结构上不重不漏；判据是 `Σ各批声明 == 父板块声明`，
+       且每批不得返回"≈父板块总量"（那是源侧静默丢弃过滤的信号 ⇒ 该批数据不可信）。
+    ③ **时间片**（历史实现，只作最后残留）：只能捞回带真实时刻的少数条目 —— 见模块 docstring 轴③。
+    ④ 都取不到 ⇒ 记 `#mismatch` 标记 ⇒ 当天 partial（**绝不把源侧上限当全量**）。
+    """
+    p_total = _probe_total(day, plate)
+    if p_total <= SLICE_MAX_ITEMS:
+        r2, st2, sz2, dr2, gp2, sm2 = _fetch_pages(day, plate, t_day,
+                                                  gap_base=len(acc["gaps"]))
+        _absorb(acc, plate, r2, sz2, dr2, gp2, sm2)
+        acc["parts"].append(f"{plate} {st2}")
+        return
+
+    # ① 子板块（精确分解）
+    subs = PLATE_PARTS.get(plate)
+    if subs:
+        s_tot = {p: _probe_total(day, p) for p in subs}
+        if sum(s_tot.values()) == p_total and all(t <= SLICE_MAX_ITEMS for t in s_tot.values()):
+            for p in subs:
+                r2, st2, sz2, dr2, gp2, sm2 = _fetch_pages(day, p, t_day,
+                                                          gap_base=len(acc["gaps"]))
+                _absorb(acc, p, r2, sz2, dr2, gp2, sm2)
+            acc["parts"].append(f"{plate} {p_total}⇒"
+                                + "+".join(f"{p}:{s_tot[p]}" for p in subs))
+            log(f"  {day}/{plate} 声明 {p_total:,} 条 > 源侧单查询 {SLICE_MAX_ITEMS:,} ⇒ "
+                f"按子板块切（{' + '.join(f'{p} {s_tot[p]:,}' for p in subs)} = {p_total:,} ✓）")
+            return
+        log(f"  {day}/{plate} 子板块分解不成立（Σ{sum(s_tot.values()):,} vs {p_total:,}，"
+            f"或仍有子板块 > {SLICE_MAX_ITEMS:,}）⇒ 改按证券分批")
+
+    # ② 证券分批（每批 ≤ 50 只）
+    codes = plate_codes(plate)
+    if codes:
+        batches = plan_stock_batches(codes)
+        got_sum, dropped_batches = 0, []
+        for b in batches:
+            sp = stock_param(b)
+            t = _probe_total(day, plate, stock=sp)
+            if t >= p_total:
+                # 源侧把 `stock` 过滤丢了（实测 51 只即触发）⇒ 这一批拿到的会是整板，
+                # 不能当"该批的结果"用；1 次请求就止损，不进 `_fetch_pages`（否则白翻 100 页）。
+                dropped_batches.append(f"{b[0][0]}~{b[-1][0]}({t})")
+                continue
+            _STOCK["v"] = sp
+            try:
+                r2, st2, sz2, dr2, gp2, sm2 = _fetch_pages(day, plate, t_day,
+                                                          gap_base=len(acc["gaps"]))
+            finally:
+                _STOCK["v"] = ""           # 一定复位：否则后面的批次会用错过滤
+            _absorb(acc, plate, r2, sz2, dr2, gp2, sm2)
+            got_sum += max(int(st2 or 0), int(t or 0))
+        acc["parts"].append(f"{plate} {p_total}⇒证券 {len(batches)} 批")
+        log(f"  {day}/{plate} 声明 {p_total:,} 条 > 源侧单查询 {SLICE_MAX_ITEMS:,} ⇒ "
+            f"按证券切 {len(batches)} 批（Σ各批声明 {got_sum:,}"
+            f"{' = 整板声明 ✓' if got_sum == p_total else ' ≠ 整板声明 ⚠️ 记 partial'}）")
+        if got_sum != p_total or dropped_batches:
+            acc["gaps"].append(f"{plate}#stock_mismatch")
+            if dropped_batches:
+                log(f"  ⚠️ {day}/{plate} 有 {len(dropped_batches)} 批的 `stock` 过滤被源侧丢弃"
+                    f"（返回整板）：{dropped_batches[:3]} ⇒ 当天记 partial")
+        return
+
+    # ③ 时间片（最后残留）
+    plan = plan_time_slices(
+        lambda lo, hi: _probe_total(day, plate, _se_str(day, lo, hi)),
+        first_total=p_total, cap=SLICE_TARGET_ITEMS, max_depth=SLICE_MAX_DEPTH)
+    got_sum = 0
+    for lo, hi, t in plan:
+        _SLICE["se"] = _se_str(day, lo, hi)
+        try:
+            r2, st2, sz2, dr2, gp2, sm2 = _fetch_pages(day, plate, t_day,
+                                                      gap_base=len(acc["gaps"]))
+        finally:
+            _SLICE["se"] = ""              # 一定复位：否则后面的分区会用错窗口
+        _absorb(acc, plate, r2, sz2, dr2, gp2, sm2)
+        got_sum += max(int(st2 or 0), int(t or 0))
+    acc["parts"].append(f"{plate} {p_total}⇒{len(plan)} 片")
+    log(f"  {day}/{plate} 声明 {p_total:,} 条 > 源侧单查询 {SLICE_MAX_ITEMS:,} ⇒ "
+        f"按时间片切 {len(plan)} 片（各片声明和 {got_sum:,}"
+        f"{' = 整日声明 ✓' if got_sum == p_total else ' ≠ 整日声明 ⚠️ 需人工核'}）")
+    # 对拍（缺陷单要求）：切分后各片声明之和必须等于整日声明，否则说明端点语义
+    # 不是"左闭右开" ⇒ 可能重/漏，当天按 partial 记账（不许当全量）。
+    if got_sum != p_total:
+        acc["gaps"].append(f"{plate}#slice_mismatch")
+
+
 def _fetch_day(day: str) -> tuple:
     """拉一整天 → (rows, src_total, n_pages, dropped, page_sizes, gaps, short_mid)。
 
@@ -564,14 +768,16 @@ def _fetch_day(day: str) -> tuple:
     当前只丢两类：非 6 位 A 股代码（港股/基金等）、缺 id/标题的脏行。
     page_sizes = 每页实际条数 —— 用于识别"中间页被截断"（比只看总数更强的判据）。
     gaps = 三次重试后仍失败、被跳过的页（0 也进了 page_sizes ⇒ 整天判 partial）；
-           **分流日记成 `"sz#12"` 这样的"分区#页号"字符串**（否则三个分区的页号会混）。
+           **分流日记成 `"sz#12"` 这样的"分区#页号"字符串**（否则三个分区的页号会混）；
+           **切分对拍不符记 `"sz#stock_mismatch"` / `"sz#slice_mismatch"`**（同样判 partial）。
     short_mid = **分区内部**的短页（分区末页天然不满 30，不算 —— 否则分流后天天误报 partial）。
 
     🔴 **按 `plate` 分流**（2026-10-05 实测加）：接口单查询**最多只服务 100 页/3000 条**
     —— 第 101 页起整页重复返回最后一页。实测 20260825（声明 5,932 条）单查只拿到 3,000 条（51%）。
-    而 `plate ∈ {sz, sh, bj}` 是**精确分区**（实测 `sz+sh+bj == total`，两个大日子都逐条相等）
-    ⇒ 分流后峰值日可拿到 ~94%。**残余缺口**：单个分区仍可能 >3000（如 0825 的 sz 3,357），
-    那部分拿不到 —— 由完整性门如实记成 partial（不掩盖）。
+    `plate ∈ {sz, sh, bj}` 是**精确分区**（实测 `sz+sh+bj == total`，多个大日子逐条相等）。
+    🔴 2026-10-27（DEF-20261024-07 收口）：**单分区仍可能 > 3,000**（sz 峰值 4,063）
+    ⇒ 交给 `_fetch_plate` 逐级分解（子板块 → 证券分批 → 时间片）；三条轴都失败就记 mismatch
+    判 partial。**不许**把"只取到 3,000 条"当成"已取全"。
     """
     t_day = time.time()
     # 首页探针（读"源声明总量"）——只标原始层分片标签，**不改任何取数语义**：
@@ -583,52 +789,15 @@ def _fetch_day(day: str) -> tuple:
         rows, _st, sizes, dropped, gaps, short_mid = _fetch_pages(day, "", t_day)
         src_total = max(_st, total0)
     else:
-        rows, sizes, dropped, gaps, short_mid, parts = [], [], [], [], [], []
+        acc = {"rows": [], "sizes": [], "dropped": [], "gaps": [], "short_mid": [], "parts": []}
         for plate in ("sz", "sh", "bj"):
-            # 🔴 2026-10-26（DEF-20261024-07）：先探该分区的声明量；**超源侧上限就按时间片再切**
-            #    （实测 sz 峰值日 4,063 > 3,000 ⇒ 旧实现只能拿到 3,000，每天固定缺几百条）。
-            p_total = _probe_total(day, plate)
-            if p_total > SLICE_MAX_ITEMS:
-                plan = plan_time_slices(
-                    lambda lo, hi: _probe_total(day, plate, _se_str(day, lo, hi)),
-                    first_total=p_total, cap=SLICE_TARGET_ITEMS,
-                    max_depth=SLICE_MAX_DEPTH)
-                got_sum, n_rows0 = 0, len(rows)
-                for lo, hi, t in plan:
-                    _SLICE["se"] = _se_str(day, lo, hi)
-                    try:
-                        r2, st2, sz2, dr2, gp2, sm2 = _fetch_pages(day, plate, t_day,
-                                                                  gap_base=len(gaps))
-                    finally:
-                        _SLICE["se"] = ""          # 一定复位：否则后面的分区会用错窗口
-                    rows += r2
-                    sizes += sz2
-                    dropped += dr2
-                    gaps += [f"{plate}#{g}" for g in gp2]
-                    short_mid += [f"{plate}#{p}" for p in sm2]
-                    got_sum += max(int(st2 or 0), int(t or 0))
-                parts.append(f"{plate} {p_total}⇒{len(plan)} 片")
-                log(f"  {day}/{plate} 声明 {p_total:,} 条 > 源侧单查询 {SLICE_MAX_ITEMS:,} ⇒ "
-                    f"按时间片切 {len(plan)} 片（各片声明和 {got_sum:,}"
-                    f"{' = 整日声明 ✓' if got_sum == p_total else ' ≠ 整日声明 ⚠️ 需人工核'}）")
-                # 对拍（缺陷单要求）：切分后各片声明之和必须等于整日声明，否则说明端点语义
-                # 不是"左闭右开" ⇒ 可能重/漏，当天按 partial 记账（不许当全量）。
-                if got_sum != p_total:
-                    gaps.append(f"{plate}#slice_mismatch")
-                _slice_log = len(rows) - n_rows0
-                log(f"  {day}/{plate} 时间片入库 {_slice_log:,} 行")
-            else:
-                r2, st2, sz2, dr2, gp2, sm2 = _fetch_pages(day, plate, t_day, gap_base=len(gaps))
-                rows += r2
-                sizes += sz2
-                dropped += dr2
-                gaps += [f"{plate}#{g}" for g in gp2]
-                short_mid += [f"{plate}#{p}" for p in sm2]
-                parts.append(f"{plate} {st2}")
+            _fetch_plate(day, plate, t_day, acc)
+        rows, sizes, dropped = acc["rows"], acc["sizes"], acc["dropped"]
+        gaps, short_mid = acc["gaps"], acc["short_mid"]
         src_total = total0
         log(f"  {day} 声明 {total0:,} 条 > {PLATE_SPLIT_MIN} ⇒ 按 plate 分流"
-            f"（{' / '.join(parts)}）；单查询上限 {SLICE_MAX_ITEMS} 条，超限分区已按时间片再切，"
-            f"残余缺口由完整性门记录")
+            f"（{' / '.join(acc['parts'])}）；单查询上限 {SLICE_MAX_ITEMS} 条，"
+            f"超限分区已按 子板块→证券分批→时间片 逐级分解，残余缺口由完整性门记录")
     seen, out = set(), []
     for r in rows:
         if r["ann_id"] in seen:
@@ -762,6 +931,63 @@ TOL_MIN = 2                         # 🔴 2026-10-05 修正：此前把"源声�
                                     #    505/505 精确入库。**容差不该用来盖住真实丢行**。
 
 
+def judge_status(src_total: int, n_back: int, dropped: list | None = None,
+                 gaps: list | None = None, short_mid: list | None = None,
+                 page_sizes: list | None = None, has_rows: bool | None = None) -> tuple:
+    """完整性门 → `(status, note)`（**纯函数**：不连库、不联网 ⇒ 自检/回归可直接断言）。
+
+    判据顺序（先到先判，前面的更严重）：
+      ① 源声明 0 且无行 → ok（非交易日）/ 库内已有行 → partial（源抖动，待重拉自愈）；
+      ② `gaps` 非空（含缺页与 `#stock_mismatch`/`#slice_mismatch` 切分对拍标记）→ partial；
+      ③ `short_mid` 非空（分区内部短页 = 中间页被截断）→ partial；
+      ④ 有声明却解析到 0 行 → fail；
+      ⑤ `|源声明 − 入库 − 跳过| ≤ 容差` → ok；否则 partial。
+    🔴 容差只给"源侧头计数与列表抖动"（`TOL_RATIO`），**不许用来盖住真实丢行**
+    （DEF-20261024-07 的教训：撞源侧 100 页上限时差的 357~1,063 条必须判 partial）。
+    """
+    dropped = dropped or []
+    gaps = gaps or []
+    has_rows = bool(n_back) if has_rows is None else has_rows
+    if short_mid is None:
+        short_mid = [i + 1 for i, s in enumerate((page_sizes or [])[:-1]) if s < PAGE_SIZE]
+    diff = src_total - n_back - len(dropped)
+    tol = max(TOL_MIN, int(TOL_RATIO * max(src_total, 0)))
+    skip_note = ""
+    if dropped:
+        from collections import Counter
+        c = Counter(d["reason"] for d in dropped)
+        skip_note = "跳过 " + "、".join(f"{k} {v}" for k, v in c.most_common())
+    if src_total == 0 and not n_back:
+        return "ok", "源声明 0 条（非交易日/假期）"
+    if src_total == 0 and n_back:
+        # 🔴 空响应但库里已有行（2026-10-06 加）：**不清旧行**是对的（见 `write_day` 的 `if rows:`），
+        # 但不能记 `ok` —— 否则账本出现"源声明 0 条 / 实存 N 行 / ok"这种自相矛盾的行，
+        # 而且该日**再也不会被拉取**（`ok` 不进补漏集合）。记 partial ⇒ 下一轮自动重拉自愈。
+        return "partial", (f"源返回空（声明 0 条）但库内已有 {n_back} 行 —— 保留既有行、"
+                           f"判 partial 待重拉（疑源侧抖动；空响应不清旧数据是刻意设计）")
+    if gaps:
+        pages = [g for g in gaps if "mismatch" not in str(g)]
+        marks = [g for g in gaps if "mismatch" in str(g)]
+        msg = []
+        if pages:
+            msg.append(f"**跳过 {len(pages)} 页**（缺页 {pages[:6]}{'…' if len(pages) > 6 else ''}，"
+                       f"三次重试仍失败）")
+        if marks:
+            msg.append(f"切分对拍不符 {len(marks)} 项（{marks[:4]}）——源侧未按切分返回全部")
+        return "partial", ("；".join(msg) + f"——已入库 {n_back} 条，稍后重跑该日自愈")
+    if short_mid:
+        return "partial", f"中间页被截断（第 {short_mid[:5]} 页不足 {PAGE_SIZE} 条）"
+    if not has_rows:
+        return "fail", f"源声明 {src_total} 条但解析到 0 条"
+    if abs(diff) <= tol:
+        return "ok", (f"源声明 {src_total}、入库 {n_back}"
+                      + (f"（差 {diff}，源侧头计数与列表不一致，容差 {tol}）" if diff else "")
+                      + (f"；{skip_note}" if skip_note else ""))
+    return "partial", (f"源声明 {src_total} 条、入库 {n_back} 条、"
+                       f"跳过 {len(dropped)} 条（差 {diff}，超容差 {tol}）"
+                       + (f"；{skip_note}" if skip_note else ""))
+
+
 def write_day(con, day: str, rows: list, src_total: int, n_pages: int,
               dropped: list | None = None, page_sizes: list | None = None,
               gaps: list | None = None, short_mid: list | None = None) -> dict:
@@ -790,43 +1016,8 @@ def write_day(con, day: str, rows: list, src_total: int, n_pages: int,
         raise RuntimeError(f"{day} 写后核对不符：应存 {len(rows)}、实存 {n_back}")
     # 判据一：中间页被截断（比"只看总数"更强的信号）；判据二：头计数容差
     # `short_mid` 由取数层给（它知道分区边界）；缺省时按旧的平铺口径算，兼容旧调用/测试。
-    if short_mid is None:
-        short_mid = [i + 1 for i, s in enumerate(page_sizes[:-1]) if s < PAGE_SIZE]
-    diff = src_total - n_back - len(dropped)
-    tol = max(TOL_MIN, int(TOL_RATIO * max(src_total, 0)))
-    skip_note = ""
-    if dropped:
-        from collections import Counter
-        c = Counter(d["reason"] for d in dropped)
-        skip_note = "跳过 " + "、".join(f"{k} {v}" for k, v in c.most_common())
-    if src_total == 0 and not rows:
-        if n_back:
-            # 🔴 空响应但库里已有行（2026-10-06 加）：**不清旧行**是对的（见上 `if rows:`），
-            # 但不能记 `ok` —— 否则账本出现"源声明 0 条 / 实存 N 行 / ok"这种自相矛盾的行，
-            # 而且该日**再也不会被拉取**（`ok` 不进补漏集合）。记 partial ⇒ 下一轮自动重拉自愈。
-            status = "partial"
-            note = (f"源返回空（声明 0 条）但库内已有 {n_back} 行 —— 保留既有行、判 partial 待重拉"
-                    f"（疑源侧抖动；空响应不清旧数据是刻意设计）")
-        else:
-            status, note = "ok", "源声明 0 条（非交易日/假期）"
-    elif gaps:
-        status = "partial"
-        note = (f"**跳过 {len(gaps)} 页**（缺页 {gaps[:6]}{'…' if len(gaps) > 6 else ''}，"
-                f"三次重试仍失败）——已入库 {n_back} 条，稍后重跑该日自愈")
-    elif short_mid:
-        status = "partial"
-        note = f"中间页被截断（第 {short_mid[:5]} 页不足 {PAGE_SIZE} 条）"
-    elif not rows:
-        status, note = "fail", f"源声明 {src_total} 条但解析到 0 条"
-    elif abs(diff) <= tol:
-        status = "ok"
-        note = (f"源声明 {src_total}、入库 {n_back}"
-                + (f"（差 {diff}，源侧头计数与列表不一致，容差 {tol}）" if diff else "")
-                + (f"；{skip_note}" if skip_note else ""))
-    else:
-        status, note = "partial", (f"源声明 {src_total} 条、入库 {n_back} 条、"
-                                   f"跳过 {len(dropped)} 条（差 {diff}，超容差 {tol}）"
-                                   + (f"；{skip_note}" if skip_note else ""))
+    status, note = judge_status(src_total, n_back, dropped, gaps, short_mid, page_sizes,
+                                has_rows=bool(rows))
     prev = con.execute("SELECT first_ok_at, status FROM ann_import_log WHERE ann_date = ?",
                        [day]).fetchone()
     first_ok = prev[0] if (prev and prev[0] and (prev[1] == "ok" or status != "ok")) else \
@@ -1292,10 +1483,13 @@ def _self_test() -> int:
        a == "2026-08-28 00:00:00~2026-08-28 11:59:59"
        and b == "2026-08-28 12:00:00~2026-08-28 23:59:59", f"{a} | {b}")
 
-    # ② 真实形态（2026-10-26 探针实测 2026-08-28 / sz：整日声明 4,063，其中绝大部分在凌晨发布）
-    #    用"分段线性发布密度"造一个**可加**的模拟源（累计量取整做差 ⇒ 各片之和恰好等于整日）。
+    # ② 纯逻辑形态：`plan_time_slices` 必须"能切就切、切开之和 == 整段"
+    #    ⚠️ 2026-10-27 更正：**这条不是"真实形态"**。真实源侧绝大多数公告的
+    #    `announcementTime` 是当日 00:00:00（源按日分组）⇒ 起点 00:00 的切片原样返回整块，
+    #    时间片在真实数据上切不动（8-28/sz 切 5 片与 7 片入库都只有 3,220）。
+    #    这条只证明"若探针返回的声明量能可加地降下来，递归二分是对的"。
     _edges = [0, 240, 720, 1440]          # 00:00 / 04:00 / 12:00 / 24:00
-    _dens = [3.0, 0.5, 0.1]               # 条/分钟：夜里最密、盘中稀
+    _dens = [3.0, 0.5, 0.1]               # 条/分钟（可加的模拟源）
 
     def _cum(minute: int) -> float:
         tot = 0.0
@@ -1335,8 +1529,123 @@ def _self_test() -> int:
        and all(t > SLICE_MAX_ITEMS for _l, _h, t in plan_bad),
        f"{len(plan_bad)} 片 / 探测 {len(_probes)} 次（深度 4 ⇒ 最多 31 次 ≈ 78s，且到点即停）")
 
+    # ④ 证券分批（纯逻辑）
+    _codes = [(f"{900000 + i:06d}", f"o{i}") for i in range(120)]
+    _bs = plan_stock_batches(_codes)
+    ck("④ plan_stock_batches：每批 ≤ 50 只、并集 == 输入（不重不漏、顺序不变）",
+       len(_bs) == 3 and all(len(x) <= SOURCE_MAX_SECS for x in _bs)
+       and [c for x in _bs for c in x] == _codes, f"{len(_bs)} 批 / 各 {[len(x) for x in _bs]}")
+    ck("④b `stock` 串形态 = `代码,orgId;代码,orgId`（只给代码源侧回 0 条，实测）",
+       stock_param([("000001", "gssz0000001"), ("300322", "9900022168")])
+       == "000001,gssz0000001;300322,9900022168", stock_param(_bs[0])[:44] + "…")
+
+    # ⑤ / ⑥ / ⑦ 端到端桩源：**复刻 2026-08-28 的真实形态**（整日 6,537 = sz 4,063（= szmb 1,811 +
+    #    szcy 2,252）+ sh 2,236 + bj 238；单查询最多服务 100 页 = 3,000 条，越界页整页重复最后一页）。
+    #    开关用于造负例：源侧不认子板块 / 丢弃 `stock` 过滤。
+    class _Stub:
+        def __init__(self, parts, honor_parts=True, honor_stock=True):
+            self.honor_parts, self.honor_stock = honor_parts, honor_stock
+            self.recs, n = [], 0
+            for grp, cnt in parts.items():
+                for i in range(cnt):
+                    n += 1
+                    self.recs.append({
+                        "announcementId": f"{n:08d}",
+                        "secCode": f"{900000 + (i % 120):06d}",
+                        "secName": f"桩{grp}{i}",
+                        "announcementTitle": f"{grp} 桩公告 {n}",
+                        "announcementTime": 1787875200000,   # 2026-08-28 00:00:00 (+08)
+                        "_grp": grp,
+                    })
+            self.calls = 0
+            self.total = len(self.recs)
+
+        def _match(self, plate, stock):
+            rows = self.recs
+            if plate in ("sz", "sh", "bj"):
+                rows = [r for r in rows if r["_grp"] == plate or
+                        (plate == "sz" and r["_grp"] in ("szmb", "szcy"))]
+            elif plate in ("szmb", "szcy"):
+                if self.honor_parts:
+                    rows = [r for r in rows if r["_grp"] == plate]
+                else:
+                    # 源侧不认该值 ⇒ 直接回整块 sz（真源对未知 plate 值就是"不过滤"）
+                    rows = [r for r in rows if r["_grp"] in ("szmb", "szcy")]
+            if stock:
+                codes = {p.split(",")[0] for p in stock.split(";") if "," in p}
+                if self.honor_stock and len(codes) <= SOURCE_MAX_SECS:
+                    rows = [r for r in rows if r["secCode"] in codes]
+                # 否则：**静默丢弃过滤**（实测 51 只即如此）⇒ 返回整块
+            return rows
+
+        def fetch_page(self, day, page, retries=3, plate=""):
+            self.calls += 1
+            rows = self._match(plate, _STOCK["v"])
+            total = len(rows)
+            if page <= SOURCE_MAX_PAGES:
+                page_rows = rows[(page - 1) * PAGE_SIZE: page * PAGE_SIZE]
+            else:                                   # 越界页：整页重复最后一页（真源行为）
+                pages = max(1, min(SOURCE_MAX_PAGES, -(-total // PAGE_SIZE)))
+                page_rows = rows[(pages - 1) * PAGE_SIZE: pages * PAGE_SIZE]
+            return [dict(r) for r in page_rows], total, (-(-total // PAGE_SIZE)) if total else 0
+
+    _orig = {k: globals()[k] for k in ("fetch_page", "plate_codes", "_raw_land",
+                                       "_raw_mark_probe", "_raw_writer")}
+
+    class _NoRaw:
+        shards: list = []
+
+    def _run_stub(stub):
+        globals()["fetch_page"] = stub.fetch_page
+        globals()["plate_codes"] = lambda plate: _codes if plate in ("sz", "sh", "bj") else []
+        globals()["_raw_land"] = lambda *a, **k: None
+        globals()["_raw_mark_probe"] = lambda *a, **k: None
+        globals()["_raw_writer"] = lambda day: _NoRaw()
+        try:
+            return _fetch_day("20260828")
+        finally:
+            for k, v in _orig.items():
+                globals()[k] = v
+
+    _REAL = {"szmb": 1811, "szcy": 2252, "sh": 2236, "bj": 238}
+
+    # ⑤ 正例（子板块轴）：必须把整日 6,537 条**全部**取回，且完整性门判 ok
+    st = _Stub(_REAL)
+    rows, src_total, _npg, dropped, sizes, gaps, short_mid = _run_stub(st)
+    stat, note = judge_status(src_total, len(rows), dropped, gaps, short_mid, sizes,
+                              has_rows=bool(rows))
+    ck("⑤ 桩源（整日 6,537，sz 4,063 超 3,000 上限）⇒ 按子板块切后**入库 == 源声明**、判 ok",
+       st.total == 6537 and len(rows) == st.total and src_total == 6537 and stat == "ok" and not gaps,
+       f"入库 {len(rows)} / 声明 {src_total} / {stat} / 请求 {st.calls} 次")
+
+    # ⑥ 正例（证券轴兜底）：源侧**不认 szmb/szcy** ⇒ 必须退回证券分批，仍取全、判 ok
+    st2 = _Stub(_REAL, honor_parts=False)
+    rows2, src2, _np2, dr2, sz2_, gp2, sm2_ = _run_stub(st2)
+    stat2, _n2 = judge_status(src2, len(rows2), dr2, gp2, sm2_, sz2_, has_rows=bool(rows2))
+    ck("⑥ 源侧不认子板块 ⇒ 证券分批（50 只/批）兜底，仍取全 6,537、判 ok",
+       len(rows2) == st2.total and stat2 == "ok" and not gp2,
+       f"入库 {len(rows2)} / 声明 {src2} / {stat2} / 请求 {st2.calls} 次")
+
+    # ⑦ 负例（判据必须变红）：源侧把子板块与 `stock` 过滤**全都丢弃**（= 真硬限制）
+    #    桩声明 6,337、单查询只服务 3,000 ⇒ **必须判 partial**，绝不许把源侧上限当全量。
+    st3 = _Stub({"szmb": 1650, "szcy": 2200, "sh": 2250, "bj": 237},
+                honor_parts=False, honor_stock=False)
+    rows3, src3, _np3, dr3, sz3, gp3, sm3 = _run_stub(st3)
+    stat3, note3 = judge_status(src3, len(rows3), dr3, gp3, sm3, sz3, has_rows=bool(rows3))
+    ck("⑦ 负例：源侧丢弃全部切分（声明 6,337、单查询只 3,000）⇒ **必须 partial**（不许当全量）",
+       stat3 == "partial" and len(rows3) < src3,
+       f"入库 {len(rows3)} / 声明 {src3} / {stat3} / {note3[:60]}")
+    ck("⑦b 负例留痕：partial 的理由里必须出现 `mismatch`（切分对拍不符），不能只有'缺页'",
+       any("mismatch" in str(g) for g in gp3), f"gaps = {gp3[:4]}")
+
+    # ⑦c 头计数判据本身（**独立于 gaps**）：容差只有 0.2%（+2 条），不许把 3,000 当 6,337 的全量
+    _ok_stat = judge_status(6337, 6337, [], [], [])[0]
+    _bad_stat = judge_status(6337, 3000, [], [], [])[0]
+    ck("⑦c 头计数判据：入库 3,000 / 声明 6,337 ⇒ partial；入库 == 声明 ⇒ ok",
+       _bad_stat == "partial" and _ok_stat == "ok", f"{_bad_stat} / {_ok_stat}")
+
     bad = [c for c in checks if not c[1]]
-    print(f"【公告日更 时间片自检】{len(checks)} 项")
+    print(f"【公告日更 切分自检】{len(checks)} 项")
     for name, okv, det in checks:
         print(("  ✓ " if okv else "  ✗ ") + f"{name}｜{det}")
     print(f"结论：{'全部通过' if not bad else 'FAIL ' + str(len(bad))}")
