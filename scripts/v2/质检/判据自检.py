@@ -107,8 +107,119 @@ def _resolve(script: str) -> Path:
     return alt if alt.exists() else p
 
 
+# ── ④d 扩面：`subprocess.*(text=True)` 缺 `encoding=` 的三块盲区（DEF-20261027-07）─────
+# 🔴 为什么这条判据在我们这个文件里（而不是待在 `复盘.py` 里）：
+#   2026-10-27 03:10 的 ④d（`复盘.py::scan_text_encoding`）只扫 `scripts\v2\**\*.py`，
+#   而它的覆盖率被三块空白吃掉，**却输出"0 处"**（= 绿得像全覆盖）：
+#     ① `functools.partial(subprocess.run, text=True)` 的间接引用（AST 里 func 不是直接的 subprocess.X）；
+#     ② 参数**从调用方透传**（`def _run(cmd, **kw): return subprocess.run(cmd, **kw)`）—— 只能 WARN；
+#     ③ 不在 `scripts\v2` 下的 Python（`apps\strategy\**` 改得比 scripts 还频繁、`apps\live(_crypto)`）。
+#   ⇒ 这里把同一判据做成**扩面版**（AST 静态、0 网络、秒级），盖住 ①②③ 的可静态判定部分，
+#   并**必须**把扫描根与不覆盖清单打出来（绿要有明确含义）。`复盘.py` 换成本函数只需一行（见 docstring 末）。
+_SUB_FNS = ("run", "Popen", "check_output", "call", "check_call")
+SCAN_ROOTS = ("scripts/v2", "apps/strategy", "apps/live", "apps/live_crypto", "scripts")
+#: ④d 明确**不覆盖**的范围（打印出来，让"绿"有边界；不要假装全覆盖）
+UNCOVERED = (
+    "动态取函数（`getattr(subprocess, name)` / 别名再赋值超过一跳）",
+    "`**kw` 由调用方透传（静态判不出 ⇒ 只 WARN，不判红）",
+    "非 .py 的解码路径（`.ps1`/`.cmd`/`.sh` 里的管道编码）",
+    "第三方库内部自己 call 子进程",
+)
+
+
+def scan_text_encoding_wide(root: Path = ROOT, roots=SCAN_ROOTS) -> dict:
+    r"""扫**扩面**后的 `text=True` 缺 `encoding=` 反模式。
+
+    返回 `{scanned, roots, strong, weak, uncovered}`：
+      · `strong` —— 能静态证实的（直接调 subprocess.* / `functools.partial(subprocess.X, text=True)`
+        / `from subprocess import run as _r` 别名）⇒ **判红**；
+      · `weak`   —— `**kw` 透传或 `text=<变量>`：无法静态判定，**只 WARN**（"没扫到" ≠ "没风险"）；
+      · `scanned` —— 分母（看了多少个 .py），没有分母的判据会腐烂成"0 处 = 安全"。
+    机理（2026-10-26 实测，不是理论）：Windows 下 `text=True` 缺省按 locale（cp936）解码子进程输出；
+    子进程吐 UTF-8 时 `subprocess` 的 `_readerthread` 抛 `UnicodeDecodeError`，**主流程只看到空读数**。
+    """
+    strong: list[str] = []
+    weak: list[str] = []
+    scanned = 0
+    import ast
+
+    seen: set = set()
+    for r in roots:
+        base = root / r
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*.py")):
+            key = p.resolve()
+            if key in seen:
+                continue
+            seen.add(key)
+            scanned += 1
+            try:
+                src = p.read_text(encoding="utf-8", errors="replace")
+                tree = ast.parse(src)
+            except (OSError, SyntaxError):
+                continue                 # 读不了/语法错的文件归别的域管（这里不重复判）
+            rel = p.relative_to(root).as_posix()
+            # 模块别名：`import subprocess as sp`；函数别名：`from subprocess import run as _r`
+            mod_alias, fn_alias = {"subprocess"}, set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for al in node.names:
+                        if al.name == "subprocess" and al.asname:
+                            mod_alias.add(al.asname)
+                elif isinstance(node, ast.ImportFrom) and (node.module or "") == "subprocess":
+                    for al in node.names:
+                        if al.name in _SUB_FNS:
+                            fn_alias.add(al.asname or al.name)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = node.func
+                is_direct = False
+                if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                    is_direct = fn.value.id in mod_alias and fn.attr in _SUB_FNS
+                elif isinstance(fn, ast.Name):
+                    is_direct = fn.id in fn_alias
+                if is_direct:
+                    kw = {k.arg: k.value for k in node.keywords if k.arg}
+                    passthru = any(k.arg is None for k in node.keywords)
+                    if "text" not in kw and not passthru:
+                        continue
+                    if "encoding" in kw:
+                        continue
+                    if "text" in kw and isinstance(kw["text"], ast.Constant) and kw["text"].value is False:
+                        continue
+                    if "text" in kw and isinstance(kw["text"], ast.Constant) and kw["text"].value is True:
+                        strong.append("%s:%d" % (rel, node.lineno))
+                    else:
+                        weak.append("%s:%d（`text=` 非字面量 或 `**kw` 透传 ⇒ 判不出）"
+                                    % (rel, node.lineno))
+                    continue
+                # `functools.partial(subprocess.run, text=True)`（① 的形态）
+                if isinstance(fn, ast.Attribute) and fn.attr == "partial":
+                    for arg in node.args:
+                        sub = False
+                        if isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name):
+                            sub = arg.value.id in mod_alias and arg.attr in _SUB_FNS
+                        elif isinstance(arg, ast.Name):
+                            sub = arg.id in fn_alias
+                        if not sub:
+                            continue
+                        kw = {k.arg: k.value for k in node.keywords if k.arg}
+                        if "text" in kw and "encoding" not in kw:
+                            if isinstance(kw["text"], ast.Constant) and kw["text"].value is False:
+                                continue
+                            strong.append("%s:%d（functools.partial 绑定 text=True 未给 encoding）"
+                                          % (rel, node.lineno))
+    return {"scanned": scanned, "roots": list(roots), "strong": sorted(set(strong)),
+            "weak": sorted(set(weak)), "uncovered": list(UNCOVERED)}
+
+
 def _self_test() -> int:
-    """聚合器自检（**2 例**）：证明"子进程 rc 非 0 ⇒ 本域红"没有写反。"""
+    """聚合器自检（**9 例**）：①~③ 证明"子进程 rc 非 0 ⇒ 本域红"没写反；
+    ④~⑨ 是 ④d 扩面判据的**正反例**（DEF-20261027-07 的验收判据：partial / 透传各一个夹具，
+    判据必须报出来；带 `encoding=` 与 `text=False` 必须不报）。
+    """
     import tempfile
     checks: list[tuple[str, bool, str]] = []
     with tempfile.TemporaryDirectory() as td:
@@ -122,6 +233,40 @@ def _self_test() -> int:
         checks.append(("② 子进程 rc=1 ⇒ 判红", not r_bad["ok"], f"rc={r_bad['rc']}"))
         r_missing, _ = _run_one("MISSING", str(Path(td) / "nope.py"), [], 60)
         checks.append(("③ 脚本不存在 ⇒ 判红（不许静默跳过）", not r_missing["ok"], r_missing["tail"][:40]))
+
+        # ── ④d 扩面判据的正反例（真造 .py 文件，真跑 scan_text_encoding_wide）──────────
+        root = Path(td) / "repo"
+        (root / "scripts" / "v2").mkdir(parents=True)
+        (root / "apps" / "strategy").mkdir(parents=True)
+
+        def _w(rel: str, body: str) -> None:
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+
+        _w("scripts/v2/_ok_enc.py",
+           'import subprocess\nsubprocess.run(["cmd"], text=True, encoding="utf-8")\n')
+        _w("scripts/v2/_ok_bytes.py", 'import subprocess\nsubprocess.run(["cmd"], text=False)\n')
+        _w("scripts/v2/_bad_partial.py",
+           'import functools, subprocess\n_run = functools.partial(subprocess.run, text=True)\n')
+        _w("apps/strategy/_bad_passthru.py",
+           'import subprocess\ndef _run(cmd, **kw):\n    return subprocess.run(cmd, **kw)\n')
+        _w("apps/live/_bad_direct.py", 'import subprocess\nsubprocess.check_output("x", text=True)\n')
+        got = scan_text_encoding_wide(root)
+        st = "\n".join(got["strong"])
+        wk = "\n".join(got["weak"])
+        checks.append(("④ ④d：带 encoding= ⇒ 不报（正例）",
+                       "_ok_enc.py" not in st and "_ok_enc.py" not in wk, st[:60]))
+        checks.append(("⑤ ④d：text=False ⇒ 不报（正例）",
+                       "_ok_bytes.py" not in st and "_ok_bytes.py" not in wk, st[:60]))
+        checks.append(("⑥ ④d：`functools.partial(subprocess.run, text=True)` ⇒ 判红（盲区①，正例）",
+                       "_bad_partial.py" in st, st[:60]))
+        checks.append(("⑦ ④d：`**kw` 透传 ⇒ 至少 WARN（盲区②，判不出≠没风险）",
+                       "_bad_passthru.py" in wk, wk[:60]))
+        checks.append(("⑧ ④d：`apps/web` 之外的 `apps/**` 也被扫到（盲区③，正例）",
+                       "_bad_direct.py" in st, st[:60]))
+        checks.append(("⑨ ④d：分母必报 —— `scanned` = 真扫到的 .py 数（5 个夹具）",
+                       got["scanned"] == 5, f"scanned={got['scanned']}"))
     ok = 0
     print(f"【{COMMAND} 自检】{len(checks)} 例")
     for name, passed, detail in checks:
@@ -181,11 +326,34 @@ def main(argv=None) -> int:
         mark = "✓" if r["ok"] else "✗"
         print(f"  {mark} {name:20s} rc={str(r['rc']):4s} {r['secs']:5.1f}s  {r['tail']}")
 
+    # ④d **扩面**（DEF-20261027-07）：扫描根与不覆盖清单**先打印**，再报读数 ——
+    # 让"④d 绿"有明确含义，而不是"只扫了 scripts\v2 所以绿"。
+    wide = scan_text_encoding_wide(ROOT)
+    print(f"  ④d 扩面：roots={list(wide['roots'])} 扫描 {wide['scanned']} 个 .py ⇒ "
+          f"判红 {len(wide['strong'])} 处 / 判不出(只 WARN) {len(wide['weak'])} 处")
+    print(f"      不覆盖：{'；'.join(wide['uncovered'])}")
+    for x in wide["strong"][:8]:
+        print(f"      ✗ {x}")
+    for x in wide["weak"][:8]:
+        print(f"      ⚠ {x}")
+    wide_bad = bool(wide["strong"])
+    if wide_bad:
+        results.append({"name": "④d(扩面)", "script": "判据自检.scan_text_encoding_wide",
+                        "rc": 1, "ok": False,
+                        "tail": f"text=True 缺 encoding= {len(wide['strong'])} 处（扩面扫描）",
+                        "secs": 0.0})
+
     bad = [r for r in results if not r["ok"]]
     if a.json:
         print(json.dumps({"schema": 1, "ok": not bad, "command": COMMAND,
                           "data": {"targets": len(results), "failed": len(bad),
-                                   "results": results}}, ensure_ascii=False))
+                                   "results": results,
+                                   "enc_wide": {"scanned": wide["scanned"],
+                                                "roots": wide["roots"],
+                                                "strong": wide["strong"][:20],
+                                                "weak": wide["weak"][:20],
+                                                "uncovered": wide["uncovered"]}}},
+                         ensure_ascii=False))
         return 0 if not bad else 1
 
     print(f"==> {COMMAND} " + ("PASS" if not bad else f"FAIL（{len(bad)}/{len(results)} 红）"))

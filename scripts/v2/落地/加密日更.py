@@ -2509,11 +2509,17 @@ def self_test() -> int:
     _today = _utcnow().date()
     _w = _stats_window([_today - timedelta(days=1), _today])
     _w_none = _stats_window([_today - timedelta(days=400)])
-    if _w and _w[2] == [_today - timedelta(days=1), _today] and _w_none is None:
-        print("  ✓ _stats_window：墙内两天都在窗口内；全墙外 ⇒ None（不取、也不算失败）")
+    _w_only_today = _stats_window([_today])
+    # 🔴 DEF-20261027-03/-08（2026-10-27）：统计族**不收未收线的今天**。
+    #    旧断言期望 `_w[2] == [昨天, 今天]` —— 那正是 partial 的成因（窗口跨未收线日 ⇒ 源只给到
+    #    当前时刻，cover 却声称覆盖整天）。现在改成"只含昨天"，并**加一条负例**：
+    #    只给今天 ⇒ 必须 `None`（谁把 `d < _today_utc` 去掉，本项立刻红）。
+    if (_w and _w[2] == [_today - timedelta(days=1)] and _w_none is None
+            and _w_only_today is None):
+        print("  ✓ _stats_window：只收**已收线**日（今天被排除；只给今天 ⇒ None，不取也不算失败）")
     else:
         ok = False
-        print(f"  ✗ _stats_window 口径不对：{_w} / {_w_none}")
+        print(f"  ✗ _stats_window 口径不对：{_w} / {_w_none} / 只有今天={_w_only_today}")
     # `--raw-only` 的"已有"判据必须读**原始层自己的 .meta**（不许接第二套账本）
     if "RAWLAYER.read_meta(" in _inspect.getsource(_raw_cover_days):
         print("  ✓ --raw-only 的跳过判据读原始层 .meta（单一事实来源，不另建索引）")
