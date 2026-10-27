@@ -158,3 +158,5 @@ _adata_*/
 strat_snap_*/
 rawqc_*/
 cli_check_*/
+# 物化缓存与反向索引（apps/strategy/matcache.py / runs_lifecycle.py 的落点，可重建；2026-10-27）
+_cache/

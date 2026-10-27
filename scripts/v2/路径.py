@@ -72,6 +72,12 @@ FACT_ROOT: Path = _resolve("ADATA_FACT_ROOT", _DEFAULT_FACT)
 
 #: 过渡期旧位置（E 侧 junction / 旧目录）—— 只给判据与迁移脚本用，**业务代码不要引用**。
 LEGACY_FACT_DIR: Path = ROOT / "parquet_v2"
+
+#: 归档区（机外可回收盘）：工作区冷却条目的去处（`scripts\v2\工作区归档.py`）。
+#: 🔴 2026-10-27 加（DEF-20261026-38）：`apps\strategy\runs_lifecycle.py` 的 `--apply` 归档根
+#:    原本自带一份 `G:\A-data_archive` 字面量 ⇒ 被门禁「跨盘一致性」D1 判红（新文件带盘符）。
+#:    **它不跟 ROOT 走**（归档是独立盘，不是仓库的一部分），所以单独常量 + 环境变量逃生口。
+ARCHIVE_ROOT: Path = Path(os.environ.get("ADATA_ARCHIVE_ROOT") or r"G:\A-data_archive")
 LEGACY_FACT_DIR_BAK: Path = ROOT / "_old_parquet_v2_20261017"
 
 #: 业务层九个在役 lake 仍在仓根下（**2026-10-17 迁移不动**；catalog.db 里硬绑绝对路径）

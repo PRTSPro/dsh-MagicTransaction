@@ -62,7 +62,10 @@ DEFAULT_LIMIT = 1500          # 币安 klines 单次上限；5.2 天，覆盖 ba
 
 
 def _root() -> Path:
-    return Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
+    """仓根：容器里由 `ADATA_ROOT` 给；本机从 `__file__` 反推（**不写死盘符** —— 路径单一来源，
+    判据 = 门禁「跨盘一致性」D1）。本文件位于 `<仓根>/apps/live_crypto/magic.py`。"""
+    env = os.environ.get("ADATA_ROOT")
+    return Path(env) if env else Path(__file__).resolve().parents[2]
 
 
 def _state() -> Path:
