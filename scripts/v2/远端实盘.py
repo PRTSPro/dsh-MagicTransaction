@@ -78,6 +78,23 @@ def _load_cfg() -> dict:
         v = os.environ.get(env)
         if v:
             cfg[key] = int(v) if key == "port" else v
+    # 🔴 MSYS/git-bash 会把**看起来像 POSIX 绝对路径的环境变量值**改写成 Windows 路径
+    #    （实测：`ADATA_REMOTE_DIR=/srv/adata` 传给 python.exe 时变成
+    #     `C:/Users/<用户>/.dsh/.../bash-win32-x64/srv/adata`）⇒ scp/ssh 的目标目录根本不存在。
+    #    这里做一次显式护栏：`compose_dir` 若长得像 Windows 路径 ⇒ 拒用环境值、回落 JSON，
+    #    并留一行 warn（**不静默**，否则部署"成功"了但文件传到了不存在的目录）。
+    _cd = str(cfg.get("compose_dir") or "")
+    if _cd.startswith("/") is False and (":" in _cd[:3] or "\\" in _cd):
+        _json_cd = ""
+        if CFG.exists():
+            try:
+                _json_cd = str(json.loads(CFG.read_text(encoding="utf-8")).get("compose_dir") or "")
+            except (OSError, ValueError):
+                _json_cd = ""
+        if _json_cd.startswith("/"):
+            print(f"[warn] ADATA_REMOTE_DIR 被 MSYS 改写成 Windows 路径（{_cd[:40]}…）"
+                  f"⇒ 拒用，回落配置文件里的 {_json_cd}", file=sys.stderr)
+            cfg["compose_dir"] = _json_cd
     cfg.setdefault("port", 22)
     cfg.setdefault("compose_dir", "/srv/adata")
     return cfg
@@ -206,15 +223,27 @@ def cmd_logs(a) -> int:
     return 0 if p.returncode == 0 else 1
 
 
+#: 角色 → 镜像仓库名（**必须与 docker/compose.yml 的 `image:` 前缀一致**）。
+#: 2026-10-28 修：原先这里写死 `adata-rust:<ver>`，而 compose 用的是
+#: `adata-live-crypto:${ADATA_VERSION}` ⇒ 传上去镜像名对不上、容器起不来。
+ROLE_IMAGE = {"crypto": "adata-live-crypto", "ashare": "adata-live-ashare"}
+
+
 def cmd_deploy(a) -> int:
     cfg = _need_cfg("remote deploy", a.json)
     if cfg is None:
         return 2
     d = cfg["compose_dir"]
+    roles = ["crypto", "ashare"] if a.role == "both" else [a.role]
+    images = [ROLE_IMAGE[r] for r in roles]
     steps = []
     if not a.no_upload:
-        tar = f"adata-rust-{a.version}.tar"
-        steps.append(("save", ["docker", "save", "-o", tar, f"adata-rust:{a.version}"]))
+        if len(images) != 1:
+            return _fail("remote deploy", "bad_args",
+                         "--role both 需要 --no-upload（两镜像上传请分两次跑，"
+                         "避免一次 2GB+ 传输中断全废）", a.json, 2)
+        tar = f"{images[0]}-{a.version}.tar"
+        steps.append(("save", ["docker", "save", "-o", tar, f"{images[0]}:{a.version}"]))
         steps.append(("scp", ["scp", "-P", str(cfg["port"]),
                               *(["-i", str(cfg["key"])] if cfg.get("key") else []),
                               tar, f"{cfg['user']}@{cfg['host']}:{d}/"]))
@@ -222,11 +251,20 @@ def cmd_deploy(a) -> int:
                                *(["-i", str(cfg["key"])] if cfg.get("key") else []),
                                f"{cfg['user']}@{cfg['host']}",
                                f"cd {shlex.quote(d)} && docker load -i {tar} && rm -f {tar}"]))
+    # 🔴 只 up 指定的 service（原先 `up -d` 会把另一个容器一起重启）
     steps.append(("up", ["ssh", "-p", str(cfg["port"]),
                          *(["-i", str(cfg["key"])] if cfg.get("key") else []),
                          f"{cfg['user']}@{cfg['host']}",
                          f"cd {shlex.quote(d)} && ADATA_VERSION={a.version} "
-                         f"docker compose up -d && docker compose ps"]))
+                         f"docker compose up -d {' '.join(roles)} && docker compose ps"]))
+    if a.dry_run:
+        out = "\n".join(f"  [{n}] {' '.join(c)}" for n, c in steps)
+        _emit("remote deploy (dry-run)", {"ok": True, "dry_run": True, "roles": roles,
+                                          "images": images,
+                                          "steps": [{"step": n, "cmd": " ".join(c)}
+                                                    for n, c in steps]},
+              a.json, f"将要执行（**未执行、未上传**）：\n{out}")
+        return 0
     log = []
     for name, cmd in steps:
         p = subprocess.run(cmd, capture_output=True, text=True,
@@ -237,7 +275,7 @@ def cmd_deploy(a) -> int:
             _audit("deploy", {"version": a.version, "failed_at": name}, p.returncode)
             _emit("remote deploy", {"ok": False, "failed_at": name, "steps": log}, a.json)
             return 1
-    _audit("deploy", {"version": a.version}, 0)
+    _audit("deploy", {"version": a.version, "roles": roles}, 0)
     _emit("remote deploy", {"ok": True, "version": a.version, "steps": log}, a.json,
           f"✓ 已部署 {a.version}（{len(log)} 步全绿）")
     return 0
@@ -320,6 +358,10 @@ def main(argv: list[str]) -> int:
 
     p = sub.add_parser("deploy", help="镜像推送 + compose up -d")
     p.add_argument("--version", required=True)
+    p.add_argument("--role", required=True, choices=["crypto", "ashare", "both"],
+                   help="要更新哪个容器（**必填**：防止顺手重启另一个实盘容器）")
+    p.add_argument("--dry-run", action="store_true",
+                   help="只打印将要执行的命令，不执行、不上传")
     p.add_argument("--no-upload", action="store_true", help="镜像已在服务器上，只重建容器")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_deploy)
