@@ -69,7 +69,22 @@ from strategy.pipeline import manage_once_guard, manage_once_requested  # noqa: 
 
 PASS = FAIL = 0
 PIPELINE = APP / "strategy" / "pipeline.py"
-CRYPTO_CAT = APP.parent / "ducklake_crypto" / "catalog.db"   # 仓根下（不写死盘符）
+#: 加密库是否就绪（端到端用例的前置）：**走统一挂载层判**，不再自带 `ducklake_crypto/catalog.db`
+#: 路径常量 —— 门禁「注册表同构」把那种常量当"未登记的 lake 注册副本"判红（DEF-20261026-06 那一族）。
+def _crypto_lake_ready() -> tuple[bool, str]:
+    try:
+        import sys as _s
+        _s.path.insert(0, str(APP.parent / "scripts" / "v2"))
+        import duckdb
+        from lakedb import lake_attach
+        con = duckdb.connect()
+        con.execute("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false")
+        lake_attach(con, "crypto", ro=True, use=True)
+        con.execute("SELECT count(*) FROM kline LIMIT 1").fetchone()
+        con.close()
+        return True, ""
+    except Exception as e:  # noqa: BLE001
+        return False, f"加密库不可用（lakedb: {type(e).__name__}: {e}）"
 
 #: 夹具：加密 1d、2 标的、20 交易日一段的方向翻转 ⇒ 半年约 10 笔开仓；manage 是**纯减仓**止损。
 FIXTURE = '''# -*- coding: utf-8 -*-
@@ -216,8 +231,9 @@ def main() -> int:
     ok("`converged` 不许谎报 True（单轮模式走单独分支）",
        re.search(r"if not converged and _manage_once:", src) is not None)
 
-    if not CRYPTO_CAT.exists():
-        return _depfail(f"缺 {CRYPTO_CAT} —— 单轮模式的**端到端**判据（§3/§4）无法执行")
+    _ready, _why = _crypto_lake_ready()
+    if not _ready:
+        return _depfail(f"{_why} —— 单轮模式的**端到端**判据（§3/§4）无法执行")
     print("== 3. 端到端：单轮 vs 两遍（同一份策略、同参数，唯一差别 = manage_once） ==")
     with tempfile.TemporaryDirectory(prefix="_adata_manage_once_") as _td:
         td = Path(_td)

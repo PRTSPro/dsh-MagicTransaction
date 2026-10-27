@@ -34,8 +34,9 @@ for _s in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-sys.path.insert(0, r"E:\A-data\apps")
-sys.path.insert(0, r"E:\A-data\scripts\v2")
+_APPS = Path(__file__).resolve().parents[2]                # <仓根>/apps（不写死盘符）
+sys.path.insert(0, str(_APPS))
+sys.path.insert(0, str(_APPS.parent / "scripts" / "v2"))
 
 import duckdb  # noqa: E402
 

@@ -81,9 +81,9 @@ def reports_root(repo_root: str | Path | None = None) -> str:
 def archive_root() -> str:
     """归档根（`--apply` 的去处；可回滚）。
 
-    单一来源 = `scripts\v2\路径.py::ARCHIVE_ROOT`（环境变量 `ADATA_ARCHIVE_ROOT` 逃生）；
+    单一来源 = `scripts\\v2\\路径.py::ARCHIVE_ROOT`（环境变量 `ADATA_ARCHIVE_ROOT` 逃生）；
     本模块的 `ENV_ARCHIVE_ROOT` 仍优先（测试夹具用）。**不再自带盘符字面量**
-    （门禁「跨盘一致性」D1 会判新文件带 `X:\A-data…` 字面量）。
+    （门禁「跨盘一致性」D1 会判新文件带 `X:\\A-data…` 字面量）。
     """
     p = os.environ.get(ENV_ARCHIVE_ROOT, "").strip()
     if p:

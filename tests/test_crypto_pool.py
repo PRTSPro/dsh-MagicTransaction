@@ -32,9 +32,9 @@ for _s in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-APPS = Path(r"E:\A-data\apps")
+APPS = Path(__file__).resolve().parents[2]                     # <仓根>/apps（不写死盘符）
 sys.path.insert(0, str(APPS))
-sys.path.insert(0, r"E:\A-data\scripts\v2")
+sys.path.insert(0, str(APPS.parent / "scripts" / "v2"))         # 仓根由 __file__ 反推，路径单一来源
 
 from strategy import crypto_pool as cp            # noqa: E402
 
