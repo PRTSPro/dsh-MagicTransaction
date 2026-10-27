@@ -734,7 +734,7 @@ def git_dirty(root: Path, limit: int = 200, ref_day: str | None = None) -> dict:
     """
     if not (root / ".git").exists():
         return {"available": False, "reason": "不是 git 仓（夹具/恢复场景）",
-                "items": [], "crossday": [], "by_repo": {}}
+                "items": [], "crossday": [], "crossday_fresh": [], "by_repo": {}}
     try:
         p = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=false",
                             "status", "--porcelain"],
@@ -742,10 +742,10 @@ def git_dirty(root: Path, limit: int = 200, ref_day: str | None = None) -> dict:
                            errors="replace", timeout=60)
     except Exception as e:                                              # noqa: BLE001
         return {"available": False, "reason": "git status 失败：%s" % e,
-                "items": [], "crossday": [], "by_repo": {}}
+                "items": [], "crossday": [], "crossday_fresh": [], "by_repo": {}}
     if p.returncode != 0:
         return {"available": False, "reason": (p.stderr or "").strip()[:200],
-                "items": [], "crossday": [], "by_repo": {}}
+                "items": [], "crossday": [], "crossday_fresh": [], "by_repo": {}}
     lines = [x for x in (p.stdout or "").splitlines() if x.strip()]
     # 三个独立仓并进来（2026-10-27）：不带进来，主仓干净就把工作树判成干净。
     _sub, _substat = _sub_repo_lines(root)
@@ -753,6 +753,7 @@ def git_dirty(root: Path, limit: int = 200, ref_day: str | None = None) -> dict:
     today = datetime.now().strftime("%Y-%m-%d")
     ref = ref_day or today
     cross = []
+    fresh = []                                  # 跨天项里"最近 30 分钟内还被改过"的（= 并发会话进行中）
     for ln in lines[:limit]:
         rel = ln[3:].strip()
         if " -> " in rel:                       # 改名：取新路径判 mtime
@@ -760,7 +761,9 @@ def git_dirty(root: Path, limit: int = 200, ref_day: str | None = None) -> dict:
         if rel.startswith('"') and rel.endswith('"'):
             rel = rel[1:-1]
         try:
-            mt = datetime.fromtimestamp((root / rel).stat().st_mtime).strftime("%Y-%m-%d")
+            _st = (root / rel).stat()
+            mt = datetime.fromtimestamp(_st.st_mtime).strftime("%Y-%m-%d")
+            _age_min = (datetime.now() - datetime.fromtimestamp(_st.st_mtime)).total_seconds() / 60.0
         except OSError:
             continue
         # 两种场景口径不同，必须分开判（2026-10-20 自检抓到的第一版 bug：统一用 `<= ref`
@@ -771,7 +774,13 @@ def git_dirty(root: Path, limit: int = 200, ref_day: str | None = None) -> dict:
         hit = (mt != today) if ref == today else (ref <= mt <= today)
         if hit:
             cross.append("%s  ← mtime %s" % (ln, mt))
-    return {"available": True, "items": lines, "crossday": cross, "by_repo": _substat}
+            # ⚠️ 但"最近半小时还在被改"的不是隔夜交付，是**并发会话正在进行中**（2026-10-28 实测：
+            #    03:05 起另一会话每 2~3 分钟一提交，它新建的 `apps/live_crypto/tests/history_replay.py`
+            #    被报成"跨天未提交"）。单列出来，避免用"跨天未提交 1 项"去催一个正在写的文件。
+            if _age_min <= 30:
+                fresh.append("%s  ← mtime %s（%.0f 分钟前）" % (ln, mt, _age_min))
+    return {"available": True, "items": lines, "crossday": cross, "crossday_fresh": fresh,
+            "by_repo": _substat}
 
 
 def _with_dirty(out: dict, root: Path, ref_day: str | None = None) -> dict:
@@ -2475,9 +2484,11 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
                  " ⇒ 逐条分类：`复盘.py 台账 audit`" if to["n_overdue"] or to["n_stale"] else ""))
         print("  ④b 工作树：%s" % (
             "不可用（%s）" % (gs.get("dirty_reason") or "-") if not gs.get("dirty_available")
-            else "脏 %d 项，其中**跨天未提交 %d 项**（分仓：%s）" % (
+            else "脏 %d 项，其中**跨天未提交 %d 项**（分仓：%s）%s" % (
                 len(gs.get("dirty") or []), len(gs.get("dirty_crossday") or []),
-                "，".join("%s=%s" % (k, v) for k, v in (gs.get("by_repo") or {}).items()) or "主仓 only")))
+                "，".join("%s=%s" % (k, v) for k, v in (gs.get("by_repo") or {}).items()) or "主仓 only",
+                "｜其中 **%d 项最近 30 分钟内被改过**（并发会话进行中，别当隔夜交付催）"
+                % len(gs.get("crossday_fresh") or []) if gs.get("crossday_fresh") else "")))
         print("  ④d 子进程编码反模式（text=True 缺 encoding=）：%s" % (
             "0 处" if not enc_bad else "**%d 处**：%s" % (len(enc_bad), "｜".join(enc_bad[:3]))))
         print("  ④e 护栏放宽留痕：%s" % (
