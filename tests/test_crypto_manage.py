@@ -36,7 +36,7 @@ from strategy.managed_crypto import (  # noqa: E402
 )
 
 PASS = FAIL = 0
-CRYPTO_CATALOG = Path(r"E:\A-data\ducklake_crypto\catalog.db")
+CRYPTO_CATALOG = Path(r"E:\A-data\ducklake_crypto_v2\catalog.db")
 TMP = Path(tempfile.gettempdir()) / "_adata_crypto_manage_test"
 
 

@@ -49,7 +49,7 @@ PASS = FAIL = 0
 #    写死 `E:\A-data\ducklake_crypto\catalog.db` 会被门禁「挂载硬编码收敛」判红
 #    （站点 42 → 新增 2 之一），并被「注册表同构」当成"D1 未登记的 lake 注册副本"。
 _ROOT = Path(__file__).resolve().parents[3]          # tests→strategy→apps→<仓根>
-CRYPTO_CATALOG = _ROOT / "ducklake_crypto" / "catalog.db"
+CRYPTO_CATALOG = _ROOT / "ducklake_crypto_v2" / "catalog.db"  # 2026-10-28 P4：crypto 库已切 v2
 TMP = Path(tempfile.mkdtemp(prefix="_adata_anchor_fc_"))
 
 

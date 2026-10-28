@@ -92,8 +92,8 @@ def main() -> int:
     # 依赖守卫：引擎二进制与加密库缺一即判失败（语法类套件不依赖它们）
     if not Path(EXE).exists():
         return _depfail(f"引擎二进制不存在 {EXE}（先 build.py build --release）")
-    if not Path(r"E:\A-data\ducklake_crypto\catalog.db").exists():
-        return _depfail("ducklake_crypto 不存在")
+    if not Path(r"E:\A-data\ducklake_crypto_v2\catalog.db").exists():
+        return _depfail("ducklake_crypto_v2 不存在")
     OUT.mkdir(parents=True, exist_ok=True)
 
     print("== 1. 装配单标的 bars（1d，走策略层加密源）==")

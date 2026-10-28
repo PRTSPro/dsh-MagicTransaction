@@ -58,7 +58,7 @@ from strategy.universe import (  # noqa: E402
 
 PASS = FAIL = 0
 SYM = "币安人生USDT"                       # 缺陷单点名的那个（币安真实可交易合约）
-CRYPTO_CATALOG = Path(r"E:\A-data\ducklake_crypto\catalog.db")
+CRYPTO_CATALOG = Path(r"E:\A-data\ducklake_crypto_v2\catalog.db")
 POOL_254 = Path(r"E:\A-data\工作区\加密知识补齐_20261015\_accept_pool\per_2026H1.py")
 OUT = Path(r"E:\A-data\工作区\DEV_symbol修复_20261016\_out")
 # 独立 oracle：**故意不复用** universe 的常量与正则（自己写一份字面量），

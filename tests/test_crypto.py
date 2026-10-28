@@ -39,7 +39,7 @@ from strategy.sources import (  # noqa: E402
 from strategy.universe import crypto_symbols_of, validate_universe  # noqa: E402
 
 PASS = FAIL = 0
-CRYPTO_CATALOG = Path(r"E:\A-data\ducklake_crypto\catalog.db")
+CRYPTO_CATALOG = Path(r"E:\A-data\ducklake_crypto_v2\catalog.db")
 TMP = Path(r"E:\A-data\工作区\加密支持_20261002\_test_crypto_out")
 
 
