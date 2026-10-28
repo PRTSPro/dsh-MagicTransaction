@@ -2495,7 +2495,97 @@ def case_CRYPTO07_leverage_rules_selftest() -> list:
     ]
 
 
+
+def case_CRYPTOFACT01_fact_layer_selftest() -> list:
+    """CRYPTOFACT-01：加密事实层两个新脚本的自检**真的被执行**（P6 收尾，Lead 2026-10-28 转办）。
+
+    为什么要单列：`加密事实层.py` 是 P2 的事实层落地器、`加密事实层质检.py` 是门禁域「加密事实层」
+    的载体，两者都带 `--self-test`，但 TE-01 覆盖守门此前把它们算作"名单外未覆盖"——
+    等于**判据写了从不执行**（本仓栽过四次：原始层质检自检 / 因子域 --full / 日志自检 / 日更机械自检）。
+    本用例离线跑两边自检并断言 rc=0 + 通过数，任何一边退化都会在这里变红。
+    """
+    import subprocess
+    rows = []
+    for label, path, want in (
+        ("CRYPTOFACT-01a 加密事实层 --self-test（26 例：清洗复用/口径/上界/时间格式）",
+         LANDING / "加密事实层.py", "自检：26 通过 / 0 失败"),
+        ("CRYPTOFACT-01b 加密事实层质检 --self-test（F0 13 例夹具负例）",
+         QC / "加密事实层质检.py", "F0 判据自检：13 通过 / 0 失败"),
+    ):
+        r = subprocess.run([sys.executable, str(path), "--self-test"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        txt = ((r.stdout or "") + (r.stderr or "")).strip()
+        rows.append((label, r.returncode == 0 and want in txt,
+                     (txt.splitlines()[-1][:120] if txt else "无输出")))
+    # 负例：两个动作互斥 ⇒ 必须 bad_args（rc=2），不许"跑了一个、另一个静默忽略"
+    r = subprocess.run([sys.executable, str(LANDING / "加密事实层.py"), "--plan", "--verify"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    rows.append(("CRYPTOFACT-01c 两个动作同时给 ⇒ rc=2（不许静默只跑一个）", r.returncode == 2,
+                 ((r.stderr or r.stdout or "").strip().splitlines() or ["无输出"])[-1][:120]))
+    # 负例：取值旗标缺值 ⇒ rc=2（`--date` 是**已声明**的取值旗标，F7 不会把这句读成"调用了
+    # 不存在的旗标"；而"未知旗标 ⇒ rc=2"由 CLI体检 的 F6 对全部入口统一判，不必在此重复）
+    r = subprocess.run([sys.executable, str(LANDING / "加密事实层.py"), "--date"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    rows.append(("CRYPTOFACT-01d 取值旗标缺值 ⇒ rc=2（不许静默当空）", r.returncode == 2,
+                 ((r.stderr or r.stdout or "").strip().splitlines() or ["无输出"])[-1][:120]))
+    return rows
+
+
+def case_CRYPTORE01_rebuild_ddl_and_guards() -> list:
+    """CRYPTORE-01：加密 v2 重建器的 **DDL 契约** 与 **参数守卫**（离线，秒级；Lead 2026-10-29 转办 TE-01）。
+
+    为什么不在这里跑 `--self-test`：那支自检是**端到端**的（建临时 lake + 挂旧库做 DDL 对拍 +
+    跑 verify），**实测空闲 10s、与全量重建并发时 3m25s**，塞进门禁域会把域耗时拖成随机数。
+    ⇒ 这里钉两件**纯离线、零依赖**的事（`--print-ddl` 在 main() 里早于任何连接返回）：
+      ① DDL 契约：11 张表齐 + 5 张数据表末 4 列恰为 `src/rebuildable/is_gap/src_diff`
+         + 两张派生表在册（`daily_universe` 7 列 / `funding_effective` 8 列）——
+         谁把列删了/改了顺序，这里立刻红（P4/P5 的消费方靠这些列名）；
+      ② 参数守卫：互斥动作同给 ⇒ rc=2、取值旗标缺值 ⇒ rc=2（都不许静默只跑一个）。
+         用**已声明**的 `--month` 当缺值负例（`--bogus-flag` 会被 F7 扫成"调用了不存在的旗标"而误判）。
+    端到端（init/partition/load/verify/audit）由 `加密重建.py --self-test`（11 例，含 3 个负例）覆盖，
+    由交付/全量轮次人工跑，**不在门禁里**（理由如上）。
+    """
+    import subprocess
+    rows = []
+    path = LANDING / "加密重建.py"
+    r = subprocess.run([sys.executable, str(path), "--print-ddl"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    out = (r.stdout or "") + (r.stderr or "")
+    want_tables = ("kline", "funding", "open_interest", "long_short", "taker_ratio",
+                   "symbol_meta", "import_log", "fingerprint_log", "metrics_5m",
+                   "daily_universe", "funding_effective")
+    missing = [t for t in want_tables if f"CREATE TABLE IF NOT EXISTS {t} (" not in out]
+    rows.append(("CRYPTORE-01a DDL 契约：11 张表齐（含 daily_universe/funding_effective）",
+                 r.returncode == 0 and not missing, f"缺表={missing or '无'}"))
+    # 5 张数据表 + metrics_5m 的末 4 列必须是质量标记（P4 消费方按列名读）
+    bad_cols = []
+    for t in ("kline", "funding", "open_interest", "long_short", "taker_ratio", "metrics_5m"):
+        i = out.find(f"CREATE TABLE IF NOT EXISTS {t} (")
+        if i < 0:
+            bad_cols.append(f"{t}:缺表")
+            continue
+        seg = out[i:out.find(")", i) + 1]
+        for col in ("src VARCHAR", "rebuildable BOOLEAN", "is_gap BOOLEAN", "src_diff VARCHAR"):
+            if col not in seg:
+                bad_cols.append(f"{t}:缺 {col}")
+    rows.append(("CRYPTORE-01b 质量标记 4 列（src/rebuildable/is_gap/src_diff）齐",
+                 not bad_cols, f"缺列={bad_cols or '无'}"))
+    # 负例 1：互斥动作同给 ⇒ rc=2（不许静默只跑一个）
+    r = subprocess.run([sys.executable, str(path), "--init", "--partition"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    rows.append(("CRYPTORE-01c 互斥动作同给 ⇒ rc=2", r.returncode == 2,
+                 ((r.stderr or r.stdout or "").strip().splitlines() or ["无输出"])[-1][:120]))
+    # 负例 2：取值旗标缺值 ⇒ rc=2（`--month` 是已声明的取值旗标）
+    r = subprocess.run([sys.executable, str(path), "--month"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    rows.append(("CRYPTORE-01d 取值旗标缺值 ⇒ rc=2（不许静默当空）", r.returncode == 2,
+                 ((r.stderr or r.stdout or "").strip().splitlines() or ["无输出"])[-1][:120]))
+    return rows
+
+
 CASES = {
+    "CRYPTORE-01 加密 v2 重建器（11 表 DDL 契约 / 质量标记 4 列 / 参数守卫）":
+        case_CRYPTORE01_rebuild_ddl_and_guards,
     "CRYPTO-07 加密杠杆与下单规则（杠杆档位/下单过滤器生成器，自检）": case_CRYPTO07_leverage_rules_selftest,    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
     "RT-SNAP-01 实时快照通道（单位/停牌/前缀/failover）": case_RT_SNAP01_snapshot_channel,
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
@@ -2537,6 +2627,8 @@ CASES = {
     "EM-05 写盘路径「分钟腾讯日更」自检进回归网（L7-03）": case_EM05_minute_unit_selftest,
     "NW-01 消息面「快讯日更」解析口径自检进回归网（2026-10-13 新脚本）": case_NW01_news_selftest,
     "EM-06 东财质检 A6 新鲜度（数交易日 ≠ 数行；自检进回归网）": case_EM06_eastmoney_qc_freshness,
+    "CRYPTOFACT-01 加密事实层两个脚本的自检进回归网（P6 收尾）":
+        case_CRYPTOFACT01_fact_layer_selftest,
 }
 
 

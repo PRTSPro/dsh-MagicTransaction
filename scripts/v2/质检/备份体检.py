@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -524,6 +525,140 @@ def age_hours(p: Path) -> float | None:
         return None
 
 
+# ---------------------------------------------------------------- B13 排除清单指纹
+#
+# 🔴 2026-10-28（P6 #12，lead 要求）：`backup.rs::EXCLUDE_PREFIXES` 是「业务层不进任何档」这条
+#    老板令的唯一载体，但它**可以被顺手改**（2026-10-17 就差点被"顺手加一条"搅掉）——
+#    清单本身没有判据，改完没人发现。
+# 做法（仿缺陷单 D6）：把清单内容算指纹存基线；**改动即红**，并强制在基线里写 `why`。
+#    基线文件 = `_state\质检\备份排除清单指纹.json`；重封 = `备份体检.py --seal-exclude --why "…"`。
+EXCLUDE_BASELINE = Path("E:/A-data/_state/质检/备份排除清单指纹.json")
+EXCLUDE_RS = Path("E:/A-data/scripts/md_tools/src/backup.rs")
+
+
+def exclude_prefixes_of(text: str) -> list[str]:
+    """从 `backup.rs` 抽出 `EXCLUDE_PREFIXES` 的字符串字面量（顺序无关，算指纹前排序）。"""
+    i = text.find("const EXCLUDE_PREFIXES")
+    if i < 0:
+        return []
+    j = text.find("];", i)
+    seg = text[i:j if j > 0 else len(text)]
+    # 只取"整行以引号开头"的字面量：注释里的示例不会被误收（注释行不以引号开头）
+    out = []
+    for line in seg.split(chr(10)):
+        s = line.strip()
+        if s.startswith('"'):
+            lit = s.split('"')[1]
+            if lit:
+                out.append(lit)
+    return sorted(out)
+
+
+def exclude_fingerprint(lits: list[str]) -> str:
+    return hashlib.sha256(chr(10).join(lits).encode("utf-8")).hexdigest()[:16]
+
+
+def b13_exclude_list() -> dict:
+    """B13：排除清单指纹 vs 基线（改一条即红）。"""
+    try:
+        lits = exclude_prefixes_of(EXCLUDE_RS.read_text(encoding="utf-8"))
+    except OSError as exc:
+        return {"code": "B13", "status": "FAIL", "msg": f"读不到 backup.rs：{exc}"}
+    if not lits:
+        return {"code": "B13", "status": "FAIL",
+                "msg": "解析不出 EXCLUDE_PREFIXES 的目录字面量（清单被搬走/改了写法？）"}
+    fp = exclude_fingerprint(lits)
+    base = None
+    if EXCLUDE_BASELINE.exists():
+        try:
+            base = json.loads(EXCLUDE_BASELINE.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            base = None
+    if base is None:
+        return {"code": "B13", "status": "FAIL",
+                "msg": f"排除清单**没有基线**（{len(lits)} 条，指纹 {fp}）⇒ 先跑 "
+                       f"`备份体检.py --seal-exclude --why \"首次封基线\"`", "fp": fp}
+    if base.get("sha256") != fp:
+        return {"code": "B13", "status": "FAIL",
+                "msg": f"**排除清单被改过**（基线 {base.get('sha256')} → 现 {fp}；"
+                       f"基线 {base.get('count')} 条 → 现 {len(lits)} 条）—— 这是"
+                       f"「业务层不进任何档」这条老板令的载体，改它必须写明理由："
+                       f"跑 `备份体检.py --seal-exclude --why \"<为什么改>\"`", "fp": fp}
+    return {"code": "B13", "status": "PASS",
+            "msg": f"排除清单指纹一致（{len(lits)} 条 / {fp}；理由：{base.get('why', '')[:40]}）",
+            "fp": fp}
+
+
+def seal_exclude(why: str) -> int:
+    """重封基线（**必须给理由**，空理由拒绝 —— 否则这条判据退化成"点一下就好"）。"""
+    if not why.strip():
+        print("✗ --seal-exclude 必须给 --why \"<为什么改>\"（空理由会被拒）")
+        return 2
+    lits = exclude_prefixes_of(EXCLUDE_RS.read_text(encoding="utf-8"))
+    if not lits:
+        print("✗ 解析不出 EXCLUDE_PREFIXES")
+        return 1
+    EXCLUDE_BASELINE.parent.mkdir(parents=True, exist_ok=True)
+    EXCLUDE_BASELINE.write_text(json.dumps({
+        "sha256": exclude_fingerprint(lits), "count": len(lits),
+        "why": why.strip(), "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
+    }, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"✓ 已封基线：{len(lits)} 条 / {exclude_fingerprint(lits)}（理由：{why.strip()[:60]}）")
+    return 0
+
+
+
+# ---------------------------------------------------------------- B14 冷备（pre-rebuild 快照）
+#
+# 🔴 2026-10-28（债清单 #11，lead 要求）：G 盘的 `_lake_crypto_pre_rebuild_20261028` 是
+#    **「加密换库可回滚」这条目标判据的唯一物理载体** —— 但它此前**没有任何判据**：
+#    被删了、坏了、还是三天前就不动了，都没人知道。
+# 判据三条（都很便宜）：存在 / age ≤ N 天 / 抽 3 个 parquet 能真读（不扫全量 sha —— 38GB 扫不起）。
+COLD_BACKUP = Path("G:/A-data_snapshots/_lake_crypto_pre_rebuild_20261028")
+COLD_MAX_AGE_DAYS = 30
+
+
+def b14_cold_backup() -> dict:
+    """B14：冷备存在 + age + 抽样可读。"""
+    if not COLD_BACKUP.is_dir():
+        return {"code": "B14", "status": "FAIL",
+                "msg": f"**冷备不存在**：{COLD_BACKUP}（「可回滚」的唯一物理载体，被删了必须立刻知道）"}
+    files, newest = [], 0.0
+    for p in COLD_BACKUP.rglob("*.parquet"):
+        files.append(p)
+        try:
+            newest = max(newest, p.stat().st_mtime)
+        except OSError:
+            pass
+        if len(files) >= 5000:          # 采样上限：只要能证明"有东西在"，不必扫完 38GB
+            break
+    if not files:
+        return {"code": "B14", "status": "FAIL",
+                "msg": f"冷备目录在但**一个 parquet 都没有**：{COLD_BACKUP}"}
+    age_days = (time.time() - newest) / 86400.0
+    sample = files[:: max(1, len(files) // 3)][:3]
+    bad = []
+    for p in sample:
+        try:
+            import duckdb                                                     # noqa: PLC0415
+            con = duckdb.connect()
+            con.execute("SET autoinstall_known_extensions=false")
+            con.execute("SET autoload_known_extensions=false")
+            con.execute("SELECT count(*) FROM read_parquet(?)", [str(p)]).fetchone()
+            con.close()
+        except Exception as exc:                                              # noqa: BLE001
+            bad.append(f"{p.name}: {type(exc).__name__}")
+    if bad:
+        return {"code": "B14", "status": "FAIL",
+                "msg": f"冷备在但**抽样不可读**：{bad[:3]}"}
+    msg = (f"冷备在：{len(files):,} 个 parquet（采样上限 5000）· 最新写入 {age_days:.1f} 天前"
+           f"· 抽 3 个可读 ✓")
+    st = "PASS" if age_days <= COLD_MAX_AGE_DAYS else "WARN"
+    if st == "WARN":
+        msg += f" —— ⚠️ 超过 {COLD_MAX_AGE_DAYS} 天没动过（回滚点可能已过时，确认后调 COLD_MAX_AGE_DAYS）"
+    return {"code": "B14", "status": st, "msg": msg}
+
+
 def checks(skip_verify: bool) -> list[dict]:
     rows: list[dict] = []
 
@@ -764,6 +899,12 @@ def checks(skip_verify: bool) -> list[dict]:
     add("B12", st12, f"{msg12}；{age_txt}",
         writers=None if writers is None else len(writers), incomplete=len(inc))
 
+    # ---- B14 冷备（pre-rebuild 快照；「可回滚」的唯一物理载体）
+    rows.append(b14_cold_backup())
+
+    # ---- B13 排除清单指纹（P6 #12：改一条即红）
+    rows.append(b13_exclude_list())
+
     # ---- B7 保留执行（**2026-10-16 起口径变了**：删除只在**周末夜间的窗口**里跑 ⇒
     #      平时"有待删"是**预期状态**，不是故障。判"删除到底有没有在动"交给 B11）。
     plan = md_json(["prune", "--dry-run", "--json"], timeout=180) or {}
@@ -973,6 +1114,9 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true", help="只跑判据自检")
     ap.add_argument("--no-verify", action="store_true", help="跳过 B4（不做可恢复性核验）")
     ap.add_argument("--fail-on-warn", action="store_true")
+    ap.add_argument("--seal-exclude", action="store_true",
+                    help="重封 EXCLUDE_PREFIXES 清单指纹基线（必须配 --why 说明为什么改）")
+    ap.add_argument("--why", default="", help="--seal-exclude 的理由（空则拒绝）")
     try:
         a = ap.parse_args()
     except SystemExit as e:
@@ -985,6 +1129,8 @@ def main() -> int:
     #    （2026-10-23 实测踩到：中文 Next Run Time 那条挂了，但输出里没有名字，只能另写驱动去查）。
     st = self_test(verbose=not a.json)
     bad = [n for n, ok in st if not ok]
+    if a.seal_exclude:
+        return seal_exclude(a.why)
     if a.self_test:
         print(f"判据自检：{len(st) - len(bad)}/{len(st)} 通过")
         return 1 if bad else 0

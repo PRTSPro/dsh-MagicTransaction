@@ -842,8 +842,17 @@ pub(crate) const COVER_TOL_H: f64 = 6.0;
 /// 长期误报会训练人忽略告警（AGENTS.md 里加密 status 的 2h/3h 阈值就是反例）。
 pub(crate) const COVER_WARN_FRAC: f64 = 0.5;
 
+/// 加密的**更新节奏**（小时）—— 与 `crypto.rs::DEFAULT_CADENCE_H` **同值**（26h = 每日一步 + 2h 余量）。
+///
+/// 🆕 2026-10-28（P6，技术债 19）：本节原先用裸字面量 `26.0` 判 stale，且判的是**最大滞后**
+/// （全库 `max(ts)` 距基准）⇒ 一只领先标的就能把整节刷成 ok（实测 1m 只 8/528 新鲜）。
+/// 现在判**逐标的中位落后**，阈值走这个常量（一处定义，`crypto status` 与本节不各写一个数）。
+pub(crate) const CRYPTO_CADENCE_H: f64 = 26.0;
+
 /// 自 1970-01-01 的分钟数 → "YYYY-MM-DD HH:MM:SS"。
-fn fmt_ts_minutes(m: i64) -> String {
+/// `pub(crate)`：`crypto status` 的逐标的水位（`crypto.rs::symbol_watermark`）共用一份格式化
+/// —— 两处各写一遍必然漂移（时间戳口径是全项目最喜欢分叉的地方）。
+pub(crate) fn fmt_ts_minutes(m: i64) -> String {
     let (y, mo, d) = crate::ind::civil_from_days(m.div_euclid(1440));
     let sod = m.rem_euclid(1440);
     format!("{y:04}-{mo:02}-{d:02} {:02}:{:02}:00", sod / 60, sod % 60)
@@ -880,6 +889,16 @@ pub(crate) struct SymbolCoverage {
     pub oldest: String,
     /// 水位距"现在"多久（小时）—— 只作人读信息，**不参与判据**（Python 侧无此字段）
     pub watermark_age_hours: Option<f64>,
+    /// 🆕 2026-10-28（P6，技术债 19）：**逐标的**落后小时的中位数 / p90（相对"现在"）。
+    ///
+    /// 为什么要这对数：`fresh` 是"距**水位**≤6h 的标的数"（同批次齐整度），它答的是
+    /// "这批是不是一起写的"，**不是**"这一层现在新不新"。实测 2026-10-28：1m 的 `fresh`
+    /// = 8/528，但全库 `max(ts)` 距现在只有 12.3h ⇒ 只看水位/最大滞后会报"还行"。
+    /// 中位落后才是"典型那只标的落后多少天"，也是 `crypto status` 现在的判据。
+    pub median_lag_hours: Option<f64>,
+    pub p90_lag_hours: Option<f64>,
+    /// 距**现在** ≤cadence 的标的数（真·新鲜度；cadence 由调用方给，本节取 26h）
+    pub fresh_now: i64,
 }
 
 pub(crate) fn symbol_coverage(
@@ -907,6 +926,9 @@ pub(crate) fn symbol_coverage(
             newest: String::new(),
             oldest: String::new(),
             watermark_age_hours: None,
+            median_lag_hours: None,
+            p90_lag_hours: None,
+            fresh_now: 0,
         };
     }
     let level_m = *mins.last().unwrap_or(&0);
@@ -920,11 +942,29 @@ pub(crate) fn symbol_coverage(
         "PASS"
     };
     let level = fmt_ts_minutes(level_m);
+    // 🆕 逐标的落后小时（相对"现在"；`now` 解析不出来 ⇒ 三项留空，**不假装算过**）
+    let (median_lag_hours, p90_lag_hours, fresh_now) = match ts_minutes(now) {
+        Some(nm) => {
+            let mut lags: Vec<f64> = mins.iter().map(|m| (nm - m) as f64 / 60.0).collect();
+            lags.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let q = |p: f64| -> Option<f64> {
+                let idx = ((p * n as f64).ceil() as usize).clamp(1, n as usize);
+                Some(lags[idx - 1])
+            };
+            let fresh_now = lags.iter().filter(|h| **h <= CRYPTO_CADENCE_H).count() as i64;
+            (q(0.50), q(0.90), fresh_now)
+        }
+        None => (None, None, 0),
+    };
     SymbolCoverage {
         detail: format!(
             "[{freq}] 覆盖 {fresh}/{tot} 只（有数据 {n}/{tot} 只；水位 {level}；\
-             落后 >{tol_h}h 的 {lagging} 只 = {:.1}%）",
-            frac * 100.0
+             落后 >{tol_h}h 的 {lagging} 只 = {:.1}%；中位落后 {}）",
+            frac * 100.0,
+            match median_lag_hours {
+                Some(h) => format!("{h:.1}h"),
+                None => "不可算".to_string(),
+            }
         ),
         verdict,
         total: tot,
@@ -937,6 +977,9 @@ pub(crate) fn symbol_coverage(
         newest: fmt_ts_minutes(level_m),
         oldest: fmt_ts_minutes(mins[0]),
         watermark_age_hours: ts_minutes(now).map(|nm| (nm - level_m) as f64 / 60.0),
+        median_lag_hours,
+        p90_lag_hours,
+        fresh_now,
     }
 }
 
@@ -998,6 +1041,9 @@ fn sec_crypto() -> Section {
         .unwrap_or(0);
     let now_ts = now_utc_str();
     let mut cov_txt: Vec<String> = Vec::new();
+    // 🆕 2026-10-28：逐标的水位读数（判据依据 + 人读首句），(freq, 中位落后, p90, 新鲜/总)
+    let mut wm_txt: Vec<String> = Vec::new();
+    let mut worst_median: Option<f64> = None;
     // 🔴 **kline 逐 freq 报**（2026-10-02 交付评估 B3）：原先只报一行、取**全 freq** 的
     // `max(ts)` ⇒ 1h 停更（实测停在建库日、700+ 天）时 1d 的当日 bar 仍在推进，
     // 这一节照报 ok —— 而 `bars="crypto:1h"` 正是技能推荐的默认回测粒度。
@@ -1036,12 +1082,25 @@ fn sec_crypto() -> Section {
                 obj["symbols_newest"] = json!(cov.newest);
                 obj["symbols_oldest"] = json!(cov.oldest);
                 obj["coverage_watermark_age_hours"] = json!(cov.watermark_age_hours);
+                // 🆕 2026-10-28（P6）：逐标的分位落后 —— "典型那只标的落后多少天"，
+                // 这才是水位；`coverage_watermark_age_hours` 是"最新那只有多新"（会骗人）。
+                obj["median_lag_hours"] = json!(cov.median_lag_hours);
+                obj["p90_lag_hours"] = json!(cov.p90_lag_hours);
+                obj["symbols_fresh_now"] = json!(cov.fresh_now);
+                obj["fresh_now_cadence_hours"] = json!(CRYPTO_CADENCE_H);
                 // 与 Python 侧 C7 报告行同形的整句（人读视图用紧凑版，机器侧不丢信息）
                 obj["coverage_detail"] = json!(cov.detail);
                 cov_txt.push(format!(
                     "{f} {}/{}（{}）",
                     cov.fresh, cov.total, cov.verdict
                 ));
+                wm_txt.push(match cov.median_lag_hours {
+                    Some(h) => format!("{f} {h:.0}h（新鲜 {}/{}）", cov.fresh, cov.total),
+                    None => format!("{f} 不可算"),
+                });
+                if let Some(h) = cov.median_lag_hours {
+                    worst_median = Some(worst_median.map_or(h, |w: f64| w.max(h)));
+                }
             }
             Err(e) => {
                 obj["coverage"] = json!("unavailable");
@@ -1118,22 +1177,36 @@ fn sec_crypto() -> Section {
             "kline 为空 —— 尚未落地（跑 scripts/v2/落地/加密日更.py）".to_string(),
         ),
         Some(l) => {
-            // 阈值 = **更新节奏**，不是数据粒度（2026-10-02 修正）：加密在日更序列里是
-            // ⑥b 每日一步，用 3h 这种"连续行情"的尺子量，刚跑完日更就会报 stale ——
-            // 长期误报会训练人忽略告警。与 `crypto status` 的 DEFAULT_CADENCE_H 同值。
-            let (st, lag_txt) = if worst_lag > 26.0 {
-                (St::Stale, format!("{worst_lag:.1} 小时（超 26h 节奏）"))
-            } else {
-                (St::Ok, format!("{worst_lag:.1} 小时（节奏 26h 内）"))
+            // 🔴 判据换成**逐标的中位落后**（2026-10-28，P6 / 技术债 19）：
+            //    旧口径 = 最大滞后（全库 max(ts) 距 1m 水位）> 26h ⇒ stale。实测这天：
+            //    `max(ts)` 只落后 12.3h ⇒ 整节 ok，而 528 只里只有 **8 只**在 6h 内新鲜、
+            //    1m 70% 停在 10-23、1h 84% 停在 10-18~10-20。
+            //    ⇒ "最新那只标的有多新"不是水位；"典型那只标的落后多少"才是。
+            //    （本节仍是**只报不判**：不计入 status 的 stale/missing，故障域不串线。）
+            let (st, lag_txt) = match worst_median {
+                Some(md) if md > CRYPTO_CADENCE_H => (
+                    St::Stale,
+                    format!("逐标的中位落后最差 {md:.1} 小时（超 {CRYPTO_CADENCE_H:.0}h 节奏）"),
+                ),
+                Some(md) => (
+                    St::Ok,
+                    format!("逐标的中位落后最差 {md:.1} 小时（{CRYPTO_CADENCE_H:.0}h 节奏内）"),
+                ),
+                None => (
+                    St::Stale,
+                    "逐标的水位不可算（时间戳解析失败）⇒ 不判 ok".to_string(),
+                ),
             };
             (
                 st,
                 format!(
-                    "{n_sym_all} 标的 / {total} 行（不含 kline 5m/15m/30m：本表只列 1m/1h/1d）；K 线最新 {l}；最大滞后 {lag_txt}；\
-                     逐标的覆盖 {}（水位=各 freq max(ts)，容差 {COVER_TOL_H}h、\
-                     落后占比 >{COVER_WARN_FRAC} 记 WARN —— 与 加密质检 C7 同口径；\
-                     UTC 口径，只报不判）",
-                    cov_txt.join(" ")
+                    "**逐标的水位（判据依据）** {}；新鲜=距本次水位≤{COVER_TOL_H}h 的标的数；\
+                     {n_sym_all} 标的 / {total} 行（不含 kline 5m/15m/30m：本表只列 1m/1h/1d）；\
+                     全库 K 线最新 {l}（= max(ts)，**只作参考不是水位**）；{lag_txt}；\
+                     覆盖率 {cov_txt}（与 加密质检 C7 同口径、落后占比 >{COVER_WARN_FRAC} 记 WARN）；\
+                     UTC 口径，只报不判",
+                    wm_txt.join(" "),
+                    cov_txt = cov_txt.join(" ")
                 ),
             )
         }
@@ -1148,7 +1221,8 @@ fn sec_crypto() -> Section {
             .map(|l| l.chars().take(16).collect())
             .unwrap_or_default(),
         note,
-        detail: json!({"tables": det, "worst_lag_hours": worst_lag, "rows_total": total}),
+        detail: json!({"tables": det, "worst_lag_hours": worst_lag,
+                       "worst_median_lag_hours": worst_median, "rows_total": total}),
     }
 }
 
@@ -1706,6 +1780,47 @@ mod tests {
         assert_eq!(c.watermark_age_hours, Some(9.0));
         assert!(c.detail.contains("覆盖 21/528 只"), "{}", c.detail);
         assert!(c.detail.contains("有数据 528/528 只"), "{}", c.detail);
+    }
+
+    /// 🆕 2026-10-28（P6 / 技术债 19）：**逐标的中位落后**才是水位 ——
+    /// 上一条测的 `fresh`（距**水位**≤6h）只答"这批是不是一起写的"，
+    /// 答不了"这一层现在新不新"。实测形态（加密水位报告 §0）：1m 528 只里 8 只到 10-27 19:44、
+    /// 其余 520 只停在 10-23 ⇒ 全库 max(ts) 只落后 12.3h（旧口径报 ok），中位落后 ≈128h。
+    #[test]
+    fn symbol_coverage_median_lag_sees_the_real_watermark() {
+        let now = "2026-10-28 08:06:00";
+        let mut last: Vec<String> = vec!["2026-10-27 19:44:00".to_string(); 8];
+        last.extend(vec!["2026-10-23 00:00:00".to_string(); 520]);
+        let c = symbol_coverage(&last, "1m", 528, now);
+        assert_eq!((c.n, c.total, c.fresh), (528, 528, 8));
+        let md = c.median_lag_hours.expect("中位落后必须可算");
+        assert!((md - 128.1).abs() < 0.2, "中位落后应≈128h，实际 {md}");
+        assert!(
+            (c.p90_lag_hours.expect("p90") - 128.1).abs() < 0.2,
+            "p90 {:?}",
+            c.p90_lag_hours
+        );
+        assert_eq!(c.fresh_now, 8, "距现在≤26h 的只有那 8 只");
+        // 与"最大滞后"的分歧必须存在（否则这条判据没有意义）
+        let wm_age = c.watermark_age_hours.expect("watermark age");
+        assert!(
+            wm_age < CRYPTO_CADENCE_H && md > CRYPTO_CADENCE_H,
+            "必须 max(12.3h) 判 ok / 中位({md:.1}h) 判 stale"
+        );
+        assert!(c.detail.contains("中位落后 128.1h"), "{}", c.detail);
+        // 正常态别误伤：整批都在节奏内 ⇒ 中位落后小、fresh_now = 全部
+        let ok: Vec<String> = (1..=6)
+            .cycle()
+            .take(528)
+            .map(|h| format!("2026-10-28 {h:02}:00:00"))
+            .collect();
+        let c2 = symbol_coverage(&ok, "1m", 528, now);
+        assert!(c2.median_lag_hours.unwrap() < 8.0);
+        assert_eq!(c2.fresh_now, 528);
+        // `now` 解析不出来 ⇒ 三项留空，**不假装算过**（调用侧的 stale 判定因此走"不可算"分支）
+        let c3 = symbol_coverage(&last, "1m", 528, "junk");
+        assert_eq!((c3.median_lag_hours, c3.p90_lag_hours), (None, None));
+        assert_eq!(c3.fresh_now, 0);
     }
 
     /// 1m 档：只有 21 只有数据、且都贴住水位 ⇒ PASS，但"覆盖 21/528"这个事实照样要打出来

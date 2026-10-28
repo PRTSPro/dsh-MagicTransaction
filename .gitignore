@@ -18,6 +18,10 @@ parquet_v2_test/
 # 它没被 ignore 过 ⇒ `git add -A` 会把它整包纳入（实测：git status 里是 `?? _old_parquet_v2_20261017/`）。
 # 加这一行 = 防误提交 52 GB 二进制；删副本后这行可留（不会碍事）。
 _old_parquet_v2_*/
+# 🔴 2026-10-28 加密业务层重建（P4）：旧库改名保留（40 GB，只读，验收后 1 个月再删）
+# 同上面那条的教训：不 ignore ⇒ `git status` 里就是 `?? _old_ducklake_crypto_20261028/`，
+# 一条 `git add -A` 就把它整包（40 GB 二进制）纳入仓库。
+_old_ducklake_crypto_*/
 报告/
 
 # ---- 大体积产物目录 ----

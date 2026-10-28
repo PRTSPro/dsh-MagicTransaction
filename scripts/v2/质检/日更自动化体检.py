@@ -480,6 +480,34 @@ def night_tag_ok(tags: list) -> bool:
     return ("禁止 ask_user_question" in blob) and ("待拍板清单" in blob)
 
 
+def judge_pauses(rows: list) -> tuple[list, list]:
+    r"""phase 暂停开关的**判读**（纯函数，`--self-test` 覆盖）：→ (在暂停的, 判红的原因)。
+
+    病根（2026-10-28，加密业务层重建 P-1）：冻结加密写链当时只有**提示词**这条软闸，
+    而 Windows 计划任务不读提示词 ⇒ "以为停了、其实还在写旧库"。硬闸加在
+    `日更机械.py`（唯一入口），本函数是**它的可见性判据**：
+      · `active`（正常暂停）⇒ **不算失败**（这是老板批准的预期状态），但要**列出来**；
+      · `invalid`（until 缺失/不可解析/文件坏）⇒ **判红**：fail-closed 仍在停，但"靠坏文件挡链路"
+        等于把停写变成无人能管的状态（技术债 1 的变种）；
+      · `expired`（已到期但文件还在）⇒ **判红**：到期即**自动解冻**，重建没做完就必须延长 until，
+        做完了就必须删文件 —— 两者都不做，等于把"写链已恢复"这件事留在沉默里。
+    """
+    paused, bad = [], []
+    for r in rows or []:
+        kind = str(r.get("kind") or "")
+        ph = str(r.get("phase") or "?")
+        if r.get("paused"):
+            paused.append(r)
+            if kind != "active":
+                bad.append(f"{ph}：暂停配置非法（{kind}）—— "
+                           + "；".join(r.get("problems") or ["（未给原因）"]))
+        elif kind == "expired":
+            bad.append(f"{ph}：暂停已于 {r.get('until')} 到期（**已自动解冻**）—— "
+                       "重建未完成就延长 `until`，已完成就删掉 "
+                       f"`{r.get('path')}`")
+    return paused, bad
+
+
 def self_test() -> int:
     """`judge_restartproof` / `judge_task_enabled` / `judge_xml_enabled` 的负例自检（纯函数，不碰 schtasks、不联网）。
 
@@ -548,6 +576,32 @@ def self_test() -> int:
        night_tag_ok([("x", "禁止 ask_user_question")]) is False)
     ck("⑲ 只剩旧的『红线必须真问』标签 ⇒ 判红（那正是半夜阻塞的旧口径）",
        night_tag_ok([("红线必须真问", "凡写需老板拍板必须真调 ask_user_question")]) is False)
+
+    # ── ⑳~㉔（2026-10-28 加）：**phase 暂停开关**的判读（加密业务层重建 P-1 硬闸的可见性判据）──
+    #   负例是"闸失效而无人看见"的两种形态：该停说成没停（③）、停着没人管（④）。
+    _ok_row = {"phase": "cryptonight", "paused": True, "kind": "active",
+               "until": "2026-11-30", "days_left": 30, "expiring_soon": False,
+               "reason": "加密业务层重建：写链冻结", "approved_by": "老板 2026-10-28",
+               # ⚠️ 夹具路径刻意**不写盘符**（跨盘一致性 D1 的路径字面量棘轮会数它）——
+               #    这个字段只用于报错文本，不需要真路径。
+               "path": r"_state\日更\暂停_cryptonight.json", "problems": []}
+    _p, _b = judge_pauses([_ok_row])
+    ck("⑳ 正常暂停（active）⇒ **不算失败**、但要被列出来（预期状态不是绿也不是红）",
+       len(_p) == 1 and _b == [])
+    _p, _b = judge_pauses([{**_ok_row, "paused": False, "kind": "absent"}])
+    ck("㉑ 没有暂停文件 ⇒ 无暂停、不判红",
+       _p == [] and _b == [])
+    _p, _b = judge_pauses([{**_ok_row, "kind": "invalid",
+                            "problems": ["`until` = '' 不可解析 ⇒ **无法自动到期**"]}])
+    ck("㉒ `invalid`（until 缺失/坏 JSON，fail-closed 仍在停）⇒ **判红**"
+       "（靠坏文件挡链路 = 停写状态无人能管）",
+       len(_p) == 1 and len(_b) == 1 and "非法" in _b[0])
+    _p, _b = judge_pauses([{**_ok_row, "paused": False, "kind": "expired"}])
+    ck("㉓ `expired`（已自动解冻但文件还在）⇒ **判红**（重建没做完就该延长 until、做完了就该删）",
+       _p == [] and len(_b) == 1 and "到期" in _b[0])
+    _p, _b = judge_pauses([{**_ok_row, "paused": True, "kind": "active", "expiring_soon": True}])
+    ck("㉔ 3 天内到期（expiring_soon）⇒ 仍算正常暂停（告警靠人读视图与编排器每轮打印）",
+       len(_p) == 1 and _b == [] and _p[0]["expiring_soon"] is True)
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1
 
@@ -877,6 +931,45 @@ def main() -> int:
         fails.append("⑧ 写锁优先级接口/载体不一致：\n     " + "\n     ".join(lock_bad))
     info["lock_priority"] = {"help_rc": hp_rc, "declared_in_tasks": prio_decl, "bad": lock_bad}
 
+    # ⑨ **phase 暂停开关**（2026-10-28，加密业务层重建 P-1 硬闸的可见性判据）
+    #
+    # 为什么必须有这条（技术债 1 的正解）：`日更机械.py` 的暂停闸本身只是"文件在就 SKIP"，
+    # **没有任何东西会告诉你"现在有几个 phase 被暂停、什么时候到期"** —— 于是两种失效都静默：
+    #   ① 该停的没停（闸没生效/文件放错目录）⇒ 写进正在重建的旧库；
+    #   ② 停着停着没人管（忘了关/到期自动解冻后没人知道）⇒ 写链静默恢复或永久停摆。
+    # 判据口径 = 问**编排器自己**（`--pause-status --json`，一处实现），不另读文件 ——
+    # 否则体检与编排器必然漂移（一边说停、一边照跑）。`invalid`/`expired` 判红，见 `judge_pauses`。
+    pause_rows: list[dict] = []
+    pause_bad: list[str] = []
+    _prc, _ptxt = _run([str(PY), str(mech_py), "--pause-status", "--json"])
+    if _prc != 0:
+        pause_bad.append(f"`日更机械.py --pause-status --json` rc={_prc}（暂停闸的机器接口不可用 "
+                         "⇒ 暂停状态无法被看见）")
+    else:
+        _pj = None
+        for _ln in reversed((_ptxt or "").strip().splitlines()):
+            try:
+                _cand = json.loads(_ln)
+            except Exception:                                        # noqa: BLE001
+                continue
+            if isinstance(_cand, dict) and "phases" in _cand:
+                _pj = _cand
+                break
+        if _pj is None:
+            pause_bad.append("`--pause-status --json` 输出解析不出 `phases`（接口被改掉/被日志污染）")
+        else:
+            pause_rows = list(_pj.get("phases") or [])
+            _paused_rows, pause_bad = judge_pauses(pause_rows)
+    if pause_bad:
+        fails.append("⑨ phase 暂停开关异常（冻结/解冻会静默走样）：\n     " + "\n     ".join(pause_bad))
+    _paused_now = [r for r in pause_rows if r.get("paused")]
+    info["phase_pause"] = {"n_phases": len(pause_rows), "n_paused": len(_paused_now),
+                           "paused": [{k: r.get(k) for k in
+                                       ("phase", "kind", "reason", "approved_by", "until",
+                                        "days_left", "expiring_soon", "ticket", "path")}
+                                      for r in _paused_now],
+                           "bad": pause_bad, "rows": pause_rows}
+
     if as_json:
         print(json.dumps({"ok": not fails, "schema": 1, "data": info, "failures": fails},
                          ensure_ascii=False, indent=1))
@@ -928,6 +1021,23 @@ def main() -> int:
         print("     机械任务 /TR 显式声明的优先级：%s（不写 = 缺省 0 = 最低，正确）"
               % (", ".join("%s=%d" % (k, v) for k, v in (_lp.get("declared_in_tasks") or {}).items())
                  or "无"))
+        # ⑨ phase 暂停开关（2026-10-28，加密业务层重建 P-1）—— 同 ⑦/⑧ 的理由：判据必须**可见**。
+        #    尤其"暂停中"这件事必须每轮打出来：它是**预期状态**，不是绿也不是红，最容易被忘掉。
+        _pp = info.get("phase_pause") or {}
+        _prows = _pp.get("paused") or []
+        print("  ⑨ phase 暂停开关（`_state\\日更\\暂停_<phase>.json`）：%s"
+              % (f"**{len(_prows)} 个 phase 暂停中**" if _prows else "无暂停"))
+        for _r in _prows:
+            _exp = "  ⚠️ 3 天内到期" if _r.get("expiring_soon") else ""
+            print("     ⏸ %s｜%s｜剩 %s 天（until %s）｜批准：%s｜原因：%s%s"
+                  % (_r.get("phase"), _r.get("kind"), _r.get("days_left"), _r.get("until"),
+                     _r.get("approved_by"), (_r.get("reason") or "")[:60], _exp))
+        if not _prows:
+            print("     （暂停只对**单个 phase**生效；恢复 = 删文件）")
+        for _r in (_pp.get("rows") or []):
+            if not _r.get("paused") and _r.get("kind") == "expired":
+                print("     ⏰ %s：暂停已于 %s 到期（**已自动解冻 = 不算暂停**，但仍建议删文件）"
+                      % (_r.get("phase"), _r.get("until")))
         print("判读：%s%s" % ("PASS" if not fails else "FAIL",
                             "" if not fails else "（%d 项，见下）" % len(fails)))
         for f in fails:

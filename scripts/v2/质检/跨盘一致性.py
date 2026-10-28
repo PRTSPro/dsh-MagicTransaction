@@ -158,7 +158,11 @@ def check_corruption(root, limit_mb=3):
         parts = [] if rel_d == "." else rel_d.split(os.sep)
         # 排除运行时/产物目录（它们本来就不是源文件，也不该被本体检判为"损坏"）
         NONSRC = ("ducklake", "ducklake_fin", "ducklake_idx", "ducklake_pools", "ducklake_ind",
-                  "ducklake_crypto", "报告", "工作区", "ann_pdf", "raw", "node_modules",
+                  # 2026-10-28 P4：crypto 换库到 v2（**只列在役 v2** —— 门禁「注册表同构判据」
+                  # 对本元组的 subset 校验会把非在役的 `ducklake_*` 字面量判成"抄错/未登记"；
+                  # 旧目录改名后若要用 `_old_` 前缀形态，按 `_old_parquet_v2_` 的先例办）
+                  "ducklake_crypto_v2",
+                  "报告", "工作区", "ann_pdf", "raw", "node_modules",
                   ".git", "_state", "data", "data__trap")
         if any(p in SNAP_SKIP or p in NONSRC for p in parts):
             continue

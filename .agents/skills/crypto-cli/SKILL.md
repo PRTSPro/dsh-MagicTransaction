@@ -9,6 +9,9 @@ whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 
 > 契约正本 `.agents\docs\CLI接口规范.md`（envelope schema=1 / 退出码 0-3）—— 与 A 股**同一套**。
 > 设计正本与实施记录 → `工作区\加密支持_20261002\`；表结构、源协议、口径层与引擎细节 → `references\表结构与引擎口径.md`（**改代码前必读**）。
 > 日更位置：**`data-cli` 技能的 `references\日更十步.md` 的 ⑥b 步**（独立于 A 股链路，失败不互相阻断）。
+> 🔴 **2026-10-28 起写链冻结**（业务层重建，老板令）：`--phase cryptonight` 被**暂停硬闸**挡住（`_state\日更\暂停_cryptonight.json`，
+> until 2026-11-30，查 `日更机械.py --pause-status`）；**旧库 `ducklake_crypto` 全程只读**、原始层 c1 每小时照常，新库 v2 验收后切换。
+> 正本 = `工作区\加密业务层重建_20261028\方案_20261028.md`。⇒ 冻结期读到的水位 = 冻结时刻的水位；别顺手跑入库/压缩/回补。
 
 ## 0. 铁律（违反必翻车）
 
@@ -39,11 +42,17 @@ $ST  = E:\A-data\scripts\md_tools\target\release\strategy.exe
 
 | 命令 | 作用 | data 关键字段 |
 |:--|:--|:--|
-| `md_tools crypto status` | 各表水位/规模（**只读、不联网**） | `sections[{name,status,rows,latest,lag_hours}]`、`stale` |
+| `md_tools crypto status` | 各表水位/规模（**只读、不联网**） | `sections[{name,status,rows,latest,lag_hours,symbols_total,symbols_fresh,symbols_fresh_now,median_lag_hours,p90_lag_hours,watermark,status_basis}]`、`stale` |
 | `md_tools crypto query` | 导出数据集（`--dataset kline\|funding`） | `dataset,symbol,freq,rows,min_ts,max_ts,out`（**`--json` 须配 `--out`**） |
 | `md_tools crypto overview` | 辅助面板（最新价/24h/资金费+年化/持仓量/多空比/主动买占比） | `as_of`、`symbols[{…}]` |
+| `md_tools crypto funding-validity` | 资金费**行有效性**（与引擎 `load_funding` 同一函数；B3 对拍出口） | `funding,rows_read,valid,invalid,invalid_by_reason,rows_missing,criteria,reason_codes`；`--out` 出 `symbol,funding_time,funding_rate,mark_price,is_valid,reason` |
 | `md_tools status` | 全链路新鲜度；**`crypto` 节只报不判** | `summary{stale,missing,busy}` |
 | `strategy backtest --market crypto` | 加密回测 | `perf{annual_days:365}`、`stats`、`crypto{funding_paid,liquidations,…}` |
+
+> 🔴 **水位口径（2026-10-28 改，技术债 19）**：`crypto status` 的水位 = **逐标的**最后 ts 的 `中位落后(h)` / `p90` + `新鲜/总`
+> （距水位 ≤6h，与 `加密质检` C7 同口径），判据 = **中位落后 > `--cadence-hours`（缺省 26h）⇒ stale**；
+> `latest` / `lag_hours` 只作参考（全库 max(ts)，会被少数领先标的拉高——实测 529 只里 8 只新鲜也叫"最新"）。
+> 字段全表与对拍 → `references\表结构与引擎口径.md` §10.6 + `.agents\docs\md_tools子命令速查.md` 的 `crypto` 条。
 
 ## 2. 日更（⑥b 步）
 
@@ -117,3 +126,19 @@ $MD backup anchor                                     # 数据层锚点（含 cr
 - 🔴 **C3 拆两桶（2026-10-15）**：**从未尝试**（账本无据 ⇒ 覆盖问题：加轮转/加预算）vs **取了但缺**（账本 ok 却缺 ⇒ 丢条问题：查落地写库）—— 两桶任一非空**仍判 FAIL**（口径未放宽）；另加「**缺口收敛**」：整天缺失数**不降反升 ⇒ 判红**，首轮无基线不判红（基线 `_state\质检\加密C3缺口基线.json`，`--no-baseline` 跳过）；**C9 周期契约（2026-10-17）**：`加密日更.DEFAULT_FREQS` 与 `BARS_PER_DAY` **键集必须全等**（现 8 档，逐日根数 4h=6 / 8h=3）—— 任一侧多/少一档即判红（="产线加档、判据没加"的机械可检版）
 - 🔴 **标的池过滤（2026-10-15，D4）**：`symbol_meta` 只落「可交易 ∩ 请求」—— 非加密(`TRADIFI_*`) / 非永续 / 非 USDT / 退市停牌（`status=SETTLING|CLOSE` 或 `deliveryDate` 已过）不进轮转，**历史数据一行不删**；`--symbols all` 会打印分类计数（实测 可交易 525/927）；口径 §8 → `.agents\docs\加密域数据源与完整性.md`
 - 🔴 **C4 只判结构、缺条靠 C8**（2026-10-03 重定）：FAIL 仅限「间隔众数 ∉ {1,2,4,8}h / 非整小时 / 非整分秒」；周期切换残留、次数异常日、`>24h` 空洞只记 WARN（源站全史对拍证明是交易所行为）；真缺条用 `--online --funding-xcheck N` 的**资金费集合对拍**（详见 `references\表结构与引擎口径.md` §10.6）
+
+## 2026-10-28 P4：换库到 v2（读这段能省一次误判）
+
+- **在役库 = `ducklake_crypto_v2`**（键仍是 `crypto`；`lakedb.LAKES` / `main.rs::LakeSpec` / `路径.py::lake_dir()` 三处同源）。
+  旧库改名 `_old_ducklake_crypto_20261028` **只读保留**，**读它必须 `OVERRIDE_DATA_PATH true`**
+  （DuckLake 会校验 `DATA_PATH` 与 catalog 里 `metadata.data_path` 一致，不一致直接拒）。
+- `md_tools crypto status` **首行现在会打印"读库 = <目录名>"**（+ 取数时区）——
+  切库/读错库这种事，先看这一行。
+- **账本 `import_log` 是两层**（`granularity` 列）：`unit` = (dataset,freq,day) 一行（= 一次入库事务）、
+  `symbol` = 逐标的明细（只 kline，供 C3/C12b/C14 按 (symbol,freq,day) 读）。
+  两层一致性 = `加密质检` **C6b**（unit.rows 必须 == 明细 rows 之和，不等即红）。
+- **`fingerprint_log` 新链从 v2 起算**：digest = `sha1(key|day|rows|sum(vol)|sum(int(quote_vol))|sum(int(close*1e4))|min|max)` 前 16 位，
+  只覆盖 **6 个 key**（kline 1m/5m/15m/1h/1d + funding）；旧库那 4,579 条**不回填**（不伪造历史）。
+  判据 = `内容指纹.py --domain crypto --no-write` 报 `same`。
+- 日更：`--phase cryptonight` 现在是 **n0 事实层 / n1 日粒度入库 / n2 归档 / n3 质检 / n4 lake 维护**，
+  n0/n1 **共用 `日更机械.crypto_night_days()`** 同一窗口。

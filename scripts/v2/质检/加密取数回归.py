@@ -19,6 +19,12 @@ r"""加密取数回归 —— 2026-10-20「脚本升级」三条验收判据的�
                     人读行的收尾也带 `rows=`（生产侧编排器只认它）。
     R4 静态站入库   vision CSV（gz）→ DuckDB 直读 → `kline`：行数对得上、
                     DELETE 只覆盖本批实际期（不误删相邻月份）。
+    R5 写路径列契约 **静态**（2026-10-29，DEF-20261029-01 / IMP-20261029-08）：
+                    写库的两个模块里**不许**出现位置式 `INSERT INTO <表> SELECT * FROM`；
+                    各模块声明的落表列序必须是 `加密重建.py`（v2 冻结 DDL = 权威副本）的**前缀**；
+                    模块自己的 DDL 必须与权威副本**逐列等于**。
+                    负例（必红）：① 位置式 INSERT 文本；② 声明列序不是前缀（改名/换序/多列）；
+                    ③ 模块 DDL 比权威副本少一列（= 本次的原始 bug 形状）。
 
 跑法
 =====
@@ -634,9 +640,14 @@ def case_r4() -> None:
         con = _mem_con()
         try:
             # 先放一行"1 月"的旧数据 + 一行"3 月"（本批没有 3 月文件 ⇒ **不许被删**）
-            con.execute("INSERT INTO kline VALUES ('YUSDT','1d',TIMESTAMP '2023-01-15 00:00:00',"
+            # ⚠️ 显式列名（夹具随 `加密日更.DDL` 升级到 v2 形状 ⇒ 位置式 VALUES 会少列）
+            con.execute("INSERT INTO kline (symbol, freq, ts, open, high, low, close, volume, "
+                        "quote_volume, trades, taker_buy_volume, taker_buy_quote_volume, source) "
+                        "VALUES ('YUSDT','1d',TIMESTAMP '2023-01-15 00:00:00',"
                         "9,9,9,9,9,9,9,9,9,'old')")
-            con.execute("INSERT INTO kline VALUES ('YUSDT','1d',TIMESTAMP '2023-03-15 00:00:00',"
+            con.execute("INSERT INTO kline (symbol, freq, ts, open, high, low, close, volume, "
+                        "quote_volume, trades, taker_buy_volume, taker_buy_quote_volume, source) "
+                        "VALUES ('YUSDT','1d',TIMESTAMP '2023-03-15 00:00:00',"
                         "8,8,8,8,8,8,8,8,8,'keep')")
             r = VI.land_one(con, sym, freq, [
                 ("2023-01-01", str(f_jan), {"start": "2023-01-01", "end": "2023-01-31"}),
@@ -671,7 +682,9 @@ def case_r4() -> None:
             con.execute("DELETE FROM kline WHERE symbol=? AND freq=?", [sym, freq])
             f_mar = td / "YUSDT-1d-2023-03.csv.gz"
             f_mar.write_bytes(gzip.compress(_csv(datetime(2023, 3, 1), 31)))
-            con.execute("INSERT INTO kline VALUES ('YUSDT','1d',TIMESTAMP '2023-02-10 00:00:00',"
+            con.execute("INSERT INTO kline (symbol, freq, ts, open, high, low, close, volume, "
+                        "quote_volume, trades, taker_buy_volume, taker_buy_quote_volume, source) "
+                        "VALUES ('YUSDT','1d',TIMESTAMP '2023-02-10 00:00:00',"
                         "7,7,7,7,7,7,7,7,7,'feb-keep')")
             r2 = VI.land_one(con, sym, freq, [
                 ("2023-01-01", str(f_jan), {"start": "2023-01-01", "end": "2023-01-31"}),
@@ -688,6 +701,145 @@ def case_r4() -> None:
             con.close()
 
 
+# ---------------------------------------------------------------- R5：写路径列契约（静态）
+
+#: 🔴 2026-10-29（DEF-20261029-01 / IMP-20261029-08）：P4.3 给 v2 的 5 张数据表各加 4 列
+#:    （`src/rebuildable/is_gap/src_diff`）、`import_log` 加 `granularity`，
+#:    而 `加密日更.py` / `加密归档源.py` 里仍是 `INSERT INTO <表> SELECT * FROM <df>`
+#:    —— **位置绑定** ⇒ 目标表多加一列就 BinderError（`table has 10 columns but 11 values
+#:    were supplied`）。冻结期所以没炸在夜里；解冻当夜必崩。
+#:    ⇒ 判据不能只"改对这一次"：**结构上不许再位置绑定**，且列序要与权威 DDL 同源可验。
+#:    权威副本 = `加密重建.py::DDL`（v2 冻结形状；`--print-ddl` 就打印它）。
+
+#: (模块名, 模块对象, 该模块"落表列序"的取值方式)
+def _ddl_cols(ddl: str) -> list:
+    """从一段 `CREATE TABLE …( … )` 文本里抠出列名（顺序即 DDL 顺序）。"""
+    body = ddl[ddl.index("(") + 1: ddl.rindex(")")]
+    out = []
+    for part in body.split(","):
+        part = part.strip()
+        if part:
+            out.append(part.split()[0])
+    return out
+
+
+def _insert_star_violations(text: str) -> list:
+    """扫出**真正会发出去**的 `INSERT INTO <表> SELECT * FROM …`（位置绑定）。
+
+    ⚠️ 只认 `.execute(...)` / `.executemany(...)` 的实参里的字符串
+    （2026-10-29 实测：全文件正则会把注释/文档字符串里的示例 SQL 也算成违规 ⇒ 假红）。
+    实现 = `ast` 遍历，取 Call.func.attr ∈ {execute, executemany} 的字符串实参
+    （含 f-string 的字面片段）；位置绑定只可能出现在那里。
+    """
+    import ast
+    import re
+    pat = re.compile(r"INSERT\s+INTO\s+[A-Za-z_][\w.]*\s*SELECT\s+\*\s+FROM", re.I)
+    out = []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:                                  # 语法坏 ⇒ 交给别的判据，这里不猜
+        return out
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("execute", "executemany")):
+            continue
+        parts = []
+        for a in list(node.args) + [k.value for k in node.keywords]:
+            if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                parts.append(a.value)
+            elif isinstance(a, ast.JoinedStr):           # f-string：取字面片段
+                parts.extend(v.value for v in a.values
+                             if isinstance(v, ast.Constant) and isinstance(v.value, str))
+        for m in pat.finditer("".join(parts)):
+            out.append(m.group(0))
+    return out
+
+
+def _prefix_problems(declared, prod_cols) -> list:
+    """`declared` 必须是生产列序 `prod_cols` 的**前缀**（逐列同名同序）。"""
+    probs = []
+    if len(declared) > len(prod_cols):
+        return [f"声明 {len(declared)} 列 > 生产 {len(prod_cols)} 列"]
+    for i, c in enumerate(declared):
+        if c != prod_cols[i]:
+            probs.append(f"第 {i + 1} 列：声明 {c!r} ≠ 生产 {prod_cols[i]!r}")
+    return probs
+
+
+def case_r5() -> None:
+    section("R5 写路径列契约（静态：位置式 INSERT / 列序前缀 / DDL 同源）")
+    import 加密归档源 as ARCH
+    import 加密重建 as RB
+    prod = {t: _ddl_cols(ddl) for t, ddl in RB.DDL.items()}
+
+    # ---- ① 两个写库模块的源码里不许有位置式 `INSERT INTO … SELECT *`
+    hits = []
+    import _visionsrc as VI_MOD                           # 静态站（vision CSV）写库模块
+    for mod in (RIJ, ARCH, VI_MOD):
+        src = Path(mod.__file__).read_text(encoding="utf-8")
+        for frag in _insert_star_violations(src):
+            hits.append(f"{Path(mod.__file__).name}: {frag}")
+    if hits:
+        bad("R5 禁位置式 INSERT", "；".join(hits[:4]))
+    else:
+        ok("R5 禁位置式 INSERT", "两个写库模块 0 处 `SELECT *`")
+
+    # ---- ② 各模块声明的落表列序必须是权威 DDL 的前缀
+    declared = {("加密日更.py", t): cols for t, cols in RIJ.COLS.items()}
+    declared[("加密归档源.py", "import_log")] = ARCH.IMPORT_LOG_COLS
+    declared[("加密归档源.py", "metrics_5m")] = ARCH.METRICS_COLS
+    declared[("加密归档源.py", "funding")] = ARCH.FUNDING_COLS
+    probs = []
+    for (fname, table), cols in declared.items():
+        if table not in prod:
+            probs.append(f"{fname}:{table} 在权威 DDL 里没有这张表")
+            continue
+        for p in _prefix_problems(cols, prod[table]):
+            probs.append(f"{fname}:{table} {p}")
+    if probs:
+        bad("R5 列序 = 权威 DDL 的前缀", "；".join(probs[:4]))
+    else:
+        ok("R5 列序 = 权威 DDL 的前缀", f"{len(declared)} 组声明 / {len(prod)} 张权威表")
+
+    # ---- ③ 模块自带 DDL（供"从零建库/临时库夹具"用）必须与权威副本逐列等于
+    drift = []
+    for name, ddl, table in (
+            ("加密日更.DDL", RIJ.DDL, None),
+            ("加密归档源.METRICS_DDL", ARCH.METRICS_DDL, "metrics_5m"),
+            ("加密归档源.FUNDING_DDL", ARCH.FUNDING_DDL, "funding"),
+            ("加密归档源.IMPORT_LOG_DDL", ARCH.IMPORT_LOG_DDL, "import_log")):
+        if table is None:            # 加密日更.DDL 是一整段多表 DDL：逐表抠
+            for t in prod:
+                key = f"CREATE TABLE IF NOT EXISTS {t} ("
+                if key not in ddl:
+                    continue
+                got = _ddl_cols(ddl[ddl.index(key):].split(");")[0] + ")")
+                if got != prod[t]:
+                    drift.append(f"{name}:{t} {len(got)} 列 ≠ 权威 {len(prod[t])} 列")
+            continue
+        got = _ddl_cols(ddl)
+        if got != prod[table]:
+            drift.append(f"{name} {len(got)} 列 ≠ 权威 {len(prod[table])} 列")
+    if drift:
+        bad("R5 模块 DDL = 权威 DDL", "；".join(drift[:4]))
+    else:
+        ok("R5 模块 DDL = 权威 DDL", "4 份 DDL 逐列一致")
+
+    # ---- ④ 自检：判据本身必须能红（负例三条，喂"本次 bug 的形状"）
+    n_neg = 0
+    if _insert_star_violations('con.execute("INSERT INTO import_log SELECT * FROM _mark_df")'):
+        n_neg += 1
+    if _prefix_problems(("dataset", "symbol", "freq", "symbol"), list(prod["import_log"])):
+        n_neg += 1
+    if _prefix_problems(list(prod["import_log"]) + ["bogus"], prod["import_log"]):
+        n_neg += 1
+    if n_neg == 3:
+        ok("R5 负例：判据能红", "位置式 INSERT / 列序错位 / 多一列 —— 三条都判红")
+    else:
+        bad("R5 负例：判据能红", f"只红 {n_neg}/3 条（判据失效，比不判更危险）")
+
+
 # ---------------------------------------------------------------- main
 
 def main(argv: list) -> int:
@@ -699,6 +851,7 @@ def main(argv: list) -> int:
     case_r2()
     case_r3()
     case_r4()
+    case_r5()
     n_ok = sum(1 for c in CASES if c["ok"])
     ok_all = not FAILS
     if JSON_MODE:

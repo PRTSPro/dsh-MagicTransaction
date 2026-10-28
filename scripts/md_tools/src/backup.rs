@@ -146,20 +146,32 @@ const EXCLUDE_PREFIXES: &[&str] = &[
     //      抽域从零重建、与现有 lake 对拍行数/水位。**J3 没验过之前，这条排除就是"拿可重建性换空间"**。
     //    ⇒ 备份口径变成：**D 盘(raw+fact) + 正文存档(ann_md/rep_md) → G 盘**；
     //      **E 盘资产**（代码/文档/技能/池定义）→ git + GitHub；**业务层不进快照**。
-    "ducklake",        // biz（A 股业务层，82.66 GB）—— 从 fact 重建
-    "ducklake_fin",    // 财务 PIT（1.92 GB）—— 从 fact + ann 重建
-    "ducklake_idx",    // 指数（可从 fact/index_day 重建）
+    "ducklake",       // biz（A 股业务层，82.66 GB）—— 从 fact 重建
+    "ducklake_fin",   // 财务 PIT（1.92 GB）—— 从 fact + ann 重建
+    "ducklake_idx",   // 指数（可从 fact/index_day 重建）
     "ducklake_pools", // 池成员区间 —— **池定义(SQL/CSV)在 git 里**，物化结果可重建（老板 2026-10-17 批）
     "ducklake_ind",   // 指标（从 biz 重建）
-    "ducklake_crypto", // 加密（从 raw/crypto + fact 重建）
-    "ducklake_ann",   // 公告（从 raw/ann + ann_md 重建）
-    "ducklake_rep",   // 研报（从 raw/rep + rep_md 重建）
-    "ducklake_fut",   // 期货（从 raw/fut 重建）
-    "ducklake_bt",    // 已退役（目录不存在；条目保留防再被建出）
+    // 🔴 2026-10-28（P4 切换，加密业务层重建）：`crypto` 域数据已换到 v2 库。
+    //    ⚠️ 这里**只列权威目录**（v2）—— 门禁「注册表同构判据」对 `EXCLUDE_PREFIXES` 做
+    //    **subset 校验**：任何"不是某个 lake 键的在役目录"的字面量都会被判"抄错/未登记"。
+    //    旧库改名后若要排除，按 `_old_parquet_v2_` 的先例用 **`_old_` 前缀**（该形态不进判据的
+    //    裸目录词表），别写成 `ducklake_crypto_old_*`（会被当 lake 目录 ⇒ 判红）。
+    //    判据 = 注册表同构判据 `SRC[backup.rs::EXCLUDE_PREFIXES].subset/complete`。
+    "ducklake_crypto_v2", // 加密 v2（按月分区 + 按天批量事务）—— 从 raw/fact 重建
+    "ducklake_ann",       // 公告（从 raw/ann + ann_md 重建）
+    "ducklake_rep",       // 研报（从 raw/rep + rep_md 重建）
+    "ducklake_fut",       // 期货（从 raw/fut 重建）
+    "ducklake_bt",        // 已退役（目录不存在；条目保留防再被建出）
     // 🔴 2026-10-17 迁移过渡期的旧数据副本（三层架构迁移：E→D 复制完成后 E 侧改名保留，
     //    验收后才删）。**必须排除**：它是 52 GB 的**重复数据**，进快照等于把备份量翻倍。
     //    验收通过后删除该目录，此条可一并摘掉。
     "_old_parquet_v2_", // 前缀匹配 ⇒ 覆盖 _old_parquet_v2_20261017 等
+    // 🔴 2026-10-28（P4.2，lead 拍板）：加密**旧库改名后的只读副本** → `_old_ducklake_crypto_20261028`。
+    //    必须排除（38 GB 重复数据；验收后 1 个月才删）。⚠️ 用 `_old_` **前缀**形态，不要写成
+    //    `ducklake_crypto_old_*`：注册表同构判据对 `EXCLUDE_PREFIXES` 做 subset 校验，
+    //    形如 `ducklake_*` 的非在役 lake 字面量会被判"抄错/未登记"；`_old_` 前缀不进它的裸目录词表。
+    //    判据 = `backup.rs` 单测 `exclude_prefixes_cover_relocated_old_lakes`（改名后仍被排除）。
+    "_old_ducklake_crypto_",
     // 🔴 2026-10-18 老板拍板：**过程文件不进快照**（97 GB，按约定本就可整体清理）。
     //    ⚠️ 例外见 `EXCLUDE_EXCEPTIONS`：`工作区/缺陷单` 照进（判据凭据）。
     //    ⚠️ 与 `报告\`、`logs\` 的区别：那两类承担事实/审计，`工作区\` 只承担"当时的草稿"。
@@ -610,9 +622,17 @@ fn is_excluded(rel: &str) -> bool {
     {
         return false; // 例外：即使祖先被排除，这条也要进
     }
-    EXCLUDE_PREFIXES
-        .iter()
-        .any(|p| rel == *p || rel.starts_with(&format!("{p}/")))
+    EXCLUDE_PREFIXES.iter().any(|p| {
+        // 🔴 `_old_` 结尾的条目 = **真前缀**语义（2026-10-28 修：`_old_parquet_v2_` 那条注释一直
+        //    声称"前缀匹配 ⇒ 覆盖 _old_parquet_v2_20261017 等"，但按边界匹配（`p` 或 `p/`）**永远匹配不到**
+        //    （实际名字是 `_old_parquet_v2_20261017`，不是 `_old_parquet_v2_/…`）⇒ 那条一直是**哑条目**。
+        //    加密旧库改名 `_old_ducklake_crypto_20261028` 也走同一形态，故把语义补齐而不是再写死全名。
+        //    判据 = `exclude_prefixes_cover_relocated_old_lakes`。
+        if p.ends_with('_') {
+            return rel.starts_with(p);
+        }
+        rel == *p || rel.starts_with(&format!("{p}/"))
+    })
 }
 
 /// 已封口段：`logs/<day>/seg-<key>-<NNNN>.jsonl`（**不含** `.tmp`；与 `scripts/v2/日志.py` 的
@@ -3467,7 +3487,9 @@ const LAKE_DIRS: &[(&str, &str)] = &[
     ("idx", "ducklake_idx"),
     ("pools", "ducklake_pools"),
     ("ind", "ducklake_ind"),
-    ("crypto", "ducklake_crypto"),
+    // 2026-10-28 P4：crypto 换库到 v2（目录名不再等于 `ducklake_<key>` —— 约定单一来源是
+    // `scripts/v2/路径.py::lake_dir()`；门禁「注册表同构判据」逐值核对本表）
+    ("crypto", "ducklake_crypto_v2"),
     ("ann", "ducklake_ann"),
     ("rep", "ducklake_rep"),
     ("fut", "ducklake_fut"),
@@ -5304,6 +5326,28 @@ mod tests {
         assert!(!is_excluded(".venv2/x"));
         assert!(!is_excluded("scripts/md_tools/src/main.rs"));
         assert!(!is_excluded("_tmpX/y"));
+    }
+
+    /// 🔴 **2026-10-28 P4.2：加密旧库改名成 `_old_ducklake_crypto_20261028` 后必须仍被排除**
+    /// （否则 38 GB 重复数据进快照；它是"旧库只读副本"，不是资产）。
+    ///
+    /// 同时钉死**在役 v2 目录也被排除** —— 换库时最容易漏的就是这条：`EXCLUDE_PREFIXES` 的匹配是
+    /// `rel == p || rel.starts_with("{p}/")`，写 `ducklake_crypto` **匹配不到** `ducklake_crypto_v2/…`。
+    /// 判据能红：把 `ducklake_crypto_v2` 或 `_old_ducklake_crypto_` 从表里删掉 ⇒ 本测试红。
+    #[test]
+    fn exclude_prefixes_cover_relocated_old_lakes() {
+        // 在役 v2（业务层 ⇒ 不进任何档）
+        assert!(is_excluded("ducklake_crypto_v2"));
+        assert!(is_excluded("ducklake_crypto_v2/catalog.db"));
+        assert!(is_excluded("ducklake_crypto_v2/data/main/kline/x.parquet"));
+        // 改名后的旧库只读副本（`_old_` 前缀形态，与 `_old_parquet_v2_` 同族）
+        assert!(is_excluded("_old_ducklake_crypto_20261028"));
+        assert!(is_excluded(
+            "_old_ducklake_crypto_20261028/data/main/kline/x.parquet"
+        ));
+        // 边界：不得因为前缀而误伤普通源码/目录
+        assert!(!is_excluded("_old_ducklake_crypto"));
+        assert!(!is_excluded("ducklake_crypto_notes.md"));
     }
 
     /// 🔴 2026-10-18 老板拍板：`工作区/` 过程文件不进快照，**但缺陷单例外必须进**。

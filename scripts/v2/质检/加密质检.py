@@ -66,9 +66,25 @@ r"""
                                这日 ok、落了 N 行」，库里就必须是 N 行：短存 / 活跃标的整日全缺
                                ⇒ FAIL；停更标的的"0 行"只报事实（C7 已按逐标的水位管）。
                                ⚠️ 只判 `status='ok'` 的单位 —— partial/fail 日必然不等（未走完）。
+    C6b 层次化账本一致        （2026-10-28，P4.3）`import_log` 有**两种粒度**（`granularity`）：
+                               `unit` = (dataset,freq,day) 一行（= 一次入库事务）·
+                               `symbol` = 逐标的明细（只有 kline 写，供 C3/C12b/C14 按 (symbol,freq,day) 读）。
+                               不变量：**对有明细行的每个键**，unit 行必须恰好 1 条，且
+                               `unit.rows` == 明细 `rows` 之和；明细 `symbol` 不许为空。
+                               ⇒ 防「两套账打架」（unit 说 100 万、明细加起来 99 万而没人发现）。
+    C15 事实层↔业务层逐日对账（2026-10-28，P4.3 收尾）**两档，判词里明写档位**：
+                               · **轻档（缺省，秒级）**：`import_log` unit.rows ↔ 事实层
+                                 `_meta.json.rows` —— 验的是**账本记得对不对**，
+                                 **不是**「库里真的是这么多」⇒ 轻档通过 ≠ 硬证据。
+                               · **硬档（`--full`，分钟级）**：业务层逐 (dataset,freq,day)
+                                 **真 `count(*)`** ↔ 事实层 `_meta.rows` —— 这才是硬证据。
+                                 不等**只允许** `day_source.conflict_kind ∈ {raw_fuller, raw_only}`
+                                 且差值 == `source_conflicts.json` 的 delta；其余不等 ⇒ FAIL 并点名
+                                 （dataset/freq/day/事实层/业务层/差）。
 
 用法：
-    python 加密质检.py                 # 离线全检（秒级；含 C1~C14）
+    python 加密质检.py                 # 离线全检（秒级；含 C1~C15；C15 为**轻档**）
+    python 加密质检.py --full          # 同上 + **C15 硬档**（逐日真 count(*)，分钟级）
     python 加密质检.py --online        # 加抽样对拍（需代理可达交易所）
     python 加密质检.py --json          # 机器接口（envelope schema=1）
     python 加密质检.py --symbols BTCUSDT,ETHUSDT   # 限定标的（缺省：库内全部）
@@ -108,7 +124,9 @@ _TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E4
 
 
 _KNOWN_FLAGS = ("--online", "--json", "--help", "--symbols", "--seed", "--selftest",
-                "--funding-xcheck", "--no-baseline")
+                "--funding-xcheck", "--no-baseline",
+                # 2026-10-28：C15 **硬档**开关（逐日真 count(*)，分钟级）—— 缺省只跑轻档
+                "--full")
 CMD = "加密质检"
 
 #: 交易所只保留最近 30 天的那几张表（其"旧"不是缺陷）
@@ -1044,10 +1062,15 @@ def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None
 # 2026-10-20 新增（缺陷起因：生产模式回测报「资金费率数据仍然有很大缺漏」）。
 #
 # 🔴 判的是**引擎视角的可用性**，不是"表里有没有行"：
-#   引擎 `sim_core::pf_crypto` 结算资金费要 `payment = size × mark_price × rate`，
-#   `load_funding` 对 `mark_price` 缺失 / 非有限 / <=0 的行 **fail-closed 丢弃**
-#   （`apps\strategy\sources.py::materialize_funding_crypto` 也只导出合法行）。
-#   ⇒ 一行 `mark_price` 无效的资金费 = **引擎眼里不存在这一笔** = 那段成本被静默按 0 计。
+#   引擎 `sim_core::pf_crypto` 结算资金费要 `payment = size × mark_price × rate`；
+#   `load_funding` 用 `r.get::<_, f64>(2/3)?`（**非 Option ⇒ NULL 读取处即 Err**）+ 三条判定
+#   ⇒ **整表 fail-closed：一行非法 = 整轮回测被拒**（`rejected: --funding 含非法值…`）。
+#   ⚠️ **2026-10-28 更正**（B3 同源轮，lead 读源码复核后认账）：旧文案"fail-closed **丢弃** /
+#      那段成本被**静默按 0** 计"是**错的** —— 引擎没有 per-row 丢弃路径；"成本按 0"只在
+#      **上游导出时就把无效行筛掉**这条路上成立（`sources.py::materialize_funding_crypto` 只导合法行
+#      ⇒ 引擎看不见那几笔 ⇒ 静默不计费）。口径正本 `加密域数据源与完整性.md` §20.1 / §36。
+#   ⇒ 本判据的正确读法：这些行是「**喂不进引擎**的行」（= B3 的 `is_valid=false`），
+#      不是"引擎会自动跳过并少算成本"。
 #   ⇒ 日级（C3/C7）与点级（C4b）判据**全都看不见**它：它们数的是"有没有行"。
 #
 # 病根两条（2026-10-20 实测，已由 `落地\加密归档源.py --datasets mark_price` 修）：
@@ -1133,7 +1156,8 @@ def c10_funding_mark_price(con, rep: Report) -> None:
                 f"（mark_price 无效 0 行；判红线 {got['max_bad_ratio']:.0%}）")
         return
     detail = (f"可回测窗内 {got['rows']:,} 行里 **{got['bad']:,} 行 mark_price 无效**"
-              f"（{got['ratio']:.1%}；引擎 fail-closed 丢行 ⇒ 这段资金费成本被**静默按 0 计**）；"
+              f"（{got['ratio']:.1%}；这些行**喂不进引擎**——引擎整表 fail-closed 会因此拒跑整轮，"
+              f"上游导出时须先按 B3 `is_valid` 筛掉）；"
               f"判红线 = 全库 {got['max_bad_ratio']:.0%} / 逐符号有效率 "
               f"{got['sym_min_cover']:.0%}（行数 >= {got['sym_min_rows']}）")
     if got["worst"]:
@@ -1754,7 +1778,18 @@ def c6_import_log(con, rep: Report) -> None:
     ok, fail, part = q1(con, "SELECT count(*) FILTER (WHERE status='ok'), "
                             "count(*) FILTER (WHERE status='fail'), "
                             "count(*) FILTER (WHERE status='partial') FROM import_log")
-    tail = f"ok={ok} fail={fail} partial={part}"
+    # 🔴 2026-10-28（P4.3，lead 拍板「两层账本」）：账本有**两种粒度**，别让读者以为有两个来源。
+    #    `unit` = (dataset,freq,day) 一行（= 一次入库事务；v2 回填 + 新 n1 都写）；
+    #    `symbol` = 逐标的明细（只有 kline 有，供 C3/C12b/C14 按 (symbol,freq,day) 读）。
+    #    两层的一致性由 **C6b** 硬判（unit.rows 必须 == 明细 rows 之和）。
+    try:
+        n_unit, n_sym = q1(con,
+                           "SELECT count(*) FILTER (WHERE granularity='unit'), "
+                           "count(*) FILTER (WHERE granularity='symbol') FROM import_log")
+        gran = f"｜粒度：unit {n_unit:,} / symbol 明细 {n_sym:,}"
+    except Exception:                                     # noqa: BLE001
+        gran = ""
+    tail = f"ok={ok} fail={fail} partial={part}{gran}"
     if fail:
         # 🔴 2026-10-05 review CRYPTO-DATA-01：原文案称「重跑日更会自愈补做失败项」，
         # 而 todo 只在 --start/--end 窗口内（缺省 [今天-2,今天] × 10 只缺省标的 × 8 缺省周期；
@@ -1775,6 +1810,199 @@ def c6_import_log(con, rep: Report) -> None:
         rep.add("C6", "import_log 无积压", "PASS",
                 f"{tail}（partial = 未走完的当日，下次运行自动 tail-refresh）")
 
+
+# ---------------------------------------------------------------- C6b 层次化账本一致
+
+def c6b_ledger_hierarchy(con) -> list[tuple]:
+    """**层次化账本完整性**（2026-10-28 P4.3，lead 拍板的硬判据）。
+
+    `import_log` 有两种粒度（`granularity`）：`unit` = (dataset,freq,day) 一行（= 一次入库事务）、
+    `symbol` = 逐标的明细。**必须钉住它们的关系**，否则以后会出现「unit 说 100 万行、明细加起来 99 万」
+    而没人发现 —— 那就是第二份真相。
+
+    不变量（对**有明细行的**每个 (dataset,freq,day)）：
+      ① unit 行**恰好 1 条**；
+      ② `unit.rows` == 该键下所有明细行 `rows` 的 **SUM**；
+      ③ 明细行的 `granularity='symbol'` 且 `symbol` 非空（不许用空 symbol 冒充明细）。
+    没有明细行的 dataset（funding / 统计类）**不参与**（它们本来就只有 unit 层，见 B 方案理由）。
+
+    返回违反清单 `[(dataset, freq, trade_date, unit_rows, detail_sum, kind)]`；空 = 通过。
+    """
+    return con.execute("""
+        WITH d AS (
+            SELECT dataset, freq, trade_date, sum(rows) AS s, count(*) AS n,
+                   count(*) FILTER (WHERE symbol IS NULL OR symbol='') AS n_bad
+            FROM import_log
+            WHERE granularity='symbol'
+            GROUP BY 1, 2, 3
+        ), u AS (
+            SELECT dataset, freq, trade_date, sum(rows) AS rows_u, count(*) AS n_u
+            FROM import_log
+            WHERE granularity='unit'
+            GROUP BY 1, 2, 3
+        )
+        SELECT coalesce(d.dataset, u.dataset) AS dataset,
+               coalesce(d.freq, u.freq)       AS freq,
+               coalesce(d.trade_date, u.trade_date) AS trade_date,
+               coalesce(u.rows_u, -1)         AS unit_rows,
+               coalesce(d.s, 0)               AS detail_sum,
+               CASE WHEN d.n_bad > 0 THEN 'detail_symbol_empty'
+                    WHEN coalesce(u.n_u, 0) = 0 THEN 'unit_row_missing'
+                    WHEN coalesce(u.n_u, 0) > 1 THEN 'unit_row_duplicated'
+                    ELSE 'rows_mismatch' END  AS kind
+        FROM d FULL OUTER JOIN u USING (dataset, freq, trade_date)
+        -- ⚠️ 只判「**有明细行**的键」：funding / 统计类本来就只有 unit 层（B 方案刻意不写明细），
+        --    把它们算进来会变成"unit=50 vs 明细=0"的永久假红。
+        WHERE d.n IS NOT NULL
+          AND (d.n_bad > 0
+               OR coalesce(u.n_u, 0) <> 1
+               OR coalesce(u.rows_u, -1) <> coalesce(d.s, 0))
+    """).fetchall()
+
+
+def c6b_check(con, rep: Report) -> None:
+    """C6b 判读（把 `c6b_ledger_hierarchy` 的违反清单摊成 PASS/FAIL）。"""
+    bad = c6b_ledger_hierarchy(con)
+    n_keys = q1(con, "SELECT count(DISTINCT (dataset, freq, trade_date)) FROM import_log "
+                     "WHERE granularity='symbol'")[0]
+    if not bad:
+        rep.add("C6b", "层次化账本一致", "PASS",
+                f"带明细的 {n_keys:,} 个 (dataset,freq,day) 全部对得上：unit.rows == 明细 rows 之和"
+                f"（unit 行唯一、明细 symbol 非空）")
+        return
+    ex = "; ".join(f"{d}/{f or '-'}/{t}(unit={ur},明细={ds},{k})" for d, f, t, ur, ds, k in bad[:4])
+    rep.add("C6b", "层次化账本一致", "FAIL",
+            f"**{len(bad):,} 个 (dataset,freq,day) 两层对不上**（unit.rows ≠ 明细 rows 之和，"
+            f"或 unit 行缺失/重复、明细 symbol 为空）—— 这是账本内部矛盾，不是数据缺；例：{ex}；"
+            f"修：重跑 `加密日更.py` 对应单元（会同时重写两层）或按 P4.3 回填脚本重建该单元的两层")
+
+
+# ---------------------------------------------------------------- C15 事实层↔业务层逐日对账
+#
+# 🔴 2026-10-28（P4.3 收尾，lead 点名）：事实层是「业务层可重建」的唯一承接点，
+# 所以**事实层说 N 行、业务层就该有 N 行**。这条链路此前只有间接证据（C14 账本↔库），
+# 账本本身也可能是错的 ⇒ 必须有**直接**对账判据。
+#
+# 两档，判词里**明写档位**（不许让人把轻档当硬证据）：
+#   轻档（缺省，秒级）：`import_log` unit 行 rows  vs  事实层 `_meta.json.rows`
+#                       —— 验的是"账本记得对不对"，**不是**"库里真的是这么多"。
+#   重档（`--full`，分钟级）：业务层逐 (dataset,freq,day) 真 `count(*)`  vs  事实层 `_meta.rows`
+#                       —— 这才是硬证据。942M 行分组一次 ≈2~4 分钟 ⇒ 只挂 `--full`。
+#
+# 允许的不等（**只有这两种**，且必须与差异台账对得上）：
+#   `day_source.conflict_kind` ∈ {raw_fuller, raw_only} ⇒ 业务层比事实层**多**行（raw 更全），
+#   差值必须等于 `_state/source_conflicts.json` 里该单元的 delta；其余任何不等 ⇒ FAIL 并点名。
+FACT_CRYPTO = Path(r"D:/A-data/fact/crypto")
+DAY_SOURCE = Path(r"D:/A-data/fact/crypto/_state/day_source.parquet")
+CONFLICTS = FACT_CRYPTO / "_state" / "source_conflicts.json"
+
+
+def _fact_meta_rows() -> dict:
+    """扫事实层全部 `_meta.json` → {(dataset, freq, day): rows}（只读元数据，不读 parquet）。"""
+    out = {}
+    for mp in FACT_CRYPTO.rglob("*_meta.json"):
+        try:
+            j = json.loads(mp.read_text(encoding="utf-8"))
+            rows = int(j.get("rows", -1))
+        except Exception:                                     # noqa: BLE001
+            continue
+        day = mp.name[:10]
+        parts = mp.relative_to(FACT_CRYPTO).parts[:-2]
+        ds = parts[0]
+        freq = parts[1] if len(parts) > 1 and ds == "kline" else ""
+        out[(ds, freq, day)] = rows
+    return out
+
+
+def _lake_day_counts(con) -> dict:
+    """业务层逐 (dataset,freq,day) 真行数（6 个 GROUP BY；重档专用）。"""
+    out = {}
+    q = [("kline", "SELECT freq, CAST(ts AS DATE) AS d, count(*) FROM kline GROUP BY 1,2"),
+         ("funding", "SELECT '', CAST(funding_time AS DATE), count(*) FROM funding GROUP BY 1,2"),
+         ("open_interest", "SELECT '', CAST(ts AS DATE), count(*) FROM open_interest GROUP BY 1,2"),
+         ("long_short", "SELECT '', CAST(ts AS DATE), count(*) FROM long_short GROUP BY 1,2"),
+         ("taker_ratio", "SELECT '', CAST(ts AS DATE), count(*) FROM taker_ratio GROUP BY 1,2"),
+         ("metrics_5m", "SELECT '', CAST(ts AS DATE), count(*) FROM metrics_5m GROUP BY 1,2")]
+    for ds, sql in q:
+        for freq, d, n in con.execute(sql).fetchall():
+            out[(ds, freq or "", str(d))] = int(n)
+    return out
+
+
+def _allowed_deltas() -> dict:
+    """从差异台账取"允许业务层多于事实层"的单元 → {(ds,freq,day): delta}。"""
+    allowed = {}
+    try:
+        import pyarrow.parquet as pq                     # noqa: PLC0415
+        t = pq.read_table(DAY_SOURCE, columns=["dataset", "freq", "day", "conflict_kind"]).to_pydict()
+        for ds, fr, d, ck in zip(t["dataset"], t["freq"], t["day"], t["conflict_kind"]):
+            if ck in ("raw_fuller", "raw_only"):
+                allowed[(ds, fr or "", str(d))] = None   # delta 下面从 conflicts 补齐
+    except Exception:                                     # noqa: BLE001
+        return {}
+    try:
+        j = json.loads(CONFLICTS.read_text(encoding="utf-8"))
+        for it in j.get("items", j if isinstance(j, list) else []):
+            key = (it.get("dataset"), it.get("freq") or "", str(it.get("day")))
+            if key in allowed:
+                allowed[key] = int(it.get("delta") or 0)
+    except Exception:                                     # noqa: BLE001
+        pass
+    return {k: v for k, v in allowed.items() if v is not None}
+
+
+def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
+    meta = _fact_meta_rows()
+    if not meta:
+        rep.add("C15", "事实层↔业务层逐日对账", "SKIP",
+                f"事实层 `_meta.json` 一个都读不到（{FACT_CRYPTO}）⇒ 本判据无对象（缺事实层≠通过）")
+        return
+    if not full:
+        led = {}
+        for ds, freq, d, n in con.execute(
+                "SELECT dataset, freq, CAST(trade_date AS DATE), rows FROM import_log "
+                "WHERE granularity='unit' AND status='ok'").fetchall():
+            led[(ds, freq or "", str(d))] = int(n)
+        bad = [(k, meta[k], led.get(k)) for k in sorted(meta) if led.get(k) != meta[k]]
+        if bad:
+            ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 账本 {l}" for k, m, l in bad[:4])
+            rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 vs 事实层）", "FAIL",
+                    f"**{len(bad):,} 个单元**对不上（事实层 _meta.rows ≠ import_log unit.rows）——"
+                    f"账本与事实层已经分叉，先修账本（重跑对应单元入库）；例：{ex}")
+        else:
+            rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 vs 事实层）", "PASS",
+                    f"{len(meta):,} 个单元逐个对得上（事实层 _meta.rows == import_log unit.rows）；"
+                    f"⚠️ 本档**只验账本**，硬证据需 `--full`（逐日真 count(*)）")
+        return
+    lake = _lake_day_counts(con)
+    allowed = _allowed_deltas()
+    bad, ok_cnt, ok_allowed = [], 0, 0
+    for k in sorted(meta):
+        f_rows = meta[k]
+        l_rows = lake.get(k)
+        if l_rows is None:
+            bad.append((k, f_rows, None, "业务层缺该单元"))
+            continue
+        if l_rows == f_rows:
+            ok_cnt += 1
+            continue
+        delta = allowed.get(k)
+        if delta is not None and l_rows - f_rows == delta:
+            ok_allowed += 1
+            continue
+        bad.append((k, f_rows, l_rows, "差 %+d" % (l_rows - f_rows)))
+    if bad:
+        ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {f:,} vs 业务层 {l}（{why}）"
+                       for k, f, l, why in bad[:4])
+        rep.add("C15", "事实层↔业务层逐日对账（**硬档 --full**：真 count(*)）", "FAIL",
+                f"**{len(bad):,} 个单元**对不上（既非相等、也不在允许差异台账内）；例：{ex}")
+    else:
+        rep.add("C15", "事实层↔业务层逐日对账（**硬档 --full**：真 count(*)）", "PASS",
+                f"{len(meta):,} 个单元：相等 {ok_cnt:,} + 台账允许差异 {ok_allowed:,}（raw_fuller/raw_only，"
+                f"delta 与 source_conflicts 逐单元相符），**逐日 count(*) 全对上**")
+
+
+# ---------------------------------------------------------------- C7 标的覆盖
 
 # ---------------------------------------------------------------- C7 标的覆盖
 
@@ -3054,8 +3282,12 @@ def selftest() -> int:
         ("C10 全可用 ⇒ PASS 且给出可判读的行数",
          _c10_ok["status"] == "PASS" and "引擎全部可用" in _c10_ok["detail"],
          f"{_c10_ok['status']}｜{_c10_ok['detail'][:110]}"),
-        ("C10🔴 全无效 ⇒ FAIL（引擎会把整段资金费按 0 计）",
-         _c10_all["status"] == "FAIL" and "静默按 0 计" in _c10_all["detail"],
+        # 2026-10-28 更正（B3 同源轮）：判词由「引擎丢行 ⇒ 成本静默按 0 计」改为
+        # 「这些行**喂不进引擎**（引擎整表 fail-closed 会拒跑整轮）」⇒ 本断言跟着改，
+        # 并**同时**要求新措辞出现（旧措辞若回归，这里也会红）。
+        ("C10🔴 全无效 ⇒ FAIL（这些行喂不进引擎，整轮会因 fail-closed 被拒）",
+         _c10_all["status"] == "FAIL" and "喂不进引擎" in _c10_all["detail"]
+         and "静默按 0 计" not in _c10_all["detail"],
          f"{_c10_all['status']}｜{_c10_all['detail'][:120]}"),
         ("C10🔴 47.2% 无效（修前真库形状）⇒ FAIL",
          _c10_half["status"] == "FAIL", f"{_c10_half['status']}｜{_c10_half['detail'][:120]}"),
@@ -3170,6 +3402,7 @@ _LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行
 def main(argv: list) -> int:
     if "--selftest" in argv:
         return selftest()             # 离线判据自证（CD-CR-04，不连库；见该函数 docstring）
+    full = "--full" in argv          # C15 重档（逐日 count(*) 对账，分钟级）；缺省只跑轻档
     as_json = "--json" in argv
     online = "--online" in argv
     use_baseline = "--no-baseline" not in argv      # Q10(c)：不读不写"缺口收敛"基线
@@ -3216,6 +3449,11 @@ def main(argv: list) -> int:
              cid="C10", cname="资金费标记价可用率")   # 2026-10-20：日级/点级都看不见「有行但标记价无效」
     rep.step("c5_internal", c5_internal, con, rep, cid="C5", cname="统计类内部一致")
     rep.step("c6_import_log", c6_import_log, con, rep, cid="C6", cname="import_log 无积压")
+    # 2026-10-28 P4.3（lead 拍板）：两层账本（unit / symbol）的内部一致性 —— 防"两套账打架"
+    rep.step("c6b_check", c6b_check, con, rep, cid="C6b", cname="层次化账本一致")
+    # 2026-10-28 P4.3 收尾（lead 点名）：事实层↔业务层逐日对账（轻档缺省 / 硬档 --full）
+    rep.step("c15_fact_vs_lake", c15_fact_vs_lake, con, rep, full,
+             cid="C15", cname="事实层↔业务层逐日对账")
     # C7 三条判据共用**一次** kline 水位扫描（2026-10-25 DEF-20261025-01）：
     # 原先三条各扫各的（8+8+1 次全表扫，实测 ~50s @9.35 亿行）；三者要的是同一个
     # {(标的,周期) → 最后 ts}。**扫描次数变了，三条判据的口径一个字没变**。

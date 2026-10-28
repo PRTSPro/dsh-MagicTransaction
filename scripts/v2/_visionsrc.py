@@ -429,7 +429,9 @@ def land_one(con, symbol: str, freq: str, files: list, *, domain: str = "crypto"
                         [symbol, freq, s, e_x])
             inserted += int(con.execute(
                 f"""
-                INSERT INTO kline
+                INSERT INTO kline (symbol, freq, ts, open, high, low, close, volume,
+                                   quote_volume, trades, taker_buy_volume,
+                                   taker_buy_quote_volume, source)
                 SELECT ? AS symbol, ? AS freq,
                        epoch_ms(CAST(open_time AS BIGINT)) AS ts,
                        CAST(open AS DOUBLE), CAST(high AS DOUBLE),

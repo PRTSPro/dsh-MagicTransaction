@@ -128,7 +128,7 @@ BASELINE: list[dict] = [
         "sha": "7da621781b1f",
         "lit": "<DRV>/A-data/ducklake/catalog.db",
         "kind": "attach",
-        "note": "sim_train 自己的 lake 挂载常量（未走 lakedb）"
+        "note": ""
     },
     {
         "file": "apps/sim_train/config.py",
@@ -150,20 +150,6 @@ BASELINE: list[dict] = [
         "lit": "<DRV>/A-data/ducklake/catalog.db",
         "kind": "attach",
         "note": ""
-    },
-    {
-        "file": "apps/strategy/dblink.py",
-        "sha": "00629d186d18",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "path",
-        "note": "apps\\strategy 自带链路层（dblink）——待评估是否并入 lakedb"
-    },
-    {
-        "file": "apps/strategy/dblink.py",
-        "sha": "a6a75e88268c",
-        "lit": "<DRV>/A-data/ducklake/data",
-        "kind": "path",
-        "note": "同上（dblink 的数据目录常量）"
     },
     {
         "file": "apps/strategy/reports.py",
@@ -209,22 +195,22 @@ BASELINE: list[dict] = [
     },
     {
         "file": "apps/strategy/tests/test_crypto.py",
-        "sha": "781db6614b57",
-        "lit": "<DRV>/A-data/ducklake_crypto/catalog.db",
+        "sha": "daf421791385",
+        "lit": "<DRV>/A-data/ducklake_crypto_v2/catalog.db",
         "kind": "path",
         "note": ""
     },
     {
         "file": "apps/strategy/tests/test_crypto_manage.py",
-        "sha": "781db6614b57",
-        "lit": "<DRV>/A-data/ducklake_crypto/catalog.db",
+        "sha": "daf421791385",
+        "lit": "<DRV>/A-data/ducklake_crypto_v2/catalog.db",
         "kind": "path",
         "note": ""
     },
     {
         "file": "apps/strategy/tests/test_crypto_xcheck.py",
-        "sha": "a4598e8296d3",
-        "lit": "<DRV>/A-data/ducklake_crypto/catalog.db",
+        "sha": "68b5ea7a3979",
+        "lit": "<DRV>/A-data/ducklake_crypto_v2/catalog.db",
         "kind": "path",
         "note": ""
     },
@@ -237,8 +223,8 @@ BASELINE: list[dict] = [
     },
     {
         "file": "apps/strategy/tests/test_universe_crypto_symbols.py",
-        "sha": "781db6614b57",
-        "lit": "<DRV>/A-data/ducklake_crypto/catalog.db",
+        "sha": "daf421791385",
+        "lit": "<DRV>/A-data/ducklake_crypto_v2/catalog.db",
         "kind": "path",
         "note": ""
     },
@@ -313,13 +299,6 @@ BASELINE: list[dict] = [
         "note": ""
     },
     {
-        "file": "scripts/v2/落地/财务数据落地.py",
-        "sha": "b869eae57061",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
         "file": "scripts/v2/落地/财务时点事件落地.py",
         "sha": "00629d186d18",
         "lit": "<DRV>/A-data/ducklake/catalog.db",
@@ -373,14 +352,7 @@ BASELINE: list[dict] = [
         "sha": "4b8658042874",
         "lit": "<DRV>/A-data/ducklake/",
         "kind": "path",
-        "note": "旧判据（健康检查.py:213-230）自身的模式串碎片；旧判据退役后本条应变 gone"
-    },
-    {
-        "file": "scripts/v2/质检/健康检查.py",
-        "sha": "b4d694afceb8",
-        "lit": "ducklake",
-        "kind": "path",
-        "note": "旧判据的变量/说明，非挂载站点"
+        "note": ""
     },
     {
         "file": "scripts/v2/质检/性能验收.py",
@@ -394,7 +366,7 @@ BASELINE: list[dict] = [
         "sha": "3b241af8e6d2",
         "lit": "ducklake_pools",
         "kind": "path",
-        "note": "脚手架模板里的示例路径——建议改为从 lakedb 派生"
+        "note": ""
     },
     {
         "file": "scripts/v2/质检/缺口归因.py",
@@ -403,7 +375,7 @@ BASELINE: list[dict] = [
         "kind": "attach",
         "note": ""
     }
-]   # ← 由 --dump-whitelist 生成后粘贴（见文件尾 __main__ 下方说明）
+]
 
 
 # ---------------------------------------------------------------- 扫描

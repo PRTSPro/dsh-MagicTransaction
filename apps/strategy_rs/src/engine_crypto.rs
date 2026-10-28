@@ -1163,9 +1163,14 @@ fn load_funding(path: &str) -> Result<FundingTable, String> {
     let mut out: FundingTable = BTreeMap::new();
     for row in rows {
         let (sym, t, rate, mark) = row.map_err(|e| format!("error: {e}"))?;
-        if !rate.is_finite() || !mark.is_finite() || mark <= 0.0 {
+        // 🔴 **同源判定**（2026-10-28，B3）：三条判定的**唯一实现**在
+        // `sim_core::crypto::funding_row_valid`（业务层 `funding_effective.is_valid` 调同一个函数）。
+        // 引擎这里只负责把它变成 fail-closed 的 `Err`（**行为不变**：仍是整轮拒绝、仍打同一句话）。
+        // ⚠️ NULL 在上一行 `r.get::<_, f64>(..)` 就已经 Err（读取处拒绝）—— 那是引擎既有形态，
+        //    本函数用 `Option` 表达 NULL 正是为了把这条也写进共享口径（业务层能判、引擎读不进来）。
+        if let Some(reason) = rules::funding_row_valid_vals(rate, mark) {
             return Err(format!(
-                "rejected: --funding 含非法值（{sym} {t}：rate={rate} mark={mark}）\
+                "rejected: --funding 含非法值（{sym} {t}：rate={rate} mark={mark}，reason={reason}）\
                  —— 费率须有限、标记价须为正"
             ));
         }

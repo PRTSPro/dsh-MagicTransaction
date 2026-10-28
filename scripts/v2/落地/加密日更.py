@@ -211,8 +211,12 @@ COLS = {
     "symbol_meta": ("symbol", "base_asset", "quote_asset", "contract_type", "onboard_date",
                     "status", "tick_size", "step_size", "min_notional", "updated_at"),
     # 幂等账本自身（`mark_many` 批量写用；列序须与 DDL 一致）
+    # 🔴 2026-10-28（P4.3，lead 拍板）：加 `granularity` 列 —— `symbol` = 逐标的明细行，
+    #    `unit` = (dataset,freq,day) 事务行（v2 回填 + 新 n1 都会写）。两层的完整性约束
+    #    = `加密质检` C6b「层次化账本一致」：有明细行的 (dataset,freq,day)，unit.rows 必须
+    #    == 明细 rows 之和。**别在这里删列/改序**（`INSERT ... SELECT *` 是位置匹配）。
     "import_log": ("dataset", "symbol", "freq", "period", "kind", "trade_date",
-                   "rows", "status", "elapsed_ms", "created_at"),
+                   "rows", "status", "elapsed_ms", "created_at", "granularity"),
 }
 
 
@@ -304,29 +308,39 @@ def connect_db(*, read_only: bool = True, create: bool = False):
     return con
 
 
+# 🔴 本 DDL = **v2 冻结形状**（权威副本 `加密重建.py::DDL`），对生产库是 no-op
+#    （`CREATE TABLE IF NOT EXISTS`），真正生效的是**从零建库**与**临时库夹具**。
+#    夹具必须长得跟生产一样，否则"模块声明的列"与"表的列"漂移查不出来 ——
+#    2026-10-29 就是这么漏的：夹具 10 列、代码 11 值，冻结期才没炸（DEF-20261029-01）。
+#    判据 = `加密取数回归` R5（禁位置式 `SELECT *` + 列序前缀 + 四份 DDL 与权威副本一致）。
 DDL = """
 CREATE TABLE IF NOT EXISTS kline (
     symbol VARCHAR, freq VARCHAR, ts TIMESTAMP,
     open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
     volume DOUBLE, quote_volume DOUBLE, trades BIGINT,
     taker_buy_volume DOUBLE, taker_buy_quote_volume DOUBLE,
-    source VARCHAR
+    source VARCHAR,
+    src VARCHAR, rebuildable BOOLEAN, is_gap BOOLEAN, src_diff VARCHAR
 );
 CREATE TABLE IF NOT EXISTS funding (
     symbol VARCHAR, funding_time TIMESTAMP,
-    funding_rate DOUBLE, mark_price DOUBLE, source VARCHAR
+    funding_rate DOUBLE, mark_price DOUBLE, source VARCHAR,
+    src VARCHAR, rebuildable BOOLEAN, is_gap BOOLEAN, src_diff VARCHAR
 );
 CREATE TABLE IF NOT EXISTS open_interest (
     symbol VARCHAR, period VARCHAR, ts TIMESTAMP,
-    sum_open_interest DOUBLE, sum_open_interest_value DOUBLE, source VARCHAR
+    sum_open_interest DOUBLE, sum_open_interest_value DOUBLE, source VARCHAR,
+    src VARCHAR, rebuildable BOOLEAN, is_gap BOOLEAN, src_diff VARCHAR
 );
 CREATE TABLE IF NOT EXISTS long_short (
     symbol VARCHAR, kind VARCHAR, period VARCHAR, ts TIMESTAMP,
-    long_account DOUBLE, short_account DOUBLE, long_short_ratio DOUBLE, source VARCHAR
+    long_account DOUBLE, short_account DOUBLE, long_short_ratio DOUBLE, source VARCHAR,
+    src VARCHAR, rebuildable BOOLEAN, is_gap BOOLEAN, src_diff VARCHAR
 );
 CREATE TABLE IF NOT EXISTS taker_ratio (
     symbol VARCHAR, period VARCHAR, ts TIMESTAMP,
-    buy_vol DOUBLE, sell_vol DOUBLE, buy_sell_ratio DOUBLE, source VARCHAR
+    buy_vol DOUBLE, sell_vol DOUBLE, buy_sell_ratio DOUBLE, source VARCHAR,
+    src VARCHAR, rebuildable BOOLEAN, is_gap BOOLEAN, src_diff VARCHAR
 );
 CREATE TABLE IF NOT EXISTS symbol_meta (
     symbol VARCHAR, base_asset VARCHAR, quote_asset VARCHAR, contract_type VARCHAR,
@@ -337,7 +351,8 @@ CREATE TABLE IF NOT EXISTS symbol_meta (
 CREATE TABLE IF NOT EXISTS import_log (
     dataset VARCHAR, symbol VARCHAR, freq VARCHAR, period VARCHAR, kind VARCHAR,
     trade_date DATE, rows BIGINT, status VARCHAR, elapsed_ms BIGINT,
-    created_at TIMESTAMP
+    created_at TIMESTAMP,
+    granularity VARCHAR
 );
 """
 
@@ -377,7 +392,14 @@ def bulk_replace(con, table: str, where: str, params: list, rows: list) -> int:
             df = pd.DataFrame(rows, columns=list(COLS[table]))
             con.register("_stage_df", df)
             try:
-                con.execute(f"INSERT INTO {table} SELECT * FROM _stage_df")
+                # 🔴 **显式列名，禁 `SELECT *`**（2026-10-29，DEF-20261029-01）：
+                # 位置绑定下，业务层只要**加一列**（v2 给 5 张数据表各加了
+                # `src/rebuildable/is_gap/src_diff` 四列）本句就从"能写"变成 BinderError
+                # `table has N columns but M values were supplied` —— 而这次是**冻结期**
+                # 才没炸在夜里。显式列名后：本模块只写自己知道的列，多出来的列取默认值，
+                # 加列不再等于写侧崩溃。判据 = `加密取数回归` R5（静态列契约 + 负例）。
+                _cols = ", ".join(COLS[table])
+                con.execute(f"INSERT INTO {table} ({_cols}) SELECT {_cols} FROM _stage_df")
             finally:
                 con.unregister("_stage_df")
             n = len(rows)
@@ -584,9 +606,11 @@ def mark(con, dataset: str, symbol: str, trade_date, rows: int, status: str,
         "AND kind=? AND trade_date=?",
         [dataset, symbol, freq, period, kind, trade_date])
     con.execute(
-        "INSERT INTO import_log VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO import_log VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         [dataset, symbol, freq, period, kind, trade_date, rows,
-         _status_for(trade_date, status), elapsed_ms, _utcnow()])
+         _status_for(trade_date, status), elapsed_ms, _utcnow(),
+         # 逐标的明细行（unit 行只有 P4.3 的回填/新 n1 会写，见 COLS["import_log"] 的注释）
+         "symbol"])
 
 
 def mark_many(con, dataset: str, symbol: str, days: list, rows, status: str,
@@ -628,12 +652,14 @@ def mark_many(con, dataset: str, symbol: str, days: list, rows, status: str,
             [(dataset, symbol, freq, period, kind, d,
               (int(_per_day.get(d, 0)) if _per_day is not None else int(rows)),
               # 未走完的当日 → `partial`（见 `_status_for` 的说明）
-              _status_for(d, status), elapsed_ms, _utcnow())
+              _status_for(d, status), elapsed_ms, _utcnow(), "symbol")
              for d in days],
             columns=list(COLS["import_log"]))
         con.register("_mark_df", df)
         try:
-            con.execute("INSERT INTO import_log SELECT * FROM _mark_df")
+            # 同上：显式列名（`SELECT *` 是位置绑定 ⇒ 目标表加一列就 BinderError）
+            _cols = ", ".join(COLS["import_log"])
+            con.execute(f"INSERT INTO import_log ({_cols}) SELECT {_cols} FROM _mark_df")
         finally:
             con.unregister("_mark_df")
         con.execute("COMMIT")

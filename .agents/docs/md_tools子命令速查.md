@@ -102,6 +102,17 @@
   详见 `.agents\docs\因子系统.md` 与技能 `alpha-cli`）/
   `crypto`（**加密域只读面板**：`status` 水位/规模（`ducklake_crypto`；**注册表第 6 条** —— `lakedb.LAKES` / `main.rs::LAKES` 实测同序 `biz,fin,idx,pools,ind,crypto,…`，2026-10-19 复核；源码用法串写「第 7 个库」为旧序号，待同改）/ `query --symbol S [--freq]` 导出 K 线
   / `overview` 市场总览；落地在 Python 侧 `加密日更.py`，本子命令不联网）
+  🆕 `crypto funding-validity --funding <parquet|目录> [--rows <csv>] [--out <csv>] [--json]`（**2026-10-28，B3 同源判据的机器出口**）：
+  逐行判「这一行喂给回测引擎会不会让整轮被拒」，判定 = **`sim_core::crypto::funding_row_valid`**（与引擎 `load_funding` **同一个函数**，不是副本）。
+  reason 码冻结为 `rate_null` / `mark_price_null` / `mark_price_nonpositive`（**顺序：rate 先判**）；`--out` 出 `symbol,funding_time,funding_rate,mark_price,is_valid,reason`；
+  `--rows` 给抽样清单（字符串形态须等于 `CAST(funding_time AS VARCHAR)`），missing 会点名。⚠️ **与引擎的差异在处置**：引擎整轮拒跑（fail-closed），本命令逐行标记（好让业务层筛掉再喂）。
+  口径正本与实测 → `.agents\docs\加密域数据源与完整性.md` §36 + `工作区\加密业务层重建_20261028\dev-cutover_自证_B3资金费同源判定_20261028.md`。
+  🔴 **2026-10-28 起 `crypto status` 的"水位"= 逐标的覆盖率分位，不再是全库 `max(ts)`**（P6，缺陷实测：首行报"滞后 12.3h ok"而 528 只里只有 8 只在 6h 内新鲜）：
+  人读表列 = `行数 / 新鲜/总 / 中位落后(h) / p90(h) / 全库最新(非水位) / 状态`；判据 = **中位落后 > `--cadence-hours`（缺省 26h）⇒ stale**。
+  🆕 **时区可见性（同日加固，lead 拍板）**：**人读首行打印两个时钟** —— `水位基准 = **系统 UTC** <t>；duckdb 会话墙钟 <t>，相对 UTC <±h>`（会话非 UTC 时追加 ⚠️）。
+  落后小时一律按**系统 UTC**（`crypto.rs::utc_now_str()`，纯 `std::time`）算，SQL 侧时刻走**参数**而不是 `now()` ⇒ 会话时区怎么变都不漂（实测踩过 Rust duckdb=UTC / 本机 Python duckdb=本地+8，差 8.1h）。
+  JSON 另加 `session_wallclock` / `session_tz_offset_hours` / `session_is_utc`。
+  JSON **只加不改**：`symbols_total`(全库标的) / `symbols_with_data` / `symbols_fresh`(距水位≤6h，C7 同口径) / `symbols_fresh_now`(距现在≤节奏) / `median_lag_hours` / `p90_lag_hours` / `watermark` / `status_basis="median_per_symbol_lag"`；`latest`+`lag_hours` **保留原义**（全库 max，只作参考）；逐标的查询失败 ⇒ `status=unknown`（**不许回落成 max(ts) 判 ok**）。`md_tools status` 的 `crypto` 节同批改（note 首句 = 逐标的水位，判据同源）。
   **2026-10-15 缺陷清算（D-MMR/D-LIQFEE/D-FUNDIDX；口径正本 `.agents\docs\加密域数据源与完整性.md` §11）**：
   加密回测新增 `--maint-tiers <JSON>` —— **逐符号**维持保证金档位（**累进式**：每档只对该档区间乘自己的率，与旧的跳变式/简化全局表都不同）+ 可带逐符号强平费率；
   来源 = OKX 公开 `position-tiers`（**Binance `leverageBracket` 需签名、公开读不到**：实测 401 `-2014`，`www.binance.com/bapi` 五个候选路径全 404）**＋ Bybit 公开 `risk-limit`（免签名、与 Binance 命名一致，补 OKX 没有的那一半）**；

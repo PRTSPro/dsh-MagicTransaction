@@ -92,6 +92,13 @@ ALLOW_ROOTS = {
     #   （仓根有 100GB 级数据目录，不设白名单会把它们全送进 daemon）。
     #   判据 = `docker/Dockerfile.rust` 能构建出 linux 制品（门禁「实盘容器」域，待建）。
     "docker", ".dockerignore",
+    # —— 加密业务层重建（2026-10-28 P4，lead 拍板）——
+    #   `_old_ducklake_crypto_20261028` = **旧 crypto 库改名后的只读保留副本**（38 GB）。
+    #   依据 = `工作区\加密业务层重建_20261028\方案_20261028.md` §5 P4.2：v2 上线后旧库只读留 1 个月。
+    #   ⚠️ `_old_` 前缀是**判据要求的形态**：`ducklake_crypto_old_*` 这类形如 lake 的裸名会被
+    #   「注册表同构判据」当成"未登记副本"判红（见 `backup.rs::EXCLUDE_PREFIXES` 同族注释）。
+    #   预计 2026-11-28 删除，届时把本行一并摘掉。
+    "_old_ducklake_crypto_20261028",
 }
 
 

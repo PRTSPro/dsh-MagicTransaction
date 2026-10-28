@@ -61,10 +61,12 @@
 | land | 工作台 | `scripts/v2/落地/分钟单位修正_688.py` | `%PY% scripts\v2\落地\分钟单位修正_688.py` | argparse | — | — | ✓ | ✓ | 分钟事实层『科创板成交量×100』回修（2026-10-12） |
 | land | 工作台 | `scripts/v2/落地/分钟备用通道.py` | `%PY% scripts\v2\落地\分钟备用通道.py` | guard | — | — | — | — | T1d · 分钟备用通道(保底爬虫) |
 | land | 稳定 | `scripts/v2/落地/分钟腾讯日更.py` | `%PY% scripts\v2\落地\分钟腾讯日更.py` | argparse | — | ✓ | ✓ | ✓ | T1c · 落地_分钟腾讯日更(免费源) |
+| land | 工作台 | `scripts/v2/落地/加密事实层.py` | `%PY% scripts\v2\落地\加密事实层.py` | argparse | W | ✓ | ✓ | ✓ | 加密事实层（`fact\crypto`）—— 落地 / 校验 / 断点续跑（2026-10-28 |
 | land | 稳定 | `scripts/v2/落地/加密归档源.py` | `%PY% scripts\v2\落地\加密归档源.py` | guard | W | ✓ | ✓ | ✓ | 加密归档源落地（Binance 官方公共数据归档 data.binance.vision → d |
 | land | 稳定 | `scripts/v2/落地/加密日更.py` | `%PY% scripts\v2\落地\加密日更.py` | guard | W | ✓ | ✓ | ✓ | 加密日更落地（Binance 免费公共源 → ducklake_crypto） |
 | land | 工作台 | `scripts/v2/落地/加密杠杆与下单规则.py` | `%PY% scripts\v2\落地\加密杠杆与下单规则.py` | argparse | — | ✓ | — | — | 加密杠杆与下单规则.py —— 生成**逐标的杠杆档位**与**逐标的下单过滤器**（P0-2  |
 | land | 工作台 | `scripts/v2/落地/加密维持保证金档位.py` | `%PY% scripts\v2\落地\加密维持保证金档位.py` | argparse | — | ✓ | ✓ | ✓ | 加密维持保证金档位.py —— 生成**逐符号**维持保证金档位 + 强平清算费率 |
+| land | 工作台 | `scripts/v2/落地/加密重建.py` | `%PY% scripts\v2\落地\加密重建.py` | argparse | W | ✓ | ✓ | ✓ | 加密业务层 v2 批量重建器（P3）—— 事实层 → `ducklake_crypto_v2`， |
 | land | 稳定 | `scripts/v2/落地/复权因子xdxr.py` | `%PY% scripts\v2\落地\复权因子xdxr.py` | argparse | — | — | — | — | T3b · 落地_复权因子xdxr(免费源自算) |
 | land | 工作台 | `scripts/v2/落地/复权因子落地.py` | `%PY% scripts\v2\落地\复权因子落地.py` | guard | — | — | ✓ | ✓ | T3 · 落地_复权因子 |
 | land | 工作台 | `scripts/v2/落地/实时快照.py` | `%PY% scripts\v2\落地\实时快照.py` | guard | — | — | ✓ | ✓ | 实时快照通道 —— A 股**当日快照**（协议正本；apps\live 只调用、不重写协议）。 |
@@ -114,9 +116,11 @@
 | qc | 稳定 | `scripts/v2/质检/内容指纹.py` | `%PY% scripts\v2\质检\内容指纹.py` | argparse | — | — | ✓ | ✓ | 内容指纹（Q5/Q10 落地，2026-10-04） |
 | qc | 稳定 | `scripts/v2/质检/判据自检.py` | `%PY% scripts\v2\质检\判据自检.py` | argparse | — | — | ✓ | ✓ | 判据自检（汇总）：把「判据脚本自带的自检」真正跑起来，一个域收口（2026-10-22 新增）。 |
 | qc | 稳定 | `scripts/v2/质检/制品新鲜度.py` | `%PY% scripts\v2\质检\制品新鲜度.py` | argparse | — | — | ✓ | ✓ | 制品新鲜度门禁：release 二进制必须比它依赖的源码新。 |
+| qc | 稳定 | `scripts/v2/质检/加密事实层质检.py` | `%PY% scripts\v2\质检\加密事实层质检.py` | argparse | — | — | ✓ | ✓ | 加密事实层质检（`fact\crypto`，2026-10-28，门禁域「加密事实层」） |
 | qc | 稳定 | `scripts/v2/质检/加密取数回归.py` | `%PY% scripts\v2\质检\加密取数回归.py` | guard | — | — | ✓ | ✓ | 加密取数回归 —— 2026-10-20「脚本升级」三条验收判据的机械版（**离线、可判红**） |
 | qc | 工作台 | `scripts/v2/质检/加密口径对拍.py` | `%PY% scripts\v2\质检\加密口径对拍.py` | guard | — | — | ✓ | ✓ | 加密市场规则口径 oracle + Rust 金标生成器（2026-10-02，加密支持 阶段  |
 | qc | 稳定 | `scripts/v2/质检/加密质检.py` | `%PY% scripts\v2\质检\加密质检.py` | guard | — | — | ✓ | ✓ | 加密域质检（ducklake_crypto，2026-10-02 新增） |
+| qc | 稳定 | `scripts/v2/质检/加密重建对拍.py` | `%PY% scripts\v2\质检\加密重建对拍.py` | literal | — | — | ✓ | ✓ | 门禁「加密重建对拍」域的载体（2026-10-28，第 93 个域，lead 点名）。 |
 | qc | 稳定 | `scripts/v2/质检/原始层开关一致性.py` | `%PY% scripts\v2\质检\原始层开关一致性.py` | argparse | W | — | ✓ | ✓ | 原始层开关一致性（`ADATA_RAW_LAYER`）—— **只问谓词，不落盘**。 |
 | qc | 稳定 | `scripts/v2/质检/原始层接入.py` | `%PY% scripts\v2\质检\原始层接入.py` | argparse | W | — | ✓ | ✓ | 原始层**接入覆盖**判据：取源的落地脚本必须落原始层（AGENTS 3b「任何数据第一步只能落 |
 | qc | 稳定 | `scripts/v2/质检/原始层质检.py` | `%PY% scripts\v2\质检\原始层质检.py` | guard | — | — | ✓ | ✓ | 原始层质检 —— 「lake 有数据 ⇒ 原始层必须有源原样字节」的机械判据。 |
@@ -206,7 +210,7 @@
 
 ## 3c. 写数据层命令 × `--dry-run`（机械生成；判据 = W11）
 
-写数据层命令 **23** 个：已有 `--dry-run` **14** · 登记豁免 **7** · **待补 2**。
+写数据层命令 **25** 个：已有 `--dry-run` **16** · 登记豁免 **7** · **待补 2**。
 
 口径：`--dry-run` 必须**短路在第一次写入之前**（只读挂载算计划 → 打印 → rc=0），**不写 lake / 不写原始层 / 不落文件**。已验证方式见 `.agents\docs\CLI接口规范.md` §6.4。
 
@@ -217,8 +221,10 @@
 | ✅ 有 | `scripts/v2/落地/公告PDF归档.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/公告事件派生.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/公告日更.py` | `--dry-run` 只出计划、不写库 |
+| ✅ 有 | `scripts/v2/落地/加密事实层.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/加密归档源.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/加密日更.py` | `--dry-run` 只出计划、不写库 |
+| ✅ 有 | `scripts/v2/落地/加密重建.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/期货日更.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/研报日更.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/研报汇总.py` | `--dry-run` 只出计划、不写库 |

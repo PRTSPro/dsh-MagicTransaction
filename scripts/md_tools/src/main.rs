@@ -622,10 +622,14 @@ pub(crate) const LAKES: &[LakeSpec] = &[
     },
     // crypto：加密货币（2026-10-02 新增，第 7 个库；独立成域，不与 A 股混合）。
     // 无 legacy —— 自建立起即 lake 形态。时间口径一律 **UTC naive**（交易所原生毫秒时间戳）。
+    //
+    // 🔴 **2026-10-28 P4 切换：指向 v2**（`ducklake_crypto_v2`，按月分区 + 按天批量事务），
+    // 与 `scripts/v2/lakedb.py::LAKES["crypto"]` / `路径.py::LAKE_DIR_OVERRIDE` **三处同改**。
+    // 旧库已改名 `ducklake_crypto_old_20261028`（只读保留、不删不 compact）。
     LakeSpec {
         key: "crypto",
-        catalog: "ducklake:sqlite:E:/A-data/ducklake_crypto/catalog.db",
-        data: "E:/A-data/ducklake_crypto/data",
+        catalog: "ducklake:sqlite:E:/A-data/ducklake_crypto_v2/catalog.db",
+        data: "E:/A-data/ducklake_crypto_v2/data",
         alias: "crypto",
         legacy: None,
     },

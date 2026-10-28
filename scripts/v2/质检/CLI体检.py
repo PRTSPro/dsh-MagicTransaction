@@ -864,6 +864,7 @@ HELP_SCOPE_EXEMPT: dict[str, str] = {
     "scripts/v2/质检/期货强平对拍.py": "已按 W10 修正：帮助不再承诺 --json（保留登记防回归）",
     "scripts/v2/质检/暖机声明同步.py": "已按 W10 修正：帮助不再承诺 --json（保留登记防回归）",
     "scripts/v2/质检/门禁可信度.py": "帮助里说的是**门禁运行档**（--fast/--only 属 门禁.py），本脚本不接受",
+    "scripts/v2/质检/加密重建对拍.py": "帮助里的 `--verify` 是**传给 加密重建.py** 的旗标（本脚本内部调用它），不是本脚本参数；`--full` 已接受（与缺省等价）",
     "scripts/v2/落地/指数成分月度落地.py": "`--force-legacy` 是退役通道，**故意不写进帮助**（防诱导使用）",
     "scripts/v2/落地/日切片落地.py": "同上：`--force-legacy` 退役通道不写进帮助",
     "scripts/v2/落地/财务数据落地.py": "同上：`--force-legacy` 退役通道不写进帮助",

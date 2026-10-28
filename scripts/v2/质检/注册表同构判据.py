@@ -95,10 +95,46 @@ AUTH_SYMBOL = "LAKES"
 RETIRED_KEYS = frozenset({"bt"})
 #: 权威里 alias ≠ key 的**已声明例外**（改这里 = 宣告契约变更）
 ALIAS_EXCEPTIONS = {"pools": "pool"}
+#: 目录名约定的**单一来源** = `scripts/v2/路径.py::LAKE_DIR_OVERRIDE`（键 → 非约定目录名）。
+#:
+#: 🔴 为什么不再硬编码 `ducklake_<key>`（2026-10-28 P4 加密换库实测）：`crypto` 切到
+#: `ducklake_crypto_v2`（旧库改名 `ducklake_crypto_old_20261028` 只读保留）后，本判据里
+#: 4 处硬编码约定把**健康状态**判红（自证 14/19，例15/16 反向控制连带红）。
+#: ⇒ 约定改成**从 `路径.py` 读**（沙箱内读沙箱那份，保持"文本解析、不 import"的设计）；
+#: 解析不出 ⇒ JudgeError（fail-closed，不许降级成"跳过"）。
+#: ⚠️ **不是放宽**：不变量变成「权威 own 目录 == `路径.py` 的声明」（更强 —— 那里是唯一来源），
+#: 并新增两条自证：改 `路径.py` 不跟 `lakedb` ⇒ 红；改 `lakedb` 不跟 `路径.py` ⇒ 红。
+PATHS_REL = "scripts/v2/路径.py"
+PATHS_DERIVE_SYMBOL = "lake_dir"
 LAKE_KEY_VOCAB = frozenset({"biz", "fin", "idx", "pools", "ind", "crypto",
                             "ann", "rep", "fut", "bt"})
 #: 登记表里 kind=exempt 的上限：例外清单膨胀即红（防"登记表变垃圾桶"）
 MAX_EXEMPT = 8
+
+# ---------------------------------------------------------------- 约定（单一来源 = 路径.py）
+_DIRNAME_CACHE: dict[tuple[str, str], str] = {}
+
+
+def lake_dir_name(key: str, root: Path) -> str:
+    """`key` → 期望的 lake 目录名（**从 `root/scripts/v2/路径.py::lake_dir` 求值**，不 import）。
+
+    🔴 为什么不再硬编码 `ducklake_<key>`（2026-10-28 P4 加密换库实测）：`crypto` 切到
+    `ducklake_crypto_v2` 后，本判据里 4 处硬编码约定把**健康状态**判红。现约定 = 求值
+    `路径.py::lake_dir("crypto")` 的目录名 ⇒ **路径.py 是唯一来源**，`lakedb`/`main.rs`/`backup.rs`
+    等副本必须与它一致（比原来更严：原来只对"命名公式"，现在对"声明值"）。
+    求值失败 ⇒ `JudgeError`（fail-closed，不许降级成跳过）。
+    """
+    k = (str(root), key)
+    if k in _DIRNAME_CACHE:
+        return _DIRNAME_CACHE[k]
+    text = read_src(root / PATHS_REL)
+    if text is None:
+        raise JudgeError(f"约定源不存在：{PATHS_REL}（目录名约定的单一来源读不到）")
+    got = parse_py_derivation(text, "lake_dir", [key], root)
+    name = _dirname(got[key])
+    _DIRNAME_CACHE[k] = name
+    return name
+
 
 # ---------------------------------------------------------------- 正则
 #: 反斜杠用 chr(92) 拼，避免本文件在复制/传输/编辑环节被吃掉一个反斜杠（实测踩过）
@@ -109,7 +145,7 @@ RE_LAKE_PATH = re.compile(
     "(?:ducklake:sqlite:)?E:" + _SEP + "A-data" + _SEP + "ducklake(?:[a-z0-9_]*)?"
     "(?:" + _SEP + "(?:catalog\\.db|data))?", re.I)
 RE_ATTACH = re.compile(r"^ducklake:sqlite:", re.I)
-RE_BARE_DIR = re.compile(r"^ducklake(?:_[a-z0-9]+)?$", re.I)
+RE_BARE_DIR = re.compile(r"^ducklake(?:_[a-z0-9]+)*$", re.I)  # 多段：ducklake_crypto_v2
 RE_TAIL = re.compile(r"^(?:catalog\.db|data)$", re.I)
 RE_RS_DECL = re.compile(r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+([A-Z_0-9]+)\s*:")
 _RE_FILEISH = re.compile(r"\.(db|duckdb|sqlite|parquet|json|txt|local)$", re.I)
@@ -743,9 +779,10 @@ def run(root: Path) -> Checker:
 
     # ---------- 1. 权威自身不变量
     for k, v in sorted(auth.items()):
-        want_dir = "ducklake" if k == "biz" else f"ducklake_{k}"
+        want_dir = lake_dir_name(k, ck.root)
         ck.compare(f"AUTH.DIR[{k}]", _dirname(v["catalog"]) == want_dir,
-                   f"权威 {k}.catalog 目录 {_dirname(v['catalog'])!r} == 约定 {want_dir!r}")
+                   f"权威 {k}.catalog 目录 {_dirname(v['catalog'])!r} == 约定 {want_dir!r}"
+                   f"（约定单一来源 = {PATHS_REL}::{PATHS_DERIVE_SYMBOL}）")
         ck.compare(f"AUTH.NAME[{k}]", _norm(v["catalog"]).endswith("/catalog.db"),
                    f"权威 {k}.catalog 文件名 == catalog.db")
         ck.compare(f"AUTH.DATA[{k}]", _norm(v["data"]) == _norm(v["catalog"]).rsplit("/", 1)[0] + "/data",
@@ -754,7 +791,7 @@ def run(root: Path) -> Checker:
                    f"权威 {k}.alias={v['alias']!r} 属已声明口径（key 本身或 ALIAS_EXCEPTIONS）")
     if (root / "ducklake").is_dir():
         for k in active:
-            d = root / ("ducklake" if k == "biz" else f"ducklake_{k}")
+            d = root / lake_dir_name(k, ck.root)
             ck.compare(f"AUTH.ON_DISK[{k}]", d.is_dir(), f"在役 lake 目录存在：{d.name}")
     else:
         ck.note("AUTH.ON_DISK", f"根下没有 ducklake/（测试沙箱？）⇒ 跳过在役目录存在性检查：{root}")
@@ -903,7 +940,7 @@ def _check_source(ck: Checker, s: dict, text: str, auth: dict, active: list[str]
         keys = active if s["keys"] == "active_only" else sorted(auth)
         got = parse_py_derivation(text, sym, keys, ck.root)
         for k in keys:
-            want = _dirname(auth[k]["catalog"]) if k in auth else f"ducklake_{k}"
+            want = _dirname(auth[k]["catalog"]) if k in auth else lake_dir_name(k, ck.root)
             ck.compare(f"{code}.dir[{k}]", _dirname(got[k]) == want,
                        f"{sym}({k!r}) = {got[k]!r} 目录 {_dirname(got[k])!r} 期望 {want!r}")
         return
@@ -983,7 +1020,7 @@ def _make_sandbox(real_root: Path, tmp: Path) -> Path:
     for k in got:
         if k in RETIRED_KEYS:
             continue
-        (root / ("ducklake" if k == "biz" else f"ducklake_{k}")).mkdir(exist_ok=True)
+        (root / lake_dir_name(k, root)).mkdir(exist_ok=True)
     return root
 
 
@@ -1134,12 +1171,15 @@ def self_test(real_root: Path) -> int:
         case("c11", "例11 必需源文件缺失必红", True, "必需源文件不存在",
              _del("scripts/md_tools/src/main.rs"))
         case("c12", "例12 dir_enum 抄错目录名（ducklake_idxx）必红", True, "subset",
+             # ⚠️ 用**正则按行改**而不是带空格的字面量：2026-10-28 实测，`cargo fmt` 会重排
+             #    该数组的行尾注释对齐（`"ducklake_rep",   //` → `"ducklake_rep",       //`），
+             #    字面量夹具随之 no-op ⇒ 自证报"没改到东西"。正则只锚"行首缩进 + 该字面量"。
              _mut("scripts/md_tools/src/backup.rs",
-                  lambda t: t.replace('    "ducklake_fut",   // 期货（从 raw/fut 重建）',
-                                      '    "ducklake_fut", "ducklake_idxx",', 1)))
+                  lambda t: re.sub(r'(?m)^(\s*)"ducklake_fut",.*$',
+                                   r'\1"ducklake_fut", "ducklake_idxx",', t, count=1)))
         case("c13", "例13 dir_enum 漏一个在役目录必红（备份排除表）", True, "complete",
              _mut("scripts/md_tools/src/backup.rs",
-                  lambda t: t.replace('    "ducklake_rep",   // 研报（从 raw/rep + rep_md 重建）\n', '', 1)))
+                  lambda t: re.sub(r'(?m)^\s*"ducklake_rep",.*\n', '', t, count=1)))
         case("c14", "例14 反向控制：注释/空白改动仍绿", False, "",
              _mut("scripts/md_tools/src/backup.rs",
                   lambda t: t.replace('const LAKE_DIRS: &[(&str, &str)] = &[',

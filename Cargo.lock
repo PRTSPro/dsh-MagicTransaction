@@ -759,6 +759,7 @@ dependencies = [
  "adata_log",
  "duckdb",
  "serde_json",
+ "sim_core",
 ]
 
 [[package]]

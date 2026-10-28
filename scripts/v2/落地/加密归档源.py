@@ -274,7 +274,11 @@ METRICS_COLS = ("symbol", "period", "ts", "sum_open_interest", "sum_open_interes
 FUNDING_COLS = ("symbol", "funding_time", "funding_rate", "mark_price", "source")
 #: `import_log` 列序（与 `加密日更.py` 的 `COLS["import_log"]` 逐字一致 —— 口径不许分裂）
 IMPORT_LOG_COLS = ("dataset", "symbol", "freq", "period", "kind", "trade_date",
-                   "rows", "status", "elapsed_ms", "created_at")
+                   "rows", "status", "elapsed_ms", "created_at",
+                   # 2026-10-28 P4.3（lead 拍板）：账本分两层 —— 本文件的记账一律是**逐标的
+                   # 明细行**（`symbol`）；`unit` 行由 P4.3 的回填/新 n1 写。
+                   # 完整性约束 = `加密质检` C6b（unit.rows == 明细 rows 之和）。
+                   "granularity")
 
 METRICS_PERIOD = "5m"
 SOURCE_METRICS = "binance-vision"
@@ -905,20 +909,29 @@ def _raw_write(day: str, ident: str, payload: bytes, url: str) -> str:
 
 # ---------------------------------------------------------------- 库
 
+#: ℹ️ 下面三份 DDL = **v2（ducklake_crypto_v2）的冻结形状**，与
+#: `加密重建.py::DDL`（权威副本）逐列一致；`CREATE TABLE IF NOT EXISTS` ⇒ 对已存在的
+#: 生产表是 no-op，只有"从零建库"或"临时库夹具"才真正生效。
+#: 🔴 2026-10-29（DEF-20261029-01）：原先这三份停在**旧库形状**（metrics 10 列 / funding 5 列 /
+#:    import_log 10 列），而 P4.3 给 5 张数据表各加了 `src/rebuildable/is_gap/src_diff`、
+#:    给 import_log 加了 `granularity` ⇒ 夹具按旧形状建表后，本模块的写入**当场 BinderError**。
+#:    判据 = `加密取数回归` R5（静态列契约：写入列序必须是生产列序的前缀 + 禁位置式 `SELECT *`）。
 METRICS_DDL = """
 CREATE TABLE IF NOT EXISTS metrics_5m (
     symbol VARCHAR, period VARCHAR, ts TIMESTAMP,
     sum_open_interest DOUBLE, sum_open_interest_value DOUBLE,
     count_toptrader_long_short_ratio DOUBLE, sum_toptrader_long_short_ratio DOUBLE,
     count_long_short_ratio DOUBLE, sum_taker_long_short_vol_ratio DOUBLE,
-    source VARCHAR
+    source VARCHAR,
+    src VARCHAR, rebuildable BOOLEAN, is_gap BOOLEAN, src_diff VARCHAR
 )
 """
 
 FUNDING_DDL = """
 CREATE TABLE IF NOT EXISTS funding (
     symbol VARCHAR, funding_time TIMESTAMP,
-    funding_rate DOUBLE, mark_price DOUBLE, source VARCHAR
+    funding_rate DOUBLE, mark_price DOUBLE, source VARCHAR,
+    src VARCHAR, rebuildable BOOLEAN, is_gap BOOLEAN, src_diff VARCHAR
 )
 """
 
@@ -926,7 +939,8 @@ IMPORT_LOG_DDL = """
 CREATE TABLE IF NOT EXISTS import_log (
     dataset VARCHAR, symbol VARCHAR, freq VARCHAR, period VARCHAR, kind VARCHAR,
     trade_date DATE, rows BIGINT, status VARCHAR, elapsed_ms BIGINT,
-    created_at TIMESTAMP
+    created_at TIMESTAMP,
+    granularity VARCHAR
 )
 """
 
@@ -1014,7 +1028,7 @@ def mark_units(con, dataset: str, period: str, unit: _date, marks: list,
         return
     syms = [m[0] for m in marks]
     df = pd.DataFrame(
-        [(dataset, s, "", period, "", unit, int(n), st, int(elapsed_ms), _utcnow())
+        [(dataset, s, "", period, "", unit, int(n), st, int(elapsed_ms), _utcnow(), "symbol")
          for (s, n, st) in marks],
         columns=list(IMPORT_LOG_COLS))
     con.execute("BEGIN TRANSACTION")
@@ -1025,7 +1039,11 @@ def mark_units(con, dataset: str, period: str, unit: _date, marks: list,
             [dataset, period, unit] + syms)
         con.register("_mark_df", df)
         try:
-            con.execute("INSERT INTO import_log SELECT * FROM _mark_df")
+            # 🔴 **显式列名，禁 `SELECT *`**（2026-10-29，DEF-20261029-01 同类）：
+            # 位置绑定下目标表加一列就 BinderError；本路径只写自己知道的 11 列。
+            con.execute(
+                "INSERT INTO import_log (" + ", ".join(IMPORT_LOG_COLS) + ") SELECT "
+                + ", ".join(IMPORT_LOG_COLS) + " FROM _mark_df")
         finally:
             con.unregister("_mark_df")
         con.execute("COMMIT")
@@ -1055,7 +1073,10 @@ def replace_day_rows(con, day: _date, rows: list) -> int:
             con.execute(
                 "DELETE FROM metrics_5m WHERE ts >= ? AND ts < ? "
                 "AND symbol IN (SELECT DISTINCT symbol FROM _stage_df)", [d0, d1])
-            con.execute("INSERT INTO metrics_5m SELECT * FROM _stage_df")
+            # 🔴 **显式列名，禁 `SELECT *`**（2026-10-29，DEF-20261029-01 同类）：
+            # v2 的 `metrics_5m` = 14 列，本路径只写 10 列（四个质量标记列不写 ⇒ NULL）。
+            _mc = ", ".join(METRICS_COLS)
+            con.execute(f"INSERT INTO metrics_5m ({_mc}) SELECT {_mc} FROM _stage_df")
             got = con.execute(
                 "SELECT count(*) FROM metrics_5m WHERE ts >= ? AND ts < ? "
                 "AND symbol IN (SELECT DISTINCT symbol FROM _stage_df)", [d0, d1]).fetchone()[0]
@@ -1742,6 +1763,11 @@ def fill_mark_price_rows(con, month: _date, rows: list) -> dict:
         return out
     df = pd.DataFrame(rows, columns=["symbol", "ts", "mp"])
     bad_pred = ("(f.mark_price IS NULL OR NOT isfinite(f.mark_price) OR f.mark_price <= 0)")
+    # v2 的质量标记列：`_patched` 必须**原样带上**（本路径是 DELETE 整月 + INSERT，
+    # 少带一列就等于把那列抹成 NULL）。旧 5 列夹具里没有它们 ⇒ 自动退化为 5 列。
+    _qcols = [c for c in ("src", "rebuildable", "is_gap", "src_diff")
+              if c in {r[0] for r in con.execute("DESCRIBE SELECT * FROM funding").fetchall()}]
+    _qsel = "".join(", f." + c for c in _qcols)
     con.execute("BEGIN TRANSACTION")
     try:
         con.register("_mp", df)
@@ -1762,7 +1788,7 @@ def fill_mark_price_rows(con, month: _date, rows: list) -> dict:
                 "CREATE OR REPLACE TEMP TABLE _patched AS "
                 "SELECT f.symbol, f.funding_time, f.funding_rate, "
                 "  CASE WHEN " + bad_pred + " THEN m.mp ELSE f.mark_price END AS mark_price, "
-                "  f.source "
+                "  f.source " + _qsel +
                 "FROM funding f LEFT JOIN _mp m ON f.symbol = m.symbol "
                 "  AND date_trunc('hour', f.funding_time) = m.ts "
                 "WHERE f.funding_time >= ? AND f.funding_time < ? "
@@ -1780,7 +1806,14 @@ def fill_mark_price_rows(con, month: _date, rows: list) -> dict:
             con.execute(
                 "DELETE FROM funding WHERE funding_time >= ? AND funding_time < ? "
                 "AND symbol IN (SELECT DISTINCT symbol FROM _mp)", [m0, m1])
-            con.execute("INSERT INTO funding SELECT * FROM _patched")
+            # 🔴 **显式列名，禁 `SELECT *`**（2026-10-29，DEF-20261029-01 同类）：
+            # `_patched` 只有 5 列（旧库 funding 的形状），而 v2 的 funding = 9 列
+            # （+src/rebuildable/is_gap/src_diff）⇒ 位置绑定必崩（BinderError）。
+            # ⚠️ 但**只插 5 列**会把本批符号整月的四个质量标记列抹成 NULL（本路径是
+            #    DELETE 整月 + INSERT）⇒ 目标表有这几列时**原样带上**，没有时（旧夹具）用 5 列。
+            _q = _qcols
+            _fc = ", ".join(list(FUNDING_COLS) + _q)
+            con.execute(f"INSERT INTO funding ({_fc}) SELECT {_fc} FROM _patched")
             after_rows = con.execute(
                 "SELECT count(*) FROM funding WHERE funding_time >= ? AND funding_time < ? "
                 "AND symbol IN (SELECT DISTINCT symbol FROM _mp)", [m0, m1]).fetchone()[0]

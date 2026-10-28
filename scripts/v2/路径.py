@@ -85,7 +85,19 @@ LAKE_KEYS = ("biz", "fin", "idx", "pools", "ind", "crypto", "ann", "rep", "fut")
 
 
 def lake_dir(key: str) -> Path:
-    """业务层 lake 目录（`biz` → `E:\\A-data\\ducklake`，其余 `ducklake_<key>`）。"""
+    """业务层 lake 目录（**目录名的唯一来源**；`biz` → `ducklake`，其余 `ducklake_<key>`）。
+
+    🔴 **为什么例外表写在函数体内**（2026-10-28 P4）：门禁「注册表同构判据」要**静态求值**
+    这个函数（`parse_py_derivation`：`exec` 函数体、命名空间只给 `Path/os/ROOT`）以核对
+    "`lakedb.LAKES` 的目录 == 这里声明的目录"。引用模块级常量会让那次求值 `NameError`
+    ⇒ 判据判红（实测踩到）。所以例外表**就地内联**，改这里 = 改唯一来源。
+
+    现有例外：`crypto` → `ducklake_crypto_v2`（2026-10-28 P4 加密业务层重建后切库；
+    旧库改名 `ducklake_crypto_old_20261028` **只读保留**一个月，**不是**在役 lake）。
+    """
+    _override = {"crypto": "ducklake_crypto_v2"}
+    if key in _override:
+        return ROOT / _override[key]
     return ROOT / ("ducklake" if key == "biz" else f"ducklake_{key}")
 
 

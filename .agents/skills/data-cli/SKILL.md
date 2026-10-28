@@ -16,6 +16,10 @@ whenToUse: '当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 > `A-data 加密机械`（`--phase crypto`，每小时，**只落原始层**）/`A-data 期货机械`（`--phase futures`，**17:40**）/`A-data 研报机械`（`--phase research`，**22:40**）；
 > 加密的**入库/归档/质检**在 **23:00 质检任务的 `--phase cryptonight`**（2026-10-20 老板令，避免与别的写方争锁；库内数据当天最多落后 1 天）/
 > `A-data 原始层补拉`（`--phase rawbackfill`，**03:30**）/`A-data 月度池刷新`（`--phase pools`，09:00 探测）/`backup auto`·`backup raw`·`review ingest`；
+> 🔴 **2026-10-28 起 `cryptonight` 被「phase 暂停硬闸」挡住**（加密业务层重建、老板令冻结写链）：开关 = `_state\日更\暂停_cryptonight.json`
+> （`until 2026-11-30`；查 `%PY% scripts\v2\日更机械.py --pause-status`）⇒ 该 phase **立刻 `SKIP(paused)` + rc=0**、台账单列 `_paused.json`；
+> **旧库 `ducklake_crypto` 全程只读**，每小时 `--phase crypto`（只落原始层）**照常**。**暂停 ≠ 故障**但**绝不静默**（每轮打印 + 日志 + 体检 ⑨ 可见）。
+> 正本 = `工作区\加密业务层重建_20261028\方案_20261028.md`；口径 → `.agents\docs\日更编排.md` §3.0。
 > **DSH 只留 2 条**：`A-data 每日质检`（23:00）、`A-data 每日复盘`（03:00）。编排器 `scripts\v2\日更机械.py`（`--plan` 看实况），
 > 第 0 步跑 `日更自动化体检.py` 核"任务在不在 / `/TR` 参数有没有被改掉 / 脚本面通不通"。
 > 🔴 历史勘误：**2026-10-04 实测** 那套 DSH 任务 `tasks` 为空（"已挂自动化"是假的、且无告警）⇒ 这类自动化**会静默消失**。
@@ -50,7 +54,7 @@ whenToUse: '当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
    `scripts\v2\质检\落地回归.py` 里**补一条离线用例**（用例体内引用 `LANDING / "<脚本名>"`）或登记进
    `KNOWN_UNCOVERED`，否则门禁「落地脚本回归」按 TE-01 判 FAIL；② 派生了新产物就在用例里钉**金标 + 契约**
    （样例：ETF 公司行为事件表的 7 列契约 + 588200.SH 2026-07-21 = 1:3 折算 + 价值连续性误差 < 1e-3）；
-   ③ 收尾顺序 `落地回归.py` →（若动了技能/台账）`技能体检.py --sync` → `门禁.py --fast`（**91 个域**，`--fast` 跑 90 个，2026-10-28 实测）。
+   ③ 收尾顺序 `落地回归.py` →（若动了技能/台账）`技能体检.py --sync` → `门禁.py --fast`（**93 个域**，`--fast` 跑 92 个，2026-10-28 实测）。
 
 ## 1. 机器接口解析规则
 
@@ -118,3 +122,12 @@ whenToUse: '当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 照 `.agents\docs\CLI接口规范.md` 全文执行:envelope schema=1、退出码 0/1/2/3、
 `bad_args:`/`rejected:` 前缀分类、参数名只加不改、成功收尾构造 data。
 md_tools 新子命令照 `build-biz` 模式(手写 argv + take_val + classify);改完四环必过(build.py check/test/clippy/fmt/build)。
+
+## 2026-10-28 加密 ⑥b 改版（cryptonight 五步）
+
+`--phase cryptonight` = **n0 原始层→事实层**（`加密事实层.py --from-raw`）→ **n1 事实层→业务层**
+（`加密重建.py --load-day`，**每单元一个事务**，含 `import_log` 两层 + `fingerprint_log`）→ n2 归档源 →
+n3 加密质检 → **n4 `加密重建.py --maintain`**（expire+cleanup，**critical**：失败整轮红）。
+n0/n1 的日期窗口来自**同一个函数** `日更机械.crypto_night_days()`（已收线 UTC 日 [今天-2, 今天-1]）；
+判据 = `日更机械.py --self-test` ⑬c/⑬d，真造例见 `工作区/加密业务层重建_20261028/dev-cutover_P43d_n0n1_共有窗口自证.py`。
+详情 → 技能 `crypto-cli` 末节「2026-10-28 P4：换库到 v2」。

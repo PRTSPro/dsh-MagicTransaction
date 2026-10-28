@@ -471,9 +471,19 @@
    "review_due": "2027-02-19",
    "note": null
   },
+  "a19f2346fa89": {
+   "title": "**🆕 同一个 `now()` 在 Rust 与 Python 两个 duckdb 会话里是「两个时区」（2026-10-28 实测，差 8 小时）**：",
+   "line": 480,
+   "kind": "entry",
+   "status": "FIXED",
+   "carrier": ".agents/docs/加密域数据源与完整性.md §35.4",
+   "judge": "scripts/md_tools/src/crypto.rs::session_now_is_utc_wall_clock",
+   "review_due": "2027-02-25",
+   "note": "Rust 侧单测钉死「会话墙钟=UTC」；Python 侧写 oracle 必须显式给 UTC 时刻"
+  },
   "de41a9002463": {
    "title": "**批次回测里\"状态型策略\"的三个连环坑**（2026-09-24 manage 契约实施、B2 v2 验证逐一定位）：",
-   "line": 480,
+   "line": 498,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -483,7 +493,7 @@
   },
   "2921e5aac7fa": {
    "title": "**管道 `| tail` 会吞四环退出码**（2026-09-24 深度 review 抓到 fmt 门破防：提交了未格式化代码而",
-   "line": 490,
+   "line": 508,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -493,7 +503,7 @@
   },
   "184c04a94ddf": {
    "title": "**回测产物日期口径两处失配**（2026-09-24 review 实测，均已修在 `reports.py`）：",
-   "line": 494,
+   "line": 512,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -503,7 +513,7 @@
   },
   "4d323c57cf6a": {
    "title": "**回测快照用后复权价会破坏 lot/资金语义**（2026-09-25 用户质疑 B2 收益率过低挖出，",
-   "line": 501,
+   "line": 519,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -513,7 +523,7 @@
   },
   "bf5cf62cb3f7": {
    "title": "**工具改写会静默翻转行尾（两个方向都踩过）**：① 2026-09-25 `sed -i` 把 CRLF 的 .py 改成 LF",
-   "line": 513,
+   "line": 531,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -523,7 +533,7 @@
   },
   "75cf87d3c59c": {
    "title": "**带横线与 8 位日期串的字节序比较陷阱**（2026-09-25 市盈回归打样④踩过）：tushare",
-   "line": 547,
+   "line": 565,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -533,7 +543,7 @@
   },
   "6772d74c3c75": {
    "title": "**ASOF 修饰词必须写在 JOIN 前**（2026-09-25 市盈回归踩过；⚠️ **2026-10-22 实测更正标题**：",
-   "line": 553,
+   "line": 571,
    "kind": "entry",
    "status": "KNOW",
    "carrier": "scripts/v2/质检/反模式扫描.py",
@@ -543,7 +553,7 @@
   },
   "0a57c1a8093b": {
    "title": "**pipeline 单遍路径（无 manage）漏传 --max-positions**（2026-09-25 市盈回归踩过，",
-   "line": 559,
+   "line": 577,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -553,7 +563,7 @@
   },
   "1fda8c85da94": {
    "title": "**v1 路径 glob 得空集 → 补历史日静默零拉取**（2026-09-26 架构审查实锤，已修复 f175a56）：",
-   "line": 564,
+   "line": 582,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -563,7 +573,7 @@
   },
   "355d19ee2e8e": {
    "title": "**trade.price 是 round_n(_,4) 后的值，测试断言必须比舍入期望**（2026-09-26 架构审查抓到，",
-   "line": 572,
+   "line": 590,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -573,7 +583,7 @@
   },
   "973cff34fab0": {
    "title": "**DuckDB 表函数不能包括号：`FROM (read_parquet(...))` 报 Parser Error**（2026-09-26",
-   "line": 578,
+   "line": 596,
    "kind": "entry",
    "status": "KNOW",
    "carrier": "scripts/v2/质检/反模式扫描.py",
@@ -583,7 +593,7 @@
   },
   "2a9e1029453c": {
    "title": "**benchmark_curve.csv 表头只在 # 注释行 → read_csv(comment='#') 把首个数据行当表头**",
-   "line": 582,
+   "line": 600,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -593,7 +603,7 @@
   },
   "0441ab50114d": {
    "title": "**kline 分钟窗白名单丢 ts_code 维度 → 快照 18 倍膨胀**（2026-09-27 实锤）：kline 冻结库做",
-   "line": 588,
+   "line": 606,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -603,7 +613,7 @@
   },
   "b002af7deeb1": {
    "title": "**自建分钟快照的前复权 k 系数必须从日线 qfq 反推**（2026-09-27 沉淀；kline 模式已内置）：",
-   "line": 595,
+   "line": 613,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -613,7 +623,7 @@
   },
   "95caec2c4977": {
    "title": "**DuckDB `CHECKPOINT` 不回收主文件空间 → 反复 DELETE+INSERT 的库会死块堆积**（2026-09-27 审计实测；",
-   "line": 600,
+   "line": 618,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -623,7 +633,7 @@
   },
   "aa33a5dc1d42": {
    "title": "**财务九表存了两份：取值无分歧，只有「同值重复公告行」的折叠策略相反**（2026-09-27 审计实测 + 侧会话复核）：",
-   "line": 618,
+   "line": 636,
    "kind": "entry",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/财务可重建性.py",
@@ -633,7 +643,7 @@
   },
   "e1f736760228": {
    "title": "**`raw_adj_factor` 视图用 `*.parquet` glob —— 违反硬约束 2 的潜伏隐患**（2026-09-27 审计登记；",
-   "line": 643,
+   "line": 661,
    "kind": "entry",
    "status": "KNOW",
    "carrier": "scripts/v2/质检/反模式扫描.py",
@@ -643,7 +653,7 @@
   },
   "5694a7495e1e": {
    "title": "**迁 E 盘遗留：lake 视图 SQL 里的绝对路径不会被迁移改写 —— 12 个视图长期仍指 F: 冻结副本，`bars=\"lake\"` 因此静默少一天**（2026-10-09 实测并已全量修复）：",
-   "line": 659,
+   "line": 677,
    "kind": "entry",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/lake视图路径.py",
@@ -653,7 +663,7 @@
   },
   "a4e92f666eab": {
    "title": "**快照备份：硬链接共享 inode，DuckDB 主文件就地改写会污染旧快照**（2026-09-27 设计定案）：",
-   "line": 670,
+   "line": 688,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -663,7 +673,7 @@
   },
   "77d7fb3b9740": {
    "title": "**北交所分钟数据自 2026-09-21 起断更（343 只 → 0），文档却写成\"腾讯不覆盖（已知缺口）\"**（2026-09-27 实测）：",
-   "line": 685,
+   "line": 703,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -673,7 +683,7 @@
   },
   "9ca09940ab17": {
    "title": "**Python 脚本 stdout 重定向 = GBK 编码坑：打印 ✓/✗/⚠ 直接崩**（2026-09-30 CLI 审计实测，已修）：",
-   "line": 692,
+   "line": 710,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -683,7 +693,7 @@
   },
   "d4c57a5b89ec": {
    "title": "**无参数面的脚本把 `--help` 当普通参数 → 直接执行主流程**（2026-09-30 CLI 审计实测，已修）：",
-   "line": 702,
+   "line": 720,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -693,7 +703,7 @@
   },
   "8b6004eee556": {
    "title": "**`财务公告流.py` 位置式 INSERT 撞 13 列 legacy 表**（2026-09-30 CLI 审计实测，已修）：",
-   "line": 714,
+   "line": 732,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -703,7 +713,7 @@
   },
   "c7e5d0d1ed52": {
    "title": "**F 盘是 exFAT，不支持硬链接 —— 连\"零空间留档\"都做不了**（2026-09-27 压缩作业踩过）：",
-   "line": 732,
+   "line": 750,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -713,7 +723,7 @@
   },
   "a0be1c316891": {
    "title": "**DuckDB 1.5.5 里 `rows` 是保留字 —— 用作列别名会整段 Parser Error**（2026-09-27 审计探针踩过）：",
-   "line": 737,
+   "line": 755,
    "kind": "entry",
    "status": "KNOW",
    "carrier": "scripts/v2/质检/反模式扫描.py",
@@ -723,7 +733,7 @@
   },
   "a52128522c67": {
    "title": "**Rust stable 取磁盘余量/硬链接数没有 std API → 用 kernel32 FFI，别加依赖**（2026-09-27 实测 rustc 1.98.1）：",
-   "line": 743,
+   "line": 761,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -733,7 +743,7 @@
   },
   "362644468c0f": {
    "title": "**DuckDB Windows 句柄无共享位——复制正在打开的 duckdb 文件必报 error 32**（2026-09-27 本轮踩过，mirror 拷贝）：**现象**——rw 连接持有期间，DuckDB 在 ",
-   "line": 752,
+   "line": 770,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -743,7 +753,7 @@
   },
   "8515c17b960b": {
    "title": "**DuckDB 不支持 `DATE ?` 参数化语法**（2026-09-27 本轮踩过）：**现象**——`WHERE trade_date = DATE ?` 直接报 `Parser Error: syntax e",
-   "line": 754,
+   "line": 772,
    "kind": "entry",
    "status": "KNOW",
    "carrier": "scripts/v2/质检/反模式扫描.py",
@@ -753,7 +763,7 @@
   },
   "e01a4aac1505": {
    "title": "**DuckLake lake 化的十一个坑（2026-09-28 POC + 2026-09-29 五库迁移实测）**：",
-   "line": 756,
+   "line": 774,
    "kind": "entry",
    "status": "KNOW",
    "carrier": "scripts/v2/质检/lake元数据体检.py",
@@ -763,7 +773,7 @@
   },
   "055941ac13ac": {
    "title": "**下游库路径/连接配置点分散，改完生效方式不同**（2026-09-27 踩过；2026-09-29 五库 lake 化后收敛）：",
-   "line": 792,
+   "line": 822,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -773,7 +783,7 @@
   },
   "a9dd3c881b67": {
    "title": "**宿主 safe-delete 层锁文件 + genie-trash 间歇失败**（2026-09-29 实战全程踩坑，探针定性）：",
-   "line": 811,
+   "line": 841,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -783,7 +793,7 @@
   },
   "d839624a23c4": {
    "title": "**`backup verify` 的两类「假失败」（2026-09-30 实测，与数据无关；当天已收敛为零）**：",
-   "line": 841,
+   "line": 871,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -793,7 +803,7 @@
   },
   "27924892d509": {
    "title": "**★ 双视图下 `manage(ctx)` 的锚点价与 bars 价格**尺度不同**（2026-10-01 实锤，已修）**：",
-   "line": 854,
+   "line": 884,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -803,7 +813,7 @@
   },
   "c01960a54051": {
    "title": "**加密质检 C4 旧判据「间隔种类 ≤2」是假阳性 —— 交易所确有「小时级资金费」时段**（2026-10-03 发现并**同日修复**）：",
-   "line": 874,
+   "line": 904,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -813,7 +823,7 @@
   },
   "e742056891ff": {
    "title": "**别用\"日历天\"判数据新鲜度 —— 长假必假红**（2026-10-04 修，同类第二次）：",
-   "line": 899,
+   "line": 929,
    "kind": "entry",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/健康检查.py",
@@ -823,7 +833,7 @@
   },
   "b02039a9317b": {
    "title": "**UTC 一跨日，\"当日豁免\"就失效 ⇒ 每天假红 ~7 小时**（2026-10-04 修，加密 C3）：",
-   "line": 909,
+   "line": 939,
    "kind": "entry",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/加密质检.py",
@@ -833,7 +843,7 @@
   },
   "77ec4f783690": {
    "title": "公告域（ducklake_ann，2026-10-05 建库）",
-   "line": 918,
+   "line": 948,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -843,7 +853,7 @@
   },
   "c737482658b9": {
    "title": "🔴 **PDF 抽文本引擎选型：pypdfium2（不是 PyMuPDF，也不是 pypdf）**（2026-10-06 实测定的）：",
-   "line": 920,
+   "line": 950,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -853,7 +863,7 @@
   },
   "2a5942a1b34a": {
    "title": "🔴 **接口单查询最多 100 页 / 3000 条**（2026-10-05 实测，公告域最费时的一个坑）：",
-   "line": 932,
+   "line": 962,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -863,7 +873,7 @@
   },
   "da344c7fb803": {
    "title": "🔴 **翻页两个真 bug（同一处，害我白等 39 分钟 + 错杀进程）**：",
-   "line": 940,
+   "line": 970,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -873,7 +883,7 @@
   },
   "0447c398ebca": {
    "title": "🔴 **`Expecting value: line 1 column 1` = 源返回 HTTP 504 的 HTML 页**（2026-10-05 实测确认）：",
-   "line": 949,
+   "line": 979,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -883,7 +893,7 @@
   },
   "43b59dae52f9": {
    "title": "🔴 **不能用 `Get-CimInstance Win32_Process` 的 `ReadOperationCount` 判断进程是否在推进**",
-   "line": 957,
+   "line": 987,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -893,7 +903,7 @@
   },
   "16ab3e1c0cff": {
    "title": "⚠️ **大日子长时间没日志 ≠ 挂死**：脚本只在**失败**与**整天完成**时打日志。0821（315+ 页）",
-   "line": 965,
+   "line": 995,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -903,7 +913,7 @@
   },
   "568c5e1b4f3f": {
    "title": "**看门狗的三层教训**（同一个坑踩了三次，最终形态见 `request_with_watchdog`）：",
-   "line": 969,
+   "line": 999,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -913,7 +923,7 @@
   },
   "905bb1e9845d": {
    "title": "**`last_success` 只会前进 ⇒ 回填期漏掉的日子，日更永远不回头补**（2026-10-05 实测）：",
-   "line": 978,
+   "line": 1008,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -923,7 +933,7 @@
   },
   "26daecfff79b": {
    "title": "**PDF 空抽取必须单独记状态，不能算成功**（🔴 2026-10-05 实测发现的静默洞）：",
-   "line": 984,
+   "line": 1014,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -933,7 +943,7 @@
   },
   "885113fdc774": {
    "title": "**巨潮全量公告接口 `pageSize` 硬固定 30/页**（实测：填 50/100/150/200 一律只回 30，`totalpages`",
-   "line": 994,
+   "line": 1024,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -943,7 +953,7 @@
   },
   "b4424fea1639": {
    "title": "**限流时会\"接受连接但不回一个字节\"**（2026-10-05 实测卡死 14 分钟）：TCP 已 Established、",
-   "line": 998,
+   "line": 1028,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -953,7 +963,7 @@
   },
   "de62223c6831": {
    "title": "**巨潮翻页必须按\"本页是否满 30\"停，不能信 `totalpages`**（🔴 2026-10-05 实测，**我们的真 bug**）：",
-   "line": 1006,
+   "line": 1036,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -963,7 +973,7 @@
   },
   "93aa3b2d7697": {
    "title": "**`ann_date` ≠ 上传时刻日**（🔴 曾因此破坏窗口语义）：同一 `seDate` 查询会返回**上传时间落在次日",
-   "line": 1016,
+   "line": 1046,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -973,7 +983,7 @@
   },
   "714f4538cddc": {
    "title": "**巨潮 `category=` 过滤只有定期报告四类有效**：`category_bndbg_szsh`（半年报）实测 1,463 条",
-   "line": 1023,
+   "line": 1053,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -983,7 +993,7 @@
   },
   "0379e424cfac": {
    "title": "**Crawl4AI（本机 Docker `D:\\Craw4Ai`）的 HTTP API 解析不了 PDF**（2026-10-05 实测三种写法全",
-   "line": 1028,
+   "line": 1058,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -993,7 +1003,7 @@
   },
   "67f96cc54295": {
    "title": "**T10 的跳变阈值恒 30.5%(北交所边界)⇒ 主板/创业板/科创板的大跳变**看不见**(2026-10-12 实测)：",
-   "line": 1044,
+   "line": 1074,
    "kind": "entry",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/落地前门禁.py",
@@ -1003,7 +1013,7 @@
   },
   "4cea366738c9": {
    "title": "🔴 **因子链与原始价序列可能不一致 ⇒ 后复权假跳变**（2026-10-12 实测 55 例）：",
-   "line": 1051,
+   "line": 1081,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1013,7 +1023,7 @@
   },
   "9465dcf53771": {
    "title": "**DuckLake 加列的幂等做法**：`ann_master` 后来补了 `pub_date` 列 —— 用",
-   "line": 1059,
+   "line": 1089,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1023,7 +1033,7 @@
   },
   "0afa65549cae": {
    "title": "🔴 **原始层落盘的「分页覆盖」坑 —— 静默丢第一页**（2026-10-13 实测，写原始层必读）：",
-   "line": 1063,
+   "line": 1093,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1033,7 +1043,7 @@
   },
   "22356074f3b2": {
    "title": "🔴 **脚本缺省值 ≠ 日更实际口径（\"全量\"三处不同步的坑）**（2026-10-13 实测事故）：",
-   "line": 1076,
+   "line": 1106,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1043,7 +1053,7 @@
   },
   "803769ccf61f": {
    "title": "⚠️ **判据把异常吞掉 ⇒ 假绿**（2026-10-13 实测，写质检脚本必读）：",
-   "line": 1086,
+   "line": 1116,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1053,7 +1063,7 @@
   },
   "2dee9ea83706": {
    "title": "⚠️ **`schedule_create --daily` 落库时 `expression` 是 None**（2026-10-13 实测）：",
-   "line": 1095,
+   "line": 1125,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1063,7 +1073,7 @@
   },
   "290bdb777160": {
    "title": "🔴 **「数值对」不等于「元数据对」—— 元数据错位可以静默很久**（2026-10-13 实测，缺陷单 DEF-IDX-NAME-20261013）：",
-   "line": 1101,
+   "line": 1131,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1073,7 +1083,7 @@
   },
   "96e42d9c64a8": {
    "title": "🔴 **回看层判\"会话模式\"：别把 `ptc` 当\"未选/占位\"**（2026-10-13 实测 + 老板纠正）：",
-   "line": 1123,
+   "line": 1153,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1083,7 +1093,7 @@
   },
   "27d860ccf87a": {
    "title": "🔴 **「逐项探查」反模式：缺一站式入口 ⇒ 单轮 7.8 分钟**（2026-10-13 实测，老板反馈驱动）：",
-   "line": 1154,
+   "line": 1184,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1093,7 +1103,7 @@
   },
   "0fb65dc23f41": {
    "title": "✅ **【已解除 · 2026-10-19 复核】`fin_import_log` 的 27 个 `fail`：现口径是 `unavailable`（不计 fail）**",
-   "line": 1167,
+   "line": 1197,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1103,7 +1113,7 @@
   },
   "05394ff7e4b0": {
    "title": "判据/自检类（\"看着判了其实没判\"家族，2026-10-13 接续轮新增）",
-   "line": 1188,
+   "line": 1218,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1113,7 +1123,7 @@
   },
   "4fbadfada388": {
    "title": "🔴 **读侧\"上限/预筛\"不报数 = 表头会把上界印成真值**（2026-10-17 实测，缺陷单 DEF-20261017-01；",
-   "line": 1204,
+   "line": 1234,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1123,7 +1133,7 @@
   },
   "8ff718f7e83c": {
    "title": "🔴 **同一个函数里\"两条互斥路径\"时，注释只描述其中一条 ⇒ 后人（含 AI）会照注释去修错的那条**",
-   "line": 1231,
+   "line": 1261,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1133,7 +1143,7 @@
   },
   "d53553cd8d3d": {
    "title": "⚠️ **\"引擎缺 X\" 的缺陷单要先分清\"口径错\"还是\"口径不可见\"**（同轮）：D-FUNDIDX 报的是",
-   "line": 1241,
+   "line": 1271,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1143,7 +1153,7 @@
   },
   "5616fc25ebad": {
    "title": "🔴 **改\"缺省值\"类缺陷时，要问「这条链上还有没有别的默认值把它盖回去」**",
-   "line": 1246,
+   "line": 1276,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1153,7 +1163,7 @@
   },
   "5d9a82b51ea0": {
    "title": "⚠️ **断言别用\"汇总数\"去验\"某一项\"**（同轮，同一用例）：首版用 `total_fees` 验强平费，",
-   "line": 1256,
+   "line": 1286,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1163,7 +1173,7 @@
   },
   "37352e84ebed": {
    "title": "⚠️ **新增/更新档位或费率类资产时，\"缺失符号\"必须显式上报而不是回落到宽松默认**",
-   "line": 1260,
+   "line": 1290,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1173,7 +1183,7 @@
   },
   "78f18019ade9": {
    "title": "🔴 **`--self-test` 只跑自检、不跑全量判据 ⇒ 把它加进门禁那条命令会\"用自检顶掉真判据\"**：",
-   "line": 1268,
+   "line": 1298,
    "kind": "entry",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/自检覆盖.py",
@@ -1183,7 +1193,7 @@
   },
   "ae43182fee48": {
    "title": "⚠️ **\"自检写文件\"要先确认写的是临时根**：`原始层质检.py` 的自检靠 `RAW.RAW_ROOT = tempfile.mkdtemp()`",
-   "line": 1280,
+   "line": 1310,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1193,7 +1203,7 @@
   },
   "1d1780a5561f": {
    "title": "🔴 **规则/判据的\"那一维\"必须是真的会翻的那一维 —— 否则它在真数据上永不触发（且单测全绿）**",
-   "line": 1282,
+   "line": 1312,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1203,7 +1213,7 @@
   },
   "6fa212412950": {
    "title": "🔴 **\"按枚举分档校验\"的守卫必须覆盖**所有**分支，只判一半 = 对另一半静默放行**",
-   "line": 1293,
+   "line": 1323,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1213,7 +1223,7 @@
   },
   "b5196c9fe6ba": {
    "title": "🔴 **\"产物是否落盘\"类判据必须先删旧产物，否则读的是上一轮的陈旧文件 = 假绿**",
-   "line": 1305,
+   "line": 1335,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1223,7 +1233,7 @@
   },
   "2d675313248e": {
    "title": "🔴 **\"产线改口径、判据没跟着改\" = 判据静默脱钩（2026-10-13 深度审查，本轮最贵的一条）**：",
-   "line": 1312,
+   "line": 1342,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1233,7 +1243,7 @@
   },
   "52e39380e062": {
    "title": "🔴 **\"写入时查库取比较基准\"是自指陷阱 —— 同一个交易日被重写一次就污染，而且留库的恰好总是污染版**",
-   "line": 1336,
+   "line": 1366,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1243,7 +1253,7 @@
   },
   "46db4dd8c59c": {
    "title": "🔴 **\"修了产线口径、判据只改对一半\" ⇒ 判据长期**假红**，而假红会掩盖真红**",
-   "line": 1355,
+   "line": 1385,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1253,7 +1263,7 @@
   },
   "00e26c6e95c6": {
    "title": "🔴 **「整串回显」的报错是假绿温床**（2026-10-16 写 DEF-20261016-06 判据时当场踩到）：",
-   "line": 1374,
+   "line": 1404,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1263,7 +1273,7 @@
   },
   "1cc56b78afe9": {
    "title": "自动化编排类（2026-10-14 新增）",
-   "line": 1385,
+   "line": 1415,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1273,7 +1283,7 @@
   },
   "5c2370bbefbd": {
    "title": "🔴 慢到\"看起来像挂死\"的后台任务：`backup` 的**逐文件冷路径查找**（BACKUP-HANG-20261014，**已修**）",
-   "line": 1387,
+   "line": 1417,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1283,7 +1293,7 @@
   },
   "652e86c37081": {
    "title": "**先更正第一版定性**：它**不是死锁**。第一版只看到\"0 CPU 增长 / 0 读字节 / 输出为空\"就判\"挂死\"，",
-   "line": 1390,
+   "line": 1420,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1293,7 +1303,7 @@
   },
   "e7d1918b868c": {
    "title": "**真正的根因**：`backup.rs::walk` 为了决定\"能否硬链接\"，对**每一个源文件**做",
-   "line": 1394,
+   "line": 1424,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1303,7 +1313,7 @@
   },
   "aa39971888f2": {
    "title": "**修法（语义逐字不变）**：**每个目录只枚举一次**镜像里的同名目录（`read_dir` 走批量索引读取，",
-   "line": 1406,
+   "line": 1436,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1313,7 +1323,7 @@
   },
   "ac5d82e7fbd9": {
    "title": "**同时补的两道保险（无论根因是什么都该有）**：",
-   "line": 1417,
+   "line": 1447,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1323,7 +1333,7 @@
   },
   "be6ab5135ff9": {
    "title": "**第三条教训（级联）**：慢/挂的 `backup` 进程**占着 `target\\release\\md_tools.exe`**",
-   "line": 1423,
+   "line": 1453,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1333,7 +1343,7 @@
   },
   "ce660e2b75cb": {
    "title": "📄 完整缺陷单（三次复现指纹、已排除 7 条、冷热对照表、修后实测）：",
-   "line": 1428,
+   "line": 1458,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1343,7 +1353,7 @@
   },
   "56a201ad21fa": {
    "title": "🔴 DuckLake 维护函数的**结果集必须抽干**，否则下一条语句炸（2026-10-16 实测两次）",
-   "line": 1431,
+   "line": 1461,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1353,7 +1363,7 @@
   },
   "e0ed0959528e": {
    "title": "🔴 `backup` 的 prune 被自己的看门狗误杀：快照打完了却天天 rc=1、**prune 六天没成功过一次**（2026-10-16 已修）",
-   "line": 1445,
+   "line": 1475,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/备份体检.py",
@@ -1363,7 +1373,7 @@
   },
   "86fa15e8c137": {
    "title": "**\"有进展计数器\"和\"每一步都喂它\"是两件事**：只要有一条**长时间阻塞调用**没喂计数器，",
-   "line": 1460,
+   "line": 1490,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1373,7 +1383,7 @@
   },
   "3b412e9a2287": {
    "title": "**杀在中途的位置决定后果**：停在\"收尾清理\"而不是\"落盘\"，所以数据没坏、只是清理永不完成 ——",
-   "line": 1462,
+   "line": 1492,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1383,7 +1393,7 @@
   },
   "114f429017b0": {
    "title": "**`process::exit` 绕过一切 `Drop`**（锁/临时文件/日志收尾）——本仓第三次踩（前两次见「日志未收尾」条）。",
-   "line": 1464,
+   "line": 1494,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1393,7 +1403,7 @@
   },
   "a5827bb22598": {
    "title": "**在\"逐条目删除\"这个写法之内，慢的根源是硬件不是代码**：实测 G: 所在物理盘（WDC WD30EZRZ 3TB HDD）",
-   "line": 1474,
+   "line": 1504,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1403,7 +1413,7 @@
   },
   "95fae7ec728d": {
    "title": "**它能拖死同盘的邻居**：`backup snapshot` 在同一块盘上要与删除抢 IOPS，",
-   "line": 1481,
+   "line": 1511,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1413,7 +1423,7 @@
   },
   "c755dbe9da46": {
    "title": "**`schtasks /Z`（跑完自删）在 `ONCE` 触发器下用不了**：报",
-   "line": 1484,
+   "line": 1514,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1423,7 +1433,7 @@
   },
   "ae692a299755": {
    "title": "**\"一次性任务\"必须有判据**：任务跑完就自删 ⇒ **\"任务在不在\"不再是恒定事实**，",
-   "line": 1489,
+   "line": 1519,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1433,7 +1443,7 @@
   },
   "87f06bcf49f6": {
    "title": "**产能必须算清楚再承诺**：稳态删除需求 ≈ **14 份/周**，周末两晚产能 ≈ **16 份/周末**",
-   "line": 1492,
+   "line": 1522,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1443,7 +1453,7 @@
   },
   "da8bb0df30b8": {
    "title": "🔴 「预算耗尽」后**逐项空转**：一个每小时白烧 36 分钟、连跑 4 次全超时的自动化（CRYPTO-BUDGET-01，**已修**）",
-   "line": 1512,
+   "line": 1542,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1453,7 +1463,7 @@
   },
   "411ab2b838e5": {
    "title": "**症状**：`A-data 加密机械`（每小时）每次都 `c1 加密日更（滚动续跑） rc=124 超时（>2400s）`，",
-   "line": 1515,
+   "line": 1545,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1463,7 +1473,7 @@
   },
   "b81b0355e334": {
    "title": "**第一层（易误判）**：日志尾巴全是 `✗ funding <SYM> 失败：取数超预算（240s）` ⇒ **看起来像源坏了**。",
-   "line": 1517,
+   "line": 1547,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1473,7 +1483,7 @@
   },
   "46e605e2291f": {
    "title": "**真因**：`HttpClient` 的预算是**每个数据集一个 240s 窗口**（`new_budget_window`），",
-   "line": 1520,
+   "line": 1550,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1483,7 +1493,7 @@
   },
   "3cd023cd53d1": {
    "title": "**修法（`_budget_gate`，语义未放宽）**：窗口耗尽 ⇒ **立刻停手**，剩余标的如实记成",
-   "line": 1526,
+   "line": 1556,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1493,7 +1503,7 @@
   },
   "67a1fdcc21d6": {
    "title": "**通用教训**：**\"失败\"与\"没轮到\"必须在产物里分开**。",
-   "line": 1538,
+   "line": 1568,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1503,7 +1513,7 @@
   },
   "f1b263969b63": {
    "title": "✅ **已解（2026-10-15，工单 §2 Q2 + Q9；老板 2026-10-14 22:45 已批）**：预算 **240 → 350s/集**",
-   "line": 1541,
+   "line": 1571,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1513,7 +1523,7 @@
   },
   "3bf4cfb76e70": {
    "title": "📄 留痕：`工作区\\期货链路修复_20261014\\_probe_crypto_log.py`（时序拆解）、",
-   "line": 1548,
+   "line": 1578,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1523,7 +1533,7 @@
   },
   "5cd64459ab2a": {
    "title": "🔴 一个\"什么都对却等了 12 分钟\"的门禁域：**不要用 `capture_output=True` 接子进程输出**（GATE-PIPE-20261014，**已改**）",
-   "line": 1551,
+   "line": 1581,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1533,7 +1543,7 @@
   },
   "582a220c1d6d": {
    "title": "**现象**：收尾门禁 `--fast` 跑了 **19.4 分钟**（常态 4.5 分钟），其中",
-   "line": 1554,
+   "line": 1584,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1543,7 +1553,7 @@
   },
   "0287d23ddc3c": {
    "title": "**卡住期间的硬事实**（四次采样一致）：门禁两个进程 **CPU≈0**、**没有任何子进程**；",
-   "line": 1556,
+   "line": 1586,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1553,7 +1563,7 @@
   },
   "a2524a782027": {
    "title": "**相关性**：杀一个**父进程已死**的孤儿 `md_tools backup auto`（PID 28400）后，",
-   "line": 1558,
+   "line": 1588,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1563,7 +1573,7 @@
   },
   "0d9d81c23255": {
    "title": "⚠️ **机理未证实，别照抄结论**：我第一反应是\"孤儿继承了门禁捕获的 stdout 管道，",
-   "line": 1560,
+   "line": 1590,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1573,7 +1583,7 @@
   },
   "fe9d7136289a": {
    "title": "**修法（不依赖机理）**：门禁跑域子进程改成**重定向到临时文件**（`tempfile.TemporaryFile()`），",
-   "line": 1565,
+   "line": 1595,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1583,7 +1593,7 @@
   },
   "58a98b4f1d75": {
    "title": "**通用教训**：**\"父进程只等子进程\"这个假设在\"子进程会 fire-and-forget 拉起后裔\"的系统里不成立**。",
-   "line": 1570,
+   "line": 1600,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1593,7 +1603,7 @@
   },
   "30c20300a1a4": {
    "title": "🔴 **同一条还有第二个受害者**：门禁 `--timeout` 缺省 1800s（半小时间隔），",
-   "line": 1573,
+   "line": 1603,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1603,7 +1613,7 @@
   },
   "c0b6e892eb2e": {
    "title": "DSH 定时任务：**直接改 `schedule.json` 不生效**（要动的是内存副本）",
-   "line": 1577,
+   "line": 1607,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1613,7 +1623,7 @@
   },
   "074a478f36e5": {
    "title": "**症状**：改完 `~/.dsh/storages/schedule.json`（删任务 / 改 prompt），**文件里确实变了**",
-   "line": 1579,
+   "line": 1609,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1623,7 +1633,7 @@
   },
   "9f6f301f81ee": {
    "title": "**根因**：DSH 主进程用的是**启动时加载的内存副本**（实测那个进程已连续运行 **8 天**），",
-   "line": 1582,
+   "line": 1612,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1633,7 +1643,7 @@
   },
   "7861286c4ab4": {
    "title": "**正解**：用**工具**改（它们同时更新内存与文件），**不要**手改 JSON。",
-   "line": 1585,
+   "line": 1615,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1643,7 +1653,7 @@
   },
   "dee676eb6d70": {
    "title": "**判据**：`日更自动化体检.py` 的 ④ 能核到（它直接读 `~/.dsh/storages/schedule.json` 的",
-   "line": 1593,
+   "line": 1623,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1653,7 +1663,7 @@
   },
   "958ff93cbfe4": {
    "title": "**自查口径**：任何\"改了配置但 GUI/行为没变\"的场景，先问一句 ——",
-   "line": 1595,
+   "line": 1625,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1663,7 +1673,7 @@
   },
   "8d8af8ec0144": {
    "title": "**同族（守卫 fail-open）**：`日更机械.py` 的并发守卫原实现靠扫描进程表判断\"有没有别的写方\"，",
-   "line": 1598,
+   "line": 1628,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1673,7 +1683,7 @@
   },
   "8aa2e0da6764": {
    "title": "编排器\"结论 PASS：成功 0 / 失败 0\"——**非关键步失败被静默降级**（2026-10-14 实测）",
-   "line": 1604,
+   "line": 1634,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/日更机械.py",
@@ -1683,7 +1693,7 @@
   },
   "2ab5e6f88c8c": {
    "title": "**症状**：`日更机械.py --phase crypto` 的 c1（加密日更）**真失败**（rc=1，DuckLake",
-   "line": 1606,
+   "line": 1636,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1693,7 +1703,7 @@
   },
   "4dd06df359ea": {
    "title": "**根因**（`日更机械.py` 归因）：`state = \"ok\" if rc == 0 else (\"warn\" if rc in (1,) and not crit else \"fail\")`",
-   "line": 1610,
+   "line": 1640,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1703,7 +1713,7 @@
   },
   "7ae8e42b0d8c": {
    "title": "**正解**：**`critical` 只决定\"下游跳不跳\"，不决定\"算不算失败\"**。现在口径：",
-   "line": 1614,
+   "line": 1644,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1713,7 +1723,7 @@
   },
   "32ba13ff971c": {
    "title": "**教训**：**\"降级\"必须留下痕迹**。任何 `warn` 档都要能回答\"它会不会让整轮报成功\"；",
-   "line": 1618,
+   "line": 1648,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1723,7 +1733,7 @@
   },
   "3eee18d805c6": {
    "title": "日志\"未收尾\"：`process::exit` 旁路 + 没有判据看得见它（2026-10-14 实测）",
-   "line": 1622,
+   "line": 1652,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1733,7 +1743,7 @@
   },
   "0d5ac6794c63": {
    "title": "**症状**：`logs\\` 里 `run.start` 写了、**没有 `run.finish`/`run.abort`** 的 run 稳定占 **8~10%**",
-   "line": 1624,
+   "line": 1654,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1743,7 +1753,7 @@
   },
   "43767b4a704b": {
    "title": "**根因两条**：① `md_tools` 有 15 处 `std::process::exit(...)`（kb/alpha/lake/status/backup），",
-   "line": 1626,
+   "line": 1656,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1753,7 +1763,7 @@
   },
   "f1d945600c47": {
    "title": "**正解**：① 15 处 exit 前补 `adata_log::finish(rc)`（幂等，退出码不变）；",
-   "line": 1629,
+   "line": 1659,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1763,7 +1773,7 @@
   },
   "582fe611ecd6": {
    "title": "⚠️ **口径细节（别踩）**：",
-   "line": 1632,
+   "line": 1662,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1773,7 +1783,7 @@
   },
   "806407940d8b": {
    "title": "**教训**：**\"进程起过、结果没落账\"本身就是事实**，日志系统如果看不见它，那它在系统里等于",
-   "line": 1638,
+   "line": 1668,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1783,7 +1793,7 @@
   },
   "d25f70de7999": {
    "title": "加密 15m/30m **历史不连续**（回填只做过局部）—— 别把它当\"丢数\"（2026-10-14 实测）",
-   "line": 1641,
+   "line": 1671,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1793,7 +1803,7 @@
   },
   "761ae2f40e66": {
    "title": "**症状**：门禁「加密域质检」C3 判红 `整天缺失（账本无据/ok）127 个`，例 `('1000PEPEUSDT','15m','2026-10-05')`；",
-   "line": 1643,
+   "line": 1673,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1803,7 +1813,7 @@
   },
   "bfd2b356ee5f": {
    "title": "**实测真相**（不是丢数）：`crypto.kline` 各周期覆盖天数差一个量级 ——",
-   "line": 1645,
+   "line": 1675,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1813,7 +1823,7 @@
   },
   "684d3fd4125a": {
    "title": "**机理**：`DEFAULT_FREQS` 含 15m ⇒ **2026-10-12 起日更在补 15m**，但**历史段从没回填过**；",
-   "line": 1650,
+   "line": 1680,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1823,7 +1833,7 @@
   },
   "770bec836b32": {
    "title": "**消费方须知**：**要用 15m/30m 做研究/回测，先查该标的该周期到底有多少天**",
-   "line": 1652,
+   "line": 1682,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1833,7 +1843,7 @@
   },
   "c4f37f5f4dc7": {
    "title": "**待决（不是缺陷，是工作量）**：C3 该按「回填覆盖声明」判，还是把 15m/30m 补到与 1m 同级",
-   "line": 1655,
+   "line": 1685,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1843,7 +1853,7 @@
   },
   "6e8b32e1f9eb": {
    "title": "日志「未收尾」里混着**被打断的批量子进程** —— 不是代码漏调 finish（2026-10-14 实测）",
-   "line": 1658,
+   "line": 1688,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1853,7 +1863,7 @@
   },
   "cb460bd27a5b": {
    "title": "**症状**：门禁「日志域质检」L7 判红：近 24h **889/13325** 个 run 未收尾（最高占比 7.7%），",
-   "line": 1660,
+   "line": 1690,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1863,7 +1873,7 @@
   },
   "d6051d8b3093": {
    "title": "**先别急着改代码**：实测（两天 2250 个 md_tools run）只有 162 个是单条记录，",
-   "line": 1662,
+   "line": 1692,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1873,7 +1883,7 @@
   },
   "2fd2b803e8ae": {
    "title": "**复现证伪**：`md_tools kb find <绝不可能命中的模式>`（走 kb.rs:5162 的",
-   "line": 1665,
+   "line": 1695,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1883,7 +1893,7 @@
   },
   "0531f45dd84f": {
    "title": "**判据局限（已登记 `REVIEW-2026-10-14-GATE-RED-01`）**：L7 只看「有没有 `run.finish`」，",
-   "line": 1669,
+   "line": 1699,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1893,7 +1903,7 @@
   },
   "89668fd18610": {
    "title": "⚠️ **不要再按「漏调 finish」去改 alpha/kb/lake/status/backup 里的 `process::exit`**",
-   "line": 1671,
+   "line": 1701,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1903,7 +1913,7 @@
   },
   "4a155b43fcc6": {
    "title": "编排器的 `--wait-writers` 缺省值必须 ≥ 单轮墙钟（2026-10-14 实测）",
-   "line": 1674,
+   "line": 1704,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1913,7 +1923,7 @@
   },
   "f7903571fcd0": {
    "title": "**症状**：加密机械**每小时**触发，但单轮 `--budget 1200` 的**墙钟可达 33 分钟**",
-   "line": 1676,
+   "line": 1706,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1923,7 +1933,7 @@
   },
   "8ffa5ddb3e65": {
    "title": "**正解**：`--wait-writers` 缺省 **900 → 2400s**，并把 c1 的步骤超时 1500 → 2400s",
-   "line": 1680,
+   "line": 1710,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1933,7 +1943,7 @@
   },
   "4bfddf4ffda9": {
    "title": "**判据（自查）**：**任何\"每 N 分钟/小时触发\"的任务，其单轮墙钟上限必须 < N**，",
-   "line": 1682,
+   "line": 1712,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1943,7 +1953,7 @@
   },
   "e25cbc31f7d8": {
    "title": "🚨 无界扫描撑爆内存 —— \"看起来只是查一下\"（2026-10-14 实测事故）",
-   "line": 1685,
+   "line": 1715,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/内存守卫.py",
@@ -1953,7 +1963,7 @@
   },
   "82363fc72e78": {
    "title": "**症状**：深度审查期间系统内存被打满（老板先发现\"一个子代理把内存撑爆了\"）。",
-   "line": 1687,
+   "line": 1717,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1963,7 +1973,7 @@
   },
   "8661ed3beabe": {
    "title": "**根因（命令原文，来自 `dsh_sessions\\轨迹\\`）**：一个证伪代理起了",
-   "line": 1688,
+   "line": 1718,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1973,7 +1983,7 @@
   },
   "b02beea50919": {
    "title": "**判据/正解**（2026-10-14 已落地，**全系统顶层约束**）：",
-   "line": 1696,
+   "line": 1726,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1983,7 +1993,7 @@
   },
   "4041e9b32883": {
    "title": "**教训**：**\"读文件\"的写法有内存量级差别** —— `read`/`grep` 是按需读，而",
-   "line": 1703,
+   "line": 1733,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -1993,7 +2003,7 @@
   },
   "2d77999cde24": {
    "title": "门禁\"卡住\"与\"慢\"分不开 ⇒ 无法诊断（2026-10-14 实测）",
-   "line": 1707,
+   "line": 1737,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2003,7 +2013,7 @@
   },
   "82f6e7cf36a1": {
    "title": "**症状**：门禁一次跑了 **22 分钟无输出、CPU 时间零增长**，被（我）判定为死锁并 kill。",
-   "line": 1709,
+   "line": 1739,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2013,7 +2023,7 @@
   },
   "093202b2450d": {
    "title": "**正解**：门禁加 `--timeout`（缺省 **1800s**），超时判 **rc=124** + 显式文案",
-   "line": 1713,
+   "line": 1743,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2023,7 +2033,7 @@
   },
   "0a58ba468272": {
    "title": "**教训**：**任何\"等一个子进程\"的编排器都必须有超时**；否则第一次遇到真卡死时，",
-   "line": 1715,
+   "line": 1745,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2033,7 +2043,7 @@
   },
   "67e09dc25ebc": {
    "title": "🚨 计划任务里打印 emoji ⇒ **GBK 编码崩栈**（2026-10-15 实测事故；先查 `sys.stdout.encoding`）",
-   "line": 1718,
+   "line": 1748,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/日志.py",
@@ -2043,7 +2053,7 @@
   },
   "a247a66f232f": {
    "title": "**症状**：`日更机械.py --with-lock` 撞上别人持锁、正要打印「⏳ 排队等锁」时整体崩掉：",
-   "line": 1720,
+   "line": 1750,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2053,7 +2063,7 @@
   },
   "25fd1e2edeb0": {
    "title": "**根因（本机实测，不是猜）**：Windows 计划任务的命令行是",
-   "line": 1723,
+   "line": 1753,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2063,7 +2073,7 @@
   },
   "58fa8b7fc65e": {
    "title": "**普适性**：`git status`/`echo` 那类\"本地跑没事\"的结论**不能外推**到计划任务 ——",
-   "line": 1729,
+   "line": 1759,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2073,7 +2083,7 @@
   },
   "e19658773f46": {
    "title": "**修法（脚本侧，一次到位）**：`main()` 第一行 `_force_utf8()` ——",
-   "line": 1731,
+   "line": 1761,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2083,7 +2093,7 @@
   },
   "b3fd1afe2bc3": {
    "title": "**判据（能红）**：`日更机械.py --self-test` 的 ⑦c 例 —— 造一个 GBK 的 `TextIOWrapper`，",
-   "line": 1734,
+   "line": 1764,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2093,7 +2103,7 @@
   },
   "9cfab1661ac9": {
    "title": "**怎么发现的**：修完 `⏳` 那处后，我对着已修好的那处问\"还有谁\" —— 正则扫",
-   "line": 1739,
+   "line": 1769,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2103,7 +2113,7 @@
   },
   "ff30c2bd9d40": {
    "title": "**当场实锤第二个**：`门禁可信度.py`（**门禁的一个域入口**）`main()` 里打印 `⇒`（`\\u21D2`）——",
-   "line": 1744,
+   "line": 1774,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2113,7 +2123,7 @@
   },
   "0352faca3a01": {
    "title": "**修法 = 公共设施，不是 21 处各打补丁**：",
-   "line": 1748,
+   "line": 1778,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2123,7 +2133,7 @@
   },
   "c6330b2e301d": {
    "title": "**教训（比这一条更普适）**：修完一个\"单点事故\"要**立刻问\"这是一处还是一类\"**并扫一遍 ——",
-   "line": 1755,
+   "line": 1785,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2133,7 +2143,7 @@
   },
   "c33b4bba1fb7": {
    "title": "⚠️ **还有一条同族**：`原始层质检.py` 在 stdout 被管道接管 + 控制台 GBK 时打印 `✓` 也会崩",
-   "line": 1759,
+   "line": 1789,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2143,7 +2153,7 @@
   },
   "0187c2720c2b": {
    "title": "🚨 「模块写了、没人调用」= 孤儿（2026-10-15 实测；打卡式交付的重灾区）",
-   "line": 1762,
+   "line": 1792,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/自检覆盖.py",
@@ -2153,7 +2163,7 @@
   },
   "e45acec44f87": {
    "title": "**症状**：`加密归档源.py` 落地了、自检 82 条全过、红例证明也过了 —— 但 `grep 加密归档源`",
-   "line": 1764,
+   "line": 1794,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2163,7 +2173,7 @@
   },
   "2f5b0b2cce27": {
    "title": "**为什么危险**：本仓的判据体系考的是「**跑了的东西对不对**」，考不到「**该跑的东西跑没跑**」。",
-   "line": 1767,
+   "line": 1797,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2173,7 +2183,7 @@
   },
   "80e3179b843e": {
    "title": "**自查手法（一行）**：新模块落地后 `grep <模块名> scripts\\v2` ⇒ **命中只有一个（它自己）就是孤儿**。",
-   "line": 1775,
+   "line": 1805,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2183,7 +2193,7 @@
   },
   "3e06de6f946b": {
    "title": "**修法**：把它挂进**载体**，且载体本身要有判据 —— 本仓两处：",
-   "line": 1777,
+   "line": 1807,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2193,7 +2203,7 @@
   },
   "0a893eef02c5": {
    "title": "**同族的另一种形态**：**状态文件放错位置** ⇒ 判据判红。2026-10-15 实测：分钟单位修正的台账",
-   "line": 1780,
+   "line": 1810,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2203,7 +2213,7 @@
   },
   "0639879f4b35": {
    "title": "编排器对不匹配的 `--only` 不 fail-fast（2026-10-14 实测 → ✅ **2026-10-22 已修**）",
-   "line": 1786,
+   "line": 1816,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/日更机械.py",
@@ -2213,7 +2223,7 @@
   },
   "ba633cf02d48": {
    "title": "**原症状（2026-10-14）**：为验证\"内存自检在真跑路径生效\"，我跑 `日更机械.py --phase crypto --only zzz-none`",
-   "line": 1789,
+   "line": 1819,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2223,7 +2233,7 @@
   },
   "f36ac0f750ad": {
    "title": "**🔴 2026-10-19 复核：上面那个风险已经不存在了，但\"不 fail-fast\"仍然成立 —— 症状换成了\"静默空跑报 PASS\"**：",
-   "line": 1792,
+   "line": 1822,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2233,7 +2243,7 @@
   },
   "dde88828310d": {
    "title": "✅ **2026-10-22 已修**：抽出纯函数 `only_unmatched(only, step_ids)`，`main()` 在构建完步骤后判",
-   "line": 1797,
+   "line": 1827,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2243,7 +2253,7 @@
   },
   "91963f5ce33a": {
    "title": "🔴 Windows 上「同一文件 + 追加打开 + 单次 write」**不原子**（2026-10-17 实测；写日志/写台账/并发追加都适用）",
-   "line": 1804,
+   "line": 1834,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2253,7 +2263,7 @@
   },
   "a8db04cacb46": {
    "title": "任何「多进程写同一台账/状态文件」的设计都要先问：**谁保证一条记录不被撕开？** 答不出来就改成单写者 + 合并；",
-   "line": 1831,
+   "line": 1861,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2263,7 +2273,7 @@
   },
   "dd556bbc24c1": {
    "title": "「不加锁 + 单次 write」在 **Linux 上通常成立**（`O_APPEND` 是原子追加），**在 Windows 上不成立** ⇒ 跨平台代码不能照抄 Linux 经验；",
-   "line": 1832,
+   "line": 1862,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2273,7 +2283,7 @@
   },
   "572b871c1106": {
    "title": "判据要能**看见**坏行：门禁 L2 的「按 `run_id` 分组 + seq 恰好 1..N」正是为此（粘连/丢失都会红）。",
-   "line": 1833,
+   "line": 1863,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2283,7 +2293,7 @@
   },
   "7808ab7e427e": {
    "title": "🔴 上面那条的**下一层**：光「每进程一个段」还不够 —— 封口/压缩侧还会撞三个并发坑（2026-10-22 事故、2026-10-23 修；DEF-20261022-23 / DEF-20261017-05）",
-   "line": 1836,
+   "line": 1866,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2293,7 +2303,7 @@
   },
   "969187b29a6c": {
    "title": "🚨 判据的「跳过规则」太粗 ⇒ **判据失明**（2026-10-18 实测事故，产线停更半天）",
-   "line": 1872,
+   "line": 1902,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/未定义名检查.py",
@@ -2303,7 +2313,7 @@
   },
   "f2daf231ea52": {
    "title": "🔴 **判据的「跳过/豁免」比判据本身更危险** —— 它对\"哪些东西不被检查\"做了决定，",
-   "line": 1903,
+   "line": 1933,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2313,7 +2323,7 @@
   },
   "c2b6b530cf29": {
    "title": "🔴 **`edit` 工具改代码时，`old_string` 不要只取「函数签名那一行」** —— 取一行、还一行，",
-   "line": 1906,
+   "line": 1936,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2323,7 +2333,7 @@
   },
   "c97309a8e792": {
    "title": "🔴 **「自检里写 `globals()`」会把自己的产线文件踢出静态覆盖** —— 自检代码要用不触发",
-   "line": 1910,
+   "line": 1940,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2333,7 +2343,7 @@
   },
   "08b92baad33e": {
    "title": "🚨 同一个 `NameError` 家族的**第二次**：判据既「顺序盲」又「覆盖盲」⇒ 实盘信号台整体不可导入（2026-10-18 实测，已修 + 已补域）",
-   "line": 1914,
+   "line": 1944,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/模块级引用顺序检查.py",
@@ -2343,7 +2353,7 @@
   },
   "07e978885b5e": {
    "title": "🔴 **「名字定义过」≠「名字定义得够早」** —— 静态检查里凡是拿**集合**做判定的（绑定集、",
-   "line": 1945,
+   "line": 1975,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2353,7 +2363,7 @@
   },
   "ece810938b5f": {
    "title": "🔴 **判据的 `--path` 就是它的覆盖面** —— 新加目录/新加应用（`apps\\live`、`apps\\sim_train`、",
-   "line": 1947,
+   "line": 1977,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2363,7 +2373,7 @@
   },
   "ea2d3e2ac4d4": {
    "title": "🔴 **假红和漏报一样伤**：首版判据把「分支体内绑定」「推导式作用域内绑定」判成红",
-   "line": 1949,
+   "line": 1979,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2373,7 +2383,7 @@
   },
   "69d3cf9f6760": {
    "title": "判据的「结论列」会被 stderr 顶掉（2026-10-18 实测，包 F）",
-   "line": 1955,
+   "line": 1985,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/文本完整性.py",
@@ -2383,7 +2393,7 @@
   },
   "2ffb1fee8256": {
    "title": "🚨 另一个会话正在 `build --release` 时，跑 `md_tools.exe` 会拿到 `0xC0000135`（DLL 缺失）/ `0xC0000142`（初始化失败）（2026-10-20 实测）",
-   "line": 1976,
+   "line": 2006,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2393,7 +2403,7 @@
   },
   "e7e5b00ac29f": {
    "title": "🚨 用非 raw 字符串拼 Windows 路径 ⇒ `\\v` 变**垂直制表符**，一行被劈成两行、而 `py_compile` 照样通过（2026-10-20 实测，差点交付）",
-   "line": 1987,
+   "line": 2017,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/文本完整性.py",
@@ -2403,7 +2413,7 @@
   },
   "12a6552f876a": {
    "title": "🚨 argparse 的 `help` 里写裸 `%` ⇒ `--help` 直接崩（2026-10-20 实测，门禁「CLI 契约」F5 抓到）",
-   "line": 2018,
+   "line": 2048,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2413,7 +2423,7 @@
   },
   "7c5a43e8623f": {
    "title": "🚨 `schtasks` 在 **Python 子进程**里 rc=1（`ERROR: The system cannot find the path specified.`），而 pwsh 直跑正常（2026-10-2",
-   "line": 2041,
+   "line": 2071,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2423,7 +2433,7 @@
   },
   "81fc9f363299": {
    "title": "🔴 2026-10-21 补充：**已定位并已根治** —— 「工作区内启动的进程」写不进 D 盘（按镜像路径判定），**不是杀软**",
-   "line": 2059,
+   "line": 2089,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2433,7 +2443,7 @@
   },
   "d18b93f369dc": {
    "title": "‼️ 时间维度（2026-10-21 补测：这条规则**不是全时段恒定**）",
-   "line": 2127,
+   "line": 2157,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2443,7 +2453,7 @@
   },
   "bb446a8d22a0": {
    "title": "✅ 根治（2026-10-21，老板拍板\"一次性提权\"，已验）",
-   "line": 2138,
+   "line": 2168,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2453,7 +2463,7 @@
   },
   "13349d745928": {
    "title": "🚨 `link.exe` 报 `LNK1104` 打不开 `%TEMP%\\lnk{...}.tmp`（2026-10-20 实测）",
-   "line": 2160,
+   "line": 2190,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2463,7 +2473,7 @@
   },
   "eaaecddf6f6f": {
    "title": "🚨 「同一策略跑两次比 decisions sha256」在**并行 FP 求和**下恒红；活数据上更不可比（2026-10-22 实测）",
-   "line": 2184,
+   "line": 2214,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2473,7 +2483,7 @@
   },
   "5bfbca8c88f5": {
    "title": "🚨 临时目录被建进**仓根**（`mkdtemp()` 静默回落到 cwd）—— 2026-10-22 机制已修",
-   "line": 2223,
+   "line": 2253,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2483,7 +2493,7 @@
   },
   "68fd754512af": {
    "title": "🚨 用 `trades.json` 回放账本时只认 `open`/`close` ⇒ 带 `increase`/`reduce` 的 run 失真 10 倍（2026-10-23 实测，DEF-20261022-21）",
-   "line": 2253,
+   "line": 2283,
    "kind": "header",
    "status": "KNOW",
    "carrier": "工作区/缺陷复核_20261023/_netbeta_state.py",
@@ -2493,7 +2503,7 @@
   },
   "097a1bdc32f4": {
    "title": "🚨 用 `trades.json` 复算加密资金费时**拿开仓价当名义额** ⇒ 与引擎差 6~30 倍，还以为是引擎符号写反了（2026-10-23 实测，DEF-20261022-20）",
-   "line": 2275,
+   "line": 2305,
    "kind": "header",
    "status": "KNOW",
    "carrier": "crates/sim_core/src/pf_crypto.rs",
@@ -2503,7 +2513,7 @@
   },
   "57c14b1c27d8": {
    "title": "🚨 只读 stdout 去消费 `md_tools` 的**人读视图** ⇒ 拿到\"空流\"，不是\"命令没干活\"（2026-10-16 出单、2026-10-23 写死，DEF-20261016-01）",
-   "line": 2303,
+   "line": 2333,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2513,7 +2523,7 @@
   },
   "ce3400da2f50": {
    "title": "要**人读**输出 ⇒ `2>&1`（重定向顺序：`2>&1` 必须写在 `>` 之后才有效）或显式读 stderr；",
-   "line": 2324,
+   "line": 2354,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2523,7 +2533,7 @@
   },
   "472934dfab8f": {
    "title": "要**机器**消费 ⇒ `--json` 并只解析 stdout **末行**；",
-   "line": 2325,
+   "line": 2355,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2533,7 +2543,7 @@
   },
   "26db119d7d22": {
    "title": "⚠️ **Python 子进程是相反口径**：`subprocess.run(..., capture_output=True)` 里 `.stdout` 只有信封、",
-   "line": 2326,
+   "line": 2356,
    "kind": "entry",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2543,7 +2553,7 @@
   },
   "38be0f485d4d": {
    "title": "🚨 `.auto.lock` 判\"陈旧\"只看文件 mtime、不看持有者死活 ⇒ 活着的写者被判死、锁被抢、并发快照（2026-10-20 事故根因，2026-10-23 修）",
-   "line": 2332,
+   "line": 2362,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2553,7 +2563,7 @@
   },
   "0d7acc17d38a": {
    "title": "🚨 加密引擎逐 bar 次序：**强平抢在「当根开盘撮合」之前** ⇒ 杠杆回撤被系统性放大（DEF-20261024-02，2026-10-24）",
-   "line": 2360,
+   "line": 2390,
    "kind": "header",
    "status": "FIXED",
    "carrier": "apps/strategy_rs/src/engine_crypto.rs",
@@ -2563,7 +2573,7 @@
   },
   "ba59ed15007f": {
    "title": "陷阱：多 Agent 共用一个工作树时，`git commit --amend` 会**改掉别人的提交**",
-   "line": 2395,
+   "line": 2425,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2573,7 +2583,7 @@
   },
   "703680d67745": {
    "title": "变体：`git commit -a` / `git add -A` 会把**队友未提交的改动**一起卷走（2026-10-28 实测）",
-   "line": 2417,
+   "line": 2447,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2583,7 +2593,7 @@
   },
   "aa010c2d2798": {
    "title": "两阶段落地（`--raw-only` / `--from-raw`）的窗口口径必须**逐字一致**",
-   "line": 2432,
+   "line": 2462,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
@@ -2593,7 +2603,7 @@
   },
   "07202ca2b02b": {
    "title": "🚨 对拍「两边都没信号」= **假绿**，不是一致（2026-10-28 实测，P3/P4 落地时自查抓到）",
-   "line": 2464,
+   "line": 2494,
    "kind": "header",
    "status": "FIXED",
    "carrier": "apps/live_crypto/deploy.py",
@@ -2603,7 +2613,7 @@
   },
   "a5394f522ca2": {
    "title": "🚨 策略指针坏了**不许回落环境变量**（2026-10-28，与\"悄悄跑成另一支\"同型）",
-   "line": 2483,
+   "line": 2513,
    "kind": "header",
    "status": "FIXED",
    "carrier": "apps/live_crypto/active.py",
@@ -2613,7 +2623,7 @@
   },
   "4ca1c44250a0": {
    "title": "🚨 `ADATA_CRYPTO_STRATEGY_FILE` 会把\"活跃指针\"架空（2026-10-28 验收 D2，已修）",
-   "line": 2498,
+   "line": 2528,
    "kind": "header",
    "status": "FIXED",
    "carrier": "apps/live_core/scheduler.py",
@@ -2623,7 +2633,7 @@
   },
   "2a6eb34d58cb": {
    "title": "🚨 驱动脚本 `while p.poll() is None: sleep(0.3)` 会**永远转下去**（2026-10-25 事故，2026-10-28 清出）",
-   "line": 2516,
+   "line": 2546,
    "kind": "header",
    "status": "FIXED",
    "carrier": "scripts/v2/质检/孤儿进程.py",
@@ -2633,7 +2643,7 @@
   },
   "260e90c06893": {
    "title": "🚨 改了\"输入来源\"要扫**下游是否还在用旧入参**（2026-10-28 线上回归，DEF-20261028-07）",
-   "line": 2544,
+   "line": 2574,
    "kind": "header",
    "status": "FIXED",
    "carrier": "apps/live_crypto/magic.py",

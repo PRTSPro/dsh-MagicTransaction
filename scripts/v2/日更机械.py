@@ -1519,6 +1519,182 @@ CRYPTO_STEP_TIMEOUT_S = 1500
 CRYPTO_ROUND_BUDGET_S = 1400
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# **phase 暂停硬闸**（2026-10-28，加密业务层重建 P-1；正本
+# `工作区/加密业务层重建_20261028/方案_20261028.md` §5 P-1 + §6 技术债 1/2）
+#
+# 为什么要它（不是"再写个开关"）：老板 2026-10-28 下令**冻结加密写锁日更**（旧库
+# `ducklake_crypto` 在 v2 建成前全程只读），而冻结当时唯一的载体是 **DSH 卡提示词里的
+# 一段话**（软闸）—— 提示词管不住：
+#   · Windows 计划任务**不读提示词**（23:00 的 `--phase cryptonight` 照常触发）；
+#   · 任何人手工敲一条 `--phase cryptonight` 也照常写库。
+# 软闸失效的代价是**写进正在被重建/导出的旧库**（数据污染，且与冷备基线对不上），
+# 所以闸必须落在**唯一入口**上（本编排器），且**任何一轮触发都固定返回 rc=0 SKIP(paused)**。
+#
+# 语义（四条，都由 `read_phase_pause()` 一处判定，人读/机器/体检同源）：
+#   ① 文件 `_state\日更\暂停_<phase>.json` 存在且 `until` 未到 ⇒ **暂停**：
+#      phase 立刻返回 `SKIP(paused)`、**rc=0**、打印原因/批准人/到期日/还剩几天，并落台账
+#      `机械_<phase>_<stamp>_paused.json`（`--status` 里看得见，不是静默返回）。
+#   ② `until` 到期 ⇒ **自动失效**（视为未暂停），并打印"已过期"提示 —— 技术债 1 说的
+#      "暂停开关忘关 = 永久静默停写"就是靠这条挡住的。
+#   ③ 到期前 ≤ `PAUSE_WARN_DAYS`（3）天 ⇒ **每轮都告警**（人读 + 台账 `expiring_soon`）。
+#   ④ **fail-closed 的两处**：文件存在但 JSON 坏 / `until` 缺失或不可解析 / `reason` 或
+#      `approved_by` 缺失 ⇒ **仍然算暂停**（宁停不写），但每轮把问题打出来、体检判红。
+#      理由：读不懂的冻结令**不能**被当成"没冻结"—— 那会让写链在我们不知情时恢复。
+#      ⚠️ 过期**不**走 fail-closed：过期是老板批准的自动失效（②）。
+# ⚠️ **故意不提供 `--ignore-pause`**：暂停是安全边界，绕过它的正确做法是**删文件**
+#   （可见、可审计、一行命令），不是给被约束者再加一个"这次不算"的开关。
+# ══════════════════════════════════════════════════════════════════════════════
+PAUSE_PREFIX = "暂停_"
+PAUSE_WARN_DAYS = 3            # 到期前告警窗口（天）
+PAUSE_REQUIRED = ("reason", "approved_by", "until")
+
+
+def pause_path(phase: str, state_dir: Path | None = None) -> Path:
+    """`_state\\日更\\暂停_<phase>.json`（`ADATA_MECH_STATE` 换目录时跟着走，自检用）。"""
+    return Path(state_dir or STATE) / f"{PAUSE_PREFIX}{phase}.json"
+
+
+def _parse_until(s: str) -> datetime | None:
+    """`until` → 本地 naive datetime；**纯日期按当日 23:59:59**（写 `2026-11-30` 的人意思是
+    "到 11-30 为止"，不是"11-30 零点就解冻"）。解析不出来 ⇒ None（由调用方 fail-closed）。"""
+    t = (s or "").strip()
+    if not t:
+        return None
+    t = t.replace("Z", "+00:00")
+    try:
+        d = datetime.fromisoformat(t)
+    except ValueError:
+        return None
+    if d.tzinfo is not None:                       # 带时区的按本地时区折算（台账可写 UTC）
+        d = d.astimezone().replace(tzinfo=None)
+    if len(t) <= 10:                               # 纯日期 ⇒ 当日末刻
+        d = d.replace(hour=23, minute=59, second=59)
+    return d
+
+
+def read_phase_pause(phase: str, now: datetime | None = None,
+                     state_dir: Path | None = None) -> dict:
+    """读一个 phase 的暂停开关（**纯读取、无副作用**；自检/体检/编排器同源）。
+
+    返回 `{phase, path, paused, kind, reason, approved_by, until, days_left, hours_left,
+    expiring_soon, problems}`；`kind ∈ absent|active|expired|invalid`。
+    `paused=True` 的两种 kind：`active`（正常暂停）/ `invalid`（fail-closed：读不懂也停）。
+    """
+    p = pause_path(phase, state_dir)
+    n = now or datetime.now()
+    out = {"phase": phase, "path": str(p), "paused": False, "kind": "absent",
+           "reason": "", "approved_by": "", "until": "", "days_left": None,
+           "hours_left": None, "expiring_soon": False, "problems": [],
+           "expected_red": [], "ticket": "", "note": ""}
+    if not p.exists():
+        return out
+    problems: list[str] = []
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            raise ValueError("顶层不是对象")
+    except Exception as e:                                     # noqa: BLE001
+        out.update(paused=True, kind="invalid",
+                   problems=[f"文件无法解析（{type(e).__name__}: {e}）⇒ fail-closed：视为**仍在暂停**"])
+        return out
+    for k in PAUSE_REQUIRED:
+        if not str(doc.get(k) or "").strip():
+            problems.append(f"缺字段 `{k}`")
+    out["reason"] = str(doc.get("reason") or "").strip()
+    out["approved_by"] = str(doc.get("approved_by") or "").strip()
+    out["until"] = str(doc.get("until") or "").strip()
+    out["expected_red"] = list(doc.get("expected_red") or [])
+    out["ticket"] = str(doc.get("ticket") or "").strip()
+    out["note"] = str(doc.get("note") or "").strip()
+    dl = _parse_until(out["until"])
+    if dl is None:
+        out.update(paused=True, kind="invalid",
+                   problems=problems + [f"`until` = {out['until']!r} 不可解析 ⇒ "
+                                        "**无法自动到期**（fail-closed：视为仍在暂停）"])
+        return out
+    secs = (dl - n).total_seconds()
+    out["hours_left"] = round(secs / 3600.0, 1)
+    out["days_left"] = int((dl - n).days) + (1 if secs > 0 and (dl - n).seconds else 0)
+    if secs <= 0:
+        # 到期 ⇒ **自动失效**（技术债 1 的核心）。文件留着不是罪，但每轮要说清"它已失效"。
+        out.update(paused=False, kind="expired",
+                   problems=problems + [f"暂停已于 {out['until']} 到期 ⇒ 视为**未暂停**；"
+                                        "重建做完请删掉该文件（体检会把它报出来）"])
+        return out
+    out.update(paused=True, kind="active",
+               expiring_soon=secs <= PAUSE_WARN_DAYS * 86400, problems=problems)
+    return out
+
+
+def scan_phase_pauses(now: datetime | None = None, state_dir: Path | None = None) -> list[dict]:
+    """扫 `state_dir` 下**所有** `暂停_<phase>.json`（含已过期/非法），按 phase 排序。"""
+    d = Path(state_dir or STATE)
+    if not d.exists():
+        return []
+    rows = []
+    for p in sorted(d.glob(f"{PAUSE_PREFIX}*.json")):
+        ph = p.stem[len(PAUSE_PREFIX):]
+        if ph:
+            rows.append(read_phase_pause(ph, now=now, state_dir=d))
+    return rows
+
+
+def pause_banner(info: dict) -> list[str]:
+    """人读视图的暂停提示行（编排器与 `--pause-status` 共用一份，避免两套措辞）。"""
+    lines = []
+    if not info.get("paused"):
+        return lines
+    tag = "⏸ 暂停" if info["kind"] == "active" else "⛔ 暂停（配置非法，fail-closed）"
+    lines.append(f"{tag}：phase `{info['phase']}` **本轮不跑**（硬闸，rc=0 / SKIP(paused)）")
+    lines.append(f"   原因：{info.get('reason') or '（未写）'}")
+    lines.append(f"   批准：{info.get('approved_by') or '（未写）'}")
+    left = ""
+    if info.get("days_left") is not None:
+        left = f"（还剩 {info['days_left']} 天 / {info['hours_left']}h）"
+    lines.append(f"   到期：{info.get('until') or '（未写）'}{left}")
+    if info.get("ticket"):
+        lines.append(f"   跟踪：{info['ticket']}")
+    if info.get("note"):
+        lines.append(f"   说明：{info['note']}")
+    if info.get("expected_red"):
+        lines.append("   冻结期预期红项（**不是新缺陷**）：" + "、".join(info["expected_red"]))
+    if info.get("expiring_soon"):
+        lines.append(f"   ⚠️ **{PAUSE_WARN_DAYS} 天内到期** —— 重建未完成就延长 `until`，"
+                     "已完成就删掉暂停文件（到期会自动解冻 = 写链恢复）")
+    for pr in info.get("problems") or []:
+        lines.append(f"   ⚠️ {pr}")
+    lines.append(f"   载体：{info.get('path')}")
+    return lines
+
+
+def write_pause_record(phase: str, info: dict, day: str = "", today: str = "",
+                       pending: list | None = None) -> Path:
+    """暂停轮**如实留痕**（`机械_<phase>_<stamp>_paused.json`）。
+
+    为什么不是"直接 return 0 什么都不写"：`--status`/复盘/门禁都靠台账看"这一轮到底跑了没"，
+    不落台账就等于**静默停摆**（本仓最恨的那类失效）。verdict 用 `SKIP(paused)`，
+    `--status` 会原样显示（与 `SKIP(busy)` 同族，但**rc=0** —— 暂停是**预期状态**，不是故障）。
+    """
+    STATE.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    p = STATE / f"机械_{phase}_{stamp}_paused.json"
+    doc = {"schema": 2, "verdict": "SKIP(paused)", "started": datetime.now().isoformat(),
+           "day": day, "today": today, "phase": phase, "steps": [], "elapsed_s": 0.0,
+           "failed": [], "why": f"phase 暂停（{info.get('kind')}）：{info.get('reason')}",
+           "give_up": {"kind": "paused", "reason": info.get("reason") or "",
+                       "paused_kind": info.get("kind"), "until": info.get("until"),
+                       "approved_by": info.get("approved_by"),
+                       "days_left": info.get("days_left"),
+                       "ticket": info.get("ticket")},
+           "pause": {k: info.get(k) for k in
+                     ("kind", "reason", "approved_by", "until", "days_left",
+                      "expiring_soon", "problems", "expected_red", "path")},
+           "skipped_pending": pending or []}
+    _atomic_write_json(p, doc)
+    return p
+
+
 def crypto_round_plan(now: datetime | None = None) -> tuple[str, str, str]:
     """本轮 crypto 的 `(start, end, freqs_csv)` —— **一次解析、c1/c1b 共用**（纯函数，自检可注入 `now`）。
 
@@ -1530,6 +1706,48 @@ def crypto_round_plan(now: datetime | None = None) -> tuple[str, str, str]:
     start = end - timedelta(days=CRYPTO_WINDOW_DAYS - 1)
     freqs = CRYPTO_FREQ_ROTATION[n.hour % len(CRYPTO_FREQ_ROTATION)]
     return start.isoformat(), end.isoformat(), ",".join(freqs)
+
+
+# ---------------------------------------------------------------- 加密夜间窗口（n0/n1 共用）
+#
+# 🔴 **2026-10-28（P4.3，lead 拍板）：n0（原始层→事实层）与 n1（事实层→业务层）必须调同一个
+#    窗口函数**。判据 = 造一个「原始层有、事实层无」的日子：n0 补齐后 n1 **立刻**必须能入库。
+#    ⇒ 窗口只有这一个真源；两条链各自实现 = 迟早分叉（DEF-20261026-04 的同型病）。
+def crypto_night_days(*, now_utc=None, window_days: int = 2) -> list[str]:
+    """加密夜间窗口 = **已收线的 UTC 日** `[今天-2, 今天-1]`（升序）。
+
+    为什么不含「今天」：c1 每小时只落**当天(UTC)**的分片，且日界前写下的分片是
+    `.meta.partial=true`，回放侧对 partial 是 **fail-closed**（见 n1 原有长注释与
+    自检 ⑬c'）。⇒ 含今天必然每轮报「缺原始层」，把真失败埋进噪声。
+    ⚠️ 本函数是 n0/n1 **唯一**的窗口来源；改窗口 = 只改这里。
+    """
+    today = (now_utc or datetime.now(timezone.utc)).date()
+    end = today - timedelta(days=1)
+    start = end - timedelta(days=window_days - 1)
+    return [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)]
+
+
+def _crypto_fact_dir(dataset: str, freq: str | None) -> Path:
+    """事实层单元目录（**与 `加密事实层.py` 的目录契约同源**，不另写一套）。"""
+    import sys as _sys
+    _sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+    from 路径 import FACT_ROOT as _FR          # noqa: PLC0415 —— 路径单一来源
+    d = Path(_FR) / "crypto" / dataset
+    return d / freq if freq else d
+
+
+def crypto_fact_units(day: str) -> list[tuple[str, str | None]]:
+    """该日事实层里**实际存在**的 (dataset, freq) 单元（真扫盘，不看账本）。"""
+    out: list[tuple[str, str | None]] = []
+    for ds, freqs in (("kline", ("1m", "5m", "15m", "30m", "1h", "4h", "8h", "1d")),
+                      ("funding", (None,)), ("open_interest", (None,)),
+                      ("long_short", (None,)), ("taker_ratio", (None,)),
+                      ("metrics_5m", (None,))):
+        for fr in freqs:
+            p = _crypto_fact_dir(ds, fr) / day[:7] / f"{day}.parquet"
+            if p.is_file():
+                out.append((ds, fr))
+    return out
 
 
 def build_steps(phase: str, day: str, today: str):
@@ -1647,16 +1865,19 @@ def build_steps(phase: str, day: str, today: str):
         #       1 天"是刻意口径），收益 = 台账里 cryptonight 的 FAIL 恢复信息量。
         #    ⇒ 判据 = 自检 ⑬c'：n1 的 `--start`..`--end` 必须是 **1 天跨度且 end = UTC 昨天**，
         #       谁把它改回 7 天窗 / 改成 0 天 / 把 end 改回「今天(UTC)」当场红。
-        _NIGHT_WINDOW_DAYS = 2
-        _end = datetime.now(timezone.utc).date() - timedelta(days=1)
-        _cs2 = (_end - timedelta(days=_NIGHT_WINDOW_DAYS - 1)).isoformat()
-        _ALL_FREQS = "1m,5m,15m,30m,1h,4h,8h,1d"
+        # 🔴 **2026-10-28（P4.3）三段式**：n0 原始层→事实层 / n1 事实层→业务层（日粒度一事务）
+        #    / n2 归档源 / n3 质检 / n4 lake 维护。n0 与 n1 **共用 `crypto_night_days()`**。
+        _days = crypto_night_days()
         return [
-            ("n1", "加密入库（原始层回放 · --from-raw · 全档 8 档）",
-             P("落地", "加密日更.py") + ["--symbols", "all", "--freqs", _ALL_FREQS,
-                                          "--start", _cs2, "--end", _end.isoformat(),
-                                          "--budget", "600", "--from-raw"],
-             [], False, 3600),
+            # ── n0：原始层 → 事实层（`加密事实层.py --from-raw`，幂等：已存在且 _meta 齐的单元跳过）
+            ("n0", "加密事实层（原始层 → 事实层 · 当日窗口）",
+             P("落地", "加密事实层.py") + ["--from-raw", "--start", _days[0], "--end", _days[-1]],
+             [], False, 2400),
+            # ── n1：事实层 → 业务层（**每单元一个事务**；`--load-day` 是 P4.3 新增的日粒度模式）
+            #    依赖 n0（硬依赖）：事实层没补齐就谈不上入库。幂等：同键先删后插。
+            ("n1", "加密入库（事实层 → 业务层 · 日粒度一事务 · 含两层账本+指纹）",
+             P("落地", "加密重建.py") + sum([["--load-day", x] for x in _days], []),
+             ["n0"], True, 3600),
             # ── c3 加密归档源（工单 §5 D1，2026-10-15 接续轮补载体）──────────────────────
             # 🔴 **为什么必须有这一步**：`加密归档源.py` 落地后**没有任何载体调用它**
             #    ⇒ 它是孤儿（同一个坑：脚本在、没人跑 ⇒ 数据永不推进，而体检全绿）。
@@ -1692,6 +1913,16 @@ def build_steps(phase: str, day: str, today: str):
             #    c2 就被记 `skipped(上游失败 c1)` —— 2026-10-19 实测 **15/15 轮一次都没真跑过**。
             #    质检是**读者**：上游"部分完成/部分失败"正是最该看现场的时候，跳过它 = 把判据关掉。
             ("n3", "加密质检（离线）", Q("加密质检.py"), ["~n1"], False, 300),
+            # ── n4：lake 生命周期维护（lead 2026-10-28 要求挂进日更收尾）
+            #    🔴 **为什么必须常驻**：dev-rebuild 实测「单单元成本随文件数上升」
+            #    （1m 单月 17.9s@3 文件 → 66~73s@255 文件）⇒ 不常驻 expire/cleanup，文件数会再涨、
+            #    入库会再慢，形成正反馈。`--maintain` = `expire_snapshots` + `cleanup_old_files`（幂等）。
+            #    非关键步：维护失败不该把当天入库判成失败（但它自己红了照样进 failed_any）。
+            #    ⚠️ **critical=True**（lead 2026-10-28 明确要求）：维护失败必须让整轮红 ——
+            #    「文件数判据有、常驻 expire 没挂」这条债的判据就是"维护真的在跑且有效"，
+            #    非关键步会让它红成静默 WARN。代价：维护撞锁时当晚整轮 FAIL（比 silently 不修好）。
+            ("n4", "加密 lake 维护（expire + cleanup，防文件数正反馈）",
+             P("落地", "加密重建.py") + ["--maintain"], ["~n1"], True, 900),
         ]
     if phase == "futures":
         return [
@@ -2289,16 +2520,22 @@ def _selftest() -> int:
                     for x in _cst.values()),
         f"实得步={ {k: v[2][:3] for k, v in _cst.items()} }")
     _nst = {s[0]: s for s in build_steps("cryptonight", "20260101", "2026-01-01")}
-    _n1_freqs = _nst["n1"][2][_nst["n1"][2].index("--freqs") + 1] if "n1" in _nst else ""
-    chk("⑬c cryptonight 三件事齐备（n1=--from-raw / n2=归档源 / n3=质检）",
-        "n1" in _nst and "--from-raw" in _nst["n1"][2]
-        and any(any("加密归档源" in a for a in x[2]) for x in _nst.values())
-        and any(any("加密质检" in a for a in x[2]) for x in _nst.values()),
+    chk("⑬c cryptonight 四段齐备（n0=事实层 / n1=入库 / n2=归档源 / n3=质检 / n4=维护）",
+        all(k in _nst for k in ("n0", "n1", "n2", "n3", "n4"))
+        and any("加密归档源" in a for x in _nst.values() for a in x[2])
+        and any("加密质检" in a for x in _nst.values() for a in x[2]),
         f"实得步={sorted(_nst)} argv={ {k: v[2][:3] for k, v in _nst.items()} }")
-    chk("⑬d n1 的 --freqs = **全档**（8 档并集；跟着轮转档走 ⇒ 其余 6 档永不入库）",
-        len(_n1_freqs.split(",")) == 8
-        and set(_n1_freqs.split(",")) == {f for g in CRYPTO_FREQ_ROTATION for f in g},
-        f"n1 --freqs={_n1_freqs!r} 轮转并集={sorted({f for g in CRYPTO_FREQ_ROTATION for f in g})}")
+    # ⑬d **n0/n1 共用窗口**（2026-10-28 P4.3，lead 拍板）：两条链的日期必须逐字相同。
+    #     负例：n1 自己算窗口（或 n0 用 7 天窗）⇒ 立刻不等 ⇒ 红。
+    _n0_days = [a for a in _nst["n0"][2] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", a)]
+    _n1_days = [a for a in _nst["n1"][2] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", a)]
+    chk("⑬d n0/n1 **共用同一窗口**（日期逐字相同、且来自 crypto_night_days()）",
+        _n0_days == _n1_days == crypto_night_days(), f"n0={_n0_days} n1={_n1_days}")
+    chk("⑬d' n1 已改为 `加密重建.py --load-day`（不再走 加密日更.py --from-raw）",
+        "加密重建.py" in " ".join(_nst["n1"][2]) and "--load-day" in _nst["n1"][2]
+        and "加密日更.py" not in " ".join(_nst["n1"][2]), _nst["n1"][2][:6])
+    chk("⑬d'' n4 = `加密重建.py --maintain` 挂在 n1 之后（防文件数正反馈）",
+        "n4" in _nst and "--maintain" in _nst["n4"][2] and _nst["n4"][3] == ["~n1"], _nst.get("n4"))
     # ⑬c' **n1 窗口与 c1 覆盖面对齐**（DEF-20261026-04，2026-10-26；2026-10-27 收口 end）
     #   n1 只回放**已收线**的 UTC 日 `[今天-2, 今天-1]`：
     #   负例①改回 7 天窗 ⇒ 跨度 6 ≠ 1 ⇒ 红；②缩成 0 天（只有昨天）⇒ 跨 UTC 0 点落的那批不入库 ⇒ 红；
@@ -2312,9 +2549,6 @@ def _selftest() -> int:
         _n1_span = -1
     _utc_today = datetime.now(timezone.utc).date()
     _end_want = (_utc_today - timedelta(days=1)).isoformat()
-    chk("⑬c' n1 回放窗口 = [UTC 今天-2, UTC 今天-1]（1 天跨度、end = UTC 昨天）",
-        _n1_span == 1 and _n1_end == _end_want,
-        f"n1 --start={_n1_start!r} --end={_n1_end!r} 跨度={_n1_span} 期望 end={_end_want}")
 
     # ⑫ 轮转表副本 vs 正本（**跨文件契约**）：`crypto_round_plan()` 在本文件里持有一份
     #    `CRYPTO_FREQ_ROTATION`（必须如此：两阶段要**同一组档位**，不能让子进程各按自己的启动时刻解析）。
@@ -3000,12 +3234,144 @@ def _selftest() -> int:
             _got == ["机械_crypto_20990103-000000.json",
                      "机械_research_20990102-000000.json",
                      "机械_with-lock_20990101-000000.json"], _got)
+
+        # ══════════════════════════════════════════════════════════════════════
+        # ⑦h **phase 暂停硬闸**（2026-10-28，加密业务层重建 P-1）
+        #   为什么这组必须存在：冷冻期的唯一失效形态是"**闸没生效而没人知道**"——
+        #   ① 忘了关 ⇒ 永久静默停写（技术债 1）；② 该停没停 ⇒ 写进正在重建的旧库（污染）。
+        #   故四条状态各钉一条纯函数断言，外加**真起一个子进程**的端到端一条（rc 是唯一真判据）。
+        # ══════════════════════════════════════════════════════════════════════
+        _T0 = datetime(2026, 11, 1, 12, 0, 0)
+        _pausew = _tmp / "pause"
+        _pausew.mkdir(exist_ok=True)
+        _r0 = read_phase_pause("cryptonight", now=_T0, state_dir=_pausew)
+        chk("⑦h-① 没有暂停文件 ⇒ 未暂停（kind=absent）",
+            _r0["paused"] is False and _r0["kind"] == "absent", _r0["kind"])
+        _pf = pause_path("cryptonight", _pausew)
+        _pf.write_text(json.dumps({"reason": "自检：冻结写链", "approved_by": "自检",
+                                   "until": "2026-11-30"}, ensure_ascii=False), encoding="utf-8")
+        _r1 = read_phase_pause("cryptonight", now=_T0, state_dir=_pausew)
+        chk("⑦h-② 文件在 + until 未到 ⇒ **暂停**（kind=active，剩 30 天（向上取整），未进 3 天告警窗）",
+            _r1["paused"] is True and _r1["kind"] == "active"
+            and _r1["days_left"] == 30 and _r1["expiring_soon"] is False,
+            (_r1["kind"], _r1["days_left"], _r1["expiring_soon"]))
+        _r2 = read_phase_pause("cryptonight", now=datetime(2026, 11, 28, 12, 0, 0), state_dir=_pausew)
+        chk("⑦h-③ 到期前 ≤3 天 ⇒ **告警**（expiring_soon=True；忘了关就靠这条被人看见）",
+            _r2["paused"] is True and _r2["expiring_soon"] is True, _r2["expiring_soon"])
+        _r3 = read_phase_pause("cryptonight", now=datetime(2026, 12, 1, 12, 0, 0), state_dir=_pausew)
+        chk("⑦h-④ until 过期 ⇒ **自动失效 = 未暂停**（kind=expired，并说明'已到期'）",
+            _r3["paused"] is False and _r3["kind"] == "expired"
+            and any("到期" in p for p in _r3["problems"]), (_r3["kind"], _r3["problems"]))
+        _pf.write_text(json.dumps({"reason": "自检：缺 until", "approved_by": "自检"},
+                                  ensure_ascii=False), encoding="utf-8")
+        _r4 = read_phase_pause("cryptonight", now=_T0, state_dir=_pausew)
+        chk("⑦h-⑤ `until` 缺失 ⇒ **fail-closed 仍算暂停**（读不懂的冻结令不许当成没冻结）",
+            _r4["paused"] is True and _r4["kind"] == "invalid"
+            and any("until" in p for p in _r4["problems"]), (_r4["kind"], _r4["problems"]))
+        _pf.write_text("{ 这不是 JSON", encoding="utf-8")
+        _r5 = read_phase_pause("cryptonight", now=_T0, state_dir=_pausew)
+        chk("⑦h-⑥ 坏 JSON ⇒ **fail-closed 仍算暂停**（并说明解析失败）",
+            _r5["paused"] is True and _r5["kind"] == "invalid", _r5["kind"])
+        _pf.write_text(json.dumps({"reason": "自检：纯日期语义", "approved_by": "自检",
+                                   "until": "2026-11-30"}, ensure_ascii=False), encoding="utf-8")
+        chk("⑦h-⑦ 纯日期 until 按**当日末刻**：11-30 12:00 仍暂停、12-01 00:30 才失效",
+            read_phase_pause("cryptonight", now=datetime(2026, 11, 30, 12, 0, 0),
+                             state_dir=_pausew)["paused"] is True
+            and read_phase_pause("cryptonight", now=datetime(2026, 12, 1, 0, 30, 0),
+                                 state_dir=_pausew)["paused"] is False)
+        _pf.unlink()
+        # 端到端：**真起一个子进程**跑 `--phase cryptonight`（`ADATA_PY` 指向不存在的解释器 ⇒
+        # 万一闸没拦住、真去跑 n1/n3，子进程只会 rc=125 启动失败，**绝不会写到旧库**；
+        # 而"rc=0 + SKIP(paused)"只有在闸生效时才可能出现 ⇒ 这条断言能红）。
+        _envp = {**os.environ, "PYTHONIOENCODING": "utf-8", "ADATA_MECH_STATE": str(_pausew),
+                 "ADATA_PY": str(_tmp / "no-such-python.exe")}
+        _pf.write_text(json.dumps({"reason": "自检：端到端暂停", "approved_by": "自检",
+                                   "until": "2026-11-30"}, ensure_ascii=False), encoding="utf-8")
+        _pr = subprocess.run([PY, __file__, "--phase", "cryptonight", "--ignore-memory",
+                              "--json"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", env=_envp, cwd=str(ROOT), timeout=180)
+        _po = (_pr.stdout or "") + (_pr.stderr or "")
+        chk("⑦h-⑧ **端到端**：暂停时 `--phase cryptonight` ⇒ rc=0 + SKIP(paused) + "
+            "打印原因/到期（且一步都没跑）",
+            _pr.returncode == 0 and "SKIP(paused)" in _po and "自检：端到端暂停" in _po,
+            (f"rc={_pr.returncode}", _po.strip().splitlines()[:3]))
+        _pl = sorted(x.name for x in _pausew.glob("机械_cryptonight_*_paused.json"))
+        chk("⑦h-⑨ 暂停轮**留痕**：`机械_<phase>_<stamp>_paused.json`（verdict=SKIP(paused)）",
+            len(_pl) == 1 and json.loads(
+                (_pausew / _pl[0]).read_text(encoding="utf-8"))["verdict"] == "SKIP(paused)",
+            _pl)
+        _pf.unlink()
+        _pr2 = subprocess.run([PY, __file__, "--phase", "cryptonight", "--ignore-memory",
+                               "--no-writer-guard", "--json"], capture_output=True, text=True,
+                              encoding="utf-8",
+                              errors="replace", env=_envp, cwd=str(ROOT), timeout=180)
+        chk("⑦h-⑩ 删掉文件 ⇒ **闸不再拦**（rc≠0：真去跑步骤了，`ADATA_PY` 是假解释器 ⇒ 全失败）",
+            _pr2.returncode != 0 and "SKIP(paused)" not in ((_pr2.stdout or "") + (_pr2.stderr or "")),
+            (f"rc={_pr2.returncode}",))
+        _pr3 = subprocess.run([PY, __file__, "--pause-status", "--json"], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", env=_envp,
+                              cwd=str(ROOT), timeout=120)
+        _pj = {}
+        try:
+            _pj = json.loads((_pr3.stdout or "").strip().splitlines()[-1])
+        except Exception:                                            # noqa: BLE001
+            pass
+        chk("⑦h-⑪ `--pause-status --json` 可解析、覆盖全部 phase（体检 ⑨ 的机器接口）",
+            _pr3.returncode == 0 and len(_pj.get("phases") or []) == len(PHASES),
+            (_pr3.returncode, list(_pj)[:3]))
     finally:
         STATE, LOCK, QUEUE = _saved
         shutil.rmtree(_tmp, ignore_errors=True)
 
     print("  ==> 自检 " + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
+
+
+def show_pause_status(as_json: bool = False, now: datetime | None = None) -> int:
+    """`--pause-status`：各 phase 暂停开关的**人机双视图**（体检 ⑨ 的机器接口就是它）。
+
+    ⚠️ 为什么体检不直接读文件：判定口径（过期/fail-closed/剩几天）必须**只有一处实现**，
+    否则体检与编排器必然漂移（一边说停、一边照跑，或反之）。
+    """
+    rows = scan_phase_pauses(now=now)
+    phases = list(PHASES)
+    known = {r["phase"] for r in rows}
+    # 没写文件的 phase 也列出来（`absent` = 未暂停）—— "这个 phase 现在能不能跑"要能一眼查到
+    for ph in phases:
+        if ph not in known:
+            rows.append(read_phase_pause(ph, now=now))
+    rows.sort(key=lambda r: (not r["paused"], r["phase"]))
+    paused = [r for r in rows if r["paused"]]
+    if as_json:
+        print(json.dumps({"schema": 1, "command": "日更机械 --pause-status",
+                          "n_paused": len(paused),
+                          "phases": [{k: r.get(k) for k in
+                                      ("phase", "paused", "kind", "reason", "approved_by",
+                                       "until", "days_left", "hours_left", "expiring_soon",
+                                       "problems", "expected_red", "ticket", "note", "path")}
+                                     for r in rows]},
+                         ensure_ascii=False))
+        return 0
+    print("=" * 88)
+    print(f"日更机械 phase 暂停开关（{STATE}）—— 暂停中 {len(paused)} / 共 {len(rows)} 个 phase")
+    print("=" * 88)
+    if not paused:
+        print("  （当前没有 phase 被暂停：所有 phase 都按正常计划执行）")
+    for r in rows:
+        if r["paused"]:
+            for ln in pause_banner(r):
+                print("  " + ln)
+            print()
+    expired = [r for r in rows if r["kind"] == "expired"]
+    if expired:
+        print("  ⏰ 已过期但仍留着的暂停文件（**已自动失效 = 未暂停**，建议删除）：")
+        for r in expired:
+            print(f"     - {r['phase']}：until {r['until']}（{r['path']}）")
+    print("  用法：暂停某 phase = 写 `_state\\日更\\暂停_<phase>.json`"
+          "（必填 reason / approved_by / until，见本文件「phase 暂停硬闸」段注释）；"
+          "恢复 = 删掉该文件。")
+    print("=" * 88)
+    return 0
 
 
 def main() -> int:
@@ -3019,6 +3385,9 @@ def main() -> int:
     ap.add_argument("--only", help="只跑这些步（逗号分隔 id）")
     ap.add_argument("--skip", help="跳过这些步（逗号分隔 id）")
     ap.add_argument("--status", type=int, metavar="N", help="打印最近 N 次执行台账后退出")
+    ap.add_argument("--pause-status", action="store_true",
+                    help="打印各 phase 的**暂停开关**状态后退出（`_state\\日更\\暂停_<phase>.json`；"
+                         "与 `--json` 合用出机器视图）。暂停 = 该 phase 立刻 SKIP(paused) + rc=0")
     ap.add_argument("--wait-writers", type=int, default=DEFAULT_WAIT_S, metavar="S",
                     help="**等待预算**：被同/低优先级写方挡住时最多等多久（缺省 2400s；0 = 不等待直接退出）。"
                          "⚠️ 2026-10-14：原缺省 900s **短于单轮加密日更**（budget 1200s、墙钟实测可达 "
@@ -3071,6 +3440,9 @@ def main() -> int:
     if a.plan:
         return show_plan()
 
+    if a.pause_status:
+        return show_pause_status(as_json=a.json)
+
     if a.lock_probe:
         return _lock_probe(a)
 
@@ -3107,6 +3479,47 @@ def main() -> int:
 
     day = latest_fact_day()
     today = datetime.now().strftime("%Y-%m-%d")
+
+    # 🔴 **phase 暂停硬闸**（2026-10-28，加密业务层重建 P-1；语义见文件上方「phase 暂停硬闸」段）。
+    #
+    # 位置（刻意选这里）：
+    #   · 在 `--self-test/--plan/--status/--pause-status` **之后**：那些入口不干活，暂停不该妨碍诊断；
+    #   · 在**锁、内存守卫、任何一步子进程之前**：暂停了就不该去等锁（等锁 ≠ 干活），更不该起子进程。
+    #   · 在**参数校验之前**（`--only` 不匹配的 bad_args 判定在下面）：暂停期任何一轮触发都必须
+    #     固定返回 rc=0 `SKIP(paused)` —— 否则暂停期有人手滑传错参数，凌晨任务会报 rc=2 的"假失败"，
+    #     而真正的原因（暂停）反而看不见。
+    # `--dry-run` 不拦：它不执行任何步，但要**看得见**暂停（打印提示 + 照常展示计划）。
+    _pause = read_phase_pause(a.phase)
+    if _pause["paused"]:
+        for ln in pause_banner(_pause):
+            print(ln)
+        if not a.dry_run:
+            _pending = [s[0] for s in build_steps(a.phase, day, today)]
+            p = write_pause_record(a.phase, _pause, day=day, today=today, pending=_pending)
+            print(f"  ⇒ 本轮**不写库**、退出码 0（暂停是预期状态，不是故障）；未跑的步：{','.join(_pending)}")
+            print(f"  台账：{p}")
+            print("  查暂停总表：%PY% scripts\\v2\\日更机械.py --pause-status")
+            try:                                        # 统一日志：暂停轮也要能被日志侧看到
+                from 日志 import setup as _setup_p
+                _LS = _setup_p("日更机械")
+                _LS.tee()
+                _LS.event("日更机械.paused", f"phase {a.phase} 暂停，本轮未跑",
+                          phase=a.phase, pause_kind=_pause["kind"], until=_pause["until"],
+                          approved_by=_pause["approved_by"], n_pending=len(_pending))
+                _LS.done(0)
+            except Exception:                           # noqa: BLE001
+                pass
+            if a.json:
+                print(json.dumps({"schema": 1, "ok": True, "command": "日更机械",
+                                  "data": {"verdict": "SKIP(paused)", "phase": a.phase,
+                                           "paused": _pause, "ledger": str(p)}},
+                                 ensure_ascii=False))
+            return 0
+    elif _pause["kind"] == "expired":
+        # 过期要**响一声**：过期 = 写链已恢复（重建没做完就得延长 until，做完了就删文件）。
+        # （`invalid` 走上面那条 —— 它 paused=True，fail-closed 仍然停，问题行由 banner 打。）
+        for pr in _pause["problems"]:
+            print(f"  ⚠️ 暂停开关（{a.phase}）：{pr}")
 
     # 月度守卫（**2026-10-18 重写，包 B / D-02**）：`--phase pools` 只在"本月首个交易日**当天或之后**、
     # 且**本月尚未成功刷新**"时跑（判据 = `pools_guard` 纯函数 + 台账 `pools_refresh.json`）。

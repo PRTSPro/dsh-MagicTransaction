@@ -12,3 +12,8 @@ duckdb = { version = "1.10505.0", features = ["bundled", "parquet"] }
 serde_json = "1"
 # 统一日志（契约 .agents\docs\日志系统.md §4.2）：只在 main 里 init/info/finish 三处接入。
 adata_log = { path = "../../crates/adata_log" }
+# 口径层（2026-10-28 起）：`crypto funding-validity` 必须用**与回测引擎同一个**
+# 资金费行有效性判定（`sim_core::crypto::funding_row_valid`）—— 否则业务层表
+# `funding_effective.is_valid` 与引擎就是两份真相（B3 同源要求）。
+# ⚠️ sim_core 只依赖 serde_json ⇒ 不引入新依赖、不触发 DuckDB C++ 冷编。
+sim_core = { path = "../../crates/sim_core" }

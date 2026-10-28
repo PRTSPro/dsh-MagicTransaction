@@ -40,6 +40,12 @@ from 路径 import ROOT  # noqa: E402 —— `_common` 已把 scripts\v2 放进 
 LONG_RUN_H = 6.0
 #: 长跑扫描的进程名匹配（计算口径：python 系 + 引擎制品）；`tasklist` 之外不需要额外权限。
 LONG_RUN_NAMES = ("python", "pythonw", "md_tools")
+#: 🔴 2026-10-29 质检夜修（**误报机理**）：原口径只看进程名 ∈ {python,pythonw,md_tools}
+#: ⇒ 把**与本项目无关**的常驻 python 也当成"孤儿计算进程"。实测：`pythonw -m hermes_cli.main
+#: gateway run`（pid 28512，已跑 185.6h，非本仓）每天顶一条 WARN —— 真孤儿会被这条噪声淹掉
+#: （"长期红训练人忽略告警"的入口）。口径改为：**命令行或 exe 必须指向本仓**。
+#: ⚠️ 取不到命令行/exe 的进程仍计入 `errors`（不静默当作"没有孤儿"）。
+_PROJ_MARKS = (str(ROOT).lower(), "a-data", "md_tools")
 
 JUNK_DIRS = [
     ("T0 迁移临时库", ROOT / "工作区" / "架构迁移_20260917" / "_T0临时库"),
@@ -91,12 +97,18 @@ def long_running_procs(min_hours: float = LONG_RUN_H) -> list:
     except Exception:                                               # noqa: BLE001
         skip_pids.add(os.getpid())
     hot, errs = [], 0
-    for p in psutil.process_iter(["pid", "name", "create_time", "cmdline"]):
+    for p in psutil.process_iter(["pid", "name", "create_time", "cmdline", "exe"]):
         try:
             if p.pid in skip_pids:
                 continue
             nm = (p.info.get("name") or "").lower()
             if not any(k in nm for k in LONG_RUN_NAMES):
+                continue
+            # 🔴 2026-10-29：只算**本项目**的进程（命令行或 exe 指向本仓）——
+            #    无关常驻 python（如 hermes 网关）不是本仓孤儿，计入就是每天一条假 WARN。
+            _blob = (" ".join(p.info.get("cmdline") or []) + " "
+                     + (p.info.get("exe") or "")).lower()
+            if not any(m in _blob for m in _PROJ_MARKS):
                 continue
             ct = p.info.get("create_time") or 0
             hours = (now - ct) / 3600.0 if ct else 0.0
@@ -498,14 +510,14 @@ def main():
         _lake_region = _mainrs[_l0:_mainrs.find("];", _l0)] if _l0 >= 0 else ""
         _mkeys = set(__import__("re").findall(r'key:\s*"(\w+)"', _lake_region))
         _drift = []
+        # 目录名约定的**单一来源** = `路径.py::lake_dir()`（2026-10-28 P4 加密换库时改的：
+        # `crypto` → `ducklake_crypto_v2`；硬编码 `ducklake_<key>` 的旧写法会把**健康态**判成漂移）
+        from 路径 import lake_dir as _lake_dir
         for _k, _v in _LAKES.items():
             _dir = _v.catalog.parent.name
-            if _k in ("biz",):
-                _want = "ducklake"
-            else:
-                _want = f"ducklake_{_k}"
+            _want = _lake_dir(_k).name
             if _dir != _want:
-                _drift.append(f"lakedb.{_k} 目录 {_dir} ≠ 约定 {_want}")
+                _drift.append(f"lakedb.{_k} 目录 {_dir} ≠ 约定 {_want}（来源 路径.py::lake_dir）")
             if _k not in {x[0] for x in _keys}:
                 _drift.append(f"backup.rs::LAKE_DIRS 缺 {_k}")
             if _k not in _mkeys:

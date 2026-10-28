@@ -519,6 +519,56 @@ pub fn funding_fee(size: f64, mark_price: f64, rate: f64, direction: i32, settle
     size * mark_price * rate * direction as f64 * settlements as f64
 }
 
+// ─────────────────────────────────────────── 资金费行有效性（B3 同源口径，2026-10-28）
+//
+// 🔴 **为什么要有它**（规格正本：`工作区\加密业务层重建_20261028\业务层生产就绪规格_20261028.md` §3
+//    「同源要求（防第二份真相）」）：业务层要新增 `funding_effective` 表带 `is_valid` 列。
+//    若业务层自己发明一套"有效性"、而引擎仍用原来那套，就有**两份真相** —— 表的读数会与
+//    回测的成本对不上，且谁也说不清哪份对。
+//
+// **引擎的真实判定（读源码得到，别按印象写）**：`apps/strategy_rs/src/engine_crypto.rs::load_funding`
+//    （约 1153-1177 行）**逐行**读 `(symbol, funding_time, funding_rate, mark_price)`，然后：
+//      · `r.get::<_, f64>(2)` / `f64(3)` 是**非 Option** 读取 ⇒ **NULL 在读取处就报错**；
+//      · `if !rate.is_finite() || !mark.is_finite() || mark <= 0.0 { return Err(...) }`
+//        ⇒ **整表 fail-closed**：一行非法就把整轮回测拒掉（`rejected: --funding 含非法值…`）。
+//    ⇒ **引擎没有 per-row 的「丢行后按 0 计费」**；它压根不丢行，它拒跑。
+//    "某次结算的成本按 0"只在**喂给引擎之前把该行筛掉**时才会发生（没行 = 不收），
+//    而那是上游（导出/落地）的责任 ⇒ 所以这张 `is_valid` 必须**与引擎判定逐条同源**，
+//    由它来定义"哪些行必须在喂给引擎前被筛掉"，而不是另立一套。
+//
+// **判定三条**（与上面的源码逐条对应；顺序固定，供两侧对拍）：
+//   ① `rate` 非有限（NULL/NaN/±Inf）⇒ `rate_null`
+//   ② `mark` 为 NULL            ⇒ `mark_price_null`
+//   ③ `mark` 非有限或 ≤ 0        ⇒ `mark_price_nonpositive`
+//   合法 ⇒ `None`。
+//
+// ⚠️ **不在这里判"周期未知"**：引擎按**行**逐笔结（真实费率路径 `settlements=1`），
+//    周期只影响 `annualized` 的换算，**不影响某行能否采信** ⇒ `period_unknown` 若也让
+//    `is_valid=false`，就会把引擎本来照收的行筛掉 = **另立第二份真相**。
+//    （规格 §3 的枚举里有 `period_unknown`，那是 `invalid_reason` 的候选值；是否允许它
+//     参与 `is_valid` 需老板拍板 —— 见本轮回传的「口径冲突」段。）
+//
+// ⚠️ **`Option<f64>` 而不是 `f64`**：NULL 是引擎的**真实拒跑原因之一**，用 `f64` 表达不了
+//    （调用方会先 `unwrap_or(0.0)` 之类，把 NULL 变成"合法的 0"—— 那正是要防的错）。
+pub fn funding_row_valid(rate: Option<f64>, mark_price: Option<f64>) -> Option<&'static str> {
+    match rate {
+        Some(r) if r.is_finite() => {}
+        _ => return Some("rate_null"),
+    }
+    match mark_price {
+        None => Some("mark_price_null"),
+        Some(m) if !m.is_finite() => Some("mark_price_nonpositive"),
+        Some(m) if m <= 0.0 => Some("mark_price_nonpositive"),
+        Some(_) => None,
+    }
+}
+
+/// `funding_row_valid` 的便捷包装（**引擎侧**用：它已经把 NULL 变成了 `Err`，
+/// 这里只做"值进得来之后"的三条判定，语义与 `funding_row_valid(Some(..), Some(..))` 逐位相同）。
+pub fn funding_row_valid_vals(rate: f64, mark_price: f64) -> Option<&'static str> {
+    funding_row_valid(Some(rate), Some(mark_price))
+}
+
 /// 资金费年化：`rate × 3 × 365`（**8h 一结的假设**：一天 3 次、一年 365 天）。
 ///
 /// ⚠️ 只对"固定费率"口径成立（那个费率本身就是 per-8h 的假设值）。真实费率路径的年化
@@ -866,6 +916,72 @@ pub fn is_funding_hour(hour: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── 资金费行有效性（B3 同源口径，2026-10-28）──────────────────────────────
+    // 这些断言是**两侧共用口径的锚**：Rust 侧改判定 ⇒ 这里必红；
+    // Python oracle（`工作区\加密业务层重建_20261028\dev-cutover_oracle_funding_valid.py`）
+    // 按同一张表断言 ⇒ 只改一侧必红（"两边同时红"就是这么落地的）。
+
+    #[test]
+    fn funding_row_valid_matches_engine_failclosed_rules() {
+        // 合法：有限费率 + 正标记价（含 0 费率的正常情况）
+        assert_eq!(funding_row_valid(Some(0.0001), Some(100.0)), None);
+        assert_eq!(funding_row_valid(Some(-0.002), Some(0.5)), None);
+        assert_eq!(funding_row_valid(Some(0.0), Some(250.0)), None);
+        // ① 费率 NULL / NaN / ±Inf ⇒ rate_null（引擎端 NULL 在读取处就 Err）
+        for bad in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            assert_eq!(
+                funding_row_valid(bad, Some(100.0)),
+                Some("rate_null"),
+                "rate={bad:?} 必须判 rate_null"
+            );
+        }
+        // ② 标记价 NULL ⇒ mark_price_null（**与 0 区分**：0 是"读得进但不合法"）
+        assert_eq!(
+            funding_row_valid(Some(0.0001), None),
+            Some("mark_price_null")
+        );
+        // ③ 标记价 ≤0 或 NaN/Inf ⇒ mark_price_nonpositive
+        for bad in [Some(0.0), Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(
+                funding_row_valid(Some(0.0001), bad),
+                Some("mark_price_nonpositive"),
+                "mark={bad:?} 必须判 mark_price_nonpositive"
+            );
+        }
+        // 顺序固定：rate 先判（两个都坏时给 rate_null —— 两侧对拍必须同序）
+        assert_eq!(funding_row_valid(None, None), Some("rate_null"));
+        assert_eq!(funding_row_valid(Some(f64::NAN), None), Some("rate_null"));
+        // 便捷包装与主函数逐位相同（引擎调用点用它）
+        for (r, m) in [
+            (0.0001_f64, 100.0_f64),
+            (f64::NAN, 100.0),
+            (0.0001, 0.0),
+            (0.0001, f64::INFINITY),
+        ] {
+            assert_eq!(
+                funding_row_valid_vals(r, m),
+                funding_row_valid(Some(r), Some(m))
+            );
+        }
+    }
+
+    /// `reason` 码是**跨语言字面量**（Python 业务层 `invalid_reason` 列直接用它们）——
+    /// 改拼写必须两侧同改，这里把它钉死。
+    #[test]
+    fn funding_invalid_reason_codes_are_frozen_literals() {
+        assert_eq!(funding_row_valid(None, Some(1.0)), Some("rate_null"));
+        assert_eq!(funding_row_valid(Some(0.0), None), Some("mark_price_null"));
+        assert_eq!(
+            funding_row_valid(Some(0.0), Some(0.0)),
+            Some("mark_price_nonpositive")
+        );
+    }
 
     // 数值锚点全部取自参考实现 `D:\Vibe trading\Vibe-Trading\agent\tests\`
     // （`test_crypto_engine.py` 默认配置 initial_cash=100000, leverage=10,

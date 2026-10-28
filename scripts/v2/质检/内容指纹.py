@@ -124,6 +124,10 @@ DOMAINS = {
 
 FP_VER = 1   # 指纹公式版本（**只作文档标记，不进哈希** —— 进了会让全账本同时失配，
              # 而它并不能把"公式变了"与"数据变了"区分开；真正区分靠下方的大面积失配告警）
+             # ⚠️ 2026-10-28（P4.3）：`crypto.fingerprint_log` 加了 `dataset` 列 —— 那是
+             #    **派生列**（来自 `DOMAINS[...]["key_src"]`），**不参与 digest 计算**；
+             #    改它不影响任何已有指纹的可比性 ⇒ **不 bump FP_VER**。只有改 `digest_of`
+             #    或 `_crypto_specs/_biz_specs` 的聚合式才需要 bump 并 `--rebaseline`。
 
 
 def digest_of(key, day, n, v, ao, co, lo, hi):
@@ -150,14 +154,55 @@ def classify(old, new_digest, new_rows):
     return "shrunk"         # 行数减少 ⇒ 同样可疑（删除/重算变少）
 
 
+def _selftest_write_path(dom_days=(date(2026, 1, 5),)):
+    """🔴 2026-10-29 加：**写路径冒烟** —— 自检原先只测纯函数 `classify/digest`，
+    而 `process(..., no_write=False)` 里的 `DOMAINS[domain]`（未定义名）**整天没被发现**
+    （2026-10-29 02:19 实测：`--self-test` 5/5 过，真跑写模式当场 NameError 崩溃；
+    当天 ⑩e 因此完全没跑，而门禁里它又只以自检形态出现 ⇒ 双保险都漏）。
+    口径：自检必须覆盖**真正会跑的那条路径**，不只是判据函数的真值表。
+    返回 `None` = 通过；返回字符串 = 失败原因。
+    """
+    import duckdb as _dd
+    con = _dd.connect()
+    try:
+        con.execute("CREATE TABLE fingerprint_log (freq VARCHAR, trade_date DATE, "
+                    "n_rows BIGINT, digest VARCHAR, computed_at TIMESTAMP)")
+        # `_unsettled` / `_declared_rows` 在 key_src 非空时会真查 import_log（无 try 兜底）
+        # ⇒ 冒烟必须把这张表也建出来，否则测到的是"表不存在"而不是写路径本身。
+        con.execute("CREATE TABLE import_log (dataset VARCHAR, freq VARCHAR, trade_date DATE, "
+                    "symbol VARCHAR, status VARCHAR, rows BIGINT, created_at TIMESTAMP)")
+        dom = {
+            "key_src": {"k1": ("ds1", None)},          # 非空 ⇒ _unsettled/_declared 会真查 import_log
+            "specs": {"k1": "SELECT 1, 1, 0, 0, 0, 0"},
+            "days_sql": "SELECT DATE '2026-01-05'",
+        }
+        cur, vb, dup, _sk, _un = process(con, dom, list(dom_days), ["k1"],
+                                         "fingerprint_log", no_write=False)
+        if len(cur) != len(dom_days):
+            return "写路径冒烟: 条数不符 %d != %d" % (len(cur), len(dom_days))
+        if vb or dup:
+            return "写路径冒烟: verify_bad=%s dup=%s" % (vb, dup)
+        got = con.execute("SELECT count(*) FROM fingerprint_log").fetchone()[0]
+        if got != len(dom_days):
+            return "写路径冒烟: 落库行数 %d != %d" % (got, len(dom_days))
+        return None
+    except Exception as e:                                       # noqa: BLE001
+        return "写路径冒烟: %s: %s" % (type(e).__name__, e)
+    finally:
+        con.close()
+
+
 def self_test(verbose=False):
-    """判据自检（**给判据验牙**）：5 个场景必须全过，否则 rc=1。"""
+    """判据自检（**给判据验牙**）：6 个场景必须全过，否则 rc=1。"""
+    _wp = _selftest_write_path()
     cases = [
         ("同 digest ⇒ same", classify(("d1", 10), "d1", 10) == "same"),
         ("无旧值 ⇒ new", classify(None, "d1", 10) == "new"),
         ("行数增加 ⇒ grown（补齐，不判红）", classify(("d1", 30), "d2", 342) == "grown"),
         ("行数相同而 digest 变 ⇒ changed（真改写，判红）", classify(("d1", 100), "d2", 100) == "changed"),
         ("行数减少 ⇒ shrunk（判红）", classify(("d1", 100), "d2", 90) == "shrunk"),
+        # 🔴 写路径冒烟（2026-10-29 加）：这是**唯一能抓到 `process` 里 NameError 的那条**
+        ("写路径能真跑通（process(no_write=False) 不抛异常且落库）", _wp is None),
     ]
     if verbose:
         for n, ok in cases:
@@ -307,6 +352,19 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False,
     write_rows = [r for r in cur if r["state"] not in _hold]
     rows = [rw for rw, r in zip(rows, cur) if r["state"] not in _hold]
     df = pd.DataFrame(rows, columns=["freq", "trade_date", "n_rows", "digest", "computed_at"])
+    # 🔴 2026-10-28（P4.3，lead 拍板）：crypto 的 `fingerprint_log` 新增 `dataset` 列。
+    #    ⚠️ **dataset 是派生列**（来自本文件的 `DOMAINS[...]["key_src"]` 映射），
+    #       **不参与 digest 计算** —— 改它不影响指纹可比性 ⇒ **不 bump FP_VER**。
+    #    ⚠️ 别自己 `key.split(':')[0]` 推 —— 那是第二份推导，key 命名一变就分叉；
+    #       一律复用 `key_src`（没有映射的域/键 ⇒ 空串）。
+    # 🔴 2026-10-29 质检夜修：原写 `DOMAINS[domain]` —— `domain` 在本函数里**不存在**
+    #    （签名是 `process(con, dom, ...)`，`dom` 已是 `DOMAINS[name]` 的字典本身）
+    #    ⇒ 写模式必崩 `NameError`，而 `--self-test` 只测 classify/digest、不跑写路径 ⇒
+    #    「自检绿、真跑崩」静默了一个整天（2026-10-29 02:19 实测）。
+    #    回归：`内容指纹.py --days 1`（写模式）必须 rc=0；`--self-test` 之外再加一条写路径冒烟。
+    _key_src = dom.get("key_src") or {}
+    _dataset_of = {k: (v[0] if v else "") for k, v in _key_src.items()}
+    df["dataset"] = [st for st in (_dataset_of.get(r["key"], "") for r in write_rows)]
     dirty = set(r["key"] for r in write_rows if r["state"] != "same")
     win = sorted({str(r["date"]) for r in write_rows})
     # 🔴 2026-10-15 质检夜修：**写基线撞锁 ⇒ 重试 + 降级**（不再假红）。
@@ -329,8 +387,15 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False,
                 con.execute("DELETE FROM %s WHERE freq='%s' AND trade_date IN (%s)"
                             % (table, key, ",".join("DATE '%s'" % x for x in _dates)))
                 con.register("df_fp", df[df["freq"] == key])
-                con.execute("INSERT INTO %s SELECT freq, trade_date, n_rows, digest, computed_at "
-                            "FROM df_fp" % table)
+                # 🔴 显式列名（不用 `INSERT ... SELECT *` / 位置式）：2026-10-28 加 `dataset` 后，
+                #    位置式会静默错位（crypto 有 6 列、biz 仍 5 列）。这里按目标表**实际有没有**
+                #    `dataset` 列来拼列清单 —— 一张表一个口径，两边都不会错位。
+                _cols = [r[0] for r in con.execute("DESCRIBE %s" % table).fetchall()]
+                _sel = ["freq", "trade_date", "n_rows", "digest", "computed_at"]
+                if "dataset" in _cols:
+                    _sel.append("dataset")
+                con.execute("INSERT INTO %s (%s) SELECT %s FROM df_fp"
+                            % (table, ", ".join(_sel), ", ".join(_sel)))
                 con.execute("COMMIT")
                 break
             except Exception as e:                                   # noqa: BLE001
@@ -460,10 +525,25 @@ def main() -> int:
     ap.add_argument("--accept-grown", action="store_true",
                     help="把「补齐」（行数增加）的条目写回基线（默认不写、保持可见）")
     ap.add_argument("--json", action="store_true")
+    # 🔴 2026-10-29 加（质检夜修）：**自检可单跑** —— 原先 self_test 只在 main 里顺带跑、
+    #    没有开关 ⇒ 门禁/回归只能整跑一次真比对（数分钟）才验到判据；
+    #    而 2026-10-29 那次 NameError 正是「自检 5/5 过、真跑写模式崩」⇒ 自检必须能一条命令验。
+    ap.add_argument("--self-test", action="store_true", help="只跑判据自检（不连库、不写盘）")
     try:
         a = ap.parse_args()
     except SystemExit as e:
         return 0 if e.code in (0, None) else 2
+    if a.self_test:
+        st = self_test(verbose=not a.json)
+        bad = [n for n, okk in st if not okk]
+        if a.json:
+            print(json.dumps({"schema": 1, "ok": not bad, "command": "内容指纹 --self-test",
+                              "data": {"total": len(st), "failed": bad}}, ensure_ascii=False))
+        else:
+            print("判据自检 %d/%d 通过" % (len(st) - len(bad), len(st)))
+            if bad:
+                print("自检不过 ⇒ 判据本身失效：%s" % "；".join(bad))
+        return 0 if not bad else 1
     if a.chunk < 1:
         print("bad_args: --chunk 必须 >= 1")
         return 2

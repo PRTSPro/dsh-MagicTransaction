@@ -48,11 +48,20 @@ ROOT = Path(r"E:\A-data")
 #: 在役 lake（与 `lakedb.LAKES` 同源；`bt` 已退役，单列进 SKIP 名单）
 LAKES = ["biz", "fin", "idx", "pools", "ind", "crypto", "ann", "rep", "fut"]
 RETIRED = ["bt"]
-DIR_OF = {"biz": "ducklake"}          # 业务层目录名特殊（其余 = ducklake_<key>）
 
 
 def _dir(key: str) -> Path:
-    return ROOT / DIR_OF.get(key, f"ducklake_{key}")
+    """lake 目录 = **`路径.py::lake_dir()` 的单一来源**（2026-10-28 P4 加密换库后，
+    `crypto` 已不是 `ducklake_crypto` 而是 `ducklake_crypto_v2`）。
+
+    🔴 修前是硬编码 `DIR_OF = {"biz": "ducklake"}` + `ducklake_<key>` 公式 ⇒ 换库后本判据
+    会**照样 PASS、但读的是旧库**（实测：读 `ducklake_crypto` 44,513 文件，而 v2 只有 930 个）
+    —— 那是"判据绿灯 + 对象错了"的静默错答，比判红更糟。
+    """
+    import sys as _sys
+    _sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+    from 路径 import lake_dir as _lake_dir
+    return _lake_dir(key)
 
 
 def _ro(path: Path) -> sqlite3.Connection:

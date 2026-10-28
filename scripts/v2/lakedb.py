@@ -9,7 +9,7 @@ r"""v2 共享层 —— 路径常量 + DuckLake 挂载正本（2026-09-29 数据
     idx    index 指数日线     E:\A-data\ducklake_idx\            DuckLake(新)       ✓ 权威
     pools  股票池            E:\A-data\ducklake_pools\          DuckLake(新)       ✓ 权威
     ind    indicators        E:\A-data\ducklake_ind\            DuckLake(新)       ✗ 可重建
-    crypto 加密货币          E:\A-data\ducklake_crypto\         DuckLake(10-02新)  ✓ 可重建
+    crypto 加密货币          E:\A-data\ducklake_crypto_v2\    DuckLake(10-02新)  ✓ 可重建
     ann    公告域            E:\A-data\ducklake_ann\            DuckLake(10-05新)  ✓ 权威
     rep    研报域            E:\A-data\ducklake_rep\            DuckLake(10-12新)  ✓ 权威
     fut    期货域            E:\A-data\ducklake_fut\            DuckLake(10-13新)  ✓ 可重建
@@ -82,8 +82,14 @@ LAKES: dict[str, Lake] = {
     # 无 legacy 单体库 —— 它自建立起就是 lake 形态，没有"迁移前"这一说。
     # 时间口径一律 **UTC naive**（交易所原生毫秒时间戳），与 A 股的 Asia/Shanghai 交易日正交：
     # 加密 7×24 无交易日历概念，`date` 一律取 UTC 日。
-    "crypto": Lake("crypto", LAKE_ROOT / "ducklake_crypto" / "catalog.db",
-                   LAKE_ROOT / "ducklake_crypto" / "data", "crypto", None),
+    #
+    # 🔴 **2026-10-28 P4 切换：指向 v2**（`ducklake_crypto_v2`，按月分区 + 按天批量事务）。
+    # 旧库 `ducklake_crypto` 已改名 `ducklake_crypto_old_20261028`（**只读保留**到验收后 1 个月，
+    # 不删 / 不 compact / 不 expire）；切换依据 = lead 的 A1/A2/A3/A5 独立验收全过（正案
+    # `工作区\加密业务层重建_20261028\方案_20261028.md` §5 P4）。
+    # ⚠️ 键名仍是 `crypto`（**键集不动** ⇒ `CONTRACT_VERSION` 不必改；契约只冻"有哪些域"，不冻目录名）。
+    "crypto": Lake("crypto", LAKE_ROOT / "ducklake_crypto_v2" / "catalog.db",
+                   LAKE_ROOT / "ducklake_crypto_v2" / "data", "crypto", None),
     # ann：公告域（2026-10-05 新增，第 7 个在役库；独立成域，与 A 股行情/财务分析库解耦）。
     # 全量公告元数据（巨潮免 token 接口，实测 2,238 条/日平日 ~ 6,537 条/日高峰）+
     # 正文 markdown 存档索引（文件在 E:\A-data\ann_md\，**这是持久层**；

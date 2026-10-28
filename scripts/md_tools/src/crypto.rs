@@ -43,8 +43,10 @@ const RECENT_ONLY_DAYS: i64 = 30;
 
 // 硬性约定三：中文按**显示宽度**对齐，不能用 `len()` 补位。
 // ⚠️ 这是本项目第 3 份 `disp_width`（另两份：`apps\strategy_rs\src\pool.rs`、
-// `apps\sim_train_rs\src\render.rs`）。**刻意重复**：md_tools 的依赖图只含
-// duckdb+serde_json，为一个 25 行的显示工具改依赖图（引 sim_core）不划算。
+// `apps\sim_train_rs\src\render.rs`）。**刻意重复**：它只是 25 行显示工具；
+// 而 md_tools 的依赖图现在虽已含 `sim_core`（2026-10-28 起，`crypto funding-validity`
+// 要求资金费有效性判定与引擎同源 —— 那是**口径**，不能各写一份；显示宽度不是口径，
+// 重复的代价只是 25 行，抽公共 crate 的代价是动 4 个成员的依赖图）。
 // 若将来出现第 4 份，就该抽公共 crate 了。
 
 fn disp_width(s: &str) -> usize {
@@ -423,7 +425,9 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let data = json!({
             "as_of": max_ts,
             "price_freq": "1m",
-            "source": "ducklake_crypto",
+            // 数据来源标签（人读/审计用；与 `main.rs::LAKES` 的 crypto 目录名同步 ——
+            // 2026-10-28 P4 换库到 v2。⚠️ 这里只是标签，别在此引路径逻辑；口径正本 = lakedb / LAKES）
+            "source": "ducklake_crypto_v2",
             "count": rows.len(),
             "symbols": arr,
         });
@@ -497,6 +501,193 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// 按别的节奏跑（如每小时）请用 `--cadence-hours` 显式说明 —— 别让默认值替用户假设。
 const DEFAULT_CADENCE_H: f64 = 26.0;
 
+// ---------------------------------------------- 逐标的水位（2026-10-28，P6 / 技术债 19）
+//
+// 🔴 **为什么必须改**（实测缺陷，2026-10-28）：`crypto status` 的"滞后(h)"原来 = 全库
+//    `max(ts)` 距现在 ⇒ 首行报"滞后 12.3h ok"，而库内 **529 只标的里只有 8 只在 6h 内新鲜**
+//    （其余 521 只落后 >6h，1m 70% 停在 10-23、1h 84% 停在 10-18~10-20）。
+//    病根：`max(ts)` 是**最新那只标的**的时间戳 —— 一只标的领先就能把整表刷成"新鲜"，
+//    这与"这一层能不能用来跑回测"完全不是一回事（水位问题的正本：
+//    `工作区/加密水位_20261028/加密数据水位报告_20261028.md` §0/§1.2）。
+// 新口径（**只加不改**：`latest`/`lag_hours` 保留原义，判据另立）：
+//    · `median_lag_hours` / `p90_lag_hours` = **逐标的**最后 ts 相对"现在"的落后小时分位；
+//    · `symbols_fresh` / `symbols_total` = 距本次水位 ≤`COVER_TOL_H` 的标的数（与
+//      `加密质检.py` C7、`md_tools status` 的加密节**同口径**：容差 6h）；
+//    · 判据 = **中位落后 > 节奏(fresh cadence)** ⇒ stale（"超过一半的标的都落后了"才算落后；
+//      少数领先标的再也救不了这张表）。
+//    · 逐标的查询失败 ⇒ status=`unknown`（**不许回落成 max(ts) 判 ok** —— 那正是原来的病）。
+//
+// 🔴 **时基（2026-10-28 实测踩到，别改）**：库内 `ts` 是 **UTC naive**，而 `CAST(now() AS TIMESTAMP)`
+//    取的是**会话墙钟** —— Rust 侧 duckdb 实测 = **UTC**（见 `main.rs::LOCAL_NOW_SQL` 的注释），
+//    本机 Python `.venv` 的 duckdb = **本地 UTC+8**。⇒ 同一套 SQL 两侧跑，落后会**差 8 小时**
+//    （oracle 首跑实测：1m 中位 114.2h vs Rust 106.1h）。所以：
+//      ① 本判据**不得**改用 Python 侧口径复算（要复算必须显式给 UTC 时刻 —— 见
+//         `工作区\加密业务层重建_20261028\dev-cutover_oracle_逐标的水位.py`）；
+//      ② 单测 `session_now_is_utc_wall_clock` 钉死「会话墙钟 = UTC」这条不变量：duckdb 升级/换机器
+//         把它改回本地时间时当场红（否则全库滞后静默偏 8 小时，谁也不会发现）。
+
+/// 逐标的最后 ts（`GROUP BY symbol`）—— 覆盖判据的输入。实测 528 只：0.05~0.10s/档。
+fn per_symbol_last_ts(conn: &Connection, sql: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn.prepare(sql).map_err(|e| short_err(&e.to_string()))?;
+    let it = stmt
+        .query_map([], |r| r.get::<_, Option<String>>(0))
+        .map_err(|e| short_err(&e.to_string()))?;
+    let mut v = Vec::new();
+    for x in it {
+        if let Some(s) = x.map_err(|e| short_err(&e.to_string()))? {
+            v.push(s);
+        }
+    }
+    Ok(v)
+}
+
+fn short_err(s: &str) -> String {
+    s.chars().take(160).collect()
+}
+
+/// **系统 UTC 墙钟**（`YYYY-MM-DD HH:MM:SS`）—— 与 duckdb 会话时区**无关**。
+///
+/// 为什么不用 `CAST(now() AS TIMESTAMP)`：那是**会话墙钟**，Rust 侧实测 = UTC、本机 Python
+/// `.venv` 的 duckdb = 本地 UTC+8（`SET TimeZone` 又因 icu 不可用改不了）。
+/// 用它算落后 ⇒ 换 duckdb / 换机器可能整体偏 8 小时且**无声**（2026-10-28 实测踩到）。
+pub(crate) fn utc_now_str() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (y, mo, d) = crate::ind::civil_from_days(secs.div_euclid(86400));
+    let sod = secs.rem_euclid(86400);
+    format!(
+        "{y:04}-{mo:02}-{d:02} {:02}:{:02}:{:02}",
+        sod / 3600,
+        sod % 3600 / 60,
+        sod % 60
+    )
+}
+
+/// "YYYY-MM-DD HH:MM:SS[.ffffff]" → 自 1970-01-01 的分钟数（解析失败 ⇒ None）。
+/// 与 `status.rs::ts_minutes` 同口径（那里是 `pub(crate)`，这里独立一份只为不把
+/// 状态模块的内部实现绑进加密命令；两处都有单测钉死）。
+pub(crate) fn ts_minutes(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    if b.len() < 16 || b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' {
+        return None;
+    }
+    let num = |a: usize, z: usize| -> Option<i64> { s.get(a..z)?.parse::<i64>().ok() };
+    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi) = (num(11, 13)?, num(14, 16)?);
+    if !(1..=12).contains(&mo)
+        || !(1..=31).contains(&d)
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+    {
+        return None;
+    }
+    // 前推公式（Howard Hinnant），与 status.rs 的 days_from_civil 同源
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = y2 - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 1440 + h * 60 + mi)
+}
+
+/// 人读首行的**时区说明**（纯函数 —— 让"这次读数是拿哪个时区算的"成为可测的一句话）。
+///
+/// 为什么值得单抽：2026-10-28 实测踩过「Rust duckdb 会话墙钟 = UTC、本机 Python duckdb = 本机 +8，
+/// 同一套 SQL 差 8.1h」。加固后**落后小时已按系统 UTC 算**（不依赖会话时区），但**读的人必须
+/// 一眼看出**当前会话是不是 UTC —— 否则下次换机仍会有人（或另一个脚本）用 `now()` 重踩。
+pub(crate) fn session_tz_note(
+    as_of_utc: &str,
+    sess: &str,
+    off_h: Option<f64>,
+    is_utc: bool,
+) -> String {
+    let off = match off_h {
+        Some(o) => format!("{o:+.1}h"),
+        None => "不可算".to_string(),
+    };
+    if is_utc {
+        format!(
+            "水位基准 = **系统 UTC** {as_of_utc}；duckdb 会话墙钟 {sess}，相对 UTC {off} = UTC 口径"
+        )
+    } else {
+        format!(
+            "水位基准 = **系统 UTC** {as_of_utc}；duckdb 会话墙钟 {sess}，相对 UTC {off} \
+             ⚠️ **会话时区不是 UTC**（本命令的落后小时已按系统 UTC 算、不受影响；\
+             但若别处仍用 `now()` 就会偏这么多）"
+        )
+    }
+}
+
+/// 分位数（**nearest-rank**：升序切片上取第 `ceil(p·n)` 个）。空 ⇒ None。
+/// 选 nearest-rank 的理由：n≈528 时它与线性插值的差 < 1 个样本，但**可手算对拍**（验收要逐位）。
+pub(crate) fn quantile_sorted(sorted: &[f64], p: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let p = p.clamp(0.0, 1.0);
+    let n = sorted.len();
+    let mut idx = (p * n as f64).ceil() as usize;
+    idx = idx.max(1).min(n);
+    Some(sorted[idx - 1])
+}
+
+/// 逐标的落后小时（相对 `now`；升序）。`now` 解析失败 ⇒ 空（调用方按 unknown 处理）。
+fn lags_hours_sorted(per: &[String], now: &str) -> Vec<f64> {
+    let Some(nm) = ts_minutes(now) else {
+        return Vec::new();
+    };
+    let mut v: Vec<f64> = per
+        .iter()
+        .filter_map(|s| ts_minutes(s))
+        .map(|m| (nm - m) as f64 / 60.0)
+        .collect();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    v
+}
+
+/// 一个数据集的**逐标的水位**（纯函数，单测钉死）。
+pub(crate) struct SymbolWatermark {
+    /// 该 freq/表里**有数据**的标的数
+    pub n: i64,
+    /// 距本次水位 ≤tol 的标的数（同批次齐整度，C7 同口径）
+    pub fresh: i64,
+    /// 距**现在** ≤cadence_h 的标的数（真·新鲜度）
+    pub fresh_now: i64,
+    pub median_lag_hours: Option<f64>,
+    pub p90_lag_hours: Option<f64>,
+    /// 本次水位 = 逐标的最后 ts 的**最大值**（= 老口径的 `max(ts)`，保留作参考）
+    pub level: Option<String>,
+}
+
+pub(crate) fn symbol_watermark(per: &[String], now: &str, cadence_h: f64) -> SymbolWatermark {
+    let tol_min = (crate::status::COVER_TOL_H * 60.0) as i64;
+    let mut mins: Vec<i64> = per.iter().filter_map(|s| ts_minutes(s)).collect();
+    mins.sort_unstable();
+    let n = mins.len() as i64;
+    let level_m = mins.last().copied();
+    let fresh = match level_m {
+        Some(lm) => mins.iter().filter(|m| lm - **m <= tol_min).count() as i64,
+        None => 0,
+    };
+    let lags = lags_hours_sorted(per, now);
+    let fresh_now = lags.iter().filter(|h| **h <= cadence_h).count() as i64;
+    SymbolWatermark {
+        n,
+        fresh,
+        fresh_now,
+        median_lag_hours: quantile_sorted(&lags, 0.50),
+        p90_lag_hours: quantile_sorted(&lags, 0.90),
+        level: level_m.map(crate::status::fmt_ts_minutes),
+    }
+}
+
+// ---------------------------------------------------------------- status
+
 fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let as_json = args.iter().any(|a| a == "--json");
     let color = use_color(args);
@@ -529,15 +720,49 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let conn = open_ro()?;
     let mut sections: Vec<Value> = Vec::new();
     let mut stale = 0;
+    // 全库标的数 = 「新鲜/总」的分母（与"该档有数据的标的数"分开 —— 只有 8 只有数据也是一种事实）
+    let n_sym_all: i64 = if has_table(&conn, "kline") {
+        q_f64(&conn, "SELECT count(DISTINCT symbol) FROM kline", &[]).unwrap_or(0.0) as i64
+    } else {
+        0
+    };
 
-    let now_utc: String = q_str(
+    // 🔴 **"现在"一律取系统 UTC，不取 SQL 会话墙钟**（2026-10-28 lead 拍板的加固）：
+    //    会话墙钟依赖 duckdb 的 TimeZone（Rust 侧实测 UTC、本机 Python `.venv` 是 UTC+8；
+    //    而 `SET TimeZone` 因 icu 不可用改不了，见 `main.rs::LOCAL_NOW_SQL`）。
+    //    只要有一处用会话墙钟算落后，换个 duckdb/换台机器就可能整体偏 8 小时而**无声**。
+    //    ⇒ 现在：lag 全部按 `now_sys`（`SystemTime` = 真 UTC）算，会话墙钟**只作可见性打印**。
+    let now_sys = utc_now_str();
+    // 🔴 2026-10-28（P6 #13，lead 要求）：**状态板第一行就说清"我现在读的是哪个库"**。
+    //    切库（P4：`ducklake_crypto` → `_v2`）最容易"看着对、读错库"，而所有判据都跟着读错对象。
+    //    取法 = `duckdb_databases()` 里 `database_name='crypto'` 的 `path`（= ATTACH 给的 catalog 路径）；
+    //    改读旧库/换目录时这里**必然**变 ⇒ 人读首行与 `--json` 都能看见。
+    let lake_catalog: String = q_str(
+        &conn,
+        "SELECT path FROM duckdb_databases() WHERE database_name='crypto'",
+        &[],
+    )
+    .unwrap_or_else(|| "?".into());
+    let lake_label = {
+        let p = lake_catalog.replace('\\', "/");
+        let mut it = p.rsplit('/');
+        it.next(); // catalog.db
+        it.next().unwrap_or("?").to_string()
+    };
+    // 会话墙钟（仅供人读：让"这次读数是哪个时区算的"当场可见 —— 上次就是它静默差了 8 小时）
+    let sess: String = q_str(
         &conn,
         "SELECT CAST(CAST(now() AS TIMESTAMP) AS VARCHAR)",
         &[],
     )
     .unwrap_or_else(|| "?".into());
-    // 秒级足够（微秒在"数据截至"语境里是噪音，还会把表格撑宽）
-    let now_utc = now_utc.split('.').next().unwrap_or(&now_utc).to_string();
+    let sess = sess.split('.').next().unwrap_or(&sess).to_string();
+    let sess_off_h = match (ts_minutes(&sess), ts_minutes(&now_sys)) {
+        (Some(a), Some(b)) => Some((a - b) as f64 / 60.0),
+        _ => None,
+    };
+    let session_is_utc = matches!(sess_off_h, Some(o) if o.abs() <= 0.034); // ±2 分钟
+    let now_utc = now_sys.clone();
 
     // 各表的"多久没更新算落后"阈值（小时）—— **按更新节奏定，不能按"数据本身的粒度"定**。
     //
@@ -601,27 +826,73 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 &format!("SELECT CAST(max(ts) AS VARCHAR) FROM kline WHERE freq='{f}'"),
                 &[],
             );
+            // 全库 max(ts) 的滞后 —— **保留原义**（机器侧旧字段不变），但它**不再决定 status**：
+            // 它只是"最新那只标的有多新"，会被少数领先标的拉高（本文件顶部「逐标的水位」段）。
+            // ⚠️ 基准用 `?`（系统 UTC 串）而不是 `now()`：见上方 now_sys 的注释。
             let lag_h: Option<f64> = q_f64(
                 &conn,
                 &format!(
-                    "SELECT date_diff('minute', max(ts), CAST(now() AS TIMESTAMP)) / 60.0 \
+                    "SELECT date_diff('minute', max(ts), CAST(? AS TIMESTAMP)) / 60.0 \
                      FROM kline WHERE freq='{f}'"
                 ),
-                &[],
+                &[&now_utc],
             );
-            let st = match (n, lag_h) {
-                (0, _) => "empty",
-                (_, Some(h)) if h > lim => "stale",
-                _ => "ok",
+            // 逐标的水位（判据的依据）
+            let per = per_symbol_last_ts(
+                &conn,
+                &format!(
+                    "SELECT CAST(max(ts) AS VARCHAR) FROM kline WHERE freq='{f}' GROUP BY symbol"
+                ),
+            );
+            let mut wm_note = String::new();
+            let (st, wm) = match &per {
+                Ok(per) if n > 0 => {
+                    let wm = symbol_watermark(per, &now_utc, lim);
+                    let st = match wm.median_lag_hours {
+                        // 🔴 判据 = **中位落后 > 节奏** ⇒ stale（"超过一半标的落后了"才算落后）
+                        Some(md) if md > lim => "stale",
+                        Some(_) => "ok",
+                        // 时间戳全解析不出来 ⇒ 判不了就**不许说 ok**（fail-closed）
+                        None => "unknown",
+                    };
+                    if st == "unknown" {
+                        wm_note = "逐标的最后 ts 全部不可解析 ⇒ 判不了水位（不按 ok 处理）".into();
+                    }
+                    (st, Some(wm))
+                }
+                Ok(_) => ("empty", None),
+                Err(e) => {
+                    // 逐标的查询失败 ⇒ unknown（**绝不回落成 max(ts) 判 ok** —— 那正是要修的病）
+                    wm_note = format!("逐标的水位查询失败（{e}）⇒ 判不了，不按 ok 处理");
+                    ("unknown", None)
+                }
             };
             if st != "ok" {
                 stale += 1;
             }
-            sections.push(json!({
+            let mut section = json!({
                 "name": format!("kline:{f}"), "cn": cn, "status": st, "rows": n,
                 "latest": latest, "lag_hours": lag_h,
-                "threshold_hours": lim, "note": "",
-            }));
+                "threshold_hours": lim, "note": wm_note,
+                // 判据依据（只加字段，不改旧字段语义）
+                "status_basis": "median_per_symbol_lag",
+                "symbols_total": n_sym_all,
+                "coverage_tolerance_hours": crate::status::COVER_TOL_H,
+            });
+            if let Some(w) = wm {
+                section["symbols_with_data"] = json!(w.n);
+                section["symbols_fresh"] = json!(w.fresh);
+                section["symbols_fresh_now"] = json!(w.fresh_now);
+                section["fresh_frac"] = json!(if n_sym_all > 0 {
+                    w.fresh as f64 / n_sym_all as f64
+                } else {
+                    0.0
+                });
+                section["median_lag_hours"] = json!(w.median_lag_hours);
+                section["p90_lag_hours"] = json!(w.p90_lag_hours);
+                section["watermark"] = json!(w.level);
+            }
+            sections.push(section);
         }
     }
     let specs: [(&str, &str, &str, f64); 4] = [
@@ -645,19 +916,39 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             &format!("SELECT CAST(max({tcol}) AS VARCHAR) FROM {tab}"),
             &[],
         );
-        // 滞后小时数由 SQL 侧算（避免在 Rust 里解析时间戳）
+        // 滞后小时数由 SQL 侧算（避免在 Rust 里解析时间戳）；同 kline —— **保留但不作判据**，
+        // 且基准用 `?`（系统 UTC 串，不用会话墙钟 `now()`）
         let lag_h: Option<f64> = q_f64(
             &conn,
             &format!(
-                "SELECT date_diff('minute', max({tcol}), CAST(now() AS TIMESTAMP)) / 60.0 FROM {tab}"
+                "SELECT date_diff('minute', max({tcol}), CAST(? AS TIMESTAMP)) / 60.0 FROM {tab}"
             ),
-            &[],
+            &[&now_utc],
         );
-        // 阈值由上面的 specs 按表给出（funding 是 9h —— 它每 8h 才结算一次）
-        let st = match (n, lag_h) {
-            (0, _) => "empty",
-            (_, Some(h)) if h > lim => "stale",
-            _ => "ok",
+        // 逐标的水位（2026-10-28 同批改：统计族也有"少数领先标的刷绿整表"的同一种病）
+        let per = per_symbol_last_ts(
+            &conn,
+            &format!("SELECT CAST(max({tcol}) AS VARCHAR) FROM {tab} GROUP BY symbol"),
+        );
+        let mut wm_note = String::new();
+        let (st, wm) = match &per {
+            Ok(per) if n > 0 => {
+                let wm = symbol_watermark(per, &now_utc, lim);
+                let st = match wm.median_lag_hours {
+                    Some(md) if md > lim => "stale",
+                    Some(_) => "ok",
+                    None => "unknown",
+                };
+                if st == "unknown" {
+                    wm_note = "逐标的最后 ts 全部不可解析 ⇒ 判不了水位（不按 ok 处理）".into();
+                }
+                (st, Some(wm))
+            }
+            Ok(_) => ("empty", None),
+            Err(e) => {
+                wm_note = format!("逐标的水位查询失败（{e}）⇒ 判不了，不按 ok 处理");
+                ("unknown", None)
+            }
         };
         if st != "ok" {
             stale += 1;
@@ -666,11 +957,30 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if matches!(tab, "open_interest" | "long_short" | "taker_ratio") {
             note = format!("交易所只保留最近 {RECENT_ONLY_DAYS} 天，更早区间要不到（非缺口）");
         }
-        sections.push(json!({
+        if !wm_note.is_empty() {
+            note = if note.is_empty() {
+                wm_note
+            } else {
+                format!("{note}；{wm_note}")
+            };
+        }
+        let mut section = json!({
             "name": tab, "cn": cn, "status": st, "rows": n,
             "latest": latest, "lag_hours": lag_h,
             "threshold_hours": lim, "note": note,
-        }));
+            "status_basis": "median_per_symbol_lag",
+            "symbols_total": n_sym_all,
+            "coverage_tolerance_hours": crate::status::COVER_TOL_H,
+        });
+        if let Some(w) = wm {
+            section["symbols_with_data"] = json!(w.n);
+            section["symbols_fresh"] = json!(w.fresh);
+            section["symbols_fresh_now"] = json!(w.fresh_now);
+            section["median_lag_hours"] = json!(w.median_lag_hours);
+            section["p90_lag_hours"] = json!(w.p90_lag_hours);
+            section["watermark"] = json!(w.level);
+        }
+        sections.push(section);
     }
 
     let sym_n = if has_table(&conn, "symbol_meta") {
@@ -702,7 +1012,17 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let data = json!({
+        // 「现在」= **系统 UTC**（不随 duckdb 会话时区漂移）；见 now_sys/utc_now_str 的注释
         "as_of_query_utc": now_utc,
+        // 🆕 2026-10-28（lead 拍板）：**把取数时刻的时区打出来** —— 否则换机/换 duckdb 时
+        //    会话墙钟变了也没人看得出（实测差过 8.1h）。`session_is_utc=false` 时落后小时
+        //    仍是**对的**（lag 已改用系统 UTC 算），但这行会大声提醒"当前会话时区不是 UTC"。
+        "session_wallclock": sess,
+        "session_tz_offset_hours": sess_off_h,
+        "session_is_utc": session_is_utc,
+        // 🆕 2026-10-28（P6 #13）：**当前指向哪个库**（判据：改读旧库时这两个字段必然变）
+        "lake_catalog": lake_catalog,
+        "lake_dir": lake_label,
         "symbols": sym_n,
         "freqs": freqs,
         "sections": sections,
@@ -718,34 +1038,53 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         // 修法：--json 且 stale 时**不吐** ok envelope，直接 Err —— 由 main 统一打
         // **单个** fail envelope（契约：fail 无 data 字段，stale 明细进 error.message）。
         if stale > 0 {
+            // 🔴 2026-10-28：错误摘要改成**逐标的口径**（旧版打 `滞后{h}h` = 全库 max(ts)，
+            //    等于把"8/529 只新鲜"这件事又藏回一句话里）。`lag_hours` 仍在 sections 里。
             let bad: Vec<String> = sections
                 .iter()
                 .filter(|s| s["status"].as_str().unwrap_or("") != "ok")
                 .map(|s| {
-                    format!(
-                        "{}={} 滞后{:.0}h",
-                        s["name"].as_str().unwrap_or("?"),
-                        s["status"].as_str().unwrap_or("?"),
-                        s["lag_hours"].as_f64().unwrap_or(0.0)
-                    )
+                    let med = s["median_lag_hours"].as_f64();
+                    let fresh = s["symbols_fresh"].as_i64();
+                    let tot = s["symbols_total"].as_i64();
+                    match (med, fresh, tot) {
+                        (Some(h), Some(f), Some(t)) => format!(
+                            "{}={} 中位落后{h:.0}h（新鲜 {f}/{t}）",
+                            s["name"].as_str().unwrap_or("?"),
+                            s["status"].as_str().unwrap_or("?")
+                        ),
+                        _ => format!(
+                            "{}={}（逐标的水位不可判）",
+                            s["name"].as_str().unwrap_or("?"),
+                            s["status"].as_str().unwrap_or("?")
+                        ),
+                    }
                 })
                 .collect();
             return Err(format!("rejected: {stale} 个数据节非 ok（{}）", bad.join("、")).into());
         }
         println!("{}", emit::ok("crypto status", &data));
     } else {
-        out(&format!("加密数据层状态（UTC 口径，查询时刻 {now_utc}）"));
+        // 🔴 首行必须写清**这次读数是拿哪个时区算的**（2026-10-28 lead 拍板：时区坑要可见）。
+        //    `as_of_query_utc` = 系统 UTC（lag 的基准）；后面那半句 = duckdb **会话墙钟**及其偏移，
+        //    换机/换 duckdb 让会话时区变了，这里当场能看出来（实测差过 8.1h）。
+        out(&format!(
+            "加密数据层状态（**读库 = {lake_label}**（{lake_catalog}）；{}）",
+            session_tz_note(&now_utc, &sess, sess_off_h, session_is_utc)
+        ));
         out(&format!(
             "标的 {sym_n} 个｜周期 {freqs:?}｜import_log ok={log_ok} fail={log_fail}\
              ｜判落后基准 {cadence_h:.0}h"
         ));
         out("");
         out(&format!(
-            "{}{}{}{}",
-            pad_r("表", 16),
+            "{}{}{}{}{}{}",
+            pad_r("表", 18),
             pad_l("行数", 12),
-            pad_r("  最新", 22),
-            pad_l("滞后(h)", 10)
+            pad_l("新鲜/总", 10),
+            pad_l("中位落后(h)", 12),
+            pad_l("p90(h)", 9),
+            pad_r("  全库最新(非水位)", 20)
         ));
         for s in &sections {
             let mark = match s["status"].as_str().unwrap_or("") {
@@ -753,27 +1092,242 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "stale" => paint("⚠", "33", color),
                 _ => paint("✗", "31", color),
             };
+            let fresh = match (s["symbols_fresh"].as_i64(), s["symbols_total"].as_i64()) {
+                (Some(f), Some(t)) => format!("{f}/{t}"),
+                _ => "--".to_string(),
+            };
             out(&format!(
-                "{}{}{}{} {}",
-                pad_r(&format!("{} {}", mark, s["cn"].as_str().unwrap_or("")), 16),
+                "{}{}{}{}{}{} {}",
+                pad_r(&format!("{} {}", mark, s["cn"].as_str().unwrap_or("")), 18),
                 pad_l(&group_fixed(s["rows"].as_f64().unwrap_or(0.0), 0), 12),
-                pad_r(&format!("  {}", s["latest"].as_str().unwrap_or("--")), 22),
-                pad_l(&or_dash(s["lag_hours"].as_f64(), |h| format!("{h:.1}")), 9),
+                pad_l(&fresh, 10),
+                pad_l(
+                    &or_dash(s["median_lag_hours"].as_f64(), |h| format!("{h:.1}")),
+                    12
+                ),
+                pad_l(
+                    &or_dash(s["p90_lag_hours"].as_f64(), |h| format!("{h:.1}")),
+                    9
+                ),
+                pad_r(&format!("  {}", s["latest"].as_str().unwrap_or("--")), 20),
                 s["status"].as_str().unwrap_or("")
             ));
         }
         out("");
-        out("注：持仓量/多空比/主动买卖量 交易所只保留最近 30 天 —— 更早区间要不到，不算缺口。");
+        // 🔴 口径必须写在人读视图里（2026-10-28）：否则下一个人只会看到"全库最新"，
+        //    又把"8/529 只新鲜"读成"滞后 12h 还行"（缺陷正本：加密水位报告 §0/§1.2）。
+        out("水位口径 = **逐标的**（每只标的自己的最后 ts），不是全库 max(ts)：");
         out(&format!(
-            "    「落后」按**更新节奏**判（本次 {cadence_h:.0}h）—— 加密在日更里是每日一步，\n\
-             \x20   不是连续行情；按别的节奏跑请用 --cadence-hours N 说明。"
+            "    「新鲜/总」= 距**本次水位**（逐标的最后 ts 的最大值）≤{:.0}h 的标的数 / 全库标的数；",
+            crate::status::COVER_TOL_H
         ));
+        out("    与 `加密质检.py` C7、`md_tools status` 的加密节同口径（同批次齐整度）。");
+        out(&format!(
+            "    「中位落后 / p90」= 逐标的最后 ts 相对**现在**的小时数分位（nearest-rank）；判据 = 中位落后 > 节奏（本次 {cadence_h:.0}h）⇒ stale。"
+        ));
+        out("    「全库最新(非水位)」= 全库 max(ts)，只作参考：实测 529 只里 8 只新鲜也叫“最新”。");
+        out("注：持仓量/多空比/主动买卖量 交易所只保留最近 30 天 —— 更早区间要不到，不算缺口。");
         out("    本命令纯只读、不联网；数据更新请跑 scripts\\v2\\落地\\加密日更.py。");
     }
 
     if !as_json && stale > 0 {
         return Err(format!("rejected: {stale} 个数据节非 ok（stale/empty/missing）").into());
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- funding-validity
+//
+// **为什么这条子命令存在**（2026-10-28，B3 同源判据的机器出口）：
+//   `工作区\加密业务层重建_20261028\业务层生产就绪规格_20261028.md` §3 要求
+//   「业务层 `funding_effective.is_valid` 与回测引擎的资金费 fail-closed 判据**同源**」，
+//   判据 B3-4 = 随机抽 1,000 行、两侧 `is_valid` **逐行相等**。
+//   ⇒ 必须有一个**可机器调用**的出口把引擎侧的判定摊成 CSV；否则业务层只能 SKIP
+//     （"引擎侧出口没就绪"），那等于判据不成立。
+//
+// 判定本体 = `sim_core::crypto::funding_row_valid`（**引擎 `load_funding` 调同一个函数**），
+// 本命令只负责「读 parquet → 判 → 摊平」，**不实现第二套规则**。
+//
+// ⚠️ 与引擎的差异在**处置**而非口径（刻意）：引擎遇非法行是**整轮 Err**（fail-closed）；
+//    本命令逐行标记（好让业务层把 `is_valid=false` 的行筛掉再喂引擎）。同一个判定函数。
+fn cmd_funding_validity(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let (mut funding, mut outcsv, mut rows_csv) = (String::new(), String::new(), String::new());
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" | "--no-color" => i += 1,
+            "--funding" => {
+                funding = take_val(args, i + 1, "--funding")?;
+                i += 2;
+            }
+            "--out" => {
+                outcsv = take_val(args, i + 1, "--out")?;
+                i += 2;
+            }
+            "--rows" => {
+                rows_csv = take_val(args, i + 1, "--rows")?;
+                i += 2;
+            }
+            a => return Err(format!("bad_args: crypto funding-validity 未知参数 {a}").into()),
+        }
+    }
+    if funding.is_empty() {
+        return Err("bad_args: crypto funding-validity 需要 --funding <parquet|目录>".into());
+    }
+    let p = std::path::Path::new(&funding);
+    if !p.exists() {
+        return Err(format!("bad_args: --funding 路径不存在：{funding}").into());
+    }
+    // 抽样清单（可选）：`symbol,funding_time` 两列 CSV。**两侧必须用同一份**才能逐行对拍。
+    let mut want: Option<std::collections::HashSet<(String, String)>> = None;
+    if !rows_csv.is_empty() {
+        let txt = std::fs::read_to_string(&rows_csv)
+            .map_err(|e| format!("bad_args: --rows 读不到：{rows_csv}（{e}）"))?;
+        let mut set = std::collections::HashSet::new();
+        for (ln, line) in txt.lines().enumerate() {
+            let t = line.trim().trim_end_matches('\r');
+            if t.is_empty() {
+                continue;
+            }
+            let mut it = t.split(',');
+            let (Some(sym), Some(ts)) = (it.next(), it.next()) else {
+                return Err(
+                    format!("bad_args: --rows 第 {} 行不是 symbol,funding_time", ln + 1).into(),
+                );
+            };
+            if ln == 0 && sym.eq_ignore_ascii_case("symbol") {
+                continue; // 表头
+            }
+            set.insert((sym.trim().to_string(), ts.trim().to_string()));
+        }
+        want = Some(set);
+    }
+
+    let src = if p.is_dir() {
+        format!("{}/**/*.parquet", funding.replace('\\', "/"))
+    } else {
+        funding.replace('\\', "/")
+    };
+    let con = Connection::open_in_memory()?;
+    harden(&con)?;
+    con.execute("SET threads = 4", [])?;
+    con.execute("SET memory_limit = '4GB'", [])?;
+    let mut stmt = con
+        .prepare(&format!(
+            "SELECT symbol, CAST(funding_time AS VARCHAR), funding_rate, mark_price \
+             FROM read_parquet('{src}') ORDER BY symbol, funding_time"
+        ))
+        .map_err(|e| {
+            format!(
+                "bad_args: --funding 读取失败（列契约须为 \
+                 symbol/funding_time/funding_rate/mark_price）：{e}"
+            )
+        })?;
+    // 🔴 NULL 必须**原样保留**（`Option<f64>`）：`mark_price` NULL 正是引擎的拒跑原因之一，
+    //    读成 `f64` 会变 Err 或 0 —— 两者都会毁掉这条判据。
+    let it = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+                r.get::<_, Option<f64>>(3)?,
+            ))
+        })
+        .map_err(|e| format!("bad_args: --funding 查询失败：{e}"))?;
+
+    let (mut n_read, mut n_valid) = (0i64, 0i64);
+    let mut by_reason: std::collections::BTreeMap<&'static str, i64> = Default::default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut missing: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String)> = Default::default();
+    for row in it {
+        let (sym, ts, rate, mark) = row.map_err(|e| format!("error: {e}"))?;
+        if let Some(w) = &want {
+            let key = (sym.clone(), ts.clone());
+            if !w.contains(&key) {
+                continue;
+            }
+            seen.insert(key);
+        }
+        n_read += 1;
+        let reason = sim_core::crypto::funding_row_valid(rate, mark);
+        let ok = reason.is_none();
+        if ok {
+            n_valid += 1;
+        } else if let Some(r) = reason {
+            *by_reason.entry(r).or_insert(0) += 1;
+        }
+        lines.push(format!(
+            "{sym},{ts},{},{},{},{}",
+            rate.map(|v| format!("{v:.17e}")).unwrap_or_default(),
+            mark.map(|v| format!("{v:.17e}")).unwrap_or_default(),
+            if ok { "true" } else { "false" },
+            reason.unwrap_or("")
+        ));
+    }
+    if let Some(w) = &want {
+        for k in w {
+            if !seen.contains(k) {
+                missing.push(k.clone());
+            }
+        }
+    }
+    if !outcsv.is_empty() {
+        let mut body =
+            String::from("symbol,funding_time,funding_rate,mark_price,is_valid,reason\n");
+        for l in &lines {
+            body.push_str(l);
+            body.push('\n');
+        }
+        std::fs::write(&outcsv, body)
+            .map_err(|e| format!("bad_args: --out 写不了：{outcsv}（{e}）"))?;
+    }
+    let n_invalid = n_read - n_valid;
+    let data = json!({
+        "funding": funding,
+        "rows_read": n_read,
+        "rows_requested": want.as_ref().map(|w| w.len() as i64),
+        "rows_missing": missing.len(),
+        "missing_sample": missing.iter().take(5).map(|(s, t)| format!("{s}@{t}")).collect::<Vec<_>>(),
+        "valid": n_valid,
+        "invalid": n_invalid,
+        "invalid_by_reason": by_reason,
+        "out": if outcsv.is_empty() { Value::Null } else { json!(outcsv) },
+        "criteria": "sim_core::crypto::funding_row_valid（与引擎 load_funding 同一个函数）",
+        "reason_codes": ["rate_null", "mark_price_null", "mark_price_nonpositive"],
+    });
+    if as_json {
+        println!("{}", emit::ok("crypto funding-validity", &data));
+        return Ok(());
+    }
+    out("加密资金费行有效性（判定 = sim_core::crypto::funding_row_valid，与引擎同源）");
+    out(&format!(
+        "  读到 {n_read} 行｜合法 {n_valid}｜非法 {n_invalid}"
+    ));
+    if !by_reason.is_empty() {
+        let s: Vec<String> = by_reason.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        out(&format!("  非法按原因：{}", s.join(" / ")));
+    }
+    if want.is_some() {
+        out(&format!(
+            "  抽样清单：请求 {} 行｜缺 {} 行{}",
+            data["rows_requested"],
+            missing.len(),
+            if missing.is_empty() {
+                String::new()
+            } else {
+                format!("（如 {}）", data["missing_sample"])
+            }
+        ));
+    }
+    if !outcsv.is_empty() {
+        out(&format!("  逐行结果：{outcsv}"));
+    }
+    out(
+        "  注：引擎遇非法行是**整轮拒跑**（fail-closed）；本命令逐行标记 —— 判定同一个函数、处置不同。",
+    );
     Ok(())
 }
 
@@ -962,7 +1516,11 @@ pub fn cmd_crypto(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "status" => cmd_status(&rest),
         "query" => cmd_query(&rest),
         "overview" => cmd_overview(&rest),
-        _ => Err(format!("bad_args: crypto 未知子命令 '{sub}'（status|query|overview）").into()),
+        "funding-validity" => cmd_funding_validity(&rest),
+        _ => Err(format!(
+            "bad_args: crypto 未知子命令 '{sub}'（status|query|overview|funding-validity）"
+        )
+        .into()),
     }
 }
 
@@ -1064,5 +1622,142 @@ mod tests {
         // 0 是"真的是 0"，None 才是"没有" —— 面板里必须看得出区别
         assert_eq!(or_dash(Some(0.0), |v| format!("{v:.2}")), "0.00");
         assert_eq!(or_dash(None::<f64>, |v| format!("{v:.2}")), "--");
+    }
+
+    // ── 逐标的水位（2026-10-28，P6 / 技术债 19）────────────────────────────────
+    // 这一组是**缺陷的负例**：改回"全库 max(ts) ≈ 12.3h 就报 ok"的旧口径，③ 必红。
+
+    #[test]
+    fn session_tz_note_both_branches_are_visible() {
+        // lead 2026-10-28 拍板的可见性判据：人读首行**必须**说明"这次读数是拿哪个时区算的"。
+        // 两个分支都要能红：不是 UTC 时必须出现 ⚠️ 与偏移量（否则换机后又会有人按 UTC 读）。
+        let a = session_tz_note(
+            "2026-10-28 10:00:00",
+            "2026-10-28 10:00:00",
+            Some(0.0),
+            true,
+        );
+        assert!(a.contains("系统 UTC") && a.contains("UTC 口径"), "{a}");
+        assert!(!a.contains("⚠️"), "UTC 会话不该报错：{a}");
+        let b = session_tz_note(
+            "2026-10-28 10:00:00",
+            "2026-10-28 18:00:00",
+            Some(8.0),
+            false,
+        );
+        assert!(
+            b.contains("⚠️") && b.contains("+8.0h") && b.contains("不是 UTC"),
+            "会话不是 UTC 时必须大声说出来：{b}"
+        );
+        // 偏移算不出来（会话墙钟解析失败）也不许静默 —— 打"不可算"
+        let c = session_tz_note("2026-10-28 10:00:00", "?", None, false);
+        assert!(c.contains("不可算") && c.contains("⚠️"), "{c}");
+    }
+
+    #[test]
+    fn ts_minutes_parses_library_timestamps() {
+        // 库内 CAST(max(ts) AS VARCHAR) 的实测形态（秒 / 微秒两种）。
+        // 期望值 = Python `(dt - 1970-01-01).total_seconds()//60` 手算对拍（两侧同源口径）。
+        assert_eq!(ts_minutes("2026-10-27 19:44:00"), Some(29_885_504));
+        assert_eq!(ts_minutes("2026-10-27 19:44:00.123456"), Some(29_885_504));
+        assert_eq!(ts_minutes("2026-10-23 00:00:00"), Some(29_878_560));
+        assert_eq!(ts_minutes("junk"), None);
+        assert_eq!(ts_minutes("2026-13-01 00:00:00"), None);
+        assert_eq!(ts_minutes(""), None);
+    }
+
+    /// 🔴 **时基不变量**（2026-10-28 实测踩到）：逐标的落后 = 库内 UTC naive `ts` 与
+    /// `CAST(now() AS TIMESTAMP)`（**会话墙钟**）之差 ⇒ 会话墙钟必须是 UTC。
+    /// 实测：Rust 侧 duckdb = UTC，本机 Python `.venv` duckdb = 本地 +8；两侧混用会让
+    /// 全库滞后静默偏 8 小时（oracle 首跑就撞上了：1m 中位 114.2h vs 106.1h）。
+    /// 这条测不出"业务对不对"，但能抓住"duckdb 升级/换机器把会话时区改了"这一类静默漂移。
+    #[test]
+    fn session_now_is_utc_wall_clock() {
+        let conn = duckdb::Connection::open_in_memory().expect("内存库");
+        let s: String = conn
+            .query_row(
+                "SELECT CAST(CAST(now() AS TIMESTAMP) AS VARCHAR)",
+                [],
+                |r| r.get(0),
+            )
+            .expect("取会话墙钟");
+        let sess = ts_minutes(&s).expect("解析会话墙钟");
+        let now_utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("系统时钟")
+            .as_secs() as i64
+            / 60;
+        assert!(
+            (sess - now_utc).abs() <= 5,
+            "会话墙钟 {s} 与系统 UTC 相差 {:.1}h ⇒ 逐标的落后会整体偏（本机实测应为 UTC）",
+            (sess - now_utc) as f64 / 60.0
+        );
+        // 🔴 **加固后的判据（2026-10-28 lead 拍板）**：`crypto status` 的"现在"改成**系统 UTC**
+        //    （`utc_now_str()`），不再依赖会话时区 ⇒ 会话时区怎么变，落后小时都不动。
+        //    这里钉死三点：① 它可解析；② 与系统时钟同源（±2 分钟）；③ 与 duckdb 无关（纯 std）。
+        let sys_str = utc_now_str();
+        let sys_min = ts_minutes(&sys_str).expect("utc_now_str 必须可解析");
+        assert!(
+            (sys_min - now_utc).abs() <= 2,
+            "utc_now_str()={sys_str} 与系统 UTC 相差 {:.1}h（应≈0）",
+            (sys_min - now_utc) as f64 / 60.0
+        );
+        assert_eq!(sys_str.len(), 19, "形态必须是 YYYY-MM-DD HH:MM:SS");
+    }
+
+    #[test]
+    fn quantile_nearest_rank_is_hand_checkable() {
+        let v = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(quantile_sorted(&v, 0.50), Some(3.0)); // ceil(0.5*5)=3 → 第 3 个
+        assert_eq!(quantile_sorted(&v, 0.90), Some(5.0)); // ceil(0.9*5)=5
+        assert_eq!(quantile_sorted(&v, 0.0), Some(1.0)); // 夹到第 1 个
+        assert_eq!(quantile_sorted(&v, 1.0), Some(5.0));
+        assert_eq!(quantile_sorted(&[], 0.5), None);
+        // n=4：p50 ⇒ ceil(2)=2 → 第 2 个（小样本偏保守，不会报出比实际更"新鲜"的值）
+        assert_eq!(quantile_sorted(&[1.0, 2.0, 3.0, 4.0], 0.5), Some(2.0));
+    }
+
+    #[test]
+    fn symbol_watermark_exposes_the_8_of_528_illusion() {
+        // **缺陷复刻**（加密水位报告 §0/§1.2 的实测形态）：528 只里 8 只到"10-27 19:44"，
+        // 其余 520 只停在"10-23 00:00"。旧口径只看 max(ts) ⇒ 滞后 = 12.3h（像没事）；
+        // 逐标的中位落后 = 约 4.6 天 ⇒ 必须 stale。
+        let now = "2026-10-28 08:06:00";
+        let mut per = vec!["2026-10-27 19:44:00".to_string(); 8];
+        per.extend(vec!["2026-10-23 00:00:00".to_string(); 520]);
+        let wm = symbol_watermark(&per, now, 26.0);
+        assert_eq!(wm.n, 528);
+        assert_eq!(wm.fresh, 8, "新鲜（距水位≤6h）应只有 8 只");
+        assert_eq!(wm.fresh_now, 8, "距现在≤26h 的也只有那 8 只");
+        let med = wm.median_lag_hours.expect("中位落后必须可算");
+        assert!((med - 128.1).abs() < 0.2, "中位落后应≈128h，实际 {med}");
+        let p90 = wm.p90_lag_hours.expect("p90 必须可算");
+        assert!((p90 - 128.1).abs() < 0.2, "p90 也应≈128h，实际 {p90}");
+        assert_eq!(wm.level.as_deref(), Some("2026-10-27 19:44:00"));
+        // 旧口径（全库 max(ts) 距现在）只有 12.4h —— 这就是"报 ok"的来源
+        let max_lag =
+            (ts_minutes(now).unwrap() - ts_minutes("2026-10-27 19:44:00").unwrap()) as f64 / 60.0;
+        assert!(
+            max_lag < 26.0 && med > 26.0,
+            "必须有 max 判 ok / 中位判 stale 的分歧"
+        );
+    }
+
+    #[test]
+    fn symbol_watermark_all_fresh_is_ok() {
+        // 正例：整批都在一个节奏内 ⇒ 中位落后小、新鲜 = 全部（别把正常态判成 stale）
+        let now = "2026-10-28 08:06:00";
+        let per: Vec<String> = (0..528)
+            .map(|i| format!("2026-10-28 {:02}:00:00", (i % 6) + 1))
+            .collect();
+        let wm = symbol_watermark(&per, now, 26.0);
+        assert_eq!(wm.fresh, 528);
+        assert_eq!(wm.fresh_now, 528);
+        assert!(wm.median_lag_hours.unwrap() < 8.0);
+        // 空输入（该档还没数据）⇒ 三项都是 None/0，不许 panic、也不许算成"新鲜"
+        let e = symbol_watermark(&[], now, 26.0);
+        assert_eq!((e.n, e.fresh, e.fresh_now), (0, 0, 0));
+        assert_eq!(e.median_lag_hours, None);
+        assert_eq!(e.level, None);
     }
 }
