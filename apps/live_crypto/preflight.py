@@ -184,6 +184,15 @@ def check_rounds(state: Path, now_ms: int) -> dict:
     #    `exec` 根本没产生 ⇒ `failed` 恒 0，只靠 `failed` 判会一直绿。
     #    而"缓存不可用"意味着**引擎在空转、一张单都不会下** —— 必须判红。
     cache_bad = [r for r in recent if (r.get("cache") or {}).get("ok") is False]
+    # 🔴 **跨源对拍**（2026-10-28）：`cache.mismatch` 把"本轮 REST 的 bar"与"缓存里的同键旧值"
+    #    比一遍（在 merge 之前）。实测旧镜像写坏过 251 行（SANDUSDT 差 −9.2%，
+    #    源字节仲裁缓存错），而这类污染在任何日志里都看不出来。
+    #    口径：**>1% 算污染**（判红）；1e-3~1% 算精度漂移（判黄，湖与 REST 的小数位不同）；
+    #    ≤1e-3 视为一致。
+    _mm = [(r.get("cache") or {}).get("mismatch") or {} for r in recent]
+    _mm = [m for m in _mm if m.get("ok")]
+    _pol = [m for m in _mm if float(m.get("max_rel") or 0) > 1e-2]
+    _prec = [m for m in _mm if 1e-3 < float(m.get("max_rel") or 0) <= 1e-2]
     detail = (f"共 {len(rows)} 轮｜最近 6 轮 failed={sum(int(r.get('failed') or 0) for r in recent)}"
               f"｜cache_ok 异常 {len(cache_bad)} 轮"
               f"｜最后 {gap_s / 60:.1f} 分钟前（bar={last.get('bar')}）")
@@ -198,6 +207,17 @@ def check_rounds(state: Path, now_ms: int) -> dict:
         return _bad("P8 轮次连续",
                     detail + f"｜**缓存不可用 ⇒ 引擎在空转**（最近：{_c}）",
                     cache_bad=len(cache_bad))
+    if _pol:
+        _w = (_pol[-1].get("worst") or [{}])[0]
+        return _bad("P8 轮次连续",
+                    detail + f"｜**缓存里有污染行**：最大相对差 {_pol[-1].get('max_rel')}"
+                             f"（{_w.get('sym')} {_w.get('t')} 缓存 {_w.get('old')} vs 本轮 "
+                             f"{_w.get('new')}）⇒ 旧值与本轮行情不符，会污染策略目标",
+                    polluted=len(_pol))
+    if _prec:
+        return _warn("P8 轮次连续",
+                     detail + f"｜缓存与本轮有精度级差异（最大 {_prec[-1].get('max_rel')}，"
+                              f"{_prec[-1].get('n_over_tol')} 行）—— 多源小数位不同，非污染")
     return _ok("P8 轮次连续", detail)
 
 

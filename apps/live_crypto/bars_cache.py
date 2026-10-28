@@ -246,6 +246,59 @@ def load(path: Any = None) -> Any:
     return df.drop_duplicates(subset=["ts_code", "time"], keep="last").reset_index(drop=True)
 
 
+def diff_against(new_df: Any, *, path: Any = None, symbols: Sequence[str] | None = None,
+                 tol: float = 1e-9) -> dict:
+    """本轮行情 vs **缓存里的同键旧值**：数出不一致的行（2026-10-28 新增）。
+
+    必须在 `merge()` **之前**调用 —— merge 是"新覆盖旧"，比完就一样了，比不出东西。
+
+    返回 `{ok, n_cmp, n_over_tol, max_rel, worst}`：
+    * `ok=False` ⇒ 缓存不存在（冷启动首轮），这条判据不适用；
+    * `max_rel` = 收盘价最大相对差；`worst` = 前 3 个不一致样例。
+
+    ⚠️ 阈值由**调用方**按自己的口径判（`magic` 用 1% 判红、1e-3 判"精度漂移"）：
+    本函数只如实数数，不替调用方定"多少算坏"。
+    """
+    import pandas as pd                                            # noqa: PLC0415
+
+    p = Path(path) if path is not None else None
+    if p is None or not p.exists():
+        return {"ok": False, "n_cmp": 0, "n_over_tol": 0, "max_rel": 0.0, "worst": [],
+                "detail": "缓存不存在（冷启动首轮）"}
+    try:
+        old = pd.read_parquet(p)
+    except Exception as e:                                         # noqa: BLE001
+        return {"ok": False, "n_cmp": 0, "n_over_tol": 0, "max_rel": 0.0, "worst": [],
+                "detail": f"读缓存失败：{type(e).__name__}"}
+    cols = ["ts_code", "time", "open", "high", "low", "close"]
+    if any(c not in old.columns for c in cols) or any(c not in new_df.columns for c in cols):
+        return {"ok": False, "n_cmp": 0, "n_over_tol": 0, "max_rel": 0.0, "worst": [],
+                "detail": "列不全，跳过对拍"}
+    a = new_df.loc[:, cols].copy()
+    b = old.loc[:, cols].copy()
+    if symbols:
+        keep = set(symbols)
+        a = a[a["ts_code"].isin(keep)]
+        b = b[b["ts_code"].isin(keep)]
+    m = a.merge(b, on=["ts_code", "time"], suffixes=("_new", "_old"), how="inner")
+    if m.empty:
+        return {"ok": True, "n_cmp": 0, "n_over_tol": 0, "max_rel": 0.0, "worst": [],
+                "detail": "无重叠键"}
+    rel = (m["close_new"] - m["close_old"]).abs() / m["close_old"].abs().clip(lower=1e-12)
+    over = rel > tol
+    worst = []
+    if over.any():
+        idx = rel[over].sort_values(ascending=False).head(3).index
+        for i in idx:
+            r = m.loc[i]
+            worst.append({"sym": r["ts_code"], "t": str(r["time"]),
+                          "new": float(r["close_new"]), "old": float(r["close_old"]),
+                          "rel": round(float(rel.loc[i]), 6)})
+    return {"ok": True, "n_cmp": int(len(m)), "n_over_tol": int(over.sum()),
+            "max_rel": round(float(rel.max()), 8), "worst": worst,
+            "detail": f"重叠 {len(m)} 行｜超阈 {int(over.sum())}｜最大相对差 {float(rel.max()):.2e}"}
+
+
 def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
           symbols: Sequence[str] | None = None,
           keep_days: int = KEEP_DAYS, now_ms: int | None = None) -> dict:

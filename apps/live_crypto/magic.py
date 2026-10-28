@@ -311,6 +311,12 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
             #    那等于"用过期信号下今天的单"，比不交易危险得多（缓存上线后新增的风险面，2026-10-27 自查）。
             raise bars_cache.BarsCacheError(
                 "本轮 klines 没有任何已收盘 bar（行情全失败）⇒ 拒绝拿过期 bar 出目标")
+        # 🔴 **跨源对拍**（2026-10-28）：本轮 REST 的 bar vs 缓存里的同键旧值。
+        #    必须在 merge **之前**（merge 是"新覆盖旧"，比完就一样了）。
+        #    动机（实测）：旧镜像写进缓存的 251 行与**源字节**不符
+        #    （SANDUSDT 2026-10-19 03:15 缓存 C=0.05509 vs 源 C=0.06068，差 −9.2%），
+        #    而它们仍在 21 天窗口里、会污染策略目标 —— 这类污染在任何日志里都看不出来。
+        _mism = bars_cache.diff_against(df, path=cache_p, symbols=spec["symbols"])
         cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms)
         if not cinfo.get("ok"):
             # 冷启动 / 长停机：每轮只花 45s 补种子（分几轮自动补满；期间 fail-closed 不交易）
@@ -338,6 +344,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         out["seconds"] = round(time.time() - t0, 2)
         return out
     out["cache"] = {"ok": bool(cinfo.get("ok")), "rows": int(cinfo.get("rows") or 0),
+                    "mismatch": _mism,
                     "bars_median": int(cinfo.get("bars_median") or 0),
                     "buckets_4h_median": float(cinfo.get("buckets_4h_median") or 0.0),
                     "buckets_4h_min": float(cinfo.get("buckets_4h_min") or 0.0),

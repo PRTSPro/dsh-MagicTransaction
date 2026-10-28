@@ -430,6 +430,69 @@ def test_orders_today():
         tdl.cleanup()
 
 
+def test_cache_mismatch():
+    print("=== K P8 缓存跨源对拍 ===")
+    import json as _json
+    import tempfile as _tf
+    import time as _t
+
+    def _mk(mm: dict, n: int = 3):
+        td = _tf.TemporaryDirectory()
+        d = Path(td.name)
+        now = _t.time()
+        with (d / "magic_rounds.jsonl").open("w", encoding="utf-8") as fh:
+            for i in range(n):
+                fh.write(_json.dumps({
+                    "ts": _t.strftime("%Y-%m-%dT%H:%M:%S", _t.localtime(now - i * 300)),
+                    "bar": "2026-10-28T01:00:00", "failed": 0, "placed": 0, "rejected": 0,
+                    "cache": {"ok": True, "mismatch": mm}}) + "\n")
+        (d / "magic_last_bar").write_text(str(int(now * 1000) - 300_000), encoding="utf-8")
+        return td, d
+
+    # K1 完全一致 ⇒ ok
+    td, d = _mk({"ok": True, "n_cmp": 1000, "n_over_tol": 0, "max_rel": 0.0})
+    try:
+        r = P.check_rounds(d, int(_t.time() * 1000))
+        chk("K1 跨源一致 ⇒ P8 ok", r["state"], "ok")
+    finally:
+        td.cleanup()
+
+    # K2 污染（>1%，就是实测那个 9.2%）⇒ blocked
+    td, d = _mk({"ok": True, "n_cmp": 1000, "n_over_tol": 5, "max_rel": 0.0921,
+                 "worst": [{"sym": "SANDUSDT", "t": "2026-10-19 03:15:00",
+                            "new": 0.06068, "old": 0.05509, "rel": 0.0921}]})
+    try:
+        r = P.check_rounds(d, int(_t.time() * 1000))
+        chk("K2 缓存污染 9.2% ⇒ P8 blocked", r["state"], "blocked")
+        chk("K3 报出污染标的与新旧值",
+            "SANDUSDT" in r["detail"] and "0.05509" in r["detail"], True)
+    finally:
+        td.cleanup()
+
+    # K4 精度级漂移（1e-3~1%）⇒ warn（不阻塞，多源小数位不同是常态）
+    td, d = _mk({"ok": True, "n_cmp": 1000, "n_over_tol": 300, "max_rel": 0.004})
+    try:
+        r = P.check_rounds(d, int(_t.time() * 1000))
+        chk("K4 精度级差异 ⇒ P8 warn（不阻塞）", r["state"], "warn")
+    finally:
+        td.cleanup()
+
+    # K5 老账本没有 mismatch 字段 ⇒ 不因此变红（向后兼容）
+    td = _tf.TemporaryDirectory()
+    d = Path(td.name)
+    now = _t.time()
+    with (d / "magic_rounds.jsonl").open("w", encoding="utf-8") as fh:
+        fh.write(_json.dumps({"ts": _t.strftime("%Y-%m-%dT%H:%M:%S", _t.localtime(now)),
+                              "bar": "x", "failed": 0, "placed": 0, "rejected": 0,
+                              "cache": {"ok": True}}) + "\n")
+    (d / "magic_last_bar").write_text(str(int(now * 1000) - 300_000), encoding="utf-8")
+    try:
+        r = P.check_rounds(d, int(_t.time() * 1000))
+        chk("K5 老账本缺口 mismatch 字段 ⇒ 仍 ok（向后兼容）", r["state"], "ok")
+    finally:
+        td.cleanup()
+
+
 def main() -> int:
     test_tradable()
     test_blockers()
@@ -441,6 +504,7 @@ def main() -> int:
     test_warn_does_not_block()
     test_rounds()
     test_orders_today()
+    test_cache_mismatch()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 
