@@ -96,7 +96,14 @@ from typing import Any, Sequence
 
 # ────────────────────────────── 常量（口径一处定义） ──────────────────────────────
 
-BAR_MS = 300_000                     # 5m
+BAR_MS = 300_000                     # 5m（**缺省周期**，保持向后兼容）
+#: 支持的全部周期（2026-10-28 扩：老板批准实盘支持 1h/4h/1d —— 研究前沿就在这些档上）。
+#: 键名与币安 `/fapi/v1/klines` 的 `interval` 参数一致，`fetch_bars` 直接透传。
+INTERVAL_MS = {
+    "1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000,
+    "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000, "6h": 21_600_000,
+    "8h": 28_800_000, "12h": 43_200_000, "1d": 86_400_000,
+}
 BARS_PER_DAY = 86_400_000 // BAR_MS  # 288
 BARS_PER_4H = 4 * 60 * 60 * 1000 // BAR_MS   # 48
 DEFAULT_KEEP_DAYS = 21               # 6048 根/只 = 126 个 4h 桶（≥60，余量 2.1 倍）
@@ -137,19 +144,25 @@ def _state_dir() -> Path:
     return Path(os.environ.get("ADATA_STATE_DIR") or os.environ.get("LIVE_DATA") or ".")
 
 
-def cache_path(state_dir: Any = None) -> Path:
-    """`<state>/magic_work/bars_cache.parquet`（`state_dir` 省略 ⇒ 环境变量）。"""
+def cache_path(state_dir: Any = None, interval: str = "5m") -> Path:
+    """缓存文件路径：**5m 用原名 `bars_cache.parquet`**，其它周期 `bars_cache_<iv>.parquet`。
+
+    ⚠️ 5m 必须保持原名：生产那份 21 天缓存已经在跑，改名等于让它冷启动一轮
+    （fail-closed 期间不交易）—— 纯成本、零收益。
+    """
     st = Path(state_dir) if state_dir else _state_dir()
-    return st / "magic_work" / "bars_cache.parquet"
+    name = "bars_cache.parquet" if interval == "5m" else f"bars_cache_{interval}.parquet"
+    return st / "magic_work" / name
 
 
-def last_closed_open_ms(now_ms: int | None = None) -> int:
-    """**最后一根已收盘** 5m bar 的 `openTime`（毫秒）。
+def last_closed_open_ms(now_ms: int | None = None, bar_ms: int = BAR_MS) -> int:
+    """**最后一根已收盘** bar 的 `openTime`（毫秒）；`bar_ms` 缺省 5m（向后兼容）。
 
     口径与 `magic.klines_to_frame` 的 `close_time ≤ now` 一致：正在走的那根不算。
     """
     now = int(now_ms if now_ms is not None else time.time() * 1000)
-    return (now // BAR_MS) * BAR_MS - BAR_MS
+    step = int(bar_ms) if bar_ms else BAR_MS
+    return (now // step) * step - step
 
 
 def _iso(ms: int) -> str:
@@ -181,7 +194,7 @@ def _empty() -> Any:
     })
 
 
-def _norm(df: Any, *, where: str) -> Any:
+def _norm(df: Any, *, where: str, bar_ms: int = BAR_MS) -> Any:
     """校验 + 规范化：列必须齐、`time` 统一成 **UTC naive datetime64[ms]**、其余转 float。"""
     import pandas as pd                                  # noqa: PLC0415
 
@@ -206,9 +219,9 @@ def _norm(df: Any, *, where: str) -> Any:
         except Exception as e:                           # noqa: BLE001
             raise BarsCacheError(f"{where} 的 {c} 列不是数值：{type(e).__name__}: {e}") from None
     t_ms = _to_ms(out["time"])
-    bad = int((~t_ms.mod(BAR_MS).eq(0)).sum())
+    bad = int((~t_ms.mod(int(bar_ms)).eq(0)).sum())
     if bad:                                              # 5m 栅格对不齐 ⇒ 说明喂错了数据
-        raise BarsCacheError(f"{where} 有 {bad} 根 time 不落在 5m 栅格上（mod {BAR_MS} != 0）")
+        raise BarsCacheError(f"{where} 有 {bad} 根 time 不落在 {int(bar_ms)}ms 栅格上")
     out["ts_code"] = out["ts_code"].astype("object")
     return out.sort_values(["ts_code", "time"], kind="stable").reset_index(drop=True)
 
@@ -230,7 +243,7 @@ def _write_atomic(df: Any, path: Path) -> None:
 
 # ────────────────────────────── 读 / 写 ──────────────────────────────
 
-def load(path: Any = None) -> Any:
+def load(path: Any = None, *, bar_ms: int = BAR_MS) -> Any:
     """读缓存 → DataFrame（`path` 省略 ⇒ 默认位置）。**读不出 ⇒ `BarsCacheError`**。"""
     p = Path(path) if path else cache_path()
     if not p.exists():
@@ -242,7 +255,7 @@ def load(path: Any = None) -> Any:
     except Exception as e:                               # noqa: BLE001
         raise BarsCacheError(
             f"bars 缓存读不出（文件损坏？）：{p} — {type(e).__name__}: {str(e)[:200]}") from None
-    df = _norm(df, where=f"缓存文件 {p.name}")
+    df = _norm(df, where=f"缓存文件 {p.name}", bar_ms=bar_ms)
     return df.drop_duplicates(subset=["ts_code", "time"], keep="last").reset_index(drop=True)
 
 
@@ -301,7 +314,8 @@ def diff_against(new_df: Any, *, path: Any = None, symbols: Sequence[str] | None
 
 def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
           symbols: Sequence[str] | None = None,
-          keep_days: int = KEEP_DAYS, now_ms: int | None = None) -> dict:
+          keep_days: int = KEEP_DAYS, now_ms: int | None = None,
+          interval: str = "5m", bar_ms: int | None = None) -> dict:
     """把本轮 klines 合进缓存并落盘；返回**统计字典**（含 `ok`）。
 
     * `(ts_code,time)` 去重、**新覆盖旧**；
@@ -312,11 +326,12 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
     """
     import pandas as pd                                  # noqa: PLC0415
 
-    p = Path(path) if path else cache_path(state_dir)
+    bms = int(bar_ms) if bar_ms else INTERVAL_MS.get(interval, BAR_MS)
+    p = Path(path) if path else cache_path(state_dir, interval)
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     add = _norm(new_df, where="merge(new_df)")
 
-    old = load(p) if p.exists() else _empty()
+    old = load(p, bar_ms=bms) if p.exists() else _empty()
     df = pd.concat([old, add], ignore_index=True) if len(add) else old
     if len(df) == 0:                                     # 空 + 空 ⇒ 不建文件
         return _stats_of(df, now_ms=now, min_buckets=MIN_BUCKETS_4H, path=p)
@@ -418,15 +433,16 @@ def _stats_of(df: Any, *, now_ms: int, min_buckets: int = MIN_BUCKETS_4H,
 
 
 def stats(path: Any = None, *, state_dir: Any = None, now_ms: int | None = None,
-          min_buckets: int = MIN_BUCKETS_4H) -> dict:
+          min_buckets: int = MIN_BUCKETS_4H, interval: str = "5m",
+          bar_ms: int | None = None) -> dict:
     """**观测接口**（`selfcheck` C9）—— 形状见模块头 §3，**永不抛**。
 
     `ok` = `buckets_4h_min >= 60` 且 `lag_bars <= 2`；坏缓存/缺文件 ⇒ `ok=False` + `detail`。
     """
-    p = Path(path) if path else cache_path(state_dir)
+    p = Path(path) if path else cache_path(state_dir, interval)
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     try:
-        df = load(p)
+        df = load(p, bar_ms=int(bar_ms) if bar_ms else INTERVAL_MS.get(interval, BAR_MS))
     except BarsCacheError as e:
         out = {"ok": False, "symbols": 0, "buckets_4h_median": 0.0, "buckets_4h_min": 0.0,
                "lag_bars": MAX_LAG_BARS + 1, "detail": str(e)[:400]}
@@ -442,7 +458,8 @@ def stats(path: Any = None, *, state_dir: Any = None, now_ms: int | None = None,
 
 def read_window(path: Any = None, *, state_dir: Any = None,
                 symbols: Sequence[str] | None = None, now_ms: int | None = None,
-                min_buckets: int = MIN_BUCKETS_4H) -> Any:
+                min_buckets: int = MIN_BUCKETS_4H, interval: str = "5m",
+                bar_ms: int | None = None) -> Any:
     """取出喂给 `targets_from_bars()` 的窗口；**覆盖不足 ⇒ `BarsCacheError`**（fail-closed）。
 
     * 只返回**已收盘** bar；
@@ -450,9 +467,9 @@ def read_window(path: Any = None, *, state_dir: Any = None,
     * 返回整段缓存（默认 21 天）而不是"刚好 60 桶"：策略的 `UNBOUNDED PRECEDING`
       状态量（`up_t` / `dn_trig_t`）越长越接近回测长窗口语义。
     """
-    p = Path(path) if path else cache_path(state_dir)
+    p = Path(path) if path else cache_path(state_dir, interval)
     now = int(now_ms if now_ms is not None else time.time() * 1000)
-    df = load(p)                                         # 缺失/损坏 ⇒ BarsCacheError
+    df = load(p, bar_ms=int(bar_ms) if bar_ms else INTERVAL_MS.get(interval, BAR_MS))
     if symbols is not None:
         keep = [str(s) for s in symbols]
         have = set(df["ts_code"]) if len(df) else set()
@@ -541,7 +558,7 @@ def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: An
     返回 `{"pages","bars","errors","partial","done",...,"stats"}`：
     `partial=True` 表示"因时间上限/预算没补完"，**不是失败** —— 下一轮从缺口继续。
     """
-    p = Path(path) if path else cache_path(state_dir)
+    p = Path(path) if path else cache_path(state_dir, interval)
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     end_ms = last_closed_open_ms(now)
     start_ms = end_ms - (int(days) * BARS_PER_DAY - 1) * BAR_MS

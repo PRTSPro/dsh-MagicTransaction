@@ -64,6 +64,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from . import bars_cache   # noqa: E402  —— 只为拿 INTERVAL_MS（单一来源），无循环依赖
+
 from . import ledger as led_mod
 from . import reconcile as rec_mod
 from . import risk as risk_mod
@@ -73,7 +75,9 @@ from .executor import build_client_order_id, min_notional, quantize_qty
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 #: 周期 → 毫秒（只列会用到的；`CONFIG["bars"]` 里带什么就用什么）
-BAR_MS = {"1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000}
+#: 周期 → 毫秒。**单一来源 = `bars_cache.INTERVAL_MS`**（2026-10-28 扩到 1h/2h/4h/6h/8h/12h/1d，
+#: 老板批准实盘支持研究前沿所在的 4h/1d；两处各写一份迟早会漂移）。
+BAR_MS = dict(bars_cache.INTERVAL_MS)
 
 DEFAULT_STRATEGY_REL = "apps/strategy/examples/crypto/crypto_panic_rev_5m_2layer.py"
 
@@ -133,19 +137,43 @@ def load_spec(strategy_path: str | None = None) -> dict[str, Any]:
     st = load(str(p))
     cfg = st.config or {}
     prm = dict(cfg.get("params") or {})
+    live = dict(cfg.get("live") or {})          # 🔴 P1：策略自报"怎么上实盘"（可选）
+    mode = str(live.get("mode") or "").strip().lower()
+    # 周期：`live.interval` > `CONFIG.bars`；两处都没给才回落 5m
+    _iv = str(live.get("interval") or "").strip()
     bars_spec = str(cfg.get("bars") or "")
-    interval = bars_spec.split(":", 1)[1] if ":" in bars_spec else "5m"
+    interval = _iv or (bars_spec.split(":", 1)[1] if ":" in bars_spec else "5m")
     if interval not in BAR_MS:
         raise ValueError(f"bars={bars_spec!r} 的周期 {interval!r} 不在支持列表 {sorted(BAR_MS)}")
 
-    uni = cfg.get("universe") or []
+    _ls = str(live.get("symbols") or "").strip()
+    uni = [_ls] if _ls else list(cfg.get("universe") or [])
     first = str(uni[0]) if uni else ""
-    symbols = [s.strip() for s in first.split(":", 1)[1].split(",")] if ":" in first else []
+    symbols = [s.strip() for s in first.split(":", 1)[1].split(",") if s.strip()] \
+        if ":" in first else []
     if not symbols:
-        raise ValueError("策略 CONFIG.universe 没给出 crypto 标的列表（拒绝猜标的）")
+        raise ValueError("策略 CONFIG.universe（或 live.symbols）没给出 crypto 标的列表（拒绝猜标的）")
+    # 🔴 P1 分派：显式 `mode` 优先；没写就按"有没有 majors"判（存量 = layer_event，逐位不变）
+    if not mode:
+        mode = "layer_event" if str(prm.get("majors") or "").strip() else "target_weight"
+    if mode == "target_weight":
+        # 目标权重模式：实盘只需要 name / symbols / interval（magic 就用这三个）。
+        # 风险参数从 `live.risk` 读，缺了就交给 P7 判"unknown"——**不猜、也不假装能判**。
+        return {
+            "path": str(p), "name": str(cfg.get("name") or p.stem),
+            "interval": interval, "bar_ms": BAR_MS[interval],
+            "symbols": symbols,
+            "max_positions": int((live.get("risk") or {}).get("max_positions")
+                                 or len(symbols)),
+            "depth_prio": int(prm.get("depth_prio", 0)),
+            "layer_of": {}, "layers": {},
+            "params": prm, "mode": "target_weight",
+            "risk": dict(live.get("risk") or {}),
+            "hold_bars": live.get("hold_bars"),
+        }
     majors = [s.strip() for s in str(prm.get("majors", "")).split(",") if s.strip()]
     if not majors:
-        raise ValueError("策略 params.majors 为空")
+        raise ValueError("mode=layer_event 但策略 params.majors 为空")
     alts = [s for s in symbols if s not in set(majors)]
 
     def layer(prefix: str, syms: list[str]) -> dict[str, Any]:
@@ -170,7 +198,9 @@ def load_spec(strategy_path: str | None = None) -> dict[str, Any]:
         "depth_prio": int(prm.get("depth_prio", 0)),
         "layer_of": {s: ("majors" if s in set(majors) else "alts") for s in symbols},
         "layers": {"majors": layer("majors", majors), "alts": layer("alts", alts)},
-        "params": prm,
+        "params": prm, "mode": "layer_event",
+        "risk": dict(live.get("risk") or {}),
+        "hold_bars": live.get("hold_bars"),
     }
 
 

@@ -268,6 +268,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
 
     spec = load_spec(strategy_path)
     out["strategy"] = spec["name"]
+    out["interval"] = spec["interval"]   # 2026-10-28：日志/台账要能回答"跑的是哪个周期"
     # `budget_s=300` + `bucket=make_bucket()`：与 `intraday.py` 同款。
     # 缺省 120s 预算撑不住 40 只 klines（2026-10-27 实测：`limit=1000` 时
     # 报 `weight 令牌桶等待 117.1s 超出本轮预算（剩 33.8s）`）；
@@ -276,7 +277,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     from .intraday import make_bucket                   # noqa: PLC0415
     client = UmClient(env=env, recv_window_ms=60_000, budget_s=300.0,
                       bucket=make_bucket())
-    bars_by_sym, meta = fetch_bars(client, spec["symbols"], INTERVAL, limit=limit)
+    bars_by_sym, meta = fetch_bars(client, spec["symbols"], spec["interval"], limit=limit)
     now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     df = klines_to_frame(bars_by_sym, now_ms=now_ms)
     cur_bar_ms = int(df["time"].max().replace(tzinfo=timezone.utc).timestamp() * 1000) \
@@ -304,7 +305,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
 
     # ── bars 缓存（DEF-20261027-14）：窗口与"币安单次上限"解耦 ──
     #    🔴 顺序不能变：merge（落增量）→ 覆盖不足则做一次**有界** seed → read_window（覆盖不足会抛）
-    cache_p = bars_cache.cache_path(st)
+    cache_p = bars_cache.cache_path(st, spec["interval"])
     try:
         if not len(df) or not cur_bar_ms:
             # 🔴 **本轮一根行情都没拿到**（klines 全失败）⇒ 绝不能拿缓存里的旧 bar 出目标：
@@ -317,15 +318,18 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         #    （SANDUSDT 2026-10-19 03:15 缓存 C=0.05509 vs 源 C=0.06068，差 −9.2%），
         #    而它们仍在 21 天窗口里、会污染策略目标 —— 这类污染在任何日志里都看不出来。
         _mism = bars_cache.diff_against(df, path=cache_p, symbols=spec["symbols"])
-        cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms)
+        cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms,
+                                  interval=spec["interval"], bar_ms=spec["bar_ms"])
         if not cinfo.get("ok"):
             # 冷启动 / 长停机：每轮只花 45s 补种子（分几轮自动补满；期间 fail-closed 不交易）
             out["cache_seed"] = bars_cache.seed(
                 client, spec["symbols"], path=cache_p, now_ms=now_ms,
                 days=bars_cache.KEEP_DAYS,
                 time_limit_s=bars_cache.DEFAULT_SEED_TIME_LIMIT_S)
-            cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms)
-        win = bars_cache.read_window(cache_p, symbols=spec["symbols"], now_ms=now_ms)
+            cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms,
+                                  interval=spec["interval"], bar_ms=spec["bar_ms"])
+        win = bars_cache.read_window(cache_p, symbols=spec["symbols"], now_ms=now_ms,
+                                   interval=spec["interval"], bar_ms=spec["bar_ms"])
         win_max = int(win["time"].max().replace(tzinfo=timezone.utc).timestamp() * 1000)
         if win_max < cur_bar_ms:
             # 窗口最新 bar **早于**本轮行情 ⇒ 缓存没跟上（写盘/裁剪出问题）⇒ 不拿旧 bar 出目标
@@ -428,7 +432,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         out["reconcile"] = {"error": f"{type(e).__name__}: {str(e)[:120]}"}
     try:
         led.record_run(date=_utc_date(now_ms),
-                       strategy=f"{spec['name']}({INTERVAL})",
+                       strategy=f"{spec['name']}({spec['interval']})",
                        verdict="OK",
                        summary={"targets": len(tgts),
                                 "placed": len((out.get("exec") or {}).get("placed") or []),
@@ -516,7 +520,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.json:
         print(json.dumps(res, ensure_ascii=False, default=str))
     else:
-        print(f"=== {res.get('strategy')} {INTERVAL} · bar {res.get('cur_bar', {}).get('iso')} "
+        print(f"=== {res.get('strategy')} {res.get('interval') or INTERVAL} · bar {res.get('cur_bar', {}).get('iso')} "
               f"· env={res['env']} · exec={'on' if res['exec_on'] else 'off'}"
               f"{'·dry' if res['dry_run'] else ''} ===")
         if res.get("skipped"):
