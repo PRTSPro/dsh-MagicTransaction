@@ -2571,9 +2571,19 @@
    "review_due": "2027-02-24",
    "note": null
   },
+  "703680d67745": {
+   "title": "变体：`git commit -a` / `git add -A` 会把**队友未提交的改动**一起卷走（2026-10-28 实测）",
+   "line": 2417,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-25",
+   "note": null
+  },
   "aa010c2d2798": {
    "title": "两阶段落地（`--raw-only` / `--from-raw`）的窗口口径必须**逐字一致**",
-   "line": 2417,
+   "line": 2432,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
