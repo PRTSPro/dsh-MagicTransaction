@@ -306,6 +306,10 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     # ── bars 缓存（DEF-20261027-14）：窗口与"币安单次上限"解耦 ──
     #    🔴 顺序不能变：merge（落增量）→ 覆盖不足则做一次**有界** seed → read_window（覆盖不足会抛）
     cache_p = bars_cache.cache_path(st, spec["interval"])
+    # 窗口需求**一处算清**（2026-10-28 P2.5）：存量 magic = `layer_event` ⇒ 仍是
+    # "完整 4h 桶 ≥ 60"那条口径（逐位不变）；换成 4h/1d 策略时自动切成"bar 根数 ≥ min_bars"。
+    need = bars_cache.window_need(spec["interval"], warmup_bars=spec.get("warmup_bars"),
+                                 bucket_4h=(spec.get("mode") == "layer_event"))
     try:
         if not len(df) or not cur_bar_ms:
             # 🔴 **本轮一根行情都没拿到**（klines 全失败）⇒ 绝不能拿缓存里的旧 bar 出目标：
@@ -319,17 +323,16 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         #    而它们仍在 21 天窗口里、会污染策略目标 —— 这类污染在任何日志里都看不出来。
         _mism = bars_cache.diff_against(df, path=cache_p, symbols=spec["symbols"])
         cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms,
-                                  interval=spec["interval"], bar_ms=spec["bar_ms"])
+                                 need=need)
         if not cinfo.get("ok"):
             # 冷启动 / 长停机：每轮只花 45s 补种子（分几轮自动补满；期间 fail-closed 不交易）
             out["cache_seed"] = bars_cache.seed(
                 client, spec["symbols"], path=cache_p, now_ms=now_ms,
-                days=bars_cache.KEEP_DAYS,
+                days=bars_cache.KEEP_DAYS, need=need,
                 time_limit_s=bars_cache.DEFAULT_SEED_TIME_LIMIT_S)
             cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms,
-                                  interval=spec["interval"], bar_ms=spec["bar_ms"])
-        win = bars_cache.read_window(cache_p, symbols=spec["symbols"], now_ms=now_ms,
-                                   interval=spec["interval"], bar_ms=spec["bar_ms"])
+                                     need=need)
+        win = bars_cache.read_window(cache_p, symbols=spec["symbols"], now_ms=now_ms, need=need)
         win_max = int(win["time"].max().replace(tzinfo=timezone.utc).timestamp() * 1000)
         if win_max < cur_bar_ms:
             # 窗口最新 bar **早于**本轮行情 ⇒ 缓存没跟上（写盘/裁剪出问题）⇒ 不拿旧 bar 出目标

@@ -359,8 +359,8 @@ def check_strategy() -> dict:
     值班时就会对着错误的策略名判断"在跑的那支对不对"——那是比不知道更坏的答案。
     """
     try:
+        from . import bars_cache                                    # noqa: PLC0415
         from .intraday import DEFAULT_STRATEGY_REL, load_spec        # noqa: PLC0415
-        from .magic import DEFAULT_LIMIT, INTERVAL                    # noqa: PLC0415
 
         sp = (os.environ.get("ADATA_CRYPTO_STRATEGY_FILE") or "").strip() or None
         spec = load_spec(sp)
@@ -368,6 +368,15 @@ def check_strategy() -> dict:
     except Exception as e:                                     # noqa: BLE001
         return _bad("P6 策略", f"载入失败：{type(e).__name__}: {str(e)[:80]}")
     legs = len(spec.get("layers") or {})
+    # 窗口需求（2026-10-28 P2.5）：按**策略自己的周期**算，别再把 5m 口径套到 4h/1d 策略上
+    try:
+        need = bars_cache.window_need(str(spec.get("interval") or "5m"),
+                                     warmup_bars=spec.get("warmup_bars"),
+                                     bucket_4h=(spec.get("mode") == "layer_event"))
+        need_txt = f"{need['criterion']}（{need['source']}）"
+    except Exception:                                          # noqa: BLE001
+        need = {}
+        need_txt = "窗口需求算不出"
     # 🔴 策略文件的**哈希**：容器里的策略文件是**打进镜像**的，仓库改了不会自动跟进去。
     #    没有这个指纹，就只能靠"名字一样"判断，而名字一样、内容改了正是最难发现的那种漂移。
     sha8 = ""
@@ -375,15 +384,17 @@ def check_strategy() -> dict:
         import hashlib
         from pathlib import Path as _P
 
-        _p = _P(str(sp)) if sp else (_P(__file__).resolve().parents[2] / "strategy" / "examples"
-                                     / "crypto" / DEFAULT_STRATEGY_REL.split("/")[-1])
+        _p = _P(str(spec.get("path")))
         sha8 = hashlib.sha256(_p.read_bytes()).hexdigest()[:8]
     except Exception:                                       # noqa: BLE001
         sha8 = ""
     return _ok("P6 策略", f"{spec.get('name')}｜{len(spec.get('symbols') or [])} 只｜"
-                          f"腿 {legs}｜{INTERVAL}｜窗口 limit={DEFAULT_LIMIT}｜来源 {src}"
-                          f"｜文件 sha={sha8 or '?'}",
-               strategy=spec.get("name"), legs=legs, strategy_sha=sha8)
+                          f"{spec.get('mode')}｜腿 {legs}｜周期 {spec.get('interval')}"
+                          f"｜窗口需求 {need_txt}｜来源 {src}｜文件 sha={sha8 or '?'}",
+               strategy=spec.get("name"), legs=legs, strategy_sha=sha8,
+               interval=spec.get("interval"), mode=spec.get("mode"),
+               need_bars=(need or {}).get("min_bars"),
+               need_criterion=(need or {}).get("criterion"))
 
 
 def check_strategy_vs_limits() -> dict:

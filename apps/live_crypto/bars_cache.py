@@ -55,16 +55,28 @@ r"""bars_cache.py —— 实盘 5m **bars 滚动缓存**（缺陷单 **DEF-20261
 
 ```python
 stats(cache_path) -> {
-    "ok": bool,                  # = (buckets_4h_min >= 60) and (lag_bars <= 2)
+    # ── 契约 6 键（CONTRACT_KEYS，只许加不许改名/删）──
+    "ok": bool,                  # 覆盖达标（判据见下）且 lag_bars <= 2
     "symbols": int,
-    "buckets_4h_median": float,  # 完整 4h 桶数的中位数（跨标的）
-    "buckets_4h_min": float,     # 最差标的的完整 4h 桶数
+    "buckets_4h_median": float,  # 完整 4h 桶数的中位数（跨标的；非桶判据下恒 0）
+    "buckets_4h_min": float,     # 最差标的的完整 4h 桶数（同上）
     "lag_bars": int,             # 水位落后当前最后一根已收盘 bar 几根（0 = 新鲜）
     "detail": str,
+    # ── 诊断扩展键（2026-10-28 P2.5 加；C9 不依赖，但部署/排障要看）──
+    "criterion": str,            # 本次用的判据（"完整 4h 桶 ≥ 60" / "bar 数 ≥ N"）
+    "need_bars": int, "bars_min": int, "interval": str, "need_source": str,
 }
 ```
-`ok` 的判据**只认** `buckets_4h_min >= MIN_BUCKETS_4H(60)` 且 `0 <= lag_bars <= MAX_LAG_BARS(2)`。
-无数据时 `lag_bars` 取 `MAX_LAG_BARS + 1`（让"只查滞后"的消费方也判红）。
+
+**判据按周期走**（`window_need()` 是唯一来源，2026-10-28 P2.5）：
+
+* `bucket_4h=True`（存量 magic / `layer_event`，5m 序列聚合 4h 桶）⇒
+  **`buckets_4h_min >= MIN_BUCKETS_4H(60)`** —— 今天生产那条口径，逐位不变；
+* 其它周期 ⇒ **每条标的的 bar 根数 `>= min_bars`**（缺省 = 10 天历史：4h⇒60 / 1d⇒10 / 1h⇒240，
+  策略可用 `CONFIG["live"]["warmup_bars"]` 声明更大需求）。
+
+两种情况都还要 `0 <= lag_bars <= MAX_LAG_BARS(2)`。无数据时 `lag_bars` 取 `MAX_LAG_BARS + 1`。
+`lag_bars` 的"根"按**本周期**算（原先写死 5m ⇒ 4h 缓存的滞后被放大 48 倍、恒判红）。
 
 ## 4. 冷启动（`seed`）
 
@@ -87,6 +99,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -104,13 +117,19 @@ INTERVAL_MS = {
     "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000, "6h": 21_600_000,
     "8h": 28_800_000, "12h": 43_200_000, "1d": 86_400_000,
 }
-BARS_PER_DAY = 86_400_000 // BAR_MS  # 288
-BARS_PER_4H = 4 * 60 * 60 * 1000 // BAR_MS   # 48
+BARS_PER_DAY = 86_400_000 // BAR_MS  # 288（**5m 口径的常量**；按周期算请用 `bars_per_day(bar_ms)`）
+BARS_PER_4H = 4 * 60 * 60 * 1000 // BAR_MS   # 48（同上：5m 口径）
+MS_PER_4H = 4 * 60 * 60 * 1000
+MS_PER_DAY = 86_400_000
 DEFAULT_KEEP_DAYS = 21               # 6048 根/只 = 126 个 4h 桶（≥60，余量 2.1 倍）
 #: 保留天数可被环境变量覆盖（缺省 21 天 = Lead 定的口径）。⚠️ 放大只会把"窗口头部的状态暖机区"
 #: 往前挪，**消不掉**它 —— 任何有限窗口的头部状态都是冷的（见模块头 §0 与对拍报告）。
 KEEP_DAYS = int(os.environ.get("ADATA_BARS_CACHE_DAYS") or DEFAULT_KEEP_DAYS)
 MIN_BUCKETS_4H = 60                  # 策略 `amt60b` 的硬需求（`ma50b` 要 50）
+#: 非"4h 桶"判据下的**缺省历史深度** = 60 个 4h 桶 = 10 天（跨周期统一：5m⇒2880 根 / 4h⇒60 根 / 1d⇒10 根）。
+#: 为什么用"时间深度"而不是"根数固定"：策略的 SQL 状态量（`amt60b`/`ma50b`）是按**时长**定义的，
+#: 换成 4h 原生序列后 60 个 4h 桶就是 60 根；要求"2880 根"反而等于把 4h 策略钉死在 10 天×48 倍的错误量级上。
+MIN_BARS_DEFAULT_MS = MIN_BUCKETS_4H * MS_PER_4H
 MAX_LAG_BARS = 2                     # 水位最多落后几根（C9 判据）
 CACHE_COLUMNS = ("ts_code", "time", "open", "high", "low", "close", "vol", "amount")
 PAGE_LIMIT_MAX = 1500                # 币安 klines 单次上限（与 intraday.fetch_bars 同口径）
@@ -132,6 +151,68 @@ class BarsCacheError(RuntimeError):
     调用方（`magic.run_round`）见到它必须"本轮不计算不下单"，
     **不许**退化成"用当轮短窗算目标"（那正是 DEF-20261027-14 的原始错误）。
     """
+
+
+# ────────────────────────────── 窗口需求（跨周期单一来源） ──────────────────────────────
+
+def bars_per_day(bar_ms: int) -> int:
+    """一天有几根 bar（按周期算；5m ⇒ 288，与老的 `BARS_PER_DAY` 同值）。"""
+    return max(1, MS_PER_DAY // int(bar_ms or BAR_MS))
+
+
+def window_need(interval: str = "5m", *, warmup_bars: int | None = None,
+               bucket_4h: bool | None = None) -> dict:
+    """**策略窗口需求** —— 全模块唯一来源：要多少根、用哪条判据判"够不够"。
+
+    两条判据（二选一，不再混着用）：
+
+    | 判据 | 适用 | 判什么 |
+    |:--|:--|:--|
+    | `bucket_4h=True` | 存量 magic / `layer_event`（**5m 序列聚合 4h 桶**） | **完整 4h 桶 ≥ 60**（今天生产那条口径，逐位不变） |
+    | `bucket_4h=False` | 其它一切周期（1m…1d） | **bar 数 ≥ `min_bars`**（每条标的分开算，缺一只就报） |
+
+    `min_bars` 缺省 = `MIN_BARS_DEFAULT_MS / bar_ms`（10 天历史：5m⇒2880 / 4h⇒60 / 1d⇒10），
+    策略可用 `CONFIG["live"]["warmup_bars"]` **声明更大**的需求（更小不会自动生效 —— 见下）。
+
+    🔴 **为什么"更小"要显式且记录来源**：窗口不足 ⇒ 策略照常出目标、只是口径与回测不同，
+    C1~C7 全绿也抓不到（DEF-20261027-14 就是这么漏的）。所以缺省取保守值，
+    策略要缩短必须自己声明 `live.warmup_bars` 并在这里留下 `source="declared"` 的痕迹。
+    """
+    iv = str(interval or "5m").strip() or "5m"
+    if iv not in INTERVAL_MS:
+        raise ValueError(f"周期 {iv!r} 不在支持列表 {sorted(INTERVAL_MS)}")
+    bms = INTERVAL_MS[iv]
+    # 桶判据只在"4h 能被该周期整除"时有意义（5m/15m/30m/1h/2h/4h）；1d 之类退回根数判据。
+    # 缺省（`bucket_4h=None`）**只有 5m 走桶判据** —— 那正是存量生产口径；其它周期走根数判据
+    # （两者在"10 天深度"上等价，但根数判据不额外要求"每个 4h 桶必须完整"，对非聚合策略才是对的语义）。
+    can_bucket = bms <= MS_PER_4H and (MS_PER_4H % bms == 0)
+    use_bucket = bool((iv == "5m") if bucket_4h is None else (bucket_4h and can_bucket))
+    per_bucket = (MS_PER_4H // bms) if can_bucket else 0
+    if use_bucket:
+        min_bars, source = MIN_BUCKETS_4H * per_bucket, "bucket4h"
+    else:
+        default = int(math.ceil(MIN_BARS_DEFAULT_MS / bms))
+        declared = int(warmup_bars or 0)
+        min_bars, source = (declared, "declared") if declared > 0 else (default, "default")
+    return {"interval": iv, "bar_ms": bms, "bucket_4h": use_bucket,
+            "min_buckets": MIN_BUCKETS_4H if use_bucket else 0,
+            "bars_per_bucket": per_bucket, "min_bars": int(min_bars), "source": source,
+            "criterion": (f"完整 4h 桶 ≥ {MIN_BUCKETS_4H}" if use_bucket
+                          else f"bar 数 ≥ {int(min_bars)}")}
+
+
+def _need_from(need: dict | None, *, interval: str, bar_ms: int | None,
+               warmup_bars: int | None, bucket_4h: bool | None,
+               min_bars: int | None = None) -> dict:
+    """把调用方给的 `need` / 散参数收敛成**一个** `window_need()` 结果（参数优先级：need > 散参数）。"""
+    if need:
+        return dict(need)
+    out = window_need(interval, warmup_bars=warmup_bars, bucket_4h=bucket_4h)
+    if bar_ms:                                           # 只允许覆盖 bar_ms（老调用点的兼容姿势）
+        out["bar_ms"] = int(bar_ms)
+    if min_bars is not None:                             # 老参数 `min_buckets` 的等价换算由调用方负责
+        out["min_bars"] = int(min_bars)
+    return out
 
 
 # ────────────────────────────── 路径 / 时间小工具 ──────────────────────────────
@@ -315,26 +396,33 @@ def diff_against(new_df: Any, *, path: Any = None, symbols: Sequence[str] | None
 def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
           symbols: Sequence[str] | None = None,
           keep_days: int = KEEP_DAYS, now_ms: int | None = None,
-          interval: str = "5m", bar_ms: int | None = None) -> dict:
+          interval: str = "5m", bar_ms: int | None = None,
+          need: dict | None = None, warmup_bars: int | None = None,
+          bucket_4h: bool | None = None) -> dict:
     """把本轮 klines 合进缓存并落盘；返回**统计字典**（含 `ok`）。
 
     * `(ts_code,time)` 去重、**新覆盖旧**；
     * 滚动保留 `keep_days` 天（**逐标的各自**保留最近 N 天 —— 不用全局水位，
       免得一只标的滞后就把别的标的的历史一起裁掉）；
+      `need` 要的历史比 `keep_days` 长时**自动放大保留窗口**（否则"要 210 根日线、只留 21 根"
+      这种自相矛盾的配置会永远判红，且看起来像数据问题）；
     * `symbols` 给了 ⇒ 顺手把**已不在池子里**的标的清掉（标的换掉/退市时不会
       留下一条永远滞后的旧数据把 `lag_bars` 拖红）。
     """
     import pandas as pd                                  # noqa: PLC0415
 
-    bms = int(bar_ms) if bar_ms else INTERVAL_MS.get(interval, BAR_MS)
-    p = Path(path) if path else cache_path(state_dir, interval)
+    nd = _need_from(need, interval=interval, bar_ms=bar_ms,
+                    warmup_bars=warmup_bars, bucket_4h=bucket_4h)
+    bms = int(nd["bar_ms"])
+    p = Path(path) if path else cache_path(state_dir, nd["interval"])
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     add = _norm(new_df, where="merge(new_df)")
+    keep_days = max(int(keep_days), int(math.ceil(int(nd["min_bars"]) * bms / MS_PER_DAY)))
 
     old = load(p, bar_ms=bms) if p.exists() else _empty()
     df = pd.concat([old, add], ignore_index=True) if len(add) else old
     if len(df) == 0:                                     # 空 + 空 ⇒ 不建文件
-        return _stats_of(df, now_ms=now, min_buckets=MIN_BUCKETS_4H, path=p)
+        return _stats_of(df, now_ms=now, need=nd, path=p)
     # ① 去重（新覆盖旧）：concat 顺序 = 旧在前、新在后 ⇒ keep="last" 取新
     df = df.drop_duplicates(subset=["ts_code", "time"], keep="last")
     # ② 标的裁剪（可选）
@@ -342,134 +430,202 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
         keep = {str(s) for s in symbols}
         df = df[df["ts_code"].isin(keep)]
         if len(df) == 0:                                 # pragma: no cover - 换池子瞬间
-            return _stats_of(df, now_ms=now, min_buckets=MIN_BUCKETS_4H, path=p)
+            return _stats_of(df, now_ms=now, need=nd, path=p)
     # ③ 滚动裁剪：逐标的保留各自最近 keep_days 天
     t_ms = _to_ms(df["time"])
     newest = t_ms.groupby(df["ts_code"]).transform("max")
-    df = df[t_ms >= (newest - int(keep_days) * 86_400_000)]
+    df = df[t_ms >= (newest - int(keep_days) * MS_PER_DAY)]
     df = df.sort_values(["ts_code", "time"], kind="stable").reset_index(drop=True)
 
     _write_atomic(df, p)
-    return _stats_of(df, now_ms=now, min_buckets=MIN_BUCKETS_4H, path=p)
+    return _stats_of(df, now_ms=now, need=nd, path=p)
 
 
 # ────────────────────────────── 统计 / 覆盖判据 ──────────────────────────────
 
-def _bucket_counts(df: Any) -> Any:
-    """逐标的统计 **完整 4h 桶**数（桶内恰好 48 根）。
+def _bucket_counts(df: Any, *, bar_ms: int = BAR_MS) -> Any:
+    """逐标的统计 **完整 4h 桶**数（桶内恰好 `4h/bar_ms` 根）。
 
     「完整」才算 —— 策略里 `t4_end >= t4 + 235 分钟` 才允许用本桶信号
     （`crypto_magic_r1_b.py` 的 `{bend}`），桶内帧被截断的桶**不能**当作可用桶。
     4h 对齐口径与策略 SQL 的 `time_bucket(INTERVAL '4 hours', time)` 一致（epoch 对齐）。
+
+    `bar_ms`（2026-10-28 P2.5）：桶内应有的根数**按周期算**（5m⇒48、15m⇒16、1h⇒4、4h⇒1）。
+    原先写死 48 ⇒ 任何非 5m 序列的桶数恒为 0（"4h 策略能加载但永远判窗口不足"）。
     """
     import pandas as pd                                  # noqa: PLC0415
 
     if df is None or len(df) == 0:
         return pd.Series(dtype="int64")
+    per = max(1, MS_PER_4H // int(bar_ms or BAR_MS))
     grp = df.assign(_b=df["time"].dt.floor("4h")).groupby(["ts_code", "_b"])["time"].nunique()
-    return (grp == BARS_PER_4H).groupby(level=0).sum().astype("int64")
+    return (grp == per).groupby(level=0).sum().astype("int64")
+
+
+def _coverage(df: Any, need: dict) -> Any:
+    """逐标的"覆盖量"：桶判据 ⇒ **完整 4h 桶数**；根数判据 ⇒ **bar 根数**。"""
+    if df is None or len(df) == 0:
+        import pandas as pd                              # noqa: PLC0415
+
+        return pd.Series(dtype="int64")
+    if need.get("bucket_4h"):
+        return _bucket_counts(df, bar_ms=int(need["bar_ms"]))
+    return df.groupby("ts_code")["time"].nunique().astype("int64")
+
+
+def _need_n(need: dict) -> int:
+    """`need` 里**当前判据**的阈值（桶数 or 根数）。"""
+    return int(need["min_buckets"] if need.get("bucket_4h") else need["min_bars"])
 
 
 def verify(df: Any, symbols: Sequence[str] | None = None, *,
-           min_buckets: int = MIN_BUCKETS_4H) -> dict:
-    """逐标的覆盖检查 → `{"missing": [...], "buckets": {sym: n}, "min": n}`（**不抛**）。"""
+           min_buckets: int | None = None, bar_ms: int | None = None,
+           bucket_4h: bool | None = None, need: dict | None = None,
+           interval: str = "5m", warmup_bars: int | None = None) -> dict:
+    """逐标的覆盖检查 → `{"missing","counts","buckets","min","need","criterion"}`（**不抛**）。
+
+    `min_buckets` 是**老参数**（等价于 `need["min_buckets"]`）—— 留着只为不打断老调用点；
+    新代码请直接传 `need=bars_cache.window_need(...)`。
+    """
+    nd = _need_from(need, interval=interval, bar_ms=bar_ms, warmup_bars=warmup_bars,
+                    bucket_4h=bucket_4h)
+    if min_buckets is not None:
+        nd["min_buckets"] = int(min_buckets)
+        nd["min_bars"] = int(min_buckets) * max(1, int(nd.get("bars_per_bucket") or 1))
+        nd["criterion"] = (f"完整 4h 桶 ≥ {int(min_buckets)}" if nd.get("bucket_4h")
+                           else nd["criterion"])
     syms = [str(s) for s in (symbols if symbols is not None else
                              (sorted(set(df["ts_code"])) if df is not None and len(df) else []))]
-    cnt = _bucket_counts(df)
+    cnt = _coverage(df, nd)
+    need_n = _need_n(nd)
     b = {s: int(cnt.get(s, 0)) for s in syms}
-    missing = [s for s, n in b.items() if n < int(min_buckets)]
-    return {"missing": missing, "buckets": b,
-            "min": int(min(b.values())) if b else 0}
+    missing = [s for s, n in b.items() if n < need_n]
+    return {"missing": missing, "counts": b, "buckets": b,      # `buckets` 老名字保留
+            "min": int(min(b.values())) if b else 0, "need": need_n,
+            "criterion": str(nd["criterion"]), "need_info": nd}
 
 
-def _stats_of(df: Any, *, now_ms: int, min_buckets: int = MIN_BUCKETS_4H,
-              path: Any = None) -> dict:
-    """统计字典（`merge` 的返回值 / `stats()` 的内核）。无数据 ⇒ 也返回完整形状。"""
-    import pandas as pd                                  # noqa: PLC0415
+def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None) -> dict:
+    """统计字典（`merge` 的返回值 / `stats()` 的内核）。无数据 ⇒ 也返回完整形状。
 
+    `ok` = 覆盖达标（判据见 `window_need()`）**且** 水位落后 ≤ `MAX_LAG_BARS`。
+    `buckets_4h_*` 在**非桶判据**下恒为 0 —— 它字面意思就是"5m 聚合出的完整 4h 桶"，
+    4h 原生序列本来就没有这种桶；此时看 `bars_min` / `need_bars` / `criterion`。
+    """
+    bms = int(need["bar_ms"])
     res: dict[str, Any] = {"ok": False, "symbols": 0, "rows": int(len(df) if df is not None else 0),
-                           "bars_median": 0, "buckets_4h_median": 0.0, "buckets_4h_min": 0.0,
-                           "lag_bars": MAX_LAG_BARS + 1, "detail": ""}
+                           "bars_median": 0, "bars_min": 0,
+                           "buckets_4h_median": 0.0, "buckets_4h_min": 0.0,
+                           "lag_bars": MAX_LAG_BARS + 1,
+                           "interval": str(need["interval"]), "criterion": str(need["criterion"]),
+                           "need_bars": int(need["min_bars"]), "need_source": need["source"],
+                           "detail": ""}
     if path is not None:
         res["path"] = str(path)
     if df is None or len(df) == 0:
         res["detail"] = "缓存为空（无任何 bar）"
         return res
 
-    cnt = _bucket_counts(df)
+    cnt = _coverage(df, need)
     bars = df.groupby("ts_code")["time"].nunique()
     last_ms = _to_ms(df.groupby("ts_code")["time"].max())
-    expect = last_closed_open_ms(now_ms)
-    lag = ((expect - last_ms) // BAR_MS).astype("int64")
+    expect = last_closed_open_ms(now_ms, bar_ms=bms)
+    lag = ((expect - last_ms) // bms).astype("int64")
+    need_n = _need_n(need)
 
     res["symbols"] = int(len(bars))
     res["bars_median"] = int(bars.median())
-    res["buckets_4h_median"] = round(float(cnt.median()) if len(cnt) else 0.0, 2)
-    res["buckets_4h_min"] = round(float(cnt.min()) if len(cnt) else 0.0, 2)
+    res["bars_min"] = int(bars.min())
+    if need.get("bucket_4h"):
+        res["buckets_4h_median"] = round(float(cnt.median()) if len(cnt) else 0.0, 2)
+        res["buckets_4h_min"] = round(float(cnt.min()) if len(cnt) else 0.0, 2)
     # 水位：取**最差**标的（一只滞后就得报，不许用中位数掩盖）
     res["lag_bars"] = int(lag.max())
-    res["bars_min"] = int(bars.min())
     stale = sorted(str(s) for s in lag[lag > MAX_LAG_BARS].index)
-    short = sorted(str(s) for s in cnt[cnt < int(min_buckets)].index)
+    short = sorted(str(s) for s in cnt[cnt < need_n].index)
     res["stale_symbols"] = stale[:10]
     res["short_symbols"] = short[:10]
 
-    ok_b = bool(len(cnt)) and int(cnt.min()) >= int(min_buckets)
+    ok_b = bool(len(cnt)) and int(cnt.min()) >= need_n
     ok_l = 0 <= int(res["lag_bars"]) <= MAX_LAG_BARS
     res["ok"] = bool(ok_b and ok_l)
     bits: list[str] = []
     if not len(cnt):
-        bits.append("无完整 4h 桶")
+        bits.append(f"覆盖为空（判据：{res['criterion']}）")
     elif not ok_b:
-        bits.append(f"完整 4h 桶不足：最小 {int(cnt.min())} < {min_buckets}"
+        bits.append(f"{res['criterion']} 不达标：最小 {int(cnt.min())} < {need_n}"
                     f"（{len(short)} 只，如 {short[:3]}）")
     if not ok_l:
         bits.append(f"水位落后 {res['lag_bars']} 根 > {MAX_LAG_BARS}"
                     f"（{len(stale)} 只，如 {stale[:3]}）")
+    cover = (f"完整 4h 桶 min {int(cnt.min())}/中位 {res['buckets_4h_median']:g}"
+             if need.get("bucket_4h") else
+             f"bar 根数 min {int(cnt.min())}/{need_n}（{bms // 1000}s 周期）")
     res["detail"] = ("；".join(bits) if bits else
-                     f"{res['symbols']} 只 · 完整 4h 桶 min {int(cnt.min())}/中位 "
-                     f"{res['buckets_4h_median']:g} · 水位落后 {res['lag_bars']} 根")
+                     f"{res['symbols']} 只 · {cover} · 水位落后 {res['lag_bars']} 根")
     return res
 
 
 def stats(path: Any = None, *, state_dir: Any = None, now_ms: int | None = None,
-          min_buckets: int = MIN_BUCKETS_4H, interval: str = "5m",
-          bar_ms: int | None = None) -> dict:
+          min_buckets: int | None = None, interval: str = "5m",
+          bar_ms: int | None = None, need: dict | None = None,
+          warmup_bars: int | None = None, bucket_4h: bool | None = None) -> dict:
     """**观测接口**（`selfcheck` C9）—— 形状见模块头 §3，**永不抛**。
 
-    `ok` = `buckets_4h_min >= 60` 且 `lag_bars <= 2`；坏缓存/缺文件 ⇒ `ok=False` + `detail`。
+    `ok` = 当前判据达标 **且** `lag_bars ≤ 2`；坏缓存/缺文件 ⇒ `ok=False` + `detail`。
+    返回里**包含**契约 6 键（`CONTRACT_KEYS`）**外加**诊断键（`criterion` / `need_bars` /
+    `bars_min` / `interval`）—— 只加不改，C9 只读它需要的那些。
     """
-    p = Path(path) if path else cache_path(state_dir, interval)
+    nd = _need_from(need, interval=interval, bar_ms=bar_ms, warmup_bars=warmup_bars,
+                    bucket_4h=bucket_4h)
+    if min_buckets is not None:
+        nd["min_buckets"] = int(min_buckets)
+        nd["min_bars"] = int(min_buckets) * max(1, int(nd.get("bars_per_bucket") or 1))
+        nd["criterion"] = (f"完整 4h 桶 ≥ {int(min_buckets)}" if nd.get("bucket_4h")
+                           else nd["criterion"])
+    p = Path(path) if path else cache_path(state_dir, nd["interval"])
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     try:
-        df = load(p, bar_ms=int(bar_ms) if bar_ms else INTERVAL_MS.get(interval, BAR_MS))
+        df = load(p, bar_ms=int(nd["bar_ms"]))
     except BarsCacheError as e:
         out = {"ok": False, "symbols": 0, "buckets_4h_median": 0.0, "buckets_4h_min": 0.0,
                "lag_bars": MAX_LAG_BARS + 1, "detail": str(e)[:400]}
-        return {k: out[k] for k in CONTRACT_KEYS}
+        return {**out, "criterion": nd["criterion"], "need_bars": int(nd["min_bars"]),
+                "bars_min": 0, "interval": nd["interval"]}
     except Exception as e:                               # noqa: BLE001  观测接口不许崩
         out = {"ok": False, "symbols": 0, "buckets_4h_median": 0.0, "buckets_4h_min": 0.0,
                "lag_bars": MAX_LAG_BARS + 1,
                "detail": f"统计失败：{type(e).__name__}: {str(e)[:300]}"}
-        return {k: out[k] for k in CONTRACT_KEYS}
-    full = _stats_of(df, now_ms=now, min_buckets=min_buckets, path=p)
-    return {k: full[k] for k in CONTRACT_KEYS}
+        return {**out, "criterion": nd["criterion"], "need_bars": int(nd["min_bars"]),
+                "bars_min": 0, "interval": nd["interval"]}
+    return _stats_of(df, now_ms=now, need=nd, path=p)
 
 
 def read_window(path: Any = None, *, state_dir: Any = None,
                 symbols: Sequence[str] | None = None, now_ms: int | None = None,
-                min_buckets: int = MIN_BUCKETS_4H, interval: str = "5m",
-                bar_ms: int | None = None) -> Any:
+                min_buckets: int | None = None, interval: str = "5m",
+                bar_ms: int | None = None, need: dict | None = None,
+                warmup_bars: int | None = None, bucket_4h: bool | None = None) -> Any:
     """取出喂给 `targets_from_bars()` 的窗口；**覆盖不足 ⇒ `BarsCacheError`**（fail-closed）。
 
     * 只返回**已收盘** bar；
-    * 给了 `symbols` ⇒ 每只都要有：在缓存里查不到 = 0 桶 = 报不足（不静默跳过）；
-    * 返回整段缓存（默认 21 天）而不是"刚好 60 桶"：策略的 `UNBOUNDED PRECEDING`
+    * 给了 `symbols` ⇒ 每只都要有：在缓存里查不到 = 覆盖 0 = 报不足（不静默跳过）；
+    * 覆盖判据按周期走（`window_need()`）：5m/layer_event ⇒ 完整 4h 桶 ≥ 60（原口径），
+      其它周期 ⇒ bar 根数 ≥ `min_bars`；
+    * 返回整段缓存（默认 21 天）而不是"刚好够判据"：策略的 `UNBOUNDED PRECEDING`
       状态量（`up_t` / `dn_trig_t`）越长越接近回测长窗口语义。
     """
-    p = Path(path) if path else cache_path(state_dir, interval)
+    nd = _need_from(need, interval=interval, bar_ms=bar_ms, warmup_bars=warmup_bars,
+                    bucket_4h=bucket_4h)
+    if min_buckets is not None:
+        nd["min_buckets"] = int(min_buckets)
+        nd["min_bars"] = int(min_buckets) * max(1, int(nd.get("bars_per_bucket") or 1))
+        nd["criterion"] = (f"完整 4h 桶 ≥ {int(min_buckets)}" if nd.get("bucket_4h")
+                           else nd["criterion"])
+    bms = int(nd["bar_ms"])
+    p = Path(path) if path else cache_path(state_dir, nd["interval"])
     now = int(now_ms if now_ms is not None else time.time() * 1000)
-    df = load(p, bar_ms=int(bar_ms) if bar_ms else INTERVAL_MS.get(interval, BAR_MS))
+    df = load(p, bar_ms=bms)
     if symbols is not None:
         keep = [str(s) for s in symbols]
         have = set(df["ts_code"]) if len(df) else set()
@@ -481,17 +637,17 @@ def read_window(path: Any = None, *, state_dir: Any = None,
     if len(df) == 0:
         raise BarsCacheError(f"缓存里没有任何可用 bar：{p}")
     # 只留已收盘（防御：缓存理论上已过滤过；这里再兜一层，时钟回拨/脏数据都挡住）
-    closed_max = last_closed_open_ms(now)
+    closed_max = last_closed_open_ms(now, bar_ms=bms)
     t_ms = _to_ms(df["time"])
     df = df[t_ms <= closed_max]
     if len(df) == 0:
         raise BarsCacheError(f"缓存的 bar 全部未收盘（最新 {_iso(int(t_ms.max()))}）⇒ 无法出窗")
-    cov = verify(df, [str(s) for s in symbols] if symbols is not None else None,
-                 min_buckets=min_buckets)
+    cov = verify(df, [str(s) for s in symbols] if symbols is not None else None, need=nd)
     if cov["missing"]:
         raise BarsCacheError(
-            f"完整 4h 桶不足 {min_buckets} 个：最小 {cov['min']} 个，{len(cov['missing'])} 只不达标"
-            f"（{cov['missing'][:5]}）⇒ 拒绝出窗（宁可本轮不交易，也不拿短窗算目标）")
+            f"{cov['criterion']} 不达标：最小 {cov['min']}（需 ≥ {cov['need']}），"
+            f"{len(cov['missing'])} 只不达标（{cov['missing'][:5]}）"
+            f"⇒ 拒绝出窗（宁可本轮不交易，也不拿短窗算目标）")
     return df.sort_values(["ts_code", "time"], kind="stable").reset_index(drop=True)
 
 
@@ -531,8 +687,14 @@ def _existing_span(old: Any) -> dict[str, tuple[int, int]]:
     return {str(k): (int(lo[k]), int(hi[k])) for k in lo.index}
 
 
-def _missing_spans(have: tuple[int, int] | None, a: int, b: int) -> list[tuple[int, int]]:
-    """目标区间 `[a,b]` 相对已有区间 `have` 的**缺口**（首部一段 + 尾部一段）。"""
+def _missing_spans(have: tuple[int, int] | None, a: int, b: int,
+                   *, step_ms: int = BAR_MS) -> list[tuple[int, int]]:
+    """目标区间 `[a,b]` 相对已有区间 `have` 的**缺口**（首部一段 + 尾部一段）。
+
+    `step_ms`（2026-10-28 P2.5）：步长按**周期**走（原先是 5m 常量 ⇒ 非 5m 周期的缺口边界
+    会落在错位的时刻上，补出来的首尾各缺/多一根）。
+    """
+    step = max(1, int(step_ms or BAR_MS))
     if a > b:
         return []
     if have is None:
@@ -540,9 +702,9 @@ def _missing_spans(have: tuple[int, int] | None, a: int, b: int) -> list[tuple[i
     lo, hi = have
     spans: list[tuple[int, int]] = []
     if lo > a:                                           # 首部缺口
-        spans.append((a, min(lo - BAR_MS, b)))
+        spans.append((a, min(lo - step, b)))
     if hi < b:                                           # 尾部缺口（含停机造成的空洞，连续补）
-        spans.append((max(hi + BAR_MS, a), b))
+        spans.append((max(hi + step, a), b))
     return [(x, y) for x, y in spans if x <= y]
 
 
@@ -550,28 +712,40 @@ def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: An
          days: int = KEEP_DAYS, now_ms: int | None = None, interval: str = "5m",
          page_limit: int = PAGE_LIMIT_MAX, time_limit_s: float | None = DEFAULT_SEED_TIME_LIMIT_S,
          max_pages_per_symbol: int | None = None, save_every: int = 5,
-         progress: bool = False) -> dict:
+         progress: bool = False, need: dict | None = None,
+         bucket_4h: bool | None = None, warmup_bars: int | None = None) -> dict:
     """冷启动/尾部补齐：**只补缓存里缺的区间**，按页前进（`startTime`+`endTime`+`limit`）。
 
     请求**一律**走 `binance_um.UmClient._request`（复用代理/令牌桶/预算/重试/封禁退避）。
 
     返回 `{"pages","bars","errors","partial","done",...,"stats"}`：
     `partial=True` 表示"因时间上限/预算没补完"，**不是失败** —— 下一轮从缺口继续。
+
+    🔴 周期贯通（2026-10-28 P2.5）：步长 / 起点 / 落盘文件 / 统计口径**全部按 `interval`**。
+    原先 flush 里 `merge()` 没传 interval ⇒ 非 5m 周期会把 4h 的 bar **写进 5m 缓存文件**
+    （看起来补满了、其实写错了地方，实盘侧永远判窗口不足）。
     """
-    p = Path(path) if path else cache_path(state_dir, interval)
+    nd = _need_from(need, interval=interval, bar_ms=None, warmup_bars=warmup_bars,
+                    bucket_4h=bucket_4h)
+    bms = int(nd["bar_ms"])
+    iv = str(nd["interval"])
+    # 保留窗口要能装下"策略需要的根数"（否则补满也永远判不足）
+    days = max(int(days), int(math.ceil(int(nd["min_bars"]) * bms / MS_PER_DAY)))
+    p = Path(path) if path else cache_path(state_dir, iv)
     now = int(now_ms if now_ms is not None else time.time() * 1000)
-    end_ms = last_closed_open_ms(now)
-    start_ms = end_ms - (int(days) * BARS_PER_DAY - 1) * BAR_MS
+    end_ms = last_closed_open_ms(now, bar_ms=bms)
+    start_ms = end_ms - (int(days) * bars_per_day(bms) - 1) * bms
     syms = [str(s).strip() for s in spec_symbols if str(s).strip()]
     out: dict[str, Any] = {"path": str(p), "days": int(days), "symbols": len(syms),
+                           "interval": iv, "need_bars": int(nd["min_bars"]),
                            "pages": 0, "bars": 0, "errors": {}, "partial": False,
                            "done": [], "range": [_iso(start_ms), _iso(end_ms)],
                            "seconds": 0.0}
     if not syms:
-        out["stats"] = stats(p, state_dir=state_dir, now_ms=now)
+        out["stats"] = stats(p, state_dir=state_dir, now_ms=now, need=nd)
         return out
 
-    old = load(p) if p.exists() else _empty()
+    old = load(p, bar_ms=bms) if p.exists() else _empty()
     have = _existing_span(old)
     t0 = time.time()
     buf: dict[str, list[dict]] = {}
@@ -584,7 +758,7 @@ def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: An
         df = _klines_df(buf, now_ms=now)
         buf = {}
         if len(df):
-            merge(df, path=p, keep_days=days, now_ms=now)
+            merge(df, path=p, keep_days=days, now_ms=now, need=nd)
 
     for i, sym in enumerate(syms):
         if stop:
@@ -648,7 +822,7 @@ def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: An
     flush()
     out["seconds"] = round(time.time() - t0, 1)
     out["seek_left"] = max(0, len(syms) - len(out["done"]) - len(out["errors"]))
-    out["stats"] = stats(p, state_dir=state_dir, now_ms=now)
+    out["stats"] = stats(p, state_dir=state_dir, now_ms=now, need=nd)
     return out
 
 
@@ -657,9 +831,10 @@ def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: An
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="live_crypto.bars_cache",
-        description="magic 引擎的 5m bars 滚动缓存（DEF-20261027-14）：stats / seed")
+        description="magic 引擎的 bars 滚动缓存（DEF-20261027-14）：stats / seed")
     ap.add_argument("cmd", choices=["stats", "seed", "path"])
     ap.add_argument("--state", default=None, help="state 目录（缺省 = ADATA_STATE_DIR）")
+    ap.add_argument("--interval", default="5m", help="周期（1m/5m/…/4h/1d；缺省 5m）")
     ap.add_argument("--days", type=int, default=KEEP_DAYS, help="seed 补多少天")
     ap.add_argument("--env", default="testnet", help="testnet | live")
     ap.add_argument("--symbols", default="", help="逗号分隔；缺省从策略文件读 universe")
@@ -668,18 +843,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
-    p = cache_path(a.state)
+    p = cache_path(a.state, a.interval)
     if a.cmd == "path":
         print(str(p))
         return 0
     if a.cmd == "stats":
-        st = stats(p)
+        st = stats(p, interval=a.interval)
         if a.json:
             print(json.dumps(st, ensure_ascii=False))
         else:
-            print(f"缓存 {p}")
+            print(f"缓存 {p}（周期 {st.get('interval')}｜判据 {st.get('criterion')}）")
             print(f"  ok={st['ok']} 标的={st['symbols']} 完整4h桶 中位={st['buckets_4h_median']:g}"
-                  f" 最小={st['buckets_4h_min']:g} 水位落后={st['lag_bars']} 根")
+                  f" 最小={st['buckets_4h_min']:g}｜bar 最小={st.get('bars_min')}"
+                  f"（需 {st.get('need_bars')}）｜水位落后={st['lag_bars']} 根")
             print(f"  {st['detail']}")
         return 0 if st["ok"] else 1
 
@@ -698,7 +874,7 @@ def main(argv: list[str] | None = None) -> int:
         syms = spec["symbols"]
         strat = spec["path"]
     client = UmClient(env=a.env, recv_window_ms=60_000, budget_s=1800.0, bucket=make_bucket())
-    res = seed(client, syms, path=p, days=a.days, interval="5m",
+    res = seed(client, syms, path=p, days=a.days, interval=a.interval,
                time_limit_s=a.time_limit, progress=not a.json)
     res["strategy"] = strat
     if a.json:

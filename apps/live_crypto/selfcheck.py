@@ -338,14 +338,31 @@ def _check_bars_cache(state_dir: Path) -> tuple[bool, str]:
     为什么单独一条判据：`limit` 调到天上也不够 60 个 4h 桶（DEF-20261027-14），
     而窗口不够时策略**照常算、照常出目标**，只是口径与回测不同 —— C1~C7 全绿也抓不到。
     缓存覆盖不足时引擎会 fail-closed 不交易；这里再判一次，是为了让"**不交易的原因**"可追溯。
+
+    🔴 **2026-10-28 P2.5**：判据跟着**活跃策略的周期**走（原先写死 5m/4h 桶 ⇒ 4h/1d 策略
+    永远判红、5m 的判据也被套到别的周期上）。取不到 spec 时退回 5m/layer_event 并在叙述里说明。
     """
     from . import bars_cache                                  # noqa: PLC0415
 
-    s = bars_cache.stats(state_dir=state_dir)
+    iv, bucket, warm, why = "5m", True, None, "解不出策略 ⇒ 按 5m/layer_event 口径判"
+    try:
+        from .intraday import load_spec                        # noqa: PLC0415
+
+        spec = load_spec(None)
+        iv = str(spec.get("interval") or "5m")
+        bucket = spec.get("mode") == "layer_event"
+        warm = spec.get("warmup_bars")
+        why = f"策略 {spec.get('name')}｜{iv}"
+    except Exception as e:                                    # noqa: BLE001
+        why = f"{why}（{type(e).__name__}: {str(e)[:60]}）"
+    s = bars_cache.stats(state_dir=state_dir, interval=iv, bucket_4h=bucket, warmup_bars=warm)
     ok = bool(s.get("ok"))
-    return ok, (f"4h 桶 中位 {s.get('buckets_4h_median')} / 最小 {s.get('buckets_4h_min')}"
-                f"（需 ≥ {bars_cache.MIN_BUCKETS_4H}）· 水位落后 {s.get('lag_bars')} 根"
-                f"（需 ≤ 2）· {s.get('symbols')} 只 · {str(s.get('detail') or '')[:120]}")
+    cov = (f"4h 桶 中位 {s.get('buckets_4h_median')} / 最小 {s.get('buckets_4h_min')}"
+           f"（需 ≥ {bars_cache.MIN_BUCKETS_4H}）" if s.get("criterion", "").startswith("完整")
+           else f"bar 根数 最小 {s.get('bars_min')}（需 ≥ {s.get('need_bars')}）")
+    return ok, (f"{why}｜{cov} · 水位落后 {s.get('lag_bars')} 根"
+                f"（需 ≤ {bars_cache.MAX_LAG_BARS}）· {s.get('symbols')} 只 · "
+                f"{str(s.get('detail') or '')[:120]}")
 
 
 def _check_position_in_whitelist(con, state_dir: Path, *, recent_min: int = 30) -> tuple[bool, str]:

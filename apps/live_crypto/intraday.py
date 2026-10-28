@@ -156,6 +156,10 @@ def load_spec(strategy_path: str | None = None) -> dict[str, Any]:
     # 🔴 P1 分派：显式 `mode` 优先；没写就按"有没有 majors"判（存量 = layer_event，逐位不变）
     if not mode:
         mode = "layer_event" if str(prm.get("majors") or "").strip() else "target_weight"
+    # 窗口需求（P2.5）：策略自报 `live.warmup_bars`（缺省 0 = 用周期缺省的 10 天深度）。
+    # 为什么让策略声明：`amt60b`/`MA200` 这类需求是**策略属性**，实盘不该猜；
+    # 声明值会进 `bars_cache.window_need()` 的 `source="declared"`，部署时看得见。
+    warmup_bars = int(live.get("warmup_bars") or 0)
     if mode == "target_weight":
         # 目标权重模式：实盘只需要 name / symbols / interval（magic 就用这三个）。
         # 风险参数从 `live.risk` 读，缺了就交给 P7 判"unknown"——**不猜、也不假装能判**。
@@ -170,6 +174,7 @@ def load_spec(strategy_path: str | None = None) -> dict[str, Any]:
             "params": prm, "mode": "target_weight",
             "risk": dict(live.get("risk") or {}),
             "hold_bars": live.get("hold_bars"),
+            "warmup_bars": warmup_bars,
         }
     majors = [s.strip() for s in str(prm.get("majors", "")).split(",") if s.strip()]
     if not majors:
@@ -201,6 +206,7 @@ def load_spec(strategy_path: str | None = None) -> dict[str, Any]:
         "params": prm, "mode": "layer_event",
         "risk": dict(live.get("risk") or {}),
         "hold_bars": live.get("hold_bars"),
+        "warmup_bars": warmup_bars,
     }
 
 
