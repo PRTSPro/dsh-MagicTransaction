@@ -12,32 +12,32 @@
    "value": 9,
    "unit": "个",
    "authority": "python -c \"import sys;sys.path.insert(0,r'E:\\A-data\\scripts\\v2');import lakedb;print([k for k in lakedb.LAKES])\"",
-   "authority_note": "LAKES 注册项 10 条，其中 bt 已退役（catalog 不存在）⇒ 在役 9：biz/fin/idx/pools/ind/crypto/ann/rep/fut",
+   "authority_note": "LAKES 注册项 10 条，其中 bt 已退役（catalog 不存在）⇒ 在役 9：biz/fin/idx/pools/ind/crypto/ann/rep/fut｜2026-10-28：模式加了 `(?<![a-zA-Z])` 负向断言 —— 原模式会把 `ducklake_*` 里的 lake 当命中，在总纲里误报 3 处（写的是 None/19）",
    "measured": "2026-10-14",
    "claims": [
     {
      "file": "AGENTS.md",
-     "pattern": "(在役|在册)[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+     "pattern": "(在役|在册)[^。\\n]{0,14}(个)?\\s*(?<![a-zA-Z])lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
      "mode": "exact"
     },
     {
      "file": ".agents/docs/投资系统总纲.md",
-     "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+     "pattern": "(在役|在册)[^。\\n]{0,14}(个)?\\s*(?<![a-zA-Z])lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
      "mode": "exact"
     },
     {
      "file": ".agents/docs/备份体系.md",
-     "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+     "pattern": "(在役|在册)[^。\\n]{0,14}(个)?\\s*(?<![a-zA-Z])lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
      "mode": "exact"
     },
     {
      "file": "README.md",
-     "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+     "pattern": "(在役|在册)[^。\\n]{0,14}(个)?\\s*(?<![a-zA-Z])lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
      "mode": "exact"
     },
     {
      "file": ".agents/docs/高频任务配方.md",
-     "pattern": "在役[^。\\n]{0,14}(个)?\\s*lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
+     "pattern": "(在役|在册)[^。\\n]{0,14}(个)?\\s*(?<![a-zA-Z])lake|[0-9一二三四五六七八九十]+\\s*个\\s*在役",
      "mode": "exact"
     }
    ],
@@ -51,7 +51,8 @@
     "「在役 7 个 lake 全部随 light 档」旧口径转述（同句含『现行是』时为旧记）",
     "「6 个在役 lake 挂载」（2026-10-05 时点的恢复演练结论，历史陈述）",
     "「条目 0」（同名不同义：指单体库条目数，不是 lake 数）",
-    "「条目 0」（同名不同义：指『单体库条目数』=0，不是 lake 数）"
+    "「条目 0」（同名不同义：指『单体库条目数』=0，不是 lake 数）",
+    "「在役 lake 之间」—— 该句讲写方并发边界、**没有数量**，不是漂移（2026-10-28 登记）"
    ],
    "history": "2026-10-11 记为「停在 6、共 26 处」；2026-10-14 实测仍不一致：`在役 7 个 lake` 42 处/13 文件、`在役 7 库` 8 处、`在役 8 个 lake` 5 处、`在役九个` 1 处、`八个在役 lake` 1 处 —— 其中 7/8 均为旧值"
   },
@@ -119,8 +120,14 @@
    "authority": "Get-ChildItem E:\\A-data\\.agents\\skills -Directory  # 每个目录一个技能（SKILL.md 存在于全部）",
    "authority_note": ".agents\\README.md 技能表与 AGENTS.md 技能清单段必须同值；技能体检.py 校验 name=目录名",
    "measured": "2026-10-18",
-   "claims": [],
-   "coverage_note": "技能清单以『名字枚举』形式书写，没有可靠的数字锚 → 本事实**不做数字扫描**，靠 .agents\\README.md 与 AGENTS.md 两处清单逐名对照（属人工判据）"
+   "claims": [
+    {
+     "file": ".agents/README.md",
+     "pattern": "共\\s*(\\d+)\\s*个技能",
+     "mode": "exact"
+    }
+   ],
+   "coverage_note": "技能清单以『名字枚举』形式书写，没有可靠的数字锚 → 本事实**不做数字扫描**，靠 .agents\\README.md 与 AGENTS.md 两处清单逐名对照（属人工判据）｜2026-10-28：已在 .agents/README.md 技能清单段加『共 22 个技能』作数字锚，本事实改为可机械核"
   },
   "git跟踪md数": {
    "value": 131,
@@ -132,11 +139,11 @@
    "claims": []
   },
   "SKILL行数上限": {
-   "value": 120,
+   "value": 300,
    "unit": "行",
    "authority": "scripts\\v2\\质检\\技能体检.py 的 MAX_LINES 常量",
-   "authority_note": "三处口径已统一（AGENTS.md / 技能体检.py / 技能体系.md）；历史上曾出现 ≤100 / 120 两种写法",
-   "measured": "2026-10-14",
+   "authority_note": "权威 = `技能体检.py::MAX_LINES`（**硬上限 300**，DEF-20261026-19 老板 2026-10-26 拍板 120→300）；另有 `WARN_LINES = 120` 是**告警线**（超了只提示下沉 references，不判红）—— 本事实只登记硬上限，120 属另一档，别混读",
+   "measured": "2026-10-28",
    "claims": [
     {
      "file": "AGENTS.md",
@@ -148,6 +155,9 @@
      "pattern": "上限\\s*\\d+\\s*行",
      "mode": "exact"
     }
+   ],
+   "known_legit": [
+    "「上限 120 行」—— 技能体系.md 的 AGENTS-DOWNMIG-20261018 **逐字存档段**（段首已明写『现行 = 硬上限 300 行 / 超 120 行只 WARN』，原文按契约不改）"
    ]
   },
   "xdxr事件行数": {

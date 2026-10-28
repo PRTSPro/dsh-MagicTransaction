@@ -194,8 +194,8 @@ def self_test() -> int:
     r = classify([_rec(age_h=5.99, ws_idle_h=99)], min_age_h=6, idle_h=2)
     chk("⑧ 边界：年龄差 0.01h ⇒ 不命中", len(r["ok"]) == 1)
     chk("⑨ 范围过滤：非本仓的服务进程不算（hermes/uv pythonw）",
-        _in_scope(r'"C:\Users\x\uv\python\pythonw.exe" -m hermes_cli.main gateway run')
-        is False and _in_scope(r"E:\A-data\.venv\Scripts\python.exe x.py") is True)
+        _in_scope(r'"C:\Users\x\uv\python\pythonw.exe" -m hermes_cli.main gateway run') is False
+        and _in_scope(str(ROOT / ".venv" / "Scripts" / "python.exe") + " x.py") is True)
     print(f"=== {n - fail} PASS / {fail} FAIL ===")
     return 0 if fail == 0 else 1
 

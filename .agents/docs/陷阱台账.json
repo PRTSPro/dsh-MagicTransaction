@@ -2630,6 +2630,16 @@
    "judge": "孤儿进程（自检）",
    "review_due": "2027-02-25",
    "note": "无上限轮询 ⇒ 74.8h 空转事故；判据 = 门禁两行 + 脚本 9 例自检"
+  },
+  "260e90c06893": {
+   "title": "🚨 改了\"输入来源\"要扫**下游是否还在用旧入参**（2026-10-28 线上回归，DEF-20261028-07）",
+   "line": 2544,
+   "kind": "header",
+   "status": "FIXED",
+   "carrier": "apps/live_crypto/magic.py",
+   "judge": "apps/live_crypto/tests/test_bars_cache.py",
+   "review_due": "2027-02-25",
+   "note": "DEF-20261028-07：入参 None ⇒ 每轮 BadArgs，testnet 停摆 20 分钟；T9p 为回归"
   }
  }
 }

@@ -132,6 +132,7 @@
 | qc | 稳定 | `scripts/v2/质检/因子诊断.py` | `%PY% scripts\v2\质检\因子诊断.py` | argparse | — | — | ✓ | ✓ | 因子诊断（C3 regime 分层 + C5 分组缩尾）—— 只做**条件诊断**，不做择时。 |
 | qc | 稳定 | `scripts/v2/质检/备份体检.py` | `%PY% scripts\v2\质检\备份体检.py` | argparse | — | — | ✓ | ✓ | 备份域体检：备份**到底在不在工作**（不是"配置得对不对"）。 |
 | qc | 稳定 | `scripts/v2/质检/契约兼容性.py` | `%PY% scripts\v2\质检\契约兼容性.py` | argparse | — | — | ✓ | ✓ | 契约兼容性门禁（2026-10-04 新增，AGENTS.md 契约冻结约定的机器判据） |
+| qc | 稳定 | `scripts/v2/质检/孤儿进程.py` | `%PY% scripts\v2\质检\孤儿进程.py` | argparse | — | — | ✓ | ✓ | 孤儿进程 —— 抓「**跑了很多小时却什么都没在干**」的 python/md_tools 进程 |
 | qc | 稳定 | `scripts/v2/质检/实盘容器体检.py` | `%PY% scripts\v2\质检\实盘容器体检.py` | argparse | — | — | ✓ | ✓ | 实盘容器体检 —— 容器里的 Linux 制品**是不是当前源码编出来的**。 |
 | qc | 稳定 | `scripts/v2/质检/工作区归档体检.py` | `%PY% scripts\v2\质检\工作区归档体检.py` | argparse | — | — | ✓ | ✓ | 工作区归档体检 —— `G:\A-data_archive\归档台账.jsonl` 与 E 盘  |
 | qc | 稳定 | `scripts/v2/质检/待处理日全集.py` | `%PY% scripts\v2\质检\待处理日全集.py` | argparse | — | — | ✓ | ✓ | 门禁判据：**待处理日全集**（DEF-20261026-35）。 |

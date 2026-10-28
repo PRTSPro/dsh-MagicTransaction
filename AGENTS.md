@@ -80,7 +80,7 @@
 | **ETF 域**（迁移口径 / 单位归一 / 池族 / 池调参 / 已知缺陷） | `.agents/docs/ETF域迁移与池子系统.md` |
 | **期货域**（5 表 / 夜盘归属 / 1 万元档品种 / 源事实与硬限制 / F1~F9） | `.agents/docs/期货域.md` |
 | **研报域**（东财全市场枚举 / PDF→markdown / 5 派生表 / R1~R8） | `.agents/docs/研报系统.md` |
-| **实盘信号台**（apps\live：候选清单 / 持仓台账 / manage 退出建议 / T+1 复盘）· **实盘容器化**（Docker + 腾讯云两容器；**加密 5m 事件引擎** `ADATA_CRYPTO_MODE=intraday`，风控档 `intraday` = **testnet-only** 5x/3.80）。🔴 **信号=建议、持仓=事实、不自动下单** | `.agents/docs/实盘系统设计.md` + `.agents/docs/实盘容器化.md` |
+| **实盘信号台**（apps\live：候选清单 / 持仓台账 / manage 退出建议 / T+1 复盘）· **实盘容器化**（Docker + 腾讯云两容器；**加密 5m 事件引擎** `ADATA_CRYPTO_MODE=intraday`，风控档 `intraday` = **testnet-only** 5x/3.80；**策略外置 `<state>/strategies` + `deploy-strategy` 一条命令换策略**）。🔴 **信号=建议、持仓=事实、不自动下单** | `.agents/docs/实盘系统设计.md` + `.agents/docs/实盘容器化.md` |
 | **★ 系统定义：投资系统总纲**（这是什么系统 / 五条铁律 / 资产类别矩阵 / 七层链路 / **双模式设计 §6**）—— 改结构、加资产类别、接手项目**先读它** | `.agents/docs/投资系统总纲.md` |
 | 技能：数据层 `data-cli` / 备份 `backup-cli` / 策略文件 `strategy-dev` / 回测 `backtest-cli` / 股票池 `pool-cli` / 加密 `crypto-cli` / 公告 `ann-cli` / 研报 `rep-cli` / 期货 `fut-cli` / 因子 `alpha-cli` / 实盘 `live-cli` / 投研台 `investment-desk` / 日志 `log-cli` / 数据源 `free-source-data` / 文档同步 `doc-sync` / 深度审查 `deep-review` / 每日复盘 `daily-review` / 预设 `mode-preset` / 岗位 `dev-mode`·`prod-mode` / 协作 `team-collab` / `/mtw` | `.agents/skills/<名字>/SKILL.md` |
 | **★ 缺陷单库**（`工作区\缺陷单\<YYYYMMDD>-NN>\`；载体 `scripts\v2\缺陷单.py`；判据门禁「缺陷单域」D1~D6，**D6 = 验收判据指纹被改即判红**） | `工作区\缺陷单\README.md` + 技能 `team-collab` §4 |

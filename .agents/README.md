@@ -5,6 +5,8 @@
 
 ## 技能清单（统一结构：`SKILL.md` = 铁律 + 任务路由，细节在各自 `references\`）
 
+共 22 个技能（2026-10-28 实测；判据 = `.agents\skills\` 目录数，与 `技能体检.py` 同源）。
+
 | 技能 | 入口 | 用途 |
 |:--|:--|:--|
 | data-cli | [skills/data-cli/SKILL.md](skills/data-cli/SKILL.md) | 数据层：日更十步、12 顶层子命令（build-biz/build-ind/query-ind/archive-month/status/crypto/rep/kb/lake-maintain/alpha/backup + mirror(退役)）、status 判读、查询与质检、整仓快照备份 |
