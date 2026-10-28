@@ -767,29 +767,104 @@ def _prefix_problems(declared, prod_cols) -> list:
     return probs
 
 
-def case_r5() -> None:
-    section("R5 写路径列契约（静态：位置式 INSERT / 列序前缀 / DDL 同源）")
-    import 加密归档源 as ARCH
-    import 加密重建 as RB
-    prod = {t: _ddl_cols(ddl) for t, ddl in RB.DDL.items()}
+def _module_source(fname: str) -> str:
+    """读写库模块的源码文本（**不 import** —— 见 case_r5 的说明）。
 
-    # ---- ① 两个写库模块的源码里不许有位置式 `INSERT INTO … SELECT *`
+    位置：`scripts/v2/落地/<fname>`；`_visionsrc.py` 在 `scripts/v2/` 根（两处都找）。
+    """
+    base = Path(RIJ.__file__).parent            # …/scripts/v2/落地
+    for p in (base / fname, base.parent / fname):
+        if p.is_file():
+            return p.read_text(encoding="utf-8")
+    raise FileNotFoundError(fname)
+
+
+def _const_node(text: str, name: str):
+    """从模块源码里取模块级赋值 `name = <字面量>` 的 AST 节点（不执行代码）。"""
+    import ast
+    tree = ast.parse(text)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == name:
+                    return node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) \
+                and node.target.id == name:
+            return node.value
+    raise KeyError(f"{name} 不在模块级赋值里")
+
+
+def _const_tuple(text: str, name: str) -> list:
+    """模块级 `name = (…字符串…)` → 列名列表（只认常量，不做求值）。"""
+    import ast
+    node = _const_node(text, name)
+    if not isinstance(node, (ast.Tuple, ast.List)):
+        raise TypeError(f"{name} 不是元组/列表字面量")
+    return [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+
+
+def _const_str(text: str, name: str) -> str:
+    """模块级 `name = "…"`（DDL 那种三引号串）→ 原文。"""
+    import ast
+    node = _const_node(text, name)
+    if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+        raise TypeError(f"{name} 不是字符串字面量")
+    return node.value
+
+
+def _const_dict_tuples(text: str, name: str) -> dict:
+    """模块级 `name = {"表": (列…), …}` → {表: [列…]}（`加密日更.COLS` 的形状）。"""
+    import ast
+    node = _const_node(text, name)
+    if not isinstance(node, ast.Dict):
+        raise TypeError(f"{name} 不是 dict 字面量")
+    out = {}
+    for k, v in zip(node.keys, node.values):
+        if isinstance(k, ast.Constant) and isinstance(k.value, str) \
+                and isinstance(v, (ast.Tuple, ast.List)):
+            out[k.value] = [e.value for e in v.elts
+                            if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    return out
+
+
+def _const_dict_strs(text: str, name: str) -> dict:
+    """模块级 `name = {"表": "CREATE TABLE …"}` → {表: DDL 原文}（`加密重建.DDL` 的形状）。"""
+    import ast
+    node = _const_node(text, name)
+    if not isinstance(node, ast.Dict):
+        raise TypeError(f"{name} 不是 dict 字面量")
+    return {k.value: v.value for k, v in zip(node.keys, node.values)
+            if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            and isinstance(v, ast.Constant) and isinstance(v.value, str)}
+
+
+def case_r5() -> None:
+    section("R5 写路径列契约（**纯静态**：位置式 INSERT / 列序前缀 / DDL 同源）")
+    # 🔴 为什么**不 import** 被审计的模块（2026-10-29 第一版教训）：
+    #    第一版 `import 加密归档源 / import 加密重建` ⇒ 门禁「架构边界」A3「跨域互引」当场判红
+    #    （质检域去 import 落地域）。判据要读的是**源码里的常量**，import 反而引入了
+    #    运行期副作用与依赖边 ⇒ 改为 ast 解析源码字面量。
+    prod = {t: _ddl_cols(ddl) for t, ddl in
+            _const_dict_strs(_module_source("加密重建.py"), "DDL").items()}
+    src = {n: _module_source(n) for n in ("加密日更.py", "加密归档源.py", "_visionsrc.py")}
+
+    # ---- ① 三个写库模块的**真正会执行**的 SQL 里不许有位置式 `INSERT INTO … SELECT *`
     hits = []
-    import _visionsrc as VI_MOD                           # 静态站（vision CSV）写库模块
-    for mod in (RIJ, ARCH, VI_MOD):
-        src = Path(mod.__file__).read_text(encoding="utf-8")
-        for frag in _insert_star_violations(src):
-            hits.append(f"{Path(mod.__file__).name}: {frag}")
+    for fname, text in src.items():
+        for frag in _insert_star_violations(text):
+            hits.append(f"{fname}: {frag}")
     if hits:
         bad("R5 禁位置式 INSERT", "；".join(hits[:4]))
     else:
-        ok("R5 禁位置式 INSERT", "两个写库模块 0 处 `SELECT *`")
+        ok("R5 禁位置式 INSERT", f"{len(src)} 个写库模块 0 处 `SELECT *`")
 
     # ---- ② 各模块声明的落表列序必须是权威 DDL 的前缀
-    declared = {("加密日更.py", t): cols for t, cols in RIJ.COLS.items()}
-    declared[("加密归档源.py", "import_log")] = ARCH.IMPORT_LOG_COLS
-    declared[("加密归档源.py", "metrics_5m")] = ARCH.METRICS_COLS
-    declared[("加密归档源.py", "funding")] = ARCH.FUNDING_COLS
+    arch = src["加密归档源.py"]
+    declared = {("加密日更.py", t): cols
+                for t, cols in _const_dict_tuples(src["加密日更.py"], "COLS").items()}
+    declared[("加密归档源.py", "import_log")] = _const_tuple(arch, "IMPORT_LOG_COLS")
+    declared[("加密归档源.py", "metrics_5m")] = _const_tuple(arch, "METRICS_COLS")
+    declared[("加密归档源.py", "funding")] = _const_tuple(arch, "FUNDING_COLS")
     probs = []
     for (fname, table), cols in declared.items():
         if table not in prod:
@@ -805,10 +880,10 @@ def case_r5() -> None:
     # ---- ③ 模块自带 DDL（供"从零建库/临时库夹具"用）必须与权威副本逐列等于
     drift = []
     for name, ddl, table in (
-            ("加密日更.DDL", RIJ.DDL, None),
-            ("加密归档源.METRICS_DDL", ARCH.METRICS_DDL, "metrics_5m"),
-            ("加密归档源.FUNDING_DDL", ARCH.FUNDING_DDL, "funding"),
-            ("加密归档源.IMPORT_LOG_DDL", ARCH.IMPORT_LOG_DDL, "import_log")):
+            ("加密日更.DDL", _const_str(src["加密日更.py"], "DDL"), None),
+            ("加密归档源.METRICS_DDL", _const_str(arch, "METRICS_DDL"), "metrics_5m"),
+            ("加密归档源.FUNDING_DDL", _const_str(arch, "FUNDING_DDL"), "funding"),
+            ("加密归档源.IMPORT_LOG_DDL", _const_str(arch, "IMPORT_LOG_DDL"), "import_log")):
         if table is None:            # 加密日更.DDL 是一整段多表 DDL：逐表抠
             for t in prod:
                 key = f"CREATE TABLE IF NOT EXISTS {t} ("
