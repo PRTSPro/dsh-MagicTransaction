@@ -326,27 +326,14 @@ def _equity_of(client: UmClient) -> dict[str, float]:
 
 
 def _fill_px(client: UmClient, symbol: str, order: dict) -> tuple[float, str]:
-    """拿成交均价：订单响应 `avgPrice` → 查询订单 → 最新价（来源写进 meta，不静默猜）。"""
-    try:
-        v = float(order.get("avgPrice") or 0)
-        if v > 0:
-            return v, "avgPrice"
-    except (TypeError, ValueError):
-        pass
-    oid = order.get("orderId")
-    if oid:
-        try:
-            q = client.query_order(symbol, order_id=int(oid))
-            v = float(q.get("avgPrice") or 0)
-            if v > 0:
-                return v, "query_order.avgPrice"
-        except Exception:                                         # noqa: BLE001
-            pass
-    try:
-        j = client._request("GET", "/fapi/v1/ticker/price", [("symbol", symbol)])  # noqa: SLF001
-        return float(j.get("price") or 0), "ticker.price"
-    except Exception:                                             # noqa: BLE001
-        return 0.0, "unknown"
+    """成交均价 —— **唯一实现在 `executor.fill_price`**（2026-10-28 提上去共享）。
+
+    原先这里自己一份、`executor.execute`（magic/tick 走那条）**一份都没有**
+    ⇒ 台账 `orders.price` 恒 NULL、事后无法归因盈亏。
+    """
+    from .executor import fill_price                             # noqa: PLC0415
+
+    return fill_price(client, symbol, order)
 
 
 def _order_placed(client: UmClient, *, symbol: str, side: str, qty, cid: str,

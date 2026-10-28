@@ -87,6 +87,37 @@ def _filters(symbol_info: dict) -> dict[str, dict]:
     return {f.get("filterType"): f for f in raw if isinstance(f, dict)}
 
 
+def fill_price(client, symbol: str, order: dict) -> tuple[float, str]:
+    """成交均价：订单响应 `avgPrice` → 查单 → 最新价（**来源如实返回，不静默猜**）。
+
+    🔴 **唯一实现**（2026-10-28 从 `intraday._fill_px` 提上来）：
+    magic / tick 走 `execute()`、intraday 走自己那条，两条都必须记成交价——
+    没有价格，台账就无法归因盈亏（老板要看超额数）。
+    市价单的 `avgPrice` 常回 `"0.00"`，所以要往下回落。
+    """
+    try:
+        v = float(order.get("avgPrice") or 0)
+        if v > 0:
+            return v, "avgPrice"
+    except (TypeError, ValueError):
+        pass
+    oid = order.get("orderId")
+    if oid:
+        try:
+            q = client.query_order(symbol, order_id=int(oid))
+            v = float(q.get("avgPrice") or 0)
+            if v > 0:
+                return v, "query_order.avgPrice"
+        except Exception:                                    # noqa: BLE001
+            pass
+    try:
+        j = client._request("GET", "/fapi/v1/ticker/price",          # noqa: SLF001
+                            [("symbol", symbol)])
+        return float(j.get("price") or 0), "ticker.price"
+    except Exception:                                        # noqa: BLE001
+        return 0.0, "unknown"
+
+
 def quantize_qty(qty: Decimal, symbol_info: dict) -> Decimal | None:
     """把数量量化到 `stepSize`；≤0 或不可量化 ⇒ None（**不许瞎发**）。"""
     filt = _filters(symbol_info)
@@ -336,9 +367,14 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             order = raw.get("order") or {}
             exch_id = order.get("orderId")
             status = order.get("status") or "UNKNOWN"
-            ledger.record_order_result(cid, exch_id, str(status), raw)
+            # 🔴 成交价（2026-10-28）：没有它，事后无法归因盈亏。
+            #    取不到就**留空**并把来源写 `unknown` —— 不许编一个价格进台账。
+            px_fill, px_src = fill_price(client, sym, order)
+            ledger.record_order_result(cid, exch_id, str(status), raw,
+                                       price=(px_fill or None), px_source=px_src)
             res.placed.append({"symbol": sym, "side": side, "qty": str(qty), "cid": cid,
-                               "exch_order_id": exch_id, "status": str(status)})
+                               "exch_order_id": exch_id, "status": str(status),
+                               "price": px_fill or None, "price_source": px_src})
         except Exception as e:                              # noqa: BLE001
             ledger.record_order_result(cid, None, "ERROR", {"error": f"{type(e).__name__}: {e}"})
             res.failed.append({"symbol": sym, "cid": cid,

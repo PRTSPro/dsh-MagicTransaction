@@ -55,7 +55,24 @@ class FakeClient:
         self._positions = positions or []
         self.orders: list[dict] = []          # place_order 的实参（要断言的原始证据）
         self.leveraged: list[tuple] = []
+        self.ticker_px = "60000"
         self._id = 9000
+
+    def _request(self, method, path, pairs=(), **kw):
+        """只实现 `fill_price` 需要的那一个端点（真 `UmClient` 也是这么暴露的）。"""
+        assert method == "GET" and path == "/fapi/v1/ticker/price", path
+        d = {k: v for k, v in pairs}
+        return {"symbol": d.get("symbol"), "price": self.ticker_px or "60000"}
+
+    #: `query_order` 会回什么（`fill_price` 的第二级）
+    query_avg = ""
+    ticker_px = "0"
+
+    def query_order(self, symbol, *, order_id=None, **kw):
+        return {"avgPrice": self.query_avg or "0", "orderId": order_id}
+
+    def _request_kline_price(self, symbol):
+        return {"price": self.ticker_px}
 
     # --- UmClient 的方法面 ---
     def account(self):
@@ -161,6 +178,11 @@ def test_cid_and_ledger():
         out["orders_today"], len(out["cli"].orders))
     chk("B4 台账记录到成交状态（FILLED）",
         sorted({r.get("status") for r in out["orders_rows"]}), ["FILLED"])
+    # 🔴 成交价（2026-10-28）：没有它事后无法归因盈亏。市价单 `avgPrice` 常回 0
+    #    ⇒ 必须落到 `ticker.price`，并把来源如实记下。
+    chk("B5 台账记下了成交价", all(r.get("price") for r in out["orders_rows"]), True)
+    chk("B6 记下成交价来源", sorted({r.get("px_source") for r in out["orders_rows"]}),
+        ["ticker.price"])
 
 
 def test_risk_blocks_reach_the_wire():

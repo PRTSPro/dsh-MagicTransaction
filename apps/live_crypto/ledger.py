@@ -46,7 +46,9 @@ DDL = (
     """CREATE TABLE IF NOT EXISTS orders (
         client_order_id VARCHAR, exch_order_id BIGINT, symbol VARCHAR, side VARCHAR,
         order_type VARCHAR, qty DOUBLE, price DOUBLE, reduce_only BOOLEAN,
-        status VARCHAR, intent_ts VARCHAR, result_ts VARCHAR, raw VARCHAR)""",
+        status VARCHAR, intent_ts VARCHAR, result_ts VARCHAR, raw VARCHAR,
+        px_source VARCHAR)""",
+    #: 就地迁移（幂等；失败不阻断 —— 只为老库补列）
     """CREATE TABLE IF NOT EXISTS fills (
         trade_id BIGINT, exch_order_id BIGINT, client_order_id VARCHAR, symbol VARCHAR,
         side VARCHAR, price DOUBLE, qty DOUBLE, quote_qty DOUBLE, fee DOUBLE,
@@ -78,6 +80,11 @@ DDL = (
         exit_ts VARCHAR, exit_bar_ms BIGINT, exit_px DOUBLE, exit_reason VARCHAR,
         pnl DOUBLE, fee DOUBLE, status VARCHAR,
         entry_order_id BIGINT, exit_order_id BIGINT, meta VARCHAR)""",
+)
+
+#: 就地迁移（幂等）：老库补列用。**只加不删**，失败不阻断（列已存在/DuckDB 版本差异）。
+MIGRATIONS = (
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS px_source VARCHAR",
 )
 
 
@@ -113,6 +120,13 @@ class Ledger:
         con = duckdb.connect(str(self.path))
         for sql in DDL:
             con.execute(sql)
+        # 🔴 老库补列（幂等）：`orders` 原表没有 `px_source`（2026-10-28 新增成交价来源）。
+        #    生产台账已经存在，不能靠"重建表"升级 —— 只能就地加列。
+        for _st in MIGRATIONS:
+            try:
+                con.execute(_st)
+            except Exception:                            # noqa: BLE001
+                pass                                     # 列已存在/不支持 ⇒ 不阻断
         return con
 
     # -- 写入 ------------------------------------------------------------------
@@ -133,7 +147,12 @@ class Ledger:
             if exists:
                 return False                            # 重复 cid：由调用方决定怎么处置
             con.execute(
-                "INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                # ⚠️ **必须写列名**，不能用位置式 VALUES：2026-10-28 加 `px_source` 列时，
+        #    位置式那条立刻报 "table orders has 13 columns but 12 values were supplied"。
+        #    加列是常态，位置式 INSERT 迟早再炸一次。
+        "INSERT INTO orders (client_order_id, exch_order_id, symbol, side, order_type, "
+        "qty, price, reduce_only, status, intent_ts, result_ts, raw) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 [client_order_id, None, symbol, side, order_type, float(qty),
                  None if price is None else float(price), bool(reduce_only),
                  "INTENT", _now(), None, None])
@@ -142,15 +161,32 @@ class Ledger:
             con.close()
 
     def record_order_result(self, client_order_id: str, exch_order_id: int | None,
-                            status: str, raw: dict | None = None) -> None:
+                            status: str, raw: dict | None = None,
+                            *, price: float | None = None,
+                            px_source: str | None = None) -> None:
+        """回填交易所结果。`price` = **成交均价**（2026-10-28 新增）。
+
+        为什么必须有：没有成交价，台账就无法归因盈亏（老板要看超额数），
+        对账也只能按 `(symbol,side,qty)` 模糊配对。
+        取不到价格时传 `None` + `px_source="unknown"` —— **留空，不编数**。
+        """
         con = self._con()
         try:
-            con.execute(
-                "UPDATE orders SET exch_order_id = ?, status = ?, result_ts = ?, raw = ? "
-                "WHERE client_order_id = ?",
-                [exch_order_id, status, _now(),
-                 None if raw is None else json.dumps(raw, ensure_ascii=False)[:4000],
-                 client_order_id])
+            # `price` 为 None 时**不覆盖**已有值（有些路径先写后补）
+            if price is None:
+                con.execute(
+                    "UPDATE orders SET exch_order_id = ?, status = ?, result_ts = ?, raw = ? "
+                    "WHERE client_order_id = ?",
+                    [exch_order_id, status, _now(),
+                     None if raw is None else json.dumps(raw, ensure_ascii=False)[:4000],
+                     client_order_id])
+            else:
+                con.execute(
+                    "UPDATE orders SET exch_order_id = ?, status = ?, result_ts = ?, raw = ?, "
+                    "price = ?, px_source = ? WHERE client_order_id = ?",
+                    [exch_order_id, status, _now(),
+                     None if raw is None else json.dumps(raw, ensure_ascii=False)[:4000],
+                     float(price), px_source, client_order_id])
         finally:
             con.close()
 
@@ -347,13 +383,13 @@ class Ledger:
         con = self._con()
         try:
             q = ("SELECT client_order_id, exch_order_id, symbol, side, status, qty, price, "
-                 "reduce_only, intent_ts FROM orders")
+                 "px_source, reduce_only, intent_ts FROM orders")
             args: list = []
             if since_ts:
                 q += " WHERE intent_ts >= ?"
                 args.append(since_ts)
             cols = ["client_order_id", "exch_order_id", "symbol", "side", "status",
-                    "qty", "price", "reduce_only", "intent_ts"]
+                    "qty", "price", "px_source", "reduce_only", "intent_ts"]
             return [dict(zip(cols, r)) for r in con.execute(q, args).fetchall()]
         finally:
             con.close()
