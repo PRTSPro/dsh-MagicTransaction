@@ -180,7 +180,12 @@ def check_rounds(state: Path, now_ms: int) -> dict:
     gap_s = now_ms / 1000 - ts
     recent = rows[-6:]
     fails = [r for r in recent if int(r.get("failed") or 0) > 0]
+    # 🔴 **缓存不可用是静默失败**（2026-10-28 查出来的盲区）：fail-closed 那一轮
+    #    `exec` 根本没产生 ⇒ `failed` 恒 0，只靠 `failed` 判会一直绿。
+    #    而"缓存不可用"意味着**引擎在空转、一张单都不会下** —— 必须判红。
+    cache_bad = [r for r in recent if (r.get("cache") or {}).get("ok") is False]
     detail = (f"共 {len(rows)} 轮｜最近 6 轮 failed={sum(int(r.get('failed') or 0) for r in recent)}"
+              f"｜cache_ok 异常 {len(cache_bad)} 轮"
               f"｜最后 {gap_s / 60:.1f} 分钟前（bar={last.get('bar')}）")
     if gap_s > ROUND_GAP_MAX_S:
         return _bad("P8 轮次连续", detail + f"｜间隔 > {ROUND_GAP_MAX_S / 60:.0f} 分钟 ⇒ 调度器停摆",
@@ -188,6 +193,11 @@ def check_rounds(state: Path, now_ms: int) -> dict:
     if fails:
         return _bad("P8 轮次连续", detail + f"｜最近失败轮：{[r.get('ts') for r in fails][-3:]}",
                     failed=len(fails))
+    if cache_bad:
+        _c = (cache_bad[-1].get("cache") or {}).get("detail")
+        return _bad("P8 轮次连续",
+                    detail + f"｜**缓存不可用 ⇒ 引擎在空转**（最近：{_c}）",
+                    cache_bad=len(cache_bad))
     return _ok("P8 轮次连续", detail)
 
 

@@ -44,7 +44,8 @@ def chk(name: str, got, want) -> None:
 
 def mkstate(d: Path, *, bar_lag_bars: int = 0, rec_age_s: float = 0.0,
             zero: bool = True, rec: bool = True, rounds_age_s: float = 0.0,
-            rounds_failed: int = 0, rounds: int = 3) -> Path:
+            rounds_failed: int = 0, rounds: int = 3,
+            rounds_cache_ok: bool = True) -> Path:
     """造一个"看起来正常"的状态目录（含**轮次账本**，2026-10-28 新增 P8 需要它）。"""
     import time as _t
 
@@ -58,7 +59,8 @@ def mkstate(d: Path, *, bar_lag_bars: int = 0, rec_age_s: float = 0.0,
                 fh.write(json.dumps({
                     "ts": _t.strftime("%Y-%m-%dT%H:%M:%S", _t.localtime(base - i * 300)),
                     "bar": "2026-10-27T23:30:00", "failed": (rounds_failed if i == 0 else 0),
-                    "placed": 0, "rejected": 0}) + "\n")
+                    "placed": 0, "rejected": 0,
+                    "cache": {"ok": rounds_cache_ok}}) + "\n")
     if rec:
         ts = time.strftime("%Y-%m-%dT%H:%M:%S",
                            time.localtime(time.time() - rec_age_s))
@@ -301,6 +303,12 @@ def test_rounds():
         res = P.preflight(state=mkstate(Path(d), rounds=0))
         chk("I4 没有轮次账本 ⇒ unknown（不许当绿）",
             ids(res)["P8 轮次连续"]["state"], "unknown")
+    # 🔴 缓存不可用 = 静默失败：那一轮 `exec` 没产生、`failed` 恒 0，只看 failed 会一直绿
+    with tempfile.TemporaryDirectory() as d:
+        res = P.preflight(state=mkstate(Path(d), rounds_cache_ok=False))
+        c = ids(res)["P8 轮次连续"]
+        chk("I5 缓存不可用 ⇒ P8 阻塞（不能因为 failed=0 就绿）", c["state"], "blocked")
+        chk("I6 报出「引擎在空转」", "空转" in c["detail"], True)
 
 
 def main() -> int:
