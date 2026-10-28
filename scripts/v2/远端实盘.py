@@ -335,6 +335,23 @@ def cmd_deploy(a) -> int:
             _audit("deploy", {"version": a.version, "failed_at": name}, p.returncode)
             _emit("remote deploy", {"ok": False, "failed_at": name, "steps": log}, a.json)
             return 1
+    # 🔴 旧镜像清理（2026-10-28）：每部署一次就在服务器留一个 1.24GB 标签，
+    #    实测 3 小时 12 个（4.6GB）。盘是 40G ⇒ 几天就满，而**盘满的表现是容器写台账失败**。
+    #    保留：本次 `<ver>`、上一版（回滚要用）、`dev`；其余同仓库标签删掉。
+    for role in roles:
+        repo = ROLE_IMAGE[role]
+        _cmd = (
+            f"prev=$(docker images {repo} --format '{{{{.Tag}}}}' | grep -v '^{a.version}$' "
+            f"| grep -v '^dev$' | head -1); "
+            f"for t in $(docker images {repo} --format '{{{{.Tag}}}}' | grep -v '^{a.version}$' "
+            f"| grep -v '^dev$' | grep -v \"^$prev$\"); do "
+            f"docker rmi -f {repo}:$t >/dev/null 2>&1; done; "
+            f"docker images {repo} --format '{{{{.Tag}}}}' | tr '\\n' ' '"
+        )
+        r = _ssh(cfg, _cmd, timeout=120)
+        print(f"  [prune] {role}: 保留 {sorted((r.stdout or '').split())}（rc={r.returncode}）",
+              flush=True)
+
     _audit("deploy", {"version": a.version, "roles": roles}, 0)
     if not a.no_upload:
         try:
