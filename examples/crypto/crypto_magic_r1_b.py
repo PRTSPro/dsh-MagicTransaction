@@ -27,7 +27,7 @@
 CONFIG = {
     "name": "crypto_magic_r1_b",
     "market": "crypto",
-    "desc": "Magic R1 方案B·静态预算（正式）：下轨 6.25%/笔(4笔满25%)、上轨 7.5%/笔、恐慌 22.5%/笔@2x(1主流+2山寨+1上轨 满75%)",
+    "desc": "Magic R1 方案B·静态预算（正式）：下轨 6.25%/笔(4笔满25%)、上轨 7.5%/笔、恐慌 22.5%/笔@2x(1主流+1山寨+1上轨 满60%)　⚠️ 2026-10-28 老板批准：并发 1+2→1+1，与实盘风控 max_gross=1.0 对齐（原 3×0.45=1.35 会被 R_GROSS 拒第三条腿）",
     "bars": "crypto:5m",
     "freq": "5min",
     "period": ["20240201", "20261023"],
@@ -48,7 +48,7 @@ CONFIG = {
         "majors_lev": 2.0, "majors_weight": 0.45, "majors_cap": 1,
         "alts_drop_thr": 0.02, "alts_bb_w": 120, "alts_bb_k": 2.0,
         "alts_hold_bars": 12, "alts_sl": 0.02, "alts_arm": 0.02, "alts_trail": 0.015,
-        "alts_lev": 2.0, "alts_weight": 0.45, "alts_cap": 2,
+        "alts_lev": 2.0, "alts_weight": 0.45, "alts_cap": 1,
         "panic_en": 1, "ub_en": 1, "lb_en": 1,
     },
 }
