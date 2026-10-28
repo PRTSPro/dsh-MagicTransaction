@@ -458,6 +458,60 @@ def cmd_deploy_strategy(a) -> int:
                            env={**os.environ, "MSYS_NO_PATHCONV": "1"})
         return {"rc": p.returncode, "out": ((p.stdout or "") + (p.stderr or ""))[-1200:]}
 
+    # ── （可选）先把**镜像**更新上去：`--build` 让"一条命令"真的只有一条 ──
+    # 老板 2026-10-28 口令：「做成可以一键执行的命令，就是方便你来做」⇒ 部署不再让老板手工敲。
+    # 顺序：本机构建 → **本机冒烟**（不传 1.2GB 才发现镜像坏了）→ 推上去 → 等健康。
+    if a.build:
+        ver = (os.environ.get("ADATA_VERSION") or "").strip()
+        if not ver:
+            sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(ROOT),
+                                 capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace").stdout.strip() or "nogit"
+            # 🔴 工作树脏就打 `-dirty`：否则"镜像里是哪份代码"无从追溯
+            #    （2026-10-28 实测：修了 magic.py 但没提交就重建 ⇒ 两次构建同 tag，看着像没变）
+            _st = subprocess.run(["git", "status", "--porcelain"], cwd=str(ROOT),
+                                 capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace").stdout.strip()
+            ver = f"{sha}{'-dirty' if _st else ''}-{time.strftime('%m%d')}"
+        img = f"{ROLE_IMAGE['crypto']}:{ver}"
+        steps.append({"step": "build", **_srun(subprocess.run(
+            ["docker", "build", "-f", "docker/Dockerfile.crypto", "-t", img, "."],
+            cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace"))})
+        if steps[-1]["rc"] != 0:
+            _emit(cmd, {"ok": False, "steps": steps}, a.json, human + "\n✗ 镜像构建失败（未上传）")
+            return 1
+        smoke = subprocess.run(
+            # 🔴 `--entrypoint python`：镜像的 ENTRYPOINT 是调度器，不覆盖就会把我们的 argv
+            #    喂给调度器（实测报 `unrecognized arguments: python -m live_crypto.active`）
+            ["docker", "run", "--rm", "--entrypoint", "python",
+             "-e", "ADATA_ROOT=/opt/adata",
+             "-e", "ADATA_STATE_DIR=/tmp/smoke", "-e",
+             "ADATA_CRYPTO_STRATEGY_FILE=apps/strategy/examples/crypto/crypto_magic_r1_b.py",
+             img, "-m", "live_crypto.active", "engine", "--json"],
+            cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        steps.append({"step": "smoke", **_srun(smoke)})
+        if smoke.returncode != 0:
+            _emit(cmd, {"ok": False, "steps": steps}, a.json,
+                  human + "\n✗ 新镜像本机冒烟失败（`active engine` 跑不通）⇒ 未上传，线上无变化")
+            return 1
+        dp = subprocess.run([sys.executable, str(ROOT / "scripts" / "v2" / "远端实盘.py"),
+                             "deploy", "--version", ver, "--role", "crypto",
+                             *(["--json"] if a.json else [])],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        steps.append({"step": "deploy", **_srun(dp)})
+        if dp.returncode != 0:
+            _emit(cmd, {"ok": False, "steps": steps}, a.json,
+                  human + f"\n✗ 镜像推送/重启失败（{ver}）。回滚："
+                          f"`remote deploy --version <上一版> --role crypto --no-upload`")
+            return 1
+        hb = _ssh(cfg, f"timeout 120 docker exec {CONTAINERS['crypto']} "
+                       f"python -m live_core.health --role crypto", timeout=150)
+        steps.append({"step": "health", **_srun(hb)})
+        if hb.returncode != 0:
+            _emit(cmd, {"ok": False, "steps": steps}, a.json,
+                  human + f"\n✗ 新镜像起来了但健康检查不过（{ver}）⇒ 请回滚镜像")
+            return 1
+
     prev_pointer: str | None = None
     r0 = _ssh(cfg, f"cat {remote_state}/active_strategy.json 2>/dev/null || true", timeout=60)
     if (r0.stdout or "").strip():
@@ -465,11 +519,13 @@ def cmd_deploy_strategy(a) -> int:
 
     steps.append({"step": "mkdir", **_srun(_ssh(cfg, f"mkdir -p {remote_dir} && echo OK", timeout=60))})
     if steps[-1]["rc"] != 0:
-        _emit(cmd, {"ok": False, "steps": steps}, a.json, human + "\n✗ 远端建目录失败")
+        _emit(cmd, {"ok": False, "steps": steps, "detail": steps[-1].get("out")},
+              a.json, human + "\n✗ 远端建目录失败：" + (steps[-1].get("out") or "")[-300:])
         return 1
     steps.append({"step": "upload", **run_put(strat, remote_dir)})
     if steps[-1]["rc"] != 0:
-        _emit(cmd, {"ok": False, "steps": steps}, a.json, human + "\n✗ 上传失败")
+        _emit(cmd, {"ok": False, "steps": steps, "detail": steps[-1].get("out")},
+              a.json, human + "\n✗ 上传失败：" + (steps[-1].get("out") or "")[-300:])
         return 1
     local_sha = dep.sha256_of(strat)
     rr = _ssh(cfg, f"sha256sum {remote_py} | cut -d' ' -f1", timeout=60)
@@ -480,6 +536,7 @@ def cmd_deploy_strategy(a) -> int:
         _emit(cmd, {"ok": False, "steps": steps}, a.json, human + "\n✗ 远端 sha 与本地不符（传坏了）")
         return 1
 
+    act = _live(["active"])
     doc = {"name": name, "path": ctr_py, "sha256": local_sha,
            "sha8": local_sha[:8], "interval": spec.get("interval"), "mode": spec.get("mode"),
            "by": f"远端实盘.py deploy-strategy @ {os.environ.get('USERNAME') or '?'}",
@@ -487,15 +544,35 @@ def cmd_deploy_strategy(a) -> int:
            "gates": {g["id"]: {k: v for k, v in g.items() if k not in ("spec", "raw")}
                      for g in plan["gates"]},
            "waiver": next((g.get("waiver") for g in plan["gates"] if g.get("waiver")), None)}
-    tmp_pointer = Path(tempfile.gettempdir()) / f"active_strategy_{name}.json"
-    tmp_pointer.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
-    steps.append({"step": "pointer.put", **run_put(tmp_pointer, remote_state)})
-    if steps[-1]["rc"] == 0:      # 原子替换（写 .tmp 再 mv，别让引擎读到半个文件）
+    # 🔴 指针**必须按 `active.write_pointer` 的契约生成**（schema/deployed_at 是必填）——
+    #    2026-10-28 实测：手拼 doc 漏了这两个字段 ⇒ 引擎侧 `load_pointer` 直接抛 ⇒ 部署判失败。
+    #    这里先写进本地临时 state 目录（同一个校验器），再上传那份文件，保证"写的"和"读的"同一套规则。
+    tmp_state = Path(tempfile.gettempdir()) / f"deploy_pointer_{name}"
+    tmp_state.mkdir(parents=True, exist_ok=True)
+    try:
+        act.write_pointer(doc, state_dir=tmp_state)
+        loaded = act.load_pointer(tmp_state)            # 自检：写完能读回、字段齐
+        assert loaded and str(loaded.get("sha256")) == local_sha, "指针自检失败"
+    except Exception as e:                                  # noqa: BLE001
+        _emit(cmd, {"ok": False, "steps": steps,
+                    "error": f"{type(e).__name__}: {e}"}, a.json,
+              human + f"\n✗ 指针文档不合契约（未上传）：{type(e).__name__}: {e}")
+        return 1
+    tmp_pointer = tmp_state / act.POINTER_NAME
+    # 🔴 先传到**中间名**再 mv：同名上传后 `mv a a` 在 Linux 上是
+    #    `mv: '…' and '…' are the same file` rc=1（2026-10-28 实测：部署卡在最后一步，
+    #    而文件其实已经传上去了 —— 报错还长得像"没传"）
+    up_name = act.POINTER_NAME + ".new"
+    tmp_up = tmp_state / up_name
+    tmp_up.write_bytes(tmp_pointer.read_bytes())
+    steps.append({"step": "pointer.put", **run_put(tmp_up, remote_state)})
+    if steps[-1]["rc"] == 0:      # 原子替换（写 .new 再 mv，别让引擎读到半个文件）
         steps.append({"step": "pointer.mv",
-                      **_srun(_ssh(cfg, f"mv -f {remote_state}/active_strategy_{name}.json "
+                      **_srun(_ssh(cfg, f"mv -f {remote_state}/{up_name} "
                                         f"{remote_state}/active_strategy.json", timeout=60))})
     if steps[-1]["rc"] != 0:
-        _emit(cmd, {"ok": False, "steps": steps}, a.json, human + "\n✗ 写活跃指针失败")
+        _emit(cmd, {"ok": False, "steps": steps, "detail": steps[-1].get("out")},
+              a.json, human + "\n✗ 写活跃指针失败：" + (steps[-1].get("out") or "")[-400:])
         return 1
 
     # 容器内验：**引擎视角**解析 + 预检 TRADABLE
@@ -536,7 +613,9 @@ def cmd_deploy_strategy(a) -> int:
             steps.append({"step": "rollback", "rc": 0,
                           "detail": "原本无指针 ⇒ 已删除（引擎回落 env / 内置缺省）"})
         if ver.returncode != 0:
-            why_not = ("容器里 `live_crypto.active` 跑不起来 ⇒ 镜像还没带上指针支持（需**重建一次**镜像）")
+            why_not = (f"容器里 `live_crypto.active engine` 跑不通（rc={ver.returncode}）："
+                       f"{((ver.stdout or '') + (ver.stderr or '')).strip()[-300:] or '无输出'}"
+                       f"｜若报 ModuleNotFound ⇒ 镜像还没带指针支持（需 `--build` 一次）")
         elif not eng_ok:
             why_not = (f"引擎实际解析 {eng.get('name')}（来源 {eng.get('source')}，sha8 "
                        f"{eng.get('sha8')}）≠ 指针 {name}（{local_sha[:8]}）"
@@ -647,6 +726,9 @@ def main(argv: list[str]) -> int:
     p.add_argument("--file", required=True, help="策略文件（本地路径）")
     p.add_argument("--apply", action="store_true",
                    help="真动手（缺省只跑闸门并打印计划）")
+    p.add_argument("--build", action="store_true",
+                   help="顺带更新镜像（本机构建 → 本机冒烟 → 推送 → 等健康），"
+                        "让『改完代码再上线』也只有一条命令")
     p.add_argument("--force", action="store_true",
                    help="越过准入门 G2（写 waiver 留痕；不越过 G1/G3/G4）")
     p.add_argument("--skip-parity", action="store_true",

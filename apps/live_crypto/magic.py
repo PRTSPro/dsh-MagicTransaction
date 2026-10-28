@@ -359,7 +359,12 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                     "window_bars": int(len(win)),
                     "detail": str(cinfo.get("detail") or "")[:200]}
 
-    res = targets_from_bars(win, str(strategy_path), st / "magic_work")
+    # 🔴 必须用**解析后的** `spec["path"]`，不能用入参 `strategy_path`：
+    #    入参缺省是 None（指针/env 两层解析在 `load_spec` 里做）⇒ 传 None 会变成
+    #    `load("None")` ⇒ `BadArgs: 读取策略失败 None: No such file or directory`。
+    #    这个坑一直潜伏到 2026-10-28 才炸：那天把调度器里"env 提升成 --strategy"去掉后，
+    #    入参第一次真的变成 None ⇒ 线上（testnet）连续报错、preflight P3/P4/P8 判 BLOCKED。
+    res = targets_from_bars(win, str(spec["path"]), st / "magic_work")
     out.update({"targets": res["targets"], "as_of": res["as_of"],
                 "gross": res["gross"], "targets_seconds": res["seconds"]})
     # 「策略没表态」的标的（signal IS NULL / 回溯不到真实权重）——**不是零目标**。

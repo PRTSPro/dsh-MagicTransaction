@@ -472,6 +472,24 @@ def test_run_round_end_to_end() -> None:
             _check("T9o 行情全挂 ⇒ 明细里 cache.ok=false",
                    (r4.get("cache") or {}).get("ok") is False, str(r4.get("cache")))
             fake.fail_all = False
+            # ⑤ **入参 strategy_path=None**（= 生产形态：解析交给 指针/env 两层）——
+            #    2026-10-28 线上（testnet）真的炸过：`targets_from_bars(..., str(None), ...)`
+            #    ⇒ `BadArgs: 读取策略失败 None`，连续 20 分钟每轮 rc=1、preflight P3/P4/P8 BLOCKED。
+            #    归因：调度器不再把 env 提升成 `--strategy` 后，入参第一次真的变成 None，
+            #    而代码还在用**入参**而不是 `spec["path"]`。本用例就是它的变红回归。
+            now3 = now + 10 * 60_000
+            fake.now_ms = now3
+            os.environ["ADATA_CRYPTO_STRATEGY_FILE"] = str(strat)
+            try:
+                r5 = magic_mod.run_round(env="testnet", strategy_path=None, limit=1000,
+                                         now_ms=now3)
+            finally:
+                os.environ.pop("ADATA_CRYPTO_STRATEGY_FILE", None)
+            _check("T9p 入参 None（走 env 解析）⇒ 不炸、仍出目标",
+                   not r5.get("skipped") and r5.get("strategy") == "crypto_magic_r1_b"
+                   and "targets" in r5,
+                   f"skipped={r5.get('skipped')} strategy={r5.get('strategy')} "
+                   f"reason={r5.get('reason')}")
         finally:
             bum.UmClient = real_client
             for k, v in old_env.items():
