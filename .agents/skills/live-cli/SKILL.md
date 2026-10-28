@@ -67,13 +67,19 @@ python -m live doctor --strategy X          # 上线前自检
 
 ```bash
 %PY% scripts\v2\远端实盘.py status          # 两容器 + 版本 + 健康，一次看全
+%PY% scripts\v2\远端实盘.py deploy-strategy --file apps\strategy\examples\crypto\X.py  # 换策略（先计划）
+%PY% scripts\v2\远端实盘.py deploy-strategy --file ... --apply   # 真部署（不过自动回滚指针）
 %PY% scripts\v2\远端部署.py ssh -- 'docker logs --tail 20 adata-crypto'
 %PY% scripts\v2\远端部署.py put _img.tar.gz --remote-dir /srv/adata
 %PY% scripts\v2\远端部署.py key-check --env testnet   # 核验币安 key（只读，绝不下单）
 ```
 
 - `远端部署.py` = **铺路**（bootstrap 装公钥/加 docker 组/建目录、put、load、proxy-install）；
-  `远端实盘.py` = **日常**（status/exec/run/logs/deploy/rollback/audit）。
+  `远端实盘.py` = **日常**（status/exec/run/logs/deploy/**deploy-strategy**/rollback/audit）。
+- **换策略 = 一条命令**（2026-10-28 P3/P4）：策略文件放 `<state>/strategies/`，活跃指针
+  `<state>/active_strategy.json`；解析优先级 **显式 > 指针 > env > 内置缺省**，指针坏了**不回落**。
+  四道闸门 G1 契约 / G2 准入门（三条合格线）/ G3 周期硬门 / G4 窗口 parity（8 个 as-of 点）。
+  细节 → `.agents\docs\实盘容器化.md` §10。
 - 🔴 **凭据全在 User 级环境变量**（`ADATA_REMOTE_*` / `BINANCE_*` / `ADATA_CRYPTO_PROXY`）——
   **不要问用户要密码/IP**；明文台账 `_state\实盘凭据.md`（本地私有、永不进远端）。
 - 🔴 容器三件必记：`ADATA_ROOT=/opt/adata` · `ADATA_LAKE_ROOT=/data/lakes` ·
