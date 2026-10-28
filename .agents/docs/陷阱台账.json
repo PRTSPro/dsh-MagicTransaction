@@ -2620,6 +2620,16 @@
    "judge": "apps/live_crypto/tests/test_active.py",
    "review_due": "2027-02-25",
    "note": "A8/A9/A10：引擎视角=指针、调度器 argv 不含 --strategy、intraday 缺省 None"
+  },
+  "2a6eb34d58cb": {
+   "title": "🚨 驱动脚本 `while p.poll() is None: sleep(0.3)` 会**永远转下去**（2026-10-25 事故，2026-10-28 清出）",
+   "line": 2516,
+   "kind": "header",
+   "status": "FIXED",
+   "carrier": "scripts/v2/质检/孤儿进程.py",
+   "judge": "孤儿进程（自检）",
+   "review_due": "2027-02-25",
+   "note": "无上限轮询 ⇒ 74.8h 空转事故；判据 = 门禁两行 + 脚本 9 例自检"
   }
  }
 }
