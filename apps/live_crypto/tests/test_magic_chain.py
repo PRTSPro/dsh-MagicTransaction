@@ -214,11 +214,51 @@ def test_absent_does_not_liquidate():
     chk("D2 但它们都被记成 no_target", len([p for p in plans if p.get("reason") == "no_target"]), 4)
 
 
+def test_day_start_invariant():
+    """🔴 当日**第一笔开仓**依赖「先落 equity 快照、再评估风控」这个顺序。
+
+    风控的日亏急停是 **fail-closed**：`day_start_equity` 不可用（<=0）⇒ **停开仓**
+    （`risk.py` 的 `R_INPUT_INVALID` 分支，"不许默认没亏"）。
+    所以引擎若在写快照之前就调 `execute()`，**当天第一笔开仓会被静默拒掉**——
+    表现只是"有信号但没成交"，极难查。
+
+    本用例把这条顺序钉死：**没有当日快照 ⇒ 拒（R_INPUT_INVALID）；有快照 ⇒ 放行**。
+    """
+    print("=== E 日初权益 invariants（先快照再下单）===")
+    import tempfile as _tf
+
+    from live_crypto import risk as _R
+    from live_crypto.executor import execute as _exec, plan_orders as _plan
+    from live_crypto.ledger import Ledger as _Led
+
+    pos = [{"symbol": "BTCUSDT", "positionAmt": "0.0", "markPrice": "60000"}]
+    plans = _plan({"BTCUSDT": 0.30}, equity=5000.0, positions=pos,
+                  price_of={"BTCUSDT": 60000.0}, limits=_R.RiskLimits())
+    with _tf.TemporaryDirectory() as d:
+        led = _Led(Path(d) / "l.duckdb")
+        cli = FakeClient(equity=5000.0, positions=pos)
+        r = _exec(plans, client=cli, ledger=led, limits=_R.RiskLimits(),
+                  utc_date=TODAY, allowed_symbols=frozenset({"BTCUSDT"}), round_tag="000001")
+        codes = [x["code"] for x in r.rejected]
+        chk("E1 没有当日快照 ⇒ 开仓被 R_INPUT_INVALID 拒（fail-closed 生效）",
+            codes, ["INPUT_INVALID"])
+        chk("E2 且一张单都没发出去", len(cli.orders), 0)
+
+        # 落了快照之后（引擎每轮都会先做这一步）⇒ 放行
+        led.snapshot_account(equity=5000.0, wallet=5000.0, available=5000.0,
+                             unrealized=0.0, margin_used=0.0, positions=[])
+        cli2 = FakeClient(equity=5000.0, positions=pos)
+        r2 = _exec(plans, client=cli2, ledger=led, limits=_R.RiskLimits(),
+                   utc_date=TODAY, allowed_symbols=frozenset({"BTCUSDT"}), round_tag="000002")
+        chk("E3 有快照 ⇒ 正常放行", len(cli2.orders), 1)
+
+
 def main() -> int:
     test_chain_shape()
     test_cid_and_ledger()
     test_risk_blocks_reach_the_wire()
     test_absent_does_not_liquidate()
+    test_day_start_invariant()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 
