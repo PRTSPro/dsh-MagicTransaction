@@ -37,6 +37,15 @@ sys.path.insert(0, "E:/A-data/apps")
 from strategy import cli  # noqa: E402
 from strategy.sources import materialize_ind_lake  # noqa: E402
 
+# 🔴 **断源**（2026-10-28）：本套件原先往 `工作区\回测\runs` 写 run（一次 1 个、0 字节），
+#    累积 53 个把门禁「磁盘水位」顶红（692 > 600）。`runs_lifecycle.runs_root()` 认
+#    `ADATA_RUNS_ROOT` ⇒ 导入时改到临时目录，本套件的 run 从此不落生产中间件区。
+#    （守 `报告\回测` 的 `_prod_dirs()` 只盯**正式产物区**，盯不到这里 —— 两处都要守。）
+import tempfile as _tempfile  # noqa: E402
+
+_RUNS_TMP = _tempfile.mkdtemp(prefix="bt_cli_runs_")
+os.environ["ADATA_RUNS_ROOT"] = _RUNS_TMP
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SINGLE = os.path.join(HERE, "fixtures", "t_cli_single.py")
 MANAGED = os.path.join(HERE, "fixtures", "t_cli_managed.py")
@@ -81,6 +90,18 @@ def _prod_dirs() -> set[str]:
     return out
 
 
+#: 中间件区（`工作区\回测\runs`）——本套件**一个目录都不许往这里添**（2026-10-28）。
+RUNS_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", "..", "工作区", "回测", "runs"))
+
+
+def _runs_dirs() -> set[str]:
+    """`工作区\回测\runs` 下的一级目录集（不存在 ⇒ 空集，不报错）。"""
+    try:
+        return {e.name for e in os.scandir(RUNS_ROOT) if e.is_dir()}
+    except OSError:
+        return set()
+
+
 def ok(desc: str, cond: bool, detail: object = '') -> None:
     global PASS, FAIL
     if cond:
@@ -118,6 +139,7 @@ def main() -> int:
     # "测试不许往 `报告\回测` 里添目录"（比逐个调用点加 `--report-root` 更抗回归：
     # 以后新加一个忘记传参的用例，这条立刻红）。
     _prod_before = _prod_dirs()
+    _runs_before = _runs_dirs()
     print('[1] CLI 门面：参数校验 / 退出码 / envelope / help')
     rc, _ = run_cli(['backtest', '--json'])
     ok('缺 --strategy → rc=2', rc == 2, rc)
@@ -869,11 +891,21 @@ def main() -> int:
 
     # ---- DEF-20261023-08 ①：本套件跑完，正式产物区**一个目录都不许多** ----
     _prod_after = _prod_dirs()
+    _runs_after = _runs_dirs()
     _added = sorted(_prod_after - _prod_before)
     ok('🔴 产物区未被污染：跑完 `报告\\回测` **递归目录集**不变'
        '（负例：去掉任一处 --report-root ⇒ 这里必红）',
        not _added, f'新增 {len(_added)} 个目录：{_added[:6]}'
                    f'（产物区 {PROD_ROOT}）')
+
+    # 🔴 第二处：**中间件区**也要守（2026-10-28）。`报告\回测` 是正式产物区，
+    #    `工作区\回测\runs` 是 run 中间件区 —— 后者的膨胀把门禁「磁盘水位」顶红过
+    #    （692 > 600 个目录，其中 53 个是本套件留下的 0 字节夹具）。
+    #    负例：把 `ADATA_RUNS_ROOT` 那行删掉 ⇒ 这里必红。
+    _radd = sorted(_runs_after - _runs_before)
+    ok('🔴 中间件区未被污染：跑完 `工作区\回测\runs` 一级目录集不变'
+       '（负例：删掉 ADATA_RUNS_ROOT 改道 ⇒ 这里必红）',
+       not _radd, f'新增 {len(_radd)} 个目录：{_radd[:6]}（中间件区 {RUNS_ROOT}）')
 
     print(f'\n结果：PASS={PASS} FAIL={FAIL} SKIP={SKIP}')
     return 1 if FAIL else 0

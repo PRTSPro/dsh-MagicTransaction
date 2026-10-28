@@ -1477,7 +1477,14 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         # 口径 = 一任务一层：`工作区\回测\runs\<策略文件名>_<时刻>\`（**约定的临时 run 目录**，
         # 与正式交付目录 `报告\回测\<策略>\<run>\` 是两回事，别混 —— 后者才进 metrics 的
         # `artifact_dir`/`run_dir`）。
-        out_dir = os.path.join(_REPO_ROOT, "工作区", "回测", "runs",
+        # 🔴 缺省 run 根走 `runs_lifecycle.runs_root()`（2026-10-28）：
+        #    它认 `ADATA_RUNS_ROOT`（测试/临时改道用）。原先这里**直接**用 `_REPO_ROOT` 拼，
+        #    绕过那一层 ⇒ 环境变量只对一半路径有效（测试仍漏 1 个目录写进生产中间件区，
+        #    被新加的「中间件区未被污染」守卫当场抓到）。
+        #    口径仍是「一任务一层」：`工作区\回测\runs\<策略>_<时刻>\`。
+        from . import runs_lifecycle as _rl_out                      # noqa: PLC0415
+
+        out_dir = os.path.join(_rl_out.runs_root(),
                                f"{_name}_{time.strftime('%Y%m%d_%H%M%S')}")
     pl["out_dir"] = out_dir
     if "--no-report" in given:

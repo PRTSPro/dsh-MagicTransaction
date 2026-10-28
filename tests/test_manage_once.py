@@ -156,6 +156,10 @@ def _write_fixture(td: Path, name: str, manage_body: str) -> Path:
 def _run(strategy: Path, td: Path, extra: list[str]) -> tuple[int, dict]:
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
+    # 🔴 run 目录也改到临时区（2026-10-28）：原先只传了 `--report-root`，
+    #    run 仍落 `工作区\回测\runs\mo_fixture_<时刻>`（实测一天 87 个），
+    #    把门禁「磁盘水位」的目录数顶红。`runs_lifecycle.runs_root()` 认这个变量。
+    env["ADATA_RUNS_ROOT"] = str(td / "runs")
     cmd = [sys.executable, "-m", "strategy", "backtest", "--strategy", str(strategy),
            "--start", "20250101", "--end", "20250630",
            "--report-root", str(td / "rep"), "--json"] + extra
