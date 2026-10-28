@@ -119,16 +119,21 @@ def _utc_date(ms: int | None = None) -> str:
 def load_spec(strategy_path: str | None = None) -> dict[str, Any]:
     """从**策略文件本身**读参数（不复制一份常量 —— 那是最容易与回测分叉的地方）。
 
-    🔴 缺省解析顺序（2026-10-28 修）：**显式路径 → `ADATA_CRYPTO_STRATEGY_FILE` → 内置缺省**。
-    原先只看内置缺省 ⇒ 容器里 `ADATA_CRYPTO_MODE=magic` 却没设 `ADATA_CRYPTO_STRATEGY_FILE` 时，
-    **会静默跑成另一支策略**（内置缺省是恐慌反转，不是 magic_r1_b）——"跑的不是我以为的那支"
-    是最难查的一类故障，所以这里必须把环境变量算进来。
+    🔴 解析顺序（2026-10-28 起 = `active.resolve()`，全链路唯一）：
+    **显式路径 → 活跃指针 `<state>/active_strategy.json` → `ADATA_CRYPTO_STRATEGY_FILE` → 内置缺省**。
+
+    两次实测的教训：
+    ① 原先只看内置缺省 ⇒ 容器里 `ADATA_CRYPTO_MODE=magic` 却没设 `ADATA_CRYPTO_STRATEGY_FILE` 时，
+       **会静默跑成另一支策略**（内置缺省是恐慌反转，不是 magic_r1_b）；
+    ② 指针（P3）存在但读不出/文件不在/sha 不符 ⇒ **抛错，不回落 env** —— 回落会让
+       "部署没传完/文件被改过"变成"悄悄跑成另一支"，正是 ① 的同型故障。
     """
-    env_p = (os.environ.get("ADATA_CRYPTO_STRATEGY_FILE") or "").strip()
-    p = Path(strategy_path) if strategy_path else (
-        Path(env_p) if env_p else (_root() / DEFAULT_STRATEGY_REL))
+    from . import active as _active                           # noqa: PLC0415
+
+    p, source = _active.resolve(strategy_path or None,
+                                default=_root() / DEFAULT_STRATEGY_REL)
     if not p.exists():
-        raise FileNotFoundError(f"策略文件不存在：{p}")
+        raise FileNotFoundError(f"策略文件不存在：{p}（来源 {source}）")
     apps = str(_root() / "apps")
     if apps not in sys.path:
         sys.path.insert(0, apps)
@@ -164,7 +169,7 @@ def load_spec(strategy_path: str | None = None) -> dict[str, Any]:
         # 目标权重模式：实盘只需要 name / symbols / interval（magic 就用这三个）。
         # 风险参数从 `live.risk` 读，缺了就交给 P7 判"unknown"——**不猜、也不假装能判**。
         return {
-            "path": str(p), "name": str(cfg.get("name") or p.stem),
+            "path": str(p), "source": source, "name": str(cfg.get("name") or p.stem),
             "interval": interval, "bar_ms": BAR_MS[interval],
             "symbols": symbols,
             "max_positions": int((live.get("risk") or {}).get("max_positions")
@@ -197,7 +202,7 @@ def load_spec(strategy_path: str | None = None) -> dict[str, Any]:
         }
 
     return {
-        "path": str(p), "name": str(cfg.get("name") or p.stem),
+        "path": str(p), "source": source, "name": str(cfg.get("name") or p.stem),
         "interval": interval, "bar_ms": BAR_MS[interval],
         "symbols": symbols, "max_positions": int(prm.get("max_positions", len(symbols))),
         "depth_prio": int(prm.get("depth_prio", 0)),

@@ -1,0 +1,276 @@
+# -*- coding: utf-8 -*-
+r"""deploy.py —— **一条命令的部署闸门**（P3/P4 的服务端无关部分）。
+
+`远端实盘.py deploy-strategy` 只负责"传文件 / 写指针 / 验健康"，
+**判不判得过**全在这里 —— 这样闸门可以离线跑回归（`tests/test_deploy_gate.py`），
+不必连服务器、也不必真部署。
+
+## 四道闸门（顺序固定，全过才允许切指针）
+
+| # | 闸门 | 判什么 | 不通过怎么办 |
+|:--|:--|:--|:--|
+| G1 契约 | `load_spec()` 能载入 + 周期在支持集里 | 拒 |
+| G2 准入 | **老板三条合格线**（`admission.evaluate`） | 拒；`--force` 可越（写 waiver） |
+| G3 周期一致性 | 策略 `bars` 周期 == 实盘 `interval`（**硬门**，见方案书 P2） | 拒（不许用 5m 喂 4h 策略） |
+| G4 窗口 parity | 同一策略在"长窗口 vs 实盘缓存窗口"上**目标逐位相同** | 拒（缓存窗口对这支策略不够长） |
+
+## G4 为什么是这条
+
+DEF-20261027-14 的原始故障就是"实盘窗口比回测短 ⇒ 信号不同、却全绿"。
+`window_parity.py` 是 5m/magic 的**常驻**判据；这里做的是**任意策略、部署前**的一次性对拍：
+拿同一份研究侧数据，喂两个长度，比 `targets_from_bars` 的输出。
+
+* 长窗口 = `long_bars`（缺省 = 缓存窗口的 3 倍，且 ≥ 缓存 + 一个满窗）；
+* 缓存窗口 = `cache_bars`（= 实盘 `KEEP_DAYS × 每日根数`）。
+
+判据：**两边都有的标的上，目标必须逐位相等**；不一致 ⇒ 说明"窗口长度会改信号" ⇒
+要么把 `ADATA_BARS_CACHE_DAYS` 调大、要么把策略需求降下来 —— 不许带着这个差异上线。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+THRESHOLD_ALPHA_NOTE = "alpha 口径：same_pool_equal_weight（run 自带 benchmark_curve）"
+
+
+def sha256_of(path: Any) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _need_for(spec: dict) -> dict:
+    from . import bars_cache                                   # noqa: PLC0415
+
+    return bars_cache.window_need(str(spec.get("interval") or "5m"),
+                                 warmup_bars=spec.get("warmup_bars"),
+                                 bucket_4h=(spec.get("mode") == "layer_event"))
+
+
+def gate_contract(path: Any) -> dict:
+    """G1：契约可载入 + 周期受支持 + 需求算得出。"""
+    from . import bars_cache                                   # noqa: PLC0415
+    from .intraday import load_spec                            # noqa: PLC0415
+
+    try:
+        spec = load_spec(str(path))
+    except Exception as e:                                     # noqa: BLE001
+        return {"id": "G1 契约", "ok": False, "detail": f"载入失败：{type(e).__name__}: {str(e)[:200]}"}
+    iv = str(spec.get("interval") or "")
+    if iv not in bars_cache.INTERVAL_MS:
+        return {"id": "G1 契约", "ok": False,
+                "detail": f"周期 {iv!r} 不在实盘支持集 {sorted(bars_cache.INTERVAL_MS)}"}
+    need = _need_for(spec)
+    return {"id": "G1 契约", "ok": True, "spec": spec, "need": need,
+            "detail": (f"{spec.get('name')}｜{len(spec.get('symbols') or [])} 只｜"
+                       f"{spec.get('mode')}｜周期 {iv}｜窗口需求 {need['criterion']}"
+                       f"（{need['source']}）")}
+
+
+def gate_interval(spec: dict, *, engine_intervals: list[str] | None = None) -> dict:
+    """G3：策略周期必须在**目标引擎**支持集里（引擎集会随镜像变化 ⇒ 允许外部传入实测值）。"""
+    iv = str(spec.get("interval") or "")
+    supported = list(engine_intervals or [])
+    if not supported:
+        from . import bars_cache                               # noqa: PLC0415
+
+        supported = sorted(bars_cache.INTERVAL_MS)
+    ok = iv in supported
+    return {"id": "G3 周期一致", "ok": ok, "interval": iv, "engine": sorted(supported),
+            "detail": (f"策略周期 {iv} ⊆ 引擎支持集" if ok else
+                       f"策略周期 {iv} **不在**引擎支持集 {sorted(supported)} ⇒ 拒绝部署"
+                       f"（用别的周期喂它 = 信号必然与回测不同）")}
+
+
+def gate_admission(name: str, *, force: bool = False, report_root: Any = None) -> dict:
+    """G2：老板三条合格线。`unknown`（取不到数）同样按不通过处理。"""
+    from . import admission as adm                             # noqa: PLC0415
+
+    r = adm.evaluate(name, root=Path(report_root) if report_root else None)
+    ok = r["verdict"] == "pass"
+    return {"id": "G2 准入", "ok": ok or force, "verdict": r["verdict"],
+            "readings": r.get("readings"), "reasons": r.get("reasons"),
+            "source": r.get("source"), "alpha": r.get("alpha"),
+            "waiver": (None if ok else {"forced": True, "verdict": r["verdict"],
+                                        "reasons": r.get("reasons"),
+                                        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}),
+            "detail": (f"三条合格线 {r['verdict'].upper()}"
+                       + ("（--force 越过，已记录 waiver）" if (force and not ok) else ""))}
+
+
+def gate_parity(bars_df: Any, strategy_path: Any, *, cache_bars: int, long_bars: int | None = None,
+                work_dir: Any = None, bar_ms: int | None = None,
+                offsets: list[int] | None = None) -> dict:
+    """G4：长窗口 vs 缓存窗口，目标逐位比。`bars_df` 由调用方给（研究侧数据）。
+
+    🔴 **多个 as-of 点**（2026-10-28 自查）：只比最后一根时，稀疏策略很可能"两边都没目标"
+    ⇒ 对拍退化成"空 vs 空"的**假绿**。所以沿缓存窗口取若干 as-of 点，
+    并统计**非零目标出现次数**（`n_signal`）；一次都没出现 ⇒ `state="vacuous"`，**不算通过**。
+    """
+    import tempfile
+
+    from .magic import targets_from_bars                        # noqa: PLC0415
+
+    if bars_df is None or len(bars_df) == 0:
+        return {"id": "G4 窗口 parity", "ok": False, "state": "nodata",
+                "detail": "没有研究侧 bar 可对拍 ⇒ 判不了（用 --skip-parity 显式跳过）"}
+    long_bars = int(long_bars or max(int(cache_bars) * 3, int(cache_bars) + 200))
+    per = bars_df.groupby("ts_code").size()
+    if int(per.max()) < int(long_bars):
+        return {"id": "G4 窗口 parity", "ok": False, "state": "short",
+                "cover": int(per.max()),
+                "detail": f"每只最多 {int(per.max())} 根 < 长窗口 {long_bars} ⇒ 对拍无意义"
+                          f"（要么补数据，要么显式 --skip-parity）"}
+    wd = Path(work_dir) if work_dir else Path(tempfile.mkdtemp(prefix="parity_"))
+    wd.mkdir(parents=True, exist_ok=True)
+    df = bars_df.copy()
+    df["time"] = __import__("pandas").to_datetime(df["time"])
+    if not bar_ms:                                            # 推周期：同一标的内相邻 bar 的中位间隔
+        import pandas as pd                                    # noqa: PLC0415
+
+        one = df[df["ts_code"] == df["ts_code"].iloc[0]].sort_values("time")
+        bar_ms = int(one["time"].diff().dropna().dt.total_seconds().median() * 1000)
+    gmax = df["time"].max()
+    # 默认沿缓存窗口取 **8 个等距 as-of 点**（稀疏策略 4 个点很容易全零 ⇒ 假 vacuous；
+    # 8 个点仍全零时按"没证据"处理，不硬凑）。
+    offs = offsets if offsets is not None else sorted({int(round(i * (int(cache_bars) - 1) / 7))
+                                                       for i in range(8)})
+
+    def cut(sub: Any, n: int) -> Any:
+        """每只标的取**最近 n 根**（不跨标的混窗口）。"""
+        return (sub.sort_values(["ts_code", "time"], kind="stable")
+                .groupby("ts_code", group_keys=False).tail(int(n))
+                .sort_values(["ts_code", "time"], kind="stable").reset_index(drop=True))
+
+    diffs: dict[str, dict] = {}
+    n_signal = 0
+    points = 0
+    for ob in offs:
+        import pandas as pd                                    # noqa: PLC0415
+
+        sub = df[df["time"] <= gmax - pd.Timedelta(milliseconds=int(ob) * int(bar_ms))]
+        if int(sub.groupby("ts_code").size().min() or 0) < int(cache_bars):
+            continue
+        points += 1
+        long_res = targets_from_bars(cut(sub, long_bars), str(strategy_path),
+                                     wd / f"long_{ob}")
+        cache_res = targets_from_bars(cut(sub, int(cache_bars)), str(strategy_path),
+                                      wd / f"cache_{ob}")
+        a, b = long_res["targets"], cache_res["targets"]
+        n_signal += sum(1 for v in list(a.values()) + list(b.values()) if abs(float(v)) > 1e-9)
+        for s in sorted(set(a) | set(b)):
+            av, bv = float(a.get(s, 0.0)), float(b.get(s, 0.0))
+            if abs(av - bv) > 1e-9:
+                diffs.setdefault(f"{s}@{ob}", {"long": av, "cache": bv, "offset_bars": ob})
+    if points == 0:
+        return {"id": "G4 窗口 parity", "ok": False, "state": "short",
+                "detail": f"缓存窗口 {cache_bars} 根 × as-of 点都凑不齐 ⇒ 对拍无法进行"}
+    if n_signal == 0:
+        return {"id": "G4 窗口 parity", "ok": False, "state": "vacuous", "points": points,
+                "detail": (f"{points} 个 as-of 点上**两边都没有非零目标** ⇒ 对拍等于"
+                           f"空 vs 空（假绿）⇒ 不算通过；确认策略本就稀疏可用 --skip-parity 显式跳过")}
+    ok = not diffs
+    return {"id": "G4 窗口 parity", "ok": ok, "state": "ok" if ok else "diff",
+            "cache_bars": int(cache_bars), "long_bars": int(long_bars),
+            "points": points, "n_signal": n_signal, "n_diff": len(diffs),
+            "diff": dict(list(diffs.items())[:10]),
+            "detail": (f"长窗口 {long_bars} 根 vs 缓存窗口 {int(cache_bars)} 根 × {points} 个 as-of 点："
+                       f"目标逐位一致（非零目标 {n_signal} 次）" if ok else
+                       f"**{len(diffs)} 处目标不同**（{points} 个点、非零目标 {n_signal} 次）"
+                       f"⇒ 窗口长度会改信号（先例 DEF-20261027-14）")}
+
+
+def load_research_bars(symbols: list[str], interval: str, n_bars: int,
+                       *, lake: str = "crypto") -> tuple[Any, str]:
+    """从**研究侧数据源**（`ducklake_crypto.kline`）取最近 `n_bars` 根，喂 G4 对拍。
+
+    返回 `(df, why)`；取不到就 `(None, 原因)` —— 由 `gate_parity` 判 nodata，**不静默放过**。
+    列口径映射：`symbol→ts_code`、`ts→time`、`volume→vol`、`quote_volume→amount`（与 `magic.klines_to_frame` 一致）。
+    """
+    import sys as _sys                                              # noqa: PLC0415
+    from pathlib import Path as _P                                  # noqa: PLC0415
+
+    root = _P(__file__).resolve().parents[2]
+    if str(root / "scripts" / "v2") not in _sys.path:
+        _sys.path.insert(0, str(root / "scripts" / "v2"))
+    try:
+        import duckdb                                               # noqa: PLC0415
+
+        from lakedb import lake_attach                               # noqa: PLC0415
+    except Exception as e:                                          # noqa: BLE001
+        return None, f"研究侧数据层不可用：{type(e).__name__}: {str(e)[:120]}"
+    if not symbols:
+        return None, "策略没给标的 ⇒ 无从对拍"
+    try:
+        con = duckdb.connect()
+        try:
+            lake_attach(con, lake, ro=True, use=True)
+            ph = ",".join("?" * len(symbols))
+            q = f"""
+            SELECT symbol AS ts_code, ts AS time, open, high, low, close,
+                   volume AS vol, quote_volume AS amount
+            FROM {lake}.kline
+            WHERE freq = ? AND symbol IN ({ph})
+            QUALIFY row_number() OVER (PARTITION BY symbol ORDER BY ts DESC) <= ?
+            """
+            df = con.execute(q, [str(interval), *symbols, int(n_bars)]).df()
+        finally:
+            con.close()
+    except Exception as e:                                          # noqa: BLE001
+        return None, f"从 {lake}.kline 取 {interval} 失败：{type(e).__name__}: {str(e)[:160]}"
+    if df is None or len(df) == 0:
+        return None, f"{lake}.kline 里没有 freq={interval} 的近期数据（研究侧还没落这个周期）"
+    df = df.dropna(subset=["close"]).sort_values(["ts_code", "time"]).reset_index(drop=True)
+    per = int(df.groupby("ts_code").size().max())
+    return df, f"{df['ts_code'].nunique()} 只 × 最多 {per} 根"
+
+
+def build_plan(strategy_file: Any, *, force: bool = False, skip_parity: bool = False,
+               bars_df: Any = None, cache_bars: int | None = None, long_bars: int | None = None,
+               engine_intervals: list[str] | None = None, report_root: Any = None,
+               work_dir: Any = None) -> dict:
+    """跑全部闸门 → `{allowed, gates, spec, need, sha256, blocked_by}`。"""
+    from . import bars_cache                                   # noqa: PLC0415
+
+    g1 = gate_contract(strategy_file)
+    gates = [g1]
+    if not g1["ok"]:
+        return {"allowed": False, "gates": gates, "blocked_by": g1["id"],
+                "spec": None, "need": None, "sha256": sha256_of(strategy_file),
+                "detail": g1["detail"]}
+    spec, need = g1["spec"], g1["need"]
+    g2 = gate_admission(str(spec.get("name")), force=force, report_root=report_root)
+    g3 = gate_interval(spec, engine_intervals=engine_intervals)
+    keep = int(cache_bars or (bars_cache.KEEP_DAYS * bars_cache.bars_per_day(int(need["bar_ms"]))))
+    if skip_parity:
+        g4 = {"id": "G4 窗口 parity", "ok": True, "state": "skipped",
+              "detail": "按 --skip-parity 显式跳过（未验证项，会写进指针）"}
+    else:
+        g4 = gate_parity(bars_df, strategy_file, cache_bars=keep, long_bars=long_bars,
+                         work_dir=work_dir, bar_ms=int(need["bar_ms"]))
+    # 🔴 `--force` 只越"**没证据**"（vacuous/nodata/short），**不越"有反证"**（diff）：
+    #    窗口会改信号是实打实的错误（DEF-20261027-14），不能用一句 force 抹掉。
+    if force and not g4.get("ok") and g4.get("state") in {"vacuous", "nodata", "short"}:
+        g4 = {**g4, "ok": True, "forced": True,
+              "detail": str(g4.get("detail")) + "｜**--force 越过（已记 waiver）**"}
+    gates += [g2, g3, g4]
+    blocked = [g["id"] for g in gates if not g.get("ok")]
+    return {"allowed": not blocked, "gates": gates, "blocked_by": blocked,
+            "spec": spec, "need": need, "sha256": sha256_of(strategy_file),
+            "cache_bars": keep, "detail": "全部闸门通过" if not blocked else "；".join(
+                f"{g['id']}: {g.get('detail')}" for g in gates if not g.get("ok"))}
+
+
+def render(plan: dict, *, target: str = "") -> str:
+    lines = [f"deploy-strategy {'→ ' + target if target else '(仅计划，未动服务器)'}"]
+    for g in plan["gates"]:
+        mark = "✓" if g.get("ok") else "✗"
+        lines.append(f"  {mark} {g['id']}：{str(g.get('detail') or '')[:200]}")
+    if plan.get("need"):
+        n = plan["need"]
+        lines.append(f"  窗口需求 {n['criterion']}｜实盘缓存窗口 {plan.get('cache_bars')} 根"
+                     f"（按 KEEP_DAYS 与周期算出）")
+    lines.append(f"  结论：{'可部署' if plan['allowed'] else '拒绝部署（' + str(plan['blocked_by']) + '）'}")
+    return "\n".join(lines)

@@ -1,0 +1,257 @@
+# -*- coding: utf-8 -*-
+r"""admission.py —— 部署准入门：把"研究通过"变成**机械判据**（老板三条合格线）。
+
+## 0. 判什么（正本：`报告\回测\crypto_funding_neutral\基准与合格线_20261016.md`）
+
+| 判据 | 数值 | 取数 |
+|:--|--:|:--|
+| **(b1) 夏普** | `≥ 1.00` | 回测 `metrics.json` 的 `perf.sharpe` |
+| **(b2) MDD** | `≥ −20.41%` = `max_drawdown ≤ 0.2041` | `perf.max_drawdown` |
+| **(c) beta 中性化年化** | `≥ +12.57%` | **本模块从 `equity_curve.csv` × `benchmark_curve.csv` 现算**（OLS 截距年化） |
+
+**为什么 (c) 要现算**：回测产物里只有裸年化（含 beta），而三条线要的是**剥掉 beta 之后的超额**；
+`metrics.json` 没有 alpha 字段（2026-10-28 实测键集）⇒ 不现算就只能"看裸收益"，那恰好是被否决的口径
+（"不用总收益当基准 —— 它会奖励多加 beta"）。
+
+**alpha 口径必须写明**：本模块用 run 自带的 `benchmark_curve.csv`（**同池等权 buy&hold**），
+结果里写 `alpha_basis="same_pool_equal_weight"`；**不写口径的 alpha 不算数**。
+
+## 1. 三态，不是二态
+
+* `pass` —— 三条全过；
+* `fail` —— 有读数且不达标（逐条给数字）；
+* `unknown` —— **取不到数**（没跑过回测 / 缺曲线 / 曲线对不上日期）。
+  🔴 `unknown` **一律按不通过处理**（fail-closed）：把"没证据"当"过了"正是这套系统要防的；
+  真要越过，用部署命令的 `--force`，并把 `unknown` 的原因写进活跃指针的 `waiver`。
+
+## 2. 用法
+
+```bash
+%PY% -m live_crypto.admission --strategy crypto_magic_r1_b --json   # 判一支
+%PY% -m live_crypto.admission --strategy crypto_magic_r1_b          # 人读
+```
+
+退出码：`0` pass ｜ `1` fail ｜ `3` unknown ｜ `2` bad_args。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+try:                                       # GBK 控制台不炸（项目铁律 14）
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:                          # pragma: no cover
+    pass
+
+#: 三条合格线（老板 2026-10-16 定；改数值要回正本文件改，别在这里悄悄改）
+THRESHOLDS = {
+    "sharpe": 1.00,        # (b1)
+    "max_drawdown": 0.2041,  # (b2) 取绝对值：≤ 20.41%
+    "alpha": 0.1257,       # (c) beta 中性化后年化
+}
+ANNUAL_DAYS = 365.0        # 与 `metrics.json.perf.annual_days` 同口径（加密 7×24）
+ALPHA_BASIS = "same_pool_equal_weight"   # benchmark_curve.csv 的口径（见该文件头注释）
+
+
+def _repo_root() -> Path:
+    import os
+    return Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
+
+
+def report_root() -> Path:
+    return _repo_root() / "报告" / "回测"
+
+
+# ────────────────────────────── 取数 ──────────────────────────────
+
+def find_run(strategy: str, *, root: Path | None = None) -> Path | None:
+    """找该策略**最近一次有完整产物**的回测 run（`metrics.json` + 两条曲线都在）。
+
+    为什么不取 `_sweep/`：sweep 的 run 目录只留 `metrics.json` + `decisions.parquet`
+    （2026-10-28 实测），**没有曲线** ⇒ 算不出 alpha。宁可用全尺寸 run，也不拿缺曲线的目录凑。
+    """
+    base = (root or report_root()) / str(strategy)
+    if not base.is_dir():
+        return None
+    cands = [d for d in base.iterdir()
+             if d.is_dir() and not d.name.startswith("_")
+             and (d / "metrics.json").is_file()
+             and (d / "equity_curve.csv").is_file()
+             and (d / "benchmark_curve.csv").is_file()]
+    return max(cands, key=lambda d: d.name) if cands else None
+
+
+def _read_series(csv_path: Path, col: str | None = None) -> list[tuple[str, float]]:
+    """读 `date,value` 两列 CSV（跳过 `#` 注释行）。"""
+    out: list[tuple[str, float]] = []
+    with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
+        header: list[str] | None = None
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = [p.strip() for p in s.split(",")]
+            if header is None:
+                header = parts
+                continue
+            if len(parts) < 2:
+                continue
+            try:
+                out.append((parts[0], float(parts[1])))
+            except ValueError:
+                continue
+    return out
+
+
+def _daily_returns(series: list[tuple[str, float]], *, cumulative: bool) -> dict[str, float]:
+    """`[(date, value)]` → `{date: 日收益}`。
+
+    `cumulative=True`：输入是**区间首日归一的累计收益**（benchmark_curve 的口径）⇒ 先还原净值再求收益；
+    `cumulative=False`：输入是**净值**（equity_curve）⇒ 直接逐日相除。
+    """
+    out: dict[str, float] = {}
+    prev: float | None = None
+    for d, v in series:
+        level = (1.0 + v) if cumulative else v
+        if prev is not None and prev != 0:
+            out[d] = level / prev - 1.0
+        prev = level
+    return out
+
+
+def ols_alpha_beta(rs: list[float], rb: list[float]) -> dict:
+    """`rs = a + b*rb` 的最小二乘；返回 `{alpha_daily, beta, r2, n}`（纯算术，无第三方依赖）。"""
+    n = len(rs)
+    if n < 3 or n != len(rb):
+        raise ValueError(f"样本不足：n={n}")
+    mb = sum(rb) / n
+    ms = sum(rs) / n
+    sxx = sum((x - mb) ** 2 for x in rb)
+    if sxx <= 0:
+        raise ValueError("基准收益方差为 0 ⇒ 无法回归")
+    sxy = sum((x - mb) * (y - ms) for x, y in zip(rb, rs))
+    b = sxy / sxx
+    a = ms - b * mb
+    ss_tot = sum((y - ms) ** 2 for y in rs)
+    resid = [y - (a + b * x) for x, y in zip(rb, rs)]
+    ss_res = sum(e * e for e in resid)
+    return {"alpha_daily": a, "beta": b, "r2": (1 - ss_res / ss_tot) if ss_tot > 0 else 0.0,
+            "n": n}
+
+
+def compute_alpha(equity_csv: Path, bench_csv: Path) -> dict:
+    """`equity_curve.csv` × `benchmark_curve.csv` ⇒ **beta 中性化年化 alpha**（对同池等权）。"""
+    eq = _daily_returns(_read_series(equity_csv), cumulative=False)
+    bh = _daily_returns(_read_series(bench_csv), cumulative=True)
+    dates = sorted(set(eq) & set(bh))
+    if len(dates) < 30:
+        raise ValueError(f"对齐后只有 {len(dates)} 天（<30）⇒ 不可判")
+    fit = ols_alpha_beta([eq[d] for d in dates], [bh[d] for d in dates])
+    a_d = float(fit["alpha_daily"])
+    return {"alpha_annual": (1.0 + a_d) ** ANNUAL_DAYS - 1.0,
+            "alpha_daily": a_d, "beta": float(fit["beta"]), "r2": float(fit["r2"]),
+            "n_days": len(dates), "basis": ALPHA_BASIS,
+            "window": [dates[0], dates[-1]]}
+
+
+# ────────────────────────────── 判定 ──────────────────────────────
+
+def evaluate(strategy: str, *, root: Path | None = None,
+             thresholds: dict | None = None) -> dict:
+    """判一支策略能不能上线 → `{verdict, checks, readings, source, reasons}`。"""
+    th = dict(THRESHOLDS if thresholds is None else thresholds)
+    run = find_run(strategy, root=root)
+    res: dict[str, Any] = {"strategy": strategy, "verdict": "unknown", "checks": {},
+                           "readings": {}, "reasons": [],
+                           "source": str(run) if run else None,
+                           "thresholds": th, "alpha_basis": ALPHA_BASIS}
+    if run is None:
+        res["reasons"].append(f"没有找到可用的回测产物（{report_root() / strategy}/<batch>/ 需同时有 "
+                              f"metrics.json + equity_curve.csv + benchmark_curve.csv）")
+        return res
+
+    try:
+        m = json.loads((run / "metrics.json").read_text(encoding="utf-8"))
+        perf = m.get("perf") or (m.get("metrics") or {})
+        sharpe = float(perf["sharpe"])
+        mdd = abs(float(perf["max_drawdown"]))
+        res["readings"].update({"sharpe": sharpe, "max_drawdown": mdd,
+                                "annualized": float(perf.get("annualized") or 0.0),
+                                "period": (m.get("sample") or {}).get("segment")
+                                or m.get("period")})
+    except Exception as e:                                 # noqa: BLE001
+        res["reasons"].append(f"metrics.json 读不出：{type(e).__name__}: {str(e)[:120]}")
+        return res
+
+    try:
+        alpha = compute_alpha(run / "equity_curve.csv", run / "benchmark_curve.csv")
+        res["readings"]["alpha_annual"] = alpha["alpha_annual"]
+        res["alpha"] = alpha
+    except Exception as e:                                 # noqa: BLE001
+        res["reasons"].append(f"alpha 算不出（{type(e).__name__}: {str(e)[:120]}）⇒ 按 unknown 处理")
+
+    ok_sharpe = res["readings"]["sharpe"] >= th["sharpe"]
+    ok_mdd = res["readings"]["max_drawdown"] <= th["max_drawdown"]
+    res["checks"] = {"sharpe": ok_sharpe, "max_drawdown": ok_mdd,
+                     "alpha": ("alpha_annual" in res["readings"]
+                               and res["readings"]["alpha_annual"] >= th["alpha"])}
+    if not ok_sharpe:
+        res["reasons"].append(f"夏普 {res['readings']['sharpe']:.4f} < {th['sharpe']:.2f}")
+    if not ok_mdd:
+        res["reasons"].append(f"MDD −{res['readings']['max_drawdown']:.2%} 差于 "
+                              f"−{th['max_drawdown']:.2%}")
+    if "alpha_annual" in res["readings"]:
+        if not res["checks"]["alpha"]:
+            res["reasons"].append(f"beta 中性化年化 alpha {res['readings']['alpha_annual']:.2%}"
+                                  f" < {th['alpha']:.2%}（口径：{ALPHA_BASIS}）")
+        res["verdict"] = "pass" if all(res["checks"].values()) else "fail"
+    else:
+        res["verdict"] = "unknown"                        # alpha 拿不到 ⇒ 不许判 pass
+    return res
+
+
+# ────────────────────────────── CLI ──────────────────────────────
+
+def _human(r: dict) -> str:
+    th = r["thresholds"]
+    lines = [f"策略 {r['strategy']} ⇒ {r['verdict'].upper()}",
+             f"  取数：{r.get('source') or '（无）'}"]
+    rd = r.get("readings") or {}
+    if "sharpe" in rd:
+        lines.append(f"  (b1) 夏普 {rd['sharpe']:.4f}（需 ≥ {th['sharpe']:.2f}）"
+                     f"{'✓' if r['checks'].get('sharpe') else '✗'}")
+        lines.append(f"  (b2) MDD  −{rd['max_drawdown']:.2%}（需 ≤ {th['max_drawdown']:.2%}）"
+                     f"{'✓' if r['checks'].get('max_drawdown') else '✗'}")
+    if "alpha_annual" in rd:
+        a = r.get("alpha") or {}
+        lines.append(f"  (c)  alpha {rd['alpha_annual']:+.2%}（需 ≥ {th['alpha']:+.2%}）"
+                     f"{'✓' if r['checks'].get('alpha') else '✗'}"
+                     f"｜口径 {a.get('basis')}｜beta {a.get('beta'):.3f}｜R² {a.get('r2'):.3f}"
+                     f"｜{a.get('n_days')} 天 {a.get('window')}")
+    else:
+        lines.append("  (c)  alpha 拿不到 ⇒ 判 unknown（缺证据不等于过）")
+    for why in r.get("reasons") or []:
+        lines.append(f"  · {why}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="live_crypto.admission",
+                                 description="部署准入门：三条合格线（老板 2026-10-16）")
+    ap.add_argument("--strategy", required=True, help="策略名（= 报告\\回测\\<name>）")
+    ap.add_argument("--root", default=None, help="报告根（缺省 <repo>\\报告\\回测）")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    r = evaluate(a.strategy, root=Path(a.root) if a.root else None)
+    print(json.dumps(r, ensure_ascii=False, indent=1, default=str) if a.json else _human(r))
+    return {"pass": 0, "fail": 1, "unknown": 3}.get(str(r["verdict"]), 3)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

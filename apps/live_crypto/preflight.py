@@ -362,9 +362,11 @@ def check_strategy() -> dict:
         from . import bars_cache                                    # noqa: PLC0415
         from .intraday import DEFAULT_STRATEGY_REL, load_spec        # noqa: PLC0415
 
-        sp = (os.environ.get("ADATA_CRYPTO_STRATEGY_FILE") or "").strip() or None
-        spec = load_spec(sp)
-        src = "ADATA_CRYPTO_STRATEGY_FILE" if sp else f"缺省 {DEFAULT_STRATEGY_REL}"
+        spec = load_spec((os.environ.get("ADATA_CRYPTO_STRATEGY_FILE") or "").strip() or None)
+        src = {"pointer": "活跃指针 active_strategy.json",
+               "env": "ADATA_CRYPTO_STRATEGY_FILE",
+               "default": f"缺省 {DEFAULT_STRATEGY_REL}",
+               "explicit": "显式参数"}.get(str(spec.get("source")), str(spec.get("source")))
     except Exception as e:                                     # noqa: BLE001
         return _bad("P6 策略", f"载入失败：{type(e).__name__}: {str(e)[:80]}")
     legs = len(spec.get("layers") or {})

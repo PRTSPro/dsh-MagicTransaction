@@ -387,6 +387,177 @@ def cmd_rollback(a) -> int:
     return 0
 
 
+def _live(path_parts: list[str]):
+    """把仓库 `apps/` 放进 sys.path 再导入 `live_crypto.*`（本脚本只做控制面，不复制口径）。"""
+    apps = str(ROOT / "apps")
+    if apps not in sys.path:
+        sys.path.insert(0, apps)
+    import importlib
+    return importlib.import_module(".".join(["live_crypto", *path_parts]))
+
+
+def cmd_deploy_strategy(a) -> int:
+    """**一条命令换策略**：本地闸门 G1~G4 → 上传 → 写活跃指针 → 容器内验证（不过就回滚指针）。
+
+    🔴 默认是**计划模式**（只跑本地闸门并打印将要做的事）；真动手必须显式 `--apply`。
+    理由：这是"改生产形态"的动作（策略外置 + 指针），先看清楚再按一次回车。
+    """
+    cmd = "remote deploy-strategy"
+    dep = _live(["deploy"])
+    bc = _live(["bars_cache"])
+    strat = Path(a.file).resolve()
+    if not strat.is_file():
+        return _fail(cmd, "bad_args", f"策略文件不存在：{strat}", a.json, 2)
+
+    # ── 本地闸门（不需要服务器）──
+    g1 = dep.gate_contract(strat)
+    spec = (g1.get("spec") or {}) if g1.get("ok") else {}
+    need = (g1.get("need") or {}) if g1.get("ok") else {}
+    bars_df, why = (None, "未取研究侧数据")
+    if g1.get("ok") and not a.skip_parity:
+        n_bars = int(a.long_bars or max(int(bc.KEEP_DAYS) *
+                                        int(bc.bars_per_day(int(need["bar_ms"]))) * 3, 600))
+        bars_df, why = dep.load_research_bars(spec.get("symbols") or [], spec.get("interval"),
+                                              n_bars)
+    plan = dep.build_plan(strat, force=bool(a.force), skip_parity=bool(a.skip_parity),
+                          bars_df=bars_df, long_bars=a.long_bars,
+                          report_root=Path(a.report_root) if a.report_root else None)
+    plan["research_bars"] = why
+    plan["strategy_file"] = str(strat)
+    human = dep.render(plan, target=("container" if a.apply else ""))
+    if bars_df is not None:
+        human += f"\n  研究侧数据：{why}"
+
+    if not plan["allowed"]:
+        _emit(cmd, {"ok": False, "plan": _jsonable(plan)}, a.json, human)
+        return 1
+    if not a.apply:                                     # 计划模式：到此为止
+        _emit(cmd, {"ok": True, "apply": False, "plan": _jsonable(plan)}, a.json,
+              human + "\n  ⇒ 计划模式（未动服务器）。确认无误后加 `--apply` 执行。")
+        return 0
+
+    # ── 真动手：上传 → 指针 → 验证 ──
+    cfg = _need_cfg(cmd, a.json)
+    if cfg is None:
+        return 2
+    name = str(spec.get("name") or strat.stem)
+    remote_state = f"{cfg['compose_dir']}/state/crypto"
+    remote_dir = f"{remote_state}/strategies"
+    remote_py = f"{remote_dir}/{name}.py"
+    ctr_py = f"/state/strategies/{name}.py"
+    steps: list[dict] = []
+
+    def run_put(local: Path, rdir: str) -> dict:
+        p = subprocess.run([sys.executable, str(ROOT / "scripts" / "v2" / "远端部署.py"),
+                            "put", str(local), "--remote-dir", rdir,
+                            *(["--json"] if a.json else [])],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env={**os.environ, "MSYS_NO_PATHCONV": "1"})
+        return {"rc": p.returncode, "out": ((p.stdout or "") + (p.stderr or ""))[-1200:]}
+
+    prev_pointer: str | None = None
+    r0 = _ssh(cfg, f"cat {remote_state}/active_strategy.json 2>/dev/null || true", timeout=60)
+    if (r0.stdout or "").strip():
+        prev_pointer = r0.stdout
+
+    steps.append({"step": "mkdir", **_srun(_ssh(cfg, f"mkdir -p {remote_dir} && echo OK", timeout=60))})
+    if steps[-1]["rc"] != 0:
+        _emit(cmd, {"ok": False, "steps": steps}, a.json, human + "\n✗ 远端建目录失败")
+        return 1
+    steps.append({"step": "upload", **run_put(strat, remote_dir)})
+    if steps[-1]["rc"] != 0:
+        _emit(cmd, {"ok": False, "steps": steps}, a.json, human + "\n✗ 上传失败")
+        return 1
+    local_sha = dep.sha256_of(strat)
+    rr = _ssh(cfg, f"sha256sum {remote_py} | cut -d' ' -f1", timeout=60)
+    remote_sha = (rr.stdout or "").strip()
+    steps.append({"step": "sha", "rc": 0 if remote_sha == local_sha else 1,
+                  "local": local_sha[:16], "remote": remote_sha[:16]})
+    if remote_sha != local_sha:
+        _emit(cmd, {"ok": False, "steps": steps}, a.json, human + "\n✗ 远端 sha 与本地不符（传坏了）")
+        return 1
+
+    doc = {"name": name, "path": ctr_py, "sha256": local_sha,
+           "sha8": local_sha[:8], "interval": spec.get("interval"), "mode": spec.get("mode"),
+           "by": f"远端实盘.py deploy-strategy @ {os.environ.get('USERNAME') or '?'}",
+           "source_file": str(strat),
+           "gates": {g["id"]: {k: v for k, v in g.items() if k not in ("spec", "raw")}
+                     for g in plan["gates"]},
+           "waiver": next((g.get("waiver") for g in plan["gates"] if g.get("waiver")), None)}
+    tmp_pointer = Path(tempfile.gettempdir()) / f"active_strategy_{name}.json"
+    tmp_pointer.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    steps.append({"step": "pointer.put", **run_put(tmp_pointer, remote_state)})
+    if steps[-1]["rc"] == 0:      # 原子替换（写 .tmp 再 mv，别让引擎读到半个文件）
+        steps.append({"step": "pointer.mv",
+                      **_srun(_ssh(cfg, f"mv -f {remote_state}/active_strategy_{name}.json "
+                                        f"{remote_state}/active_strategy.json", timeout=60))})
+    if steps[-1]["rc"] != 0:
+        _emit(cmd, {"ok": False, "steps": steps}, a.json, human + "\n✗ 写活跃指针失败")
+        return 1
+
+    # 容器内验：能解析到新策略 + 预检 TRADABLE
+    ver = _ssh(cfg, f"docker exec {CONTAINERS['crypto']} python -m live_crypto.active show --json",
+               timeout=90)
+    steps.append({"step": "verify.pointer", **_srun(ver)})
+    pf = _ssh(cfg, f"docker exec {CONTAINERS['crypto']} python -m live_crypto.preflight --json",
+              timeout=180)
+    steps.append({"step": "verify.preflight", **_srun(pf)})
+    verdict = ""
+    try:
+        verdict = str(json.loads((pf.stdout or "").strip().splitlines()[-1]).get("verdict") or "")
+    except (ValueError, IndexError):
+        verdict = ""
+    pointer_ok = (ver.returncode == 0
+                  and str((ver.stdout or "")).find(local_sha[:8]) >= 0)
+    ok = bool(pointer_ok and verdict.upper() == "TRADABLE")
+
+    if not ok:                                            # 回滚指针
+        if prev_pointer:
+            back = Path(tempfile.gettempdir()) / f"active_strategy_rollback_{name}.json"
+            back.write_text(prev_pointer, encoding="utf-8")
+            run_put(back, remote_state)
+            _ssh(cfg, f"mv -f {remote_state}/active_strategy_rollback_{name}.json "
+                      f"{remote_state}/active_strategy.json", timeout=60)
+            steps.append({"step": "rollback", "rc": 0, "detail": "已恢复上一份指针"})
+        else:
+            _ssh(cfg, f"rm -f {remote_state}/active_strategy.json", timeout=60)
+            steps.append({"step": "rollback", "rc": 0, "detail": "原本无指针 ⇒ 已删除（回落 env）"})
+        why_not = ("容器里 `live_crypto.active` 跑不起来 ⇒ 镜像还没带上指针支持（需**重建一次**镜像）"
+                   if ver.returncode != 0 else f"预检结论 {verdict or '?'}（非 TRADABLE）")
+        _audit("deploy_strategy", {"name": name, "sha8": local_sha[:8], "ok": False,
+                                   "why": why_not}, 1)
+        _emit(cmd, {"ok": False, "steps": steps, "verdict": verdict}, a.json,
+              human + f"\n✗ 部署未通过：{why_not}\n  已回滚指针。")
+        return 1
+
+    _audit("deploy_strategy", {"name": name, "sha8": local_sha[:8], "ok": True,
+                               "interval": spec.get("interval")}, 0)
+    _emit(cmd, {"ok": True, "apply": True, "name": name, "sha8": local_sha[:8],
+                "interval": spec.get("interval"), "verdict": verdict, "plan": _jsonable(plan),
+                "steps": steps}, a.json,
+          human + f"\n✓ 已切换到 {name}（sha {local_sha[:8]}｜{spec.get('interval')}）"
+                  f"｜预检 {verdict}｜容器每轮自动重读策略（**不用重启**）")
+    return 0
+
+
+def _srun(p: subprocess.CompletedProcess) -> dict:
+    return {"rc": p.returncode, "out": ((p.stdout or "") + (p.stderr or ""))[-800:]}
+
+
+def _jsonable(o):
+    """把 plan 里的 DataFrame / Path / 异常等降级成可 JSON 的形态。"""
+    import dataclasses
+    if isinstance(o, dict):
+        return {str(k): _jsonable(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_jsonable(v) for v in o]
+    if isinstance(o, (str, int, float, bool)) or o is None:
+        return o
+    if dataclasses.is_dataclass(o):
+        return _jsonable(dataclasses.asdict(o))
+    return str(o)[:300]
+
+
 def cmd_audit(a) -> int:
     if not AUDIT.exists():
         _emit("remote audit", {"ok": True, "n": 0, "items": []}, a.json, "（暂无审计记录）")
@@ -451,6 +622,20 @@ def main(argv: list[str]) -> int:
     p = sub.add_parser("rollback", help="查看/切回上一版")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_rollback)
+
+    p = sub.add_parser("deploy-strategy",
+                       help="一条命令换策略：本地闸门 → 上传 → 活跃指针 → 容器内验证")
+    p.add_argument("--file", required=True, help="策略文件（本地路径）")
+    p.add_argument("--apply", action="store_true",
+                   help="真动手（缺省只跑闸门并打印计划）")
+    p.add_argument("--force", action="store_true",
+                   help="越过准入门 G2（写 waiver 留痕；不越过 G1/G3/G4）")
+    p.add_argument("--skip-parity", action="store_true",
+                   help="显式跳过 G4 窗口对拍（结果记 skipped，不伪装成 ok）")
+    p.add_argument("--long-bars", type=int, default=None, help="G4 长窗口根数（缺省自动）")
+    p.add_argument("--report-root", default=None, help="回测报告根（缺省 报告\回测）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_deploy_strategy)
 
     p = sub.add_parser("audit", help="本机审计日志")
     p.add_argument("--days", type=int, default=7)
