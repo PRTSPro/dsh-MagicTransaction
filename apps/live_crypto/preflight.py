@@ -256,9 +256,22 @@ def check_strategy() -> dict:
     except Exception as e:                                     # noqa: BLE001
         return _bad("P6 策略", f"载入失败：{type(e).__name__}: {str(e)[:80]}")
     legs = len(spec.get("layers") or {})
+    # 🔴 策略文件的**哈希**：容器里的策略文件是**打进镜像**的，仓库改了不会自动跟进去。
+    #    没有这个指纹，就只能靠"名字一样"判断，而名字一样、内容改了正是最难发现的那种漂移。
+    sha8 = ""
+    try:
+        import hashlib
+        from pathlib import Path as _P
+
+        _p = _P(str(sp)) if sp else (_P(__file__).resolve().parents[2] / "strategy" / "examples"
+                                     / "crypto" / DEFAULT_STRATEGY_REL.split("/")[-1])
+        sha8 = hashlib.sha256(_p.read_bytes()).hexdigest()[:8]
+    except Exception:                                       # noqa: BLE001
+        sha8 = ""
     return _ok("P6 策略", f"{spec.get('name')}｜{len(spec.get('symbols') or [])} 只｜"
-                          f"腿 {legs}｜{INTERVAL}｜窗口 limit={DEFAULT_LIMIT}｜来源 {src}",
-               strategy=spec.get("name"), legs=legs)
+                          f"腿 {legs}｜{INTERVAL}｜窗口 limit={DEFAULT_LIMIT}｜来源 {src}"
+                          f"｜文件 sha={sha8 or '?'}",
+               strategy=spec.get("name"), legs=legs, strategy_sha=sha8)
 
 
 def check_strategy_vs_limits() -> dict:

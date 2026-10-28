@@ -167,9 +167,61 @@ def cmd_status(a) -> int:
         h = _ssh(cfg, f"docker exec {cname} python -m live_core.health --role {role}", timeout=90)
         r["health_rc"] = h.returncode
         r["health"] = (h.stdout or "").strip()[-1500:]
+        # 🔴 「能不能干活」的答案在 `preflight` 里（7 项：风控档/执行开关/bar闸/对账/轮次/数据面/权重自洽）。
+        #    原先 `status` 只有「版本 / 健康 / 容器」—— 健康绿也可能"能起来但跑不起来"
+        #    （2026-10-28：容器 healthy 而 preflight 因 P7 权重超限是 BLOCKED 的那次就是）。
+        #    ⚠️ 只对 crypto 角色跑（ashare 没有 preflight）。
+        if role == "crypto":
+            pf = _ssh(cfg, f"docker exec {cname} python -m live_crypto.preflight --json", timeout=120)
+            r["preflight_rc"] = pf.returncode
+            r["preflight"] = (pf.stdout or "").strip()[-2500:]
+            verdict = "?"
+            try:
+                verdict = (json.loads(r["preflight"].splitlines()[-1]).get("verdict") or "?").upper()
+            except (ValueError, IndexError, AttributeError):
+                pass
+            r["preflight_verdict"] = verdict
+            # 🔴 策略文件漂移：容器里的策略是**打进镜像**的，仓库改了不会自动生效。
+            #    比对两边策略文件的 sha（远端来自 preflight 的 P6，本地直接算）。
+            try:
+                import hashlib
+                from pathlib import Path as _P
+
+                _local = _P(__file__).resolve().parents[2] / "apps" / "strategy" / "examples"                     / "crypto" / "crypto_magic_r1_b.py"
+                r["strategy_sha_local"] = (
+                    hashlib.sha256(_local.read_bytes()).hexdigest()[:8] if _local.exists() else "")
+                _rj = json.loads(r["preflight"].splitlines()[-1])
+                _sha_remote = ""
+                for _c in (_rj.get("checks") or []):
+                    if _c.get("id", "").startswith("P6"):
+                        _sha_remote = str(_c.get("strategy_sha") or "")
+                r["strategy_sha_remote"] = _sha_remote
+                # ⚠️ 任一 sha 为空 ⇒ **判不了**（不是"一致"）。原先这里 `bool(remote and local and !=)`
+                #    在 remote 为空时得 False ⇒ 显示"一致" = 假绿（2026-10-28 自查）。
+                if not (_sha_remote and r["strategy_sha_local"]):
+                    r["strategy_drift"] = None
+                else:
+                    r["strategy_drift"] = _sha_remote != r["strategy_sha_local"]
+            except (ValueError, IndexError, AttributeError, OSError):
+                r["strategy_drift"] = None
         out["roles"][role] = r
-        lines.append(f"{role:8s} 版本rc={r['version_rc']} 健康rc={r['health_rc']}")
+        extra = (f" 预检={r.get('preflight_verdict')}(rc={r.get('preflight_rc')})"
+                 if role == "crypto" else "")
+        if role == "crypto":
+            _d = r.get("strategy_drift")
+            if _d is None:
+                extra += " 策略sha=**判不了**（容器或仓库那边算不出)"
+            elif _d:
+                extra += (" ⚠️策略文件与仓库**不一致**"
+                          f"（容器 {r.get('strategy_sha_remote')} vs 仓库 {r.get('strategy_sha_local')}）")
+            else:
+                extra += f" 策略sha一致({r.get('strategy_sha_local')})"
+        lines.append(f"{role:8s} 版本rc={r['version_rc']} 健康rc={r['health_rc']}{extra}")
     ok = out["ps_rc"] == 0 and all(v["health_rc"] == 0 for v in out["roles"].values())
+    # crypto 的 preflight：`blocked` 才算不 ok（`unknown`/`warn` 不拦，但会显示出来）
+    _pf = out["roles"].get("crypto", {})
+    if _pf.get("preflight_rc") == 1:
+        ok = False
     out["ok"] = ok
     _audit("status", {"host": cfg["host"]}, 0 if ok else 1)
     _emit("remote status", out, a.json,
