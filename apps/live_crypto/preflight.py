@@ -312,6 +312,32 @@ def check_strategy_vs_limits() -> dict:
     detail = (f"{spec.get('name')}｜最大腿权重 {max_w:g}｜层杠杆 {max_lev:g}｜"
               f"限额 单笔≤{lim.max_notional:g} 权益基数≤{lim.equity_cap:g} "
               f"杠杆≤{lim.max_leverage:g} ⇒ 单腿最多能表达 {expressible:.3f}")
+    # 🔴 并发总敞口（2026-10-28）：策略的 `{layer}_cap` 是**并发仓数上限**，
+    #    `cap × weight` 才是它能同时压上的最大敞口。风控 `max_gross_ratio` 小于它就
+    #    必然有腿被 `R_GROSS` 拒 —— 而**回测引擎没有总敞口闸**（全仓 grep 0 命中）
+    #    ⇒ 实盘跑出来的不是回测那条策略。判 **warn** 不是 blocked：
+    #    风控拒单是对的（系统能跑），红的是"和回测不一致"。
+    total_w, legs_desc, cap_known = 0.0, [], True
+    warn_msgs: list[str] = []
+    params = spec.get("params") or {}
+    for nm, lay in legs.items():
+        w = float((lay or {}).get("weight") or 0)
+        cap = params.get(f"{nm}_cap")
+        if cap is None:                       # 策略没声明并发上限 ⇒ 这条判不了
+            cap_known = False
+            continue
+        total_w += float(cap) * w
+        legs_desc.append(f"{nm} {int(cap)}×{w:g}")
+    gross_cap = float(getattr(lim, "max_gross_ratio", 0) or 0) * float(lim.equity_cap)
+    detail_gross = (f"｜并发 {('+'.join(legs_desc) if legs_desc else '?')}"
+                    f" = 最坏敞口 {total_w:.3f}×权益" if cap_known else
+                    "｜策略未声明 `*_cap`，并发总敞口判不了")
+    if cap_known and lim.max_gross_ratio > 0 and total_w > float(lim.max_gross_ratio) + 1e-9:
+        warn_msgs.append(
+            f"并发总敞口 {total_w:.2f} > 风控 {lim.max_gross_ratio:g}"
+            f"（约 {gross_cap:.0f} U）⇒ 同时触发的第 N 条腿会被 R_GROSS 拒；"
+            f"**回测引擎没有这个闸** ⇒ 实盘与回测不一致")
+
     bad = []
     if max_w > expressible + 1e-9:
         bad.append(f"权重 {max_w:g} > 可表达 {expressible:.3f}"
@@ -320,9 +346,12 @@ def check_strategy_vs_limits() -> dict:
     if max_lev > lim.max_leverage + 1e-9:
         bad.append(f"层杠杆 {max_lev:g} > 限额 {lim.max_leverage:g}"
                    f"⇒ 策略按 {max_lev:g}x 下注，风控只允许 {lim.max_leverage:g}x")
+    detail = detail + detail_gross
     if bad:
         return _bad("P7 权重自洽", detail + "｜" + "；".join(bad)
                     + "｜修法二选一（**均属改生产约束，须老板拍板**）：抬限额 或 降策略权重")
+    if warn_msgs:
+        return _warn("P7 权重自洽", detail + "｜" + "；".join(warn_msgs))
     return _ok("P7 权重自洽", detail)
 
 

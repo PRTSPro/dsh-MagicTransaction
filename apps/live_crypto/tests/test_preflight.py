@@ -252,11 +252,36 @@ def test_p7_green_with_boss_numbers():
                            "ADATA_RISK_MAX_NOTIONAL": "2000",
                            "ADATA_RISK_MAX_LEVERAGE": "2"})
         c = P.check_strategy_vs_limits()
-        chk("G1 0.45 × 4444 = 2000 = 单笔上限 ⇒ P7 转绿", c["state"], "ok")
+        # 🔴 2026-10-28 改判：单腿**可表达**（0.45×4444=2000=单笔上限）⇒ 不会被 R_NOTIONAL 拒，
+        #    但策略并发上限 1+2 条腿 ⇒ 最坏 1.35 > 风控 gross 1.0 ⇒ 状态是 `warn`
+        #    （"能跑，但触发的第三条腿会被 R_GROSS 拒，且回测没有这个闸"）。
+        chk("G1 单腿可表达 ⇒ **不许判 blocked**", c["state"] in ("ok", "warn"), True)
+        chk("G1b 并发 3×0.45=1.35 > 1.0 ⇒ 判 warn 并点名", c["state"], "warn")
+        chk("G1c 明细里点出「并发总敞口」", "并发总敞口" in c["detail"], True)
         chk("G2 明细里报出可表达 0.450", "0.450" in c["detail"], True)
         os.environ["ADATA_RISK_MAX_LEVERAGE"] = "1"
         c2 = P.check_strategy_vs_limits()
         chk("G3 杠杆退回 1x ⇒ 立刻红（判据真的看这个数）", c2["state"], "blocked")
+        # 负例：把并发上限压到 2（2×0.45=0.9 ≤ 1.0）⇒ 回到 ok，证明 warn 不是常亮
+        os.environ["ADATA_RISK_MAX_LEVERAGE"] = "2"
+        _cap_patch = {"majors_cap": 1, "alts_cap": 1}
+        _orig = P.check_strategy_vs_limits.__globals__["load_spec"] if "load_spec" in \
+            P.check_strategy_vs_limits.__globals__ else None
+        import live_crypto.intraday as _I
+        _real_load = _I.load_spec
+
+        def _load_cap1(_x=None):
+            s0 = _real_load(_x)
+            s0.setdefault("params", {}).update(_cap_patch)
+            return s0
+
+        _I.load_spec = _load_cap1
+        try:
+            c3 = P.check_strategy_vs_limits()
+            chk("G4 并发压到 2 条腿（0.9 ≤ 1.0）⇒ 回到 ok（证明 warn 不是常亮）",
+                c3["state"], "ok")
+        finally:
+            _I.load_spec = _real_load
     finally:
         for k, v in old.items():
             if v is None:
