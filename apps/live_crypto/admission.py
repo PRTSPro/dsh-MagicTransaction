@@ -27,6 +27,7 @@ r"""admission.py —— 部署准入门：把"研究通过"变成**机械判据*
 ## 2. 用法
 
 ```bash
+cd E:\A-datapps                                                    # ⚠️ 必须在 apps 下（否则 No module named live_crypto）
 %PY% -m live_crypto.admission --strategy crypto_magic_r1_b --json   # 判一支
 %PY% -m live_crypto.admission --strategy crypto_magic_r1_b          # 人读
 ```
@@ -88,40 +89,46 @@ def find_run(strategy: str, *, root: Path | None = None) -> Path | None:
 
 
 def _read_series(csv_path: Path, col: str | None = None) -> list[tuple[str, float]]:
-    """读 `date,value` 两列 CSV（跳过 `#` 注释行）。"""
+    """读 `date,value` 两列 CSV（跳过 `#` 注释行；首行**只在看起来不像数字时**当表头）。"""
     out: list[tuple[str, float]] = []
     with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
-        header: list[str] | None = None
         for line in f:
             s = line.strip()
             if not s or s.startswith("#"):
                 continue
             parts = [p.strip() for p in s.split(",")]
-            if header is None:
-                header = parts
-                continue
             if len(parts) < 2:
                 continue
             try:
                 out.append((parts[0], float(parts[1])))
             except ValueError:
-                continue
+                continue                     # 表头/脏行：跳过（不是"静默丢数据"，后面还有一致性校验）
+    return out
+
+
+def _daily_levels(series: list[tuple[str, float]], *, cumulative: bool) -> dict[str, float]:
+    """`[(date, value)]` → `{date: 当日末值}`（同一日期多行 ⇒ **取最后一行**）。
+
+    🔴 **必须按日归并再两两相除**（2026-10-28 验收抓到的真 bug）：
+    `benchmark_curve.csv` 自述是**按 bar 出行**（实测 288 行/日、129,312 行/449 天），
+    若逐行 `level_t / level_{t-1}`，同一日期会被后面覆盖 ⇒ 每天留下的是**当日最后一根 bar 的收益**
+    （实测 sd 0.097%/日 vs 真日收益 4.37%/日，差 45 倍）⇒ alpha 读数整体失真
+    （纯 beta 策略在 329 个 120 天窗里有 10.9% 被误判"超额达标"）。
+    """
+    out: dict[str, float] = {}
+    for d, v in series:
+        out[str(d)[:10]] = (1.0 + v) if cumulative else v
     return out
 
 
 def _daily_returns(series: list[tuple[str, float]], *, cumulative: bool) -> dict[str, float]:
-    """`[(date, value)]` → `{date: 日收益}`。
-
-    `cumulative=True`：输入是**区间首日归一的累计收益**（benchmark_curve 的口径）⇒ 先还原净值再求收益；
-    `cumulative=False`：输入是**净值**（equity_curve）⇒ 直接逐日相除。
-    """
+    """`[(date, value)]` → `{date: 日收益}`（**先按日取末值，再相邻两日相除**）。"""
+    lv = _daily_levels(series, cumulative=cumulative)
+    ds = sorted(lv)
     out: dict[str, float] = {}
-    prev: float | None = None
-    for d, v in series:
-        level = (1.0 + v) if cumulative else v
-        if prev is not None and prev != 0:
-            out[d] = level / prev - 1.0
-        prev = level
+    for prev, cur in zip(ds, ds[1:]):
+        if lv[prev]:
+            out[cur] = lv[cur] / lv[prev] - 1.0
     return out
 
 
@@ -154,10 +161,43 @@ def compute_alpha(equity_csv: Path, bench_csv: Path) -> dict:
         raise ValueError(f"对齐后只有 {len(dates)} 天（<30）⇒ 不可判")
     fit = ols_alpha_beta([eq[d] for d in dates], [bh[d] for d in dates])
     a_d = float(fit["alpha_daily"])
+    lv = _daily_levels(_read_series(bench_csv), cumulative=True)
+    curve_end = float(lv[sorted(lv)[-1]]) - 1.0 if lv else float("nan")
     return {"alpha_annual": (1.0 + a_d) ** ANNUAL_DAYS - 1.0,
             "alpha_daily": a_d, "beta": float(fit["beta"]), "r2": float(fit["r2"]),
             "n_days": len(dates), "basis": ALPHA_BASIS,
-            "window": [dates[0], dates[-1]]}
+            "window": [dates[0], dates[-1]], "curve_end_return": curve_end}
+
+
+def _cross_check_bench(alpha: dict, metrics: dict) -> dict:
+    """自洽校验：从曲线还原出的**区间末累计收益**要对得上 `metrics.json.benchmarks` 的某个口径。
+
+    为什么必须做：这条链最容易出的错是"曲线口径理解错"（2026-10-28 就踩过 —— 把 bar 级曲线
+    当日频逐行相减）。有这条校验，口径读错会**当场变 unknown**，而不是给出一个漂亮但错的 alpha。
+    """
+    end = float(alpha.get("curve_end_return") or 0.0)
+    bms = (metrics or {}).get("benchmarks") or {}
+    if not bms:
+        return {"ok": None, "detail": "metrics.json 没有 benchmarks 段 ⇒ 无法自洽校验"}
+    best, best_d = None, None
+    for k, v in bms.items():
+        if not isinstance(v, dict) or "return" not in v:
+            continue
+        try:
+            d = abs(float(v["return"]) - end)
+        except (TypeError, ValueError):
+            continue
+        if best_d is None or d < best_d:
+            best, best_d = k, d
+    if best is None:
+        return {"ok": None, "detail": "benchmarks 段里没有可比的 return"}
+    ok = best_d is not None and best_d <= 5e-3          # 半分点容差（末值同源，不该差一分以上）
+    return {"ok": ok, "matched": best, "delta": round(float(best_d or 0.0), 6),
+            "curve_end": round(end, 6), "benchmarks": {k: v.get("return") for k, v in bms.items()
+                                                       if isinstance(v, dict)},
+            "detail": (f"曲线末值 {end:+.4f} ≈ benchmarks.{best}（Δ{best_d:.2e}）" if ok else
+                       f"曲线末值 {end:+.4f} 与 benchmarks 最接近的 {best} 差 {best_d:.4f}"
+                       f" ⇒ 口径可能读错，alpha 不可信")}
 
 
 # ────────────────────────────── 判定 ──────────────────────────────
@@ -181,8 +221,9 @@ def evaluate(strategy: str, *, root: Path | None = None,
         perf = m.get("perf") or (m.get("metrics") or {})
         sharpe = float(perf["sharpe"])
         mdd = abs(float(perf["max_drawdown"]))
+        _ann = perf.get("annualized")
         res["readings"].update({"sharpe": sharpe, "max_drawdown": mdd,
-                                "annualized": float(perf.get("annualized") or 0.0),
+                                "annualized": (None if _ann is None else float(_ann)),
                                 "period": (m.get("sample") or {}).get("segment")
                                 or m.get("period")})
     except Exception as e:                                 # noqa: BLE001
@@ -193,6 +234,11 @@ def evaluate(strategy: str, *, root: Path | None = None,
         alpha = compute_alpha(run / "equity_curve.csv", run / "benchmark_curve.csv")
         res["readings"]["alpha_annual"] = alpha["alpha_annual"]
         res["alpha"] = alpha
+        res["cross_check"] = _cross_check_bench(alpha, m)
+        if res["cross_check"].get("ok") is False:
+            # 口径读错的 alpha 一律不可信 ⇒ 判 unknown（宁可判不了，也不给漂亮但错的读数）
+            res["reasons"].append(f"alpha 口径自洽校验不过：{res['cross_check']['detail']}")
+            res["readings"].pop("alpha_annual", None)
     except Exception as e:                                 # noqa: BLE001
         res["reasons"].append(f"alpha 算不出（{type(e).__name__}: {str(e)[:120]}）⇒ 按 unknown 处理")
 

@@ -100,7 +100,11 @@ def load_pointer(state_dir: Any = None) -> dict | None:
     miss = [k for k in REQUIRED if not str(doc.get(k) or "").strip()]
     if miss:
         raise PointerError(f"活跃指针缺字段 {miss}（{p}）⇒ 拒绝启动（不回落 env）")
-    if int(doc.get("schema") or 0) != SCHEMA:
+    try:
+        _schema = int(doc.get("schema") or 0)
+    except (TypeError, ValueError):
+        raise PointerError(f"活跃指针 schema 不是整数：{doc.get('schema')!r}（{p}）") from None
+    if _schema != SCHEMA:
         raise PointerError(f"活跃指针 schema={doc.get('schema')} ≠ {SCHEMA}（{p}）")
     return doc
 
@@ -217,13 +221,45 @@ def _human(d: dict) -> str:
     return "\n".join(bits)
 
 
+def engine_view(state_dir: Any = None) -> dict:
+    """**引擎视角**：走 `intraday.load_spec(None)`，报告它实际会跑哪一支（含来源与文件 sha8）。
+
+    与 `peek()` 的分工：`peek()` 只说"指针状态"；本函数说"**引擎真会加载的那支**"。
+    部署验收必须用这个而不是 `peek()` —— 2026-10-28 验收 D2 就是这样漏的：
+    `active show` 报"指针生效"，而 `scheduler` 把 env 当显式参数传下去，引擎实际跑 env 那支。
+    """
+    from .intraday import load_spec                            # noqa: PLC0415
+
+    out: dict[str, Any] = {"ok": False, "error": None}
+    try:
+        spec = load_spec(None)
+        p = Path(str(spec.get("path") or ""))
+        sha = sha256_of(p) if p.exists() else None
+        out.update({"ok": True, "name": spec.get("name"), "source": spec.get("source"),
+                    "path": str(p), "interval": spec.get("interval"),
+                    "mode": spec.get("mode"), "sha8": (sha[:8] if sha else None), "sha256": sha})
+    except Exception as e:                                     # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="live_crypto.active",
-                                 description="活跃策略指针：show / validate / path")
-    ap.add_argument("cmd", choices=["show", "validate", "path"])
+                                 description="活跃策略指针：show / validate / path / engine")
+    ap.add_argument("cmd", choices=["show", "validate", "path", "engine"])
     ap.add_argument("--state", default=None, help="state 目录（缺省 = ADATA_STATE_DIR）")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
+    if a.cmd == "engine":
+        ev = engine_view(a.state)
+        if a.json:
+            print(json.dumps(ev, ensure_ascii=False))
+        elif ev["ok"]:
+            print(f"引擎将加载：{ev.get('name')}｜来源 {ev.get('source')}｜周期 {ev.get('interval')}"
+                  f"｜sha8 {ev.get('sha8')}")
+        else:
+            print(f"引擎解析失败：{ev['error']}")
+        return 0 if ev["ok"] else 1
     d = peek(a.state)
     if a.cmd == "path":
         print(d["resolved"] or d["pointer"])

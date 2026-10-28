@@ -903,7 +903,10 @@ def main(argv: list[str] | None = None) -> int:
                                  description="5m 事件策略实盘引擎（一轮 = 一根已收盘 5m bar）")
     ap.add_argument("--env", default=os.environ.get("BINANCE_ENV", "testnet"),
                     choices=["testnet", "live"])
-    ap.add_argument("--strategy", default=os.environ.get("ADATA_CRYPTO_STRATEGY_FILE") or None)
+    # 🔴 缺省**不读 env**：`load_spec(None)` 自己按「指针 > env > 缺省」解析；
+    #    在这里读 env 会让它变成"显式参数"，把活跃指针架空（2026-10-28 验收 D2）。
+    ap.add_argument("--strategy", default=None,
+                    help="显式策略路径（缺省按 活跃指针 > ADATA_CRYPTO_STRATEGY_FILE > 内置缺省）")
     ap.add_argument("--state", default=None)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-reconcile", action="store_true")

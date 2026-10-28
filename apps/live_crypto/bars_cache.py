@@ -868,8 +868,12 @@ def main(argv: list[str] | None = None) -> int:
         syms = [s.strip() for s in a.symbols.split(",") if s.strip()]
         strat = a.strategy
     else:
-        strat = (a.strategy or os.environ.get("ADATA_CRYPTO_STRATEGY_FILE")
-                 or str(_magic_root() / DEFAULT_MAGIC_STRATEGY_REL))
+        from . import active as _active                      # noqa: PLC0415
+        try:                                                 # 与引擎同源：指针 > env > 缺省
+            strat, _src = _active.resolve(a.strategy,
+                                          default=_magic_root() / DEFAULT_MAGIC_STRATEGY_REL)
+        except Exception:                                    # noqa: BLE001  指针坏了也别让 seed 崩
+            strat = str(_magic_root() / DEFAULT_MAGIC_STRATEGY_REL)
         spec = load_spec(strat)
         syms = spec["symbols"]
         strat = spec["path"]

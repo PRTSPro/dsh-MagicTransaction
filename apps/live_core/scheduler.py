@@ -174,12 +174,13 @@ def _crypto_magic_tick(st: Path, dry: bool) -> None:
     风控档由 `risk.RiskLimits.from_env()` + `risk.guard_profile()` 卡（`intraday` 档 testnet-only）。
     """
     py = os.environ.get("ADATA_PY") or sys.executable
-    strat = os.environ.get("ADATA_CRYPTO_STRATEGY_FILE") or ""
     cmd = [py, "-m", "live_crypto.magic",
            "--env", os.environ.get("BINANCE_ENV", "testnet"),
            "--limit", os.environ.get("ADATA_CRYPTO_MAGIC_LIMIT", "1500")]
-    if strat:
-        cmd += ["--strategy", strat]
+    # 🔴 **不要把 env 提升成 `--strategy`**（2026-10-28 验收 D2）：`load_spec(None)` 的解析顺序是
+    #    「活跃指针 > `ADATA_CRYPTO_STRATEGY_FILE` > 内置缺省」；这里若再传 `--strategy <env>`，
+    #    env 就变成"显式参数"⇒ **指针被架空**，`deploy-strategy` 报"已切换"而引擎仍跑 .env 那支。
+    #    引擎自己解析即可（子进程继承同一份 env 与 state 目录）。
     if dry:
         cmd.append("--dry-run")
     rc = _run(cmd, st, "crypto.magic", timeout=300.0)

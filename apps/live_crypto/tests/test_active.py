@@ -60,6 +60,29 @@ def _pointer_doc(path: Path, *, sha: str | None = None, name: str = "x") -> dict
             "deployed_at": "2026-10-28T00:00:00Z", "interval": "5m", "mode": "layer_event"}
 
 
+def _arg_default(mod, name: str):
+    """拦住 argparse：跑一次 `main([])` 只为取某个参数的缺省值，拿到就退出（不真跑引擎）。"""
+    import argparse as _ap
+
+    captured: dict = {}
+    orig = _ap.ArgumentParser.parse_args
+
+    def fake(self, *a, **kw):                                   # noqa: ANN001
+        for act in self._actions:
+            if act.dest == name:
+                captured[name] = act.default
+        raise SystemExit(0)
+
+    _ap.ArgumentParser.parse_args = fake                        # type: ignore[assignment]
+    try:
+        mod.main([])
+    except SystemExit:
+        pass
+    finally:
+        _ap.ArgumentParser.parse_args = orig                    # type: ignore[assignment]
+    return captured.get(name, "未捕获")
+
+
 def main() -> int:
     print(f"=== active 指针回归 · python {sys.version.split()[0]} ===\n")
     old_env = os.environ.get("ADATA_CRYPTO_STRATEGY_FILE")
@@ -128,6 +151,45 @@ def main() -> int:
             os.environ.pop("ADATA_CRYPTO_STRATEGY_FILE", None)
         else:
             os.environ["ADATA_CRYPTO_STRATEGY_FILE"] = old_env
+
+    # ── A8~A10：**引擎那条路**不能被 env 架空（2026-10-28 验收 D2 的回归）──
+    with tempfile.TemporaryDirectory() as td3:
+        st3 = Path(td3)
+        os.environ["ADATA_STATE_DIR"] = str(st3)
+        os.environ["ADATA_CRYPTO_STRATEGY_FILE"] = str(PANIC)      # env 指着另一支
+        os.environ["ADATA_ROOT"] = str(_REPO)
+        active.write_pointer(_pointer_doc(MAGIC, name="crypto_magic_r1_b"), state_dir=st3)
+        ev = active.engine_view(st3)
+        _check("A8 引擎视角 = 指针那支（env 抢不走）",
+               ev.get("ok") and ev.get("name") == "crypto_magic_r1_b"
+               and ev.get("source") == "pointer",
+               f"{ev.get('name')} {ev.get('source')} {ev.get('error')}")
+        _check("A8b 引擎视角报出 sha8（部署验收要比它）",
+               str(ev.get("sha8")) == active.sha256_of(MAGIC)[:8], str(ev.get("sha8")))
+
+        # A9：调度器**不许**把 env 提升成 --strategy（否则 env 变"显式"，指针被架空）
+        if str(_REPO / "apps") not in sys.path:
+            sys.path.insert(0, str(_REPO / "apps"))
+        from live_core import scheduler as sch                     # noqa: PLC0415
+        captured: list[list[str]] = []
+        orig_run = sch._run
+
+        def _fake_run(cmd, st, label, timeout):                # noqa: ANN001
+            captured.append(list(cmd))
+            return 0
+
+        sch._run = _fake_run                                       # type: ignore[assignment]
+        try:
+            sch._crypto_magic_tick(st3, dry=False)
+        finally:
+            sch._run = orig_run                                    # type: ignore[assignment]
+        cmd = captured[0] if captured else []
+        _check("A9 调度器不再把 env 传成 --strategy", "--strategy" not in cmd, str(cmd))
+
+        # A10：intraday CLI 的 --strategy 缺省必须是 None（读 env 会把指针架空）
+        from live_crypto import intraday as _intra                # noqa: PLC0415
+        _check("A10 intraday --strategy 缺省为 None（不读 env）",
+               _arg_default(_intra, "strategy") is None, str(_arg_default(_intra, "strategy")))
 
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1

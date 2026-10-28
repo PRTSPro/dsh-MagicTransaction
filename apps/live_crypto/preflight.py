@@ -362,7 +362,9 @@ def check_strategy() -> dict:
         from . import bars_cache                                    # noqa: PLC0415
         from .intraday import DEFAULT_STRATEGY_REL, load_spec        # noqa: PLC0415
 
-        spec = load_spec((os.environ.get("ADATA_CRYPTO_STRATEGY_FILE") or "").strip() or None)
+        # 传 None ⇒ 走 `active.resolve()`：指针 > env > 内置缺省（与引擎同一口径，
+        # 否则 P6 报 env 那支、P7 判指针那支 —— 2026-10-28 验收实测出现过这种自相矛盾）
+        spec = load_spec(None)
         src = {"pointer": "活跃指针 active_strategy.json",
                "env": "ADATA_CRYPTO_STRATEGY_FILE",
                "default": f"缺省 {DEFAULT_STRATEGY_REL}",

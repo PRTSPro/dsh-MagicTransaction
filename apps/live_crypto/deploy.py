@@ -35,6 +35,8 @@ from pathlib import Path
 from typing import Any
 
 THRESHOLD_ALPHA_NOTE = "alpha 口径：same_pool_equal_weight（run 自带 benchmark_curve）"
+#: G4 需要多少次"非零目标"才算证据充分（低于它判 `weak`）
+MIN_PARITY_SIGNALS = 3
 
 
 def sha256_of(path: Any) -> str:
@@ -172,7 +174,35 @@ def gate_parity(bars_df: Any, strategy_path: Any, *, cache_bars: int, long_bars:
                 "detail": (f"{points} 个 as-of 点上**两边都没有非零目标** ⇒ 对拍等于"
                            f"空 vs 空（假绿）⇒ 不算通过；确认策略本就稀疏可用 --skip-parity 显式跳过")}
     ok = not diffs
-    return {"id": "G4 窗口 parity", "ok": ok, "state": "ok" if ok else "diff",
+    state = "ok" if ok else "diff"
+    # 证据量下限（2026-10-28 验收 D3）：只出现 1~2 次非零目标就宣称"逐位一致"太薄 ——
+    # 稀疏策略靠运气也能撞上全零。**先自动加密采样再判**（只对缺省采样密度生效，显式
+    # `offsets` 不重试，免得测试/调用方被偷偷拖慢）。
+    if ok and n_signal < MIN_PARITY_SIGNALS and offsets is None:
+        dense = sorted({int(round(i * (int(cache_bars) - 1) / 19)) for i in range(20)})
+        dense = [o for o in dense if o not in set(offs)]
+        if dense:
+            again = gate_parity(bars_df, strategy_path, cache_bars=cache_bars,
+                                long_bars=long_bars, work_dir=wd / "dense",
+                                bar_ms=bar_ms, offsets=dense)
+            merged_sig = n_signal + int(again.get("n_signal") or 0)
+            if again.get("ok") and merged_sig >= MIN_PARITY_SIGNALS:
+                return {**again, "points": int(again.get("points") or 0) + points,
+                        "n_signal": merged_sig, "retried": True,
+                        "detail": f"首轮 {points} 点只有 {n_signal} 次非零目标 ⇒ 自动加密到"
+                                  f" {int(again.get('points') or 0)} 点复采：{merged_sig} 次非零目标、"
+                                  f"目标逐位一致"}
+            if not again.get("ok"):
+                return again
+    if ok and n_signal < MIN_PARITY_SIGNALS:
+        state = "weak"
+        return {"id": "G4 窗口 parity", "ok": False, "state": state,
+                "cache_bars": int(cache_bars), "long_bars": int(long_bars),
+                "points": points, "n_signal": n_signal, "n_diff": 0,
+                "detail": (f"{points} 个 as-of 点只有 {n_signal} 次非零目标（<"
+                           f"{MIN_PARITY_SIGNALS}）⇒ 证据太薄，不算通过；"
+                           f"要么扩样本（--long-bars 更大）要么显式 --force（记 waiver）")}
+    return {"id": "G4 窗口 parity", "ok": ok, "state": state,
             "cache_bars": int(cache_bars), "long_bars": int(long_bars),
             "points": points, "n_signal": n_signal, "n_diff": len(diffs),
             "diff": dict(list(diffs.items())[:10]),
@@ -252,7 +282,7 @@ def build_plan(strategy_file: Any, *, force: bool = False, skip_parity: bool = F
                          work_dir=work_dir, bar_ms=int(need["bar_ms"]))
     # 🔴 `--force` 只越"**没证据**"（vacuous/nodata/short），**不越"有反证"**（diff）：
     #    窗口会改信号是实打实的错误（DEF-20261027-14），不能用一句 force 抹掉。
-    if force and not g4.get("ok") and g4.get("state") in {"vacuous", "nodata", "short"}:
+    if force and not g4.get("ok") and g4.get("state") in {"vacuous", "nodata", "short", "weak"}:
         g4 = {**g4, "ok": True, "forced": True,
               "detail": str(g4.get("detail")) + "｜**--force 越过（已记 waiver）**"}
     gates += [g2, g3, g4]

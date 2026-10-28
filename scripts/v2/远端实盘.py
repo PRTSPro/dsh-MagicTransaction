@@ -495,10 +495,13 @@ def cmd_deploy_strategy(a) -> int:
         _emit(cmd, {"ok": False, "steps": steps}, a.json, human + "\n✗ 写活跃指针失败")
         return 1
 
-    # 容器内验：能解析到新策略 + 预检 TRADABLE
-    ver = _ssh(cfg, f"docker exec {CONTAINERS['crypto']} python -m live_crypto.active show --json",
+    # 容器内验：**引擎视角**解析 + 预检 TRADABLE
+    #   🔴 必须验 `active engine`（= intraday.load_spec(None) 的真实结果），不能只验 `active show`
+    #   （指针状态）。2026-10-28 验收 D2 就是只验了 show：指针生效、但引擎那条路把 env 当显式参数 ⇒
+    #   报"已切换"而引擎仍跑 .env 那支。engine 视角带 name/source/sha8，能一眼看穿。
+    ver = _ssh(cfg, f"docker exec {CONTAINERS['crypto']} python -m live_crypto.active engine --json",
                timeout=90)
-    steps.append({"step": "verify.pointer", **_srun(ver)})
+    steps.append({"step": "verify.engine", **_srun(ver)})
     pf = _ssh(cfg, f"docker exec {CONTAINERS['crypto']} python -m live_crypto.preflight --json",
               timeout=180)
     steps.append({"step": "verify.preflight", **_srun(pf)})
@@ -507,9 +510,15 @@ def cmd_deploy_strategy(a) -> int:
         verdict = str(json.loads((pf.stdout or "").strip().splitlines()[-1]).get("verdict") or "")
     except (ValueError, IndexError):
         verdict = ""
-    pointer_ok = (ver.returncode == 0
-                  and str((ver.stdout or "")).find(local_sha[:8]) >= 0)
-    ok = bool(pointer_ok and verdict.upper() == "TRADABLE")
+    eng: dict = {}
+    try:
+        eng = json.loads((ver.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        eng = {}
+    eng_ok = (ver.returncode == 0 and eng.get("ok") is True
+              and str(eng.get("name")) == name and str(eng.get("sha8")) == local_sha[:8]
+              and str(eng.get("source")) == "pointer")
+    ok = bool(eng_ok and verdict.upper() == "TRADABLE")
 
     if not ok:                                            # 回滚指针
         if prev_pointer:
@@ -521,12 +530,19 @@ def cmd_deploy_strategy(a) -> int:
             steps.append({"step": "rollback", "rc": 0, "detail": "已恢复上一份指针"})
         else:
             _ssh(cfg, f"rm -f {remote_state}/active_strategy.json", timeout=60)
-            steps.append({"step": "rollback", "rc": 0, "detail": "原本无指针 ⇒ 已删除（回落 env）"})
-        why_not = ("容器里 `live_crypto.active` 跑不起来 ⇒ 镜像还没带上指针支持（需**重建一次**镜像）"
-                   if ver.returncode != 0 else f"预检结论 {verdict or '?'}（非 TRADABLE）")
+            steps.append({"step": "rollback", "rc": 0,
+                          "detail": "原本无指针 ⇒ 已删除（引擎回落 env / 内置缺省）"})
+        if ver.returncode != 0:
+            why_not = ("容器里 `live_crypto.active` 跑不起来 ⇒ 镜像还没带上指针支持（需**重建一次**镜像）")
+        elif not eng_ok:
+            why_not = (f"引擎实际解析 {eng.get('name')}（来源 {eng.get('source')}，sha8 "
+                       f"{eng.get('sha8')}）≠ 指针 {name}（{local_sha[:8]}）"
+                       f" ⇒ 指针没生效（多半是 env 抢了，见验收 D2）")
+        else:
+            why_not = f"预检结论 {verdict or '?'}（非 TRADABLE）"
         _audit("deploy_strategy", {"name": name, "sha8": local_sha[:8], "ok": False,
                                    "why": why_not}, 1)
-        _emit(cmd, {"ok": False, "steps": steps, "verdict": verdict}, a.json,
+        _emit(cmd, {"ok": False, "steps": steps, "verdict": verdict, "engine": eng}, a.json,
               human + f"\n✗ 部署未通过：{why_not}\n  已回滚指针。")
         return 1
 

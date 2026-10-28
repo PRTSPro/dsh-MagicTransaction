@@ -146,9 +146,88 @@ def test_unknown_and_ols() -> None:
                str(rj.get("reasons")))
 
 
+def _mk_bar_level_run(root: Path, name: str, *, batch: str = "20260101_000000_a",
+                      days: int = 90, bars_per_day: int = 288, alpha_daily: float = 0.0003,
+                      beta: float = 0.9, seed: int = 7) -> dict:
+    """造一份**bar 级** benchmark 曲线的 run（对真产物形态：288 行/天，见 2026-10-28 验收 D1）。
+
+    真产物 `benchmark_curve.csv` 自述「按 bar 出行、不是日频」，列是**区间首日归一的累计收益**。
+    这里的构造：先定一条日频基准收益序列 → 逐日累积成净值 → 在每个交易日内部线性插出 288 个 bar
+    （模拟盘中漂移），策略净值按 `rs = alpha + beta*rb` 合成。
+    ⇒ 正确实现（先按日取末值再相减）应还原 `alpha_daily` 与 `beta`；旧实现（逐行相减后按日期覆盖）
+    会得到"当日最后一根 bar 的收益"，beta 被放大约 √288 倍 ⇒ 断言必红。
+    """
+    d = root / name / batch
+    d.mkdir(parents=True, exist_ok=True)
+    rng = 1103515245
+    px = seed
+    rb_list = []
+    for _ in range(days):
+        px = (px * rng + 12345) % (2 ** 31)
+        rb_list.append(((px / 2 ** 31) - 0.5) * 0.06)      # ±3% 的伪随机日收益（确定性）
+    (d / "metrics.json").write_text(json.dumps({
+        "perf": {"sharpe": 1.8, "max_drawdown": 0.10, "annualized": 0.4,
+                 "annual_days": adm.ANNUAL_DAYS, "obs": days, "total_return": 1.0},
+        "sample": {"segment": {"start": "2025-08-01", "end": "2026-10-23"}},
+    }), encoding="utf-8")
+    d0 = date(2025, 8, 1)
+    eq, lvl = 100000.0, 1.0
+    eql, bhl = ["date,equity"], ["date,return"]
+    for i, rb in enumerate(rb_list):
+        day = (d0 + timedelta(days=i)).isoformat()
+        eq *= (1 + alpha_daily + beta * rb)
+        prev_lvl = lvl
+        lvl *= (1 + rb)
+        eql.append(f"{day},{eq:.6f}")
+        for k in range(1, bars_per_day + 1):                # 盘中线性插值（bar 级出行）
+            frac = k / bars_per_day
+            bhl.append(f"{day},{prev_lvl + (lvl - prev_lvl) * frac - 1.0:.10f}")
+    (d / "equity_curve.csv").write_text("\n".join(eql) + "\n", encoding="utf-8")
+    (d / "benchmark_curve.csv").write_text("\n".join(bhl) + "\n", encoding="utf-8")
+    return {"alpha_daily": alpha_daily, "beta": beta, "days": days,
+            "bench_end": lvl - 1.0, "eq_end": eq}
+
+
+def test_bar_level_benchmark() -> None:
+    print("=== T9 bar 级 benchmark 曲线（对真产物形态）：必须先按日归并，否则 alpha 失真 ===")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        truth = _mk_bar_level_run(root, "s_barlevel", bars_per_day=288, days=90,
+                                  alpha_daily=0.0003, beta=0.9)
+        r = adm.evaluate("s_barlevel", root=root)
+        a = r.get("alpha") or {}
+        _check("T9 能算出 alpha", "alpha_annual" in (r.get("readings") or {}),
+               str(r.get("reasons")))
+        _check("T9a beta 还原（容差 1e-6；旧实现会大 ~17 倍）",
+               abs(float(a.get("beta", 9e9)) - truth["beta"]) < 1e-6,
+               f"得到 {a.get('beta')} 期望 {truth['beta']}")
+        want_ann = (1 + truth["alpha_daily"]) ** adm.ANNUAL_DAYS - 1
+        _check("T9b alpha 年化还原（相对误差 <1e-6）",
+               abs(float(a.get("alpha_annual", 9e9)) - want_ann) <= max(1e-9, abs(want_ann) * 1e-6),
+               f"得到 {a.get('alpha_annual')} 期望 {want_ann}")
+        _check("T9c 对齐天数 = 日数-1（不是 bar 行数）",
+               int(a.get("n_days") or 0) == truth["days"] - 1,
+               f"得到 {a.get('n_days')} 期望 {truth['days'] - 1}")
+        _check("T9d 曲线末值 ≈ 基准区间累计", abs(float(a.get("curve_end_return", 9e9))
+                                                 - truth["bench_end"]) < 5e-3,
+               f"得到 {a.get('curve_end_return')} 期望 {truth['bench_end']}")
+        _check("T9e 无 benchmarks 段时自洽校验为 None（不假绿也不假红）",
+               (r.get("cross_check") or {}).get("ok") is None, str(r.get("cross_check")))
+
+        # T9f：benchmarks 末值与曲线不符 ⇒ 判 unknown（口径读错不许给漂亮读数）
+        d = root / "s_barlevel" / "20260101_000000_a"
+        m = json.loads((d / "metrics.json").read_text(encoding="utf-8"))
+        m["benchmarks"] = {"pool_equal_weight": {"return": truth["bench_end"] + 0.2}}
+        (d / "metrics.json").write_text(json.dumps(m), encoding="utf-8")
+        r2 = adm.evaluate("s_barlevel", root=root)
+        _check("T9f 自洽校验不过 ⇒ unknown",
+               r2["verdict"] == "unknown" and "自洽校验" in " ".join(r2["reasons"]),
+               f"{r2['verdict']} {r2.get('reasons')}")
+
+
 def main() -> int:
     print(f"=== admission 回归 · python {sys.version.split()[0]} ===\n")
-    for fn in (test_thresholds, test_unknown_and_ols):
+    for fn in (test_thresholds, test_unknown_and_ols, test_bar_level_benchmark):
         fn()
         print()
     print(f"=== {PASS} PASS / {FAIL} FAIL ===")

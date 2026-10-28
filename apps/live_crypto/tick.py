@@ -83,14 +83,29 @@ def load_targets(state: Path) -> dict[str, float]:
             return t
         except (OSError, ValueError, TypeError):
             print(f"[warn] {f} 读不懂 —— 忽略", file=sys.stderr)
-    sp = os.environ.get("ADATA_CRYPTO_STRATEGY_FILE", "").strip()
+    # 策略来源（2026-10-28 P3）：**活跃指针 > env > 无**。指针坏了 ⇒ 不出目标（fail-closed），
+    # 而且**不回落 env** —— 否则"部署没传完"会变成"悄悄跑成另一支"。
+    sp = ""
+    src_txt = "env"
+    try:
+        from . import active as _active
+        doc = _active.load_pointer(state)
+        if doc is not None:
+            sp = str(_active.validate(doc, state_dir=state))
+            src_txt = "活跃指针"
+        else:
+            sp = os.environ.get("ADATA_CRYPTO_STRATEGY_FILE", "").strip()
+    except Exception as e:                                  # noqa: BLE001
+        print(f"[warn] 活跃指针不可用：{type(e).__name__}: {str(e)[:200]}"
+              f" —— 本轮**不动任何仓位**（不回落 env，2026-10-28 验收 D2）", file=sys.stderr)
+        return {}
     if sp:
         try:
             from . import strategy_bridge as sb
             r = sb.build_targets(strategy_path=sp, end=os.environ.get(
                 "ADATA_CRYPTO_STRATEGY_END", "20991231"),
                 work_dir=state / "strat_work")
-            print(f"[targets] 来源=策略 {Path(sp).name} as_of={r['as_of']} "
+            print(f"[targets] 来源=策略（{src_txt}）{Path(sp).name} as_of={r['as_of']} "
                   f"持仓 {r['n_positions']} 只 Σ|w|={r['gross']} "
                   f"(bars {r['bars_rows']}/{r['seconds']}s)", file=sys.stderr)
             return dict(r["targets"])
