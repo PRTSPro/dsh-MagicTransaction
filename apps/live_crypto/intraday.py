@@ -116,7 +116,8 @@ def _utc_date(ms: int | None = None) -> str:
 
 # ───────────────────────── 策略参数（唯一来源 = 策略文件）─────────────────────────
 
-def load_spec(strategy_path: str | None = None) -> dict[str, Any]:
+def load_spec(strategy_path: str | None = None, *,
+              state_dir: Any = None) -> dict[str, Any]:
     """从**策略文件本身**读参数（不复制一份常量 —— 那是最容易与回测分叉的地方）。
 
     🔴 解析顺序（2026-10-28 起 = `active.resolve()`，全链路唯一）：
@@ -130,7 +131,7 @@ def load_spec(strategy_path: str | None = None) -> dict[str, Any]:
     """
     from . import active as _active                           # noqa: PLC0415
 
-    p, source = _active.resolve(strategy_path or None,
+    p, source = _active.resolve(strategy_path or None, state_dir=state_dir,
                                 default=_root() / DEFAULT_STRATEGY_REL)
     if not p.exists():
         raise FileNotFoundError(f"策略文件不存在：{p}（来源 {source}）")

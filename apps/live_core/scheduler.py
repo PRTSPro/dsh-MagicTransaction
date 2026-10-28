@@ -285,8 +285,23 @@ def main(argv: list[str] | None = None) -> int:
         # 🔴 **一眼看出这容器在跑哪支**（2026-10-28）：compose 里没设 ADATA_CRYPTO_MODE 时
         #    缺省是 daily，而大家以为在跑的可能是 magic/intraday —— 这种"跑的不是那支"
         #    必须能从日志第一屏读出来，不能靠猜。
+        # 🔴 策略那一格要说**引擎真会跑哪支**（指针 > env > 缺省），不是 env 的字面值：
+        #    指针生效时打 env 会说错（2026-10-28 复验 R2），而这一行的立项目的正是"一眼看出跑哪支"。
+        _who = "(内置缺省)"
+        try:
+            from live_crypto.active import peek as _peek_active   # noqa: PLC0415
+            _pk = _peek_active(st)
+            if _pk.get("present") and _pk.get("ok"):
+                _who = f"指针:{(_pk.get('doc') or {}).get('name')}"
+            elif _pk.get("present"):
+                _who = f"指针坏了({str(_pk.get('error'))[:60]})"
+            else:
+                _who = (os.environ.get("ADATA_CRYPTO_STRATEGY_FILE")
+                        or os.environ.get("ADATA_CRYPTO_STRATEGY") or "(内置缺省)")
+        except Exception:                                     # noqa: BLE001
+            pass
         _log(st, f"[crypto] mode={(os.environ.get('ADATA_CRYPTO_MODE') or 'daily').strip().lower()}"
-                 f"｜strategy={(os.environ.get('ADATA_CRYPTO_STRATEGY_FILE') or '(内置缺省)')}"
+                 f"｜strategy={_who}"
                  f"｜exec={os.environ.get('ADATA_CRYPTO_EXEC', 'off')}"
                  f"｜risk_profile={(os.environ.get('ADATA_RISK_PROFILE') or 'conservative')}"
                  f"｜env={os.environ.get('BINANCE_ENV', 'testnet')}")

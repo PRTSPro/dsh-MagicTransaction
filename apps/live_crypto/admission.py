@@ -27,7 +27,7 @@ r"""admission.py —— 部署准入门：把"研究通过"变成**机械判据*
 ## 2. 用法
 
 ```bash
-cd E:\A-datapps                                                    # ⚠️ 必须在 apps 下（否则 No module named live_crypto）
+cd E:\A-data\apps                                                    # ⚠️ 必须在 apps 下（否则 No module named live_crypto）
 %PY% -m live_crypto.admission --strategy crypto_magic_r1_b --json   # 判一支
 %PY% -m live_crypto.admission --strategy crypto_magic_r1_b          # 人读
 ```
@@ -58,11 +58,16 @@ THRESHOLDS = {
 }
 ANNUAL_DAYS = 365.0        # 与 `metrics.json.perf.annual_days` 同口径（加密 7×24）
 ALPHA_BASIS = "same_pool_equal_weight"   # benchmark_curve.csv 的口径（见该文件头注释）
+#: `ALPHA_BASIS` 对应的 `metrics.json.benchmarks` 键（自洽校验要钉它，见 `_cross_check_bench`）
+BENCH_KEY = "pool_equal_weight"
+CROSS_CHECK_TOL = 1e-3                   # 末值同源时应 ~1e-6；半分点留给浮点/四舍五入
 
 
 def _repo_root() -> Path:
+    """仓库根：`ADATA_ROOT` 或从本文件位置推（不写盘符，禁止硬编码路径）。"""
     import os
-    return Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
+    env = (os.environ.get("ADATA_ROOT") or "").strip()
+    return Path(env) if env else Path(__file__).resolve().parents[2]
 
 
 def report_root() -> Path:
@@ -179,6 +184,19 @@ def _cross_check_bench(alpha: dict, metrics: dict) -> dict:
     bms = (metrics or {}).get("benchmarks") or {}
     if not bms:
         return {"ok": None, "detail": "metrics.json 没有 benchmarks 段 ⇒ 无法自洽校验"}
+    # ① 先钉口径：只跟 `ALPHA_BASIS` 对应的那个键比（"与任一键最小差"验不出用了哪个口径）
+    pinned = bms.get(BENCH_KEY)
+    if isinstance(pinned, dict) and pinned.get("return") is not None:
+        d = abs(float(pinned["return"]) - end)
+        ok = d <= CROSS_CHECK_TOL
+        return {"ok": ok, "matched": BENCH_KEY, "pinned": True, "delta": round(d, 8),
+                "curve_end": round(end, 6), "benchmarks": {k: v.get("return")
+                                                            for k, v in bms.items()
+                                                            if isinstance(v, dict)},
+                "detail": (f"曲线末值 {end:+.6f} ≈ benchmarks.{BENCH_KEY}（Δ{d:.2e}）"
+                           if ok else
+                           f"曲线末值 {end:+.6f} ≠ benchmarks.{BENCH_KEY} "
+                           f"({float(pinned['return']):+.6f}，Δ{d:.4f}) ⇒ 口径读错，alpha 不可信")}
     best, best_d = None, None
     for k, v in bms.items():
         if not isinstance(v, dict) or "return" not in v:
@@ -191,8 +209,8 @@ def _cross_check_bench(alpha: dict, metrics: dict) -> dict:
             best, best_d = k, d
     if best is None:
         return {"ok": None, "detail": "benchmarks 段里没有可比的 return"}
-    ok = best_d is not None and best_d <= 5e-3          # 半分点容差（末值同源，不该差一分以上）
-    return {"ok": ok, "matched": best, "delta": round(float(best_d or 0.0), 6),
+    ok = best_d is not None and best_d <= CROSS_CHECK_TOL
+    return {"ok": ok, "matched": best, "pinned": False, "delta": round(float(best_d or 0.0), 8),
             "curve_end": round(end, 6), "benchmarks": {k: v.get("return") for k, v in bms.items()
                                                        if isinstance(v, dict)},
             "detail": (f"曲线末值 {end:+.4f} ≈ benchmarks.{best}（Δ{best_d:.2e}）" if ok else

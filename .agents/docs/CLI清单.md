@@ -47,7 +47,7 @@
 | data | 稳定 | `scripts/v2/缺陷单.py` | `%PY% scripts\v2\缺陷单.py` | literal | — | — | ✓ | ✓ | 缺陷单.py —— 缺陷单库（`工作区\缺陷单\<YYYYMMDD>-NN\`）的列单/出单/关 |
 | data | 稳定 | `scripts/v2/补拉原始层.py` | `%PY% scripts\v2\补拉原始层.py` | guard | — | ✓ | ✓ | ✓ | 原始层补拉 —— 凌晨无人值守任务的正本（"lake 有、原始层缺"的日子逐域回填）。 |
 | data | 稳定 | `scripts/v2/路径.py` | `%PY% scripts\v2\路径.py` | guard | — | — | ✓ | ✓ | 三层架构路径 **单一来源**（2026-10-17 老板令：原始层 / 事实层迁 D 盘）。 |
-| app | 实验 | `scripts/v2/远端实盘.py` | `%PY% scripts\v2\远端实盘.py` | argparse | — | — | ✓ | ✓ | 远端实盘.py —— **控制面**：本机操控服务器上的实盘容器（唯一入口）。 |
+| app | 实验 | `scripts/v2/远端实盘.py` | `%PY% scripts\v2\远端实盘.py` | argparse | — | ✓ | ✓ | ✓ | 远端实盘.py —— **控制面**：本机操控服务器上的实盘容器（唯一入口）。 |
 | app | 实验 | `scripts/v2/远端部署.py` | `%PY% scripts\v2\远端部署.py` | argparse | — | — | ✓ | ✓ | 远端部署.py —— 实盘服务器的**首次部署 / 灾难恢复 / 凭据核验**工具。 |
 | land | 工作台 | `scripts/v2/落地/ETF公司行为.py` | `%PY% scripts\v2\落地\ETF公司行为.py` | argparse | — | ✓ | ✓ | ✓ | ETF 公司行为（分红 / 份额折算）事件表落地 —— 2026-10-11 |
 | land | 稳定 | `scripts/v2/落地/ETF日更.py` | `%PY% scripts\v2\落地\ETF日更.py` | argparse | — | ✓ | ✓ | ✓ | ETF 日更（拉取职责，Python 允许）—— 腾讯 fqkline（bfq 价量 + qfq |

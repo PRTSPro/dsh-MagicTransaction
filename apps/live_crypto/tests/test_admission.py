@@ -220,6 +220,26 @@ def test_bar_level_benchmark() -> None:
         m["benchmarks"] = {"pool_equal_weight": {"return": truth["bench_end"] + 0.2}}
         (d / "metrics.json").write_text(json.dumps(m), encoding="utf-8")
         r2 = adm.evaluate("s_barlevel", root=root)
+        # T9g：**钉口径**（2026-10-28 复验 R3）—— 曲线末值恰好落在**另一个键**上时仍要判 unknown。
+        # 旧做法取"与任一键最小差"⇒ 会被别的口径蒙混过关（验的是"末值同源"、验不出用了哪个口径）。
+        m = json.loads((d / "metrics.json").read_text(encoding="utf-8"))
+        m["benchmarks"] = {
+            "pool_equal_weight": {"return": truth["bench_end"] + 0.30},        # 与曲线不符
+            "pool_equal_weight_daily_true": {"return": truth["bench_end"]},    # 恰好等于曲线末值
+        }
+        (d / "metrics.json").write_text(json.dumps(m), encoding="utf-8")
+        r3 = adm.evaluate("s_barlevel", root=root)
+        _check("T9g 钉住口径（别的键凑巧相等不算过）⇒ unknown",
+               r3["verdict"] == "unknown"
+               and (r3.get("cross_check") or {}).get("matched") == adm.BENCH_KEY,
+               f"{r3['verdict']} {r3.get('cross_check')}")
+
+        m["benchmarks"]["pool_equal_weight"] = {"return": truth["bench_end"]}
+        (d / "metrics.json").write_text(json.dumps(m), encoding="utf-8")
+        r4 = adm.evaluate("s_barlevel", root=root)
+        _check("T9h 口径键与曲线一致 ⇒ 自洽校验通过",
+               (r4.get("cross_check") or {}).get("ok") is True, str(r4.get("cross_check")))
+
         _check("T9f 自洽校验不过 ⇒ unknown",
                r2["verdict"] == "unknown" and "自洽校验" in " ".join(r2["reasons"]),
                f"{r2['verdict']} {r2.get('reasons')}")

@@ -232,7 +232,7 @@ def engine_view(state_dir: Any = None) -> dict:
 
     out: dict[str, Any] = {"ok": False, "error": None}
     try:
-        spec = load_spec(None)
+        spec = load_spec(None, state_dir=state_dir)
         p = Path(str(spec.get("path") or ""))
         sha = sha256_of(p) if p.exists() else None
         out.update({"ok": True, "name": spec.get("name"), "source": spec.get("source"),

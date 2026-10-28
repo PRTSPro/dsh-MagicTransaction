@@ -2590,6 +2590,36 @@
    "judge": null,
    "review_due": "2027-02-25",
    "note": null
+  },
+  "07202ca2b02b": {
+   "title": "🚨 对拍「两边都没信号」= **假绿**，不是一致（2026-10-28 实测，P3/P4 落地时自查抓到）",
+   "line": 2464,
+   "kind": "header",
+   "status": "FIXED",
+   "carrier": "apps/live_crypto/deploy.py",
+   "judge": "apps/live_crypto/tests/test_deploy_gate.py",
+   "review_due": "2027-02-25",
+   "note": "gate_parity 8 点采样 + n_signal<3 自动加密 + vacuous 不算通过；D6/D7d 可复现"
+  },
+  "a5394f522ca2": {
+   "title": "🚨 策略指针坏了**不许回落环境变量**（2026-10-28，与\"悄悄跑成另一支\"同型）",
+   "line": 2483,
+   "kind": "header",
+   "status": "FIXED",
+   "carrier": "apps/live_crypto/active.py",
+   "judge": "apps/live_crypto/tests/test_active.py",
+   "review_due": "2027-02-25",
+   "note": "A3/A4/A5：坏指针/文件不在/sha 不符一律抛，不回落 env"
+  },
+  "4ca1c44250a0": {
+   "title": "🚨 `ADATA_CRYPTO_STRATEGY_FILE` 会把\"活跃指针\"架空（2026-10-28 验收 D2，已修）",
+   "line": 2498,
+   "kind": "header",
+   "status": "FIXED",
+   "carrier": "apps/live_core/scheduler.py",
+   "judge": "apps/live_crypto/tests/test_active.py",
+   "review_due": "2027-02-25",
+   "note": "A8/A9/A10：引擎视角=指针、调度器 argv 不含 --strategy、intraday 缺省 None"
   }
  }
 }

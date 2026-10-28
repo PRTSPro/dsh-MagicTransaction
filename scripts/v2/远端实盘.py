@@ -35,7 +35,10 @@ r"""远端实盘.py —— **控制面**：本机操控服务器上的实盘容�
     remote exec --role ashare -- <cmd> # 在容器内跑任意 CLI（带审计）
     remote run --role ashare [--date D]# 便捷：live daily --json
     remote logs --role crypto [-n 100]
-    remote deploy --version V [--no-upload]   # 镜像推送 + compose up -d + 冒烟
+    remote deploy --version V [--no-upload] [--dry-run] [--role crypto|ashare|both]
+                                       # 镜像推送 + compose up -d + 冒烟
+    remote deploy-strategy --file X.py [--apply] [--force] [--skip-parity]
+                                       # 换策略一条命令（缺省只跑闸门=计划模式；--apply 才上传+切指针）
     remote rollback                    # 切回上一版（读 version.prev.json）
     remote audit [--days N]            # 本机审计日志
 

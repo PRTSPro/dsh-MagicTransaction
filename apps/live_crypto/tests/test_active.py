@@ -191,6 +191,15 @@ def main() -> int:
         _check("A10 intraday --strategy 缺省为 None（不读 env）",
                _arg_default(_intra, "strategy") is None, str(_arg_default(_intra, "strategy")))
 
+        # A11：`--state` 必须真的生效（2026-10-28 复验 R1）：指针在 st4，env 指向别的 state
+        st4 = Path(td3) / "other_state"
+        st4.mkdir(parents=True, exist_ok=True)
+        active.write_pointer(_pointer_doc(MAGIC, name="crypto_magic_r1_b"), state_dir=st4)
+        os.environ["ADATA_STATE_DIR"] = str(Path(td3) / "empty_state")
+        ev4 = active.engine_view(st4)
+        _check("A11 engine_view(state) 生效（不被 env 的 state 带偏）",
+               bool(ev4.get("ok")) and ev4.get("source") == "pointer", str(ev4))
+
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 
