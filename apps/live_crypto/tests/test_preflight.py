@@ -256,10 +256,20 @@ def test_p7_green_with_boss_numbers():
         _real_load = _I.load_spec
 
         def _with_caps(**caps):
-            """把策略的 `*_cap` 临时改成指定值（构造场景，不依赖文件现状）。"""
+            """构造场景：`*_cap` 进 `params`、`*_weight` 进 `layers`（P7 读的是 layers.weight）。
+
+            ⚠️ 都要**显式给定**，不依赖策略文件现值 —— 2026-10-28 两次踩到：
+            文件 caps 改了 G1b 假红一次，权重从 0.45 改成 0.30 后又假红一次。
+            """
+            layer_w = {k[:-7]: v for k, v in caps.items() if k.endswith("_weight")}
+            capd = {k: v for k, v in caps.items() if k.endswith("_cap")}
+
             def _load(_x=None):
                 s0 = _real_load(_x)
-                s0.setdefault("params", {}).update(caps)
+                s0.setdefault("params", {}).update(capd)
+                for _nm, _w in layer_w.items():
+                    if _nm in (s0.get("layers") or {}):
+                        s0["layers"][_nm]["weight"] = _w
                 return s0
             return _load
 
@@ -269,7 +279,8 @@ def test_p7_green_with_boss_numbers():
         chk("G1d 明细里点出并发条数与最坏敞口", "最坏敞口" in c["detail"], True)
         chk("G2 明细里报出可表达 0.450", "0.450" in c["detail"], True)
         # G1b/G1c：**自己造** 3 条腿（1+2），不依赖真实文件（2026-10-28 已把真实文件改成 1+1）
-        _I.load_spec = _with_caps(alts_cap=2, majors_cap=1)
+        _I.load_spec = _with_caps(alts_cap=2, majors_cap=1,
+                                  alts_weight=0.45, majors_weight=0.45)
         try:
             c3 = P.check_strategy_vs_limits()
             chk("G1b 并发 3×0.45=1.35 > 1.0 ⇒ 判 warn 并点名", c3["state"], "warn")
@@ -281,7 +292,8 @@ def test_p7_green_with_boss_numbers():
         chk("G3 杠杆退回 1x ⇒ 立刻红（判据真的看这个数）", c2["state"], "blocked")
         # 负例：2 条腿（2×0.45=0.9 ≤ 1.0）⇒ 回到 ok，证明 warn 不是常亮
         os.environ["ADATA_RISK_MAX_LEVERAGE"] = "2"
-        _I.load_spec = _with_caps(alts_cap=1, majors_cap=1)
+        _I.load_spec = _with_caps(alts_cap=1, majors_cap=1,
+                                  alts_weight=0.45, majors_weight=0.45)
         try:
             c4 = P.check_strategy_vs_limits()
             chk("G4 并发压到 2 条腿（0.9 ≤ 1.0）⇒ 回到 ok（证明 warn 不是常亮）",
