@@ -248,6 +248,88 @@ def check_pool_data(now_ms: int) -> dict:
     return _ok("P5 池数据", detail, ratio=ratio)
 
 
+def _limits_for_p9():
+    """P9 用的风控限额 —— **与 P7 同一入口**（`load_limits_for_trading`），不另造一套口径。
+
+    拿不到就返回 `None`，让 P9 报 `unknown`（**不许拿缺省值去判"有没有超限"**）。
+    """
+    try:
+        from .risk import load_limits_for_trading                                  # noqa: PLC0415
+
+        env = (os.environ.get("BINANCE_ENV") or "testnet").strip().lower()
+        prof = (os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip().lower()
+        return load_limits_for_trading(env, prof)
+    except Exception:                                                              # noqa: BLE001
+        return None
+
+
+def check_orders_today(state: Path, limits) -> dict:
+    """P9 成交可核：今天的单**记没记价、有没有超上限**（2026-10-28）。
+
+    台账 `orders` 是过程账，已经有 `qty / price / px_source` ⇒ 够判：
+    * 单笔名义 `qty × price > max_notional` ⇒ **风控漏了**（红线级，判 blocked）；
+    * 有单但 `price` 为空 ⇒ 事后无法归因盈亏（judge: warn，能交易但不可核）。
+
+    ⚠️ **只判今天（UTC）**：历史单是旧镜像年代留下的，不许它们把今天的判据染红；
+    今天没单也**不是问题** —— 本策略实测最长会安静 4 天。
+    """
+    import datetime as _dt
+    from decimal import Decimal, InvalidOperation                                    # noqa: PLC0415
+
+    if limits is None:
+        return _unknown("P9 成交可核", "拿不到风控限额（判不了单笔是否超限）")
+    # 台账还没建 ⇒ **没有可核的单**，不是"判不了"。
+    # 若连状态目录都指错了，P4（reconcile.json）会先判红，这里不必重复兜。
+    db = state / "ledger.duckdb"
+    if not db.exists():
+        return _ok("P9 成交可核", "台账还没建 ⇒ 今日无单可核")
+    today = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
+    try:
+        from .ledger import Ledger                                                   # noqa: PLC0415
+
+        rows = [r for r in Ledger(db).recent_orders()
+                if str(r.get("intent_ts") or "").startswith(today)]
+    except Exception as e:                                                           # noqa: BLE001
+        return _unknown("P9 成交可核", f"读台账失败（{type(e).__name__}: {str(e)[:60]}）")
+    if not rows:
+        return _ok("P9 成交可核", f"{today} 无成交（策略没出信号时不下单是正确的）")
+
+    over, no_px, bad_px = [], [], []
+    for r in rows:
+        px = r.get("price")
+        try:
+            qty = abs(Decimal(str(r.get("qty") or "0")))
+        except (InvalidOperation, TypeError):
+            continue
+        if px is None:
+            no_px.append(r.get("symbol"))
+            continue
+        try:
+            pxf = float(px)
+        except (TypeError, ValueError):
+            no_px.append(r.get("symbol"))
+            continue
+        if pxf <= 0:
+            bad_px.append(f"{r.get('symbol')}@{pxf}")
+            continue
+        notional = float(qty) * pxf
+        if notional > float(limits.max_notional) * 1.001:
+            over.append(f"{r.get('symbol')} {notional:.0f}U")
+    detail = (f"{today} 共 {len(rows)} 张单｜无价 {len(no_px)}｜非正价 {len(bad_px)}"
+              f"｜超单笔上限 {len(over)}（上限 {limits.max_notional:g}U）")
+    if over:
+        return _bad("P9 成交可核",
+                    detail + f"｜**超限单**：{over[:3]} ⇒ 风控漏了，立刻停",
+                    over=len(over))
+    if bad_px:
+        return _bad("P9 成交可核", detail + f"｜非正成交价：{bad_px[:3]}", bad_px=len(bad_px))
+    if no_px:
+        return _warn("P9 成交可核",
+                     detail + f"｜**成交价缺失**：{no_px[:3]} ⇒ 事后无法归因盈亏（查 px_source）",
+                     no_px=len(no_px))
+    return _ok("P9 成交可核", detail)
+
+
 def check_strategy() -> dict:
     """P6 策略可载入 + 形状（腿数 / 符号数；不跑策略，只验契约）。
 
@@ -367,6 +449,7 @@ def preflight(*, state: Path | None = None, now_ms: int | None = None,
         check_bar_freshness(st, now),
         check_reconcile(st),
         check_rounds(st, now),
+        check_orders_today(st, _limits_for_p9()),
         check_pool_data(now),
         check_strategy(),
         check_strategy_vs_limits(),

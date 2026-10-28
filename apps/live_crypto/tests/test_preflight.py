@@ -354,6 +354,82 @@ def test_rounds():
         chk("I6 报出「引擎在空转」", "空转" in c["detail"], True)
 
 
+def test_orders_today():
+    print("=== J P9 成交可核 ===")
+    import datetime as _dt
+    import tempfile as _tf
+
+    from live_crypto.ledger import Ledger as _Led
+
+    def _mk(rows):
+        """造一个只有 orders 的台账；`rows` = [(sb, side, qty, price, px_source, day)]。"""
+        tdl = _tf.TemporaryDirectory()
+        d = Path(tdl.name)
+        led = _Led(d / "ledger.duckdb")
+        today = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
+        for i, (sym, side, qty, price, src, day) in enumerate(rows):
+            cid = f"c{i}"
+            led.record_intent(cid, sym, side, qty)
+            led.record_order_result(cid, i + 1, "FILLED", {"order": {}},
+                                    price=price, px_source=src)
+            con = led._con()                                              # noqa: SLF001
+            con.execute("UPDATE orders SET intent_ts = ? WHERE client_order_id = ?",
+                        [f"{day}T00:00:0{i}", cid])
+            con.close()
+        return tdl, d, today
+
+    lim = P._limits_for_p9() or type("L", (), {"max_notional": 2000.0})()          # noqa: SLF001
+
+    # J1 今日无单 ⇒ ok（不许因为"没成交"判红）
+    tdl, d, today = _mk([])
+    try:
+        r = P.check_orders_today(d, lim)
+        chk("J1 今日无单 ⇒ ok（没信号不下单是对的）", r["state"], "ok")
+    finally:
+        tdl.cleanup()
+
+    # J2 正常一笔（0.30×4444≈1333 < 2000）且有价 ⇒ ok
+    tdl, d, today = _mk([("BTCUSDT", "BUY", 0.02, 60000.0, "ticker.price", today)])
+    try:
+        r = P.check_orders_today(d, lim)
+        chk("J2 正常一笔（1200U ≤ 上限）且有价 ⇒ ok", r["state"], "ok")
+    finally:
+        tdl.cleanup()
+
+    # J3 超单笔上限 ⇒ blocked（风控漏了）
+    tdl, d, today = _mk([("BTCUSDT", "BUY", 0.05, 60000.0, "ticker.price", today)])
+    try:
+        r = P.check_orders_today(d, lim)
+        chk("J3 单笔 3000U > 上限 2000 ⇒ blocked", r["state"], "blocked")
+        chk("J4 报出超限标的", "超单笔上限 1" in r["detail"], True)
+    finally:
+        tdl.cleanup()
+
+    # J5 有单但没价 ⇒ warn（能交易但不可归因）
+    tdl, d, today = _mk([("BTCUSDT", "BUY", 0.02, None, None, today)])
+    try:
+        r = P.check_orders_today(d, lim)
+        chk("J5 成交价缺失 ⇒ warn（不阻塞交易，但要能看见）", r["state"], "warn")
+    finally:
+        tdl.cleanup()
+
+    # J6 历史单（昨天）不算今天 ⇒ ok（旧镜像年代的 6 笔不许染红今天）
+    tdl, d, today = _mk([("BTCUSDT", "BUY", 0.05, 60000.0, "ticker.price", "2026-10-24")])
+    try:
+        r = P.check_orders_today(d, lim)
+        chk("J6 昨天的超限单不影响今天 ⇒ ok", r["state"], "ok")
+    finally:
+        tdl.cleanup()
+
+    # J7 拿不到限额 ⇒ unknown（不拿缺省值硬判）
+    tdl, d, today = _mk([("BTCUSDT", "BUY", 0.02, 60000.0, "ticker.price", today)])
+    try:
+        r = P.check_orders_today(d, None)
+        chk("J7 拿不到限额 ⇒ unknown（不猜上限）", r["state"], "unknown")
+    finally:
+        tdl.cleanup()
+
+
 def main() -> int:
     test_tradable()
     test_blockers()
@@ -364,6 +440,7 @@ def main() -> int:
     test_p7_green_with_boss_numbers()
     test_warn_does_not_block()
     test_rounds()
+    test_orders_today()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 
