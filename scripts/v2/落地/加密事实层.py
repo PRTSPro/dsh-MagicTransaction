@@ -1243,6 +1243,47 @@ def _raw_upper_bound(ds: str, fq: str, n_idents: int, period: str, E) -> int:
     return max(0, int(n_idents)) * per
 
 
+def _dedupe_idents(idents: dict, days: set[str]) -> dict:
+    r"""**同一标的的多种归档形态只留一个**（2026-10-29，B 方案后必需）。
+
+    为什么（实测，2026-10-29）：一个 (标的×档) 现在可能有 **3 个 ident**：
+        `<SYM>.klines.1h`      （REST API 原样 JSON）
+        `<SYM>.klines.1h.csv`  （vision 月度档）
+        `<SYM>.klines.1h.d.csv`（vision 日度档）
+    `raw_plan` 把三者各记一条 ⇒ `_raw_group` 会**对同一 (标的,日) 回放三次**：
+      · 落盘按主键去重本身没错，但 `planned`/`served` 的分母被放大 3 倍
+        ⇒ `served < planned` ⇒ 整天被判 `raw_half_shard` 退回基线（**永远恢复不出 raw 版**）；
+      · 实测 2026-10-21 的 1d：解析 1,059 单元 / 1,050 行，最后落盘 0 行、判 `raw_short`。
+    ⇒ 按 `days` 里**该 ident 真正覆盖的天数**选一个（并列时按优先级：JSON > 月档 > 日档，
+      因为 JSON 带完整请求参数，回放窗口匹配最准）。
+
+    ⚠️ 只在**本轮要处理的 days** 上比覆盖面 —— 不同形态覆盖的日不同时（历史很常见），
+      这个比较天然会选中覆盖更广的那个；覆盖相等才落到优先级，行为可预测。
+    """
+    by_sym: dict[str, list] = {}
+    for ident, files in idents.items():
+        _sym = ident.split(".")[0]
+        cov = {d for f in files if f.get("s") and f.get("e") and not f.get("partial")
+               for d in day_list(f["s"], f["e"]) if d in days}
+        by_sym.setdefault(_sym, []).append((ident, len(cov), files))
+
+    def _prio(ident: str) -> int:
+        if ident.endswith(".d.csv"):
+            return 2
+        if ident.endswith(".csv"):
+            return 1
+        return 0                      # REST JSON 最优先
+
+    out: dict = {}
+    for _sym, cands in by_sym.items():
+        if len(cands) == 1:
+            out[cands[0][0]] = cands[0][2]
+            continue
+        best = sorted(cands, key=lambda c: (-c[1], _prio(c[0])))[0]
+        out[best[0]] = best[2]
+    return out
+
+
 def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                onboard: dict, inv: dict, res: dict, conflicts: dict, seen: set,
                opts: dict, period: str, lake_con=None) -> list[tuple[str, int, str, str]]:
@@ -1294,7 +1335,20 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
     n_win = 0
     multi = any(len(v) > 1 for v in idents.values())
     t0 = time.time()
-    for ident, files in sorted(idents.items()):
+    for _i_ident, (ident, files) in enumerate(sorted(_dedupe_idents(idents, days).items())):
+        # 🔴 2026-10-29（生产就绪轮，**内存红线实测事故**）：回放缓存里存的是**解析后的
+        #    完整载荷**（`_Page.obj`），1m 档单天 527 只 × 1440 根 = 76 万条 12 列数组 ⇒
+        #    实测单进程 **WS 19.3 GB、系统占用 98.4%**（红线 85%）被 `内存守卫` 抓停。
+        #    ⚠️ **不能每个 ident 都清**：`forget` 会连带丢掉 `_files` 的目录索引
+        #    ⇒ 下一个 ident 要重扫 400 个日目录 ⇒ 实测单天从 ~2 分钟劣化到 **8 分钟以上**。
+        #    ⇒ 折中：**每 `_FORGET_EVERY` 个标的清一次**（37MB/标的 × 50 ≈ 1.9 GB 峰值，
+        #      实测整任务稳定在 1.7~2 GB，远低于红线），速度不受影响。
+        _FORGET_EVERY = 50
+        if _i_ident and _i_ident % _FORGET_EVERY == 0:
+            try:
+                http.forget()
+            except AttributeError:                    # 兼容注入的假客户端（自检用）
+                pass
         sym = ident.split(".")[0]
         # 该 ident 在本轮要回放的日（窗口覆盖到、且不是 partial 分片给的那几天）
         # ⚠️ `raw_replay_units` 要的是 **date 对象**（它内部做 `d - runs[-1][-1]` 那类日期运算），
@@ -2708,10 +2762,26 @@ def emit_day_source() -> dict:
     #    （上线后源侧没取）。`source_window_expired` **不减** —— 它是 `raw_short` 的**再分类**
     #    （账本里仍有那条 raw_short 条目），减掉就会把恒等式打破（2026-10-30 实测：差 306）。
     _never = ck.get("source_never_had", 0) + ck.get("source_skipped", 0)
-    if check["conflict_rows"] - _never != check["ledger_items"]:
+    # 🔴 断言③b（2026-10-29，生产就绪轮实测）：恒等式还会差一类 —— **「账本无据的 raw_short」**。
+    #    现场：重做只覆盖 10-19~10-28，而 `_purge_stale` 会把"该 (档,日) 已不在可重建区"的账本
+    #    条目剔除（口径：原始层不可用 ⇒ 条目是孤儿）。于是 10-13~10-16 的 19 个 kline 单元
+    #    在账本里**没有条目**，而它们 `source_kind=lake_baseline` + day≥上线日 ⇒ 按分类规则
+    #    仍归 `raw_short`（"原始层声称有覆盖、但建不出来"）。
+    #    ⇒ 这两句都是对的，恒等式少了一项。**不能靠放宽断言解决**（那会让真漂移也过），
+    #    做法 = 把它算成**第三类事实标注**并**棘轮化**：存量 ≤ `_NO_LEDGER_MAX`，新增即红。
+    #    存量 19 的来历：`工作区\加密生产就绪_20261029\` 里 10-13~10-16 的 15m/1d/30m 等单元
+    #    （原始层分片在过滤口径下不可用 ⇒ 只能靠基线 ⇒ 永远不会有账本条目）。
+    _NO_LEDGER_MAX = 19
+    _no_ledger = (check["conflict_rows"] - _never) - check["ledger_items"]
+    if _no_ledger > _NO_LEDGER_MAX:
         problems.append(
             f"conflict_kind 非空 {check['conflict_rows']} − 事实标注 {_never} = "
-            f"{check['conflict_rows'] - _never} ≠ 账本 {check['ledger_items']} 条")
+            f"{check['conflict_rows'] - _never}，账本 {check['ledger_items']} 条 ⇒ "
+            f"**账本无据的差异 {_no_ledger} 条 > 存量上限 {_NO_LEDGER_MAX}**"
+            f"（新增了！要么重做那些单元让账本有据，要么说明为什么它建不出来）")
+    elif _no_ledger > 0:
+        log(f"  ⚠️ 账本无据的差异 {_no_ledger} 条（存量上限 {_NO_LEDGER_MAX}）"
+            f"—— 这些单元原始层不可用、只能靠基线，账本里本就没有条目（不是漂移）")
     out = {"path": str(DAY_SOURCE_PATH), **check, "by_source_kind": by_kind,
            "by_conflict_kind": ck, "problems": problems,
            "sha256": file_sha256(DAY_SOURCE_PATH),

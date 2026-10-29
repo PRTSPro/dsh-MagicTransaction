@@ -1908,12 +1908,36 @@ def build_steps(phase: str, day: str, today: str):
                                           "--budget", "330",
                                           "--pause", "0.15", "--limit", "300"],
              [], False, 460),
+            # ── n2b：**加密覆盖缺口自愈**（2026-10-29 新增，DEF-20261029-05 的 P0-3）
+            #
+            # 为什么必须有这一步（运维复查实测，不是推测）：
+            #   · 每小时 c1 每轮只服务 2 个档 + 预算切尾 ⇒ 当天覆盖只有 50~65%；
+            #   · 漏掉的 (标的×档×日) **不进账本**（c1 预算耗尽只打一行"下轮续"）⇒
+            #     水位轮转（Q9）看不见它们 ⇒ **事后没有任何机制回头补**；
+            #   · 03:30 的 `rawbackfill` 对加密只有 400s（8 域共享 3600s，给不了更多）
+            #     且它的缺口检测是**日级**（"该日有任意文件"就算有）⇒ dry-run 报「缺 0 天」。
+            #   ⇒ 结果：10-19~10-27 有 9 天覆盖塌到 1%~65%，而所有判据全绿（C7 看水位、
+            #     C3 看整天存量、C15 比两层一致 ⇒ 一致地缺 = 假绿）。见 C16 判据。
+            #
+            # 本步做什么：跑 `加密覆盖自愈.py`（本批新增），它
+            #   ① 用 **C16 同一口径**（近 N 天 × 8 档 + 4 统计族 vs `symbol_meta`）找缺的 (档,日)；
+            #   ② 对 kline 缺项优先走 **vision 静态站**（不占 API weight，可补任何历史）；
+            #      统计族走 REST `--force-days`（30 天墙内才可补，过窗的登记缺口账本）；
+            #   ③ **只补原始层**，落地留给下一步的 n0/n1（三层架构：不在本步写库）。
+            #
+            # 依赖：硬依赖 `n0`（要让"本夜已落的新数据"先就位，避免重复取）；**不依赖 n1**
+            #   （补数写完原始层后，下一夜的 n0/n1 自会把它落进库 —— 当晚再跑一遍 n0/n1
+            #    会让本 phase 超时；滚动推进本来就是设计）。
+            # 预算：step 超时 900s（vision 下载 10 线程实测 ~19 分钟/9 天，故本步是"尽力而为"，
+            #   取不完留下一夜；`--max-days` 控制单轮最多处理几天，防止吃满整轮）。
+            ("n2b", "加密覆盖缺口自愈（C16 口径 → vision/REST 补原始层，滚动）",
+             P("质检", "加密覆盖自愈.py") + ["--max-days", "3", "--budget", "780"],
+             ["n0"], False, 900),
             # n3 加密质检（读 lake）—— 放在入库之后才看得见新数据。
             # 🔴 依赖必须是**软依赖**（`~n1`）：旧口径 `deps=["c1"]` 时 c1 只要 rc≠0，
             #    c2 就被记 `skipped(上游失败 c1)` —— 2026-10-19 实测 **15/15 轮一次都没真跑过**。
             #    质检是**读者**：上游"部分完成/部分失败"正是最该看现场的时候，跳过它 = 把判据关掉。
-            ("n3", "加密质检（离线）", Q("加密质检.py"), ["~n1"], False, 300),
-            # ── n4：lake 生命周期维护（lead 2026-10-28 要求挂进日更收尾）
+            ("n3", "加密质检（离线）", Q("加密质检.py"), ["~n1"], False, 300),            # ── n4：lake 生命周期维护（lead 2026-10-28 要求挂进日更收尾）
             #    🔴 **为什么必须常驻**：dev-rebuild 实测「单单元成本随文件数上升」
             #    （1m 单月 17.9s@3 文件 → 66~73s@255 文件）⇒ 不常驻 expire/cleanup，文件数会再涨、
             #    入库会再慢，形成正反馈。`--maintain` = `expire_snapshots` + `cleanup_old_files`（幂等）。
@@ -1963,6 +1987,17 @@ def build_steps(phase: str, day: str, today: str):
             #    8 个域 × 600s = **4800s > 编排器的 3600s** ⇒ 编排器先到点杀它。
             #    传 `--timeout 400` ⇒ 8×400 = 3200s < 3600s，脚本会在预算内**自己收手**
             #    并如实记「未补完，留给下一晚」（这正是它设计的行为，不是失败）。
+            #
+            # 🔴 2026-10-29（DEF-20261029-05 R4，运维复查实测）：**这个 400s 对加密是致命的**
+            #    ——`补拉原始层.py` 的 `budget = timeout_s or lim["budget_s"]` ⇒ 400 **覆盖**掉
+            #    `原始层规则.LIMITS["crypto"]["budget_s"]=3300`，而加密按数据集拆的三条命令
+            #    `timeout_s` = 950+1300+1000 = 3,250s ⇒ **只有第一条跑得完**（且它自己也被砍到
+            #    400s 截断），后两条直接「域总预算用尽，剩余留给下一晚」= 每晚空转。
+            #    但**不要在这里改成大预算**：8 个域共享 3600s 编排器上限，给加密 3300s
+            #    就等于把 etf/fut/eastmoney 全饿死（实测 10-27/28 已有 etf/fut 报错）。
+            #    ⇒ 正确归属：**加密的缺口自愈在 `cryptonight`（23:00）里做**（n2b 步），
+            #      那里是加密专用窗口、持 crypto 写锁、且紧跟 n0/n1。
+            #      本步保持 400s（对 A 股各域仍是合理的滚动配额），加密在此只是兜底。
             ("b1", "原始层补拉", [PY, str(ROOT / "scripts" / "v2" / "补拉原始层.py"),
                                   "--timeout", "400"], [], False, 3600),
             ("b2", "原始层质检", Q("原始层质检.py"), ["b1"], False, 1200),
@@ -2605,13 +2640,28 @@ def _selftest() -> int:
     _rb = (_c1_argv_f[_c1_argv_f.index("--round-budget") + 1]
            if "--round-budget" in _c1_argv_f else "")
     chk("⑬f' c1 带 `--round-budget`，且 整轮预算 < 步超时 ≤ 单轮上限（否则到点被超时杀 ⇒ rc=124 假失败）",
-        _rb == str(CRYPTO_ROUND_BUDGET_S)
-        and CRYPTO_ROUND_BUDGET_S < _sum <= CRYPTO_ROUND_MAX_S,
+        _rb == str(CRYPTO_ROUND_BUDGET_S)        and CRYPTO_ROUND_BUDGET_S < _sum <= CRYPTO_ROUND_MAX_S,
         f"--round-budget={_rb!r} 步超时={_sum}s 上限={CRYPTO_ROUND_MAX_S}s")
     chk("⑬f'' crypto phase 的锁等待上限单独收紧（不再吃全局 2400s ⇒ 光等锁就吃光整轮）",
         CRYPTO_LOCK_WAIT_S < DEFAULT_WAIT_S
         and "min(int(a.wait_writers), CRYPTO_LOCK_WAIT_S)" in open(__file__, encoding="utf-8").read(),
         f"{CRYPTO_LOCK_WAIT_S}s < 全局 {DEFAULT_WAIT_S}s；调用点已接（源码断言）")
+
+    # ⑬h **cryptonight 的步超时之和必须装得进它的执行窗口**（2026-10-29 新增）。
+    #   为什么（实测盲区）：⑬ 只对 `crypto`（每小时链）求和，**cryptonight 从没被算过** ——
+    #   而 2026-10-29 加 n2b（覆盖缺口自愈，900s）后，cryptonight 的步超时之和从 7,660s
+    #   涨到 8,560s，**没有任何判据会告诉你"这个 phase 已经填满了"**。
+    #   窗口 = 23:00（本 phase 主触发）→ 02:10（DSH 卡的同一 phase 再跑一次）= **11,400s**；
+    #   取 90% 作为上限（给锁等待与收尾留余量）⇒ **≤ 10,260s**。
+    #   ⚠️ 这不是"预测实际耗时"（步超时是上限），而是"**再加一步就必须先算账**"的闸门 ——
+    #      与 ⑬ 对 crypto 的用意完全一致。
+    _tmo_cn = {s[0]: s[5] for s in build_steps("cryptonight", "20260101", "2026-01-01")}
+    _sum_cn = sum(_tmo_cn.values())
+    _CN_WINDOW_S = 11400          # 23:00 → 次日 02:10
+    chk(f"⑬h cryptonight 步超时之和 ≤ {_CN_WINDOW_S}s 的 90%（加步先算账，别再出现"
+        f"「填满了没人知道」）",
+        _sum_cn <= int(_CN_WINDOW_S * 0.9),
+        f"合计 {_sum_cn}s / 上限 {int(_CN_WINDOW_S * 0.9)}s：{_tmo_cn}")
     # ⑬f''' **调用点 ↔ 子脚本参数守卫**（2026-10-27 现场事故的回归，**必须留着**）：
     #   13:00 那轮 c1 直接 `bad_args: 加密日更 多余的位置参数 '1400'` —— 因为 `--round-budget`
     #   只加进了 `_KNOWN_FLAGS` 与手写 parse_args，**漏了 `guard_argv(value_flags=…)`**

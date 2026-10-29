@@ -1658,6 +1658,13 @@ class RawReplayClient:
         self._days: list | None = None          # 全部日目录名（惰性缓存）
         self._pages: dict = {}                  # (day, ident) → [_Page] | None（不存在）
         self._files: dict = {}                  # ident → (已扫到的请求起点日, [_Page])
+        #: 🔴 2026-10-29（生产就绪轮，**内存红线实测事故**）：这两份缓存**只增不减** ——
+        #:    一整天 527 只 × 1m 1440 根 = 76 万条 JSON 全留在 `_Page.obj` 里，
+        #:    实测单进程 **WS 19.3 GB / 系统占用 98.4%**（红线 85%），被内存守卫抓停。
+        #:    缓存本意只是"同一次调用里别重复扫盘" ⇒ 按 ident 处理完就该放掉。
+        #:    调用方（`加密事实层._raw_group`）在每个 ident 结束后调 `forget(ident)`。
+        self._cache_hits = 0
+        self._cache_forget = 0
         # `_raw_scope`（取数函数内部的作用域）会读写这个字段 ⇒ 必须存在：
         # 它退出时执行 `http._raw_partial = prev`，少了就抛 AttributeError。
         # ⚠️ 回放**不写**原始层 ⇒ **不定义** `_raw_flush`（`_raw_scope` 已改成按需 `getattr`）——
@@ -1665,6 +1672,25 @@ class RawReplayClient:
         self._raw_partial = False
 
     # -- 与 HttpClient 同形的小接口（落地层的预算闸/日志会用到）------------------------
+    def forget(self, ident: str | None = None) -> None:
+        """丢掉某个 ident（或全部）的回放缓存 —— **处理完一个标的就调**，防内存无界增长。
+
+        为什么必须有（2026-10-29 实测，内存红线事故）：
+          `_pages` 缓存 `_Page.obj`（= 解析后的完整 JSON 载荷）。1m 档单天 527 只 × 1440 根
+          = 76 万条 12 列数组，**全留在内存里** ⇒ 单进程 WS **19.3 GB**、
+          系统占用 **98.4%**（红线 85%）⇒ 被 `内存守卫` 抓停、重做中断。
+          缓存本来只为"同一次取数里别重复扫盘"，跨标的共享没有收益（ident 互不相同）。
+          ⇒ 每个 ident 处理完就 `forget(ident)`；`None` = 全清（换数据集时用）。
+        """
+        if ident is None:
+            self._pages.clear()
+            self._files.clear()
+        else:
+            self._files.pop(ident, None)
+            for k in [k for k in self._pages if k[1] == ident]:
+                self._pages.pop(k, None)
+        self._cache_forget += 1
+
     def left(self) -> float:
         r"""本窗口还剩多少秒；**没设预算时返回 `inf`**（`_budget_gate` 永不停手）。
 

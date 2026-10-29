@@ -157,6 +157,15 @@ _PY: list[dict] = [
     dict(domain="qc", verb="加密取数回归", kind="py", entry="scripts/v2/质检/加密取数回归.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密取数回归 —— 2026-10-20「脚本升级」三条验收判据的机械版（**离线、可判红**）。"),
     dict(domain="qc", verb="加密口径对拍", kind="py", entry="scripts/v2/质检/加密口径对拍.py", stability="工作台", writes=False, machine=True, dry=False, doc="加密市场规则口径 oracle + Rust 金标生成器（2026-10-02，加密支持 阶段 3）"),
     dict(domain="qc", verb="加密质检", kind="py", entry="scripts/v2/质检/加密质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密域质检（ducklake_crypto，2026-10-02 新增）"),
+    # 🔴 2026-10-29（生产就绪轮，DEF-20261029-05）：
+    #   · `加密覆盖自愈` = 缺口自愈载体（C16 口径找缺口 → vision/REST 补原始层；挂 cryptonight 的 n2b）
+    #   · `加密生产就绪验收` = 一条命令出验收判决（A 数据完整性 / B 三层一致 / C 业务口径 / D 运维）
+    dict(domain="qc", verb="加密覆盖自愈", kind="py", entry="scripts/v2/质检/加密覆盖自愈.py",
+         stability="稳定", writes=True, machine=True, dry=True,
+         doc="加密逐日逐档覆盖缺口自愈（找缺口 → vision 静态站补 kline / REST 补统计族；**只补原始层**）"),
+    dict(domain="qc", verb="加密生产就绪验收", kind="py", entry="scripts/v2/质检/加密生产就绪验收.py",
+         stability="稳定", writes=False, machine=True, dry=True,
+         doc="加密域生产就绪验收（C16 覆盖率 / C15+V1~V8 / --audit 三月 / 运维自动化 四组判据，任一组红即 rc=1）"),
     dict(domain="qc", verb="加密重建对拍", kind="py", entry="scripts/v2/质检/加密重建对拍.py",
          stability="稳定", writes=False, machine=True, dry=True,
          doc="v2 ↔ 旧库 逐 (数据集,档,月) 对拍（快档抽 2 月 / 全量 86 月）"),
