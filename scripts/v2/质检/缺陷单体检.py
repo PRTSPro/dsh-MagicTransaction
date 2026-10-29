@@ -195,9 +195,14 @@ def check_fingerprints(tickets: list[dict], base: dict, accept: set[str]) -> tup
                              f"；证据只增不改，确需更换请另存新文件")
         prev_acc = old_acc.get(d)
         if prev_acc is not None and prev_acc != t["acceptance_sha"] and tid not in accept:
+            # 🔴 2026-10-29（会话接手轮）：原文案只写 `--accept {tid}`，**没写脚本名** ⇒
+            #    读到的人会去 `缺陷单.py`（列单/出单/关单的载体）里找，而那里**没有**这个子命令
+            #    （实测：`缺陷单.py --accept …` ⇒ 「未知子命令：--accept」）。
+            #    ⇒ 判据给的修法必须**照着能跑通**（DEF-20261026-26 「判据自己先坏了」同族）。
             fails.append(f"D6 {d}：**验收判据被改动**（acceptance 行 sha256 {prev_acc[:12]} → "
                          f"{t['acceptance_sha'][:12]}）—— 改「什么算合格」必须经老板；"
-                         f"确需改由人跑 `--accept {tid}` 签字")
+                         f"确需改由人跑 `%PY% scripts\\v2\\质检\\缺陷单体检.py "
+                         f"--accept {tid} --by <签字人> --why <理由>` 签字")
     return fails, new_state
 
 

@@ -248,6 +248,33 @@ def emit_subcommands_json(command: str, subcommands) -> None:
                        "data": {"commands": rows, "n": len(rows)}}, ensure_ascii=False))
 
 
+def emit_envelope(command: str, ok: bool, data=None, code: str = "", msg: str = "") -> None:
+    r"""**Python 侧 JSON envelope 的唯一共享实现**（`契约冻结清单` §1 的 `schema=1` 形态）。
+
+    格式（**逐字节冻结**，与 `落地\加密事实层.py` / `加密日更.py` 历史上的私有副本一致）::
+
+        {"schema": 1, "ok": <bool>, "command": "<CMD>"[, "data": …][, "code": …][, "msg": …]}
+
+    为什么放到这里（2026-10-29，会话接手轮）：门禁「跨域写登记」D3 把「JSON envelope」
+    列为**只许一份实现**的职责；`加密事实层.py` 是基线外的新副本 ⇒ 判红。而不是两条都不好的修法：
+    · 直接 import `加密日更.emit_json` —— 那份的 `command` 写死成它自己的 `CMD`，
+      借过来会把 envelope 的 `command` 字段**改成错的**（契约破坏），且把 3.4k 行取数模块拉进 n0；
+    · 在 `加密事实层` 里换个名字重写一遍 —— 那是**绕开判据**，不是去重。
+    ⇒ 正解 = 把实现放到**共享层** `_cli.py`（它已在门禁 D1 的 SHARED 名单里），
+      调用方传自己的 `command`。棘轮基线随之把持有者从「落地/加密事实层.py」换成「_cli.py」，
+      **总份数不变（只换持有者，不新增副本）**。
+    """
+    import json as _json
+    doc = {"schema": 1, "ok": bool(ok), "command": command}
+    if data is not None:
+        doc["data"] = data
+    if code:
+        doc["code"] = code
+    if msg:
+        doc["msg"] = msg
+    print(_json.dumps(doc, ensure_ascii=False, default=str), flush=True)
+
+
 # ────────────────────────────────────────────────── 自检（`python _cli.py --self-test`）
 def _self_test() -> int:
     """别名归一的判据自证：7 例，覆盖"该映射 / 不该映射 / 归一再校验"三面。"""

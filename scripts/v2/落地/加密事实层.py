@@ -175,6 +175,8 @@ from 日志 import setup as _日志setup                                       #
 from lakedb import lake_attach, notify_backup                             # noqa: E402
 import _cryptosrc as CS                                                    # noqa: E402
 import 原始层 as RAWLAYER                                                  # noqa: E402
+from _cli import emit_envelope as _emit_envelope                           # noqa: E402
+#   ↑ JSON envelope 的**唯一实现**在共享层 `_cli`（门禁「跨域写登记」D3：同职责只许一份）
 
 CMD = "加密事实层"
 _LOG = _日志setup(CMD)
@@ -293,15 +295,16 @@ def log(msg: str) -> None:
     _LOG.info(msg, quiet=True)
 
 
-def emit_json(ok: bool, data=None, code: str = "", msg: str = "") -> None:
-    doc = {"schema": 1, "ok": bool(ok), "command": CMD}
-    if data is not None:
-        doc["data"] = data
-    if code:
-        doc["code"] = code
-    if msg:
-        doc["msg"] = msg
-    print(json.dumps(doc, ensure_ascii=False, default=str), flush=True)
+def _emit(ok: bool, data=None, code: str = "", msg: str = "") -> None:
+    r"""JSON envelope 打印 —— **实现只有一份**，在共享层 `_cli.emit_envelope`。
+
+    🔴 2026-10-29（会话接手轮 / 门禁「跨域写登记」D3）：这里原来有一份私有 `emit_json`，
+    与 `加密日更.py` 等 7 处各抄一份，D3 把「JSON envelope」列为**只许一份实现** ⇒ 判「基线外新文件」。
+    两条不好的修法：① 借 `加密日更.emit_json` —— 它的 `command` 写死成 `加密日更`，
+    会把 envelope 的 `command` 字段改错（契约破坏）；② 换个名字重写 —— 那是绕开判据。
+    ⇒ 正解 = 放共享层 `_cli.py`、调用方传自己的 `CMD`；本函数只做参数转发，不含任何格式逻辑。
+    """
+    _emit_envelope(CMD, ok, data=data, code=code, msg=msg)
 
 
 # ---------------------------------------------------------------- 小工具
@@ -2900,20 +2903,20 @@ def main(argv: list) -> int:
     opts = parse_args(argv)
     if opts.get("emit_raw_fuller"):
         d = emit_raw_fuller()
-        emit_json(True, {"raw_fuller_units": d})
+        _emit(True, {"raw_fuller_units": d})
         return 0
     if opts.get("emit_day_source"):
         d = emit_day_source()
-        emit_json(True, {"day_source": d})
+        _emit(True, {"day_source": d})
         return 0
     if opts.get("rebuild_progress"):
         d = rebuild_progress()
-        emit_json(not d["bad_count"], {"rebuild_progress": d},
+        _emit(not d["bad_count"], {"rebuild_progress": d},
                   code="" if not d["bad_count"] else "bad_meta")
         return 0 if not d["bad_count"] else 1
     if opts.get("self_test"):
         rc = self_test()
-        emit_json(rc == 0, {"self_test": {"ok": rc == 0}},
+        _emit(rc == 0, {"self_test": {"ok": rc == 0}},
                   code="" if rc == 0 else "self_test_failed")
         return rc
     act = [k for k in ("plan", "from_lake", "from_raw", "verify", "rebuild_progress",
@@ -2925,7 +2928,7 @@ def main(argv: list) -> int:
     if act == "plan":
         con = connect_lake()
         doc = build_inventory(con, opts)
-        emit_json(True, {"inventory": {
+        _emit(True, {"inventory": {
             "path": str(INVENTORY_PATH), "version": doc["version"],
             "lake_units": doc["lake"]["units"], "lake_rows": doc["lake"]["rows"],
             "groups": [{"dataset": g["dataset"], "freq": g["freq"],
@@ -2940,7 +2943,7 @@ def main(argv: list) -> int:
 
     if act == "verify":
         rep = verify(opts)
-        emit_json(rep["verdict"] != "FAIL",
+        _emit(rep["verdict"] != "FAIL",
                   {"verdict": rep["verdict"], "checks": rep["checks"],
                    "failed": rep["failed"], "warned": rep["warned"],
                    "elapsed_s": round(time.time() - t0, 1)})
@@ -2995,7 +2998,7 @@ def main(argv: list) -> int:
     if isinstance(res.get("raw_unservable"), dict):
         _u = res["raw_unservable"]
         res["raw_unservable"] = {"count": len(_u), "sample": list(_u)[:10]}
-    emit_json(ok, res, code="" if ok else "partial_fail",
+    _emit(ok, res, code="" if ok else "partial_fail",
               msg="" if ok else f"{len(fails)} 项失败（重跑自动重做）")
     return 0 if ok else 1
 
