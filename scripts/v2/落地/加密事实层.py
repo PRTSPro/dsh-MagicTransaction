@@ -625,6 +625,18 @@ def classify_ident(ident: str) -> Unit | None:
         无点 ident（`exchange_info` 快照）⇒ **None**（见 docstring「已知边界 2」）。
     """
     if ident.endswith(".csv"):
+        # 🔴 2026-10-29（生产就绪轮，B 方案）：**vision 静态站的 CSV 分片要算进"可重建集合"**。
+        #    原口径把 `.csv` 一律当"另一条通道"忽略 ⇒ 只有静态站才有的标的（退市 / API 取不到）
+        #    永远进不了事实层。现在认两种归档名：
+        #        `<SYM>.klines.<IV>.csv`   （月度档）
+        #        `<SYM>.klines.<IV>.d.csv` （日度档，`.d` 只为避开"月首那天与月度档同名"）
+        #    其余 CSV（fundingRate / metrics / markPriceKlines）**仍然不算** —— 它们不是 kline 口径。
+        base = ident[:-4]                            # 去掉 .csv
+        if base.endswith(".d"):
+            base = base[:-2]                         # 去掉日度标记 .d
+        p = base.split(".")
+        if len(p) == 3 and p[1] == "klines" and p[2] in FREQS:
+            return ("kline", p[2], "")
         return None
     parts = ident.split(".")
     if len(parts) < 2:
@@ -673,7 +685,16 @@ def _cover_window(meta: dict) -> tuple[str, str] | None:
     #    两层口径必须一致：partial ⇒ `None`（不可重建）。影响面实测：10-19~10-26 只翻 3 个单元。
     if isinstance(meta, dict) and (bool((cov or {}).get("partial")) or bool(meta.get("partial"))):
         return None
-    if not isinstance(cov, dict) or cov.get("src") != "payload":
+    # 🔴 2026-10-29（生产就绪轮，B 方案）：**vision 静态站的 CSV 分片**要认。
+    #    它们的 `cover.src` 是 `vision-zip`（月度档）/ `caller`（日度档，zips 的文件名就是那天），
+    #    与 REST 的 `payload` 不同 —— 但对归档文件来说**文件名本身就是权威覆盖**（zip 只装那段），
+    #    不会犯「按请求参数夸大覆盖」那个错（那才是 `payload` 白名单要防的）。
+    #    只对 `.csv` 形态开这个口子：非 CSV 的 `caller` 仍然不认（保持原安全方向）。
+    _src = (cov or {}).get("src") if isinstance(cov, dict) else None
+    _is_vision_csv = str((meta or {}).get("ident") or "").endswith(".csv")
+    if not (isinstance(cov, dict) and (
+            cov.get("src") == "payload"
+            or (_is_vision_csv and _src in ("vision-zip", "caller")))):
         return None
     a, b = str(cov.get("start") or "")[:10], str(cov.get("end") or "")[:10]
     if not a or not b or b < a:
@@ -2382,7 +2403,16 @@ def self_test() -> int:
         "BTCUSDT.klines.5m": ("kline", "5m"),
         "BTCUSDT.klines.5m_A": None,          # 事故遗留坏 ident
         "BTCUSDT.klines": None,               # E-04：不带周期的旧形态
-        "BTCUSDT.klines.1m.csv": None,        # 归档 CSV 通道（另一条清洗）
+        # 🔴 2026-10-29（生产就绪轮，B 方案）**改了口径**：vision 静态站的 kline CSV 现在**算数**
+        #    —— 原口径把它们一律当"另一条清洗通道"忽略，后果是"只有静态站才有的标的"
+        #    （退市 / API 取不到的那批，实测 10-23 有 6 只）永远进不了事实层。
+        #    归档文件的覆盖由 **zip 文件名**决定（月度=整月、日度=那一天），是权威的，
+        #    不会犯「按请求参数夸大覆盖」那个错 —— 那个错才是不认 CSV 的初衷。
+        "BTCUSDT.klines.1m.csv": ("kline", "1m"),        # 月度档
+        "BTCUSDT.klines.15m.d.csv": ("kline", "15m"),    # 日度档（.d 避开与月度档同名）
+        "BTCUSDT.klines.nope.csv": None,                 # 非法周期仍不认
+        "BTCUSDT.fundingRate.csv": None,                 # 非 kline 的 CSV 归档仍不认
+        "BTCUSDT.metrics.csv": None,
         "BTCUSDT.funding": ("funding", ""),
         "BTCUSDT.fundingRate": None,          # 归档通道
         "BTCUSDT.open_interest": ("open_interest", ""),

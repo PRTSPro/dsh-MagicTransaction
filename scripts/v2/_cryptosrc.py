@@ -1793,6 +1793,59 @@ class RawReplayClient:
         hi = want if not until else max(want, str(until))
         return (lo, hi)
 
+    #: 归档静态站（vision）落的分片**另一种 ident 形态**：`<SYM>.klines.<IV>.csv`（月度）/
+    #: `<SYM>.klines.<IV>.d.csv`（日度）。与 API 那份 `<SYM>.klines.<IV>`（JSON）**并存**。
+    #: 🔴 2026-10-29（生产就绪轮，B 方案）：**只是"认得"不够，还要"读得懂"** ——
+    #:   静态站是"取数不占 API weight"的唯一通道，也是**只有它才有**的标的（退市/API 取不到）
+    #:   的唯一来源。事实层若不认这两形态，那些 (标的×档×日) 就永远进不了库。
+    IDENT_ALTS = (".d.csv", ".csv")
+
+    def _alts(self, ident: str) -> list:
+        """该 ident 的**候选分片名**（JSON 优先 —— 它带完整 params，回放窗口信息最全）。"""
+        out = [ident]
+        for suf in self.IDENT_ALTS:
+            out.append(ident + suf)
+        return out
+
+    @staticmethod
+    def _csv_pages(payload: bytes, *, span_ms: int | None = None) -> list:
+        r"""把 vision 的 CSV 分片解析成 **与 API JSON 同构**的一页（12 列字符串数组）。
+
+        vision 的 CSV 就是 Binance 官方 CSV：12 列、与 API 数组**同序同义**
+        （`open_time,open,high,low,close,volume,close_time,quote_volume,count,
+          taker_buy_volume,taker_buy_quote_volume,ignore`），
+        老文件**无表头**、新文件**有表头** ⇒ 两种都要认（按首行是否数字判断）。
+        复数列一律保留字符串：下游 `parse_binance_klines` 才做类型转换（与 API 同一条路）。
+        """
+        try:
+            text = payload.decode("utf-8", errors="replace")
+        except Exception:                                     # noqa: BLE001
+            return []
+        rows: list = []
+        for ln in text.splitlines():
+            ln = ln.strip().rstrip(",")
+            if not ln:
+                continue
+            parts = ln.split(",")
+            if len(parts) < 12:
+                continue
+            if not parts[0].lstrip("-").isdigit():            # 表头（open_time/…）⇒ 跳
+                continue
+            rows.append(parts[:12])
+        if not rows:
+            return []
+        try:
+            s_ms = int(rows[0][0])
+            e_ms = int(rows[-1][6]) + 1 if str(rows[-1][6]).isdigit() else (
+                int(rows[-1][0]) + int(span_ms or 60_000))
+        except (TypeError, ValueError):
+            s_ms = e_ms = None
+        prm = {}
+        if s_ms is not None and e_ms is not None:
+            prm = {"startTime": s_ms, "endTime": e_ms, "limit": len(rows),
+                   "source": "vision-csv"}
+        return [_Page(prm, rows, cover_end=None)]
+
     def _pages_of(self, day: str, ident: str) -> list:
         """读一份原始层文件 → 分片列表（`[]` = 文件不在/读不回）。结果缓存。"""
         key = (day, ident)
@@ -1806,6 +1859,12 @@ class RawReplayClient:
             self._note(f"⚠️ 原始层读失败（{day}/{ident}）：{type(e).__name__}: {e}")
             meta, payload = {}, None
         if payload:
+            # 🔴 CSV 分片（vision 静态站）走**独立解析**：它的字节不是 JSON，
+            #    按 JSON 解析只会静默得到空分片 ⇒ 那些 (标的×档×日) 永远"缺原始层"。
+            if ident.endswith(".csv"):
+                out = self._csv_pages(payload)
+                self._pages[key] = out or None
+                return out
             # 落层日的 00:00（`None` = 不判截断）—— 同一份文件的**所有分片**共用它
             _ce = landed_day_ms(meta)
             chunks = list(meta.get("chunks") or [])
@@ -1857,9 +1916,13 @@ class RawReplayClient:
             return hit[2]
         got: list = []
         for day in self._candidate_days(params, until):
-            if not self._store.has(day, ident):
-                continue
-            got.extend(self._pages_of(day, ident))
+            # 🔴 2026-10-29：同一 (标的×档) 可能有**两种归档形态**（API JSON / vision CSV），
+            #    而且**同一目录里可能两份都在**（实测 `0GUSDT.klines.1h` 10-27 那份是**空 JSON**，
+            #    真正的数据在 `0GUSDT.klines.1h.d.csv`）。
+            #    ⇒ **两种都收**（不能见第一份就 break），谁有数据由 `_match` 决定（它优先非空页）。
+            for alt in self._alts(ident):
+                if self._store.has(day, alt):
+                    got.extend(self._pages_of(day, alt))
         self._files[ident] = (lo, hi, got)
         return got
 
@@ -1945,6 +2008,13 @@ class RawReplayClient:
                               f"{ms_to_dt(win[0])}~{ms_to_dt(win[1])}"
                               f"（窗口端点对不上，或那份是在窗口收线前落层的半截）")
         # ① 精确命中（`_partial` 是内部标记，不参与比较）
+        # 🔴 2026-10-29（B 方案）：**非空优先** —— 同一 (标的×档×日) 可能既有 API 的空 JSON
+        #    又有 vision 的 CSV 实数据（实测 0GUSDT 10-27 1h 正是如此）。
+        #    空页按定义答不出任何一行，"精确命中"它只会得到 0 行；有数据的那份才是这次要的。
+        #    仅当所有候选都为空时才回到空页（保持"源侧确实没数据"的原有语义）。
+        _nonempty = [pg for pg in pages if getattr(pg, "n", 0) > 0]
+        if _nonempty:
+            pages = _nonempty
         want = {k: v for k, v in params.items() if k != "_partial"}
         for pg in pages:
             if {k: v for k, v in pg.params.items() if k != "_partial"} == want:
