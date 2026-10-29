@@ -145,6 +145,14 @@ REST 窗口只覆盖当时已上市的标的；库内 2023 年 5m 是 `加密归
 from __future__ import annotations
 
 import argparse
+import datetime as _dt          # 🔴 模块级别名（2026-10-29 会话接手修复）：`emit_day_source`
+                                #    里用 `_dt.date.fromisoformat` 拼 `_raw_covered`，而当时**只有**
+                                #    函数内的局部 `import datetime as _dt`（且那是 self_test 的作用域）
+                                #    ⇒ 抛 NameError ⇒ 被 `except Exception: pass` 吞掉 ⇒ `_raw_covered`
+                                #    恒空 ⇒ 所有「原始层没覆盖到该日」的单元被归成 `source_skipped`
+                                #    而**不是** `raw_short`（第六类 `source_window_expired` 从此永不生成）。
+                                #    ⚠️ 这正是本文件开头那条纪律的反面样本：**except 里不许只 pass**。
+                                #    门禁「未定义名检查」是唯一抓到它的判据（其余判据全绿 ⇒ 假绿）。
 import hashlib
 import json
 import os
@@ -399,7 +407,7 @@ def month_bounds(month: str) -> tuple[str, str]:
 BASELINE_LAKE: Path | None = None
 
 #: 冻结基线库（P4 切库时旧库改名到此）。**默认就用它**，而不是 `LAKES["crypto"]`。
-FROZEN_BASELINE: Path = Path(r"E:\A-data\_old_ducklake_crypto_20261028")
+FROZEN_BASELINE: Path = ROOT / "_old_ducklake_crypto_20261028"   # 盘符唯一来源 = 路径.py（门禁 D1）
 
 
 def resolve_baseline_lake() -> Path | None:
@@ -1663,7 +1671,8 @@ def symbol_gap_reasons(ds: str, fq: str, day: str, missing: list[str]) -> list[d
     `evidence` = 该分片的**绝对路径**（判据 F10 会 `Path(...).exists()` 复核 —— 两年后也能验）。
     """
     from pathlib import Path as _P
-    RAW = _P(r"D:\A-data\raw\crypto")
+    from 路径 import RAW_ROOT as _RAW_ROOT
+    RAW = _RAW_ROOT / "crypto"                    # 盘符唯一来源 = 路径.py（门禁 D1）
     out = []
     for sym in missing[:400]:                     # 极端日子的上限保护（正常 <100）
         cand = []
@@ -2522,8 +2531,16 @@ def emit_day_source() -> dict:
                     while _d0 <= _d1:
                         _raw_covered.add((_ds2, _fq2, _d0.isoformat()))
                         _d0 += _dt.timedelta(days=1)
-    except Exception:                                            # noqa: BLE001
-        pass
+    except FileNotFoundError:
+        # 唯一合法的"没有"：`--plan` 还没写过窗口缓存（首次跑）。**其余异常一律不许静默**。
+        print("  ⚠ 原始层窗口缓存不存在（先跑 --plan）⇒ _raw_covered 为空，"
+              "本轮的「有分片但不够」都会退化成 source_skipped", file=sys.stderr)
+    except Exception as e:                                        # noqa: BLE001
+        # 2026-10-29 会话接手：这里原来是裸 `except: pass` —— 正是本文件开头那条纪律的反面样本
+        # （`_dt` 未定义被吞 ⇒ `_raw_covered` 恒空 ⇒ 第六类分类永不生成，而所有判据仍全绿）。
+        print(f"  ⚠ 解析原始层窗口缓存失败（{type(e).__name__}: {e}）⇒ "
+              f"_raw_covered 为空，与 source_skipped 的区分不可信，请先修缓存/代码",
+              file=sys.stderr)
     # W1b / W2 的两侧集合（**同一份原始层窗口缓存**算出，不额外扫盘）：
     #   `_raw_ok_syms[(ds,fq,day)]` = 该日**有完整分片**（非 partial 且覆盖该日）的标的集合；
     #   `_base_syms[(ds,fq,day)]`   = 该日**基线有行**的标的集合（由 `lake_inventory` 的逐日行数

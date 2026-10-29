@@ -532,8 +532,8 @@ def age_hours(p: Path) -> float | None:
 #    清单本身没有判据，改完没人发现。
 # 做法（仿缺陷单 D6）：把清单内容算指纹存基线；**改动即红**，并强制在基线里写 `why`。
 #    基线文件 = `_state\质检\备份排除清单指纹.json`；重封 = `备份体检.py --seal-exclude --why "…"`。
-EXCLUDE_BASELINE = Path("E:/A-data/_state/质检/备份排除清单指纹.json")
-EXCLUDE_RS = Path("E:/A-data/scripts/md_tools/src/backup.rs")
+EXCLUDE_BASELINE = ROOT / "_state" / "质检" / "备份排除清单指纹.json"   # 盘符唯一来源 = 上方 ROOT（门禁 D1）
+EXCLUDE_RS = ROOT / "scripts" / "md_tools" / "src" / "backup.rs"
 
 
 def exclude_prefixes_of(text: str) -> list[str]:
@@ -614,7 +614,7 @@ def seal_exclude(why: str) -> int:
 #    **「加密换库可回滚」这条目标判据的唯一物理载体** —— 但它此前**没有任何判据**：
 #    被删了、坏了、还是三天前就不动了，都没人知道。
 # 判据三条（都很便宜）：存在 / age ≤ N 天 / 抽 3 个 parquet 能真读（不扫全量 sha —— 38GB 扫不起）。
-COLD_BACKUP = Path("G:/A-data_snapshots/_lake_crypto_pre_rebuild_20261028")
+COLD_BACKUP = DEST / "_lake_crypto_pre_rebuild_20261028"   # 盘符唯一来源 = 上方 DEST（门禁 D1）
 COLD_MAX_AGE_DAYS = 30
 
 

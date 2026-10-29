@@ -714,7 +714,7 @@ def f8_raw_not_less_than_lake(root: Path, rep: Report) -> None:
     该字段缺失 ⇒ **FAIL**（判据无法成立 ≠ 通过；重跑 `加密事实层.py --plan` 生成）。
     """
     inv = None
-    for cand in (Path(r"E:\A-data\_state\加密事实层_期望清单.json"),
+    for cand in (ROOT / "_state" / "加密事实层_期望清单.json",   # 盘符唯一来源 = 路径.py（门禁 D1）
                  root.parent / "_state" / "加密事实层_期望清单.json"):
         try:
             inv = json.loads(cand.read_text(encoding="utf-8"))
@@ -888,7 +888,7 @@ def f10_symbol_gap_declared(root: Path, rep: Report) -> None:
     frozen_from = "2026-10-27"
     try:
         frozen_from = str(json.loads(
-            (Path(r"E:\A-data\_state\加密事实层_基线冻结.json"))
+            (ROOT / "_state" / "加密事实层_基线冻结.json")        # 盘符唯一来源 = 路径.py（门禁 D1）
             .read_text(encoding="utf-8")).get("frozen_from") or frozen_from)
     except Exception:                                            # noqa: BLE001
         pass
@@ -1292,7 +1292,11 @@ def self_test() -> int:
                              "delta": 998, "planned": 10, "served": 10,
                              "minus_symbols": 1, "lake_frozen_day": True,
                              "gap_reason": [{"symbol": "XUSDT", "reason": "partial",
-                                             "evidence": "Z:\不存在\XUSDT.klines.5m.gz.meta"}],
+                                             # 🔴 用 r"" 而不是普通串：`Z:\不存在\X…` 里的 `\X`
+                                             #    是无效转义 ⇒ SyntaxWarning 会顶掉门禁「结论」列
+                                             #    （2026-10-29 门禁实测：文本完整性 R1 + 未定义名检查
+                                             #    两处都被这一行带噪；夹具要表达的是"路径不存在"，不需要转义）。
+                                             "evidence": r"Z:\不存在\XUSDT.klines.5m.gz.meta"}],
                              "detail": "fixture: 证据不存在"})
         p.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
 

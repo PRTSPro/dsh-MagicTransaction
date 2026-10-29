@@ -121,6 +121,8 @@ from lakedb import lake_attach                                           # noqa:
 import sys as _sys_pin                                                # noqa: E402
 _sys_pin.path.insert(0, str(Path(__file__).resolve().parent.parent))  # scripts\v2
 from 路径 import harden_tempfile as _harden_tmp                       # noqa: E402
+from 路径 import FACT_ROOT as _FACT_ROOT                              # noqa: E402
+#   ↑ 盘符唯一来源（门禁「跨盘一致性」D1：除 `路径.py` 外不许出现 `D:/A-data/...` 字面量）
 _TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E402
 
 
@@ -1893,8 +1895,8 @@ def c6b_check(con, rep: Report) -> None:
 # 允许的不等（**只有这两种**，且必须与差异台账对得上）：
 #   `day_source.conflict_kind` ∈ {raw_fuller, raw_only} ⇒ 业务层比事实层**多**行（raw 更全），
 #   差值必须等于 `_state/source_conflicts.json` 里该单元的 delta；其余任何不等 ⇒ FAIL 并点名。
-FACT_CRYPTO = Path(r"D:/A-data/fact/crypto")
-DAY_SOURCE = Path(r"D:/A-data/fact/crypto/_state/day_source.parquet")
+FACT_CRYPTO = _FACT_ROOT / "crypto"                                  # 盘符唯一来源 = 路径.py（门禁 D1）
+DAY_SOURCE = FACT_CRYPTO / "_state" / "day_source.parquet"
 CONFLICTS = FACT_CRYPTO / "_state" / "source_conflicts.json"
 
 

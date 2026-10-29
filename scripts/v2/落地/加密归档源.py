@@ -2850,8 +2850,12 @@ def self_test() -> int:
 
         _c = _mk_db()
         # 既有行：与回补要插的 (AAAUSDT, 2026-01-01 00:00) **同键**，但费率/标记价不同
-        _c.execute("INSERT INTO funding VALUES "
-                   "('AAAUSDT', TIMESTAMP '2026-01-01 00:00:00', 0.0005, 99.0, 'binance')")
+        # 🔴 2026-10-29（会话接手轮）：`_mk_db()` 建的是 **v2 的 9 列** funding
+        #    （`FUNDING_DDL` 后来加了 `src/rebuildable/is_gap/src_diff`），而这里原来是
+        #    5 值位置式 INSERT ⇒ BinderException「table funding has 9 columns but 5 values
+        #    were supplied」。**位置式 INSERT 一律带显式列名**（与门禁 R5 同一条纪律）。
+        _c.execute("INSERT INTO funding (symbol, funding_time, funding_rate, mark_price, source) "
+                   "VALUES ('AAAUSDT', TIMESTAMP '2026-01-01 00:00:00', 0.0005, 99.0, 'binance')")
         _st1, _rd1 = land_funding_backfill(_c, _FakeHttp(), ["AAAUSDT"], today=_td,
                                            fetch=_fetch_year)
         chk("回补：8 个年块各取 1 次 ⇒ files=8、units=8", (_st1["files"], _st1["units"]), (8, 8))

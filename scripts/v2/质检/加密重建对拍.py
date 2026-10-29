@@ -27,7 +27,10 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-ROOT = Path("E:/A-data")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))          # scripts\v2
+from 路径 import ROOT as _ROOT, FACT_ROOT as _FACT_ROOT                  # noqa: E402
+#   ↑ 盘符唯一来源（门禁「跨盘一致性」D1：除 `路径.py` 外不许出现 `E:/A-data`、`D:/A-data/...` 字面量）
+ROOT = _ROOT
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
 REBUILD = ROOT / "scripts" / "v2" / "落地" / "加密重建.py"
 COMMAND = "加密重建对拍"
@@ -42,7 +45,7 @@ def months_of(_text: str = "") -> list[str]:
     解析不到就判红是 fail-closed 的正确姿势，但这里改成**直接问权威**：事实层目录）。
     取法 = 扫 `fact/crypto/<dataset>[/<freq>]/<YYYY-MM>/` 的月份目录并集。
     """
-    fact = Path("D:/A-data/fact/crypto")
+    fact = _FACT_ROOT / "crypto"
     out = set()
     if not fact.is_dir():
         return []

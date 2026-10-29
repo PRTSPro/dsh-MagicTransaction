@@ -2504,19 +2504,29 @@ def case_CRYPTOFACT01_fact_layer_selftest() -> list:
     等于**判据写了从不执行**（本仓栽过四次：原始层质检自检 / 因子域 --full / 日志自检 / 日更机械自检）。
     本用例离线跑两边自检并断言 rc=0 + 通过数，任何一边退化都会在这里变红。
     """
+    import re
     import subprocess
     rows = []
-    for label, path, want in (
-        ("CRYPTOFACT-01a 加密事实层 --self-test（26 例：清洗复用/口径/上界/时间格式）",
-         LANDING / "加密事实层.py", "自检：26 通过 / 0 失败"),
-        ("CRYPTOFACT-01b 加密事实层质检 --self-test（F0 13 例夹具负例）",
-         QC / "加密事实层质检.py", "F0 判据自检：13 通过 / 0 失败"),
+    # 🔴 2026-10-29（会话接手轮，IMP-20261029-09 假红）：原来断言的是**硬编码通过数**
+    #    （"自检：26 通过" / "F0 判据自检：13 通过"）。加用例是好事，但加一条就假红一次
+    #    ⇒ 判据把"进步"报成"失败"，人就会开始忽略它。
+    #    改法：断言 **模式 + 下限** —— 必须 `N 通过 / 0 失败` 且 `N >= 下限`。
+    #    这样：① 加用例 → 绿（N 变大）；② 删/禁用例 → **红**（N 掉到下限以下）；
+    #          ③ 出现任一失败 → 红（"0 失败"不成立）。判据的射程没变松。
+    for label, path, pat, floor in (
+        ("CRYPTOFACT-01a 加密事实层 --self-test（下限 26 例：清洗复用/口径/上界/时间格式）",
+         LANDING / "加密事实层.py", r"自检：(\d+) 通过 / 0 失败", 26),
+        ("CRYPTOFACT-01b 加密事实层质检 --self-test（下限 13 例：F0 夹具负例）",
+         QC / "加密事实层质检.py", r"F0 判据自检：(\d+) 通过 / 0 失败", 13),
     ):
         r = subprocess.run([sys.executable, str(path), "--self-test"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace")
         txt = ((r.stdout or "") + (r.stderr or "")).strip()
-        rows.append((label, r.returncode == 0 and want in txt,
-                     (txt.splitlines()[-1][:120] if txt else "无输出")))
+        m = re.search(pat, txt)
+        n_ok = int(m.group(1)) if m else -1
+        rows.append((label, r.returncode == 0 and n_ok >= floor,
+                     f"{n_ok} 例（下限 {floor}）/ rc={r.returncode}｜"
+                     + (txt.splitlines()[-1][:100] if txt else "无输出")))
     # 负例：两个动作互斥 ⇒ 必须 bad_args（rc=2），不许"跑了一个、另一个静默忽略"
     r = subprocess.run([sys.executable, str(LANDING / "加密事实层.py"), "--plan", "--verify"],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")

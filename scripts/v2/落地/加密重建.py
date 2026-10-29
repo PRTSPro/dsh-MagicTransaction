@@ -286,7 +286,7 @@ DEFAULT_CONFLICTS = DEFAULT_FACT_ROOT / "_state" / "source_conflicts.json"
 #: 「旧库 = 495,650 / 2,232,957」—— 旧库根本没有这两张表。
 #: ⇒ 纪律：**「当前在役库」与「冻结基线」是两个不同的东西**，基线必须写死物理目录，
 #:   **不许**经 `LAKES[key]` 取（那个 key 会随切库漂移）。可用 `--baseline-lake` 覆盖（临时对拍别处）。
-BASELINE_LAKE_DIR = Path(r"E:/A-data/_old_ducklake_crypto_20261028")
+BASELINE_LAKE_DIR = _路径.ROOT / "_old_ducklake_crypto_20261028"   # 盘符唯一来源 = 路径.py（门禁「跨盘一致性」D1）
 #: 旧库 key（**仅供人读的标签**，不再用于取路径）
 OLD_KEY = "crypto"
 #: v2 在连接里的别名（**故意不叫 crypto**：DuckLake 的元数据 schema 名由别名派生，
