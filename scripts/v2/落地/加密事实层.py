@@ -1393,6 +1393,10 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
             continue
         for d in missing:
             res["raw_unservable"][unit_key((ds, fq, d.isoformat()))] = str(ident)
+            # ⚠️ 与另一处（"载荷到此为止"）一样，平行集合要记全：单值字典会互相覆盖，
+            #    而 `planned` 扣减与"账本留痕"（F9）都需要**全部** ident。
+            res.setdefault("raw_unservable_idents", set()).add(
+                (ds, fq or "", d.isoformat(), str(ident)))
         # 🔴 `planned` 只算**原始层真能答的** ident-日（2026-10-30 第三次同型修正）：
         #    原来在拿到 `raw_replay_units` **之前**就把 `want_days` 全记成 planned ⇒
         #    那些"分片半截/端点对不上、根本答不了"的 ident 也进了分母 ⇒ `served < planned`
@@ -1429,6 +1433,10 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                 if window_mode == "clipped" and "未覆盖" in _m and "窗口起点" in _m:
                     for d in sel:
                         res["raw_unservable"][unit_key((ds, fq, d))] = ident
+                        # ⚠️ 单值字典会互相覆盖（同一 (档,日) 的多个 ident 撞同一个 key）
+                        # ⇒ 平行集合保留**全部** ident，供 `planned` 精确扣减（F7）。
+                        res.setdefault("raw_unservable_idents", set()).add(
+                            (ds, fq or "", str(d), ident))
                     log(f"    · {ident} {sel[0]}~{sel[-1]}：原始层载荷到此为止 ⇒ raw_unservable")
                     return -1
                 raise
@@ -1666,7 +1674,15 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
         # 🔴 Lead 2026-10-28 批：`--raw-wins-always` 允许"raw 更少也照写"，
         #    但**必须在 `_meta` 与冲突账本里留痕**（写清这次是以 raw 为准、与基线不同、差多少），
         #    否则就是静默的"用更少的数据覆盖更多"。
-        planned_n = len(day_planned.get(day) or ())
+        # 🔴 2026-10-29（F7 转绿）：**`planned` 要扣掉 `raw_unservable`** —— 那些 ident
+        #    是"原始层载荷到此为止"（分片真的答不了这一天，例：`PREDICTUSDT` 分片首行 09:00
+        #    而窗口从 00:00 起）。它们已在 `raw_unservable` 里**点名可数**，不该再算进
+        #    completeness 分母 —— 否则 `served < planned` 会把"原始层答不了"误报成
+        #    "我们声称更全却没服务"。用 `unit_key()` 比，别手拆字符串（`fq` 空时是 `-`）。
+        _uns = {_id for (_ds2, _fq2, _d2, _id)
+                in (res.get("raw_unservable_idents") or set())
+                if _ds2 == ds and _fq2 == (fq or "") and _d2 == str(day)}
+        planned_n = len((day_planned.get(day) or set()) - _uns)
         served_n = len(day_served.get(day) or ())
         # 🔴 诊断日志（Lead 2026-10-30 选 B）：打出 `planned − served` 的 ident 差集，
         #    并给每个 ident 标出它的**覆盖状态**——
@@ -1796,6 +1812,16 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
             if doc is not None:
                 out.append((day, int(doc.get("rows") or 0), str(doc.get("sha256") or ""),
                             str(doc.get("source_kind") or "")))
+    # 🔴 2026-10-29（F9 转绿）：**"原始层答不了"的日也必须逐条进账本**。
+    #    实测：`kline/5m` 的 `2026-10-13/14/15` 重做时「解析 0 个回放单元 / 0 行」，
+    #    这些日**根本不进 `day_rows`** ⇒ 落盘循环一轮都不跑 ⇒ 账本没条目、`_meta` 也不动，
+    #    而 `emit_day_source` 按 `_raw_covered`（原始层有分片）判 `raw_short` ⇒ **两边对不上**（F9 红）。
+    #    这些 ident 的错误已经在 `raw_unservable` 里点名可数，这里只是**让账本也留痕**。
+    for (_ds3, _fq3, _d3, _id3) in sorted(res.get("raw_unservable_idents") or set()):
+        if _ds3 != ds or _fq3 != (fq or "") or _d3 in day_rows:
+            continue
+        _add_conf(conflicts, seen, ds, fq, _d3, "raw_short", 0, None,
+                  f"原始层载荷到此为止（{_id3} 等）⇒ 解析 0 行、**保留基线**")
     con.execute(f"DROP TABLE IF EXISTS {stage}")
     return out
 
@@ -1856,10 +1882,16 @@ def symbol_gap_reasons(ds: str, fq: str, day: str, missing: list[str]) -> list[d
                 continue
             w = _cover_window(meta)
             if w is not None and w[0] <= day <= w[1]:
-                break                          # 有完整分片却说取不到 —— 不归因于此（交 F10 报"归因不了"）
+                # 🔴 2026-10-29：**有完整分片却说取不到** —— 归因不到通道侧（是产出问题）。
+                #    这里必须**仍然出一条**：原来用 `break` 跳出 `for`，而 Python 的
+                #    `break` 会**跳过 `for...else` 的 `else`** ⇒ 该标的直接消失
+                #    ⇒ 返回列表比入参短 ⇒ 账本 `gap_reason` 条数不足 ⇒ F10 判红
+                #    （实测 `taker_ratio/2026-10-21`：minus_symbols=3 但 gap_reason=[]）。
+                best = best or {"symbol": sym, "reason": "no_cover", "evidence": str(mp)}
+                break
             best = best or {"symbol": sym, "reason": "no_cover", "evidence": str(mp)}
-        else:
-            out.append(best or {"symbol": sym, "reason": "no_cover", "evidence": str(cand[0])})
+        # ⚠️ 无条件 append：**每个入参标的必有一条归因**（长度恒等于 `missing`）。
+        out.append(best or {"symbol": sym, "reason": "no_cover", "evidence": str(cand[0])})
     return out
 
 
@@ -2800,7 +2832,17 @@ def emit_day_source() -> dict:
                 #       不是历史盲区、也不是"取过但不够"）；
                 #     · 有分片覆盖但行数不如旧库 ⇒ `raw_short`。
                 #   ⚠️ 这一类**不许塞 accepted**（accepted 只能老板签字），必须按实情归。
-                _ck = "source_skipped" if (ds, fq, str(day)) not in _raw_covered else "raw_short"
+                # 🔴 2026-10-29（F9 根修）：**不再拿 `_raw_covered` 编 `raw_short`**。
+                #    实测 `kline/5m` 的 10-13/14/15：`_raw_covered`（来自 `--plan` 按文件
+                #    `cover` 字段写的**声称**窗口）说有覆盖，而重做时 `raw_replay_units`
+                #    （按 `.meta.chunks[*].params` 的**真实**请求窗口）返回 `missing`
+                #    ⇒ 解析 0 行 ⇒ 不进落盘循环 ⇒ 账本没条目 ⇒ 与 day_source 对不上（F9 红）。
+                #    `raw_short` 的语义是「有但**不全** ⇒ 可重取」，那需要**证据**；
+                #    只有"文件说盖过"不构成证据。⇒ 归 `source_skipped`（更诚实），并发 WARN。
+                if (ds, fq, str(day)) in _raw_covered:
+                    print(f"  ⚠ {ds}/{fq or '-'}/{day}：原始层窗口缓存声称覆盖，但账本无差异条目"
+                          f" ⇒ 归 source_skipped（账本可能漏，需重做该单元）", file=sys.stderr)
+                _ck = "source_skipped"
             # 第六类 `source_window_expired`（Lead 2026-10-30 批准）：
             #   `raw_short` 的语义是「原始层有但不全 ⇒ **可重取**」；但源侧只保留 ~30 天
             #   （crypto 30 天窗口）⇒ **早于「今天 − 30 天」的 `raw_short` 永远等不到窗口**。
