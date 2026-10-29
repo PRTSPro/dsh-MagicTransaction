@@ -179,6 +179,11 @@ STEP_WRITES: dict[str, tuple[str, ...]] = {
     "5":   ("biz",),           # ⑤派生频率落地 → ducklake_biz（5/15/30min 物化）
     "6":   ("idx",),           # ⑥指数日线 → ducklake_idx
     "6c":  ("fact",),          # ⑥c ETF 日线 → 事实层 fact/etf
+    # 🔴 2026-10-30 加（东财六族此前**没有任何日常载体**）：它们只在 03:30 的
+    #    `补拉原始层.py` 里被顺带一次，而那一轮被 etf/fut 真失败 + 3 个域预算耗尽
+    #    ⇒ **每晚都轮不到** ⇒ `em_margin` 连续空批（DEF 见 报告_每日质检_20261029 §3.10 /
+    #    2026-10-30 §3.2）。写的是 biz 湖 ⇒ 归 `ashare` 键，与 ④⑤⑦ 同域互斥，不引入新锁。
+    "6d":  ("biz",),           # ⑥d 东财数据中心六族 → ducklake_biz
     "7":   ("ind",),           # ⑦build-ind day → ducklake_ind
     "7b":  ("ind",),           # ⑦build-ind 30min → ducklake_ind
     "8a":  ("fin",),           # ⑧财务免费源日更 → ducklake_fin
@@ -369,7 +374,7 @@ PHASES = ("main", "ingest", "derive", "crypto", "cryptonight", "futures", "resea
 #:   ⚠️ 副作用与取舍：`8c` 失败时 `8d` 因硬依赖 skipped ⇒ ingest 族整轮 FAIL —— 这是**要的**
 #:   （公告日更挂了必须有人看）；旧形态"derive 次日兜底"并未真正兜住什么（8c 失败那天
 #:   派生跑的是旧数据，A5 照样红）。
-_INGEST_IDS = ("0", "1", "2", "3", "3g", "6", "6c", "8a", "8c", "8d")
+_INGEST_IDS = ("0", "1", "2", "3", "3g", "6", "6c", "6d", "8a", "8c", "8d")
 _DERIVE_IDS = ("0", "4", "5", "5g", "7", "7b", "7g", "8b", "8e", "9", "9b")
 
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
@@ -2078,6 +2083,23 @@ def build_steps(phase: str, day: str, today: str):
         # ⚠️ ⑥b 加密**已移出 main**（2026-10-14）：它现在独立成 `--phase crypto` + 每小时 Windows 任务
         #    （老板要求"频率快一点"）。留在 main 里会变成"两处各跑一遍"= 并发写同一 lake。
         ("6c",  "⑥c ETF 日线", P("落地", "ETF日更.py"), [], False, 1200),
+        # 🔴 2026-10-30 加：东财数据中心六族（两融/龙虎榜/大宗/估值/解禁/户数/分红）
+        #    **为什么必须进日更链**：这六族此前**没有任何日常载体** —— 只有 03:30 的
+        #    `补拉原始层.py` 会顺带跑一次，而实测（10-26/27/28 台账 + 10-30 复核）
+        #    那一轮每晚都是 "etf/fut 真失败 + 3 个域预算耗尽" ⇒ **eastmoney 永远排在后面轮不到**
+        #    ⇒ `em_margin` 连续 2 个交易日空批（东财质检 FAIL 1），10-29 整日七个数据集**一个都没落**。
+        #    **为什么放 17:00 而不是 03:30**：脚本对"请求日取空"有 `_day_candidates` 自动回退上一交易日
+        #    （`--no-auto-prev` 才关），而两融/龙虎榜是 **T+1 发布** ⇒ 17:00 请求 D 日会自动落到 D-1，
+        #    正好拿到昨天收盘后发布的那批 ⇒ **当天必有一份新数据、且绝不会"连续两个交易日空批"**。
+        #    **为什么不进 derive**：`ingest ∪ derive` 的去重判据（自检 ③c）只允许 "0" 重复归属；
+        #    而 17:00 这一趟已经够覆盖（01:30 再跑一遍拿到的是同一天），没必要把派生族弄脏。
+        #    ⚠️ 非关键步（crit=False）：源侧抽风只让整轮记 FAIL 的**一行**，不拖垮 ④⑤⑦ 主链。
+        #    🔴 **必须带 `--date`**：`东财落地.py` 无 `--date/--start` 直接 `bad_args` rc=2
+        #    （2026-10-30 02:29 首跑实测踩到 —— 空跑一轮、台账记 FAIL）。用 `{day}` 占位符
+        #    = **执行时**解析的事实层最新交易日（17:00 时 = 当天）⇒ 与 ①⑦ 同一口径；
+        #    脚本内部 `_day_candidates` 再回退到上一交易日拿 T+1 发布的两融。
+        ("6d",  "⑥d 东财数据中心六族",
+         P("落地", "东财落地.py") + ["--date", "{day}"], [], False, 1200),
         ("7",   "⑦指标 day", [MDT, "build-ind", "--freq", "day", "--date", "{day}"], ["5g"], True, 1800),
         ("7b",  "⑦指标 30min", [MDT, "build-ind", "--freq", "30min", "--date", "{day}"], ["7"], True, 1800),
         ("7g",  "⑦门禁 T6", [PY, str(ROOT / "scripts" / "v2" / "质检" / "run_all.py"), "--only", "T6", "--no-archive"], ["7"], True, 600),
@@ -2505,6 +2527,20 @@ def _selftest() -> int:
     ids_main = {s[0] for s in build_steps("main", "20260101", "2026-01-01")}
     need = {"1", "4", "5", "7", "8c", "9"}
     chk("main 关键步骤齐备（拉取/入库/派生/指标/公告/快照）", need <= ids_main, sorted(need - ids_main))
+
+    # ⑤c 子脚本的**必填参数**不许漏（2026-10-30 实测事故：⑥d 首跑 `bad_args` rc=2）
+    #    🔴 为什么单列：编排器的"步存在"检查抓不到"步的 argv 少一个必填旗标" ——
+    #    那种步**每一步都跑、每一步都 bad_args**，台账只有一行 FAIL，看着像源侧问题。
+    #    ⑥d 首次落地时就空跑了一轮（`东财落地.py` 无 `--date` ⇒ rc=2，0.2s）。
+    #    判据 = 每个"需要日期"的步，argv 里必须出现日期占位符/旗标。
+    _st_main = {s[0]: s for s in build_steps("main", "20260101", "2026-01-01")}
+    _need_date = {sid: need_conf for sid, need_conf in (("6d", "--date"),)}
+    _bad_date = [sid for sid, flag in _need_date.items()
+                 if sid in _st_main and flag not in _st_main[sid][2]]
+    chk("需要日期的子脚本步必须带日期旗标（⑥d→--date；漏了 ⇒ 每天 bad_args 空跑）",
+        not _bad_date, _bad_date)
+    chk("⑥d 的日期用 `{day}` 占位符（执行时解析，不是构建时写死）",
+        "{day}" in _st_main["6d"][2], _st_main["6d"][2])
 
     # ⑥ 写锁的排他性（硬约束 4 的核心判据）—— **2026-10-15 起挪进 ⑧ 组的临时 state 目录里做**。
     # 🔴 为什么挪（实测）：原实现直接操作**产线**锁 `_state\日更\.mech.lock`，而机械层每小时都在跑

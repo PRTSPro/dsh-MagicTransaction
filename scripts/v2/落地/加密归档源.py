@@ -1015,6 +1015,35 @@ def _rollback(con) -> None:
         pass
 
 
+def _upsert_unit_row(con, dataset: str, unit: _date, elapsed_ms: int) -> int:
+    """把 `(dataset, freq='', trade_date=unit)` 的 **unit 层**按**当前全量明细**重算一遍。
+
+    🔴 2026-10-30 加（C6b 层次化账本）：归档路径 `mark_units` 原来**只写 `granularity='symbol'`
+    明细、从不写 unit 行** ⇒ `加密质检` C6b 判 `unit_row_missing`。实测 3 个单元中招：
+    `funding_archive/2026-09-01`、`mark_price_archive/2026-06-01`（n2 修好 SQL 后首次真跑出来的）、
+    `metrics_5m/2026-10-27`。C6b 的不变量 = 「有明细的 `(dataset,freq,day)` 必须**恰好一条** unit 行，
+    且 `unit.rows == 明细 rows 之和`」。
+
+    ⚠️ 三条口径：
+      ① **键用 `freq=''`** —— 本路径明细行的 freq 恒为空串，C6b 按 `(dataset,freq,day)` 配对；
+         `period` 不参与配对（现存 13 条 metrics unit 行的 period 也是空串，故 unit 行统一 period=''）。
+      ② **重算而不是拿本批 `marks` 求和** —— 归档路径按预算分批（一轮只取部分符号），
+         用本批求和会写出"这轮的行数"而不是"这一天的行数"，第二次跑就把 unit 改小。
+      ③ 幂等：先删该键 unit 行再插 ⇒ 重跑不会出现 `unit_row_duplicated`。
+    """
+    con.execute("DELETE FROM import_log WHERE dataset=? AND freq='' AND trade_date=? "
+                "AND granularity='unit'", [dataset, unit])
+    con.execute(
+        "INSERT INTO import_log (" + ", ".join(IMPORT_LOG_COLS) + ") SELECT "
+        "dataset, '', '', '', '', trade_date, sum(rows), 'ok', ?, ?, 'unit' "
+        "FROM import_log WHERE dataset=? AND freq='' AND trade_date=? AND granularity='symbol' "
+        "GROUP BY dataset, trade_date",
+        [int(elapsed_ms), _utcnow(), dataset, unit])
+    return con.execute(
+        "SELECT coalesce(sum(rows), 0) FROM import_log WHERE dataset=? AND freq='' "
+        "AND trade_date=? AND granularity='unit'", [dataset, unit]).fetchone()[0]
+
+
 def mark_units(con, dataset: str, period: str, unit: _date, marks: list,
                elapsed_ms: int) -> None:
     """批量写 `import_log`（**一个单元 = 一次事务**；`marks = [(symbol, rows, status), …]`）。
@@ -1046,6 +1075,8 @@ def mark_units(con, dataset: str, period: str, unit: _date, marks: list,
                 + ", ".join(IMPORT_LOG_COLS) + " FROM _mark_df")
         finally:
             con.unregister("_mark_df")
+        # 🔴 同一事务内补 unit 层（见 `_upsert_unit_row` docstring；C6b 不变量）
+        _upsert_unit_row(con, dataset, unit, elapsed_ms)
         con.execute("COMMIT")
     except Exception:
         _rollback(con)
@@ -1784,15 +1815,23 @@ def fill_mark_price_rows(con, month: _date, rows: list) -> dict:
                 f"AND date_trunc('hour', f.funding_time) = m.ts "
                 f"WHERE f.funding_time >= ? AND f.funding_time < ? AND {bad_pred} "
                 f"AND f.symbol IN (SELECT DISTINCT symbol FROM _mp)", [m0, m1]).fetchone()[0]
-            con.execute(
+            _sql_patched = (
                 "CREATE OR REPLACE TEMP TABLE _patched AS "
                 "SELECT f.symbol, f.funding_time, f.funding_rate, "
                 "  CASE WHEN " + bad_pred + " THEN m.mp ELSE f.mark_price END AS mark_price, "
-                "  f.source " + _qsel +
+                # 🔴 **`_qsel` 与 `FROM` 之间必须有一个空格**（2026-10-30 实测事故）：
+                #    `_qsel` = `", f.src, …, f.src_diff"` **不带尾空格** ⇒ 拼成
+                #    `… f.src_diffFROM funding f` ⇒ DuckDB `Parser Error: syntax error at or near "f"`。
+                #    为什么自检当时没抓到：旧夹具是 **5 列**（没有那四列）⇒ `_qsel == ""`，
+                #    `"  f.source "` 自带尾空格 ⇒ 语法碰巧成立（**只测到了退化路径 = 假绿**）。
+                #    ⇒ 现口径：拼好整句先过 `_sql_keyword_glue`（纯文本守卫，任何列形状都能红），
+                #    再执行；自检 ⑳ 用**带四列**的形状做正例、用本次事故串做负例。
+                "  f.source" + _qsel + " " +
                 "FROM funding f LEFT JOIN _mp m ON f.symbol = m.symbol "
                 "  AND date_trunc('hour', f.funding_time) = m.ts "
                 "WHERE f.funding_time >= ? AND f.funding_time < ? "
-                "  AND f.symbol IN (SELECT DISTINCT symbol FROM _mp)", [m0, m1])
+                "  AND f.symbol IN (SELECT DISTINCT symbol FROM _mp)")
+            con.execute(_sql_patched, [m0, m1])
             bad_after = con.execute(
                 "SELECT count(*) FROM _patched WHERE mark_price IS NULL "
                 "OR NOT isfinite(mark_price) OR mark_price <= 0").fetchone()[0]
@@ -2743,6 +2782,64 @@ def self_test() -> int:
             fill_mark_price_rows(_c, _date(2025, 9, 1), []),
             {"staged": 0, "filled": 0, "still_bad": 0, "rows": 0, "no_match": 0})
         _c.close()
+
+        # ── 🔴 **v2 形状**回归（2026-10-30 事故 DEF-20261030-01 的针对性判据）───────
+        #    事故：P4.3 给 funding 加了 `src/rebuildable/is_gap/src_diff` 四列后，
+        #    `_patched` 的 SELECT 用 `"  f.source" + _qsel` 拼接，而 `_qsel` **不带尾空格**
+        #    ⇒ 拼出 `… f.src_diffFROM funding f` ⇒ `Parser Error: syntax error at or near "f"`。
+        #    为什么上面那组没抓到：旧夹具是 **5 列** ⇒ `_qsel == ""` ⇒ `"  f.source "` 的
+        #    尾空格兜住了 ⇒ **只测了退化路径（假绿）**。
+        #    ⇒ 本组用**9 列**（v2 真形状）跑同一条写路径：少一个空格就必红。
+        _c2 = _duck.connect(":memory:")
+        _c2.execute("CREATE TABLE funding (symbol VARCHAR, funding_time TIMESTAMP, "
+                    "funding_rate DOUBLE, mark_price DOUBLE, source VARCHAR, "
+                    "src VARCHAR, rebuildable BOOLEAN, is_gap BOOLEAN, src_diff VARCHAR)")
+        _c2.execute("INSERT INTO funding VALUES "
+                    "('AAAUSDT', TIMESTAMP '2025-09-01 00:00:00', 0.0001, NULL, 'binance-vision',"
+                    " 'lake_baseline', TRUE, FALSE, ''),"
+                    "('AAAUSDT', TIMESTAMP '2025-09-01 08:00:00', 0.0001, 101.0, 'binance',"
+                    " 'raw', TRUE, TRUE, 'raw_short')")
+        _r2 = fill_mark_price_rows(_c2, _date(2025, 9, 1), [
+            ("AAAUSDT", datetime(2025, 9, 1, 0, 0), 111.0)])
+        chk("🔴 v2 形状（9 列）下 _patched SQL 能解析并补 1 行（`_qsel` 少空格即在此必红）",
+            (_r2["filled"], _r2["rows"], _r2["still_bad"]), (1, 2, 0))
+        chk("🔴 v2 形状下四个质量标记列原样保留（DELETE+INSERT 不许把它们抹成 NULL）",
+            _c2.execute("SELECT src, rebuildable, is_gap, src_diff FROM funding "
+                        "WHERE mark_price = 101.0").fetchone(),
+            ("raw", True, True, "raw_short"))
+        chk("v2 形状下 NULL 标记价被补成归档值",
+            _c2.execute("SELECT mark_price FROM funding WHERE mark_price = 111.0").fetchone()[0],
+            111.0)
+        _c2.close()
+
+        # ── 🔴 C6b 层次化账本回归（2026-10-30：归档路径原来**只写明细、从不写 unit 行**）──
+        #    实测中招 3 个单元：funding_archive/2026-09-01、mark_price_archive/2026-06-01、
+        #    metrics_5m/2026-10-27 ⇒ 加密质检 C6b 一直 FAIL（计数 3）。
+        #    判据三条：① 恰好 1 条 unit 行；② unit.rows == **全部**明细之和（不是本批）；
+        #    ③ 重跑幂等（不出 unit_row_duplicated、不改行数）。
+        _c3 = _duck.connect(":memory:")
+        _c3.execute(IMPORT_LOG_DDL.strip())
+        _du = _date(2026, 9, 1)
+        mark_units(_c3, "unitprobe", "1M", _du,
+                   [("AAAUSDT", 3, "ok"), ("BBBUSDT", 4, "ok")], 11)
+        mark_units(_c3, "unitprobe", "1M", _du, [("CCCUSDT", 5, "ok")], 12)   # 第二批（模拟预算分批）
+        _nu = _c3.execute("SELECT count(*) FROM import_log WHERE dataset='unitprobe' "
+                          "AND granularity='unit' AND freq=''").fetchone()[0]
+        _usum = _c3.execute("SELECT sum(rows) FROM import_log WHERE dataset='unitprobe' "
+                            "AND granularity='unit'").fetchone()[0]
+        _dsum = _c3.execute("SELECT sum(rows) FROM import_log WHERE dataset='unitprobe' "
+                            "AND granularity='symbol'").fetchone()[0]
+        chk("🔴 C6b：archive unit 行**恰好 1 条**（freq=''）", _nu, 1)
+        chk("🔴 C6b：unit.rows == 明细之和（**两批累加** 3+4+5；只算本批会得 5/9）",
+            (_usum, _dsum), (12, 12))
+        mark_units(_c3, "unitprobe", "1M", _du, [("CCCUSDT", 5, "ok")], 13)   # 幂等重跑
+        chk("🔴 C6b：重跑不产生 unit_row_duplicated",
+            _c3.execute("SELECT count(*) FROM import_log WHERE dataset='unitprobe' "
+                        "AND granularity='unit'").fetchone()[0], 1)
+        chk("🔴 C6b：重跑后 unit.rows 仍是 12（幂等，不被本批改小）",
+            _c3.execute("SELECT sum(rows) FROM import_log WHERE dataset='unitprobe' "
+                        "AND granularity='unit'").fetchone()[0], 12)
+        _c3.close()
     except ImportError:                                                   # noqa: BLE001
         ok = False
         print("  ✗ 无法 import duckdb ⇒ mark_price 写库判据**没跑**（不许静默通过）")
