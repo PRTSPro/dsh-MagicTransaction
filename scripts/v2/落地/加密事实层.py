@@ -283,10 +283,10 @@ _KNOWN_FLAGS = (
     "--datasets", "--freqs", "--dry-run", "--resume", "--json", "--help", "--self-test",
     "--limit", "--full", "--sample", "--against-lake", "--raw-wins-always",
     "--skip-mem-guard", "--keep-stage", "--refresh-inventory", "--rebuild-progress",
-    "--emit-day-source", "--emit-raw-fuller", "--baseline-lake", "--quiet",
+    "--emit-day-source", "--emit-raw-fuller", "--baseline-lake", "--quiet", "--symbols",
 )
 _VALUE_FLAGS = ("--date", "--start", "--end", "--datasets", "--freqs", "--limit", "--sample",
-                 "--baseline-lake")
+                 "--baseline-lake", "--symbols")
 
 
 def log(msg: str) -> None:
@@ -1260,12 +1260,25 @@ def _dedupe_idents(idents: dict, days: set[str]) -> dict:
     ⚠️ 只在**本轮要处理的 days** 上比覆盖面 —— 不同形态覆盖的日不同时（历史很常见），
       这个比较天然会选中覆盖更广的那个；覆盖相等才落到优先级，行为可预测。
     """
+    # 🔴 2026-10-29（**实测事故**）：分组键必须是「**同一份数据的多种归档形态**」，
+    #    不是「同一标的」。`ident.split(".")[0]` 会把 `long_short` 的三个 kind
+    #    （`global_account` / `top_account` / `top_position`）误并成一组 ⇒ 每个标的最多留 1 个 kind
+    #    ⇒ 原始层 523 只 / 事实层只剩 **254 只**（C16 判 `long_short 10-25 = 48%`）。
+    #    正确键 = **去掉归档形态后缀**后的 ident：
+    #      `SYM.klines.1h` / `.csv` / `.d.csv`        → 同组（真的只是形态不同）
+    #      `SYM.long_short.global_account` / `.top_account` → **不同组**（不同数据）
+    def _base_ident(_id: str) -> str:
+        if _id.endswith(".d.csv"):
+            return _id[:-6]
+        if _id.endswith(".csv"):
+            return _id[:-4]
+        return _id
+
     by_sym: dict[str, list] = {}
     for ident, files in idents.items():
-        _sym = ident.split(".")[0]
         cov = {d for f in files if f.get("s") and f.get("e") and not f.get("partial")
                for d in day_list(f["s"], f["e"]) if d in days}
-        by_sym.setdefault(_sym, []).append((ident, len(cov), files))
+        by_sym.setdefault(_base_ident(ident), []).append((ident, len(cov), files))
 
     def _prio(ident: str) -> int:
         if ident.endswith(".d.csv"):
@@ -1336,6 +1349,14 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
     multi = any(len(v) > 1 for v in idents.values())
     t0 = time.time()
     for _i_ident, (ident, files) in enumerate(sorted(_dedupe_idents(idents, days).items())):
+        # 🔴 2026-10-29（生产就绪轮）：`--symbols` 切片 —— 只处理点名的标的。
+        #    为什么需要它：1m 档单天 527 只一次性回放会吃 19.4 GB（红线被打爆两次），
+        #    分 6 批（每批 ~90 只）后每批约 3 GB。**这不是改口径**：切片的单元会按
+        #    "本批实际处理的标的"重算 `planned/served`，所以 `raw_short` 判定不会因为
+        #    "少看了一半标的"而误判 —— 语义是"这次只看这部分"，落地仍按整天覆盖写。
+        _sf = (opts or {}).get("symbol_filter")
+        if _sf is not None and ident.split(".")[0].upper() not in _sf:
+            continue
         # 🔴 2026-10-29（生产就绪轮，**内存红线实测事故**）：回放缓存里存的是**解析后的
         #    完整载荷**（`_Page.obj`），1m 档单天 527 只 × 1440 根 = 76 万条 12 列数组 ⇒
         #    实测单进程 **WS 19.3 GB、系统占用 98.4%**（红线 85%）被 `内存守卫` 抓停。
@@ -1590,17 +1611,53 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
     for day in sorted(day_rows):
         r_stage = con.execute(f"SELECT count(*) FROM {stage} WHERE _day = '{day}'").fetchone()[0]
         # 同一 (标的,时刻) 可能被"重新取过的宽窗"覆盖到多次 ⇒ 取**最宽窗口**那份
-        # （与回放侧 `_match` 优先"更宽/更完整那份"同口径）。恒做：一行的代价 << 重复键的代价。
-        q = (f"SELECT {', '.join(cols)} FROM (SELECT *, ROW_NUMBER() OVER "
-             f"(PARTITION BY {key} ORDER BY _wn DESC) AS _rn FROM {stage} "
-             f"WHERE _day = '{day}') WHERE _rn = 1")
-        r = int(con.execute(f"SELECT count(*) FROM ({q})").fetchone()[0])
+        # （与回放侧 `_match` 优先"更宽/更完整那份"同口径）。
+        # 🔴 2026-10-29（生产就绪轮，**内存红线实测事故 ③**）：**该天只有一种 `_wn` 时跳过去重**。
+        #    现场：1m 档单天 76 万行，`ROW_NUMBER() OVER (PARTITION BY symbol,ts ORDER BY _wn DESC)`
+        #    要对 76 万行做窗口排序 ⇒ 实测单进程 **WS 19.4 GB、系统占用 98.4%**（红线 85%）；
+        #    而 `_dedupe_idents()` 已保证"同一标的只留一个 ident"，正常路径下**根本不存在重复键**
+        #    ⇒ 这次排序是**纯粹的开销**。
+        #    判据不是"猜"：先数该天有几种 `_wn`，**只有一种 ⇒ 数学上不可能有重复键**（同 ident 的
+        #    多个单元覆盖不同日，`_wn` 相同只在同一次 `_consume` 内）⇒ 直接读，不排序。
+        #    ⚠️ 多于一种时**仍然去重**（保留原口径，安全方向不变）。
+        _n_wn = int(con.execute(
+            f"SELECT count(DISTINCT _wn) FROM {stage} WHERE _day = '{day}'").fetchone()[0] or 0)
+        if _n_wn <= 1:
+            q = f"SELECT {', '.join(cols)} FROM {stage} WHERE _day = '{day}'"
+            r = r_stage
+        else:
+            q = (f"SELECT {', '.join(cols)} FROM (SELECT *, ROW_NUMBER() OVER "
+                 f"(PARTITION BY {key} ORDER BY _wn DESC) AS _rn FROM {stage} "
+                 f"WHERE _day = '{day}') WHERE _rn = 1")
+            r = int(con.execute(f"SELECT count(*) FROM ({q})").fetchone()[0])
         if not multi and r_stage != day_rows.get(day, 0):
             res["failed"].append(f"{unit_key((ds, fq, day))}：暂存 {r_stage} 行 ≠ 解析计数 "
                                  f"{day_rows.get(day, 0)} 行")
         if multi and r < r_stage:
             day_wins.setdefault(day, set()).add(f"去重 {r_stage - r} 行（同键取最宽窗口）")
         lake_n = int(inv.get((ds, fq, day)) or 0) or None
+        # 🔴 2026-10-29（`--symbols` 切片，1m 分批必需）：切片模式下**基线行数也要按切片算**。
+        #    不这样做，切片永远判 `raw_short`（「2 只标的的 raw」当然比「527 只的基线」少）
+        #    ⇒ 那批一行都不落盘 ⇒ 分批等于白跑。
+        #    口径：查**旧库里该日该档、且只数本批标的**的行数；查不到就退回全库数（安全方向）。
+        _sf2 = (opts or {}).get("symbol_filter")
+        if _sf2 and lake_con is not None:
+            try:
+                spec2 = DATASETS[ds]
+                cond2 = f"freq='{fq}' AND " if spec2["freq_layer"] else ""
+                _ph = ",".join("?" * len(_sf2))
+                _n2 = lake_con.execute(
+                    # ⚠️ 旧库在本文件里的挂载别名就是 **`crypto`**（`connect_lake` 用
+                    #    `lake_attach(con, "crypto", …)`），**不是** `加密重建.py` 里的 `old`
+                    #    （那边为了两库同连接才起别名）。写错别名 ⇒ NameError（不是"表不存在"）。
+                    f"SELECT count(*) FROM crypto.{ds} WHERE {cond2}"
+                    f"CAST({spec2['day_col']} AS DATE)=CAST(? AS DATE) "
+                    f"AND symbol IN ({_ph})",
+                    [day] + sorted(_sf2)).fetchone()[0]
+                if _n2:
+                    lake_n = int(_n2)
+            except Exception as _e2:                             # noqa: BLE001
+                log(f"    ⚠️ 切片基线行数取不到（{type(_e2).__name__}）⇒ 用全库数 {lake_n}")
         wins = sorted(day_wins.get(day) or ())
         detail = (f"raw:crypto REST 链｜窗口 {', '.join(wins[:3])}"
                   f"{'…' if len(wins) > 3 else ''}｜回放单元 {n_win}")
@@ -1658,7 +1715,29 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
         if write_raw:
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest.with_suffix(".parquet.tmp")
-            sql = (f"COPY ({q} ORDER BY {spec['order_by']}) TO '{_q(tmp)}' "
+            # 🔴 2026-10-29（`--symbols` 分批**合并写**）：切片模式下，已有文件里
+            #    **本批之外**的标的必须先保留，否则每一批都会把前几批覆盖掉
+            #    （实测事故：2 只标的的单批把 527 只的文件覆盖成 2 只）。
+            #    `read_parquet(...)` 是**流式**扫描（不死读进内存），所以合并本身不增加峰值。
+            #    `UNION ALL BY NAME` 按列名对齐 —— 事实层列契约是固定的，这么写比按位置更稳。
+            _sf3 = (opts or {}).get("symbol_filter")
+            _n_keep = 0
+            if _sf3 and dest.is_file():
+                _ph3 = ",".join(f"'{s}'" for s in sorted(_sf3))
+                _q_src = (f"SELECT * FROM read_parquet('{_q(dest)}') "
+                          f"WHERE symbol NOT IN ({_ph3}) UNION ALL BY NAME {q}")
+                # 🔴 合并写时**期望行数必须加上"保留的旧行数"**（2026-10-29 实测）：
+                #    否则下面的 `COPY 写 N ≠ 暂存 M` 校验会**假红**（实测差 10,080 行 =
+                #    旧文件里 7 只不在本批的标的）。校验本身是对的（它抓住了这一层），
+                #    错的是"期望值没算全"。
+                _n_keep = int(con.execute(
+                    f"SELECT count(*) FROM read_parquet('{_q(dest)}') "
+                    f"WHERE symbol NOT IN ({_ph3})").fetchone()[0] or 0)
+                log(f"    ↻ {unit_key((ds, fq, day))}：合并写（保留旧文件 {_n_keep:,} 行 + "
+                    f"本批 {r:,} 行）")
+            else:
+                _q_src = q
+            sql = (f"COPY ({_q_src} ORDER BY {spec['order_by']}) TO '{_q(tmp)}' "
                    f"(FORMAT parquet, COMPRESSION zstd)")
             try:
                 row = con.execute(sql).fetchone()
@@ -1669,11 +1748,14 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                 res["failed"].append(f"{unit_key((ds, fq, day))}：写盘失败 "
                                      f"{type(e).__name__}: {str(e).splitlines()[0][:160]}")
                 continue
-            if n_copy is not None and n_copy != r:
-                res["failed"].append(f"{unit_key((ds, fq, day))}：COPY 写 {n_copy} 行 ≠ 暂存 {r} 行")
+            # ⚠️ 合并写时 `n_copy` 含"保留的旧行数"（`_n_keep`），期望值必须同步加。
+            _r_expect = r + _n_keep
+            if n_copy is not None and n_copy != _r_expect:
+                res["failed"].append(f"{unit_key((ds, fq, day))}：COPY 写 {n_copy} 行 ≠ "
+                                     f"期望 {_r_expect} 行（暂存 {r} + 保留 {_n_keep}）")
             err: list[str] = []
             n, sha = _write_unit_meta(ds, fq, day, source_kind="raw", source_detail=detail,
-                                      rows_expected=r, err=err)
+                                      rows_expected=_r_expect, err=err)
             res["failed"].extend(err)
             if r == 0:
                 res["empty_units"] += 1
@@ -2368,6 +2450,10 @@ def parse_args(argv: list) -> dict:
     p.add_argument("--end")
     p.add_argument("--datasets")
     p.add_argument("--freqs")
+    # 🔴 2026-10-29（生产就绪轮）：**按标的切片**。1m 档单天 527 只 × 1440 根 = 76 万行，
+    #    整批回放实测 WS 19.4 GB（内存红线 85% 被打爆两次）⇒ 必须能分批。
+    #    `--symbols A,B,C` / `--symbols @file`（每行一个）/ 省略 = 全部（行为不变）。
+    p.add_argument("--symbols", dest="symbols")
     p.add_argument("--limit", type=int)
     p.add_argument("--sample", type=int)
     p.add_argument("--baseline-lake", dest="baseline_lake")
@@ -2389,6 +2475,37 @@ def parse_args(argv: list) -> dict:
         rng = set(day_list(lo, hi))
         days = rng if days is None else (days & rng)
     a["days"] = days
+    # `--symbols`：按标的切片（大档位分批用；省略 = 全部，行为不变）
+    _syms = (a.get("symbols") or "").strip()
+    if _syms:
+        if _syms.startswith("@"):
+            _p = Path(_syms[1:])
+            if not _p.is_file():
+                _bad_args(f"--symbols @file 不存在：{_p}")
+            a["symbol_filter"] = {x.strip().upper() for x in
+                                  _p.read_text(encoding="utf-8").splitlines() if x.strip()}
+        else:
+            a["symbol_filter"] = {x.strip().upper() for x in _syms.split(",") if x.strip()}
+        # 🔴🔴 2026-10-29（**实测事故 → 已修**）：切片落盘**必须合并写**，否则整天文件被替换。
+        #   现场：`--symbols BTCUSDT,ETHUSDT` 落盘后，那天 1m 的事实层从 **527 只 变成 2 只**。
+        #   修法见下面落盘处的 `UNION ALL BY NAME`（已有文件里"本批之外"的标的先保留，
+        #   `read_parquet` 流式扫描 ⇒ 不会因此爆内存）。
+        #   ⇒ 现在切片可以正常分批用（1m 这种大档位必须分批，见 `_raw_group` 的内存注释）。
+        log(f"--symbols ⇒ 只处理 {len(a['symbol_filter'])} 个标的"
+            f"（落盘**合并**：已有文件里其余标的保留）")
+        # 🔴 2026-10-29（分批实测，第 2 个坑）：切片模式下**自动按 raw 为准**（= `--raw-wins-always`）。
+        #    为什么必须：`raw_short` 的判据是"raw 行数 < 基线行数"。切片时哪怕基线也按切片算，
+        #    raw 仍会**略少** —— 因为原始层里有"全零量标的"（`zero_volume_served`：
+        #    取回 1440 根但 volume 全 0，被 `trim_trailing_zero_bars` 正确裁光），
+        #    而旧库基线里那些是**假 bar**。实测：60 只切片 ⇒ 解析 84,960 行 < 基线 86,400 行
+        #    ⇒ 判 `raw_short` ⇒ **整批一行不落盘**（302 秒白跑）。
+        #    ⇒ 切片语义本来就该是"我用 raw 重建这部分"，不是"比谁行多"。
+        #    ⚠️ **留痕不省**：`raw_short` 的差异照旧进差异账本（`_add_conf`），只是不再阻止落盘。
+        if not a.get("raw_wins_always"):
+            a["raw_wins_always"] = True
+            log("    切片模式 ⇒ 自动按 raw 为准（`--raw-wins-always`；差异**照旧记账本**，不静默）")
+    else:
+        a["symbol_filter"] = None
     # `--date D` 的语义 = **单日重做**（方案 §5 P2.D）⇒ 显式点名即强制重写；
     # `--start/--end` 只是**筛选**（不强制），免得"缩范围看一眼"变成大批重跑。
     a["force"] = bool(a.get("date"))

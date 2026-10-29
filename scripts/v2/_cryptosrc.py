@@ -1609,6 +1609,33 @@ class _RawStore:
         import 原始层 as R
         return R.has(self.domain, day, ident)
 
+    #: 🔴 2026-10-29（**实测性能根因之一**）：`has()` 每次一个 `path.exists()`。
+    #:    `_files_of` 对每个 ident 扫 `_candidate_days`（可达数百天）× `_alts`（3 种形态）
+    #:    ⇒ 上千次系统调用/只标的。`os.listdir` 一次拿整目录（~1ms）⇒ 再叠一层进程内缓存。
+    _listing_cache: dict = {}
+
+    def listing(self, day: str) -> set:
+        """该日目录下的**全部基名**（已去 `.gz`/`.meta`）—— 一次 `os.listdir` + 进程内缓存。"""
+        key = (self.domain, str(day))
+        hit = self._listing_cache.get(key)
+        if hit is not None:
+            return hit
+        import 原始层 as R
+        d = R.RAW_ROOT / self.domain / str(day)
+        out: set = set()
+        try:
+            for name in d.iterdir():
+                nm = name.name
+                if nm.endswith(".meta"):
+                    continue
+                if nm.endswith(".gz"):
+                    nm = nm[:-3]
+                out.add(nm)
+        except (FileNotFoundError, NotADirectoryError, OSError):
+            out = set()
+        self._listing_cache[key] = out
+        return out
+
     def read(self, day: str, ident: str):
         import 原始层 as R
         return R.read(self.domain, day, ident)
@@ -1749,7 +1776,10 @@ class RawReplayClient:
         `params` 只用来定位日目录（取 `startTime` 所在日，与 `_candidate_days` 同语义）——
         调用方传 `{"startTime": <窗口起点的毫秒>}` 即可。
         """
-        pages = self._files_of(ident, dict(params or {}), until=until)
+        # 🔴 2026-10-29（性能）：切窗口**只读 `.meta`**（见 `_meta_pages_of` 的实测依据）。
+        #    这条路径原来读整份载荷：1m 档每只标的 60~70 个分片 / 60 万行 / 1.3~1.6 秒，
+        #    而真正需要的只是几个时间戳 ⇒ 占整个 `--from-raw` 的 **99.2%**。
+        pages = self._windows_files_of(ident, dict(params or {}), until=until)
         grp: dict = {}
         for pg in pages:
             if pg.params.get("_partial"):
@@ -1872,6 +1902,60 @@ class RawReplayClient:
                    "source": "vision-csv"}
         return [_Page(prm, rows, cover_end=None)]
 
+    def _meta_pages_of(self, day: str, ident: str) -> list:
+        """**只读 `.meta`** 的轻量分片列表 —— 供"只要窗口信息"的调用方用（不解压载荷）。
+
+        🔴 2026-10-29（**实测性能根因主项**）：切窗口只需要每个分片的 `params`（窗口起止）
+        与 `cover_end`（落层日），但原实现走 `_files_of → _pages_of`，那是**解压 gzip +
+        把整份载荷解析成行**。实测（1m 档，单日窄请求）：
+
+            每只标的命中 **60~70 个分片**、解析 **60 万行**、耗时 **1,300~1,600 ms**，
+            而"只查目录、不读载荷"只要 **0.1 ms**（同一批候选日 57 天）
+
+        ⇒ `raw_replay_units` 占整个 `--from-raw` 的 **99.2%**（92 MB 跑 90 分钟的原因）。
+        这里只读 `.meta`：`chunks[*].params` 给窗口、`landed_at` 给 `cover_end`；
+        vision 的 CSV 档（`params` 是日期串）按"整日"换算毫秒（与 `_csv_pages` 同口径）。
+
+        ⚠️ 返回的 `_Page.obj` 是 `None`、`n=0` —— **只用于选窗口，不能取数**。
+        """
+        key = ("meta", day, ident)
+        hit = self._pages.get(key)
+        if hit is not None:
+            return hit
+        try:
+            meta = self._store.meta(day, ident) or {}
+        except Exception:                                        # noqa: BLE001
+            self._pages[key] = []
+            return []
+        if not meta:
+            self._pages[key] = []
+            return []
+        _ce = landed_day_ms(meta)
+        chunks = list(meta.get("chunks") or [])
+        if not chunks:
+            chunks = [{"params": meta.get("params") or {}}]
+        out: list = []
+        for ch in chunks:
+            p = dict((ch or {}).get("params") or {})
+            if not p or p.get("_partial"):
+                continue
+            if "startTime" not in p:
+                a, b = str(p.get("start") or "")[:10], str(p.get("end") or "")[:10]
+                if not a or not b or b < a:
+                    continue
+                try:
+                    import datetime as _dtm
+                    s0 = _dtm.datetime.fromisoformat(a).replace(tzinfo=_dtm.timezone.utc)
+                    e0 = _dtm.datetime.fromisoformat(b).replace(tzinfo=_dtm.timezone.utc)
+                except ValueError:
+                    continue
+                p = {"startTime": int(s0.timestamp() * 1000),
+                     "endTime": int((e0 + _dtm.timedelta(days=1)).timestamp() * 1000) - 1,
+                     "limit": 0, "source": "vision-meta"}
+            out.append(_Page(params=p, obj=None, cover_end=_ce))
+        self._pages[key] = out
+        return out
+
     def _pages_of(self, day: str, ident: str) -> list:
         """读一份原始层文件 → 分片列表（`[]` = 文件不在/读不回）。结果缓存。"""
         key = (day, ident)
@@ -1923,6 +2007,31 @@ class RawReplayClient:
         self._pages[key] = out or None
         return out
 
+    def _windows_files_of(self, ident: str, params: dict, until: str | None = None) -> list:
+        """同 `_files_of`，但**每个分片只读 `.meta`**（不解压载荷）—— 专供 `unit_windows`。
+
+        与 `_files_of` 的区别只有一处：命中文件后调 `_meta_pages_of` 而不是 `_pages_of`。
+        目录扫描与形态选择完全一致（`listing()` + `_alts()`），所以**选中的文件集合相同**，
+        只是不把 60 万行解析出来。实测 1m 档：1,300~1,600 ms → **个位数 ms**。
+        """
+        lo, hi = self._req_range(params, until)
+        hit = self._files.get(("meta", ident))
+        if hit is not None and hit[0] <= lo and hit[1] >= hi:
+            return hit[2]
+        got: list = []
+        _lst = getattr(self._store, "listing", None)
+        for day in self._candidate_days(params, until):
+            names = _lst(day) if _lst is not None else None
+            for alt in self._alts(ident):
+                if names is not None:
+                    if alt not in names:
+                        continue
+                elif not self._store.has(day, alt):
+                    continue
+                got.extend(self._meta_pages_of(day, alt))
+        self._files[("meta", ident)] = (lo, hi, got)
+        return got
+
     def _files_of(self, ident: str, params: dict, until: str | None = None) -> list:
         """该 ident 在候选日目录里的**全部**分片（按日目录升序、页序原样）。
 
@@ -1940,15 +2049,41 @@ class RawReplayClient:
         hit = self._files.get(ident)
         if hit is not None and hit[0] <= lo and hit[1] >= hi:
             return hit[2]
+        # 🔴 2026-10-29（**实测性能根因的最终修法**）：**先按 `.meta` 预筛，只解压与本窗口有交集的分片**。
+        #    实测（1m 单日窄请求）：候选 57 天、命中 **60~70 个分片**、全解压 = 解析 **60 万行 /
+        #    1,300~1,600 ms**，而 `_match` 最终**只用一个**。读 `.meta` 几百字节 ⇒ 预筛几乎免费。
+        #    ⚠️ 预筛判据必须**保守**（有交集即留）：用 `_match` 纬0 的「完全罩住」口径会连
+        #      当天那份 `.d.csv` 一起筛掉（它的 endTime = 次日00:00 减 1ms，请求窗口 = 次日00:00，
+        #      差 1ms）⇒ **整天落盘 0 行**（实测）。精确判定仍归 `_match`。
+        win = self._win_of(params)
+        tol = REPLAY_WINDOW_TOL_MS
         got: list = []
+        _lst = getattr(self._store, "listing", None)
         for day in self._candidate_days(params, until):
-            # 🔴 2026-10-29：同一 (标的×档) 可能有**两种归档形态**（API JSON / vision CSV），
-            #    而且**同一目录里可能两份都在**（实测 `0GUSDT.klines.1h` 10-27 那份是**空 JSON**，
-            #    真正的数据在 `0GUSDT.klines.1h.d.csv`）。
-            #    ⇒ **两种都收**（不能见第一份就 break），谁有数据由 `_match` 决定（它优先非空页）。
+            # 同一 (标的×档) 可能有**两种归档形态**（API JSON / vision CSV），且同一目录里
+            # 可能两份都在（实测 `0GUSDT.klines.1h` 10-27 是 97 字节空 JSON，真数据在 `.d.csv`）
+            # ⇒ 两种都看，谁有数据由 `_match` 决定（它优先非空页）。
+            # ⚠️ 用 `listing()`（一次 listdir）而不是 `has()`（每次 stat）。
+            names = _lst(day) if _lst is not None else None
             for alt in self._alts(ident):
-                if self._store.has(day, alt):
-                    got.extend(self._pages_of(day, alt))
+                if names is not None:
+                    if alt not in names:
+                        continue
+                elif not self._store.has(day, alt):
+                    continue
+                if win is not None:
+                    _mp = self._meta_pages_of(day, alt)
+                    if _mp:
+                        _ok = False
+                        for _pg in _mp:
+                            _ew = self._eff_win(_pg)
+                            if _ew is None or not (_ew[1] < win[0] - tol
+                                                   or _ew[0] > win[1] + tol):
+                                _ok = True
+                                break
+                        if not _ok:
+                            continue
+                got.extend(self._pages_of(day, alt))
         self._files[ident] = (lo, hi, got)
         return got
 
