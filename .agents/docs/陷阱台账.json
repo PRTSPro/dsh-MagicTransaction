@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-10-28",
+ "seeded_at": "2026-10-29",
  "entries": {
   "0c3b3ffb5923": {
    "title": "已知陷阱（历史踩过，勿重蹈）",
@@ -2650,6 +2650,56 @@
    "judge": "apps/live_crypto/tests/test_bars_cache.py",
    "review_due": "2027-02-25",
    "note": "DEF-20261028-07：入参 None ⇒ 每轮 BadArgs，testnet 停摆 20 分钟；T9p 为回归"
+  },
+  "e97f02c475f1": {
+   "title": "🚨 裸 `except: pass` + 未定义名 = **假绿**：所有判据全绿，只有「未定义名检查」抓到（2026-10-29 实测，会话接手轮）",
+   "line": 2593,
+   "kind": "header",
+   "status": "FIXED",
+   "carrier": "scripts/v2/落地/加密事实层.py",
+   "judge": "未定义名检查",
+   "review_due": "2027-02-26",
+   "note": "模块级补 import datetime as _dt + 裸 except 拆成「只 FileNotFoundError 允许安静、其余打点名告警」；自证 = 工作区\\会话接手_20261029\\_emit_day_source_对拍.py（重出与备份逐字节同 sha 3d0f19647247…，22,961 单元、七类分布逐类相等）。同族第二例（自检夹具 5 值位置式 INSERT 撞 9 列 funding）由门禁「落地脚本回归」CRYPTO-04 看住。"
+  },
+  "cb015bfd8cec": {
+   "title": "程序**没崩**、rc=0、`--emit-day-source` 正常产出 22,961 行；",
+   "line": 2601,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-26",
+   "note": null
+  },
+  "adeab7e6f800": {
+   "title": "`加密事实层质检` F0~F11 **全 PASS**（F9 判据恰好把 `source_skipped` 排除在\"逐条同步\"之外）；",
+   "line": 2602,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-26",
+   "note": null
+  },
+  "269bec45c20c": {
+   "title": "`加密质检` C15/C15b 全绿（它们比的是行数与内容摘要，**不比分类**）；",
+   "line": 2603,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-26",
+   "note": null
+  },
+  "3d2c20fa092c": {
+   "title": "**唯一抓到它的是门禁「未定义名检查」**（AST 级、不运行）。",
+   "line": 2604,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-02-26",
+   "note": null
   }
  }
 }
