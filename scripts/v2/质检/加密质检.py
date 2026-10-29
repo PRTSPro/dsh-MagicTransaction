@@ -2119,7 +2119,92 @@ def c15b_content(con, rep: Report, *, days: int = C15B_DAYS) -> None:
                 f"要追历史只能看 `内容指纹.py` 的基线链（它是唯一记录历史摘要的地方）")
 
 
-# ---------------------------------------------------------------- C7 标的覆盖
+# ---------------------------------------------------------------- C16 逐日逐档标的覆盖率
+#
+# 🔴 2026-10-29（DEF-20261029-05，运维复查）：**C1~C15b 全都看不出"某天只覆盖了 60% 标的"**。
+#    实测（v2）：10-27 的 1m 只有 292/522、1h 333/522；10-23 的 1h/4h/8h 只有 11/8/4；
+#    统计族 10-23 `open_interest` 98/525。而既有判据全绿：
+#      · C7/C12a 看**末根 bar 时间戳**（水位），几十只缺标的也能"新鲜"；
+#      · C3 看「整天缺失·从未尝试」的**存量条数**（13,055 已 accepted，且口径让它持平）；
+#      · C15/C15b 比**两层一致**——两边一起缺时天然全绿（一致地缺 = 假绿）。
+#    ⇒ 必须有一条判据直接问："这一天、这一档，究竟有多少只标的？"
+#
+# 口径（写死，别改）：
+#   · **参考基数 = `symbol_meta` 的标的数**（当前在册/可交易口径，一次查询；不随行情漂移）；
+#   · **逐 (dataset, freq, day)** 数 `distinct symbol`，day ∈ 近 `C16_DAYS` 天且 **< UTC 今天**
+#     （当天永远不完整 ⇒ 判它没有意义，也会制造噪音）；
+#   · 任一 (档,日) 低于 `C16_MIN_RATIO` ⇒ 红（**宽限期内先 WARN**，见 `C16_GRACE_UNTIL`）。
+#   · 统计族（funding/open_interest/long_short/taker_ratio）**同等对待** —— 它们有 30 天墙，
+#     漏一天就永久不可再生，比 kline 更急。
+C16_DAYS = 7
+C16_MIN_RATIO = 0.90
+#: 宽限期（IMP-20261029-13 的做法：新判据先 WARN 两周，免得一上线就把门禁打红到没人看）。
+#: 到期后同一条件转 **FAIL**。改这个日期 = 推迟一条判据生效，要有理由。
+C16_GRACE_UNTIL = "2026-11-12"
+
+
+def c16_day_coverage(con, rep: Report, *, days: int = C16_DAYS,
+                     min_ratio: float = C16_MIN_RATIO,
+                     grace_until: str = C16_GRACE_UNTIL) -> None:
+    """C16：**逐日逐档标的覆盖率**（近 N 天，含统计族）。"""
+    import datetime as _d16
+    try:
+        ref = int(con.execute("SELECT count(*) FROM symbol_meta").fetchone()[0] or 0)
+    except Exception as exc:                                  # noqa: BLE001
+        rep.add("C16", "逐日逐档标的覆盖率", "SKIP",
+                f"读不到 symbol_meta（{type(exc).__name__}）—— 参考基数取不到，判据不成立")
+        return
+    if ref <= 0:
+        rep.add("C16", "逐日逐档标的覆盖率", "SKIP", "symbol_meta 为空 ⇒ 参考基数 0，判据不成立")
+        return
+    today = _d16.datetime.now(_d16.timezone.utc).date()
+    win = [(today - _d16.timedelta(days=i)).isoformat() for i in range(1, days + 1)]
+    # (dataset, freq, ts 列)；统计族 freq 记 ''（与 day_source 口径一致）
+    spec = [("kline", f, "ts") for f in ("1m", "5m", "15m", "30m", "1h", "4h", "8h", "1d")]
+    spec += [("funding", "", "funding_time"), ("open_interest", "", "ts"),
+             ("long_short", "", "ts"), ("taker_ratio", "", "ts")]
+    bad, checked = [], 0
+    for ds, fq, ts in spec:
+        where_f = " AND freq=?" if fq else ""
+        for d in win:
+            params = [d] + ([fq] if fq else [])
+            try:
+                n = int(con.execute(
+                    f"SELECT count(DISTINCT symbol) FROM {ds} "
+                    f"WHERE CAST({ts} AS DATE)=CAST(? AS DATE){where_f}", params).fetchone()[0] or 0)
+            except Exception as exc:                          # noqa: BLE001
+                bad.append((ds, fq, d, -1, f"查不动:{type(exc).__name__}"))
+                continue
+            checked += 1
+            if n < min_ratio * ref:
+                bad.append((ds, fq, d, n, ""))
+    if checked == 0:
+        rep.add("C16", "逐日逐档标的覆盖率", "SKIP", "窗口内没有可查的 (档,日) —— 不是通过")
+        return
+    severe = [b for b in bad if b[3] < 0]
+    low = sorted([b for b in bad if b[3] >= 0], key=lambda b: b[3])
+    detail_core = (f"参考基数 {ref} 只（symbol_meta）｜窗口近 {days} 天（不含 UTC 今天）｜"
+                   f"阈值 {min_ratio:.0%}｜已查 {checked} 个 (数据集×档,日)")
+    if not bad:
+        rep.add("C16", f"逐日逐档标的覆盖率（近 {days} 天）", "PASS",
+                detail_core + f"；**全部达标**（最低 {min(b[3] for b in low) if low else ref} 只）")
+        return
+    ex = "; ".join(f"{ds}{('/' + fq) if fq else ''} {d}: {n} 只 = {100.0 * n / ref:.0f}%"
+                   for ds, fq, d, n, why in low[:5])
+    if severe:
+        ex += "; " + "; ".join(f"{ds}{('/' + fq) if fq else ''} {d}: {why}" for ds, fq, d, _, why in severe[:2])
+    overdue = today.isoformat() >= grace_until
+    status = "FAIL" if overdue else "WARN"
+    rep.add("C16", f"逐日逐档标的覆盖率（近 {days} 天）", status,
+            f"**{len(bad)} 个 (数据集×档,日) 低于 {min_ratio:.0%}**；{detail_core}；例：{ex}；"
+            f"修：① 先把原始层该日该档取全（`加密日更.py --raw-only --freqs <档> --start/--end`）；"
+            f"② 再 `加密事实层.py --from-raw --date <日>` 强制重做该单元（**注意上界预筛会用不完整元数据低估**）；"
+            f"③ 最后 `加密重建.py --load-day <日>` 重载。"
+            f"根因与优先级见 `工作区\\缺陷单\\20261029-05\\缺陷单.md`。"
+            f"⚠️ 语义边界：本判据只证明「近 {days} 天够不够全」，**不证明历史够全**；"
+            f"统计族源侧只留 ~30 天 ⇒ 过期不可再生。"
+            + ("" if overdue else f"（宽限期内先 WARN，{grace_until} 起转 FAIL）"))
+
 
 # ---------------------------------------------------------------- C7 标的覆盖
 
@@ -3603,6 +3688,10 @@ def main(argv: list) -> int:
     # C12b 只看"末根 bar 日 vs 账本最新 trade_date"，看不见"账本说落了 N 行、库里只有 M 行"。
     rep.step("c14_ledger_lake", c14_ledger_lake, con, rep,
              cid="C14", cname="账本↔库 逐日行数对账")
+    # C16（2026-10-29，DEF-20261029-05）：**逐日逐档标的覆盖率** —— C1~C15b 全部看不见
+    #   "某天只覆盖 60% 标的"（C7 看水位、C3 看整天存量、C15 比两层一致 ⇒ 一致地缺 = 全绿）。
+    rep.step("c16_day_coverage", c16_day_coverage, con, rep,
+             cid="C16", cname="逐日逐档标的覆盖率")
     if online:
         rep.step("c8_online", c8_online, con, rep, symbols, seed, funding_n,
                  cid="C8", cname="抽样对拍")
