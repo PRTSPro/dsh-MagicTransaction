@@ -2391,6 +2391,14 @@ def cmd_audit(con, args) -> int:
             n_db += int(con.execute(
                 f"SELECT count(DISTINCT ({f_expr}, CAST({spec.ts} AS DATE))) "
                 f"FROM {V2_ALIAS}.{t} WHERE is_gap").fetchone()[0])
+        # 🔴 2026-10-29（会话接手轮）：另一半的 **族范围** 漏了 `metrics_5m`。
+        #    上面 `n_db` 扫的是 `QUALITY_TABLES`（**6 张**：kline + funding/open_interest/
+        #    long_short/taker_ratio + **metrics_5m**），而这里 UNION 只写了 **5 张** ⇒
+        #    `metrics_5m` 那 13 个 (档,日) 的 is_gap 只进左边不进右边 ⇒ 恒差 13、B1-3 恒红。
+        #    实证（2026-10-29 `--audit --month 2026-09`）：v2 21,082 vs day_source 21,069（差 13），
+        #    而 `day_source` 全量也是 21,082 ⇒ **数据是对的，判据两侧族范围不一致**（第 41 种形态）。
+        #    ⇒ 补 `metrics_5m`，让"同一范围"这四个字真的成立（这是修判据，不是放宽：
+        #      补完仍然要求两边**逐条相等**，只是不再拿 6 张表去比 5 张表）。
         n_ds_scope = int(con.execute(
             "WITH u AS ("
             "  SELECT 'kline' AS ds, freq AS f, CAST(ts AS DATE) AS d FROM {v}.kline GROUP BY 1,2,3"
@@ -2398,6 +2406,7 @@ def cmd_audit(con, args) -> int:
             "  UNION SELECT 'open_interest', '', CAST(ts AS DATE) FROM {v}.open_interest GROUP BY 1,2,3"
             "  UNION SELECT 'long_short', '', CAST(ts AS DATE) FROM {v}.long_short GROUP BY 1,2,3"
             "  UNION SELECT 'taker_ratio', '', CAST(ts AS DATE) FROM {v}.taker_ratio GROUP BY 1,2,3"
+            "  UNION SELECT 'metrics_5m', '', CAST(ts AS DATE) FROM {v}.metrics_5m GROUP BY 1,2,3"
             ") SELECT count(*) FROM u JOIN day_source g ON g.dataset = u.ds AND g.freq = u.f "
             "  AND g.day = u.d WHERE g.conflict_kind IS NOT NULL AND g.conflict_kind <> ''"
             .format(v=V2_ALIAS)).fetchone()[0])
