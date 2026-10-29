@@ -98,13 +98,41 @@ def check_verify():
     return {"ok": ok, "rc": p.returncode, "fail_lines": fails[:6], "elapsed_s": round(el, 1)}
 
 
+def _engine_validity_csv():
+    """导出一份**全库** `is_valid` CSV（B3-4 用）。失败返回 None（⇒ 该组仍会 SKIP，不判绿）。
+
+    🔴 2026-10-29：Rust 侧 `md_tools crypto funding-validity` **已实现**（源码在
+    `scripts/md_tools/src/crypto.rs::cmd_funding_validity`，判据 = `sim_core::crypto::funding_row_valid`
+    —— 与引擎 `load_funding` **同一个函数**）。此前一直 SKIP 只是因为**二进制是旧版本**
+    （源码 00:02 / 二进制 00:10，而函数是之后加的）⇒ `build.py build --release` 增量 11 秒即可。
+    CSV 是全库的；`--audit` 已改为**窗口内对拍**（窗口外行数如实报出），所以三个月共用一份。
+    """
+    exe = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
+    if not exe.is_file():
+        log("  ⚠ md_tools.exe 不存在 ⇒ B3-4 仍会 SKIP")
+        return None
+    out = WORK / "_engine_validity.csv"
+    # 盘符唯一来源 = `路径.py::FACT_ROOT`（事实层在 **D 盘**，不是 ROOT 旁边）
+    from 路径 import FACT_ROOT
+    fund_dir = FACT_ROOT / "crypto" / "funding"
+    p, _el = run([str(exe), "crypto", "funding-validity",
+                  "--funding", str(fund_dir), "--out", str(out), "--json"], timeout=1800)
+    if p.returncode != 0 or not out.is_file():
+        log(f"  ⚠ 引擎 is_valid 导出失败 rc={p.returncode} ⇒ B3-4 仍会 SKIP")
+        return None
+    return out
+
+
 def check_audit(months=("2020-03", "2023-06", "2026-09")):
     """C 组：`--audit` 三个月，要 PASS 23 / FAIL 0 / SKIP 0。"""
     out = []
+    eng = _engine_validity_csv()
     for m in months:
-        p, el = run([PY, str(V2 / "落地" / "加密重建.py"), "--audit", "--month", m,
-                     "--baseline-lake", BASE], timeout=1800)
-        # 用 2026-09 的引擎 CSV（B3-4 需要）；其余月没有就 SKIP（记为不达标）
+        cmd = [PY, str(V2 / "落地" / "加密重建.py"), "--audit", "--month", m,
+               "--baseline-lake", BASE]
+        if eng is not None:
+            cmd += ["--engine-validity", str(eng)]
+        p, el = run(cmd, timeout=1800)
         line = [ln for ln in (p.stdout or "").splitlines() if "小结" in ln]
         out.append({"month": m, "rc": p.returncode,
                     "summary": line[-1].strip() if line else "(无小结行)",

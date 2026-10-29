@@ -2666,10 +2666,16 @@ def cmd_audit(con, args) -> int:
                 if i_v is None:
                     rec("B3-4", False, f"引擎 CSV 缺 is_valid 列（实得 {cols}）")
                 else:
-                    diff = [r for r in rows
-                            if mine.get((str(r[i_sym]), str(r[i_t]))) != bool(r[i_v])]
+                    # ⚠️ 2026-10-29：CSV 可能是**全库**（`--funding` 传整个目录时）——
+                    #    原逻辑拿 CSV 全部行去比 `mine`（只有本窗口）⇒ 窗口外每行都会
+                    #    `None != bool(...)` ⇒ **假红**。改成只在窗口内比，并报"窗口外行数"。
+                    _in_win = [(r, (str(r[i_sym]), str(r[i_t]))) for r in rows]
+                    _in_win = [(r, k) for r, k in _in_win if k in mine]
+                    _n_out = len(rows) - len(_in_win)
+                    diff = [r for r, k in _in_win if mine[k] != bool(r[i_v])]
                     rec("B3-4", not diff,
-                        f"与引擎逐行对拍 {len(rows)} 行：不一致 {len(diff)} 行"
+                        f"与引擎逐行对拍 {len(_in_win)} 行（CSV 共 {len(rows)} 行、"
+                        f"窗口外 {_n_out} 行不计）：不一致 {len(diff)} 行"
                         + ("" if not diff else f" 例 {diff[:3]}"))
             except Exception as exc:                             # noqa: BLE001
                 rec("B3-4", False, f"对拍失败 {type(exc).__name__}: {exc}")
