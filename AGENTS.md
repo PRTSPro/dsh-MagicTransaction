@@ -112,15 +112,15 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 
 - **业务层 biz**：事实层 parquet（D 盘 `fact\1min\`）→ 复权入库（`build-biz`）→ 5/15/30min 物化 + 日K + 视图。
 - **指数 `ducklake_idx`**：**19 只 = 9 宽基 + 10 中证行业**，腾讯免费源日更；`md_tools status` 的 `index_db` 行。
-- **加密 `ducklake_crypto_v2`**（独立成域，不与 A 股混合；🔴 2026-10-28 P4 已切库：键仍 `crypto`、目录 = v2，旧库改名 `_old_ducklake_crypto_20261028` 只读保留（读取须 `OVERRIDE_DATA_PATH true`）；目录名唯一来源 = `路径.py::lake_dir()`）：9 张表 = `kline` / `funding` / `open_interest` /
-  `long_short` / `taker_ratio` / `symbol_meta` / `import_log` / `fingerprint_log` / `metrics_5m`（归档源 5m 统计族）；落地 = `scripts\v2\落地\加密日更.py`
-  （**日更 ⑥b 步**）；查询 = `md_tools crypto status|query|overview`（**水位按逐标的覆盖率分位报**：`新鲜/总` + `中位落后(h)` + `p90`，不用全库 `max(ts)`）；质检 = `加密质检.py`（C1~C10）；
-  `md_tools status` 的 `crypto` 行（**只报不判** —— 加密与 A 股故障域不串线）。
-  🔴 **节奏（2026-10-20 老板令）：每小时机械只落原始层**（`--phase crypto` = **只有 c1 `--raw-only`**，不碰 duckdb）；**入库/归档/质检在 23:00 的 `--phase cryptonight`**
-  （n1 `--from-raw` 全档 8 档 / n2 归档源 / n3 质检；与 `crypto` **同锁键** ⇒ 两条链互斥）；代价：**库里当天最多落后 1 天**；判据 = `--self-test` ⑬b/⑬c/⑬d。
-  🔴 **2026-10-28 起：业务层重建、加密写链冻结** —— `cryptonight` 被**暂停硬闸**挡住（`_state\日更\暂停_cryptonight.json`，until 2026-11-30；
-  查 `日更机械.py --pause-status`，判据 = `日更自动化体检` ⑨）；**旧库全程只读**（不写/不 compaction/不 DDL），原始层 c1 每小时照常；新库 v2 验收后切换。
-  > 冻结与重建正本 = `工作区\加密业务层重建_20261028\方案_20261028.md`；演进（预算/水位/C3 两桶/逐标的水位缺口/增量窗口，2026-10-14~17）→ `.agents/docs/加密域数据源与完整性.md` §8 §15。
+- **加密 `ducklake_crypto_v2`**（独立成域，不与 A 股混合；🔴 2026-10-28 P4 已切库：键仍 `crypto`、目录 = v2，旧库改名 `_old_ducklake_crypto_20261028` **只读保留**（读取须 `OVERRIDE_DATA_PATH true`）；目录名唯一来源 = `路径.py::lake_dir()`）：**11 张表** = `kline` / `funding` / `open_interest` /
+  `long_short` / `taker_ratio` / `symbol_meta` / `import_log` / `fingerprint_log` / `metrics_5m` / **`daily_universe`** / **`funding_effective`**；**6 张事实表（kline + 5）各带 `src`/`rebuildable`/`is_gap`/`src_diff`**（口径 = 台账，见 docs）；
+  落地 = `scripts\v2\落地\加密日更.py`（原始层）+ `加密事实层.py`（事实层 + 台账）+ `加密重建.py`（业务层 v2）—— **七步入库顺序见技能 `crypto-cli`，漏 ②`--plan`/④`--emit-day-source` 会被拒写**；
+  查询 = `md_tools crypto status|query|overview`（**水位按逐标的覆盖率分位报**：`新鲜/总` + `中位落后(h)` + `p90`，不用全库 `max(ts)`；并打印**当前指向哪个库**）；质检 = `加密质检.py`（C1~C15b，C15b = 事实层↔业务层**内容**摘要）；`md_tools status` 的 `crypto` 行（**只报不判**）。
+  🔴 **节奏（2026-10-20 老板令）：每小时机械只落原始层**（`--phase crypto` = **只有 c1 `--raw-only`**，不碰 duckdb）；**入库/归档/质检/维护在 23:00 的 `--phase cryptonight`**
+  （n0 事实层 / n1 `--from-raw` 全档 8 档 / n2 归档源 / n3 质检 / n4 `--maintain`；与 `crypto` **同锁键** ⇒ 两条链互斥）；代价：**库里当天最多落后 1 天**；判据 = `--self-test` ⑬b/⑬c/⑬d。
+  🟢 **2026-10-29 重建收官、写链已解闸**：V1~V8 全绿（A1 差 0）· 全量重刷 **757 单元 / 9.45 亿行（与事实层差 0）** · `--maintain` 后物理文件 **1,026**；**C3 = 13,055 存量缺口已 accepted**（架构限制：c1 每小时 2 档追不上新上架，**判据不放宽**）⇒ 目标 ⑤ 改判「连续 3 天：覆盖率 ≥95% + C7/C12a/C12b 全绿 + **C3 净变化 ≤ 0**」。
+  三层落点（**动加密任何一层前先读**）：原始层 `D:\A-data\raw\crypto\` · 事实层 `D:\A-data\fact\crypto\<dataset>\[<freq>]\<YYYY-MM>\<YYYY-MM-DD>.parquet` · 台账 `_state\day_source.parquet`（**22,961 单元**，`src/rebuildable/is_gap` 唯一真源）· 期望清单 `E:\A-data\_state\加密事实层_期望清单.json`。
+  > 重建正本 = `工作区\加密业务层重建_20261028\`（方案_20261028 / 会话收尾_20261030 / 技术债结账）；演进（预算/水位/C3 两桶/逐标的水位缺口/增量窗口，2026-10-14~17）→ `.agents/docs/加密域数据源与完整性.md` §8 §15 §20。
 - **公告 `ducklake_ann`**：3 张表 = `ann_master`（唯一键 `ann_id`）/ `ann_import_log`（逐日账本 + 完整性门）/
   `ann_md_index`；落地 = `scripts\v2\落地\公告日更.py`（**日更 ⑧c 步**）+ `公告事件派生.py`（→ 投影
   `ducklake_fin.ann_forecast/ann_express/ann_disclosure`）；正文存档 = `ann_md\<YYYY>\<YYYY-MM-DD>\<ann_id>.md`；

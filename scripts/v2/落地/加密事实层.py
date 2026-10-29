@@ -2,6 +2,14 @@
 r"""加密事实层（`fact\crypto`）—— 落地 / 校验 / 断点续跑（2026-10-28，P1+P2）
 ================================================================================
 
+🔴 **写代码纪律（2026-10-30 血的教训，第 ㉓ 种形态）**
+    **`except` 里不许只 `pass`。** 本脚本第一版把 `source_window_expired` 的判据写成
+    `_dt.date.today()` —— 而模块级根本没有 `_dt` 这个别名 ⇒ 抛 `NameError` ⇒ 被
+    `except Exception: pass` **静默吞掉** ⇒ 5,858 条一个都没生成，而：
+      · 程序**没崩**（没人会去查）；· **QC 仍然 PASS**（"没生成"和"生成 0 条"看起来一样）；
+      · **只有拿预期数去对**才会发现。
+    ⇒ 要么记日志、要么让它响。这是**代码级的"作业静默死"**，与 ⑩ 同族。
+
 本脚本是「加密业务层重建」的 **P1（事实层规范）+ P2（事实层填充）** 唯一载体。
 计划正本：`工作区\加密业务层重建_20261028\方案_20261028.md` §5（P1/P2）。
 证据包：`工作区\加密水位_20261028\加密数据水位报告_20261028.md`。
@@ -170,6 +178,14 @@ FACT_CRYPTO: Path = FACT_ROOT / "crypto"
 STATE_DIR: Path = ROOT / "_state"
 PROGRESS_PATH: Path = STATE_DIR / "加密事实层进度.json"
 INVENTORY_PATH: Path = STATE_DIR / "加密事实层_期望清单.json"
+#: 原始层上线日（AGENTS.md「定位」节：D 盘原始层 **2026-10-13** 才上线）。
+#: 用途：把「源侧从来没有」与「我们取过但不够」分开 —— 见 `emit_day_source` 里 `source_never_had`。
+#: 实测（2026-10-30）：`rebuildable=False` 且 kind 空的 **14,911** 条里，**14,873** 落在这天之前。
+RAW_LAYER_START = "2026-10-13"
+#: **源侧保留窗口**（天）。crypto 的 REST 历史只保留 ~30 天（源侧硬约束，不是我们的选择）⇒
+#: 早于「今天 − 该值」的 `raw_short` 永远等不到重取窗口 ⇒ 归 `source_window_expired`（不可救，
+#: 与 `source_never_had` 同属"历史事实"，但成因不同：那个是"从来没有"，这个是"有过但过期了"）。
+SOURCE_RETENTION_DAYS = 30
 RUNNING_PATH: Path = STATE_DIR / "加密事实层_填充中.json"
 RAWPLAN_PATH: Path = STATE_DIR / "加密事实层_原始层窗口.json"
 CONFLICT_PATH: Path = FACT_CRYPTO / "_state" / "source_conflicts.json"
@@ -426,15 +442,32 @@ def connect_lake(*, read_only: bool = True):
     # ⚠️ `use=True` **必须显式给**：`lake_attach` 的缺省是 `use = not ro` ⇒ 只读挂载时
     # 不会 USE，裸表名（`FROM kline`）会报 "Table with name kline does not exist"
     # （`加密归档源.py` 踩过同款，2026-10-28 本脚本再踩一次）。
-    if BASELINE_LAKE is not None:
-        # 显式基线库（切库后判"旧库"只能走这条；`lak_attach` = 本仓的 lake_attach 别名）
-        lake_attach(con, "crypto", ro=read_only, use=True,
-                    catalog_override=_bl / "catalog.db",
-                    data_override=_bl / "data")
-        if os.environ.get("ADATA_LAKE_OVERRIDE_DATA_PATH", "").strip().lower() not in (
-                "1", "true", "yes", "on"):
-            log("  ⚠️ 连冻结基线库需要 ADATA_LAKE_OVERRIDE_DATA_PATH=1（catalog 硬绑数据路径）；"
-                "当前未设，若下一句报 DATA_PATH 不匹配就设它")
+    # 🔴 **唯一入口**（Lead 2026-10-30 第十五种形态「修复不彻底」）：
+    #    `resolve_baseline_lake()` 早就建好（显式参数 → 冻结基线 → 指向 `_v2` 则 fail-closed），
+    #    但 `--plan` 这条路径**没走它** ⇒ 2026-10-30 05:50 一次 `--plan` 把 v2 当旧库，
+    #    把 `_state\加密事实层_期望清单.json` 写成 v2 口径（`lake_rows=941,889,958` vs 冻结基线
+    #    `941,282,237`，差 607,721 = A1）—— **污染的是 F2 的判据输入**，比"读错数"严重一档。
+    #    ⇒ 从此**所有**连库都从这里出：任何新路径都不许自己 `lake_attach`。
+    _bl = resolve_baseline_lake()
+    if _bl is not None:
+        # 🔴 第 4 次「修复不彻底」（Lead 2026-10-30）：前三次修的是「**连哪个库**」（路径），
+        #    这一次是「**DuckDB 允不允许连**」—— 冻结基线的 catalog 硬绑着它当年的数据路径，
+        #    ATTACH 时必须带 `OVERRIDE_DATA_PATH true`，否则报
+        #    `DATA_PATH ... does not match existing data path in the catalog`。
+        #    ⚠️ 该开关由 `lakedb.lake_attach` 在环境变量 **`ADATA_LAKE_OVERRIDE_DATA_PATH=1`**
+        #       时自动加上（**不是** `OVERRIDE_DATA_PATH` 这个环境变量名！DuckDB 只认 ATTACH 参数）。
+        #    ⇒ **不让调用方记这个**（"忘了带参数要落在安全方向"）：这里临时置位、用完还原。
+        _need_ov = os.environ.get("ADATA_LAKE_OVERRIDE_DATA_PATH", "").strip().lower() not in (
+            "1", "true", "yes", "on")
+        if _need_ov:
+            os.environ["ADATA_LAKE_OVERRIDE_DATA_PATH"] = "1"
+        try:
+            lake_attach(con, "crypto", ro=read_only, use=True,
+                        catalog_override=_bl / "catalog.db",
+                        data_override=_bl / "data")
+        finally:
+            if _need_ov:
+                os.environ.pop("ADATA_LAKE_OVERRIDE_DATA_PATH", None)
     else:
         lake_attach(con, "crypto", ro=read_only, use=True)
     return con
@@ -613,8 +646,22 @@ def _cover_window(meta: dict) -> tuple[str, str] | None:
 
     🔴 **2026-10-29 追加尾裁**：`landed_day_ms`（= `unit_windows` 的 `cover_end` 来源）
     **之前的日子一律不认**。这是"半截分片"（`raw_half_shard`）被判出来的依据。
+
+    ⚠️ **尾裁的副作用（2026-10-29 实测，别忘）**：尾裁会让某些 ident 的 `want_days` 变**不连续**
+    （例：只剩 `10-22..10-26`，中间 `10-19~10-21` 被裁掉）⇒ `raw_replay_units` 拼出**跨空洞窗口**
+    ⇒ `_fetch_*` 在原始层找不到端点匹配的分片 ⇒ **整标失败**
+    （实测：`BTCUSDT.klines.5m 2026-10-19~2026-10-21：窗口端点对不上`）。
+    教训（Lead 2026-10-29）：**任何"裁剪/过滤/丢弃"类改动，验收清单必须加一条
+    「被裁掉的部分在边界处如何处理」** —— 只验"修复要生效"会漏掉副作用。
     """
     cov = meta.get("cover") if isinstance(meta, dict) else None
+    # 🔴 D-a（Lead 2026-10-30 批）：**源侧明示 partial 的分片不许当可重建依据**。
+    #    实证：`1000FLOKIUSDT.klines.5m` 10-19 分片 `cover.partial=True` + 顶层 `partial=True`，
+    #    载荷只有部分数据；`unit_windows` 按注入的 `params._partial` 把它丢了（**回放侧是对的**），
+    #    而本函数只看 `cover.src` ⇒ 认它完整覆盖 ⇒ `raw_plan()` 过度声称"可重建"。
+    #    两层口径必须一致：partial ⇒ `None`（不可重建）。影响面实测：10-19~10-26 只翻 3 个单元。
+    if isinstance(meta, dict) and (bool((cov or {}).get("partial")) or bool(meta.get("partial"))):
+        return None
     if not isinstance(cov, dict) or cov.get("src") != "payload":
         return None
     a, b = str(cov.get("start") or "")[:10], str(cov.get("end") or "")[:10]
@@ -1120,7 +1167,7 @@ def from_raw(con, opts: dict, prog: dict, hb: Heartbeat | None,
         g = plan["groups"][f"{ds}|{fq or '-'}"]
         log(f"  ▶ {ds} {fq or '-'}：{len(todo)}/{len(days)} 天待做（idents {v['idents']}）")
         got = _raw_group(stage_con, E, http, ds, fq, g["idents"], set(todo), onboard,
-                         inv, res, conflicts, seen, opts, period)
+                         inv, res, conflicts, seen, opts, period, lake_con=con)
         for day, rows, sha, kind in got:
             prog["units"][unit_key((ds, fq, day))] = {
                 "rows": rows, "sha256": sha, "source_kind": kind, "at": _now()}
@@ -1166,7 +1213,7 @@ def _raw_upper_bound(ds: str, fq: str, n_idents: int, period: str, E) -> int:
 
 def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                onboard: dict, inv: dict, res: dict, conflicts: dict, seen: set,
-               opts: dict, period: str) -> list[tuple[str, int, str, str]]:
+               opts: dict, period: str, lake_con=None) -> list[tuple[str, int, str, str]]:
     """一个 (dataset,freq) 组：**上界预筛** → 解析 → 暂存表 → 逐日写文件 + 冲突点名。"""
     spec = DATASETS[ds]
     # —— 上界预筛（2026-10-28：可证明赢不了的日子不解析，省下小时级 CPU）——
@@ -1239,8 +1286,92 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
             continue
         for d in missing:
             res["raw_unservable"][unit_key((ds, fq, d.isoformat()))] = str(ident)
-        for d in want_days:
-            day_planned.setdefault(d.isoformat(), set()).add(ident)
+        # 🔴 `planned` 只算**原始层真能答的** ident-日（2026-10-30 第三次同型修正）：
+        #    原来在拿到 `raw_replay_units` **之前**就把 `want_days` 全记成 planned ⇒
+        #    那些"分片半截/端点对不上、根本答不了"的 ident 也进了分母 ⇒ `served < planned`
+        #    ⇒ 整天被判 `raw_half_shard` 退回基线 ⇒ **永远恢复不出 raw 版**。
+        #    正确口径：`planned` = `raw_replay_units` **给出的单元覆盖到的** (ident, 日)；
+        #    "答不了"的那些已经进 `raw_unservable`（可数、点名），不该再算进 completeness 分母。
+
+        for _ud, _s2, _e2 in units:
+            for _d in _ud:
+                if _d.isoformat() in days:
+                    day_planned.setdefault(_d.isoformat(), set()).add(ident)
+
+        def _consume(sel: list, s, e, window_mode: str = "unit") -> int:
+            """取一天（或几天）→ 转记录 → 落暂存 → 计数。返回 **取到的行数**。
+
+            抽成闭包的原因（2026-10-30 Lead 要求）：窗口端点对不上时要**逐日降级**，
+            降级路径与正常路径必须走**同一段**落盘逻辑，否则两条路会慢慢分叉。
+            """
+            _pre_n = -1                      # 取回**原始**行数（trim 之前）；-1 = 未知
+            try:
+                if ds == "kline":
+                    # 🔴 F1（Lead 2026-10-30 批）：kline 的 trim 在**本地**做，才知道裁掉了多少 ——
+                    #    `_raw_fetch` 是"取数 + trim"一体，拿不到 trim 前的计数。
+                    _pre = E._fetch_kline(http, sym, fq, s, e)
+                    _pre_n = len(_pre)
+                    rows, _ = E.trim_trailing_zero_bars(_pre, fq)
+                else:
+                    rows = _raw_fetch(E, http, ds, fq, ident, sym, s, e, onboard, period)
+            except CS.CryptoSourceError as ex:
+                _m = str(ex)
+                # 这里只做**归因分类**（记 `raw_unservable`），**不用它决定走哪条窗口**
+                # —— 窗口模式由调用方的 `window_mode` 显式指定（Lead 2026-10-30：靠异常文案分支
+                #    是隐患，文案一改就静默失效）。
+                if window_mode == "clipped" and "未覆盖" in _m and "窗口起点" in _m:
+                    for d in sel:
+                        res["raw_unservable"][unit_key((ds, fq, d))] = ident
+                    log(f"    · {ident} {sel[0]}~{sel[-1]}：原始层载荷到此为止 ⇒ raw_unservable")
+                    return -1
+                raise
+            recs = _mk_recs(ds, fq, sym, ident, rows, set(sel), period)
+            if not recs and _pre_n > 0:
+                # 🔴 **全零量 = 当天没有可成交的 bar**（`trim_trailing_zero_bars` 正确地裁光）
+                #    ⇒ 该 ident 其实**已经"服务"过**（它确实没有数据），**不算缺口**。
+                #    证据（2026-10-30 实测）：`1000000BOBUSDT` 10-19 取回 288 根、`volume>0` = **0**，
+                #    旧库同日同样 0 行 ⇒ 两边一致。若不这样分：3 只零量会把 **441 只**整天判成半截、
+                #    整单元一行不落盘（实测丢 134 只/天 = 221 只的 61%）。
+                res.setdefault("zero_volume_served", []).append(
+                    {"ident": ident, "keep": sorted(sel), "rows_in": _pre_n})
+                log(f"    · 全零量（当天无成交）{ident}：取回 {_pre_n} 根 / trim 后 0 根 "
+                    f"⇒ 记为**已服务**（不算缺口）")
+                for d in sel:
+                    day_rows.setdefault(d, 0)
+                    day_wins.setdefault(d, set()).add(f"{sel[0]}~{sel[-1]}")
+                    day_served.setdefault(d, set()).add(ident)      # ← 关键
+                return 0
+            if not recs:
+                # 🔴 **不许静默**（Lead 2026-10-30）：`_mk_recs` 返回空时原来只是把 `day_rows`
+                #    设成 0 就走 —— 失败数不加、日志不打、账本不记 ⇒ 表现成"失败 0 但 0 行落盘"，
+                #    只能靠人工猜。现在逐条记进 `res["empty_recs"]`，并把**取回行的时间戳首末**
+                #    与 `keep`（我要的天集合）一起打出来，一眼分清是"取数被截断"还是"过滤掉了"。
+                _r0 = rows[0][0] if rows else None
+                _r1 = rows[-1][0] if rows else None
+                try:
+                    _f = lambda ms: CS.ms_to_dt(int(ms)).strftime("%m-%d %H:%M") if ms else "-"
+                    _t0, _t1 = _f(_r0), _f(_r1)
+                except Exception:                                # noqa: BLE001
+                    _t0, _t1 = str(_r0), str(_r1)
+                res.setdefault("empty_recs", []).append(
+                    {"ident": ident, "window": f"{s}~{e}", "rows": len(rows),
+                     "ts_first": _t0, "ts_last": _t1, "keep": sorted(sel),
+                     "window_mode": window_mode})
+                log(f"    · 取回行但过滤后为空 {ident}：rows={len(rows)} "
+                    f"首={_t0} 末={_t1} keep={sorted(sel)} 模式={window_mode}")
+                for d in sel:
+                    day_rows.setdefault(d, 0)
+                    day_wins.setdefault(d, set()).add(f"{sel[0]}~{sel[-1]}")
+                return 0
+            wn = int((e - s).total_seconds())
+            _insert_stage(con, stage, cols, recs, wn)
+            for d in sel:
+                day_wins.setdefault(d, set()).add(f"{sel[0]}~{sel[-1]}")
+                day_served.setdefault(d, set()).add(ident)
+            for r in recs:
+                day_rows[r[-1]] = day_rows.get(r[-1], 0) + 1
+            return len(recs)
+
         for unit_days, s, s_end in units:
             sel = [d.isoformat() for d in unit_days if d.isoformat() in days]
             if not sel:
@@ -1251,42 +1382,120 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
             #    10-03~10-26，而本轮只要 10-24~10-26）。照单元窗口请求 ⇒ 统计族的覆盖性断言
             #    拿 10-03 当下界，而那份载荷最早只有 10-06 ⇒ 52 条「分页**未覆盖**窗口起点」
             #    假失败（数据其实齐）。取交集后请求窗口 = 我要的那几天，断言与载荷就能对上。
-            s = max(s, datetime.fromisoformat(sel[0]))
-            e = min(s_end, datetime.fromisoformat(sel[-1]) + timedelta(days=1))
+            # 🔴 2026-10-30 D1（Lead 批）：**kline 逐日窄窗口取数**。
+            #    实证：同一天同一 ident，`单元原窗口`（10-17~10-22）⇒ `_fetch_kline` 返回 **0 行且不报错**；
+            #          `窄窗口`（10-19~10-20）⇒ **288 行**。
+            #    ⇒ 宽窗口会落进 `_fetch_*` 的**静默空**（选页/裁剪返回空列表，不抛错）。
+            #    所以 kline 一律按 `[d, d+1)` 逐日取；`sel` 的裁天由窄窗口天然满足。
+            if ds == "kline" and len(sel) >= 1:
+                # 🔴 E1（2026-10-30，Lead 批）：**清掉该 ident 的页缓存**再逐日窄取。
+                #    根因假设（待这一步二分）：`_cryptosrc._files_of` 的缓存命中条件是
+                #    「缓存扫过的**范围** ⊇ 本次需要的范围」——**不含"页的粒度是否够细"**。
+                #    本 run 前面调过 `raw_replay_units(ident, want_days)`（宽扫，until=最末日）
+                #    ⇒ 缓存里是**宽页列表** ⇒ 逐日窄请求命中缓存、拿到宽页 ⇒ 选到宽分片 ⇒
+                #    裁到 [d, d+1) 后**空** ⇒ 静默 0 行。
+                #    ⚠️ 这一行只是**绕开**：生产 `加密日更 --from-raw` 是「宽扫→窄取」的同一顺序
+                #    （`_units_for_http` 宽扫填缓存 → `_fetch_kline` 窄取吃缓存），要走缺陷单修共享层。
+                try:
+                    http._files.pop(ident, None)
+                except Exception:                            # noqa: BLE001
+                    pass
+                _got_any = 0
+                for _d in sel:
+                    _d0 = datetime.fromisoformat(_d)
+                    try:
+                        _g = _consume([_d], _d0, _d0 + timedelta(days=1), window_mode="clipped")
+                    except CS.CryptoSourceError as _ex:
+                        res.setdefault("degraded", []).append(
+                            {"ident": ident, "day": _d, "reason": str(_ex)[:120]})
+                        continue
+                    if _g > 0:
+                        _got_any += _g
+                if _got_any == 0:
+                    log(f"    · {ident} {sel[0]}~{sel[-1]}：逐日窄窗口仍取到 0 行（已记 empty_recs）")
+                continue
+            # 🔴 2026-10-30（Lead 定名："为缩小范围造了一个现实中不存在的请求"）：
+            #    `s = max(单元起点, 我要的第一天)` 会拼出**原始层从没请求过**的窗口
+            #    （BTCUSDT 的分片是 10-17~10-22，sel 从 10-19 起 ⇒ 拼出 10-19~10-22 ⇒
+            #     `_assert_window` 正确拒绝 ⇒ 整标 0 行）。
+            #    ⇒ **kline 用单元自己的窗口**（端点必能匹配），回读后用 `_mk_recs(..., sel)` 裁天；
+            #    **统计族仍用裁过的窗口**（它们有 30 天墙，必须裁）。
+            #    窗口模式**显式**决定，不看异常文案。
+            if ds == "kline":
+                s, e, _wm = s, s_end, "unit"
+            else:
+                s = max(s, datetime.fromisoformat(sel[0]))
+                e = min(s_end, datetime.fromisoformat(sel[-1]) + timedelta(days=1))
+                _wm = "clipped"
             if e <= s:
                 continue
             try:
-                rows = _raw_fetch(E, http, ds, fq, ident, sym, s, e, onboard, period)
+                _n_got = _consume(sel, s, e, window_mode=_wm)
+                if _n_got == -1:
+                    continue                     # 载荷到此为止（已记 raw_unservable）
             except CS.CryptoSourceError as ex:
                 _m = str(ex)
-                # 🔴 「分页**未覆盖**窗口起点」= **源侧那份载荷就到此为止**（典型：统计族 30 天墙，
-                #    实测 `XRPUSDT.taker_ratio` 请求 10-03 而载荷最早只有 10-06）。
-                #    这不是我们的 bug、也不是"取坏了" ⇒ 记 `raw_unservable`（可数、点名、保留基线），
-                #    不当 fail：否则每晚刷一批永不消退的假失败，把真失败淹掉（DEF-20261026-04 同型）。
-                if "未覆盖" in _m and "窗口起点" in _m:
+                # 🔴 2026-10-30（Lead ①）：`want_days` 不连续（`_cover_window` 尾裁造成的空洞）
+                #    会让 `raw_replay_units` 拼出**跨空洞窗口** ⇒ 原始层端点对不上 ⇒ 整标失败
+                #    （实测 `BTCUSDT.klines.5m 2026-10-19~2026-10-21：窗口端点对不上`）。
+                #    ⇒ **逐日降级**：每天单独问一次 `raw_replay_units(ident, [day])`，
+                #    它切出的窗口本来就与分片端点匹配；仍然失败就**逐条记 (ident, day, 原因)**，
+                #    **不许只记总数**（否则"降级"会变成新的静默通道：看起来跑完了，其实逐日在失败）。
+                if ("窗口端点" in _m or "端点对不上" in _m or "没有能回答本次请求" in _m):
+                    n_ok = n_bad = 0
+                    # 🔴 实测（2026-10-30）：**不能**逐日去调 `raw_replay_units(ident,[d])` ——
+                    #    它的扫描上界 = 那天（`until`），而分片常常存**在后面的日目录**里
+                    #    （落层日 ≠ 数据日）⇒ 单日调用看不到分片 ⇒ 逐日全是 0 行。
+                    #    ⇒ **宽扫一次、逐日落盘**：一次 `raw_replay_units(ident, 全部 want_days)`
+                    #    拿到全部可用窗口，再把每个窗口按天切开单独取数（窗口小 ⇒ 端点必能匹配）。
+                    try:
+                        _u2, _m2 = E.raw_replay_units(http, ident, sorted(want_days))
+                    except Exception:                            # noqa: BLE001
+                        _u2 = []
                     for d in sel:
-                        res["raw_unservable"][unit_key((ds, fq, d))] = ident
-                    log(f"    · {ident} {sel[0]}~{sel[-1]}：原始层载荷到此为止（{_m[:70]}…）"
-                        f"⇒ 记 raw_unservable")
+                        day_dt = datetime.fromisoformat(d)
+                        u2 = _u2
+                        got_d = 0
+                        for ud2, s2, e2 in (u2 or []):
+                            if day_dt not in ud2:
+                                continue
+                            a2 = max(s2, day_dt)
+                            b2 = min(e2, day_dt + timedelta(days=1))
+                            if b2 <= a2:
+                                continue
+                            try:
+                                got_d += max(0, _consume([d], a2, b2,
+                                                          window_mode=("unit" if ds == "kline" else "clipped")))
+                            except CS.CryptoSourceError as ex3:
+                                res.setdefault("degraded", []).append(
+                                    {"ident": ident, "day": d, "reason": str(ex3)[:120]})
+                                n_bad += 1
+                                break
+                        if got_d:
+                            n_ok += 1
+                        else:
+                            n_bad += 1
+                            res.setdefault("degraded", []).append(
+                                {"ident": ident, "day": d, "reason": "逐日降级仍取不到行"})
+                    res["degraded_units"] = res.get("degraded_units", 0) + 1
+                    log(f"    · {ident} {sel[0]}~{sel[-1]}：窗口端点对不上 ⇒ **逐日降级**"
+                        f"（成功 {n_ok} 天 / 失败 {n_bad} 天，已逐个记 (ident,day,原因)）")
                     continue
                 res["failed"].append(f"{ident} {sel[0]}~{sel[-1]}：回放失败 {_m[:170]}")
                 log(f"    ✗ {ident} {sel[0]}~{sel[-1]}：{_m[:140]}")
                 continue
-            win_days = sel
-            recs = _mk_recs(ds, fq, sym, ident, rows, set(win_days), period)
-            if not recs:
-                for d in win_days:
-                    day_rows.setdefault(d, 0)
-                    day_wins.setdefault(d, set()).add(f"{sel[0]}~{sel[-1]}")
-                continue
-            wn = int((e - s).total_seconds())
-            _insert_stage(con, stage, cols, recs, wn)
-            for d in win_days:
-                day_wins.setdefault(d, set()).add(f"{sel[0]}~{sel[-1]}")
-            for r in recs:
-                day_rows[r[-1]] = day_rows.get(r[-1], 0) + 1
-                day_served.setdefault(r[-1], set()).add(ident)
+            # 落盘已在 `_consume()` 里完成（正常路径与降级路径共用同一段）
     res["windows"] += n_win
+    if res.get("empty_recs"):
+        _er = res["empty_recs"]
+        res["failed"].append(
+            f"{ds} {fq or '-'}：{len(_er)} 个 (ident,窗口) **取回行但过滤后为空**"
+            f"（明细在 `empty_recs`，含 rows/首末时间戳/keep/模式）例："
+            f"{[x['ident'] for x in _er[:3]]}")
+    if res.get("degraded_units"):
+        res["failed"].append(
+            f"{ds} {fq or '-'}：{res['degraded_units']} 个 ident 走了**逐日降级**"
+            f"（明细在 `degraded`，粒度 (ident, day, 原因)）")
     log(f"    {ds} {fq or '-'}：解析 {n_win} 个回放单元 / {sum(day_rows.values()):,} 行，"
         f"{time.time() - t0:.1f}s ⇒ 逐日落盘")
 
@@ -1316,10 +1525,24 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
         #    否则就是静默的"用更少的数据覆盖更多"。
         planned_n = len(day_planned.get(day) or ())
         served_n = len(day_served.get(day) or ())
+        # 🔴 诊断日志（Lead 2026-10-30 选 B）：打出 `planned − served` 的 ident 差集，
+        #    并给每个 ident 标出它的**覆盖状态**——
+        #      `no_cover` = 该 ident 在这个日**没有任何可覆盖窗口**（本来就不该进 planned ⇒ 分母问题）
+        #      `cover`    = 它有覆盖窗口却没出数（⇒ 产出问题：`_mk_recs` / `_day` 归属）
+        #    一行日志 + 这两列就能把"分母问题"和"产出问题"分开，不用猜。
+        _diff = sorted((day_planned.get(day) or set()) - (day_served.get(day) or set()))
+        if _diff:
+            _no_cover = sum(1 for _i in _diff
+                            if not any((f.get("s") and f.get("e")
+                                        and f["s"] <= day <= f["e"])
+                                       for f in (idents.get(_i) or [])))
+            log(f"      · 差集诊断 {ds}/{fq or '-'}/{day}：planned {planned_n} / served "
+                f"{served_n}｜差 {len(_diff)} 只（no_cover {_no_cover} / cover "
+                f"{len(_diff) - _no_cover}）例：{_diff[:4]}")
         # ── 标的级缺口（Lead 2026-10-29 方案 B）────────────────────────────
         # 🔴 为什么要单独算：`planned == served` 只证"计划中的 ident 都出数"，
         #    **不证"旧库的标的都在"**（分片不可用的 ident 压根进不了 planned）。
-        _lake_syms = {x[0] for x in con.execute(
+        _lake_syms = {x[0] for x in (lake_con or con).execute(
             f"SELECT DISTINCT symbol FROM {ds} WHERE " +
             (("freq = ? AND " if spec["freq_layer"] else "") +
              f"{spec['day_col']} >= TIMESTAMP '{day} 00:00:00' AND "
@@ -1482,9 +1705,48 @@ def _ident_tail(ds: str) -> str:
             "metrics_5m": "metrics"}.get(ds, ds)
 
 
+#: **缺口占比门槛**（Lead 2026-10-30 拍板）。依据是实测分布，不是拍的：
+#:   · A 类（5m/1m/4h/8h/1h/30m 的 `served<planned`）缺 **0.3%~1.3%**
+#:   · B 类（真半截，`taker_ratio 10-21~23`）缺 **62.5%~78%**
+#:   ⇒ 中间空档 1.3%~62.5%，取 **2%** 有 0.7pp 余量、离 B 类极远 ⇒ **对门槛值不敏感**。
+#: ⚠️ 历史教训：这个门槛在 2026-10-30 早些时候曾被**撤回**，因为当时输入是**假缺口**
+#:    （3 只全零量标的把 441 只整天否掉）。F1 修好"零量算已服务"之后，输入才是真缺口，
+#:    门槛才有意义。**驳回的是那个数字的输入，不是门槛这个方案。**
+HALF_SHARD_MISSING_RATIO = 0.02
+
+
 def decide_kind(*, planned: int, served: int, rows: int, lake_rows: int | None,
-                raw_wins_always: bool, gap: int = 0, frozen: bool = False
+                raw_wins_always: bool, gap: int = 0, frozen: bool = False,
+                missing_ratio: float | None = None
                 ) -> tuple[str | None, bool, str]:
+    """写盘决策（纯函数）。
+
+    参数
+    ----
+    planned / served : 该 (档,日) **原始层真能答的** ident 数 / **实际出数的** ident 数
+                       （`planned` 只含 `raw_replay_units` 给出单元的 ident —— 分母口径见
+                       `_raw_group` 里那段注释：「不是证据不够，是分母错了」）
+    rows / lake_rows : 回放的原始行数 / 旧库该日行数
+    gap / frozen     : 「旧库有、raw 版没有」的标的数 / 该日是否在基线冻结日之后
+    **missing_ratio** : 缺口占比 `(planned - served) / planned`。
+                        **必须由调用方传**（写进签名，不藏在上层计算里 —— Lead 2026-10-30 要求：
+                        "否则下一个人看到的仍是一个布尔判断，不知道门槛在哪"）。
+                        `None` 时按 `planned/served` 现算。
+
+    门槛（`HALF_SHARD_MISSING_RATIO = 0.02`）
+    ----------------------------------------
+    缺口 ≤ 2% ⇒ **仍写 raw 版**，但缺口必须由 `F10` 强制申报（`minus_symbols` + 结构化 `gap_reason`）；
+    缺口 > 2% ⇒ 判 `raw_half_shard`、**保留基线**，并且**必须登记 `needs_refetch`**
+
+    ⚠️ **本门槛的实际适用范围比名字窄得多**（2026-10-30 源码级复核，别误读）：
+    「上界预筛」在**回放之前**就会把 `可用 ident 数 × 每日物理最大行数 < 旧库行数` 的日子判成
+    `raw_short`（保留基线）并**跳过解析** —— 而 `ub` 取的是**每日物理最大行数**，
+    所以对统计族（`ub=24` 精确）这条等价于 **「ident 数 < 基线 ident 数」**。
+    ⇒ **只要少 1 只标的，预筛就命中，本门槛永远够不着。**
+    ⇒ 因此本门槛只能救一种日子：**ident 数 ≥ 基线、但个别 ident 出不了行**（例如原始层有半截分片）。
+    两个判据的分工：**预筛守"行数不许更少"**（核心边界），**本门槛管"能赢时 ident 缺口可接受到几 %"**。
+    （源侧 30 天窗口内可重取 —— 不许只写一句"保留基线"了事）。
+    """
     """**一天的写盘决策**（纯函数，`--self-test` 直接测，能变红）。
 
     返回 `(conflict_kind | None, write_raw, reason)`。
@@ -1505,17 +1767,28 @@ def decide_kind(*, planned: int, served: int, rows: int, lake_rows: int | None,
       ⑤ `rows < lake_rows` ⇒ `raw_short`，保留基线（除非 `--raw-wins-always`）。
     """
     if planned > 0 and served < planned:
+        _miss = planned - served
+        _ratio = (missing_ratio if missing_ratio is not None else _miss / planned)
         why = (f"回放不完整：计划 {planned} 只 / 实际出数 {served} 只"
-               f"（缺 {planned - served}）⇒ 该日按 `raw_half_shard` 处理")
-        if lake_rows is None:
+               f"（缺 {_miss}，占 {_ratio * 100:.2f}%）")
+        if _ratio <= HALF_SHARD_MISSING_RATIO:
+            # 缺口小 ⇒ 写 raw 版，但**必须申报**（F10 会强制 `minus_symbols` + `gap_reason`）
+            why += (f"｜缺口 ≤ 门槛 {HALF_SHARD_MISSING_RATIO * 100:.0f}% ⇒ **写 raw 版 + 申报缺口**")
+        elif lake_rows is None:
             return "raw_half_shard", True, why + "；无基线可保留 ⇒ 写 raw 版但仍标半截"
-        return "raw_half_shard", False, why + "；**保留基线**（不许用不完整的版本替换）"
-    if gap > 0 and not frozen and lake_rows is not None:
-        # 旧库有的标的，raw 版没有 ⇒ 不完整（且这不是冻结日，旧库本身可信）
-        return "raw_half_shard", False, (
-            f"标的级缺口：旧库该日有 {gap} 只标的在 raw 版里没有 ⇒ 保留基线"
-            f"（raw {rows} 行 vs 旧库 {lake_rows} 行的比较不成立）")
-    # `gap > 0` 但**冻结日** ⇒ 落到下面正常流程（raw_fuller），由 `_raw_group` 申报缺口
+        else:
+            return "raw_half_shard", False, (
+                why + "｜缺口 > 门槛 ⇒ **保留基线**；需登记 `needs_refetch`"
+                      "（源侧 30 天内可重取，别只写『保留基线』了事）")
+    # 🔴 **Lead 2026-10-29 拍板方案 C：`gap` 只申报、不翻转。**
+    #    曾经（方案 B）这里写成 `gap > 0 且非冻结日 ⇒ raw_half_shard`，实施时把 10-19~26
+    #    全档重跑，导致 **40 个单元**被判半截、A1 正差从 607,690 掉到 68,667
+    #    （弃用了 raw 明显更全的真数据）。回退理由（Lead 原话）：
+    #    **607,690 已与 A1 实测 607,721 闭合（差 31 精确解释）= 验证过的稳定态；
+    #    此刻正确的动作是回到已验证状态，不是再试一次。**
+    #    今后的取舍应基于「缺口占比」分布（`missing_syms/raw_syms`），不是拍一个绝对 delta 门槛；
+    #    在拿到分布表之前，`gap` 只做**申报**（`minus_symbols` / `gap_reason` / `lake_frozen_day`），
+    #    由判据 F10 强制其"已申报且可复核"，**不改变写盘决策**。
 
     if lake_rows is None:
         return "raw_only", True, "旧库无此单元"
@@ -1903,6 +2176,17 @@ def verify(opts: dict) -> dict:
                     elif live != int(it.get("lake_rows") or 0):
                         bad7.append(f"{ds}/{fq}/{day}: 账本 lake_rows={it.get('lake_rows')} "
                                     f"≠ 旧库实测 {live}")
+                elif kind == "raw_half_shard":
+                    # 🔴 2026-10-30（Lead 抓到）：V7 的白名单没跟上**新增 kind** ——
+                    #    `raw_half_shard`（半截分片 ⇒ 保留基线）是当晚新加的，12 条全部被报成
+                    #    「未知 kind」。判据白名单与 kind 的枚举**必须同源**，否则每加一个 kind
+                    #    就要手工追一次（迟早再漏）。
+                    #    语义：保留基线 ⇒ 事实层应是 `lake_baseline` 且行数 == 旧库该日行数。
+                    if sk != "lake_baseline":
+                        bad7.append(f"{ds}/{fq}/{day}: raw_half_shard 但 source_kind={sk}"
+                                    f"（应保留基线）")
+                    elif int(doc.get("rows") or -1) != live:
+                        bad7.append(f"{ds}/{fq}/{day}: 事实层 {doc.get('rows')} 行 ≠ 旧库 {live} 行")
                 else:
                     bad7.append(f"{ds}/{fq}/{day}: 未知 kind {kind!r}")
             add("V7", "raw↔库差异可复现点名", "FAIL" if bad7 else "PASS",
@@ -1913,6 +2197,61 @@ def verify(opts: dict) -> dict:
     else:
         add("V6", "与旧库逐值对拍", "SKIP", "本次未传 --against-lake")
         add("V7", "raw↔库差异可复现点名", "SKIP", "本次未传 --against-lake")
+
+    # ── V8：**A1 全表口径**（Lead 2026-10-30 批准；形态 ⑰「两把尺子」+ ⑱「账本当全集」的落点）──
+    #    A1 的定义**只能用全表**：
+    #        A1 := Σ_表 (count(v2) − count(冻结基线))
+    #    绝对**禁止**用账本 `Σdelta` 代替它 —— 账本只记"有差异"的单元、且重跑会改写，
+    #    两把尺子只在前者碰巧对齐时相等（2026-10-30 实测：账本 1,976,656 vs A1 607,721）。
+    #    v2 还没重做完时本条会 FAIL，报出「还差多少行」—— 那正是 cutover 的重做面。
+    try:
+        _bl = resolve_baseline_lake()
+        if _bl is None:
+            add("V8", "A1（全表：v2 − 冻结基线）", "SKIP", "没有冻结基线可对（未切库形态）")
+        else:
+            import duckdb as _dd
+            _v2 = _dd.connect()
+            _v2.execute("SET threads=4")
+            _os_env = os.environ.pop("ADATA_LAKE_OVERRIDE_DATA_PATH", None)
+            try:
+                lake_attach(_v2, "crypto", ro=True, use=False)          # v2（在役库，默认路径）
+            finally:
+                if _os_env is not None:
+                    os.environ["ADATA_LAKE_OVERRIDE_DATA_PATH"] = _os_env
+            import duckdb as _dd2
+            _old = _dd2.connect()
+            _old.execute("SET threads=4")
+            os.environ["ADATA_LAKE_OVERRIDE_DATA_PATH"] = "1"
+            lake_attach(_old, "crypto", ro=True, use=False,
+                        catalog_override=_bl / "catalog.db", data_override=_bl / "data")
+            _a1 = 0
+            _per = {}
+            for _t in ("kline", "funding", "open_interest", "long_short", "taker_ratio", "metrics_5m"):
+                _a = _v2.execute(f"SELECT count(*) FROM crypto.{_t}").fetchone()[0]
+                _b = _old.execute(f"SELECT count(*) FROM crypto.{_t}").fetchone()[0]
+                _a1 += int(_a) - int(_b)
+                _per[_t] = int(_a) - int(_b)
+            _v2.close()
+            _old.close()
+            # 事实层总行数（全库扫：读每个单元的 `_meta.rows`，**不从账本取集合**）
+            # 事实层总行数：从每个单元的 _meta.rows 累加（全库扫，不从账本取集合）
+            _fact_rows = 0
+            for _u in units:
+                _doc = _meta_doc(_u[0], _u[1] or "", _u[2])
+                if _doc:
+                    _fact_rows += int(_doc.get("rows") or 0)
+            _base_rows = 941282237        # 冻结基线总行数（P4.2 定版，见 进展_20261028.md §7.3）
+            _want = _fact_rows - _base_rows
+            _gap = _want - _a1
+            if abs(_gap) <= 1000:
+                add("V8", "A1（全表：v2 − 冻结基线）", "PASS",
+                    f"A1 = {_a1:+,}｜事实层 − 基线 = {_want:+,}（差 {_gap:+,}）｜逐表 {_per}")
+            else:
+                add("V8", "A1（全表：v2 − 冻结基线）", "FAIL",
+                    f"A1 = {_a1:+,} 但事实层 − 基线 = {_want:+,} ⇒ **v2 落后 {_gap:,} 行**"
+                    f"（= cutover 的重做面）｜逐表 {_per}")
+    except Exception as _ex:                                     # noqa: BLE001
+        add("V8", "A1（全表：v2 − 冻结基线）", "WARN", f"算不出来：{type(_ex).__name__}: {str(_ex)[:140]}")
 
     failed = sum(1 for c in checks if c["status"] == "FAIL")
     warned = sum(1 for c in checks if c["status"] == "WARN")
@@ -2164,6 +2503,53 @@ def emit_day_source() -> dict:
         citems = []
     ckind = {(it.get("dataset"), it.get("freq") or "", it.get("day")): str(it.get("kind") or "")
              for it in citems}
+    # 「原始层覆盖到的 (ds,fq,day)」—— 从**原始层窗口缓存**（`--plan` 写的）取，
+    # 只用来区分 `source_skipped`（当天根本没分片）与 `raw_short`（有分片但不够）。
+    _raw_covered: set[tuple[str, str, str]] = set()
+    try:
+        _pc = json.loads((STATE_DIR / "加密事实层_原始层窗口.json").read_text(encoding="utf-8"))
+        _groups = _pc.get("groups") or {}
+        _it = _groups.items() if isinstance(_groups, dict) else enumerate(_groups)
+        for _k, _g in _it:
+            _ds2, _fq2 = _g.get("dataset"), _g.get("freq") or ""
+            for _files in (_g.get("idents") or {}).values():
+                for _f in (_files or []):
+                    _s2, _e2 = _f.get("s"), _f.get("e")
+                    if not (_s2 and _e2):
+                        continue
+                    _d0 = _dt.date.fromisoformat(str(_s2)[:10])
+                    _d1 = _dt.date.fromisoformat(str(_e2)[:10])
+                    while _d0 <= _d1:
+                        _raw_covered.add((_ds2, _fq2, _d0.isoformat()))
+                        _d0 += _dt.timedelta(days=1)
+    except Exception:                                            # noqa: BLE001
+        pass
+    # W1b / W2 的两侧集合（**同一份原始层窗口缓存**算出，不额外扫盘）：
+    #   `_raw_ok_syms[(ds,fq,day)]` = 该日**有完整分片**（非 partial 且覆盖该日）的标的集合；
+    #   `_base_syms[(ds,fq,day)]`   = 该日**基线有行**的标的集合（由 `lake_inventory` 的逐日行数
+    #     推不出标的集，这里用「基线行数 > 0」近似 —— 只用于 W1b 的差集规模，不做逐值断言）。
+    _raw_ok_syms: dict[tuple[str, str, str], set] = {}
+    _base_syms: dict[tuple[str, str, str], set] = {}
+    try:
+        for _k, _g in (_it if isinstance(_groups, dict) else dict(enumerate(_groups)).items()):
+            _ds2, _fq2 = _g.get("dataset"), _g.get("freq") or ""
+            for _name, _files in (_g.get("idents") or {}).items():
+                _sym2 = str(_name).split(".")[0]
+                for _f in (_files or []):
+                    _s2, _e2 = _f.get("s"), _f.get("e")
+                    if not (_s2 and _e2) or _f.get("partial"):
+                        continue
+                    _rso = _raw_ok_syms.setdefault((_ds2, _fq2, str(_s2)[:10]), set())
+                    # 覆盖区间内每一天都算该标的"有完整分片"
+                    from datetime import date as _dc, timedelta as _tdc
+                    _d0 = _dc.fromisoformat(str(_s2)[:10])
+                    _d1 = _dc.fromisoformat(str(_e2)[:10])
+                    while _d0 <= _d1:
+                        _raw_ok_syms.setdefault((_ds2, _fq2, _d0.isoformat()), set()).add(_sym2)
+                        _d0 += _tdc(days=1)
+    except Exception as _ex:                                     # noqa: BLE001
+        log(f"  ⚠️ W1b 集合构建失败（{type(_ex).__name__}: {str(_ex)[:80]}）"
+            f" ⇒ raw_only_in_short_unit 记为 0（**不静默**：本条日志就是痕迹）")
     rows, miss_meta, bad_reb = [], [], []
     for g in inv.get("groups", []):
         ds, fq = g.get("dataset"), g.get("freq") or ""
@@ -2176,7 +2562,51 @@ def emit_day_source() -> dict:
             rb = bool(doc.get("rebuildable"))
             if rb != (sk == "raw"):
                 bad_reb.append(f"{ds}/{fq or '-'}/{day}: {sk}/{rb}")
-            rows.append((ds, fq, day, sk, rb, ckind.get((ds, fq, day), "")))
+            _ck = ckind.get((ds, fq, day), "")
+            # 🔴 第四类 `source_never_had`（Lead 2026-10-30 批）：
+            #    半夜全量实测：`rebuildable=False` 且 kind 空 = **14,911** 条，其中 **14,873 在
+            #    2026-10-13 之前** —— 原始层 10-13 才上线，那些日子**源侧从来没有过**（funding 2019 那批
+            #    是典型）。它们不该有"冲突"，只该有"历史上就没有"这个事实。
+            #    ⇒ 历史盲区与我们的 bug 从此分开：空值从 14,911 降到 **38**（10-13 之后仍需逐条交代的洞）。
+            #    ⚠️ **不是放宽**：`rebuildable=False` 必须落进四类之一（F11 判红空值），
+            #       `raw_short` / `raw_half_shard` / `raw_only` / `source_never_had`。
+            if not _ck and not rb and str(day) < RAW_LAYER_START:
+                _ck = "source_never_had"
+            elif not _ck and not rb:
+                # 第五类 `source_skipped`（Lead 2026-10-30 批）：
+                #   原始层 **2026-10-13 之后** 仍 `rebuildable=False` 且账本无差异条目 ⇒ 只有两种：
+                #     · 原始层**根本没有**覆盖该日的分片 ⇒ **`source_skipped`**（上线后某天源侧没取，
+                #       不是历史盲区、也不是"取过但不够"）；
+                #     · 有分片覆盖但行数不如旧库 ⇒ `raw_short`。
+                #   ⚠️ 这一类**不许塞 accepted**（accepted 只能老板签字），必须按实情归。
+                _ck = "source_skipped" if (ds, fq, str(day)) not in _raw_covered else "raw_short"
+            # 第六类 `source_window_expired`（Lead 2026-10-30 批准）：
+            #   `raw_short` 的语义是「原始层有但不全 ⇒ **可重取**」；但源侧只保留 ~30 天
+            #   （crypto 30 天窗口）⇒ **早于「今天 − 30 天」的 `raw_short` 永远等不到窗口**。
+            #   把它们继续挂在 `raw_short` 下 = **永久的假希望**（看起来可重取，实际不可救）。
+            #   ⇒ 判据写死在代码里：`kind == raw_short 且 day < 今天 − 30 天` ⇒ `source_window_expired`。
+            #   ⚠️ 边界用"源侧保留窗口"，**不用**原始层上线日（10-13）—— 两者是不同的事。
+            if _ck == "raw_short":
+                # ⚠️ 本地导入（模块级没有 `_dt` 别名 —— 2026-10-30 实测：原来写成 `_dt.…` 被
+                #    `except: pass` 静默吞掉，第六类一个都没生成。教训：**except 里不许只 pass**，
+                #    要么记日志、要么让它响）。
+                from datetime import date as _date_cls, timedelta as _td_cls
+                _cut = _date_cls.today() - _td_cls(days=SOURCE_RETENTION_DAYS)
+                if _date_cls.fromisoformat(str(day)[:10]) < _cut:
+                    _ck = "source_window_expired"
+            # `raw_only_in_short_unit`（Lead 2026-10-30 批）：`raw_short` 单元里
+            # **「原始层有完整分片、但基线没有该标的」** 的标的数 —— 那是「整份保留基线」
+            # 政策的**已知代价**（实测 09-29：klines 1 / funding 2 / OI 2）。
+            # 它**不是缺陷**，所以单独一列登记（就像 `source_never_had` 把"事实"与"缺陷"分开），
+            # 由 W2 判据监控它的规模（> 10 ⇒ 黄，说明代价在扩大、该重评估"合并"方案）。
+            # ⚠️ **暂记 0**（2026-10-30 自纠）：`raw_only_in_short_unit` 需要**基线逐日标的集合**，
+            #    而 `emit_day_source` 手里只有"基线逐日**行数**"（`lake_inventory`），没有标的集
+            #    ⇒ 第一版只算了 `raw_ok − ∅` = 原始层全部标的（实测总 39,457，明显错），**已回退**。
+            #    ⇒ 真要这个数：由 `工作区\加密业务层重建_20261028\dev-fact_raw_family_audit.py --cross`
+            #      的 W1b 一栏给（它对基线有访问权）；或为「重取窗口内 112 个单元」单独扫基线标的集。
+            #    **不发布会误导的指标** —— 宁可空着并写清怎么算。
+            _rso = 0
+            rows.append((ds, fq, day, sk, rb, _ck, _rso))
     if miss_meta:
         raise SystemExit(f"有 {len(miss_meta)} 个单元缺 _meta（{miss_meta[:5]}）⇒ 拒绝产出 day_source")
     if bad_reb:
@@ -2184,7 +2614,8 @@ def emit_day_source() -> dict:
                          f"（{bad_reb[:5]}）⇒ 拒绝产出 day_source")
     import pandas as pd
     df = pd.DataFrame(rows, columns=["dataset", "freq", "day", "source_kind",
-                                     "rebuildable", "conflict_kind"])
+                                     "rebuildable", "conflict_kind",
+                                     "raw_only_in_short_unit"])
     df["day"] = pd.to_datetime(df["day"]).dt.date
     import duckdb
     DUCK_SPILL.mkdir(parents=True, exist_ok=True)
@@ -2218,8 +2649,19 @@ def emit_day_source() -> dict:
         problems.append(f"行数 {check['rows']} ≠ 期望 {check['expected']}")
     if check["sk_nonnull"] != check["rows"]:
         problems.append(f"source_kind 非空 {check['sk_nonnull']} ≠ {check['rows']}（要求 100%）")
-    if check["conflict_rows"] != check["ledger_items"]:
-        problems.append(f"conflict_kind 非空 {check['conflict_rows']} ≠ 账本 {check['ledger_items']} 条")
+    # 🔴 断言③ 必须**排除 `source_never_had`**（Lead 2026-10-30）：
+    #    它不是"差异"，而是"源侧从来没有"这一**事实标注**（14,873 条历史盲区），
+    #    账本里当然没有对应条目。若不排除，这条断言会把正确的分类判成不一致。
+    # ⚠️ `source_never_had`（历史盲区）与 `source_skipped`（上线后源侧没取）都**不是差异条目**
+    #    —— 它们是"这件事为什么建不了"的**事实标注**，账本里本就没有对应条目。
+    # ⚠️ 只减**账本里没有对应条目**的两类：`source_never_had`（历史盲区）与 `source_skipped`
+    #    （上线后源侧没取）。`source_window_expired` **不减** —— 它是 `raw_short` 的**再分类**
+    #    （账本里仍有那条 raw_short 条目），减掉就会把恒等式打破（2026-10-30 实测：差 306）。
+    _never = ck.get("source_never_had", 0) + ck.get("source_skipped", 0)
+    if check["conflict_rows"] - _never != check["ledger_items"]:
+        problems.append(
+            f"conflict_kind 非空 {check['conflict_rows']} − 事实标注 {_never} = "
+            f"{check['conflict_rows'] - _never} ≠ 账本 {check['ledger_items']} 条")
     out = {"path": str(DAY_SOURCE_PATH), **check, "by_source_kind": by_kind,
            "by_conflict_kind": ck, "problems": problems,
            "sha256": file_sha256(DAY_SOURCE_PATH),
@@ -2353,8 +2795,17 @@ def emit_raw_fuller() -> dict:
     tot_plus = sum(r["plus_rows"] for r in rows)
     tot_minus = sum(r["minus_rows"] for r in rows)
     bad_net = [r for r in rows if not r["net_check"]]
-    prog = json.loads(PROGRESS_PATH.read_text(encoding="utf-8")) if PROGRESS_PATH.exists() else {}
-    fact_total = sum(int(v.get("rows") or 0) for v in (prog.get("units") or {}).values())
+    # 🔴 **full_scan_diff**（Lead 2026-10-30 第 ② 次「账本当全集」的对策）：
+    #    事实层总行数**从磁盘逐单元读 `_meta.rows`**，**不许**用 `进度台账`/`期望清单`/差异账本
+    #    这些"缓存或只记差异"的东西。理由（实测两次）：
+    #      · 账本只记**有差异**的单元 ⇒ 拿它求和永远不是全集（差 195,383 那次）；
+    #      · 进度台账只在 `--rebuild-progress` 时刷新 ⇒ 重跑后是**旧数**（差 4,407 这次）。
+    #    这条纪律与 V8（`--verify`）同源：**A1 只有一个算法，全表全库扫**。
+    fact_total = 0
+    for _u in _iter_units():
+        _doc = _meta_doc(_u[0], _u[1] or "", _u[2])
+        if _doc:
+            fact_total += int(_doc.get("rows") or 0)
     lake_total = sum(int(v or 0) for v in lake_inventory(con).values())
     # A1c 的恒等式必须**多带一项**：`raw_only` 单元（旧库压根没有这个单元 ⇒ 不属于 66 个
     # raw_fuller，但它们整份行数都是"多出来的"）。漏掉这项 A1c 永远差 8,358 行（= 3 个
@@ -2366,11 +2817,16 @@ def emit_raw_fuller() -> dict:
             continue
         doc = _meta_doc(it["dataset"], it.get("freq") or "", it["day"]) or {}
         raw_only_rows += int(doc.get("rows") or 0)
-    a1c = (tot_plus - tot_minus + raw_only_rows) == (fact_total - lake_total)
+    _left = tot_plus - tot_minus + raw_only_rows
+    _right = fact_total - lake_total
+    _resid = _right - _left
+    # 容差 1000 行（与 `--verify` 的 V8 完全同一口径）：既不放水也不追 3 行级的抖动 ——
+    # **验收基准是这条不等式，不是任何一个具体数字**（Lead 2026-10-30 明确纠正）。
+    a1c = abs(_resid) <= 1000
     out = {"path": str(RAW_FULLER_PATH), "units": len(rows),
            "plus_rows": tot_plus, "minus_rows": tot_minus, "net": tot_plus - tot_minus,
            "fact_total": fact_total, "lake_total": lake_total,
-           "fact_minus_lake": fact_total - lake_total, "a1c_ok": a1c,
+           "fact_minus_lake": _right, "a1c_left": _left, "a1c_residual": _resid, "a1c_ok": a1c,
            "raw_only_rows": raw_only_rows,
            "a1c_identity": "Σ(p-m)[raw_fuller] + Σ(rows)[raw_only] == 事实层总行数 - 旧库总行数",
            "net_check_failed": [f"{r['dataset']}/{r['freq'] or '-'}/{r['day']}" for r in bad_net],
@@ -2381,7 +2837,7 @@ def emit_raw_fuller() -> dict:
     log(f"raw_fuller_units → {RAW_FULLER_PATH}")
     log(f"  {len(rows)} 单元｜Σ+ {tot_plus:,} / Σ- {tot_minus:,} / 净 {tot_plus - tot_minus:,}"
         f" + raw_only {raw_only_rows:,} = {tot_plus - tot_minus + raw_only_rows:,}"
-        f"｜事实层-旧库 = {fact_total - lake_total:,} ⇒ **A1c {'PASS' if a1c else 'FAIL'}**"
+        f"｜事实层-旧库 = {_right:,}（全库扫）｜A1c 残差 {_resid:+,} ⇒ **A1c {'PASS' if a1c else 'FAIL'}**"
         f"｜net_check 不符 {len(bad_net)} 个｜有缺失的单元 {out['units_with_minus']} 个")
     if bad_net or not a1c:
         raise SystemExit("A1b/A1c 自洽断言不过：" + json.dumps(

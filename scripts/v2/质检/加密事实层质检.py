@@ -826,13 +826,21 @@ def f9_day_source_sync(root: Path, rep: Report) -> None:
         con = duckdb.connect()
         rows = con.execute(
             f"SELECT dataset, freq, day, coalesce(conflict_kind, '') "
-            f"FROM read_parquet('{_q(ds_p)}')").fetchall()
+            f"FROM read_parquet('{_q(ds_p)}') "
+            # 🔴 排除 `source_never_had`（Lead 2026-10-30）：它不是"差异"，是**事实标注**
+            #    （原始层 2026-10-13 才上线 ⇒ 之前的 14,873 个单元"源侧从来没有过"）。
+            #    账本里不该有对应条目；把它算进"逐条同步"会让这条判据把正确分类判成漂移。
+            f"WHERE coalesce(conflict_kind, '') NOT IN ("
+            f"'source_never_had', 'source_skipped')").fetchall()
         con.close()
     except Exception as e:                                       # noqa: BLE001
         rep.add("F9", "day_source 与差异账本逐条同步", "FAIL",
                 f"读 day_source 失败（{type(e).__name__}）⇒ 判据无法成立")
         return
-    a = {(r[0], r[1] or "", str(r[2])): str(r[3] or "") for r in rows}
+    #  是  的**再分类**（账本里仍是 raw_short）⇒ 比较前归一。
+    # 不归一会把 5,858 条正确的再分类判成"台账漂移"（2026-10-30 实测）。
+    _nz = lambda k: "raw_short" if k == "source_window_expired" else k
+    a = {(r[0], r[1] or "", str(r[2])): _nz(str(r[3] or "")) for r in rows}
     try:
         items = json.loads(CONFLICT_PATH.read_text(encoding="utf-8")).get("items") or []
     except Exception:                                            # noqa: BLE001
@@ -853,6 +861,120 @@ def f9_day_source_sync(root: Path, rep: Report) -> None:
     rep.add("F9", "day_source 与差异账本逐条同步", "FAIL" if bad else "PASS",
             f"{len(bad)} 条不同步：{bad[:3]}" if bad
             else f"{len(a)} 个单元逐条相等（有差异 {n_kind} 条 / 无差异 {len(a) - n_kind} 条）")
+
+
+def f10_symbol_gap_declared(root: Path, rep: Report) -> None:
+    """**F10**：`raw_fuller` 的**标的级缺口**必须申报且可复核（Lead 2026-10-29 方案 B 的配套判据）。
+
+    为什么必须有它：`planned == served` 只证"计划中的 ident 都出数"，**不证"旧库的标的都在"**
+    —— 分片不可用的 ident 压根进不了 `planned`（"不是证据不够，是分母错了"）。
+    方案 B 允许「raw 明显更全、只差个别标的」的单元保留 `raw_fuller`（例如冻结日旧库只入 7 只、
+    raw 有 247 只），但**必须把缺的那几只申报出来并留下可复核的证据**，否则两年后没人能验。
+
+    判据（逐条 `raw_fuller`）：
+      a) 必须有 `minus_symbols`（整数；0 表示"不缺"）；
+      b) `minus_symbols > 0` ⇒ `gap_reason` 必须是非空数组，每项
+         `{symbol, reason, evidence}`，`reason ∈ {no_shard, partial, no_cover}`（枚举，不许人话）；
+      c) `evidence` 必须是**现场存在**的路径（分片 `.meta`；`no_shard` 用通配前缀也可）——
+         证据不存在 = 归因不成立 ⇒ 红；
+      d) 冻结日（`_state\加密事实层_基线冻结.json` 的 `frozen_from` 起）上的缺口
+         必须标 `lake_frozen_day = true`（否则后人会以为旧库坏了，其实是**我们主动冻结**）。
+    """
+    try:
+        items = json.loads(CONFLICT_PATH.read_text(encoding="utf-8")).get("items") or []
+    except Exception:                                            # noqa: BLE001
+        rep.add("F10", "raw_fuller 缺口申报可复核", "PASS", "差异账本不存在/为空（无 raw_fuller）")
+        return
+    frozen_from = "2026-10-27"
+    try:
+        frozen_from = str(json.loads(
+            (Path(r"E:\A-data\_state\加密事实层_基线冻结.json"))
+            .read_text(encoding="utf-8")).get("frozen_from") or frozen_from)
+    except Exception:                                            # noqa: BLE001
+        pass
+    full = [it for it in items if it.get("kind") == "raw_fuller"]
+    if not full:
+        rep.add("F10", "raw_fuller 缺口申报可复核", "PASS", "账本里没有 raw_fuller 条目")
+        return
+    OK_REASONS = {"no_shard", "partial", "no_cover"}
+    bad, n_gap = [], 0
+    for it in full:
+        tag = f"{it.get('dataset')}/{it.get('freq') or '-'}/{it.get('day')}"
+        n = it.get("minus_symbols")
+        if n is None:
+            bad.append(f"{tag}: 未申报 minus_symbols")
+            continue
+        if int(n) == 0:
+            continue
+        n_gap += 1
+        gr = it.get("gap_reason") or []
+        if not isinstance(gr, list) or not gr:
+            bad.append(f"{tag}: minus_symbols={n} 但 gap_reason 为空")
+            continue
+        if len(gr) < int(n):
+            bad.append(f"{tag}: 申报缺 {n} 只，gap_reason 只给了 {len(gr)} 条")
+            continue
+        for g in gr[:200]:
+            rs, ev = str(g.get("reason") or ""), str(g.get("evidence") or "")
+            if rs not in OK_REASONS:
+                bad.append(f"{tag}: {g.get('symbol')} 归因 {rs!r} 不在枚举 {sorted(OK_REASONS)}")
+                break
+            if not ev:
+                bad.append(f"{tag}: {g.get('symbol')} 缺 evidence")
+                break
+            # 证据必须现场存在（`no_shard` 允许给"通配前缀"表示确实没有）
+            if not any(Path(ev).exists() or Path(ev).parent.exists()
+                       for _ in (0,)) or (rs != "no_shard" and not Path(ev).exists()):
+                bad.append(f"{tag}: {g.get('symbol')} 证据不存在 {ev[:70]}")
+                break
+        if str(it.get("day") or "") >= frozen_from and not it.get("lake_frozen_day"):
+            bad.append(f"{tag}: 冻结日（≥{frozen_from}）的缺口未标 lake_frozen_day")
+    rep.add("F10", "raw_fuller 缺口申报可复核", "FAIL" if bad else "PASS",
+            f"{len(bad)} 条不合格：{bad[:3]}" if bad
+            else f"{len(full)} 条 raw_fuller 全部申报（其中 {n_gap} 条有标的级缺口，"
+                 f"归因枚举+证据路径均现场可复核）")
+
+
+def f11_kind_four_classes(root: Path, rep: Report) -> None:
+    """**F11**：`rebuildable=False` 的单元，`conflict_kind` **必须落进四类之一**（空值即红）。
+
+    四类（Lead 2026-10-30 拍板）：
+      · `raw_short`         原始层有、但不全（可重取）
+      · `raw_half_shard`    半截/partial 分片（可重取）
+      · `raw_only`          原始层有、旧库没有
+      · `source_never_had`  **源侧从来没有**（原始层 2026-10-13 才上线；`funding` 2019 那批是典型）
+
+    为什么必须有它：`rebuildable=False` + 无原因 = 「我们建不了，但不知道为什么」。
+    这种行在账本里**看起来完全正常**（布尔是 False），却让所有基于账本的覆盖率分析失效
+    （分不清是半截、无分片、还是历史上就没有）。实测（2026-10-30）：这类行 **14,911 条**，
+    其中 14,873 是历史盲区 ⇒ 归到 `source_never_had` 之后，剩下的空值必须为 **0**。
+    """
+    p = Path(root) / "_state" / "day_source.parquet"
+    if not p.exists():
+        rep.add("F11", "rebuildable=False 必须归类", "SKIP", f"没有 {p.name}（先 --emit-day-source）")
+        return
+    # 六类：前三类是**差异**，后三类是**事实标注**（账本里没有对应条目，F9 已排除）
+    OK = {"raw_short", "raw_half_shard", "raw_only",
+          "source_never_had", "source_skipped", "source_window_expired"}
+    try:
+        import duckdb
+        con = duckdb.connect()
+        rows = con.execute(
+            f"SELECT dataset, freq, CAST(day AS VARCHAR) d, conflict_kind "
+            f"FROM read_parquet('{_q(p)}') WHERE rebuildable = false").fetchall()
+        con.close()
+    except Exception as ex:                                      # noqa: BLE001
+        rep.add("F11", "rebuildable=False 必须归类", "FAIL", f"读 day_source 失败：{str(ex)[:120]}")
+        return
+    empty = [(r[0], r[1], r[2]) for r in rows if not (r[3] or "").strip()]
+    bad = [(r[0], r[1], r[2], r[3]) for r in rows
+           if (r[3] or "").strip() and str(r[3]).strip() not in OK]
+    msg = f"{len(rows):,} 条 rebuildable=False"
+    if empty or bad:
+        rep.add("F11", "rebuildable=False 必须归类", "FAIL",
+                f"{msg}｜空 kind {len(empty)} 条（例 {empty[:3]}）｜越界 kind {len(bad)} 条（例 {bad[:2]}）")
+    else:
+        rep.add("F11", "rebuildable=False 必须归类", "PASS", f"{msg}，全部落进六类之一（3 差异 + 3 事实标注）")
 
 
 # ---------------------------------------------------------------- F0 判据自检（夹具负例）
@@ -992,6 +1114,8 @@ def _run(root: Path, inv: dict, opts: dict) -> Report:
         f7_raw_fuller_complete(root, rep)
         f8_raw_not_less_than_lake(root, rep)
         f9_day_source_sync(root, rep)
+        f10_symbol_gap_declared(root, rep)
+        f11_kind_four_classes(root, rep)
         return rep
     finally:
         INVENTORY_PATH, CONFLICT_PATH = old, oldc
@@ -1146,6 +1270,35 @@ def self_test() -> int:
 
     case("raw_fuller 缺 planned/served ⇒ F7 红", raw_fuller_without_proof, expect={"F7": "FAIL"})
 
+    def raw_fuller_no_gap_declared(root):
+        # 方案 B 的申报义务：raw_fuller 必须带 minus_symbols（哪怕是 0）⇒ 不带即红
+        p = root / "_conflicts_fixture.json"
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        doc["items"].append({"dataset": "kline", "freq": "5m", "day": "2026-10-23",
+                             "kind": "raw_fuller", "raw_rows": 999, "lake_rows": 1,
+                             "delta": 998, "planned": 10, "served": 10,
+                             "detail": "fixture: 未申报 minus_symbols"})
+        p.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+    case("raw_fuller 未申报 minus_symbols ⇒ F10 红",
+         raw_fuller_no_gap_declared, expect={"F10": "FAIL"})
+
+    def raw_fuller_bad_evidence(root):
+        # 申报了但证据路径不存在 ⇒ 归因不成立 ⇒ 红
+        p = root / "_conflicts_fixture.json"
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        doc["items"].append({"dataset": "kline", "freq": "5m", "day": "2026-10-23",
+                             "kind": "raw_fuller", "raw_rows": 999, "lake_rows": 1,
+                             "delta": 998, "planned": 10, "served": 10,
+                             "minus_symbols": 1, "lake_frozen_day": True,
+                             "gap_reason": [{"symbol": "XUSDT", "reason": "partial",
+                                             "evidence": "Z:\不存在\XUSDT.klines.5m.gz.meta"}],
+                             "detail": "fixture: 证据不存在"})
+        p.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+    case("raw_fuller 缺口证据不存在 ⇒ F10 红",
+         raw_fuller_bad_evidence, expect={"F10": "FAIL"})
+
     def raw_fuller_half_shard(root):
         # 半截却标"更全"：served < planned ⇒ F7 必须红
         p = root / "_conflicts_fixture.json"
@@ -1240,6 +1393,8 @@ def main(argv: list) -> int:
     f7_raw_fuller_complete(FACT_CRYPTO, rep)
     f8_raw_not_less_than_lake(FACT_CRYPTO, rep)
     f9_day_source_sync(FACT_CRYPTO, rep)
+    f10_symbol_gap_declared(FACT_CRYPTO, rep)
+    f11_kind_four_classes(FACT_CRYPTO, rep)
 
     wall = time.time() - t0
     out(f"结论 {rep.verdict}（FAIL {rep.failed} / WARN {rep.warned} / SKIP {rep.skipped}）"

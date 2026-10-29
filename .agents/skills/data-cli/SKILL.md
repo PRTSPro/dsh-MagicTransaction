@@ -16,10 +16,10 @@ whenToUse: '当用户说「跑日更/今天数据更了吗/补数据/回补/缺�
 > `A-data 加密机械`（`--phase crypto`，每小时，**只落原始层**）/`A-data 期货机械`（`--phase futures`，**17:40**）/`A-data 研报机械`（`--phase research`，**22:40**）；
 > 加密的**入库/归档/质检**在 **23:00 质检任务的 `--phase cryptonight`**（2026-10-20 老板令，避免与别的写方争锁；库内数据当天最多落后 1 天）/
 > `A-data 原始层补拉`（`--phase rawbackfill`，**03:30**）/`A-data 月度池刷新`（`--phase pools`，09:00 探测）/`backup auto`·`backup raw`·`review ingest`；
-> 🔴 **2026-10-28 起 `cryptonight` 被「phase 暂停硬闸」挡住**（加密业务层重建、老板令冻结写链）：开关 = `_state\日更\暂停_cryptonight.json`
-> （`until 2026-11-30`；查 `%PY% scripts\v2\日更机械.py --pause-status`）⇒ 该 phase **立刻 `SKIP(paused)` + rc=0**、台账单列 `_paused.json`；
-> **旧库 `ducklake_crypto` 全程只读**，每小时 `--phase crypto`（只落原始层）**照常**。**暂停 ≠ 故障**但**绝不静默**（每轮打印 + 日志 + 体检 ⑨ 可见）。
-> 正本 = `工作区\加密业务层重建_20261028\方案_20261028.md`；口径 → `.agents\docs\日更编排.md` §3.0。
+> 🟢 **2026-10-29 起 `cryptonight` 已解闸**（加密业务层重建收官，老板批；当时 `--pause-status` 报「暂停中 0」）：
+> 暂停机制本身仍在 —— 写 `_state\日更\暂停_<phase>.json`（必填 `reason`/`approved_by`/`until`，`until` 到期自动失效），
+> 命中即该 phase `SKIP(paused)` + rc=0 并单列台账；**暂停 ≠ 故障**但**绝不静默**（每轮打印 + 体检 ⑨ 可见）。
+> 正本 = `工作区\加密业务层重建_20261028\会话收尾_20261030.md`；口径 → `.agents\docs\日更编排.md` §3.0。
 > **DSH 只留 2 条**：`A-data 每日质检`（23:00）、`A-data 每日复盘`（03:00）。编排器 `scripts\v2\日更机械.py`（`--plan` 看实况），
 > 第 0 步跑 `日更自动化体检.py` 核"任务在不在 / `/TR` 参数有没有被改掉 / 脚本面通不通"。
 > 🔴 历史勘误：**2026-10-04 实测** 那套 DSH 任务 `tasks` 为空（"已挂自动化"是假的、且无告警）⇒ 这类自动化**会静默消失**。
@@ -131,3 +131,10 @@ n3 加密质检 → **n4 `加密重建.py --maintain`**（expire+cleanup，**cri
 n0/n1 的日期窗口来自**同一个函数** `日更机械.crypto_night_days()`（已收线 UTC 日 [今天-2, 今天-1]）；
 判据 = `日更机械.py --self-test` ⑬c/⑬d，真造例见 `工作区/加密业务层重建_20261028/dev-cutover_P43d_n0n1_共有窗口自证.py`。
 详情 → 技能 `crypto-cli` 末节「2026-10-28 P4：换库到 v2」。
+
+
+> 🔴 **加密域的日更链不是本技能的 `md_tools` 那套**：它是 `落地\加密日更.py`（原始层）/
+> `落地\加密事实层.py`（事实层 + 台账）/ `落地\加密重建.py`（业务层 v2）**三个独立脚本**，
+> 手工补/换某一天是**七步顺序**（漏 ②`--plan` 或 ④`--emit-day-source` 会被**拒写**）
+> ⇒ 一律走技能 **`crypto-cli`**，别按 A 股 `build-biz`/`派生频率落地` 的直觉套。
+> 2026-10-29 起重建已收官、写链已解闸（`日更机械.py --pause-status` 应报「暂停中 0」）。

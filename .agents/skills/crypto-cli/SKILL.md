@@ -1,6 +1,6 @@
 ---
 name: crypto-cli
-description: A-data 加密域(E:\A-data，ducklake_crypto)CLI 驱动手册。本技能应在用户要求"更新加密数据/拉币圈数据/加密日更"、"查加密行情/查 BTC/查 ETH/K线"、"加密市场总览/资金费率/年化/持仓量/多空比/主动买卖"、"跑加密回测/加密策略/做空/杠杆/强平/永续"、"加密数据状态/新鲜度"、"加密质检",或提到 md_tools crypto、加密日更.py、加密质检.py、--market crypto、ducklake_crypto、资金费率、标记价、维持保证金时使用。A 股行情与日更走 data-cli;A 股回测规范走 backtest-cli;策略文件开发走 strategy-dev。
+description: A-data 加密域(E:\A-data，ducklake_crypto)CLI 驱动手册。本技能应在用户要求"更新加密数据/拉币圈数据/加密日更"、"查加密行情/查 BTC/查 ETH/K线"、"加密市场总览/资金费率/年化/持仓量/多空比/主动买卖"、"跑加密回测/加密策略/做空/杠杆/强平/永续"、"加密数据状态/新鲜度"、"加密质检",或提到 md_tools crypto、加密日更.py、加密事实层.py、加密重建.py、加密质检.py、--market crypto、ducklake_crypto_v2、资金费率、标记价、维持保证金时使用。A 股行情与日更走 data-cli;A 股回测规范走 backtest-cli;策略文件开发走 strategy-dev。
 whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 ETH/加密K线/资金费率多少/年化多少/持仓量/多空比/加密市场总览/跑个加密回测/做空/杠杆/永续/强平/加密质检」等,或 Agent 要读写 ducklake_crypto(第 6 个在役 lake,注册项第 7 条,key=crypto)、跑 scripts\v2\落地\加密日更.py 与 质检\加密质检.py、用 md_tools crypto、或 strategy backtest --market crypto 时。⚠️ 加密与 A 股是两个正交域(UTC vs Asia/Shanghai、365 vs 244),不要混用两边的口径或命令。'
 ---
 
@@ -9,9 +9,10 @@ whenToUse: '当用户说「更新加密数据/币圈数据更了吗/查 BTC/查 
 > 契约正本 `.agents\docs\CLI接口规范.md`（envelope schema=1 / 退出码 0-3）—— 与 A 股**同一套**。
 > 设计正本与实施记录 → `工作区\加密支持_20261002\`；表结构、源协议、口径层与引擎细节 → `references\表结构与引擎口径.md`（**改代码前必读**）。
 > 日更位置：**`data-cli` 技能的 `references\日更十步.md` 的 ⑥b 步**（独立于 A 股链路，失败不互相阻断）。
-> 🔴 **2026-10-28 起写链冻结**（业务层重建，老板令）：`--phase cryptonight` 被**暂停硬闸**挡住（`_state\日更\暂停_cryptonight.json`，
-> until 2026-11-30，查 `日更机械.py --pause-status`）；**旧库 `ducklake_crypto` 全程只读**、原始层 c1 每小时照常，新库 v2 验收后切换。
-> 正本 = `工作区\加密业务层重建_20261028\方案_20261028.md`。⇒ 冻结期读到的水位 = 冻结时刻的水位；别顺手跑入库/压缩/回补。
+> 🟢 **2026-10-29 重建收官、写链已解闸**：`--phase cryptonight` 恢复正常（`日更机械.py --pause-status` 应报「暂停中 0」）；
+> 事实层↔业务层 `--verify --against-lake` **V1~V8 全绿**、全量重刷 **757 单元 / 9.45 亿行（与事实层差 0）**、`--maintain` 后物理文件 **1,026**。
+> **C3 = 13,055 存量缺口已 accepted**（架构限制，判据不放宽）⇒ 目标 ⑤ 改判「3 天：≥95% + C7/C12a/C12b 绿 + **C3 净变化 ≤ 0**」。
+> 正本 = `工作区\加密业务层重建_20261028\`（方案_20261028 / 会话收尾_20261030 / 技术债结账）；三层落点与七步顺序 → `.agents\docs\加密域数据源与完整性.md` §37。
 
 ## 0. 铁律（违反必翻车）
 
@@ -142,3 +143,27 @@ $MD backup anchor                                     # 数据层锚点（含 cr
   判据 = `内容指纹.py --domain crypto --no-write` 报 `same`。
 - 日更：`--phase cryptonight` 现在是 **n0 事实层 / n1 日粒度入库 / n2 归档 / n3 质检 / n4 lake 维护**，
   n0/n1 **共用 `日更机械.crypto_night_days()`** 同一窗口。
+
+## 2026-10-29 收官：11 张表 / 七步入库顺序 / 三个易错点
+
+**业务层 v2 现在是 11 张表**：`kline` / `funding` / `open_interest` / `long_short` / `taker_ratio` /
+`symbol_meta` / `import_log` / `fingerprint_log` / `metrics_5m` / **`daily_universe`**（B2 物化）/
+**`funding_effective`**（B3 物化）；**6 张事实表（kline + 5）各带 `src`/`rebuildable`/`is_gap`/`src_diff`**
+—— 四列口径取自台账 `_state\day_source.parquet`，**不许在业务层自己算第二份**。
+
+🔴 **补/换某一天的数据 = 七步，缺一步就卡**（完整表 + 每步漏了会怎样 → `.agents\docs\加密域数据源与完整性.md` §37.2）：
+
+```bash
+① 加密日更.py   --raw-only --start <日> --end <日>              # 原始层（无锁）
+② 加密事实层.py --plan --baseline-lake <基线库>                  # 期望清单 ← 最容易漏：漏了 --load-day 拒写
+③ 加密事实层.py --from-raw --date <日>                          # 事实层 + 台账
+④ 加密事实层.py --emit-day-source                               # 台账 day_source ← 漏了业务层三列写不进去
+⑤ 加密事实层.py --emit-raw-fuller --baseline-lake <基线库>       # 正差账本（V7 点名）
+⑥ 加密重建.py   --load-day <日> --baseline-lake <基线库>         # 业务层 v2
+⑦ 加密质检.py --full  +  加密事实层.py --verify --against-lake    # 判据
+```
+
+⚠️ **三个易错点（都踩过）**：
+1. **`funding` 的时间列叫 `funding_time`**，不是 `ts`（其他 5 张表才是 `ts`）—— 写 `WHERE ts=…` 直接报缺列。
+2. **`--load-all --redo` = 「只重刷 v2」**（≈15 分钟，事实层不变），**不是「全量重建」**（从原始层重来，≈41 分钟起）—— 两者耗时差 3 倍，别拿它当"重建完了"的证据。
+3. **`--from-raw` / `--load-day` 只接受已收线的 UTC 日**：当日会被显式剔除；`--date` 传今天 = 空转。

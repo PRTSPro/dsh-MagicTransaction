@@ -98,6 +98,7 @@ from __future__ import annotations
 import ast
 import os
 import sys
+import hashlib
 import json
 import time
 import random
@@ -2002,6 +2003,120 @@ def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
                 f"delta 与 source_conflicts 逐单元相符），**逐日 count(*) 全对上**")
 
 
+# ---------------------------------------------------------------- C15b 事实层↔业务层内容一致
+#
+# 🔴 2026-10-29（lead 批准）：**C15 是数量判据，抓不到「行数不变、内容被换」**。
+#    实测反例：`funding` 10-18/19/20 被 dev-fact 从 raw 版换成 lake_baseline 版，
+#    行数 **8,556 → 8,556 恰好相同** ⇒ 纯口径与 C15 全绿，`--verify`（v2↔旧库）也绿。
+#    ⇒ 需要一条**内容**判据：同一 (dataset,freq,day) 在**事实层**与**业务层**各算一次
+#      **顺序无关的整数摘要**，不等即红。
+#
+# 摘要式（**必须顺序无关**：并行求和顺序不定会让 `sum(double)` 抖动 ⇒ 假阳性，见 `内容指纹.py` 的实测）：
+#     count(*) 与每个数值列 `sum(CAST(round(col*1e4) AS BIGINT))`、`min`、`max`（同样 round 后取整）。
+#   金额/价格先转整数再求和 ⇒ 与线程数无关。列清单**从业务层 DESCRIBE 动态取**（事实层与业务层契约同列），
+#   这样新增列不会静默漏掉（漏列 = 判据失明，而失明的判据比没有更危险）。
+#
+# 窗口：近 `C15B_DAYS` 天（缺省 30）。**窗口必须显式打印**，别让人以为全库都验过了。
+C15B_DAYS = 30
+_CONTENT_SKIP = {"symbol", "freq", "period", "kind", "ts", "funding_time", "trade_date",
+                 "src", "rebuildable", "is_gap", "src_diff"}
+
+
+def _content_cols(con, table: str) -> list:
+    """该表的数值列（用于内容摘要）。从 DESCRIBE 动态取 ⇒ 新增列自动纳入。"""
+    out = []
+    for name, typ, *_ in con.execute(f"DESCRIBE {table}").fetchall():
+        if name in _CONTENT_SKIP:
+            continue
+        t = str(typ).upper()
+        if any(k in t for k in ("DOUBLE", "FLOAT", "INT", "DECIMAL", "BIGINT", "HUGEINT")):
+            out.append(name)
+    return out
+
+
+def content_digest(agg: tuple) -> str:
+    """把聚合元组折成 16 位摘要（顺序无关：调用方保证聚合本身与顺序无关）。"""
+    s = "|".join("%d" % int(round(x or 0)) for x in agg)
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()[:16]
+
+
+def _agg_sql(cols: list, src: str) -> str:
+    """构造 `count + 每列 sum/min/max` 的聚合 SELECT（整数化，防浮点求和抖动）。"""
+    parts = ["count(*)"]
+    for c in cols:
+        parts += [f"sum(CAST(round(CAST({c} AS DOUBLE) * 10000) AS BIGINT))",
+                  f"min(CAST(round(CAST({c} AS DOUBLE) * 10000) AS BIGINT))",
+                  f"max(CAST(round(CAST({c} AS DOUBLE) * 10000) AS BIGINT))"]
+    return f"SELECT {', '.join(parts)} FROM {src}"
+
+
+def _fact_unit_file(dataset: str, freq: str, day: str):
+    """事实层单元 parquet 路径（目录契约见 `加密事实层.py`：kline 带档、其余不带）。"""
+    base = FACT_CRYPTO / dataset
+    if freq:
+        base = base / freq
+    p = base / day[:7] / f"{day}.parquet"
+    return p if p.is_file() else None
+
+
+def c15b_content(con, rep: Report, *, days: int = C15B_DAYS) -> None:
+    """C15b：事实层 ↔ 业务层 **内容** 一致（逐 (dataset,freq,day)）。"""
+    import datetime as _dt
+    since = (_dt.date.today() - _dt.timedelta(days=days)).isoformat()
+    meta = _fact_meta_rows()
+    bad, checked = [], 0
+    for ds in ("kline", "funding", "open_interest", "long_short", "taker_ratio", "metrics_5m"):
+        cols = _content_cols(con, ds)
+        if not cols:
+            continue
+        freqs = sorted({(k[1] or "") for k in meta if k[0] == ds})
+        for fr in sorted(set(freqs)):
+            ts = "funding_time" if ds == "funding" else "ts"
+            where_extra = " AND freq=?" if fr else ""
+            for day in sorted({k[2] for k in meta if k[0] == ds and (k[1] or "") == fr and k[2] >= since}):
+                fp = _fact_unit_file(ds, fr, day)
+                if fp is None or not fp.is_file():
+                    continue
+                try:
+                    f_agg = con.execute(_agg_sql(cols, f"read_parquet('{fp.as_posix()}')")).fetchone()
+                    params = [day] + ([fr] if fr else [])
+                    l_agg = con.execute(
+                        _agg_sql(cols, f"{ds} WHERE CAST({ts} AS DATE)=CAST(? AS DATE){where_extra}"),
+                        params).fetchone()
+                except Exception as exc:                       # noqa: BLE001
+                    bad.append((ds, fr, day, "查不动", str(exc)[:60], ""))
+                    continue
+                checked += 1
+                if f_agg != l_agg:
+                    fd = content_digest(f_agg)
+                    ld = content_digest(l_agg)
+                    # 首个差异列（点名用）
+                    diff = ""
+                    if f_agg and l_agg and int(f_agg[0]) == int(l_agg[0]):
+                        for i, c in enumerate(cols):
+                            if f_agg[1 + 3 * i:4 + 3 * i] != l_agg[1 + 3 * i:4 + 3 * i]:
+                                diff = f"列 {c}"
+                                break
+                    if fd != ld:
+                        bad.append((ds, fr, day, fd, ld, diff or "行数不同"))
+    if checked == 0:
+        rep.add("C15b", "事实层↔业务层内容一致", "SKIP",
+                f"窗口近 {days} 天里没有可比单元（**不是通过**）")
+        return
+    if bad:
+        ex = "; ".join(f"{ds}/{fr or '-'}/{day}: 事实层 {fd} vs 业务层 {ld}（{why}）"
+                       for ds, fr, day, fd, ld, why in bad[:4])
+        rep.add("C15b", f"事实层↔业务层内容一致（窗口近 {days} 天）", "FAIL",
+                f"**{len(bad):,} 个单元内容不一致**（行数可能相同 —— 这正是数量判据抓不到的形态）；"
+                f"已验 {checked:,} 个单元；例：{ex}；修：`加密重建.py --load-day <该日>` 重做")
+    else:
+        rep.add("C15b", f"事实层↔业务层内容一致（窗口近 {days} 天）", "PASS",
+                f"{checked:,} 个单元逐日内容摘要全一致（顺序无关整数摘要；"
+                f"**窗口 = 近 {days} 天，不是全库**）。⚠️ 语义边界（lead 2026-10-29 要求写死）："
+                f"**本判据只证明「此刻没有内容漂移」，不证明「过去没被改写过」** —— "
+                f"要追历史只能看 `内容指纹.py` 的基线链（它是唯一记录历史摘要的地方）")
+
+
 # ---------------------------------------------------------------- C7 标的覆盖
 
 # ---------------------------------------------------------------- C7 标的覆盖
@@ -3454,6 +3569,10 @@ def main(argv: list) -> int:
     # 2026-10-28 P4.3 收尾（lead 点名）：事实层↔业务层逐日对账（轻档缺省 / 硬档 --full）
     rep.step("c15_fact_vs_lake", c15_fact_vs_lake, con, rep, full,
              cid="C15", cname="事实层↔业务层逐日对账")
+    # C15b 只在 --full：内容摘要要读两侧全量（~2-4 分钟）
+    if full:
+        rep.step("c15b_content", c15b_content, con, rep,
+                 cid="C15b", cname="事实层↔业务层内容一致")
     # C7 三条判据共用**一次** kline 水位扫描（2026-10-25 DEF-20261025-01）：
     # 原先三条各扫各的（8+8+1 次全表扫，实测 ~50s @9.35 亿行）；三者要的是同一个
     # {(标的,周期) → 最后 ts}。**扫描次数变了，三条判据的口径一个字没变**。
