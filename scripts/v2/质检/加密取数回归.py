@@ -846,7 +846,24 @@ def case_r5() -> None:
     #    运行期副作用与依赖边 ⇒ 改为 ast 解析源码字面量。
     prod = {t: _ddl_cols(ddl) for t, ddl in
             _const_dict_strs(_module_source("加密重建.py"), "DDL").items()}
-    src = {n: _module_source(n) for n in ("加密日更.py", "加密归档源.py", "_visionsrc.py")}
+    # 🔴 2026-10-30 扩面（子代理只读审查抓到的**覆盖面假绿**）：名单原来只有 3 个模块，
+    #    而 `加密重建.py:1734`（n1 入库的账本写入口）里 `INSERT INTO import_log SELECT * FROM _ld_ledger`
+    #    一直在 —— 判据却打印「3 个写库模块 0 处 SELECT *」⇒ 读的人以为已封死。
+    #    ⇒ ① 把 n1/n2 真正的写库模块全部纳入；② 加一条**覆盖面自检**：`落地\*.py` 里凡出现
+    #    `INSERT INTO` 的模块必须在本名单里，否则判红（新增写库模块忘了登记 = 判据射程静默缩水）。
+    src = {n: _module_source(n) for n in
+           ("加密日更.py", "加密归档源.py", "_visionsrc.py", "加密重建.py", "加密事实层.py")}
+    _land = Path(RIJ.__file__).parent                      # …/scripts/v2/落地
+    # ⚠️ 射程：**只管加密域**（`加密*.py`）—— A 股/ETF/公告等落地脚本各有各的写路径判据，
+    #    不在这里一把扫（那是"一个判据管全部"的假安心，也会让本判据天天红）。
+    _writers = sorted(p.name for p in _land.glob("加密*.py")
+                      if "INSERT INTO" in p.read_text(encoding="utf-8", errors="replace"))
+    _miss = [n for n in _writers if n not in src]
+    if _miss:
+        bad("R5 扫描面覆盖加密域全部写库模块",
+            "落地\\加密*.py 里出现 INSERT INTO 但没进 R5 名单：%s（判据射程缩水 = 假绿）" % "、".join(_miss))
+    else:
+        ok("R5 扫描面覆盖加密域全部写库模块", "%d 个加密写库模块全部在名单内" % len(_writers))
 
     # ---- ① 三个写库模块的**真正会执行**的 SQL 里不许有位置式 `INSERT INTO … SELECT *`
     hits = []

@@ -1731,7 +1731,14 @@ def _write_ledger_for_unit(con, sp, ds: str, fr: str | None, day: str, n_rows: i
                                      "created_at", "granularity"])
     con.register("_ld_ledger", df)
     try:
-        con.execute("INSERT INTO import_log SELECT * FROM _ld_ledger")
+        # 🔴 2026-10-30：**显式列名**（R5 射程扩到本模块后抓出的最后一处位置式 INSERT —— DEF-20261029-01 同族）。
+        #    为什么危险：`SELECT *` 按 **DataFrame 列序**绑定，而 `import_log` 是会加列的表
+        #    （10-29 刚加 `granularity`）⇒ 列序一漂就把值写进错的列，而且**不报错**。
+        #    判据 = `加密取数回归` R5「R5 禁位置式 INSERT」（把本行改回 `INSERT … SELECT *` ⇒ 该条必红）。
+        con.execute("INSERT INTO import_log (dataset, symbol, freq, period, kind, trade_date, "
+                    "rows, status, elapsed_ms, created_at, granularity) "
+                    "SELECT dataset, symbol, freq, period, kind, trade_date, "
+                    "rows, status, elapsed_ms, created_at, granularity FROM _ld_ledger")
     finally:
         con.unregister("_ld_ledger")
 

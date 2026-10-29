@@ -1127,9 +1127,43 @@ def scan_workspace(root: Path, d: str) -> list:
 
 
 # ---------------------------------------------------------------- ④ 生产侧产物
+#: 夹具产物目录前缀（`报告\回测\t_cli_managed` / `报告\因子\t_*` …）。
+#: 🔴 2026-10-30 加（IMP-20261016-23 的落地）：`fixtures\t_cli_*.py` 的产物落在 `报告\回测\` 下，
+#:    以前被 §五「生产侧」当成**生产产出**列出来（t_cli_managed 7,632 文件 / t_cli_sizing_ref 3,440），
+#:    于是"当天生产做了什么"这条读数是假的。**夹具产物单独一栏（fixtures），不计入服务产出。**
+#:    判据 = 自检 ⑥c/⑥d（把过滤删掉 ⇒ ⑥c 必红）。
+_PROD_FIXTURE_PREFIX = ("t_", "tmp_", "_tmp")
+
+
+def _is_fixture_dir(name) -> bool:
+    return str(name or "").startswith(_PROD_FIXTURE_PREFIX)
+
+
+def prod_product_counts(p: dict) -> dict:
+    """生产侧四类产出的条数（**不含夹具**）。"""
+    return {"backtests": len(p.get("backtests") or []),
+            "alpha_runs": len(p.get("alpha_runs") or []),
+            "live_orders": len(p.get("live_orders") or []),
+            "kb_advice": len(p.get("kb_advice") or [])}
+
+
+def _prod_summary_line(p: dict) -> str:
+    """§五 的一句总账（IMP-20261016-24：「当天服务产出 = 0」必须是**显式行**，不能靠读者自己数）。"""
+    c = prod_product_counts(p)
+    n = sum(c.values())
+    if n == 0:
+        return ("**当日服务产出 = 0**（回测 0 / 因子 run 0 / 操作单 0 / 建议台账 0）"
+                " —— 这一天生产模式没有留下任何**投资服务**产物（研发/运维不算服务产出）")
+    return ("**当日服务产出 = %d**（回测 %d / 因子 run %d / 操作单 %d / 建议台账 %d）"
+            % (n, c["backtests"], c["alpha_runs"], c["live_orders"], c["kb_advice"]))
+
+
 def scan_prod(root: Path, d: str, vault: Path) -> dict:
-    out: dict = {"backtests": scan_dirs(root / "报告" / "回测", d),
-                 "alpha_runs": scan_dirs(root / "报告" / "因子", d),
+    _bt = scan_dirs(root / "报告" / "回测", d)
+    _al = scan_dirs(root / "报告" / "因子", d)
+    out: dict = {"backtests": [x for x in _bt if not _is_fixture_dir(x["dir"])],
+                 "alpha_runs": [x for x in _al if not _is_fixture_dir(x["dir"])],
+                 "fixtures": [x for x in _bt + _al if _is_fixture_dir(x["dir"])],
                  "live_orders": [], "kb_advice": [], "kb_review": []}
     rep = root / "apps" / "live" / "data" / "reports"
     if rep.is_dir():
@@ -1149,6 +1183,8 @@ def scan_prod(root: Path, d: str, vault: Path) -> dict:
     mon = vault / "90-日志" / "月报"
     if mon.is_dir():
         out["kb_review"] = [f.name for f in sorted(mon.glob("%s.md" % d[:7]))]
+    # IMP-20261016-24 的机器可读版：四类产出全 0 ⇒ 显式 True（§五 会打一句显式行）
+    out["service_output_zero"] = not any(prod_product_counts(out).values())
     return out
 
 
@@ -1588,12 +1624,21 @@ def render_evidence_md(ev: dict) -> str:
         L.append("（无）")
     L += ["", "## 五、生产侧（产出了什么）", ""]
     p = ev["prod"]
+    # 🔴 2026-10-30（IMP-20261016-24）：先给**一句总账**，再给分项 —— 「服务产出 = 0」必须是
+    #    显式行。理由：2026-10-16 那轮复盘里，生产侧整天没有操作单/建议台账，而证据包只逐项写
+    #    "当天无"，读者（和下一轮的我）会当成"没什么可看的"跳过 ⇒ 服务面为零这件事**没人报警**。
+    L.append(_prod_summary_line(p))
     for key, name in (("backtests", "回测产物 `报告\\回测\\`"), ("alpha_runs", "因子 run `报告\\因子\\`")):
         if p[key]:
             L.append("**%s**：%s" % (name, "、".join("%s（%d 文件）" % (x["dir"], x["files_today"])
                                                    for x in p[key][:10])))
         else:
             L.append("**%s**：当天无" % name)
+    if p.get("fixtures"):
+        # 夹具产物单独一栏：它们**不是**生产产出（IMP-20261016-23），但仍要可见 ——
+        # 否则「报告\回测 里有东西」这件事会从读数里整段消失，下一个人又要重新怀疑一次。
+        L.append("**（夹具产物，不算生产产出）**：" + "、".join(
+            "%s（%d 文件）" % (x["dir"], x["files_today"]) for x in p["fixtures"][:10]))
     if p["live_orders"]:
         L.append("**实盘操作单**：" + "、".join("`%s`" % x for x in p["live_orders"][:10]))
     else:
@@ -2012,9 +2057,16 @@ def cmd_台账(root: Path, a) -> int:
             # 🔵 2026-10-28（IMP-20261027-04）：**复核后继续跟踪**（到期表态的第四种合法选择）。
             #    没有它，到期的人只有"升 approved / block / drop"三条路 ⇒ 会为了消 Warning 而 drop 真问题。
             #    要求：必须写理由（为什么还不能做）+ 新的复核日（缺省 +90 天），并留痕到 note。
+            #    🔴 2026-10-30 加**次数上限 2**（见 track_overdue_audit 的 re2 注释）：顺延是唯一
+            #    不产生动作的选项 ⇒ 不封顶就能把问题一轮轮推下去（实测 130 open / 98 条停滞 >3 天）。
             if (hit.get("status") or "open") != "open":
                 print("rejected: %s 已是 %s（对已关项复核没有意义）" % (tid, hit.get("status")),
                       file=sys.stderr)
+                return 1
+            if int(hit.get("reaffirm_n") or 0) >= 2:
+                print("rejected: %s 已顺延 %d 次 ⇒ 第 3 次必须表态为 **做**（kind approved）"
+                      "或 **不做**（drop，带逐条理由）；不许再顺延"
+                      % (tid, int(hit.get("reaffirm_n") or 0)), file=sys.stderr)
                 return 1
             why = (getattr(a, "why", "") or "").strip()
             if len(why) < 10:
@@ -2032,7 +2084,8 @@ def cmd_台账(root: Path, a) -> int:
                 print("bad_args: 新的复核日必须晚于今天（顺延不能就地归零）", file=sys.stderr)
                 return 2
             hit["review_by"] = nxt
-            hit["note"] = ("[复核 %s] %s" % (_today().isoformat(), why))[:400]
+            hit["reaffirm_n"] = int(hit.get("reaffirm_n") or 0) + 1
+            hit["note"] = ("[复核#%d %s] %s" % (hit["reaffirm_n"], _today().isoformat(), why))[:400]
             ledger_save(root, items)
             ledger_render(root, items)
             if getattr(a, "json", False):
@@ -2340,10 +2393,20 @@ def check_track_overdue(items: list, today=None, days: int = 14, stale_days: int
                                 "title": (x.get("title") or "")[:60]})
     overdue.sort(key=lambda r: (-{"high": 3, "mid": 2, "low": 1}.get(r["severity"], 0), -r["age"]))
     past_review.sort(key=lambda r: (r["review_by"], -{"high": 3, "mid": 2, "low": 1}.get(r["severity"], 0)))
+    # 🔴 2026-10-30（本轮机制迭代）：**顺延次数上限**。`reaffirm` 是"到期表态"的第四种合法选择，
+    #    但它是**唯一一种不产生动作**的选择 ⇒ 不设上限就会被用来把问题一轮轮推下去
+    #    （2026-10-30 实测：open 130 条 / 停滞 >3 天 98 条 / 最老的 10-14 登记）。
+    #    口径：同一项**最多顺延 2 次**，第 3 次必须"做（approved）或不做（drop）"。
+    #    判红（不是 WARN）：这一条判的就是"台账会不会烂在顺延里"，WARN 等于没判。
+    re2 = [{"id": x.get("id"), "n": int(x.get("reaffirm_n") or 0),
+            "review_by": _review_by_effective(x), "title": (x.get("title") or "")[:60]}
+           for x in items if (x.get("status") or "open") == "open"
+           and (x.get("kind") or "track") == "track" and int(x.get("reaffirm_n") or 0) >= 2]
     n = len(track_open)
     return {"days": days, "stale_days": stale_days, "n_track_open": n, "n_overdue": len(overdue),
             "n_stale": stale,
             "n_past_review": len(past_review), "past_review": past_review,
+            "n_reaffirm2": len(re2), "reaffirm2": re2,
             "rate": (len(overdue) / n) if n else 0.0,
             "stale_rate": (stale / n) if n else 0.0,
             "by_severity": {s: sum(1 for r in overdue if r["severity"] == s)
@@ -2411,6 +2474,12 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
                      "不做 ⇒ drop，均带理由）：%s"
                      % (to["n_past_review"],
                         "｜".join("%s(%s)" % (r["id"], r["review_by"]) for r in to["past_review"][:5])))
+    # 🔴 2026-10-30 机制迭代：**顺延上限**（判红，不是 WARN）—— 判的就是"台账会不会烂在顺延里"。
+    if to.get("n_reaffirm2"):
+        fails.append("track **顺延已满 2 次仍未做** %d 条（必须做 ⇒ kind approved 或不做 ⇒ drop，"
+                     "禁止第 3 次 reaffirm）：%s"
+                     % (to["n_reaffirm2"],
+                        "｜".join("%s(%s)" % (r["id"], r.get("review_by")) for r in to["reaffirm2"][:5])))
     # ⑯ 工作树未提交（IMP-20261016-01；2026-10-19 复盘实测该判据此前是**空壳**：读取点存在、
     #    产出点从来没有 ⇒ 永远报 "0 项"）。只 WARN 不判红：正在开发中的当天改动不该判红，
     #    "过了夜还没提交"才是交付风险（本仓已复发 4 次：10-16 / 10-17 / 10-19 各一批）。
@@ -2657,6 +2726,12 @@ def _fixture(root: Path) -> tuple:
     bt.mkdir(parents=True, exist_ok=True)
     (bt / "NOTES.md").write_text("# demo\n", encoding="utf-8")
     _touch(bt / "NOTES.md", D, "18:00")
+    # 夹具产物（IMP-20261016-23 的负例）：`fixtures\t_cli_managed.py` 的产落在 报告\回测\ 下，
+    # 它与 demo_strategy **同一天**有改动 ⇒ 若过滤失效，二者會被一起当成"生产产出"。
+    _fx = root / "报告" / "回测" / "t_cli_managed"
+    _fx.mkdir(parents=True, exist_ok=True)
+    (_fx / "NOTES.md").write_text("# 夹具产物（不是生产产出）\n", encoding="utf-8")
+    _touch(_fx / "NOTES.md", D, "13:59")
     lo = root / "apps" / "live" / "data" / "reports" / "主账户" / D
     lo.mkdir(parents=True, exist_ok=True)
     (lo / "操作单.json").write_text('{"schema":1}', encoding="utf-8")
@@ -2776,9 +2851,26 @@ def self_test() -> tuple:
                 str([w["task"] for w in ev["dev"]["workspace"]]))
         else:
             chk("⑥b 归档 junction 不计入工作区留痕（跳过：mklink 不可用）", True, "")
+        # ⑥c/⑥d/⑥e 生产侧口径（2026-10-30，IMP-20261016-23 + IMP-20261016-24）
+        #    把 `_is_fixture_dir` 过滤删掉 ⇒ ⑥c 必红；把 `_prod_summary_line` 的零值分支删掉 ⇒ ⑥e 必红。
+        chk("⑥c `t_*` 夹具产物单独成栏、**不计入**生产产出",
+            any(x["dir"] == "t_cli_managed" for x in ev["prod"].get("fixtures") or [])
+            and not any(x["dir"] == "t_cli_managed" for x in ev["prod"]["backtests"]),
+            str({"fixtures": [x["dir"] for x in ev["prod"].get("fixtures") or []],
+                 "backtests": [x["dir"] for x in ev["prod"]["backtests"]]}))
+        chk("⑥e 只有夹具时总账必须是「服务产出 = 0」（生产侧为零不被静默吞掉）",
+            "当日服务产出 = 0" in _prod_summary_line(
+                {"backtests": [], "alpha_runs": [], "live_orders": [], "kb_advice": [],
+                 "fixtures": [{"dir": "t_cli_managed", "files_today": 99}]})
+            and ev["prod"].get("service_output_zero") is False,
+            _prod_summary_line({"backtests": [], "alpha_runs": [], "live_orders": [], "kb_advice": []})[:80])
         # ⑦ 渲染 + 落盘
         md = render_evidence_md(ev)
         chk("⑦ 人读证据包含关键节", all(k in md for k in ("读数", "运行账本", "改进台账", "看不到的")))
+        # ⑥d（真正的断言，要用渲染后的 md）：夹具那天有 demo_strategy + 操作单 + 建议台账 = 3
+        chk("⑥d 服务产出总账行出现在 §五（有产物 ⇒ 显式 3，且不是 = 0）",
+            "当日服务产出 = 3" in md and "当日服务产出 = 0" not in md,
+            [ln for ln in md.splitlines() if "服务产出" in ln][:2])
         jp, mp = write_evidence(root, ev)
         chk("⑦ 证据包落盘", jp.is_file() and mp.is_file())
 
@@ -2807,6 +2899,27 @@ def self_test() -> tuple:
         chk("⑧ 台账人读视图重生成", (root / REPORT_SUB / LEDGER_MD).is_file())
         chk("⑧ 重复 close 必须被拒（不许改写历史）", cmd_台账(root, argparse.Namespace(
             action="close", id=tid, note="再来一次", why="", json=True)) == 1)
+        # ⑧f 顺延上限（2026-10-30 机制迭代）：reaffirm 是唯一"不产生动作"的表态 ⇒ 最多 2 次，
+        #    第 3 次必须做(approved)或不做(drop)。负例化身：把上限判断删掉 ⇒ 本条由 1 变 0（必红）。
+        ns_r = argparse.Namespace(action="add", mode="dev", title="夹具顺延项", action_txt="以后做",
+                                  accept="跑 复盘.py 体检 rc=0", evidence="证据", ref="",
+                                  severity="mid", date=D, json=True)
+        cmd_台账(root, ns_r)
+        _it, _ = ledger_load(root)
+        rid = [x["id"] for x in _it if (x.get("title") or "") == "夹具顺延项"][-1]
+        _r = []
+        for _i in range(3):
+            _r.append(cmd_台账(root, argparse.Namespace(
+                action="reaffirm", id=rid, why="下一步第一步：先量一次基线再排期（夹具理由足够长）",
+                review_by="2099-01-%02d" % (_i + 1), json=True)))
+        chk("⑧f 顺延最多 2 次，第 3 次必须被拒（rc 序列 0,0,1）", _r == [0, 0, 1], str(_r))
+        _it2, _ = ledger_load(root)
+        _rr = next((x for x in _it2 if x.get("id") == rid), {})
+        chk("⑧f 顺延次数落账（reaffirm_n=2）且复核日被推到最后一档",
+            int(_rr.get("reaffirm_n") or 0) == 2 and _rr.get("review_by") == "2099-01-02",
+            str({k: _rr.get(k) for k in ("reaffirm_n", "review_by")}))
+        # 清掉夹具项：它已 reaffirm_n=2，留着会让后面的 ⑨/⑭b/⑭e 看见"顺延满 2 次"⇒ 假红
+        cmd_台账(root, argparse.Namespace(action="drop", id=rid, why="夹具清理：本条只为验顺延上限", json=True))
 
         # ⑨ 体检：缺判断篇 ⇒ 红；补上 ⇒ 绿（with_self_test=False：避免自检↔体检互递归）
         a = argparse.Namespace(days=3, json=True)
