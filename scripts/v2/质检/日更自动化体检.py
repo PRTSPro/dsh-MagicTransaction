@@ -60,6 +60,49 @@ NIGHT_DOCS = {
     "A-data 每日复盘": ROOT / ".agents" / "prompts" / "每日复盘_0300.md",
 }
 
+#: 每日质检报告的落盘目录 —— 判据 ⑩ 读它（02:10 那轮**唯一的可验收产物**）
+REPORT_DIR = ROOT / "工作区" / "日更自动化_20261009"
+
+
+def latest_report() -> tuple:
+    """最新一份 `报告_每日质检_<YYYYMMDD>.md` → (日期串, 全文)；没有 ⇒ ("", "")。"""
+    if not REPORT_DIR.exists():
+        return "", ""
+    best, txt = "", ""
+    for p in REPORT_DIR.glob("报告_每日质检_*.md"):
+        m = re.fullmatch(r"报告_每日质检_(\d{8})\.md", p.name)
+        if m and m.group(1) > best:
+            best, txt = m.group(1), p.read_text(encoding="utf-8", errors="replace")
+    return best, txt
+
+
+def judge_report_shape(txt: str) -> list:
+    r"""质检报告的**交付下限**：→ 缺什么（空列表 = 合格）。纯函数，`--self-test` 覆盖。
+
+    为什么需要（2026-10-30 复盘实测）：门禁「日更载体」只核"任务是否挂着"，
+    **没有一个判据读报告内容** ⇒ ③ 主动筛查 / ⑤ 加密两节写成"无异常"也算交付。
+    15 份实测：③ 段字数 **203 ~ 8,996 字**（10-17 最薄）、⑤ 段有 4 份干脆没有
+    （10-14/15/17/18，那时模板里 ⑤ 还是"未验证项"）—— 质量全靠当晚自觉，没有兜底。
+
+    这里只卡**结构下限**（有这几节、③ 不是一句话、未验证项非空），**不判内容对错**：
+    语义对不对仍由人/Agent 判；判据只保证"**没写就不算交付**"，防它静默退化成打卡。
+    """
+    t = txt or ""
+    miss: list = []
+    if len(t) < 1500:
+        miss.append("报告过短（%d 字 < 1500）" % len(t))
+    if "主动筛查" not in t:
+        miss.append("③ 主动筛查段")
+    m = re.search(r"(?ms)^##+[^\n]*主动筛查[^\n]*\n(.*?)(?=^## |\Z)", t)
+    seg = (m.group(1) if m else "").strip()
+    if len(seg) < 800:
+        miss.append("③ 主动筛查段落过短（%d 字 < 800 下限）" % len(seg))
+    if "未验证" not in t:
+        miss.append("未验证项段")
+    if "加密" not in t:
+        miss.append("⑤ 加密（cryptonight / 回补）")
+    return miss
+
 # 十步配方（.agents\skills\data-cli\references\日更十步.md）里出现的路径
 STEP_SCRIPTS = [
     r"scripts\v2\落地\分钟腾讯日更.py",
@@ -625,6 +668,19 @@ def self_test() -> int:
     ck("⑲d prompt 为空/缺字段 ⇒ 判红（fail-closed，不许当通过）",
        night_prompt_ok("") is False and night_prompt_ok(None) is False)
 
+    # ── ㉕~㉗（2026-10-30 加）：质检报告的**交付下限**（③/⑤ 不许静默退化成打卡）──
+    #   负例来自 15 份实测：③ 段最薄 203 字、⑤ 段有 4 份根本没有。
+    ck("㉕ 缺『主动筛查』段 ⇒ 判红（写\"无异常\"不算交付）",
+       any("主动筛查" in x for x in judge_report_shape("# 报告\n" + "x" * 2000 + "\n⑤ 加密\n未验证\n")))
+    ck("㉖ ③ 段只有一句话 ⇒ 判红（800 字下限）",
+       any("过短" in x for x in judge_report_shape(
+           "# 报告\n## 4. ③ 主动筛查\n无异常。\n## 5. ⑤ 加密\n剩余 7\n## 6. 未验证项\n- 一条\n"
+           + "x" * 1600)))
+    ck("㉗ 结构齐 ⇒ 合格（不因\"写得短\"误伤，只卡下限）",
+       judge_report_shape(
+           "# 报告\n## 4. ③ 主动筛查\n" + "发现" * 500
+           + "\n## 5. ⑤ 加密\n剩余 7\n## 6. 未验证项\n- 一条\n" + "x" * 1600) == [])
+
     # ── ⑳~㉔（2026-10-28 加）：**phase 暂停开关**的判读（加密业务层重建 P-1 硬闸的可见性判据）──
     #   负例是"闸失效而无人看见"的两种形态：该停说成没停（③）、停着没人管（④）。
     _ok_row = {"phase": "cryptonight", "paused": True, "kind": "active",
@@ -1044,6 +1100,29 @@ def main() -> int:
                                       for r in _paused_now],
                            "bad": pause_bad, "rows": pause_rows}
 
+    # ⑩ 每日质检报告的**交付下限**（2026-10-30 加）
+    #    为什么：那份报告是 02:10 轮次唯一可验收的产物，而此前**没有任何判据读它** ⇒
+    #    ③ 主动筛查 / ⑤ 加密写"无异常"也能交差（15 份实测 ③ 段 203~8,996 字、⑤ 有 4 份缺失）。
+    #    这里只卡"有没有写够"，不判"写得对不对"—— 后者仍由人/Agent 判，判据不越位。
+    _rd, _rt = latest_report()
+    _rpt_info: dict = {"date": _rd, "age_days": None, "shape_missing": []}
+    if not _rd:
+        fails.append("⑩ 找不到 `工作区\\%s\\报告_每日质检_*.md` —— 02:10 那轮的交付物不在，"
+                     "无法证明 ③ 主动筛查 / ⑤ 加密 做过" % REPORT_DIR.name)
+    else:
+        from datetime import date as _date, datetime as _dt
+        try:
+            _age = (_date.today() - _dt.strptime(_rd, "%Y%m%d").date()).days
+        except ValueError:
+            _age = 999
+        _rmiss = judge_report_shape(_rt)
+        _rpt_info = {"date": _rd, "age_days": _age, "shape_missing": _rmiss}
+        if _age > 3:
+            fails.append("⑩ 最新质检报告 %s 已 %d 天未更新（02:10 那轮没交付）" % (_rd, _age))
+        if _rmiss:
+            fails.append("⑩ 最新质检报告 %s 缺交付下限：%s" % (_rd, "；".join(_rmiss)))
+    info["latest_report"] = _rpt_info
+
     if as_json:
         print(json.dumps({"ok": not fails, "schema": 1, "data": info, "failures": fails},
                          ensure_ascii=False, indent=1))
@@ -1108,6 +1187,13 @@ def main() -> int:
                      _r.get("approved_by"), (_r.get("reason") or "")[:60], _exp))
         if not _prows:
             print("     （暂停只对**单个 phase**生效；恢复 = 删文件）")
+        # ⑩ 质检报告的交付下限（2026-10-30 加）：③/⑤ 不许退化成"无异常"
+        _rpt = info.get("latest_report") or {}
+        if _rpt.get("date"):
+            _rs = _rpt.get("shape_missing") or []
+            print("  ⑩ 质检报告交付下限（%s，%s 天前）：%s"
+                  % (_rpt.get("date"), _rpt.get("age_days"),
+                     ("缺 " + "；".join(_rs)) if _rs else "齐"))
         for _r in (_pp.get("rows") or []):
             if not _r.get("paused") and _r.get("kind") == "expired":
                 print("     ⏰ %s：暂停已于 %s 到期（**已自动解冻 = 不算暂停**，但仍建议删文件）"
