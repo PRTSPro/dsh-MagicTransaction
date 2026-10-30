@@ -151,12 +151,15 @@ def _gate_run_files(days: int, logs_root: Path | None = None) -> list[Path]:
       ① 保留原通配（老布局 / 人读日志）；
       ② 额外纳入所有 `*.jsonl`，但用内容过滤 —— **必须真的含 `gate.domain` 事件**才算门禁运行
          （否则会把别的命令的分段日志当成门禁运行，那是另一种假绿）。
+      ③ 🔴 **还要覆盖 `.jsonl.tmp`**（2026-10-30 实测）：分段写盘时写入中的段是 `seg-*.jsonl.tmp`，
+         封口后才重命名 ⇒ 只 glob `.jsonl` 会**看不见正在跑的/刚跑完的那一段**，
+         G1 覆盖度会因此把"刚跑过"记成"没跑"（或反之），是同一族假读数。
     """
     cut = date.today() - timedelta(days=days)
     out: list[Path] = []
     seen = set()
     _root = logs_root or LOGS
-    for pat in ("*/*门禁*.jsonl", "*/*.jsonl"):
+    for pat in ("*/*门禁*.jsonl*", "*/*.jsonl*"):
         for f in _root.glob(pat):
             if f in seen:
                 continue

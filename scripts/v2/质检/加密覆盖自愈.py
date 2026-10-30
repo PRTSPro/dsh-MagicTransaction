@@ -170,7 +170,9 @@ def main(argv: list) -> int:
             log("  ⏱ 预算用尽 ⇒ 剩余留给下一轮")
             break
         d, fqs = item["day"], item["freqs"]
-        job = ROOT / "工作区" / "加密生产就绪_20261029" / "_vision补原始层.py"
+        # 🔴 2026-10-30：改调**正式资产**。原来指 `工作区\...\_vision补原始层.py`（`_` 前缀 = 可清理），
+        #    而本步是日更链 n2b 每天跑的 ⇒ 清工作区就断链（AGENTS.md 硬边界 1 的那类事故）。
+        job = ROOT / "scripts" / "v2" / "落地" / "加密静态站补数.py"
         if not job.is_file():
             log(f"  ✗ 缺 vision 驱动脚本 {job} ⇒ 跳过 vision 补数（不许静默当成功）")
             break
@@ -180,6 +182,19 @@ def main(argv: list) -> int:
                            cwd=str(ROOT), timeout=max(120, int(budget)))
         tail = [ln for ln in (r.stdout or "").splitlines() if "下载：" in ln]
         log(f"  [vision {d} {','.join(fqs)}] rc={r.returncode}｜{tail[-1][:140] if tail else '(无汇总行)'}")
+        # 🔴 2026-10-30：**vision 是 T+2 发布**（实测 10-28/10-29 当天 404，10-27 才有）。
+        #    「还没发布」不是我们的失败 ⇒ 记 pending，不参与 rc。T+2 之后仍 404 才算真失败。
+        _is_404 = any(("404" in ln) or ("Not Found" in ln) for ln in tail[-3:])
+        if _is_404:
+            try:
+                from datetime import date as _d, timedelta as _td
+                _age = (_d.today() - _d.fromisoformat(str(d))).days
+            except Exception:                                  # noqa: BLE001
+                _age = 99
+            if _age <= 2:
+                got.setdefault("pending_source", []).append(d)
+                log(f"    ↑ vision 尚未发布该日（T+{_age}，T+2 才发）⇒ 记 pending，不算失败")
+                continue
         if r.returncode == 0:
             got["vision_ok"] += 1
             try:
@@ -212,10 +227,21 @@ def main(argv: list) -> int:
 
     # ---- ③ 复检 ----
     g2 = gaps()
-    left = len(g2["kline"]) + len(g2["stats"])
+    # 🔴 2026-10-30：**"缺口全落在 vision 未发布日"不算失败**（rc=0）。
+    #    实测 10-29：vision 是 T+2 发布，当天必 404；原 `ok = left == 0` ⇒ cryptonight 每晚红。
+    #    ⚠️ 不是放宽：只要有一个缺口**不在** pending 名单里，仍判失败。
+    _pending = set(got.get("pending_source") or ())
+    # ⚠️ `gaps()` 的 key 是 **(freq, day)**（见其 docstring）⇒ 取 `x[1]` 才是 day。
+    #    2026-10-30 实测踩到：写成 `x[0]` 取到的是 freq，与 day 永不相等 ⇒ 判据形同失效。
+    _still_k = {x[1] for x in (g2["kline"] or [])} - _pending
+    _still_s = {x[1] for x in (g2["stats"] or ())}
+    left = len(_still_k) + len(_still_s)
     ok = left == 0
     log(f"\n[{CMD}] 复检：kline 缺 {len(g2['kline'])}｜统计族缺 {len(g2['stats'])}"
-        f"（补前 {len(k) + len(s)}）⇒ {'全部补齐' if ok else '仍有缺口，下一轮续'}")
+        f"（补前 {len(k) + len(s)}）⇒ "
+        + ("全部补齐" if left == 0 and not _pending
+           else (f"**全部落在 vision 未发布日 {sorted(_pending)} ⇒ 记 pending，不算失败**"
+                 if left == 0 and _pending else "仍有缺口，下一轮续")))
     if plan["unrecoverable"]:
         log(f"  ⚠ {len(plan['unrecoverable'])} 项超 30 天墙、永久不可补（需登记缺口账本）：")
         for x in plan["unrecoverable"][:6]:

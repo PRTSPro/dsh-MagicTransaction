@@ -65,7 +65,8 @@ EXEMPT: dict[str, str] = {
 #: 所以门禁跑它时自检必然执行（不必再单列域 / 进聚合器）。**理由必须带行号**，便于复核。
 UNCONDITIONAL: dict[str, str] = {
     "lake视图路径.py": "self_test() 在 main 里无条件调用（L202 `errs = self_test()`）",
-    "备份体检.py": "self_test() 在主路径里跑（L571，仅 `--json` 时跳过；门禁命令不带 --json ⇒ 必跑）",
+    "备份体检.py": "self_test() 在主路径无条件调用（2026-10-30 复核：`st = self_test(verbose=not a.json)` "
+                 "在 argparse 之后**无条件**执行；旧注释『仅 --json 时跳过』已过时）",
 }
 
 

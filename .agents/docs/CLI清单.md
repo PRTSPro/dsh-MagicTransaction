@@ -141,6 +141,7 @@
 | qc | 稳定 | `scripts/v2/质检/孤儿进程.py` | `%PY% scripts\v2\质检\孤儿进程.py` | argparse | — | — | ✓ | ✓ | 孤儿进程 —— 抓「**跑了很多小时却什么都没在干**」的 python/md_tools 进程 |
 | qc | 稳定 | `scripts/v2/质检/实盘容器体检.py` | `%PY% scripts\v2\质检\实盘容器体检.py` | argparse | — | — | ✓ | ✓ | 实盘容器体检 —— 容器里的 Linux 制品**是不是当前源码编出来的**。 |
 | qc | 稳定 | `scripts/v2/质检/工作区归档体检.py` | `%PY% scripts\v2\质检\工作区归档体检.py` | argparse | — | — | ✓ | ✓ | 工作区归档体检 —— `G:\A-data_archive\归档台账.jsonl` 与 E 盘  |
+| qc | 实验 | `scripts/v2/质检/影响面.py` | `%PY% scripts\v2\质检\影响面.py` | argparse | — | — | ✓ | ✓ | 影响面：改动路径 → 该跑哪些门禁域（`门禁.py --affect` 的推导器，B1 2026 |
 | qc | 稳定 | `scripts/v2/质检/待处理日全集.py` | `%PY% scripts\v2\质检\待处理日全集.py` | argparse | — | — | ✓ | ✓ | 门禁判据：**待处理日全集**（DEF-20261026-35）。 |
 | qc | 稳定 | `scripts/v2/质检/必驻层体检.py` | `%PY% scripts\v2\质检\必驻层体检.py` | argparse | — | — | ✓ | ✓ | 必驻层（AGENTS.md）体检 —— 防止"必驻层重新膨胀成第二个 docs" |
 | qc | 工作台 | `scripts/v2/质检/性能验收.py` | `%PY% scripts\v2\质检\性能验收.py` | guard | — | — | ✓ | ✓ | T4 验收 + 性能矩阵:业务层(DuckLake) vs 事实层(parquet_v2) |
@@ -180,7 +181,7 @@
 | qc | 工作台 | `scripts/v2/质检/跨盘一致性.py` | `%PY% scripts\v2\质检\跨盘一致性.py` | argparse | — | — | ✓ | ✓ | 路径与跨盘一致性体检（2026-10-04 立；**2026-10-26 重构成门禁可挂档**， |
 | qc | 稳定 | `scripts/v2/质检/通道巡检.py` | `%PY% scripts\v2\质检\通道巡检.py` | guard | — | — | ✓ | ✓ | ⑭ 分钟数据通道巡检(保底体系的眼睛) |
 | qc | 稳定 | `scripts/v2/质检/量级合理性.py` | `%PY% scripts\v2\质检\量级合理性.py` | argparse | — | — | ✓ | ✓ | 量级合理性判据（数据层） |
-| qc | 稳定 | `scripts/v2/质检/门禁.py` | `%PY% scripts\v2\质检\门禁.py` | argparse | W | — | ✓ | ✓ | 全项目统一门禁（2026-10-01 全项目 review #28 新增） |
+| qc | 稳定 | `scripts/v2/质检/门禁.py` | `%PY% scripts\v2\质检\门禁.py` | argparse | — | ✓ | ✓ | ✓ | 全项目统一门禁（2026-10-01 全项目 review #28 新增） |
 | qc | 稳定 | `scripts/v2/质检/门禁可信度.py` | `%PY% scripts\v2\质检\门禁可信度.py` | argparse | — | — | ✓ | ✓ | 门禁可信度（元判据）—— 回答「**门禁自己可不可信**」，而不是「数据对不对」。 |
 | qc | 工作台 | `scripts/v2/质检/门禁域清单生成.py` | `%PY% scripts\v2\质检\门禁域清单生成.py` | argparse | — | — | — | — | 生成 `.agents/docs/门禁域清单与演进.md` 的「当前域清单」（机械生成，**别手 |
 | qc | 稳定 | `scripts/v2/质检/陷阱台账.py` | `%PY% scripts\v2\质检\陷阱台账.py` | argparse | W | — | ✓ | ✓ | 陷阱台账：`已知陷阱.md` 的每条都必须**登记状态、载体、判据指针与复核日**（2026-1 |
@@ -212,7 +213,7 @@
 
 ## 3c. 写数据层命令 × `--dry-run`（机械生成；判据 = W11）
 
-写数据层命令 **26** 个：已有 `--dry-run` **17** · 登记豁免 **7** · **待补 2**。
+写数据层命令 **25** 个：已有 `--dry-run` **17** · 登记豁免 **6** · **待补 2**。
 
 口径：`--dry-run` 必须**短路在第一次写入之前**（只读挂载算计划 → 打印 → rc=0），**不写 lake / 不写原始层 / 不落文件**。已验证方式见 `.agents\docs\CLI接口规范.md` §6.4。
 
@@ -241,7 +242,6 @@
 | ⬜ 豁免 | `scripts/v2/质检/原始层开关一致性.py` | 只读两档对照 |
 | ⬜ 豁免 | `scripts/v2/质检/原始层接入.py` | 只读核对（SQL 里含 CREATE 字样触发误判） |
 | ⬜ 豁免 | `scripts/v2/质检/跨域写登记.py` | 只读登记表核对（同上） |
-| ⬜ 豁免 | `scripts/v2/质检/门禁.py` | 门禁本身只读；`writes` 是它跑各域带出来的副作用 |
 | 🔴 待补 | `scripts/v2/实盘数据面.py` | W11 告警中 |
 | 🔴 待补 | `scripts/v2/质检/陷阱台账.py` | W11 告警中 |
 

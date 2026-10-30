@@ -109,16 +109,43 @@ TARGETS: list[tuple[str, str, list[str]]] = [
     # `DOMAINS[domain]` NameError 活了整整一天、⑩e 当天完全没跑（2026-10-29 02:19 实测）。
     # 现在自检含"写路径冒烟"（真跑 process(no_write=False)），登记在这里才有意义。
     ("内容指纹", "内容指纹.py", ["--self-test"]),
+    # 2026-10-30（B1）：`--affect` 的推导器 —— 它是"少跑"的唯一开关，4 例纯函数自检**必须**有人跑
+    # （fail-closed 一旦失效，"未登记路径"会被静默当成"没影响" ⇒ 漏检而不自知）。
+    # 本条是 `自检覆盖.py` 当轮点名的产物（它抓到"有旗标但没人跑"）。
+    ("影响面", "影响面.py", ["--self-test"]),
+    # ── 2026-10-30（B3a）：把「（自检）」独立域收进本聚合器 ────────────────────────
+    # 目的：门禁域数瘦身（每个自检域都是 GATES 里一行），**判据一条都不减少** ——
+    # 原来 = 门禁跑 N 个域各带 --self-test；现在 = 本聚合器跑 N 个目标，仍在每轮门禁里执行。
+    # 收益是可读性（门禁表少 17 行）+ 避免"自检域/主域"两套命名；成本不变（同一条自检照样跑）。
+    ("CLI体检", "CLI体检.py", ["--self-test"]),
+    ("共享层边界", "共享层边界.py", ["--self-test"]),
+    ("加密源", "_cryptosrc.py", ["--self-test"]),
+    ("原始层质检", "原始层质检.py", ["--self-test"]),
+    ("孤儿进程", "孤儿进程.py", ["--self-test"]),
+    ("实盘容器体检", "实盘容器体检.py", ["--self-test"]),
+    ("技能体检", "技能体检.py", ["--self-test"]),
+    ("挂载硬编码收敛", "挂载硬编码收敛.py", ["--self-test"]),
+    ("日志质检", "日志质检.py", ["--self-test"]),
+    ("日更自动化体检", "日更自动化体检.py", ["--self-test"]),
+    ("架构边界", "架构边界.py", ["--self-test"]),
+    ("注册表同构判据", "注册表同构判据.py", ["--self-test"]),
+    ("磁盘水位", "磁盘水位.py", ["--self-test"]),
+    ("跨域写登记", "跨域写登记.py", ["--self-test"]),
+    ("门禁可信度", "门禁可信度.py", ["--self-test"]),
+    ("日更机械", "日更机械.py", ["--self-test"]),
+    ("路径单一来源", "路径.py", []),          # 无旗标：直接跑它自己就是自检
+    ("数据量级合理性", "量级合理性.py", ["--self-test"]),   # B3a：删掉自检域后收进聚合器
 ]
 
 
 def _resolve(script: str) -> Path:
-    r"""脚本定位：先 `质检\`，再 `策略契约\`（两个判据目录，见 `自检覆盖.SCAN_DIRS`）。"""
-    p = QC / script
-    if p.exists():
-        return p
-    alt = ROOT / "scripts" / "v2" / "策略契约" / script
-    return alt if alt.exists() else p
+    r"""脚本定位：`质检\` → `策略契约\` → `scripts\v2\`（2026-10-30 B3a 扩：`日更机械` / `路径` 在 v2 根）。"""
+    for p in (QC / script,
+              ROOT / "scripts" / "v2" / "策略契约" / script,
+              ROOT / "scripts" / "v2" / script):
+        if p.exists():
+            return p
+    return QC / script
 
 
 # ── ④d 扩面：`subprocess.*(text=True)` 缺 `encoding=` 的三块盲区（DEF-20261027-07）─────

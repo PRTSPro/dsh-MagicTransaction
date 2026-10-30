@@ -163,6 +163,10 @@ _PY: list[dict] = [
     dict(domain="qc", verb="加密覆盖自愈", kind="py", entry="scripts/v2/质检/加密覆盖自愈.py",
          stability="稳定", writes=True, machine=True, dry=True,
          doc="加密逐日逐档覆盖缺口自愈（找缺口 → vision 静态站补 kline / REST 补统计族；**只补原始层**）"),
+    dict(domain="land", verb="加密静态站补数", kind="py", entry="scripts/v2/落地/加密静态站补数.py",
+         stability="稳定", writes=True, machine=True, dry=True,
+         doc="用 data.binance.vision 静态站补 kline 原始层（**只落原始层、不写库**；不占 API weight、无保留期）"
+             "—— 2026-10-30 从工作区转正（原 `_vision补原始层.py`，被日更 n2b 每天调用）"),
     dict(domain="qc", verb="加密生产就绪验收", kind="py", entry="scripts/v2/质检/加密生产就绪验收.py",
          stability="稳定", writes=False, machine=True, dry=True,
          doc="加密域生产就绪验收（C16 覆盖率 / C15+V1~V8 / --audit 三月 / 运维自动化 四组判据，任一组红即 rc=1）"),
@@ -220,8 +224,9 @@ _PY: list[dict] = [
     dict(domain="qc", verb="跨盘一致性", kind="py", entry="scripts/v2/质检/跨盘一致性.py", stability="工作台", writes=False, machine=True, dry=False, doc="跨盘一致性体检（2026-10-04 立，整仓迁 E 盘的三轮审计判据固化）"),
     dict(domain="qc", verb="通道巡检", kind="py", entry="scripts/v2/质检/通道巡检.py", stability="稳定", writes=False, machine=True, dry=False, doc="⑭ 分钟数据通道巡检(保底体系的眼睛)"),
     dict(domain="qc", verb="量级合理性", kind="py", entry="scripts/v2/质检/量级合理性.py", stability="稳定", writes=False, machine=True, dry=False, doc="量级合理性判据（数据层）"),
-    dict(domain="qc", verb="门禁", kind="py", entry="scripts/v2/质检/门禁.py", stability="稳定", writes=True, machine=True, dry=False, doc="全项目统一门禁（2026-10-01 全项目 review #28 新增）"),
+    dict(domain="qc", verb="门禁", kind="py", entry="scripts/v2/质检/门禁.py", stability="稳定", writes=False, machine=True, dry=False, doc="全项目统一门禁（2026-10-01 review #28 新增）—— **单例锁**：同一时刻只允许一个实例，被占时本轮不执行、返回 rc=4（非失败）；不写数据层（只写 _state/门禁.lock 与 logs/）。"),
     dict(domain="qc", verb="门禁可信度", kind="py", entry="scripts/v2/质检/门禁可信度.py", stability="稳定", writes=False, machine=True, dry=False, doc="门禁可信度（元判据）—— 回答「**门禁自己可不可信**」，而不是「数据对不对」。"),
+    dict(domain="qc", verb="影响面", kind="py", entry="scripts/v2/质检/影响面.py", stability="实验", writes=False, machine=True, dry=False, doc="影响面：改动路径 → 该跑哪些门禁域（门禁 `--affect` 的推导器，B1 2026-10-30）；共享层/载体/inputs 三条规则，**未登记路径 fail-closed rc=4**（不猜、不静默退化）。"),
     dict(domain="qc", verb="门禁域清单生成", kind="py", entry="scripts/v2/质检/门禁域清单生成.py", stability="工作台", writes=False, machine=False, dry=False, doc="生成 `.agents/docs/门禁域清单与演进.md` 的「当前域清单」（机械生成，**别手改那张表**）"),
     dict(domain="qc", verb="预设体检", kind="py", entry="scripts/v2/质检/预设体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="预设体检 —— DSH 双模式预设（dev 开发模式 / prod 生产模式）的机械判据。"),
 ]

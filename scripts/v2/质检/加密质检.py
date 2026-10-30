@@ -129,7 +129,11 @@ _TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E4
 _KNOWN_FLAGS = ("--online", "--json", "--help", "--symbols", "--seed", "--selftest",
                 "--funding-xcheck", "--no-baseline",
                 # 2026-10-28：C15 **硬档**开关（逐日真 count(*)，分钟级）—— 缺省只跑轻档
-                "--full")
+                "--full",
+                # 2026-10-30（B3b）：**轻档**开关 —— 跳过 C2 唯一键（211s / 占本域 81%）。
+                # 只由门禁的非全量档传；**必须登记在这里**，否则 fail-fast 会把它当未知参数拒掉
+                # （实测：漏登记 ⇒ `bad_args: 未知参数 --no-uniq`，门禁那边表现为"1 秒跑完"）。
+                "--no-uniq")
 CMD = "加密质检"
 
 #: 交易所只保留最近 30 天的那几张表（其"旧"不是缺陷）
@@ -1833,10 +1837,16 @@ def c6b_ledger_hierarchy(con) -> list[tuple]:
     """
     return con.execute("""
         WITH d AS (
+            -- 🔴 2026-10-30（C6b 精度修正）：只统计 **status='ok'** 的明细。
+            --    `status='fail'/'partial'` 且 `rows=0` 的是**失败留痕**（实测 10-30 那 11 行
+            --    写于 10-29 19:44，旧库最后一次写入时 10-30 还没到 ⇒ 必然失败）。
+            --    失败明细不贡献行数，要求它配 1 条 unit 行是错的 —— unit 表达的是
+            --    "这次事务成功了、入了 N 行"，失败事务没有这个语义。
             SELECT dataset, freq, trade_date, sum(rows) AS s, count(*) AS n,
                    count(*) FILTER (WHERE symbol IS NULL OR symbol='') AS n_bad
             FROM import_log
             WHERE granularity='symbol'
+              AND coalesce(status,'') = 'ok'
             GROUP BY 1, 2, 3
         ), u AS (
             SELECT dataset, freq, trade_date, sum(rows) AS rows_u, count(*) AS n_u
@@ -3608,6 +3618,10 @@ def main(argv: list) -> int:
     as_json = "--json" in argv
     online = "--online" in argv
     use_baseline = "--no-baseline" not in argv      # Q10(c)：不读不写"缺口收敛"基线
+    # 🆕 B3b（2026-10-30）：**轻档** —— 跳过 C2 唯一键（211s，占本域 262s 的 81%，且几乎恒绿）。
+    #    只由门禁的非全量档（`--sec/--dev/--affect`）传；**全量/交付档不传 ⇒ 覆盖不减**。
+    #    跳过时判据记 **SKIP**（不是 PASS）—— "没验"必须与"验过"区分开。
+    no_uniq = "--no-uniq" in argv
     symbols: list = []
     seed = 20261002
     funding_n = 2                     # C8② 资金费对拍抽样只数（--funding-xcheck 覆盖）
@@ -3641,7 +3655,10 @@ def main(argv: list) -> int:
         emit(as_json, rep, t0)
         return 1
     c1_tables(con, rep)
-    rep.step("c2_unique", c2_unique, con, rep, cid="C2", cname="唯一键无重复")
+    if no_uniq:
+        rep.add("C2", "唯一键无重复", "SKIP", "轻档跳过（--no-uniq）—— 全量档会真跑；别把 SKIP 当 PASS")
+    else:
+        rep.step("c2_unique", c2_unique, con, rep, cid="C2", cname="唯一键无重复")
     rep.step("c3_continuity", c3_minute_continuity, con, rep, symbols, use_baseline=use_baseline,
              cid="C3", cname="周期连续性")
     rep.step("c4_funding", c4_funding, con, rep, cid="C4", cname="资金费结构")

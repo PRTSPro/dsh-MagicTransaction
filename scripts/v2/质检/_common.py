@@ -133,20 +133,43 @@ PULLER_MARKS = ("日切片落地", "分钟腾讯日更", "复权因子落地", "
                 "财务数据落地", "财务免费源日更")
 
 
+def check(cid: str, status: str, detail: str = "") -> dict:
+    r"""构造一条判据结果 —— `verdict v1` 的 `checks[]` 元素（B2，2026-10-30）。
+
+    `status ∈ PASS/WARN/FAIL/SKIP`（与各域自己的判据编号对应：`C3` / `F2` / `B4`…）。
+    为什么要有它：门禁原来只能扫人读文本尾行来猜"这条红是谁"，有 `checks[]` 才能**定位到判据 id**
+    —— 这是把"红归因覆盖 4/93"往上抬的第一步。
+    """
+    return {"id": str(cid)[:40], "status": str(status).upper()[:8], "detail": str(detail)[:300]}
+
+
 def emit_verdict(command: str, verdict: str, notes=None, extra=None) -> None:
     r"""质检脚本的机器接口（2026-09-30 CLI 审计 P1-6）：--json 时在 stdout 末尾追加 envelope schema=1。
 
     契约（.agentsdocsCLI接口规范.md §1/§2）：JSON 一律 `json.dumps` 默认 ASCII 转义（不带
     ensure_ascii=False，避免 Windows GBK 管道编码歧义）；人读输出留在 stdout 前段，envelope 追加在最后一行。
     `ok` 与退出码：PASS/WARN → true/0，FAIL/ERROR → false/1（WARN 不作为门禁失败，与 run_all 口径一致）。
+
+    🔵 **verdict v1 扩展（B2，2026-10-30）** —— `extra` 里三个**约定键**被提升为固定字段：
+        `checks`    : `[{id,status,detail}]` 逐判据结果（用 `check()` 造）
+        `kind`      : `data_gap` / `judge_invalid` / `flaky` / `None` —— "这条红是谁造成的"
+        `next_step` : 一句话处置（可粘贴命令 / 该看哪份文档）
+    其余键**原样透传**（旧调用 `emit_verdict(cmd, v, notes, {"n": 1})` 行为不变，只多两个 null 字段）。
+    只加不改 ⇒ 不触冻结面（`契约冻结清单.md` §A 允许加字段）。
     """
     import json as _json
 
+    ex = dict(extra or {})
+    data = {"verdict": verdict, "notes": list(notes or [])}
+    data["checks"] = list(ex.pop("checks", None) or [])
+    data["kind"] = ex.pop("kind", None)
+    data["next_step"] = ex.pop("next_step", None)
+    data.update(ex)                       # 旧键原样带上，向后兼容
     env = {
         "schema": 1,
         "ok": verdict in ("PASS", "WARN"),
         "command": command,
-        "data": {"verdict": verdict, "notes": list(notes or []), **(extra or {})},
+        "data": data,
     }
     print(_json.dumps(env))
 

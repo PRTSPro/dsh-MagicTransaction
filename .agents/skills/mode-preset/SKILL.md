@@ -75,6 +75,16 @@ plugin_manager remove_bundle   target=@local/dsh-modes-preset
 ⇒ `target === undefined`）。**改完 patch 要用 `set_bundle`**（它 `selectBundle` + `reload()` 热重载；
 实测 `application: applied`、`listConfigs` 7 → 6 条、Loader 行同步消失），`install_bundle` 只用于首次安装。
 
+🔴 **2026-10-30 实测修正（本机现状，与上面 2026-10-13 的记录不同）**：
+- **`application` 恒为 `restart-required`**（`restartReason: unmanaged-plugin`）—— 该 bundle 是 profile 的
+  **pnpm 依赖（`link:`）**、不在 plugin list 里，所以 `set_bundle` **也不会热重载**。
+  ⇒ 改完 `cordis.patch.yml` 必须**重启 DSH** 才对新会话生效；**运行时旧行不受影响**（`include:preset-dev/prod`
+  仍 status=schema、老会话与新建会话都能选到，只是 persona 是旧的）。
+- 🔴 **`remove_bundle` 会连带删掉 lockfile 里的 `link:` 依赖** ⇒ 之后用**包名** `install_bundle` 会去
+  npm registry 找 `@local/dsh-modes-preset` 并 **`ERR_PNPM_FETCH_404`**（2026-10-30 踩过：差点把两个预设弄丢）。
+  **重装必须给 installation spec**：`install_bundle target=link:E:\A-data\apps\dsh_modes_preset`。
+  结论：**除非要挪目录，否则永远别 `remove_bundle`** —— 改 patch 只需要"改文件 + 重启"。
+
 ## 3. 自检四条（装完必跑，全过才算成）
 
 | # | 判据 | 怎么看 |
