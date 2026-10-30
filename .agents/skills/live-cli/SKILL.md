@@ -1,6 +1,6 @@
 ---
 name: live-cli
-description: A-data 实盘统一手册（A 股信号台 apps\live + 加密实盘 apps\live_crypto + 服务器容器部署运维）。Use when 用户要求出今天的操作单/盘后信号、该买什么该卖什么、持仓/记成交、盘中看一眼/尾盘预演、信号准不准/复盘、doctor/守门不过、部署策略/上线/发版/换策略/回滚、实盘服务器状态/容器起来了吗、策略为什么没有信号/一直不开仓、容器 unhealthy/对账报错、币安 key 是哪个环境/代理/连不上服务器；或提到 python -m live、live signals、操作单.md、远端实盘.py、远端部署.py、docker compose、adata-crypto、ADATA_CRYPTO_MODE、intraday、live_crypto、soak、mihomo。策略文件走 strategy-dev；回测走 backtest-cli；日更走 data-cli；池走 pool-cli。
+description: 'A-data 实盘统一手册（A 股信号台 apps\live + 加密实盘 apps\live_crypto + 服务器容器部署运维）。Use when 用户要求出今天的操作单/盘后信号、该买什么该卖什么、持仓/记成交、盘中看一眼/尾盘预演、信号准不准/复盘、doctor/守门不过、部署策略/上线/发版/换策略/回滚、实盘服务器状态/容器起来了吗、策略为什么没有信号/一直不开仓、容器 unhealthy/对账报错、币安 key 是哪个环境/代理/连不上服务器；或提到 python -m live、live signals、操作单.md、远端实盘.py、远端部署.py、docker compose、adata-crypto、ADATA_CRYPTO_MODE、intraday、magic、live_crypto、soak、mihomo。策略文件走 strategy-dev；回测走 backtest-cli；日更走 data-cli；池走 pool-cli。'
 
 ---
 
@@ -29,8 +29,8 @@ description: A-data 实盘统一手册（A 股信号台 apps\live + 加密实盘
 |:--|:--|
 | 出操作单 / 盘中看 / 记成交 / 持仓 / 复盘 / 有没有信号 / doctor | §2 + **`references\A股信号台.md`**（21 子命令全表在 §1~§2） |
 | 加密实盘是什么 / 用哪颗引擎 / 目标权重哪来 / 14 天判据 | §3 + **`references\加密实盘.md`** |
-| **部署策略 / 发版 / 换策略 / 回滚** | §4 + **`references\容器化与远端.md`**（五步命令在 §2） |
-| 服务器状态 / 容器 / 连不上 | §4 + `references\容器化与远端.md` §1 |
+| **部署策略 / 发版 / 换策略 / 回滚** | §4 + **`references\容器化与远端.md`**（场景→命令表在 §1） |
+| 服务器状态 / 容器 / 连不上 | §4 + `references\容器化与远端.md` §1 §5 |
 | **策略为什么没有信号** / unhealthy / 对账红 | §5（决策树） |
 | 实时通道 / 预演与正式不一致 / 其余 A 股故障 | **`references\实时通道与排障.md`** |
 
@@ -49,25 +49,28 @@ python -m live doctor --strategy X          # 上线前自检
 ```
 
 产物 `data\reports\<账户>\<日期>\操作单.md`；台账 `data\live.duckdb`；
-`market` / `news` / `signals` 是「一次给全」入口，**优先用它们别自己拼表**。
+`market` / `news` / `signals` 是「一次给全」入口（**优先用它们别自己拼表**）；子命令 `-h` 均 rc=0。
 
-## 3. 加密实盘（两颗引擎，别混）
+## 3. 加密实盘（三颗引擎，别混）
 
-| 引擎 | 口径 | 策略类型 |
+| 引擎 | 口径 | 适用策略 |
 |:--|:--|:--|
 | `tick.py` | 日频**目标权重**（`{symbol: weight}` → 差额下单） | 日线调仓 |
-| `intraday.py` | **5m 事件**（触发→下根开仓→止损/移动止盈/持有 N 根） | 事件策略 |
+| `intraday.py` | **5m 事件**（触发→下根开仓→止损/移动止盈/持有 N 根） | 事件策略（自带生命周期） |
+| `magic.py` | **5m 目标权重**（每根 bar 算目标 → 与持仓比差额下单） | 多腿 / 目标权重策略 |
 
-调度器按 `ADATA_CRYPTO_MODE`（`daily` / `intraday`）分派。三条硬口径：
-**只吃已收盘 bar**（否则前视）· **cid 确定性派生**（重跑幂等）· **`intraday` 风控档 testnet-only**。
+调度器按 `ADATA_CRYPTO_MODE`（**`daily` / `intraday` / `magic`**）分派，未知值本轮不跑并打日志
+（`apps\live_core\scheduler.py`）。🔴 **多腿策略必须用 `magic`**：`intraday.load_spec()` 只认恐慌腿参数，
+拿多腿策略喂它**不报错但只跑一条腿**（静默丢 2/3，2026-10-27 踩过）。
+三条硬口径：**只吃已收盘 bar**（否则前视）· **cid 确定性派生**（重跑幂等）· **`intraday` 风控档 testnet-only**。
 目标权重优先链：env `ADATA_CRYPTO_TARGETS` > `<state>/targets.json` > 策略文件 > 空（只平仓）。
-细节（模块分工 / 对账三项 / 14 天判据 / 风控档）→ `references\加密实盘.md`。
+细节（模块分工 / 对账三项 / 14 天判据 / 风控档口径）→ `references\加密实盘.md`。
 
 ## 4. 部署与运维（服务器两容器）
 
 ```bash
 %PY% scripts\v2\远端实盘.py status          # 两容器 + 版本 + 健康，一次看全
-%PY% scripts\v2\远端实盘.py deploy-strategy --file apps\strategy\examples\crypto\X.py  # 换策略（先计划）
+%PY% scripts\v2\远端实盘.py deploy-strategy --file apps\strategy\examples\crypto\crypto_magic_r1_b.py  # 换策略（缺省=计划模式）
 %PY% scripts\v2\远端实盘.py deploy-strategy --file ... --apply   # 真部署（不过自动回滚指针）
 %PY% scripts\v2\远端部署.py ssh -- 'docker logs --tail 20 adata-crypto'
 %PY% scripts\v2\远端部署.py put _img.tar.gz --remote-dir /srv/adata
@@ -76,7 +79,7 @@ python -m live doctor --strategy X          # 上线前自检
 
 - `远端部署.py` = **铺路**（bootstrap 装公钥/加 docker 组/建目录、put、load、proxy-install）；
   `远端实盘.py` = **日常**（status/exec/run/logs/deploy/**deploy-strategy**/rollback/audit）。
-- **换策略 = 一条命令**（2026-10-28 P3/P4）：策略文件放 `<state>/strategies/`，活跃指针
+- **换策略 = 一条命令**（2026-10-28）：策略文件放 `<state>/strategies/`，活跃指针
   `<state>/active_strategy.json`；解析优先级 **显式 > 指针 > env > 内置缺省**，指针坏了**不回落**。
   四道闸门 G1 契约 / G2 准入门（三条合格线）/ G3 周期硬门 / G4 窗口 parity（8 个 as-of 点）。
   细节 → `.agents\docs\实盘容器化.md` §10。
@@ -84,18 +87,17 @@ python -m live doctor --strategy X          # 上线前自检
   **不要问用户要密码/IP**；明文台账 `_state\实盘凭据.md`（本地私有、永不进远端）。
 - 🔴 容器三件必记：`ADATA_ROOT=/opt/adata` · `ADATA_LAKE_ROOT=/data/lakes` ·
   **`LIVE_DATA=/state`**（不设 ⇒ 台账写进**镜像层**，容器重建即丢且不报错）。
-- 部署五步与排障四步 → `references\容器化与远端.md`
+- 部署五步、路径契约表与排障顺序 → `references\容器化与远端.md`
 
 ## 5. 「策略没有信号」决策树（按顺序，别跳）
 
 | 步 | 看什么 | 判据 |
 |:--|:--|:--|
-| ① 在跑吗 | `docker logs --tail 20 adata-crypto \| grep -v 已处理` | 有 `=== <策略> 5m · bar <时间> ===` = 真在处理 bar |
 | ⓪ 先跑自检 | `docker exec adata-crypto python -m live_crypto.selfcheck` | **C1~C9 全绿再谈信号**；C9 红 = 窗口不够（引擎 fail-closed 不交易），C8 红 = 持仓掉出白名单（平不掉） |
 | ① 在跑吗 | `docker logs --tail 20 adata-crypto \| grep -v 已处理` | 有 `=== <策略> 5m · bar <时间> ===` = 真在处理 bar |
 | ② 行情到位吗 | 同上 | `行情 40 只 · 39960 根（错误 0）` |
 | ③ bar 推进吗 | `cat /srv/adata/state/crypto/magic_last_bar`（magic）/ `intraday_last_bar`（intraday） | 每 5 分钟前进 |
-| ④ 条件满足吗 | 查**历史触发频率**（不是"今天有没有"） | 稀疏策略 2 小时 0 目标**很正常**：实测 `crypto_magic_r1_b` **71% 的 5m bar 全市场零目标**、任取 2 小时 64% 概率全零、零持仓时间占 **74.5%** |
+| ④ 条件满足吗 | 查**历史触发频率**（不是"今天有没有"） | 稀疏策略 2 小时 0 目标**很正常**（实测概率 → `references\加密实盘.md` §9） |
 | ⑤ 被挡了吗 | 日志 `下单 {...}` / 台账 `risk_events` / `<state>/liquidity.json` | 有目标但 `rejected>0` ⇒ 风控（**白名单口最常**：`R_SYMBOL`） |
 | ⑥ 对账红吗 | `cat /srv/adata/state/crypto/reconcile.json` | `zero_anomaly:false` 会拖垮 H5；`engine` 字段应等于当前引擎 |
 
@@ -104,13 +106,14 @@ python -m live doctor --strategy X          # 上线前自检
 **不再等于 `--limit`**；冷启动/缓存坏了会 **fail-closed 不交易**（日志 `bars 缓存/行情不可用`），
 用 `python -m apps.live_crypto.bars_cache stats` 看覆盖。
 
-**容器 unhealthy / 连不上**：`health --role <r>` 看 H1~H5 哪条红；
-连不上按 `references\容器化与远端.md` §1 四步（env → host key → docker 组 → 密码兜底）。
+**容器 unhealthy / 连不上**：`health --role <r>` 看 **H1~H6** 哪条红（H6 = 业务面可查且非空）；
+连不上按 `references\容器化与远端.md` §5 排障顺序（status → logs → health → 路径 → 内存）。
 
 ## 6. 分工边界
 
 - **日更/行情/指标** → `data-cli`（实盘只读 lake，不写库）；**策略文件** → `strategy-dev`；
   **回测** → `backtest-cli`；**池** → `pool-cli`；**免费源协议** → `free-source-data`；
   **知识库/投研证据** → `investment-desk`。
-- A 股测试总入口 `apps\live\tests\run_all.py [--full]`（34 例）；改代码后必须跑；
-  落地层另有 `落地回归` 的 **RT-SNAP-01**（快照通道 12 条）。细节 → `references\A股信号台.md` §6。
+- A 股测试总入口 `apps\live\tests\run_all.py [--full]`（2026-10-30 实测 **47 例** = 快档 37 + `--full` 10；
+  用例清单 = 该文件 `main()` 里的 `fast` / `full_cases` 两个列表，数会随批次增长，别抄数字）；改代码后必须跑。
+  落地层另有 `落地回归` 的 **RT-SNAP-01**（快照通道判据）。细节 → `references\A股信号台.md` §6。

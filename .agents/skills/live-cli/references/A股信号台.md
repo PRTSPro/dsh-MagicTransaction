@@ -102,7 +102,8 @@ signals: [--strategy F] [--days N] [--all]   # **信号清单 + 时效判定**
 
 ## 6. 测试
 
-`apps\live\tests\run_all.py [--full]`（**34 例** = 快档 **24** + `--full` 10，2026-10-19 静态核对）：
+`apps\live\tests\run_all.py [--full]`（**2026-10-30 实测 47 例** = 快档 **37** + `--full` **10**；清单 = 该文件
+`main()` 的 `fast` / `full_cases` 两个列表，数量随审查批次增长，别抄数字）：
 oracle 对拍 / 出场计划 / 未来成交隔离 / 边沿回填 / doctor / **池当日成分** / 注入对拍×3（含 **ETF 跨策略**）/
 现算指标对拍 / **help 可达** / **账户别名 fail-closed** / **输出加固** / **目标持有提示** /
 **信号时效** / **账本 vs 注册表** / **期货 4 例**（symbol 分派 / trading_day 归属 / 快照通道 / 快照额外列）;

@@ -163,7 +163,7 @@
   "xdxr事件行数": {
    "value": 66867,
    "unit": "条",
-   "authority": "duckdb: SELECT count(*) FROM read_parquet('E:/A-data/parquet_v2/xdxr/*.parquet')",
+   "authority": "duckdb: SELECT count(*) FROM read_parquet('D:/A-data/fact/xdxr/*.parquet')",
    "authority_note": "随日更/回补增长 ⇒ 数字增长不必追（见 doc-sync SKILL 铁律 5）；只有口径变（列名/过滤规则）才需全链路改",
    "measured": "2026-10-03",
    "decay": "grows",

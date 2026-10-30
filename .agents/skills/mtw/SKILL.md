@@ -1,7 +1,6 @@
 ---
 name: mtw
-description: '打开交易模拟器 Web 控制台并挂上实时监听 / Open the sim_train web console and arm live listening. 用户输入 /mtw 触发；一次回复内完成：确保监督器后台任务在跑 → 把带令牌的地址推到侧边栏 → 回放你不在时的操作 → 挂上实时监听。 当用户输入 /mtw，或说「打开控制台 / 打开交易模拟器网页 / 开监听 / 我要开始练了」时使用。'
-
+description: '打开交易模拟器 Web 控制台并挂上实时监听 / Open the sim_train web console and arm live listening. 用户输入 /mtw 触发；一次回复内完成：确保监督器后台任务在跑 → 把带令牌的地址推到侧边栏 → 回放你不在时的操作 → 挂上实时监听。当用户输入 /mtw，或说「打开控制台 / 打开交易模拟器网页 / 开监听 / 我要开始练了」时使用。'
 ---
 
 # /mtw — 打开交易模拟器控制台 + 开启监听
@@ -9,11 +8,10 @@ description: '打开交易模拟器 Web 控制台并挂上实时监听 / Open th
 **给用户的承诺**：一条回复内完成 ① 监督器在跑 ② 侧边栏出现控制台 ③ 先补课（你不在时发生了什么）
 ④ 挂上实时监听（你动一下我就知道）。**照做，不要反问；只在出故障时报告。**
 
-> 本技能位于**工作区内**：`<项目根>/.agents/skills/mtw/SKILL.md`（DSH 项目级 skill 根之一，热加载）；
-> 仓库副本 `apps/sim_train/mtw.skill.md`（独立本地仓）—— **改完两边必须同步**（一条命令见文末「改完同步」）。
-> （2026-09-22 从 `~/.dsh/skills/` 迁入 `.agents/`；项目根的 `.dsh/skills/` 现为**体检 `--sync` 生成的镜像** ——
-> 2026-10-01 复核：该目录**可正常读写**，早期「返回 WinError 5、禁止写入」的说法已作废；**镜像不要手改**。）
-> 生效不需要重启 DSH（skill 目录带 watcher，改完即热加载）。
+> **三副本**：正本 `.agents\skills\mtw\SKILL.md`（DSH 项目级 skill 根，热加载、改完即生效）·
+> 镜像 `.dsh\skills\mtw\`（`技能体检.py --sync` 生成，**别手改**）·
+> 手工副本 `apps\sim_train\mtw.skill.md`（`--sync` **不复制**它，体检校验三者一致）。
+> 同步命令、迁移沿革与写入权限结论 → `references\转正与回退.md`。
 
 ## 固定事实（不要现查）
 
@@ -22,7 +20,10 @@ description: '打开交易模拟器 Web 控制台并挂上实时监听 / Open th
 - 端口 **8770**；页面地址 `http://127.0.0.1:8770/?token=<令牌>`
 - 令牌文件 `E:\A-data\apps\sim_train\data\web_token.txt`（`sim_train serve --token` 可打印）
 - **监督器** `E:\A-data\apps\sim_train\supervise.py`：拉起服务子进程 + 记录崩溃
-- **侧边栏白名单已配好**（`~/.dsh/settings.yaml` → `dsh-better-sidebar`）：`browserAllowedLoopback: "127.0.0.1:8770, localhost:8770"`、`agentOpenTools: true` —— 别删
+- **侧边栏插件配置在 DSH profile**：`profiles/web/cordis.patch.yml` 的 `id: better-sidebar` 段
+  （现只有 `agentOpenTools: true` + `tabsEnabled`）。DSH 根 = `C:\Users/<user>\.dsh`（`$DSH_HOME`）。
+  ⚠️ 旧版文档写的「DSH 根下 `settings.yaml` 白名单 + `browserAllowedLoopback` 键」**都已不存在**
+  （2026-10-30 实测），别再按老口径改配置；插件版本看 `node_modules/dsh-better-sidebar/package.json`
 - ⚠️ `Get-NetTCPConnection` 在 workspace-write 沙箱下**静默失败**（返回空、不报错）→ 端口一律用 `netstat -ano`
 - 崩溃台账 / keeper 退役 / 日更互斥 / Rust 常驻锁 exe / 数据源与 `SIM_TRAIN_DB_IND` 回滚
   → 见 **`references\转正与回退.md`**（含"环境补充事实"节）
@@ -55,15 +56,16 @@ E:\A-data\scripts\md_tools\target\release\sim_train.exe serve --token
 拿到带令牌地址后调 `sidebar_open`（标题写 `sim_train 控制台`）。**每次都要现取令牌**
 （可能被 `--rotate-token` 换过），不要把旧地址硬编码。
 
-注意三条实测经验：
-1) 必须用 127.0.0.1 —— 白名单按 host:port 精确匹配，只配了 127.0.0.1:8770 与 localhost:8770；
-2) **只推一次** —— 插件对同一页面身份去重：重复推只聚焦已有标签、**新 URL 不生效**；要换地址先关掉旧标签，别靠重复推；
-3) 若标签页打开是空白：请用户按一次 F5 重载 DSH 页面（客户端白名单在页面加载时读入），再推一次；
-   侧边栏仍不可用时兜底开浮窗：powershell -File E:\A-data\apps\sim_train\float_console.ps1 -Topmost
+注意两条实测经验：
+1) **只推一次** —— 插件对同一页面身份去重：重复推只聚焦已有标签、**新 URL 不生效**；要换地址先关掉旧标签，别靠重复推；
+2) 若标签页打开是空白：请用户按一次 F5 重载 DSH 页面（客户端配置在页面加载时读入），再推一次。
 
-**双保险（2026-09-22 起默认执行）**：侧边栏推送在本机插件 **v0.19.1** 下**不可靠**（标签页能建、URL 会被丢掉变空白）
-→ 步骤 2 之后**同时**执行 `powershell -File E:\A-data\apps\sim_train\float_console.ps1 -Topmost`，并在回报里说明「侧边栏那份可能空白，浮窗一定能用」。
-版本核对 `~/.dsh/profiles/web/package.json`；根因见 `.agents/docs/已知陷阱.md`「侧边栏 URL 推送会丢 URL」条（上游 issue #745）。
+**双保险（默认执行）**：侧边栏推送在旧版插件（**v0.19.1，2026-09-22 实测**）下不可靠 —— 标签能建出来但 URL 被丢掉变空白
+⇒ 步骤 2 之后**同时**执行 `powershell -File E:\A-data\apps\sim_train\float_console.ps1 -Topmost`，并在回报里说明
+「侧边栏那份可能空白，浮窗一定能用」。
+⚠️ 本机现装插件是 **0.28.0**，该缺陷**未复测**（`id` 去重注释仍在 `src/client/service.ts`，但浏览器内置标签已改成按 URL 生 id）——
+在有人实测"侧边栏直开控制台正常"之前，双保险照旧；实测通过后可只留侧边栏。根因与上游 issue 见
+`.agents\docs\已知陷阱.md`「侧边栏 URL 推送会丢 URL」条。
 
 ## 步骤 3：补课（你不在时使用者做了什么）
 

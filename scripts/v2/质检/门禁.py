@@ -1329,6 +1329,10 @@ DOMAIN_INPUTS: dict = {
     #    判据（日更自动化体检 ④c/④d）读它、`schedule.json` 只是载体 ⇒ 这两类输入必须能触发本域，
     #    否则"改了任务书/判据却不跑该域 = 静默不验"（实测：--affect 对它们直接 rc=4 拒绝）。
     "日更载体": ["scripts/v2/日更机械.py", "scripts/v2/质检/日更自动化体检.py", ".agents/prompts"],
+    # 🔴 2026-10-30：**技能库是「技能体检」的输入面**，载体（技能体检.py）推不出来 ⇒
+    #    改技能后 `--affect .agents/skills/xxx/SKILL.md` 此前直接 rc=4（未登记），只能改用 `--sec`。
+    #    登记后：改任何技能 ⇒ 命中「技能体检」域（外加 `--sec` 里的文本完整性/必驻层等仍要自己跑）。
+    "技能体检": [".agents/skills"],
     "策略层测试": ["apps/strategy", "apps/strategy_rs/src", "crates"],
     "策略契约": ["scripts/v2/策略契约", "apps/strategy"],
     "实盘测试（快档）": ["apps/live"],

@@ -100,6 +100,22 @@ def _lint_scalar(key: str, raw: str, lineno: int):
     return errs
 
 
+def judge_desc(dlen: int) -> 'tuple[list[str], list[str]]':
+    """`description` 预算 → (errors, warnings)。
+
+    🔴 500 是 **Harness 硬上限**（`@deepseek-ai/dsh-tool-skill` 的
+    `DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH`）：超出即被截成「前 497 字 + …」，
+    而模型只看得到 catalog ⇒ 后段触发词等于没写。所以它不是风格建议，是**判红线**。
+    2026-10-30 由 WARN 改为 FAIL（**变严**，不受"放宽"授权约束）：改前是 WARN，
+    于是 `daily-review` 涨到 578、`log-cli` 526、`fut-cli` 517 而门禁全绿 ——
+    正是"无反馈静默区"的老毛病（与 2026-10-01 行数 100/120 静默区同型）。
+    """
+    if dlen > MAX_DESC:
+        return ([f"description {dlen} 字 > Harness catalog 硬上限 {MAX_DESC}"
+                 f"（超出部分被截断，后段触发词模型看不见 ⇒ 改写而不是拼接）"], [])
+    return ([], [])
+
+
 def judge_lines(nlines: int) -> 'tuple[list[str], list[str]]':
     """SKILL.md 行数判据 → (errors, warnings)。
 
@@ -126,7 +142,8 @@ def self_test() -> int:
     常量改了而这里没改 ⇒ 本自检当场红（= 逼一次显式决定 + 留下 diff），
     不允许"阈值被顺手调大而没人发现"（这正是 DEF-20261026-19 出单的原因）。
 
-    产物：纯函数档位穿越 6 例 + 真路径 2 例（造 301 行 / 150 行的夹具目录跑 `audit_skill`）。
+    产物：纯函数档位穿越 8 例（行数 6 + description 2）+ 真路径 3 例（造 301 行 / 150 行 /
+    description 501 字的夹具目录跑 `audit_skill`）。
     """
     fails: list[str] = []
 
@@ -150,6 +167,13 @@ def self_test() -> int:
     e301, w301 = judge_lines(301)
     chk("301 行 ⇒ 判红且不重复告警", len(e301) == 1 and not w301, f"errors={e301} warns={w301}")
 
+    # ①b description 预算（500 = Harness catalog 硬上限；2026-10-30 由 WARN 改 FAIL）
+    chk(f"description {MAX_DESC} 字 ⇒ 不判红（含等号）", judge_desc(MAX_DESC) == ([], []),
+        str(judge_desc(MAX_DESC)))
+    e_d, w_d = judge_desc(MAX_DESC + 1)
+    chk(f"description {MAX_DESC + 1} 字 ⇒ 判红且不重复告警", len(e_d) == 1 and not w_d,
+        f"errors={e_d} warns={w_d}")
+
     # ② 真路径：造夹具技能目录，`audit_skill` 必须点名该技能
     import shutil as _shutil
 
@@ -157,13 +181,13 @@ def self_test() -> int:
     base = Path(tempdir("技能体检_selftest"))
     made: list[Path] = []
     try:
-        def _fixture(name: str, nlines: int) -> Path:
+        def _fixture(name: str, nlines: int, desc: str = "自检夹具") -> Path:
             d = base / name
             d.mkdir(parents=True, exist_ok=True)
             made.append(d)
             body = "\n".join(f"L{i}" for i in range(max(nlines - 4, 0)))
             (d / "SKILL.md").write_text(
-                f"---\nname: {name}\ndescription: '自检夹具'\n---\n{body}\n", encoding="utf-8")
+                f"---\nname: {name}\ndescription: '{desc}'\n---\n{body}\n", encoding="utf-8")
             return d / "SKILL.md"
 
         p301 = _fixture("zz_selftest_301", MAX_LINES + 1)
@@ -179,6 +203,12 @@ def self_test() -> int:
         chk("150 行夹具 ⇒ audit_skill 不判红、只给 WARN 档提示",
             (r150["ok"] is True) and any("WARN 档" in w for w in r150["warnings"]),
             f"ok={r150['ok']} errors={r150['errors']} warns={r150['warnings']}"[:240])
+
+        p_desc = _fixture("zz_selftest_desc", 10, desc="x" * (MAX_DESC + 1))
+        rd = audit_skill(p_desc)
+        chk(f"{MAX_DESC + 1} 字 description 夹具 ⇒ audit_skill 判 FAIL 并点名",
+            (rd["ok"] is False) and any("硬上限" in e for e in rd["errors"]),
+            str(rd["errors"])[:200])
     finally:
         for d in made:
             _shutil.rmtree(d, ignore_errors=True)
@@ -220,8 +250,9 @@ def audit_skill(p: Path):
         if nm != name:
             errs.append(f"name（{nm}）与目录名（{name}）不一致 —— 加载器按目录名索引，会查不到")
     dlen = len(vals.get("description", ""))
-    if dlen > MAX_DESC:
-        warns.append(f"description {dlen} 字 > {MAX_DESC}（目录预算，建议精简）")
+    _e_desc, _w_desc = judge_desc(dlen)          # 500 是 Harness 硬上限 ⇒ 判红（judge_desc 单一来源）
+    errs.extend(_e_desc)
+    warns.extend(_w_desc)
     # 🔴 **`whenToUse` 是无效字段**（2026-10-24 用 `dsh-skill-creator` 的 `validate.mjs` 实测）：
     #    DSH 的 catalog 与加载包装器**只渲染 `description`**，`whenToUse` 存了但**哪里都不显示**
     #    ⇒ 写在里面的触发词等于没写（`.agents\docs\技能体系.md` L62 早有这条结论，

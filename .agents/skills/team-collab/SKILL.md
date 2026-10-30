@@ -1,7 +1,6 @@
 ---
 name: team-collab
-description: 'A-data 双模式「Agent team 协作」协议正本(E:\A-data)：开发模式与生产模式**互相拉人干活**的操作规程 —— 什么时候拉队友、`spawn_teammate` 怎么指定 `mode`（dev/prod、未知 id fail-closed、不可嵌套建团）、写权怎么切（不重叠、系统本体只归 dev）、缺陷单的固定格式与清理流程（缺陷单=输入、清理=输出）、拉 prod 做只读验收的边界与项目-验收分离纪律、任务板用不用、以及全过程留痕与报告口径。本技能应在 Agent 要「拉一个队友/建个团/让生产模式现场验收/让开发模式清缺陷单/跨模式协作」，或需要判断"这活儿该 Lead 干还是队友干、谁有写权、怎么收尾"时使用。⚠️ 预设装配与漂移判据走 mode-preset；两个岗位的作业手册走 dev-mode / prod-mode。'
-whenToUse: '"当 Agent 要拉起 Agent team 队友（`spawn_teammate`）跨模式协作：让生产模式现场体验/验收开发成果、让开发模式清理生产侧产出的缺陷单，或要判断写权边界、跨模式队友能不能写系统本体、要不要用共享任务板、怎么留痕与收尾时。'
+description: 'A-data 双模式「Agent team 协作」协议正本(E:\A-data)：开发模式与生产模式**互相拉人干活**的操作规程 —— 什么时候拉队友、`spawn_teammate` 的 `mode`（dev/prod、未知 id fail-closed、不可嵌套建团）、写权怎么切（不重叠、系统本体只归 dev）、缺陷单的固定格式与清理流程（缺陷单=输入、清理=输出）、拉 prod 做只读验收的边界与项目-验收分离纪律、任务板用不用、全过程留痕与报告口径。本技能应在 Agent 要「拉一个队友/建个团/让生产模式现场验收/让开发模式清缺陷单/跨模式协作」，或需要判断"这活儿该 Lead 干还是队友干、谁有写权、怎么收尾"时使用。⚠️ 预设装配与漂移判据走 mode-preset；两个岗位手册走 dev-mode / prod-mode。'
 ---
 
 # Agent team 协作协议（team-collab）
@@ -90,7 +89,7 @@ spawn_teammate({ name:'<kebab-case>', description:'<一行>', mode:'dev'|'prod',
   `severity`(low·medium·high·critical)/`owner`(dev·prod·boss)/`opened`/`closed`/`area`/**`acceptance`**。
 - **正文六段**（缺段 = 没写完）：现象 · 复现命令 · 期望 vs 实际 · 影响 · **建议动作＋反方考量** · 验收判据。
 - **流水线（C）**：`%PY% scripts\v2\缺陷单.py new|list|show|close`（⚠️ `close` 不删证据、不改正文）。
-- **判据 = 门禁「缺陷单域」**（`scripts\v2\质检\缺陷单体检.py`，自检 10 例）：D1 库结构 · D2 frontmatter ·
+- **判据 = 门禁「缺陷单域」**（`scripts\v2\质检\缺陷单体检.py`，自检 **14 例**）：D1 库结构 · D2 frontmatter ·
   D3 六段无占位 · D4 关单留痕 · **D5 证据不可改（sha256）** ·
   **D6 验收判据指纹（`acceptance:` 行被改 ⇒ 判红，需人 `--accept <id>` 签字）**。
 - **清理流程（dev 侧四级）**：① `缺陷单.py list` 列单排优先级 → ② 分叉先 `ask_user_question`
@@ -104,8 +103,7 @@ spawn_teammate({ name:'<kebab-case>', description:'<一行>', mode:'dev'|'prod',
 
 - 三件套：`team_task_create`（写清验收判据与 `write_scopes`）→ `team_task_get` 读最新 revision →
   `team_task_update action=claim`（带 `expected_revision`）→ 干完 `complete`（**附证据**）。
-- `blocked_by` **只记依赖、不驱动流程**（它不会唤醒 owner）；小任务**不必上板**（板子堆垃圾比不记更糟），
-  多队友/多天/要追溯时才用。
+- `blocked_by` 只记依赖、不驱动流程（不会唤醒 owner）；小任务不必上板，多队友/多天/要追溯才用。
 
 ## 6. 与预设/harness 的关系（别搞混层次）
 
@@ -117,4 +115,6 @@ spawn_teammate({ name:'<kebab-case>', description:'<一行>', mode:'dev'|'prod',
 
 - **逐条实测清单（①~⑧）与留痕在 `references\协作细则.md` §C3 / §C4**（含双向硬证据、复验、轨迹解压配方）。
 - ⚠️ **脆弱点**：`context:"fork"` 仍走旧换绑路径（§2）；fresh 跨模式已由插件 v24 修好 —— 发任务前仍建议自测一次，同模式成功**不能**代替。
-- 仍未验证：**队友自己**用任务板；prod Lead → dev 队友复测（`DEF-20261016-08`）。留痕：`工作区\AgentTeam验收_<YYYYMMDD>\`；跨模式本轮证据 = `工作区\AgentTeam排障_20261021\` + `工作区\缺陷单\20261021-03\`。
+- **双向跨模式已验**：`prod Lead → dev 队友` 于 2026-10-21 复测通过（`DEF-20261016-08` 已 closed）；
+  仍未验证：**队友自己**用任务板（2026-10-30 才把「claim/complete」写进任务书，尚无回传证据）。
+  留痕：`工作区\AgentTeam验收_<YYYYMMDD>\`；跨模式证据 = `工作区\AgentTeam排障_20261021\` + `工作区\缺陷单\20261021-03\`。

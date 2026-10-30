@@ -1,14 +1,14 @@
 ---
 name: pool-cli
-description: A-data 股票池 CLI 驱动手册(ducklake_pools)。本技能应在用户要求"建股票池/建个池子"、"刷新池/refresh 成分"、"查池/池里有哪些票/成分股列表"、"加票/删票/导出池"、"时点解析/区间解析(resolve)",或问"这池有没有前视偏差/静态池还是规则池/时点正不正确",或提到 strategy pool、pool_members、csi800、中证800、沪深300、all_listed、universe、pit 时点、区间制成员时使用;给策略配 CONFIG.universe、数据源选池、判池真伪也应使用本技能。回测执行与数据源命令走 backtest-cli;策略文件开发走 strategy-dev。 当用户说「建股票池/刷新池/查池/池里有哪些票/中证800/成分股/成分前视/universe/池 resolve/加票/删票/静态池/规则池/时点正确」等,或 Agent 需要驱动 ducklake_pools（2026-09-29 由 pools.duckdb 迁入）、给策略配 universe 时。
+description: 'A-data 股票池 CLI 驱动手册(ducklake_pools / strategy pool 12 子命令)。用户说「建股票池/建个池子」「刷新池/refresh 成分」「查池/池里有哪些票/成分股列表」「加票/删票/导出池」「时点解析/区间解析(resolve)」「这池有没有前视偏差/静态池还是规则池/时点正不正确」「建池脚手架/池库体检/池资产台账」时用;或提到 strategy pool、pool_members、csi800、中证800、沪深300、all_listed、universe、pit 时点、区间制成员、pool create --check、resolve --strict 时使用。给策略配 CONFIG.universe / universe_mode 也用它;回测执行走 backtest-cli,策略文件走 strategy-dev。'
 
 ---
 
 # A-data 股票池 CLI 驱动手册(pool-cli)
 
-> 代码正本 `apps\strategy_rs\src\pool.rs`(Rust 引擎 12 子命令 + 13 组内嵌测试,2026-10-02 实测)+ `apps\strategy\universe.py`(Python 消费端:universe 校验/解析/指纹);
+> 代码正本 `apps\strategy_rs\src\pool.rs`(Rust 引擎 12 子命令 + 14 组内嵌测试,2026-10-30 实测 `grep -c '#\[test\]'`)+ `apps\strategy\universe.py`(Python 消费端:universe 校验/解析/指纹);
 > envelope 与退出码契约 `.agents\docs\CLI接口规范.md`(与数据层同契约)。
-> **渐进披露**:本技能按需读 `references\`:**命令手册**(逐命令参数/envelope/失败处置)、**池语义与设计**(区间制/pit/指纹/快照衔接)、**已知问题与陷阱**(动手前命中场景先查)、**新增池指南**(建池五步/静默空池)、**池清单与刷新节奏**(逐池清单)、**池资产台账**(体检生成物)。**找命令**:`%PY% scripts\v2\adata.py help`(全域命令面)—— ⚠️**池命令不在其中**(`strategy pool` 是 `strategy.exe` 的 Rust 子命令,不在 `CLI注册表` 里),池命令一律以本技能 §1 手册为准。
+> **渐进披露**:本技能按需读 `references\`:**命令手册**(逐命令参数/envelope/失败处置)、**池语义与设计**(区间制/pit/指纹/解析三语义)、**已知问题与陷阱**(动手前命中场景先查)、**新增池指南**(建池五步/静默空池)、**池清单与刷新节奏**(逐池清单)、**池资产台账**(体检生成物)。**找命令**:`%PY% scripts\v2\adata.py help`(全域命令面)—— ⚠️**池子命令不在其中**(`strategy pool` 是 `strategy.exe` 的 Rust 子命令、不在 `CLI注册表`;`adata help` 里只有「工作台 中证成分区间重建 / 补落调样公告」这类池相关作业),池命令一律以本技能 §1 为准。
 
 ## 0. 铁律(违反必错或必翻车)
 
@@ -75,12 +75,12 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 :: 策略引用:CONFIG["universe"] = ["pool:mypool"](可混 csv:<路径> 与裸 ts_code)
 :: 需要"当日是否在池"的逐日约束再配 CONFIG["universe_mode"] = "daily"(数据源期物化 bars.in_universe)
 :: ⚠️ 消费路径 = 回测管线直连(bars="lake" 现场装配);**快照机制 2026-09-28 已退役**
-::    (strategy snapshot 子命令代码仍在,但不再是池的消费路径;解析指纹现随 run.json 的 pool 块落盘)
+::    (2026-10-30 核实:`strategy snapshot` 子命令已从源码/二进制移除;解析指纹随 run.json 的 pool 块落盘)
 ```
 
 ## 3. ducklake_pools 现状（结论 + 路由）
 
-> **45 个池（2026-10-19 `pool list --json` 实测：**16 规则池全 pit=true**（含 5 个 ETF 池）+ 29 静态池）**；库形态 `E:\A-data\ducklake_pools\`
+> **45 个池 = 16 规则池（全部 pit=true，含 5 个 ETF 池）+ 29 静态池**（2026-10-30 `pool list --json` 复测同值；权威命令见 `.agents\state\事实台账.json` 的「池数」）；库形态 `E:\A-data\ducklake_pools\`
 > （lake：catalog.db + data\*.parquet；**小表数据多内联在 catalog**，别扫 parquet 核对）。
 > 逐池清单（口径/规模/floor/归档脚本）、口径注意、刷新节奏、体检与台账 → **references\池清单与刷新节奏.md**。
 > 2026-10-01 新增 **`b2_lowvol_800`**（B2 专用：中证800真时点 ∩ 上月末60日波动率∈(1.2%,3%)，月度调仓；
@@ -105,7 +105,7 @@ strategy.exe pool resolve mypool --from 20220101 --to 20260828
 
 > **池资产体检 / 台账（2026-09-30）**：`python scripts\v2\质检\池库体检.py`（人读）/ `--json` / `--out <md>` 出台账 ——
 > 池清单（pit 时点对拍）+ `index_cons_history` 区间审计（重叠/抽样日守恒）+ 静态池警示；
-> 台账正本 `references\池资产台账.md`（**生成物**，别手改）。消费侧一行引用：
+> 台账正本 `references\池资产台账.md`（**生成物**，`--out` 覆盖生成、别手改；改池后必须重跑，否则门禁「池库体检」域判池集合不一致）。消费侧一行引用：
 > `CONFIG.universe=["pool:<名>"]`，需要逐日成分约束再配 `CONFIG.universe_mode="daily"`。
 > `--db <lake 目录>`（2026-09-30 新增）可体检非产线/scratch lake；该库无 `index_cons_history` 时自动跳过区间审计。
 
