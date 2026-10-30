@@ -1420,7 +1420,9 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let conn = open_ro()?;
     if !has_table(&conn, table) {
-        return Err(format!("rejected: ducklake_crypto_v2.{table} 不存在 —— 先跑 加密日更.py").into());
+        return Err(
+            format!("rejected: ducklake_crypto_v2.{table} 不存在 —— 先跑 加密日更.py").into(),
+        );
     }
     let mut where_ = String::from("symbol = ?");
     let mut params: Vec<Box<dyn duckdb::ToSql>> = vec![Box::new(symbol.clone())];
