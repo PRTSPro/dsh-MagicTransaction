@@ -16,7 +16,7 @@
 #   tool-plugin-manager          ✅     ✗       **装/卸 bundle ＝改预设的能力闸门**（开发独有）
 #   workflow-ptc + tool-workflow ✅     ✗       多路并行编排（deep-review 的并发 lane）
 #   tool-presentation(mode:ptc)  ✗      ✅      长 CLI 输出压缩（生产读大量 JSON/表格）
-#   其余 27 行（pwsh/fs/jobs/skill/goal/plan-mode/compaction/delegation/
+#   其余 28 行（pwsh/fs/jobs/skill/goal/schedule/plan-mode/compaction/delegation/
 #   ask-user/todo/web/present）  完全相同
 #
 # ⚠️ 实测事实（2026-10-12，勿凭直觉）：
@@ -125,7 +125,9 @@
                   ⇒ 门禁「制品新鲜度」会判）？哪些对拍要重跑？
                 - 并行：多路审查/互不相干的探数可用 `subagent` / `workflow`（**写入范围不重叠**）；
                   同一文件的写入权只给一个人。
-                - 收尾：跑门禁（`%PY% scripts\v2\质检\门禁.py --fast`）与相关域质检，
+                - 收尾：跑门禁（**分档**：`%PY% scripts\v2\质检\门禁.py --affect <本次改的文件>` /
+                  `--dev`（45 域/~8min）/ 只改文档用 `--sec`（27 域/~1min）；**交付前无旗标全量** 75 域）。
+                  `--fast` 是历史旗标（只跳 1 个域 ≈ 全量），别再当快档用。与相关域质检，
                   **看「判读」列**（尾部 WARN/SKIP 也要交代），不只是 rc。
                 - 报告写清：改了什么 / 判据怎么变红变绿 / **哪些没验证、怎么验证**。
 
@@ -208,6 +210,15 @@
             name: '@deepseek-ai/dsh-command-goal'
           - id: tool-goal
             name: '@deepseek-ai/dsh-tool-goal'
+          # ★ 2026-10-30 老板批（**红线③ prod 能力面**，明确表态「dev + prod 都加」）：
+          #   「自动化任务」页的模型侧四个工具 schedule_create/list/update/delete。
+          #   它 apply() 里 `ctx.inject(['schedule'])` 取 **Host 的 schedule 服务**
+          #   （= profile 里 `schedule-plus` 行提供，官方 dsh-schedule 行已 disabled），
+          #   官方 standard/ptc 预设挂的也是这一行（schedule-plus 的 patch 把 tool-schedule
+          #   重指到 @local/dsh-schedule-tools-plus）⇒ 我们原样跟随，不自己造工具。
+          #   ⚠️ 两个预设这 5 行必须**逐字相同**：预设体检对共有行做值级比对，差一个字符判漂移。
+          - id: tool-schedule
+            name: '@local/dsh-schedule-tools-plus'
           - id: planning
             name: cordis:group
             group: true
@@ -451,6 +462,15 @@
             name: '@deepseek-ai/dsh-command-goal'
           - id: tool-goal
             name: '@deepseek-ai/dsh-tool-goal'
+          # ★ 2026-10-30 老板批（**红线③ prod 能力面**，明确表态「dev + prod 都加」）：
+          #   「自动化任务」页的模型侧四个工具 schedule_create/list/update/delete。
+          #   它 apply() 里 `ctx.inject(['schedule'])` 取 **Host 的 schedule 服务**
+          #   （= profile 里 `schedule-plus` 行提供，官方 dsh-schedule 行已 disabled），
+          #   官方 standard/ptc 预设挂的也是这一行（schedule-plus 的 patch 把 tool-schedule
+          #   重指到 @local/dsh-schedule-tools-plus）⇒ 我们原样跟随，不自己造工具。
+          #   ⚠️ 两个预设这 5 行必须**逐字相同**：预设体检对共有行做值级比对，差一个字符判漂移。
+          - id: tool-schedule
+            name: '@local/dsh-schedule-tools-plus'
           - id: planning
             name: cordis:group
             group: true
