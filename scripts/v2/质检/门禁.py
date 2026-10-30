@@ -1325,7 +1325,10 @@ DOMAIN_INPUTS: dict = {
     # 🔴 2026-10-30：`日更机械.py` 此前**没有任何域登记输入面** ⇒ 改编排器（改 phase / 改步 /
     #    改窗口 / 改预算）不触发任何判据，`--affect` 直接 rc=4 拒绝。
     "日更编排（自检）": ["scripts/v2/日更机械.py"],
-    "日更载体": ["scripts/v2/日更机械.py"],
+    # 🔴 2026-10-30：夜间任务搬回 DSH schedule 后，**口径正本落 `.agents/prompts/*.md`**，
+    #    判据（日更自动化体检 ④c/④d）读它、`schedule.json` 只是载体 ⇒ 这两类输入必须能触发本域，
+    #    否则"改了任务书/判据却不跑该域 = 静默不验"（实测：--affect 对它们直接 rc=4 拒绝）。
+    "日更载体": ["scripts/v2/日更机械.py", "scripts/v2/质检/日更自动化体检.py", ".agents/prompts"],
     "策略层测试": ["apps/strategy", "apps/strategy_rs/src", "crates"],
     "策略契约": ["scripts/v2/策略契约", "apps/strategy"],
     "实盘测试（快档）": ["apps/live"],

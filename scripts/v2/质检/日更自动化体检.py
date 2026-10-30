@@ -52,6 +52,14 @@ BOARD = pathlib.Path(os.environ.get("USERPROFILE", "")) / ".dsh" / "task-board" 
 #: 这两张卡都在半夜跑（02:10 / 03:00），**不许**用 `ask_user_question` 等人回话。
 NIGHT_CARDS = ("A-data 每日复盘", "A-data 每日数据库质检")
 
+#: 夜间任务的**任务书正本**（2026-10-30 起：DSH schedule 的 prompt 只放骨架 + 指向这里）。
+#: 判据 ④d 核它们存在且含关键段 —— 改口径只改这些文件（看板卡的 prompt 已冻结，
+#: schedule 的 prompt 也不必因口径变化而改），这是"搬回 schedule"的主要收益。
+NIGHT_DOCS = {
+    "A-data 每日数据库质检": ROOT / ".agents" / "prompts" / "每日质检_0210.md",
+    "A-data 每日复盘": ROOT / ".agents" / "prompts" / "每日复盘_0300.md",
+}
+
 # 十步配方（.agents\skills\data-cli\references\日更十步.md）里出现的路径
 STEP_SCRIPTS = [
     r"scripts\v2\落地\分钟腾讯日更.py",
@@ -101,6 +109,12 @@ EXE_SUBCMDS = [
     ["archive-month", "--help"],
 ]
 # 期望常驻的 DSH 定时任务（重建/改时点后要同步这里）
+# 🔄 **2026-10-30 老板令：这两条从「任务看板定时卡」搬回「DSH schedule」** ——
+#    载体 = `~/.dsh/storages/schedule.json`，`execution=new_session`（每次到点**新开会话**，
+#    继承创建会话的 dev 预设与 `E:\A-data` 工作区）。任务书正本落
+#    `.agents\prompts\每日质检_0210.md` / `每日复盘_0300.md`（判据 ④d）；
+#    原看板卡已停排期、移入 backlog，仅作历史（prompt 冻结，不能当可改层）。
+#    ⚠️ title 因此带「（DSH 定时）」后缀 —— 判据只锚**稳定前缀**，别为改后缀去改判据。
 # ⚠️ 第三个（2026-10-13 加）＝ 原始层补拉：老板指示"进 DuckLake 的数据必须先落原始层"
 #    ⇒ 凌晨（03:30）在无人使用系统时把"lake 有、原始层缺"的日子逐域回填。
 #    它同样会**静默消失**（本脚本存在的理由），故一并纳入期望。
@@ -464,6 +478,16 @@ def _task_xml_flags(name: str) -> tuple[str, str, str]:
     return _g("LogonType"), _g("StartWhenAvailable"), _g("Enabled")
 
 
+def _night_norm(s: object) -> str:
+    r"""夜间判据的**归一化**：去掉 markdown 装饰（反引号 / 星号）与所有空白。
+
+    2026-10-30 实测踩到：schedule 的 prompt 写的是「**禁止 \`ask_user_question\` 阻塞等待**」，
+    字面量中间夹了反引号 ⇒ 裸子串匹配「禁止 ask_user_question」判红（**假红**：口径明明写了）。
+    归一化只抹掉排版，不抹语义 —— 两个概念仍必须同时出现。
+    """
+    return re.sub(r"[`*\s]+", "", str(s or ""))
+
+
 def night_tag_ok(tags: list) -> bool:
     r"""夜间卡是否带「**半夜禁问 + 写待拍板清单**」标签（纯函数，`--self-test` 覆盖）。
 
@@ -476,8 +500,22 @@ def night_tag_ok(tags: list) -> bool:
     `task has already been executed`（卡片首次执行后 prompt 即冻结）⇒ prompt 改不动，
     而 tags 的 `promptPrefix` **每次运行都注入**且在 prompt 之前 —— 这就是现行正本。
     """
-    blob = " ".join(str(p) for _n, p in (tags or []))
-    return ("禁止 ask_user_question" in blob) and ("待拍板清单" in blob)
+    blob = _night_norm(" ".join(str(p) for _n, p in (tags or [])))
+    return ("禁止ask_user_question" in blob) and ("待拍板清单" in blob)
+
+
+def night_prompt_ok(prompt: str) -> bool:
+    r"""夜间任务**经 prompt 承载**时，是否带「半夜禁问 + 写待拍板清单」（纯函数，`--self-test` 覆盖）。
+
+    为什么新增（2026-10-30 老板令：两张夜间任务从**任务板卡**搬回 **DSH schedule**，
+    `execution=new_session`）：DSH schedule 的记录**没有 tags 字段**
+    （`~/.dsh/storages/schedule.json` 只有 `prompt`）⇒ 原 ④c 只查 tags 在新载体上恒为 False，
+    要么**假红**（任务明明挂着），要么因为标题前缀对不上而**完全跳过**（假绿）。
+    ⇒ 两种载体各查各的正本：看板卡查 tags 的 `promptPrefix`，schedule 查 `prompt` 正文。
+    ⚠️ 强度不变：两个词缺任一词仍判红。
+    """
+    blob = _night_norm(prompt)
+    return ("禁止ask_user_question" in blob) and ("待拍板清单" in blob)
 
 
 def judge_pauses(rows: list) -> tuple[list, list]:
@@ -576,6 +614,16 @@ def self_test() -> int:
        night_tag_ok([("x", "禁止 ask_user_question")]) is False)
     ck("⑲ 只剩旧的『红线必须真问』标签 ⇒ 判红（那正是半夜阻塞的旧口径）",
        night_tag_ok([("红线必须真问", "凡写需老板拍板必须真调 ask_user_question")]) is False)
+
+    # ── ⑲b~⑲d（2026-10-30 加）：夜间任务搬到 **DSH schedule** 后的载体判据 ──
+    #   新载体没有 tags（`schedule.json` 只有 prompt）⇒ 口径改由 prompt 正文承载；
+    #   负例 = "搬过去却丢了夜间授权"（半夜又变成等人回话）。
+    ck("⑲b DSH schedule 的 prompt 带「禁问 + 待拍板清单」⇒ 合格",
+       night_prompt_ok("夜间授权：禁止 ask_user_question … 待拍板清单 …") is True)
+    ck("⑲c prompt 只有「禁问」没有「待拍板清单」⇒ 判红（光禁问会就地静默）",
+       night_prompt_ok("禁止 ask_user_question") is False)
+    ck("⑲d prompt 为空/缺字段 ⇒ 判红（fail-closed，不许当通过）",
+       night_prompt_ok("") is False and night_prompt_ok(None) is False)
 
     # ── ⑳~㉔（2026-10-28 加）：**phase 暂停开关**的判读（加密业务层重建 P-1 硬闸的可见性判据）──
     #   负例是"闸失效而无人看见"的两种形态：该停说成没停（③）、停着没人管（④）。
@@ -716,19 +764,45 @@ def main() -> int:
             if _spec_of(t) and not t.get("timeZone"):
                 fails.append("④ 周期任务「%s」缺 timeZone（cron 按本地时区解释，缺了会错点）"
                              % t.get("title"))
-        # ④c **夜间不阻塞判据**（老板 2026-10-26 令）：两张夜间卡必须带「半夜禁问 + 待拍板清单」标签。
+        # ④c **夜间不阻塞判据**（老板 2026-10-26 令；2026-10-30 扩到两种载体）
+        #    要求：夜间任务必须带「半夜禁问 + 待拍板清单」两个词。
         #    为什么：03:00/02:10 的任务**不可能**等到人回话；旧口径"红线必须真问"在这里等于静默死锁。
-        #    位置说明：卡片 `prompt` 自首次执行起**冻结**（`task_board_update` 返回
-        #    `task has already been executed`）⇒ 夜间口径只能靠 tags 的 promptPrefix（每次注入、
-        #    且在 prompt 之前）承载，故判据锚在 tags 上。删掉标签 ⇒ 本域判红（= 别让它悄悄退回去）。
+        #    🔄 2026-10-30 老板令：**两张夜间任务从任务板卡搬回 DSH schedule**（`execution=new_session`）
+        #      ⇒ `schedule.json` 的记录**没有 tags**，口径改由 `prompt` 正本承载 ⇒ 判据按载体分流：
+        #        看板卡查 tags 的 `promptPrefix` · DSH schedule 查 `prompt` 正文。
+        #      只查一边的后果不对称但都坏：查 tags 对新载体恒红（假红），只查出错的载体则假绿。
+        #      同时按老板同日要求核 `execution == "new_session"`（搬过去却还回旧会话跑 = 静默退化）。
         for t in tasks:
             if not str(t.get("title") or "").startswith(NIGHT_CARDS):
                 continue
-            if not night_tag_ok(t.get("tags") or []):
+            if t.get("_source") == "dsh-schedule":
+                if str(t.get("execution") or "") != "new_session":
+                    fails.append("④c 「%s」execution=%s（老板 2026-10-30 令：夜间任务必须 `new_session`）"
+                                 % (t.get("title"), t.get("execution")))
+                if not night_prompt_ok(t.get("prompt") or ""):
+                    fails.append("④c 「%s」prompt 缺「禁止 ask_user_question」或「待拍板清单」"
+                                 "（半夜会等人回话 = 死锁）" % t.get("title"))
+            elif not night_tag_ok(t.get("tags") or []):
                 fails.append("④c 「%s」缺「夜间不阻塞」标签（半夜会等人回话 = 死锁）—— 补两个 tag："
                              "【半夜禁问】禁止 ask_user_question + 写「待拍板清单」；"
                              "【红线也自走】[night-auth] 留痕；【硬边界不自走】"
                              % t.get("title"))
+
+        # ④d **任务书正本必须真存在且带夜间授权段**（2026-10-30 加）
+        #    起因：卡片 prompt 首次执行即冻结（`task has already been executed`）⇒ 夜间细则只能
+        #    落到 `.agents\prompts\*.md` 由 schedule 的 prompt 引用。若这些文件被删/被改空，
+        #    夜间任务会**只剩骨架**而判据全绿 —— 与 TASK_REQUIRED 同性质，必须有判据兜。
+        for _name, _doc in NIGHT_DOCS.items():
+            if not any(str(t.get("title") or "").startswith(_name) for t in tasks):
+                continue                      # 任务缺失已由 ④ 报，不重复
+            try:
+                _txt = _doc.read_text(encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                fails.append("④d 任务书正本读不到：%s" % _doc.relative_to(ROOT))
+                continue
+            for _kw in ("夜间自主授权", "待拍板清单"):
+                if _kw not in _txt:
+                    fails.append("④d 任务书正本缺「%s」：%s" % (_kw, _doc.relative_to(ROOT)))
     info["task_sources"] = _src_notes
     info["n_dsh_tasks"] = len(tasks)
     info["dsh_tasks"] = [{"title": t.get("title"), "expr": t.get("expression"),
