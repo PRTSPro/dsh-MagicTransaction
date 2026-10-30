@@ -174,6 +174,12 @@ _PY: list[dict] = [
          stability="稳定", writes=False, machine=True, dry=True,
          doc="v2 ↔ 旧库 逐 (数据集,档,月) 对拍（快档抽 2 月 / 全量 86 月）"),
     dict(domain="qc", verb="加密事实层质检", kind="py", entry="scripts/v2/质检/加密事实层质检.py", stability="稳定", writes=False, machine=True, dry=True, doc="加密事实层质检（`fact\\crypto`，门禁域「加密事实层」：F1 目录列契约 / F2 天数连续 / F3 _meta / F4 指纹 / F0 判据自检）"),
+    # 🔴 2026-10-31（02:10 质检轮，DEF-20261030-06）：`加密事实层自愈` 是 cryptonight **n2c** 的载体
+    #   （C3 的 `fact_stale` → 重做事实层 + 重载业务层），2026-10-30 新增时**漏登记** ⇒ 门禁
+    #   「CLI 注册表」F11（未登记）与「CLI 契约」F6 同时红。它经子进程写 fact + lake ⇒ writes=True。
+    dict(domain="qc", verb="加密事实层自愈", kind="py", entry="scripts/v2/质检/加密事实层自愈.py",
+         stability="稳定", writes=True, machine=True, dry=True,
+         doc="加密「事实层落后」自愈（C3 fact_stale → 重做 + 重载，带安全判据；挂 cryptonight 的 n2c）"),
     dict(domain="qc", verb="原始层开关一致性", kind="py", entry="scripts/v2/质检/原始层开关一致性.py", stability="稳定", writes=True, machine=True, dry=False, doc="原始层开关一致性（`ADATA_RAW_LAYER`）—— **只问谓词，不落盘**。"),
     dict(domain="qc", verb="原始层接入", kind="py", entry="scripts/v2/质检/原始层接入.py", stability="稳定", writes=True, machine=True, dry=False, doc="原始层**接入覆盖**判据：取源的落地脚本必须落原始层（AGENTS 3b「任何数据第一步只能落原始层」）。"),
     dict(domain="qc", verb="原始层质检", kind="py", entry="scripts/v2/质检/原始层质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="原始层质检 —— 「lake 有数据 ⇒ 原始层必须有源原样字节」的机械判据。"),

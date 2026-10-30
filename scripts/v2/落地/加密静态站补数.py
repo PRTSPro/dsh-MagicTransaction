@@ -22,7 +22,9 @@ from datetime import date, datetime
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-sys.path.insert(0, r"E:\A-data\scripts\v2")
+# 2026-10-31（门禁「跨盘一致性」D1）：新文件**不许写死盘符** —— 用 __file__ 推导 scripts\v2。
+_V2 = Path(__file__).resolve().parent.parent               # scripts\v2
+sys.path.insert(0, str(_V2))
 import _cryptosrc as CS                                    # noqa: E402
 import _visionsrc as VI                                    # noqa: E402
 
@@ -34,7 +36,6 @@ _USAGE = ("用法：加密静态站补数.py --symbols all|<A,B> --freqs <f1,f2>
 
 # 硬性约定 2：`--help` 可降级、未知旗标必须拒绝（手工 `args.index()` 会把拼错的旗标
 # 当成"没给这个参数"静默吞掉 —— CLI 体检 F2/F6 就是钉这个的）。
-sys.path.insert(0, r"E:\A-data\scripts\v2")
 from _cli import guard_argv                               # noqa: E402
 
 args = guard_argv(known=_KNOWN, value_flags=_VALUE, usage=_USAGE,
@@ -108,7 +109,7 @@ if not lo:
 
 def symbols_all():
     """复刻 `加密日更._symbols_for_vision('all')`：读 crypto.symbol_meta。"""
-    sys.path.insert(0, r"E:\A-data\scripts\v2")
+    sys.path.insert(0, str(_V2))
     from lakedb import lake_attach
     import duckdb
     con = duckdb.connect()

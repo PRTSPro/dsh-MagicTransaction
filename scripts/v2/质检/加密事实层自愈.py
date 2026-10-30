@@ -43,14 +43,24 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-ROOT = Path("E:/A-data")
+# 2026-10-31（门禁「跨盘一致性」D1）：新文件**不许写死盘符** —— 路径唯一来源 = `路径.py`。
+_V2 = Path(__file__).resolve().parent.parent                # scripts\v2
+sys.path.insert(0, str(_V2))
+from 路径 import ROOT                                       # noqa: E402
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
-V2 = ROOT / "scripts" / "v2"
-sys.path.insert(0, str(V2))
+V2 = _V2
 sys.path.insert(0, str(V2 / "质检"))
 
 CMD = "加密事实层自愈"
 KNOWN = ("--apply", "--max-days", "--budget", "--json", "--self-test", "--help", "-h")
+# 2026-10-31（门禁「CLI 契约」F6）：未知旗标拒绝改走**共享** `_cli.guard_argv` ——
+#   本脚本原来手写了一份等价的 unknown 检查，行为正确但 F6 是**静态**判据，只认
+#   `_cli.guard_argv` / argparse ⇒ 被判"无拒绝路径"（假红）。改共享实现 = 判据能看见，
+#   且与全仓 CLI 口径（--help 可降级 / 拼错旗标 fail-fast rc=2）真正同源。
+from _cli import guard_argv                                  # noqa: E402
+_VALUE = ("--max-days", "--budget")
+_USAGE = ("用法：加密事实层自愈.py [--apply] [--max-days N] [--budget 秒] [--json] "
+          "[--self-test] [--help]")
 
 
 def _log(m: str) -> None:
@@ -146,16 +156,10 @@ def _count_lake(con, triples) -> dict:
 
 
 def main() -> int:
-    argv = sys.argv[1:]
+    argv = guard_argv(known=KNOWN, usage=_USAGE, value_flags=_VALUE,
+                      command=CMD, allow_positional=False)
     if "--self-test" in argv:
         return _self_test()
-    if "--help" in argv or "-h" in argv:
-        _log(__doc__)
-        return 0
-    unknown = [a for a in argv if a.startswith("--") and a.split("=")[0] not in KNOWN]
-    if unknown:
-        _log(f"bad_args: 未知参数 {unknown}（--help 看用法）")
-        return 2
     as_json = "--json" in argv
     apply_ = "--apply" in argv
     max_days = 3
