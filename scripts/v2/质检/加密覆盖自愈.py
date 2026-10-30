@@ -111,12 +111,15 @@ def main(argv: list) -> int:
     # 🔴 未知旗标必须在**解析阶段**就拒（CLI 契约 F6）：否则 `--bogus` 被静默忽略、
     #    脚本照常跑完并报 PASS —— "参数写错了却看起来成功"的典型假绿。
     from _cli import guard_argv
-    argv = guard_argv(known=("--max-days", "--budget", "--dry-run", "--json", "--help", "-h"),
+    argv = guard_argv(known=("--max-days", "--budget", "--dry-run", "--json",
+                             "--land", "--no-land", "--help", "-h"),
                       value_flags=("--max-days", "--budget"),
                       usage="加密覆盖自愈.py [--max-days N] [--budget S] [--dry-run] [--json]",
                       command=CMD)
     as_json = "--json" in argv
     dry = "--dry-run" in argv
+    # 落地闭环默认**开**（2026-10-30）：只补原始层不落地 ⇒ 补了永远不入库。
+    land = "--no-land" not in argv
     max_days = 3
     budget = 780.0
     for i, x in enumerate(argv):
@@ -164,7 +167,8 @@ def main(argv: list) -> int:
         return 0
 
     # ---- ① vision 补 kline（静态站，不占 weight）----
-    got = {"vision_ok": 0, "vision_rows": 0, "rest_ok": 0, "rest_fail": 0}
+    got = {"vision_ok": 0, "vision_rows": 0, "rest_ok": 0, "rest_fail": 0,
+           "vision_days": [], "pending_source": []}
     for item in plan["vision"]:
         if time.time() - t0 > budget:
             log("  ⏱ 预算用尽 ⇒ 剩余留给下一轮")
@@ -197,6 +201,7 @@ def main(argv: list) -> int:
                 continue
         if r.returncode == 0:
             got["vision_ok"] += 1
+            got["vision_days"].append(d)          # 落地闭环要按"补过的天"跑 ③→④→⑥
             try:
                 got["vision_rows"] += int(tail[-1].split("｜")[1].split(" 行")[0].replace(",", ""))
             except Exception:                                 # noqa: BLE001
@@ -246,8 +251,7 @@ def main(argv: list) -> int:
         log(f"  ⚠ {len(plan['unrecoverable'])} 项超 30 天墙、永久不可补（需登记缺口账本）：")
         for x in plan["unrecoverable"][:6]:
             log(f"     {x['dataset']} {x['day']}")
-    log("  ⚠ 本步**只补原始层**：落地要跑 `加密事实层.py --from-raw --date <日>` → "
-        "`加密重建.py --load-day <日>`（三层架构硬要求）")
+    # （原「只补原始层」提示已删：2026-10-30 起有 `--land` 自动落地，那条提示会误导。）
     if as_json:
         emit(ok, {"ref": ref, "before": len(k) + len(s), "after": left,
                   "plan": plan, "result": got, "elapsed_s": round(time.time() - t0, 1)})
