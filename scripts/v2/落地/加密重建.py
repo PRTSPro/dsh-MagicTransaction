@@ -1659,6 +1659,28 @@ def cmd_load_day(con, args, days: list[str]) -> int:
             if sp.freq_level:
                 where += " AND freq = ?"
                 params.append(fr)
+            # 🔴 2026-10-30 **覆盖守门（标的集合口径）** —— 与 `--load` 那条（1189 行）
+            #    同一个精神，只是那条守"天"、这条守"标的"。
+            #    事故：重做 2026-10-05 时原始层缺 3 个 (标的,档) 分片 ⇒ `--from-raw` 不写
+            #    ⇒ 事实层少 3 项 ⇒ 下面这行 DELETE 把库里基线数据一起删（24 根 → 0 根）。
+            if not getattr(args, "allow_shrink", False):
+                _n_lake = int(con.execute(
+                    f"SELECT count(DISTINCT symbol) FROM {V2_ALIAS}.{sp.name} WHERE {where}",
+                    params).fetchone()[0] or 0)
+                if _n_lake:
+                    _n_fact = int(con.execute(
+                        f"SELECT count(DISTINCT symbol) FROM read_parquet('{p.as_posix()}')"
+                    ).fetchone()[0] or 0)
+                    if _n_fact < _n_lake:
+                        _gone = [_r[0] for _r in con.execute(
+                            f"SELECT DISTINCT symbol FROM {V2_ALIAS}.{sp.name} WHERE {where} "
+                            f"EXCEPT SELECT DISTINCT symbol "
+                            f"FROM read_parquet('{p.as_posix()}')", params).fetchall()]
+                        hr(f"  ✗ {ds}{('/' + fr) if fr else ''} {day}：**拒绝写** —— 事实层标的 "
+                           f"{_n_fact} < 库内 {_n_lake}（会删掉 {len(_gone)} 只：{_gone[:5]}）"
+                           f"；确认源侧确实下架后才加 `--allow-shrink`")
+                        rc = 1
+                        continue
             t0 = time.time()
             try:
                 con.execute("BEGIN TRANSACTION")
