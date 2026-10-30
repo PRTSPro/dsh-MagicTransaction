@@ -2442,15 +2442,37 @@ def verify(opts: dict) -> dict:
                 if _doc:
                     _fact_rows += int(_doc.get("rows") or 0)
             _base_rows = 941282237        # 冻结基线总行数（P4.2 定版，见 进展_20261028.md §7.3）
-            _want = _fact_rows - _base_rows
-            _gap = _want - _a1
+            # 🔴 2026-10-30：`metrics_5m` 在 A1 **两边都扣掉** —— 它不是"重做面"，是**已知边界**。
+            #    AGENTS「已知边界 1」：该表只走 `lake_baseline`（rebuildable=false，基线 1,463,188 行），
+            #    事实层里它恒等于基线；而 n2（打穿 30 天墙的唯一通道）**必须**直写业务层
+            #    ⇒ v2 每多一天，`_per['metrics_5m']` 就 > 0 而 `_want` 恒 0 ⇒ V8 **恒 FAIL**。
+            #    实测 `2026-10-28` 那 38,136 行就是这一笔（删了下一轮 n2 又会写回来）。
+            #    ⚠️ 不是放宽：**其余 5 张表照旧严格判**；metrics 的偏差仍**报出来**，
+            #       它的正确性由 C15（逐单元 count）/ C15b（内容摘要）/ C14（账本对账）管。
+            _M5_BASE = 1463188        # `metrics_5m` 的冻结基线行数（13 天，2026-10-12~10-25）
+            _m5_fact = 0
+            for _u in units:
+                if _u[0] == "metrics_5m":
+                    _doc2 = _meta_doc(_u[0], _u[1] or "", _u[2])
+                    if _doc2:
+                        _m5_fact += int(_doc2.get("rows") or 0)
+            _a1_eff = _a1 - int(_per.get("metrics_5m", 0) or 0)
+            _want_eff = (_fact_rows - _m5_fact) - (_base_rows - _M5_BASE)
+            _gap = _want_eff - _a1_eff
+            _m5_note = (f"；**metrics_5m 差 {int(_per.get('metrics_5m', 0)):+,} 行 = n2 归档源"
+                        f"直写业务层**（已知边界 1，该表不入事实层）⇒ 两边已扣除，不参与判定"
+                        f"（其正确性由 C15/C15b/C14 管）"
+                        if int(_per.get("metrics_5m", 0) or 0) else "")
             if abs(_gap) <= 1000:
                 add("V8", "A1（全表：v2 − 冻结基线）", "PASS",
-                    f"A1 = {_a1:+,}｜事实层 − 基线 = {_want:+,}（差 {_gap:+,}）｜逐表 {_per}")
+                    f"A1 = {_a1:+,}（含 metrics_5m {int(_per.get('metrics_5m', 0)):+,}）"
+                    f"｜**A1_eff（扣除 metrics_5m）= {_a1_eff:+,}**"
+                    f"｜事实层 − 基线 = {_want_eff:+,}（差 {_gap:+,}）｜逐表 {_per}"
+                    + _m5_note)
             else:
                 add("V8", "A1（全表：v2 − 冻结基线）", "FAIL",
-                    f"A1 = {_a1:+,} 但事实层 − 基线 = {_want:+,} ⇒ **v2 落后 {_gap:,} 行**"
-                    f"（= cutover 的重做面）｜逐表 {_per}")
+                    f"A1_eff = {_a1_eff:+,} 但事实层 − 基线 = {_want_eff:+,} ⇒ "
+                    f"**v2 落后 {_gap:,} 行**（= cutover 的重做面）｜逐表 {_per}" + _m5_note)
     except Exception as _ex:                                     # noqa: BLE001
         add("V8", "A1（全表：v2 − 冻结基线）", "WARN", f"算不出来：{type(_ex).__name__}: {str(_ex)[:140]}")
 

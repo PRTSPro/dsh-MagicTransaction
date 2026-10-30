@@ -436,6 +436,16 @@ GATES = [
     # 两条编排器互等、双双跑到 2400s 上限（research 等 88 次 / main 等 76 次，各写 busy 台账 rc=3），
     # 而 17:00 的整日日更因此**从未 finish**（rc=1）。修复 = 删掉这两个名单项 + 守卫改"锁为权威"
     # + ⑥⑦ 两组可单测的判据（变异测试证能红：把 backup 放回名单 ⇒ 立即 3 条 FAIL、rc=1）。
+    # 🔴 2026-10-30 补：`日更机械.py --self-test` **此前没有任何域在跑**（判据腐烂）。
+    #    上面 430 行的注释写着"第 39 域 —— 日更编排（自检）"，但 GATES 里实际没有这个域
+    #    （74 个域逐个查过）；`日更自动化体检` 只跑 `日更机械.py --help`，不跑 `--self-test`。
+    #    ⇒ 那 20+ 条自检（⑬b / ⑬h / ⑰ …）**写了但从不执行**，正是注释里反复记过的同类坑。
+    #    实测 38s、rc=0=通过（rc≠0 = 自检失败，天然能红）。
+    ("日更编排（自检）", [str(ROOT / "scripts" / "v2" / "日更机械.py"), "--self-test", "--json"],
+     str(ROOT / "scripts" / "v2"),
+     "日更机械自检 20+ 条：phase 依赖图 / 写锁排他 / 写方分类 / ⑬b「crypto phase 不得含写库步」"
+     " / ⑬c n1 全档 / ⑬c' 夜间窗口=已收线 UTC 日 / ⑬e 容量模型 / ⑬h cryptonight 预算求和"
+     " / ⑰ --only 空匹配 ⇒ bad_args / ⑬f 调用点↔子脚本参数守卫", True),
     ("日更载体", [str(ROOT / "scripts" / "v2" / "质检" / "日更自动化体检.py"), "--json"],
      str(ROOT / "scripts" / "v2" / "质检"),
      "载体真跑：9 个常驻任务在挂/phase 参数对（⑦）+ **重启也不怕形态**（⑦b）+ 写锁接口（⑧）+ DSH 任务", True),
@@ -1237,6 +1247,9 @@ DOMAIN_CLASS: dict[str, str] = {
     "加密实盘测试（快档）": "code", "加密容器健康（live_core）": "code", "Rust 四环 test": "code", "Rust lint 门 clippy": "code",
     "Rust 格式门 fmt": "code", "契约兼容性": "code", "知识库检索域": "code", "因子域": "code", "落地前门禁": "code",
     "因子统计": "code", "因子诊断": "code", "CLI 契约": "code",
+    # 🔴 2026-10-30 新增（第 76 域）：`日更机械 --self-test` 此前**没有任何域在跑**（判据腐烂）。
+    #    实测 38s ⇒ code 档（不进 struct 快档）。
+    "日更编排（自检）": "code",
     # ── data（21）
     "数据层质检 T1~T10": "data", "待处理日全集": "data", "池库体检": "data", "加密域质检": "data", "加密重建对拍": "data",
     "加密事实层": "data", "公告域质检": "data", "研报域质检": "data", "期货域质检": "data", "日志域质检": "data", "数据层健康检查": "data",
@@ -1309,6 +1322,10 @@ _E = ROOT.as_posix()            # 仓根（E:/A-data）
 
 DOMAIN_INPUTS: dict = {
     # ── code：源码树 / 契约文档
+    # 🔴 2026-10-30：`日更机械.py` 此前**没有任何域登记输入面** ⇒ 改编排器（改 phase / 改步 /
+    #    改窗口 / 改预算）不触发任何判据，`--affect` 直接 rc=4 拒绝。
+    "日更编排（自检）": ["scripts/v2/日更机械.py"],
+    "日更载体": ["scripts/v2/日更机械.py"],
     "策略层测试": ["apps/strategy", "apps/strategy_rs/src", "crates"],
     "策略契约": ["scripts/v2/策略契约", "apps/strategy"],
     "实盘测试（快档）": ["apps/live"],

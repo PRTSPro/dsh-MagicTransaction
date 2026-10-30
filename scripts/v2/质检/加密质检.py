@@ -580,6 +580,113 @@ BARS_PER_DAY = {"1m": 1440, "5m": 288, "15m": 96, "30m": 48, "1h": 24,
                 "4h": 6, "8h": 3, "1d": 1}
 
 
+#: 「根数不足」的四类归因（2026-10-30，老板「继续，完善好」）。修法各不相同，不许混报。
+SHORT_FACT_STALE = "fact_stale"      # 原始层载荷 > 库 ⇒ 事实层落后，重做即可
+SHORT_RAW_MISSING = "raw_missing"    # 原始层无分片 + 账本无据 ⇒ 覆盖问题
+SHORT_BASELINE_ONLY = "baseline_only"  # 原始层无分片 + 账本 ok ⇒ 基线数据，不可重建
+SHORT_SOURCE_HALF = "source_half"    # 载荷 == 库 ⇒ 源侧就这些（半天/恢复首日）
+
+
+def attribute_short_gaps(items, probe, ledger_has) -> dict:
+    """纯函数：把「根数不足」的 `(sym, freq, day, n)` 归成四类。
+
+    `probe(sym, freq, day) -> int | None`：原始层该日该档的载荷根数（None = 无分片）。
+    `ledger_has(sym, freq, day) -> bool`：`import_log` 里有没有该单元的 unit 行。
+
+    分类（顺序即优先级）：
+      · `probe is None and not ledger_has` ⇒ **raw_missing**（从没跑过那次取数）
+      · `probe is None and ledger_has`     ⇒ **baseline_only**（跑过、但原始层没分片
+        ⇒ 数据只能来自旧库基线；物理不可重建，**不是缺口**）
+      · `probe > n`                        ⇒ **fact_stale**（原始层更多 ⇒ 事实层落后，可修）
+      · `probe <= n`                       ⇒ **source_half**（源侧就这些）
+    """
+    out = {SHORT_FACT_STALE: [], SHORT_RAW_MISSING: [],
+           SHORT_BASELINE_ONLY: [], SHORT_SOURCE_HALF: []}
+    for it in items:
+        sym, freq, day, n = it[0], it[1], it[2], int(it[3])
+        got = probe(sym, freq, day)
+        if got is None:
+            out[SHORT_RAW_MISSING if not ledger_has(sym, freq, day)
+                else SHORT_BASELINE_ONLY].append(tuple(it))
+        elif int(got) > n:
+            out[SHORT_FACT_STALE].append(tuple(it) + (int(got),))
+        else:
+            out[SHORT_SOURCE_HALF].append(tuple(it) + (int(got),))
+    return out
+
+
+def _meta_rebuildable(sym: str, freq: str, day: str) -> bool | None:
+    """事实层该单元的 `_meta.rebuildable`；读不到返回 None（当"未知"⇒ 仍判红，fail-closed）。"""
+    import json as _js                                   # noqa: PLC0415
+    from pathlib import Path as _P                       # noqa: PLC0415
+    try:
+        # ⚠️ 必须显式把 `scripts/v2` 加进 sys.path —— 第一版没加，`from 路径 import ...`
+        #    抛 ModuleNotFoundError 被 `except` 吞掉 ⇒ 探针恒返回 None ⇒ 20 个"基线不可重建"
+        #    被误判成"标了可重建却无原始层"的**真异常**（fail-closed 方向安全，但归因错了）。
+        import sys as _sys                               # noqa: PLC0415
+        _sys.path.insert(0, str(_P(__file__).resolve().parents[1]))
+        from 路径 import FACT_ROOT as _FR                 # noqa: PLC0415
+    except Exception:                                    # noqa: BLE001
+        return None
+    p = _P(_FR) / "crypto" / "kline" / str(freq) / str(day)[:7] / f"{day}.parquet"
+    if not p.is_file():
+        return None
+    try:
+        # ⚠️ 事实层的 meta 命名是 `<date>_meta.json`（**不是** `<date>.parquet_meta.json`）——
+        #    第一版直接 `str(p) + "_meta.json"` 拼成了后者，永远读不到 ⇒ 探针恒 None。
+        m = _js.loads((p.parent / f"{day}_meta.json").read_bytes().decode("utf-8"))
+    except Exception:                                    # noqa: BLE001
+        return None
+    v = m.get("rebuildable")
+    return bool(v) if v is not None else None
+
+
+def _raw_day_bars(sym: str, freq: str, day: str) -> int | None:
+    """原始层该 `(标的,档,日)` 能解析出多少根；**None = 无分片**（不解压别人的日子）。
+
+    `_RawStore.read()` 返回**原始字节**（不是解析后的行）⇒ 这里按首字节判格式：
+    `[` = JSON（`parse` 后取 `openTime`），否则 = CSV（首列 `openTime`）。
+    ⚠️ 分片可能是**宽段**（跨多日）⇒ 必须按当日过滤，否则会把别的日子算进来。
+    """
+    import json as _js                                   # noqa: PLC0415
+    from datetime import datetime as _dt, timezone as _tz  # noqa: PLC0415
+    import _cryptosrc as _CS                             # noqa: PLC0415
+    try:
+        raw = _CS._RawStore("crypto").read(str(day), f"{sym}.klines.{freq}")
+    except Exception:                                    # noqa: BLE001
+        return None
+    if not raw:
+        return None
+    try:
+        txt = raw.decode("utf-8", "replace").lstrip() if isinstance(raw, (bytes, bytearray)) else str(raw).lstrip()
+    except Exception:                                    # noqa: BLE001
+        return None
+    lo = _dt.fromisoformat(str(day)).replace(tzinfo=_tz.utc)
+    hi = lo.replace(hour=0) + __import__("datetime").timedelta(days=1)
+    n = 0
+    try:
+        if txt.startswith("["):
+            arr = _js.loads(txt)
+            for row in arr:
+                ms = int(row[0]) if row and str(row[0]).lstrip("-").isdigit() else None
+                if ms is None:
+                    continue
+                t = _dt.fromtimestamp(ms / 1000, _tz.utc)
+                if lo <= t < hi:
+                    n += 1
+        else:
+            for ln in txt.splitlines():
+                p = ln.split(",")
+                if not p or not p[0].strip().lstrip("-").isdigit():
+                    continue
+                t = _dt.fromtimestamp(int(p[0]) / 1000, _tz.utc)
+                if lo <= t < hi:
+                    n += 1
+    except Exception:                                    # noqa: BLE001
+        return None
+    return n
+
+
 def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool = True) -> None:
     r"""**逐周期**的日完整性。
 
@@ -609,7 +716,11 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
     today = datetime.now(timezone.utc).date()
     # 只判到 `今天 - LATEST_DAY_GRACE_DAYS`（老板 2026-10-21 批准；见该常量的注释）
     graded_end = today - timedelta(days=LATEST_DAY_GRACE_DAYS)
-    led = {(r[0], r[1], r[2]): r[3] for r in con.execute(
+    def _norm_day(x):
+        """`import_log.trade_date` 可能是 date 也可能是 str ⇒ 统一成 date。"""
+        return x if isinstance(x, _date) else _date.fromisoformat(str(x)[:10])
+
+    led = {(r[0], r[1], _norm_day(r[2])): r[3] for r in con.execute(
         "SELECT symbol, freq, trade_date, status FROM import_log "
         "WHERE dataset='kline'").fetchall()}
 
@@ -737,7 +848,31 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
     mb = split_gaps(led, miss_items)         # 整天缺失
     miss_never, miss_broken, miss_pending = mb[NEVER], mb[BROKEN], mb[PENDING]
     bad_never, bad_broken, bad_pending = bb[NEVER], bb[BROKEN], bb[PENDING]
-    status = c3_status(mb, bb, d1_trunc=len(d1_trunc))
+    # 🔴 2026-10-30（老板「继续，完善好」）：**`baseline_only` 按 `_meta.rebuildable` 分流**。
+    #    `rebuildable=false` = 已登记"不可重建"（AGENTS：crypto 历史物理不可再生）
+    #    ⇒ 记 WARN、**不判红**（判它就等于要求物理做不到的事）；但**必须报出来**，不许静音。
+    #    `rebuildable=true` 却找不到原始层 ⇒ **仍判红**（标签与事实矛盾，是真异常）。
+    _base_warn, _base_red = [], []
+    if bad_broken:
+        _led2 = {(r[0], r[1], r[2]) for r in led}
+        _attr0 = attribute_short_gaps(
+            bad_broken, _raw_day_bars,
+            lambda s, f, d: (s, f, _date.fromisoformat(d)) in _led2)
+        for _it in (_attr0.get(SHORT_BASELINE_ONLY) or []):
+            _rb = _meta_rebuildable(_it[0], _it[1], _it[2])
+            ( _base_warn if _rb is False else _base_red ).append(_it)
+        if _base_warn:
+            _keep = set(map(tuple, _base_red))
+            bad_broken = [x for x in bad_broken if tuple(x) in _keep]
+            bb[BROKEN] = bad_broken
+    # 🔴 2026-10-30：`1d 量级截断` 也按 `_meta.rebuildable` 分流 —— 实测 26 例里绝大多数
+    #    原始层**一个分片都没有**（`ARBUSDT 2023-09-19` 抽验）⇒ 1d 与 1h 都是基线，
+    #    这个矛盾是旧库时代的，不在我们能修的范围内。`rebuildable=false` ⇒ 只 WARN 报数。
+    _d1_warn, _d1_red = [], []
+    for _it in d1_trunc:
+        _rb = _meta_rebuildable(_it[0], "1d", str(_it[1]))
+        (_d1_warn if _rb is False else _d1_red).append(_it)
+    status = c3_status(mb, bb, d1_trunc=len(_d1_red))
     # 豁免项要**说出口**：判绿的同时必须让人看见"有 N 个单元是靠账本豁免的"（不许静音）
     exempt_note = (f"｜源侧结构缺段豁免 {n_exempt} 个（账本 {SOURCE_GAP_LEDGER}）"
                    if n_exempt else "")
@@ -786,10 +921,44 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
             det.append(f"**根数不足·从未尝试（账本无据）** {len(bad_never)} 个 ⇒ 覆盖问题"
                        f"（同上修法）—— 例：{bad_never[:3]}")
         if bad_broken:
-            det.append(f"**根数不足·取了但缺（账本 ok）** {len(bad_broken)} 个 ⇒ 丢条问题"
-                       f"—— 例：{bad_broken[:3]}")
-        if d1_trunc:
-            det.append(f"**1d 量级截断** {len(d1_trunc)} 例（该日 1h 满 24 根而 1d 量 < 90% 1h 合计；例：{d1_trunc[:2]}）")
+            # 🔴 2026-10-30 四类归因（老板「继续，完善好」）：原来一律报"丢条问题（查落地写库）"，
+            #    但实测四类混在一起、修法互相冲突 —— 详见 `attribute_short_gaps` 的 docstring。
+            _led = {(r[0], r[1], r[2]) for r in led}
+
+            _attr = attribute_short_gaps(
+                bad_broken, _raw_day_bars,
+                lambda s, f, d: (s, f, _date.fromisoformat(d)) in _led)
+            _st = _attr.get(SHORT_FACT_STALE) or []
+            _rm = _attr.get(SHORT_RAW_MISSING) or []
+            _bo = _attr.get(SHORT_BASELINE_ONLY) or []
+            _sh = _attr.get(SHORT_SOURCE_HALF) or []
+            if _st:
+                _d = sorted({str(x[2]) for x in _st})
+                det.append(f"**根数不足·事实层落后** {len(_st)} 个 ⇒ **可修**：原始层有更多根、"
+                           f"事实层没重做 ⇒ `加密事实层.py --from-raw --date <日>` 重做后重载"
+                           f"（实测 2026-10-18 重做后 525 只全齐）；涉及日 {_d[:6]}"
+                           f"；例：{[x[:3] for x in _st[:3]]}")
+            if _rm:
+                det.append(f"**根数不足·原始层无分片（账本无据）** {len(_rm)} 个 ⇒ 覆盖问题："
+                           f"`加密日更.py --force-days <日>` 补原始层；例：{[x[:3] for x in _rm[:3]]}")
+            if _base_warn:
+                det.append(f"**根数不足·基线不可重建（已登记豁免）** {len(_base_warn)} 个 ⇒ "
+                           f"原始层无分片但库里有基线数据、`_meta.rebuildable=false` ⇒ "
+                           f"**不是缺口**（AGENTS：crypto 历史物理不可再生），只报不判红"
+                           f"；例：{[x[:3] for x in _base_warn[:3]]}")
+            if _base_red:
+                det.append(f"**根数不足·标了可重建却无原始层** {len(_base_red)} 个 ⇒ **真异常**"
+                           f"（`rebuildable=true` 与「找不到分片」矛盾）⇒ 查原始层或修 `_meta`"
+                           f"；例：{[x[:3] for x in _base_red[:3]]}")
+            if _sh:
+                det.append(f"**根数不足·源侧就这些** {len(_sh)} 个 ⇒ 载荷 == 库内（半天/中断恢复首日）"
+                           f"⇒ 登记「源侧结构缺段」账本；例：{[x[:3] for x in _sh[:3]]}")
+        if _d1_red:
+            det.append(f"**1d 量级截断·可重建单元** {len(_d1_red)} 例（该日 1h 满 24 根而 1d 量 "
+                       f"< 90% 1h 合计；`rebuildable` 非 false ⇒ 该能修）；例：{_d1_red[:2]}")
+        if _d1_warn:
+            det.append(f"**1d 量级截断·基线不可重建** {len(_d1_warn)} 例 ⇒ 原始层无分片、"
+                       f"1d 与 1h 都是基线（旧库时代就矛盾）⇒ 只报不判红；例：{_d1_warn[:2]}")
         if bad_pending or miss_pending:
             det.append(f"另有已知未落全 {len(bad_pending) + len(miss_pending)} 个"
                        f"（账本 partial/fail，重跑日更自愈；例：{(bad_pending or miss_pending)[:2]}）")
