@@ -101,17 +101,26 @@ plugin_manager remove_bundle   target=@local/dsh-modes-preset
 2. 结构/参数变了 → 先改总纲 §6 与 `AGENTS.md` 索引，再交付（新鲜度约定）。
 3. 门禁「预设域」是这条链的判据；**它不是投资域**，别塞进 `run_all` 的 T1~T10。
 
-## 5. 故障处置（完整表 + 证据 → `references\故障处置.md`）
+## 5. 故障处置（实测过的坑）
 
-四条速判（**2026-10-30 实测口径**）：
+> 🔴 **2026-10-30 实测：改完 patch 不热重载** —— `application` 恒 `restart-required`（`unmanaged-plugin`），
+> `set_bundle` 也**不**热重载 ⇒ **改文件 + 重启 DSH + 开新会话**才是生效路径；`remove_bundle` 会删 lockfile 的
+> `link:` 依赖，除非挪目录别用它，重装必须 `install_bundle target=link:<路径>`。完整证据与其余条目见下表。
 
-1. **改完 patch = 改文件 + 重启 DSH**（`application` 恒 `restart-required`；`set_bundle` **不热重载**），
-   再**开新会话**验证 —— 老会话保留启动时的组合，拿它验证是假阴性。
-2. **`list_plugins` 全绿 ≠ 预设健康**（`activate()` 把异常吞进 `record.broken`，行照样 active）
-   ⇒ 真判据是「开新会话有没有人格」+ 预设体检的**必填 Config / 真渲染**两组。
-3. **新会话选不到模式** → 先核 bundle 在册、Loader 行 active、`listConfigs` 6 条（§3 ①②③）。
-4. **两个预设越差越远 / 单边改了 team 段** → `预设体检.py` 会红（差异集 + 值级 + team 段逐字成对）。
-   🔴 `remove_bundle` 会删 lockfile 的 `link:` 依赖 ⇒ 除非挪目录别用它；重装必须 `target=link:<路径>`。
+| 现象 | 成因 | 处置 |
+|:--|:--|:--|
+| 新会话选不到模式 | bundle 未装 / 行非 active | `SKILL.md` §3 ①③ 先核；看 `list_plugins` 有无 `broken` 诊断 |
+| 行是 schema 但会话没人格 | persona 渲染失败（插值变量未注册 / `prefix` 非字符串） | 预设体检的**真渲染**判据会点名（把文本喂给本机 DSH 自己的渲染器）；白名单**从已装 DSH 探出**（2026-10-18 前是硬编码 ⇒ 假绿） |
+| 🔴 **升级 DSH 后** dev/prod **会话起不来**：`unknown prompt variable "{{cwd}}" in section "deployment:persona-suffix"; registered variables: provider, model` | persona 用了**升级后不再注册**的插值变量（2026-10-18 实锤：DSH 升级后只剩 `provider`/`model`，`cwd` 没了） | persona 里**不写插值**（`SKILL.md` §0.9）→ 改成字面量 → **重启 DSH** → 开新会话；判据 = 预设体检「真渲染」（真跑会**逐字复现**这句报错） |
+| 两个模式行为越差越远 | 声明被分裂 / 单边改动 | `预设体检` 会红（差异集 + 值级比对）；恢复「一处两模式」 |
+| 只有一侧 persona 多了/少了「Agent team 协作」段，或两侧措辞不一致 | 散文段的单边改动 —— **工具矩阵完全不变**，差异/值级比对都不会红 | 跑 `预设体检.py`：**team 段成对判据**会点名（2026-10-16 加，含 2 条单边漂移负例）；两侧同改即可 |
+| `Packages: -2` / pnpm 骂 peer deps | 与本包无关：`dsh-find-plugin@0.4.0` 与 runtime 不兼容、本就 disabled，装 bundle 时被顺带清掉 | 无需处置 |
+| 目录一挪预设就挂 | junction 不是拷贝 | `SKILL.md` §2 顺序：`remove_bundle` → 挪 → `install_bundle(link:新路径)` → 自检四条 |
+| 装了但「没变化」 | 在**老会话**里验证，或没重启 DSH | 重启 DSH → 开新会话 |
+| `install_bundle` 报 `ambiguous-install`（`application: failed`、`changed: false`） | 该 bundle **已装且版本未变**，路径 spec 匹配不上包名 | 改完 patch **只改文件 + 重启**；`install_bundle` 只用于**首次安装 / 换路径**（spec 用 `link:<路径>`） |
+| 🔴 设置页「加载失败」／会话起不来，而 `list_plugins` 全绿 | **声明行 active ≠ 预设健康**（`activate()` 把异常吞进 `record.broken`）+ 插件**必填 Config 缺项** —— 实锤：`@deepseek-ai/dsh-plan-mode` 的 `section` 必填非空，当时**三个预设都省了它** ⇒ 三条**全部**激活失败 | 跑 `预设体检.py`（「必填 Config」组会点名）→ 补必填项 → **重启 DSH** → **开新会话**验证；**别拿 `list_plugins` 当判据** |
+| 开发模式少了「预设作者」技能（`cordis-plugin-development` 等） | `skill-filesystem.customSkillDirs` 的 `!!js` 求值失败**被兜底吃掉**（返回 `[]`）—— 兜底是为了「绝不拖垮挂载」，代价是**静默少技能** | 核表达式是否锚定 `%APPDATA%` 全局安装（`~\.dsh\profiles\...\node_modules` 下**没有** `@deepseek-ai/dsh-agent-preset`，只有 junction 到全局）；可用 node 复算该表达式；体检有 2 条负例盯它 |
+| 要二分定位「哪一行弄坏了预设」 | 探针已删（它只在排障期存在） | 模板 `工作区\投资系统定义_20261012\探针预设_已删除_模板.yml` → 粘回 patch 的 `- insert:` 下 → **在 `预设体检.py` 的 `PID_NAMES`/`SHARED_EXPECTED_LEN` 登记**（不登记判红）→ 重启 → 开新会话看能否起手；**用完删掉** |
 
 ## 6. 这个预设层**不做**什么
 
