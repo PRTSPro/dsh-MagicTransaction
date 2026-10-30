@@ -175,7 +175,7 @@ fn or_dash<T: std::fmt::Display>(v: Option<T>, f: impl Fn(T) -> String) -> Strin
 
 // ---------------------------------------------------------------- 连接
 
-/// 只读挂 `ducklake_crypto` 并 `USE crypto`（无前缀表名）。
+/// 只读挂 `ducklake_crypto_v2` 并 `USE crypto`（无前缀表名）。
 fn open_ro() -> Result<Connection, Box<dyn std::error::Error>> {
     let conn = Connection::open_in_memory()?;
     harden(&conn)?;
@@ -360,7 +360,7 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let conn = open_ro()?;
     if !has_table(&conn, "kline") {
-        return Err("rejected: ducklake_crypto.kline 不存在 —— 先跑 \
+        return Err("rejected: ducklake_crypto_v2.kline 不存在 —— 先跑 \
                     scripts\\v2\\落地\\加密日更.py 落地数据"
             .into());
     }
@@ -448,7 +448,7 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ("主动买占比", 12, true),
     ];
     out(&format!(
-        "加密市场总览　数据截至 {max_ts} UTC（源 ducklake_crypto，纯只读/不联网）"
+        "加密市场总览　数据截至 {max_ts} UTC（源 ducklake_crypto_v2，纯只读/不联网）"
     ));
     let mut line = String::new();
     for (h, w, right) in head {
@@ -1420,7 +1420,7 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let conn = open_ro()?;
     if !has_table(&conn, table) {
-        return Err(format!("rejected: ducklake_crypto.{table} 不存在 —— 先跑 加密日更.py").into());
+        return Err(format!("rejected: ducklake_crypto_v2.{table} 不存在 —— 先跑 加密日更.py").into());
     }
     let mut where_ = String::from("symbol = ?");
     let mut params: Vec<Box<dyn duckdb::ToSql>> = vec![Box::new(symbol.clone())];
