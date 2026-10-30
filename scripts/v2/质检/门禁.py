@@ -1361,6 +1361,11 @@ DOMAIN_INPUTS: dict = {
     "自检覆盖": ["scripts/v2/质检/门禁.py", "scripts/v2/质检/判据自检.py"],
     "判据自检（汇总）": ["scripts/v2/质检"],
     "必驻层": ["AGENTS.md", "scripts/v2/质检/门禁.py"],
+    # 🔴 2026-10-31：**复盘域此前没有任何输入面登记** ⇒ 改 `复盘.py` / 改口径正本 `复盘日报.md`
+    #    时 `--affect` 要么 rc=4 拒绝（fail-closed，正确）要么落到别的域（错配）——
+    #    现场：本轮改了 `复盘.py` + `.agents/docs/复盘日报.md` + `daily-review` 技能，
+    #    `--affect` 只报「复盘日报.md 没有登记输入面」。登记后：改这三类 ⇒ 必跑「复盘域」。
+    "复盘域": ["scripts/v2/复盘.py", ".agents/docs/复盘日报.md", ".agents/skills/daily-review"],
     # ── data：落地脚本 + 三层目录（库/事实层/原始层）
     "加密域质检": ["scripts/v2/落地/加密", f"{_F}/crypto",
                 f"{_E}/ducklake_crypto_v2"],
