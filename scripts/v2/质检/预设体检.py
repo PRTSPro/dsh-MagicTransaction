@@ -64,7 +64,11 @@ VALUE_DIFF_EXEMPT = {"persona", "skill-filesystem"}
 # ⚠️ 注意 `tool-plugin-manager` / 编排两行**两边都存在**，差异在 `disabled` ——
 # 第一版把差异表写成"dev 独有"是错的，是 --self-test 的 `good` 用例把它揪出来的
 # （所以负例自证不是形式主义）。
-SHARED_EXPECTED_LEN = {"dev": 33, "prod": 33}
+SHARED_EXPECTED_LEN = {"dev": 34, "prod": 34}
+# ⚠️ 2026-10-30 33 → 34：两个预设各加一行 `tool-schedule`
+#    （`@local/dsh-schedule-tools-plus`，「自动化任务」页的模型侧四个工具）。
+#    老板明确表态「dev + prod 都加」⇒ 属**已授权的 prod 能力面扩展**（红线③），
+#    不是漂移：两边逐字相同、值级比对无差异，所以 PRESENCE_*/ENABLE_DIFF 都不用动。
 # persona 长度下限豁免：只给**临时诊断预设**（二分探针那类）用 —— 当前**空集**。
 # ⚠️ 登记口径（2026-10-13 删探针时立）：临时预设必须与正式预设一样登记进
 #    PID_NAMES / SHARED_EXPECTED_LEN；不登记就**判红**（check_structure 的「未登记」分支），
@@ -142,7 +146,8 @@ def registered_vars() -> tuple[set[str], str]:
 RETIRED = ["dsh-invest-preset", "preset-invest", "invest-preset"]
 
 CONSTANT_KEYS = ("agent-instructions", "tool-bash", "tool-pwsh", "tool-fs", "tool-fs-search",
-                 "tool-jobs", "tool-skill", "command-goal", "tool-goal", "planning/plan-mode",
+                 "tool-jobs", "tool-skill", "command-goal", "tool-goal", "tool-schedule",
+                 "planning/plan-mode",
                  "compaction/compaction-basic", "compaction/command-compact",
                  "compaction/tool-result-pruner",
                  "delegation/tool-subagent-control", "delegation/tool-subagent-list-agents",
