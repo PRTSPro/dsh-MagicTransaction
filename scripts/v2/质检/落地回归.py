@@ -3,7 +3,7 @@ r"""落地脚本离线回归（2026-10-03 全项目深度 review 修复批次新
 
 用法：%PY% scripts\v2\质检\落地回归.py [--json]（离线 mock，秒级；详见 --help）
 
-**为什么单开这个脚本**：`scripts\v2\落地\` 的拉取/落地脚本此前**没有任何自动化用例** ——
+**为什么单开这个脚本**：`scripts/v2/落地/` 的拉取/落地脚本此前**没有任何自动化用例** ——
 T1~T10 查的是"库里的数据对不对"，而这些脚本的 bug 表现为"库里少了一部分数据、
 状态文件却说成功"，T1~T10 结构性看不到（review C-1 实测：窗口 503 行只存 304，
 状态照常推进、日志照打成功）。
@@ -2494,6 +2494,37 @@ def case_CRYPTO07_leverage_rules_selftest() -> list:
          (t.splitlines()[-1][:140] if t else "")),
     ]
 
+
+
+def case_CRYPTO07_vision_static_selftest() -> list:
+    """CRYPTO-07（2026-10-30）：`加密静态站补数.py`（日更链 n2b 的 vision 驱动）离线自检进回归网。
+
+    背景：这个脚本原在 `工作区/加密生产就绪_20261029/_vision补原始层.py`（`_` 前缀 = 可清理），
+    而 **n2b 每天调它** ⇒ 清工作区就断链（AGENTS.md 硬边界 1 那类事故）。2026-10-30 转正到
+    `scripts/v2/落地/` 后，门禁 TE-01「覆盖守门」当场把它点成"名单外未覆盖脚本" ——
+    **守门是对的**：它当时确实一条用例都没有。
+
+    本用例只跑 `--self-test`（**不联网、不连库、秒级**），钉住 5 条：
+      ① 整月 ⇒ 切**月度**（1 个文件顶 1 个月）
+      ② 不完整月 ⇒ 切**日度**，且**不带范围外的日子**（原始层 cover 必须诚实）
+      ③ 未来日 ⇒ 进 `not_yet`，**不生成任务**（源侧还没发布不算失败）
+      ④ url 形态（`<SYM>-<freq>-<date>.zip`，拼错就 404）
+      ⑤ 每个 job 带原始层目录日 `day`
+    变异自证：把 `plan_jobs` 的"整月判定"改成恒 False ⇒ ② 仍过但 ① 必红；
+      把 `not_yet` 分支去掉 ⇒ ③ 必红（本轮实测：第一版把测试范围写成 [8-1, 9-30]，
+      而 9 月对 today 已完整 ⇒ daily=0 ⇒ ② 当场变红，说明它真能抓错）。
+    """
+    import subprocess
+    mod = LANDING / "加密静态站补数.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    t = ((r.stdout or "") + (r.stderr or "")).strip()
+    return [
+        ("CRYPTO-07 加密静态站补数 --self-test 全过（5 例：整月切月度/不完整月切日度且不带范围外日子/"
+         "未来日 not_yet/url 形态/job 带 day）",
+         r.returncode == 0 and "self-test 全部通过" in t,
+         (t.splitlines()[-1][:140] if t else "")),
+    ]
 
 
 def case_CRYPTOFACT01_fact_layer_selftest() -> list:

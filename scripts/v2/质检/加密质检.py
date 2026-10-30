@@ -1934,16 +1934,22 @@ def c6b_ledger_hierarchy(con) -> list[tuple]:
     """
     return con.execute("""
         WITH d AS (
-            -- 🔴 2026-10-30（C6b 精度修正）：只统计 **status='ok'** 的明细。
-            --    `status='fail'/'partial'` 且 `rows=0` 的是**失败留痕**（实测 10-30 那 11 行
-            --    写于 10-29 19:44，旧库最后一次写入时 10-30 还没到 ⇒ 必然失败）。
-            --    失败明细不贡献行数，要求它配 1 条 unit 行是错的 —— unit 表达的是
-            --    "这次事务成功了、入了 N 行"，失败事务没有这个语义。
+            -- 🔴 2026-10-30（C6b 精度修正，**第二次**）：
+            --    要排除的是「`fail` 且 `rows=0` 的**失败留痕**」（实测 10-30 那 11 行写于
+            --    10-29 19:44，旧库最后一次写入时 10-30 还没到 ⇒ 必然失败；失败明细不贡献
+            --    行数，要求它配 unit 行是错的）。
+            --    ⚠️ 但**不能写成"只算 ok"** —— 第一版就是这么写的，当场造出 8 个假不一致：
+            --    unit 行表达"这次事务入了 N 行"，**含 partial 的部分行**；
+            --    实测 `mark_price_archive/2023-02-01`：unit=74,432 而 ok-only 只有 690。
+            --    ⇒ 正确形式 = `NOT (status='fail' AND rows=0)`：partial 参与、失败留痕不参与。
             SELECT dataset, freq, trade_date, sum(rows) AS s, count(*) AS n,
                    count(*) FILTER (WHERE symbol IS NULL OR symbol='') AS n_bad
             FROM import_log
             WHERE granularity='symbol'
-              AND coalesce(status,'') = 'ok'
+              -- 最终形式：**`rows=0` 的明细一律不参与**（它不贡献任何行数，也就无从要求 unit 行）。
+              --   实测 10-30 那批是 `status='fail'/'partial'` 且 `rows=0` 两种都有；
+              --   只排除 fail 会漏掉 partial/rows=0 ⇒ C6b 仍报 2 个假红。
+              AND coalesce(rows, 0) > 0
             GROUP BY 1, 2, 3
         ), u AS (
             SELECT dataset, freq, trade_date, sum(rows) AS rows_u, count(*) AS n_u

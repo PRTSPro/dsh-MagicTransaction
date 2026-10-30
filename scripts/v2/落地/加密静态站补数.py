@@ -13,7 +13,7 @@
   ⇒ 本驱动只做 plan+download（`_visionsrc` 的公开三步 API 的前两步），落地交给七步链。
 
 用法：
-  %PY% scripts2\落地\加密静态站补数.py --symbols all --freqs "1m,5m,15m,30m,1h,4h,8h,1d" \\
+  %PY% scripts\v2\落地\加密静态站补数.py --symbols all --freqs "1m,5m,15m,30m,1h,4h,8h,1d" \\
        --start 2026-10-01 --end 2026-10-29 [--threads 12] [--only-missing]
 """
 import sys
@@ -27,7 +27,7 @@ import _cryptosrc as CS                                    # noqa: E402
 import _visionsrc as VI                                    # noqa: E402
 
 _KNOWN = ("--symbols", "--freqs", "--start", "--end", "--threads",
-          "--only-missing", "--help", "-h")
+          "--only-missing", "--self-test", "--help", "-h")
 _VALUE = ("--symbols", "--freqs", "--start", "--end", "--threads")
 _USAGE = ("用法：加密静态站补数.py --symbols all|<A,B> --freqs <f1,f2> "
           "--start <YYYY-MM-DD> --end <YYYY-MM-DD> [--threads N] [--only-missing]")
@@ -50,6 +50,56 @@ hi = opt("--end") or date.today().isoformat()
 freqs = tuple((opt("--freqs") or "1m,5m,15m,30m,1h,4h,8h,1d").split(","))
 threads = int(opt("--threads", "12"))
 sym_arg = opt("--symbols", "all")
+
+def _self_test() -> int:
+    """离线自检（不联网、不连库）：钉住 `plan_jobs` 的月度/日度切法与 url/day 形态。
+
+    为什么这几条值得钉：`_visionsrc.plan_jobs` 的切法错了，两种后果都**静默**——
+      · 本该日度却用月度 ⇒ **把范围外的日子带进原始层**（cover 撒谎，污染下游全部判据）；
+      · 本该月度却用日度 ⇒ 多下几十倍文件，且首尾不完整月会缺数。
+    5 条：① 整月切月度 ② 不完整月切日度且不带范围外日子 ③ 未来日 not_yet 不下
+         ④ url 形态 ⑤ job 带原始层目录日 `day`
+    """
+    from datetime import date as _d
+    bad: list = []
+
+    def ck(name: str, cond: bool, got: str = "") -> None:
+        if not cond:
+            bad.append(f"{name}（{got}）")
+
+    TODAY = _d(2026, 10, 30)                       # 固定 today ⇒ not_yet 判定可复现
+    # 8 月**整月**（⇒ 月度）+ 9 月**只到 15 日**（⇒ 尾不完整 ⇒ 日度）。
+    # ⚠️ 别写成 [8-1, 9-30]：9 月对 today=10-30 而言**已经完整**，那样 daily 会是 0
+    #    —— 本自检第一版就是这么错的，被 ② 当场抓出来。
+    lo, hi = _d(2026, 8, 1), _d(2026, 9, 15)
+    p = VI.plan_jobs(["BTCUSDT"], ["1h"], lo, hi, today=TODAY)
+    mon, day = p["monthly"], p["daily"]
+
+    ck("①整月切月度", any(j["kind"] == "monthly" and str(j["start"]).startswith("2026-08")
+                     for j in mon), f"monthly={len(mon)}")
+    ck("②不完整月切日度", bool(day), f"daily={len(day)}")
+    oob = [j for j in day if not (lo <= _d.fromisoformat(str(j["day"])) <= hi)]
+    ck("②日度不带范围外日子", not oob, f"{oob[:2]}")
+    p2 = VI.plan_jobs(["BTCUSDT"], ["1h"], _d(2026, 10, 29), _d(2026, 10, 31), today=TODAY)
+    ck("③未来日进 not_yet 不下", bool(p2["not_yet"]), f"not_yet={len(p2['not_yet'])}")
+    allj = mon + day
+    badurl = [j["url"] for j in allj if "-" not in j["url"].rsplit("/", 1)[-1]
+              or not j["url"].endswith(".zip")]
+    ck("④url 形态", not badurl, f"{badurl[:1]}")
+    ck("⑤job 带原始层目录日", all("day" in j for j in allj), f"{allj[:1]}")
+
+    if bad:
+        print("✗ self-test 失败：")
+        for b in bad:
+            print("   -", b)
+        return 1
+    print("✓ self-test 全部通过（5 例：整月切月度/不完整月切日度/不带范围外日子/"
+          "未来日 not_yet/url 与 day 形态）")
+    return 0
+
+
+if "--self-test" in args:
+    raise SystemExit(_self_test())
 
 if not lo:
     print("bad_args: 必须给 --start")
