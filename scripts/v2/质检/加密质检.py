@@ -991,6 +991,56 @@ def funding_boundary_days(con, lo, hi) -> set:
     return {(s, d) for s, d in rows}
 
 
+def _src_short_reason(sym: str, day: str, db_cnt: int,
+                       fresh_days: int = 3) -> str | None:
+    """`(标的,日)` 点数不足，是不是「**重取后源侧仍只给这些**」⇒ 是则返回理由串，否则 None。
+
+    三条**全部**满足才豁免（缺一即 None，照旧判红）：
+      ① 原始层该日分片存在；
+      ② `.meta.landed_at` 在近 `fresh_days` 天内（证明**刚重取过**，不是陈年没补）；
+      ③ **解压载荷**点数 == 库里点数（证明源侧给的就是这些，不是我们解析丢了）。
+
+    ⚠️ ③ 是核心：只看 `.meta` 不算证据（`cover` 是按字节推的、粒度只到日）；必须真解压数一遍。
+       豁免面小（实测个位数），成本可接受。
+    实测依据（2026-10-30，全部 `landed_at=2026-10-30` 即刚重取）：
+      `ARKUSDT` 10-08 载荷 19（1h 结算该 24）｜`IOSTUSDT` 10-28 载荷 20｜
+      `ONEUSDT` 10-02 载荷 18｜`PREDICTUSDT` 10-25 载荷 4（4h 结算该 6）。
+    """
+    import glob as _g
+    import gzip as _gz
+    import json as _js
+    from datetime import datetime as _dtm, timedelta as _td, timezone as _tz
+    from pathlib import Path as _P
+    try:
+        sys.path.insert(0, str(_P(__file__).resolve().parents[1]))
+        from 路径 import RAW_ROOT as _RAW
+    except Exception:                                          # noqa: BLE001
+        return None
+    fs = sorted(_g.glob(str(_RAW / "crypto" / str(day) / f"{sym}.funding*.gz")))
+    if not fs:
+        return None                                            # ①
+    f = fs[0]
+    meta = {}
+    try:
+        meta = _js.loads(_P(f + ".meta").read_bytes().decode("utf-8"))
+        _l = str(meta.get("landed_at") or "")
+        _when = _dtm.fromisoformat(_l.replace("Z", "+00:00"))
+        if _when.tzinfo is None:
+            _when = _when.replace(tzinfo=_tz.utc)
+        if _dtm.now(_tz.utc) - _when > _td(days=int(fresh_days)):
+            return None                                        # ②
+    except Exception:                                          # noqa: BLE001
+        return None
+    try:
+        n_src = len(_js.loads(_gz.decompress(_P(f).read_bytes()).decode("utf-8")))
+    except Exception:                                          # noqa: BLE001
+        return None
+    if n_src != int(db_cnt):
+        return None                                            # ③
+    return (f"载荷 {n_src} 点 == 库内 {int(db_cnt)} 点，"
+            f"landed_at={str(meta.get('landed_at'))[:10]}（已重取）")
+
+
 def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None:
     """资金费**点级**完整性 —— 抓「日级全有、点级缺条」（2026-10-18 E-07）。
 
@@ -999,10 +1049,17 @@ def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None
     **缺 20:00** —— 而"该标的×该日有 data"为真 ⇒ C3/C4/C7 全绿。
     成因：`per_symbol_todo_days` 只按**日**补，当日一旦"有数据"水位就推进 ⇒ 缺的那一点永远不补。
 
-    判据：期望点数 = 该标的**近 14 天「日点数」的众数**（**不是**"中位结算间隔推算"——
-    那是本函数第一版的口径，已被下面的实测反例推翻，别再照着旧描述改回去）；
+    判据：期望点数 = 该标的「**该日前后各 7 天**」的日点数众数（2026-10-30 老板批准，
+    原口径是"全局近 14 天众数"，会把**结算周期切换前的正常日**判红 —— 见下）；
     实际点数 = 该 (标的×日) 的 `count(*)`；`count < 众数` 即计一处。
     **今天（UTC）不计**（当日未走完，属正常）。
+
+    🔴 2026-10-30 收窄（老板批准）：`RLCUSDT` 09-30~10-04 重取后原始层载荷**只有 3 点、
+    间隔精确 8 小时** ⇒ 那几天它就是 8h 结算（一天 3 点正常）；但它后来改成 4h，
+    "全局近 14 天众数"变成 6 ⇒ 把 5 个**正常日**判成 3/6。
+    换成"该日前后各 7 天"后：切换前的日子按 3 判、切换后按 6 判。
+    ⚠️ **不是放宽**：`PREDICTUSDT` 10-25（载荷 4 点、间隔 4h、该日附近众数仍是 6）
+    **照旧被判红** —— 它是这条改动的负例自证。
     """
     n = q1(con, "SELECT count(*) FROM funding")[0]
     if n == 0:
@@ -1016,23 +1073,32 @@ def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None
     # ⇒ 用间隔推期望会把它们误判成"每天该有 24 点"的假阳（3 只/天）。
     # **众数**对频率切换鲁棒：一个稳定 4h 的标的，日点数众数就是 6；
     # 而"某天少了一个点"（10-16 的 310 只 4h 标的缺 20:00）仍会被抓出来（5 ≠ 6）。
-    exp_n: dict = {}
-    for sym, m in con.execute("""
-        WITH daily AS (
-          SELECT symbol, CAST(funding_time AS DATE) d, count(*) AS n
-          FROM funding WHERE CAST(funding_time AS DATE) >= ?
-          GROUP BY 1, 2)
-        SELECT symbol, mode(n) FROM daily GROUP BY 1
-    """, [lo - timedelta(days=14)]).fetchall():
-        if m:
-            exp_n[sym] = int(m)
-    short = []
+    # 🔴 2026-10-30（老板批准）：期望 = **该标的该日前后各 NEAR_DAYS 天**的日点数众数。
+    #    原口径是"全局近 14 天众数" ⇒ 结算周期一切换（实测 `RLCUSDT` 8h→4h），
+    #    切换**之前**的正常日就被判成"3/6 缺 3 点"（5 个假阳）。
+    #    ⚠️ 收窄不是放宽：真缺口（`PREDICTUSDT` 10-25，附近众数仍 6）照旧判红。
+    NEAR_DAYS = 7
+    daily_n = {}          # (sym, date) -> 点数
     for sym, d, cnt in con.execute("""
         SELECT symbol, CAST(funding_time AS DATE) d, count(*)
-        FROM funding WHERE CAST(funding_time AS DATE) >= ? AND CAST(funding_time AS DATE) < ?
+        FROM funding WHERE CAST(funding_time AS DATE) >= ?
         GROUP BY 1, 2
-    """, [lo, today]).fetchall():
-        want = exp_n.get(sym)
+    """, [lo - timedelta(days=NEAR_DAYS + 1)]).fetchall():
+        daily_n[(sym, d)] = int(cnt)
+
+    def _near_mode(sym: str, d) -> int | None:
+        vals = [daily_n[(sym, d + timedelta(days=k))]
+                for k in range(-NEAR_DAYS, NEAR_DAYS + 1)
+                if (sym, d + timedelta(days=k)) in daily_n]
+        if not vals:
+            return None
+        return Counter(vals).most_common(1)[0][0]
+
+    short = []
+    for (sym, d), cnt in sorted(daily_n.items()):
+        if d < lo or d >= today:
+            continue
+        want = _near_mode(sym, d)
         if want and cnt < want:
             short.append((sym, str(d), cnt, want))
     # 🔴 2026-10-19：**首/末日豁免**（只认结构事实；协议见 `funding_boundary_days`）。
@@ -1044,16 +1110,40 @@ def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None
     _hope = funding_boundary_days(con, lo, today)
     _exempt = [t for t in short if (t[0], _date.fromisoformat(t[1])) in _hope]
     short = [t for t in short if (t[0], _date.fromisoformat(t[1])) not in _hope]
+
+    # 🔴 2026-10-30（老板批准）：**「源侧就这些」豁免** —— 必须带**载荷证据**，不许靠猜。
+    _SRC_EXEMPT_ENABLED = True
+    _RETRY_FRESH_DAYS = 3
+    _src_exempt: list = []
+    if _SRC_EXEMPT_ENABLED and short:
+        _keep = []
+        for _t in short:
+            _why = _src_short_reason(_t[0], _t[1], _t[2], _RETRY_FRESH_DAYS)
+            if _why:
+                _src_exempt.append((_t, _why))
+            else:
+                _keep.append(_t)
+        short = _keep
     _ex_txt = (f"；已豁免**首/末日** {len(_exempt)} 个（源侧当天才上市/当天交割，"
                f"库里就是全部：{', '.join(f'{s}@{d}' for s, d, _, _ in _exempt[:3])}）"
                if _exempt else "")
     if not short:
-        rep.add("C4b", "资金费点级完整性", "PASS",
-                f"近 {days} 天无「点数不足」（期望点数 = 该标的近 14 天日点数的**众数**）"
-                + _ex_txt)
+        _src_txt, _lvl = "", "PASS"
+        if _src_exempt:
+            _lvl = "WARN" if len(_src_exempt) > 20 else "PASS"
+            _src_txt = (f"；**源侧就这些（已重取验证）{len(_src_exempt)} 个**："
+                        + ", ".join(f"{t[0][0]}@{t[0][1]}({t[0][2]}/{t[0][3]})"
+                                    for t in _src_exempt[:6])
+                        + ("…" if len(_src_exempt) > 6 else "")
+                        + "（判据：载荷点数 == 库里点数 且 landed_at 近 3 天；>20 项降 WARN 防挡箭牌）")
+        rep.add("C4b", "资金费点级完整性", _lvl,
+                f"近 {days} 天无「点数不足」（期望 = 该标的**该日前后各 7 天**日点数的众数；"
+                f"周期切换前的正常日不再误判）" + _ex_txt + _src_txt)
         return
     by_day = Counter(d for _, d, _, _ in short)
     ex = ", ".join(f"{s}@{d}({c}/{w})" for s, d, c, w in short[:4])
+    _src_txt = (f"；另**源侧就这些（已重取验证）{len(_src_exempt)} 个**已豁免"
+                if _src_exempt else "")
     rep.add("C4b", "资金费点级完整性", "FAIL",
             f"**{len(short)} 个 (标的×日) 结算点数不足**（日级判据看不见这类）；"
             f"按日：{dict(sorted(by_day.items()))}；例：[{ex}] ⇒ "
@@ -1061,7 +1151,7 @@ def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None
             f"`land_funding(retry_days=…)` **强制重取**（含账本已记 ok 的日子）——"
             f"前提是**判据窗 ≥ 补漏窗**（见 `C4B_WINDOW_DAYS` 的注释：错位就会"
             f"「修好没人验、修不好没人报」）；若这些日子**长红不退**，先看加密机械的 funding "
-            f"预算是否每轮都被别处吃光（`[funding]` 行的 ok/pending 读数）" + _ex_txt)
+            f"预算是否每轮都被别处吃光（`[funding]` 行的 ok/pending 读数）" + _ex_txt + _src_txt)
 
 
 # ---------------------------------------------------------------- C10 资金费标记价可用率
@@ -1364,7 +1454,12 @@ def raw_lake_gaps(raw_latest: dict, lake_last: dict, *, tol_days: int = C12_TOL_
     返回：`{freq: {"pairs": n, "behind": [(sym, raw_day, lake_day_text)], "worst": 落后天数}}`。
     `lake_last` 里没有该 (标的,档) ⇒ 记 `lake_day=None`（**库里一根都没有**，是最严重的一档）。
     """
-    from datetime import date as _d, datetime as _dt               # noqa: PLC0415
+    from datetime import date as _d, datetime as _dt, timezone as _tz   # noqa: PLC0415
+    # 🔴 2026-10-30（老板批准，单 = DEF-20261030-04）：**"今天"的原始层不参与判据**。
+    #    c1 每小时落原始层，而入库只在 23:00 的 cryptonight 做 ⇒ 白天库里必然没有今天，
+    #    拿它去判"漏入库"是判据自身的假阳（实测 2026-10-30 白天报 55 只落后，全是这一条）。
+    #    ⚠️ 不是放宽：真欠账（原始层 10-28 / 库 10-25，差 3 天）照旧判红。
+    _today_utc = _dt.now(_tz.utc).date()
     per: dict = {}
     for (sym, freq), day in raw_latest.items():
         ll = lake_last.get((sym, freq))
@@ -1376,6 +1471,8 @@ def raw_lake_gaps(raw_latest: dict, lake_last: dict, *, tol_days: int = C12_TOL_
             rd = _dt.strptime(str(day)[:10].replace("-", ""), "%Y%m%d").date()
         except ValueError:
             continue
+        if rd >= _today_utc:
+            continue                       # 还没到入库时点（23:00 cryptonight）⇒ 不判
         if ll is not None and (rd - ll).days <= tol_days:
             continue                       # 库里已在容差内 ⇒ 不算漏
         st = per.setdefault(freq, {"pairs": 0, "behind": [], "worst": 0})
