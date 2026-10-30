@@ -1263,9 +1263,32 @@ def ledger_load(root: Path) -> tuple:
     return items, bad
 
 
-def ledger_save(root: Path, items: list) -> None:
+def _merge_ledger(disk: list, mine: list) -> list:
+    """并发写合并：以 `mine` 为准（**同一 id 我的版本赢**），把"我读盘之后别人新加的行"接在后面。
+
+    🔴 为什么必须有它（2026-10-31 03:0x 现场实测）：`ledger_save` 是**整份重写**
+    （read 全部 → 改一条 → 写回全部），而夜间两段自动化**同时在写同一份 jsonl**
+    —— 02:10 质检轮的「⑥ 落盘」与 03:00 复盘轮的「台账闭环」都会 add。
+    没有合并时，后写的进程会用自己早先读到的快照覆盖全文件 ⇒ **先写的那条静默消失**，
+    而且两边都打印"已登记"（写后读回也不会发现，因为它读的是自己刚写的文件）。
+    这与 IMP-20261029-05 的"每小时任务少跑一小时无人发现"同型：**动作发生了但账上看不见**。
+
+    合并规则（不用文件锁 ⇒ 不会有死锁/超时，也不改变各子命令的语义）：
+    · `mine` 的顺序与内容原样保留（同一 id 的更新以内存版本为准 = 后写赢）；
+    · 只把磁盘上 **id 不在 mine 里** 的行补回来（别人新增的）；
+    · 解析不了的行（坏行）不参与合并 —— 既有口径是"坏行必须手工修"，不许借合并把它复活。
+    """
+    known = {str(x.get("id") or "") for x in mine}
+    extra = [d for d in disk if str(d.get("id") or "") not in known]
+    return list(mine) + extra
+
+
+def ledger_save(root: Path, items: list, *, merge: bool = True) -> None:
     p = ledger_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
+    if merge and p.is_file():
+        disk, _bad = ledger_load(root)
+        items = _merge_ledger(disk, items)
     tmp = p.with_suffix(".jsonl.tmp")
     tmp.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in items), encoding="utf-8")
     os.replace(tmp, p)
@@ -2123,7 +2146,7 @@ def cmd_台账(root: Path, a) -> int:
         else:
             print(msg)
         return 0
-    if act in ("close", "drop"):
+    if act in ("close", "drop", "reopen"):
         tid = getattr(a, "id", "") or ""
         hit = next((x for x in items if x.get("id") == tid), None)
         if hit is None:
@@ -2131,7 +2154,7 @@ def cmd_台账(root: Path, a) -> int:
             if getattr(a, "json", False):
                 _env("复盘 台账 %s" % act, False, {}, code="rejected", msg="id 不存在：%s" % tid)
             return 1
-        if hit.get("status") != "open":
+        if act != "reopen" and hit.get("status") != "open":
             print("rejected: %s 已是 %s（不许静默改写历史）" % (tid, hit.get("status")), file=sys.stderr)
             if getattr(a, "json", False):
                 _env("复盘 台账 %s" % act, False, {}, code="rejected", msg="状态已是 %s" % hit.get("status"))
@@ -2144,6 +2167,30 @@ def cmd_台账(root: Path, a) -> int:
         if act == "drop" and not why:
             print("bad_args: drop 必须给 --why（理由）", file=sys.stderr)
             return 2
+        if act == "reopen":
+            # 🔵 2026-10-31：blocked 的**唯一出口**原本是"永远挂着"或 drop ⇒ 触发条件达成后
+            #    只能靠人手工改 jsonl（= 绕过唯一写者）。现场：`IMP-20261030-06`（258 提交未推）
+            #    的触发条件"老板点头推 / 需要交付远端"在 10-30 已达成（18011d37 真推了），
+            #    而 close 拒绝非 open 项、reaffirm 也只收 open ⇒ 没有合规通道。
+            #    口径：**只有 blocked 能 reopen**（dropped = 明确不做，要重来请新登记一条，不许翻案）；
+            #    必须写清"达成的是哪个触发条件 + 证据"。
+            if hit.get("status") != "blocked":
+                print("rejected: %s 是 %s（reopen 只收 blocked；dropped 不许翻案，open 无需重开）"
+                      % (tid, hit.get("status")), file=sys.stderr)
+                return 1
+            if len(why) < 10:
+                print("bad_args: reopen 必须给 --why（≥10 字：达成的是哪个触发条件 + 证据）", file=sys.stderr)
+                return 2
+            hit["status"] = "open"
+            hit["note"] = ("[reopen %s] %s" % (_today().isoformat(), why))[:400]
+            hit.pop("closed", None)
+            ledger_save(root, items)
+            ledger_render(root, items)
+            if getattr(a, "json", False):
+                _env("复盘 台账 reopen", True, hit)
+            else:
+                print("%s → open（触发条件已达成：%s）" % (tid, why[:70]))
+            return 0
         hit["status"] = "done" if act == "close" else "dropped"
         hit["note"] = note or why
         hit["closed"] = _now_iso()
@@ -3176,6 +3223,63 @@ def self_test() -> tuple:
         chk("⑭e reaffirm 生效：复核日顺延 + note 留痕 + 仍 open",
             _rc_re == 0 and _hit4.get("status") == "open" and _hit4.get("review_by", "") > _today().isoformat()
             and "复核" in (_hit4.get("note") or ""), str(_hit4)[:200])
+        # ㉕ 台账**并发写**不许丢行（2026-10-31 新增）：`ledger_save` 整份重写，而夜间两段自动化
+        #    （02:10 质检落盘 + 03:00 复盘闭环）会同时 add 同一份 jsonl ⇒ 后写者用早先快照覆盖全文件。
+        #    现场：2026-10-31 03:0x 两段会话确实同时在写（`改进台账.md` 在我列台账时被另一段刷新）。
+        #    正例 = 磁盘上别人的行必须保留；负例（变异）= 关掉合并必须丢行（证明这条判据是活的）。
+        _lroot = tmp / "ledgermerge"
+        _lroot.mkdir(parents=True, exist_ok=True)
+        _lp2 = Path(ledger_path(_lroot))
+        _lp2.parent.mkdir(parents=True, exist_ok=True)
+
+        def _lrow(_id: str, _title: str) -> dict:
+            return {"id": _id, "created": _now_iso(), "date": y, "mode": "dev",
+                    "status": "open", "kind": "track", "severity": "mid",
+                    "title": _title, "action": "x", "accept": "x"}
+
+        _foreign, _myrow = _lrow("IMP-19000102-77", "别人刚加的行"), _lrow("IMP-19000102-78", "我加的行")
+        _lp2.write_text(json.dumps(_foreign, ensure_ascii=False) + "\n", encoding="utf-8")
+        ledger_save(_lroot, [_myrow])
+        _got = {x["id"] for x in ledger_load(_lroot)[0]}
+        chk("㉕ 并发 add 不许丢别人的行（正例：磁盘上已有行必须保留）",
+            _got == {_foreign["id"], _myrow["id"]}, str(sorted(_got)))
+        _lp2.write_text(json.dumps(_foreign, ensure_ascii=False) + "\n", encoding="utf-8")
+        ledger_save(_lroot, [_myrow], merge=False)
+        _got2 = {x["id"] for x in ledger_load(_lroot)[0]}
+        chk("㉕ 关掉合并就必须丢行（负例：这条判据能红，不是恒真）",
+            _got2 == {_myrow["id"]}, str(sorted(_got2)))
+        _same = _lrow("IMP-19000102-79", "同一 id 旧标题")
+        _same2 = dict(_same, title="同一 id 新标题")
+        chk("㉕ 同一 id 以内存版本为准（我的更新赢，不被磁盘旧值顶回去）",
+            [x["title"] for x in _merge_ledger([_same], [_same2])] == ["同一 id 新标题"])
+        # ㉖ 待办节的"假遗留"止血（2026-10-31）：**只写过 1 次 todo_write 的会话**，
+        #    它报的"未完成"只是开局计划（IMP-20261019-04；实测 10-30 16/16 条全是这种）。
+        chk("㉖ 单次写入的待办行必须打 `⚠单次写入`（正例）",
+            _todo_status_cell({"status": "pending", "n_writes": 1}) == "pending ⚠单次写入")
+        chk("㉖ 多次更新的会话不得误标（负例）",
+            _todo_status_cell({"status": "in_progress", "n_writes": 3}) == "in_progress")
+        chk("㉖ 单次写入行数必须数得出来（0/1/多次三档）",
+            _count_single_writer_rows([{"n_writes": 1}, {"n_writes": 1}, {"n_writes": 2}]) == 2)
+        # ㉗ blocked 的**出口**（2026-10-31）：触发条件达成后必须能回到 open ——
+        #    否则只能"永远挂着"或 drop（= 把真问题删掉看 Warning 消失）。现场 = IMP-20261030-06。
+        _blk = _lrow("IMP-19000102-80", "卡外部的一项")
+        _blk.update(status="blocked", note="卡外部：等 X；触发条件=Y 达成")
+        _lp2.write_text(json.dumps(_blk, ensure_ascii=False) + "\n", encoding="utf-8")
+        chk("㉗ reopen 缺理由（<10 字）必须拒",
+            cmd_台账(_lroot, argparse.Namespace(action="reopen", id="IMP-19000102-80",
+                                              why="好了", json=False)) == 2)
+        _rc_ro = cmd_台账(_lroot, argparse.Namespace(action="reopen", id="IMP-19000102-80",
+                                                    why="触发条件已达成：X 在 10-30 真的做了，证据=commit",
+                                                    json=False))
+        _it_ro, _ = ledger_load(_lroot)
+        _ro = next((x for x in _it_ro if x["id"] == "IMP-19000102-80"), {})
+        chk("㉗ blocked 触发条件达成 ⇒ reopen 回 open 并留痕",
+            _rc_ro == 0 and _ro.get("status") == "open" and "reopen" in (_ro.get("note") or "")
+            and "closed" not in _ro, str(_ro)[:200])
+        chk("㉗ 对 open 项再 reopen 必须拒（只能从 blocked 回，不许洗状态）",
+            cmd_台账(_lroot, argparse.Namespace(action="reopen", id="IMP-19000102-80",
+                                               why="再开一次试试看能不能过", json=False)) == 1)
+
         it3, _ = ledger_load(root)
         ap = [x for x in it3 if x.get("title") == "已批的活"]
         chk("⑭b kind=approved 写进了台账", ap and ap[0].get("kind") == "approved", str(ap[:1]))
@@ -3478,6 +3582,20 @@ def _wrap_node() -> str:
     return ""
 
 
+def _todo_status_cell(row: dict) -> str:
+    """待办行的"状态"列：**单次写入**的会话必须打标。
+
+    口径（2026-10-31，IMP-20261019-04 的止血）：待办节取的是"最后一次 `todo_write` 的快照"，
+    对"开局列一次计划、之后再不更新"的长会话，它报的"未完成"是**计划**不是**遗留**。
+    实测 2026-10-30：16/16 条都来自 `n_writes<=1` 的会话，逐条核对**全部已交付**。
+    """
+    return str(row.get("status") or "") + (" ⚠单次写入" if int(row.get("n_writes") or 0) <= 1 else "")
+
+
+def _count_single_writer_rows(rows: list) -> int:
+    return sum(1 for x in rows if int(x.get("n_writes") or 0) <= 1)
+
+
 def _wrap_stream_scan(root: Path, d: str, cap_todo: int = 40, cap_msg: int = 24) -> dict:
     """从**原始会话流**（`~/.dsh/sessions/--E-A-data--/<sid>/session.v4.jsonl.zstd`）抽：
 
@@ -3508,6 +3626,7 @@ def _wrap_stream_scan(root: Path, d: str, cap_todo: int = 40, cap_msg: int = 24)
     dirs = [x for x in sess_root.iterdir() if x.is_dir()]
     out["n_sessions"] = len(dirs)
     todo_by_sid: dict = {}
+    writes_by_sid: dict = {}
     msgs: list = []
     try:
         p = subprocess.run([node, str(helper), str(sess_root), str(int(lo_ms)), str(int(hi_ms))],
@@ -3526,6 +3645,7 @@ def _wrap_stream_scan(root: Path, d: str, cap_todo: int = 40, cap_msg: int = 24)
         kind = rec.get("kind")
         if kind == "todo":
             todo_by_sid[sid] = rec.get("todos") or []                   # 只留最后一次（覆盖写）
+            writes_by_sid[sid] = writes_by_sid.get(sid, 0) + 1          # 写了几次（判"假待办"用）
         elif kind == "msg":
             _w = rec.get("when")
             try:                                                        # 原始流给的是 epoch 毫秒
@@ -3548,6 +3668,7 @@ def _wrap_stream_scan(root: Path, d: str, cap_todo: int = 40, cap_msg: int = 24)
             out["todos"].append({"session": sid[:8],
                                  "content": str(it.get("content") or "")[:160],
                                  "status": str(it.get("status") or ""),
+                                 "n_writes": writes_by_sid.get(sid, 0),
                                  "first_seen": d, "new": False})
         if len(out["todos"]) >= cap_todo:
             break
@@ -3654,10 +3775,23 @@ def _wrap_render_md(w: dict) -> str:
             L.append("_截断：显示 %d / 共 %d（`WRAP_CAP=%d`）_" % (len(rows), len(rows) + trunc, cap))
         L.append("")
 
+    _todo_rows = w["todos"] + w["stream_todos"]
     _tbl("① 待办（未完成任务）",
-         [[x["session"], x["content"], x["status"], (x.get("first_seen") or "") + ("（新）" if x.get("new") else "")]
-          for x in (w["todos"] + w["stream_todos"])],
+         [[x["session"], x["content"], _todo_status_cell(x),
+           (x.get("first_seen") or "") + ("（新）" if x.get("new") else "")]
+          for x in _todo_rows],
          ["会话", "内容", "状态", "首次报出"], WRAP_CAP, w["todos_trunc"] + max(0, len(w["stream_todos"]) - WRAP_CAP))
+    # 🔴 2026-10-31 加：这一列不是装饰。**待办节只是"最后一次 todo_write 的快照"**，
+    #    它对"只写过 1 次 todo（= 开局列计划、之后没更新）的长会话"会系统性地报假待办
+    #    （IMP-20261019-04）。实测 2026-10-30：16/16 条都来自单次写入的会话，
+    #    逐条核对后**全是"计划未更新"**，两段会话各自都交了完整交付摘要。
+    #    ⇒ 标 `⚠单次写入` 的必须核对会话尾部再当遗留，否则收尾清单会变成噪声源。
+    _n_single = _count_single_writer_rows(_todo_rows)
+    if _n_single:
+        L.append("> ⚠️ **%d/%d 条来自「只写过 1 次 todo_write」的会话**（标 `⚠单次写入`）—— "
+                 "它们只是**开局计划**的快照，可能早已做完（IMP-20261019-04）。"
+                 "当遗留之前先看那段会话的**最后一条助手消息**。" % (_n_single, len(_todo_rows)))
+        L.append("")
     _st = w.get("stream") or {}
     if _st.get("note"):
         L.append("⚠️ **原始会话流读不到**：%s ⇒ 待办与回传要点本轮**读不全**（不是没有）。" % _st["note"])
@@ -4109,6 +4243,11 @@ def main() -> int:
     q.add_argument("--id", required=True)
     q.add_argument("--why", required=True)
     q.add_argument("--review-by", dest="review_by", default="")
+    q.add_argument("--json", action="store_true")
+    q = nest.add_parser("reopen",
+                        help="blocked → open（**触发条件已达成**才能回到待办：卡外部时用 block，条件到了用它）")
+    q.add_argument("--id", required=True)
+    q.add_argument("--why", required=True, help="达成的是哪个触发条件 + 证据（≥10 字）")
     q.add_argument("--json", action="store_true")
     q = nest.add_parser("close")
     q.add_argument("--id", required=True)

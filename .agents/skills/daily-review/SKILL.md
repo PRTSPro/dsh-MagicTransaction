@@ -35,10 +35,13 @@ description: 'A-data「每日复盘」岗位手册(E:\A-data)：凌晨 03:00 的
                                                 # ② 判读：写 报告\复盘\<D>\复盘.md（九节，见 §2）
 %PY% scripts\v2\复盘.py 体检 [--days 3]         # ③ 收尾自检 = 门禁「复盘域」入口，rc=0 才算收工
 %PY% scripts\v2\复盘.py 工作树                  # 四仓（主仓+3 个独立仓）未提交项，rc=0 = 干净
-%PY% scripts\v2\复盘.py 台账 add|list|audit|close|block|kind|reaffirm|drop   # 闭环
+%PY% scripts\v2\复盘.py 台账 add|list|audit|close|block|reopen|kind|reaffirm|drop   # 闭环
 ```
 
 - **`kind`**：老板批准/下达过 ⇒ `approved`（跨天不清判红）；自查的观察/优化项 ⇒ `track`（缺省）。`track` **过复核日**（缺省登记 +14 天）必须表态：升 `approved` / `block --why` / `drop --why` / **`reaffirm --why --review-by`**（复核后继续跟踪；没有它只剩"删掉"一条路）。
+- **`blocked` 的出口 = `reopen --id --why`**（2026-10-31 加）：`block` 的**触发条件达成**后必须能回到 `open` 再 `close` ——
+  否则只剩"永远挂着"或 `drop`（= 把真问题删掉换个 Warning 消失）。只有 `blocked` 能 reopen，`dropped` 不许翻案；
+  `--why` 要写"达成的是哪个触发条件 + 证据"（现场：`IMP-20261030-06`「258 提交未推」在 10-30 真推了，却无通道闭环）。
 - **开跑先读**：`台账 list --open` + 证据包「〇、读数」+ **`git status --short`**（⚠️ **未提交的系统本体改动 = 第一优先收尾** —— 2026-10-15 实测 1,076 行已完成交付没提交，靠次日复盘承接才没丢）。
 - **第 0 步**：`复盘.py 体检`；**缺几天判断篇就补几天**（判据只报红、不会自己补 —— 2026-10-26 实测缺 2 天）。
 - **收尾必跑**：`复盘.py 体检`（rc=0）—— 它同时是门禁「复盘域」判据；`工作树` 红了先 `git diff` 判断"已完成待提交"还是"写清下一步"。
