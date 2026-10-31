@@ -55,6 +55,7 @@ import tempfile
 import unicodedata
 from collections import Counter
 from datetime import date, datetime, timedelta
+from datetime import time as _dtime
 from pathlib import Path
 
 # 脚本所在目录 = scripts\v2（**不能**用 --root 推：夹具模式下 root 是临时目录，而 日志 内核只在真仓里）
@@ -83,6 +84,16 @@ LEDGER_MD = "改进台账.md"
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 LINE_CAP = 30                     # 人读清单每节最多列多少条
 OVERDUE_DAYS = 3                  # 改进项超过几天未闭环算逾期（只在报告里标，不判红）
+#: 复盘产物的**出片时点** = D+1 的 03:00 任务 + 90 分钟宽限（缺陷单 `DEF-20261101-03`）。
+#: 起因（2026-11-01 02:10 实测）：02:10 质检轮跑全量门禁时要求「昨天」的复盘产物，
+#: 而它由**今天 03:00** 的复盘轮才产出 ⇒ 每天 02:10 必红、全量档永远拿不到「全绿」。
+#: 宽限取 90 分钟而不是「hour<3」：03:00 那轮自身要跑 20~90 分钟，而 02:10 轮的
+#: 全量门禁实测跑 40 分钟（02:18:37→02:59）会**跨过 03:00** ⇒ 硬锚 03:00 仍会假红。
+#: 🔴 这是**放宽**（原：缺就红 → 新：未到出片时点不红）⇒ 按夜间授权留痕
+#: （`[night-auth]` commit 写「原判据→新判据→为什么→回滚」），判据双向可证伪：自检 ⑯c~⑯g。
+REVIEW_DUE_AT = (3, 0)            # 出片任务的起跑时刻（本地时区 CST）
+REVIEW_DUE_GRACE_MIN = 90         # 起跑后的宽限分钟
+JUDGE_MIN_SECTIONS = 5            # 判断篇节数下限（九节模板；≤4 节 = 薄判断篇，`IMP-20261031-05`）
 SYS_PREFIXES = ("scripts/", "crates/", "apps/", ".agents/", "docs/", ".dsh/")
 SYS_FILES = ("AGENTS.md", "README.md", "Cargo.toml", "Cargo.lock")
 
@@ -1912,12 +1923,18 @@ def write_dialog_index(root: Path, d: str, days_back: int = 3) -> Path | None:
     return out
 
 
-def check_dialog_index(root: Path, activity_days: list) -> list:
-    """最新有活动日必须有**非空**对话索引 ⇒ 否则 FAIL（判据本身可判红：删/清空该文件即可）。"""
+def check_dialog_index(root: Path, activity_days: list, now: datetime | None = None) -> list:
+    """最新有活动日必须有**非空**对话索引 ⇒ 否则 FAIL（判据本身可判红：删/清空该文件即可）。
+
+    ⚠️ 与 `check_freshness` 同一条「未到出片时点」规则（`DEF-20261101-03`）：`对话索引.md` 是
+    `复盘.py 日报` 的产物，由 D+1 03:00 那轮生成 ⇒ 之前判它缺就是**提前判缺**。
+    """
     if not activity_days:
         return []
     p = root / "报告" / "复盘" / activity_days[0] / "对话索引.md"
     if not p.is_file():
+        if review_pending(activity_days[0], now):
+            return []
         return ["缺 `对话索引.md`（复盘第一步「读当天对话」没有留痕）：%s ⇒ 跑 `复盘.py 日报 --date %s`"
                 % (p, activity_days[0])]
     body = p.read_text(encoding="utf-8", errors="replace").strip()
@@ -2253,7 +2270,55 @@ def cmd_台账(root: Path, a) -> int:
 
 
 # ---------------------------------------------------------------- ⑧ 体检（门禁入口）
-def check_freshness(root: Path, days: int = 3) -> dict:
+def review_due_at(day: str) -> datetime:
+    """`day` 的复盘产物**最晚应出现**的时刻 = 次日 `REVIEW_DUE_AT` + `REVIEW_DUE_GRACE_MIN`。
+
+    唯一口径来源：`check_freshness` / `check_dialog_index` / `check_wrap` **都走这一份**
+    （缺陷单 `DEF-20261101-03` 的验收 ③：三处判据共用一个 due 函数，别各写一套时点）。
+    """
+    d = date.fromisoformat(day) + timedelta(days=1)
+    base = datetime.combine(d, _dtime(*REVIEW_DUE_AT)).replace(tzinfo=CST)
+    return base + timedelta(minutes=REVIEW_DUE_GRACE_MIN)
+
+
+def review_pending(day: str, now: datetime | None = None) -> bool:
+    """`day` 的产物**还没到出片时点**（now < due）⇒ 缺了不算红，只登记为「待出」。
+
+    ⚠️ 只对**前一天**生效（宽限 90 分钟跨不过一个自然日）⇒ 更早的日仍按原口径判红，
+    不会把「掉了两档」洗白（自检 ⑯c 专测这条）。
+    """
+    return (now or datetime.now(CST)) < review_due_at(day)
+
+
+def check_judge_quality(root: Path, days: int = 7) -> list:
+    r"""近 `days` 天**已存在**的判断篇质量下限（`IMP-20261031-05`）→ WARN 列表。
+
+    起因（2026-10-31 03:00 轮实测）：判据只看**最新一天**的判断篇，实测「3 天薄、6 天缺『护栏有没有变』行」
+    全部看不见 ⇒ 判断篇这一层没有下限，写得再薄也全绿。老板 2026-10-15 定的「九节」是硬结构：
+    ⇒ 低于 `JUDGE_MIN_SECTIONS` 节、或缺「机制迭代」（⑨ 必填）⇒ **WARN**。
+
+    **为什么只 WARN 不判红**：散文质量硬判红会逼人写空话（同「机制迭代只 WARN」的取舍）；
+    能判红的只有事实面（缺文件/缺节标题）。⚠️ 本判据**不评内容好坏**（那是人读的事）。
+    """
+    out = []
+    for k in range(1, days + 1):
+        d = (_today() - timedelta(days=k)).isoformat()
+        p = root / REPORT_SUB / d / "复盘.md"
+        if not p.is_file():
+            continue                                    # 缺文件由 check_freshness 管，别重复报
+        body = p.read_text(encoding="utf-8", errors="replace")
+        n_sec = len(re.findall(r"(?m)^##\s+\S", body))
+        miss = []
+        if n_sec < JUDGE_MIN_SECTIONS:
+            miss.append("只有 %d 节（<%d）" % (n_sec, JUDGE_MIN_SECTIONS))
+        if "机制迭代" not in body:
+            miss.append("缺「机制迭代」")
+        if miss:
+            out.append("%s 判断篇 %s ⇒ %s" % (d, "、".join(miss), p))
+    return out
+
+
+def check_freshness(root: Path, days: int = 3, now: datetime | None = None) -> dict:
     """**最新一个有活动的工作日**必须有判断篇（`报告\\复盘\\<D>\\复盘.md`）。
 
     为什么这样定口径（防假红，同 `日志质检` O1 的思路）：机器没开/没人用 ⇒ 没有 logs 目录 ⇒
@@ -2266,9 +2331,14 @@ def check_freshness(root: Path, days: int = 3) -> dict:
     产物却是齐的 ⇒ "执行记录红"与"产物缺失"是两件事，判据只能锚**产物**。
     ⇒ 口径改为：**近 2 个有活动日**缺判断篇一律判红（下一轮还接得住上一轮的掉档）；
     第 3 天及更早只 WARN（补历史不该堵住今天）。
+
+    🔴 **2026-11-01 加「未到出片时点」（缺陷单 `DEF-20261101-03`）**：D 的产物由 **D+1 03:00**
+    的复盘轮产出 ⇒ 02:10 的质检轮判它"缺"是**提前 50 分钟判缺**（每天必红，全量档永远不绿）。
+    现在：`now < review_due_at(D)` ⇒ 记进 `pending`（**不算红、不算 WARN，但要打印**），
+    到点之后仍缺 ⇒ 照旧判红（自检 ⑯d/⑯g 证明它还能变红）。
     """
     today = _today()
-    act, fails, warns = [], [], []
+    act, fails, warns, pending = [], [], [], []
     for k in range(1, days + 1):
         d = (today - timedelta(days=k)).isoformat()
         ld = root / "logs" / d
@@ -2281,24 +2351,35 @@ def check_freshness(root: Path, days: int = 3) -> dict:
         if not miss:
             continue
         txt = "%s 缺 %s" % (d, "、".join(miss))
+        if review_pending(d, now):
+            # 未到出片时点：产物**在物理上还不可能存在**。不判红也不 WARN，但必须显形（别静默）。
+            pending.append("%s（产物待出：%s 03:00 任务，判红时点 %s）"
+                           % (txt, review_due_at(d).date().isoformat(),
+                              review_due_at(d).strftime("%H:%M")))
+            continue
         # 🔴 i < 2（2026-10-22 收严，见 docstring）：近 2 个有活动日都判红。
         #    旧口径 `i == 0` ⇒ 2026-10-20 整日缺产物却只 WARN，跨两档后永久静默。
         (fails if i < 2 else warns).append(txt)
-    return {"activity_days": act, "fails": fails, "warns": warns}
+    return {"activity_days": act, "fails": fails, "warns": warns, "pending": pending}
 
 
-def check_wrap(root: Path, activity_days: list) -> list:
+def check_wrap(root: Path, activity_days: list, now: datetime | None = None) -> list:
     r"""有活动日必须有**非空壳**的 `会话收尾.md` ⇒ 否则 FAIL（红队评审 2026-10-17 抓的「无判据」洞）。
 
     为什么需要：这条自动化的中心产物就是会话收尾清单，而**在此之前没有任何判据要求它存在**
     ⇒ 链路静默空转、门禁照样全绿。判据只查**结构**（五节标题 + 分母表 + 生成时间行），
     **不查内容质量** —— 质量是判断面（人读），硬判红会逼人写空话（同「机制迭代」只 WARN 的思路）。
     能判红：删掉该文件 / 只留标题的 20 字节空壳 ⇒ 必红。
+
+    ⚠️ 与 `check_freshness` 同一条「未到出片时点」规则（`DEF-20261101-03`）：`会话收尾.md` 也由
+    D+1 03:00 那轮生成 ⇒ 之前缺文件不判红；但**文件在、内容是空壳** ⇒ 照红（那是真做坏了）。
     """
     if not activity_days:
         return []
     p = root / REPORT_SUB / activity_days[0] / "会话收尾.md"
     if not p.is_file():
+        if review_pending(activity_days[0], now):
+            return []
         return ["缺 `会话收尾.md`（会话收尾自动化没跑或没落盘）：%s ⇒ 跑 `复盘.py 会话收尾 --date %s`"
                 % (p, activity_days[0])]
     body = p.read_text(encoding="utf-8", errors="replace")
@@ -2464,6 +2545,8 @@ def check_track_overdue(items: list, today=None, days: int = 14, stale_days: int
 def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
     days = int(getattr(a, "days", 3) or 3)
     fails, warns = [], []
+    # 判据的"现在"取一次、全程复用（三处判据共用一个时点，`DEF-20261101-03` 验收 ③）
+    _tj_now = datetime.now(CST)
     # ⚠️ 自检里会调本函数（要验"缺判断篇必须红"）⇒ 必须可关掉内嵌自检，否则**互递归**。
     #    门禁入口（CLI）缺省 True：判据既要"脚本自身没错"，也要"日报真的在跑"。
     # 静音：自检夹具里的子命令会 print（会污染门禁「结论」列 —— 2026-10-14 实测，门禁那行显示成
@@ -2475,7 +2558,7 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
         st_rc, st_fail = 0, []
     if st_rc != 0:
         fails.append("自检 %d 项不过：%s" % (len(st_fail), "；".join(st_fail[:4])))
-    fr = check_freshness(root, days)
+    fr = check_freshness(root, days, now=_tj_now)
     fails += ["最新有活动日（%s）的判断篇/证据包缺失：%s" % (fr["activity_days"][0] if fr["activity_days"] else "-", x)
               for x in fr["fails"]]
     warns += fr["warns"]
@@ -2486,11 +2569,15 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
         if jd.is_file() and "机制迭代" not in jd.read_text(encoding="utf-8", errors="replace"):
             warns.append("最新判断篇（%s）缺「机制迭代」节 —— 没改机制也要写「无 + 为什么」" % jd.name)
     items, bad = ledger_load(root)
-    fails += check_dialog_index(root, fr["activity_days"])
+    fails += check_dialog_index(root, fr["activity_days"], now=_tj_now)
     fails += check_reading(root, fr["activity_days"])
-    fails += check_wrap(root, fr["activity_days"])
+    fails += check_wrap(root, fr["activity_days"], now=_tj_now)
     fails += check_ledger_evidence(items)
     warns += read_reading_warn(root, fr["activity_days"])
+    # ⑨-b 薄判断篇判据（`IMP-20261031-05`，2026-11-01 落地）：判据原来只看**最新一天**，
+    #    实测「3 天薄、6 天缺护栏行」全看不见 ⇒ 判断篇这一层没有质量下限。只 WARN（散文质量不该判红，
+    #    同「机制迭代只 WARN」的取舍），但**必须可见**。
+    warns += check_judge_quality(root, 7)
     if bad:
         fails.append("改进台账结构问题：%s" % "；".join(bad[:5]))
     co = check_closeout(items)
@@ -2588,6 +2675,11 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
         print("  ② 有活动的日（近 %d 天）：%s" % (days, "、".join(fr["activity_days"]) or "无"))
         print("     判断篇缺失：%s" % ("无" if not fr["fails"] and not fr["warns"]
                                     else "；".join(fr["fails"] + fr["warns"])))
+        if fr.get("pending"):
+            # **不静默**：未到出片时点也要看得见（否则「不红」会被读成「齐了」）
+            print("     ⏳ 未到出片时点（D+1 %02d:%02d + %d 分钟，不算缺）：%s"
+                  % (REVIEW_DUE_AT[0], REVIEW_DUE_AT[1], REVIEW_DUE_GRACE_MIN,
+                     "；".join(fr["pending"])))
         print("  ③ 改进台账：%d 条（未闭环 %d，其中**已批未实施** %d）｜结构：%s"
               % (len(items), n_open, n_appr, "OK" if not bad else "；".join(bad[:3])))
         print("  ④ 收尾：已批未实施跨天 %d 条（判红量）｜其余跨天未闭环 %d 条（WARN）"
@@ -2801,6 +2893,13 @@ def self_test() -> tuple:
         if not cond:
             fails.append("%s%s" % (name, ("（%s）" % detail) if detail else ""))
 
+    # 「未到出片时点」判据要能双向证伪 ⇒ 夹具必须能把"现在"钉死（`DEF-20261101-03`）
+    def _at_hhmm(hh: int, mm: int) -> datetime:
+        return datetime.combine(_today(), _dtime(hh, mm)).replace(tzinfo=CST)
+
+    def _noon() -> datetime:
+        return _at_hhmm(12, 0)
+
     try:
         D, D1 = _fixture(tmp)
         # 🔴 2026-10-16：本脚本新加了「对话索引」判据 ⇒ 夹具必须也造它（否则 ⑨/⑭b 两条自检自己红）。
@@ -2828,14 +2927,50 @@ def self_test() -> tuple:
             {"schema": 1, "ts": D2 + "T10:00:01.000+08:00", "level": "INFO", "logger": "演示脚本",
              "event": "run.finish", "msg": "结束 rc=0", "run_id": "r-d2", "seq": 2, "rc": 0},
         ])
-        _fr0 = check_freshness(root, 3)
+        _fr0 = check_freshness(root, 3, now=_noon())          # 出片时点之后判 ⇒ 缺就算缺
         chk("⑯ 近 2 个有活动日都缺判断篇 ⇒ 两条都判红（旧口径只红最新那天）",
             len(_fr0["fails"]) >= 2, str(_fr0))
+        # ── ⑯c~⑯e 复盘域「未到出片时点」双向判据（缺陷单 DEF-20261101-03，2026-11-01 加）─────────
+        #   现场：02:10 质检轮的全量门禁每天判红，因为「昨天」的产物由**今天 03:00** 那轮才产出。
+        #   判据必须能两向证伪：① 02:10 ⇒ 昨日不计缺（但仍可见）；② 12:00 ⇒ 同形态必红（没被洗白）。
+        _fr_pre = check_freshness(root, 3, now=_at_hhmm(2, 10))
+        chk("⑯c 02:10（未到出片时点）⇒ 昨日缺判断篇**不判红**、且进 `pending` 可见",
+            not any(x.startswith(D) for x in _fr_pre["fails"])
+            and any(x.startswith(D) for x in _fr_pre.get("pending") or []),
+            str(_fr_pre))
+        chk("⑯d 02:10 也**不许洗白更早的日**：中间日 D2 仍判红（掉两档照样报警）",
+            any(x.startswith(D2) for x in _fr_pre["fails"]), str(_fr_pre["fails"]))
+        chk("⑯e 12:00（已过出片时点）⇒ 同一形态**必须红**（证明 ⑯c 不是永久放宽）",
+            any(x.startswith(D) for x in _fr0["fails"]), str(_fr0["fails"]))
+        # 会话收尾 / 对话索引 必须走**同一份** due（验收 ③）：两条判据各测"未到时点不红 / 过了必红"
+        _pend_root = root / "_pending_夹具"
+        _pend_root.mkdir(parents=True, exist_ok=True)
+        chk("⑯f 02:10：缺 `会话收尾.md`/`对话索引.md` ⇒ 不判红（未到出片时点）",
+            check_wrap(_pend_root, [D], now=_at_hhmm(2, 10)) == []
+            and check_dialog_index(_pend_root, [D], now=_at_hhmm(2, 10)) == [])
+        chk("⑯g 12:00：同一形态 ⇒ 两条都必红（能变红）",
+            any("缺 `会话收尾.md`" in x for x in check_wrap(_pend_root, [D], now=_noon()))
+            and any("缺 `对话索引.md`" in x for x in check_dialog_index(_pend_root, [D], now=_noon())))
+        # ── ㉚ 薄判断篇判据（`IMP-20261031-05`，2026-11-01 落地）：近 7 天任何一篇 <5 节或缺「机制迭代」⇒ WARN
+        _jq = root / "_judge_q_夹具"
+        _jq_ok = "\n".join("## %s 小节\n正文\n" % _x
+                           for _x in ("① 结论", "② 做了什么", "③ 我犯的错", "④ 系统缺陷", "⑤ 技能",
+                                      "⑥ 模式", "⑦ 遗留", "⑧ 未验证", "⑨ 机制迭代"))
+        for _dd, _tt in (((_today() - timedelta(days=3)).isoformat(), _jq_ok),
+                         ((_today() - timedelta(days=4)).isoformat(), "## ① 结论\n太薄了\n")):
+            _pp = _jq / REPORT_SUB / _dd / "复盘.md"
+            _pp.parent.mkdir(parents=True, exist_ok=True)
+            _pp.write_text(_tt, encoding="utf-8")
+        _jw = check_judge_quality(_jq, 7)
+        chk("㉚ 薄判断篇（1 节）必 WARN，九节齐全那篇不报",
+            len(_jw) == 1 and _jw[0].startswith((_today() - timedelta(days=4)).isoformat()), str(_jw))
+        chk("㉚b 判断篇**不存在**的日子不由本判据报（避免与 freshness 重复报）",
+            all(not x.startswith((_today() - timedelta(days=5)).isoformat()) for x in _jw), str(_jw))
         for _n in ("复盘.md", "证据.md", "证据.json"):       # 只补最新那天
             _p = root / "报告" / "复盘" / D / _n
             _p.parent.mkdir(parents=True, exist_ok=True)
             _p.write_text("夹具\n", encoding="utf-8")
-        _fr1 = check_freshness(root, 3)
+        _fr1 = check_freshness(root, 3, now=_noon())
         chk("⑯b 只补最新那天、中间日仍缺 ⇒ **仍判红**（这就是 2026-10-20 掉档的现场）",
             len(_fr1["fails"]) == 1 and _fr1["fails"][0].startswith(D2), str(_fr1))
         for _n in ("复盘.md", "证据.md", "证据.json"):       # 补上中间日 ⇒ 后续 ⑨/⑭b 的"全绿"前提
@@ -3350,14 +3485,18 @@ def self_test() -> tuple:
                   "## ④ 缺陷单 open\n_（夹具）_\n\n生成 2026-01-01T00:00:00+08:00\n"
                   % (D, "| 量 | 值 |\n|:--|:--|\n| 测试 | 1 |\n" + "填充" * 120))
         _wp.write_text(_wgood, encoding="utf-8")
-        chk("⑮ 会话收尾判据：完好 ⇒ 不报", not check_wrap(tmp, [D]), str(check_wrap(tmp, [D])[:1]))
+        chk("⑮ 会话收尾判据：完好 ⇒ 不报", not check_wrap(tmp, [D], now=_noon()),
+            str(check_wrap(tmp, [D], now=_noon())[:1]))
         _wp.write_text("# 会话收尾清单\n\n太短的空壳。\n", encoding="utf-8")
-        chk("⑮ 会话收尾判据：空壳（<400 字符）⇒ 必红", bool(check_wrap(tmp, [D])))
+        chk("⑮ 会话收尾判据：空壳（<400 字符）⇒ 必红", bool(check_wrap(tmp, [D], now=_noon())))
         _wp.write_text(_wgood.replace("## ③ 技能触发面（当天被调）", "## 三、技能"), encoding="utf-8")
-        chk("⑮ 会话收尾判据：缺节 ⇒ 必红", any("缺节" in x for x in check_wrap(tmp, [D])),
-            str(check_wrap(tmp, [D])[:1]))
+        chk("⑮ 会话收尾判据：缺节 ⇒ 必红", any("缺节" in x for x in check_wrap(tmp, [D], now=_noon())),
+            str(check_wrap(tmp, [D], now=_noon())[:1]))
         _wp.unlink()
-        chk("⑮ 会话收尾判据：文件不在 ⇒ 必红", any("缺 `会话收尾.md`" in x for x in check_wrap(tmp, [D])))
+        chk("⑮ 会话收尾判据：文件不在 ⇒ 必红（出片时点之后）",
+            any("缺 `会话收尾.md`" in x for x in check_wrap(tmp, [D], now=_noon())))
+        chk("⑮b 会话收尾判据：文件不在 + 未到出片时点 ⇒ 不红（同一份 due 口径）",
+            check_wrap(tmp, [D], now=_at_hhmm(2, 10)) == [])
         _wp.write_text(_wgood, encoding="utf-8")                       # 复原（后面的检查还要用）
         _li = [{"id": "IMP-X-1", "kind": "approved", "status": "done", "note": "做了",
                 "date": D, "closed": D + "T10:00:00+08:00"},
