@@ -52,6 +52,13 @@ CONFIG = {
         "min_bars": 400,                     # 上市成熟度：库内 >= 400 根日线（≈13 个月）才允许做空
         # 🔴 2026-10-31 老板令（两次定档）：**12% 敞口 × 10 只**（frac 分母是可用现金、逐笔递减 ⇒ 满仓总投入 72.1%）
         "frac": 0.12, "lev": 1.0, "max_positions": 10,  # 1x；cap 由 params 声明，CLI --max-positions 可覆盖
+        # ── 风控开关（默认全关 ⇒ 读数与定稿逐位一致；开启后必须登记新读数）──
+        "sl_atr": 0.0,          # >0：止损改用「入场价 + sl_atr × ATR20%」（波动自适应止损），0 = 用固定 sl
+        "lev_hi": 0.0,          # >1：qv20 >= lev_hi_qv 的标的改用该杠杆（主流高杠杆 / 小币低杠杆）
+        "lev_hi_qv": 500000000.0,
+        "vol_scale": 0,         # 1：按「ATR20% / 120 日中位」缩放 frac（高波动小仓）
+        "vol_clip": 0.6,        # 缩放系数下限（上限 = 1/clip）
+        "max_per_day": 0,       # >0：同日最多开仓数（按事件强度 ret5 取前 N）
         "trade_start": "2022-02-01",         # 预热期内不交易
     },
 }
@@ -76,13 +83,22 @@ def _signal_sql(p):
     tp = float(p["tp"]); sl = float(p["sl"]); min_qv = float(p["min_qv"])
     min_bars = int(p["min_bars"])
     frac = float(p["frac"]); lev = float(p["lev"]); start = str(p["trade_start"])
+    # ── 风控开关（默认全关 ⇒ 与定稿读数逐位一致）──
+    sl_atr = float(p.get("sl_atr", 0.0))            # >0：止损 = entry*(1+sl_atr*ATR20%)（波动自适应）
+    lev_hi = float(p.get("lev_hi", 0.0))            # >1：qv20 >= lev_hi_qv 用该杠杆
+    lev_hi_qv = float(p.get("lev_hi_qv", 5.0e8))
+    vol_scale = int(p.get("vol_scale", 0))          # 1：frac 按 ATR20%/120 日中位 缩放
+    vol_clip = float(p.get("vol_clip", 0.6))
+    vol_cap = (1.0 / vol_clip) if vol_clip > 0 else 1.0
+    max_per_day = int(p.get("max_per_day", 0)) or 999999
     sql = """
     WITH b AS (
       SELECT ts_code, time, open, high, low, close, amount,
              row_number() OVER (PARTITION BY ts_code ORDER BY time) AS rn
       FROM bars
-    ), f AS (
-      SELECT ts_code, time, open, close, rn,
+    ), f1 AS (
+      SELECT ts_code, time, open, close, rn, amount,
+             (high - low) / NULLIF(close, 0.0) AS tr1,
              avg(close) OVER (PARTITION BY ts_code ORDER BY rn
                               ROWS BETWEEN {ma_m1} PRECEDING AND CURRENT ROW) AS ma_t,
              close / lag(close, {rw}) OVER (PARTITION BY ts_code ORDER BY rn) - 1.0 AS ret5,
@@ -90,28 +106,41 @@ def _signal_sql(p):
              avg(amount) OVER (PARTITION BY ts_code ORDER BY rn
                                     ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS qv20
       FROM b
+    ), f2 AS (
+      SELECT ts_code, time, open, close, rn, amount, ma_t, ret5, n_bars, qv20,
+             avg(tr1) OVER (PARTITION BY ts_code ORDER BY rn
+                            ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS atr20,
+             avg(tr1) OVER (PARTITION BY ts_code ORDER BY rn
+                            ROWS BETWEEN 119 PRECEDING AND CURRENT ROW) AS atr_base
+      FROM f1
     ), g AS (
-      SELECT ts_code, time, open, close, rn, ma_t, ret5, n_bars,
+      SELECT ts_code, time, open, close, rn, amount, qv20, atr20, atr_base, ma_t, ret5, n_bars,
              CASE WHEN ret5 >= {thr} AND close < ma_t AND qv20 >= {min_qv} AND rn >= {min_bars} THEN 1 ELSE 0 END AS trig
-      FROM f
+      FROM f2
       WHERE ma_t IS NOT NULL AND ret5 IS NOT NULL AND qv20 IS NOT NULL
     ), ent AS (
-      SELECT g.ts_code, g.rn AS ev_rn, g.ret5 AS ev_ret5, n.open AS entry_px
+      SELECT g.ts_code, g.rn AS ev_rn, g.ret5 AS ev_ret5,
+             n.open AS entry_px, n.atr20 AS entry_atr,
+             row_number() OVER (PARTITION BY CAST(g.time AS DATE) ORDER BY g.ret5 DESC, g.ts_code) AS day_rank
       FROM g JOIN g AS n ON n.ts_code = g.ts_code AND n.rn = g.rn + 1
       WHERE g.trig = 1
+    ), ent2 AS (
+      SELECT ts_code, ev_rn, ev_ret5, entry_px, entry_atr
+      FROM ent WHERE day_rank <= {max_per_day}
     ), path AS (
-      SELECT e.ts_code, e.ev_rn, e.entry_px, p.rn, p.close
-      FROM ent e JOIN g p ON p.ts_code = e.ts_code AND p.rn BETWEEN e.ev_rn + 1 AND e.ev_rn + {hold}
+      SELECT e.ts_code, e.ev_rn, e.entry_px, e.entry_atr, p.rn, p.close
+      FROM ent2 e JOIN g p ON p.ts_code = e.ts_code AND p.rn BETWEEN e.ev_rn + 1 AND e.ev_rn + {hold}
     ), ex AS (
       SELECT ts_code, ev_rn, min(rn) AS exit_rn
       FROM path
       WHERE ({tp} > 0 AND close <= entry_px * (1.0 - {tp}))
-         OR ({sl} > 0 AND close >= entry_px * (1.0 + {sl}))
+         OR ({sl_atr} <= 0 AND {sl} > 0 AND close >= entry_px * (1.0 + {sl}))
+         OR ({sl_atr} > 0 AND close >= entry_px * (1.0 + {sl_atr} * coalesce(entry_atr, 0.0)))
       GROUP BY ts_code, ev_rn
     ), span AS (
       SELECT e.ts_code, e.ev_rn, e.ev_ret5,
              least(coalesce(x.exit_rn, e.ev_rn + {hold}), e.ev_rn + {hold}) AS end_rn
-      FROM ent e LEFT JOIN ex x ON x.ts_code = e.ts_code AND x.ev_rn = e.ev_rn
+      FROM ent2 e LEFT JOIN ex x ON x.ts_code = e.ts_code AND x.ev_rn = e.ev_rn
     ), cover AS (
       SELECT s.ts_code, p.rn, max(s.ev_ret5) AS ev_ret5
       FROM span s JOIN g p ON p.ts_code = s.ts_code AND p.rn >= s.ev_rn AND p.rn < s.end_rn
@@ -119,13 +148,18 @@ def _signal_sql(p):
     )
     SELECT g.ts_code, g.time,
            CAST(CASE WHEN g.time >= TIMESTAMP '{start}' AND c.rn IS NOT NULL THEN -1 ELSE 0 END AS INTEGER) AS signal,
-           {frac} AS frac,
+           CASE WHEN {vol_scale} > 0 AND c.rn IS NOT NULL
+                THEN {frac} * least(greatest(g.atr_base / NULLIF(g.atr20, 0.0), {vol_clip}), {vol_cap})
+                ELSE {frac} END AS frac,
            -coalesce(c.ev_ret5, 0.0) AS prio,
-           {lev} AS leverage
+           CASE WHEN {lev_hi} > 1.0 AND g.qv20 >= {lev_hi_qv} THEN {lev_hi} ELSE {lev} END AS leverage
     FROM g LEFT JOIN cover c ON c.ts_code = g.ts_code AND c.rn = g.rn
     ORDER BY g.time, g.ts_code
     """.format(ma_m1=ma - 1, rw=rw, thr=thr, hold=hold, tp=tp, sl=sl,
-               min_qv=min_qv, min_bars=min_bars, start=start, frac=frac, lev=lev)
+               sl_atr=sl_atr, min_qv=min_qv, min_bars=min_bars, max_per_day=max_per_day,
+               vol_scale=vol_scale, vol_clip=vol_clip, vol_cap=vol_cap,
+               lev_hi=lev_hi, lev_hi_qv=lev_hi_qv,
+               start=start, frac=frac, lev=lev)
     return sql
 
 
