@@ -1,6 +1,6 @@
 ---
 name: backtest-cli
-description: 'A-data 回测规范手册(E:\A-data，把策略跑成回测并解读产物)。Use when 用户要跑回测/回测一下这个策略/复现上次 run（两次结果不一样）/重放对拍/查回测结果或产物在哪/绩效怎么解读/基准怎么算/事件研究/成交配对，或提到 pipeline、复现五件套、fill_mode、decisions_final、bars-intraday、runs list·scan·prune、9 件套、快照导出、fin-sql、bars 双视图（后复权信号+原始价撮合）、除权除息会计层、xdxr、corporate_actions、kline 与冻结库退役、sweep/verify/stress/diagnose/gates 时使用。策略文件的建/改/迭代走 strategy-dev；股票池走 pool-cli；行情数据本身走 data-cli。'
+description: 'A-data 回测规范手册(E:\A-data，把策略跑成回测并解读产物)。Use when 用户要跑回测/回测一下这个策略/回测某某年表现/回测到最新/给回测结果/交付读数/合格不合格/复现上次 run（两次结果不一样）/重放对拍/查回测结果或产物在哪/绩效怎么解读/基准怎么算/超额与 alpha 怎么算/事件研究/成交配对，或提到 pipeline、verdict、复现五件套、--end latest、--json-out、fill_mode、decisions_final、bars-intraday、runs list·scan·prune、9 件套、快照导出、fin-sql、bars 双视图（后复权信号+原始价撮合）、除权除息会计层、xdxr、corporate_actions、kline 与冻结库退役、sweep/verify/stress/diagnose/gates 时使用。策略文件的建/改/迭代走 strategy-dev；股票池走 pool-cli；行情数据本身走 data-cli。'
 ---
 
 # A-data 回测规范手册(backtest-cli)
@@ -12,6 +12,36 @@ description: 'A-data 回测规范手册(E:\A-data，把策略跑成回测并解�
 > + 口径层 `crates\sim_core\src\portfolio.rs`(组合会计 `Pf::apply_xdxr`)。
 > 规范正本 `.agents\docs\回测产物规范.md`（产物/基准/段标注/临时目录）· `对拍规范.md` · 口径配方 `.agents\docs\高频任务配方.md`(策略段)。
 > **本文件=铁律+路由**；细节按 §2 读 references\。
+
+## ★ 先看这里：老板要回测 = **3 条命令**（2026-10-31 定，动手前照抄）
+
+> 起因（实测，不是推测）：一次「回测某个策略某年的表现」，旧走法 **42 步 / 8.9 分钟**，
+> 而**跑回测本身只要 29 秒**；32 步全耗在读数与探路环节 —— 找水位 5 步 / 从 stdout 里捞 JSON 4 步 /
+> **手写脚本算基准与 alpha 8 步** / 为一个"help 没写但其实存在"的成本开关空转 13 步。
+> 现在这套是 **3 条命令 / ≈31 秒**，交付物一样齐。
+> ⚠️ 本技能**不绑定任何具体策略**：下面的命令一律用占位符（`<策略路径>`/`<YYYYMMDD>`/`<任务目录>`），
+> 策略随时会改、也会新增，别把某只策略的名字/某个 run 的读数写成技能的一部分。
+
+| 步 | 命令（照抄，把 `<>` 换掉） | 判据 / 产出 |
+|:--|:--|:--|
+| ① 跑 | `%PY% scripts\v2\adata.py app strategy backtest --strategy <策略绝对路径> --start <YYYYMMDD> --end latest --json-out <任务目录>\_envelope.json` | ≈30s（加密 5m × 40 标的 × ~300 天实测）。`--end latest` = **库里最后一根 bar 的日期**（不用先探水位/不用问 status）；`--json-out` = **纯 JSON 信封**（不用从进度条里捞 `{"schema"`） |
+| ② 读 | `cd E:\A-data\apps` 再 `%PY% -m strategy verdict --run <①信封里的 data.artifact_dir> --md <任务目录>\交付读数.md` | **≈1s**。窗口绩效 / 基准 / **numeric 超额 pp** / beta / **beta 中性化年化 alpha（对同池 与 对 BTC，含 t）** / 季度+月度 / 成本与资金费 / **老板三条线判定（合格\|不合格）** / `caveats` = 没验证项 |
+| ③ 交付 | md 内容贴回老板 + 落 `工作区\<任务>_<YYYYMMDD>\` | 五要素齐才算交付：①区间+总收益 ②年化+夏普+MDD ③同期同池基准+numeric 超额 ④口径四件 ⑤alpha 写清对哪个基准 |
+
+- **别在 ① 之前"先探水位"**：老板说"回测到数据库最新"就是 `--end latest`；说"某年"就是
+  `--start <该年>0101 --end latest`。② 的 `run.watermark` 会把**实际用到的最后一根 bar** 写进交付。
+- **交付分档，别混**：默认到 ② 为止。复现对拍（`verify repro`）、成本敏感性（换成本旗标再跑一次）、
+  显著性、IS/OOS（`sweep`）属于**老板点名"能不能上 / 上线体检"**那一档 —— 不点名不做，
+  但 ② 的 `caveats`（含"这几项没做"）必须**原样带进交付**，那是"哪些没验证"的交付内容。
+  （实战里"补反方证据"是有价值的，但它属于**加餐**：先按 ② 出读数，再决定加不加。）
+- ② 是**只读产物**（不重跑、不写库）：`metrics.json` 是唯一口径来源，别自己再算一遍；
+  alpha/beta 也别再手写脚本（曾经就是这么花掉 8 步的）。
+- 任何窗口的交付读数一律用 **`window_perf`**（引擎 `perf` 按整段 bars 算，含区间前预热平坦段）；
+  两者同屏时**标明是哪一支**，别混着念。
+- 口径陷阱（②已内置判断，但交付时要说清）：`funding_paid` **正 = 净支出 / 负 = 净收**（`pf_crypto.rs`）；
+  `benchmarks` 的同池等权有 `pool_equal_weight` / `_daily` / `_daily_true` **三个不可互换**的变体，
+  alpha 的表头必须写明对哪一个。
+- "两次结果不一样" ⇒ 复现五件套（铁律 1）+ `verify repro`（比 decisions，**不比 sha256**）。
 
 ## 0. 铁律(任何回测任务先过一遍)
 
@@ -42,11 +72,34 @@ description: 'A-data 回测规范手册(E:\A-data，把策略跑成回测并解�
    后台任务盯内存。**溢写三项 + 加密口径字段 + bars 行阀 `ADATA_BAR_ROWS_LIMIT`(缺省 1500 万行)** 见 `references\资源与加密口径.md`;
    自查一句话:**跑完大回测 `apps\.tmp` 新增文件数 = 0**。
 
+## 0.5 产物与读数口径（★ 流程见开头；这里是要手查时的字段表）
+
+**产物在哪、读哪几个字段**（① 的输出已把这些打印成人读表；这里只留"要手查时看哪"）
+
+- 正式产物 `报告\回测\<策略名>\<run_id>\`（九件套；`run_id` = 信封里 `data.artifact_dir` 的末段）；
+  中间件 `工作区\回测\runs\<策略文件名>_<时刻>\`（可整体清理，**不是交付目录**）。
+- `metrics.json`：**`window_perf` = 本区间口径（交付读数一律用它）**；`perf` = 引擎整段 bars 口径
+  （含区间前预热平坦段，短窗口会被稀释 —— 同一次 run 实测 `perf.sharpe` 1.2362 vs `window_perf.sharpe` 1.2494，两者不可混念）；
+  `bars_source.time_max` = 实际用到最后一根 bar；`stats` = 成交/拒单/胜率/费用；
+  加密口径看 `crypto.costs` / `crypto.funding_mode` / `crypto.funding_paid`。
+- `report.md`：「绩效摘要」与「窗口口径绩效（本区间）」并列表（引用后者）+ 基准表 / 漏斗 / 参数 / 池指纹。
+- `equity_curve.csv` = **日频**（1 行/日，首日锚 = `capital`）；`benchmark_curve.csv` = **逐 bar**
+  （≈288 行/日），列 = **区间首日归一的累计收益**（不可连乘；日频口径 = 当日末值两两相除），
+  且全窗曲线**截段不能当子窗基准**（铁律 6）。
+- 口径四件 = 窗口（实际首末交易日）+ 数据水位（`bars_source.time_max`）+ 成本与资金费口径 +
+  `run.strategy_sha256` —— ② 的「口径四件」小节直接印这四行，交付必须带。
+
+**耗时基线（2026-10-31 实测，量级参考、随策略/数据规模变）**：加密 5m × 40 标的 × ~300 天 ≈ **回测 30s + verdict 1s**
+（`--end latest` 的水位解析 0.5s 已含在 29.7s 内）；A 股 2 个月窗口 9s / 官方全窗 15.7s
+（2026-10-07，见铁律 7 与 §3 末条，不重复测）。**端到端 >2 分钟 ⇒ 先按组件计时再动手，
+不要靠"换路子硬扛"。**
+
 ## 1. 命令面
 
 | 入口 | 用途 |
 |:--|:--|
-| **`%PY% scripts\v2\adata.py app strategy backtest --strategy F ...`** | **首选入口(任意 cwd 可用,2026-10-21 统一入口)**：全管线一条命令出九件套;缺省五件套、ind 快照自建。等价的传统写法 = `cd E:\A-data\apps && %PY% -m strategy backtest ...` |
+| **`%PY% scripts\v2\adata.py app strategy backtest --strategy F ...`** | **首选入口(任意 cwd 可用,2026-10-21 统一入口)**：全管线一条命令出九件套;缺省五件套、ind 快照自建。`--end latest` = 库里最后一根 bar 的日期；`--json-out F` = 纯 JSON 信封落文件。等价的传统写法 = `cd E:\A-data\apps && %PY% -m strategy backtest ...` |
+| **`… app strategy verdict --run R [--md F] [--json-out F]`** | **★ 交付读数（2026-10-31）**：只读 run 产物，一次算完 窗口绩效 / 三条基准 / numeric 超额 / beta 中性化 alpha（对同池 + 对 BTC，含 t）/ 季度月度 / 成本占比 / 老板三条线判定 / 未验证清单。口径正本 `apps\strategy\verdict.py`；判据 `tests\test_verdict.py` |
 | `strategy.exe backtest` | 单次撮合(重放对拍/参数实验;decisions 由管线产出);`--xdxr <目录\|parquet>`(默认 `D:\A-data\fact\xdxr`)/ `--no-xdxr`;A 股成本四开关 `--commission-rate/--min-commission/--stamp-tax/--slippage-bp`(不传 ⇒ 逐位不变) |
 | `… app strategy runs list\|scan\|prune` | 产物检索（`list`）/ **临时 run 目录盘点与回收**（`scan` 只读;`prune` 缺省 `--plan` 一个字节都不动,`--apply` 先归档到 `G:\A-data_archive\` 下的 `回测runs_gc_<日>` 目录;缺省**要正式产物证据**,失败 run 的 `inputs\` 永远保留）。Rust 二进制无 runs 子命令 |
 | `… app strategy study events\|trades` | 研究统计(事件研究 / 成交配对;输入 parquet 现取自 run 的 `inputs\{bars.day,ind.day}.parquet`,snapshot 已退役) |
@@ -79,7 +132,13 @@ description: 'A-data 回测规范手册(E:\A-data，把策略跑成回测并解�
 ## 3. 高频模板(**一条命令**;全参数与失败处置见 references\)
 
 ```bat
-:: 工作目录任意（统一入口）；一条命令 = 数据源 → 信号 → manage 两遍收敛 → 引擎撮合 → 九件套产物
+:: ★ 标准交付（老板说"回测一下 X 2026 年的表现"就是这两条，2026-10-31 实测共 30.6s）
+%PY% scripts\v2\adata.py app strategy backtest --strategy <绝对路径> --start 20260101 ^
+    --end latest --json-out 工作区\<任务>_<YYYYMMDD>\_envelope.json
+cd /d E:\A-data\apps && %PY% -m strategy verdict ^
+    --run <上一条的 data.artifact_dir> --md 工作区\<任务>_<YYYYMMDD>\交付读数.md
+
+:: A 股换池 / 调参（一条命令 = 数据源 → 信号 → manage 两遍收敛 → 引擎撮合 → 九件套产物）
 %PY% scripts\v2\adata.py app strategy backtest --strategy apps\strategy\examples\ashare\b2_lowvol.py ^
     --pool pool:b2_lowvol_800 --start 20260807 --end 20260930 --json
 :: 换池 = 换 --pool(缺省用 CONFIG.universe);调参 = --params '{"stop_touch":"day"}'(键须已声明)

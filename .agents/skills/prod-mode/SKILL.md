@@ -63,6 +63,7 @@ description: 'A-data 投资系统「生产模式」(id: prod) 岗位手册(E:\A-
 | 回填成交 / 查持仓现金 | `live-cli` | 台账幂等（重复拒）；记账后才更新持仓 |
 | 复盘（T+1/d5/d20、MFE/MAE） | `live-cli` | 灯色样本不足=灰，不硬给结论 |
 | 写/改策略（产出区） | `strategy-dev` | CONFIG/REQUIRES/signals/manage 契约 |
+| 🔴 **问「回测一下 X 的策略 / 某年的表现 / 回测到最新」** | **`backtest-cli` → 两条命令**（2026-10-31） | ① `adata.py app strategy backtest --strategy <绝对路径> --start 20260101 --end latest --json-out <信封>` ② `cd apps` + `-m strategy verdict --run <data.artifact_dir> --md <交付读数.md>`。实测 **30.6s / 3 条命令**交付齐（窗口绩效+三基准+numeric 超额+β 中性 alpha+三条合格线判定）。⚠️ 别再自己写脚本算 alpha/基准 —— 2026-10-31 那次为此空转 **42 步 / 8.9 分钟**（回测本身只要 29.4 秒）；复现对拍/成本敏感性/IS-OOS 是"点名上线体检"那一档，不点名不做但要在 `caveats` 里如实写 |
 | 跑回测 / 复现 / 解读产物 | `backtest-cli` | 9 件套 + 复现五件套；产物落 `报告\回测\`；**短窗口以 `window_perf` 为准**（引擎口径按整段 bars 算，会被稀释） |
 | **模拟盘**（回测与实盘之间的第三档） | `strategy-dev` + `python -m strategy paper --dir <账户目录>` | 逐日推进 + **真实账户**；交易数天然少于回测（回测的 manage 在幻想态下调参）——**不要拿笔数直接对比**；只支持 A 股/ETF |
 | 因子研究（筛选/严格门/组合/归因） | `alpha-cli` | 六道闸（METHOD-005）；**IC≠组合** |

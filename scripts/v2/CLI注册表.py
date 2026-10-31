@@ -309,6 +309,8 @@ _APPS: list[dict] = [
          # doc 里，因为 `CLI清单.md` 由本表生成（`CLI体检.py --write-doc`）⇒ 手改清单会被覆盖、
          # 且 `--check-doc` 会发现漂移。判据 = apps\strategy\tests\test_backtest_cli.py 的 `[mode]` 段。
          doc="策略层 Python 运行器（loader/ctx/runner + 研发循环 loop + 回测产物）；"
+             "`backtest --end latest` = 库里最后一根 bar 的日期（不猜今天）、`--json-out F` = 纯 JSON 信封落文件；"
+             "★ `verdict --run R` = 一次算完回测交付读数（窗口绩效 / 三基准 / 超额 / beta 中性化 alpha / 三条合格线判定）；"
              "⚠️ `backtest --mode rolling` **只是目录标签**（不做滚动回测，要 IS/OOS 用 sweep）"),
     dict(domain="app", verb="sim_train", kind="py-m", entry="apps.sim_train", stability="稳定",
          writes=False, machine=True, dry=False,

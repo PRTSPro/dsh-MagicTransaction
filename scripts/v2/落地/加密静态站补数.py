@@ -137,4 +137,22 @@ print(f"[vision] 下载：ok={dl.get('ok')} skip={dl.get('skip')} 404={dl.get('m
       f"｜总 {time.time() - t0:.0f}s")
 for x in (dl.get("fail_detail") or [])[:5]:
     print("  ✗", x)
+
+# ── 写后读回核对（AGENTS.md 硬约束：落盘路径不能只信返回值）──────────────────
+# 为什么放在本文件：真正的字节写入发生在 `_visionsrc.download → 原始层.write`，本文件是**驱动**。
+# 不读回就等于只信下游返回的 ok。这里按域抽查「原始层能否逐字节读回」（`原始层.verify`：
+# gunzip 后的 sha256 == `.meta` 登记的 payload_sha256），校验不过以 rc=1 退出 ——
+# "落完就说成功"是不许的。顺带让门禁「原始层接入」看见本脚本确实落在原始层上（不是"取源未落"）。
+import 原始层 as RAWLAYER                                   # noqa: E402
+
+# 抽样而非全量：`since=lo` 把范围压到本次补数窗口，`limit` 封顶 —— 全量 verify 会把日更
+# 链（n2b 每天调本脚本）拖成分钟级，得不偿失；抽到的每一份仍然是**逐字节**校验。
+_v = (RAWLAYER.verify(CS.RAW_DOMAIN, since=lo, limit=200) if dl.get("ok")
+      else {"ok": None, "checked": 0})
+print(f"[vision] 原始层读回抽验（域 {CS.RAW_DOMAIN}，自 {lo} 起最多 200 份）："
+      f"checked={_v.get('checked')} ok={_v.get('ok')}"
+      + ("" if _v.get("ok") in (True, None) else f" ✗ 坏件 {(_v.get('bad') or [])[:3]}"))
+if _v.get("ok") is False:
+    raise SystemExit(1)
+
 print("\n注意：**没有入库**（按三层架构，落地走 `加密事实层.py --plan` → `--from-raw` → `加密重建.py --load-day`）")
