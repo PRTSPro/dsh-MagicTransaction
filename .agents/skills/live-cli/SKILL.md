@@ -98,7 +98,7 @@ python -m live doctor --strategy X          # 上线前自检
 | ② 行情到位吗 | 同上 | `行情 40 只 · 39960 根（错误 0）` |
 | ③ bar 推进吗 | `cat /srv/adata/state/crypto/magic_last_bar`（magic）/ `intraday_last_bar`（intraday） | 每 5 分钟前进 |
 | ④ 条件满足吗 | 查**历史触发频率**（不是"今天有没有"） | 稀疏策略 2 小时 0 目标**很正常**（实测概率 → `references\加密实盘.md` §9） |
-| ⑤ 被挡了吗 | 日志 `下单 {...}` / 台账 `risk_events` / `<state>/liquidity.json` | 有目标但 `rejected>0` ⇒ 风控（**白名单口最常**：`R_SYMBOL`） |
+| ⑤ 被挡了吗 | 日志 `下单 {...}` 里的 **`rejected_codes`**（2026-10-31 起直接给原因码）/ 台账 `risk_events` / `<state>/liquidity.json` | 有目标但 `rejected>0` ⇒ 风控（**白名单口最常**：`R_SYMBOL`）；`DAILY_LOSS_HALT` 若 `equity==equity_cap 且 day_start>cap` = **假急停**（见陷阱集「权益有两个口径」） |
 | ⑥ 对账红吗 | `cat /srv/adata/state/crypto/reconcile.json` | `zero_anomaly:false` 会拖垮 H5；`engine` 字段应等于当前引擎 |
 
 🔴 **不要用"别的策略每天都有信号"推断这个坏了** —— 先算它自己的历史触发频率。

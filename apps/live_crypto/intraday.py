@@ -718,12 +718,20 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     n_orders_today = led.orders_today(_utc_date(now))
     allowed = frozenset(spec["symbols"])
     n_new = 0
+    # 🔴 两个权益口径**必须分开**（DEF-20261031-02，与 `executor.execute` 逐字同义）：
+    #    · `real_equity` = 真实权益 ⇒ 日亏急停基准（账户级风险）；
+    #    · `sizing_eq`   = 收口后的**下单基数** ⇒ 只用于仓位规模。
+    #    旧代码 AccountState 里塞的是原始权益、下注却用 sizing ⇒ 两侧口径不同源，
+    #    cap 一旦小于真实权益就恒定假急停（intraday 引擎当前没在跑，但形态同款）。
+    real_equity = float(acct["equity"])
+    sizing_eq = risk_mod.sizing_equity(real_equity, limits)
     # 🔴 轮级闸（DEF-20261027-17）：与 `executor.execute` 同一份实现、同一份语义。
     #    旧实现每候选重建 `AccountState` 再手工 `gross += notional` —— 与 executor 的
     #    "轮初拍一次不推进"正好是同一件事的两套写法，任一漏改就是静默不一致。
     gate = risk_mod.RoundGate(
         limits=limits,
-        state=risk_mod.AccountState(equity=acct["equity"], gross_notional=gross,
+        state=risk_mod.AccountState(equity=sizing_eq, real_equity=real_equity,
+                                   gross_notional=gross,
                                    day_start_equity=day_start,
                                    orders_today=n_orders_today, allowed_symbols=allowed))
     for c in accepted:
@@ -731,7 +739,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         if max_new_entries is not None and n_new >= max_new_entries:
             entries.append({"symbol": c["symbol"], "skipped": "本轮新开上限"})
             continue
-        notional = risk_mod.sizing_equity(acct["equity"], limits) * float(layer["weight"])
+        notional = sizing_eq * float(layer["weight"])
         price = float(bars_by_sym[c["symbol"]][-1]["c"])
         intent = risk_mod.OrderIntent(symbol=c["symbol"], side="BUY", notional=notional,
                                       reduce_only=False, leverage=float(layer["lev"]))

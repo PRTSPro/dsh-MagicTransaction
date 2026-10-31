@@ -27,6 +27,15 @@ r"""risk.py —— 加密实盘的**下单前风控闸门**（纯函数，无副
 4. **轮内必须随单推进**（2026-10-27 修，DEF-20261027-17）：`evaluate()` 是纯函数、只读快照，
    所以"一轮 N 单"必须用 [`RoundGate`] 逐单推进状态；直接对同一个 `AccountState` 反复
    `evaluate()` 会让 N 张单各自合法而合计越界。
+5. 🔴 **日亏两侧必须同源**（2026-10-31 修，DEF-20261031-02）：
+   **日亏急停是账户级风险，用「真实权益 vs 真实日初权益」判**；
+   `sizing_equity()`（`min(真实权益, equity_cap)`）**只用于仓位规模/敞口上限**。
+   混算（一侧截断、一侧不截断）会得出恒定假亏 —— 实测 `(5000-4444)/5000 = 11.12%` ⇒
+   账户没亏却 100% 停开仓（magic 引擎上线 3 天 0 成交、1438 条假风控事件）。
+   判据不是注释：`evaluate()` 会对口径不一致的 `AccountState` 直接拒单（`EQUITY_BASIS_MISMATCH`），
+   见 [`audit_equity_basis`]。
+6. **只停开仓、不阻止减仓**（同铁律 2）：口径判据也只拦开仓类 —— 急停/口径异常时，
+   止损平仓单必须仍然下得去（否则一道判据把风险敞口锁死）。
 
 用法：
 
@@ -60,6 +69,10 @@ R_DAILY_LOSS = "DAILY_LOSS_HALT"
 R_ORDER_COUNT = "ORDER_COUNT_EXCEEDED"
 #: 总敞口超上限（含本次新增）
 R_GROSS = "GROSS_EXCEEDED"
+#: **口径不一致**：日亏基准与下单基数不是同源权益（一侧被 `equity_cap` 截断、另一侧没有）
+#: —— DEF-20261031-02（2026-10-31）：混算会得出恒定假亏（真实 5000 / cap 4444 ⇒ 假亏 11.12%），
+#:    账户一分钱没亏却 100% 停开仓。见 `audit_equity_basis()`。
+R_EQUITY_BASIS = "EQUITY_BASIS_MISMATCH"
 
 
 @dataclass(frozen=True)
@@ -198,7 +211,16 @@ def load_limits_for_trading(binance_env: str | None = None,
 
 @dataclass(frozen=True)
 class AccountState:
-    """账户读数（来自交易所真值，不是本地估算 —— 对账前置）。"""
+    """账户读数（来自交易所真值，不是本地估算 —— 对账前置）。
+
+    ## 两个权益字段**不是同义词**（DEF-20261031-02）
+
+    * `equity` = **下单基数**，必须已按 `sizing_equity()` 收口（= `min(真实权益, equity_cap)`）
+      ⇒ 只用于**仓位规模**（目标名义 = equity × 权重）与**敞口上限**（`max_gross_ratio × equity`）。
+    * `real_equity` = **账户真实权益**（未截断）⇒ 只用于**账户级风险**：日亏急停。
+    * 缺 `real_equity` 时 `risk_equity` 回落到 `equity`（向后兼容）；但只要出现"cap 已截断"
+      的形态就会判 `EQUITY_BASIS_MISMATCH`（见 `audit_equity_basis`），不静默混算。
+    """
 
     equity: float
     gross_notional: float = 0.0
@@ -206,6 +228,13 @@ class AccountState:
     orders_today: int = 0
     #: 流动性前 N 白名单（空集 = 没算出白名单 ⇒ 全部拒，fail-closed）
     allowed_symbols: frozenset[str] = frozenset()
+    #: 账户**真实权益**（不截断）。下单路径必须给；只读/离线路径可省（见类注释）。
+    real_equity: float | None = None
+
+    @property
+    def risk_equity(self) -> float:
+        """账户级风险（日亏）用的权益：**真实权益**优先，缺省回落 `equity`。"""
+        return float(self.equity if self.real_equity is None else self.real_equity)
 
 
 @dataclass(frozen=True)
@@ -261,11 +290,61 @@ def _finite(x) -> bool:
     return not (math.isnan(v) or math.isinf(v))
 
 
+def audit_equity_basis(acct: "AccountState", limits: "RiskLimits") -> str | None:
+    """**口径一致性判据**（DEF-20261031-02，2026-10-31）：日亏基准与下单基数必须同源。
+
+    返回 `None` = 一致；返回字符串 = 不一致的**人读原因**（`evaluate()` 会把它变成
+    `EQUITY_BASIS_MISMATCH` 拒单，并随 `risk_events` 落台账 + 进轮明细的 code 计数）。
+
+    ## 这条判据防的是什么（不是注释，会**判红**）
+
+    `sizing_equity()` 把下单基数**截断**到 `equity_cap`，而日初权益来自台账（原始值、不截断）。
+    两侧混算会得出 `(5000-4444)/5000 = 11.12%` 这种**恒定假亏**：账户一分钱没亏，
+    急停却永不解除（两个数都冻结）⇒ 2026-10-28 到 10-31 的 magic 引擎 100% 停开仓、
+    0 成交、1438 条假风控事件。
+
+    ## 三条检查
+
+    1. 给了 `real_equity` ⇒ `equity` 必须等于 `sizing_equity(real_equity)`；
+       不等说明"下单基数"又分裂成第二套算法（历史病：三颗引擎各写一遍）。
+    2. 没给 `real_equity`，但 `equity` 恰好等于 `equity_cap` 且 `day_start_equity > cap`
+       ⇒ **无法排除**"下单基数被截断"（正是事故形态）⇒ 判红：调用方必须显式给真实权益。
+       （没有这条，任何人把调用点改回旧写法都会静默复活假急停。）
+    3. `equity_cap <= 0`（不设上限）⇒ 不存在截断，无需判。
+
+    ⚠️ 判据只拦**开仓类**（`evaluate()` 里放在"净减敞口绕过"之后）—— 口径异常时止损/平仓
+    仍必须下得去。
+    """
+    eq = float(acct.equity or 0.0)
+    ds = float(getattr(acct, "day_start_equity", 0.0) or 0.0)
+    cap = float(getattr(limits, "equity_cap", 0.0) or 0.0)
+    eps = 1e-9
+    real = getattr(acct, "real_equity", None)
+    if real is not None:
+        # ① 下单基数必须 = min(真实权益, cap)：否则"按哪个权益算仓位"又分叉了
+        want = sizing_equity(float(real), limits)
+        if abs(eq - want) > max(1e-6, abs(want) * 1e-9):
+            return (f"下单基数 {eq:.2f} ≠ sizing_equity(真实权益 {float(real):.2f}, "
+                    f"cap {cap:g}) = {want:.2f} ⇒ 两侧口径不同源（先修调用点）")
+        return None
+    if cap <= 0:
+        return None
+    if abs(eq - cap) <= eps and ds > cap + eps:
+        # ② 事故形态：日初权益高于 cap，而"基数"恰好卡在 cap 上 ⇒ 无法排除被截断
+        return (f"日初权益 {ds:.2f} > equity_cap {cap:g} 且下单基数 {eq:.2f} = cap ⇒ "
+                f"无法排除基数被截断；日亏必须用**真实权益**判"
+                f"（给 AccountState.real_equity，不要拿截断值与原始值相减）")
+    return None
+
+
 def evaluate(intent: OrderIntent, acct: AccountState, lim: RiskLimits | None = None) -> Decision:
     """判一条意向单。**纯函数**：不读盘、不联网、不写台账。"""
     lim = lim or RiskLimits()
     snap = {
         "equity": acct.equity,
+        # 🔴 台账证据必须能回答"用的是哪个权益"（DEF-20261031-02）：两个口径都落盘。
+        "real_equity": acct.real_equity,
+        "risk_equity": acct.risk_equity,
         "gross_notional": acct.gross_notional,
         "day_start_equity": acct.day_start_equity,
         "orders_today": acct.orders_today,
@@ -307,6 +386,12 @@ def evaluate(intent: OrderIntent, acct: AccountState, lim: RiskLimits | None = N
     if expo < 0:
         return Decision(True, "OK", f"净减敞口 {expo:.2f}：绕过开仓类限额", snap)
 
+    # 🔴 口径判据（DEF-20261031-02）放在**开仓类闸门之前**：口径不一致时先判它，
+    #    而不是让它伪装成"日亏 11.12%"（那是同一条假象，只是更难查）。
+    basis_bad = audit_equity_basis(acct, lim)
+    if basis_bad:
+        return Decision(False, R_EQUITY_BASIS, basis_bad, snap)
+
     if float(intent.leverage) > lim.max_leverage + 1e-12:
         return Decision(False, R_LEVERAGE,
                         f"杠杆 {intent.leverage} > 上限 {lim.max_leverage}", snap)
@@ -314,12 +399,17 @@ def evaluate(intent: OrderIntent, acct: AccountState, lim: RiskLimits | None = N
         return Decision(False, R_NOTIONAL,
                         f"单笔名义 {intent.notional:.2f} > 上限 {lim.max_notional:.2f}", snap)
 
-    # 日亏急停：以**日初权益**为基准（不是历史峰值 —— 那是回撤，另一条线）
+    # 日亏急停：以**日初权益**为基准（不是历史峰值 —— 那是回撤，另一条线），
+    # 且**两侧都用真实权益**（DEF-20261031-02）：`equity` 是截断后的下单基数，
+    # 拿它跟未截断的日初权益相减 = 凭空造出 `1 - cap/真实权益` 的假亏，且永不解除。
+    real_eq = acct.risk_equity
     if acct.day_start_equity and _finite(acct.day_start_equity) and acct.day_start_equity > 0:
-        loss = (float(acct.day_start_equity) - equity) / float(acct.day_start_equity)
+        loss = (float(acct.day_start_equity) - real_eq) / float(acct.day_start_equity)
         if loss >= lim.daily_loss_halt - 1e-12:
             return Decision(False, R_DAILY_LOSS,
-                            f"日亏 {loss:.2%} ≥ 阈值 {lim.daily_loss_halt:.2%} ⇒ 停开仓", snap)
+                            f"日亏 {loss:.2%} ≥ 阈值 {lim.daily_loss_halt:.2%} ⇒ 停开仓"
+                            f"（真实权益 {real_eq:.2f} vs 日初 {float(acct.day_start_equity):.2f}）",
+                            snap)
     else:
         # 日初权益不可用 ⇒ 无法判日亏 ⇒ fail-closed 停开仓（不许"默认没亏"）
         return Decision(False, R_INPUT_INVALID,

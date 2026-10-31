@@ -210,13 +210,14 @@ def test_map_targets():
 class _FakeClient:
     """最小 fake：够 `execute()` 走完一遍，不联网。"""
 
-    def __init__(self) -> None:
+    def __init__(self, equity: float = 10_000.0) -> None:
         self.placed: list[dict] = []
+        self.equity = float(equity)
         self._next_id = 1000
 
     def account(self):
-        return {"totalMarginBalance": "10000", "totalWalletBalance": "10000",
-                "availableBalance": "10000", "totalUnrealizedProfit": "0"}
+        return {"totalMarginBalance": str(self.equity), "totalWalletBalance": str(self.equity),
+                "availableBalance": str(self.equity), "totalUnrealizedProfit": "0"}
 
     def position_risk(self, symbol=None):
         return []
@@ -303,6 +304,50 @@ def test_round_gate_via_execute():
         chk("C9 当日笔数=2（轮内真的累加）", led.orders_today(today), 2)
 
 
+def test_equity_basis_end_to_end():
+    """DEF-20261031-02 端到端：`execute()` 的日亏基准与下单基数必须同源。
+
+    事故形态（服务器实测）：真实权益 5000、`ADATA_RISK_EQUITY_CAP=4444`、日初权益 5000。
+    旧实现把 sizing 后的 4444 当权益、与未截断的 5000 相减 ⇒ 假亏 11.12% ⇒ 每张开仓单被拒。
+    本用例走**与生产同一条路径**（fake 交易所 + 临时台账），改回旧实现必红。
+    """
+    print("=== H 日亏两侧同源（DEF-20261031-02）：execute() 端到端 ===")
+    import tempfile
+
+    from live_crypto.executor import execute
+    from live_crypto.ledger import Ledger
+
+    today = time.strftime("%Y%m%d")
+    lim = R.RiskLimits(equity_cap=4_444.0, max_notional=4_444.0, max_gross_ratio=3.8,
+                       max_leverage=2.0, daily_loss_halt=0.05)
+    plan = [{"symbol": "OGNUSDT", "action": "order", "side": "BUY", "notional": 555.5,
+             "reduce_only": False, "exposure_delta": 555.5, "price": 0.5}]
+    syms = frozenset({"OGNUSDT"})
+
+    def _run(cli, d):
+        led = Ledger(Path(d) / "ledger.duckdb")
+        # 日初权益 = 台账当天首条（真实值 5000，**不截断**）—— 生产里由引擎每轮写心跳
+        led.snapshot_account(equity=5000.0, wallet=5000.0, available=5000.0,
+                             unrealized=0.0, margin_used=0.0, positions=[])
+        return execute(plan, client=cli, ledger=led, limits=lim, utc_date=today,
+                       allowed_symbols=syms, round_tag="000000"), led
+
+    with tempfile.TemporaryDirectory() as d:                     # 正例：未亏损
+        r, _ = _run(_FakeClient(equity=5000.0), d)
+        chk("H1 真实 5000 / cap 4444 / 日初 5000 ⇒ 拒单为空（旧口径必 DAILY_LOSS_HALT）",
+            [x.get("code") for x in r.rejected], [])
+        chk("H2 单真的下出去了", len(r.placed), 1)
+
+    with tempfile.TemporaryDirectory() as d:                     # 负例：真亏 6%
+        cli = _FakeClient(equity=4700.0)
+        r, _ = _run(cli, d)
+        chk("H3 真亏 6%（4700 vs 日初 5000）⇒ 仍被 DAILY_LOSS 拒",
+            [x.get("code") for x in r.rejected], [R.R_DAILY_LOSS])
+        chk("H4 真亏时一单不发", len(r.placed), 0)
+        chk("H5 拒单原因进摘要（code 计数，不必再翻台账）",
+            r.summary().get("rejected_codes"), {R.R_DAILY_LOSS: 1})
+
+
 def test_three_entries_refuse_live_intraday_profile():
     """DEF-20261027-20 验收原文：daily / intraday / magic **三条入口**都必须 raise。
 
@@ -353,6 +398,7 @@ def main() -> int:
     test_three_entries_refuse_live_intraday_profile()
     test_map_targets()
     test_cid_unique_across_rounds()
+    test_equity_basis_end_to_end()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 

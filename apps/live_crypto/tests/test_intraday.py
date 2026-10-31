@@ -483,5 +483,60 @@ try:
 except ImportError as e:                    # 容器外可能路径不同 —— 显式报出来
     chk_true(f"make_bucket 不可用：{e}", False)
 
+# ───────────────────── S12：日亏两侧同源（DEF-20261031-02）─────────────────────
+print("=== S12 日亏基准与下单基数同源（DEF-20261031-02）===")
+# 事故形态：真实权益 5000、equity_cap 4444 ⇒ 下单基数 4444，日初权益 5000（台账原始值）。
+# 旧实现 AccountState.equity = 原始权益、下注用 sizing ⇒ 混算 (5000-4444)/5000 = 假亏 11.12%
+# ⇒ 每张开仓单被 R_DAILY_LOSS 拒（服务器实测 1438 条假风控事件、3 天 0 成交）。
+# 本组走 `run_round` 生产同款路径（fake 交易所 + 临时台账），改回旧实现必红。
+_old_cap = os.environ.get("ADATA_RISK_EQUITY_CAP")
+try:
+    os.environ["ADATA_RISK_EQUITY_CAP"] = "4444"
+
+    tmp12 = Path(tempfile.mkdtemp(prefix="intraday_basis_"))
+    led12 = I.led_mod.Ledger(tmp12 / "ledger.duckdb")
+    fake12 = FakeClient({"AAAUSDT": 97.0}, equity=5_000.0)
+    r12 = I.run_round(env="testnet", dry_run=False, state=tmp12,
+                      bars_override={"AAAUSDT": bars40[:31]}, spec_override=SPEC,
+                      ledger_obj=led12, client=fake12, reconcile_on=False,
+                      now_ms=bars40[30]["ct"] + 1000)
+    chk("S12a 真实 5000 / cap 4444 / 日初 5000 ⇒ 没有风控拒单（旧口径必 DAILY_LOSS_HALT）",
+        sorted({e.get("rejected") for e in r12["entries"] if e.get("rejected")}), [])
+    chk("S12b 真下了一笔单", len(fake12.orders), 1)
+
+    # 负例（防"修成永不触发"）：日初 5000、真实权益真跌到 4700 ⇒ 6% ≥ 5% 必须拦
+    tmp12b = Path(tempfile.mkdtemp(prefix="intraday_basis_b_"))
+    led12b = I.led_mod.Ledger(tmp12b / "ledger.duckdb")
+    led12b.snapshot_account(equity=5_000.0, wallet=5_000.0, available=5_000.0,
+                            unrealized=0.0, margin_used=0.0, positions=[])
+    fake12b = FakeClient({"AAAUSDT": 97.0}, equity=4_700.0)
+    r12b = I.run_round(env="testnet", dry_run=False, state=tmp12b,
+                       bars_override={"AAAUSDT": bars40[:31]}, spec_override=SPEC,
+                       ledger_obj=led12b, client=fake12b, reconcile_on=False,
+                       now_ms=bars40[30]["ct"] + 1000)
+    chk("S12c 真亏 6% ⇒ 被 DAILY_LOSS_HALT 拒",
+        [e.get("rejected") for e in r12b["entries"] if e.get("rejected")], ["DAILY_LOSS_HALT"])
+    chk("S12d 真亏一单不发", len(fake12b.orders), 0)
+
+    # 敞口上限必须用**下单基数**（sizing 口径，与 executor 一致）—— 这是"三处必须一致"的机械判据：
+    # gross 15000 + 新单 1999.8 = 16999.8 > 3.8×4444 = 16887.2 ⇒ 必须拒；
+    # 若 AccountState 里塞回原始权益 5000（旧写法），上限 = 19000 ⇒ 会**错误放行**（本用例变红）。
+    tmp12c = Path(tempfile.mkdtemp(prefix="intraday_basis_c_"))
+    led12c = I.led_mod.Ledger(tmp12c / "ledger.duckdb")
+    fake12c = FakeClient({"AAAUSDT": 97.0}, equity=5_000.0)
+    fake12c.position_risk = lambda: [{"symbol": "BBBUSDT", "positionAmt": "1",
+                                      "markPrice": "15000", "leverage": "3"}]
+    r12c = I.run_round(env="testnet", dry_run=False, state=tmp12c,
+                       bars_override={"AAAUSDT": bars40[:31]}, spec_override=SPEC,
+                       ledger_obj=led12c, client=fake12c, reconcile_on=False,
+                       now_ms=bars40[30]["ct"] + 1000)
+    chk("S12e 敞口上限按 sizing 基数算（16999.8 > 3.8×4444 ⇒ GROSS_EXCEEDED）",
+        [e.get("rejected") for e in r12c["entries"] if e.get("rejected")], ["GROSS_EXCEEDED"])
+finally:
+    if _old_cap is None:
+        os.environ.pop("ADATA_RISK_EQUITY_CAP", None)
+    else:
+        os.environ["ADATA_RISK_EQUITY_CAP"] = _old_cap
+
 print(f"=== {_pass} PASS / {_fail} FAIL ===")
 sys.exit(1 if _fail else 0)

@@ -20,7 +20,7 @@ r"""selfcheck.py —— 加密实盘的**运行体检**（一条命令回答"策
 | **C4 卡仓** | 没有 `status='open'` 且已过 `planned_exit_ms + 2根` 的事件 | **到期了没平掉**（10-24 事故正是这个） |
 | **C5 下单失败** | 最近 24h `orders.status='ERROR'` 计数 | 下单被拒在反复重试 |
 | **C6 风控事件** | 最近 24h `risk_events` 计数（只报告不判红） | 有单被风控挡住 |
-| **C7 信号未落单** | 最近 30 轮里"有目标却 0 下单"且 exec 开着 | 策略算出目标但引擎没落地（10-24 那类静默失败） |
+| **C7 信号未落单** | 最近 30 轮里**计划要下单（`planned>0`）却 0 落单**且 exec 开着 | 策略算出目标但引擎没落地（10-24 那类静默失败）。🔴 2026-10-31 改口径：旧口径 `targets>0` 恒真（`map_targets` 对 `signal=0` 也写 0.0 ⇒ 恒 40）⇒ 稳态常红；现按 `planned` 判，旧格式跳过、最新交易轮缺 `planned` 判红 |
 | **C8 持仓在白名单外**（2026-10-27 加，**只报不拦**） | 最新持仓快照里 `amt≠0` 的标的是否都在 `<state>/liquidity.json` 的 narrowed 白名单内 | 标的掉出白名单 ⇒ **平仓单会被 R_SYMBOL 拒**（老板 2026-10-27 选"保持 fail-closed + 只报警"） |
 | **C9 bars 缓存覆盖**（2026-10-27 加；2026-10-28 按周期） | `bars_cache.stats()`：判据随**活跃策略周期**（5m/layer_event ⇒ 完整 4h 桶 ≥ 60；其它 ⇒ bar 根数 ≥ min_bars），且水位落后 ≤ 2 根本周期 bar | 窗口不够 ⇒ 策略 4h 腿口径失真（DEF-20261027-14，magic 引擎专用） |
 
@@ -281,7 +281,7 @@ def _c7_lookback() -> int:
 
 
 def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool, str]:
-    """C7：最近 `lookback` 轮里，**出现过目标>0 却一单没下**（且 exec 开着）⇒ 红。
+    """C7：最近 `lookback` 轮里**计划层想下单（`planned>0`）却一单没落**（且 exec 开着）⇒ 红。
 
     ## 这条判的是哪类病（老板 2026-10-27 令）
 
@@ -293,11 +293,22 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
     数据源 = `<state>/magic_rounds.jsonl`（`magic.py` 每轮落一条明细；
     台账 `runs` 按天去重，回答不了这个问题）。
 
-    判红条件（三条同时成立）：
-      ① `targets > 0`（策略确实算出了目标）；
-      ② `placed == 0`（一单没下）；
-      ③ `exec_on == true` 且 `dry == false`（不是"只算不下"的安全态）。
-    `rejected`/`failed` 只用于**说清原因**，不参与判定 —— 目标是"没落地"这件事本身。
+    ## 🔴 判红口径（2026-10-31 改，老板批准；与 DEF-20261031-02 同批）
+
+    旧口径是 `targets > 0 且 placed == 0` ⇒ **健康稳态下必然常红**（狼来了）：
+    `targets` = `map_targets()` 返回的字典长度，而策略对 `signal=0` 也写 `0.0`
+    ⇒ 它**恒等于 40**（"策略有话要说"≠"本轮要下单"）；而持仓已在目标附近时
+    `plan_orders` 只产出 `skip(within_deadband)`，本轮本来就无单可下。
+    实测 2026-10-31T07:52:16 轮：`targets=40 / planned=0 / placed=0 / rejected=0 / skipped=40`。
+
+    新口径（真正的静默失败形态 = **计划层想下、执行层没落**）：
+
+      ① 判红：`planned > 0` 且 `placed == 0` 且 `exec_on` 且非 `dry`；
+      ② **旧格式轮次**（明细里没有 `planned` 键）⇒ **跳过**：既不判红，也不计入"已落单"；
+      ③ **最新一个交易轮次**（`targets>0` / `exec_on` / 非 dry）若缺 `planned` 键 ⇒ **判红**
+         （「明细缺 planned 字段 ⇒ 无法判定」，**防写出方静默回退**）。
+         ⚠️ 不要"缺字段一律判红"——那会让旧明细把 C7 空红一整个窗口（~2.5 小时）。
+      ④ `rejected` / `failed` 只用于**说清原因**，不参与判定（目标是"没落地"这件事本身）。
     """
     path = state_dir / "magic_rounds.jsonl"
     if not path.exists():
@@ -312,24 +323,58 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
     except Exception as e:                                # noqa: BLE001
         return False, f"magic_rounds.jsonl 读不懂：{type(e).__name__}: {str(e)[:60]}"
 
-    bad = []
+    def _is_trading_round(r: dict) -> bool:
+        """会真下单的轮次（有目标 + exec 开着 + 非 dry）。"""
+        return (int(r.get("targets") or 0) > 0 and bool(r.get("exec_on"))
+                and not r.get("dry"))
+
+    def _planned(r: dict) -> int | None:
+        """本轮计划层想下几单；`None` = 旧格式（无 `planned` 键）或值不可解 ⇒ 无法判定。"""
+        if "planned" not in r or r.get("planned") is None:
+            return None
+        try:
+            return int(r["planned"])
+        except (TypeError, ValueError):
+            return None
+
+    # ③ 最新一个**交易轮次**缺 planned ⇒ 判红（防写出方回退；旧明细不至于把整个窗口空红）
+    latest_trading = next((r for r in reversed(recs) if _is_trading_round(r)), None)
+    if latest_trading is not None and "planned" not in latest_trading:
+        return False, (f"最新一轮交易明细 {latest_trading.get('ts')} **缺 planned 字段** ⇒ "
+                       f"无法判定「计划下单」几笔（防写出方回退：确认部署版本含 "
+                       f"magic.py 的 planned 字段）")
+
+    bad: list[dict] = []
+    n_planned_rounds = 0        # planned>0 的轮次数（"计划要下单"）
+    n_placed_rounds = 0         # planned>0 且真的落单的轮次数
+    n_old = 0                   # 旧格式（无 planned）跳过的轮次数
     for r in recs:
-        if int(r.get("targets") or 0) <= 0:
+        if not _is_trading_round(r):
             continue
+        p = _planned(r)
+        if p is None:                 # ② 旧格式 ⇒ 跳过，不判红、不计入"已落单"
+            n_old += 1
+            continue
+        if p <= 0:                    # 本轮计划层无事可做（持仓已在目标附近）⇒ 正常
+            continue
+        n_planned_rounds += 1
         if int(r.get("placed") or 0) > 0:
-            continue
-        if not r.get("exec_on") or r.get("dry"):
-            continue
-        bad.append(r)
+            n_placed_rounds += 1
+        else:
+            bad.append(r)
 
     if not bad:
-        n_with_sig = sum(1 for r in recs if int(r.get("targets") or 0) > 0)
-        return True, (f"最近 {len(recs)} 轮：有信号 {n_with_sig} 轮，均已落单或属只算不下"
-                      if recs else "无明细")
+        tail = f"，旧格式跳过 {n_old} 轮（无 planned 字段）" if n_old else ""
+        return True, (f"最近 {len(recs)} 轮：计划下单 {n_planned_rounds} 轮 / 已落单 "
+                      f"{n_placed_rounds} 轮{tail}" if recs else "无明细")
     r = bad[-1]
-    return False, (f"最近 {len(recs)} 轮里有 {len(bad)} 轮「有目标但 0 下单」"
-                   f"（最近一次 {r.get('ts')}：目标 {r.get('targets')} 只、"
-                   f"placed=0、rejected={r.get('rejected')}、failed={r.get('failed')}）")
+    # 拒单原因码（DEF-20261031-02 起 `magic_rounds.jsonl` 里有）—— 让"为什么没下单"一眼可见，
+    # 不必再兜 selfcheck → rounds → risk_events 三步。
+    codes = r.get("rejected_codes") or {}
+    why = "、".join(f"{k}×{v}" for k, v in list(codes.items())[:4]) if codes else "旧版明细无 code"
+    return False, (f"最近 {len(recs)} 轮里有 {len(bad)} 轮「计划下单但 0 落单」"
+                   f"（最近一次 {r.get('ts')}：planned={r.get('planned')}、placed=0、"
+                   f"rejected={r.get('rejected')}[{why}]、failed={r.get('failed')}）")
 
 
 def _check_bars_cache(state_dir: Path) -> tuple[bool, str]:

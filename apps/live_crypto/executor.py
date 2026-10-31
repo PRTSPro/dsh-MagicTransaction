@@ -57,6 +57,16 @@ class ExecResult:
         d = {"placed": len(self.placed), "rejected": len(self.rejected),
              "failed": len(self.failed), "skipped": len(self.skipped),
              "seconds": round(self.seconds, 2)}
+        # 🔴 拒单**原因**必须进摘要（DEF-20261031-02，2026-10-31 补）：
+        #    旧摘要只有 `rejected: 4`，查"为什么没下单"要兜三步
+        #    （selfcheck → magic_rounds → risk_events）—— 而这次事故的答案就在 code 里。
+        #    4 条腿全被同一条假急停拒 => 这里直接看得见 `DAILY_LOSS_HALT: 4`。
+        codes: dict[str, int] = {}
+        for r in self.rejected:
+            k = str(r.get("code") or "UNKNOWN")
+            codes[k] = codes.get(k, 0) + 1
+        if codes:
+            d["rejected_codes"] = dict(sorted(codes.items(), key=lambda kv: -kv[1]))
         # 「持有但没有任何目标」的标的数（DEF-20261027-22）：>0 说明本轮**看不清**这些仓位，
         # 是数据/策略异常的信号，**必须能被判据看见**（不是 quietly skip）。
         nt = sum(1 for s in self.skipped if s.get("reason") == "no_target")
@@ -274,7 +284,13 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
     # 🔴 权益**只有一处实现**（`account.account_snapshot`）：读不到可信权益会抛，
     #    由调用方转成早退 —— 绝不让"权益 0 ⇒ 每张差额单都是全部卖出"这条面成立。
     acct = account_snapshot(client)
-    equity = risk_mod.sizing_equity(acct["equity"], limits)   # 🔴 与 plan_orders 同一收口
+    # 🔴 两个权益口径**必须分开**（DEF-20261031-02，2026-10-31）：
+    #    · `real_equity` = 账户真实权益 ⇒ 日亏急停的基准（账户级风险，与下单基数无关）；
+    #    · `equity`      = `sizing_equity()` 收口后的**下单基数** ⇒ 只用于仓位规模。
+    #    旧代码只把 sizing 口径给了风控、日初权益仍用原始值 ⇒ (5000-4444)/5000 = 假亏 11.12%，
+    #    账户一分钱没亏却每轮 100% 停开仓（1438 条假风控事件、magic 引擎 3 天 0 成交）。
+    real_equity = float(acct["equity"])
+    equity = risk_mod.sizing_equity(real_equity, limits)   # 🔴 与 plan_orders 同一收口
     positions_live = client.position_risk()
     gross = sum(abs(float(p.get("positionAmt") or 0) * float(p.get("markPrice") or 0))
                 for p in positions_live)
@@ -304,7 +320,8 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
     gate = risk_mod.RoundGate(
         limits=limits,
         state=risk_mod.AccountState(
-            equity=equity, gross_notional=gross, day_start_equity=day_start,
+            equity=equity, real_equity=real_equity, gross_notional=gross,
+            day_start_equity=day_start,
             orders_today=ledger.orders_today(utc_date),
             allowed_symbols=allowed,
         ))

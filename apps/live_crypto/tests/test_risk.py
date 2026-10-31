@@ -121,5 +121,60 @@ d = R.evaluate(intent(), acct())
 chk("快照含 equity", d.snapshot.get("equity"), 10_000.0)
 chk("快照含限额", d.snapshot["limits"]["max_notional"], 2_000.0)
 
+# ⑬ 日亏两侧同源（DEF-20261031-02，2026-10-31）
+#    事故形态：真实权益 5000、equity_cap 4444 ⇒ 下单基数被截断成 4444，
+#    而日初权益是台账里的原始值 5000 ⇒ 旧口径恒定算出 (5000-4444)/5000 = 11.12% 假亏，
+#    账户一分钱没亏却 100% 停开仓（magic 引擎 3 天 0 成交、1438 条假风控事件）。
+#    🔴 本组用例全部**改回旧实现必红**：⑬1 会变 R_DAILY_LOSS、⑬4/⑬5 会变 R_DAILY_LOSS/OK。
+_CAP = 4_444.0
+lim_cap = R.RiskLimits(equity_cap=_CAP)
+
+
+def acct_cap(**kw) -> R.AccountState:
+    """下单路径的**正确**构造方式：equity = sizing_equity(真实权益)，real_equity = 真实权益。"""
+    base = dict(equity=R.sizing_equity(5_000.0, lim_cap), real_equity=5_000.0,
+                gross_notional=0.0, day_start_equity=5_000.0, orders_today=0,
+                allowed_symbols=SYMS)
+    base.update(kw)
+    return R.AccountState(**base)
+
+
+d = R.evaluate(intent(notional=555.5), acct_cap(), lim_cap)
+chk("⑬1 cap 截断但账户未亏 ⇒ 必须 OK（旧口径假亏 11.12%）", (d.ok, d.code), (True, "OK"))
+chk("⑬2 快照同时记两个口径（台账可复算）",
+    (d.snapshot.get("equity"), d.snapshot.get("real_equity")), (_CAP, 5_000.0))
+
+# 负例（防"修成永不触发"）：真亏 6% 仍必须拦
+d = R.evaluate(intent(notional=555.5),
+               acct_cap(equity=R.sizing_equity(4_700.0, lim_cap), real_equity=4_700.0), lim_cap)
+chk("⑬3 真亏 6%（true 4700 / 日初 5000）仍 DAILY_LOSS", d.code, R.R_DAILY_LOSS)
+# 真实权益**低于** cap 时，sizing 就是真实权益 ⇒ 亏损照样拦得住（截断不掩盖真亏）
+d = R.evaluate(intent(notional=555.5),
+               acct_cap(equity=R.sizing_equity(4_400.0, lim_cap), real_equity=4_400.0), lim_cap)
+chk("⑬4 真亏 12%（低于 cap）仍 DAILY_LOSS", d.code, R.R_DAILY_LOSS)
+# 4.9% 放行（边界另一侧）
+d = R.evaluate(intent(notional=555.5),
+               acct_cap(equity=R.sizing_equity(4_755.0, lim_cap), real_equity=4_755.0), lim_cap)
+chk("⑬5 真亏 4.9% 放行", (d.ok, d.code), (True, "OK"))
+
+# 防复发判据：口径不一致必须**判红**（不是假亏、不是放行）
+d = R.evaluate(intent(notional=555.5),
+               R.AccountState(equity=_CAP, gross_notional=0.0, day_start_equity=5_000.0,
+                              orders_today=0, allowed_symbols=SYMS), lim_cap)
+chk("⑬6 旧形态（sizing 卡在 cap、日初高于 cap、未给 real_equity）⇒ EQUITY_BASIS_MISMATCH",
+    d.code, R.R_EQUITY_BASIS)
+d = R.evaluate(intent(notional=555.5), acct_cap(equity=5_000.0), lim_cap)
+chk("⑬7 给了 real_equity 但下单基数没走 sizing 收口 ⇒ 也判红", d.code, R.R_EQUITY_BASIS)
+# 口径异常只停开仓：止损/平仓单必须仍然下得去（否则判据把敞口锁死）
+d = R.evaluate(intent(reduce_only=True, notional=5_000.0),
+               R.AccountState(equity=_CAP, gross_notional=5_000.0, day_start_equity=5_000.0,
+                              orders_today=0, allowed_symbols=SYMS), lim_cap)
+chk("⑬8 口径异常时减仓仍放行", (d.ok, d.code), (True, "OK"))
+# 不设上限（cap<=0）不存在截断 ⇒ 不误伤
+d = R.evaluate(intent(), R.AccountState(equity=10_000.0, day_start_equity=10_000.0,
+                                        orders_today=0, allowed_symbols=SYMS),
+               R.RiskLimits(equity_cap=0.0))
+chk("⑬9 cap<=0 时不判口径（老行为不变）", (d.ok, d.code), (True, "OK"))
+
 print(f"=== {_pass} PASS / {_fail} FAIL ===")
 sys.exit(1 if _fail else 0)

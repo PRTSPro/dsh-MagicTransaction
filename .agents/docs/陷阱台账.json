@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-10-30",
+ "seeded_at": "2026-10-31",
  "entries": {
   "0c3b3ffb5923": {
    "title": "已知陷阱（历史踩过，勿重蹈）",
@@ -2760,6 +2760,46 @@
    "judge": "工作区/加密历史回补_20261019/_night_backfill.py::worker",
    "review_due": "2027-01-30",
    "note": "实测同一轮 land 由 1 单元/轮 变 25 单元/200s"
+  },
+  "ab401389a588": {
+   "title": "🚨 权益有**两个口径**：日亏拿\"截断后的下单基数\"减\"原始日初权益\" ⇒ 恒定假急停（2026-10-31 实测，DEF-20261031-02）",
+   "line": 2670,
+   "kind": "header",
+   "status": "FIXED",
+   "carrier": "apps/live_crypto/risk.py（real_equity / audit_equity_basis）+ 实盘容器化.md §9.10",
+   "judge": "apps/live_crypto/tests/test_risk.py::⑬1~⑬9",
+   "review_due": "2027-02-28",
+   "note": "DEF-20261031-02；同域回归：test_target_semantics.py::H1~H5 / test_intraday.py::S12a~e；运行时 risk.EQUITY_BASIS_MISMATCH"
+  },
+  "42cdbac6e912": {
+   "title": "**账户级风险（日亏急停）** = 真实权益 vs 真实日初权益（与下单基数无关）；",
+   "line": 2688,
+   "kind": "entry",
+   "status": "FIXED",
+   "carrier": "apps/live_crypto/risk.py（real_equity / audit_equity_basis）+ 实盘容器化.md §9.10",
+   "judge": "apps/live_crypto/tests/test_risk.py::⑬1~⑬9",
+   "review_due": "2027-02-28",
+   "note": "DEF-20261031-02；同域回归：test_target_semantics.py::H1~H5 / test_intraday.py::S12a~e；运行时 risk.EQUITY_BASIS_MISMATCH"
+  },
+  "c6304e76c07b": {
+   "title": "**sizing 口径（`min(真实权益, equity_cap)`）** 只用于**仓位规模**与**敞口上限**；",
+   "line": 2689,
+   "kind": "entry",
+   "status": "FIXED",
+   "carrier": "apps/live_crypto/risk.py（real_equity / audit_equity_basis）+ 实盘容器化.md §9.10",
+   "judge": "apps/live_crypto/tests/test_risk.py::⑬1~⑬9",
+   "review_due": "2027-02-28",
+   "note": "DEF-20261031-02；同域回归：test_target_semantics.py::H1~H5 / test_intraday.py::S12a~e；运行时 risk.EQUITY_BASIS_MISMATCH"
+  },
+  "effee0d6342d": {
+   "title": "⚠️ **不要**\"两侧都截断\"：`equity_cap` 一旦下调（5000→4444）又会造出同款假急停。",
+   "line": 2690,
+   "kind": "entry",
+   "status": "FIXED",
+   "carrier": "apps/live_crypto/risk.py（real_equity / audit_equity_basis）+ 实盘容器化.md §9.10",
+   "judge": "apps/live_crypto/tests/test_risk.py::⑬1~⑬9",
+   "review_due": "2027-02-28",
+   "note": "DEF-20261031-02；同域回归：test_target_semantics.py::H1~H5 / test_intraday.py::S12a~e；运行时 risk.EQUITY_BASIS_MISMATCH"
   }
  }
 }

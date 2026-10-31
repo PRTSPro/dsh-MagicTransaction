@@ -420,7 +420,15 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                        allowed_symbols=allowed,
                        round_tag=time.strftime("%H%M%S", time.gmtime(cur_bar_ms / 1000))
                        if cur_bar_ms else None)
-        out["exec"] = {"summary": r.summary(), "placed": r.placed,
+        # 🔴 `planned`（2026-10-31 加）：**本轮计划层想下几单**。
+        #    没有它就分不清两种 `placed=0`：① 想下单但被拒（真故障）；
+        #    ② 持仓已在目标附近、本轮无事可做（稳态，`skipped=N`）。
+        #    C7 的判据当前用 `targets>0 且 placed==0` 判"有信号没落单"，
+        #    在 magic 稳态下会**恒红**（2026-10-31 实测 07:41:58 轮：targets=40 /
+        #    placed=0 / rejected=0 / skipped=40）—— 改判据属口径变更，需老板拍板；
+        #    这里只补数据，让"改不改、怎么改"有据可依。
+        out["exec"] = {"planned": sum(1 for p in plans if p.get("action") == "order"),
+                       "summary": r.summary(), "placed": r.placed,
                        "rejected": r.rejected, "failed": r.failed, "skipped": r.skipped}
     else:
         out["exec"] = {"note": "ADATA_CRYPTO_EXEC != on ⇒ 本轮不下单（只对账）"}
@@ -457,6 +465,22 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
 ROUND_LOG_MAX = 500
 
 
+def _codes(out: dict) -> dict:
+    """本轮风控/过滤器拒单的 **code 计数**（`{code: n}`，降序）。
+
+    优先取 `ExecResult.summary()` 里那份（唯一实现），没有就按 `rejected` 现算 ——
+    两条路算出来的东西必须一致，所以不各写一套聚合规则。
+    """
+    s = (out.get("exec") or {}).get("summary") or {}
+    if isinstance(s.get("rejected_codes"), dict) and s["rejected_codes"]:
+        return dict(s["rejected_codes"])
+    codes: dict[str, int] = {}
+    for r in ((out.get("exec") or {}).get("rejected") or []):
+        k = str(r.get("code") or "UNKNOWN")
+        codes[k] = codes.get(k, 0) + 1
+    return dict(sorted(codes.items(), key=lambda kv: -kv[1]))
+
+
 def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
                       exec_on: bool, dry_run: bool) -> None:
     """把本轮**关键指标**追加到 `<state>/magic_rounds.jsonl`（滚动保留 `ROUND_LOG_MAX` 条）。
@@ -468,7 +492,11 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
     踩过的病（10-24 那笔到期平仓连错 96 次、日志全绿）。
     ⇒ 每轮落一条明细，交给 `selfcheck` 的 **C7** 判。
 
-    字段刻意少而稳（只有能判死活的那些）：`ts/bar/targets/placed/rejected/failed/exec_on/dry`。
+    字段刻意少而稳（只有能判死活的那些）：`ts/bar/targets/planned/placed/rejected/failed/exec_on/dry`。
+    **2026-10-31 追加 `planned` / `rejected_codes` / `rejected_sample`**（DEF-20261031-02）：
+    只有 `rejected: 4` 时，人/判据都分不清是哪条风控挡的（那次 4 条腿全被假急停
+    `DAILY_LOSS_HALT` 拒掉，而数字上看不出与"没信号"的区别）；`planned=0` 则说明
+    **本轮计划层无事可做**（持仓已在目标附近），与"想下单却被拒"是两件完全不同的事。
 
     ## 2026-10-27 新增 `cache` 字段（DEF-20261027-14）
 
@@ -486,6 +514,16 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         "placed": len((out.get("exec") or {}).get("placed") or []),
         "rejected": len((out.get("exec") or {}).get("rejected") or []),
         "failed": len((out.get("exec") or {}).get("failed") or []),
+        # 计划层想下几单（见 `run_round` 里 `planned` 的注释）：区分"被拒"与"无事可做"。
+        "planned": (out.get("exec") or {}).get("planned"),
+        # 🔴 拒单**原因**（DEF-20261031-02，2026-10-31 补）：旧明细只有数字，
+        #    「有目标、placed=0、rejected=4」看不出是风控哪一条挡的（这次是假急停
+        #    `DAILY_LOSS_HALT`，明明白白写在 code 里却没人看得见）。
+        #    只给 code 计数 + 最多 3 条样本，保持文件小（滚动 500 条）。
+        "rejected_codes": _codes(out),
+        "rejected_sample": [{"symbol": r.get("symbol"), "code": r.get("code"),
+                             "reason": str(r.get("reason") or "")[:160]}
+                            for r in ((out.get("exec") or {}).get("rejected") or [])[:3]],
         "exec_on": bool(exec_on),
         "dry": bool(dry_run or not exec_on),
         "reconcile": ((out.get("reconcile") or {}).get("verdict")
