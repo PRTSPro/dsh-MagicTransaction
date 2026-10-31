@@ -20,6 +20,7 @@ from typing import Any
 from .errors import BadArgs, StrategyError
 from .loop import REVIEW_POINTS, STEPS, Loop
 from .pipeline import STRATEGY_EXE
+from .verdict import DEFAULT_BTC_SYMBOL
 
 SCHEMA = 1
 #: `--mode rolling` 的**实现状态**（缺陷单 DEF-20261022-05，2026-10-22 定）。
@@ -61,7 +62,7 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
                               [--crypto-anchor trial|prev]      # 加密/期货 的 manage 锚点
                               [--mode full|rolling|signal]      # ⚠ rolling 只是**目录标签**
                               [--bars lake] [--ind F] [--out-dir DIR] [--report-root DIR]
-                              [--no-report] [--json]
+                              [--no-report] [--json] [--json-out FILE]
       🔴 `--strategy` **相对路径也可用**（2026-10-26，DEF-20261025-03）：解析顺序 =
       ① 原样（绝对路径 / cwd 相对）→ ② 仓根 `E:\A-data` → ③ `E:\A-data\apps`
       → ④ `E:\A-data\apps\strategy`（包目录，`examples\…` 就在这一层）。
@@ -89,10 +90,35 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
       `工作区\回测\runs\<策略文件名>_<时刻>\`（**约定的临时目录**，可整体清理；
       DEF-20261022-15 修复前误落成工作区根的 `工作区\回测runs\`，已 1,600+ 目录/76GB）。
       正式交付目录 = `报告\回测\...`，两个不是一回事：metrics.json 的 `artifact_dir` 指**后者**。
+      🔴 `--end latest`（2026-10-31）：`--end` 收特殊值 `latest` = **库里最后一根 bar 的日期**
+      （加密查 `crypto.kline` / A股查 `biz.day_adj`，实测 0.4s）⇒ 老板说"回测到数据库最新"
+      就写 `--end latest`，不必先手动查水位（研发时那次为此多花 5 步/92 秒）。
+      🔴 `--json-out FILE`（2026-10-31）：把**纯 JSON 信封**写进文件（`json.load` 直接可读，
+      不受进度条/横幅污染）。`--json` 仍照旧往 stdout 打信封；两者可同时给。
+      ★ **可调参数全表**（解析器实际接受的全部旗标 —— 2026-10-31 补齐：此前 44 个里
+      **20 个没写进帮助**，实测导致 Agent 以为"加密成本开关不存在"而空转 13 步）：
+        · 加密成本/撮合：`--taker-rate` `--maker-rate` `--slippage` `--exit-fill`
+          （成本敏感性 = 用同一策略换这几个值再跑一次，**不要**用 `strategy stress`：
+          它重放走 `bars="lake2"`，**只支持 day 频**，5m 域直接 BadArgs）
+        · 杠杆/强平：`--leverage` `--notional-lev` `--leverage-brackets F` `--symbol-filters F`
+          `--liq-fee-rate` `--liq-fee-fallback` `--maint-tiers` `--liq-partial`
+          `--liq-partial-buffer` `--liq-trigger` `--liq-order|--liq-vs-fill-order`
+          `--violent-bar-threshold`
+        · 状态与中间件：`--emit-state DIR`（trades/positions/equity 三件套）
+          `--sizing-ref-rounds N` `--keep-inputs` `--bars-intraday lake[:5min|:15min|:30min]`
 
   回测结果归因（只读产物，不重跑；四步：持仓结构 / 逐日残差 / 权益极值 / 权重结构）
   python -m strategy diagnose --run <run目录> [--bars <bars.parquet>] [--top 10]
                               [--zombie-days 40] [--self-test] [--json]
+
+  ★ 回测交付读数（★ 跑完回测就该跑这一条：一次算完 交付五要素 + 老板三条线判定）
+  python -m strategy verdict --run <run目录> [--btc-symbol BTCUSDT|--no-btc]
+                             [--md <报告.md>] [--json-out <envelope.json>] [--json]
+      读 run 产物（metrics/run/equity_curve/benchmark_curve）→ 输出：窗口口径绩效 / 三条基准 /
+      **numeric 超额 pp** / beta / **beta 中性化年化 alpha（对同池 与 对 BTC，含 t 值）** /
+      分季度与月度 / 成本占比 / 「夏普≥1.00 · MDD≤20.41% · alpha≥12.57%」三判据 ⇒ 合格|不合格 /
+      没验证项清单。**只读，不重跑**；rc=0 = 读数算出（合不合格看 data.verdict，不是 rc）。
+      `--md` 落一页交付报告；`--json-out` 落**纯 JSON 信封**（可直接 json.load，不受进度条污染）。
 
   六道闸 checklist 体检（方法论判据可跑：缺闸/空实测/机械判据失败都能红）
   python -m strategy gates --strategy <策略文件> [--report-root 报告/回测] [--self-test] [--json]
@@ -779,7 +805,7 @@ def _resolve_strategy_path(raw: str) -> str:
 # 🔴 为什么不硬编码一份子命令帮助：那会与 `USAGE` 变成**两份真相**（本仓最贵的病）。
 #   这里从 `USAGE` **机械抽取**该子命令的用法块（含紧随的缩进说明行）+
 #   该块上方的中文标签行 ⇒ 改 USAGE 即改子命令帮助，**物理上不可能漂移**。
-KNOWN_SUBCOMMANDS = ("paper", "backtest", "diagnose", "gates", "sweep", "stress",
+KNOWN_SUBCOMMANDS = ("paper", "backtest", "verdict", "diagnose", "gates", "sweep", "stress",
                      "snapshot", "returns", "runs", "study", "verify", "loop", "mat")
 _TWO_WORD = ("loop", "runs", "study", "verify", "mat")
 
@@ -906,6 +932,8 @@ def main(argv: list[str] | None = None) -> int:
             return _diagnose(argv[1:], cmd, as_json)
         if argv and argv[0] == "gates":
             return _gates(argv[1:], cmd, as_json)
+        if argv and argv[0] == "verdict":
+            return _verdict(argv[1:], cmd, as_json)
         raise BadArgs(f"未知命令 {argv[0]}（python -m strategy --help）")
     except BadArgs as e:
         return _err(cmd or "strategy", e.code, e.message, as_json, 2)
@@ -1160,6 +1188,9 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "--strategy": "", "--pool": "", "--start": "", "--end": "",
         "--params": "", "--params-file": "", "--bars": "", "--bars-intraday": "", "--ind": "",
         "--out-dir": "", "--report-root": "", "--universe-mode": "", "--manage-state-mode": "",
+        # 2026-10-31：纯 JSON 信封落文件（stdout 里信封与进度条混在一起，Agent 只能"抓
+        # `{"schema"` 偏移再切" —— 实测为此多花 4 步；写文件 = 直接 json.load）。
+        "--json-out": "",
         # 加密/期货的**锚点模式**（DEF-20261022-13）：此前只能走库内
         # `run_backtest_pipeline(pl["crypto_anchor"]="prev")` —— CLI 用户根本够不到，
         # 于是「目标权重/缩量型 manage 需要真实参考态」这条在本仓等于没有实现。
@@ -1224,9 +1255,13 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
     strategy = _resolve_strategy_path(strategy)
     start = strs["--start"].replace("-", "")
     end = strs["--end"].replace("-", "")
+    # `--end latest`（2026-10-31）：留到判域之后再解析（要知道是哪个域才能查对表）。
+    _end_latest = end.lower() == "latest"
+    if _end_latest:
+        end = ""
     for _v, _n in ((start, "--start"), (end, "--end")):
         if _v and not (len(_v) == 8 and _v.isdigit()):
-            raise BadArgs(f"{_n} 须为 8 位日期（YYYYMMDD），得到 {_v!r}")
+            raise BadArgs(f"{_n} 须为 8 位日期（YYYYMMDD）或 latest，得到 {_v!r}")
         # 🔴 2026-10-08 review L7-03：8 位数字 ≠ 合法日历日（实测 `--start 20260931`
         # 逃逸成 rc=3 内部错误）⇒ 补日历校验，仍是用户输入错（rc=2）。
         if _v:
@@ -1274,6 +1309,10 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
 
     _eff_bars_for_domain = _probe_bars(
         strs["--bars"], lambda: _load_probe0(strategy).config)
+    # `--end latest`：现在知道域了 ⇒ 问库里最后一根 bar 的日期（不猜今天、不问 status）。
+    if _end_latest:
+        end = _resolve_latest_day(_eff_bars_for_domain)
+        print(f"— `--end latest` ⇒ 库里最后一根 bar：{end}", file=sys.stderr, flush=True)
     fill_mode = strs["--fill-mode"] or "next_open"
     # 🔴 加密/期货域不吃 `--sell-fill`（引擎 fail-closed：A 股专属旗标）—— 2026-10-07 修加密：
     # 此前 CLI **恒**补缺省 "close" ⇒ `--bars crypto:5m` 的回测一条都跑不起来
@@ -1554,6 +1593,17 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         # 产物治理（三件，纯新增键；`--json` 里可直接判读，人读在 `runs scan` 里看全量）
         "governance": gov,
     }
+    if strs["--json-out"]:
+        # 纯 JSON 信封落文件（2026-10-31）：与 `--json` 的 stdout 输出**同源同内容**，
+        # 只是不带进度条/横幅 ⇒ 调用方 `json.load()` 一次到位。
+        _p = Path(strs["--json-out"])
+        try:
+            _p.parent.mkdir(parents=True, exist_ok=True)
+            _p.write_text(json.dumps({"schema": SCHEMA, "ok": True, "command": cmd, "data": data},
+                                     ensure_ascii=False, indent=1), encoding="utf-8")
+        except OSError as e:
+            raise BadArgs(f"--json-out 写不进去：{_p}（{e}）") from None
+        print(f"— 信封已落盘：{_p}", file=sys.stderr, flush=True)
     _ok(cmd, data, as_json)
     return 0
 
@@ -1627,6 +1677,164 @@ def _diagnose(args: list[str], cmd: str, as_json: bool) -> int:
     else:
         print("④ 权重：跳过（未找到 bars —— 传 --bars 或确认 metrics.json 的 out_dir 下 inputs/bars.day.parquet）")
     return 0
+
+def _resolve_latest_day(bars_spec: str) -> str:
+    """`--end latest` → **库里最后一根 bar 的日期**（YYYYMMDD）。
+
+    为什么要有（2026-10-31）：老板说"回测到数据库最新"是**最常见的问法**，而研发现场
+    （会话 session-e4e0ac81）为了确定这个日期花了 **5 步 / 92 秒**（`date` 两条命令、
+    `crypto status --json` + 人读表各跑一遍 —— 且 `crypto status` 因 **1d 节** stale 返回 rc=1，
+    真正要的 **5m 节**却是好的，容易误判成"数据不新鲜、不能出评估"）。
+
+    口径：直接问**管线要读的那张表**（不是问 status、不是猜今天），A股/加密/期货各一条 MAX 查询，
+    实测 0.11~1.1s。查不到（域不支持）⇒ BadArgs 而不是猜一个日期（不静默降级）。
+    """
+    from . import dblink                                       # noqa: PLC0415
+    from .sources import resolve_domain                        # noqa: PLC0415
+
+    dom = resolve_domain(bars_spec)
+    key = getattr(dom, "key", None)
+    freq = None
+    if getattr(dom, "freq_of", None) is not None:
+        try:
+            freq = dom.freq_of(bars_spec)
+        except Exception:                                      # noqa: BLE001 —— 域自己解析不了就用缺省
+            freq = None
+    import duckdb                                              # noqa: PLC0415
+    con = duckdb.connect()
+    try:
+        con.execute("SET autoinstall_known_extensions = false")
+        con.execute("SET autoload_known_extensions = false")
+        if key == "crypto":
+            dblink.attach_crypto(con)
+            row = con.execute("SELECT max(CAST(ts AS DATE)) FROM crypto.kline WHERE freq = ?",
+                              [freq or "5m"]).fetchone()
+        elif key in ("ashare", "lake"):
+            dblink.attach_biz(con)
+            row = con.execute("SELECT max(CAST(trade_date AS DATE)) FROM biz.day_adj").fetchone()
+        elif key == "fut":
+            dblink.attach_fut(con)
+            row = con.execute("SELECT max(CAST(ts AS DATE)) FROM fut.fut_kline").fetchone()
+        else:
+            raise BadArgs(
+                f"`--end latest` 目前只支持 crypto / ashare(lake) / fut 三个域（当前数据源 "
+                f"{bars_spec!r} → 域 {key!r}）；这个域请显式给 `--end YYYYMMDD`"
+                f"（不猜日期：猜错会让窗口悄悄少一天）")
+        d = row[0] if row else None
+        if d is None:
+            raise BadArgs(f"`--end latest` 在域 {key!r} 上查不到任何 bar（库空或数据源未接）")
+    finally:
+        con.close()
+    return d.strftime("%Y%m%d") if hasattr(d, "strftime") else str(d).replace("-", "")[:8]
+
+
+def _verdict(args: list[str], cmd: str, as_json: bool) -> int:
+    r"""一次回测的**交付读数**（2026-10-31 立项；口径正本 `apps\strategy\verdict.py`）。
+
+    为什么要有：老板「我要回测，你就跑回测，然后给我回测结果」—— 实测交付一次要走
+    42 步/8.9 分钟，其中 8 步是在**手写脚本算基准/alpha/IR/分季度**（AGENTS.md 的合格线
+    必须给 beta 中性化 alpha，而系统没有这个口径的实现）。本子命令把读数一次算完：
+    交付五要素 + 老板三条线的判定 + 没验证项清单。
+
+    用法：
+        python -m strategy verdict --run <run目录> [--btc-symbol BTCUSDT|--no-btc]
+                                   [--md <输出.md>] [--json] [--json-out <envelope.json>]
+
+    只读产物（不重跑、不写库）；退出码 0 = 读数算出（**px 不合格不是 rc=1** —— 判定在
+    `data.verdict` 里），1 = 产物缺件/口径不可算，2 = 参数错。
+    """
+    run = ""
+    md_out = ""
+    json_out = ""
+    btc: str | None = DEFAULT_BTC_SYMBOL
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in ("--run", "--md", "--btc-symbol", "--json-out"):
+            v = args[i + 1] if i + 1 < len(args) else ""
+            if k == "--run":
+                run = v
+            elif k == "--md":
+                md_out = v
+            elif k == "--json-out":
+                json_out = v
+            else:
+                btc = v or DEFAULT_BTC_SYMBOL
+            i += 2
+        elif k == "--no-btc":
+            btc = None
+            i += 1
+        else:
+            raise BadArgs(f"未知参数 {k}")
+    if not run:
+        raise BadArgs("verdict 缺少 --run <run 目录>（产物区 `报告\\回测\\<策略>\\<run_id>\\`；"
+                      "`app strategy runs list` 可检索）")
+
+    from .verdict import compute, render_markdown
+    v = compute(run, btc_symbol=btc)
+
+    if json_out:
+        # 与 `backtest --json-out` 同约：**纯 JSON、可直接 json.load**，不带进度条/横幅。
+        p = Path(json_out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"schema": SCHEMA, "ok": True, "command": cmd, "data": v},
+                                ensure_ascii=False, indent=1), encoding="utf-8")
+    if md_out:
+        p = Path(md_out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(render_markdown(v), encoding="utf-8")
+
+    if as_json:
+        _ok(cmd, v, True)
+        return 0
+
+    r, wp, ln, bc, dd = v["run"], v["perf_window"], v["lines"], v["benchmarks"], v["drawdown"]
+    x = lambda val, nd=2: "—" if val is None else f"{val * 100:+.{nd}f}%"      # noqa: E731
+    n = lambda val, nd=3: "—" if val is None else f"{val:.{nd}f}"             # noqa: E731
+    print(f"回测交付读数：{r.get('strategy_name')}  [{v['verdict']}]")
+    print(f"  run  {r['dir']}")
+    print(f"  {r['first_day']} → {r['last_day']}（{r['days']} 天，年化 {n(r['annual_days'], 0)} 天口径）"
+          f" | bars={r.get('bars')} | fill_mode={r.get('fill_mode')} | capital={r.get('capital'):,.0f}")
+    print(f"  水位 {r.get('watermark')} | 策略指纹 {str(r.get('strategy_sha256'))[:12]}… | "
+          f"信号 {r.get('signal_seconds')}s")
+    print(f"  绩效 {x(wp.get('total_return'))} | 年化 {x(wp.get('annualized_arith'))}/"
+          f"{x(wp.get('annualized_geom'))} | 夏普 {n(wp.get('sharpe'))} | "
+          f"MDD {x(-abs(wp.get('max_drawdown') or 0))} | 日波动 {x(wp.get('daily_vol'))}")
+    print(f"  回撤 {dd['peak']} → {dd['trough']}（{x(-dd['mdd'])}），修复 {dd.get('recover') or '未修复'}")
+    print("  基准 / 超额 / beta / alpha（β 中性，年化）：")
+    for k2, b in bc.items():
+        print(f"    {k2:26s} 收益 {x(b['total']):>9s} | 超额(同基期) {b['excess_window_pp']:+7.2f}pp"
+              f" | beta {b['beta_of_strat']:.3f} | alpha {x(b['alpha_ann_beta_neutral']):>9s} "
+              f"(t={b['alpha_t']:.2f}) | IR {b['ir']:.2f}")
+    print(f"  合格线（老板定的）：夏普 {n(wp.get('sharpe'))} ≥ {ln['sharpe']['min']:.2f} "
+          f"{'✓' if ln['sharpe']['pass'] else '✗'} | MDD ≤ {ln['mdd']['max']*100:.2f}% "
+          f"{'✓' if ln['mdd']['pass'] else '✗'} | "
+          + " | ".join(f"alpha 对{k2} ≥ {ln['alpha']['min']*100:.2f}% "
+                       f"{'✓' if val['pass'] else '✗'}" for k2, val in ln["alpha"]["by_ref"].items())
+          + f" ⇒ **{v['verdict']}**")
+    print("  季度：" + " · ".join(f"{k2} {x(val['strat'])}" for k2, val in v["quarterly"].items()))
+    cc = v.get("concentration") or {}
+    if cc:
+        print(f"  反方证据：最好一天 {cc['best_day']['date']} {x(cc['best_day']['ret'])} | "
+              f"top5 合计 {cc['top5_sum_pp']:+.2f}pp"
+              + ("（**> 全期收益**）" if cc["top5_over_total"] else "")
+              + f" | 末日 {cc['last_day']['date']} {x(cc['last_day']['ret'])}"
+              + (f"（占全期 {cc['last_day_share_of_total']*100:.0f}%）"
+                 if cc.get("last_day_share_of_total") is not None else ""))
+    cs = v["costs"]
+    print(f"  成本：手续费 {n(cs.get('total_fees'), 0)}（{x(cs.get('fees_pct_capital'))}）"
+          f" / 资金费{cs.get('funding_net_label')} {n(abs(cs.get('funding_net_usdt') or 0.0), 0)} | "
+          f"成交 {cs.get('trades')} 笔 / "
+          f"胜率 {x(cs.get('win_rate'), 1)}")
+    print("  没验证（别当已验证）：")
+    for c in v["caveats"]:
+        print(f"    - {c}")
+    if md_out:
+        print(f"  报告：{md_out}")
+    if json_out:
+        print(f"  信封：{json_out}")
+    return 0
+
 
 def _gates(args: list[str], cmd: str, as_json: bool) -> int:
     r"""六道闸 checklist 体检（P3.2）：把"方法论判据"变成可跑的判据（缺闸/空实测/机械判据失败都能红）。"""

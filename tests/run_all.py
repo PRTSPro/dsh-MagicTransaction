@@ -338,6 +338,19 @@ SUITES = [
     # 按 `market` 分叉 + **真 CLI 端到端**（rc=2 点名非法标的、不出现「域=ashare」）+ 回退钉子。
     ("domain_probe_gate", "test_domain_probe_gate.py",
      "判域探针与加密旗标守卫（DEF-20261025-06：BadArgs 不许吞 / 文案指向真因 / 端到端点名）"),
+    # ================= 2026-10-31（回测交付读数轮）：老板「我要回测，你就跑回测，给我结果」====
+    # 事故面：一次真实交付走了 42 步 / 8.9 分钟，回测本身 29.4 秒；其中 8 步是**手写脚本算基准
+    # 与 alpha**（AGENTS.md 的合格线必须给 beta 中性化 alpha，而系统此前没有该口径的实现）。
+    # ① verdict：合成数据构造 `r_s = α + β·r_b`（β=2 / α 每日常数）⇒ beta 与年化 alpha **逐位可解**；
+    #    三条合格线（夏普 1.00 / MDD 20.41% / alpha 12.57%）**各有刚好不过的反例**必须判不合格
+    #    （判据被放松 ⇒ 本套件变红）；缺件 / 缺 window_perf ⇒ BadArgs 点名（不许半截读数）。
+    # ② cli_help：**帮助即接口** —— 解析器接受的旗标必须全在 `USAGE`（= `--help` 唯一来源）。
+    #    事故真相：`_backtest` 接受 44 个旗标而 help 漏 20 个（含 `--taker-rate/--slippage`），
+    #    Agent 据此判定"加密成本开关不存在" ⇒ 空转 13 步去读源码找路。
+    ("verdict", "test_verdict.py",
+     "回测交付读数 verdict（beta/alpha 逐位可解 + 三条合格线反例 + 缺件 fail-closed）"),
+    ("cli_help", "test_cli_help_coverage.py",
+     "帮助即接口（解析器旗标 ⊆ --help / 高价值旗标可发现 / 每个子命令有用法块）"),
     # DEF-20261027-11：布林腿 4h 桶投影前视（`s.time = g.t4_end` 在"截断在桶中间"时把不完整桶
     # 当桶末 ⇒ 截断版提前出信号）。判据 = 截断 vs 全量 布林腿不一致=0 + 就地抹掉判据必须变红 + 完整数据逐行一致；~35~100s（真库 5m，bars 不完整则打印理由 SKIP）。
     ("boll_trunc_pit", "test_boll_trunc_pit.py",
