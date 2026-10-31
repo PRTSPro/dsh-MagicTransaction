@@ -54,7 +54,11 @@ $ST  = E:\A-data\scripts\md_tools\target\release\strategy.exe
 %PY% ...\加密日更.py --purge-zero-tails --symbols "…" # 清已入库的退市零量尾巴（幂等，可先 --dry-run）
 ```
 
-- 🔴 **节奏（2026-10-20 老板令）**：每小时机械 `--phase crypto` **只落原始层**（c1 `--raw-only`，不碰 duckdb）；**入库/归档/质检/维护在 23:00 的 `--phase cryptonight`**（n0 事实层 / n1 入库 / n2 归档 / n2b 覆盖自愈 / n3 质检 / n4 `--maintain`）。代价：**库里当天最多落后 1 天**；判据 = `日更机械.py --self-test` ⑬b/⑬c/⑬d（`--pause-status` 应报「暂停中 0」）。
+- 🔴 **节奏（2026-10-31 老板令，**覆盖** 2026-10-20 的"每小时只落原始层"）**：加密日更 = **每天一次集中批处理**
+  `--phase cryptobatch`（十步：整日全档取数 → 原始层 → 事实层 → 期望清单 → day_source → 业务层 → 归档/覆盖自愈/事实层自愈/质检/维护）。
+  **`--phase crypto` 已改成同一批处理的"带闸入口"**：计划任务每小时唤醒，`crypto_batch_gate()` 三闸（北京 ≥08:15 + 库里该日不齐 + 今日未试满 6 次）⇒ 关闸时 **0 步 / rc=0**。
+  旧口径（每小时 c1 只取 2 档 + `--budget 400`）**已废**：实测覆盖率靠运气（10-28 齐 522 / **10-29 只有 155~216** / **10-30 只有 200~215**）。
+  旧 `--phase cryptonight`（n0~n4）保留作**手动补跑/夜间兜底**；判据 = `日更机械.py --self-test` ⑬b/⑬i（批处理十步齐备 + 日=UTC 昨天）。
 - 🔴 **大规模回补先选通道**：**`--source vision`**（`data.binance.vision` CDN 静态文件、**不占 API weight**）= 1.52 亿行 34 分钟；REST 1 路 = 11.3 小时。两阶段仍是 **API 通道**唯一并行姿势（`--raw-only` 无锁切片并行 / `--from-raw` 单写者回放）。⚠️ **长跑安全并发 = 1 路，≥4 路实测 HTTP 418 封 IP**（短时 bench 8 路 18.7s ≠ 长跑能力）；两阶段的 `--start/--end/--freqs/--datasets` 尽量一致（`--from-raw` 现按每标的 cover 自动切窗，缺段显式报 `raw_missing`）→ `references\质检与运维.md` §3b~§3e + docs §18。
 - 缺省 **10 只**主流 USDT 永续；`--symbols all` = **528 只**（`symbol_meta` 可交易集；⚠️ kline 另有 1 只未进 meta ⇒ 逐标的判据报 529）。**缺省 8 档 `1m,5m,15m,30m,1h,4h,8h,1d`**（不进缺省集 = 静默停更）；幂等靠 `import_log`（`ok` 跳过 / `fail` 重做 / **当日 UTC 永远重做** = tail-refresh）；收尾自动 `notify_backup()`。
 - 🔴 **funding「有行但标记价无效」= 引擎眼里的缺漏**（引擎按 `mark_price` 算费，无效即**丢行** ⇒ 成本静默按 0 计）。判据 = 质检 **C10**，红了跑 `%PY% scripts\v2\落地\加密归档源.py --datasets mark_price`（只补无效值）→ docs §20。

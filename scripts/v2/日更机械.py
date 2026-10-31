@@ -106,6 +106,9 @@ PHASE_LOCK = {
     #    为什么不给 `global`：那会把「23:00 的加密入库」变成挡住**所有**域，
     #    而它实际只写 crypto 一个 catalog（`跨域写登记` 判据也是这么登记的）。
     "cryptonight": "crypto",
+    # 🔴 2026-10-31（老板令：废每小时日更，改「每天一次整日批处理」）：`cryptobatch` 同样写
+    #    `ducklake_crypto`（b0 落原始层 / b4 入库 / b5 归档 / b9 维护）⇒ 与 `crypto` 同键互斥。
+    "cryptobatch": "crypto",
     "rawbackfill": "global",                 # 见下方 🔴 注释（原写 "raw" 是错的）
 }
 
@@ -358,7 +361,7 @@ def lockfile_holders(exclude_key: str) -> list:
 # 判据：`scripts\v2\质检\日更自动化体检.py`（核任务在挂 + 载体覆盖配方步骤 + 关键参数）；
 #       `%PY% scripts\v2\日更机械.py --plan` 打印本表实况（读 schtasks + schedule.json）。
 # ══════════════════════════════════════════════════════════════════════════════
-PHASES = ("main", "ingest", "derive", "crypto", "cryptonight", "futures", "research", "rawbackfill", "pools")
+PHASES = ("main", "ingest", "derive", "crypto", "cryptonight", "cryptobatch", "futures", "research", "rawbackfill", "pools")
 
 #: 🔴 **异步两族的分步清单**（2026-10-17 老板令「异步更新」）。
 #: `ingest` = 从源拉数据（落**原始层 + 事实层**）—— 盘后第一时间跑，保**新鲜度**；
@@ -1732,6 +1735,80 @@ def crypto_night_days(*, now_utc=None, window_days: int = 2) -> list[str]:
     return [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)]
 
 
+def crypto_batch_day(*, now_utc=None, lag_days: int = 1) -> str:
+    """加密批处理日 = **刚刚收线的 UTC 日**（缺省 = UTC 今天-1）。
+
+    老板 2026-10-31 令：废掉每小时滚动取数，改成「**一个集中的时间点，统一拉取这一天
+    所有的数据**（原始层 → 事实层 → 业务层）」。⇒ 批处理只处理**一天**，且必须是
+    **已收线**的 UTC 日（否则分片 `partial=true`，回放侧 fail-closed）。
+
+    ⚠️ 时点约束：本 phase 由 Windows 任务在**北京 08:15**（= UTC 00:15）触发 ⇒
+    `lag_days=1` 拿到的正是"昨天(UTC)"，那一刻它刚收线 15 分钟，分片已全部非 partial。
+    若有人把任务挪到北京 08:00 之前 ⇒ 拿到的是**还没收线**的那天（判据 ⑬i 会红）。
+    """
+    today = (now_utc or datetime.now(timezone.utc)).date()
+    return (today - timedelta(days=lag_days)).isoformat()
+
+
+#: 批处理的「尝试账本」（防"失败后每小时重试一整天"把机器打满）
+CRYPTO_BATCH_TRY = ROOT / "_state" / "日更" / "加密批处理_尝试.json"
+#: 闸参数（**改这两个数 = 改行为**，改前先想清楚）
+CRYPTO_BATCH_START_HM = (8, 15)      # 北京时点：UTC 日刚收线（08:00）后再等 15 分钟
+CRYPTO_BATCH_MIN_SYMBOLS = 500       # 库里该日 kline/1h 标的数 ≥ 它 ⇒ 认为"已齐，不必再跑"
+CRYPTO_BATCH_MAX_TRY = 6             # 同一天最多试 6 次（≈ 6 小时窗口），超了等下一天/人工
+
+
+def crypto_batch_gate(*, now=None, day: str | None = None) -> tuple[bool, str]:
+    """**加密批处理闸**（2026-10-31 老板令）：每小时被计划任务唤醒，只有"该跑"时才真跑。
+
+    三道闸（全部通过才开）：
+      ① **时间闸**：北京 ≥ 08:15 —— UTC 昨天刚收线（08:00）后再等 15 分钟，
+         此时它的分片才全部非 `partial`（早于收线跑 = 拿到半截分片，回放侧 fail-closed）；
+      ② **数据闸**：库里 `crypto_batch_day()` 那天的 `kline/1h` 标的数 < 500 ⇒ 缺，要跑；
+         ≥ 500 ⇒ **已齐，跳过**（以库为准、不另记状态文件 ⇒ 自描述、幂等、失败下轮自动重试）；
+      ③ **次数闸**：同一天已试 ≥ 6 次 ⇒ 关（防"失败后每小时重试一整天"打满机器）。
+
+    ⚠️ 本函数是 `crypto` phase 的**唯一开关**；`cryptobatch` phase = 强制入口（不过闸）。
+    """
+    _now = now or datetime.now()
+    _day = day or crypto_batch_day()
+    hh, mm = CRYPTO_BATCH_START_HM
+    if (_now.hour, _now.minute) < (hh, mm):
+        return False, f"未到 {hh:02d}:{mm:02d}（现在 {_now:%H:%M}）"
+    # ③ 次数闸
+    try:
+        st = json.loads(CRYPTO_BATCH_TRY.read_text(encoding="utf-8"))
+    except Exception:                                            # noqa: BLE001
+        st = {}
+    tries = int(st.get("attempts") or 0) if str(st.get("day") or "") == _day else 0
+    if tries >= CRYPTO_BATCH_MAX_TRY:
+        return False, f"{_day} 今天已试 {tries} 次（上限 {CRYPTO_BATCH_MAX_TRY}）⇒ 明天/人工"
+    # ② 数据闸
+    try:
+        import duckdb
+        sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+        from lakedb import lake_attach                          # noqa: PLC0415
+        con = duckdb.connect()
+        lake_attach(con, "crypto", ro=True, use=True)
+        n = con.execute(
+            "select count(distinct symbol) from kline "
+            "where freq='1h' and cast(ts as date) = cast(? as date)", [_day]).fetchone()[0]
+        con.close()
+    except Exception as e:                                       # noqa: BLE001
+        return True, f"{_day} 读库失败（{type(e).__name__}: {str(e)[:60]}）⇒ 照跑（fail-open 到执行）"
+    if int(n) >= CRYPTO_BATCH_MIN_SYMBOLS:
+        return False, f"{_day} 已齐（1h {n} 只 ≥ {CRYPTO_BATCH_MIN_SYMBOLS}）⇒ 跳过"
+    # 开闸 ⇒ 记一次尝试（失败则下个小时再来，最多 6 次）
+    try:
+        CRYPTO_BATCH_TRY.parent.mkdir(parents=True, exist_ok=True)
+        CRYPTO_BATCH_TRY.write_text(json.dumps(
+            {"day": _day, "attempts": tries + 1, "at": _now.strftime("%Y-%m-%d %H:%M:%S")},
+            ensure_ascii=False), encoding="utf-8")
+    except Exception:                                            # noqa: BLE001
+        pass
+    return True, f"{_day} 缺（1h {n} 只 < {CRYPTO_BATCH_MIN_SYMBOLS}）⇒ 跑批处理（第 {tries + 1} 次）"
+
+
 def _crypto_fact_dir(dataset: str, freq: str | None) -> Path:
     """事实层单元目录（**与 `加密事实层.py` 的目录契约同源**，不另写一套）。"""
     import sys as _sys
@@ -1755,7 +1832,52 @@ def crypto_fact_units(day: str) -> list[tuple[str, str | None]]:
     return out
 
 
-def build_steps(phase: str, day: str, today: str):
+def _crypto_batch_steps() -> list:
+    """加密**批处理**的 10 步（`crypto` 闸开后 / `cryptobatch` 强制入口 **共用这一份**）。
+
+    2026-10-31 老板令：废掉每小时滚动取数，改成「一个集中的时间点统一拉取这一天所有数据，
+    先落原始层，再更新事实层和业务层」。⇒ 十步顺序 = 「七步入库顺序」的机械版：
+      b0 取数落原始层 → b1 事实层 → b2 期望清单 → b3 day_source → b4 入库
+      → b5 归档源 → b6 覆盖自愈 → b7 事实层自愈 → b8 质检 → b9 维护
+
+    **缺一步就卡**（2026-10-31 实测两次）：
+      · 漏 b3 ⇒ `--load-day` 直接 `B1 质量标记缺失（day_source 对不上）`；
+      · 漏 b2 ⇒ b3 用的还是旧期望清单 ⇒ 新日**根本不进台账**（10-30 第一次入库就是这么失败的）。
+    ⚠️ 两份入口**必须同一份**（自检 ⑬b 钉住）：闸入口与强制入口的步骤集合不许漂移。
+    """
+    P = lambda *a: [PY, str(ROOT / "scripts" / "v2" / Path(*a))]           # noqa: E731
+    Q = lambda n: [PY, str(ROOT / "scripts" / "v2" / "质检" / n)]          # noqa: E731
+    _bd = crypto_batch_day()
+    _ALLF = "1m,5m,15m,30m,1h,4h,8h,1d"
+    return [
+        ("b0", f"加密取数（整日全档 → 原始层 · {_bd}）",
+         P("落地", "加密日更.py") + ["--raw-only", "--symbols", "all", "--freqs", _ALLF,
+                                    "--start", _bd, "--end", _bd, "--budget", "3600"],
+         [], True, 4500),
+        ("b1", "加密事实层（原始层 → parquet · 强制重做该日）",
+         P("落地", "加密事实层.py") + ["--from-raw", "--date", _bd], ["b0"], True, 1800),
+        ("b2", "事实层期望清单（--plan --refresh-inventory）",
+         P("落地", "加密事实层.py") + ["--plan", "--refresh-inventory"], ["b1"], True, 900),
+        ("b3", "day_source 台账（--emit-day-source）",
+         P("落地", "加密事实层.py") + ["--emit-day-source"], ["b2"], True, 600),
+        ("b4", "加密入库（事实层 → 业务层 · 该日一事务）",
+         P("落地", "加密重建.py") + ["--load-day", _bd], ["b3"], True, 900),
+        ("b5", "加密归档源（metrics/funding/mark_price）",
+         P("落地", "加密归档源.py") + ["--datasets", "metrics,funding,mark_price",
+                                      "--budget", "330", "--pause", "0.15", "--limit", "300"],
+         ["b4"], False, 460),
+        ("b6", "加密覆盖缺口自愈（vision/REST 补原始层 · 近 7 天滚动）",
+         Q("加密覆盖自愈.py") + ["--max-days", "7", "--budget", "1200"], ["b4"], False, 1200),
+        ("b7", "加密事实层自愈（C3 fact_stale → 重做 + 重载）",
+         Q("加密事实层自愈.py") + ["--apply", "--max-days", "3", "--budget", "600"],
+         ["b4"], False, 900),
+        ("b8", "加密质检（离线）", Q("加密质检.py"), ["~b4"], False, 600),
+        ("b9", "加密 lake 维护（expire + cleanup）",
+         P("落地", "加密重建.py") + ["--maintain"], ["~b4"], True, 900),
+    ]
+
+
+def build_steps(phase: str, day: str, today: str, *, gate: bool = True):
     """→ [(id, 名称, argv, deps, critical, timeout_s)]。
 
     命令一律抄自 `.agents\\skills\\data-cli\\references\\日更十步.md` 与各任务原提示词（不凭记忆写）。
@@ -1806,36 +1928,22 @@ def build_steps(phase: str, day: str, today: str):
         #     （3600 = 每小时一轮的节拍：Windows 任务 `MultipleInstancesPolicy=IgnoreNew`
         #     ⇒ 一旦某轮 > 3600s，下一小时的触发会被**静默丢掉**，事后只看到"少了一轮"。）
         #     判据 = 自检 ⑬ 组（求和 > 3600 即判红，加步/加超时先红）。
-        _cs, _ce, _cf = crypto_round_plan()
-        # `--freqs auto`（2026-10-18，修 IMP-20261018-03）：kline 一个"数据集"含 8 档，
-        #    528 只 × 8 = 4,224 单元，而每轮只转 **2 档**（预算 400s ≈ 580 单元）⇒ 8 档**平均摊薄**后
-        #    每档只跑 ~290 只 ⇒ 若不轮转，528 只里大头的 1h K 线会长期停在 1~3 天前（35 小时才转一圈）。
-        #    `auto` = 每小时**专注 2 档**（4 轮覆盖 8 档）⇒ 1d 档可在 2 轮内覆盖 528 只。
-        #    ⚠️ 现在由 `crypto_round_plan()` 解析成**显式档位**（理由见那一段）：c1 与 c1b 逐字一致。
-        return [
-            # ── 阶段一：只取数 + 落原始层（**不建 duckdb 连接、不写 import_log、不取写锁**）─────────
-            ("c1", "加密取数（只落原始层 · --raw-only）",
-             P("落地", "加密日更.py") + ["--symbols", "all", "--freqs", _cf,
-                                          "--start", _cs, "--end", _ce,
-                                          "--budget", "400", "--pause", "0.15", "--raw-only",
-                                          # 🔴 DEF-20261027-08 ③：整轮墙钟预算（到点自停 + 写
-                                          #    「未跑(预算)」标记 ⇒ PARTIAL，而不是被步超时杀掉）
-                                          "--round-budget", str(CRYPTO_ROUND_BUDGET_S)],
-             [], False, CRYPTO_STEP_TIMEOUT_S),
-            # ── 🔴 2026-10-20 老板令：**每小时的机械只落原始层**，入库/归档/质检全部移出 ────────
-            # 原阶段二（c1b `--from-raw` 入库）在这里，2026-10-20 起移到 `cryptonight` phase
-            # （23:00 质检任务调用）。为什么：每小时一轮里 c1b 是**唯一写 duckdb 的步**，
-            # 它每小时都要抢 crypto 写锁 ⇒ 与日更/研报/补拉/回补编排器**每小时争一次**；
-            # 拆掉后每小时这条链**完全不碰 duckdb**（无锁、无让路、无 busy 台账），
-            # 原始层成了纯粹的缓冲区，入库统一在一个不会与别人抢的时段做。
-            # ⚠️ 代价（已知且刻意）：库里的加密数据**当天最多落后 1 天**（23:00 才入库）。
-            # 判据 = 自检 ⑬b「crypto phase 不得含任何写库步」——谁把它加回来就红。
-
-            # c2 加密质检（读 lake）—— 2026-10-20 起也移到 `cryptonight`（入库之后才看得见新数据）。
-            # 原注释保留在 `cryptonight` 里（含"必须软依赖、质检是读者"那条教训）。
-            # ── c3 加密归档源 —— 2026-10-20 起移到 `cryptonight`（它写 crypto 库 + 取网络）。
-
-        ]
+        # 🔴🔴 **2026-10-31 老板令（覆盖上面 2026-10-19/20 的"每小时只落原始层"）**：
+        #   原话「我不想要每小时日更了。……有没有办法在一个集中的时间点，统一拉取这一天所有的
+        #   数据？拉取完存入原始层之后，再进行事实层和业务层的更新。我烦透了这个每小时日更，
+        #   它几乎就是最大的不稳定来源。」
+        #   ⇒ `crypto` phase **不再是"每小时取 2 档"**，改成**批处理入口 + 闸**：
+        #     · 计划任务仍每小时唤醒（**改触发器要提权**，见 `安装编排任务.ps1`；唤醒本身 0.1s 成本）；
+        #     · `crypto_batch_gate()` 三闸：北京 ≥08:15（UTC 昨天刚收线）+ 库里该日不齐 + 今日未试满 6 次；
+        #     · 开闸 ⇒ 跑与 `cryptobatch` **完全相同**的 10 步（取数→事实层→清单→台账→入库→…→维护）；
+        #     · 关闸 ⇒ 返回空步（本轮 0 步、rc=0，台账只留一条 SKIP）。
+        #   为什么这样更稳（实测）：每小时每轮 `未跑(预算)` 82~2,336 个单元，覆盖率靠运气
+        #   （10-28 齐 522 / 10-29 只有 155~216 / 10-30 只有 200~215）；整日全档一次拉 = 确定性。
+        _ok, _why = (True, "强制（cryptobatch 入口）") if not gate else crypto_batch_gate()
+        print(f"  加密批处理闸：{'开' if _ok else '关'} —— {_why}", flush=True)
+        if not _ok:
+            return []
+        return _crypto_batch_steps()
     if phase == "cryptonight":
         # 🔴 2026-10-20 老板令：**加密的入库 / 归档 / 质检统一在 23:00 这一轮做**。
         #    每小时机械（`crypto` phase）从今天起**只落原始层**，完全不碰 duckdb。
@@ -1990,6 +2098,26 @@ def build_steps(phase: str, day: str, today: str):
             ("n4", "加密 lake 维护（expire + cleanup，防文件数正反馈）",
              P("落地", "加密重建.py") + ["--maintain"], ["~n1"], True, 900),
         ]
+    if phase == "cryptobatch":
+        # 🔴 **2026-10-31 老板令（原话）**：「我不想要每小时日更了。……有没有办法在一个集中的
+        #    时间点，统一拉取这一天所有的数据？拉取完存入原始层之后，再进行事实层和业务层的更新。」
+        #
+        # **为什么这样更稳（实测数字，不是偏好）**：
+        #   · 每小时链每轮只转 2 档 + `--budget 400` ⇒ 实测每轮 `未跑(预算)` 82~2,336 个单元，
+        #     覆盖率靠运气：10-28 齐 522 / **10-29 只有 155~216** / **10-30 只有 200~215**；
+        #   · 整日全档一次拉：522 标的 × 8 档 ≈ 4,176 请求 × 0.69s ≈ **48 分钟**（确定性），
+        #     加统计族约 70 分钟 ⇒ 一个窗口跑完，不再有"这轮没轮到 / 预算切在标的中途"。
+        #   · 时点 = **UTC 日刚收线之后**（北京 08:15 = UTC 00:15）⇒ 昨天(UTC) 的分片全是
+        #     已收线（非 partial），回放侧不会 fail-closed。
+        #
+        # 🔴 顺序 = 「七步入库顺序」的机械版（**缺一步就卡**，2026-10-31 实测）：
+        #    b0 取数落原始层 → b1 事实层 → b2 期望清单 → b3 day_source → b4 入库
+        #    → b5 归档源 → b6 覆盖自愈 → b7 事实层自愈 → b8 质检 → b9 维护
+        #    漏 b3 的后果：`--load-day` 直接 `B1 质量标记缺失（day_source 对不上）`；
+        #    漏 b2 的后果：b3 用的还是旧期望清单 ⇒ 新日**根本不进台账**（10-31 实测踩到）。
+        _bd = crypto_batch_day()
+        _ALLF = "1m,5m,15m,30m,1h,4h,8h,1d"
+        return _crypto_batch_steps()
     if phase == "futures":
         return [
             ("f1", "期货日更", P("落地", "期货日更.py"), [], True, 1800),
@@ -2458,7 +2586,9 @@ def _selftest() -> int:
     _all_ids = {s[0] for s in build_steps("main", "20260101", "2026-01-01")}
     bad, empty = [], []
     for ph in PHASES:
-        st = build_steps(ph, "20260101", "2026-01-01")
+        # 2026-10-31：`crypto` 是**带闸入口** —— 闸关时返回 0 步是**设计内**（不是漏步）。
+        #   它的步骤集由 `cryptobatch`（强制入口）代表，故这里用 `gate=False` 取"闸开形态"。
+        st = build_steps(ph, "20260101", "2026-01-01", gate=False)
         if not st:
             empty.append(ph)
             continue
@@ -2494,11 +2624,13 @@ def _selftest() -> int:
         unmet_deps(["~a", "b"], {"a", "b"}))
     # 2026-10-22（已知陷阱「编排器对不匹配的 --only 不 fail-fast」）：空匹配必须 fail-fast。
     # 负例化身：把 only_unmatched 改回 `return False` ⇒ 本条判红。
-    _ids = [s[0] for s in build_steps("crypto", "20260101", "2026-01-01")]
+    # 2026-10-31：crypto phase 改成"批处理入口 + 闸"（闸关时 0 步是**正常**）⇒
+    #   这里改用 `cryptobatch`（强制入口）取步骤集做 `--only` 的样本。
+    _ids = [s[0] for s in build_steps("cryptobatch", "20260101", "2026-01-01")]
     chk("⑰ `--only` 空匹配 ⇒ 判为 bad_args（旧行为是「全 skipped 再报 PASS」）",
         only_unmatched({"zzz-none"}, _ids) is True, _ids)
     chk("⑰b `--only` 命中任一步 ⇒ 不算空匹配（不误拦）",
-        only_unmatched({"c1"}, _ids) is False, _ids)
+        only_unmatched({"b0"}, _ids) is False, _ids)
     chk("⑰c `--only` 未给 ⇒ 不算空匹配", only_unmatched(set(), _ids) is False, _ids)
     _rdeps = {s[0]: s[3] for s in build_steps("research", "20260101", "2026-01-01")}
     chk("research 的 r2 对 r1 是软依赖（否则 r1 部分失败会跳过派生）", "~r1" in _rdeps.get("r2", []),
@@ -2621,12 +2753,14 @@ def _selftest() -> int:
     # ⑬b/⑬c（2026-10-20 老板令"机械只落原始层、入库放 23:00"的回归）
     #    旧形态是 c1+c1b 同 phase；现在拆成 crypto（只取数）与 cryptonight（入库+归档+质检）。
     #    这两条判据存在的意义：**谁把写库的东西加回每小时机械，谁就必须看见它变红**。
-    _cst = {s[0]: s for s in build_steps("crypto", "20260101", "2026-01-01")}
-    chk("⑬b crypto phase **只有取数步**（只落原始层，不含入库/归档/质检任何写库步）",
-        set(_cst) == {"c1"} and "--raw-only" in _cst["c1"][2]
-        and not any("--from-raw" in x[2] or "加密归档源" in x[2] or "加密质检" in x[2]
-                    for x in _cst.values()),
-        f"实得步={ {k: v[2][:3] for k, v in _cst.items()} }")
+    _cst = {s[0]: s for s in build_steps("crypto", "20260101", "2026-01-01", gate=False)}
+    _bst_ids = [s[0] for s in _crypto_batch_steps()]
+    chk("⑬b crypto phase = **加密批处理入口（带闸）**：闸开时与 cryptobatch **同一份步骤**"
+        "（b0..b9），闸关时 0 步 —— 不许再回到「每小时取 2 档」的滚动形态",
+        [s[0] for s in _cst.values()] == _bst_ids
+        and any("--raw-only" in x[2] for x in _cst.values())
+        and "--load-day" in " ".join(a for x in _cst.values() for a in x[2]),
+        f"实得步={sorted(_cst)} 期望={_bst_ids}")
     _nst = {s[0]: s for s in build_steps("cryptonight", "20260101", "2026-01-01")}
     chk("⑬c cryptonight 四段齐备（n0=事实层 / n1=入库 / n2=归档源 / n3=质检 / n4=维护）",
         all(k in _nst for k in ("n0", "n1", "n2", "n3", "n4"))
@@ -2639,6 +2773,21 @@ def _selftest() -> int:
     _n1_days = [a for a in _nst["n1"][2] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", a)]
     chk("⑬d n0/n1 **共用同一窗口**（日期逐字相同、且来自 crypto_night_days()）",
         _n0_days == _n1_days == crypto_night_days(), f"n0={_n0_days} n1={_n1_days}")
+    # ⑬i **cryptobatch 的七步顺序 + 日 = UTC 昨天**（2026-10-31 老板令：废每小时、改每天一次批处理）
+    #   为什么必须有这条：b2（期望清单）/b3（day_source）是**易漏步** —— 漏了 b3，`--load-day`
+    #   直接 `B1 质量标记缺失（day_source 对不上）`（2026-10-31 实测）；漏了 b2，新日根本不进台账。
+    #   负例：删掉 b2/b3 任一 ⇒ 下面 all(...) 立刻 False ⇒ 红。
+    _bst = {s[0]: s for s in build_steps("cryptobatch", "20260101", "2026-01-01")}
+    _b0_days = [a for a in _bst.get("b0", ("", "", []))[2]
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", a)]
+    chk("⑬i cryptobatch 七步齐备（b0 取数 / b1 事实层 / b2 期望清单 / b3 day_source / "
+        "b4 入库 / b8 质检 / b9 维护），且 b0 的日 = UTC 昨天（已收线）",
+        all(k in _bst for k in ("b0", "b1", "b2", "b3", "b4", "b8", "b9"))
+        and any("--emit-day-source" in a for a in _bst["b3"][2])
+        and any("--refresh-inventory" in a for a in _bst["b2"][2])
+        and _b0_days and set(_b0_days) == {crypto_batch_day()}
+        and "--raw-only" in _bst["b0"][2],
+        f"实得步={sorted(_bst)} b0 日={_b0_days} 期望={[crypto_batch_day()]}")
     chk("⑬d' n1 已改为 `加密重建.py --load-day`（不再走 加密日更.py --from-raw）",
         "加密重建.py" in " ".join(_nst["n1"][2]) and "--load-day" in _nst["n1"][2]
         and "加密日更.py" not in " ".join(_nst["n1"][2]), _nst["n1"][2][:6])
@@ -2697,24 +2846,24 @@ def _selftest() -> int:
     # ⑬ crypto 一轮的**节拍预算**：Windows 任务是每 60 分钟一次且 `MultipleInstancesPolicy=IgnoreNew`
     #    ⇒ 任何一轮 > 3600s，**下一小时的触发会被静默丢掉**（不报错、不排队，事后只有"少了一轮"）。
     #    所以"加步/加超时"必须过这一关：填满 3600 就该重新算账，而不是等它某天开始丢槽。
-    _tmo = {s[0]: s[5] for s in build_steps("crypto", "20260101", "2026-01-01")}
+    _tmo = {s[0]: s[5] for s in build_steps("cryptobatch", "20260101", "2026-01-01")}
     _sum = sum(_tmo.values())
-    chk("crypto 一轮的步超时之和 ≤ 3600s（每小时一轮 ⇒ 超了会静默丢槽）",
-        _sum <= 3600, f"合计 {_sum}s：{_tmo}")
+    chk("⑬ crypto 批处理步超时之和 ≤ 6h（北京 08:15 起跑 ⇒ 最迟 14:15 收尾，早于 17:00 A 股 ingest）",
+        _sum <= 6 * 3600, f"合计 {_sum}s：{_tmo}")
 
-    # ⑬f **单轮墙钟 ≤ 1800s**（2026-10-27，DEF-20261027-08 验收 ③）—— 比 ⑬ 的 3600s 更严：
-    #   锁等待（`CRYPTO_LOCK_WAIT_S`）+ 步超时之和都必须在这个上限内；且 c1 必须带
-    #   `--round-budget`（否则到点是被超时杀掉 ⇒ rc=124 会被当"真失败"）。
-    chk(f"⑬f 小时链单轮墙钟上界 = 锁等待 {CRYPTO_LOCK_WAIT_S}s + 步超时 {_sum}s "
-        f"≤ {CRYPTO_ROUND_MAX_S}s（谁把等待预算/步超时调回去 ⇒ 当场红）",
-        CRYPTO_LOCK_WAIT_S + _sum <= CRYPTO_ROUND_MAX_S,
-        f"{CRYPTO_LOCK_WAIT_S} + {_sum} = {CRYPTO_LOCK_WAIT_S + _sum}s（上限 {CRYPTO_ROUND_MAX_S}s）")
-    _c1_argv_f = build_steps("crypto", "20260101", "2026-01-01")[0][2]
-    _rb = (_c1_argv_f[_c1_argv_f.index("--round-budget") + 1]
-           if "--round-budget" in _c1_argv_f else "")
-    chk("⑬f' c1 带 `--round-budget`，且 整轮预算 < 步超时 ≤ 单轮上限（否则到点被超时杀 ⇒ rc=124 假失败）",
-        _rb == str(CRYPTO_ROUND_BUDGET_S)        and CRYPTO_ROUND_BUDGET_S < _sum <= CRYPTO_ROUND_MAX_S,
-        f"--round-budget={_rb!r} 步超时={_sum}s 上限={CRYPTO_ROUND_MAX_S}s")
+    # ⑬f **批处理墙钟上界**（2026-10-31 改写：原为"小时链单轮 ≤ 1800s"，那条随每小时链一起作废）：
+    #   锁等待 + 步超时之和必须装进 6h 窗口（任务 ExecutionTimeLimit / 与 A 股链的时点隔离）。
+    chk(f"⑬f 批处理墙钟上界 = 锁等待 {CRYPTO_LOCK_WAIT_S}s + 步超时 {_sum}s ≤ 6h"
+        f"（谁把步超时调大 ⇒ 当场红）",
+        CRYPTO_LOCK_WAIT_S + _sum <= 6 * 3600,
+        f"{CRYPTO_LOCK_WAIT_S} + {_sum} = {CRYPTO_LOCK_WAIT_S + _sum}s（上限 21600s）")
+    _b0_argv = build_steps("cryptobatch", "20260101", "2026-01-01")[0][2]
+    _bg = (_b0_argv[_b0_argv.index("--budget") + 1] if "--budget" in _b0_argv else "")
+    chk("⑬f' b0 是**整日全档一次取**（--raw-only + --budget 3600 + --freqs 全 8 档），"
+        "不是「每小时 2 档」的滚动形态",
+        "--raw-only" in _b0_argv and _bg == "3600"
+        and any("1m,5m,15m,30m,1h,4h,8h,1d" == a for a in _b0_argv),
+        f"--budget={_bg!r} argv={_b0_argv[-8:]}")
     chk("⑬f'' crypto phase 的锁等待上限单独收紧（不再吃全局 2400s ⇒ 光等锁就吃光整轮）",
         CRYPTO_LOCK_WAIT_S < DEFAULT_WAIT_S
         and "min(int(a.wait_writers), CRYPTO_LOCK_WAIT_S)" in open(__file__, encoding="utf-8").read(),
@@ -2745,7 +2894,7 @@ def _selftest() -> int:
     _child_src = (ROOT / "scripts" / "v2" / "落地" / "加密日更.py").read_text(encoding="utf-8")
     _m_vf = re.search(r"value_flags=\((.*?)\)", _child_src, re.S)
     _child_vf = set(re.findall(r'"(--[a-z0-9-]+)"', _m_vf.group(1))) if _m_vf else set()
-    _c1_argv2 = build_steps("crypto", "20260101", "2026-01-01")[0][2]
+    _c1_argv2 = build_steps("cryptobatch", "20260101", "2026-01-01")[0][2]
     _valued = set()
     for _i, _tok in enumerate(_c1_argv2[:-1]):
         if _tok.startswith("--") and not _c1_argv2[_i + 1].startswith("--"):
@@ -3224,21 +3373,21 @@ def _selftest() -> int:
             _atomic_write_json(lock_path("crypto"), _blk_doc)
         except Exception:                                            # noqa: BLE001
             pass
-        _r = subprocess.run([PY, __file__, "--phase", "crypto", "--only", "c1",
+        _r = subprocess.run([PY, __file__, "--phase", "cryptobatch", "--only", "b0",
                              "--yield-max", "2", "--wait-writers", "10", "--ignore-memory"],
                             capture_output=True, text=True, encoding="utf-8", errors="replace",
                             env=_env_st, cwd=str(ROOT), timeout=120)
         _tail = ((_r.stdout or "") + (_r.stderr or ""))[-400:]
-        _yrec = sorted(_tmp.glob("机械_crypto_*_yield.json"))
+        _yrec = sorted(_tmp.glob("机械_cryptobatch_*_yield.json"))
         _ydoc = json.loads(_yrec[0].read_text(encoding="utf-8")) if _yrec else {}
         chk("④-e 让路超限的编排器**退出 rc=3**（既不是 rc=0，也没有永久挂）",
             _r.returncode == 3, f"rc={_r.returncode}；尾部：{_tail}")
         chk("④-f 让路超限**如实留痕**：台账 verdict=YIELD_FAILED(让路失败，稍后再试) + blocker + 未跑的步",
             "让路失败" in str(_ydoc.get("verdict")) and bool(
                 (_ydoc.get("give_up") or {}).get("blocker"))
-            and _ydoc.get("skipped_pending") == ["c1"],
+            and _ydoc.get("skipped_pending") == ["b0"],
             f"{_ydoc.get('verdict')!r} / give_up={_ydoc.get('give_up')} / pending={_ydoc.get('skipped_pending')}")
-        for _f in _tmp.glob("机械_crypto_*_yield.json"):
+        for _f in _tmp.glob("机械_cryptobatch_*_yield.json"):
             _f.unlink()
 
         # ⑤ 真·两进程并发取锁（旧轮询式会互等到超时 —— 至少一个必须推进）
