@@ -67,7 +67,7 @@
 | **域演进与审查记录**（各域历次审查 / 修复批次 / 策略结论数字 / 源侧坑 / 性能基线） | `.agents/docs/域演进与审查记录.md` |
 | 工作区目录 / 命名 / 存放边界细则 | `.agents/docs/投资系统总纲.md`（**§附：文件与工作区约定**，2026-10-22 全文并入） |
 | sim_train 迁移进度 / 契约映射（Python→Rust） | `.agents/docs/域演进与审查记录.md`（**§附：sim_train 迁 Rust 契约映射**，2026-10-22 全文并入） |
-| 回测产物规范（策略层，参照 CHESHI 规则） | `.agents/docs/回测产物规范.md` |
+| 回测产物规范（策略层，参照 CHESHI 规则）· **★ 交付读数 `strategy verdict`**（一条命令算完 窗口绩效 / 超额 / β 中性 alpha / 反方证据 / 三条合格线） | `.agents/docs/回测产物规范.md` |
 | **策略层契约 + 风控**（OrderIntent/Fill/AccountSnapshot 三凭证 · 限额与急停 · P0/P1/P2 已交付，P3/P4/P6 地基已交付） | `.agents/docs/策略层契约.md` + `scripts\v2\策略契约\`（`契约校验.py --self-test` **50 例**（含 decisions 列白名单：`stop_loss` 这类引擎不读的列必红），判据 = 门禁「策略契约」域） |
 | **对拍验收**（改动配可证伪的对拍 / 四种形式判据 / 留痕与例外登记） | `.agents/docs/对拍规范.md` |
 | 备份 / 灾备 / 快照 / 恢复演练 / 保留与删除窗口 | `.agents/docs/备份体系.md` |

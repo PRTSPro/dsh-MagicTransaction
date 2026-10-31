@@ -25,7 +25,7 @@ description: 'A-data 回测规范手册(E:\A-data，把策略跑成回测并解�
 | 步 | 命令（照抄，把 `<>` 换掉） | 判据 / 产出 |
 |:--|:--|:--|
 | ① 跑 | `%PY% scripts\v2\adata.py app strategy backtest --strategy <策略绝对路径> --start <YYYYMMDD> --end latest --json-out <任务目录>\_envelope.json` | ≈30s（加密 5m × 40 标的 × ~300 天实测）。`--end latest` = **库里最后一根 bar 的日期**（不用先探水位/不用问 status）；`--json-out` = **纯 JSON 信封**（不用从进度条里捞 `{"schema"`） |
-| ② 读 | `cd E:\A-data\apps` 再 `%PY% -m strategy verdict --run <①信封里的 data.artifact_dir> --md <任务目录>\交付读数.md` | **≈1s**。窗口绩效 / 基准 / **numeric 超额 pp** / beta / **beta 中性化年化 alpha（对同池 与 对 BTC，含 t）** / 季度+月度 / 成本与资金费 / **老板三条线判定（合格\|不合格）** / `caveats` = 没验证项 |
+| ② 读 | `cd E:\A-data\apps` 再 `%PY% -m strategy verdict --run <①信封里的 data.artifact_dir> --md <任务目录>\交付读数.md` | **≈1s**。窗口绩效 / 基准 / **numeric 超额 pp** / beta / **beta 中性化年化 alpha（对同池 与 对 BTC，含 t）** / 季度+月度 / **反方证据（top5 集中度 · 末日敏感 · 正收益日占比）** / 成本与资金费（含符号） / **老板三条线判定（合格\|不合格）** / `caveats` = 没验证项 |
 | ③ 交付 | md 内容贴回老板 + 落 `工作区\<任务>_<YYYYMMDD>\` | 五要素齐才算交付：①区间+总收益 ②年化+夏普+MDD ③同期同池基准+numeric 超额 ④口径四件 ⑤alpha 写清对哪个基准 |
 
 - **别在 ① 之前"先探水位"**：老板说"回测到数据库最新"就是 `--end latest`；说"某年"就是
