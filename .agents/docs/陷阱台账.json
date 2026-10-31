@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-10-31",
+ "seeded_at": "2026-11-01",
  "entries": {
   "0c3b3ffb5923": {
    "title": "已知陷阱（历史踩过，勿重蹈）",
@@ -2800,6 +2800,16 @@
    "judge": "apps/live_crypto/tests/test_risk.py::⑬1~⑬9",
    "review_due": "2027-02-28",
    "note": "DEF-20261031-02；同域回归：test_target_semantics.py::H1~H5 / test_intraday.py::S12a~e；运行时 risk.EQUITY_BASIS_MISMATCH"
+  },
+  "5fabbe293064": {
+   "title": "🚨 **「rc=0」≠「东西真的动了」**：一夜抓到三处同族病（2026-11-01 02:10 质检轮）",
+   "line": 2709,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-01",
+   "note": null
   }
  }
 }

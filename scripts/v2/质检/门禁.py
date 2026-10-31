@@ -1366,6 +1366,10 @@ DOMAIN_INPUTS: dict = {
     #    现场：本轮改了 `复盘.py` + `.agents/docs/复盘日报.md` + `daily-review` 技能，
     #    `--affect` 只报「复盘日报.md 没有登记输入面」。登记后：改这三类 ⇒ 必跑「复盘域」。
     "复盘域": ["scripts/v2/复盘.py", ".agents/docs/复盘日报.md", ".agents/skills/daily-review"],
+    # 🔴 2026-11-01：**「陷阱台账」此前没有输入面登记** —— 实测改陷阱全集正本
+    #    `.agents/docs/已知陷阱.md` 后 `--affect` 直接 fail-closed：「1 条改动路径没有任何域登记输入面」。
+    #    登记后：改陷阱文档 / 侧车索引 ⇒ 必跑「陷阱台账」域（与上面 `复盘域` 同一类补登记）。
+    "陷阱台账": [".agents/docs/已知陷阱.md", ".agents/docs/陷阱台账.json"],
     # ── data：落地脚本 + 三层目录（库/事实层/原始层）
     "加密域质检": ["scripts/v2/落地/加密", f"{_F}/crypto",
                 f"{_E}/ducklake_crypto_v2"],
