@@ -189,6 +189,19 @@ CONFIG = {
         # 依据：本机实测 BTC 效率系数 ER 分档下，趋势腿在低 ER（<0.10，震荡）为 -11.9bp/日、夏普 -2.05；
         # 中 ER +3.7bp/0.54；高 ER +24.8bp/3.53。⇒ 震荡市开趋势腿是自残。
         # ER = |close_t - close_{t-N}| / Σ|Δclose|（N 根日线，只用当日及以前）。
+        # ===== 逻辑层开关（2026-10-31 五轮；缺省全是原行为）=====
+        # ① 信号形态：sign=纯符号投票（原版）；ir=风险调整动量（m/σ，让高波动标的的"同向"打折）
+        "mom_mode": "sign",
+        # ③ 信号平滑（滞回）：score 用过去 k 日的**均值**代替当日值 ⇒ 抑制频繁翻向。
+        #    依据：交易分析显示 62% 的仓位持有 ≤7 天且合计净亏 -78,749（噪音交易）。
+        #    1 = 不平滑（原行为）。
+        "score_smooth": 1,
+        # ② 回撤风控（逐标的、连续减仓，不引入状态机）：
+        #    多头按 20 日高点回撤、空头按 20 日低点反弹，超过 dd_soft 减半、超过 dd_hard 清零。
+        #    0 = 关闭（原行为）。
+        "dd_soft": 0.0,
+        "dd_hard": 0.0,
+        "dd_win": 20,
         "regime_gate": 0,     # 1=启用：ER < er_lo 时**不开新仓**（已有仓位仍按信号持有）
         "er_n": 20,           # ER 回看根数（日线）
         "er_lo": 0.10,        # 低于此值视为震荡市
@@ -456,6 +469,62 @@ WITH b AS (
                             "sum(abs(p.score) / greatest(p.sig, 0.0001)) FILTER (WHERE p.in_pool = 1)")
         body = body.replace("THEN abs(score) / denom * scale ELSE 0.0 END AS w",
                             "THEN (abs(score) / greatest(sig, 0.0001)) / denom * scale ELSE 0.0 END AS w")
+    _smooth = int(p.get("score_smooth", 1) or 1)
+    if _smooth > 1:
+        _old_s = (("), s AS (\n"
+                   "    SELECT *, (%s) / %d.0 AS score\n"
+                   "    FROM b\n"
+                   "    WHERE m%d IS NOT NULL") % (sgn_sum, n, wins[-1]))
+        _new_s = (("), s0 AS (\n"
+                   "    SELECT *, (%s) / %d.0 AS score_raw\n"
+                   "    FROM b\n"
+                   "    WHERE m%d IS NOT NULL\n"
+                   "), s AS (\n"
+                   "    SELECT *, avg(score_raw) OVER (PARTITION BY ts_code ORDER BY time\n"
+                   "                  ROWS BETWEEN " + str(_smooth - 1) + " PRECEDING AND CURRENT ROW) AS score\n"
+                   "    FROM s0") % (sgn_sum, n, wins[-1]))
+        body = body.replace(_old_s, _new_s, 1)
+    mom_mode = str(p.get("mom_mode", "sign"))
+    if mom_mode not in ("sign", "ir"):
+        raise ValueError(f"mom_mode 只能是 sign / ir，得到 {mom_mode!r}")
+    if mom_mode == "ir":
+        # 风险调整动量：score = Σ(m_i / σ_i) / n，σ_i 用"变异系数"近似日波动率
+        #   = stddev(close, 20) / avg(close)，避免再套一层窗口（DuckDB 窗口函数不可嵌套）
+        body = body.replace(
+            "           avg(amount) OVER (PARTITION BY ts_code ORDER BY time\n"
+            "                             ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS amt20,",
+            "           avg(amount) OVER (PARTITION BY ts_code ORDER BY time\n"
+            "                             ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS amt20,\n"
+            "           stddev_samp(close) OVER (PARTITION BY ts_code ORDER BY time\n"
+            "                             ROWS BETWEEN {dwm1} PRECEDING AND CURRENT ROW)\n"
+            "             / nullif(avg(close) OVER (PARTITION BY ts_code ORDER BY time\n"
+            "                             ROWS BETWEEN {dwm1} PRECEDING AND CURRENT ROW), 0) AS sigm,".format(
+                dwm1=int(p.get("mom_sig_win", 20)) - 1))
+        body = body.replace(
+            "    SELECT *, (%s) / %d.0 AS score" % (sgn_sum, n),
+            "    SELECT *, (%s) / %d.0 AS score" % (
+                " + ".join("sign(m%d) * least(abs(m%d) / nullif(sigm, 0.0001), 3.0)" % (x, x) for x in wins), n))
+    if float(p.get("dd_soft", 0) or 0) > 0:
+        body = body.replace(
+            "           close / lag(close, 1) OVER w - 1.0 AS r1",
+            "           close / lag(close, 1) OVER w - 1.0 AS r1,\n"
+            "           close / nullif(max(close) OVER (PARTITION BY ts_code ORDER BY time\n"
+            "                             ROWS BETWEEN {dwm1} PRECEDING AND CURRENT ROW), 0) - 1.0 AS dd_hi,\n"
+            "           close / nullif(min(close) OVER (PARTITION BY ts_code ORDER BY time\n"
+            "                             ROWS BETWEEN {dwm1} PRECEDING AND CURRENT ROW), 0) - 1.0 AS dd_lo".format(
+                dwm1=int(p.get("dd_win", 20)) - 1))
+        _gc = float(p["gate_cut"])
+        body = body.replace(
+            "THEN %s ELSE 1.0 END) AS gf," % _gc,
+            "THEN %s ELSE 1.0 END) AS gf,\n"
+            "           (CASE WHEN p.score > 0 AND p.dd_hi <= -{dh} THEN 0.0\n"
+            "                 WHEN p.score > 0 AND p.dd_hi <= -{ds} THEN 0.5\n"
+            "                 WHEN p.score < 0 AND p.dd_lo >= {dh} THEN 0.0\n"
+            "                 WHEN p.score < 0 AND p.dd_lo >= {ds} THEN 0.5 ELSE 1.0 END) AS rf,".format(
+                ds=float(p["dd_soft"]),
+                dh=float(p.get("dd_hard") or p["dd_soft"])) % _gc)
+        body = body.replace("THEN abs(score) / denom * scale ELSE 0.0 END AS w",
+                            "THEN abs(score) / denom * scale * rf ELSE 0.0 END AS w")
     if int(p.get("regime_gate", 0)) == 1:
         # 震荡市闸门：ER < er_lo 时把**设计权重**乘 0（不开新仓；已有仓位由 target 协议自然衰减到 0）
         body = body.replace(
