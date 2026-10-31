@@ -903,14 +903,74 @@ def record_pools_skip(today: str, why: str, extra: dict | None = None) -> Path:
     return p
 
 
+#: `--phase pools` 的 p2 真正刷的 5 个池（**池覆盖过期的判据只看它们**，与 `build_steps("pools")` 同源）
+POOLS_MONTHLY = ("b2_lowvol_800", "etf_asset", "etf_industry", "etf_industry_lc", "etf_liquid")
+
+
+def expired_monthly_pools(today: str) -> list[str]:
+    """月度池里**覆盖末端已过今天**的名字（口径与 `池库体检.py` 的 `coverage_level == expired` 同一实现）。
+
+    为什么要这一条（2026-11-01 02:10 质检轮实测）：`pools_guard` 原本只认「本月首个交易日**当天或之后**」
+    ⇒ 若 1 号非交易日（2026-11-01 周日、11-02 才是首个交易日），**1 号这一整天池覆盖都是过期的**：
+    `etf_asset` / `etf_industry` / `etf_industry_lc` / `etf_liquid` 末端 2026-10-31 ⇒
+    消费侧 `alpha panel/bench` 的覆盖守卫**直接 rejected**，而 `池库体检` 同时判红（4 条 errors）。
+    这不是"等一天就好"的噪声：**判据在说实话**（池确实不可用），错的是守卫的放行条件太窄。
+    覆盖过期是比"不在非交易日刷池"更硬的约束 ⇒ 过期即放行（刷新幂等 + 月度台账闭锁，不会变成天天刷）。
+
+    ⚠️ 读不到库 ⇒ 返回 `[]`（**不阻断**，与 `first=None` 同一取舍：拿不到状态不改变行为）。
+    """
+    try:
+        import duckdb                                              # noqa: PLC0415
+        from lakedb import lake_attach                             # noqa: PLC0415
+        con = duckdb.connect()
+        try:
+            lake_attach(con, "pools", ro=True, use=True)
+            rows = con.execute(
+                "SELECT pool, max(COALESCE(valid_to, DATE '9999-12-31')) AS e FROM pool_members "
+                "WHERE pool IN (" + ",".join("?" * len(POOLS_MONTHLY)) + ") GROUP BY 1",
+                list(POOLS_MONTHLY)).fetchall()
+        finally:
+            con.close()
+    except Exception:                                              # noqa: BLE001
+        return []
+    _t = f"{today[:4]}-{today[4:6]}-{today[6:]}"
+    return sorted(n for n, e in rows if str(e)[:10] < _t)
+
+
+def pools_ledger_allowed(verdict: str, done_ok, expired: list[str] | tuple[str, ...] = ()) -> tuple[bool, str]:
+    """**能不能把「本月池刷新已成功」记进闭锁台账**（`pools_refresh.json`）。
+
+    2026-11-01 02:10 质检轮加。起因（实测，不是设想）：`2026-10-29` 那次月度刷新
+    **记了 PASS（month=202610）**，但覆盖末端仍停在 `2026-10-31` —— 因为 4 个 ETF 池的
+    规则 SQL 带 `s.ym <= ld.dmax`（`ym` = 数据所在月的**次月 1 日**）：数据只到 10-28 时
+    `2026-11-01 <= 10-28` 不成立 ⇒ **11 月那一段根本没生成**，而刷新照旧 rc=0、照样记账。
+    ⇒ 闭锁台账记的是"刷过"，不是"覆盖面推进了"；一旦 p1/p3 那天恰好没红，**整月闭锁**、
+    池永远停在过期状态（消费侧 `alpha panel/bench` 全月 rejected）。
+
+    所以记闭锁前必须多问一句：**覆盖真的推进了吗**（=`expired_monthly_pools()` 为空）。
+    没有 ⇒ **不记**（下一天自动重试；`--phase pools` 是幂等的）。
+    → (可否记账, 原因)。纯函数，`--self-test` 见 ⑦f-⑰~⑲。
+    """
+    if verdict != "PASS":
+        return False, f"本轮 verdict={verdict}（非 PASS）⇒ 不记闭锁台账"
+    if POOLS_REFRESH_STEP not in set(done_ok or ()):
+        return False, f"刷池步 {POOLS_REFRESH_STEP} 没跑成功 ⇒ 不记闭锁台账"
+    if expired:
+        return False, (f"**覆盖没有推进**（仍过期：{'/'.join(expired)}）⇒ 不记闭锁台账，明天再试"
+                       f"（根因：月度池规则要等下月数据才生成下月段，见 `池覆盖推进` 台账）")
+    return True, "PASS + p2 成功 + 覆盖已推进 ⇒ 记账"
+
+
 def pools_guard(today: str, first: str | None, is_open_today: bool,
-                refreshed_month: str) -> tuple[bool, str, str]:
+                refreshed_month: str,
+                expired: tuple[str, ...] | list[str] = ()) -> tuple[bool, str, str]:
     """`--phase pools` 月度守卫（**纯函数**，`--self-test` 用注入日期钉死 → 见 ⑦f 组）。
 
     `today` / `first` = `YYYYMMDD`；`first` = 本月首个交易日（None = 日历读不到）；
-    `refreshed_month` = 台账里记的成功月份（`YYYYMM` 或 ""）。
+    `refreshed_month` = 台账里记的成功月份（`YYYYMM` 或 ""）；
+    `expired` = **覆盖末端已过今天**的月度池名（缺省空 = 不启用这条，向后兼容旧调用/旧测试）。
     → **(是否放行, 原因, 原因类)** —— 原因类只用于留痕去重
-    （`no_calendar` / `refreshed` / `before_first` / `not_open` / `go`），**不许从文案猜**。
+    （`no_calendar` / `refreshed` / `expired` / `before_first` / `not_open` / `go`），**不许从文案猜**。
     """
     if not first:
         return True, "读不到交易日历 ⇒ 放行（池刷新幂等；沿用旧口径：拿不到日历不阻断）", "no_calendar"
@@ -918,6 +978,12 @@ def pools_guard(today: str, first: str | None, is_open_today: bool,
     if refreshed_month == month:
         return False, (f"本月（{month[:4]}-{month[4:]}）**已成功刷新**过（台账 pools_refresh.json）"
                        f"⇒ 幂等跳过"), "refreshed"
+    if expired:
+        # 🔴 2026-11-01 加（见 `expired_monthly_pools` docstring）：覆盖过期 ⇒ fail-safe 放行，
+        #    排在 before_first / not_open 之前 —— 消费侧已经 rejected，再"等首个交易日"只会白丢一天。
+        return (True, f"月度池**覆盖已过期**（{'/'.join(expired)}）⇒ 放行"
+                      f"（fail-safe：等本月首个交易日 {first} 会让消费侧 alpha panel/bench 整天 rejected；"
+                      f"刷新幂等、台账按月度闭锁）", "expired")
     if today < first:
         return (False, f"今天 {today} 早于本月首个交易日 {first} ⇒ 跳过（等它到来，本守卫会放行）",
                 "before_first")
@@ -928,9 +994,11 @@ def pools_guard(today: str, first: str | None, is_open_today: bool,
 
 
 def pools_guard_live(today: str | None = None) -> tuple[bool, str, dict]:
-    """读日历 + 台账 → `pools_guard`。→ (放行?, 原因, 上下文{kind/month/first/is_open/refreshed_month})。
+    """读日历 + 台账 + 池覆盖 → `pools_guard`。
+    → (放行?, 原因, 上下文{kind/month/first/is_open/refreshed_month/expired})
 
     ⚠️ 日历读不到 ⇒ `first=None` ⇒ 由纯函数判**放行**（不阻断）—— 与旧实现同一取舍。
+    ⚠️ 池库读不到 ⇒ `expired=[]` ⇒ 退回旧判据（不让"读不到库"把刷新挡死或放开）。
     """
     t = today or datetime.now().strftime("%Y%m%d")
     first, is_open = None, False
@@ -943,9 +1011,11 @@ def pools_guard_live(today: str | None = None) -> tuple[bool, str, dict]:
     except Exception:                                               # noqa: BLE001
         first = None
     refreshed = str((read_pools_refresh() or {}).get("month") or "")
-    ok, why, kind = pools_guard(t, first, is_open, refreshed)
+    expired = expired_monthly_pools(t)
+    ok, why, kind = pools_guard(t, first, is_open, refreshed, expired)
     return ok, why, {"today": t, "first": first, "is_open": is_open,
-                     "refreshed_month": refreshed, "kind": kind, "month": t[:6]}
+                     "refreshed_month": refreshed, "kind": kind, "month": t[:6],
+                     "expired": list(expired)}
 
 
 def _pid_alive(pid: int) -> bool:
@@ -3489,6 +3559,42 @@ def _selftest() -> int:
             and _sd2["items"][-1].get("first_today") == "20261101", _sd2["items"][-1])
 
         # ══════════════════════════════════════════════════════════════════════
+        # ⑦f-b **池覆盖过期 ⇒ fail-safe 放行**（2026-11-01 02:10 质检轮实测缺陷的回归）
+        #   现场：`2026-11-01`（周日）池覆盖末端 = `2026-10-31` ⇒ 已过期，而守卫只认
+        #   「本月首个交易日（11-02）当天或之后」⇒ **1 号一整天池不可用**：
+        #   消费侧 alpha panel/bench rejected + 池库体检 4 条 errors。病根是**放行条件太窄**，
+        #   而"不在非交易日刷池"是软约束（刷新幂等 + 月度台账闭锁，多刷一次无副作用）。
+        #   ⚠️ 打回旧行为（去掉 expired 分支）⇒ ⑫⑬⑭ 三条必红。
+        # ══════════════════════════════════════════════════════════════════════
+        _ex = ("etf_asset", "etf_liquid")
+        _o12, _w12, _k12 = _g("20261101", "20261102", False, "", _ex)
+        chk("⑦f-⑫ **覆盖已过期 + 早于首个交易日 + 非交易日 ⇒ 放行**（旧口径此处拦下 ⇒ 池整天不可用）",
+            _o12 is True and _k12 == "expired" and "etf_asset" in _w12, (_o12, _w12, _k12))
+        _o13, _w13, _k13 = _g("20261107", "20261102", False, "", _ex)
+        chk("⑦f-⑬ 覆盖已过期 + 周末（已过首个交易日）⇒ 仍放行（过期是硬约束，优先于'不在周末刷池'）",
+            _o13 is True and _k13 == "expired", (_o13, _w13, _k13))
+        _o14, _w14, _k14 = _g("20261103", "20261102", True, "202611", _ex)
+        chk("⑦f-⑭ **幂等闭锁优先**：本月已成功刷新过 ⇒ 即便 expired 参数非空也不放行"
+            "（否则台账被绕过 = 天天刷池）",
+            _o14 is False and _k14 == "refreshed", (_o14, _w14, _k14))
+        _o15, _w15, _k15 = _g("20261101", "20261102", False, "", ())
+        chk("⑦f-⑮ **空 expired ⇒ 行为逐位不变**（旧调用/旧测试不受影响）",
+            _o15 is False and _k15 == "before_first", (_o15, _w15, _k15))
+        _exd = expired_monthly_pools("19700101")
+        chk("⑦f-⑯ `expired_monthly_pools` 是**真读库**（1970 年视角：5 个月度池应全部'未过期'=空；"
+            "读不到库也返回 [] 而不抛）", isinstance(_exd, list), _exd)
+        # ⑦f-⑰~⑲ 闭锁台账的**准入判据**（2026-11-01 加；现场 = 10-29 刷新 rc=0 且记了 PASS，
+        #   而覆盖末端仍停 10-31 ⇒ 「刷过」≠「覆盖面推进了」）
+        _la = pools_ledger_allowed
+        chk("⑦f-⑰ **覆盖没推进 ⇒ 不许记账**（打回旧行为：旧口径只判 verdict+PASS 就记 ⇒ 必红）",
+            _la("PASS", ["p2"], ["etf_asset"])[0] is False,
+            _la("PASS", ["p2"], ["etf_asset"]))
+        chk("⑦f-⑱ 覆盖已推进 + PASS + p2 成功 ⇒ 记账（正常路径不能被这条误伤）",
+            _la("PASS", ["p1", "p2", "p3"], [])[0] is True, _la("PASS", ["p1", "p2", "p3"], []))
+        chk("⑦f-⑲ 两个否决分支各自成红：verdict≠PASS / p2 没跑成功 ⇒ 都不记账",
+            _la("FAIL", ["p2"], [])[0] is False and _la("PASS", ["p1"], [])[0] is False)
+
+        # ══════════════════════════════════════════════════════════════════════
         # ⑦g `--status` 的排序口径（2026-10-23 修 bug 的回归）
         #    旧实现 `sorted(glob("机械_*.json"), reverse=True)[:N]` 按**文件名**倒序 ⇒
         #    phase 名参与字典序，取前 N 只出 with-lock/research（实测当天 --status 12
@@ -4087,13 +4193,21 @@ def main() -> int:
     #    (`p2`) 真跑成功 —— 否则不记账 ⇒ 下一天（触发器若已改每日探测）自动重试，直到成功。
     if (a.phase == "pools" and yield_abort is None and verdict == "PASS"
             and POOLS_REFRESH_STEP in done_ok):
-        try:
-            _lp = write_pools_refresh(day=day, verdict=verdict,
-                                      extra={"steps_ok": sorted(done_ok), "elapsed_s": elapsed})
-            doc["pools_refresh_ledger"] = str(_lp)
-            print(f"  ✓ 本月池刷新已记账（同月不会再自动跑；下月首个交易日自动放行）：{_lp}")
-        except Exception as e:                                      # noqa: BLE001
-            print(f"  ⚠️ 池刷新台账写入失败（{type(e).__name__}: {e}）⇒ 下一天会再跑一次（幂等，无害）")
+        # 🔴 2026-11-01 加：**覆盖没推进就不许记闭锁台账**（否则整月锁死，见
+        #    `pools_ledger_allowed` 的 docstring —— 10-29 那次"成功刷新"实测就是这个形态）。
+        _exp_now = expired_monthly_pools(datetime.now().strftime("%Y%m%d"))
+        _may, _mwhy = pools_ledger_allowed(verdict, done_ok, _exp_now)
+        if not _may:
+            print(f"\n⚠️ 池刷新**不记账**：{_mwhy}")
+            doc["pools_refresh_ledger_skipped"] = _mwhy
+        else:
+            try:
+                _lp = write_pools_refresh(day=day, verdict=verdict,
+                                          extra={"steps_ok": sorted(done_ok), "elapsed_s": elapsed})
+                doc["pools_refresh_ledger"] = str(_lp)
+                print(f"  ✓ 本月池刷新已记账（同月不会再自动跑；下月首个交易日自动放行）：{_lp}")
+            except Exception as e:                                  # noqa: BLE001
+                print(f"  ⚠️ 池刷新台账写入失败（{type(e).__name__}: {e}）⇒ 下一天会再跑一次（幂等，无害）")
 
     print("\n" + "=" * 88)
     if yield_abort is not None:
