@@ -185,6 +185,13 @@ CONFIG = {
         # 趋势强度门槛（2026-10-31 三轮）：|score| < 该值不持仓（缺省 0 = 原行为）。
         #   score = 多窗口符号投票均值，∈[-1,1]；0.6 表示"至少 3/5 个窗口同向"。
         "min_abs_score": 0.0,
+        # ===== 震荡市闸门（2026-10-31 四轮；缺省关）=====
+        # 依据：本机实测 BTC 效率系数 ER 分档下，趋势腿在低 ER（<0.10，震荡）为 -11.9bp/日、夏普 -2.05；
+        # 中 ER +3.7bp/0.54；高 ER +24.8bp/3.53。⇒ 震荡市开趋势腿是自残。
+        # ER = |close_t - close_{t-N}| / Σ|Δclose|（N 根日线，只用当日及以前）。
+        "regime_gate": 0,     # 1=启用：ER < er_lo 时**不开新仓**（已有仓位仍按信号持有）
+        "er_n": 20,           # ER 回看根数（日线）
+        "er_lo": 0.10,        # 低于此值视为震荡市
         "min_age_bars": 90,
         # 信号：多窗口时间序列动量投票（逗号分隔）
         "windows": "15,20,25,30,35",
@@ -366,6 +373,18 @@ WITH b AS (
            close > avg(close) OVER (ORDER BY time
                        ROWS BETWEEN %d PRECEDING AND CURRENT ROW) AS bull
     FROM bars WHERE ts_code = 'BTCUSDT'
+), btc_ad AS (
+    -- ER 的两层：先算 |Δclose|，再滚动求和；最后除以 N 根净位移（窗口函数不可嵌套）
+    SELECT time, close, abs(close - lag(close) OVER (ORDER BY time)) AS ad
+    FROM bars WHERE ts_code = 'BTCUSDT'
+), btc_adn AS (
+    SELECT time, close,
+           sum(ad) OVER (ORDER BY time ROWS BETWEEN %d PRECEDING AND CURRENT ROW) AS ad_n
+    FROM btc_ad
+), btc_er AS (
+    SELECT time,
+           abs(close - lag(close, %d) OVER (ORDER BY time)) / nullif(ad_n, 0) AS er
+    FROM btc_adn
 ), w AS (
     SELECT p.ts_code, p.time, p.score, p.in_pool, c.scale,
            (CASE WHEN p.score > 0 AND coalesce(bt.bull, TRUE) = FALSE THEN %s ELSE 1.0 END) AS gf,
@@ -408,7 +427,8 @@ WITH b AS (
 """
     body = body % (mom_cols, sgn_sum, n, wins[-1], int(p["min_age_bars"]),
                    int(p["top_n"]), float(p["vol_target"]), int(p["vol_win"]),
-                   float(p["vol_cap"]), int(p["gate_ma"]) - 1, float(p["gate_cut"]))
+                   float(p["vol_cap"]), int(p["gate_ma"]) - 1,
+                   int(p["er_n"]) - 1, int(p["er_n"]), float(p["gate_cut"]))
 
     # ===== 2026-10-31 三轮：宽进严选 + 风险平价权重（两个都**缺省关**，关时 SQL 与逐位行为不变）=====
     # 起因：老板「总仓位 10 只不能变（小资金）」。10 只 vs 20 只实测夏普 0.816 vs 1.2443
@@ -436,6 +456,18 @@ WITH b AS (
                             "sum(abs(p.score) / greatest(p.sig, 0.0001)) FILTER (WHERE p.in_pool = 1)")
         body = body.replace("THEN abs(score) / denom * scale ELSE 0.0 END AS w",
                             "THEN (abs(score) / greatest(sig, 0.0001)) / denom * scale ELSE 0.0 END AS w")
+    if int(p.get("regime_gate", 0)) == 1:
+        # 震荡市闸门：ER < er_lo 时把**设计权重**乘 0（不开新仓；已有仓位由 target 协议自然衰减到 0）
+        body = body.replace(
+            "FROM pk p JOIN sc c USING (time) LEFT JOIN btc bt USING (time)",
+            "FROM pk p JOIN sc c USING (time) LEFT JOIN btc bt USING (time) LEFT JOIN btc_er e USING (time)")
+        body = body.replace(
+            "       sum(abs(p.score)) FILTER (WHERE p.in_pool = 1) OVER (PARTITION BY p.time) AS denom",
+            "       (CASE WHEN e.er IS NOT NULL AND e.er < %r THEN 0.0 ELSE 1.0 END) AS rg,\n"
+            "       sum(abs(p.score)) FILTER (WHERE p.in_pool = 1) OVER (PARTITION BY p.time) AS denom"
+            % float(p["er_lo"]))
+        body = body.replace("THEN abs(score) / denom * scale ELSE 0.0 END AS w",
+                            "THEN abs(score) / denom * scale * rg ELSE 0.0 END AS w")
     long_only = bool(p.get("long_only", False))
     min_abs = float(p.get("min_abs_score", 0.0) or 0.0)
     if long_only or min_abs > 0.0:
