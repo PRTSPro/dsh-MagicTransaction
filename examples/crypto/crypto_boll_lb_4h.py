@@ -26,7 +26,13 @@ CONFIG = {
     "funding": "live",
     "universe": ["crypto:BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,TRBUSDT,DOGEUSDT,BCHUSDT,LINKUSDT,AVAXUSDT,LTCUSDT,BNBUSDT,OPUSDT,ADAUSDT,1000SHIBUSDT,INJUSDT,FILUSDT,APEUSDT,DOTUSDT,APTUSDT,RUNEUSDT,DYDXUSDT,COMPUSDT,GALAUSDT,ETCUSDT,CRVUSDT,NEARUSDT,ATOMUSDT,1000LUNCUSDT,XLMUSDT,GMTUSDT,LPTUSDT,MASKUSDT,OGNUSDT,UNIUSDT,AXSUSDT,AAVEUSDT,SANDUSDT,LDOUSDT,SNXUSDT,SUSHIUSDT"],
     "params": {
-        "ratio_thr": 1.05, "hold_bars": 3, "weight": 0.08, "leverage": 2.0,
+        # 🔴 2026-10-31 老板定口径：默认把分配资金打满（保证金 100%）。
+        #    本策略 lev=2.0 ⇒ 名义 = 保证金 × 2；cap=8 槽 ⇒ 每槽保证金 = 1/8 = 0.125 权益。
+        #    旧值 0.08 是"名义/权益"，×8 只 = 0.64 名义 = 0.32 保证金（只用三成资金）。
+        # 2026-10-31 实测（4h 全窗 2024-02~2026-10）：
+        #   weight 0.25（保证金 100%）→ 夏普 1.551 / MDD 26.8% / 年化 80.7% / alpha +62.2%
+        #   weight 0.125（保证金 50%）→ 夏普 1.583 / MDD 25.0% / 年化 82.3%（略优，但不符合"打满"口径）
+        "ratio_thr": 1.05, "hold_bars": 3, "weight": 0.25, "leverage": 2.0,
         # 🔴 DEF-20261026-20（2026-10-27）：`sl` 原先只写进一个**引擎不读**的 `stop_loss` 列
         #    ⇒「设了 15% 止损」是假的（sl=0.15/0.01/0.0 三次回测**逐位相同**）。
         #    现在：装饰列已删，`sl>0` 直接拒跑（fail-fast），默认 0.0 与历史读数等价。
