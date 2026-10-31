@@ -320,7 +320,17 @@ def fut_symbols_of(universe: object) -> list[str]:
 
 
 def _sha256_codes(codes: list[str]) -> str:
-    return hashlib.sha256("\n".join(sorted(codes)).encode("ascii")).hexdigest()
+    """代码清单指纹（**UTF-8**，2026-10-31 修）。
+
+    🔴 原为 `.encode("ascii")` ⇒ 只要清单里有一只**非 ASCII 合约名**（加密库里现存这类
+    符号，如"牛来USDT"）就抛 `UnicodeEncodeError`。后果不是"少个指纹"而是：
+    `pipeline._emit_report` 的池指纹段被 `except Exception` 吞成 `pool_error`，
+    **`run.json.pool` 落空** —— `crypto_roll` 时点池恰恰以"池是时点的、可审计"为卖点，
+    证据却整块丢失（2026-10-31 生产模式验收实测：PIT top40 的 run.json.pool = {}）。
+    修法 = 改 UTF-8：对**纯 ASCII 清单逐字节相同** ⇒ 既有池指纹逐位不变（零回归）；
+    含非 ASCII 的清单从"崩"变成"能算"，是新能力而不是改口径。
+    """
+    return hashlib.sha256("\n".join(sorted(codes)).encode("utf-8")).hexdigest()
 
 
 def _resolve_pool(name: str, start: str, end: str,

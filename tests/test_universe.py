@@ -30,6 +30,7 @@ from strategy.universe import (  # noqa: E402
     POOLS_CATALOG,
     POOLS_LEGACY,
     _norm_code,
+    _sha256_codes,
     pool_attach_sql,
     pool_join_sql,
     pools_db_path,
@@ -93,6 +94,22 @@ def main() -> int:
         ok(f"norm {raw!r} -> {want}", _norm_code(raw) == want, _norm_code(raw))
     expect_bad("7位数字", lambda: _norm_code("1234567"), "非法代码")
     expect_bad("坏后缀", lambda: _norm_code("600000.XX"), "非法代码")
+
+    print("[2b] 代码清单指纹编码（2026-10-31 修：非 ASCII 合约不得崩）")
+    import hashlib as _hl
+    # ① 纯 ASCII ⇒ 必须与旧 `encode("ascii")` 版本**逐位相同**（既有池指纹零回归）
+    _asc = ["BTCUSDT", "ETHUSDT", "600000.SH"]
+    ok("纯 ASCII 指纹与旧 ascii 版逐位一致",
+       _sha256_codes(_asc) == _hl.sha256("\n".join(sorted(_asc)).encode("ascii")).hexdigest())
+    # ② 含非 ASCII 合约名（加密库现存）⇒ 以前抛 UnicodeEncodeError（run.json.pool 落空），
+    #    现在必须能算出 64 位指纹（不等于"放行非法代码"：符号校验在 crypto_symbol_list）
+    try:
+        _u = _sha256_codes(["牛来USDT", "BTCUSDT"])
+        ok("非 ASCII 合约不抛 + 指纹 64 位", len(_u) == 64 and all(c in "0123456789abcdef" for c in _u), _u)
+    except Exception as e:  # noqa: BLE001
+        ok("非 ASCII 合约不抛 + 指纹 64 位", False, f"{type(e).__name__}: {e}")
+    ok("非 ASCII 与删掉该符号的指纹不同（真的参与哈希）",
+       _sha256_codes(["牛来USDT", "BTCUSDT"]) != _sha256_codes(["BTCUSDT"]))
 
     print("[3] resolve 真池（ducklake_pools）")
     has_db = os.path.exists(pools_db_path())
