@@ -69,6 +69,8 @@ description: 'A-data 策略开发手册(E:\A-data，对策略文件本身负责�
 | **契约速查**(CONFIG 全键/`signals`·`decide`·`manage` 契约/ctx 原语表/口径正本索引) | references\契约速查.md |
 | 审阅门语义/回测步口径/卡住处置 | references\策略开发循环.md §1 |
 | 策略性能与刀锋纪律 / **六道闸上线体检**（`… app strategy gates --strategy F`，缺闸/空实测/机械判据都红） | 性能 → references\策略开发循环.md §5；**闸 0~6 判据与台账格式 → `apps\strategy\gates.py` 头部 + `.agents\docs\因子系统.md` §18** |
+| **研究方法流程**（立项四问 / 资产适配矩阵 / 研究设计 / 五层归因 / 参数 vs 逻辑 / 口径前置 / 验证阶梯 / 上线与下线判据） | `.agents\docs\策略研发方法论.md` |
+| **结果不好、想再调一轮**（先归因到"哪一层"，再决定调参还是改逻辑；禁止拿实现层失败当方向证伪） | `.agents\docs\策略研发方法论.md` §4.4 + §5 |
 | **仓位表达**（`weight` 目标权重 / `qty` / `frac` 三者怎么选 + 目标仓位原语） | references\契约速查.md §8 |
 | **模拟盘**（逐日推进 + 真实账户；`… app strategy paper --dir <账户目录>`） | references\契约速查.md §8.0 |
 | 回测怎么跑/复现/产物解读/数据源/寻优·验证 | 技能 **backtest-cli** |
