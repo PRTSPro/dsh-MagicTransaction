@@ -1334,7 +1334,10 @@ DOMAIN_INPUTS: dict = {
     #    登记后：改任何技能 ⇒ 命中「技能体检」域（外加 `--sec` 里的文本完整性/必驻层等仍要自己跑）。
     "技能体检": [".agents/skills"],
     "策略层测试": ["apps/strategy", "apps/strategy_rs/src", "crates"],
-    "策略契约": ["scripts/v2/策略契约", "apps/strategy"],
+    # 🔴 2026-11-01：`.agents/docs/策略层契约.md` 是「策略契约」域的**口径正本**，此前没登记输入面
+    #    ⇒ `--affect` 改它直接 rc=4（fail-closed 拒绝，不猜）。现场：本晚在 §10 落「分配资金/场口口径」
+    #    （老板 2026-10-31 令）却跑不到该域 —— 与 2026-10-31 给「复盘域」补登记同一形态的病。
+    "策略契约": ["scripts/v2/策略契约", "apps/strategy", ".agents/docs/策略层契约.md"],
     "实盘测试（快档）": ["apps/live"],
     "加密实盘测试（快档）": ["apps/live_crypto"],
     "加密容器健康（live_core）": ["apps/live_core"],
