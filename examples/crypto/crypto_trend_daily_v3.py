@@ -169,6 +169,22 @@ CONFIG = {
         #      top_n=50 VT30：+82.1%  / 年化vol 29.1% / 夏普 0.842 / MDD −29.0% / 拒单 746
         #    ⇒ 引擎里 **20 完胜 50**（收益 5.6 倍、夏普 +0.69、MDD 小 7.4pct）。缺省回到 20。
         "top_n": 20,
+        # 🔴 候选池宽度（2026-10-31 三轮，小资金约束下新增）：
+        #    先按 20 日成交额取 pool_n 只候选，再按 |score|（趋势强度）取前 top_n 只持仓。
+        #    pool_n == top_n ⇒ 等价于原行为（逐位不变）；pool_n > top_n ⇒ "宽进严选"。
+        #    🔴 0 = **跟随 top_n**（缺省）—— 别写死 20，否则 top_n=10 时会静默变成"宽进严选"
+        #    （2026-10-31 踩过：写死 20 让 top10 从 0.816 掉到 0.15，误判为"10 只不可救"）。
+        "pool_n": 0,
+        # 权重口径（2026-10-31 三轮新增，缺省 = 原行为）：
+        #   score      —— |score_i| / Σ|score_j|（动量投票强度加权，原口径）
+        #   risk_parity—— (|score_i|/σ_i) / Σ(|score_j|/σ_j)（再除标的一年化波动 ⇒ 每只风险贡献相近）
+        "weight_mode": "score",
+        # 方向模式（2026-10-31 三轮）：False = 多空对称（原行为）；True = 只做多（score<0 的腿清零）。
+        #   交易分析：多头腿贡献 70% 净利、空头腿 30%，但空头腿在 10 只集中度下会放大回撤。
+        "long_only": False,
+        # 趋势强度门槛（2026-10-31 三轮）：|score| < 该值不持仓（缺省 0 = 原行为）。
+        #   score = 多窗口符号投票均值，∈[-1,1]；0.6 表示"至少 3/5 个窗口同向"。
+        "min_abs_score": 0.0,
         "min_age_bars": 90,
         # 信号：多窗口时间序列动量投票（逗号分隔）
         "windows": "15,20,25,30,35",
@@ -393,6 +409,57 @@ WITH b AS (
     body = body % (mom_cols, sgn_sum, n, wins[-1], int(p["min_age_bars"]),
                    int(p["top_n"]), float(p["vol_target"]), int(p["vol_win"]),
                    float(p["vol_cap"]), int(p["gate_ma"]) - 1, float(p["gate_cut"]))
+
+    # ===== 2026-10-31 三轮：宽进严选 + 风险平价权重（两个都**缺省关**，关时 SQL 与逐位行为不变）=====
+    # 起因：老板「总仓位 10 只不能变（小资金）」。10 只 vs 20 只实测夏普 0.816 vs 1.2443
+    # （MDD 27.93% vs 16.71%）—— 集中度上升后必须换两个东西来补：
+    #   ① 选池：原来"流动性前 10 就持仓"，集中度=流动性顺位；改成"流动性前 pool_n 里按 |score| 选前 top_n"
+    #      ⇒ 池宽（分散度）与持仓数（资金占用）解耦；
+    #   ② 权重：等 score 权重会让高波动币主导组合风险；risk_parity 再除 σ ⇒ 每只贡献相近风险。
+    pool_n = int(p.get("pool_n") or p["top_n"])   # 0/None ⇒ 跟随 top_n（原行为）
+    weight_mode = str(p.get("weight_mode", "score"))
+    if weight_mode not in ("score", "risk_parity"):
+        raise ValueError(f"weight_mode 只能是 score / risk_parity，得到 {weight_mode!r}")
+    if pool_n < int(p["top_n"]):
+        raise ValueError(f"pool_n({pool_n}) 不能小于 top_n({p['top_n']})")
+    if weight_mode == "risk_parity":
+        # 标的一年化波动（只用过去 vol_win 根，不含当日）—— 窗口函数不能嵌套，故单开一层 b2
+        body = body.replace(
+            "), s AS (",
+            "), b2 AS (SELECT *, stddev_samp(r1) OVER (PARTITION BY ts_code ORDER BY time "
+            "ROWS BETWEEN %d PRECEDING AND CURRENT ROW) AS sig FROM b), s AS (" % int(p["vol_win"]))
+        body = body.replace("    FROM b\n    WHERE m%d IS NOT NULL" % wins[-1],
+                            "    FROM b2\n    WHERE m%d IS NOT NULL" % wins[-1])
+        body = body.replace("SELECT p.ts_code, p.time, p.score, p.in_pool, c.scale,",
+                            "SELECT p.ts_code, p.time, p.score, p.sig, p.in_pool, c.scale,")
+        body = body.replace("sum(abs(p.score)) FILTER (WHERE p.in_pool = 1)",
+                            "sum(abs(p.score) / greatest(p.sig, 0.0001)) FILTER (WHERE p.in_pool = 1)")
+        body = body.replace("THEN abs(score) / denom * scale ELSE 0.0 END AS w",
+                            "THEN (abs(score) / greatest(sig, 0.0001)) / denom * scale ELSE 0.0 END AS w")
+    long_only = bool(p.get("long_only", False))
+    min_abs = float(p.get("min_abs_score", 0.0) or 0.0)
+    if long_only or min_abs > 0.0:
+        # 过滤腿（缺省关；关时 SQL 与逐位行为不变）—— 分母与分子**同一条件**，
+        # 否则被过滤的腿仍占名额会把剩下的腿缩水（= 变相降杠杆，不是"只做多"）。
+        cond_p = "p.in_pool = 1"
+        cond_t = "in_pool = 1"
+        if min_abs > 0.0:
+            cond_p += " AND abs(p.score) >= %r" % min_abs
+            cond_t += " AND abs(score) >= %r" % min_abs
+        if long_only:
+            cond_p += " AND p.score > 0"
+            cond_t += " AND score > 0"
+        body = body.replace("FILTER (WHERE p.in_pool = 1)", "FILTER (WHERE %s)" % cond_p)
+        body = body.replace("CASE WHEN in_pool = 1 AND score <> 0 AND denom > 0",
+                            "CASE WHEN %s AND score <> 0 AND denom > 0" % cond_t)
+    if pool_n > int(p["top_n"]):
+        body = body.replace(
+            "), pk0 AS (",
+            "), rk2 AS (\n    SELECT *, CASE WHEN liq_rk <= %d THEN row_number() OVER "
+            "(PARTITION BY time ORDER BY abs(score) DESC, ts_code) END AS sc_rk\n    FROM rk\n), pk0 AS (" % pool_n, 1)
+        body = body.replace("THEN CASE WHEN liq_rk <= %d THEN 1 ELSE 0 END" % int(p["top_n"]),
+                            "THEN CASE WHEN sc_rk <= %d THEN 1 ELSE 0 END" % int(p["top_n"]))
+        body = body.replace("    FROM rk\n), pk AS (", "    FROM rk2\n), pk AS (")
     if sizing_mode == "weight":
         # 🔴 新口径（2026-10-23，引擎契约 v7 + `--weight-rebalance` + `--notional-lev`）：
         #    `weight = wg / max(gross, 1)` ⇒ Σweight = min(gross, 1) ≤ 1（**恒满足 weight∈[0,1]**，
