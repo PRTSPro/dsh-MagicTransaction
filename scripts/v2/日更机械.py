@@ -1852,8 +1852,8 @@ def _crypto_batch_steps() -> list:
     return [
         ("b0", f"加密取数（整日全档 → 原始层 · {_bd}）",
          P("落地", "加密日更.py") + ["--raw-only", "--symbols", "all", "--freqs", _ALLF,
-                                    "--start", _bd, "--end", _bd, "--budget", "3600"],
-         [], True, 4500),
+                                    "--start", _bd, "--end", _bd, "--budget", "5400"],
+         [], True, 6300),
         ("b1", "加密事实层（原始层 → parquet · 强制重做该日）",
          P("落地", "加密事实层.py") + ["--from-raw", "--date", _bd], ["b0"], True, 1800),
         ("b2", "事实层期望清单（--plan --refresh-inventory）",
@@ -2859,9 +2859,9 @@ def _selftest() -> int:
         f"{CRYPTO_LOCK_WAIT_S} + {_sum} = {CRYPTO_LOCK_WAIT_S + _sum}s（上限 21600s）")
     _b0_argv = build_steps("cryptobatch", "20260101", "2026-01-01")[0][2]
     _bg = (_b0_argv[_b0_argv.index("--budget") + 1] if "--budget" in _b0_argv else "")
-    chk("⑬f' b0 是**整日全档一次取**（--raw-only + --budget 3600 + --freqs 全 8 档），"
+    chk("⑬f' b0 是**整日全档一次取**（--raw-only + --budget 5400 + --freqs 全 8 档），"
         "不是「每小时 2 档」的滚动形态",
-        "--raw-only" in _b0_argv and _bg == "3600"
+        "--raw-only" in _b0_argv and _bg == "5400"
         and any("1m,5m,15m,30m,1h,4h,8h,1d" == a for a in _b0_argv),
         f"--budget={_bg!r} argv={_b0_argv[-8:]}")
     chk("⑬f'' crypto phase 的锁等待上限单独收紧（不再吃全局 2400s ⇒ 光等锁就吃光整轮）",
