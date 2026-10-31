@@ -59,6 +59,9 @@ CONFIG = {
         "vol_scale": 0,         # 1：按「ATR20% / 120 日中位」缩放 frac（高波动小仓）
         "vol_clip": 0.6,        # 缩放系数下限（上限 = 1/clip）
         "max_per_day": 0,       # >0：同日最多开仓数（按事件强度 ret5 取前 N）
+        # ── 频率换算用窗口（日线默认 20/120 根；4h 版传 120/720）──
+        "qv_win": 20, "atr_base_win": 120,
+        "bars_per_day": 1.0,     # 每根 bar 覆盖的"日"数（日线=1、4h=0.25、1h=1/24）；qv 阈值统一按"日均额"口径
         "trade_start": "2022-02-01",         # 预热期内不交易
     },
 }
@@ -91,6 +94,9 @@ def _signal_sql(p):
     vol_clip = float(p.get("vol_clip", 0.6))
     vol_cap = (1.0 / vol_clip) if vol_clip > 0 else 1.0
     max_per_day = int(p.get("max_per_day", 0)) or 999999
+    qv_m1 = int(p.get("qv_win", 20)) - 1
+    bpd = float(p.get("bars_per_day", 1.0)) or 1.0
+    atr_m1 = int(p.get("atr_base_win", 120)) - 1
     sql = """
     WITH b AS (
       SELECT ts_code, time, open, high, low, close, amount,
@@ -104,14 +110,14 @@ def _signal_sql(p):
              close / lag(close, {rw}) OVER (PARTITION BY ts_code ORDER BY rn) - 1.0 AS ret5,
              count(*) OVER (PARTITION BY ts_code) AS n_bars,
              avg(amount) OVER (PARTITION BY ts_code ORDER BY rn
-                                    ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS qv20
+                                    ROWS BETWEEN {qv_m1} PRECEDING AND CURRENT ROW) * {bpd} AS qv20
       FROM b
     ), f2 AS (
       SELECT ts_code, time, open, close, rn, amount, ma_t, ret5, n_bars, qv20,
              avg(tr1) OVER (PARTITION BY ts_code ORDER BY rn
                             ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS atr20,
              avg(tr1) OVER (PARTITION BY ts_code ORDER BY rn
-                            ROWS BETWEEN 119 PRECEDING AND CURRENT ROW) AS atr_base
+                            ROWS BETWEEN {atr_m1} PRECEDING AND CURRENT ROW) AS atr_base
       FROM f1
     ), g AS (
       SELECT ts_code, time, open, close, rn, amount, qv20, atr20, atr_base, ma_t, ret5, n_bars,
@@ -158,6 +164,7 @@ def _signal_sql(p):
     """.format(ma_m1=ma - 1, rw=rw, thr=thr, hold=hold, tp=tp, sl=sl,
                sl_atr=sl_atr, min_qv=min_qv, min_bars=min_bars, max_per_day=max_per_day,
                vol_scale=vol_scale, vol_clip=vol_clip, vol_cap=vol_cap,
+               qv_m1=qv_m1, atr_m1=atr_m1, bpd=bpd,
                lev_hi=lev_hi, lev_hi_qv=lev_hi_qv,
                start=start, frac=frac, lev=lev)
     return sql
