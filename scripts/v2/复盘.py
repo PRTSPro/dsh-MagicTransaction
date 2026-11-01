@@ -3395,6 +3395,19 @@ def self_test() -> tuple:
             _todo_status_cell({"status": "in_progress", "n_writes": 3}) == "in_progress")
         chk("㉖ 单次写入行数必须数得出来（0/1/多次三档）",
             _count_single_writer_rows([{"n_writes": 1}, {"n_writes": 1}, {"n_writes": 2}]) == 2)
+        # ㉖b **根治**（2026-11-02，IMP-20261019-04）：两类必须**分开计数**，不是只打标。
+        #    现场：11-01 待办 35/35 条全来自单次写入的会话 ⇒ 混在一张表里，
+        #    "今天还有什么没做完"被 35 条假遗留淹没。
+        _sp_real, _sp_plan = _split_todo_rows(
+            [{"n_writes": 1, "content": "开局计划"}, {"n_writes": 3, "content": "真遗留"},
+             {"n_writes": 0, "content": "没写过"}])
+        chk("㉖b 单次写入 ⇒ 进「开局计划快照」，多次更新 ⇒ 进「真遗留」（两类分开）",
+            [x["content"] for x in _sp_real] == ["真遗留"]
+            and sorted(x["content"] for x in _sp_plan) == ["开局计划", "没写过"])
+        chk("㉖b 分开后**一条都不丢**（证据要留，结论才分）",
+            len(_sp_real) + len(_sp_plan) == 3)
+        chk("㉖b 全单次写入的会话 ⇒ 真遗留必须是 0（11-01 的形态：35/35）",
+            _split_todo_rows([{"n_writes": 1}] * 35)[0] == [])
         # ㉗ blocked 的**出口**（2026-10-31）：触发条件达成后必须能回到 open ——
         #    否则只能"永远挂着"或 drop（= 把真问题删掉看 Warning 消失）。现场 = IMP-20261030-06。
         _blk = _lrow("IMP-19000102-80", "卡外部的一项")
@@ -3735,6 +3748,28 @@ def _count_single_writer_rows(rows: list) -> int:
     return sum(1 for x in rows if int(x.get("n_writes") or 0) <= 1)
 
 
+def _split_todo_rows(rows: list) -> tuple[list, list]:
+    """把待办行分成 **(真遗留, 开局计划快照)** —— `IMP-20261019-04` 的**根治**（2026-11-02）。
+
+    口径：`n_writes <= 1` 的会话，"最后一次 `todo_write`" 就是**开局那张计划**，之后从未更新
+    ⇒ 它报的"未完成"是**计划**、不是**遗留**。
+
+    为什么必须分开（实测两晚）：
+      · 2026-10-30：16/16 条待办都来自单次写入的会话，逐条核对**全部已交付**；
+      · 2026-11-01：**35/35 条**同样如此 —— 收尾清单整节变成噪声源，"今天还有什么没做完"
+        这个问题的答案被 35 条假遗留淹没。
+    10-31 只做了止血（打 `⚠单次写入` 标），**计数与判读仍混在一起** ⇒ 本函数把两类切开。
+
+    ⚠️ **不是丢掉**：单次写入的行仍然**逐条打印**（单列一节 `①b`），只是不计入待办条数、
+    不进"遗留"判读 —— 证据要留，结论要分开。
+    """
+    real: list = []
+    plan: list = []
+    for x in rows:
+        (plan if int(x.get("n_writes") or 0) <= 1 else real).append(x)
+    return real, plan
+
+
 def _wrap_stream_scan(root: Path, d: str, cap_todo: int = 40, cap_msg: int = 24) -> dict:
     """从**原始会话流**（`~/.dsh/sessions/--E-A-data--/<sid>/session.v4.jsonl.zstd`）抽：
 
@@ -3915,20 +3950,27 @@ def _wrap_render_md(w: dict) -> str:
         L.append("")
 
     _todo_rows = w["todos"] + w["stream_todos"]
-    _tbl("① 待办（未完成任务）",
+    # 🔴 2026-11-02 **根治**（IMP-20261019-04，10-31 只做过止血=打标）：**两类分开算**。
+    #    `n_writes<=1` 的会话，"最后一次 todo_write" 就是开局那张计划 ⇒ 它报的"未完成"是**计划**
+    #    不是**遗留**。实测 10-30 16/16、11-01 **35/35** 全属此类 ⇒ 混在一张表里会把
+    #    "今天还有什么没做完"这个问题整个淹没。真遗留进 ①，计划快照进 ①b（仍逐条打印，不丢证据）。
+    _real_todos, _plan_todos = _split_todo_rows(_todo_rows)
+    _tbl("① 待办（未完成任务 · **真遗留**：来自多次更新 todo 的会话）",
          [[x["session"], x["content"], _todo_status_cell(x),
            (x.get("first_seen") or "") + ("（新）" if x.get("new") else "")]
-          for x in _todo_rows],
-         ["会话", "内容", "状态", "首次报出"], WRAP_CAP, w["todos_trunc"] + max(0, len(w["stream_todos"]) - WRAP_CAP))
-    # 🔴 2026-10-31 加：这一列不是装饰。**待办节只是"最后一次 todo_write 的快照"**，
-    #    它对"只写过 1 次 todo（= 开局列计划、之后没更新）的长会话"会系统性地报假待办
-    #    （IMP-20261019-04）。实测 2026-10-30：16/16 条都来自单次写入的会话，
-    #    逐条核对后**全是"计划未更新"**，两段会话各自都交了完整交付摘要。
-    #    ⇒ 标 `⚠单次写入` 的必须核对会话尾部再当遗留，否则收尾清单会变成噪声源。
-    _n_single = _count_single_writer_rows(_todo_rows)
+          for x in _real_todos],
+         ["会话", "内容", "状态", "首次报出"], WRAP_CAP,
+         w["todos_trunc"] + max(0, len(w["stream_todos"]) - WRAP_CAP))
+    _n_single = len(_plan_todos)
     if _n_single:
-        L.append("> ⚠️ **%d/%d 条来自「只写过 1 次 todo_write」的会话**（标 `⚠单次写入`）—— "
-                 "它们只是**开局计划**的快照，可能早已做完（IMP-20261019-04）。"
+        _tbl("①a 开局计划快照（**不作遗留**：这些会话只写过 1 次 `todo_write`）",
+             [[x["session"], x["content"], str(x.get("status") or ""),
+               (x.get("first_seen") or "") + ("（新）" if x.get("new") else "")]
+              for x in _plan_todos],
+             ["会话", "内容", "状态", "首次报出"], WRAP_CAP, 0)
+        L.append("> ⚠️ **%d/%d 条是「只写过 1 次 todo_write」的会话**（本节 `①a`）—— 那是**开局计划**，"
+                 "不是遗留；**不计入待办条数、不进遗留判读**（IMP-20261019-04 根治，2026-11-02）。"
+                 "实测 10-30 16/16、11-01 35/35 条全属此类，逐条核对后均已交付。"
                  "当遗留之前先看那段会话的**最后一条助手消息**。" % (_n_single, len(_todo_rows)))
         L.append("")
     _st = w.get("stream") or {}
@@ -4294,8 +4336,9 @@ def cmd_会话收尾(root: Path, a) -> int:
         print("  调用 %s ｜ 会话段 %s（子/队友 %s，回传命中 %s）｜ 失败 %s ｜ 重试组 %s"
               % (r["n_calls"], r["n_sessions_active"], r["n_sessions_sub"], r["n_notes_matched"],
                  r["n_tool_fail"], r["n_retry_groups"]))
-        print("  待办 %s（轨迹 %s + 原始流 %s）｜ 回传 原始流 %s 条 ｜ 技能 %s/%s ｜ 缺陷 open %s ｜ 台账 open %s（approved %s）｜ git 未提交 %s（跨天 %s）"
-              % (len(w["todos"]) + len(w["stream_todos"]), len(w["todos"]), len(w["stream_todos"]),
+        _r_todo, _p_todo = _split_todo_rows(w["todos"] + w["stream_todos"])
+        print("  待办 %s（**真遗留 %s** + 开局计划快照 %s）｜ 回传 原始流 %s 条 ｜ 技能 %s/%s ｜ 缺陷 open %s ｜ 台账 open %s（approved %s）｜ git 未提交 %s（跨天 %s）"
+              % (len(_r_todo) + len(_p_todo), len(_r_todo), len(_p_todo),
                  (w.get("stream") or {}).get("n_msg_total"),
                  r["n_skills_used"], r["n_skills"], r["n_defect_open"],
                  r["n_ledger_open"], r["n_ledger_approved"],
