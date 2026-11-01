@@ -36,7 +36,9 @@ r"""远端实盘.py —— **控制面**：本机操控服务器上的实盘容�
     remote run --role ashare [--date D]# 便捷：live daily --json
     remote logs --role crypto [-n 100]
     remote deploy --version V [--no-upload] [--dry-run] [--role crypto|ashare|both]
-                                       # 镜像推送 + compose up -d + 冒烟
+                                       # 镜像推送 + compose up -d + **首轮成功闸**
+                                       # 首轮闸：容器换过 + 新 rc=0 + 新轮明细（≤--round-timeout），
+                                       # 否则**自动回滚**到部署前 tag + 报红（DEF-20261101-06 §5③）
     remote deploy-strategy --file X.py [--apply] [--build] [--force] [--skip-parity]
                                        # 换策略一条命令（--build 连镜像一起更新）
                                        # 换策略一条命令（缺省只跑闸门=计划模式；--apply 才上传+切指针）
@@ -286,6 +288,82 @@ def cmd_logs(a) -> int:
 ROLE_IMAGE = {"crypto": "adata-live-crypto", "ashare": "adata-live-ashare"}
 
 
+# ──────────────────── 部署后「首轮成功」闸（DEF-20261101-06 §5③）────────────────────
+#
+# 判据逻辑（纯函数）在 `apps/live_crypto/deploy.py::first_round_gate`；这里只负责**取证据**。
+# 事故背景：2026-11-01 05:22 部署后容器 healthy、health 绿，**但 magic 每轮 0.2s rc=1**，
+# 9 分钟一轮没跑成，而部署工具报"成功" ⇒ 部署的最后一道判据必须是**业务轮次**。
+
+def _probe_script(cfg: dict) -> str:
+    """远端只读探针：回 `state/rounds_n/rounds_md5/started/last_rc` 五行 `k=v`。
+
+    🔴 `/state` 的**宿主目录从 docker inspect 读**，不写死 `compose_dir/state/crypto`
+    （compose 用 `${ADATA_STATE_DIR:-…}`，服务器一改就漂；读错目录 ⇒ 判据永远"没有轮明细"）。
+    """
+    return f"""set -u
+state=$(docker inspect -f '{{{{range .Mounts}}}}{{{{if eq .Destination "/state"}}}}{{{{.Source}}}}{{{{end}}}}{{{{end}}}}' adata-crypto 2>/dev/null || true)
+[ -n "$state" ] || state={shlex.quote(cfg["compose_dir"])}/state/crypto
+f="$state/magic_rounds.jsonl"
+log="$state/scheduler.log"
+n=-
+m=-
+if [ -f "$f" ]; then
+  n=$(wc -l < "$f" 2>/dev/null || echo -)
+  m=$(tail -n 1 "$f" 2>/dev/null | md5sum | cut -d' ' -f1)
+  [ -n "$m" ] || m=-
+fi
+s=$(docker inspect -f '{{{{.State.StartedAt}}}}' adata-crypto 2>/dev/null || echo -)
+rc=$(grep -h '\\[crypto\\.' "$log" 2>/dev/null | grep ' rc=' | tail -n 1 || true)
+echo "state=$state"
+echo "rounds_n=$n"
+echo "rounds_md5=$m"
+echo "started=$s"
+echo "last_rc=$rc"
+"""
+
+
+def _probe_rounds(cfg: dict, dep) -> dict:
+    """跑一次探针 → `dep.parse_round_probe()` 口径的证据 dict（只读，不动任何状态）。"""
+    p = _ssh(cfg, _probe_script(cfg), timeout=90)
+    return dep.parse_round_probe((p.stdout or ""))
+
+
+def _up_cmd(cfg: dict, roles: list[str], version: str) -> list[str]:
+    """`docker compose up -d <roles>` 的 ssh 命令（部署与回滚**共用同一条**，防两处口径漂）。"""
+    return ["ssh", "-p", str(cfg["port"]),
+            *(["-i", str(cfg["key"])] if cfg.get("key") else []),
+            f"{cfg['user']}@{cfg['host']}",
+            f"cd {shlex.quote(cfg['compose_dir'])} && ADATA_VERSION={version} "
+            f"docker compose up -d {' '.join(roles)} && docker compose ps"]
+
+
+def _round_gate(cfg: dict, dep, *, timeout_s: float, expect_restart: bool = True,
+                require_rows: bool = True, poll_s: float = 15.0) -> dict:
+    """轮询直到「首轮成功」/ 超时。返回 `first_round_gate` 的结果 + 耗时。"""
+    base = _probe_rounds(cfg, dep)
+    t0 = time.time()
+    ev: dict = {}
+    while True:
+        cur = _probe_rounds(cfg, dep)
+        ev = dep.first_round_gate(base, cur, timeout_s=timeout_s,
+                                  elapsed_s=time.time() - t0,
+                                  expect_restart=expect_restart,
+                                  require_rows=require_rows)
+        print(f"  [round-gate] {ev['state']}：{ev['detail']}", flush=True)
+        if ev["state"] != "wait":
+            return {**ev, "elapsed_s": round(time.time() - t0, 1)}
+        time.sleep(poll_s)
+
+
+def _prev_crypto_tag(cfg: dict) -> str:
+    """当前 crypto 容器跑的镜像 tag（**回滚目标**）。取不到 ⇒ 空串（那就不自动回滚）。"""
+    p = _ssh(cfg, "docker inspect -f '{{.Config.Image}}' adata-crypto 2>/dev/null || true",
+             timeout=60)
+    img = (p.stdout or "").strip()
+    return img.rsplit(":", 1)[1] if ":" in img else ""
+
+
+
 def cmd_deploy(a) -> int:
     cfg = _need_cfg("remote deploy", a.json)
     if cfg is None:
@@ -316,11 +394,9 @@ def cmd_deploy(a) -> int:
                                f"cd {shlex.quote(d)} && docker load -i {tar_name} "
                                f"&& rm -f {tar_name}"]))
     # 🔴 只 up 指定的 service（原先 `up -d` 会把另一个容器一起重启）
-    steps.append(("up", ["ssh", "-p", str(cfg["port"]),
-                         *(["-i", str(cfg["key"])] if cfg.get("key") else []),
-                         f"{cfg['user']}@{cfg['host']}",
-                         f"cd {shlex.quote(d)} && ADATA_VERSION={a.version} "
-                         f"docker compose up -d {' '.join(roles)} && docker compose ps"]))
+    # 🔴 回滚目标必须**在 up 之前**读（up 之后读到的就是新镜像，回滚目标就丢了）
+    prev_tag = _prev_crypto_tag(cfg) if ("crypto" in roles and not a.dry_run) else ""
+    steps.append(("up", _up_cmd(cfg, roles, a.version)))
     if a.dry_run:
         out = "\n".join(f"  [{n}] {' '.join(c)}" for n, c in steps)
         _emit("remote deploy (dry-run)", {"ok": True, "dry_run": True, "roles": roles,
@@ -339,9 +415,67 @@ def cmd_deploy(a) -> int:
             _audit("deploy", {"version": a.version, "failed_at": name}, p.returncode)
             _emit("remote deploy", {"ok": False, "failed_at": name, "steps": log}, a.json)
             return 1
+
+    # ── 部署后「首轮成功」闸（DEF-20261101-06 §5③）：容器起来 ≠ 业务跑得动 ──
+    #    2026-11-01 05:22 那次就是：healthy + health rc=0，但 magic 每轮 0.2s rc=1，9 分钟全停。
+    gate: dict | None = None
+    rollback: dict | None = None
+    if a.no_round_gate:
+        gate = {"state": "skipped", "detail": "按 --no-round-gate 显式跳过（**未验证业务轮次**）"}
+        print("  [round-gate] skipped（--no-round-gate）", flush=True)
+    elif "crypto" not in roles:
+        gate = {"state": "n/a", "detail": "只在 crypto 角色上判业务轮次"}
+    else:
+        dep = _live(["deploy"])
+        print(f"  [round-gate] 等首轮成功（≤{a.round_timeout:.0f}s）：容器换过 + 新 rc=0 + 新轮明细",
+              flush=True)
+        gate = _round_gate(cfg, dep, timeout_s=a.round_timeout)
+        if gate["state"] == "fail":
+            # 自动回滚的**前提**（少一条就不自动回滚，只报红）：
+            #   · 没显式 --no-auto-rollback；
+            #   · 不是 `--no-upload`（那是"镜像已在服务器上、只重建容器"，典型用于**回滚**；
+            #     此时 prev_tag 往往正是"坏的那版"，自动回滚会把它放回来 ⇒ 反而更糟）；
+            #   · 读到了 prev_tag，且它与本次版本不同（相同就没什么可回滚的）。
+            if a.no_auto_rollback:
+                print("  [round-gate] 失败但不自动回滚（--no-auto-rollback）", flush=True)
+            elif a.no_upload:
+                print("  [round-gate] 失败但不自动回滚（--no-upload：本次可能就是回滚操作）",
+                      flush=True)
+            elif not prev_tag or prev_tag == a.version:
+                print(f"  [round-gate] 失败但无可回滚目标（prev_tag={prev_tag!r}）", flush=True)
+            else:
+                print(f"  [round-gate] ⇒ 自动回滚到 {prev_tag}", flush=True)
+                rp = subprocess.run(_up_cmd(cfg, ["crypto"], prev_tag),
+                                    capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace")
+                # 回滚后**再看一眼活没活**（只看 rc=0，不要求新轮明细 —— 回滚不该再等一根 5m bar）
+                back = _round_gate(cfg, dep, timeout_s=min(180.0, a.round_timeout),
+                                   require_rows=False, poll_s=10.0)
+                rollback = {"to": prev_tag, "rc": rp.returncode,
+                            "out": ((rp.stdout or "") + (rp.stderr or ""))[-800:],
+                            "alive": back.get("state"),
+                            "detail": back.get("detail"),
+                            "last_rc": back.get("last_rc")}
+            _audit("deploy", {"version": a.version, "roles": roles,
+                              "round_gate": "fail", "reasons": gate.get("reasons"),
+                              "rollback": rollback}, 1)
+            if not a.no_upload:
+                try:
+                    os.unlink(tar)
+                except OSError:
+                    pass
+            rb_txt = ("｜已自动回滚到 " + str(rollback.get("to"))
+                      + f"（存活判据 {rollback.get('alive')}）") if rollback else \
+                     ("｜**未自动回滚**（见上）")
+            _emit("remote deploy", {"ok": False, "version": a.version, "steps": log,
+                                    "round_gate": gate, "rollback": rollback}, a.json,
+                  f"✗ 部署**未成功**：首轮没跑通（{gate.get('detail')}）{rb_txt}")
+            return 1
+
     # 🔴 旧镜像清理（2026-10-28）：每部署一次就在服务器留一个 1.24GB 标签，
     #    实测 3 小时 12 个（4.6GB）。盘是 40G ⇒ 几天就满，而**盘满的表现是容器写台账失败**。
     #    保留：本次 `<ver>`、上一版（回滚要用）、`dev`；其余同仓库标签删掉。
+    #    ⚠️ 必须在「首轮成功」之后跑（否则回滚目标可能已被删掉）。
     for role in roles:
         repo = ROLE_IMAGE[role]
         _cmd = (
@@ -356,14 +490,18 @@ def cmd_deploy(a) -> int:
         print(f"  [prune] {role}: 保留 {sorted((r.stdout or '').split())}（rc={r.returncode}）",
               flush=True)
 
-    _audit("deploy", {"version": a.version, "roles": roles}, 0)
+    _audit("deploy", {"version": a.version, "roles": roles,
+                      "round_gate": (gate or {}).get("state")}, 0)
     if not a.no_upload:
         try:
             os.unlink(tar)                       # 上传完就删，别在磁盘上留 1.2GB
         except OSError:
             pass
-    _emit("remote deploy", {"ok": True, "version": a.version, "steps": log}, a.json,
-          f"✓ 已部署 {a.version}（{len(log)} 步全绿）")
+    _emit("remote deploy", {"ok": True, "version": a.version, "steps": log,
+                            "round_gate": gate}, a.json,
+          f"✓ 已部署 {a.version}（{len(log)} 步全绿）"
+          + (f"｜首轮成功：{gate.get('last_rc')}" if (gate or {}).get("state") == "ok"
+             else f"｜轮次闸 {gate.get('state') if gate else '?'}"))
     return 0
 
 
@@ -501,9 +639,15 @@ def cmd_deploy_strategy(a) -> int:
                             capture_output=True, text=True, encoding="utf-8", errors="replace")
         steps.append({"step": "deploy", **_srun(dp)})
         if dp.returncode != 0:
+            # 🔴 这里失败**最常见的原因**已经不是"镜像推不上去"，而是「首轮成功闸」没过
+            #    （DEF-20261101-06：容器起来了但 magic 每轮 rc=1，9 分钟全停）。
+            #    子进程的输出被捕获 ⇒ 把闸门那几行原样打出来，别只给一句"失败"。
+            _gate_lines = [ln for ln in ((dp.stdout or "") + (dp.stderr or "")).splitlines()
+                           if "round-gate" in ln or "首轮" in ln or "回滚" in ln]
             _emit(cmd, {"ok": False, "steps": steps}, a.json,
-                  human + f"\n✗ 镜像推送/重启失败（{ver}）。回滚："
-                          f"`remote deploy --version <上一版> --role crypto --no-upload`")
+                  human + f"\n✗ 镜像部署失败（{ver}）。"
+                          f"{'⤷ ' + ' ⤷ '.join(_gate_lines[-4:]) if _gate_lines else ''}"
+                          f"\n  回滚：`remote deploy --version <上一版> --role crypto --no-upload`")
             return 1
         hb = _ssh(cfg, f"timeout 120 docker exec {CONTAINERS['crypto']} "
                        f"python -m live_core.health --role crypto", timeout=150)
@@ -708,13 +852,21 @@ def main(argv: list[str]) -> int:
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_logs)
 
-    p = sub.add_parser("deploy", help="镜像推送 + compose up -d")
+    p = sub.add_parser("deploy", help="镜像推送 + compose up -d + **首轮成功闸**")
     p.add_argument("--version", required=True)
     p.add_argument("--role", required=True, choices=["crypto", "ashare", "both"],
                    help="要更新哪个容器（**必填**：防止顺手重启另一个实盘容器）")
     p.add_argument("--dry-run", action="store_true",
                    help="只打印将要执行的命令，不执行、不上传")
     p.add_argument("--no-upload", action="store_true", help="镜像已在服务器上，只重建容器")
+    p.add_argument("--round-timeout", type=float,
+                   default=480.0,
+                   help="等「首轮成功」的上限秒数（缺省 480 = 一个 5m bar + 调度余量）；"
+                        "超时 ⇒ 报红，能自动回滚就自动回滚")
+    p.add_argument("--no-round-gate", action="store_true",
+                   help="跳过「首轮成功」闸（**显式**跳过，会写进审计与输出；不建议）")
+    p.add_argument("--no-auto-rollback", action="store_true",
+                   help="首轮失败时只报红、不自动回滚（默认会回滚到部署前的 tag）")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_deploy)
 

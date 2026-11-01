@@ -214,6 +214,12 @@ def _ashare_tick(st: Path, dry: bool) -> None:
 def _guarded(st: Path, key: str, fn):
     """在**引擎级单飞锁**里跑一轮（DEF-20261031-13 第 ③ 条）。
 
+    ⚠️ **只用于"本进程内真的跑那一轮"的任务**。如果 `fn` 起的是**子进程**、而子进程自己又去抢
+    **同一把** `<state>/<key>.lock`（`live_crypto.magic` 就是这种），那就构成
+    **父子抢同一把锁**：父进程持锁 ⇒ 子进程必然 `LockHeld` ⇒ 每轮 0.2s rc=1。
+    2026-11-01 05:22 就是这么全停 9 分钟的（DEF-20261101-06，锁文件实证 pid=1 = 调度器自己）。
+    ⇒ 那种引擎（magic）**不要**在这里包一层，见 `_crypto_magic_tick` 的注释。
+
     为什么需要（2026-10-31 实测）：`/state/crypto/magic_rounds.jsonl` 里 15:36:46 有一条
     `dry=true`，而同一 state 的 `scheduler.log` 里 `dry-run` 出现 **0 次**
     ⇒ 有**外部进程**在 `ADATA_CRYPTO_EXEC=on` 的环境里对同一 `/state` 跑过 magic 轮。
@@ -248,6 +254,12 @@ def _crypto_intraday_tick(st: Path, dry: bool) -> None:
     2. 风控档 `intraday` 由 `risk.guard_profile()` 卡成 **testnet-only**（live 直接 raise）；
     3. 子进程 + 超时：一轮异常/卡死不拖垮调度器（下次敲门重试）；
     4. **引擎级单飞锁**（`_guarded`）：同一 `/state` 只允许一轮在跑。
+
+    🔴 **magic 与 intraday 在这一点上不对称，别"对称修"**（DEF-20261101-06）：
+       * `intraday` 的子进程**自己不自抢锁** ⇒ 这里这层 `_guarded(st,"intraday",…)` 是**唯一**一道，
+         必须留着（它挡的是"同一 state 里两个 intraday 轮"）；
+       * `magic` 的子进程**自己会抢 `key="magic"`**（`magic._single_flight_magic`）⇒ 这里**不许**
+         再抢同一把，否则父子必然互斥（生产事故 2026-11-01 05:22，见 `_crypto_magic_tick`）。
     """
     py = os.environ.get("ADATA_PY") or sys.executable
     cmd = [py, "-m", "live_crypto.intraday",
@@ -279,9 +291,17 @@ def _crypto_magic_tick(st: Path, dry: bool) -> None:
     #    引擎自己解析即可（子进程继承同一份 env 与 state 目录）。
     if dry:
         cmd.append("--dry-run")
-    rc = _guarded(st, "magic", lambda: _run(cmd, st, "crypto.magic", timeout=300.0))
-    if rc is None:                       # 单飞锁拒绝本轮（另一轮在跑）⇒ 不覆盖 _LAST_ROUND
-        return
+    # 🔴 **这里不许再包 `_guarded(st, "magic", …)`**（DEF-20261101-06，2026-11-01 生产事故）：
+    #    magic 是**子进程**，而子进程里的 `magic._single_flight_magic` 会再抢**同一个**
+    #    `<state>/magic.lock` ⇒ 父进程持锁、子进程必然 `LockHeld` ⇒ 每轮 0.2s rc=1，
+    #    2026-11-01 05:22 部署后 9 分钟一轮都没成（实证：锁文件里 pid=1 = 调度器自己）。
+    #    谁保护什么（改之前先读这张表，别凭直觉加回去）：
+    #      · 「容器外手工 `docker exec … live_crypto.magic` 并发跑」→ **引擎级锁**（子进程自抢）；
+    #        —— 这是单飞锁的**原始目的**，它没有因为去掉外层而变弱（反例见 tests/test_magic_lock.py T1/T2）。
+    #      · 「两个调度器实例」→ `_acquire_lock` 的 `<state>/scheduler.lock`（启动时抢，`main()` 里）；
+    #      · 「上一轮没跑完又起一轮」→ 不可能：`_run` 是**同步阻塞**的（含 300s 超时）。
+    #    判据（能变红）：`apps/live_crypto/tests/test_magic_lock.py` 的 S1/S2（把 `_guarded` 加回来就红）。
+    rc = _run(cmd, st, "crypto.magic", timeout=300.0)
     # 子进程的 rc 必须进 `_LAST_ROUND`，否则 `--once-strict` 在 magic 模式下永远"没有 ok 判据"
     # （那会看起来像通过 —— 比红更坏）。
     _LAST_ROUND.update(ok=(rc == 0), reason=(f"magic rc={rc}" if rc else ""))

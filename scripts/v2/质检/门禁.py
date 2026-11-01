@@ -1343,6 +1343,13 @@ DOMAIN_INPUTS: dict = {
     "实盘测试（快档）": ["apps/live"],
     "加密实盘测试（快档）": ["apps/live_crypto"],
     "加密容器健康（live_core）": ["apps/live_core"],
+    # 🔴 2026-11-01（DEF-20261101-06 热修轮）：**部署控制面与镜像定义此前没有输入面登记** ——
+    #    实测改了 `scripts/v2/远端实盘.py`（新增「首轮成功」闸）与 `docker/Dockerfile.crypto`
+    #    （新测试焊进构建）后，`--affect` 直接 fail-closed：「2 条改动路径没有任何域登记输入面」。
+    #    ⇒ 登记到「实盘容器」域（`实盘容器体检.py`，它正是判容器/部署形态的那一个）。
+    #    **部署工具被改了就没人复核**是这套系统反复踩的形态（同 `复盘域`/`陷阱台账` 的补登记）。
+    "实盘容器": ["scripts/v2/质检/实盘容器体检.py", "scripts/v2/远端实盘.py",
+              "scripts/v2/远端部署.py", "docker", ".agents/docs/实盘容器化.md"],
     "Rust 四环 test": ["apps/strategy_rs", "apps/sim_train_rs", "crates",
                      "scripts/md_tools/src", "Cargo.toml"],
     "Rust lint 门 clippy": ["apps/strategy_rs", "apps/sim_train_rs", "crates",

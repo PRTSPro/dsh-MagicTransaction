@@ -333,6 +333,13 @@ def _single_flight_magic(fn):
 
     口径：**fail-closed**（抢不到就本轮不跑，不排队硬等），返回 `skipped/LOCK_HELD`
     而不是抛异常 —— 调度器照常记 rc=0（这不是故障，是"别跑到一起"）。
+
+    🔴 **返回体必须与成功分支同形**（DEF-20261101-06，2026-11-01 生产事故）：
+       旧实现只回 `schema/ok/engine/skipped/dry_run/code/reason`，**缺 `env`/`exec_on`**
+       ⇒ `main()` 打印时 `res['env']` 直接 KeyError ⇒ 本该 rc=0 的跳过变成 rc=1 崩溃
+       （调度器只看 rc ⇒ 部署后每轮 0.2s 就失败，9 分钟没一轮成功）。
+       两条都改：① 这里补字段；② `main()` 一律 `.get()` 兜底（双保险，缺哪个都不许崩）。
+       判据：`tests/test_magic_lock.py` T1/T2（缺字段 / 打印崩都会红）。
     """
     @functools.wraps(fn)
     def wrapper(*a, **kw):
@@ -349,7 +356,10 @@ def _single_flight_magic(fn):
             with single_flight(st, key="magic", tag="magic-round"):
                 return fn(*a, **kw)
         except LockHeld as e:
+            # `run_round` 是 keyword-only ⇒ `kw` 里一定有 env/dry_run（缺省值兜底见下）
             return {"schema": 1, "ok": True, "engine": "magic", "skipped": True,
+                    "env": str(kw.get("env") or "testnet"),
+                    "exec_on": (os.environ.get("ADATA_CRYPTO_EXEC") or "").strip().lower() == "on",
                     "dry_run": bool(kw.get("dry_run")), "code": "LOCK_HELD",
                     "reason": str(e)[:300]}
     return wrapper
@@ -736,17 +746,26 @@ def main(argv: list[str] | None = None) -> int:
     if a.json:
         print(json.dumps(res, ensure_ascii=False, default=str))
     else:
-        print(f"=== {res.get('strategy')} {res.get('interval') or INTERVAL} · bar {res.get('cur_bar', {}).get('iso')} "
-              f"· env={res['env']} · exec={'on' if res['exec_on'] else 'off'}"
-              f"{'·dry' if res['dry_run'] else ''} ===")
+        # 🔴 **一律 `.get()` 兜底**（DEF-20261101-06）：本函数必须能打印**任何**返回体。
+        #    事故形态：`LOCK_HELD` 跳过分支缺 `env`/`exec_on`，`res['env']` 抛 KeyError
+        #    ⇒ 本该 rc=0 的"跳过"变成 rc=1 的"崩溃"，而调度器只看 rc。
+        #    所以这里不再有任何 `res[...]` 直取；缺字段就打 `?` / 冒号空格（让它可见而不是崩）。
+        #    判据：`tests/test_magic_lock.py` T1（只给最小返回体也必须 rc=0）。
+        _bar = (res.get("cur_bar") or {}).get("iso")
+        print(f"=== {res.get('strategy') or '?'} {res.get('interval') or INTERVAL}"
+              f" · bar {_bar if _bar else '?'}"
+              f" · env={res.get('env') or '?'}"
+              f" · exec={'on' if res.get('exec_on') else 'off'}"
+              f"{'·dry' if res.get('dry_run') else ''} ===")
         if res.get("skipped"):
-            print(f"  [skip] {res['reason']}")
+            print(f"  [skip] {res.get('reason') or '(未给原因)'}")
             return 0
         acct = res.get("account") or {}
         print(f"权益 {acct.get('equity')}  可用 {acct.get('available')}  "
               f"保证金占用 {acct.get('margin_used')}")
-        print(f"行情 {res['bars']['symbols']} 只 · {res['bars']['rows']} 根"
-              f"（错误 {len(res['bars']['errors'])}）")
+        _bars = res.get("bars") or {}
+        print(f"行情 {_bars.get('symbols')} 只 · {_bars.get('rows')} 根"
+              f"（错误 {len(_bars.get('errors') or {})}）")
         c = res.get("cache")
         if isinstance(c, dict):
             print(f"缓存 ok={c.get('ok')} 窗口 {c.get('window_bars')} 根"
@@ -765,7 +784,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {e['note']}")
         rec = res.get("reconcile") or {}
         print(f"对账 {rec.get('verdict')}({rec.get('n_anomalies')})")
-        print(f"用时 {res['seconds']}s")
+        print(f"用时 {res.get('seconds')}s")
     return 0 if res.get("ok") else 1
 
 

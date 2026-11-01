@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -319,6 +320,134 @@ def build_plan(strategy_file: Any, *, force: bool = False, skip_parity: bool = F
             "spec": spec, "need": need, "sha256": sha256_of(strategy_file),
             "cache_bars": keep, "detail": "全部闸门通过" if not blocked else "；".join(
                 f"{g['id']}: {g.get('detail')}" for g in gates if not g.get("ok"))}
+
+
+# ──────────────────── 部署后「首轮成功」闸（DEF-20261101-06 §5③）────────────────────
+#
+# ## 为什么要有它（2026-11-01 生产事故）
+#
+# `deploy` / `deploy-strategy --build` 原先的"成功"判据止于 **容器起来了 + health 绿**。
+# 2026-11-01 05:22:50 部署 `156d0af-dirty-1101` 后：容器 healthy、health rc=0、
+# **但 magic 每轮 0.2 秒 rc=1**，9 分钟一轮都没跑成（缺陷单 DEF-20261101-06）。
+# ⇒ 部署工具报"已切换/成功"，实际业务**全停**，而且 C4/C7 都依赖轮明细、轮次根本没产生 ⇒ 全静默。
+#
+# 所以部署的**最后一道判据必须是业务轮次**：部署后要看到
+#   ① 容器真的换了（`StartedAt` 变了）；
+#   ② 调度器日志出现一条**新的** `[crypto.<引擎>] rc=0` 行；
+#   ③ `magic_rounds.jsonl` 的**最后一行变了**（有新轮明细；滚动 500 条上限 ⇒ 不能数行数）。
+# 三条齐才算成功，否则**自动回滚 + 报红**（回滚失败也报红，不假装）。
+#
+# ⚠️ 为什么"最后一行变了"而不是"行数变多了"：`ROUND_LOG_MAX=500` 是**滚动截断**，
+#    跑满之后 `wc -l` 永远是 500 ⇒ 数行数会**永远判失败**（假红）。
+#
+# 本段是**纯函数**（不联网、不 SSH）：`远端实盘.py` 负责取证据，这里只判。
+# 判据（能变红）：`tests/test_deploy_round_gate.py`。
+
+#: 「首轮成功」默认等多久。必须 > 一个 5m bar + 一次 60s 调度（最坏 ≈ 6 分钟）：
+#: 轮明细只在**新 bar** 到来时才落一行（bar 幂等闸的快路径不落行），所以窗口窄了会假红。
+ROUND_GATE_DEFAULT_TIMEOUT_S = 480.0
+
+#: 调度器日志里的轮次结论行（`_run()` 打的 `[<label>] rc=<n> 用时 …`）
+_ROUND_RC_RE = re.compile(r"\[crypto\.([a-z_]+)\]\s*rc=(-?\d+)")
+
+
+def parse_round_probe(text: str) -> dict:
+    """把远端探针输出 `k=v` 多行 → 证据 dict。**纯函数**，缺项一律给 `None`（判不了 ≠ 通过）。
+
+    探针键（由 `远端实盘.py::_probe_script` 产出）：
+      `state`（容器 `/state` 的真实宿主目录）· `rounds_n` · `rounds_md5`（末行 md5）·
+      `started`（`State.StartedAt`）· `last_rc`（最后一条 `[crypto.*] rc=` 行）
+    """
+    kv: dict[str, str] = {}
+    for ln in (text or "").splitlines():
+        ln = ln.strip()
+        if not ln or "=" not in ln:
+            continue
+        k, v = ln.split("=", 1)
+        kv[k.strip()] = v.strip()
+
+    def _int(v):
+        try:
+            return int(v) if v not in (None, "", "-") else None
+        except ValueError:
+            return None
+
+    def _s(v):
+        return None if v in (None, "", "-") else str(v)
+
+    last_rc = _s(kv.get("last_rc"))
+    m = _ROUND_RC_RE.search(last_rc or "")
+    return {"state": _s(kv.get("state")),
+            "rounds_n": _int(kv.get("rounds_n")),
+            "rounds_md5": _s(kv.get("rounds_md5")),
+            "started": _s(kv.get("started")),
+            "last_rc": last_rc,
+            "engine": (m.group(1) if m else None),
+            "rc": (int(m.group(2)) if m else None)}
+
+
+def first_round_gate(baseline: dict, current: dict, *, timeout_s: float = ROUND_GATE_DEFAULT_TIMEOUT_S,
+                     elapsed_s: float = 0.0, expect_restart: bool = True,
+                     require_rows: bool = True) -> dict:
+    """纯函数：`(部署后基线, 现在)` → `{"state": ok|wait|fail, reasons, detail, …}`。
+
+    | 判据 | 含义 | 不满足时叙述 |
+    |:--|:--|:--|
+    | `restarted` | `StartedAt` 变了 | 容器**没换**⇒ 部署没生效（或 compose 判定无变化） |
+    | `rc_ok` | 出现**新的** `[crypto.*] rc=0` 行 | 没有新轮次 ⇒ 引擎没跑；有 rc≠0 ⇒ 点名 rc |
+    | `rows_ok` | `magic_rounds.jsonl` 末行 md5 变了 | 没有新轮明细 ⇒ 轮次没落账（快路径跳过不算一轮业务） |
+
+    `wait` / `fail` 的分界是 `elapsed_s < timeout_s`：等够时间还不满足 ⇒ `fail`（由调用方回滚）。
+    `require_rows=False` 用于**非 magic 引擎**（没有轮明细文件）或"回滚后只看活没活"的场景。
+    """
+    reasons: list[str] = []
+    restarted = None
+    if expect_restart:
+        restarted = (baseline.get("started") is not None
+                     and current.get("started") is not None
+                     and baseline.get("started") != current.get("started"))
+        if not restarted:
+            reasons.append("容器 StartedAt 未变（部署没生效？）")
+
+    rc_ok = (current.get("rc") == 0
+             and current.get("last_rc") is not None
+             and current.get("last_rc") != baseline.get("last_rc"))
+    if not rc_ok:
+        if current.get("last_rc") is None:
+            reasons.append("调度器日志没有 `[crypto.*] rc=` 行 ⇒ 一轮都没跑")
+        elif current.get("last_rc") == baseline.get("last_rc"):
+            reasons.append("部署后没有**新的**轮次结论行 ⇒ 引擎没跑")
+        else:
+            reasons.append(f"最新一轮 rc={current.get('rc')}≠0（{str(current.get('last_rc'))[:120]}）")
+
+    rows_ok = None
+    if require_rows:
+        b_md5, c_md5 = baseline.get("rounds_md5"), current.get("rounds_md5")
+        if c_md5 is None:
+            rows_ok = None                      # 没有轮明细文件 ⇒ 本引擎不适用（不算通过也不算红）
+            reasons.append("无 magic_rounds.jsonl ⇒ 轮明细不适用（本判据对这一引擎不成立）")
+        else:
+            rows_ok = (b_md5 != c_md5)
+            if not rows_ok:
+                reasons.append("magic_rounds.jsonl 末行未变 ⇒ 没有新轮明细")
+
+    ok = bool(rc_ok
+              and (restarted is not False if expect_restart else True)
+              and (rows_ok is not False))
+    if ok:
+        state = "ok"
+    elif float(elapsed_s) < float(timeout_s):
+        state = "wait"
+    else:
+        state = "fail"
+    detail = ("首轮成功：" + (current.get("last_rc") or "")
+              + (f"｜轮明细 {current.get('rounds_n')} 条" if current.get("rounds_n") is not None else ""))
+    if not ok:
+        detail = f"等 {float(elapsed_s):.0f}/{float(timeout_s):.0f}s 未达首轮成功 ⇒ " + "；".join(reasons)
+    return {"state": state, "reasons": reasons, "detail": detail,
+            "restarted": restarted, "rc_ok": rc_ok, "rows_ok": rows_ok,
+            "last_rc": current.get("last_rc"), "rounds_n": current.get("rounds_n"),
+            "baseline": baseline, "current": current}
 
 
 def render(plan: dict, *, target: str = "") -> str:

@@ -45,6 +45,10 @@ ENV ADATA_ROOT=/opt/adata \
 #   风控改坏了，镜像**构建不出来**，而不是上线后才发现）
 # 2026-10-24 追加：`live_crypto.intraday`（5m 事件引擎）的 91 例自测也焊进构建 ——
 #   它带 3 个红线用例（testnet-only 守卫 / 层封顶 / 同 bar 幂等），坏了必须构建失败。
+# 2026-11-01 追加（DEF-20261101-06 生产事故：部署后 magic 每轮 0.2s rc=1、全停 9 分钟）：
+#   `test_magic_lock`（父子抢同一把锁 + LOCK_HELD 返回体缺字段）
+#   与 `test_deploy_round_gate`（部署「首轮成功」闸的判据）也焊进构建 ——
+#   这一类"容器 healthy 但业务跑不动"的缺陷，从此**镜像都构建不出来**。
 RUN python -c "import duckdb, pandas, pyarrow; \
 import duckdb as d; assert d.__version__ == '1.5.5', f'duckdb {d.__version__} != 1.5.5（与 Rust 制品不同版）'; \
 print('deps ok', d.__version__)" \
@@ -52,7 +56,10 @@ print('deps ok', d.__version__)" \
  && python -c "import live_core, live_crypto.risk, live_crypto.binance_um, live_crypto.reconcile, live_crypto.intraday, live_crypto.soak; print('imports ok')" \
  && python apps/live_crypto/tests/test_risk.py > /dev/null && echo "risk selftest ok" \
  && python apps/live_crypto/tests/test_soak.py > /dev/null && echo "soak selftest ok" \
- && python apps/live_crypto/tests/test_intraday.py > /dev/null && echo "intraday selftest ok"
+ && python apps/live_crypto/tests/test_intraday.py > /dev/null && echo "intraday selftest ok" \
+ && python apps/live_crypto/tests/test_magic_chain.py > /dev/null && echo "magic chain selftest ok" \
+ && python apps/live_crypto/tests/test_magic_lock.py > /dev/null && echo "magic lock selftest ok" \
+ && python apps/live_crypto/tests/test_deploy_round_gate.py > /dev/null && echo "deploy gate selftest ok"
 
 # 🔴 H5 现在判**对账新鲜度**（DEF-20261027-18，2026-10-27）：阈值 1800s = 6 根 5m bar。
 #    为什么不取 11 分钟：容器 healthcheck 一红就重启，而冷启动要 seed bars 缓存
