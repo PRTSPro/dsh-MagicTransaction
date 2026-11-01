@@ -227,6 +227,25 @@ EXPECT_WIN_TASKS = {
 #: 与 ⑤b（配方步骤的关键参数）同性质，只是作用在"独立任务"而不是"配方步骤"上。
 #: 2026-10-14：原「A-data 期货域日更」已下沉 Windows ⇒ 该条随之删除（改由 EXPECT_WIN_TASKS 的
 #: `--phase futures` 参数保证"那一步真被跑到"）。
+#: 🔴 **夜间任务书里「已废口径」的命令片段**（判据 ④e，2026-11-02 加）。
+#: 起因（现场实测）：11-01 02:10 轮的任务书仍在教「必须先补跑 `--phase cryptonight`」，
+#: 而 2026-10-31 老板令已把每小时加密取数整个废掉 ⇒ 执行会话只能临场判断"不跑"。
+#: ④d 只核关键词在不在，**核不出"在教一条已废的命令"** ⇒ 补这条。
+#: 维护口径：某个 phase/旗标被废时，**同一次改动里**在这里登记一行（否则判据会静默过期）。
+DEPRECATED_CMDS: list[tuple[str, str]] = [
+    ("日更机械.py --phase cryptonight",
+     "2026-10-31 老板令已废每小时加密取数；现口径 = --phase cryptobatch"
+     "（--phase crypto 是带闸入口），cryptonight 只作手动补跑/兜底"),
+    ("门禁.py --fast",
+     "`--fast` 是历史旗标（只跳 1 个域 ≈ 全量）；分档用 --sec / --dev / --affect / 无旗标"),
+]
+
+#: 同一行带这些词 ⇒ 视为「在提醒后人别用」，不算教人跑（防误报）。
+DEPRECATED_CMD_EXEMPT: tuple[str, ...] = (
+    "不加", "不要", "别用", "已废", "废弃", "历史旗标", "不是必做", "只作", "只保留作", "不再",
+)
+
+
 TASK_REQUIRED: dict[str, list[str]] = {
     # 复盘任务必须点名驱动脚本与产物路径：否则"任务在、内容被改空"会静默变成
     # "每天晚上有人复盘"的假象（⑤ 只核路径存在性，核不出"提示里根本没提"）。
@@ -561,6 +580,31 @@ def night_prompt_ok(prompt: str) -> bool:
     return ("禁止ask_user_question" in blob) and ("待拍板清单" in blob)
 
 
+def deprecated_cmds_in_prompt(text: str) -> list[str]:
+    r"""夜间任务书里是否**还在教**已废命令（纯函数，`--self-test` 覆盖）。
+
+    为什么要这条判据（2026-11-02 加，现场实测）：11-01 02:10 轮的任务书 §⑤ 仍写
+    「加密机械已改为**每小时只落原始层** ⇒ 本卡在 02:10 跑，**必须先补跑这一链**：
+    `日更机械.py --phase cryptonight`」—— 而 **2026-10-31 老板令已把每小时取数整个废掉**
+    （改成每天一次集中批处理 `--phase cryptobatch`，`--phase crypto` 变带闸入口）。
+    结果：执行会话只能**临场判断"不跑"**，还要在报告里专门写一节解释为什么违背任务书。
+
+    这就是"自动化自己腐烂"的典型形态 —— **任务书与系统现状脱钩，而没有任何判据看得见**
+    （④d 只查两个关键词在不在，查不出"在教一条已废的命令"）。
+
+    ⚠️ 误报边界：同一行带否定/豁免词（"不加/不要/已废/只作…"）不算 —— 任务书**需要**
+    能写"别再用 X"来提醒后人。
+    """
+    hits: list[str] = []
+    for ln in (text or "").splitlines():
+        if any(_neg in ln for _neg in DEPRECATED_CMD_EXEMPT):
+            continue
+        for _cmd, _why in DEPRECATED_CMDS:
+            if _cmd in ln:
+                hits.append("%s（%s）" % (_cmd, _why))
+    return hits
+
+
 def judge_pauses(rows: list) -> tuple[list, list]:
     r"""phase 暂停开关的**判读**（纯函数，`--self-test` 覆盖）：→ (在暂停的, 判红的原因)。
 
@@ -667,6 +711,23 @@ def self_test() -> int:
        night_prompt_ok("禁止 ask_user_question") is False)
     ck("⑲d prompt 为空/缺字段 ⇒ 判红（fail-closed，不许当通过）",
        night_prompt_ok("") is False and night_prompt_ok(None) is False)
+
+    # ── ㉘~㉚（2026-11-02 加）：**任务书里不许还在教已废命令**（判据 ④e）──
+    #   现场：11-01 02:10 的任务书 §⑤ 仍写「本卡必须**先补跑** --phase cryptonight」，
+    #   而 10-31 老板令已废每小时加密取数 ⇒ 执行会话临场判断"不跑"、还写一节解释。
+    ck("㉘ 任务书里还在教 `--phase cryptonight` ⇒ 必须报出（④e 的现场负例）",
+       len(deprecated_cmds_in_prompt(
+           "```\n%PYD% scripts\\v2\\日更机械.py --phase cryptonight\n```")) == 1)
+    ck("㉙ `门禁.py --fast --only 复盘域` ⇒ 必须报出（历史旗标）",
+       len(deprecated_cmds_in_prompt(
+           "跑 `%PY% scripts\\v2\\质检\\门禁.py --fast --only 复盘域` 自查")) == 1)
+    ck("㉚ 带否定/豁免词 ⇒ 不报（'不要加 --fast' / '只作手动补跑' 是**正当提醒**，别误伤）",
+       deprecated_cmds_in_prompt("⚠️ **不要加 `--fast`** —— 那是历史旗标") == []
+       and deprecated_cmds_in_prompt("`cryptonight` 只作手动补跑/兜底，不是必做") == [])
+    ck("㉚b 现行口径不报（`--phase cryptobatch` / `--only 复盘域`）",
+       deprecated_cmds_in_prompt(
+           "%PYD% scripts\\v2\\日更机械.py --phase cryptobatch\n"
+           "跑 `%PY% scripts\\v2\\质检\\门禁.py --only 复盘域`") == [])
 
     # ── ㉕~㉗（2026-10-30 加）：质检报告的**交付下限**（③/⑤ 不许静默退化成打卡）──
     #   负例来自 15 份实测：③ 段最薄 203 字、⑤ 段有 4 份根本没有。
@@ -859,6 +920,25 @@ def main() -> int:
             for _kw in ("夜间自主授权", "待拍板清单"):
                 if _kw not in _txt:
                     fails.append("④d 任务书正本缺「%s」：%s" % (_kw, _doc.relative_to(ROOT)))
+
+        # ④e **任务书里不许还在教已废命令**（2026-11-02 加）
+        #    现场：11-01 02:10 的任务书 §⑤ 仍写「必须先补跑 --phase cryptonight」，
+        #    而 10-31 老板令已废每小时加密取数 ⇒ 执行会话只能临场判断"不跑"并写一节解释。
+        #    "任务书与系统现状脱钩"没有任何判据看得见 —— 这条补上。
+        dep_hits: list[str] = []
+        for _name, _doc in NIGHT_DOCS.items():
+            if not any(str(t.get("title") or "").startswith(_name) for t in tasks):
+                continue                      # 任务缺失已由 ④ 报，不重复
+            try:
+                _txt = _doc.read_text(encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                continue                      # 读不到已由 ④d 报
+            for _h in deprecated_cmds_in_prompt(_txt):
+                dep_hits.append("%s：%s" % (_doc.relative_to(ROOT), _h))
+        if dep_hits:
+            fails.append("④e 夜间任务书还在教**已废命令**（改成现行口径，或在该行写"
+                         "「已废/不要/只作…」明确豁免）：\n     " + "\n     ".join(dep_hits))
+        info["prompt_deprecated_cmds"] = dep_hits
     info["task_sources"] = _src_notes
     info["n_dsh_tasks"] = len(tasks)
     info["dsh_tasks"] = [{"title": t.get("title"), "expr": t.get("expression"),
