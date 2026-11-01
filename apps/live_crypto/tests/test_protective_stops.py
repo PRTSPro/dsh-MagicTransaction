@@ -71,6 +71,25 @@ class FakeClient:
         return {"symbol": symbol, "pricePrecision": 4, "filters": [
             {"filterType": "LOT_SIZE", "stepSize": self.step, "minQty": self.step}]}
 
+    def place_algo_stop(self, *, symbol, side, quantity, trigger_price,
+                        client_algo_id, reduce_only=True, working_type="MARK_PRICE"):
+        if self.boom_symbol and symbol == self.boom_symbol:
+            raise RuntimeError("simulated exchange failure")
+        self.placed.append({"symbol": symbol, "side": side, "type": "STOP_MARKET",
+                            "qty": str(quantity), "stop_price": str(trigger_price),
+                            "reduce_only": reduce_only, "cid": client_algo_id})
+        o = {"algoId": 800000 + len(self.placed), "symbol": symbol, "side": side,
+             "type": "STOP_MARKET", "origQty": str(quantity),
+             "triggerPrice": str(trigger_price), "reduceOnly": bool(reduce_only),
+             "algoStatus": "NEW"}
+        self._oo.append(o)
+        return o
+
+    def cancel_algo_order(self, *, algo_id=None, client_algo_id=None):
+        self.canceled.append(("algo", algo_id))
+        self._oo = [o for o in self._oo if o.get("algoId") != algo_id]
+        return {"algoId": algo_id}
+
     def cancel_order(self, symbol, *, order_id=None, **kw):
         self.canceled.append((symbol, order_id))
         self._oo = [o for o in self._oo if o.get("orderId") != order_id]

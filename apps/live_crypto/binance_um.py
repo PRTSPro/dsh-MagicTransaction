@@ -1255,6 +1255,65 @@ class UmClient(HttpClient):
             pairs.append(("reduceOnly", bool(reduce_only)))
         return self._request("POST", "/fapi/v1/order/test", pairs)
 
+    def place_algo_stop(self, *, symbol: str, side: str, quantity, trigger_price,
+                        client_algo_id: str, reduce_only: bool = True,
+                        working_type: str = "MARK_PRICE") -> dict:
+        """**交易所侧条件单**（`STOP_MARKET`）—— 走 **Algo Order** 端点。
+
+        ## 为什么不能用 `/fapi/v1/order`（2026-11-01 实测 + 官方公告）
+
+        币安 USDⓈ-M 期货在 **2025-12-09** 把 `STOP_MARKET` / `TAKE_PROFIT` 从
+        `POST /fapi/v1/order` **迁到 Algo Order 端点**，旧端点回：
+
+            -4120 STOP_ORDER_SWITCH_ALGO
+            Order type not supported for this endpoint. Please use the Algo Order API endpoints instead.
+
+        实际踩到：`protective_stops.ensure()` 用旧端点给 4 个持仓挂兜底止损，**4/4 全部被拒**，
+        而 `audit()` 报 `n_protected=0` —— 也就是"以为挂了、其实一张都没挂"。
+        参考：[Binance Algo Order 迁移](https://github.com/MankhongGarden/binance-futures-algo-endpoint-migration)、
+        [nautilus_trader #3287](https://github.com/nautechsystems/nautilus_trader/issues/3287)。
+
+        ## 参数要点（实测踩过的两个坑）
+
+        * 价格/数量**必须是 `Decimal` 或 `str`** —— 传 `float` 会被本模块的入参校验拒
+          （`参数 x 是 float`）。
+        * `triggerPrice` 必须**按该符号 `PRICE_FILTER.tickSize` 量化**，否则
+          `-1111 BAD_PRECISION`（实测：RUNEUSDT 传 0.61899 ⇒ 拒；量化到 0.6189 ⇒ 成功）。
+
+        返回交易所原样 dict（含 `algoId` / `algoStatus`）。
+        """
+        if not valid_client_order_id(client_algo_id):
+            raise UmConfigError(f"clientAlgoId 非法：{client_algo_id!r}")
+        q = quantity if isinstance(quantity, Decimal) else Decimal(str(quantity))
+        tp = trigger_price if isinstance(trigger_price, Decimal) else Decimal(str(trigger_price))
+        pairs: list[tuple[str, Any]] = [
+            ("algoType", "CONDITIONAL"), ("symbol", symbol), ("side", side.upper()),
+            ("type", "STOP_MARKET"), ("quantity", q), ("triggerPrice", tp),
+            ("workingType", working_type.upper()), ("clientAlgoId", client_algo_id),
+        ]
+        if reduce_only is not None:
+            pairs.append(("reduceOnly", bool(reduce_only)))
+        return self._request("POST", "/fapi/v1/algoOrder", pairs)
+
+    def cancel_algo_order(self, *, algo_id: int | None = None,
+                          client_algo_id: str | None = None) -> dict:
+        """撤条件单（`DELETE /fapi/v1/algoOrder`）。`algoId` 与 `clientAlgoId` 二选一。"""
+        if algo_id is None and not client_algo_id:
+            raise UmConfigError("cancel_algo_order 需要 algo_id 或 client_algo_id")
+        pairs: list[tuple[str, Any]] = []
+        if algo_id is not None:
+            pairs.append(("algoId", int(algo_id)))
+        else:
+            pairs.append(("clientAlgoId", client_algo_id))
+        return self._request("DELETE", "/fapi/v1/algoOrder", pairs)
+
+    def open_algo_orders(self) -> list:
+        """当前挂着的条件单（`GET /fapi/v1/openAlgoOrders`）—— 兜底止损的"看得见"入口。"""
+        r = self._request("GET", "/fapi/v1/openAlgoOrders", [])
+        if isinstance(r, dict):
+            return r.get("orders") or []
+        return r or []
+
     def cancel_order(self, symbol: str, *, order_id: int | None = None,
                      orig_client_order_id: str | None = None) -> dict:
         """撤单；`orderId` 与 `origClientOrderId` 二选一（官方）。"""

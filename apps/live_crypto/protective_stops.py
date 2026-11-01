@@ -65,7 +65,8 @@ def stop_pct(env=None) -> float:
 
 
 def _is_stop_order(o: dict) -> bool:
-    t = str(o.get("type") or o.get("origType") or "").upper()
+    # `orderType` 是**条件单（Algo Order）**的字段名；普通单是 `type`/`origType`。
+    t = str(o.get("type") or o.get("origType") or o.get("orderType") or "").upper()
     if t not in STOP_ORDER_TYPES:
         return False
     ro = o.get("reduceOnly")
@@ -94,13 +95,19 @@ def audit(client, positions) -> dict:
     修复前这个函数在真实账户上应报 `n_protected=0` —— 那就是判据能看见的那个红。
     """
     pos = _pos_rows(positions)
+    # 🔴 2026-11-01 实测：条件单在 **Algo Order** 端点（`openAlgoOrders`），**不在** `openOrders` ——
+    #    只查后者会报 `n_protected=0`，而单子其实已经挂上了（我先踩的正是这个坑）。
     try:
         oo = client.open_orders() or []
     except Exception as e:                                  # noqa: BLE001
-        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}",
+        return {"ok": False, "error": f"open_orders: {type(e).__name__}: {str(e)[:140]}",
                 "n_positions": len(pos), "n_protected": 0,
                 "unprotected": sorted({str(p.get("symbol")) for p in pos}), "stops": []}
-    stops = [o for o in oo if _is_stop_order(o)]
+    try:
+        algs = client.open_algo_orders() or []
+    except Exception:                                       # noqa: BLE001  —— 端点不可用不致命
+        algs = []
+    stops = [o for o in list(oo) + list(algs) if _is_stop_order(o)]
     by_sym = {}
     for o in stops:
         by_sym.setdefault(str(o.get("symbol")), []).append(o)
@@ -114,8 +121,10 @@ def audit(client, positions) -> dict:
     return {"ok": True, "n_positions": len(pos), "n_protected": len(protected),
             "n_stops_on_exchange": len(stops),
             "protected": sorted(set(protected)), "unprotected": sorted(set(unprotected)),
-            "stops": [{"symbol": o.get("symbol"), "type": o.get("type"),
-                       "stopPrice": o.get("stopPrice"), "qty": o.get("origQty")}
+            "stops": [{"symbol": o.get("symbol"),
+                       "type": o.get("type") or o.get("orderType"),
+                       "stopPrice": o.get("stopPrice") or o.get("triggerPrice"),
+                       "qty": o.get("origQty") or o.get("quantity")}
                       for o in stops][:20]}
 
 
@@ -131,7 +140,7 @@ def ensure(client, positions, *, pct: float | None = None, dry_run: bool = False
     逐标的隔离：一个标的失败不影响其它（与 `executor.execute` 同款）。
     **调用方负责**决定 `dry_run`（`ADATA_CRYPTO_EXEC != on` 时必须 True）。
     """
-    from .executor import build_client_order_id, quantize_qty   # noqa: PLC0415
+    from .executor import _filters, build_client_order_id, quantize_qty  # noqa: PLC0415
 
     use_pct = stop_pct() if pct is None else float(pct)
     if not (MIN_STOP_PCT <= use_pct < MAX_STOP_PCT):
@@ -178,7 +187,7 @@ def ensure(client, positions, *, pct: float | None = None, dry_run: bool = False
         matched = None
         for o in same_side:
             try:
-                q = abs(float(o.get("origQty") or o.get("qty") or 0))
+                q = abs(float(o.get("origQty") or o.get("qty") or o.get("quantity") or 0))
             except (TypeError, ValueError):
                 q = 0.0
             if abs(q - want_qty) <= max(1e-9, want_qty * 1e-6):
@@ -186,7 +195,7 @@ def ensure(client, positions, *, pct: float | None = None, dry_run: bool = False
                 break
         if matched is not None:
             res["kept"].append({"symbol": sym, "qty": want_qty,
-                                "orderId": matched.get("orderId")})
+                                "orderId": matched.get("orderId") or matched.get("algoId")})
             continue
 
         if dry_run:
@@ -196,28 +205,36 @@ def ensure(client, positions, *, pct: float | None = None, dry_run: bool = False
 
         # 数量不符/价格不对 ⇒ 先撤（只撤 stop 类、同方向、本系统建的）
         for o in same_side:
-            oid = o.get("orderId")
+            oid = o.get("orderId") or o.get("algoId")   # algo orders carry algoId
             if oid is None:
                 continue
             try:
-                client.cancel_order(sym, order_id=int(oid))
+                client.cancel_algo_order(algo_id=int(oid))   # algo order needs its own endpoint
                 res["canceled"].append({"symbol": sym, "orderId": oid})
             except Exception as e:                          # noqa: BLE001
                 res["errors"].append({"symbol": sym,
                                       "error": f"cancel {oid}: {type(e).__name__}: {e}"})
 
         info = client.symbol_info(sym)
+        filt = _filters(info)
         qty = quantize_qty(Decimal(str(want_qty)), info)
         if qty is None or qty <= 0:
             res["errors"].append({"symbol": sym, "error": f"数量不可量化：{want_qty}"})
             continue
         cid = build_client_order_id(date, sym, i, tag=tag)
+        # 🔴 2026-11-01 实测：币安 2025-12-09 起 `STOP_MARKET` **必须走 Algo Order 端点**
+        #    （旧端点 `/fapi/v1/order` 回 `-4120 STOP_ORDER_SWITCH_ALGO`；实测 4/4 全被拒，
+        #     而 `audit()` 报 `n_protected=0` = "以为挂了、其实一张都没挂"）。
+        #    另：`triggerPrice` 必须按该符号 `PRICE_FILTER.tickSize` 量化，否则 `-1111 BAD_PRECISION`。
         try:
-            r = client.place_order(symbol=sym, side=side, order_type="STOP_MARKET",
-                                   new_client_order_id=cid, quantity=qty,
-                                   stop_price=Decimal(str(round(stop_px, 8))),
-                                   reduce_only=True, working_type="MARK_PRICE")
-            order = (r.to_dict() if hasattr(r, "to_dict") else {"order": r}).get("order") or {}
+            tick = (filt.get("PRICE_FILTER") or {}).get("tickSize") or "0.0001"
+            tick_d = Decimal(str(tick))
+            trig = ((Decimal(str(stop_px)) / tick_d).to_integral_value(rounding="ROUND_DOWN")
+                    * tick_d) if tick_d > 0 else Decimal(str(round(stop_px, 8)))
+            r = client.place_algo_stop(symbol=sym, side=side, quantity=qty,
+                                       trigger_price=trig, client_algo_id=cid,
+                                       reduce_only=True, working_type="MARK_PRICE")
+            order = r if isinstance(r, dict) else {}
             res["placed"].append({"symbol": sym, "side": side, "qty": str(qty),
                                   "stop_price": round(stop_px, 8),
                                   "orderId": order.get("orderId"), "cid": cid})
