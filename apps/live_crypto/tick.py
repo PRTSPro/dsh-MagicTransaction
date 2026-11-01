@@ -79,6 +79,70 @@ def absent_targets(held, target_symbols) -> list[str]:
     return sorted({str(s) for s in (held or []) if str(s) not in ts})
 
 
+# ─────────────── 资金费入账（DEF-20261031-15，2026-11-01）───────────────
+#
+# 实盘台账此前**不计资金费**（`funding` 恒 0），而回测按真实费率表计（2026 窗口 −5,543 U）
+# ⇒ 两边口径永远对不上，且 `wallet` 的本地推导（`wallet_from_flows`）少一项。
+# 交易所侧 `UmClient.income(income_type="FUNDING_FEE")` 与台账侧 `Ledger.record_funding(rows)`
+# 都已就绪（Lead/C2），本段只做**接线** —— 而接线最容易出的两个错是：
+#   ① 每轮都拉（每 15 分钟一次 → 白烧 weight，且 7 天窗口重复拉同一批）；
+#   ② 失败就把整轮 tick 打死（资金费是记账，不该阻断交易）。
+# ⇒ 按 **UTC 日** 一跑（`<state>/funding_last_date`），失败只记 `out["funding"]` 不抛。
+
+FUNDING_CURSOR_FILE = "funding_cursor"        # 上次拉取窗口的右界（毫秒 epoch）
+FUNDING_DAY_FILE = "funding_last_date"        # 上次成功入账的 UTC 日（YYYYMMDD）
+#: 首次运行的默认回看窗口（秒）。交易所 `income` 单窗口上限 7 天，客户端内部会自滑窗。
+FUNDING_LOOKBACK_S = 7 * 86_400
+
+
+def sync_funding(client, led, st: Path, *, now_ms: int | None = None,
+                 force: bool = False) -> dict:
+    """把交易所的 `FUNDING_FEE` 流水入账到本地台账（**每 UTC 日一次**，可 `force`）。
+
+    返回 `{"ok", "skipped"?, "fetched", "added", "funding_total", "window"}`；
+    **失败不抛**（把错误放进 `ok=False` 的返回），由调用方决定怎么显示 ——
+    资金费是记账，不该让一轮 tick 因为一条流水拉不到就整轮失败。
+    """
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    today = datetime.fromtimestamp(now / 1000, timezone.utc).strftime("%Y%m%d")
+    st = Path(st)
+    if not force:
+        try:
+            if (st / FUNDING_DAY_FILE).read_text(encoding="utf-8").strip() == today:
+                return {"ok": True, "skipped": True,
+                        "reason": f"{today} 已入账过（每 UTC 日一次）"}
+        except (OSError, ValueError):
+            pass
+    start = now - FUNDING_LOOKBACK_S * 1000
+    try:
+        cur = int((st / FUNDING_CURSOR_FILE).read_text(encoding="utf-8").strip() or 0)
+        if cur > 0:
+            start = cur                       # 从上次的右界续拉（不重叠、不漏）
+    except (OSError, ValueError):
+        pass
+    if start > now:                           # 时钟回拨/游标写坏 ⇒ 回退到默认窗口（不撒谎）
+        start = now - FUNDING_LOOKBACK_S * 1000
+    out: dict = {"ok": False, "window": [start, now], "fetched": 0, "added": 0}
+    try:
+        rows = client.income(income_type="FUNDING_FEE", start_ms=start, end_ms=now)
+        out["fetched"] = len(rows or [])
+        out["added"] = int(led.record_funding(list(rows or [])))
+        # 写库路径**写后读回**（已知陷阱 5：不许只信返回值）
+        out["funding_total"] = led.funding_total()
+        out["ok"] = True
+        # 游标只在**成功**后推进 —— 失败就下次重拉同一段（宁可重复拉，不许漏账；
+        # `record_funding` 按 `(symbol,tran_id)` 去重，重拉是幂等的）
+        try:
+            (st / FUNDING_CURSOR_FILE).write_text(str(now), encoding="utf-8")
+            (st / FUNDING_DAY_FILE).write_text(today, encoding="utf-8")
+        except OSError:
+            pass
+    except Exception as e:                                   # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {str(e)[:200]}"
+        print(f"[warn] 资金费入账失败（不影响本轮交易）：{out['error']}", file=sys.stderr)
+    return out
+
+
 def load_targets(state: Path) -> dict[str, float]:
     """目标权重（只返回 dict）—— `load_targets_full` 的薄封装，保留旧签名给存量调用方。"""
     return load_targets_full(state)["targets"]
@@ -553,7 +617,12 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
                 "TARGET_ABSENT", _s, "SKIP", 0.0,
                 {"why": "持仓不在策略表态集合里 ⇒ 本轮不平（absent 语义）",
                  "target_source": tmeta.get("source"),
-                 "target_symbols_n": len(_nospk), "utc_date": utc_date})
+                 "target_symbols_n": len(_nospk), "utc_date": utc_date},
+                # 🔴 Lead 2026-11-01：`risk_events` 是**事实表**，dry/EXEC=off 轮写了就是虚假事实
+                #    （acceptance ② 要求"dry 一轮后台账任何表行数都不变"）⇒ 必须传 dry。
+                #    ⚠️ 与 `snapshot_account` 相反：那个是**心跳**，dry 时不传 dry
+                #    （EXEC=off 的只读监测轮也要有心跳，否则 C1/C3 一起红）。
+                dry=bool(dry_run))
         except Exception:                                   # noqa: BLE001 —— 台账写不进去不阻断交易
             pass
     if absent:
@@ -640,6 +709,14 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
                         "n_anomalies": int(n_anom),
                         "checked": payload.get("checked")}
 
+    # 2.5) **资金费入账**（DEF-20261031-15）：每 UTC 日一次，失败只记录不抛。
+    #     为什么放在对账之后：`wallet_from_flows()` 的资金费项要在**本轮对账读数之前**到位，
+    #     否则本地权益会比交易所少一笔（对账会报权益差 —— 那是账没记，不是账不实）。
+    #     ⚠️ 顺序取舍：账先记、再对账最干净；但 funding 拉取是网络动作（可能秒级），
+    #     放在**轮末**避免拖慢下单路径。两条口径都可，这里选"轮末 + 进 out"，由判据盯
+    #     `funding.ok/fetched/added`（红了能看见，不会静默）。
+    out["funding"] = sync_funding(client, led, st, now_ms=int(time.time() * 1000))
+
     secs = time.time() - t0
     # 🔴 `summary` 必须带 `dry_run` / `exec_on`（B2，2026-10-27）：soak 的 S6 靠它区分
     #    「真跑过」与「只是只读轮」。不带 ⇒ 14 天全只读也能刷成 READY。
@@ -650,6 +727,11 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
                          "target_symbols_n": len(_nospk),
                          "target_zeroed_n": len(tmeta.get("zeroed") or []),
                          "absent_n": len(absent), "absent": absent[:20]})
+    # DEF-20261031-15：资金费入账读数进轮次台账（否则"累计资金费恒 0"没人看得出来）
+    _fund = out.get("funding") or {}
+    _run_summary.update({"funding_ok": _fund.get("ok"),
+                         "funding_added": _fund.get("added"),
+                         "funding_total": _fund.get("funding_total")})
     # 🔴 策略名必须是**真在跑那支**（2026-10-28）：`ADATA_CRYPTO_STRATEGY` **不选策略**
     #    （选策略的是 `ADATA_CRYPTO_STRATEGY_FILE`），照它记会出现"记着 A、跑的是 B"。
     #    优先从策略文件读名字，读不到才回落环境变量；来源写进 summary 便于追。

@@ -2565,8 +2565,266 @@ def c16_day_coverage(con, rep: Report, *, days: int = C16_DAYS,
             + ("" if overdue else f"（宽限期内先 WARN，{grace_until} 起转 FAIL）"))
 
 
-# ---------------------------------------------------------------- C7 标的覆盖
+# ---------------------------------------------------------------- C17 magic 目标 ↔ 持仓
+#
+# 🔴 2026-11-01（DEF-20261031-09 acceptance ①，规格 = `工作区\缺陷单清理_20261101\C2\C4b_规格交接.md`）：
+#    **「策略说了什么」 vs 「台账里还有什么」** 的**两侧独立**比对 —— 抓「该平没平 / 超寿命仍持」。
+#    为什么必须单列（缺陷单 §1 实测）：`apps\live_crypto\selfcheck.py` 的 C4「无卡仓」只读
+#    `intraday_positions`，而 magic 引擎**从不写那张表**（最后一行停在 2026-10-25）⇒ C4 恒绿；
+#    同一次运行里 C8 报「持仓 4 只 ✓」⇒ **两条判据自相矛盾**，而当时确有 4 个持仓、
+#    其中 1 个早该在 60 分钟内出场。
+#
+# 🔴 落点异议（照实登记，别糊过去）：缺陷单 §1 原文点的是 `selfcheck.py:221-235`（**C2 的写域**）；
+#    C2 交接说"落点是加密质检的 C4"，但**本文件的 C4 是「资金费结构」**，编号会撞 ⇒
+#    本判据在本文件里编 **C17**，逻辑做成**纯函数 + 可注入输入**（`magic_position_gap` /
+#    `magic_entry_ms`）⇒ selfcheck 的 C4 接线时**照抄同两个函数**（一个口径，别各写一份）。
+#    ⚠️ 真正消除「C4 与 C8 自相矛盾」还差 `selfcheck.py` 里一处接线（该文件归 C2）——
+#    补丁原文在 `工作区\缺陷单清理_20261101\C4b\DEF-20261031-09_C4_证据.md`。
+#
+# 判红口径（照抄规格 §1，不许自定义）：
+#   ① 持仓 `amt≠0` 的标的，在**最新一轮** `targets_full`（只含非零目标）里**缺失或权重=0**
+#      ⇒ 红「目标=0 仍有仓 ⇒ 该平没平」；
+#   ② 持仓时长 > 腿寿命 + 宽限 ⇒ 红「超寿命仍持 ⇒ 出场判定死了/被拒」；
+#   ③ 「策略**没表态**」（`targets_absent_symbols`）**不算 ①**，单独叙述（WARN，需人工确认）——
+#      语义依据：DEF-20261027-22 + `magic.map_targets` 的 `absent` 三分法；
+#   ④ 取不到轮明细 / 明细里没有 `targets_full` ⇒ **不许判绿**：判红 + 叙述「无法判定」。
+#
+# 两处口径选择（写清理由，别当默认常识）：
+#   1. **腿寿命 = 权重有效期**（缺省 `MAGIC_LEG_LIFE_MS = 24h` = `magic.DEFAULT_MAX_WEIGHT_AGE_S`）：
+#      magic 是**权重再平衡**策略，策略文件里**没有** `layers`/`hold_bars`（那是 intraday 引擎的
+#      概念 —— 实测 `hold_bars` 只出现在 `intraday.py` / `ledger.intraday_positions`）⇒
+#      规格 §2 的 `hold_bars × bar_ms` 在 magic 侧**无对应字段**。故做成**可覆盖参数**，
+#      且实际取用的值**每次打印**在 detail 里（可审计，不许悄悄用某个默认值）。
+#   2. **持仓快照只认近 30 分钟**（`MAGIC_POS_STALE_MIN`）：`positions` 表**只在有仓时写行**
+#      （`magic` 用 `[p for p in positions if amt≠0]`）⇒ 取全表 `max(ts)` 会把"已平 40 小时"的
+#      标的当当前持仓（`selfcheck._check_position_in_whitelist` 踩过：COMPUSDT 迟疑 2467 分钟）。
+MAGIC_POS_STALE_MIN = 30
+MAGIC_LEG_LIFE_MS = 86_400_000          # 24h：magic 的权重有效期（见上「口径选择 1」）
+MAGIC_LEG_GRACE_BARS = 2                # 宽限 1~2 根（规格 §1②）
 
+
+def _ms_of(iso) -> int | None:
+    """`'YYYY-MM-DDTHH:MM:SS'`（UTC naive，台账/明细的统一写法）→ epoch ms。取不到 ⇒ None。"""
+    if not iso:
+        return None
+    try:
+        t = datetime.fromisoformat(str(iso)[:19])
+    except ValueError:
+        return None
+    return int(t.replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def magic_entry_ms(rounds: list) -> dict:
+    """从轮明细**尾部连续段**推 `{symbol: 该段起点的 ts(ms)}`（纯函数）。
+
+    为什么这样推：引擎每轮按目标再平衡，`targets_full` 只记**非零**目标 ⇒
+    「某标的从某一轮起连续出现在 targets_full」就是它的**持仓区间**，段起点 = 入场时刻（下界）。
+    从最后一条往前扫，某标的第一次**不在** `targets_full` 的那轮之后即停（段就断在那里）。
+
+    ⚠️ **怎么读这个返回值**（不猜、也不拿它洗绿）：
+      · 段起点落在留存窗口**内部** ⇒ 就是入场时刻；
+      · 段起点 = 留存窗口**第一条**（整窗都在）⇒ 真实入场只会更早 ⇒ 这里的 ts 是
+        **持仓时长的下界**，detail 里写「≥」。用下界判「超寿命」是**安全方向**：
+        下界都超了 ⇒ 一定超了（不会假阳性），只是可能漏报更早的。
+    """
+    seq = [r for r in (rounds or []) if isinstance(r, dict)
+           and isinstance(r.get("targets_full"), dict)]
+    if not seq:
+        return {}
+
+    def _nz(rec) -> set:
+        return {str(k) for k, v in (rec.get("targets_full") or {}).items()
+                if abs(float(v or 0)) > 1e-9}
+
+    last_ts = _ms_of(seq[-1].get("ts"))
+    entry = {s: last_ts for s in _nz(seq[-1]) if last_ts is not None}
+    closed: set = set()
+    for rec in reversed(seq[:-1]):
+        ts = _ms_of(rec.get("ts"))
+        cur = _nz(rec)
+        for s in list(entry):
+            if s in closed:
+                continue
+            if s in cur:
+                if ts is not None:
+                    entry[s] = ts
+            else:
+                closed.add(s)                 # 段断在这里 ⇒ 起点已定，往后不再更新
+    return {k: int(v) for k, v in entry.items() if v is not None}
+
+
+def magic_position_gap(round_rec, positions, *, now_ms: int | None = None,
+                       entry_ms: dict | None = None,
+                       leg_life_ms: int = MAGIC_LEG_LIFE_MS,
+                       grace_ms: int = 0) -> dict:
+    """**纯函数**（C17 的全部逻辑，`--selftest` 离线自证）：一轮明细 + 持仓快照 → 判读。
+
+    `round_rec`：最新一轮 magic 明细（`<state>/magic_rounds.jsonl` 最后一行；缺 `targets_full` ⇒ 无法判定）
+    `positions`：`[(symbol, amt), …]`（**只该传已过滤到近 N 分钟**的快照，见 `MAGIC_POS_STALE_MIN`）
+    `entry_ms` ：`{symbol: 入场时刻 ms}`（来自 `magic_entry_ms`）；缺 ⇒ 该标的不判 ②
+    返回 `{"status", "detail", "held", "no_target", "absent", "over_life", "unknown_entry"}`：
+      · `no_target` = ① 命中（目标=0/缺失 却仍有仓）· `over_life` = ② 命中 · `absent` = 未表态（不算 ①）
+    """
+    if not isinstance(round_rec, dict):
+        return {"status": "FAIL", "held": 0, "no_target": [], "absent": [],
+                "over_life": [], "unknown_entry": [],
+                "detail": "**无法判定：读不到 magic 轮明细**（`magic_rounds.jsonl` 缺失/读不懂）"
+                          "—— 判据缺失 ≠ 通过，按红处理"}
+    if not isinstance(round_rec.get("targets_full"), dict):
+        ks = ",".join(sorted(round_rec)[:8])
+        return {"status": "FAIL", "held": 0, "no_target": [], "absent": [],
+                "over_life": [], "unknown_entry": [],
+                "detail": "**无法判定：明细无 per-symbol 目标**（缺 `targets_full` 字段；"
+                          f"本条明细现有字段 `{ks}`）—— 判据缺失 ≠ 通过，按红处理；"
+                          "前置修复 = `magic.py::_append_round_log` 落 `targets_full`"
+                          "（DEF-20261031-16①，已落盘则看是不是旧明细）"}
+    tf = {str(k): float(v or 0) for k, v in round_rec["targets_full"].items()}
+    absent = {str(s) for s in (round_rec.get("targets_absent_symbols") or [])}
+    zero = {str(k) for k, v in tf.items() if abs(float(v)) <= 1e-9}
+    nz = {k for k, v in tf.items() if abs(v) > 1e-9}
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+
+    held = [(str(s), float(a or 0)) for s, a in (positions or []) if abs(float(a or 0)) > 0]
+    held_syms = sorted({s for s, _ in held})
+    if not held_syms:
+        # 空仓期必须在**策略也明确说空仓**时才是真绿（规格 §7③）
+        if not nz and not absent:
+            return {"status": "PASS", "held": 0, "no_target": [], "absent": [],
+                    "over_life": [], "unknown_entry": [],
+                    "detail": f"**策略明确空仓**（本轮 targets 非零 0 只）且无持仓快照 ⇒ 无卡仓风险"
+                              f"（`targets_zero={round_rec.get('targets_zero')}`）"}
+        return {"status": "PASS", "held": 0, "no_target": [], "absent": [],
+                "over_life": [], "unknown_entry": [],
+                "detail": f"无持仓快照（`positions` 只在有仓时写行）｜本轮目标非零 {len(nz)} 只 ⇒ "
+                          f"未开仓/未成交，无卡仓风险"}
+
+    no_target, absent_held, over_life, unknown = [], [], [], []
+    for s in held_syms:
+        in_absent = s in absent
+        if s in nz:
+            pass                                    # 目标非零 ⇒ 正常持有
+        elif s in zero or s in tf:
+            no_target.append(s)                     # 显式 0 权重 ⇒ 该平没平
+        elif in_absent:
+            absent_held.append(s)                   # 策略没表态 ⇒ 单独叙述，不算 ①
+        else:
+            no_target.append(s)                     # 目标集合里根本没有它 ⇒ 该平没平
+    life = int(leg_life_ms) + max(0, int(grace_ms))
+    for s in held_syms:
+        e = (entry_ms or {}).get(s)
+        if e is None:
+            unknown.append(s)
+            continue
+        age = now_ms - int(e)
+        if age > life:
+            over_life.append((s, age, life))
+    life_h = life / 3_600_000.0
+    parts = []
+    if no_target:
+        parts.append(f"**{len(no_target)} 只目标=0/缺失却仍有仓（该平没平）**：{no_target[:6]}")
+    if over_life:
+        parts.append("**超寿命仍持**：" + "、".join(
+            f"{s} 已持 {a / 3_600_000:.1f}h > 寿命 {l / 3_600_000:.1f}h" for s, a, l in over_life[:4]))
+    if absent_held:
+        parts.append(f"另 {len(absent_held)} 只持仓**不在策略表态集合内**（未表态 ⇒ 本轮不动，"
+                     f"需人工确认，**不算「该平没平」**）：{absent_held[:6]}")
+    if unknown:
+        parts.append(f"{len(unknown)} 只入口时刻不可知（轮明细留存不够 ⇒ 不判超寿命）：{unknown[:6]}")
+    tail = (f"｜持仓 {len(held_syms)} 只｜本轮目标非零 {len(nz)} 只｜腿寿命 {life_h:.1f}h"
+            f"（= {int(leg_life_ms) / 3_600_000:.1f}h + 宽限 {max(0, int(grace_ms)) / 60_000:.0f} 分钟）")
+    if no_target or over_life:
+        return {"status": "FAIL", "held": len(held_syms), "no_target": no_target,
+                "absent": absent_held, "over_life": over_life, "unknown_entry": unknown,
+                "detail": "；".join(parts) + tail}
+    if absent_held:
+        return {"status": "WARN", "held": len(held_syms), "no_target": [], "absent": absent_held,
+                "over_life": [], "unknown_entry": unknown, "detail": "；".join(parts) + tail}
+    extra = ("；" + "；".join(parts)) if parts else ""
+    return {"status": "PASS", "held": len(held_syms), "no_target": [], "absent": [],
+            "over_life": [], "unknown_entry": unknown,
+            "detail": f"持仓 {len(held_syms)} 只**均在目标内、无超寿命**{extra}{tail}"}
+
+
+def c17_magic_targets(rep: Report, *, state_dir=None) -> None:
+    """C17 运行入口：读 `<state>/magic_rounds.jsonl` 最新一轮 + 台账 `positions` 近 30 分钟快照。
+
+    `state_dir` 缺省 = `ADATA_STATE_DIR` / `LIVE_DATA` / `.`（与 `selfcheck._state_dir` 同源）。
+    **只读**：台账用 `duckdb.connect(read_only=True)`，不写任何东西。
+    """
+    import os as _os
+    import json as _json
+    sd = Path(state_dir or _os.environ.get("ADATA_STATE_DIR")
+              or _os.environ.get("LIVE_DATA") or ".")
+    rounds_p = sd / "magic_rounds.jsonl"
+    if not rounds_p.exists() and not (sd / "magic_last_bar").exists():
+        rep.add("C17", "magic 目标↔持仓一致", "SKIP",
+                f"未启用 magic 引擎（`{sd}` 下既无 magic_rounds.jsonl 也无 magic_last_bar）"
+                f"⇒ 本判据不适用（不是通过）")
+        return
+    rounds: list = []
+    try:
+        lines = rounds_p.read_text(encoding="utf-8", errors="replace").splitlines()
+        for ln in lines[-600:]:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rounds.append(_json.loads(ln))
+            except ValueError:
+                continue
+    except FileNotFoundError:
+        rep.add("C17", "magic 目标↔持仓一致", "FAIL",
+                f"**无法判定：magic 引擎在跑（有 magic_last_bar）但缺 magic_rounds.jsonl**"
+                f"（`{rounds_p}`）—— 判据缺失 ≠ 通过")
+        return
+    except Exception as exc:                                  # noqa: BLE001
+        rep.add("C17", "magic 目标↔持仓一致", "FAIL",
+                f"**无法判定：magic_rounds.jsonl 读不懂**（{type(exc).__name__}: {str(exc)[:100]}）")
+        return
+    rec = rounds[-1] if rounds else None
+    # 台账持仓：只认近 MAGIC_POS_STALE_MIN 分钟的快照，且每标的取最新一条
+    # 🔴 **时区口径必须跟写入方一致**（2026-11-01 实测核对两个写入方）：
+    #    `positions.ts`   = `ledger._now()` = `time.strftime(...)` = **本地 naive**；
+    #    `magic_rounds.ts`= `intraday._iso()` = **UTC**。
+    #    过滤台账用**本地 now**：用 UTC 会多圈进 8 小时前的陈旧持仓（把已平的标的当持仓）。
+    ledger = sd / "ledger.duckdb"
+    since = (datetime.now() - timedelta(minutes=MAGIC_POS_STALE_MIN)
+             ).strftime("%Y-%m-%dT%H:%M:%S")
+    try:
+        import duckdb as _dd
+        con = _dd.connect(str(ledger), read_only=True)
+        try:
+            pos = con.execute("""
+                SELECT symbol, amt FROM (
+                  SELECT symbol, amt, row_number() OVER (PARTITION BY symbol ORDER BY ts DESC) rn
+                  FROM positions WHERE ts >= ? AND abs(amt) > 0) WHERE rn = 1
+            """, [since]).fetchall()
+        finally:
+            con.close()
+    except Exception as exc:                                  # noqa: BLE001
+        _msg = f"{type(exc).__name__}: {exc}"
+        if "positions" in _msg and ("does not exist" in _msg or "Catalog" in _msg):
+            # 台账里**还没有 positions 表**（全新部署/从未成交）⇒ 就是"没有持仓"，
+            # 不是判据缺失（判 FAIL 会在新环境里造出恒红）。
+            pos = []
+        else:
+            rep.add("C17", "magic 目标↔持仓一致", "FAIL",
+                    f"**无法判定：读不到台账 positions**（`{ledger}`：{_msg[:90]}）"
+                    f"—— 判据缺失 ≠ 通过（⚠️ 若报 `Could not set lock`：台账正被引擎写，"
+                    f"下一轮再判）")
+            return
+    entry = magic_entry_ms(rounds)
+    bars = sorted({_ms_of(r.get("bar")) for r in rounds if _ms_of(r.get("bar"))})
+    diffs = [b - a for a, b in zip(bars, bars[1:]) if b > a]
+    bar_ms = int(min(diffs)) if diffs else 0
+    got = magic_position_gap(rec, pos, entry_ms=entry,
+                             grace_ms=MAGIC_LEG_GRACE_BARS * bar_ms)
+    rep.add("C17", "magic 目标↔持仓一致", got["status"],
+            got["detail"] + f"（轮明细 {len(rounds)} 条｜台账快照窗口 {since}｜"
+                            f"bar {bar_ms / 60_000:.0f} 分钟 ⇒ 宽限 {MAGIC_LEG_GRACE_BARS} 根）")
+
+
+# ---------------------------------------------------------------- C7 标的覆盖
 #: 覆盖判据的"同批次"容差（小时）—— 2026-10-03 review CD-CR-04。
 #: 取值理由（实测）：日更是一天一步（步长 24h），而**同一批次内**不同标的的最后 ts
 #: 散布远小于 6h —— 1h 档实测 322 只停在 07:00、185 只停在 08:00（单次日更跨过了整点
@@ -3604,6 +3862,112 @@ def _selftest_c14_cases() -> list:
     return cases
 
 
+def _selftest_c17_cases() -> list:
+    """C17 的**能变红**回归（DEF-20261031-09 acceptance ①，规格见 `工作区/缺陷单清理_20261101/C2/C4b_规格交接.md` §4）。
+
+    为什么必须是"两侧独立比对"：既有 `selfcheck` C4 只读 `intraday_positions`（magic 不写）
+    ⇒ **恒绿**，而同轮 C8 报"持仓 4 只 ✓" ⇒ 自相矛盾。本组用例把
+    「策略说了什么（targets_full）」与「台账里还有什么（持仓快照）」分开喂进去。
+
+    负例化身（任一条回退，下面就有用例变红）：
+      · 把 ① 的比对换成"只看事件仓有没有 `planned_exit_ms`"（= 旧 selfcheck C4 口径）
+        ⇒ ①⑤ 变绿 ⇒ 红；
+      · 把 `targets_full` 缺失当成"没有持仓 ⇒ 绿"⇒ ④ 红；
+      · 把"策略没表态"直接算进 ① ⇒ ⑤ 红（会误报）；
+      · 把腿寿命判定删掉 ⇒ ② 红；把空仓期判红 ⇒ ⑥ 红。
+    """
+    import datetime as _d17                                        # noqa: PLC0415
+    now_ms = 1_790_000_000_000                                     # 固定时刻（用例可复现）
+    iso = lambda ms: _d17.datetime.fromtimestamp(  # noqa: E731
+        ms / 1000, tz=_d17.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    life = MAGIC_LEG_LIFE_MS                                       # 24h
+    cases: list = []
+
+    def _rec(tf, *, absent=(), age_min=0):
+        return {"ts": iso(now_ms - int(age_min * 60_000)),
+                "targets": len(tf), "gross": 0.5, "planned": 0, "placed": 0,
+                "exec_on": True, "dry": False,
+                "targets_full": {k: float(v) for k, v in tf.items()},
+                "targets_zero": sum(1 for v in tf.values() if abs(float(v)) <= 1e-9),
+                "targets_absent_symbols": list(absent)}
+
+    # ① 目标=0/缺失 却仍有仓 ⇒ 红「该平没平」
+    g1 = magic_position_gap(_rec({"AAAUSDT": 0.2}), [("BTCUSDT", 0.05)],
+                            now_ms=now_ms, entry_ms={"BTCUSDT": now_ms}, leg_life_ms=life)
+    cases.append(("C17① 🔴 持仓 BTCUSDT 而本轮 targets_full 里没有它 ⇒ **FAIL 且点名**"
+                  "「目标=0 仍有仓（该平没平）」",
+                  g1["status"] == "FAIL" and "BTCUSDT" in g1["detail"]
+                  and "该平没平" in g1["detail"], f"{g1['status']}｜{g1['detail'][:120]}"))
+    # ①' 显式 0 权重（防御：万一 targets_full 落了 0）
+    g1b = magic_position_gap(_rec({"BTCUSDT": 0.0}), [("BTCUSDT", 0.05)],
+                             now_ms=now_ms, entry_ms={"BTCUSDT": now_ms}, leg_life_ms=life)
+    cases.append(("C17①' 目标权重显式 0.0 仍有仓 ⇒ 同样 FAIL（0 ≠ 持有）",
+                  g1b["status"] == "FAIL" and "该平没平" in g1b["detail"],
+                  f"{g1b['status']}｜{g1b['detail'][:110]}"))
+    # ② 超腿寿命 ⇒ 红「超寿命」，叙述含已持时长
+    g2 = magic_position_gap(_rec({"BTCUSDT": 0.2}), [("BTCUSDT", 0.05)],
+                            now_ms=now_ms, entry_ms={"BTCUSDT": now_ms - 3 * life},
+                            leg_life_ms=life)
+    cases.append(("C17② 🔴 持仓时长 3×腿寿命（目标正常）⇒ **FAIL 且叙述「超寿命」+ 已持时长**",
+                  g2["status"] == "FAIL" and "超寿命" in g2["detail"] and "72.0h" in g2["detail"],
+                  f"{g2['status']}｜{g2['detail'][:130]}"))
+    # ②' 宽限生效：刚过寿命但在宽限内 ⇒ 不判（防误报）
+    g2b = magic_position_gap(_rec({"BTCUSDT": 0.2}), [("BTCUSDT", 0.05)],
+                             now_ms=now_ms, entry_ms={"BTCUSDT": now_ms - life - 60_000},
+                             leg_life_ms=life, grace_ms=4 * 3_600_000)
+    cases.append(("C17②' 刚过寿命但仍在**宽限**内（+4h）⇒ PASS（不误报）",
+                  g2b["status"] == "PASS", f"{g2b['status']}｜{g2b['detail'][:110]}"))
+    # ③ 正常（防"永远红"）：2 只持仓都在目标内、刚入场
+    g3 = magic_position_gap(_rec({"AAAUSDT": 0.2, "BBBUSDT": 0.3}),
+                            [("AAAUSDT", 0.1), ("BBBUSDT", 0.2)],
+                            now_ms=now_ms,
+                            entry_ms={"AAAUSDT": now_ms - 60_000, "BBBUSDT": now_ms - 120_000},
+                            leg_life_ms=life)
+    cases.append(("C17③ 持仓 2 只均在目标内且未超寿命 ⇒ **PASS** 且叙述写清"
+                  "「均在目标内、无超寿命」（防判据永远红）",
+                  g3["status"] == "PASS" and "均在目标内" in g3["detail"]
+                  and "无超寿命" in g3["detail"], f"{g3['status']}｜{g3['detail'][:120]}"))
+    # ④ 判据缺失（明细无 targets_full）⇒ 必须红，不许静默放过
+    g4 = magic_position_gap({"ts": iso(now_ms), "targets": 40, "gross": 0.9},
+                            [("BTCUSDT", 0.05)], now_ms=now_ms, leg_life_ms=life)
+    cases.append(("C17④ 🔴 明细**没有 targets_full**（现场旧形状）⇒ **FAIL**「无法判定」"
+                  "（不许判绿含糊过去）",
+                  g4["status"] == "FAIL" and "无法判定" in g4["detail"]
+                  and "targets_full" in g4["detail"], f"{g4['status']}｜{g4['detail'][:120]}"))
+    # ④' 连轮明细都读不到 ⇒ 红
+    g4b = magic_position_gap(None, [("BTCUSDT", 0.05)], now_ms=now_ms, leg_life_ms=life)
+    cases.append(("C17④' 读不到轮明细 ⇒ FAIL（判据缺失 ≠ 通过）",
+                  g4b["status"] == "FAIL" and "无法判定" in g4b["detail"],
+                  f"{g4b['status']}｜{g4b['detail'][:100]}"))
+    # ⑤ 「策略没表态」不算 ①：单独叙述 + WARN（不误报成"该平没平"）
+    g5 = magic_position_gap(_rec({"AAAUSDT": 0.2}, absent=["CCCUSDT"]),
+                            [("CCCUSDT", 0.05)], now_ms=now_ms,
+                            entry_ms={"CCCUSDT": now_ms}, leg_life_ms=life)
+    cases.append(("C17⑤ 持仓标的不在策略表态集合（`targets_absent_symbols`）⇒ **WARN** 且"
+                  "叙述「未表态/需人工确认」，**不算①（目标=0 仍有仓）**（不误报）",
+                  g5["status"] == "WARN" and "未表态" in g5["detail"]
+                  and g5["no_target"] == [] and g5["absent"] == ["CCCUSDT"],
+                  f"{g5['status']}｜no_target={g5['no_target']} absent={g5['absent']}"))
+    # ⑥ 空仓期（策略明确全 0 目标）⇒ 绿，且叙述写明"策略明确空仓"
+    g6 = magic_position_gap(_rec({}), [], now_ms=now_ms, leg_life_ms=life)
+    cases.append(("C17⑥ 空仓期（targets 非零 0 只 + 无持仓快照）⇒ **PASS** 且叙述"
+                  "「策略明确空仓」（不许常红）",
+                  g6["status"] == "PASS" and "策略明确空仓" in g6["detail"],
+                  f"{g6['status']}｜{g6['detail'][:110]}"))
+    # ⑦ `magic_entry_ms`：连续段起点 = 入场时刻；段一断就停（别把旧持仓算进来）
+    rr = [{"ts": iso(now_ms - 3_600_000 * 5), "targets_full": {"AAAUSDT": 0.2}},
+          {"ts": iso(now_ms - 3_600_000 * 4), "targets_full": {"AAAUSDT": 0.2}},
+          {"ts": iso(now_ms - 3_600_000 * 3), "targets_full": {"AAAUSDT": 0.2, "BBBUSDT": 0.1}},
+          {"ts": iso(now_ms - 3_600_000 * 2), "targets_full": {"BBBUSDT": 0.1}},
+          {"ts": iso(now_ms - 3_600_000 * 1), "targets_full": {"BBBUSDT": 0.1}}]
+    em = magic_entry_ms(rr)
+    cases.append(("C17⑦ `magic_entry_ms`：BBBUSDT 段起点 = 3 小时前；AAAUSDT 中途出场 ⇒ **不在**返回值里"
+                  "（段断了就不再更新/不残留）",
+                  em.get("BBBUSDT") == now_ms - 3_600_000 * 3 and "AAAUSDT" not in em,
+                  f"{ {k: iso(v) for k, v in em.items()} }"))
+    return cases
+
+
 def _selftest_c16_cases() -> list:
     """C16 的**能变红**回归（DEF-20261029-05 验收："删掉某天某档 20% 行必须报红"）。
 
@@ -4241,6 +4605,9 @@ def selftest() -> int:
     # C16（2026-10-29，DEF-20261029-05）：**逐日逐档标的覆盖率** —— 内存库里删掉某天某档 20% 行，
     # 判据（宽限期过后）必须 FAIL 且点名那个 (档,日)；统计族同等对待；UTC 今天不算缺口。
     cases += _selftest_c16_cases()
+    # C17（2026-11-01，DEF-20261031-09 ①）：**magic 目标 ↔ 持仓**两侧独立比对 ——
+    # 「目标=0 仍有仓」「超腿寿命」「明细无 targets_full」都必须能判红；空仓期必须绿。
+    cases += _selftest_c17_cases()
 
     bad = 0
     out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")
@@ -4360,6 +4727,12 @@ def main(argv: list) -> int:
     #   "某天只覆盖 60% 标的"（C7 看水位、C3 看整天存量、C15 比两层一致 ⇒ 一致地缺 = 全绿）。
     rep.step("c16_day_coverage", c16_day_coverage, con, rep,
              cid="C16", cname="逐日逐档标的覆盖率")
+    # C17（2026-11-01，DEF-20261031-09 acceptance ①）：**magic 目标 ↔ 持仓** 两侧独立比对 ——
+    #   既有 selfcheck C4「无卡仓」只读 `intraday_positions`（magic 从不写它）⇒ 恒绿，
+    #   而同一轮 C8 报「持仓 N 只」⇒ 两条判据自相矛盾。本条读 `<state>/`（无 state 则 SKIP，
+    #   不是通过）。见本文件 C17 段的「落点异议」。
+    rep.step("c17_magic_targets", c17_magic_targets, rep,
+             cid="C17", cname="magic 目标↔持仓一致")
     if online:
         rep.step("c8_online", c8_online, con, rep, symbols, seed, funding_n,
                  cid="C8", cname="抽样对拍")

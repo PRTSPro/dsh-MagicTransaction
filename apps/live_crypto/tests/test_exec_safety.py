@@ -408,14 +408,42 @@ def test_magic_single_flight() -> None:
             os.environ["ADATA_STATE_DIR"] = old
 
 
+def test_round_log_per_symbol() -> None:
+    """DEF-20261031-16 ①：`magic_rounds.jsonl` 必须记 **per-symbol 目标**。
+
+    旧明细只有 `"targets": 40`（标的**计数**）⇒ 任何「该平没平 / 该开没开」类判据都做不出来
+    （C4' magic 盲、C7 假红都栽在这里）。
+    """
+    print("\n[轮日志 per-symbol 目标 DEF-20261031-16①]")
+    import json
+    import tempfile
+
+    d = Path(tempfile.mkdtemp(prefix="roundlog_"))
+    out = {"strategy": "x",
+           "targets": {"AUSDT": 0.125, "BUSDT": 0.0, "CUSDT": 1e-12},
+           "gross": 0.125, "exec": {},
+           "targets_absent": {"symbols": ["DUSDT"]},
+           "targets_expired": {"symbols": []},
+           "protective_stops": {"enabled": False}}
+    magic._append_round_log(d, out, cur_bar_ms=0, exec_on=True, dry_run=False)
+    rec = json.loads((d / "magic_rounds.jsonl").read_text(encoding="utf-8").strip())
+    check("round_log_has_per_symbol_targets",
+          rec.get("targets_full") == {"AUSDT": 0.125}, f"targets_full={rec.get('targets_full')}")
+    check("round_log_counts_zero_targets", rec.get("targets_zero") == 2,
+          f"targets_zero={rec.get('targets_zero')}（B=0.0 显式平 + C=1e-12 占位）")
+    check("round_log_records_absent", rec.get("targets_absent_symbols") == ["DUSDT"],
+          f"absent={rec.get('targets_absent_symbols')}")
+
+
 def main() -> int:
-    print("== test_exec_safety（DEF-20261031-04 / -05 / -07 / -13③ / -14）==")
+    print("== test_exec_safety（DEF-20261031-04 / -05 / -07 / -13③ / -14 / -16①）==")
     test_plan_layer()
     test_execute_layer()
     test_legacy_scan()
     test_freshness()
     test_limits_reachable()
     test_magic_single_flight()
+    test_round_log_per_symbol()
     print(f"\n== {PASS} PASS / {FAIL} FAIL ==")
     return 0 if FAIL == 0 else 1
 

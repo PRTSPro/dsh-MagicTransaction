@@ -139,14 +139,25 @@ TARGETS: list[tuple[str, str, list[str]]] = [
     ("日更机械", "日更机械.py", ["--self-test"]),
     ("路径单一来源", "路径.py", []),          # 无旗标：直接跑它自己就是自检
     ("数据量级合理性", "量级合理性.py", ["--self-test"]),   # B3a：删掉自检域后收进聚合器
+    # 🔴 2026-11-01（`DEF-20261101-01`，Lead 点名登记）：**加密账本两层判据**。
+    #    `落地\加密重建.py --self-test-ledger` 钉三条：造事故现场（unit=2881 / 明细 26 只 = 90）
+    #    必红 · `--fix-ledger` 修后必绿**且 unit 不许被改小**（Lead 强调的唯一判据）· 再删 3 行必红。
+    #    为什么不登记全量 `--self-test`：实测 **229s**，紧贴本聚合器的单目标超时 300s
+    #    ⇒ 一台机器忙一点就变成"超时红"的脆弱判据。快档实测 **2s**，判据一条不少。
+    ("加密重建账本", "加密重建.py", ["--self-test-ledger"]),
 ]
 
 
 def _resolve(script: str) -> Path:
-    r"""脚本定位：`质检\` → `策略契约\` → `scripts\v2\`（2026-10-30 B3a 扩：`日更机械` / `路径` 在 v2 根）。"""
+    r"""脚本定位：`质检\` → `策略契约\` → `scripts\v2\` → `落地\`（B3a/2026-11-01 扩）。
+
+    `落地\` 是 2026-11-01 加的（`DEF-20261101-01`）：`加密重建.py` 在 `scripts\v2\落地\`，
+    不扩这一档登记进 TARGETS 也跑不起来（`_resolve` 找不到 ⇒ 整条判据静默变 SKIP）。
+    """
     for p in (QC / script,
               ROOT / "scripts" / "v2" / "策略契约" / script,
-              ROOT / "scripts" / "v2" / script):
+              ROOT / "scripts" / "v2" / script,
+              ROOT / "scripts" / "v2" / "落地" / script):
         if p.exists():
             return p
     return QC / script

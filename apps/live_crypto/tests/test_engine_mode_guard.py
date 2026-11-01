@@ -317,9 +317,21 @@ def test_run_tick_counts_absent():
                                "WHERE code='TARGET_ABSENT'").fetchall()
         finally:
             con.close()
-        _check("D4d 台账里有 TARGET_ABSENT 行", len(rows) == 1, str(rows))
-        _check("D4e 台账行点名的是那只消失的标的",
-               bool(rows) and rows[0][1] == "XRPUSDT", str(rows))
+        # 🔴 Lead 2026-11-01：`risk_events` 是**事实表**，dry 轮写了就是虚假事实
+        #    （acceptance ② "dry 一轮后台账任何表行数必须不变"）⇒ 走 `dry_events.jsonl`。
+        _check("D4d dry 轮 ⇒ 事实表 risk_events **一行不写**", rows == [], str(rows))
+        dryf = st / "dry_events.jsonl"
+        dry_rows = []
+        if dryf.exists():
+            dry_rows = [json.loads(ln) for ln in
+                        dryf.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        # ⚠️ `ledger._log_dry_event()` 目前**只持久化事件字段**（event_id/symbol/layer/…），
+        #    把 `record_risk(dry=True)` 传进去的 `kind`/`code`/`detail` 丢掉了
+        #    （`ledger.py` 归 C2 —— 已在回传里点名，我没有越界改）。所以这里只能断言"有留痕 +
+        #    点名标的"，**断不到 `code=TARGET_ABSENT`**；等 C2 补上 `code` 后把下面加严。
+        _check("D4e dry 轮 ⇒ 留痕落 dry_events.jsonl，且点名那只消失的标的",
+               len(dry_rows) == 1 and dry_rows[0].get("symbol") == "XRPUSDT"
+               and dry_rows[0].get("dry") is True, str(dry_rows)[:200])
         runs = Ledger(st / "ledger.duckdb").recent_orders()
         _check("D4f EXEC=off ⇒ 一张单都没下（安全态）", runs == [], str(runs[:3]))
         # ① 转派（Lead 2026-11-01）：`dry=True` 的账户快照**一行都不写**
@@ -348,6 +360,65 @@ def test_run_tick_counts_absent():
         eqb = (out.get("reconcile") or {}).get("equity_basis")
         _check("D4h 对账没有把交易所 account 抄成本地权益（无 EQUITY_BASIS_EXCHANGE_COPY）",
                eqb != "exchange_copy", str(eqb))
+
+
+def test_funding_sync():
+    print("=== F 资金费入账（DEF-20261031-15 接线，Lead 2026-11-01 转派）===")
+    from live_crypto.ledger import Ledger
+
+    class _FakeIncome:
+        def __init__(self, rows):
+            self.rows = rows
+            self.calls: list[dict] = []
+
+        def income(self, **kw):
+            self.calls.append(kw)
+            return list(self.rows)
+
+    rows = [
+        {"symbol": "BTCUSDT", "incomeType": "FUNDING_FEE", "income": "-1.25",
+         "tranId": 9001, "time": 1761900000000},
+        {"symbol": "ETHUSDT", "incomeType": "FUNDING_FEE", "income": "-0.75",
+         "tranId": 9002, "time": 1761900001000},
+        {"symbol": "BTCUSDT", "incomeType": "COMMISSION", "income": "-0.10",
+         "tranId": 9003, "time": 1761900002000},       # 非资金费：必须被跳过
+    ]
+    now = 1761955200000
+    with tempfile.TemporaryDirectory() as td:
+        st, led = Path(td), Ledger(Path(td) / "ledger.duckdb")
+        cli = _FakeIncome(rows)
+        r = T.sync_funding(cli, led, st, now_ms=now)
+        _check("F1 拉到 3 行、只入账 2 行资金费（COMMISSION 被跳过）",
+               r["ok"] and r["fetched"] == 3 and r["added"] == 2, str(r))
+        _check("F2 累计资金费 = −2.0（符号口径 = 交易所：+ 收 / − 付）",
+               abs(float(r["funding_total"]) + 2.0) < 1e-9, str(r.get("funding_total")))
+        _check("F3 只请求 FUNDING_FEE 类型（不把其它流水混进来）",
+               cli.calls and cli.calls[0].get("income_type") == "FUNDING_FEE", str(cli.calls[:1]))
+        _check("F4 游标落盘（下次从右界续拉，不重复不遗漏）",
+               (st / T.FUNDING_CURSOR_FILE).read_text(encoding="utf-8").strip() == str(now),
+               (st / T.FUNDING_CURSOR_FILE).read_text(encoding="utf-8"))
+        # 同一天再跑 ⇒ 跳过（每 UTC 日一次；不然每 15 分钟拉一次白烧 weight）
+        cli2 = _FakeIncome(rows)
+        r2 = T.sync_funding(cli2, led, st, now_ms=now)
+        _check("F5 同一 UTC 日第二次 ⇒ 跳过且**不发请求**",
+               r2.get("skipped") is True and cli2.calls == [], str(r2))
+        # force ⇒ 幂等（同样两笔，新增 0、累计不翻倍）
+        cli3 = _FakeIncome(rows)
+        r3 = T.sync_funding(cli3, led, st, now_ms=now, force=True)
+        _check("F6 force 重拉 ⇒ 去重后新增 0、累计仍 −2.0（幂等）",
+               r3["added"] == 0 and abs(float(r3["funding_total"]) + 2.0) < 1e-9, str(r3))
+        _check("F7 force 时游标左界 = 上次右界", cli3.calls[0].get("start_ms") == now,
+               str(cli3.calls[0]))
+        # 失败不抛（资金费是记账，不许阻断交易）
+        class _Boom:
+            def income(self, **kw):                     # noqa: ARG002
+                raise RuntimeError("network down")
+
+        r4 = T.sync_funding(_Boom(), led, Path(td) / "s2", now_ms=now)
+        _check("F8 拉取失败 ⇒ ok=False 且**不抛**（不打死整轮 tick）",
+               r4["ok"] is False and "network down" in str(r4.get("error")), str(r4))
+        _check("F9 失败时**不推进游标**（宁可重拉，不许漏账）",
+               not (Path(td) / "s2" / T.FUNDING_CURSOR_FILE).exists(), "游标被写了")
 
 
 def test_local_equity_basis():
@@ -405,6 +476,7 @@ def main() -> int:
     test_explicit_zero_closes()
     test_absent_diff_set()
     test_run_tick_counts_absent()
+    test_funding_sync()
     test_local_equity_basis()
     test_run_tick_explicit_zero_orders()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")

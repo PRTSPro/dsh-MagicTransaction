@@ -115,21 +115,42 @@ def main() -> int:
         # 桩掉 tick 让它"报成功"，验 rc=0 的那一侧（否则本机没交易所 ⇒ 恒失败）
         import live_core.scheduler as S
         orig_tick = S._crypto_tick
+        orig_self = S._selfcheck_tick
 
         def _ok_tick(st, dry):
             S._LAST_ROUND.update(ok=True)
 
+        def _ok_self(st):
+            return {"ok": True, "rc": 0, "line": "OK", "ts": "x"}
+
+        # 🔴 DEF-20261031-09（2026-11-01）：调度器现在**每 N 轮**（且 `--once*` 必跑一次）
+        #    拉起 `selfcheck --healthcheck`，体检失败会把 `_LAST_ROUND.ok` 压成 False
+        #    ⇒ `--once-strict` 随之 rc=3。所以"轮次成功 ⇒ rc=0"这条必须先桩掉**体检**，
+        #    否则它测的是体检而不是轮次。
         S._crypto_tick = _ok_tick
+        S._selfcheck_tick = _ok_self
         try:
             st7 = tmp / "s7"
             rc7 = scheduler.main(["--role", "crypto", "--state", str(st7), "--once-strict",
                                   "--dry-run"])
+
+            def _bad_self(st):
+                S._LAST_ROUND.update(ok=False, reason="selfcheck rc=1：桩")
+                return {"ok": False, "rc": 1, "line": "FAIL", "ts": "x"}
+
+            # 反方向：轮次成功 + **体检红** ⇒ rc=3（体检失败必须浮上退出码，不许被轮次掩盖）
+            S._selfcheck_tick = _bad_self
+            st8 = tmp / "s8"
+            rc8 = scheduler.main(["--role", "crypto", "--state", str(st8), "--once-strict",
+                                  "--dry-run"])
         finally:
             S._crypto_tick = orig_tick
+            S._selfcheck_tick = orig_self
 
         chk("--once-strict 轮次失败 ⇒ rc=3（不再静默绿）", rc6, 3)
         chk("--once-strict 失败原因写进日志", "--once-strict：本轮失败" in log6, True)
         chk("--once-strict 轮次成功 ⇒ rc=0", rc7, 0)
+        chk("轮次成功但体检红 ⇒ rc=3（体检失败浮上退出码，DEF-20261031-09）", rc8, 3)
 
         # ── 调度器 → magic 的胶水（2026-10-28）─────────────────────────────────
         #    生产入口是 `_crypto_magic_tick`（起子进程 `python -m live_crypto.magic`），

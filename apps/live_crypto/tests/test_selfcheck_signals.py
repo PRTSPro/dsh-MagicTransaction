@@ -24,7 +24,7 @@ import json
 import sys
 import tempfile
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -231,7 +231,101 @@ def t_c11() -> None:
     ok("I5 EXEC=off 的轮次不进空转窗口", good, det)
 
 
-# ---------------------------------------------------------------- ⑤ C1 时区
+# ---------------------------------------------------------------- ⑥ C4 magic 目标↔持仓
+
+def t_c4_magic() -> None:
+    """C4 半 ②：magic「策略说了什么 vs 台账里还有什么」（DEF-20261031-09 ①）。
+
+    变红方式（把哪行改回去）：
+      · 把 C4 恢复成只读 `intraday_positions`（删掉 `_check_magic_positions` 那半）⇒ M1/M2 变绿 ⇒ 红；
+      · 把"明细无 `targets_full`"当绿（判据缺失当通过）⇒ M4 红；
+      · 把"策略没表态"并进 ①（`no_target` 里也算上 `absent`）⇒ M5 红。
+    """
+    print("\n== C4 magic 目标↔持仓（DEF-20261031-09 ①）==")
+    import os                                              # noqa: PLC0415
+    import duckdb                                          # noqa: PLC0415
+    from live_crypto import ledger as L                    # noqa: PLC0415
+
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    local_now = datetime.now()          # 台账 `ts` 是 ledger._now() = 本地 naive
+
+    def _mk(rounds: list[dict], pos: list[tuple[str, float]], *,
+            age_min: int = 1) -> Path:
+        d = Path(tempfile.mkdtemp())
+        L.Ledger(d / "ledger.duckdb").stats()          # 建表
+        con = duckdb.connect(str(d / "ledger.duckdb"))
+        try:
+            for i in (120, 60):                        # C1 心跳要两条新鲜 equity
+                con.execute("INSERT INTO equity VALUES (?,?,?,?,?,?)",
+                            [(local_now - timedelta(seconds=i)).strftime("%Y-%m-%dT%H:%M:%S"),
+                             1000.0, 1000.0, 900.0, 0.0, 0.0])
+            for sym, amt in pos:
+                con.execute("INSERT INTO positions VALUES (?,?,?,?,?,?,?,?)",
+                            [(local_now - timedelta(minutes=age_min)).strftime(
+                                "%Y-%m-%dT%H:%M:%S"), sym, amt, 1.0, 1.0, 0.0, 3.0, 10.0])
+        finally:
+            con.close()
+        (d / "magic_last_bar").write_text(str(int(time.time() * 1000)), encoding="utf-8")
+        (d / "magic_rounds.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rounds) + "\n",
+            encoding="utf-8")
+        return d
+
+    def _rec(tf: dict, *, absent=(), minutes_ago: int = 5) -> dict:
+        return {"ts": (now_utc - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%S"),
+                "bar": (now_utc - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%S"),
+                "targets": len(tf), "gross": 0.4, "planned": 0, "placed": 0,
+                "rejected": 0, "failed": 0, "exec_on": True, "dry": False,
+                "targets_full": {k: float(v) for k, v in tf.items()},
+                "targets_zero": 0, "targets_absent_symbols": list(absent)}
+
+    def _c4(d: Path) -> dict:
+        return {c["id"]: c for c in S.check(d)["checks"]}["C4"]
+
+    # M1 目标=0 却仍有仓 ⇒ C4 **红**（旧实现：只读 intraday_positions ⇒ 恒绿）
+    c4 = _c4(_mk([_rec({"AAAUSDT": 0.2})], [("BTCUSDT", 0.05)]))
+    ok("M1 magic 有持仓而目标里没有它 ⇒ C4 红", not c4["ok"], c4["detail"])
+    ok("M1 叙述点名标的 + 『该平没平』", "BTCUSDT" in c4["detail"] and "该平没平" in c4["detail"],
+       c4["detail"])
+
+    # M2 超腿寿命（目标正常，但连续 400 轮都在 ⇒ 持仓 ≥26h）⇒ 红
+    long_rounds = [_rec({"AAAUSDT": 0.2}, minutes_ago=5 + 4 * i) for i in range(400, 0, -1)]
+    c4b = _c4(_mk(long_rounds, [("AAAUSDT", 0.1)]))
+    ok("M2 超腿寿命仍持 ⇒ C4 红", not c4b["ok"], c4b["detail"])
+    ok("M2 叙述含『超寿命』", "超寿命" in c4b["detail"], c4b["detail"])
+
+    # M3 正常（持仓在目标内、刚入场）⇒ 绿（防判据永远红）
+    c4c = _c4(_mk([_rec({"AAAUSDT": 0.2}, minutes_ago=10), _rec({"AAAUSDT": 0.2})],
+                  [("AAAUSDT", 0.1)]))
+    ok("M3 持仓在目标内、未超寿命 ⇒ C4 绿", c4c["ok"], c4c["detail"])
+    ok("M3 叙述含『均在目标内』", "均在目标内" in c4c["detail"], c4c["detail"])
+
+    # M4 明细没有 targets_full（现场旧形状）⇒ 红（判据缺失 ≠ 通过）
+    old = {"ts": now_utc.strftime("%Y-%m-%dT%H:%M:%S"), "targets": 40, "gross": 0.9,
+           "planned": 0, "placed": 0, "exec_on": True, "dry": False}
+    c4d = _c4(_mk([old], [("BTCUSDT", 0.05)]))
+    ok("M4 明细无 targets_full ⇒ C4 红", not c4d["ok"], c4d["detail"])
+    ok("M4 叙述含『无法判定』", "无法判定" in c4d["detail"], c4d["detail"])
+
+    # M5 「策略没表态」不算 ①：仍在目标外但属 absent ⇒ 不因这条判红（WARN 叙述）
+    c4e = _c4(_mk([_rec({"AAAUSDT": 0.2}, absent=["CCCUSDT"])], [("CCCUSDT", 0.05)]))
+    ok("M5 未表态持仓不判红（不算『该平没平』）", c4e["ok"], c4e["detail"])
+    ok("M5 叙述含『未表态』", "未表态" in c4e["detail"], c4e["detail"])
+
+    # M6 空仓期（目标全 0 + 无持仓快照）⇒ 绿，且叙述写明"策略明确空仓"
+    c4f = _c4(_mk([_rec({})], []))
+    ok("M6 空仓期 ⇒ C4 绿", c4f["ok"], c4f["detail"])
+    ok("M6 叙述含『策略明确空仓』", "策略明确空仓" in c4f["detail"], c4f["detail"])
+
+    # M7 台账快照陈旧（40 分钟前，超出 30 分钟窗口）⇒ 视为无仓，不把已平标的当持仓
+    c4g = _c4(_mk([_rec({"AAAUSDT": 0.2})], [("BTCUSDT", 0.05)], age_min=40))
+    ok("M7 陈旧快照（40 分钟前）不算持仓 ⇒ C4 绿（旧坑：取全表 max(ts) 会误报）",
+       c4g["ok"], c4g["detail"])
+
+    _ = os  # 与其它用例保持同一 import 风格
+
+
+
 
 def t_c1_clock() -> None:
     print("\n== C1 心跳时区（DEF-20261031-16 ⑦ / C-07）==")
@@ -289,11 +383,12 @@ def t_c1_clock() -> None:
 
 
 def main() -> int:
-    print("== selfcheck 业务判据（C7 / C10 / C11 / C1 时区）==")
+    print("== selfcheck 业务判据（C7 / C10 / C11 / C1 时区 / C4 magic）==")
     t_c7()
     t_c10()
     t_c11()
     t_c1_clock()
+    t_c4_magic()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 

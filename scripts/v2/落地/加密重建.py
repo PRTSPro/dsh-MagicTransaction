@@ -1824,6 +1824,11 @@ def c6b_violations(con) -> list[tuple]:
     return con.execute(C6B_VIOLATION_SQL).fetchall()
 
 
+def _yesterday_utc() -> str:
+    """昨天（UTC，`YYYY-MM-DD`）—— 「在飞日」判据的下界（今天与昨天都算在飞）。"""
+    return (datetime.utcnow().date() - timedelta(days=1)).isoformat()
+
+
 def cmd_fix_ledger(con, args) -> int:
     r"""把 `import_log` 的两层**重建成同源**（幂等；`--dry-run` 只看不写）。
 
@@ -1857,20 +1862,46 @@ def cmd_fix_ledger(con, args) -> int:
     ds_filter = {x.strip() for x in (args.datasets or "").split(",") if x.strip()}
     done = 0
     failed: list[str] = []
-    for ds, fq, d, _ur, _s, _k in bad:
+    unsafe: list[str] = []
+    for ds, fq, d, ur, s, _k in bad:
         if ds_filter and ds not in ds_filter:
             continue
+        day = str(d)[:10]
         sp = SPECS.get(ds)
         if sp is None or not getattr(sp, "ts", ""):
-            failed.append(f"{ds}/{fq or '-'}/{d}：无 SPECS 口径（{sp}）⇒ 不猜，跳过")
+            unsafe.append(f"{ds}/{fq or '-'}/{day}：无 SPECS 口径 ⇒ 不猜，跳过")
             continue
-        day = str(d)[:10]
         try:
             where = (f"freq = ? AND " if ds == "kline" else "") + \
                     f"CAST({sp.ts} AS DATE) = CAST(? AS DATE)"
             params = ([fq] if ds == "kline" else []) + [day]
             n = int(con.execute(
                 f"SELECT count(*) FROM {V2_ALIAS}.{sp.name} WHERE {where}", params).fetchone()[0])
+        except Exception as exc:                           # noqa: BLE001
+            failed.append(f"{ds}/{fq or '-'}/{day}：取库里行数失败 "
+                          f"{type(exc).__name__}: {str(exc)[:100]}")
+            continue
+        # 🔴🔴 **护栏（2026-11-01，Lead 明确要求"跑之前先看清写路径"）**：
+        #   本命令的口径 = 「按**业务层当天逐标的 count** 重写 unit + 全量明细」⇒
+        #   unit **不会变小**（实测 39 键里有 36 键 `库里行数 == unit`；
+        #   28 个 funding 全是 `unit=2863 / 明细=90 / **库里=2863**`）。
+        #   但有两类键**重写就等于掩盖缺口**，必须停手：
+        #     ① `库里 0 行` 而明细记了很多行 ⇒ 重写会把"账本说 N 行、库里一行没有"这条
+        #        **账实不符的证据直接删掉**（实测 `open_interest/2026-10-31`：明细 264 行
+        #        ×~696 = 183,738 行，而库里 **0 行**）—— 那是**另一个缺陷**，不是我这条；
+        #     ② **在飞日（昨天/今天）缺 unit 行** ⇒ 库里只有几只标的（实测
+        #        `kline/1d/2026-10-31` = 5 行、`1h` = 80 行），补一条 unit=5 会把
+        #        "这一天几乎整天缺失"**洗成绿灯** —— 正是"把数据缺口掩盖成没缺口"。
+        #   两类都**不做**，只点名报出（rc=1，交人工或等该日日更自己写 unit）。
+        if n == 0 and int(s or 0) > 0:
+            unsafe.append(f"{ds}/{fq or '-'}/{day}：**库里 0 行**但明细记着 {int(s):,} 行 ⇒ "
+                          f"重写会抹掉缺口证据（账实不符，另案）⇒ 不碰")
+            continue
+        if int(ur) <= 0 and day >= _yesterday_utc():
+            unsafe.append(f"{ds}/{fq or '-'}/{day}：**在飞日**缺 unit 行（库里只有 {n:,} 行）⇒ "
+                          f"补一条会把'几乎整天缺失'洗成绿 ⇒ 等该日日更自己写")
+            continue
+        try:
             con.execute("BEGIN TRANSACTION")
             try:
                 _write_ledger_for_unit(con, sp, ds, fq or None, day, n)
@@ -1883,10 +1914,13 @@ def cmd_fix_ledger(con, args) -> int:
                 raise
             done += 1
         except Exception as exc:                           # noqa: BLE001
-            failed.append(f"{ds}/{fq or '-'}/{d}：{type(exc).__name__}: {str(exc)[:120]}")
-    hr(f"  重写 {done} 个键（unit + 全量明细，同事务）｜失败 {len(failed)}")
+            failed.append(f"{ds}/{fq or '-'}/{day}：{type(exc).__name__}: {str(exc)[:120]}")
+    hr(f"  重写 {done} 个键（unit + 全量明细，同事务；unit = 业务层当天行数）｜"
+       f"失败 {len(failed)}｜**停手不碰** {len(unsafe)}")
     for f in failed[:8]:
         hr(f"    ✗ {f}")
+    for u in unsafe[:10]:
+        hr(f"    ⏸ {u}")
     left = c6b_violations(con)
     if left:
         hr(f"  ✗ 修复后 C6b 仍红 {len(left)} 个："
@@ -2936,6 +2970,150 @@ def _write_sample_day_source(path: Path, month: str, days: list[str]) -> None:
     pq.write_table(tbl, path)
 
 
+def _ledger_two_layers_selftest(chk) -> None:
+    r"""⑫⑬⑭：`import_log` 两层（`DEF-20261101-01`）——**自带临时 lake，只 `--init`**。
+
+    判据三条（缺一条就等于没修）：
+      ⑫ **造现场必红**：业务层 2,881 行 / unit 记 2,881 / 明细只有 26 只且和 = 90
+         ⇒ `c6b_violations` 必须报 `rows_mismatch`（与缺陷单 `funding/2026-10-01` 同形）。
+      ⑬ **修后必绿，且 unit 不许被改小**：`--fix-ledger` 之后 unit 必须仍是 **2,881**
+         （不是 90）、明细补齐到 26 只 / 2,881 行、C6b 无违反。
+         🔴 这条是 Lead 2026-11-01 明确要求的**唯一判据**：修法必须是"**补明细**"，
+         不是"把 unit 改小去迁就残缺明细"（那就把数据缺口洗成了没缺口）。
+      ⑭ **再删 3 行 ⇒ 重新红**：判据不许"永远绿"。
+
+    负例化身（改回旧实现必红）：`_write_ledger_for_unit` 的明细层改回 `if ds == "kline":`
+    ⇒ ⑬ 判红（funding 明细 0 行 ⇒ 补不出 2,881）。
+    ⚠️ 本函数是**唯一实现**：`--self-test`（全量档）与 `--self-test-ledger`（快档）都调它。
+    """
+    import pandas as _pd
+    scratch = ROOT / "_state" / "tmp" / f"加密重建账本自检_{os.getpid()}"
+    lake = scratch / "lake"
+    if scratch.exists():
+        shutil.rmtree(scratch, ignore_errors=True)
+    scratch.mkdir(parents=True, exist_ok=True)
+    base = ["--lake-dir", str(lake), "--memory-limit", "2GB", "--threads", "2",
+            "--temp-dir", str(scratch / "spill")]
+    ap = build_parser()
+    _fday = "2026-09-01"
+    _fsyms = [f"SYM{i:02d}USDT" for i in range(26)]
+    # 2,881 行按 26 只摊：21 只 111 行 + 5 只 110 行 = 2,331 + 550 = 2,881（与缺陷单同量级）
+    _per = {s: (111 if i < 21 else 110) for i, s in enumerate(_fsyms)}
+    assert sum(_per.values()) == 2881, sum(_per.values())
+    try:
+        a = ap.parse_args(base + ["--init"])
+        con = new_con(a)
+        try:
+            rc = cmd_init(con, a)
+            chk(rc in (0, 1), f"⑫ 前置：临时 lake --init rc={rc}")
+        finally:
+            con.close()
+        a = ap.parse_args(base + ["--status"])
+        con = new_con(a)
+        try:
+            open_v2(con, a, create=False)
+            con.execute(f"USE {V2_ALIAS}")
+            # 业务层真的放入 2,881 行（funding 表；时间戳全落在同一天）
+            _base_dt = datetime.strptime(_fday, "%Y-%m-%d")
+            _recs = []
+            for s, n in _per.items():
+                for k in range(n):
+                    _recs.append({"symbol": s,
+                                  "funding_time": _base_dt + timedelta(minutes=k),
+                                  "funding_rate": 0.0001, "mark_price": 100.0,
+                                  "source": "selftest"})
+            con.register("_st_fund", _pd.DataFrame(_recs))
+            try:
+                con.execute(f"INSERT INTO {V2_ALIAS}.funding "
+                            "(symbol, funding_time, funding_rate, mark_price, source) "
+                            "SELECT symbol, funding_time, funding_rate, mark_price, source "
+                            "FROM _st_fund")
+            finally:
+                con.unregister("_st_fund")
+            _n_lake = int(con.execute(
+                f"SELECT count(*) FROM {V2_ALIAS}.funding "
+                "WHERE CAST(funding_time AS DATE) = CAST(? AS DATE)", [_fday]).fetchone()[0])
+            chk(_n_lake == 2881, f"⑫ 前置：业务层 funding {_fday} = {_n_lake} 行（应 2,881）")
+            # 造**事故现场**：unit 记全量 2,881、明细只有 26 只且和 = 90
+            con.execute("DELETE FROM import_log WHERE dataset='funding'")
+            _tk = [{"dataset": "funding", "symbol": "", "freq": "", "period": "", "kind": "",
+                    "trade_date": _fday, "rows": 2881, "status": "ok", "elapsed_ms": 0,
+                    "created_at": datetime.now(), "granularity": "unit"}]
+            for i, s in enumerate(_fsyms):
+                _tk.append({"dataset": "funding", "symbol": s, "freq": "", "period": "",
+                            "kind": "", "trade_date": _fday,
+                            "rows": (4 if i < 12 else 3),   # 12×4 + 14×3 = 48 + 42 = 90
+                            "status": "ok", "elapsed_ms": 0,
+                            "created_at": datetime.now(), "granularity": "symbol"})
+            con.register("_st_led", _pd.DataFrame(_tk))
+            try:
+                con.execute("INSERT INTO import_log (dataset, symbol, freq, period, kind, "
+                            "trade_date, rows, status, elapsed_ms, created_at, granularity) "
+                            "SELECT dataset, symbol, freq, period, kind, trade_date, rows, "
+                            "status, elapsed_ms, created_at, granularity FROM _st_led")
+            finally:
+                con.unregister("_st_led")
+            _bad = c6b_violations(con)
+            _one = _bad[0] if len(_bad) == 1 else (None, None, None, None, None, None)
+            chk(len(_bad) == 1 and _one[0] == "funding" and int(_one[3]) == 2881
+                and int(_one[4]) == 90 and _one[5] == "rows_mismatch",
+                f"⑫ 事故现场必红：违反 {len(_bad)} 个｜(dataset,unit,明细,kind)="
+                f"{(_one[0], _one[3], _one[4], _one[5])}（应 1 个 / 2881 / 90 / rows_mismatch）")
+        finally:
+            con.close()
+        # ⑬ 修：`--fix-ledger --datasets funding` ⇒ 必绿，**且 unit 仍 2,881（不是被改小到 90）**
+        a = ap.parse_args(base + ["--fix-ledger", "--datasets", "funding"])
+        con = new_con(a)
+        try:
+            rc = cmd_fix_ledger(con, a)
+            chk(rc == 0, f"⑬ --fix-ledger rc=0（实得 {rc}）")
+            _u, _nu = con.execute(
+                "SELECT coalesce(sum(rows),0), count(*) FROM import_log "
+                "WHERE dataset='funding' AND granularity='unit'").fetchone()
+            _ds_sum, _ns, _nbad = con.execute(
+                "SELECT coalesce(sum(rows),0), count(*), "
+                "count(*) FILTER (WHERE symbol IS NULL OR symbol='') "
+                "FROM import_log WHERE dataset='funding' AND granularity='symbol' "
+                "AND coalesce(rows,0) > 0").fetchone()
+            chk(int(_nu) == 1 and int(_u) == 2881,
+                f"⑬ **unit 没有被改小**：unit 行 {int(_nu)} 条 / rows={int(_u)}"
+                f"（应 1 / 2,881；旧口径会变 90）")
+            chk(int(_ds_sum) == 2881 and int(_ns) == 26 and int(_nbad) == 0,
+                f"⑬ 明细**补齐**到 {int(_ds_sum)} 行 / {int(_ns)} 只（应 2,881 / 26）")
+            chk(c6b_violations(con) == [],
+                f"⑬ 修复后 C6b 无违反（实得 {len(c6b_violations(con))} 个）")
+            # ⑭ 再删 3 行明细 ⇒ 必须重新红（判据不许"永远绿"）
+            con.execute("DELETE FROM import_log WHERE dataset='funding' AND granularity='symbol' "
+                        "AND symbol IN (SELECT symbol FROM import_log WHERE dataset='funding' "
+                        "AND granularity='symbol' LIMIT 3)")
+            _bad2 = c6b_violations(con)
+            chk(len(_bad2) == 1 and _bad2[0][5] == "rows_mismatch" and int(_bad2[0][3]) == 2881,
+                f"⑭ 删掉 3 行明细 ⇒ 重新判红（违反 {len(_bad2)} 个，"
+                f"unit={_bad2[0][3] if _bad2 else '-'} 明细={_bad2[0][4] if _bad2 else '-'}）")
+        finally:
+            con.close()
+    finally:
+        try:
+            shutil.rmtree(scratch, ignore_errors=True)
+        except Exception:                                      # noqa: BLE001
+            pass
+
+
+def cmd_self_test_ledger(args) -> int:
+    """`--self-test-ledger`：**只跑账本两层那三条**（快档，~10s；门禁登记的就是它）。"""
+    ok_all = True
+
+    def chk(cond: bool, msg: str) -> None:
+        nonlocal ok_all
+        hr(f"  {'✓' if cond else '✗'} {msg}")
+        ok_all = ok_all and bool(cond)
+
+    _ledger_two_layers_selftest(chk)
+    hr(f"  自检结论：{'✓ 全通过' if ok_all else '✗ 有失败项'}")
+    emit(ok_all, "crypto-rebuild --self-test-ledger", {"passed": ok_all})
+    return 0 if ok_all else 1
+
+
 def cmd_self_test(args) -> int:
     """自检：临时 lake 上把 init→partition→load→幂等→verify 全跑一遍，并造一次**必然红**。"""
     ok_all = True
@@ -3075,6 +3253,14 @@ def cmd_self_test(args) -> int:
             chk(rc == 1, f"day_source 缺失 ⇒ 拒绝写 rc=1（实得 {rc}）")
         finally:
             con.close()
+
+        # ⑫⑬⑭ 🔴 `DEF-20261101-01`：账本两层口径冲突（unit=2881 / 明细 26 只 = 90）
+        #     ——造现场 ⇒ 必红；`--fix-ledger` 修 ⇒ 必绿**且 unit 不许被改小**；再删 3 行 ⇒ 重新红。
+        #     负例化身（改回旧实现必红）：`_write_ledger_for_unit` 的明细层改回 `if ds == "kline":`
+        #     （= 只给 kline 写明细）⇒ ⑬ 判红（funding 明细 0 行、unit 2881 vs 明细 0）。
+        #     ⚠️ 逻辑**只有一份**（`_ledger_two_layers_selftest`）：`--self-test-ledger` 也调它，
+        #        否则两条入口会漂（本仓的"同一职责只许一份实现"）。
+        _ledger_two_layers_selftest(chk)
     finally:
         try:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -3111,6 +3297,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--status", action="store_true", help="v2 现状")
     g.add_argument("--print-ddl", action="store_true", help="打印冻结 DDL")
     g.add_argument("--self-test", action="store_true", help="自检（含必然失败的负例）")
+    g.add_argument("--self-test-ledger", action="store_true",
+                   help="只跑账本两层判据（快档 ~10s；门禁「判据自检」登记的是它）")
     ap.add_argument("--month", default="", help="YYYY-MM（--load/--verify 用）")
     ap.add_argument("--all-months", action="store_true",
                     help="--build-universe/--build-funding 用：跑源表里的**全部月份**（按月一个事务）")
@@ -3177,6 +3365,8 @@ def main(argv=None) -> int:
         for t in TABLES:
             hr(DDL[t] + ";")
         return 0
+    if args.self_test_ledger:
+        return cmd_self_test_ledger(args)
     if args.self_test:
         return cmd_self_test(args)
     if args.resume:

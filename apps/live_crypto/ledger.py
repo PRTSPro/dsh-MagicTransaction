@@ -275,7 +275,21 @@ class Ledger:
             con.close()
 
     def record_risk(self, code: str, symbol: str, side: str, notional: float,
-                    detail: dict | str) -> None:
+                    detail: dict | str, *, dry: bool = False) -> None:
+        """记一条风控/过滤事件。
+
+        🔴 `dry=True` ⇒ **不写事实表**，只落 `<state>/dry_events.jsonl`（DEF-20261031-10 ②，
+        2026-11-01 补全）：`risk_events` 与 `open_event` 不同 —— 它天然**没有**
+        `entry_order_id`（单本来就没下），所以不能用 `event_is_real()` 那条判据，
+        必须由调用方显式传 `dry`。传错了的后果：dry 一轮后台账多一行，
+        而 acceptance ② 要求"dry_run 一轮后台账任何表行数都不变"。
+        """
+        if dry:
+            self._log_dry_event({"kind": "risk_event", "code": code, "symbol": symbol,
+                                 "side": side, "notional": float(notional),
+                                 "detail": (detail if isinstance(detail, str)
+                                            else json.dumps(detail, ensure_ascii=False)[:2000])})
+            return
         con = self._con()
         try:
             con.execute("INSERT INTO risk_events VALUES (?,?,?,?,?,?)",
@@ -408,11 +422,23 @@ class Ledger:
             con.close()
 
     def _log_dry_event(self, rec: dict) -> None:
-        """演练留痕（**JSONL 文件，不是台账表**）：写失败只告警，绝不阻断交易轮。"""
+        """演练留痕（**JSONL 文件，不是台账表**）：写失败只告警，绝不阻断交易轮。
+
+        🔴 2026-11-01 补 `kind` / `code` / `detail` / `side` / `notional`（c3 实测发现）：
+        旧实现只持久化**事件仓**那几个字段（event_id/symbol/layer/entry_px），
+        `record_risk(dry=True)` 传进来的 `kind`/`code`/`detail` **全被丢掉** ⇒
+        `dry_events.jsonl` 里的 dry 风控事件分辨不出 code（`TARGET_ABSENT` 与 dry 开仓长得一样），
+        判据只能看到"有一行"却说不清是什么。
+        """
         try:
             path = self.path.parent / self.DRY_LOG
             line = json.dumps({"ts": _now(), "dry": True,
                                "why": "no real entry_order_id or EXEC!=on",
+                               "kind": rec.get("kind"),
+                               "code": rec.get("code"),
+                               "detail": rec.get("detail"),
+                               "side": rec.get("side"),
+                               "notional": rec.get("notional"),
                                "event_id": rec.get("event_id"), "symbol": rec.get("symbol"),
                                "layer": rec.get("layer"),
                                "entry_px": rec.get("entry_px"),

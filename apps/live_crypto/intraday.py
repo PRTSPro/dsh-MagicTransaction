@@ -938,8 +938,10 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                                       reduce_only=False, leverage=float(layer["lev"]))
         d = gate.consider(intent)
         if not d.ok:
+            # DEF-20261031-10 ②：dry 轮的风控拒单**不写事实表**，只落 dry_events.jsonl
             led.record_risk(d.code, c["symbol"], "BUY", notional,
-                            {"reason": d.reason, "snapshot": d.snapshot})
+                            {"reason": d.reason, "snapshot": d.snapshot},
+                            dry=bool(dry_run))
             entries.append({"symbol": c["symbol"], "layer": c["layer"],
                             "rejected": d.code, "reason": d.reason})
             continue

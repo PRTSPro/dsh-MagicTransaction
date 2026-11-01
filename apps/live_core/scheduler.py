@@ -31,6 +31,7 @@ r"""scheduler.py —— 实盘容器的**常驻调度器**（容器的主进程�
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import subprocess
@@ -129,6 +130,76 @@ _LAST_ROUND: dict = {}
 
 
 # ────────────────────────────── 角色任务 ──────────────────────────────
+
+# ──────────────────── 运行体检驱动（DEF-20261031-09，2026-11-01）────────────────────
+#
+# ## 为什么需要"驱动"
+#
+# `python -m live_crypto.selfcheck --healthcheck` 已有**单行 + rc 语义**的出口（C2 交付），
+# 但它**没有调用者** ⇒ 判据存在却永不运行（"写好了、不会自动跑"是这套系统反复踩的形态，
+# DEF-20261027-19 同族）。本段把它挂到调度器上：每 N 轮跑一次，失败即
+#  ① 让 `--once-strict` 判红（`_LAST_ROUND.ok=False`）；
+#  ② 落 `<state>/selfcheck_alert.json`（给 `docker exec` 看、给 preflight/告警脚本消费）。
+#
+# ## 为什么"每 N 轮"而不是每轮
+#
+# selfcheck 要读台账 + 状态文件（秒级），每 60 秒跑一次是纯浪费；而且它判的是**趋势性**问题
+# （对账停更、bar 闸落后），不需要秒级响应。缺省 N=10 ⇒ 60s 轮询下约 10 分钟一次，
+# 每轮耗时 ~1s ⇒ 开销 <0.2%。`ADATA_SELFCHECK_EVERY_N=0` 可关闭（不推荐）。
+
+def _selfcheck_every_n() -> int:
+    try:
+        return max(0, int(os.environ.get("ADATA_SELFCHECK_EVERY_N", "10") or 10))
+    except (TypeError, ValueError):
+        return 10
+
+
+def _selfcheck_tick(st: Path) -> dict | None:
+    """跑一次 `selfcheck --healthcheck`，把结论落盘并反映到 `_LAST_ROUND`。
+
+    返回 `{"ok", "rc", "line", "ts"}`；**永不自杀**（异常只记日志）。
+    """
+    py = os.environ.get("ADATA_PY") or sys.executable
+    cmd = [py, "-m", "live_crypto.selfcheck", "--healthcheck", "--state-dir", str(st)]
+    env = dict(os.environ)
+    env["ADATA_STATE_DIR"] = str(st)
+    # 🔴 不依赖"外部恰好设了 PYTHONPATH"：容器里由 Dockerfile 给
+    #    （`PYTHONPATH=/opt/adata/apps:/opt/adata/scripts/v2`），但**宿主/冒烟/测试**环境没有
+    #    ⇒ `python -m live_crypto.*` 会直接 ImportError（rc=1、stdout 空），
+    #    而调度器只看 rc ⇒ 会把它当成"体检红了"，看起来像业务问题。
+    #    `parents[1]` = `apps/`（本文件在 `apps/live_core/`）。
+    _apps = str(Path(__file__).resolve().parents[1])
+    _pp = env.get("PYTHONPATH") or ""
+    if _apps not in _pp.split(os.pathsep):
+        env["PYTHONPATH"] = _apps + (os.pathsep + _pp if _pp else "")
+    try:
+        p = subprocess.run(cmd, timeout=120.0, capture_output=True, env=env,
+                           text=True, encoding="utf-8", errors="replace")
+        rc = p.returncode
+        # stdout 优先；空了就看 stderr（ImportError/argparse 错误都在那儿）——
+        # **别把空行当"没问题"**（告警文件里留一条空 line 等于没有信息）。
+        line = ((p.stdout or "").strip().splitlines() or [""])[-1]
+        if not line:
+            line = ((p.stderr or "").strip().splitlines() or [""])[-1]
+    except subprocess.TimeoutExpired:
+        rc, line = 124, f"超时 >120s（{' '.join(cmd)}）"
+    except Exception as e:                                    # noqa: BLE001
+        rc, line = 3, f"{type(e).__name__}: {str(e)[:160]}"
+    res = {"ok": rc == 0, "rc": rc, "line": line[:400],
+           "ts": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    try:                                                      # 告警文件：原子写
+        f = st / "selfcheck_alert.json"
+        tmp = f.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, f)
+    except OSError as e:
+        _log(st, f"[selfcheck] 告警文件写入失败：{type(e).__name__}: {e}")
+    _log(st, f"[selfcheck] rc={rc} {line}")
+    if rc != 0:
+        # 反映到本轮结论：`--once-strict` 会因此 rc=3；长跑模式下只是日志 + 告警文件
+        _LAST_ROUND.update(ok=False, reason=f"selfcheck rc={rc}：{line[:120]}")
+    return res
+
 
 def _ashare_tick(st: Path, dry: bool) -> None:
     """A 股伪实盘：**只出操作单，永不自动下单**（铁律）。"""
@@ -352,6 +423,7 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     tick = _ashare_tick if a.role == "ashare" else _crypto_tick
+    every_n = _selfcheck_every_n()
     n = 0
     try:
         while not _STOP.is_set():
@@ -362,6 +434,13 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as e:                  # noqa: BLE001 —— 任务异常不许杀调度器
                 _LAST_ROUND.update(ok=False, reason=f"{type(e).__name__}: {str(e)[:120]}")
                 _log(st, f"[{a.role}] 本轮异常 {type(e).__name__}: {e}（继续下一轮）")
+            # 运行体检驱动（DEF-20261031-09）：每 N 轮一次；`--once*` 时**必跑一次**
+            # （冒烟/发布判据要能在一条命令里看到体检结论，不然它永远"没跑过"）。
+            if every_n and (n % every_n == 0 or a.once or a.once_strict):
+                try:
+                    _selfcheck_tick(st)
+                except Exception as e:              # noqa: BLE001
+                    _log(st, f"[selfcheck] 本轮异常 {type(e).__name__}: {e}（继续）")
             if a.once or a.once_strict:
                 break
             _STOP.wait(a.interval)

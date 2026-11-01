@@ -358,8 +358,10 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
                             else float(p["exposure_delta"])))
         d = gate.consider(intent)
         if not d.ok:
+            # DEF-20261031-10 ②：dry 轮的风控拒单**不写事实表**，只落 dry_events.jsonl
             ledger.record_risk(d.code, sym, side, notional,
-                               {"reason": d.reason, "snapshot": d.snapshot})
+                               {"reason": d.reason, "snapshot": d.snapshot},
+                               dry=bool(dry_run))
             res.rejected.append({"symbol": sym, "code": d.code, "reason": d.reason})
             continue
 

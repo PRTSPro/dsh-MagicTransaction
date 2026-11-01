@@ -683,6 +683,19 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
                             for r in ((out.get("exec") or {}).get("rejected") or [])[:3]],
         "exec_on": bool(exec_on),
         "dry": bool(dry_run or not exec_on),
+        # 🔴 DEF-20261031-16 ①（2026-11-01）：**per-symbol 目标**必须留痕。
+        #    旧明细只有 `"targets": 40`（标的**计数**）⇒ 任何"该平没平 / 该开没开"类判据都做不出来
+        #    （C2 的 C4' magic 盲、C7 的假红都栽在这里）。三个字段分工：
+        #      `targets_full`   = {symbol: 目标权重}（只记**非零**的，控制文件大小；零目标单独统计）
+        #      `targets_zero`   = 显式 0.0 的标的数（"策略说要平" vs "策略没表态"靠它区分）
+        #      `targets_absent_symbols` = 策略没表态的标的（数据缺失/异常，本轮不动它们）
+        "targets_full": {str(k): round(float(v), 8)
+                         for k, v in (out.get("targets") or {}).items()
+                         if abs(float(v)) > 1e-9},
+        "targets_zero": sum(1 for v in (out.get("targets") or {}).values()
+                            if abs(float(v)) <= 1e-9),
+        "targets_absent_symbols": ((out.get("targets_absent") or {}).get("symbols") or [])[:20],
+        "targets_expired_symbols": ((out.get("targets_expired") or {}).get("symbols") or [])[:20],
         "reconcile": ((out.get("reconcile") or {}).get("verdict")
                       if isinstance(out.get("reconcile"), dict) else None),
         "cache": out.get("cache"),
