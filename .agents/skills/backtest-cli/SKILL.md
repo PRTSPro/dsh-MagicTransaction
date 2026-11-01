@@ -48,6 +48,16 @@ description: 'A-data 回测规范手册(E:\A-data，把策略跑成回测并解�
 1. **复现五件套缺一不可**:`fill_mode=next_open / sell_fill=close / defer_max=3 / capital=1e5 / converge=4` —— 少一个结果就不同（`defer_max` 曾漏出 run.json 致 236 vs 244 笔）。⚠️ `capital` **不传 = 引擎缺省 `1e6`**、`fill_mode`/`defer_max`/`sell_fill` 不传则与上表同值 ⇒ 复现请**显式传齐**并核 run.json 的 `defaults_applied`。
    `--converge-tol T`（缺省 0 = 相邻两轮决策**逐位相同**）改变收敛语义 ⇒ 带 T 的 run 与历史 run 不严格可比。个别策略有官方口径变体（如 B2 day_min 用 `sell_fill=next_open`），以该 run.json 为准。
    **组合类**策略常需 `capital` 放大（100 元级 ETF 在 1e5 下"一手"门槛系统性拒单）与 `sell_fill=next_open`（轮动卖出与新买入同刻、卖出先执行 ⇒ 现金可复用；缺省 close 晚一天到账）—— 变体必须写进 docstring + `NOTES.md`。
+   🔴 **五件套是 A 股口径，加密/期货域用不了那两件**（2026-11-01 实测踩到）：`--sell-fill` / `--defer-max` 是
+   **A 股专属**（停牌/跌停顺延、T+1 现金到账语义），传进 `--market crypto|fut` 会在跑完信号后被
+   `bad_args` 拒（"要么去掉它们，要么把 --market 改回 ashare"）—— 白烧一次信号（实测 129s）。
+   加密域正确旗标 = `--fill-mode next_open --capital 100000 --converge 4` +（缺省即）taker 0.0005 /
+   maker 0.0002 / slippage 0.0005 / `--exit-fill maker`；成本开关只许换**值**，不许换成宽松口径。
+   🔴 **大窗口 5m 策略会撞 4GB 内存上限**（2026-11-01 实测）：`crypto_magic_r3` 全窗（12.35M bars /
+   11.55M 决策行）在缺省 `memory_limit=4GB` 下**信号链路 OOM**（`failed to pin block ... 3.7 GiB/3.7 GiB used`，
+   98~112s 失败，且**非确定性** —— 同一命令上一次能过），跑法 = 先 `$env:ADATA_STRATEGY_MEM_LIMIT='6GB'`
+   （`apps\strategy\ctx.py` 的官方覆盖点）+ 跑前 `scripts\v2\内存守卫.py --check`。**`--end latest` 还会把
+   不完整的当日尾段读进来**（今日 5m 到 04:50 但 522 只里只有 56 只有数据）⇒ 交付读数用**完整日水位**（如 `--end <上一个完整日>`）。
 
 2. **数据源正本 = `bars="lake"` 双视图**(`"lake2"` 为**等价历史别名**):`sources.py::materialize_bars_lake` 现场装配 —— `open/high/low/close` = **后复权**(信号/指标;历史不变 → 可复现、PIT) + `raw_open/raw_high/raw_low/raw_close`(含别名 `close_raw`,fin_sql 按此名取价算市值) = **原始价**(撮合/涨跌停/手数/资金等**绝对量路径**) + `adj_factor`/`vol`/`amount`;**`f_end` 缩放环节已整体删除**。
    分钟 `bars_intraday="lake[:5min|:15min|:30min]"`(缺省 5min，2009-01-05 起;60min 无物化表 → bad_args)。**五域注册表**(`sources.DOMAINS`,`DOMAIN_ORDER=crypto/fut/etf/ashare/kline`):`crypto[:freq]` / `fut[:1d]` / `etf` / `lake`(=ashare) —— 域口径见 §2 路由;**`bars="kline"` 已退役 fail fast**(冻结库 `ducklake_bt` 2026-09-29 删)。
