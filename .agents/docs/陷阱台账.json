@@ -2810,6 +2810,16 @@
    "judge": null,
    "review_due": "2027-03-01",
    "note": null
+  },
+  "6d169257bf3a": {
+   "title": "🚨 `shutil.copy2` 还原保 mtime ⇒ cargo 判「没变」不重编 ⇒ 测试跑的是**变异版二进制**（2026-11-01 实测，c5b 收尾踩到）",
+   "line": 2737,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-01",
+   "note": null
   }
  }
 }
