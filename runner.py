@@ -225,6 +225,37 @@ def run_to_parquet(
             "run_to_parquet 要求 signals(ctx) 返回 ctx.sql_signal(...)（全量零中转）；"
             "pandas 链路请用 run()")
 
+    # 🔴 **交易所杠杆 / 敞口 的口径判据（2026-11-01，机制对齐，老板要求）**：
+    #    币安 `POST /fapi/v1/leverage` 的 `leverage` 是 **1..该合约上限的整数**（不能设 1.25）；
+    #    而"加杠杆放大盈亏"在真实交易里其实是**放大名义（敞口）**，本系统把它拆成了两个正交参数：
+    #      · `leverage`      = 交易所杠杆（整数）→ 只决定 `margin = 名义/杠杆` 与强平距离
+    #      · `notional_lev` / `weight` = 敞口（连续）→ **决定盈亏**
+    #    存量 `crypto_panic_rev_5m.py` 写了 `leverage: 1.25` ⇒ 回测能跑、实盘设不上去（读数不可执行）。
+    #    这里 fail-closed 两条：①杠杆必须正整数；②notional_lev ≤ leverage（否则保证金 >100%，
+    #    等于"用 1 倍杠杆开 2 倍仓"，实盘必被强平）。
+    _params = (getattr(strategy, "config", None) or {}).get("params") or {}
+    _lev = _params.get("leverage")
+    _nlev = _params.get("notional_lev")
+    if _lev is not None:
+        try:
+            _levf = float(_lev)
+        except (TypeError, ValueError) as e:
+            raise BadArgs(f"CONFIG.params.leverage={_lev!r} 不是数字") from e
+        if _levf < 1 or abs(_levf - round(_levf)) > 1e-9:
+            raise BadArgs(
+                f"CONFIG.params.leverage={_levf:g} 非法：**交易所杠杆必须是正整数**"
+                f"（币安 POST /fapi/v1/leverage 只收整数 1..该合约上限）。"
+                f"想放大盈亏请调 `notional_lev`/`weight`（敞口），不是调这个字段。")
+    if _lev is not None and _nlev is not None:
+        try:
+            if float(_nlev) > float(_lev) + 1e-9:
+                raise BadArgs(
+                    f"CONFIG.params.notional_lev={float(_nlev):g} > leverage={float(_lev):g}："
+                    f"保证金占用会 >100%（名义/杠杆 > 权益），实盘等于满保证金无缓冲、一插针就强平。"
+                    f"要放大敞口请同时把交易所杠杆抬到 ≥ 敞口倍数（整数）。")
+        except (TypeError, ValueError):
+            pass
+
     # 策略 SQL → 边沿动作（lag 只向后看，防前视）→ 直接 COPY，全程不进 pandas
     con = ctx._duck()  # noqa: SLF001 — 复用 ctx 的视图与连接
     # 可选 qty 列（manage 契约 v2）：信号 SQL 输出 qty 即直通（买入显式股数）；缺列写 NULL
@@ -410,11 +441,32 @@ def run_to_parquet(
         ) TO '{out_path.replace(chr(39), chr(39) * 2)}' (FORMAT PARQUET)
         """
     t0 = time.perf_counter()
+    _q = out_path.replace(chr(39), chr(39) * 2)
     try:
         con.execute(full)
         rows = int(con.execute(
-            f"SELECT count(*) FROM read_parquet('{out_path.replace(chr(39), chr(39) * 2)}')"
+            f"SELECT count(*) FROM read_parquet('{_q}')"
         ).fetchone()[0])
+        # 🔴 逐行校验（2026-11-01）：CONFIG 层挡住了配置写法，这里挡 SQL 里算出来的逐笔杠杆
+        #    （策略可以把 leverage 写在 SQL 的 SELECT 里，绕开 CONFIG）⇒ 两处都挡才叫 fail-closed。
+        if lev_sel:
+            _nbad = int(con.execute(
+                f"SELECT count(*) FROM read_parquet('{_q}') WHERE leverage IS NOT NULL "
+                f"AND (leverage < 1 OR abs(leverage - round(leverage)) > 1e-9)"
+            ).fetchone()[0])
+            if _nbad:
+                _sample = con.execute(
+                    f"SELECT DISTINCT leverage FROM read_parquet('{_q}') WHERE leverage IS NOT NULL "
+                    f"AND (leverage < 1 OR abs(leverage - round(leverage)) > 1e-9) LIMIT 5"
+                ).fetchall()
+                try:
+                    os.remove(out_path)   # 不留"实盘执行不了"的产物
+                except OSError:
+                    pass
+                raise BadArgs(
+                    f"决策里有 {_nbad} 行的 leverage 不是正整数（样例 {[r[0] for r in _sample]}）："
+                    f"**交易所杠杆只能是整数**（币安 POST /fapi/v1/leverage 收 1..该合约上限的整数）。"
+                    f"要放大盈亏改 `notional_lev`/`weight`（敞口），别改这个字段。已删除产物 {out_path}")
     except duckdb.Error as e:
         raise BadArgs(f"全量信号链路执行失败：{e}") from e
     finally:

@@ -1082,6 +1082,30 @@ def _paper(args: list[str], cmd: str, as_json: bool) -> int:
     return 0
 
 
+def _unique_run_dir(root: str, name: str, stamp: str) -> str:
+    """中间件 run 目录路径：`<root>/<策略名>_<时刻>`，**同名已存在时自动加 `_2/_3…`**。
+
+    为什么必须有（2026-11-01 实测，老板问"三种组合"时踩到）：
+        两个回测在**同一秒**启动 ⇒ 目录名完全相同 ⇒ 两个进程写**同一个目录**：
+        后到的那个在信号阶段炸 `IO Error: Could not move file: 拒绝访问`（因为另一个
+        进程正持有 `tmp_decisions.parquet`），而目录里**留下两份产物**
+        （`decisions.parquet` + `tmp_decisions.parquet`）——**真跑完会互相污染**，
+        是数据完整性隐患，不只是"跑失败"。
+
+    判据：`tests/test_backtest_cli.py` 的 `[0]` 组（同一 stamp 连调三次必须得到
+    `_…`/`_…_2`/`_…_3` 三个不同路径）。
+    """
+    base = os.path.join(root, f"{name}_{stamp}")
+    if not os.path.exists(base):
+        return base
+    n = 2
+    while True:
+        cand = os.path.join(root, f"{name}_{stamp}_{n}")
+        if not os.path.exists(cand):
+            return cand
+        n += 1
+
+
 def _run_meta_for_governance(artifact_dir: str | None, res: dict, pl: dict) -> dict:
     """取本 run 的元数据（物化缓存 spec 与 marker 的证据源）。
 
@@ -1523,8 +1547,8 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         #    口径仍是「一任务一层」：`工作区\回测\runs\<策略>_<时刻>\`。
         from . import runs_lifecycle as _rl_out                      # noqa: PLC0415
 
-        out_dir = os.path.join(_rl_out.runs_root(),
-                               f"{_name}_{time.strftime('%Y%m%d_%H%M%S')}")
+        out_dir = _unique_run_dir(_rl_out.runs_root(), _name,
+                                  time.strftime('%Y%m%d_%H%M%S'))
     pl["out_dir"] = out_dir
     if "--no-report" in given:
         pl["report_root"] = None            # 显式跳过产物区（实验/调参用）

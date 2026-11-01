@@ -1,0 +1,246 @@
+# -*- coding: utf-8 -*-
+r"""compose.py —— 把「独立腿策略文件」编成组合策略文件（Magic R4 的生成器）。
+
+## 为什么需要它（不是"再写一个复制品"）
+
+策略文件在**受限命名空间**执行（`loader.py::_ALLOWED_BUILTINS` 不含 `open`/`__import__`）
+⇒ 组合策略在**运行期不可能** import / 读腿文件 ⇒ "组合层引用腿文件"只能落在**构建期**：
+
+    腿文件（唯一真源） --compose.py--> crypto_magic_r4.py（组合文件，带来源指纹）
+
+组合文件头部写入每条腿的 `文件名@sha256`；`--check` 会用腿文件的**当前内容**重新渲染并与磁盘比对，
+不一致即 rc=1 ⇒ **腿改了而组合没重生成 ⇒ 判红**（这就是"防漂移"的判据，替代"复制后互不同步"）。
+
+## 用法
+
+  python apps\strategy\compose.py --out <组合文件路径>            # 生成/覆盖
+  python apps\strategy\compose.py --check --target <组合文件>      # 漂移检测（rc=1 = 需重生成）
+
+## 口径约定（写死，别在组合层随手改）
+
+* 腿的 SQL 一律由 `signals(fake_ctx)` 捕获 —— 与单腿回测**同一条 SQL**，不重写、不投影；
+* 跨腿优先级 = `leg_prio + 腿内 prio`，**prio 升序 = 优先**（引擎 `engine_crypto.rs` 的 `total_cmp` 正序）；
+* 每个 (ts_code, time) 只输出一行：有腿持仓 ⇒ 取优先级最高那条；没有任何腿持仓 ⇒ **显式 0**
+  （缺席 ≠ 平仓，引擎不会自己平 —— 这是 D 组缺陷的原形，必须显式写 0）。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+ROOT = Path(__file__).resolve().parents[2]          # E:\A-data
+CRYPTO = ROOT / "apps" / "strategy" / "examples" / "crypto"
+
+#: 组合声明 = 唯一需要人维护的地方（腿文件路径 + 预算 + 跨腿优先级）
+#: ⚠️ `weight` 是**该腿单笔目标权重（名义/权益）**，组合层的预算就是它；
+#:    `prio` 越小越优先（跨腿抢槽时按这个排）。
+LEGS = [
+    # budget = 该腿单笔**目标名义/权益**（调度层的预算，不继承腿文件自己的 weight/frac —— 腿的量纲各不相同：
+    #          布林腿输出 weight=名义/权益，做空腿输出 frac=保证金比例，混用会直接算错 gross）
+    {"leg": "sh",    "file": "crypto_bear_rally_fade_4h.py", "budget": 0.10, "prio": -1000.0},
+    {"leg": "lb",    "file": "crypto_boll_lb_4h.py",         "budget": 0.10, "prio": -100.0},
+    {"leg": "panic", "file": "crypto_panic_4h.py",           "budget": 0.10, "prio": 0.0},
+    # 上轨 v2：单腿夏普 0.855（<1.00）但**进组合后把组合夏普从 2.263 提到 2.51**（分散价值）；
+    # 2026-11-01 轮4 定稿：预算减半到 0.04（它是 16~20h 无止损持有，是 MDD 的主要来源：
+    # 0.08→0.04 使全窗 MDD 17.34%→15.12%，收益 598.73%→502.76%，仍高于 R3 的 485.01%）。
+    {"leg": "ub", "file": "crypto_boll_ub_4h_v2.py", "budget": 0.04, "prio": 100.0},
+]
+
+
+class _Capture:
+    """假 ctx：把腿策略 `signals(ctx)` 生成的 SQL **文本**截下来（不执行）。"""
+
+    def __init__(self) -> None:
+        self.sql: str | None = None
+
+    def sql_signal(self, sql: str) -> str:      # 腿文件里唯一的 ctx 用法
+        self.sql = sql
+        return sql
+
+
+def load_leg(fn: str, param_over: dict | None) -> tuple[str, dict, str]:
+    """执行腿文件（与 loader 同款受限方式，但不带引擎），返回 (sql, CONFIG, sha256)。"""
+    path = CRYPTO / fn
+    raw = path.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    ns: dict = {"__builtins__": {"abs": abs, "min": min, "max": max, "len": len, "range": range,
+                                 "int": int, "float": float, "str": str, "bool": bool,
+                                 "round": round, "list": list, "dict": dict, "set": set,
+                                 "tuple": tuple, "enumerate": enumerate, "zip": zip,
+                                 "sorted": sorted, "sum": sum, "any": any, "all": all,
+                                 "isinstance": isinstance, "print": print, "ValueError": ValueError},
+            "pd": pd, "np": np}
+    exec(compile(raw.decode("utf-8"), str(path), "exec"), ns)   # noqa: S102 —— 本仓策略文件的既定执行方式
+    cfg = ns["CONFIG"]
+    if param_over:
+        for k, v in param_over.items():
+            if k not in cfg["params"]:
+                raise SystemExit(f"[compose] {fn}: 参数 {k} 未在 CONFIG.params 里声明（防拼错）")
+            cfg["params"][k] = v
+    cap = _Capture()
+    ns["signals"](cap)
+    if not cap.sql:
+        raise SystemExit(f"[compose] {fn}: signals() 没有产出 SQL")
+    return cap.sql.strip(), cfg, sha
+
+
+def render(legs: list[dict], budget_scale: float = 0.85, max_positions: int = 10,
+           vol_target: float = 0.0, pd_brake: float = 0.0, pd_scale: float = 0.5) -> str:
+    parts, metric_rows, warmup = [], [], 0
+    for spec in legs:
+        sql, cfg, sha = load_leg(spec["file"], None)
+        p = cfg["params"]
+        lev = float(p.get("leverage", p.get("lev", 1.0)))
+        warmup = max(warmup, int(p.get("bars_warmup_bars", 0) or 0))
+        metric_rows.append({"leg": spec["leg"], "file": spec["file"], "sha256": sha[:16],
+                            "budget": round(float(spec["budget"]) * budget_scale, 6), "leverage": lev, "prio": spec["prio"]})
+        sep = "" if not parts else ","      # 第一个 CTE 不能有前导逗号
+        parts.append(f"""
+    -- ═══ 腿「{spec['leg']}」 ← {spec['file']}@{sha[:16]}（调度层预算 budget={spec['budget']} 名义/权益 · 跨腿 prio={spec['prio']}）
+    {sep} {spec['leg']}_s AS (
+{sql}
+    )""")
+
+    union = "\n    UNION ALL\n".join(
+        f"""    SELECT '{r['leg']}' AS leg, ts_code, time, signal,
+           CAST({r['budget']} AS DOUBLE) AS w_leg,
+           CAST({r['prio']} + coalesce(prio, 0) AS DOUBLE) AS prio,
+           CAST(coalesce(leverage, 1.0) AS DOUBLE) AS leverage
+    FROM {r['leg']}_s""" for r in metric_rows)
+
+    vt_sub = repr(float(vol_target))
+    meta = json.dumps({"legs": metric_rows, "warmup": max(warmup, 800)}, ensure_ascii=False)
+
+    _out = f'''# -*- coding: utf-8 -*-
+"""crypto_magic_r4.py —— Magic R4：**生成文件，勿手改**。
+
+由 `apps/strategy/compose.py` 从下列腿文件生成（每条腿 = 一个独立策略文件，本文件只做组合）：
+（2026-11-02 质检轮：路径分隔符改 `/` —— 旧模板写的是反斜杠路径，落到生成文件的
+ **非 raw docstring** 里就成了无效转义（反斜杠 + s），`文本完整性` R1/R2/R3 判红，
+ 且每次 import 抛 SyntaxWarning 顶掉门禁结论列。见 IMP-20261102-02。）
+
+{chr(10).join('  · ' + r['leg'].ljust(6) + ' ← ' + r['file'] + ' @ ' + r['sha256'] for r in metric_rows)}
+
+## 架构（老板 2026-11-01 定的分工）
+
+* **信号层** = 各腿文件：决定"买什么"（方向 + 腿内优先级 + 目标权重）。SQL 由各腿自己的 `signals()` 产出，
+  本文件**逐字拼接**、不重写 —— 所以腿改了必须重跑 `compose.py`，`--check` 会判红。
+* **调度层** = 本文件的 `u/best/out_rows` 三段：决定"何时买/买多少"（跨腿优先级、预算缩放、
+  每个 bar 只留一个目标、没有腿持仓时**显式写 0**）。
+
+## 口径
+
+* 栅格 = crypto:4h（四条腿全是 4h 原生 ⇒ **没有投影层**，这是 R3 那堆 `bend`/`桶末根` 规则的替代品）
+* 跨腿优先级：`prio` 升序 = 优先（引擎 `engine_crypto.rs` 的 `total_cmp` 正序）；
+* 缺省组合 = sh + lb + panic（**上轨 v2 在 PIT 58 池上夏普 0.855 < 1.00 ⇒ 不进组合**，见 `compose.py::LEGS`）
+* 生成元数据：{meta}
+"""
+
+CONFIG = {{
+    "name": "crypto_magic_r4",
+    "market": "crypto",
+    "desc": "Magic R4 · 生成式组合（4h 原生、单层恐慌、PIT 池）：信号层=腿文件，调度层=本文件",
+    "bars": "crypto:4h",
+    "freq": "240min",
+    "period": ["20240201", "20261030"],
+    "funding": "live",
+    "universe": ["{"__POOL__"}"],
+    "params": {{
+        # 前伸：取各腿最大 SQL 窗口（sh 的 MA300）与 400 的较大者 ⇒ 杜绝"窗口函数短窗估计"
+        "bars_warmup_bars": {max(warmup, 800)},
+        "trade_start": "2024-02-01",
+        "max_positions": {max_positions},
+        "leverage": 2.0,
+        "rebalance_tol": 0.005,
+        "weight_rebalance": True,
+    }},
+}}
+
+REQUIRES = {{"fields": [], "warmup_bars": 0}}
+
+
+def signals(ctx):
+    sql = """WITH{''.join(parts)},
+    -- ── 调度层 ①：合并成候选集（每腿每 bar 一行）──
+    u AS (
+{union}
+    ), mkt_ret AS (
+      -- 调度层的"风险预算"输入：全池逐 bar 平均收益 → 20 根滚动波动 + 等权指数（用于回撤刹车）
+      SELECT time, stddev_samp(mr) OVER (ORDER BY time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS vol,
+             1.0 + sum(mr) OVER (ORDER BY time ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS idx
+      FROM (
+        SELECT time, avg(r) AS mr FROM (
+          SELECT ts_code, time, close / NULLIF(lag(close) OVER (PARTITION BY ts_code ORDER BY time), 0) - 1.0 AS r
+          FROM bars
+        ) t GROUP BY time
+      ) s
+    ), mkt_dd AS (
+      SELECT time, vol, idx / max(idx) OVER (ORDER BY time ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) - 1.0 AS pdd
+      FROM mkt_ret
+    ), live_sig AS (
+      SELECT * FROM u WHERE signal <> 0
+    ), best AS (
+      -- 同一个 (标的, bar) 只留一个：prio 越小越优先（与引擎一致）
+      SELECT *, row_number() OVER (PARTITION BY ts_code, time ORDER BY prio ASC, leg) AS rn FROM live_sig
+    ), out_rows AS (
+      SELECT b.ts_code, b.time, b.signal,
+             b.w_leg
+               * CASE WHEN __VT__ > 0 AND v.vol IS NOT NULL AND v.vol > 0
+                      THEN least(1.0, greatest(0.35, __VT__ / v.vol)) ELSE 1.0 END
+               * CASE WHEN __PDB__ > 0 AND v.pdd IS NOT NULL AND v.pdd < -(__PDB__) THEN __PDS__ ELSE 1.0 END
+               AS weight,
+             b.prio, b.leverage
+      FROM best b LEFT JOIN mkt_dd v ON v.time = b.time WHERE b.rn = 1
+      UNION ALL
+      -- ── 调度层 ②：本 bar 没有任何腿想法 ⇒ **显式 0**（缺席不会让引擎平仓）──
+      SELECT u.ts_code, u.time, 0 AS signal, 0.000001 AS weight, 9.0 AS prio, u.leverage
+      FROM (SELECT DISTINCT ts_code, time, leverage FROM u) u
+      WHERE NOT EXISTS (SELECT 1 FROM live_sig s WHERE s.ts_code = u.ts_code AND s.time = u.time)
+    )
+    SELECT ts_code, time, CAST(signal AS INTEGER) AS signal, weight, prio, leverage
+    FROM out_rows ORDER BY time, ts_code
+    """
+    return ctx.sql_signal(sql)
+'''
+    return (_out.replace("__VT__", vt_sub)
+                 .replace("__PDB__", repr(float(pd_brake)))
+                 .replace("__PDS__", repr(float(pd_scale))))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=str(CRYPTO / "crypto_magic_r4.py"))
+    ap.add_argument("--vol-target", type=float, default=0.0, help="波动率目标（0=关）：高波动时按 target/vol 缩仓，下限 0.35")
+    ap.add_argument("--max-positions", type=int, default=10)
+    ap.add_argument("--budget-scale", type=float, default=0.85, help="调度层预算缩放（把峰值名义压到 ≤1.0）")
+    ap.add_argument("--check", action="store_true", help="只做漂移检测（rc=1 = 需重生成）")
+    ap.add_argument("--target", default=str(CRYPTO / "crypto_magic_r4.py"))
+    a = ap.parse_args()
+
+    pool = (ROOT / "工作区" / "Magic腿分析_20261101" / "_pool58.txt").read_text(encoding="utf-8").strip()
+    text = render(LEGS, a.budget_scale, a.max_positions, a.vol_target).replace("__VT__", str(a.vol_target)).replace("__POOL__", pool)
+
+    if a.check:
+        tgt = Path(a.target)
+        if not tgt.exists():
+            print(f"[compose] --check: 组合文件不存在 {tgt}", file=sys.stderr)
+            return 1
+        same = tgt.read_text(encoding="utf-8") == text
+        print(f"[compose] --check {'PASS（与腿文件一致）' if same else 'FAIL（腿文件变了或其声明变了 ⇒ 必须重生成）'}")
+        return 0 if same else 1
+
+    Path(a.out).write_text(text, encoding="utf-8", newline="")
+    print(f"[compose] 已生成 {a.out}（{len(LEGS)} 条腿，{len(text)} 字节）")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

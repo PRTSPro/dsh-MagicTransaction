@@ -140,6 +140,36 @@ def main() -> int:
     # 以后新加一个忘记传参的用例，这条立刻红）。
     _prod_before = _prod_dirs()
     _runs_before = _runs_dirs()
+    print('[0] 中间件 run 目录唯一性（2026-11-01 实测：同秒并发撞名 ⇒ 两进程写同一目录）')
+    import tempfile as _tf
+    _uroot = _tf.mkdtemp(prefix="bt_uniq_")
+    _u1 = cli._unique_run_dir(_uroot, "s", "20261101_120000")
+    ok('首次命名 = <root>/<策略>_<时刻>（命名口径不变）',
+       os.path.basename(_u1) == "s_20261101_120000", _u1)
+    os.makedirs(_u1)
+    _u2 = cli._unique_run_dir(_uroot, "s", "20261101_120000")
+    ok('同秒第二次 ⇒ 自动加 _2（修前：两进程写同一目录，互写产物 + IO Error）',
+       os.path.basename(_u2) == "s_20261101_120000_2" and _u2 != _u1, _u2)
+    os.makedirs(_u2)
+    _u3 = cli._unique_run_dir(_uroot, "s", "20261101_120000")
+    ok('第三次 ⇒ _3（递增，不覆盖已有目录）',
+       os.path.basename(_u3) == "s_20261101_120000_3" and _u3 not in (_u1, _u2), _u3)
+    print('[0b] 组合器漂移检测（compose.py：腿改了没重生成 ⇒ 必须判红）')
+    import subprocess as _sp
+    _cdir = _tf.mkdtemp(prefix="bt_compose_")
+    _r4 = os.path.join(_cdir, "r4.py")
+    _c = [sys.executable, os.path.join(os.path.dirname(HERE), "compose.py")]
+    _p1 = _sp.run(_c + ["--out", _r4], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    ok('① compose --out 成功生成组合文件（含腿 SQL）',
+       _p1.returncode == 0 and os.path.exists(_r4) and os.path.getsize(_r4) > 5000,
+       (_p1.returncode, (_p1.stdout or "")[-120:], (_p1.stderr or "")[-120:]))
+    _p2 = _sp.run(_c + ["--check", "--target", _r4], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    ok('② 刚生成就 --check ⇒ rc=0（腿文件与组合一致）', _p2.returncode == 0, (_p2.returncode, (_p2.stdout or "")[-120:], (_p2.stderr or "")[-120:]))
+    with open(_r4, "a", encoding="utf-8") as _f:
+        _f.write("\n# 人为改脏（模拟「腿改了没重生成」）\n")
+    _p3 = _sp.run(_c + ["--check", "--target", _r4], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    ok('③ 组合文件被改脏 ⇒ --check rc=1（这就是"复制后不同步"的替代判据）',
+       _p3.returncode == 1, (_p3.returncode, (_p3.stdout or "")[-120:], (_p3.stderr or "")[-120:]))
     print('[1] CLI 门面：参数校验 / 退出码 / envelope / help')
     rc, _ = run_cli(['backtest', '--json'])
     ok('缺 --strategy → rc=2', rc == 2, rc)
