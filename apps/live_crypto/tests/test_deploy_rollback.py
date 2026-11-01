@@ -250,23 +250,23 @@ def test_single_flight():
     with tempfile.TemporaryDirectory() as td:
         child = _CHILD.format(apps=str(_REPO / "apps"), repo=str(_REPO))
         p1 = subprocess.Popen([sys.executable, "-c", child, td, "magic", "hold"],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
         try:
             # 等第一个进程真的抢到锁（读到 GOT 就说明锁生效；不用 sleep 硬等）
             line1 = p1.stdout.readline().strip()
             _check("D1 第一个进程抢到锁", line1 == "GOT", line1)
             p2 = subprocess.run([sys.executable, "-c", child, td, "magic"],
-                                capture_output=True, text=True, timeout=60)
+                                capture_output=True, text=True, encoding="utf-8", timeout=60)
             _check("D2 第二个进程被拒（同一 state 目录并发跑 magic ⇒ 拒跑）",
                    p2.stdout.strip().splitlines()[-1:] == ["DENIED"], p2.stdout.strip()[:120])
             p3 = subprocess.run([sys.executable, "-c", child, td, "other"],
-                                capture_output=True, text=True, timeout=60)
+                                capture_output=True, text=True, encoding="utf-8", timeout=60)
             _check("D3 不同 key 互不阻塞（锁是 per-key 的）",
                    p3.stdout.strip().splitlines()[-1:] == ["GOT"], p3.stdout.strip()[:120])
         finally:
             p1.wait(timeout=60)
         p4 = subprocess.run([sys.executable, "-c", child, td, "magic"],
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, text=True, encoding="utf-8", timeout=60)
         _check("D4 持有者退出后锁自动释放（不靠 pid 猜，内核释放）",
                p4.stdout.strip().splitlines()[-1:] == ["GOT"], p4.stdout.strip()[:120])
 
@@ -274,13 +274,13 @@ def test_single_flight():
     with tempfile.TemporaryDirectory() as td:
         child = _CHILD.format(apps=str(_REPO / "apps"), repo=str(_REPO))
         p5 = subprocess.Popen([sys.executable, "-c", child, td, "magic", "hold"],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
         try:
             _ = p5.stdout.readline()
             p5.kill()
             p5.wait(timeout=30)
             p6 = subprocess.run([sys.executable, "-c", child, td, "magic"],
-                                capture_output=True, text=True, timeout=60)
+                                capture_output=True, text=True, encoding="utf-8", timeout=60)
             _check("D5 持锁进程被 kill ⇒ 锁自动释放（无陈旧锁）",
                    p6.stdout.strip().splitlines()[-1:] == ["GOT"], p6.stdout.strip()[:120])
         finally:
