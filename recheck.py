@@ -1553,7 +1553,7 @@ def _self_test() -> int:
             "print('AFTER')"])
         try:
             _p = subprocess.run([sys.executable, "-c", _code], capture_output=True,
-                                text=True, timeout=120)
+                                text=True, encoding="utf-8", timeout=120)
             chk("⑯_quiet_stdout：上下文内的 fd1 写入落到 stderr（stdout 只剩信封）",
                 "MARK_INSIDE" not in _p.stdout and "MARK_INSIDE" in _p.stderr
                 and "MARK_FD1" in _p.stdout and "AFTER" in _p.stdout,

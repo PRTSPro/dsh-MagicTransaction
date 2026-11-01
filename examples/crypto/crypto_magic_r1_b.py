@@ -38,6 +38,12 @@ CONFIG = {
     #    实盘真降档）。现在两端同源，读数随权重口径变化。
     #    ⚠️ 代价（老板已知并批准）：启用后 **全部 magic 系历史回测读数作废**，须重跑重交。
     "weight_rebalance": True,
+    # 🔴 2026-11-01（DEF-20261031-05 ③ / DEF-20261101-04 配套）：weight_rebalance 打开后
+    #    引擎**每根 bar 无容差调仓**（tol 缺省 0）⇒ 实测 2026 窗 34,398 笔、换手约 150 倍、
+    #    2,319 笔被 minQty/minNotional 拒（微单）。而实盘 plan_orders 有 **0.5% 权益死区**
+    #    （risk.py 兜底 0.005）⇒ 两端仍然分叉，只是方向反了。
+    #    这里显式声明死区 = 实盘同值，让「每根发权重」只在**跨过死区**时才真正换手。
+    "rebalance_tol": 0.005,
     "period": ["20240201", "20261023"],
     "funding": "live",
     "universe": ["crypto:BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,TRBUSDT,DOGEUSDT,BCHUSDT,LINKUSDT,AVAXUSDT,LTCUSDT,BNBUSDT,OPUSDT,ADAUSDT,1000SHIBUSDT,INJUSDT,FILUSDT,APEUSDT,DOTUSDT,APTUSDT,RUNEUSDT,DYDXUSDT,COMPUSDT,GALAUSDT,ETCUSDT,CRVUSDT,NEARUSDT,ATOMUSDT,1000LUNCUSDT,XLMUSDT,GMTUSDT,LPTUSDT,MASKUSDT,OGNUSDT,UNIUSDT,AXSUSDT,AAVEUSDT,SANDUSDT,LDOUSDT,SNXUSDT,SUSHIUSDT"],
