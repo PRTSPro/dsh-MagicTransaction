@@ -2674,7 +2674,8 @@ def _as_dt(v):
     raise ValueError(f"无法解析时间戳：{v!r}")
 
 
-def symbol_coverage(rows, *, total=None, tol_hours: float = COVER_TOL_H) -> dict:
+def symbol_coverage(rows, *, total=None, tol_hours: float = COVER_TOL_H,
+                    level=None) -> dict:
     """**纯函数**：逐标的覆盖判据（输入 = 逐标的最后 ts，输出 = 结论）。
 
     2026-10-03 review CD-CR-04：C7 原先只比"全库 max(ts) 相对 now / 1m 的滞后" ——
@@ -2706,7 +2707,7 @@ def symbol_coverage(rows, *, total=None, tol_hours: float = COVER_TOL_H) -> dict
         return {"status": "SKIP", "detail": f"覆盖 0/{tot} 只（该 freq 无数据）",
                 "level": None, "n": 0, "total": tot, "fresh": 0, "lagging": 0,
                 "lag_frac": 0.0, "tol_hours": tol_hours}
-    level = max(t for _, t in pairs)
+    level = _as_dt(level) if level is not None else max(t for _, t in pairs)
     tol = timedelta(hours=float(tol_hours))
     fresh = sum(1 for _, t in pairs if level - t <= tol)
     lagging = n - fresh
@@ -2732,16 +2733,60 @@ def kline_watermarks(con) -> dict:
         "SELECT symbol, freq, max(ts) FROM kline GROUP BY 1, 2").fetchall()}
 
 
-def c7_coverage(con, rep: Report, wmax: dict | None = None) -> None:
-    """逐 freq 的标的覆盖（CD-CR-04）：把"哪些标的没跟上"打成一行**事实**。"""
+def freq_natural_anchor(day, freq: str):
+    """`freq` 在给定日**应有的最后一根 bar 时刻**（库外锚用）。DEF-20261030-04 候选 F。
+
+    口径（加密 bar 的 ts = bar 的**开始**时刻，UTC naive）：
+    `1d` → 当日 00:00；`1h` → 23:00；`30m` → 23:30；`15m` → 23:45；`5m` → 23:55；`1m` → 23:59。
+    认不出的 freq ⇒ 当日 23:59（最宽松，宁可少判红）。
+    """
+    from datetime import datetime as _dt, timedelta as _td
+    base = _dt(day.year, day.month, day.day)
+    last = {"1d": 0, "2h": 22, "4h": 20, "8h": 16, "1h": 23, "30m": 23,
+            "15m": 23, "5m": 23, "1m": 23}.get(str(freq), 23)
+    # 只有子小时档带分；1h/1d 必须是整点（写成 23:59 会把容差偷偷放宽 59 分钟）
+    mins = {"30m": 30, "15m": 45, "5m": 55, "1m": 59}.get(str(freq), 0)
+    return base + _td(hours=last, minutes=mins)
+
+
+def c7_anchor_day():
+    """**库外锚日** = UTC 昨天（C7 覆盖率/逐标的水位的参照）。
+
+    ## 为什么改（DEF-20261030-04 候选 F，老板 2026-11-01 签字）
+
+    旧口径的覆盖水位是**库内** `max(ts)` —— 自己比自己 ⇒ 库里整体停在 D−1 时永远"100% 覆盖"，
+    而每天 08:30 巡线时 UTC 早已跨日、库里 D−1 的 1d bar（00:00）/1h（19:00）相对**库内**水位
+    看起来"落后一整天" ⇒ **每晚必红**，读数失真。
+
+    现在参照改成**库外的日历锚**：以 UTC 昨天为"应到齐的最后一天"，按 freq 取该日应有的末根 bar 时刻。
+    ⇒ 库里停在 D−1 末位 = 正常（加密 T+2 节奏）；**真倒退到 D−2 才红**。
+
+    ⚠️ 这条改动的**分工**（别指望它抓"我们漏取"）：
+      · 本判据只管「库内水位相对日历」—— 锚本身来自日历，**不是**数据事实；
+      · 「我们漏取/整天缺失」由 **C3（整板缺口）/ C16（逐日逐档覆盖率 90%）** 负责，
+        它们看的是「事实层应有 vs 库内有」。
+    """
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    return (_dt.now(_tz.utc).replace(tzinfo=None)).date() - _td(days=1)
+
+
+def c7_coverage(con, rep: Report, wmax: dict | None = None, *,
+                anchor_day=None) -> None:
+    """逐 freq 的标的覆盖（CD-CR-04）：把"哪些标的没跟上"打成一行**事实**。
+
+    🔴 2026-11-01（DEF-20261030-04 候选 F，老板签字）：水位从「库内 max(ts)」改成
+    **库外日历锚**（`c7_anchor_day()` + `freq_natural_anchor()`）。见 `c7_anchor_day` 的分工说明。
+    """
     wm = kline_watermarks(con) if wmax is None else wmax
     total = len({s for s, _ in wm})                     # = count(DISTINCT symbol) FROM kline
+    day = anchor_day if anchor_day is not None else c7_anchor_day()
     by_freq: dict = defaultdict(list)
     for (s, f), t in wm.items():
         by_freq[f].append((s, t))
     status, parts = "PASS", []
     for f in sorted(by_freq):
-        cv = symbol_coverage(by_freq[f], total=total)
+        cv = symbol_coverage(by_freq[f], total=total,
+                             level=freq_natural_anchor(day, f))
         if cv["status"] == "SKIP":
             continue
         parts.append(f"[{f}] {cv['detail']}")
@@ -2751,8 +2796,8 @@ def c7_coverage(con, rep: Report, wmax: dict | None = None) -> None:
         rep.add("C7", "标的覆盖（逐 freq）", "SKIP", "kline 无任何 freq 数据")
         return
     rep.add("C7", "标的覆盖（逐 freq）", status,
-            "；".join(parts) + "　—— 落后 = 最后 ts 距该 freq 水位 > 6h（缺省日更只覆盖"
-            "少数标的属已知设计，故判 WARN 不判 FAIL）")
+            "；".join(parts) + f"　—— 锚 = 库外日历日 {day}（各 freq 取该日末根 bar）；"
+            "落后 = 最后 ts 距锚 > 6h（缺省日更只覆盖少数标的属已知设计，故判 WARN 不判 FAIL）")
 
 
 # ---------------------------------------------------------------- C7 水位新鲜度
@@ -3744,6 +3789,30 @@ def selftest() -> int:
         ("CD-CR-04 1m 现状：21 只、贴住水位 ⇒ PASS 且覆盖事实可见",
          cv_1m["status"] == "PASS" and "覆盖 21/528 只" in cv_1m["detail"],
          cv_1m["detail"]),
+    ]
+
+    # ---- C7 **库外锚**（DEF-20261030-04 候选 F，老板 2026-11-01 签字）
+    # 旧口径的覆盖水位是库内 max(ts) —— 自己比自己 ⇒ 库里整体停在 D−1 时永远"100% 覆盖"，
+    # 而每天 08:30 巡线时 UTC 已跨日 ⇒ 每晚必红、读数失真。改成库外日历锚后：
+    #   库内停在前一日末位 = 正常；**倒退到 D−2 才红**（反向不许恒绿，③ 就是钉这一条）。
+    _ad = date(2026, 10, 31)
+    _anch_h = freq_natural_anchor(_ad, "1h")
+    cases += [
+        ("C7-F① 末根 bar 口径：1d = 当日 00:00、1h = 23:00（各 freq 的锚由它派生）",
+         freq_natural_anchor(_ad, "1d") == datetime(2026, 10, 31, 0, 0)
+         and _anch_h == datetime(2026, 10, 31, 23, 0),
+         f"1d={freq_natural_anchor(_ad, '1d')} 1h={_anch_h}"),
+        ("C7-F② 库内停在前一日 19:00、锚 = 该日 23:00（差 4h ≤ 6h 容差）⇒ **PASS**"
+         "（旧口径拿库内 max 自比 ⇒ 看不见「整体停一天」）",
+         symbol_coverage([(f"X{i}", datetime(2026, 10, 31, 19)) for i in range(10)],
+                         total=10, level=_anch_h)["status"] == "PASS",
+         symbol_coverage([(f"X{i}", datetime(2026, 10, 31, 19)) for i in range(10)],
+                         total=10, level=_anch_h)["detail"]),
+        ("C7-F③ 反向不许恒绿：库内倒退到 D−2（10-29 19:00 vs 锚 10-31 23:00 = 52h）⇒ 仍必须 **WARN**",
+         symbol_coverage([(f"X{i}", datetime(2026, 10, 29, 19)) for i in range(10)],
+                         total=10, level=_anch_h)["status"] == "WARN",
+         symbol_coverage([(f"X{i}", datetime(2026, 10, 29, 19)) for i in range(10)],
+                         total=10, level=_anch_h)["detail"]),
     ]
 
     # ---- C4（2026-10-03 重定）：结构层判 FAIL、观测层只记事实
