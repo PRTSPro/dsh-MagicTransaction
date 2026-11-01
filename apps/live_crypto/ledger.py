@@ -329,14 +329,41 @@ class Ledger:
         finally:
             con.close()
 
+    @staticmethod
+    def _slim_json(obj, limit: int = 4000) -> str:
+        """把 dict **结构化**压到 `limit` 字符内 —— 截断**列表**，绝不切断字符串。
+
+        🔴 2026-11-01 实测缺陷（DEF-20261101-07 的配套）：旧写法是
+        `json.dumps(detail)[:4000]` —— 直接切字符串 ⇒ 存进库的 detail **不是合法 JSON**
+        （实测报 `Unterminated string starting at char 3994`）⇒ 人读不出、判据也读不出
+        "到底哪 12 笔成交是孤儿"。对账明细的唯一价值就是**可读**，切坏了等于没有。
+
+        策略：先砍长列表（保留前 N 条 + `_truncated` 计数），再退化为 `{"_truncated": true, "keys": [...]}`。
+        """
+        if not isinstance(obj, dict):
+            return json.dumps(obj, ensure_ascii=False, default=str)[:limit]
+        cur = dict(obj)
+        orig_len = {k: len(v) for k, v in obj.items() if isinstance(v, list)}
+        for n in (50, 20, 5, 1):
+            text = json.dumps(cur, ensure_ascii=False, default=str)
+            if len(text) <= limit:
+                return text
+            for k, v in list(cur.items()):
+                if isinstance(v, list) and len(v) > n:
+                    cur[k] = v[:n]
+                    cur.setdefault("_truncated", {})[k] = orig_len.get(k, len(v)) - n
+        head = json.dumps({"_truncated": True, "keys": sorted(cur)[:20],
+                           "by_kind": cur.get("by_kind"), "checked": cur.get("checked")},
+                          ensure_ascii=False, default=str)
+        return head[:limit]
+
     def record_reconcile(self, *, zero_anomaly: bool, verdict: str, n_anomalies: int,
                          detail: dict | str) -> None:
         con = self._con()
         try:
             con.execute("INSERT INTO reconcile VALUES (?,?,?,?,?)",
                         [_now(), bool(zero_anomaly), verdict, int(n_anomalies),
-                         detail if isinstance(detail, str)
-                         else json.dumps(detail, ensure_ascii=False)[:4000]])
+                         detail if isinstance(detail, str) else self._slim_json(detail)])
         finally:
             con.close()
 
@@ -358,7 +385,7 @@ class Ledger:
             con.execute("INSERT INTO runs VALUES (?,?,?,?,?,?)",
                         [date, strategy, verdict,
                          summary if isinstance(summary, str)
-                         else json.dumps(summary, ensure_ascii=False)[:4000],
+                         else self._slim_json(summary),
                          float(seconds), _now()])
             return True
         finally:

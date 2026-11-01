@@ -435,6 +435,53 @@ def test_round_log_per_symbol() -> None:
           f"absent={rec.get('targets_absent_symbols')}")
 
 
+def test_reconcile_detail_parsable() -> None:
+    """DEF-20261101-07 配套：对账明细超 4000 字符时**必须仍是合法 JSON**。
+
+    旧写法 `json.dumps(detail)[:4000]` 直接切字符串 ⇒ 库里存半截 JSON
+    （实测 `Unterminated string starting at char 3994`）⇒ 人读不出、判据也读不出
+    "到底哪 12 笔成交是孤儿"。对账明细的唯一价值就是可读，切坏了等于没有。
+    """
+    print("\n[对账明细结构化截断]")
+    import json
+    import tempfile
+
+    from live_crypto.ledger import Ledger
+
+    big = {"verdict": "ANOMALIES_FOUND", "zero_anomaly": False,
+           "by_kind": {"EXTRA_ORDER": 12},
+           "checked": {"orders": 21, "trades": 24, "k" * 40: "v" * 400},
+           "items": [{"kind": "EXTRA_ORDER", "trade_id": i, "note": "z" * 200}
+                     for i in range(40)]}
+    assert len(json.dumps(big, ensure_ascii=False)) > 4000, "夹具不够大，测不到截断"
+    # 🔴 必须**走写库路径**再读回来 —— 直接测 `_slim_json` 抓不到"退回 [:4000]"的变异
+    #    （实测：只测私有函数时，把 record_reconcile 改回切字符串，37 例仍全绿）。
+    d = Path(tempfile.mkdtemp(prefix="recon_"))
+    led = Ledger(d / "ledger.duckdb")
+    led.record_reconcile(zero_anomaly=False, verdict="ANOMALIES_FOUND",
+                         n_anomalies=15, detail=big)
+    con = led._con()
+    try:
+        raw = con.execute("SELECT detail FROM reconcile ORDER BY ts DESC LIMIT 1").fetchone()[0]
+    finally:
+        con.close()
+    try:
+        parsed, ok_parse = json.loads(raw), True
+    except Exception as e:                                    # noqa: BLE001
+        parsed, ok_parse = {}, False
+        print("   解析失败：", e)
+    check("reconcile_detail_stays_valid_json", ok_parse and len(raw) <= 4000,
+          f"长度 {len(raw)}")
+    check("reconcile_detail_counts_conserved",
+          len(parsed.get("items") or [])
+          + (parsed.get("_truncated") or {}).get("items", 0) == 40,
+          f"items={len(parsed.get('items') or [])} "
+          f"trunc={(parsed.get('_truncated') or {}).get('items')}")
+    check("reconcile_detail_keeps_verdict",
+          parsed.get("verdict") == "ANOMALIES_FOUND" or parsed.get("_truncated") is True,
+          f"verdict={parsed.get('verdict')} trunc={parsed.get('_truncated')}")
+
+
 def main() -> int:
     print("== test_exec_safety（DEF-20261031-04 / -05 / -07 / -13③ / -14 / -16①）==")
     test_plan_layer()
@@ -444,6 +491,7 @@ def main() -> int:
     test_limits_reachable()
     test_magic_single_flight()
     test_round_log_per_symbol()
+    test_reconcile_detail_parsable()
     print(f"\n== {PASS} PASS / {FAIL} FAIL ==")
     return 0 if FAIL == 0 else 1
 
