@@ -3306,6 +3306,20 @@ def _selftest_c12_cases() -> list:
                   C12_TOL_DAYS <= 1 and C12_MAX_FRAC <= 0.02,
                   f"tol={C12_TOL_DAYS}d max_frac={C12_MAX_FRAC:.0%}"))
 
+    # 🔴 2026-11-01（DEF-20261030-04）：**UTC 当日的原始层不参与判据**。
+    #    现场：c1 每小时落原始层、入库只在 23:00 ⇒ 白天库里必然没有今天；
+    #    拿"原始层已到今天"去判"漏入库"是判据自身的假阳（2026-10-30 08:30 巡线实测 449 条）。
+    #    两条用例方向相反，删掉豁免那两行源码 ⇒ ⑥ 红；豁免扩到"连昨天也放过" ⇒ ⑦ 红。
+    _now_utc = _dt.datetime.now(_dt.timezone.utc).date()
+    _per_today = raw_lake_gaps({("A", "1h"): _now_utc.isoformat()},
+                               {("A", "1h"): _now_utc - _dt.timedelta(days=2)})
+    _per_yday = raw_lake_gaps({("A", "1h"): (_now_utc - _dt.timedelta(days=1)).isoformat()},
+                              {("A", "1h"): _now_utc - _dt.timedelta(days=3)})
+    cases.append(("C12⑥ 原始层已到 **UTC 今天**、库停在 D−2 ⇒ **不判**漏入库（今天还没到入库时点）",
+                  len(_per_today["1h"]["behind"]) == 0, str(_per_today["1h"])))
+    cases.append(("C12⑦ 负例：原始层到 **D−1**、库停在 D−3 ⇒ **照旧**判落后（豁免不许盖真欠账）",
+                  len(_per_yday["1h"]["behind"]) == 1, str(_per_yday["1h"])))
+
     # ⑥ C12b 账本方向：内存库里造「库内有 bar、账本没记」与「账本已覆盖」两种现场
     def _mk12b(ghost: bool):
         import duckdb as _dd                                     # noqa: PLC0415
@@ -3387,7 +3401,7 @@ def _selftest_c13_cases() -> list:
     def _ledger0(root, stamp, *, verdict="PASS", elapsed=1.5):
         """🆕 新架构形态的台账：**0 步**（批处理闸关）—— 与 `_ledger` 的 c1 形态并列。
 
-        ⚠️ `verdict` 缺省 `PASS` = 闸关；撞锁/让路的台账是 `SKIP(busy)` 且 `busy` 非空 —— 
+        ⚠️ `verdict` 缺省 `PASS` = 闸关；撞锁/让路的台账是 `SKIP(busy)` 且 `busy` 非空 ——
         两者都是 0 步，但**必须分开判**（见 `c13_c1_progress` 里那条注释）。
         """
         doc = {"schema": 1, "started": stamp, "phase": "crypto", "verdict": verdict,
@@ -3542,6 +3556,129 @@ def _selftest_c14_cases() -> list:
             con.close()
         got = rep.checks[0]
         cases.append((label, got["status"] == want, f"{got['status']}｜{got['detail'][:130]}"))
+    return cases
+
+
+def _selftest_c16_cases() -> list:
+    """C16 的**能变红**回归（DEF-20261029-05 验收："删掉某天某档 20% 行必须报红"）。
+
+    为什么必须做成"内存库里真跑判据"而不是只测常量：C16 的全部价值在于
+    **它能不能看见「这一天这一档只剩多少只标的」** —— 口径错了（参考基数取错、把 UTC 今天
+    也算进去、漏掉统计族、阈值形同虚设）时，纯函数再对也是假判据。
+
+    负例化身（任一条回退，下面就有用例变红）：
+      · 把 `n < min_ratio * ref` 改成 `if False`（或把阈值从 90% 放宽到 50%）⇒ ②③ 红；
+      · 把统计族（funding/open_interest/long_short/taker_ratio）从 `spec` 里删掉 ⇒ ③ 红；
+      · 把窗口从「近 N 天且 < UTC 今天」改回"含今天" ⇒ ④ 红（今天只有 1 只 ⇒ 0.2% 必然红）；
+      · 把 `C16_GRACE_UNTIL` 往后推 / 把 `C16_DAYS` 调小 ⇒ ⑤ 红。
+    """
+    import datetime as _d16                                        # noqa: PLC0415
+    import duckdb as _dd16                                         # noqa: PLC0415
+
+    FREQS = ("1m", "5m", "15m", "30m", "1h", "4h", "8h", "1d")
+    STATS = (("funding", "funding_time"), ("open_interest", "ts"),
+             ("long_short", "ts"), ("taker_ratio", "ts"))
+    N_SYM, N_DAYS = 500, 7
+
+    def _mk_c16(*, drop=None, stat_drop=None, today_syms=0, empty_meta=False):
+        """造一份"近 N 天 × 8 档 + 4 统计族"的内存库；`drop=(freq, 距今天数, 比例)` 删行。"""
+        c = _dd16.connect()
+        c.execute("CREATE TABLE symbol_meta (symbol VARCHAR, onboard_date TIMESTAMP)")
+        c.execute("CREATE TABLE kline (symbol VARCHAR, freq VARCHAR, ts TIMESTAMP)")
+        for t, col in STATS:
+            c.execute(f"CREATE TABLE {t} (symbol VARCHAR, {col} TIMESTAMP)")
+        today = _d16.datetime.now(_d16.timezone.utc).date()
+        syms = [f"S{i:04d}USDT" for i in range(N_SYM)]
+        if not empty_meta:
+            c.executemany("INSERT INTO symbol_meta VALUES (?, NULL)", [(s,) for s in syms])
+        days = [today - _d16.timedelta(days=i) for i in range(1, N_DAYS + 1)]
+        # 全量铺满：8 档 × 7 天 × 500 只 = 28,000 行；4 张统计族同量 ⇒ 内存库秒级
+        st = ",".join(f"('{s}')" for s in syms)
+        ds = ",".join(f"(DATE '{d}')" for d in days)
+        fq = ",".join(f"('{f}')" for f in FREQS)
+        c.execute(f"INSERT INTO kline SELECT s.sym, f.freq, CAST(d.d AS TIMESTAMP) "
+                  f"FROM (VALUES {st}) s(sym), (VALUES {fq}) f(freq), (VALUES {ds}) d(d)")
+        for t, _col in STATS:
+            c.execute(f"INSERT INTO {t} SELECT s.sym, CAST(d.d AS TIMESTAMP) "
+                      f"FROM (VALUES {st}) s(sym), (VALUES {ds}) d(d)")
+        for _freq, _back, _frac in ([drop] if drop else []):
+            _d = today - _d16.timedelta(days=_back)
+            _n = int(round(N_SYM * _frac))
+            c.execute("DELETE FROM kline WHERE freq=? AND CAST(ts AS DATE)=CAST(? AS DATE) "
+                      "AND symbol IN (SELECT symbol FROM symbol_meta ORDER BY symbol LIMIT ?)",
+                      [_freq, _d, _n])
+        for _tab, _back, _frac in ([stat_drop] if stat_drop else []):
+            _d = today - _d16.timedelta(days=_back)
+            _col = dict(STATS)[_tab]
+            _n = int(round(N_SYM * _frac))
+            c.execute(f"DELETE FROM {_tab} WHERE CAST({_col} AS DATE)=CAST(? AS DATE) "
+                      f"AND symbol IN (SELECT symbol FROM symbol_meta ORDER BY symbol LIMIT ?)",
+                      [_d, _n])
+        if today_syms:                       # UTC **今天**只有 today_syms 只 ⇒ 判据必须不看今天
+            for f in FREQS:
+                c.execute("INSERT INTO kline SELECT symbol, ?, CAST(? AS TIMESTAMP) "
+                          "FROM symbol_meta ORDER BY symbol LIMIT ?",
+                          [f, today, today_syms])
+        return c, today
+
+    def _run16(con, **kw):
+        r = Report()
+        c16_day_coverage(con, r, **kw)
+        return r.checks[0]
+
+    cases: list = []
+    # ① 数据齐 ⇒ PASS（同时证明参考基数取的是 symbol_meta 的 500 只）
+    c, today = _mk_c16(today_syms=1)
+    ok = _run16(c)
+    cases.append(("C16① 全覆盖 + UTC 今天只有 1 只 ⇒ PASS（今天永远不完整，判它没意义）",
+                  ok["status"] == "PASS" and "参考基数 500" in ok["detail"],
+                  f"{ok['status']}｜{ok['detail'][:120]}"))
+    c.close()
+
+    # ② **验收本体**：删掉某天某档 20% 行（500→400 = 80% < 90%）⇒ 必须报红（宽限期外 ⇒ FAIL）
+    c, today = _mk_c16(drop=("1h", 2, 0.20))
+    bad = _run16(c, grace_until="2026-01-01")           # 宽限期已过 ⇒ 转 FAIL
+    cases.append(("C16② 🔴 删掉某天 1h 档 20% 标的（400/500 = 80% < 90%）⇒ **FAIL 且点名 kline/1h**",
+                  bad["status"] == "FAIL" and "kline/1h" in bad["detail"] and "80%" in bad["detail"],
+                  f"{bad['status']}｜{bad['detail'][:160]}"))
+    c.close()
+
+    # ③ 统计族同等对待（30 天墙，漏一天永久不可再生 ⇒ 比 kline 更急）
+    c, today = _mk_c16(stat_drop=("open_interest", 1, 0.20))
+    bad3 = _run16(c, grace_until="2026-01-01")
+    cases.append(("C16③ 统计族 `open_interest` 某天少 20% ⇒ 同样 FAIL 且点名（4 族必须在判据里）",
+                  bad3["status"] == "FAIL" and "open_interest" in bad3["detail"],
+                  f"{bad3['status']}｜{bad3['detail'][:160]}"))
+    c.close()
+
+    # ④ 窗口口径：今天只有 1 只 ≠ 缺口（若把今天算进来，500 只里 1 只 = 0.2% 必然红）
+    c, today = _mk_c16(drop=("1h", 2, 0.20), today_syms=1)
+    bad4 = _run16(c, grace_until="2026-01-01")
+    cases.append(("C16④ 判据**不含 UTC 今天**：今天只有 1 只不是缺口（否则本条会多报 12 个单元）",
+                  "1 个" in bad4["detail"] and bad4["detail"].count("低于") == 1,
+                  f"{bad4['status']}｜{bad4['detail'][:160]}"))
+    c.close()
+
+    # ⑤ 宽限期内外：同一读数在宽限期内是 WARN（≠ PASS），过期转 FAIL
+    c, today = _mk_c16(drop=("8h", 3, 0.20))
+    warn = _run16(c)                                     # 缺省宽限期（2026-11-12 起转 FAIL）
+    cases.append(("C16⑤ 同一缺口在**宽限期内**记 WARN（不是 PASS）、过期 FAIL，且 detail 写清转红日",
+                  warn["status"] in ("WARN", "FAIL")
+                  and (warn["status"] == "FAIL" or C16_GRACE_UNTIL in warn["detail"]),
+                  f"{warn['status']}｜{warn['detail'][-90:]}"))
+    c.close()
+
+    # ⑥ 阈值/窗口/宽限期**不许被放宽**（任一被松 ⇒ ②③ 的形状就绿了）
+    cases.append(("C16⑥ 阈值没被放宽（≥90% 覆盖、≥7 天窗、宽限期不晚于 2026-11-12）",
+                  C16_MIN_RATIO >= 0.90 and C16_DAYS >= 7 and C16_GRACE_UNTIL <= "2026-11-12",
+                  f"ratio={C16_MIN_RATIO:.0%} days={C16_DAYS} grace={C16_GRACE_UNTIL}"))
+
+    # ⑦ 参考基数取不到 ⇒ SKIP（**不许当通过**）
+    c, today = _mk_c16(empty_meta=True)
+    skip = _run16(c)
+    cases.append(("C16⑦ symbol_meta 为空 ⇒ SKIP（参考基数不成立 ⇒ 不许当 PASS）",
+                  skip["status"] == "SKIP", skip["detail"]))
+    c.close()
     return cases
 
 def selftest() -> int:
@@ -3841,6 +3978,64 @@ def selftest() -> int:
          f"{_c4b_not_first['status']}｜{_c4b_not_first['detail'][:130]}"),
     ]
 
+    # 🔴 2026-11-01（DEF-20261029-06 验收 A1/A2 的**能变红**回归）：**点数按标的自身结算周期判**。
+    #    真实现场：2026-10-29 的 C4b 报 318 条、其中 311 条集中在 2026-10-23 且全是 `1/6` 形态
+    #    （分母恒 6 = 把"8h 一天 3 点"当成"缺 3 点"），混在一起后**真缺口分不出来**。
+    #    三条判据（任一条回退，下面就有用例变红）：
+    #      ① 同一库里 8h/4h/1h/24h 四种周期（3/6/24/1 点）各自达标 ⇒ PASS
+    #         （回退成"全局常数 6"⇒ 3 点与 1 点的标的被判红 ⇒ ① 红）；
+    #      ② 结算周期**切换**（8h→4h）：切换**之前**的正常日不许判成 `3/6`
+    #         （回退成"该标的整个窗口一个众数"⇒ 旧日被判红 ⇒ ② 红）；
+    #      ③ 切换**之后**某天只剩 5 点 / 1h 标的某天只剩 23 点 ⇒ **照旧判红**
+    #         （证明 ② 是"把口径调准"不是"放宽":该红的还红）。
+    def _mk_funding_multi(spec: dict):
+        """`{symbol: {距今天数(-n): 当日点数}}` → Report.checks[0]（内存库，不连生产 lake）。"""
+        import duckdb as _dk
+        _c = _dk.connect()
+        _c.execute("CREATE TABLE funding (symbol VARCHAR, funding_time TIMESTAMP)")
+        _c.execute("CREATE TABLE symbol_meta (symbol VARCHAR, onboard_date TIMESTAMP)")
+        _td0 = datetime.now(timezone.utc).date()
+        _rows = []
+        for _s, _days in spec.items():
+            for _off, _cnt in _days.items():
+                _d = _td0 + timedelta(days=_off)
+                _step = 24 // _cnt if _cnt else 24
+                for _k in range(_cnt):
+                    _rows.append((_s, datetime.combine(_d, datetime.min.time())
+                                  + timedelta(hours=_step * _k)))
+        if _rows:
+            _c.executemany("INSERT INTO funding VALUES (?,?)", _rows)
+        _r = Report()
+        c4b_funding_points(_c, _r)
+        _c.close()
+        return _r.checks[0]
+
+    _mix = {}
+    for _sym, _cnt in (("H8USDT", 3), ("H4USDT", 6), ("H1USDT", 24), ("D1USDT", 1)):
+        _mix[_sym] = {-i: _cnt for i in range(1, 16)}
+    _c4b_mix = _mk_funding_multi(_mix)
+    # 8h→4h 切换：近 10 天 6 点（4h），再往前 8 天 3 点（8h）—— 全局众数 6，逐日近邻众数各自正确
+    _sw = {"SWUSDT": {**{-i: 6 for i in range(1, 11)}, **{-i: 3 for i in range(11, 19)}}}
+    _c4b_switch = _mk_funding_multi(_sw)
+    _sw_hole = {"SWUSDT": {**_sw["SWUSDT"], -3: 5}}          # 切换**之后**某天只剩 5 点 = 真缺口
+    _c4b_switch_hole = _mk_funding_multi(_sw_hole)
+    _h1_hole = {"H1USDT": {**{-i: 24 for i in range(1, 16)}, -4: 23}}   # 1h 标的少一点
+    _c4b_h1_hole = _mk_funding_multi(_h1_hole)
+    cases += [
+        ("C4b★ 同一库 8h/4h/1h/24h 四种结算周期（3/6/24/1 点）各自达标 ⇒ PASS"
+         "（期望点数按标的自身周期；若回退成一个**全局常数分母**（如 6）⇒ 3 点与 1 点的标的被判红 ⇒ 本条红）",
+         _c4b_mix["status"] == "PASS", f"{_c4b_mix['status']}｜{_c4b_mix['detail'][:120]}"),
+        ("C4b★ 结算周期切换（8h→4h）：切换**前**的正常日不再判成 `3/6` ⇒ PASS"
+         "（回退成'该标的整窗一个众数'⇒ 8 个旧日被判红 ⇒ 本条红）",
+         _c4b_switch["status"] == "PASS", f"{_c4b_switch['status']}｜{_c4b_switch['detail'][:120]}"),
+        ("C4b★ 负例①：切换**之后**某天只剩 5 点 ⇒ 仍判 FAIL 且点名（收窄不是放宽）",
+         _c4b_switch_hole["status"] == "FAIL" and "SWUSDT" in _c4b_switch_hole["detail"],
+         f"{_c4b_switch_hole['status']}｜{_c4b_switch_hole['detail'][:120]}"),
+        ("C4b★ 负例②：1h 结算标的某天只剩 23 点 ⇒ FAIL（按 24 判，不是按 6 判）",
+         _c4b_h1_hole["status"] == "FAIL" and "H1USDT" in _c4b_h1_hole["detail"],
+         f"{_c4b_h1_hole['status']}｜{_c4b_h1_hole['detail'][:120]}"),
+    ]
+
     # ---- C10：资金费**标记价可用率**（2026-10-20，生产模式"资金费仍有很大缺漏"的本体判据）----
     # 为什么必须有它：C1/C3/C4b/C7 数的都是"**有没有行**"，而引擎 fail-closed 丢的是
     # "**行在但 mark_price 无效**" —— 修前全库 47.2% 的行属于这一类，所有日级/点级判据全绿。
@@ -3974,6 +4169,9 @@ def selftest() -> int:
     cases += _selftest_c13_cases()
     # C14（2026-10-27，DEF-20261026-21 判据②）：账本逐日行数 ↔ 库里实存（纯函数 + 内存库真 SQL）。
     cases += _selftest_c14_cases()
+    # C16（2026-10-29，DEF-20261029-05）：**逐日逐档标的覆盖率** —— 内存库里删掉某天某档 20% 行，
+    # 判据（宽限期过后）必须 FAIL 且点名那个 (档,日)；统计族同等对待；UTC 今天不算缺口。
+    cases += _selftest_c16_cases()
 
     bad = 0
     out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")

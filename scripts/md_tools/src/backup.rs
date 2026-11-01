@@ -2212,7 +2212,17 @@ pub fn cmd_snapshot(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "skipped_inflight_n": plan.skipped_inflight_n,
         "unreadable": plan.unreadable,
         "symlinks_skipped": plan.symlinks,
-        "restore": "把 <快照>/repo/* 回拷到 E:/A-data 即为该时刻整仓（七个 lake 全在 light 档内，无需重建）；skipped_big_dbs 现为空",
+        // 🔴 2026-11-01（DEF-20261030-05）：本字段是**写给恢复者看的指令**，旧文案
+        //    「七个 lake 全在 light 档内，无需重建」从 2026-10-17 起就**反了** ——
+        //    业务层 9 个 `ducklake*` 全在 `EXCLUDE_PREFIXES`（任何档都不进），
+        //    信它就会"恢复完以为齐了、其实业务层一行都没有"。现在按 `EXCLUDE_PREFIXES` 的口径写。
+        "restore": format!(
+            "把 <快照>/repo/* 与快照内 data/* 回拷到原路径即为该时刻的**资产层**\
+             （代码/文档/技能 + D 盘原始层与事实层）；业务层 {} 个 ducklake* 全在 EXCLUDE_PREFIXES \
+             ⇒ **任何档都不进**（老板 2026-10-17 令：可从原始层+事实层重建）⇒ 恢复后**必须重建业务层**；\
+             skipped_big_dbs 现为空",
+            LAKE_DIRS.len()
+        ),
     });
     fs::write(
         root.join(MANIFEST),
@@ -3495,6 +3505,25 @@ const LAKE_DIRS: &[(&str, &str)] = &[
     ("fut", "ducklake_fut"),
     ("bt", "ducklake_bt"),
 ];
+
+/// 锚点的**顶层维度**（`data_anchor()` 返回 JSON 的顶层键，顺序即人读输出顺序）。
+///
+/// 🔴 为什么要单列成常量（DEF-20261030-05）：`--help` 里曾写死「六 lake 快照水位」，
+/// 而锚点早已是 lake 水位 + 事实层 + 原始层细目 + 元数据。现在 `--help` 的「N 维 / 维度清单」
+/// 由本常量派生 ⇒ 增删维度只改这里 + `data_anchor()`，两处由单测 `anchor_dims_match_data_anchor`
+/// 对着 `data_anchor()` 的源码钉住（漏改当场红）。
+pub(crate) const ANCHOR_DIMS: &[&str] = &["lakes", "parquet_v2", "data", "fact_1min", "meta"];
+
+/// `--help` 用的锚点维度清单（派生自 [`ANCHOR_DIMS`]）。
+pub(crate) fn anchor_dims() -> Vec<&'static str> {
+    ANCHOR_DIMS.to_vec()
+}
+
+/// 锚点覆盖的 lake 键数 = [`LAKE_DIRS`] 的条目数（**含已退役但仍列出的 `bt`**：
+/// `lake_snapshot_stat` 对它返回 -1/-1，键仍在 JSON 里 ⇒ 数错会让"漏检 4 个键"复发）。
+pub(crate) fn anchor_lake_keys() -> usize {
+    LAKE_DIRS.len()
+}
 
 /// 读一个 lake catalog 的 (快照数, 最大 snapshot_id)；库不存在返回 (-1,-1)。
 /// DuckLake 的一切数据变更都会在 catalog 里留下新 snapshot → 这就是"数据层锚点"的原子。
@@ -5328,8 +5357,92 @@ mod tests {
         assert!(!is_excluded("_tmpX/y"));
     }
 
-    /// 🔴 **2026-10-28 P4.2：加密旧库改名成 `_old_ducklake_crypto_20261028` 后必须仍被排除**
-    /// （否则 38 GB 重复数据进快照；它是"旧库只读副本"，不是资产）。
+    /// 🔴 **DEF-20261030-05（2026-11-01）：9 个在役 `ducklake*` 必须逐条落在 `EXCLUDE_PREFIXES` 里**
+    /// —— 口径 = 老板 2026-10-17 令「业务层可从原始层+事实层重建 ⇒ 任何档都不进」。
+    ///
+    /// `--help` 曾写「七个 lake 全部随 light 档；full 现与 light 等同」，照它判恢复 = 恢复不出业务层。
+    /// 本测试把"声明"钉在"实现"上：`LAKE_DIRS`（锚点/帮助文案的 lake 清单）里**每一个非退役目录**
+    /// 都必须在 `EXCLUDE_PREFIXES` 里 —— 删掉任意一条（或加了新 lake 忘了排除）⇒ 当场红。
+    ///
+    /// 为什么按 `LAKE_DIRS` 而不按 `LAKES`：`EXCLUDE_PREFIXES` 的条目是**目录名**，
+    /// `LAKE_DIRS` 就是"lake 键 → 目录名"的注册表（crypto 换库到 v2 也在这张表上体现）。
+    #[test]
+    fn every_in_service_lake_dir_is_excluded_from_all_tiers() {
+        let mut checked = 0;
+        for (key, dir) in LAKE_DIRS {
+            if crate::RETIRED_LAKE_KEYS.contains(key) {
+                // 退役目录：允许它不在 EXCLUDE_PREFIXES 里（目录已删），但真列了也必须匹配自身
+                continue;
+            }
+            assert!(
+                is_excluded(dir),
+                "lake `{key}` 的目录 `{dir}` 不在 EXCLUDE_PREFIXES 里 —— \
+                 业务层不参与备份（老板 2026-10-17 令），漏登记 = 每份快照多拷几十 GB 且\
+                 与'恢复 = 回拷 + 重建业务层'的口径相反"
+            );
+            assert!(
+                is_excluded(&format!("{dir}/data/main/kline/x.parquet")),
+                "lake `{key}` 的**内部文件**没被排除：排除是前缀匹配，必须覆盖 {dir}/… "
+            );
+            checked += 1;
+        }
+        assert_eq!(
+            checked,
+            LAKE_DIRS.len() - crate::RETIRED_LAKE_KEYS.len(),
+            "在役 lake 数算错（LAKE_DIRS 里退役键集合与 RETIRED_BACKUP_LAKE_KEYS 不同步）"
+        );
+        // 反向：`--help` 里的"N 个 lake"必须等于这里数的在役数（两处同源）
+        assert_eq!(
+            anchor_lake_keys(),
+            LAKE_DIRS.len(),
+            "锚点覆盖的键数 = LAKE_DIRS 条目数（含退役键的 -1/-1 占位）"
+        );
+    }
+
+    /// 🔴 **DEF-20261030-05：锚点维度清单不许和 `data_anchor()` 的实际 JSON 顶层键漂开**。
+    ///
+    /// 为什么用源码文本断言而不是真跑 `data_anchor()`：它会递归扫 `D:\A-data\raw`（18 万文件）
+    /// + 10 个 lake catalog，秒级~十秒级 —— 放进单测会把 484 例的验证环拖慢，且依赖真实盘。
+    /// 文本断言足够抓住"加了维度没改常量 / 改了常量没加维度"这一族漂移（本单要修的就是这类）。
+    /// 变红方式：从 `ANCHOR_DIMS` 删一项（`--help` 少报一维）/ 在 `data_anchor()` 里加一项却没登记。
+    #[test]
+    fn anchor_dims_match_data_anchor() {
+        let src = include_str!("backup.rs");
+        let after = src
+            .split("fn data_anchor()")
+            .nth(1)
+            .expect("data_anchor() 不见了：锚点是 auto 备份的判据基础，不许删");
+        // 只取函数体：到下一个顶层 `\n}\n` 为止
+        let body = after.split("\n}\n").next().unwrap_or(after);
+        for dim in ANCHOR_DIMS {
+            assert!(
+                body.contains(&format!("\"{dim}\":")),
+                "ANCHOR_DIMS 里的维度 `{dim}` 不在 data_anchor() 的 JSON 里 —— \
+                 两处必须同源（--help 的『N 维』就是它们的条数）"
+            );
+        }
+        // 反向：`data_anchor()` 的**顶层键集合**必须与 `ANCHOR_DIMS` 逐值相等
+        //（防"加了维度忘登记"与"删了常量还在文档里"两个方向）。顶层键 = 8 空格缩进的 `"k":`。
+        let top: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("        \""))
+            .filter_map(|l| l.split_once("\":"))
+            .map(|(k, _)| k)
+            .collect();
+        assert!(
+            !top.is_empty(),
+            "没从 data_anchor() 里解析出任何顶层键（json! 的缩进变了？判据已失效，不许静默通过）"
+        );
+        let mut a = top.clone();
+        let mut b = ANCHOR_DIMS.to_vec();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(
+            a, b,
+            "data_anchor() 的顶层键与 ANCHOR_DIMS 不一致（--help 的『N 维』就是它们）"
+        );
+    }
+
     ///
     /// 同时钉死**在役 v2 目录也被排除** —— 换库时最容易漏的就是这条：`EXCLUDE_PREFIXES` 的匹配是
     /// `rel == p || rel.starts_with("{p}/")`，写 `ducklake_crypto` **匹配不到** `ducklake_crypto_v2/…`。

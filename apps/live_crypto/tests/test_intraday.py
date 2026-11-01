@@ -172,7 +172,9 @@ except RuntimeError:
 # ───────────────────── S5：intraday 档值 + env 只许更严 ─────────────────────
 print("=== S5 intraday 风控档 ===")
 li = R.RiskLimits.intraday_testnet()
-chk("intraday max_gross_ratio", li.max_gross_ratio, 3.80)
+# 🔴 2026-11-01 改（DEF-20261031-14）：3.80 → 1.60。3.80 配 `max_leverage=2.0` 数学上不可达
+#    （保证金×杠杆只有 2 倍权益）⇒ R_GROSS 永远拦不到单。1.60 = 在跑策略满配 1.55 + 余量。
+chk("intraday max_gross_ratio", li.max_gross_ratio, 1.60)
 chk("intraday max_leverage", li.max_leverage, 5.0)
 chk("intraday max_notional = 权益基数", li.max_notional, 10_000.0)
 chk("intraday 日亏阈值不放宽", li.daily_loss_halt, R.RiskLimits().daily_loss_halt)
@@ -180,10 +182,11 @@ chk("intraday 单日笔数不放宽", li.max_orders_per_day, R.RiskLimits().max_
 le = R.RiskLimits.from_env({"ADATA_RISK_PROFILE": "intraday",
                             "ADATA_RISK_MAX_GROSS": "5.0",
                             "ADATA_RISK_MAX_LEVERAGE": "10"})
-chk("env 放宽 gross 无效（取更严）", le.max_gross_ratio, 3.80)
+chk("env 放宽 gross 无效（取更严）", le.max_gross_ratio, 1.60)
 chk("env 放宽杠杆无效（取更严）", le.max_leverage, 5.0)
-le2 = R.RiskLimits.from_env({"ADATA_RISK_PROFILE": "intraday", "ADATA_RISK_MAX_GROSS": "2.0"})
-chk("env 收紧 gross 生效", le2.max_gross_ratio, 2.0)
+# 收紧必须用 **比缺省更小** 的值（缺省已从 3.80 降到 1.60，2.0 现在算"放宽"）
+le2 = R.RiskLimits.from_env({"ADATA_RISK_PROFILE": "intraday", "ADATA_RISK_MAX_GROSS": "1.2"})
+chk("env 收紧 gross 生效", le2.max_gross_ratio, 1.2)
 # 用缺省值做基准（老板 2026-10-28 把保守档杠杆缺省抬到 2）
 chk("conservative 档不被 intraday 污染",
     R.RiskLimits.from_env({}).max_leverage, R.RiskLimits().max_leverage)
@@ -519,18 +522,22 @@ try:
     chk("S12d 真亏一单不发", len(fake12b.orders), 0)
 
     # 敞口上限必须用**下单基数**（sizing 口径，与 executor 一致）—— 这是"三处必须一致"的机械判据：
-    # gross 15000 + 新单 1999.8 = 16999.8 > 3.8×4444 = 16887.2 ⇒ 必须拒；
-    # 若 AccountState 里塞回原始权益 5000（旧写法），上限 = 19000 ⇒ 会**错误放行**（本用例变红）。
+    # 2026-11-01 改（DEF-20261031-14）：gross 上限 3.8×4444=16887 → **1.6×4444=7110.4**。
+    # 判别窗口随之变了，所以持仓标记价从 15000 改 **5500**：
+    #   gross 5500 + 新单 1999.8 = 7499.8
+    #     · 用 sizing 基数 4444 ⇒ 上限 7110.4 ⇒ **7499.8 > 上限 ⇒ 必须拒**（本断言）
+    #     · 若塞回原始权益 5000 ⇒ 上限 8000 ⇒ 7499.8 < 8000 ⇒ **会错误放行**（本用例变红）
+    # 两边都拒的写法（如旧 15000）在新上限下失去判别力 —— 这是这次改数值时必须一起改的原因。
     tmp12c = Path(tempfile.mkdtemp(prefix="intraday_basis_c_"))
     led12c = I.led_mod.Ledger(tmp12c / "ledger.duckdb")
     fake12c = FakeClient({"AAAUSDT": 97.0}, equity=5_000.0)
     fake12c.position_risk = lambda: [{"symbol": "BBBUSDT", "positionAmt": "1",
-                                      "markPrice": "15000", "leverage": "3"}]
+                                      "markPrice": "5500", "leverage": "3"}]
     r12c = I.run_round(env="testnet", dry_run=False, state=tmp12c,
                        bars_override={"AAAUSDT": bars40[:31]}, spec_override=SPEC,
                        ledger_obj=led12c, client=fake12c, reconcile_on=False,
                        now_ms=bars40[30]["ct"] + 1000)
-    chk("S12e 敞口上限按 sizing 基数算（16999.8 > 3.8×4444 ⇒ GROSS_EXCEEDED）",
+    chk("S12e 敞口上限按 sizing 基数算（7499.8 > 1.6×4444 ⇒ GROSS_EXCEEDED）",
         [e.get("rejected") for e in r12c["entries"] if e.get("rejected")], ["GROSS_EXCEEDED"])
 finally:
     if _old_cap is None:

@@ -142,6 +142,8 @@ def peek(state_dir: Any = None) -> dict:
         out["present"] = True
         out["doc"] = doc
         out["resolved"] = str(validate(doc, state_dir=state_dir))
+        # DEF-20261028-09：指针有没有绑"被准入的那一版 sha"（**只报不拦**，见 admission_binding）
+        out["binding"] = admission_binding(doc)
         out["ok"] = True
         out["state"] = "指针生效"
     except PointerError as e:
@@ -153,11 +155,53 @@ def peek(state_dir: Any = None) -> dict:
     return out
 
 
+def admission_binding(doc: dict | None) -> dict:
+    """从指针的 `gates` 里取**被准入的那一版 sha**（DEF-20261028-09）。
+
+    返回 `{"bound", "admitted_sha256", "run_sha256", "matches_pointer_sha", "waived"}`：
+
+    * `bound`：指针里**有没有** sha 绑定（老指针没有 ⇒ False，**不据此拒启动** ——
+      对存量部署 fail-closed 会造成"重启即停机"，那比缺陷更坏；升级路径 = 下次部署自动写入）；
+    * `matches_pointer_sha`：被准入的 sha 与指针记的 `sha256`（= 真正要跑的那份字节）是否一致。
+    """
+    doc = doc or {}
+    gates = doc.get("gates") or {}
+    adm = gates.get("G2 准入") or gates.get("admission") or {}
+    b = adm.get("binding") or {}
+    admitted = (str(b.get("file_sha256") or "").strip()
+                or str(doc.get("admitted_sha256") or "").strip())
+    run_sha = str(b.get("run_sha256") or "").strip()
+    ptr_sha = str(doc.get("sha256") or "").strip()
+    return {"bound": bool(admitted),
+            "admitted_sha256": admitted or None,
+            "admitted_sha8": (admitted[:8] if admitted else None),
+            "run_sha256": run_sha or None,
+            "matches_pointer_sha": (None if not admitted or not ptr_sha else admitted == ptr_sha),
+            "waived": bool(doc.get("waiver")) or bool(adm.get("waiver"))}
+
+
 def write_pointer(doc: dict, *, state_dir: Any = None) -> Path:
-    """原子写指针（`.tmp` + `os.replace`；绝不文本模式截断式写，见已知陷阱 8）。"""
+    """原子写指针（`.tmp` + `os.replace`；绝不文本模式截断式写，见已知陷阱 8）。
+
+    🔴 DEF-20261028-09（2026-11-01）：**准入证据必须与要部署的字节同版**。
+    两条规则（只作用于**部署链路**，不影响读路径 —— 存量指针照旧可读可跑）：
+
+    1. 指针自动记下 `admitted_sha256`（提准入那道闸门的 `binding.file_sha256`），
+       让"这一版是被哪个 sha 的证据准入的"成为**指针自带的事实**，而不是日志里的一句话；
+    2. 若准入闸门报了 `binding.match is False`（证据不是这一版）**且没有 waiver** ⇒
+       **拒绝写指针**（= 拒绝这次部署）。
+    """
     out = dict(doc)
     out["schema"] = SCHEMA                      # schema 由本模块补，调用方不用记（先补再校验）
     out.setdefault("deployed_at", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    b = admission_binding(out)
+    if b["bound"] and not out.get("admitted_sha256"):
+        out["admitted_sha256"] = b["admitted_sha256"]
+    if b["matches_pointer_sha"] is False and not b["waived"]:
+        raise PointerError(
+            f"拒绝写指针：准入证据的 sha256 {str(b['admitted_sha256'])[:16]}… "
+            f"≠ 待部署文件 sha256 {str(out.get('sha256'))[:16]}…"
+            f"（回测产物不是这一版 ⇒ 先重跑本版回测；确要越过请走 --force 记 waiver）")
     miss = [k for k in REQUIRED if not str(out.get(k) or "").strip()]
     if miss:
         raise PointerError(f"写指针缺字段 {miss}")
@@ -212,10 +256,16 @@ def _human(d: dict) -> str:
             f"模式 {doc.get('mode')}｜sha8 {str(doc.get('sha256'))[:8]}",
             f"  文件 {d['resolved']}", f"  部署于 {doc.get('deployed_at')} by {doc.get('by')}"]
     if g:
-        adm = g.get("admission") or {}
-        par = g.get("parity") or {}
+        adm = g.get("admission") or g.get("G2 准入") or {}
+        par = g.get("parity") or g.get("G4 窗口 parity") or {}
         bits.append(f"  闸门：准入={adm.get('verdict')}｜窗口={g.get('window')}｜"
                     f"parity={par.get('ok')}")
+    b = d.get("binding") or {}
+    if b.get("bound"):
+        bits.append(f"  准入绑定 sha8 {b.get('admitted_sha8')}"
+                    f"｜与被部署字节{'一致' if b.get('matches_pointer_sha') else '**不一致**'}")
+    else:
+        bits.append("  准入绑定 —（老指针没记被准入的 sha；下次 deploy-strategy 自动补上）")
     if doc.get("waiver"):
         bits.append(f"  ⚠️ 带豁免：{doc['waiver']}")
     return "\n".join(bits)

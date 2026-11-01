@@ -1024,6 +1024,57 @@ class UmClient(HttpClient):
         pairs = [("symbol", symbol)] if symbol else []
         return self._request("GET", "/fapi/v2/positionRisk", pairs)
 
+    def income(self, *, symbol: str | None = None, income_type: str | None = None,
+               start_ms: int | None = None, end_ms: int | None = None,
+               limit: int = 1000, max_pages: int = 200) -> list:
+        """资金流水（`GET /fapi/v1/income`）—— **资金费**就在这里。
+
+        ## 为什么必须有它（DEF-20261031-15，2026-11-01）
+
+        实盘台账此前**不计资金费**（`funding` 恒 0），而回测按真实费率表计（2026 窗口 −5,543 U）。
+        没有这个端点就拉不到 `FUNDING_FEE` 流水，两边口径永远对不上。
+        `income_type="FUNDING_FEE"` 只取资金费；不传则返回全部类型（含 `COMMISSION` / `TRANSFER`）。
+
+        ## 分页
+
+        官方限制与 `userTrades` 同款（≤7 天窗口、单次 ≤1000）。这里按时间滑窗**逐段取满**再拼，
+        停在"某段返回 < limit"或滑到 `end_ms`；`max_pages` 是死循环保护（不静默截断：
+        触顶时**抛** `UmConfigError`，让调用方知道数据不全）。
+
+        ⚠️ 返回的是**交易所原样行**（`incomeType` / `income` / `asset` / `time` / `tranId` / `symbol`），
+        不做单位换算 —— 换算/去重是 `ledger.record_funding` 的事。
+        """
+        if limit < 1 or limit > 1000:
+            raise UmConfigError(f"income.limit 必须在 1..1000（收到 {limit}）")
+        end = int(end_ms if end_ms is not None else time.time() * 1000)
+        start = int(start_ms if start_ms is not None else end - USER_TRADES_MAX_WINDOW_MS)
+        if start > end:
+            raise UmConfigError(f"start_ms({start}) > end_ms({end})")
+        out: list = []
+        cur = start
+        pages = 0
+        while cur <= end:
+            pages += 1
+            if pages > max_pages:
+                raise UmConfigError(
+                    f"income 分页触顶（{max_pages} 段，已取 {len(out)} 行）—— "
+                    f"窗口 [{start},{end}] 太大或资金费太密，请缩小窗口")
+            seg_end = min(cur + USER_TRADES_MAX_WINDOW_MS, end)
+            pairs: list[tuple[str, Any]] = []
+            if symbol:
+                pairs.append(("symbol", symbol))
+            if income_type:
+                pairs.append(("incomeType", income_type))
+            pairs += [("startTime", cur), ("endTime", seg_end), ("limit", int(limit))]
+            rows = self._request("GET", "/fapi/v1/income", pairs) or []
+            out.extend(rows)
+            if len(rows) < limit:
+                cur = seg_end + 1              # 本段取完，滑到下一段
+            else:
+                last = int(rows[-1].get("time") or seg_end)
+                cur = max(last, cur) + 1       # 段内可能还有 ⇒ 从最后一条之后接着取
+        return out
+
     def open_orders(self, symbol: str | None = None) -> list:
         pairs = [("symbol", symbol)] if symbol else []
         return self._request("GET", "/fapi/v1/openOrders", pairs)

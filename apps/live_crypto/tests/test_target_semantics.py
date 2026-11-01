@@ -105,7 +105,14 @@ def test_signed_exposure():
                         price_of=PX, limits=LIM)
     p = orders(plans)[0]
     chk("B1 0.6→0.2 是 SELL", p["side"], "SELL")
-    chk("B2 部分减仓**不是** reduce_only（交易所语义：还有仓）", p["reduce_only"], False)
+    # 🔴 2026-11-01 改（DEF-20261031-07）：本条原期望是 `False`（"部分减仓不带 reduceOnly"），
+    #    那正是缺陷本身 —— 部分减仓产出普通 SELL，仓位若在"计划→下单"之间被外部缩小
+    #    （另一引擎 / 手动平仓 / 部分成交）就会**反手开空**（纯多头系统里最坏形态）。
+    #    生产实证 `20261031-MASKUSDT-112500-1 SELL 75.0 reduce_only=False`。
+    #    ⚠️ 与 B3 的分工：`exposure_delta` 是"敞口方向"（风控判据，不变），
+    #    `reduce_only` 只是**交易所下单标志** —— 两者不再绑在一起。
+    chk("B2 部分减仓**带** reduce_only（2026-11-01 起；旧期望 False 已废）",
+        p["reduce_only"], True)
     chk("B3 但敞口变化是负的（−4000）", p["exposure_delta"], -6000.0 + 2000.0)
 
     plans = plan_orders({"BTCUSDT": 0.9}, equity=EQUITY, positions=POS,
@@ -169,8 +176,13 @@ def test_guard_profile_single_source():
         chk("D1 intraday 档 + live ⇒ raise", "raise", "raise")
 
     lim = R.load_limits_for_trading("testnet", "intraday")
-    chk("D2 intraday 档 + testnet ⇒ 放行且拿到 5x 档", (lim.max_leverage, lim.max_gross_ratio),
-        (5.0, 3.80))
+    # 🔴 2026-11-01 改（DEF-20261031-14）：gross 上限从 3.80 降到 **1.60**。
+    #    理由：3.80 配 `max_leverage=2.0` 时**数学上不可达**（保证金×杠杆就 2.0 倍权益），
+    #    ⇒ R_GROSS 永远拦不到单，真实约束落到交易所 -2019（记 failed 不计 rejected），
+    #    "风控拦住了多少单"长期为 0。1.60 = 在跑策略 `crypto_magic_r1_b` 满配 1.55 + 余量。
+    #    `max_leverage` 不动（5.0 是这一档的杠杆上限，labor 由 validate() 保证不越界）。
+    chk("D2 intraday 档 + testnet ⇒ 放行且拿到可达的 gross 上限",
+        (lim.max_leverage, lim.max_gross_ratio), (5.0, 1.60))
 
     lim = R.load_limits_for_trading("live", "conservative")
     chk("D3 conservative 档 + live ⇒ 放行（保守档不受限）",

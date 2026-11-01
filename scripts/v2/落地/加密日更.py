@@ -4067,6 +4067,37 @@ def main(argv: list) -> int:
     else:
         log(f"原始层：{http.raw_files} 份文件 / {http.raw_written} 个分片（源原样字节）")
 
+    # 🔴 2026-11-01（`DEF-20261029-03` / `-04` 验收②）：**切窗丢/截必须计数 + 点名**。
+    #    起因：`unit_windows` 里三条 `continue`（partial / e<=s / 无 endTime）原来是**静默通道**
+    #    —— 实测 `taker_ratio` 10-21 丢 524/525、10-22 丢 524/524、10-23 丢 521/524，
+    #    一天 200~400 只标的的分片凭空消失，而**没有任何一行日志**。
+    #    `partial` 的语义 = "原始层明示字节不全"（要重取）；`cover_end_le_start` = "这份字节
+    #    真的回答不了这个窗口"；`truncated` = "答得出一部分但答不满" ⇒ **needs_refetch**。
+    if from_raw or hasattr(http, "window_report"):
+        try:
+            _wr = http.window_report()
+        except AttributeError:
+            _wr = None
+        if _wr:
+            summary["window_report"] = _wr
+            if _wr["dropped"]:
+                log(f"⚠️ 切窗丢弃 {_wr['dropped']} 个原始层分片"
+                    f"（{_wr['idents']} 只标的；原因 {_wr['reasons']}）—— **不是 0，是记账**：")
+                for _why, _smp in (_wr.get("samples") or {}).items():
+                    for _s in _smp[:2]:
+                        log(f"    - {_why}｜{_s['ident']} @目录 {_s['dir']}"
+                            f"｜窗口 {CS.ms_to_dt(_s['startTime']) if _s['startTime'] else '?'}"
+                            f"~{CS.ms_to_dt(_s['endTime']) if _s['endTime'] else '?'}"
+                            f"｜cover_end={CS.ms_to_dt(_s['cover_end']) if _s['cover_end'] else None}")
+                log("    ⇒ 处置：`partial` 与 `cover_end_le_start` 都要**重取该日字节**"
+                    "（`--raw-only --force-days <日>`），再 `--from-raw` 同窗口回放")
+            if _wr["truncated"]:
+                log(f"⚠️ 切窗截短 {_wr['truncated']} 个分片（落层早于窗口收线 ⇒ 只答得出一部分）"
+                    f"= **needs_refetch**（该日尾部要靠重取补齐；不是丢数据，也不许静默）：")
+                for _s in (_wr.get("truncated_samples") or [])[:3]:
+                    log(f"    - {_s['ident']} @目录 {_s['dir']}｜实答到 "
+                        f"{CS.ms_to_dt(_s['e'])}，请求到 {CS.ms_to_dt(_s['e_req'])}")
+
     # `--from-raw` 的**缺原始层点名**：必须显式、可数、可处置（不许"跑完了但少了几段"）
     _raw_missing = 0
     if from_raw:

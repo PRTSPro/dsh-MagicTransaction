@@ -318,7 +318,7 @@ def t_idempotency() -> None:
     check_eq("(c) dedupe=duplicate_cid", res.dedupe, "duplicate_cid")
 
     # (d) 两次都不明 ⇒ fail-closed 抛 UmUnknownOutcome（不猜成功）
-    c, fs = make_client([ConnectionResetError("reset"), 
+    c, fs = make_client([ConnectionResetError("reset"),
                          FakeResp(400, {"code": -2013, "msg": "Order does not exist."}),
                          ConnectionResetError("reset again")])
     err = check_raises("(d) 连续不明 ⇒ UmUnknownOutcome", um.UmUnknownOutcome,
@@ -544,8 +544,14 @@ def t_reconcile() -> None:
     l = base_local()
     l["orders"][0]["client_order_id"] = "AD-LOCAL-ONLY"
     l["orders"][0]["exchange_order_id"] = 222
+    # 🔴 成交两侧的 orderId 必须跟着改（DEF-20261031-06 起 orders 维度多了
+    #    「交易所成交的 orderId 必须在本地 orders 里有下单意向」这条判据）：
+    #    只改 orders 一侧会造出"成交 111 / 订单 222"的人为不一致，
+    #    那条新判据会额外命中 EXTRA_ORDER，与本次要验的 MISSING_ORDER 混在一起。
+    l["trades"][0]["exchange_order_id"] = 222
     e = base_exchange()
     e["orders"] = []
+    e["trades"][0]["orderId"] = 222
     got = only("MISSING_ORDER", l, e)
     check_eq("① 缺单：只判 MISSING_ORDER", got, [rc.KIND_MISSING_ORDER])
 

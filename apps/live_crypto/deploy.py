@@ -51,8 +51,13 @@ def _need_for(spec: dict) -> dict:
                                  bucket_4h=(spec.get("mode") == "layer_event"))
 
 
-def gate_contract(path: Any) -> dict:
-    """G1：契约可载入 + 周期受支持 + 需求算得出。"""
+def gate_contract(path: Any, *, engine: str | None = None) -> dict:
+    """G1：契约可载入 + 周期受支持 + 需求算得出 + **引擎能承载策略的腿**。
+
+    `engine`：缺省取 `ADATA_CRYPTO_MODE` 对应的引擎口径（`intraday.engine_mode()`）——
+    部署闸门必须与**这台机器真会跑的引擎**同一口径，否则"部署通过、跑起来只有一条腿"
+    （DEF-20261031-11 的最坏形态）。
+    """
     from . import bars_cache                                   # noqa: PLC0415
     from .intraday import load_spec                            # noqa: PLC0415
 
@@ -65,10 +70,18 @@ def gate_contract(path: Any) -> dict:
         return {"id": "G1 契约", "ok": False,
                 "detail": f"周期 {iv!r} 不在实盘支持集 {sorted(bars_cache.INTERVAL_MS)}"}
     need = _need_for(spec)
-    return {"id": "G1 契约", "ok": True, "spec": spec, "need": need,
+    # 🔴 引擎 × 腿数（DEF-20261031-11）：部署前就得拒，别等跑起来才发现少了两条腿
+    from . import intraday as _I                               # noqa: PLC0415
+
+    eng = engine or _I.MODE_TO_ENGINE.get(_I.engine_mode(), _I.engine_mode())
+    legs = _I.engine_can_carry(spec.get("params") or {}, engine=eng)
+    if not legs["ok"]:
+        return {"id": "G1 契约", "ok": False, "spec": spec, "need": need, "legs": legs,
+                "detail": legs["detail"]}
+    return {"id": "G1 契约", "ok": True, "spec": spec, "need": need, "legs": legs,
             "detail": (f"{spec.get('name')}｜{len(spec.get('symbols') or [])} 只｜"
                        f"{spec.get('mode')}｜周期 {iv}｜窗口需求 {need['criterion']}"
-                       f"（{need['source']}）")}
+                       f"（{need['source']}）｜引擎 {eng} 腿匹配")}
 
 
 def gate_interval(spec: dict, *, engine_intervals: list[str] | None = None) -> dict:
@@ -86,19 +99,32 @@ def gate_interval(spec: dict, *, engine_intervals: list[str] | None = None) -> d
                        f"（用别的周期喂它 = 信号必然与回测不同）")}
 
 
-def gate_admission(name: str, *, force: bool = False, report_root: Any = None) -> dict:
-    """G2：老板三条合格线。`unknown`（取不到数）同样按不通过处理。"""
+def gate_admission(name: str, *, force: bool = False, report_root: Any = None,
+                   strategy_file: Any = None) -> dict:
+    """G2：老板三条合格线。`unknown`（取不到数）同样按不通过处理。
+
+    🔴 `strategy_file`（DEF-20261028-09，2026-11-01）：**准入证据必须属于待部署的那一版**。
+    给了就按文件 `sha256` 去匹配回测产物里的 `run.json.strategy_sha256`；
+    「有回测但不是这一版」⇒ `verdict="fail"`，只能 `--force` 显式越过（并写 waiver + 记下两个 sha）。
+    """
     from . import admission as adm                             # noqa: PLC0415
 
-    r = adm.evaluate(name, root=Path(report_root) if report_root else None)
+    r = adm.evaluate(name, root=Path(report_root) if report_root else None,
+                     strategy_file=strategy_file)
     ok = r["verdict"] == "pass"
+    binding = r.get("binding") or {}
     return {"id": "G2 准入", "ok": ok or force, "verdict": r["verdict"],
             "readings": r.get("readings"), "reasons": r.get("reasons"),
             "source": r.get("source"), "alpha": r.get("alpha"),
+            "binding": binding,
+            "evidence_census": r.get("evidence_census"),
             "waiver": (None if ok else {"forced": True, "verdict": r["verdict"],
                                         "reasons": r.get("reasons"),
+                                        "binding": binding,
                                         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}),
             "detail": (f"三条合格线 {r['verdict'].upper()}"
+                       + (f"｜证据 sha {binding.get('file_sha8')}"
+                          if binding.get("file_sha8") else "")
                        + ("（--force 越过，已记录 waiver）" if (force and not ok) else ""))}
 
 
@@ -260,18 +286,20 @@ def load_research_bars(symbols: list[str], interval: str, n_bars: int,
 def build_plan(strategy_file: Any, *, force: bool = False, skip_parity: bool = False,
                bars_df: Any = None, cache_bars: int | None = None, long_bars: int | None = None,
                engine_intervals: list[str] | None = None, report_root: Any = None,
-               work_dir: Any = None) -> dict:
+               work_dir: Any = None, engine: str | None = None) -> dict:
     """跑全部闸门 → `{allowed, gates, spec, need, sha256, blocked_by}`。"""
     from . import bars_cache                                   # noqa: PLC0415
 
-    g1 = gate_contract(strategy_file)
+    g1 = gate_contract(strategy_file, engine=engine)
     gates = [g1]
     if not g1["ok"]:
         return {"allowed": False, "gates": gates, "blocked_by": g1["id"],
                 "spec": None, "need": None, "sha256": sha256_of(strategy_file),
                 "detail": g1["detail"]}
     spec, need = g1["spec"], g1["need"]
-    g2 = gate_admission(str(spec.get("name")), force=force, report_root=report_root)
+    # 🔴 把**待部署文件的 sha256** 传下去：G2 只认"这一版"的回测证据（DEF-20261028-09）
+    g2 = gate_admission(str(spec.get("name")), force=force, report_root=report_root,
+                        strategy_file=strategy_file)
     g3 = gate_interval(spec, engine_intervals=engine_intervals)
     keep = int(cache_bars or (bars_cache.KEEP_DAYS * bars_cache.bars_per_day(int(need["bar_ms"]))))
     if skip_parity:

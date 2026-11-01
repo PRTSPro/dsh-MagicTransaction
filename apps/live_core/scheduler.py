@@ -140,6 +140,30 @@ def _ashare_tick(st: Path, dry: bool) -> None:
     _run(cmd, st, "ashare.daily", timeout=3600.0)
 
 
+def _guarded(st: Path, key: str, fn):
+    """在**引擎级单飞锁**里跑一轮（DEF-20261031-13 第 ③ 条）。
+
+    为什么需要（2026-10-31 实测）：`/state/crypto/magic_rounds.jsonl` 里 15:36:46 有一条
+    `dry=true`，而同一 state 的 `scheduler.log` 里 `dry-run` 出现 **0 次**
+    ⇒ 有**外部进程**在 `ADATA_CRYPTO_EXEC=on` 的环境里对同一 `/state` 跑过 magic 轮。
+    这次是 dry，**非 dry 就会真下单**（cid 幂等只挡"同一根 bar 重复"，挡不住"两个进程各算各的"）。
+
+    `_acquire_lock`（调度器自身单飞）管不到"有人 `docker exec` 手工再起一轮"，
+    所以引擎级要再加一道：抢不到锁 ⇒ **本轮不跑**（不是排队等 —— 等待会让容器看起来像停了）。
+
+    返回 `fn()` 的结果；抢不到锁返回 `None` 并把原因写进 `_LAST_ROUND`。
+    """
+    from live_core.state_lock import LockHeld, single_flight   # noqa: PLC0415
+
+    try:
+        with single_flight(st, key=key, tag=f"{key}-round"):
+            return fn()
+    except LockHeld as e:
+        _log(st, f"[{key}] 单飞锁拒绝本轮：{e}")
+        _LAST_ROUND.update(ok=False, reason=f"单飞锁：{str(e)[:120]}")
+        return None
+
+
 def _crypto_intraday_tick(st: Path, dry: bool) -> None:
     """**5m 事件策略**一轮（`ADATA_CRYPTO_MODE=intraday`，2026-10-24 新增）。
 
@@ -151,14 +175,15 @@ def _crypto_intraday_tick(st: Path, dry: bool) -> None:
     安全边界：
     1. `ADATA_CRYPTO_EXEC != on` ⇒ 引擎只算不下单（`exec_on` 在引擎里读同一个变量）；
     2. 风控档 `intraday` 由 `risk.guard_profile()` 卡成 **testnet-only**（live 直接 raise）；
-    3. 子进程 + 超时：一轮异常/卡死不拖垮调度器（下次敲门重试）。
+    3. 子进程 + 超时：一轮异常/卡死不拖垮调度器（下次敲门重试）；
+    4. **引擎级单飞锁**（`_guarded`）：同一 `/state` 只允许一轮在跑。
     """
     py = os.environ.get("ADATA_PY") or sys.executable
     cmd = [py, "-m", "live_crypto.intraday",
            "--env", os.environ.get("BINANCE_ENV", "testnet")]
     if dry:
         cmd.append("--dry-run")
-    _run(cmd, st, "crypto.intraday", timeout=240.0)
+    _guarded(st, "intraday", lambda: _run(cmd, st, "crypto.intraday", timeout=240.0))
 
 
 def _crypto_magic_tick(st: Path, dry: bool) -> None:
@@ -183,7 +208,9 @@ def _crypto_magic_tick(st: Path, dry: bool) -> None:
     #    引擎自己解析即可（子进程继承同一份 env 与 state 目录）。
     if dry:
         cmd.append("--dry-run")
-    rc = _run(cmd, st, "crypto.magic", timeout=300.0)
+    rc = _guarded(st, "magic", lambda: _run(cmd, st, "crypto.magic", timeout=300.0))
+    if rc is None:                       # 单飞锁拒绝本轮（另一轮在跑）⇒ 不覆盖 _LAST_ROUND
+        return
     # 子进程的 rc 必须进 `_LAST_ROUND`，否则 `--once-strict` 在 magic 模式下永远"没有 ok 判据"
     # （那会看起来像通过 —— 比红更坏）。
     _LAST_ROUND.update(ok=(rc == 0), reason=(f"magic rc={rc}" if rc else ""))
@@ -236,7 +263,16 @@ def _crypto_tick(st: Path, dry: bool) -> None:
     elif did_exec_today:
         _log(st, f"[crypto] {utc_date} 已完成调仓（日频，不重复下单）")
     try:
-        res = crypto_tick.run_tick(env=env, dry_run=(dry or not exec_on or did_exec_today))
+        # 🔴 引擎级单飞锁（DEF-20261031-13）：`run_tick` 是**进程内**跑的，
+        #    锁在 try 之外就无法覆盖整轮；这里用上下文管理器包住整个调仓动作。
+        from live_core.state_lock import LockHeld, single_flight   # noqa: PLC0415
+
+        with single_flight(st, key="daily", tag="daily-round"):
+            res = crypto_tick.run_tick(env=env, dry_run=(dry or not exec_on or did_exec_today))
+    except LockHeld as e:
+        _log(st, f"[crypto] 单飞锁拒绝本轮：{e}")
+        _LAST_ROUND.update(ok=False, reason=f"单飞锁：{str(e)[:120]}")
+        return
     except Exception as e:                                  # noqa: BLE001 —— 不许杀调度器
         _LAST_ROUND.update(ok=False, reason=f"{type(e).__name__}: {str(e)[:120]}")
         _log(st, f"[crypto] tick 异常 {type(e).__name__}: {str(e)[:200]}")

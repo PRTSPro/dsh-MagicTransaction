@@ -82,6 +82,179 @@ BAR_MS = dict(bars_cache.INTERVAL_MS)
 DEFAULT_STRATEGY_REL = "apps/strategy/examples/crypto/crypto_panic_rev_5m_2layer.py"
 
 
+# ───────────────────── 引擎能力面：这台引擎能承载策略的哪几条腿 ─────────────────────
+#
+# ## 为什么需要这张表（DEF-20261031-11，2026-11-01）
+#
+# `load_spec()` 是**契约解析器**（谁都能调），它对"策略声明了几条腿"**从不表态** ——
+# 于是把 `crypto_magic_r1_b`（恐慌 + 布林上轨 + 布林下轨 = 三条腿）喂给本模块（5m **事件制**，
+# 只实现了恐慌两腿的 sl/trail/expiry 生命周期）时：**不报错、日志全绿、成交照常**，
+# 但布林两条腿的仓位**一个都不会开**。2026-10-27 真的踩过一次（靠人工发现）。
+# ⇒ 本模块显式声明"我能跑哪几条腿"，并在**引擎入口**（`run_round`/`main`）fail-closed。
+#
+# ## 判据口径
+#
+# * **腿** = 策略 `params` 里的一组同名前缀参数（`<leg>_<suffix>`）或一个 `<leg>_en` 开关；
+# * 引擎能承载的腿 = `ENGINE_CAPABILITIES[<引擎>]`（`None` = 不限制，腿交给策略 SQL 自己算）；
+# * **双向** fail-closed：
+#   - 策略声明了引擎没有的腿 ⇒ 拒跑（引擎会**静默丢掉**它们）；
+#   - 引擎会跑的腿而策略**关掉了**（`<leg>_en=0`，含 `panic_en=0` 关掉恐慌两腿）⇒ 同样拒跑
+#     （引擎会**静默多跑**策略不想要的东西）—— 这条是反方向，同样致命，别只防一边。
+
+#: 本模块的引擎标识（`layer_event` = 5m 事件制：每笔自带 sl/trail/expiry 生命周期）
+ENGINE = "layer_event"
+
+#: 引擎 → 能承载的腿。**唯一能力表**：`preflight`（P10）与 `deploy`（G1）都读这一份。
+#: `None` = 不限制（目标权重制 `magic` / 日频 `tick` 都是"跑策略自己的 SQL，腿由策略决定"）。
+ENGINE_CAPABILITIES: dict[str, tuple[str, ...] | None] = {
+    "layer_event": ("majors", "alts"),     # 5m 事件制（本模块）：只有恐慌两腿有代码
+    "target_weight": None,                 # 目标权重制（magic.py / tick.py）：腿由策略 SQL 决定
+}
+
+#: `ADATA_CRYPTO_MODE` → 引擎口径（与 `live_core.scheduler._crypto_tick` 的分派**同源**）
+MODE_TO_ENGINE: dict[str, str] = {
+    "intraday": "layer_event",   # python -m live_crypto.intraday
+    "magic": "target_weight",    # python -m live_crypto.magic
+    "daily": "target_weight",    # live_crypto.tick（日频目标权重）
+}
+
+#: 已知腿 → 它的参数后缀。用来从 `params` **静态**识别"策略声明了几条腿"。
+#: 加新腿时在这里加一行即可；`<leg>_en` 开关会被自动识别（不必登记）。
+KNOWN_LEGS: dict[str, tuple[str, ...]] = {
+    "majors": ("drop_thr", "bb_w", "bb_k", "hold_bars", "hold_min", "sl", "arm", "trail",
+               "lev", "weight", "cap", "tp", "r5_thr", "r15_thr", "r60_thr", "r5_min",
+               "rpos_min", "green_only", "ff_bar", "trail_basis", "sl_on"),
+    "alts": ("drop_thr", "bb_w", "bb_k", "hold_bars", "hold_min", "sl", "arm", "trail",
+             "lev", "weight", "cap", "tp", "r5_thr", "r15_thr", "r60_thr", "r5_min",
+             "rpos_min", "green_only", "ff_bar", "trail_basis", "sl_on"),
+    "ub": ("thr", "hold", "exit_ma20", "w", "cap", "max_bars"),
+    "lb": ("thr", "w", "cap", "max_bars"),
+    "tr": ("thr", "w", "prio", "long_only"),
+    "sh": ("w", "cap", "hold_bars", "sl", "tp", "lev", "trend_ma", "rally_ret", "rally_win",
+           "min_qv", "min_age_bars", "prio", "lev_hi", "lev_hi_qv"),
+}
+#: 名字像腿、其实是"某几条腿的总开关"的 `*_en` —— `panic_en` 管的是 **majors + alts 两腿**。
+LEG_FLAG_NOT_A_LEG: tuple[str, ...] = ("panic",)
+
+
+class EngineCannotCarryStrategy(RuntimeError):
+    """策略声明的腿与引擎能力面不匹配 —— **fail-closed**，不许"能跑多少跑多少"。
+
+    继承 `RuntimeError`（不是 `ValueError`）是为了与 `risk.guard_profile()` 的 fail-closed
+    走**同一条** CLI 出口：`main()` 把它渲染成 `REJECTED` + rc=1，而不是笼统的 rc=3 未分类错误。
+    """
+
+
+def engine_mode() -> str:
+    """当前容器/进程声明的引擎模式（`ADATA_CRYPTO_MODE`，缺省 `daily`）。"""
+    return (os.environ.get("ADATA_CRYPTO_MODE") or "daily").strip().lower()
+
+
+def engine_legs_supported(mode: str | None = None) -> tuple[str, ...] | None:
+    """某个 `ADATA_CRYPTO_MODE` 支持的腿；`None` = 不限制；`()` = 一条都不支持（未知模式）。"""
+    eng = MODE_TO_ENGINE.get((mode if mode is not None else engine_mode()).strip().lower())
+    if eng is None:
+        return ()
+    return ENGINE_CAPABILITIES.get(eng)
+
+
+def _flag_on(v: Any) -> bool:
+    """`0/1`、`"0"/"1"`、`True/False` 都能读；读不懂按**开**（fail-closed：宁可拦下）。"""
+    if isinstance(v, bool):
+        return v
+    try:
+        return bool(int(float(v)))
+    except (TypeError, ValueError):
+        return True
+
+
+def declared_legs(prm: dict | None) -> dict[str, dict]:
+    """从策略 `params` **静态**识别它声明了几条腿（不跑策略 SQL、不猜）。
+
+    返回 `{leg: {"enabled": bool, "evidence": [参数名…]}}`。两条识别路径：
+    ① `<leg>_en` 显式开关（**未来加腿只要写一个 `xxx_en` 就会被识别**，不必改本模块）；
+    ② `KNOWN_LEGS` 登记的参数后缀（`majors`/`alts` 没有 `_en`，靠 `majors` 名单 + `majors_*`）。
+
+    ⚠️ `panic_en` **不算一条腿**（它是 majors+alts 的总开关，见 `LEG_FLAG_NOT_A_LEG`）——
+    但它关掉时会经 `enabled` 体现到 majors/alts 上，见 `engine_can_carry`。
+    """
+    p = prm or {}
+    legs: dict[str, dict] = {}
+
+    def _touch(leg: str) -> dict:
+        return legs.setdefault(leg, {"enabled": True, "evidence": [], "switch": None})
+
+    for k, v in p.items():
+        if k.endswith("_en") and len(k) > 3:
+            leg = k[:-3]
+            if leg in LEG_FLAG_NOT_A_LEG:
+                continue
+            d = _touch(leg)
+            d["switch"] = k
+            d["enabled"] = _flag_on(v)
+            d["evidence"].append(k)
+    for leg, suffixes in KNOWN_LEGS.items():
+        hit = [f"{leg}_{s}" for s in suffixes if f"{leg}_{s}" in p]
+        if leg in ("majors", "alts") and str(p.get("majors") or "").strip():
+            hit = ["majors"] + hit                    # 名单本身就是"这条腿在"的证据
+        if hit:
+            d = _touch(leg)
+            d["evidence"].extend(x for x in hit if x not in d["evidence"])
+    # `panic_en=0` ⇒ 恐慌两腿被策略**关掉** ⇒ 引擎若仍会跑它们，必须拦下
+    if "panic_en" in p and not _flag_on(p.get("panic_en")):
+        for leg in ("majors", "alts"):
+            if leg in legs:
+                legs[leg]["enabled"] = False
+                legs[leg]["evidence"].append("panic_en=0")
+    return legs
+
+
+def engine_can_carry(prm: dict | None, *, engine: str = ENGINE) -> dict:
+    """『策略腿数 vs 引擎支持腿数』—— **纯函数**，引擎入口与 `preflight` P10 共用同一份判据。
+
+    返回 `{"ok", "engine", "supported", "declared", "missing", "extra", "detail"}`：
+
+    * `missing`：策略声明/启用、但引擎**没有代码**的腿 ⇒ 引擎会静默丢掉它们；
+    * `extra`：引擎**会跑**、但策略明确关掉的腿 ⇒ 引擎会静默多跑。
+    """
+    supported = ENGINE_CAPABILITIES.get(engine)
+    legs = declared_legs(prm)
+    enabled = sorted(k for k, v in legs.items() if v.get("enabled"))
+    declared_txt = ", ".join(f"{k}{'' if v.get('enabled') else '(off)'}"
+                             for k, v in sorted(legs.items())) or "（未声明任何腿）"
+    if supported is None:
+        return {"ok": True, "engine": engine, "supported": None, "declared": legs,
+                "missing": [], "extra": [],
+                "detail": f"引擎 {engine} 不限制腿（腿由策略自己算）：{declared_txt}"}
+    sup = set(supported)
+    missing = [x for x in enabled if x not in sup]
+    extra = [x for x in supported if x in legs and not legs[x].get("enabled")]
+    ok = not missing and not extra
+    if ok:
+        detail = (f"引擎 {engine} 支持 [{', '.join(supported)}]；策略腿 {declared_txt} ⇒ 匹配")
+    else:
+        bits = []
+        if missing:
+            bits.append(f"策略启用而引擎**没有实现**的腿：{missing} ⇒ 跑起来会**静默丢掉**这 "
+                        f"{len(missing)} 条腿（不是报错，是少做）")
+        if extra:
+            bits.append(f"引擎会跑而策略**关掉了**的腿：{extra} ⇒ 跑起来会**多做**策略不想要的")
+        detail = (f"引擎 {engine} 只支持 [{', '.join(supported)}]；策略腿 {declared_txt}；"
+                  + "；".join(bits)
+                  + f"。修法二选一：把 ADATA_CRYPTO_MODE 改成能承载它的引擎（magic），"
+                    f"或换一支只有 [{'/'.join(supported)}] 的策略文件。")
+    return {"ok": ok, "engine": engine, "supported": tuple(supported), "declared": legs,
+            "missing": missing, "extra": extra, "detail": detail}
+
+
+def assert_engine_can_carry(prm: dict | None, *, engine: str = ENGINE) -> dict:
+    """`engine_can_carry` 的抛错版（引擎入口用）。返回判据本体，不匹配则抛。"""
+    r = engine_can_carry(prm, engine=engine)
+    if not r["ok"]:
+        raise EngineCannotCarryStrategy(r["detail"])
+    return r
+
+
 # ───────────────────────────── 工具 ─────────────────────────────
 
 def reconcile_window_since(days: int = 2, now: "datetime | None" = None) -> str:
@@ -117,8 +290,13 @@ def _utc_date(ms: int | None = None) -> str:
 # ───────────────────────── 策略参数（唯一来源 = 策略文件）─────────────────────────
 
 def load_spec(strategy_path: str | None = None, *,
-              state_dir: Any = None) -> dict[str, Any]:
+              state_dir: Any = None, engine: str | None = None) -> dict[str, Any]:
     """从**策略文件本身**读参数（不复制一份常量 —— 那是最容易与回测分叉的地方）。
+
+    `engine`：**引擎入口必须传**（`run_round`/`main` 传 `ENGINE`）。传了就 fail-closed 校验
+    『策略腿数 vs 引擎支持腿数』（DEF-20261031-11）；不传 = 纯契约解析（`preflight`/`deploy`/
+    `bars_cache` 这些"只想知道策略长什么样"的调用方），不做引擎判断 —— 否则它们会对着
+    一个与"这台容器跑哪支引擎"无关的上下文误判。
 
     🔴 解析顺序（2026-10-28 起 = `active.resolve()`，全链路唯一）：
     **显式路径 → 活跃指针 `<state>/active_strategy.json` → `ADATA_CRYPTO_STRATEGY_FILE` → 内置缺省**。
@@ -143,6 +321,9 @@ def load_spec(strategy_path: str | None = None, *,
     st = load(str(p))
     cfg = st.config or {}
     prm = dict(cfg.get("params") or {})
+    # 🔴 DEF-20261031-11：引擎入口必须在这里 fail-closed（三腿策略喂事件引擎 = 静默丢 2/3）
+    if engine:
+        assert_engine_can_carry(prm, engine=engine)
     live = dict(cfg.get("live") or {})          # 🔴 P1：策略自报"怎么上实盘"（可选）
     mode = str(live.get("mode") or "").strip().lower()
     # 周期：`live.interval` > `CONFIG.bars`；两处都没给才回落 5m
@@ -166,6 +347,7 @@ def load_spec(strategy_path: str | None = None, *,
     # 为什么让策略声明：`amt60b`/`MA200` 这类需求是**策略属性**，实盘不该猜；
     # 声明值会进 `bars_cache.window_need()` 的 `source="declared"`，部署时看得见。
     warmup_bars = int(live.get("warmup_bars") or 0)
+    legs = declared_legs(prm)                   # 静态腿清单（preflight P10 / deploy G1 都读它）
     if mode == "target_weight":
         # 目标权重模式：实盘只需要 name / symbols / interval（magic 就用这三个）。
         # 风险参数从 `live.risk` 读，缺了就交给 P7 判"unknown"——**不猜、也不假装能判**。
@@ -178,6 +360,7 @@ def load_spec(strategy_path: str | None = None, *,
             "depth_prio": int(prm.get("depth_prio", 0)),
             "layer_of": {}, "layers": {},
             "params": prm, "mode": "target_weight",
+            "legs": legs,
             "risk": dict(live.get("risk") or {}),
             "hold_bars": live.get("hold_bars"),
             "warmup_bars": warmup_bars,
@@ -210,6 +393,7 @@ def load_spec(strategy_path: str | None = None, *,
         "layer_of": {s: ("majors" if s in set(majors) else "alts") for s in symbols},
         "layers": {"majors": layer("majors", majors), "alts": layer("alts", alts)},
         "params": prm, "mode": "layer_event",
+        "legs": legs,
         "risk": dict(live.get("risk") or {}),
         "hold_bars": live.get("hold_bars"),
         "warmup_bars": warmup_bars,
@@ -574,7 +758,10 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     # 唯一落点：from_env + testnet-only 守卫（DEF-20261027-20，三入口同款）
     limits = risk_mod.load_limits_for_trading(env, prof)
 
-    spec = spec_override or load_spec(strategy_path)
+    spec = spec_override or load_spec(strategy_path, engine=ENGINE)
+    if spec_override is not None:
+        # 注入 spec 的对拍/测试路径也要过同一道闸（否则"注入"就成了绕过判据的后门）
+        assert_engine_can_carry(spec.get("params") or {}, engine=ENGINE)
     bar_ms = int(spec["bar_ms"])
     exec_on = os.environ.get("ADATA_CRYPTO_EXEC", "off").strip().lower() in (
         "1", "true", "on", "yes")
@@ -614,7 +801,13 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                                      "unrealized": p.get("unRealizedProfit"),
                                      "leverage": p.get("leverage"),
                                      "margin": p.get("positionInitialMargin")}
-                                    for p in _positions_live(client)])
+                                    for p in _positions_live(client)],
+                         # 🔴 DEF-20261031-10 ②：`dry_run` 轮不许往 `equity` 心跳表插行
+                         #    （否则"只算不发"也污染 H1/selfcheck C1 的心跳口径）。
+                         #    ⚠️ **只能是 `dry_run`**：写成 `dry_run or not exec_on` 会让
+                         #    `ADATA_CRYPTO_EXEC=off` 的**只读监测轮**完全不写心跳
+                         #    ⇒ selfcheck C1 与 C3 对账一起变红（Lead 2026-11-01 明确禁止）。
+                         dry=bool(dry_run))
 
     # ② 行情（只取已收盘 bar）
     #
@@ -834,6 +1027,44 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     return out
 
 
+def local_equity(led, positions: list[dict]) -> dict:
+    """**本地推导**的权益快照（对账"本地那一侧"）—— 三引擎共用的唯一入口。
+
+    🔴 为什么不能像旧实现那样 `"equity": dict(truth["account"])`（DEF-20261031-06/15，2026-11-01）：
+    把**交易所的账户读数**塞进"本地"那一侧，对账就变成"自己跟自己比" ⇒ 权益维度永远零异常
+    （假绿）。C2 新判据会把它识别成 `EQUITY_BASIS_EXCHANGE_COPY` 并**判红**（方向对，但会让容器
+    unhealthy）⇒ 必须换成**独立推导**：
+
+    ```
+    wallet   = 基线 + Σ已实现盈亏 − Σ手续费 − Σ资金费      （全部来自本地台账 `wallet_flows()`）
+    unrealized = Σ qty × (mark_price − entry_price)        （本地持仓量 × 交易所**标记价**，非账户权益）
+    equity   = wallet + unrealized                         （带 `equity_basis="ledger"` 标记）
+    ```
+
+    `positions` 要 `qty` / `mark_price` / `entry_price` 三项；缺标记价的持仓按 0 计（不拿开仓价冒充）。
+    """
+    from .account import local_equity_snapshot, unrealized_from_positions, wallet_from_flows
+
+    flows = led.wallet_flows()                       # 本地流水三项合计（唯一来源）
+    # 基线 = 台账最早一次账户快照的 wallet（没有快照 ⇒ 0，且这是"早期无账"的诚实读数；
+    # 对账会把 `equity_basis=ledger` 与交易所读数分开比，不会因为基线粗而假绿）。
+    base = 0.0
+    try:
+        first = led.last_equity()
+        base = float((first or {}).get("wallet") or 0.0)
+    except Exception:                                        # noqa: BLE001
+        base = 0.0
+    wallet = wallet_from_flows(baseline=base,
+                               realized_pnl=flows.get("realized_pnl", 0.0),
+                               commission=flows.get("commission", 0.0),
+                               funding=flows.get("funding", 0.0))
+    unreal = unrealized_from_positions([
+        {"qty": p.get("qty", p.get("positionAmt")),
+         "mark_price": p.get("mark_price", p.get("markPrice")),
+         "entry_price": p.get("entry_price", p.get("entryPrice"))} for p in (positions or [])])
+    return local_equity_snapshot(wallet=wallet, unrealized=unreal)
+
+
 def _reconcile(client: UmClient, led, spec: dict, *, env: str,
                symbols: list[str] | None = None, engine: str = "intraday") -> dict:
     """本地台账 vs 交易所（**口径与 `tick.py` 一致**，别自己另发明一套）。
@@ -878,7 +1109,7 @@ def _reconcile(client: UmClient, led, spec: dict, *, env: str,
                        for s, q in pos_local.items() if abs(q) > 1e-12]
     local = {"orders": led.recent_orders(since_ts=_win),
              "trades": led.fills_since(since_ts=_win),
-             "positions": local_positions, "equity": dict(truth.get("account") or {})}
+             "positions": local_positions, "equity": local_equity(led, local_positions)}
     report = rec_mod.reconcile(local, truth, env=env)
     payload = report.to_dict() if hasattr(report, "to_dict") else dict(report)
     zero = bool(payload.get("zero_anomaly"))

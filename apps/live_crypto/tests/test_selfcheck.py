@@ -124,50 +124,61 @@ def main() -> int:
             "\n".join(_json.dumps(r) for r in recs) + "\n", encoding="utf-8")
         return d
 
+    # ⚠️ 合成轮明细必须带 `gross`（2026-11-01，DEF-20261028-08）：真实写出方
+    #    `magic.py::_append_round_log` 每轮都写它，而 C7 现在用 `gross>0` 判"有没有非零目标"
+    #    （`targets` 只是标的计数，空仓时也是 40）。缺 `gross` 的"最新活跃轮"按口径判红
+    #    （防写出方回退）⇒ 少了这个字段，测的就不是 C7 而是"缺字段守卫"。
     ok1, _ = _sc._check_signal_no_fill(_mk_rounds([
-        {"ts": "t", "targets": 3, "planned": 3, "placed": 0, "rejected": 3, "failed": 0,
-         "exec_on": True, "dry": False}]))
+        {"ts": "t", "targets": 3, "gross": 1.5, "planned": 3, "placed": 0, "rejected": 3,
+         "failed": 0, "exec_on": True, "dry": False}]))
     check_("S6 计划下单但 placed=0 ⇒ 红", not ok1)
 
     ok2, _ = _sc._check_signal_no_fill(_mk_rounds([
-        {"ts": "t", "targets": 3, "planned": 3, "placed": 3, "exec_on": True, "dry": False}]))
+        {"ts": "t", "targets": 3, "gross": 1.5, "planned": 3, "placed": 3,
+         "exec_on": True, "dry": False}]))
     check_("S6 计划下单且已落单 ⇒ 绿", ok2)
 
     ok3, _ = _sc._check_signal_no_fill(_mk_rounds([
-        {"ts": "t", "targets": 3, "planned": 0, "placed": 0, "exec_on": True, "dry": True}]))
+        {"ts": "t", "targets": 3, "gross": 1.5, "planned": 0, "placed": 0,
+         "exec_on": True, "dry": True}]))
     check_("S6 只算不下（dry）⇒ 绿", ok3)
 
     ok4, _ = _sc._check_signal_no_fill(_mk_rounds([
-        {"ts": "t", "targets": 3, "planned": 3, "placed": 0, "exec_on": False, "dry": False}]))
+        {"ts": "t", "targets": 3, "gross": 1.5, "planned": 3, "placed": 0,
+         "exec_on": False, "dry": False}]))
     check_("S6 EXEC=off ⇒ 绿（安全态不算故障）", ok4)
 
     # ── 🔴 2026-10-31 改口径（老板批准）：C7 按 planned 判，旧口径在稳态常红 ──
     # ① planned>0 且 placed==0（真静默失败形态）⇒ 红
     ok7, det7 = _sc._check_signal_no_fill(_mk_rounds([
-        {"ts": "b", "targets": 40, "planned": 4, "placed": 0, "rejected": 4,
+        {"ts": "b", "targets": 40, "gross": 1.5, "planned": 4, "placed": 0, "rejected": 4,
          "rejected_codes": {"DAILY_LOSS_HALT": 4}, "failed": 0, "exec_on": True, "dry": False}]))
     check_("S6① planned>0 / placed=0 ⇒ 红（真静默失败）", not ok7, det7)
     check_("S6① 叙述带 code 计数", "DAILY_LOSS_HALT×4" in det7, det7)
 
     # ② planned=0 且 placed==0（持仓已在目标附近，本轮无事可做）⇒ 绿，且不误报
     ok8, det8 = _sc._check_signal_no_fill(_mk_rounds([
-        {"ts": "a", "targets": 40, "planned": 0, "placed": 0, "rejected": 0, "failed": 0,
-         "exec_on": True, "dry": False},
-        {"ts": "b", "targets": 40, "planned": 0, "placed": 0, "rejected": 0, "failed": 0,
-         "exec_on": True, "dry": False}]))
+        {"ts": "a", "targets": 40, "gross": 1.5, "planned": 0, "placed": 0, "rejected": 0,
+         "failed": 0, "exec_on": True, "dry": False},
+        {"ts": "b", "targets": 40, "gross": 1.5, "planned": 0, "placed": 0, "rejected": 0,
+         "failed": 0, "exec_on": True, "dry": False}]))
     check_("S6② planned=0 / placed=0（稳态无事可做）⇒ 绿", ok8, det8)
     check_("S6② 叙述改成「计划下单/已落单」计数", "计划下单 0 轮 / 已落单 0 轮" in det8, det8)
 
     # ③ 最新交易轮缺 planned 键 ⇒ 红（防写出方回退）；但**中间**旧格式只跳过、不判红
     ok9, det9 = _sc._check_signal_no_fill(_mk_rounds([
-        {"ts": "a", "targets": 40, "planned": 4, "placed": 4, "exec_on": True, "dry": False},
-        {"ts": "b", "targets": 40, "placed": 0, "rejected": 0, "exec_on": True, "dry": False}]))
+        {"ts": "a", "targets": 40, "gross": 1.5, "planned": 4, "placed": 4,
+         "exec_on": True, "dry": False},
+        {"ts": "b", "targets": 40, "gross": 1.5, "placed": 0, "rejected": 0,
+         "exec_on": True, "dry": False}]))
     check_("S6③ 最新轮缺 planned ⇒ 红（防写出方回退）", not ok9, det9)
     check_("S6③ 理由写明缺字段", "缺 planned 字段" in det9, det9)
 
     ok10, det10 = _sc._check_signal_no_fill(_mk_rounds([
-        {"ts": "a", "targets": 40, "placed": 0, "rejected": 4, "exec_on": True, "dry": False},
-        {"ts": "b", "targets": 40, "planned": 0, "placed": 0, "exec_on": True, "dry": False}]))
+        {"ts": "a", "targets": 40, "gross": 1.5, "placed": 0, "rejected": 4,
+         "exec_on": True, "dry": False},
+        {"ts": "b", "targets": 40, "gross": 1.5, "planned": 0, "placed": 0,
+         "exec_on": True, "dry": False}]))
     check_("S6③b 中间旧格式跳过 + 最新轮有 planned ⇒ 绿（不空红一整个窗口）", ok10, det10)
     check_("S6③b 叙述标出跳过的旧格式轮数", "旧格式跳过 1 轮" in det10, det10)
 

@@ -39,12 +39,30 @@ r"""**对账原语**：本地台账（成交 / 持仓 / 权益）vs 交易所真
 本地台账大概率是 snake_case。**不归一就会产生假差异**（"价格不符"，其实只是字段名不同）。
 因此所有输入都先过 `norm_*()`，支持两种拼写，数字一律 `Decimal`。
 
+## 2b. 🔴 权益维度必须**两侧独立**（DEF-20261031-06，2026-11-01 修）
+
+旧实现的两个「假绿」面，两条都修在这里（都是**判据侧**的结构缺陷，不是调用方笔误）：
+
+1. **权益自比自**：调用方把交易所返回的 `account` 字典**同时**塞进 `local["equity"]` 与
+   `exchange["account"]`（`intraday.py::_reconcile` / `tick.py::_reconcile` 的旧写法）⇒
+   自己跟自己比 ⇒ 恒等 ⇒ `EQUITY_MISMATCH` **永不命中**。
+   ⇒ 本模块现在做**来源判定**：`local["equity"]` 里出现交易所账户原始字段名
+   （`EXCHANGE_EQUITY_KEYS`）或显式标 `equity_basis="exchange_copy"` ⇒ 判红（fail-closed）。
+   判据一句话：**本地权益必须是"本地流水推导出来的数"，不能是交易所读数的副本**。
+   推导入口 = `account.local_equity_snapshot()`（wallet + 未实现盈亏，均来自本地）。
+2. **订单维度只比 openOrders**：本系统全是 MARKET 单 ⇒ 永不挂单 ⇒ `checked["orders"]` **恒为 0**，
+   订单维度一次都没真正比过。⇒ 现在补一层「**已成交订单 × 交易所成交**」：
+   交易所每笔成交的 `orderId` 必须在本地 `orders` 里有一行下单意向，否则判 `EXTRA_ORDER`
+   （= 有成交但没有下单记录：手工下单 / 绕过台账的路径 / 台账丢行）。
+   另外报告带 `vacuous`（`orders` 与 `trades` 都没比到东西）⇒ `selfcheck` 的 C10 用它判"判据空转"。
+
 ## 3. 刻意**不**比的东西（写清边界，避免"以为查了其实没查"）
 
-1. **已结束订单（FILLED/CANCELED/EXPIRED）不在 orders 维度比**：
+1. **已结束订单（FILLED/CANCELED/EXPIRED）不在 orders 维度的「挂单集合」里比**：
    官方 `GET /fapi/v1/openOrders` 只给"当前挂单"，历史单要去 `allOrders`（仅保留近 7 天）。
    拿 open 集合去比全量本地订单，会把每笔已成交单都报成"缺单"（**假绿的反面：假红**）。
-   ⇒ orders 维度只比**未结束集合**；已成交的部分由 trades / positions 维度兜住。
+   ⇒ 挂单集合只比**未结束**的一批；已成交的部分改按 ②b 的「成交反查下单意向」兜住
+   （用 `userTrades` 自带的 `orderId`，不需要 `allOrders` 的 7 天保留窗口）。
 2. **成交（trades）用 `orderId` + 成交 `id` 配对**：官方 `userTrades` 响应里**没有**
    `clientOrderId`（只有 `orderId`/`id`/`price`/`qty`/`time`…，2026-10-23 抄录），
    所以本地台账必须**存下 `orderId`** 才能逐笔对；存不下的只能按 (symbol, side, price, qty)
@@ -90,8 +108,23 @@ KIND_EQUITY_MISMATCH = "EQUITY_MISMATCH"
 KINDS: tuple[str, ...] = (KIND_MISSING_ORDER, KIND_EXTRA_ORDER, KIND_QTY_MISMATCH,
                           KIND_PRICE_MISMATCH, KIND_POSITION_MISMATCH, KIND_EQUITY_MISMATCH)
 
-#: 交易所"未结束"状态（只有这些才参与 orders 维度比对，见模块头 §3.1）
+#: 交易所"未结束"状态（只有这些才参与 orders 维度的**挂单集合**比对，见模块头 §3.1）
 OPEN_STATUSES = frozenset({"NEW", "PARTIALLY_FILLED", "PENDING_NEW"})
+
+#: 已成交状态（参与 orders 维度的**成交反查**，见模块头 §2b.2）
+FILLED_STATUSES = frozenset({"FILLED", "PARTIALLY_FILLED"})
+
+#: 交易所 `/fapi/v2/account` 的原始字段名。**出现在 `local["equity"]` 里 = 把交易所读数
+#: 当本地真值**（自比自）⇒ 权益维度判红。见模块头 §2b.1。
+EXCHANGE_EQUITY_KEYS: tuple[str, ...] = (
+    "totalWalletBalance", "totalMarginBalance", "totalUnrealizedProfit",
+    "totalPositionInitialMargin", "availableBalance", "maxWithdrawAmount",
+)
+
+#: 权益来源标记的合法取值（本地推导）；不在这两个集合里的显式值一律按"不可信"判红。
+EQUITY_BASIS_LEDGER = "ledger"
+EQUITY_BASIS_EXCHANGE_COPY = "exchange_copy"
+EQUITY_BASIS_UNKNOWN = "unknown"
 
 #: 权益字段（本地 ↔ 交易所 account 字段）
 EQUITY_FIELDS: tuple[tuple[str, str], ...] = (
@@ -220,11 +253,24 @@ class ReconcileReport:
     tolerances: dict = field(default_factory=dict)
     env: str = ""
     checked_at: str = ""
+    #: 本地权益的**来源**（`ledger` = 本地流水推导 / `exchange_copy` = 交易所读数副本）。
+    #: 只有 `ledger` 才算"权益维度真的核对过"。见模块头 §2b.1。
+    equity_basis: str = ""
 
     # -- 判据 -------------------------------------------------------------------
     @property
     def zero_anomaly(self) -> bool:
         return not self.anomalies
+
+    @property
+    def vacuous(self) -> bool:
+        """**判据空转**：orders 与 trades 一条都没比到（DEF-20261031-06 ④）。
+
+        单次为 `True` 不一定是错（刚开户、当天没交易），所以这里只**暴露事实**；
+        「连续 N 次空转 ⇒ 判红」由 `selfcheck` 的 C10 用台账历史判 —— 那才是判据。
+        """
+        return int(self.checked.get("orders") or 0) == 0 and \
+            int(self.checked.get("trades") or 0) == 0
 
     @property
     def verdict(self) -> str:
@@ -239,11 +285,12 @@ class ReconcileReport:
     def summary(self) -> str:
         c = self.checked
         counts = ", ".join(f"{k}={v}" for k, v in c.items())
+        basis = f"；权益来源 {self.equity_basis}" if self.equity_basis else ""
         if self.zero_anomaly:
-            return (f"zero-anomaly：六类差异全部未命中（核对 {counts}）"
+            return (f"zero-anomaly：六类差异全部未命中（核对 {counts}）{basis}"
                     f"；容差 {self.tolerances}")
         breakdown = ", ".join(f"{k}×{n}" for k, n in self.by_kind().items() if n)
-        return (f"发现 {len(self.anomalies)} 条差异（{breakdown}）；核对 {counts}"
+        return (f"发现 {len(self.anomalies)} 条差异（{breakdown}）；核对 {counts}{basis}"
                 f"；容差 {self.tolerances}")
 
     def to_dict(self) -> dict:
@@ -251,6 +298,7 @@ class ReconcileReport:
                 "anomaly_count": len(self.anomalies), "by_kind": self.by_kind(),
                 "checked": dict(self.checked), "tolerances": self.tolerances,
                 "env": self.env, "checked_at": self.checked_at,
+                "equity_basis": self.equity_basis, "vacuous": self.vacuous,
                 "anomalies": [a.to_dict() for a in self.anomalies],
                 "summary": self.summary()}
 
@@ -341,28 +389,59 @@ def _match_trades(local: Sequence[dict], exch: Sequence[dict]) -> tuple[list, li
     return pairs, still_local, only_exch, strat
 
 
+def _equity_basis(local: Mapping[str, Any], explicit: str | None) -> str:
+    """判定本地权益的**来源**（模块头 §2b.1）。`exchange_copy` = 自比自 ⇒ 必须判红。
+
+    判定顺序（后面的不覆盖前面的）：
+    ① 显式参数 > `local["equity_basis"]` 字段 > 自动推断；
+    ② 自动推断：本地权益字典里出现**交易所账户原始字段名** ⇒ `exchange_copy`；
+    ③ 两侧是**同一个对象**（`is`）或缺本地权益 ⇒ `exchange_copy`（物理上不可能独立）；
+    ④ 其余 ⇒ `ledger`（本地推导；具体推导见 `account.local_equity_snapshot`）。
+    """
+    if explicit:
+        return str(explicit)
+    eq = local.get("equity")
+    if isinstance(eq, Mapping) and eq.get("equity_basis"):
+        return str(eq["equity_basis"])
+    if not isinstance(eq, Mapping):
+        return EQUITY_BASIS_EXCHANGE_COPY
+    if any(k in eq for k in EXCHANGE_EQUITY_KEYS):
+        return EQUITY_BASIS_EXCHANGE_COPY
+    return EQUITY_BASIS_LEDGER
+
+
 def reconcile(local: Mapping[str, Any], exchange: Mapping[str, Any], *,
               tolerances: Tolerances | None = None, env: str = "",
               require_equity: bool = True,
-              require_positions: bool = True) -> ReconcileReport:
+              require_positions: bool = True,
+              local_equity_basis: str | None = None,
+              require_order_trade_cover: bool = True) -> ReconcileReport:
     """逐笔对账。**纯函数**（不联网、不写库）⇒ 可在自测里构造任意差异。
 
     `local` 支持键：`orders` / `trades` / `positions` / `equity` / `as_of_ms`（均可缺）
     `exchange` 支持键：`orders` / `trades` / `positions` / `account`（`account` 可直接是
     `/fapi/v2/account` 的原始响应）
+
+    🔴 `local_equity_basis`（DEF-20261031-06）：本地权益的**来源**。缺省自动判定
+    （交易所字段名出现在本地权益里 ⇒ `exchange_copy` ⇒ 判红），见 `_equity_basis()`。
     """
     tol = tolerances or Tolerances()
     rep = ReconcileReport(tolerances=tol.to_dict(), env=env,
                           checked_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
 
-    # ---------------- ① 订单（仅未结束集合，见模块头 §3.1）
+    # 先归一成交 + 先配对（订单维度要用它做「成交反查下单意向」并去重）
+    l_trades = [norm_trade(t) for t in (local.get("trades") or [])]
+    e_trades = [norm_trade(t) for t in (exchange.get("trades") or [])]
+    tpairs, t_only_local, t_only_exch, strat = _match_trades(l_trades, e_trades)
+
+    # ---------------- ① 订单 · a) 挂单集合（仅未结束，见模块头 §3.1）
     l_orders = [norm_order(o) for o in (local.get("orders") or [])]
     l_orders_open = [o for o in l_orders if (o.get("status") or "") in OPEN_STATUSES]
     e_orders = [norm_order(o) for o in (exchange.get("orders") or [])]
     e_orders_open = [o for o in e_orders if (o.get("status") or "") in OPEN_STATUSES
                      or not o.get("status")]
     pairs, only_local, only_exch = _match_orders(l_orders_open, e_orders_open)
-    rep.checked["orders"] = len(l_orders_open) + len(e_orders_open)
+    rep.checked["orders_open"] = len(l_orders_open) + len(e_orders_open)
     for o in only_local:
         rep.anomalies.append(Anomaly(
             kind=KIND_MISSING_ORDER, key=_okey(o), symbol=o.get("symbol"),
@@ -387,10 +466,41 @@ def reconcile(local: Mapping[str, Any], exchange: Mapping[str, Any], *,
                 local=str(lo.get("price")), exchange=str(eo.get("price")), delta=dp,
                 note="订单价格不一致" if dp else "一侧缺 price 字段，无法比对"))
 
+    # ---------------- ① 订单 · b) 成交反查下单意向（DEF-20261031-06 §2b.2）
+    # 本系统全是 MARKET 单 ⇒ 永不挂单 ⇒ 上一步的挂单集合恒空、`checked["orders"]` 恒 0，
+    # 订单维度等于没比。这里改用「交易所每笔成交的 orderId 必须在本地 orders 里有对应行」，
+    # 不需要 `allOrders` 的 7 天保留窗口（`userTrades` 自带 orderId）。
+    l_filled = [o for o in l_orders
+                if (o.get("status") or "") in FILLED_STATUSES
+                or (o.get("filled_qty") or Decimal(0)) > 0]
+    l_order_oids = {str(o.get("exchange_order_id")) for o in l_orders
+                    if o.get("exchange_order_id") is not None}
+    l_order_cids = {str(o.get("client_order_id")) for o in l_orders if o.get("client_order_id")}
+    rep.checked["orders_filled"] = len(l_filled) + len(e_trades)
+    # 已被 ② 判成"交易所独有成交"的不再重复报（同一条事实只报一次）
+    seen_trade_oids = {str(t.get("exchange_order_id")) for t in t_only_exch
+                       if t.get("exchange_order_id") is not None}
+    unseen_orphans = 0
+    if require_order_trade_cover:
+        for t in e_trades:
+            oid = t.get("exchange_order_id")
+            if oid is None or str(oid) in l_order_oids:
+                continue
+            cid = t.get("client_order_id")
+            if cid is not None and str(cid) in l_order_cids:
+                continue
+            if str(oid) in seen_trade_oids:
+                continue                                   # ② 已报，别重复
+            unseen_orphans += 1
+            rep.anomalies.append(Anomaly(
+                kind=KIND_EXTRA_ORDER, key=f"trade-without-order:oid:{oid}",
+                symbol=t.get("symbol"), local=None, exchange=_slim(t),
+                note="交易所有这笔成交，本地 `orders` 里却查不到下单意向（MARKET 单不进 "
+                     "openOrders ⇒ 旧口径下这类差异恒被漏掉）：手工下单 / 绕过台账的路径 / 台账丢行"))
+        rep.checked["orders_orphan_trades"] = unseen_orphans
+    rep.checked["orders"] = rep.checked["orders_open"] + rep.checked["orders_filled"]
+
     # ---------------- ② 成交（逐笔）
-    l_trades = [norm_trade(t) for t in (local.get("trades") or [])]
-    e_trades = [norm_trade(t) for t in (exchange.get("trades") or [])]
-    tpairs, t_only_local, t_only_exch, strat = _match_trades(l_trades, e_trades)
     rep.checked["trades"] = len(l_trades) + len(e_trades)
     rep.checked["trade_pairs"] = len(tpairs)
     if strat != "order_id+trade_id":
@@ -459,6 +569,15 @@ def reconcile(local: Mapping[str, Any], exchange: Mapping[str, Any], *,
             kind=KIND_EQUITY_MISMATCH, key="*", note="交易所账户权益缺失 ⇒ 无法比对（fail-closed）"))
     rep.checked["equity_fields"] = sum(1 for snake, _ in EQUITY_FIELDS
                                           if ee[snake] is not None)
+    # 🔴 来源判定优先于数值比对（DEF-20261031-06 §2b.1）：本地权益若是交易所读数的副本，
+    #    下面的逐字段比对**结构上恒等**，比出"零差异"是假绿 ⇒ 先判来源，再判数值。
+    rep.equity_basis = _equity_basis(local, local_equity_basis)
+    if require_equity and rep.equity_basis == EQUITY_BASIS_EXCHANGE_COPY:
+        rep.anomalies.append(Anomaly(
+            kind=KIND_EQUITY_MISMATCH, key="*", local="exchange_copy", exchange="account",
+            note="本地权益是**交易所账户读数的副本**（两侧同一份 account 字典）⇒ 权益维度"
+                 "是自己跟自己比，等于没核对（fail-closed 判红）。修法："
+                 "`account.local_equity_snapshot()` 用本地流水推导本地权益再传进来"))
     # 快照时差提示（超过阈值只提示，不判红：未实现盈亏本来就会动）
     l_as, e_as = le.get("as_of_ms"), ee.get("as_of_ms")
     try:
@@ -558,6 +677,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(f"[{rep.verdict}] {rep.summary()}")
+        if rep.vacuous:
+            print("  ⚠ 判据空转：orders/trades 一条都没比到（本次结论不构成『账对得上』）")
         for an in rep.anomalies:
             print(f"  - {an.kind} key={an.key} symbol={an.symbol} "
                   f"local={an.local} exchange={an.exchange} delta={an.delta} | {an.note}")

@@ -23,8 +23,11 @@ r"""selfcheck.py —— 加密实盘的**运行体检**（一条命令回答"策
 | **C7 信号未落单** | 最近 30 轮里**计划要下单（`planned>0`）却 0 落单**且 exec 开着 | 策略算出目标但引擎没落地（10-24 那类静默失败）。🔴 2026-10-31 改口径：旧口径 `targets>0` 恒真（`map_targets` 对 `signal=0` 也写 0.0 ⇒ 恒 40）⇒ 稳态常红；现按 `planned` 判，旧格式跳过、最新交易轮缺 `planned` 判红 |
 | **C8 持仓在白名单外**（2026-10-27 加，**只报不拦**） | 最新持仓快照里 `amt≠0` 的标的是否都在 `<state>/liquidity.json` 的 narrowed 白名单内 | 标的掉出白名单 ⇒ **平仓单会被 R_SYMBOL 拒**（老板 2026-10-27 选"保持 fail-closed + 只报警"） |
 | **C9 bars 缓存覆盖**（2026-10-27 加；2026-10-28 按周期） | `bars_cache.stats()`：判据随**活跃策略周期**（5m/layer_event ⇒ 完整 4h 桶 ≥ 60；其它 ⇒ bar 根数 ≥ min_bars），且水位落后 ≤ 2 根本周期 bar | 窗口不够 ⇒ 策略 4h 腿口径失真（DEF-20261027-14，magic 引擎专用） |
+| **C10 对账非空转**（2026-11-01，DEF-20261031-06 ④） | 台账 `reconcile` 表最近 N 条的 `checked.orders/trades`：**全都为 0** ⇒ 红 | 对账在跑但**一条都没比过**（旧实现只比 openOrders，MARKET 单恒 0）⇒ "零异常"是假的 |
+| **C11 业务非空转**（2026-11-01，DEF-20261031-09 ②） | `magic_rounds.jsonl` 最近 `IDLE_H`（缺省 24h）内：`planned`/`placed` **全 0** 且 `gross` **一个值都没变** ⇒ 红 | 引擎每轮都在跑（C1/C2 绿）却 24h 零业务动作 ⇒ 要么 EXEC 被关、要么目标解析死住、要么调度器空转（判据不许永远绿） |
 
-退出码：`0` 全绿 / `1` 有红。`--json` 给 envelope。
+退出码：`0` 全绿 / `1` 有红。`--json` 给 envelope。`--healthcheck` 给容器
+HEALTHCHECK / systemd 用的单行输出（rc 同义）—— 见 DEF-20261031-09 ③ 的驱动口径。
 """
 from __future__ import annotations
 
@@ -41,6 +44,10 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 BAR_MS = 300_000           # 5m
 STALE_LIMIT_MS = 8 * 60_000
 HEARTBEAT_LIMIT_S = 90
+#: C10 回看多少条对账裁决（缺省 50 条 ≈ 5m 引擎 4 小时 / 15m 引擎 12 小时）
+RECONCILE_VACUOUS_LOOKBACK = 50
+#: C11 「业务空转」的时间窗（小时）。缺省 24h = 缺陷单 DEF-20261031-09 ② 的口径。
+IDLE_LIMIT_H = float(os.environ.get("ADATA_SELFCHECK_IDLE_H") or 24.0)
 #: C3 对账新鲜度阈值（DEF-20261027-18）：缺省 11 分钟 = 2 根 5m bar + 60s 余量
 #: （老板 2026-10-27 拍板的口径：对账死了要在个位数分钟内被发现，而不是等 14 天 soak）。
 #: 可用 `ADATA_RECONCILE_STALE_S` 覆盖（daily 引擎 15 分钟一轮，需要调大）。
@@ -76,8 +83,15 @@ def _state_dir() -> Path:
     return Path(os.environ.get("ADATA_STATE_DIR") or os.environ.get("LIVE_DATA") or ".")
 
 
-def _ledger_path() -> Path:
-    p = Path(os.environ.get("ADATA_CRYPTO_LEDGER") or (_state_dir() / "ledger.duckdb"))
+def _ledger_path(state_dir: Path | None = None) -> Path:
+    """台账路径。`state_dir` 显式传入时**跟随它**（2026-11-01 修）。
+
+    旧实现只看环境变量 `ADATA_STATE_DIR` ⇒ `check(state_dir=X)` / `--state-dir X`
+    只换了 bar/reconcile/rounds 的目录，台账却仍指 `ADATA_STATE_DIR`（缺省 `.`）——
+    `--state-dir` 变成"半生效"的参数，测试里会静默读到仓根的库。
+    """
+    p = Path(os.environ.get("ADATA_CRYPTO_LEDGER")
+             or ((Path(state_dir) if state_dir else _state_dir()) / "ledger.duckdb"))
     return p
 
 
@@ -174,8 +188,20 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
     else:
         add("C9", "bars 缓存覆盖", True, "未启用 magic 引擎（无 magic_last_bar）⇒ 本判据不适用")
 
+    # ── C11 业务**非空转**（2026-11-01，DEF-20261031-09 ②）──
+    #    只读 `<state>/magic_rounds.jsonl`，不依赖台账 ⇒ 与 C7 同款放在台账分支之前。
+    if (sd / "magic_rounds.jsonl").exists():
+        try:
+            add("C11", "业务非空转", *_check_not_idle(sd, now_ms=now))
+        except Exception as e:                            # noqa: BLE001
+            add("C11", "业务非空转", False, f"无法判定：{type(e).__name__}: {str(e)[:80]}")
+    else:
+        add("C11", "业务非空转", True,
+            "未启用 magic 引擎（无 magic_rounds.jsonl）⇒ 本判据不适用"
+            "（intraday 引擎暂无轮次明细，属已知缺口）")
+
     # ── 台账相关 C1 / C4 / C5 / C6 / C8 ──
-    lp = _ledger_path()
+    lp = _ledger_path(sd)
     con = None
     try:
         con = duckdb.connect(str(lp), read_only=True)
@@ -203,18 +229,27 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
                 t1 = datetime.strptime(str(rows[0][0])[:19], fmt)
                 t0 = datetime.strptime(str(rows[1][0])[:19], fmt)
                 gap = (t1 - t0).total_seconds()
-                last_age = (datetime.now(timezone.utc).replace(tzinfo=None) - t1).total_seconds()
-                # 🔴 **心跳阈值按引擎自适应**（2026-10-27）：
-                #    `intraday` 一轮 ~4s ⇒ 60s 节拍，90s 阈值够；
-                #    `magic` 一轮 8~15s（拉 40 只 × 1000 根），偶发令牌桶等待会拖到 100s+
-                #    ⇒ 用同一 90s 会把正常轮次判红。取 `HEARTBEAT_LIMIT_S`（默认）与
-                #    环境变量 `ADATA_SELFCHECK_HEARTBEAT_S` 的较大者，由部署侧按引擎定。
+                # 🔴 **必须用本地时间做基准**（DEF-20261031-16 ⑦ / C-07，2026-11-01 修）：
+                #    台账 `equity.ts` 是 `ledger._now()` = `time.strftime(...)` = **本地 naive**。
+                #    旧实现拿 `datetime.now(timezone.utc)` 减它 ⇒ UTC+8 主机上 `last_age`
+                #    恒为 **−28800s**（负数），而 `last_age <= 3*limit` 恒真 ⇒ 判据**永久绿**，
+                #    连"心跳停了 8 小时"都看不出来。写入方与读取方必须同一时区口径：
+                #    本地写 ⇒ 本地读。
+                last_age = (datetime.now() - t1).total_seconds()
+                # 心跳阈值按引擎自适应（2026-10-27）：`intraday` 一轮 ~4s ⇒ 90s 够；
+                # `magic` 一轮 8~15s（拉 40 只 × 1000 根）偶发令牌桶等待会拖到 100s+
+                # ⇒ 取 `HEARTBEAT_LIMIT_S` 与 `ADATA_SELFCHECK_HEARTBEAT_S` 的**较大者**，
+                # 由部署侧按引擎定（放宽要留痕：这个变量就在部署配置里）。
                 limit_s = max(HEARTBEAT_LIMIT_S,
                               int(os.environ.get("ADATA_SELFCHECK_HEARTBEAT_S") or 0))
-                ok = gap <= limit_s and last_age <= 3 * limit_s
+                # 时间戳**在未来**（> 阈值）⇒ 写入方/读取方时区或时钟不一致 ⇒ 判红，
+                # 不许因为"负的老化秒数"就算通过（那正是旧实现的假绿面）。
+                skewed = last_age < -limit_s
+                ok = (not skewed) and gap <= limit_s and last_age <= 3 * limit_s
                 add("C1", "心跳", ok,
                     f"最近两跳间隔 {gap:.0f}s（上限 {limit_s}s），"
-                    f"最后一跳距今 {last_age:.0f}s")
+                    f"最后一跳距今 {last_age:.0f}s"
+                    + ("（⚠ 时间戳在未来 ⇒ 时区/时钟不一致，判红）" if skewed else ""))
         except Exception as e:                            # noqa: BLE001
             add("C1", "心跳", False, f"{type(e).__name__}: {str(e)[:80]}")
 
@@ -264,12 +299,150 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
             add("C8", "持仓在白名单外", *_check_position_in_whitelist(con, sd))
         except Exception as e:                            # noqa: BLE001
             add("C8", "持仓在白名单外", False, f"无法判定：{type(e).__name__}: {str(e)[:80]}")
+
+        # C10 对账**非空转**（2026-11-01，DEF-20261031-06 ④）
+        try:
+            add("C10", "对账非空转", *_check_reconcile_not_vacuous(con))
+        except Exception as e:                            # noqa: BLE001
+            add("C10", "对账非空转", False, f"无法判定：{type(e).__name__}: {str(e)[:80]}")
     finally:
         con.close()
 
     ok = all(c["ok"] for c in out)
     return {"ok": ok, "checks": out, "state_dir": str(sd), "ledger": str(lp),
             "now": _iso(now)}
+
+
+def _check_reconcile_not_vacuous(con, *, lookback: int = RECONCILE_VACUOUS_LOOKBACK
+                                 ) -> tuple[bool, str]:
+    """C10：对账**判据自己有没有在干活**（DEF-20261031-06 ④，2026-11-01 加）。
+
+    ## 这条判的是哪类病
+
+    「对账跑着、结论全绿、**一条都没比过**」—— 旧实现的 orders 维度只比 `openOrders`，
+    而本系统全是 MARKET 单（永不挂单）⇒ `checked.orders` 恒 0；再叠加权益维度自比自
+    ⇒ 1911 条 `ZERO_ANOMALY` 里**没有一条**是真的核对过权益和订单。判据存在、永远绿、
+    什么也发现不了 —— 这是比"没有判据"更坏的形态（会让人以为有保障）。
+
+    ## 判据
+
+    取台账 `reconcile` 表最近 `lookback` 条的 `detail`（JSON），看
+    `checked.orders` 与 `checked.trades`：
+
+      · 窗口内**每一条**都是两者为 0 ⇒ **红**（判据空转，不许当"账对得上"）；
+      · 有任一条比到了东西 ⇒ 绿；
+      · 一条裁决都没有 ⇒ 红（无法判定 ≠ 通过）；
+      · `detail` 读不懂/旧格式无 `checked` ⇒ 该条计入"无法解读"，全部无法解读 ⇒ 红。
+    """
+    rows = con.execute(
+        "SELECT ts, detail FROM reconcile ORDER BY ts DESC LIMIT ?",
+        [int(lookback)]).fetchall()
+    if not rows:
+        return False, "台账 `reconcile` 表一条裁决都没有 ⇒ 无法判定是否空转（不许静默放过）"
+    n_vac = n_ok = n_bad = 0
+    last_vac_ts = None
+    for ts, detail in rows:
+        try:
+            obj = json.loads(detail) if isinstance(detail, (str, bytes)) else dict(detail or {})
+        except (ValueError, TypeError):
+            n_bad += 1
+            continue
+        if not isinstance(obj, dict) or "checked" not in obj:
+            n_bad += 1
+            continue
+        c = obj.get("checked") or {}
+        o, t = int(c.get("orders") or 0), int(c.get("trades") or 0)
+        if o == 0 and t == 0:
+            n_vac += 1
+            last_vac_ts = ts
+        else:
+            n_ok += 1
+    n = len(rows)
+    if n_ok > 0:
+        return True, (f"最近 {n} 条对账里 {n_ok} 条真的比过东西"
+                      f"（空转 {n_vac} 条、无法解读 {n_bad} 条）")
+    if n_bad == n:
+        return False, (f"最近 {n} 条对账的 detail 都读不出 checked 字段 ⇒ 无法判定"
+                       "（旧格式？判据缺失 ≠ 通过）")
+    return False, (f"最近 {n} 条对账**全部空转**（checked.orders/trades 都是 0，"
+                   f"最近一次 {last_vac_ts}）⇒ 权益/订单维度一次都没真正核对过，"
+                   f"『零异常』不构成结论。见 DEF-20261031-06")
+
+
+def _tail_rounds(state_dir: Path, *, lookback: int) -> list[dict] | None:
+    """读 `<state>/magic_rounds.jsonl` 尾部；读不到返回 `None`（判据缺失 ≠ 通过）。"""
+    path = state_dir / "magic_rounds.jsonl"
+    try:
+        lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                 if ln.strip()]
+        return [json.loads(ln) for ln in lines[-int(lookback):]]
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
+def _check_not_idle(state_dir: Path, *, now_ms: int,
+                    idle_h: float = IDLE_LIMIT_H) -> tuple[bool, str]:
+    """C11：**业务空转**检测（DEF-20261031-09 ②，2026-11-01 加）。
+
+    ## 判的是什么
+
+    心跳写在循环开头、与业务无关 ⇒ `EXEC` 被关掉 / 目标恒不变 / 每轮早退，
+    C1~C10 **全绿**。实测：10-29T20:10→10-31T07:31 共 397 轮 × 4 腿全被风控拒（33 小时），
+    而 selfcheck 全程 rc=0 —— 判据不缺，缺的是"**判据不许永远绿**"这一条。
+
+    ## 判据（缺省 24h，`ADATA_SELFCHECK_IDLE_H` 可调）
+
+    窗口 = 最近 `idle_h` 小时内**会真下单的轮次**（`exec_on` 且非 `dry`）：
+      · 至少要 `MIN_ROUNDS` 轮才判（轮次太少 = 观察窗不够，**不判红**也不判绿，
+        叙述里写清"样本不足"）；
+      · 每轮 `planned==0` 且 `placed==0`，**并且** `gross` 只有一个取值（目标一点没变）
+        ⇒ **判红**：24h 零业务动作。
+      · 有任一轮 `planned>0` / `placed>0` / `gross` 变过 ⇒ 绿。
+
+    ⚠️ 口径提醒：一条**真正扁平**的策略若连续 24h 没有任何目标变化，本判据**会红**
+    （这是老板口径"连续 24h 每轮 planned=0 且无任何目标变化 ⇒ 红"的字面要求）。
+    要放宽窗口请改部署侧 `ADATA_SELFCHECK_IDLE_H` 并留痕 —— **判据默认值不在代码里放宽**。
+    """
+    min_rounds = 6
+    recs = _tail_rounds(state_dir, lookback=1000)
+    if recs is None:
+        return False, "magic 引擎在跑但 magic_rounds.jsonl 读不懂 ⇒ 无法判定空转（不许静默放过）"
+    bar_ms = BAR_MS
+    from datetime import datetime as _dt                             # noqa: PLC0415
+
+    def _ts_ms(r: dict) -> int | None:
+        try:
+            return int(_dt.strptime(str(r.get("ts"))[:19], "%Y-%m-%dT%H:%M:%S")
+                       .replace(tzinfo=timezone.utc).timestamp() * 1000)
+        except (TypeError, ValueError):
+            return None
+
+    horizon = int(idle_h * 3_600_000)
+    win = [r for r in recs
+           if (m := _ts_ms(r)) is not None and now_ms - m <= horizon
+           and bool(r.get("exec_on")) and not r.get("dry")]
+    if len(win) < min_rounds:
+        return True, (f"最近 {idle_h:g}h 内会真下单的轮次只有 {len(win)} 轮"
+                      f"（< {min_rounds}）⇒ 观察窗不足，不判空转（也不算通过：判据未触发）")
+    # 窗口**覆盖时长**也必须够：否则"30 分钟里挤了 6 轮全空转"会被当成"24h 空转"判红
+    # （假红）。要求最早一轮距今 ≥ 半个窗口，即这个窗真的跨了那么久。
+    stamps = [m for m in (_ts_ms(r) for r in win) if m is not None]
+    span = (max(stamps) - min(stamps)) if stamps else 0
+    if span < horizon / 2:
+        return True, (f"最近 {idle_h:g}h 内会真下单的轮次 {len(win)} 轮只跨越 "
+                      f"{span / 3_600_000:.1f}h（< {idle_h / 2:g}h）⇒ 观察窗覆盖不足，"
+                      f"不判空转（也不算通过：判据未触发）")
+    planned = [int(r.get("planned") or 0) for r in win]
+    placed = [int(r.get("placed") or 0) for r in win]
+    gross = {round(float(r.get("gross") or 0), 8) for r in win}
+    changed = max(planned) > 0 or max(placed) > 0 or len(gross) > 1
+    if changed:
+        return True, (f"最近 {idle_h:g}h {len(win)} 轮：planned 峰值 {max(planned)}、"
+                      f"placed 峰值 {max(placed)}、gross 取值 {len(gross)} 种 ⇒ 有业务动作")
+    return False, (f"最近 {idle_h:g}h {len(win)} 轮**全部空转**：每轮 planned=0、placed=0、"
+                   f"gross 恒 {sorted(gross)[0] if gross else 'n/a'}（目标一次没变）⇒ "
+                   f"查 ADATA_CRYPTO_EXEC 是否被关 / 目标解析是否死住 / 调度器是否空转"
+                   f"（判据口径 DEF-20261031-09 ②；窗口可调 ADATA_SELFCHECK_IDLE_H）")
 
 
 def _c7_lookback() -> int:
@@ -293,7 +466,7 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
     数据源 = `<state>/magic_rounds.jsonl`（`magic.py` 每轮落一条明细；
     台账 `runs` 按天去重，回答不了这个问题）。
 
-    ## 🔴 判红口径（2026-10-31 改，老板批准；与 DEF-20261031-02 同批）
+    ## 🔴 判红口径（2026-10-31 改口径；**2026-11-01 再收紧「有信号」的定义**）
 
     旧口径是 `targets > 0 且 placed == 0` ⇒ **健康稳态下必然常红**（狼来了）：
     `targets` = `map_targets()` 返回的字典长度，而策略对 `signal=0` 也写 `0.0`
@@ -301,13 +474,17 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
     `plan_orders` 只产出 `skip(within_deadband)`，本轮本来就无单可下。
     实测 2026-10-31T07:52:16 轮：`targets=40 / planned=0 / placed=0 / rejected=0 / skipped=40`。
 
-    新口径（真正的静默失败形态 = **计划层想下、执行层没落**）：
+    🔴 **DEF-20261028-08（2026-11-01 落地）**：「有信号」的判据从 `targets` 计数改成
+    **非零目标权重** `gross > 0`（acceptance 原文：判据改用 `gross>0`）。理由见缺陷单：
+    `targets` 是**标的个数**，40 只全 `0.0`（明确空仓）时它也是 40 ⇒ 把"策略说空仓"
+    误读成"有信号没落地"。新口径**更严**（空仓被排除 ⇒ 不再常红；真有非零目标时照红）：
 
-      ① 判红：`planned > 0` 且 `placed == 0` 且 `exec_on` 且非 `dry`；
-      ② **旧格式轮次**（明细里没有 `planned` 键）⇒ **跳过**：既不判红，也不计入"已落单"；
-      ③ **最新一个交易轮次**（`targets>0` / `exec_on` / 非 dry）若缺 `planned` 键 ⇒ **判红**
-         （「明细缺 planned 字段 ⇒ 无法判定」，**防写出方静默回退**）。
-         ⚠️ 不要"缺字段一律判红"——那会让旧明细把 C7 空红一整个窗口（~2.5 小时）。
+      ① 判红：`gross > 0` 且 `planned > 0` 且 `placed == 0` 且 `exec_on` 且非 `dry`；
+      ② **旧格式轮次**（明细里没有 `gross`）⇒ **跳过**：既不判红，也不计入"已落单"
+         （`targets` 计数语义不可信 —— 那正是本单的根因，不许拿它顶替）；
+      ③ **最新一个活跃轮次**（`targets>0` / `exec_on` / 非 dry）若缺 `gross` 或 `planned`
+         键 ⇒ **判红**（`明细缺字段 ⇒ 无法判定`，**防写出方静默回退**）；
+         只对**最新一轮**判，避免旧明细把 C7 空红一整个窗口。
       ④ `rejected` / `failed` 只用于**说清原因**，不参与判定（目标是"没落地"这件事本身）。
     """
     path = state_dir / "magic_rounds.jsonl"
@@ -323,7 +500,26 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
     except Exception as e:                                # noqa: BLE001
         return False, f"magic_rounds.jsonl 读不懂：{type(e).__name__}: {str(e)[:60]}"
 
-    def _is_trading_round(r: dict) -> bool:
+    def _nonzero_targets(r: dict) -> bool | None:
+        """本轮有没有**非零目标权重**。`None` = 旧格式判不了（见 ②）。
+
+        优先 `gross`（目标权重绝对值之和，`magic.py` 每轮都写）；
+        其次 `targets_nz`（非零目标只数，2026-11-01 起建议加的冗余字段）；
+        只有 `targets` 计数 ⇒ `None`：它的语义是标的个数，**不是**"有信号"。
+        """
+        if r.get("gross") is not None:
+            try:
+                return float(r["gross"]) > 0
+            except (TypeError, ValueError):
+                return None
+        if r.get("targets_nz") is not None:
+            try:
+                return int(r["targets_nz"]) > 0
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _is_active_round(r: dict) -> bool:
         """会真下单的轮次（有目标 + exec 开着 + 非 dry）。"""
         return (int(r.get("targets") or 0) > 0 and bool(r.get("exec_on"))
                 and not r.get("dry"))
@@ -337,22 +533,35 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
         except (TypeError, ValueError):
             return None
 
-    # ③ 最新一个**交易轮次**缺 planned ⇒ 判红（防写出方回退；旧明细不至于把整个窗口空红）
-    latest_trading = next((r for r in reversed(recs) if _is_trading_round(r)), None)
-    if latest_trading is not None and "planned" not in latest_trading:
-        return False, (f"最新一轮交易明细 {latest_trading.get('ts')} **缺 planned 字段** ⇒ "
-                       f"无法判定「计划下单」几笔（防写出方回退：确认部署版本含 "
-                       f"magic.py 的 planned 字段）")
+    # ③ 最新一个**活跃轮次**缺字段 ⇒ 判红（防写出方回退；旧明细不至于把整个窗口空红）
+    latest_active = next((r for r in reversed(recs) if _is_active_round(r)), None)
+    if latest_active is not None:
+        if "gross" not in latest_active:
+            return False, (f"最新一轮明细 {latest_active.get('ts')} **缺 gross 字段** ⇒ "
+                           f"无法判定「有没有非零目标」（防写出方回退：确认部署版本含 "
+                           f"magic.py 的 gross 字段；旧口径 targets=40 恒真不能用）")
+        if "planned" not in latest_active:
+            return False, (f"最新一轮交易明细 {latest_active.get('ts')} **缺 planned 字段** ⇒ "
+                           f"无法判定「计划下单」几笔（防写出方回退：确认部署版本含 "
+                           f"magic.py 的 planned 字段）")
 
     bad: list[dict] = []
-    n_planned_rounds = 0        # planned>0 的轮次数（"计划要下单"）
-    n_placed_rounds = 0         # planned>0 且真的落单的轮次数
-    n_old = 0                   # 旧格式（无 planned）跳过的轮次数
+    n_planned_rounds = 0        # 有非零目标（gross>0）且计划要下单的轮次数
+    n_placed_rounds = 0         # 其中真的落单的轮次数
+    n_old = 0                   # 旧格式（无 gross/targets_nz）跳过的轮次数
+    n_flat = 0                  # 明确空仓（gross==0）的轮次数
     for r in recs:
-        if not _is_trading_round(r):
+        if not _is_active_round(r):
+            continue
+        nz = _nonzero_targets(r)
+        if nz is None:                # ② 旧格式 ⇒ 跳过，不判红、不计入"已落单"
+            n_old += 1
+            continue
+        if not nz:                    # 策略明确说空仓（全 0 目标）⇒ 本来就没有该落地的单
+            n_flat += 1
             continue
         p = _planned(r)
-        if p is None:                 # ② 旧格式 ⇒ 跳过，不判红、不计入"已落单"
+        if p is None:                 # 旧格式（无 planned）⇒ 无法判定，不判红
             n_old += 1
             continue
         if p <= 0:                    # 本轮计划层无事可做（持仓已在目标附近）⇒ 正常
@@ -364,9 +573,14 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
             bad.append(r)
 
     if not bad:
-        tail = f"，旧格式跳过 {n_old} 轮（无 planned 字段）" if n_old else ""
+        tail = []
+        if n_flat:
+            tail.append(f"明确空仓 {n_flat} 轮（gross=0）")
+        if n_old:
+            tail.append(f"旧格式跳过 {n_old} 轮（无 gross/planned 字段）")
         return True, (f"最近 {len(recs)} 轮：计划下单 {n_planned_rounds} 轮 / 已落单 "
-                      f"{n_placed_rounds} 轮{tail}" if recs else "无明细")
+                      f"{n_placed_rounds} 轮"
+                      + ("；" + "，".join(tail) if tail else "") if recs else "无明细")
     r = bad[-1]
     # 拒单原因码（DEF-20261031-02 起 `magic_rounds.jsonl` 里有）—— 让"为什么没下单"一眼可见，
     # 不必再兜 selfcheck → rounds → risk_events 三步。
@@ -454,11 +668,26 @@ def _check_position_in_whitelist(con, state_dir: Path, *, recent_min: int = 30) 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="live_crypto.selfcheck",
-                                 description="加密实盘运行体检（六条判据）")
+                                 description="加密实盘运行体检（C1~C11）")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--state-dir", default=None)
+    # 🔴 DEF-20261031-09 ③（2026-11-01）：**给驱动用的模式**。
+    #    缺陷单的口径是「healthcheck 只放『进程在跑 + 最近一轮是否成功』，业务判据走
+    #    独立 timer + 告警」。本模式就是那个"能被程序消费"的出口：
+    #    单行输出 + rc 语义（0 全绿 / 1 有红），可以直接被 docker HEALTHCHECK、
+    #    systemd `ExecStart=/…/python -m live_crypto.selfcheck --healthcheck`、
+    #    或 cron + 告警脚本消费 —— 不需要人肉看输出。
+    ap.add_argument("--healthcheck", action="store_true",
+                    help="单行输出（rc=0 绿 / 1 红），给容器 healthcheck / systemd timer 用")
     a = ap.parse_args(argv)
     res = check(Path(a.state_dir) if a.state_dir else None)
+    if a.healthcheck:
+        bad = [c for c in res["checks"] if not c["ok"]]
+        head = "OK" if not bad else "FAIL"
+        why = "；".join(f"{c['id']} {c['name']}" for c in bad[:4])
+        print(f"[{head}] selfcheck {res['now']} checks={len(res['checks'])} "
+              f"failed={len(bad)}" + (f" :: {why}" if why else ""))
+        return 0 if res["ok"] else 1
     if a.json:
         print(json.dumps({"schema": 1, **res}, ensure_ascii=False))
     else:

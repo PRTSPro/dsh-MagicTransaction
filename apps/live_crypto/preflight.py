@@ -401,6 +401,44 @@ def check_strategy() -> dict:
                need_criterion=(need or {}).get("criterion"))
 
 
+def check_engine_mode() -> dict:
+    """P10 引擎 × 策略腿数（DEF-20261031-11，2026-11-01）——**硬判据**，不再是"打印腿数"。
+
+    ## 为什么必须有
+
+    P6 只**打印**了腿数（`legs=2`），没有任何闸门。于是 `.env` 一行手误
+    （`ADATA_CRYPTO_MODE=intraday`）就能把三腿策略静默跑成一条腿：**日志全绿、成交照常**，
+    只有事后比对回测才发现"跑的不是那支"。2026-10-27 真踩过一次。
+
+    ## 判什么（双向，任一即 blocked）
+
+    * 策略声明/启用了**引擎没有实现**的腿 ⇒ 引擎会静默丢掉它们；
+    * 引擎会跑的腿被策略**明确关掉**（`panic_en=0`）⇒ 引擎会静默多做。
+
+    能力表 = `intraday.ENGINE_CAPABILITIES`（**单一来源**，不在本模块另写一份）；
+    `ADATA_CRYPTO_MODE → 引擎`映射 = `intraday.MODE_TO_ENGINE`（与 scheduler 分派同源）。
+    """
+    try:
+        from . import intraday as I                                  # noqa: PLC0415
+
+        mode = I.engine_mode()
+        eng = I.MODE_TO_ENGINE.get(mode)
+        if eng is None:
+            return _bad("P10 引擎×策略",
+                        f"ADATA_CRYPTO_MODE={mode!r} 不是已知引擎 "
+                        f"{sorted(I.MODE_TO_ENGINE)} ⇒ 调度器本轮不跑（= 引擎没在干活）",
+                        mode=mode)
+        spec = I.load_spec(None)              # 与引擎**同源解析**（指针 > env > 缺省）
+        r = I.engine_can_carry(spec.get("params") or {}, engine=eng)
+    except Exception as e:                                           # noqa: BLE001
+        return _unknown("P10 引擎×策略", f"判不了（{type(e).__name__}: {str(e)[:100]}）")
+    kw = {"mode": mode, "engine": eng, "missing": r["missing"], "extra": r["extra"],
+          "strategy": spec.get("name")}
+    if not r["ok"]:
+        return _bad("P10 引擎×策略", r["detail"], **kw)
+    return _ok("P10 引擎×策略", r["detail"], **kw)
+
+
 def check_strategy_vs_limits() -> dict:
     """P7 策略权重 / 杠杆 与风控限额**自洽**（2026-10-28）。
 
@@ -487,6 +525,7 @@ def preflight(*, state: Path | None = None, now_ms: int | None = None,
         check_orders_today(st, _limits_for_p9()),
         check_pool_data(now),
         check_strategy(),
+        check_engine_mode(),
         check_strategy_vs_limits(),
     ]
     blockers = [c for c in checks if c["state"] == "blocked"]

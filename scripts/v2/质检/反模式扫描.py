@@ -174,12 +174,20 @@ ALLOW: list[dict] = [
     # 自检夹具里的"内存库/临时表"用法：DuckLake 的性能与静默失败风险都不适用。
     {"rel": "scripts/v2/落地/加密日更.py", "sha12": "4bd6a6b33266", "kind": "executemany",
      "reason": "自检用 mock 连接 `_mc`（内存库），非产线写路径"},
-    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "ebb64b415cbb", "kind": "executemany",
-     "reason": "自检/夹具用 in-memory 连接 `_c`，非产线写路径（funding 2 列）"},
+    # 2026-11-01：同内容 `_c.executemany("INSERT INTO funding VALUES (?,?)")` 现在 **2 处**
+    # （L3928 的 C4b 四周期夹具 + L4007 的 8h→4h 切换夹具，都是 c4b 本轮为 DEF-20261029-06 补的用例）。
+    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "ebb64b415cbb", "kind": "executemany", "n": 2,
+     "reason": "自检/夹具用 in-memory 连接 `_c`，非产线写路径（funding 2 列；**2 处同内容**）"},
     {"rel": "scripts/v2/质检/加密质检.py", "sha12": "4ca898c57ba0", "kind": "executemany",
      "reason": "自检/夹具用 in-memory 连接 `_c`，非产线写路径（kline 3 列）"},
     {"rel": "scripts/v2/质检/加密质检.py", "sha12": "dadaf6f0c100", "kind": "executemany",
      "reason": "自检/夹具用 in-memory 连接 `_c`，非产线写路径（funding 4 列）"},
+    # 2026-11-01（DEF-20261029-05 的 C16 / DEF-20261029-06 的 C4b 自检夹具）：
+    # 同一句 `INSERT INTO symbol_meta VALUES (?, NULL)` 现在有 **2 处**（L3210 的 C16 夹具 + L3593 的 C4b 夹具），
+    # 都是 `duckdb.connect()` 的**内存库**造 `symbol_meta` 基线，非产线写路径。
+    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "ab6ba2439134", "kind": "executemany", "n": 1,
+     "reason": "自检夹具：内存库 `c.executemany(\"INSERT INTO symbol_meta VALUES (?, NULL)\")` 造基数，"
+               "非产线写路径；**2 处同内容**（L3210 C16 夹具 / L3593 C4b 夹具）"},
     {"rel": "scripts/v2/落地/ETF日更.py", "sha12": "c0d820a71f30", "kind": "executemany",
      "reason": "写 `CREATE OR REPLACE TEMP TABLE ev`（临时表，非 DuckLake）"},
     {"rel": "scripts/v2/质检/落地回归.py", "sha12": "9cd602a98d59", "kind": "executemany",

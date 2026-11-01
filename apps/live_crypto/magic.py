@@ -58,6 +58,7 @@ from . import bars_cache  # noqa: E402  —— 实盘 bars 缓存（DEF-20261027
 from .intraday import _iso  # noqa: E402  —— 时间戳格式化复用同一份实现，避免两处漂移
 
 import argparse
+import functools
 import json
 import os
 import sys
@@ -174,15 +175,33 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
             f"             WHERE abs({size_col}) > {PLACEHOLDER})\n"
             "SELECT c.ts_code, c.signal,\n"
             "       (SELECT r.w FROM real r WHERE r.ts_code = c.ts_code AND r.time <= c.time\n"
-            "        ORDER BY r.time DESC LIMIT 1) AS w_src\n"
+            "        ORDER BY r.time DESC LIMIT 1) AS w_src,\n"
+            # 🔴 DEF-20261031-04：必须同时取**来源时刻** —— 没有它就无法判"这个权重有多老"
+            #    （旧实现只取 w，导致引擎用 27h55m 前的权重建仓且无从发现）。
+            "       (SELECT r.time FROM real r WHERE r.ts_code = c.ts_code AND r.time <= c.time\n"
+            "        ORDER BY r.time DESC LIMIT 1) AS w_time\n"
             "FROM cur c WHERE c.signal IS NOT NULL",
             [dec_pq]).fetchall()
         n_rows = con.execute("SELECT count(*) FROM read_parquet(?)", [dec_pq]).fetchone()[0]
     finally:
         con.close()
 
-    targets, absent = map_targets(rows)
+    targets, absent = map_targets([(r[0], r[1], r[2]) for r in rows])
+    # 🔴 DEF-20261031-04 新鲜度闸：来源时刻过老 ⇒ 目标置 0（见 `apply_freshness` docstring）
+    w_times = {str(r[0]): r[3] for r in rows if r[3] is not None}
+    # env 覆盖**只许更严**（窗口更短），与 `RiskLimits.from_env()` 同一语义：
+    # 非法/空/≤0 ⇒ 回缺省；大于缺省 ⇒ 夹回缺省（否则"设成 100 年"就等于关闸）。
+    try:
+        _env_age = float(os.environ.get("ADATA_MAGIC_MAX_WEIGHT_AGE_S")
+                         or DEFAULT_MAX_WEIGHT_AGE_S)
+    except (TypeError, ValueError):
+        _env_age = DEFAULT_MAX_WEIGHT_AGE_S
+    if _env_age <= 0:
+        _env_age = DEFAULT_MAX_WEIGHT_AGE_S
+    max_age = min(_env_age, DEFAULT_MAX_WEIGHT_AGE_S)
+    targets, expired = apply_freshness(targets, w_times, as_of=latest, max_age_s=max_age)
     return {"targets": targets, "absent": absent, "as_of": str(latest),
+            "expired": expired, "max_weight_age_s": max_age,
             "sizing": "weight" if size_col == "weight" else "frac_legacy",
             "gross": round(sum(abs(v) for v in targets.values()), 6),
             "rows": int(n_rows), "seconds": round(time.time() - t0, 2)}
@@ -217,8 +236,78 @@ def map_targets(rows) -> "tuple[dict[str, float], list[str]]":
     return targets, sorted(absent)
 
 
-def _st_snapshot(client) -> None:
-    """只读账户并写一条 `equity` 心跳（不下单、不碰 bar 闸）。早退路径专用。"""
+#: 目标权重**来源时刻**的最大年龄（秒）。超过 ⇒ 目标视为失效（置 0）。
+#: 🔴 DEF-20261031-04（2026-11-01）：改前**没有下界** —— `w_src` 只取"最近一次非占位权重"，
+#:    不看它有多老 ⇒ 生产实证：MASKUSDT 用 **2026-10-30T03:40** 的恐慌腿权重 0.30，
+#:    在 **2026-10-31T07:35** 才建仓（信号晚 27h55m），仓位 1328U vs 意图 556U = 2.4× 超配。
+#: 取值依据：策略在役常态持仓到 8 小时（回测 4 段 / 占持仓时长 8.8%），
+#:    所以窗口必须 > 8h 才不误伤常态；同时 < 27h55m 才能挡住实证那笔。
+#:    24h 是"两者之间、且是自然日"的选择 —— 不是拍的：要改它走 env，别改缺省。
+DEFAULT_MAX_WEIGHT_AGE_S = 86_400.0
+
+
+def _secs_between(later, earlier) -> float | None:
+    """两个时间戳相差秒数；不可比 ⇒ None（**不猜**）。"""
+    try:
+        return float((later - earlier).total_seconds())
+    except (TypeError, AttributeError, ValueError):
+        return None
+
+
+def apply_freshness(targets: dict[str, float], w_times: dict[str, object], *,
+                    as_of, max_age_s: float = DEFAULT_MAX_WEIGHT_AGE_S
+                    ) -> "tuple[dict[str, float], dict[str, dict]]":
+    """目标权重的**新鲜度闸**（DEF-20261031-04）。纯函数。
+
+    对每个**非零**目标，检查它来源的那根 bar 距 `as_of`（本轮最新 bar）多久：
+
+    | 情形 | 产出 |
+    |:--|:--|
+    | 年龄 ≤ `max_age_s` | 保留原权重（ac ②"窗口内仍须按该权重执行"） |
+    | 年龄 > `max_age_s` | **置 0**（ac ①"目标必须为 0"） |
+    | 找不到来源时刻 | **置 0**（fail-closed：拿不到新鲜度证据就不建仓） |
+    | 目标本来就是 0（显式平仓） | 原样保留 —— 平仓**不需要**新鲜度证据 |
+
+    ⚠️ 这里改的是**目标**，不是"要不要平仓"：置 0 之后执行层会给出平仓单，
+    这正是"过期信号不许继续持有"的语义。
+    """
+    if max_age_s is None:
+        max_age_s = DEFAULT_MAX_WEIGHT_AGE_S
+    if float(max_age_s) <= 0:
+        # 不许"关掉闸"：这是安全边界，非法配置直接报错而不是静默放宽
+        raise ValueError(f"max_weight_age_s 必须 > 0，收到 {max_age_s!r}（新鲜度闸不许关）")
+    out: dict[str, float] = dict(targets)
+    expired: dict[str, dict] = {}
+    for sym, w in targets.items():
+        if abs(float(w)) <= 1e-9:            # 显式平仓：不需要新鲜度
+            continue
+        t = w_times.get(sym)
+        if t is None:
+            out[sym] = 0.0
+            expired[sym] = {"reason": "no_weight_time（拿不到来源时刻 ⇒ fail-closed 不建仓）"}
+            continue
+        age = _secs_between(as_of, t)
+        if age is None:
+            out[sym] = 0.0
+            expired[sym] = {"reason": "weight_time 不可比 ⇒ fail-closed",
+                            "weight_time": str(t)}
+            continue
+        if age > float(max_age_s):
+            out[sym] = 0.0
+            expired[sym] = {"weight_time": str(t), "age_s": round(age, 1),
+                            "max_age_s": float(max_age_s),
+                            "reason": "目标权重过期（信号太老）⇒ 置 0"}
+    return out, expired
+
+
+def _st_snapshot(client, *, dry: bool = False) -> None:
+    """只读账户并写一条 `equity` 心跳（不下单、不碰 bar 闸）。早退路径专用。
+
+    🔴 `dry=True` 时把 `dry` 传给台账（DEF-20261031-10）：安全态（dry_run）不许往
+    **事实表**写行，否则"dry 一轮后台账行数变了"，历史脏行还会压制真实开仓。
+    ⚠️ **不要**写成 `dry=not exec_on`：EXEC=off 的只读监测轮**必须**写 equity 心跳，
+    否则 selfcheck C1（靠 equity 两条间隔判活）与 C3 对账会整片红。
+    """
     from . import ledger as led_mod                     # noqa: PLC0415
     try:
         st = _state()
@@ -229,11 +318,44 @@ def _st_snapshot(client) -> None:
         acct = account_snapshot(client)
         led.snapshot_account(equity=acct["equity"], wallet=acct["wallet"],
                              available=acct["available"], unrealized=acct["unrealized"],
-                             margin_used=acct["margin_used"], positions=[])
+                             margin_used=acct["margin_used"], positions=[], dry=dry)
     except Exception:                                    # noqa: BLE001
         pass                                             # 心跳失败不阻断本轮
 
 
+def _single_flight_magic(fn):
+    """**单飞锁**（DEF-20261031-13 ③，2026-11-01）：同一 state 目录并发跑 magic ⇒ 后来者拒跑。
+
+    为什么必须有：调度器里的 magic 轮已经包在 `live_core.state_lock._guarded()` 里，
+    但**容器外**（`docker exec adata-crypto python -m live_crypto.magic …`、手工补跑、
+    另一颗引擎误发）会绕过调度器 ⇒ 两条进程同时下单 / 同时写同一份台账。
+    实测证据：2026-10-31 15:36:46 有一条 dry 记录出现在 EXEC=on 的 state 里。
+
+    口径：**fail-closed**（抢不到就本轮不跑，不排队硬等），返回 `skipped/LOCK_HELD`
+    而不是抛异常 —— 调度器照常记 rc=0（这不是故障，是"别跑到一起"）。
+    """
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        try:
+            # `live_core` 与 `live_crypto` 同级（都在 `<repo>/apps/` 下）⇒ 导入前先把 apps 放进 sys.path
+            _apps = str(_root() / "apps")
+            if _apps not in sys.path:
+                sys.path.insert(0, _apps)
+            from live_core.state_lock import LockHeld, single_flight   # noqa: PLC0415
+        except Exception:                                              # noqa: BLE001
+            return fn(*a, **kw)          # 锁模块不可用 ⇒ 不阻断（缺锁比乱拒单好排查）
+        st = _state()
+        try:
+            with single_flight(st, key="magic", tag="magic-round"):
+                return fn(*a, **kw)
+        except LockHeld as e:
+            return {"schema": 1, "ok": True, "engine": "magic", "skipped": True,
+                    "dry_run": bool(kw.get("dry_run")), "code": "LOCK_HELD",
+                    "reason": str(e)[:300]}
+    return wrapper
+
+
+@_single_flight_magic
 def run_round(*, env: str = "testnet", strategy_path: str | None = None,
               dry_run: bool = False, limit: int = DEFAULT_LIMIT,
               now_ms: int | None = None) -> dict:
@@ -297,7 +419,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         #    两条记录的间隔」，而本函数原先在早退时不写 equity ⇒ 心跳变成**每 5 分钟一条**
         #    （只有新 bar 才写）⇒ C1 恒红（实测 273s > 180s）。
         #    代价：每轮多一次 `account()`（weight 5），60 秒一轮 ⇒ 5 weight/min，可忽略。
-        _st_snapshot(client)
+        _st_snapshot(client, dry=bool(dry_run))
         out.update({"skipped": True,
                     "reason": f"bar {_iso(cur_bar_ms)} 已处理（快路径：已拉 {len(df)} 根行情，未重算/未下单）"})
         out["seconds"] = round(time.time() - t0, 2)
@@ -344,7 +466,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                         "detail": f"{type(e).__name__}: {str(e)[:200]}"}
         print(f"[warn] bars 缓存不可用 ⇒ 本轮不下单（fail-closed，DEF-20261027-14）："
               f"{out['cache']['detail']}", file=sys.stderr)
-        _st_snapshot(client)                            # 心跳照写（selfcheck C1 靠它）
+        _st_snapshot(client, dry=bool(dry_run))         # 心跳照写（selfcheck C1 靠它）
         out.update({"skipped": True,
                     "reason": "bars 缓存/行情不可用（fail-closed：本轮不计算不下单）"})
         _append_round_log(st, out, cur_bar_ms=cur_bar_ms, exec_on=exec_on, dry_run=dry_run)
@@ -371,8 +493,20 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     # 它们若有持仓，本轮不会动（fail-closed），且这个数必须进轮明细让判据看见。
     out["targets_absent"] = {"n": len(res.get("absent") or []),
                              "symbols": (res.get("absent") or [])[:10]}
+    # 🔴 DEF-20261031-04：过期权重的标的必须能被**看见**（C 类判据/告警靠这一行）
+    _exp = res.get("expired") or {}
+    out["targets_expired"] = {"n": len(_exp), "max_weight_age_s": res.get("max_weight_age_s"),
+                              "symbols": sorted(_exp)[:10],
+                              "detail": {k: _exp[k] for k in sorted(_exp)[:5]}}
 
     led = led_mod.Ledger((st / "ledger.duckdb") if st else led_mod.default_path())
+    # 🔴 DEF-20261031-04 ac ④：过期目标必须**落 risk_events**（可统计、可告警），
+    #    不能只体现在 `targets=0` 里 —— 否则"有多少仓位是因为信号过期才平的"永远查不到。
+    for _sym, _info in _exp.items():
+        try:
+            led.record_risk("STALE_TARGET", str(_sym), "SELL", 0.0, dict(_info))
+        except Exception:                              # noqa: BLE001  —— 落账失败不阻断本轮
+            out.setdefault("warnings", []).append(f"STALE_TARGET 落账失败: {_sym}")
     # 🔴 权益读取收进 `account.account_snapshot`（2026-10-28）：读成 0 时**抛**，
     #    不让"权益 0 ⇒ 目标全 0 ⇒ 把仓位全卖光"这条静默清仓面存在。
     from .account import AccountUnavailable, account_snapshot        # noqa: PLC0415
@@ -402,7 +536,9 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                                      "leverage": p.get("leverage"),
                                      "margin": p.get("positionInitialMargin")}
                                     for p in positions
-                                    if float(p.get("positionAmt") or 0) != 0])
+                                    if float(p.get("positionAmt") or 0) != 0],
+                         # DEF-20261031-10: dry_run rounds must not write fact rows
+                         dry=bool(dry_run))
 
     tgts = res["targets"]
     if exec_on:
@@ -432,6 +568,27 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                        "rejected": r.rejected, "failed": r.failed, "skipped": r.skipped}
     else:
         out["exec"] = {"note": "ADATA_CRYPTO_EXEC != on ⇒ 本轮不下单（只对账）"}
+
+    # 🔴 DEF-20261031-08（2026-11-01）：**交易所侧兜底止损**（不依赖本进程存活）。
+    #    实盘实测：5 笔订单全是 MARKET、零 STOP 单 ⇒ 容器挂了持仓裸奔。
+    #    开关缺省 off（`ADATA_STOP_GUARD=on` 才真挂单）：新机制首次上线要灰度 + 部署窗口验证
+    #    （ac ③「kill 容器后 30 分钟仍有兜底」只能在部署后验，本轮不部署）。
+    #    ⚠️ 即使不挂单，也要把「有多少持仓没有兜底」报出来 —— 那是 ac ① 的判据入口。
+    try:
+        from . import protective_stops as ps_mod                    # noqa: PLC0415
+        if ps_mod.guard_enabled():
+            out["protective_stops"] = ps_mod.ensure(
+                client, client.position_risk(),
+                dry_run=bool(dry_run or not exec_on), utc_date=_utc_date(now_ms))
+        else:
+            _a = ps_mod.audit(client, positions)
+            out["protective_stops"] = {"enabled": False,
+                                       "n_positions": _a.get("n_positions"),
+                                       "n_protected": _a.get("n_protected"),
+                                       "unprotected": _a.get("unprotected")}
+    except Exception as e:                              # noqa: BLE001  —— 兜底失败不阻断轮次
+        out["protective_stops"] = {"ok": False,
+                                   "error": f"{type(e).__name__}: {str(e)[:160]}"}
 
     syms = sorted({*(p.get("symbol") for p in positions
                      if float(p.get("positionAmt") or 0) != 0),

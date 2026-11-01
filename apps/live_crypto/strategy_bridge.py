@@ -19,10 +19,13 @@ r"""strategy_bridge.py —— **策略 → 目标权重**的唯一接缝（`live
 * **目标权重带符号**：`signal ∈ {-1, 0, 1}`，`weight = signal × weight`。
   `signal=0` ⇒ 目标 0 ⇒ 平掉该标的。
 
-`weight` 列缺席时回落到**旧 `frac` 口径**（保证金占可用现金比例；策略以 1x 杠杆、
+* `weight` 列缺席时回落到**旧 `frac` 口径**（保证金占可用现金比例；策略以 1x 杠杆、
 `frac_mode=runsum` 时 `Σfrac = Σ|w|` = 设计目标敞口）——只为兼容尚未迁移的老策略文件，
 `meta.sizing` 会把实际口径如实回报（`weight` / `frac_legacy`）。
 
+* **显式 0 必须留在产物里**（DEF-20261031-12）：`signal=0` ⇒ `targets[sym]=0.0`（⇒ 平仓）。
+  只有 `signal IS NULL`（策略没表态/数据缺）才**不进** `targets`——那才是「缺席」，
+  执行层按 `absent="skip"` 不动。三引擎同一张语义表见 `tick.py` 模块头。
 * 只取**最新交易日**那一行（策略是日频，UTC 00:00 对齐）。
 
 ## 🔴 旧口径的已知冲突（2026-10-23 实测，**不是本模块能解决的**；新口径已消除）
@@ -125,16 +128,43 @@ def build_targets(*, strategy_path: str, end: str, work_dir: Path,
     finally:
         con.close()
 
-    targets: dict[str, float] = {}
-    for sym, sig, sz in rows:
-        w = float(sig) * float(sz)
-        if abs(w) > 1e-12:
-            targets[sym] = w
-    return {"targets": targets, "as_of": str(latest), "n_positions": len(targets),
+    mapped = rows_to_targets(rows)
+    targets, zeroed = mapped["targets"], mapped["zeroed"]
+    n_pos = sum(1 for v in targets.values() if abs(float(v)) > 1e-12)
+    return {"targets": targets, "as_of": str(latest), "n_positions": n_pos,
+            # `target_symbols` = **策略明确表态过的全集**（含 0）。它与持仓集求差集，
+            # 差出来的才是"策略没表态"（absent），见 `tick.run_tick` ③。
+            "target_symbols": sorted(targets), "zeroed": sorted(zeroed),
             "sizing": "weight" if size_col == "weight" else "frac_legacy",
             "gross": round(sum(abs(v) for v in targets.values()), 6),
             "bars_rows": int(meta.get("rows") or 0), "decisions_rows": int(n_dec),
             "seconds": round(time.time() - t0, 2)}
+
+
+def rows_to_targets(rows) -> dict:
+    """`(sym, signal, size)` 行 → `{"targets": {sym: signed_weight}, "zeroed": [...]}`。
+
+    **纯函数**（不读盘不联网）—— 这是"策略说什么"到"执行层该怎么动"的翻译点，所以抽出来单测
+    （`tests/test_engine_mode_guard.py` 的 D12 组钉它）。
+
+    ## 🔴 显式 0 必须留下（DEF-20261031-12，2026-11-01）
+
+    旧实现 `if abs(w) > 1e-12: targets[sym] = w` 把零目标**从 dict 里删掉** ⇒ 它和
+    "策略没表态 / 该标的数据缺"在下游**完全不可区分**；而 `executor.plan_orders(absent="skip")`
+    对"缺席"的语义是**不动** ⇒ 策略说"不要了"的仓位**永远不会被平**。
+    实测口径：`signal=0` 是策略的**明确表态**，必须产出 `0.0` 目标（⇒ 平仓）。
+    与 `magic.map_targets` 同一口径（那儿 2026-10-27 已修，本桥接是同一个坑的另一半）。
+    """
+    targets: dict[str, float] = {}
+    zeroed: list[str] = []
+    for sym, sig, sz in rows:
+        w = float(sig) * float(sz)
+        if abs(w) > 1e-12:
+            targets[str(sym)] = w
+        else:
+            targets[str(sym)] = 0.0
+            zeroed.append(str(sym))
+    return {"targets": dict(sorted(targets.items())), "zeroed": sorted(zeroed)}
 
 
 def main(argv: list[str] | None = None) -> int:

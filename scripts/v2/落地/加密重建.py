@@ -1730,19 +1730,40 @@ def cmd_load_day(con, args, days: list[str]) -> int:
 
 
 def _write_ledger_for_unit(con, sp, ds: str, fr: str | None, day: str, n_rows: int) -> None:
-    """同事务内写 `import_log` 两层：1 条 unit + （kline）N 条符号明细。
+    """同事务内写 `import_log` 两层：1 条 unit + **逐标的**明细。
 
     🔴 两层的关系由门禁「加密质检」**C6b** 硬判（unit.rows == 明细 rows 之和）。
     🔴 kline 明细**全 8 档**都写（lead 2026-10-28 拍板：C12b 的能力不该按档打折）。
+
+    🔴🔴 **2026-11-01（`DEF-20261101-01`）：明细层从"只有 kline"扩到 6 个事实表**。
+       事故现场（实测 `import_log`，2026-11-01）：`funding/2026-10-01` 有
+       **unit=2881** 一条、**明细只有 26 只（sum=90）** ⇒ C6b 每晚红 28 个单元。
+       根因就是本函数旧实现：
+         · unit 行按**整天全量** `n_rows` 写（funding 一天 ~2.8 千行）；
+         · 明细层 `if ds == "kline":` —— **只有 kline 写**，其余 5 个数据集**一条明细都不写**；
+         · 而 `落地\\加密归档源.py::mark_units`（b5 归档批，一轮只取 26 只标的）**会为同一键写明细**
+           ⇒ 同一 `(dataset,freq,day)` 被**两个写入方**按两套口径维护 ⇒ 必然对不上。
+       口径（与 `加密归档源._upsert_unit_row` 的"unit 由明细聚合"一致）：
+         **unit.rows == 本日该表逐标的 count 之和**，明细由**本事务**一起写 ⇒ 两个数永远同源。
+       成本：多 ~529 条/日/数据集（404 天 × 5 表 ≈ 100 万行级别账本）—— 账本是 DuckLake 小表，
+       且 `import_log` 本来就按 (dataset,freq,trade_date) 分区，实测写入在秒级（见本函数调用点的耗时行）。
     """
     import pandas as pd
     now = datetime.now()
     freq = fr or ""
     rows = [(ds, "", freq, "", "", day, int(n_rows), "ok", 0, now, "unit")]
+    _ts = getattr(sp, "ts", "") or "ts"
     if ds == "kline":
         det = con.execute(
             f"SELECT symbol, count(*) AS n FROM {V2_ALIAS}.kline "
             f"WHERE freq = ? AND CAST(ts AS DATE) = CAST(? AS DATE) GROUP BY 1", [freq, day]).fetchall()
+        rows += [(ds, s, freq, "", "", day, int(n), "ok", 0, now, "symbol") for s, n in det]
+    elif _ts:
+        # 其余 5 个事实表（funding / open_interest / long_short / taker_ratio / metrics_5m）：
+        # 日键 = `CAST(<spec.ts> AS DATE)`（funding 没有 ts 列，用 funding_time）。
+        det = con.execute(
+            f"SELECT symbol, count(*) AS n FROM {V2_ALIAS}.{sp.name} "
+            f"WHERE CAST({_ts} AS DATE) = CAST(? AS DATE) GROUP BY 1", [day]).fetchall()
         rows += [(ds, s, freq, "", "", day, int(n), "ok", 0, now, "symbol") for s, n in det]
     # 唯一性：DuckLake 无 UNIQUE ⇒ 显式 DELETE 同键（幂等）
     con.execute("DELETE FROM import_log WHERE dataset=? AND freq=? AND "
@@ -1763,6 +1784,116 @@ def _write_ledger_for_unit(con, sp, ds: str, fr: str | None, day: str, n_rows: i
                     "rows, status, elapsed_ms, created_at, granularity FROM _ld_ledger")
     finally:
         con.unregister("_ld_ledger")
+
+
+# ---------------------------------------------------------------- --fix-ledger
+#: C6b 不变量的**副本**（与 `质检\加密质检.py::c6b_ledger_hierarchy` 逐条同义）。
+#: 🔴 为什么在这里复制一份而不是 import 质检模块：`质检\` 归 C4b（本轮写域红线），
+#:    `加密重建.py` 不许依赖它的私有实现；而**判据只能有一处定义**这条，用
+#:    `加密重建.py --self-test` 的 C6b 对拍用例（同一批夹具喂两边）来钉。
+C6B_VIOLATION_SQL = """
+        WITH d AS (
+            SELECT dataset, freq, trade_date, sum(rows) AS s, count(*) AS n,
+                   count(*) FILTER (WHERE symbol IS NULL OR symbol='') AS n_bad
+            FROM import_log
+            WHERE granularity='symbol' AND coalesce(rows, 0) > 0
+            GROUP BY 1, 2, 3
+        ), u AS (
+            SELECT dataset, freq, trade_date, sum(rows) AS rows_u, count(*) AS n_u
+            FROM import_log WHERE granularity='unit' GROUP BY 1, 2, 3
+        )
+        SELECT coalesce(d.dataset, u.dataset) AS dataset,
+               coalesce(d.freq, u.freq)       AS freq,
+               coalesce(d.trade_date, u.trade_date) AS trade_date,
+               coalesce(u.rows_u, -1)         AS unit_rows,
+               coalesce(d.s, 0)               AS detail_sum,
+               CASE WHEN d.n_bad > 0 THEN 'detail_symbol_empty'
+                    WHEN coalesce(u.n_u, 0) = 0 THEN 'unit_row_missing'
+                    WHEN coalesce(u.n_u, 0) > 1 THEN 'unit_row_duplicated'
+                    ELSE 'rows_mismatch' END  AS kind
+        FROM d FULL OUTER JOIN u USING (dataset, freq, trade_date)
+        WHERE d.n IS NOT NULL
+          AND (d.n_bad > 0
+               OR coalesce(u.n_u, 0) <> 1
+               OR coalesce(u.rows_u, -1) <> coalesce(d.s, 0))
+"""
+
+
+def c6b_violations(con) -> list[tuple]:
+    """当前 `import_log` 的两层不一致清单（与 C6b **同一口径**）。"""
+    return con.execute(C6B_VIOLATION_SQL).fetchall()
+
+
+def cmd_fix_ledger(con, args) -> int:
+    r"""把 `import_log` 的两层**重建成同源**（幂等；`--dry-run` 只看不写）。
+
+    🔴 为什么要有（`DEF-20261101-01`，2026-11-01）：账本的两层被两个写入方按两套口径维护 ⇒
+    `funding/2026-10-01` 之类出现 unit=2881 而明细只有 26 只（sum=90），C6b 每晚红 28 个单元。
+    修法（**与 `_write_ledger_for_unit` 同一条路径**，不新造第二套）：
+      只挑 **C6b 判红**的键 ⇒ 按**业务层当天逐标的 count** 重写 unit + 全量明细（一个事务）。
+    为什么"重算而不是拿现有明细求和"：现有明细可能是**子集**（归档批只 26 只），
+    拿它求和会把 unit 改小（2881 → 90）—— 那是把"账实不符"从一边换到另一边。
+    ⇒ 唯一真相 = **业务层当天实际行数**；明细由它派生，unit 由明细求和（同事务）。
+    """
+    import pandas as pd
+    if not open_v2(con, args, create=False):
+        hr(f"  ✗ v2 不存在：{args.lake_dir}")
+        return 1
+    bad = c6b_violations(con)
+    if not bad:
+        hr("  ✓ import_log 两层已一致（C6b 不变量无违反）⇒ 无需修复")
+        return 0
+    by_ds: dict[str, int] = {}
+    for _ds, _fq, _d, _ur, _s, _k in bad:
+        by_ds[_ds] = by_ds.get(_ds, 0) + 1
+    hr(f"  C6b 判红 {len(bad)} 个 (dataset,freq,day)｜按数据集 {by_ds}")
+    for ds, fq, d, ur, s, k in bad[:6]:
+        hr(f"    · {ds}/{fq or '-'}/{d}：unit={ur} 明细和={s}（{k}）")
+    if len(bad) > 6:
+        hr(f"    …… 另 {len(bad) - 6} 个")
+    if args.dry_run:
+        hr("  [dry-run] 不做改动；去掉 --dry-run 才会重写这些键的两层")
+        return 0
+    ds_filter = {x.strip() for x in (args.datasets or "").split(",") if x.strip()}
+    done = 0
+    failed: list[str] = []
+    for ds, fq, d, _ur, _s, _k in bad:
+        if ds_filter and ds not in ds_filter:
+            continue
+        sp = SPECS.get(ds)
+        if sp is None or not getattr(sp, "ts", ""):
+            failed.append(f"{ds}/{fq or '-'}/{d}：无 SPECS 口径（{sp}）⇒ 不猜，跳过")
+            continue
+        day = str(d)[:10]
+        try:
+            where = (f"freq = ? AND " if ds == "kline" else "") + \
+                    f"CAST({sp.ts} AS DATE) = CAST(? AS DATE)"
+            params = ([fq] if ds == "kline" else []) + [day]
+            n = int(con.execute(
+                f"SELECT count(*) FROM {V2_ALIAS}.{sp.name} WHERE {where}", params).fetchone()[0])
+            con.execute("BEGIN TRANSACTION")
+            try:
+                _write_ledger_for_unit(con, sp, ds, fq or None, day, n)
+                con.execute("COMMIT")
+            except Exception:                              # noqa: BLE001
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:                          # noqa: BLE001
+                    pass
+                raise
+            done += 1
+        except Exception as exc:                           # noqa: BLE001
+            failed.append(f"{ds}/{fq or '-'}/{d}：{type(exc).__name__}: {str(exc)[:120]}")
+    hr(f"  重写 {done} 个键（unit + 全量明细，同事务）｜失败 {len(failed)}")
+    for f in failed[:8]:
+        hr(f"    ✗ {f}")
+    left = c6b_violations(con)
+    if left:
+        hr(f"  ✗ 修复后 C6b 仍红 {len(left)} 个："
+           + "; ".join(f"{a}/{b or '-'}/{c}(unit={d},明细={e},{f})" for a, b, c, d, e, f in left[:4]))
+        return 1
+    hr("  ✓ 修复后 C6b 无违反（unit.rows == 明细 rows 之和）")
+    return 0
 
 
 # ---------------------------------------------------------------- --maintain
@@ -3029,6 +3160,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--force", action="store_true", help="--partition 时允许表非空仍改分区（危险）")
     ap.add_argument("--compact", action="store_true", help="--maintain 时加做小文件合并")
     ap.add_argument("--no-content", action="store_true", help="--verify 只比行数，不比内容指纹")
+    ap.add_argument("--fix-ledger", action="store_true",
+                    help="按 C6b 判红键重写 import_log 两层（unit + 全量明细，同事务；幂等）")
     ap.add_argument("--dry-run", action="store_true", help="只打印计划，不写")
     ap.add_argument("--json", action="store_true", help="末尾追加 schema=1 envelope（stdout）")
     return ap
@@ -3054,10 +3187,10 @@ def main(argv=None) -> int:
             return 2   # bad_args：调用方式不对，不是数据判据不通过
     if not any((args.init, args.partition, args.load, args.load_all, args.load_day, args.verify,
                 args.maintain, args.status, args.build_universe, args.build_funding,
-                args.audit, args.load_symbol_meta)):
+                args.audit, args.load_symbol_meta, args.fix_ledger)):
         ap.error("至少给一个动作：--init / --partition / --load / --load-all / --load-day / --resume / "
                  "--verify / --load-symbol-meta / --build-universe / --build-funding / --audit / --maintain / "
-                 "--status / --print-ddl / --self-test")
+                 "--status / --print-ddl / --fix-ledger / --self-test")
     if args.load and not args.load_all and not args.month:
         ap.error("--load 需要 --month YYYY-MM（全量请用 --load-all）")
 
@@ -3072,6 +3205,8 @@ def main(argv=None) -> int:
             return cmd_status(con, args)
         if args.maintain:
             return cmd_maintain(con, args)
+        if args.fix_ledger:
+            return cmd_fix_ledger(con, args)
         if args.verify:
             return cmd_verify(con, args)
         if args.load_day:

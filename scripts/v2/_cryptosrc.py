@@ -1540,6 +1540,16 @@ def _ts_ends(obj):
     return _item_ts(obj[0]), _item_ts(obj[-1])
 
 
+def _as_int(v):
+    """宽松 int（窗口参数可能是 str/None/float）；认不出 ⇒ None（**不抛**）。"""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
 class _Page:
     """原始层里的**一个分片** = 一次 HTTP 响应的原样字节（解析后）。
 
@@ -1548,20 +1558,59 @@ class _Page:
     窗口尾部那段字节**物理上不可能在里面**（请求发出时数据还不存在）⇒ 这里把它截掉，
     让"选页"与"覆盖判定"都按**真实可答区间**算，而不是按请求参数谎报的区间。
     `None` = `.meta.landed_at` 缺失/解析不出 ⇒ **不做截断判定**（行为与改动前逐位相同）。
+
+    `src_dir`（2026-11-01，`DEF-20261029-03`）= 这份分片**落在哪个日目录**（`YYYY-MM-DD`）。
+    为什么必须记：`unit_windows` 现在要把被丢掉的分片**点名**（ident / 目录 / 原因），
+    而"目录"这个信息在 `_Page` 之外 —— 原来只能报 ident，无法区分"同一天的两个分片"与
+    "两天的各一个分片"，点名就退化成一个数字。
     """
 
-    __slots__ = ("params", "obj", "n", "ts_first", "ts_last", "cover_end")
+    __slots__ = ("params", "obj", "n", "ts_first", "ts_last", "cover_end", "src_dir")
 
-    def __init__(self, params, obj, cover_end=None):
+    def __init__(self, params, obj, cover_end=None, src_dir=None):
         self.params = dict(params or {})
         self.obj = obj
         self.n = _count_items(obj)
         self.ts_first, self.ts_last = _ts_ends(obj)
         self.cover_end = cover_end
+        self.src_dir = src_dir
 
     def __repr__(self) -> str:                                  # pragma: no cover
         return (f"<Page n={self.n} params={self.params} "
                 f"ts={self.ts_first}~{self.ts_last} cover_end={self.cover_end}>")
+
+
+def landed_at_ms(meta: dict | None) -> int | None:
+    r"""`.meta.landed_at` → **落层那一刻的精确毫秒**（UTC epoch ms）；解析不出 ⇒ `None`。
+
+    🔴 为什么必须有（`DEF-20261029-04`，2026-11-01）：`cover_end` 原来取 `landed_day_ms`
+    = "落层日 **00:00**"（**向下取整到日**），而 `unit_windows` 的判定是 `e <= s ⇒ 丢`。
+    实测（`raw\crypto\2026-10-21\0GUSDT.taker_ratio.gz.meta`）：
+        请求窗口 `10-21 00:00 ~ 10-21 23:59:59`（**整天**，不是 08:00 起）、
+        `landed_at = 10-21T19:08:58+0800`（= 10-21 11:08Z，就在**同一 UTC 日**）
+        ⇒ `cover_end` 取整成 `10-21 00:00` == `startTime` ⇒ `e <= s` ⇒ **整条分片被静默丢**。
+    实测规模：`taker_ratio` 10-21 **524/525** 份、10-22 **524/524**、10-23 **521/524** 全被丢
+    （三天的整天都被丢，只靠 10-29 补进来的 vision CSV 分片掩盖住，所以 C12a 看起来还有数）。
+
+    ⚠️ **两个时钟，别混用**（本函数 = 精确；`landed_day_ms` = 日粒度）：
+      · **回放/切窗**（`unit_windows`、`_Page.cover_end`）用**精确**毫秒 —— 它回答
+        "这份字节最远能答到哪一刻"；
+      · **计划侧"这一整天能不能重建"**（`加密事实层._cover_window`）继续用**日粒度**
+        （落层日的前一日才算"整天可答"，见那边的尾裁注释）—— 一份 11 小时的半截分片
+        不能声称"这一天可从原始层重建"。
+    两者不是同一个问题，所以不合并。
+    """
+    s = str((meta or {}).get("landed_at") or "")
+    if not s:
+        return None
+    try:
+        dt = datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z").astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None                       # 无时区/异形 ⇒ 不猜（退回改动前行为）
+    try:
+        return int(dt.timestamp() * 1000)
+    except (OverflowError, OSError):      # pragma: no cover
+        return None
 
 
 def landed_day_ms(meta: dict | None) -> int | None:
@@ -1579,15 +1628,12 @@ def landed_day_ms(meta: dict | None) -> int | None:
     **`landed_at` 的 UTC 日 ≤ 该分片声称覆盖的最后一日 ⇒ 那一天必然不全**。
 
     ⚠️ 刻意**不猜**：`landed_at` 缺失、或没有时区（老手写文件）⇒ 返回 `None`（不截断）。
+    ⚠️ 解析走 `landed_at_ms`（**一处实现**，防两个时钟漂移）；本函数只多做一步"向下取整到日"。
     """
-    s = str((meta or {}).get("landed_at") or "")
-    if not s:
+    ms = landed_at_ms(meta)
+    if ms is None:
         return None
-    try:
-        dt = datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z").astimezone(timezone.utc)
-    except (ValueError, TypeError):
-        return None                       # 无时区/异形 ⇒ 不猜（退回改动前行为）
-    d = dt.date()
+    d = datetime.fromtimestamp(ms / 1000, timezone.utc).date()
     return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() * 1000)
 
 
@@ -1679,6 +1725,12 @@ class RawReplayClient:
         self.missing: list[dict] = []           # 显式点名（ident / 请求窗口 / 原因）
         #: 回放用了**半截**原始层的次数（`DEF-20261024-03`：可数可查，不许静默）
         self.half_served = 0
+        #: 切窗账本（`DEF-20261029-03`/`-04`）：被丢的分片与被截短的窗口，**可数可点名**。
+        #: 三条 `continue` 原来是静默通道；现在每条都进这两份清单（见 `window_report`）。
+        self._win_drops: list[dict] = []
+        self._win_truncs: list[dict] = []
+        self._win_drop_seen: set = set()
+        self._win_kept = 0
         self._store = store if store is not None else _RawStore(self.domain)
         self._log = log
         self._lookback = max(0, int(lookback_days))
@@ -1745,9 +1797,14 @@ class RawReplayClient:
 
     def stats(self) -> dict:
         """回放读数（进 `--json` 的 summary，人读日志也用它）。"""
+        _wr = self.window_report()
         return {"domain": self.domain, "calls": self.calls, "served": self.served,
                 "idents": len(self._files), "missing": len(self.missing),
                 "half_served": self.half_served,
+                # 🔴 2026-11-01（`DEF-20261029-03`/`-04`）：切窗丢/截必须出现在 summary 里。
+                #    只加键、不改既有键（`契约冻结清单`「只许加不许改」）。
+                "window_dropped": _wr["dropped"], "window_truncated": _wr["truncated"],
+                "window_drop_reasons": _wr["reasons"],
                 "missing_detail": self.missing[:20]}
 
     def unit_windows(self, ident: str, params: dict | None = None,
@@ -1775,6 +1832,20 @@ class RawReplayClient:
 
         `params` 只用来定位日目录（取 `startTime` 所在日，与 `_candidate_days` 同语义）——
         调用方传 `{"startTime": <窗口起点的毫秒>}` 即可。
+
+        🔴 **2026-11-01（`DEF-20261029-03` / `-04`）：丢/截都必须记账，不许静默。**
+        原来这里三条 `continue` 全都不留痕，后果被实测钉住：
+          · **partial**（`meta.partial` / `cover.partial`）—— 一天 200~400 只标的分片被丢，
+            而**没有人计数**（`raw_plan` 那边算"可重建"，回放这边不给单元 ⇒ 差额无账，
+            正是 C3 那 7,187 个"整天缺失·从未尝试·账本无据"的生产线）；
+          · **`e <= s`** —— `cover_end` 取的是落层日 00:00（**向下取整**），凡"请求窗口当天
+            00:00 起、当天落层"的分片都被截成 `e == s` ⇒ 整条丢（实测 `taker_ratio`
+            10-21 丢 524/525、10-22 丢 524/524、10-23 丢 521/524）。
+        ⇒ 现在每条都进 `window_drops`（ident / **分片所在日目录** / 原因 / params 起止 /
+        cover_end / landed_at），`window_report()` 汇总可数可点名；`e<=s` 的成因也分开了
+        （`cover_end_le_start` = 这份字节真的回答不了这个窗口）。
+        另外"窗口被 `cover_end` **截短**"（还答得出一部分，但答不满）单列 `truncated` ——
+        它不是丢弃，而是 **needs_refetch**（该日尾部要靠重取补齐），也必须可数。
         """
         # 🔴 2026-10-29（性能）：切窗口**只读 `.meta`**（见 `_meta_pages_of` 的实测依据）。
         #    这条路径原来读整份载荷：1m 档每只标的 60~70 个分片 / 60 万行 / 1.3~1.6 秒，
@@ -1782,21 +1853,94 @@ class RawReplayClient:
         pages = self._windows_files_of(ident, dict(params or {}), until=until)
         grp: dict = {}
         for pg in pages:
+            _dir = str(getattr(pg, "src_dir", "") or "")
             if pg.params.get("_partial"):
+                self._win_drop(ident, _dir, "partial", pg)
                 continue
             try:
                 s = int(pg.params.get("startTime"))
                 e = int(pg.params.get("endTime"))
             except (TypeError, ValueError):
+                self._win_drop(ident, _dir, "bad_params", pg)
                 continue
             if not e:
+                self._win_drop(ident, _dir, "no_end", pg, s=s)
                 continue
+            _e_req = e
             if pg.cover_end:
                 e = min(e, int(pg.cover_end))
             if e <= s:
-                continue                  # 整个窗口都落在收线之前 ⇒ 这页答不了任何一天
+                self._win_drop(ident, _dir, "cover_end_le_start", pg, s=s, e=_e_req)
+                continue
+            if e < _e_req:
+                self._win_trunc(ident, _dir, pg, s, e, _e_req)
             grp[e] = min(s, grp.get(e, s))
+        self._win_kept += len(grp)
         return sorted((s, e) for e, s in grp.items())
+
+    # -- 切窗账本（2026-11-01，`DEF-20261029-03` / `-04`）----------------------------
+    def _win_drop(self, ident: str, src_dir: str, reason: str, pg, *,
+                  s=None, e=None) -> None:
+        """记一条"分片被丢"（**幂等**：同一 (ident, 目录, 原因, 窗口) 只记一次）。"""
+        _s = s if s is not None else _as_int(pg.params.get("startTime"))
+        _e = e if e is not None else _as_int(pg.params.get("endTime"))
+        key = (ident, src_dir, reason, _s, _e, pg.cover_end)
+        if key in self._win_drop_seen:
+            return
+        self._win_drop_seen.add(key)
+        self._win_drops.append({
+            "ident": ident, "dir": src_dir, "reason": reason, "s": _s, "e": _e,
+            "cover_end": pg.cover_end,
+            "startTime": _as_int(pg.params.get("startTime")),
+            "endTime": _as_int(pg.params.get("endTime")),
+        })
+
+    def _win_trunc(self, ident: str, src_dir: str, pg, s: int, e: int,
+                   e_req: int) -> None:
+        """记一条"窗口被 `cover_end` 截短"（= **取早了**，该日尾部需重取）。幂等。"""
+        key = ("trunc", ident, src_dir, s, e_req, int(pg.cover_end or 0))
+        if key in self._win_drop_seen:
+            return
+        self._win_drop_seen.add(key)
+        self._win_truncs.append({
+            "ident": ident, "dir": src_dir, "reason": "truncated",
+            "s": s, "e": e, "e_req": e_req, "cover_end": pg.cover_end,
+            "landed_at": None,
+        })
+
+    def window_report(self, *, reset: bool = False) -> dict:
+        r"""切窗账本汇总：**丢了多少、为什么、哪几份**（`DEF-20261029-03`/`-04` 验收②）。
+
+        返回 `{checked, kept, dropped, truncated, reasons, samples, truncated_samples, idents}`：
+          · `dropped`   = 被丢掉的分片总数（每条都点名，不再是静默通道）；
+          · `truncated` = 还答得出一部分但答不满的分片数（= **needs_refetch**，该日尾部要重取）；
+          · `reasons`   = `{原因: 计数}`（`partial` / `cover_end_le_start` / `no_end` / `bad_params`）；
+          · `samples`   = 每个原因最多 5 条点名（ident / 目录 / 窗口 / cover_end / landed_at）。
+        `reset=True` ⇒ 读完清零（一次运行收尾时用，避免跨轮累计）。
+        """
+        by: dict = {}
+        for d in self._win_drops:
+            by[d["reason"]] = by.get(d["reason"], 0) + 1
+        samples: dict = {}
+        for d in self._win_drops:
+            bucket = samples.setdefault(d["reason"], [])
+            if len(bucket) < 5:
+                bucket.append(dict(d))
+        out = {
+            "kept": self._win_kept,
+            "dropped": len(self._win_drops),
+            "truncated": len(self._win_truncs),
+            "reasons": by,
+            "samples": samples,
+            "truncated_samples": [dict(d) for d in self._win_truncs[:5]],
+            "idents": len({d["ident"] for d in self._win_drops}),
+        }
+        if reset:
+            self._win_drops = []
+            self._win_truncs = []
+            self._win_drop_seen = set()
+            self._win_kept = 0
+        return out
 
     # -- 定位 ------------------------------------------------------------------------
     def _all_days(self) -> list:
@@ -1864,7 +2008,8 @@ class RawReplayClient:
         return out
 
     @staticmethod
-    def _csv_pages(payload: bytes, *, span_ms: int | None = None) -> list:
+    def _csv_pages(payload: bytes, *, span_ms: int | None = None,
+                   src_dir: str | None = None) -> list:
         r"""把 vision 的 CSV 分片解析成 **与 API JSON 同构**的一页（12 列字符串数组）。
 
         vision 的 CSV 就是 Binance 官方 CSV：12 列、与 API 数组**同序同义**
@@ -1900,7 +2045,7 @@ class RawReplayClient:
         if s_ms is not None and e_ms is not None:
             prm = {"startTime": s_ms, "endTime": e_ms, "limit": len(rows),
                    "source": "vision-csv"}
-        return [_Page(prm, rows, cover_end=None)]
+        return [_Page(prm, rows, cover_end=None, src_dir=src_dir)]
 
     def _meta_pages_of(self, day: str, ident: str) -> list:
         """**只读 `.meta`** 的轻量分片列表 —— 供"只要窗口信息"的调用方用（不解压载荷）。
@@ -1930,10 +2075,19 @@ class RawReplayClient:
         if not meta:
             self._pages[key] = []
             return []
-        _ce = landed_day_ms(meta)
+        _ce = landed_at_ms(meta)
+        if _ce is None:
+            _ce = landed_day_ms(meta)     # 老文件没有 landed_at ⇒ 退回日粒度（行为不变）
         chunks = list(meta.get("chunks") or [])
         if not chunks:
             chunks = [{"params": meta.get("params") or {}}]
+        # 🔴 2026-11-01（`DEF-20261029-03`）：**源侧明示 partial 的分片在这里就要打标**。
+        #    原来只有 `_pages_of` 从 `meta.partial` 注入 `_partial`，而本函数（`unit_windows`
+        #    专用，**不解析载荷**）从不注入 ⇒ 2026-10-29 把 `unit_windows` 改成走本函数后，
+        #    partial 分片**不再被丢、反而被当成可回放窗口**（静默通道换了个方向：从"少认"
+        #    变成"多认"）。两个来源都认：顶层 `partial` 与 `cover.partial`（后者是分页半途
+        #    失败时写的，正本 `原始层._raw_flush`）。
+        _part = bool(meta.get("partial")) or bool((meta.get("cover") or {}).get("partial"))
         out: list = []
         for ch in chunks:
             p = dict((ch or {}).get("params") or {})
@@ -1952,7 +2106,9 @@ class RawReplayClient:
                 p = {"startTime": int(s0.timestamp() * 1000),
                      "endTime": int((e0 + _dtm.timedelta(days=1)).timestamp() * 1000) - 1,
                      "limit": 0, "source": "vision-meta"}
-            out.append(_Page(params=p, obj=None, cover_end=_ce))
+            if _part:                     # 放在窗口换算**之后**：换形态不许把 partial 丢掉
+                p["_partial"] = True
+            out.append(_Page(params=p, obj=None, cover_end=_ce, src_dir=day))
         self._pages[key] = out
         return out
 
@@ -1972,11 +2128,19 @@ class RawReplayClient:
             # 🔴 CSV 分片（vision 静态站）走**独立解析**：它的字节不是 JSON，
             #    按 JSON 解析只会静默得到空分片 ⇒ 那些 (标的×档×日) 永远"缺原始层"。
             if ident.endswith(".csv"):
-                out = self._csv_pages(payload)
+                out = self._csv_pages(payload, src_dir=day)
                 self._pages[key] = out or None
                 return out
-            # 落层日的 00:00（`None` = 不判截断）—— 同一份文件的**所有分片**共用它
-            _ce = landed_day_ms(meta)
+            # 落层那一刻的**精确毫秒**（`None` = 不判截断）—— 同一份文件的**所有分片**共用它。
+            # 🔴 2026-11-01（`DEF-20261029-04`）：**日粒度 → 精确毫秒**。原来取 `landed_day_ms`
+            #    （落层日 00:00），对"请求窗口从当天 00:00 开始、当天落层"的分片会把 `e` 截到
+            #    == `s` ⇒ 整条判空；`unit_windows` 因此丢掉整个窗口（实测 taker_ratio 三天
+            #    524/524/521 份），而回放侧 `_eff_win` 也把它当成"答不了"。换成精确毫秒后，
+            #    它如实表达"这份字节能答到落层那一刻"（半截就是半截 —— 由
+            #    `half_served` 计数，不再伪装成"整条不可用"）。
+            _ce = landed_at_ms(meta)
+            if _ce is None:
+                _ce = landed_day_ms(meta)
             chunks = list(meta.get("chunks") or [])
             nch = int(meta.get("chunks_n") or len(chunks) or 1)
             parts: list = []
@@ -1997,7 +2161,7 @@ class RawReplayClient:
             for i, obj in enumerate(parts):
                 prm = (chunks[i].get("params") if i < len(chunks) and isinstance(chunks[i], dict)
                        else None) or meta.get("params") or {}
-                out.append(_Page(prm, obj, cover_end=_ce))
+                out.append(_Page(prm, obj, cover_end=_ce, src_dir=day))
             if meta.get("partial"):
                 # 标了 partial ⇒ 这份字节**本来就不全**（上次分页半途失败）。
                 # 不在这里抛：让 get_json 在真正要它的时候 fail-closed 并带上原因
@@ -2618,6 +2782,90 @@ def _self_test() -> int:
             print("  ⑩-c 上市**早于**窗口起点 + 数据仍从窗口中途开始 ⇒ **仍判红**（上市不能当免罪符）：",
                   "OK" if good10c else "FAIL（正缺口被上市时刻吞掉）")
             ok &= bool(good10c)
+
+            # ---- ⑪ 🔴 `DEF-20261029-03`：源侧明示 partial 的分片**不许**当可回放窗口，
+            #      且必须**可数 + 可点名**（ident / 分片所在日目录 / 原因）。
+            #      事故形态：`_meta_pages_of` 从来不注入 `_partial`（它只读 `.meta`、不解载荷），
+            #      而 2026-10-29 把 `unit_windows` 改成走它 ⇒ partial 分片**不再被丢**、
+            #      反而被当成"可回放窗口"（静默通道换了个方向：从"少认"变成"多认"）。
+            #      负例化身：删掉 `_meta_pages_of` 里 `_part = …` 那两行与 `if _part:` ⇒ 本项 FAIL
+            #      （窗口非空 且 dropped=0）。
+            class _FakeStore:
+                """最小原始层桩：只有 `.meta`（`unit_windows` 不解载荷）。"""
+
+                def __init__(self, metas: dict):
+                    self._m = metas
+
+                def days(self):
+                    return sorted(self._m)
+
+                def listing(self, day):
+                    return set(self._m.get(day) or {})
+
+                def has(self, day, ident):
+                    return ident in (self._m.get(day) or {})
+
+                def meta(self, day, ident):
+                    return dict((self._m.get(day) or {}).get(ident) or {})
+
+                def read(self, day, ident):        # pragma: no cover —— 本自检只走 .meta
+                    return None
+
+            _d20_0 = dt_to_ms("2026-10-20 00:00:00")
+            _d20_e = dt_to_ms("2026-10-20 23:59:59")
+            _d21_0 = dt_to_ms("2026-10-21 00:00:00")
+            _d21_e = dt_to_ms("2026-10-21 23:59:59")
+            _m_part = {"ident": "PPPUSDT.taker_ratio", "landed_at": "2026-10-20T09:00:00+0000",
+                       "partial": True,
+                       "cover": {"start": "2026-10-20", "end": "2026-10-20",
+                                 "src": "payload", "partial": True},
+                       "chunks": [{"params": {"symbol": "PPPUSDT", "period": "1h",
+                                              "startTime": _d20_0, "endTime": _d20_e}}]}
+            _h11 = RawReplayClient(domain="crypto", budget_s=0.0,
+                                   store=_FakeStore({"2026-10-20": {
+                                       "PPPUSDT.taker_ratio": _m_part}}))
+            _w11 = _h11.unit_windows("PPPUSDT.taker_ratio", {"startTime": _d20_0})
+            _r11 = _h11.window_report()
+            _s11 = (_r11.get("samples") or {}).get("partial") or [{}]
+            good11 = (not _w11 and _r11["dropped"] == 1
+                      and _r11["reasons"].get("partial") == 1
+                      and _s11[0].get("ident") == "PPPUSDT.taker_ratio"
+                      and _s11[0].get("dir") == "2026-10-20")
+            print(f"  ⑪ 源侧 partial 分片：窗口={_w11}｜记账 dropped={_r11['dropped']} "
+                  f"reasons={_r11['reasons']}｜点名="
+                  f"{(  _s11[0].get('ident'), _s11[0].get('dir')) if _s11 else None}：",
+                  "OK" if good11 else "FAIL（partial 被当成可回放窗口，或丢了却不记账）")
+            ok &= bool(good11)
+
+            # ---- ⑫ 🔴 `DEF-20261029-04`：`cover_end` 必须取 `landed_at` 的**精确毫秒**。
+            #      现场（实测 `raw\crypto\2026-10-21\0GUSDT.taker_ratio.gz.meta`）：
+            #        请求窗口 = 10-21 00:00 ~ 23:59、`landed_at` = 10-21 11:08Z（**同一 UTC 日**）
+            #        ⇒ 日粒度 `cover_end` 取整成 10-21 00:00 == startTime ⇒ `e <= s` ⇒ 整条被丢
+            #        （实测 taker_ratio 10-21 丢 524/525、10-22 丢 524/524、10-23 丢 521/524）。
+            #      负例化身：把 `_meta_pages_of` 的 `landed_at_ms` 改回 `landed_day_ms` ⇒ ⑫ 的
+            #      "窗口非空"立刻 FAIL（本项就是为它钉的）。
+            _m_prec = {"ident": "QQQUSDT.taker_ratio", "landed_at": "2026-10-21T11:08:58+0000",
+                       "partial": False,
+                       "cover": {"start": "2026-10-20", "end": "2026-10-21", "src": "payload"},
+                       "chunks": [{"params": {"symbol": "QQQUSDT", "period": "1h",
+                                              "startTime": _d21_0, "endTime": _d21_e}}]}
+            _h12 = RawReplayClient(domain="crypto", budget_s=0.0,
+                                   store=_FakeStore({"2026-10-21": {
+                                       "QQQUSDT.taker_ratio": _m_prec}}))
+            _w12 = _h12.unit_windows("QQQUSDT.taker_ratio", {"startTime": _d21_0})
+            _r12 = _h12.window_report()
+            _day_only = landed_day_ms(_m_prec)          # 旧口径的 cover_end
+            good12 = (len(_w12) == 1
+                      and _w12[0] == (_d21_0, landed_at_ms(_m_prec))
+                      and _r12["dropped"] == 0 and _r12["truncated"] == 1
+                      # 旧口径下这一天必然被丢（`e == s`）—— 这条断言把"为什么必须精确"钉死
+                      and int(_day_only) <= int(_d21_0))
+            print(f"  ⑫ cover_end 用**精确 landed_at**：窗口={_w12}"
+                  f"（旧日粒度 cover_end={ms_to_dt(_day_only)} ≤ startTime="
+                  f"{ms_to_dt(_d21_0)} ⇒ 旧口径下整天被丢）｜记账 dropped={_r12['dropped']} "
+                  f"truncated={_r12['truncated']}：",
+                  "OK" if good12 else "FAIL（半截分片的窗口被日粒度取整吃掉）")
+            ok &= bool(good12)
         finally:
             _R.RAW_ROOT = saved
             RAW_ENABLED = saved_enabled

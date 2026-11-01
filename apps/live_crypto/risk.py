@@ -92,10 +92,16 @@ class RiskLimits:
     top_n: int = 30
     daily_loss_halt: float = 0.05
     max_orders_per_day: int = 60
+    #: 调仓死区（占**下单基数**的比例）：差额小于它就跳过，省手续费。
+    #: 🔴 DEF-20261031-05（2026-11-01）：它从"写死的 0.005"提升为**配置项**，
+    #: 只为让回测侧的 `rebalance_tol` 能与实盘**显式对齐**（回测缺省 0，实盘缺省 0.005）。
+    #: ⚠️ 语义提醒：**目标为 0 的平仓不吃死区**（见 `executor.plan_orders`），
+    #: 否则 20U 量级的残仓永远平不掉 —— 那是"永远清不干净"，不是"省手续费"。
+    deadband_ratio: float = 0.005
 
     @classmethod
     def intraday_testnet(cls) -> "RiskLimits":
-        """**5m 事件策略专用档**（分层杠杆 5x/3x，**只在 testnet 允许加载**）。
+        """**5m 事件策略专用档**（**只在 testnet 允许加载**）。
 
         ## 为什么必须有这一档（2026-10-24）
 
@@ -105,18 +111,62 @@ class RiskLimits:
         会把每一笔开仓都判成 `GROSS_EXCEEDED` / `LEVERAGE_EXCEEDED` / `NOTIONAL_EXCEEDED`
         ⇒ 策略在实盘上等于跑不起来。
 
+        ## 🔴 `max_gross_ratio` 必须**跟着在跑的策略走**（DEF-20261031-14，2026-11-01）
+
+        2026-10-31 把 `ADATA_RISK_PROFILE` 从 `conservative` 切到 `intraday` 时，
+        生效的是这一档的 `max_gross=3.80`。但当时在跑的是 **`crypto_magic_r1_b`**，
+        它的实测满配是 **1.55**（恐慌 1 主流×0.30 + 2 山寨×0.30 = 0.90，上轨 1×0.15，
+        下轨 4×0.125 = 0.50）—— 而 `max_leverage=2.0` 时 3.80 gross 需要 **1.9× 权益保证金**，
+        **数学上不可达** ⇒ `R_GROSS` 永远走不到，真实约束落到交易所 `-2019`（记 `failed`
+        不计 `rejected`）⇒ "风控拦住了多少单"长期为 0，风控看起来像没在工作。
+
+        现在缺省改成 **1.60 = 策略满配 1.55 + 余量**（单里实测值，不是拍的）；
+        `validate()` 会断言 `max_gross_ratio <= max_leverage`，不可达的档**直接判红**。
+
+        ⚠️ 换回 `crypto_panic_rev_5m_2layer`（满配 3.80）时，**必须同时**把
+        `max_gross_ratio` 抬到 3.80 且 `max_leverage` 到 5.0 —— 改这里，别用 `.env`：
+        `from_env()` 取 `min()`，env 只能更严。
+
         ## 边界（不许越过）
 
         * **只许 testnet**：`guard_profile()` 在 `BINANCE_ENV != testnet` 时**拒绝加载**本档
-          ⇒ 实盘永远拿不到 5x/3.8 的额度（老板 2026-10-16/2026-10-23 的保守档红线不破）。
+          ⇒ 实盘永远拿不到放宽后的额度（老板 2026-10-16/2026-10-23 的保守档红线不破）。
         * 其余口径（日亏 5% 停开仓 / 单日订单笔数 / 权益基数 / 白名单）**沿用保守档，不放宽**。
         * `from_env()` 仍然只取 `min()` ⇒ 环境变量只能把这一档**调更严**，不能调更松。
         """
         d = cls()
         return cls(equity_cap=d.equity_cap, max_notional=d.equity_cap,
-                   max_gross_ratio=3.80, max_leverage=5.0, top_n=40,
+                   max_gross_ratio=1.60, max_leverage=5.0, top_n=40,
                    daily_loss_halt=d.daily_loss_halt,
                    max_orders_per_day=d.max_orders_per_day)
+
+    def validate(self) -> list[str]:
+        """限额的**可达性/自洽**检查；返回问题清单（空 = 通过）。DEF-20261031-14。
+
+        判据只有一条但很硬：**gross 上限不能超过杠杆能撑到的名义**。
+        `gross_notional ≤ equity × max_leverage` 是数学恒等式（全仓模式下保证金 × 杠杆 = 名义），
+        所以 `max_gross_ratio > max_leverage` 的配置**永远不会有单子被它拒** —— 那是
+        "写了却管不住"的假风控，比不写更危险（它会让人以为有闸）。
+
+        ⚠️ 这是**变严**判据：它只会让不可达的配置判红，不会放宽任何东西。
+        """
+        bad: list[str] = []
+        if self.max_gross_ratio <= 0:
+            bad.append(f"max_gross_ratio={self.max_gross_ratio} 必须 > 0")
+        if self.max_leverage <= 0:
+            bad.append(f"max_leverage={self.max_leverage} 必须 > 0")
+        if self.max_gross_ratio > self.max_leverage + 1e-9:
+            bad.append(
+                f"max_gross_ratio={self.max_gross_ratio} > max_leverage={self.max_leverage}"
+                f" ⇒ 该 gross 上限**不可达**（保证金×杠杆就那么多），R_GROSS 永远拦不到单，"
+                f"真实约束会落到交易所拒单（记 failed 不计 rejected）")
+        if self.max_notional > self.equity_cap * self.max_gross_ratio + 1e-6:
+            bad.append(
+                f"max_notional={self.max_notional} > equity_cap×max_gross_ratio="
+                f"{self.equity_cap * self.max_gross_ratio:.2f} ⇒ 单笔上限不可达")
+        if self.equity_cap <= 0:
+            bad.append(f"equity_cap={self.equity_cap} 必须 > 0（它是下单基数）")
+        return bad
 
     @classmethod
     def from_env(cls, env=None, *, profile: str | None = None) -> "RiskLimits":
@@ -143,10 +193,18 @@ class RiskLimits:
                 return cur
             return min(cur, v)                  # 🔴 只许更严
 
+        cap = num("ADATA_RISK_EQUITY_CAP", d.equity_cap, 1.0)
+        gross = num("ADATA_RISK_MAX_GROSS", d.max_gross_ratio, 0.0)
+        # 🔴 DEF-20261031-14（2026-11-01）：单笔上限必须 ≤ 全仓 gross 上限 ——
+        #    否则"单笔上限"是一张**永远碰不到**的天花板（一笔单的名义不可能超过总敞口上限）。
+        #    实测踩法：intraday 档缺省 `max_notional=equity_cap=10000`，而 env 把 equity_cap
+        #    压到 4444 后 gross 上限只有 4444×1.6=7110 ⇒ 10000 这条永远不可达。
+        #    这里**只夹小、不夹大**（变严，不放松任何东西）。
+        notional = min(num("ADATA_RISK_MAX_NOTIONAL", d.max_notional, 1.0), cap * gross)
         return cls(
-            equity_cap=num("ADATA_RISK_EQUITY_CAP", d.equity_cap, 1.0),
-            max_notional=num("ADATA_RISK_MAX_NOTIONAL", d.max_notional, 1.0),
-            max_gross_ratio=num("ADATA_RISK_MAX_GROSS", d.max_gross_ratio, 0.0),
+            equity_cap=cap,
+            max_notional=notional,
+            max_gross_ratio=gross,
             max_leverage=num("ADATA_RISK_MAX_LEVERAGE", d.max_leverage, 1.0),
             top_n=int(num("ADATA_RISK_TOP_N", float(d.top_n), 1.0)),
             daily_loss_halt=num("ADATA_RISK_DAILY_LOSS_HALT", d.daily_loss_halt, 0.001),
@@ -206,7 +264,14 @@ def load_limits_for_trading(binance_env: str | None = None,
     prof = (profile if profile is not None
             else os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip()
     guard_profile(prof, env)
-    return RiskLimits.from_env(profile=prof)
+    lim = RiskLimits.from_env(profile=prof)
+    # 🔴 DEF-20261031-14（2026-11-01）：**限额自洽性**是下单前的最后一道自检 ——
+    #    不可达的限额（如 max_gross=3.8 配 max_leverage=2.0）等于没有这道闸，
+    #    而它看起来"配了"，比没配更危险。这里 fail-closed，不静默降级。
+    bad = lim.validate()
+    if bad:
+        raise RuntimeError("风控限额自相矛盾/不可达，拒绝下单：" + "；".join(bad))
+    return lim
 
 
 @dataclass(frozen=True)

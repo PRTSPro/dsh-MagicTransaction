@@ -194,6 +194,10 @@ STEP_WRITES: dict[str, tuple[str, ...]] = {
     "8c":  ("ann",),           # ⑧公告日更 → ducklake_ann
     "8d":  ("fin",),           # ⑧公告事件派生 → ducklake_fin（ann_master 投影）
     "8e":  ("fin",),           # ⑧e 财务时点事件 → ducklake_fin
+    # 🔴 2026-11-01 加（DEF-20261031-01 走 A：接线）：⑧f 快讯日更 → 原始层 raw/news + 事实层
+    #    `fact/news`（**不写任何 lake** ⇒ 与 `1`/`3`/`6c` 同形态：只声明对湖有意义的那部分，
+    #    `raw` 不在 `ashare` 键的覆盖面里，声明它反而会触发 V3）。
+    "8f":  ("fact",),          # ⑧f 快讯日更 → 事实层 fact/news（原始层 raw/news 同写）
     "9":   (),                 # ⑨backup auto → G 盘快照（不写任何 lake；备份目录不在 LAKES 里）
     "9b":  ("all",),           # ⑨b lake-maintain --key all → **9 个 lake 全写**（本条即 DEF-30 主体）
     # —— crypto（每小时只落原始层 / 23:00 cryptonight 入库）
@@ -377,7 +381,7 @@ PHASES = ("main", "ingest", "derive", "crypto", "cryptonight", "cryptobatch", "f
 #:   ⚠️ 副作用与取舍：`8c` 失败时 `8d` 因硬依赖 skipped ⇒ ingest 族整轮 FAIL —— 这是**要的**
 #:   （公告日更挂了必须有人看）；旧形态"derive 次日兜底"并未真正兜住什么（8c 失败那天
 #:   派生跑的是旧数据，A5 照样红）。
-_INGEST_IDS = ("0", "1", "2", "3", "3g", "6", "6c", "6d", "8a", "8c", "8d")
+_INGEST_IDS = ("0", "1", "2", "3", "3g", "6", "6c", "6d", "8a", "8c", "8d", "8f")
 _DERIVE_IDS = ("0", "4", "5", "5g", "7", "7b", "7g", "8b", "8e", "9", "9b")
 
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
@@ -937,6 +941,106 @@ def expired_monthly_pools(today: str) -> list[str]:
     return sorted(n for n, e in rows if str(e)[:10] < _t)
 
 
+def _month_end(day: str) -> str:
+    """`YYYYMMDD` → 该月最后一天的 `YYYY-MM-DD`（纯算术，不读日历、不联网）。"""
+    y, m = int(day[:4]), int(day[4:6])
+    ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+    return (datetime(ny, nm, 1) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def pools_coverage_behind(today: str, spans: dict) -> list:
+    """**这一轮刷新把覆盖面推到当月末了吗**（纯函数；回归见 `--self-test` ⑦f-⑳~⑳c）。
+
+    为什么判「当月末」而不是「今天」（别把它和 `expired_monthly_pools` 合并）：
+      · `expired_monthly_pools` 问的是**消费侧现在能不能用**（末端 < 今天 ⇒ 池过期 ⇒ 不可用），
+        它服务的是守卫「要不要现在跑」；
+      · 本函数问的是**这一轮刷新真的推进了吗** —— 月度池规则的口径是「月末快照 → 次月 1 日
+        生效、**当月末止**」⇒ 刷新成功的形态就是 `coverage_end >= 当月末`。
+        只比「今天」会漏掉**半截推进**：末端进到 11-15（≥ 今天 11-01 但 < 当月末 11-30）会被
+        判成「已推进」⇒ 又回到「rc=0 但覆盖没到位」的老形态（本单 DEF-20261101-02 的病）。
+    → `[(池名, 覆盖末端 or "", 当月末)]`；**空列表 = 已推进到当月末**（判绿）。
+    `spans` 缺池 / 末端为空 ⇒ 也算没推进（「证明不了推进」不许当推进）。
+    """
+    me = _month_end(today)
+    out = []
+    for p in POOLS_MONTHLY:
+        end = str((spans or {}).get(p) or "")[:10]
+        if not end or end < me:
+            out.append((p, end, me))
+    return out
+
+
+def pools_coverage_spans(pools=POOLS_MONTHLY) -> dict | None:
+    """读库拿月度池的覆盖末端 `{池: 'YYYY-MM-DD'}`；**读不到 ⇒ `None`**。
+
+    ⚠️ 与 `expired_monthly_pools` 的取舍**故意相反**：那个给守卫用（读不到 ⇒ `[]` ⇒ 不阻断，
+    沿用旧口径）；本函数给**判据**用，读不到就**证明不了覆盖推进** ⇒ 调用方必须按失败处理
+    （否则「读不到库」会变成一条静默的假绿，正是本单要治的形态）。
+    """
+    try:
+        import duckdb                                              # noqa: PLC0415
+        from lakedb import lake_attach                             # noqa: PLC0415
+        con = duckdb.connect()
+        try:
+            lake_attach(con, "pools", ro=True, use=True)
+            rows = con.execute(
+                "SELECT pool, max(COALESCE(valid_to, DATE '9999-12-31')) AS e FROM pool_members "
+                "WHERE pool IN (" + ",".join("?" * len(pools)) + ") GROUP BY 1",
+                list(pools)).fetchall()
+        finally:
+            con.close()
+    except Exception:                                              # noqa: BLE001
+        return None
+    return {str(n): str(e)[:10] for n, e in rows}
+
+
+def assert_pools_coverage(today: str | None = None, as_json: bool = False) -> int:
+    """`--pools-coverage-assert`：**刷新之后覆盖真的推进到当月末了吗**（rc=0 绿 / rc=1 红）。
+
+    为什么把它做成编排器里的**一步**（`--phase pools` 的 `p2c`）而不是只写在报告里：
+    DEF-20261101-02 的核心病是「**脚本 rc=0 ≠ 东西真的动了**」—— p2 刷新 rc=0、行数一行没变、
+    覆盖末端不动，而整轮 verdict 仍可能 PASS 并把「本月已刷新」记进闭锁台账（整月锁死）。
+    把断言做成**能变红的步**（rc=1 + 点名依赖）之后，这条静默面才在编排台账上可见。
+    """
+    t = today or datetime.now().strftime("%Y%m%d")
+    spans = pools_coverage_spans()
+    me = _month_end(t)
+    dep = ("依赖：月度池规则 SQL 的 `AND s.ym <= ld.dmax`（`ym` = 数据所在月的**次月 1 日**）"
+           "要等**下月有数据**才生成下月段 ⇒ 月初数据还没进库时该段物理上不存在；"
+           "口径改法须老板签字（见缺陷单 DEF-20261101-02 §5②）")
+    if spans is None:
+        msg = (f"读不到池库（ducklake_pools）⇒ **无法证明**月度池覆盖已推进到当月末 {me}"
+               "（判据不许把「读不到」当「推进了」）")
+        if as_json:
+            print(json.dumps({"schema": 1, "ok": False,
+                              "command": "日更机械 --pools-coverage-assert",
+                              "data": {"today": t, "month_end": me, "spans": None,
+                                       "behind": [], "why": msg}}, ensure_ascii=False))
+        else:
+            print(f"[FAIL] 月度池覆盖推进断言：{msg}")
+        return 1
+    behind = pools_coverage_behind(t, spans)
+    ok = not behind
+    if as_json:
+        print(json.dumps({"schema": 1, "ok": ok,
+                          "command": "日更机械 --pools-coverage-assert",
+                          "data": {"today": t, "month_end": me, "spans": spans,
+                                   "behind": [list(x) for x in behind],
+                                   "why": "" if ok else dep}}, ensure_ascii=False))
+        return 0 if ok else 1
+    if ok:
+        print(f"[OK] 月度池覆盖推进断言：{len(POOLS_MONTHLY)} 个月度池覆盖末端均 ≥ 当月末 {me}")
+        for p in POOLS_MONTHLY:
+            print(f"   {p:18s} 覆盖末端 {spans.get(p) or '(缺)'}")
+        return 0
+    print(f"[FAIL] 月度池覆盖**没有**推进到当月末 {me}（今天 {t}）："
+          f"{len(behind)}/{len(POOLS_MONTHLY)} 个池不达标")
+    for p, end, tgt in behind:
+        print(f"   {p:18s} 覆盖末端 {end or '(缺)'} < 当月末 {tgt}")
+    print(f"   {dep}")
+    return 1
+
+
 def pools_ledger_allowed(verdict: str, done_ok, expired: list[str] | tuple[str, ...] = ()) -> tuple[bool, str]:
     """**能不能把「本月池刷新已成功」记进闭锁台账**（`pools_refresh.json`）。
 
@@ -947,8 +1051,11 @@ def pools_ledger_allowed(verdict: str, done_ok, expired: list[str] | tuple[str, 
     ⇒ 闭锁台账记的是"刷过"，不是"覆盖面推进了"；一旦 p1/p3 那天恰好没红，**整月闭锁**、
     池永远停在过期状态（消费侧 `alpha panel/bench` 全月 rejected）。
 
-    所以记闭锁前必须多问一句：**覆盖真的推进了吗**（=`expired_monthly_pools()` 为空）。
-    没有 ⇒ **不记**（下一天自动重试；`--phase pools` 是幂等的）。
+    所以记闭锁前必须多问一句：**覆盖真的推进了吗**。
+    🔴 2026-11-01（DEF-20261101-02 清理轮）把口径**变严**一档：判的是「推进到**当月末**」
+    （`pools_coverage_behind()`）而不是 `expired_monthly_pools()`（那个只比「今天」）——
+    只比今天会放过**半截推进**（末端进到月中 ≥ 今天 < 当月末）⇒ 那正是本单要治的形态。
+    没有推进（或读不到池库、证明不了）⇒ **不记**（下一天自动重试；`--phase pools` 是幂等的）。
     → (可否记账, 原因)。纯函数，`--self-test` 见 ⑦f-⑰~⑲。
     """
     if verdict != "PASS":
@@ -1029,6 +1136,219 @@ def _pid_alive(pid: int) -> bool:
         return str(pid) in (r.stdout or "")
     except Exception:                                               # noqa: BLE001
         return True
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 原始层域 → **载体**判据（2026-11-01 加；缺陷单 DEF-20261031-01 acceptance ④）
+#
+# 为什么要有它（**同一形态连出两例**，不是设想）：
+#   · 2026-10-30：东财六族「脚本写了、没人调用」（当天修）；
+#   · 2026-10-31：`news`（快讯）在 `原始层.DOMAINS` 里登记在册、落地脚本在、`--self-test` 也在，
+#     但 `日更机械` 10 个 phase **没有一步调它**、11 条计划任务**没有一条跑它**、原始层规则表里
+#     它是显式豁免（不落 lake ⇒ RW-3 新鲜度覆盖不到）⇒ 数据从 2026-10-13 停到 10-31（18 天）
+#     **门禁全绿、无人发现**。
+#   ⇒ 缺的不是某个脚本，而是**一条判据**：「登记在册 ⇒ 必须有载体在跑」。
+#
+# 判据三条（`--self-test` ⑳f~⑳h 钉死，`--domain-carriers` 出人读/机器视图）：
+#   ① 载体来源 = 各 phase `build_steps` 的 argv 脚本 ∪ `原始层规则.BACKFILL` 的命令脚本
+#      （后者由 `rawbackfill/b1 原始层补拉` 执行 —— 不给它算载体，`pool`（调样公告）会被误判）；
+#   ② `DOMAINS` 里每个域要么有载体、要么在 `DOMAIN_CARRIER_EXEMPT` 里写明**为什么不需要载体**；
+#   ③ 缺口集合必须**恰好等于**已登记待办 `DOMAIN_CARRIER_TODO`（**只许缩小的白名单**）：
+#      · 新登记一个域但没人跑 ⇒ 缺口变大 ⇒ **红**（挡住下一例"声明 ≠ 接线"）；
+#      · 待办里的域补上了载体（或摘除域）却没清待办 ⇒ 缺口变小 ⇒ **红**（强制单据闭环）；
+#      · 待办过了复查日 ⇒ **红**（不许永久挂着）。
+#   ⚠️ 为什么不是"缺口必须为空"：今天 `news` 确实没人跑（接线 or 退役还没定），
+#      "必须为空"会让门禁**天天红** ⇒ 训练人忽略告警（`门禁可信度` G4 警告的正是这个形态）。
+# ══════════════════════════════════════════════════════════════════════════════
+#: 域 → 期望载体脚本（**单个文件名**，与 argv 里的 basename 比对；不看路径 ⇒ 目录搬家不误伤）
+DOMAIN_CARRIERS: dict[str, tuple[str, ...]] = {
+    "crypto": ("加密日更.py",),
+    "ashare_minute": ("分钟腾讯日更.py",),
+    "ann": ("公告日更.py",),
+    "rep": ("研报日更.py",),
+    "gpcw": ("财务免费源日更.py",),
+    "eastmoney": ("东财落地.py",),
+    "pool": ("中证调样公告落地.py",),      # 由 `rawbackfill/b1`（原始层规则.BACKFILL）执行
+    "news": ("快讯日更.py",),
+    "fut": ("期货日更.py",),
+    "index": ("指数日线腾讯.py",),
+    "xdxr": ("复权因子xdxr.py",),
+    "etf": ("ETF日更.py",),
+}
+
+#: **显式豁免**：在 `DOMAINS` 里但在三层的口径上「不落原始层」的域（理由必须写清，别只写"不用"）
+DOMAIN_CARRIER_EXEMPT: dict[str, str] = {
+    "industry": "派生不落：行业分类由东财估值表派生、不经原始层（AGENTS.md 三层清单原文口径）",
+}
+
+#: **已登记待办缺口**（域 → (缺陷单号, 复查日)）。只许缩小 —— 见上方 ③。
+DOMAIN_CARRIER_TODO: dict[str, tuple[str, str]] = {
+    "news": ("DEF-20261031-01", "2026-12-01"),
+}
+
+#: **"代码就位但默认关"的域**：载体脚本在 argv 里**还不够**，启用开关开着才算有载体。
+#: 为什么必须这样（Lead 2026-11-01 裁决口径的必然推论）：`8f` 步已经写进 ingest，argv 里
+#: 永远有 `快讯日更.py`；若不看开关，④ 会立刻认为 news "已接线" ⇒ 假绿 —— 而它其实默认不跑。
+#: 开关正本 = `快讯日更.py::gate_state()`（`_state\日更\启用_news.json`，fail-closed）；
+#: 这里做一份**同口径**的读法（本进程属于编排器，`STATE` 就是它自己的目录），
+#: `--self-test` ⑳k 交叉核对两份读法一致（防口径分裂）。
+DOMAIN_CARRIER_GATE: dict[str, str] = {"news": "快讯日更.py"}
+
+
+def news_gate_open(path: Path | None = None, today: str = "") -> tuple:
+    """`_state\\日更\\启用_news.json` → `(是否启用, 说明)`。**fail-closed**（同 `快讯日更.gate_state`）。"""
+    p = Path(path) if path is not None else (STATE / "启用_news.json")
+    if not p.exists():
+        return False, f"未启用（{p} 不存在）"
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:                                           # noqa: BLE001
+        return False, f"未启用（开关文件读不出来：{type(e).__name__}）"
+    if not isinstance(d, dict) or d.get("enabled") is not True:
+        return False, f"未启用（{p.name} 里 enabled != true）"
+    if not str(d.get("approved_by") or "").strip():
+        return False, f"未启用（{p.name} 没写 approved_by ⇒ 没有签字人，fail-closed）"
+    until = str(d.get("until") or "").strip()
+    t = (today or datetime.now().strftime("%Y-%m-%d"))[:10]
+    if until and t > until[:10]:
+        return False, f"未启用（{p.name} 的 until={until} 已过期）"
+    return True, f"已启用（approved_by={d.get('approved_by')}）"
+
+
+def carrier_scripts() -> set:
+    """所有**载体**里出现过的脚本文件名（各 phase 的 step argv ∪ `原始层规则.BACKFILL`）。"""
+    out: set = set()
+
+    def _add(argv) -> None:
+        for a in (argv or ()):
+            b = os.path.basename(str(a)).strip()
+            if b.endswith((".py", ".exe")):
+                out.add(b)
+
+    for ph in PHASES:
+        try:
+            steps = build_steps(ph, "20260101", "2026-01-01")
+        except Exception:                                            # noqa: BLE001
+            continue
+        for st in steps:
+            _add(st[2])
+    try:
+        import 原始层规则 as _RULES                                    # noqa: PLC0415
+        for _d, spec in (getattr(_RULES, "BACKFILL", {}) or {}).items():
+            if isinstance(spec, str):            # 兼容旧形态：直接给一条命令行
+                _add(spec.split())
+                continue
+            if isinstance(spec, dict) and "cmd" in spec and "cmds" not in spec:
+                _add(spec.get("cmd"))            # 单条形态（如 pool 的调样公告）
+                continue
+            cmds = spec.get("cmds") if isinstance(spec, dict) else spec
+            if isinstance(cmds, dict):
+                cmds = [cmds]
+            for c in (cmds or []):
+                _add(c.get("cmd") if isinstance(c, dict) else c)
+    except Exception:                                                # noqa: BLE001
+        pass
+    return out
+
+
+def uncovered_domains(domains=None, scripts=None, gates=None) -> list:
+    """在 `DOMAINS` 里但**找不到载体**、也没显式豁免的域（升序）。纯函数，可注入（自检用）。
+
+    `gates` = `{域: 开关是否开}`（注入用；缺省按 `DOMAIN_CARRIER_GATE` 真读开关文件）。
+    """
+    doms = tuple(domains if domains is not None else _raw_domains())
+    have = carrier_scripts() if scripts is None else set(scripts)
+    out = []
+    for d in doms:
+        if d in DOMAIN_CARRIER_EXEMPT:
+            continue
+        want = set(DOMAIN_CARRIERS.get(d) or ())
+        if not (want and (want & have)):
+            out.append(d)
+            continue
+        # 「代码就位但默认关」的域：开关没开 ⇒ **仍然算没有载体**（否则就是这个域在骗自己）
+        g = DOMAIN_CARRIER_GATE.get(d)
+        if g:
+            on = (gates or {}).get(d) if gates is not None else news_gate_open()[0]
+            if not on:
+                out.append(d)
+    return sorted(out)
+
+
+def domain_carrier_verdict(today: str | None = None, *, domains=None, scripts=None,
+                           todo=None, gates=None) -> tuple:
+    """→ `(ok, why, 缺口列表)`。见文件头 ③：缺口**恰好等于**待办才绿。"""
+    unc = uncovered_domains(domains=domains, scripts=scripts, gates=gates)
+    td = dict(DOMAIN_CARRIER_TODO if todo is None else todo)
+    t = today or datetime.now().strftime("%Y%m%d")
+    new_gap = [d for d in unc if d not in td]
+    stale = [d for d in td if d not in unc]
+    expired = [f"{d}（{td[d][0]} 复查日 {td[d][1]}）" for d in td
+               if d not in new_gap and t > str(td[d][1]).replace("-", "")]
+    bad: list[str] = []
+    if new_gap:
+        bad.append("**新登记但无载体**（声明 ≠ 接线）："
+                   + "、".join(f"{d}（期望 {DOMAIN_CARRIERS.get(d) or '未声明载体'}）"
+                              for d in new_gap)
+                   + " ⇒ 接线（挂进某个 phase 或 `原始层规则.BACKFILL`）或显式退役")
+    if stale:
+        bad.append("**待办已不成立却没清理**：" + "、".join(
+            f"{d}（{td[d][0]}）" for d in stale)
+            + " ⇒ 载体已补上/域已摘除，请把 `DOMAIN_CARRIER_TODO` 里这条删掉（否则这张表会变成永久静音）")
+    if expired:
+        bad.append("**待办过复查日**：" + "、".join(expired) + " ⇒ 补载体或退役，别再挂")
+    return (not bad), "；".join(bad), unc
+
+
+def show_domain_carriers(as_json: bool = False) -> int:
+    """`--domain-carriers`：原始层域 → 载体 的**人读/机器视图**（只读源码，不跑任何步骤）。"""
+    unc = uncovered_domains()
+    ok, why, _ = domain_carrier_verdict()
+    have = carrier_scripts()
+    if as_json:
+        print(json.dumps({"schema": 1, "ok": ok, "command": "日更机械 --domain-carriers",
+                          "data": {"domains": list(_raw_domains()),
+                                   "carriers": {d: list(DOMAIN_CARRIERS.get(d) or ())
+                                                for d in _raw_domains()},
+                                   "carrier_scripts": sorted(have),
+                                   "exempt": DOMAIN_CARRIER_EXEMPT,
+                                   "todo": {k: list(v) for k, v in DOMAIN_CARRIER_TODO.items()},
+                                   "uncovered": unc, "why": why}}, ensure_ascii=False))
+        return 0 if ok else 1
+    print("=" * 84)
+    print("原始层域 → 载体（判据：登记在册 ⇒ 必须有载体在跑；缺口必须恰好等于已登记待办）")
+    print("=" * 84)
+    for d in _raw_domains():
+        if d in DOMAIN_CARRIER_EXEMPT:
+            print(f"  {d:16s} 豁免 —— {DOMAIN_CARRIER_EXEMPT[d]}")
+            continue
+        want = list(DOMAIN_CARRIERS.get(d) or ())
+        hit = [w for w in want if w in have]
+        _g = DOMAIN_CARRIER_GATE.get(d)
+        _gon, _gwhy = (True, "") if not _g else news_gate_open()
+        if hit and _gon:
+            print(f"  {d:16s} ✓ {hit[0]}")
+        elif hit and not _gon:
+            _todo = DOMAIN_CARRIER_TODO.get(d)
+            print(f"  {d:16s} ⏳ 载体已就位但**默认关**（{_gwhy}）"
+                  + (f" —— 待办 {_todo[0]}（复查日 {_todo[1]}）" if _todo else ""))
+        elif d in DOMAIN_CARRIER_TODO:
+            print(f"  {d:16s} ⏳ **无载体** —— 待办 {DOMAIN_CARRIER_TODO[d][0]}"
+                  f"（复查日 {DOMAIN_CARRIER_TODO[d][1]}；期望载体 {want or '未声明'}）")
+        else:
+            print(f"  {d:16s} ✗ **无载体且未登记** —— 期望 {want or '未声明'}")
+    print("-" * 84)
+    print(("✓ " if ok else "✗ ") + (why or "全部域都有载体（或显式豁免）"))
+    return 0 if ok else 1
+
+
+def _raw_domains() -> tuple:
+    """`原始层.DOMAINS`（唯一真相；读不到 ⇒ 空元组 —— 判据不许把"读不到"当"没问题"）。"""
+    try:
+        import 原始层 as _RAW                                        # noqa: PLC0415
+        return tuple(getattr(_RAW, "DOMAINS", ()) or ())
+    except Exception:                                                # noqa: BLE001
+        return ()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2279,6 +2599,17 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True):
             ("p2", "刷真时点月度池（5 个）",
              [STRAT, "pool", "refresh", "b2_lowvol_800", "etf_asset", "etf_industry",
               "etf_industry_lc", "etf_liquid"], ["~p1"], True, 1800),
+            # 🔴 2026-11-01 加（DEF-20261101-02 §5③）：**覆盖推进断言**。
+            #   为什么必须是独立一步：p2 是 Rust 二进制 `pool refresh`，它只会说「刷新完成」——
+            #   而实测（2026-11-01 02:31 / 08:56 两轮）rc=0、行数一行没变（etf_liquid 恒 21,082）、
+            #   覆盖末端恒 2026-10-31，整轮却可能 PASS ⇒「脚本 rc=0 ≠ 东西真的动了」。
+            #   这一步把「刷新后 coverage_end 必须 ≥ 当月末」做成**能变红的步**（rc=1 + 点名依赖），
+            #   编排台账上立刻可见（原先只能靠 p1/p3 体检"顺带"红，而那两条非关键、易被当噪声）。
+            #   非关键（crit=False）：它是**判据步**，与 p1/p3 同类 —— 红要看，但不该把整轮绑成
+            #   "机械层自己坏了"（verdict 仍 FAIL、rc 仍 1，不会被吞）。
+            ("p2c", "月度池覆盖推进断言（≥当月末）",
+             [PY, str(ROOT / "scripts" / "v2" / "日更机械.py"), "--pools-coverage-assert"],
+             ["p2"], False, 180),
             ("p3", "池库体检（复核）", Q("池库体检.py"), ["p2"], False, 300),
         ]
     # main（缺省）：日更十步 ⓪~⑨b —— 完整一链。
@@ -2341,6 +2672,18 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True):
         ("8a",  "⑧财务免费源日更", P("落地", "财务免费源日更.py"), [], False, 2400),
         ("8b",  "⑧财务指标工厂", P("落地", "财务指标工厂.py"), ["8a"], False, 1800),
         ("8c",  "⑧公告日更", P("落地", "公告日更.py"), [], False, 2400),
+        # 🔴 2026-11-01 加（DEF-20261031-01 · 走 A 接线，**默认关**）：
+        #   病灶：`news`（快讯）在 `原始层.DOMAINS` 在册、`快讯日更.py` 在、它自己的 `--self-test`
+        #   也在（且被 `落地回归` NW-01 跑着），但**没有任何 phase 调它、没有任何计划任务跑它**
+        #   ⇒ 数据从 2026-10-13 停到 10-31（18 天）而门禁全绿（news 在原始层规则表里是显式豁免
+        #   ⇒ RW-3 新鲜度覆盖不到它）⇒ 静默 18 天没人发现。这是「声明 ≠ 接线」的第二例。
+        #   `--gate` 读 `_state\日更\启用_news.json`（**fail-closed**：缺文件/没签字人/过期 ⇒ 未启用）：
+        #   未启用 ⇒ 打印原因 + **rc=0 跳过**（跳过不是失败，否则日更链每天多一条红）；
+        #   启用 ⇒ 正常拉三源 → 原始层 + 事实层。
+        #   `critical=False`：17:00 主链实测已 65 分钟量级，快讯是三源网络活 ⇒ 非关键 + 独立超时 600s。
+        #   deps=[]：与本轮 A 股数据零依赖（快讯是 7×24 自然日流，不读交易日历）。
+        ("8f",  "⑧f快讯日更（默认关，见 _state\\日更\\启用_news.json）",
+         P("落地", "快讯日更.py") + ["--gate"], [], False, 600),
         ("8d",  "⑧公告事件派生", P("落地", "公告事件派生.py"), ["8c"], False, 900),
         ("8e",  "⑧e财务时点事件", P("落地", "财务时点事件落地.py"), ["8b"], False, 900),
         # 🔴 2026-10-16（备份体系审查）：**`--no-prune`** —— 删除是慢活（实测删一份 3 万文件的快照
@@ -3595,6 +3938,103 @@ def _selftest() -> int:
             _la("FAIL", ["p2"], [])[0] is False and _la("PASS", ["p1"], [])[0] is False)
 
         # ══════════════════════════════════════════════════════════════════════
+        # ⑦f-⑳ **覆盖推进断言**（2026-11-01 清理轮 / DEF-20261101-02 acceptance ②）
+        #   现场（实测两轮）：p2 `pool refresh` rc=0、行数一行没变（etf_liquid 恒 21,082）、
+        #   覆盖末端恒 2026-10-31，而整轮 verdict 仍可能 PASS。修法 = 把「coverage_end 必须
+        #   ≥ 当月末」做成能变红的步（`p2c`）。
+        #   ⚠️ 判到**当月末**而不是「今天」：⑳b 就是区分这两者的那条 —— 覆盖进到月中
+        #   （11-15 ≥ 今天 11-01，但 < 当月末 11-30）在「只比今天」的实现下会**假绿**。
+        # ══════════════════════════════════════════════════════════════════════
+        _cb = pools_coverage_behind
+        _sp_ok = {p: "2026-11-30" for p in POOLS_MONTHLY}
+        chk("⑦f-⑳ 覆盖都到当月末 ⇒ 空列表（判绿；正常路径不许被误伤）",
+            _cb("20261101", _sp_ok) == [], _cb("20261101", _sp_ok))
+        _sp_bad = dict(_sp_ok, etf_liquid="2026-10-31")
+        _cb_bad = _cb("20261101", _sp_bad)
+        chk("⑦f-⑳a 覆盖停在 10-31（现场形态）⇒ 命中且点出池名/末端/目标三件套",
+            [(p, e, m) for p, e, m in _cb_bad] == [("etf_liquid", "2026-10-31", "2026-11-30")],
+            _cb_bad)
+        _sp_half = dict(_sp_ok, etf_asset="2026-11-15")
+        chk("⑦f-⑳b **半截推进也判红**：末端 11-15 ≥ 今天(11-01) 但 < 当月末(11-30) —— "
+            "把断言放宽成「只比今天」⇒ 本条必红（这正是本单的病）",
+            _cb("20261101", _sp_half) == [("etf_asset", "2026-11-15", "2026-11-30")],
+            _cb("20261101", _sp_half))
+        chk("⑦f-⑳c 跨年月份边界：12 月的当月末是 12-31（`_month_end` 不许把 12 月算成 13 月）",
+            _month_end("20261205") == "2026-12-31" and _month_end("20260210") == "2026-02-28"
+            and _month_end("20261101") == "2026-11-30",
+            (_month_end("20261205"), _month_end("20260210"), _month_end("20261101")))
+        chk("⑦f-⑳d 池整个读不到（spans 缺项/空）⇒ 也算没推进（「证明不了」不许当「推进了」）",
+            len(_cb("20261101", {})) == len(POOLS_MONTHLY)
+            and ("etf_liquid", "", "2026-11-30") in _cb("20261101", {"etf_liquid": ""}),
+            (_cb("20261101", {}), _cb("20261101", {"etf_liquid": ""})))
+        _p2c = {s[0]: s for s in build_steps("pools", "20260101", "2026-01-01")}.get("p2c")
+        chk("⑦f-⑳e `--phase pools` 真的挂了 p2c 步（判据写在报告里不算接线）",
+            _p2c is not None and "--pools-coverage-assert" in " ".join(_p2c[2])
+            and _p2c[3] == ["p2"], _p2c)
+
+        # ══════════════════════════════════════════════════════════════════════
+        # ⑳f~⑳k **原始层域 ⇒ 必须有载体**（2026-11-01 加 / DEF-20261031-01 acceptance ④）
+        #   同一形态连出两例（10-30 东财六族 / 10-31 news）⇒ 缺的不是脚本，是判据。
+        #   ⚠️ 这里是"**只许缩小的白名单**"：缺口必须**恰好等于**已登记待办 ——
+        #      新增无载体的域 ⇒ 红；news 接上后忘了清待办 ⇒ 红；待办过复查日 ⇒ 红。
+        # ══════════════════════════════════════════════════════════════════════
+        _dv = domain_carrier_verdict
+        _dnow, _dwhy, _dunc = _dv()
+        chk("⑳f 今天：缺口**恰好等于**已登记待办（news / DEF-20261031-01，复查日 2026-12-01）",
+            _dnow is True and set(_dunc) == set(DOMAIN_CARRIER_TODO), (_dunc, _dwhy))
+        chk("⑳f' 待办必须是真的：news 今天确实在缺口里（不许自说自话地「已覆盖」）",
+            "news" in _dunc, _dunc)
+        _ds = carrier_scripts()
+        _dm, _dmwhy, _dmunc = _dv(domains=_raw_domains() + ("__新域__",), scripts=_ds)
+        chk("⑳g **新登记一个域但没人跑 ⇒ 判红**（这正是「声明 ≠ 接线」的入口）",
+            _dm is False and "__新域__" in _dmunc, _dmwhy)
+        _dopen = _dv(scripts=_ds | {"快讯日更.py"}, gates={"news": True})
+        chk("⑳h news 补上载体（开关也开）而**待办没清** ⇒ 判红"
+            "（强制本单闭环：不许接上了还让待办烂在表里）",
+            _dopen[0] is False and "news" in (_dopen[1] or ""), _dopen[1])
+        chk("⑳i 待办**过复查日** ⇒ 判红（不许永久挂着）",
+            _dv(today="20261202")[0] is False and "复查日" in _dv(today="20261202")[1],
+            _dv(today="20261202")[1])
+        chk("⑳j 载体来源同时吃 phase argv 与 BACKFILL（否则 `pool` 的调样公告会被误判成没载体）",
+            {"快讯日更.py", "中证调样公告落地.py"} <= _ds, sorted(_ds)[:6])
+        _i8f = {s[0]: s for s in build_steps("ingest", "20260101", "2026-01-01")}
+        _m8f = {s[0]: s for s in build_steps("main", "20260101", "2026-01-01")}
+        chk("⑳k ⑧f 快讯日更已挂进 ingest **与** main，且 argv 带 `--gate`（默认关，不真跑）",
+            "8f" in _i8f and "8f" in _m8f and "--gate" in _i8f["8f"][2]
+            and "--gate" in _m8f["8f"][2] and _i8f["8f"][4] is False,
+            (_i8f.get("8f", [None, None, None, None, None])[4],))
+        # 两个开关读法必须**同口径**（`快讯日更.gate_state` 是正本，本文件是编排器侧副本）
+        try:
+            _gd = _tmp / "newsgate"
+            _gd.mkdir(exist_ok=True)
+            _gf = _gd / "启用_news.json"
+            _gf.write_text(json.dumps({"enabled": True, "approved_by": "老板"},
+                                      ensure_ascii=False), encoding="utf-8")
+            _mine_on = news_gate_open(_gf)[0]
+            _gf.write_text(json.dumps({"enabled": True}, ensure_ascii=False), encoding="utf-8")
+            _mine_nosign = news_gate_open(_gf)[0]
+            _sys_p = str(ROOT / "scripts" / "v2" / "落地")
+            _addp = _sys_p not in sys.path
+            if _addp:
+                sys.path.insert(0, _sys_p)
+            try:
+                import 快讯日更 as _NEWS                              # noqa: PLC0415
+            finally:
+                if _addp:
+                    sys.path.remove(_sys_p)
+            _theirs_ok = _NEWS.gate_state(_gf)[0]
+            _gf.write_text(json.dumps({"enabled": True, "approved_by": "老板"},
+                                      ensure_ascii=False), encoding="utf-8")
+            _theirs_on = _NEWS.gate_state(_gf)[0]
+            chk("⑳l 开关两处读法**同口径**（编排器副本 vs `快讯日更.gate_state` 正本）："
+                "有签字人 ⇒ 都开；没签字人 ⇒ 都关",
+                (_mine_on, _mine_nosign, _theirs_on, _theirs_ok) == (True, False, True, False),
+                (_mine_on, _mine_nosign, _theirs_on, _theirs_ok))
+        except Exception as _e18:                                    # noqa: BLE001
+            chk("⑳l 开关两处读法同口径（**没跑成**：import `快讯日更` 失败）", False,
+                f"{type(_e18).__name__}: {_e18}")
+
+        # ══════════════════════════════════════════════════════════════════════
         # ⑦g `--status` 的排序口径（2026-10-23 修 bug 的回归）
         #    旧实现 `sorted(glob("机械_*.json"), reverse=True)[:N]` 按**文件名**倒序 ⇒
         #    phase 名参与字典序，取前 N 只出 with-lock/research（实测当天 --status 12
@@ -3766,6 +4206,14 @@ def main() -> int:
     ap.add_argument("--pause-status", action="store_true",
                     help="打印各 phase 的**暂停开关**状态后退出（`_state\\日更\\暂停_<phase>.json`；"
                          "与 `--json` 合用出机器视图）。暂停 = 该 phase 立刻 SKIP(paused) + rc=0")
+    ap.add_argument("--domain-carriers", action="store_true",
+                    help="**原始层域 → 载体**视图：`原始层.DOMAINS` 里每个域必须在某个 phase 或"
+                         "`原始层规则.BACKFILL` 里找到载体（否则判红；缺口必须恰好等于已登记待办）。"
+                         "只读源码、不跑步骤；与 `--json` 合用出机器视图")
+    ap.add_argument("--pools-coverage-assert", action="store_true",
+                    help="**月度池覆盖推进断言**（`--phase pools` 的 p2c 步就是它）：月度池覆盖末端"
+                         "必须 ≥ 当月末，否则 rc=1 并点名依赖（规则 SQL 要等下月数据）。"
+                         "只读池库、不取锁、不跑任何日更步骤；与 `--json` 合用出机器视图")
     ap.add_argument("--wait-writers", type=int, default=DEFAULT_WAIT_S, metavar="S",
                     help="**等待预算**：被同/低优先级写方挡住时最多等多久（缺省 2400s；0 = 不等待直接退出）。"
                          "⚠️ 2026-10-14：原缺省 900s **短于单轮加密日更**（budget 1200s、墙钟实测可达 "
@@ -3820,6 +4268,14 @@ def main() -> int:
 
     if a.pause_status:
         return show_pause_status(as_json=a.json)
+
+    if a.pools_coverage_assert:
+        # 纯判据模式：**不取写锁、不跑步骤**（只读池库 ⇒ 与任何写方都能并发）。
+        return assert_pools_coverage(as_json=a.json)
+
+    if a.domain_carriers:
+        # 纯判据模式：只读源码表（`原始层.DOMAINS` / 各 phase argv / BACKFILL），不取锁、不跑步骤。
+        return show_domain_carriers(as_json=a.json)
 
     if a.lock_probe:
         return _lock_probe(a)
@@ -4195,8 +4651,14 @@ def main() -> int:
             and POOLS_REFRESH_STEP in done_ok):
         # 🔴 2026-11-01 加：**覆盖没推进就不许记闭锁台账**（否则整月锁死，见
         #    `pools_ledger_allowed` 的 docstring —— 10-29 那次"成功刷新"实测就是这个形态）。
-        _exp_now = expired_monthly_pools(datetime.now().strftime("%Y%m%d"))
-        _may, _mwhy = pools_ledger_allowed(verdict, done_ok, _exp_now)
+        # 🔴 2026-11-01 清理轮（DEF-20261101-02）把口径**变严**：判「推进到当月末」而不是
+        #    「没过今天」；读不到池库 ⇒ `spans=None` ⇒ **不记账**（证明不了就当没推进 ——
+        #    记错的方向只有一个：把"没刷成"记成"本月已刷"，那会锁死一整月）。
+        _spans_now = pools_coverage_spans()
+        _behind_now = ([f"{p}({e or '缺'}<{m})" for p, e, m in
+                        pools_coverage_behind(datetime.now().strftime("%Y%m%d"), _spans_now)]
+                       if _spans_now is not None else ["(读不到池库)"])
+        _may, _mwhy = pools_ledger_allowed(verdict, done_ok, _behind_now)
         if not _may:
             print(f"\n⚠️ 池刷新**不记账**：{_mwhy}")
             doc["pools_refresh_ledger_skipped"] = _mwhy

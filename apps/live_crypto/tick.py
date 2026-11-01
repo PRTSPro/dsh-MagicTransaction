@@ -18,6 +18,19 @@ r"""tick.py —— 加密实盘的**一轮**：读账户 → 定目标 → 风�
 🔴 **目标缺席 ≠ 零目标**（DEF-20261027-22，2026-10-27）：上面三种来源**都拿不到**目标时，
 本轮**不动任何仓位**（不是"全部平掉"）。要平某个标的，必须显式写 `{"SYMBOL": 0}`。
 
+## 🔴 三引擎的「缺席 / 显式 0」语义（**同一张表**，DEF-20261031-12 · 2026-11-01）
+
+| 引擎 | 入口 | 「显式 0」（策略说不要了） | 「缺席」（策略没表态 / 数据缺失） |
+|:--|:--|:--|:--|
+| **日频目标权重** | `tick.run_tick` →`executor.plan_orders` | **平仓**（`reduce_only` 市价减） | `skip(reason="no_target")`，**不动**；并落台账 `risk_events.TARGET_ABSENT` 计数 |
+| **5m 目标权重** | `magic.run_round` →`magic.map_targets` | `targets[sym]=0.0` ⇒ **平仓** | 进 `absent` 列表 ⇒ **不动**，进轮次账本 |
+| **5m 事件制** | `intraday.run_round` | 不适用（事件自带 `sl/trail/expiry`，没有"目标权重"概念） | 不适用：只吃**本根 bar 触发**的信号，没有"目标集" |
+
+三条口径**必须一致**：缺席**永不**等于平仓（否则一次数据抖动 = 全部持仓市价平掉，2026-10-27 实测过 3 张全平单）；
+显式 0 **必须**平仓（否则策略早就不想要的仓位一直挂着，日频一天只有一次机会，损失按天累积）。
+⇒ 所以"策略表态集合"必须在**产物里显式给出**（`strategy_bridge.build_targets` 的 `target_symbols`），
+不许让调用方拿 `dict` 的键去猜。
+
 ## 对账（14 天晋级判据的载体）
 
 每轮都跑 `reconcile.reconcile()`，把裁决写到 `<state>/reconcile.json`
@@ -56,23 +69,36 @@ def _utc_date() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d")
 
 
-def load_targets(state: Path) -> dict[str, float]:
-    """目标权重来源，**优先级从高到低**：
+def absent_targets(held, target_symbols) -> list[str]:
+    """**持仓集 − 策略表态集** = 「消失」的标的（DEF-20261031-12 ③）。**纯函数**，可单测。
 
-    1. env `ADATA_CRYPTO_TARGETS`（JSON，手工指定/测试用）；
-    2. `<state>/targets.json`（外部写入，供生产模式手工干预）；
-    3. **真策略**（`ADATA_CRYPTO_STRATEGY_FILE` 指向策略文件）⇒ 走 `strategy_bridge`：
-       物化 crypto bars → 跑 signals → 取最新日 `signal × frac`。
-
-    ⚠️ 三者都没有 ⇒ 返回 `{}`（= 目标 0 ⇒ 只平仓不开仓），并**明确打日志**，
-    不许静默当成"今天没事做"。
+    「消失」= 策略这一轮**没提**它（不是显式 0）⇒ 本轮**不平**（`absent="skip"`），
+    但这**必须能被看见**：`run_tick` 会把每一条落进 `risk_events.TARGET_ABSENT` 并计数。
     """
+    ts = {str(s) for s in (target_symbols or [])}
+    return sorted({str(s) for s in (held or []) if str(s) not in ts})
+
+
+def load_targets(state: Path) -> dict[str, float]:
+    """目标权重（只返回 dict）—— `load_targets_full` 的薄封装，保留旧签名给存量调用方。"""
+    return load_targets_full(state)["targets"]
+
+
+def load_targets_full(state: Path) -> dict:
+    """目标权重 + **来源元信息**（`{"targets", "source", "target_symbols", "zeroed", ...}`）。
+
+    返回 `targets` 里**含显式 0**（= 策略明确"不要了"）；`target_symbols` 是策略**表态过的全集**。
+    两者之差（持仓 − target_symbols）才是「缺席」——见 `run_tick` ③ 的差集计数。
+    """
+    meta: dict = {"source": "none", "target_symbols": [], "zeroed": []}
     raw = os.environ.get("ADATA_CRYPTO_TARGETS", "").strip()
     if raw:
         try:
             t = {str(k): float(v) for k, v in json.loads(raw).items()}
             print(f"[targets] 来源=env ADATA_CRYPTO_TARGETS，{len(t)} 只", file=sys.stderr)
-            return t
+            return {**meta, "targets": t, "source": "env",
+                    "target_symbols": sorted(t),
+                    "zeroed": sorted(k for k, v in t.items() if abs(v) <= 1e-12)}
         except (ValueError, TypeError):
             print("[warn] ADATA_CRYPTO_TARGETS 不是合法 JSON —— 忽略", file=sys.stderr)
     f = state / "targets.json"
@@ -80,7 +106,9 @@ def load_targets(state: Path) -> dict[str, float]:
         try:
             t = {str(k): float(v) for k, v in json.loads(f.read_text(encoding="utf-8")).items()}
             print(f"[targets] 来源={f}，{len(t)} 只", file=sys.stderr)
-            return t
+            return {**meta, "targets": t, "source": f"file:{f}",
+                    "target_symbols": sorted(t),
+                    "zeroed": sorted(k for k, v in t.items() if abs(v) <= 1e-12)}
         except (OSError, ValueError, TypeError):
             print(f"[warn] {f} 读不懂 —— 忽略", file=sys.stderr)
     # 策略来源（2026-10-28 P3）：**活跃指针 > env > 无**。指针坏了 ⇒ 不出目标（fail-closed），
@@ -98,7 +126,7 @@ def load_targets(state: Path) -> dict[str, float]:
     except Exception as e:                                  # noqa: BLE001
         print(f"[warn] 活跃指针不可用：{type(e).__name__}: {str(e)[:200]}"
               f" —— 本轮**不动任何仓位**（不回落 env，2026-10-28 验收 D2）", file=sys.stderr)
-        return {}
+        return {**meta, "targets": {}}
     if sp:
         try:
             from . import strategy_bridge as sb
@@ -107,16 +135,20 @@ def load_targets(state: Path) -> dict[str, float]:
                 work_dir=state / "strat_work")
             print(f"[targets] 来源=策略（{src_txt}）{Path(sp).name} as_of={r['as_of']} "
                   f"持仓 {r['n_positions']} 只 Σ|w|={r['gross']} "
+                  f"显式平仓 {len(r.get('zeroed') or [])} 只 "
                   f"(bars {r['bars_rows']}/{r['seconds']}s)", file=sys.stderr)
-            return dict(r["targets"])
+            return {**meta, "targets": dict(r["targets"]), "source": f"strategy:{src_txt}",
+                    "strategy": Path(sp).name, "as_of": r.get("as_of"),
+                    "target_symbols": list(r.get("target_symbols") or sorted(r["targets"])),
+                    "zeroed": list(r.get("zeroed") or [])}
         except Exception as e:                              # noqa: BLE001
             print(f"[warn] 策略出目标失败：{type(e).__name__}: {str(e)[:200]}"
                   f" —— 本轮**不动任何仓位**（缺目标 ≠ 零目标，DEF-20261027-22）",
                   file=sys.stderr)
-            return {}
+            return {**meta, "targets": {}, "source": "strategy:error"}
     print("[targets] **没有任何目标来源** ⇒ 本轮不动任何仓位（缺目标 ≠ 零目标；"
           "要平仓请显式给 `{\"SYMBOL\": 0}`）", file=sys.stderr)
-    return {}
+    return {**meta, "targets": {}}
 
 
 def _price_of(client: UmClient, symbols: list[str]) -> dict[str, float]:
@@ -417,6 +449,30 @@ def sync_fills(client: UmClient, led, symbols: list[str], days: int = 1) -> dict
     return {"symbols": len(symbols), "fetched": len(rows), "added": added}
 
 
+def _local_equity(led, positions: list[dict]) -> dict:
+    """本地推导权益（对账"本地那一侧"）—— 与 `intraday.local_equity()` 同一份口径。
+
+    `wallet = 基线 + Σ已实现盈亏 − Σ手续费 − Σ资金费`（本地 `wallet_flows()`），
+    `unrealized = Σ qty × (mark − entry)`（本地持仓量 × 交易所标记价），
+    结果带 `equity_basis="ledger"` ⇒ `reconcile` 知道这一侧**独立于**交易所读数。
+    """
+    from .account import local_equity_snapshot, unrealized_from_positions, wallet_from_flows
+
+    flows = led.wallet_flows()
+    try:
+        base = float((led.last_equity() or {}).get("wallet") or 0.0)
+    except Exception:                                        # noqa: BLE001
+        base = 0.0
+    wallet = wallet_from_flows(baseline=base,
+                               realized_pnl=flows.get("realized_pnl", 0.0),
+                               commission=flows.get("commission", 0.0),
+                               funding=flows.get("funding", 0.0))
+    unreal = unrealized_from_positions([
+        {"qty": p.get("positionAmt"), "mark_price": p.get("markPrice"),
+         "entry_price": p.get("entryPrice")} for p in (positions or [])])
+    return local_equity_snapshot(wallet=wallet, unrealized=unreal)
+
+
 def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None = None,
              targets: dict[str, float] | None = None, reconcile_trades_days: int = 1) -> dict:
     """跑一轮。返回结构化结果（人读由 CLI 渲染，机器读 `--json`）。"""
@@ -473,12 +529,41 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
                                     if float(p.get("positionAmt") or 0) != 0])
 
     # 1) 目标 → 计划 → 执行（exec 开关关闭时跳过下单，只做对账）
-    tgts = targets if targets is not None else load_targets(st)
+    if targets is not None:
+        tgts, tmeta = dict(targets), {"source": "explicit", "target_symbols": sorted(targets),
+                                      "zeroed": []}
+    else:
+        _full = load_targets_full(st)
+        tgts, tmeta = dict(_full["targets"]), _full
     out["targets"] = tgts
+    out["targets_meta"] = tmeta
+    # 🔴 ③（DEF-20261031-12）：**目标集 − 持仓集** 的差集 = 策略"消失"的标的。
+    #    这里的每一只都**不会被平**（`plan_orders(absent="skip")` 的语义 = 不动），
+    #    所以必须**落台账 + 计数** —— 否则"该平没平"在系统里完全看不见（一天一次机会，按天累积）。
+    _held = sorted({str(p.get("symbol")) for p in positions
+                    if p.get("symbol") and float(p.get("positionAmt") or 0) != 0})
+    _nospk = set(tmeta.get("target_symbols") or [])
+    absent = absent_targets(_held, _nospk)
+    out["targets_absent"] = {"n": len(absent), "symbols": absent,
+                             "semantics": "skip（缺席 ≠ 平仓；要平仓请显式给 0）",
+                             "target_source": tmeta.get("source")}
+    for _s in absent:
+        try:
+            led.record_risk(
+                "TARGET_ABSENT", _s, "SKIP", 0.0,
+                {"why": "持仓不在策略表态集合里 ⇒ 本轮不平（absent 语义）",
+                 "target_source": tmeta.get("source"),
+                 "target_symbols_n": len(_nospk), "utc_date": utc_date})
+        except Exception:                                   # noqa: BLE001 —— 台账写不进去不阻断交易
+            pass
+    if absent:
+        print(f"[targets] ⚠ {len(absent)} 只持仓**不在策略表态集合**里 ⇒ 本轮不动：{absent[:8]}"
+              f"（缺席 ≠ 平仓；已落台账 risk_events.TARGET_ABSENT）", file=sys.stderr)
     if exec_on:
         px = _price_of(client, list(tgts))
+        # `absent="skip"` **显式写出来**（不靠缺省）：缺席⇒不动；显式 0⇒平仓。见模块头语义表。
         plans = ex.plan_orders(tgts, equity=equity, positions=positions,
-                              price_of=px, limits=limits)
+                               price_of=px, limits=limits, absent="skip")
         # 2026-10-27 口径变更（DEF-20261027-13）：绝对下限 + live 真量，见 liquidity_whitelist()
         allowed = liquidity_whitelist(client, limits, state=st)
         out["allowed_symbols"] = {"n": len(allowed), "top": sorted(allowed)[:5]}
@@ -529,10 +614,12 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
     local = {"orders": led.recent_orders(since_ts=_win),
              "trades": led.fills_since(since_ts=_win),
              "positions": local_positions,
-             # 🔴 权益用**对账那一次**读到的 account（不是函数开头那次）：两次读数之间价格在动，
-             #    实测差 0.011 > 容差 0.01 ⇒ 永远红一条"权益不一致"（那是时点差不是账目缺口）。
-             #    语义：equity 项是"记录一致性自检"，不是独立核算（本地没有现金流账本）。
-             "equity": dict(truth.get("account") or {})}
+             # 🔴 权益**必须本地推导**，不许把交易所账户读数抄进"本地"那一侧
+             #    （DEF-20261031-06/15，2026-11-01）：旧实现 `dict(truth["account"])` 让权益维度
+             #    变成"自己跟自己比"⇒ 永远零异常（假绿）；C2 新判据会识别成
+             #    `EQUITY_BASIS_EXCHANGE_COPY` 并判红。现在走 `account.local_equity_snapshot()`
+             #    （wallet=本地流水累加、unrealized=本地持仓量×交易所标记价），带 `equity_basis="ledger"`。
+             "equity": _local_equity(led, local_positions)}
     report = rec_mod.reconcile(local, truth, env=env)
     payload = report.to_dict() if hasattr(report, "to_dict") else dict(report)
     zero = bool(payload.get("zero_anomaly"))
@@ -558,6 +645,11 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
     #    「真跑过」与「只是只读轮」。不带 ⇒ 14 天全只读也能刷成 READY。
     _run_summary = dict(out.get("exec", {}).get("summary") or {})
     _run_summary.update({"dry_run": bool(dry_run or not exec_on), "exec_on": bool(exec_on)})
+    # ③（DEF-20261031-12）：缺席计数进轮次账本 —— 让"该平没平"每轮都留痕，而不是只在 stderr 一闪
+    _run_summary.update({"target_source": tmeta.get("source"),
+                         "target_symbols_n": len(_nospk),
+                         "target_zeroed_n": len(tmeta.get("zeroed") or []),
+                         "absent_n": len(absent), "absent": absent[:20]})
     # 🔴 策略名必须是**真在跑那支**（2026-10-28）：`ADATA_CRYPTO_STRATEGY` **不选策略**
     #    （选策略的是 `ADATA_CRYPTO_STRATEGY_FILE`），照它记会出现"记着 A、跑的是 B"。
     #    优先从策略文件读名字，读不到才回落环境变量；来源写进 summary 便于追。

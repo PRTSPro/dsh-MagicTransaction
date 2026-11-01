@@ -228,13 +228,24 @@ def plan_orders(targets: dict[str, float], *, equity: float,
         cur_notional = amt * px
         tgt_notional = equity * w
         delta = tgt_notional - cur_notional
-        # 死区：差额小于权益的 0.5% 不动（避免频繁微调烧手续费）
-        if abs(delta) < equity * 0.005:
+        # 死区：差额小于「权益 × deadband_ratio」不动（避免频繁微调烧手续费）。
+        # 🔴 DEF-20261031-05（2026-11-01）：**目标为 0 的平仓/清零不吃死区**。
+        #    旧实现把 20U 残仓（差额 20 < 4444×0.5% = 22.2）判成 `within_deadband` ⇒
+        #    残仓永存、且 skipped 明细里永远有 `reason=within_deadband & tgt_notional=0` 的行。
+        #    反向不放宽：目标非 0 的小额微调**仍然**跳过（省手续费），别让死区形同虚设。
+        deadband = equity * float(getattr(limits, "deadband_ratio", 0.005))
+        if abs(delta) < deadband and tgt_notional > 0:
             out.append({"symbol": sym, "action": "skip", "reason": "within_deadband",
                         "delta": round(delta, 2)})
             continue
         side = "BUY" if delta > 0 else "SELL"
-        reduce_only = (delta < 0 and cur_notional > 0 and tgt_notional <= 0)
+        # 🔴 DEF-20261031-07（2026-11-01）：**任何减仓都带 reduceOnly**，不只"目标清零"。
+        #    旧式 `and tgt_notional <= 0` 让部分减仓产出普通 SELL ⇒ 若仓位在"计划→下单"
+        #    之间被外部缩小（另一引擎/手动平仓/部分成交），这张 SELL 会**反手开空**
+        #    （纯多头系统里最坏形态：敞口符号错，风控与台账全按多头算）。
+        #    生产实证：`20261031-MASKUSDT-112500-1 SELL 75.0 reduce_only=False`。
+        #    超卖部分由交易所 `-2022 ReduceOnly rejected` 兜底 = 这正是要的 fail-closed。
+        reduce_only = (delta < 0 and cur_notional > 0)
         # 🔴 敞口带符号（DEF-20261027-21）：已有仓位时 `delta` 的符号**就是**敞口变化；
         #    无仓却要 SELL 是"开空"（本系统只做多，但别把它误当减仓）。
         if cur_notional > 0:
@@ -294,6 +305,11 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
     positions_live = client.position_risk()
     gross = sum(abs(float(p.get("positionAmt") or 0) * float(p.get("markPrice") or 0))
                 for p in positions_live)
+    # 🔴 DEF-20261031-07 ②（2026-11-01）：reduceOnly 单必须按**下单这一刻**的实际持仓夹紧。
+    #    plan 的持仓快照与下单之间可能隔几秒（设杠杆/SET 都要时间），期间外部缩仓
+    #    （另一引擎 / 手动平仓 / 部分成交）→ 照发原数量就会超卖。
+    #    夹到实际持仓 + 带 reduceOnly ⇒ 交易所侧再兜一层 `-2022`，双保险 fail-closed。
+    pos_amt_live = {p.get("symbol"): float(p.get("positionAmt") or 0) for p in positions_live}
     day_start = ledger.day_start_equity(utc_date) or 0.0
 
     # 🔴 D3 杠杆对齐（2026-10-23 失真勘察）：币安的杠杆是**符号级设置**（`POST /fapi/v1/leverage`
@@ -359,6 +375,18 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             res.rejected.append({"symbol": sym, "code": "BELOW_MIN_NOTIONAL",
                                  "reason": f"{qty}x{px} < MIN_NOTIONAL"})
             continue
+        # 🔴 DEF-20261031-07 ②（2026-11-01）：减仓单不得超过**实际持仓**（见上方 pos_amt_live）。
+        #    夹紧而不是直接拒：超卖部分是"计划过期"，把能减的部分减掉才是对的；
+        #    夹完 ≤0 ⇒ 说明外部已经平光 ⇒ 拒单（绝不把 SELL 变成开空）。
+        if p.get("reduce_only"):
+            held = abs(pos_amt_live.get(sym, 0.0))
+            if Decimal(str(qty)) > Decimal(str(held)):
+                qty = quantize_qty(Decimal(str(held)), info)
+                if qty is None or qty <= 0:
+                    res.rejected.append({
+                        "symbol": sym, "code": "NO_POSITION_TO_REDUCE",
+                        "reason": f"reduce_only 单但实际持仓 {held} ⇒ 不下单（否则反手开空）"})
+                    continue
 
         seq += 1
         cid = build_client_order_id(utc_date, sym, seq, tag=tag)

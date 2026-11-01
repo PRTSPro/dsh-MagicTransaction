@@ -76,11 +76,34 @@ def report_root() -> Path:
 
 # ────────────────────────────── 取数 ──────────────────────────────
 
-def find_run(strategy: str, *, root: Path | None = None) -> Path | None:
+def sha256_of(path: Any) -> str:
+    """文件字节指纹（策略文件 / 回测产物里的 `strategy_sha256` **同一算法**）。"""
+    import hashlib
+
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _run_sha(run_dir: Path) -> str | None:
+    """读某个回测 run 的 `run.json.strategy_sha256`（读不出 ⇒ None，**不猜**）。"""
+    try:
+        d = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    v = str(d.get("strategy_sha256") or "").strip()
+    return v or None
+
+
+def find_run(strategy: str, *, root: Path | None = None,
+             strategy_sha: str | None = None) -> Path | None:
     """找该策略**最近一次有完整产物**的回测 run（`metrics.json` + 两条曲线都在）。
 
     为什么不取 `_sweep/`：sweep 的 run 目录只留 `metrics.json` + `decisions.parquet`
     （2026-10-28 实测），**没有曲线** ⇒ 算不出 alpha。宁可用全尺寸 run，也不拿缺曲线的目录凑。
+
+    🔴 `strategy_sha`（DEF-20261028-09，2026-11-01）：给了就**只认 `run.json.strategy_sha256`
+    与之相等**的 run。原来只按策略**名字**取最新的，于是「改了策略文件但没重跑回测」⇒
+    G2 拿**上一版**的收益读数给**这一版**放行（实测：实盘跑 0.30 权重，准入证据是 0.45 那版的
+    夏普 1.66 / alpha +86.7%）—— 被测量的对象不是被部署的对象，证据链断在最关键的一环。
     """
     base = (root or report_root()) / str(strategy)
     if not base.is_dir():
@@ -90,7 +113,26 @@ def find_run(strategy: str, *, root: Path | None = None) -> Path | None:
              and (d / "metrics.json").is_file()
              and (d / "equity_curve.csv").is_file()
              and (d / "benchmark_curve.csv").is_file()]
+    if strategy_sha:
+        cands = [d for d in cands if _run_sha(d) == strategy_sha]
     return max(cands, key=lambda d: d.name) if cands else None
+
+
+def _sha_census(strategy: str, *, root: Path | None = None, limit: int = 5) -> list[dict]:
+    """该策略**有过**哪些版本的准入证据（诊断用：让"不是这一版"能被点名，而不是只说"没有"）。"""
+    base = (root or report_root()) / str(strategy)
+    if not base.is_dir():
+        return []
+    out: list[dict] = []
+    cands = sorted((d for d in base.iterdir()
+                    if d.is_dir() and not d.name.startswith("_")
+                    and (d / "metrics.json").is_file()),
+                   key=lambda d: d.name, reverse=True)[:limit]
+    for d in cands:
+        sha = _run_sha(d)
+        out.append({"run": d.name, "strategy_sha256": sha,
+                    "sha8": (sha[:8] if sha else None)})
+    return out
 
 
 def _read_series(csv_path: Path, col: str | None = None) -> list[tuple[str, float]]:
@@ -221,15 +263,46 @@ def _cross_check_bench(alpha: dict, metrics: dict) -> dict:
 # ────────────────────────────── 判定 ──────────────────────────────
 
 def evaluate(strategy: str, *, root: Path | None = None,
-             thresholds: dict | None = None) -> dict:
-    """判一支策略能不能上线 → `{verdict, checks, readings, source, reasons}`。"""
+             thresholds: dict | None = None,
+             strategy_file: Any = None) -> dict:
+    """判一支策略能不能上线 → `{verdict, checks, readings, source, reasons}`。
+
+    🔴 `strategy_file`（DEF-20261028-09）：给**待部署的那份策略文件**，本函数就按它的
+    `sha256` 去找**同一版**的回测产物（`run.json.strategy_sha256`）。三种结论：
+    * 找到同版证据 ⇒ 照常判三条合格线；
+    * 有回测产物但**没有一份是这一版** ⇒ `verdict="fail"`（**被测量的对象不是被部署的对象**）；
+    * 一份回测产物都没有 ⇒ `verdict="unknown"`（没证据 ≠ 通过）。
+    """
     th = dict(THRESHOLDS if thresholds is None else thresholds)
-    run = find_run(strategy, root=root)
+    file_sha = sha256_of(strategy_file) if strategy_file else None
+    run = find_run(strategy, root=root, strategy_sha=file_sha)
     res: dict[str, Any] = {"strategy": strategy, "verdict": "unknown", "checks": {},
                            "readings": {}, "reasons": [],
                            "source": str(run) if run else None,
-                           "thresholds": th, "alpha_basis": ALPHA_BASIS}
+                           "thresholds": th, "alpha_basis": ALPHA_BASIS,
+                           "binding": {"strategy_file": (str(strategy_file) if strategy_file else None),
+                                       "file_sha256": file_sha,
+                                       "file_sha8": (file_sha[:8] if file_sha else None),
+                                       "run_sha256": (_run_sha(run) if run else None),
+                                       "match": (None if file_sha is None else bool(run))}}
     if run is None:
+        if file_sha:
+            census = _sha_census(strategy, root=root)
+            have = ", ".join(f"{c['sha8'] or '?'}@{c['run']}" for c in census) or "（无任何回测产物）"
+            if census:
+                res["verdict"] = "fail"
+                res["reasons"].append(
+                    f"准入证据**不是待部署这一版**：策略文件 sha256={file_sha[:8]}…，而 "
+                    f"`报告\\回测\\{strategy}\\` 里最近几版的 strategy_sha256 是 [{have}]"
+                    f" ⇒ 先跑一次本版回测（`报告\\回测\\{strategy}\\<batch>` 需带 metrics.json + "
+                    f"equity_curve.csv + benchmark_curve.csv），再部署")
+            else:
+                res["reasons"].append(
+                    f"没有找到可用的回测产物（{report_root() / strategy}/<batch>/ 需同时有 "
+                    f"metrics.json + equity_curve.csv + benchmark_curve.csv），"
+                    f"策略文件 sha256={file_sha[:8]}…")
+            res["evidence_census"] = census
+            return res
         res["reasons"].append(f"没有找到可用的回测产物（{report_root() / strategy}/<batch>/ 需同时有 "
                               f"metrics.json + equity_curve.csv + benchmark_curve.csv）")
         return res
@@ -309,10 +382,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="live_crypto.admission",
                                  description="部署准入门：三条合格线（老板 2026-10-16）")
     ap.add_argument("--strategy", required=True, help="策略名（= 报告\\回测\\<name>）")
+    ap.add_argument("--strategy-file", default=None,
+                    help="待部署的策略文件（给了就按它的 sha256 绑回测产物；DEF-20261028-09）")
     ap.add_argument("--root", default=None, help="报告根（缺省 <repo>\\报告\\回测）")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    r = evaluate(a.strategy, root=Path(a.root) if a.root else None)
+    r = evaluate(a.strategy, root=Path(a.root) if a.root else None,
+                 strategy_file=a.strategy_file)
     print(json.dumps(r, ensure_ascii=False, indent=1, default=str) if a.json else _human(r))
     return {"pass": 0, "fail": 1, "unknown": 3}.get(str(r["verdict"]), 3)
 

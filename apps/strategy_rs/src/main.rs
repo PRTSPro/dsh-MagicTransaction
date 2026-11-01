@@ -112,10 +112,13 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
   --rebalance-tol R 再平衡死区（占权益比例，缺省 0 = 严格贴合目标）：
                   `--weight-rebalance` 与 `--target-portfolio` 共用同一个死区参数。
   --liq-order MODE 同一根 bar 内「强平」与「当根开盘撮合」的先后（DEF-20261024-02）：
-                  liq_first（**缺省 = 历史 run 口径**，逐位可复现）= 先用整根 bar 极值判强平，
+                  **fill_first（缺省 = 唯一正确语义，老板 2026-10-24 裁决）**= 先把当根开盘的
+                  平/减仓单按开盘价成交，再对剩余仓位判强平
+                  （**偏乐观**：开盘可成交性只按 --slippage 建模）；
+                  legacy_liq_first（**仅供复现 2026-10-24 之前的 run**）= 先用整根 bar 极值判强平，
                   于是「上一根触发止损、本根开盘卖」的仓位会被按爆仓价了结（**偏悲观**）；
-                  fill_first = 先把当根开盘的平/减仓单按开盘价成交，再对剩余仓位判强平
-                  （**偏乐观**：开盘可成交性只按 --slippage 建模）。
+                  旧拼法 liq_first 仍可解析但**统一升级成 legacy 名**（三处打标：stderr WARN +
+                  产物 crypto.liq_order.deprecated=true + 文档禁令）。
                   别名 --liq-vs-fill-order（缺陷单 §5 的原始提法）。产物 crypto.liq_order 回显。
   --emit-state    加密**同样支持**（2026-10-02 第 8 轮起）：走单开的 `state_crypto`，
                   列契约与 A 股**不同**（`size` 是 DOUBLE 且有 `direction`；A 股是
@@ -3267,6 +3270,47 @@ mod fmt {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// 🔴 **DEF-20261030-05（2026-11-01）：`--liq-order` 的 help 文案必须与源码缺省同值**。
+        ///
+        /// 事故形态：help 写「`liq_first`（**缺省 = 历史 run 口径**）」，
+        /// 而源码 `parse_backtest` 的缺省早已是 `FillFirst`（老板 2026-10-24 裁决）。
+        /// **方向正好相反** ⇒ 照 help 跑回测的人会得到与预期相反的撮合顺序，且看不出任何异常
+        /// （两条路都能跑通、产物都合法，只有 `crypto.liq_order.mode` 不同）。
+        ///
+        /// 三条断言各自能独立变红：
+        /// ① 缺省被改回 legacy（源码侧）;  ② help 又声称 legacy 是缺省;  ③ help 不再写 fill_first 缺省。
+        #[test]
+        fn usage_liq_order_default_matches_source() {
+            // ① 源码缺省 = FillFirst（改回 LegacyLiqFirst ⇒ 红）
+            let a = crate::parse_backtest(&[
+                "--bars".into(),
+                "x.parquet".into(),
+                "--decisions".into(),
+                "y.parquet".into(),
+            ])
+            .expect("最小参数应能解析");
+            assert_eq!(
+                a.liq_order,
+                sim_core::crypto::LiqOrder::FillFirst,
+                "缺省必须是 fill_first（老板 2026-10-24 裁决：错误次序不当缺省）"
+            );
+
+            // ② help 必须写「缺省 fill_first」，且不许再声称 liq_first 是缺省
+            assert!(
+                crate::USAGE.contains("fill_first（缺省"),
+                "usage 的 --liq-order 段没写『fill_first（缺省』—— 读者照 help 会选反撮合顺序"
+            );
+            assert!(
+                !crate::USAGE.contains("liq_first（**缺省"),
+                "usage 又把 liq_first 写成缺省了（与源码缺省 fill_first 相反）"
+            );
+            // ③ 旧拼法必须仍然可解析（向后兼容），但升级成 legacy 名
+            assert_eq!(
+                sim_core::crypto::LiqOrder::parse("liq_first").unwrap(),
+                sim_core::crypto::LiqOrder::LegacyLiqFirst
+            );
+        }
 
         #[test]
         fn pad_uses_display_width_not_char_count() {

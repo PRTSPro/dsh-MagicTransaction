@@ -129,8 +129,18 @@ fn usage_first_line() -> String {
     format!("usage: md_tools <{}> [...]", names.join(" | "))
 }
 
+/// **帮助文案里的"声明"必须从注册表派生**（DEF-20261030-05，2026-11-01）。
+///
+/// 事故形态：`--help` 里写死了「六 lake」「七个 lake 全部随 light 档」「`--key …|bt|all`」——
+/// 而源码早已是 9 个在役 lake + `bt` 退役 + 9 个 `ducklake*` **任何档都不进**（老板 2026-10-17 令）。
+/// 于是"照 help 干活"的读者（人和 Agent 一样）会做错事：按"随 light 档"判恢复 = 恢复不出业务层。
+/// 这与 2026-10-20 那次「usage 首行漏了 kb」是同一族缺陷（声明与实现分两处写就会漂）。
+///
+/// ⇒ 三处占位符在渲染时替换，值全部来自 `LAKES` / `backup::EXCLUDE_PREFIXES` 的同源常量：
+///   `{LAKE_KEYS}` `--key` 候选值 · `{N_LAKES}` 在役 lake 数 · `{ANCHOR_KEYS}`/`{ANCHOR_DIMS}`/
+///   `{ANCHOR_DIM_LIST}` 锚点口径。**不许**再把具体数字/候选值写回文案里。
 fn usage_text() -> String {
-    format!("{}
+    let raw = format!("{}
   子命令级帮助：md_tools <子命令> --help（打印本用法并退出 0；2026-09-30 审计 P1-5 新增）
   机器可枚举：md_tools help --json（envelope 的 data.commands = 子命令 + 一句话说明）
   build-biz     --full | --date YYYYMMDD | --auto [--force] [--lake] [--db DB] [--raw DIR] [--fac GLOB] [--json]
@@ -169,8 +179,10 @@ fn usage_text() -> String {
                                                        关键词检索（title/stock_name/org_sname/ts_code，未命中 rc=1）
                 (研报独立成域：按**发布日** pub_date 推进，周末/假期本就没有研报 ⇒ status 只报不判；
                  纯只读不联网，落地走 scripts/v2/落地/研报日更.py、派生与汇总走 研报汇总.py)
-  lake-maintain [--key biz|fin|idx|pools|ind|bt|all] [--keep-snapshots N] [--dry-run] [--json]
-                (DuckLake 生命周期维护：过期旧快照 + 清理无引用数据文件；日更收尾跑)
+  lake-maintain [--key {LAKE_KEYS}] [--keep-snapshots N] [--dry-run] [--json]
+                [--compact] [--target-file-size 64MB|256MiB] [--delete-threshold 0.05]
+                [--compact-rounds N]
+                (DuckLake 生命周期维护：过期旧快照 + 清理无引用数据文件 + 小文件合并；日更收尾跑)
   alpha         list  [--zoo Z] [--theme T]... [--family F] [--universe U] [--limit N] [--zoo-dir D] [--json]
                         --theme 可多次/逗号分隔（多主题=**并集**）；--family = **构造族**过滤
                         ⚠️ **family（构造族）≠ 有效性方向**：它只说『因子怎么造的』
@@ -194,7 +206,7 @@ fn usage_text() -> String {
                         [--strict] [--oos-split D | --oos-folds K] [--random-seeds 5] [--seed 42]
                         [--strict-t T] [--min-ic-count N] [--fdr-alpha A] [--top N] [--sort ir|ic_mean|t]
                         [--tail-cut P] [--weight-mode equal|score|inv_vol|risk_parity] [--cost-bps B]
-                        [--capital YUAN] [--neutralize COLS] [--benchmark CODE]
+                        [--capital YUAN] [--neutralize COLS] [--benchmark CODE] [--hold-n N]
                         [--margin-budget F] [--margin-max-names N]   (仅 --source fut)
                         [--out-dir D] [--limit-days N] [--limit-codes N] [--json]
                                                         批量评估：rank IC/IR + 分层组合 + 严格门 + 随机对照
@@ -208,10 +220,13 @@ fn usage_text() -> String {
                           `margin/<id>.csv`（逐期可负担名数/剔除原因/保证金占用率）
                         ⚠️ 池宽 < 2×组数时报告顶部给「组合视角不可读」警告（`group_power_warning`），
                           **不自动改 --groups**（改分组=改用户口径）
+                        --hold-n N：每组只取**最极端** N 只当持仓（进数据域指纹；绩效/换手/名单
+                          三者同源取自它之后的名单）。缺省不设 = 整组都是候选
                 compare <id1> <id2> [...] [--theme T]... [同上参数] [--sort KEY] [--json]
                                                         多因子同判据对比（排序键 = 主期限口径）
                 runs    list  [--dir D] [--json]        列 run 台账（磁盘为准，合并 报告/因子/_台账.jsonl）
-                        prune --keep N [--dir D] [--yes] 保留最新 N 个；缺省 dry-run；--keep 0 不删任何东西
+                        prune --keep N [--dir D] [--yes] 保留最新 N 个；缺省 dry-run；
+                              **--keep 0 显式拒绝（rc=2，不静默清空）**
                 picks   --alpha ID [--run RUN] [--side top|bottom] [--n N] [--date D] [--diff]
                         [--out-dir D] [--json]  照单执行的持仓清单（读 run 的 holdings/*.csv）；
                                                  --diff 给与前一期的**同口径**新增/移出
@@ -247,14 +262,48 @@ fn usage_text() -> String {
                         [--dry-run] [--dest DIR] [--json]
                                              恢复=回拷快照 repo/* 到目标（默认原路径 E:/A-data，
                                              覆盖在役仓库须 --yes；异路径配 --rewrite-catalog）
-                anchor [--json]              数据层锚点(六 lake 快照水位 + 事实层最新月 + 元数据)
+                anchor [--json]              数据层锚点({ANCHOR_KEYS} 个 lake 键的快照水位 / {ANCHOR_DIMS} 维：
+                                              {ANCHOR_DIM_LIST})
                 auto [--min-interval N] [--tier T] [--dry-run] [--json]
                                              锚点变了才打快照(幂等,可挂计划任务/日更收尾)
                 hook install|status|uninstall [--every N] [--min-interval N] [--json]
                                              把 auto 注册为 Windows 计划任务
                 (整仓快照：硬链接去重 + 时间桶保留 + 空间守卫；默认 G:/A-data_snapshots)
-                (七个 lake 全部随 light 档；full 现与 light 等同。catalog.db 实拷、data/*.parquet 可硬链接)
-退出码：0 成功 / 1 业务失败 / 2 用法错误 / 3 内部错误；--json 走 envelope schema=1（stdout）"#
+                (恢复 = 回拷 <快照>/repo/* + D 盘 data/* 到目标；业务层 {N_LAKES} 个 ducklake* 全在
+                 EXCLUDE_PREFIXES ⇒ **任何档都不进**（老板 2026-10-17 令：可从原始层+事实层重建）
+                 ⇒ **恢复后必须重建业务层**，快照里没有它。catalog.db 实拷、data/*.parquet 可硬链接)
+退出码：0 成功 / 1 业务失败 / 2 用法错误 / 3 内部错误；--json 走 envelope schema=1（stdout）"#;
+    // 占位符替换（见上方 docstring）：值全部来自注册表 ⇒ 加 lake / 改锚点维度时**只改常量**。
+    raw.replace("{LAKE_KEYS}", &lake_keys_help())
+        .replace("{N_LAKES}", &n_lakes_in_service().to_string())
+        .replace("{ANCHOR_KEYS}", &backup::anchor_lake_keys().to_string())
+        .replace("{ANCHOR_DIMS}", &backup::anchor_dims().len().to_string())
+        .replace("{ANCHOR_DIM_LIST}", &backup::anchor_dims().join(" + "))
+}
+
+/// 已退役的 lake 键：注册项**暂留**（`lake-maintain --key all` 仍会遍历到并打 `[skip] 未迁移`，
+/// 也留着防目录被重建），但**帮助文案不再把它列成候选值** —— `bt` 目录 2026-10-13 起已删除，
+/// 列它等于告诉读者"这个库还能维护"（DEF-20261030-05 第 3 条）。
+pub(crate) const RETIRED_LAKE_KEYS: &[&str] = &["bt"];
+
+/// 在役 lake 键（`LAKES` − `RETIRED_LAKE_KEYS`）；顺序沿用注册表。
+pub(crate) fn lake_keys_in_service() -> Vec<&'static str> {
+    LAKES
+        .iter()
+        .map(|l| l.key)
+        .filter(|k| !RETIRED_LAKE_KEYS.contains(k))
+        .collect()
+}
+
+/// `lake-maintain --key` 的候选值串（`biz|fin|…|all`）—— **从 `LAKES` 派生**。
+/// `all` 放最后（它的语义是"全部注册项"，含退役键的 `[skip]` 遍历）。
+pub(crate) fn lake_keys_help() -> String {
+    format!("{}|all", lake_keys_in_service().join("|"))
+}
+
+/// 在役 lake 数（帮助里的"业务层 N 个"从这里来）。
+pub(crate) fn n_lakes_in_service() -> usize {
+    lake_keys_in_service().len()
 }
 
 /// `help --json` 的 data（机器可枚举子命令；2026-10-20 新增，**只加不改**）。
@@ -1669,6 +1718,100 @@ mod tests {
                 "usage 首行出现了未登记的子命令 {token}（登记 SUBCOMMANDS 或删掉它）"
             );
         }
+    }
+
+    /// 🔴 **DEF-20261030-05（2026-11-01）：`--help` 的"声明"必须与源码/注册表同源**。
+    ///
+    /// 事故形态（本单第 1/2/3 条）：help 写「六 lake」「七个 lake 全部随 light 档」
+    /// 「`--key …|bt|all`」，而源码是 **9 个在役 lake + bt 退役 + 业务层任何档都不进**。
+    /// 照 help 干活的人会按"随 light 档"判恢复（= 恢复不出业务层）、按"六 lake"核锚点（= 漏检 4 个键）。
+    ///
+    /// 四条断言各自能独立变红：
+    /// ① 占位符没被替换（渲染漏了 `replace`）;  ② 候选值不是从注册表派生的（写死会漏新 lake）;
+    /// ③ 退役键 `bt` 又出现在 `--key` 候选里;  ④ 旧的"随 light 档"文案复活。
+    #[test]
+    fn usage_backup_and_lake_maintain_match_source_of_truth() {
+        let u = super::usage_text();
+
+        // ① 占位符必须全部替换（usage 正文里没有别的花括号；漏替换 = 读者看到 `{LAKE_KEYS}`）
+        assert!(
+            !u.contains('{') && !u.contains('}'),
+            "usage 里有未替换的占位符（渲染时漏了 replace）"
+        );
+
+        // ② `--key` 候选值 = LAKES − 退役键 + all（逐键断言，加 lake 忘改文案会红在"派生"上，
+        //    但派生本身已经不会漏 —— 这里钉的是"确实用了派生值"）
+        let want = format!("lake-maintain [--key {}]", super::lake_keys_help());
+        assert!(
+            u.contains(&want),
+            "usage 的 lake-maintain 候选值不是从 LAKES 派生的（期望包含 `{want}`）"
+        );
+        for k in super::lake_keys_in_service() {
+            assert!(
+                super::lake_keys_help().contains(k),
+                "在役 lake `{k}` 没进 --key 候选值"
+            );
+        }
+        // 2026-10-19 实测的四个"可用但未登记"键必须在列
+        for k in ["crypto", "ann", "rep", "fut"] {
+            assert!(
+                u.contains(k) && super::lake_keys_help().contains(k),
+                "在役 lake `{k}` 没出现在 --key 候选里"
+            );
+        }
+
+        // ③ 退役键不许再当候选值（注册项仍留、分派仍可用 ⇒ 只是不进 help）
+        for k in super::RETIRED_LAKE_KEYS {
+            assert!(
+                !super::lake_keys_help().split('|').any(|x| x == *k),
+                "已退役的 lake `{k}` 仍被列进 --key 候选值（目录已删，列它=误导）"
+            );
+        }
+
+        // ④ 备份口径：业务层不许写"随 light 档"，必须写"任何档都不进 + 恢复要重建"
+        for stale in ["六 lake", "七个 lake", "随 light 档"] {
+            assert!(
+                !u.contains(stale),
+                "usage 里出现了过期文案 `{stale}`（2026-10-17 起业务层任何档都不进）"
+            );
+        }
+        assert!(
+            u.contains("任何档都不进") && u.contains("恢复后必须重建业务层"),
+            "usage 的备份段没写清『业务层不进档 ⇒ 恢复要重建』（照旧文案恢复会以为数据齐了）"
+        );
+        // ⑤ 锚点口径从 LAKES/ANCHOR_DIMS 派生（"六 lake 快照水位"已废）
+        assert!(
+            u.contains(&format!(
+                "{} 个 lake 键的快照水位 / {} 维",
+                crate::backup::anchor_lake_keys(),
+                crate::backup::anchor_dims().len()
+            )),
+            "usage 的 anchor 段不是从 ANCHOR_DIMS/LAKE_DIRS 派生的"
+        );
+    }
+
+    /// 🔴 **DEF-20261030-05 第 5 条：alpha 的两处 help 与源码 bad_args 一致**。
+    ///
+    /// - `runs prune --keep 0`：源码**显式拒绝**（rc=2，不静默清空），旧 help 写"不删任何东西"
+    ///   ⇒ 读者以为"安全地空跑"，实际拿到 rc=2（或反之曾被当成 bug 报修）。
+    /// - `bench --hold-n`：源码解析它并**改变组合定义**（进数据域指纹），旧 help 完全没列
+    ///   ⇒ Agent 以为"没有这个开关"。
+    /// 变红方式：把 help 文案改回旧句 / 删掉 `--hold-n` 行。
+    #[test]
+    fn usage_alpha_prune_and_bench_match_bad_args() {
+        let u = super::usage_text();
+        assert!(
+            u.contains("--keep 0 显式拒绝"),
+            "alpha runs prune 的 --keep 0 文案与源码 bad_args 不一致（源码 rc=2 拒跑）"
+        );
+        assert!(
+            !u.contains("--keep 0 不删任何东西"),
+            "旧文案『--keep 0 不删任何东西』复活（与 alpha.rs 的 bad_args 相反）"
+        );
+        assert!(
+            u.contains("[--hold-n N]"),
+            "alpha bench 的 --hold-n 没进 usage（alpha.rs 解析它且进数据域指纹）"
+        );
     }
 
     /// `md_tools help --json` 的 data.commands 必须与 `SUBCOMMANDS` 一一对应
