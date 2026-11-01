@@ -529,15 +529,26 @@ def _check_magic_positions(state_dir: Path, con, *, now_ms: int | None = None) -
     since = (datetime.now() - timedelta(minutes=MAGIC_POS_STALE_MIN)
              ).strftime("%Y-%m-%dT%H:%M:%S")
     try:
-        pos = con.execute("""
-            SELECT symbol, amt FROM (
-              SELECT symbol, amt, row_number() OVER (PARTITION BY symbol ORDER BY ts DESC) rn
-              FROM positions WHERE ts >= ? AND abs(amt) > 0) WHERE rn = 1
-        """, [since]).fetchall()
+        # 🔴 2026-11-01 实测修正：**只用"最新一次快照"**，不是"窗口内每 symbol 的最新行"。
+        #    `positions` 每次写入是**全量**（一轮把所有持仓各写一行）⇒ 最新那次快照 = 当前持仓。
+        #    旧写法（窗口内 per-symbol 最新）会在**刚平掉一个标的之后继续把它当持仓**：
+        #    实测 RUNEUSDT 05:51 已平（06:05:59 快照里已经没有），但 C4 一路报
+        #    「1 只目标=0 却仍有仓：RUNEUSDT」直到 30 分钟窗口滑过 ⇒ **假红 30 分钟 + 容器 unhealthy**。
+        #    保留"窗口不能太旧"的检查（台账停更时不能把'读不到'当成'没持仓'）。
+        latest = con.execute("SELECT max(ts) FROM positions").fetchone()[0]
+        if latest is None or str(latest) < since:
+            pos = []
+            stale_note = f"｜台账 positions 最新快照 {latest}（超 {MAGIC_POS_STALE_MIN} 分钟）"
+        else:
+            stale_note = ""
+            pos = con.execute(
+                "SELECT symbol, amt FROM positions WHERE ts = ? AND abs(amt) > 0",
+                [latest]).fetchall()
     except Exception as e:                                    # noqa: BLE001
         msg = f"{type(e).__name__}: {e}"
         if "positions" in msg and ("does not exist" in msg or "Catalog" in msg):
             pos = []            # 台账还没有 positions 表（全新部署）⇒ 就是"没有持仓"
+            stale_note = ""
         else:
             return False, f"无法判定 magic 卡仓：读不到台账 positions（{msg[:90]}）"
     bars = sorted({_ms_of(r.get("bar")) for r in rounds if _ms_of(r.get("bar"))})
@@ -546,7 +557,8 @@ def _check_magic_positions(state_dir: Path, con, *, now_ms: int | None = None) -
     ok, det = _magic_target_gap(rounds[-1] if rounds else None, pos, now_ms=now_ms,
                                entry_ms=_magic_entry_ms(rounds),
                                grace_ms=MAGIC_LEG_GRACE_BARS * bar_ms)
-    return ok, (f"magic {det}（轮明细 {len(rounds)} 条｜快照窗口 {since}｜"
+    return ok, (f"magic {det}（轮明细 {len(rounds)} 条｜"
+                f"快照 {locals().get('latest') or since}{locals().get('stale_note') or ''}｜"
                 f"bar {bar_ms / 60_000:.0f} 分钟 ⇒ 宽限 {MAGIC_LEG_GRACE_BARS} 根）")
 
 
