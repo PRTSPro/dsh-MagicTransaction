@@ -30,6 +30,14 @@ CONFIG = {
     "desc": "Magic R1 方案B·静态预算（正式）：下轨 6.25%/笔(4笔满25%)、上轨 7.5%/笔、恐慌 15%/笔@2x(1主流+2山寨+1上轨 满60%)　⚠️ 2026-10-28 老板批准与实盘风控 max_gross=1.0 对齐：原 3×0.45=1.35 会被 R_GROSS 拒掉第三条腿（回测无此闸 ⇒ 实盘≠回测）。改为 3 槽×0.30 = 0.90 ≤ 1.0；两个分段实测夏普/回撤均优于原版",
     "bars": "crypto:5m",
     "freq": "5min",
+    # 🔴 2026-11-01（老板拍板 B，DEF-20261101-04）：**回测与实盘对齐到同一目标口径**。
+    #    实盘 `magic.py` 一直显式传 `run_to_parquet(..., weight_rebalance=True)` —— 每根 bar
+    #    按最新目标权重定目标（段内腿切换会降档）；而回测因为这里**没声明** ⇒ 引擎 `false`
+    #    ⇒ 段内不调仓 ⇒ 「同一策略两版（边沿触发 vs 每根发权重）的 window_perf 逐位相同」。
+    #    后果：DEF-20261031-03 这类"段内权重调整"的修复**无法被回测验证**（回测说零影响、
+    #    实盘真降档）。现在两端同源，读数随权重口径变化。
+    #    ⚠️ 代价（老板已知并批准）：启用后 **全部 magic 系历史回测读数作废**，须重跑重交。
+    "weight_rebalance": True,
     "period": ["20240201", "20261023"],
     "funding": "live",
     "universe": ["crypto:BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,TRBUSDT,DOGEUSDT,BCHUSDT,LINKUSDT,AVAXUSDT,LTCUSDT,BNBUSDT,OPUSDT,ADAUSDT,1000SHIBUSDT,INJUSDT,FILUSDT,APEUSDT,DOTUSDT,APTUSDT,RUNEUSDT,DYDXUSDT,COMPUSDT,GALAUSDT,ETCUSDT,CRVUSDT,NEARUSDT,ATOMUSDT,1000LUNCUSDT,XLMUSDT,GMTUSDT,LPTUSDT,MASKUSDT,OGNUSDT,UNIUSDT,AXSUSDT,AAVEUSDT,SANDUSDT,LDOUSDT,SNXUSDT,SUSHIUSDT"],
@@ -285,9 +293,17 @@ def signals(ctx):
                   ELSE 9 END AS prio
       FROM kk
     ), sg2 AS (
-      SELECT *, CASE WHEN sig = 1 AND coalesce(lag(sig) OVER (PARTITION BY ts_code ORDER BY time), 0) = 0
+      -- 🔴 DEF-20261031-03（2026-11-01）：`weight_out` 原来只在 `sig` 的**上升沿**发真实权重
+      --    （`AND coalesce(lag(sig)...,0) = 0`），其余行写 `0.000001` 占位。
+      --    后果：一个信号段内**腿切换**（恐慌腿到期 → 布林下轨接力）时 `sig` 不归零，
+      --    引擎按"signal≠0 取最近一次非占位权重"⇒ 权重永远停在进场那根腿的口径上
+      --    （实证：MASK 恐慌腿 0.30 一路持有 7.8h，正确值 0.125；目标 gross 0.675 vs 应 0.50）。
+      --    改成**每根 bar 都发当前腿的目标权重**：段不变时值不变（无额外调仓），
+      --    腿变了立刻反映 ⇒ 下轨接力自然降到 0.125。
+      --    ⚠️ 反向不变：恐慌腿窗口内 `w_tgt` 仍是 `w_p`(=0.30)，`prio`/`lev_out` 口径不动。
+      SELECT *, CASE WHEN sig = 1
                      THEN w_tgt ELSE 0.000001 END AS weight_out,
-             CASE WHEN sig = 1 AND coalesce(lag(sig) OVER (PARTITION BY ts_code ORDER BY time), 0) = 0
+             CASE WHEN sig = 1
                   THEN CASE WHEN held_p = 1 THEN lev_p ELSE {lev} END ELSE {lev} END AS lev_out
       FROM sg
     )
