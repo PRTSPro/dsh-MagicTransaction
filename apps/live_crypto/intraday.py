@@ -1126,8 +1126,13 @@ def _reconcile(client: UmClient, led, spec: dict, *, env: str,
     try:
         rec_file = led.path.parent / "reconcile.json"
         tmp = rec_file.with_suffix(".json.tmp")
+        # 🔴 2026-11-01（DEF-20261101-07，老板选 C）：与 `tick.py` 同形，**必须带 anomalies 明细**，
+        #    否则 C3 只能看到「n=3」无法按 key 分拣已登记缺口 ⇒ 只能靠放宽判据变绿（不许）。
+        _anoms = [{"kind": a.get("kind"), "key": a.get("key"), "symbol": a.get("symbol")}
+                  for a in (payload.get("anomalies") or payload.get("items") or [])]
         tmp.write_text(json.dumps({"zero_anomaly": zero, "verdict": payload.get("verdict"),
                                    "n_anomalies": int(n_anom),
+                                   "anomalies": _anoms,
                                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                    "env": env, "engine": str(engine)}, ensure_ascii=False),
                        encoding="utf-8")

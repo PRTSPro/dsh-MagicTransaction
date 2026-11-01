@@ -253,6 +253,42 @@ def t_ledger_column_names() -> None:
            f"EXTRA_ORDER {len(extra)} 条：{[a.key for a in rep.anomalies if a.kind == 'EXTRA_ORDER'][:3]}")
 
 
+def t_accepted_gaps() -> None:
+    """C3 按 key 分拣「已登记缺口」—— **只豁免登记过的 key**（DEF-20261101-07，老板选 C）。
+
+    五态必须这样（漏一个就等于放宽判据）：
+      ① 全登记 ⇒ 绿 ② 只登记一部分 ⇒ 红（未登记的点名）
+      ③ 复核日过期 ⇒ 红 ④ 状态 open ⇒ 红 ⑤ 账本文件缺失 ⇒ 红（fail-closed）
+    """
+    import json
+    import tempfile
+    from pathlib import Path
+
+    from live_crypto import selfcheck as S
+
+    keys = ("total_wallet_balance", "total_margin_balance", "available_balance")
+    anoms = [{"kind": "EQUITY_MISMATCH", "key": k} for k in keys]
+
+    def run(gaps):
+        d = Path(tempfile.mkdtemp(prefix="c3gap_"))
+        (d / "reconcile.json").write_text(json.dumps({
+            "zero_anomaly": False, "verdict": "ANOMALIES_FOUND", "n_anomalies": len(anoms),
+            "ts": "2099-01-01T00:00:00", "anomalies": anoms}), encoding="utf-8")
+        if gaps is not None:
+            (d / "accepted_gaps.json").write_text(json.dumps({"items": gaps}), encoding="utf-8")
+        r = S.check(d)
+        return [c for c in r["checks"] if c["id"] == "C3"][0]["ok"]
+
+    acc = [{"键": k, "状态": "accepted", "复核日": "2099-12-31"} for k in keys]
+    ok("C3 已登记缺口 ⇒ 绿", run(acc))
+    ok("C3 部分登记 ⇒ 红（未登记的点名）", not run(acc[:2]))
+    ok("C3 复核日过期 ⇒ 红",
+       not run([{"键": k, "状态": "accepted", "复核日": "2020-01-01"} for k in keys]))
+    ok("C3 状态 open ⇒ 红",
+       not run([{"键": k, "状态": "open", "复核日": "2099-12-31"} for k in keys]))
+    ok("C3 账本缺失 ⇒ 红（fail-closed）", not run(None))
+
+
 def main() -> int:
     print("== DEF-20261031-06：对账不能是假绿 ==")
     t_equity()
@@ -260,6 +296,7 @@ def main() -> int:
     t_history_no_false_red()
     t_vacuous()
     t_ledger_column_names()
+    t_accepted_gaps()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 

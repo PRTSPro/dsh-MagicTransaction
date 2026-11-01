@@ -700,8 +700,15 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
                          n_anomalies=int(n_anom), detail=payload)
     rec_file = st / "reconcile.json"
     tmp = rec_file.with_suffix(".json.tmp")
+    # 🔴 2026-11-01（DEF-20261101-07，老板选 C）：这里**必须带 anomalies 明细**，
+    #    否则 selfcheck 的 C3 只能看到「n=15」，无法按 key 分拣「已登记缺口」与「新异常」——
+    #    那就只能用"关掉检查 / 放大容差"来实现变绿，而那是硬边界第③类（不许）。
+    #    只放 kind/key/symbol（不带 local/exchange 大字段），文件仍很小。
+    _anoms = [{"kind": a.get("kind"), "key": a.get("key"), "symbol": a.get("symbol")}
+              for a in (payload.get("anomalies") or payload.get("items") or [])]
     tmp.write_text(json.dumps({"zero_anomaly": zero, "verdict": payload.get("verdict"),
                                "n_anomalies": int(n_anom),
+                               "anomalies": _anoms,
                                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                "env": env, "engine": "tick"}, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, rec_file)

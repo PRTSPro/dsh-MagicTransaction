@@ -146,13 +146,54 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
     try:
         rec = json.loads(rec_file.read_text(encoding="utf-8"))
         content_ok = bool(rec.get("zero_anomaly"))
+        # 🔴 2026-11-01（DEF-20261101-07，老板选 C）：**按 key 分拣「已登记缺口」**。
+        #    账本（正本 `_state\缺口账本\实盘对账.json`，容器侧副本 `<state>/accepted_gaps.json`）
+        #    登记的 key 才豁免；**未登记 / 已过复核日 / 状态 open 的照红** ——
+        #    这不是"关掉检查"，是"登记过的已知差异只报数"（与原始层/ETF 缺口账本同一套语义）。
+        #    ⚠️ 容器里不能 import `scripts/v2/...` ⇒ 只读这个扁平 JSON，字段：
+        #    `{"items": [{"键": "...", "状态": "accepted", "复核日": "YYYY-MM-DD"}, ...]}`
+        from datetime import date as _date
+        gaps = {"accepted": set(), "unregistered": [], "expired": [], "open": [], "error": None}
+        anoms = rec.get("anomalies") or []
+        if anoms:
+            try:
+                doc = json.loads((sd / "accepted_gaps.json").read_text(encoding="utf-8"))
+                items = {str(it.get("键")): it for it in (doc.get("items") or [])}
+            except Exception as e:                            # noqa: BLE001
+                gaps["error"] = f"{type(e).__name__}: {str(e)[:80]}"
+                items = {}
+            today = _date.today()
+            for a in anoms:
+                k = str(a.get("key"))
+                it = items.get(k)
+                if it is None:
+                    (gaps["unregistered"]).append(k)
+                    continue
+                if str(it.get("状态", "")).strip() == "open":
+                    (gaps["open"]).append(k)
+                    continue
+                try:
+                    rd = _date.fromisoformat(str(it.get("复核日"))[:10])
+                except Exception:                             # noqa: BLE001
+                    rd = None
+                if rd is not None and rd < today:
+                    (gaps["expired"]).append(k)
+                else:
+                    gaps["accepted"].add(k)
+            # 只有"全部异常都已登记且未过期"才把 content_ok 翻绿
+            content_ok = (not gaps["unregistered"] and not gaps["open"]
+                          and not gaps["expired"]) 
         age = _reconcile_age_s(rec) if _reconcile_age_s is not None else None
         if _reconcile_age_s is None:
             add("C3", "对账", False,
                 "新鲜度判据不可用（live_core.health 导入失败）—— 判据缺失不许当绿")
         elif not content_ok:
             add("C3", "对账", False,
-                f"verdict={rec.get('verdict')} n={rec.get('n_anomalies')} ts={rec.get('ts')}")
+                f"verdict={rec.get('verdict')} n={rec.get('n_anomalies')} ts={rec.get('ts')}"
+                f"｜未登记 {len(gaps['unregistered'])} {gaps['unregistered'][:3]}"
+                f"· 过期 {len(gaps['expired'])} {gaps['expired'][:3]}"
+                f"· open {len(gaps['open'])}· 已登记豁免 {len(gaps['accepted'])}"
+                + (f"· 账本不可用({gaps['error']})⇒按未登记处理" if gaps["error"] else ""))
         elif age is None:
             add("C3", "对账", False,
                 f"对账文件缺 ts / 读不懂（ts={rec.get('ts')!r}）⇒ 无法判新鲜度，不许当绿")
