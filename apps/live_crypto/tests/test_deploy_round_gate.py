@@ -164,6 +164,17 @@ def main() -> int:
            g10["state"] == "fail" and len(g10["reasons"]) >= 3
            and "StartedAt" in g10["detail"], f"{g10['reasons']}")
 
+    # ── P11 **基线不可用 ⇒ unknown（判不了），不是 fail ──
+    #    2026-11-01 首版实测事故：基线若在 `up` 之后取，StartedAt 两边天然相同
+    #    ⇒ restarted 恒 False ⇒ 判据永远判不绿 ⇒ 等满 timeout 把**健康部署自动回滚**。
+    #    所以"基线缺失"必须走 unknown（不许据此回滚），而不是 fail。
+    g11 = dep.first_round_gate(_ev(started=None), _ev(started="T1"), timeout_s=10,
+                              elapsed_s=9999)
+    _check("P11 基线缺 StartedAt ⇒ unknown（不许据此自动回滚）",
+           g11["state"] == "unknown", f"{g11['state']} {g11['detail']}")
+    _check("P11b unknown 明确写「不许据此自动回滚」",
+           "不许据此自动回滚" in g11["detail"], g11["detail"])
+
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 

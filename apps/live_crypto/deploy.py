@@ -399,8 +399,22 @@ def first_round_gate(baseline: dict, current: dict, *, timeout_s: float = ROUND_
 
     `wait` / `fail` 的分界是 `elapsed_s < timeout_s`：等够时间还不满足 ⇒ `fail`（由调用方回滚）。
     `require_rows=False` 用于**非 magic 引擎**（没有轮明细文件）或"回滚后只看活没活"的场景。
+
+    🔴 `state="unknown"`：**基线不可用 ⇒ 判不了，不等于失败**（2026-11-01 首版实测踩到）——
+    基线若在 `docker compose up` **之后**才取，`StartedAt` 两边天然相同 ⇒ `restarted` 恒 False
+    ⇒ 判据永远判不绿 ⇒ 等满 timeout 就把**健康部署**自动回滚掉（比没闸更糟）。
+    调用方对 `unknown` 的处置：**不许据此回滚**（怪不到部署头上），但**也不许当成功**（要报红）。
     """
     reasons: list[str] = []
+    if expect_restart and (baseline or {}).get("started") is None:
+        return {"state": "unknown",
+                "reasons": ["部署前基线缺 StartedAt（基线必须在 `up` 之前取）"],
+                "detail": "无法判定首轮是否成功：部署前基线不可用"
+                          "（**不许据此自动回滚**，但要报红）",
+                "restarted": None, "rc_ok": False, "rows_ok": None,
+                "last_rc": (current or {}).get("last_rc"),
+                "rounds_n": (current or {}).get("rounds_n"),
+                "baseline": baseline, "current": current}
     restarted = None
     if expect_restart:
         restarted = (baseline.get("started") is not None

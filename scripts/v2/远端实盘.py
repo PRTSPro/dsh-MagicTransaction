@@ -337,10 +337,17 @@ def _up_cmd(cfg: dict, roles: list[str], version: str) -> list[str]:
             f"docker compose up -d {' '.join(roles)} && docker compose ps"]
 
 
-def _round_gate(cfg: dict, dep, *, timeout_s: float, expect_restart: bool = True,
-                require_rows: bool = True, poll_s: float = 15.0) -> dict:
-    """轮询直到「首轮成功」/ 超时。返回 `first_round_gate` 的结果 + 耗时。"""
-    base = _probe_rounds(cfg, dep)
+def _round_gate(cfg: dict, dep, *, baseline: dict | None = None, timeout_s: float,
+                expect_restart: bool = True, require_rows: bool = True,
+                poll_s: float = 15.0) -> dict:
+    """轮询直到「首轮成功」/ 超时。返回 `first_round_gate` 的结果 + 耗时。
+
+    🔴 `baseline` **必须取在 `docker compose up` 之前**（2026-11-01 首版实测踩到）：
+       若在 up 之后再取基线，`State.StartedAt` 两边天然相同 ⇒ `restarted` 恒 False
+       ⇒ 判据**永远判不绿**，等满 timeout 就自动回滚（比没闸更糟：健康部署被回滚）。
+       ⇒ 缺省 `None` 时才现取（只适合"只关心 rc、不关心换没换"的调用方）。
+    """
+    base = baseline if baseline is not None else _probe_rounds(cfg, dep)
     t0 = time.time()
     ev: dict = {}
     while True:
@@ -394,8 +401,14 @@ def cmd_deploy(a) -> int:
                                f"cd {shlex.quote(d)} && docker load -i {tar_name} "
                                f"&& rm -f {tar_name}"]))
     # 🔴 只 up 指定的 service（原先 `up -d` 会把另一个容器一起重启）
-    # 🔴 回滚目标必须**在 up 之前**读（up 之后读到的就是新镜像，回滚目标就丢了）
+    # 🔴 回滚目标与**轮次基线**都必须在 up **之前**读：
+    #    · 回滚目标：up 之后读到的就是新镜像，回滚目标就丢了；
+    #    · 轮次基线：`State.StartedAt` 只有在**部署前**取才有对比意义
+    #      （2026-11-01 实测：基线取在 up 之后 ⇒ `restarted` 恒 False ⇒ 健康的部署被判失败并自动回滚）。
+    dep = _live(["deploy"]) if "crypto" in roles else None
     prev_tag = _prev_crypto_tag(cfg) if ("crypto" in roles and not a.dry_run) else ""
+    pre_probe = (_probe_rounds(cfg, dep)
+                 if (dep is not None and not a.dry_run) else None)
     steps.append(("up", _up_cmd(cfg, roles, a.version)))
     if a.dry_run:
         out = "\n".join(f"  [{n}] {' '.join(c)}" for n, c in steps)
@@ -426,10 +439,21 @@ def cmd_deploy(a) -> int:
     elif "crypto" not in roles:
         gate = {"state": "n/a", "detail": "只在 crypto 角色上判业务轮次"}
     else:
-        dep = _live(["deploy"])
         print(f"  [round-gate] 等首轮成功（≤{a.round_timeout:.0f}s）：容器换过 + 新 rc=0 + 新轮明细",
               flush=True)
-        gate = _round_gate(cfg, dep, timeout_s=a.round_timeout)
+        print(f"  [round-gate] 基线（部署前）：started={pre_probe.get('started')} "
+              f"轮明细={pre_probe.get('rounds_n')} 末行md5={str(pre_probe.get('rounds_md5'))[:8]}",
+              flush=True)
+        gate = _round_gate(cfg, dep, baseline=pre_probe, timeout_s=a.round_timeout)
+        if gate["state"] == "unknown":
+            # 基线不可用 ⇒ 判不了（不许据此回滚，但必须报红，不许当成功）
+            _audit("deploy", {"version": a.version, "roles": roles,
+                              "round_gate": "unknown", "reasons": gate.get("reasons")}, 1)
+            _emit("remote deploy", {"ok": False, "version": a.version, "steps": log,
+                                    "round_gate": gate}, a.json,
+                  f"✗ 部署**未验证**：{gate.get('detail')}"
+                  f"（镜像已切到 {a.version}，**未自动回滚**）")
+            return 1
         if gate["state"] == "fail":
             # 自动回滚的**前提**（少一条就不自动回滚，只报红）：
             #   · 没显式 --no-auto-rollback；
@@ -445,11 +469,14 @@ def cmd_deploy(a) -> int:
                 print(f"  [round-gate] 失败但无可回滚目标（prev_tag={prev_tag!r}）", flush=True)
             else:
                 print(f"  [round-gate] ⇒ 自动回滚到 {prev_tag}", flush=True)
+                # 回滚前也先取基线（同样：StartedAt 要在 up 之前量）
+                pre_rb = _probe_rounds(cfg, dep)
                 rp = subprocess.run(_up_cmd(cfg, ["crypto"], prev_tag),
                                     capture_output=True, text=True,
                                     encoding="utf-8", errors="replace")
                 # 回滚后**再看一眼活没活**（只看 rc=0，不要求新轮明细 —— 回滚不该再等一根 5m bar）
-                back = _round_gate(cfg, dep, timeout_s=min(180.0, a.round_timeout),
+                back = _round_gate(cfg, dep, baseline=pre_rb,
+                                   timeout_s=min(180.0, a.round_timeout),
                                    require_rows=False, poll_s=10.0)
                 rollback = {"to": prev_tag, "rc": rp.returncode,
                             "out": ((rp.stdout or "") + (rp.stderr or ""))[-800:],

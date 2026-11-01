@@ -228,6 +228,21 @@ def plan_orders(targets: dict[str, float], *, equity: float,
         cur_notional = amt * px
         tgt_notional = equity * w
         delta = tgt_notional - cur_notional
+        # 🔴 **差额为 0 就不是单**（DEF-20261101-06 附带发现，2026-11-01 部署后实测）：
+        #    旧实现只在"死区"里挡「非零目标的小额微调」，而 `abs(delta)≈0` 且 `tgt_notional==0`
+        #    （= 策略说清零、本来就没仓）会**照原样产出一张 `notional=0.0` 的 SELL 单** ⇒
+        #    被风控按 `INPUT_INVALID 名义额非法 0.0` 拒掉。生产实测（2026-11-01 05:52:39 轮）：
+        #    目标 40 只里 37 只是显式 0、无仓 ⇒ `planned=37 / rejected=36`，全是这种**幻影单**。
+        #    危害不止噪声：`planned` 是 C7/C11 判据的**输入**（"本轮想下几单"），
+        #    被幻影单顶成 37 之后，**真正无事可做的稳态轮**会被 C7 判成"有信号没落单"（假红），
+        #    同时 C11 的"24h 零业务动作"永远判不出来（假绿）。
+        #    ⇒ 差额为 0 走 `skip(no_delta)`，与"已经就在目标上"语义一致；**不放松任何风控**
+        #    （这些单本来也只会被 `INPUT_INVALID` 拒掉，从来发不出去）。
+        #    判据：`tests/test_target_semantics.py` T-noDelta（`notional=0` 必须不产生 order）。
+        if abs(delta) <= 1e-9:
+            out.append({"symbol": sym, "action": "skip", "reason": "no_delta",
+                        "cur_notional": round(cur_notional, 2)})
+            continue
         # 死区：差额小于「权益 × deadband_ratio」不动（避免频繁微调烧手续费）。
         # 🔴 DEF-20261031-05（2026-11-01）：**目标为 0 的平仓/清零不吃死区**。
         #    旧实现把 20U 残仓（差额 20 < 4444×0.5% = 22.2）判成 `within_deadband` ⇒

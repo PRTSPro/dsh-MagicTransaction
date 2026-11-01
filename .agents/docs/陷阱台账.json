@@ -2820,6 +2820,16 @@
    "judge": null,
    "review_due": "2027-03-01",
    "note": null
+  },
+  "5a4ab07fac84": {
+   "title": "🚨 **父子抢同一把锁**：调度器持锁再拉起会自抢锁的子进程 ⇒ 每轮 0.2s rc=1，而容器看起来完全正常（2026-11-01 生产事故，DEF-20261101-06）",
+   "line": 2748,
+   "kind": "header",
+   "status": "FIXED",
+   "carrier": ".agents/docs/已知陷阱.md（同名条目）+ .agents/docs/实盘容器化.md §10.2「首轮成功」闸",
+   "judge": "apps/live_crypto/tests/test_magic_lock.py::main",
+   "review_due": "2027-03-01",
+   "note": "同批回归还有 apps/live_crypto/tests/test_deploy_round_gate.py（部署首轮成功闸，15 例）；两者都焊进 docker/Dockerfile.crypto 构建冒烟。调度器不再为 magic 持同 key 锁（intraday 不对称保留）；LOCK_HELD 返回体补 env/exec_on 且 main() 一律 .get()；部署后等「新 rc=0 + 轮明细末行 md5 变」不过则自动回滚"
   }
  }
 }

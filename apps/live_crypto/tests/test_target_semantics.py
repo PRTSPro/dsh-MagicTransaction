@@ -98,6 +98,31 @@ def test_absent_is_not_zero():
         chk("A9 非法 absent 必须报错", "raise", "raise")
 
 
+# ──────────── A10~A12 **差额为 0 不是单**（DEF-20261101-06，2026-11-01）────────────
+def test_zero_delta_is_not_an_order():
+    """显式 `0.0` 且**本来就没仓** ⇒ 不许产出 `notional=0.0` 的幻影单。
+
+    生产实测（2026-11-01 05:52:39 轮，部署后第一根新 bar）：策略对 40 只里 37 只写显式 `0.0`
+    而账户在这 37 只上没仓 ⇒ 旧实现把它们都变成 `action="order"`、`notional=0.0`
+    ⇒ 风控按 `INPUT_INVALID 名义额非法 0.0` 全拒（`planned=37 / rejected=36`）。
+    后果不止噪声：`planned` 是 **C7/C11 判据的输入**（"本轮想下几单"）——
+    被幻影单顶高后，**真正无事可做的稳态轮**会被 C7 判"有信号没落单"（假红），
+    而 C11 的"24h 零业务动作"永远判不出来（假绿）。
+    """
+    print("=== A10~ 差额为 0 ⇒ skip(no_delta)，不是一张 notional=0 的单 ===")
+    # 无仓 + 显式 0.0（生产里 37 只都是这个形态）
+    plans = plan_orders({"BTCUSDT": 0.0}, equity=EQUITY, positions=[], price_of=PX, limits=LIM)
+    chk("A10 无仓 + 显式 0.0 ⇒ 0 张 order（旧实现产出 notional=0.0 的 SELL 幻影单）",
+        len(orders(plans)), 0)
+    chk("A11 但留一条 no_delta 证据（不是静默丢弃）",
+        [p.get("reason") for p in plans if p["symbol"] == "BTCUSDT"], ["no_delta"])
+    # 反向：有仓时显式 0.0 **必须**照旧平仓（别把这条修成"永远不平"）
+    plans = plan_orders({"BTCUSDT": 0.0}, equity=EQUITY, positions=POS, price_of=PX, limits=LIM)
+    one = orders(plans)
+    chk("A12 有仓 + 显式 0.0 ⇒ 仍然 1 张平仓单（死区/零差额都不许挡平仓）",
+        (len(one), one[0]["side"] if one else None), (1, "SELL"))
+
+
 # ─────────────────────── B. 敞口带符号（DEF-20261027-21）───────────────────────
 def test_signed_exposure():
     print("=== B 敞口按方向推进：部分减仓不该被当开仓拒 ===")
@@ -403,6 +428,7 @@ def test_three_entries_refuse_live_intraday_profile():
 
 def main() -> int:
     test_absent_is_not_zero()
+    test_zero_delta_is_not_an_order()
     test_signed_exposure()
     test_round_gate()
     test_round_gate_via_execute()
