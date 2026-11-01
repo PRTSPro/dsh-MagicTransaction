@@ -274,11 +274,79 @@ def failclosed() -> None:
                   "--no-report" in str(e) or "window_perf" in str(e), str(e))
 
 
+def caveats_must_not_lie() -> None:
+    print("\n[1e] caveats 不许说假话（2026-11-02：宇宙/样本外两句原为**写死模板**）")
+    # 现场：11-01 R3/R4 实际跑 58 只裸清单，caveat 却写死「静态 40 码清单」；
+    # R4 做了 IS/OOS + 滚动四窗口，交付读数仍写「未做样本外/滚动验证」。
+    # 判据要"见到证据就报、见不到说未见"，不许替人作证、也不许替人定罪。
+    with tempfile.TemporaryDirectory(prefix="verdict_lie_") as td:
+        root = Path(td) / "run"
+        make_run(root)
+
+        def _with_pool(members: list[dict], mode: str = "union") -> dict:
+            rj = json.loads((root / "run.json").read_text(encoding="utf-8"))
+            rj["pool"] = {"members": members, "period": ["20240201", "20261030"],
+                          "universe_mode": mode}
+            (root / "run.json").write_text(json.dumps(rj, ensure_ascii=False), encoding="utf-8")
+            return V.compute(str(root), btc_symbol=None)
+
+        # A. 裸代码清单（pit=false）：必须说真实只数 + 存活偏差；不得沿用写死的 40
+        v = _with_pool([{"source": "crypto:BTCUSDT,ETHUSDT", "pit": False, "n": 2,
+                         "sha256": "b" * 64}])
+        cave = " ".join(v["caveats"])
+        check("裸清单 ⇒ 说真实只数「2 只」（不是写死的 40）",
+              "裸代码清单 2 只" in cave, cave)
+        check("裸清单 ⇒ 点名存活偏差（pit=false 才该说）", "有存活偏差" in cave, cave)
+        check("🔴 不再出现写死的「静态 40 码清单」", "40 码" not in cave, cave)
+
+        # B. 注册时点池（pit=true）：不许说"裸清单"/"存活偏差"，必须点名池
+        v = _with_pool([{"source": "pool:crypto_pit_58", "pit": True, "n": 58,
+                         "sha256": "c" * 64}])
+        cave = " ".join(v["caveats"])
+        check("注册池 ⇒ 点名 `pool:crypto_pit_58` 与 58 只",
+              "crypto_pit_58" in cave and "58 只" in cave, cave)
+        check("🔴 注册池**不得**被诬成「裸代码清单 / 有存活偏差」",
+              "裸代码清单" not in cave and "有存活偏差" not in cave, cave)
+
+        # C. 没有 sweep 证据 ⇒ 只能说"未见"，**不许**断言"未做"
+        v = _with_pool([{"source": "crypto:BTCUSDT", "pit": False, "n": 1,
+                         "sha256": "d" * 64}])
+        cave = " ".join(v["caveats"])
+        check("无 sweep 证据 ⇒ 说「未见…未见证明」（'未见' ≠ '未做'）",
+              "未见该策略的 sweep 证据" in cave, cave)
+        check("🔴 不再无条件断言「未做样本外/滚动验证」",
+              "未做样本外/滚动验证" not in cave, cave)
+
+        # D. 有 sweep 证据 ⇒ 必须点名路径，且不许再说"未见"
+        sw = Path(td) / "_sweep" / "batch1"
+        sw.mkdir(parents=True)
+        (sw / "sweep.json").write_text('{"groups": []}', encoding="utf-8")
+        v = _with_pool([{"source": "crypto:BTCUSDT", "pit": False, "n": 1,
+                         "sha256": "d" * 64}])
+        cave = " ".join(v["caveats"])
+        check("有 sweep 证据 ⇒ 点名 sweep.json 路径",
+              "sweep.json" in cave, cave)
+        check("有 sweep 证据 ⇒ 不再说「未见该策略的 sweep 证据」",
+              "未见该策略的 sweep 证据" not in cave, cave)
+        check("有 sweep 证据 ⇒ 仍声明「本表不替它作证」（不越权背书）",
+              "不替它作证" in cave, cave)
+
+        # E. 老产物（run.json 无 pool 块）⇒ 说"未记录"，不许编造只数
+        rj = json.loads((root / "run.json").read_text(encoding="utf-8"))
+        rj.pop("pool", None)
+        (root / "run.json").write_text(json.dumps(rj, ensure_ascii=False), encoding="utf-8")
+        v = V.compute(str(root), btc_symbol=None)
+        cave = " ".join(v["caveats"])
+        check("老产物无 pool 块 ⇒ 说「未记录」而不是编造",
+              "未记录" in cave and "无法从产物判定" in cave, cave)
+
+
 def main() -> int:
     t_stat_behavior()
     date_label_formats()
     empty_run_flag()
     counter_evidence_and_funding_sign()
+    caveats_must_not_lie()
     verdict_thresholds()
     failclosed()
     print("\n" + ("全部通过" if not FAILS else f"失败 {len(FAILS)} 项：{FAILS}"))

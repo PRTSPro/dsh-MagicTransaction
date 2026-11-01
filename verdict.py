@@ -328,6 +328,59 @@ def load_run(run_dir: str) -> dict:
             "equity": equity, "bench": bench}
 
 
+def _universe_desc(rj: dict) -> tuple[str, bool]:
+    """从 `run.json.pool` 读**这个 run 实际用的宇宙**，返回 (描述, 是否含存活偏差风险)。
+
+    为什么要它（2026-11-01 实测）：caveats 原先写死一句「加密池是**静态 40 码清单**」——
+    而当天 R3/R4 实际跑的是 **58 只**裸清单（`pool.members[0].n == 58`，`pit=false`），
+    NOTES 里还声称 PIT 58。**机器生成的交付物对着老板说假话**，比缺一句 caveat 危险得多。
+    现在改成从产物里读：`members` 逐项带 `source/pit/n/sha256`（`universe.resolve` 的导出），
+    `pit=false` 才是"裸清单"（`crypto:<SYM,…>` / `fut:` 两种写法）—— 那才真有存活偏差。
+    """
+    pool = rj.get("pool") or {}
+    members = pool.get("members") or []
+    if not members:
+        return "", False
+    n_total = sum(int(mm.get("n") or 0) for mm in members) or None
+    srcs = [str(mm.get("source") or "") for mm in members]
+    pit_flags = [bool(mm.get("pit")) for mm in members]
+    mode = pool.get("universe_mode")
+    n_txt = f"{n_total} 只" if n_total else "只数未知"
+    # 全部 pit=true（`pool:<名>` 或裸 6 位代码）⇒ 不能说"裸清单"
+    if all(pit_flags):
+        names = "、".join(s for s in srcs if s.startswith("pool:")) or "裸代码"
+        return (f"宇宙 = `{names}`（时点池，{n_txt}，`universe_mode={mode}`）"
+                f"—— 前视与否取决于该池自身口径，**本表不判**"), False
+    if all(s.startswith("crypto:") for s in srcs) or all(s.startswith("fut:") for s in srcs):
+        return (f"宇宙是**裸代码清单 {n_txt}**（`pit=false`，`universe_mode={mode}`）"
+                f"—— 清单取自当前在架标的 ⇒ **有存活偏差**（不含已下架标的）；"
+                f"`daily_universe` 时点池未接进回测"), True
+    return (f"宇宙 = {srcs!r}（{n_txt}，`universe_mode={mode}`）—— 混合来源，存活偏差**需逐项判**"), True
+
+
+def _sweep_evidence(strategy_name: str, run_dir: str) -> list[str]:
+    """找同一策略下的 `sweep` 证据（`报告\\回测\\<策略>\\_sweep\\<批次>\\sweep.json`）。
+
+    为什么要它（2026-11-01 实测）：caveat 原先无条件断言「**未做样本外/滚动验证**」——
+    而 R4 明明做了 IS/OOS + 滚动四窗口，交付读数里仍写着"未做"。判据不许替别人作证，
+    也不许替别人定罪：**见到证据就报路径，见不到就说"未见"**（"未见"≠"未做"）。
+    """
+    try:
+        import glob as _glob
+        rd = Path(run_dir).resolve()
+        # run_dir = 报告\回测\<策略>\<run_id> ⇒ 策略目录 = 两级上
+        strat_dir = rd.parent if rd.parent.name else rd
+        pats = [str(strat_dir / "_sweep" / "*" / "sweep.json"),
+                str(strat_dir.parent / "_sweep" / "*" / "sweep.json")]
+        hits: list[str] = []
+        for p in pats:
+            for f in sorted(_glob.glob(p)):
+                hits.append(str(f))
+        return hits
+    except Exception:  # noqa: BLE001 —— 证据探测失败不许影响读数本身
+        return []
+
+
 def compute(run_dir: str, *, btc_symbol: str | None = DEFAULT_BTC_SYMBOL) -> dict:
     """算一份完整交付读数（纯函数，不打印）。"""
     raw = load_run(run_dir)
@@ -542,17 +595,35 @@ def compute(run_dir: str, *, btc_symbol: str | None = DEFAULT_BTC_SYMBOL) -> dic
     verdict = "合格" if passed else "不合格"
 
     caveats: list[str] = []
-    caveats.append(f"单窗口 {len(days)} 天（{days[0]} → {days[-1]}），**未做样本外/滚动验证**"
-                   f"（IS/OOS 要用 `sweep`）；年化是外推值")
+    # 🔴 2026-11-02 修：原来这里无条件断言「**未做样本外/滚动验证**」——
+    #    于是"做过 OOS 的 run"的交付读数照样写着"未做"（11-01 R4 现场：NOTES §9 有 IS/OOS +
+    #    滚动四窗口，`交付读数_R4定稿.md` 仍写"未做样本外/滚动验证"）。判据不替人作证、也不替人定罪：
+    #    **见到 sweep 证据就报路径；见不到只说"未见"（"未见" ≠ "未做"）**。
+    _sw = _sweep_evidence(str(m.get("strategy_name") or rj.get("strategy_name") or ""), raw["dir"])
+    _base = f"单窗口 {len(days)} 天（{days[0]} → {days[-1]}）；年化是外推值"
+    if _sw:
+        caveats.append(_base + f"；本表**只读这一个 run** —— 已检出同策略的 sweep 证据 "
+                       f"{len(_sw)} 份（如 `{_sw[-1]}`），**OOS/滚动读数以那份报告为准，本表不替它作证**")
+    else:
+        caveats.append(_base + "；本表**只读这一个 run** —— 未见该策略的 sweep 证据 ⇒ "
+                       "样本外/滚动验证**在本表之外未见证明**（要它请跑 `strategy sweep`）")
     if not C:
         caveats.append("没有 BTC 对照（非加密域或取数失败），alpha 只对同池等权")
     if btc_err:
         caveats.append(f"BTC 取数失败：{btc_err}")
     caveats.append("**成本敏感性未测**：加密 5m 域不能用 `strategy stress`（它只支持 day 频），"
                    "要测就用同一策略再跑一次带 `--taker-rate/--maker-rate/--slippage` 的 backtest 对比")
+    # 🔴 2026-11-02 修：原来只要 `bars_source.source == "crypto"` 就无条件断言
+    #    「加密池是**静态 40 码清单**（不含已下架标的）⇒ 有存活偏差」—— 40 是写死的旧数，
+    #    11-01 R3/R4 实际是 58 只；且若宇宙来自 `pool:<名>`（pit=true）这句就是纯假话。
+    #    现改为从 `run.json.pool.members` 读实际宇宙（source/pit/n），只在 `pit=false` 时说存活偏差。
     if str(bs.get("source") or "") == "crypto":
-        caveats.append("加密池是**静态 40 码清单**（不含已下架标的）⇒ 有存活偏差；"
-                       "`daily_universe` 时点池未接进回测")
+        _uni, _bias = _universe_desc(rj)
+        # 产物里没有 pool 块（老 run）⇒ 退化成"清单未记录"，**不编造只数**、也不假装已判过
+        caveats.append(_uni or (
+            "宇宙清单**未记录**在本 run 的 `run.json.pool` 里（老产物）⇒ "
+            "是否含已下架标的**无法从产物判定**，存活偏差存疑"))
+        _ = _bias
     if bs.get("partial_tail_excluded"):
         caveats.append(f"数据水位 {bs.get('time_max')}；未收尾的最后一根 bar 已按 "
                        f"{bs.get('partial_tail_cut')} 截掉")
