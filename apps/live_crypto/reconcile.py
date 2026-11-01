@@ -159,7 +159,14 @@ def norm_order(o: Mapping[str, Any]) -> dict:
     """订单 → 统一结构（两侧同一套键；同时保留 `raw` 便于追证）。"""
     return {
         "client_order_id": _pick(o, ("client_order_id", "clientOrderId", "cid", "origClientOrderId")),
-        "exchange_order_id": _pick(o, ("exchange_order_id", "orderId", "order_id")),
+        # 🔴 2026-11-01 实测修（DEF-20261101-07 的**真根因**）：台账 `orders` 表的列名是
+        #    **`exch_order_id`**（见 `ledger.py` 的 DDL），而这里只认
+        #    `exchange_order_id` / `orderId` / `order_id` ⇒ 取出来恒为 None ⇒ `l_order_oids`
+        #    变空集 ⇒ **每一笔成交都被判「交易所有、本地无下单意向」**。实测：12 笔
+        #    EXTRA_ORDER 全是引擎自己下的单（436167125=LDO BUY、270471664=OGN BUY、
+        #    326458023=RUNE 平仓…），而 DEF-20261101-07 据此推的「台账上线前手工成交」
+        #    结论**被这个 bug 误导了**。
+        "exchange_order_id": _pick(o, ("exch_order_id", "exchange_order_id", "orderId", "order_id")),
         "symbol": _pick(o, ("symbol",)),
         "side": (_pick(o, ("side",)) or "").upper() or None,
         "type": (_pick(o, ("type", "origType")) or "").upper() or None,
@@ -179,7 +186,7 @@ def norm_trade(t: Mapping[str, Any]) -> dict:
     """成交 → 统一结构（官方 userTrades 字段见模块头 §3.2）。"""
     return {
         "trade_id": _pick(t, ("trade_id", "id")),
-        "exchange_order_id": _pick(t, ("exchange_order_id", "orderId", "order_id")),
+        "exchange_order_id": _pick(t, ("exch_order_id", "exchange_order_id", "orderId", "order_id")),
         "client_order_id": _pick(t, ("client_order_id", "clientOrderId", "cid")),
         "symbol": _pick(t, ("symbol",)),
         "side": (_pick(t, ("side",)) or "").upper() or None,

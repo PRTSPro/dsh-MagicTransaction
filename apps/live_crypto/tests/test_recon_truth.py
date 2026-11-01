@@ -220,12 +220,46 @@ def t_vacuous() -> None:
        {"orders_open", "orders_filled"} <= set(rep2.checked), rep2.checked)
 
 
+def t_ledger_column_names() -> None:
+    """台账**真实列名**必须被对账认出来（DEF-20261101-07 的真根因）。
+
+    `ledger.recent_orders()` / `fills_since()` 返回的键是 DDL 里的 **`exch_order_id`**，
+    而 `norm_order`/`norm_trade` 只认 `exchange_order_id`/`orderId`/`order_id` ⇒
+    取出来恒 None ⇒ `l_order_oids` 空集 ⇒ **每一笔成交都被判「交易所有、本地无下单意向」**。
+
+    实测后果：生产上 12 笔 EXTRA_ORDER 全是引擎自己下的单，而缺陷单 07 据此
+    推出"台账上线前的手工成交"——**被这个 bug 误导**。
+
+    ⚠️ 夹具必须用**台账列名**（`exch_order_id`）；旧夹具用规范名 `exchange_order_id`
+    ⇒ 测试永远绿、生产永远红（这正是它一直没被发现的原因）。
+    """
+    local = {
+        "orders": [{"client_order_id": "AD-1-9001", "exch_order_id": 9001,
+                    "symbol": "BTCUSDT", "side": "BUY", "status": "FILLED",
+                    "qty": 0.05, "price": 110000.0}],
+        "trades": [{"trade_id": 7001, "exch_order_id": 9001, "client_order_id": "AD-1-9001",
+                    "symbol": "BTCUSDT", "side": "BUY", "qty": 0.05, "price": 110000.0,
+                    "fee": 5.5}],
+        "positions": [{"symbol": "BTCUSDT", "position_side": "BOTH", "qty": 0.05,
+                       "entry_price": 110000.0}],
+        "equity": {"wallet_balance": 10000.0, "unrealized_profit": 50.0,
+                   "available_balance": 8550.0, "margin_used": 1500.0,
+                   "equity_basis": "ledger"},
+    }
+    rep = rc.reconcile(local, exchange_side())
+    kinds_ = kinds(rep)
+    extra = [k for k in kinds_ if k == "EXTRA_ORDER"]
+    ok("recon 认台账列名 exch_order_id（否则每笔成交都判孤儿）", not extra,
+           f"EXTRA_ORDER {len(extra)} 条：{[a.key for a in rep.anomalies if a.kind == 'EXTRA_ORDER'][:3]}")
+
+
 def main() -> int:
     print("== DEF-20261031-06：对账不能是假绿 ==")
     t_equity()
     t_orders()
     t_history_no_false_red()
     t_vacuous()
+    t_ledger_column_names()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 
