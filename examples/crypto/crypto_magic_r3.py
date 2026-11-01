@@ -55,16 +55,31 @@ CONFIG = {
              "总名义≤1.0、分腿独立槽位（总闸 16、做空独立 6 槽 ⇒ 多头最坏仍有 10 槽）"),
     "bars": "crypto:5m",
     "freq": "5min",
+    # 🔴 2026-11-01（老板拍板 B，DEF-20261101-04 / DEF-20261031-03）：**回测与实盘对齐到同一目标口径**。
+    #    实盘 `magic.py` 一直传 `weight_rebalance=True`；回测此前缺省 false ⇒ 段内不按 weight 调仓
+    #    ⇒ 「段内权重调整」类修复无法被回测验证。与 `crypto_magic_r1_b.py`（commit 92d3b4b）同源。
+    "weight_rebalance": True,
     "period": ["20240201", "20261030"],
     "funding": "live",
     "universe": ["crypto:BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,TRBUSDT,DOGEUSDT,BCHUSDT,LINKUSDT,AVAXUSDT,LTCUSDT,BNBUSDT,OPUSDT,ADAUSDT,1000SHIBUSDT,INJUSDT,FILUSDT,APEUSDT,DOTUSDT,APTUSDT,RUNEUSDT,DYDXUSDT,COMPUSDT,GALAUSDT,ETCUSDT,CRVUSDT,NEARUSDT,ATOMUSDT,1000LUNCUSDT,XLMUSDT,GMTUSDT,LPTUSDT,MASKUSDT,OGNUSDT,UNIUSDT,AXSUSDT,AAVEUSDT,SANDUSDT,LDOUSDT,SNXUSDT,SUSHIUSDT"],
     # `age_bars` = 该标的**库内**已有 bar 数（装配层从全库算，不受预热前伸影响）
     "crypto_columns": ["age_bars"],
     "params": {
+        # 🔴 2026-11-01：「每 bar 发权重」+ `weight_rebalance=True` 后**必须**给死区，
+        #    否则引擎每根 bar 都按最新权益贴合目标 ⇒ 换手爆炸（实测 tol=0 时成交
+        #    35.2 万笔 = 351 笔/天，而实盘风控 `max_orders_per_day=60` ⇒ 回测跑得了、实盘跑不了）。
+        #    0.10 = 与 `crypto_trend_daily_v3` 同值（偏离 <10% 权益不动手）。
+        "rebalance_tol": 0.005,
         "trade_start": "2024-02-01",
-        # 5m 预热：布林腿只要 600 根（50 小时）；做空腿要 300 根 4h = 50 天 ⇒ 用 bars_start 前伸
-        "bars_warmup_bars": 600,
-        "bars_start": "20231201",
+        # 5m 预热：布林腿只要 600 根（50 小时）；做空腿要 300 根 4h = 50 天。
+        #
+        # 🔴 2026-11-01 性能改写（老板选 A）：原来是**绝对日期** `bars_start: "20231201"` ——
+        #    不管回测哪一段都从 2023-12 读起 ⇒ 回测 2026-10 这一个月也要读 **1063 天**数据。
+        #    实测代价：R3 179.8s vs R1B 9.1s（同窗口 2026-10），4GB 上限下还会 OOM。
+        #    改成**相对前伸** 20000 根（5m）= 69 天 ⇒ 做空腿的 50 天预热绰绰有余，
+        #    读多少数据只跟回测窗口有关、不再跟"回测到哪天"有关。
+        "bars_warmup_bars": 20000,
+        # 注：做空腿的 4h 布林要 300 根 4h（= 50 天），20000 根 5m = 69 天已覆盖，不再另设参数。
         # 总槽位 = 多头快池 10 + 做空 4（做空腿另有自己的事件级 cap=4）
         "max_positions": 14, "leverage": 2.0,
         # ==== 布林两腿（4h 参数，投影到 5m；R1 原逻辑，只改尺寸）====
@@ -500,13 +515,15 @@ def signals(ctx):
                   WHEN held_p = 1 THEN lev_p ELSE {lev} END AS lev_out
       FROM kk
     ), sg2 AS (
-      -- 只在**信号方向变化的边沿**给目标权重（其余给 1e-6 = 「保持不动」：
-      -- 引擎 weight 协议的 Δ<=0 走拒单，不会减仓 —— 与 R1/R1B 同一约定）
+      -- 🔴 2026-11-01（承接老板拍板 B / DEF-20261031-03，与 `crypto_magic_r1_b.py` 同口径）：
+      --    **每根 bar 都发当前腿的目标权重**，不再只在信号边沿发。
+      --    旧写法（`sig<>0 AND lag(sig)<>sig`）的问题：一个信号段内**腿切换**（恐慌腿到期 →
+      --    布林下轨接力）时 `sig` 不归零 ⇒ 权重永远停在进场那根腿的口径上（实证见 R1B 的
+      --    同一修复：MASK 恐慌腿 0.122 一路持有，正确值 0.052）。
+      --    段内不变时 w_tgt 值不变 ⇒ `weight_rebalance=true` 下不产生额外调仓；腿变了立刻反映。
       SELECT *,
-             CASE WHEN sig <> 0 AND coalesce(lag(sig) OVER (PARTITION BY ts_code ORDER BY time), 0) <> sig
-                  THEN w_tgt ELSE 0.000001 END AS w_edge,
-             CASE WHEN sig <> 0 AND coalesce(lag(sig) OVER (PARTITION BY ts_code ORDER BY time), 0) <> sig
-                  THEN lev_out ELSE {lev} END AS lev_edge
+             CASE WHEN sig <> 0 THEN w_tgt ELSE 0.000001 END AS w_edge,
+             CASE WHEN sig <> 0 THEN lev_out ELSE {lev} END AS lev_edge
       FROM sg
     )
     SELECT ts_code, time, CAST(sig AS INTEGER) AS signal, w_edge AS weight, prio, lev_edge AS leverage

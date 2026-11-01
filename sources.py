@@ -438,7 +438,10 @@ def crypto_zero_vol_sql(freq: str, alias: str = "") -> str:
 #     `age_bars` 逐位相同（判据见同一个测试文件）。
 #   · **预热不足要可见**：meta 写 `bars_warmup`（请求根数 / 实际前伸根数 / 是否够 /
 #     哪几列因预热不足可能为 NULL），不再靠"看首日 NULL"猜。
-CRYPTO_WARMUP_MAX_BARS = 5000
+#: 预热前伸**上限**（根）。2026-11-01 由 5000 提到 25000：
+#: R3 的做空腿要 300 根 4h = 50 天 = **14400 根 5m**，5000 不够。
+#: 这个值只是"防误传"的安全阀，放宽**不会**让任何现有策略变慢（各自声明自己的值）。
+CRYPTO_WARMUP_MAX_BARS = 25000
 
 
 def crypto_exclude_symbols(explicit: Any = None, *, config: Any = None,
@@ -672,13 +675,37 @@ def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: s
         )""")
 
     if need_age:
-        # ⑦ ab：输出区间**之前**的 bar 数（age_bars = 它 + 区间内序号）——
-        #    不复用 row_number 全历史窗口（1h/1m 下那是千万行的排序）
-        ctes.append(f"""ab AS (
-          SELECT symbol, count(*) AS n_before
+        # ⑦ ab：输出区间**之前**的 bar 数（age_bars = 它 + 区间内序号）。
+        #
+        # 🔴 2026-11-01 性能重写（老板选方案 A）：旧写法是
+        #     `count(*) FROM crypto.kline WHERE freq=... AND symbol IN (...) AND ts < t0`
+        #     —— 为了算 40 个数字，把 40 只标的**从上市至今的全部 5m bar 扫一遍**
+        #     （2500 万行级）。实测代价：同一窗口（2026-10-01~10-29）R3 **179.8s** vs
+        #     R1B **9.1s**（R1B 不请求 age_bars ⇒ 这段根本不执行）⇒ 慢 20 倍，
+        #     且窗口越短越亏；`symbol IN` + 全历史范围还会让 DuckDB 选到带排序的聚合计划
+        #     把中间结果全压内存 ⇒ 3.7 GiB 打满 OOM（老板实测"内存不高但很慢"就是这个：
+        #     count(*) 是流式聚合，内存只有几十 MB，时间全花在读历史行）。
+        #
+        # 为什么可以换成「首根时间 + 时间差」：加密永续 **7×24 连续、无停牌/无缺口**，
+        # 实测 40 标的在 t0=2024-02-01 与 2026-10-01 两个起点上，
+        # `count(*) WHERE ts<t0` 与 `(t0 − min(ts)) / 5min` **差 >5 根的标的数 = 0**。
+        # 而 `min(ts)` 只读 parquet 的 zonemap 统计、不扫数据行 ⇒ 秒级。
+        # ⚠️ 若将来某个标的**真有**长时间缺口（新上架数据补不齐），这条等价会失效 ——
+        #    届时判据是：`count(*)` 与时间差法逐标的对比，差 >5 根就报警（见
+        #    `apps\strategy\tests\test_crypto_age_bars.py` 的对拍用例）。
+        _span_s = span * 60
+        ctes.append(f"""first_bar AS (
+          SELECT symbol, min(ts) AS f_first
           FROM crypto.kline
-          WHERE freq = {_q(freq)} AND symbol IN ({sym_lit}) AND ts < TIMESTAMP {_q(t0)}
+          WHERE freq = {_q(freq)} AND symbol IN ({sym_lit})
           GROUP BY 1
+        )""")
+        ctes.append(f"""ab AS (
+          SELECT symbol,
+                 CASE WHEN TIMESTAMP {_q(t0)} <= f_first THEN 0
+                      ELSE CAST(epoch(TIMESTAMP {_q(t0)}) - epoch(f_first) AS BIGINT) / {_span_s}
+                 END AS n_before
+          FROM first_bar
         )""")
 
     # ⑧ 最终列：原契约逐列照旧（双视图恒等），再追加请求的派生列
