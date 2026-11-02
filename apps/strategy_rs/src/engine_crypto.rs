@@ -3146,6 +3146,12 @@ fn execute(
     // ③ 资金不够由账本拒单（`保证金不足`），**不许缩量**。
     // 多列同时给只在本处按 `qty > weight > frac` 取值并计数（`sizing_conflicts_n`），
     // 「多列就报错」由**策略层**负责（引擎不受影响）。
+    // 🔴 槽位闸必须排在**定仓分派之前**：分派对 frac/默认分支会**直接执行**（走目标保证金路径），
+    //    放到分派之后 = 带 frac 的新仓绕过 --max-positions（2026-11-02 实测：两个标的都开了）。
+    if cfg.max_positions > 0 && held.is_none() && pf.positions.len() >= cfg.max_positions {
+        return Err(format!("仓位已满（max-positions={}）", cfg.max_positions));
+    }
+
     let (margin_budget, explicit_qty) = match (d.qty, d.weight, d.frac) {
         (Some(n), _, _) => {
             if n <= 0 {
@@ -3155,27 +3161,36 @@ fn execute(
         }
         (None, Some(_), _) => (0.0, None),
         (None, None, Some(f)) => {
-            if !(0.0 < f && f <= 1.0) {
-                return Err(format!("frac 非法（须在 (0,1]，实际 {f}）"));
+            if !(0.0..=1.0).contains(&f) {
+                return Err(format!("frac 非法（须在 [0,1]，实际 {f}）"));
             }
-            // 🔴 **基数 = 账户权益**（老板 2026-11-02 裁决 B）：
-            //    保证金 = 权益 × frac；名义 = 保证金 × 杠杆。
-            //    旧行为用**可用现金**（`pf.cash`）⇒ 越买越少、每笔比例漂移；
-            //    老板要的是"每笔都按账户规模的比例投"，所以基数换成 `pf.equity(&marks)`。
-            //    资金不够照样由 `PfCrypto::open` 拒单（保证金+手续费 > 可用现金），**不缩量**。
+            // 🔴 **`frac` = 目标保证金占权益**（老板 2026-11-02 裁决 B，语义变更）：
+            //    目标保证金 = 权益 × frac；**目标名义 = 目标保证金 × 杠杆**。
+            //    这是「目标」语义（每根 bar 调整到目标），不是"这一笔投多少"——
+            //    后者遇到"信号持续期间反复发开仓"的调度层会**复利滚动加仓**
+            //    （2026-11-02 实测：R4 每腿 10% 保证金 + 2x ⇒ ORDIUSDT 名义滚到 211 万，
+            //     越过 MMR 档位表上限 200 万 ⇒ 引擎 fail-closed 拒算）。
+            //    等价写法：`w_eff = frac × 杠杆`（目标名义 = 权益 × w_eff），
+            //    于是它和 `weight` 共用同一条目标组合路径（减/平/再平衡/deadband 全部复用）。
             let eq = pf.equity(marks);
             if !(eq.is_finite() && eq > 0.0) {
                 return Err(format!("净值非正（{eq}）⇒ 无法按「权益 × frac」定仓"));
             }
-            (eq * f, None)
+            let w_eff = f * lev;
+            return open_by_weight(
+                pf, code, direction, bar, price, w_eff, lev, cfg, marks, rules, &d.time, true,
+            );
         }
         (None, None, None) => {
-            // 没给定仓列 ⇒ 按默认系数，同样以**权益**为基数（与 frac 同一条口径）
+            // 没给定仓列 ⇒ 按默认系数（同样是**目标保证金**口径，与 frac 同一条语义）
             let eq = pf.equity(marks);
             if !(eq.is_finite() && eq > 0.0) {
                 return Err(format!("净值非正（{eq}）⇒ 无法按「权益 × 默认系数」定仓"));
             }
-            (eq * cfg.size_fraction, None)
+            let w_eff = cfg.size_fraction * lev;
+            return open_by_weight(
+                pf, code, direction, bar, price, w_eff, lev, cfg, marks, rules, &d.time, true,
+            );
         }
     };
     // 仓位上限：加仓不占新槽（与 A 股同语义）
@@ -3185,9 +3200,6 @@ fn execute(
     // 完全绕过 `--max-positions`**，而带 `frac`/缺省的决策受约束 —— 同一个参数
     // 对两类决策一个生效一个不生效，且没有任何提示。
     // （`weight` 走的是"开/加"同一条路 ⇒ 同样受它约束，见下面的分派顺序。）
-    if cfg.max_positions > 0 && held.is_none() && pf.positions.len() >= cfg.max_positions {
-        return Err(format!("仓位已满（max-positions={}）", cfg.max_positions));
-    }
     // ---------- 定仓分派（2026-11-02 口径统一 P2：**qty > weight > frac**）----------
     //
     // 🔴 顺序即语义：显式数量最具体，必须排在 `weight` 之前。改动前这里是
@@ -3208,7 +3220,7 @@ fn execute(
     // 放在 `qty` 之后、`frac` 之前（2026-11-02 口径统一 P2 的顺序）。
     if let Some(w) = d.weight {
         return open_by_weight(
-            pf, code, direction, bar, price, w, lev, cfg, marks, rules, &d.time,
+            pf, code, direction, bar, price, w, lev, cfg, marks, rules, &d.time, false,
         );
     }
     // 保证金 → 数量：size = margin × leverage / **成交价**
@@ -3354,8 +3366,11 @@ fn open_by_weight(
     marks: &BTreeMap<String, f64>,
     rules: &mut RulesCtx,
     decision_time: &str,
+    force_target: bool,
 ) -> Result<Option<CryptoTrade>, String> {
-    if !(0.0..=1.0).contains(&w) {
+    // `force_target = true`（frac 路径）：`w` 是**等效权重** `frac × 杠杆`，**允许 > 1**
+    // （每仓名义 > 权益正是杠杆的定义）；weight 路径仍只许 [0,1]。
+    if !w.is_finite() || w < 0.0 || (!force_target && w > 1.0) {
         return Err(format!("weight 非法（须在 [0,1]，实际 {w}）"));
     }
     // 权益口径 = `marks`（本轮已处理 bar 的收盘价；与日级权益曲线 `pf.equity(&marks)` 同源）。
@@ -3418,7 +3433,7 @@ fn open_by_weight(
     // 🔴 `--target-portfolio`（DEF-20261023-03）把这一格从"拒单"变成"减到目标"：
     //    目标组合模式的**定义**就是"超出目标的减、不足的补"，Δ≤0 拒单等于该模式不成立。
     //    死区仍用 `rebalance_tol`（缺省 0 ⇒ 严格贴合）；`weight_rebalance` 的语义**不变**。
-    if !cfg.weight_rebalance && !cfg.target_portfolio {
+    if !force_target && !cfg.weight_rebalance && !cfg.target_portfolio {
         return Err(format!(
             "目标权重已满足（target {target:.2} ≤ 现有市值 {cur:.2}，weight {w}）"
         ));
@@ -3970,6 +3985,47 @@ mod tests {
     }
 
     /// 同 [fixture]，但决策带 **reduce_only 列**（契约 v4，2026-10-03 review C-2）。
+    /// `fixture_reduce` 的带 `weight` 列版本（2026-11-02 目标语义用例需要显式目标）
+    fn fixture_reduce_w(bars_rows: &[&str], dec_rows: &[&str]) -> (String, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "adata_crypto_row_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = |rs: &[&str]| -> String {
+            rs.iter()
+                .map(|r| format!("({r})"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let b = dir.join("b.parquet").to_string_lossy().to_string();
+        let d = dir.join("d.parquet").to_string_lossy().to_string();
+        let con = duckdb::Connection::open(":memory:").unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, open, high, low, close, vol, amount)) TO '{}' (FORMAT PARQUET)",
+                rows(bars_rows),
+                b.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT * FROM (VALUES {}) AS v(ts_code, time, action, reduce_only, weight)) TO '{}' (FORMAT PARQUET)",
+                rows(dec_rows),
+                d.replace('\'', "''")
+            ),
+            [],
+        )
+        .unwrap();
+        (b, d)
+    }
+
     fn fixture_reduce(bars_rows: &[&str], dec_rows: &[&str]) -> (String, String) {
         let dir = std::env::temp_dir().join(format!(
             "adata_crypto_ro_{}_{}",
@@ -4051,14 +4107,15 @@ mod tests {
             "'BTCUSDT','2026-10-01 00:02:00',100.0,101.0,99.0,100.0,0,0",
         ];
         let dec = [
-            "'BTCUSDT','2026-10-01 00:00:00','buy',FALSE",
-            "'BTCUSDT','2026-10-01 00:01:00','buy',FALSE",
+            "'BTCUSDT','2026-10-01 00:00:00','buy',FALSE,0.2",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',FALSE,0.4",
         ];
-        let (b, d) = fixture_reduce(&bars, &dec);
+        let (b, d) = fixture_reduce_w(&bars, &dec);
         let store = Store::open_ex(&b, &d, None).expect("open");
-        // 同上：默认定仓改按权益后 0.5×2 笔会撞资金闸；本用例验「无 reduce_only ⇒ 变加仓」
-        let mut c = cfg();
-        c.size_fraction = 0.4;
+        // 🔴 2026-11-02 定仓改成「目标」语义后：两条同向 buy 若目标相同 ⇒ 第二条落到"减到目标"。
+        //    本用例验的是「没有 reduce_only 时**不会被当成平仓单**」，所以第二笔把目标抬到 0.4
+        //    （目标确实变大）⇒ 必须走加仓。
+        let c = cfg();
         let s = run(&store, &c).expect("run");
         assert_eq!(s.trades.len(), 2, "{:?}", s.rejects);
         assert_eq!(s.trades[1].action, "increase", "第二条变成加仓");
@@ -5445,8 +5502,17 @@ mod tests {
         let store = Store::open_ex(&b, &d, None).expect("open");
         let mut c = cfg();
         c.max_positions = 1;
+        // 目标语义（2026-11-02）：默认 0.5 会让第二笔撞资金闸（50%+50%>100%），
+        // 本用例验的是**槽位**，把它降到 0.25 让"该不该开"只由 max_positions 决定。
+        c.size_fraction = 0.25;
         let s = run(&store, &c).expect("run");
-        assert_eq!(s.trades.len(), 1, "只应开 1 个槽");
+        assert_eq!(
+            s.trades.len(),
+            1,
+            "只应开 1 个槽：trades={:?} rejects={:?}",
+            s.trades,
+            s.rejects
+        );
         assert!(
             s.rejects.iter().any(|r| r.reason.contains("仓位已满")),
             "{:?}",
@@ -5741,7 +5807,7 @@ mod tests {
         // 默认定仓 = 权益 × size_fraction（2026-11-02 裁决 B）：0.5 两笔会把资金用满 ⇒ 第二笔被资金闸拒。
         // 本用例验的是「各标的用自己那根 bar 的价」，不是定仓边界 ⇒ 系数降到 0.4。
         let mut c = cfg();
-        c.size_fraction = 0.4;
+        c.size_fraction = 0.4; // 两个标的各 40% 目标（80% 总），装得下
         let s = run(&store, &c).expect("run");
         assert_eq!(s.trades.len(), 2, "{:?}", s.rejects);
         for t in &s.trades {
