@@ -2161,25 +2161,6 @@ fn run_backtest_domains(
             // 权益横轴并入的越界成交日数（>0 = 有成交落在日线快照之外，原会静默漏账）
             "equity_days_extended": s.equity_days_extended as u64,
         },
-        // **组合级敞口 / 保证金占用**（2026-11-02 交易口径统一，交易所口径、与加密域同一类型）。
-        // A 股是现货：`leverage ≡ 1` ⇒ 保证金 ≡ 名义 ⇒ `gross == margin`（两字段都填，口径对齐）。
-        // 采样 = 每个交易日一次（`n_obs` 回显密度）；峰值依赖采样密度，别与其他域的快照频率直接比。
-        "book": {
-            "basis": "spot_ashare",
-            "notional_price": "mark(last close/fill)",
-            "denominator": "equity = cash + 持仓市值（mark-to-last）",
-            "exchange_leverage": 1.0,
-            "margin_mode": "spot",
-            "n_obs": s.book.n_obs() as u64,
-            "gross_peak": sim_core::fmt::round_n(s.book.gross_peak(), 6),
-            "gross_mean": sim_core::fmt::round_n(s.book.gross_mean(), 6),
-            "gross_peak_at": s.book.max_gross_at(),
-            "margin_peak": sim_core::fmt::round_n(s.book.margin_peak(), 6),
-            "margin_mean": sim_core::fmt::round_n(s.book.margin_mean(), 6),
-            "margin_peak_at": s.book.max_margin_at(),
-            "note": "现货无杠杆 ⇒ 保证金占用 ≡ 敞口倍数（同一根轴）；\
-                     持仓数不统计（A 股按整手，域内没有等价的 isolatedMargin 概念）",
-        },
         "corporate_actions": ca_json,
         "risk": risk_json,
         "account": account_json,

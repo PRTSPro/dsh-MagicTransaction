@@ -77,10 +77,6 @@ use sim_core::pf_crypto::{LiqOutcome, PfCrypto};
 use crate::engine::FillMode;
 use crate::input::{Bar, Decision, Store};
 
-// 2026-11-02 交易口径统一：`BookSeries` 已移入 `sim_core::book`（三域共用一份实现），
-// 这里 re-export 保持所有旧引用路径不变（加密引擎的产物与行为逐位不变）。
-pub use sim_core::book::BookSeries;
-
 /// 加密回测配置（刻意与 A 股 `Cfg` 分开：字段语义不同，混用会误配）
 #[derive(Debug, Clone)]
 pub struct CryptoCfg {
@@ -665,6 +661,113 @@ impl SizingStats {
         ));
         self.top.sort_by(|a, b| b.4.total_cmp(&a.4));
         self.top.truncate(5);
+    }
+}
+
+/// **组合级敞口 / 保证金占用的时间序列**（2026-11-02 交易口径统一 P1，交易所口径）。
+///
+/// ## 为什么要有它（老板 2026-11-02 令：全部统一到真实交易口径）
+///
+/// 本引擎原先只有两个「看着像敞口」的数，**都不是老板口径的敞口倍数**：
+/// - `SizingStats::max_notional_over_equity` = **单笔**最大 `N/E`（见 [`SizingStats`]）；
+/// - `ExposureStats::ending_actual_exposure` = **末态**一次 `Σ|size×mark|/E`。
+///
+/// 老板口径（`AGENTS.md` 硬约定 3b）= **持仓市值合计 ÷ 净值**，要的是**时间序列的峰值**；
+/// 单笔最大值相加会高估，只看末态会漏掉中途。
+///
+/// ## 口径（写死，别再改）
+///
+/// | 量 | 公式 | 分母 | 价源 |
+/// |:--|:--|:--|:--|
+/// | 敞口倍数 `gross` | `Σ_i abs(size_i × mark_i)` | 当根 `pf.equity(&marks)` | 该标的**已处理 bar 的收盘价**，无 bar 回退 `entry_price` |
+/// | 保证金占用 `margin` | `Σ_i p.margin_i` | 同上 | 逐仓**开仓时锁定量**（不随价格重算，口径同交易所 `isolatedMargin`） |
+///
+/// 🔴 **两个口径陷阱（2026-11-02 实测，写进判据防复发）**：
+/// 1. 峰值**依赖快照频率**：逐笔 148.86% vs 日末 131.32%（同一份 run，差 17.5pp）
+///    ⇒ 本结构按**每根 bar 处理完**取一次样，并在产物里写 `n_obs` 让消费侧知道密度。
+/// 2. **不能拿 `gross_peak / leverage` 反推保证金峰值** —— 两个峰值发生在**不同时刻**，
+///    实测 1.5 档：敞口峰值在 2024-04-13、保证金峰值在 2025-11-10（且有的腿是 1x）。
+#[derive(Debug, Default, Clone)]
+pub struct BookSeries {
+    n_obs: usize,
+    sum_gross: f64,
+    max_gross: f64,
+    max_gross_at: String,
+    max_gross_positions: usize,
+    sum_margin: f64,
+    max_margin: f64,
+    max_margin_at: String,
+    max_margin_positions: usize,
+    /// 峰值时刻的净值（便于复核那个百分比的分母是多少钱）
+    max_gross_equity: f64,
+    max_margin_equity: f64,
+}
+
+impl BookSeries {
+    /// 每个时刻（bar 处理完）采一次样。`equity ≤ 0` 的破产态不取样（分母无意义）。
+    pub fn observe(&mut self, t: &str, equity: f64, gross: f64, margin: f64, n_positions: usize) {
+        if !(equity.is_finite() && equity > 0.0) || !gross.is_finite() || !margin.is_finite() {
+            return;
+        }
+        let g = gross / equity;
+        let m = margin / equity;
+        self.n_obs += 1;
+        self.sum_gross += g;
+        self.sum_margin += m;
+        if g > self.max_gross {
+            self.max_gross = g;
+            self.max_gross_at = t.to_string();
+            self.max_gross_positions = n_positions;
+            self.max_gross_equity = equity;
+        }
+        if m > self.max_margin {
+            self.max_margin = m;
+            self.max_margin_at = t.to_string();
+            self.max_margin_positions = n_positions;
+            self.max_margin_equity = equity;
+        }
+    }
+
+    pub fn gross_peak(&self) -> f64 {
+        self.max_gross
+    }
+    pub fn gross_mean(&self) -> f64 {
+        if self.n_obs == 0 {
+            0.0
+        } else {
+            self.sum_gross / self.n_obs as f64
+        }
+    }
+    pub fn margin_peak(&self) -> f64 {
+        self.max_margin
+    }
+    pub fn margin_mean(&self) -> f64 {
+        if self.n_obs == 0 {
+            0.0
+        } else {
+            self.sum_margin / self.n_obs as f64
+        }
+    }
+    pub fn n_obs(&self) -> usize {
+        self.n_obs
+    }
+    pub fn max_gross_at(&self) -> &str {
+        &self.max_gross_at
+    }
+    pub fn max_margin_at(&self) -> &str {
+        &self.max_margin_at
+    }
+    pub fn max_gross_positions(&self) -> usize {
+        self.max_gross_positions
+    }
+    pub fn max_margin_positions(&self) -> usize {
+        self.max_margin_positions
+    }
+    pub fn max_gross_equity(&self) -> f64 {
+        self.max_gross_equity
+    }
+    pub fn max_margin_equity(&self) -> f64 {
+        self.max_margin_equity
     }
 }
 
