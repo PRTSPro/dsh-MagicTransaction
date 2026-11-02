@@ -1263,11 +1263,39 @@ def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None
             return None
         return Counter(vals).most_common(1)[0][0]
 
+    def _side_mode(sym: str, d, lo_k: int, hi_k: int) -> int | None:
+        """只取**单侧**（`d+lo_k … d+hi_k`）的日点数众数 —— 用于识别"周期切换日"。"""
+        vals = [daily_n[(sym, d + timedelta(days=k))]
+                for k in range(lo_k, hi_k + 1)
+                if (sym, d + timedelta(days=k)) in daily_n]
+        return Counter(vals).most_common(1)[0][0] if vals else None
+
+    def _want_points(sym: str, d) -> int | None:
+        """该 (标的×日) 的**期望点数**。
+
+        🔴 2026-11-02 新增「**周期切换日**」分支（DEF-20261102-07）：
+        交易所会在**某一天中途**把资金费周期从 1h 改成 4h（实测三例，逐日点数一目了然）：
+          · `ARKUSDT`   10-01…10-07 = 24/日，**10-08 = 19**，10-09 起 = 6/日
+          · `IOSTUSDT`  10-22…10-27 = 24/日，**10-28 = 20**，10-29 起 = 6/日
+          · `IRYSUSDT`  10-24…10-28 = 24/日，**10-29 = 9**， 10-30 起 = 6/日
+        旧口径取「前后各 7 天」的**单一众数**：切换日两侧票数接近，众数随机落在 24 或 6
+        ⇒ 落在 24 时把**正常日**判成"19/24 缺 5 点"（假阳；重取后原始层载荷也只有 19 点）。
+        ⇒ 规则：若**前 7 天众数 ≠ 后 7 天众数**，则期望取二者**较小值**（切换后更稀的节奏），
+          只有**低于较小值**才算缺。
+        ⚠️ **不是放宽**：真缺口（`PREDICTUSDT` 10-25 载荷 4 点、前后众数都是 6）照旧判红 ——
+          两侧众数相同 ⇒ 仍走原口径 `want=6`。
+        """
+        prev = _side_mode(sym, d, -NEAR_DAYS, -1)
+        nxt = _side_mode(sym, d, 1, NEAR_DAYS)
+        if prev and nxt and prev != nxt:
+            return min(prev, nxt)
+        return _near_mode(sym, d)
+
     short = []
     for (sym, d), cnt in sorted(daily_n.items()):
         if d < lo or d >= today:
             continue
-        want = _near_mode(sym, d)
+        want = _want_points(sym, d)
         if want and cnt < want:
             short.append((sym, str(d), cnt, want))
     # 🔴 2026-10-19：**首/末日豁免**（只认结构事实；协议见 `funding_boundary_days`）。

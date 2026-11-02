@@ -1867,6 +1867,45 @@ def cmd_fix_ledger(con, args) -> int:
         if ds_filter and ds not in ds_filter:
             continue
         day = str(d)[:10]
+        if ds == "symbol_meta":
+            # 🔴 2026-11-02（DEF-20261102-04 收尾）：`symbol_meta` 是**快照表** —— 无 ts 列、无逐日行
+            #    ⇒ 它"当天落了多少"的唯一真相 = **账本自己的明细行**（当日写入 522 只）。
+            #    所以这里**只补 unit 行**（明细一条不动、不重算）：unit = 明细行数之和。
+            #    ⚠️ 与其它数据集的口径不同（那边取业务层逐日 count），因为 symbol_meta 没有逐日表可比；
+            #    仅当 unit 缺失/为 -1 且明细 > 0 时走这条（不许凭空造 0，也不许覆盖已有的非负 unit）。
+            try:
+                ndet = int(con.execute(
+                    f"SELECT coalesce(sum(rows), 0) FROM {V2_ALIAS}.import_log "
+                    "WHERE dataset='symbol_meta' AND granularity='symbol' "
+                    "AND CAST(trade_date AS DATE)=CAST(? AS DATE)",
+                    [day]).fetchone()[0] or 0)
+                if ndet <= 0:
+                    unsafe.append(f"symbol_meta/-/{day}：明细 0 行 ⇒ 不造 unit，跳过")
+                    continue
+                con.execute("BEGIN TRANSACTION")
+                try:
+                    con.execute(
+                        f"DELETE FROM {V2_ALIAS}.import_log WHERE dataset='symbol_meta' "
+                        "AND granularity='unit' AND CAST(trade_date AS DATE)=CAST(? AS DATE)",
+                        [day])
+                    con.execute(
+                        f"INSERT INTO {V2_ALIAS}.import_log "
+                        "(dataset, symbol, freq, period, kind, trade_date, rows, status, elapsed_ms, "
+                        " created_at, granularity) "
+                        "SELECT 'symbol_meta', '', '', '', '', CAST(? AS DATE), ?, 'ok', 0, "
+                        "       now(), 'unit'", [day, ndet])
+                    con.execute("COMMIT")
+                except Exception:                              # noqa: BLE001
+                    try:
+                        con.execute("ROLLBACK")
+                    except Exception:                          # noqa: BLE001
+                        pass
+                    raise
+                done += 1
+                hr(f"  ✓ symbol_meta/-/{day}：unit 补齐 = {ndet}（= 明细行数；明细未动）")
+            except Exception as exc:                           # noqa: BLE001
+                failed.append(f"symbol_meta/-/{day}：{type(exc).__name__}: {str(exc)[:100]}")
+            continue
         sp = SPECS.get(ds)
         if sp is None or not getattr(sp, "ts", ""):
             unsafe.append(f"{ds}/{fq or '-'}/{day}：无 SPECS 口径 ⇒ 不猜，跳过")
