@@ -13,6 +13,7 @@
 //! 禁止按数据源名/代码形态推断市场（参考实现曾因此让纯 A 股篮子套上加密规则，
 //! 回测成功但全错）。
 
+pub mod book;
 pub mod crypto;
 pub mod fmt;
 pub mod fut;

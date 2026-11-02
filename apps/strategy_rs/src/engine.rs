@@ -268,6 +268,12 @@ pub struct Summary {
     pub equity: Vec<(String, f64, f64)>,
     pub cash_final: f64,
     pub pf_fees: f64,
+    /// **组合级敞口 / 保证金占用**（2026-11-02 交易口径统一，交易所口径、与加密域同一个类型）。
+    ///
+    /// A 股是**现货**：无杠杆 ⇒ `保证金 ≡ 名义`、`leverage ≡ 1`；因此
+    /// `gross == margin`（两个字段仍都填，口径与另外两域对齐、消费侧同一把尺子）。
+    /// 采样 = **每个交易日**一次（`equity` 横轴天然是日级；`n_obs` 回显密度）。
+    pub book: sim_core::book::BookSeries,
     /// 除权除息可观测账（事件表未启用/无事件时全零）
     pub ca: CaReport,
     /// 权益 mark「沿用上一根收盘」的 (标的×日) 次数 —— >0 表示持仓期内有标的当日无 bar
@@ -1025,6 +1031,14 @@ pub fn run(
     );
     let cash_final = pf.cash;
     let pf_fees = pf.total_fees;
+    // **组合级敞口**（2026-11-02 交易口径统一，交易所口径）：A 股现货无杠杆
+    // ⇒ 持仓市值 = 权益 − 现金；保证金占用 ≡ 持仓市值（leverage≡1）。
+    // 采样点 = 权益横轴的每一天（与 `equity` 同源 ⇒ 与交付读数的分母严格同一个数）。
+    let mut book = sim_core::book::BookSeries::default();
+    for (d, cash, eq) in &equity {
+        let mv = (eq - cash).max(0.0);
+        book.observe(d, *eq, mv, mv, 0);
+    }
 
     // ---------- 账户续跑快照（P3 地基，2026-10-19） ----------
     // 未给 `emit_account` 则不写任何文件（旧行为不受影响）。写的是**全精度** dump，
@@ -1075,6 +1089,7 @@ pub fn run(
         equity,
         cash_final,
         pf_fees,
+        book,
         ca: ca_report,
         equity_carry_days,
         equity_days_extended,
@@ -3956,6 +3971,48 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// **2026-11-02 交易口径统一 P5 判据**：A 股（现货）也必须有「敞口倍数 / 保证金占用」读数，
+    /// 且口径与另外两域**同一把尺子**：`持仓市值 ÷ 净值`；现货 `leverage≡1` ⇒ 两个数相等。
+    ///
+    /// 构造：两只各 `weight=0.2`、价格不变（10.0）⇒ 建仓后持仓市值 ≈ 权益 40%。
+    /// **能变红**：把 `book.observe` 那次调用删掉 ⇒ `n_obs=0`、峰值 0；
+    /// 或把分子接成 `equity`（而不是 `equity − cash`）⇒ 峰值 ≈ 1.0 而不是 ≈ 0.4。
+    #[test]
+    fn book_reports_gross_exposure_for_ashare_spot() {
+        let codes = ["000001.SZ", "000002.SZ"];
+        let mut bars: Vec<String> = Vec::new();
+        for c in codes {
+            for d in ["2024-01-02", "2024-01-03", "2024-01-04"] {
+                bars.push(format!("'{c}','{d}',10.0,10.6,9.9,10.0,1000.0,10000.0"));
+            }
+        }
+        let br: Vec<&str> = bars.iter().map(String::as_str).collect();
+        let dec = [
+            "'000001.SZ','2024-01-02','buy',0.2",
+            "'000002.SZ','2024-01-02','buy',0.2",
+        ];
+        let (b, dpath, dir) = fixture_w(&br, &dec);
+        let s = run(&Store::open_ex(&b, &dpath, None).expect("open"), None, &F).expect("run");
+        assert_eq!(s.trades.len(), 2, "{:?}", s.rejects);
+        assert!(
+            s.book.n_obs() >= 3,
+            "权益横轴至少 3 天，book 必须逐日采样，实际 {}",
+            s.book.n_obs()
+        );
+        let peak = s.book.gross_peak();
+        assert!(
+            (0.30..0.55).contains(&peak),
+            "峰值敞口应 ≈0.4（两只各 20%），实际 {peak}"
+        );
+        assert!(
+            (s.book.gross_peak() - s.book.margin_peak()).abs() < 1e-12,
+            "现货无杠杆 ⇒ 保证金占用必须恒等于敞口倍数（{} vs {}）",
+            s.book.gross_peak(),
+            s.book.margin_peak()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// **P6 判据**：`--as-of` 截断 + 挂单跨日。
