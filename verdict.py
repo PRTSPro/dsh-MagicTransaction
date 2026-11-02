@@ -680,6 +680,10 @@ def compute(run_dir: str, *, btc_symbol: str | None = DEFAULT_BTC_SYMBOL) -> dic
             "watermark_kind": ("time_max" if bs.get("time_max") else
                                ("data_version" if bs.get("data_version") else None)),
             "signal_seconds": m.get("signal_seconds"),
+            # 保证金模式（2026-11-02 交易口径统一 P4）：回测只建模**逐仓**，交付必须写明 ——
+            # 否则读者会默认"回测强平读数 = 实盘预期"（缺陷单 20261102-01 验收项④）。
+            # A 股/期货没有 crypto.book ⇒ 给 None（不编数）。
+            "margin_mode": ((m.get("crypto") or {}).get("book") or {}).get("margin_mode"),
         },
         "perf_window": dict(wp),
         "perf_daily": strat,
@@ -728,6 +732,10 @@ def render_markdown(v: dict) -> str:
              f"{num(abs(cs.get('funding_net_usdt') or 0.0), 1)}；`funding_paid` 正=净支出/负=净收）")
     L.append(f"- 策略指纹：`{str(r.get('strategy_sha256'))[:16]}…`"
              f"（{r.get('strategy')}）；信号耗时 {r.get('signal_seconds')}s")
+    _mm = r.get("margin_mode")
+    if _mm:
+        L.append(f"- 保证金模式：**{_mm}**（逐仓 = 每个标的独立保证金；回测引擎只建模这一种，"
+                 f"实盘必须显式设成同一模式，否则强平/亏损读数是两个形状）")
     L.append("")
     L.append("## 绩效（窗口口径 `window_perf`）")
     L.append("")

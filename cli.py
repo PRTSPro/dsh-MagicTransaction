@@ -1831,7 +1831,9 @@ def _verdict(args: list[str], cmd: str, as_json: bool) -> int:
     print(f"  {r['first_day']} → {r['last_day']}（{r['days']} 天，年化 {n(r['annual_days'], 0)} 天口径）"
           f" | bars={r.get('bars')} | fill_mode={r.get('fill_mode')} | capital={r.get('capital'):,.0f}")
     print(f"  水位 {r.get('watermark')} | 策略指纹 {str(r.get('strategy_sha256'))[:12]}… | "
-          f"信号 {r.get('signal_seconds')}s")
+          f"信号 {r.get('signal_seconds')}s"
+          # 保证金模式（2026-11-02 P4）：回测只建模逐仓，交付必须写出来
+          + (f" | 保证金模式 {r['margin_mode']}" if r.get("margin_mode") else ""))
     print(f"  绩效 {x(wp.get('total_return'))} | 年化 {x(wp.get('annualized_arith'))}/"
           f"{x(wp.get('annualized_geom'))} | 夏普 {n(wp.get('sharpe'))} | "
           f"MDD {x(-abs(wp.get('max_drawdown') or 0))} | 日波动 {x(wp.get('daily_vol'))}")
