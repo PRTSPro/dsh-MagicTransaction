@@ -1605,6 +1605,18 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 raise BadArgs(f"notional_lev 须为数值，得到 {_nl_raw!r}") from None
             if not (1.0 <= _nl <= 125.0):
                 raise BadArgs(f"notional_lev 须在 [1, 125]（名义倍数），得到 {_nl}")
+            # 🔴 **废弃通道**（2026-11-02 交易口径统一 P2）：`notional_lev` 与 `weight` 是
+            #    同一个量（目标名义 ÷ 权益）的两个乘数，两处都能调 = 口径分叉的温床。
+            #    现在改为"折叠进 weight"：新策略应直接写 `weight = 目标名义/权益`；
+            #    旧策略保持可跑（本开关**逐位不变**），但必须出声，避免新 run 继续用它。
+            if abs(_nl - 1.0) > 1e-12:
+                print(
+                    f"WARN: CONFIG.params.notional_lev={_nl:g} 已废弃（2026-11-02 交易口径统一）"
+                    f"—— 它是「目标名义÷权益」的第二个乘数，与 weight 同义。"
+                    f"请把 weight 直接写成目标名义/权益（等价 weight' = weight × {_nl:g}），"
+                    f"本 run 行为保持不变。",
+                    flush=True,
+                )
             crypto_extra += ["--notional-lev", str(_nl)]
         _lff = _crypto_opt("liq_fee_fallback")
         if _lff is not None:

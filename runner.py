@@ -21,7 +21,7 @@ import pandas as pd
 
 from .ctx import SqlSignal, StrategyContext
 from .errors import BadArgs
-from .loader import LoadedStrategy, restricted_ns_hint
+from .loader import LoadedStrategy, _domain_of_universe, restricted_ns_hint
 
 __all__ = ["run", "run_to_parquet"]
 
@@ -178,6 +178,52 @@ def _edges_to_actions(sig: pd.Series, codes: "pd.Series | None" = None, *,
     return pd.DataFrame(rows)
 
 
+def check_sizing_params(strategy: Any) -> None:
+    """**定仓参数的域守卫**（2026-11-02 交易口径统一 P2，fail-closed）。
+
+    判据来源：`AGENTS.md` 3b + `.agents/docs/交易口径统一.md` §1/§3。
+
+    · `leverage` = **交易所杠杆**（币安 `POST /fapi/v1/leverage`，**正整数**，逐 symbol 粘性生效）；
+      它**只决定保证金占用与强平距离**，永远不改名义额 ⇒ 想放大盈亏要调 `weight`（敞口）。
+    · **只有加密域有这个概念**：A 股/ETF 是现货（`leverage ≡ 1`）；期货的杠杆由**合约保证金率**
+      决定，不通过这个字段表达。别域写 `leverage≠1` ⇒ 直接拒跑（静默忽略会让人以为"我设了杠杆"）。
+    · `notional_lev ≤ leverage`：否则保证金占用 >100%（名义/杠杆 > 权益），实盘等于零缓冲。
+    """
+    _params = (getattr(strategy, "config", None) or {}).get("params") or {}
+    _lev = _params.get("leverage")
+    _nlev = _params.get("notional_lev")
+    if _lev is not None:
+        try:
+            _levf = float(_lev)
+        except (TypeError, ValueError) as e:
+            raise BadArgs(f"CONFIG.params.leverage={_lev!r} 不是数字") from e
+        if _levf < 1 or abs(_levf - round(_levf)) > 1e-9:
+            raise BadArgs(
+                f"CONFIG.params.leverage={_levf:g} 非法：**交易所杠杆必须是正整数**"
+                f"（币安 POST /fapi/v1/leverage 只收整数 1..该合约上限）。"
+                f"想放大盈亏请调 `notional_lev`/`weight`（敞口），不是调这个字段。")
+        # **域守卫（2026-11-02 交易口径统一 P2）**：`leverage` 是币安 USDⓈ-M 的**交易所字段**，
+        # A 股/ETF（现货无杠杆）与期货（杠杆由保证金率决定，不叫这个字段）**没有这个量**。
+        # 静默忽略会让人以为"我设了杠杆"，实盘却根本没这回事 —— 一律 fail-closed。
+        _dom = _domain_of_universe(
+            (getattr(strategy, "config", None) or {}).get("universe"))
+        if _dom != "crypto" and abs(_levf - 1.0) > 1e-9:
+            raise BadArgs(
+                f"CONFIG.params.leverage={_levf:g} 非法：只有**加密域**有「交易所杠杆」"
+                f"这个字段（币安整数、逐 symbol 生效）。`{_dom}` 域没有杠杆概念 —— "
+                f"A 股/ETF 是现货（leverage≡1），期货的杠杆由**合约保证金率**决定、"
+                f"不通过这个字段表达。请删掉该参数（或写 1）。")
+    if _lev is not None and _nlev is not None:
+        try:
+            if float(_nlev) > float(_lev) + 1e-9:
+                raise BadArgs(
+                    f"CONFIG.params.notional_lev={float(_nlev):g} > leverage={float(_lev):g}："
+                    f"保证金占用会 >100%（名义/杠杆 > 权益），实盘等于满保证金无缓冲、一插针就强平。"
+                    f"要放大敞口请同时把交易所杠杆抬到 ≥ 敞口倍数（整数）。")
+        except (TypeError, ValueError):
+            pass
+
+
 def run_to_parquet(
     strategy: LoadedStrategy,
     bars: "str | os.PathLike",
@@ -225,36 +271,10 @@ def run_to_parquet(
             "run_to_parquet 要求 signals(ctx) 返回 ctx.sql_signal(...)（全量零中转）；"
             "pandas 链路请用 run()")
 
-    # 🔴 **交易所杠杆 / 敞口 的口径判据（2026-11-01，机制对齐，老板要求）**：
-    #    币安 `POST /fapi/v1/leverage` 的 `leverage` 是 **1..该合约上限的整数**（不能设 1.25）；
-    #    而"加杠杆放大盈亏"在真实交易里其实是**放大名义（敞口）**，本系统把它拆成了两个正交参数：
-    #      · `leverage`      = 交易所杠杆（整数）→ 只决定 `margin = 名义/杠杆` 与强平距离
-    #      · `notional_lev` / `weight` = 敞口（连续）→ **决定盈亏**
-    #    存量 `crypto_panic_rev_5m.py` 写了 `leverage: 1.25` ⇒ 回测能跑、实盘设不上去（读数不可执行）。
-    #    这里 fail-closed 两条：①杠杆必须正整数；②notional_lev ≤ leverage（否则保证金 >100%，
-    #    等于"用 1 倍杠杆开 2 倍仓"，实盘必被强平）。
-    _params = (getattr(strategy, "config", None) or {}).get("params") or {}
-    _lev = _params.get("leverage")
-    _nlev = _params.get("notional_lev")
-    if _lev is not None:
-        try:
-            _levf = float(_lev)
-        except (TypeError, ValueError) as e:
-            raise BadArgs(f"CONFIG.params.leverage={_lev!r} 不是数字") from e
-        if _levf < 1 or abs(_levf - round(_levf)) > 1e-9:
-            raise BadArgs(
-                f"CONFIG.params.leverage={_levf:g} 非法：**交易所杠杆必须是正整数**"
-                f"（币安 POST /fapi/v1/leverage 只收整数 1..该合约上限）。"
-                f"想放大盈亏请调 `notional_lev`/`weight`（敞口），不是调这个字段。")
-    if _lev is not None and _nlev is not None:
-        try:
-            if float(_nlev) > float(_lev) + 1e-9:
-                raise BadArgs(
-                    f"CONFIG.params.notional_lev={float(_nlev):g} > leverage={float(_lev):g}："
-                    f"保证金占用会 >100%（名义/杠杆 > 权益），实盘等于满保证金无缓冲、一插针就强平。"
-                    f"要放大敞口请同时把交易所杠杆抬到 ≥ 敞口倍数（整数）。")
-        except (TypeError, ValueError):
-            pass
+    # 🔴 **定仓 / 杠杆参数守卫**（2026-11-01 起，2026-11-02 抽成函数便于单测）：
+    #    `leverage` 是**交易所字段**（正整数、逐 symbol、只决定保证金与前卫距离），
+    #    放大盈亏要靠 `weight`；`notional_lev ≤ leverage`。实现见 `check_sizing_params`。
+    check_sizing_params(strategy)
 
     # 策略 SQL → 边沿动作（lag 只向后看，防前视）→ 直接 COPY，全程不进 pandas
     con = ctx._duck()  # noqa: SLF001 — 复用 ctx 的视图与连接

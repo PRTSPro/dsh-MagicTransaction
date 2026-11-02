@@ -934,6 +934,39 @@ def main() -> int:
     ok("开仓腿 reduce_only=False", any(r[0] == "buy" and r[1] is False for r in _rows),
        f"rows={_rows}")
 
+    print("== 16. 定仓参数的域守卫（2026-11-02 交易口径统一 P2）==")
+    # `leverage` 是**币安交易所字段**（整数、逐 symbol、只决定保证金）。A 股/ETF/期货没有这个概念，
+    # 静默忽略会让人以为"我设了杠杆"⇒ 必须 fail-closed；加密侧正整数校验同样钉住。
+    from strategy.runner import check_sizing_params
+
+    class _Cfg:
+        def __init__(self, universe, **params):
+            self.config = {"universe": universe, "params": params}
+
+    expect_bad("A股带 leverage=2 ⇒ 拒跑（只有加密域有交易所杠杆）",
+               lambda: check_sizing_params(_Cfg(["csi800_pit"], leverage=2)),
+               "只有**加密域**")
+    expect_bad("期货带 leverage=3 ⇒ 拒跑",
+               lambda: check_sizing_params(_Cfg(["fut:MA0.CZCE"], leverage=3)),
+               "只有**加密域**")
+    expect_bad("加密 leverage=1.25 ⇒ 拒跑（交易所只收整数）",
+               lambda: check_sizing_params(_Cfg(["crypto:BTCUSDT"], leverage=1.25)),
+               "正整数")
+    expect_bad("notional_lev > leverage ⇒ 拒跑（保证金占用 >100%）",
+               lambda: check_sizing_params(
+                   _Cfg(["crypto:BTCUSDT"], leverage=2, notional_lev=3)),
+               "> leverage")
+    try:
+        check_sizing_params(_Cfg(["crypto:BTCUSDT"], leverage=2, notional_lev=1.5))
+        ok("加密 leverage=2 / notional_lev=1.5 ⇒ 放行", True)
+    except BadArgs as e:  # noqa: BLE001
+        ok("加密 leverage=2 / notional_lev=1.5 ⇒ 放行", False, str(e))
+    try:
+        check_sizing_params(_Cfg(["csi800_pit"], leverage=1))
+        ok("A股显式写 leverage=1 ⇒ 放行（等价于无杠杆）", True)
+    except BadArgs as e:  # noqa: BLE001
+        ok("A股显式写 leverage=1 ⇒ 放行（等价于无杠杆）", False, str(e))
+
     print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 1 if FAIL else 0
 
