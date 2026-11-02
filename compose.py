@@ -191,21 +191,29 @@ def signals(ctx):
       -- 同一个 (标的, bar) 只留一个：prio 越小越优先（与引擎一致）
       SELECT *, row_number() OVER (PARTITION BY ts_code, time ORDER BY prio ASC, leg) AS rn FROM live_sig
     ), out_rows AS (
+      -- 🔴 **开仓腿一律用 `frac` + `leverage`**（老板 2026-11-02 裁决 A：投多少保证金 × 加几倍）：
+      --   引擎侧 `保证金 = 权益 × frac`、`名义 = 保证金 × 杠杆` ⇒ 名义/权益 = 原 w_leg×缩放。
+      --   两种写法名义完全等价（`frac = w_leg_eff / leverage`），但**说人话**只需一个乘号。
       SELECT b.ts_code, b.time, b.signal,
              b.w_leg
                * CASE WHEN __VT__ > 0 AND v.vol IS NOT NULL AND v.vol > 0
                       THEN least(1.0, greatest(0.35, __VT__ / v.vol)) ELSE 1.0 END
                * CASE WHEN __PDB__ > 0 AND v.pdd IS NOT NULL AND v.pdd < -(__PDB__) THEN __PDS__ ELSE 1.0 END
-               AS weight,
+               / greatest(b.leverage, 1.0)
+               AS frac,
+             CAST(NULL AS DOUBLE) AS weight,
              b.prio, b.leverage
       FROM best b LEFT JOIN mkt_dd v ON v.time = b.time WHERE b.rn = 1
       UNION ALL
-      -- ── 调度层 ②：本 bar 没有任何腿想法 ⇒ **显式 0**（缺席不会让引擎平仓）──
-      SELECT u.ts_code, u.time, 0 AS signal, 0.000001 AS weight, 9.0 AS prio, u.leverage
+      -- ── 调度层 ②：本 bar 没有任何腿想法 ⇒ **目标权重 ≈ 0**（`weight` = 目标语义：清了就平；
+      --    `frac` 是"开仓/加仓多少保证金"，**没有平仓语义** ⇒ 平仓这一路必须留 weight）──
+      SELECT u.ts_code, u.time, 0 AS signal, CAST(NULL AS DOUBLE) AS frac,
+             0.000001 AS weight, 9.0 AS prio, u.leverage
       FROM (SELECT DISTINCT ts_code, time, leverage FROM u) u
       WHERE NOT EXISTS (SELECT 1 FROM live_sig s WHERE s.ts_code = u.ts_code AND s.time = u.time)
     )
-    SELECT ts_code, time, CAST(signal AS INTEGER) AS signal, weight, prio, leverage
+    -- 两列都在、但**每行只填一列**（开仓 → frac；平仓 → weight）⇒ 满足"定仓只许一列"的策略层闸
+    SELECT ts_code, time, CAST(signal AS INTEGER) AS signal, frac, weight, prio, leverage
     FROM out_rows ORDER BY time, ts_code
     """
     return ctx.sql_signal(sql)
