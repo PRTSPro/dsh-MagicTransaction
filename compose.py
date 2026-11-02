@@ -94,17 +94,23 @@ def load_leg(fn: str, param_over: dict | None) -> tuple[str, dict, str]:
 
 def render(legs: list[dict], budget_scale: float = 0.85, max_positions: int = 10,
            vol_target: float = 0.0, pd_brake: float = 0.0, pd_scale: float = 0.5,
-           margin_frac: float | None = None, leverage_override: int | None = None) -> str:
+           margin_frac: float | None = None, leverage_override: int | None = None,
+           leg_margin: dict[str, float] | None = None,
+           leg_leverage: dict[str, int] | None = None) -> str:
     parts, metric_rows, warmup = [], [], 0
     for spec in legs:
         sql, cfg, sha = load_leg(spec["file"], None)
         p = cfg["params"]
         lev = float(p.get("leverage", p.get("lev", 1.0)))
-        if leverage_override is not None:      # 老板口径：杠杆是**旋钮**（整数），统一覆盖逐腿值
+        if leg_leverage and spec["leg"] in leg_leverage:
+            lev = float(int(leg_leverage[spec["leg"]]))     # 每腿杠杆（老板 2026-11-02：逐腿不同）
+        elif leverage_override is not None:   # 统一覆盖逐腿值
             lev = float(leverage_override)
         warmup = max(warmup, int(p.get("bars_warmup_bars", 0) or 0))
+        _b = (float(leg_margin[spec["leg"]]) if leg_margin and spec["leg"] in leg_margin
+              else float(spec["budget"]) * budget_scale)
         metric_rows.append({"leg": spec["leg"], "file": spec["file"], "sha256": sha[:16],
-                            "budget": round(float(spec["budget"]) * budget_scale, 6), "leverage": lev, "prio": spec["prio"]})
+                            "budget": round(_b, 6), "leverage": lev, "prio": spec["prio"]})
         sep = "" if not parts else ","      # 第一个 CTE 不能有前导逗号
         parts.append(f"""
     -- ═══ 腿「{spec['leg']}」 ← {spec['file']}@{sha[:16]}（调度层预算 budget={spec['budget']} 名义/权益 · 跨腿 prio={spec['prio']}）
@@ -112,14 +118,19 @@ def render(legs: list[dict], budget_scale: float = 0.85, max_positions: int = 10
 {sql}
     )""")
 
-    # 杠杆：给了 `--leverage` 就**统一覆盖**（老板口径：杠杆是整数旋钮）；否则沿用腿自己的逐行值
-    _LEV_EXPR = (f"{int(leverage_override)}" if leverage_override is not None
-                 else "coalesce(leverage, 1.0)")
+    # 杠杆：`--leg-leverage`（逐腿）> `--leverage`（统一）> 腿自己的逐行值
+    for _r in metric_rows:
+        if leg_leverage and _r["leg"] in leg_leverage:
+            _r["lev_expr"] = str(int(_r["leverage"]))
+        elif leverage_override is not None:
+            _r["lev_expr"] = str(int(leverage_override))
+        else:
+            _r["lev_expr"] = "coalesce(leverage, 1.0)"
     union = "\n    UNION ALL\n".join(
         f"""    SELECT '{r['leg']}' AS leg, ts_code, time, signal,
            CAST({r['budget']} AS DOUBLE) AS w_leg,
            CAST({r['prio']} + coalesce(prio, 0) AS DOUBLE) AS prio,
-           CAST({_LEV_EXPR} AS DOUBLE) AS leverage
+           CAST({r['lev_expr']} AS DOUBLE) AS leverage
     FROM {r['leg']}_s""" for r in metric_rows)
 
     vt_sub = repr(float(vol_target))
@@ -223,8 +234,13 @@ def signals(ctx):
     """
     return ctx.sql_signal(sql)
 '''
-    _mf = (f"CAST({float(margin_frac)} AS DOUBLE)" if margin_frac is not None
-           else "b.w_leg / greatest(b.leverage, 1.0)")
+    if leg_margin:
+        # 每腿保证金各自独立（腿内分配）：`w_leg` 已按腿填成该腿的保证金比例 ⇒ frac 直接取它
+        _mf = "b.w_leg"
+    elif margin_frac is not None:
+        _mf = f"CAST({float(margin_frac)} AS DOUBLE)"
+    else:
+        _mf = "b.w_leg / greatest(b.leverage, 1.0)"
     return (_out.replace("__MF__", _mf).replace("__VT__", vt_sub)
                  .replace("__PDB__", repr(float(pd_brake)))
                  .replace("__PDS__", repr(float(pd_scale))))
@@ -239,14 +255,47 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="只做漂移检测（rc=1 = 需重生成）")
     ap.add_argument("--margin-frac", type=float, default=None,
                     help="每腿保证金占权益比例（老板口径：先定投多少钱）——给了它就用 frac 定仓")
+    ap.add_argument("--leg-margin", default=None,
+                    help="每腿保证金比例，逗号分隔：sh=0.12,lb=0.10,panic=0.14,ub=0.04"
+                         "（腿内分配用；给了它就忽略 --margin-frac/--budget-scale）")
+    ap.add_argument("--leg-leverage", default=None,
+                    help="每腿杠杆（整数），逗号分隔：sh=2,lb=3,panic=1,ub=1（逐腿不同时用它）")
     ap.add_argument("--leverage", type=int, default=None,
                     help="统一交易所杠杆（整数旋钮）：名义 = 权益×frac×杠杆")
     ap.add_argument("--target", default=str(CRYPTO / "crypto_magic_r4.py"))
     a = ap.parse_args()
 
     pool = (ROOT / "工作区" / "Magic腿分析_20261101" / "_pool58.txt").read_text(encoding="utf-8").strip()
+    _legm = None
+    if a.leg_margin:
+        _legm = {}
+        for part in a.leg_margin.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            k, _, v = part.partition("=")
+            _legm[k.strip()] = float(v)
+        _bad = set(_legm) - {x["leg"] for x in LEGS}
+        if _bad:
+            print(f"[compose] --leg-margin 里有未知腿：{sorted(_bad)}（可用：{[x['leg'] for x in LEGS]}）",
+                  file=sys.stderr)
+            return 2
+    _legl = None
+    if a.leg_leverage:
+        _legl = {}
+        for part in a.leg_leverage.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            k, _, v = part.partition("=")
+            _legl[k.strip()] = int(v)
+        _badl = set(_legl) - {x["leg"] for x in LEGS}
+        if _badl:
+            print(f"[compose] --leg-leverage 里有未知腿：{sorted(_badl)}", file=sys.stderr)
+            return 2
     text = render(LEGS, a.budget_scale, a.max_positions, a.vol_target,
-                  margin_frac=a.margin_frac, leverage_override=a.leverage
+                  margin_frac=a.margin_frac, leverage_override=a.leverage, leg_margin=_legm,
+                  leg_leverage=_legl
                   ).replace("__VT__", str(a.vol_target)).replace("__POOL__", pool)
 
     if a.check:
