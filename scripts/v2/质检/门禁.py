@@ -1405,6 +1405,10 @@ DOMAIN_INPUTS: dict = {
     #    `.agents/docs/已知陷阱.md` 后 `--affect` 直接 fail-closed：「1 条改动路径没有任何域登记输入面」。
     #    登记后：改陷阱文档 / 侧车索引 ⇒ 必跑「陷阱台账」域（与上面 `复盘域` 同一类补登记）。
     "陷阱台账": [".agents/docs/已知陷阱.md", ".agents/docs/陷阱台账.json"],
+    # 🔴 2026-11-03：`缺陷单.py` 是「缺陷单域」的**载体**，此前没登记输入面 ⇒ 本轮给它加
+    #    `_write_with_bak()`（写前留 .bak）时 `--affect` 直接 fail-closed（"没有任何域登记输入面"）。
+    #    登记后：改缺陷单库载体 ⇒ 必跑「缺陷单域」（D1~D7）。
+    "缺陷单域": ["scripts/v2/缺陷单.py", "工作区/缺陷单"],
     # ── data：落地脚本 + 三层目录（库/事实层/原始层）
     "加密域质检": ["scripts/v2/落地/加密", f"{_F}/crypto",
                 f"{_E}/ducklake_crypto_v2"],
