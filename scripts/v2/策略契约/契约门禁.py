@@ -27,6 +27,7 @@ r"""策略契约的**门禁载体**（2026-10-21 审查 D1 修复）。
 """
 from __future__ import annotations
 
+import ast
 import json
 import re
 import subprocess
@@ -139,6 +140,98 @@ def _prove_can_red() -> tuple[bool, str]:
                f"解析不到→{'红' if missing else '过(错)'}"
 
 
+# ============================ ④ 策略自包含 ============================
+# 🔴 老板 2026-11-02 定的硬约束：「所有策略必须自包含，不允许对其他策略有依赖」。
+#    为什么：策略是要**部署上线**的（`远端实盘.py deploy-strategy` 只往容器传**单个 .py**），
+#    若运行期还要 import 别的策略 / 读别的文件，那台机器上就得把整棵仓库一起搬过去 —— 部署不成立。
+#
+#    准确边界（2026-11-02 实测）：
+#      · **运行期**必须零依赖：不得 import、不得 open/read_text 读文件、不得用 __file__ 定位。
+#        腿的 SQL 由 compose.py **逐字内联**进组合文件 ⇒ 组合文件本身就是完整的。
+#      · **构建期**允许有依赖：重新生成组合文件当然要读腿文件（那是构建动作，不是运行动作）。
+#        所以本判据只查**产物**（apps/strategy/examples 下的 .py），不查生成器。
+#
+#    反例（能变红）：`from .errors import BadArgs`、`open(腿文件)`、`Path(__file__).parent`。
+
+#: 运行期读文件的调用名（只抓**明显**的文件 IO；`json.loads` 这类内存解析不在此列）
+_FILE_IO_CALLS = {"open", "read_text", "read_bytes", "read_csv", "read_parquet", "loadtxt"}
+#: 策略产物所在目录（相对仓根）
+EXAMPLE_GLOB = "apps/strategy/examples"
+
+
+def judge_selfcontained(src_by_name: dict[str, str]) -> list[str]:
+    """纯函数：`{文件名: 源码}` → errors。策略文件必须**运行期自包含**。
+
+    用 AST 而不是正则：docstring 里提到 `apps/strategy/examples/...` 是**说明文字**，
+    不是依赖（`crypto_trend_daily_v2.py` 就是这种），正则会把它们误判成红的。
+
+    🔴 **`open` 的两义性**（2026-11-02 实测踩到）：策略 API 里有 `ctx.open(sym, "long", frac=…)`
+    （开仓），那是 `ast.Attribute`（`attr == "open"`）；真正的文件读写是**裸调用** `open(...)`
+    （`ast.Name`）。只有后者才算违反自包含 —— 否则 `fut_manage_demo.py` 会被误判。
+    """
+    errs: list[str] = []
+    for name, src in sorted(src_by_name.items()):
+        try:
+            tree = ast.parse(src)
+        except SyntaxError as e:
+            errs.append(f"{name}: 语法错误（{e.msg}，第 {e.lineno} 行）⇒ 判不了，按失败处理")
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                mods = ",".join(a.name for a in node.names)
+                errs.append(f"{name}:{node.lineno}: 运行期依赖 `import {mods}` ⇒ 部署时要带上它")
+            elif isinstance(node, ast.ImportFrom):
+                errs.append(f"{name}:{node.lineno}: 运行期依赖 "
+                            f"`from {node.module or '.'} import ...` ⇒ 部署时要带上它")
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                # 裸调用 open(...) = 文件 IO；ctx.open(...) / obj.open(...) = 业务方法，不算
+                if isinstance(fn, ast.Name) and fn.id in _FILE_IO_CALLS:
+                    errs.append(f"{name}:{node.lineno}: 运行期读文件 `{fn.id}()` ⇒ 部署时文件不在")
+                elif isinstance(fn, ast.Attribute) and fn.attr in _FILE_IO_CALLS - {"open"}:
+                    errs.append(f"{name}:{node.lineno}: 运行期读文件 `.{fn.attr}()` ⇒ 部署时文件不在")
+            elif isinstance(node, ast.Name) and node.id == "__file__":
+                errs.append(f"{name}:{node.lineno}: 用 `__file__` 定位 ⇒ 部署后路径不存在")
+    return errs
+
+
+def check_selfcontained(root: Path = ROOT) -> tuple[bool, str, list[str]]:
+    """扫 `apps/strategy/examples/**/*.py` → `(ok, 一句话明细, errors)`。"""
+    base = root / EXAMPLE_GLOB
+    files = sorted(base.rglob("*.py"))
+    if not files:
+        return False, f"{EXAMPLE_GLOB} 下没扫到任何 .py（判不了 ≠ 通过）", \
+               ["策略自包含：扫描面为空 ⇒ FAIL"]
+    srcs = {}
+    for p in files:
+        try:
+            srcs[str(p.relative_to(root))] = p.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            return False, f"{p.name} 读不到（{type(e).__name__}）", \
+                   [f"策略自包含：读不到 {p.name} ⇒ FAIL"]
+    errs = judge_selfcontained(srcs)
+    return (not errs), f"扫描 {len(srcs)} 个策略文件", errs
+
+
+def _prove_can_red_selfcontained() -> tuple[bool, str]:
+    """判据自证（无条件执行）：干净源码必须过（含 `ctx.open` 正例），三种反例必须红。"""
+    clean = "CONFIG = {}\nREQUIRES = {}\ndef signals(ctx):\n    return ctx.sql_signal('SELECT 1')\n"
+    # ctx.open(...) 是策略 API（开仓），**不是**文件 IO ⇒ 必须过（2026-11-02 假阳性回归）
+    ctx_open = "def manage(ctx):\n    return ctx.open('BTCUSDT', 'long', frac=0.1)\n"
+    bad_import = "from .errors import BadArgs\nCONFIG = {}\n"
+    bad_open = "def f():\n    return open('x.py').read()\n"
+    bad_file = "from pathlib import Path\nP = Path(__file__).parent\n"
+    ok_clean = not judge_selfcontained({"clean.py": clean})
+    ok_ctxopen = not judge_selfcontained({"ctx_open.py": ctx_open})
+    red_imp = bool(judge_selfcontained({"a.py": bad_import}))
+    red_open = bool(judge_selfcontained({"b.py": bad_open}))
+    red_file = bool(judge_selfcontained({"c.py": bad_file}))
+    ok = ok_clean and ok_ctxopen and red_imp and red_open and red_file
+    return ok, (f"干净→{'过' if ok_clean else '红(错)'}／ctx.open→{'过' if ok_ctxopen else '红(误判)'}／"
+                f"import→{'红' if red_imp else '过(错)'}／open→{'红' if red_open else '过(错)'}／"
+                f"__file__→{'红' if red_file else '过(错)'}")
+
+
 def main(argv: list[str]) -> int:
     _g = _guard(argv)
     if _g is not None:
@@ -178,11 +271,19 @@ def main(argv: list[str]) -> int:
     # ---------- ③ 口径单一来源（静态，~0s） ----------
     rc3_ok, d3_shown, e3 = check_defaults()
     red_proof_ok, red_proof = _prove_can_red()
-    ok = (rc1 == 0) and (rc2 == 0) and failed == 0 and not empty and rc3_ok and red_proof_ok
+
+    # ---------- ④ 策略自包含（静态，~0.3s；老板 2026-11-02 硬约束） ----------
+    rc4_ok, d4_shown, e4 = check_selfcontained()
+    red4_ok, red4 = _prove_can_red_selfcontained()
+
+    ok = ((rc1 == 0) and (rc2 == 0) and failed == 0 and not empty
+          and rc3_ok and red_proof_ok and rc4_ok and red4_ok)
 
     data = {"self_test_rc": rc1, "sweep_rc": rc2, "files": files, "rows": rows,
             "failed": failed, "by_domain": sweep.get("by_domain") or {},
             "defaults_ok": rc3_ok, "defaults": d3_shown, "defaults_errors": e3,
+            "selfcontained_ok": rc4_ok, "selfcontained": d4_shown,
+            "selfcontained_errors": e4, "selfcontained_red_proof": red4,
             "red_proof_ok": red_proof_ok, "red_proof": red_proof,
             "full": full, "ok": ok,
             "self_test_tail": tail1[0],
@@ -205,8 +306,15 @@ def main(argv: list[str]) -> int:
           f"判据自证 {red_proof}")
     for e in e3:
         print(f"  ✗ {e}")
+    print(f"  ④ 策略自包含：{d4_shown}（{'全部自包含' if rc4_ok else '有外部依赖'}）；"
+          f"判据自证 {red4}")
+    for e in e4[:10]:
+        print(f"  ✗ {e}")
+    if len(e4) > 10:
+        print(f"  ✗ …另有 {len(e4) - 10} 条，见 --json 的 selfcontained_errors")
     print(f"结论：{'PASS' if ok else 'FAIL'} —— 契约自检 rc={rc1}｜映射抽样 rc={rc2}"
-          f"｜文件 {files}｜失败 {failed}｜口径单一来源 {'OK' if rc3_ok else 'FAIL'}")
+          f"｜文件 {files}｜失败 {failed}｜口径单一来源 {'OK' if rc3_ok else 'FAIL'}"
+          f"｜策略自包含 {'OK' if (rc4_ok and red4_ok) else 'FAIL'}")
     return 0 if ok else 1
 
 

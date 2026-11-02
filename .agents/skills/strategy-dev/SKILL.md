@@ -42,6 +42,16 @@ description: 'A-data 策略开发手册(E:\A-data，对策略文件本身负责�
 11. **长文件改动一律用 `edit`(定点替换),禁止 read→write 回写**:`read` 的返回**可能被截断**(实测 834 行的 `pipeline.py` 只回 781 行)⇒ 拼回去 `write` 会**静默截断文件**。
    判据:`lines.length == totalLines` 才允许整文件重写。
 12. 🔴 **引擎没有 `stop_loss`/`take_profit` 列**:信号 SQL 写 `… AS stop_loss` 会被**静默丢弃**(实测某策略的 15% 硬止损**从未生效**)⇒ 2026-10-27 起两侧都拦:写入侧 stderr 点名 + 落 `run.json.extra_cols`;引擎侧带该列 ⇒ **rc=2**。止损止盈一律在 `manage()` 或信号状态机里实现。诊断列要用 `c<三位数字>_*` 写法(`c000_hold_days`)。正本 → `.agents\docs\策略层契约.md` §9.3。
+13. 🔴 **策略必须「运行期自包含」—— 不允许对其它策略/文件有依赖**(老板 2026-11-02 定，原话：「所有策略必须自包含，不允许对其他策略有依赖 …… 这个策略我以后是要部署上线的，你对其他策略有依赖，那怎么把其他策略一起部署上线呢？」)。
+    判据一句话：**把这个 .py 单独拷到任意目录，`--strategy <它>` 必须跑出逐位相同的结果**。
+    - **禁止（运行期）**：`import`/`from … import`（含包内相对导入 `from .errors import BadArgs`）、裸 `open()` / `.read_text()` / `.read_csv()`、`__file__` 定位。
+      理由：`远端实盘.py deploy-strategy` 只往容器传**单个 .py**；有运行期依赖就得把整棵仓库搬过去，部署不成立。
+    - **允许（构建期）**：组合策略由 `apps\strategy\compose.py` 从腿文件生成 —— 生成时当然要读腿文件，那是**构建动作**；
+      腿的 SQL 被**逐字内联**进产物 ⇒ 产物本身仍是自包含的（`crypto_magic_r4/4b` 即此形态，2026-11-02 实测：单独拷到隔离目录重跑，年化/MDD/成交数与原地逐位相同）。
+    - **判据（能变红）**：门禁「策略契约」域 ④ `scripts\v2\策略契约\契约门禁.py::judge_selfcontained`（AST 解析，扫 `apps/strategy/examples/**/*.py`；
+      无条件自证 5 例：干净→过、`ctx.open(...)`→过、`import`→红、裸 `open()`→红、`__file__`→红）。
+      ⚠️ `ctx.open(sym,"long",frac=…)` 是**策略 API 开仓**，不是文件 IO —— 判据按 AST 区分 `Name` vs `Attribute`，别用正则一刀切（会假阳性）。
+    - 实测反例：`examples\ashare\t_weight_demo.py` 曾有 `from .errors import BadArgs`（死代码分支，2026-11-02 已改 `ValueError`）。
 
 
 ## 1. 命令面(loop 研发循环;`%PY%` = `E:\A-data\.venv\Scripts\python.exe`)

@@ -2860,6 +2860,16 @@
    "judge": null,
    "review_due": "2027-03-02",
    "note": null
+  },
+  "dec142da5195": {
+   "title": "`compose.py --check` 不带原生成参数 ⇒ 对有定制配置的组合**恒 FAIL**，且照 docstring 重跑会**覆盖注册配置**（2026-11-02 踩）",
+   "line": 2801,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-02",
+   "note": null
   }
  }
 }
