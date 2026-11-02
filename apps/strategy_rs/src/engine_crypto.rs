@@ -146,6 +146,19 @@ pub struct CryptoCfg {
     /// 只作用于 **weight 定仓路径**：`frac`/`qty` 是显式尺寸（保证金预算 / 直接数量），
     /// 再乘一次倍数等于重复放大 —— 那会让"我给了明确数量"变成隐式改量。
     pub notional_lev: f64,
+    /// **账户级总敞口上限**（`--max-gross-ratio`，2026-11-02 交易口径统一 P3）：
+    /// `(Σ现有名义 + 本笔名义) / 权益 ≤ 上限`，超限**拒单**（reason 前缀 `R_GROSS`）。
+    ///
+    /// 与实盘 `apps/live_crypto/risk.py::max_gross_ratio` **同轴同义**（都是"总名义 ÷ 权益"）。
+    /// 缺省 `None` = **不拦**（存量 run 行为逐位不变，且历史读数仍可比）；
+    /// 阈值由策略/环境显式声明 —— 回测不猜实盘档位（猜了会让历史 run 失去可比性）。
+    pub max_gross_ratio: Option<f64>,
+    /// **账户级保证金占用上限**（`--max-margin-ratio`，同上）：
+    /// `(Σ现有保证金 + 本笔保证金) / 权益 ≤ 上限`，超限拒单（reason 前缀 `R_MARGIN`）。
+    ///
+    /// 这是老板 2026-10-31「场口」口径的机器表达（场口 = **保证金占用**上限，默认 100%）。
+    /// 缺省 `None` = 不拦。
+    pub max_margin_ratio: Option<f64>,
     /// **逐标的杠杆档位表**（P0-2；JSON，生成器 `scripts\v2\落地\加密杠杆与下单规则.py`）。
     ///
     /// 给了就按符号校验「该杠杆 + 该名义额真实能不能下」；未覆盖的符号**如实点名**
@@ -240,6 +253,8 @@ impl Default for CryptoCfg {
             liq_partial: false,
             liq_partial_buffer: 0.05,
             notional_lev: 1.0,
+            max_gross_ratio: None,
+            max_margin_ratio: None,
             leverage_brackets: None,
             symbol_filters: None,
             liq_trigger: rules::LiqTrigger::Extreme,
@@ -3169,6 +3184,9 @@ fn execute(
         // P1-2：显式数量也要过交易所过滤器（step 取整 / minQty / minNotional）
         // 与 P0-2 杠杆档位 —— 否则"我直接给数量"这条路径会绕过全部实盘约束。
         let (n2, px2) = apply_order_rules(code, direction, lev, n, price, rules)?;
+        // 账户级闸（P3）：单笔路径也要过（否则直接给数量的单绕过总敞口/保证金上限）
+        let notional2 = n2 * px2;
+        check_book_caps(pf, marks, cfg, notional2, notional2 / lev)?;
         let tr = pf.open(code, direction, px2, n2, &bar.time, Some(lev))?;
         return Ok(Some(trade_from_value(&tr, &bar.date, &bar.time, &d.time)));
     }
@@ -3205,6 +3223,8 @@ fn execute(
     }
     let tr = {
         let (size2, px2) = apply_order_rules(code, direction, lev, size, price, rules)?;
+        let notional2 = size2 * px2;
+        check_book_caps(pf, marks, cfg, notional2, notional2 / lev)?;
         pf.open(code, direction, px2, size2, &bar.time, Some(lev))?
     };
     Ok(Some(trade_from_value(&tr, &bar.date, &bar.time, &d.time)))
@@ -3244,6 +3264,70 @@ fn execute(
 ///
 /// 减仓用的价与 `cur` 同口径（本根收盘/开盘的撮合视图价，见 `execute` 的 `price`）——
 /// 不另取滑点后价，否则"减到目标"会系统性多减/少减（滑点已由 `pf.close` 计进现金流）。
+/// **账户级敞口 / 保证金闸**（2026-11-02 交易口径统一 P3）。
+///
+/// ## 为什么要有它（老板 2026-11-02 令：回测与实盘用同一套约束）
+///
+/// 实盘 `apps/live_crypto/risk.py` 有 `max_gross_ratio`（总名义 ÷ 下单基数），
+/// 而**回测引擎此前一条账户级约束都没有**（`grep max_gross` 在 `crates/` + `apps/strategy_rs/`
+/// 0 命中）⇒ 回测能跑出"实盘首单就被拒"的组合（R1B 峰值名义 1.35 那次翻车即此类）。
+///
+/// ## 口径（与实盘同轴，取自 [`BookSeries`] 的同一组定义）
+///
+/// | 闸 | 判据 | 分母 |
+/// |:--|:--|:--|
+/// | `max_gross_ratio` | `(Σ现有名义 + 本次名义) / 权益 ≤ 上限` | 当根 `pf.equity(&marks)` |
+/// | `max_margin_ratio` | `(Σ现有保证金 + 本次保证金) / 权益 ≤ 上限` | 同上 |
+///
+/// 🔴 **缺省 = `None` = 不拦**（存量 run 行为逐位不变）；显式给 `--max-gross-ratio` 才生效。
+/// 阈值由策略/环境声明（实盘生产档 1.60），引擎**不猜**——猜一个数会让历史 run 失去可比性。
+fn check_book_caps(
+    pf: &PfCrypto,
+    marks: &BTreeMap<String, f64>,
+    cfg: &CryptoCfg,
+    add_notional: f64,
+    add_margin: f64,
+) -> Result<(), String> {
+    if cfg.max_gross_ratio.is_none() && cfg.max_margin_ratio.is_none() {
+        return Ok(());
+    }
+    let eq = pf.equity(marks);
+    if !(eq.is_finite() && eq > 0.0) {
+        // 权益不可解释时**不在这里拦**（各定仓路径自己有校验，避免把"算不出"误报成"超限"）
+        return Ok(());
+    }
+    if let Some(cap) = cfg.max_gross_ratio {
+        let gross_now: f64 = pf
+            .positions
+            .iter()
+            .map(|(code, p)| {
+                let px = marks.get(code).copied().unwrap_or(p.entry_price);
+                (p.size * px).abs()
+            })
+            .sum();
+        let after = gross_now + add_notional;
+        if after > cap * eq + 1e-9 {
+            return Err(format!(
+                "R_GROSS 总敞口超限：本笔后 {:.2} > 上限 {:.2}（{cap}×净值 {eq:.2}）",
+                after,
+                cap * eq
+            ));
+        }
+    }
+    if let Some(cap) = cfg.max_margin_ratio {
+        let margin_now: f64 = pf.positions.values().map(|p| p.margin).sum();
+        let after = margin_now + add_margin;
+        if after > cap * eq + 1e-9 {
+            return Err(format!(
+                "R_MARGIN 保证金占用超限：本笔后 {:.2} > 上限 {:.2}（{cap}×净值 {eq:.2}）",
+                after,
+                cap * eq
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_by_weight(
     pf: &mut PfCrypto,
@@ -3300,6 +3384,9 @@ fn open_by_weight(
         }
         // P0-2 / P1-2：杠杆档位 + 交易所过滤器（显式给了表才生效）
         let (size2, px2) = apply_order_rules(code, direction, lev, size, price, rules)?;
+        // 账户级闸（P3）：组合总敞口 / 保证金占用（与实盘 `max_gross_ratio` 同轴）
+        let notional2 = size2 * fill_ref;
+        check_book_caps(pf, marks, cfg, notional2, notional2 / lev)?;
         let tr = pf.open(code, direction, px2, size2, &bar.time, Some(lev))?;
         // P0-3 回显：**实际**名义 / 保证金 / 等效杠杆（口径 = 账本同款：滑点后价 × 量）
         let notional = size2 * fill_ref;
@@ -3439,6 +3526,8 @@ mod tests {
             liq_partial: false,
             liq_partial_buffer: 0.05,
             notional_lev: 1.0,
+            max_gross_ratio: None,
+            max_margin_ratio: None,
             leverage_brackets: None,
             symbol_filters: None,
             liq_trigger: rules::LiqTrigger::Extreme,
@@ -6211,6 +6300,55 @@ mod tests {
         assert_eq!(b.max_margin_at(), "t2");
         // 反推会算出 2.0/4=0.5 —— 与真实峰值 1.0 差一倍
         assert!((b.gross_peak() / 4.0 - b.margin_peak()).abs() > 0.4);
+    }
+
+    /// **2026-11-02 交易口径统一 P3 判据**：账户级闸与实盘同轴（总名义÷净值 / Σ保证金÷净值）。
+    ///
+    /// 构造：本金 10 万、`weight=0.6`、`leverage=2`（价 100）⇒ 名义 6 万（0.6×净值）、
+    /// 保证金 3 万（0.3×净值）。四种配置：
+    /// ① 不开闸 ⇒ 成交；② `--max-gross-ratio 0.5` ⇒ 拒单 `R_GROSS`；
+    /// ③ `--max-margin-ratio 0.2` ⇒ 拒单 `R_MARGIN`；④ 两闸都设 1.0 ⇒ 成交。
+    /// 若有人把闸接成"只在某一条定仓路径生效"或"分母接成 cash"，本用例当场红。
+    #[test]
+    fn account_caps_reject_gross_and_margin_breaches() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.6"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let run_with = |gross: Option<f64>, margin: Option<f64>| {
+            let store = Store::open_ex(&b, &d, None).expect("open");
+            let mut c = cfg();
+            c.capital = 100_000.0;
+            c.taker_rate = 0.0;
+            c.maker_rate = 0.0;
+            c.leverage = 2.0;
+            c.max_gross_ratio = gross;
+            c.max_margin_ratio = margin;
+            run(&store, &c).expect("run")
+        };
+        let base = run_with(None, None);
+        assert_eq!(base.trades.len(), 1, "不开闸应成交：{:?}", base.rejects);
+
+        let g = run_with(Some(0.5), None);
+        assert_eq!(g.trades.len(), 0, "总敞口 0.6 > 上限 0.5 应拒单");
+        assert!(
+            g.rejects.iter().any(|r| r.reason.starts_with("R_GROSS")),
+            "拒单理由必须点名 R_GROSS：{:?}",
+            g.rejects
+        );
+
+        let m = run_with(None, Some(0.2));
+        assert_eq!(m.trades.len(), 0, "保证金占用 0.3 > 上限 0.2 应拒单");
+        assert!(
+            m.rejects.iter().any(|r| r.reason.starts_with("R_MARGIN")),
+            "拒单理由必须点名 R_MARGIN：{:?}",
+            m.rejects
+        );
+
+        let ok = run_with(Some(1.0), Some(1.0));
+        assert_eq!(ok.trades.len(), 1, "两闸 1.0 都应放行：{:?}", ok.rejects);
     }
 
     /// P0-2：逐标的杠杆上限 —— **超限拒单并点名**（符号 + 实际上限）。

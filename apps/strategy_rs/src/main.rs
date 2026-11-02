@@ -100,6 +100,13 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
                   `costs.maint_tiers.symbols_uncovered` 里**点名**（不静默）；缺省不传 ⇒
                   管线自动带该文件（payload 键 maint_tiers 可覆盖，置空串关闭）。
   --no-liquidation 关闭强平检查（对拍用：无约束场景不该被强平打断）
+  --max-gross-ratio R  **账户级总敞口上限**（2026-11-02 交易口径统一 P3）：
+                  `(Σ现有名义 + 本笔) ÷ 净值 ≤ R`，超限**拒单**（reason 前缀 R_GROSS）。
+                  与实盘 risk.max_gross_ratio **同轴同义**（实盘生产档 1.60）。
+                  **不传 = 不拦**（存量 run 行为逐位不变）；阈值由策略/环境显式声明。
+  --max-margin-ratio R **账户级保证金占用上限**（同上）：
+                  `(Σ现有保证金 + 本笔) ÷ 净值 ≤ R`，超限拒单（R_MARGIN）。
+                  这是老板 2026-10-31「场口」口径的机器表达（场口 = 保证金占用，默认 100%）。
   --target-portfolio  **账本口径的目标组合重设**（DEF-20261023-03 主体，**缺省关**）：
                   带 `weight` 的决策按「目标名义 = 权益 × |w| × --notional-lev」把**账本**
                   调向目标（Δ>0 补、Δ<0 减、|Δ|/权益 ≤ --rebalance-tol 不动手）；
@@ -370,6 +377,12 @@ struct BacktestArgs {
     liq_partial_buffer: f64,
     /// 加密：**目标名义倍数**（P0-3）：`目标名义 = 权益 × weight × notional_lev`，缺省 1.0
     notional_lev: f64,
+    /// 加密：**账户级总敞口上限**（P3，`--max-gross-ratio`）：`总名义 ÷ 权益 ≤ 该值`，超限拒单。
+    /// 缺省 `None` = 不拦（存量行为不变）；实盘生产档同轴量是 `risk.max_gross_ratio`。
+    max_gross_ratio: Option<f64>,
+    /// 加密：**账户级保证金占用上限**（P3，`--max-margin-ratio`）：`Σ保证金 ÷ 权益 ≤ 该值`。
+    /// 老板 2026-10-31「场口」口径的机器表达（场口 = 保证金占用上限，默认 100%）。
+    max_margin_ratio: Option<f64>,
     /// 加密：**逐标的杠杆档位表**（P0-2；JSON）
     leverage_brackets: String,
     /// 加密：**逐标的下单过滤器**（P1-2；step/tick/minNotional，JSON）
@@ -539,6 +552,8 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         liq_partial: false,
         liq_partial_buffer: 0.05,
         notional_lev: 1.0,
+        max_gross_ratio: None,
+        max_margin_ratio: None,
         leverage_brackets: String::new(),
         symbol_filters: String::new(),
         liq_trigger: sim_core::crypto::LiqTrigger::Extreme,
@@ -908,6 +923,30 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                     ));
                 }
                 a.notional_lev = r;
+            }
+            "--max-gross-ratio" => {
+                let v = take(&mut i, "--max-gross-ratio")?;
+                let r: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --max-gross-ratio 须为数值，得到 {v:?}"))?;
+                if !(r.is_finite() && r > 0.0) {
+                    return Err(format!(
+                        "bad_args: --max-gross-ratio 须为正的有限数，得到 {r}"
+                    ));
+                }
+                a.max_gross_ratio = Some(r);
+            }
+            "--max-margin-ratio" => {
+                let v = take(&mut i, "--max-margin-ratio")?;
+                let r: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --max-margin-ratio 须为数值，得到 {v:?}"))?;
+                if !(r.is_finite() && r > 0.0) {
+                    return Err(format!(
+                        "bad_args: --max-margin-ratio 须为正的有限数，得到 {r}"
+                    ));
+                }
+                a.max_margin_ratio = Some(r);
             }
             "--leverage-brackets" => {
                 a.leverage_brackets = take(&mut i, "--leverage-brackets")?;
@@ -1324,6 +1363,27 @@ static FLAG_SPECS: &[FlagSpec] = &[
         crypto: true,
         fut: false,
         probe: Some("3"),
+        pre: &[],
+        note: "",
+    },
+    // 账户级闸（2026-11-02 P3）：总量口径只在加密域有意义（A股/期货没有交易所杠杆与保证金占用）
+    FlagSpec {
+        name: "--max-gross-ratio",
+        names: &["--max-gross-ratio"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("1.6"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--max-margin-ratio",
+        names: &["--max-margin-ratio"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("1.0"),
         pre: &[],
         note: "",
     },
@@ -2232,6 +2292,8 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         liq_partial: a.liq_partial,
         liq_partial_buffer: a.liq_partial_buffer,
         notional_lev: a.notional_lev,
+        max_gross_ratio: a.max_gross_ratio,
+        max_margin_ratio: a.max_margin_ratio,
         leverage_brackets: if a.leverage_brackets.is_empty() {
             None
         } else {
@@ -2821,6 +2883,19 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 "margin_peak_at": s.book.max_margin_at(),
                 "margin_peak_positions": s.book.max_margin_positions() as u64,
                 "margin_peak_equity": sim_core::fmt::round_n(s.book.max_margin_equity(), 2),
+                // **账户级闸**（2026-11-02 P3）：`null` = 本轮没开闸（存量 run 都走这条）
+                "max_gross_ratio": cfg.max_gross_ratio,
+                "max_margin_ratio": cfg.max_margin_ratio,
+                "gross_rejects_n": s.rejects.iter()
+                    .filter(|r| r.reason.starts_with("R_GROSS")).count() as u64,
+                "margin_rejects_n": s.rejects.iter()
+                    .filter(|r| r.reason.starts_with("R_MARGIN")).count() as u64,
+                "cap_note": if cfg.max_gross_ratio.is_none() && cfg.max_margin_ratio.is_none() {
+                    "本轮未声明账户级上限（不拦）；要判\"实盘是否可执行\"请用 --max-gross-ratio / --max-margin-ratio，\
+                     取值与实盘 risk 档一致（生产档 1.60）"
+                } else {
+                    "已开闸：超限单进 rejects（R_GROSS / R_MARGIN），分母 = 决策时刻净值"
+                },
                 "note": "gross_peak / margin_peak 是同一条时间序列上的两个**不同时刻**的峰值 —— \
                          不许拿 gross_peak ÷ leverage 反推保证金占用（实测差 40pp）",
             },
@@ -3672,6 +3747,10 @@ mod fmt {
                 "--liq-trigger|C",
                 "--liq-order / --liq-vs-fill-order|C",
                 "--violent-bar-threshold|C",
+                // 账户级闸（2026-11-02 交易口径统一 P3）：只在加密域有意义 ——
+                // 总名义÷净值、Σ保证金÷净值都以"交易所杠杆/逐仓保证金"为前提，A股/期货没有这两个量。
+                "--max-gross-ratio|C",
+                "--max-margin-ratio|C",
                 "--specs|F",
                 "--slippage-ticks|F",
                 "--no-roll|F",
@@ -3707,7 +3786,7 @@ mod fmt {
                 "支持矩阵与冻结指纹不符 ——\n  表里新增/改动：{added:?}\n  指纹里有而表里没有：{removed:?}\n\
                  （真要改支持面 ⇒ 同时改 `FLAG_SPECS` 与 `FROZEN`，并在缺陷单/文档里说明理由）"
             );
-            assert_eq!(want.len(), 56, "冻结矩阵条目数变了");
+            assert_eq!(want.len(), 58, "冻结矩阵条目数变了");
         }
 
         /// **反漂移判据（另一半）**：解析层 match 臂里出现的每个 `--flag` 字面量都必须
