@@ -233,10 +233,6 @@ pub struct FutSummary {
     pub roll_events: usize,
     /// 其中**真的落在持仓上**、因此记了账的次数（无持仓的换月 = 0 元）
     pub roll_charged: usize,
-    /// **组合级敞口 / 保证金占用**（2026-11-02 交易口径统一，与 A 股/加密同一个类型）。
-    /// 采样 = **每个交易日收盘**一次（与 `equity` 同源，分母严格同一个数）；
-    /// 期货没有「整数杠杆」字段 —— 杠杆由合约保证金率决定（`1 / margin_rate`）。
-    pub book: sim_core::book::BookSeries,
     /// **未建模清单**（口径近似必须显式回显，不许沉默）
     pub unmodeled: Vec<String>,
 }
@@ -627,8 +623,6 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
     let mut trades: Vec<FutTrade> = Vec::new();
     let mut rejects: Vec<FutReject> = Vec::new();
     let mut equity: Vec<(String, f64, f64, f64, f64)> = Vec::new();
-    // 组合级敞口 / 保证金占用（2026-11-02 交易口径统一 P5）：交易日级采样
-    let mut book = sim_core::book::BookSeries::default();
     let mut positions: Vec<FutPosSnap> = Vec::new();
     let mut day_last_time: Vec<(String, String)> = Vec::new();
     let mut marks: HashMap<String, f64> = HashMap::new();
@@ -685,15 +679,6 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
                     format!("error: 日切保证金计算失败（持仓规格/标记价异常）: {e}")
                 })?;
                 equity.push((cur_day.clone(), pf.cash, eq, mg, eq - pf.cash));
-                // 组合级敞口（2026-11-02 交易口径统一）：名义 = Σ|手数 × 乘数 × 收盘价|；
-                // 保证金 = `mg`（与权益同源，fail-closed 已在上一步）。
-                book.observe(
-                    &cur_day,
-                    eq,
-                    book_gross(&pf, &marks),
-                    mg,
-                    pf.positions.len(),
-                );
                 // 同一次日切落**持仓快照**（与权益同源同价 ⇒ 两者必然自洽）；
                 // `prev_time` = 上一交易日的末根 bar（本 bar 已属新交易日）
                 let mut snaps = snap_positions(&pf, &cur_day, &prev_time, &marks);
@@ -947,13 +932,6 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
             .margin_required(&marks)
             .map_err(|e| format!("error: 收尾保证金计算失败（持仓规格/标记价异常）: {e}"))?;
         equity.push((cur_day.clone(), pf.cash, eq, mg, eq - pf.cash));
-        book.observe(
-            &cur_day,
-            eq,
-            book_gross(&pf, &marks),
-            mg,
-            pf.positions.len(),
-        );
         let mut snaps = snap_positions(&pf, &cur_day, &prev_time, &marks);
         positions.append(&mut snaps);
         day_last_time.push((cur_day.clone(), prev_time.clone()));
@@ -1066,22 +1044,7 @@ pub fn run(store: &FutStore, cfg: &FutCfg) -> Result<FutSummary, String> {
         roll_events,
         roll_charged,
         unmodeled,
-        book,
     })
-}
-
-/// **组合名义额**（交易所口径，2026-11-02 交易口径统一 P5）：`Σ |手数 × 乘数 × 收盘价|`。
-///
-/// 为什么不能用「占用保证金 ÷ 保证金率」反推：保证金率是**合约级配置**，改一次配置
-/// 历史名义额就跟着变，且保证金率会被四舍五入 —— 名义额必须**从手数和价格直接算**。
-fn book_gross(pf: &PfFut, marks: &HashMap<String, f64>) -> f64 {
-    pf.positions
-        .iter()
-        .map(|(sym, p)| {
-            let mark = marks.get(sym).copied().unwrap_or(0.0);
-            sim_core::fut::notional(mark, p.total_lots(), p.spec.multiplier).abs()
-        })
-        .sum()
 }
 
 /// 规格表**费率缺档**的可读报错（`bad_args` 级：这是数据/输入问题，不是内部错误）。
@@ -1399,43 +1362,6 @@ mod tests {
         cfg.slippage_ticks = 0.0;
         let sum = run(&store, &cfg).expect("run");
         assert_eq!(sum.trades.len(), 1, "{:?}", sum.trades);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// **2026-11-02 交易口径统一 P5 判据（期货）**：产物必须有「敞口倍数 / 保证金占用」，
-    /// 且两个数是**从手数与价格直接算**的（不是拿保证金 ÷ 保证金率反推）。
-    ///
-    /// 构造：1 手、乘数 10、价 3000 ⇒ 名义 **30,000**；保证金率 10% ⇒ 占用 **3,000**；
-    /// 本金 100,000 ⇒ 敞口 ≈ **0.30**、保证金占用 ≈ **0.03**（相差 10× = 1/保证金率）。
-    /// **能变红**：把 `book_gross` 换成 `mg * 10.0`（用保证金反推名义）⇒ 只要保证金率被改，
-    /// 名义就跟着变；把 `observe` 删掉 ⇒ `n_obs=0`。
-    #[test]
-    fn book_reports_gross_and_margin_for_futures() {
-        let dir = tmpdir("fut_book");
-        let bars = [
-            "'T1.X','2026-10-13 09:00:00','20261013',3000.0,3010.0,2990.0,3000.0,10.0,true",
-            "'T1.X','2026-10-14 09:00:00','20261014',3000.0,3010.0,2990.0,3000.0,10.0,true",
-        ];
-        let dec = ["'T1.X','2026-10-13 09:00:00','buy',1,NULL,false,0"];
-        let (b, d, s) = fixture(&dir, &bars, &dec, &spec_row());
-        let store = FutStore::open(&b, &d, &s).expect("open");
-        let mut cfg = FutCfg::default();
-        cfg.capital = 100_000.0;
-        cfg.slippage_ticks = 0.0;
-        let sum = run(&store, &cfg).expect("run");
-        assert_eq!(sum.trades.len(), 1, "应有 1 笔成交：{:?}", sum.rejects);
-        assert!(sum.book.n_obs() >= 1, "交易日级采样至少 1 次");
-        let g = sum.book.gross_peak();
-        let m = sum.book.margin_peak();
-        assert!(
-            (0.28..0.33).contains(&g),
-            "名义 30,000 ÷ 权益 ≈100,000 ⇒ 敞口 ≈0.30，实际 {g}"
-        );
-        assert!(
-            (0.025..0.035).contains(&m),
-            "保证金 3,000 ÷ 权益 ≈100,000 ⇒ 占用 ≈0.03，实际 {m}"
-        );
-        assert!(g > m * 9.0, "10% 保证金率 ⇒ 敞口/占用 ≈10×（实际 {g}/{m}）");
         std::fs::remove_dir_all(&dir).ok();
     }
 

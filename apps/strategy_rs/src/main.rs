@@ -3114,25 +3114,6 @@ fn run_backtest_fut(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             },
             // 未建模清单由引擎给（口径近似必须显式回显）
             "unmodeled": s.unmodeled,
-            // **组合级敞口 / 保证金占用**（2026-11-02 交易口径统一 P5，与 A 股/加密同一类型）。
-            // 期货没有「整数杠杆」字段：杠杆 = 1 / 合约保证金率（逐品种，见 specs）。
-            "book": {
-                "basis": "exchange_fut",
-                "notional_price": "日末收盘（与 equity 同源）",
-                "denominator": "equity = 现金 + 占用保证金 + 浮盈",
-                "leverage_note": "期货杠杆 = 1 / 合约保证金率（逐品种），不是整数档位",
-                "margin_mode": "isolated",
-                "n_obs": s.book.n_obs() as u64,
-                "gross_peak": sim_core::fmt::round_n(s.book.gross_peak(), 6),
-                "gross_mean": sim_core::fmt::round_n(s.book.gross_mean(), 6),
-                "gross_peak_at": s.book.max_gross_at(),
-                "gross_peak_positions": s.book.max_gross_positions() as u64,
-                "margin_peak": sim_core::fmt::round_n(s.book.margin_peak(), 6),
-                "margin_mean": sim_core::fmt::round_n(s.book.margin_mean(), 6),
-                "margin_peak_at": s.book.max_margin_at(),
-                "margin_peak_positions": s.book.max_margin_positions() as u64,
-                "note": "两个峰值是**不同时刻**的读数 —— 不许拿 gross_peak ÷ 杠杆反推保证金占用",
-            },
         },
         "state": match &state_info {
             Some(si) => json!({
