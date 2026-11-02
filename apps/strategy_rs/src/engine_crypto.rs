@@ -3136,18 +3136,21 @@ fn execute(
             rules::MAX_LEVERAGE
         ));
     }
-    // 尺寸：**weight（目标权重）> frac（现金比例，作为保证金）> qty（直接数量）> size_fraction**。
+    // 尺寸（定仓）分派。**引擎只管"最后买多少"——和交易所一样收「标的 + 数量」。**
+    // 三条入口是同一件事的三种说法，全部归一到"数量"后走同一条执行路径：
     //
-    // 尺寸：**qty > weight > frac > size_fraction**（2026-11-02 交易口径统一 P2，全域同一优先级）。
+    // | 策略写的 | 引擎换算（用**成交价**，只有引擎知道） | 结果 |
+    // |:--|:--|:--|
+    // | `qty` | 直接用 | 数量 |
+    // | `frac` + `leverage` | 保证金 = **权益 × frac**；名义 = 保证金 × 杠杆；数量 = 名义 ÷ 成交价 | 数量 |
+    // | `weight` | 名义 = 权益 × weight × notional_lev；数量 = 名义 ÷ 成交价 | 数量 |
     //
-    // 🔴 改了什么：此前加密是 `weight > frac > qty`、A 股是 `qty > weight > frac` —— **两域相反**，
-    //    同一条决策跨域复用时仓位会静默不同（`lane_A_策略层.md` §3-②）。现在统一为
-    //    「**显式数量优先**」（最具体 > 最抽象），与 A 股一致；`frac` 的定义也统一为
-    //    **初始保证金占可用现金**（A 股 `leverage≡1` ⇒ 与旧语义逐位相同）。
-    //
-    // 行为影响：只有"同一条决策同时给了多列"时才变（此前 crypto 取 weight、现在取 qty）。
-    // 这类决策在产物里由 `stats.sizing_conflicts_n` 计数并在 stderr 播报，不静默。
-    // 单列决策的行为与改动前**逐字节相同**。
+    // 🔴 **老板 2026-11-02 裁决**：
+    // ① 策略层用「保证金 + 杠杆」表达（= `frac` + `leverage`），**引擎不动接受面**（多种说法照收）；
+    // ② `frac` 的基数是**账户权益**（不是可用现金）——旧行为"越买越少"已改；
+    // ③ 资金不够由账本拒单（`保证金不足`），**不许缩量**。
+    // 多列同时给只在本处按 `qty > weight > frac` 取值并计数（`sizing_conflicts_n`），
+    // 「多列就报错」由**策略层**负责（引擎不受影响）。
     let (margin_budget, explicit_qty) = match (d.qty, d.weight, d.frac) {
         (Some(n), _, _) => {
             if n <= 0 {
@@ -3160,9 +3163,25 @@ fn execute(
             if !(0.0 < f && f <= 1.0) {
                 return Err(format!("frac 非法（须在 (0,1]，实际 {f}）"));
             }
-            (pf.cash * f, None)
+            // 🔴 **基数 = 账户权益**（老板 2026-11-02 裁决 B）：
+            //    保证金 = 权益 × frac；名义 = 保证金 × 杠杆。
+            //    旧行为用**可用现金**（`pf.cash`）⇒ 越买越少、每笔比例漂移；
+            //    老板要的是"每笔都按账户规模的比例投"，所以基数换成 `pf.equity(&marks)`。
+            //    资金不够照样由 `PfCrypto::open` 拒单（保证金+手续费 > 可用现金），**不缩量**。
+            let eq = pf.equity(marks);
+            if !(eq.is_finite() && eq > 0.0) {
+                return Err(format!("净值非正（{eq}）⇒ 无法按「权益 × frac」定仓"));
+            }
+            (eq * f, None)
         }
-        (None, None, None) => (pf.cash * cfg.size_fraction, None),
+        (None, None, None) => {
+            // 没给定仓列 ⇒ 按默认系数，同样以**权益**为基数（与 frac 同一条口径）
+            let eq = pf.equity(marks);
+            if !(eq.is_finite() && eq > 0.0) {
+                return Err(format!("净值非正（{eq}）⇒ 无法按「权益 × 默认系数」定仓"));
+            }
+            (eq * cfg.size_fraction, None)
+        }
     };
     // 仓位上限：加仓不占新槽（与 A 股同语义）
     //
@@ -3215,9 +3234,8 @@ fn execute(
     let size = rules::round_size(size);
     if !(size.is_finite() && size > 0.0) {
         return Err(format!(
-            "资金不足：可用 {} × {} 不足最小下单量（价格 {}）",
-            group_fixed(pf.cash, 2),
-            d.frac.unwrap_or(cfg.size_fraction),
+            "资金不足：权益 × 系数（{}）不足最小下单量（价格 {}）",
+            group_fixed(margin_budget, 2),
             price
         ));
     }
@@ -4044,7 +4062,10 @@ mod tests {
         ];
         let (b, d) = fixture_reduce(&bars, &dec);
         let store = Store::open_ex(&b, &d, None).expect("open");
-        let s = run(&store, &cfg()).expect("run");
+        // 同上：默认定仓改按权益后 0.5×2 笔会撞资金闸；本用例验「无 reduce_only ⇒ 变加仓」
+        let mut c = cfg();
+        c.size_fraction = 0.4;
+        let s = run(&store, &c).expect("run");
         assert_eq!(s.trades.len(), 2, "{:?}", s.rejects);
         assert_eq!(s.trades[1].action, "increase", "第二条变成加仓");
         assert!(s.rejects.is_empty(), "{:?}", s.rejects);
@@ -4878,6 +4899,73 @@ mod tests {
         );
     }
 
+    /// **2026-11-02 老板裁决 A/B 的判据（加密）**：
+    ///
+    /// ① `frac` 的基数是**账户权益**（不是可用现金）—— 先开一笔把现金花掉，第二笔的
+    ///    保证金仍按权益算；
+    /// ② 资金不够 ⇒ **拒单**（`保证金不足`），**不缩量**。
+    ///
+    /// 构造：本金 10 万、价 100、杠杆 2。
+    /// · 第一笔 `weight=0.5` ⇒ 名义 5 万、保证金 2.5 万 ⇒ 现金剩 ~7.5 万、权益仍 ~10 万；
+    /// · 第二笔 `frac=0.4` ⇒ 保证金 = **权益 0.4×**（≈4 万，不是现金 0.4×≈3 万）
+    ///   ⇒ 名义 8 万 ⇒ 数量 800。
+    /// 若基数还是 `cash`，数量会是 ≈600 —— 本用例当场红。
+    #[test]
+    fn frac_base_is_equity_not_cash_and_insufficient_cash_rejects() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'ETHUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'ETHUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.5,NULL",
+            "'ETHUSDT','2026-10-01 00:00:00','buy',NULL,0.4",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight, frac", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.leverage = 2.0;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 2, "两笔都应成交：{:?}", s.rejects);
+        let eth = s
+            .trades
+            .iter()
+            .find(|t| t.symbol == "ETHUSDT")
+            .expect("ETH 应有成交");
+        // 保证金 = 权益(≈10万) × 0.4 ≈ 4 万 ⇒ 名义 8 万 ⇒ 数量 800
+        let notional = eth.size * eth.price;
+        assert!(
+            (notional - 80_000.0).abs() < 2_000.0,
+            "frac 基数应是权益：名义应 ≈8 万（现金口径会是 ≈6 万），实际 {notional}"
+        );
+    }
+
+    /// ② 资金不够 ⇒ 拒单，**不缩量**（老板 2026-11-02：「资金不够是要拒的」）。
+    #[test]
+    fn insufficient_cash_rejects_order_instead_of_shrinking() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',NULL,1.0"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight, frac", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 1_000.0; // 权益 1000；frac=1.0、杠杆 1 ⇒ 保证金 1000 + 手续费 > 现金
+        c.leverage = 1.0;
+        c.taker_rate = 0.0005;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 0, "资金不足不许成交：{:?}", s.trades);
+        assert!(
+            s.rejects.iter().any(|r| r.reason.contains("保证金不足")),
+            "必须拒单并点名「保证金不足」：{:?}",
+            s.rejects
+        );
+    }
+
     /// **每笔杠杆**（DEF-20261022-03 ②）：`leverage` 列覆盖全局 `--leverage`；
     /// 缺列时**回落全局**（两条路径的保证金相同 = 同一份现金预算，只有名义额不同）。
     #[test]
@@ -5656,7 +5744,11 @@ mod tests {
         ];
         let (b, d) = fixture(&bars, &dec);
         let store = Store::open_ex(&b, &d, None).expect("open");
-        let s = run(&store, &cfg()).expect("run");
+        // 默认定仓 = 权益 × size_fraction（2026-11-02 裁决 B）：0.5 两笔会把资金用满 ⇒ 第二笔被资金闸拒。
+        // 本用例验的是「各标的用自己那根 bar 的价」，不是定仓边界 ⇒ 系数降到 0.4。
+        let mut c = cfg();
+        c.size_fraction = 0.4;
+        let s = run(&store, &c).expect("run");
         assert_eq!(s.trades.len(), 2, "{:?}", s.rejects);
         for t in &s.trades {
             match t.symbol.as_str() {
@@ -5675,28 +5767,28 @@ mod tests {
         }
         // 数量按**各自的价格**自洽：名义额 = size×price 应落在自己的保证金预算内。
         // ⚠️ `size_fraction` 是「**当时可用现金**」的比例，不是初始资金的比例 ——
-        // 多标的共用同一现金池，BTC 先开仓后 ETH 的可用现金已减少（与 A 股引擎同语义）。
-        // 首版这里断言"ETH/BTC 数量比 = 100"，就是漏了这一层，断言当场判红。
+        // 各标的按**自己的**那份预算（= 权益 × size_fraction ≈ 4 万）开仓；第二笔的权益已被
+        // 第一笔的手续费压低几十块，所以判据留 100 元的容差。
+        // 关键判据是"价用对了"：BTC 0.5 个 × 8 万、ETH 50 个 × 800（串价会明显对不上）。
         for t in &s.trades {
             let notional = t.size * t.price;
             assert!(
-                notional > 0.0 && notional <= 50_000.0 + 1e-6,
-                "{} 名义额 {notional} 不应超过自己的保证金预算 50000",
+                (notional - 40_000.0).abs() < 100.0,
+                "{} 名义额 {notional} 应≈自己的预算 40000（权益 × 0.4）",
                 t.symbol
             );
         }
         let btc = s.trades.iter().find(|t| t.symbol == "BTCUSDT").unwrap();
         let eth = s.trades.iter().find(|t| t.symbol == "ETHUSDT").unwrap();
         assert!(
-            (btc.size - 50_000.0 / 80_000.0).abs() < 1e-6,
-            "BTC size={} 应为 50000/80000=0.625（现金池满额）",
+            (btc.size - 40_000.0 / 80_000.0).abs() < 1e-6,
+            "BTC size={} 应为 40000/80000=0.5",
             btc.size
         );
-        // ETH 在 BTC 之后成交 → 可用现金只剩约一半 → 名义额约 25000
         assert!(
-            (eth.size * eth.price - 24_987.5).abs() < 1.0,
-            "ETH 名义额={} 应约 24987.5（现金池已被 BTC 用掉一半）",
-            eth.size * eth.price
+            (eth.size - 40_000.0 / 800.0).abs() < 1.0,
+            "ETH size={} 应≈40000/800=50（若按 BTC 价算会是 0.5，串价一眼可见）",
+            eth.size
         );
     }
 
@@ -5973,9 +6065,12 @@ mod tests {
         c.funding_enabled = true;
         c.funding = Some(fund);
         c.leverage = 1.0;
+        // 默认定仓 = 权益 × size_fraction（2026-11-02 裁决 B）：0.5 两笔会用满资金 ⇒ 第二笔被拒；
+        // 本用例验的是「资金费按持仓结算」，不是定仓边界 ⇒ 系数 0.4（两笔共 80% 权益）。
+        c.size_fraction = 0.4;
         let s = run(&store, &c).expect("run");
         assert_eq!(s.trades.len(), 2, "{:?}", s.rejects);
-        // 两个标的都该被收：BTC 名义 ~50000、ETH 名义 ~25000（现金池先后）
+        // 两个标的都该被收：BTC 名义 ~40000、ETH 名义 ~40000（权益基数，各自独立）
         assert!(
             s.funding_paid > 0.0,
             "两个持仓都该付费，实得 {}",
