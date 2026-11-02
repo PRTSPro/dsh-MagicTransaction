@@ -93,12 +93,15 @@ def load_leg(fn: str, param_over: dict | None) -> tuple[str, dict, str]:
 
 
 def render(legs: list[dict], budget_scale: float = 0.85, max_positions: int = 10,
-           vol_target: float = 0.0, pd_brake: float = 0.0, pd_scale: float = 0.5) -> str:
+           vol_target: float = 0.0, pd_brake: float = 0.0, pd_scale: float = 0.5,
+           margin_frac: float | None = None, leverage_override: int | None = None) -> str:
     parts, metric_rows, warmup = [], [], 0
     for spec in legs:
         sql, cfg, sha = load_leg(spec["file"], None)
         p = cfg["params"]
         lev = float(p.get("leverage", p.get("lev", 1.0)))
+        if leverage_override is not None:      # 老板口径：杠杆是**旋钮**（整数），统一覆盖逐腿值
+            lev = float(leverage_override)
         warmup = max(warmup, int(p.get("bars_warmup_bars", 0) or 0))
         metric_rows.append({"leg": spec["leg"], "file": spec["file"], "sha256": sha[:16],
                             "budget": round(float(spec["budget"]) * budget_scale, 6), "leverage": lev, "prio": spec["prio"]})
@@ -109,11 +112,14 @@ def render(legs: list[dict], budget_scale: float = 0.85, max_positions: int = 10
 {sql}
     )""")
 
+    # 杠杆：给了 `--leverage` 就**统一覆盖**（老板口径：杠杆是整数旋钮）；否则沿用腿自己的逐行值
+    _LEV_EXPR = (f"{int(leverage_override)}" if leverage_override is not None
+                 else "coalesce(leverage, 1.0)")
     union = "\n    UNION ALL\n".join(
         f"""    SELECT '{r['leg']}' AS leg, ts_code, time, signal,
            CAST({r['budget']} AS DOUBLE) AS w_leg,
            CAST({r['prio']} + coalesce(prio, 0) AS DOUBLE) AS prio,
-           CAST(coalesce(leverage, 1.0) AS DOUBLE) AS leverage
+           CAST({_LEV_EXPR} AS DOUBLE) AS leverage
     FROM {r['leg']}_s""" for r in metric_rows)
 
     vt_sub = repr(float(vol_target))
@@ -195,11 +201,10 @@ def signals(ctx):
       --   引擎侧 `保证金 = 权益 × frac`、`名义 = 保证金 × 杠杆` ⇒ 名义/权益 = 原 w_leg×缩放。
       --   两种写法名义完全等价（`frac = w_leg_eff / leverage`），但**说人话**只需一个乘号。
       SELECT b.ts_code, b.time, b.signal,
-             b.w_leg
+             __MF__
                * CASE WHEN __VT__ > 0 AND v.vol IS NOT NULL AND v.vol > 0
                       THEN least(1.0, greatest(0.35, __VT__ / v.vol)) ELSE 1.0 END
                * CASE WHEN __PDB__ > 0 AND v.pdd IS NOT NULL AND v.pdd < -(__PDB__) THEN __PDS__ ELSE 1.0 END
-               / greatest(b.leverage, 1.0)
                AS frac,
              CAST(NULL AS DOUBLE) AS weight,
              b.prio, b.leverage
@@ -218,7 +223,9 @@ def signals(ctx):
     """
     return ctx.sql_signal(sql)
 '''
-    return (_out.replace("__VT__", vt_sub)
+    _mf = (f"CAST({float(margin_frac)} AS DOUBLE)" if margin_frac is not None
+           else "b.w_leg / greatest(b.leverage, 1.0)")
+    return (_out.replace("__MF__", _mf).replace("__VT__", vt_sub)
                  .replace("__PDB__", repr(float(pd_brake)))
                  .replace("__PDS__", repr(float(pd_scale))))
 
@@ -230,11 +237,17 @@ def main() -> int:
     ap.add_argument("--max-positions", type=int, default=10)
     ap.add_argument("--budget-scale", type=float, default=0.85, help="调度层预算缩放（把峰值名义压到 ≤1.0）")
     ap.add_argument("--check", action="store_true", help="只做漂移检测（rc=1 = 需重生成）")
+    ap.add_argument("--margin-frac", type=float, default=None,
+                    help="每腿保证金占权益比例（老板口径：先定投多少钱）——给了它就用 frac 定仓")
+    ap.add_argument("--leverage", type=int, default=None,
+                    help="统一交易所杠杆（整数旋钮）：名义 = 权益×frac×杠杆")
     ap.add_argument("--target", default=str(CRYPTO / "crypto_magic_r4.py"))
     a = ap.parse_args()
 
     pool = (ROOT / "工作区" / "Magic腿分析_20261101" / "_pool58.txt").read_text(encoding="utf-8").strip()
-    text = render(LEGS, a.budget_scale, a.max_positions, a.vol_target).replace("__VT__", str(a.vol_target)).replace("__POOL__", pool)
+    text = render(LEGS, a.budget_scale, a.max_positions, a.vol_target,
+                  margin_frac=a.margin_frac, leverage_override=a.leverage
+                  ).replace("__VT__", str(a.vol_target)).replace("__POOL__", pool)
 
     if a.check:
         tgt = Path(a.target)
