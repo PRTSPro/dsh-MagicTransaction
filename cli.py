@@ -100,7 +100,9 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
         · 加密成本/撮合：`--taker-rate` `--maker-rate` `--slippage` `--exit-fill`
           （成本敏感性 = 用同一策略换这几个值再跑一次，**不要**用 `strategy stress`：
           它重放走 `bars="lake2"`，**只支持 day 频**，5m 域直接 BadArgs）
-        · 杠杆/强平：`--leverage` `--notional-lev` `--leverage-brackets F` `--symbol-filters F`
+        · 杠杆/强平：`--leverage` `--leverage-brackets F` `--symbol-filters F`
+          （`--notional-lev` 已于 2026-11-02 **移除**：它不是杠杆，是 weight 的乘数；
+           要放大名义写 `weight`，或 `frac`+`leverage`）
           `--liq-fee-rate` `--liq-fee-fallback` `--maint-tiers` `--liq-partial`
           `--liq-partial-buffer` `--liq-trigger` `--liq-order|--liq-vs-fill-order`
           `--violent-bar-threshold`
@@ -1232,7 +1234,7 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         # 在 CLI 上**没有入口**（只能靠脚本直调 exe 或写死进策略），扫描脚本够不到。
         "--leverage": "", "--liq-fee-rate": "", "--maint-tiers": "", "--exit-fill": "",
         "--taker-rate": "", "--maker-rate": "", "--slippage": "",
-        "--notional-lev": "", "--leverage-brackets": "", "--symbol-filters": "",
+        "--notional-lev": "", "--leverage-brackets": "", "--symbol-filters": "",  # 前者已移除（只报错）
         "--liq-fee-fallback": "", "--liq-partial-buffer": "", "--liq-trigger": "",
         # 账户级闸（2026-11-02 交易口径统一 P3）：总名义÷净值 / Σ保证金÷净值。
         # 不传 = 不拦（存量 run 行为不变）；与实盘 risk.max_gross_ratio 同轴。
@@ -1476,8 +1478,14 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
                        ("--maint-tiers", "maint_tiers"), ("--exit-fill", "exit_fill")):
         if strs[_flag]:
             pl[_pk] = strs[_flag]
+    if strs["--notional-lev"]:
+        # 🔴 2026-11-02 移除（老板裁决 A）：它不是杠杆，是 weight 的乘数（混淆来源之一）
+        raise BadArgs(
+            "--notional-lev 已于 2026-11-02 **移除**：它不是杠杆，是 `weight` 的乘数。"
+            "  要放大名义：① `weight` 直接写目标倍数；② 或 `frac` + `leverage`"
+            "（保证金 = 权益 × frac，名义 = 保证金 × 杠杆）。")
     for _flag, _pk in (("--taker-rate", "taker_rate"), ("--maker-rate", "maker_rate"),
-                       ("--slippage", "slippage"), ("--notional-lev", "notional_lev"),
+                       ("--slippage", "slippage"),
                        ("--max-gross-ratio", "max_gross_ratio"),
                        ("--max-margin-ratio", "max_margin_ratio"),
                        ("--liq-partial-buffer", "liq_partial_buffer")):

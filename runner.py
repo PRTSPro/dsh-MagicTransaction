@@ -187,7 +187,8 @@ def check_sizing_params(strategy: Any) -> None:
       它**只决定保证金占用与强平距离**，永远不改名义额 ⇒ 想放大盈亏要调 `weight`（敞口）。
     · **只有加密域有这个概念**：A 股/ETF 是现货（`leverage ≡ 1`）；期货的杠杆由**合约保证金率**
       决定，不通过这个字段表达。别域写 `leverage≠1` ⇒ 直接拒跑（静默忽略会让人以为"我设了杠杆"）。
-    · `notional_lev ≤ leverage`：否则保证金占用 >100%（名义/杠杆 > 权益），实盘等于零缓冲。
+    · `notional_lev` **已移除**（2026-11-02，老板裁决 A）：它不是杠杆，是 `weight` 的乘数；
+      写了就 fail-closed，并提示改用 `weight` 或 `frac`+`leverage`。
     """
     _params = (getattr(strategy, "config", None) or {}).get("params") or {}
     _lev = _params.get("leverage")
@@ -201,7 +202,7 @@ def check_sizing_params(strategy: Any) -> None:
             raise BadArgs(
                 f"CONFIG.params.leverage={_levf:g} 非法：**交易所杠杆必须是正整数**"
                 f"（币安 POST /fapi/v1/leverage 只收整数 1..该合约上限）。"
-                f"想放大盈亏请调 `notional_lev`/`weight`（敞口），不是调这个字段。")
+                f"想放大盈亏请调 `weight`（敞口）或 `frac`+`leverage`，不是调这个字段。")
         # **域守卫（2026-11-02 交易口径统一 P2）**：`leverage` 是币安 USDⓈ-M 的**交易所字段**，
         # A 股/ETF（现货无杠杆）与期货（杠杆由保证金率决定，不叫这个字段）**没有这个量**。
         # 静默忽略会让人以为"我设了杠杆"，实盘却根本没这回事 —— 一律 fail-closed。
@@ -213,6 +214,15 @@ def check_sizing_params(strategy: Any) -> None:
                 f"这个字段（币安整数、逐 symbol 生效）。`{_dom}` 域没有杠杆概念 —— "
                 f"A 股/ETF 是现货（leverage≡1），期货的杠杆由**合约保证金率**决定、"
                 f"不通过这个字段表达。请删掉该参数（或写 1）。")
+    if _nlev is not None:
+        # 🔴 2026-11-02 移除（老板裁决 A）：`notional_lev` 名字里有 "lev" 却不是杠杆，
+        #    而是 `weight` 的乘数 —— 正是"杠杆"被搞混的第二来源。fail-closed（不静默忽略），
+        #    否则策略作者会以为自己设了杠杆，实际什么都没发生。
+        raise BadArgs(
+            f"CONFIG.params.notional_lev={_nlev!r} 已于 2026-11-02 **移除**：它不是杠杆，"
+            f"是 `weight` 的乘数（那个名字正是「杠杆」被搞混的来源之一）。"
+            f"要放大名义有两条路：① `weight` 直接写目标倍数（名义 = 权益 × weight）；"
+            f"② 或 `frac` + `leverage`（保证金 = 权益 × frac，名义 = 保证金 × 杠杆）。")
     if _lev is not None and _nlev is not None:
         try:
             if float(_nlev) > float(_lev) + 1e-9:
@@ -486,7 +496,7 @@ def run_to_parquet(
                 raise BadArgs(
                     f"决策里有 {_nbad} 行的 leverage 不是正整数（样例 {[r[0] for r in _sample]}）："
                     f"**交易所杠杆只能是整数**（币安 POST /fapi/v1/leverage 收 1..该合约上限的整数）。"
-                    f"要放大盈亏改 `notional_lev`/`weight`（敞口），别改这个字段。已删除产物 {out_path}")
+                    f"要放大盈亏改 `weight`（敞口）或 `frac`+`leverage`，别改这个字段。已删除产物 {out_path}")
     except duckdb.Error as e:
         raise BadArgs(f"全量信号链路执行失败：{e}") from e
     finally:

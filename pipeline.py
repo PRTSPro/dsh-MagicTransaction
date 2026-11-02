@@ -1644,25 +1644,15 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
 
         _nl_raw = _crypto_opt("notional_lev")
         if _nl_raw is not None:
-            try:
-                _nl = float(_nl_raw)
-            except (TypeError, ValueError):
-                raise BadArgs(f"notional_lev 须为数值，得到 {_nl_raw!r}") from None
-            if not (1.0 <= _nl <= 125.0):
-                raise BadArgs(f"notional_lev 须在 [1, 125]（名义倍数），得到 {_nl}")
-            # 🔴 **废弃通道**（2026-11-02 交易口径统一 P2）：`notional_lev` 与 `weight` 是
-            #    同一个量（目标名义 ÷ 权益）的两个乘数，两处都能调 = 口径分叉的温床。
-            #    现在改为"折叠进 weight"：新策略应直接写 `weight = 目标名义/权益`；
-            #    旧策略保持可跑（本开关**逐位不变**），但必须出声，避免新 run 继续用它。
-            if abs(_nl - 1.0) > 1e-12:
-                print(
-                    f"WARN: CONFIG.params.notional_lev={_nl:g} 已废弃（2026-11-02 交易口径统一）"
-                    f"—— 它是「目标名义÷权益」的第二个乘数，与 weight 同义。"
-                    f"请把 weight 直接写成目标名义/权益（等价 weight' = weight × {_nl:g}），"
-                    f"本 run 行为保持不变。",
-                    flush=True,
-                )
-            crypto_extra += ["--notional-lev", str(_nl)]
+            # 🔴 2026-11-02 移除（老板裁决 A）：`notional_lev` 不是杠杆，是 `weight` 的乘数
+            #    —— 正是「杠杆」这个词被搞混的第二来源。**fail-closed**（不静默忽略、也不静默折叠），
+            #    否则策略作者以为自己设了杠杆/放大了敞口，实际什么都没发生。
+            raise BadArgs(
+                f"CONFIG.params.notional_lev={_nl_raw!r} 已于 2026-11-02 **移除**：它不是杠杆，"
+                f"是 `weight` 的乘数。要放大名义有两条路："
+                f"① `weight` 直接写目标倍数（名义 = 权益 × weight）；"
+                f"② 或 `frac` + `leverage`（保证金 = 权益 × frac，名义 = 保证金 × 杠杆）。")
+
         # **账户级闸**（2026-11-02 交易口径统一 P3）：策略在 CONFIG.params 里声明上限，
         # 回测与实盘用同一根轴（总名义÷净值 / Σ保证金÷净值）。未声明 = 不拦（存量行为不变）。
         for _k, _flag in (("max_gross_ratio", "--max-gross-ratio"),

@@ -952,15 +952,12 @@ def main() -> int:
     expect_bad("加密 leverage=1.25 ⇒ 拒跑（交易所只收整数）",
                lambda: check_sizing_params(_Cfg(["crypto:BTCUSDT"], leverage=1.25)),
                "正整数")
-    expect_bad("notional_lev > leverage ⇒ 拒跑（保证金占用 >100%）",
+    # 🔴 2026-11-02 移除 `notional_lev`（老板裁决 A）：它不是杠杆，是 weight 的乘数。
+    #    fail-closed：写了就报错并给迁移指引（不许静默折叠、更不许静默忽略）。
+    expect_bad("notional_lev 已移除 ⇒ 拒跑（并给迁移指引）",
                lambda: check_sizing_params(
-                   _Cfg(["crypto:BTCUSDT"], leverage=2, notional_lev=3)),
-               "> leverage")
-    try:
-        check_sizing_params(_Cfg(["crypto:BTCUSDT"], leverage=2, notional_lev=1.5))
-        ok("加密 leverage=2 / notional_lev=1.5 ⇒ 放行", True)
-    except BadArgs as e:  # noqa: BLE001
-        ok("加密 leverage=2 / notional_lev=1.5 ⇒ 放行", False, str(e))
+                   _Cfg(["crypto:BTCUSDT"], leverage=2, notional_lev=1.5)),
+               "移除")
     try:
         check_sizing_params(_Cfg(["csi800_pit"], leverage=1))
         ok("A股显式写 leverage=1 ⇒ 放行（等价于无杠杆）", True)
