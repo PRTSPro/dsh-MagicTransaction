@@ -200,7 +200,18 @@ EXPECT_WIN_TASKS = {
     #    未提权时 fail-closed 退出 2、不做任何修改）。修法就一句话：以管理员跑一次它。
     "A-data 日更机械": "--phase ingest",
     "A-data 业务层派生": "--phase derive",
-    "A-data 加密机械": "--phase crypto",        # 每小时（24h 交易，滚动续跑）
+    # 🔴 **2026-11-02 老板令：「不再接受每小时更新，加密统一时间更新一整天」**
+    #    ⇒ 加密从"每小时滚动"改成"每天一次集中批处理"，且**必须有它自己的定时载体**：
+    #    ① `A-data 加密日批` = 每日 08:15 `--phase cryptobatch`（强制入口、不过闸）—— **主载体**
+    #    ② `A-data 加密机械` = 每日 11:15 / 15:15 `--phase crypto`（带闸）—— **只作重试兜底**
+    #    为什么必须单列一条（2026-11-02 实测事故）：改造后"每天一次"曾**只寄生在小时任务上**
+    #    （靠小时任务撞闸），而那天 08:25 一次 `--self-test` 把当天 6 次额度烧光 ⇒ 09/10/11 点
+    #    三轮全 0 步 ⇒ UTC 11-01 的原始层/事实层/业务层整天没落，最后人工现拉 7,310 个请求。
+    #    ⚠️ 本行在**载体装好之前会判红**（装配 = 管理员跑
+    #       `powershell -ExecutionPolicy Bypass -File scripts\v2\安装编排任务.ps1 -CryptoDaily`）
+    #       —— 那是如实反映"没有定时载体"，不是判据坏了。见 DEF-20261102-05。
+    "A-data 加密日批": "--phase cryptobatch",
+    "A-data 加密机械": "--phase crypto",        # 每日 11:15 / 15:15 两次带闸重试（旧：每小时）
     "A-data 期货机械": "--phase futures",
     "A-data 研报机械": "--phase research",
     "A-data 原始层补拉": "--phase rawbackfill",

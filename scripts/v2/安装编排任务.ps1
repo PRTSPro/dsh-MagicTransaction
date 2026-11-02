@@ -19,6 +19,7 @@ A-data :: 装配「异步更新」的两族常驻计划任务（2026-10-17 老�
     powershell -ExecutionPolicy Bypass -File E:\A-data\scripts\v2\安装编排任务.ps1
     powershell -ExecutionPolicy Bypass -File E:\A-data\scripts\v2\安装编排任务.ps1 -Enable
     powershell -ExecutionPolicy Bypass -File E:\A-data\scripts\v2\安装编排任务.ps1 -PoolsProbe
+    powershell -ExecutionPolicy Bypass -File E:\A-data\scripts\v2\安装编排任务.ps1 -CryptoDaily
     powershell -ExecutionPolicy Bypass -File E:\A-data\scripts\v2\安装编排任务.ps1 -Revert
 
 参数：
@@ -26,12 +27,16 @@ A-data :: 装配「异步更新」的两族常驻计划任务（2026-10-17 老�
     -Enable     装配后把这两条任务**启用**（缺省只装配、**保持原启用态** —— 迁移期间全库暂停中）
     -PoolsProbe 只改「A-data 月度池刷新」的**触发器**：每月日历日 1 日 → **每日 09:00 探测**
                 （2026-10-18 包 B / D-02 修：1 日非交易日会让整月静默跳过 —— 见下方该段注释）
+    -CryptoDaily 加密改「**每天一次集中批处理**」的载体（2026-11-02 老板令：「不再接受每小时更新」）：
+                ① 新建「A-data 加密日批」= **每日 08:15** `--phase cryptobatch`（强制入口、不过闸）；
+                ② 「A-data 加密机械」触发器从**每小时**改成 **11:15 / 15:15 两次带闸重试**
+                   （`--phase crypto`，只在「当天不齐 + 今日未试满 6 次」时才真跑）
     -Revert     回滚：把日更机械改回 `--phase main` 并删除「A-data 业务层派生」
 
 本文件 100% 保留脚本原文中的中文（UTF-8 with BOM），任务名逐字写死 —— 因为新建任务必须给名字，
 而"按 ASCII 前缀枚举再猜名字"在这里行不通（要建的任务还不存在）。
 #>
-param([switch]$DryRun, [switch]$Enable, [switch]$EnableAll, [switch]$Revert, [switch]$PoolsProbe)
+param([switch]$DryRun, [switch]$Enable, [switch]$EnableAll, [switch]$Revert, [switch]$PoolsProbe, [switch]$CryptoDaily)
 
 $ErrorActionPreference = 'Stop'
 
@@ -161,6 +166,61 @@ if ($EnableAll) {
         }
     }
     Show ("EnableAll done：{0} 条（共匹配 {1} 条）" -f $n, $all.Count)
+    exit 0
+}
+
+# ---- 加密：改成「每天一次集中批处理」的**载体**（2026-11-02 老板令）----------------
+# 老板原话：「每小时更新我已经删掉了，不再接受每小时更新。现在加密都是统一时间更新一整天的数据。」
+#
+# 🔴 为什么必须有这个开关（**这是 2026-11-02 白天那次事故的直接教训**）：
+#    2026-10-31 改成"每天一次集中批处理"之后，**唯一的唤醒载体仍然是那条每小时的
+#    `--phase crypto`（带闸入口）** —— 也就是说"每天一次"是**靠小时任务撞出来的**：
+#    小时任务每轮问一次闸，闸开（北京 ≥08:15 + 库里该日不齐 + 今日未试满 6 次）才真跑。
+#    后果（2026-11-02 实测）：
+#      · 08:25 一次 `--self-test` 把当天 6 次额度烧光（旧 `build_steps` 有副作用，
+#        已修：`crypto_batch_gate(commit=False)` + 自检 ⑬b'）；
+#      · 09:00/10:00/11:00 三轮全 0 步（闸判"今天已试 6 次"）⇒ **UTC 11-01 的原始层/事实层/
+#        业务层整天没落**，最后只能人工 `--phase cryptobatch` 现拉 7,310 个请求（81 分钟）。
+#    ⇒ 结论：**"每天一次"必须有自己的定时载体，不能寄生在小时任务上**。
+#      本开关 = ① 主载体（每天 08:15 强制跑整天）② 小时任务降级为**两次带闸重试**（11:15 / 15:15）。
+#
+# 时点为什么是 08:15：UTC 日 00:00 收线 = 北京 08:00，留 15 分钟让源侧分片全部非 partial
+#   （早于收线跑 = 拿到半截分片，回放侧 fail-closed）。
+# 重试为什么是 11:15 / 15:15：整轮实测 ~90 分钟（b0 取数 81 min + b1~b9 约 10 min）
+#   ⇒ 11:15 那次是"主载体失败后的第一次补救"，15:15 是"最后一次机会"（再晚就挤到 17:00 的 A 股链）。
+#   `--phase crypto` 带闸 ⇒ 当天已齐时 0 步、0.1s 退出，**不会每小时拉数据**。
+# 幂等：重复跑结果相同（任务存在则 UPDATE 动作+触发器）；不动别的任务。
+# 验证：
+#   · 管理员跑一次本开关 ⇒ 打印 CREATE/UPDATE + ENABLE；
+#   · `schtasks /query /tn "A-data 加密日批" /fo LIST /v` ⇒ Next Run Time = 次日 08:15；
+#   · `schtasks /query /tn "A-data 加密机械" /fo LIST /v` ⇒ Next Run Time = 今天/次日 11:15 或 15:15；
+#   · `%PY% E:\A-data\scripts\v2\质检\日更自动化体检.py` ⇒ ⑦ 列出两条任务、参数分别含
+#     `--phase cryptobatch` / `--phase crypto`；
+#   · 次日 08:15 后 `%PY% scripts\v2\日志.py list --command 日更机械 --limit 5` 应看到一条
+#     `phase=cryptobatch` 且跑满 10 步的台账。
+if ($CryptoDaily) {
+    $CRYPTO_RETRY = 'A-data 加密机械'   # 沿用旧名（触发器由每小时改成两次带闸重试）
+    $CRYPTO_DAILY = 'A-data 加密日批'   # 新增：每天一次集中批处理的主载体
+    $t0 = Get-ScheduledTask -TaskName $CRYPTO_DAILY -ErrorAction SilentlyContinue
+    $state0 = if ($t0) { "$($t0.State)" } else { '(任务不存在 —— 将新建)' }
+    Show ("加密载体 -> **每天一次集中批处理**：主载体『$CRYPTO_DAILY』每日 08:15 强制跑整天")
+    Show ("  主载体当前：State=$state0")
+    $trigDaily = New-ScheduledTaskTrigger -Daily -At '08:15'
+    Ensure-Task -Name $CRYPTO_DAILY -Arg "$ORCH --phase cryptobatch" -Trigger $trigDaily -Want:$true
+
+    Show ("  重试载体『$CRYPTO_RETRY』触发器：每小时 -> **每日 11:15 / 15:15 两次（带闸）**")
+    $trigR1 = New-ScheduledTaskTrigger -Daily -At '11:15'
+    $trigR2 = New-ScheduledTaskTrigger -Daily -At '15:15'
+    Ensure-Task -Name $CRYPTO_RETRY -Arg "$ORCH --phase crypto" -Trigger @($trigR1, $trigR2) -Want:$true
+
+    if (-not $DryRun) {
+        foreach ($n in @($CRYPTO_DAILY, $CRYPTO_RETRY)) {
+            $t1 = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue
+            $nx = (schtasks /query /tn $n /fo LIST /v | Select-String 'Next Run Time:') -join ''
+            Show ("  装配后：{0} State={1}{2}" -f $n, ('' + $t1.State), $nx)
+        }
+        Show "  判据：$PY scripts\v2\质检\日更自动化体检.py   （⑦ 两条任务 + 参数）"
+    }
     exit 0
 }
 

@@ -2148,7 +2148,8 @@ CRYPTO_BATCH_MIN_SYMBOLS = 500       # 库里该日 kline/1h 标的数 ≥ 它 �
 CRYPTO_BATCH_MAX_TRY = 6             # 同一天最多试 6 次（≈ 6 小时窗口），超了等下一天/人工
 
 
-def crypto_batch_gate(*, now=None, day: str | None = None) -> tuple[bool, str]:
+def crypto_batch_gate(*, now=None, day: str | None = None,
+                      commit: bool = False) -> tuple[bool, str]:
     """**加密批处理闸**（2026-10-31 老板令）：每小时被计划任务唤醒，只有"该跑"时才真跑。
 
     三道闸（全部通过才开）：
@@ -2189,14 +2190,19 @@ def crypto_batch_gate(*, now=None, day: str | None = None) -> tuple[bool, str]:
     if int(n) >= CRYPTO_BATCH_MIN_SYMBOLS:
         return False, f"{_day} 已齐（1h {n} 只 ≥ {CRYPTO_BATCH_MIN_SYMBOLS}）⇒ 跳过"
     # 开闸 ⇒ 记一次尝试（失败则下个小时再来，最多 6 次）
-    try:
-        CRYPTO_BATCH_TRY.parent.mkdir(parents=True, exist_ok=True)
-        CRYPTO_BATCH_TRY.write_text(json.dumps(
-            {"day": _day, "attempts": tries + 1, "at": _now.strftime("%Y-%m-%d %H:%M:%S")},
-            ensure_ascii=False), encoding="utf-8")
-    except Exception:                                            # noqa: BLE001
-        pass
-    return True, f"{_day} 缺（1h {n} 只 < {CRYPTO_BATCH_MIN_SYMBOLS}）⇒ 跑批处理（第 {tries + 1} 次）"
+    # 🔴 2026-11-02（DEF-20261102-05）：**只有真正要执行该 phase 时才记账**（`commit=True`）。
+    #    旧行为：建步骤/自检也会走这里 ⇒ 一次 `--self-test` 把当天 6 次额度烧光，
+    #    真跑全被"已试 6 次"挡在门外（实测 2026-11-02 08:25：attempts=6 而当天零次批处理）。
+    if commit:
+        try:
+            CRYPTO_BATCH_TRY.parent.mkdir(parents=True, exist_ok=True)
+            CRYPTO_BATCH_TRY.write_text(json.dumps(
+                {"day": _day, "attempts": tries + 1, "at": _now.strftime("%Y-%m-%d %H:%M:%S")},
+                ensure_ascii=False), encoding="utf-8")
+        except Exception:                                        # noqa: BLE001
+            pass
+    return True, (f"{_day} 缺（1h {n} 只 < {CRYPTO_BATCH_MIN_SYMBOLS}）⇒ "
+                  f"{'跑批处理（第 %d 次）' % (tries + 1) if commit else '可跑（仅探测，未记账）'}")
 
 
 def _crypto_fact_dir(dataset: str, freq: str | None) -> Path:
@@ -2267,11 +2273,19 @@ def _crypto_batch_steps() -> list:
     ]
 
 
-def build_steps(phase: str, day: str, today: str, *, gate: bool = True):
+def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
+                gate_commit: bool = False):
     """→ [(id, 名称, argv, deps, critical, timeout_s)]。
 
     命令一律抄自 `.agents\\skills\\data-cli\\references\\日更十步.md` 与各任务原提示词（不凭记忆写）。
     `day` = A 股交易日（YYYYMMDD）；`today` = 自然日（YYYY-MM-DD，研报按发布日推进）。
+
+    🔴 `gate_commit`（2026-11-02 修，DEF-20261102-05）：**建步骤本身不许有副作用**。
+    旧行为：`crypto` 分支里直接调 `crypto_batch_gate()`，而该函数**开闸时会写
+    `_state\\日更\\加密批处理_尝试.json`（attempts+1）**；而 `build_steps("crypto", …)` 在
+    `carrier_scripts()`、自检 ⑬/⑳ 组里会被反复调用（每次 1 次 gate 调用）⇒ **一次 `--self-test`
+    就能把当天 6 次额度烧光**，之后每小时的真跑全被闸挡在门外（2026-11-02 08:25 实测：attempts=6
+    而当天一次批处理都没跑）。⇒ 只有 `main()` 真正执行该 phase 时才传 `gate_commit=True`。
     """
     P = lambda *a: [PY, str(ROOT / "scripts" / "v2" / Path(*a))]           # noqa: E731
     Q = lambda *a: [PY, str(ROOT / "scripts" / "v2" / "质检" / Path(*a))]  # noqa: E731
@@ -2329,7 +2343,8 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True):
         #     · 关闸 ⇒ 返回空步（本轮 0 步、rc=0，台账只留一条 SKIP）。
         #   为什么这样更稳（实测）：每小时每轮 `未跑(预算)` 82~2,336 个单元，覆盖率靠运气
         #   （10-28 齐 522 / 10-29 只有 155~216 / 10-30 只有 200~215）；整日全档一次拉 = 确定性。
-        _ok, _why = (True, "强制（cryptobatch 入口）") if not gate else crypto_batch_gate()
+        _ok, _why = ((True, "强制（cryptobatch 入口）") if not gate
+                     else crypto_batch_gate(commit=gate_commit))
         print(f"  加密批处理闸：{'开' if _ok else '关'} —— {_why}", flush=True)
         if not _ok:
             return []
@@ -3174,6 +3189,34 @@ def _selftest() -> int:
         and any("--raw-only" in x[2] for x in _cst.values())
         and "--load-day" in " ".join(a for x in _cst.values() for a in x[2]),
         f"实得步={sorted(_cst)} 期望={_bst_ids}")
+    # ⑬b' **建步骤/自检不许有副作用**（2026-11-02 修，DEF-20261102-05）
+    #   为什么：`crypto_batch_gate()` 开闸时会写 attempts+1，而 `build_steps("crypto", …)` 在
+    #   `carrier_scripts()` 与自检 ⑬/⑳ 组里被**反复调用** ⇒ 一次 `--self-test` 就把当天
+    #   6 次额度烧光，之后每小时的真跑全被"已试 6 次"挡在门外
+    #   （2026-11-02 08:25 实测：attempts=6，而当天一次批处理都没跑 ⇒ 11-01 整天没入
+    #     库，只能靠人工 `--phase cryptobatch` 补）。
+    #   负例：把 `build_steps` 的 `gate_commit` 默认值改回 True，或让 gate 无条件记账 ⇒ 本条必红。
+    import tempfile as _tf
+    _orig_try = globals()["CRYPTO_BATCH_TRY"]
+    with _tf.TemporaryDirectory() as _td:
+        _probe = Path(_td) / "加密批处理_尝试.json"
+        _probe.write_text(json.dumps({"day": "2026-01-01", "attempts": 1}, ensure_ascii=False),
+                          encoding="utf-8")
+        try:
+            globals()["CRYPTO_BATCH_TRY"] = _probe
+            carrier_scripts()                                    # 内部遍历所有 phase
+            build_steps("crypto", "20260101", "2026-01-01")       # 默认 gate_commit=False
+            _a1 = json.loads(_probe.read_text(encoding="utf-8"))["attempts"]
+            crypto_batch_gate(now=datetime(2026, 11, 2, 9, 0), day="2026-01-01", commit=False)
+            _a2 = json.loads(_probe.read_text(encoding="utf-8"))["attempts"]
+            crypto_batch_gate(now=datetime(2026, 11, 2, 9, 0), day="2026-01-01", commit=True)
+            _a3 = json.loads(_probe.read_text(encoding="utf-8"))["attempts"]
+        finally:
+            globals()["CRYPTO_BATCH_TRY"] = _orig_try
+    chk("⑬b' **建步骤/自检不烧额度**：carrier_scripts()/build_steps(crypto) 不动 attempts，"
+        "只有 commit=True 才 +1（旧行为一次 self-test 烧光当天 6 次 ⇒ 真跑全被闸挡）",
+        _a1 == 1 and _a2 == 1 and _a3 == 2,
+        f"carrier+build_steps 后={_a1}（应 1）/ commit=False 后={_a2}（应 1）/ commit=True 后={_a3}（应 2）")
     _nst = {s[0]: s for s in build_steps("cryptonight", "20260101", "2026-01-01")}
     chk("⑬c cryptonight 四段齐备（n0=事实层 / n1=入库 / n2=归档源 / n3=质检 / n4=维护）",
         all(k in _nst for k in ("n0", "n1", "n2", "n3", "n4"))
@@ -4379,7 +4422,7 @@ def main() -> int:
             return 0
         print(f"  月度守卫：{_pwhy}", flush=True)
 
-    steps = build_steps(a.phase, day, today)
+    steps = build_steps(a.phase, day, today, gate_commit=True)
     only = set((a.only or "").split(",")) - {""}
     skip = set((a.skip or "").split(",")) - {""}
 

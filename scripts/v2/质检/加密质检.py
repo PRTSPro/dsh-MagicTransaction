@@ -1921,24 +1921,29 @@ def c13_c1_progress(rep: Report, *, rounds: int = C13_ROUNDS, stall: int = C13_S
         f"{'' if r['has_c1'] else '(无c1:' + (r['verdict'] or '?') + ')'}"
         f" files={r['files']} rows={r['rows']} defer={r['deferred']} {r['elapsed_s']:.0f}s"
         for r in allr[-4:])
-    # ── 🆕 新架构前置分支：闸关（0 步 + verdict=PASS）不是"没推进"，要看库内该日齐不齐 ──────
-    #    ⚠️ **0 步有两种含义，必须分开判**（2026-11-01 实测 C13⑦ 因此变红）：
-    #      · **闸关** = `verdict=PASS` + `steps=[]` + `busy=[]`（`--phase crypto` 三道闸不过 ⇒ 0 步 rc=0）；
-    #      · **撞锁/让路** = `verdict` 是 `SKIP(busy)` 等 + `busy` 非空 —— 那是真"没推进"，照旧判红。
-    #    两者混为一谈就会把"闸关"洗成"正常"（放宽）或把"闸关"判成"故障"（恒红）。
+    # ── 🆕 新架构前置分支：**最近 N 轮一个 c1 步都没有** ⇒ 判「库内该日齐不齐」──────────
+    #    ⚠️ 0 步有**两种**来源，新架构下**都**不能当"没推进"的证据：
+    #      · **闸关** = `verdict=PASS` + `steps=[]`（`--phase crypto` 三道闸不过 ⇒ 0 步 rc=0）；
+    #      · **让路** = `verdict=SKIP(busy)` —— 批处理正持 crypto 锁时，小时任务**必然**让路。
+    #        🔴 2026-11-02 实测（DEF-20261102-06）：11:19–13:08 的 `--phase cryptobatch` 让 12:04 那轮
+    #        记成 `SKIP(busy)`，旧前置分支要求"全是 0 步 PASS" ⇒ 条件不成立 ⇒ 掉进旧分支判
+    #        「连续 3 轮根本没跑 c1 ⇒ 小时链没在推进」——而那一刻 11-01 的 K 线 522 只**已经齐了**。
+    #        ⇒ 判据改成问**真问题**（库内该日齐不齐），而不是"c1 跑没跑"这种形态代理。
+    #    ⚠️ 这不放宽：只要该日不齐，照样 FAIL（下一支）；只有"真的跑过 c1"的轮次才回到推进量判据。
     tail_rounds = allr[-stall:]
-    gate_rounds = [r for r in tail_rounds
-                   if r.get("steps_n") == 0 and (r.get("verdict") or "") == "PASS"]
-    if tail_rounds and len(gate_rounds) == len(tail_rounds):
+    no_c1_rounds = [r for r in tail_rounds if r.get("steps_n") == 0]
+    if tail_rounds and len(no_c1_rounds) == len(tail_rounds):
+        _n_busy = sum(1 for r in no_c1_rounds if (r.get("verdict") or "") != "PASS")
+        _kind = f"闸关/让路（其中让路 {_n_busy} 轮）" if _n_busy else "批处理闸关（0 步 PASS）"
         gs = gate_state if gate_state is not None else crypto_batch_state()
         if gs.get("ok"):
             rep.add("C13", "日更 c1 推进量", "PASS",
-                    f"最近 {len(tail_rounds)} 轮全是**批处理闸关（0 步 PASS）**，且库内该日已齐"
+                    f"最近 {len(tail_rounds)} 轮**都没有 c1 步**（{_kind}），且库内该日已齐"
                     f"（{gs.get('day')} 1h {gs.get('n')} 只 ≥ {gs.get('min')}）"
-                    f"⇒ 新架构内的正常跳过｜{det}")
+                    f"⇒ 新架构内的正常形态｜{det}")
         else:
             rep.add("C13", "日更 c1 推进量", "FAIL",
-                    f"最近 {len(tail_rounds)} 轮全是**闸关（0 步 PASS）**，但**库内该日不齐**"
+                    f"最近 {len(tail_rounds)} 轮**都没有 c1 步**（{_kind}），但**库内该日不齐**"
                     f"（{gs.get('day')} 1h {gs.get('n')} 只 < {gs.get('min')}）"
                     f"⇒ 闸的数据判据坏了（该开不开），批处理日永远补不上｜{det}"
                     f"｜处置：核对 `日更机械.py::crypto_batch_gate` 的数据闸读的库/字段")
@@ -3760,9 +3765,11 @@ def _selftest_c13_cases() -> list:
                   s6 == "WARN" and "存量" in d6, f"{s6}｜{d6[:120]}"))
     s7, d7 = _run(_mk([("07:00", 0, 0, 0, 2412.8, False),
                        ("08:00", 0, 0, 0, 2413.2, False),
-                       ("09:00", 0, 0, 0, 2414.0, False)]))
-    cases.append(("C13⑦ 连续 3 轮**根本没跑 c1**（撞锁 busy 台账）⇒ FAIL（不许当稳态）",
-                  s7 == "FAIL", f"{s7}｜{d7[:120]}"))
+                       ("09:00", 0, 0, 0, 2414.0, False)]),
+                  gate_state={"day": "2026-10-31", "n": 155, "min": 500, "ok": False})
+    cases.append(("C13⑦ 连续 3 轮**根本没跑 c1**（撞锁 busy 台账）+ **库内该日不齐** ⇒ FAIL"
+                  "（不许当稳态；2026-11-02 改：只看「跑没跑」会误伤批处理窗口内的让路，故改问库内齐不齐）",
+                  s7 == "FAIL" and "不齐" in d7, f"{s7}｜{d7[:120]}"))
     cases.append((f"C13⑧ 阈值没被放宽（单轮上限 {C13_ROUND_MAX_S:.0f}s / 连续 {C13_STALL} 轮）",
                   C13_ROUND_MAX_S <= 1800.0 and C13_STALL <= 3,
                   f"max_round={C13_ROUND_MAX_S}s stall={C13_STALL}"))
@@ -3772,18 +3779,28 @@ def _selftest_c13_cases() -> list:
     s9, d9 = _run(_mk0(["2026-11-01T00:00:03", "2026-11-01T01:00:03", "2026-11-01T02:00:03"]),
                   gate_state={"day": "2026-10-31", "n": 522, "min": 500, "ok": True})
     cases.append(("C13⑨ **闸关 3 轮（0 步）+ 库内该日已齐 ⇒ PASS**（旧口径此处 FAIL ⇒ 恒红）",
-                  s9 == "PASS" and "正常跳过" in d9, f"{s9}｜{d9[:140]}"))
+                  s9 == "PASS" and "正常" in d9, f"{s9}｜{d9[:140]}"))
     s10, d10 = _run(_mk0(["2026-11-01T00:00:03", "2026-11-01T01:00:03", "2026-11-01T02:00:03"]),
                     gate_state={"day": "2026-10-31", "n": 155, "min": 500, "ok": False})
     cases.append(("C13⑩ **闸关 3 轮但库内该日不齐 ⇒ FAIL**（闸的数据判据坏了，比旧口径更准）",
                   s10 == "FAIL" and "不齐" in d10, f"{s10}｜{d10[:140]}"))
-    # ⑪ **0 步的第二种含义**：撞锁/让路（verdict=SKIP(busy)）—— 不许被"闸关"分支洗成正常。
-    #    负例化身：把闸关分支的条件从「steps_n==0 且 verdict==PASS」放宽成「steps_n==0」⇒ 本条必红。
+    # ⑪ **0 步的第二种含义：让路（verdict=SKIP(busy)）** —— 2026-11-02 改判（DEF-20261102-06）。
+    #    旧口径（2026-11-01 写）：让路 ⇒ 一律 FAIL（"小时链没在推进"）。那时小时任务**是**数据载体。
+    #    新架构（2026-10-31 起）：数据载体是每日 `--phase cryptobatch`，小时任务只是**闸的探针**
+    #    ⇒ 批处理持锁期间它**必然**让路（2026-11-02 实测 11:19–13:08 批处理让 12:04 那轮记 SKIP(busy)），
+    #    此时判"没推进"是**误报**。⇒ 改问真问题：**库内该日齐不齐**。
+    #    负例化身：把分支改成「steps_n==0 ⇒ 一律 PASS（不看库内）」⇒ ⑪b 必红。
     s11, d11 = _run(_mk0(["2026-11-01T00:00:03", "2026-11-01T01:00:03", "2026-11-01T02:00:03"],
                          verdict="SKIP(busy)"),
                     gate_state={"day": "2026-10-31", "n": 522, "min": 500, "ok": True})
-    cases.append(("C13⑪ 0 步但 verdict=SKIP(busy)（撞锁让路）⇒ **FAIL**（不许当闸关洗绿）",
-                  s11 == "FAIL", f"{s11}｜{d11[:140]}"))
+    cases.append(("C13⑪ 3 轮都让路（SKIP(busy)）+ **库内该日已齐 ⇒ PASS**"
+                  "（批处理持锁期间小时探针必然让路；旧口径此处 FAIL = 误报）",
+                  s11 == "PASS" and "让路" in d11, f"{s11}｜{d11[:140]}"))
+    s11b, d11b = _run(_mk0(["2026-11-01T00:00:03", "2026-11-01T01:00:03", "2026-11-01T02:00:03"],
+                           verdict="SKIP(busy)"),
+                      gate_state={"day": "2026-10-31", "n": 155, "min": 500, "ok": False})
+    cases.append(("C13⑪b 3 轮都让路但**库内该日不齐 ⇒ FAIL**（真没数据，不许当让路洗绿）",
+                  s11b == "FAIL" and "不齐" in d11b, f"{s11b}｜{d11b[:140]}"))
     return cases
 
 
