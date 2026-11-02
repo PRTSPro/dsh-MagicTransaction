@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-11-01",
+ "seeded_at": "2026-11-02",
  "entries": {
   "0c3b3ffb5923": {
    "title": "已知陷阱（历史踩过，勿重蹈）",
@@ -2830,6 +2830,36 @@
    "judge": "apps/live_crypto/tests/test_magic_lock.py::main",
    "review_due": "2027-03-01",
    "note": "同批回归还有 apps/live_crypto/tests/test_deploy_round_gate.py（部署首轮成功闸，15 例）；两者都焊进 docker/Dockerfile.crypto 构建冒烟。调度器不再为 magic 持同 key 锁（intraday 不对称保留）；LOCK_HELD 返回体补 env/exec_on 且 main() 一律 .get()；部署后等「新 rc=0 + 轮明细末行 md5 变」不过则自动回滚"
+  },
+  "c137cecba7d2": {
+   "title": "门禁在跑时手动跑回测/产物生成 ⇒ 「产物区未被污染」必红（2026-11-02 踩）",
+   "line": 2787,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-02",
+   "note": null
+  },
+  "c6e8ad531543": {
+   "title": "`产物区未被污染：跑完 报告\\回测 递归目录集不变` —— 新增 `crypto_magic_r4\\<时间戳>_…`；",
+   "line": 2790,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-02",
+   "note": null
+  },
+  "895b86a024fb": {
+   "title": "`中间件区未被污染：… 工作区\\回测\\runs 一级目录集不变` —— 新增 `<策略名>_<时间戳>`。",
+   "line": 2791,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-02",
+   "note": null
   }
  }
 }
