@@ -217,6 +217,7 @@ class FakeClient:
         self.step = step
         self.orders: list[dict] = []
         self.levers: dict[str, int] = {}
+        self.margin_types: dict[str, str] = {}
         self._n = 0
 
     def _px(self, symbol: str) -> float:
@@ -243,6 +244,11 @@ class FakeClient:
     def set_leverage(self, symbol: str, leverage: int) -> dict:
         self.levers[symbol] = leverage
         return {"leverage": leverage}
+
+    def set_margin_type(self, symbol: str, margin_type: str) -> dict:
+        """2026-11-02 P4：executor 会逐标的设 ISOLATED 并回读确认（假交易所照做）。"""
+        self.margin_types[symbol] = str(margin_type).upper()
+        return {"symbol": symbol, "marginType": str(margin_type).upper()}
 
     def place_order(self, *, symbol: str, side: str, order_type: str = "MARKET",
                     new_client_order_id: str | None = None, quantity=None,

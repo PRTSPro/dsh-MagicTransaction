@@ -575,7 +575,13 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         #    这里只补数据，让"改不改、怎么改"有据可依。
         out["exec"] = {"planned": sum(1 for p in plans if p.get("action") == "order"),
                        "summary": r.summary(), "placed": r.placed,
-                       "rejected": r.rejected, "failed": r.failed, "skipped": r.skipped}
+                       "rejected": r.rejected, "failed": r.failed, "skipped": r.skipped,
+                       # 2026-11-02 P4（缺陷单 20261102-01）：有标的不是逐仓 ⇒ 单全拒 + 整轮失败
+                       "margin_blocked": bool(r.margin_blocked)}
+        if r.margin_blocked:
+            # 验收项②：全仓账户下单必须 rc≠0 —— 不许"拒了单还报绿"
+            out.update(ok=False, code="MARGIN_MODE_NOT_ISOLATED",
+                       reason="有标的保证金模式不是逐仓（回测按逐仓建模）⇒ 该标的单全拒")
     else:
         out["exec"] = {"note": "ADATA_CRYPTO_EXEC != on ⇒ 本轮不下单（只对账）"}
 

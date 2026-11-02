@@ -102,6 +102,12 @@ def _make_client(equity: float, pretend: dict[str, float] | None = None,
             rec["leverage"].append({"symbol": symbol, "leverage": int(leverage)})
             return {"symbol": symbol, "leverage": int(leverage)}
 
+        def set_margin_type(self, symbol, margin_type):    # noqa: D102
+            # 2026-11-02 P4：executor 逐标的设 ISOLATED 并回读确认
+            rec.setdefault("margin_types", []).append(
+                {"symbol": symbol, "marginType": str(margin_type).upper()})
+            return {"symbol": symbol, "marginType": str(margin_type).upper()}
+
         def cancel_order(self, **kw):                      # noqa: D102
             rec["blocked"].append({"method": "DELETE", "path": "/fapi/v1/order"})
             raise AssertionError("live_dryrun: 不许撤单")

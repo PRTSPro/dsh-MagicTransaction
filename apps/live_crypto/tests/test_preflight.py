@@ -67,6 +67,13 @@ def mkstate(d: Path, *, bar_lag_bars: int = 0, rec_age_s: float = 0.0,
         (d / "reconcile.json").write_text(json.dumps(
             {"zero_anomaly": zero, "verdict": "ZERO_ANOMALY" if zero else "ANOMALIES_FOUND",
              "n_anomalies": 0 if zero else 2, "ts": ts}), encoding="utf-8")
+    # 2026-11-02 P4：保证金模式快照（`execute` 每轮回读后落盘）—— 缺它 ⇒ P11 = unknown，
+    # 而 unknown 会把 verdict 压成 unknown。正常状态目录里必须有这份（真实运行每轮都写）。
+    (d / "margin_mode.json").write_text(json.dumps({
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ts_ms": now,
+        "mode_by_symbol": {"BTCUSDT": "isolated", "ETHUSDT": "isolated"},
+        "bad": [], "isolated_all": True}), encoding="utf-8")
     return d
 
 
@@ -493,6 +500,41 @@ def test_cache_mismatch():
         td.cleanup()
 
 
+def test_margin_mode() -> None:
+    """P11 保证金模式（2026-11-02 P4，缺陷单 20261102-01）。
+
+    判据：① 没有快照 ⇒ unknown（**不许当绿**）；② 快照里 bad 非空 ⇒ blocked 且**点名**；
+    ③ 全 isolated 且新鲜 ⇒ ok 且逐标的打印；④ 快照太旧 ⇒ unknown（历史事实不等于现在）。
+    """
+    import tempfile as _tf
+
+    print("=== L 保证金模式（P4）===")
+    with _tf.TemporaryDirectory() as d:
+        st = Path(d)
+        r = P.check_margin_mode(st, int(time.time() * 1000))
+        chk("L1 无快照 ⇒ unknown（不当绿）", r["state"], "unknown")
+        (st / "margin_mode.json").write_text(json.dumps({
+            "ts_ms": int(time.time() * 1000),
+            "mode_by_symbol": {"BTCUSDT": "cross", "ETHUSDT": "isolated"},
+            "bad": ["BTCUSDT"]}), encoding="utf-8")
+        r = P.check_margin_mode(st, int(time.time() * 1000))
+        chk("L2 有标的是 cross ⇒ blocked", r["state"], "blocked")
+        chk("L3 blocked 文案点名该标的", "BTCUSDT" in r["detail"], True)
+        (st / "margin_mode.json").write_text(json.dumps({
+            "ts_ms": int(time.time() * 1000),
+            "mode_by_symbol": {"BTCUSDT": "isolated", "ETHUSDT": "isolated"},
+            "bad": []}), encoding="utf-8")
+        r = P.check_margin_mode(st, int(time.time() * 1000))
+        chk("L4 全 isolated ⇒ ok", r["state"], "ok")
+        chk("L5 逐标的模式被打印出来",
+            "BTCUSDT=isolated" in r["detail"] and "ETHUSDT=isolated" in r["detail"], True)
+        (st / "margin_mode.json").write_text(json.dumps({
+            "ts_ms": int(time.time() * 1000) - int(P.MARGIN_MODE_STALE_S * 1000) - 60_000,
+            "mode_by_symbol": {"BTCUSDT": "isolated"}, "bad": []}), encoding="utf-8")
+        r = P.check_margin_mode(st, int(time.time() * 1000))
+        chk("L6 快照过旧 ⇒ unknown（历史不冒充现在）", r["state"], "unknown")
+
+
 def main() -> int:
     test_tradable()
     test_blockers()
@@ -505,6 +547,7 @@ def main() -> int:
     test_rounds()
     test_orders_today()
     test_cache_mismatch()
+    test_margin_mode()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 

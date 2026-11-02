@@ -1332,6 +1332,34 @@ class UmClient(HttpClient):
         return self._request("POST", "/fapi/v1/leverage",
                              [("symbol", symbol), ("leverage", int(leverage))])
 
+    def set_margin_type(self, symbol: str, margin_type: str) -> dict:
+        """`POST /fapi/v1/marginType` —— 设该 symbol 的保证金模式（`ISOLATED` / `CROSSED`）。
+
+        ## 为什么必须有它（2026-11-02 交易口径统一 P4，缺陷单 20261102-01）
+
+        回测按**逐仓**建模（`engine_crypto.rs` 的强平判据与 `liq_forfeit_margin` 都是逐仓语义），
+        而本仓此前**一处都没有调用** `/fapi/v1/marginType` ⇒ 下单后完全继承交易所既有设置
+        （开户默认 CROSSED）⇒ 回测的强平/亏损读数与实盘不是一个形状。
+
+        ## 语义细节（官方文档，写进代码免得再查）
+
+        · `ISOLATED` = 逐仓（每仓独立钱包，单仓爆仓不传染）；
+        · **有持仓或挂单时改不了** ⇒ 调用失败是**正常可能**，调用方必须用
+          "回读 `positionRisk.marginType`"确认，而不是信本次调用的返回值；
+        · `-4046 NO_NEED_TO_CHANGE_MARGIN_TYPE` = **已经是目标模式** ⇒ 按**成功**处理
+          （只识别这一个码，其余错误照旧 fail-closed）。
+        """
+        mt = str(margin_type).strip().upper()
+        if mt not in ("ISOLATED", "CROSSED"):
+            raise UmConfigError(f"marginType 只能是 ISOLATED / CROSSED（收到 {margin_type!r}）")
+        try:
+            return self._request("POST", "/fapi/v1/marginType",
+                                 [("symbol", symbol), ("marginType", mt)])
+        except UmApiError as e:
+            if getattr(e, "code", None) == -4046:   # 已经是目标模式
+                return {"symbol": symbol, "marginType": mt, "noop": True}
+            raise
+
 
 # ---------------------------------------------------------------- 小工具
 

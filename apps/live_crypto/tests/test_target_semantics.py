@@ -251,6 +251,7 @@ class _FakeClient:
         self.placed: list[dict] = []
         self.equity = float(equity)
         self._next_id = 1000
+        self.margin_types: dict[str, str] = {}   # 2026-11-02 P4
 
     def account(self):
         return {"totalMarginBalance": str(self.equity), "totalWalletBalance": str(self.equity),
@@ -261,6 +262,11 @@ class _FakeClient:
 
     def set_leverage(self, symbol, lev):
         return {"leverage": lev}
+
+    def set_margin_type(self, symbol, margin_type):
+        """2026-11-02 P4：executor 逐标的设 ISOLATED（假交易所照做并留记录）。"""
+        self.margin_types[symbol] = str(margin_type).upper()
+        return {"symbol": symbol, "marginType": str(margin_type).upper()}
 
     def symbol_info(self, symbol):
         return {"symbol": symbol,

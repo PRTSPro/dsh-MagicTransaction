@@ -55,6 +55,7 @@ class FakeClient:
         self._positions = positions or []
         self.orders: list[dict] = []          # place_order 的实参（要断言的原始证据）
         self.leveraged: list[tuple] = []
+        self.margin_types: dict[str, str] = {}   # 2026-11-02 P4：executor 会设 ISOLATED
         self.ticker_px = "60000"
         self._id = 9000
 
@@ -86,6 +87,11 @@ class FakeClient:
     def set_leverage(self, symbol, leverage):
         self.leveraged.append((symbol, int(leverage)))
         return {"symbol": symbol, "leverage": int(leverage)}
+
+    def set_margin_type(self, symbol, margin_type):
+        """2026-11-02 P4：executor 逐标的设 ISOLATED 并回读 `positionRisk.marginType`。"""
+        self.margin_types[symbol] = str(margin_type).upper()
+        return {"symbol": symbol, "marginType": str(margin_type).upper()}
 
     def symbol_info(self, symbol, *, refresh: bool = False):
         return {"symbol": symbol,

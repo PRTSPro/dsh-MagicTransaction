@@ -78,6 +78,8 @@ class FakeClient:
         self.step = step
         self.px = px
         self.orders: list[dict] = []
+        #: 2026-11-02 P4：`set_margin_type` 的记录（executor 会逐标的设 ISOLATED 并回读）
+        self.margin_types: dict[str, str] = {}
 
     def account(self) -> dict:
         return {"totalMarginBalance": self.equity, "totalWalletBalance": self.equity,
@@ -94,6 +96,11 @@ class FakeClient:
 
     def set_leverage(self, symbol: str, leverage: int) -> dict:
         return {"leverage": leverage}
+
+    def set_margin_type(self, symbol: str, margin_type: str) -> dict:
+        """2026-11-02 P4：executor 逐标的设 ISOLATED，再回读 `positionRisk.marginType` 确认。"""
+        self.margin_types[symbol] = str(margin_type).upper()
+        return {"symbol": symbol, "marginType": str(margin_type).upper()}
 
     def place_order(self, *, symbol: str, side: str, quantity=None,
                     reduce_only: bool | None = None, **kw) -> _PlaceRes:
@@ -122,8 +129,8 @@ class FakeLedger:
     def record_order_result(self, cid, exch_id, status, raw, **kw) -> None:
         self.results.append({"cid": cid, "status": status})
 
-    def record_risk(self, code, symbol, side, notional, detail=None) -> None:
-        self.risks.append({"code": code, "symbol": symbol})
+    def record_risk(self, code, symbol, side, notional, detail=None, dry=False) -> None:
+        self.risks.append({"code": code, "symbol": symbol, "dry": bool(dry)})
 
 
 # ─────────────────────────── 台账历史遗留判据（DEF-20261031-07 ④） ───────────────────────────
@@ -482,10 +489,60 @@ def test_reconcile_detail_parsable() -> None:
           f"verdict={parsed.get('verdict')} trunc={parsed.get('_truncated')}")
 
 
+# ─────────────────── 保证金模式（2026-11-02 P4，缺陷单 20261102-01）───────────────────
+def test_margin_mode_enforcement() -> None:
+    """实盘必须是**逐仓**（回测按逐仓建模），且**回读为准**、不信设置调用返回值。
+
+    判据（改回去必红）：
+    · 交易所回读 `cross` ⇒ 该标的订单**必须拒**（`MARGIN_MODE`），一单都不发；
+    · 回读 `isolated` ⇒ 照发；
+    · 读不到（新标的无持仓行）但本次设置调用成功 ⇒ 放行（不以"读不到"当全仓）；
+    · 每个要下单的标的都必须**调用过** `set_margin_type(..., "ISOLATED")`。
+    """
+    print("\n[保证金模式 = 逐仓（P4）]")
+    limits = risk.RiskLimits()
+    allowed = frozenset({"X"})
+
+    # ① 交易所是 cross ⇒ 必须拒单
+    cli = FakeClient(positions=[{"symbol": "X", "positionAmt": "900",
+                                 "markPrice": "1.0", "marginType": "cross"}])
+    led = FakeLedger()
+    res = executor.execute(_plans_sell(800.0), client=cli, ledger=led,
+                           limits=limits, utc_date="2026-11-01",
+                           allowed_symbols=allowed, round_tag="M1")
+    codes = [r.get("code") for r in res.rejected]
+    check("cross_margin_rejects_order", not cli.orders and "MARGIN_MODE" in codes,
+          f"orders={cli.orders} rejected={res.rejected}")
+    check("isolated_was_requested", cli.margin_types.get("X") == "ISOLATED",
+          f"margin_types={cli.margin_types}")
+
+    # ② 交易所已是 isolated ⇒ 照发
+    cli = FakeClient(positions=[{"symbol": "X", "positionAmt": "900",
+                                 "markPrice": "1.0", "marginType": "isolated"}])
+    led = FakeLedger()
+    res = executor.execute(_plans_sell(800.0), client=cli, ledger=led,
+                           limits=limits, utc_date="2026-11-01",
+                           allowed_symbols=allowed, round_tag="M2")
+    check("isolated_allows_order", len(cli.orders) == 1,
+          f"orders={cli.orders} rejected={res.rejected}")
+
+    # ③ 读不到（无持仓行）但设置成功 ⇒ 放行（不拿"读不到"当全仓）
+    cli = FakeClient(positions=[])
+    led = FakeLedger()
+    res = executor.execute(_plans_sell(800.0), client=cli, ledger=led,
+                           limits=limits, utc_date="2026-11-01",
+                           allowed_symbols=allowed, round_tag="M3")
+    # 无持仓时减仓单会被夹成 0 → NO_POSITION_TO_REDUCE；关键判据是**没有** MARGIN_MODE
+    codes = [r.get("code") for r in res.rejected]
+    check("unknown_margin_but_set_ok_not_blocked", "MARGIN_MODE" not in codes,
+          f"rejected={res.rejected}")
+
+
 def main() -> int:
-    print("== test_exec_safety（DEF-20261031-04 / -05 / -07 / -13③ / -14 / -16①）==")
+    print("== test_exec_safety（DEF-20261031-04 / -05 / -07 / -13③ / -14 / -16① / 20261102-01）==")
     test_plan_layer()
     test_execute_layer()
+    test_margin_mode_enforcement()
     test_legacy_scan()
     test_freshness()
     test_limits_reachable()

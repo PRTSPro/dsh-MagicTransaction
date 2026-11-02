@@ -53,6 +53,9 @@ RECONCILE_STALE_S = 660.0
 MAGIC_ROUNDS_FILE = "magic_rounds.jsonl"
 #: 两轮之间允许的最大间隔（正常 5 分钟一根 bar；给 15 分钟容差）
 ROUND_GAP_MAX_S = 900.0
+#: 保证金模式快照的新鲜度上限（`state/margin_mode.json`，由 execute 每轮回读后落盘）。
+#: 取 1 小时：magic 每 60s 一轮，一小时没更新 = 引擎已停，此时"逐仓"是历史事实，不能当现在的绿。
+MARGIN_MODE_STALE_S = 3600.0
 
 
 def _ok(name: str, detail: str, **kw) -> dict:
@@ -510,6 +513,45 @@ def check_strategy_vs_limits() -> dict:
     return _ok("P7 权重自洽", detail)
 
 
+def check_margin_mode(state: Path, now_ms: int) -> dict:
+    """**P11 保证金模式**（2026-11-02 交易口径统一 P4，缺陷单 20261102-01）。
+
+    为什么它必须是判据：回测按**逐仓**建模（强平判据 + `liq_forfeit_margin` 都是逐仓语义），
+    而本仓原先**从不设、从不读** `marginType` ⇒ 下单后继承交易所设置（开户默认 CROSSED），
+    回测的强平/亏损读数与实盘不是一个形状，且没有任何一处会报警。
+
+    **数据来源**：`execute` 每轮已回读 `positionRisk.marginType` 并落
+    `state/margin_mode.json`（`executor._write_margin_snapshot`）—— 预检读文件，
+    不额外打签名接口（限额与故障面都不加）⇒ 逐标的模式能直接打印（缺陷单验收项之一）。
+    """
+    f = state / "margin_mode.json"
+    if not f.exists():
+        return _unknown("P11 保证金模式",
+                        f"{f} 不存在 ⇒ 还没有任何一轮回读过保证金模式（判不了，不当绿）")
+    try:
+        rec = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return _bad("P11 保证金模式", f"读不懂：{type(e).__name__}: {e}")
+    mode = rec.get("mode_by_symbol") or {}
+    bad = rec.get("bad") or []
+    shown = "，".join(f"{s}={mode.get(s) or '?'}" for s in sorted(mode)) or "（无持仓/无标的）"
+    if bad:
+        return _bad("P11 保证金模式",
+                    f"**不是逐仓**：{'，'.join(sorted(bad))} ⇒ 回测按逐仓建模，实盘却可能是全仓，"
+                    f"强平/亏损读数是两个形状｜逐标的：{shown}")
+    try:
+        age = (now_ms - int(rec.get("ts_ms") or 0)) / 1000.0
+    except (TypeError, ValueError):
+        age = None
+    if age is None or age < 0:
+        return _unknown("P11 保证金模式", f"快照缺 ts_ms/时间倒挂 ⇒ 判不了新鲜度｜逐标的：{shown}")
+    if age > MARGIN_MODE_STALE_S:
+        return _unknown("P11 保证金模式",
+                        f"快照 {age / 60:.0f} 分钟未更新 > {MARGIN_MODE_STALE_S / 60:.0f} 分钟"
+                        f" ⇒ 判不了当前模式｜上次：{shown}")
+    return _ok("P11 保证金模式", f"全部逐仓（{age / 60:.1f} 分钟前回读）｜{shown}")
+
+
 def preflight(*, state: Path | None = None, now_ms: int | None = None,
               strict: bool = False) -> dict:
     """跑全部检查，返回 `{verdict, blockers, checks}`。**纯只读**。"""
@@ -527,6 +569,7 @@ def preflight(*, state: Path | None = None, now_ms: int | None = None,
         check_strategy(),
         check_engine_mode(),
         check_strategy_vs_limits(),
+        check_margin_mode(st, now),
     ]
     blockers = [c for c in checks if c["state"] == "blocked"]
     unknowns = [c for c in checks if c["state"] == "unknown"]

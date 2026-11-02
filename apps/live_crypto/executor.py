@@ -30,9 +30,12 @@ r"""executor.py —— 加密实盘的**执行层**：目标权重 → 风控 �
 """
 from __future__ import annotations
 
+import json
+import os
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any
 
 from . import risk as risk_mod
@@ -47,6 +50,12 @@ class ExecResult:
     failed: list[dict] = field(default_factory=list)      # 下单异常
     skipped: list[dict] = field(default_factory=list)     # 无需动作（已在目标附近）
     lev_errors: list[str] = field(default_factory=list)   # 杠杆设置失败（D3；不静默吞）
+    #: 保证金模式设置/回读失败（2026-11-02 P4，缺陷单 20261102-01）—— 与 `lev_errors` 同款：
+    #: **不阻断整轮**，但被判定"不是逐仓"的标的**逐单拒**（`MARGIN_MODE`），且这里留痕。
+    margin_errors: list[str] = field(default_factory=list)
+    #: **本轮有标的被判"非逐仓"**（2026-11-02 P4）。`True` ⇒ 这些标的的单全被拒，
+    #: 且调用方应把整轮标成**失败**（缺陷单 20261102-01 验收项②：全仓账户下单必须 rc≠0）。
+    margin_blocked: bool = False
     seconds: float = 0.0
 
     @property
@@ -74,6 +83,8 @@ class ExecResult:
             d["no_target"] = nt
         if self.lev_errors:
             d["lev_errors"] = len(self.lev_errors)
+        if self.margin_errors:
+            d["margin_errors"] = len(self.margin_errors)
         return d
 
 
@@ -286,6 +297,33 @@ def plan_orders(targets: dict[str, float], *, equity: float,
     return orders + rest
 
 
+def _write_margin_snapshot(mode_by_sym: dict[str, str], bad: set[str]) -> None:
+    """把本轮**回读到的保证金模式**落成 `state/margin_mode.json`（2026-11-02 P4）。
+
+    为什么落盘而不是让预检直连交易所：预检每轮都会跑（容器里 60s 级），多打一次
+    带签名的 `positionRisk` 既吃限额又添故障面；而 `execute` 本来就每轮读它一次
+    ⇒ 顺手留一份快照，预检读文件即可回答"现在逐标的到底是什么模式"。
+
+    **失败绝不阻断下单**（best-effort）：写不了只影响预检的可判性，不影响成交。
+    """
+    d = os.environ.get("ADATA_STATE_DIR") or os.environ.get("LIVE_DATA")
+    if not d:
+        return
+    try:
+        p = Path(d) / "margin_mode.json"
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "ts_ms": int(time.time() * 1000),
+            "mode_by_symbol": dict(sorted(mode_by_sym.items())),
+            "bad": sorted(bad),
+            "isolated_all": not bad,
+        }, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        return
+
+
 def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             utc_date: str, dry_run: bool = False,
             allowed_symbols: frozenset[str] | None = None,
@@ -347,6 +385,43 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             lev_errors.append(f"{sym}: {type(e).__name__}: {str(e)[:120]}")
 
     allowed = allowed_symbols if allowed_symbols is not None else frozenset()
+    # 🔴 **保证金模式对齐（2026-11-02 交易口径统一 P4，缺陷单 20261102-01）**：
+    #    回测按**逐仓**建模（强平判据 + `liq_forfeit_margin` 都是逐仓语义），
+    #    而本仓此前**从不调用** `/fapi/v1/marginType`、也**从不回读** `marginType`
+    #    ⇒ 下单后完全继承交易所既有设置（开户默认 CROSSED）⇒ 回测的强平/亏损读数与实盘不是一个形状。
+    #
+    #    做法（**不信本次调用的返回值**：官方明说"有持仓/挂单时改不了"）：
+    #      ① 逐标的设 `ISOLATED`；② **回读 `positionRisk.marginType`** 作准；
+    #      ③ 回读确认**不是** isolated 的标的 ⇒ 该标的订单一律拒（`MARGIN_MODE`），其它标的照常。
+    #    `-4046`（已是目标模式）在 `binance_um.set_margin_type` 里已按成功处理。
+    margin_errors: list[str] = []
+    set_ok: set[str] = set()
+    for sym in symbols_to_trade:
+        try:
+            client.set_margin_type(sym, "ISOLATED")
+            set_ok.add(sym)
+        except Exception as e:                                 # noqa: BLE001
+            margin_errors.append(f"{sym}: {type(e).__name__}: {str(e)[:120]}")
+    margin_mode_by_sym: dict[str, str] = {}
+    try:
+        for p in client.position_risk():
+            sym = p.get("symbol")
+            if sym:
+                margin_mode_by_sym[str(sym)] = str(p.get("marginType") or "").lower()
+    except Exception as e:                                     # noqa: BLE001
+        margin_errors.append(f"readback: {type(e).__name__}: {str(e)[:120]}")
+    # 判定：读回 isolated ⇒ 放行；读回别的 ⇒ 拒；**读不到**但本次设置调用成功 ⇒ 放行
+    # （新标的常没有持仓行，读不到不等于全仓；此时以"交易所接受了 ISOLATED 设置"为准）。
+    margin_bad: set[str] = set()
+    for sym in symbols_to_trade:
+        mt = margin_mode_by_sym.get(sym, "")
+        if mt == "isolated":
+            continue
+        if mt == "" and sym in set_ok:
+            continue
+        margin_bad.add(sym)
+    _write_margin_snapshot(margin_mode_by_sym, margin_bad)
+
     # 🔴 轮级闸（DEF-20261027-17）：状态**随单推进**，不再轮初拍一次后用到底。
     gate = risk_mod.RoundGate(
         limits=limits,
@@ -364,6 +439,18 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
         sym = p["symbol"]
         notional = float(p["notional"])
         side = p["side"]
+        # 保证金模式不是逐仓 ⇒ 直接拒（P4：回测按逐仓建模，实盘必须同形状；
+        # 放在风控之前 —— 这条不是"额度"问题，是"模型与实盘不是一个东西"）
+        if sym in margin_bad:
+            _mt = margin_mode_by_sym.get(sym) or "unknown"
+            ledger.record_risk("MARGIN_MODE", sym, side, notional,
+                               {"reason": f"marginType={_mt}（要求 ISOLATED）"},
+                               dry=bool(dry_run))
+            res.rejected.append({
+                "symbol": sym, "code": "MARGIN_MODE",
+                "reason": f"保证金模式不是逐仓（回读 marginType={_mt}，要求 isolated）"
+                          f"⇒ 拒单；回测按逐仓建模，全仓下强平行为不同"})
+            continue
         # 实际杠杆（设过就是配置值；设失败就是账户原值 —— 超配会被 LEVERAGE_EXCEEDED 拦）
         actual_lev = lev_by_sym.get(sym) or float(limits.max_leverage)
         intent = risk_mod.OrderIntent(
@@ -445,4 +532,7 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
     res.seconds = time.time() - t0
     if lev_errors:
         res.lev_errors = lev_errors                       # 供 tick 报告（不静默吞）
+    if margin_errors:
+        res.margin_errors = margin_errors                 # 2026-11-02 P4：同上
+    res.margin_blocked = bool(margin_bad)                 # 供调用方把整轮判成失败
     return res
