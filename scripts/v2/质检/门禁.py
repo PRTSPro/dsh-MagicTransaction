@@ -244,8 +244,9 @@ GATES = [
     # 该变量不再注册 ⇒ 两条预设**会话起不来**，而当时硬编码白名单让本判据**假绿**）。
     ("预设域", [str(ROOT / "scripts" / "v2" / "质检" / "预设体检.py"), "--json"],
      str(ROOT / "scripts" / "v2" / "质检"),
-     "双模式预设：结构/差异集/值级比对/语义(persona 与能力闸门)/引用残留/协作段成对"
-     "/**persona 真渲染**（**离线**秒级，含 14 例 + 真渲染 2 例自证）", True),
+     "三模式预设（dev/prod/staff）：结构/逐预设对差异集/值级比对/语义(persona 与能力闸门)/"
+     "staff 能力面(tool-fs 只读、无 delegation/planning/goal/plugin-manager)/引用残留/协作段成对"
+     "/**persona 真渲染**（**离线**秒级，含 19 例 + 真渲染 2 例自证）", True),
     # 2026-10-16 新增（第 42 域）：**缺陷单域** —— `工作区\缺陷单\<YYYYMMDD>-NN\` 缺陷单库。
     # 为什么需要：缺陷单是**输入台账**，缺判据就会静默腐烂 —— 目录名不合规被列单工具静默跳过、
     # 六段没写完、**验收判据被悄悄改写**（= 把"清理"做成"放宽"）、**证据被覆盖**（实测记录失真）。
@@ -1362,8 +1363,21 @@ DOMAIN_INPUTS: dict = {
                        "scripts/md_tools/src", "Cargo.toml"],
     "契约兼容性": ["scripts/md_tools/src/main.rs", "scripts/v2/lakedb.py",
                 ".agents/docs/CLI接口规范.md", ".agents/docs/契约冻结清单.md"],
+    # 🔴 2026-11-02（幕僚预设轮）：**「预设域」此前没有任何输入面登记** —— 改三个预设的
+    #    源码正本 `apps/dsh_modes_preset/*`、设计正本总纲 §6、或四个岗位/协作技能后，
+    #    `--affect` 直接 fail-closed：「5 条改动路径没有任何域登记输入面」。
+    #    预设体检.py 的 `check_refs` 真正读的就是这三类资产 ⇒ 登记后"改了预设/岗位手册/设计正本"
+    #    必跑「预设域」。⚠️ 这是与 `复盘域`/`陷阱台账`/`策略契约` 同一形态的补登记（改正本没人复核）。
+    "预设域": ["apps/dsh_modes_preset", ".agents/docs/投资系统总纲.md",
+             ".agents/skills/staff-mode", ".agents/skills/dev-mode",
+             ".agents/skills/prod-mode", ".agents/skills/mode-preset",
+             ".agents/skills/team-collab"],
+    # 🔴 2026-11-02：新增 `scripts/v2/沟通台账.py`（幕僚唯一写操作载体）——
+    #    它由 `CLI注册表.py` 登记为 data 域命令，故必须进「CLI 契约」输入面（改它要跑 CLI 契约域）。
+    #    `CLI 注册表` 域判"注册表 ↔ 文件双向一致" ⇒ 新增脚本 + 注册行同样要能触发它。
     "CLI 契约": ["scripts/v2/adata.py", "scripts/v2/CLI注册表.py",
-               ".agents/docs/CLI接口规范.md"],
+               "scripts/v2/沟通台账.py", ".agents/docs/CLI接口规范.md"],
+    "CLI 注册表": ["scripts/v2/CLI注册表.py", "scripts/v2/沟通台账.py"],
     "因子域": ["scripts/md_tools/src/alpha", "apps/strategy/examples"],
     "因子统计": ["scripts/md_tools/src/alpha"],
     "因子诊断": ["scripts/md_tools/src/alpha"],

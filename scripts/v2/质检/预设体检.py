@@ -1,20 +1,23 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""预设体检 —— DSH 双模式预设（dev 开发模式 / prod 生产模式）的机械判据。
+"""预设体检 —— DSH 三模式预设（dev 开发模式 / prod 生产模式 / staff 幕僚模式）的机械判据。
 
-> 2026-10-12 新增（预设分成「开发模式 / 生产模式」同日）。
+> 2026-10-12 新增（预设分成「开发模式 / 生产模式」同日）；**2026-11-02 老板令加第三个
+> `staff` 幕僚模式**（老板的唯一接口：问清需求 → 派单给 dev/prod 队友 → 验收汇报；自身不做
+> 具体开发/生产，靠**物理砍工具**保证：tool-fs 只读、无 delegation/planning/goal/plugin-manager）。
 > 为什么需要它：**预设是"声明即真相"的资产** —— 改错了不会报错，只会静默地少一个工具/多一个
 > 能力（例如生产模式被顺手打开 `tool-plugin-manager`，或开发模式忘了挂 `tool-cordis`），
-> 而 Loader 照样 active、用户照样能选中它。这里把"两个预设的工具矩阵只允许差在声明过的
+> 而 Loader 照样 active、用户照样能选中它。这里把"预设的工具矩阵只允许差在声明过的
 > 差异上"变成一条**能红的判据**。
 >
 > 覆盖：
->   A 结构 —— bundle 三文件齐备 / 两个声明行可解析 / 子行 id 唯一 / 常量列 / name==id / 无嵌套 group 子行
->   B 差异 —— dev 与 prod 的行集合差异**恰好**等于 EXPECTED_DEV_ONLY / EXPECTED_PROD_ONLY
+>   A 结构 —— bundle 三文件齐备 / 三个声明行可解析 / 子行 id 唯一 / 常量列 / name==id / 无嵌套 group 子行
+>   B 差异 —— **逐预设对**（dev↔prod、dev↔staff、prod↔staff）的行集合差异恰好等于 PAIR_DIFF 声明
 >              （逐行值级比对；`disabled: !!js` 归一化为 JS 表达式）
 >   C 语义 —— 生产模式必须**没有**装插件能力（disabled）；开发模式必须**有**；
->              dev 必须挂 tool-cordis + 预设作者技能目录；prod 必须有 tool-presentation
->   D persona —— 两个前缀互不相同且各含本模式关键词；含硬边界关键词；无未注册 {{…}} 插值
+>              dev 必须挂 tool-cordis + 预设作者技能目录；prod 必须有 tool-presentation；
+>              **staff 的 tool-fs 必须只读（write/edit=false）且无 delegation/planning/goal/plugin-manager**
+>   D persona —— 三个前缀互不相同且各含本模式关键词；含硬边界关键词；无未注册 {{…}} 插值
 >              （白名单**从已装 DSH 探出**，不硬编码 —— 2026-10-18 事故）+ **真渲染**
 >              （把 prefix/suffix/各 section 文本喂给**本机 DSH 自己的渲染器**跑一遍）
 >   E 引用 —— 技能/文档/总纲章节存在；全仓 docs/skills 不残留已退役的预设 bundle 名
@@ -52,7 +55,7 @@ from 路径 import harden_tempfile as _harden_tmp                       # noqa: 
 _TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E402
 
 
-# 行**存在性**差异（只有这两条）：
+# 行**存在性**差异（dev vs prod 只有这两条）：
 PRESENCE_DEV_ONLY = {"tool-cordis"}
 PRESENCE_PROD_ONLY = {"tool-presentation"}
 # 共有行的**启用**差异（dev 开 / prod 禁）：
@@ -64,7 +67,43 @@ VALUE_DIFF_EXEMPT = {"persona", "skill-filesystem"}
 # ⚠️ 注意 `tool-plugin-manager` / 编排两行**两边都存在**，差异在 `disabled` ——
 # 第一版把差异表写成"dev 独有"是错的，是 --self-test 的 `good` 用例把它揪出来的
 # （所以负例自证不是形式主义）。
-SHARED_EXPECTED_LEN = {"dev": 34, "prod": 34}
+#
+# ── 2026-11-02 老板令：第三个预设 `staff` 幕僚模式（老板的唯一接口：沟通/派单/验收/汇报）──
+# 它**物理砍工具**（"不做具体工作"由能力面保证，不靠自觉）：无 delegation（不能拉子代理）、
+# 无 planning/goal/workflow、无 plugin-manager/cordis/presentation；`tool-fs` 只读。
+# ⇒ 与 dev/prod 的差异主要是**整行不存在**（不是配置漂移），故按「预设对」逐对比对。
+_DELEGATION_CHILDREN = {
+    "delegation/tool-subagent-control", "delegation/tool-subagent-list-agents",
+    "delegation/tool-subagent", "delegation/tool-subagent-fork",
+    "delegation/tool-subagent-codex", "delegation/tool-subagent-claude-code",
+    "delegation/workflow-ptc", "delegation/tool-workflow", "delegation/tool-ralph",
+}
+# prod 比 staff 多出来的行（staff 是 prod 的子集：去掉 goal/plan-mode/delegation/装插件/长输出压缩）
+PROD_STAFF_ONLY = ({"command-goal", "tool-goal", "planning", "planning/plan-mode",
+                    "delegation", "tool-presentation", "tool-plugin-manager"}
+                   | _DELEGATION_CHILDREN)
+# dev 比 staff 多出来的行 = prod 那批（去掉 prod 独有 presentation）+ dev 独有的 cordis
+DEV_STAFF_ONLY = (PROD_STAFF_ONLY - {"tool-presentation"}) | {"tool-cordis"}
+# 每个预设对：(a, b) → a 独有 / b 独有 / 值比对豁免 / 允许的启用差异
+PAIR_DIFF = {
+    ("dev", "prod"): dict(a_only=PRESENCE_DEV_ONLY, b_only=PRESENCE_PROD_ONLY,
+                          value_exempt=VALUE_DIFF_EXEMPT, enable_diff=ENABLE_DIFF),
+    ("dev", "staff"): dict(a_only=DEV_STAFF_ONLY, b_only=set(),
+                           value_exempt={"persona", "skill-filesystem", "tool-fs"},
+                           enable_diff=set()),
+    ("prod", "staff"): dict(a_only=PROD_STAFF_ONLY, b_only=set(),
+                            value_exempt={"persona", "tool-fs"}, enable_diff=set()),
+}
+# 幕僚模式**必须**有的行（沟通/派单/验收底座；少一行就干不了活）
+STAFF_REQUIRED = {"persona", "agent-instructions", "tool-bash", "tool-pwsh", "tool-fs",
+                  "tool-fs-search", "tool-jobs", "skill-filesystem", "tool-skill",
+                  "tool-schedule", "compaction", "tool-ask-user", "tool-todo", "tool-web",
+                  "present"}
+# 幕僚模式**必须没有**的行（"自己干活 / 自己改系统"的能力面）
+STAFF_FORBIDDEN = ({"tool-cordis", "tool-plugin-manager", "planning", "delegation",
+                    "tool-presentation", "command-goal", "tool-goal"}
+                   | _DELEGATION_CHILDREN)
+SHARED_EXPECTED_LEN = {"dev": 34, "prod": 34, "staff": 18}
 # ⚠️ 2026-10-30 33 → 34：两个预设各加一行 `tool-schedule`
 #    （`@local/dsh-schedule-tools-plus`，「自动化任务」页的模型侧四个工具）。
 #    老板明确表态「dev + prod 都加」⇒ 属**已授权的 prod 能力面扩展**（红线③），
@@ -81,6 +120,9 @@ PERSONA_KEYWORDS = {
             "team-collab", "Agent team 协作"],
     "prod": ["生产模式", "信号=建议", "数据不新鲜", "只读系统", "开发模式",
              "team-collab", "Agent team 协作"],
+    # 2026-11-02 老板令加 staff：身份 + 三件正事 + 派单/汇报 + 红线 + 台账，缺一条就说明人格被改坏
+    "staff": ["幕僚模式", "幕僚长", "派单", "汇报", "开发模式", "生产模式",
+              "台账", "三类红线", "验收", "team-collab"],
 }
 # 2026-10-16（Agent team 协作能力）加：两个 persona 里各有一段同一份「协作协议短纪律」，
 # 除本判据外没有别的机械判据会盯它 —— 一段被删/被改而另一段照旧 = **单边漂移**（看不见）。
@@ -364,6 +406,12 @@ def check_structure(text: str, problems: list[str]) -> None:
             for key in CONSTANT_KEYS:
                 if key not in b.rows:
                     problems.append(f"`{pid}` 缺共用行 `{key}`")
+        # 幕僚模式：底座行必须齐（缺一行就干不了活）+ 危险行必须没有（不做具体工作靠能力面）
+        if pid == "staff":
+            for key in sorted(STAFF_REQUIRED - set(b.rows)):
+                problems.append(f"🔴 `staff` 缺必备行 `{key}`（幕僚模式的沟通/派单/验收底座）")
+            for key in sorted(set(b.rows) & STAFF_FORBIDDEN):
+                problems.append(f"🔴 `staff` 不该有行 `{key}`（幕僚模式不做具体工作/不改系统）")
         for rid, val in b.rows.items():
             if rid.startswith("group:") or re.match(r"^(true|false)$", val):
                 problems.append(f"`{pid}` 行 `{rid}` 值可疑（疑似 YAML 被压平）：{val[:60]}")
@@ -383,38 +431,43 @@ def check_structure(text: str, problems: list[str]) -> None:
 
 
 def check_diff(blocks: dict, problems: list[str]) -> tuple[set, set]:
-    """行集 + 值级比对。
+    """行集 + 值级比对（**逐预设对**；2026-11-02 起三个预设）。
 
-    口径（2026-10-12 定）：两个预设**行集完全相同**（33 行），差异只允许体现在
-      (a) 行不存在（`PRESENCE_DIFF`：dev 的 tool-cordis / prod 的 tool-presentation），或
-      (b) 共有行的 `disabled` 不同（`ENABLE_DIFF`：dev 开 / prod 禁的编排与装插件能力）。
-    除这两类之外，任何共有行的值不一致都是**漂移**（含配置值、provider 结构）。
+    口径（2026-10-12 定 dev↔prod；2026-11-02 扩到三个）：
+      · dev↔prod：行集相同，差异只允许 `tool-cordis` / `tool-presentation` 的存在性
+        与三行 `disabled`（编排 ×2 + 装插件）；
+      · dev↔staff / prod↔staff：staff 是 prod 的子集（去掉 goal/plan-mode/delegation/装插件/
+        长输出压缩）+ `tool-fs` 只读 —— 差异必须**恰好**等于 PAIR_DIFF 声明；
+      · 除声明外，任何共有行的值不一致都是**漂移**（含配置值、provider 结构）。
     """
-    if not require_pair(blocks, []):
+    if not {"dev", "prod", "staff"} <= set(blocks):
+        problems.append(f"缺预设声明（实际 {sorted(blocks)}）—— 期望 dev / prod / staff 三条")
         return set(), set()
-    dev, prod = blocks["dev"], blocks["prod"]
-    dev_only = set(dev.rows) - set(prod.rows)
-    prod_only = set(prod.rows) - set(dev.rows)
-    if dev_only != PRESENCE_DEV_ONLY:
-        problems.append(f"dev 独有的行 = {sorted(dev_only)}（期望 {sorted(PRESENCE_DEV_ONLY)}）")
-    if prod_only != PRESENCE_PROD_ONLY:
-        problems.append(f"prod 独有的行 = {sorted(prod_only)}（期望 {sorted(PRESENCE_PROD_ONLY)}）")
-    for rid in sorted(set(dev.rows) & set(prod.rows)):
-        if rid in VALUE_DIFF_EXEMPT:
-            continue          # persona：文本本就不同，由 check_personas 单独判
-        a, b = dev.rows[rid], prod.rows[rid]
-        if a == b:
-            continue
-        da = "disabled: true" in a
-        db = "disabled: true" in b
-        if da != db and rid in ENABLE_DIFF:
-            continue          # 声明过的启用差异：dev 开 / prod 禁
-        if da != db:
-            problems.append(f"共有行 `{rid}` 的启用状态单边不同但未声明：dev={'禁用' if da else '启用'} "
-                            f"/ prod={'禁用' if db else '启用'}")
-            continue
-        problems.append(f"共有行 `{rid}` 值不一致：\n      dev ={a[:100]}\n      prod={b[:100]}")
-    return dev_only, prod_only
+    for (a, b), spec in PAIR_DIFF.items():
+        ba, bb = blocks[a], blocks[b]
+        a_only = set(ba.rows) - set(bb.rows)
+        b_only = set(bb.rows) - set(ba.rows)
+        if a_only != spec["a_only"]:
+            problems.append(f"{a} 独有的行 = {sorted(a_only)}（期望 {sorted(spec['a_only'])}）")
+        if b_only != spec["b_only"]:
+            problems.append(f"{b} 独有的行 = {sorted(b_only)}（期望 {sorted(spec['b_only'])}）")
+        for rid in sorted(set(ba.rows) & set(bb.rows)):
+            if rid in spec["value_exempt"]:
+                continue          # persona：文本本就不同，由 check_personas 单独判
+            va, vb = ba.rows[rid], bb.rows[rid]
+            if va == vb:
+                continue
+            da = "disabled: true" in va
+            db = "disabled: true" in vb
+            if da != db and rid in spec["enable_diff"]:
+                continue          # 声明过的启用差异：dev 开 / prod 禁
+            if da != db:
+                problems.append(f"共有行 `{rid}` 的启用状态单边不同但未声明：{a}="
+                                f"{'禁用' if da else '启用'} / {b}={'禁用' if db else '启用'}")
+                continue
+            problems.append(f"共有行 `{rid}` 值不一致：\n      {a}={va[:100]}\n      {b}={vb[:100]}")
+    return (set(blocks["dev"].rows) - set(blocks["prod"].rows),
+            set(blocks["prod"].rows) - set(blocks["dev"].rows))
 
 
 def check_semantics(blocks: dict, problems: list[str]) -> None:
@@ -458,6 +511,17 @@ def check_semantics(blocks: dict, problems: list[str]) -> None:
         problems.append("开发模式不该有 `tool-presentation`（差异表里没声明）")
     if "disabled: true" not in prod.rows.get("delegation/tool-workflow", "disabled: true"):
         problems.append("生产模式的 `delegation/tool-workflow` 应为禁用（重编排只归开发模式）")
+    # ── 幕僚模式（2026-11-02 老板令）：不做具体工作 = **能力面砍掉**，不是 persona 里写一句 ──
+    staff = blocks.get("staff")
+    if staff is not None:
+        fs = staff.rows.get("tool-fs", "")
+        if "write: false" not in fs or "edit: false" not in fs:
+            problems.append("🔴 幕僚模式的 `tool-fs` 必须 `write: false` + `edit: false`"
+                            "（不做具体工作靠能力面砍掉写权，不靠自觉）")
+        if "read: false" in fs:
+            problems.append("🔴 幕僚模式的 `tool-fs` 不该关读（验收必须能读队友的证据）")
+        for key in sorted(set(staff.rows) & STAFF_FORBIDDEN):
+            problems.append(f"🔴 幕僚模式带有 `{key}` —— 这是「自己干活/自己改系统」的能力面")
 
 
 def check_team_protocol(blocks: dict, problems: list[str]) -> tuple[int, int]:
@@ -501,12 +565,16 @@ def check_personas(blocks: dict, problems: list[str]) -> tuple[int, int]:
         return lens
     dev, prod = blocks["dev"], blocks["prod"]
     lens = (len(dev.persona), len(prod.persona))
-    for pid in ("dev", "prod"):
+    # 2026-11-02：长度/关键词/插值判据覆盖**全部**已登记预设（含 staff），不再只判 dev/prod
+    for pid in sorted(blocks):
         if len(blocks[pid].persona) < 800:
             problems.append(f"{pid} persona 过短（{len(blocks[pid].persona)} 字符）"
                             f"—— 疑似前缀块解析失败")
     if dev.persona == prod.persona:
         problems.append("两个 persona 完全相同（身份没分开）")
+    if "staff" in blocks and (blocks["staff"].persona == dev.persona
+                              or blocks["staff"].persona == prod.persona):
+        problems.append("幕僚 persona 与 dev/prod 完全相同（身份没分开）")
     for pid, b in blocks.items():
         if pid in PERSONA_MIN_EXEMPT:
             continue
@@ -529,10 +597,12 @@ def check_personas(blocks: dict, problems: list[str]) -> tuple[int, int]:
 def check_refs(problems: list[str]) -> dict:
     facts = {}
     for rel in (".agents/docs/投资系统总纲.md", ".agents/skills/dev-mode/SKILL.md",
-                ".agents/skills/prod-mode/SKILL.md", ".agents/skills/mode-preset/SKILL.md",
+                ".agents/skills/prod-mode/SKILL.md", ".agents/skills/staff-mode/SKILL.md",
+                ".agents/skills/mode-preset/SKILL.md",
                 # 2026-10-16：协作协议正本（两个 persona 都点名它；缺了就是"照着不存在的技能干活"）
                 ".agents/skills/team-collab/SKILL.md",
-                ".dsh/skills/dev-mode/SKILL.md", ".dsh/skills/prod-mode/SKILL.md"):
+                ".dsh/skills/dev-mode/SKILL.md", ".dsh/skills/prod-mode/SKILL.md",
+                ".dsh/skills/staff-mode/SKILL.md"):
         p = ROOT / rel
         if not p.exists():
             problems.append(f"缺引用资产：{rel}")
@@ -541,9 +611,9 @@ def check_refs(problems: list[str]) -> dict:
     zong = ROOT / ".agents/docs/投资系统总纲.md"
     if zong.exists():
         t = zong.read_text(encoding="utf-8", errors="replace")
-        if "双模式" not in t:
-            problems.append("总纲缺「双模式」设计节")
-        for pid in ("dev", "prod"):
+        if "三模式" not in t:
+            problems.append("总纲缺「三模式」设计节（2026-11-02 起 dev/prod/staff 三条）")
+        for pid in ("dev", "prod", "staff"):
             if f"`{pid}`" not in t:
                 problems.append(f"总纲未登记预设 id `{pid}`")
     # 退役 bundle 名不应残留在**交付正本**里（技能/文档/声明）——
@@ -664,7 +734,7 @@ def probe_items(blocks: dict) -> list[tuple[str, str]]:
 
 
 # 预设 id → 显示名。**未登记的 id 一律判红**（临时诊断预设也要登记）—— 2026-10-13 口径。
-PID_NAMES = {"dev": "开发模式", "prod": "生产模式"}
+PID_NAMES = {"dev": "开发模式", "prod": "生产模式", "staff": "幕僚模式"}
 
 
 def self_test() -> int:
@@ -699,7 +769,7 @@ def self_test() -> int:
     #     在修复后会退化成**空操作**，自检就假绿了）。
     old_suffix = ("suffix: 你的工作目录以运行时上下文的 Current working directory 为准"
                   "（本仓 = E:\\A-data）。")
-    assert real.count(old_suffix) == 2, f"persona-interp 锚点失效（找到 {real.count(old_suffix)} 处）"
+    assert real.count(old_suffix) == 3, f"persona-interp 锚点失效（找到 {real.count(old_suffix)} 处）"
     cases.append(("persona-interp",
                   real.replace(old_suffix, "suffix: 你的工作目录是 {{cwd}}。", 1)))
     # 反向控制（expect-green）：`{{model}}` 是**本机真注册**的变量 ⇒ 白名单不该误红。
@@ -751,6 +821,32 @@ def self_test() -> int:
         "            config:\n"
         "              prefix: |\n"
         "                临时预设，用来证明「未登记会被判红」。\n")))
+
+    # ── 2026-11-02 老板令加 staff（幕僚模式）后的负例 ──
+    # 判据口径：幕僚的"不做具体工作"靠**能力面**保证 ⇒ 给它写权/装插件能力/子代理必须判红；
+    # 缺 ask-user（问不清需求）或身份关键词被改掉（人格坏）也必须判红。
+    # ⚠️ 只改 staff 那一段（前两段是 dev/prod，改错段就不是"幕僚漂移"了）。
+    idx = real.index("    - id: preset-staff")
+    staff_head, staff_tail = real[:idx], real[idx:]
+
+    def _staff_mut(old: str, new: str, label: str) -> str:
+        assert old in staff_tail, f"staff 负例 {label} 锚点失效（mutation 会是空操作）"
+        return staff_head + staff_tail.replace(old, new, 1)
+
+    cases.append(("staff-gains-plugin-manager", _staff_mut(
+        "          - id: present\n",
+        "          - id: tool-plugin-manager\n"
+        "            name: '@deepseek-ai/dsh-plugin-manager/tools'\n"
+        "          - id: present\n", "plugin-manager")))
+    cases.append(("staff-fs-writable", _staff_mut(
+        "              write: false\n", "              write: true\n", "fs-writable")))
+    cases.append(("staff-loses-ask-user", _staff_mut(
+        "          - id: tool-ask-user\n            name: '@deepseek-ai/dsh-tool-ask-user'\n",
+        "", "ask-user")))
+    cases.append(("staff-persona-broken", _staff_mut("幕僚长", "助手", "persona-keyword")))
+    cases.append(("staff-shared-row-drift", _staff_mut(
+        "              allowParallelInProgress: true\n",
+        "              allowParallelInProgress: false\n", "shared-row-drift")))
 
     results = []
     codes = {"good": 0}
@@ -873,13 +969,22 @@ def main() -> int:
     _rv, _rv_src = registered_vars()
     facts["registered_vars"] = {"set": sorted(_rv), "source": _rv_src}
 
-    print("== 预设体检（dev 开发模式 / prod 生产模式）==")
+    print("== 预设体检（dev 开发模式 / prod 生产模式 / staff 幕僚模式）==")
     for pid, b in sorted(blocks.items()):
         print(f"  {pid:5s} name={b.name} order={b.order} 子行={len(b.rows)} persona={len(b.persona)} 字符")
-    print(f"  差异：dev 独有 = {sorted(set(blocks['dev'].rows) - set(blocks['prod'].rows))}；"
-          f"prod 独有 = {sorted(set(blocks['prod'].rows) - set(blocks['dev'].rows))}")
-    print(f"  协作段：dev = {facts['team_section_chars'][0]} 字符 / "
-          f"prod = {facts['team_section_chars'][1]} 字符（要求逐字相同）")
+    if {"dev", "prod"} <= set(blocks):
+        print(f"  差异：dev 独有 = {sorted(set(blocks['dev'].rows) - set(blocks['prod'].rows))}；"
+              f"prod 独有 = {sorted(set(blocks['prod'].rows) - set(blocks['dev'].rows))}")
+        print(f"  协作段：dev = {facts['team_section_chars'][0]} 字符 / "
+              f"prod = {facts['team_section_chars'][1]} 字符（要求逐字相同）")
+    if "staff" in blocks:
+        st = blocks["staff"]
+        fs_ro = "write: false" in st.rows.get("tool-fs", "")
+        print(f"  幕僚：行={len(st.rows)}；tool-fs 只读={fs_ro}；"
+              f"无 delegation/planning/goal/workflow/plugin-manager={not (set(st.rows) & STAFF_FORBIDDEN)}")
+        if {"dev", "prod"} <= set(blocks):
+            print(f"  差异：dev−staff = {len(set(blocks['dev'].rows) - set(st.rows))} 行 / "
+                  f"prod−staff = {len(set(blocks['prod'].rows) - set(st.rows))} 行（须等于 PAIR_DIFF 声明）")
     print(f"  插值变量：{sorted(_rv)}（{_rv_src}）")
     print(f"  真渲染：{rp_note}")
     if facts.get("retired_hits"):

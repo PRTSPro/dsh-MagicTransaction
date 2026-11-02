@@ -751,6 +751,15 @@ def collect_called_flags(root: Path, scripts: dict[str, str]) -> tuple[dict[str,
                 continue
             if p.suffix == ".ps1":
                 for ln in txt.splitlines():
+                    # 🔴 2026-11-02（幕僚预设轮实测）：**PS1 的注释行不是调用点** ——
+                    #    `安装编排任务.ps1` 的验收提示注释里写着
+                    #    `%PY% scripts\v2\日志.py list --command 日更机械 --limit 5`，
+                    #    旧实现按"同行出现脚本名就收旗标"把它算成 F7 调用点，导致
+                    #    「CLI 契约」域对 `日志.py` 报「调用点传了未声明旗标 --command/--limit」
+                    #    （提交 5238d4e 2026-11-02 13:21 引入；该行是**注释**，不是命令）。
+                    #    口径：跳过 `#` 注释行 —— 与 `.py` 分支"只认 AST 里的 argv 构造"对齐。
+                    if ln.lstrip().startswith("#"):
+                        continue
                     for name, rel in targets.items():
                         if rel == rel_self:
                             continue

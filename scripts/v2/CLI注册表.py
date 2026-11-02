@@ -72,6 +72,7 @@ _PY: list[dict] = [
     dict(domain="data", verb="日更机械", kind="py", entry="scripts/v2/日更机械.py", stability="稳定", writes=False, machine=True, dry=True, doc="日更机械 —— **确定性步骤的编排器**（挂 Windows 计划任务，不依赖任何 AI 会话）。"),
     dict(domain="data", verb="研报规则", kind="py", entry="scripts/v2/研报规则.py", stability="工作台", writes=False, machine=False, dry=False, doc="研报域公共规则（ducklake_rep）：**落地脚本与质检/汇总共用一份口径**。"),
     dict(domain="data", verb="缺陷单", kind="py", entry="scripts/v2/缺陷单.py", stability="稳定", writes=False, machine=True, dry=False, doc="缺陷单.py —— 缺陷单库（`工作区\\缺陷单\\<YYYYMMDD>-NN\\`）的列单/出单/关单载体。"),
+    dict(domain="data", verb="沟通台账", kind="py", entry="scripts/v2/沟通台账.py", stability="工作台", writes=False, machine=True, dry=False, doc="沟通台账.py —— 幕僚模式（staff）的跨会话需求台账（`工作区\\沟通台账\\<YYYYMMDD>-NN\\`）的建单/列单/更新/结单载体；幕僚**唯一的写操作**（2026-11-02）。"),
     dict(domain="data", verb="补拉原始层", kind="py", entry="scripts/v2/补拉原始层.py", stability="稳定", writes=False, machine=True, dry=True, doc="原始层补拉 —— 凌晨无人值守任务的正本（\"lake 有、原始层缺\"的日子逐域回填）。"),
     dict(domain="data", verb="路径", kind="py", entry="scripts/v2/路径.py", stability="稳定", writes=False, machine=True, dry=False, doc="三层架构路径 **单一来源**（2026-10-17 老板令：原始层 / 事实层迁 D 盘）。"),
     dict(domain="land", verb="ETF公司行为", kind="py", entry="scripts/v2/落地/ETF公司行为.py", stability="工作台", writes=False, machine=True, dry=True, doc="ETF 公司行为（分红 / 份额折算）事件表落地 —— 2026-10-11"),

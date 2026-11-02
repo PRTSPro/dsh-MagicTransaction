@@ -1,30 +1,35 @@
 ---
 name: team-collab
-description: 'A-data 双模式「Agent team 协作」协议正本(E:\A-data)：开发模式与生产模式**互相拉人干活**的操作规程 —— 什么时候拉队友、`spawn_teammate` 的 `mode`（dev/prod、未知 id fail-closed、不可嵌套建团）、写权怎么切（不重叠、系统本体只归 dev）、缺陷单的固定格式与清理流程（缺陷单=输入、清理=输出）、拉 prod 做只读验收的边界与项目-验收分离纪律、任务板用不用、全过程留痕与报告口径。本技能应在 Agent 要「拉一个队友/建个团/让生产模式现场验收/让开发模式清缺陷单/跨模式协作」，或需要判断"这活儿该 Lead 干还是队友干、谁有写权、怎么收尾"时使用。⚠️ 预设装配与漂移判据走 mode-preset；两个岗位手册走 dev-mode / prod-mode。'
+description: 'A-data 三模式「Agent team 协作」协议正本(E:\A-data)：**幕僚模式（staff）作为老板唯一接口把任务派给开发/生产模式队友**，以及 dev/prod **互相拉人干活**的操作规程 —— 什么时候拉队友、`spawn_teammate` 的 `mode`（dev/prod/staff、未知 id fail-closed、不可嵌套建团）、写权怎么切（不重叠、系统本体只归 dev、staff 只写台账）、缺陷单的固定格式与清理流程（缺陷单=输入、清理=输出）、拉 prod 做只读验收的边界与项目-验收分离纪律、任务板用不用、全过程留痕与报告口径。本技能应在 Agent 要「拉一个队友/建个团/让生产模式现场验收/让开发模式清缺陷单/跨模式协作」，或需要判断"这活儿该 Lead 干还是队友干、谁有写权、怎么收尾"时使用。⚠️ 预设装配与漂移判据走 mode-preset；三个岗位手册走 dev-mode / prod-mode / staff-mode。'
 ---
 
 # Agent team 协作协议（team-collab）
 
-> 权威口径：`.agents\docs\投资系统总纲.md` §6（双模式设计正本）；两个岗位手册 `dev-mode` / `prod-mode`；
+> 权威口径：`.agents\docs\投资系统总纲.md` §6（三模式设计正本）；三个岗位手册 `dev-mode` / `prod-mode` / `staff-mode`；
 > 预设装配与漂移判据 `mode-preset` + `%PY% scripts\v2\质检\预设体检.py`。
 > 本文件 = **跨模式协作的契约**；命令口径一律走各域技能，不在这里重述。
 > 立档：2026-10-16（老板拍板四项设计：缺陷单**单独开目录** `工作区\缺陷单\<YYYYMMDD>-NN\` · 协议写本技能 ·
 > 纳入共享任务板 · 嵌套建团记录为约束不改 harness；同日晚追加 A/B/C 三项：验收例行化 · 缺陷单流水线 · 观察通道核查）。
+> **2026-11-02 扩为三模式**：新增 `staff` 幕僚模式 = 老板唯一接口/默认 Lead，只做沟通/派单/验收/汇报；
+> 它**没有 delegation**（不能拉子代理），只能 `spawn_teammate(mode:'dev'|'prod')`。
 
 ## 0. 铁律（违反任意一条都算事故）
 
 1. **Lead 是唯一责任人与唯一对外接口**：队友是**手不是决策者**。拉人**不转移责任** ——
-   最终由 Lead 验收并汇总报告，**老板只跟 Lead 说话**。
+   最终由 Lead 验收并汇总报告。**默认口径：老板只跟幕僚模式（staff）说话**；老板直接开 dev/prod 会话时，
+   那个会话的 Lead 就是它自己（逃生口）。
 2. **每个队友 `mode` 必须显式**：`mode` 省略或写 `"inherit"` = 继承 Lead 模式，**别靠默认值**。
    未知 id 会被拒并列出可用 id（fail-closed，实测：`mode:"nosuchmode"` ⇒
-   `unknown agent preset … available presets: standard, ptc, minimal, cordis, dev, prod`）。
+   `unknown agent preset … available presets: standard, ptc, minimal, cordis, dev, prod, staff`）。
+   ⚠️ **staff 不能被当队友拉起**：它没有 `spawn_teammate`、也不做具体工作 ——
+   拉起它只会得到一个"我是幕僚，请派单给我"的空转体。幕僚只作**主会话模式**。
 3. **`mode` 只能在建团那一刻定**，队友跑起来后不能换（`agent-preset/locked`）。
 4. **🔴 只有 Lead 能建团 → 不可嵌套**：队友再调 `spawn_teammate` 必被上游守卫拒绝
    —— 实测原文 `only the Team Lead can create teammates`
    （`@deepseek-ai/dsh-experimental-agent-team\lib\index.js:546` 的 `TEAM_LEAD_REQUIRED`）。
    2026-10-16 老板拍板：**记录为约束、不改 harness** ⇒ 只设计"Lead 建团、队友执行"。
    需要多级 ⇒ 分多轮，每轮一个 Lead 建团。
-5. **写权三分**：`dev` = 系统本体；`prod` = 只读系统 + 只写产出与台账。
+5. **写权三分**：`dev` = 系统本体；`prod` = 只读系统 + 只写产出与台账；`staff` = **只写沟通台账、文件只读**。
    **跨模式队友只能干"Lead 那一侧许可的活"** —— dev 拉 prod 队友 = 只读验收/体验/反馈（不写系统本体、不改台账、
    不放宽判据）；**prod 也能拉 dev 队友**（老板 2026-10-16 明确要的能力；12:35 / 15:33 / 18:51 恢复后均实测成功）
    —— 交办出去的是**任务**，写权仍在 dev 队友身上，prod 自身仍只读。⚠️「prod 不可能拉起 dev 队友」**已作废**（成因见 §2）。
@@ -35,6 +40,7 @@ description: 'A-data 双模式「Agent team 协作」协议正本(E:\A-data)：�
 
 | 局面 | 拉不拉 | 怎么配 |
 |:--|:--|:--|
+| **老板的需求（默认经幕僚）** | ✅ **幕僚的主路径** | staff 判定归属：系统本体 → `mode:'dev'`；投资服务 → `mode:'prod'`；两者都有 → 先 dev 后 prod（或并行，写权不重叠） |
 | 多路**独立**审查 / 互不相干的探数 | ✅ 值得 | `mode:"dev"`，每路**写不同文件**，或纯只读 |
 | 开发改了东西、要**现场体验**拿反馈 | ✅ **本次新建的能力** | `mode:"prod"`，任务里写死"只读、别修、交证据" |
 | 缺陷单积压、要并行清理 | ✅ | `mode:"dev"`，**一张单一个队友**，写域不重叠 |
@@ -81,7 +87,7 @@ spawn_teammate({ name:'<kebab-case>', description:'<一行>', mode:'dev'|'prod',
   `references\协作细则.md` §C4 取证/恢复后重试，仍不通才**退回自测并标"未经独立验收"** + 出缺陷单。
 - 📖 **任务书与回传验收单模板**（照抄填空）：`references\协作细则.md` §A。
 
-## 4. 缺陷单（我们两个模式的通用货币）
+## 4. 缺陷单（三个模式的通用货币）
 
 - **位置**：`工作区\缺陷单\<YYYYMMDD>-NN\缺陷单.md` —— **一张单一目录**（老板 2026-10-16 口径：
   **单独开一个文件夹**），同目录放**证据**（**只增不改**）；库说明 `工作区\缺陷单\README.md`。
@@ -107,14 +113,18 @@ spawn_teammate({ name:'<kebab-case>', description:'<一行>', mode:'dev'|'prod',
 
 ## 6. 与预设/harness 的关系（别搞混层次）
 
-- 团队工具**不写在预设里**（profile 级 bundle 提供，dev/prod 一视同仁）；`mode` 参数来自本机 Host 插件
+- 团队工具**不写在预设里**（profile 级 bundle 提供，dev/prod/staff 一视同仁）；`mode` 参数来自本机 Host 插件
   `@local/dsh-agent-team-mode`（fail-closed，且**已补记 `agent-preset/selected`** —— 见缺陷单 `DEF-20261016-02`）。
-- 两个 persona 里各有一段本协议短纪律，由 `预设体检.py` 保证**成对**（单边漂移判红）。
+  `mode` 校验读**活 registry**（`presets().list()`）⇒ 新增预设 id **不用改插件**（2026-11-02 侦察实测）。
+- dev/prod persona 里各有一段本协议短纪律，由 `预设体检.py` 保证**成对**（单边漂移判红）；
+  staff 是更强的派单/验收/汇报纪律（`staff-mode` §2~§4），不参与成对判据。
 
 ## 7. 实测结论与留痕
 
 - **逐条实测清单（①~⑧）与留痕在 `references\协作细则.md` §C3 / §C4**（含双向硬证据、复验、轨迹解压配方）。
 - ⚠️ **脆弱点**：`context:"fork"` 仍走旧换绑路径（§2）；fresh 跨模式已由插件 v24 修好 —— 发任务前仍建议自测一次，同模式成功**不能**代替。
 - **双向跨模式已验**：`prod Lead → dev 队友` 于 2026-10-21 复测通过（`DEF-20261016-08` 已 closed）；
-  仍未验证：**队友自己**用任务板（2026-10-30 才把「claim/complete」写进任务书，尚无回传证据）。
+  仍未验证：**队友自己**用任务板（2026-10-30 才把「claim/complete」写进任务书，尚无回传证据）；
+  **幕僚（staff）拉 dev/prod 的端到端**：2026-11-02 新建，验证留痕 `工作区\幕僚模式_20261102\`
+  （未验证项会在该目录的报告里明说，别当已验证用）。
   留痕：`工作区\AgentTeam验收_<YYYYMMDD>\`；跨模式证据 = `工作区\AgentTeam排障_20261021\` + `工作区\缺陷单\20261021-03\`。

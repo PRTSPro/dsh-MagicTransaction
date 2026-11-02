@@ -1,0 +1,559 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""沟通台账.py —— 幕僚模式（`staff`）的跨会话需求台账载体。
+
+> 老板 2026-11-02 令：新增第三个预设「幕僚模式」—— 老板的唯一接口，只做沟通/派单/汇报。
+> 为什么要有它：**跨会话记忆**。老板说"上次那个事怎么样了"时，幕僚必须先读到
+> 「老板原话 / 我的理解 / 派了谁 / 证据在哪 / 老板怎么反馈」，而不是靠猜或靠翻聊天记录。
+> 协议正本 = 技能 `.agents\\skills\\staff-mode\\SKILL.md` §5。
+>
+> 数据布局（一需求一目录，与缺陷单同型）：
+>   `工作区\\沟通台账\\<YYYYMMDD>-NN\\台账.md`   ← frontmatter + 七段固定正文
+> 它是幕僚**唯一的写操作**（预设的 `tool-fs` 只读）⇒ 所有记录必须能过这个 CLI。
+>
+> 子命令：
+>   new    --title T --raw R [--understood U] [--kind dev|prod|mixed|answer]
+>   list   [--status S] [--json]
+>   show   <id> [--json]
+>   update <id> [--status S] [--understood U] [--dispatch "名字|mode|任务"]
+>                [--evidence P] [--report T] [--feedback T] [--note T]
+>   close  <id> --result T
+>   --self-test   纯函数 + 临时目录自检（含负例：坏 frontmatter/非法状态必须被报出来）
+> 退出码：0 成功 / 1 失败（--self-test 时 0 = 全部用例通过）/ 2 用法错误
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import sys
+import tempfile
+from contextlib import redirect_stdout
+from datetime import datetime
+from io import StringIO
+from pathlib import Path
+
+ROOT = Path(r"E:\A-data")
+LEDGER_ROOT = ROOT / "工作区" / "沟通台账"
+ID_RE = re.compile(r"^REQ-(\d{8})-(\d{2})$")
+DIR_RE = re.compile(r"^(\d{8})-(\d{2})$")
+STATUSES = ("clarifying", "dispatched", "running", "reviewing", "reporting",
+            "done", "blocked", "cancelled")
+KINDS = ("dev", "prod", "mixed", "answer")
+SECTIONS = ("老板原话", "我的理解", "需求确认", "分派", "证据与状态", "汇报记录", "老板反馈")
+FRONT_KEYS = ("id", "title", "status", "kind", "owner", "opened", "closed", "requester")
+# 列表排序：在办的排前面（等人拍板的最前）→ 完结的排后面
+STATUS_RANK = {"clarifying": 0, "blocked": 1, "dispatched": 2, "running": 3,
+               "reviewing": 4, "reporting": 5, "done": 8, "cancelled": 9}
+
+
+def _force_utf8() -> None:
+    """stdout/stderr 一律 UTF-8（带兜底）—— 计划任务/PS 5.1 下 stdout=cp936，emoji 会崩。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def parse_frontmatter(text: str) -> dict:
+    """取 `---` 开头那段的扁平 `key: value`（值里的 `:` 只切第一个）。不依赖 YAML。"""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    out: dict[str, str] = {}
+    for ln in lines[1:]:
+        if ln.strip() == "---":
+            break
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$", ln)
+        if m:
+            out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def _set_front(text: str, key: str, value: str) -> str:
+    """改 frontmatter 的一个扁平键（不存在则插在结束 `---` 前）。"""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise ValueError("台账缺 frontmatter（首行必须是 `---`）")
+    done = False
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            break
+        m = re.match(rf"^({re.escape(key)}):\s*(.*)$", lines[i])
+        if m:
+            lines[i] = f"{key}: {value}"
+            done = True
+            break
+    if not done:
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                lines.insert(i, f"{key}: {value}")
+                done = True
+                break
+    if not done:
+        raise ValueError("台账 frontmatter 没有结束 `---`")
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
+def _section_bounds(lines: list[str], section: str) -> tuple[int, int] | None:
+    """`## <section>` 的 (标题行号, 下一个 ## 前的位置)；找不到返回 None。"""
+    head = f"## {section}"
+    start = None
+    for i, ln in enumerate(lines):
+        if ln.strip() == head:
+            start = i
+            break
+    if start is None:
+        return None
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        if lines[j].startswith("## "):
+            end = j
+            break
+    return start, end
+
+
+_PLACEHOLDER_RE = re.compile(r"^（(?:尚未|暂无)[^）]*）\s*$")
+
+
+def _append_section(text: str, section: str, line: str) -> str:
+    """在指定段末尾追加一行（先清掉"（尚未…）"占位行）。段不存在 ⇒ 报错。"""
+    lines = text.splitlines()
+    bounds = _section_bounds(lines, section)
+    if bounds is None:
+        raise ValueError(f"台账缺段「## {section}」")
+    start, end = bounds
+    body = [ln for ln in lines[start + 1:end] if not _PLACEHOLDER_RE.match(ln.strip())]
+    while body and not body[-1].strip():
+        body.pop()
+    body.append(line.strip())
+    body.append("")
+    return "\n".join(lines[:start + 1] + body + lines[end:]) + ("\n" if text.endswith("\n") else "")
+
+
+def _replace_section(text: str, section: str, content: str) -> str:
+    """整段替换（`--understood` 用）。"""
+    lines = text.splitlines()
+    bounds = _section_bounds(lines, section)
+    if bounds is None:
+        raise ValueError(f"台账缺段「## {section}」")
+    start, end = bounds
+    body = ["", content.strip(), ""]
+    return "\n".join(lines[:start + 1] + body + lines[end:]) + ("\n" if text.endswith("\n") else "")
+
+
+def entry_template(eid: str, title: str, raw: str, understood: str, kind: str) -> str:
+    opened = _now()
+    return (
+        "---\n"
+        f"id: {eid}\n"
+        f"title: {title}\n"
+        "status: clarifying\n"
+        f"kind: {kind}\n"
+        "owner: staff\n"
+        f"opened: {opened}\n"
+        "closed:\n"
+        "requester: 老板\n"
+        "---\n\n"
+        f"# {eid} {title}\n\n"
+        "## 老板原话\n\n"
+        f"> {raw}\n\n"
+        "## 我的理解\n\n"
+        f"{understood or '（待补充：我的一句话理解）'}\n\n"
+        "## 需求确认\n\n"
+        "（尚未确认：老板确认后改成「已确认」或「有分歧」）\n\n"
+        "## 分派\n\n"
+        "（尚未派单）\n\n"
+        "## 证据与状态\n\n"
+        f"- {opened} 状态 = clarifying\n\n"
+        "## 汇报记录\n\n"
+        "（尚未汇报）\n\n"
+        "## 老板反馈\n\n"
+        "（暂无）\n"
+    )
+
+
+def _entry_paths(root: Path) -> list[Path]:
+    if not root.is_dir():
+        return []
+    return sorted(p / "台账.md" for p in root.iterdir()
+                  if p.is_dir() and DIR_RE.match(p.name) and (p / "台账.md").is_file())
+
+
+def read_entry(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    front = parse_frontmatter(text)
+    errors: list[str] = []
+    if not front:
+        errors.append("缺 frontmatter（首行必须是 `---`）")
+    else:
+        for k in ("id", "title", "status"):
+            if not front.get(k):
+                errors.append(f"frontmatter 缺 `{k}`")
+        if front.get("status") and front["status"] not in STATUSES:
+            errors.append(f"status=`{front['status']}` 不在 {list(STATUSES)}")
+        if front.get("kind") and front["kind"] not in KINDS:
+            errors.append(f"kind=`{front['kind']}` 不在 {list(KINDS)}")
+    missing = [s for s in SECTIONS if _section_bounds(text.splitlines(), s) is None]
+    if missing:
+        errors.append(f"缺段：{missing}")
+    return {"path": path, "dir": path.parent, "text": text, "front": front,
+            "missing_sections": missing, "errors": errors}
+
+
+def load_all(root: Path | None = None) -> list[dict]:
+    return [read_entry(p) for p in _entry_paths(root or LEDGER_ROOT)]
+
+
+def next_id(root: Path | None = None, day: str | None = None) -> str:
+    """今天的下一个 id：扫 `<YYYYMMDD>-NN` 目录取 max(NN)+1。"""
+    root = root or LEDGER_ROOT
+    day = day or datetime.now().strftime("%Y%m%d")
+    best = 0
+    if root.is_dir():
+        for p in root.iterdir():
+            m = DIR_RE.match(p.name)
+            if m and m.group(1) == day:
+                best = max(best, int(m.group(2)))
+    return f"REQ-{day}-{best + 1:02d}"
+
+
+def _find(eid: str, root: Path | None = None) -> dict | None:
+    if not ID_RE.match(eid):
+        return None
+    for e in load_all(root):
+        if e["front"].get("id") == eid:
+            return e
+    return None
+
+
+def _write(path: Path, text: str) -> None:
+    """原子落盘（.tmp → os.replace），与事实层同一纪律。"""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+# ────────────────────────────────────────────────────────── 子命令 ──
+def cmd_new(args: list[str]) -> int:
+    opt = _parse_opts(args, {"--title", "--raw", "--understood", "--kind"})
+    title = (opt.get("--title") or "").strip()
+    raw = (opt.get("--raw") or "").strip()
+    kind = (opt.get("--kind") or "dev").strip()
+    if not title or not raw:
+        print("用法：new --title <标题> --raw <老板原话逐字> [--understood <我的理解>] "
+              "[--kind dev|prod|mixed|answer]", file=sys.stderr)
+        return 2
+    if kind not in KINDS:
+        print(f"kind 必须是 {'|'.join(KINDS)}", file=sys.stderr)
+        return 2
+    eid = next_id()
+    root = LEDGER_ROOT
+    d = root / f"{datetime.now().strftime('%Y%m%d')}-{eid.rsplit('-', 1)[-1]}"
+    d.mkdir(parents=True, exist_ok=False)
+    _write(d / "台账.md", entry_template(eid, title, raw, (opt.get("--understood") or "").strip(), kind))
+    print(f"已建 {eid}：{d / '台账.md'}")
+    print(f"标题：{title}；kind={kind}；status=clarifying")
+    return 0
+
+
+def cmd_list(args: list[str], as_json: bool) -> int:
+    opt = _parse_opts(args, {"--status"})
+    want = (opt.get("--status") or "all").strip()
+    if want != "all" and want not in STATUSES:
+        print(f"--status 必须是 all|{'|'.join(STATUSES)}", file=sys.stderr)
+        return 2
+    entries = load_all()
+    if want != "all":
+        entries = [e for e in entries if e["front"].get("status") == want]
+    entries.sort(key=lambda e: (STATUS_RANK.get(e["front"].get("status", ""), 9),
+                                e["front"].get("id", "")))
+    rows = [{"id": e["front"].get("id", "?"), "status": e["front"].get("status", "?"),
+             "kind": e["front"].get("kind", "?"), "title": e["front"].get("title", ""),
+             "opened": e["front"].get("opened", ""), "closed": e["front"].get("closed", ""),
+             "path": str(e["path"]), "errors": e["errors"]} for e in entries]
+    if as_json:
+        print(json.dumps({"schema": 1, "ok": True, "total": len(rows), "entries": rows},
+                         ensure_ascii=False))
+        return 0
+    if not rows:
+        print("（台账为空）")
+        return 0
+    for r in rows:
+        flag = "" if not r["errors"] else f"  ⚠ {len(r['errors'])} 处结构问题"
+        print(f"  [{r['status']:10s}] {r['kind']:6s} {r['id']}  {r['title'][:40]:42s}"
+              f"{r['opened'][:10]}{flag}")
+    n = {s: sum(1 for r in rows if r["status"] == s) for s in STATUSES}
+    print(f"  合计 {len(rows)} 条：" + " / ".join(f"{k} {v}" for k, v in n.items() if v))
+    return 0
+
+
+def cmd_show(args: list[str], as_json: bool) -> int:
+    pos = [a for a in args if not a.startswith("--")]
+    if len(pos) != 1:
+        print("用法：show <REQ-id>", file=sys.stderr)
+        return 2
+    e = _find(pos[0])
+    if e is None:
+        print(f"没有这条台账：{pos[0]}", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps({"schema": 1, "ok": True, "front": e["front"],
+                          "errors": e["errors"], "text": e["text"]}, ensure_ascii=False))
+        return 0
+    if e["errors"]:
+        print("⚠ 结构问题：" + "；".join(e["errors"]), file=sys.stderr)
+    print(e["text"])
+    return 0
+
+
+def cmd_update(args: list[str]) -> int:
+    pos = [a for a in args if not a.startswith("--")]
+    # 值参数可能跟在旗标后，位置参数只取第一个非旗标且非旗标值的 token —— 简化：第一个不以 -- 开头的
+    # 本 CLI 的 id 永远在 `update` 后的第一个 token。
+    if not pos:
+        print("用法：update <REQ-id> [--status S] [--understood U] [--dispatch \"名字|mode|任务\"] "
+              "[--evidence P] [--report T] [--feedback T] [--note T]", file=sys.stderr)
+        return 2
+    eid = pos[0]
+    opt = _parse_opts(args, {"--status", "--understood", "--dispatch", "--evidence",
+                             "--report", "--feedback", "--note"})
+    e = _find(eid)
+    if e is None:
+        print(f"没有这条台账：{eid}", file=sys.stderr)
+        return 1
+    text = e["text"]
+    changed: list[str] = []
+    status = (opt.get("--status") or "").strip()
+    if status:
+        if status not in STATUSES:
+            print(f"--status 必须是 {'|'.join(STATUSES)}", file=sys.stderr)
+            return 2
+        text = _set_front(text, "status", status)
+        if status in ("done", "cancelled") and not parse_frontmatter(text).get("closed"):
+            text = _set_front(text, "closed", _now())
+        text = _append_section(text, "证据与状态", f"- {_now()} 状态 = {status}")
+        changed.append(f"status={status}")
+    understood = (opt.get("--understood") or "").strip()
+    if understood:
+        text = _replace_section(text, "我的理解", understood)
+        changed.append("理解已更新")
+    dispatch = (opt.get("--dispatch") or "").strip()
+    if dispatch:
+        parts = [p.strip() for p in dispatch.split("|")]
+        if len(parts) != 3 or parts[1] not in ("dev", "prod"):
+            print("--dispatch 格式：\"队友名|dev|任务\"（mode 必须是 dev 或 prod）", file=sys.stderr)
+            return 2
+        text = _append_section(text, "分派", f"- {_now()} 派给 **{parts[0]}**（mode={parts[1]}）：{parts[2]}")
+        if not status and parse_frontmatter(text).get("status") == "clarifying":
+            text = _set_front(text, "status", "dispatched")
+            text = _append_section(text, "证据与状态", f"- {_now()} 状态 = dispatched（派单）")
+        changed.append(f"派单→{parts[0]}({parts[1]})")
+    evidence = (opt.get("--evidence") or "").strip()
+    if evidence:
+        text = _append_section(text, "证据与状态", f"- {_now()} 证据：`{evidence}`")
+        changed.append("证据")
+    report = (opt.get("--report") or "").strip()
+    if report:
+        text = _append_section(text, "汇报记录", f"- {_now()} {report}")
+        changed.append("汇报")
+    feedback = (opt.get("--feedback") or "").strip()
+    if feedback:
+        text = _append_section(text, "老板反馈", f"- {_now()} {feedback}")
+        changed.append("老板反馈")
+    note = (opt.get("--note") or "").strip()
+    if note:
+        text = _append_section(text, "证据与状态", f"- {_now()} 备注：{note}")
+        changed.append("备注")
+    if not changed:
+        print("没有任何要更新的字段（见 --help）", file=sys.stderr)
+        return 2
+    _write(e["path"], text)
+    print(f"已更新 {eid}：" + " / ".join(changed))
+    return 0
+
+
+def cmd_close(args: list[str]) -> int:
+    pos = [a for a in args if not a.startswith("--")]
+    if not pos:
+        print("用法：close <REQ-id> --result <最终结果>", file=sys.stderr)
+        return 2
+    opt = _parse_opts(args, {"--result"})
+    result = (opt.get("--result") or "").strip()
+    if not result:
+        print("close 必须给 --result <最终结果>", file=sys.stderr)
+        return 2
+    e = _find(pos[0])
+    if e is None:
+        print(f"没有这条台账：{pos[0]}", file=sys.stderr)
+        return 1
+    text = _set_front(e["text"], "status", "done")
+    text = _set_front(text, "closed", _now())
+    text = _append_section(text, "证据与状态", f"- {_now()} 结单：{result}")
+    _write(e["path"], text)
+    print(f"已结单 {pos[0]}：{result}")
+    return 0
+
+
+def _parse_opts(args: list[str], value_flags: set[str]) -> dict:
+    """`--k v` 形式取值（本 CLI 不接受 `--k=v`）。"""
+    out: dict[str, str] = {}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--"):
+            if a in value_flags:
+                if i + 1 >= len(args):
+                    raise SystemExit(f"{a} 缺值")
+                out[a] = args[i + 1]
+                i += 2
+                continue
+            raise SystemExit(f"未知旗标 {a}（用 --help 看用法）")
+        i += 1
+    return out
+
+
+# ────────────────────────────────────────────────────────── 自检 ──
+def self_test() -> int:
+    """纯函数 + 临时目录自检（不改真实台账）。"""
+    cases: list[tuple[str, bool, str]] = []
+
+    def chk(name: str, ok: bool, detail: str = "") -> None:
+        cases.append((name, ok, detail))
+
+    tmp = Path(tempfile.mkdtemp(prefix="comm-ledger-selftest-"))
+    global LEDGER_ROOT
+    old_root = LEDGER_ROOT
+    try:
+        LEDGER_ROOT = tmp
+        # ① 模板结构
+        t = entry_template("REQ-20261102-01", "标题", "老板原话", "理解", "dev")
+        front = parse_frontmatter(t)
+        chk("模板 frontmatter 关键键齐全", all(front.get(k) for k in ("id", "title", "status", "kind")))
+        chk("模板七段齐全", all(_section_bounds(t.splitlines(), s) for s in SECTIONS))
+        chk("模板占位行可识别", bool(_PLACEHOLDER_RE.match("（尚未派单）")))
+        # ② id 分配
+        LEDGER_ROOT.mkdir(parents=True, exist_ok=True)
+        (LEDGER_ROOT / "20261102-01").mkdir()
+        (LEDGER_ROOT / "20261102-01" / "台账.md").write_text(t, encoding="utf-8")
+        chk("next_id 顺延到 02", next_id(LEDGER_ROOT, "20261102") == "REQ-20261102-02",
+            next_id(LEDGER_ROOT, "20261102"))
+        # ③ new 建目录
+        buf = StringIO()
+        with redirect_stdout(buf):
+            rc = cmd_new(["--title", "自检单", "--raw", "原话", "--understood", "理解"])
+        chk("new 返回 0", rc == 0, f"rc={rc}")
+        chk("new 建出 02 目录", (LEDGER_ROOT / "20261102-02" / "台账.md").is_file())
+        # ④ 追加段：占位行被清掉、内容进去了
+        e = _find("REQ-20261102-02", LEDGER_ROOT)
+        chk("find 找到新单", e is not None and e["front"].get("title") == "自检单")
+        txt = _append_section(e["text"], "分派", "- 派给 dev")
+        chk("追加后占位行消失", "（尚未派单）" not in txt and "派给 dev" in txt)
+        chk("追加后七段仍在", all(_section_bounds(txt.splitlines(), s) for s in SECTIONS))
+        # ⑤ update：状态/派单/证据/汇报
+        with redirect_stdout(StringIO()):
+            rc = cmd_update(["REQ-20261102-02", "--status", "reviewing",
+                             "--dispatch", "dev-x|dev|修 bug", "--evidence", r"工作区\x\报告.md",
+                             "--report", "已修好", "--feedback", "老板说好"])
+        e = _find("REQ-20261102-02", LEDGER_ROOT)
+        chk("update 返回 0", rc == 0, f"rc={rc}")
+        chk("update 写入 status", e["front"].get("status") == "reviewing")
+        chk("update 写入派单", "dev-x" in e["text"] and "mode=dev" in e["text"])
+        chk("update 写入证据/汇报/反馈",
+            "报告.md" in e["text"] and "已修好" in e["text"] and "老板说好" in e["text"])
+        # ⑥ 非法状态必须拒绝（负例）
+        with redirect_stdout(StringIO()):
+            rc_bad = cmd_update(["REQ-20261102-02", "--status", "finished"])
+        chk("非法 status 被拒", rc_bad == 2, f"rc={rc_bad}")
+        # ⑦ close 结单
+        with redirect_stdout(StringIO()):
+            rc = cmd_close(["REQ-20261102-02", "--result", "完成"])
+        e = _find("REQ-20261102-02", LEDGER_ROOT)
+        chk("close 返回 0", rc == 0)
+        chk("close 置 done + closed",
+            e["front"].get("status") == "done" and bool(e["front"].get("closed")))
+        # ⑧ list 过滤 + JSON 可解析
+        buf = StringIO()
+        with redirect_stdout(buf):
+            rc = cmd_list(["--status", "done"], as_json=True)
+        payload = json.loads(buf.getvalue().strip().splitlines()[-1])
+        chk("list --json 可解析且过滤对", rc == 0 and payload["total"] == 1, str(payload.get("total")))
+        # ⑨ 坏台账必须被报出来（负例：缺段）
+        bad = LEDGER_ROOT / "20261102-03"
+        bad.mkdir()
+        (bad / "台账.md").write_text("---\nid: REQ-20261102-03\ntitle: 坏单\nstatus: open\n---\n",
+                                     encoding="utf-8")
+        bad_e = read_entry(bad / "台账.md")
+        chk("坏台账被报出（非法状态+缺段）",
+            any("status=" in x for x in bad_e["errors"]) and bad_e["missing_sections"])
+        # ⑩ 原子落盘：.tmp 不残留
+        chk("无 .tmp 残留", not list(LEDGER_ROOT.rglob("*.tmp")))
+    finally:
+        LEDGER_ROOT = old_root
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("== 沟通台账 --self-test ==")
+    for name, ok, detail in cases:
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  {detail}" if (detail and not ok) else ""))
+    ok = all(ok for _, ok, _ in cases)
+    print(f"==> {'自检通过' if ok else '自检失败'}（{len(cases)} 例）")
+    return 0 if ok else 1
+
+
+def main() -> int:
+    _force_utf8()
+    as_json = "--json" in sys.argv
+    argv = [a for a in sys.argv[1:] if a != "--json"]
+    if "--self-test" in argv:
+        return self_test()
+    if not argv:
+        print(__doc__, file=sys.stderr)
+        return 2
+    cmd, rest = argv[0], argv[1:]
+    try:
+        if cmd == "new":
+            return cmd_new(rest)
+        if cmd == "list":
+            return cmd_list(rest, as_json)
+        if cmd == "show":
+            return cmd_show(rest, as_json)
+        if cmd == "update":
+            return cmd_update(rest)
+        if cmd == "close":
+            return cmd_close(rest)
+        print(f"未知子命令 {cmd}（new/list/show/update/close/--self-test）", file=sys.stderr)
+        return 2
+    except SystemExit as exc:            # _parse_opts 的缺值/未知旗标
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (OSError, ValueError) as exc:
+        print(f"失败：{exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    # ── CLI 守卫（CLI接口规范 §6；门禁「CLI 契约」域 F2/F6）──────────
+    # ⚠️ 子命令的取值旗标也要登记：否则「CLI 契约」域 W10 会报
+    #    「帮助提到但脚本不接受」（2026-11-02 首版实测 4 个），且 `guard_argv` 会把
+    #    合法调用当未知旗标拒掉。
+    _KNOWN_FLAGS = ('--json', '--self-test',
+                    '--title', '--raw', '--understood', '--kind',
+                    '--status', '--dispatch', '--evidence', '--report',
+                    '--feedback', '--note', '--result')
+    _VALUE_FLAGS = ('--title', '--raw', '--understood', '--kind',
+                    '--status', '--dispatch', '--evidence', '--report',
+                    '--feedback', '--note', '--result')
+    import os as _os_q, sys as _sys_q
+    _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
+    for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
+        if _d_q not in _sys_q.path:
+            _sys_q.path.insert(0, _d_q)
+    from _cli import guard_argv as _guard_q
+    _guard_q(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
+             command="沟通台账", allow_positional=True)
+    sys.exit(main())
