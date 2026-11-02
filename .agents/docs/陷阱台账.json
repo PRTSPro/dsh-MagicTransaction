@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-11-02",
+ "seeded_at": "2026-11-03",
  "entries": {
   "0c3b3ffb5923": {
    "title": "已知陷阱（历史踩过，勿重蹈）",
@@ -2869,6 +2869,46 @@
    "carrier": null,
    "judge": null,
    "review_due": "2027-03-02",
+   "note": null
+  },
+  "d363556dc481": {
+   "title": "🚨 `critical=False` **不会**让下游不被跳过 —— 编排器「非关键步失败」的口径当年没落地（2026-11-03 实测，代价 = 一整天 A 股数据没入库）",
+   "line": 2831,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-03",
+   "note": null
+  },
+  "611d3129df5f": {
+   "title": "软依赖**只给 `0` 步**；`①→②③⑥` 等**数据步之间仍是硬依赖**（源全挂时下游照旧跳过）；",
+   "line": 2847,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-03",
+   "note": null
+  },
+  "53df5d5c0bba": {
+   "title": "体检本身 rc≠0 仍整轮 FAIL（`failed_any` 照收）⇒ **可见性不降**；",
+   "line": 2848,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-03",
+   "note": null
+  },
+  "a27de60f3d1a": {
+   "title": "判据 = `日更机械.py --self-test` 的 **③d / ③d-2**（把 `[\"~0\"]` 改回 `[\"0\"]` ⇒ ③d 判红；把 `~1` 加到 ②③⑥ ⇒ ③d-2 判红）。",
+   "line": 2849,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-03",
    "note": null
   }
  }
