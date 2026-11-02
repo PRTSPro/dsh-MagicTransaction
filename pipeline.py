@@ -351,6 +351,51 @@ def _rejected_manage_keys(data: dict[str, Any], mgr_decisions, t_ty: str,
             if (r["decision_time"], _rej_code(r, reject_key), r["side"]) in keys}
 
 
+def check_sizing_columns(dec_path: str, enabled: bool) -> None:
+    """**加密域**：定仓列只许给一列（老板 2026-11-02 裁决：策略层负责说清按哪个算）。
+
+    边界（老板原话：「引擎应该是不受影响的，它可以接受多种方式」）：
+    · **引擎**照收 `qty` / `weight` / `frac`（都归一到"标的 + 数量"，和交易所一样）；
+    · **策略层**必须只产出一列 —— 同一行既给 `weight` 又给 `frac`，说明作者自己没说清
+      是"目标名义"还是"保证金×杠杆"，引擎只能静默挑一个，报数时谁也解释不清。
+
+    ⇒ 本函数是**策略层**的 fail-closed：多列 ⇒ `BadArgs` 点名行数、列名与样例。
+    由域表 `DomainSpec.single_sizing_column` 决定（只有加密 True；A 股/期货是独立系统，行为不动）。
+    """
+    if not enabled:
+        return
+    import duckdb                                                    # noqa: PLC0415
+
+    cols_present = ("qty", "weight", "frac")
+    con = duckdb.connect()
+    try:
+        cols = {r[0] for r in con.execute(
+            "DESCRIBE SELECT * FROM read_parquet(?)", [dec_path]).fetchall()}
+    finally:
+        con.close()
+    present = [c for c in cols_present if c in cols]
+    if len(present) < 2:
+        return
+    expr = " + ".join(f"(CASE WHEN {c} IS NOT NULL THEN 1 ELSE 0 END)" for c in present)
+    con = duckdb.connect()
+    try:
+        n = con.execute(
+            f"SELECT count(*) FROM read_parquet(?) WHERE {expr} > 1", [dec_path]
+        ).fetchone()[0]
+        if not n:
+            return
+        sample = con.execute(
+            f"SELECT ts_code, time, {', '.join(present)} FROM read_parquet(?) "
+            f"WHERE {expr} > 1 ORDER BY time LIMIT 3", [dec_path]
+        ).fetchall()
+    finally:
+        con.close()
+    raise BadArgs(
+        f"定仓列冲突：**{n} 行**同时给了 {present} 中的多列 —— 策略必须只产出一列。"
+        f"加密域的写法是 `frac`（保证金 = 权益 × frac）+ `leverage`（整数）⇒ 名义 = 保证金 × 杠杆；"
+        f"要按比例配就用 `weight`；要精确数量就用 `qty`。样例（time 最早的 3 行）：{sample}")
+
+
 def _n_sig_rows(df) -> int:
     """信号腿行数（note 以 sig: 开头）—— 剪枝守门用（2026-10-05 review）。"""
     if df is None or len(df) == 0 or "note" not in getattr(df, "columns", []):
@@ -2485,6 +2530,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         nxt_state = str(out_dir / f"manage_state_r{i + 1}")
         run_extra = extra + (["--trial", "--emit-state", nxt_state] if more_first else [])
         write_decisions(final, bars, final_path, t_ty=t_ty, out_diag=_audit_w)
+        # 策略层 fail-closed（2026-11-02 老板裁决）：加密域多列定仓 ⇒ 报错（引擎接受面不动）
+        check_sizing_columns(final_path, _rd.single_sizing_column)
         d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra + crypto_extra)
         # 剪枝：被拒的 manage 决策（未成交锚点/已被风控先行卖出）是空操作 → 删除后重跑
         keys = _rejected_manage_keys(d, mgr.decisions, t_ty, _is_ts, _day_off_s,

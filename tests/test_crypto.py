@@ -967,9 +967,43 @@ def main() -> int:
     except BadArgs as e:  # noqa: BLE001
         ok("A股显式写 leverage=1 ⇒ 放行（等价于无杠杆）", False, str(e))
 
+    # ── §17 定仓列只许一列（老板 2026-11-02 裁决：策略层说清按哪个算；引擎接受面不动）──
+    print("\n[§17 定仓列冲突 ⇒ 策略层 fail-closed（只对加密）]")
+    import tempfile as _tf                                                # noqa: PLC0415
+
+    import duckdb as _dd                                                  # noqa: PLC0415
+
+    from strategy.pipeline import check_sizing_columns as _csc            # noqa: PLC0415
+    _d = Path(_tf.mkdtemp(prefix="sizing_cols_"))
+
+    def _mk(name: str, cols: str, rows: str) -> str:
+        p = _d / name
+        c = _dd.connect()
+        c.execute(f"COPY (SELECT * FROM (VALUES {rows}) AS v({cols})) "
+                  f"TO '{p.as_posix()}' (FORMAT PARQUET)")
+        c.close()
+        return str(p)
+
+    _one = _mk("one.parquet", "ts_code, time, weight", "('A','t1',0.1)")
+    _two = _mk("two.parquet", "ts_code, time, weight, frac", "('A','t1',0.1,0.2)")
+    try:
+        _csc(_one, True)
+        ok("单列 ⇒ 放行", True)
+    except BadArgs as e:  # noqa: BLE001
+        ok("单列 ⇒ 放行", False, str(e))
+    try:
+        _csc(_two, True)
+        ok("加密：同时给 weight+frac ⇒ 必须拒跑", False, "没有报错")
+    except BadArgs as e:
+        ok("加密：同时给 weight+frac ⇒ 必须拒跑", True, str(e)[:60])
+    try:
+        _csc(_two, False)
+        ok("A股/期货（域表 single_sizing_column=False）：同一条多列不报错", True)
+    except BadArgs as e:  # noqa: BLE001
+        ok("A股/期货（域表 single_sizing_column=False）：同一条多列不报错", False, str(e)[:60])
+
     print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 1 if FAIL else 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

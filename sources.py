@@ -2196,6 +2196,10 @@ class DomainSpec:
     #: 异域注入即引擎 fail-closed（bad_args）。正本 = pipeline `_run_exe` 的
     #: `_mkt not in ("crypto","fut")`（2026-10-18 改为查本字段）。
     supports_defer_max: bool = True
+    #: 本域是否**只许产出一列定仓**（`qty`/`weight`/`frac` 三选一）。加密 True（老板 2026-11-02
+    #: 裁决：策略层说清按哪个算）；A 股/期货 = False（各自独立系统，行为不动）。
+    #: 正本 = pipeline `check_sizing_columns(final_path, _rd.single_sizing_column)`。
+    single_sizing_column: bool = False
     #: 本域**禁止** `bars_intraday`（分钟成交快照）时的报错文案（空串 = 允许）。
     #: 正本 = pipeline 的 `if market == "crypto": ... raise BadArgs('加密回测不支持 bars_intraday…')`。
     forbids_intraday_msg: str = ""
@@ -2293,6 +2297,9 @@ DOMAINS: dict[str, DomainSpec] = {
         materialize=materialize_bars_crypto,
         freq_of=crypto_freq,
         market="crypto",
+        # 老板 2026-11-02 裁决：策略只许产出一列定仓（主写法 `frac` + `leverage`）；
+        # 多列 ⇒ 策略层 fail-closed（`pipeline.check_sizing_columns`）。A 股/期货是独立系统，不开此闸。
+        single_sizing_column=True,
         annual_days=365,                      # 实测 perf.annual_days=365（7×24）
         day_offset_s=23 * 3600 + 59 * 60 + 59,   # 当日末刻：7×24 无收盘，补 15:00 会前视 ≤8h
         require_full_time=False,
