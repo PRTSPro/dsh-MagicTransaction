@@ -1063,6 +1063,9 @@ pub struct CryptoSummary {
     /// 在发生过强平时**必然虚高**（2026-10-02 交付评估 F6）。
     /// 实测 20× run：报 2150，而真决策 2095（差 55 = 强平次数）。
     pub decisions_total: usize,
+    /// **同时给了多列定仓**（qty / weight / frac 中 ≥2 列）的决策条数（2026-11-02 P2）。
+    /// 非 0 ⇒ 这一轮存在"按优先级隐式取值"的决策；取值口径固定 `qty > weight > frac`。
+    pub sizing_conflicts_n: usize,
     pub cash_final: f64,
     pub fees_total: f64,
     pub funding_paid: f64,
@@ -1544,6 +1547,24 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     let decisions = store.decisions()?;
     if decisions.is_empty() {
         return Err("rejected: 决策序列里没有 buy/sell 事件".into());
+    }
+    // **定仓列冲突计数**（2026-11-02 交易口径统一 P2）：一条决策同时给了 qty/weight/frac
+    // 中两列以上时，优先级（qty > weight > frac）会决定仓位 —— 那是隐式约定，必须**出声**。
+    // 这里只计数 + 播报（不改取值）；单列决策（绝大多数）行为与改动前逐字节相同。
+    let sizing_conflicts_n = decisions
+        .iter()
+        .filter(|d| {
+            usize::from(d.qty.is_some())
+                + usize::from(d.weight.is_some())
+                + usize::from(d.frac.is_some())
+                >= 2
+        })
+        .count();
+    if sizing_conflicts_n > 0 {
+        eprintln!(
+            "WARN: {sizing_conflicts_n} 条决策同时给了多列定仓（qty/weight/frac）—— \
+             按统一优先级 qty > weight > frac 取值；要避免歧义请只留一列"
+        );
     }
     let bars_mem = store.load_bars_default(&[])?;
 
@@ -2382,6 +2403,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         rejects,
         equity,
         decisions_total: decisions.len(),
+        sizing_conflicts_n,
         cash_final: pf.cash,
         fees_total: pf.total_fees,
         funding_paid: pf.funding_paid,
@@ -3101,28 +3123,31 @@ fn execute(
     }
     // 尺寸：**weight（目标权重）> frac（现金比例，作为保证金）> qty（直接数量）> size_fraction**。
     //
-    // 契约 v7（2026-10-22 / DEF-20261022-02）：`weight` 在时不解析 `frac`/`qty` ——
-    // 它是**绝对口径**（目标市值/权益），与 `frac`（增量口径）不可混用，混用只会让
-    // "哪个生效"变成隐式约定。**缺列时下面这条 match 与改动前逐字一致** ⇒
-    // 既有 crypto run 的行为逐字节不变（`frac`/`qty` 之间的既有优先级**未被改动**）。
-    let (margin_budget, explicit_qty) = if d.weight.is_some() {
-        (0.0, None)
-    } else {
-        match (d.frac, d.qty) {
-            (Some(f), _) => {
-                if !(0.0 < f && f <= 1.0) {
-                    return Err(format!("frac 非法（须在 (0,1]，实际 {f}）"));
-                }
-                (pf.cash * f, None)
+    // 尺寸：**qty > weight > frac > size_fraction**（2026-11-02 交易口径统一 P2，全域同一优先级）。
+    //
+    // 🔴 改了什么：此前加密是 `weight > frac > qty`、A 股是 `qty > weight > frac` —— **两域相反**，
+    //    同一条决策跨域复用时仓位会静默不同（`lane_A_策略层.md` §3-②）。现在统一为
+    //    「**显式数量优先**」（最具体 > 最抽象），与 A 股一致；`frac` 的定义也统一为
+    //    **初始保证金占可用现金**（A 股 `leverage≡1` ⇒ 与旧语义逐位相同）。
+    //
+    // 行为影响：只有"同一条决策同时给了多列"时才变（此前 crypto 取 weight、现在取 qty）。
+    // 这类决策在产物里由 `stats.sizing_conflicts_n` 计数并在 stderr 播报，不静默。
+    // 单列决策的行为与改动前**逐字节相同**。
+    let (margin_budget, explicit_qty) = match (d.qty, d.weight, d.frac) {
+        (Some(n), _, _) => {
+            if n <= 0 {
+                return Err(format!("qty 非法（须为正整数，实际 {n}）"));
             }
-            (None, Some(n)) => {
-                if n <= 0 {
-                    return Err(format!("qty 非法（须为正整数，实际 {n}）"));
-                }
-                (0.0, Some(n as f64))
-            }
-            (None, None) => (pf.cash * cfg.size_fraction, None),
+            (0.0, Some(n as f64))
         }
+        (None, Some(_), _) => (0.0, None),
+        (None, None, Some(f)) => {
+            if !(0.0 < f && f <= 1.0) {
+                return Err(format!("frac 非法（须在 (0,1]，实际 {f}）"));
+            }
+            (pf.cash * f, None)
+        }
+        (None, None, None) => (pf.cash * cfg.size_fraction, None),
     };
     // 仓位上限：加仓不占新槽（与 A 股同语义）
     //
@@ -3134,18 +3159,25 @@ fn execute(
     if cfg.max_positions > 0 && held.is_none() && pf.positions.len() >= cfg.max_positions {
         return Err(format!("仓位已满（max-positions={}）", cfg.max_positions));
     }
-    // ---------- 契约 v7（2026-10-22 / DEF-20261022-02）：**目标权重**协议 ----------
-    if let Some(w) = d.weight {
-        return open_by_weight(
-            pf, code, direction, bar, price, w, lev, cfg, marks, rules, &d.time,
-        );
-    }
+    // ---------- 定仓分派（2026-11-02 口径统一 P2：**qty > weight > frac**）----------
+    //
+    // 🔴 顺序即语义：显式数量最具体，必须排在 `weight` 之前。改动前这里是
+    //    「weight 先、qty 后」，与 A 股相反；同一份决策跨域复用会静默换仓位。
+    //    判据：`sizing_priority_is_qty_over_weight_and_conflicts_are_counted`
+    //    （同给 qty=1 与 weight=0.5 ⇒ 必须只买 1 个；若 size≈500 说明顺序又反了）。
     if let Some(n) = explicit_qty {
         // P1-2：显式数量也要过交易所过滤器（step 取整 / minQty / minNotional）
         // 与 P0-2 杠杆档位 —— 否则"我直接给数量"这条路径会绕过全部实盘约束。
         let (n2, px2) = apply_order_rules(code, direction, lev, n, price, rules)?;
         let tr = pf.open(code, direction, px2, n2, &bar.time, Some(lev))?;
         return Ok(Some(trade_from_value(&tr, &bar.date, &bar.time, &d.time)));
+    }
+    // ---------- 目标权重协议（契约 v7，2026-10-22 / DEF-20261022-02）----------
+    // 放在 `qty` 之后、`frac` 之前（2026-11-02 口径统一 P2 的顺序）。
+    if let Some(w) = d.weight {
+        return open_by_weight(
+            pf, code, direction, bar, price, w, lev, cfg, marks, rules, &d.time,
+        );
     }
     // 保证金 → 数量：size = margin × leverage / **成交价**
     //
@@ -4664,7 +4696,42 @@ mod tests {
         );
     }
 
-    /// weight 的**边界与优先级**（不静默兜底、不改变 frac/qty 既有优先级）：
+    /// **2026-11-02 交易口径统一 P2 判据**：定仓优先级全项目统一为 `qty > weight > frac`
+    /// （此前加密是 `weight > frac > qty`、A 股是 `qty > weight > frac`，两域相反）。
+    ///
+    /// 构造：同一条决策同时给 `qty=1` 与 `weight=0.5`（价 100、本金 10 万）。
+    /// - 旧行为（weight 优先）⇒ 买 500 个 = 5 万名义（50% 权益）；
+    /// - 新行为（qty 优先）⇒ 只买 **1 个** = 100 名义。
+    /// ⇒ 若有人把优先级改回去，本用例当场红。
+    /// 同时钉住冲突计数：`sizing_conflicts_n == 1`（隐式取值必须可见）。
+    #[test]
+    fn sizing_priority_is_qty_over_weight_and_conflicts_are_counted() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',1,0.5"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, qty, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 1, "应成交 1 笔：{:?}", s.rejects);
+        let t = &s.trades[0];
+        assert!(
+            (t.size - 1.0).abs() < 1e-9,
+            "qty 优先 ⇒ 只买 1 个（若 size≈500 说明 weight 又把 qty 盖了）：实际 {}",
+            t.size
+        );
+        assert_eq!(
+            s.sizing_conflicts_n, 1,
+            "多列定仓必须计数（隐式取值要可见）"
+        );
+    }
+
+    /// weight 的**边界与优先级**（不静默兜底；优先级 = qty > weight > frac）：
     /// ① 越界（1.5）⇒ 拒单且点名 weight；② 目标已满足（Δ≤0）⇒ 拒单（与 A 股同文案）；
     /// ③ weight 在时 `frac=0` **不吞**这条决策（frac 不参与定仓）。
     #[test]

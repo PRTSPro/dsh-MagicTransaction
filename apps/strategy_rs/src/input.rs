@@ -67,9 +67,17 @@ pub struct Decision {
     pub ts_code: String,
     pub time: String,
     pub action: String, // "buy" | "sell"（hold 已被过滤）
-    /// 显式股数（契约 v2，manage 用）；缺列或 NULL = 旧语义
+    /// 显式**数量**（契约 v2，manage 用）；缺列或 NULL = 旧语义。
+    /// 🔴 2026-11-02 口径统一：这是**全域统一的第一优先级**（`qty > weight > frac`），
+    /// 且加密域是**币数量（f64 6 位小数）**、A 股/ETF 是**股数（整手）**、期货是**手数**。
     pub qty: Option<i64>,
-    /// 比例（契约 v2 修订：部分卖出/缩仓相对**真实持仓**；0<frac<=1）；与 qty 二选一（qty 优先）
+    /// **初始保证金占可用资金的比例**（2026-11-02 口径统一后**单义**）。
+    ///
+    /// 公式（全域同一个）：`保证金预算 = 可用现金 × frac`；`名义 = 保证金预算 × 交易所杠杆`。
+    /// · A 股/ETF：`leverage ≡ 1` ⇒ 名义 = 现金 × frac（与 2026-11-02 之前**逐位相同**）；
+    /// · 加密：`leverage` 是币安整数 ⇒ 名义 = 现金 × frac × 杠杆（旧语义本来就是这样）；
+    /// · 期货：`frac × 可用资金` 作保证金，再按合约保证金率折手数（未变）。
+    /// ⚠️ 它**不是**目标权重（那是 `weight`），也**不是**"部分卖出比例"（那是 `close_frac`）。
     pub frac: Option<f64>,
     /// **原始决策时间**（P6，2026-10-19）：挂单跨日时 `time` 会被推进到 `as_of`
     /// （否则次日又从头试已试过的 bar），但**成交回报的 `decision_time` 必须仍是原始时间**
@@ -82,6 +90,8 @@ pub struct Decision {
     /// 不会出现「逐笔顺序扣减 ⇒ 权重几何递减」（实测 8 只组合 top1 权重 0.80、
     /// 结果对 prio 从 −12% 摆到 +107%，见 `strategy-dev` 铁律 9）。
     /// 缺失/NULL ⇒ None（旧决策文件与既有路径**逐位不变**）。
+    /// 🔴 2026-11-02 口径统一：三列同给时的优先级**全域固定** `qty > weight > frac`
+    /// （加密此前是 `weight > frac > qty`，与 A 股相反；见 `stats.sizing_conflicts_n`）。
     pub weight: Option<f64>,
     /// **每笔杠杆**（契约 v7，2026-10-22 / 缺陷单 DEF-20261022-03 ②）：可选列 `leverage`。
     /// `Some(l)` ⇒ 这一笔用 `l` 倍杠杆；缺列/NULL ⇒ `None` ⇒ 引擎回落**全局** `--leverage`

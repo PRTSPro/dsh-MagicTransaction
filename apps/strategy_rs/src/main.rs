@@ -2419,6 +2419,10 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "decisions_real": s.decisions_total as u64,
             "trades": s.trades.len() as u64,
             "rejects": s.rejects.len() as u64,
+            // 🔴 **定仓列冲突**（2026-11-02 交易口径统一 P2）：一条决策同时给了
+            //    qty/weight/frac 中 ≥2 列 ⇒ 按统一优先级 `qty > weight > frac` 取值。
+            //    非 0 表示这一轮存在"隐式取值"的决策（stderr 也会 WARN 一次）。
+            "sizing_conflicts_n": s.sizing_conflicts_n as u64,
             // 🔴 **显式 `frac == 0` 被跳过的决策条数**（契约 v5 配套口径，2026-10-16）：
             //    0 = 策略显式声明"这一仓我不要" ⇒ 不成交、**不计入 rejects**（不是执行失败），
             //    但必须可见 —— 否则"策略算错给出 0"会静默变成"没信号"。
