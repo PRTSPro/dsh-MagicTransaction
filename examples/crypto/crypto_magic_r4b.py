@@ -1,53 +1,28 @@
 # -*- coding: utf-8 -*-
-"""crypto_magic_r4b.py —— R4B（2026-11-02 老板口述配置，正式注册）：生成文件，勿手改。
-
-## 这是什么
-
-R4 的**资金配置变体**：信号层 / 调度层与 `crypto_magic_r4.py` **完全相同**，
-只换每条腿的**保证金比例与杠杆**（老板 2026-11-02 当面指定）：
-
-| 腿 | 每腿保证金（frac） | 杠杆 | 单笔名义 |
-|:--|--:|:--:|--:|
-| sh（熊市反弹做空 4h） | 15% | 2x | 30% |
-| lb（布林下轨 4h） | 10% | 3x | 30% |
-| panic（恐慌 4h） | 10% | 1x | 10% |
-| ub（布林上轨 v2 4h） | 5% | 1x | 5% |
-
-`frac` = **每个持仓**的保证金占权益；同一腿可持多仓（全局 `max_positions=10`）⇒ 组合名义会叠加。
-
-## 重生成命令（必须用它，不要手改本文件）
-
-    python apps/strategy/compose.py --out apps/strategy/examples/crypto/crypto_magic_r4b.py --leg-margin "sh=0.15,lb=0.10,panic=0.10,ub=0.05" --leg-leverage "sh=2,lb=3,panic=1,ub=1"
-
-## 实测（引擎口径；2024-02-01 → 2026-11-01；本金 10 万；next_open）
-
-* 年化几何 **+238.70%**、总收益 **+2766.6%**、夏普 **1.903**
-* **MDD −56.15%**（2024-04-13 见底）、敞口峰值 **4.075**、保证金/当期净值峰值 **1.557**
-* 成交 2153 / 拒单 833（保证金不足 14、仓位已满 166、reduce_only 空仓 423）
-* **强平 11 笔**
-* run：报告/回测/crypto_magic_r4/20261102_144726_20240201-20261101_full
-
-🔴 **风险登记（按现行合格线不合格，不许当合格策略直接用）**
-
-* 合格线 = 夏普 ≥1.00 / MDD ≤20.41% / β 中性 alpha ≥12.57%；**夏普过线，MDD 是预算的 2.75 倍 ⇒ 不合格**。
-* 老板 2026-11-02 明确要求**按此配置注册留档**，并同时要求**拆掉实盘敞口闸**
-  （`max_gross_ratio`）⇒ 部署前必须先解决"回撤靠什么压住"。
-* 实测同配置改统一 2x（只把 lb 的 3x 降回 2x）⇒ 年化 61.6% / MDD 12.00% / 强平 2 笔
-  （run 20261102_144908）⇒ **3x 在这条腿上只增加爆仓、不增加收益**。
-
-## 原始生成头（compose.py 模板，逐字保留供比对）
-
-crypto_magic_r4.py —— Magic R4：**生成文件，勿手改**。
+"""crypto_magic_r4b.py —— Magic R4：**生成文件，勿手改**。
 
 由 `apps/strategy/compose.py` 从下列腿文件生成（每条腿 = 一个独立策略文件，本文件只做组合）：
 （2026-11-02 质检轮：路径分隔符改 `/` —— 旧模板写的是反斜杠路径，落到生成文件的
  **非 raw docstring** 里就成了无效转义（反斜杠 + s），`文本完整性` R1/R2/R3 判红，
  且每次 import 抛 SyntaxWarning 顶掉门禁结论列。见 IMP-20261102-02。）
 
-  · sh     ← crypto_bear_rally_fade_4h.py @ fb9a1b9f2130cb74
-  · lb     ← crypto_boll_lb_4h.py @ e89210cf4312c890
-  · panic  ← crypto_panic_4h.py @ 225eb3dc6e95def8
+  · sh     ← crypto_bear_rally_fade_4h.py @ a14cdf528c8498a3
+  · lb     ← crypto_boll_lb_4h.py @ 544a733eff9134e2
+  · panic  ← crypto_panic_4h.py @ 949fce4d50618e90
   · ub     ← crypto_boll_ub_4h_v2.py @ 39f1a586006834e1
+
+## 腿间资金配置（保证金 frac = 每个持仓的保证金/权益；杠杆 = 交易所整数杠杆；名义 = frac × 杠杆）
+
+  | 腿      | 腿文件                                   | 保证金 frac | 杠杆 | 每笔名义 |
+  |:--|:--|--:|:--:|--:|
+  | sh     | crypto_bear_rally_fade_4h.py           | 15.000% | 2x |   30.0% |
+  | lb     | crypto_boll_lb_4h.py                   |  7.500% | 2x |   15.0% |
+  | panic  | crypto_panic_4h.py                     | 15.000% | 1x |   15.0% |
+  | ub     | crypto_boll_ub_4h_v2.py                | 10.000% | 1x |   10.0% |
+  | **合计** |                                          | **47.50%** | — | **70.0%** |
+
+⚠️ `frac` 是**每个持仓**的保证金比例 ⇒ 同一腿可同时持多仓，组合保证金占用会叠加
+（是否够用看产物 `crypto.book.margin_peak`，>1.0 表示靠拒单截断）。
 
 ## 架构（老板 2026-11-01 定的分工）
 
@@ -56,22 +31,29 @@ crypto_magic_r4.py —— Magic R4：**生成文件，勿手改**。
 * **调度层** = 本文件的 `u/best/out_rows` 三段：决定"何时买/买多少"（跨腿优先级、预算缩放、
   每个 bar 只留一个目标、没有腿持仓时**显式写 0**）。
 
+## 🔴 自包含（老板 2026-11-02 硬约束）
+
+本文件**运行期零依赖**：不 import、不读文件、不用 `__file__`；腿的 SQL 已逐字内联。
+部署只传这一个 `.py`（`远端实盘.py deploy-strategy`）。判据 = 门禁「策略契约」域 ④。
+⚠️ **构建期**依赖腿文件（重新生成时要读），那是 compose 的事，与部署无关。
+
 ## 口径
 
 * 栅格 = crypto:4h（四条腿全是 4h 原生 ⇒ **没有投影层**，这是 R3 那堆 `bend`/`桶末根` 规则的替代品）
 * 跨腿优先级：`prio` 升序 = 优先（引擎 `engine_crypto.rs` 的 `total_cmp` 正序）；
 * 缺省组合 = sh + lb + panic（**上轨 v2 在 PIT 58 池上夏普 0.855 < 1.00 ⇒ 不进组合**，见 `compose.py::LEGS`）
-* 生成元数据：{"legs": [{"leg": "sh", "file": "crypto_bear_rally_fade_4h.py", "sha256": "fb9a1b9f2130cb74", "budget": 0.15, "leverage": 2.0, "prio": -1000.0, "lev_expr": "2"}, {"leg": "lb", "file": "crypto_boll_lb_4h.py", "sha256": "e89210cf4312c890", "budget": 0.1, "leverage": 3.0, "prio": -100.0, "lev_expr": "3"}, {"leg": "panic", "file": "crypto_panic_4h.py", "sha256": "225eb3dc6e95def8", "budget": 0.1, "leverage": 1.0, "prio": 0.0, "lev_expr": "1"}, {"leg": "ub", "file": "crypto_boll_ub_4h_v2.py", "sha256": "39f1a586006834e1", "budget": 0.05, "leverage": 1.0, "prio": 100.0, "lev_expr": "1"}], "warmup": 800}
+* 生成元数据：{"legs": [{"leg": "sh", "file": "crypto_bear_rally_fade_4h.py", "sha256": "a14cdf528c8498a3", "budget": 0.15, "leverage": 2.0, "prio": -1000.0, "lev_expr": "2"}, {"leg": "lb", "file": "crypto_boll_lb_4h.py", "sha256": "544a733eff9134e2", "budget": 0.075, "leverage": 2.0, "prio": -100.0, "lev_expr": "2"}, {"leg": "panic", "file": "crypto_panic_4h.py", "sha256": "949fce4d50618e90", "budget": 0.15, "leverage": 1.0, "prio": 0.0, "lev_expr": "1"}, {"leg": "ub", "file": "crypto_boll_ub_4h_v2.py", "sha256": "39f1a586006834e1", "budget": 0.1, "leverage": 1.0, "prio": 100.0, "lev_expr": "1"}], "warmup": 800, "leg_params": {"sh": {"hold_bars": 40}, "lb": {"funding_max": 0.0008}}}
 """
 
 CONFIG = {
     "name": "crypto_magic_r4b",
     "market": "crypto",
-    "desc": "Magic R4B · R4 的老板口述资金配置变体（sh15%x2, lb10%x3, panic10%x1, ub5%x1）",
+    "desc": "Magic R4 · 生成式组合（4h 原生、单层恐慌、PIT 池）：信号层=腿文件，调度层=本文件",
     "bars": "crypto:4h",
     "freq": "240min",
     "period": ["20240201", "20261030"],
     "funding": "live",
+    "crypto_columns": ["funding_3d"],
     "universe": ["crypto:1000BONKUSDT,1000LUNCUSDT,1000PEPEUSDT,1000SHIBUSDT,AAVEUSDT,ADAUSDT,APEUSDT,APTUSDT,ARBUSDT,ARKUSDT,ATOMUSDT,AVAXUSDT,AXSUSDT,BCHUSDT,BIGTIMEUSDT,BLURUSDT,BNBUSDT,BTCUSDT,CFXUSDT,DOGEUSDT,DOTUSDT,DYDXUSDT,EGLDUSDT,ETCUSDT,ETHUSDT,FETUSDT,FILUSDT,GALAUSDT,GASUSDT,GMTUSDT,ICPUSDT,IMXUSDT,INJUSDT,IOTAUSDT,LDOUSDT,LINKUSDT,LTCUSDT,LUNA2USDT,MASKUSDT,MEMEUSDT,MINAUSDT,NEARUSDT,OPUSDT,ORDIUSDT,PYTHUSDT,RUNEUSDT,SANDUSDT,SEIUSDT,SOLUSDT,STXUSDT,SUIUSDT,SUSHIUSDT,TIAUSDT,TRBUSDT,UNIUSDT,WLDUSDT,XRPUSDT,YFIUSDT"],
     "params": {
         # 前伸：取各腿最大 SQL 窗口（sh 的 MA300）与 400 的较大者 ⇒ 杜绝"窗口函数短窗估计"
@@ -89,7 +71,7 @@ REQUIRES = {"fields": [], "warmup_bars": 0}
 
 def signals(ctx):
     sql = """WITH
-    -- ═══ 腿「sh」 ← crypto_bear_rally_fade_4h.py@fb9a1b9f2130cb74（调度层预算 budget=0.1 名义/权益 · 跨腿 prio=-1000.0）
+    -- ═══ 腿「sh」 ← crypto_bear_rally_fade_4h.py@a14cdf528c8498a3（调度层预算 budget=0.1 名义/权益 · 跨腿 prio=-1000.0）
      sh_s AS (
 WITH b AS (
       SELECT ts_code, time, open, high, low, close, amount,
@@ -128,17 +110,17 @@ WITH b AS (
       FROM ent WHERE day_rank <= 999999
     ), path AS (
       SELECT e.ts_code, e.ev_rn, e.entry_px, e.entry_atr, p.rn, p.close
-      FROM ent2 e JOIN g p ON p.ts_code = e.ts_code AND p.rn BETWEEN e.ev_rn + 1 AND e.ev_rn + 120
+      FROM ent2 e JOIN g p ON p.ts_code = e.ts_code AND p.rn BETWEEN e.ev_rn + 1 AND e.ev_rn + 40
     ), ex AS (
       SELECT ts_code, ev_rn, min(rn) AS exit_rn
       FROM path
-      WHERE (0.05 > 0 AND close <= entry_px * (1.0 - 0.05))
+      WHERE (0.09 > 0 AND close <= entry_px * (1.0 - 0.09))
          OR (0.0 <= 0 AND 0.2 > 0 AND close >= entry_px * (1.0 + 0.2))
          OR (0.0 > 0 AND close >= entry_px * (1.0 + 0.0 * coalesce(entry_atr, 0.0)))
       GROUP BY ts_code, ev_rn
     ), span AS (
       SELECT e.ts_code, e.ev_rn, e.ev_ret5,
-             least(coalesce(x.exit_rn, e.ev_rn + 120), e.ev_rn + 120) AS end_rn
+             least(coalesce(x.exit_rn, e.ev_rn + 40), e.ev_rn + 40) AS end_rn
       FROM ent2 e LEFT JOIN ex x ON x.ts_code = e.ts_code AND x.ev_rn = e.ev_rn
     ), cover AS (
       SELECT s.ts_code, p.rn, max(s.ev_ret5) AS ev_ret5
@@ -155,20 +137,21 @@ WITH b AS (
     FROM g LEFT JOIN cover c ON c.ts_code = g.ts_code AND c.rn = g.rn
     ORDER BY g.time, g.ts_code
     )
-    -- ═══ 腿「lb」 ← crypto_boll_lb_4h.py@e89210cf4312c890（调度层预算 budget=0.1 名义/权益 · 跨腿 prio=-100.0）
+    -- ═══ 腿「lb」 ← crypto_boll_lb_4h.py@544a733eff9134e2（调度层预算 budget=0.1 名义/权益 · 跨腿 prio=-100.0）
     , lb_s AS (
 WITH base AS (
-      SELECT ts_code, time, close,
+      SELECT ts_code, time, close, funding_3d,
              avg(close) OVER (PARTITION BY ts_code ORDER BY time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS ma20,
              stddev_samp(close) OVER (PARTITION BY ts_code ORDER BY time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS sd20
       FROM bars
     ), r AS (
-      SELECT ts_code, time, close,
+      SELECT ts_code, time, close, funding_3d,
              (ma20 - 2 * sd20) / NULLIF(close, 0) AS ratio
       FROM base WHERE ma20 IS NOT NULL AND sd20 IS NOT NULL
     ), t AS (
       SELECT ts_code, time, close, ratio, ma20,
-             CASE WHEN ratio >= 1.05 THEN 1 ELSE 0 END AS trig
+             -- 拥挤度闸：funding_max=0 ⇒ 生成的 SQL 里**没有**这一段（见上）；开启时缺列 fail-closed
+             CASE WHEN ratio >= 1.05 AND funding_3d IS NOT NULL AND funding_3d <= 0.0008 THEN 1 ELSE 0 END AS trig
       FROM r JOIN (SELECT ts_code AS s2, time AS t2, avg(close) OVER (PARTITION BY ts_code ORDER BY time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS ma20
                    FROM bars) mm ON mm.s2 = r.ts_code AND mm.t2 = r.time
       WHERE 1 = 1
@@ -195,7 +178,7 @@ WITH base AS (
     FROM k
     ORDER BY time, ts_code
     )
-    -- ═══ 腿「panic」 ← crypto_panic_4h.py@225eb3dc6e95def8（调度层预算 budget=0.1 名义/权益 · 跨腿 prio=0.0）
+    -- ═══ 腿「panic」 ← crypto_panic_4h.py@949fce4d50618e90（调度层预算 budget=0.1 名义/权益 · 跨腿 prio=0.0）
     , panic_s AS (
 WITH RECURSIVE b AS (
       SELECT ts_code, time, open, high, low, close, vol,
@@ -216,6 +199,7 @@ WITH RECURSIVE b AS (
              (CASE WHEN r1 <= -0.08 THEN 1.5 ELSE 1.0 END * ABS(COALESCE(r3, r1))) AS prio
       FROM x
       WHERE r1 IS NOT NULL AND time >= TIMESTAMP '2024-02-01' AND ((r1 <= -0.08) OR (r3 <= -0.12)) AND volr >= 0.0
+        
     ), plan0 AS (
       SELECT ts_code, t0, r0, sig, prio,
              row_number() OVER (PARTITION BY ts_code ORDER BY t0) AS k
@@ -322,19 +306,19 @@ WITH base AS (
     FROM sh_s
     UNION ALL
     SELECT 'lb' AS leg, ts_code, time, signal,
-           CAST(0.1 AS DOUBLE) AS w_leg,
+           CAST(0.075 AS DOUBLE) AS w_leg,
            CAST(-100.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
-           CAST(3 AS DOUBLE) AS leverage
+           CAST(2 AS DOUBLE) AS leverage
     FROM lb_s
     UNION ALL
     SELECT 'panic' AS leg, ts_code, time, signal,
-           CAST(0.1 AS DOUBLE) AS w_leg,
+           CAST(0.15 AS DOUBLE) AS w_leg,
            CAST(0.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
            CAST(1 AS DOUBLE) AS leverage
     FROM panic_s
     UNION ALL
     SELECT 'ub' AS leg, ts_code, time, signal,
-           CAST(0.05 AS DOUBLE) AS w_leg,
+           CAST(0.1 AS DOUBLE) AS w_leg,
            CAST(100.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
            CAST(1 AS DOUBLE) AS leverage
     FROM ub_s

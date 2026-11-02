@@ -24,6 +24,17 @@ CONFIG = {
     "freq": "240min",
     "period": ["20240201", "20261023"],
     "funding": "live",
+    # 🔴 2026-11-02 老板令「改信号结构」轮：**引入资金费（杠杆拥挤度）作为新信息**。
+    #    为什么这是"结构"不是"调参"：这条腿原先只看自己的 ma20/sd20/close；
+    #    资金费是**外部信息**（全市场对该标的的杠杆定价），引入它是换判断维度，不是挪阈值。
+    #    因子检验（`工作区\magicr4b腿分析_20261102\_funding_ic.py`，647 个 lb 触发事件，
+    #    资金费取触发时刻**之前**的 as-of 值，防前视）：
+    #      funding_3d 五分位 → 事件平均收益 / 胜率
+    #        Q1 最低 +6.29% / 77.7% ｜ Q2 +8.22% / 89.1% ｜ **Q3 +9.48% / 89.9%**
+    #        ｜ Q4 +5.05% / 62.8% ｜ **Q5 最高 +4.67% / 60.0%**
+    #      Spearman(funding_3d, ret) = **−0.124**；`>p80` 组胜率 60.0% vs `≤p80` 组 79.9%
+    #    ⇒ 极端正费率（多头拥挤）时接刀最危险，这就是 2024-03→06 那波 −16.54% 的环境。
+    "crypto_columns": ["funding_3d", "funding_n"],
     "universe": ["crypto:BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,TRBUSDT,DOGEUSDT,BCHUSDT,LINKUSDT,AVAXUSDT,LTCUSDT,BNBUSDT,OPUSDT,ADAUSDT,1000SHIBUSDT,INJUSDT,FILUSDT,APEUSDT,DOTUSDT,APTUSDT,RUNEUSDT,DYDXUSDT,COMPUSDT,GALAUSDT,ETCUSDT,CRVUSDT,NEARUSDT,ATOMUSDT,1000LUNCUSDT,XLMUSDT,GMTUSDT,LPTUSDT,MASKUSDT,OGNUSDT,UNIUSDT,AXSUSDT,AAVEUSDT,SANDUSDT,LDOUSDT,SNXUSDT,SUSHIUSDT"],
     "params": {
         # 🔴 2026-10-31 老板定口径：默认把分配资金打满（保证金 100%）。
@@ -33,6 +44,10 @@ CONFIG = {
         #   weight 0.25（保证金 100%）→ 夏普 1.551 / MDD 26.8% / 年化 80.7% / alpha +62.2%
         #   weight 0.125（保证金 50%）→ 夏普 1.583 / MDD 25.0% / 年化 82.3%（略优，但不符合"打满"口径）
         "ratio_thr": 1.05, "hold_bars": 3, "weight": 0.25, "leverage": 2.0,
+        # 🔴 2026-11-02：**杠杆拥挤度闸**（结构改动，非调参）。
+        #    `funding_max` = 触发前 3 日资金费之和的上限；`funding_3d` 缺失时 **fail-closed**（不接刀）。
+        #    0 = 关闭（缺省，保持历史行为逐位不变；r4 等既有组合不受影响）。
+        "funding_max": 0.0,
         # 🔴 DEF-20261026-20（2026-10-27）：`sl` 原先只写进一个**引擎不读**的 `stop_loss` 列
         #    ⇒「设了 15% 止损」是假的（sl=0.15/0.01/0.0 三次回测**逐位相同**）。
         #    现在：装饰列已删，`sl>0` 直接拒跑（fail-fast），默认 0.0 与历史读数等价。
@@ -55,19 +70,28 @@ def signals(ctx):
             f"本策略不支持 sl={sl}：引擎**不读** stop_loss 列（DEF-20261026-20），"
             f"把它当止损等于风控静默失效（历史 run 全部如此，sl=0.15/0.01/0.0 逐位相同）。"
             f"要止损请在信号 SQL 里写 high/low 状态机（见 crypto_boll_ub_4h_v2）或 manage()。")
+    # 🔴 2026-11-02：闸**关闭时 SQL 完全不引用 `funding_3d`** —— 否则实盘数据面（魔改版 bars
+    #    只有 OHLCV，没有资金费列）会在**编译期**就报 `column not found`，连"关掉闸"都部署不了。
+    #    判据：`远端实盘.py deploy-strategy --file ...`（不带 --apply）必须能过闸门。
+    fm = float(p.get("funding_max", 0.0))
+    gate = fm > 0
+    fund_sel = ", funding_3d" if gate else ""
+    gate_cond = ((" AND funding_3d IS NOT NULL AND funding_3d <= {fm}".format(fm=fm))
+                 if gate else "")
     sql = """
     WITH base AS (
-      SELECT ts_code, time, close,
+      SELECT ts_code, time, close{fsel},
              avg(close) OVER (PARTITION BY ts_code ORDER BY time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS ma20,
              stddev_samp(close) OVER (PARTITION BY ts_code ORDER BY time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS sd20
       FROM bars
     ), r AS (
-      SELECT ts_code, time, close,
+      SELECT ts_code, time, close{fsel},
              (ma20 - 2 * sd20) / NULLIF(close, 0) AS ratio
       FROM base WHERE ma20 IS NOT NULL AND sd20 IS NOT NULL
     ), t AS (
       SELECT ts_code, time, close, ratio, ma20,
-             CASE WHEN ratio >= {thr} THEN 1 ELSE 0 END AS trig
+             -- 拥挤度闸：funding_max=0 ⇒ 生成的 SQL 里**没有**这一段（见上）；开启时缺列 fail-closed
+             CASE WHEN ratio >= {thr}{gate} THEN 1 ELSE 0 END AS trig
       FROM r JOIN (SELECT ts_code AS s2, time AS t2, avg(close) OVER (PARTITION BY ts_code ORDER BY time ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS ma20
                    FROM bars) mm ON mm.s2 = r.ts_code AND mm.t2 = r.time
       WHERE 1 = 1
@@ -93,5 +117,6 @@ def signals(ctx):
            {w} AS weight, ratio AS prio, {lev} AS leverage
     FROM k
     ORDER BY time, ts_code
-    """.format(thr=thr, holdm1=hold - 1, w=w, lev=lev, start=start)
+    """.format(thr=thr, holdm1=hold - 1, w=w, lev=lev, start=start,
+               fsel=fund_sel, gate=gate_cond)
     return ctx.sql_signal(sql)

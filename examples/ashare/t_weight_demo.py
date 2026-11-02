@@ -51,8 +51,12 @@ def signals(ctx):
     w_scale = float(p.get("w_scale", 1.0))
     pm = str(p.get("prio_mode", "none")).lower()
     if pm not in ("none", "asc", "desc"):
-        from .errors import BadArgs  # 不会到这里：pipeline 已按 params 校验
-        raise BadArgs(f"prio_mode 须为 none|asc|desc，得到 {pm!r}")
+        # 🔴 2026-11-02：原来是 `from .errors import BadArgs`（包内相对导入）。两条理由必须换掉：
+        #    ① 老板硬约束「策略必须运行期自包含」—— 部署只往容器传**单个 .py**，相对导入在那种上下文必然失败；
+        #    ② loader 的受限命名空间本来就没有 BadArgs（白名单只有 pd/np/builtins）。
+        #    ValueError 在 loader 白名单内，语义同样是 bad_args。
+        #    判据：门禁「策略契约」域 ④ 策略自包含（`契约门禁.py::judge_selfcontained`）。
+        raise ValueError(f"prio_mode 须为 none|asc|desc，得到 {pm!r}")
     prio_sel = {
         "none": "NULL::DOUBLE AS prio",
         "asc": "CAST(rn AS DOUBLE) AS prio",

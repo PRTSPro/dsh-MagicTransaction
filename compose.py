@@ -96,10 +96,27 @@ def render(legs: list[dict], budget_scale: float = 0.85, max_positions: int = 10
            vol_target: float = 0.0, pd_brake: float = 0.0, pd_scale: float = 0.5,
            margin_frac: float | None = None, leverage_override: int | None = None,
            leg_margin: dict[str, float] | None = None,
-           leg_leverage: dict[str, int] | None = None) -> str:
+           leg_leverage: dict[str, int] | None = None,
+           leg_params: dict[str, dict] | None = None) -> str:
+    """`leg_params`：**组合级**覆盖某条腿的 CONFIG.params（键必须已声明，防拼错）。
+
+    为什么需要它（2026-11-02 实测）：腿参数的最优值可能取决于**组合的定仓口径** ——
+    `crypto_bear_rally_fade_4h` 的 `hold_bars` 在 r4b（frac×杠杆、名义 30%）下 40 根更好
+    （回撤 −39.17%→−32.43%，年化只降 2.8pp），但在 r4（weight、名义 8.5%）下 120 根更好
+    （40 根会把年化从 118.73% 打到 77.91%）。腿文件只能有一个缺省值 ⇒ 差异必须由组合声明。
+    """
     parts, metric_rows, warmup = [], [], 0
+    #: 合并后的 `crypto_columns`：**只有腿的 SQL 真的引用了该列才声明**
+    #  （2026-11-02）为什么不能盲合并：实盘 magic 引擎的 bars 只有 OHLCV，没有资金费；
+    #  腿文件里 `crypto_columns` 是静态声明（不管闸开关都在），盲合并会让"闸关闭"的组合
+    #  仍去要求 `funding_3d` ⇒ 部署闸门在**编译期**就报 `column not found`，连关掉闸都上不了线。
+    _cc_used: set[str] = set()
     for spec in legs:
-        sql, cfg, sha = load_leg(spec["file"], None)
+        _po = (leg_params or {}).get(spec["leg"])
+        sql, cfg, sha = load_leg(spec["file"], _po)
+        for _c in (cfg.get("crypto_columns") or []):
+            if str(_c) in sql:            # 列名出现在本腿 SQL 文本里 = 真的要用
+                _cc_used.add(str(_c))
         p = cfg["params"]
         lev = float(p.get("leverage", p.get("lev", 1.0)))
         if leg_leverage and spec["leg"] in leg_leverage:
@@ -134,7 +151,32 @@ def render(legs: list[dict], budget_scale: float = 0.85, max_positions: int = 10
     FROM {r['leg']}_s""" for r in metric_rows)
 
     vt_sub = repr(float(vol_target))
-    meta = json.dumps({"legs": metric_rows, "warmup": max(warmup, 800)}, ensure_ascii=False)
+    meta = json.dumps({"legs": metric_rows, "warmup": max(warmup, 800),
+                       "leg_params": {k: v for k, v in (leg_params or {}).items()}},
+                      ensure_ascii=False)
+
+    # 🔴 2026-11-02：`crypto_columns` 合并（老板令「改信号结构」轮）。
+    #    腿文件可以声明额外派生列（`funding_<N>d` / `funding_last` / `funding_n` / `age_bars` / `qv_pct`），
+    #    由 `sources.py` 的 `materialize_bars_lake` 以 **as-of（严格 < cut）** 拼进 bars 视图 ⇒ 防前视。
+    #    组合文件必须把这些列**合并声明**（pipeline 从 `CONFIG["crypto_columns"]` 取），
+    #    否则腿 SQL 引用 `funding_3d` 会直接报「列不存在」。
+    #    先例：`crypto_magic_r3.py` 手写声明 `["age_bars"]`；本函数此前**不支持**，故补上。
+    #    ⚠️ 只在**腿 SQL 真的引用**时才声明（`_cc_used`）—— 见循环里的说明。
+    _cc = _cc_used
+    _cc_line = ('    "crypto_columns": %s,\n' % json.dumps(sorted(_cc))) if _cc else ""
+
+    # 腿间资金配置表（老板 2026-11-02 口径：保证金 × 杠杆 = 名义）
+    # 为什么写进 docstring：这是"这个文件到底是什么配置"的唯一可读说明；
+    # 手改生成文件会在下次 compose 时被覆盖 ⇒ 必须由模板产生。
+    _alloc = "\n".join(
+        "  | %-6s | %-38s | %6.3f%% | %dx | %6.1f%% |" % (
+            r["leg"], r["file"], r["budget"] * 100,
+            int(float(r["lev_expr"])) if str(r["lev_expr"]).lstrip("-").isdigit() else 1,
+            r["budget"] * (float(r["lev_expr"]) if str(r["lev_expr"]).lstrip("-").isdigit() else 1.0) * 100)
+        for r in metric_rows)
+    _tot_frac = sum(r["budget"] for r in metric_rows)
+    _tot_nom = sum(r["budget"] * (float(r["lev_expr"]) if str(r["lev_expr"]).lstrip("-").isdigit() else 1.0)
+                   for r in metric_rows)
 
     _out = f'''# -*- coding: utf-8 -*-
 """crypto_magic_r4.py —— Magic R4：**生成文件，勿手改**。
@@ -146,12 +188,28 @@ def render(legs: list[dict], budget_scale: float = 0.85, max_positions: int = 10
 
 {chr(10).join('  · ' + r['leg'].ljust(6) + ' ← ' + r['file'] + ' @ ' + r['sha256'] for r in metric_rows)}
 
+## 腿间资金配置（保证金 frac = 每个持仓的保证金/权益；杠杆 = 交易所整数杠杆；名义 = frac × 杠杆）
+
+  | 腿      | 腿文件                                   | 保证金 frac | 杠杆 | 每笔名义 |
+  |:--|:--|--:|:--:|--:|
+{_alloc}
+  | **合计** |                                          | **{_tot_frac * 100:.2f}%** | — | **{_tot_nom * 100:.1f}%** |
+
+⚠️ `frac` 是**每个持仓**的保证金比例 ⇒ 同一腿可同时持多仓，组合保证金占用会叠加
+（是否够用看产物 `crypto.book.margin_peak`，>1.0 表示靠拒单截断）。
+
 ## 架构（老板 2026-11-01 定的分工）
 
 * **信号层** = 各腿文件：决定"买什么"（方向 + 腿内优先级 + 目标权重）。SQL 由各腿自己的 `signals()` 产出，
   本文件**逐字拼接**、不重写 —— 所以腿改了必须重跑 `compose.py`，`--check` 会判红。
 * **调度层** = 本文件的 `u/best/out_rows` 三段：决定"何时买/买多少"（跨腿优先级、预算缩放、
   每个 bar 只留一个目标、没有腿持仓时**显式写 0**）。
+
+## 🔴 自包含（老板 2026-11-02 硬约束）
+
+本文件**运行期零依赖**：不 import、不读文件、不用 `__file__`；腿的 SQL 已逐字内联。
+部署只传这一个 `.py`（`远端实盘.py deploy-strategy`）。判据 = 门禁「策略契约」域 ④。
+⚠️ **构建期**依赖腿文件（重新生成时要读），那是 compose 的事，与部署无关。
 
 ## 口径
 
@@ -169,7 +227,7 @@ CONFIG = {{
     "freq": "240min",
     "period": ["20240201", "20261030"],
     "funding": "live",
-    "universe": ["{"__POOL__"}"],
+{_cc_line}    "universe": ["{"__POOL__"}"],
     "params": {{
         # 前伸：取各腿最大 SQL 窗口（sh 的 MA300）与 400 的较大者 ⇒ 杜绝"窗口函数短窗估计"
         "bars_warmup_bars": {max(warmup, 800)},
@@ -260,6 +318,9 @@ def main() -> int:
                          "（腿内分配用；给了它就忽略 --margin-frac/--budget-scale）")
     ap.add_argument("--leg-leverage", default=None,
                     help="每腿杠杆（整数），逗号分隔：sh=2,lb=3,panic=1,ub=1（逐腿不同时用它）")
+    ap.add_argument("--leg-params", default=None,
+                    help="**组合级**覆盖某条腿的 CONFIG.params，逗号分隔「腿:键=值」：sh:hold_bars=40"
+                         "（腿参数最优值可能随定仓口径变；缺省=用腿文件自己的值）")
     ap.add_argument("--leverage", type=int, default=None,
                     help="统一交易所杠杆（整数旋钮）：名义 = 权益×frac×杠杆")
     ap.add_argument("--target", default=str(CRYPTO / "crypto_magic_r4.py"))
@@ -293,10 +354,44 @@ def main() -> int:
         if _badl:
             print(f"[compose] --leg-leverage 里有未知腿：{sorted(_badl)}", file=sys.stderr)
             return 2
+    #: 组合级腿参数覆盖：`sh:hold_bars=40,lb:sl=0.10`（键必须在腿的 CONFIG.params 里，否则 load_leg 报错）
+    _legp = None
+    if a.leg_params:
+        _legp = {}
+        for part in a.leg_params.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            head, sep, val = part.partition("=")
+            leg, sep2, key = head.partition(":")
+            if not sep or not sep2 or not key.strip():
+                print(f"[compose] --leg-params 格式须为「腿:键=值」，得到 {part!r}", file=sys.stderr)
+                return 2
+            try:
+                v: float | str = float(val)
+                if isinstance(v, float) and v.is_integer():
+                    v = int(v)
+            except ValueError:
+                v = val.strip()
+            _legp.setdefault(leg.strip(), {})[key.strip()] = v
+        _badp = set(_legp) - {x["leg"] for x in LEGS}
+        if _badp:
+            print(f"[compose] --leg-params 里有未知腿：{sorted(_badp)}", file=sys.stderr)
+            return 2
     text = render(LEGS, a.budget_scale, a.max_positions, a.vol_target,
                   margin_frac=a.margin_frac, leverage_override=a.leverage, leg_margin=_legm,
-                  leg_leverage=_legl
+                  leg_leverage=_legl, leg_params=_legp
                   ).replace("__VT__", str(a.vol_target)).replace("__POOL__", pool)
+
+    # 🔴 2026-11-02 修：`--out`/`--target` 指向别的文件名时，CONFIG.name 必须跟着文件名走。
+    #    否则产物跑起来报 `⚠ CONFIG.name≠文件名`（策略名与产物目录/台账/实盘指针全部错位），
+    #    且 `--check` 永远对不上（模板里 name 是硬编码的 crypto_magic_r4）。
+    #    判据：`--check` 对 r4b 必须 PASS；backtest 不得再报 name 不一致。
+    _emit = Path(a.target) if a.check else Path(a.out)
+    _stem = _emit.stem
+    if _stem != "crypto_magic_r4":
+        text = text.replace('"""crypto_magic_r4.py ——', '"""%s.py ——' % _stem, 1)
+        text = text.replace('"name": "crypto_magic_r4",', '"name": "%s",' % _stem, 1)
 
     if a.check:
         tgt = Path(a.target)
