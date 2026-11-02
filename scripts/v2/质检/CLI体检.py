@@ -484,7 +484,13 @@ def static_facts(path: Path, root: Path) -> dict:
                         reconf = True          # 变量/表达式：无法静态证伪，交给人看
             # envelope 由公共 helper 打出（`_common.emit_verdict` 等）也算"走了 envelope"：
             # 判据看的是**契约**，不是 `"schema"` 这七个字符落在哪个文件里。
-            if nm in ("emit_verdict", "emit_ok", "emit_fail", "emit", "envelope"):
+            # 🔴 2026-11-03 加 `emit_envelope` / `emit_subcommands_json` / `_emit`：
+            #    门禁「跨域写登记」D3 要求「JSON envelope」只有**一份实现**（`_cli.emit_envelope`），
+            #    于是把自造 envelope 改成调用共享层**正是正解** —— 但那份源码里没有 `"schema"` 字面
+            #    （契约由 `_cli` 打），F12 就把它判红了（实测 `scripts/v2/沟通台账.py`）。
+            #    这不是放宽：调用**唯一共享实现**比"本文件里出现过 schema 字符串"更硬。
+            if nm in ("emit_verdict", "emit_ok", "emit_fail", "emit", "envelope",
+                      "emit_envelope", "emit_subcommands_json", "_emit", "emit_json"):
                 schema_lit = True
                 schema_strong = True
             # `json.dumps(dict(schema=SCHEMA, …))` 这种**关键字**写法也算（只查字面量会漏）
