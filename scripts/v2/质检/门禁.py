@@ -1395,7 +1395,12 @@ DOMAIN_INPUTS: dict = {
     #    时 `--affect` 要么 rc=4 拒绝（fail-closed，正确）要么落到别的域（错配）——
     #    现场：本轮改了 `复盘.py` + `.agents/docs/复盘日报.md` + `daily-review` 技能，
     #    `--affect` 只报「复盘日报.md 没有登记输入面」。登记后：改这三类 ⇒ 必跑「复盘域」。
-    "复盘域": ["scripts/v2/复盘.py", ".agents/docs/复盘日报.md", ".agents/skills/daily-review"],
+    "复盘域": ["scripts/v2/复盘.py", ".agents/docs/复盘日报.md", ".agents/skills/daily-review",
+             # 🔴 2026-11-03：`回看.py` 是复盘 ② 会话阅读的**唯一入口**（`show <sid>` 读原文），
+             #    此前没登记输入面 ⇒ 本轮修它的短 id 匹配时 `--affect` 直接 fail-closed
+             #    （「1 条改动路径没有任何域登记输入面」），只能手工指定 --only。
+             #    登记后：改 回看.py ⇒ 必跑「复盘域」（与 10-31 给 复盘域 补登记同一形态）。
+             "scripts/v2/回看.py"],
     # 🔴 2026-11-01：**「陷阱台账」此前没有输入面登记** —— 实测改陷阱全集正本
     #    `.agents/docs/已知陷阱.md` 后 `--affect` 直接 fail-closed：「1 条改动路径没有任何域登记输入面」。
     #    登记后：改陷阱文档 / 侧车索引 ⇒ 必跑「陷阱台账」域（与上面 `复盘域` 同一类补登记）。
