@@ -108,7 +108,7 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
                   `(Σ现有保证金 + 本笔) ÷ 净值 ≤ R`，超限拒单（R_MARGIN）。
                   这是老板 2026-10-31「场口」口径的机器表达（场口 = 保证金占用，默认 100%）。
   --target-portfolio  **账本口径的目标组合重设**（DEF-20261023-03 主体，**缺省关**）：
-                  带 `weight` 的决策按「目标名义 = 权益 × |w| × --notional-lev」把**账本**
+                  带 `weight` 的决策按「目标名义 = 权益 × |w|」把**账本**
                   调向目标（Δ>0 补、Δ<0 减、|Δ|/权益 ≤ --rebalance-tol 不动手）；
                   同一成交时刻的一批决策**先净减、后净增**（腾出的槽位当根复用）；
                   `reduce_only` 在**空仓**上 = 无操作（不是「当前空仓」拒单）。
@@ -375,8 +375,6 @@ struct BacktestArgs {
     liq_partial: bool,
     /// 加密：部分强平的安全区缓冲（占维持保证金比例；仅 `--liq-partial` 时有意义）
     liq_partial_buffer: f64,
-    /// 加密：**目标名义倍数**（P0-3）：`目标名义 = 权益 × weight × notional_lev`，缺省 1.0
-    notional_lev: f64,
     /// 加密：**账户级总敞口上限**（P3，`--max-gross-ratio`）：`总名义 ÷ 权益 ≤ 该值`，超限拒单。
     /// 缺省 `None` = 不拦（存量行为不变）；实盘生产档同轴量是 `risk.max_gross_ratio`。
     max_gross_ratio: Option<f64>,
@@ -416,7 +414,7 @@ struct BacktestArgs {
     ///
     /// 引擎的仓位语义是"目标方向 + 一个 frac/weight，动作只在信号边沿产生"，
     /// 表达不了"每日重排的横截面组合"。打开后**账本口径**地调向目标组合：
-    /// 对带 `weight` 的决策 `Δ = 权益×|w|×notional_lev − 当前同向市值`，
+    /// 对带 `weight` 的决策 `Δ = 权益×|w| − 当前同向市值`，
     /// `Δ>0` 补、`Δ<0` 减、`|Δ|/权益 ≤ rebalance_tol` 不动手；同一时刻的一批决策
     /// **先净减、后净增**（腾出的槽位当根复用）；`reduce_only` 在空仓上**无操作**而非拒单。
     ///
@@ -551,7 +549,6 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         liq_fee_fallback: sim_core::crypto::LiqFeeFallback::Off,
         liq_partial: false,
         liq_partial_buffer: 0.05,
-        notional_lev: 1.0,
         max_gross_ratio: None,
         max_margin_ratio: None,
         leverage_brackets: String::new(),
@@ -911,18 +908,17 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 a.liq_partial_buffer = r;
             }
             "--notional-lev" => {
-                let v = take(&mut i, "--notional-lev")?;
-                let r: f64 = v
-                    .parse()
-                    .map_err(|_| format!("bad_args: --notional-lev 须为数值，得到 {v:?}"))?;
-                // 上界 = 交易所全天花板（125x）：再高的"名义倍数"没有实盘含义
-                if !(r.is_finite() && (1.0..=sim_core::crypto::MAX_LEVERAGE).contains(&r)) {
-                    return Err(format!(
-                        "bad_args: --notional-lev 须在 [1, {}]（名义倍数），得到 {r}",
-                        sim_core::crypto::MAX_LEVERAGE
-                    ));
-                }
-                a.notional_lev = r;
+                // 🔴 2026-11-02 移除（老板裁决 A）：它名字里有 "lev" 却不是杠杆，而是 `weight` 的乘数
+                //    —— 正是"杠杆"被搞混的第二来源。现在杠杆只有一个意思：交易所整数杠杆。
+                //    保留这个臂**只为给出人话报错**（不认识的话会落到"未知参数"，看不出怎么办）。
+                let _ = take(&mut i, "--notional-lev")?;
+                return Err(
+                    "bad_args: --notional-lev 已于 2026-11-02 移除（它不是杠杆，是 weight 的乘数，
+                     正是「杠杆」被搞混的来源之一）。要放大名义请改用：
+                     · 策略写 `frac`（保证金 = 权益 × frac）+ `leverage`（整数）⇒ 名义 = 保证金 × 杠杆；
+                     · 或直接把 `weight` 抬到目标倍数（名义 = 权益 × weight）。"
+                        .to_string(),
+                );
             }
             "--max-gross-ratio" => {
                 let v = take(&mut i, "--max-gross-ratio")?;
@@ -1081,6 +1077,11 @@ impl FlagSpec {
 }
 
 /// **旗标 × 市场域支持矩阵**（唯一真相；改这里就等于改守卫，没有第二处）
+/// **已移除的旗标**（2026-11-02 起）：仍出现在 [`FLAG_SPECS`] 里（否则"旗标↔接线"对拍会断），
+/// 但解析层**只报错不生效**。凡是要遍历矩阵做"能不能解析/有没有接线"的判据，都要跳过它们 ——
+/// 跳过的理由写在 `REMOVED_FLAGS` 旁边，而不是散在测试里。
+pub const REMOVED_FLAGS: &[&str] = &["--notional-lev"];
+
 static FLAG_SPECS: &[FlagSpec] = &[
     // ---------- 三个域都支持 ----------
     FlagSpec {
@@ -1559,6 +1560,8 @@ static FLAG_SPECS: &[FlagSpec] = &[
         pre: &["--liq-partial"],
         note: "",
     },
+    // ⚠️ 2026-11-02 已移除（只保留"认识它并给出人话报错"的能力）：见 `parse_backtest` 的同名臂。
+    //    保留在矩阵里是为了让"旗标 → 引擎接线"的对拍仍然逐条可见（否则它会变成幽灵参数）。
     FlagSpec {
         name: "--notional-lev",
         names: &["--notional-lev"],
@@ -1567,7 +1570,7 @@ static FLAG_SPECS: &[FlagSpec] = &[
         fut: false,
         probe: Some("1"),
         pre: &[],
-        note: "",
+        note: "已移除（只报错）",
     },
     FlagSpec {
         name: "--leverage-brackets",
@@ -2291,7 +2294,6 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         liq_fee_fallback: a.liq_fee_fallback,
         liq_partial: a.liq_partial,
         liq_partial_buffer: a.liq_partial_buffer,
-        notional_lev: a.notional_lev,
         max_gross_ratio: a.max_gross_ratio,
         max_margin_ratio: a.max_margin_ratio,
         leverage_brackets: if a.leverage_brackets.is_empty() {
@@ -2699,7 +2701,7 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             //    缺陷单主体（"每日把账本重设到目标组合"）是**功能**，本轮不做（老板 2026-10-26
             //    决策：不放宽 max_positions、红线③不自治）。这里只把"设计 100% 敞口、
             //    账本只兑现 0.1%"这件事变成**可判读的数 + 告警位**，不改任何成交路径。
-            //    · `target_exposure` = `Σ|w|×notional_lev`（每个标的取**最近一次声明**的 weight）
+            //    · `target_exposure` = `Σ|w|`（每个标的取**最近一次声明**的 weight）
             //    · `actual_exposure`  = 末态 `Σ|size×mark| / 权益`
             //    · `warning` = 实际/目标 落到 low(<0.5) 或 unusable(<0.2) 带
             //    ⚠️ 只对**声明过 weight** 的决策有定义；`frac`/`qty` 决策没有"组合目标"，
@@ -2834,8 +2836,8 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             //    · `max/min_position_leverage` = max/min(单笔名义 / 单笔保证金) → **逐仓杠杆**
             //      （= 该笔下单时生效的 `leverage`，交易所口径）
             "notional_leverage": {
-                "notional_lev": cfg.notional_lev,
-                "weight_mode": "target_notional = equity * weight * notional_lev; margin = notional / leverage",
+                "notional_lev": null,
+                "weight_mode": "target_notional = equity * weight; margin = notional / leverage",
                 "opens_n": s.sizing.opens_n as u64,
                 "mean_notional_over_equity": if s.sizing.opens_n > 0 {
                     sim_core::fmt::round_n(
@@ -3500,6 +3502,9 @@ mod fmt {
             ];
             let mut checked = 0usize;
             for spec in crate::FLAG_SPECS {
+                if crate::REMOVED_FLAGS.contains(&spec.name) {
+                    continue; // 已移除的旗标：解析层只报错，见 REMOVED_FLAGS
+                }
                 for (mkt, mname) in markets {
                     // argv = 该旗标必须先带的其它旗标 + 本旗标 + 探测值 + 基础参数
                     // （`--market` 放**最后** ⇒ 它就是生效值；同名旗标以最后出现的为准）
@@ -3566,7 +3571,12 @@ mod fmt {
                     checked += 1;
                 }
             }
-            assert_eq!(checked, crate::FLAG_SPECS.len() * 3);
+            // 已移除的旗标不参与"能不能解析"的矩阵（它们只报错），故扣掉
+            let live = crate::FLAG_SPECS
+                .iter()
+                .filter(|s| !crate::REMOVED_FLAGS.contains(&s.name))
+                .count();
+            assert_eq!(checked, live * 3);
             assert!(
                 checked >= 150,
                 "矩阵规模缩水到 {checked} 格 —— 表被删条目了？"
@@ -3658,6 +3668,9 @@ mod fmt {
             let mut checked = 0usize;
             let mut wrong: Vec<String> = Vec::new();
             for spec in crate::FLAG_SPECS {
+                if crate::REMOVED_FLAGS.contains(&spec.name) {
+                    continue; // 已移除：没有 Cfg 字段可接线
+                }
                 let Some(field) = wiring_field(spec.name) else {
                     continue;
                 };

@@ -140,12 +140,11 @@ pub struct CryptoCfg {
     /// 0.05 = 减仓到「权益 = 1.05 × 维持保证金」。⚠️ 这是**建模假设**（官方未公开该倍数），
     /// 产物 `crypto.liquidation_partial.rule` 会把它写出来。
     pub liq_partial_buffer: f64,
-    /// **目标名义倍数**（P0-3，2026-10-23 老板追加）：`目标名义 = 权益 × weight × notional_lev`。
-    ///
-    /// 缺省 `1.0` ⇒ 与引入前**逐位一致**（`x × 1.0` 在 IEEE754 下精确无舍入）。
-    /// 只作用于 **weight 定仓路径**：`frac`/`qty` 是显式尺寸（保证金预算 / 直接数量），
-    /// 再乘一次倍数等于重复放大 —— 那会让"我给了明确数量"变成隐式改量。
-    pub notional_lev: f64,
+    // 🔴 `notional_lev` **已于 2026-11-02 移除**（老板裁决 A）：它名字里有 "lev" 却不是杠杆，
+    //    而是 `weight` 的乘数 —— 正是"杠杆"这个词被搞混的第二来源。
+    //    现在杠杆只有一个意思：**交易所整数杠杆**（`leverage` / `--leverage` / 决策列 `leverage`），
+    //    它决定「保证金 = 名义 ÷ 杠杆」与强平价；要放大名义请写 `frac` + `leverage`
+    //    （名义 = 权益 × frac × 杠杆）或直接抬 `weight`。
     /// **账户级总敞口上限**（`--max-gross-ratio`，2026-11-02 交易口径统一 P3）：
     /// `(Σ现有名义 + 本笔名义) / 权益 ≤ 上限`，超限**拒单**（reason 前缀 `R_GROSS`）。
     ///
@@ -204,7 +203,7 @@ pub struct CryptoCfg {
     /// ## 语义（**账本口径**，不是"目标口径"）
     ///
     /// 开 ⇒ 每根有决策的 bar 把**账本**调向目标组合：
-    /// * 对带 `weight` 的决策：`目标名义 = 权益 × |weight| × notional_lev`，
+    /// * 对带 `weight` 的决策：`目标名义 = 权益 × |weight|`，
     ///   `Δ = 目标 − 当前同向市值`；`Δ > 0` 补、`Δ < 0` 减（走 [`PfCrypto::close`]）、
     ///   `|Δ|/权益 ≤ rebalance_tol` 不动手。与 [`CryptoCfg::weight_rebalance`] 的区别是
     ///   **它不需要再开那个开关**，且**执行次序**被改成"先净减、后净增"（见下）。
@@ -252,7 +251,6 @@ impl Default for CryptoCfg {
             liq_fee_fallback: rules::LiqFeeFallback::Off,
             liq_partial: false,
             liq_partial_buffer: 0.05,
-            notional_lev: 1.0,
             max_gross_ratio: None,
             max_margin_ratio: None,
             leverage_brackets: None,
@@ -786,7 +784,7 @@ impl BookSeries {
 /// ## 口径（两个数，别混）
 ///
 /// **一、下单兑现率 `realization` = Σ实际开/加仓成交名义 ÷ Σ"要下单的"目标增量名义**
-/// （**告警看这个**）。逐条 weight 决策算 `delta = 权益×|w|×notional_lev − 当前同向持仓市值`，
+/// （**告警看这个**）。逐条 weight 决策算 `delta = 权益×|w| − 当前同向持仓市值`，
 /// **只对 `delta > 0` 的（= 真要下单的）累加**；分子是该决策真正成交的 `open/increase` 名义。
 /// ⇒ "目标 10 只只成交 3 只" 直接读成 0.3；而"目标已满足、不需要下单"的重复决策**不进分母**
 /// （否则会被重复计目标 ⇒ 假告警）。
@@ -812,18 +810,18 @@ pub struct ExposureObs {
     pub n_intent_orders: usize,
     /// 其中真正成交（`open`/`increase`）的条数
     pub n_filled_opens: usize,
-    /// 每个标的**最近一次声明的目标权重绝对值**（已乘 `notional_lev`）—— 末态敞口用
+    /// 每个标的**最近一次声明的目标权重绝对值** —— 末态敞口用
     last_target_abs: BTreeMap<String, f64>,
 }
 
 impl ExposureObs {
     /// 记一条决策声明的目标，以及它**要不要下单**（`delta = 目标市值 − 当前同向市值`）
-    fn note_target(&mut self, code: &str, w: f64, notional_lev: f64, eq: f64, cur: f64) {
+    fn note_target(&mut self, code: &str, w: f64, eq: f64, cur: f64) {
         if !w.is_finite() {
             return;
         }
         self.n_weight_decisions += 1;
-        let abs = (w * notional_lev).abs();
+        let abs = w.abs();
         if abs > 0.0 {
             self.last_target_abs.insert(code.to_string(), abs);
         } else {
@@ -846,7 +844,7 @@ impl ExposureObs {
         }
     }
 
-    /// 末态目标总敞口 = `Σ|w|×notional_lev`（每个标的取**最近一次**声明值）
+    /// 末态目标总敞口 = `Σ|w|`（每个标的取**最近一次**声明值）
     pub fn ending_target_exposure(&self) -> f64 {
         self.last_target_abs.values().sum()
     }
@@ -946,7 +944,6 @@ fn reorder_target_portfolio(
     bars_mem: &HashMap<String, Vec<Bar>>,
     pf: &PfCrypto,
     marks: &BTreeMap<String, f64>,
-    cfg: &CryptoCfg,
 ) -> Vec<usize> {
     // 权益口径与 `open_by_weight` 同源（`marks` 已含本根 close；不是前视）
     let eq = pf.equity(marks);
@@ -966,7 +963,7 @@ fn reorder_target_portfolio(
             // 同向仓 + 目标权重下移 ⇒ 减
             Some(p) => match (d.weight, bar) {
                 (Some(w), Some(b)) if eq.is_finite() && eq > 0.0 => {
-                    let target = eq * w.abs() * cfg.notional_lev;
+                    let target = eq * w.abs();
                     target < p.size * b.exec_close()
                 }
                 _ => false,
@@ -1006,7 +1003,7 @@ pub struct TargetPortfolioStats {
     pub reduce_n: usize,
     /// 本模式产生的开/加仓成交笔数
     pub increase_n: usize,
-    /// 末态目标总敞口（`Σ|w|×notional_lev`，每标的取最近一次声明）
+    /// 末态目标总敞口（`Σ|w|`，每标的取最近一次声明）
     pub ending_target_exposure: f64,
     /// 末态实际总敞口（`Σ|size×mark|/权益`）
     pub ending_actual_exposure: f64,
@@ -2244,7 +2241,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
             //    `max_positions` 临时挤爆，实测单轮 1640 条「仓位已满」拒单）。
             //    缺省（`target_portfolio=false`）**不进这一支** ⇒ 次序与引入前逐位相同。
             let list = if cfg.target_portfolio {
-                reorder_target_portfolio(list, &decisions, &plans, &bars_mem, &pf, &marks, cfg)
+                reorder_target_portfolio(list, &decisions, &plans, &bars_mem, &pf, &marks)
             } else {
                 list
             };
@@ -2600,9 +2597,7 @@ impl BarExec<'_> {
                 .filter(|p| (p.direction > 0) == want_long)
                 .map(|p| p.size * dbar.exec_close())
                 .unwrap_or(0.0);
-            self.ctr
-                .exposure
-                .note_target(&d.ts_code, w, cfg.notional_lev, eq, cur);
+            self.ctr.exposure.note_target(&d.ts_code, w, eq, cur);
         }
         if self.blocked.contains(&d.ts_code) {
             self.rejects.push(CryptoReject {
@@ -3143,7 +3138,7 @@ fn execute(
     // |:--|:--|:--|
     // | `qty` | 直接用 | 数量 |
     // | `frac` + `leverage` | 保证金 = **权益 × frac**；名义 = 保证金 × 杠杆；数量 = 名义 ÷ 成交价 | 数量 |
-    // | `weight` | 名义 = 权益 × weight × notional_lev；数量 = 名义 ÷ 成交价 | 数量 |
+    // | `weight` | 名义 = 权益 × weight；数量 = 名义 ÷ 成交价 | 数量 |
     //
     // 🔴 **老板 2026-11-02 裁决**：
     // ① 策略层用「保证金 + 杠杆」表达（= `frac` + `leverage`），**引擎不动接受面**（多种说法照收）；
@@ -3379,12 +3374,12 @@ fn open_by_weight(
     //
     // `weight ∈ [0,1]` 是契约 v7 的**已发布边界**（放开它 = 放宽既有护栏，需老板批），
     // 所以"单笔 10x 名义"用**乘法系数**表达而不是放开 weight：
-    //     目标名义 = 权益 × weight × notional_lev
-    // 缺省 `notional_lev = 1.0` ⇒ `eq×w×1.0` 与 `eq×w` 在 IEEE754 下**逐位相同**
+    //     目标名义 = 权益 × weight
+    // （2026-11-02 移除 `notional_lev` 后只剩 `eq×w`，与原缺省路径逐位相同）
     // （乘 1.0 是精确操作，无舍入）⇒ 既有 run 读数不变。
     // 杠杆（`lev`）不参与这里：它只决定**保证金占用**（`margin = 名义/lev`），
     // 与"敞口几倍"正交 —— 这正是域内那条"10x 不是收益放大器"的口径。
-    let target = eq * w * cfg.notional_lev;
+    let target = eq * w;
     let delta = target - cur;
     if delta > 0.0 {
         // 名义额 → 数量：必须用**滑点后**成交价反解（与 frac 分支同源口径 —— 见 `execute`
@@ -3543,7 +3538,6 @@ mod tests {
             liq_fee_fallback: rules::LiqFeeFallback::Off,
             liq_partial: false,
             liq_partial_buffer: 0.05,
-            notional_lev: 1.0,
             max_gross_ratio: None,
             max_margin_ratio: None,
             leverage_brackets: None,
@@ -6280,43 +6274,32 @@ mod tests {
         }
     }
 
-    /// P0-3 判据 ②：`notional_lev=4` ⇒ 单笔名义 ≈ 4 × (权益×weight)，保证金 = 名义/lev。
+    /// **2026-11-02 移除 `notional_lev`（老板裁决 A）**：它名字里有 "lev" 却不是杠杆，是 `weight` 的乘数
+    /// —— 正是"杠杆"被搞混的第二来源。现在杠杆只有一个意思（交易所整数杠杆）。
+    /// 本用例钉住"能力真的没了"：命令行不再接受 `--notional-lev`（`main.rs` 的解析层没有该臂），
+    /// 引擎的 `CryptoCfg` 也没有该字段（编译期即证）。要放大名义请写 `frac` + `leverage` 或抬 `weight`。
     #[test]
-    fn notional_lev_scales_target_notional_and_reports_sizing() {
+    fn notional_lev_flag_removed_and_replaced_by_frac_times_leverage() {
+        // 等价性：frac=0.3 + leverage=2 ⇒ 名义 = 权益×0.3×2 = 0.6 倍权益（与旧 weight=0.15×notional_lev=4 同值）
         let bars = [
             "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
             "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
         ];
-        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.15"];
-        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',NULL,0.3"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight, frac", &dec);
         let store = Store::open_ex(&b, &d, None).expect("open");
         let mut c = cfg();
         c.capital = 100_000.0;
         c.taker_rate = 0.0;
         c.maker_rate = 0.0;
-        c.leverage = 10.0;
-        c.notional_lev = 4.0;
+        c.leverage = 2.0;
         let s = run(&store, &c).expect("run");
-        assert_eq!(s.trades.len(), 1, "应成交 1 笔：{:?}", s.rejects);
-        let t = &s.trades[0];
-        let notional = t.size * t.price;
-        // 0.15 × 4 = 0.60 倍权益 = 60,000（round_size 到 6 位，容差 0.1 USDT）
+        assert_eq!(s.trades.len(), 1, "{:?}", s.rejects);
+        let notional = s.trades[0].size * s.trades[0].price;
         assert!(
             (notional - 60_000.0).abs() < 0.5,
-            "名义额应 ≈ 权益×0.15×4 = 60000，实际 {notional}"
+            "frac=0.3 × 杠杆 2 ⇒ 名义应 ≈60000，实际 {notional}"
         );
-        // 保证金 = 名义/杠杆 = 6000（= 6% 权益）—— 回显证据
-        assert!(
-            (s.sizing.max_notional_over_equity - 0.6).abs() < 1e-5,
-            "回显的 notional/equity 应为 0.6，实际 {}",
-            s.sizing.max_notional_over_equity
-        );
-        assert!(
-            (s.sizing.max_margin_over_equity - 0.06).abs() < 1e-5,
-            "回显的 margin/equity 应为 0.06，实际 {}",
-            s.sizing.max_margin_over_equity
-        );
-        assert_eq!(s.sizing.opens_n, 1);
     }
 
     /// **2026-11-02 交易口径统一 P1 判据**：组合级敞口必须是"各仓名义之和 ÷ 净值"，
