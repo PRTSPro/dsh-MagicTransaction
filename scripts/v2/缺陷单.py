@@ -132,6 +132,25 @@ def next_dirname(root: Path, today: str) -> str:
     raise SystemExit("当日序号用尽（99）—— 换个日期或清理库")
 
 
+def _write_with_bak(p: Path, text: str) -> None:
+    r"""写证据类正文，**先留一份 `.bak` 再写**（2026-11-03 加，IMP-20261016-33）。
+
+    起因（实测，不是设想）：`工作区\缺陷单\` 的正文被工具写坏过两次 —— 一次整篇落成
+    0x0B 控制符（`scripts\v2` 的 `\v` 被当真转义），一次被写成 0 字节；而 `工作区\` **不入 git**、
+    G 盘快照当时落后 12 天 ⇒ **证据真的丢过**。这类目录没有回滚通道，代价是"证据永久没了"。
+
+    口径：写前若该文件已有**非空**内容 ⇒ 先 `copy2` 成 `<原名>.bak`（只留一代，覆盖旧的）；
+    `.bak` 失败**不阻断**正写（备份是保险不是闸），但要在 stderr 说一声。
+    判据：`--self-test` 里"写两次 ⇒ `.bak` 里是**上一次**的内容"，且"文件不存在时不留空 .bak"。
+    """
+    try:
+        if p.is_file() and p.stat().st_size > 0:
+            shutil.copy2(p, p.with_suffix(p.suffix + ".bak"))
+    except OSError as e:                                       # noqa: BLE001
+        print(f"⚠️ .bak 备份失败（继续写正文）：{p.name} — {e}", file=sys.stderr)
+    p.write_text(text, encoding="utf-8")
+
+
 def cmd_new(args: list[str]) -> int:
     opt = _parse_opts(args, {"--title": str, "--area": str, "--severity": str,
                              "--owner": str, "--acceptance": str, "--evidence": list})
@@ -159,7 +178,7 @@ def cmd_new(args: list[str]) -> int:
         "> 状态：`open`（出单 2026-xx-xx）｜六段缺段 = 没写完｜证据放本目录、**只增不改**",
         "",
     ] + [f"## {i + 1}. {s}\n\n（待填）\n" for i, s in enumerate(SECTIONS)])
-    (d / "缺陷单.md").write_text(front + body, encoding="utf-8")
+    _write_with_bak(d / "缺陷单.md", front + body)
     copied: list[str] = []
     for ev in opt.get("--evidence", []) or []:
         p = Path(ev)
@@ -256,7 +275,7 @@ def cmd_close(args: list[str]) -> int:
     text = _set(text, "closed", today)
     commit = f"（commit {opt['--commit']}）" if opt.get("--commit") else ""
     text = text.rstrip() + (f"\n\n---\n\n**关闭（{today}{commit}）**：{opt['--note']}\n")
-    md.write_text(text, encoding="utf-8")
+    _write_with_bak(md, text)
     print(f"✓ 已关单 {tid} —— {opt['--note'][:60]}{commit}")
     print("  （正文与同目录证据**未改动**；状态字段已置 closed）")
     return 0
@@ -337,6 +356,18 @@ def self_test() -> int:
         # parse_frontmatter 值里带冒号只切第一个
         cases.append(("值含冒号只切第一个",
                       parse_frontmatter("---\ntitle: a: b\n---\n").get("title") == "a: b", ""))
+        # ⑬（2026-11-03，IMP-20261016-33）：证据类正文写前留 .bak —— 写两次，.bak 必须是**上一次**内容
+        _bk = tmp / "bak_probe.md"
+        _write_with_bak(_bk, "第一版正文\n")
+        cases.append(("① 首写（文件不存在）不产生 .bak", not (_bk.parent / "bak_probe.md.bak").exists(),
+                      str(list(_bk.parent.glob("bak_probe*")))))
+        _write_with_bak(_bk, "第二版正文\n")
+        _bak = _bk.parent / "bak_probe.md.bak"
+        cases.append(("② 再写 ⇒ .bak = 上一版（可回滚，不再丢证据）",
+                      _bak.is_file() and _bak.read_text(encoding="utf-8") == "第一版正文\n",
+                      _bak.read_text(encoding="utf-8")[:20] if _bak.is_file() else "(无 .bak)"))
+        cases.append(("③ 正写仍然生效（.bak 不许顶掉正文）",
+                      _bk.read_text(encoding="utf-8") == "第二版正文\n", _bk.read_text(encoding="utf-8")[:20]))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("== 缺陷单.py --self-test ==")

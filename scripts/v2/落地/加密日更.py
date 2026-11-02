@@ -238,8 +238,17 @@ def log(msg: str) -> None:
     日志时间与库内 `ts` / 账本 `created_at` 差 8 小时。对时间（"这根 bar 是什么时候
     落的""某日 02:25 那次截断"）时会直接误导，而这类对时间恰恰是排查数据问题的常用手段。
     与 `_utcnow()` 同源，日志与库内口径自此一致。
+
+    🔴 **stderr 写必须 fail-open**（2026-11-03 修，`IMP-20261016-14`）：Windows 下 stdin/stdout
+    被关闭或管道断开时（计划任务 / 被父进程提前 kill），`print(..., file=sys.stderr)` 会抛
+    `OSError`/`ValueError`。裸写会把**「让路 rc=3」变成未捕获异常**（栈打到一半、锁没释放、
+    还可能留孤儿子进程），而"人读日志写不出去"从来不该阻断数据链 —— 落盘那份 `_LOG.info` 才是
+    唯一真源。判据：`--self-test` 里把 stderr 换成坏对象（写即抛）后 `log()` 仍不抛。
     """
-    print(f"[{_utcnow():%H:%M:%S}] {msg}", file=sys.stderr, flush=True)
+    try:
+        print(f"[{_utcnow():%H:%M:%S}] {msg}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):        # 管道断开 / 句柄已关 ⇒ 只丢人读行，不丢数据
+        pass
     _LOG.info(msg, quiet=True)   # 只落盘：人读那行仍由上面的 print 出
 
 
@@ -2890,6 +2899,31 @@ def self_test() -> int:
         ok = False
         print(f"  ✗ 原始层缺日分流②：单元 {[u[0] for u in _u21]} / 缺 {_m21}"
               f"（应为 1 个逐日单元 + 3 天 missing）")
+
+    # ── stderr fail-open（2026-11-03 加，IMP-20261016-14）────────────────────────
+    # 现场：Windows 计划任务 / 父进程提前 kill ⇒ stderr 句柄已关，`print(..., file=sys.stderr)`
+    # 抛 OSError/ValueError ⇒ "让路 rc=3" 变成未捕获异常（栈打到一半、锁没释放、留孤儿子进程）。
+    # 判据：把 stderr 换成"写即抛"的坏对象，`log()` 仍不许抛（人读行丢了可以，数据链不能断）。
+    import io as _io
+    import sys as _sys
+
+    class _BadStderr(_io.TextIOBase):
+        def write(self, _s):                                        # noqa: D401
+            raise OSError(22, "stderr handle closed (simulated)")
+
+        def flush(self):
+            raise ValueError("I/O operation on closed file")
+
+    _keep_err = _sys.stderr
+    try:
+        _sys.stderr = _BadStderr()
+        log("stderr 已关：这行必须被吞掉，不许抛")
+        print("  ✓ stderr 写失败 ⇒ log() fail-open（不抛、不阻断数据链）")
+    except Exception as _e:                                         # noqa: BLE001
+        ok = False
+        print(f"  ✗ stderr 写失败竟抛了 {type(_e).__name__}: {_e}（IMP-20261016-14 回归）")
+    finally:
+        _sys.stderr = _keep_err
 
     print("自检：全部通过" if ok else "自检：**有失败**")
     return 0 if ok else 1
