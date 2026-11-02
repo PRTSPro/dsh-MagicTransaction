@@ -591,14 +591,16 @@ pub struct RulesCtx {
 ///
 /// | 字段 | 定义 | 含义 |
 /// |:--|:--|:--|
-/// | `max_notional_over_equity` | `max(N / E)` | **单笔账户杠杆**（名义 ÷ 权益）——"这档名义是几倍权益" |
-/// | `max_margin_over_equity` | `max(M / E)` | 单笔保证金占用 ÷ 权益 |
+/// | `max_notional_over_equity` | `max(N / E)` | **单笔**最大名义占权益 —— 🔴 **不是"账户杠杆"**（2026-11-02 口径统一改口）：账户级敞口倍数 = `Σ名义 / 净值`，见 [`BookSeries`] 的 `gross_peak` |
+/// | `max_margin_over_equity` | `max(M / E)` | **单笔**保证金占用 ÷ 权益（组合级看 [`BookSeries::margin_peak`]） |
 /// | `max_position_leverage` | `max(N / M)` | **逐仓杠杆**（名义 ÷ 保证金）= 下单时的 `leverage`（交易所口径） |
 /// | `min_position_leverage` | `min(N / M)` | 同上取下界（同一轮里不同决策可带不同 `leverage` 列） |
 ///
-/// 🔴 **修正前的错**（2026-10-23 Lead 复核抓到）：旧实现算的是
-/// `max_notional_over_equity / max_margin_over_equity` —— **两个独立最大值相除**，
-/// 不是任何一笔的杠杆；只有"每笔比值都相同"时才碰巧相等。现在改成**逐笔** `N/M` 取最值。
+/// 🔴 **两个同名不同义的历史坑（改口径前必读）**：
+/// 1. 2026-10-23 之前 `max_position_leverage` 算成 `max(N/E) / max(M/E)`（两个独立最大值相除，
+///    不是任何一笔的杠杆）—— 只有每笔比值相同才碰巧相等；现已改**逐笔** `N/M`。
+/// 2. 2026-11-02 之前 `max_notional_over_equity` 被注成"账户杠杆" —— 它是**单笔**，
+///    老板口径的账户级读数在 `BookSeries`（组合合计 ÷ 净值）。
 #[derive(Debug, Default, Clone)]
 pub struct SizingStats {
     pub opens_n: usize,
@@ -644,6 +646,113 @@ impl SizingStats {
         ));
         self.top.sort_by(|a, b| b.4.total_cmp(&a.4));
         self.top.truncate(5);
+    }
+}
+
+/// **组合级敞口 / 保证金占用的时间序列**（2026-11-02 交易口径统一 P1，交易所口径）。
+///
+/// ## 为什么要有它（老板 2026-11-02 令：全部统一到真实交易口径）
+///
+/// 本引擎原先只有两个「看着像敞口」的数，**都不是老板口径的敞口倍数**：
+/// - `SizingStats::max_notional_over_equity` = **单笔**最大 `N/E`（见 [`SizingStats`]）；
+/// - `ExposureStats::ending_actual_exposure` = **末态**一次 `Σ|size×mark|/E`。
+///
+/// 老板口径（`AGENTS.md` 硬约定 3b）= **持仓市值合计 ÷ 净值**，要的是**时间序列的峰值**；
+/// 单笔最大值相加会高估，只看末态会漏掉中途。
+///
+/// ## 口径（写死，别再改）
+///
+/// | 量 | 公式 | 分母 | 价源 |
+/// |:--|:--|:--|:--|
+/// | 敞口倍数 `gross` | `Σ_i abs(size_i × mark_i)` | 当根 `pf.equity(&marks)` | 该标的**已处理 bar 的收盘价**，无 bar 回退 `entry_price` |
+/// | 保证金占用 `margin` | `Σ_i p.margin_i` | 同上 | 逐仓**开仓时锁定量**（不随价格重算，口径同交易所 `isolatedMargin`） |
+///
+/// 🔴 **两个口径陷阱（2026-11-02 实测，写进判据防复发）**：
+/// 1. 峰值**依赖快照频率**：逐笔 148.86% vs 日末 131.32%（同一份 run，差 17.5pp）
+///    ⇒ 本结构按**每根 bar 处理完**取一次样，并在产物里写 `n_obs` 让消费侧知道密度。
+/// 2. **不能拿 `gross_peak / leverage` 反推保证金峰值** —— 两个峰值发生在**不同时刻**，
+///    实测 1.5 档：敞口峰值在 2024-04-13、保证金峰值在 2025-11-10（且有的腿是 1x）。
+#[derive(Debug, Default, Clone)]
+pub struct BookSeries {
+    n_obs: usize,
+    sum_gross: f64,
+    max_gross: f64,
+    max_gross_at: String,
+    max_gross_positions: usize,
+    sum_margin: f64,
+    max_margin: f64,
+    max_margin_at: String,
+    max_margin_positions: usize,
+    /// 峰值时刻的净值（便于复核那个百分比的分母是多少钱）
+    max_gross_equity: f64,
+    max_margin_equity: f64,
+}
+
+impl BookSeries {
+    /// 每个时刻（bar 处理完）采一次样。`equity ≤ 0` 的破产态不取样（分母无意义）。
+    pub fn observe(&mut self, t: &str, equity: f64, gross: f64, margin: f64, n_positions: usize) {
+        if !(equity.is_finite() && equity > 0.0) || !gross.is_finite() || !margin.is_finite() {
+            return;
+        }
+        let g = gross / equity;
+        let m = margin / equity;
+        self.n_obs += 1;
+        self.sum_gross += g;
+        self.sum_margin += m;
+        if g > self.max_gross {
+            self.max_gross = g;
+            self.max_gross_at = t.to_string();
+            self.max_gross_positions = n_positions;
+            self.max_gross_equity = equity;
+        }
+        if m > self.max_margin {
+            self.max_margin = m;
+            self.max_margin_at = t.to_string();
+            self.max_margin_positions = n_positions;
+            self.max_margin_equity = equity;
+        }
+    }
+
+    pub fn gross_peak(&self) -> f64 {
+        self.max_gross
+    }
+    pub fn gross_mean(&self) -> f64 {
+        if self.n_obs == 0 {
+            0.0
+        } else {
+            self.sum_gross / self.n_obs as f64
+        }
+    }
+    pub fn margin_peak(&self) -> f64 {
+        self.max_margin
+    }
+    pub fn margin_mean(&self) -> f64 {
+        if self.n_obs == 0 {
+            0.0
+        } else {
+            self.sum_margin / self.n_obs as f64
+        }
+    }
+    pub fn n_obs(&self) -> usize {
+        self.n_obs
+    }
+    pub fn max_gross_at(&self) -> &str {
+        &self.max_gross_at
+    }
+    pub fn max_margin_at(&self) -> &str {
+        &self.max_margin_at
+    }
+    pub fn max_gross_positions(&self) -> usize {
+        self.max_gross_positions
+    }
+    pub fn max_margin_positions(&self) -> usize {
+        self.max_margin_positions
+    }
+    pub fn max_gross_equity(&self) -> f64 {
+        self.max_gross_equity
+    }
+    pub fn max_margin_equity(&self) -> f64 {
+        self.max_margin_equity
     }
 }
 
@@ -970,6 +1079,12 @@ pub struct CryptoSummary {
     pub tiers_uncovered: Vec<String>,
     /// 本次回测涉及的标的中，**强平清算费未建模**的符号数（D-LIQFEE 回显）
     pub liq_fee_unmodeled_n: usize,
+    /// **组合级敞口 / 保证金占用时间序列**（2026-11-02 交易口径统一 P1）。
+    ///
+    /// 这是产物里**唯一**能回答"这一轮最高几倍敞口、保证金占用最高多少"的字段；
+    /// 消费侧别再拿 `sizing.max_notional_over_equity`（单笔）或
+    /// `exposure.ending_actual_exposure`（末态）当账户级读数。
+    pub book: BookSeries,
     /// 本次回测涉及的标的中，**档位文件已给出实测强平费率**的符号名单（升序）。
     ///
     /// 2026-10-15 日线就绪度探针补：原先只有"未建模个数"，与 `costs.liq_fee_rate`
@@ -1575,6 +1690,13 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         },
         ..Default::default()
     };
+    // 组合级敞口 / 保证金占用序列（2026-11-02 口径统一）：**逐时刻**采样，
+    // 口径见 [`BookSeries`]。放在 `ctr` 之外是因为它要在每根 bar 之后无条件取样
+    // （`ctr` 里的观测都是"事件驱动"的，敞口是"状态驱动"的）。
+    let mut book = BookSeries::default();
+    // 上一个时刻的完整账本快照（等时刻切换时才落，见循环内注释）。
+    // 元组 = (时刻, 权益, 敞口名义, 保证金, 持仓数)
+    let mut last_book: Option<(String, f64, f64, f64, usize)> = None;
     // **旧口径必须出声**（老板 2026-10-24：错误口径可以留着复现旧 run，但不许静默）
     if cfg.liq_order.is_deprecated() {
         eprintln!(
@@ -2126,6 +2248,31 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         //    修法：每根 bar 处理完先记下 (cash, equity) —— 此刻 `marks` 用的正是**本根**收盘价，
         //    即"当天最后一根 bar 的市值"；日切时回填的是**前一天**的那份。
         let eq_now = pf.equity(&marks);
+        // **组合级敞口/保证金**取样（2026-11-02 口径统一 P1）：口径 = 交易所口径
+        // （名义用**标记/收盘价**、保证金用**逐仓开仓锁定量**）。
+        //
+        // 🔴 **每个时刻只采一次**：`timeline` 是 `(时刻, 标的, …)` 排序展开的，同一时刻 N 个标的
+        //    会产生 N 条循环 ⇒ 若逐条采样，`n_obs` 被标的数放大 N 倍、`gross_mean` 变成
+        //    "按有 bar 的标的数加权"（不是按时间加权）。这里改为：只有**时刻切换**时，
+        //    才把上一个时刻**最后一根 bar 处理完**的完整账本写进序列。
+        {
+            let gross_now: f64 = pf
+                .positions
+                .iter()
+                .map(|(code, p)| {
+                    let px = marks.get(code).copied().unwrap_or(p.entry_price);
+                    (p.size * px).abs()
+                })
+                .sum();
+            let margin_now: f64 = pf.positions.values().map(|p| p.margin).sum();
+            let n_now = pf.positions.len();
+            if let Some((pt, pe, pg, pm, pn)) = last_book.take()
+                && pt.as_str() != t.as_str()
+            {
+                book.observe(&pt, pe, pg, pm, pn);
+            }
+            last_book = Some((t.to_string(), eq_now, gross_now, margin_now, n_now));
+        }
         if !cur_date.is_empty() && date != cur_date {
             equity.push((cur_date.clone(), prev_cash, prev_eq));
             if cfg.emit_state.is_some() {
@@ -2154,6 +2301,11 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         // 与 prev_cash/prev_eq 并列维护，供下一次日切回填（见上面的说明）
         prev_margin = pf.positions.values().map(|p| p.margin).sum();
         prev_unrealized = pf.unrealized(&marks);
+    }
+    // **敞口序列的收尾**：最后一个时刻没有"下一个时刻"来触发落盘，这里补一次
+    // （与上面的持仓快照 flush 同一形态；漏了它 = 末段敞口永远不进统计）。
+    if let Some((pt, pe, pg, pm, pn)) = last_book.take() {
+        book.observe(&pt, pe, pg, pm, pn);
     }
     // flush 最后一个时刻的持仓快照（循环内只在**时刻推进**时落，末时刻没有"下一个"）
     if cfg.emit_state.is_some() && !snap_t.is_empty() {
@@ -2280,6 +2432,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         size_step_rounded_n: rules.size_step_rounded_n,
         price_tick_rounded_n: rules.price_tick_rounded_n,
         sizing: rules.sizing.clone(),
+        book,
         liq_trigger: ctr.liq_trig,
         fill_slip: ctr.fill_slip,
         exposure: exposure_stats,
@@ -5913,6 +6066,84 @@ mod tests {
             s.sizing.max_margin_over_equity
         );
         assert_eq!(s.sizing.opens_n, 1);
+    }
+
+    /// **2026-11-02 交易口径统一 P1 判据**：组合级敞口必须是"各仓名义之和 ÷ 净值"，
+    /// 而不是"单笔最大"。
+    ///
+    /// 构造：两个标的各 `weight=0.6` ⇒ 同一时刻组合敞口 = 1.2 倍净值；
+    /// 而 `sizing.max_notional_over_equity`（单笔）仍然是 0.6。
+    /// ⇒ 若有人把 `book.gross_peak` 实现成"逐笔最大值"，本用例当场红（0.6 ≠ 1.2）。
+    /// 保证金侧同时钉住：`leverage=2` ⇒ 锁定量 = 名义/2 ⇒ 组合保证金占用 ≈ 0.6。
+    #[test]
+    fn book_series_is_portfolio_sum_not_single_order_max() {
+        let bars = [
+            "'AAAUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'AAAUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'AAAUSDT','2026-10-01 00:02:00',100.0,100.0,100.0,100.0,0,0",
+            "'BBBUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BBBUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'BBBUSDT','2026-10-01 00:02:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = [
+            "'AAAUSDT','2026-10-01 00:00:00','buy',0.6",
+            "'BBBUSDT','2026-10-01 00:00:00','buy',0.6",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.leverage = 2.0;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 2, "两只各成交一笔：{:?}", s.rejects);
+
+        // 单笔回显仍是 0.6（这是"单笔最大"，不是账户级读数）
+        assert!(
+            (s.sizing.max_notional_over_equity - 0.6).abs() < 1e-3,
+            "单笔名义/权益应 ≈0.6，实际 {}",
+            s.sizing.max_notional_over_equity
+        );
+        // 组合口径峰值必须是两仓之和 ≈ 1.2，而不是 0.6
+        assert!(
+            (s.book.gross_peak() - 1.2).abs() < 0.02,
+            "组合敞口峰值应 ≈1.2（两仓各 0.6 之和），实际 {} ⇒ 若等于 0.6 说明用的是单笔最大值",
+            s.book.gross_peak()
+        );
+        assert!(
+            s.book.gross_peak() > s.sizing.max_notional_over_equity + 0.5,
+            "组合口径必须显著大于单笔口径（这正是两种读数的区别）"
+        );
+        // 保证金占用：leverage=2 ⇒ 30k+30k = 60k / 100k = 0.6
+        assert!(
+            (s.book.margin_peak() - 0.6).abs() < 0.02,
+            "组合保证金占用应 ≈0.6，实际 {}",
+            s.book.margin_peak()
+        );
+        assert!(
+            s.book.n_obs() >= 3,
+            "至少采样 3 个时刻，实际 {}",
+            s.book.n_obs()
+        );
+        assert!(!s.book.max_gross_at().is_empty(), "峰值时刻必须留痕");
+    }
+
+    /// 反向判据：**不能**用 `gross_peak / leverage` 反推保证金峰值（两个峰值不同时刻）。
+    /// 这里构造"先满仓后减仓、杠杆不同"的两段，确保两个峰值各自独立记录。
+    #[test]
+    fn book_series_keeps_gross_and_margin_peaks_independent() {
+        let mut b = BookSeries::default();
+        // t1：敞口 2.0、保证金 0.5（lev 4）
+        b.observe("t1", 100.0, 200.0, 50.0, 3);
+        // t2：敞口 1.0、保证金 1.0（lev 1）
+        b.observe("t2", 100.0, 100.0, 100.0, 2);
+        assert!((b.gross_peak() - 2.0).abs() < 1e-12);
+        assert!((b.margin_peak() - 1.0).abs() < 1e-12);
+        assert_eq!(b.max_gross_at(), "t1");
+        assert_eq!(b.max_margin_at(), "t2");
+        // 反推会算出 2.0/4=0.5 —— 与真实峰值 1.0 差一倍
+        assert!((b.gross_peak() / 4.0 - b.margin_peak()).abs() > 0.4);
     }
 
     /// P0-2：逐标的杠杆上限 —— **超限拒单并点名**（符号 + 实际上限）。

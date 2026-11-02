@@ -2761,7 +2761,9 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             // 🔴 **P0-3 名义杠杆**（2026-10-23 老板追加）：`weight` 定仓下"实际几倍"的四件套。
             //    **逐字定义见 `SizingStats` 的表格**（2026-10-23 修正：`max_position_leverage`
             //    原先算成"两个独立最大值相除"，不是任何一笔的杠杆 —— 现改为**逐笔** `N/M` 取最值）。
-            //    · `max_notional_over_equity` = max(单笔名义 / 权益) → **账户杠杆**
+            //    · `max_notional_over_equity` = max(单笔名义 / 权益) → **单笔最大名义占权益**
+            //      🔴 2026-11-02 口径统一：**不再叫「账户杠杆」** —— 账户级读数（持仓市值合计/
+            //      净值）在下面的 `book` 块里（`gross_peak`），两者是不同的量（单笔 vs 组合）。
             //    · `max_margin_over_equity`   = max(单笔保证金 / 权益)
             //    · `max/min_position_leverage` = max/min(单笔名义 / 单笔保证金) → **逐仓杠杆**
             //      （= 该笔下单时生效的 `leverage`，交易所口径）
@@ -2792,6 +2794,31 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                         "notional_over_equity": sim_core::fmt::round_n(*ratio, 6),
                         "position_leverage": sim_core::fmt::round_n(*pos_lev, 4),
                     })).collect::<Vec<_>>(),
+            },
+            // 🔴 **组合级敞口 / 保证金占用**（2026-11-02 交易口径统一 P1）。
+            //    这是**唯一**符合 `AGENTS.md` 硬约定 3b 的账户级读数：
+            //      · 敞口倍数 = 持仓市值合计 ÷ 净值（Σ|size×mark| / equity）
+            //      · 保证金占用 = 逐仓锁定量合计 ÷ 净值（Σp.margin / equity）
+            //    采样密度 = 每根 bar（`n_obs` 回显）；峰值依赖采样密度，这一点在
+            //    `BookSeries` 的文档里写死了两个实测陷阱，别拿单笔字段反推。
+            "book": {
+                "basis": "exchange_usdm",
+                "notional_price": "mark(bar close)",
+                "denominator": "equity = cash + Σ(margin + unrealized)",
+                "margin_mode": "isolated",
+                "n_obs": s.book.n_obs() as u64,
+                "gross_peak": sim_core::fmt::round_n(s.book.gross_peak(), 6),
+                "gross_mean": sim_core::fmt::round_n(s.book.gross_mean(), 6),
+                "gross_peak_at": s.book.max_gross_at(),
+                "gross_peak_positions": s.book.max_gross_positions() as u64,
+                "gross_peak_equity": sim_core::fmt::round_n(s.book.max_gross_equity(), 2),
+                "margin_peak": sim_core::fmt::round_n(s.book.margin_peak(), 6),
+                "margin_mean": sim_core::fmt::round_n(s.book.margin_mean(), 6),
+                "margin_peak_at": s.book.max_margin_at(),
+                "margin_peak_positions": s.book.max_margin_positions() as u64,
+                "margin_peak_equity": sim_core::fmt::round_n(s.book.max_margin_equity(), 2),
+                "note": "gross_peak / margin_peak 是同一条时间序列上的两个**不同时刻**的峰值 —— \
+                         不许拿 gross_peak ÷ leverage 反推保证金占用（实测差 40pp）",
             },
         },
         // 状态三件套回显（与 A 股同形；未开 --emit-state 时为 null）

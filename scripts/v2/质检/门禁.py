@@ -1339,7 +1339,11 @@ DOMAIN_INPUTS: dict = {
     # 🔴 2026-11-01：`.agents/docs/策略层契约.md` 是「策略契约」域的**口径正本**，此前没登记输入面
     #    ⇒ `--affect` 改它直接 rc=4（fail-closed 拒绝，不猜）。现场：本晚在 §10 落「分配资金/场口口径」
     #    （老板 2026-10-31 令）却跑不到该域 —— 与 2026-10-31 给「复盘域」补登记同一形态的病。
-    "策略契约": ["scripts/v2/策略契约", "apps/strategy", ".agents/docs/策略层契约.md"],
+    "策略契约": ["scripts/v2/策略契约", "apps/strategy", ".agents/docs/策略层契约.md",
+              # 🔴 2026-11-02（交易口径统一 P1）：`.agents/docs/交易口径统一.md` 是**术语与公式的
+              #    唯一正本**（老板令"全部统一到交易所口径"），引擎里 `BookSeries` 的口径、报告四行读数、
+              #    以及后续 P2~P5 的迁移都以它为准 ⇒ 改它必须触发「策略契约」域，否则"改了正本没人复核"。
+              ".agents/docs/交易口径统一.md"],
     "实盘测试（快档）": ["apps/live"],
     "加密实盘测试（快档）": ["apps/live_crypto"],
     "加密容器健康（live_core）": ["apps/live_core"],
