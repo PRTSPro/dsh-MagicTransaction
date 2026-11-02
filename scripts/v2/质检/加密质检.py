@@ -2346,55 +2346,166 @@ def _allowed_deltas() -> dict:
     return {k: v for k, v in allowed.items() if v is not None}
 
 
+def _fact_meta_flags() -> dict:
+    """事实层各单元的 `_meta.rebuildable` → {(ds,freq,day): True/False/None}。
+
+    与 `_fact_meta_rows()` 同一套路径口径（`_meta.json` 命名、freq 只对 kline 有）。
+    **None = 读不到/没标** ⇒ 调用方必须当"未知"处理（fail-closed，不许当豁免）。
+    """
+    out = {}
+    for mp in FACT_CRYPTO.rglob("*_meta.json"):
+        try:
+            j = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:                                     # noqa: BLE001
+            continue
+        day = mp.name[:10]
+        parts = mp.relative_to(FACT_CRYPTO).parts[:-2]
+        ds = parts[0]
+        freq = parts[1] if len(parts) > 1 and ds == "kline" else ""
+        v = j.get("rebuildable")
+        out[(ds, freq, day)] = bool(v) if v is not None else None
+    return out
+
+
+def _day_source_conflicts() -> dict:
+    """`day_source.parquet` 各单元的 `conflict_kind` → {(ds,freq,day): kind}；读不到 = 空表。"""
+    out = {}
+    try:
+        import pyarrow.parquet as pq                        # noqa: PLC0415
+        t = pq.read_table(DAY_SOURCE, columns=["dataset", "freq", "day", "conflict_kind"]).to_pydict()
+    except Exception:                                         # noqa: BLE001
+        return {}
+    for ds, fr, d, ck in zip(t["dataset"], t["freq"], t["day"], t["conflict_kind"]):
+        out[(ds, fr or "", str(d))] = ck
+    return out
+
+
+#: 台账里认可"事实层基线是**有损**baseline、业务层更全"的 `conflict_kind` 取值。
+C15_LOSSY_KINDS = ("source_skipped", "raw_fuller", "raw_only")
+
+
+def c15_classify(meta: dict, have: dict, flags: dict, confs: dict, deltas: dict | None = None):
+    """C15 归因（**纯函数**，轻/硬两档共用 ⇒ 两个档位口径不可能漂）。
+
+    → `(bad, lossy, ok_allowed)`
+      · `bad`        = 必须判红的单元（(k, 事实层行数, 比对方行数)）；
+      · `lossy`      = 已登记的有损基线单元（(k, 事实层, 比对方, conflict_kind)）⇒ 只 WARN；
+      · `ok_allowed` = 命中了**逐单元允许差异台账**的单元数（只有硬档会传 `deltas`）。
+
+    为什么要有 `lossy` 这一桶（2026-11-03 实测，不是设想）：
+      `metrics_5m/2026-10-25` 的事实层是**旧库基线 dump**（`_meta.source_kind=lake_baseline`，
+      `rebuildable=false`，只 150 只 / 43,200 行），而业务层该日后来被 `n2 归档源`按 **524 只
+      逐 symbol** 重灌（`import_log.granularity='symbol'`，149,091 行）⇒ 事实层永久落后 105,891 行。
+      这时"事实层 ≠ 业务层"**不是账本分叉**，而是"事实层本来就是有损基线"。旧判据对它判 FAIL，
+      结论是"先修账本（重跑对应单元）"—— 而重跑不可能让它对齐（源侧物理不可复算），
+      于是这条红**永远修不掉**，只会训练人忽略告警。
+
+    边界（**不许当成通用逃生门**）：
+      · 必须 `_meta.rebuildable is False`（**显式标了不可重建**）；`None`/`True` 一律判红；
+      · 且必须 `day_source.conflict_kind ∈ C15_LOSSY_KINDS`（**台账里有登记**）；
+      · 且**账本里必须有这个单元**（只缺账本 ⇒ 照旧判红，那是"根本没入过库"）。
+      三条缺一 ⇒ 进 `bad`，照旧 FAIL。
+    """
+    bad, lossy, ok_allowed = [], [], 0
+    for k in sorted(meta):
+        f = meta[k]
+        l = have.get(k)
+        if l == f:
+            ok_allowed += 1
+            continue
+        if deltas is not None:
+            d = deltas.get(k)
+            if d is not None and l is not None and l - f == d:
+                ok_allowed += 1
+                continue
+        if l is not None and flags.get(k) is False and confs.get(k) in C15_LOSSY_KINDS:
+            lossy.append((k, f, l, confs.get(k)))
+        else:
+            bad.append((k, f, l))
+    return bad, lossy, ok_allowed
+
+
+def _selftest_c15_cases() -> list:
+    """C15 归因（2026-11-03，metrics_5m 10-25 账实分叉）的**离线**回归 —— 六例。
+
+    判据本体已抽成纯函数 `c15_classify()`，故这里只喂构造数据；每条都能变红：
+      · ① 已登记有损基线（`rebuildable=False` + `source_skipped`）⇒ **WARN 桶**，不许判红；
+      · ② `rebuildable=True` 却同台账 ⇒ **判红**（标签与事实矛盾）；
+      · ③ `rebuildable=None`（读不到/没标）⇒ **判红**（fail-closed，不许当豁免）；
+      · ④ 台账里没登记（`conflict_kind` 不在白名单）⇒ **判红**；
+      · ⑤ 账本里整个单元都没有（不是"行数不等"）⇒ **判红**（那是根本没入过库）；
+      · ⑥ 硬档逐单元允许差异（`deltas` 命中）⇒ 计 ok_allowed、不判红（旧口径必须保留）。
+    """
+    K = ("metrics_5m", "", "2026-10-25")
+    meta = {K: 43200}
+    led = {K: 149091}
+    cases = []
+    bad, lossy, ok = c15_classify(meta, led, {K: False}, {K: "source_skipped"})
+    cases.append(("C15① 已登记有损基线（rebuildable=false + source_skipped）⇒ WARN 桶，不判红",
+                  bad == [] and len(lossy) == 1 and ok == 0, f"bad={len(bad)} lossy={len(lossy)}"))
+    bad2, lossy2, _ = c15_classify(meta, led, {K: True}, {K: "source_skipped"})
+    cases.append(("C15② `rebuildable=True` 却有台账 ⇒ 判红（标签与事实矛盾）",
+                  len(bad2) == 1 and lossy2 == [], f"bad={len(bad2)} lossy={len(lossy2)}"))
+    bad3, lossy3, _ = c15_classify(meta, led, {K: None}, {K: "source_skipped"})
+    cases.append(("C15③ `rebuildable` 读不到（None）⇒ 判红（fail-closed，不许当豁免）",
+                  len(bad3) == 1 and lossy3 == [], f"bad={len(bad3)} lossy={len(lossy3)}"))
+    bad4, lossy4, _ = c15_classify(meta, led, {K: False}, {K: ""})
+    cases.append(("C15④ 台账里没登记（conflict_kind 空）⇒ 判红（豁免必须有据）",
+                  len(bad4) == 1 and lossy4 == [], f"bad={len(bad4)} lossy={len(lossy4)}"))
+    bad5, lossy5, _ = c15_classify({K: 43200}, {}, {K: False}, {K: "source_skipped"})
+    cases.append(("C15⑤ 账本里整个单元都没有 ⇒ 判红（不是「行数不等」，是根本没入过库）",
+                  len(bad5) == 1 and lossy5 == [], f"bad={len(bad5)} lossy={len(lossy5)}"))
+    bad6, lossy6, ok6 = c15_classify(meta, led, {K: True}, {K: "raw_fuller"}, deltas={K: 105891})
+    cases.append(("C15⑥ 硬档逐单元允许差异（deltas 命中）⇒ 计 ok_allowed、不判红（旧口径保留）",
+                  bad6 == [] and lossy6 == [] and ok6 == 1, f"bad={len(bad6)} ok={ok6}"))
+    return cases
+
+
 def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
     meta = _fact_meta_rows()
     if not meta:
         rep.add("C15", "事实层↔业务层逐日对账", "SKIP",
                 f"事实层 `_meta.json` 一个都读不到（{FACT_CRYPTO}）⇒ 本判据无对象（缺事实层≠通过）")
         return
+    flags = _fact_meta_flags()
+    confs = _day_source_conflicts()
     if not full:
         led = {}
         for ds, freq, d, n in con.execute(
                 "SELECT dataset, freq, CAST(trade_date AS DATE), rows FROM import_log "
                 "WHERE granularity='unit' AND status='ok'").fetchall():
             led[(ds, freq or "", str(d))] = int(n)
-        bad = [(k, meta[k], led.get(k)) for k in sorted(meta) if led.get(k) != meta[k]]
+        bad, lossy, _ = c15_classify(meta, led, flags, confs)
         if bad:
             ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 账本 {l}" for k, m, l in bad[:4])
             rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 vs 事实层）", "FAIL",
                     f"**{len(bad):,} 个单元**对不上（事实层 _meta.rows ≠ import_log unit.rows）——"
                     f"账本与事实层已经分叉，先修账本（重跑对应单元入库）；例：{ex}")
+        elif lossy:
+            ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 账本 {l:,}（{w}）"
+                           for k, m, l, w in lossy[:3])
+            rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 vs 事实层）", "WARN",
+                    f"{len(meta):,} 个单元中 **{len(lossy):,} 个是已登记的有损基线**"
+                    f"（`_meta.rebuildable=false` + 台账 `source_skipped/raw_fuller/raw_only` ⇒ "
+                    f"业务层比事实层更全，**重跑修不回来**、不是账本分叉）：{ex}；"
+                    f"⚠️ 本档只验账本，硬证据需 `--full`（逐日真 count(*)）")
         else:
             rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 vs 事实层）", "PASS",
                     f"{len(meta):,} 个单元逐个对得上（事实层 _meta.rows == import_log unit.rows）；"
                     f"⚠️ 本档**只验账本**，硬证据需 `--full`（逐日真 count(*)）")
         return
     lake = _lake_day_counts(con)
-    allowed = _allowed_deltas()
-    bad, ok_cnt, ok_allowed = [], 0, 0
-    for k in sorted(meta):
-        f_rows = meta[k]
-        l_rows = lake.get(k)
-        if l_rows is None:
-            bad.append((k, f_rows, None, "业务层缺该单元"))
-            continue
-        if l_rows == f_rows:
-            ok_cnt += 1
-            continue
-        delta = allowed.get(k)
-        if delta is not None and l_rows - f_rows == delta:
-            ok_allowed += 1
-            continue
-        bad.append((k, f_rows, l_rows, "差 %+d" % (l_rows - f_rows)))
+    bad, lossy, ok_allowed = c15_classify(meta, lake, flags, confs, deltas=_allowed_deltas())
     if bad:
-        ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {f:,} vs 业务层 {l}（{why}）"
-                       for k, f, l, why in bad[:4])
+        ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {f:,} vs 业务层 {l}（差 {0 if l is None else l - f:+d}）"
+                       for k, f, l in bad[:4])
         rep.add("C15", "事实层↔业务层逐日对账（**硬档 --full**：真 count(*)）", "FAIL",
                 f"**{len(bad):,} 个单元**对不上（既非相等、也不在允许差异台账内）；例：{ex}")
     else:
+        _ls = f"；另有 {len(lossy):,} 个已登记有损基线单元（WARN，见轻档）" if lossy else ""
         rep.add("C15", "事实层↔业务层逐日对账（**硬档 --full**：真 count(*)）", "PASS",
-                f"{len(meta):,} 个单元：相等 {ok_cnt:,} + 台账允许差异 {ok_allowed:,}（raw_fuller/raw_only，"
-                f"delta 与 source_conflicts 逐单元相符），**逐日 count(*) 全对上**")
+                f"{len(meta):,} 个单元：逐日 count(*) 全对上（相等 {ok_allowed:,}{_ls}）")
+
 
 
 # ---------------------------------------------------------------- C15b 事实层↔业务层内容一致
@@ -4653,6 +4764,8 @@ def selftest() -> int:
     # C17（2026-11-01，DEF-20261031-09 ①）：**magic 目标 ↔ 持仓**两侧独立比对 ——
     # 「目标=0 仍有仓」「超腿寿命」「明细无 targets_full」都必须能判红；空仓期必须绿。
     cases += _selftest_c17_cases()
+    # C15（2026-11-03，metrics_5m 10-25 账实分叉）：有损基线归因 —— 六例，见该函数 docstring。
+    cases += _selftest_c15_cases()
 
     bad = 0
     out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")
