@@ -405,14 +405,47 @@ def cmd_sessions(a) -> int:
     return 0
 
 
+def _pick_session(sessions: dict, sid: str):
+    r"""按 `<sid>` 找一段会话 → `(meta | None, 候选数)`；**精确 > 前缀 > 剥 `session-` 前缀**。
+
+    🔴 2026-11-03 修（现场实测）：`回看.py show 7a0b04b2` 报 `rejected: 归档里没有这段会话`，
+    而归档目录里明明是 `session-7a0b04b2-…` —— 旧实现只做 `id == sid or id.startswith(sid)`，
+    而 DSH 有些段落的 id 带 `session-` 前缀 ⇒ **短 id 一律匹配不到**。
+    为什么必须修：复盘证据包 / 对话索引 / 判断篇里一律用 **8 位短 id**，
+    `.agents\prompts\每日复盘_0300.md` 也是让人 `回看.py show <sid>` 读原文 ⇒
+    "按任务书给的 id 读会话"直接读不到（2026-11-03 三个只读审计子代理全都撞上，各自改用
+    zstd 原档或全 sid 绕过）。候选 >1 ⇒ 调用方必须报歧义，**不许随便挑一个**。
+
+    ⚠️ 本 docstring 必须保持 **raw**（前缀 r 的三引号）：里面写的是 Windows 路径，
+    非 raw 会触发 `SyntaxWarning: invalid escape sequence` —— 与 IMP-20261102-02 同族。
+    """
+    sid = (sid or "").strip()
+    if not sid:
+        return None, 0
+    vals = list(sessions.values())
+    for m in vals:
+        if str(m.get("id") or "") == sid:
+            return m, 1
+    hits = [m for m in vals if str(m.get("id") or "").startswith(sid)]
+    if not hits:
+        hits = [m for m in vals if str(m.get("id") or "").startswith("session-" + sid)]
+    if not hits:
+        hits = [m for m in vals if ("-" + sid) in str(m.get("id") or "")]
+    if len(hits) == 1:
+        return hits[0], 1
+    return (hits[0] if hits else None), len(hits)
+
+
 def cmd_show(a) -> int:
     sid = a.sid
     arc = _load_archive()
-    meta = None
-    for m in arc.get("sessions", {}).values():
-        if m.get("id") == sid or str(m.get("id", "")).startswith(sid):
-            meta = m
-            break
+    meta, n_hits = _pick_session(arc.get("sessions", {}), sid)
+    if n_hits > 1:
+        print("rejected: 短 id `%s` 命中 %d 段会话（有歧义）；请给更长前缀或完整 sid"
+              % (sid, n_hits), file=sys.stderr)
+        _env("show", False, {}, code="bad_args", msg="ambiguous session id: %s（%d 个候选）"
+             % (sid, n_hits))
+        return 2
     if meta is None:
         print("rejected: 归档里没有这段会话（%s）；用 回看.py sessions 看清单" % sid, file=sys.stderr)
         _env("show", False, {}, code="rejected", msg="no such session: %s" % sid)
@@ -1094,6 +1127,20 @@ def self_test() -> int:
             else:
                 os.environ[k] = v
         shutil.rmtree(tmp, ignore_errors=True)
+    # ⑯（2026-11-03 加）：短 id 找会话 —— `show <8 位>` 必须能命中 `session-<8 位>-…`。
+    #    负例现场：`回看.py show 7a0b04b2` 报 rejected（旧实现只 startswith，前缀对不上）。
+    _S = {"a": {"id": "session-7a0b04b2-f430-4ae0"}, "b": {"id": "42710495-dffd-47a3"},
+          "c": {"id": "session-7a0b04b2-ffff-0000"}}
+    _m, _n = _pick_session(_S, "7a0b04b2")
+    check("⑯ 短 id 命中带 `session-` 前缀的归档（show 7a0b04b2 ≠ rejected）",
+          _n == 2 and _m is not None, "候选=%d" % _n)
+    _m2, _n2 = _pick_session(_S, "42710495")
+    check("⑯-2 不带前缀的短 id 仍按前缀命中", _n2 == 1 and _m2["id"].startswith("42710495"))
+    _m3, _n3 = _pick_session(_S, "7a0b04b2-f430")
+    check("⑯-3 更长前缀唯一 ⇒ 唯一命中（歧义已消）", _n3 == 1 and _m3["id"].startswith("session-7a0b04b2-f430"),
+          "候选=%d" % _n3)
+    _m4, _n4 = _pick_session(_S, "zzzz")
+    check("⑯-4 查不到 ⇒ None + 0（不许瞎挑一个）", _m4 is None and _n4 == 0)
     print("")
     print("自检：%d PASS / %d FAIL" % (n_pass, n_fail))
     return 0 if n_fail == 0 else 1
