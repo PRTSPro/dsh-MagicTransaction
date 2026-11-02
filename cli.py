@@ -104,6 +104,10 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
           `--liq-fee-rate` `--liq-fee-fallback` `--maint-tiers` `--liq-partial`
           `--liq-partial-buffer` `--liq-trigger` `--liq-order|--liq-vs-fill-order`
           `--violent-bar-threshold`
+        · **账户级闸**（2026-11-02 交易口径统一 P3，与实盘 risk 同轴）：
+          `--max-gross-ratio R`（总名义 ÷ 净值 ≤ R，超限拒单 R_GROSS）
+          `--max-margin-ratio R`（Σ保证金 ÷ 净值 ≤ R，超限拒单 R_MARGIN）
+          —— 不传 = 不拦；阈值应与实盘 `risk.max_gross_ratio` 一致（生产档 1.60）
         · 状态与中间件：`--emit-state DIR`（trades/positions/equity 三件套）
           `--sizing-ref-rounds N` `--keep-inputs` `--bars-intraday lake[:5min|:15min|:30min]`
 
@@ -1230,6 +1234,9 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "--taker-rate": "", "--maker-rate": "", "--slippage": "",
         "--notional-lev": "", "--leverage-brackets": "", "--symbol-filters": "",
         "--liq-fee-fallback": "", "--liq-partial-buffer": "", "--liq-trigger": "",
+        # 账户级闸（2026-11-02 交易口径统一 P3）：总名义÷净值 / Σ保证金÷净值。
+        # 不传 = 不拦（存量 run 行为不变）；与实盘 risk.max_gross_ratio 同轴。
+        "--max-gross-ratio": "", "--max-margin-ratio": "",
         # DEF-20261024-02（2026-10-24）：bar 内「强平 vs 开盘撮合」次序
         # （**缺省 fill_first = 正确语义**；`legacy_liq_first` 仅复现 2026-10-24 之前的 run）。
         # 别名 `--liq-vs-fill-order`。`--violent-bar-threshold` 只影响观测项
@@ -1471,12 +1478,16 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
             pl[_pk] = strs[_flag]
     for _flag, _pk in (("--taker-rate", "taker_rate"), ("--maker-rate", "maker_rate"),
                        ("--slippage", "slippage"), ("--notional-lev", "notional_lev"),
+                       ("--max-gross-ratio", "max_gross_ratio"),
+                       ("--max-margin-ratio", "max_margin_ratio"),
                        ("--liq-partial-buffer", "liq_partial_buffer")):
         if strs[_flag]:
             try:
                 pl[_pk] = float(strs[_flag])
             except ValueError:
                 raise BadArgs(f"{_flag} 须为数字，得到 {strs[_flag]!r}") from None
+            if _pk in ("max_gross_ratio", "max_margin_ratio") and not (pl[_pk] > 0):
+                raise BadArgs(f"{_flag} 须为正数（倍数），得到 {pl[_pk]:g}")
     if "--liq-partial" in given:
         pl["liq_partial"] = True
     if "--manage-once" in given:

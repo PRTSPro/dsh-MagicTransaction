@@ -1618,6 +1618,20 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                     flush=True,
                 )
             crypto_extra += ["--notional-lev", str(_nl)]
+        # **账户级闸**（2026-11-02 交易口径统一 P3）：策略在 CONFIG.params 里声明上限，
+        # 回测与实盘用同一根轴（总名义÷净值 / Σ保证金÷净值）。未声明 = 不拦（存量行为不变）。
+        for _k, _flag in (("max_gross_ratio", "--max-gross-ratio"),
+                          ("max_margin_ratio", "--max-margin-ratio")):
+            _cap = _crypto_opt(_k)
+            if _cap is None:
+                continue
+            try:
+                _capf = float(_cap)
+            except (TypeError, ValueError):
+                raise BadArgs(f"{_k} 须为数值，得到 {_cap!r}") from None
+            if not (_capf > 0):
+                raise BadArgs(f"{_k} 须为正数（倍数），得到 {_capf:g}")
+            crypto_extra += [_flag, str(_capf)]
         _lff = _crypto_opt("liq_fee_fallback")
         if _lff is not None:
             # 取值合法性交给引擎（off / exchange_worst / 数值），这里只做透传
