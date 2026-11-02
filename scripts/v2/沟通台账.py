@@ -33,8 +33,19 @@ from datetime import datetime
 from io import StringIO
 from pathlib import Path
 
-ROOT = Path(r"E:\A-data")
+# 路径单一来源（铁律：除 `路径.py` 外不得硬编码三层根）—— 判据 = 门禁「跨盘一致性」D1。
+# 2026-11-03 质检轮修：本文件 2026-11-02 新建时写了字面量 `E:\A-data`，D1 判红。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from 路径 import ROOT  # noqa: E402
+
 LEDGER_ROOT = ROOT / "工作区" / "沟通台账"
+
+
+def _emit(data: dict, ok: bool = True, code: str = "", msg: str = "") -> None:
+    """JSON envelope 走**共享层** `_cli.emit_envelope`（门禁「跨域写登记」D3：
+    「JSON envelope」是只许一份实现的职责，本文件**不得**自造第三份）。"""
+    from _cli import emit_envelope  # noqa: PLC0415
+    emit_envelope("沟通台账", ok, data=data, code=code, msg=msg)
 ID_RE = re.compile(r"^REQ-(\d{8})-(\d{2})$")
 DIR_RE = re.compile(r"^(\d{8})-(\d{2})$")
 STATUSES = ("clarifying", "dispatched", "running", "reviewing", "reporting",
@@ -278,8 +289,7 @@ def cmd_list(args: list[str], as_json: bool) -> int:
              "opened": e["front"].get("opened", ""), "closed": e["front"].get("closed", ""),
              "path": str(e["path"]), "errors": e["errors"]} for e in entries]
     if as_json:
-        print(json.dumps({"schema": 1, "ok": True, "total": len(rows), "entries": rows},
-                         ensure_ascii=False))
+        _emit({"total": len(rows), "entries": rows})
         return 0
     if not rows:
         print("（台账为空）")
@@ -303,8 +313,7 @@ def cmd_show(args: list[str], as_json: bool) -> int:
         print(f"没有这条台账：{pos[0]}", file=sys.stderr)
         return 1
     if as_json:
-        print(json.dumps({"schema": 1, "ok": True, "front": e["front"],
-                          "errors": e["errors"], "text": e["text"]}, ensure_ascii=False))
+        _emit({"front": e["front"], "errors": e["errors"], "text": e["text"]})
         return 0
     if e["errors"]:
         print("⚠ 结构问题：" + "；".join(e["errors"]), file=sys.stderr)
@@ -431,36 +440,41 @@ def self_test() -> int:
     old_root = LEDGER_ROOT
     try:
         LEDGER_ROOT = tmp
+        # 🔴 2026-11-03 质检轮修：id 里的日期**必须取今天**，不能写成固定值。
+        #    病根（实测）：`cmd_new` 用 `datetime.now()` 生成 id，而自检把 `REQ-20261102-02` 写死
+        #    ⇒ 跨到第二天（11-03）`_find` 就找不到 ⇒ 第 ④ 例 `e["text"]` 在 None 上取下标 ⇒
+        #    **自检直接抛异常**（不是"某例 FAIL"，是整条自检崩掉）。而它写得当天（11-02）是通过的。
+        D = datetime.now().strftime("%Y%m%d")
+        ID1, ID2, ID3 = f"REQ-{D}-01", f"REQ-{D}-02", f"REQ-{D}-03"
         # ① 模板结构
-        t = entry_template("REQ-20261102-01", "标题", "老板原话", "理解", "dev")
+        t = entry_template(ID1, "标题", "老板原话", "理解", "dev")
         front = parse_frontmatter(t)
         chk("模板 frontmatter 关键键齐全", all(front.get(k) for k in ("id", "title", "status", "kind")))
         chk("模板七段齐全", all(_section_bounds(t.splitlines(), s) for s in SECTIONS))
         chk("模板占位行可识别", bool(_PLACEHOLDER_RE.match("（尚未派单）")))
         # ② id 分配
         LEDGER_ROOT.mkdir(parents=True, exist_ok=True)
-        (LEDGER_ROOT / "20261102-01").mkdir()
-        (LEDGER_ROOT / "20261102-01" / "台账.md").write_text(t, encoding="utf-8")
-        chk("next_id 顺延到 02", next_id(LEDGER_ROOT, "20261102") == "REQ-20261102-02",
-            next_id(LEDGER_ROOT, "20261102"))
+        (LEDGER_ROOT / f"{D}-01").mkdir()
+        (LEDGER_ROOT / f"{D}-01" / "台账.md").write_text(t, encoding="utf-8")
+        chk("next_id 顺延到 02", next_id(LEDGER_ROOT, D) == ID2, next_id(LEDGER_ROOT, D))
         # ③ new 建目录
         buf = StringIO()
         with redirect_stdout(buf):
             rc = cmd_new(["--title", "自检单", "--raw", "原话", "--understood", "理解"])
         chk("new 返回 0", rc == 0, f"rc={rc}")
-        chk("new 建出 02 目录", (LEDGER_ROOT / "20261102-02" / "台账.md").is_file())
+        chk("new 建出 02 目录", (LEDGER_ROOT / f"{D}-02" / "台账.md").is_file())
         # ④ 追加段：占位行被清掉、内容进去了
-        e = _find("REQ-20261102-02", LEDGER_ROOT)
-        chk("find 找到新单", e is not None and e["front"].get("title") == "自检单")
+        e = _find(ID2, LEDGER_ROOT) or {"text": "", "front": {}}
+        chk("find 找到新单", e["front"].get("title") == "自检单", str(e["front"].get("title")))
         txt = _append_section(e["text"], "分派", "- 派给 dev")
         chk("追加后占位行消失", "（尚未派单）" not in txt and "派给 dev" in txt)
         chk("追加后七段仍在", all(_section_bounds(txt.splitlines(), s) for s in SECTIONS))
         # ⑤ update：状态/派单/证据/汇报
         with redirect_stdout(StringIO()):
-            rc = cmd_update(["REQ-20261102-02", "--status", "reviewing",
+            rc = cmd_update([ID2, "--status", "reviewing",
                              "--dispatch", "dev-x|dev|修 bug", "--evidence", r"工作区\x\报告.md",
                              "--report", "已修好", "--feedback", "老板说好"])
-        e = _find("REQ-20261102-02", LEDGER_ROOT)
+        e = _find(ID2, LEDGER_ROOT) or {"text": "", "front": {}}
         chk("update 返回 0", rc == 0, f"rc={rc}")
         chk("update 写入 status", e["front"].get("status") == "reviewing")
         chk("update 写入派单", "dev-x" in e["text"] and "mode=dev" in e["text"])
@@ -468,25 +482,26 @@ def self_test() -> int:
             "报告.md" in e["text"] and "已修好" in e["text"] and "老板说好" in e["text"])
         # ⑥ 非法状态必须拒绝（负例）
         with redirect_stdout(StringIO()):
-            rc_bad = cmd_update(["REQ-20261102-02", "--status", "finished"])
+            rc_bad = cmd_update([ID2, "--status", "finished"])
         chk("非法 status 被拒", rc_bad == 2, f"rc={rc_bad}")
         # ⑦ close 结单
         with redirect_stdout(StringIO()):
-            rc = cmd_close(["REQ-20261102-02", "--result", "完成"])
-        e = _find("REQ-20261102-02", LEDGER_ROOT)
+            rc = cmd_close([ID2, "--result", "完成"])
+        e = _find(ID2, LEDGER_ROOT) or {"text": "", "front": {}}
         chk("close 返回 0", rc == 0)
         chk("close 置 done + closed",
             e["front"].get("status") == "done" and bool(e["front"].get("closed")))
-        # ⑧ list 过滤 + JSON 可解析
+        # ⑧ list 过滤 + JSON 可解析（2026-11-03：envelope 走共享层 ⇒ 载荷在 `data` 下）
         buf = StringIO()
         with redirect_stdout(buf):
             rc = cmd_list(["--status", "done"], as_json=True)
         payload = json.loads(buf.getvalue().strip().splitlines()[-1])
-        chk("list --json 可解析且过滤对", rc == 0 and payload["total"] == 1, str(payload.get("total")))
+        _total = (payload.get("data") or {}).get("total")
+        chk("list --json 可解析且过滤对", rc == 0 and _total == 1, str(_total))
         # ⑨ 坏台账必须被报出来（负例：缺段）
-        bad = LEDGER_ROOT / "20261102-03"
+        bad = LEDGER_ROOT / f"{D}-03"
         bad.mkdir()
-        (bad / "台账.md").write_text("---\nid: REQ-20261102-03\ntitle: 坏单\nstatus: open\n---\n",
+        (bad / "台账.md").write_text(f"---\nid: {ID3}\ntitle: 坏单\nstatus: open\n---\n",
                                      encoding="utf-8")
         bad_e = read_entry(bad / "台账.md")
         chk("坏台账被报出（非法状态+缺段）",
