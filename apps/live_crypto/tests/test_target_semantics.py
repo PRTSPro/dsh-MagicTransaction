@@ -206,8 +206,10 @@ def test_guard_profile_single_source():
     #    ⇒ R_GROSS 永远拦不到单，真实约束落到交易所 -2019（记 failed 不计 rejected），
     #    "风控拦住了多少单"长期为 0。1.60 = 在跑策略 `crypto_magic_r1_b` 满配 1.55 + 余量。
     #    `max_leverage` 不动（5.0 是这一档的杠杆上限，labor 由 validate() 保证不越界）。
-    chk("D2 intraday 档 + testnet ⇒ 放行且拿到可达的 gross 上限",
-        (lim.max_leverage, lim.max_gross_ratio), (5.0, 1.60))
+    # 🔴 2026-11-02 老板令：敞口闸 1.60 → 10 且显式不拦（`gross_cap_enforced=False`）。
+    #    10 > 杠杆 5 ⇒ 数学不可达；不再让 validate() 因此判红（否则启动即拒单）。
+    chk("D2 intraday 档 + testnet ⇒ 放行，敞口放到 10 且声明不拦",
+        (lim.max_leverage, lim.max_gross_ratio, lim.gross_cap_enforced), (5.0, 10.0, False))
 
     lim = R.load_limits_for_trading("live", "conservative")
     chk("D3 conservative 档 + live ⇒ 放行（保守档不受限）",

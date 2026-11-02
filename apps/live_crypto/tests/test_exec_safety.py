@@ -347,9 +347,13 @@ def test_limits_reachable() -> None:
     # ① 在役档（intraday，2x 杠杆）必须自洽
     lim = risk.RiskLimits.intraday_testnet()
     check("intraday_limits_reachable", lim.validate() == [], f"问题={lim.validate()}")
-    check("intraday_gross_is_strategy_full_plus_margin",
-          abs(lim.max_gross_ratio - 1.60) < 1e-9,
-          f"max_gross_ratio={lim.max_gross_ratio}（策略满配 1.55 + 余量 = 1.60）")
+    # 🔴 2026-11-02 老板令：敞口闸 1.60 → **10**，且 `gross_cap_enforced=False`（显式不拦单）。
+    #    判据改成"两个字段一起对"：数值是 10、且明确声明不生效 —— 只查数值会让
+    #    "10 配 True" 这种必报错的组合蒙混过关（validate 会因 10>5 判不可达 ⇒ 启动即拒单）。
+    check("intraday_gross_set_to_10_and_not_enforced",
+          abs(lim.max_gross_ratio - 10.0) < 1e-9 and lim.gross_cap_enforced is False,
+          f"max_gross_ratio={lim.max_gross_ratio} gross_cap_enforced={lim.gross_cap_enforced}"
+          f"（老板 2026-11-02 令：放到 10 并显式声明不拦）")
     check("conservative_limits_reachable", risk.RiskLimits().validate() == [],
           f"问题={risk.RiskLimits().validate()}")
 
@@ -362,14 +366,23 @@ def test_limits_reachable() -> None:
     bad2 = risk.RiskLimits(max_notional=99_999.0, max_gross_ratio=1.6, equity_cap=4_444.0)
     check("unreachable_notional_detected", bad2.validate() != [], f"问题={bad2.validate()}")
 
-    # ④ 端到端：gross 上限**真的能拒单**（旧配置下这条永远走不到，最终是交易所 -2019）
+    # ④ 端到端：**闸开着时真的能拒单**。intraday 档已显式关闭 ⇒ 这里用一份"开着的"限额，
+    #    保证能力没被删掉（关的是这一档的配置，不是这段逻辑）。
     eq = 4_444.0
+    lim_on = risk.RiskLimits(equity_cap=eq, max_notional=eq, max_gross_ratio=1.60,
+                             max_leverage=5.0, gross_cap_enforced=True)
     st = risk.AccountState(equity=eq, gross_notional=7_000.0, day_start_equity=eq,
                            orders_today=0, allowed_symbols=frozenset({"BTCUSDT"}))
-    d = risk.evaluate(risk.OrderIntent("BTCUSDT", "BUY", 500.0, leverage=2.0), st, lim)
+    d = risk.evaluate(risk.OrderIntent("BTCUSDT", "BUY", 500.0, leverage=2.0), st, lim_on)
     # 上限 = 4444 × 1.6 = 7110.4；7000 + 500 = 7500 > 上限 ⇒ 必须拒
-    check("gross_cap_actually_rejects", (d.ok, d.code) == (False, risk.R_GROSS),
+    check("gross_cap_actually_rejects",
+          (d.ok, d.code) == (False, risk.R_GROSS),
           f"ok={d.ok} code={d.code}")
+
+    # ④b 反向：**同一张单在 intraday 档（闸已关）必须放行** —— 这才是老板要的效果
+    d_off = risk.evaluate(risk.OrderIntent("BTCUSDT", "BUY", 500.0, leverage=2.0), st, lim)
+    check("gross_cap_disabled_passes_same_order", d_off.ok,
+          f"ok={d_off.ok} code={d_off.code} reason={d_off.reason}")
 
     # ⑤ 反向（不许放宽）：上限内的同一张单必须放行
     st2 = risk.AccountState(equity=eq, gross_notional=6_000.0, day_start_equity=eq,

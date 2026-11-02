@@ -85,6 +85,10 @@ class RiskLimits:
     equity_cap: float = 10_000.0
     max_notional: float = 2_000.0
     max_gross_ratio: float = 1.0
+    #: 敞口闸**是否真的拦单**。`False` = 只记录不拦（老板 2026-11-02 明确要求把敞口放到 10，
+    #: 而 10 > max_leverage ⇒ 数学上永远碰不到，与其留一张"看起来在拦、实际拦不到"的假闸，
+    #: 不如显式声明"这道闸不生效"，让 `validate()` 与预检都照实说。
+    gross_cap_enforced: bool = True
     #: 杠杆上限。**2.0 = 老板 2026-10-28 拍板**（策略层 `lev: 2.0`、回测按 2x 算；
     #: 给 1 会让实盘与回测分叉）。⚠️ 注意 `from_env()` 是"环境变量只许更严"
     #: （`min(缺省, env)`）⇒ 想**抬**任何限额只能改这里的缺省，改 `.env` 没用（这是刻意的）。
@@ -136,7 +140,12 @@ class RiskLimits:
         """
         d = cls()
         return cls(equity_cap=d.equity_cap, max_notional=d.equity_cap,
-                   max_gross_ratio=1.60, max_leverage=5.0, top_n=40,
+                   # 🔴 老板 2026-11-02 令：敞口闸 1.60 → **10**，并**显式声明它不拦单**。
+                   #    10 > max_leverage(5) ⇒ 数学上永远碰不到；留成"致命但不可达"会让
+                   #    `validate()` 在启动时 fail-closed 拒绝所有下单，所以用 `gross_cap_enforced=False`
+                   #    照实表达"这道闸已拆"。回滚：把这两行改回 `1.60` + `True`。
+                   max_gross_ratio=10.0, gross_cap_enforced=False,
+                   max_leverage=5.0, top_n=40,
                    daily_loss_halt=d.daily_loss_halt,
                    max_orders_per_day=d.max_orders_per_day)
 
@@ -155,7 +164,7 @@ class RiskLimits:
             bad.append(f"max_gross_ratio={self.max_gross_ratio} 必须 > 0")
         if self.max_leverage <= 0:
             bad.append(f"max_leverage={self.max_leverage} 必须 > 0")
-        if self.max_gross_ratio > self.max_leverage + 1e-9:
+        if self.gross_cap_enforced and self.max_gross_ratio > self.max_leverage + 1e-9:
             bad.append(
                 f"max_gross_ratio={self.max_gross_ratio} > max_leverage={self.max_leverage}"
                 f" ⇒ 该 gross 上限**不可达**（保证金×杠杆就那么多），R_GROSS 永远拦不到单，"
@@ -205,6 +214,10 @@ class RiskLimits:
             equity_cap=cap,
             max_notional=notional,
             max_gross_ratio=gross,
+            # 档位默认不拦（intraday 10 不可达）时，只要 **env 把它收紧到可达区间**，
+            # 闸必须自动恢复生效 —— 否则"环境变量只能更严"会变成"收紧了也不拦"。
+            gross_cap_enforced=(d.gross_cap_enforced
+                                or gross < d.max_gross_ratio - 1e-9),
             max_leverage=num("ADATA_RISK_MAX_LEVERAGE", d.max_leverage, 1.0),
             top_n=int(num("ADATA_RISK_TOP_N", float(d.top_n), 1.0)),
             daily_loss_halt=num("ADATA_RISK_DAILY_LOSS_HALT", d.daily_loss_halt, 0.001),
@@ -416,6 +429,7 @@ def evaluate(intent: OrderIntent, acct: AccountState, lim: RiskLimits | None = N
         "n_allowed": len(acct.allowed_symbols),
         "limits": {
             "max_notional": lim.max_notional, "max_gross_ratio": lim.max_gross_ratio,
+            "gross_cap_enforced": lim.gross_cap_enforced,
             "max_leverage": lim.max_leverage, "daily_loss_halt": lim.daily_loss_halt,
             "max_orders_per_day": lim.max_orders_per_day,
         },
@@ -486,7 +500,7 @@ def evaluate(intent: OrderIntent, acct: AccountState, lim: RiskLimits | None = N
 
     gross_after = float(acct.gross_notional or 0.0) + expo
     cap = lim.max_gross_ratio * equity
-    if gross_after > cap + 1e-9:
+    if lim.gross_cap_enforced and gross_after > cap + 1e-9:
         return Decision(False, R_GROSS,
                         f"总敞口 {gross_after:.2f} > {lim.max_gross_ratio:g}×权益 {cap:.2f}", snap)
 

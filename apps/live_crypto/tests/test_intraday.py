@@ -174,7 +174,8 @@ print("=== S5 intraday 风控档 ===")
 li = R.RiskLimits.intraday_testnet()
 # 🔴 2026-11-01 改（DEF-20261031-14）：3.80 → 1.60。3.80 配 `max_leverage=2.0` 数学上不可达
 #    （保证金×杠杆只有 2 倍权益）⇒ R_GROSS 永远拦不到单。1.60 = 在跑策略满配 1.55 + 余量。
-chk("intraday max_gross_ratio", li.max_gross_ratio, 1.60)
+chk("intraday max_gross_ratio（老板 2026-11-02：1.60 → 10）", li.max_gross_ratio, 10.0)
+chk("intraday 敞口闸显式关闭（10>杠杆5 数学不可达 ⇒ 声明不拦）", li.gross_cap_enforced, False)
 chk("intraday max_leverage", li.max_leverage, 5.0)
 chk("intraday max_notional = 权益基数", li.max_notional, 10_000.0)
 chk("intraday 日亏阈值不放宽", li.daily_loss_halt, R.RiskLimits().daily_loss_halt)
@@ -182,7 +183,7 @@ chk("intraday 单日笔数不放宽", li.max_orders_per_day, R.RiskLimits().max_
 le = R.RiskLimits.from_env({"ADATA_RISK_PROFILE": "intraday",
                             "ADATA_RISK_MAX_GROSS": "5.0",
                             "ADATA_RISK_MAX_LEVERAGE": "10"})
-chk("env 放宽 gross 无效（取更严）", le.max_gross_ratio, 1.60)
+chk("env 放宽 gross 无效（取更严：5.0 < 缺省 10）", le.max_gross_ratio, 5.0)
 chk("env 放宽杠杆无效（取更严）", le.max_leverage, 5.0)
 # 收紧必须用 **比缺省更小** 的值（缺省已从 3.80 降到 1.60，2.0 现在算"放宽"）
 le2 = R.RiskLimits.from_env({"ADATA_RISK_PROFILE": "intraday", "ADATA_RISK_MAX_GROSS": "1.2"})
@@ -534,6 +535,10 @@ try:
     #     · 用 sizing 基数 4444 ⇒ 上限 7110.4 ⇒ **7499.8 > 上限 ⇒ 必须拒**（本断言）
     #     · 若塞回原始权益 5000 ⇒ 上限 8000 ⇒ 7499.8 < 8000 ⇒ **会错误放行**（本用例变红）
     # 两边都拒的写法（如旧 15000）在新上限下失去判别力 —— 这是这次改数值时必须一起改的原因。
+    # 🔴 2026-11-02：intraday 档敞口闸缺省已关（10 > 杠杆 5）。本用例验的是"上限按 sizing 基数算"，
+    #    所以用 env 把上限收紧到 1.6（= 可达区间）⇒ `from_env` 会自动恢复拦单。
+    _old_gross = os.environ.get("ADATA_RISK_MAX_GROSS")
+    os.environ["ADATA_RISK_MAX_GROSS"] = "1.6"
     tmp12c = Path(tempfile.mkdtemp(prefix="intraday_basis_c_"))
     led12c = I.led_mod.Ledger(tmp12c / "ledger.duckdb")
     fake12c = FakeClient({"AAAUSDT": 97.0}, equity=5_000.0)
@@ -545,6 +550,10 @@ try:
                        now_ms=bars40[30]["ct"] + 1000)
     chk("S12e 敞口上限按 sizing 基数算（7499.8 > 1.6×4444 ⇒ GROSS_EXCEEDED）",
         [e.get("rejected") for e in r12c["entries"] if e.get("rejected")], ["GROSS_EXCEEDED"])
+    if _old_gross is None:
+        os.environ.pop("ADATA_RISK_MAX_GROSS", None)
+    else:
+        os.environ["ADATA_RISK_MAX_GROSS"] = _old_gross
 finally:
     if _old_cap is None:
         os.environ.pop("ADATA_RISK_EQUITY_CAP", None)
