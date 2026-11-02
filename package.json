@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "A-data 个人投资系统双模式预设：dev 开发模式（改系统/预设/review）+ prod 生产模式（投资服务/回测/投顾/复盘）",
+  "description": "A-data 个人投资系统三模式预设：staff 幕僚模式（老板唯一接口/沟通派单汇报）+ dev 开发模式（改系统/预设/review）+ prod 生产模式（投资服务/回测/投顾/复盘）",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
