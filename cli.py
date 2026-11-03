@@ -126,6 +126,21 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
       没验证项清单。**只读，不重跑**；rc=0 = 读数算出（合不合格看 data.verdict，不是 rc）。
       `--md` 落一页交付报告；`--json-out` 落**纯 JSON 信封**（可直接 json.load，不受进度条污染）。
 
+  ★ 交易复盘（**逐轮盘内路径**：MFE/MAE · 形态分类 · 兑现率 · 分层统计；与 verdict 正交）
+  python -m strategy review --run <run目录> [--out DIR] [--precise off|short|all]
+                            [--precise-max-bars N] [--no-write] [--md <报告.md>] [--json]
+      把 run 的 trades.json 还原成**回合**（方向感知股数级 FIFO；同一 symbol 可同时持多空腿），
+      每回合给 价格/保证金两套 MFE/MAE、极值 bar 序号、兑现率、R-multiple、形态分类、精度档；
+      再按 逐腿/多空/标的/时段/持有期/入场强度 分层，出 roundtrips.parquet + review.json + review.md。
+      `review.json` 另含**逐类聚合**`classification.<形态>`（每类的 Σ毛利/Σ净额/持有/兑现率/峰值三套分母，
+      带合计行）与**执行剖面**`execution`（决策→成交→拒单→截断；拒单按原因归并、每个字段标注读自
+      哪个文件的哪个键）—— 这两段以前要消费者自己 groupby / 跨 metrics.json 手拼（REQ-20261103-05）。
+      **只读 run 产物**（不重跑、不写 `报告\回测\`、不写 `报告\复盘\`），产物缺省落
+      `报告\交易复盘\<策略>\<run_id>\`。`--precise short`（缺省）对 hold_bars ≤ N 的回合用 1m
+      精算以拿回"同一根 4h bar 内先涨还是先跌"（4h 的 MFE/MAE **幅度**本来就是精确的）。
+      rc=0 成功 / 1 判据红（配对不自洽、pnl 对不上、分类不穷尽、路径缺 bar、腿归属失败、
+      分类聚合不自洽、执行剖面恒等式不成立 —— **不落盘**）/ 2 参数错或 run 产物缺件 / 3 内部错误。
+
   六道闸 checklist 体检（方法论判据可跑：缺闸/空实测/机械判据失败都能红）
   python -m strategy gates --strategy <策略文件> [--report-root 报告/回测] [--self-test] [--json]
 
@@ -811,7 +826,7 @@ def _resolve_strategy_path(raw: str) -> str:
 # 🔴 为什么不硬编码一份子命令帮助：那会与 `USAGE` 变成**两份真相**（本仓最贵的病）。
 #   这里从 `USAGE` **机械抽取**该子命令的用法块（含紧随的缩进说明行）+
 #   该块上方的中文标签行 ⇒ 改 USAGE 即改子命令帮助，**物理上不可能漂移**。
-KNOWN_SUBCOMMANDS = ("paper", "backtest", "verdict", "diagnose", "gates", "sweep", "stress",
+KNOWN_SUBCOMMANDS = ("paper", "backtest", "verdict", "review", "diagnose", "gates", "sweep", "stress",
                      "snapshot", "returns", "runs", "study", "verify", "loop", "mat")
 _TWO_WORD = ("loop", "runs", "study", "verify", "mat")
 
@@ -940,6 +955,8 @@ def main(argv: list[str] | None = None) -> int:
             return _gates(argv[1:], cmd, as_json)
         if argv and argv[0] == "verdict":
             return _verdict(argv[1:], cmd, as_json)
+        if argv and argv[0] == "review":
+            return _review(argv[1:], cmd, as_json)
         raise BadArgs(f"未知命令 {argv[0]}（python -m strategy --help）")
     except BadArgs as e:
         return _err(cmd or "strategy", e.code, e.message, as_json, 2)
@@ -1878,6 +1895,201 @@ def _verdict(args: list[str], cmd: str, as_json: bool) -> int:
         print(f"  报告：{md_out}")
     if json_out:
         print(f"  信封：{json_out}")
+    return 0
+
+
+def _review(args: list[str], cmd: str, as_json: bool) -> int:
+    r"""**交易复盘**：逐轮盘内路径 + 分层统计（2026-11-03，REQ-20261103-04；口径正本
+    `apps\strategy\trade_review.py` 的模块 docstring 与
+    `工作区\复盘体系_20261103\设计稿_复盘工具.md`）。
+
+    为什么要有：老板「体系里有回测，但**复盘的功能还很少**」，并要求对"每一轮交易（开仓→平仓）
+    内部的实际情况"做分析。系统当时的三块都不覆盖回合层：`verdict` 只有整条权益曲线、
+    `apps\live\review.py` 是**信号前瞻**口径（次一交易日开盘入场、T+N 固定出场）、
+    `verify.py::regret` 只有 A 股日线 MFE。本子命令补的就是"回合层"。
+
+    REQ-20261103-05（老板 2026-11-03 批）又补了她点名的两个工具缺口：
+    ① `review.json.classification.<形态>` = **逐类聚合**（Σ毛利/Σ净额/均净额/持有中位与均/
+       兑现率中位/峰值三套分母中位 + 合计行）—— 此前消费者要自己 groupby `roundtrips`；
+    ② `review.json.execution` = **执行剖面**（决策/真决策/成交/拒单/执行拒单/不适用/
+       拒单原因归并含原文样例/`defer_max` 三处取值判清/截断检测），且每字段标注读自哪个键
+       —— 此前要跨 `metrics.json` 手拼。对应判据 `R7`（聚合自洽）/ `R8`（执行剖面恒等式）。
+
+    用法：
+        python -m strategy review --run <run目录> [--out DIR] [--precise off|short|all]
+                                  [--precise-max-bars N] [--no-write] [--md F] [--json]
+
+    ⚠️ **只读**：run 目录只读、lake 只读；不写 `报告\回测\`、不写 `报告\复盘\`；
+    产物缺省落 `报告\交易复盘\<策略>\<run_id>\`（本工具是那个目录的唯一写者）。
+    ⚠️ **不做合格判定**：只出描述性读数（合格线属 `verdict` 与老板三条线）。
+    """
+    run = ""
+    out = ""
+    md_out = ""
+    precise = "short"
+    max_bars = 2
+    no_write = False
+    self_test = False
+    i = 0
+    while i < len(args):
+        k = args[i]
+        if k in ("--run", "--out", "--md", "--precise", "--precise-max-bars"):
+            v = args[i + 1] if i + 1 < len(args) else ""
+            if k == "--run":
+                run = v
+            elif k == "--out":
+                out = v
+            elif k == "--md":
+                md_out = v
+            elif k == "--precise":
+                precise = v
+            else:
+                try:
+                    max_bars = int(v)
+                except ValueError:
+                    raise BadArgs(f"--precise-max-bars 须为整数，得到 {v!r}") from None
+                if max_bars < 0:
+                    raise BadArgs("--precise-max-bars 不能为负")
+            i += 2
+        elif k == "--no-write":
+            no_write = True
+            i += 1
+        elif k == "--self-test":
+            self_test = True
+            i += 1
+        else:
+            raise BadArgs(f"未知参数 {k}")
+
+    from . import trade_review as tr
+
+    if self_test:
+        res = tr.self_test(run or None)
+        if as_json:
+            _ok(cmd, res, True)
+            return 0 if res["ok"] else 1
+        print("交易复盘自检（夹具负例，判据必须能变红）：")
+        for c in res["cases"]:
+            print(f"  [{'✅' if c['ok'] else '❌'}] {c['name']}")
+            print(f"        期望 {c['expect']}")
+            print(f"        实测 {c['got']}")
+        print(f"  夹具目录：{res['tmp']}")
+        return 0 if res["ok"] else 1
+
+    if not run:
+        raise BadArgs("review 缺少 --run <run 目录>（产物区 `报告\\回测\\<策略>\\<run_id>\\`；"
+                      "`app strategy runs list` 可检索）")
+
+    bundle = tr.run(run, precise=precise, precise_max_bars=max_bars)
+    rv = bundle["review"]
+    if not rv["checks"]["ok"]:
+        # fail-closed：判据红 ⇒ **一个字节都不落盘**，并把红在哪说清（不许静默少算）
+        bad = rv["checks"]["hard_failures"]
+        detail = {k: rv["checks"]["detail"][k] for k in bad}
+        msg = (f"交易复盘判据未通过（{','.join(bad)}）⇒ 不落盘。"
+               f"详情：{json.dumps(detail, ensure_ascii=False)}")
+        return _err(cmd, "checks_failed", msg, as_json, 1)
+
+    paths: dict[str, str] = {}
+    if not no_write:
+        out_dir = out or tr.default_out_dir(run, tr._read_json(Path(run) / "metrics.json"))
+        paths = tr.write_outputs(bundle, out_dir, md_extra=md_out or None)
+    elif md_out:
+        p = Path(md_out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(bundle["md"], encoding="utf-8")
+        paths = {"md_extra": str(p)}
+
+    if as_json:
+        data = dict(rv)
+        data["paths"] = paths
+        _ok(cmd, data, True)
+        return 0
+
+    # ── 人读视图（与 review.md 同源，取最关键的十几行）────────────────────
+    cov, ov, rc2, p4 = rv["coverage"], rv["overall"], rv["reconcile"], rv["precision"]
+    x = lambda val, nd=2: "—" if val is None else f"{val * 100:+.{nd}f}%"      # noqa: E731
+    p = lambda val, nd=2: "—" if val is None else f"{val * 100:.{nd}f}%"       # noqa: E731 —— 比率不带符号
+    n = lambda val, nd=0: "—" if val is None else f"{val:,.{nd}f}"            # noqa: E731
+    print(f"交易复盘：{rv['run'].get('strategy')}  [{rv['run']['run_id']}]")
+    print(f"  回合 {cov['roundtrips']}（已平）+ {cov['open_positions_n']} 笔期末未平（单列，不进分母）"
+          f" | 开 {cov['open_n']} / 平 {cov['close_n']}（强平 {cov['liquidation_n']}）"
+          f" | 加仓 {cov['adds']} 部分平仓 {cov['partials']}")
+    print(f"  胜率 {p(ov['win_rate'], 1)}（{ov['wins']} 胜，扣费后）"
+          f" | 毛利胜率 {p(ov['win_rate_gross'], 1)}（metrics {p(rc2['metrics_win_rate'], 1)}）")
+    print(f"  毛利 {n(ov['sum_pnl'])} / 净额 {n(ov['sum_pnl_net'])}"
+          f" | 盈亏比 {n(ov['payoff_ratio'], 3)} | 每笔期望 {n(ov['expectancy'])}"
+          f"（{n(ov['expectancy_r'], 4)} R，占权益 {x(ov['expectancy_eq_pct'])}）")
+    print(f"  兑现率中位 {x(ov['capture_median'], 1)} | R 中位 {n(ov['r_multiple'].get('p50'), 3)}"
+          f" | 回吐额 Σ(MFE−pnl_net) {n(rv['cross_tables']['giveback_total'])}")
+    print("  逐腿：")
+    for leg, s in rv["layers"]["by_leg"].items():
+        print(f"    {leg:<6} n={s['n']:>4}  胜数 {s['wins']}/{s['wins_gross']}(净/毛利)"
+              f"  胜率 {p(s['win_rate'], 1)}  平均净额 {n(s['avg_pnl_net']):>10}"
+              f"  盈亏比 {n(s['payoff_ratio'], 2):>6}  期望(R) {n(s['expectancy_r'], 4):>8}"
+              f"  兑现率中位 {x(s['capture_median'], 1)}  平均持有 {n(s['avg_hold_bars'], 1)} 根")
+    print("  形态八类（级联首命中，合计 = 回合数；Σ净额/兑现率中位 = 逐类聚合，缺口①）：")
+    cls_block = rv["classification"]
+    for c in cls_block["cascade_order"]:
+        cnt = cls_block["counts"][c]
+        a = cls_block.get(c) or {}
+        print(f"    {c:<20} {cnt:>5}  {p(cls_block['share'][c], 1)}"
+              f"  Σ净额 {n(a.get('sum_pnl_net')):>12}  均净额 {n(a.get('mean_pnl_net')):>9}"
+              f"  持有中位 {n(a.get('hold_bars_median'), 1):>4} 根"
+              f"  兑现率中位 {x(a.get('capture_ratio_median'), 1)}")
+    tot = cls_block.get("total") or {}
+    print(f"    {'合计':<20} {tot.get('n'):>5}  {p(tot.get('share'), 1)}"
+          f"  Σ净额 {n(tot.get('sum_pnl_net')):>12}  均净额 {n(tot.get('mean_pnl_net')):>9}"
+          f"  持有中位 {n(tot.get('hold_bars_median'), 1):>4} 根"
+          f"  兑现率中位 {x(tot.get('capture_ratio_median'), 1)}")
+    # ── 执行剖面（缺口②；与 review.md §⑫ 同源）──────────────────────────────
+    ex = rv.get("execution") or {}
+    if ex:
+        print(f"  执行剖面：status={ex.get('status')}"
+              f" | 决策 {n(ex.get('decisions_total'))}（真 {n(ex.get('decisions_real'))}）"
+              f" = 成交 {n(ex.get('trades_n'))} + 拒单 {n(ex.get('rejects_n'))}"
+              f" | 执行拒单 {n(ex.get('rejects_execution'))}"
+              f"（{p(ex.get('execution_reject_rate'), 2)}）"
+              f" + 不适用 {n(ex.get('rejects_not_applicable'))}")
+        if ex.get("rejects_by_reason"):
+            print("    拒单归并：" + " / ".join(
+                f"{cat} {n(v.get('n'))}（{v.get('class')}）"
+                for cat, v in ex["rejects_by_reason"].items())
+                + f"；原始键 {n(ex.get('rejects_by_reason_raw_keys_n'))} 个")
+        dm = ex.get("defer_max") or {}
+        tr = dm.get("truncation") or {}
+        _jv = lambda v: json.dumps(v, ensure_ascii=False)          # noqa: E731 —— JSON 语义（null 不是 None）
+        print(f"    截断：defer_max 传入 {_jv(dm.get('metric_top_level'))}"
+              f" / 生效 {_jv(dm.get('effective_params'))}（{dm.get('verdict')}）⇒ {tr.get('status')}"
+              f"（counter_exists={tr.get('counter_exists')}，"
+              f"顺延 {n(tr.get('defer_reject_n'))} / 区间末端 {n(tr.get('boundary_reject_n'))}）")
+        if ex.get("status") != "ok":
+            print(f"    ⚠️ {ex.get('unavailable_reason')}")
+    print(f"  精度：1m 精算 {p4['n_precise_1m']} 回合 / 4h {p4['n_4h']} 回合"
+          f"（--precise {p4['mode']}）| 路径先后 {cov['path_order']}")
+    unk = cov.get("path_order_unknown_detail") or {}
+    if unk.get("n"):
+        print(f"    「bar内未知」{unk['n']} 回合（{(unk['share'] or 0) * 100:.2f}%）：{unk['cause']}；"
+              f"按腿 {unk['by_leg']}；{unk['fix']}")
+    pk = ov.get("peaks") or {}
+    if pk:
+        print(f"  峰值中位（三套分母，不可互换）：MFE 价格 {p(pk['price']['mfe_median'], 2)}"
+              f" / ÷保证金 {p(pk['margin']['mfe_median'], 2)} / 占权益 {p(pk['equity']['mfe_median'], 2)}"
+              f"　|　MAE 价格 {p(pk['price']['mae_median'], 2)}"
+              f" / ÷保证金 {p(pk['margin']['mae_median'], 2)} / 占权益 {p(pk['equity']['mae_median'], 2)}")
+    print(f"  对账：Σpnl {n(rc2['sum_pnl'], 4)} vs metrics {n(rc2['metrics_realized_pnl'], 4)}"
+          f"（差 {rc2['pnl_diff']}）| 重建 equity_final {n(rc2['equity_final_rebuilt'], 2)}"
+          f" vs 实际 {n(rc2['equity_final_actual'], 2)}（差 {rc2['equity_diff']}）")
+    print(f"  判据：{'全绿 ✅' if rv['checks']['ok'] else '红 ❌'}（R1~R8）")
+    if paths:
+        print(f"  产物：{paths.get('out_dir')}")
+        for k in ("roundtrips", "review_json", "review_md", "md_extra"):
+            if paths.get(k):
+                print(f"    {k:<13} {paths[k]}")
+    else:
+        print("  产物：（--no-write，未落盘）")
+    print("  没验证（别当已验证）：")
+    for c in rv["caveats"]:
+        print(f"    - {c}")
     return 0
 
 

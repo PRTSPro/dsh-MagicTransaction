@@ -6,7 +6,7 @@
  **非 raw docstring** 里就成了无效转义（反斜杠 + s），`文本完整性` R1/R2/R3 判红，
  且每次 import 抛 SyntaxWarning 顶掉门禁结论列。见 IMP-20261102-02。）
 
-  · sh     ← crypto_bear_rally_fade_4h.py @ a14cdf528c8498a3
+  · sh     ← crypto_bear_rally_fade_4h.py @ 3dafda65cf3ee7b9
   · lb     ← crypto_boll_lb_4h.py @ 544a733eff9134e2
   · panic  ← crypto_panic_4h.py @ 949fce4d50618e90
   · ub     ← crypto_boll_ub_4h_v2.py @ 39f1a586006834e1
@@ -39,10 +39,21 @@
 
 ## 口径
 
-* 栅格 = crypto:4h（四条腿全是 4h 原生 ⇒ **没有投影层**，这是 R3 那堆 `bend`/`桶末根` 规则的替代品）
+* 栅格 = crypto:4h（4 条腿全是 4h 原生 ⇒ **没有投影层**，这是 R3 那堆 `bend`/`桶末根` 规则的替代品）
 * 跨腿优先级：`prio` 升序 = 优先（引擎 `engine_crypto.rs` 的 `total_cmp` 正序）；
-* 缺省组合 = sh + lb + panic（**上轨 v2 在 PIT 58 池上夏普 0.855 < 1.00 ⇒ 不进组合**，见 `compose.py::LEGS`）
-* 生成元数据：{"legs": [{"leg": "sh", "file": "crypto_bear_rally_fade_4h.py", "sha256": "a14cdf528c8498a3", "budget": 0.15, "leverage": 2.0, "prio": -1000.0, "lev_expr": "2"}, {"leg": "lb", "file": "crypto_boll_lb_4h.py", "sha256": "544a733eff9134e2", "budget": 0.075, "leverage": 2.0, "prio": -100.0, "lev_expr": "2"}, {"leg": "panic", "file": "crypto_panic_4h.py", "sha256": "949fce4d50618e90", "budget": 0.15, "leverage": 1.0, "prio": 0.0, "lev_expr": "1"}, {"leg": "ub", "file": "crypto_boll_ub_4h_v2.py", "sha256": "39f1a586006834e1", "budget": 0.1, "leverage": 1.0, "prio": 100.0, "lev_expr": "1"}], "warmup": 800, "leg_params": {"sh": {"hold_bars": 40}, "lb": {"funding_max": 0.0008}}}
+* 组合组成 = sh + lb + panic + ub（共 4 条腿）—— **本行由 `compose.py::LEGS` 生成**，增删腿自动同步（别再手写腿名单）
+* 逐腿取舍备忘（来自 `compose.py::LEGS` 的 `note`；**预算以上方资金配置表为准**）：
+  * `ub`：单腿夏普 0.855（< 1.00），但组合内分散价值把组合夏普 2.263→2.51 ⇒ **在组合内**（2026-11-01 轮4 定稿；`LEGS` 缺省预算 0.04，本文件实际预算见上方资金配置表）
+* 🔴 **绝对起算点 = `CONFIG.bars_start = “20230920”`（校准常量，勿随手改）**
+  · 为什么有它：腿 SQL 的「N 根日龄」门槛用 `row_number()` = **本轮装载窗口内**的行号；
+    不钉起算点时它的含义随回测窗口漂移（门槛放行日 = 起跑点 + (N − 前伸根数) 根）。
+  · 钉住后该行号 = 「自 20230920 起的绝对行号」⇒ **同一段行情在任何窗口里判定一致**
+    （子窗 = 全窗同段；判据 `apps/strategy/tests/test_sh_age_gate_window.py`）。
+  · ⚠️ 它**不等于真实上市年龄**（真实年龄要用装配层的 `age_bars`，先例见 `crypto_magic_r3`）；
+  · ⚠️ **改这个常量 = 改行为**（会改变全窗读数，须老板拍板）；
+  · ⚠️ 数据/锚点变化后它需要**重新校准**（当前值 = 锚点 run
+    `20261103_224622_20240201-20261030_full` 的实际装载起点附近）。
+* 生成元数据：{"legs": [{"leg": "sh", "file": "crypto_bear_rally_fade_4h.py", "sha256": "3dafda65cf3ee7b9", "budget": 0.15, "leverage": 2.0, "prio": -1000.0, "lev_expr": "2"}, {"leg": "lb", "file": "crypto_boll_lb_4h.py", "sha256": "544a733eff9134e2", "budget": 0.075, "leverage": 2.0, "prio": -100.0, "lev_expr": "2"}, {"leg": "panic", "file": "crypto_panic_4h.py", "sha256": "949fce4d50618e90", "budget": 0.15, "leverage": 1.0, "prio": 0.0, "lev_expr": "1"}, {"leg": "ub", "file": "crypto_boll_ub_4h_v2.py", "sha256": "39f1a586006834e1", "budget": 0.1, "leverage": 1.0, "prio": 100.0, "lev_expr": "1"}], "warmup": 800, "leg_params": {"sh": {"hold_bars": 40}, "lb": {"funding_max": 0.0008}}, "bars_start": "20230920"}
 """
 
 CONFIG = {
@@ -53,6 +64,7 @@ CONFIG = {
     "freq": "240min",
     "period": ["20240201", "20261030"],
     "funding": "live",
+    "bars_start": "20230920",
     "crypto_columns": ["funding_3d"],
     "universe": ["crypto:1000BONKUSDT,1000LUNCUSDT,1000PEPEUSDT,1000SHIBUSDT,AAVEUSDT,ADAUSDT,APEUSDT,APTUSDT,ARBUSDT,ARKUSDT,ATOMUSDT,AVAXUSDT,AXSUSDT,BCHUSDT,BIGTIMEUSDT,BLURUSDT,BNBUSDT,BTCUSDT,CFXUSDT,DOGEUSDT,DOTUSDT,DYDXUSDT,EGLDUSDT,ETCUSDT,ETHUSDT,FETUSDT,FILUSDT,GALAUSDT,GASUSDT,GMTUSDT,ICPUSDT,IMXUSDT,INJUSDT,IOTAUSDT,LDOUSDT,LINKUSDT,LTCUSDT,LUNA2USDT,MASKUSDT,MEMEUSDT,MINAUSDT,NEARUSDT,OPUSDT,ORDIUSDT,PYTHUSDT,RUNEUSDT,SANDUSDT,SEIUSDT,SOLUSDT,STXUSDT,SUIUSDT,SUSHIUSDT,TIAUSDT,TRBUSDT,UNIUSDT,WLDUSDT,XRPUSDT,YFIUSDT"],
     "params": {
@@ -71,7 +83,7 @@ REQUIRES = {"fields": [], "warmup_bars": 0}
 
 def signals(ctx):
     sql = """WITH
-    -- ═══ 腿「sh」 ← crypto_bear_rally_fade_4h.py@a14cdf528c8498a3（调度层预算 budget=0.1 名义/权益 · 跨腿 prio=-1000.0）
+    -- ═══ 腿「sh」 ← crypto_bear_rally_fade_4h.py@3dafda65cf3ee7b9（调度层预算 budget=0.1 名义/权益 · 跨腿 prio=-1000.0）
      sh_s AS (
 WITH b AS (
       SELECT ts_code, time, open, high, low, close, amount,

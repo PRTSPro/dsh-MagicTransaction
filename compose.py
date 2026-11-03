@@ -51,8 +51,16 @@ LEGS = [
     # 上轨 v2：单腿夏普 0.855（<1.00）但**进组合后把组合夏普从 2.263 提到 2.51**（分散价值）；
     # 2026-11-01 轮4 定稿：预算减半到 0.04（它是 16~20h 无止损持有，是 MDD 的主要来源：
     # 0.08→0.04 使全窗 MDD 17.34%→15.12%，收益 598.73%→502.76%，仍高于 R3 的 485.01%）。
-    {"leg": "ub", "file": "crypto_boll_ub_4h_v2.py", "budget": 0.04, "prio": 100.0},
+    {"leg": "ub", "file": "crypto_boll_ub_4h_v2.py", "budget": 0.04, "prio": 100.0,
+     "note": "单腿夏普 0.855（< 1.00），但组合内分散价值把组合夏普 2.263→2.51 ⇒ **在组合内**"
+             "（2026-11-01 轮4 定稿；`LEGS` 缺省预算 0.04，本文件实际预算见上方资金配置表）"},
 ]
+
+#: `LEGS[*]["note"]` = 逐腿取舍备忘（**只进生成文件的头注释**，不参与任何计算）。
+#: 为什么放在 LEGS 而不是模板里：腿名单与"这条腿为什么在组合里"必须**同源** ——
+#: 2026-11-03 修的真缺陷：模板里曾硬编码「缺省组合 = sh + lb + panic（ub 不进组合）」，
+#: 而 LEGS 早已把 ub 加进组合（2026-11-01 轮4）⇒ 生成文件的头注释与文件实际组成**相反**，
+#: 差点让人据此把正确 run 判废。现在名单/条数/备忘**全部从 LEGS 生成**，增删腿自动同步。
 
 
 class _Capture:
@@ -97,14 +105,28 @@ def render(legs: list[dict], budget_scale: float = 0.85, max_positions: int = 10
            margin_frac: float | None = None, leverage_override: int | None = None,
            leg_margin: dict[str, float] | None = None,
            leg_leverage: dict[str, int] | None = None,
-           leg_params: dict[str, dict] | None = None) -> str:
+           leg_params: dict[str, dict] | None = None,
+           bars_start: str | None = None) -> str:
     """`leg_params`：**组合级**覆盖某条腿的 CONFIG.params（键必须已声明，防拼错）。
 
     为什么需要它（2026-11-02 实测）：腿参数的最优值可能取决于**组合的定仓口径** ——
     `crypto_bear_rally_fade_4h` 的 `hold_bars` 在 r4b（frac×杠杆、名义 30%）下 40 根更好
     （回撤 −39.17%→−32.43%，年化只降 2.8pp），但在 r4（weight、名义 8.5%）下 120 根更好
     （40 根会把年化从 118.73% 打到 77.91%）。腿文件只能有一个缺省值 ⇒ 差异必须由组合声明。
+
+    `bars_start`（2026-11-03，REQ-20261103-10）：**绝对装载起算点**，缺省 `None` = 不声明
+    （⇒ 生成物逐字节与旧版相同，既有组合文件的 `--check` 不受影响）。为什么要它：
+    腿 SQL 里「N 根日龄」这类门槛用的是 `row_number()`（**本轮装载窗口内**的行号），而组合
+    只前伸 `bars_warmup_bars` 根 ⇒ 门槛实际变成「起跑点 + (N − 前伸) 根」。钉住绝对起算点后
+    该行号 = 「自 <起算日> 起的绝对行号」⇒ **同一段行情在任何回测窗口里判定一致**（子窗 = 全窗段）。
+    ⚠️ 它是**校准常量**（当前值 = 锚点 run 的实际装载起点），**改它 = 改行为**；它**不等于**
+    「真实上市年龄」——那个要用装配层的 `age_bars`（口径先例见 `crypto_magic_r3`）。
     """
+    #: 归一成 8 位日期（`2023-09-20` / `2023/09/20` 都接受）；空/None = 不声明
+    _bs = (str(bars_start).strip().replace("-", "").replace("/", "")
+           if bars_start not in (None, "") else "")
+    if _bs and not (_bs.isdigit() and len(_bs) == 8):
+        raise ValueError(f"bars_start 须为 8 位日期（YYYYMMDD），得到 {bars_start!r}")
     parts, metric_rows, warmup = [], [], 0
     #: 合并后的 `crypto_columns`：**只有腿的 SQL 真的引用了该列才声明**
     #  （2026-11-02）为什么不能盲合并：实盘 magic 引擎的 bars 只有 OHLCV，没有资金费；
@@ -151,9 +173,12 @@ def render(legs: list[dict], budget_scale: float = 0.85, max_positions: int = 10
     FROM {r['leg']}_s""" for r in metric_rows)
 
     vt_sub = repr(float(vol_target))
-    meta = json.dumps({"legs": metric_rows, "warmup": max(warmup, 800),
-                       "leg_params": {k: v for k, v in (leg_params or {}).items()}},
-                      ensure_ascii=False)
+    _meta_obj: dict = {"legs": metric_rows, "warmup": max(warmup, 800),
+                       "leg_params": {k: v for k, v in (leg_params or {}).items()}}
+    if _bs:
+        # 只在真声明时进元数据 ⇒ 未声明组合的生成物逐字节不变（`--check` 不受影响）
+        _meta_obj["bars_start"] = _bs
+    meta = json.dumps(_meta_obj, ensure_ascii=False)
 
     # 🔴 2026-11-02：`crypto_columns` 合并（老板令「改信号结构」轮）。
     #    腿文件可以声明额外派生列（`funding_<N>d` / `funding_last` / `funding_n` / `age_bars` / `qv_pct`），
@@ -177,6 +202,40 @@ def render(legs: list[dict], budget_scale: float = 0.85, max_positions: int = 10
     _tot_frac = sum(r["budget"] for r in metric_rows)
     _tot_nom = sum(r["budget"] * (float(r["lev_expr"]) if str(r["lev_expr"]).lstrip("-").isdigit() else 1.0)
                    for r in metric_rows)
+
+    # 🔴 头注释里的「组合组成」必须**从 LEGS 生成**（2026-11-03 修的真缺陷）：
+    #    此前模板硬编码了「缺省组合 = sh + lb + panic（上轨 v2 夏普 0.855 < 1.00 ⇒ 不进组合）」，
+    #    而 LEGS 从 2026-11-01 轮4 起就**含 ub** ⇒ 生成文件的头注释与文件实际组成相反，
+    #    人照着读会把一个正确的 run 判成"用了不该用的腿"。现在条数/名单/逐腿备忘都从
+    #    `metric_rows`（= LEGS × 覆盖参数的实际渲染结果）与 `LEGS[*]["note"]` 取，
+    #    增删腿只改 LEGS 一处，头注释自动跟着变。
+    _n_legs = len(metric_rows)
+    _leg_names = " + ".join(r["leg"] for r in metric_rows)
+    _notes = [f"  * `{s['leg']}`：{s['note']}" for s in legs if s.get("note")]
+    _leg_notes = (
+        "* 逐腿取舍备忘（来自 `compose.py::LEGS` 的 `note`；"
+        "**预算以上方资金配置表为准**）：\n" + "\n".join(_notes) + "\n"
+    ) if _notes else ""
+
+    # 🔴 2026-11-03（REQ-20261103-10 / DEF-20261103-20）：**绝对装载起算点**。
+    #    为什么必须由组合层声明：腿 SQL 的「N 根日龄」门槛（如 sh 的 `rn >= 2400` = 400 天）
+    #    数的是**本轮装载窗口内**的 `row_number()`，而组合只前伸 `bars_warmup_bars` 根 ⇒
+    #    门槛实际变成「起跑点 + (N − 前伸) 根」。实测（r4b，4h）：全窗 800 根前伸 ⇒ 门槛
+    #    2024-10-24 放行、腿正常交易；2026 子窗（起点 2026-01-01）⇒ 门槛 2026-09-24 才放行、
+    #    **整窗 0 信号**，而所有 2026 的合格事件都在 2026-07 之前 ⇒ 子窗读数作废。
+    #    钉住绝对起算点后 `t0_eff = min(t0 − warmup, bars_start)` 与窗口无关 ⇒ 子窗 = 全窗段。
+    _bs_line = f'    "bars_start": "{_bs}",\n' if _bs else ""
+    _bs_notes = (
+        f"* 🔴 **绝对起算点 = `CONFIG.bars_start = “{_bs}”`（校准常量，勿随手改）**\n"
+        f"  · 为什么有它：腿 SQL 的「N 根日龄」门槛用 `row_number()` = **本轮装载窗口内**的行号；\n"
+        f"    不钉起算点时它的含义随回测窗口漂移（门槛放行日 = 起跑点 + (N − 前伸根数) 根）。\n"
+        f"  · 钉住后该行号 = 「自 {_bs} 起的绝对行号」⇒ **同一段行情在任何窗口里判定一致**\n"
+        f"    （子窗 = 全窗同段；判据 `apps/strategy/tests/test_sh_age_gate_window.py`）。\n"
+        f"  · ⚠️ 它**不等于真实上市年龄**（真实年龄要用装配层的 `age_bars`，先例见 `crypto_magic_r3`）；\n"
+        f"  · ⚠️ **改这个常量 = 改行为**（会改变全窗读数，须老板拍板）；\n"
+        f"  · ⚠️ 数据/锚点变化后它需要**重新校准**（当前值 = 锚点 run\n"
+        f"    `20261103_224622_20240201-20261030_full` 的实际装载起点附近）。\n"
+    ) if _bs else ""
 
     _out = f'''# -*- coding: utf-8 -*-
 """crypto_magic_r4.py —— Magic R4：**生成文件，勿手改**。
@@ -213,10 +272,10 @@ def render(legs: list[dict], budget_scale: float = 0.85, max_positions: int = 10
 
 ## 口径
 
-* 栅格 = crypto:4h（四条腿全是 4h 原生 ⇒ **没有投影层**，这是 R3 那堆 `bend`/`桶末根` 规则的替代品）
+* 栅格 = crypto:4h（{_n_legs} 条腿全是 4h 原生 ⇒ **没有投影层**，这是 R3 那堆 `bend`/`桶末根` 规则的替代品）
 * 跨腿优先级：`prio` 升序 = 优先（引擎 `engine_crypto.rs` 的 `total_cmp` 正序）；
-* 缺省组合 = sh + lb + panic（**上轨 v2 在 PIT 58 池上夏普 0.855 < 1.00 ⇒ 不进组合**，见 `compose.py::LEGS`）
-* 生成元数据：{meta}
+* 组合组成 = {_leg_names}（共 {_n_legs} 条腿）—— **本行由 `compose.py::LEGS` 生成**，增删腿自动同步（别再手写腿名单）
+{_leg_notes}{_bs_notes}* 生成元数据：{meta}
 """
 
 CONFIG = {{
@@ -227,7 +286,7 @@ CONFIG = {{
     "freq": "240min",
     "period": ["20240201", "20261030"],
     "funding": "live",
-{_cc_line}    "universe": ["{"__POOL__"}"],
+{_bs_line}{_cc_line}    "universe": ["{"__POOL__"}"],
     "params": {{
         # 前伸：取各腿最大 SQL 窗口（sh 的 MA300）与 400 的较大者 ⇒ 杜绝"窗口函数短窗估计"
         "bars_warmup_bars": {max(warmup, 800)},
@@ -318,6 +377,11 @@ def main() -> int:
                          "（腿内分配用；给了它就忽略 --margin-frac/--budget-scale）")
     ap.add_argument("--leg-leverage", default=None,
                     help="每腿杠杆（整数），逗号分隔：sh=2,lb=3,panic=1,ub=1（逐腿不同时用它）")
+    #: 绝对装载起算点（REQ-20261103-10）：缺省 None = 不声明（生成物逐字节与旧版相同）。
+    #: 为什么需要：腿 SQL 的「N 根日龄」门槛数的是**装载窗口内**行号 ⇒ 门槛随回测窗口漂移
+    #: （2026 子窗实测 0 信号）。钉住绝对起算点 ⇒ 门槛窗口无关、子窗 = 全窗段。
+    ap.add_argument("--bars-start", default=None, metavar="YYYYMMDD",
+                    help="绝对装载起算点（8 位日期）；缺省不声明。⚠️ 校准常量，改它=改行为")
     ap.add_argument("--leg-params", default=None,
                     help="**组合级**覆盖某条腿的 CONFIG.params，逗号分隔「腿:键=值」：sh:hold_bars=40"
                          "（腿参数最优值可能随定仓口径变；缺省=用腿文件自己的值）")
@@ -378,9 +442,16 @@ def main() -> int:
         if _badp:
             print(f"[compose] --leg-params 里有未知腿：{sorted(_badp)}", file=sys.stderr)
             return 2
+    _bs = None
+    if a.bars_start:
+        _bs = str(a.bars_start).strip().replace("-", "").replace("/", "")
+        if not (_bs.isdigit() and len(_bs) == 8):
+            print(f"[compose] --bars-start 须为 8 位日期（YYYYMMDD），得到 {a.bars_start!r}",
+                  file=sys.stderr)
+            return 2
     text = render(LEGS, a.budget_scale, a.max_positions, a.vol_target,
                   margin_frac=a.margin_frac, leverage_override=a.leverage, leg_margin=_legm,
-                  leg_leverage=_legl, leg_params=_legp
+                  leg_leverage=_legl, leg_params=_legp, bars_start=_bs
                   ).replace("__VT__", str(a.vol_target)).replace("__POOL__", pool)
 
     # 🔴 2026-11-02 修：`--out`/`--target` 指向别的文件名时，CONFIG.name 必须跟着文件名走。
