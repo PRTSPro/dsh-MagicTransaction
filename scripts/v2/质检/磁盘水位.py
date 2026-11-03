@@ -106,7 +106,14 @@ FREE_GB_WARN, FREE_GB_FAIL = 80.0, 50.0              # E 盘可用（WARN 是下
 #: 单遍落 `entries*.parquet`，`metrics.json` 留着以备将来落进 run 目录。
 #: ⚠️ 这只是**识别口径**的校准，不是放宽：真正的红/绿由下面的桶阈值判，而"未识别为已完成"
 #:    的 run 一律进未完成桶（个数/总量照样能升 FAIL），所以方向是**更严**。
-DONE_MARKERS = ("metrics.json", "decisions_final.parquet", "entries.parquet", "entries_buy.parquet")
+DONE_MARKERS = ("run.marker.json", "metrics.json", "decisions_final.parquet",
+                "entries.parquet", "entries_buy.parquet")
+#: 🔴 **2026-11-04 补 `run.marker.json`（盲区实测）**：`apps\strategy\cli.py` 的 run 生命周期
+#: 现在落的是 **`run.marker.json`**（`runs_lifecycle.write_marker`，含 status/finished_at），
+#: 而本判据的四个旧标记名**一个都没收它** ⇒ 实测 875 个 run 里 **758 个有 `run.marker.json`**，
+#: 判据却报"无已完成 run（875 个 run 都没终态标记）" ⇒ 「已完成 run 的 inputs 最大」这条
+#: **恒 SKIP**（"哪个绿是靠不检查换来的"的典型）。方向 = **更严**（更多 run 进已完成桶，
+#: 用 20/40 MB 的更紧阈值判），不是放宽。
 #: 已知**误落点**点名（`工作区` 根一层）：DEF-20261022-15 把 runs 写到了 `工作区\回测runs`
 #: （少一层目录），71.93 GB / 1,442 个目录。留着目录名当判据，是为了"下次再误落"当天可见。
 MISPLACED_NAMES = ("回测runs", "回测_runs", "回测中间件", "回测临时")
@@ -549,6 +556,20 @@ def _self_test() -> int:
             chk(f"⑯ {label} ⇒ {want}（分桶实测：done {got['done']['n']} / "
                 f"partial {got['partial']['n']}）",
                 j["verdict"] == want, f"实测 verdict={j['verdict']} 行={j['rows'][1]}")
+        # ⑯b 🔴 2026-11-04 盲区回归：`run.marker.json`（cli.py 生命周期真写的那个）必须算**已完成**。
+        #    能红：把 `run.marker.json` 从 DONE_MARKERS 摘掉 ⇒ 本用例立刻 FAIL，
+        #    而症状正是「已完成桶恒空 + 该指标恒 SKIP」（实测 758/875 个 run 就是这么被漏掉的）。
+        d = Path(tempdir("磁盘水位_selftest")) / "runs_marker"
+        run = d / "r_crypto_magic_20261104_000000"
+        (run / "inputs").mkdir(parents=True, exist_ok=True)
+        made.append(d)
+        (run / "inputs" / "bars.parquet").write_bytes(blob * 45)
+        (run / "run.marker.json").write_text(
+            '{"status": "success", "run_id": "x"}', encoding="utf-8")
+        got = scan_inputs(d)
+        chk("⑯b `run.marker.json` ⇒ 归**已完成**桶（cli.py 生命周期真标记；缺它则 758/875 被漏判）",
+            got["done"]["n"] == 1 and got["partial"]["n"] == 0,
+            f"done={got['done']['n']} partial={got['partial']['n']}")
     finally:
         for d in made:
             _shutil.rmtree(d, ignore_errors=True)

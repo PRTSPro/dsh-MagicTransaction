@@ -2575,7 +2575,14 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
             #      本步保持 400s（对 A 股各域仍是合理的滚动配额），加密在此只是兜底。
             ("b1", "原始层补拉", [PY, str(ROOT / "scripts" / "v2" / "补拉原始层.py"),
                                   "--timeout", "400"], [], False, 3600),
-            ("b2", "原始层质检", Q("原始层质检.py"), ["b1"], False, 1200),
+            # 🔴 2026-11-03（**DEF-20261103-03**）：`b2` 由**硬依赖 b1** 改 **软依赖 `~b1`**。
+            #   实测病灶：b1（补拉）连续 12 晚 rc=1（etf 源侧挑战页 + pool 预算用尽）⇒ b2 每晚
+            #   `skipped(上游失败 b1)` ⇒ **原始层质检（RW-1 覆盖 / RW-2 逐字节 sha256 / RW-3 新鲜度 /
+            #   RW-4 缺口账本）在夜间无人值守链路上一次都没执行过**，而原始层是"业务层可重建"的
+            #   **唯一来源**。b2 验的是"原始层**现在**覆盖如何"，与"这一轮补拉成功与否"是两件事：
+            #   补拉失败时更需要知道"缺了多少"（这正是 b2 要回答的）。
+            #   ⚠️ 判据本身**一个字没动**（RW-1~RW-4 全保留）；b1 的失败照样进 `failed`（整轮仍 FAIL）。
+            ("b2", "原始层质检", Q("原始层质检.py"), ["~b1"], False, 1200),
             # 🔴 2026-10-18（A-02）：补拉/质检都在看**数据**，这条看**代码** ——
             #    「取源的脚本有没有落原始层」。原判据 `RAW_USE` 是裸词正则，会被**注释里的
             #    "原始层"** 命中 ⇒ `ETF日更.py` 只于注释提过该词就被判 `has_raw=True`、
@@ -2600,7 +2607,11 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
             #   与"机械层自己坏了"混成一种形态（`summarize()` 只看 critical 步决定 verdict）。
             #   门禁结果本身有台账（`_LOG.run` rc + 逐域 `gate.domain` 事件），
             #   03:00 复盘与 23:00 质检读得到 ⇒ **不靠这一行的 rc 传话**。
-            ("b4", "全项目门禁（收尾判据）", Q("门禁.py"), ["b3"], False, 2400),
+            # 🔴 2026-11-03（REQ-20261103-06）：门禁入口改成「无旗标 ⇒ 拒绝」——
+            #   **无人值守脚本必须显式给档位**，否则这一夜门禁会 rc=2 静默不跑（正是老板怕的形态）。
+            #   本步语义 = 交付/验收档的**全量**（收尾判据要看全部域）⇒ 显式 `--full --yes`：
+            #   `--yes` 是无人值守场景下唯一合法的全量确认凭据（非 tty 下没有它一律拒绝）。
+            ("b4", "全项目门禁（收尾判据）", Q("门禁.py") + ["--full", "--yes"], ["b3"], False, 2400),
         ]
     if phase == "pools":
         return [
@@ -2762,6 +2773,32 @@ def only_unmatched(only: set, step_ids: list) -> bool:
     return bool(only) and not (set(only) & set(step_ids))
 
 
+#: 台账 `tail` 默认保留行数（2026-11-03 DEF-20261103-06：原来硬编码 3 行，
+#: 而「结论/❌」段常被后面的「提示明细/⚠️」段挤出 tail ⇒ 台账里只剩 WARN、看不见真因）。
+TAIL_KEEP = int(os.environ.get("ADATA_STEP_TAIL_LINES") or 12)
+#: 失败行特征 —— 命中即**必进** tail，**不管它在输出的第几行**（与 TAIL_KEEP 取并集）。
+_FAIL_LINE = re.compile(r"✗|❌|FAIL\b|失败|Error|Traceback|超时|判读[:：]\s*(FAIL|PARTIAL)")
+
+
+def step_tail(out: str, keep: int | None = None) -> list[str]:
+    """把一步的完整输出压成**台账 tail**：末尾 `keep` 行 ∪ 最后 3 条失败行（按原顺序）。
+
+    🔴 为什么不是简单的 `[-3:]`（DEF-20261103-06，2026-11-03）：
+       `池库体检.py` 的输出顺序是「## 结论（含 ❌ 硬断言）→ ## 提示（34 条 ⚠️）」——
+       取末尾 3 行全是 ⚠️，于是台账里 `p1/p3` 显示 `rc=1` 却**看不出为什么红**，
+       排障必须重跑一遍。判据的"可见性"必须靠**内容**保证，不能靠"失败恰好在最后几行"。
+    """
+    keep = TAIL_KEEP if keep is None else int(keep)
+    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+    if not lines:
+        return []
+    picked = set(range(max(0, len(lines) - keep), len(lines))) if keep > 0 else set()
+    # 表格行（`| … |`）里的 `✗` 常是**状态列**（如池库体检的"pit=false"），不是失败 ⇒ 不参与失败行挑选。
+    bad = [i for i, ln in enumerate(lines) if _FAIL_LINE.search(ln) and not ln.startswith("|")]
+    picked.update(bad[-3:])
+    return [lines[i] for i in sorted(picked)]
+
+
 def run_step(st: tuple, env: dict):
     sid, name, argv, deps, crit, tmo = st
     # `{day}` = **执行时**才解析的事实层最新交易日（不是构建计划时）。
@@ -2782,7 +2819,7 @@ def run_step(st: tuple, env: dict):
     except Exception as e:                                          # noqa: BLE001
         rc, out = 125, f"启动失败：{type(e).__name__}: {e}"
     el = time.time() - t0
-    tail = [ln.strip() for ln in out.splitlines() if ln.strip()][-3:]
+    tail = step_tail(out)
     return rc, round(el, 1), tail, out
 
 
@@ -3527,6 +3564,46 @@ def _selftest() -> int:
         _v22 == "FAIL" and _f22 == ["c1"] and _p22 == [], (_v22, _f22, _p22))
 
     # ══════════════════════════════════════════════════════════════════════════
+    # ㉓ 台账 tail 的可见性（**DEF-20261103-06**，2026-11-03）
+    #   实测病灶：`池库体检.py` 的输出顺序是「## 结论(❌ 硬断言) → ## 提示(34 条 ⚠️)」，
+    #   旧实现 `[-3:]` 取到的是 3 条 ⚠️ ⇒ 台账里 rc=1 但**看不见为什么红**。
+    # ══════════════════════════════════════════════════════════════════════════
+    _pk_out = ("# 股票池资产台账\n\n## 结论\n\n- 硬断言未过：2 项\n"
+               "  - ❌ 中证调样公告·详情：本地 497 份，**原始层只有 478 份** ⇒ 有 19 份没落盘\n"
+               + "\n".join(f"  - ⚠️ 提示第 {i} 条：静态池（pit=false）——成分前视，知情使用" for i in range(1, 35)))
+    _pk_tail = step_tail(_pk_out)
+    chk("㉓ 失败行在中间、末尾 34 条 ⚠️ ⇒ tail **仍带出 ❌ 硬断言行**（旧 `[-3:]` 全是 ⚠️）",
+        any("❌ 中证调样公告·详情" in ln for ln in _pk_tail),
+        f"tail 前 3 条 = {_pk_tail[:3]}")
+    chk("㉓b tail 同时保留末尾上下文（末尾 1 行必须是最后一条 ⚠️）",
+        "第 34 条" in _pk_tail[-1], _pk_tail[-1][:60])
+    chk("㉓c 顺序不乱：❌ 行仍在 ⚠️ 行**之前**（按原输出顺序，不重排）",
+        _pk_tail.index([x for x in _pk_tail if "❌" in x][0]) < _pk_tail.index(_pk_tail[-1]),
+        str(_pk_tail[:2]))
+    chk("㉓d 空输出 ⇒ 空 tail（不抛异常）", step_tail("") == [] and step_tail(None) == [])
+    chk("㉓e `keep=0` 时仍只保留失败行（可配置到极简）",
+        step_tail(_pk_out, 0) == [x.strip() for x in _pk_out.splitlines() if "❌" in x][:3],
+        str(step_tail(_pk_out, 0))[:80])
+    chk("㉓f 表格行里的 `✗`（状态列，如 pit=false）**不**被当成失败行",
+        not any(x.startswith("|") for x in step_tail("| research_800 | static | ✗ | 2026-09-04 |\n- ❌ 真失败", 0)),
+        str(step_tail("| research_800 | static | ✗ | 2026-09-04 |\n- ❌ 真失败", 0)))
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ㉔ rawbackfill 的 b2（原始层质检）必须是**软依赖 b1**（**DEF-20261103-03**，2026-11-03）
+    #   病灶：b1 连续 12 晚 rc=1 ⇒ b2 每晚 skipped ⇒ 原始层四条判据在夜间链路上从未执行。
+    #   负例：把 `~b1` 改回 `b1` ⇒ 下面第一条立刻红。
+    # ══════════════════════════════════════════════════════════════════════════
+    _rst = {s[0]: s for s in build_steps("rawbackfill", "20260101", "2026-01-01")}
+    chk("㉔ rawbackfill 的 b2 依赖是**软依赖 `~b1`**（b1 失败也跑质检；改回 `b1` 即红）",
+        "~b1" in _rst["b2"][3], f"实得 b2 依赖={_rst['b2'][3]}")
+    chk("㉔b 软依赖语义：b1 失败时 b2 **不被挡**，b1 仍进 failed（整轮仍 FAIL，失败可见）",
+        unmet_deps(_rst["b2"][3], {"b1"}) == []
+        and unmet_deps(["b1"], {"b1"}) == ["b1"], "硬/软两种语义都要对")
+    chk("㉔c b2 的 argv 没被改动（RW-1~RW-4 判据载体不变）",
+        _rst["b2"][2] and _rst["b2"][2][-1].endswith("原始层质检.py"), str(_rst["b2"][2]))
+
+
+    # ══════════════════════════════════════════════════════════════════════════
     # ⑦d 「撞上别的写方」vs「真失败」（**IMP-20261016-34**，2026-10-16 23:00 质检实测）
     #   实测：c1 加密日更 与 9b lake 维护 双双 rc=1，尾部都是 DuckLake
     #   `database is locked` —— 真因是 22:59 起的长跑 funding 回补**没走 --with-lock**，
@@ -3660,7 +3737,14 @@ def _selftest() -> int:
 
     _tmp = Path(tempfile.mkdtemp(prefix="mech_lock_st_"))
     _saved = (STATE, LOCK, QUEUE)
-    _env_st = {**os.environ, "ADATA_MECH_STATE": str(_tmp), "PYTHONIOENCODING": "utf-8"}
+    # 🔴 2026-11-04（02:10 质检轮实测）：自检**真起子进程**（④-e 让路 / ⑦h 冻结闸）时，
+    #    子进程的日志原本落进**生产日志根**（`E:\A-data\logs`）⇒ `日志.py list/grep` 里出现
+    #    一串「n0..n4 rc=125 启动失败」与「让路失败」—— 那是**自检夹具的预期产物**，不是产线故障，
+    #    却和真失败混在一起（历史上同一形态灌水过「机械层 FAIL 33 次」）。
+    #    ⇒ 自检子进程一律把 `ADATA_LOG_DIR` 指到临时目录：口径不变（仍写日志、仍可追），只是不污染产线。
+    _st_logs = _tmp / "logs"
+    _env_st = {**os.environ, "ADATA_MECH_STATE": str(_tmp), "PYTHONIOENCODING": "utf-8",
+               "ADATA_LOG_DIR": str(_st_logs)}
 
     def _use_tmp_state():
         global STATE, LOCK, QUEUE
@@ -4167,6 +4251,7 @@ def _selftest() -> int:
         # 万一闸没拦住、真去跑 n1/n3，子进程只会 rc=125 启动失败，**绝不会写到旧库**；
         # 而"rc=0 + SKIP(paused)"只有在闸生效时才可能出现 ⇒ 这条断言能红）。
         _envp = {**os.environ, "PYTHONIOENCODING": "utf-8", "ADATA_MECH_STATE": str(_pausew),
+                 "ADATA_LOG_DIR": str(_tmp / "logs"),    # 同 ④-e：自检子进程不许污染产线日志
                  "ADATA_PY": str(_tmp / "no-such-python.exe")}
         _pf.write_text(json.dumps({"reason": "自检：端到端暂停", "approved_by": "自检",
                                    "until": "2026-11-30"}, ensure_ascii=False), encoding="utf-8")
@@ -4191,6 +4276,13 @@ def _selftest() -> int:
         chk("⑦h-⑩ 删掉文件 ⇒ **闸不再拦**（rc≠0：真去跑步骤了，`ADATA_PY` 是假解释器 ⇒ 全失败）",
             _pr2.returncode != 0 and "SKIP(paused)" not in ((_pr2.stdout or "") + (_pr2.stderr or "")),
             (f"rc={_pr2.returncode}",))
+        # ⑦h-⑫（2026-11-04 加）：**自检的失败噪声必须落在临时日志目录**。
+        #   能红：把 `ADATA_LOG_DIR` 从 `_envp` 摘掉 ⇒ 子进程的 rc=125/让路记录会写进产线 `logs\`，
+        #   于是 `日志.py list/grep` 把夹具当产线故障（02:10 轮实测踩到）。
+        _stlog = Path(_envp["ADATA_LOG_DIR"])
+        chk("⑦h-⑫ 自检子进程的日志落**临时目录**（不污染产线 `logs\\`；否则夹具被读成产线失败）",
+            _tmp in _stlog.parents and _stlog.exists() and any(_stlog.rglob("*.jsonl*")),
+            (str(_stlog), sorted(x.name for x in _stlog.rglob("*") if x.is_file())[:3]))
         _pr3 = subprocess.run([PY, __file__, "--pause-status", "--json"], capture_output=True,
                               text=True, encoding="utf-8", errors="replace", env=_envp,
                               cwd=str(ROOT), timeout=120)
@@ -4655,8 +4747,10 @@ def main() -> int:
         # 🔴 rc≠0 一律记 fail（**不再按 critical 降级成 warn**）—— 见 summarize() 的根因注释。
         #    critical 只决定"下游是否被跳过"，不决定"这算不算失败"。
         state = "ok" if rc == 0 else "fail"
-        # 🆕 IMP-20261015-08：在这里就分类"没跑完"（此处有**完整输出** out；台账里只留 tail 3 行，
-        #    标记行不保证落在 tail 里）。critical 步一律不享受这个分类 ⇒ 关键步没跑完仍是 FAIL。
+        # 🆕 IMP-20261015-08：在这里就分类"没跑完"（此处有**完整输出** out）。
+        #    2026-11-03 DEF-20261103-06 起，台账 tail = 末尾 TAIL_KEEP 行 ∪ 最后 3 条失败行
+        #    （见 step_tail）⇒ 失败行不会再被"提示明细"挤出台账。critical 步一律不享受
+        #    pending 分类 ⇒ 关键步没跑完仍是 FAIL。
         _pend = bool(rc) and not bool(crit) and classify_pending(out, rc)
         results.append({"id": sid, "name": name, "rc": rc, "state": state,
                         "critical": bool(crit), "pending": _pend,
