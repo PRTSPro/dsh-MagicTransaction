@@ -2196,7 +2196,20 @@ def c6_import_log(con, rep: Report) -> None:
 
 # ---------------------------------------------------------------- C6b 层次化账本一致
 
-def c6b_ledger_hierarchy(con) -> list[tuple]:
+#: 🔴 **C6b 的"在飞日"豁免（2026-11-04 02:10 质检轮，误报机理实测）**：
+#:   `unit` 行**只在单元跑完时写**（见 P4.3 的七步入库顺序），而 08:15 批处理的 b5 归档源会对
+#:   **当天（UTC 未收线）**做 tail-refresh ⇒ 当日会先出现 `symbol` 明细（`status='partial'`）而
+#:   **没有 unit 行**。旧 C6b 不看日期 ⇒ 从 ~09:00(UTC) 到次日 08:15 之间**每天都判红**
+#:   （实测 2026-11-04 02:40：`open_interest/2026-11-03(unit=-1,明细=118,318,unit_row_missing)`、
+#:   `funding/2026-11-03(unit=-1,明细=22)`，而 **11-02 那天 unit+明细双层齐全**）。
+#:   口径：**只对"已收线日"（`trade_date < UTC 今天`）验不变量**；在飞日的键**不参与**但必须
+#:   **报数**（不静默），见 `c6b_check` 的读数尾巴。
+#:   ⚠️ 这不是放宽：在飞日**只到"次日 08:15 之前"**不判，一旦那天收线就必须两层齐全，
+#:   缺 unit 行照样红（自检 C6b-② 用"昨天"的夹具钉死）。
+C6B_INFLIGHT_EXEMPT = True
+
+
+def c6b_ledger_hierarchy(con, utc_today=None) -> list[tuple]:
     """**层次化账本完整性**（2026-10-28 P4.3，lead 拍板的硬判据）。
 
     `import_log` 有两种粒度（`granularity`）：`unit` = (dataset,freq,day) 一行（= 一次入库事务）、
@@ -2207,10 +2220,14 @@ def c6b_ledger_hierarchy(con) -> list[tuple]:
       ① unit 行**恰好 1 条**；
       ② `unit.rows` == 该键下所有明细行 `rows` 的 **SUM**；
       ③ 明细行的 `granularity='symbol'` 且 `symbol` 非空（不许用空 symbol 冒充明细）。
+      ④ **只对已收线日**（`trade_date < utc_today`）判 —— 在飞日的 unit 行本来就还没写。
     没有明细行的 dataset（funding / 统计类）**不参与**（它们本来就只有 unit 层，见 B 方案理由）。
 
     返回违反清单 `[(dataset, freq, trade_date, unit_rows, detail_sum, kind)]`；空 = 通过。
     """
+    if utc_today is None:
+        from datetime import datetime as _dt2, timezone as _tz2
+        utc_today = _dt2.now(_tz2.utc).date()
     return con.execute("""
         WITH d AS (
             -- 🔴 2026-10-30（C6b 精度修正，**第二次**）：
@@ -2229,6 +2246,9 @@ def c6b_ledger_hierarchy(con) -> list[tuple]:
               --   实测 10-30 那批是 `status='fail'/'partial'` 且 `rows=0` 两种都有；
               --   只排除 fail 会漏掉 partial/rows=0 ⇒ C6b 仍报 2 个假红。
               AND coalesce(rows, 0) > 0
+              -- 🔴 2026-11-04：**在飞日豁免**（见 C6B_INFLIGHT_EXEMPT 的注释）——
+              --    unit 行只在单元跑完时写；UTC 当天还没收线，要求它配 unit 行是错的。
+              AND trade_date < CAST(? AS DATE)
             GROUP BY 1, 2, 3
         ), u AS (
             SELECT dataset, freq, trade_date, sum(rows) AS rows_u, count(*) AS n_u
@@ -2252,24 +2272,37 @@ def c6b_ledger_hierarchy(con) -> list[tuple]:
           AND (d.n_bad > 0
                OR coalesce(u.n_u, 0) <> 1
                OR coalesce(u.rows_u, -1) <> coalesce(d.s, 0))
-    """).fetchall()
+    """, [utc_today]).fetchall()
 
 
 def c6b_check(con, rep: Report) -> None:
-    """C6b 判读（把 `c6b_ledger_hierarchy` 的违反清单摊成 PASS/FAIL）。"""
-    bad = c6b_ledger_hierarchy(con)
+    """C6b 判读（把 `c6b_ledger_hierarchy` 的违反清单摊成 PASS/FAIL）。
+
+    🔴 2026-11-04：**在飞日**（`trade_date >= UTC 今天`）的键按口径不参与不变量，但**必须报数**
+    —— 否则"豁免"就变成"静默不检查"（本轮实测 11-03 有 2 个键：funding 22 行 / open_interest 118,318 行）。
+    """
+    from datetime import datetime as _dt3, timezone as _tz3
+    _today = _dt3.now(_tz3.utc).date()
+    bad = c6b_ledger_hierarchy(con, _today)
     n_keys = q1(con, "SELECT count(DISTINCT (dataset, freq, trade_date)) FROM import_log "
-                     "WHERE granularity='symbol'")[0]
+                     "WHERE granularity='symbol' AND cast(trade_date AS DATE) < CAST(? AS DATE)",
+                     [_today])[0]
+    n_inflight = q1(con, "SELECT count(DISTINCT (dataset, freq, trade_date)) FROM import_log "
+                         "WHERE granularity='symbol' AND cast(trade_date AS DATE) >= CAST(? AS DATE)",
+                         [_today])[0]
+    _tail = (f"；另有 **{n_inflight:,} 个** (dataset,freq,day) 属**在飞日**"
+             f"（≥ UTC 今天 {_today}，unit 行要等单元跑完才写）⇒ 按口径不参与不变量"
+             if n_inflight else "")
     if not bad:
         rep.add("C6b", "层次化账本一致", "PASS",
-                f"带明细的 {n_keys:,} 个 (dataset,freq,day) 全部对得上：unit.rows == 明细 rows 之和"
-                f"（unit 行唯一、明细 symbol 非空）")
+                f"已收线日里带明细的 {n_keys:,} 个 (dataset,freq,day) 全部对得上："
+                f"unit.rows == 明细 rows 之和（unit 行唯一、明细 symbol 非空）{_tail}")
         return
     ex = "; ".join(f"{d}/{f or '-'}/{t}(unit={ur},明细={ds},{k})" for d, f, t, ur, ds, k in bad[:4])
     rep.add("C6b", "层次化账本一致", "FAIL",
-            f"**{len(bad):,} 个 (dataset,freq,day) 两层对不上**（unit.rows ≠ 明细 rows 之和，"
+            f"**{len(bad):,} 个已收线 (dataset,freq,day) 两层对不上**（unit.rows ≠ 明细 rows 之和，"
             f"或 unit 行缺失/重复、明细 symbol 为空）—— 这是账本内部矛盾，不是数据缺；例：{ex}；"
-            f"修：重跑 `加密日更.py` 对应单元（会同时重写两层）或按 P4.3 回填脚本重建该单元的两层")
+            f"修：重跑 `加密日更.py` 对应单元（会同时重写两层）或按 P4.3 回填脚本重建该单元的两层{_tail}")
 
 
 # ---------------------------------------------------------------- C15 事实层↔业务层逐日对账
@@ -3618,6 +3651,53 @@ def _selftest_db_cases() -> list:
     ]
 
 
+def _selftest_c6b_cases() -> list:
+    """C6b 的**在飞日**回归（2026-11-04 02:10 质检轮）：三例，内存 DuckDB。
+
+    病灶：`unit` 行只在单元跑完时写，而 08:15 批处理的 b5 归档源会对**当天（UTC 未收线）**
+    做 tail-refresh ⇒ 当日先有 `symbol` 明细、没有 unit 行。旧 C6b 不看日期 ⇒ 每天 ~09:00(UTC)
+    到次日 08:15 之间**恒红**（实测 2026-11-04：funding 22 行 / open_interest 118,318 行两键）。
+
+    三例（"能变红"= 末列必须失败）：
+      ① 明细在**今天**（在飞）且无 unit 行 ⇒ **不许**进违反清单（旧口径在此假红）；
+      ② 同形状但日期在**昨天**（已收线）⇒ **必须**进清单且 kind=unit_row_missing
+         （负例化身：把 `trade_date < ?` 删掉/改成 `<=` 都不影响②，但把豁免放宽成"永远豁免"⇒②红）；
+      ③ 已收线日 unit 行在、但 rows 对不上 ⇒ **必须**进清单（口径不许被"豁免"顺手改松）。
+    """
+    import datetime as _dt                                          # noqa: PLC0415
+    import duckdb as _dd                                            # noqa: PLC0415
+    today = _dt.date(2026, 11, 4)
+    cases: list = []
+
+    def _build(days: list[tuple]):
+        """days = [(date, detail_rows, unit_rows|None)] → 内存 import_log（None = 没有 unit 行）。"""
+        con = _dd.connect()
+        con.execute("CREATE TABLE import_log (dataset VARCHAR, symbol VARCHAR, freq VARCHAR, "
+                    "trade_date DATE, rows BIGINT, status VARCHAR, granularity VARCHAR)")
+        for d, n, u in days:
+            con.execute("INSERT INTO import_log VALUES ('open_interest','BTCUSDT','',?,?,'ok','symbol')",
+                        [d, n])
+            if u is not None:
+                con.execute("INSERT INTO import_log VALUES ('open_interest','','',?,?,'ok','unit')",
+                            [d, u])
+        return con
+
+    for label, days, want_kinds in (
+            ("C6b① 明细在**在飞日**（今天）且无 unit 行 ⇒ 不进违反清单（旧口径在这里每天假红）",
+             [("2026-11-04", 118318, None)], []),
+            ("C6b② 同形状但日期是**昨天**（已收线）⇒ 必须判红、kind=unit_row_missing",
+             [("2026-11-03", 118318, None)], ["unit_row_missing"]),
+            ("C6b③ 已收线日 unit 行在但 rows 对不上（unit=90 / 明细=100）⇒ 必须判红、kind=rows_mismatch",
+             [("2026-11-02", 100, 90)], ["rows_mismatch"])):
+        con = _build(days)
+        try:
+            got = [r[-1] for r in c6b_ledger_hierarchy(con, today)]
+        finally:
+            con.close()
+        cases.append((label, got == want_kinds, f"kinds={got}（期望 {want_kinds}）"))
+    return cases
+
+
 def _selftest_c11_cases() -> list:
     """C11 的**库上能变红**回归（DEF-20261024-05）：内存 DuckDB 里造三种现场。
 
@@ -4766,6 +4846,9 @@ def selftest() -> int:
     cases += _selftest_c17_cases()
     # C15（2026-11-03，metrics_5m 10-25 账实分叉）：有损基线归因 —— 六例，见该函数 docstring。
     cases += _selftest_c15_cases()
+    # C6b（2026-11-04，在飞日误报）：层次化账本 —— 内存库里造「在飞日只有明细、没有 unit 行」
+    # 的真实现场（08:15 批处理的 b5 tail-refresh 就会造出来）⇒ 旧判据每天红，新口径只豁免在飞日。
+    cases += _selftest_c6b_cases()
 
     bad = 0
     out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")
