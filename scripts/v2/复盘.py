@@ -686,11 +686,36 @@ def _classify_path(root: Path, p: str) -> tuple:
 #: README 改 15 行，10-26 生产会话的交付）在 体检 ④b / 证据包 ⑥ / 会话收尾 ⑥ 里**全部不可见**，
 #: 三处异口同声报「脏 0 项」。主仓干净 ≠ 工作树干净 —— 这就是「空壳判据」的第 5 次复发形态：
 #: 判据不是没跑，是**分母缺了三个仓**。
-SUB_REPOS: tuple[str, ...] = ("apps/strategy", "apps/live", "apps/sim_train")
+#: 🔴 2026-11-04 加 `apps/dsh_modes_preset`：预设源码是**第四个独立仓**（自己 `.git` + 主仓 ignore），
+#: 而 2026-11-03 晚对它做的两处改动（prod 路由 `trade-review` / staff「次日验收必须落成本会话内提醒」）
+#: 在 ④b / 证据包 ⑥ / 会话收尾 ⑥ **三处都报 0 项** —— 与 10-27 漏 `apps/strategy` 是同一形态的复发。
+#: 教训：**每新增一个独立仓，必须同时把它加进这里**（判据的分母不能靠记性）。
+SUB_REPOS: tuple[str, ...] = ("apps/strategy", "apps/live", "apps/sim_train", "apps/dsh_modes_preset")
+
+
+def _unregistered_sub_repos(root: Path) -> list:
+    """`apps\\*\\` 下带自己 `.git` 却**没登记进 `SUB_REPOS`** 的目录（一层扫描）。
+
+    为什么需要它（2026-11-04 实测，真事故）：`apps/dsh_modes_preset` 是独立仓，2026-11-03 晚对它做了
+    两处未提交改动（prod 路由 `trade-review` + staff「次日验收落成本会话内提醒」），而体检 ④b 报的
+    「脏 49 项」里**没有它** —— 与 2026-10-27 漏 `apps/strategy` 是同一形态的复发。
+    `SUB_REPOS` 是手写清单，判据的分母不能靠记性 ⇒ 这条把「新增独立仓忘了登记」变成可见读数。
+    """
+    out: list = []
+    try:
+        cands = [p for p in (root / "apps").glob("*")
+                 if p.is_dir() and (p / ".git").exists()]
+    except OSError:
+        return out
+    for p in cands:
+        rel = "apps/" + p.name
+        if rel not in SUB_REPOS:
+            out.append(rel)
+    return out
 
 
 def _sub_repo_lines(root: Path, timeout: int = 60) -> tuple[list, dict]:
-    """把三个独立仓的 `git status --porcelain` 并成与主仓同形的行（`XY 相对路径`）。
+    """把各独立仓的 `git status --porcelain` 并成与主仓同形的行（`XY 相对路径`）。
 
     行的形态必须与主仓一致（`ln[:2] + " " + rel`），否则下游 `rel = ln[3:]` 解析会错位。
     `safe.directory` 逐仓显式给（不动全局 .gitconfig，见 AGENTS.md 独立仓纪律）。
@@ -2627,6 +2652,13 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
                      % (len(gs["dirty_crossday"]), len(gs.get("dirty") or []), _ref or "-",
                         gs.get("by_repo") or "-",
                         "｜".join(gs["dirty_crossday"][:3])))
+    # ㉘ 独立仓**登记完整**（2026-11-04 新增，变严）：见 `_unregistered_sub_repos()`。
+    #    只 WARN 不判红：可能是临时克隆/试验仓；但「分母少一个仓」必须可见。
+    unreg = _unregistered_sub_repos(root)
+    if unreg:
+        warns.append("独立仓**未登记进 SUB_REPOS** %d 个：%s ⇒ 它们的未提交改动在 ④b / 证据包 ⑥ / "
+                     "会话收尾 ⑥ 里都不可见；若该仓属于系统本体，请登记进 SUB_REPOS 并跑 `--self-test`"
+                     % (len(unreg), "、".join(unreg)))
     # ⑱ 子进程文本编码反模式（2026-10-27 新增，零容忍棘轮）：见 scan_text_encoding() 的机理注释。
     #    判红的理由：这类缺陷的症状是"读数变空"而非报错 ⇒ 只能靠静态判据咬住，且当前基线是 0。
     enc_bad = scan_text_encoding(root)
@@ -3547,9 +3579,20 @@ def self_test() -> tuple:
                  "commit", "-qm", "x"], capture_output=True)
         _d2 = git_dirty(_wt)
         chk("工作树：提交后必须报干净", not _d2.get("items"), f"items={_d2.get('items')}")
-        chk("工作树：by_repo 必须含三个独立仓键",
+        chk("工作树：by_repo 必须含**每个**独立仓键",
             all(k in (_d2.get("by_repo") or {}) for k in SUB_REPOS),
             f"by_repo={_d2.get('by_repo')}")
+        # ㉘ `SUB_REPOS` 是手写清单 ⇒ 新增独立仓时很容易漏登记（2026-11-03 的 `apps/dsh_modes_preset`
+        #    就是这样漏的：预设改动未提交且三处读数全报 0）。夹具：未登记仓必须被点名、已登记仓不许误报。
+        _sc = tmp / "subscan"
+        (_sc / "apps" / "strategy" / ".git").mkdir(parents=True, exist_ok=True)
+        (_sc / "apps" / "brand_new_repo" / ".git").mkdir(parents=True, exist_ok=True)
+        (_sc / "apps" / "not_a_repo").mkdir(parents=True, exist_ok=True)
+        _un = _unregistered_sub_repos(_sc)
+        chk("㉘ 未登记的独立仓必须被点名（分母不许靠记性）",
+            _un == ["apps/brand_new_repo"], f"unregistered={_un}")
+        chk("㉘ 已登记仓/非仓目录不许误报",
+            "apps/strategy" not in _un and "apps/not_a_repo" not in _un, f"unregistered={_un}")
     except Exception as _e:                                          # noqa: BLE001
         chk("工作树自检未抛异常", False, f"{type(_e).__name__}: {_e}")
 
@@ -4273,15 +4316,15 @@ def build_wrap(root: Path, d: str, external: bool = True, with_audit: bool = Tru
 
 
 def cmd_工作树(root: Path, a) -> int:
-    """四仓工作树未提交项 —— **生产/开发模式收尾自检**（DEF-20261027-06）。
+    """五仓工作树未提交项（主仓 + 4 个独立仓）—— **生产/开发模式收尾自检**（DEF-20261027-06）。
 
     为什么单独一条命令：生产会话"自述全部完成"后工作树仍脏，**已复发 4 次**
     （10-16 / 10-17 / 10-19 / 10-26），此前只有次日 03:00 的复盘会看见 ——
     那靠的是"另一班的记性"，不是判据。本条把**同一个真值**（`git_dirty()`，已含 `SUB_REPOS`
-    三个独立仓）暴露成收尾时能自己跑、rc 直接判的一条命令。
+    各独立仓；2026-11-04 起含预设源码仓 `apps/dsh_modes_preset`）暴露成收尾时能自己跑、rc 直接判的一条命令。
 
     口径与 `体检` / `证据包 ⑥` **完全一致**（都读 `git_dirty()`），不另写一份解码器。
-    退出码：0 = 四仓干净；1 = 有未提交项（或 git 不可用）。
+    退出码：0 = 五仓干净；1 = 有未提交项（或 git 不可用）。
     """
     g = git_dirty(root)
     if not g.get("available"):
@@ -4296,7 +4339,7 @@ def cmd_工作树(root: Path, a) -> int:
                            "data": {"items": items, "crossday": cross,
                                     "by_repo": by_repo}}, ensure_ascii=False))
     else:
-        head = f"四仓工作树：{len(items)} 项未提交"
+        head = f"五仓工作树：{len(items)} 项未提交"
         if cross:
             head += f"（其中**跨夜** {len(cross)} 项 —— 过了夜还没提交 = 交付风险）"
         print(head)
@@ -4307,7 +4350,7 @@ def cmd_工作树(root: Path, a) -> int:
         if by_repo:
             print("  按仓：" + " · ".join(f"{k}={v}" for k, v in by_repo.items()))
         print("⇒ 收尾前必须：提交 / 或登记为未完成（**别在报告里说「全部完成」**）"
-              if items else "✓ 四仓工作树干净 —— 可以在报告里说「完成」")
+              if items else "✓ 五仓工作树干净 —— 可以在报告里说「完成」")
     return 0 if not items else 1
 
 
