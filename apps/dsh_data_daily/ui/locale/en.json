@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Data Daily (UI)",
+    "description": "Adds a 数据日更 entry to the DSH sidebar that opens a full-page scheduler console: tasks, state, last run, recent output, with run-now / pause / reload actions."
+  }
+}

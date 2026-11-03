@@ -1,0 +1,14 @@
+# @local/dsh-data-daily — bundle patch layer.
+#
+# One Host row: an in-process scheduler that reads `tasks.json`, spawns external
+# commands through `ctx.subprocess` on schedule, and serves a server-rendered
+# dashboard on `/data-daily` from the existing Web carrier.
+#
+# No Client half is declared: the dashboard is plain HTML served by the Host row
+# through `ctx.webServer`, so there is no web build and no page refresh to
+# iterate on. See README.md.
+- insert:
+    - id: data-daily
+      name: '@local/dsh-data-daily'
+      config:
+        tasksFile: 'E:\A-data\apps\dsh_data_daily\tasks.json'

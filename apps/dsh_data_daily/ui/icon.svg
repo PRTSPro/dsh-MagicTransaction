@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Data daily scheduler">
+  <rect x="3" y="3" width="58" height="58" rx="13" fill="#12222e"/>
+  <circle cx="32" cy="30" r="17" fill="none" stroke="#49c2ff" stroke-width="3"/>
+  <path d="M32 20v11l8 5" fill="none" stroke="#49c2ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M24 51h16" stroke="#8de08d" stroke-width="3" stroke-linecap="round"/>
+  <path d="M28 47l-4 4 4 4M36 47l4 4-4 4" fill="none" stroke="#8de08d" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

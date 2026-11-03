@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Data Daily Scheduler",
+    "description": "In-process scheduler that spawns external scripts on schedule (no session involved) and serves an HTML dashboard at /data-daily for manual runs, pausing, and output inspection."
+  }
+}

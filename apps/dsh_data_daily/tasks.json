@@ -1,0 +1,415 @@
+{
+  "schema": 1,
+  "_comment": [
+    "任务定义 = 唯一真源（E:\\A-data 仓内，改时间/命令不需要系统级授权）。",
+    "改完点仪表盘『重载任务定义』或 POST action=reload 即热生效。",
+    "★ W3（2026-11-03 老板令）：整体迁移，10 条全部改成真命令；**先全部 enabled:false**，",
+    "  逐条手动验过（rc/耗时/产物/水位）再置 true；Windows 侧任务由老板提权停用。",
+    "★ 2026-11-04（DEF-20261103-10 施工清单①）：补回「加密机械 11:15/15:15 两次带闸重试」⇒",
+    "  `crypto-retry-1115` / `crypto-retry-1515`（共 12 条）。老板 2026-11-03 拍板「要补回」；",
+    "  review ingest 老板已明确取消 ⇒ 不建。两条都走 `--phase crypto`（闸关 = 0 步 rc=0，不写库）。",
+    "口径：加密只保留每日一整日（cryptobatch 08:15），小时更新作废；快照改一天一次（backup-auto 23:30）；",
+    "  会话回看归档（review ingest）关掉不建；业务层派生两个触发点拆成 derive-0130 / derive-1830。",
+    "已知限制（老板已接受）：DSH 网络守护是 Interactive（需登录），未登录时插件不触发 —— 见 README。"
+  ],
+  "tasks": [
+    {
+      "id": "daily-ingest",
+      "title": "A股日更 ingest（周一至周五 17:00）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 17 * * 1-5"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\日更机械.py",
+          "--phase",
+          "ingest"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 7200,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "once",
+      "maxCatchUpMinutes": 240,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "原 Windows 任务「A-data 日更机械」"
+    },
+    {
+      "id": "derive-0130",
+      "title": "业务层派生 derive（每天 01:30）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 1 * * *"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\日更机械.py",
+          "--phase",
+          "derive"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 5400,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "once",
+      "maxCatchUpMinutes": 240,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "原 Windows 任务「A-data 业务层派生」触发点①"
+    },
+    {
+      "id": "derive-1830",
+      "title": "业务层派生 derive（每天 18:30）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 18 * * *"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\日更机械.py",
+          "--phase",
+          "derive"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 5400,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "once",
+      "maxCatchUpMinutes": 240,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "原 Windows 任务「A-data 业务层派生」触发点②"
+    },
+    {
+      "id": "rawbackfill",
+      "title": "原始层补拉（每天 03:30）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 3 * * *"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\日更机械.py",
+          "--phase",
+          "rawbackfill"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 7200,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "once",
+      "maxCatchUpMinutes": 360,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "原 Windows 任务「A-data 原始层补拉」"
+    },
+    {
+      "id": "pools",
+      "title": "月度池刷新（每天 09:00，行为照搬不改频率）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 9 * * *"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\日更机械.py",
+          "--phase",
+          "pools"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 3600,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "once",
+      "maxCatchUpMinutes": 360,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "原 Windows 任务「A-data 月度池刷新」（名字月度、触发器每日 ⇒ 照搬）"
+    },
+    {
+      "id": "futures",
+      "title": "期货日更（周一至周五 17:40）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "40 17 * * 1-5"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\日更机械.py",
+          "--phase",
+          "futures"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 3600,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "once",
+      "maxCatchUpMinutes": 240,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "原 Windows 任务「A-data 期货机械」"
+    },
+    {
+      "id": "research",
+      "title": "研报日更（每天 22:40）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "40 22 * * *"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\日更机械.py",
+          "--phase",
+          "research"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 4800,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "once",
+      "maxCatchUpMinutes": 240,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "原 Windows 任务「A-data 研报机械」"
+    },
+    {
+      "id": "crypto-batch",
+      "title": "加密日批（每天 08:15，加密唯一入口）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 8 * * *"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\日更机械.py",
+          "--phase",
+          "cryptobatch"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 9000,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "once",
+      "maxCatchUpMinutes": 360,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "🔴 新建：Windows 上原本不存在；老板 2026-11-02/11-03 定「加密统一每日一整日」、小时更新作废"
+    },
+    {
+      "id": "crypto-retry-1115",
+      "title": "加密带闸重试①（每天 11:15）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 11 * * *"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\日更机械.py",
+          "--phase",
+          "crypto"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 3600,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "skip",
+      "maxCatchUpMinutes": 0,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "DEF-20261103-10 施工清单①（老板 2026-11-03 拍板「要补回」）：原 Windows「A-data 加密机械」11:15 触发点 1:1 搬到插件侧。`--phase crypto` = 带闸入口（crypto_batch_gate 三闸：北京≥08:15 + 库里该日不齐 + 今日未试满 6 次）；闸关 ⇒ 0 步 rc=0；闸开 ⇒ 跑与 cryptobatch 同一份十步。`catchUp=skip`：错过的重试不补跑（重试只对「当天」有意义）。"
+    },
+    {
+      "id": "crypto-retry-1515",
+      "title": "加密带闸重试②（每天 15:15）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 15 * * *"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\日更机械.py",
+          "--phase",
+          "crypto"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 3600,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "skip",
+      "maxCatchUpMinutes": 0,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "DEF-20261103-10 施工清单①：原 Windows「A-data 加密机械」15:15 触发点 1:1 搬到插件侧（带闸语义同 crypto-retry-1115）。"
+    },
+    {
+      "id": "backup-auto",
+      "title": "快照自动备份（每天 23:30）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 23 * * *"
+      },
+      "command": {
+        "exe": "E:\\A-data\\scripts\\md_tools\\target\\release\\md_tools.exe",
+        "args": [
+          "backup",
+          "auto",
+          "--min-interval",
+          "1440"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 21600,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "once",
+      "maxCatchUpMinutes": 720,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 128,
+      "doc": "原 Windows 任务「A-data backup auto」（每 2 小时）⇒ 老板改成一天一次；`--min-interval 1440` = 策略下限（backup.rs:3711 一天一份），无变化时秒级返回不产出快照"
+    },
+    {
+      "id": "backup-raw",
+      "title": "原始层快照（周日 05:30）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 5 * * 0"
+      },
+      "command": {
+        "exe": "E:\\A-data\\scripts\\md_tools\\target\\release\\md_tools.exe",
+        "args": [
+          "backup",
+          "snapshot",
+          "--tier",
+          "raw"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 21600,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "once",
+      "maxCatchUpMinutes": 720,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 128,
+      "doc": "原 Windows 任务「A-data backup raw」（周日 05:30）1:1 搬；老板只把快照改成一天一次，raw 仍是周级"
+    }
+  ]
+}

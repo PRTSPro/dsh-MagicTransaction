@@ -1,0 +1,11 @@
+# @local/dsh-data-daily-ui — bundle patch layer.
+#
+# 只有一行 Host 占位（apply 为空）：这个包的实质是**浏览器半边**，
+# 由 package.json 的 `dsh.client` 声明，不需要为 Client 半单独写一行。
+# 数据全部来自 @local/dsh-data-daily 已经跑通的 Host 路由：
+#   GET  /data-daily/api/state     任务列表 + 状态 + 上次运行 + 下次触发
+#   GET  /data-daily/api/log       单次运行输出的尾部
+#   POST /data-daily/api/action    run | pause | resume | reload
+- insert:
+    - id: data-daily-ui
+      name: '@local/dsh-data-daily-ui'

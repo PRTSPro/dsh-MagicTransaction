@@ -1,0 +1,29 @@
+{
+  "name": "@local/dsh-data-daily",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Native DSH plugin: an in-process cron-style scheduler that spawns external scripts and a server-rendered dashboard. PoC for replacing Windows scheduled tasks.",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "engine.js",
+    "cordis.patch.yml",
+    "tasks.json",
+    "locale/en.json",
+    "locale/zh.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

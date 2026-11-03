@@ -255,6 +255,63 @@ EXPECT_WIN_TASKS = {
     #    只能按"存量 vs 排期"判 —— 判据在 `质检\备份体检.py` **B11**（代理该脚本的 --status）。
     "A-data review ingest": None,
 }
+
+#: **插件载体**（DSH `apps\dsh_data_daily\tasks.json`）的等价期望表（2026-11-03，DEF-20261103-05）。
+#: 值 = 该 Windows 任务在插件侧对应的 **task id 列表**；`None` = **已取消/不判**。
+#: 🔴 与 `EXPECT_WIN_TASKS` **一一对应**（`--self-test` ㉕ 钉死：两张表的键集必须相等，
+#:    少一条或多一条都判红 —— 防"迁移后只改了一张表、另一张悄悄过期"）。
+EXPECT_PLUGIN_TASKS: dict[str, list[str] | None] = {
+    "A-data 日更机械": ["daily-ingest"],
+    # 派生族在插件侧拆成两个时点（01:30 夜间 + 18:30 盘后）
+    "A-data 业务层派生": ["derive-0130", "derive-1830"],
+    "A-data 加密日批": ["crypto-batch"],
+    # ⚠️ 待补：老板 2026-11-03 拍板「要补回」（DEF-20261103-10 已记施工清单），
+    #    本轮不执行 ⇒ 这两条 id 在 tasks.json 里**还不存在**，⑦ 会如实判红并点名该单。
+    "A-data 加密机械": ["crypto-retry-1115", "crypto-retry-1515"],
+    "A-data 期货机械": ["futures"],
+    "A-data 研报机械": ["research"],
+    "A-data 原始层补拉": ["rawbackfill"],
+    "A-data 月度池刷新": ["pools"],
+    "A-data backup auto": ["backup-auto"],
+    "A-data backup raw": ["backup-raw"],
+    # 老板 2026-11-03 已明确**取消**（"每 30 分钟回看采集"不再补回）⇒ 插件档下**不判**。
+    "A-data review ingest": None,
+}
+
+#: 插件任务文件（唯一来源 = 插件包自己的 `tasks.json`；`ADATA_DAILY_TASKS_JSON` 可覆盖，供自检用）
+PLUGIN_TASKS_JSON = pathlib.Path(os.environ.get("ADATA_DAILY_TASKS_JSON")
+                                 or (ROOT / "apps" / "dsh_data_daily" / "tasks.json"))
+
+#: 🔴 **文档登记表 ↔ tasks.json 双向判据**（2026-11-04 加，DEF-20261103-10 验收 ③）。
+#: 病灶：迁载体时"文档里那张任务登记表"是最容易漏改的一处 —— 2026-11-03 迁移后插件侧 10 条、
+#: 文档仍写 11 条 Windows 任务，「加密机械 11:15/15:15」一度**只存在于文档**（现象 1）。
+#: 判据 = 两标记之间的 `| \`<task-id>\` |` 行集合 **必须等于** `tasks.json` 的 id 集合（双向）。
+#: 维护：加/删任务 ⇒ **同一次改动里**同时改 `tasks.json` 与 `.agents\docs\日更编排.md` §2.1。
+DOC_TASKS_MD = ROOT / ".agents" / "docs" / "日更编排.md"
+DOC_TASKS_BEGIN = "<!-- PLUGIN_TASKS_BEGIN -->"
+DOC_TASKS_END = "<!-- PLUGIN_TASKS_END -->"
+_DOC_TASK_ROW = re.compile(r"^\|\s*`([a-z0-9][a-z0-9\-]*)`\s*\|")
+
+
+def doc_plugin_ids(text: str | None = None) -> tuple[set[str], str]:
+    """→ (文档 §2.1 登记表里的插件 task id 集合, 说明)。**纯函数**（`text` 可注入，供自检用）。
+
+    只认**两个标记之间**、且**首列就是反引号 id** 的行 ⇒ 表格里其它说明列不会被误当 id。
+    标记缺失/表为空 ⇒ 返回 `(set(), 原因)`，由 ⑪ **判红**（fail-closed：认不出就等于没登记）。
+    """
+    if text is None:
+        try:
+            text = DOC_TASKS_MD.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:                                        # noqa: BLE001
+            return set(), f"读不到 {DOC_TASKS_MD.name}：{type(e).__name__}"
+    a, b = text.find(DOC_TASKS_BEGIN), text.find(DOC_TASKS_END)
+    if a < 0 or b < 0 or b < a:
+        return set(), "缺标记 `<!-- PLUGIN_TASKS_BEGIN/END -->`"
+    body = text[a + len(DOC_TASKS_BEGIN):b]
+    ids = {m.group(1) for ln in body.splitlines()
+           for m in [_DOC_TASK_ROW.match(ln.strip())] if m}
+    return ids, f"登记表 {len(ids)} 条"
+
 #: 每个**独立任务**的提示词里必须点名的脚本（防治"任务在、内容被改空"）——
 #: 与 ⑤b（配方步骤的关键参数）同性质，只是作用在"独立任务"而不是"配方步骤"上。
 #: 2026-10-14：原「A-data 期货域日更」已下沉 Windows ⇒ 该条随之删除（改由 EXPECT_WIN_TASKS 的
@@ -364,6 +421,51 @@ def _xml_enabled_state(txt: str) -> str:
     m = re.search(r"<Enabled>\s*([^<]*?)\s*</Enabled>", txt or "", re.I)
     v = (m.group(1) if m else "").strip().lower()
     return "Disabled" if v in ("false", "0") else "Enabled"
+
+
+def _plugin_tasks() -> tuple[dict[str, dict], str]:
+    """→ ({插件任务 id: 任务对象}, 错误原因)。
+
+    🔴 **2026-11-03（DEF-20261103-05）**：日更载体已从 Windows 计划任务迁到 DSH 插件
+    （`apps\\dsh_data_daily\\tasks.json`）⇒ 判据必须认**当前载体**，否则 ⑦/⑦b/⑦b-2
+    对着 11 条 `Disabled` 的旧任务每轮判红 ⇒ 编排器 step 0 恒 FAIL ⇒ **真红被假红淹没**。
+
+    读不到 / 解析失败 / 一条任务都没有 ⇒ 返回 `({}, 原因)`，由调用方**回落 Windows 档**
+    （fail-closed：认不出载体时不许当"插件在跑"）。
+    """
+    if not PLUGIN_TASKS_JSON.is_file():
+        return {}, f"插件任务文件不存在：{PLUGIN_TASKS_JSON}"
+    try:
+        doc = json.loads(PLUGIN_TASKS_JSON.read_text(encoding="utf-8"))
+    except Exception as e:                                          # noqa: BLE001
+        return {}, f"插件任务文件解析失败：{type(e).__name__}: {e}"
+    tasks = doc.get("tasks") if isinstance(doc, dict) else None
+    if not isinstance(tasks, list) or not tasks:
+        return {}, "插件任务文件里没有 tasks 数组（或为空）"
+    out = {}
+    for t in tasks:
+        if isinstance(t, dict) and t.get("id"):
+            out[str(t["id"])] = t
+    return out, ""
+
+
+def daily_carrier() -> tuple[str, str]:
+    """→ (`"plugin"` | `"win"`, 说明)。`ADATA_DAILY_CARRIER=win|plugin|auto`（缺省 auto）。
+
+    auto 口径：**插件里有 ≥1 条 enabled 任务 ⇒ 认插件**（迁移后就是这种形态）；
+    否则回落 Windows 档（迁移前的形态 / 插件没装）。两条都不认 ⇒ 仍走 Windows 档
+    （那时 ⑦ 会如实报"未挂载"，不会静默变绿）。
+    """
+    want = (os.environ.get("ADATA_DAILY_CARRIER") or "auto").strip().lower()
+    if want in ("win", "windows", "task"):
+        return "win", "环境变量强制 Windows 档"
+    if want in ("plugin", "dsh"):
+        return "plugin", "环境变量强制插件档"
+    tasks, why = _plugin_tasks()
+    n_on = sum(1 for t in tasks.values() if t.get("enabled") is True)
+    if n_on:
+        return "plugin", f"插件 tasks.json 有 {n_on} 条 enabled（共 {len(tasks)} 条）"
+    return "win", (f"插件档不可用（{why}）" if why else "插件任务全未启用") + " ⇒ 回落 Windows 档"
 
 
 def _win_tasks() -> tuple[dict[str, str], list[str], dict[str, str]]:
@@ -689,6 +791,76 @@ def self_test() -> int:
        judge_restartproof("S4U", "false")[0] is False)
     ck("⑤ XML 读不到（空串）⇒ 判红（fail-closed，不许静默算过）",
        judge_restartproof("", "")[0] is False)
+
+    # ── ㉕ **载体感知**（DEF-20261103-05，2026-11-03）：⑦/⑦b/⑦b-2 必须认**当前载体** ──────────
+    #   病灶：日更迁到 DSH 插件后 11 条 Windows 任务全 `Disabled`，而判据仍盯它们
+    #   ⇒ 每轮 ⑦/⑦b/⑦b-2 全红 ⇒ 编排器 step 0 恒 FAIL ⇒ **真红被假红淹没**。
+    #   负例：① 两张期望表键集不等 ⇒ 红（防"只改一张表"）；② 插件全禁用/文件坏 ⇒ 回落 Windows 档（fail-closed）。
+    ck("㉖ 插件期望表与 Windows 期望表**键集完全相等**（迁移时漏改一张表即红；"
+       f"差集 插件-窗口={set(EXPECT_PLUGIN_TASKS)-set(EXPECT_WIN_TASKS)} "
+       f"窗口-插件={set(EXPECT_WIN_TASKS)-set(EXPECT_PLUGIN_TASKS)}）",
+       set(EXPECT_PLUGIN_TASKS) == set(EXPECT_WIN_TASKS))
+    _saved = PLUGIN_TASKS_JSON
+    try:
+        import tempfile as _tf
+        _td = pathlib.Path(_tf.mkdtemp(prefix="adata_carrier_"))
+        _ok_json = _td / "ok.json"
+        _ok_json.write_text(json.dumps({"schema": 1, "tasks": [
+            {"id": "daily-ingest", "enabled": True,
+             "schedule": {"kind": "cron", "expr": "0 17 * * 1-5"},
+             "command": {"exe": "py.exe", "args": ["日更机械.py", "--phase", "ingest"]}}]}),
+            encoding="utf-8")
+        globals()["PLUGIN_TASKS_JSON"] = _ok_json
+        _k, _why = daily_carrier()
+        ck(f"㉖b 插件里有 enabled 任务 ⇒ 载体判为 **plugin**（不再拿 Disabled 的旧任务判红）｜{_k} / {_why}",
+           _k == "plugin")
+        _off_json = _td / "off.json"
+        _off_json.write_text(json.dumps({"schema": 1, "tasks": [
+            {"id": "daily-ingest", "enabled": False, "schedule": {"expr": "0 17 * * 1-5"},
+             "command": {"exe": "py.exe", "args": []}}]}), encoding="utf-8")
+        globals()["PLUGIN_TASKS_JSON"] = _off_json
+        _k2, _why2 = daily_carrier()
+        ck(f"㉖c 插件任务**全禁用** ⇒ 回落 Windows 档（fail-closed：不许当成'插件在跑'）｜{_k2} / {_why2}",
+           _k2 == "win")
+        _bad_json = _td / "bad.json"
+        _bad_json.write_text("{ 不是 json", encoding="utf-8")
+        globals()["PLUGIN_TASKS_JSON"] = _bad_json
+        _k3, _why3 = daily_carrier()
+        ck(f"㉖d 插件文件坏 ⇒ 回落 Windows 档 + 说明原因（不静默变绿）｜{_k3} / {_why3}",
+           _k3 == "win" and "解析失败" in _why3)
+        globals()["PLUGIN_TASKS_JSON"] = _td / "nope.json"
+        _k4, _why4 = daily_carrier()
+        ck(f"㉖e 插件文件不存在 ⇒ 回落 Windows 档（迁移前形态）｜{_k4} / {_why4}",
+           _k4 == "win" and "不存在" in _why4)
+        os.environ["ADATA_DAILY_CARRIER"] = "win"
+        ck("㉖f 环境变量强制 `ADATA_DAILY_CARRIER=win` ⇒ 认 Windows 档（可回滚/可对照）",
+           daily_carrier()[0] == "win")
+        os.environ.pop("ADATA_DAILY_CARRIER", None)
+    finally:
+        globals()["PLUGIN_TASKS_JSON"] = _saved
+
+    # ── ⑪ 文档登记表 ↔ tasks.json（2026-11-04 加，DEF-20261103-10 验收 ③）──────────────────
+    #   负例 = "文档少登一条 / 多写一条 / 缺标记 / 标记外的行冒充" 都必须能被认出来
+    #   （否则下次迁载体还是一样漂移，而这次漂移已经让「加密重试」凭空消失了一整天）。
+    _doc_ok = ("前文\n" + DOC_TASKS_BEGIN
+               + "\n| `daily-ingest` | x |\n| `crypto-retry-1115` | y |\n" + DOC_TASKS_END + "\n后文\n")
+    _ids_ok, _ = doc_plugin_ids(_doc_ok)
+    ck("⑪a 两标记之间的 `| `<id>` |` 行 ⇒ 解析成 id 集合（表格其它列不会被误当 id）",
+       _ids_ok == {"daily-ingest", "crypto-retry-1115"})
+    _ids_dir, _why_dir = doc_plugin_ids("没有任何标记的正文\n| `daily-ingest` | x |")
+    ck("⑪b 缺标记 ⇒ 空集 + 说明（fail-closed：认不出就算没登记，不许静默变绿）",
+       not _ids_dir and "缺标记" in _why_dir)
+    _ids_span, _ = doc_plugin_ids(
+        DOC_TASKS_BEGIN + "\n| `a-task` | x |\n" + DOC_TASKS_END + "\n| `outside-task` | x |\n")
+    ck("⑪c 标记**之外**的行不算（否则正文随便提一句 id 就能骗过双向判据）",
+       _ids_span == {"a-task"})
+    _real_doc, _real_why = doc_plugin_ids()
+    _real_tasks = set((_plugin_tasks()[0] or {}).keys())
+    ck("⑪d 真仓：日更编排.md §2.1 的 id 集合 == tasks.json 的 id 集合"
+       + ("（文档多=%s / 文档少=%s）" % (sorted(_real_doc - _real_tasks),
+                                      sorted(_real_tasks - _real_doc))),
+       bool(_real_tasks) and _real_doc == _real_tasks)
+
 
     # ── ② 启用态（D-01，2026-10-18 加）：**"被禁用的任务照样打印 Task To Run:"** 是本次事故的盲区 ──
     #   负例是"改回旧行为（不读启用态）必判红"的化身：旧判据对 Disabled 只会给出"✓ 在挂"。
@@ -1103,21 +1275,50 @@ def main() -> int:
     #       让整条主链当天停摆。
     win, win_qfail, win_states = _win_tasks()
     win_bad = []
-    for name, must in EXPECT_WIN_TASKS.items():
-        tr = win.get(name, "")
-        if not tr:
-            if name in win_qfail:
-                continue                     # 查询失败 ⇒ 已在 info 里显式报出，不判红
-            win_bad.append(f"{name}：未挂载")
-            continue
-        if must and must not in tr:
-            win_bad.append(f"{name}：Task To Run 缺 `{must}`（实得 `{tr[:70]}`）")
-        # 🆕 启用态（fail-closed：`judge_task_enabled` 读不到/认不出也判红）
-        _en_ok, _en_why = judge_task_enabled(win_states.get(name, ""))
-        if not _en_ok:
-            win_bad.append(f"{name}：{_en_why}")
+    # 🔴 2026-11-03（DEF-20261103-05）：**先定载体**，再按载体选期望表 —— 迁移后旧 Windows
+    #    任务全 `Disabled`，若继续按它判 ⇒ 每轮假红 ⇒ 编排器 step 0 恒 FAIL ⇒ 真红被淹没。
+    carrier, carrier_why = daily_carrier()
+    info["carrier"] = {"kind": carrier, "why": carrier_why}
+    if carrier == "plugin":
+        _pt, _pwhy = _plugin_tasks()
+        for name, ids in EXPECT_PLUGIN_TASKS.items():
+            if ids is None:
+                continue                     # 已取消 / 不判（`review ingest`，老板 2026-11-03）
+            for tid in ids:
+                t = _pt.get(tid)
+                if t is None:
+                    _hint = ("（待补：DEF-20261103-10 已记施工清单，本轮不执行）"
+                             if name == "A-data 加密机械" else "")
+                    win_bad.append(f"{name}（插件 `{tid}`）：未挂载{_hint}")
+                    continue
+                if t.get("enabled") is not True:
+                    win_bad.append(f"{name}（插件 `{tid}`）：enabled={t.get('enabled')!r}（被禁用 ⇒ 链路静默停摆）")
+                must = EXPECT_WIN_TASKS.get(name)
+                if must:
+                    argv = t.get("command") or {}
+                    joined = " ".join([str(argv.get("exe") or "")] + [str(a) for a in (argv.get("args") or [])])
+                    if must not in joined:
+                        win_bad.append(f"{name}（插件 `{tid}`）：命令缺 `{must}`（实得 `{joined[:70]}`）")
+                cron = (t.get("schedule") or {}).get("expr")
+                if not cron:
+                    win_bad.append(f"{name}（插件 `{tid}`）：schedule.expr 缺失（不知道什么时候跑）")
+    else:
+        for name, must in EXPECT_WIN_TASKS.items():
+            tr = win.get(name, "")
+            if not tr:
+                if name in win_qfail:
+                    continue                     # 查询失败 ⇒ 已在 info 里显式报出，不判红
+                win_bad.append(f"{name}：未挂载")
+                continue
+            if must and must not in tr:
+                win_bad.append(f"{name}：Task To Run 缺 `{must}`（实得 `{tr[:70]}`）")
+            # 🆕 启用态（fail-closed：`judge_task_enabled` 读不到/认不出也判红）
+            _en_ok, _en_why = judge_task_enabled(win_states.get(name, ""))
+            if not _en_ok:
+                win_bad.append(f"{name}：{_en_why}")
     if win_bad:
-        fails.append("⑦ Windows 机械任务不齐（机械式更新会静默停摆，而质检看不出来）：\n     "
+        fails.append("⑦ %s机械任务不齐（机械式更新会静默停摆，而质检看不出来）：\n     "
+                     % ("插件" if carrier == "plugin" else "Windows ")
                      + "\n     ".join(win_bad))
     if win_qfail:
         # 显式报出（不判红）：既不掩盖"查不到"，也不把它误当成"没挂载"
@@ -1139,7 +1340,17 @@ def main() -> int:
     rp_bad: list[str] = []
     en_bad: list[str] = []
     rp_read: dict[str, str] = {}
-    for name in EXPECT_WIN_TASKS:
+    if carrier == "plugin":
+        # 插件载体下 `LogonType` / XML `<Enabled>` **不存在**（那是 Windows 任务调度器的概念）。
+        # ⇒ 显式 SKIP 并**报数**（不静默跳过）：等价判据已由 ⑦ 的
+        #    「enabled is True + schedule.expr 非空 + 命令含期望 phase」承担。
+        info["restartproof"] = {
+            "skipped": True,
+            "why": f"载体=plugin（{carrier_why}）⇒ LogonType/XML 不适用；"
+                   f"等价判据见 ⑦ 的 enabled/cron/argv 三项",
+            "read": {}, "bad": [], "xml_enabled_bad": [],
+        }
+    for name in (() if carrier == "plugin" else EXPECT_WIN_TASKS):
         lt, sw, en = _task_xml_flags(name)
         ok_rp, why = judge_restartproof(lt, sw)
         rp_read[name] = f"{lt or '(读不到)'}/{sw or '(读不到)'}"
@@ -1154,7 +1365,8 @@ def main() -> int:
     if en_bad:
         fails.append("⑦b-2 任务启用态交叉核对不通过（XML `<Enabled>false</Enabled>` ⇒ 链路静默停摆）：\n     "
                      + "\n     ".join(en_bad))
-    info["restartproof"] = {"read": rp_read, "bad": rp_bad, "xml_enabled_bad": en_bad}
+    info["restartproof"] = (info.get("restartproof") if carrier == "plugin"
+                            else {"read": rp_read, "bad": rp_bad, "xml_enabled_bad": en_bad})
 
     # ⑧ **写锁优先级接口 + 载体一致**（2026-10-15 加 —— 只加判据，不动上面任何口径）
     #
@@ -1251,6 +1463,31 @@ def main() -> int:
             fails.append("⑩ 最新质检报告 %s 缺交付下限：%s" % (_rd, "；".join(_rmiss)))
     info["latest_report"] = _rpt_info
 
+    # ⑪ **文档任务登记表 ↔ tasks.json 双向一致**（2026-11-04 加，DEF-20261103-10 验收 ③）
+    #    起因：载体迁移最容易漏改的就是「文档里那张"谁在什么时候跑什么"的表」——
+    #    2026-11-03 迁移当天：插件 10 条、文档仍写 11 条 Windows 任务，
+    #    「加密机械 11:15/15:15」只活在文档里 ⇒ 读者以为有重试，其实没有。
+    #    判据双向：文档多（删任务忘改文档=滞后）/ 文档少（加任务忘登记=漏登）都判红。
+    _doc_ids, _doc_why = doc_plugin_ids()
+    _pt_ids = set((_plugin_tasks()[0] or {}).keys())
+    _only_doc = sorted(_doc_ids - _pt_ids)
+    _only_tasks = sorted(_pt_ids - _doc_ids)
+    _doc_bad: list[str] = []
+    if not _doc_ids:
+        _doc_bad.append(f"{DOC_TASKS_MD.name} §2.1 解析不到任何 id（{_doc_why}）⇒ 登记表失效")
+    else:
+        if _only_doc:
+            _doc_bad.append("文档登记了但 tasks.json 没有：%s ⇒ **文档滞后**（删任务/改名时忘了同步）"
+                            % "、".join(_only_doc))
+        if _only_tasks:
+            _doc_bad.append("tasks.json 有但文档没登记：%s ⇒ **漏登**（加任务时没写进 §2.1）"
+                            % "、".join(_only_tasks))
+    if _doc_bad:
+        fails.append("⑪ 文档 ↔ tasks.json 任务登记表不一致（迁载体时最容易漏的一处）：\n     "
+                     + "\n     ".join(_doc_bad))
+    info["doc_tasks"] = {"ids": sorted(_doc_ids), "why": _doc_why,
+                         "only_doc": _only_doc, "only_tasks": _only_tasks, "bad": _doc_bad}
+
     if as_json:
         print(json.dumps({"ok": not fails, "schema": 1, "data": info, "failures": fails},
                          ensure_ascii=False, indent=1))
@@ -1272,29 +1509,51 @@ def main() -> int:
         _wt = info.get("win_tasks") or {}
         _wst = info.get("win_task_states") or {}
         _wbad = set(info.get("win_task_bad") or [])
-        print("  ⑦ Windows 机械任务 %d 个（在挂 + phase 参数对 + **启用态**）：%s"
-              % (len(_wt), "全过" if not _wbad else "有 %d 个不合格" % len(_wbad)))
-        for _n in sorted(_wt):
-            _tr = _wt.get(_n)
-            _hit = any(b.startswith(_n + "：") for b in _wbad)
-            _mark = "✗" if _hit else ("✓" if _tr else "✗")
-            print("     %s %s｜启用态=%s｜%s"
-                  % (_mark, _n, _wst.get(_n) or "(查不到)", (_tr or "未挂载（或查不到）")[:64]))
+        _car = info.get("carrier") or {}
+        print("  ⑦ 机械任务（在挂 + phase 参数对 + **启用态**）：载体=**%s**（%s）"
+              % (_car.get("kind"), _car.get("why")))
+        if (_car.get("kind") == "plugin"):
+            _pt2, _ = _plugin_tasks()
+            for _n, _ids in EXPECT_PLUGIN_TASKS.items():
+                if _ids is None:
+                    print("     — %s｜**已取消，不判**（老板 2026-11-03）" % _n)
+                    continue
+                for _tid in _ids:
+                    _t = _pt2.get(_tid)
+                    _hit = any(b.startswith(_n + "（插件 `" + _tid + "`）") for b in _wbad)
+                    _st = ("未挂载" if _t is None else
+                           "enabled=%r｜cron=%s" % (_t.get("enabled"),
+                                                    (_t.get("schedule") or {}).get("expr")))
+                    print("     %s %s → `%s`｜%s"
+                          % ("✗" if _hit else ("✓" if _t is not None else "✗"), _n, _tid, _st))
+            print("     结论：%s" % ("全过" if not _wbad else "有 %d 处不合格" % len(_wbad)))
+        else:
+            print("  ⑦ Windows 机械任务 %d 个（在挂 + phase 参数对 + **启用态**）：%s"
+                  % (len(_wt), "全过" if not _wbad else "有 %d 个不合格" % len(_wbad)))
+            for _n in sorted(_wt):
+                _tr = _wt.get(_n)
+                _hit = any(b.startswith(_n + "：") for b in _wbad)
+                _mark = "✗" if _hit else ("✓" if _tr else "✗")
+                print("     %s %s｜启用态=%s｜%s"
+                      % (_mark, _n, _wst.get(_n) or "(查不到)", (_tr or "未挂载（或查不到）")[:64]))
         # ⑦b 重启也不怕（2026-10-17）—— 同 ⑦ 的理由：判据必须**可见**，别只活在源码里
         _rp = info.get("restartproof") or {}
-        _rpbad = set(_rp.get("bad") or [])
-        print("  ⑦b 常驻任务「重启也不怕」形态（非 InteractiveToken + StartWhenAvailable）：%s"
-              % ("全过" if not _rpbad else "有 %d 个不合格" % len(_rpbad)))
-        for _n in sorted(_rp.get("read") or {}):
-            _hit = any(b.startswith(_n + "：") for b in _rpbad)
-            print("     %s %s｜LogonType/StartWhenAvailable = %s"
-                  % ("✗" if _hit else "✓", _n, (_rp["read"] or {}).get(_n)))
-        # ⑦b-2 启用态交叉核对（2026-10-18，D-01）—— 必须同样可见（否则"判据只在源码里"再犯一次）
-        _enbad = set(_rp.get("xml_enabled_bad") or [])
-        print("  ⑦b-2 启用态交叉核对（XML <Enabled>）：%s"
-              % ("全过（元素缺席 = 启用）" if not _enbad else "有 %d 个不合格" % len(_enbad)))
-        for _b in sorted(_enbad):
-            print("     ✗ " + _b)
+        if _rp.get("skipped"):
+            print("  ⑦b/⑦b-2 **SKIP**（不判）：%s" % _rp.get("why"))
+        else:
+            _rpbad = set(_rp.get("bad") or [])
+            print("  ⑦b 常驻任务「重启也不怕」形态（非 InteractiveToken + StartWhenAvailable）：%s"
+                  % ("全过" if not _rpbad else "有 %d 个不合格" % len(_rpbad)))
+            for _n in sorted(_rp.get("read") or {}):
+                _hit = any(b.startswith(_n + "：") for b in _rpbad)
+                print("     %s %s｜LogonType/StartWhenAvailable = %s"
+                      % ("✗" if _hit else "✓", _n, (_rp["read"] or {}).get(_n)))
+            # ⑦b-2 启用态交叉核对（2026-10-18，D-01）—— 必须同样可见（否则"判据只在源码里"再犯一次）
+            _enbad = set(_rp.get("xml_enabled_bad") or [])
+            print("  ⑦b-2 启用态交叉核对（XML <Enabled>）：%s"
+                  % ("全过（元素缺席 = 启用）" if not _enbad else "有 %d 个不合格" % len(_enbad)))
+            for _b in sorted(_enbad):
+                print("     ✗ " + _b)
         # ⑧ 写锁优先级接口（2026-10-15）——同 ⑦ 的理由：判据必须**可见**，别只活在源码里
         _lp = info.get("lock_priority") or {}
         print("  ⑧ 写锁优先级接口（--priority/--yield-max/--with-lock）：%s"
@@ -1326,6 +1585,13 @@ def main() -> int:
             if not _r.get("paused") and _r.get("kind") == "expired":
                 print("     ⏰ %s：暂停已于 %s 到期（**已自动解冻 = 不算暂停**，但仍建议删文件）"
                       % (_r.get("phase"), _r.get("until")))
+        # ⑪ 文档登记表 ↔ tasks.json（2026-11-04 加）：判据必须**可见**，否则又是"只活在源码里"。
+        _dt = info.get("doc_tasks") or {}
+        print("  ⑪ 文档任务登记表 ↔ tasks.json（%s §2.1）：%s"
+              % (DOC_TASKS_MD.name, "一致（各 %d 条）" % len(_dt.get("ids") or [])
+                 if not (_dt.get("bad") or []) else "不一致 %d 处" % len(_dt.get("bad") or [])))
+        for _b in (_dt.get("bad") or []):
+            print("     ✗ " + _b)
         print("判读：%s%s" % ("PASS" if not fails else "FAIL",
                             "" if not fails else "（%d 项，见下）" % len(fails)))
         for f in fails:
