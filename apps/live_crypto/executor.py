@@ -427,6 +427,12 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
         limits=limits,
         state=risk_mod.AccountState(
             equity=equity, real_equity=real_equity, gross_notional=gross,
+            # 🔴 账户级保证金占用闸的分子（老板 2026-11-03 令）：交易所真值
+            # `totalPositionInitialMargin`（= Σ逐仓锁定保证金，开仓时锁定量，与回测
+            # `p.margin` 同口径）。**必须传**：`AccountState.margin_used` 缺省是 `None`
+            # ⇒ 不传的话所有开仓单会被 `R_MARGIN_UNKNOWN` 拒掉（fail-closed 的设计意图，
+            # 用来抓"忘了接线"；不是 bug）。
+            margin_used=acct["margin_used"],
             day_start_equity=day_start,
             orders_today=ledger.orders_today(utc_date),
             allowed_symbols=allowed,

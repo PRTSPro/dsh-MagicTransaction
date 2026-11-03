@@ -789,6 +789,12 @@ impl BookSeries {
 /// ⇒ "目标 10 只只成交 3 只" 直接读成 0.3；而"目标已满足、不需要下单"的重复决策**不进分母**
 /// （否则会被重复计目标 ⇒ 假告警）。
 ///
+/// 🔴 **分母只收"能开仓"的决策**（2026-11-03 修的真缺陷）：`reduce_only=true` 且带 `weight`
+/// 的行 = **平仓标记**（引擎对它开仓是一律拒单）⇒ 它的"目标增量"结构上不可能被兑现，
+/// 只走 [`ExposureObs::note_close_marker`]，**不进分母**。否则一个用 `frac` 开仓、
+/// 只用 `weight=1e-6` 作平仓标记的**正常**策略会被灌成 `realization=0/unusable`
+/// （`crypto_magic_r4b` 实测 1349 条标记 ⇒ 假告警）。
+///
 /// ⚠️ 为什么不用**末态持仓敞口**做判据（**第一版都踩了**，两次实测）：
 /// 其一，只比末态 ⇒ 时间出场型策略（`crypto_panic_rev_5m` 持有 12 根）在最后一根恰好空仓
 /// ⇒ `actual=-0.0` ⇒ 正常 run 被判"读数不可用"（实测 target=7.125/actual=-0.0/warning=true）。
@@ -810,6 +816,8 @@ pub struct ExposureObs {
     pub n_intent_orders: usize,
     /// 其中真正成交（`open`/`increase`）的条数
     pub n_filled_opens: usize,
+    /// 其中带 `weight` 但 **`reduce_only=true`** 的条数 —— 「**平仓标记行**」（见 [`Self::note_close_marker`]）
+    pub n_weight_close_markers: usize,
     /// 每个标的**最近一次声明的目标权重绝对值** —— 末态敞口用
     last_target_abs: BTreeMap<String, f64>,
 }
@@ -842,6 +850,39 @@ impl ExposureObs {
             self.sum_filled_notional += notional;
             self.n_filled_opens += 1;
         }
+    }
+
+    /// 记一条 **`reduce_only` 的 `weight` 决策**（= 「平仓标记行」，2026-11-03 修的真缺陷）。
+    ///
+    /// ## 为什么它**不能**进「要下单的目标增量」分母
+    ///
+    /// `reduce_only` 的行在引擎里**永远开不了仓** —— [`execute`] 的第一段守门就是
+    /// 「`reduce_only`：当前空仓 ⇒ 拒单（不开新仓）」/「已持同向 ⇒ 拒单」。因此这种行
+    /// 产生的"目标增量"在分子上**结构性地**永远是 0：分母进多少，兑现率就被稀释多少。
+    ///
+    /// 实测（`crypto_magic_r4b` 全窗 2024-02-01~2026-10-30，`weight` 只作平仓标记、
+    /// 开仓走 `frac`）：生成文件里平仓这一路写 `0.000001 AS weight`，runner 发给引擎的
+    /// 每条平仓行都带 `reduce_only=true` + `weight=Some(1e-6)`。旧口径把这 **1349** 条
+    /// 全算成"要下单的目标增量"（`Σ=1209.99` 元），而它们一笔都不可能开仓 ⇒
+    /// `filled_notional=0` ⇒ `realization=0.0 / status=unusable / warning=true`。
+    /// 同一个 run 实际成交 **2028** 笔（1018 open + 1010 close/liquidation）—— 假告警，
+    /// 差点据此人把正确的 run 判废。
+    ///
+    /// ## 语义（与 `weight=0` 同款）
+    ///
+    /// 平仓标记 = 「该标的**不在**目标组合里」 ⇒ 目标记 **0**（从 `last_target_abs` 删掉），
+    /// 而不是留一个 1e-6 的"目标敞口"。留着的后果是 `ending_target_exposure≈0.0001`，
+    /// 让人误以为"这个 run 有一个 0.01% 的目标组合"。
+    ///
+    /// ⚠️ 这**不是放宽判据**：阈值（`EXPOSURE_RATIO_LOW/UNUSABLE`）一个字没动、
+    /// `warning` 也没被直接置 false —— 变的只是"什么算一次开仓意图"的**口径错误**被修掉。
+    /// 真阳性（真的用 `weight` 当定仓协议、目标没兑现）不受影响：那种行 `reduce_only=false`，
+    /// 仍走 [`Self::note_target`]，见单测 `low_exposure_is_flagged_target_vs_actual` /
+    /// `unusable_is_flagged_when_target_weight_barely_fills`。
+    fn note_close_marker(&mut self, code: &str) {
+        self.n_weight_decisions += 1;
+        self.n_weight_close_markers += 1;
+        self.last_target_abs.remove(code);
     }
 
     /// 末态目标总敞口 = `Σ|w|`（每个标的取**最近一次**声明值）
@@ -879,6 +920,8 @@ pub struct ExposureStats {
     pub n_weight_decisions: usize,
     pub n_intent_orders: usize,
     pub n_filled_opens: usize,
+    /// 带 `weight` 但 `reduce_only=true` 的**平仓标记**条数（不进分母，见 [`ExposureObs::note_close_marker`]）
+    pub n_weight_close_markers: usize,
     /// 末态持仓标的数（与 `open_positions` 同源，便于交叉核对）
     pub n_positions: usize,
 }
@@ -904,6 +947,7 @@ impl ExposureStats {
             n_weight_decisions: obs.n_weight_decisions,
             n_intent_orders: obs.n_intent_orders,
             n_filled_opens: obs.n_filled_opens,
+            n_weight_close_markers: obs.n_weight_close_markers,
             n_positions,
         };
         if obs.n_intent_orders == 0 || obs.sum_intent_notional <= 0.0 {
@@ -2585,19 +2629,27 @@ impl BarExec<'_> {
         //    "目标组合想要 N 只、账本只兑现了 M 只"，被拒的那几笔恰恰是最重要的证据。
         //    只记账，不改任何执行路径（`ctr.exposure` 是纯累加器）。
         if let Some(w) = d.weight {
-            // 目标名义用的是**决策时刻的权益**（与 `open_by_weight` 同一口径：`marks` 已含本根 close）；
-            // `cur` = 当前**同向**持仓市值（反向仓走"平旧"分支，不算目标增量）——
-            // `delta = 目标 − cur` 就是"这一笔**真要下单**多少名义"，只有它进分母。
-            let eq = self.pf.equity(self.marks);
-            let want_long = d.action == "buy";
-            let cur = self
-                .pf
-                .positions
-                .get(&d.ts_code)
-                .filter(|p| (p.direction > 0) == want_long)
-                .map(|p| p.size * dbar.exec_close())
-                .unwrap_or(0.0);
-            self.ctr.exposure.note_target(&d.ts_code, w, eq, cur);
+            if d.reduce_only {
+                // 🔴 **平仓标记行**（2026-11-03 修的真缺陷）：`reduce_only` 的 weight 行
+                //    在引擎里**永远开不了仓**（见 `execute` 的第一段守门）⇒ 它的"目标增量"
+                //    不可能被兑现，进分母只会把兑现率稀释成 0。语义上它 = "该标的不在目标里"
+                //    ⇒ 目标记 0。详见 [`ExposureObs::note_close_marker`]。
+                self.ctr.exposure.note_close_marker(&d.ts_code);
+            } else {
+                // 目标名义用的是**决策时刻的权益**（与 `open_by_weight` 同一口径：`marks` 已含本根 close）；
+                // `cur` = 当前**同向**持仓市值（反向仓走"平旧"分支，不算目标增量）——
+                // `delta = 目标 − cur` 就是"这一笔**真要下单**多少名义"，只有它进分母。
+                let eq = self.pf.equity(self.marks);
+                let want_long = d.action == "buy";
+                let cur = self
+                    .pf
+                    .positions
+                    .get(&d.ts_code)
+                    .filter(|p| (p.direction > 0) == want_long)
+                    .map(|p| p.size * dbar.exec_close())
+                    .unwrap_or(0.0);
+                self.ctr.exposure.note_target(&d.ts_code, w, eq, cur);
+            }
         }
         if self.blocked.contains(&d.ts_code) {
             self.rejects.push(CryptoReject {
@@ -3866,6 +3918,131 @@ mod tests {
             s.exposure.realization
         );
         assert!(!s.exposure.warning, "不该告警：{:?}", s.exposure);
+    }
+
+    /// 🔴 **假告警回归（2026-11-03 修的真缺陷）：`weight` 只作平仓标记、开仓走 `frac` 的策略，
+    /// 本项必须判 `not_applicable`（不编数），**不得**被灌成 `unusable / warning=true`。**
+    ///
+    /// 复刻 `crypto_magic_r4b` 的真实形态（生成文件里平仓这一路写 `0.000001 AS weight`，
+    /// runner 发给引擎的每条平仓行都带 `reduce_only=true`）：
+    /// ① `t0 sell frac=0.3` ⇒ 走 `frac` 开空（不是 weight 协议）；
+    /// ② `t1 buy reduce_only weight=1e-6` ⇒ 平掉空仓（**平仓标记**）；
+    /// ③ `t2 buy reduce_only weight=1e-6` ⇒ 空仓上的重复平仓标记（引擎拒单，但仍是一条 weight 行）。
+    ///
+    /// 修前：②③ 的目标增量 `Δ = 权益×1e-6 − 0`（空仓/反向仓 ⇒ `cur=0`）都 > 0 ⇒ 进分母，
+    /// 而它们**一笔都不可能开仓** ⇒ `realization=0.0 / status=unusable / warning=true`。
+    /// 实测同款：`crypto_magic_r4b` 全窗 1349 条标记 ⇒ 假告警（同 run 真成交 2028 笔）。
+    ///
+    /// **能变红**：把 `BarExec::run` 里 `if d.reduce_only { note_close_marker }` 的判据去掉
+    /// （回到"所有 weight 行都 note_target"）⇒ `applicable=true / status=unusable / warning=true` ⇒ 红。
+    #[test]
+    fn frac_opens_with_weight_close_markers_are_not_flagged() {
+        let bars = [
+            "'SHORTUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'SHORTUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+            "'SHORTUSDT','2026-10-01 00:02:00',100.0,100.0,100.0,100.0,0,0",
+            "'SHORTUSDT','2026-10-01 00:03:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = [
+            // ① 开仓：frac（保证金 30% × 1x）—— 本策略的定仓通道
+            "'SHORTUSDT','2026-10-01 00:00:00','sell',0.3,NULL::DOUBLE,FALSE",
+            // ② 平仓标记：weight=1e-6 + reduce_only（与生成文件逐字同款）
+            "'SHORTUSDT','2026-10-01 00:01:00','buy',NULL::DOUBLE,0.000001,TRUE",
+            // ③ 空仓上重复的平仓标记（引擎拒单，但仍是 weight 行 ⇒ 旧口径照样灌分母）
+            "'SHORTUSDT','2026-10-01 00:02:00','buy',NULL::DOUBLE,0.000001,TRUE",
+        ];
+        let (b, d) = fixture_dec_cols(
+            &bars,
+            "ts_code, time, action, frac, weight, reduce_only",
+            &dec,
+        );
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg()).expect("run");
+        assert_eq!(
+            s.trades.len(),
+            2,
+            "应恰好 2 笔成交（开空 + 平空）：{:?}",
+            s.trades
+        );
+        assert_eq!(
+            s.exposure.n_weight_decisions, 2,
+            "两条 weight 行都要留痕：{:?}",
+            s.exposure
+        );
+        assert_eq!(
+            s.exposure.n_weight_close_markers, 2,
+            "两条都是平仓标记（reduce_only + weight）：{:?}",
+            s.exposure
+        );
+        assert_eq!(
+            s.exposure.n_intent_orders, 0,
+            "平仓标记**不进分母**（引擎对它开仓一律拒单）—— 进分母就是假告警的根因：{:?}",
+            s.exposure
+        );
+        assert!(
+            !s.exposure.applicable,
+            "本轮没有用 weight 定仓的决策 ⇒ 本项不适用（不该编一个兑现率）：{:?}",
+            s.exposure
+        );
+        assert_eq!(s.exposure.status, "not_applicable", "{:?}", s.exposure);
+        assert!(
+            !s.exposure.warning,
+            "平仓标记不是「目标没兑现」⇒ 不得告警：{:?}",
+            s.exposure
+        );
+        assert!(
+            s.exposure.ending_target_exposure.abs() < 1e-12,
+            "平仓标记 = 「该标的不在目标里」⇒ 末态目标敞口必须是 0（不是 1e-6）：{:?}",
+            s.exposure
+        );
+    }
+
+    /// 🔴 **真阳性（修完必须还在）：`weight` 真的当定仓协议、目标没兑现 ⇒ 仍判 `unusable`。**
+    ///
+    /// 10 只各 `weight=0.1`（目标总敞口 1.0），`max_positions=1` ⇒ 只兑现 1 只：
+    /// `realization = 0.1 < 0.2` ⇒ `unusable / warning=true`。
+    ///
+    /// 这条钉住"**不许靠删诊断/放宽阈值换绿灯**"：把 `note_target` 从 `BarExec::run` 里删掉
+    /// ⇒ `applicable=false` ⇒ 红；把 `EXPOSURE_RATIO_UNUSABLE` 调到 0.05 ⇒ 本档掉成 `low` ⇒ 红；
+    /// 把 `warning` 恒置 false ⇒ 红。
+    #[test]
+    fn unusable_is_flagged_when_target_weight_barely_fills() {
+        let n = 10usize;
+        let mut bars: Vec<String> = Vec::new();
+        let mut dec: Vec<String> = Vec::new();
+        for i in 0..n {
+            let s = format!("U{i}USDT");
+            bars.push(format!(
+                "'{s}','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0"
+            ));
+            bars.push(format!(
+                "'{s}','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0"
+            ));
+            dec.push(format!("'{s}','2026-10-01 00:00:00','buy',0.1"));
+        }
+        let br: Vec<&str> = bars.iter().map(|s| s.as_str()).collect();
+        let dr: Vec<&str> = dec.iter().map(|s| s.as_str()).collect();
+        let (b, d) = fixture_dec_cols(&br, "ts_code, time, action, weight", &dr);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.max_positions = 1; // 目标 10 只只兑现 1 只 = 0.1 < 0.2
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 1, "只该成交 1 笔：{:?}", s.trades);
+        assert!(s.exposure.applicable, "有 weight 开仓决策 ⇒ 本项必须适用");
+        assert_eq!(
+            (s.exposure.n_intent_orders, s.exposure.n_filled_opens),
+            (10, 1),
+            "{:?}",
+            s.exposure
+        );
+        assert!(
+            s.exposure.realization < EXPOSURE_RATIO_UNUSABLE,
+            "兑现率应低于 unusable 阈值 {}，实得 {}",
+            EXPOSURE_RATIO_UNUSABLE,
+            s.exposure.realization
+        );
+        assert_eq!(s.exposure.status, "unusable", "{:?}", s.exposure);
+        assert!(s.exposure.warning, "目标只兑现 1/10 ⇒ 必须告警");
     }
 
     /// 决策带**任意可选列**的 fixture（契约 v7 用）：`cols` 给定决策表的列名/列序，

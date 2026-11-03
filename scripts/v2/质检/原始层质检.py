@@ -2059,14 +2059,21 @@ def main(argv: list[str]) -> int:
                          f"（{'、'.join(v['shell_dirs'][-3:])}），真实数据止于 {v['raw_last']}"
                          f" —— 空壳文件不计入新鲜度")
     # RW-4 缺口账本：**陈旧条目**（已修复却没摘除）必须被点出（B-03）
+    #
+    # 🔴 2026-11-03（**DEF-20261103-04**，判据**变严**）：WARN ⇒ **FAIL**。
+    #   起因：实测账本里 **131 条**日子"现在原始层已有文件"却仍挂着（crypto.kline 63 /
+    #   crypto.funding 63 / ann.master 5），而它只报 WARN ⇒ WARN 不驱动任何流程 ⇒
+    #   实测 4 个月没人摘。留着它的静态危害：**再基准化**（重跑 `--init-ledger` 或把
+    #   `lake_since` 从 `@INIT` 换成硬起点）时这批条目立刻变成"已接受"豁免 ⇒ 整段缺口
+    #   静默消失、RW-1 还显示全绿。摘除通道 = `--prune-ledger`（显式、留痕、只删"已有文件"的）。
     if stale.get("repaired_n"):
-        warns.append(
+        fails.append(
             f"RW-4 缺口账本：{stale['repaired_n']} 条**已修复但没摘除**的陈旧条目"
             f"（总 {stale['total']} 条；该日原始层文件已在盘上）"
             f"—— 留着的风险是「再基准化」时整段缺口静默消失"
             f"；按规则：{stale['by_rule']}"
             f"；例：{[(x['rule'], x['date']) for x in stale['repaired'][:3]]}"
-            f"；摘除：`--prune-ledger`")
+            f"；摘除：`--prune-ledger`（本判据不自动删：判据自己改状态会让下次跑看不出这里刚变过）")
     if stale.get("orphan"):
         warns.append(f"RW-4 缺口账本：{len(stale['orphan'])} 条**孤儿条目**"
                      f"（规则名已不在规则表里）：{stale['orphan'][:5]}")

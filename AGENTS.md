@@ -52,22 +52,23 @@
 
 | 场景 | 详情文档 |
 |:--|:--|
-| 产品愿景 / TUI 三形态 / 运维形态 / 推进顺序 | `.agents/docs/投资系统总纲.md`（**§附：产品方向与推进**，2026-10-22 全文并入） |
+| 产品愿景 / TUI 三形态 / 运维形态 / 推进顺序 | `.agents/docs/投资系统总纲.md`（§附：产品方向与推进） |
 | Rust 四环工作流 / workspace / 冷编清单 | `.agents/docs/md_tools子命令速查.md`（2026-10-20 起并入） |
 | **md_tools 每个子命令（用法 + 踩坑台账）** | `.agents/docs/md_tools子命令速查.md` |
-| 关键路径 / 数据规格速查 | `.agents/docs/投资系统总纲.md`（**§附：关键路径与数据规格**，2026-10-22 全文并入） |
+| 关键路径 / 数据规格速查 | `.agents/docs/投资系统总纲.md`（§附：关键路径与数据规格） |
 | v2 管线配方（日更十步 / 质检 / 财务） | `.agents/docs/高频任务配方.md` |
 | **日更编排 / 补数据怎么跑**（机械编排器 = **唯一入口**；实况 `%PY% scripts\v2\日更机械.py --plan`，分族 `--phase ingest|derive`） | `.agents/docs/日更编排.md` + 技能 `data-cli` `references\日更十步.md` |
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | `.agents/docs/CLI接口规范.md`（§6 = 帮助与参数守卫现状） |
 | **★ CLI 清单（有哪些 CLI、怎么调、有没有 `--help`/`--json`）** | `.agents/docs/CLI清单.md`（机械生成：`质检\CLI体检.py --write-doc`；判据 = 门禁「CLI 契约」域）。**统一入口 = `%PY% scripts\v2\adata.py <域> <动词>`**（`adata help` 列出全部；域/命令唯一真相 = `scripts\v2\CLI注册表.py`，判据 = 门禁「CLI 注册表」域） |
 | **契约冻结清单**（envelope / 挂载层 / 语义契约，**只许加不许改**；判据门禁「契约兼容性」域） | `.agents/docs/契约冻结清单.md` |
 | **已知陷阱全集**（动手前命中场景先查） | `.agents/docs/已知陷阱.md` |
-| **★ 全项目门禁 / 交付前自检**（**分档**：`--sec` 27 域/~1min · `--dev` 46 域/~10min · `--affect <改动路径>` ~1min · 无旗标 = 全量 76 域/~33min；任一域硬失败即整体 rc=1；看「判读」列的 WARN/SKIP） | `%PY% scripts\v2\质检\门禁.py [--sec\|--dev\|--affect P\|--dry-run\|--json]`；域清单 → `.agents/docs/门禁域清单与演进.md`（**域数以 `--dry-run` 现量为准，别抄本行数字**） |
-| **门禁域清单**（每域叫什么 / 跑哪条判据 / 抓哪类缺陷 / 逐域演进）· **B0~B4 结案**（分档实测读数 / **B4 否决依据** / 待拍板红线 / 日常怎么用） | `.agents/docs/门禁域清单与演进.md` + `.agents/docs/门禁重构_B0-B4_结案.md` |
+| **★ 全项目门禁 / 交付前自检**（**分档**：默认 `--affect P`；全量=`--full --yes`（无旗标/单独 `--fast`/非 tty 无 `--yes` ⇒ rc=2 拒绝）；域数/耗时见 `--dry-run --full`；任一域硬失败即 rc=1） | `%PY% scripts\v2\质检\门禁.py --affect P\|--sec\|--dev\|--only 名\|--full --yes`；域清单 → `.agents/docs/门禁域清单与演进.md` |
+| **门禁域清单**（每域叫什么 / 判据 / 抓什么 / 演进）· **B0~B4 结案** | `.agents/docs/门禁域清单与演进.md` + `.agents/docs/门禁重构_B0-B4_结案.md` |
 | **域演进与审查记录**（各域历次审查 / 修复批次 / 策略结论数字 / 源侧坑 / 性能基线） | `.agents/docs/域演进与审查记录.md` |
-| 工作区目录 / 命名 / 存放边界细则 | `.agents/docs/投资系统总纲.md`（**§附：文件与工作区约定**，2026-10-22 全文并入） |
-| sim_train 迁移进度 / 契约映射（Python→Rust） | `.agents/docs/域演进与审查记录.md`（**§附：sim_train 迁 Rust 契约映射**，2026-10-22 全文并入） |
+| 工作区目录 / 命名 / 存放边界细则 | `.agents/docs/投资系统总纲.md`（§附：文件与工作区约定） |
+| sim_train 迁移进度 / 契约映射（Python→Rust） | `.agents/docs/域演进与审查记录.md`（§附：sim_train 迁 Rust 契约映射） |
 | 回测产物规范（策略层，参照 CHESHI 规则）· **★ 交付读数 `strategy verdict`**（一条命令算完 窗口绩效 / 超额 / β 中性 alpha / 反方证据 / 三条合格线） | `.agents/docs/回测产物规范.md` |
+| **交易复盘（逐轮盘内）/ MFE-MAE / 八类形态**（`strategy review` · 头也不回 · 先涨后跌） | 技能 `trade-review` + `.agents/docs/交易复盘口径.md` |
 | **策略层契约 + 风控**（OrderIntent/Fill/AccountSnapshot 三凭证 · 限额与急停 · P0/P1/P2 已交付，P3/P4/P6 地基已交付） | `.agents/docs/策略层契约.md` + `scripts\v2\策略契约\`（`契约校验.py --self-test` **50 例**（含 decisions 列白名单：`stop_loss` 这类引擎不读的列必红），判据 = 门禁「策略契约」域） |
 | **★ 交易口径统一（唯一术语正本）**（杠杆整数只管保证金 / 敞口=Σ名义÷净值 / 保证金占用=Σ保证金÷净值） | `.agents/docs/交易口径统一.md` |
 | **对拍验收**（改动配可证伪的对拍 / 四种形式判据 / 留痕与例外登记） | `.agents/docs/对拍规范.md` |
@@ -76,7 +77,8 @@
 | **统一日志系统 + 回看模块**（JSONL 契约 / 分段与封口 / 日志.py · 回看.py · 复盘.py） | `.agents/docs/日志系统.md` |
 | **技能体系**（frontmatter 铁律 / 技能不存在怎么查 / 体检与镜像 / 子代理资产化） | `.agents/docs/技能体系.md` |
 | **因子(alpha)研究系统**（DSL / 注册表 / 严格门 / 组合层 §10~§18 / note §19）· **因子→策略六道闸**（池先行→全库筛选→诊断→组合→口径对齐→验证→上线）· **策略研发方法论**（信号族路径：四问立项 / 三资产矩阵 / 五层归因 / 参数vs逻辑 / 口径前置 / 验证阶梯 / 上线判据与下线条件） | `.agents/docs/因子系统.md` §18；知识库 METHOD-005；`.agents/docs/策略研发方法论.md` |
-| **加密域**（数据源协议 / 完整性 / 逐符号缺口 / 维持保证金 / §8 §11 §15）· **历次审查与迁移记录** | `.agents/docs/加密域数据源与完整性.md`；`.agents/docs/域演进与审查记录.md`（**§附：加密域审查与迁移记录**，2026-10-22 全文并入） |
+| **加密域**（数据源协议 / 完整性 / 逐符号缺口 / 维持保证金 / §8 §11 §15）· **历次审查与迁移记录** | `.agents/docs/加密域数据源与完整性.md`；`.agents/docs/域演进与审查记录.md`（§附：加密域审查与迁移记录） |
+| **加密订单流数据方案**（可行性 · 体量 · 链路改造 · **未实施**） | `.agents/docs/加密订单流数据方案.md` |
 | **ETF 域**（迁移口径 / 单位归一 / 池族 / 池调参 / 已知缺陷） | `.agents/docs/ETF域迁移与池子系统.md` |
 | **期货域**（5 表 / 夜盘归属 / 1 万元档品种 / 源事实与硬限制 / F1~F9） | `.agents/docs/期货域.md` |
 | **研报域**（东财全市场枚举 / PDF→markdown / 5 派生表 / R1~R8） | `.agents/docs/研报系统.md` |
@@ -367,7 +369,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
   5min 以内前台直接跑。后台 = `pwsh run_in_background`（拿 job id，`job_output` 收）/ `workflow run_in_background` /
   `subagent`·`spawn_teammate`（异步，完成会通知）；⚠️ `ops_bash` **无后台能力**，长活别用它硬扛。
   **≥5min 的典型活**：冷编 / `build.py build` 全量 / `test --release` 全 target（~484 例）/ 亿级行扫描 /
-  `门禁.py` 不带 `--fast` / 日更全序列 / 深度审查；**估不准就按后台走**。后台作业必须
+  `门禁.py --full --yes` / 日更全序列 / 深度审查；**估不准就按后台走**。后台作业必须
   **记 job id + 交付前全部 `job_output` 收完**（**禁止 sleep 轮询**、禁止"起了就不管"），前台只留给秒级~分钟级命令。
 - 完整建设过程存档：`G:\CHESHI\工作区\分钟库建设\`（历史，只读；D 盘同名目录 2026-10-30 实测已不存在）；
   v1 退役备份 `E:\A-data_backup\v1_退役_20260922\` —— **2026-10-30 实测已不存在**（整棵删除），只作历史解释

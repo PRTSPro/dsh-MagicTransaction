@@ -2731,9 +2731,19 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 "n_weight_decisions": s.exposure.n_weight_decisions as u64,
                 "n_intent_orders": s.exposure.n_intent_orders as u64,
                 "n_filled_opens": s.exposure.n_filled_opens as u64,
+                // 🔴 **平仓标记行**（2026-11-03）：带 `weight` 但 `reduce_only=true` 的决策 ——
+                //    引擎对它开仓一律拒单 ⇒ 它的"目标增量"**不进分母**（否则兑现率被稀释成 0）。
+                //    非 0 而 `applicable=false` 说明本策略的 `weight` 只作平仓标记、开仓走 `frac`。
+                "n_weight_close_markers": s.exposure.n_weight_close_markers as u64,
                 "n_positions": s.exposure.n_positions as u64,
                 "note": if !s.exposure.applicable {
-                    "本轮没有带 `weight` 的决策（或目标名义为 0）⇒ 无「目标组合」可言，本项不适用（不编数）"
+                    if s.exposure.n_weight_close_markers > 0 {
+                        "本轮带 `weight` 的决策**全部是平仓标记**（`reduce_only=true`，引擎不会据此开仓）\
+                         ⇒ 本策略不用 `weight` 当定仓协议（开仓走 `frac`/`qty`），无「目标组合」可言，\
+                         本项不适用（不编数）"
+                    } else {
+                        "本轮没有带 `weight` 的决策（或目标名义为 0）⇒ 无「目标组合」可言，本项不适用（不编数）"
+                    }
                 } else if s.exposure.warning {
                     "目标敞口没兑现：引擎按**目标方向协议逐笔**补仓，表达不了\
                      「每日重设目标组合」（DEF-20261023-03）⇒ 横截面类策略的读数不可用"

@@ -55,7 +55,10 @@ def orders(plans):
 
 def acct(**kw) -> R.AccountState:
     base = dict(equity=EQUITY, gross_notional=0.0, day_start_equity=EQUITY,
-                orders_today=0, allowed_symbols=SYMS)
+                orders_today=0, allowed_symbols=SYMS,
+                # 2026-11-03：保证金占用闸的分子**必须显式给**（缺省 None ⇒ fail-closed
+                # 拒开仓）。本文件测的是目标语义/敞口，占用取 0 让这道闸透明。
+                margin_used=0.0)
     base.update(kw)
     return R.AccountState(**base)
 

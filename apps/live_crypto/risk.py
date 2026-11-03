@@ -36,6 +36,12 @@ r"""risk.py —— 加密实盘的**下单前风控闸门**（纯函数，无副
    见 [`audit_equity_basis`]。
 6. **只停开仓、不阻止减仓**（同铁律 2）：口径判据也只拦开仓类 —— 急停/口径异常时，
    止损平仓单必须仍然下得去（否则一道判据把风险敞口锁死）。
+7. 🔴 **账户级保证金占用闸**（`max_margin_ratio`，老板 2026-11-03 令 = magicr5 注册的前置门槛）：
+   `(Σ逐仓锁定保证金 + 本笔保证金) ÷ 账户净值 ≤ 1.00`，**只拦开仓**。
+   它是**开仓时刻的准入检查，不是持仓期强制上限**（建仓后价格波动会把占用推过 100%，
+   回测实测峰值 112.84%；要"任何时刻 ≤X%"需减仓/强平能力，本闸不做）。
+   值必须与策略声明的 `max_margin_ratio` **同值**，否则回测与实盘不是同一条约束。
+   占用读数**未提供/不可解释 ⇒ 拒单**（`R_MARGIN_UNKNOWN`），不许"默认没超"。
 
 用法：
 
@@ -73,6 +79,14 @@ R_GROSS = "GROSS_EXCEEDED"
 #: —— DEF-20261031-02（2026-10-31）：混算会得出恒定假亏（真实 5000 / cap 4444 ⇒ 假亏 11.12%），
 #:    账户一分钱没亏却 100% 停开仓。见 `audit_equity_basis()`。
 R_EQUITY_BASIS = "EQUITY_BASIS_MISMATCH"
+#: **账户级保证金占用超上限**：`(Σ现有逐仓锁定保证金 + 本笔保证金) ÷ 账户净值 > max_margin_ratio`。
+#: 老板 2026-11-03 令（magicr5 注册的前置门槛）；值 1.00 与策略声明的 `max_margin_ratio` 同值，
+#: 与回测同名闸 `engine_crypto::check_book_caps`（`apps/strategy_rs/src/engine_crypto.rs`）同轴。
+R_MARGIN = "MARGIN_EXCEEDED"
+#: **保证金占用不可判定** ⇒ 拒开仓（fail-closed）。三种成因：没给 `margin_used`（`None`）、
+#: 读数不是有限非负数、或账户净值不可用。它必须与"没超限"**分开**：读不到占用时
+#: 最危险的事是继续下单，所以这里是拒而不是放行。
+R_MARGIN_UNKNOWN = "MARGIN_UNKNOWN"
 
 
 @dataclass(frozen=True)
@@ -89,6 +103,23 @@ class RiskLimits:
     #: 而 10 > max_leverage ⇒ 数学上永远碰不到，与其留一张"看起来在拦、实际拦不到"的假闸，
     #: 不如显式声明"这道闸不生效"，让 `validate()` 与预检都照实说。
     gross_cap_enforced: bool = True
+    #: 🔴 **账户级保证金占用上限**（老板 2026-11-03 令 = magicr5 注册的前置门槛）：
+    #:
+    #:     (Σ现有逐仓锁定保证金 + 本笔保证金) ÷ **账户净值** ≤ max_margin_ratio
+    #:
+    #: **值 1.00（=100%）与策略文件里声明的 `max_margin_ratio` 必须同值** —— 否则回测
+    #: 与实盘不是同一条约束，"回测过、实盘拒"就回来了。回测侧同名闸的正本：
+    #: `apps/strategy_rs/src/engine_crypto.rs::check_book_caps`（`R_MARGIN`）。
+    #:
+    #: 🔴 **语义边界（别读成"任何时刻 ≤100%"）**：这是**开仓时刻的准入检查**，
+    #: 不是**持仓期强制上限**。建仓后价格波动会把已用保证金推过 100%
+    #: （回测实测峰值 112.84%）；要做到"任何时刻 ≤X%"必须能减仓/强平，本闸不做。
+    #: 正本 → `.agents/docs/实盘容器化.md`「账户级保证金占用闸」节。
+    #:
+    #: 回滚：把本缺省与 `intraday_testnet()` 里的同值一起改成一个**足够大的有限值**
+    #: （如 1000.0 ⇒ 等价于不拦，`validate()` 仍自洽），或 `git revert` 引入本闸的 commit。
+    #: 两个档**同值**（它是场口值，不随风控档变化）——换档只动敞口/杠杆，不动这道。
+    max_margin_ratio: float = 1.00
     #: 杠杆上限。**2.0 = 老板 2026-10-28 拍板**（策略层 `lev: 2.0`、回测按 2x 算；
     #: 给 1 会让实盘与回测分叉）。⚠️ 注意 `from_env()` 是"环境变量只许更严"
     #: （`min(缺省, env)`）⇒ 想**抬**任何限额只能改这里的缺省，改 `.env` 没用（这是刻意的）。
@@ -145,6 +176,10 @@ class RiskLimits:
                    #    `validate()` 在启动时 fail-closed 拒绝所有下单，所以用 `gross_cap_enforced=False`
                    #    照实表达"这道闸已拆"。回滚：把这两行改回 `1.60` + `True`。
                    max_gross_ratio=10.0, gross_cap_enforced=False,
+                   # 🔴 保证金占用闸 **两个档同值 1.00**（老板 2026-11-03 令）：
+                   #    它是"与策略声明同轴"的场口值，不是随档位放的额度。
+                   #    换档只动敞口/杠杆，**不动这道**（改了就不再与 magicr5 的声明同值）。
+                   max_margin_ratio=1.00,
                    max_leverage=5.0, top_n=40,
                    daily_loss_halt=d.daily_loss_halt,
                    max_orders_per_day=d.max_orders_per_day)
@@ -156,6 +191,12 @@ class RiskLimits:
         `gross_notional ≤ equity × max_leverage` 是数学恒等式（全仓模式下保证金 × 杠杆 = 名义），
         所以 `max_gross_ratio > max_leverage` 的配置**永远不会有单子被它拒** —— 那是
         "写了却管不住"的假风控，比不写更危险（它会让人以为有闸）。
+
+        保证金闸（2026-11-03 加）的自洽判据同理，但反向：保证金闸**不是**"太松 ⇒ 拦不到"，
+        而是"太紧 ⇒ **全拒**"（死锁）。`max_margin_ratio × equity_cap` 是"一笔单最多能占多少
+        保证金"，若它连「一笔打到 `max_notional` 的、按最有利杠杆（`max_leverage`）算的单」
+        都装不下 ⇒ 单笔上限这条**永远用不上**，策略只会得到 `R_MARGIN` 满屏。
+        ⚠️ 与 gross 那条一样：**变严判据**，只让不可达/死锁的配置判红。
 
         ⚠️ 这是**变严**判据：它只会让不可达的配置判红，不会放宽任何东西。
         """
@@ -175,6 +216,20 @@ class RiskLimits:
                 f"{self.equity_cap * self.max_gross_ratio:.2f} ⇒ 单笔上限不可达")
         if self.equity_cap <= 0:
             bad.append(f"equity_cap={self.equity_cap} 必须 > 0（它是下单基数）")
+        # ── 保证金占用闸（老板 2026-11-03 令）──
+        if not _finite(self.max_margin_ratio) or self.max_margin_ratio <= 0:
+            bad.append(f"max_margin_ratio={self.max_margin_ratio!r} 必须 > 0 且有限"
+                       f"（0/负数/inf 会让闸变成「全拒」或干脆不判）")
+        elif self.max_leverage > 0 and self.equity_cap > 0:
+            # 一笔打到单笔上限、按**最有利**杠杆算的保证金 —— 这是"最省保证金的一张单"。
+            biggest = self.max_notional / self.max_leverage
+            mcap = self.max_margin_ratio * self.equity_cap
+            if biggest > mcap + 1e-6:
+                bad.append(
+                    f"max_notional/max_leverage={biggest:.2f} > "
+                    f"max_margin_ratio×equity_cap={mcap:.2f} ⇒ 打到单笔上限的单"
+                    f"**一定**被判 R_MARGIN（单笔上限不可达；把 max_margin_ratio 调大或"
+                    f"把 max_notional 调小）")
         return bad
 
     @classmethod
@@ -210,6 +265,9 @@ class RiskLimits:
         #    压到 4444 后 gross 上限只有 4444×1.6=7110 ⇒ 10000 这条永远不可达。
         #    这里**只夹小、不夹大**（变严，不放松任何东西）。
         notional = min(num("ADATA_RISK_MAX_NOTIONAL", d.max_notional, 1.0), cap * gross)
+        # 🔴 保证金占用闸（老板 2026-11-03 令）：env **只能把它调更严**（min 语义）。
+        #    想把 1.00 放宽 → 必须改本模块缺省并走"生产约束红线"流程，改 `.env` 无效（刻意）。
+        margin = num("ADATA_RISK_MAX_MARGIN_RATIO", d.max_margin_ratio, 0.0)
         return cls(
             equity_cap=cap,
             max_notional=notional,
@@ -218,6 +276,7 @@ class RiskLimits:
             # 闸必须自动恢复生效 —— 否则"环境变量只能更严"会变成"收紧了也不拦"。
             gross_cap_enforced=(d.gross_cap_enforced
                                 or gross < d.max_gross_ratio - 1e-9),
+            max_margin_ratio=margin,
             max_leverage=num("ADATA_RISK_MAX_LEVERAGE", d.max_leverage, 1.0),
             top_n=int(num("ADATA_RISK_TOP_N", float(d.top_n), 1.0)),
             daily_loss_halt=num("ADATA_RISK_DAILY_LOSS_HALT", d.daily_loss_halt, 0.001),
@@ -298,6 +357,13 @@ class AccountState:
     * `real_equity` = **账户真实权益**（未截断）⇒ 只用于**账户级风险**：日亏急停。
     * 缺 `real_equity` 时 `risk_equity` 回落到 `equity`（向后兼容）；但只要出现"cap 已截断"
       的形态就会判 `EQUITY_BASIS_MISMATCH`（见 `audit_equity_basis`），不静默混算。
+
+    ## 保证金占用闸的分母也用 `risk_equity`（2026-11-03，老板批准）
+
+    保证金占用是**账户级风险**（与日亏急停同类，不是"仓位规模"），而 `risk_equity` 的定义
+    就是"账户真实权益 ⇒ 只用于账户级风险"。所以 `R_MARGIN` 的分母 = `risk_equity`，
+    与回测 `pf.equity(&marks)`（真实净值）同公式。**不要**改成 `min(真实, cap)` ——
+    那会让"回测过、实盘拒"，破坏与策略声明的同轴关系。
     """
 
     equity: float
@@ -308,6 +374,27 @@ class AccountState:
     allowed_symbols: frozenset[str] = frozenset()
     #: 账户**真实权益**（不截断）。下单路径必须给；只读/离线路径可省（见类注释）。
     real_equity: float | None = None
+    #: 🔴 **账户级保证金占用** = `Σ逐仓锁定保证金`（USDT）。**交易所真值**：
+    #: `/fapi/v2/account` 的 `totalPositionInitialMargin`，由 `account.account_snapshot()`
+    #: 的 `margin_used` 字段取出（实盘唯一实现，2026-10-28 定）。
+    #:
+    #: ## 口径（这是"同轴"的前提，别换成本地重构值）
+    #:
+    #: 它是**开仓时按开仓价锁定的初始保证金**，**不随标记价重算**。2026-11-03 实测
+    #: （`crypto_magic_r1_b` 在跑的 testnet 台账，`positions` 表 693 轮 CRVUSDT）：
+    #: `margin` 恒为 277.846，`mark_price` 从 0.2831 漂到 0.284815，而
+    #: `margin / (|amt| × entry_price / leverage)` **每一轮恰为 1.000000**，
+    #: `margin / (|amt| × mark / lev)` 则在 0.9994~1.0092 间浮 ⇒ 与回测
+    #: `pf.positions[*].margin`（`engine_crypto` L681「逐仓**开仓时锁定量**」）同口径。
+    #:
+    #: ⚠️ **不要**用本地 `Σ positions.margin` 重构这个数：实测有 2,105 轮
+    #: `equity.margin_used > 0` 而 `positions` 表**一行都没有**（magic 早退心跳路径
+    #: `_st_snapshot` 写 `positions=[]`）⇒ 重构值会是 0，闸就永远不拦。
+    #:
+    #: 🔴 **缺省 `None` = 未提供 ⇒ 任何开仓类单一律拒（`R_MARGIN_UNKNOWN`）**。
+    #: 缺省**绝不能**写成 `0.0`：那会让"忘了传"的调用点得到"占用 0" ⇒ 闸永不触发 ⇒
+    #: 又是一道**假闸**（本仓 `validate()` 的 docstring 原话："比不写更危险"）。
+    margin_used: float | None = None
 
     @property
     def risk_equity(self) -> float:
@@ -416,7 +503,12 @@ def audit_equity_basis(acct: "AccountState", limits: "RiskLimits") -> str | None
 
 
 def evaluate(intent: OrderIntent, acct: AccountState, lim: RiskLimits | None = None) -> Decision:
-    """判一条意向单。**纯函数**：不读盘、不联网、不写台账。"""
+    """判一条意向单。**纯函数**：不读盘、不联网、不写台账。
+
+    开仓类闸门顺序（净减敞口的单全部绕过）：口径判据 → 杠杆 → 单笔名义 → 日亏 → 笔数
+    → 总敞口 → **保证金占用**。前六道是既有闸；最后一道 `R_MARGIN` 是老板 2026-11-03 令
+    新增的**账户级保证金占用上限**（值 1.00，与策略声明的 `max_margin_ratio` 同轴）。
+    """
     lim = lim or RiskLimits()
     snap = {
         "equity": acct.equity,
@@ -424,16 +516,25 @@ def evaluate(intent: OrderIntent, acct: AccountState, lim: RiskLimits | None = N
         "real_equity": acct.real_equity,
         "risk_equity": acct.risk_equity,
         "gross_notional": acct.gross_notional,
+        # 保证金占用（老板 2026-11-03）：判据失败时也要能在台账里复算，所以进快照。
+        "margin_used": acct.margin_used,
         "day_start_equity": acct.day_start_equity,
         "orders_today": acct.orders_today,
         "n_allowed": len(acct.allowed_symbols),
         "limits": {
             "max_notional": lim.max_notional, "max_gross_ratio": lim.max_gross_ratio,
             "gross_cap_enforced": lim.gross_cap_enforced,
+            "max_margin_ratio": lim.max_margin_ratio,
             "max_leverage": lim.max_leverage, "daily_loss_halt": lim.daily_loss_halt,
             "max_orders_per_day": lim.max_orders_per_day,
         },
     }
+    # 只读派生：现有占用 ÷ 净值（不可算时为 None，**不补 0**）
+    _den = float(acct.risk_equity or 0.0)
+    snap["margin_ratio"] = (
+        round(float(acct.margin_used) / _den, 6)
+        if (acct.margin_used is not None and _finite(acct.margin_used)
+            and _finite(_den) and _den > 0) else None)
 
     # ① 输入合法性（所有单，含减仓）
     if not intent.symbol or not str(intent.symbol).strip():
@@ -504,6 +605,45 @@ def evaluate(intent: OrderIntent, acct: AccountState, lim: RiskLimits | None = N
         return Decision(False, R_GROSS,
                         f"总敞口 {gross_after:.2f} > {lim.max_gross_ratio:g}×权益 {cap:.2f}", snap)
 
+    # 🔴 ⑥ **账户级保证金占用闸**（老板 2026-11-03 令 = magicr5 注册的前置门槛）
+    #
+    #   判据：`(Σ现有逐仓锁定保证金 + 本笔保证金) ÷ 账户净值 ≤ max_margin_ratio`
+    #     · 分子 = `acct.margin_used`（交易所 `totalPositionInitialMargin` 真值，开仓时锁定量，
+    #       与回测 `p.margin` 同口径 —— 见 `AccountState.margin_used` 的实测证据）；
+    #     · 本笔保证金 = `名义 ÷ 杠杆`（逐仓初始保证金的定义；`executor` 传的是**账户实际杠杆**
+    #       `positionRisk.leverage`，`intraday` 传的是该层 `lev`）；
+    #     · 分母 = `risk_equity`（账户净值 = 真实权益，**不是**被 `equity_cap` 截断的下单基数）
+    #       —— 与回测 `pf.equity(&marks)` 同公式。
+    #
+    #   🔴 **fail-closed 三处**：占用未提供/不可解释、净值不可用、**上限本身不可解释**
+    #      ⇒ 一律拒开仓（`R_MARGIN_UNKNOWN`），不"默认没超"、也不"跳过闸"。
+    #      （把 `max_margin_ratio<=0` 当"关闸"是**方向反了**：0 是本意最严的配置，
+    #        真按"跳过"实现就变成最松 ⇒ 假闸。`validate()` 也会把这种配置判红。）
+    #   🔴 **语义边界**：这是**开仓时刻的准入检查**，不是持仓期强制上限 ——
+    #      建仓后价格波动会把已用保证金推过 100%（回测实测峰值 112.84%）；
+    #      要"任何时刻 ≤X%"须有减仓/强平能力，本闸不做。正本 → `.agents/docs/实盘容器化.md`。
+    if not _finite(lim.max_margin_ratio) or lim.max_margin_ratio <= 0:
+        return Decision(False, R_MARGIN_UNKNOWN,
+                        f"保证金上限不可解释（max_margin_ratio={lim.max_margin_ratio!r}）"
+                        f"⇒ 拒开仓（不把它当「关闸」：0/负数/inf 都是坏配置，不是豁免）", snap)
+    mv = acct.margin_used
+    if mv is None or not _finite(mv) or float(mv) < 0:
+        return Decision(False, R_MARGIN_UNKNOWN,
+                        f"保证金占用不可判定（margin_used={mv!r}）⇒ 拒开仓"
+                        f"（fail-closed：读不到占用时继续下单是最危险的选项）", snap)
+    den = float(acct.risk_equity)
+    if not _finite(den) or den <= 0:
+        return Decision(False, R_MARGIN_UNKNOWN,
+                        f"账户净值不可用（risk_equity={den!r}）⇒ 无法判保证金占用 ⇒ 拒开仓",
+                        snap)
+    add_margin = float(intent.notional) / float(intent.leverage)
+    margin_after = float(mv) + add_margin
+    mcap = lim.max_margin_ratio * den
+    if margin_after > mcap + 1e-9:
+        return Decision(False, R_MARGIN,
+                        f"保证金占用 本笔后 {margin_after:.2f} > {lim.max_margin_ratio:g}×净值 "
+                        f"{mcap:.2f}（现有 {float(mv):.2f} + 本笔 {add_margin:.2f}）", snap)
+
     return Decision(True, "OK", "", snap)
 
 
@@ -524,6 +664,10 @@ class RoundGate:
 
     口径（与台账/报告对得上）：
     * 受理 ⇒ `gross_notional += signed_exposure(intent)`（**下限 0**：敞口不会变成负数）；
+    * 受理 ⇒ `margin_used += 名义/杠杆`，**只累加开仓**（`expo > 0`）；减仓释放的额度
+      **不给回**（释放量取决于原仓位的杠杆，本层拿不到 ⇒ 宁严勿松）；
+      `margin_used is None`（未接线的调用方）时**保持 None**，绝不写成 0
+      —— 写成 0 会让后续单误判"占用为 0"，那是假闸；
     * 受理 ⇒ `orders_today += 1`（减仓单同样算一笔真实订单；它本来就绕过笔数闸）；
     * 拒单 ⇒ 状态**不变**（拒单没发出去，不该占额度）。
     """
@@ -536,10 +680,17 @@ class RoundGate:
         d = evaluate(intent, self.state, self.limits)
         self.decisions.append(d)
         if d.ok:
-            gross = max(0.0, float(self.state.gross_notional or 0.0) + signed_exposure(intent))
-            self.state = replace(self.state,
-                                 gross_notional=gross,
-                                 orders_today=int(self.state.orders_today) + 1)
+            expo = signed_exposure(intent)
+            gross = max(0.0, float(self.state.gross_notional or 0.0) + expo)
+            new = replace(self.state,
+                          gross_notional=gross,
+                          orders_today=int(self.state.orders_today) + 1)
+            # 🔴 保证金占用**必须随单推进**（与 gross 同理，DEF-20261027-17 的原始事故形态：
+            #    轮初拍一次快照 ⇒ N 张单各自合法而合计越界）。
+            if expo > 0 and new.margin_used is not None:
+                new = replace(new, margin_used=float(new.margin_used)
+                              + float(intent.notional) / float(intent.leverage))
+            self.state = new
         return d
 
     # ── 只读视图（给报告/测试用，不改状态）──

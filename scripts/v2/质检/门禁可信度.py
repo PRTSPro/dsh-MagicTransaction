@@ -216,39 +216,121 @@ def load_gate_history(days: int):
 
 
 # ─────────────────────────────────────────────── G1 / G4
-def _is_full_run(argv) -> bool:
-    """只有**既不带 --fast 也不带 --only（以及将来的子集档旗标）**的运行才算「全量档」。
+#: 档位阶梯（覆盖判据用）：sec < dev < full。2026-11-03 新增（REQ-20261103-06 第②项）。
+TIER_RANK = {"sec": 1, "dev": 2, "full": 3}
 
-    🔴 2026-10-20 收严（门禁体系评估轮）：原先只判 `"--fast" not in argv` ⇒ **`--only` 单域
-    运行被当成全量覆盖**。日志实测：473 次门禁运行里 226 次带 `--only`，其中 40 次无 `--fast`
-    ⇒ 这 40 次只跑了 1~2 个域，却给 G1 记了"真覆盖"。这是**元判据自己的假绿通道**：
-    G1 存在的唯一理由就是回答"某域最近到底真跑过没有"，而它把"只跑了一个域"读成了"跑过全部"。
-    一旦将来有数据类域标 `fast=False`（现在只有 T1~T10），假绿会立刻放大成"数据域从未真跑却全绿"。
-    ⇒ 口径：**任何档位选择旗标在场 ⇒ 本次运行一律算子集档**（宁可低估覆盖，不可高估）。
-    这不是放宽：它只会让 G1 更容易判红（变严）。
+#: 每域**最小覆盖档**（由 `门禁.py::DOMAIN_CLASS` 派生，本模块**不存第二份真相**）：
+#:   struct → `--sec`（改文档/技能那一档就会跑到它）
+#:   code   → `--dev`（结构+代码档）
+#:   data / external / meta → `--full`（这几类在 `--sec`/`--dev` 档**被整类跳过** ⇒ 只有全量档会扫到）
+#: 判据一句话：**"这一域要被哪一档跑过一次，才算它真的验过"** —— 档位不再当"唯一凭据"。
+MIN_COVER_TIER = {"struct": "sec", "code": "dev", "data": "full",
+                  "external": "full", "meta": "full"}
+
+#: `--affect`/`--only` 定向运行的**等效档位**：它们**真的执行了该域**（所以对 sec/dev 级域算覆盖），
+#: 但**不是全量档** —— data/external/meta 类域仍需要一次真 `--full`（与 2026-10-20 收严同口径，
+#: 不拿"只跑了一两个域"冒充全域扫描）。
+EXPLICIT_RANK = TIER_RANK["dev"]
+
+
+def run_tier(argv) -> str:
+    """本次门禁运行属于哪一档 → `full` / `dev` / `sec` / `explicit` / `fast` / `unknown`。
+
+    🔴 2026-11-03（REQ-20261103-06 第②项）：旧实现 `_is_full_run` 只排除
+    `--fast/--only/--affect/--sec`，**漏了 `--dev`** ⇒ `--dev`（46 域，跳过 data/external/meta）
+    被记成"全量档覆盖"。当时**无实害**（唯一 `fast=False` 的域是 data 类的 T1~T10，`--dev` 根本不跑它），
+    属**潜伏假绿**；但一旦有 data/code 类域被要求"需全量"，`--dev` 就会替它冒充覆盖。
+    现在改为**每域最小覆盖档**（`MIN_COVER_TIER` + `covers()`），档位只回答"这次扫到了哪一类"。
     """
-    a = list(argv or [])
-    return not any(x in a for x in ("--fast", "--only", "--affect", "--sec"))
+    a = [str(x) for x in (argv or [])]
+    if "--full" in a:
+        return "full"
+    if "--dev" in a:
+        return "dev"
+    if "--sec" in a:
+        return "sec"
+    if "--affect" in a or "--only" in a:
+        return "explicit"
+    if "--fast" in a:
+        return "fast"
+    if not a:
+        return "full"          # 2026-11-03 前的"无旗标 = 全量"历史口径（旧日志就是这种）
+    return "unknown"
 
 
-def judge_coverage(gates, runs, days, fresh_gates=None):
-    """→ (rows, fails, warns, n_full, n_all)。只有全量档运行才算"真覆盖"。
+def covers(tier: str, cls: str) -> bool:
+    """这一档是否**算作** `cls` 类域的真覆盖（该域需要的档位见 `MIN_COVER_TIER`）。
 
+    · `--fast` / `unknown` 一律不算 —— `--fast` 是"≈全量但跳过 T1~T10"的历史旗标，它从来不是
+      全量档（2026-10-20 起就这么判）；`unknown` = 认不出的 argv（探针/坏记录），不许猜。
+    · `explicit`（`--affect`/`--only`）按 dev 级算：真执行了该域，但不是全域扫描。
+    """
+    need = MIN_COVER_TIER.get(cls, "full")
+    if tier == "explicit":
+        return EXPLICIT_RANK >= TIER_RANK[need]
+    if tier in ("fast", "unknown"):
+        return False
+    return TIER_RANK.get(tier, 0) >= TIER_RANK[need]
+
+
+def _is_full_run(argv) -> bool:
+    """历史接口（保留给旧调用/文档）：等价于 `run_tier(argv) == "full"`。
+
+    ⚠️ 2026-11-03 起**它不再是覆盖判据**（覆盖按 `covers()` 逐域判）；`--dev` 现在正确地
+    返回 False（旧实现返回 True = 潜伏假绿，见 `run_tier` docstring）。
+    """
+    return run_tier(argv) == "full"
+
+
+def load_domain_class() -> dict:
+    """从 `门禁.py::DOMAIN_CLASS` 读「域 → struct/code/data/external/meta」（AST 解析，不 import）。
+
+    为什么不用第二张表：`门禁.py` 的 `DOMAIN_CLASS` 是分档的**唯一真相**（缺一即 I5 判红），
+    这里抄一份必然漂移 —— 同 `load_gates()` 的理由。
+    """
+    import ast as _ast
+
+    try:
+        tree = _ast.parse(GATE_SRC.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return {}
+    for n in tree.body:
+        tg = n.targets if isinstance(n, _ast.Assign) else (
+            [n.target] if isinstance(n, _ast.AnnAssign) else [])
+        if not any(getattr(t, "id", None) == "DOMAIN_CLASS" for t in tg):
+            continue
+        try:
+            v = _ast.literal_eval(n.value)
+        except (ValueError, SyntaxError):
+            return {}
+        return {str(k): str(x) for k, x in v.items()} if isinstance(v, dict) else {}
+    return {}
+
+
+def judge_coverage(gates, runs, days, fresh_gates=None, classes=None):
+    """→ (rows, fails, warns, n_full, n_all)。**只有满足该域最小覆盖档的运行才算"真覆盖"**。
+
+    `classes`：`{域名: struct|code|data|external|meta}`（缺省 = `load_domain_class()` 的结果；
+    自检用合成表注入）。**没给分档信息时退回旧口径**（`fast=False` 才要求全量），
+    这样合成夹具与历史调用行为不变 —— 但**真实运行一律带 classes**，不靠 `fast` 当代理。
     `fresh_gates`：None = 自动判定（门禁 GATES 在上次运行后被改过 ⇒ 新域宽限）；
     自检里显式传 True/False 以便两个方向都断言。
     """
+    cls_of = classes if classes is not None else load_domain_class()
     cov = {}
     for r in runs:
-        full = _is_full_run(r["argv"])        # 2026-10-20：--only 也算子集档（见 _is_full_run）
+        tier = run_tier(r["argv"])
         for d in r["doms"]:
-            c = cov.setdefault(d["name"], {"runs": 0, "full": 0, "rcs": [], "last": None})
+            c = cov.setdefault(d["name"], {"runs": 0, "full": 0, "rcs": [], "last": None,
+                                           "tiers": {}})
             c["runs"] += 1
-            if full:
+            c["tiers"][tier] = c["tiers"].get(tier, 0) + 1
+            if covers(tier, cls_of.get(d["name"], "full")):
                 c["full"] += 1
             c["rcs"].append(d["rc"])
             c["last"] = r["date"]
     rows, fails, warns = [], [], []
-    full_runs = [r for r in runs if _is_full_run(r["argv"])]
+    full_runs = [r for r in runs if run_tier(r["argv"]) == "full"]
     # 「新域宽限」：门禁.py 的 GATES 被改过之后还没跑过 ⇒ 该域"从未出现"是**必然**的，
     # 不是缺陷（2026-10-14 首跑就撞上：新加的两条域自己判自己"从未跑过" = 假红）。
     gate_mtime = datetime.fromtimestamp(GATE_SRC.stat().st_mtime)
@@ -270,12 +352,20 @@ def judge_coverage(gates, runs, days, fresh_gates=None):
         elif n_all == 0:
             fails.append(f"G1 {g['name']}：最近 {days} 天**从未**在任何门禁运行里出现")
             flag = "✗ 从未跑过"
-        elif n_full == 0 and not g["fast"]:
-            # 只有 fast=False 的域才有"必须靠全量档才跑到"的问题；fast=True 的域在 --fast 档
-            # 本来就会跑 ⇒ 出现即算覆盖（2026-10-14 首跑误报过「原始层质检（自检）」这类域）。
-            fails.append(f"G1 {g['name']}：最近 {days} 天只在 --fast/子集档（--only 等）运行过 —— "
-                         f"该域标着 fast=False，却没有任何一次全量门禁覆盖它（等于从未真跑）")
-            flag = "✗ 仅 --fast 档"
+        elif n_full == 0 and cls_of.get(g["name"]) is None:
+            # 没有分档信息（合成夹具 / 旧调用）⇒ 退回旧口径：只有 fast=False 的域才要求"全量覆盖"。
+            if not g["fast"]:
+                fails.append(f"G1 {g['name']}：最近 {days} 天只在 --fast/子集档（--only 等）运行过 —— "
+                             f"该域标着 fast=False，却没有任何一次全量门禁覆盖它（等于从未真跑）")
+                flag = "✗ 仅 --fast 档"
+        elif n_full == 0:
+            _cls = cls_of.get(g["name"], "?")
+            _need = MIN_COVER_TIER.get(_cls, "full")
+            _seen = "、".join(f"{k}×{v}" for k, v in sorted((c.get("tiers") or {}).items())) or "—"
+            fails.append(f"G1 {g['name']}：最近 {days} 天**没有一次 `--{_need}` 档覆盖**"
+                         f"（class={_cls} ⇒ 该域的最小覆盖档是 `--{_need}`；"
+                         f"窗口内出现过 {n_all} 次，档位分布 {_seen}）")
+            flag = f"✗ 无 {_need} 档"
         # G4 只报**真信号**：连续红（训练人忽略告警）。
         # ⚠️ 不再把"自检域全绿"当假绿嫌疑 —— 自检域本来就不检查数据、全绿是设计使然，
         #    那类空转风险由 G2 单独承担（2026-10-14 首跑：G4 报了 5 条"只跑自检的全绿"=纯噪音，
@@ -425,6 +515,50 @@ def _selftest():
     chk("G1 新域宽限 ⇒ 不判红（只 WARN）", not fails and bool(warns),
         (warns[0][:50] if warns else "无 WARN"))
 
+    # 🔴 2026-11-03（REQ-20261103-06 第②项）：**覆盖判据与档位解耦** —— 每域按 `MIN_COVER_TIER`
+    #    判"这一档算不算覆盖"，不再拿"这次跑没跑全量"当唯一凭据。下面 6 例各自能红：
+    #    · 把 `--dev` 重新当全量（旧 `_is_full_run` 口径）⇒ G1e 绿 ⇒ 判红；
+    #    · 把 data 类的最小覆盖档从 full 降到 dev ⇒ G1e 也会绿 ⇒ 判红；
+    #    · 把 `--affect` 也算 full 级 ⇒ G1h 绿 ⇒ 判红。
+    _cls = {"X域": "struct", "Y域": "code", "Z域": "data"}
+    _g3 = [{"name": n, "entry": n[0].lower(), "argv": ["x.py"], "why": "", "fast": True,
+            "self_only": False} for n in ("X域", "Y域", "Z域")]
+
+    def _mk(argv, names):
+        return [{"file": "f", "date": date(2026, 11, 3), "argv": argv,
+                 "doms": [{"name": n, "rc": 0, "warn": False, "skip": False} for n in names]}]
+
+    # 夹具：一次 `--dev`（跑 struct+code）+ 一次 `--affect`（定向跑 data 域 = 真跑了，但不是全量）
+    _runs_dev = _mk(["--dev"], ["X域", "Y域"]) + _mk(["--affect", "p"], ["Z域"])
+    _, f, _, nf, _ = judge_coverage(_g3, _runs_dev, 30, fresh_gates=False, classes=_cls)
+    chk("G1e 只跑 `--dev` + `--affect` ⇒ data 域必须报「没有一次 full 档覆盖」"
+        "（旧口径会把 --dev 记成全量 ⇒ 这里会绿）",
+        bool(f) and any("Z域" in x and "full" in x for x in f), str(f)[:120])
+    chk("G1f 同一批运行 ⇒ struct/code 域算覆盖（不误报）",
+        not any("X域" in x or "Y域" in x for x in f), str(f)[:120])
+    # G1e2 **专钉旧口径的假绿**：把 data 域硬塞进 `--dev` 运行（现实里 `--dev` 会整类跳过它，
+    #   所以这是合成夹具）。旧 `_is_full_run` 正是这样把 `--dev` 记成"全量覆盖"⇒ 这里会绿。
+    _, f, _, _, _ = judge_coverage(_g3, _mk(["--dev"], ["X域", "Y域", "Z域"]), 30,
+                                   fresh_gates=False, classes=_cls)
+    chk("G1e2 data 域只在 `--dev` 里出现 ⇒ 仍判「没有一次 full 档覆盖」（钉死旧口径的假绿）",
+        bool(f) and any("Z域" in x and "full" in x for x in f), str(f)[:120])
+    _, f, _, nf, _ = judge_coverage(_g3, _mk(["--full", "--yes"], ["X域", "Y域", "Z域"]), 30,
+                                    fresh_gates=False, classes=_cls)
+    chk("G1g 真 `--full` 档 ⇒ 三类域都算覆盖，且全量档计数=1", not f and nf == 1, str((f, nf))[:120])
+    _, f, _, _, _ = judge_coverage(_g3, _mk(["--affect", "p"], ["Z域"]), 30,
+                                   fresh_gates=False, classes=_cls)
+    chk("G1h `--affect` 定向跑 data 域 ⇒ **不冒充** full 级覆盖（同 2026-10-20 收严口径）",
+        bool(f) and any("Z域" in x for x in f), str(f)[:120])
+    _, f, _, _, _ = judge_coverage(_g3, _mk(["--affect", "p"], ["Y域"]), 30,
+                                   fresh_gates=False, classes=_cls)
+    chk("G1i `--affect` 定向跑 code 域 ⇒ 算覆盖（真执行了它，不再误报'只在子集档'）",
+        not any("Y域" in x for x in f), str(f)[:120])
+    _t = [run_tier([]), run_tier(["--full", "--yes"]), run_tier(["--dev"]),
+          run_tier(["--sec"]), run_tier(["--affect", "p"]), run_tier(["--only", "x"]),
+          run_tier(["--fast"])]
+    chk("G1j 档位识别：[]=full / --full / --dev / --sec / --affect|--only=explicit / --fast",
+        _t == ["full", "full", "dev", "sec", "explicit", "explicit", "fast"], str(_t))
+
     # G2：同一脚本只有 --self-test 档 ⇒ WARN
     rows, fails, warns = judge_selfonly(
         [{"name": "Y域", "entry": "y", "argv": ["y.py", "--self-test"], "why": "",
@@ -504,19 +638,22 @@ def main() -> int:
     runs = load_gate_history(a.days)
     out(f"  事实源：门禁 GATES {len(gates)} 域 · logs\\ 里 {len(runs)} 次门禁运行（近 {a.days} 天）")
 
-    rows, f1, w1, n_full, n_all = judge_coverage(gates, runs, a.days)
+    rows, f1, w1, n_full, n_all = judge_coverage(gates, runs, a.days,
+                                                 classes=load_domain_class())
     out("")
-    out("  ── G1 覆盖度（非 --fast 才算真覆盖）──")
+    out("  ── G1 覆盖度（**每域最小覆盖档**：struct→--sec / code→--dev / data|external|meta→--full；"
+        "`--fast` 档不算全量覆盖）──")
     out("    %-26s %5s %6s %-12s %s" % ("域", "次数", "全量档", "最后一次", "近5次rc"))
     for name, na, nf, last, rcs, flag in rows:
         out("    %-26s %5d %6d %-12s %s %s" % (name[:24], na, nf, last,
                                                "".join(str(r) if r is not None else "?" for r in rcs), flag))
-    out(f"    ⇒ 近 {a.days} 天门禁共 {n_all} 次，其中**全量档 {n_full} 次**")
+    out(f"    ⇒ 近 {a.days} 天门禁共 {n_all} 次，其中**全量档 {n_full} 次**"
+        f"（全量档 = `--full`；`--dev`/`--sec`/`--affect`/`--only`/`--fast` 一律单列，见 `run_tier`）")
 
     # 日更闭环缺口（只报事实，不判 FAIL）：日更收尾跑的是 --fast，跳过的正是 fast=False 的那批域。
     # 「日更是否必须覆盖它们」属"定义什么算合格"（老板 2026-10-14 标准 ①），故此处只列出让缺口可见。
     skipped = [g["name"] for g in gates if not g["fast"]]
-    last_full = max((r["date"] for r in runs if "--fast" not in r["argv"]), default=None)
+    last_full = max((r["date"] for r in runs if run_tier(r["argv"]) == "full"), default=None)
     out(f"    ⇒ 日更档（--fast）会跳过 {len(skipped)} 个 fast=False 的域：{', '.join(skipped)}")
     out(f"    ⇒ 最近一次**全量档**门禁：{last_full.isoformat() if last_full else '（近期没有）'}"
         f"  ← 上述域只有全量档或独立调用才会真跑")

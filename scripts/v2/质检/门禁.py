@@ -8,11 +8,23 @@ r"""全项目统一门禁（2026-10-01 全项目 review #28 新增）
 **本脚本**：把各域的门禁串成**一条命令**，逐域给结论与退出码，任一硬失败即整体 rc=1。
 判据全部复用既有脚本（不重造口径），只是补齐"统一入口 + 退出码"。
 
-用法：
-    python scripts\v2\质检\门禁.py              # 全部（数据层 T1~T10 约 3~5 分钟）
-    python scripts\v2\质检\门禁.py --fast       # 跳过数据层全量质检（仅结构/契约/测试类，约 1 分钟）
-    python scripts\v2\质检\门禁.py --json
-退出码：0 全过 / 1 有域失败 / 2 bad_args / **4 有域「未跑完」（rc=4 PARTIAL，不是失败）**
+用法（🔴 **2026-11-03 起：无旗标不再等于全量**，老板令「改到哪个就跑哪个」）：
+    python scripts\v2\质检\门禁.py --affect <改动路径> [更多路径...]   # ★ 默认档（≈1 min）
+    python scripts\v2\质检\门禁.py --sec                    # 只改文档/技能/预设（秒级~1min）
+    python scripts\v2\质检\门禁.py --dev                    # 改了代码（结构+代码档）
+    python scripts\v2\质检\门禁.py --only <域名子串>          # 只跑某个域（如 --only 复盘域）
+    python scripts\v2\质检\门禁.py --full --yes             # 全量（交付/验收唯一有效档，**必须显式确认**）
+    python scripts\v2\质检\门禁.py --dry-run --full         # 只看计划与预估耗时，一个域都不跑
+    python scripts\v2\质检\门禁.py --status                 # 只看各域上次真跑台账（不跑域）
+    python scripts\v2\质检\门禁.py --json ...               # 机器接口（envelope schema=1）
+  · **无档位 ⇒ 拒绝执行（rc=2）**：打印中文警告 + 正确用法，**不启动任何域**，
+    **不许静默降级成 --dev/--sec**（降级 = 该跑的域没跑 = 假绿，比浪费更糟）。
+  · **全量必须显式**：`--full` + 确认凭据（`--yes`，或 tty 下交互输入 yes）；
+    **非 tty 且没有 --yes ⇒ fail-closed 拒绝**（"问不出来就当同意"是事故）。
+  · `--fast` 是**历史旗标**（只跳 T1~T10 ≈ 全量），单独给同样被拒；只能跟档位一起用
+    （日更配方 ⑩d = `--full --yes --fast`，因为 ⑩a 已单独跑过 T1~T10）。
+退出码：0 全过 / 1 有域失败 / 2 bad_args（含「没给档位」「--full 未确认」「--affect 路径无效」）
+         / **4 有域「未跑完」（rc=4 PARTIAL，不是失败）**
          —— 4 是 2026-10-27 新增的一档（DEF-20261026-23 ②）：把「没跑完」与「失败」分开，
          **不返回 0**（只做三成不许报成功），也**不把失败降级成 4**（失败仍 1）。
 """
@@ -1276,9 +1288,109 @@ CLASS_SETS = {
 }
 
 
+# ── 入口档位（2026-11-03 老板令：「改到哪个就跑哪个」，无旗标**不再默认全量**）───────────
+# 老板原话（2026-11-03）：「把全量门禁给我拆了，或者把它的流程藏深一点。以后想跑全量门禁时，
+#   先给一个警告，询问是否确定要跑全量门禁。正常情况下工作流想要跑门禁，就得给我改到哪个，
+#   就跑哪个门禁。莫名其妙的跑全量门禁，浪费性能，浪费时间。」
+#
+# 旧口径（2026-10-30 B1 分档之后仍留着）：**无旗标 = 全量 76 域 / ~33 分钟** ⇒ 随手一条
+#   `门禁.py` 就把全仓算一遍（实测 7 天 61 次真跑里绝大多数与本次改动无因果关系）。
+# 新口径（**只改入口与摩擦，一个域的判据、一个档的域集都不许变**）：
+#   · 无档位 ⇒ 拒绝（rc=2）+ 中文警告 + 正确用法；**不启动任何域**；
+#   · 全量 ⇒ 必须 `--full`，且要确认凭据（`--yes` 或 tty 交互）；**非 tty 无 --yes ⇒ fail-closed**；
+#   · `--affect` / `--sec` / `--dev` / `--only` 语义与域集不变（域数一律现算，不写死）。
+#   · 逃生阀 `ADATA_GATE_ALLOW_FULL=1`：只在「`--full`/`--yes` 入口本身坏了」时用来跑全量
+#     （判据/域集不变，仍然显式）；平时不许用，也不许写进任何自动化。
 def _class_of(name: str) -> str:
     """域名 → 分档；未登记返回 `"unknown"`（由 I5 判红，不静默当成某一类）。"""
     return DOMAIN_CLASS.get(name, "unknown")
+
+
+def resolve_tier(*, sec: bool = False, dev: bool = False, full: bool = False,
+                 affect=None, only=None) -> 'tuple[str | None, str]':
+    """入口 → `(档位, 错误说明)`；错误非空 ⇒ bad_args（rc=2）。**纯函数，自检直接喂 argv 形态。**
+
+    🔴 这条函数就是「无旗标不再默认全量」的唯一实现点（自检 ⑨ 钉住它）：
+    旧实现把「没有档位」当成「全量」（`_kinds = None` ⇒ 一个域都不筛），现在**必须报错**。
+    """
+    groups = [g for g in (affect or ()) if g]
+    if sec and dev:
+        return None, "--sec 与 --dev 互斥（--sec = 结构档；--dev = 结构+代码档）"
+    if groups and (sec or dev or full):
+        return None, "--affect 与 --sec/--dev/--full 互斥（--affect 自己就决定了跑哪些域）"
+    if full and (sec or dev):
+        return None, "--full 与 --sec/--dev 互斥（--full = 全部域；要窄档请只给一个）"
+    if groups:
+        return "affect", ""
+    if sec:
+        return "sec", ""
+    if dev:
+        return "dev", ""
+    if full:
+        return "full", ""
+    if only is not None and str(only).strip():
+        return "only", ""
+    return None, "没给档位"
+
+
+def flatten_affect(groups) -> 'list[str]':
+    r"""`--affect a b c` 与 `--affect a --affect b` 都压成一条列表（2026-11-03 修）。
+
+    🔴 修的现场（前几单队友实测）：旧写法 `nargs="+"` 下**重复给 `--affect` 只保留最后一组** ——
+    `--affect A --affect B` 打印「影响面：1 条路径」，A 的改动被静默漏跑。
+    修法 = `action="append"` + 本函数压平（两种写法都支持，自检 ⑩ 钉住）。
+    """
+    out: list[str] = []
+    for g in groups or ():
+        for x in (g if isinstance(g, (list, tuple)) else [g]):
+            out.append(str(x))
+    return out
+
+
+def affect_path_errors(paths) -> 'list[str]':
+    """`--affect` 的路径必须**非空且真实存在** —— 否则 fail-closed（2026-11-03）。
+
+    为什么不许放行：不存在的路径既可能是拼错（影响面算错却照样"绿"），
+    也可能被当成「没有影响」直接放行 —— 两种都是假绿。已删除/未跟踪的文件请显式 `--only`。
+    """
+    errs: list[str] = []
+    for p in paths:
+        s = str(p or "").strip()
+        if not s:
+            errs.append("（空路径）")
+            continue
+        ap = Path(s)
+        if not ap.is_absolute():
+            ap = ROOT / s
+        if not ap.exists():
+            errs.append(f"{s}（不存在）")
+    return errs
+
+
+def confirm_full(yes: bool, ask=None, tty=None) -> 'tuple[bool, str]':
+    """全量档的确认凭据 → `(通过?, 凭据说明)`。**非 tty 且没有 --yes ⇒ 拒绝**（fail-closed）。
+
+    "问不出来就当同意"是本仓最忌讳的形态（无人值守脚本会静默跑全量）——
+    所以 tty 判定用 stdin **与** stdout 同时为 tty，且输入必须明确是 yes。
+    `tty` 形参只给自检用（显式注入，免得自检在交互终端里真去 `input()` 挂住）。
+    """
+    if yes or os.environ.get("ADATA_GATE_ALLOW_FULL") == "1":
+        return True, ("--yes" if yes else "ADATA_GATE_ALLOW_FULL=1（逃生阀）")
+    if tty is None:
+        try:
+            tty = bool(sys.stdin.isatty()) and bool(sys.stdout.isatty())
+        except Exception:                               # noqa: BLE001
+            tty = False
+    if not tty:
+        return False, "非 tty（问不出来）且没给 --yes"
+    _ask = ask or input
+    try:
+        ans = _ask(f"⚠️ 即将跑**全量**门禁（全部 {len(GATES)} 个域）。确定要跑？输入 yes 继续：")
+    except (EOFError, KeyboardInterrupt):
+        return False, "交互确认被中断/无输入"
+    if str(ans).strip().lower() in ("yes", "y", "是"):
+        return True, "tty 交互确认"
+    return False, f"tty 交互确认被拒（输入 {str(ans).strip()[:20]!r}）"
 
 
 def _domains_by_class(kinds) -> 'list[str]':
@@ -1337,6 +1449,14 @@ DOMAIN_INPUTS: dict = {
     #    登记后：改任何技能 ⇒ 命中「技能体检」域（外加 `--sec` 里的文本完整性/必驻层等仍要自己跑）。
     "技能体检": [".agents/skills"],
     "策略层测试": ["apps/strategy", "apps/strategy_rs/src", "crates"],
+    # 🔴 2026-11-03（判据变严，Lead 授权）：**新增源码文件写死盘符在 `--affect` 档完全看不见** ——
+    #    实测 `门禁.py --affect apps/strategy/trade_review.py` 只命中「策略层测试」+「策略契约」，
+    #    「跨盘一致性」（D1/D2 判"除 路径.py 外新增硬编码根字面量即红"）**没被扫到**，
+    #    只有全量/`--dev` 才抓得到。该域的扫描面本来就是 `LITERAL_SCAN_DIRS = ("scripts","apps")`
+    #    （含 .py 与 .rs）⇒ 输入面必须与扫描面**同宽**，否则"改了没人复核"。
+    #    ⚠️ 这是**变严**（多跑一个秒级静态域），不放宽任何判据；`scripts/md_tools`、`apps/*` 的 .rs
+    #    与 .py 一律命中。
+    "跨盘一致性": ["apps", "scripts"],
     # 🔴 2026-11-01：`.agents/docs/策略层契约.md` 是「策略契约」域的**口径正本**，此前没登记输入面
     #    ⇒ `--affect` 改它直接 rc=4（fail-closed 拒绝，不猜）。现场：本晚在 §10 落「分配资金/场口口径」
     #    （老板 2026-10-31 令）却跑不到该域 —— 与 2026-10-31 给「复盘域」补登记同一形态的病。
@@ -1344,7 +1464,12 @@ DOMAIN_INPUTS: dict = {
               # 🔴 2026-11-02（交易口径统一 P1）：`.agents/docs/交易口径统一.md` 是**术语与公式的
               #    唯一正本**（老板令"全部统一到交易所口径"），引擎里 `BookSeries` 的口径、报告四行读数、
               #    以及后续 P2~P5 的迁移都以它为准 ⇒ 改它必须触发「策略契约」域，否则"改了正本没人复核"。
-              ".agents/docs/交易口径统一.md"],
+              ".agents/docs/交易口径统一.md",
+              # 🔴 2026-11-03（REQ-20261103-04 第 2 波）：**产物口径与回合层口径的两份正本也没有输入面** ——
+              #    实测 `--affect .agents/docs/回测产物规范.md` / `交易复盘口径.md` 直接 fail-closed
+              #    （"3 条改动路径没有任何域登记输入面"）。这两份文档规定 run 产物怎么读、回合层怎么算，
+              #    改它们等于改契约 ⇒ 登记到本域（同 交易口径统一.md 的理由）。
+              ".agents/docs/回测产物规范.md", ".agents/docs/交易复盘口径.md"],
     "实盘测试（快档）": ["apps/live"],
     "加密实盘测试（快档）": ["apps/live_crypto"],
     "加密容器健康（live_core）": ["apps/live_core"],
@@ -1376,7 +1501,10 @@ DOMAIN_INPUTS: dict = {
     #    它由 `CLI注册表.py` 登记为 data 域命令，故必须进「CLI 契约」输入面（改它要跑 CLI 契约域）。
     #    `CLI 注册表` 域判"注册表 ↔ 文件双向一致" ⇒ 新增脚本 + 注册行同样要能触发它。
     "CLI 契约": ["scripts/v2/adata.py", "scripts/v2/CLI注册表.py",
-               "scripts/v2/沟通台账.py", ".agents/docs/CLI接口规范.md"],
+               "scripts/v2/沟通台账.py", ".agents/docs/CLI接口规范.md",
+               # 🔴 2026-11-03：`CLI清单.md` 是 `CLI体检.py --write-doc` 的**产物**，也是 F1~F15/W-Rule
+               #    的对外解释面（`--check-doc` 逐字节比对它）⇒ 它变了必须重跑本域，否则"清单改了没人验"。
+               ".agents/docs/CLI清单.md"],
     "CLI 注册表": ["scripts/v2/CLI注册表.py", "scripts/v2/沟通台账.py"],
     "因子域": ["scripts/md_tools/src/alpha", "apps/strategy/examples"],
     "因子统计": ["scripts/md_tools/src/alpha"],
@@ -1624,6 +1752,60 @@ def _self_test(verbose: bool = False) -> list:
     chk("⑦d **全量档 + 声明轻档 ⇒ 仍用完整**（交付档覆盖不减）",
         pick_argv(_g6, False) == ["full"], pick_argv(_g6, False))
 
+    # ⑨ 入口档位（2026-11-03 老板令：「改到哪个就跑哪个」）—— **无旗标不再等于全量**。
+    #    🔴 这组就是"能变红的自证"：谁把 `main` 的默认改回全量（或把 `_tier is None` 当 full），
+    #       ⑨ 立刻红；谁把 `--affect` 的多路径改回单组，⑩b 立刻红。
+    _t, _e = resolve_tier()
+    chk("⑨ 无档位 ⇒ 拒绝（不许默认跑全量）", _t is None and "没给档位" in _e, (_t, _e))
+    _t, _e = resolve_tier(full=True)
+    chk("⑨b `--full` ⇒ full（全量仍可跑，只是必须显式）", _t == "full" and not _e, (_t, _e))
+    _t, _e = resolve_tier(sec=True, dev=True)
+    chk("⑨c `--sec` 与 `--dev` 互斥", _t is None and "互斥" in _e, (_t, _e))
+    _t, _e = resolve_tier(full=True, dev=True)
+    chk("⑨d `--full` 与 `--dev` 互斥", _t is None and "互斥" in _e, (_t, _e))
+    _t, _e = resolve_tier(full=True, affect=[["scripts/v2/质检/门禁.py"]])
+    chk("⑨e `--affect` 与 `--full` 互斥（影响面自己就决定跑哪些域）",
+        _t is None and "互斥" in _e, (_t, _e))
+    _t, _e = resolve_tier(affect=[["scripts/v2/质检/门禁.py"]])
+    chk("⑨f `--affect` ⇒ affect（★ 默认档）", _t == "affect" and not _e, (_t, _e))
+    _t, _e = resolve_tier(only="复盘域")
+    chk("⑨g `--only` ⇒ only（单域仍需可用：03:00 复盘任务靠它）", _t == "only" and not _e, (_t, _e))
+
+    # ⑩ `--affect` 多路径（2026-11-03 修）：**每条都要进影响面**，空/不存在路径 fail-closed。
+    _ap = _build_parser()
+    _pa = _ap.parse_args(["--affect", "a.py", "b.py", "c.py"])
+    chk("⑩ `--affect a b c` ⇒ 3 条路径", len(flatten_affect(_pa.affect)) == 3, flatten_affect(_pa.affect))
+    _pa = _ap.parse_args(["--affect", "a.py", "--affect", "b.py", "c.py"])
+    chk("⑩b 重复给 `--affect` ⇒ 两组都生效（旧写法只留最后一组 = 静默漏跑）",
+        flatten_affect(_pa.affect) == ["a.py", "b.py", "c.py"], flatten_affect(_pa.affect))
+    _pa = _ap.parse_args(["--full", "--yes"])
+    chk("⑩c `--full --yes` ⇒ 解析成功且 full/yes 都为真", _pa.full and _pa.yes, (_pa.full, _pa.yes))
+    _pa = _ap.parse_args(["--fast"])
+    _t, _e = resolve_tier(sec=_pa.sec, dev=_pa.dev, full=_pa.full, affect=_pa.affect, only=_pa.only)
+    chk("⑩d `--fast` 单独给 ⇒ 仍算无档位（历史旗标 ≈ 全量，必须被拒）", _t is None, (_t, _e))
+    _bad = affect_path_errors(["", "  ", "_state/__no_such_affect_path__.py"])
+    chk("⑩e `--affect` 空路径/不存在路径 ⇒ 一律报错（fail-closed，不当'没有影响'）",
+        len(_bad) == 3, _bad)
+    chk("⑩f `--affect` 真实存在路径 ⇒ 不报错",
+        affect_path_errors([str(Path(__file__).resolve())]) == [], "")
+    # ⚠️ 逃生阀 `ADATA_GATE_ALLOW_FULL=1` 会让 `confirm_full` 一律通过 ⇒ 自检期间先摘掉它，
+    #    否则"开着逃生阀跑自检"会得到假红（自检不许被环境变量污染）。
+    _env_full = os.environ.pop("ADATA_GATE_ALLOW_FULL", None)
+    try:
+        chk("⑩g 非 tty 且无 `--yes` ⇒ 拒绝（问不出来不当同意）",
+            confirm_full(False, tty=False) == (False, "非 tty（问不出来）且没给 --yes"),
+            confirm_full(False, tty=False))
+        chk("⑩h tty 下答 no ⇒ 拒绝；答 yes ⇒ 通过",
+            confirm_full(False, ask=lambda _q: "no", tty=True)[0] is False
+            and confirm_full(False, ask=lambda _q: "yes", tty=True)[0] is True,
+            (confirm_full(False, ask=lambda _q: "no", tty=True),
+             confirm_full(False, ask=lambda _q: "yes", tty=True)))
+        chk("⑩i `--yes` ⇒ 直接通过（无人值守脚本的唯一合法全量入口）",
+            confirm_full(True)[0] is True, confirm_full(True))
+    finally:
+        if _env_full is not None:
+            os.environ["ADATA_GATE_ALLOW_FULL"] = _env_full
+
     # ⑧ `ok=false` 但 `rc=0`（域自报"判据不干净、但我选择不拦人"）⇒ 标 WARN，**不判红**（B2 补）
     _r, _v, _w, _s, _n = decide_verdict(0, {}, False, False, env_ok=False)
     chk("⑧ rc=0 + ok=false + 无 verdict ⇒ 标 WARN（判读列必须看得见）",
@@ -1687,8 +1869,12 @@ def _cost_hints(days: int = 3) -> dict:
     return {k: _st.median(v) for k, v in per.items() if v}
 
 
-def _print_plan(picked, skipped: dict, as_json: bool = False) -> int:
-    """`--dry-run`：只打印「这一档会跑什么 + 预估耗时」，**一个域都不跑**（B1，2026-10-30）。"""
+def _print_plan(picked, skipped: dict, as_json: bool = False, tier: str = "") -> int:
+    """`--dry-run`：只打印「这一档会跑什么 + 预估耗时」，**一个域都不跑**（B1，2026-10-30）。
+
+    `tier` 只用于**显示**（`--dry-run --full` / `--dry-run --affect P` 一眼看清是哪一档）；
+    它不参与选域 —— 选域在 `main` 里由 `resolve_tier` 决定（唯一真相）。
+    """
     days = 3
     hints = _cost_hints(days)
     names_run = {p[0] for p in picked}
@@ -1705,7 +1891,8 @@ def _print_plan(picked, skipped: dict, as_json: bool = False) -> int:
         v[0 if g[0] in names_run else 1] += 1
     if as_json:
         print(json.dumps({"schema": 1, "ok": True, "command": "门禁 --dry-run",
-                          "data": {"will_run": len(picked),
+                          "data": {"tier": tier or None,
+                                   "will_run": len(picked),
                                    "est_seconds": round(tot, 1),
                                    "est_minutes": round(tot / 60, 1),
                                    "cost_unknown": n_unk,
@@ -1714,7 +1901,7 @@ def _print_plan(picked, skipped: dict, as_json: bool = False) -> int:
                                                 for k, v in by_cls.items()},
                                    "skipped": skipped, "domains": rows}}, ensure_ascii=False))
         return 0
-    print(f"计划（--dry-run，**不跑任何域**）：将跑 {len(picked)} 个域，"
+    print(f"计划（--dry-run，档位={tier or '（无）'}，**不跑任何域**）：将跑 {len(picked)} 个域，"
           f"按最近 {days} 天 p50 预估约 {tot / 60:.1f} 分钟"
           + (f"（{n_unk} 个域无历史读数，未计入）" if n_unk else ""))
     print(f"{'档':<10}{'跑':>4}{'跳过':>6}")
@@ -1799,7 +1986,13 @@ def _print_status(days: int, as_json: bool) -> int:
     #    这正是本仓反复踩的"假绿比漏报更伤"。阈值取 40（实测完整档 45~64 域，卡在中间留余量）。
     full_ids = {rid for rid, r in runs.items()
                 if len(r["doms"]) >= 40
-                and not any(x in r["argv"] for x in ("--fast", "--only", "--affect", "--sec"))}
+                and not any(x in r["argv"] for x in ("--fast", "--only", "--affect", "--sec",
+                                                     # 🔴 2026-11-03：`--dev`（46 域）**不是全量档** ——
+                                                     #    旧口径漏了它 ⇒ 一条 `--dev` 运行会被记成
+                                                     #    "上次全量绿"（46≥40 且无子集旗标），
+                                                     #    而它跳过的正是 data/external/meta 那 30 个域。
+                                                     #    与「门禁可信度」G1 的 `run_tier()` 同口径。
+                                                     "--dev"))}
     green_full = {rid for rid in full_ids
                   if all(rc == 0 for rc, _ in runs[rid]["doms"].values())}
     # 「不是全绿，但**没有真失败**」= 有域报 4(PARTIAL 未跑完)。单列出来是为了让
@@ -2027,36 +2220,113 @@ if not _IS_PROBE:
 # 本脚本退出码统一由 _LOG.run(main) 落账（见文件末），逐域结构化事件见下方 gate.domain
 
 
-def main() -> int:
+def _est_minutes(names) -> 'float | None':
+    """按最近 3 天 p50 估这些域的耗时（分钟）；一个读数都没有 ⇒ None（**不编数字**）。"""
+    try:
+        hints = _cost_hints(3)
+    except Exception:                                   # noqa: BLE001
+        return None
+    got = [hints[n] for n in names if n in hints]
+    return (sum(got) / 60.0) if got else None
+
+
+def _refuse(reason: str, *, as_json: bool = False) -> int:
+    r"""入口拒绝（rc=2）：**中文警告 + 正确用法**，一个域都不启动（2026-11-03 老板令）。
+
+    为什么拒而不是"降级成 --dev/--sec"：降级 = 该跑的域没跑 = 假绿，比浪费更糟
+    （`影响面.py` 头部的两条理由同理）。所以宁可让人多打一个旗标，也不替人猜。
+    """
+    _n_full = len(GATES)
+    _n_sec = len(_domains_by_class(CLASS_SETS["sec"]))
+    _n_dev = len(_domains_by_class(CLASS_SETS["dev"]))
+    _est = _est_minutes([g[0] for g in GATES])
+    _est_s = f"约 {_est:.0f} 分钟" if _est else "约 30 分钟级（无历史读数，现值用 --dry-run --full 看）"
+    print("=" * 96)
+    print(f"✗ 拒绝执行：{reason}")
+    print("  本命令**不再默认跑全量**（2026-11-03 老板令：「改到哪个就跑哪个」）。")
+    print(f"  为什么贵：全量 = **{_n_full} 个域** / {_est_s}（按最近 3 天 p50 估），"
+          "其中 data/external 类域**与本次改动无因果关系**。")
+    print("  正确用法（挑一条）：")
+    print("    %PY% scripts\\v2\\质检\\门禁.py --affect <改动路径> [更多路径...]   "
+          "★ 默认档：改了哪个就跑哪个（≈1 min）")
+    print(f"    %PY% scripts\\v2\\质检\\门禁.py --sec        # 只改文档/技能/预设（{_n_sec} 域，秒级~1min）")
+    print(f"    %PY% scripts\\v2\\质检\\门禁.py --dev        # 改了代码（{_n_dev} 域，结构+代码）")
+    print("    %PY% scripts\\v2\\质检\\门禁.py --only <域名子串>   # 只跑某个域（如 --only 复盘域）")
+    print("    %PY% scripts\\v2\\质检\\门禁.py --dry-run --full    # 只看全量会跑什么 + 预估耗时（不跑域）")
+    print("  真要跑全量（交付/验收唯一有效档）—— **必须显式确认**：")
+    print("    %PY% scripts\\v2\\质检\\门禁.py --full --yes      "
+          "# 非 tty 下没有 --yes 一律拒绝；tty 下会问一次")
+    print("  ⚠️ `--fast` 是**历史旗标**（只跳 T1~T10 ≈ 全量），单独给同样被拒；只能跟档位一起用")
+    print("     （日更配方 ⑩d = `--full --yes --fast`，因为 ⑩a 已单独跑过 T1~T10）。")
+    print("  只看「各域上次真跑」不跑域：`--status`（~10s）")
+    print("=" * 96)
+    try:
+        _LOG.event("gate.refused", reason, rc=2, quiet=True)
+    except Exception:                                   # noqa: BLE001 —— 台账失败不影响拒绝
+        pass
+    if as_json:
+        # ⚠️ 必须走**共享层** `_cli.emit_envelope`，不许在本文件里自造第 4 份 envelope 实现 ——
+        #    门禁「跨域写登记」D3（私有副本棘轮，只减不增）实测会因此判红：基线 3 份 → 4 份。
+        try:
+            sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+            from _cli import emit_envelope as _emit_env     # noqa: PLC0415
+            _emit_env("全项目门禁", False,
+                      data={"gates": [], "failed": [], "warned": [], "skipped_marked": [],
+                            "refused": reason})
+        except Exception as _e:                         # noqa: BLE001 —— 机器出口坏了也要保住人读警告
+            print(f"（--json envelope 不可用：{type(_e).__name__}: {_e}）")
+    return 2
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    """门禁入口参数（抽成函数：`--self-test` 要直接喂 argv 验"无旗标被拒/多路径生效"）。"""
     ap = argparse.ArgumentParser(
-        description="全项目统一门禁（复用各域既有体检脚本）",
+        description="全项目统一门禁（复用各域既有体检脚本）。"
+                    "🔴 **无档位 = 拒绝执行**（rc=2）：默认档是 `--affect <改动路径>`，"
+                    "全量必须显式 `--full --yes`。",
         epilog="单例锁：同一时刻只允许一个门禁实例（_state\\门禁.lock）—— 被占时本轮**不执行**、"
                "返回 rc=4（未执行，非失败）并打印持有者；陈旧锁（持有进程已死）自动清理。"
-               "逃生阀 ADATA_GATE_NO_LOCK=1（只用于排查锁本身）。")
-    ap.add_argument("--fast", action="store_true", help="跳过数据层全量质检（省 3~5 分钟）")
+               "逃生阀 ADATA_GATE_NO_LOCK=1（只用于排查锁本身）。"
+               "全量入口逃生阀 ADATA_GATE_ALLOW_FULL=1（只用于 --full/--yes 入口本身坏了时）。")
+    ap.add_argument("--fast", action="store_true",
+                    help="历史旗标：跳过 T1~T10（省 3~5 分钟）。⚠️ 单独给**会被拒**"
+                         "（≈ 全量）；只能跟档位一起用，如 `--full --yes --fast`")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--fail-on-warn", action="store_true",
                     help="把「有域报 WARN」也当失败（默认只标注不红）")
-    ap.add_argument("--only", help="只跑名字含该子串的域（如 --only 策略）")
+    ap.add_argument("--only", help="只跑名字含该子串的域（如 --only 复盘域）；可与其他档位叠加")
     ap.add_argument("--status", action="store_true",
                     help="只看「各域上次真跑」台账（读 logs，秒级，不跑任何域；rc 恒 0）")
     ap.add_argument("--self-test", action="store_true",
-                    help="判据自证（rc 四态映射 / PARTIAL 不冒充失败 / 红归因，秒级；不跑任何域）")
+                    help="判据自证（rc 四态映射 / PARTIAL 不冒充失败 / 红归因 / 入口档位，"
+                         "秒级；不跑任何域）")
     ap.add_argument("--status-days", type=int, default=7, metavar="N",
                     help="--status 的回看窗口天数（缺省 7）")
     ap.add_argument("--timeout", type=int, default=1800, metavar="SEC",
                     help="单个域的超时秒数（缺省 1800；超时判 rc=124，不再无限等）")
-    # ── 分档（B1，2026-10-30）：解决"开发完必须跑 91 个域/30 分钟" ──────────────
+    # ── 分档（B1，2026-10-30；入口收紧 2026-11-03）──────────────────────────────
     ap.add_argument("--sec", action="store_true",
                     help="只跑结构/静态/契约档（%s；改文档/技能/预设/小脚本用它，秒级）"
                          % "/".join(CLASS_SETS["sec"]))
     ap.add_argument("--dev", action="store_true",
                     help="跑结构+代码档（%s；跳过 data/external/meta —— 开发收尾用它）"
                          % "+".join(CLASS_SETS["dev"]))
+    ap.add_argument("--full", action="store_true",
+                    help="全量档（%d 域；交付/验收唯一有效档）。**必须**配 --yes，"
+                         "或在 tty 下交互确认；非 tty 无 --yes ⇒ 拒绝" % len(GATES))
+    ap.add_argument("--yes", action="store_true",
+                    help="确认跑全量（`--full` 的确认凭据；无它且非 tty ⇒ fail-closed 拒绝）")
     ap.add_argument("--dry-run", action="store_true",
-                    help="只打印「这一档会跑什么 + 按历史 p50 预估耗时」，**一个域都不跑**")
-    ap.add_argument("--affect", nargs="+", metavar="PATH",
-                    help="只跑受这些改动路径影响的域（未登记路径 ⇒ rc=4 点名，**绝不静默退化**）")
+                    help="只打印「这一档会跑什么 + 按历史 p50 预估耗时」，**一个域都不跑**"
+                         "（无档位时同样拒绝：请写 `--dry-run --full`）")
+    ap.add_argument("--affect", action="append", nargs="+", metavar="PATH",
+                    help="只跑受这些改动路径影响的域（★ 默认档）。可给多条，也可重复给 "
+                         "`--affect`；未登记路径 ⇒ rc=4 点名，**绝不静默退化**")
+    return ap
+
+
+def main() -> int:
+    ap = _build_parser()
     try:
         a = ap.parse_args()
     except SystemExit as e:
@@ -2072,24 +2342,37 @@ def main() -> int:
                               "data": {"fails": _st}}, ensure_ascii=False))
         return 0 if not _st else 1
 
-    # ── 选域（B1）：档位 / 影响面 → 过滤；`--fast`/`--only` 仍照旧叠加（后两者语义不变）
-    if a.sec and a.dev:
-        print("bad_args: --sec 与 --dev 互斥（--sec = 结构档；--dev = 结构+代码档）")
-        return 2
-    if a.affect and (a.sec or a.dev):
-        print("bad_args: --affect 与 --sec/--dev 互斥（--affect 自己就决定了跑哪些域）")
-        return 2
-    _kinds = CLASS_SETS["sec"] if a.sec else (CLASS_SETS["dev"] if a.dev else None)
+    # ── 档位解析（2026-11-03 老板令）：**无档位 ⇒ 拒绝**；全量必须 `--full` + 确认 ─────────
+    #    ⚠️ 这里**不许**改成"没给就按 --dev/--sec 跑"：降级 = 该跑的域没跑 = 假绿。
+    if a.only is not None and not a.only.strip():
+        return _refuse("`--only` 需要非空子串（空串会匹配全部域 = 偷偷跑全量）", as_json=a.json)
+    _tier, _tier_err = resolve_tier(sec=a.sec, dev=a.dev, full=a.full,
+                                    affect=a.affect, only=a.only)
+    if _tier is None:
+        return _refuse(_tier_err, as_json=a.json)
+    _affect_paths = flatten_affect(a.affect)
 
     _affect_names = None
-    if a.affect:
+    if _tier == "affect":
+        _perrs = affect_path_errors(_affect_paths)
+        if _perrs:
+            print(f"✗ --affect 的 {len(_perrs)} 条路径无效（fail-closed：不许当成「没有影响」直接绿）：")
+            for _p in _perrs:
+                print(f"    {_p}")
+            print("  处置：传**真实存在**的改动路径（相对仓根或绝对路径均可）；"
+                  "已删除的文件请显式 `--only <域名>`。")
+            if a.json:
+                print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁 --affect",
+                                  "data": {"failed": [], "warned": [], "skipped_marked": [],
+                                           "invalid_paths": _perrs}}, ensure_ascii=False))
+            return 2
         try:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from 影响面 import domains_for as _domains_for
         except Exception as _e:                      # noqa: BLE001
             print(f"error: 影响面模块不可用（{type(_e).__name__}: {_e}）")
             return 3
-        _hit, _unmatched = _domains_for(a.affect, GATES, DOMAIN_INPUTS, SHARED_FILES)
+        _hit, _unmatched = _domains_for(_affect_paths, GATES, DOMAIN_INPUTS, SHARED_FILES)
         if _unmatched:
             print(f"✗ {len(_unmatched)} 条改动路径**没有任何域登记输入面**（fail-closed，不猜）：")
             for _p in _unmatched:
@@ -2101,12 +2384,47 @@ def main() -> int:
                                   "data": {"failed": [], "warned": [], "skipped_marked": [],
                                            "unmatched": _unmatched}}, ensure_ascii=False))
             return RC_PARTIAL
+        if not _hit:                    # 命中 0 域 ⇒ **显式说明**，绝不静默绿
+            print(f"✗ --affect 的 {len(_affect_paths)} 条路径**一条都没命中任何域**（rc=4，不当成通过）：")
+            for _p in _affect_paths:
+                print(f"    {_p}")
+            print("  处置：确认路径拼对；或用 `--only <域名>` 显式指定要跑的域。")
+            if a.json:
+                print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁 --affect",
+                                  "data": {"failed": [], "warned": [], "skipped_marked": [],
+                                           "hit_zero": _affect_paths}}, ensure_ascii=False))
+            return RC_PARTIAL
         _affect_names = _hit
-        print(f"影响面：{len(a.affect)} 条路径 → 命中 {len(_hit)} 个域")
+        # 逐条列出每条路径各自命中的域 —— 证明**每条都进了影响面**（旧写法重复 --affect 只留最后一组）
+        print(f"影响面：{len(_affect_paths)} 条路径 → 命中 {len(_hit)} 个域（并集）")
+        for _p in _affect_paths:
+            _one, _u = _domains_for([_p], GATES, DOMAIN_INPUTS, SHARED_FILES)
+            print(f"    · {_p} → {len(_one)} 个域" + ("" if _one else "（⚠️ 该路径未命中任何域）"))
+    elif _tier == "full" and not a.dry_run:
+        _okc, _whyc = confirm_full(a.yes)
+        if not _okc:
+            print(f"✗ 拒绝执行：`--full` 需要确认，但{_whyc}。")
+            print("  处置：① 脚本/非 tty 里跑 ⇒ 加 `--yes`（`--full --yes`）；"
+                  "② 交互终端 ⇒ 直接在 tty 里跑（会问一次 yes）。")
+            print("  ⚠️「问不出来就当同意」是本仓最忌讳的形态 ⇒ 这里一律拒绝，绝不静默跑全量。")
+            try:
+                _LOG.event("gate.refused", f"--full 未确认：{_whyc}", rc=2, quiet=True)
+            except Exception:                       # noqa: BLE001
+                pass
+            if a.json:
+                print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁 --full",
+                                  "data": {"failed": [], "warned": [], "skipped_marked": [],
+                                           "refused": f"--full 未确认：{_whyc}"}},
+                                 ensure_ascii=False))
+            return 2
+        print(f"全量档：已确认（{_whyc}）")
+
+    _kinds = CLASS_SETS[_tier] if _tier in CLASS_SETS else None
 
     #: 🆕 B3b（2026-10-30）：**非全量档**（`--sec/--dev/--affect`）用"轻档命令"（GATES 第 6 项）。
     #: 全量/交付档一律用完整命令 —— 拆档只影响日常档，**交付档覆盖不减**。
-    _light_tier = (_kinds is not None) or (a.affect is not None)
+    #: ⚠️ 必须按**档位名**判，不许写成 `_kinds is not None`（--full 也是非 None，会把交付档降成轻档）。
+    _light_tier = _tier in ("sec", "dev", "affect")
 
     picked, _skipped = [], {}
     for g in GATES:                      # 元组可能是 5 项或 6 项 ⇒ 不许 unpack，用索引
@@ -2125,10 +2443,26 @@ def main() -> int:
             _skipped[_why_skip] = _skipped.get(_why_skip, 0) + 1
             continue
         picked.append((name, pick_argv(g, _light_tier), cwd, why))
-    if a.dry_run:                      # B1：先看计划与预估，再决定跑不跑
-        return _print_plan(picked, _skipped, as_json=a.json)
+    if a.dry_run:                      # B1：先看计划与预估，再决定跑不跑（dry-run 不跑域 ⇒ 不用确认）
+        return _print_plan(picked, _skipped, as_json=a.json, tier=_tier)
     if not picked:
         print(f"bad_args: --only {a.only!r} 未匹配任何域")
+        return 2
+    # 显式选择**恰好等于全量** ⇒ 同样要确认（2026-11-03）：`--only` 宽子串、`--affect` 命中共享层
+    # 都会落到这里 —— 那是"偷偷跑全量"的最后一条缝，必须堵死（仍然不降级、不静默）。
+    if len(picked) == len(GATES) and _tier != "full" and not a.yes:
+        print(f"✗ 拒绝执行：本次选择等于**全量**（{len(picked)}/{len(GATES)} 个域，档位={_tier}）"
+              "—— 全量必须显式确认。")
+        print("  处置：① 确认要跑全量 ⇒ 加 `--yes`（或改 `--full --yes`）；"
+              "② 只想跑一部分 ⇒ 收窄选择（`--affect` 给更具体的路径 / `--only` 给更长的子串）。")
+        try:
+            _LOG.event("gate.refused", f"选择等于全量但未确认（{_tier}）", rc=2, quiet=True)
+        except Exception:                           # noqa: BLE001
+            pass
+        if a.json:
+            print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁",
+                              "data": {"failed": [], "warned": [], "skipped_marked": [],
+                                       "refused": "选择等于全量但未确认"}}, ensure_ascii=False))
         return 2
 
     # ------------------------------------------------------------------ 单例锁（2026-10-30，B0）
@@ -2316,7 +2650,8 @@ def main() -> int:
         tag = ("WARN" if hw else "") + ("+SKIP" if hs else "")
         print(f"{n:<24} {mark} {rc:<5} {tag:<9} {s:>6.1f}s  {(cd if rc != 0 else t)}")
     print("=" * 96)
-    print(f"覆盖：{len(rows)} 个域" + ("（--fast 已跳过数据层全量质检）" if a.fast else ""))
+    print(f"覆盖：{len(rows)} 个域（档位={_tier}）"
+          + ("（--fast 已跳过 T1~T10）" if a.fast else ""))
     if warned:
         print(f"\n⚠️ {len(warned)} 个域报 WARN（rc=0，按契约不算失败）：{', '.join(warned)}")
         print("   —— 判读行含 WARN/SKIP，请逐条看明细；要让它变红加 --fail-on-warn")

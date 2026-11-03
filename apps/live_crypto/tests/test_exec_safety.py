@@ -372,7 +372,8 @@ def test_limits_reachable() -> None:
     lim_on = risk.RiskLimits(equity_cap=eq, max_notional=eq, max_gross_ratio=1.60,
                              max_leverage=5.0, gross_cap_enforced=True)
     st = risk.AccountState(equity=eq, gross_notional=7_000.0, day_start_equity=eq,
-                           orders_today=0, allowed_symbols=frozenset({"BTCUSDT"}))
+                           orders_today=0, allowed_symbols=frozenset({"BTCUSDT"}),
+                           margin_used=0.0)   # 2026-11-03：占用闸取 0（本组只验 gross）
     d = risk.evaluate(risk.OrderIntent("BTCUSDT", "BUY", 500.0, leverage=2.0), st, lim_on)
     # 上限 = 4444 × 1.6 = 7110.4；7000 + 500 = 7500 > 上限 ⇒ 必须拒
     check("gross_cap_actually_rejects",
@@ -386,7 +387,8 @@ def test_limits_reachable() -> None:
 
     # ⑤ 反向（不许放宽）：上限内的同一张单必须放行
     st2 = risk.AccountState(equity=eq, gross_notional=6_000.0, day_start_equity=eq,
-                            orders_today=0, allowed_symbols=frozenset({"BTCUSDT"}))
+                            orders_today=0, allowed_symbols=frozenset({"BTCUSDT"}),
+                            margin_used=0.0)   # 同上：本组只验 gross
     d2 = risk.evaluate(risk.OrderIntent("BTCUSDT", "BUY", 500.0, leverage=2.0), st2, lim)
     check("gross_cap_allows_within", d2.ok, f"ok={d2.ok} code={d2.code} reason={d2.reason}")
 

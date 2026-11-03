@@ -32,7 +32,8 @@ $env:PYTHONUTF8=1
 - 遗留面：`%PY% scripts\v2\复盘.py 台账 list --open`
 （跨天未闭环）· `%PY% scripts\v2\缺陷单.py list`（open 缺陷单）
 - 运行面：`%PY% scripts\v2\日志.py stats --days <N>` · `%PY% scripts\v2\日志.py list --day <D>` · `_state\日更\机械_*.json`
-- 判据面：`%PY% scripts\v2\复盘.py 体检` · （可选，慢）`%PY% scripts\v2\质检\门禁.py --fast`
+- 判据面：`%PY% scripts\v2\复盘.py 体检` · （可选，慢）`%PY% scripts\v2\质检\门禁.py --full --yes --fast`
+  （2026-11-03 起**无旗标会被拒**；`--full --yes` 显式全量 + `--fast` 跳过 T1~T10，与旧 `--fast` 覆盖相同）
 - 会话原文：`报告\复盘\<D>\对话索引.md` 挑重点段，再读 `dsh_sessions\对话\session-<sid>.md`（>200KB 分段读）
 
 ## 边界（违反即事故）

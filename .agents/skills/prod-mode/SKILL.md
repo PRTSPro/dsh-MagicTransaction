@@ -68,6 +68,7 @@ description: 'A-data 投资系统「生产模式」(id: prod) 岗位手册(E:\A-
 | 🔴 **问「回测一下 X 的策略 / 某年的表现 / 回测到最新」** | **`backtest-cli` → 两条命令**（2026-10-31） | ① `adata.py app strategy backtest --strategy <绝对路径> --start 20260101 --end latest --json-out <信封>` ② `cd apps` + `-m strategy verdict --run <data.artifact_dir> --md <交付读数.md>`。实测 **30.6s / 3 条命令**交付齐（窗口绩效+三基准+numeric 超额+β 中性 alpha+三条合格线判定）。⚠️ 别再自己写脚本算 alpha/基准 —— 2026-10-31 那次为此空转 **42 步 / 8.9 分钟**（回测本身只要 29.4 秒）；复现对拍/成本敏感性/IS-OOS 是"点名上线体检"那一档，不点名不做但要在 `caveats` 里如实写 |
 | 跑回测 / 复现 / 解读产物 | `backtest-cli` | 9 件套 + 复现五件套；产物落 `报告\回测\`；**短窗口以 `window_perf` 为准**（引擎口径按整段 bars 算，会被稀释） |
 | **模拟盘**（回测与实盘之间的第三档） | `strategy-dev` + `python -m strategy paper --dir <账户目录>` | 逐日推进 + **真实账户**；交易数天然少于回测（回测的 manage 在幻想态下调参）——**不要拿笔数直接对比**；只支持 A 股/ETF |
+| 🔴 **问「复盘这笔/这批交易 / 头也不回 / 先涨后跌 / 高低峰值 / 兑现率 / 止损设多宽 / 止盈设哪」** | **`trade-review` → 一条命令**（2026-11-03 老板批 A） | `%PY% scripts\v2\adata.py app strategy review --run <run目录>` → 三件（`roundtrips.parquet` / `review.json` / `review.md`），产物落 `报告\交易复盘\<策略>\<run_id>\`。**逐轮盘内**（真实持仓期路径 + MFE/MAE 三套分母 + 八类形态 + 两张反事实表）；⚠️ **只描述不判合格**（合格线走上面那条 `verdict`），且**不是**信号前瞻口径（那走上表 `live-cli`） |
 | 因子研究（筛选/严格门/组合/归因） | `alpha-cli` | 六道闸（METHOD-005）；**IC≠组合** |
 | 池（建/刷新/时点真伪） | `pool-cli` | `resolve --strict`；静态池前视要知情 |
 | 数据层状态 / 水位 / **某只票**的行情 | `data-cli` | `md_tools status` 判读 —— ⚠️ **「市场整体怎么样」不走这里**（走上面第一行 `live market`，别自己写 SQL） |

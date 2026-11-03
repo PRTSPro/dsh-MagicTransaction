@@ -1693,6 +1693,61 @@ def registry_check(root: Path, md_src: Path | None = None) -> tuple[list[str], d
 
 
 # ────────────────────────────────────────────────────────────── 清单文档
+#: apps 侧子命令的**可机械读出来源**（读不到就写"未声明"，不许猜）
+_APP_VERB_CONSTS = ("KNOWN_SUBCOMMANDS", "SUBCOMMANDS")
+
+
+def _declared_verbs(cli_path: Path) -> list[str]:
+    """从 `apps/<名>/cli.py` 的模块级常量里读出子命令名（AST，**不 import、不跑进程**）。"""
+    try:
+        tree = ast.parse(cli_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return []
+    for node in tree.body:
+        tgts = []
+        if isinstance(node, ast.Assign):
+            tgts = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            tgts = [node.target]
+        if not any(getattr(t, "id", None) in _APP_VERB_CONSTS for t in tgts):
+            continue
+        try:
+            val = ast.literal_eval(node.value)
+        except (ValueError, SyntaxError):
+            continue
+        if isinstance(val, (list, tuple)):
+            return [str(v) for v in val if isinstance(v, str)]
+    return []
+
+
+def apps_subcommands(root: Path | None = None) -> list[dict]:
+    """`CLI注册表._APPS` 里 `python -m <app>` 那一档的子命令清单（机械发现）。
+
+    为什么需要（2026-11-03）：apps 侧 CLI **不在** `collect_entries` 的扫描面里
+    （它们不是 `scripts/v2` 下的独立脚本），而 `_APPS` 只登记到"app 名"。
+    ⇒ 新增的 `strategy review` 这类子命令**在清单上完全看不见**（实测全库 grep 无此行），
+    违反"CLI 清单 = 发现入口"的定位。本函数只读 AST，**不真跑进程**（真跑会触发写库）。
+    """
+    root = root or ROOT
+    reg_path = root / "scripts" / "v2" / "CLI注册表.py"
+    try:
+        spec = importlib.util.spec_from_file_location(
+            f"cli_registry_apps_{abs(hash(str(reg_path))) & 0xFFFFFF}", reg_path)
+        reg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reg)                              # type: ignore[union-attr]
+        entries = [c for c in reg._APPS if c.get("kind") == "py-m"]
+    except Exception:                                            # noqa: BLE001
+        return []
+    out = []
+    for c in entries:
+        name = str(c.get("entry", "")).split(".", 1)[-1]
+        cli = root / "apps" / name / "cli.py"
+        out.append({"name": name, "entry": c.get("entry", ""),
+                    "stability": c.get("stability", ""), "doc": c.get("doc", ""),
+                    "verbs": _declared_verbs(cli) if cli.is_file() else []})
+    return out
+
+
 def render_doc(j: dict) -> str:
     inv = j["inventory"]
     lines = [
@@ -1737,6 +1792,28 @@ def render_doc(j: dict) -> str:
         lines.append(f"| {e.get('domain') or '—'} | {e.get('stability') or '—'} | `{rel}` | `{cmd}` | "
                      f"{e['kind']} | {'W' if e.get('writes') else '—'} | {dry} | "
                      f"{'✓' if e['json'] else '—'} | {env} | {(e['doc'] or '(无说明)')[:48]} |")
+    # ── §2b apps 侧子命令（2026-11-03：`strategy review` 这类子命令此前在清单上完全看不见）──
+    _apps = apps_subcommands()
+    lines += [
+        "",
+        "## 2b. apps 侧子命令（`adata app <名>` / `python -m <名>`；机械生成）",
+        "",
+        "> ⚠️ **不在 F1~F15 判据面**（`collect_entries` 只扫 `scripts\\v2` 下的独立脚本）——"
+        "本节只解决**可发现性**：子命令名从 `apps\\<名>\\cli.py` 的 `KNOWN_SUBCOMMANDS` 用 AST 读出"
+        "（**不真跑进程**）；读不到的 app 明确写「未声明」，**不猜**。",
+        "",
+        "| app | 稳定性 | 子命令 | 真实命令 |",
+        "|:--|:--|:--|:--|",
+    ]
+    if not _apps:
+        lines.append("| — | — | — | （`CLI注册表._APPS` 读取失败） |")
+    for a in _apps:
+        nm = a["name"]
+        if a["verbs"]:
+            for v in a["verbs"]:
+                lines.append(f"| `{nm}` | {a['stability'] or '—'} | `{v}` | `%PY% -m {nm} {v} --help` |")
+        else:
+            lines.append(f"| `{nm}` | {a['stability'] or '—'} | （未声明） | `%PY% -m {nm} --help` |")
     lines += [
         "",
         f"## 3. 库豁免（{j['n_library']} 个，非 CLI 面）",
@@ -1798,7 +1875,9 @@ def render_doc(j: dict) -> str:
         "- **apps\\ 侧 CLI**（`apps\\strategy\\cli.py`、`apps\\live\\cli.py`、`apps\\sim_train\\cli.py`）"
         "**2026-10-21 已登记进 `CLI注册表._APPS`**（`adata app <动词>` 可发现、可分派，"
         "`python -m apps.<名>`）；但**尚未纳入本域扫描面**（F1~F15 不判它们）—— 纳入需先补静态识别规则"
-        "（它们不是 `scripts/v2` 下的独立脚本，`collect_entries` 扫不到）。",
+        "（它们不是 `scripts/v2` 下的独立脚本，`collect_entries` 扫不到）。"
+        "🔴 **2026-11-03 补一层**：子命令名已在 **§2b** 机械列出（读 `apps\\<名>\\cli.py` 的 `KNOWN_SUBCOMMANDS`），"
+        "**参数面仍不判**（`--help` 里写了什么、接受哪些旗标，本域不管）。",
         # 🔴 DEF-20261022-05（2026-10-22）：apps 侧参数语义**不在** F1~F15 扫描面里，但有一条必须
         # 写死在清单上（缺陷单验收：`--mode rolling` 的实际状态要在 --help / 本清单 / 回测产物规范
         # 三处明写，且 `--check-doc` 必须 PASS）。写在这里而不是手改清单：本文件是清单的**生成源**，

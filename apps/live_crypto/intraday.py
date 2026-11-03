@@ -925,6 +925,11 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         limits=limits,
         state=risk_mod.AccountState(equity=sizing_eq, real_equity=real_equity,
                                    gross_notional=gross,
+                                   # 🔴 账户级保证金占用闸的分子（老板 2026-11-03 令）：
+                                   #    交易所真值 `totalPositionInitialMargin`。**必须传**
+                                   #    —— `AccountState.margin_used` 缺省 `None` 时开仓单
+                                   #    会被 `R_MARGIN_UNKNOWN` 拒（fail-closed，故意用来抓漏接线）。
+                                   margin_used=acct["margin_used"],
                                    day_start_equity=day_start,
                                    orders_today=n_orders_today, allowed_symbols=allowed))
     for c in accepted:

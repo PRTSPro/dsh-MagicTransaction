@@ -34,7 +34,11 @@ SYMS = frozenset({"BTCUSDT", "ETHUSDT", "SOLUSDT"})
 
 def acct(**kw) -> R.AccountState:
     base = dict(equity=10_000.0, gross_notional=0.0, day_start_equity=10_000.0,
-                orders_today=0, allowed_symbols=SYMS)
+                orders_today=0, allowed_symbols=SYMS,
+                # 2026-11-03：保证金占用闸（R_MARGIN）的分子**必须显式给** —— 缺省 `None`
+                # ⇒ fail-closed 拒开仓。本文件测其它闸，占用取 0 让它透明；
+                # 占用闸自己的正反例在 `test_risk_margin.py`。
+                margin_used=0.0)
     base.update(kw)
     return R.AccountState(**base)
 
@@ -134,7 +138,7 @@ def acct_cap(**kw) -> R.AccountState:
     """下单路径的**正确**构造方式：equity = sizing_equity(真实权益)，real_equity = 真实权益。"""
     base = dict(equity=R.sizing_equity(5_000.0, lim_cap), real_equity=5_000.0,
                 gross_notional=0.0, day_start_equity=5_000.0, orders_today=0,
-                allowed_symbols=SYMS)
+                allowed_symbols=SYMS, margin_used=0.0)
     base.update(kw)
     return R.AccountState(**base)
 
@@ -158,6 +162,10 @@ d = R.evaluate(intent(notional=555.5),
 chk("⑬5 真亏 4.9% 放行", (d.ok, d.code), (True, "OK"))
 
 # 防复发判据：口径不一致必须**判红**（不是假亏、不是放行）
+# ⚠️ 下面两条**故意不传 `margin_used`**（2026-11-03 登记）：它们断言的是
+#    "判据在保证金闸**之前**就拒"（⑬6/⑬7 = `EQUITY_BASIS_MISMATCH`、⑬8 = 减仓绕过全部开仓类闸）。
+#    不传 `margin_used` 恰好还能证明"顺序对"：如果哪天保证金闸跑到口径判据前面，
+#    这两条会变成 `MARGIN_UNKNOWN` ⇒ 当场红。
 d = R.evaluate(intent(notional=555.5),
                R.AccountState(equity=_CAP, gross_notional=0.0, day_start_equity=5_000.0,
                               orders_today=0, allowed_symbols=SYMS), lim_cap)
@@ -166,13 +174,15 @@ chk("⑬6 旧形态（sizing 卡在 cap、日初高于 cap、未给 real_equity�
 d = R.evaluate(intent(notional=555.5), acct_cap(equity=5_000.0), lim_cap)
 chk("⑬7 给了 real_equity 但下单基数没走 sizing 收口 ⇒ 也判红", d.code, R.R_EQUITY_BASIS)
 # 口径异常只停开仓：止损/平仓单必须仍然下得去（否则判据把敞口锁死）
+# ⚠️ 同样**故意不传 `margin_used`**：减仓单必须绕过包括保证金闸在内的全部开仓类闸。
 d = R.evaluate(intent(reduce_only=True, notional=5_000.0),
                R.AccountState(equity=_CAP, gross_notional=5_000.0, day_start_equity=5_000.0,
                               orders_today=0, allowed_symbols=SYMS), lim_cap)
 chk("⑬8 口径异常时减仓仍放行", (d.ok, d.code), (True, "OK"))
 # 不设上限（cap<=0）不存在截断 ⇒ 不误伤
 d = R.evaluate(intent(), R.AccountState(equity=10_000.0, day_start_equity=10_000.0,
-                                        orders_today=0, allowed_symbols=SYMS),
+                                        orders_today=0, allowed_symbols=SYMS,
+                                        margin_used=0.0),
                R.RiskLimits(equity_cap=0.0))
 chk("⑬9 cap<=0 时不判口径（老行为不变）", (d.ok, d.code), (True, "OK"))
 

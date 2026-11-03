@@ -43,7 +43,8 @@ HEADER = """# 门禁域清单与逐域演进（A-data）
 > —— 那是 2026-10-18 瘦身时的决定性理由：**这份清单会随每次新增域变化，它不该占必驻层预算**
 > （实测必驻层因此漂到「42 域」而真值是 47）。
 >
-> **判据**：`门禁.py --fast`（每一域自己）；`门禁可信度.py`（元判据 G1~G5）；
+> **判据**：`门禁.py --full --yes`（每一域自己；2026-11-03 起**无旗标不再跑全量**）；
+> `门禁可信度.py`（元判据 G1~G5）；
 > `必驻层体检.py` 的 **A5**（下面「当前域清单」必须覆盖 GATES 全部域名，新增域忘了登记 ⇒ 判红）。
 >
 > ⚠️ **域序号会漂移**：历史叙述里的「第 N 域」只代表当时的顺序，**当前域数以门禁输出
@@ -94,7 +95,7 @@ def build(rows: list[tuple[str, list[str], bool, str]], today: str) -> str:
     n_fast = sum(1 for r in rows if r[2])
     lines = [HEADER, "", "## 1. 当前域清单（机械生成，覆盖全部 GATES）", "",
              f"> 共 **{len(rows)} 个域**，其中 **--fast 档 {n_fast} 个**（{today} 生成；"
-             f"以 `%PY% scripts\\v2\\质检\\门禁.py` 的输出为准）。", "",
+             f"以 `%PY% scripts\\v2\\质检\\门禁.py --full --yes` 的输出为准）。", "",
              "| # | 域 | 判据脚本 / 参数 | 快档 | 说明 |", "|:--|:--|:--|:--|:--|"]
     for i, (name, argv, fast, desc) in enumerate(rows, 1):
         cmd = " ".join(f"`{a}`" for a in argv)

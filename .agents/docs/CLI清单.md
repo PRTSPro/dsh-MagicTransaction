@@ -43,6 +43,7 @@
 | data | 稳定 | `scripts/v2/工作区归档.py` | `%PY% scripts\v2\工作区归档.py` | argparse | — | — | ✓ | ✓ | 工作区归档.py —— 把工作区里**已冷却**的任务目录搬到 G 盘归档区，原路径留 junc |
 | data | 稳定 | `scripts/v2/日志.py` | `%PY% scripts\v2\日志.py` | literal | — | — | ✓ | ✓ | 统一日志系统（Python 侧内核 + 查询 CLI）—— 契约正本 .agents\docs\ |
 | data | 稳定 | `scripts/v2/日更机械.py` | `%PY% scripts\v2\日更机械.py` | argparse | — | ✓ | ✓ | ✓ | 日更机械 —— **确定性步骤的编排器**（挂 Windows 计划任务，不依赖任何 AI 会话 |
+| data | 工作台 | `scripts/v2/沟通台账.py` | `%PY% scripts\v2\沟通台账.py` | guard | — | — | ✓ | ✓ | 沟通台账.py —— 幕僚模式（`staff`）的跨会话需求台账载体。 |
 | data | 工作台 | `scripts/v2/研报规则.py` | `%PY% scripts\v2\研报规则.py` | guard | — | — | — | — | 研报域公共规则（ducklake_rep）：**落地脚本与质检/汇总共用一份口径**。 |
 | data | 稳定 | `scripts/v2/缺陷单.py` | `%PY% scripts\v2\缺陷单.py` | literal | — | — | ✓ | ✓ | 缺陷单.py —— 缺陷单库（`工作区\缺陷单\<YYYYMMDD>-NN\`）的列单/出单/关 |
 | data | 稳定 | `scripts/v2/补拉原始层.py` | `%PY% scripts\v2\补拉原始层.py` | guard | — | ✓ | ✓ | ✓ | 原始层补拉 —— 凌晨无人值守任务的正本（"lake 有、原始层缺"的日子逐域回填）。 |
@@ -179,7 +180,7 @@
 | qc | 稳定 | `scripts/v2/质检/落地回归.py` | `%PY% scripts\v2\质检\落地回归.py` | guard | — | — | ✓ | ✓ | 落地脚本离线回归（2026-10-03 全项目深度 review 修复批次新增） |
 | qc | 稳定 | `scripts/v2/质检/财务可重建性.py` | `%PY% scripts\v2\质检\财务可重建性.py` | argparse | — | — | ✓ | ✓ | 财务可重建性：`ducklake_fin.tsh_*` 九表**必须仍能在事实层找到全部键**（ |
 | qc | 稳定 | `scripts/v2/质检/财务质检.py` | `%PY% scripts\v2\质检\财务质检.py` | guard | — | — | ✓ | ✓ | ⑫ 财务质检(ducklake_fin 全链路巡检) |
-| qc | 稳定 | `scripts/v2/质检/跨域写登记.py` | `%PY% scripts\v2\质检\跨域写登记.py` | argparse | W | — | ✓ | ✓ | 跨域写登记 —— 门禁域「跨域写登记」/「跨域写登记（自检）」 |
+| qc | 稳定 | `scripts/v2/质检/跨域写登记.py` | `%PY% scripts\v2\质检\跨域写登记.py` | argparse | W | — | ✓ | ✓ | 跨域写登记 —— 门禁域「跨域写登记」 |
 | qc | 工作台 | `scripts/v2/质检/跨盘一致性.py` | `%PY% scripts\v2\质检\跨盘一致性.py` | argparse | — | — | ✓ | ✓ | 路径与跨盘一致性体检（2026-10-04 立；**2026-10-26 重构成门禁可挂档**， |
 | qc | 稳定 | `scripts/v2/质检/通道巡检.py` | `%PY% scripts\v2\质检\通道巡检.py` | guard | — | — | ✓ | ✓ | ⑭ 分钟数据通道巡检(保底体系的眼睛) |
 | qc | 稳定 | `scripts/v2/质检/量级合理性.py` | `%PY% scripts\v2\质检\量级合理性.py` | argparse | — | — | ✓ | ✓ | 量级合理性判据（数据层） |
@@ -187,12 +188,36 @@
 | qc | 稳定 | `scripts/v2/质检/门禁可信度.py` | `%PY% scripts\v2\质检\门禁可信度.py` | argparse | — | — | ✓ | ✓ | 门禁可信度（元判据）—— 回答「**门禁自己可不可信**」，而不是「数据对不对」。 |
 | qc | 工作台 | `scripts/v2/质检/门禁域清单生成.py` | `%PY% scripts\v2\质检\门禁域清单生成.py` | argparse | — | — | — | — | 生成 `.agents/docs/门禁域清单与演进.md` 的「当前域清单」（机械生成，**别手 |
 | qc | 稳定 | `scripts/v2/质检/陷阱台账.py` | `%PY% scripts\v2\质检\陷阱台账.py` | argparse | W | — | ✓ | ✓ | 陷阱台账：`已知陷阱.md` 的每条都必须**登记状态、载体、判据指针与复核日**（2026-1 |
-| qc | 稳定 | `scripts/v2/质检/预设体检.py` | `%PY% scripts\v2\质检\预设体检.py` | guard | — | — | ✓ | ✓ | 预设体检 —— DSH 双模式预设（dev 开发模式 / prod 生产模式）的机械判据。 |
+| qc | 稳定 | `scripts/v2/质检/预设体检.py` | `%PY% scripts\v2\质检\预设体检.py` | guard | — | — | ✓ | ✓ | 预设体检 —— DSH 三模式预设（dev 开发模式 / prod 生产模式 / staff 幕 |
 | meta | 工作台 | `scripts/v2/元数据/元数据清洗.py` | `%PY% scripts\v2\元数据\元数据清洗.py` | guard | — | ✓ | ✓ | ✓ | 数据清洗(全做版) |
 | meta | 工作台 | `scripts/v2/元数据/同步元数据表.py` | `%PY% scripts\v2\元数据\同步元数据表.py` | guard | — | — | ✓ | ✓ | 把元数据映射表写入业务层 lake(2026-09-28 起;原 minute_v2.duckd |
 | contract | 工作台 | `scripts/v2/策略契约/决策转订单.py` | `%PY% scripts\v2\策略契约\决策转订单.py` | argparse | — | — | ✓ | ✓ | P1 · 决策 → OrderIntent 等价映射 + 全量逐位对拍（2026-10-19）。 |
 | contract | 工作台 | `scripts/v2/策略契约/契约校验.py` | `%PY% scripts\v2\策略契约\契约校验.py` | argparse | — | — | ✓ | ✓ | 策略层契约校验器（P0 · 2026-10-19）。 |
 | contract | 工作台 | `scripts/v2/策略契约/契约门禁.py` | `%PY% scripts\v2\策略契约\契约门禁.py` | guard | — | — | ✓ | ✓ | 策略契约的**门禁载体**（2026-10-21 审查 D1 修复）。 |
+
+## 2b. apps 侧子命令（`adata app <名>` / `python -m <名>`；机械生成）
+
+> ⚠️ **不在 F1~F15 判据面**（`collect_entries` 只扫 `scripts\v2` 下的独立脚本）——本节只解决**可发现性**：子命令名从 `apps\<名>\cli.py` 的 `KNOWN_SUBCOMMANDS` 用 AST 读出（**不真跑进程**）；读不到的 app 明确写「未声明」，**不猜**。
+
+| app | 稳定性 | 子命令 | 真实命令 |
+|:--|:--|:--|:--|
+| `live` | 稳定 | （未声明） | `%PY% -m live --help` |
+| `strategy` | 稳定 | `paper` | `%PY% -m strategy paper --help` |
+| `strategy` | 稳定 | `backtest` | `%PY% -m strategy backtest --help` |
+| `strategy` | 稳定 | `verdict` | `%PY% -m strategy verdict --help` |
+| `strategy` | 稳定 | `review` | `%PY% -m strategy review --help` |
+| `strategy` | 稳定 | `diagnose` | `%PY% -m strategy diagnose --help` |
+| `strategy` | 稳定 | `gates` | `%PY% -m strategy gates --help` |
+| `strategy` | 稳定 | `sweep` | `%PY% -m strategy sweep --help` |
+| `strategy` | 稳定 | `stress` | `%PY% -m strategy stress --help` |
+| `strategy` | 稳定 | `snapshot` | `%PY% -m strategy snapshot --help` |
+| `strategy` | 稳定 | `returns` | `%PY% -m strategy returns --help` |
+| `strategy` | 稳定 | `runs` | `%PY% -m strategy runs --help` |
+| `strategy` | 稳定 | `study` | `%PY% -m strategy study --help` |
+| `strategy` | 稳定 | `verify` | `%PY% -m strategy verify --help` |
+| `strategy` | 稳定 | `loop` | `%PY% -m strategy loop --help` |
+| `strategy` | 稳定 | `mat` | `%PY% -m strategy mat --help` |
+| `sim_train` | 稳定 | （未声明） | `%PY% -m sim_train --help` |
 
 ## 3. 库豁免（6 个，非 CLI 面）
 
@@ -252,7 +277,7 @@
 ## 4. 已知边界
 
 - **动态探测只在静态判据通过时执行**：没 `--help` 路径的脚本**绝不真跑**（历史上那样会跑主流程、触发全量写库）。⇒ 新增/坏掉的脚本先静态红，修好才被真跑校验。
-- **apps\ 侧 CLI**（`apps\strategy\cli.py`、`apps\live\cli.py`、`apps\sim_train\cli.py`）**2026-10-21 已登记进 `CLI注册表._APPS`**（`adata app <动词>` 可发现、可分派，`python -m apps.<名>`）；但**尚未纳入本域扫描面**（F1~F15 不判它们）—— 纳入需先补静态识别规则（它们不是 `scripts/v2` 下的独立脚本，`collect_entries` 扫不到）。
+- **apps\ 侧 CLI**（`apps\strategy\cli.py`、`apps\live\cli.py`、`apps\sim_train\cli.py`）**2026-10-21 已登记进 `CLI注册表._APPS`**（`adata app <动词>` 可发现、可分派，`python -m apps.<名>`）；但**尚未纳入本域扫描面**（F1~F15 不判它们）—— 纳入需先补静态识别规则（它们不是 `scripts/v2` 下的独立脚本，`collect_entries` 扫不到）。🔴 **2026-11-03 补一层**：子命令名已在 **§2b** 机械列出（读 `apps\<名>\cli.py` 的 `KNOWN_SUBCOMMANDS`），**参数面仍不判**（`--help` 里写了什么、接受哪些旗标，本域不管）。
 - **`strategy backtest --mode rolling` = 只是目录标签**（`apps\strategy\cli.py` 的 `ROLLING_IS_LABEL_ONLY=True`）：它能过值域校验、产物目录按 `_rolling` 命名，但管线里**没有**滚动/多折逻辑（行为与 `--mode full` 相同）。要 IS/OOS 请用 `python -m strategy sweep`（train=`in_sample` / OOS=`out_of_sample`）；口径见 `.agents\docs\回测产物规范.md`「★ 模式 rolling」。判据 = `apps\strategy\tests\test_backtest_cli.py` 的 `[mode]` 段（文档与实现不一致即红）。
 - **英文别名（F15）**：`_cli` 路线的别名由 `_cli.normalize_flags` 自动生效（帮助不列，可发现性由本清单 + CLI接口规范 §5 承担）；其他路线必须在 `--help` 里暴露别名，否则 F15 红。
 - `--help` **超时 = 硬红**（判据 F5：说明帮助路径在重活之后）；只有「跑完但 >20s」才 WARN（`--help-max-secs` 可调）。
