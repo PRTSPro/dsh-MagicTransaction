@@ -87,7 +87,7 @@ A 股 `biz` 46.4 亿行（4.8 倍）却只有 457 个文件 —— 因为它「�
 | `--load --month YYYY-MM` | 重建一个月（可 `--datasets` / `--freqs` 缩小） |
 | `--load-all` | 重建事实层里所有月份（断点续跑；`--max-units` 可分批） |
 | `--resume` | 等价 `--load-all`，但要求进度文件存在（续跑语义显式化） |
-| `--verify` | 逐 (数据集,档,日) 与**旧库**对拍行数与内容指纹；不一致 **rc=1** |
+| `--verify` | 逐 (数据集,档,日) 与**旧库**对拍行数与内容指纹；不一致 **rc=1**。允许的"预期正差"只有两种：**差异台账**点名（`raw_fuller/raw_only`，差值逐单元相符）**或事实层背书**（业务层该日行数 == 事实层该日行数且比旧库多；2026-11-04 起，DEF-20261104-02）。**失败也 emit data**（2026-10-29 起）—— 判据红了必须点得出名 |
 | `--maintain` | v2 收尾：expire_snapshots + cleanup_old_files（`--compact` 再加小文件合并） |
 | `--status` | v2 现状：逐表行数/文件数/分区/快照 + 与旧库行数对照 |
 | `--print-ddl` | 打印冻结 DDL（不含任何写操作） |
@@ -966,6 +966,108 @@ def day_counts(con, qualifier: str, spec: Spec, month: str, freq: str | None,
     return out
 
 
+def fact_day_rows(fact_root, ds: str, freq: str | None, day: str, con,
+                  cache: dict | None = None) -> int | None:
+    r"""事实层某 `(数据集, 档, 日)` 的**行数**；没有该日的 parquet ⇒ `None`（**不许当 0**）。
+
+    为什么需要（DEF-20261104-02 / 20261102-03，2026-11-04）：`--verify` 对「旧库无该日」只认
+    `source_conflicts.json` 里的 `raw_only/raw_fuller` 登记，而那份台账由 `加密事实层.py` 从
+    **REST 链**的 raw↔lake 差异生成 ⇒ **归档源直写**的数据集（`metrics_5m`）在台账里
+    **一条记录都没有**（实测 6,251 条里 metrics 0 条），于是它每天都必然判"多 v2 ⇒ 红"，
+    而红出来的东西无法修（台账结构上补不进）。
+    ⇒ 改用**更硬的证据**：业务层该日行数 **等于** 事实层该日行数才算预期正差（逐日硬相等，
+    不是"另一个脚本写的 JSON 说了算"）。只在对不上的日上调用 ⇒ 一天一个 parquet，几十毫秒。
+    ⚠️ 本规则**只比行数**；"行数相同但内容被换"由 `加密质检.py` 的 C15b（内容摘要）负责。
+    """
+    cache = {} if cache is None else cache
+    key = (ds, freq or "", day)
+    if key in cache:
+        return cache[key]
+    p = Path(fact_root) / ds
+    if freq:
+        p = p / freq
+    p = p / day[:7] / f"{day}.parquet"
+    if not p.is_file():
+        cache[key] = None
+        return None
+    n = int(con.execute("SELECT count(*) FROM read_parquet(?)", [p.as_posix()]).fetchone()[0])
+    cache[key] = n
+    return n
+
+
+def _nsym(t: tuple) -> int | None:
+    """`day_counts` 的逐日元组里取"只数"；`--no-content` 时元组只有 1 项（只比行数）⇒ None。"""
+    return int(t[1]) if len(t) > 1 else None
+
+
+def day_verdict(v2_rows: int, v2_nsym: int | None, old_rows: int | None,
+                old_nsym: int | None, fact_rows: int | None, kind: str,
+                jdelta: int) -> tuple[str, int, str]:
+    r"""**单日判定（纯函数）** —— `--verify` 的全部口径都在这里，`--self-test` 直接喂构造数据。
+
+    返回 `(verdict, dv, detail)`：`verdict ∈ {'raw_ledger','fact_equal','bad'}`；
+    `dv` = 该日"预期正差"行数（bad 时无意义）。
+
+    允许的两种"预期正差"（**只有这两种**）：
+      · `raw_ledger`：差异台账把这一天登记成 `raw_only` / `raw_fuller`，且
+        `delta == 0`（台账未给逐日 delta）或 `delta == dv`（逐值相符）；
+      · `fact_equal`：**业务层该日行数 == 事实层该日行数**（`fact_rows`，读的是事实层 parquet
+        逐日 `count(*)`），且 `dv > 0`（业务层比旧库多）。
+        ⇒ 2026-11-04 新增（DEF-20261104-02 / 20261102-03）。起因：差异台账由
+        `加密事实层.py` 从 **REST 链** raw↔lake 差异生成，而**归档源直写**的数据集
+        （`metrics_5m`）在台账里**一条记录都没有**（实测 6,251 条里 metrics 0 条）⇒
+        那些日永远判红且**无法修**。改成逐日硬相等是**更硬的证据**，不是豁免。
+    其余一律 `bad`（含 `raw_short` 方向不符、v2 比旧库**少**、事实层比业务层少/多）。
+
+    ⚠️ 边界：`fact_equal` **只比行数**；"行数相同、内容被换"由 `加密质检.py::C15b` 负责。
+    """
+    if old_rows is None:
+        # 旧库整天没有该日 ⇒ dv = 该日全部行数
+        dv = int(v2_rows)
+        zz = f"{d_txt(v2_rows, v2_nsym)}（旧库无此日）"
+    else:
+        dv = int(v2_rows) - int(old_rows)
+        zz = (f"{d_txt(v2_rows, v2_nsym)} vs 旧库 {int(old_rows):,} 行/"
+              f"{'-' if old_nsym is None else int(old_nsym)} 只（差 {dv:+,}）")
+    if kind == "raw_short":
+        # 台账口径：`raw_short` = "raw 结构不全 ⇒ 保留基线" ⇒ 业务层行数**本应等于基线**。
+        # 不等就是方向矛盾（本仓 2026-11-02 出单时的 `long_short/taker_ratio` 就是这一形），
+        # **不许被事实层背书救** —— 否则"台账说保留基线、事实层却更全"这种自相矛盾会被洗绿。
+        return ("bad", 0,
+                f"{zz}（台账 raw_short =「保留基线」⇒ 行数本应相等，方向矛盾必红；"
+                f"事实层该日 {('无文件' if fact_rows is None else f'{int(fact_rows):,} 行')}）")
+    if kind in ("raw_fuller", "raw_only"):
+        if dv > 0 and (jdelta == 0 or dv == jdelta):
+            return "raw_ledger", dv, f"{zz}（台账 {kind} delta={jdelta}）"
+        # 台账**点了名**却与实测对不上 ⇒ 两个来源互相矛盾，必须人工对账；
+        # 不许用事实层背书绕过去（那会把"台账坏了"这件事静默洗掉）。
+        return ("bad", 0,
+                f"{zz}（台账 kind={kind} delta={jdelta} 与实测差 {dv:+,} **矛盾** ⇒ "
+                f"必须人工对账，不许用事实层背书绕过；"
+                f"事实层该日 {('无文件' if fact_rows is None else f'{int(fact_rows):,} 行')}）")
+    if dv == 0:
+        # 逐日行数相同、但 `v2[d] != old[d]` ⇒ 差异在**内容指纹**（判据的第二半）。
+        # ⚠️ 2026-11-04 实测坑：把它当成"事实层背书"去比行数会得到 "N == N ⇒ 更全" 的假绿，
+        #    所以这里必须先判"行数相同 ⇒ 内容差异"，且**不许**走事实层背书（背书只解释行数差）。
+        return ("bad", 0,
+                f"{zz}（行数相同 ⇒ **内容指纹不同**（逐日内容摘要不等）；"
+                f"事实层该日 {('无文件' if fact_rows is None else f'{int(fact_rows):,} 行')}"
+                f"—— 本档只解释行数差，内容差必须人工定位）")
+    if dv > 0 and fact_rows is not None and int(v2_rows) == int(fact_rows):
+        return ("fact_equal", dv,
+                f"{zz}（业务层=事实层 {int(fact_rows):,} 行 ⇒ 事实层比旧库更全）")
+    return ("bad", 0,
+            f"{zz}（台账 kind={kind or '无'} delta={jdelta}；"
+            f"事实层该日 {('无文件' if fact_rows is None else f'{int(fact_rows):,} 行')}"
+            f"{'= 业务层' if (fact_rows is not None and int(fact_rows) == int(v2_rows)) else '≠ 业务层'}"
+            f" ⇒ 不是事实层更全）")
+
+
+def d_txt(rows: int, nsym: int | None) -> str:
+    """`v2 17,092 行/240 只`（给人读的一侧读数）。"""
+    return f"v2 {int(rows):,} 行/{'-' if nsym is None else int(nsym)} 只"
+
+
 # ---------------------------------------------------------------- --init
 def cmd_init(con, args) -> int:
     lake_dir = Path(args.lake_dir)
@@ -1360,41 +1462,47 @@ def cmd_verify(con, args) -> int:
     details: list[dict] = []
     explained_delta = 0
     unexplained: list[str] = []
+    #: 事实层背书（2026-11-04，DEF-20261104-02）："业务层该日行数 == 事实层该日行数" 的天数与行数
+    fact_delta = 0
+    n_fact_days = 0
+    _fact_cache: dict = {}
     for i, (ds, fq, m) in enumerate(units, 1):
         spec = SPECS[ds]
         v2 = day_counts(con, V2_ALIAS, spec, m, fq, with_content=not args.no_content)
         old = day_counts(con, OLD_ALIAS, spec, m, fq, with_content=not args.no_content)
         nv = sum(int(v[0]) for v in v2.values())
         no = sum(int(v[0]) for v in old.values())
-        daybad, dayexpected = [], []
+        daybad, dayexpected, dayfact = [], [], []
         for d in sorted(set(v2) | set(old)):
             if d not in v2:
-                daybad.append(f"{d}:缺v2({int(old[d][0])}行)")
-            elif d not in old:
-                # 旧库整天没有 ⇒ 只有 `raw_only`（原始层有、旧库从没入过库）能解释
-                kind, jdelta = conf.get((ds, fq or "", d), ("", 0))
-                dv = int(v2[d][0])
-                if kind in ("raw_only", "raw_fuller") and (jdelta == 0 or dv == jdelta):
-                    dayexpected.append(f"{d}:{kind}:+{dv}(旧库无此日)")
-                    explained_delta += dv
-                else:
-                    daybad.append(f"{d}:多v2({dv}行,kind={kind or '无'},json_delta={jdelta})")
-            elif v2[d] != old[d]:
-                # 行数不等 ⇒ 只允许"事实层更全"这一类：`raw_fuller` 或 `raw_only`。
-                #   🔴 2026-10-28 实测帐：raw_fuller 2,483,783 行 + raw_only 8,358 行
-                #      = **2,492,141**，与 Lead/dev-fact 报给全量的数字**逐值相等**。
-                #   （`raw_short` 是"raw 结构不全 ⇒ 保留基线"，行数应当相等；若不等则是我这边错，必须红。）
-                #   同时用 JSON 的 per-unit `delta` 做**逐单元**核对（不等照样红）。
-                kind, jdelta = conf.get((ds, fq or "", d), ("", 0))
-                dv = int(v2[d][0]) - int(old[d][0])
-                if kind in ("raw_fuller", "raw_only") and dv > 0 and (jdelta == 0 or dv == jdelta):
-                    dayexpected.append(f"{d}:{kind}:+{dv}")
-                    explained_delta += dv
-                else:
-                    daybad.append(f"{d}:v2={v2[d]} old={old[d]}(kind={kind or '无'},"
-                                  f"json_delta={jdelta})")
+                daybad.append(f"{d}: 缺 v2（旧库 {int(old[d][0]):,} 行）")
+                continue
+            if d in old and v2[d] == old[d]:
+                continue                     # 逐日行数 + 内容指纹**完全一致** ⇒ 无事
+            kind, jdelta = conf.get((ds, fq or "", d), ("", 0))
+            fr = None
+            if not (kind in ("raw_only", "raw_fuller")
+                    and (jdelta == 0 or int(v2[d][0]) == jdelta)):
+                # 只有台账解释不了时才去读事实层（一天一个 parquet，几十毫秒）
+                fr = fact_day_rows(args.fact_root, ds, fq, d, con, _fact_cache)
+            verdict, dv, detail = day_verdict(
+                int(v2[d][0]), _nsym(v2[d]),
+                None if d not in old else int(old[d][0]),
+                None if d not in old else _nsym(old[d]),
+                fr, kind, jdelta)
+            if verdict == "bad":
+                daybad.append(f"{d}: {detail}")
+            elif verdict == "fact_equal":
+                dayexpected.append(f"{d}: {detail}")
+                explained_delta += dv
+                fact_delta += dv
+                n_fact_days += 1
+                dayfact.append(f"{d}:+{dv}")
+            else:                                        # "raw_ledger"
+                dayexpected.append(f"{d}: {detail}")
+                explained_delta += dv
         if nv != no and not daybad and not dayexpected:
-            daybad.append(f"合计 {nv} vs {no}")
+            daybad.append(f"合计 {nv:,} vs {no:,}")
         if daybad:
             bad += 1
             unexplained.extend(f"{ds}/{fq or '-'}/{x}" for x in daybad[:20])
@@ -1406,7 +1514,9 @@ def cmd_verify(con, args) -> int:
                         "day_mismatches": daybad[:50],
                         "n_day_mismatches": len(daybad),
                         "day_expected_raw_fuller": dayexpected[:50],
-                        "n_day_expected": len(dayexpected)})
+                        "n_day_expected": len(dayexpected),
+                        "day_expected_fact": dayfact[:50],
+                        "n_day_expected_fact": len(dayfact)})
         if len(units) > 20 and (i % 25 == 0 or i == len(units)):
             hr(f"    …已比对 {i}/{len(units)}（不一致 {bad}）")
     # 人读表（中文按显示宽度对齐）
@@ -1449,10 +1559,15 @@ def cmd_verify(con, args) -> int:
         gaps.append({"table": t, "v2_rows": n_v2, "old_rows": n_old, "note": spec.note})
 
     if explained_delta:
-        hr(f"  ℹ 预期正差：{fmt_n(explained_delta)} 行（raw_fuller + raw_only，事实层比旧库更全，"
-           f"Lead 2026-10-28 口径；已逐 (档,日) 与 JSON 的 delta 对过，不是错）")
+        hr(f"  ℹ 预期正差：{fmt_n(explained_delta)} 行（raw_fuller + raw_only + **事实层背书**，"
+           f"事实层比旧库更全；台账口径 Lead 2026-10-28；事实层背书 2026-11-04 起"
+           f"（DEF-20261104-02）—— 后者要求**业务层该日行数 == 事实层该日行数**，已逐日硬核过）")
+        if fact_delta:
+            hr(f"    其中**事实层背书** {fmt_n(fact_delta)} 行 / {n_fact_days} 天"
+               f"（不是台账说的，是拿事实层 parquet 逐日 count(*) 比出来的）")
     hr(f"  结论：{'✓ 全部一致（含预期正差）' if bad == 0 else f'✗ {bad} 个单元不一致'}"
-       f"（判据 = 逐日行数 + 内容指纹；行数不等只允许 raw_fuller 且必须为正）")
+       f"（判据 = 逐日行数 + 内容指纹；行数不等只允许 raw_fuller/raw_only 登记，"
+       f"或业务层该日 == 事实层该日且比旧库多）")
     if bad:
         _shown = unexplained[:8]
         hr(f"  未解释差异样例（{len(_shown)}/{len(unexplained)} 条）：{_shown}")
@@ -1470,6 +1585,9 @@ def cmd_verify(con, args) -> int:
         emit(bad == 0, "crypto-rebuild --verify",
              {"units": details, "n_mismatch": bad, "not_covered": gaps,
               "raw_fuller_expected_delta": explained_delta,
+              # 2026-11-04（DEF-20261104-02）：把"事实层背书"单列 —— 台账说不清的那部分
+              # 有独立证据，读的人不必去猜"预期正差里有几行是靠 JSON 台账认的"。
+              "fact_expected_delta": fact_delta, "n_fact_expected_days": n_fact_days,
               # 🔴 2026-10-29（lead）：**机器接口不截断**（能拿全就拿全），
               #    人读输出才截断 —— 但**必须说清"共 N 条、完整清单怎么拿"**，
               #    否则只是把 8 条截断换成 200 条截断，病灶没除。
@@ -3300,6 +3418,36 @@ def cmd_self_test(args) -> int:
         #     ⚠️ 逻辑**只有一份**（`_ledger_two_layers_selftest`）：`--self-test-ledger` 也调它，
         #        否则两条入口会漂（本仓的"同一职责只许一份实现"）。
         _ledger_two_layers_selftest(chk)
+
+        # ⑮ 🔴 `DEF-20261104-02`：`day_verdict`（**纯函数**，--verify 的全部单日口径）。
+        #    正例证明"事实层背书"这条路真的能放行；负例证明它**不是逃生门**。
+        #    负例化身（改回去必红）：把 `fact_equal` 分支删掉 ⇒ ⑮a/⑮c 立刻红（回退成"多 v2 ⇒ 红"）；
+        #    把它放宽成"fact_rows 非空就算" ⇒ ⑮b/⑮d 立刻红（差 1 行也放行）。
+        _vd = day_verdict
+        chk(_vd(1000, 5, None, None, 1000, "", 0)[0] == "fact_equal",
+            "⑮a 旧库无该日 + 业务层=事实层 ⇒ 认预期正差（不是红）")
+        chk(_vd(1000, 5, None, None, 999, "", 0)[0] == "bad",
+            "⑮b 旧库无该日 + 事实层差 1 行 ⇒ **必红**（事实层背书不许当逃生门）")
+        chk(_vd(1000, 5, None, None, None, "", 0)[0] == "bad",
+            "⑮c 旧库无该日 + 事实层没有该日 ⇒ 必红（无证据不许放行）")
+        chk(_vd(1000, 5, 900, 4, 1000, "", 0)[0] == "fact_equal",
+            "⑮d 旧库有该日、业务层比旧库多 100 且=事实层 ⇒ 认预期正差")
+        chk(_vd(1000, 5, 900, 4, 1001, "", 0)[0] == "bad",
+            "⑮e 旧库有该日但事实层 1,001 ≠ 业务层 1,000 ⇒ 必红")
+        chk(_vd(900, 4, 1000, 4, 900, "", 0)[0] == "bad",
+            "⑮f 业务层比旧库少（-100）⇒ 必红（预期正差只允许「更全」这一个方向）")
+        chk(_vd(1000, 5, None, None, 1000, "raw_only", 1000)[0] == "raw_ledger",
+            "⑮g 台账 raw_only 且 delta 逐值相符 ⇒ 走老路（台账口径保留）")
+        chk(_vd(1000, 5, None, None, 1000, "raw_only", 900)[0] == "bad",
+            "⑮h 台账 delta 与实测不符 ⇒ 必红（台账不是免死金牌）")
+        chk(_vd(1000, 5, 900, 4, 1000, "raw_short", 0)[0] == "bad",
+            "⑮i kind=raw_short 但业务层比旧库多 ⇒ 必红（方向矛盾必须红，不许被事实层背书救）")
+        # ⑮j 🔴 2026-11-04 实测抓到的**我自己引入的假红**：重构时漏了"逐日完全一致就跳过"，
+        #    于是 2019-09 那 23 天（行数、内容全等）被判成"内容指纹不同"。
+        #    负例化身：把 `if v2[d] == old[d]: continue` 删掉 ⇒ 快档立刻 60 条假红（实得）。
+        chk(_vd(288, 1, 288, 1, 288, "", 0)[0] == "bad",
+            "⑮j 行数相同但内容摘要不同 ⇒ 必红，且判词必须点明「行数相同 ⇒ 内容指纹不同」"
+            if "内容指纹" in _vd(288, 1, 288, 1, 288, "", 0)[2] else "⑮j 判词没点明内容差异")
     finally:
         try:
             shutil.rmtree(scratch, ignore_errors=True)

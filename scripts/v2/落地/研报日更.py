@@ -489,6 +489,29 @@ class DocxPage(SourceAltFormat):
         super().__init__(content, "docx")
 
 
+def _body_hint(body: bytes) -> str:
+    r"""非 PDF 响应的**内容特征**（给报错文案用）—— 2026-11-05，DEF-20261103-08。
+
+    起因：旧报错只写"非挑战页"，实测 `AP202610211830757877` 是一份 **GBK 文本页**，
+    但要靠手工解 EdgeOne cookie + 逐编码试解才看得出来（一条 `fail` 让 research 连续 8 晚 rc=1）。
+    ⇒ 把"能看出来的东西"直接写进报错：① 哪些结构化标记在哪个编码下命中；
+    ② 有没有 PDF/DOCX/HTML 特征。这样下次看台账就知道该不该补识别分支。
+    """
+    hints = []
+    for enc in R.TEXT_PAGE_ENCODINGS:
+        try:
+            head = body[:R.TEXT_PAGE_HEAD].decode(enc, errors="replace")
+        except Exception:                                     # noqa: BLE001
+            continue
+        if R.TEXT_PAGE_BODY_MARK in R._canon_marks(head):
+            hints.append("%s 命中%s" % (enc, R.TEXT_PAGE_BODY_MARK))
+    if not hints:
+        hints.append("任何编码都没命中%s" % R.TEXT_PAGE_BODY_MARK)
+    if b"<html" in body[:2000].lower() or b"<!doctype" in body[:2000].lower():
+        hints.append("像 HTML")
+    return "；" + "、".join(hints)
+
+
 def fetch_pdf(rep_id: str, keep_path: Path = None) -> bytes:
     """取 PDF（含 EdgeOne 挑战处理）。返回原始字节。
 
@@ -546,7 +569,8 @@ def fetch_pdf(rep_id: str, keep_path: Path = None) -> bytes:
             except Exception as e:                                # noqa: BLE001
                 last = RuntimeError("docx 解析失败：%s: %s" % (type(e).__name__, e))
                 continue
-        last = RuntimeError("非 PDF 响应（%d bytes，非挑战页）" % len(body))
+        last = RuntimeError("非 PDF 响应（%d bytes，非挑战页%s）：首 16 字节 %s"
+                            % (len(body), _body_hint(body), body[:16].hex()))
         time.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
     if text_page is not None:
         raise (DocxPage(text_page) if text_kind == "docx" else TextPage(text_page))
@@ -603,9 +627,11 @@ def do_markdown(con, days: list, scope: str, force: bool, limit: int, keep_pdf: 
                     empty = len(body) < 50
                     if empty:
                         body = ""
+                    _enc = R.decode_text_page(e.content, limit=R.TEXT_PAGE_HEAD)[1]
                     path, nbytes, sha = R.write_md(day, r, body, "text-page", empty=empty)
                     _md_index(con, day, rid, path, nbytes, 1, "text-page",
-                              "empty" if empty else "ok", "源侧未给 PDF，用源侧文本页（原样渲染）",
+                              "empty" if empty else "ok",
+                              "源侧未给 PDF，用源侧文本页（%s 解码，原样渲染）" % _enc,
                               sha=sha)
                     stat["empty" if empty else "ok"] += 1
                     stat["text_page"] = stat.get("text_page", 0) + 1

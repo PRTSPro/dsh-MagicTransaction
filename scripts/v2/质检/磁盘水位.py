@@ -15,12 +15,39 @@ r"""磁盘水位：工作区 / 回测中间件 / 缓存 / 盘可用空间的**�
 | 指标 | 采集方式 | WARN | FAIL |
 |:--|:--|--:|--:|
 | `工作区\回测\runs` 目录数 | `os.scandir` **一层** | > 300 | > 600 |
+| **`工作区\回测\runs` 可回收量**（2026-11-04） | `runs_lifecycle.plan()` **只读**（不删） | 不判红（**信息行**） | — |
 | **已完成** run（有 `metrics.json`）的 `inputs\` **最大**体积 | 枚举全部 run，逐个 `st_size` | 任一个 > 20 MB | 任一个 > 40 MB |
 | **未完成** run（无 `metrics.json`）带 `inputs\` 的**个数 / 总量** | 同上（体积量到 `MEASURE_CAP`=50 个） | > 20 个 / > 2 GB | > 50 个 / > 5 GB |
 | 未完成 run 的**单 run** 体积 | 同上 | 任一个 > 20 MB | **不判红**（保留原始件是刻意的） |
+| **`报告\回测` run 目录数**（2026-11-04 新增） | 两层 `scandir`（策略 × run） | > 3000 | > 6000 |
+| **`报告\回测` 体量**（2026-11-04 新增） | 递归 `st_size`（**只读元数据**） | > 20 GB | > 50 GB |
+| **`_state\tmp` 体量**（2026-11-04 新增） | 递归 `st_size`（读不到的**不计** ⇒ 下界） | > 2 GB | > 5 GB |
+| **`_state\tmp` 一层项数 / 不可读项数**（2026-11-04 新增） | `os.scandir` + 逐目录 `try/except` | > 5000 项 / **不可读 > 0** | > 20000 项 |
 | `_cache\mat` 总量（物化缓存，P1 尚未落地） | 递归（约千级 key） | > 150 GB | > 250 GB |
 | E 盘可用 | `shutil.disk_usage` | < 80 GB | < 50 GB |
 | `工作区` 根下**游离** `回测runs` 之类误落点名 | 一层 + junction 判定 | 存在即 WARN | — |
+
+## 2026-11-04（一次性补齐 5 张缺陷单的盲区，DEF-20261104-04 / -03 / 12 / 14 / DEF-20261103-01）
+
+这一轮改的是**同屏可执行**，不是阈值：
+
+1. **判据与可回收量同屏**（DEF-20261104-03 ③ / DEF-20261103-01 ③）：原来只报「1000 个目录 > 600」
+   ⇒ 红是恒定的，因为**没人知道自己能删什么**。现在多了「runs 可回收量」行 —— 它直接调
+   `apps\strategy\runs_lifecycle.py::plan()`（**只读**，一个字节都不动），并给出
+   `默认策略 0 候选` 的**逐条原因分解**，加一条 **`--older-than` 探针阶梯**（1 / 3 / 7 天）：
+   「降到 3 天窗能收 197 个 / 3.23 GB」这种话才是可执行的。
+   🔴 阈值一个都没动（`RUNS_WARN/RUNS_FAIL` 仍是 300/600）——**红照红，只是红得知道下一步**。
+2. **正式产物区进视野**（DEF-20261103-12）：`报告\回测` 此前**没有任何判据**（310 个策略 /
+   5098 个 run / 8.84 GB 只增不减），判据却给 PASS 的假安心。
+3. **`_state\tmp` 进视野 + 不可读项报数**（DEF-20261104-04 ② / DEF-20261103-14 ③）：
+   306 个目录 ACL 拒绝（`Everyone:(I)(CI)(DENY)(DC)`，当前用户不在 ACL 里）⇒
+   任何 `os.walk` / `du` / 洁净度判据都**看不见**它们。本判据用 `os.scandir` + 逐目录
+   `try/except` **先报数再点名**（读不到也计数），并把"不可读 > 0"直接记 WARN ——
+   **读不到 ≠ 干净**，这是本仓复发率最高的一类假绿。
+4. **处置提示指向真能跑的命令**（DEF-20261104-04 ①）：`strategy.exe` **没有 `runs` 子命令**
+   （`%MDT% strategy runs --help` ⇒ rc=2 `bad_args`），真入口是 **Python 侧**
+   `cd E:\A-data\apps && %PY% -m strategy runs prune`。本脚本里**三处**提示全部改成后者，
+   并加了静态自检（`--self-test` ①⑦）把"改回去"当场判红。
 
 ## 两个桶 + 不抽样（2026-10-27 改口径，DEF-20261027-02）
 
@@ -42,8 +69,19 @@ r"""磁盘水位：工作区 / 回测中间件 / 缓存 / 盘可用空间的**�
 ## 为什么这么快（设计约束：门禁每轮都跑，必须秒级）
 
 全量 `du` 要几十秒（`工作区\架构审计_20261025\measure_workdir.py` 实测），**不能进门禁**。
-所以这里一律**只读元数据**：一层 scandir 数目录、抽 20 个 run 看 `st_size`、
-缓存按 key 递归（千级）、盘可用一次系统调用。正常态实测 **< 1s**。
+所以这里一律**只读元数据**：一层 scandir 数目录、抽 50 个 run 看 `st_size`、
+缓存按 key 递归（千级）、盘可用一次系统调用。
+
+**2026-11-04 实测**（加入 `报告\回测` 8.84 GB / 5098 目录 + `_state\tmp` 2.67 GB / 6535 项
+两块新面之后）：`collect` **3.0 s**（tmp 2.4 s · 报告 0.86 s · 可回收量 0.42 s），
+整条命令 **3.8 s**。加面前是 0.15 s。慢的根因不是本脚本：`nt.scandir` 在这台机器
+E: 盘上**每次 43 µs**，而 `_state\tmp` 一个临时区就有 **22,975 个目录** ——
+这笔钱**正是本判据要量的东西**（临时区失控），清干净就自动回落。
+两条已做的优化（都是实测出来的）：
+1. junction 判定用 `DirEntry.stat(follow_symlinks=False)`（scandir 缓存）而非
+   `os.path.isjunction()+lstat` 两次 syscall ⇒ 11.9 万条目上 **10.75 s → 3.8 s**；
+2. 递归体积加**条目闸** `TREE_CAP`（150,000，防病态挂死，**不是抽样**）：触闸则
+   `truncated=True` 且读数**改写成下界**并显示出来。
 
 ## 两条已知陷阱（不处理就会给出假读数）
 
@@ -74,6 +112,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -99,6 +138,47 @@ PARTIAL_GB_WARN, PARTIAL_GB_FAIL = 2.0, 5.0          # **未完成** run 带 inp
 INPUT_MB_WARN = DONE_MB_WARN                         # 未完成桶的**单 run** 体积只到 WARN（同一 20 MB 线）
 CACHE_GB_WARN, CACHE_GB_FAIL = 150.0, 250.0          # `_cache\mat` 总量
 FREE_GB_WARN, FREE_GB_FAIL = 80.0, 50.0              # E 盘可用（WARN 是下界、FAIL 更低）
+
+# ── 2026-11-04 新增三块面的阈值（**新面，不是放宽**：这些读数此前根本不存在）─────────────
+#: `报告\回测`（正式产物区）的 run 目录数：310 策略 × 累计 run。
+#: 缺省按 DEF-20261103-12 §5 的建议"**先只 WARN**"（正式产物是**证据**，不能像临时区那样删）：
+#: WARN 3000 / FAIL 6000 = 2 倍线，给的是"真该定保留策略了"的时点，不是"该删了"。
+#: 实测 2026-11-04：310 策略 / 5098 个 run / 8.84 GB ⇒ 目录数 WARN、体量 PASS。
+REPORT_RUNS_WARN, REPORT_RUNS_FAIL = 3000, 6000
+REPORT_GB_WARN, REPORT_GB_FAIL = 20.0, 50.0
+#: `_state\tmp`（写盘临时区）：缺陷单建议 WARN 2 GB / FAIL 5 GB（DEF-20261103-14 §5）。
+#: 一层项数另判：> 5000 项 WARN（实测稳态 6554 项）、> 20000 项 FAIL。
+TMP_GB_WARN, TMP_GB_FAIL = 2.0, 5.0
+TMP_ITEMS_WARN, TMP_ITEMS_FAIL = 5000, 20000
+#: **不可读项 > 0 即 WARN**（DEF-20261104-04 ②：读不到 = 不可审计空间，不许当 0 报）。
+#: 这类目录（ACL `Everyone:(I)(CI)(DENY)(DC)`）既算不出体积也删不掉，只有报数才有人管。
+TMP_UNREADABLE_WARN = 1
+#: 可回收量**探针阶梯**（天）：默认保留窗是 7 天，实测 1000 个 run 全部 < 7 天 ⇒ 候选恒 0。
+#: 阶梯只给读数（"降到 3 天窗能收 197 个 / 3.23 GB"），**不改默认策略、不删任何东西**。
+RECLAIM_WINDOWS = (1.0, 3.0, 7.0)
+#: 🔴 清理入口的**唯一正确写法**（DEF-20261104-04 ①）：
+#: `strategy.exe`（Rust `md_tools`）**没有 `runs` 子命令**（`%MDT% strategy runs --help` ⇒ rc=2
+#: `{"code":"bad_args","message":"未知子命令 strategy"}`）；真入口在 **Python 侧**
+#: `apps\strategy\cli.py::_runs`，且必须先 `cd apps`（`-m strategy` 靠 cwd 解析包）。
+#: 本文件里**任何**处置提示只许用 `PRUNE_FULL`，`--self-test` ⑱ 组会把裸写法当场判红。
+#:
+#: 🔴 **盘符一个都不许写字面量**（AGENTS 硬约束 3b + 门禁「跨盘一致性」域 D1 棘轮）：
+#: 三个常量一律从 `ROOT`（本文件唯一登记的根字面量）派生 —— 与 `业务层重建.py::PY` /
+#: `事实台账.py::PY` 同一写法。⚠️ 2026-11-04 第一版写的是 `PRUNE_CWD = r"E:\A-data\apps"`，
+#: 当场被 D1 判红（`rs-root` 规则只认"引号里的三层根"，裸字符串也算 ⇒ 该文件字面量 2 处 > 基线 1 处）；
+#: 派生之后判词恢复基线，**提示文案照样显示绝对路径**（那是给人照抄的，值由 ROOT 算出而非写死）。
+PY_EXE = str(ROOT / ".venv" / "Scripts" / "python.exe")
+PRUNE_CWD = str(ROOT / "apps")
+PRUNE_CMD = f'"{PY_EXE}" -m strategy runs prune'
+#: 照抄可执行（cmd）：`cd /d` 才能跨盘切目录；路径加引号防空格。
+PRUNE_FULL = f'cd /d "{PRUNE_CWD}" && {PRUNE_CMD}'
+#: 收尾「处置」行（`main` 末尾唯一出口）。**必须**从 `PRUNE_FULL` 拼出来，
+#: 这样"提示与真入口"只有一处可漂（`--self-test` ⑱e 断言它指向真入口）。
+DISPOSAL_HINT = (f"① 回测中间件 → `{PRUNE_FULL}`（**缺省 dry-run**，看清候选再加 `--apply`；"
+                 f"`strategy.exe` 没有 runs 子命令）或 `工作区归档.py --plan`；"
+                 f"② 缓存 → `strategy mat prune`（P1 落地后）；③ 空间 → 清理工作区/归档到 G:；"
+                 f"④ `_state\\tmp` → `门禁.py::_sweep_safe_tmp` 的 `failed` 数（删不掉的需人改 ACL）；"
+                 f"⑤ **阈值不许为了让本条变绿而调大**（放宽要老板表态）")
 #: 「已跑完产物层」的**终态标记**（DEF-20261027-02 的口径校准，2026-10-27 实测）：
 #: 缺陷单原写「有 `metrics.json`」，但实测 `工作区\回测\runs` 下 **478 个 run 一个都没有**
 #: （`metrics.json` 跟着**报告产物目录**走，不在 run 目录里；`find -name metrics.json` = 0）。
@@ -120,6 +200,38 @@ MISPLACED_NAMES = ("回测runs", "回测_runs", "回测中间件", "回测临时
 
 RUNS_DIR = Path("工作区") / "回测" / "runs"
 CACHE_DIR = Path("_cache") / "mat"
+#: 2026-11-04 新增两块面（此前完全不在判据视野里）
+REPORT_DIR = Path("报告") / "回测"
+TMP_DIR = Path("_state") / "tmp"
+
+
+def _prompt_hits(text: str) -> list:
+    """找出**指向不存在命令**的处置提示：裸 `strategy runs prune`（前面没有 `-m `）。
+
+    DEF-20261104-04 ①：`strategy.exe`（Rust `md_tools`）没有 `runs` 子命令 ⇒
+    `%MDT% strategy runs --help` 返回 rc=2 `{"code":"bad_args","message":"未知子命令 runs"}`。
+    真入口是 Python 侧 `cd apps && %PY% -m strategy runs prune`。
+    这条判据是**静态可证伪**的：谁把提示改回裸写法，`--self-test` 当场红
+    （比"人肉读一遍"可靠 —— 实测该文案漂了 3 处而没人发现）。
+    """
+    return [ln.strip() for ln in str(text or "").splitlines()
+            if re.search(r"(?<!-m )strategy runs prune", ln)]
+
+
+def _entry_reparse(e) -> bool:
+    """**用 scandir 缓存**判一个 `DirEntry` 是不是 junction/symlink（0 次额外 syscall）。
+
+    为什么单独有这一个（2026-11-04 性能实测）：`dir_bytes` 要过 **118,766** 个条目，
+    而 `is_junction(Path)` 每次都额外付 `os.path.isjunction`（内部又一次 stat）+ `os.lstat`
+    ⇒ 实测 `is_junction` 独占 **4.5 s / 全量 10.75 s**（`_state\\tmp` + `报告\\回测` 两棵树）。
+    `DirEntry.stat(follow_symlinks=False)` 在 Windows 上由 scandir 一次性填好，**不再 syscall**。
+    """
+    try:
+        if e.is_symlink():
+            return True
+        return bool(getattr(e.stat(follow_symlinks=False), "st_reparse_tag", 0))
+    except OSError:
+        return False
 
 
 def is_junction(p: Path) -> bool:
@@ -151,36 +263,61 @@ def count_subdirs(p: Path) -> dict:
                 except OSError:
                     continue
                 out["dirs"] += 1
-                if is_junction(Path(e.path)):
+                if _entry_reparse(e):
                     out["junctions"] += 1
     except OSError as e:
         out["error"] = f"{type(e).__name__}: {e}"
     return out
 
 
-def dir_bytes(p: Path) -> int:
-    """递归体积（**跳过 junction**；入口也判）。只用 `st_size`，不读内容。"""
+def dir_bytes_ex(p: Path, cap: int | None = None) -> tuple:
+    """递归体积（**跳过 junction**；入口也判）。返回 `(bytes, entries, truncated)`。
+
+    `cap` = **条目数**上限（不是抽样！）：只为"病态目录不让门禁挂死"兜底。
+    实测本机 `nt.scandir` 一次 43 µs（E: 盘 + 2.3 万个目录 = 1.26 s），所以
+    `_state\\tmp` / `报告\\回测` 这种面必须有闸；超限时 `truncated=True` 且**读数改写成下界**
+    （调用方必须把它显示出来 —— 见 `tmp_stats` / `reports_stats` 的 `bytes_lower_bound`）。
+    """
     if not p.is_dir() or is_junction(p):
-        return 0
+        return 0, 0, False
     total = 0
+    entries = 0
+    truncated = False
     stack = [p]
     while stack:
         d = stack.pop()
         try:
             with os.scandir(d) as it:
                 for e in it:
+                    entries += 1
+                    if cap is not None and entries > cap:
+                        truncated = True
+                        stack.clear()
+                        break
                     try:
-                        if is_junction(Path(e.path)):
+                        if _entry_reparse(e):                   # scandir 缓存判定，不额外 stat
                             continue
                         if e.is_dir(follow_symlinks=False):
                             stack.append(Path(e.path))
                         elif e.is_file(follow_symlinks=False):
-                            total += e.stat().st_size
+                            # `follow_symlinks=False` 用的是 scandir 缓存（0 syscall）；
+                            # 缺省 `e.stat()` 会**再付一次 os.stat**。
+                            total += e.stat(follow_symlinks=False).st_size
                     except OSError:
                         continue
         except OSError:
             continue
-    return total
+    return total, entries, truncated
+
+
+def dir_bytes(p: Path) -> int:
+    """递归体积（**跳过 junction**；入口也判）。只用 `st_size`，不读内容。"""
+    return dir_bytes_ex(p)[0]
+
+
+#: 递归体积的**条目闸**（`_state\\tmp` / `报告\\回测` 两棵树）：**不是抽样**，
+#: 只是不让病态目录把门禁挂死（当前实测 5.7 万 / 5.2 万条目 ⇒ 远未触闸）。
+TREE_CAP = 150000
 
 
 def scan_inputs(runs: Path, cap: int = MEASURE_CAP) -> dict:
@@ -289,6 +426,173 @@ def misplaced_dirs(root: Path) -> list:
     return found
 
 
+def reports_stats(root: Path) -> dict:
+    """`报告\\回测`（**正式产物区**）的 run 目录数 / 体量（DEF-20261103-12 的盲区）。
+
+    为什么必须进判据：这是**证据区**（回测结论的可复现凭据），只增不减，而此前
+    一条判据都不看它 ⇒ 磁盘水位给"PASS"的**假安心**（实测 2026-11-04：310 个策略 /
+    5098 个 run / 8.84 GB，而判据的 rows 里一个字都没有）。
+
+    口径：两层 `scandir`（`<策略>/<run>/`）+ `run.json` 存在性（**反向索引的同源**），
+    体量递归 `st_size`（**只读元数据**，不读内容；实测 5098 目录 / 0.5 s）。
+    """
+    d = root / REPORT_DIR
+    out = {"path": str(d), "exists": d.is_dir(), "strategies": 0, "runs": 0,
+           "with_run_json": 0, "bytes": 0, "gb": 0.0, "entries": 0, "truncated": False,
+           "bytes_lower_bound": False, "error": None}
+    if not out["exists"]:
+        return out
+    try:
+        with os.scandir(d) as it:
+            names = [e.name for e in it if e.is_dir(follow_symlinks=False)]
+    except OSError as e:
+        out["error"] = f"{type(e).__name__}: {e}"
+        return out
+    out["strategies"] = len(names)
+    for st in names:
+        sp = d / st
+        try:
+            with os.scandir(sp) as it:
+                for e in it:
+                    if not e.is_dir(follow_symlinks=False):
+                        continue
+                    out["runs"] += 1
+                    try:
+                        if (Path(e.path) / "run.json").is_file():
+                            out["with_run_json"] += 1
+                    except OSError:
+                        pass
+        except OSError:
+            continue
+    out["bytes"], out["entries"], out["truncated"] = dir_bytes_ex(d, TREE_CAP)
+    out["gb"] = round(out["bytes"] / 1e9, 2)
+    out["bytes_lower_bound"] = bool(out["truncated"])
+    return out
+
+
+def tmp_stats(root: Path, days: float = 7.0) -> dict:
+    """`_state\\tmp`（写盘临时区）的**项数 / 不可读项数 / >7 天项数 / 体量**（DEF-20261104-04 ②）。
+
+    🔴 **核心口径：读不到也计数**。实测（2026-11-04）`_state\\tmp` 一层 **6554** 项，其中
+    **306** 个目录 `os.scandir` 抛 `PermissionError`（ACL `Everyone:(I)(CI)(DENY)(DC)`，
+    当前用户 `WORKSTATION\17151` 不在 ACL 里）⇒ `Get-ChildItem -Recurse` / `du` / `os.walk`
+    对它们**全部静默跳过**，所以任何"洁净度"判据都报不出这块空间。
+    本函数逐目录 `try/except`：**能读的进体积、读不到的进 `unreadable` 并点名** ——
+    `bytes_gb` 因此是**下界**（显式标注 `bytes_lower_bound=True`），不许当真实体量。
+
+    另：`older` 用 mtime 判（`e.stat()` 对 ACL-拒锁**仍可读** —— 实测 81 项 >7 天且 stat 成功，
+    但它们**删不掉**：`rmtree` 会先要 listdir。所以"删不掉"这件事归 `门禁.py::_sweep_safe_tmp`
+    的 `failed` 计数报，本判据只负责"有多大、看不见多少"）。
+    """
+    d = root / TMP_DIR
+    out = {"path": str(d), "exists": d.is_dir(), "items": 0, "unreadable": 0,
+           "older": 0, "older_unreadable": 0, "older_denied": 0, "bytes": 0, "gb": 0.0,
+           "entries": 0, "truncated": False, "bytes_lower_bound": True,
+           "unreadable_names": [], "older_denied_names": [], "error": None}
+    if not out["exists"]:
+        return out
+    cutoff = time.time() - float(days) * 86400
+    try:
+        with os.scandir(d) as it:
+            entries = list(it)
+    except OSError as e:
+        out["error"] = f"{type(e).__name__}: {e}"
+        return out
+    out["items"] = len(entries)
+    for e in entries:
+        is_old = False
+        try:
+            st = e.stat(follow_symlinks=False)          # stat 不要求 listdir 权限
+            is_old = st.st_mtime <= cutoff
+        except OSError:
+            # stat 都读不到 ⇒ 新旧不知道 ⇒ **按"可能很旧"计**，不许当新的放过
+            out["older_unreadable"] += 1
+            is_old = True
+        if is_old:
+            out["older"] += 1
+        try:
+            if e.is_dir(follow_symlinks=False):
+                with os.scandir(e.path) as sub:        # 只是"能不能进去看一眼"
+                    next(iter(sub), None)
+        except PermissionError:
+            out["unreadable"] += 1
+            if len(out["unreadable_names"]) < 5:
+                out["unreadable_names"].append(e.name)
+            if is_old:                                  # 旧的 + 读不进去 = **必然删不掉**
+                out["older_denied"] += 1
+                if len(out["older_denied_names"]) < 5:
+                    out["older_denied_names"].append(e.name)
+        except OSError:
+            pass
+    # 体积：`dir_bytes_ex` 对读不到的目录 `continue` ⇒ 结果本身是**下界**；
+    # 再加"条目闸截断"这一种下界原因 ⇒ `bytes_lower_bound` 两种任一成立都是 True。
+    out["bytes"], out["entries"], out["truncated"] = dir_bytes_ex(d, TREE_CAP)
+    out["gb"] = round(out["bytes"] / 1e9, 2)
+    out["bytes_lower_bound"] = bool(out["truncated"] or out["unreadable"] or out["older_unreadable"])
+    return out
+
+
+def _load_runs_lifecycle():
+    """按**文件路径**载入 `apps\\strategy\\runs_lifecycle.py`（回收口径的**唯一来源**）。
+
+    为什么不 `from strategy import runs_lifecycle`：那会先执行 `strategy\\__init__.py`
+    （ctx/loader/runner）⇒ 实测 **872 ms**；按路径载入 **21 ms**，而门禁每轮都要跑本判据。
+    为什么不在这里重写一份 plan()：**回收口径只许有一个**（`runs_lifecycle.plan()` 已被
+    CLI `runs prune`、`auto_gc`、`tests/test_runs_lifecycle.py` 共用）——
+    判据侧另写一份必然漂移成"判据说能删、工具说不能"（正是 DEF-20261103-01 的形态）。
+    """
+    import importlib.util
+
+    p = ROOT / "apps" / "strategy" / "runs_lifecycle.py"
+    spec = importlib.util.spec_from_file_location("_adata_runs_lifecycle", str(p))
+    if spec is None or spec.loader is None:              # pragma: no cover
+        raise ImportError(f"载入不了 {p}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def reclaim_stats(runs: Path, windows: tuple = RECLAIM_WINDOWS, **plan_kw) -> dict:
+    """`工作区\\回测\\runs` 的**可回收量**（**只读**：调 `plan()`，一个字节都不动）。
+
+    DEF-20261104-03 ③ / DEF-20261103-01 ③ 的验收面：**目录数必须与可回收量同屏**，
+    否则"红"永远不可执行（实测默认策略恒 0 候选：1000 个 run 全部 < 7 天，
+    再被 `keep_last=20` 与 `protect_hours=24` 各吃掉一截 ⇒ 20+149+831=1000，**全保护**）。
+
+    返回：{ok, error, dirs, default:{candidates,gb,skipped_by_reason},
+           ladder:[{older_than_days,candidates,gb,skipped_by_reason}], advice, ms}
+    `ok=False` ⇒ 判据必须报 SKIP/WARN 而**不许**当成"0 可回收"（读不到 ≠ 没有）。
+    `plan_kw` **只给自检用**（夹具里 `keep_last=0` 才测得到"分桶语义"）：
+    生产调用恒用默认保留策略 —— 本判据不替老板决定保留口径。
+    """
+    import time as _t
+
+    t0 = _t.time()
+    out: dict = {"ok": False, "error": None, "dirs": 0, "default": None, "ladder": [],
+                 "advice": "", "ms": 0.0, "n_marker": 0, "index_needed": False,
+                 "n_success": 0, "n_no_report": 0, "n_unknown": 0}
+    try:
+        rl = _load_runs_lifecycle()
+        # 🔴 **不在这里重写分诊**：`runs_lifecycle.triage()` 是唯一实现（CLI 与判据共用），
+        #    否则必然漂移成"判据说能删、工具说不能"——那正是 DEF-20261103-01 的形态。
+        tri = rl.triage(root=str(runs), windows=tuple(windows), **plan_kw)
+        out.update(dirs=tri.get("dirs") or 0, default=tri.get("default"),
+                   ladder=tri.get("ladder") or [], advice=tri.get("advice") or "",
+                   n_marker=tri.get("n_marker") or 0,
+                   n_success=tri.get("n_success") or 0,
+                   n_no_report=tri.get("n_success_no_report") or 0,
+                   n_unknown=tri.get("n_unknown") or 0,
+                   index_needed=bool(tri.get("index_needed")))
+        if tri.get("error"):
+            out["error"] = tri["error"]
+        else:
+            out["ok"] = True
+    except Exception as e:                                # noqa: BLE001 —— 判据不许因它崩
+        out["error"] = f"{type(e).__name__}: {e}"
+    out["ms"] = round((_t.time() - t0) * 1000, 1)
+    return out
+
+
 def collect(root: Path) -> dict:
     """采全部事实（**只读元数据**）。"""
     runs = root / RUNS_DIR
@@ -296,6 +600,9 @@ def collect(root: Path) -> dict:
         "root": str(root),
         "runs": count_subdirs(runs),
         "inputs": scan_inputs(runs),
+        "reclaim": reclaim_stats(runs),
+        "reports": reports_stats(root),
+        "tmp": tmp_stats(root),
         "cache": cache_stats(root),
         "disk": disk_stats(root),
         "misplaced": misplaced_dirs(root),
@@ -321,11 +628,40 @@ def judge(facts: dict) -> dict:
                      f"> {RUNS_WARN} / > {RUNS_FAIL}", "SKIP" if not r.get("exists") else v))
         if v == "FAIL":
             fails.append(f"`{RUNS_DIR}` 有 {n} 个目录 > {RUNS_FAIL} ⇒ 回测中间件失控"
-                         f"（清理入口：`strategy runs prune` / `工作区归档.py --plan`）")
+                         f"（**能收多少见下一行「runs 可回收量」**；入口："
+                         f"`{PRUNE_FULL}` / `工作区归档.py --plan`）")
         elif v == "WARN":
-            warns.append(f"`{RUNS_DIR}` 有 {n} 个目录 > {RUNS_WARN}（硬线 {RUNS_FAIL}）⇒ 该 prune 了")
+            warns.append(f"`{RUNS_DIR}` 有 {n} 个目录 > {RUNS_WARN}（硬线 {RUNS_FAIL}）⇒ 该 prune 了"
+                         f"（入口：`{PRUNE_FULL}`）")
         if not r.get("exists"):
             skips.append(f"`{RUNS_DIR}` 不存在（没跑过回测？）—— 本项没验")
+
+    # ①b **可回收量**（2026-11-04，DEF-20261104-03 ③ / DEF-20261103-01 ③）：
+    #     为什么必须与目录数**同屏**：实测默认策略恒 0 候选（1000 个 run 全部 < 7 天 +
+    #     keep_last=20 + protect_hours=24 ⇒ 全保护）⇒ 只报"1000 > 600"的红是**不可执行**的，
+    #     长期恒红会训练人忽略告警。这一行把"能删多少、为什么现在删不了"直接摆出来。
+    rc = facts.get("reclaim") or {}
+    if not rc or not rc.get("ok"):
+        rows.append(("runs 可回收量", f"读不出来：{rc.get('error') or '未采集'}",
+                     "不判红（**信息行**；读不到 ≠ 没东西可回收）", "SKIP"))
+        skips.append(f"runs 可回收量没验成（{rc.get('error') or '未采集'}）—— "
+                     f"按 `{PRUNE_FULL}` 手查")
+    else:
+        _d = rc.get("default") or {}
+        _lad = [x for x in (rc.get("ladder") or []) if x.get("candidates")]
+        _lad_s = "；".join(f"{x['older_than_days']:g} 天窗 ⇒ {x['candidates']} 个 / {x['gb']} GB"
+                          for x in _lad[:2]) or "1/3/7 天窗都 0 候选"
+        rows.append(("runs 可回收量",
+                     f"默认 {_d.get('candidates', 0)} 个 / {_d.get('gb', 0)} GB"
+                     f"（跳过 {'／'.join(f'{k}={v}' for k, v in sorted((_d.get('skipped_by_reason') or {}).items())) or '无'}）"
+                     f" · 探针：{_lad_s}"
+                     f" · 三桶：完成 {rc.get('n_success', 0)} / 无报告 {rc.get('n_no_report', 0)}"
+                     f" / 无 marker {rc.get('n_unknown', 0)}",
+                     "不判红（**信息行**：红由目录数判）", "PASS"))
+        _why = rc.get("advice") or ""
+        if not _d.get("candidates") and rc.get("dirs", 0) > RUNS_WARN:
+            warns.append(f"`{RUNS_DIR}` {rc.get('dirs')} 个目录**数多但默认策略可回收 0 个** ⇒ "
+                         f"{_why}。⚠️ 处置要老板拍板（删数据），判据侧只给读数与命令")
 
     # ② run 的 inputs 体积 —— **两个桶**（DEF-20261027-02；阈值一个都没动）
     #    已完成（有 metrics.json）：成功路径该 prune ⇒ 用**最大**判，> 40 MB 即 FAIL（比旧"均值"更严）；
@@ -368,7 +704,7 @@ def judge(facts: dict) -> dict:
             if v == "FAIL":
                 fails.append(f"**未完成** run 带 `inputs\\` 的 {pn} 个 / {round(pg, 2)} GB"
                              f"（硬线 {PARTIAL_N_FAIL} 个 / {PARTIAL_GB_FAIL} GB）⇒ 中断 run 的原始件没有 TTL"
-                             f"（清理入口：`strategy runs prune` / `工作区归档.py --plan`）")
+                             f"（入口：`{PRUNE_FULL}` / `工作区归档.py --plan`）")
             elif v == "WARN":
                 warns.append(f"未完成 run 带 `inputs\\` 的 {pn} 个 / {round(pg, 2)} GB / 单 run 最大 {pmax} MB"
                              f"（硬线 {PARTIAL_N_FAIL} 个 / {PARTIAL_GB_FAIL} GB）—— 保留是刻意的，但**没有 TTL**")
@@ -376,7 +712,92 @@ def judge(facts: dict) -> dict:
             warns.append(f"带 `inputs\\` 的 run {i.get('with_inputs', 0)} 个 > 量体积上限 {i.get('cap')} 个"
                          f"（只量了最新的 {i.get('measured')} 个）—— 读数只覆盖较新的一批，别当全量")
 
-    # ③ `_cache\mat` 总量
+    # ③ `报告\回测` —— **正式产物区**（2026-11-04 新增，DEF-20261103-12）
+    #    为什么：这是"证据区"（回测结论的可复现凭据），只增不减，而此前**一条判据都不看它**
+    #    ⇒ 判据给 PASS 的假安心（实测 310 策略 / 5098 个 run / 8.84 GB）。
+    #    阈值按缺陷单建议"先只 WARN"：正式产物不能像临时区那样删，所以 FAIL 线设在 2 倍处。
+    rp = facts.get("reports") or {}
+    if not rp.get("exists"):
+        rows.append(("报告\\回测 目录", "目录不存在（没落过正式产物？）",
+                     f"run 数 > {REPORT_RUNS_WARN} / > {REPORT_RUNS_FAIL} · > {REPORT_GB_WARN} / > {REPORT_GB_FAIL} GB",
+                     "SKIP"))
+        skips.append("`报告\\回测` 不存在 —— 正式产物区本项没验")
+    else:
+        rn, r_gb = int(rp.get("runs") or 0), float(rp.get("gb") or 0.0)
+        v = "FAIL" if (rn > REPORT_RUNS_FAIL or r_gb > REPORT_GB_FAIL) else (
+            "WARN" if (rn > REPORT_RUNS_WARN or r_gb > REPORT_GB_WARN) else "PASS")
+        rows.append(("报告\\回测 run 数/体量",
+                     f"{rn} 个 run（{rp.get('strategies')} 策略 / {rp.get('with_run_json')} 有 run.json）"
+                     f" / {r_gb} GB",
+                     f"> {REPORT_RUNS_WARN} / > {REPORT_RUNS_FAIL} 个 · > {REPORT_GB_WARN} / > {REPORT_GB_FAIL} GB",
+                     v))
+        if v == "FAIL":
+            fails.append(f"`报告\\回测` {rn} 个 run / {r_gb} GB 超硬线（{REPORT_RUNS_FAIL} 个 / "
+                         f"{REPORT_GB_FAIL} GB）⇒ 正式产物区的保留策略必须定下来"
+                         f"（**证据区，不许按临时区删**：先归档到 G: 再删，入口 `工作区归档.py --plan`）")
+        elif v == "WARN":
+            warns.append(f"`报告\\回测` {rn} 个 run / {r_gb} GB > WARN 线（{REPORT_RUNS_WARN} 个 / "
+                         f"{REPORT_GB_WARN} GB，硬线 {REPORT_RUNS_FAIL} 个 / {REPORT_GB_FAIL} GB）"
+                         f" ⇒ **看得见**了，回收口径要老板定（证据区只增不减）")
+
+    # ④ `_state\tmp` —— 写盘临时区（2026-11-04 新增，DEF-20261104-04 ② / DEF-20261103-14 ③）
+    #    🔴 两条读数必须都在：**体量**（下界）+ **不可读项数**（读不到 = 不可审计空间，
+    #    任何 `os.walk`/`du`/洁净度判据都静默跳过它们；实测 306 个 ACL 拒锁目录）。
+    tp = facts.get("tmp") or {}
+    if not tp.get("exists"):
+        rows.append(("_state\\tmp 体量", "目录不存在",
+                     f"> {TMP_GB_WARN} / > {TMP_GB_FAIL} GB", "SKIP"))
+        skips.append("`_state\\tmp` 不存在 —— 临时区体量本项没验")
+    else:
+        t_gb = float(tp.get("gb") or 0.0)
+        lb = "（下界）" if tp.get("bytes_lower_bound") else ""
+        v = "FAIL" if t_gb > TMP_GB_FAIL else ("WARN" if t_gb > TMP_GB_WARN else "PASS")
+        rows.append(("_state\\tmp 体量", f"{t_gb} GB{lb}（{tp.get('items')} 项 / >7 天 {tp.get('older')}）",
+                     f"> {TMP_GB_WARN} / > {TMP_GB_FAIL} GB（只统计读得到的）", v))
+        if v == "FAIL":
+            fails.append(f"`_state\\tmp` {t_gb} GB{lb} > {TMP_GB_FAIL} GB ⇒ 写盘临时区没有收敛"
+                         f"（回收口 = `门禁.py::_sweep_safe_tmp`，7 天 TTL；删不掉的会报 `failed`）")
+        elif v == "WARN":
+            warns.append(f"`_state\\tmp` {t_gb} GB{lb} > {TMP_GB_WARN} GB（硬线 {TMP_GB_FAIL} GB）"
+                         f" —— 稳态不该这么大，看看是不是有域在自己的 `mkdtemp()` 里囤东西")
+        unr, un = int(tp.get("unreadable") or 0), int(tp.get("older_unreadable") or 0)
+        _names = "、".join(tp.get("unreadable_names") or [])
+        vu = "WARN" if unr >= TMP_UNREADABLE_WARN else "PASS"
+        rows.append(("_state\\tmp 不可读项", f"{unr} 个（scandir 被拒）"
+                     + (f"；点名：{_names}" if _names else "")
+                     + (f"；mtime 都读不到 {un} 个" if un else ""),
+                     f">= {TMP_UNREADABLE_WARN} 即 WARN（**读不到 ≠ 干净**）", vu))
+        if vu == "WARN":
+            warns.append(f"`_state\\tmp` 有 {unr} 个目录**读不进去**（ACL 拒绝，实测形如 "
+                         f"`Everyone:(I)(CI)(DENY)(DC)`；{_names}）⇒ 它们既算不进体积也删不掉"
+                         f"（`门禁.py` 的 `_sweep_safe_tmp` 会报 `failed`），属**不可审计空间**。"
+                         f"清理需人改 ACL（命令见 `工作区\\磁盘洁净_20261104\\修复报告.md`）")
+        ti = int(tp.get("items") or 0)
+        if ti > TMP_ITEMS_FAIL:
+            fails.append(f"`_state\\tmp` 一层 {ti} 项 > {TMP_ITEMS_FAIL} ⇒ 临时区项数失控"
+                         f"（不是体积问题，是条目数问题：`mkdtemp` 只增不删）")
+        elif ti > TMP_ITEMS_WARN:
+            warns.append(f"`_state\\tmp` 一层 {ti} 项 > {TMP_ITEMS_WARN}（硬线 {TMP_ITEMS_FAIL}）")
+        # 🔴 ④b「>7 天残留数」（2026-11-04，DEF-20261103-14 ③）：**7 天 TTL 承诺"应为 0"**。
+        #    判 WARN 而不是 FAIL：实测 82 个残留**全部**因 ACL/属主（非当前用户）删不掉，
+        #    不是"判据松"，是"修它要管理员权限"——判红会让**每一轮门禁都红**，
+        #    正是本仓反复治的"恒红 ⇒ 训练人忽略告警"。所以：报数 + 点名 + 给归因与处置命令。
+        od = int(tp.get("older") or 0)
+        od_denied = int(tp.get("older_denied") or 0)
+        _od_names = "、".join(tp.get("older_denied_names") or [])
+        rows.append(("_state\\tmp >7 天残留", f"{od} 个" + (f"（其中不可读=必删不掉 {od_denied} 个"
+                                                          f"{'：' + _od_names if _od_names else ''}）"
+                                                          if od_denied else ""),
+                     "7 天 TTL 的承诺 = 0；删不掉的要给清单与原因", "WARN" if od else "PASS"))
+        if od:
+            warns.append(f"`_state\\tmp` 有 **{od} 个 >7 天残留**本该被 7 天 TTL 收掉却没被收"
+                         f"（其中 {od_denied} 个连 listdir 都被拒 ⇒ **必然删不掉**，点名："
+                         f"{_od_names or '—'}）。归因与「回收/失败」两个数见 `门禁.py` 启动行"
+                         f"（`_sweep_safe_tmp`：**成功才 +1、失败单独计数**）；"
+                         f"处置需管理员 `takeown` + `icacls /reset`（命令见 "
+                         f"`工作区\\磁盘洁净_20261104\\修复报告.md` §2.3）")
+
+    # ⑤ `_cache\mat` 总量
     c = facts.get("cache") or {}
     if not c.get("exists"):
         rows.append(("_cache\\mat 总量", "目录不存在（P1 未落地）",
@@ -391,7 +812,7 @@ def judge(facts: dict) -> dict:
         elif v == "WARN":
             warns.append(f"`_cache\\mat` {gb} GB > {CACHE_GB_WARN} GB（硬线 {CACHE_GB_FAIL} GB）")
 
-    # ④ 盘可用
+    # ⑥ 盘可用
     d = facts.get("disk") or {}
     if d.get("error") or float(d.get("free_gb") or -1) < 0:
         fails.append(f"盘可用空间读不出来（{d.get('path')}）：{d.get('error')}（读不到 ≠ 空间够）")
@@ -406,7 +827,7 @@ def judge(facts: dict) -> dict:
         elif v == "WARN":
             warns.append(f"{d.get('path')} 只剩 {free} GB < {FREE_GB_WARN} GB（硬线 {FREE_GB_FAIL} GB）")
 
-    # ⑤ 误落点名
+    # ⑦ 误落点名
     mis = [m for m in (facts.get("misplaced") or []) if not m.get("junction")]
     if mis:
         warns.append(f"`工作区` 根出现**误落**条目 {len(mis)} 个："
@@ -452,6 +873,19 @@ def _self_test() -> int:
     base = {"root": str(ROOT),
             "runs": {"path": "x", "exists": True, "dirs": 10, "junctions": 0, "error": None},
             "inputs": _inp(),
+            # 2026-11-04 新增三块面的**健康态**夹具（不加进 base ⇒ 老用例会被新行拖成 SKIP/WARN，
+            # 那不是判据变严，是夹具缺字段 —— 自检必须只测一条口径）
+            "reclaim": {"ok": True, "error": None, "dirs": 10,
+                        "default": {"candidates": 0, "mb": 0.0, "gb": 0.0,
+                                    "keep_last": 20, "older_than_days": 7.0,
+                                    "protect_hours": 24.0,
+                                    "skipped_by_reason": {"keep_last": 10}},
+                        "ladder": [], "advice": "默认策略 0 候选（夹具）", "ms": 1.0},
+            "reports": {"path": "x", "exists": True, "strategies": 3, "runs": 100,
+                        "with_run_json": 100, "bytes": 0, "gb": 0.5, "error": None},
+            "tmp": {"path": "x", "exists": True, "items": 100, "unreadable": 0, "older": 0,
+                    "older_unreadable": 0, "bytes": 0, "gb": 0.01,
+                    "bytes_lower_bound": True, "unreadable_names": [], "error": None},
             "cache": {"path": "x", "exists": True, "gb": 1.0},
             "disk": {"path": "E:", "free_gb": 500.0, "total_gb": 512.0, "error": None},
             "misplaced": []}
@@ -492,6 +926,82 @@ def _self_test() -> int:
                                       done={"n": 1, "max_mb": 1.0, "sum_mb": 1.0})})
     chk("⑦ 带 inputs 的 run 超过量体积上限 ⇒ WARN 且点名 truncated",
         any("量体积上限" in w for w in j["warns"]), str(j["warns"][:1]))
+
+    # ── 2026-11-04 新增三块面（报告\回测 / _state\tmp / runs 可回收量）的**两侧夹具** ────────
+    # ⑮ `报告\回测`（DEF-20261103-12 ②③）：2999/3001/6001 个 run、19.9/20.1/50.1 GB。
+    #    能红：把这条从判据里摘掉 ⇒ 本组全部找不到对应行 ⇒ 当场红。
+    for n, want in ((REPORT_RUNS_WARN - 1, "PASS"), (REPORT_RUNS_WARN + 1, "WARN"),
+                    (REPORT_RUNS_FAIL + 1, "FAIL")):
+        j = judge({**base, "reports": {**base["reports"], "runs": n}})
+        chk(f"⑮ 报告\\回测 run 数 {n} ⇒ {want}", j["verdict"] == want, j["verdict"])
+    for gb, want in ((REPORT_GB_WARN - 0.1, "PASS"), (REPORT_GB_WARN + 0.1, "WARN"),
+                     (REPORT_GB_FAIL + 0.1, "FAIL")):
+        j = judge({**base, "reports": {**base["reports"], "gb": gb}})
+        chk(f"⑮b 报告\\回测 体量 {gb} GB ⇒ {want}", j["verdict"] == want, j["verdict"])
+
+    # ⑯ `_state\tmp`（DEF-20261103-14 ③ / DEF-20261104-04 ②）：体量 + **不可读项数**两条都要在
+    for gb, want in ((TMP_GB_WARN - 0.1, "PASS"), (TMP_GB_WARN + 0.1, "WARN"),
+                     (TMP_GB_FAIL + 0.1, "FAIL")):
+        j = judge({**base, "tmp": {**base["tmp"], "gb": gb}})
+        chk(f"⑯ _state\\tmp 体量 {gb} GB ⇒ {want}", j["verdict"] == want, j["verdict"])
+    j = judge({**base, "tmp": {**base["tmp"], "unreadable": 1,
+                               "unreadable_names": ["ac_contract"]}})
+    chk("⑯b `_state\\tmp` 不可读 1 个 ⇒ WARN 且**点名**（读不到 ≠ 干净；这是 306 个 ACL 拒锁的形态）",
+        j["verdict"] == "WARN" and any("ac_contract" in w for w in j["warns"]),
+        (j["verdict"], [w[:60] for w in j["warns"]]))
+    j = judge({**base, "tmp": {**base["tmp"], "items": TMP_ITEMS_WARN + 1}})
+    chk(f"⑯c `_state\\tmp` 项数 {TMP_ITEMS_WARN + 1} ⇒ WARN", j["verdict"] == "WARN", j["verdict"])
+    j = judge({**base, "tmp": {"path": "x", "exists": False, "items": 0, "unreadable": 0,
+                               "older": 0, "older_unreadable": 0, "bytes": 0, "gb": 0.0,
+                               "unreadable_names": [], "error": None}})
+    chk("⑯d `_state\\tmp` 不存在 ⇒ SKIP 不判红（不假装验过）",
+        j["verdict"] == "SKIP" and not j["fails"], j["verdict"])
+
+    # ⑰ 🔴 **DEF-20261104-03 ⑥③ 的负例**：`目录数 601 但可回收 0` ⇒ 判据必须**说清"数多但无可回收"**，
+    #    而不是只丢一句 FAIL。能红：把 ①b 那段"可回收量/全保护原因"删掉 ⇒ 本用例立刻红。
+    j = judge({**base, "runs": {**base["runs"], "dirs": RUNS_FAIL + 1},
+               "reclaim": {"ok": True, "dirs": RUNS_FAIL + 1,
+                           "default": {"candidates": 0, "mb": 0.0, "gb": 0.0,
+                                       "keep_last": 20, "older_than_days": 7.0,
+                                       "protect_hours": 24.0,
+                                       "skipped_by_reason": {"keep_last": 20,
+                                                             "protected_recent": 149,
+                                                             "younger_than_older_than": 831}},
+                           "ladder": [{"older_than_days": 3.0, "candidates": 197, "gb": 3.23,
+                                       "skipped_by_reason": {}}],
+                           "advice": "降到 --older-than 3 可收 197 个 / 3.23 GB", "ms": 1.0}})
+    chk("⑰ 【负例】601 个目录但可回收 0 ⇒ FAIL 且**同屏说清**（读数行给跳过原因+探针，告警给结论）",
+        j["verdict"] == "FAIL"
+        and any("可回收 0 个" in w for w in j["warns"])
+        and any("可回收量" in r[0] and "197" in r[1] and "younger_than_older_than=831" in r[1]
+                for r in j["rows"]),
+        (j["verdict"], [w[:70] for w in j["warns"]], [r[0] for r in j["rows"]]))
+    j = judge({**base, "reclaim": {"ok": False, "error": "ImportError: xxx", "dirs": 0,
+                                   "default": None, "ladder": [], "advice": "", "ms": 0.0}})
+    chk("⑰b 可回收量**读不出来** ⇒ SKIP + 明确写「读不到 ≠ 没东西可回收」（不许当 0 报绿）",
+        any("runs 可回收量" in r[0] and r[3] == "SKIP" for r in j["rows"])
+        and any("没验成" in s for s in j["skips"]),
+        (j["verdict"], j["skips"][:1]))
+
+    # ⑱ 🔴 处置提示必须指向**真能跑的命令**（DEF-20261104-04 ①③ 的可证伪负例）。
+    #    为什么**不扫源文全文**：源文里必然有"裸写法"的反面教材（docstring / 正则 / 本用例），
+    #    全文扫会把自己判红（试过）。改为**行为判据**：让判据在一个必然失败+必然告警的夹具上
+    #    真跑一遍，检查它**吐出来的每一句处置/告警**都指向真入口。
+    chk("⑱ 提示检查器：`-m strategy runs prune` 不算违规", _prompt_hits(
+        "%PY% -m strategy runs prune") == [], _prompt_hits("%PY% -m strategy runs prune"))
+    chk("⑱b 提示检查器：裸 `strategy runs prune` 必被点名（能变红）",
+        len(_prompt_hits("清理入口：`strategy runs prune`")) == 1,
+        _prompt_hits("清理入口：`strategy runs prune`"))
+    _jf = judge({**base, "runs": {**base["runs"], "dirs": RUNS_FAIL + 1},
+                 "inputs": _inp(partial={"n": PARTIAL_N_FAIL + 1, "max_mb": 1.0, "sum_gb": 5.1})})
+    _out = "\n".join(_jf["fails"] + _jf["warns"] + _jf["skips"])
+    chk("⑱c 判据吐出的处置提示**没有**裸 `strategy runs prune`（改回去 ⇒ 这里红）",
+        not _prompt_hits(_out), _prompt_hits(_out)[:3])
+    chk("⑱d 判据吐出的处置提示里给了真入口（`-m strategy runs prune`）",
+        "-m strategy runs prune" in _out, _out[:160])
+    chk("⑱e 收尾「处置」行也走真入口常量（`DISPOSAL_HINT`）",
+        "-m strategy runs prune" in DISPOSAL_HINT and not _prompt_hits(DISPOSAL_HINT),
+        DISPOSAL_HINT[:160])
 
     # ⑥ 缓存：149 / 151 / 251 GB，以及"不存在 ⇒ SKIP 不判红"
     for gb, want in ((CACHE_GB_WARN - 1, "PASS"), (CACHE_GB_WARN + 1, "WARN"),
@@ -570,9 +1080,113 @@ def _self_test() -> int:
         chk("⑯b `run.marker.json` ⇒ 归**已完成**桶（cli.py 生命周期真标记；缺它则 758/875 被漏判）",
             got["done"]["n"] == 1 and got["partial"]["n"] == 0,
             f"done={got['done']['n']} partial={got['partial']['n']}")
+
+        # ⑯c 🔴 DEF-20261103-12 ③ 的验收面：**在临时目录真造 N 个 run 目录**，判据必须能红
+        #    （不是只喂合成事实）。报告区结构 = `报告\回测\<策略>\<run>\`。
+        d_rep = Path(tempdir("磁盘水位_selftest")) / "report_tree"
+        (d_rep / "报告" / "回测" / "st_a").mkdir(parents=True, exist_ok=True)
+        made.append(d_rep)
+        for k in range(REPORT_RUNS_FAIL + 1):        # 6001 个 run 目录（跨 2 个策略）
+            (d_rep / "报告" / "回测" / ("st_a" if k % 2 else "st_b") / f"r{k:05d}").mkdir(
+                parents=True, exist_ok=True)
+        _rs = reports_stats(d_rep)
+        _jr = judge({**base, "reports": _rs})
+        chk(f"⑯e 真目录树 {REPORT_RUNS_FAIL + 1} 个 run（{_rs['strategies']} 策略）⇒ 报告区 FAIL"
+            f"（判据真看得见正式产物区）",
+            _rs["runs"] == REPORT_RUNS_FAIL + 1 and _jr["verdict"] == "FAIL",
+            (_rs["runs"], _rs["strategies"], _jr["verdict"]))
+
+        # ⑰ 🔴 DEF-20261103-01 ④ 的验收面：临时目录造 **3 个 run（1 完成 / 1 中断 / 1 进行中）**，
+        #    证明 `runs_lifecycle.plan()` 的分桶与**本判据**的 `DONE_MARKERS` 口径一致。
+        #    能红：判据把 `run.marker.json` 摘掉 ⇒ 完成桶变 partial（⑯b 先红）；
+        #    plan 把 `protected_no_artifact` 放开 ⇒ "中断 run 进候选"当例红（那会删掉唯一证据）。
+        d3 = Path(tempdir("磁盘水位_selftest")) / "runs_three"
+        art = Path(tempdir("磁盘水位_selftest")) / "artifact_three"
+        art.mkdir(parents=True, exist_ok=True)
+        made.extend([d3, art])
+        _now = time.time()
+        _fmt = lambda ts: time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts))  # noqa: E731
+        for nm, mins_ago, with_marker in (
+                ("done_20261101_000000", 4 * 86400, True),      # 完成（4 天前，有正式产物）
+                ("dead_20261101_000001", 4 * 86400, False),     # 中断（4 天前，**无** marker）
+                ("live_20261104_000002", 60, True)):            # 进行中（1 小时前）
+            rd = d3 / nm
+            (rd / "inputs").mkdir(parents=True, exist_ok=True)
+            (rd / "inputs" / "bars.parquet").write_bytes(blob)
+            os.utime(rd, (_now - mins_ago, _now - mins_ago))   # 无 marker 的 run 靠目录 mtime 定年龄
+            if with_marker:
+                (rd / "run.marker.json").write_text(json.dumps(
+                    {"schema": 1, "status": "success", "run_dir": str(rd),
+                     "run_id": nm, "artifact_dir": str(art), "artifact_exists": True,
+                     "strategy_stem": nm.split("_")[0],
+                     "finished_at": _fmt(_now - mins_ago)}, ensure_ascii=False), encoding="utf-8")
+        _rl = _load_runs_lifecycle()
+        _sc = _rl.scan(str(d3), index={"entries": {}}, sizes=False)
+        _pl = _rl.plan(_sc["rows"], older_than_days=3.0, keep_last=0)
+        _cand = {c["name"] for c in _pl["candidates"]}
+        _why = {s["name"]: s["why"] for s in _pl["skipped"]}
+        chk("⑰ 3 个 run 分桶一致：完成 ⇒ 候选；中断 ⇒ protected_no_artifact；进行中 ⇒ protected_recent",
+            _cand == {"done_20261101_000000"}
+            and _why.get("dead_20261101_000001") == "protected_no_artifact"
+            and _why.get("live_20261104_000002") == "protected_recent",
+            (_cand, _why))
+        # 同源核对：本判据的「已完成桶」必须与 plan 认定的完成态同口径（都认 marker）
+        _gi = scan_inputs(d3)
+        chk("⑰b 判据侧与 prune 侧**同口径**：done 桶=2（完成+进行中）/ partial 桶=1（中断）",
+            _gi["done"]["n"] == 2 and _gi["partial"]["n"] == 1,
+            (_gi["done"]["n"], _gi["partial"]["n"]))
+        # ⑰c 「全保护」形态：3 个 run 全部落在默认 7 天窗内 ⇒ 默认 0 候选，但**阶梯说得出**能收多少
+        _rc3 = reclaim_stats(d3, windows=(1.0, 3.0, 7.0), keep_last=0)
+        chk("⑰c 默认窗全保护时，可回收量仍**说得出**探针数（3 天窗 ≥1 个；默认 0 个）",
+            _rc3.get("ok") and (_rc3.get("default") or {}).get("candidates") == 0
+            and any(x["older_than_days"] == 3.0 and x["candidates"] >= 1
+                    for x in (_rc3.get("ladder") or [])),
+            (_rc3.get("default"), _rc3.get("ladder")))
     finally:
         for d in made:
             _shutil.rmtree(d, ignore_errors=True)
+
+    # ⑱ 🔴 **真入口可执行性**（DEF-20261104-04 ①③ 的端到端面）：
+    #    `strategy.exe strategy runs --help` ⇒ rc=2「未知子命令 runs」（那根本不是入口），
+    #    真入口 `cd apps && %PY% -m strategy runs prune` 必须**真能跑**。
+    #    这里用一个**不存在的 runs 根**去跑：期望 rc=2 + `bad_args` 文案 ⇒ 证明 dispatch 通、
+    #    且**不会**因为自检而碰到任何真 run 目录（零副作用）。实测 0.56 s。
+    import subprocess as _sp
+    try:
+        _pr = _sp.run([sys.executable, "-m", "strategy", "runs", "prune",
+                       "--root", str(Path(tempdir("磁盘水位_selftest")) / "__no_such_runs__")],
+                      cwd=PRUNE_CWD, capture_output=True, timeout=180,
+                      encoding="utf-8", errors="replace",
+                      env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        _txt = (_pr.stdout or "") + (_pr.stderr or "")
+        chk(f"⑱ 真入口 `{PRUNE_FULL}` 可执行"
+            f"（不存在的根 ⇒ rc=2 bad_args，实测 rc={_pr.returncode}）",
+            _pr.returncode == 2 and "runs 目录不存在" in _txt, _txt[-200:])
+    except Exception as _e:                         # noqa: BLE001
+        chk("⑱ 真入口可执行性探针", False, f"{type(_e).__name__}: {_e}")
+
+    # ⑲ 🔴 把 `门禁.py::_sweep_tree` 的回收记账回归**绑进聚合器**：
+    #    `自检覆盖.py` 用「脚本名 in 命令串」判 C1 覆盖，而 `门禁.py` 是 `契约门禁.py` /
+    #    `落地前门禁.py` 的**子串** ⇒ 它被误判成"已覆盖"，实测 `门禁.py --self-test` 的 52 例
+    #    **没有任何门禁域在跑**。本判据的 `--self-test` 收在 `判据自检.py::TARGETS` ⇒ 由这一行
+    #    真正把它跑起来（DEF-20261103-15 ③：假绿回归必须有执行点）。
+    try:
+        _gr = _sp.run([sys.executable, str(ROOT / "scripts" / "v2" / "质检" / "门禁.py"),
+                       "--self-test", "--json"], capture_output=True, timeout=180,
+                      encoding="utf-8", errors="replace",
+                      env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        _gj = {}
+        for _ln in (_gr.stdout or "").splitlines():
+            if _ln.strip().startswith("{"):
+                try:
+                    _gj = json.loads(_ln)
+                except ValueError:
+                    pass
+        chk("⑲ `门禁.py --self-test` 全绿（含 ⑪ `_sweep_tree` 回收记账回归：删不掉 ⇒ 不计已回收）",
+            _gr.returncode == 0 and bool(_gj.get("ok")),
+            (_gr.returncode, (_gj.get("data") or {}).get("fails")))
+    except Exception as _e:                         # noqa: BLE001
+        chk("⑲ `门禁.py --self-test` 探针", False, f"{type(_e).__name__}: {_e}")
 
     ok = 0
     print(f"【{COMMAND} 自检】{len(checks)} 例（阈值：runs {RUNS_WARN}/{RUNS_FAIL} · "
@@ -590,7 +1204,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=f"{COMMAND}：工作区/缓存/回测中间件/盘可用的秒级水位判据")
     ap.add_argument("--json", action="store_true", help="envelope schema=1")
     ap.add_argument("--self-test", action="store_true",
-                    help="判据自证（阈值两侧各一例 + 两桶正负例，32 例）")
+                    help="判据自证（阈值两侧各一例 + 两桶正负例 + 新三面负例 + 真入口探针，"
+                         "57 例 ≈ 60 s（大头是 91k 个夹具文件，改动前就如此））")
     ap.add_argument("--root", default=str(ROOT), help="仓根（默认 E:\\A-data；自检/对拍用）")
     try:
         a = ap.parse_args(argv)
@@ -628,9 +1243,7 @@ def main(argv=None) -> int:
     for s in res["skips"]:
         print(f"  - 未验：{s}")
     if res["fails"]:
-        print("  处置：① 回测中间件 → `strategy runs prune` 或 `工作区归档.py --plan`；"
-              "② 缓存 → `strategy mat prune`（P1 落地后）；③ 空间 → 清理工作区/归档到 G:；"
-              "④ **阈值不许为了让本条变绿而调大**（放宽要老板表态）")
+        print(f"  处置：{DISPOSAL_HINT}")
     print(f"==> {res['verdict']}"
           + (f"（{len(res['fails'])} 项红 / {len(res['warns'])} 项告警 / {len(res['skips'])} 项未验）"
              if res["fails"] or res["warns"] or res["skips"] else ""))

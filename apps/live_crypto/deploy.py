@@ -38,6 +38,9 @@ from typing import Any
 THRESHOLD_ALPHA_NOTE = "alpha 口径：same_pool_equal_weight（run 自带 benchmark_curve）"
 #: G4 需要多少次"非零目标"才算证据充分（低于它判 `weak`）
 MIN_PARITY_SIGNALS = 3
+#: G4 派生列装配用的**资金费缓存目录**（gate 在本机跑；与生产 `/state` 无关、不写台账）。
+#: 复用它 ⇒ 同一台机器上反复跑 `deploy-strategy` 不必每次冷启动拉 58 只（实测冷启动 ~40s）。
+_PARITY_FUNDING_CACHE = Path(__file__).resolve().parents[2] / "_state" / "cache" / "parity_funding"
 
 
 def sha256_of(path: Any) -> str:
@@ -131,12 +134,22 @@ def gate_admission(name: str, *, force: bool = False, report_root: Any = None,
 
 def gate_parity(bars_df: Any, strategy_path: Any, *, cache_bars: int, long_bars: int | None = None,
                 work_dir: Any = None, bar_ms: int | None = None,
-                offsets: list[int] | None = None) -> dict:
+                offsets: list[int] | None = None, spec: dict | None = None,
+                funding_fetch: Any = None) -> dict:
     """G4：长窗口 vs 缓存窗口，目标逐位比。`bars_df` 由调用方给（研究侧数据）。
 
     🔴 **多个 as-of 点**（2026-10-28 自查）：只比最后一根时，稀疏策略很可能"两边都没目标"
     ⇒ 对拍退化成"空 vs 空"的**假绿**。所以沿缓存窗口取若干 as-of 点，
     并统计**非零目标出现次数**（`n_signal`）；一次都没出现 ⇒ `state="vacuous"`，**不算通过**。
+
+    🔴 **派生列（`crypto_columns`）必须在这里补上**（2026-11-04，magicr5 上实盘的硬前置）：
+    策略声明了 `funding_3d` 之类派生列时，研究侧 bars 只有 OHLCV ⇒ 信号 SQL 直接
+    `Binder Error: column "funding_3d" not found`，`deploy-strategy` 抛 `[internal] BadArgs`
+    而**不是可读的闸门结论**（r4b 与 r5 都中）。补派生列用**生产同一个函数**
+    （`magic.attach_funding_for_round`，见 `magic.run_round` 的同一调用），
+    **不允许 gate 自己再写一套算法**（两套 = 口径分裂，gate 绿着生产红着）。
+    拿不到资金费 ⇒ `state="nodata"` 判红（可 `--force` 记 waiver 越过），**不静默放过**。
+    给了 `spec` 但没声明 `crypto_columns` ⇒ 不做任何事（r1_b 等老策略行为逐位不变）。
     """
     import tempfile
 
@@ -145,6 +158,22 @@ def gate_parity(bars_df: Any, strategy_path: Any, *, cache_bars: int, long_bars:
     if bars_df is None or len(bars_df) == 0:
         return {"id": "G4 窗口 parity", "ok": False, "state": "nodata",
                 "detail": "没有研究侧 bar 可对拍 ⇒ 判不了（用 --skip-parity 显式跳过）"}
+    # —— 派生列装配（与生产同源；2026-11-04）——
+    _cols = [str(c) for c in ((spec or {}).get("crypto_columns") or [])]
+    if spec and _cols:
+        from .magic import FundingUnavailable, attach_funding_for_round   # noqa: PLC0415
+
+        _sd = Path(work_dir) if work_dir else _PARITY_FUNDING_CACHE
+        try:
+            _sd.mkdir(parents=True, exist_ok=True)
+            bars_df, _finfo = attach_funding_for_round(
+                bars_df, spec=spec, state_dir=_sd,
+                now_ms=int(time.time() * 1000), fetch=funding_fetch)
+        except FundingUnavailable as e:
+            return {"id": "G4 窗口 parity", "ok": False, "state": "nodata",
+                    "detail": (f"派生列 {_cols} 装配失败（与生产同一函数 "
+                               f"`magic.attach_funding_for_round`）：{str(e)[:240]}")}
+
     long_bars = int(long_bars or max(int(cache_bars) * 3, int(cache_bars) + 200))
     per = bars_df.groupby("ts_code").size()
     if int(per.max()) < int(long_bars):
@@ -308,7 +337,7 @@ def build_plan(strategy_file: Any, *, force: bool = False, skip_parity: bool = F
               "detail": "按 --skip-parity 显式跳过（未验证项，会写进指针）"}
     else:
         g4 = gate_parity(bars_df, strategy_file, cache_bars=keep, long_bars=long_bars,
-                         work_dir=work_dir, bar_ms=int(need["bar_ms"]))
+                         work_dir=work_dir, bar_ms=int(need["bar_ms"]), spec=spec)
     # 🔴 `--force` 只越"**没证据**"（vacuous/nodata/short），**不越"有反证"**（diff）：
     #    窗口会改信号是实打实的错误（DEF-20261027-14），不能用一句 force 抹掉。
     if force and not g4.get("ok") and g4.get("state") in {"vacuous", "nodata", "short", "weak"}:

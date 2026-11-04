@@ -48,11 +48,114 @@ struct Section {
     detail: Value,
 }
 
+/// 🔴 **判读边界（单一真源）**：这些段**只报不判** —— 不进 `summary.stale/missing/busy`，
+/// 也不影响退出码（各域独立节奏：加密 7×24、公告按公告日、研报按发布日、期货按交易日+夜盘归属；
+/// 算进来会让各域故障域串线）。
+///
+/// 但「不判」**必须明说**（DEF-20261103-13）：`--json` 里它们出现在
+/// `summary.not_judged` / `summary.not_judged_status` / `sections[].judged=false`，
+/// 且 `summary.stale_all` / `data.all_ok` 把未判段也计入 —— **要么判、要么明说没判，不许默认绿**。
+///
+/// 与 `--json` 的**一一对应**由单测 `not_judged_constant_matches_sections` 互锁：
+/// 段名改名（如 `fut` → `futures`）或新增段漏登记 ⇒ 该测试当场变红。
+const NOT_JUDGED: [&str; 5] = ["finance", "crypto", "ann", "rep", "fut"];
+
 impl Section {
+    fn judged(&self) -> bool {
+        !NOT_JUDGED.contains(&self.name)
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "name": self.name, "status": self.st.tag(),
+            // 🆕 2026-11-04（DEF-20261103-13）：每段自证「参不参与判读」。
+            // 加字段不改既有字段（`status` 仍是 `stale` 这种原始状态，语义不变）。
+            "judged": self.judged(),
             "latest": self.latest, "note": self.note, "detail": self.detail,
+        })
+    }
+}
+
+/// 判读账目：**被判段 / 未判段两桶都算**。
+///
+/// 为什么要有它（DEF-20261103-13）：旧实现只统计被判段，字段却叫 `stale/missing/busy`
+/// ⇒ 同一份 JSON 里 `summary.stale=0` 与 `sections[crypto].status="stale"` **自相矛盾**，
+/// 任何读 `ok`/`summary` 的守门脚本都得出"全绿"；11 段里 5 段根本没进判据。
+///
+/// 现在（**只加不改**：既有三键的语义与数值一个字不变，只是**新增**自证字段）：
+///   · `judged`            —— 参与判读的段数（分母，`stale+missing+busy` 未必铺满）；
+///   · `stale/missing/busy`—— **只统计被判段**（既有字段，语义不变）；
+///   · `stale_all/missing_all/busy_all` —— **含未判段**的总账（自证用）；
+///   · `not_judged`        —— 未判段名单（= 源码 `NOT_JUDGED` 常量）；
+///   · `not_judged_status` —— 未判段的**实际状态**（`crypto: stale`：没判 ≠ 判过是绿）；
+///   · `not_judged_stale/missing` —— 未判段里真 stale/missing 的（可直接判红，不必再查）。
+#[derive(Debug, Default, PartialEq)]
+struct Tally {
+    judged: usize,
+    stale: usize,
+    missing: usize,
+    busy: usize,
+    stale_all: usize,
+    missing_all: usize,
+    busy_all: usize,
+    not_judged: Vec<&'static str>,
+    not_judged_status: Vec<(&'static str, &'static str)>,
+    not_judged_stale: Vec<&'static str>,
+    not_judged_missing: Vec<&'static str>,
+}
+
+impl Tally {
+    fn of(sections: &[Section]) -> Self {
+        let mut t = Tally::default();
+        for s in sections {
+            let (stale, missing, busy) = (
+                usize::from(s.st == St::Stale),
+                usize::from(s.st == St::Missing),
+                usize::from(s.st == St::Busy),
+            );
+            t.stale_all += stale;
+            t.missing_all += missing;
+            t.busy_all += busy;
+            if s.judged() {
+                t.judged += 1;
+                t.stale += stale;
+                t.missing += missing;
+                t.busy += busy;
+            } else {
+                t.not_judged.push(s.name);
+                t.not_judged_status.push((s.name, s.st.tag()));
+                if s.st == St::Stale {
+                    t.not_judged_stale.push(s.name);
+                }
+                if s.st == St::Missing {
+                    t.not_judged_missing.push(s.name);
+                }
+            }
+        }
+        t
+    }
+
+    /// 全量读数：**含未判段**的"是不是真的都绿"。`false` ⇒ 至少有一段不绿，
+    /// 具体落在被判段（`stale/missing`）还是未判段（`not_judged_stale/missing`）看分项。
+    fn all_ok(&self) -> bool {
+        self.stale_all == 0 && self.missing_all == 0
+    }
+
+    fn to_json(&self) -> Value {
+        let mut nj = serde_json::Map::new();
+        for (n, st) in &self.not_judged_status {
+            nj.insert((*n).into(), json!(st));
+        }
+        json!({
+            // —— 既有三键：**语义与数值一字不变**（只统计被判段），见结构体注释 ——
+            "stale": self.stale, "missing": self.missing, "busy": self.busy,
+            // —— 新增自证字段（只加不改）——
+            "judged": self.judged,
+            "stale_all": self.stale_all, "missing_all": self.missing_all, "busy_all": self.busy_all,
+            "not_judged": self.not_judged,
+            "not_judged_status": nj,
+            "not_judged_stale": self.not_judged_stale,
+            "not_judged_missing": self.not_judged_missing,
         })
     }
 }
@@ -1623,21 +1726,9 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         fact, biz, ind, index, finance, crypto, ann, rep, fut, channel, health,
     ];
     // 判据只统计 A 股链路 + 通道/健康；`crypto`/`ann`/`rep`/`fut` 与 `finance` 一样是**独立节奏，只报不判**
-    // （加密 7×24、公告按公告日期、研报按发布日、期货按交易日+夜盘归属，都由独立脚本驱动；
-    //  算进来会让各域的故障域串在一起）
-    const NOT_JUDGED: [&str; 5] = ["finance", "crypto", "ann", "rep", "fut"];
-    let (mut n_stale, mut n_missing, mut n_busy) = (0, 0, 0);
-    for s in &sections {
-        if NOT_JUDGED.contains(&s.name) {
-            continue;
-        }
-        match s.st {
-            St::Stale => n_stale += 1,
-            St::Missing => n_missing += 1,
-            St::Busy => n_busy += 1,
-            _ => {}
-        }
-    }
+    // （判读边界常量 = 模块级 `NOT_JUDGED`，与 `--json` 的 not_judged 字段由单测互锁）
+    let t = Tally::of(&sections);
+    let (n_stale, n_missing, n_busy) = (t.stale, t.missing, t.busy);
     out(&format!(
         "[status] 全链路数据新鲜度(基准:事实层 {}){}",
         sections[0].latest,
@@ -1649,11 +1740,24 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     ));
     for s in &sections {
         out(&format!(
-            "  {:<11} {} {:<16} {}",
+            "  {:<11} {} {:<16} {}{}",
             s.name,
             s.st.mark(),
             s.latest,
-            s.note
+            s.note,
+            // 未判段在**人读视图**里也打标（DEF-20261103-13：人眼同样不许读成"绿"）
+            if s.judged() { "" } else { "  ← 只报不判" }
+        ));
+    }
+    if !t.not_judged.is_empty() {
+        out(&format!(
+            "  未判 {} 段（只报不判，不计入 stale/missing/退出码）: {}",
+            t.not_judged.len(),
+            t.not_judged_status
+                .iter()
+                .map(|(n, st)| format!("{n}={st}"))
+                .collect::<Vec<_>>()
+                .join(" ")
         ));
     }
     let verdict = if n_stale + n_missing > 0 {
@@ -1661,16 +1765,41 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         "OK".to_string()
     };
+    let nj_note = if t.not_judged.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "（被判 {} 段；未判 {} 段{}{}）",
+            t.judged,
+            t.not_judged.len(),
+            if t.not_judged_stale.is_empty() {
+                String::new()
+            } else {
+                format!("，其中 stale: {}", t.not_judged_stale.join(","))
+            },
+            if t.not_judged_missing.is_empty() {
+                String::new()
+            } else {
+                format!("，其中 missing: {}", t.not_judged_missing.join(","))
+            },
+        )
+    };
     out(&format!(
-        "  结论 {} 耗时 {:.1}s",
+        "  结论 {}{} 耗时 {:.1}s",
         verdict,
+        nj_note,
         t0.elapsed().as_secs_f64()
     ));
     if as_json {
         let data = json!({
             "basis": sections[0].latest,
             "sections": sections.iter().map(|s| s.to_json()).collect::<Vec<_>>(),
-            "summary": {"stale": n_stale, "missing": n_missing, "busy": n_busy},
+            // 🔴 2026-11-04（DEF-20261103-13）：`summary` 现在**自证** —— 既有三键
+            // （stale/missing/busy）语义与数值一字不变（只统计被判段），另加
+            // judged / *_all / not_judged* 把"没判"显式写出来；`all_ok` = 含未判段的全量读数。
+            // 口径：`all_ok=false` 但 `stale=missing=0` ⇒ 不绿的是**未判段**（看 not_judged_stale）。
+            "summary": t.to_json(),
+            "all_ok": t.all_ok(),
         });
         println!("{}", emit::ok("status", &data));
     }
@@ -1684,6 +1813,152 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 造一个只带状态的最小 Section（`detail` 不参与判读）。
+    fn sec(name: &'static str, st: St) -> Section {
+        Section {
+            name,
+            st,
+            latest: "2026-11-04".into(),
+            note: String::new(),
+            detail: json!(null),
+        }
+    }
+
+    /// 11 段真实段名（顺序与 `cmd_status` 的 `sections` 一致）—— 段名一旦改名，
+    /// 下面两条测试会立刻红，这正是本单要的「常量 ↔ 字段」互锁。
+    fn real_sections(crypto_st: St, fact_st: St) -> Vec<Section> {
+        vec![
+            sec("fact_1min", fact_st),
+            sec("biz_1min", St::Ok),
+            sec("indicators", St::Ok),
+            sec("index_db", St::Ok),
+            sec("finance", St::Ok),
+            sec("crypto", crypto_st),
+            sec("ann", St::Ok),
+            sec("rep", St::Ok),
+            sec("fut", St::Ok),
+            sec("channel", St::Ok),
+            sec("v2_health", St::Ok),
+        ]
+    }
+
+    /// **DEF-20261103-13 ①**：`NOT_JUDGED` 常量必须与真实段名**一一对应** ——
+    /// 段名改名（`fut`→`futures`）或新增段忘了登记 ⇒ 当场红。
+    /// 旧代码把这个常量**写在 `cmd_status` 函数体里**，没有任何东西能核它。
+    #[test]
+    fn not_judged_constant_matches_sections() {
+        let secs = real_sections(St::Ok, St::Ok);
+        let names: Vec<&str> = secs.iter().map(|s| s.name).collect();
+        for nj in NOT_JUDGED {
+            assert!(
+                names.contains(&nj),
+                "NOT_JUDGED 里的 {nj:?} 不是真实段名（改名了？）"
+            );
+        }
+        // 反向：被判段里不许混进 NOT_JUDGED 的成员
+        let judged: Vec<&str> = secs.iter().filter(|s| s.judged()).map(|s| s.name).collect();
+        for j in &judged {
+            assert!(!NOT_JUDGED.contains(j), "{j:?} 同时被判又未判");
+        }
+        assert_eq!(
+            judged,
+            vec![
+                "fact_1min",
+                "biz_1min",
+                "indicators",
+                "index_db",
+                "channel",
+                "v2_health"
+            ]
+        );
+        assert_eq!(
+            NOT_JUDGED.len() + judged.len(),
+            secs.len(),
+            "11 段必须被两桶完整覆盖"
+        );
+        // `sections[].judged` 与常量同源（机器消费者读这个布尔）
+        let s_crypto = secs.iter().find(|s| s.name == "crypto").unwrap();
+        assert!(!s_crypto.judged());
+        assert_eq!(s_crypto.to_json()["judged"], json!(false));
+        assert_eq!(
+            s_crypto.to_json()["status"],
+            json!("ok"),
+            "status 仍是原始状态，语义不变"
+        );
+    }
+
+    /// **DEF-20261103-13 ②（能变红的回归）**：复现缺陷单的现场 —— crypto 段 `stale`
+    /// 而其余全绿。修前：`summary={stale:0,...}` + `ok=true` ⇒ 任何读 summary 的脚本都判"全绿"。
+    /// 修后：`stale`(被判) 仍是 0（口径不变），但 `not_judged_stale=["crypto"]`、
+    /// `stale_all=1`、`all_ok=false` ⇒ **同一份 JSON 里再也读不出"全绿"**。
+    ///
+    /// 负例化身：把 `not_judged_stale` / `stale_all` / `all_ok` 摘掉（回到旧形态）⇒ 本测试红；
+    /// 把 crypto 从 `NOT_JUDGED` 里拿掉 ⇒ `stale` 变 1、`all_ok` 仍 false ⇒ 前半段断言红
+    /// （那是另一套口径，必须**连判据一起**改才允许，不许静默漂）。
+    #[test]
+    fn stale_in_not_judged_section_is_self_evident_not_green() {
+        let t = Tally::of(&real_sections(St::Stale, St::Ok));
+        assert_eq!(t.stale, 0, "既有字段语义不变：只统计被判段");
+        assert_eq!(t.missing, 0);
+        assert_eq!(t.judged, 6);
+        assert_eq!(t.stale_all, 1, "总账含未判段");
+        assert_eq!(t.not_judged_stale, vec!["crypto"]);
+        assert!(t.not_judged_missing.is_empty());
+        assert!(!t.all_ok(), "有未判段 stale ⇒ 全量读数不许是绿");
+        let j = t.to_json();
+        assert_eq!(j["stale"], json!(0));
+        assert_eq!(j["stale_all"], json!(1));
+        assert_eq!(j["not_judged"], json!(NOT_JUDGED.to_vec()));
+        assert_eq!(j["not_judged_status"]["crypto"], json!("stale"));
+        assert_eq!(j["not_judged_status"]["ann"], json!("ok"));
+        assert_eq!(j["not_judged_stale"], json!(["crypto"]));
+        assert_eq!(j["judged"], json!(6));
+    }
+
+    /// 被判段 stale ⇒ 两桶都涨（`stale` 与 `stale_all` 一致），且未判段名单不受影响。
+    #[test]
+    fn stale_in_judged_section_counts_in_both() {
+        let t = Tally::of(&real_sections(St::Ok, St::Stale));
+        assert_eq!((t.stale, t.stale_all), (1, 1));
+        assert_eq!((t.missing, t.missing_all), (0, 0));
+        assert!(t.not_judged_stale.is_empty());
+        assert!(!t.all_ok());
+        // missing 也照此：被判段 missing 进两桶，且不影响未判段
+        // （`real_sections(第1个=crypto, 第2个=fact_1min)` —— 第2个才是被判段，别再传错位）
+        let t2 = Tally::of(&real_sections(St::Ok, St::Missing));
+        assert_eq!((t2.missing, t2.missing_all), (1, 1));
+        assert!(t2.not_judged_missing.is_empty(), "missing 落在被判段");
+    }
+
+    /// **契约「只许加不许改」的机器判据**：`summary` 的既有三键必须**还在且数值不变**，
+    /// 新增键不许顶替它们（`--json` 消费方读 `summary.stale` 的老脚本行为一字不变）。
+    #[test]
+    fn summary_keeps_frozen_keys_verbatim() {
+        let t = Tally::of(&real_sections(St::Stale, St::Busy));
+        let j = t.to_json();
+        for k in [
+            "stale",
+            "missing",
+            "busy",
+            "judged",
+            "stale_all",
+            "missing_all",
+            "busy_all",
+            "not_judged",
+            "not_judged_status",
+            "not_judged_stale",
+            "not_judged_missing",
+        ] {
+            assert!(j.get(k).is_some(), "summary 缺字段 {k}");
+        }
+        assert_eq!(j["busy"], json!(1), "被判段 busy 照旧计入既有键");
+        assert_eq!(j["stale"], json!(0), "未判段 stale 不进既有键（口径不变）");
+        assert_eq!(j["busy_all"], json!(1));
+        assert_eq!(j["missing_all"], json!(0));
+        // 全绿时 all_ok 必须真绿（否则"红常态化"，判据会被训练成噪音）
+        assert!(Tally::of(&real_sections(St::Ok, St::Ok)).all_ok());
+    }
 
     #[test]
     fn civil_and_weekday_helpers() {

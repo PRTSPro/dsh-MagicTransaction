@@ -35,7 +35,12 @@ CLI：
   %PY% scripts\v2\日更机械.py --phase rawbackfill --yield-max 600   # 让路上限（秒/轮）
   %PY% scripts\v2\日更机械.py --with-lock --priority 100 -- <命令…>  # 高优先级写方（如 03:00 复盘会话）
   %PY% scripts\v2\日更机械.py --lock-probe 名字 --priority 5 --hold 3 [--json]   # 写锁诊断/自检
+  %PY% scripts\v2\日更机械.py --alarms [--days 7] [--json]   # 放弃轮告警（饿死/让路失败）
 退出码：0 全成功 / 1 有失败或超时 / 2 bad_args / 3 等不到空闲或让路失败（本轮不写库）
+
+⚠️ 等待预算（`--wait-writers`）自 2026-11-05 起**按相位分级**（DEF-20261103-18）：
+   主链 main/ingest/derive/pools = 5460s · crypto = 240s · 其余 2400s（显式给值一律覆盖）。
+   被饿死/让路失败时除了 rc=3，还会写 `_state\日更\告警.jsonl`（`--alarms` 可查）。
 """
 from __future__ import annotations
 
@@ -1834,6 +1839,132 @@ def write_giveup_record(phase: str, res: dict, day: str = "", steps: list | None
     return p
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# **放弃轮告警台账**（2026-11-05，**DEF-20261103-18 验收 ③**）
+#
+# 为什么单开一份 JSONL（而不是只写 `机械_<phase>_<stamp>_busy.json`）：
+#   · 放弃轮台账**按 phase 散在几百个文件里** ⇒ 复盘要回答"这一周有没有主链被饿死"
+#     必须扫全目录、还得逐份判 verdict；单开一份 append-only JSONL 才一条命令查完；
+#   · 旧的 `SKIP(busy)` **看起来就是"正常让路"**（`failed=[]`）⇒ 复盘/门禁的红判据看不见它，
+#     "当天整条链一步没跑"在台账里与"让路成功"同形 —— 这是本仓反复强调的"没跑 ≠ 通过"盲区。
+# 口径：
+#   · **只增不改**（append）：不许去重/覆盖（"同一天被饿死两次"必须留两条）；
+#   · `severity=HIGH` 只在**主链**（`PHASE_WAIT_S[phase] == MAIN_CHAIN_WAIT_S`）被饿死时给；
+#     其余记 INFO（仍然可查，但不该把"每小时链晚一小时"和"当天 A 股链全缺"混成一个等级）；
+#   · rc **仍是 3**（退出码契约不变）—— 告警是**加法**，不改既有语义。
+# ══════════════════════════════════════════════════════════════════════════════
+ALARM_FILE = "告警.jsonl"
+
+
+def alarm_path(state_dir: Path | None = None) -> Path:
+    """告警台账落点（跟 `STATE` 走 ⇒ 自检换 `ADATA_MECH_STATE` 时不会污染产线）。"""
+    return Path(state_dir or STATE) / ALARM_FILE
+
+
+def _starved_info(phase: str, res: dict, wait_budget: int, pending: list) -> dict:
+    """把"本轮为什么一步没跑"结构化（台账 / 告警台账 / 统一日志**共用这一份口径**）。
+
+    纯数据组装（无 IO、无时钟）⇒ 自检可直连断言。
+    """
+    bl = _blocker_json(res.get("blocker")) or {}
+    if bl.get("kind") == "external":
+        items = bl.get("items") or []
+        b_pid, b_name = (items[0][0], items[0][1]) if items else (None, None)
+    else:
+        b_pid, b_name = bl.get("pid"), (bl.get("phase") or bl.get("name"))
+    main_chain = PHASE_WAIT_S.get(phase) == MAIN_CHAIN_WAIT_S
+    return {
+        "phase": phase,
+        "main_chain": bool(main_chain),
+        "kind": res.get("kind"),
+        "waited_s": res.get("waited"),
+        "yielded_s": res.get("yielded"),
+        "wait_budget_s": int(wait_budget),
+        "priority": (res.get("me") or {}).get("priority"),
+        "blocker_pid": b_pid,
+        "blocker_phase": b_name,
+        "n_pending": len(pending or []),
+        "pending": list(pending or []),
+        "consequence": ("当日主链一步没跑（该 phase 每天只有一次机会）" if main_chain
+                        else "本轮未跑；该 phase 不是主链，下一轮/次日会再来"),
+    }
+
+
+def write_alarm(kind: str, phase: str, starved: dict, ledger: str = "",
+                state_dir: Path | None = None) -> Path:
+    """追加一条告警（`_state\\日更\\告警.jsonl`）。写失败**不吞**（打印告警后继续，rc 不受影响）。"""
+    p = alarm_path(state_dir)
+    rec = {"schema": 1, "ts": datetime.now().isoformat(timespec="seconds"),
+           "kind": kind, "severity": "HIGH" if starved.get("main_chain") else "INFO",
+           **starved, "ledger": ledger}
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError as e:                                            # noqa: BLE001
+        print(f"  ⚠️ 告警台账写入失败（{type(e).__name__}: {e}）—— stdout/统一日志里仍有记录")
+    return p
+
+
+def read_alarms(days: int = 7, state_dir: Path | None = None,
+                now: datetime | None = None) -> list[dict]:
+    """读最近 `days` 天的告警（按 ts 升序）。坏行/半行**跳过**（append 可能被中断在半行）。"""
+    p = alarm_path(state_dir)
+    if not p.exists():
+        return []
+    cut = ((now or datetime.now()) - timedelta(days=max(0, int(days)))).isoformat()
+    out: list[dict] = []
+    try:
+        fh = open(p, "r", encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    with fh:
+        for ln in fh:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rec = json.loads(ln)
+            except Exception:                                       # noqa: BLE001
+                continue
+            if str(rec.get("ts") or "") >= cut:
+                out.append(rec)
+    out.sort(key=lambda r: str(r.get("ts") or ""))
+    return out
+
+
+def show_alarms(as_json: bool = False, days: int = 7) -> int:
+    """`--alarms`：放弃轮告警的**人机双视图**（复盘/门禁的读入口，与写入同一份口径）。"""
+    rows = read_alarms(days=days)
+    high = [r for r in rows if r.get("severity") == "HIGH"]
+    if as_json:
+        # 🔴 走共享层 `_cli.emit_envelope`（**不许**在本脚本里再抄一份 envelope）：
+        #    门禁「跨域写登记」D3 把「JSON envelope」列为**只许一份实现**的职责，棘轮
+        #    `DUP_BASELINE["JSON envelope"]["日更机械.py"] = 4` **只减不增** —— 首版这里抄了一份
+        #    `json.dumps({"schema": 1, …})` ⇒ 该域当场 rc=1（实测）。改调正本后份数回到 4。
+        #    ⚠️ 字段形态也随之对齐契约冻结清单 §1：额外字段一律进 `data`，不摊在顶层。
+        from _cli import emit_envelope                             # noqa: PLC0415
+        emit_envelope("日更机械 --alarms", True,
+                      data={"days": int(days), "n": len(rows), "n_high": len(high),
+                            "path": str(alarm_path()), "alarms": rows})
+        return 0
+    print("=" * 88)
+    print(f"放弃轮告警（最近 {days} 天）：共 {len(rows)} 条，其中**主链饿死 {len(high)} 条**"
+          f"｜台账：{alarm_path()}")
+    print("=" * 88)
+    if not rows:
+        print("  （没有放弃轮告警：既没饿死、也没让路失败）")
+        return 0
+    for r in rows:
+        flag = "🚨 HIGH" if r.get("severity") == "HIGH" else "   INFO"
+        print(f"{flag} {str(r.get('ts'))[:19]} {r.get('phase')} "
+              f"{r.get('kind')} 等 {r.get('waited_s')}s/{r.get('wait_budget_s')}s "
+              f"阻塞方={r.get('blocker_phase') or r.get('blocker_pid')} "
+              f"未跑 {r.get('n_pending')} 步")
+        print(f"        {r.get('consequence')}")
+    return 0
+
+
 def _fmt_busy(busy) -> str:
     return ",".join(f"{n}(pid={p})" for p, n in busy)
 
@@ -1915,6 +2046,102 @@ CRYPTO_ROUND_MAX_S = 1800
 CRYPTO_LOCK_WAIT_S = 240
 CRYPTO_STEP_TIMEOUT_S = 1500
 CRYPTO_ROUND_BUDGET_S = 1400
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 🔴 2026-11-05（**DEF-20261103-09**）：**b4「全项目门禁」步超时按实测 p95 重定**（原 2400s）
+#
+# 现场：`门禁.py --dry-run --full` 自报"76 域 / 按最近 3 天 p50 预估 37.9 分钟"（2274s），
+#   而 b4 的 timeout=2400s ⇒ 余量 126s（5.5%）。11-03、11-04 **两晚** b4 rc=124（elapsed 打满 2400.0s）。
+#
+# 实测（`logs\2026-*\seg-*.jsonl` 里 `run.start/run.finish` 的 `dur_ms`，筛 `argv` 含 `--full`
+#   且**真跑完**的四轮；`logs\_seal\*.json` 只是封口清单，不含事件）：
+#     · 2026-11-03 11:29:27  → **2733.3s**
+#     · 2026-11-03 17:21:59  → **2390.5s**
+#     · 2026-11-04 00:52:37  → **2463.7s**
+#     · 2026-11-04 02:11:26  → **2619.1s**
+#     · 2026-11-04 03:30（b4 那轮）→ **2400s 被杀，没有 finish**（第 5 个样本，只有下界）
+#   另：`机械_rawbackfill_20261103-164802.json` 的 b4 是 **rc=1 / el=2390.7s**（域有红但跑完了）
+#   —— 离 2400s 只差 **9.3s**，这就是"余量 5%"的现场形态。
+#   ⇒ p50 = **2541.4s**、p95 = **2733.3s**（n=4 ⇒ p95 即最大）。
+#   🔴 关键：**"每域 p50 之和"（2274s）系统性低估"整轮墙钟"（实测 p50 2541s，差 267s = 11.7%）**
+#      —— 每域都有方差，方差在总和里累积；所以预算**不许**按"每域 p50 之和"定。
+#   ⇒ 旧预算 2400s **低于实测 p50** ⇒ 结构上约一半的夜晚会超时（实测 4 轮里 3 轮 >2400）。
+#
+# 新预算 = ceil(p95 × 1.2 / 60) × 60 = **3300s**（判据 = `--self-test` ㉕：改小到 2400 即红）。
+#   · 覆盖：p95 2733.3s 的 1.2 倍 = 3280s ⇒ 3300s 留 567s（21%）余量；
+#   · 时间线：03:30 起跑 ⇒ 最迟 **04:25** 收尾（后面没有别的写方；08:15 才是加密日批）；
+#   · **不许靠降档解决**（`--dev`/跳域 = 该跑的域没跑 = 假绿）：argv 仍钉死 `--full --yes`，
+#     由 ㉕b 断言"没被降档"。
+#   ⚠️ **副作用（必须一起算）**：b4 不再被 2400s 砍 ⇒ `rawbackfill` 的墙钟上限**跟着涨**
+#      （见下一段 `RAW_BACKFILL_CEILING_S`）—— 所以等待预算要按"改后上限"定，不是旧实测。
+# ══════════════════════════════════════════════════════════════════════════════
+GATE_FULL_P50_S = 2541.4     # 实测整轮墙钟中位（n=4）
+GATE_FULL_P95_S = 2733.3     # 实测整轮墙钟 p95（n=4 ⇒ 最大；另有一轮 2400s 被杀）
+GATE_BUDGET_S = int(GATE_FULL_P95_S * 1.2 + 59.99) // 60 * 60                   # = 3300
+GATE_OLD_BUDGET_S = 2400     # 旧值（只用来算"长跑相位的上限被抬高了多少"）
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 🔴 2026-11-05（**DEF-20261103-18**）：**锁等待预算按相位分级**（原为全局常量 2400s 一刀切）
+#
+# 现场（原样台账，`工作区\缺陷单\20261103-18\`）：
+#   · 2026-11-03 17:00 的 `ingest`（当天**唯一一次** A 股主链）排队 2415.1s 后 `SKIP(busy)`、
+#     `steps=[]` ⇒ 当日分钟/复权/指数/ETF/公告/财务**一步没跑**；同日 `pools` 同签名（2413.2s）。
+#   · 阻塞方 = 手工起的一轮 `rawbackfill`（持 `global` 键，实测 4428.2s，到 18:02 才放锁）。
+#   · 按现场算：ingest 17:00 开始等，rawbackfill 到 18:01:50 才放 ⇒ **实际需要等 3708s**，
+#     旧预算 2400s **差 1308s** ⇒ 结构上必然饿死（不是偶发）。
+#   · ⇒ 锁机制**没坏**（互斥、FIFO 排队都对），坏的是**参数**：等待预算**小于**相邻长跑相位的
+#     实际耗时。
+#   · ⚠️ 口径澄清（原缺陷单标题写"让路预算 2400 未分级"，实测是两本账混了）：
+#     台账原文「已等 2391s/2400s」花的是**等待预算**（`--wait-writers`）；
+#     **让路预算**是另一本（`--yield-max`，缺省 600s，只在被**更高优先级**写方挡住时花）。
+#     本段只分级"等待预算"；让路预算口径不动（600s，老板定的"建议 ≤10 分钟/轮"）。
+#
+# 实测依据（`_state\日更\机械_*.json`，2026-10-14~11-04；rawbackfill n=21 轮）：
+#   · `rawbackfill` 墙钟 **p50 = 3402.0s / max = 4517.1s**（11-04 03:30 那轮）；
+#     它是**唯一**持 `global` 键的相位 ⇒ 结构上能挡住任何 phase；
+#   · 历史上**真被饿死**的相位（全部是"当天只有一次机会"的）：
+#     `ingest` 2415.1s（11-03）· `pools` 2413.2s（11-03）· `derive` 2416.1s（10-28）·
+#     `cryptonight` 2402.3 / 2412.8s（10-21 / 10-22）。
+#   · 那个 4517.1s 是**下界**：该轮 b4 被 2400s 杀掉。b4 预算改 3300s 后，按实测 p95 2733.3s
+#     算 ⇒ 阻塞方上限 = 4517.1 + (2733.3 − 2400) = **4850.4s**（`RAW_BACKFILL_CEILING_S`）。
+#
+# 分级（判据 = `--self-test` ㉖；把任何一条改回 2400 即红）：
+#   · **主链**（ashare 键的 4 个 phase：`main`/`ingest`/`derive`/`pools`）⇒ `MAIN_CHAIN_WAIT_S`
+#     = ceil(4850.4 × 1.2 / 60) × 60 = **5880s**：> 改后阻塞上限 × 1.2，也 > 缺陷单要求的
+#     "≥3000s 长跑相位"。代价 = 最坏多等 98 分钟（17:00 起 ⇒ 18:38 开跑，当晚仍收尾：
+#     ingest 实测一轮 2531.9s ⇒ 约 19:20 完）；收益 = 不再出现"当天数据全缺且**没有第二次机会**"。
+#   · `crypto`（每小时一轮，错过只晚一小时）⇒ `CRYPTO_LOCK_WAIT_S`（240s，2026-10-27 已定）。
+#   · 其余（`rawbackfill`/`futures`/`research`/`cryptonight`/`cryptobatch`）⇒ 保持 2400s：
+#     它们**没有**实测饿死记录；且 `cryptonight`/`cryptobatch` 的执行窗口已被 ⑬h/⑬f 的
+#     "步超时之和"占满（cryptonight 窗口 11400s − 步超时 8560s = 只剩 2840s 给等待）
+#     ⇒ 给它们加等待预算**必须先减步超时**，属另一单（见修复报告"残余风险"）。
+# ══════════════════════════════════════════════════════════════════════════════
+RAW_BACKFILL_WALL_MAX_S = 4517.1     # 实测最大墙钟（`机械_rawbackfill_20261104-033002.json`）
+RAW_BACKFILL_WALL_P50_S = 3402.0     # 实测中位墙钟（n=21）
+#: 改后阻塞上限 = 实测最大 + b4 预算带来的实际增量（p95 − 旧 2400）⇒ 4850.4s
+RAW_BACKFILL_CEILING_S = round(RAW_BACKFILL_WALL_MAX_S + (GATE_FULL_P95_S - GATE_OLD_BUDGET_S), 1)
+MAIN_CHAIN_WAIT_S = int(RAW_BACKFILL_CEILING_S * 1.2 + 59.99) // 60 * 60         # = 5880
+PHASE_WAIT_S = {
+    "main": MAIN_CHAIN_WAIT_S,       # 手工两族全跑（补链/排障/演练）
+    "ingest": MAIN_CHAIN_WAIT_S,     # 17:00 盘后拉取族 —— 当天唯一一次
+    "derive": MAIN_CHAIN_WAIT_S,     # 01:30 派生族
+    "pools": MAIN_CHAIN_WAIT_S,      # 09:00 池库体检/月刷 —— 实测被饿死过（2413.2s）
+    "crypto": CRYPTO_LOCK_WAIT_S,    # 每小时一轮，错过只晚一小时
+}
+
+
+def phase_wait_budget(phase: str, explicit: "int | None" = None) -> int:
+    """本 phase 的**锁等待预算**（秒）。
+
+    `explicit` 非 None ⇒ 用户显式给了 `--wait-writers`，**一律尊重**（显式值不参与分级）；
+    None ⇒ 查 `PHASE_WAIT_S`（未登记的 phase 落回 `DEFAULT_WAIT_S`）。
+    纯函数（无 IO、无时钟）⇒ `--self-test` ㉖ 直接钉死，改回一刀切 2400 即红。
+    """
+    if explicit is not None:
+        return max(0, int(explicit))
+    return int(PHASE_WAIT_S.get(phase, DEFAULT_WAIT_S))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2258,10 +2485,24 @@ def _crypto_batch_steps() -> list:
          P("落地", "加密事实层.py") + ["--emit-day-source"], ["b2"], True, 600),
         ("b4", "加密入库（事实层 → 业务层 · 该日一事务）",
          P("落地", "加密重建.py") + ["--load-day", _bd], ["b3"], True, 900),
+        # 🔴 2026-11-04（DEF-20261103-11）：b5 的**预算/额度/超时**按实测重定（只改这三项）。
+        #    实测定量依据：
+        #      · 单文件成本：2026-11-04 08:15 生产那轮 = **0.565 s/文件**（metrics 193 文件 / 109s 窗口）；
+        #        下午复测（代理上有别的活）0.765s、1.27s ⇒ 取 **0.8s/文件**为设计点；
+        #      · 日需求 = 归档文件粒度：metrics 每标的每天 1 份 ⇒ **524 个单元/天**
+        #        ⇒ 524 × 0.8 ≈ **420s/天**；`funding` 月粒度 ≈ 36 份/月、`mark_price` 近 0 ⇒ 合计 ≈ 460s；
+        #      · 旧参数 `--budget 330` 切成 3 份 ⇒ metrics 只有 **110s** ⇒ 137 个文件/轮，
+        #        而日增 524 ⇒ **永久积压**（本轮日志的队列水位就是这样：产能 193 vs 日增 524）。
+        #    ⇒ `--budget 2100`（metrics 首窗 700s ≈ 875 文件 @0.8s，覆盖 524 且有 1.6× 余量；
+        #       没用完的自动滚给 funding/mark_price）；`--limit 900`（旧 300 < 524，单轮**物理上**
+        #       做不完一天）；步超时 460 → **2300**（预算 2100 + 启动/落盘余量）。
+        #    ⚠️ 6h 墙钟上界仍成立：步超时之和 16,400s + 锁等待 240s = 16,640s ≤ 21,600s
+        #       （`--self-test` ⑬/⑬f 两条断言会复核，改大就当场红）。
+        #    ⚠️ 判据一条没关：`deferred>0` 仍 rc=1；真失败仍 rc=1（只有"预算不足"与"真失败"分开表述）。
         ("b5", "加密归档源（metrics/funding/mark_price）",
          P("落地", "加密归档源.py") + ["--datasets", "metrics,funding,mark_price",
-                                      "--budget", "330", "--pause", "0.15", "--limit", "300"],
-         ["b4"], False, 460),
+                                      "--budget", "2100", "--pause", "0.15", "--limit", "900"],
+         ["b4"], False, 2300),
         ("b6", "加密覆盖缺口自愈（vision/REST 补原始层 · 近 7 天滚动）",
          Q("加密覆盖自愈.py") + ["--max-days", "7", "--budget", "1200"], ["b4"], False, 1200),
         ("b7", "加密事实层自愈（C3 fact_stale → 重做 + 重载）",
@@ -2611,7 +2852,12 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
             #   **无人值守脚本必须显式给档位**，否则这一夜门禁会 rc=2 静默不跑（正是老板怕的形态）。
             #   本步语义 = 交付/验收档的**全量**（收尾判据要看全部域）⇒ 显式 `--full --yes`：
             #   `--yes` 是无人值守场景下唯一合法的全量确认凭据（非 tty 下没有它一律拒绝）。
-            ("b4", "全项目门禁（收尾判据）", Q("门禁.py") + ["--full", "--yes"], ["b3"], False, 2400),
+            # 🔴 2026-11-05（DEF-20261103-09）：步超时 2400 → **`GATE_BUDGET_S`（3300s = 实测
+            #   p95 2733.3s × 1.2 向上取整到分钟）**。原 2400s **低于实测 p50（2541.4s）** ⇒
+            #   11-03 / 11-04 两晚 rc=124、elapsed 打满 2400.0s（后半程的域一个都没跑）。
+            #   ⚠️ **不许**改成 `--dev`/跳域来"解决超时"——那是假绿；档位仍由 ㉕b 钉死全量。
+            ("b4", "全项目门禁（收尾判据）", Q("门禁.py") + ["--full", "--yes"], ["b3"], False,
+             GATE_BUDGET_S),
         ]
     if phase == "pools":
         return [
@@ -2799,6 +3045,64 @@ def step_tail(out: str, keep: int | None = None) -> list[str]:
     return [lines[i] for i in sorted(picked)]
 
 
+def gate_progress(since_ts: float, log_root: Path | None = None) -> dict:
+    """**b4 超时后回答"跑到第几域"**：从 `logs\\<日期>\\seg-*.jsonl*` 数本轮门禁的 `gate.domain`。
+
+    为什么从这里数（而不是让 `门禁.py` 写进度文件）：
+      · 门禁**每一步域跑完就落一条 `gate.domain`** 事件（`日志.py` 的 JSONL，逐行 flush），
+        所以进程被超时杀掉时，**已完成的域一条不少**地留在日志里；
+      · 这属于"只读消费日志"，不动 `门禁.py` 的任何判据/参数（DEF-20261103-09 的写域只有
+        `日更机械.py` 的 b4 预算）⇒ 不引入第二个进度口径。
+    口径：`run_id` 以 `-门禁` 结尾 + `ts >= since_ts`；域名字段取 `msg` 去掉尾部 ` rc=N`
+    （与 `门禁.py::_cost_hints` 同一解析，别各写一套）。
+    ⚠️ 读不到（日志被 prune / 时间戳坏）⇒ 返回 `domains_done=None`，**不编数字**。
+    """
+    root = Path(log_root or (ROOT / "logs"))
+    cut = datetime.fromtimestamp(since_ts).astimezone()
+    days = sorted({datetime.fromtimestamp(since_ts).strftime("%Y-%m-%d"),
+                   datetime.now().strftime("%Y-%m-%d")})
+    seen: list[str] = []
+    last_ts, rid = None, None
+    readable = False
+    for d in days:
+        dd = root / d
+        if not dd.is_dir():
+            continue
+        for f in sorted(dd.glob("seg-*.jsonl*")):
+            try:
+                fh = open(f, "r", encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            readable = True
+            with fh:
+                for ln in fh:
+                    if '"gate.domain"' not in ln:
+                        continue
+                    try:
+                        e = json.loads(ln)
+                    except Exception:                       # noqa: BLE001 —— 半行/坏行：跳过
+                        continue
+                    if not str(e.get("run_id") or "").endswith("-门禁"):
+                        continue
+                    ts = str(e.get("ts") or "")
+                    try:
+                        t = datetime.fromisoformat(ts)
+                    except ValueError:
+                        continue
+                    if t.tzinfo is None:
+                        t = t.astimezone()
+                    if t < cut:
+                        continue
+                    name = str(e.get("msg") or "").rsplit(" rc=", 1)[0]
+                    if name and name not in seen:
+                        seen.append(name)
+                    last_ts, rid = ts, str(e.get("run_id") or "")
+    return {"domains_done": (len(seen) if readable else None),
+            "last_domain": (seen[-1] if seen else None),
+            "last_ts": last_ts, "run_id": rid,
+            "log_root": str(root), "since": cut.isoformat(timespec="seconds")}
+
+
 def run_step(st: tuple, env: dict):
     sid, name, argv, deps, crit, tmo = st
     # `{day}` = **执行时**才解析的事实层最新交易日（不是构建计划时）。
@@ -2899,8 +3203,20 @@ def show_plan() -> int:
     print("  仲裁：优先级↓ 再入队时刻↑（同优先级 FIFO）；**持锁者不被抢占**（不杀他人进程）")
     print(f"  回收：持有者 pid 不存在 ⇒ 立刻回收 · 心跳停 > {HOLDER_MAX_S}s ⇒ 回收"
           f" · 心跳停但未到线 ⇒ 只告警（抢 = 两个写方）")
-    print(f"  缺省：priority=0（机械层一律最低）· 等待预算 {DEFAULT_WAIT_S}s · 让路预算 {DEFAULT_YIELD_S}s"
+    print(f"  缺省：priority=0（机械层一律最低）· 让路预算 {DEFAULT_YIELD_S}s"
           f"（超限 ⇒ 「让路失败，稍后再试」rc=3）")
+    # 🔴 2026-11-05（DEF-20261103-18）：**等待预算按相位分级**必须可见（判据不能只活在源码里）。
+    print(f"  等待预算（`--wait-writers`，按相位分级；显式给值一律覆盖）：")
+    for _ph in sorted(PHASE_WAIT_S, key=lambda k: (-PHASE_WAIT_S[k], k)):
+        _why = ("主链：当天唯一一次机会" if PHASE_WAIT_S[_ph] == MAIN_CHAIN_WAIT_S
+                else ("每小时一轮，错过只晚一小时" if _ph == "crypto" else ""))
+        print(f"    {_ph:<12} {PHASE_WAIT_S[_ph]:>5}s   {_why}")
+    _rest = [p for p in PHASES if p not in PHASE_WAIT_S]
+    print(f"    {'（其余）':<10} {DEFAULT_WAIT_S:>5}s   {','.join(_rest)}")
+    print(f"    依据：rawbackfill 实测墙钟 p50 {RAW_BACKFILL_WALL_P50_S:.0f}s / max "
+          f"{RAW_BACKFILL_WALL_MAX_S:.0f}s（唯一持 global 键 ⇒ 能挡住任何 phase）；"
+          f"改后上限 {RAW_BACKFILL_CEILING_S:.0f}s（含 b4 预算增量）"
+          f"⇒ 主链预算 = ceil(上限×1.2) = {MAIN_CHAIN_WAIT_S}s")
     print("  高优先级写方（如 03:00 复盘会话）：`--priority 100` 或 "
           "`--with-lock --priority 100 -- <命令…>`")
     try:
@@ -2927,7 +3243,8 @@ def _lock_probe(a) -> int:
     否则外部写方会让读数不可控。它**不跑任何日更步骤**，不改库。
     """
     res = acquire_queued(name=a.lock_probe, phase="probe", priority=a.priority,
-                         max_wait=a.wait_writers, yield_max=a.yield_max, poll=a.poll)
+                         max_wait=phase_wait_budget("probe", a.wait_writers),
+                         yield_max=a.yield_max, poll=a.poll)
     out = {"schema": 1, "ok": bool(res["ok"]), "kind": res["kind"], "why": res["why"],
            "waited_s": res["waited"], "yielded_s": res["yielded"], "priority": a.priority,
            "name": a.lock_probe, "pid": os.getpid(), "lock": str(LOCK)}
@@ -2973,7 +3290,8 @@ def _with_lock(a) -> int:
     # `--no-writer-guard` ⇒ 只关掉"进程名启发式"（check_external），**文件锁照拿**（权威那半条不动）
     _ext = (lambda k=_lk: []) if a.no_writer_guard else (lambda k=_lk: other_writer_running() + lockfile_holders(k))
     res = acquire_queued(name=name, phase="with-lock", priority=a.priority,
-                         max_wait=a.wait_writers, yield_max=a.yield_max, poll=a.poll,
+                         max_wait=phase_wait_budget("with-lock", a.wait_writers),
+                         yield_max=a.yield_max, poll=a.poll,
                          check_external=_ext)
     if not res["ok"]:
         p = write_giveup_record("with-lock", res)
@@ -3379,10 +3697,10 @@ def _selftest() -> int:
         "--raw-only" in _b0_argv and _bg == "5400"
         and any("1m,5m,15m,30m,1h,4h,8h,1d" == a for a in _b0_argv),
         f"--budget={_bg!r} argv={_b0_argv[-8:]}")
-    chk("⑬f'' crypto phase 的锁等待上限单独收紧（不再吃全局 2400s ⇒ 光等锁就吃光整轮）",
-        CRYPTO_LOCK_WAIT_S < DEFAULT_WAIT_S
-        and "min(int(a.wait_writers), CRYPTO_LOCK_WAIT_S)" in open(__file__, encoding="utf-8").read(),
-        f"{CRYPTO_LOCK_WAIT_S}s < 全局 {DEFAULT_WAIT_S}s；调用点已接（源码断言）")
+    chk("⑬f'' crypto phase 的锁等待上限单独收紧（不再吃全局缺省 ⇒ 光等锁就吃光整轮）",
+        phase_wait_budget("crypto") == CRYPTO_LOCK_WAIT_S < DEFAULT_WAIT_S
+        and "phase_wait_budget(a.phase, a.wait_writers)" in open(__file__, encoding="utf-8").read(),
+        f"{CRYPTO_LOCK_WAIT_S}s < 缺省 {DEFAULT_WAIT_S}s；调用点已接（源码断言）")
 
     # ⑬h **cryptonight 的步超时之和必须装得进它的执行窗口**（2026-10-29 新增）。
     #   为什么（实测盲区）：⑬ 只对 `crypto`（每小时链）求和，**cryptonight 从没被算过** ——
@@ -3601,6 +3919,169 @@ def _selftest() -> int:
         and unmet_deps(["b1"], {"b1"}) == ["b1"], "硬/软两种语义都要对")
     chk("㉔c b2 的 argv 没被改动（RW-1~RW-4 判据载体不变）",
         _rst["b2"][2] and _rst["b2"][2][-1].endswith("原始层质检.py"), str(_rst["b2"][2]))
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ㉕ b4「全项目门禁」步超时必须按**实测整轮 p95** 定（**DEF-20261103-09**，2026-11-05）
+    #   病灶：预算 2400s **低于实测整轮 p50（2541.4s）** ⇒ 11-03/11-04 两晚 rc=124、
+    #   elapsed 打满 2400.0s；顺序执行 ⇒ 后半程的域**一个都没跑**（"看起来只是 b4 红"）。
+    #   负例：把 b4 的 timeout 改回 2400 ⇒ ㉕ 立刻红（2400 < 2733.3×1.2 = 3279.96）。
+    # ══════════════════════════════════════════════════════════════════════════
+    _b4_tmo = _rst["b4"][5]
+    chk(f"㉕ b4 预算 ≥ 实测全量 p95 × 1.2（{GATE_FULL_P95_S:.1f}s × 1.2 = "
+        f"{GATE_FULL_P95_S * 1.2:.1f}s ⇒ 实得 {_b4_tmo}s；改回 2400 即红）",
+        _b4_tmo >= int(GATE_FULL_P95_S * 1.2), f"b4 timeout={_b4_tmo}s")
+    chk("㉕a 旧预算 2400s 确实不够（p50 已 > 2400 ⇒ 这条断言有意义，不是恒真）",
+        GATE_FULL_P95_S * 1.2 > 2400 and GATE_FULL_P50_S > 2400,
+        f"p95×1.2={GATE_FULL_P95_S * 1.2:.1f}s / p50={GATE_FULL_P50_S:.1f}s vs 旧 2400s")
+    chk("㉕b b4 **没被降档**：argv 仍是 `--full --yes`（降档 = 该跑的域没跑 = 假绿）",
+        "--full" in _rst["b4"][2] and "--yes" in _rst["b4"][2]
+        and not any(f in _rst["b4"][2] for f in ("--dev", "--sec", "--fast", "--only")),
+        f"b4 argv={_rst['b4'][2][-4:]}")
+    # ㉕c/㉕d/㉕e 超时后要能说出"跑到第几域"（合成日志夹具，**不读产线 logs**）
+    _gtmp = Path(tempfile.mkdtemp(prefix="mech_gate_"))
+    try:
+        _gday = datetime.now().strftime("%Y-%m-%d")
+        (_gtmp / _gday).mkdir(parents=True, exist_ok=True)
+        _now_g = time.time()
+        _tsg = datetime.fromtimestamp(_now_g).astimezone().isoformat(timespec="milliseconds")
+
+        def _ge(seq, event, msg, rid="20261105-033000-1-门禁"):
+            return json.dumps({"schema": 1, "ts": _tsg, "level": "INFO", "logger": "门禁",
+                               "event": event, "msg": msg, "run_id": rid, "pid": 1, "seq": seq},
+                              ensure_ascii=False)
+
+        (_gtmp / _gday / "seg-misc-0001.jsonl").write_text("\n".join([
+            _ge(1, "gate.domain", "域A rc=0"),
+            _ge(2, "gate.domain", "域B rc=0"),
+            _ge(3, "gate.domain", "域X rc=0", rid="20261105-033000-1-别的"),   # 干扰①：非门禁 run
+            _ge(4, "run.start", "开始：门禁"),                                  # 干扰②：非 gate.domain
+        ]) + "\n", encoding="utf-8")
+        _gp = gate_progress(_now_g - 5, log_root=_gtmp)
+        chk("㉕c 超时后能说出「跑到第几域」：只数本轮门禁的 gate.domain（两种干扰项都不算）",
+            _gp["domains_done"] == 2 and _gp["last_domain"] == "域B", _gp)
+        _gp0 = gate_progress(_now_g + 60, log_root=_gtmp)      # 起点在未来 ⇒ 一个都不该数到
+        chk("㉕d 起点之后无域事件 ⇒ domains_done=0（负例：证明 ㉕c 不是恒真）",
+            _gp0["domains_done"] == 0 and _gp0["last_domain"] is None, _gp0)
+        _gp1 = gate_progress(_now_g - 5, log_root=_gtmp / "no-such-dir")
+        chk("㉕e 读不到日志 ⇒ domains_done=None（**不编数字**：0 会被误读成'一个域都没跑'）",
+            _gp1["domains_done"] is None, _gp1)
+    finally:
+        shutil.rmtree(_gtmp, ignore_errors=True)
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ㉖ 锁等待预算**按相位分级**（**DEF-20261103-18**，2026-11-05）
+    #   病灶：全局 2400s 一刀切 < `rawbackfill` 实测墙钟（4428.2s / max 4517.1s）⇒ 17:00 主链
+    #   排队 2415.1s 后 `SKIP(busy)`、`steps=[]`（当天 A 股链一步没跑），且**只表现成 rc=3**。
+    #   负例：把主链预算改回 2400 ⇒ ㉖ 立刻红（2400 < 4517.1×1.2 = 5420.52）。
+    # ══════════════════════════════════════════════════════════════════════════
+    chk(f"㉖ 主链等待预算 ≥ **改后**阻塞上限 × 1.2（{RAW_BACKFILL_CEILING_S:.1f}s "
+        f"= 实测最大 {RAW_BACKFILL_WALL_MAX_S:.1f}s + b4 预算增量 ⇒ × 1.2 = "
+        f"{RAW_BACKFILL_CEILING_S * 1.2:.1f}s；实得 {MAIN_CHAIN_WAIT_S}s；改回 2400 即红）",
+        MAIN_CHAIN_WAIT_S >= RAW_BACKFILL_CEILING_S * 1.2 and MAIN_CHAIN_WAIT_S > 3000,
+        f"MAIN_CHAIN_WAIT_S={MAIN_CHAIN_WAIT_S}s")
+    chk("㉖a 分级确实分级：主链 4 phase 拿大预算 · crypto 仍 240s · 其余仍 2400s",
+        all(phase_wait_budget(p) == MAIN_CHAIN_WAIT_S
+            for p in ("main", "ingest", "derive", "pools"))
+        and phase_wait_budget("crypto") == CRYPTO_LOCK_WAIT_S
+        and all(phase_wait_budget(p) == DEFAULT_WAIT_S
+                for p in ("rawbackfill", "futures", "research", "cryptonight", "cryptobatch")),
+        {p: phase_wait_budget(p) for p in PHASES})
+    chk("㉖b 显式 `--wait-writers` **一律覆盖**分级（含显式给 2400 / 0）",
+        phase_wait_budget("ingest", 2400) == 2400 and phase_wait_budget("ingest", 0) == 0
+        and phase_wait_budget("crypto", 9000) == 9000,
+        [phase_wait_budget("ingest", 2400), phase_wait_budget("ingest", 0)])
+    chk("㉖c 分级表里的 phase 名都真实存在（写错名字 = 分级静默失效）",
+        set(PHASE_WAIT_S) <= set(PHASES), sorted(set(PHASE_WAIT_S) - set(PHASES)))
+    # ㉖g 预算**不许无限加**：等待 + 步超时之和必须仍装得进该相位自己的窗口
+    #   （否则"加预算"会变成"跨窗口占锁"：rawbackfill 持 global，一超就到 08:15 的加密日批）。
+    _sum_rb = sum(s[5] for s in _rst.values())
+    chk(f"㉖g 等待预算没把相位推出窗口：rawbackfill 最坏墙钟 "
+        f"{phase_wait_budget('rawbackfill') + _sum_rb}s（等待+步超时）≤ 5h"
+        f"（03:30 起 ⇒ 08:30 前收工，不与 08:15 加密日批抢 global）",
+        phase_wait_budget("rawbackfill") + _sum_rb <= 5 * 3600,
+        f"{phase_wait_budget('rawbackfill')} + {_sum_rb} = {phase_wait_budget('rawbackfill') + _sum_rb}s")
+    _sum_ing = sum(s[5] for s in build_steps("ingest", "20260101", "2026-01-01"))
+    chk(f"㉖h 主链 ingest 最坏墙钟 {phase_wait_budget('ingest') + _sum_ing}s ≤ 12h"
+        f"（17:00 起 ⇒ 次日 05:00 前收工；超了说明等待预算已经加到荒谬）",
+        phase_wait_budget("ingest") + _sum_ing <= 12 * 3600,
+        f"{phase_wait_budget('ingest')} + {_sum_ing} = {phase_wait_budget('ingest') + _sum_ing}s")
+    # ㉖d/㉖e **端到端夹具**（时间缩放：真夹具要 ≥3000s，自检不能跑一小时）
+    _etmp = Path(tempfile.mkdtemp(prefix="mech_starve_"))
+    try:
+        _estate = _etmp / "state"
+        _estate.mkdir(parents=True, exist_ok=True)
+        _envx = {**os.environ, "PYTHONIOENCODING": "utf-8",
+                 "ADATA_MECH_STATE": str(_estate),
+                 "ADATA_LOG_DIR": str(_etmp / "logs"),   # 同 ④-e：不许污染产线日志
+                 "ADATA_PY": str(_etmp / "no-such-python.exe")}
+
+        def _hold_lock(seconds: float) -> tuple:
+            """夹具：起一个**真进程**持 `global` 锁（到点自己退出 ⇒ pid 消失 ⇒ 锁可回收）。"""
+            pr = subprocess.Popen([PY, "-c", f"import time; time.sleep({seconds})"])
+            tn = time.time()
+            (Path(_estate) / ".mech.lock").write_text(json.dumps(
+                {"pid": pr.pid, "name": "rawbackfill(夹具)", "phase": "rawbackfill",
+                 "priority": 0, "token": "fixture", "t": tn, "hb": tn, "enqueued": tn},
+                ensure_ascii=False), encoding="utf-8")
+            return pr, tn
+
+        _holder, _ = _hold_lock(14)
+        _t0e = time.time()
+        # ⚠️ `--poll 0.5`：等待预算的**有效分辨率 = `--poll`（缺省 20s）** —— 预算小于 poll 时
+        #    实际按 poll 粒度收场（首版夹具没给 `--poll`，于是"把预算压到 5s"也照样等到锁空出来，
+        #    负例 N3 因此**没变红**）。夹具显式给 0.5s：让"预算"成为唯一变量。
+        _pr4 = subprocess.run([PY, __file__, "--phase", "ingest", "--only", "0",
+                               "--ignore-memory", "--poll", "0.5", "--json"],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", env=_envx, cwd=str(ROOT), timeout=300)
+        _el4 = time.time() - _t0e
+        _holder.wait(timeout=60)
+        _led4 = sorted(_estate.glob("机械_ingest_*.json"))
+        _d4 = json.loads(_led4[-1].read_text(encoding="utf-8")) if _led4 else {}
+        _o4 = (_pr4.stdout or "") + (_pr4.stderr or "")
+        chk("㉖d **端到端**：主链被 14s 长跑相位挡住时**不放弃**，放锁后**真起跑**"
+            "（不是 steps=0 饿死；rc≠3 且台账有步）",
+            _pr4.returncode != 3 and len(_d4.get("steps") or []) >= 1 and _el4 >= 10,
+            (f"rc={_pr4.returncode}", f"elapsed={_el4:.0f}s",
+             f"steps={len(_d4.get('steps') or [])}", _o4.strip().splitlines()[:2]))
+        # ㉖e 饿死告警：显式把预算压到 2s（夹具持锁 30s）⇒ 必须 rc=3 + 告警台账 HIGH
+        for _f in _estate.glob("机械_ingest_*.json"):
+            _f.unlink()
+        _holder2, _ = _hold_lock(30)
+        try:
+            _pr5 = subprocess.run([PY, __file__, "--phase", "ingest", "--only", "0",
+                                   "--ignore-memory", "--poll", "0.5",
+                                   "--wait-writers", "2", "--json"],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", env=_envx, cwd=str(ROOT), timeout=300)
+            _led5 = sorted(_estate.glob("机械_ingest_*_busy.json"))
+            _d5 = json.loads(_led5[-1].read_text(encoding="utf-8")) if _led5 else {}
+            _al = read_alarms(days=1, state_dir=_estate)
+            _hi = [r for r in _al if r.get("severity") == "HIGH"]
+            _o5 = (_pr5.stdout or "") + (_pr5.stderr or "")
+            chk("㉖e 主链**被饿死** ⇒ rc=3 + 台账 `starved.main_chain=true` + 告警台账 HIGH"
+                "（不再只表现成「正常让路」）",
+                _pr5.returncode == 3 and (_d5.get("starved") or {}).get("main_chain") is True
+                and len(_hi) == 1 and "主链被饿死" in _o5,
+                (f"rc={_pr5.returncode}", (_d5.get("starved") or {}), len(_hi),
+                 _o5.strip().splitlines()[-2:]))
+            _pr6 = subprocess.run([PY, __file__, "--alarms", "--json", "--alarms-days", "1"],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", env=_envx, cwd=str(ROOT), timeout=120)
+            _aj = {}
+            try:
+                _aj = json.loads((_pr6.stdout or "").strip().splitlines()[-1])
+            except Exception:                                        # noqa: BLE001
+                pass
+            chk("㉖f `--alarms --json` 能把它读回来（复盘/门禁的机器读入口）",
+                _pr6.returncode == 0 and (_aj.get("data") or {}).get("n_high") == 1
+                and ((_aj.get("data") or {}).get("alarms") or [{}])[0].get("phase") == "ingest",
+                (_pr6.returncode, list(_aj)[:5]))
+        finally:
+            _holder2.kill()
+            _holder2.wait(timeout=30)
+    finally:
+        shutil.rmtree(_etmp, ignore_errors=True)
 
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -4371,10 +4852,19 @@ def main() -> int:
                     help="**月度池覆盖推进断言**（`--phase pools` 的 p2c 步就是它）：月度池覆盖末端"
                          "必须 ≥ 当月末，否则 rc=1 并点名依赖（规则 SQL 要等下月数据）。"
                          "只读池库、不取锁、不跑任何日更步骤；与 `--json` 合用出机器视图")
-    ap.add_argument("--wait-writers", type=int, default=DEFAULT_WAIT_S, metavar="S",
-                    help="**等待预算**：被同/低优先级写方挡住时最多等多久（缺省 2400s；0 = 不等待直接退出）。"
-                         "⚠️ 2026-10-14：原缺省 900s **短于单轮加密日更**（budget 1200s、墙钟实测可达 "
-                         "33 分钟）⇒ 每小时的加密任务会以 rc=3 空转；改 2400s 覆盖单轮墙钟上限")
+    ap.add_argument("--wait-writers", type=int, default=None, metavar="S",
+                    help="**等待预算**：被同/低优先级写方挡住时最多等多久（缺省**按相位分级**："
+                         "主链 main/ingest/derive/pools = 5460s，crypto = 240s，其余 2400s；"
+                         "见 `phase_wait_budget()`）。给值 = **显式覆盖**，一律尊重（0 = 不等待直接退出）。"
+                         "⚠️ 2026-10-14：原缺省 900s 短于单轮加密日更 ⇒ 每小时链空转，改 2400s；"
+                         "⚠️ 2026-11-05（DEF-20261103-18）：2400s 全局一刀切把 17:00 主链饿死"
+                         "（排队 2415.1s 后 SKIP(busy)、steps=[]）⇒ 改成按相位分级。")
+    ap.add_argument("--alarms", action="store_true",
+                    help="打印**放弃轮告警**（饿死 / 让路失败）后退出：`_state\\日更\\告警.jsonl`"
+                         "（`--alarms-days` 限窗口；与 `--json` 合用出机器视图）。"
+                         "复盘要回答「这周有没有主链被饿死」就查它")
+    ap.add_argument("--alarms-days", type=int, default=7, metavar="N",
+                    help="配合 `--alarms`：只看最近 N 天（缺省 7）")
     ap.add_argument("--priority", type=int, default=0, metavar="N",
                     help="本写方的**优先级**（整数，越大越优先；缺省 0 = 机械层最低）。"
                          "高优先级可**超车等待中**的低优先级；同优先级 FIFO。"
@@ -4425,6 +4915,10 @@ def main() -> int:
 
     if a.pause_status:
         return show_pause_status(as_json=a.json)
+
+    if a.alarms:
+        # 纯只读入口：不取锁、不跑步骤（复盘/门禁随时可读，与任何写方都能并发）。
+        return show_alarms(as_json=a.json, days=a.alarms_days)
 
     if a.pools_coverage_assert:
         # 纯判据模式：**不取写锁、不跑步骤**（只读池库 ⇒ 与任何写方都能并发）。
@@ -4601,13 +5095,16 @@ def main() -> int:
         #    等待预算是 2400s ⇒ 光等锁就能吃掉整轮（实测 11:40 那轮 2412s、什么都没干）。
         #    "等锁"不是在干活，而且台账上看不出"在等" ⇒ 让路快失败（rc=3）、一小时后再来。
         #    ⚠️ 只在**用户没显式指定** `--wait-writers` 时生效（显式值一律尊重）。
-        _eff_wait = a.wait_writers
-        if a.phase == "crypto" and int(a.wait_writers) == int(DEFAULT_WAIT_S):
-            _eff_wait = min(int(a.wait_writers), CRYPTO_LOCK_WAIT_S)
+        # 🔴 2026-11-05（DEF-20261103-18）：等待预算**按相位分级**（`phase_wait_budget`）。
+        #   原实现 = "全局 2400s 一刀切 + crypto 特例压到 240s"，实测代价见分级表上方那段注释：
+        #   17:00 主链排队 2415.1s 后 `SKIP(busy)`、`steps=[]`（当天 A 股链一步没跑）。
+        #   现口径：主链 4 phase 5460s / crypto 240s / 其余 2400s；**显式 `--wait-writers` 一律尊重**。
+        _eff_wait = phase_wait_budget(a.phase, a.wait_writers)
+        _wait_src = ("显式 --wait-writers" if a.wait_writers is not None
+                     else ("分级表 PHASE_WAIT_S" if a.phase in PHASE_WAIT_S
+                           else f"缺省 DEFAULT_WAIT_S={DEFAULT_WAIT_S}"))
         print(f"  写锁：key={_lk} name={a.lock_name or a.phase} priority={a.priority}"
-              f"（等待预算 {_eff_wait}s / 让路预算 {a.yield_max}s"
-              + (f"；crypto phase 上限 {CRYPTO_LOCK_WAIT_S}s" if _eff_wait != a.wait_writers else "")
-              + "）", flush=True)
+              f"（等待预算 {_eff_wait}s［{_wait_src}］ / 让路预算 {a.yield_max}s）", flush=True)
         res = acquire_queued(name=a.lock_name or a.phase, phase=a.phase, priority=a.priority,
                              max_wait=_eff_wait, yield_max=a.yield_max, poll=a.poll,
                              check_external=lambda k=_lk: other_writer_running() + lockfile_holders(k))
@@ -4616,8 +5113,28 @@ def main() -> int:
             # 让路失败 / 等不到空闲 ⇒ **记清楚"哪些步没跑"**（否则事后只能猜"这轮到底做了没做"）
             _pending = [s[0] for s in steps
                         if s[0] not in skip and (not only or s[0] in only)]
+            # 🔴 2026-11-05（DEF-20261103-18 验收 ③）：**主链被饿死必须有显式告警**。
+            #   旧行为只有 `rc=3 / SKIP(busy)`（台账 `failed=[]`）⇒ 复盘/门禁的"红"判据看不见它，
+            #   一次"当天整条链没更"看起来跟"正常让路"一模一样（本仓反复强调的"没跑 ≠ 通过"盲区）。
+            #   现在三处留痕：① 台账 `starved` 字段 ② `_state\日更\告警.jsonl`（`--alarms` 可查）
+            #   ③ 统一日志 `日更机械.starved`（WARN）。rc 仍是 3（退出码契约不变）。
+            _starved = _starved_info(a.phase, res, _eff_wait, _pending)
             p = write_giveup_record(a.phase, res, day=day,
-                                    extra={"skipped_pending": _pending})
+                                    extra={"skipped_pending": _pending,
+                                           "starved": _starved,
+                                           "wait_budget_s": _eff_wait})
+            _alarm_path = write_alarm("mech.starved" if res["kind"] != "yield_timeout"
+                                      else "mech.yield_failed", a.phase, _starved,
+                                      ledger=str(p))
+            if LOG:
+                try:
+                    LOG.warn(f"phase {a.phase} 本轮放弃（{res['kind']}）：{res['why']}",
+                             event="日更机械.starved", **{k: v for k, v in _starved.items()
+                                                         if k in ("phase", "main_chain", "waited_s",
+                                                                  "wait_budget_s", "blocker_phase",
+                                                                  "blocker_pid", "consequence")})
+                except Exception:                                   # noqa: BLE001
+                    pass
             if res["kind"] == "yield_timeout":
                 print(f"✗ **让路失败（稍后再试）**：{res['why']}")
                 print(f"  让路预算 {a.yield_max}s 已用尽（实际让路 {res['yielded']}s / 等待 {res['waited']}s）"
@@ -4628,7 +5145,16 @@ def main() -> int:
                       "③ 或把本 phase 的 Windows 时点挪出对方窗口。")
             else:
                 print(f"✗ 等不到空闲（{res['why']}）⇒ **本轮不写库**，退出 rc=3。台账：{p}")
+                print(f"  等待预算 {_eff_wait}s（{_wait_src}）已用尽 ⇒ 这是**饿死**，不是"
+                      f"「正常让路」：本轮 {len(_pending)} 步一步没跑。")
                 print("  处置：等对方跑完再手工跑 `%PY% scripts\\v2\\日更机械.py --phase <名>`。")
+            if _starved["main_chain"]:
+                print(f"🚨 **主链被饿死（mech.starved，severity=HIGH）**：{a.phase} 等了 "
+                      f"{_starved['waited_s']}s（预算 {_eff_wait}s）仍被 "
+                      f"{_starved.get('blocker_phase') or _starved.get('blocker_pid')} 占着 ⇒ "
+                      f"当日这一步都没跑（{_starved['consequence']}）")
+            print(f"  告警已留痕：{_alarm_path}"
+                  "（复盘读法：%PY% scripts\\v2\\日更机械.py --alarms --days 7）")
             if LOG:
                 try:
                     LOG.done(3)
@@ -4684,7 +5210,7 @@ def main() -> int:
                 #        ⇒ 台账上看不出"锁键没互斥"这个真因。
                 #    自检钉死两处：`--self-test` ⑦d-2 的机制负例（弱回调会拿到锁）+ 调用点源码断言。
                 res2 = acquire_queued(name=a.lock_name or a.phase, phase=a.phase,
-                                      priority=a.priority, max_wait=a.wait_writers,
+                                      priority=a.priority, max_wait=_eff_wait,
                                       yield_max=max(0.0, a.yield_max - spent), poll=a.poll,
                                       check_external=lambda k=_lk: other_writer_running()
                                       + lockfile_holders(k))
@@ -4743,6 +5269,7 @@ def main() -> int:
                     continue
                 print(f"  ✓ 闸门放行（等了 {int(time.time() - t_w)}s）", flush=True)
         print(f"\n▶ {sid} {name} …", flush=True)
+        _t_step = time.time()
         rc, el, tail, out = run_step(st, env)
         # 🔴 rc≠0 一律记 fail（**不再按 critical 降级成 warn**）—— 见 summarize() 的根因注释。
         #    critical 只决定"下游是否被跳过"，不决定"这算不算失败"。
@@ -4752,10 +5279,50 @@ def main() -> int:
         #    （见 step_tail）⇒ 失败行不会再被"提示明细"挤出台账。critical 步一律不享受
         #    pending 分类 ⇒ 关键步没跑完仍是 FAIL。
         _pend = bool(rc) and not bool(crit) and classify_pending(out, rc)
-        results.append({"id": sid, "name": name, "rc": rc, "state": state,
-                        "critical": bool(crit), "pending": _pend,
-                        "elapsed_s": el, "tail": tail,
-                        "argv": subprocess.list2cmdline(argv)})
+        _rec = {"id": sid, "name": name, "rc": rc, "state": state,
+                "critical": bool(crit), "pending": _pend,
+                "elapsed_s": el, "tail": tail,
+                "argv": subprocess.list2cmdline(argv)}
+        # 🔴 2026-11-05（**DEF-20261103-09** 验收 ②）：**步超时必须能被单独告警**，且要说清
+        #    "跑到哪了"。旧实现只留一个 `rc=124` + `⏱ 超时（>2400s）` 的 tail ——
+        #    事后只知道"超时"，不知道 b4 的 76 个域里跑完了几个（顺序执行 ⇒ 后半程一个没跑）。
+        #    现在：台账加 `timeout{budget_s,elapsed_s,gate_progress}` + 统一日志 WARN
+        #    + stdout 显式一行（`gate_progress` 从日志数已完成域，见 `gate_progress()`）。
+        if rc == 124:
+            _to = {"budget_s": tmo, "elapsed_s": el, "step": sid}
+            if sid == "b4":
+                _to["gate_progress"] = gate_progress(_t_step)
+            _rec["timeout"] = _to
+            print(f"  ⏰ {sid} **步超时**：预算 {tmo}s 用尽（这不是判据红，是**没跑完**）")
+            _gp = _to.get("gate_progress") or {}
+            if sid == "b4":
+                print(f"     门禁进度：已跑 {_gp.get('domains_done')} 个域"
+                      + (f"，最后 = {_gp.get('last_domain')}（{str(_gp.get('last_ts'))[11:19]}）"
+                         if _gp.get("last_domain") else "（读不到进度：日志被 prune 或时间戳坏）")
+                      + "；**剩余域本轮未跑**（顺序执行）")
+            if LOG:
+                try:
+                    LOG.warn(f"{sid} 步超时（预算 {tmo}s）：本轮未跑完",
+                             event="日更机械.step_timeout", step=sid, budget_s=tmo,
+                             elapsed_s=el,
+                             gate_domains_done=_gp.get("domains_done"),
+                             gate_last_domain=_gp.get("last_domain"))
+                except Exception:                                   # noqa: BLE001
+                    pass
+        elif tmo >= 600 and el >= 0.8 * tmo:
+            # 🆕 预算**逼近线**告警（比"超时了"早一步）：预算按实测 p95 定的，某天开始常态化
+            #    吃到 80% 就说明分布已经漂移 ⇒ 该按新实测重定预算，而不是等它某天超时。
+            #    （b4 的历史教训：p50 已用掉 94.8% 预算时没有任何信号，直到 11-03 打满 2400s。）
+            print(f"  ⚠️ {sid} 已用掉预算 {el / tmo * 100:.0f}%（{el}s / {tmo}s）"
+                  f" ⇒ 分布漂移信号：该按新实测 p95 重定预算")
+            if LOG:
+                try:
+                    LOG.warn(f"{sid} 用时达预算 {el / tmo * 100:.0f}%（{el}s/{tmo}s）",
+                             event="日更机械.step_budget_near", step=sid, budget_s=tmo,
+                             elapsed_s=el)
+                except Exception:                                   # noqa: BLE001
+                    pass
+        results.append(_rec)
         if LOG:
             try:
                 LOG.event("日更机械.step", f"{sid} {name} rc={rc}", rc=rc, seconds=el, tail=tail)

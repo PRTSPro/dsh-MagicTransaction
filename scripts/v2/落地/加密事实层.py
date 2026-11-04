@@ -261,6 +261,15 @@ DATASETS: dict[str, dict] = {
     },
 }
 DATASET_ORDER = tuple(DATASETS)
+#: 🔴 **归档源数据集**（2026-11-04，DEF-20261102-09）：它们的原始层 ident 是 `<SYM>.metrics`
+#: （S3 zip 归档），**不是 REST 链** ⇒ `plan_days()` / `classify_ident()` 全过滤掉，
+#: 于是 `--from-raw` 对它们恒 0 单元、事实层只剩旧库基线（150 只 / 43,200 行 @10-25），
+#: 而库里有 524 只 / 149,091 行 ⇒ 「事实层 = 可重建凭证」断链、C15 常红。
+#: 现在补一条 `raw → 事实层` 的物化路径：解析**复用 `加密归档源.py`**（唯 一份清洗），
+#: 本层只负责落 parquet + `_meta`（`rebuildable=True`，因为源字节就在原始层里）。
+ARCHIVE_DATASETS: tuple[str, ...] = ("metrics_5m",)
+#: 归档 ident 的后缀（`原始层.iter_stored` 已去掉 `.gz`）
+ARCHIVE_IDENT_SUFFIX = ".metrics"
 #: 事实层的 `<freq>` 白名单 = **在役 8 档**（正本 = `加密日更.DEFAULT_FREQS`，判据侧 F1c 对拍）。
 #:
 #: 🔴 **不能写成 `tuple(_cryptosrc.BINANCE_INTERVALS)`**（2026-10-28 实测踩到）：
@@ -318,16 +327,17 @@ def parse_unit_key(k: str) -> Unit:
     return (ds, "" if fq == "-" else fq, d)
 
 
-def fact_dir(dataset: str, freq: str) -> Path:
-    return FACT_CRYPTO / dataset / freq if DATASETS[dataset]["freq_layer"] else FACT_CRYPTO / dataset
+def fact_dir(dataset: str, freq: str, root: Path | None = None) -> Path:
+    base = Path(root) if root is not None else FACT_CRYPTO
+    return base / dataset / freq if DATASETS[dataset]["freq_layer"] else base / dataset
 
 
-def fact_path(dataset: str, freq: str, day: str) -> Path:
-    return fact_dir(dataset, freq) / day[:7] / f"{day}.parquet"
+def fact_path(dataset: str, freq: str, day: str, root: Path | None = None) -> Path:
+    return fact_dir(dataset, freq, root) / day[:7] / f"{day}.parquet"
 
 
-def meta_path(dataset: str, freq: str, day: str) -> Path:
-    return fact_dir(dataset, freq) / day[:7] / f"{day}_meta.json"
+def meta_path(dataset: str, freq: str, day: str, root: Path | None = None) -> Path:
+    return fact_dir(dataset, freq, root) / day[:7] / f"{day}_meta.json"
 
 
 def atomic_write_json(path: Path, obj) -> None:
@@ -889,13 +899,14 @@ def _export_sql(dataset: str, where: str, extra_col: str = "") -> str:
 
 def _write_unit_meta(dataset: str, freq: str, day: str, *, source_kind: str,
                      source_detail: str, rows_expected: int | None,
-                     err: list[str]) -> tuple[int, str]:
+                     err: list[str], root: Path | None = None) -> tuple[int, str]:
     """footer 读回 + 写 `_meta.json`（原子）。返回 `(真实行数, sha256)`。
 
     `rows_expected` 是**独立来源**的期望行数（旧库清单 / raw 解析计数）：与文件真实行数
     不等 ⇒ 记一条 `err`（**不改期望值去凑**，fail-closed）。
+    `root` 只给自检用（默认 = 事实层根 `FACT_CRYPTO`）。
     """
-    p = fact_path(dataset, freq, day)
+    p = fact_path(dataset, freq, day, root)
     n, lo, hi = parquet_facts(p, DATASETS[dataset]["day_col"])
     day0 = f"{day} 00:00:00"
     meta = {
@@ -908,7 +919,7 @@ def _write_unit_meta(dataset: str, freq: str, day: str, *, source_kind: str,
         "rebuildable": source_kind == "raw",
         "tool_version": TOOL_VERSION,
     }
-    atomic_write_json(meta_path(dataset, freq, day), meta)
+    atomic_write_json(meta_path(dataset, freq, day, root), meta)
     if rows_expected is not None and int(rows_expected) != int(n):
         err.append(f"{unit_key((dataset, freq, day))}：文件 {n} 行 ≠ 期望 {rows_expected} 行"
                    f"（{source_kind}）")
@@ -1142,9 +1153,189 @@ def _onboard_map(con) -> dict:
         return {}
 
 
+def _archive_engine():
+    """延迟 import `加密归档源`（**归档解析的唯一实现**；本层不重写清洗 —— 边界 2）。"""
+    import importlib
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    return importlib.import_module("加密归档源")
+
+
+def archive_raw_days(ds: str, *, days: set[str] | None = None) -> dict[str, list[Path]]:
+    """原始层里该归档数据集的 `{day: [载荷文件…]}`（`.meta`/`.patched` 不算）。"""
+    if ds not in ARCHIVE_DATASETS:
+        return {}
+    out: dict[str, list[Path]] = {}
+    for day, ident, path in RAWLAYER.iter_stored("crypto"):
+        if not ident.endswith(ARCHIVE_IDENT_SUFFIX):
+            continue
+        if days is not None and day not in days:
+            continue
+        out.setdefault(day, []).append(path)
+    return {k: sorted(v) for k, v in sorted(out.items())}
+
+
+def archive_fact_upsert(ds: str, day: str, rows, *, replace: bool = False,
+                        source_detail: str = "", root: Path | None = None) -> dict:
+    r"""把 `rows`（`DATASETS[ds]["cols"]` 形状）并入事实层该日 parquet + 写 `_meta.json`。
+
+    `replace=True` ⇒ 整天用 `rows` 重写；否则与已有文件按 `key_cols` 合并（**新值覆盖旧值**）。
+    原子：先写 `<name>.parquet.tmp` 再 `os.replace`（AGENTS 硬约束 3：不许非原子写事实层）。
+
+    🔴 **缩水守卫（fail-closed）**：写出来的行数 **< 已有文件行数** ⇒ **拒绝写**、保留旧文件、
+    返回 `shrunk=True`。理由与 `--load-day` 的缩水护栏同源：事实层是"可重建"的凭证，
+    允许它变小 = 允许静默丢数据（DEF-20261102-09 的反面：那次正是"事实层比库薄"）。
+    """
+    import duckdb
+    import pandas as pd
+    cols = DATASETS[ds]["cols"]
+    keys = DATASETS[ds]["key_cols"]
+    p = fact_path(ds, "", day, root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.parent / (p.name + ".tmp")          # `<day>.parquet.tmp`（`Fact.unit` 会跳过它）
+    df = pd.DataFrame(list(rows), columns=list(cols))
+    con = duckdb.connect()
+    try:
+        con.execute("SET threads=2")
+        con.execute("SET memory_limit='1GB'")
+        con.execute("SET autoinstall_known_extensions=false")
+        con.execute("SET autoload_known_extensions=false")
+        con.register("_new", df)
+        n_before = 0
+        if p.is_file():
+            n_before = int(con.execute(
+                f"SELECT count(*) FROM read_parquet('{p.as_posix()}')").fetchone()[0])
+        if p.is_file() and not replace:
+            src = (f"SELECT {', '.join(cols)} FROM ("
+                   f"SELECT {', '.join(cols)}, 0 AS _pri FROM read_parquet('{p.as_posix()}') "
+                   f"UNION ALL SELECT {', '.join(cols)}, 1 AS _pri FROM _new) "
+                   f"QUALIFY row_number() OVER (PARTITION BY {', '.join(keys)} "
+                   f"ORDER BY _pri DESC) = 1")
+        else:
+            src = f"SELECT {', '.join(cols)} FROM _new"
+        con.execute(f"COPY ({src}) TO '{tmp.as_posix()}' (FORMAT PARQUET)")
+        n_after = int(con.execute(
+            f"SELECT count(*) FROM read_parquet('{tmp.as_posix()}')").fetchone()[0])
+        if n_after < n_before:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            log(f"    ⚠️ {ds}/{day} 拒绝写：物化后 {n_after:,} 行 < 已有 {n_before:,} 行"
+                f"（缩水守卫；保留旧文件）")
+            return {"rows": n_before, "rows_new": n_after, "shrunk": True, "written": 0}
+        os.replace(tmp, p)
+    finally:
+        con.close()
+    err: list[str] = []
+    _p_meta_root = root
+    # `_write_unit_meta` 只用 `FACT_CRYPTO`；自检时把 root 传进去（`path` 用同一个 root）
+    n, sha = _write_unit_meta(ds, "", day,
+                              source_kind="raw",
+                              source_detail=source_detail or "raw:crypto 归档源（S3 zip）",
+                              rows_expected=None, err=err, root=_p_meta_root)
+    return {"rows": int(n), "rows_before": n_before, "sha256": sha,
+            "shrunk": False, "written": 1, "meta_errors": err}
+
+
+def materialize_archive_day(ds: str, day: str, files: list[Path], E) -> dict:
+    """把**一天的归档 zip 全部**解析成事实层（`replace=True`：以原始层为准整天重写）。"""
+    d = date.fromisoformat(day)
+    rows: list[tuple] = []
+    failed: list[str] = []
+    for path in files:
+        ident = path.name[:-3] if path.name.endswith(".gz") else path.name
+        if not ident.endswith(ARCHIVE_IDENT_SUFFIX):
+            continue
+        sym = ident[: -len(ARCHIVE_IDENT_SUFFIX)]
+        try:
+            payload = RAWLAYER.read("crypto", day, ident)
+            if payload is None:
+                failed.append(f"{sym}: 原始层读不到 {ident}")
+                continue
+            _name, text = E.read_zip_csv(payload, expect_name=E.metrics_csv_name(sym, d))
+            rs, _dup = E.parse_metrics_csv(text, symbol=sym, day=d)
+        except Exception as ex:                                  # noqa: BLE001
+            failed.append(f"{sym}: {type(ex).__name__}: {str(ex)[:120]}")
+            continue
+        rows.extend(rs)
+    if not rows:
+        return {"day": day, "files": len(files), "rows": 0, "symbols": 0,
+                "unit": False, "failed": failed[:5], "n_failed": len(failed)}
+    n_ok = len(files) - len(failed)
+    out = archive_fact_upsert(
+        ds, day, rows, replace=True,
+        source_detail=(f"raw:crypto 归档源 S3 zip（{n_ok}/{len(files)} 份 `<SYM>.metrics.gz`；"
+                       f"解析复用 `加密归档源`，唯 一份清洗）"))
+    out.update({"day": day, "files": len(files), "symbols": n_ok,
+                "unit": bool(out.get("written")), "failed": failed[:5],
+                "n_failed": len(failed)})
+    return out
+
+
+def from_raw_archive(opts: dict, prog: dict, res: dict) -> None:
+    """`--from-raw` 的**归档源数据集**分支（2026-11-04，DEF-20261102-09）。
+
+    为什么必须补这条：`metrics_5m` 的事实层原来**只**由 `--from-lake` 导出旧库基线（150 只 /
+    43,200 行 @10-25），而原始层里躺着 524 份 `*.metrics.gz` ⇒ 「事实层 = 可重建凭证」对这个
+    数据集是断的（C15 常红 1 个单元、`--verify` 也点不出名）。
+    幂等口径与 REST 链**逐条相同**：`--date` 显式点名 ⇒ 强制重做；否则只做
+    "没有 meta / meta 不是 raw"的日。
+    """
+    ds_list = [d for d in (opts.get("datasets") or DATASET_ORDER) if d in ARCHIVE_DATASETS]
+    if not ds_list:
+        return
+    E = _archive_engine()
+    want = opts.get("days")
+    for ds in ds_list:
+        days = archive_raw_days(ds, days=want)
+        if not days:
+            log(f"  归档源 {ds}：原始层没有可物化的日"
+                + (f"（过滤 {len(want)} 天）" if want else "") + " ⇒ 跳过")
+            continue
+        todo = []
+        for day in days:
+            doc = _meta_doc(ds, "", day) or {}
+            if not (opts.get("force") or not _meta_ok(ds, "", day)
+                    or doc.get("source_kind") != "raw"):
+                continue
+            todo.append(day)
+        res["skipped"] += len(days) - len(todo)
+        log(f"  ▶ 归档源 {ds}：{len(todo)}/{len(days)} 天待物化"
+            f"（原始层 {min(days)}..{max(days)}；已完成跳过 {len(days) - len(todo)}）")
+        if opts.get("dry_run"):
+            continue
+        for day in todo:
+            out = materialize_archive_day(ds, day, days[day], E)
+            if out.get("n_failed"):
+                res.setdefault("archive_failed", []).extend(
+                    f"{ds}/{day}/{x}" for x in out["failed"])
+                res["archive_failed_count"] = (res.get("archive_failed_count") or 0) + out["n_failed"]
+            if not out["unit"]:
+                res["failed"].append(
+                    f"{ds}/{day}：归档源物化失败（{out['n_failed']} 个文件解析失败，0 行落盘）"
+                    + (f"：{out['failed'][:2]}" if out.get("failed") else ""))
+                continue
+            res["units"] += 1
+            res["rows"] += out["rows"]
+            doc = _meta_doc(ds, "", day) or {}
+            prog["units"][unit_key((ds, "", day))] = {
+                "rows": out["rows"], "sha256": doc.get("sha256", ""),
+                "source_kind": "raw", "at": _now()}
+            log(f"    {ds} {day}：{out['rows']:,} 行（{out['symbols']} 只，"
+                f"文件 {out['files']}，解析失败 {out['n_failed']}）"
+                + (f"｜**缩水被拒**（保留 {out['rows']:,} 行旧文件）" if out.get("shrunk") else ""))
+
+
 def from_raw(con, opts: dict, prog: dict, hb: Heartbeat | None,
              inv: dict) -> dict:
-    """可重建区（P2.B）：原始层 REST 链 → 复用日更链的解析/清洗 → 天×档一份。"""
+    """可重建区（P2.B）：原始层 REST 链 → 复用日更链的解析/清洗 → 天×档一份。
+
+    2026-11-04（DEF-20261102-09）追加**归档源数据集**分支（`metrics_5m`）：它的原始层 ident
+    是 `<SYM>.metrics`（S3 zip），不是 REST 链 ⇒ 走 `from_raw_archive()`（解析仍然复用
+    `加密归档源.py`，本层只落 parquet + `_meta`）。
+    """
     E = _raw_engine()
     period = E.STATS_PERIOD
     http = CS.RawReplayClient(domain="crypto", log=log)
@@ -1165,9 +1356,13 @@ def from_raw(con, opts: dict, prog: dict, hb: Heartbeat | None,
 
     groups = [((k[0], k[1]), v) for k, v in sorted(pd.items())
               if k[0] in ds_filter and (k[0] != "kline" or k[1] in fq_filter)]
-    if not groups:
-        log("原始层没有符合筛选条件的 REST 链 ident —— 无事可做")
+    # 归档源数据集（metrics_5m）**不走 REST 链**（ident = `<SYM>.metrics`）⇒ 单独一条物化路径
+    _arch = [d for d in ds_filter if d in ARCHIVE_DATASETS]
+    if not groups and not _arch:
+        log("原始层没有符合筛选条件的可物化单元（REST 链 ident 与归档源数据集都没有）—— 无事可做")
         return res
+    if not groups:
+        log("原始层没有符合筛选条件的 REST 链 ident（只有归档源数据集要物化）")
     n_days = sum(len(v["raw"]) for _k, v in groups)
     log(f"原始层可重建区：{len(groups)} 组 / {n_days} 个 (日×档) 单元"
         f"（另有 partial 日 {res['partial_days']} 个不进期望集合）")
@@ -1177,6 +1372,7 @@ def from_raw(con, opts: dict, prog: dict, hb: Heartbeat | None,
             if days:
                 log(f"  [dry-run] {ds:14s} {fq or '-':4s} {len(days):5d} 天 "
                     f"{days[0]}..{days[-1]}｜idents {v['idents']}｜窗口 {v['windows']}")
+        from_raw_archive(opts, prog, res)              # dry-run 只打印计划，不写
         return res
 
     done = 0
@@ -1216,6 +1412,9 @@ def from_raw(con, opts: dict, prog: dict, hb: Heartbeat | None,
             f"用 {el / 60:.1f}min｜冲突 raw_only {res['raw_only']} / raw_fuller "
             f"{res['raw_fuller']} / raw_short {res['raw_short']}｜"
             f"原始层答不了的日 {len(res['raw_unservable'])}")
+    # 归档源数据集（metrics_5m）：REST 链跑完后再物化（两条路互不干扰，失败只影响自己的单元）
+    if _arch:
+        from_raw_archive(opts, prog, res)
     return res
 
 
@@ -2443,12 +2642,13 @@ def verify(opts: dict) -> dict:
                     _fact_rows += int(_doc.get("rows") or 0)
             _base_rows = 941282237        # 冻结基线总行数（P4.2 定版，见 进展_20261028.md §7.3）
             # 🔴 2026-10-30：`metrics_5m` 在 A1 **两边都扣掉** —— 它不是"重做面"，是**已知边界**。
-            #    AGENTS「已知边界 1」：该表只走 `lake_baseline`（rebuildable=false，基线 1,463,188 行），
-            #    事实层里它恒等于基线；而 n2（打穿 30 天墙的唯一通道）**必须**直写业务层
-            #    ⇒ v2 每多一天，`_per['metrics_5m']` 就 > 0 而 `_want` 恒 0 ⇒ V8 **恒 FAIL**。
-            #    实测 `2026-10-28` 那 38,136 行就是这一笔（删了下一轮 n2 又会写回来）。
+            #    AGENTS「已知边界 1」：归档源（n2）**必须**直写业务层才能打穿 30 天墙，
+            #    而 2026-11-04 起它的**原始层也能物化进事实层**（`ARCHIVE_DATASETS`，
+            #    DEF-20261102-09）⇒ 事实层的 metrics 行数已不再"恒等于基线"，但**仍不等于业务层**
+            #    （业务层还有基线没有的日子/标的）⇒ 这一项照旧两边扣除、不参与 A1 判定。
             #    ⚠️ 不是放宽：**其余 5 张表照旧严格判**；metrics 的偏差仍**报出来**，
-            #       它的正确性由 C15（逐单元 count）/ C15b（内容摘要）/ C14（账本对账）管。
+            #       它的正确性由 C15（逐单元 count）/ C15b（内容摘要）/ C14（账本对账）管，
+            #       「可重建」则由 `_meta.rebuildable`（raw 物化的日=true）+ 对拍域的事实层背书管。
             _M5_BASE = 1463188        # `metrics_5m` 的冻结基线行数（13 天，2026-10-12~10-25）
             _m5_fact = 0
             for _u in units:
@@ -2460,7 +2660,7 @@ def verify(opts: dict) -> dict:
             _want_eff = (_fact_rows - _m5_fact) - (_base_rows - _M5_BASE)
             _gap = _want_eff - _a1_eff
             _m5_note = (f"；**metrics_5m 差 {int(_per.get('metrics_5m', 0)):+,} 行 = n2 归档源"
-                        f"直写业务层**（已知边界 1，该表不入事实层）⇒ 两边已扣除，不参与判定"
+                        f"直写业务层**（已知边界 1）⇒ 两边已扣除，不参与判定"
                         f"（其正确性由 C15/C15b/C14 管）"
                         if int(_per.get("metrics_5m", 0) or 0) else "")
             if abs(_gap) <= 1000:
@@ -2728,6 +2928,50 @@ def self_test() -> int:
     except Exception as e:                                       # noqa: BLE001
         fail += 1
         print(f"  ✗ parquet 落盘/读回自检异常：{type(e).__name__}: {e}")
+
+    # ⑦ 归档源数据集物化（2026-11-04，DEF-20261102-09）：`archive_fact_upsert` 的三条硬性质
+    #    —— 合并去重 / 缩水守卫 / meta 标 rebuildable=True。**用临时根，不碰真事实层**。
+    #    负例化身：① 把合并那句改成 `SELECT … FROM _new`（丢掉旧文件）⇒ ⑦a 立刻红；
+    #              ② 删掉 `if n_after < n_before` 守卫 ⇒ ⑦b 立刻红（文件被写小）。
+    try:
+        import datetime as _dtm
+        _ar_root = tmp_root / "archive_fact"
+        _d0 = _dtm.datetime(2026, 10, 25, 0, 0, 0)
+
+        def _mrow(sym: str, minute: int) -> tuple:
+            return (sym, "5m", _d0 + _dtm.timedelta(minutes=5 * minute),
+                    1.0, 2.0, None, None, None, None, "binance_archive")
+
+        _o1 = archive_fact_upsert("metrics_5m", "2026-10-25",
+                                  [_mrow("AAAUSDT", 0), _mrow("AAAUSDT", 1)], root=_ar_root)
+        chk("⑦a 首写：2 行进 parquet 且 meta.rebuildable=True",
+            _o1["rows"] == 2
+            and (_meta_doc := json.loads(meta_path("metrics_5m", "", "2026-10-25", _ar_root)
+                                           .read_text(encoding="utf-8")))["rebuildable"] is True,
+            f"rows={_o1.get('rows')} rebuildable={(json.loads(meta_path('metrics_5m', '', '2026-10-25', _ar_root).read_text(encoding='utf-8')).get('rebuildable'))}")
+        _o2 = archive_fact_upsert("metrics_5m", "2026-10-25",
+                                  [_mrow("AAAUSDT", 1), _mrow("BBBUSDT", 0)], root=_ar_root)
+        chk("⑦a 增量**并入**（同键去重、新符号追加）⇒ 3 行（不是 2 行、也不是 4 行）",
+            _o2["rows"] == 3, f"rows={_o2.get('rows')}（应 3）")
+        _o3 = archive_fact_upsert("metrics_5m", "2026-10-25", [_mrow("AAAUSDT", 0)],
+                                  replace=True, root=_ar_root)
+        chk("⑦b 缩水守卫：整天重写成 1 行 ⇒ **拒绝**、文件仍是 3 行",
+            _o3.get("shrunk") is True and _o3.get("rows") == 3,
+            f"shrunk={_o3.get('shrunk')} rows={_o3.get('rows')}")
+        _o4 = archive_fact_upsert("metrics_5m", "2026-10-25",
+                                  [_mrow("AAAUSDT", 0), _mrow("AAAUSDT", 1),
+                                   _mrow("BBBUSDT", 0), _mrow("CCCUSDT", 0)],
+                                  replace=True, root=_ar_root)
+        chk("⑦b 变多则放行（replace 4 行 > 3 行）⇒ 写成功",
+            _o4.get("shrunk") is False and _o4.get("rows") == 4,
+            f"shrunk={_o4.get('shrunk')} rows={_o4.get('rows')}")
+        chk("⑦a 不留 `.parquet.tmp` 残骸（原子写）",
+            not list(_ar_root.rglob("*.parquet.tmp")),
+            f"{[str(x) for x in _ar_root.rglob('*.parquet.tmp')]}")
+    except Exception as e:                                       # noqa: BLE001
+        fail += 1
+        print(f"  ✗ 归档源物化自检异常：{type(e).__name__}: {e}")
+
     finally:
         _wipe(tmp_root)
 

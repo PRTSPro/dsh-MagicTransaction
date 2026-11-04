@@ -88,6 +88,15 @@ R_MARGIN = "MARGIN_EXCEEDED"
 #: 最危险的事是继续下单，所以这里是拒而不是放行。
 R_MARGIN_UNKNOWN = "MARGIN_UNKNOWN"
 
+#: 🔴 **离强平太近**（2026-11-04，强平观测）：`距强平距离 < 阈值`。
+#: ⚠️ 这条**只报警、不拒单** —— 强平观测是"看得见"，不是"下一道闸"（老板 2026-11-03
+#: 批准的范围就是"读 + 预警"；加闸属于放宽/收紧风控口径，需另行拍板）。
+R_LIQ_NEAR = "LIQ_NEAR"
+#: 🔴 **强平价读不到**（2026-11-04）：交易所没给（典型 = **全仓模式恒 `'0'`**、字段缺、非数字）。
+#: 语义：**不拒单**（这是观测），但**必须在 `risk_events` 里留下原因码** ——
+#: 否则"看不到风险"会退化成"没有风险"，又是一层静默失效。
+R_LIQ_UNREADABLE = "LIQ_UNREADABLE"
+
 
 @dataclass(frozen=True)
 class RiskLimits:
@@ -395,6 +404,18 @@ class AccountState:
     #: 缺省**绝不能**写成 `0.0`：那会让"忘了传"的调用点得到"占用 0" ⇒ 闸永不触发 ⇒
     #: 又是一道**假闸**（本仓 `validate()` 的 docstring 原话："比不写更危险"）。
     margin_used: float | None = None
+    #: 交易所维持保证金合计（`/fapi/v2/account` 的 `totalMaintMargin`）。`None` = 读不到。
+    #: 只用于**观测/报告**（全仓口径的"离强平多远"），不参与任何拒单判据。
+    maint_margin: float | None = None
+    #: 账户级**保证金率** = `totalMaintMargin ÷ totalMarginBalance`（2026-11-04）。
+    #: 🔴 币安**不返回** `marginRatio` 字段（实测 `/fapi/v2/positionRisk` 与 `/fapi/v2/account`
+    #: 全字段枚举零命中）⇒ 本值是按币安自己的定义用两个交易所字段算出来的。
+    #: 全仓模式下到 **100%** 即强平 ⇒ "离强平多远" = `1 − margin_ratio`。
+    #: **不参与任何拒单判据**（同 `liq`）。
+    margin_ratio: float | None = None
+    #: 🔴 **强平观测**（2026-11-04，`account.liq_observations()` 的产物，逐标的）。
+    #: **只是观测**：`evaluate()` 一个字节都不读它 ⇒ 读不到不会拒单（老板 2026-11-03 批准的范围）。
+    liq: tuple[dict, ...] = ()
 
     @property
     def risk_equity(self) -> float:
@@ -500,6 +521,122 @@ def audit_equity_basis(acct: "AccountState", limits: "RiskLimits") -> str | None
                 f"无法排除基数被截断；日亏必须用**真实权益**判"
                 f"（给 AccountState.real_equity，不要拿截断值与原始值相减）")
     return None
+
+
+# ── 强平预警（2026-11-04）────────────────────────────────────────────────────
+#
+# 背景（老板 2026-11-03 批准）：撮合与强平**由币安负责，实盘不需要建模**；
+# 缺的是**「不读」**——`account.py` 此前没读 `liquidationPrice` ⇒ 系统不知道自己离强平多远。
+# 本节只做两件事：**判"是否太近"** 与 **把"读不到"显式化**。**两者都不拒单**。
+
+#: **距强平距离**的预警阈值（占价格比例：`|mark − liq| ÷ mark < 本值` ⇒ 报警）。
+#:
+#: ## 依据（**先登记、后使用**；不许事后按结果反调）
+#:
+#: 阈值 = 池内 **24h 逆向幅度的 pooled p99**（实测 19.58% ⇒ 取整 **0.20**）：
+#:
+#: * 样本 = `crypto_magic_r1_b` 池内 **40 只**的 5m K 线，窗口 2026-07-01 ~ 2026-11-02
+#:   （每小时采样 1 根 ⇒ **119,040 个** (标的, 时刻) 样本点）；
+#: * 口径 = 以该根收盘价为入场价，之后 **24h（288 根 5m）内的最不利偏移**
+#:   = `max((entry−min(low))/entry, (max(high)−entry)/entry)`（多空取更坏一侧）；
+#: * 分位：pooled **p99 = 19.58%** / p99.9 = 38.16% / max = 139.04%（OGNUSDT）；
+#:   逐标的 4 个月最大值的中位数 = 28.56%、p90 = 45.74%；
+#: * **为什么是 24h**：这是"容器/进程/代理挂掉之后**人还能介入**"的现实时间窗
+#:   （也覆盖一次夜间无人值守）；更短的窗口会乐观到"根本来不及反应"。
+#: * 复算：`工作区\实盘强平观测_20261104\_adv_move_dist.py`（产物 `adv_move_dist.txt`）。
+#: * 🔴 **样本外复核**（同日，`_adv_move_oos.py`）：同口径换 2025 全年（n=349,440）
+#:   ⇒ **p99 = 23.05%**（比定标窗口高 3.5pp ⇒ 0.20 相对那种波动率偏乐观）。
+#:   **缺省不追溯改成 0.23**（那正是"按结果反调"的形态）；要更保守就设
+#:   `ADATA_LIQ_WARN_DIST=0.23`（**变严方向，不需要拍板**）。
+#:
+#: ⇒ 语义一句话：**「当强平距离小于『极端日都要走掉的那一段』时报警」**。
+#: 它是不是有用，用同一套公式自查（不是事后调参）：
+#: 3x ⇒ 入场距离 32.7%，要逆向走 ~15.8% 才报警，报警时仍留 20% 缓冲（**来得及减仓**）；
+#: 2x ⇒ 入场距离 49.5%，要走 ~36.9% 才报警（≤1 年一遇的极端日）；5x ⇒ 入场距离已 19.2% < 20%
+#: ⇒ **开仓即报**（这正是要的：5x 一根极端 K 就够到强平）。
+DEFAULT_LIQ_WARN_DIST = 0.20
+#: 合法区间：下界 **2%**（比策略自身止损 2~3% 还窄 ⇒ 每轮都报，等于没有预警）；
+#: 上界 **90%**（1x 且 MMR 1% 时距离约 100%，再高就永不触发）。
+#: 区间外**一律回缺省**（不静默夹紧 —— 夹紧等于私自改口径）。
+MIN_LIQ_WARN_DIST = 0.02
+MAX_LIQ_WARN_DIST = 0.90
+
+
+def liq_warn_dist(env=None) -> float:
+    """预警阈值（`ADATA_LIQ_WARN_DIST`）。不给 / 非法 / 越界 ⇒ **回缺省**。"""
+    e = os.environ if env is None else env
+    raw = (e.get("ADATA_LIQ_WARN_DIST") or "").strip()
+    if not raw:
+        return DEFAULT_LIQ_WARN_DIST
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_LIQ_WARN_DIST
+    if not (MIN_LIQ_WARN_DIST <= v <= MAX_LIQ_WARN_DIST):
+        return DEFAULT_LIQ_WARN_DIST
+    return v
+
+
+def liq_watch(obs, *, margin_ratio=None, warn_dist=None) -> dict:
+    """把**强平观测**（`account.liq_observations()`）转成预警事件。纯函数，**永不拒单**。
+
+    两类事件：
+
+    * `R_LIQ_NEAR`：**有**强平价且 `dist_to_liq < 阈值` ⇒ 真报警（`basis="isolated_price"`）；
+    * `R_LIQ_UNREADABLE`：**读不到**（全仓恒 `'0'` / 字段缺 / 非数字）⇒ 显式记录。
+      ⚠️ 它不是报错：全仓模式下币安本来就不给逐仓强平价；但**必须有记录**，
+      否则"看不到风险"会退化成"没有风险"（本仓铁律：不许静默降级）。
+    * 账户级（给了 `margin_ratio` 时）：`1 − margin_ratio < 阈值` ⇒ 也报 `R_LIQ_NEAR`，
+      但 `basis="cross_margin_cushion"` —— **它与价格距离不是同一量纲**，
+      消费方必须看 `basis`（细节写进 detail，不靠人记）。
+
+    返回 `{"warn_dist", "n_positions", "n_near", "n_unreadable", "cushion_warn", "n_events",
+    "events"}`；`events` 每条 = `{code, symbol, side, notional, detail}`，调用方原样落 `risk_events`。
+    """
+    d = liq_warn_dist() if warn_dist is None else float(warn_dist)
+    evs: list[dict] = []
+    n_near = n_unread = 0
+    rows = list(obs or ())
+    for o in rows:
+        sym = str(o.get("symbol") or "")
+        side = "BUY" if int(o.get("side") or 0) > 0 else "SELL"
+        notional = float(o.get("notional") or 0.0)
+        dist = o.get("dist_to_liq")
+        if dist is None:
+            n_unread += 1
+            evs.append({"code": R_LIQ_UNREADABLE, "symbol": sym, "side": side,
+                        "notional": notional,
+                        "detail": {"reason": o.get("reason") or "unknown",
+                                   "margin_type": o.get("margin_type"),
+                                   "raw_liquidation_price": o.get("raw"),
+                                   "mark_price": o.get("mark_price"),
+                                   "note": "强平价读不到 ⇒ **不拒单**（观测口径），但必须可见"}})
+        elif float(dist) < d:
+            n_near += 1
+            evs.append({"code": R_LIQ_NEAR, "symbol": sym, "side": side,
+                        "notional": notional,
+                        "detail": {"dist_to_liq": round(float(dist), 8),
+                                   "warn_dist": d,
+                                   "liquidation_price": o.get("liquidation_price"),
+                                   "mark_price": o.get("mark_price"),
+                                   "leverage": o.get("leverage"),
+                                   "margin_type": o.get("margin_type"),
+                                   "basis": o.get("basis") or "isolated_price"}})
+    cushion_warn = False
+    if margin_ratio is not None and _finite(margin_ratio):
+        cushion = 1.0 - float(margin_ratio)
+        if cushion < d:
+            cushion_warn = True
+            evs.append({"code": R_LIQ_NEAR, "symbol": "", "side": "", "notional": 0.0,
+                        "detail": {"margin_ratio": round(float(margin_ratio), 8),
+                                   "cushion": round(cushion, 8),
+                                   "warn_dist": d,
+                                   "basis": "cross_margin_cushion",
+                                   "note": "账户级保证金率（维持保证金÷保证金余额）已吃掉缓冲；"
+                                           "**全仓口径**，不是价格距离"}})
+    return {"warn_dist": d, "n_positions": len(rows), "n_near": n_near,
+            "n_unreadable": n_unread, "cushion_warn": cushion_warn,
+            "n_events": len(evs), "events": evs}
 
 
 def evaluate(intent: OrderIntent, acct: AccountState, lim: RiskLimits | None = None) -> Decision:

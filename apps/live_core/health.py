@@ -119,6 +119,149 @@ def _check_heartbeat(st: Path, max_age_s: float) -> str | None:
     return None
 
 
+def reconcile_anomalies_consistent(rec: dict) -> str | None:
+    """`reconcile.json` 的 `n_anomalies` 与 `anomalies` 明细是否自洽（**fail-closed 用**）。
+
+    返回 `None` = 自洽；返回字符串 = 原因（调用方必须判红）。
+
+    为什么需要（2026-11-04 实测）：文件被截断/写坏时可能出现
+    `zero_anomaly=false, n_anomalies=2` 却**没有** `anomalies` 数组。此时"按 key 比对账本"
+    无从下手 —— 若不显式判红，就会因为"没有 key 要豁免"而**蒙混成绿**（fail-open）。
+    """
+    if not isinstance(rec, dict):
+        return "reconcile.json 不是对象"
+    if rec.get("zero_anomaly"):
+        return None
+    n = rec.get("n_anomalies")
+    anoms = rec.get("anomalies")
+    if not isinstance(anoms, list):
+        return f"有异常但缺 anomalies 明细（n_anomalies={n!r}）"
+    try:
+        n_int = int(n)
+    except (TypeError, ValueError):
+        return None                     # 没写 n_anomalies 就不拿它判（明细本身会兜）
+    if n_int != len(anoms):
+        return f"明细条数 {len(anoms)} ≠ n_anomalies {n_int}（文件可能被截断）"
+    return None
+
+
+def sort_accepted_gaps(anoms: list[dict], st: Path, *,
+                       today: "datetime.date | None" = None) -> dict:
+    """按异常 `key` 分拣「已登记缺口」—— **C3 / P4 / H5 的唯一实现**（2026-11-04）。
+
+    ## 为什么必须只有一份
+    `selfcheck` C3、`preflight` P4、`health` H5 都在判"账对不上"。2026-11-04 之前只有 C3
+    认缺口账本 ⇒ 复现过的分裂：**P4 绿了容器还 unhealthy**、或反过来。语义复制三份必然漂移，
+    所以把判据收成这一个纯函数（不联网、不写库、可单测）。
+
+    ## 语义（与 C3 自 2026-11-01 起的既有口径**逐条一致**）
+    | 情形 | 结果 |
+    |:--|:--|
+    | 账本里登记了、状态不是 `open`、`复核日` 未过期 | **豁免**（记账 accepted） |
+    | 登记了但 `复核日` < 今天 | **照红**（`expired`，到期自动重判） |
+    | 登记了但 `状态 == open` | **照红**（`open` = 已知待处置，不豁免） |
+    | 账本里没有这个 key | **照红**（`unregistered`） |
+    | 账本文件读不到 / JSON 坏 / 结构不对 | **全部照红**（`error` 非空，**fail-closed**，绝不当"全接受"） |
+
+    🔴 **重判红条件靠"逐个 key 匹配"自动生效**：新出现的异常一定是新 key ⇒ 未登记 ⇒ 照红。
+    例：任何**新的**「无 `client_order_id` 的成交」都会产生 `trade-without-order:oid:<新单号>`
+    ⇒ 不在账本里 ⇒ 判红（已登记的那几个 oid 才豁免）。
+
+    ## 入参
+    * `anoms`：`reconcile.json` 里的 `anomalies`（每项至少 `key`，可带 `kind`/`delta`）；
+    * `st`：状态目录（容器内 = `<state>/`，即 `reconcile.json` 的同级）。
+      账本文件名固定 `accepted_gaps.json`（**扁平副本**，正本在宿主
+      `_state\\缺口账本\\实盘对账.json`，由 `scripts\\v2\\质检\\缺口账本导出.py` 生成）。
+    * `today`：可注入的"今天"（默认取本地日期），仅为单测可控。
+
+    ## 返回
+    `{"accepted": [keys], "unregistered": [...], "expired": [...], "open": [...],
+      "error": None|str, "n_items": int}`
+    """
+    from datetime import date as _date
+
+    gaps: dict = {"accepted": [], "unregistered": [], "expired": [], "open": [],
+                  "error": None, "n_items": 0, "n_seen": 0}
+    anoms = list(anoms or [])
+    gaps["n_seen"] = len(anoms)
+    if not anoms:
+        # 🔴 fail-closed（2026-11-04 实测踩到）：`zero_anomaly=false` 却说不出**哪几条**异常
+        #    时，无法按 key 比对账本 ⇒ **必须判红**，绝不能因为"没有 key 要豁免"就蒙混过关。
+        #    （这正是 `test_preflight.py` B5 的夹具形态：n_anomalies=2 但没写 anomalies 列表。）
+        gaps["error"] = "没有 anomalies 明细（无法按 key 比对账本）"
+        return gaps
+    items: dict = {}
+    try:
+        doc = json.loads((Path(st) / "accepted_gaps.json").read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            raise ValueError(f"顶层不是对象（{type(doc).__name__}）")
+        raw_items = doc.get("items")
+        if not isinstance(raw_items, list):
+            raise ValueError("缺 items 列表")
+        items = {str(it.get("键")): it for it in raw_items if isinstance(it, dict)}
+        gaps["n_items"] = len(items)
+    except Exception as e:                                # noqa: BLE001
+        # 🔴 fail-closed：读不到就**一条都不豁免**，并把原因带出去（不许静默当"全接受"）
+        gaps["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+        items = {}
+    day = today or _date.today()
+    for a in anoms:
+        k = str((a or {}).get("key"))
+        it = items.get(k)
+        if it is None:
+            gaps["unregistered"].append(k)
+            continue
+        if str(it.get("状态", "")).strip().lower() == "open":
+            gaps["open"].append(k)
+            continue
+        try:
+            rd = _date.fromisoformat(str(it.get("复核日"))[:10])
+        except Exception:                                 # noqa: BLE001
+            rd = None
+        # 复核日读不懂 ⇒ 当"未过期"处理（与 C3 自 2026-11-01 起的口径一致：
+        # 只认"明确过期"，不因为格式问题把已复核的缺口又翻红；格式问题由账本域门禁抓）
+        if rd is not None and rd < day:
+            gaps["expired"].append(k)
+        else:
+            gaps["accepted"].append(k)
+    return gaps
+
+
+def gaps_all_accepted(gaps: dict) -> bool:
+    """分拣结果是否"**全部**异常都被有效豁免"（= 可以当零异常）。
+
+    ⚠️ 任一条件不满足都**不算**：
+    * `error`（账本读不到 / 没有 anomalies 明细）；
+    * `unregistered` / `expired` / `open` 任一非空；
+    * `n_seen == 0`（连一条异常明细都没看到 ⇒ 无从判断，**不许当绿**）；
+    * `accepted` 为空（没有豁免任何东西 ⇒ 说明这条路径根本不该判绿）。
+    """
+    if not gaps:
+        return False
+    if gaps.get("error"):
+        return False
+    if not gaps.get("n_seen"):
+        return False
+    if gaps.get("unregistered") or gaps.get("expired") or gaps.get("open"):
+        return False
+    return bool(gaps.get("accepted"))
+
+
+def gaps_note(gaps: dict) -> str:
+    """把分拣结果压成一句人话（写进 P4/H5 的 ok/red 文案；也用于日志）。"""
+    n_acc = len(gaps.get("accepted") or [])
+    bits = [f"已登记豁免 {n_acc} 条"]
+    if gaps.get("error"):
+        bits.append(f"账本读不到({gaps['error']}) ⇒ 全部照红")
+    for k, label in (("unregistered", "未登记"), ("expired", "已过复核日"),
+                     ("open", "状态 open")):
+        v = gaps.get(k) or []
+        if v:
+            bits.append(f"{label} {len(v)} 条：{', '.join(map(str, v[:4]))}"
+                        + ("…" if len(v) > 4 else ""))
+    return "；".join(bits)
+
+
 def reconcile_age_s(rec: dict | None, *, now: float | None = None) -> float | None:
     """`reconcile.json` 里的 `ts` 距今多少秒（**纯函数**，读不懂就给 None）。
 
@@ -155,10 +298,21 @@ def _check_reconcile(st: Path, *, stale_s: float = 0.0) -> str | None:
         rec = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         return f"H5 对账文件读不懂：{e}"
-    # 内容判据（原有口径，不动）
+    # 内容判据（原有口径）+ 🔴 2026-11-04（老板批）：**认缺口账本**，与 C3 / P4 同一份语义。
+    #    只豁免"登记过、未过期"的 key；未登记 / 过期 / open / 账本读不到 ⇒ 照红（fail-closed）。
     if rec.get("zero_anomaly") is not True and rec.get("verdict") != "ZERO_ANOMALY":
-        return (f"H5 最近一次对账**有异常**：verdict={rec.get('verdict')!r} "
-                f"n_anomalies={rec.get('n_anomalies')!r} —— 对不上账不许报 healthy")
+        # 🔴 先验文件自洽（明细齐不齐）—— 否则"n_anomalies>0 但没明细"会被蒙混成绿（fail-open）
+        bad_shape = reconcile_anomalies_consistent(rec)
+        if bad_shape:
+            return (f"H5 最近一次对账**有异常**且文件不自洽：{bad_shape}"
+                    f"（verdict={rec.get('verdict')!r}）⇒ fail-closed 判红")
+        gaps = sort_accepted_gaps(rec.get("anomalies") or [], st)
+        if not gaps_all_accepted(gaps):
+            return (f"H5 最近一次对账**有异常**：verdict={rec.get('verdict')!r} "
+                    f"n_anomalies={rec.get('n_anomalies')!r} —— 对不上账不许报 healthy"
+                    f"（{gaps_note(gaps)}）")
+        # 全部异常都是"登记过且未过期"的既有缺口 ⇒ 不判红，但**把豁免明细打出来**（留痕）
+        print(f"[{rec.get('engine') or 'crypto'}] {gaps_note(gaps)} ⇒ H5 不算异常")
     # 新鲜度判据（DEF-20261027-18）：**默认关闭**（stale_s=0），只显式开启时生效。
     # 为什么不默认开：`docker healthcheck` 一红就重启容器，而冷启动/种子期本来就不出对账,
     # 会变成「数据没到 ⇒ unhealthy ⇒ 重启 ⇒ 还是没到」的死循环（health.py:6-8 的老坑）。

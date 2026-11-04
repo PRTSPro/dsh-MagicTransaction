@@ -260,7 +260,11 @@ def t_c4_magic() -> None:
                             [(local_now - timedelta(seconds=i)).strftime("%Y-%m-%dT%H:%M:%S"),
                              1000.0, 1000.0, 900.0, 0.0, 0.0])
             for sym, amt in pos:
-                con.execute("INSERT INTO positions VALUES (?,?,?,?,?,?,?,?)",
+                # ⚠️ **必须写列名**：`positions` 2026-11-05 加了 `margin_basis`/`margin_entry`
+                #    两列（DEF-20261103-23）⇒ 位置式 INSERT 立刻报
+                #    "table positions has 10 columns but 8 values were supplied"（本行实测踩到）。
+                con.execute("INSERT INTO positions (ts, symbol, amt, entry_price, mark_price, "
+                            "unrealized, leverage, margin) VALUES (?,?,?,?,?,?,?,?)",
                             [(local_now - timedelta(minutes=age_min)).strftime(
                                 "%Y-%m-%dT%H:%M:%S"), sym, amt, 1.0, 1.0, 0.0, 3.0, 10.0])
         finally:

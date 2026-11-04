@@ -400,6 +400,20 @@ def cmd_deploy(a) -> int:
                                f"{cfg['user']}@{cfg['host']}",
                                f"cd {shlex.quote(d)} && docker load -i {tar_name} "
                                f"&& rm -f {tar_name}"]))
+    # 🔴 缺口账本副本（2026-11-04，DEF-20261103-22 §10）：把正本
+    #    `_state\缺口账本\实盘对账.json` 导出成扁平副本并推到 `<state>/accepted_gaps.json`。
+    #    为什么必须在 **up 之前**：C3/P4/H5 三个判据都读这个副本；副本落后于正本 ⇒
+    #    已登记的缺口在容器里"不算数" ⇒ P4 BLOCKED / 容器 unhealthy，而**没人能看出来**
+    #    （正是"缺了自动化 ⇒ 静默腐烂"那条）。只在 crypto 角色下做（crypto 才有对账账本）。
+    if "crypto" in roles and not getattr(a, "no_gaps", False):
+        gaps_out = os.path.join(tempfile.gettempdir(), "accepted_gaps.json")
+        steps.append(("gaps-export",
+                      [sys.executable, str(ROOT / "scripts" / "v2" / "质检" / "缺口账本导出.py"),
+                       "--out", gaps_out]))
+        steps.append(("gaps-put",
+                      ["scp", "-P", str(cfg["port"]),
+                       *(["-i", str(cfg["key"])] if cfg.get("key") else []),
+                       gaps_out, f"{cfg['user']}@{cfg['host']}:{d}/state/crypto/accepted_gaps.json"]))
     # 🔴 只 up 指定的 service（原先 `up -d` 会把另一个容器一起重启）
     # 🔴 回滚目标与**轮次基线**都必须在 up **之前**读：
     #    · 回滚目标：up 之后读到的就是新镜像，回滚目标就丢了；
@@ -894,6 +908,9 @@ def main(argv: list[str]) -> int:
                    help="跳过「首轮成功」闸（**显式**跳过，会写进审计与输出；不建议）")
     p.add_argument("--no-auto-rollback", action="store_true",
                    help="首轮失败时只报红、不自动回滚（默认会回滚到部署前的 tag）")
+    p.add_argument("--no-gaps", action="store_true",
+                   help="**不同步缺口账本副本**（默认会把正本导出并推到 "
+                        "<state>/accepted_gaps.json；跳过后 C3/P4/H5 可能按\"未登记\"判红）")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_deploy)
 

@@ -41,8 +41,14 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-BAR_MS = 300_000           # 5m
-STALE_LIMIT_MS = 8 * 60_000
+BAR_MS = 300_000           # 5m（**缺省**；判据实际按活跃策略的周期折算，见 C2／C9）
+#: bar 新鲜度的**容差**：bar 收盘后引擎还要等调度间隔 + 一轮计算才写 marker。
+#: 判据上限 = **本周期** bar 宽度 + 本容差 ⇒ 5m = 8 分钟（与旧口径逐位一致）、15m = 18 分钟。
+STALE_TOLERANCE_MS = 3 * 60_000
+STALE_LIMIT_MS = BAR_MS + STALE_TOLERANCE_MS      # 5m 策略的缺省上限（8 分钟）
+#: C7 里算作「**已到目标、无需再动**」的拒单码（不是"信号丢了"）：
+#: 目标与持仓的差额小于最小名义 / 不可量化 ⇒ 引擎拒单是**正确**行为（不硬凑一张垃圾单）。
+AT_TARGET_REJECT_CODES = ("BELOW_MIN_NOTIONAL", "QTY_UNQUANTIZABLE")
 HEARTBEAT_LIMIT_S = 90
 #: C10 回看多少条对账裁决（缺省 50 条 ≈ 5m 引擎 4 小时 / 15m 引擎 12 小时）
 RECONCILE_VACUOUS_LOOKBACK = 50
@@ -114,7 +120,27 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
     # 🔴 两种引擎的状态文件名不同（`intraday.py` = `intraday_last_bar`，
     #    `magic.py` = `magic_last_bar`）—— 取**存在且最新**的那个，
     #    否则切到 magic 模式后 C2 会一直报"读不到"（假红，2026-10-27 切引擎时踩到）。
+    # C3 的新鲜度上限随周期放大：`max(660, 2 根本周期 bar + 60s)`（见 C3 分支注释）。
     bar_file, last_bar, best = None, None, -1
+    # 🔴 2026-11-04（magicr5 15m 上线时踩到，与 P3 同一个病）：**按活跃策略的周期折算**。
+    #    15m 策略的 marker 每 15 分钟才推一次 ⇒ 按 5m 折算"距今"必然超 8 分钟上限 ⇒
+    #    C2 大部分时间假红（实测报错文本自己露了馅：bar 标 13:45 却写"13:50 收盘"，
+    #    那是 5m 的口径）。取不到 spec ⇒ 回落 5m（5m 策略逐位不变）。
+    bar_ms, iv_note = BAR_MS, "5m"
+    try:
+        from .intraday import load_spec                        # noqa: PLC0415
+
+        _spec = load_spec(None)
+        bar_ms = int(_spec.get("bar_ms") or BAR_MS)
+        iv_note = str(_spec.get("interval") or "5m")
+    except Exception:                                          # noqa: BLE001
+        pass
+    # 🔴 2026-11-04：`reconcile.json` 只在**完整轮**里写，而 N 分钟周期的完整轮每 N 分钟才一次
+    #    ⇒ 固定 660s 上限对 15m 策略必然周期性假红（实测重启后 13.9 分钟 > 11 分钟）。
+    #    上限 = `max(660s, 2 根本周期 bar + 60s)` ⇒ 5m 仍是 660s（逐位不变）、15m 是 1860s。
+    reconcile_stale_s = max(float(RECONCILE_STALE_S),
+                            2.0 * int(bar_ms) / 1000.0 + 60.0)
+    stale_limit_ms = int(bar_ms) + STALE_TOLERANCE_MS
     for cand in (sd / "intraday_last_bar", sd / "magic_last_bar"):
         try:
             v = int(cand.read_text(encoding="utf-8").strip())
@@ -131,11 +157,12 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
         #    一根 5m bar 在 open+5min 才收盘、才能被处理 ⇒ 用 open 直接比"距今"
         #    会**恒定多算 5 分钟**，把正常状态判成红（实测 07:49 时 last_bar=07:40
         #    被算成 558s，而它 07:45 才收盘、实际只"老"了 4 分钟）。
-        closed_ms = last_bar + BAR_MS
+        closed_ms = last_bar + int(bar_ms)
         age_ms = now - closed_ms
-        add("C2", "bar 新鲜", age_ms <= STALE_LIMIT_MS,
-            f"{bar_file.name} 最后处理 bar {_iso(last_bar)}（{_iso(closed_ms)} 收盘），"
-            f"距今 {age_ms/1000:.0f}s（上限 {STALE_LIMIT_MS/1000:.0f}s）")
+        add("C2", "bar 新鲜", age_ms <= stale_limit_ms,
+            f"{bar_file.name} 最后处理 bar {_iso(last_bar)}（{_iso(closed_ms)} 收盘，{iv_note}），"
+            f"距今 {age_ms/1000:.0f}s（上限 {stale_limit_ms/1000:.0f}s"
+            f" = {int(bar_ms)//60000} 分钟 bar + {STALE_TOLERANCE_MS//60000} 分钟容差）")
 
     # ── C3 对账（内容 + **新鲜度**）──
     # 🔴 DEF-20261027-18（2026-10-27 修）：原来只判 `zero_anomaly` 的**内容**。
@@ -197,14 +224,18 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
         elif age is None:
             add("C3", "对账", False,
                 f"对账文件缺 ts / 读不懂（ts={rec.get('ts')!r}）⇒ 无法判新鲜度，不许当绿")
-        elif age > RECONCILE_STALE_S:
+        elif age > reconcile_stale_s:
+            # 🔴 2026-11-04（magicr5 15m 上线时踩到，与 C2/P3 同一个病）：`reconcile.json`
+            #    只在**完整轮**里写，而 15m 策略的完整轮每 15 分钟才一次 ⇒ 固定 11 分钟上限
+            #    必然周期性假红（实测重启后 13.9 分钟 > 11 分钟）。上限改为
+            #    `max(660, 2 根本周期 bar + 60s)` ⇒ 5m 仍是 660s（逐位不变）、15m 是 1860s。
             add("C3", "对账", False,
-                f"对账**不再更新** {age / 60:.1f} 分钟 > {RECONCILE_STALE_S / 60:.0f} 分钟"
-                f"（文件停在 ts={rec.get('ts')}，内容仍是 zero_anomaly ⇒ 旧值假绿）")
+                f"对账**不再更新** {age / 60:.1f} 分钟 > {reconcile_stale_s / 60:.0f} 分钟"
+                f"（{iv_note}；文件停在 ts={rec.get('ts')}，内容仍是 zero_anomaly ⇒ 旧值假绿）")
         else:
             add("C3", "对账", True,
                 f"verdict={rec.get('verdict')} n={rec.get('n_anomalies')} "
-                f"ts={rec.get('ts')}（{age / 60:.1f} 分钟前）")
+                f"ts={rec.get('ts')}（{age / 60:.1f} 分钟前，上限 {reconcile_stale_s / 60:.0f} 分钟）")
     except Exception as e:                                # noqa: BLE001
         add("C3", "对账", False, f"读不到 {rec_file}：{type(e).__name__}: {e}")
 
@@ -723,6 +754,25 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
     except Exception as e:                                # noqa: BLE001
         return False, f"magic_rounds.jsonl 读不懂：{type(e).__name__}: {str(e)[:60]}"
 
+    # 🔴 2026-11-04（magicr5 上线时踩到）：**只判"当前活跃策略"的轮次**。
+    #    切过策略后，退休策略（r1_b）留下的「计划下单但被风控拒」会一直占着 lookback 窗口
+    #    ⇒ 对新策略的健康状况做**错误指控**（实测：r5 上线后 C7 红，红的 5 轮全是
+    #    11:21~11:31 的 r1_b `NOTIONAL_EXCEEDED` —— 那是当时临时压 `MAX_GROSS` 的实验）。
+    #    判据只该回答"**现在这套策略**有没有丢信号"。缺 `strategy` 字段的旧轮次**保留**（fail-safe，
+    #    不许靠缺字段悄悄减样本）。
+    n_other_strategy = 0
+    try:
+        from .intraday import load_spec as _load_spec          # noqa: PLC0415
+
+        _active = str(_load_spec(None).get("name") or "")
+    except Exception:                                          # noqa: BLE001
+        _active = ""
+    if _active:
+        _kept = [r for r in recs
+                 if (not r.get("strategy")) or str(r.get("strategy")) == _active]
+        n_other_strategy = len(recs) - len(_kept)
+        recs = _kept
+
     def _nonzero_targets(r: dict) -> bool | None:
         """本轮有没有**非零目标权重**。`None` = 旧格式判不了（见 ②）。
 
@@ -756,6 +806,26 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
         except (TypeError, ValueError):
             return None
 
+    def _is_at_target_only(r: dict) -> bool:
+        """本轮"计划下单但 0 落单"是否属于**已到目标**的合法情形（2026-11-04）。
+
+        背景（magicr5 实测）：目标 `−0.1855455` ≈ 824.6U，实际持仓 820.46U ⇒ 差额 4~13 张
+        ≈ 1.4~4.5 USDT **小于最小名义 5U** ⇒ 引擎按 `BELOW_MIN_NOTIONAL` / `QTY_UNQUANTIZABLE`
+        拒单，这是**正确**行为（不硬凑一张垃圾单）。旧口径把它当成"信号未落单"⇒ C7 假红。
+
+        三条**同时**成立才算"已到目标"：
+          ① 有拒单记录（`rejected_codes` 非空）；
+          ② 拒单码**全部** ∈ `AT_TARGET_REJECT_CODES`；
+          ③ 没有 `failed`。
+        其它任何码（风控/限额/急停/未知）或"无任何拒单却一单没下" ⇒ **照旧判红**。
+        """
+        if int(r.get("failed") or 0) > 0:
+            return False
+        codes = r.get("rejected_codes") or {}
+        if not isinstance(codes, dict) or not codes:
+            return False
+        return set(map(str, codes)) <= set(AT_TARGET_REJECT_CODES)
+
     # ③ 最新一个**活跃轮次**缺字段 ⇒ 判红（防写出方回退；旧明细不至于把整个窗口空红）
     latest_active = next((r for r in reversed(recs) if _is_active_round(r)), None)
     if latest_active is not None:
@@ -773,6 +843,7 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
     n_placed_rounds = 0         # 其中真的落单的轮次数
     n_old = 0                   # 旧格式（无 gross/targets_nz）跳过的轮次数
     n_flat = 0                  # 明确空仓（gross==0）的轮次数
+    n_at_target = 0             # 「已到目标」的合法拒单轮次数（差额 < 最小名义）
     for r in recs:
         if not _is_active_round(r):
             continue
@@ -792,6 +863,10 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
         n_planned_rounds += 1
         if int(r.get("placed") or 0) > 0:
             n_placed_rounds += 1
+        elif _is_at_target_only(r):
+            # 🔴 2026-11-04：「已到目标、无需再动」——差额 < 最小名义 / 不可量化，
+            #    引擎拒单是对的（不硬凑垃圾单）；这不是"信号未落单"，不计入 bad。
+            n_at_target += 1
         else:
             bad.append(r)
 
@@ -799,6 +874,10 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
         tail = []
         if n_flat:
             tail.append(f"明确空仓 {n_flat} 轮（gross=0）")
+        if n_at_target:
+            tail.append(f"已到目标 {n_at_target} 轮（差额 < 最小名义 / 不可量化，拒单正确）")
+        if n_other_strategy:
+            tail.append(f"其它策略跳过 {n_other_strategy} 轮（只管当前策略）")
         if n_old:
             tail.append(f"旧格式跳过 {n_old} 轮（无 gross/planned 字段）")
         return True, (f"最近 {len(recs)} 轮：计划下单 {n_planned_rounds} 轮 / 已落单 "

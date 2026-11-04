@@ -15,7 +15,13 @@ r"""
     A3 逐日账本完整性      import_log 中最近 N 天的 ok 比例；partial/fail 逐日列出
                           （基准是**库内最新公告日**，不是"今天"——假期/静默期不误报）
     A4 正文 markdown 落地  索引里 status='ok' 的行必须真有非空文件且带 front-matter；
-                          关键范围公告未生成 md 的积压数（WARN）
+                          关键范围公告未生成 md 的积压数**进判读**（DEF-20261103-16）：
+                          > `A4_PENDING_WARN`(500) ⇒ WARN；> `A4_PENDING_FAIL`(5,000) ⇒ FAIL；
+                          积压算不出来（异常）⇒ WARN（**不许静默当绿**）。
+                          两条线的出处 = 生成预算 / 净追赶速率实测，见下面常量注释。
+                          ❌ 旧文案「重跑 --md 会重试」是**错的**：`--md` 开关 2026-10-06 已删
+                          （`公告日更.py` 头注释，传了 rc=2）；补正文用
+                          `公告日更.py --起 D --止 D --md-scope key --md-limit N`（按日期窗口）。
     A5 派生一致性          以 ann_master 重放投影规则，与 fin 三表在**有覆盖的窗口**比对：
                           fin 有而投影无 ⇒ FAIL（不可复现的行）；投影有而 fin 无 ⇒ WARN（未跑派生）
     A6 基线对账            ann_forecast/express 的公告日命中 tsh_forecast/express 冻结基线
@@ -210,6 +216,51 @@ def a3_ledger(con, rep: Report, days: int = 0) -> None:
 
 
 # ---------------------------------------------------------------- A4
+#: A4「关键范围正文积压」的判读线（DEF-20261103-16）。**两条线的出处都是实测，不是拍脑袋**：
+#:
+#: WARN `A4_PENDING_WARN = 500` —— 出处 = **单次生成预算**：
+#:   `公告日更.py` 的 `--md-limit` 默认 **300 条/次**（`公告日更.py:1699` 的 `val("--md-limit",
+#:   "300")`），且正文生成**按日期窗口**跑（`do_markdown(con, days, …)`，取候选按新→旧）。
+#:   积压 > 500 ⇒ **一次满预算跑清不掉**（>1.6 次）⇒ 已经构成**跨天欠账**，人该看一眼。
+#:
+#: FAIL `A4_PENDING_FAIL = 5000` —— 出处 = **净追赶速率**（实测 2026-11-04）：
+#:   · 关键范围正常公告日新增 **100~170 条/日**（实测 2026-10-12~10-22 九个公告日：
+#:     105/124/131/121/32/163/126/171 = 均值 ~122；10-23~10-31 的 800~1,466 是回填期，不计入稳态）；
+#:   · 生成预算 = 日更一天一次 × 300 条 ⇒ 净追赶 ≈ 300 − 130 ≈ **170 条/天**；
+#:   · 5,000 条 ÷ 170/天 ≈ **29 天**（且 = 16.7 次满预算）⇒ 一个月都清不完 = **结构性落后**，
+#:     新数据永远排不到正文 ⇒ 判红（此时下游事件派生/知识库对这批公告**没有正文可读**）。
+#: 当前实测（2026-11-04）：关键范围 21,857 条 / 已生成 17,124 / 待生成 **4,733（21.7%）**
+#: ⇒ 落在 WARN 带（未过 FAIL 线）。⚠️ **趋势判据（连续 N 天不减 ⇒ 升一级）未实现**：
+#: 它要一份积压台账（有状态），本轮只做无状态的绝对线；缺口登记在缺陷单回执里。
+A4_PENDING_WARN = 500
+A4_PENDING_FAIL = 5000
+
+
+def a4_level(*, n_pending: int, n_fail: int) -> str:
+    """**纯函数**（`--self-test` 覆盖）：A4 的三态规则 —— 让积压真正进判读。
+
+    🔴 为什么单独提成纯函数（DEF-20261103-16）：旧实现的 `n_pending` **只进 detail 字符串**，
+    verdict 恒 PASS（docstring 写着 WARN，实现给 PASS ⇒ 文案与判读相反）。提成纯函数后，
+    规则本体可被 `--self-test` 用夹具钉住 —— 谁把积压从判读里摘掉，自检当场红。
+
+    规则（只许加严，不许放宽）：
+      · `n_fail > 0`  ⇒ WARN（既有语义：有失败项，可重试；**不改**）
+      · `n_pending < 0`（积压算不出来）⇒ **WARN**（fail-closed：算不出**不许**当绿）
+      · `n_pending > A4_PENDING_FAIL`  ⇒ FAIL
+      · `n_pending > A4_PENDING_WARN`  ⇒ WARN
+      · 否则 PASS
+    """
+    if n_fail:
+        return "WARN"
+    if n_pending < 0:
+        return "WARN"
+    if n_pending > A4_PENDING_FAIL:
+        return "FAIL"
+    if n_pending > A4_PENDING_WARN:
+        return "WARN"
+    return "PASS"
+
+
 def a4_markdown(con, rep: Report) -> None:
     n_ok, n_fail, n_empty, n_gone = q1(con, """SELECT count(*) FILTER (WHERE status='ok'),
                                              count(*) FILTER (WHERE status='failed'),
@@ -235,15 +286,30 @@ def a4_markdown(con, rep: Report) -> None:
                 f"索引称 ok 但文件缺失/空 {len(missing)} 个{missing[:3]}；"
                 f"front-matter 异常 {len(bad_fm)} 个{bad_fm[:3]}")
         return
-    # 范围内的 md 积压（关键范围 = 公告规则.md_wanted；提示级，不算失败）
+    # 范围内的 md 积压（关键范围 = 公告规则.md_wanted）
+    # 🔴 2026-11-04（DEF-20261103-16）：积压数**从「只印详情」改成「进判读」** —— 判词由
+    # `a4_level()` 决定，阈值常量出处见上面 `A4_PENDING_WARN/FAIL` 的注释。
+    # 同时把**积压按公告日**列出来：正文生成按日期窗口跑（`--起/--止`），
+    # 不列日子就只给一个总数，处置时还得自己反查（实测今天积压集中在 13 个公告日）。
     sys.path.insert(0, str(V2))
+    n_key_total, pend_days = -1, []
     try:
         from 公告规则 import md_wanted
         cand = con.execute(
-            """SELECT m.ann_id, m.title FROM ann.ann_master m
+            """SELECT m.ann_id, m.title, CAST(m.ann_date AS VARCHAR) AS d
+               FROM ann.ann_master m
                LEFT JOIN ann.ann_md_index i ON i.ann_id = m.ann_id
                WHERE i.ann_id IS NULL OR i.status NOT IN ('ok', 'empty', 'gone')""").fetchdf()
         n_pending = sum(1 for t in cand["title"] if md_wanted(t, "key"))
+        # 比重需要分母（关键范围**全部**公告，含已生成的）—— 157k 标题跑一遍实测 0.07 秒
+        n_key_total = sum(1 for (t,) in con.execute(
+            "SELECT title FROM ann.ann_master").fetchall() if md_wanted(t, "key"))
+        day_hit: dict[str, int] = {}
+        for t, d in zip(cand["title"], cand["d"]):
+            if md_wanted(t, "key"):
+                k = str(d or "").replace("-", "")[:8]      # ann_date 有 8 位与带横线两种写法
+                day_hit[k] = day_hit.get(k, 0) + 1
+        pend_days = sorted(day_hit.items())
     except Exception as e:                            # noqa: BLE001
         n_pending = -1
         out(f"  · A4 积压计算跳过：{str(e)[:80]}")
@@ -253,13 +319,45 @@ def a4_markdown(con, rep: Report) -> None:
     # **不算失败、也不重试**，单独报数；否则 A4 会永远 WARN 并宣称"重跑会重试"（骗人）。
     empty_note = (f"；另有 **{n_empty} 条扫描件**（无文本层，需 OCR 才能补正文）" if n_empty else "")
     gone_note = (f"；**{n_gone} 条源侧已不存在**（HTTP 404，不再重试）" if n_gone else "")
-    detail = (f"已生成 {n_ok:,}（失败 {n_fail}）{empty_note}{gone_note}；"
-              f"**关键范围**待生成 {n_pending:,} 条"
-              if n_pending >= 0 else f"已生成 {n_ok:,}（失败 {n_fail}）{empty_note}{gone_note}")
-    if n_fail:
-        rep.add("A4", "正文 markdown 落地", "WARN", detail + " —— 有失败项，重跑 --md 会重试")
+    head = f"已生成 {n_ok:,}（失败 {n_fail}）{empty_note}{gone_note}"
+    if n_pending < 0:
+        detail = head + "；**关键范围积压算不出来**（md_wanted/查询异常）⇒ 按 WARN 处理，不许当绿"
     else:
+        pct = (n_pending / n_key_total) if n_key_total > 0 else 0.0
+        detail = (f"{head}；**关键范围待生成 {n_pending:,} 条**"
+                  f"（关键范围共 {n_key_total:,} 条，积压占 {pct:.1%}；"
+                  f"WARN 线 {A4_PENDING_WARN:,} / FAIL 线 {A4_PENDING_FAIL:,}）")
+        if pend_days:
+            detail += (f"；积压集中在 {len(pend_days)} 个公告日"
+                       f"（{pend_days[0][0]}~{pend_days[-1][0]}，最多的 {max(pend_days, key=lambda x: x[1])[0]}"
+                       f" 待 {max(v for _d, v in pend_days):,} 条）")
+    level = a4_level(n_pending=n_pending, n_fail=n_fail)
+    if level == "PASS":
         rep.add("A4", "正文 markdown 落地", "PASS", detail)
+        return
+    # 处置必须**可执行**：`--md` 开关 2026-10-06 已删（传了 rc=2），补正文只能按日期窗口跑；
+    # 且候选是**按新→旧**取的 ⇒ 陈旧积压靠日更永远轮不到，必须**点名日子**跑窗口。
+    if pend_days:
+        worst_d, worst_n = max(pend_days, key=lambda x: x[1])
+        tip = (f"处置：`python scripts\\v2\\落地\\公告日更.py --起 {worst_d} --止 {worst_d} "
+               f"--md-scope key --md-limit {max(worst_n, 300)}` 逐日清（积压覆盖 {len(pend_days)} 天）")
+    else:
+        tip = "处置：先确认 公告规则.md_wanted / ann_md_index 可读（积压算不出来时不许当绿）"
+    if n_pending < 0:
+        # 算不出来**不许**套用"超 WARN 线"的文案（那是在骗人：我们根本不知道积压是多少）
+        rep.add("A4", "正文 markdown 落地", "WARN",
+                detail + f" —— fail-closed：积压算不出来就**不许当绿**；{tip}")
+    elif n_fail:
+        rep.add("A4", "正文 markdown 落地", "WARN",
+                detail + " —— 有失败项，重跑对应日期窗口的 --md-scope key 会重试")
+    elif level == "FAIL":
+        rep.add("A4", "正文 markdown 落地", "FAIL",
+                detail + f" —— **积压已过 FAIL 线 {A4_PENDING_FAIL:,}**（净追赶约 170 条/天，"
+                        f"即一个月都清不完 = 结构性落后）。{tip}")
+    else:  # WARN
+        rep.add("A4", "正文 markdown 落地", "WARN",
+                detail + f" —— 积压超 WARN 线 {A4_PENDING_WARN:,}（单次预算 300 条/次，"
+                        f"一次跑清不掉）。{tip}")
 
 
 # ---------------------------------------------------------------- A5
@@ -498,9 +596,12 @@ def _self_test() -> int:
       · 登记了不再核对实际缺口（陈旧登记不报）⇒ ⑤ 变 PASS ⇒ ⑤ 红。
     """
     import json as _json
+    import shutil as _shutil
     import tempfile
 
     import duckdb
+
+    from 公告规则 import md_wanted          # 模块级只在 a4_markdown 内 import，自检需显式再引
 
     ok = True
 
@@ -539,6 +640,10 @@ def _self_test() -> int:
                 _lg.path_of = _orig
         finally:
             c.close()
+            # 2026-11-04：**收走夹具目录**。旧实现把 `tempfile.mkdtemp(prefix="annlg_")` 留在
+            # `_state\tmp` 里 ⇒ 实测积到 **402 个**（本轮 `门禁.py --only 自检覆盖` 实测 82 个
+            # 还因 ACL 拒绝删不掉，变成 `磁盘水位` 域的长期 WARN）。夹具只活在本函数里，删了不影响判据。
+            _shutil.rmtree(d, ignore_errors=True)
         return rep.checks[0]
 
     _old = ("2026-01-05", "partial", 6000, 5000)         # 远早于 14 天窗口 ⇒ 不可回补
@@ -596,7 +701,77 @@ def _self_test() -> int:
        a5_level(n_fin=100, n_dv=103, only_fin=0, only_dv=3, diff_days=["20260828"]) == "WARN"
        or a5_level(n_fin=100, n_dv=100, only_fin=0, only_dv=3, diff_days=[]) == "WARN")
 
-    print("公告质检自检：%s" % ("通过（A3 六例 + A5 六例）" if ok else "不通过"))
+    # ── ⑧ A4 **积压进判读**的回归（2026-11-04，DEF-20261103-16）──────────────────────
+    #   缺陷单要求「把积压数造到阈值以上 ⇒ 判词必须变」—— 这里造真积压（内存 ann 夹具：
+    #   N 条关键范围公告 + 零 md_index 行），**真跑 a4_markdown 本体**，不是只测纯函数。
+    #   负例化身（改回旧行为立刻红）：把 verdict 改回 `"PASS" if not n_fail else "WARN"`
+    #   ⇒ ⑧c（5,200 条）立刻由 FAIL 变 PASS ⇒ 红；把算不出积压当绿 ⇒ ⑧e 红。
+    _probe = md_wanted("某某公司2026年年度报告", "key")
+    ck("⑧ 夹具前置：'年度报告' 标题确实落在关键范围（md_wanted 口径没变）", _probe)
+
+    def _ann_con(n_key: int, *, n_ok: int = 0, n_fail: int = 0, md_dir: str = ""):
+        """内存 ann 夹具：`n_key` 条关键范围公告（无 md）+ `n_ok`/`n_fail` 条索引行。"""
+        c = duckdb.connect()
+        c.execute("CREATE SCHEMA ann")
+        c.execute("CREATE TABLE ann.ann_master (ann_id VARCHAR, title VARCHAR, ann_date VARCHAR)")
+        c.execute("CREATE TABLE ann.ann_md_index (ann_id VARCHAR, md_path VARCHAR, status VARCHAR)")
+        c.execute("INSERT INTO ann.ann_master SELECT 'M'||i, '某某公司2026年年度报告',"
+                  " '20261104' FROM range(?) t(i)", [n_key])
+        for k in range(n_ok):
+            p = Path(md_dir) / f"ok{k}.md"
+            p.write_text("---\ntitle: 某某公司2026年年度报告\n---\n正文", encoding="utf-8")
+            c.execute("INSERT INTO ann.ann_md_index VALUES (?,?,'ok')", [f"OK{k}", str(p)])
+        for k in range(n_fail):
+            c.execute("INSERT INTO ann.ann_md_index VALUES (?,NULL,'failed')", [f"F{k}"])
+        return c
+
+    def _a4(con) -> dict:
+        rep = Report()
+        try:
+            a4_markdown(con, rep)
+        finally:
+            con.close()
+        return rep.checks[0]
+
+    def _a4_nomaster():
+        """积压算不出来的形态（ann_master 读不到）⇒ 不许当绿。"""
+        c = duckdb.connect()
+        c.execute("CREATE SCHEMA ann")
+        c.execute("CREATE TABLE ann.ann_md_index (ann_id VARCHAR, md_path VARCHAR, status VARCHAR)")
+        rep = Report()
+        try:
+            a4_markdown(c, rep)
+        finally:
+            c.close()
+        return rep.checks[0]
+
+    _tmp = tempfile.mkdtemp(prefix="annqc_a4_")
+    r8a = _a4(_ann_con(400, n_ok=2, md_dir=_tmp))
+    ck("⑧a 积压 400（< WARN 线 500）⇒ PASS（正常态不假黄）",
+       r8a["status"] == "PASS", f"{r8a['status']}｜{r8a['detail'][:140]}")
+    r8b = _a4(_ann_con(A4_PENDING_WARN + 1, n_ok=2, md_dir=_tmp))
+    ck("⑧b🔴 积压 501（> WARN 线）⇒ **WARN**（旧实现这里恒 PASS）",
+       r8b["status"] == "WARN" and "WARN 线" in r8b["detail"],
+       f"{r8b['status']}｜{r8b['detail'][:160]}")
+    r8c = _a4(_ann_con(A4_PENDING_FAIL + 200, n_ok=2, md_dir=_tmp))
+    ck("⑧c🔴 积压 5,200（> FAIL 线 5,000）⇒ **FAIL** 且点名日子可执行处置",
+       r8c["status"] == "FAIL" and "公告日更.py --起 20261104" in r8c["detail"],
+       f"{r8c['status']}｜{r8c['detail'][:200]}")
+    r8d = _a4(_ann_con(0, n_ok=2, n_fail=1, md_dir=_tmp))
+    ck("⑧d 有失败行、零积压 ⇒ 仍是 WARN（既有语义不变，文案改对：不再指向已删的 --md）",
+       r8d["status"] == "WARN" and "--md-scope key" in r8d["detail"],
+       f"{r8d['status']}｜{r8d['detail'][:180]}")
+    r8e = _a4_nomaster()
+    ck("⑧e🔴 积压**算不出来** ⇒ WARN（fail-closed：算不出不许当绿 —— 旧实现静默 PASS）",
+       r8e["status"] == "WARN" and "算不出来" in r8e["detail"],
+       f"{r8e['status']}｜{r8e['detail'][:160]}")
+    ck("⑧f 纯函数边界：500 恰好不过线 ⇒ PASS；5000 不过 FAIL 线 ⇒ WARN；5001 ⇒ FAIL",
+       (a4_level(n_pending=A4_PENDING_WARN, n_fail=0) == "PASS"
+        and a4_level(n_pending=A4_PENDING_FAIL, n_fail=0) == "WARN"
+        and a4_level(n_pending=A4_PENDING_FAIL + 1, n_fail=0) == "FAIL"))
+    _shutil.rmtree(_tmp, ignore_errors=True)    # 自检不留残骸（每次跑门禁都会执行）
+
+    print("公告质检自检：%s" % ("通过（A3 六例 + A5 六例 + A4 七例）" if ok else "不通过"))
     return 0 if ok else 1
 
 

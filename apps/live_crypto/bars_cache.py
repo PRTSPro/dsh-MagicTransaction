@@ -416,7 +416,12 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
     bms = int(nd["bar_ms"])
     p = Path(path) if path else cache_path(state_dir, nd["interval"])
     now = int(now_ms if now_ms is not None else time.time() * 1000)
-    add = _norm(new_df, where="merge(new_df)")
+    # 🔴 `bar_ms=bms` 必须传（2026-11-04 实测事故）：`_norm` 的缺省是 **5m**，
+    #    不传就等于"按 5m 栅格校验增量" ⇒ 5m 行可以合法写进 15m 缓存，
+    #    而 `load()/read_window()` 用 15m 栅格读 ⇒ 从此**永久 fail-closed**
+    #    （`CacheError: 有 N 根 time 不落在 900000ms 栅格上`，且 rc=0 + skipped，看起来正常）。
+    #    触发路径：seed() 用错周期拉数据（见 magic.run_round 的 `interval=` 修复）。
+    add = _norm(new_df, where="merge(new_df)", bar_ms=bms)
     keep_days = max(int(keep_days), int(math.ceil(int(nd["min_bars"]) * bms / MS_PER_DAY)))
 
     old = load(p, bar_ms=bms) if p.exists() else _empty()
@@ -785,7 +790,12 @@ def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: An
                         break
                     rows = client._request(                       # noqa: SLF001  复用客户端的重试/预算/桶
                         "GET", "/fapi/v1/klines",
-                        [("symbol", sym), ("interval", interval),
+                        # 🔴 用 `iv`（= `nd["interval"]`，由 `need` 决定）而**不是**函数参数 `interval`
+                        #    （2026-11-04 实测事故）：调用方常常只传 `need=` 而不传 `interval=`
+                        #    ⇒ 缺省 `"5m"` 会让 15m 策略拉回 5m 数据、写进 15m 缓存
+                        #    ⇒ 之后 `load(bar_ms=900000)` 永久 fail-closed（rc=0+skipped，静默）。
+                        #    步长/起点/落盘路径/统计口径本来就已经全走 `nd`，只有这一处漏了。
+                        [("symbol", sym), ("interval", iv),
                          ("startTime", int(cur)), ("endTime", int(b)),
                          ("limit", int(page_limit))],
                         signed=False, weight=KLINE_WEIGHT)
@@ -799,7 +809,10 @@ def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: An
                     last_t = max(int(x["t"]) for x in bars)
                     if last_t < cur:                      # 防御：不前进就停（免得空转）
                         break
-                    cur = last_t + BAR_MS
+                    # 🔴 步进必须按**本周期**的 bar 宽度（`bms`），不能写死 5m 的 `BAR_MS`：
+                    #    15m 序列按 5m 步进会**重叠**重取（每页重复 2/3 数据、白烧令牌桶），
+                    #    且 `len(bars) < page_limit` 的终止判据会被重叠数据带偏。
+                    cur = last_t + bms
                     if len(bars) < int(page_limit):
                         break
                 if stop:

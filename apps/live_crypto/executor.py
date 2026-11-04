@@ -56,6 +56,10 @@ class ExecResult:
     #: **本轮有标的被判"非逐仓"**（2026-11-02 P4）。`True` ⇒ 这些标的的单全被拒，
     #: 且调用方应把整轮标成**失败**（缺陷单 20261102-01 验收项②：全仓账户下单必须 rc≠0）。
     margin_blocked: bool = False
+    #: 🔴 **强平观测**（2026-11-04）：`account.liq_observations()` 的逐标的读数 + `risk.liq_watch()`
+    #: 的汇总（距强平距离 / 阈值 / 读不到几个 / 是否触发账户级缓冲告警）。
+    #: **只是观测**：`rejected` 里永远不会因为它多一条（读不到强平价不拒单）。
+    liq: dict = field(default_factory=dict)
     seconds: float = 0.0
 
     @property
@@ -324,6 +328,51 @@ def _write_margin_snapshot(mode_by_sym: dict[str, str], bad: set[str]) -> None:
         return
 
 
+def watch_liq(positions, acct, ledger, *, dry: bool = False) -> tuple[list[dict], dict]:
+    """**强平观测 + 预警 + 落台账**（唯一下单/观测实现；2026-11-04）。
+
+    背景（老板 2026-11-03 批准）：撮合与强平**由币安负责，实盘不需要建模**；
+    真正的缺口是**「不读」**——`account.py` 此前只读 `totalPositionInitialMargin` 与 `entryPrice`，
+    没读 `liquidationPrice` ⇒ 系统不知道自己离强平还有多远。
+
+    做三件事（**都不拒单**）：
+
+    1. `account.liq_observations(positions)` 归一交易所读数（`liquidationPrice` / `markPrice` /
+       `marginType` / `leverage`），算 `|mark − liq| ÷ mark`；
+    2. `risk.liq_watch()` 判定：距离 < 阈值 ⇒ `LIQ_NEAR`；**读不到 ⇒ `LIQ_UNREADABLE`**
+       （全仓模式下币安恒返回 `'0'`，这是常态不是故障 —— 但必须有记录，不许静默）；
+    3. 事件写 `risk_events`（与其它风控事件同一张表、同一套 `record_risk`）。
+
+    `dry=True` ⇒ 只落 `<state>/dry_events.jsonl`，**不写事实表**（与 `record_risk` 的口径一致；
+    EXEC=off 轮**必须**传 `dry=True`，否则等于往事实表里写"这轮真有风控事件"）。
+
+    返回 `(readings, summary)`；观测链自身出错时 `summary["error"]` 非空 ——
+    **仍然不抛**（观测失败不该阻断交易），但错误必须可见。
+    """
+    from . import risk as risk_mod                                   # noqa: PLC0415
+    from .account import liq_observations                            # noqa: PLC0415
+
+    readings: list[dict] = []
+    try:
+        readings = liq_observations(positions)
+        w = risk_mod.liq_watch(readings, margin_ratio=(acct or {}).get("margin_ratio"))
+        summary = {"warn_dist": w.get("warn_dist"), "n_positions": w.get("n_positions"),
+                   "n_near": w.get("n_near"), "n_unreadable": w.get("n_unreadable"),
+                   "cushion_warn": w.get("cushion_warn"), "n_events": w.get("n_events"),
+                   "error": None}
+        for ev in w.get("events") or []:
+            try:
+                ledger.record_risk(ev["code"], ev["symbol"], ev["side"], ev["notional"],
+                                   ev.get("detail") or {}, dry=bool(dry))
+            except Exception:                                        # noqa: BLE001
+                summary["error"] = "record_risk failed"
+    except Exception as e:                                           # noqa: BLE001
+        summary = {"warn_dist": None, "n_positions": 0, "n_near": 0, "n_unreadable": 0,
+                   "cushion_warn": False, "n_events": 0,
+                   "error": f"{type(e).__name__}: {str(e)[:160]}"}
+    return readings, summary
+
+
 def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             utc_date: str, dry_run: bool = False,
             allowed_symbols: frozenset[str] | None = None,
@@ -422,6 +471,16 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
         margin_bad.add(sym)
     _write_margin_snapshot(margin_mode_by_sym, margin_bad)
 
+    # 🔴 强平观测 + 预警（2026-11-04，老板 2026-11-03 批准）。
+    #    `positions_live` 上面已经读过一次（不再发第二次请求）。
+    #    **两者都不拒单** —— 它不是闸，只是"看得见"；读不到必须有记录，否则静默失效。
+    #    返回形状与 `magic` 的 EXEC=off 分支**同形**（`readings` + 汇总），别让消费方猜。
+    #    ⚠️ 已知**一轮滞后**：`positions_live` 取自前面（**设 ISOLATED 之前**）的那次读取，
+    #    所以"全仓→逐仓"的**转换轮**仍会报 cross；下一轮起就按 isolated 读了。刻意不为了
+    #    这一轮再打一次 `positionRisk`（weight 5 + 故障面），代价是一轮（5 分钟）的滞后。
+    liq_obs, _liq_sum = watch_liq(positions_live, acct, ledger, dry=bool(dry_run))
+    res.liq = {"readings": liq_obs, **_liq_sum}
+
     # 🔴 轮级闸（DEF-20261027-17）：状态**随单推进**，不再轮初拍一次后用到底。
     gate = risk_mod.RoundGate(
         limits=limits,
@@ -433,6 +492,11 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
             # ⇒ 不传的话所有开仓单会被 `R_MARGIN_UNKNOWN` 拒掉（fail-closed 的设计意图，
             # 用来抓"忘了接线"；不是 bug）。
             margin_used=acct["margin_used"],
+            # 强平观测（2026-11-04）：**只带进去给报告/后续判据看**，
+            # `evaluate()` 不读它 ⇒ 读不到强平价不会拒单。
+            maint_margin=acct.get("maint_margin"),
+            margin_ratio=acct.get("margin_ratio"),
+            liq=tuple(liq_obs),
             day_start_equity=day_start,
             orders_today=ledger.orders_today(utc_date),
             allowed_symbols=allowed,

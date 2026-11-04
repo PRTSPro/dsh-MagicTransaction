@@ -122,6 +122,7 @@ _PY: list[dict] = [
     dict(domain="meta", verb="元数据清洗", kind="py", entry="scripts/v2/元数据/元数据清洗.py", stability="工作台", writes=False, machine=True, dry=True, doc="数据清洗(全做版)"),
     dict(domain="meta", verb="同步元数据表", kind="py", entry="scripts/v2/元数据/同步元数据表.py", stability="工作台", writes=False, machine=True, dry=False, doc="把元数据映射表写入业务层 lake(2026-09-28 起;原 minute_v2.duckdb 已退役)"),
     dict(domain="qc", verb="A股制度与流动性实测", kind="py", entry="scripts/v2/质检/A股制度与流动性实测.py", stability="工作台", writes=False, machine=True, dry=False, doc="A股制度与流动性实测：用本机全量分钟数据实证交易制度约束与容量锚。"),
+    dict(domain="qc", verb="缺口账本导出", kind="py", entry="scripts/v2/质检/缺口账本导出.py", stability="工作台", writes=False, machine=True, dry=False, doc="缺口账本导出：把正本 `_state\\缺口账本\\<域>.json` 导成容器可读的扁平副本 `accepted_gaps.json`（C3/P4/H5 的唯一输入），`--check` 判正本↔副本是否同步；已挂 `远端实盘.py deploy`（up 之前自动同步）。"),
     dict(domain="qc", verb="CLI体检", kind="py", entry="scripts/v2/质检/CLI体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」"),
     dict(domain="qc", verb="孤儿进程", kind="py", entry="scripts/v2/质检/孤儿进程.py", stability="稳定", writes=False, machine=True, dry=False, doc="孤儿进程体检（门禁「孤儿进程」域）：年龄 ≥6h + 工作区空闲 ≥2h ⇒ 卡死嫌疑；父进程已死 ⇒ 孤儿；只报不杀。"),
     dict(domain="qc", verb="工作区归档体检", kind="py", entry="scripts/v2/质检/工作区归档体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="工作区归档台账 ↔ E 盘 junction 一致性判据（门禁「工作区归档域」W1~W5，含 8 例自检）。"),

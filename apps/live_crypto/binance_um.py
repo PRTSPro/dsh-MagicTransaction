@@ -418,6 +418,11 @@ WEIGHTS: dict[tuple[str, str], int | None] = {
     ("GET", "/fapi/v1/allOrders"): 5,
     ("GET", "/fapi/v1/order"): 1,
     ("GET", "/fapi/v1/userTrades"): 5,
+    # 🔴 2026-11-04：官方 "share **500/5min/IP** rate limit with /fapi/v1/fundingInfo"
+    #    ⇒ 它不走 weight 口径，这里按 IP weight 1 记账（真实约束是那条 500/5min 请求数限制；
+    #    本方法调用量每日 ≤ 数百次，远低于它）。正文落盘
+    #    `工作区\funding3d实盘_20261104\_docs_fundingrate.txt`。
+    ("GET", "/fapi/v1/fundingRate"): 1,
     ("POST", "/fapi/v1/order"): 0,             # IP weight 0；计入订单数限制
     ("POST", "/fapi/v1/order/test"): 0,        # 官方该页未显式列 weight，按 0 保守记（响应头会校准）
     ("DELETE", "/fapi/v1/order"): 1,
@@ -1023,6 +1028,78 @@ class UmClient(HttpClient):
     def position_risk(self, symbol: str | None = None) -> list:
         pairs = [("symbol", symbol)] if symbol else []
         return self._request("GET", "/fapi/v2/positionRisk", pairs)
+
+    def funding_rate(self, symbol: str, *, start_ms: int | None = None,
+                     end_ms: int | None = None, limit: int = 1000,
+                     max_pages: int = 20) -> list:
+        """**资金费费率**历史（`GET /fapi/v1/fundingRate`，公开端点，无需签名）。
+
+        ⚠️ **必须 `signed=False`**（2026-11-04 实测踩到）：`_request` 的缺省是 `signed=True`，
+        而本端点是**公开**的 —— 按签名发会先撞 `_require_credentials()`（无 key 环境直接
+        `UmConfigError`），而且对公开端点做签名没有任何意义。
+
+        ## 与 `income()` 的分工（别混，混了就是口径错）
+
+        * 本方法 = **费率**（`fundingRate`，无量纲小数），是**策略特征**的原料
+          （`funding_3d` = 窗口内费率求和，回测侧正本
+          `apps\\strategy\\sources.py::_crypto_cols_sql` 的 `fa` CTE）。
+        * `income()` = **支付金额**（`income`，USDT），含仓位大小与标记价 ⇒ **不能**拿来当费率。
+
+        ## 官方语义（2026-11-04 取到正文，落盘 `工作区\\funding3d实盘_20261104\\_docs_fundingrate.txt`）
+
+        * `startTime` / `endTime` 都是 **INCLUSIVE**；`limit` 缺省 100、上限 1000；
+        * 不传时间 ⇒ 返回**最近 200 条**；
+        * 区间内笔数 > `limit` ⇒ 返回 `startTime + limit` 那一段（即**向前翻页**，不是截断尾部）；
+        * `rateType` ∈ {`Regular`, `Special`}（`Special` = 股票分红带来的**额外**费率）——
+          本方法**不筛**，原样返回（回测侧 тоже不筛，筛了就对不上）；
+        * **限频不是 weight**：官方原文 "share **500/5min/IP** rate limit with
+          `GET /fapi/v1/fundingInfo`" ⇒ `WEIGHTS` 里按 1 记（IP weight 口径）；
+          另有一层 500/5min 的**请求数**限制，本方法的调用量（每日 ≤ 数百次）远低于它。
+
+        ## 分页
+
+        给 `start_ms` 就从头逐段取满（每段 +`limit` 往前推），触顶 `max_pages` **抛**
+        （`UmConfigError`，不静默截断）。不给 `start_ms` ⇒ 单次请求（最近 `limit` 条）。
+
+        ⚠️ 返回**交易所原样行**（`symbol`/`fundingRate`(字符串)/`fundingTime`(毫秒)/
+        `markPrice`/`rateType`）—— 归一化（毫秒→秒、字符串→float）在调用方做。
+        """
+        if not symbol:
+            raise UmConfigError("funding_rate 必须给 symbol（该端点不支持全市场一次拉）")
+        if limit < 1 or limit > 1000:
+            raise UmConfigError(f"funding_rate.limit 必须在 1..1000（收到 {limit}）")
+        if start_ms is None:
+            pairs = [("symbol", symbol), ("limit", int(limit))]
+            if end_ms is not None:
+                pairs.append(("endTime", int(end_ms)))
+            return self._request("GET", "/fapi/v1/fundingRate", pairs, signed=False)
+        start = int(start_ms)
+        end = int(end_ms) if end_ms is not None else int(time.time() * 1000)
+        if start > end:
+            raise UmConfigError(f"funding_rate: start_ms({start}) > end_ms({end})")
+        out: list = []
+        cur = start
+        pages = 0
+        while cur <= end:
+            pages += 1
+            if pages > max_pages:
+                raise UmConfigError(
+                    f"funding_rate 分页触顶（{max_pages} 段，已取 {len(out)} 行）—— "
+                    f"不静默截断：把 max_pages 调大或缩小时间区间")
+            rows = self._request("GET", "/fapi/v1/fundingRate",
+                                 [("symbol", symbol), ("startTime", cur),
+                                  ("endTime", end), ("limit", int(limit))],
+                                 signed=False) or []
+            if not rows:
+                break
+            out.extend(rows)
+            if len(rows) < int(limit):
+                break
+            last = int(rows[-1].get("fundingTime") or 0)
+            if last <= 0:
+                raise UmProtocolError(f"funding_rate 返回行缺 fundingTime：{rows[-1]!r}")
+            cur = last + 1                     # 官方 INCLUSIVE ⇒ 下一页从 +1ms 起，避免重复
+        return out
 
     def income(self, *, symbol: str | None = None, income_type: str | None = None,
                start_ms: int | None = None, end_ms: int | None = None,

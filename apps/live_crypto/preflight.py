@@ -106,7 +106,24 @@ def check_exec_switch() -> dict:
 
 
 def check_bar_freshness(state: Path, now_ms: int) -> dict:
-    """P3 bar 闸新鲜度：`magic_last_bar` 落后太多 ⇒ 引擎没在算。"""
+    """P3 bar 闸新鲜度：`magic_last_bar` 落后太多 ⇒ 引擎没在算。
+
+    🔴 2026-11-04（magicr5 15m 上实盘时踩到）：原先**写死 5m**（`BAR_MS` + `MAX_BAR_LAG`）
+    ⇒ 非 5m 策略的 marker 只在**它自己的** bar 边界推进（15m ⇒ 每 15 分钟才推一次），
+    按 5m 折算必然"落后 3 根以上" ⇒ **15m 策略的 P3 大多数时间是红的**（r5 实测：
+    marker 12:30、墙钟 12:57 ⇒ 按 5m 算 5 根 > 3 ⇒ 判红，而引擎完全正常）。
+    改法：按**当前活跃策略自己的周期**折算（`spec['bar_ms']`）；取不到 spec ⇒ 回落 5m
+    （5m 策略逐位不变 —— 有回归钉住）。
+    """
+    bar_ms, iv_note = BAR_MS, "5m"
+    try:
+        from .intraday import load_spec                            # noqa: PLC0415
+
+        _spec = load_spec(None)
+        bar_ms = int(_spec.get("bar_ms") or BAR_MS)
+        iv_note = str(_spec.get("interval") or "5m")
+    except Exception:                                              # noqa: BLE001
+        pass
     f = state / "magic_last_bar"
     if not f.exists():
         return _bad("P3 bar 闸", f"{f} 不存在 ⇒ magic 一次都没跑过（或状态目录不对）")
@@ -114,15 +131,28 @@ def check_bar_freshness(state: Path, now_ms: int) -> dict:
         last = int(f.read_text(encoding="utf-8").strip())
     except (OSError, ValueError) as e:
         return _bad("P3 bar 闸", f"读不懂 {f}：{type(e).__name__}: {e}")
-    lag = (now_ms - last) // BAR_MS
+    lag = (now_ms - last) // max(1, int(bar_ms))
     if lag > MAX_BAR_LAG:
-        return _bad("P3 bar 闸", f"最后处理的 bar 距今 {lag} 根（上限 {MAX_BAR_LAG}）⇒ 引擎没在算",
-                    lag_bars=int(lag))
-    return _ok("P3 bar 闸", f"最后处理的 bar 距今 {lag} 根", lag_bars=int(lag))
+        return _bad("P3 bar 闸",
+                    f"最后处理的 bar 距今 {lag} 根（{iv_note}，上限 {MAX_BAR_LAG}）⇒ 引擎没在算",
+                    lag_bars=int(lag), interval=iv_note)
+    return _ok("P3 bar 闸", f"最后处理的 bar 距今 {lag} 根（{iv_note}）", lag_bars=int(lag))
 
 
 def check_reconcile(state: Path) -> dict:
-    """P4 对账新鲜度 + 内容（与 selfcheck C3 / health H5 同一份时限口径）。"""
+    """P4 对账新鲜度 + 内容（与 selfcheck C3 / health H5 **同一份** `accepted_gaps.json` 语义）。
+
+    🔴 2026-11-04（老板明确批准「认 accepted」）：原来只看 `zero_anomaly` ⇒ 已登记的既有缺口
+    （`_state\\缺口账本\\实盘对账.json`）在 P4 眼里照样红，导致**部署闸门永久 BLOCKED**。
+    现在与 C3 对齐：**已登记 + 未过期**的 key 不算异常；但
+
+    * **已过复核日** ⇒ 照红（到期自动重判，不许"登记一次永久免检"）；
+    * **未登记的 key** ⇒ 照红（⇒ 任何**新**出现的异常——典型：一笔无 `client_order_id` 的成交
+      产生新的 `trade-without-order:oid:<新号>`——都是新 key ⇒ 必红）；
+    * **账本文件缺失/坏 JSON/结构不对** ⇒ **fail-closed 全红**（绝不当"全接受"）。
+
+    语义实现在 `live_core.health.sort_accepted_gaps()`（与 H5 共用，杜绝三处漂移）。
+    """
     f = state / "reconcile.json"
     if not f.exists():
         return _bad("P4 对账", f"{f} 不存在 ⇒ 从未对过账")
@@ -130,9 +160,26 @@ def check_reconcile(state: Path) -> dict:
         rec = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         return _bad("P4 对账", f"读不懂：{type(e).__name__}: {e}")
+    gaps_note_txt = ""
     if not rec.get("zero_anomaly"):
-        return _bad("P4 对账", f"最近一次对账**有异常**：verdict={rec.get('verdict')!r} "
-                              f"n={rec.get('n_anomalies')!r}")
+        try:
+            from live_core.health import (gaps_all_accepted, gaps_note,
+                                          reconcile_anomalies_consistent,
+                                          sort_accepted_gaps)
+        except Exception:                                    # noqa: BLE001
+            return _bad("P4 对账", f"最近一次对账**有异常**：verdict={rec.get('verdict')!r} "
+                                   f"n={rec.get('n_anomalies')!r}"
+                                   "（且缺口账本判据不可用 —— 判据缺失不许当绿）")
+        # 🔴 先验文件自洽（明细齐不齐），再按 key 比对账本 —— 否则"没有明细"会被蒙混成绿
+        _bad_shape = reconcile_anomalies_consistent(rec)
+        if _bad_shape:
+            return _bad("P4 对账", f"最近一次对账**有异常**且文件不自洽：{_bad_shape}"
+                                   f"（verdict={rec.get('verdict')!r}）⇒ fail-closed 判红")
+        gaps = sort_accepted_gaps(rec.get("anomalies") or [], state)
+        if not gaps_all_accepted(gaps):
+            return _bad("P4 对账", f"最近一次对账**有异常**：verdict={rec.get('verdict')!r} "
+                                   f"n={rec.get('n_anomalies')!r}（{gaps_note(gaps)}）")
+        gaps_note_txt = f"，异常全部已登记（{gaps_note(gaps)}）"
     try:
         from live_core.health import reconcile_age_s
     except Exception:                                    # noqa: BLE001
@@ -143,7 +190,7 @@ def check_reconcile(state: Path) -> dict:
     if age > RECONCILE_STALE_S:
         return _bad("P4 对账", f"对账**停更** {age / 60:.1f} 分钟 > {RECONCILE_STALE_S / 60:.0f} 分钟"
                               f"（文件停在 ts={rec.get('ts')}）")
-    return _ok("P4 对账", f"零异常，{age / 60:.1f} 分钟前")
+    return _ok("P4 对账", f"零异常{gaps_note_txt}，{age / 60:.1f} 分钟前")
 
 
 def check_rounds(state: Path, now_ms: int) -> dict:
@@ -442,19 +489,52 @@ def check_engine_mode() -> dict:
     return _ok("P10 引擎×策略", r["detail"], **kw)
 
 
+def _latest_targets_max_weight(state: Path | None = None) -> dict | None:
+    """从 `<state>/magic_rounds.jsonl` **最后一轮**取 `targets_full` 的最大 `|w|`。
+
+    用途：`mode=target_weight` 的策略没有 `layers`（`load_spec` 只在 `layer_event` 分支产），
+    P7 的"单腿权重 × 权益 ≤ 单笔上限"就没法按声明算 —— 但**实际目标**是现成的可测量事实
+    （引擎每轮都写 `targets_full`）⇒ 用它判，比"判不了"严，也比"不适用"诚实。
+
+    返回 `{"max_abs_w": float, "ts": str, "n": int}`；文件缺失/读不懂/最后一轮没有目标 ⇒ `None`
+    （调用方据此保持 `unknown`，**不假装判过**）。
+    """
+    st = Path(state) if state else Path(
+        os.environ.get("ADATA_STATE_DIR") or os.environ.get("LIVE_DATA") or ".")
+    f = st / "magic_rounds.jsonl"
+    try:
+        if not f.exists():
+            return None
+        lines = [ln for ln in f.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if not lines:
+            return None
+        last = json.loads(lines[-1])
+        tgt = last.get("targets_full") or {}
+        vals = [abs(float(v)) for v in tgt.values() if v is not None]
+        if not vals:
+            return {"max_abs_w": 0.0, "ts": str(last.get("ts") or ""), "n": 0}
+        return {"max_abs_w": max(vals), "ts": str(last.get("ts") or ""), "n": len(vals)}
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def check_strategy_vs_limits() -> dict:
     """P7 策略权重 / 杠杆 与风控限额**自洽**（2026-10-28）。
 
     核心一句：**单腿权重 × 权益 不能超过单笔名义上限**，否则每一张开仓单都会被拒，
     而现象只是"引擎在跑、日志全绿、就是不交易"。
+
+    🔴 2026-11-04（magicr5 上实盘时踩到）：`mode=target_weight` 的策略 `layers={}`
+    ⇒ 旧实现直接 `unknown` ⇒ `deploy-strategy` 只认 TRADABLE ⇒ **这类策略永远部署不上去**，
+    而"每单都被拒"的检测对它等于不存在。现在改成：无 `layers` 时用
+    **最近一轮的实际目标**（`magic_rounds.jsonl` 的 `targets_full`）算同一个判定；
+    连实际目标都拿不到 ⇒ 仍然 `unknown`（不假装判过）。
     """
     try:
         from .intraday import load_spec                            # noqa: PLC0415
 
         spec = load_spec(None)
         legs = spec.get("layers") or {}
-        if not legs:
-            return _unknown("P7 权重自洽", "策略没有 layers 声明，判不了")
         from .risk import load_limits_for_trading                   # noqa: PLC0415
 
         prof = (os.environ.get("ADATA_RISK_PROFILE") or "conservative").strip().lower()
@@ -463,11 +543,20 @@ def check_strategy_vs_limits() -> dict:
     except Exception as e:                                         # noqa: BLE001
         return _unknown("P7 权重自洽", f"判不了（{type(e).__name__}: {str(e)[:80]}）")
 
-    max_w = max(float((v or {}).get("weight") or 0) for v in legs.values())
-    max_lev = max(float((v or {}).get("lev") or 1) for v in legs.values())
+    if legs:
+        max_w = max(float((v or {}).get("weight") or 0) for v in legs.values())
+        max_lev = max(float((v or {}).get("lev") or 1) for v in legs.values())
+        src = "layers 声明"
+    else:
+        tw = _latest_targets_max_weight()
+        if tw is None:
+            return _unknown("P7 权重自洽",
+                            "策略没有 layers 声明，且拿不到最近一轮实际目标（magic_rounds.jsonl），判不了")
+        max_w, max_lev = float(tw["max_abs_w"]), float(lim.max_leverage)
+        src = f"最近一轮实际目标 max|w|（{tw['ts'] or '?'}，{tw['n']} 个标的）"
     # 权益按**上限**算（这是最乐观的假设：真账户更小 ⇒ 可表达的权重更小）
     expressible = (lim.max_notional / lim.equity_cap) if lim.equity_cap > 0 else 0.0
-    detail = (f"{spec.get('name')}｜最大腿权重 {max_w:g}｜层杠杆 {max_lev:g}｜"
+    detail = (f"{spec.get('name')}｜最大腿权重 {max_w:g}（来源：{src}）｜层杠杆 {max_lev:g}｜"
               f"限额 单笔≤{lim.max_notional:g} 权益基数≤{lim.equity_cap:g} "
               f"杠杆≤{lim.max_leverage:g} ⇒ 单腿最多能表达 {expressible:.3f}")
     # 🔴 并发总敞口（2026-10-28）：策略的 `{layer}_cap` 是**并发仓数上限**，

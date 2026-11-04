@@ -44,9 +44,19 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+#: 🔴 GBK 控制台（Windows 计划任务 / 管道重定向）打 `⇒` / `⚠` 会 UnicodeEncodeError 崩在打印上
+#: （`.agents/docs/已知陷阱.md` 第 14 条，2026-10-18 又踩一次）。本模块的判据叙述里带这些字符
+#: ⇒ 入口必须先把 stdout/stderr 钉到 utf-8。**只影响编码，不改行为**。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:                                      # pragma: no cover
+    pass
 
 DDL = (
     """CREATE TABLE IF NOT EXISTS orders (
@@ -59,9 +69,15 @@ DDL = (
         trade_id BIGINT, exch_order_id BIGINT, client_order_id VARCHAR, symbol VARCHAR,
         side VARCHAR, price DOUBLE, qty DOUBLE, quote_qty DOUBLE, fee DOUBLE,
         fee_asset VARCHAR, realized_pnl DOUBLE, is_maker BOOLEAN, ts VARCHAR)""",
+    #: 🔴 `margin` 的口径 **2026-11-05 改了**（DEF-20261103-23）：
+    #: 从「开仓价锁定量 `|amt|×entry/lev`」改成「**与交易所账户级占用同一口径的占用量**」
+    #: （`positionInitialMargin` → `|notional|/lev` → `|amt|×mark/lev` 逐级回退），
+    #: 证据见 `margin_of_position()` 的 docstring。旧口径**没丢**，存在 `margin_entry` 列里。
+    #: `margin_basis` 记录这一行到底走的哪一档 —— 没有它，"Σ 对不上"就只能猜。
     """CREATE TABLE IF NOT EXISTS positions (
         ts VARCHAR, symbol VARCHAR, amt DOUBLE, entry_price DOUBLE, mark_price DOUBLE,
-        unrealized DOUBLE, leverage DOUBLE, margin DOUBLE)""",
+        unrealized DOUBLE, leverage DOUBLE, margin DOUBLE,
+        margin_basis VARCHAR, margin_entry DOUBLE)""",
     """CREATE TABLE IF NOT EXISTS equity (
         ts VARCHAR, equity DOUBLE, wallet DOUBLE, available DOUBLE,
         unrealized DOUBLE, margin_used DOUBLE)""",
@@ -79,6 +95,26 @@ DDL = (
     # `income_type` 保留交易所原文（`FUNDING_FEE` / `COMMISSION` / `REALIZED_PNL`…），
     # 只入账 `FUNDING_FEE`；其余类型先不写（口径没定就别混进来）。
     """CREATE TABLE IF NOT EXISTS funding (
+        symbol VARCHAR, ts VARCHAR, amount DOUBLE, asset VARCHAR,
+        income_type VARCHAR, tran_id BIGINT, raw VARCHAR)""",
+    # 🔴 2026-11-04（老板拍板的设计变更，DEF-20261104-05 ③）：**转账/划转流水**。
+    #
+    # ## 为什么必须有这张表（不是 testnet 专供）
+    # 本地权益推导 `wallet = 基线 + 已实现 − 手续费 + 资金费 + **转账**`，此前**没有转账项**
+    # ⇒ 只要账户有过资金进出，`local_equity` 与交易所 `totalWalletBalance` 就**恒差一个转账额**
+    # （实测 2026-11-04：差 −23.47，其中 21.83 是转账、1.80 是资金费）。
+    #
+    # * **testnet**：币安模拟账户在「资金重置」时会把余额**拉回 5,000 USDT**，
+    #   交易所把这笔记为 `incomeType=TRANSFER`（实测 2026-10-27T08:06:59Z +20.87609282，
+    #   正是老板查到的"重置拉回 5000"）。
+    # * **主网**：真实的**充值 / 提现**同样记 `TRANSFER`。
+    # ⇒ 所以这张表**不是给 testnet 打的补丁**，主网同样需要；把它当"资金进出账本"用。
+    #
+    # ## 口径与去重（实测踩点）
+    # 交易所 `/fapi/v1/income` 的 TRANSFER 行 **`tranId` 恒为 0**、`symbol` 为空串
+    # （实测 3 笔全是 `tranId=0`）⇒ **不能拿 tranId 当唯一键**（会把不同笔互相覆盖），
+    # 去重退化为 `(ts, amount)`（时间戳已精确到秒、金额到 1e-8，实测 3 笔互不相同）。
+    """CREATE TABLE IF NOT EXISTS transfers (
         symbol VARCHAR, ts VARCHAR, amount DOUBLE, asset VARCHAR,
         income_type VARCHAR, tran_id BIGINT, raw VARCHAR)""",
     # 2026-10-24（加密 5m 事件策略上线）：日频目标权重口径表达不了"一笔事件"，
@@ -102,6 +138,14 @@ MIGRATIONS = (
     # `orders.price` 在 `record_order_result` 里会被**成交均价**覆盖 ⇒ 事后无法反推滑点。
     # `signal_px` 单独一列保存"下单那一刻的参考价"（= 计划价；滑点 = price/signal_px − 1）。
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS signal_px DOUBLE",
+    # DEF-20261103-23（2026-11-05）：`positions` 补两列 —— 老库补列走这里（幂等，只加不删）。
+    #   `margin_basis` = 这一行 `margin` 走的哪一档口径（exchange / notional_over_lev /
+    #                    mark_over_lev / entry_over_lev / zero）；缺它就无法事后判"Σ 对不上"
+    #                    是记错了还是口径不同。
+    #   `margin_entry` = **旧口径**（`|amt|×entry/lev`，开仓时锁定量）。改口径时不许把旧值
+    #                    丢掉：复盘/回测对照要的是这一档。
+    "ALTER TABLE positions ADD COLUMN IF NOT EXISTS margin_basis VARCHAR",
+    "ALTER TABLE positions ADD COLUMN IF NOT EXISTS margin_entry DOUBLE",
 )
 
 
@@ -139,6 +183,25 @@ def _summary_is_dry(summary: dict | str | None) -> bool:
 
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _iso_from_ms(ms) -> str | None:
+    """Binance 的**毫秒时间戳** → 台账统一的 `YYYY-MM-DDTHH:MM:SS`（**UTC**）；坏值 ⇒ `None`。
+
+    为什么需要它（2026-11-04，DEF-20261104-05 ②）：`/fapi/v1/income` 的时间字段叫
+    **`time`（毫秒整数）**，而 `record_funding` 原先只认 `time_iso` / `ts` ⇒ 真实流水全落到
+    `_now()` 分支，**每一行都被写成"此刻"**（实测 31 行同一个 ts）。台账时间戳一律是
+    UTC 的 `YYYY-MM-DDTHH:MM:SS`（见 `equity.ts` / `fills.ts`），这里保持一致。
+
+    ⚠️ 坏值返回 `None` 而不是 `_now()` —— 让调用方自己决定"没有时间就别猜"。
+    """
+    try:
+        v = int(ms)
+    except (TypeError, ValueError):
+        return None
+    if v <= 0:
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(v / 1000))
 
 
 def _iso_day(d: str) -> str:
@@ -304,30 +367,55 @@ class Ledger:
                          positions: list[dict], dry: bool = False) -> None:
         """账户 + 持仓快照。**保留历史**（C1 心跳、C8 白名单、日亏基准都读它）。
 
-        🔴 `margin` 不再恒 0（DEF-20261031-16②，2026-11-01）：旧实现原样写
-        `p.get("margin") or 0`，而 `magic` 调用方**不传** `margin` ⇒ 整张表的 `margin`
-        恒 0，与 `equity.margin_used`（实测 1493）自相矛盾、保证金占用不可观测。
-        现在缺省按**初始保证金**口径推导：`|amt| × entry_price / leverage`
-        （币安 `positionInitialMargin` 的定义就是开仓名义/杠杆；显式传值时以传入值为准）。
+        🔴 `margin` 的口径 **2026-11-05 改了**（DEF-20261103-23）：旧实现写
+        `|amt| × entry_price / leverage`（= 我们自己给 `positionInitialMargin` 的回退式），
+        而交易所账户级的 `totalPositionInitialMargin` 是 **`Σ|notional|/lev`（按标记价）**
+        ⇒ `Σ positions.margin` 与 `equity.margin_used` **结构上恒差**
+        （后修期 1,010 个有持仓行的 ts 里只有 50 个在 ±0.01 内）。
+        现在 `margin` 走 `margin_of_position()` 的交易所同口径，口径标记写 `margin_basis`，
+        旧口径留 `margin_entry`（复盘/回测对照要用）。
+
+        🔴 **每轮都要写持仓行**（2026-11-05，DEF-20261103-23 ①）：
+        `margin_used > 0` 而 `positions` 0 行 = "这一轮的持仓结构不可回溯"，
+        消费方（C4 半② / C8 / 复盘）也会把"没采"读成"没持仓"。早退/心跳路径
+        （`magic._st_snapshot`）过去就显式传 `positions=[]` ⇒ 后修期 580/724 个 ts 没有持仓行。
 
         `dry=True` ⇒ **一行都不写**（演练态不污染心跳/权益曲线/日亏基准；见 DEF-20261031-10）。
         """
         if dry:
             return
         ts = _now()
+        rows = []
+        for p in positions:
+            m, basis = margin_of_position(p)
+            rows.append((ts, p.get("symbol"), float(p.get("amt") or 0),
+                         float(p.get("entry_price") or 0), float(p.get("mark_price") or 0),
+                         float(p.get("unrealized") or 0), float(p.get("leverage") or 1),
+                         m, basis, margin_entry_of(p)))
         con = self._con()
         try:
             con.execute("INSERT INTO equity VALUES (?,?,?,?,?,?)",
                         [ts, float(equity), float(wallet), float(available),
                          float(unrealized), float(margin_used)])
-            for p in positions:
-                con.execute("INSERT INTO positions VALUES (?,?,?,?,?,?,?,?)",
-                            [ts, p.get("symbol"), float(p.get("amt") or 0),
-                             float(p.get("entry_price") or 0), float(p.get("mark_price") or 0),
-                             float(p.get("unrealized") or 0), float(p.get("leverage") or 1),
-                             _margin_of(p)])
+            for r in rows:
+                # 🔴 显式列名（不是 `INSERT INTO positions VALUES`）：表在加列（2026-11-05
+                #    补 `margin_basis`/`margin_entry`），位置式插入会在加列当天静默错位。
+                con.execute(
+                    "INSERT INTO positions (ts, symbol, amt, entry_price, mark_price, "
+                    "unrealized, leverage, margin, margin_basis, margin_entry) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)", list(r))
         finally:
             con.close()
+        # 🔴 判据（DEF-20261103-23 ②）：账户级占用 vs 持仓行聚合。**不通过也要把账写下去**
+        #    （否则一轮心跳失败会连带 C1 心跳判据变红 —— 见过的坑），但必须留痕：
+        #    `risk_events.MARGIN_AGG_MISMATCH` 可统计、可告警、可被复盘读到。
+        try:
+            j = margin_aggregate_judge(margin_used, positions)
+            if not j["ok"]:
+                self.record_risk("MARGIN_AGG_MISMATCH", None, None, j["sum"], j)
+        except Exception:                                          # noqa: BLE001
+            pass                    # 判据自身出错不许阻断快照写入
+
 
     @staticmethod
     def _slim_json(obj, limit: int = 4000) -> str:
@@ -606,6 +694,32 @@ class Ledger:
         finally:
             con.close()
 
+    def first_equity(self) -> dict | None:
+        """**最早一次**账户快照（`ORDER BY ts ASC`）。
+
+        🔴 为什么单独要它（2026-11-04，DEF-20261103-22 ①）：`local_equity()` 的算式是
+        「**基线 + Σ流水**」（`account.wallet_from_flows`），这个式子的基线**必须是流水累计的
+        起点** = **最早**那条快照的 wallet。用 `last_equity()`（= 最近）当代入点，等于把
+        "已经含这些流水的钱包"再加一遍流水 ⇒ **全部历史净流水被重复计入**。
+
+        实测（2026-11-04，容器内只读）：
+        `最近钱包 5160.2879 + 净流水 136.8210 = 5297.1089` —— 与对账报的 `local` **一位不差**，
+        而正确值（最早 5000.0 + 136.8210）= 5136.8210。
+
+        ⚠️ `last_equity()` 的语义**不动**：它服务于"心跳 / 日亏基准 / 最近读数"那类消费者。
+        """
+        con = self._con()
+        try:
+            r = con.execute(
+                "SELECT ts, equity, wallet, available, unrealized, margin_used "
+                "FROM equity ORDER BY ts ASC LIMIT 1").fetchone()
+            if not r:
+                return None
+            return dict(zip(["ts", "equity", "wallet", "available", "unrealized",
+                             "margin_used"], r))
+        finally:
+            con.close()
+
     def day_start_equity(self, utc_date: str) -> float | None:
         """当 UTC 日的**首条**权益（风控的日亏基准）。无记录 ⇒ None（风控会 fail-closed 停开仓）。"""
         con = self._con()
@@ -664,7 +778,14 @@ class Ledger:
                 sym = str(r.get("symbol") or "")
                 tid = r.get("tranId", r.get("tran_id"))
                 amount = float(r.get("income") or r.get("amount") or 0)
-                ts = str(r.get("time_iso") or r.get("ts") or _now())
+                # 🔴 时间戳三级回落（2026-11-04 修，DEF-20261104-05 ②）：
+                #    原来只认 `time_iso` / `ts`，而 Binance `/fapi/v1/income` 的字段叫
+                #    **`time`（毫秒整数）** ⇒ 真实流水走到 `_now()` 分支，**每一行都被写成
+                #    "此刻"**（31 行同一个 ts）。而 `funding` 表**只增不改**（不许 DELETE）
+                #    ⇒ 时间维度一旦写错就永久错、无法按日/按窗口归因。
+                #    这也是"字段名不匹配 ⇒ 静默退化"这一类（同 DEF-20261031-16 的 margin 恒 0）。
+                ts = str(r.get("time_iso") or r.get("ts")
+                         or _iso_from_ms(r.get("time")) or _now())
                 if tid is not None:
                     q = ("INSERT INTO funding SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS "
                          "(SELECT 1 FROM funding WHERE symbol = ? AND tran_id = ?)")
@@ -682,9 +803,67 @@ class Ledger:
         finally:
             con.close()
 
+    def record_transfers(self, rows: list[dict]) -> int:
+        """转账/划转流水写入（交易所 `/fapi/v1/income` 的 `incomeType=TRANSFER` 行）。
+
+        ## 口径（与 `funding` 同规格，但**去重键不同**）
+        * 符号 = 交易所原值（`+` = 入账 / `−` = 出账）；
+        * 只入账 `TRANSFER`，其它类型显式跳过并计数（口径没定就别混进来）；
+        * 🔴 **去重键 = `(ts, amount)`**，不用 `tran_id`：实测交易所 TRANSFER 行的
+          `tranId` **恒为 0**（3 笔全 0）⇒ 拿它当唯一键会让不同笔互相覆盖。
+        * 返回**实际新增**行数（调用侧必须读回核对 —— 写库路径不许只信返回值）。
+        """
+        if not rows:
+            return 0
+        con = self._con()
+        try:
+            before = con.execute("SELECT count(*) FROM transfers").fetchone()[0]
+            skipped = 0
+            for r in rows:
+                itype = str(r.get("incomeType") or r.get("income_type") or "TRANSFER").upper()
+                if itype != "TRANSFER":
+                    skipped += 1
+                    continue
+                sym = str(r.get("symbol") or "")
+                amount = float(r.get("income") or r.get("amount") or 0)
+                ts = str(r.get("time_iso") or r.get("ts")
+                         or _iso_from_ms(r.get("time")) or _now())
+                tid_raw = r.get("tranId", r.get("tran_id"))
+                try:
+                    tid = int(tid_raw) if tid_raw not in (None, "", "0", 0) else 0
+                except (TypeError, ValueError):
+                    tid = 0
+                con.execute(
+                    "INSERT INTO transfers SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS "
+                    "(SELECT 1 FROM transfers WHERE ts = ? AND amount = ?)",
+                    [sym, ts, amount, r.get("asset"), itype, tid,
+                     json.dumps(r, ensure_ascii=False)[:1000], ts, amount])
+            after = con.execute("SELECT count(*) FROM transfers").fetchone()[0]
+            self.last_transfers_skipped = skipped
+            return int(after - before)
+        finally:
+            con.close()
+
+    def transfers_total(self, *, since_ts: str | None = None) -> float:
+        """累计转账（USDT；符号口径 = 交易所：`+` 入账、`−` 出账）。
+
+        ⚠️ `since_ts` 是**基线窗口**的用法：`local_equity()` 的基线钱包（最早快照的 wallet）
+        **已经包含基线之前的所有流水**（实测：基线 5000.0 = 转账 5000.95036267 − 早期 BTC 亏 0.95036267）
+        ⇒ 只有 `ts > 基线` 的转账才允许再计入，否则重复。
+        """
+        con = self._con()
+        try:
+            q = "SELECT coalesce(sum(amount), 0) FROM transfers WHERE 1=1"
+            args: list = []
+            if since_ts:
+                q += " AND ts >= ?"
+                args.append(since_ts)
+            return float(con.execute(q, args).fetchone()[0])
+        finally:
+            con.close()
+
     def funding_total(self, *, symbol: str | None = None,
                       since_ts: str | None = None) -> float:
-        """累计资金费（USDT；符号口径 = 交易所：`+` 收、`−` 付）。"""
         con = self._con()
         try:
             q = "SELECT coalesce(sum(amount), 0) FROM funding WHERE 1=1"
@@ -700,13 +879,18 @@ class Ledger:
             con.close()
 
     def wallet_flows(self, *, since_ts: str | None = None) -> dict:
-        """**本地流水的三项合计**（`account.wallet_from_flows()` 的输入，DEF-20261031-15/06）。
+        """**本地流水的四项合计**（`account.wallet_from_flows()` 的输入，DEF-20261031-15/06）。
 
         · `realized_pnl` = Σ `fills.realized_pnl`（交易所回填的已实现盈亏）
         · `commission`   = Σ `fills.fee`
-        · `funding`      = Σ `funding.amount`
+        · `funding`      = Σ `funding.amount`（`+` 收 / `−` 付）
+        · `transfers`    = Σ `transfers.amount`（`+` 入账 / `−` 出账；**2026-11-04 新增**）
+
         全都是**本地台账里的数** —— 这条是权益维度"本地一侧"的唯一数据来源，
         不许拿交易所 `account()` 的读数冒充（那样就回到自比自的假绿）。
+
+        ⚠️ `since_ts` 用于**基线窗口**：基线钱包已含基线之前的全部流水 ⇒ 只累计基线之后的四项，
+        否则重复计入（实测：不套窗口会多算早期 BTC 那笔 −0.95036267）。
         """
         con = self._con()
         try:
@@ -718,7 +902,10 @@ class Ledger:
                 args.append(since_ts)
             pnl, fee, n = con.execute(q, args).fetchone()
             return {"realized_pnl": float(pnl), "commission": float(fee),
-                    "funding": self.funding_total(since_ts=since_ts), "n_fills": int(n)}
+                    "funding": self.funding_total(since_ts=since_ts),
+                    #: 2026-11-04：转账/划转（`+` 入账 / `−` 出账），testnet 资金重置与主网充值提现同表
+                    "transfers": self.transfers_total(since_ts=since_ts),
+                    "n_fills": int(n)}
         finally:
             con.close()
 
@@ -782,19 +969,83 @@ class Ledger:
         }
 
 
-def _margin_of(p: dict) -> float:
-    """持仓的**初始保证金**：`|amt| × entry_price / leverage`（显式传入值优先）。
+def margin_of_position(p: dict) -> tuple[float, str]:
+    """持仓的**保证金占用** + 口径标记 —— 单一实现（DEF-20261103-23，2026-11-05）。
 
-    DEF-20261031-16②：旧实现原样写 `p.get("margin") or 0`，而 magic 调用方不传 margin
-    ⇒ 整列恒 0，与 `equity.margin_used` 自相矛盾。缺省按币安 `positionInitialMargin`
-    的定义推导（开仓名义 / 杠杆），**不猜**交易所实际占用（那是交易所的值，要就来传）。
+    ## 为什么口径改了（原来的「开仓锁定量」是**我们自己的回退式**，不是交易所口径）
+
+    旧实现：`margin = |amt| × entry_price / leverage`（"开仓时锁定量"）。
+    它是 `positionInitialMargin` 的**回退式** —— 因为 `/fapi/v2/positionRisk` 的
+    `positionInitialMargin` 字段在**全仓和逐仓下都恒为 null**（2026-11-04 实测：`marginType=cross`
+    ⇒ null；2026-11-05 实测：`marginType=isolated` ⇒ 仍然 null）。所以整张表的 `margin`
+    一直是回退值，`Σ positions.margin` 与 `equity.margin_used` 恒对不上（后修期 1,010 个
+    有持仓行的 ts 里只有 50 个落在 ±0.01，其余差到 670）。
+
+    ## 交易所的真实口径（2026-11-05 实测，bit 级吻合）
+
+    | 端点 | 字段 | 值 |
+    |:--|:--|:--|
+    | `/fapi/v2/account` | `totalPositionInitialMargin` | `276.30170553` |
+    | `/fapi/v2/account` | `positions[0].positionInitialMargin` | `276.30170553`（**有值**） |
+    | `/fapi/v2/account` | `positions[0].notional` / `leverage` | `-828.90510000` / `3` ⇒ `276.3017000` |
+    | `/fapi/v2/positionRisk` | `positionInitialMargin` | **null** |
+
+    ⇒ **账户级占用 = Σ(该持仓 `notional` 的绝对值 ÷ 杠杆)**，而 `notional = mark × amt`
+    ⇒ 它是**按标记价**算的占用量，**不是**按开仓价锁定的量（实测同一时刻 entry 式
+    `2307×0.3443008529606/3 = 264.77` vs 交易所 `276.30`）。
+    ⇒ 要让 `Σ positions.margin == equity.margin_used`，持仓行就必须用**这同一档**。
+
+    ## 优先级（每档都有来源，不许猜）
+
+    1. `margin` / `position_initial_margin` / `positionInitialMargin` > 0 ⇒ **交易所原值**；
+    2. `notional` 在手（`/fapi/v2/positionRisk` 与 `/fapi/v2/account` 都带）⇒ `|notional| / leverage`；
+    3. 只有标记价 ⇒ `|amt| × mark_price / leverage`；
+    4. 连标记价都没有 ⇒ `|amt| × entry_price / leverage`（**旧口径**，仅作最后兜底）；
+    5. 都不是 ⇒ `0.0` + 口径 `zero`（**可见**，会进 `margin_aggregate_judge` 判红）。
+
+    返回值第二项 = 口径标记，写进 `positions.margin_basis`。
     """
-    m = p.get("margin")
+    raw = p.get("margin")
+    if raw is None:
+        raw = p.get("position_initial_margin", p.get("positionInitialMargin"))
+
+    def _num(v) -> float | None:
+        try:
+            if v is None or v == "":
+                return None
+            x = float(v)
+        except (TypeError, ValueError):
+            return None
+        return x if x == x and abs(x) != float("inf") else None
+
+    m = _num(raw)
+    if m is not None and m > 0:
+        return m, "exchange"
     try:
-        if m is not None and float(m) > 0:
-            return float(m)
-    except (TypeError, ValueError):
-        pass
+        amt = abs(_num(p.get("amt")) or 0.0)
+        lev = _num(p.get("leverage")) or 1.0
+        lev = lev if lev > 0 else 1.0
+        notional = _num(p.get("notional"))
+        mark = _num(p.get("mark_price")) or 0.0
+        entry = _num(p.get("entry_price")) or 0.0
+    except (TypeError, ValueError):                                # pragma: no cover
+        return 0.0, "zero"
+    if notional is not None and abs(notional) > 0:
+        return abs(notional) / lev, "notional_over_lev"
+    if amt > 0 and mark > 0:
+        return amt * mark / lev, "mark_over_lev"
+    if amt > 0 and entry > 0:
+        return amt * entry / lev, "entry_over_lev"
+    return 0.0, "zero"
+
+
+def margin_entry_of(p: dict) -> float:
+    """**旧口径**（开仓价锁定量 `|amt| × entry_price / leverage`），写进 `positions.margin_entry`。
+
+    为什么留着：口径从"开仓锁定量"改成"交易所占用"（见 `margin_of_position`）之后，
+    复盘/回测对照用的仍然是旧的那一档（`apps/strategy_rs` 的 `pf.positions[*].margin` 就是
+    开仓锁定量）⇒ **改口径不许把旧值丢掉**，否则两个口径都算不出来。
+    """
     try:
         amt = abs(float(p.get("amt") or 0))
         px = float(p.get("entry_price") or 0)
@@ -802,6 +1053,67 @@ def _margin_of(p: dict) -> float:
     except (TypeError, ValueError):
         return 0.0
     return amt * px / lev
+
+
+def _margin_of(p: dict) -> float:
+    """兼容壳（老调用方/老测试用）：只取值，不带口径。**新代码用 `margin_of_position()`**。"""
+    return margin_of_position(p)[0]
+
+
+#: 账户级占用与持仓行聚合的**判据容差**（DEF-20261103-23 acceptance ①：`|diff| <= 0.01`）。
+#: 🔴 这个 0.01 **不是**从对账容差里搬来的，也不许为了"让它变绿"去调 ——
+#: 修完之后两侧来自**同一次交易所响应**（`/fapi/v2/account` 的 `totalPositionInitialMargin`
+#: 与 `positions[].positionInitialMargin` 在实测里逐位相等），所以 0.01 是**宽松**的。
+MARGIN_AGG_TOL = 0.01
+
+
+def margin_aggregate_judge(margin_used, positions: list[dict] | None, *,
+                           tol: float = MARGIN_AGG_TOL) -> dict:
+    """**判据**：`equity.margin_used`（账户级）vs `Σ 持仓行 margin`（明细聚合）。
+
+    DEF-20261103-23 ②：「构造"账户级占用 > 0 但持仓行为空"的输入 ⇒ **判绿前必须先判红**」。
+    这个函数就是那个判据本体（纯函数，不写库），`snapshot_account()` 每轮调用它，
+    不通过就往 `risk_events` 写一条 `MARGIN_AGG_MISMATCH`（**可见、可统计**，且不阻断写账）。
+
+    返回 `{"ok", "sum", "diff", "n_pos", "sum_entry", "basis", "note"}`。
+    `diff = Σ - margin_used`（正 = 明细多记，负 = 明细少记/漏记）。
+    """
+    used = 0.0
+    try:
+        used = float(margin_used or 0.0)
+    except (TypeError, ValueError):
+        used = 0.0
+    def _amt_of(p: dict) -> float:
+        try:
+            return abs(float(p.get("amt") or 0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    rows = [p for p in (positions or []) if _amt_of(p) > 0]
+    total = 0.0
+    total_entry = 0.0
+    basis: dict[str, int] = {}
+    for p in rows:
+        m, b = margin_of_position(p)
+        total += m
+        total_entry += margin_entry_of(p)
+        basis[b] = basis.get(b, 0) + 1
+    diff = total - used
+    ok = abs(diff) <= float(tol)
+    note = ""
+    if not ok:
+        if used > tol and not rows:
+            note = (f"账户级占用 {used:.6f} 但持仓行 **0 行** ⇒ 本轮持仓没落库"
+                    f"（早退/心跳路径漏写 / positionRisk 取数失败）")
+        elif used <= tol and rows:
+            note = f"账户级占用 {used:.6f} 但持仓行有 {len(rows)} 行（Σ={total:.6f}）"
+        else:
+            note = (f"账户级占用 {used:.6f} vs 明细聚合 {total:.6f}（差 {diff:+.6f}）"
+                    f"；口径 {basis}")
+    return {"ok": ok, "sum": total, "diff": diff, "n_pos": len(rows),
+            "sum_entry": total_entry, "basis": basis, "note": note,
+            "tol": float(tol), "margin_used": used}
+
 
 
 def default_path() -> Path:

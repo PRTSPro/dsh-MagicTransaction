@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-r"""研报域质检（ducklake_rep）—— R1~R8，已挂 门禁.py「研报域质检」。
+r"""研报域质检（ducklake_rep）—— R1~R9，已挂 门禁.py「研报域质检」。
 
 用法：%PY% scripts\v2\质检\研报质检.py [--json] [--limit N] [--online]
+      [--r9-limit N] [--r9-all] [--r9-skip]
 
-## 判据（每条都能红；离线为默认，--online 加源侧对拍）
+## 判据（每条都能红；离线为默认，--online 加源侧对拍，R9b 例外：它默认联网抽样）
 - R1 表齐备 + 主键唯一：8 张表在；rep_master.rep_id 全库唯一；rep_md_index.rep_id 唯一
 - R2 逐日账本：声明量 vs 实存、状态枚举合法、md 三态之和 == 当日行数、requests>0
 - R3 markdown 落地：**全量**核每篇 md 文件在/字节数 == md_chars/front-matter 完整/无 PDF 二进制垃圾；
@@ -16,12 +17,19 @@ r"""研报域质检（ducklake_rep）—— R1~R8，已挂 门禁.py「研报域
 - R7 注册表三处同构：lakedb.py / main.rs::LAKES / backup.rs::LAKE_DIRS 的 rep 条目（**路径级**）
 - R8（--online）抽样对拍：随机取 N 篇重下 PDF → 重抽 → 与存档正文比；不等记 WARN（源可改历史文件）
   相似度 < 0.9 记 FAIL
+- **R9 `empty` 的证据门槛**（2026-11-05，DEF-20261103-08 收尾）：`empty` 只该表示"真扫描件
+  （无文本层）"。R9a（离线、全量）要求 `engine`/`md_pages≥1`/占位正文齐备；
+  R9b（**默认联网**、抽样 `--r9-limit`，`--r9-skip` 可关）重取 PDF 逐条核
+  **%PDF- 能打开 + 抽出 0 字符 + 体量 ≥100KB + 页数 ≥1**，缺一 ⇒ FAIL 并点名。
+  取不到样本 ⇒ WARN 且明写"未核，不是通过"。**它防的是"抽取器坏了被记成 empty"（正文静默丢）**。
 
 ## 跑法
-    %PY% scripts\v2\质检\研报质检.py                 # 离线（秒级）
+    %PY% scripts\v2\质检\研报质检.py                 # 离线判据 + R9b 抽样真核（6 篇，~6s）
     %PY% scripts\v2\质检\研报质检.py --json
     %PY% scripts\v2\质检\研报质检.py --online --limit 3
-    %PY% scripts\v2\质检\研报质检.py --self-test     # 只跑纯函数自检
+    %PY% scripts\v2\质检\研报质检.py --r9-all        # R9b 全量真核（106 篇，~2-3 分钟）
+    %PY% scripts\v2\质检\研报质检.py --r9-skip       # 跳过 R9b（会留一条 WARN，别当通过）
+    %PY% scripts\v2\质检\研报质检.py --self-test     # 只跑纯函数自检（含 R9 牙口 6 例）
 
 契约：--json → {"verdict":"PASS|WARN|FAIL","checks":[...],"failed":N,"notes":[...]}；FAIL → rc=1。
 """
@@ -33,9 +41,10 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:                                             # noqa: BLE001
         pass
 
-_KNOWN_FLAGS = ("--json", "--html", "--online", "--limit", "--days", "--self-test", "--no-color", "--top")
+_KNOWN_FLAGS = ("--json", "--html", "--online", "--limit", "--days", "--self-test", "--no-color",
+                "--top", "--r9-limit", "--r9-all", "--r9-skip")
 _KNOWN_SWITCHES = ()
-_VALUE_FLAGS = ("--limit", "--days", "--top")
+_VALUE_FLAGS = ("--limit", "--days", "--top", "--r9-limit")
 
 import hashlib                                                  # noqa: E402
 import json                                                     # noqa: E402
@@ -48,9 +57,16 @@ from pathlib import Path                                        # noqa: E402
 
 import pandas as pd                                             # noqa: E402
 
-sys.path.insert(0, r"E:\A-data\scripts\v2")
-sys.path.insert(0, r"E:\A-data\scripts\v2\落地")
+# 🔴 盘符**一个字面量都不许写**（AGENTS 硬约束 3b：路径单一来源 = `路径.py`；
+#    门禁「跨盘一致性」D1 就是抓这个）。原先这里（以及 r8_online / R9 里）各抄了一处
+#    绝对路径字面量，2026-11-05 R9 那处让 D1 从基线 4 涨到 5 判红。
+#    现在全部由 `__file__` 派生（渲染出来仍是绝对路径，值不再写死；D1 计数更紧）。
+_V2_DIR = Path(__file__).resolve().parent.parent              # scripts\v2
+_LAND_DIR = _V2_DIR / "落地"                                   # scripts\v2\落地
+sys.path.insert(0, str(_V2_DIR))
+sys.path.insert(0, str(_LAND_DIR))
 from lakedb import lake_attach                                   # noqa: E402
+from 路径 import ROOT as _ROOT                                   # noqa: E402
 import 研报规则 as R                                             # noqa: E402
 import 研报汇总 as SUM                                           # noqa: E402
 
@@ -358,7 +374,7 @@ def r6_rules(rep):
 
 def r7_registry(con, rep):
     """三处注册表同构（**路径级**核对，漏一处各有静默后果）。"""
-    root = Path(r"E:\A-data")
+    root = _ROOT                    # 盘符唯一来源 = `路径.py`（D1：这里原来是盘符字面量）
     py = (root / "scripts" / "v2" / "lakedb.py").read_text(encoding="utf-8", errors="ignore")
     rs_main = (root / "scripts" / "md_tools" / "src" / "main.rs").read_text(encoding="utf-8", errors="ignore")
     rs_bak = (root / "scripts" / "md_tools" / "src" / "backup.rs").read_text(encoding="utf-8", errors="ignore")
@@ -378,7 +394,7 @@ def r8_online(con, rep, limit=3):
     if not rows:
         rep.add("R8 抽样对拍（--online）", False, "无可抽样条目")
         return
-    sys.path.insert(0, r"E:\A-data\scripts\v2\落地")
+    sys.path.insert(0, str(_LAND_DIR))          # 由 `__file__` 派生（D1：不许写盘符字面量）
     import 研报日更 as LAND
     import difflib
     bad, warn = [], []
@@ -405,6 +421,144 @@ def r8_online(con, rep, limit=3):
             "不一致 %s" % "；".join(bad[:5]) if bad else ("%d 篇逐字符相同" % (len(rows) - len(warn))))
     if warn:
         rep.add("R8 源侧文件变动（WARN 级）", True, "；".join(warn[:5]), warn=True)
+
+
+# ---------------------------------------------------------------- R9 `empty` 的证据门槛
+#
+# 🔴 2026-11-05（DEF-20261103-08 收尾，判据**变严**）：
+#   `研报日更.py` 判 `empty` 只看"抽出的正文 < 50 字" ⇒ **不校验页数/体量** ⇒
+#   理论上"抽取器坏了（PDF 明明有文本层却抽不出来）"会被静默记成 `empty`：
+#   正文永久缺、`status` 却是"正常的空"、没有任何判据会红。
+#   ⇒ 本判据给 `empty` 定一个**证据门槛**，口径与
+#     `工作区\研报补漏_20261105\证据\扫描件清单_复核_20261105.md` 一致：
+#       ① 响应是 `%PDF-` 且能打开；② 抽出**非空白字符 = 0**；③ 体量 ≥ 100 KB；④ 页数 ≥ 1。
+#     缺一 ⇒ **不许记 empty**（应记 `fail`：可见、可重试）。
+#   两档：
+#     · **离线结构（全量，每次跑）**：`engine` 非空 + `md_pages ≥ 1` + `md_chars > 0`
+#       —— 抓"连页数都没记/占位正文都没写"的形态（便宜、无网络）；
+#     · **联网真核（抽样 `R9_SAMPLE` 条，默认开）**：重取 PDF 逐条核 ①②③④
+#       —— 这才是"抽取器坏了"的唯一直接证据。取不到样本 ⇒ WARN（不是 FAIL：网络/
+#       挑战页不是数据缺陷），但**必须报出来**（不许静默当成通过）。
+#   ⚠️ 默认开是刻意的：只挂 `--online` 的判据等于"没人跑"（本仓栽过四次的坑）。
+R9_MIN_PDF_BYTES = 100_000
+R9_SAMPLE = 6
+
+
+def _fmt_bytes(n: int) -> str:
+    """`1,415,753 B` → `1.4 MB`（人读；判据细节要能一眼看出量级）。"""
+    n = float(n)
+    if n >= 1 << 20:
+        return "%.1f MB" % (n / (1 << 20))
+    if n >= 1 << 10:
+        return "%.0f KB" % (n / (1 << 10))
+    return "%d B" % int(n)
+
+
+def r9_verdict(is_pdf: bool, pages: int, text_chars: int, pdf_bytes: int) -> tuple:
+    """**纯函数**：一条 `empty` 是否"够格"叫 empty（= 真扫描件）。→ `(ok, 为什么)`。
+
+    口径见本节抬头。这是本判据的**牙口**，`--self-test` 直接喂构造数据（不联网）。
+    """
+    if not is_pdf:
+        return False, "不是 %PDF-（或打不开）"
+    if int(pages) < 1:
+        return False, "页数 %d < 1（连页数都没有 ⇒ 更像抽取失败）" % int(pages)
+    if int(text_chars) > 0:
+        return False, ("抽出 %d 个非空白字符却记了 empty ⇒ 有文本层，"
+                       "抽取器/判定不一致（正文被静默丢了）" % int(text_chars))
+    if int(pdf_bytes) < R9_MIN_PDF_BYTES:
+        return False, ("体量 %d B < %d B ⇒ 更像空壳/截断/抽取失败，不像图片型扫描件"
+                       % (int(pdf_bytes), R9_MIN_PDF_BYTES))
+    return True, "扫描件（%d 页 / 0 字符 / %d B）" % (int(pages), int(pdf_bytes))
+
+
+def r9_empty_evidence(con, rep, *, limit=R9_SAMPLE, deep=True):
+    """R9：`empty` 行的证据门槛（离线结构全量 + 联网真核抽样）。"""
+    n_empty = q1(con, "SELECT count(*) FROM rep_md_index WHERE status = 'empty'")[0]
+    if not n_empty:
+        rep.add("R9 empty 证据门槛", True, "无 empty 行（无从判起，不是通过 —— 但也没有对象）")
+        return
+    # ── ① 离线结构（全量）──────────────────────────────────────────────────────
+    bad_struct = q1(con, """SELECT count(*) FROM rep_md_index
+                            WHERE status = 'empty'
+                              AND (engine IS NULL OR engine = ''
+                                   OR md_pages IS NULL OR md_pages < 1
+                                   OR md_chars IS NULL OR md_chars <= 0)""")[0]
+    ex_struct = [r[0] for r in con.execute(
+        """SELECT rep_id FROM rep_md_index WHERE status = 'empty'
+             AND (engine IS NULL OR engine = ''
+                  OR md_pages IS NULL OR md_pages < 1
+                  OR md_chars IS NULL OR md_chars <= 0) LIMIT 5""").fetchall()]
+    rep.add("R9a empty 结构完备（全量 %d 条）" % n_empty, bad_struct == 0,
+            ("%d 条缺 engine/页数/占位正文：%s" % (bad_struct, ex_struct)) if bad_struct
+            else "engine/页数/占位正文齐备（%d 条）" % n_empty)
+    # ── ② 联网真核（抽样）────────────────────────────────────────────────────────
+    if not deep:
+        rep.add("R9b empty 真核（已跳过）", True, "本次 --r9-skip ⇒ **未做真核**（别当通过）", warn=True)
+        return
+    rows = con.execute("""SELECT rep_id, CAST(pub_date AS VARCHAR), md_pages
+                          FROM rep_md_index WHERE status = 'empty'
+                          ORDER BY pub_date DESC, rep_id LIMIT ?""", [limit]).fetchall()
+    sys.path.insert(0, str(_LAND_DIR))          # 由 `__file__` 派生（D1：不许写盘符字面量）
+    import 研报日更 as LAND
+    bad, unverified, okinfo = [], [], []
+    for rid, day, pages_db in rows:
+        try:
+            LAND.throttle(LAND.TH["pdf"])
+            body = LAND.fetch_pdf(rid)
+        except Exception as e:                                        # noqa: BLE001
+            unverified.append("%s(%s) 取不到：%s" % (rid, day, str(e)[:60]))
+            continue
+        is_pdf = body[:5] == b"%PDF-"
+        try:
+            text, pages, _engine = LAND.pdf_to_text(body) if is_pdf else ("", 0, "")
+        except Exception as e:                                        # noqa: BLE001
+            bad.append("%s(%s) pdf_to_text 崩：%s" % (rid, day, str(e)[:60]))
+            continue
+        ok, why = r9_verdict(is_pdf, pages, len((text or "").strip()), len(body))
+        if not ok:
+            bad.append("%s(%s) %s" % (rid, day, why))
+        else:
+            okinfo.append((int(pages), len(body)))
+    if bad:
+        detail = "**%d 条不够格叫 empty**：%s" % (len(bad), "；".join(bad[:5]))
+    elif okinfo:
+        _p = [x[0] for x in okinfo]
+        _b = [x[1] for x in okinfo]
+        detail = ("%d 条实测为扫描件（页数 %d~%d / 抽出 0 字符 / 体量 %s~%s）"
+                  % (len(okinfo), min(_p), max(_p), _fmt_bytes(min(_b)), _fmt_bytes(max(_b))))
+    else:
+        detail = "0 条核成（全部取不到样本）"
+    rep.add("R9b empty 真核（抽样 %d/%d）" % (len(rows), n_empty), not bad,
+            detail + (("；另 %d 条取不到样本（未核）" % len(unverified)) if unverified else ""))
+    if unverified:
+        rep.add("R9b empty 未核验（WARN 级）", True,
+                "%d 条取不到样本 ⇒ **未核**（不是通过）：%s" % (len(unverified), "；".join(unverified[:4])),
+                warn=True)
+
+
+def _self_test_r9() -> list:
+    """R9 牙口（**纯函数**，不联网）：能变红的负例三条 + 正例两条。
+
+    负例化身：把 `r9_verdict` 的体量门槛删掉 ⇒ ③ 立刻红；把 pages<1 判据删掉 ⇒ ② 红；
+    把 text_chars>0 判据删掉 ⇒ ① 红（那正是"抽取器坏了被记成 empty"这一形态）。
+    """
+    fails = []
+    cases = [
+        # (is_pdf, pages, text_chars, pdf_bytes) → 期望 ok, 说明
+        ((True, 1, 0, 1_415_753), True, "真扫描件（1.4MB / 1 页 / 0 字符）⇒ 够格"),
+        ((True, 3, 0, 4_110_105), True, "真扫描件（4.1MB / 3 页 / 0 字符）⇒ 够格"),
+        ((True, 1, 800, 1_415_753), False,
+         "**抽出 800 字符却记 empty** ⇒ 不许（有文本层，正文被静默丢了）"),
+        ((True, 0, 0, 1_415_753), False, "页数 0 ⇒ 不许（更像抽取失败）"),
+        ((True, 1, 0, 5_000), False, "体量 5KB ⇒ 不许（空壳/截断，不像扫描件）"),
+        ((False, 1, 0, 1_200_000), False, "不是 %PDF- ⇒ 不许"),
+    ]
+    for args, want, why in cases:
+        got, _ = r9_verdict(*args)
+        if got != want:
+            fails.append("R9 牙口 %s → %s（期望 %s，%s）" % (args, got, want, why))
+    return fails
 
 
 def cmd_self_test() -> int:
@@ -441,7 +595,14 @@ def cmd_self_test() -> int:
         for f in r5f:
             print("  -", f)
         return 1
-    print("研报质检 self-test: PASS（口径自检 + 表清单一致 + R4 牙口命中 1/3 + R5 三态 7 例）")
+    r9f = _self_test_r9()
+    if r9f:
+        print("研报质检 self-test: FAIL（R9 empty 牙口）")
+        for f in r9f:
+            print("  -", f)
+        return 1
+    print("研报质检 self-test: PASS（口径自检 + 表清单一致 + R4 牙口命中 1/3 + R5 三态 7 例"
+          " + R9 empty 牙口 6 例）")
     return 0
 
 
@@ -508,11 +669,18 @@ def main(argv) -> int:
     ap.add_argument("--top", type=int, default=10)
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--no-color", action="store_true")
+    # R9（2026-11-05）：empty 证据门槛的联网真核抽样控制
+    ap.add_argument("--r9-limit", type=int, default=R9_SAMPLE)
+    ap.add_argument("--r9-all", action="store_true")
+    ap.add_argument("--r9-skip", action="store_true")
     args, _u = ap.parse_known_args(argv)
     if args.self_test:
         return cmd_self_test()
     if args.limit < 1 or args.days < 1:
         print("bad_args: --limit/--days 需 >= 1", file=sys.stderr)
+        return 2
+    if args.r9_limit < 0:
+        print("bad_args: --r9-limit 需 >= 0", file=sys.stderr)
         return 2
     t0 = time.time()
     rep = Report()
@@ -526,6 +694,11 @@ def main(argv) -> int:
         r5_derived(con, rep, args.days)
         r6_rules(rep)
         r7_registry(con, rep)
+        # R9（2026-11-05）：empty 的证据门槛（离线全量 + 联网真核抽样）
+        _r9_n = q1(con, "SELECT count(*) FROM rep_md_index WHERE status = 'empty'")[0]
+        r9_empty_evidence(con, rep,
+                          limit=(_r9_n if args.r9_all else args.r9_limit),
+                          deep=not args.r9_skip)
         if args.online:
             r8_online(con, rep, args.limit)
         emit(args.json, rep, t0)

@@ -38,6 +38,7 @@ r"""影响面：改动路径 → 该跑哪些门禁域（`门禁.py --affect` �
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import subprocess
 import sys
@@ -81,6 +82,35 @@ def _carrier(gate) -> str:
         return ""
 
 
+def input_matches(p: str, pre: str) -> bool:
+    r"""`p` 是否落在输入面 `pre` 下。**三条语义**（非通配的两条 2026-10-30 起就在用，**一个字没变**）：
+
+      · 精确：`p == pre`；
+      · 前缀（**目录边界**）：`p.startswith(pre + "/")`；
+      · **通配**（`pre` 含 `*`/`?`；2026-11-05 加）：目录部分**逐字相等**、文件名部分按
+        `fnmatch` 比 ⇒ `*` **不许跨目录**（`落地/研报*.py` 不命中 `落地/sub/研报x.py`）。
+
+    🔴 为什么必须有通配（DEF-20261103-08 那条的**结构性根因**）：
+      `DOMAIN_INPUTS` 里 8 条数据域输入面写的是 `scripts/v2/落地/研报` 这类**"文件名前缀"**，
+      而前缀语义要求**目录边界** ⇒ 它们**恒不命中**（`落地/` 下没有子目录）。
+      实测后果：改 `研报日更.py`（落地脚本本体）只命中 4 个域，**不含「研报域质检」**
+      —— 判据看着登记了、其实对最常见的改动场景**零保护**（静默失效）。
+      ⇒ 用 `落地/研报*.py` 表达"这个目录下所有 研报* 脚本"，新加文件自动覆盖，不必手抄清单。
+    ⚠️ 目录部分带通配（如 `落地/*/x.py`）退化成**整串** `fnmatch`（`*` 会跨目录）——
+      当前 `DOMAIN_INPUTS` 里没有这种写法；要用必须自己承担"跨目录误命中"的代价。
+    """
+    if not pre:
+        return False
+    if "*" in pre or "?" in pre:
+        head, _, tail = pre.rpartition("/")
+        if not head or "*" in head or "?" in head:
+            return fnmatch.fnmatchcase(p, pre)
+        if p.rsplit("/", 1)[0] != head:
+            return False
+        return fnmatch.fnmatchcase(p.rsplit("/", 1)[-1], tail)
+    return p == pre or p.startswith(pre + "/")
+
+
 def domains_for(paths, gates, inputs, shared, normalizer=norm_path):
     """→ `(命中的域名集合, 未登记的路径列表)`。纯函数（自检直接喂合成事实）。"""
     all_names = [g[0] for g in gates]
@@ -105,7 +135,7 @@ def domains_for(paths, gates, inputs, shared, normalizer=norm_path):
                 hit.add(name)
                 got = True
             for pre in inputs_n.get(name, ()):
-                if pre and (p == pre or p.startswith(pre + "/")):
+                if input_matches(p, pre):
                     hit.add(name)
                     got = True
         if not got:
@@ -274,6 +304,26 @@ def _self_test() -> int:
     chk("③ inputs 前缀 ⇒ 声明该输入面的域", h == {"B域"} and not u, (sorted(h), u))
     h, u = domains_for(["scripts/v2/某个没人登记的东西.py"], gates, inputs, shared)
     chk("④ 未登记 ⇒ 不猜、进 unmatched（fail-closed）", h == set() and len(u) == 1, (sorted(h), u))
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ⑤⑥⑦ **通配输入面**（2026-11-05 加；根因 = `DOMAIN_INPUTS` 的 8 条死前缀）
+    #   负例：把 `input_matches` 的通配分支删掉（退回"只认目录边界"）⇒ ⑤ 立刻红。
+    # ══════════════════════════════════════════════════════════════════════════
+    gates2 = gates + [("D域", ["scripts/v2/质检/d.py"], ".", "w", True)]
+    inputs2 = {**inputs, "D域": ["scripts/v2/落地/研报*.py"]}
+    h, u = domains_for(["scripts/v2/落地/研报日更.py"], gates2, inputs2, shared)
+    chk("⑤ 通配输入面 `落地/研报*.py` ⇒ 命中（死前缀 `落地/研报` 命中不了，这正是本单的病）",
+        h == {"D域"} and not u, (sorted(h), u))
+    h, u = domains_for(["scripts/v2/落地/研报/sub/研报x.py"], gates2, inputs2, shared)
+    chk("⑥ 通配的 `*` **不跨目录**：子目录里的同名文件不许被命中（否则影响面被放大）",
+        h == set() and len(u) == 1, (sorted(h), u))
+    h, u = domains_for(["scripts/v2/落地/公告日更.py"], gates2, inputs2, shared)
+    chk("⑦ 通配只认自己那段：`落地/公告日更.py` 不命中 `落地/研报*.py`（不误伤兄弟域）",
+        h == set() and len(u) == 1, (sorted(h), u))
+    # ⑧ 非通配条目的语义**一个字没变**（负例：`apps/strategy` 不许命中 `apps/strategyX/...`）
+    h, u = domains_for(["apps/strategyX/loader.py"], gates, inputs, shared)
+    chk("⑧ 非通配条目仍按**目录边界**匹配（`apps/strategy` 不命中 `apps/strategyX/...`）",
+        h == set() and len(u) == 1, (sorted(h), u))
 
     ok = sum(1 for _, c, _ in checks if c)
     print(f"【{COMMAND} 自检】{len(checks)} 例")

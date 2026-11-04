@@ -83,39 +83,213 @@ os.environ["TMP"] = os.environ["TEMP"] = os.environ["TMPDIR"] = _SAFE_TMP
 tempfile.tempdir = _SAFE_TMP
 
 
-def _sweep_safe_tmp(days: int = 7) -> int:
-    """回收 `_state\\tmp` 里**7 天前**的残留（2026-10-22）。
+def _is_reparse(p: Path) -> bool:
+    """junction / symlink 判定（`os.path.islink` 对 junction 返回 False，见「仓根洁净度」的教训）。
+
+    ⚠️ `_state\\tmp` 里理论上不该有 junction，但**一次误落就能让 `rmtree` 穿透到链接目标**
+    （`工作区\\回测runs` ⇒ `G:\\A-data_archive\\...` 的实体）。所以这里宁可不删，也不穿透。
+    """
+    try:
+        if os.path.islink(p):
+            return True
+        return bool(getattr(os.lstat(p), "st_reparse_tag", 0))
+    except OSError:
+        return False
+
+
+def _rm_entry(p: Path) -> None:
+    """删一个条目；**失败就抛**（🔴 DEF-20261103-15：`ignore_errors=True` 吞掉异常 + 照样 `n += 1`
+    就是"报已回收 29 个、一个都没删"的根因）。"""
+    import shutil
+
+    if p.is_dir() and not _is_reparse(p):
+        shutil.rmtree(p)                      # 逐层真删；失败抛 PermissionError / OSError
+    else:
+        p.unlink()
+
+
+def _err_kind(e: BaseException) -> str:
+    """失败归因（DEF-20261103-15 反方考量 ①：**"被占用"与"ACL 拒绝"要分开**）。
+
+    🔴 **顺序有意义**：Windows 的共享冲突（`WinError 32`）在本机实测也是 `PermissionError`
+    （`PermissionError: [WinError 32] 另一个程序正在使用此文件`）⇒ 必须先看 `winerror`，
+    否则"下次再清"会被误报成"要人管"，反之亦然。
+    """
+    if getattr(e, "winerror", None) in (32, 33):
+        return "in_use"                       # 别的进程还持着 ⇒ 下次再清，不需要人管
+    if isinstance(e, PermissionError):
+        return "acl_denied"                   # ACL 拒绝（实测 `_state\\tmp` 306 个 DIR 是这种）⇒ 要人管
+    return "other"
+
+
+def _sweep_tree(d: Path, days: float, *, deleter=None, now: float | None = None) -> dict:
+    """按年龄回收 `d` 的**一层**条目，并**如实记账**（DEF-20261103-15 的修复本体）。
+
+    三条口径（每条都对应一次事故）：
+
+    1. **只统计真删掉的**：删完**回读** `p.exists() is False` 才 `reclaimed += 1`；
+       `shutil.rmtree(ignore_errors=True)` **一律不用**（它让"删失败"与"删成功"长得一样）。
+    2. **失败要分因**：`in_use`（WinError 32，下次再清）/ `acl_denied`（PermissionError，要人管）
+       / `other`。计数与首个错误原因一起返回 ⇒ 调用方**必须**把失败数打出来。
+    3. **junction/symlink 不碰**：记 `skipped_reparse`（穿透会删掉链接目标的真身）。
+
+    `deleter` 是**自检注入点**（`_self_test` ⑪ 用它造一个"必然删不掉"的条目，
+    证明"删不掉 ⇒ 不计入已回收"）；生产路径恒为 `_rm_entry`。
+
+    返回：`{root, exists, scanned, young, older, reclaimed, failed, skipped_reparse,
+            reasons{in_use/acl_denied/other/stat_failed}, first_error}`。
+    `scanned == young + older`；`older == reclaimed + failed + skipped_reparse`
+    —— 这两个恒等式就是"账要平"的判据（自检 ⑪ 逐条断言）。
+    """
+    out: dict = {"root": str(d), "exists": d.is_dir(), "scanned": 0, "young": 0,
+                 "older": 0, "reclaimed": 0, "failed": 0, "skipped_reparse": 0,
+                 "reasons": {}, "first_error": None, "error": None}
+    if not out["exists"]:
+        return out
+    try:
+        entries = list(d.iterdir())
+    except OSError as e:
+        out["error"] = f"{type(e).__name__}: {e}"      # 读不到 ≠ 没残留（调用方要当失败报）
+        return out
+
+    def _bump(kind: str, p: Path, e: BaseException) -> None:
+        out["failed"] += 1
+        out["reasons"][kind] = out["reasons"].get(kind, 0) + 1
+        if out["first_error"] is None:
+            out["first_error"] = f"{kind}: {type(e).__name__}: {e}"[:300]
+
+    cutoff = (time.time() if now is None else now) - float(days) * 86400
+    for p in entries:
+        out["scanned"] += 1
+        try:
+            if p.stat().st_mtime > cutoff:
+                out["young"] += 1
+                continue
+        except OSError as e:                            # stat 都读不到：那是"旧不旧都不知道"
+            out["older"] += 1
+            _bump("stat_failed", p, e)
+            continue
+        out["older"] += 1
+        if _is_reparse(p):
+            out["skipped_reparse"] += 1
+            continue
+        try:
+            (deleter or _rm_entry)(p)
+            if p.exists():                              # 🔴 回读：没真删掉就**不许**算已回收
+                raise OSError(f"删除后仍存在（被谁挡住了？）：{p}")
+        except OSError as e:
+            _bump(_err_kind(e), p, e)
+            continue
+        out["reclaimed"] += 1
+    return out
+
+
+def _sweep_selftest(days: float = 7) -> list:
+    """`_sweep_tree` 记账的**可证伪自证**（DEF-20261103-15 ③：「造一个删不掉的目录 ⇒ 不许计入已回收」）。
+
+    为什么放在这里（而不是 `--self-test` 里就完事）：`自检覆盖.py` 用「脚本名 in 命令串」判覆盖，
+    而 `门禁.py` 这个名字是 **`契约门禁.py` / `落地前门禁.py` 的子串** ⇒ 它被误判成 C1 已覆盖
+    （实测 `--self-test` 50 例**没有任何门禁域在跑**）。所以这里的自证**无条件**跟着
+    `_sweep_safe_tmp` 每次真跑，另有一份挂在 `_self_test` ⑪ 供 `--self-test` 手跑
+    （`磁盘水位.py --self-test` 会真跑一次 `门禁.py --self-test` 把它绑进聚合器）。
+
+    夹具（全在 `_state\\tmp` 下，跑完自清）：旧目录 / 旧文件 / **删不掉的旧目录** / 新目录。
+    注入的 `deleter` 对"删不掉的旧目录"抛 `PermissionError`（模拟 ACL 拒绝/被占用），
+    断言：`reclaimed == 2`、`failed == 1`、`reasons == {"acl_denied": 1}`、新目录没被碰、
+    那个目录**仍在**。谁能把实现改回"`ignore_errors=True` + 无条件 `n += 1`"，前两条立刻红。
+    """
+    fails: list = []
+    base = Path(_SAFE_TMP) / f"_sweep_selftest_{os.getpid()}"
+    old_ts = time.time() - (days + 1) * 86400
+
+    def _mk(name: str, *, is_dir: bool = True, old: bool = True) -> Path:
+        p = base / name
+        if is_dir:
+            p.mkdir(parents=True, exist_ok=True)
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x")
+        if old:
+            os.utime(p, (old_ts, old_ts))
+        return p
+
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        ok_dir = _mk("ok_dir")
+        ok_file = _mk("ok_file.bin", is_dir=False)
+        bad_dir = _mk("bad_dir")
+        young = _mk("young_dir", old=False)
+
+        def _deleter(p: Path) -> None:
+            if p.name == "bad_dir":
+                raise PermissionError(13, "模拟 ACL 拒绝（Everyone DENY(DC)）", str(p))
+            _rm_entry(p)
+
+        st = _sweep_tree(base, days, deleter=_deleter)
+        if st["scanned"] != 4:
+            fails.append(f"⑪a 扫到 {st['scanned']} 项（期望 4）")
+        if st["young"] != 1:
+            fails.append(f"⑪b 新目录未受年龄保护：young={st['young']}（期望 1）")
+        if st["reclaimed"] != 2:
+            fails.append(f"⑪c 真删成功数 {st['reclaimed']}（期望 2：ok_dir + ok_file）"
+                         f" —— 改回 ignore_errors=True 会报 3")
+        if st["failed"] != 1:
+            fails.append(f"⑪d 删失败数 {st['failed']}（期望 1）—— 假绿就是把这里算进 reclaimed")
+        if st["reasons"].get("acl_denied") != 1:
+            fails.append(f"⑪e 失败归因 {st['reasons']}（期望 acl_denied=1）")
+        if st["older"] != st["reclaimed"] + st["failed"] + st["skipped_reparse"]:
+            fails.append(f"⑪f 账不平：older={st['older']} ≠ reclaimed+failed+reparse")
+        if not bad_dir.exists():
+            fails.append("⑪g 删不掉的目录竟然消失了（夹具本身坏了）")
+        if not young.exists():
+            fails.append("⑪h 7 天内的新目录被删了（年龄保护失效）")
+        # ⑪i 真·Windows 失败路径：本进程持有句柄 ⇒ 真删除必抛（不需 ACL，可重复）
+        #     `now` 推后 ⇒ cutoff 落在将来 ⇒ 夹具里每一项都算"旧"，与 mtime 无关（不靠 utime 造年龄）
+        held = base / "held_dir"
+        (held / "sub").mkdir(parents=True, exist_ok=True)
+        (held / "sub" / "h.bin").write_bytes(b"x")
+        fh = open(str(held / "sub" / "h.bin"), "wb")
+        try:
+            st2 = _sweep_tree(held, days, now=time.time() + 30 * 86400)   # 真删，不注入
+        finally:
+            fh.close()
+        if st2["reclaimed"] != 0 or st2["failed"] < 1:
+            fails.append(f"⑪i 被占用的目录：reclaimed={st2['reclaimed']} / failed={st2['failed']}"
+                         f"（期望 0 / ≥1 —— 真删失败**不许**计入已回收）")
+        if not held.exists():
+            fails.append("⑪j 被占用的目录被强删了（会砸掉正在跑的任务）")
+    except Exception as e:                             # noqa: BLE001 —— 自证自身崩了也要说
+        fails.append(f"⑪ 自证夹具异常：{type(e).__name__}: {e}")
+    finally:
+        try:
+            import shutil as _sh
+            _sh.rmtree(base, ignore_errors=True)
+        except Exception:                              # noqa: BLE001
+            pass
+    return fails
+
+
+def _sweep_safe_tmp(days: int = 7) -> dict:
+    """回收 `_state\\tmp` 里**7 天前**的残留（2026-10-22；**2026-11-04 修假绿**）。
 
     为什么必须有：TMP 钉到 `_state\\tmp` 只是把"临时目录落仓根"换成"落兜底区"，
     而各域自检的 `mkdtemp()` 依然**只增不删**（实测 28 个脚本在用）⇒ 不回收就是
     把老板看到的那个问题搬个地方。这里在门禁启动时按**年龄**清，只动这一棵目录树，
     且阈值 7 天 ⇒ 不会碰到任何正在跑的任务的临时目录（本机最长任务 <1 天）。
     统计口径交给「仓根洁净度」域 R4（>200 项 / >500MB ⇒ WARN）看趋势。
-    """
-    import shutil
-    import time as _t
 
-    d = Path(_SAFE_TMP)
-    if not d.is_dir():
-        return 0
-    cutoff = _t.time() - days * 86400
-    n = 0
+    🔴 **2026-11-04（DEF-20261103-15）**：旧实现 `shutil.rmtree(p, ignore_errors=True)` 之后
+    照样 `n += 1` ⇒ 实测报「已回收 29 个」而**一个都没删**（`_state\\tmp` 的 306 个目录是
+    ACL 拒绝 `Everyone:(I)(CI)(DENY)(DC)`，当前用户根本不在 ACL 里）。现改为
+    `_sweep_tree()` 记账：**成功才 +1、失败单独计数并归因**，返回 dict（不再是 int）。
+    消费方**必须**把 `failed` 打出来（见 `main` 里的"已回收/失败"行），否则失败又变静默。
+    """
+    out = _sweep_tree(Path(_SAFE_TMP), days)
     try:
-        entries = list(d.iterdir())
-    except OSError:
-        return 0
-    for p in entries:
-        try:
-            if p.stat().st_mtime > cutoff:
-                continue
-            if p.is_dir():
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                p.unlink()
-            n += 1
-        except OSError:
-            continue
-    return n
+        out["selfcheck"] = _sweep_selftest(days)
+    except Exception as e:                             # noqa: BLE001 —— 自证不许挡住清理
+        out["selfcheck"] = [f"⑪ 自证没跑成：{type(e).__name__}: {e}"]
+    return out
 
 
 _swept = _sweep_safe_tmp()
@@ -1443,7 +1617,12 @@ DOMAIN_INPUTS: dict = {
     # 🔴 2026-10-30：夜间任务搬回 DSH schedule 后，**口径正本落 `.agents/prompts/*.md`**，
     #    判据（日更自动化体检 ④c/④d）读它、`schedule.json` 只是载体 ⇒ 这两类输入必须能触发本域，
     #    否则"改了任务书/判据却不跑该域 = 静默不验"（实测：--affect 对它们直接 rc=4 拒绝）。
-    "日更载体": ["scripts/v2/日更机械.py", "scripts/v2/质检/日更自动化体检.py", ".agents/prompts"],
+    "日更载体": ["scripts/v2/日更机械.py", "scripts/v2/质检/日更自动化体检.py", ".agents/prompts",
+              # 🔴 2026-11-04：`.agents/docs/日更编排.md` 是本域的**口径正本**（任务登记表 §2.1 被 ⑪ 直接解析，
+              #    ④c/④d/④e/④f 的判据说明也写在它里面），此前没登记输入面 ⇒ 改它之后
+              #    `--affect .agents/docs/日更编排.md` 直接 fail-closed（rc=4），只能靠人记得手跑 `--only`。
+              #    （实测：2026-11-04 幕僚化改造，改完任务书 + 该文档后 `--affect` 被拒。）
+              ".agents/docs/日更编排.md"],
     # 🔴 2026-10-30：**技能库是「技能体检」的输入面**，载体（技能体检.py）推不出来 ⇒
     #    改技能后 `--affect .agents/skills/xxx/SKILL.md` 此前直接 rc=4（未登记），只能改用 `--sec`。
     #    登记后：改任何技能 ⇒ 命中「技能体检」域（外加 `--sec` 里的文本完整性/必驻层等仍要自己跑）。
@@ -1469,7 +1648,12 @@ DOMAIN_INPUTS: dict = {
               #    实测 `--affect .agents/docs/回测产物规范.md` / `交易复盘口径.md` 直接 fail-closed
               #    （"3 条改动路径没有任何域登记输入面"）。这两份文档规定 run 产物怎么读、回合层怎么算，
               #    改它们等于改契约 ⇒ 登记到本域（同 交易口径统一.md 的理由）。
-              ".agents/docs/回测产物规范.md", ".agents/docs/交易复盘口径.md"],
+              ".agents/docs/回测产物规范.md", ".agents/docs/交易复盘口径.md",
+              # 🔴 2026-11-04（REQ-20261104-02）：`.agents/docs/策略研发方法论.md` 是**研发口径正本**
+              #    （§4.5「杠杆与仓位实验的默认框架」= 老板 2026-11-04 定的「保证金→杠杆→名义」顺序，
+              #    以及"禁止把名义不变当默认探索框架"）⇒ 改它等于改研发契约，必须触发本域复核。
+              #    实测：未登记时 `--affect .agents/docs/策略研发方法论.md` 直接 fail-closed（rc=4）。
+              ".agents/docs/策略研发方法论.md"],
     "实盘测试（快档）": ["apps/live"],
     "加密实盘测试（快档）": ["apps/live_crypto"],
     "加密容器健康（live_core）": ["apps/live_core"],
@@ -1512,7 +1696,10 @@ DOMAIN_INPUTS: dict = {
     "因子组合层": ["scripts/md_tools/src/alpha"],
     "落地脚本回归": ["scripts/v2/落地"],
     "落地前门禁": ["scripts/v2/落地"],
-    "加密取数回归": ["scripts/v2/_cryptosrc.py", "scripts/v2/落地/加密日更.py"],
+    # 🔴 2026-11-05：`_visionsrc.py`（加密 vision 取数助手，`加密日更.py`/`加密静态站补数.py`
+    #    共用）此前没登记 ⇒ 改它不触发任何加密域。与 `_cryptosrc.py` 同一类，一起补。
+    "加密取数回归": ["scripts/v2/_cryptosrc.py", "scripts/v2/_visionsrc.py",
+                "scripts/v2/落地/加密日更.py"],
     "知识库检索域": [str(ROOT.parent / "投资知识库")],
     # ── meta/struct：读「门禁.py 自身」的元判据（编排器变了 ⇒ 它们必须复核）
     "门禁可信度": ["scripts/v2/质检/门禁.py"],
@@ -1528,7 +1715,9 @@ DOMAIN_INPUTS: dict = {
              #    此前没登记输入面 ⇒ 本轮修它的短 id 匹配时 `--affect` 直接 fail-closed
              #    （「1 条改动路径没有任何域登记输入面」），只能手工指定 --only。
              #    登记后：改 回看.py ⇒ 必跑「复盘域」（与 10-31 给 复盘域 补登记同一形态）。
-             "scripts/v2/回看.py"],
+             # 🔴 2026-11-05：`_dsh解码.py` 是 `回看.py` 的依赖（DSH 会话原文解码）——
+             #    改它同样必须重跑「复盘域」，否则"回看能不能读原文"这件事没人验。
+             "scripts/v2/回看.py", "scripts/v2/_dsh解码.py"],
     # 🔴 2026-11-01：**「陷阱台账」此前没有输入面登记** —— 实测改陷阱全集正本
     #    `.agents/docs/已知陷阱.md` 后 `--affect` 直接 fail-closed：「1 条改动路径没有任何域登记输入面」。
     #    登记后：改陷阱文档 / 侧车索引 ⇒ 必跑「陷阱台账」域（与上面 `复盘域` 同一类补登记）。
@@ -1538,19 +1727,38 @@ DOMAIN_INPUTS: dict = {
     #    登记后：改缺陷单库载体 ⇒ 必跑「缺陷单域」（D1~D7）。
     "缺陷单域": ["scripts/v2/缺陷单.py", "工作区/缺陷单"],
     # ── data：落地脚本 + 三层目录（库/事实层/原始层）
-    "加密域质检": ["scripts/v2/落地/加密", f"{_F}/crypto",
+    # 🔴 2026-11-05（Lead 授权；根因 = 本单 DEF-20261103-08 的"死前缀"）：
+    #    下面这些输入面原来写的是 `scripts/v2/落地/研报` 这类**"文件名前缀"**，而
+    #    `影响面.domains_for` 的前缀语义要求**目录边界**（`p == pre or p.startswith(pre + "/")`）
+    #    —— 而 `scripts/v2/落地/` 下**没有任何子目录**（`ls` 实证，见
+    #    `工作区\编排重整_20261105\修复报告.md` §6.3）⇒ 这 8 条**恒不命中**：
+    #    改"落地脚本本体"（最常见的改动）**不会触发**该域质检 = 判据静默失效。
+    #    ⇒ 改成**通配**（`影响面.input_matches` 2026-11-05 新增的第三条语义：目录部分逐字相等、
+    #      文件名部分 fnmatch，`*` **不许跨目录**）—— 新加 `落地/研报xxx.py` 自动覆盖，不必手抄清单。
+    #    判据 = `影响面.py --self-test` ⑤⑥⑦（打回"只认目录边界" ⇒ ⑤ 当场红）
+    #      + 修前/修后命中域对照（`工作区\编排重整_20261105\_对照_影响面补漏.py --diff`）。
+    "加密域质检": ["scripts/v2/落地/加密*.py", f"{_F}/crypto",
                 f"{_E}/ducklake_crypto_v2"],
     "加密事实层": ["scripts/v2/落地/加密事实层.py", f"{_F}/crypto"],
     "加密重建对拍": ["scripts/v2/落地/加密重建.py", f"{_E}/ducklake_crypto_v2"],
-    "原始层质检": ["scripts/v2/原始层", _D],
-    "公告域质检": ["scripts/v2/落地/公告", f"{_E}/ducklake_ann"],
-    "研报域质检": ["scripts/v2/落地/研报", f"{_E}/ducklake_rep"],
-    "期货域质检": ["scripts/v2/落地/期货", "scripts/v2/期货规则.py", f"{_E}/ducklake_fut"],
-    "ETF 域质检": ["scripts/v2/落地/ETF", f"{_F}/etf"],
+    "原始层质检": ["scripts/v2/原始层*.py", _D],
+    # 🔴 2026-11-05：`公告规则.py` 是**共用规则源**（`公告日更.py` / `公告事件派生.py` /
+    #    `公告质检.py` 三处 import）⇒ 与研报同一种病，一起补登记。
+    "公告域质检": ["scripts/v2/落地/公告*.py", "scripts/v2/公告规则.py", f"{_E}/ducklake_ann"],
+    # 🔴 2026-11-05（Lead 转来，研报单 DEF-20261103-08 挖出）：`研报规则.py` 是**共用规则源**
+    #    （`研报日更.py` / `研报汇总.py` / `研报质检.py` 三处 import 同一份），此前**没登记**
+    #    ⇒ 改规则源时 `--affect` 只命中 4 个域、**不含「研报域质检」** = 改了判据却没人验。
+    #    对照组「期货域质检」是**包含** `期货规则.py` 的（同一模式一边实现一边漏）。
+    #    判据：`--dry-run --affect scripts/v2/研报规则.py` 必须命中「研报域质检」。
+    "研报域质检": ["scripts/v2/落地/研报*.py", "scripts/v2/研报规则.py", f"{_E}/ducklake_rep"],
+    # 🔴 2026-11-05：`_futsrc.py`（期货取数助手，`期货日更.py`/`期货规则.py` 共用）此前没登记。
+    "期货域质检": ["scripts/v2/落地/期货*.py", "scripts/v2/期货规则.py",
+               "scripts/v2/_futsrc.py", f"{_E}/ducklake_fut"],
+    "ETF 域质检": ["scripts/v2/落地/ETF*.py", f"{_F}/etf"],
     "东财域质检": ["scripts/v2/落地/东财落地.py", f"{_E}/ducklake_fin"],
-    "池库体检": ["scripts/v2/落地/中证", f"{_E}/ducklake_pools"],
-    "财务质检（PIT 事件表）": ["scripts/v2/落地/财务", f"{_E}/ducklake_fin"],
-    "财务可重建性": ["scripts/v2/落地/财务", f"{_E}/ducklake_fin"],
+    "池库体检": ["scripts/v2/落地/中证*.py", f"{_E}/ducklake_pools"],
+    "财务质检（PIT 事件表）": ["scripts/v2/落地/财务*.py", f"{_E}/ducklake_fin"],
+    "财务可重建性": ["scripts/v2/落地/财务*.py", f"{_E}/ducklake_fin"],
     "业务层重建": ["scripts/v2/落地", f"{_E}/ducklake"],
     "数据层质检 T1~T10": [_F, f"{_E}/ducklake"],
     "内容指纹": [_F, f"{_E}/ducklake"],
@@ -1816,6 +2024,55 @@ def _self_test(verbose: bool = False) -> list:
     _r, _v, _w, _s, _n = decide_verdict(0, {}, False, False, env_ok=True)
     chk("⑧c rc=0 + ok=true ⇒ 不标 WARN（零变化）", _w is False and _v == "PASS", (_r, _v, _w))
 
+    # ⑪ `_state\tmp` 回收**记账**（2026-11-04，DEF-20261103-15）——
+    #    这组就是"能变红的回归"：谁能把 `_sweep_tree` 改回
+    #    `shutil.rmtree(ignore_errors=True)` + 无条件 `reclaimed += 1`，
+    #    ⑪c/⑪d（真删成功数 / 删失败数）立刻红；谁能把 junction 保护摘掉，⑪k 红。
+    #    ⚠️ 为什么不用真 ACL 夹具造"删不掉"：**本机实测**（2026-11-04）
+    #    对自己名下目录 `icacls /deny <user>:(DC)` 之后 `rmtree` 仍能删成功（DC 只拦子项），
+    #    真正删不掉的是 `Everyone:(I)(CI)(DENY)(DC)` + 非属主的 306 个历史目录 ——
+    #    那种夹具不可重复造 ⇒ 用**注入 deleter**（确定性）+ **本进程持句柄**（真 Windows 失败路径）。
+    _sf = _sweep_selftest()
+    for _msg in _sf:
+        chk("⑪ " + _msg, False, _msg)
+    chk("⑪ 回收记账自证（真删成功才计数 / 失败归因 / 账要平 / 被占用的不强删 / junction 不穿透）",
+        not _sf, "见上 ⚠️ 明细")
+    # ⑪k junction 保护：junction 一律不删（穿透会删掉 G 盘归档实体）
+    #     夹具：`sweep_zone\link` → `target\`（目标在**扫描区外**）。
+    #     `now` 推后 ⇒ 两个条目都算"旧" ⇒ junction 若被穿透，`target\keep.bin` 会消失。
+    _jbase = Path(_SAFE_TMP) / f"_sweep_junction_{os.getpid()}"
+    try:
+        _zone = _jbase / "sweep_zone"
+        _tgt = _jbase / "target"
+        _zone.mkdir(parents=True, exist_ok=True)
+        _tgt.mkdir(parents=True, exist_ok=True)
+        (_tgt / "keep.bin").write_bytes(b"x")
+        _link = _zone / "link"
+        _made = False
+        try:                                        # Windows 建 junction；失败就跳过（不算红）
+            import _winapi                          # noqa: PLC0415
+            _winapi.CreateJunction(str(_tgt), str(_link))
+            _made = True
+        except Exception:                           # noqa: BLE001
+            _made = False
+        if _made:
+            _st = _sweep_tree(_zone, 7, now=time.time() + 30 * 86400)
+            chk("⑪k junction 不计入回收、也没被穿透（`skipped_reparse`，目标文件仍在）",
+                _st["skipped_reparse"] == 1 and _st["reclaimed"] == 0 and _st["failed"] == 0
+                and (_tgt / "keep.bin").is_file(),
+                (_st["skipped_reparse"], _st["reclaimed"], _st["failed"],
+                 (_tgt / "keep.bin").is_file()))
+        else:
+            chk("⑪k junction 保护（本机建不出 junction ⇒ 本项未验，不是通过）", True,
+                "SKIP：CreateJunction 不可用")
+    except Exception as _e:                         # noqa: BLE001
+        chk("⑪k junction 保护夹具异常", False, f"{type(_e).__name__}: {_e}")
+    finally:
+        try:
+            import shutil as _shj
+            _shj.rmtree(_jbase, ignore_errors=True)
+        except Exception:                           # noqa: BLE001
+            pass
     if verbose:
         print(f"【门禁 判据自证】{total[0]} 例，失败 {len(fails)} 例")
     return fails
@@ -2538,8 +2795,22 @@ def main() -> int:
     if _busy:
         print("⚠️ 并发写方提示：机械层有活着的写者 —— 某些域的红可能是**时序假象**，"
               "请先复跑该域再下结论（写方：%s）" % "；".join(_busy[:5]))
-    if _swept:
-        print(f"（已回收 _state\\tmp 里 7 天前的临时残留 {_swept} 个 —— 见 `_sweep_safe_tmp`）")
+    # 🔴 2026-11-04（DEF-20261103-15）：这行是"回收计数"的唯一出口 ⇒ **失败必须同屏**。
+    #    旧文案「已回收 N 个」在 29 个全删不掉的时候照样打 ⇒ 人以为清干净了（假绿模板）。
+    if _swept.get("error"):
+        print(f"⚠️ `_state\\tmp` 回收**没跑成**：{_swept['error']} —— 读不到 ≠ 没残留"
+              f"（见 `_sweep_safe_tmp`）")
+    elif _swept.get("reclaimed") or _swept.get("failed") or _swept.get("skipped_reparse"):
+        _r = _swept
+        print(f"（`_state\\tmp` 7 天前残留 {_r['older']} 个：**回收 {_r['reclaimed']} 个** / "
+              f"**失败 {_r['failed']} 个**{('：' + '、'.join(f'{k}={v}' for k, v in sorted(_r['reasons'].items()))) if _r['reasons'] else ''}"
+              f"{(' / 跳过 junction ' + str(_r['skipped_reparse']) + ' 个') if _r.get('skipped_reparse') else ''}"
+              f" —— 见 `_sweep_safe_tmp`）")
+        if _r["failed"]:
+            print(f"  ⚠ 删不掉的 {_r['failed']} 个留在 `_state\\tmp`（首个原因：{_r['first_error']}）"
+                  f" ⇒ 空间**不可审计也不可回收**，处置见 `磁盘水位.py` 的 `_state\\tmp` 行（需人清 ACL）")
+    for _sc in (_swept.get("selfcheck") or []):
+        print(f"  ✗ **清理计数自证失败**：{_sc}")
 
     rows, warned, failed = [], [], []
     partial: list = []

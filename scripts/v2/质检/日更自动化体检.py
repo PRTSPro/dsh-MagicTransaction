@@ -50,14 +50,37 @@ BOARD = pathlib.Path(os.environ.get("USERPROFILE", "")) / ".dsh" / "task-board" 
 
 #: **夜间/无人值守卡**（按 title 前缀认）—— ④c「夜间不阻塞」判据的作用域（老板 2026-10-26 令）。
 #: 这两张卡都在半夜跑（02:10 / 03:00），**不许**用 `ask_user_question` 等人回话。
-NIGHT_CARDS = ("A-data 每日复盘", "A-data 每日数据库质检")
+#:
+#: 🔴 2026-11-04（老板令：02:10 轮改幕僚版，卡由 Lead 重建并**改名**）：
+#: 旧前缀 `A-data 每日数据库质检` 随旧卡一起退役 ⇒ 新卡 `数据层夜间运维检查（幕僚轮）`。
+#: **不改会怎样（实测过的盲区）**：④c/④d/④d-2/④e 全按 title 前缀圈作用域，
+#: 名字对不上 ⇒ **新卡与它的任务书一条判据都不覆盖**（新卡就算丢了「禁止 ask_user_question」也没人发现）。
+#: 锚点按老板要求**精确到整词**（不做模糊匹配，防以后又被新名字绕过）。
+#: ⚠️ 10:00 早晨卡（`数据层早晨批次检查（幕僚轮）`）**暂不纳入**：它的 prompt 写的是「待拍板」
+#: 而非「待拍板清单」，纳入会误红；等 prompt 措辞统一后再加（老板 2026-11-04 定）。
+NIGHT_CARDS = ("数据层夜间运维检查（幕僚轮）", "A-data 每日复盘")
 
 #: 夜间任务的**任务书正本**（2026-10-30 起：DSH schedule 的 prompt 只放骨架 + 指向这里）。
 #: 判据 ④d 核它们存在且含关键段 —— 改口径只改这些文件（看板卡的 prompt 已冻结，
 #: schedule 的 prompt 也不必因口径变化而改），这是"搬回 schedule"的主要收益。
 NIGHT_DOCS = {
-    "A-data 每日数据库质检": ROOT / ".agents" / "prompts" / "每日质检_0210.md",
+    "数据层夜间运维检查（幕僚轮）": ROOT / ".agents" / "prompts" / "每日质检_0210.md",
     "A-data 每日复盘": ROOT / ".agents" / "prompts" / "每日复盘_0300.md",
+}
+
+#: 🔴 ④d **每份正本的必含词**（2026-11-03 幕僚化改造：判据口径随岗位变，**不是放宽**）。
+#:
+#: 变更理由（老板 2026-11-03 令）：02:10 质检轮的**负责人从 dev 换成幕僚（staff）** ——
+#: 幕僚只读 + 派单 + 台账，**不自走三类红线**（原 dev 版「夜间自主授权」含红线自走，对幕僚是**反的**）。
+#: 若继续要求「夜间自主授权」⇒ 要么逼着任务书写一条它不该有的授权（**安全边界自我松绑**），
+#: 要么判据永远红。⇒ 改为按岗位分别核：
+#:   · 质检（staff）：「待拍板清单」+「幕僚」+「派单」 —— 少任何一个，就退回"自己动手"或"静默自走"；
+#:   · 复盘（dev，**未改**）：「夜间自主授权」+「待拍板清单」 —— dev 夜间轮次的授权仍在，判据不变。
+#: 语义等价性：原来那条判的是"半夜不许阻塞 + 有处置授权"；现在对 staff 判的是"半夜不许阻塞 + **只能派单**"，
+#: 是**更严**（多了"派单"这一条，且不许自走红线）。删掉任一词 ⇒ 判红（见自检 ㉘/㉘-4）。
+NIGHT_DOCS_WORDS = {
+    "数据层夜间运维检查（幕僚轮）": ("待拍板清单", "幕僚", "派单"),
+    "A-data 每日复盘": ("夜间自主授权", "待拍板清单"),
 }
 
 #: ④d-2 **任务书正本逐份必含词**（2026-11-03 加，判据变严）。
@@ -71,29 +94,62 @@ NIGHT_DOCS = {
 #: `session-09d1b02a` 仍在改数据链，直到 03:0x 才收工）⇒ 复盘轮若照常提交 / 跑门禁，会与它
 #: 抢同一批文件与同一条数据链。⇒ 正本必须写「并发写者」这条开工动作。
 #:
-#: 判据：正本缺任一词 ⇒ ④d-2 判红（能被删词变红，见自检 ㉘）。
+#: 2026-11-03 晚（幕僚化）：质检正本新增 ⓪「插件调度健康」段（日更载体已从 Windows 任务迁到
+#: DSH 插件 12 条）⇒ 补两个锚词：`runs.jsonl`（插件运行账本）与 `报告_每日质检`（报告落盘口径）。
+#: 删掉 ⓪ 段 ⇒ 判据红（迁移后最该看的东西又没人看了）。
 NIGHT_DOCS_REQUIRED = {
     "A-data 每日复盘": ("报告_每日质检", "并发写者"),
+    "数据层夜间运维检查（幕僚轮）": ("runs.jsonl", "报告_每日质检"),
 }
+
+#: ④f **早晨运维正本**（2026-11-03 晚新增，老板令：数据层负责人 = 幕僚，早晨也要看一次）。
+#: 与 ④d 的区别：它**不依赖** schedule 里有没有对应卡片 —— 正本先立，卡由 Lead 建；
+#: 卡建好之前，正本存在且合格即可（否则"卡还没建"会连带把判据判红，逼人删正本）。
+MORNING_DOC = ROOT / ".agents" / "prompts" / "每日运维_1000.md"
+MORNING_DOC_WORDS = ("幕僚", "派单", "runs.jsonl", "rawbackfill", "crypto-batch", "pools")
 
 
 def night_doc_missing(text: str, name: str) -> list:
     """④d-2：某份夜间正本缺哪些**必含词**（纯函数，判据与自检共用同一份口径）。"""
     return [kw for kw in NIGHT_DOCS_REQUIRED.get(name, ()) if kw not in (text or "")]
 
+
+def night_doc_words_missing(text: str, name: str) -> list:
+    """④d：某份正本缺哪些**岗位必含词**（2026-11-03 起按岗位分：staff / dev）。"""
+    return [kw for kw in NIGHT_DOCS_WORDS.get(name, ()) if kw not in (text or "")]
+
+
+def morning_doc_missing(text: str) -> list:
+    """④f：早晨运维正本缺哪些必含词（纯函数，判据与自检共用同一份口径）。"""
+    return [kw for kw in MORNING_DOC_WORDS if kw not in (text or "")]
+
 #: 每日质检报告的落盘目录 —— 判据 ⑩ 读它（02:10 那轮**唯一的可验收产物**）
 REPORT_DIR = ROOT / "工作区" / "日更自动化_20261009"
 
 
 def latest_report() -> tuple:
-    """最新一份 `报告_每日质检_<YYYYMMDD>.md` → (日期串, 全文)；没有 ⇒ ("", "")。"""
+    """最新一份 02:10 轮报告 → (日期串, 全文)；没有 ⇒ ("", "")。
+
+    🔴 2026-11-03（幕僚化改造）：02:10 轮改成**幕僚版**后，报告文件名按老板要求加 `_夜` 后缀
+    （与 10:00 早晨轮 `报告_每日运维_<日期>.md` 区分）⇒ 正则必须同时认
+    `报告_每日质检_<YYYYMMDD>.md`（历史 15 份）与 `报告_每日质检_<YYYYMMDD>_夜.md`（新口径）。
+    只认旧名 ⇒ 判据 ⑩ 会把"新口径照做了"误报成"02:10 没交付"（假红）；
+    只认新名 ⇒ 把历史报告全判丢（假红）。同名日期两者并存时取**修改时间更晚**的那份。
+    """
     if not REPORT_DIR.exists():
         return "", ""
-    best, txt = "", ""
+    best, txt, best_mtime = "", "", -1.0
     for p in REPORT_DIR.glob("报告_每日质检_*.md"):
-        m = re.fullmatch(r"报告_每日质检_(\d{8})\.md", p.name)
-        if m and m.group(1) > best:
-            best, txt = m.group(1), p.read_text(encoding="utf-8", errors="replace")
+        m = re.fullmatch(r"报告_每日质检_(\d{8})(?:_夜)?\.md", p.name)
+        if not m:
+            continue
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            mt = 0.0
+        if m.group(1) > best or (m.group(1) == best and mt > best_mtime):
+            best, best_mtime = m.group(1), mt
+            txt = p.read_text(encoding="utf-8", errors="replace")
     return best, txt
 
 
@@ -193,7 +249,13 @@ EXPECT_TASKS = [
     #    23:00 跑必然结构性红（判据腐烂：天天红 = 训练人忽略告警）。
     #    **判据一个字没放宽**，只把质检排到派生之后；02:10 同时避开 03:00 复盘。
     #    ⚠️ 卡片标题里仍写着「(23:00)」（看板标题执行后冻结），真实时点以本处 cron 为准。
-    ("A-data 每日数据库质检与运维", "10 2 * * *"),
+    #
+    # 🔴 2026-11-04（老板令：02:10 轮改**幕僚版**，旧卡删、Lead 重建新卡并改名）：
+    #    旧标题 `A-data 每日数据库质检与运维` 已随旧卡退役 ⇒ 锚点改新标题。
+    #    老板要求**精确到整词**（不做模糊匹配：模糊匹配会让下一个改名又静默绕过判据）。
+    #    ⚠️ 改名后**必须同步** `NIGHT_CARDS` / `NIGHT_DOCS` / `NIGHT_DOCS_WORDS` / `NIGHT_DOCS_REQUIRED`
+    #    四处 key —— 实测：只改本处会让 ④c/④d/④d-2/④e 对新卡**完全不覆盖**（判据盲区）。
+    ("数据层夜间运维检查（幕僚轮）", "10 2 * * *"),
     # ⚠️ 2026-10-19 改名（老板令：**挪到任务看板 + 提示词要写进 Agent 的判断**）：
     #    旧名 `A-data 每日质检 23:00（机械层覆盖 → T1~T10/健康/门禁全量 → 主动筛查）`
     #    → 新名 `A-data 每日数据库质检与运维（23:00）`（看板卡，`mode=dev` + `goalRun`）。
@@ -953,9 +1015,24 @@ def self_test() -> int:
        night_doc_missing("并发写者", "A-data 每日复盘") == ["报告_每日质检"])
     ck("㉘-2 缺「并发写者」⇒ 判红",
        night_doc_missing("报告_每日质检", "A-data 每日复盘") == ["并发写者"])
-    ck("㉘-3 两词齐 ⇒ 合格；质检正本没这条要求 ⇒ 不误报",
-       night_doc_missing("报告_每日质检 并发写者", "A-data 每日复盘") == []
-       and night_doc_missing("", "A-data 每日数据库质检") == [])
+    ck("㉘-3 两词齐 ⇒ 合格",
+       night_doc_missing("报告_每日质检 并发写者", "A-data 每日复盘") == [])
+    # 🔴 2026-11-03 晚（幕僚化）：质检正本从 dev 版换成 staff 版 ⇒ ④d 的必含词随之换成岗位词，
+    #   ④d-2 新增两个锚词（`runs.jsonl` = 插件运行账本；`报告_每日质检` = 报告落盘口径）。
+    #   负例必须能红：删掉「幕僚」/「派单」/`runs.jsonl` 任一 ⇒ 判据要报出来（不是放宽，是换口径 + 变严）。
+    ck("㉘-4 质检正本缺「幕僚」「派单」⇒ 判红（幕僚版被退回 dev 口径 / 又要自己动手）",
+       night_doc_words_missing("待拍板清单", "数据层夜间运维检查（幕僚轮）") == ["幕僚", "派单"])
+    ck("㉘-5 质检正本缺 ⓪ 插件调度段（`runs.jsonl`）⇒ 判红（迁移后最该看的没人看）",
+       night_doc_missing("报告_每日质检", "数据层夜间运维检查（幕僚轮）") == ["runs.jsonl"])
+    ck("㉘-6 质检正本三词齐 ⇒ 合格；复盘仍要「夜间自主授权」（dev 轮次口径没变）",
+       night_doc_words_missing("待拍板清单 幕僚 派单", "数据层夜间运维检查（幕僚轮）") == []
+       and night_doc_words_missing("待拍板清单", "A-data 每日复盘") == ["夜间自主授权"])
+    # ㉘-7（2026-11-03 晚）：④f 早晨运维正本 —— 缺任一条任务名 ⇒ 判红（早晨那轮会漏看某条）。
+    ck("㉘-7 早晨正本缺 `crypto-batch` / `pools` ⇒ 判红（漏看任务 = 早晨这轮白开）",
+       morning_doc_missing("幕僚 派单 runs.jsonl rawbackfill") == ["crypto-batch", "pools"])
+    ck("㉘-8 早晨正本六词齐 ⇒ 合格（不因多写内容误伤）",
+       morning_doc_missing(
+           "幕僚 派单 runs.jsonl rawbackfill crypto-batch pools 其余正文") == [])
 
     # ── ⑳~㉔（2026-10-28 加）：**phase 暂停开关**的判读（加密业务层重建 P-1 硬闸的可见性判据）──
     #   负例是"闸失效而无人看见"的两种形态：该停说成没停（③）、停着没人管（④）。
@@ -1132,20 +1209,38 @@ def main() -> int:
             except Exception:  # noqa: BLE001
                 fails.append("④d 任务书正本读不到：%s" % _doc.relative_to(ROOT))
                 continue
-            for _kw in ("夜间自主授权", "待拍板清单"):
-                if _kw not in _txt:
-                    fails.append("④d 任务书正本缺「%s」：%s" % (_kw, _doc.relative_to(ROOT)))
-            # ④d-2 逐份必含词（2026-11-03 加）：交接上轮 + 并发写者检测。
-            for _kw in night_doc_missing(_txt, _name):
-                fails.append("④d-2 任务书正本缺「%s」（交接/并发写者口径被删 ⇒ "
-                             "两轮夜间自动化会各干各的）：%s"
+            for _kw in night_doc_words_missing(_txt, _name):
+                fails.append("④d 任务书正本缺「%s」：%s"
                              % (_kw, _doc.relative_to(ROOT)))
+            # ④d-2 逐份必含词（2026-11-03 加）：交接上轮 + 并发写者检测 + 插件调度健康段。
+            for _kw in night_doc_missing(_txt, _name):
+                fails.append("④d-2 任务书正本缺「%s」（交接/并发写者/插件调度口径被删 ⇒ "
+                             "两轮夜间自动化会各干各的、迁移后的载体也没人看）：%s"
+                             % (_kw, _doc.relative_to(ROOT)))
+
+        # ④f **早晨运维正本**（2026-11-03 晚加；与 ④d 不同：不依赖 schedule 里有无卡片）
+        #    背景：老板把整个数据层委托给幕僚 ⇒ 02:10 一轮不够，早晨三条长任务跑完后要有人看。
+        #    判据：正本必须存在 + 含岗位词与三条任务名（删了 ⓪/① 段就没法照做）。
+        dep_hits: list[str] = []              # ④e/④f 共用：已废命令命中
+        try:
+            _mtxt = MORNING_DOC.read_text(encoding="utf-8")
+            _mmiss = morning_doc_missing(_mtxt)
+            if _mmiss:
+                fails.append("④f 早晨运维正本缺「%s」：%s"
+                             % ("」「".join(_mmiss), MORNING_DOC.relative_to(ROOT)))
+            info["morning_doc"] = {"path": str(MORNING_DOC.relative_to(ROOT)),
+                                   "chars": len(_mtxt), "missing": _mmiss}
+            for _h in deprecated_cmds_in_prompt(_mtxt):
+                dep_hits.append("%s：%s" % (MORNING_DOC.relative_to(ROOT), _h))
+        except OSError:
+            fails.append("④f 早晨运维正本读不到：%s（老板 2026-11-03 令：数据层早晨要有人看）"
+                         % MORNING_DOC.relative_to(ROOT))
+            info["morning_doc"] = {"path": str(MORNING_DOC.relative_to(ROOT)), "missing": ["<文件不存在>"]}
 
         # ④e **任务书里不许还在教已废命令**（2026-11-02 加）
         #    现场：11-01 02:10 的任务书 §⑤ 仍写「必须先补跑 --phase cryptonight」，
         #    而 10-31 老板令已废每小时加密取数 ⇒ 执行会话只能临场判断"不跑"并写一节解释。
         #    "任务书与系统现状脱钩"没有任何判据看得见 —— 这条补上。
-        dep_hits: list[str] = []
         for _name, _doc in NIGHT_DOCS.items():
             if not any(str(t.get("title") or "").startswith(_name) for t in tasks):
                 continue                      # 任务缺失已由 ④ 报，不重复
@@ -1207,11 +1302,21 @@ def main() -> int:
     #    同族教训见 `.agents\docs\已知陷阱.md`「产线改口径、判据没跟着改」。
     step_pat = re.compile(r"^\|\s*([①-⑩][a-z]?)\s*\|", re.M)
     steps = []
+    #: 步骤 → 该行点名的脚本 basename 集合（2026-11-04 加：覆盖判据允许"脚本名"替代"步骤号"）。
+    #: **从配方行里逐条抽**（`([\w\u4e00-\u9fff\-]+\.py)`），不手写清单 —— 手写清单会和配方脱钩。
+    step_scripts: dict[str, set] = {}
     recipe = ROOT / r".agents\skills\data-cli\references\日更十步.md"
     if recipe.exists():
-        for m in step_pat.finditer(recipe.read_text(encoding="utf-8")):
-            if m.group(1) not in steps:
-                steps.append(m.group(1))
+        _rows = recipe.read_text(encoding="utf-8").splitlines()
+        for _ln in _rows:
+            _m = step_pat.match(_ln)
+            if not _m:
+                continue
+            _sid = _m.group(1)
+            if _sid not in steps:
+                steps.append(_sid)
+            step_scripts.setdefault(_sid, set()).update(
+                re.findall(r"([A-Za-z0-9_\u4e00-\u9fff\-]+\.py)", _ln))
     prompt_all = "\n".join(t.get("prompt", "") for t in tasks)
     mech = ROOT / "scripts" / "v2" / "日更机械.py"
     if not mech.exists():
@@ -1221,7 +1326,14 @@ def main() -> int:
     else:
         mech_src = mech.read_text(encoding="utf-8")
     covered_text = prompt_all + "\n" + mech_src
-    uncovered = [s for s in steps if s not in covered_text]
+    # 覆盖判定（2026-11-04 加第二口径，老板批准）：「**步骤号 或 该步骤点名的脚本名** 任一命中」。
+    # 起因（实测）：02:10 幕僚卡改由 Lead 重建后，prompt 里写的是脚本名（`内容指纹.py` / `元数据一致性.py`）
+    # 而不是步骤号（⑩e/⑩f）⇒ 旧判据只认步骤号 ⇒ ⑥ 假红（口径明明覆盖了，判据看不见）。
+    # 为什么脚本名更稳：步骤号会随配方重排而变，脚本名是"谁真干活"的唯一锚；且脚本名**从配方行里抽**，
+    # 不是手写清单（手写清单会和配方脱钩）。⚠️ 强度不变：两者都不命中照样红。
+    uncovered = [s for s in steps
+                 if s not in covered_text
+                 and not any(n in covered_text for n in step_scripts.get(s, ()))]
     if uncovered:
         fails.append("⑥ 配方步骤未被覆盖：%s（配方已加步骤，载体必须同步，否则自动日更会整步跳过）"
                      % "、".join(uncovered))

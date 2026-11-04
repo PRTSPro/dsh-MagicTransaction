@@ -3050,6 +3050,26 @@
    "judge": null,
    "review_due": "2027-03-04",
    "note": null
+  },
+  "c24587ed89b3": {
+   "title": "🚨 **周期（interval）贯通漏一处** ⇒ 15m 策略被灌 5m 数据，从此**永久 fail-closed 且 rc=0**（2026-11-04 部署前冒烟实测）",
+   "line": 2975,
+   "kind": "header",
+   "status": "FIXED",
+   "carrier": "apps/live_crypto/magic.py（run_round 传 interval=spec[interval]）· apps/live_crypto/bars_cache.py（merge 传 bar_ms=bms；seed 请求与步进用 iv/bms）",
+   "judge": "apps/live_crypto/tests/test_bars_interval_grid.py",
+   "review_due": "2027-03-04",
+   "note": "旧镜像 vs 新镜像 A/B（同一份起始 state）：r1_b 5m 路径 sizing/n_targets=40/gross=0.125/cache 统计/行情对拍 逐项一致；r5 15m 修复后 cache_seed=15m、off_grid_5m_rows=0、load(bar_ms=900000)=OK、非零目标 STXUSDT −0.1855455。 判据载体：test_bars_interval_grid.py（20 例；变异 5 条全部按预期：M1 还原原始 bug ⇒ 红、M2 不传 bar_ms ⇒ 红、M3 步进写死 5m ⇒ 红、M4 只撤 magic 的 interval= ⇒ 绿（第三处兜底）、M5 改 5m 落盘值 ⇒ 红）。"
+  },
+  "21ad11071a60": {
+   "title": "抓 2026-11-04：上线一辆 15m 策略时撞到的**四条互不相干的闸门**（r5 上实盘全程）",
+   "line": 3004,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-04",
+   "note": null
   }
  }
 }

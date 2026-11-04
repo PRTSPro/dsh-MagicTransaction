@@ -28,6 +28,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -163,18 +164,38 @@ def t_columns() -> None:
     try:
         led, d = _led()
 
-        # L5 positions.margin：调用方不传 margin（magic 的真实形态）⇒ 按初始保证金推导
+        # L5 positions.margin：调用方不传 margin（magic 的真实形态）⇒ 按**交易所同口径**推导。
+        #
+        # 🔴 **2026-11-05 口径改了**（DEF-20261103-23）：旧实现（本条原来钉的）
+        #    = `|amt|×entry/lev` = **开仓锁定量**，而交易所账户级的
+        #    `totalPositionInitialMargin` = `Σ|notional|/lev`（**按标记价**，实测
+        #    2307×0.3443008/3 = 264.77 vs 交易所 276.30）⇒ 两者结构上恒不等，
+        #    `Σ positions.margin` 永远对不上 `equity.margin_used`。
+        #    ⇒ 现在 `margin` 走标记价档（本夹具无 `notional` ⇒ `|amt|×mark/lev`），
+        #      旧口径**没丢**，落在 `margin_entry` 列（复盘/回测对照要用）。
+        #    变红方式：把 `ledger.margin_of_position()` 的 notional/mark 两档删掉、
+        #    退回 entry 档 ⇒ 本条 L5 立刻报 1100 ≠ 1101。
         led.snapshot_account(
-            equity=10000, wallet=9950, available=8000, unrealized=50, margin_used=1500,
+            equity=10000, wallet=9950, available=8000, unrealized=50, margin_used=1101,
             positions=[{"symbol": "BTCUSDT", "amt": 0.05, "entry_price": 110000,
                         "mark_price": 110100, "leverage": 5}])
         con = duckdb.connect(str(d / "ledger.duckdb"), read_only=True)
         try:
-            m = con.execute("SELECT margin FROM positions").fetchone()[0]
+            m, basis, m_entry = con.execute(
+                "SELECT margin, margin_basis, margin_entry FROM positions").fetchone()
         finally:
             con.close()
-        ok("L5 positions.margin 非 0（|amt|×entry/lev = 1100）", abs(float(m) - 1100.0) < 1e-6,
-           m)
+        ok("L5 positions.margin = |amt|×mark/lev（交易所同口径 1101）",
+           abs(float(m) - 1101.0) < 1e-6, m)
+        ok("L5 口径标记落在 margin_basis（mark_over_lev，不许静默）",
+           str(basis) == "mark_over_lev", basis)
+        ok("L5 旧口径（开仓锁定量 1100）保留在 margin_entry",
+           abs(float(m_entry) - 1100.0) < 1e-6, m_entry)
+        ok("L5 账户级占用 == Σ 持仓行 ⇒ 聚合判据绿（1101 vs 1101）",
+           L.margin_aggregate_judge(1101.0, [{"amt": 0.05, "entry_price": 110000,
+                                              "mark_price": 110100, "leverage": 5}])["ok"],
+           L.margin_aggregate_judge(1101.0, [{"amt": 0.05, "entry_price": 110000,
+                                              "mark_price": 110100, "leverage": 5}]))
 
         # L6 signal_px：计划价先落，成交均价后到 ⇒ 计划价必须留在 signal_px
         led.record_intent("cid-p", "BTCUSDT", "BUY", 0.05, price=110000.0)
@@ -222,7 +243,17 @@ def t_columns() -> None:
            and abs(flows["funding"] - (-1.65)) < 1e-9, flows)
         wallet = A.wallet_from_flows(baseline=10000.0, realized_pnl=flows["realized_pnl"],
                                      commission=flows["commission"], funding=flows["funding"])
-        ok("L8 本地推导钱包 = 10000+30−5.5+1.65", abs(wallet - 10026.15) < 1e-9, wallet)
+        # 🔴 2026-11-04 修正（DEF-20261104-05 ①）：**旧的断言方向是经济反的**。
+        #    旧断言 = `10000+30−5.5+1.65 = 10026.15`，即"资金费 −1.65（付出）⇒ 钱包 +1.65"。
+        #    而 `funding.amount` 的口径是**交易所原值**（`record_funding` 存 `income` 字段，
+        #    `+`=收 / `−`=付；`funding_total` docstring 同此）⇒ **付出应当让钱包变小**。
+        #    交易所闭式核对（2026-11-04，真实数据）：
+        #      5000 + 21.82645549(转账) + 151.74715305(已实现) − 15.08860965(手续费)
+        #           + 1.80286348(资金费) = 5160.28786237 = 交易所 totalWalletBalance（差 3e-7）
+        #    ⇒ 公式是 `+ funding`。旧断言把 `− funding` 这个 bug 钉死了，故一并改：
+        #      正确值 = 10000 + 30 − 5.5 + (−1.65) = **10022.85**
+        ok("L8 本地推导钱包 = 10000+30−5.5+(−1.65)=10022.85（资金费付出 ⇒ 钱包变小）",
+           abs(wallet - 10022.85) < 1e-9, wallet)
         snap = A.local_equity_snapshot(wallet=wallet, unrealized=0.0)
         eq("L8 本地权益带 equity_basis=ledger 标记", snap["equity_basis"], "ledger")
         ok("L8 本地权益不含交易所 camelCase 字段（独立来源）",
@@ -230,6 +261,51 @@ def t_columns() -> None:
         ok("L8 unrealized_from_positions 用标记价算浮盈",
            abs(A.unrealized_from_positions(
                [{"qty": 0.05, "mark_price": 110100, "entry_price": 110000}]) - 5.0) < 1e-9)
+
+        # ⑥b 🔴 时间戳必须来自交易所的 `time`（毫秒）（2026-11-04 修，DEF-20261104-05 ②）
+        #     Binance `/fapi/v1/income` 只给 `time`（毫秒），旧实现只认 `time_iso`/`ts`
+        #     ⇒ 真实流水全落到 `_now()` ⇒ **31 行同一个"此刻"**，而 funding 表只增不改（不可逆）。
+        #     ⚠️ 放在 L8 之后：它会给 funding 表再加一行（+0.25），会污染上面的 Σ 断言。
+        n2 = led.record_funding([
+            {"symbol": "ETHUSDT", "income": "0.25", "incomeType": "FUNDING_FEE",
+             "asset": "USDT", "tranId": 7004, "time": 1_793_433_600_000},   # 2026-10-31T08:00:00Z
+        ])
+        eq("L9 只带 time(ms) 的行也能入库", n2, 1)
+        con = led._con()
+        try:
+            got_ts = con.execute("select ts from funding where tran_id = 7004").fetchone()[0]
+        finally:
+            con.close()
+        eq("L9 时间戳来自交易所 time(ms)（UTC，不是「现在」）",
+           str(got_ts), "2026-10-31T08:00:00")
+        ok("L9 且不等于入库时刻（旧实现会写成当前时刻）",
+           str(got_ts) != time.strftime("%Y-%m-%dT%H:%M:%S"), f"ts={got_ts}")
+
+        # ⑥c 🔴 转账表（2026-11-04，DEF-20261104-05 ③）
+        #     **踩点**：交易所 TRANSFER 行的 `tranId` **恒为 0**（实测 3 笔全 0）
+        #     ⇒ 若拿 tranId 当唯一键，3 笔会互相覆盖成 1 笔。这里用 3 条 `tranId=0` 的行钉死。
+        rows_t = [
+            {"symbol": "", "income": "5000.0", "incomeType": "TRANSFER", "asset": "USDT",
+             "tranId": 0, "time": 1_792_756_664_000},          # 2026-10-23T07:57:44Z
+            {"symbol": "", "income": "0.95036267", "incomeType": "TRANSFER", "asset": "USDT",
+             "tranId": 0, "time": 1_792_838_134_000},          # 2026-10-24T06:35:34Z
+            {"symbol": "", "income": "20.87609282", "incomeType": "TRANSFER", "asset": "USDT",
+             "tranId": 0, "time": 1_793_069_219_000},          # 2026-10-27T08:06:59Z
+            {"symbol": "", "income": "9.99", "incomeType": "COMMISSION", "asset": "USDT",
+             "tranId": 0, "time": 1_793_069_219_001},          # 非转账 ⇒ 必须跳过
+        ]
+        nT = led.record_transfers(rows_t)
+        eq("L10 三笔 tranId=0 的转账**都要入库**（不能用 tranId 当唯一键）", nT, 3)
+        ok("L10 转账合计 = 5021.82645549",
+           abs(led.transfers_total() - 5021.82645549) < 1e-6, led.transfers_total())
+        eq("L10 幂等：再跑一次新增 0", led.record_transfers(rows_t), 0)
+        ok("L10 非 TRANSFER 被跳过（COMMISSION 不混进来）",
+           led.last_transfers_skipped == 1, led.last_transfers_skipped)
+        ok("L10 wallet_flows 带 transfers 项（且等于合计）",
+           abs(led.wallet_flows()["transfers"] - 5021.82645549) < 1e-6, led.wallet_flows())
+        ok("L10 基线窗口：since 之后的转账只剩 20.87609282",
+           abs(led.transfers_total(since_ts="2026-10-25T00:00:00") - 20.87609282) < 1e-6,
+           led.transfers_total(since_ts="2026-10-25T00:00:00"))
     finally:
         if old is None:
             os.environ.pop("ADATA_CRYPTO_EXEC", None)

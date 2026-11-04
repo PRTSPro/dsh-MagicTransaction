@@ -174,6 +174,7 @@
 | qc | 稳定 | `scripts/v2/质检/磁盘水位.py` | `%PY% scripts\v2\质检\磁盘水位.py` | argparse | — | — | ✓ | ✓ | 磁盘水位：工作区 / 回测中间件 / 缓存 / 盘可用空间的**秒级**水位判据（2026-10 |
 | qc | 稳定 | `scripts/v2/质检/策略死参数.py` | `%PY% scripts\v2\质检\策略死参数.py` | argparse | — | — | ✓ | ✓ | 门禁判据：**策略死参数**（DEF-20261027-09）。 |
 | qc | 工作台 | `scripts/v2/质检/缺口归因.py` | `%PY% scripts\v2\质检\缺口归因.py` | guard | — | — | ✓ | ✓ | 差额精确归因(动态):事实层 1min 行数 − 业务层 minute_1_adj 行数 的逐项 |
+| qc | 工作台 | `scripts/v2/质检/缺口账本导出.py` | `%PY% scripts\v2\质检\缺口账本导出.py` | argparse | — | — | ✓ | ✓ | 缺口账本导出.py —— 把缺口账本**正本**导出成容器可读的**扁平副本**（2026-11 |
 | qc | 稳定 | `scripts/v2/质检/缺陷单体检.py` | `%PY% scripts\v2\质检\缺陷单体检.py` | guard | — | — | ✓ | ✓ | 缺陷单体检 —— `工作区\缺陷单\<YYYYMMDD>-NN\` 缺陷单库的机械判据（门禁「缺 |
 | qc | 稳定 | `scripts/v2/质检/自检覆盖.py` | `%PY% scripts\v2\质检\自检覆盖.py` | argparse | — | — | ✓ | ✓ | 自检覆盖：**有 `--self-test` 的判据脚本，必须真有人跑它**（2026-10-2 |
 | qc | 稳定 | `scripts/v2/质检/落地前门禁.py` | `%PY% scripts\v2\质检\落地前门禁.py` | argparse | — | — | ✓ | ✓ | 落地前门禁 —— 批次**写入之前**的通用判据（移植 CHESHI staging/check |

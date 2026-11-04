@@ -60,7 +60,9 @@ from .intraday import _iso  # noqa: E402  —— 时间戳格式化复用同一�
 import argparse
 import functools
 import json
+import math
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -123,19 +125,562 @@ def klines_to_frame(rows_by_sym: dict[str, list], *, now_ms: int) -> "Any":
     return df.sort_values(["ts_code", "time"], kind="stable").reset_index(drop=True)
 
 
+# ───────────────────────── 资金费特征列（`funding_Nd`）─────────────────────────
+#
+# 回测侧**正本**：`apps\strategy\sources.py::_crypto_cols_sql` 的 `k/fs/fa/fm` CTE
+# （2026-11-04 逐行抄录，**实盘照抄它，不是反过来**）：
+#
+#     cut     = ts + span                      # span = bar 跨度（5m/15m 栅格）
+#     cut_lo  = ts + span − N days
+#     fs      = 资金费**结算序列**（funding_time / funding_rate）
+#     fa      = Σ funding_rate，其中 funding_time ∈ [cut_lo, cut)     # 🔴 左闭**右开**
+#     fm      = 该符号**全历史第一笔结算**
+#     funding_Nd = CASE WHEN fm.t_first IS NULL OR cut_lo < fm.t_first THEN NULL
+#                       ELSE coalesce(fa.f_sum, 0.0) END            # 覆盖率守门
+#
+# ⇒ `funding_3d(ts) = Σ funding_rate, funding_time ∈ [ts+span−3天, ts+span)`
+#
+# 🔴 三个易错点（每一条都配了用例）：① 窗口锚在 **ts+span** 而不是 ts；
+#   ② 右端**开**区间（严格 `< cut`）；③ 覆盖率不足 ⇒ **NULL**（不许用不完整的和去比阈值）。
+#
+# 🔴 数据源 = **mainnet 公开端点** `/fapi/v1/fundingRate`（实测无需 key）。为什么不是 testnet：
+#   2026-11-04 实测 testnet 与 mainnet 的费率**不是同一套**（BTCUSDT 近 30 天 90 个共同时刻里
+#   只有 16 个相同、74 个不同），而 mainnet API 与库内 `crypto.funding` **528/528 逐笔一致**
+#   ⇒ 只有 mainnet 与回测同口径。`ADATA_FUNDING_ENV` 可改（改成 testnet = 放弃回测口径）。
+
+#: 资金费回看天数（列名 `funding_<N>d` 里的 N；缺省 3 与 r5 的 `funding_3d` 对齐）
+FUNDING_LOOKBACK_DAYS = 3
+#: 资金费取数的默认环境（`UmClient` 的 env 取值：`live` = mainnet）。**别改成 testnet**。
+DEFAULT_FUNDING_ENV = "live"
+#: `t_first` 探测锚点：早于币安 U 本位上线日（2019-09-08）⇒ 第一行必然是该符号最早一笔
+FUNDING_FLOOR_MS = 1_567_296_000_000          # 2019-09-01T00:00:00Z
+#: 回填起点比 `need_lo` 再往前一天 —— 保证"老标的必然取到一笔 ≤ need_lo 的结算"
+#: ⇒ 覆盖率守门可以直接用 `series.min`（见 `funding_series` 里的等价性论证），省一次探测请求。
+FUNDING_BACKFILL_MARGIN_S = 86_400
+#: 资金费缓存滚动保留天数（窗口只用 24 天，留 60 天余量）
+FUNDING_CACHE_ROWS_KEEP_DAYS = 60
+#: 前向补拉的**最小间隔**（秒）：防"结算尚未发布"时每轮都打一次
+FUNDING_REFRESH_MIN_GAP_S = 120.0
+#: 缺省结算周期（8h）—— 系列不足以估周期时用它判断"该补了"
+FUNDING_DEFAULT_INTERVAL_S = 8 * 3600
+
+_FUNDING_DAYS_RE = re.compile(r"^funding_(\d+)d$")
+
+
+class FundingUnavailable(RuntimeError):
+    """资金费数据**拿不到**（或策略声明了实盘产不出的派生列）⇒ 本轮**拒绝运行**。
+
+    🔴 为什么必须拒绝（而不是给 NULL 了事）：策略里 `funding_3d IS NOT NULL` 是 fail-closed
+    语义（拿不到就不开仓）⇒ 实盘若静默产出 NULL，**lb 腿会变成一条死腿**，而每轮 rc=0、
+    有成交、看起来一切正常（与 DEF-20261102-10 的 `frac` 静默全空是同一类失效）。
+    """
+
+
+def funding_env(env=None) -> str:
+    """资金费取数环境（`ADATA_FUNDING_ENV`，缺省 `live`=mainnet）。非法值 ⇒ 回缺省。"""
+    e = os.environ if env is None else env
+    v = (e.get("ADATA_FUNDING_ENV") or "").strip().lower()
+    if v in ("live", "mainnet", "fapi"):
+        return "live"
+    if v in ("testnet", "test"):
+        return "testnet"
+    return DEFAULT_FUNDING_ENV
+
+
+def funding_cols_of(spec: dict) -> dict[str, int]:
+    """策略声明的派生列 → `{列名: 天数}`；**声明了但实盘产不出的 ⇒ 抛**。
+
+    目前实盘只实现 `funding_<N>d`（与回测 `fa` CTE 同一个定义）。其余（`funding_last` /
+    `funding_n` / `qv_pct` / `age_bars`）一律抛：让策略带着一列不存在的输入跑 =
+    让它带着一条死腿跑，且没人会发现。
+    """
+    cols = spec.get("crypto_columns") or []
+    if isinstance(cols, str):
+        cols = [cols]
+    out: dict[str, int] = {}
+    bad: list[str] = []
+    for c in cols:
+        name = str(c).strip()
+        if not name:
+            continue
+        m = _FUNDING_DAYS_RE.match(name)
+        if m and int(m.group(1)) > 0:
+            out[name] = int(m.group(1))
+        else:
+            bad.append(name)
+    if bad:
+        raise FundingUnavailable(
+            f"策略声明了实盘**尚未实现**的派生列 {sorted(bad)}（已实现：funding_<N>d）"
+            f"⇒ 拒绝运行：静默缺列会让对应腿带着假输入跑")
+    return out
+
+
+def funding_need_seconds(win, *, span_minutes: int, days: int) -> tuple[int, int]:
+    """需要覆盖的结算时间区间 `[need_lo, need_hi)`（秒，UTC）。
+
+    由窗口两端的 bar 时间反推：最早那根 bar 的 `cut_lo`，到最新那根 bar 的 `cut`。
+    """
+    import pandas as pd                                     # noqa: PLC0415
+
+    ts = win["time"]
+    t_min = int(pd.Timestamp(ts.min()).value // 10 ** 9)
+    t_max = int(pd.Timestamp(ts.max()).value // 10 ** 9)
+    span = int(span_minutes) * 60
+    return t_min + span - int(days) * 86_400, t_max + span
+
+
+def funding_cache_paths(state_dir: Path) -> tuple[Path, Path]:
+    """`(结算序列 parquet, meta json)`—— 全在 `<state>/` 下。"""
+    d = Path(state_dir)
+    return d / "funding_cache.parquet", d / "funding_meta.json"
+
+
+def _read_json(p: Path) -> dict:
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_json_atomic(p: Path, obj: dict) -> None:
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _default_funding_fetch(env: str):
+    """建一个**只读公开端点**用的客户端（无需 key）。失败由调用方转成 `FundingUnavailable`。"""
+    from .binance_um import UmClient                            # noqa: PLC0415
+
+    c = UmClient(env=env)
+
+    def fetch(symbol: str, start_ms: int, end_ms: int) -> list:
+        return c.funding_rate(symbol, start_ms=start_ms, end_ms=end_ms, limit=1000)
+
+    return fetch
+
+
+def funding_series(*, symbols: list[str], need_lo_s: int, need_hi_s: int,
+                   state_dir: Path, now_s: int,
+                   fetch=None, env: str | None = None, workers: int = 8) -> dict:
+    """取（并缓存）资金费**结算序列**；返回 `{series, t_first, meta}`。
+
+    刷新策略（省请求，又保证"该有的那笔一定在"）：
+
+    * 缓存缺 / 覆盖不到 `need_lo` ⇒ **补齐** `[need_lo, now]`（冷启动 ≈72 笔/符号 + 1 次 t_first）；
+    * 缓存已覆盖左侧 ⇒ 只在"**下一笔结算该到了**"时前向补拉
+      （`now ≥ 最后一笔 + 周期`，周期取缓存内中位间隔、缺省 8h），
+      且两次拉取至少间隔 `FUNDING_REFRESH_MIN_GAP_S`（防"还没发布"时每轮空打）；
+    * `t_first`（该符号全历史第一笔）单独缓存一次（immutable），覆盖率守门要用它。
+
+    ## 为什么要并发（`workers`，2026-11-04 实测）
+
+    冷启动 = 每符号 2 个请求（窗口 + t_first）。实测经代理单请求 ~2.8s ⇒ **串行 58 只 ≈ 5.4 分钟**
+    （超过一轮 5 分钟，也超过 `budget_s=300`）。并发 8 路后 ≈40s，与 `fetch_bars` 同款做法。
+    稳态下每符号每天只补 3 次（8h 结算）⇒ 每轮平均 <1 个请求。
+
+    `fetch(symbol, start_ms, end_ms) -> rows` 可注入（测试用，不联网）。
+    """
+    import pandas as pd                                     # noqa: PLC0415
+    from concurrent.futures import ThreadPoolExecutor      # noqa: PLC0415
+
+    if fetch is None:
+        fetch = _default_funding_fetch(env or funding_env())
+    cache_p, meta_p = funding_cache_paths(state_dir)
+    meta_old = _read_json(meta_p)
+    last_fetch = {str(k): float(v) for k, v in (meta_old.get("last_fetch_s") or {}).items()}
+
+    # ── 读缓存 ──
+    series: dict[str, tuple[list[int], list[float]]] = {}
+    if cache_p.exists():
+        try:
+            dfc = pd.read_parquet(cache_p)
+            for sym, g in dfc.groupby("symbol", sort=False):
+                g = g.sort_values("funding_time", kind="stable")
+                ts = [int(pd.Timestamp(t).value // 10 ** 9) for t in g["funding_time"]]
+                series[str(sym)] = (ts, [float(x) for x in g["funding_rate"]])
+        except Exception as e:                                  # noqa: BLE001
+            raise FundingUnavailable(
+                f"资金费缓存读不了（{cache_p}）：{type(e).__name__}: {str(e)[:160]}") from e
+
+    need_hi_ms = int(need_hi_s) * 1000
+    meta = {"fetched_requests": 0, "seeded": [], "forwarded": [], "errors": [],
+            "env": env or funding_env(), "need_lo_s": int(need_lo_s),
+            "need_hi_s": int(need_hi_s), "cache": str(cache_p), "workers": int(workers)}
+
+    # ── ① 先算**要做哪些活**（不发起请求）──
+    tasks: list[tuple[str, int, str, bool]] = []          # (sym, start_s, kind, need_first)
+    for sym in symbols:
+        ts, _rates = series.get(sym, ([], []))
+        need_backfill = (not ts) or (ts[0] > int(need_lo_s))
+        need_forward = False
+        if ts and not need_backfill:
+            if len(ts) > 2:
+                diffs = [b - a for a, b in zip(ts, ts[1:]) if b > a]
+                iv = int(pd.Series(diffs).median()) if diffs else FUNDING_DEFAULT_INTERVAL_S
+            else:
+                iv = FUNDING_DEFAULT_INTERVAL_S
+            iv = iv if iv > 0 else FUNDING_DEFAULT_INTERVAL_S
+            since = now_s - last_fetch.get(sym, 0.0)
+            need_forward = (now_s >= ts[-1] + iv - 60) and since >= FUNDING_REFRESH_MIN_GAP_S
+        if not (need_backfill or need_forward):
+            continue
+        start_s = (int(need_lo_s) - FUNDING_BACKFILL_MARGIN_S) if need_backfill \
+            else ts[-1] + 1
+        tasks.append((sym, start_s, "seed" if need_backfill else "forward", False))
+
+    # ── ② 并发拉（每符号 1 次）──
+    def _one(sym: str, start_s: int, need_first: bool):
+        rows = fetch(sym, start_s * 1000, need_hi_ms)
+        return rows, 1
+
+    results: dict[str, tuple] = {}
+    errs: list[str] = []
+    if tasks:
+        if workers and workers > 1 and len(tasks) > 1:
+            with ThreadPoolExecutor(max_workers=int(workers)) as pool:
+                futs = {pool.submit(_one, s, st, nf): (s, st, k)
+                        for (s, st, k, nf) in tasks}
+                for fu, (s, st, k) in futs.items():
+                    try:
+                        results[s] = fu.result() + (st, k)
+                    except Exception as e:                      # noqa: BLE001
+                        errs.append(f"{s}: {type(e).__name__}: {str(e)[:160]}")
+        else:
+            for (s, st, k, nf) in tasks:
+                try:
+                    results[s] = _one(s, st, nf) + (st, k)
+                except Exception as e:                          # noqa: BLE001
+                    errs.append(f"{s}: {type(e).__name__}: {str(e)[:160]}")
+    if errs:
+        raise FundingUnavailable(
+            f"资金费拉取失败 {len(errs)}/{len(tasks)} 个符号（env={meta['env']}）："
+            f"{errs[:3]} ⇒ 拒绝运行（不许给 NULL 让腿静默不触发）")
+
+    # ── ③ 串行合并（顺序确定）──
+    for sym, (rows, n_req, start_s, kind) in results.items():
+        ts, rates = series.get(sym, ([], []))
+        meta["fetched_requests"] += int(n_req)
+        last_fetch[sym] = float(now_s)
+        new: dict[int, float] = {}
+        for r in rows or []:
+            try:
+                new[int(r["fundingTime"]) // 1000] = float(r["fundingRate"])
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not new and kind == "forward":
+            # 该到了却没发布：不算失败（下一轮再补；已受 min_gap 限制不许空打）
+            meta["errors"].append(f"{sym}: 该有结算但返回空（未发布？）")
+        merged = dict(zip(ts, rates))
+        merged.update(new)
+        allt = sorted(merged)
+        series[sym] = (allt, [merged[t] for t in allt])
+        (meta["seeded"] if kind == "seed" else meta["forwarded"]).append(sym)
+
+    # 🔴 **覆盖率守门要的 `t_first` = 序列最早那一笔**（不再单独探测 —— 等价性论证见下方注释）：
+    #    回填起点是 `need_lo − 1 天` ⇒ 老标的必然能取到一笔 ≤ need_lo 的结算 ⇒
+    #    `series.min ≤ need_lo` ⇒ 守门 `cut_lo < t_first` 对**所有** bar 恒 False（= 覆盖充足，
+    #    与"真 t_first 远早于窗口"同结论）；新标的则 `series.min` 恰是它的第一笔结算 = 真 t_first。
+    #    ⇒ 两种情况用 `series.min` 都得到与回测 `fm.t_first` **一致**的判定，省掉每符号一次探测请求。
+    t_first = {sym: (ts[0] if ts else None) for sym, (ts, _r) in series.items()}
+
+    # ── 落盘（原子；滚动保留 60 天）──
+    try:
+        rows_out = []
+        keep_from = int(now_s) - FUNDING_CACHE_ROWS_KEEP_DAYS * 86_400
+        for sym, (ts, rates) in series.items():
+            for t, r in zip(ts, rates):
+                if t >= keep_from:
+                    rows_out.append({"symbol": sym,
+                                     "funding_time": pd.Timestamp(t, unit="s"),
+                                     "funding_rate": float(r)})
+        if rows_out:
+            pd.DataFrame(rows_out).to_parquet(cache_p, index=False)
+        meta["last_fetch_s"] = last_fetch
+        _write_json_atomic(meta_p, meta)
+    except OSError as e:                                        # noqa: BLE001
+        meta["errors"].append(f"缓存落盘失败（不影响本轮）：{type(e).__name__}: {str(e)[:120]}")
+    meta.pop("last_fetch_s", None)
+    return {"series": series, "t_first": t_first, "meta": meta}
+
+
+def attach_funding_cols(win, *, series: dict, t_first: dict, span_minutes: int,
+                        days_by_col: dict[str, int]):
+    """按回测定义把 `funding_<N>d` 列**逐 bar** 算出来（纯函数，numpy 向量化）。
+
+    语义（与 `sources.py::_crypto_cols_sql` 逐位一致）：
+
+        cut    = ts + span
+        cut_lo = cut − N 天
+        value  = Σ rate, t ∈ [cut_lo, cut)          # 左闭右开
+        NULL   = 该符号无结算序列 / `cut_lo < t_first`（覆盖率不足，不充数）
+
+    ⚠️ 求和用「前缀和之差」而非逐窗口累加：误差量级 `eps×Σ` ≈ 1e-16（远小于对拍判据
+    1e-12），换来 6048×58 行也能在**毫秒级**算完（逐窗口 Python 累加是秒级）。
+    """
+    import numpy as np                                      # noqa: PLC0415
+
+    out = win.copy()
+    times_all = win["time"].to_numpy().astype("datetime64[s]")
+    span = np.timedelta64(int(span_minutes), "m")
+    keys = sorted({str(s) for s in win["ts_code"].unique()})
+    for col, days in days_by_col.items():
+        vals = np.full(len(win), np.nan, dtype=float)
+        d = np.timedelta64(int(days), "D")
+        for sym in keys:
+            mask = (win["ts_code"] == sym).to_numpy()
+            if not mask.any():
+                continue
+            ts, rates = series.get(sym, ([], []))
+            if not ts:
+                continue                                  # 无序列 ⇒ 保持 NULL（fail-closed）
+            fund = np.array(ts, dtype="datetime64[s]")
+            rates_a = np.asarray(rates, dtype=float)
+            if len(fund) > 1 and fund[1:].min() < fund[:-1].max():
+                # 🔴 防御：输入乱序 ⇒ `searchsorted` 会静默给出**错的窗口值**（不报错、不越界）。
+                #    生产链 (`funding_series`) 已经排过序，但这是"错了也看不出来"的类别 ⇒ 这里再兜一层。
+                order = np.argsort(fund)
+                fund, rates_a = fund[order], rates_a[order]
+            cum = np.concatenate(([0.0], np.cumsum(rates_a)))
+            cut = times_all[mask] + span
+            lo = np.searchsorted(fund, cut - d, side="left")      # >= cut_lo
+            hi = np.searchsorted(fund, cut, side="left")          # <  cut（右端开）
+            s = cum[hi] - cum[lo]
+            tf = t_first.get(sym)
+            if tf is None:
+                s = np.full(len(s), np.nan)                   # 拿不到 t_first ⇒ 一律不充数
+            else:
+                s = np.where(cut - d < np.datetime64(int(tf), "s"), np.nan, s)
+            vals[mask] = s
+        out[col] = vals
+    return out
+
+
+def attach_funding_for_round(win, *, spec: dict, state_dir: Path, now_ms: int,
+                             fetch=None) -> tuple["Any", dict]:
+    """一轮用一次：算需要区间 → 取/缓存序列 → 加列。**拿不到就抛 `FundingUnavailable`。"""
+    days_by_col = funding_cols_of(spec)
+    if not days_by_col:
+        return win, {"ok": True, "columns": {}}
+    span_minutes = int(spec.get("bar_ms") or 300_000) // 60_000
+    days = max(days_by_col.values())
+    need_lo, need_hi = funding_need_seconds(win, span_minutes=span_minutes, days=days)
+    got = funding_series(symbols=list(spec["symbols"]), need_lo_s=need_lo,
+                         need_hi_s=need_hi, state_dir=state_dir,
+                         now_s=int(now_ms) // 1000, fetch=fetch)
+    out = attach_funding_cols(win, series=got["series"], t_first=got["t_first"],
+                              span_minutes=span_minutes, days_by_col=days_by_col)
+    info = {"ok": True, "columns": {}, "span_minutes": span_minutes,
+            "need_lo_s": need_lo, "need_hi_s": need_hi, **got["meta"]}
+    n_sym = len(spec["symbols"])
+    for col in days_by_col:
+        nulls = out[col].isna()
+        bad = sorted(out.loc[nulls, "ts_code"].unique().tolist())
+        info["columns"][col] = {
+            "null_rows": int(nulls.sum()), "n_null_symbols": len(bad),
+            "null_symbols": bad[:10],
+            "min": None if out[col].notna().sum() == 0 else float(out[col].min()),
+            "max": None if out[col].notna().sum() == 0 else float(out[col].max())}
+        if len(bad) >= n_sym:
+            # 全军覆没 = 数据面坏了 ⇒ 拒绝运行（不是"这一轮没信号"）
+            raise FundingUnavailable(
+                f"资金费覆盖率为 0（{n_sym} 个符号全部拿不到可用的 {col}）⇒ 拒绝运行："
+                f"全 NULL 会让相关腿静默不触发（每轮 rc=0 且有成交，没人会发现）")
+    return out, info
+
+
 # ────────────────────────── 目标权重：跑策略自己的 signals() ──────────────────────────
+
+#: **尺寸占位阈值**：`|v| ≤ PLACEHOLDER` 一律视为"这一行没有真实尺寸"。
+#: 策略把"这一刻没有新目标"写成 `weight=0.000001`（`crypto_magic_r1_b` 的 sg2 CTE）⇒
+#: 占位值是 1e-6，比它大两个数量级的 1e-4 才是安全的"真实值"分界。
+PLACEHOLDER = 1e-4
+
+#: `sizing` 口径标签（进轮明细 / 部署闸门 / `strategy_bridge` 对照，**别用自由文本**）
+#: * `weight`：`weight` 列 = **目标名义 ÷ 权益**（旧契约，原样使用）
+#: * `frac_x_lev`：`frac` 列 = **保证金 ÷ 权益** ⇒ 目标名义/权益 = `frac × leverage`（老板 2026-11-02 裁决 A）
+SIZING_WEIGHT = "weight"
+SIZING_FRAC_X_LEV = "frac_x_lev"
+
+
+class SizingUnavailable(RuntimeError):
+    """决策表里**没有任何一列带真实尺寸** ⇒ fail-closed（不许静默产出全 0 目标）。
+
+    DEF-20261102-10（2026-11-02 开单、11-04 复核）：旧实现按"列在不在"挑尺寸列
+    （`weight` 列永远在 ⇒ 永远挑 `weight`），而 frac 语义的策略把 `weight` 写成占位 `1e-6`
+    ⇒ `|weight| > 1e-4` 一行都没有 ⇒ 每个目标都回落到 `absent` ⇒ **实盘一单都不开，且全绿**。
+    """
+
+
+def frac_to_weight(frac, leverage) -> float:
+    """`frac`（**保证金 ÷ 权益**）× 交易所杠杆 ⇒ 目标权重（**名义 ÷ 权益**）。
+
+    老板 2026-11-02「裁决 A」：开仓行写 `frac` + `leverage`，`名义 = 权益 × frac × leverage`。
+    **这里不兜底**：`frac` 有值却没有合法 `leverage` ⇒ 抛 `SizingUnavailable`。
+    静默按 1.0 兜底会把名义**算小三倍**（r5：0.0618 vs 应有的 0.1855），比报错危险得多。
+    """
+    try:
+        f = float(frac)
+    except (TypeError, ValueError) as e:
+        raise SizingUnavailable(f"frac 不是数字：{frac!r}（{e}）") from e
+    try:
+        lev = float(leverage)
+    except (TypeError, ValueError) as e:
+        raise SizingUnavailable(
+            f"frac 口径需要 leverage 才能换算名义（收到 {leverage!r}）—— "
+            f"静默按 1x 算会把名义算小（r5：0.0618 vs 应有 0.1855）") from e
+    if not math.isfinite(lev) or lev <= 0:
+        raise SizingUnavailable(
+            f"leverage 必须是有限正数（收到 {leverage!r}）：frac 口径下 "
+            f"目标名义 = 权益×frac×leverage，杠杆读不到就没法算对")
+    return f * lev
+
+
+def _size_basis(con, dec_pq: str) -> dict:
+    """**判定哪一列真的带尺寸**（DEF-20261102-10）。返回 `{size_col, weight_real, frac_real, note}`。
+
+    规则（老板/Lead 2026-11-04 定，别改）：
+
+    1. 只看"**存在真实值**（`|v| > PLACEHOLDER`）的**行数 > 0**"的那一列 —— 不是"列在不在"；
+    2. 两列都有真实值时 ⇒ **以 `frac` 为准**（新语义），并**打日志说明**；
+    3. 两列都没有 ⇒ **抛 `SizingUnavailable`**（fail-closed，不许静默产出全 0）。
+
+    ⚠️ 第 2 条的已知代价：同时写两列真值的策略（本仓目前没有）会被按 frac 换算 ⇒
+    名义 = weight × leverage。真出现这种策略时应当在策略侧二选一，而不是放宽这里。
+    """
+    cols = {r[0] for r in con.execute(
+        "DESCRIBE SELECT * FROM read_parquet(?)", [dec_pq]).fetchall()}
+    n_w = n_f = 0
+    if "weight" in cols:
+        n_w = int(con.execute(
+            f"SELECT count(*) FROM read_parquet(?) WHERE abs(weight) > {PLACEHOLDER}",
+            [dec_pq]).fetchone()[0])
+    if "frac" in cols:
+        n_f = int(con.execute(
+            f"SELECT count(*) FROM read_parquet(?) WHERE abs(frac) > {PLACEHOLDER}",
+            [dec_pq]).fetchone()[0])
+    note = ""
+    if n_f > 0:
+        size_col = "frac"
+        if n_w > 0:
+            note = (f"weight 与 frac **都有真实值**（{n_w}/{n_f} 行）⇒ 按新语义取 frac"
+                    f"（w = frac×leverage）；若该策略两者含义不同，应在策略侧二选一")
+            print(f"[warn] {note}", file=sys.stderr)
+    elif n_w > 0:
+        size_col = "weight"
+    else:
+        raise SizingUnavailable(
+            f"决策表里没有任何一列带真实尺寸（weight_real={n_w} / frac_real={n_f}；"
+            f"列={sorted(cols)}；阈值 |v|>{PLACEHOLDER:g}）⇒ 拒绝产出目标："
+            f"静默给出「全部 absent」会让实盘每轮都 0 目标且全绿（DEF-20261102-10）")
+    return {"size_col": size_col, "weight_real": n_w, "frac_real": n_f,
+            "note": note, "cols": sorted(cols)}
+
+
+def targets_from_decisions(dec_pq: str, *,
+                           max_age_s: float | None = None) -> dict:
+    """**决策 parquet（策略输出）→ 目标权重**（纯读盘；不跑策略、不联网 ⇒ 可离线测）。
+
+    DEF-20261102-10 的修复面就在这里（2026-11-04）：
+
+    * **尺寸列按"有没有真实值"选**，而不是"列在不在"（见 `_size_basis`）；
+    * **`frac` 口径必须乘杠杆**（`frac_to_weight`）—— `frac` 是**保证金/权益**，不是名义/权益；
+    * `sizing` 回报实际口径：`weight`（原样）/ `frac_x_lev`（已换算）——
+      两者**不许混读**（把 `frac_x_lev` 当"未换算的旧口径"会再次把名义算小 3 倍）。
+
+    其余语义一律沿用旧实现（别顺手改）：`signal=0 ⇒ 显式 0.0（平仓）`、
+    `signal=1 但回溯不到真实尺寸 ⇒ absent`、`w_src` 必须带**来源时刻**做新鲜度闸。
+
+    ## 为什么不能直接 `signal × weight`（2026-10-27 实测策略输出后定）
+
+    旧契约策略（`crypto_magic_r1_b` 的 sg2 CTE）把重量写成
+    `CASE WHEN sig=1 AND lag(sig)=0 THEN w_tgt ELSE 0.000001 END`
+    ⇒ **`1e-06` 是占位**（"这一刻没有新目标"），**不是**真实权重；而 `signal` 是**持续态**
+    （`sig=1` 连出 N 根 = 持有中）。所以真正要的是"最新那根 `signal=1`，往回找**最近一次
+    真实尺寸**及其来源时刻"，而不是把当行 `signal × 当行尺寸` 相乘（那会把 1e-6 当目标建仓）。
+    ⚠️ `signal=0` 必须落**显式 0.0**（平的意图），不能靠"从 targets 里消失"表达 ——
+    那与"缺数据"无法区分，执行层只能当全平（DEF-20261027-22）。
+    """
+    import duckdb                                       # noqa: PLC0415
+
+    con = duckdb.connect(":memory:")
+    try:
+        basis = _size_basis(con, dec_pq)
+        size_col = basis["size_col"]
+        cols = set(basis["cols"])
+        # `leverage` 列缺席时给 NULL（而不是让 SQL 直接 binder error）——这样 frac 口径会走到
+        # `frac_to_weight` 的**结构化报错**，而不是一句 DuckDB 内部错误。
+        lev_expr = "leverage" if "leverage" in cols else "CAST(NULL AS DOUBLE)"
+        latest = con.execute(
+            "SELECT max(time) FROM read_parquet(?)", [dec_pq]).fetchone()[0]
+        n_rows = int(con.execute(
+            "SELECT count(*) FROM read_parquet(?)", [dec_pq]).fetchone()[0])
+        # 每行取"该标的在 <= 本 bar 的最近一次真实尺寸"，**连同它的来源时刻与杠杆**
+        # （一次窗口函数扫完，不用三个相关子查询）。
+        rows = con.execute(
+            "WITH d AS (SELECT * FROM read_parquet(?)),\n"
+            "     cur AS (SELECT ts_code, time, signal FROM d\n"
+            "             WHERE time = (SELECT max(time) FROM d)),\n"
+            f"    real AS (SELECT ts_code, time, {size_col} AS w, {lev_expr} AS lev FROM d\n"
+            f"             WHERE abs({size_col}) > {PLACEHOLDER}),\n"
+            "     j AS (SELECT c.ts_code AS ts_code, c.signal AS signal, r.w AS w,\n"
+            "                  r.time AS w_time, r.lev AS lev,\n"
+            "                  row_number() OVER (PARTITION BY c.ts_code\n"
+            "                                     ORDER BY r.time DESC) AS rn\n"
+            "           FROM cur c LEFT JOIN real r\n"
+            "             ON r.ts_code = c.ts_code AND r.time <= c.time)\n"
+            "SELECT ts_code, signal, w, w_time, lev FROM j WHERE rn = 1",
+            [dec_pq]).fetchall()
+    finally:
+        con.close()
+
+    # 🔴 `frac` ⇒ 名义：显式换算（**不是**在 SQL 里悄悄乘，方便单测逐位验证）
+    triples: list[tuple] = []
+    for ts_code, sig, w, w_time, lev in rows:
+        if size_col == "frac" and w is not None:
+            try:
+                w = frac_to_weight(w, lev)
+            except SizingUnavailable as e:
+                raise SizingUnavailable(f"{ts_code}: {e}") from e
+        triples.append((ts_code, sig, w))
+    targets, absent = map_targets(triples)
+    # 🔴 DEF-20261031-04 新鲜度闸：来源时刻过老 ⇒ 目标置 0（见 `apply_freshness` docstring）
+    w_times = {str(r[0]): r[3] for r in rows if r[3] is not None}
+    max_age = _max_weight_age_s() if max_age_s is None else float(max_age_s)
+    targets, expired = apply_freshness(targets, w_times, as_of=latest, max_age_s=max_age)
+    return {"targets": targets, "absent": absent, "as_of": str(latest),
+            "expired": expired, "max_weight_age_s": max_age,
+            "sizing": SIZING_WEIGHT if size_col == "weight" else SIZING_FRAC_X_LEV,
+            "size_basis": basis,
+            "gross": round(sum(abs(v) for v in targets.values()), 6),
+            "rows": n_rows}
+
+
+def _max_weight_age_s() -> float:
+    """新鲜度窗口：env `ADATA_MAGIC_MAX_WEIGHT_AGE_S`，**只许更严**（与 `RiskLimits.from_env` 同语义）。
+
+    非法 / 空 / ≤0 ⇒ 回缺省；大于缺省 ⇒ 夹回缺省（否则"设成 100 年"就等于关闸）。
+    """
+    try:
+        v = float(os.environ.get("ADATA_MAGIC_MAX_WEIGHT_AGE_S")
+                  or DEFAULT_MAX_WEIGHT_AGE_S)
+    except (TypeError, ValueError):
+        v = DEFAULT_MAX_WEIGHT_AGE_S
+    if v <= 0:
+        v = DEFAULT_MAX_WEIGHT_AGE_S
+    return min(v, DEFAULT_MAX_WEIGHT_AGE_S)
+
 
 def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
                       allow_short: bool = True) -> dict:
     """bars → `run_to_parquet(weight_rebalance=True)` → 最新 time 那批目标权重。
 
     返回 `{"targets": {sym: signed_weight}, "as_of": "YYYY-MM-DDTHH:MM:SS",
-           "sizing": "weight", "rows": int, "seconds": float}`。
+           "sizing": "weight" | "frac_x_lev", "gross": float, "rows": int, "seconds": float}`。
     """
     apps = _root() / "apps"
     if str(apps) not in sys.path:
         sys.path.insert(0, str(apps))
-    import duckdb                                       # noqa: PLC0415
     from strategy.loader import load                    # noqa: PLC0415
     from strategy.runner import run_to_parquet          # noqa: PLC0415
 
@@ -149,62 +694,14 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
     run_to_parquet(strat, bars_pq, dec_pq, allow_short=allow_short,
                    weight_rebalance=True)          # 🔴 每根 bar 都出决策
 
-    con = duckdb.connect(":memory:")
-    try:
-        # 🔴 **目标权重怎么提取**（2026-10-27 实测策略输出后定，别凭直觉写）：
-        #    策略 `weight_out` 的语义（`crypto_magic_r1_b.py` 的 sg2 CTE）是
-        #        CASE WHEN sig=1 AND lag(sig)=0 THEN w_tgt ELSE 0.000001 END
-        #    ⇒ **`1e-06` 是占位**（"这一刻没有新目标"），**不是**真实权重。
-        #    而 `signal` 是**持续态**（`sig=1` 连出 N 根 = 持有中）⇒ 真正要的是：
-        #      · 最新那根 `signal=1` ⇒ 目标 = 它所在信号段的 `w_tgt`（往回找最近的非占位 weight）
-        #      · 最新那根 `signal=0` ⇒ 无目标（平掉）
-        #    直接 `signal × weight` 相乘会把占位值当成 0.000001 的目标 ⇒ 静默建出错误仓位。
-        #    ⚠️ 2026-10-27（DEF-20261027-22）：`signal=0` 必须落**显式 0.0**（平的意图），
-        #       不能靠"从 targets 里消失"表达 —— 那与"缺数据"无法区分，执行层只能当全平。
-        latest = con.execute(
-            "SELECT max(time) FROM read_parquet(?)", [dec_pq]).fetchone()[0]
-        cols = {r[0] for r in con.execute(
-            "DESCRIBE SELECT * FROM read_parquet(?)", [dec_pq]).fetchall()}
-        size_col = "weight" if "weight" in cols else "frac"
-        PLACEHOLDER = 1e-4        # ≤ 这个值一律视为"无目标"
-        rows = con.execute(
-            "WITH d AS (SELECT * FROM read_parquet(?)),\n"
-            "     cur AS (SELECT ts_code, time, signal FROM d\n"
-            "             WHERE time = (SELECT max(time) FROM d)),\n"
-            f"    real AS (SELECT ts_code, time, {size_col} AS w FROM d\n"
-            f"             WHERE abs({size_col}) > {PLACEHOLDER})\n"
-            "SELECT c.ts_code, c.signal,\n"
-            "       (SELECT r.w FROM real r WHERE r.ts_code = c.ts_code AND r.time <= c.time\n"
-            "        ORDER BY r.time DESC LIMIT 1) AS w_src,\n"
-            # 🔴 DEF-20261031-04：必须同时取**来源时刻** —— 没有它就无法判"这个权重有多老"
-            #    （旧实现只取 w，导致引擎用 27h55m 前的权重建仓且无从发现）。
-            "       (SELECT r.time FROM real r WHERE r.ts_code = c.ts_code AND r.time <= c.time\n"
-            "        ORDER BY r.time DESC LIMIT 1) AS w_time\n"
-            "FROM cur c WHERE c.signal IS NOT NULL",
-            [dec_pq]).fetchall()
-        n_rows = con.execute("SELECT count(*) FROM read_parquet(?)", [dec_pq]).fetchone()[0]
-    finally:
-        con.close()
-
-    targets, absent = map_targets([(r[0], r[1], r[2]) for r in rows])
-    # 🔴 DEF-20261031-04 新鲜度闸：来源时刻过老 ⇒ 目标置 0（见 `apply_freshness` docstring）
-    w_times = {str(r[0]): r[3] for r in rows if r[3] is not None}
-    # env 覆盖**只许更严**（窗口更短），与 `RiskLimits.from_env()` 同一语义：
-    # 非法/空/≤0 ⇒ 回缺省；大于缺省 ⇒ 夹回缺省（否则"设成 100 年"就等于关闸）。
-    try:
-        _env_age = float(os.environ.get("ADATA_MAGIC_MAX_WEIGHT_AGE_S")
-                         or DEFAULT_MAX_WEIGHT_AGE_S)
-    except (TypeError, ValueError):
-        _env_age = DEFAULT_MAX_WEIGHT_AGE_S
-    if _env_age <= 0:
-        _env_age = DEFAULT_MAX_WEIGHT_AGE_S
-    max_age = min(_env_age, DEFAULT_MAX_WEIGHT_AGE_S)
-    targets, expired = apply_freshness(targets, w_times, as_of=latest, max_age_s=max_age)
-    return {"targets": targets, "absent": absent, "as_of": str(latest),
-            "expired": expired, "max_weight_age_s": max_age,
-            "sizing": "weight" if size_col == "weight" else "frac_legacy",
-            "gross": round(sum(abs(v) for v in targets.values()), 6),
-            "rows": int(n_rows), "seconds": round(time.time() - t0, 2)}
+    # 🔴 取目标的**全部逻辑**在 `targets_from_decisions`（2026-11-04 抽出，只读盘 ⇒ 可离线测）：
+    #    · 尺寸列按"有没有真实值"选（`_size_basis`）；`frac` 口径乘杠杆（`frac_to_weight`）；
+    #    · `signal=0 ⇒ 显式 0.0（平仓）`、回溯不到真实尺寸 ⇒ `absent`（DEF-20261027-22 语义不变）；
+    #    · 来源时刻的新鲜度闸（DEF-20261031-04）不变。
+    #    历史口径注释（为什么不能直接 `signal × weight`）随实现搬到了那个函数里。
+    out = targets_from_decisions(dec_pq)
+    out["seconds"] = round(time.time() - t0, 2)
+    return out
 
 
 def map_targets(rows) -> "tuple[dict[str, float], list[str]]":
@@ -300,13 +797,85 @@ def apply_freshness(targets: dict[str, float], w_times: dict[str, object], *,
     return out, expired
 
 
+class _ReplayAccount:
+    """把**已经拿到**的 `/fapi/v2/account` 响应回放给 `account_snapshot()`（一次请求两处用）。
+
+    🔴 为什么要有这个东西（2026-11-05，DEF-20261103-23 ①）：
+    `equity.margin_used` 与 `Σ positions.margin` 必须来自**同一次交易所响应**才可能逐位相等。
+    而"解析账户字段"这件事必须只有一份实现（`account.account_snapshot`，见 account.py §1）——
+    所以不让 magic 自己再解析一遍，而是把响应塞回去重放：**请求次数不变**（仍是一次 `account()`），
+    解析路径不变，持仓却与 `margin_used` 同刻。
+    """
+
+    def __init__(self, acc: dict) -> None:
+        self._acc = acc
+
+    def account(self) -> dict:
+        return self._acc
+
+
+def _amt(p) -> float:
+    try:
+        return float(p.get("positionAmt") or p.get("amt") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _pos_row(p: dict) -> dict:
+    """把一行持仓（`/fapi/v2/account.positions[]` 或 `/fapi/v2/positionRisk[]`）归一成台账行。
+
+    `mark_price`：account 响应**没有** `markPrice`，但 `notional = mark × amt`
+    ⇒ `|notional|/|amt|` 就是那一刻的标记价（也正是交易所算 `positionInitialMargin` 用的价）。
+    positionRisk 响应有 `markPrice`，直接用。**两边都不猜**：取不到就留 0，让
+    `ledger.margin_of_position()` 的兜底档显式标出来。
+
+    `notional` 一并传给台账：`margin_of_position()` 用它算 `|notional|/lev`
+    （= 交易所账户级 `totalPositionInitialMargin` 的同一个式子）。
+    """
+    amt = float(p.get("positionAmt") or 0)
+    notional = p.get("notional")
+    mark = p.get("markPrice") or p.get("mark_price")
+    if mark in (None, "") and notional not in (None, "") and amt:
+        try:
+            mark = abs(float(notional)) / abs(amt)
+        except (TypeError, ValueError):
+            mark = None
+    return {"symbol": p.get("symbol"), "amt": amt,
+            "entry_price": p.get("entryPrice") or p.get("entry_price"),
+            "mark_price": mark,
+            "unrealized": p.get("unRealizedProfit") or p.get("unrealizedProfit"),
+            "leverage": p.get("leverage"),
+            "notional": notional,
+            "margin": p.get("positionInitialMargin") or p.get("margin")}
+
+
+def positions_from_account(acc: dict) -> list[dict] | None:
+    """`/fapi/v2/account` 的 `positions[]` → 台账持仓行（**只保留 `positionAmt != 0`**）。
+
+    返回 `None` = 响应里**没有** `positions` 数组（端点变了/半截响应）⇒ 调用方必须
+    显式退回 positionRisk 并**留痕**（不许把"没拿到"当成"没持仓"）。
+    """
+    rows = (acc or {}).get("positions")
+    if not isinstance(rows, list):
+        return None
+    return [_pos_row(p) for p in rows if _amt(p) != 0]
+
+
 def _st_snapshot(client, *, dry: bool = False) -> None:
-    """只读账户并写一条 `equity` 心跳（不下单、不碰 bar 闸）。早退路径专用。
+    """只读账户并写一条 `equity` 心跳 **+ 持仓行**（不下单、不碰 bar 闸）。早退路径专用。
 
     🔴 `dry=True` 时把 `dry` 传给台账（DEF-20261031-10）：安全态（dry_run）不许往
     **事实表**写行，否则"dry 一轮后台账行数变了"，历史脏行还会压制真实开仓。
     ⚠️ **不要**写成 `dry=not exec_on`：EXEC=off 的只读监测轮**必须**写 equity 心跳，
     否则 selfcheck C1（靠 equity 两条间隔判活）与 C3 对账会整片红。
+
+    🔴 **2026-11-05（DEF-20261103-23）：早退轮也要写持仓行**，不再传 `positions=[]`。
+    过去这里显式写空列表、却传真实的 `margin_used` ⇒ 后修期 **580/724 个 ts** 的
+    `margin_used > 0` 而持仓 0 行：① `Σ positions.margin` 恒 0 ⇒ 聚合判据恒红；
+    ② `selfcheck` C8（近 30 分钟持仓快照白名单）与 C4 半②（目标↔持仓）把"没采"
+    读成"没持仓" ⇒ 刚开的仓在快照里"不存在"。**代价为零**：本函数本来就调了一次
+    `account()`，而 `/fapi/v2/account` 的响应里**自带** `positions[]`
+    （逐仓下 `positionRisk` 的 `positionInitialMargin` 反而是 null）。
     """
     from . import ledger as led_mod                     # noqa: PLC0415
     try:
@@ -315,10 +884,20 @@ def _st_snapshot(client, *, dry: bool = False) -> None:
         from .account import account_snapshot                     # noqa: PLC0415
 
         # 心跳也走**同一口径**：读不到可信权益就**不写**（写一条 0 会把 C1 心跳判据污染成"正常"）
-        acct = account_snapshot(client)
+        raw_acc = client.account()
+        acct = account_snapshot(_ReplayAccount(raw_acc))
+        pos = positions_from_account(raw_acc)
+        if pos is None:
+            # 响应里没有 `positions[]`（端点变了/半截响应）⇒ 显式退回 positionRisk 并**留痕**。
+            # 连它也读不到 ⇒ 传空列表**让判据去红**（`ledger.margin_aggregate_judge` 会往
+            # risk_events 落 MARGIN_AGG_MISMATCH）—— 不许把"没采到"写成"没持仓"还当正常。
+            try:
+                pos = [_pos_row(p) for p in (client.position_risk() or []) if _amt(p) != 0]
+            except Exception:                                # noqa: BLE001
+                pos = []
         led.snapshot_account(equity=acct["equity"], wallet=acct["wallet"],
                              available=acct["available"], unrealized=acct["unrealized"],
-                             margin_used=acct["margin_used"], positions=[], dry=dry)
+                             margin_used=acct["margin_used"], positions=pos, dry=dry)
     except Exception:                                    # noqa: BLE001
         pass                                             # 心跳失败不阻断本轮
 
@@ -365,6 +944,32 @@ def _single_flight_magic(fn):
     return wrapper
 
 
+def _filter_tradable(client: Any, symbols: list[str]) -> tuple[list[str], list[str]]:
+    """按 `exchangeInfo` 分出「本交易所可交易」与「不可交易」两拨。
+
+    为什么需要（2026-11-04 实测）：testnet 的 `exchangeInfo` 里没有的标的（如 `ICPUSDT`）
+    **仍能从 `/fapi/v1/klines` 拉到历史 bar**（实测 1000 根、最新到 2022-06-09）⇒ 每轮把它
+    merge 回缓存 ⇒ 该标的的"自己的最新 bar"永远停在 2022 ⇒ 滚动保留永不裁剪 ⇒ `lag_bars`
+    十几万根 ⇒ `cache.ok` 永久 False。**剔除后**缓存水位判据只对真能交易的标的负责。
+
+    取向：**取不到 exchangeInfo 就原样返回**（不误杀；真问题由其它判据兜），
+    取到了就严格按 `status == TRADING` 放行。
+    """
+    try:
+        info = client.exchange_info()
+        rows = info.get("symbols") if isinstance(info, dict) else info
+        rows = rows or []
+        ok = {str(r.get("symbol")) for r in rows
+              if str(r.get("status") or "").upper() == "TRADING"}
+        if not ok:
+            return list(symbols), []
+        keep = [s for s in symbols if s in ok]
+        drop = [s for s in symbols if s not in ok]
+        return keep, drop
+    except Exception:                                          # noqa: BLE001
+        return list(symbols), []
+
+
 @_single_flight_magic
 def run_round(*, env: str = "testnet", strategy_path: str | None = None,
               dry_run: bool = False, limit: int = DEFAULT_LIMIT,
@@ -409,7 +1014,29 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     from .intraday import make_bucket                   # noqa: PLC0415
     client = UmClient(env=env, recv_window_ms=60_000, budget_s=300.0,
                       bucket=make_bucket())
-    bars_by_sym, meta = fetch_bars(client, spec["symbols"], spec["interval"], limit=limit)
+    # 🔴 **不可交易标的先剔掉**（2026-11-04 实测，magicr5 上实盘时踩到）：
+    #    testnet 的 `exchangeInfo` 里**不存在**的标的（如 `ICPUSDT`，testnet 早已下架）
+    #    **仍能从 `/fapi/v1/klines` 拉到历史 bar** —— 实测拿到 1000 根、最新只到 2022-06-09。
+    #    ⇒ 每轮 `merge` 把它们写回缓存，而滚动保留按"**该标的自己的**最新 bar"算
+    #    ⇒ 2022 年的行**永不被裁剪** ⇒ `lag_bars ≈ 154,501`、`min_bars 1000 < 12800`
+    #    ⇒ `cache.ok` **永久 False** ⇒ preflight P8 / selfcheck C9 恒红，而引擎照常交易
+    #    （判据失去意义；部署闸门永远过不去）。
+    #    处置：按 `exchangeInfo` 过滤 —— 不可交易 ⇒ **不进** fetch/merge/seed/window/funding，
+    #    只记进 `symbols_dropped`（与 `targets_absent_symbols` 同语义：它本来就下不了单）。
+    #    ⚠️ **可交易**标的的滞后照旧判红 —— 这不是放宽判据，是剔除本交易所根本不存在的标的。
+    keep_syms, dropped_syms = _filter_tradable(client, spec["symbols"])
+    if dropped_syms:
+        spec = {**spec, "symbols": keep_syms}
+        out["symbols_dropped"] = {"count": len(dropped_syms), "symbols": dropped_syms[:20],
+                                  "why": "exchangeInfo 里没有（或非 TRADING）⇒ 本交易所不可交易"}
+        print(f"[warn] 剔除本交易所不可交易的标的 {len(dropped_syms)} 只：{dropped_syms[:8]}",
+              file=sys.stderr)
+    if not keep_syms:
+        out.update(ok=False, code="NO_TRADABLE_SYMBOLS",
+                   reason="过滤后没有任何可交易标的 ⇒ 本轮拒绝运行（先查 exchangeInfo/池子）")
+        out["seconds"] = round(time.time() - t0, 2)
+        return out
+    bars_by_sym, meta = fetch_bars(client, keep_syms, spec["interval"], limit=limit)
     now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     df = klines_to_frame(bars_by_sym, now_ms=now_ms)
     cur_bar_ms = int(df["time"].max().replace(tzinfo=timezone.utc).timestamp() * 1000) \
@@ -458,9 +1085,13 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                                  need=need)
         if not cinfo.get("ok"):
             # 冷启动 / 长停机：每轮只花 45s 补种子（分几轮自动补满；期间 fail-closed 不交易）
+            # 🔴 `interval=` **必须传**（2026-11-04 实测事故）：`bars_cache.seed()` 用**函数参数**
+            #    `interval`（缺省 `"5m"`）拼 `/fapi/v1/klines`；不传就对 15m 策略拉 5m 数据，
+            #    再经 merge 落进 15m 缓存 ⇒ 下一轮起永久 fail-closed（rc=0 + skipped，看起来正常）。
+            #    实测症状：15m 缓存里混进 44,720 根 5m 行，最早时间 = `now − ADATA_BARS_CACHE_DAYS`。
             out["cache_seed"] = bars_cache.seed(
                 client, spec["symbols"], path=cache_p, now_ms=now_ms,
-                days=bars_cache.KEEP_DAYS, need=need,
+                days=bars_cache.KEEP_DAYS, need=need, interval=spec["interval"],
                 time_limit_s=bars_cache.DEFAULT_SEED_TIME_LIMIT_S)
             cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms,
                                      need=need)
@@ -491,14 +1122,45 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                     "window_bars": int(len(win)),
                     "detail": str(cinfo.get("detail") or "")[:200]}
 
+    # 🔴 **派生列装配**（2026-11-04，magicr5 上实盘的硬前置）：策略声明了
+    #    `crypto_columns`（如 `funding_3d`）⇒ 必须在**喂给策略之前**把它算进 bars。
+    #    实盘 bars 原本只有 BAR_COLUMNS ⇒ 策略 SQL 引用 `funding_3d` 直接 Binder Error、每轮 rc=1。
+    #    ⚠️ 装配点是 `win`（**缓存窗口**，策略真正的输入），不是本轮增量 `df`。
+    #    🔴 拿不到资金费 ⇒ `FundingUnavailable` ⇒ **本轮拒绝运行**（rc≠0、不下单、不推进 bar 闸）：
+    #       给 NULL 会让 `funding_3d IS NOT NULL` 那条闸永远不成立 ⇒ 腿静默死掉且全绿。
+    try:
+        win, _finfo = attach_funding_for_round(win, spec=spec, state_dir=st, now_ms=now_ms)
+        out["funding"] = _finfo
+    except FundingUnavailable as e:
+        out.update(ok=False, code="FUNDING_UNAVAILABLE", reason=str(e)[:300])
+        out["funding"] = {"ok": False, "detail": str(e)[:300]}
+        print(f"[fail] 资金费不可用 ⇒ 本轮拒绝运行（fail-closed）：{str(e)[:240]}",
+              file=sys.stderr)
+        _append_round_log(st, out, cur_bar_ms=cur_bar_ms, exec_on=exec_on, dry_run=dry_run)
+        out["seconds"] = round(time.time() - t0, 2)
+        return out
+
     # 🔴 必须用**解析后的** `spec["path"]`，不能用入参 `strategy_path`：
     #    入参缺省是 None（指针/env 两层解析在 `load_spec` 里做）⇒ 传 None 会变成
     #    `load("None")` ⇒ `BadArgs: 读取策略失败 None: No such file or directory`。
     #    这个坑一直潜伏到 2026-10-28 才炸：那天把调度器里"env 提升成 --strategy"去掉后，
     #    入参第一次真的变成 None ⇒ 线上（testnet）连续报错、preflight P3/P4/P8 判 BLOCKED。
-    res = targets_from_bars(win, str(spec["path"]), st / "magic_work")
+    try:
+        res = targets_from_bars(win, str(spec["path"]), st / "magic_work")
+    except SizingUnavailable as e:
+        # 🔴 DEF-20261102-10（2026-11-04）：决策表里没有任何一列带真实尺寸
+        #    ⇒ **本轮不产出目标、不下单、不推进 bar 闸**，并以 rc≠0 让调度器/预检看见。
+        #    旧行为是静默把每个标的都塞进 `absent`（= 目标全空、日志全绿）——
+        #    那正是 magicr5 部署上去"一单都不开"的形态。
+        out.update(ok=False, code="SIZING_UNAVAILABLE", reason=str(e)[:300])
+        out["sizing"] = None
+        out["seconds"] = round(time.time() - t0, 2)
+        return out
     out.update({"targets": res["targets"], "as_of": res["as_of"],
-                "gross": res["gross"], "targets_seconds": res["seconds"]})
+                "gross": res["gross"], "targets_seconds": res["seconds"],
+                # 🔴 尺寸口径必须进轮明细（2026-11-04）：`frac_x_lev` = frac 已乘杠杆，
+                #    与 `weight` 不通用；`size_basis` 给"为什么选这一列"（两列都有真值时可见）。
+                "sizing": res.get("sizing"), "size_basis": res.get("size_basis")})
     # 「策略没表态」的标的（signal IS NULL / 回溯不到真实权重）——**不是零目标**。
     # 它们若有持仓，本轮不会动（fail-closed），且这个数必须进轮明细让判据看见。
     out["targets_absent"] = {"n": len(res.get("absent") or []),
@@ -519,10 +1181,20 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
             out.setdefault("warnings", []).append(f"STALE_TARGET 落账失败: {_sym}")
     # 🔴 权益读取收进 `account.account_snapshot`（2026-10-28）：读成 0 时**抛**，
     #    不让"权益 0 ⇒ 目标全 0 ⇒ 把仓位全卖光"这条静默清仓面存在。
+    #
+    # 🔴 **2026-11-05（DEF-20261103-23 ①）：`account()` 只读一次，快照用同一份响应里的持仓**。
+    #    原因（实测）：`/fapi/v2/positionRisk` 的 `positionInitialMargin` 在**逐仓下也是 null**
+    #    （`marginType=isolated` 实测 null；全仓同样 null）⇒ 拿它写 `positions.margin` 只能猜；
+    #    而 `/fapi/v2/account` 的 `positions[]` **带值**，且 `Σ positions.positionInitialMargin`
+    #    **逐位等于** `totalPositionInitialMargin`（实测 276.30170553 / 276.30170553）。
+    #    两者来自**同一次响应** ⇒ `equity.margin_used` 与 `Σ positions.margin` 天生同一时刻，
+    #    不再受"两次端点采样之间标记价跳动"影响（那是 2026-11-04 那批 0.02~0.25 残差的来源）。
+    #    `positionRisk` 仍然要读 —— 下单/强平/护栏需要 `liquidationPrice`（account 响应里没有）。
     from .account import AccountUnavailable, account_snapshot        # noqa: PLC0415
 
     try:
-        acct = account_snapshot(client)
+        raw_acc = client.account()
+        acct = account_snapshot(_ReplayAccount(raw_acc))
     except AccountUnavailable as e:
         # 不下单、也不写 equity 心跳（本轮**没有可信权益**，写一条 0 会把 C1 心跳判据污染成"正常"）
         out.update(ok=False, code="ACCOUNT_UNAVAILABLE", reason=str(e)[:200])
@@ -533,20 +1205,19 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     equity = acct["equity"]
     out["account"] = {"equity": equity, "wallet": acct["wallet"],
                       "available": acct["available"], "margin_used": acct["margin_used"]}
+    _snap_pos = positions_from_account(raw_acc)
+    if _snap_pos is None:                       # 响应里没有 positions[] ⇒ 退回 positionRisk（可见）
+        _snap_pos = [_pos_row(p) for p in positions if _amt(p) != 0]
+        out["snapshot_positions_from"] = "positionRisk_fallback"
+    else:
+        out["snapshot_positions_from"] = "account"
+    out["snapshot_positions_n"] = len(_snap_pos)
     led.snapshot_account(equity=equity,
                          wallet=out["account"]["wallet"],
                          available=out["account"]["available"],
                          unrealized=acct["unrealized"],
                          margin_used=out["account"]["margin_used"],
-                         positions=[{"symbol": p.get("symbol"),
-                                     "amt": p.get("positionAmt"),
-                                     "entry_price": p.get("entryPrice"),
-                                     "mark_price": p.get("markPrice"),
-                                     "unrealized": p.get("unRealizedProfit"),
-                                     "leverage": p.get("leverage"),
-                                     "margin": p.get("positionInitialMargin")}
-                                    for p in positions
-                                    if float(p.get("positionAmt") or 0) != 0],
+                         positions=_snap_pos,
                          # DEF-20261031-10: dry_run rounds must not write fact rows
                          dry=bool(dry_run))
 
@@ -577,13 +1248,24 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                        "summary": r.summary(), "placed": r.placed,
                        "rejected": r.rejected, "failed": r.failed, "skipped": r.skipped,
                        # 2026-11-02 P4（缺陷单 20261102-01）：有标的不是逐仓 ⇒ 单全拒 + 整轮失败
-                       "margin_blocked": bool(r.margin_blocked)}
+                       "margin_blocked": bool(r.margin_blocked),
+                       # 🔴 强平观测（2026-11-04）：逐标的 `liquidationPrice` 读数 + 预警汇总。
+                       #    它不是闸 —— 读不到强平价**不会**让 rejected 多一条，但一定看得见。
+                       "liq": r.liq}
         if r.margin_blocked:
             # 验收项②：全仓账户下单必须 rc≠0 —— 不许"拒了单还报绿"
             out.update(ok=False, code="MARGIN_MODE_NOT_ISOLATED",
                        reason="有标的保证金模式不是逐仓（回测按逐仓建模）⇒ 该标的单全拒")
     else:
         out["exec"] = {"note": "ADATA_CRYPTO_EXEC != on ⇒ 本轮不下单（只对账）"}
+        # 🔴 **不下单也要观测**（2026-11-04）：EXEC=off 是安全态、也是常见的观察态，
+        #    而"离强平还有多远"与下不下单无关。`dry=True` ⇒ 只落 `dry_events.jsonl`，
+        #    绝不往 `risk_events` 这张事实表写（与 record_risk 的口径一致）。
+        try:
+            _obs, _lw = ex.watch_liq(positions, acct, led, dry=True)
+            out["exec"]["liq"] = {"readings": _obs, **_lw}
+        except Exception as e:                              # noqa: BLE001
+            out["exec"]["liq"] = {"error": f"{type(e).__name__}: {str(e)[:160]}"}
 
     # 🔴 DEF-20261031-08（2026-11-01）：**交易所侧兜底止损**（不依赖本进程存活）。
     #    实盘实测：5 笔订单全是 MARKET、零 STOP 单 ⇒ 容器挂了持仓裸奔。
@@ -684,6 +1366,10 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         "strategy": out.get("strategy"),
         "targets": len(out.get("targets") or {}),
         "gross": out.get("gross"),
+        # 🔴 尺寸口径（2026-11-04，DEF-20261102-10）：`weight` / `frac_x_lev`。
+        #    没有它就无法事后判断"这一轮的目标是按名义还是按保证金算的"——
+        #    magicr5 那次"全空但全绿"正是缺这一格。
+        "sizing": out.get("sizing"),
         "placed": len((out.get("exec") or {}).get("placed") or []),
         "rejected": len((out.get("exec") or {}).get("rejected") or []),
         "failed": len((out.get("exec") or {}).get("failed") or []),
@@ -699,6 +1385,12 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
                             for r in ((out.get("exec") or {}).get("rejected") or [])[:3]],
         "exec_on": bool(exec_on),
         "dry": bool(dry_run or not exec_on),
+        # 🔴 2026-11-04（magicr5 15m 上实盘踩到）：**本轮被剔除的不可交易标的**必须留痕。
+        #    病灶：testnet `exchangeInfo` 里没有的标的（如 ICPUSDT）仍能从 `/fapi/v1/klines`
+        #    拉到 2022 年的历史 ⇒ 每轮灌回缓存 ⇒ 缓存水位永久落后 15 万根 ⇒ `cache.ok` 恒 False。
+        #    修法是在 fetch 之前按 exchangeInfo 过滤；**被剔的是谁**要能从轮明细一眼看到，
+        #    否则"目标里少了一只"永远只能靠人去翻 exchangeInfo。
+        "symbols_dropped": out.get("symbols_dropped"),
         # 🔴 DEF-20261031-16 ①（2026-11-01）：**per-symbol 目标**必须留痕。
         #    旧明细只有 `"targets": 40`（标的**计数**）⇒ 任何"该平没平 / 该开没开"类判据都做不出来
         #    （C2 的 C4' magic 盲、C7 的假红都栽在这里）。三个字段分工：

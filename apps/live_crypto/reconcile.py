@@ -137,11 +137,39 @@ EQUITY_FIELDS: tuple[tuple[str, str], ...] = (
 # ---------------------------------------------------------------- 归一
 
 def _dec(v: Any) -> Decimal | None:
-    """任何数字表示 → `Decimal`；空/不可解析 ⇒ `None`（调用方按"缺字段"处理）。"""
+    """任何数字表示 → `Decimal`；空/不可解析 ⇒ `None`（调用方按"缺字段"处理）。
+
+    🔴 **float 先按「有效数字 15 位」规范化**（2026-11-04，DEF-20261103-22 ②）：
+    `str(2153.2000000000003)` 会把 Python 的 **double 累加残差**当成小数写进 `Decimal`
+    ⇒ 与交易所的 `"2153.2"` 精确比较（容差 `position_qty_abs=0`）必然判红，
+    实测就是 `POSITION_MISMATCH CRVUSDT/BOTH delta=3E-13` ——
+    **不是持仓差，是两个表示法之差**（本地按 fills 用 float 累加、交易所返回十进制字符串）。
+
+    为什么是 **15 位有效数字**而不是"保留 12 位小数"：
+    double 的十进制精度就是 ~15~17 位有效数字 ⇒ 第 16 位起是**表示噪声**。
+    固定小数位会**误伤高精度价格**——实测 `entry_price=0.2608392685494`（13 位小数）
+    被"12 位小数量化"截成 `0.260839268549` ⇒ **反而新造出** `entryPrice delta=-4E-13`
+    （2026-11-04 复算时抓到的自造 bug）。按有效数字规范化则两边都对：
+    `2153.2000000000003 → 2153.2`（去噪声）、`0.2608392685494`（原样保留）。
+
+    为什么这不算"放宽阈值"：被吃掉的是 ≤1 ulp 的表示噪声（2153 量级下 ulp≈4.5e-13），
+    而真实持仓差最小 1e-6 级；**任何可表示的差异照旧判红**
+    （判据 `test_recon_judge_fixes` F2/F3/F3b）。
+    `Decimal` 输入（台账用精确十进制算出来的）**不规范化**，逐位比。
+    """
     if v is None or v == "":
         return None
     if isinstance(v, Decimal):
         return v
+    if isinstance(v, float):
+        # NaN / ±inf 不能参与比较 ⇒ 按"缺字段"处理（原实现会造出 Decimal('NaN')，
+        # 比较时抛 InvalidOperation 或给出无意义 delta）
+        if v != v or v in (float("inf"), float("-inf")):
+            return None
+        try:
+            return Decimal(f"{v:.15g}")      # 15 位有效数字 = double 的有效精度
+        except (InvalidOperation, ValueError):
+            return None
     try:
         return Decimal(str(v))
     except (InvalidOperation, ValueError):
@@ -230,11 +258,52 @@ class Tolerances:
     price_abs: Decimal = Decimal("0")
     position_qty_abs: Decimal = Decimal("0")
     position_price_abs: Decimal = Decimal("0")
-    equity_abs: Decimal = Decimal("0.01")
+    #: 权益容差（`total_wallet_balance` / `total_margin_balance`）。
+    #: 🔴 **2026-11-04 老板批 A：0.01 → 0.20**（依据见 `.agents/docs/域演进与审查记录.md`
+    #: 「实盘对账容差」条）：本地推导与交易所的**已知残差**是 **+0.16246**（= 本地 `fills` 的
+    #: realized/手续费 与交易所 `income` 的小差），0.01 会把它当异常、每条权益都恒红。
+    #: 0.20 抓得住的真实错误：实测"漏一笔成交"（CRVUSDT 那笔 32.35 USDT）⇒ delta ≈ 32 ⇒ 判红。
+    equity_abs: Decimal = Decimal("0.20")
+    #: `available_balance` 的**独立**容差。
+    #: 🔴 为什么它不能用 `equity_abs`（2026-11-04 实测，DEF-20261103-22 §11）：
+    #: `available` 是**派生量**（`totalMarginBalance − totalPositionInitialMargin`），而交易所这三个
+    #: 字段**经常互相不自洽**：台账 12,629 行里 3,343 行（26%）`equity−available−margin_used ≠ 0`，
+    #: 分布 p50=0.21 / p90=0.92 / **p99=2.08 / max=10.44**（随持仓名义变大）。且该残差与价格变动
+    #: **不相关**（ρ≈−0.01）⇒ 本地无论如何都对不齐，**不是我们的记账错**。
+    #: 20 ≈ 2 × 历史最大噪声（10.44），同时远小于"漏一笔成交"的量级（实测 32.35）。
+    #:
+    #: 🔴🔴 **2026-11-05 复核：逐仓账户下这个字段本地根本推不出来（上面那套"噪声"解释只说对了全仓那一半）**
+    #:
+    #: 交易所实测恒等式（2026-11-05 容器内只读，三次采样 bit 级一致）：
+    #:
+    #:     availableBalance == totalCrossWalletBalance == totalWalletBalance − Σ isolatedWallet
+    #:
+    #: （实测：5169.69393452 − 267.31102901 = 4902.38290551，逐位相等）。
+    #: 而本地那一侧算的是 `equity − margin_used`，那是币安**全仓**口径（`equity − totalInitialMargin`）。
+    #: 两者之差 = `totalPositionInitialMargin − Σ isolatedWallet − unrealized`
+    #: （实测 274.679 − 267.311 + 29.735 = **37.103**，与对账报的 delta 逐位吻合）。
+    #:
+    #: * **全仓**（2026-10-24~11-04 的 10,147 行）：8,494 行 |残差| ≤ 0.01 ⇒ 本地式子成立；
+    #: * **逐仓**（2026-11-04T16:47 起，`isolated_all=true`）：|残差| **35~46**，且随价格漂移**增大**
+    #:   （`isolatedWallet` 是按开仓价锁定的分配额，`totalPositionInitialMargin` 按**标记价**，
+    #:   两者之间的差 = `|amt| × (mark − entry) / lev`，一个 10% 的价格漂移就能把这差推到 20 以上）。
+    #:
+    #: `isolatedWallet` 是**交易所侧的资金分配状态**（跨仓↔逐仓划转 + 该仓位的资金费/已实现累积），
+    #: 台账里没有；**也不许**把交易所读数抄进本地那一侧 —— 那是 DEF-20261031-06 判红的"自比自"。
+    #: ⇒ ⚠️ **不许**为了让它变绿去调大 `available_abs`：那只是把假红推后（价格一动又红），
+    #:    不是修好。处置口径（保留红 / 降级为诊断 / 改成逐仓口径另立判据）要老板拍 ——
+    #:    证据与三个选项见 `工作区\实盘对账收口_20261105\修复报告.md`。
+    available_abs: Decimal = Decimal("20.0")
     equity_snapshot_max_gap_ms: int = 5_000
 
     def to_dict(self) -> dict:
         return {k: str(v) if isinstance(v, Decimal) else v for k, v in self.__dict__.items()}
+
+
+#: 用哪一档容差比哪个权益字段（`available_balance` 单独一档，见 `Tolerances.available_abs`）。
+_EQUITY_TOL = {"total_wallet_balance": "equity_abs",
+               "total_margin_balance": "equity_abs",
+               "available_balance": "available_abs"}
 
 
 @dataclass
@@ -498,6 +567,13 @@ def reconcile(local: Mapping[str, Any], exchange: Mapping[str, Any], *,
                 continue
             if str(oid) in seen_trade_oids:
                 continue                                   # ② 已报，别重复
+            # 🔴 **这条判据是有意为之，别改宽**（2026-11-04 复核，DEF-20261103-22 §4）：
+            #    "交易所有成交、本地 `orders` 里没有下单意向" 包括**引擎外下单**
+            #    （手工点单 / 别的工具）—— 那正是"有人绕过引擎动了这个账户"，
+            #    是老板最该知道的信号。曾试过"无 `clientOrderId` 就豁免"，
+            #    但 `test_recon_truth.py` 的 B2/B5 明确要求这类**必须判红** ⇒ 已撤回。
+            #    真属已核实的手工操作 ⇒ 走 `_state\缺口账本\实盘对账.json` 登记 accepted
+            #    （老板签字，带复核日），不是把判据改宽。
             unseen_orphans += 1
             rep.anomalies.append(Anomaly(
                 kind=KIND_EXTRA_ORDER, key=f"trade-without-order:oid:{oid}",
@@ -595,12 +671,20 @@ def reconcile(local: Mapping[str, Any], exchange: Mapping[str, Any], *,
     except (TypeError, ValueError):
         pass
     for snake, _camel in EQUITY_FIELDS:
-        eqf, df = _cmp_dec(le[snake], ee[snake], tol.equity_abs)
+        # 🔴 每个权益字段用**自己那一档**容差（2026-11-04）：`available_balance` 是派生量且
+        #    交易所三字段经常不自洽（见 `Tolerances.available_abs` 的实测分布），不能与
+        #    wallet/margin 共用 0.2。**不是**"随便放宽"：两者的口径与噪声来源不同。
+        _tol = getattr(tol, _EQUITY_TOL.get(snake, "equity_abs"))
+        eqf, df = _cmp_dec(le[snake], ee[snake], _tol)
         if not eqf:
             rep.anomalies.append(Anomaly(
                 kind=KIND_EQUITY_MISMATCH, key=snake, local=str(le[snake]),
                 exchange=str(ee[snake]), delta=df,
-                note="权益不一致" if df else "一侧缺该权益字段，无法比对"))
+                note=("权益不一致" if df else "一侧缺该权益字段，无法比对")
+                     + (f"（本字段容差 {_tol}）" if snake in _EQUITY_TOL else "")))
+        if le[snake] is not None and ee[snake] is not None:
+            # 不论是否超限都把差值记进 checked（可见、便于事后标定噪声；`_cmp_dec` 相等时不给 delta）
+            rep.checked[f"equity_delta.{snake}"] = str(le[snake] - ee[snake])
 
     return rep
 

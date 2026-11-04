@@ -39,6 +39,17 @@ def chk(name: str, got, want) -> None:
         print(f"  [FAIL] {name}: got={got!r} want={want!r}")
 
 
+def close(name: str, got, want, tol: float = 1e-12) -> None:
+    """浮点断言（`frac × leverage` 这种不可能逐位相等的场合；判据口径 = ≤tol）。"""
+    global FAIL, PASS
+    ok = got is not None and want is not None and abs(float(got) - float(want)) <= tol
+    if ok:
+        PASS += 1
+    else:
+        FAIL += 1
+        print(f"  [FAIL] {name}: got={got!r} want≈{want!r} (tol={tol:g})")
+
+
 LIM = R.RiskLimits()
 SYMS = frozenset({"BTCUSDT", "ETHUSDT", "SOLUSDT"})
 EQUITY = 10_000.0
@@ -437,6 +448,129 @@ def test_three_entries_refuse_live_intraday_profile():
                 os.environ[k] = v
 
 
+# ─────────────── G. **尺寸口径**：frac 必须乘杠杆（DEF-20261102-10，2026-11-04）──────────────
+# 背景：magicr5（frac 语义）的决策表里 `weight` 列**永远存在但全是占位 1e-6**，
+# 旧实现按"列在不在"挑列 ⇒ 挑中 weight ⇒ `|weight|>1e-4` 一行都没有 ⇒ 全部 absent
+# ⇒ **实盘一单都不开且全绿**。本组钉住：按"有没有真实值"挑列 + frac 必须乘杠杆 +
+# 两列都没真值 ⇒ fail-closed（不许静默给全 0）。
+#
+# 🔴 这里喂的是**合成决策表**（自己写 parquet），所以离线、确定、不依赖任何回测产物。
+
+
+def _write_decisions(p: Path, rows: list[dict], *, with_frac: bool = True) -> str:
+    """写一份最小 `decisions` parquet（列名与 `run_to_parquet` 的输出同名）。"""
+    import pandas as pd                                   # noqa: PLC0415
+
+    cols = ["ts_code", "time", "signal", "frac", "weight", "leverage"]
+    df = pd.DataFrame([{c: r.get(c) for c in cols} for r in rows])
+    if not with_frac:
+        df = df.drop(columns=["frac"])
+    df["time"] = pd.to_datetime(df["time"])
+    df.to_parquet(str(p), index=False)
+    return str(p)
+
+
+def test_sizing_basis_frac_def20261102_10() -> None:
+    import tempfile                                     # noqa: PLC0415
+
+    from live_crypto import magic as M                  # noqa: PLC0415
+
+    print("=== G frac 尺寸语义（DEF-20261102-10）：挑列 / 乘杠杆 / fail-closed ===")
+    tmp = Path(tempfile.mkdtemp(prefix="frac_sizing_"))
+    T0 = "2026-10-30 19:45:00"
+    T1 = "2026-10-30 20:00:00"
+
+    # ① frac 语义（magicr5 形态）：开仓行 frac 有值、weight=1e-6 占位；平仓行 frac=NULL
+    pq = _write_decisions(tmp / "frac_strategy.parquet", [
+        {"ts_code": "BTCUSDT", "time": T0, "signal": 1, "frac": 0.0618485,
+         "weight": 0.000001, "leverage": 3.0},
+        {"ts_code": "BTCUSDT", "time": T1, "signal": 1, "frac": 0.0618485,
+         "weight": 0.000001, "leverage": 3.0},     # 持续态：最新那根仍 signal=1
+        {"ts_code": "ETHUSDT", "time": T1, "signal": 0, "frac": None,
+         "weight": 0.000001, "leverage": 3.0},     # 明确平仓
+    ])
+    r = M.targets_from_decisions(pq)
+    nz = {s: w for s, w in r["targets"].items() if abs(w) > 1e-9}
+    chk("G1 frac 策略：口径标 frac_x_lev", r["sizing"], M.SIZING_FRAC_X_LEV)
+    chk("G2 frac 策略：有非零目标（旧实现=0 个 ⇒ 会红）", len(nz), 1)
+    chk("G3 w == frac×leverage（逐位）", r["targets"].get("BTCUSDT"), 0.0618485 * 3.0)
+    chk("G4 乘了杠杆（≠ 原 frac；不乘 1x 就红）", r["targets"].get("BTCUSDT") != 0.0618485, True)
+    chk("G5 gross = Σ|w|", r["gross"], round(0.0618485 * 3.0, 6))
+    chk("G6 signal=0 ⇒ 显式 0.0（平仓语义没变）",
+        ("ETHUSDT" in r["targets"] and r["targets"]["ETHUSDT"]), 0.0)
+    chk("G7 无 absent（旧实现里 BTC 会进 absent ⇒ 会红）", r["absent"], [])
+
+    # ② 旧契约（r1_b 形态）：只有 weight 列、且是真值 ⇒ 用 weight、**不乘杠杆**
+    pq2 = _write_decisions(tmp / "weight_strategy.parquet", [
+        {"ts_code": "BTCUSDT", "time": T0, "signal": 1, "frac": None,
+         "weight": 0.45, "leverage": 5.0},
+        {"ts_code": "BTCUSDT", "time": T1, "signal": 1, "frac": None,
+         "weight": 0.000001, "leverage": 5.0},
+    ], with_frac=False)
+    r2 = M.targets_from_decisions(pq2)
+    chk("G8 weight 策略：口径标 weight", r2["sizing"], M.SIZING_WEIGHT)
+    chk("G9 weight 策略：值原样（**不乘杠杆**，乘了就是 2.25）",
+        r2["targets"].get("BTCUSDT"), 0.45)
+
+    # ③ 两列都没有真实值 ⇒ **fail-closed 抛错**（不是静默产出全 0）
+    pq3 = _write_decisions(tmp / "all_placeholder.parquet", [
+        {"ts_code": "BTCUSDT", "time": T1, "signal": 1, "frac": 0.0000001,
+         "weight": 0.000001, "leverage": 3.0},
+    ])
+    try:
+        M.targets_from_decisions(pq3)
+        chk("G10 两列都无真值 ⇒ 必须抛", "no-raise", "raise")
+    except M.SizingUnavailable as e:
+        chk("G10 两列都无真值 ⇒ 必须抛", "raise", "raise")
+        chk("G11 报错里带计数（可诊断）", "weight_real=0" in str(e), True)
+
+    # ④ frac 有值但 leverage 缺失/非法 ⇒ 也 fail-closed（**不许静默按 1x 把名义算小**）
+    pq4 = _write_decisions(tmp / "frac_no_lev.parquet", [
+        {"ts_code": "BTCUSDT", "time": T1, "signal": 1, "frac": 0.06,
+         "weight": 0.000001, "leverage": None},
+    ])
+    try:
+        M.targets_from_decisions(pq4)
+        chk("G12 frac 缺 leverage ⇒ 必须抛", "no-raise", "raise")
+    except M.SizingUnavailable as e:
+        chk("G12 frac 缺 leverage ⇒ 必须抛", "raise", "raise")
+        chk("G13 报错点名标的", str(e).startswith("BTCUSDT"), True)
+
+    # ④b leverage = 0（读到了但不可用）⇒ 同样必须抛（否则 w 恒 0 = 静默不开仓）
+    pq4b = _write_decisions(tmp / "frac_zero_lev.parquet", [
+        {"ts_code": "BTCUSDT", "time": T1, "signal": 1, "frac": 0.06,
+         "weight": 0.000001, "leverage": 0.0},
+    ])
+    try:
+        M.targets_from_decisions(pq4b)
+        chk("G13b leverage=0 ⇒ 必须抛（否则 w 恒 0）", "no-raise", "raise")
+    except M.SizingUnavailable:
+        chk("G13b leverage=0 ⇒ 必须抛（否则 w 恒 0）", "raise", "raise")
+
+    # ⑤ 两列都有真值 ⇒ 以 frac 为准（Lead 2026-11-04 规则），并给出 note
+    pq5 = _write_decisions(tmp / "both_real.parquet", [
+        {"ts_code": "BTCUSDT", "time": T0, "signal": 1, "frac": 0.10,
+         "weight": 0.10, "leverage": 3.0},
+        {"ts_code": "BTCUSDT", "time": T1, "signal": 1, "frac": 0.10,
+         "weight": 0.10, "leverage": 3.0},
+    ])
+    r5 = M.targets_from_decisions(pq5)
+    chk("G14 两列都有真值 ⇒ 取 frac", r5["sizing"], M.SIZING_FRAC_X_LEV)
+    close("G15 ⇒ w = 0.10×3（不是 0.10）", r5["targets"].get("BTCUSDT"), 0.30)
+    chk("G16 note 非空（要能看见这次选了哪列）", bool(r5["size_basis"]["note"]), True)
+
+    # ⑥ 占位阈值边界：|v| 恰好 1e-4 ⇒ 不算真实值（严格大于）
+    pq6 = _write_decisions(tmp / "placeholder_edge.parquet", [
+        {"ts_code": "BTCUSDT", "time": T1, "signal": 1, "frac": 1e-4,
+         "weight": 0.000001, "leverage": 3.0},
+    ])
+    try:
+        M.targets_from_decisions(pq6)
+        chk("G17 |frac|=1e-4（等于阈值）⇒ 仍算占位 ⇒ 抛", "no-raise", "raise")
+    except M.SizingUnavailable:
+        chk("G17 |frac|=1e-4（等于阈值）⇒ 仍算占位 ⇒ 抛", "raise", "raise")
+
+
 def main() -> int:
     test_absent_is_not_zero()
     test_zero_delta_is_not_an_order()
@@ -446,6 +580,7 @@ def main() -> int:
     test_guard_profile_single_source()
     test_three_entries_refuse_live_intraday_profile()
     test_map_targets()
+    test_sizing_basis_frac_def20261102_10()
     test_cid_unique_across_rounds()
     test_equity_basis_end_to_end()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")

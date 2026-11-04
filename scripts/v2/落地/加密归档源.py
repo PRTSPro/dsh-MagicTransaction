@@ -760,6 +760,7 @@ def take_budget_slice(remaining_s: float, ds_left: int, *,
 def not_run_reason(selected: bool, slice_s: float) -> str:
     """数据集本轮**没跑**的原因（`''` = 跑了）。纯函数 —— 日志/`--json`/rc 共用这一份口径。
 
+
     DEF-20261016-13 的验收 ③：必须能把「**本次没跑**」和「**不可补**」分开说。
     本函数只承认两种"没跑"（都是**编排事实**、都不是数据坏）：
       ① 没被选中（`--datasets` 不含它）；
@@ -779,6 +780,51 @@ def days_desc(lo: _date, hi: _date) -> list[_date]:
         out.append(cur)
         cur -= timedelta(days=1)
     return out
+
+
+def daily_accrual_estimate(ds: str, n_symbols: int) -> int:
+    """该数据集的**日增**（个单元/天）估计 —— 队列水位判据的分子（DEF-20261103-11 验收 ③）。
+
+    口径（按**归档文件的物理粒度**推，不是拍）：
+      · `metrics`：每标的**每天** 1 份 zip ⇒ 日增 ≈ 标的数；
+      · `funding`：每标的**每月** 1 份 ⇒ 日增 ≈ 标的数 / 30；
+      · `mark_price`：`(标的,月)` 对，账本已 ok 的不再重取 ⇒ 日增 ≈ 0（只补坏行）。
+    """
+    if ds == "metrics":
+        return max(1, int(n_symbols))
+    if ds == "funding":
+        return max(1, int(n_symbols) // 30)
+    return 0
+
+
+def queue_estimate(agg: dict, *, ds: str, n_symbols: int) -> dict:
+    r"""「剩余量 + 按当前预算还需几轮 / 几天追平」的**机械估计**（纯函数）。
+
+    DEF-20261103-11 验收 ③ 的字面要求："b5 必须输出「剩余量 + 按当前预算还需几轮」的估计"。
+    口径全部可复算（**不许拍**）：
+      · `per_round` = 本轮 `files`（实测产能，不是"预算 ÷ 单文件耗时"的假想值）；
+      · `remaining` = 本轮 `deferred`（预算窗口耗尽时剩下的待办 ⇒ 就是队列水位）；
+      · `sec_per_file` = 本轮窗口秒数 / files（实测单文件成本）；
+      · `rounds_left` = ceil(remaining / per_round)（产能 0 ⇒ None，不除零）；
+      · `accrual` = `daily_accrual_estimate()`；`net_per_day` = per_round − accrual；
+      · `days_to_clear` = ceil(remaining / net_per_day)，`net_per_day ≤ 0` ⇒ **None = 永久积压**
+        （那时该调预算/产能，不是"再跑几轮就好"）。
+    """
+    import math
+    files = int(agg.get("files") or 0)
+    remaining = int(agg.get("deferred") or 0)
+    win = float(agg.get("budget_s") or 0.0)
+    spf = (win / files) if files else None
+    rounds = (math.ceil(remaining / files) if (files and remaining) else (0 if not remaining else None))
+    acc = daily_accrual_estimate(ds, n_symbols)
+    net = files - acc
+    days = (math.ceil(remaining / net) if (remaining and net > 0) else (0 if not remaining else None))
+    return {"dataset": ds, "files_this_round": files, "remaining": remaining,
+            "window_s": round(win, 1),
+            "sec_per_file": (round(spf, 3) if spf else None),
+            "rounds_left": rounds, "daily_accrual": acc, "net_per_day": net,
+            "days_to_clear": days,
+            "backlog_forever": bool(remaining and net <= 0)}
 
 
 def months_desc(lo: _date, hi: _date) -> list[_date]:
@@ -1213,7 +1259,41 @@ def merge_funding_rows(con, month: _date, rows: list) -> dict:
 
 def _blank_day_stat() -> dict:
     return {"ok": 0, "absent_source": 0, "absent_recent": 0, "failed": 0, "deferred": 0,
-            "rows": 0, "files": 0, "dup_rows": 0, "raw_ok": 0, "raw_bad": 0}
+            "rows": 0, "files": 0, "dup_rows": 0, "raw_ok": 0, "raw_bad": 0,
+            # DEF-20261102-09（2026-11-04）：metrics 落库后**同时**并入事实层（三层架构的
+            # 第二层）。`fact_sync_rows` = 事实层该日写入后的行数；`fact_sync_bad` = 同步失败次数。
+            "fact_sync_rows": 0, "fact_sync_bad": 0}
+
+
+def sync_metrics_fact(day: _date, rows: list) -> dict:
+    r"""把**本批已入业务层**的 metrics 行**并入**事实层该日 parquet（`metrics_5m`）。
+
+    🔴 为什么要有（DEF-20261102-09，2026-11-04）：归档源原来是"原始层 + 业务层"两写、
+    **跳过事实层** ⇒ `metrics_5m` 的事实层只剩旧库基线（10-25：150 只 / 43,200 行 vs
+    库内 524 只 / 149,091 行）⇒ 可重建性断链、C15 常红 1 个单元。
+    为什么是"并入"而不是"整天重写"：归档源每轮只补**一部分符号**（预算/额度会截断），
+    整天重写会把上一轮已落好的其它符号从事实层抹掉（= 静默丢数据，与 `replace_day_rows`
+    的"DELETE 要带 symbol IN (本批)"同一条纪律）。
+    写入口**只有一份** = `加密事实层.archive_fact_upsert`（它管 parquet + `_meta` 契约、
+    自带缩水守卫）；解析口径也只有一份 = 本文件的 `parse_metrics_csv`。
+    失败**不阻断**入库（事实层是第二道保险，取数/入库已成功），但必须计数 + 可见。
+    """
+    try:
+        import importlib
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        FL = importlib.import_module("加密事实层")
+        out = FL.archive_fact_upsert(
+            "metrics_5m", f"{day:%Y-%m-%d}", rows, replace=False,
+            source_detail=(f"raw:crypto 归档源 S3 zip（增量并入 {len(rows):,} 行；"
+                           f"解析复用 `加密归档源`，唯 一份清洗）"))
+        if out.get("shrunk"):
+            log(f"  ⚠️ metrics {day} 事实层同步被**缩水守卫**拒绝（保留旧文件 {out['rows']:,} 行）")
+        return out
+    except Exception as e:                                        # noqa: BLE001
+        log(f"  ⚠️ metrics {day} 事实层同步失败（入库不受影响）：{type(e).__name__}: {e}")
+        return {"error": f"{type(e).__name__}: {e}"}
 
 
 def land_metrics_day(con, http, day: _date, symbols: list, *,
@@ -1278,6 +1358,11 @@ def land_metrics_day(con, http, day: _date, symbols: list, *,
         marks.append((sym, len(rows), "ok"))
     if write and con is not None and stage:
         replace_day_rows(con, day, stage)
+        # 🔴 三层架构第二层（2026-11-04，DEF-20261102-09）：入库成功后**并入事实层该日**。
+        #    顺序刻意在业务层之后：业务层失败 ⇒ 事实层也不该留一笔"库里没有"的行。
+        _f = sync_metrics_fact(day, stage)
+        stat["fact_sync_rows"] = int(_f.get("rows") or 0)
+        stat["fact_sync_bad"] = 0 if not _f.get("error") else 1
     elapsed = int((time.time() - t0) * 1000)
     if write and con is not None:
         mark_units(con, DATASET_METRICS, METRICS_PERIOD, day, marks, elapsed)
@@ -2894,6 +2979,28 @@ def self_test() -> int:
         "不是数据不可补" in not_run_reason(True, 0.0), True)
     chk("跑了 ⇒ 原因为空（不许给跑了的数据集安一个理由）", not_run_reason(True, 60.0), "")
 
+    # ── ⑧b 队列水位：剩余量 + 还需几轮/几天（DEF-20261103-11 验收 ③）──────────────
+    # 红例：把 `queue_estimate` 的 `net_per_day` 改成 `files`（忽略日增）⇒
+    #       「产能 ≤ 日增 ⇒ 永久积压」那条立刻红（会报告成"1 天追平"）。
+    print("\n【⑧b 队列水位：剩余量 + 还需几轮/几天（DEF-20261103-11）】")
+    _q1 = queue_estimate({"files": 193, "deferred": 107, "budget_s": 110}, ds="metrics",
+                         n_symbols=524)
+    chk("本单现场：193 文件/110s、未跑 107 ⇒ 单文件 0.57s、还需 1 轮",
+        (_q1["sec_per_file"], _q1["rounds_left"]), (0.57, 1))
+    chk("🔴 产能 193 < 日增 524 ⇒ **永久积压**（不许报成「几天就能追平」）",
+        (_q1["daily_accrual"], _q1["backlog_forever"], _q1["days_to_clear"]), (524, True, None))
+    _q2 = queue_estimate({"files": 600, "deferred": 0, "budget_s": 700}, ds="metrics",
+                         n_symbols=524)
+    chk("无剩余 ⇒ 还需 0 轮 / 0 天（不是 None，也不是负数）",
+        (_q2["remaining"], _q2["rounds_left"], _q2["days_to_clear"]), (0, 0, 0))
+    _q3 = queue_estimate({"files": 600, "deferred": 1200, "budget_s": 700}, ds="metrics",
+                         n_symbols=524)
+    chk("产能 600 > 日增 524 ⇒ 净 76/天，1200 剩余 ⇒ 16 天追平（可算出天数）",
+        (_q3["net_per_day"], _q3["days_to_clear"]), (76, 16))
+    chk("产能 0 ⇒ 轮数/天数都是 None（不许除零）",
+        queue_estimate({"files": 0, "deferred": 5, "budget_s": 0}, ds="metrics",
+                       n_symbols=524)["rounds_left"], None)
+
     # ── ⑨ funding 深拉回补（DEF-20261016-04）────────────────────────────────────────
     # 红例：把 `funding_backfill_plan` 改成"账本 ok 就跳过（含当前年）" ⇒ 当前年那条立刻红；
     #      把 `funding_rows_from_rest` 的 0.0 判据去掉 ⇒ 「空 markPrice ⇒ None」红。
@@ -3227,6 +3334,8 @@ def main(argv: list) -> int:
                      "files": 0, "rows": 0, "inserted": 0, "failed": 0, "absent_source": 0,
                      "absent_recent": 0, "absent": 0, "deferred": 0, "raw_ok": 0, "raw_bad": 0,
                      "dup_rows": 0, "filled": 0, "still_bad": 0, "limit": limit,
+                     # DEF-20261102-09（2026-11-04）：metrics 的事实层同步计数（并入 + 失败）
+                     "fact_sync_rows": 0, "fact_sync_bad": 0,
                      "budget_s": round(float(http.budget_s), 3), "budget_per_dataset_s": per_ds,
                      "mode": ("funding-backfill" if a["funding_backfill"] else "archive"),
                      "not_run": {}}
@@ -3304,11 +3413,14 @@ def main(argv: list) -> int:
                     continue                       # 这一天没有待办 —— 继续下一天，不是停手
                 st, _ = land_metrics_day(con, http, d, todo, today=today)
                 for k in ("ok", "absent_source", "absent_recent", "failed", "deferred",
-                          "rows", "files", "dup_rows", "raw_ok", "raw_bad"):
+                          "rows", "files", "dup_rows", "raw_ok", "raw_bad",
+                          "fact_sync_rows", "fact_sync_bad"):
                     agg[k] += st.get(k, 0)
                 log(f"  metrics {d}：ok={st['ok']} rows={st['rows']} files={st['files']} "
                     f"absent(源无)={st['absent_source']} absent(近)={st['absent_recent']} "
-                    f"failed={st['failed']} deferred={st['deferred']}")
+                    f"failed={st['failed']} deferred={st['deferred']}"
+                    + (f"｜事实层该日 {st['fact_sync_rows']:,} 行" if st.get("fact_sync_rows") else "")
+                    + ("｜⚠️ 事实层同步失败 1 次" if st.get("fact_sync_bad") else ""))
                 if files_left is not None:
                     files_left -= st["files"]
                 if st["deferred"]:
@@ -3520,7 +3632,8 @@ def main(argv: list) -> int:
 
     for ds, agg in summary["datasets"].items():
         for k in ("files", "rows", "inserted", "failed", "absent_source", "absent_recent",
-                  "absent", "deferred", "raw_ok", "raw_bad", "dup_rows", "filled", "still_bad"):
+                  "absent", "deferred", "raw_ok", "raw_bad", "dup_rows", "filled", "still_bad",
+                  "fact_sync_rows", "fact_sync_bad"):
             summary[k] += agg.get(k, 0)
     summary["elapsed_s"] = round(time.time() - _t0, 1)
     if con is not None:
@@ -3547,6 +3660,27 @@ def main(argv: list) -> int:
             _seg += "（本轮无待办：跑了，源侧没有可做的单元）"
         _per.append(_seg)
     log("各数据集：" + ("｜".join(_per) if _per else "（无）"))
+
+    # 🔴 DEF-20261103-11 验收 ③（2026-11-04）：**剩余量 + 还需几轮/几天追平**。
+    #    以前只会说"未跑 201" ⇒ 谁也判断不出"是预算不够还是永远追不上"。
+    #    现在每次有未跑完就出一行机械估计（口径见 `queue_estimate` 的 docstring）。
+    _queue: dict = {}
+    for _ds, _v in summary["datasets"].items():
+        if _v.get("not_run"):
+            continue
+        _q = queue_estimate(_v, ds=_ds, n_symbols=len(symbols))
+        _queue[_ds] = _q
+        if not _q["remaining"]:
+            continue
+        _r = "—（本轮产能 0）" if _q["rounds_left"] is None else f"{_q['rounds_left']} 轮"
+        _d = ("**永久积压**（单轮产能 ≤ 日增 ⇒ 再跑几轮也追不上，该调预算/产能）"
+              if _q["backlog_forever"]
+              else f"≈{_q['days_to_clear']} 天追平")
+        log(f"  📋 {_ds} 队列水位：剩余 {_q['remaining']} 个单元｜本轮产能 "
+            f"{_q['files_this_round']}（{_q['sec_per_file']}s/文件 × 窗口 {_q['window_s']}s）"
+            f"｜日增 ≈{_q['daily_accrual']} ⇒ 还需 {_r} / {_d}")
+    if _queue:
+        summary["queue"] = _queue
 
     if summary["failed"]:
         emit_json(False, summary, code="partial_fail",

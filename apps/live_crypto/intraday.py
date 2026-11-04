@@ -348,6 +348,15 @@ def load_spec(strategy_path: str | None = None, *,
     # 声明值会进 `bars_cache.window_need()` 的 `source="declared"`，部署时看得见。
     warmup_bars = int(live.get("warmup_bars") or 0)
     legs = declared_legs(prm)                   # 静态腿清单（preflight P10 / deploy G1 都读它）
+    # 🔴 2026-11-04：`crypto_columns` 必须在**契约解析**这一处就交出去。
+    #    它是策略声明的**派生列需求**（回测侧 `sources.py::_crypto_cols_sql` 消费），
+    #    实盘侧只有 magic 的 bars 装配能产（`magic.attach_funding_for_round`）。
+    #    旧实现把它留在 CONFIG 里**没人读** ⇒ 策略声明了 `funding_3d` 而实盘 bars 没有该列
+    #    ⇒ 部署后 `Binder Error`、每轮 rc=1（magicr5 上实盘的硬前置）。
+    #    归一化口径与 `sources.py` 一致：字符串或列表都收；缺省 = 空列表 = 不需要派生列。
+    _cc = cfg.get("crypto_columns") or []
+    crypto_columns = [str(c).strip() for c in ([_cc] if isinstance(_cc, str) else _cc)
+                      if str(c).strip()]
     if mode == "target_weight":
         # 目标权重模式：实盘只需要 name / symbols / interval（magic 就用这三个）。
         # 风险参数从 `live.risk` 读，缺了就交给 P7 判"unknown"——**不猜、也不假装能判**。
@@ -355,6 +364,7 @@ def load_spec(strategy_path: str | None = None, *,
             "path": str(p), "source": source, "name": str(cfg.get("name") or p.stem),
             "interval": interval, "bar_ms": BAR_MS[interval],
             "symbols": symbols,
+            "crypto_columns": crypto_columns,
             "max_positions": int((live.get("risk") or {}).get("max_positions")
                                  or len(symbols)),
             "depth_prio": int(prm.get("depth_prio", 0)),
@@ -389,6 +399,7 @@ def load_spec(strategy_path: str | None = None, *,
         "path": str(p), "source": source, "name": str(cfg.get("name") or p.stem),
         "interval": interval, "bar_ms": BAR_MS[interval],
         "symbols": symbols, "max_positions": int(prm.get("max_positions", len(symbols))),
+        "crypto_columns": crypto_columns,
         "depth_prio": int(prm.get("depth_prio", 0)),
         "layer_of": {s: ("majors" if s in set(majors) else "alts") for s in symbols},
         "layers": {"majors": layer("majors", majors), "alts": layer("alts", alts)},
@@ -1043,33 +1054,66 @@ def local_equity(led, positions: list[dict]) -> dict:
     unhealthy）⇒ 必须换成**独立推导**：
 
     ```
-    wallet   = 基线 + Σ已实现盈亏 − Σ手续费 − Σ资金费      （全部来自本地台账 `wallet_flows()`）
+    wallet   = 基线 + Σ已实现盈亏 − Σ手续费 + Σ资金费 + Σ转账   （全部来自台账 `wallet_flows()`）
     unrealized = Σ qty × (mark_price − entry_price)        （本地持仓量 × 交易所**标记价**，非账户权益）
     equity   = wallet + unrealized                         （带 `equity_basis="ledger"` 标记）
     ```
 
     `positions` 要 `qty` / `mark_price` / `entry_price` 三项；缺标记价的持仓按 0 计（不拿开仓价冒充）。
+    流水一律只取**基线之后**（`wallet_flows(since_ts=基线ts)`）——基线钱包已含基线之前的全部流水。
     """
     from .account import local_equity_snapshot, unrealized_from_positions, wallet_from_flows
 
-    flows = led.wallet_flows()                       # 本地流水三项合计（唯一来源）
-    # 基线 = 台账最早一次账户快照的 wallet（没有快照 ⇒ 0，且这是"早期无账"的诚实读数；
-    # 对账会把 `equity_basis=ledger` 与交易所读数分开比，不会因为基线粗而假绿）。
+    # 🔴 **基线 = 台账最早一次账户快照的 wallet**（2026-11-04 修，DEF-20261103-22 ①）
+    #
+    #    算式是「基线 + Σ流水」⇒ 基线必须是**流水累计的起点**。原实现写的是
+    #    `led.last_equity()`，而那个方法是 `ORDER BY ts DESC LIMIT 1`（**最近**）
+    #    ⇒ 把"已含这些流水的钱包"再加一遍流水 = 全部历史净流水被重复计入。
+    #    实测：最近钱包 5160.2879 + 净流水 136.8210 = **5297.1089**（对账报的 local 一位不差），
+    #    而正确值（最早 5000.0 + 136.8210）= 5136.8210 ⇒ 三条权益异常被 inflate 了 6.8 倍、
+    #    连符号都翻了（账本登记的缺口是"本地**少** 19.17"，被这个 bug 变成"本地**多** 136.82"）。
+    #    （没有快照 ⇒ 0，这是"早期无账"的诚实读数；对账会把 `equity_basis=ledger`
+    #      与交易所读数分开比，不会因为基线粗而假绿。）
     base = 0.0
+    base_ts: str | None = None
     try:
-        first = led.last_equity()
+        first = led.first_equity()                   # ⚠️ 不是 `last_equity()`
         base = float((first or {}).get("wallet") or 0.0)
+        base_ts = (first or {}).get("ts") or None
     except Exception:                                        # noqa: BLE001
         base = 0.0
+        base_ts = None
+    # 🔴 **流水必须套「基线之后」的窗口**（2026-11-04 加，DEF-20261104-05 ③ 配套）：
+    #    基线钱包里**已经含了基线之前的全部流水**（实测：基线 5000.0 = 转账 5000.95036267
+    #    − 早期 BTC 那笔亏 0.95036267）。不套窗口就会把那一段重复计入 —— 实测偏差恰好
+    #    −0.95036267，正是"不套窗口"的特征。
+    flows = led.wallet_flows(since_ts=base_ts)       # 本地流水四项合计（基线之后）
+    # 🔴 `available` 必须减掉**保证金占用**（2026-11-04 修，DEF-20261103-22 ① 第二处）：
+    #    `local_equity_snapshot()` 里 `available = equity − margin_used`，不传就按 0 算
+    #    ⇒ 本地 available 恒等于 equity，与交易所的 available 相差**正好一个占用额**
+    #    （实测 2026-11-03：+1194.83；2026-11-04：+421.69，两者都 ≈ 当刻 `margin_used`）。
+    #    取值口径：用**台账最近一条 `equity` 快照的 `margin_used`**（交易所真值在落表那一刻的
+    #    读数）——**不用**本轮新拉的交易所账户读数，这样"本地一侧"仍然完全来自台账，
+    #    保持 DEF-20261031-06 要求的独立性（本地不与本次交易所读数自比自）。
+    margin_used = 0.0
+    try:
+        last = led.last_equity() or {}
+        margin_used = float(last.get("margin_used") or 0.0)
+    except Exception:                                        # noqa: BLE001
+        margin_used = 0.0
     wallet = wallet_from_flows(baseline=base,
                                realized_pnl=flows.get("realized_pnl", 0.0),
                                commission=flows.get("commission", 0.0),
-                               funding=flows.get("funding", 0.0))
+                               funding=flows.get("funding", 0.0),
+                               # 🔴 转账/划转（2026-11-04 老板拍板，DEF-20261104-05 ③）：
+                               #    testnet = 资金重置拉回 5000；主网 = 真实充值/提现。缺这一项
+                               #    本地钱包恒差一个转账额（实测 −21.66，其中 21.83 就是它）。
+                               transfers=flows.get("transfers", 0.0))
     unreal = unrealized_from_positions([
         {"qty": p.get("qty", p.get("positionAmt")),
          "mark_price": p.get("mark_price", p.get("markPrice")),
          "entry_price": p.get("entry_price", p.get("entryPrice"))} for p in (positions or [])])
-    return local_equity_snapshot(wallet=wallet, unrealized=unreal)
+    return local_equity_snapshot(wallet=wallet, unrealized=unreal, margin_used=margin_used)
 
 
 def _reconcile(client: UmClient, led, spec: dict, *, env: str,

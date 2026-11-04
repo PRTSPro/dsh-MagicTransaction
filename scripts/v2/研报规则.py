@@ -628,13 +628,70 @@ def looks_like_text_page(content: bytes) -> bool:
     `【发布时间】`，含 `【内容摘要】`）。
     ⇒ 改为：**`【内容摘要】` 必须出现**（它是正文的标志），且**其余任一** `【字段】` 标记在场。
     仍然保守：不靠长度、不靠 Content-Type（源侧对这几类都写 `application/pdf`）。
+
+    🔴 2026-11-05（DEF-20261103-08）：**编码不再只认 UTF-8**。源侧真实存在**GBK 文本页**
+    （实测 `AP202610211830757877`：6,841 B，`Content-Type` 谎报 `application/pdf`，
+    gb18030 解码后 `【研究机构】/【报告类型】/【标 题】/【发布时间】/【内容摘要】` 全在，
+    而 utf-8 解码是整片乱码）。旧实现只 `decode("utf-8", errors="replace")` ⇒ 永远认不出
+    ⇒ 落"非 PDF 非文本页"的 `fail` 分支并**每轮重试**（该篇让 research 连续 8 晚 rc=1）。
+    ⇒ 现在走 `decode_text_page()`（utf-8 → gb18030，**按标记命中选编码**）。
     """
     if content[:5] == b"%PDF-":
         return False
-    head = content[:4000].decode("utf-8", errors="replace")
+    head, _enc = decode_text_page(content, limit=TEXT_PAGE_HEAD)
+    head = _canon_marks(head)
     if "【内容摘要】" not in head:
         return False
-    return any(k in head for k in ("【研究机构】", "【发布时间】", "【标题】", "【行业类别】", "【分析师】"))
+    return any(k in head for k in TEXT_PAGE_COMPANIONS)
+
+
+#: 「源侧文本页」的识别窗口（字节）。与旧实现一致（4000）—— 不为新编码改动窗口大小。
+TEXT_PAGE_HEAD = 4000
+#: 文本页候选编码，**按顺序**尝试；选中的判据是「命中结构化标记」而不是「解码不报错」
+#: （`errors="replace"` 让任何编码都不报错 ⇒ 那种写法等于没有判据）。
+TEXT_PAGE_ENCODINGS: tuple[str, ...] = ("utf-8", "gb18030")
+#: 正文标志：出现它才可能是文本页。
+TEXT_PAGE_BODY_MARK = "【内容摘要】"
+#: 与正文标志**同时在场**的字段标记（任一即可）。
+#: ⚠️ 源侧同一字段会有空格变体（实测 `【标 题】` / `【分 析 师】`）⇒ 先用 `_canon_marks` 去空白，
+#: 所以这里只写规范形。
+TEXT_PAGE_COMPANIONS: tuple[str, ...] = (
+    "【研究机构】", "【发布时间】", "【标题】", "【行业类别】", "【分析师】", "【报告类型】")
+
+
+def _canon_marks(s: str) -> str:
+    """把 `【…】` 里字段名的空白去掉（`【标 题】`→`【标题】`、`【分 析 师】`→`【分析师】`）。
+
+    这不是"放宽"：**是同一个字段**，源侧排版里把它拆成两半；不归一化就会因为排版差异
+    漏认（实测 `AP202610211830757877` 的 GBK 文本页正是 `【标 题】` / `【分 析 师】`）。
+    只动 `【…】` 内的空白，不动正文。
+    """
+    return re.sub(r"【\s*([^】]{1,12}?)\s*】",
+                  lambda m: "【" + re.sub(r"\s+", "", m.group(1)) + "】", s)
+
+
+def decode_text_page(content: bytes, *, limit: int | None = None) -> tuple[str, str]:
+    """源侧响应 → `(文本, 编码名)`：**utf-8 → gb18030 依次尝试，按标记命中选编码**。
+
+    为什么不能"哪个解码不报错就用哪个"：`bytes.decode(enc, errors="replace")` 对任意
+    编码都不报错（乱码也是 str）⇒ 必须用**结构化标记命中**当判据，否则等于没判。
+    返回值第二个元素给调用方写台账用（`rep_md_index` 的 note 里标出真实编码）。
+
+    没有标记命中时**退回 utf-8**（保持旧行为：让上层继续按"非文本页"处理，而不是在这里
+    猜一个编码把乱码当正文）。
+    """
+    blob = content if limit is None else content[:limit]
+    first: tuple[str, str] | None = None
+    for enc in TEXT_PAGE_ENCODINGS:
+        try:
+            txt = blob.decode(enc)
+        except UnicodeDecodeError:
+            txt = blob.decode(enc, errors="replace")
+        if first is None:
+            first = (txt, enc)
+        if TEXT_PAGE_BODY_MARK in _canon_marks(txt):
+            return txt, enc
+    return first if first is not None else ("", "utf-8")
 
 
 def looks_like_docx(content: bytes) -> bool:
@@ -684,8 +741,12 @@ def text_page_to_md(content: bytes) -> str:
 
     实现要点：**不重排、不提炼、不删原文** —— 源侧那份文本本身就是正文；任何"抽取式改写"
     都会让 md 与源不再逐字对应（本仓铁律：原始层 = 源原样字节，md 是对它的可读渲染）。
+
+    🔴 2026-11-05（DEF-20261103-08）：解码走 `decode_text_page()`（utf-8 → gb18030）。
+    旧实现固定 `decode("utf-8", errors="replace")` ⇒ 对 GBK 文本页**即使认出来也会渲染成
+    整片乱码**（实测该篇 `text_page_to_md` 出 5,538 字乱码，源侧正文实际 3,597 字）。
     """
-    raw = content.decode("utf-8", errors="replace")
+    raw, _enc = decode_text_page(content)
     raw = re.sub(r"<\s*script.*?</\s*script\s*>", " ", raw, flags=re.S | re.I)
     raw = re.sub(r"<[^>]+>", " ", raw)                    # 去标签（源侧包了一层 HTML）
     for a, b in (("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">")):
@@ -738,6 +799,37 @@ def self_test() -> list:
     ck("cookie.b", edgeone_cookies(b), {"__tst_status": "1657312801#", "EO_Bot_Ssid": "3182821376"})
     ck("cookie.none", edgeone_cookies("no challenge here"), {})
     ck("despace", normalize_text("C o m p a n y U p d a t e\nHello World 中文"), "CompanyUpdate\nHello World 中文")
+
+    # ── 源侧「文本页」的编码回退（2026-11-05，DEF-20261103-08）─────────────────────
+    # 🔴 这一组是**能变红的回归**：把 `decode_text_page` 改回"只 utf-8"
+    #    （或把 `looks_like_text_page` 的 `decode_text_page` 换回 `content.decode("utf-8")`）
+    #    ⇒ gbk.* 三条立刻红；把标记归一化 `_canon_marks` 删掉 ⇒ `spaced` 那条红。
+    # 夹具是**真 GBK 字节**（不是"看起来像中文的 str"）：`【标 题】`/`【分 析 师】` 取源侧真实排版。
+    _gbk_body = ("【研究机构】 中航证券\r\n【报告类型】 行业深度报告\r\n【标 题】 军工材料月报\r\n"
+                 "【行业类别】 国防军工\r\n【分 析 师】 梁晨 张超\r\n"
+                 "【发布时间】 2026-10-21 13:33:32\r\n【内容摘要】\r\n"
+                 + "军工材料行情回顾：" * 12)
+    _gbk = _gbk_body.encode("gb18030")
+    ck("text_page.gbk.recognized", looks_like_text_page(_gbk), True)
+    ck("text_page.gbk.encoding", decode_text_page(_gbk)[1], "gb18030")
+    _md = text_page_to_md(_gbk)
+    ck("text_page.gbk.md_mark", "【内容摘要】" in _md, True)
+    ck("text_page.gbk.md_chinese", "军工材料行情回顾" in _md, True)
+    ck("text_page.gbk.md_no_replacement_char", "\ufffd" in _md, False)
+    ck("text_page.gbk.md_len_ratio", len(_md) < len(_gbk) * 1.2, True)   # 乱码会膨胀
+    # 同一篇的 UTF-8 版本必须照旧认（不许回退逻辑把老路弄坏）
+    _u8 = _gbk_body.encode("utf-8")
+    ck("text_page.utf8.recognized", looks_like_text_page(_u8), True)
+    ck("text_page.utf8.encoding", decode_text_page(_u8)[1], "utf-8")
+    # 负例：真 PDF 永远不是文本页；没有【内容摘要】的乱文本也不是
+    ck("text_page.pdf_never", looks_like_text_page(b"%PDF-1.7\r\n" + _gbk), False)
+    ck("text_page.no_mark", looks_like_text_page("这是一段普通中文但没有结构化标记".encode("gb18030")), False)
+    # 只有【内容摘要】、没有伴随字段 ⇒ 仍不认（保守边界不许被这次改动顺手放宽）
+    ck("text_page.only_body_mark",
+       looks_like_text_page("【内容摘要】\r\n正文正文".encode("gb18030")), False)
+    # 空格变体归一（源侧真实排版）
+    ck("text_page.spaced_mark", _canon_marks("【标 题】 x【分 析 师】 y"), "【标题】 x【分析师】 y")
+
     data = render_md({"rep_id": "AP1", "pub_date": "2026-10-12", "title": "标题: 带冒号",
                       "org_sname": "某证券", "rating_name": "买入", "rating_dir": "首次",
                       "eps_this_year": 1.23}, "正文", "pdfium")

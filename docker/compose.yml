@@ -15,6 +15,8 @@ name: adata-live
 
 # 说明：`env_file` 用 `required: false` —— 没有 `.env` 时 compose 仍能 `config` 校验/本机试跑，
 #       真实密钥只在服务器上放（`.env` 不入 git）。变量替换的缺省值走下面各处的 `${VAR:-default}`。
+# 🔴 2026-11-04 起 `env_file: .env` **只挂在 ②`crypto`**：①`ashare` 改成按需显式注入，
+#    因为整份 `.env` 会把币安凭据灌进 A 股容器（见 ① 里的注释）。
 
 services:
   # ① A 股伪实盘：只出操作单，**永不自动下单**
@@ -22,17 +24,25 @@ services:
     image: adata-live-ashare:${ADATA_VERSION:-latest}
     container_name: adata-ashare
     restart: unless-stopped
-    env_file:
-      - path: .env
-        required: false
+    # 🔴 2026-11-04（老板批准）：「A 股容器里确实不需要币安凭证」⇒ **本服务不挂 `env_file: .env`**。
+    #    原先整份 `.env` 注入 ⇒ 币安 API 密钥（key/secret 两行）被灌进 A 股容器（凭据扩散、扩大泄露面），
+    #    而 A 股伪实盘**永不使用币安凭据**（`live_core.scheduler` 的 crypto 分支才读）。凭据只留在
+    #    下方 ②`crypto` 服务那一段的 `env_file` 里。
+    #    改为**按需显式注入**：值仍从项目目录 `.env` 由 compose 的**变量替换**取 ——
+    #    interpolation 只作用于 compose 模型，**不会进容器**（缺省 `.env` 随 compose CLI 自动加载）。
+    #    ⚠️ 台账事实：`.env.example` 的 `ADATA_ASHARE_STALE_GUARD` 🔴 **全仓无人读**
+    #    （守门是 `apps/live/cli.py::_stale_guard` 的无条件行为）⇒ 刻意不传，别以为它能开关。
     environment:
       ADATA_LIVE_ROLE: ashare
+      # A 股侧**唯一**真正需要从 `.env` 来的键：`live_core.scheduler._ashare_tick`
+      # （`apps/live_core/scheduler.py:206`）读它决定每天几点出单。
+      ADATA_ASHARE_RUN_AT: ${ADATA_ASHARE_RUN_AT:-17:40}
       # 容器内三层路径（Linux 无 D:/E: 盘）—— 与 Python 路径.py / Rust paths.rs 同一套变量名
       ADATA_ROOT: /opt/adata
-      # 🔴 这三个必须**在容器内**显式覆盖：`.env` 里同名变量是给 compose 的 volume 映射用的
-      #    （宿主路径 `/srv/adata/state`），env_file 会把它注入容器 ⇒ 容器内健康检查会去
-      #    找 `/srv/adata/state/live.duckdb`（不存在）⇒ 一上线就报 unhealthy（2026-10-23 实测）。
-      #    `environment` 优先级高于 `env_file`，这里改写回容器内路径。
+      # 🔴 `ADATA_STATE_DIR` / `ADATA_DATA_DIR` 必须在**容器内**显式给定（卷挂在 /state 与 /data）；
+      #    `.env` 里的同名值只用于 compose 的 volume 映射（宿主路径 `/srv/adata/state`）。
+      #    2026-11-04 起本服务不挂 `env_file` ⇒ 不在这里给就会**缺变量**（历史上是"被 env_file
+      #    注入宿主路径 ⇒ 健康检查去找 /srv/adata/state/live.duckdb 报 unhealthy"，2026-10-23 实测）。
       ADATA_STATE_DIR: /state
       # 镜像版本传进容器：`version.json` 靠它回答"跑的是哪版"（2026-10-28）
       ADATA_VERSION: ${ADATA_VERSION:-latest}
