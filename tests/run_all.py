@@ -390,6 +390,17 @@ SUITES = [
     # 用临时 DuckLake + 合成 4h 序列，不连真库、秒级。
     ("sh_age_gate", "test_sh_age_gate_window.py",
      "sh 腿 400 日龄门槛的窗口无关性（REQ-20261103-10：子窗≡全窗同段 / 装载起点一致 / 夹具自证）"),
+    # ================= 2026-11-04：上一条判据的**覆盖面缺口**（r5 漏 bars_start 的根因）=======
+    # 病灶：`sh_age_gate` 的 `GEN = crypto_magic_r4b.py` —— **只钉一个文件** ⇒ `crypto_magic_r5.py`
+    # 缺 `bars_start` 时被三道关全放过（那个测试 7/7 PASS / 门禁 / 注册验收），而 2026 子窗里
+    # sh 腿 **signal=-1 = 0 行 / 0 天**（补上后 720 行 / 64 天），sh 占约 40% 净额 ⇒ 子窗整条腿不存在。
+    # 本套件把判据升级成**扫全部 `crypto_magic_*.py`**：凡 SQL 含「装载窗口内行号年龄门槛」
+    # （`row_number() OVER (PARTITION BY <sym> ORDER BY time) AS a` 且 `a >= <整数>`）⇒ 必须声明
+    # `CONFIG["bars_start"]`（8 位日期、不晚于 period[0]）。唯一例外 = **腿 sha 已过期**的历史留档
+    # （compose 已无法复现）⇒ 列 SKIP 并点名（豁免不外溢：过期不成立即判红）。
+    # 判据能变红：真在役文件的「删掉 bars_start」副本 ⇒ FAIL（临时目录里跑同一套扫描，不改本体）。
+    ("magic_bars_start", "test_magic_bars_start.py",
+     "组合策略全员必须声明 bars_start（r5 漏项根因：扫全部 crypto_magic_* / 门槛检测 / 留档例外可验 / 端到端变红）"),
 ]
 
 

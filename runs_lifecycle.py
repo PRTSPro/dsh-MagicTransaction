@@ -397,6 +397,12 @@ def plan(rows: list[dict], *, keep_last: int = DEFAULT_KEEP_LAST,
         （失败 run / 跑崩 run / `--no-report` 研究 run 全落这一类 ⇒ **失败 run 仍保留 inputs**）；
       - `protected_recent`：比 `protect_hours` 新 ⇒ 不动（可能在跑 / 人工正在复盘）；
       - `keep_last`：最近 N 个（或每策略 N 个）⇒ 不动。
+
+    🔴 2026-11-04（DEF-20261103-01 / -03）：返回值新增 **`skipped_by_reason`**（{原因: 个数}）。
+    为什么：`prune` 的默认安全策略在**真实形态**下（1000 个 run 全部 < 7 天）恒 0 候选，
+    而调用方只能看到"跳过：keep_last=20 / protected_recent=149 / younger_than=831"这串
+    半懂不懂的键名 ⇒ "判据说失控、工具说没东西可清"。有了这层直方图，
+    `triage()` 才能把它翻译成"红不是没东西可删，是默认窗太宽"。
     """
     now = datetime.now().timestamp()
     rows_sorted = sorted(rows, key=lambda r: r["ts"], reverse=True)
@@ -433,11 +439,14 @@ def plan(rows: list[dict], *, keep_last: int = DEFAULT_KEEP_LAST,
             skipped.append({"name": r["name"], "why": "protected_no_artifact"})
             continue
         cand.append(r)
+    by_reason: dict[str, int] = {}
+    for s in skipped:
+        by_reason[s["why"]] = by_reason.get(s["why"], 0) + 1
     return {"keep_last": keep_last, "older_than_days": older_than_days,
             "per_strategy": per_strategy, "protect_hours": protect_hours,
             "require_artifact": require_artifact,
             "candidates": cand, "skipped": skipped,
-            "candidates_n": len(cand),
+            "candidates_n": len(cand), "skipped_by_reason": by_reason,
             "reclaim_mb": round(sum(r["bytes"] for r in cand) / 1024 ** 2, 1),
             "candidates_inputs_mb": round(sum(r["inputs_bytes"] for r in cand) / 1024 ** 2, 1),
             "skipped_n": len(skipped)}
@@ -496,6 +505,7 @@ def auto_gc(*, root: str | None = None, report_root: str | None = None,
             keep_last: int = DEFAULT_KEEP_LAST,
             older_than_days: float = DEFAULT_OLDER_THAN_DAYS,
             protect_hours: float = DEFAULT_PROTECT_HOURS) -> dict:
+
     """**回测结束后**的自动口（`cli.py` 唯一调用方）。
 
     模式由 `ADATA_RUNS_GC` 决定：
@@ -529,8 +539,191 @@ def auto_gc(*, root: str | None = None, report_root: str | None = None,
                reclaim_mb=pl_["reclaim_mb"], index_cached=idx.get("cached"))
     if mode != "apply":
         out["note"] = (f"ADATA_RUNS_GC={mode}：只出计划不删（{pl_['candidates_n']} 个候选 / "
-                       f"{pl_['reclaim_mb']} MB）；真回收请 `strategy runs prune --apply` "
-                       f"或置 ADATA_RUNS_GC=apply")
+                       f"{pl_['reclaim_mb']} MB）；真回收请 "
+                       f"`cd apps && %PY% -m strategy runs prune --apply` "
+                       f"（🔴 `strategy.exe` 没有 runs 子命令）或置 ADATA_RUNS_GC=apply")
         return out
     out["applied"] = apply(pl_["candidates"], reason="auto_gc")
     return out
+
+
+# ---------------------------------------------------------------- 分诊（只读）
+#: 分诊的**默认探针窗**（天）：只给读数，**不改任何默认保留策略**。
+TRIAGE_WINDOWS = (1.0, 3.0, 7.0)
+#: 分诊/日志里唯一的命令写法（DEF-20261104-04：`strategy.exe strategy runs` 不存在子命令）。
+PRUNE_CMD = "cd apps && %PY% -m strategy runs prune"
+
+
+def triage(*, root: str | None = None, report_root: str | None = None,
+           windows: tuple = TRIAGE_WINDOWS, keep_last: int = DEFAULT_KEEP_LAST,
+           older_than_days: float = DEFAULT_OLDER_THAN_DAYS,
+           protect_hours: float = DEFAULT_PROTECT_HOURS,
+           per_strategy: bool = False, require_artifact: bool = True) -> dict:
+    """一句话回答「**现在能回收多少、为什么不是更多**」（2026-11-04，DEF-20261103-01/-03）。
+
+    **只读**：调 `scan()` / `plan()`，一个字节都不动（不含 `apply`）。
+
+    为什么需要（实测形态）：`工作区\\回测\\runs` 1000 个目录（阈值 600，判据恒红），
+    而 `runs prune` 默认策略给 **候选 0** —— 跳过 `keep_last=20 / protected_recent=149 /
+    younger_than=831`（20+149+831=1000，**全保护**）。于是"判据说失控、工具说没东西可清"，
+    两边都对自己都对，人卡在中间。根因是**默认窗（7 天）比 run 的实际年龄（4 天）还宽** ——
+    这不是 bug，是"该由人定保留口径"的信号；本函数把那个信号变成可读数字：
+    `降到 --older-than 3 可收 197 个 / 3.23 GB`。
+
+    与 `plan()` 的分工：`plan()` 是**判据**（哪些能删），`triage()` 是**解释**（为什么只有这些、
+    换个窗是多少）。磁盘水位判据（`质检\\磁盘水位.py`）与 `prune` 的 CLI 都只调 `triage()`，
+    **不各写一份**（另写一份必然漂移成"判据说能删、工具说不能"）。
+
+    返回：`{root, dirs, n_marker, n_success, n_unknown, default:{...}, ladder:[...],
+            advice, index_needed, windows, ms}`；
+    `default.candidates` = 默认策略下的候选数，`ladder[i]` = 第 i 个探针窗的。
+    """
+    t0 = datetime.now().timestamp()
+    rr = os.path.abspath(str(root or runs_root()))
+    out: dict = {"schema": MARKER_SCHEMA, "root": rr, "dirs": 0, "n_marker": 0,
+                 "n_success": 0, "n_unknown": 0, "windows": list(windows),
+                 "keep_last": keep_last, "protect_hours": protect_hours,
+                 "older_than_days": older_than_days, "require_artifact": require_artifact,
+                 "default": None, "ladder": [], "advice": "", "index_needed": False,
+                 "error": None}
+    if not os.path.isdir(rr):
+        out["error"] = f"runs 根不存在：{rr}"
+        out["ms"] = round((datetime.now().timestamp() - t0) * 1000, 1)
+        return out
+    # 零成本首盘：不建 `报告\回测` 反向索引（5000 个 run.json = 10 s 级）。
+    # 代价 = 无 marker 的老 run 一律落 `protected_no_artifact`（**宁可少报，不多删**）。
+    sc = scan(rr, report_root=report_root, index={"entries": {}}, sizes=False)
+    rows = sc["rows"]
+    pl_default = plan(rows, keep_last=keep_last, older_than_days=older_than_days,
+                      per_strategy=per_strategy, protect_hours=protect_hours,
+                      require_artifact=require_artifact)
+    out.update(dirs=sc["dirs"], n_marker=sc["n_marker"], n_success=sc["n_success"],
+               n_success_no_report=sc["n_success_no_report"], n_unknown=sc["n_unknown"])
+
+    def _pack(p: dict) -> dict:
+        return {"older_than_days": p["older_than_days"], "candidates": p["candidates_n"],
+                "mb": p["reclaim_mb"], "gb": round(p["reclaim_mb"] / 1024.0, 3),
+                "skipped_by_reason": dict(p.get("skipped_by_reason") or {})}
+
+    fill_sizes(pl_default["candidates"])
+    out["default"] = {**_pack(pl_default), "keep_last": keep_last,
+                      "protect_hours": protect_hours, "per_strategy": per_strategy}
+    # 探针阶梯：每个窗各出一次 plan，候选并集**只量一次**体积（`fill_sizes`）
+    plans = {w: plan(rows, keep_last=keep_last, older_than_days=w, per_strategy=per_strategy,
+                     protect_hours=protect_hours, require_artifact=require_artifact)
+             for w in windows}
+    union: dict = {}
+    for p in plans.values():
+        for c in p["candidates"]:
+            union[c["name"]] = c
+    if union:
+        fill_sizes(list(union.values()))
+    for w in windows:
+        p = plans[w]
+        names = {c["name"] for c in p["candidates"]}
+        mb = round(sum(c["bytes"] for c in union.values() if c["name"] in names) / 1024 ** 2, 1)
+        out["ladder"].append({"older_than_days": w, "candidates": p["candidates_n"],
+                              "mb": mb, "gb": round(mb / 1024.0, 3),
+                              "skipped_by_reason": dict(p.get("skipped_by_reason") or {})})
+    # 无 marker 的老 run 需要反向索引才能判证据 ⇒ 明说"读数可能偏低"，不静默
+    out["index_needed"] = any(not r["marker"] and r["ts"] < _now_minus(out, protect_hours)
+                              for r in rows)
+    out["advice"] = _advice(out)
+    out["ms"] = round((datetime.now().timestamp() - t0) * 1000, 1)
+    return out
+
+
+def _now_minus(_out: dict, hours: float) -> float:
+    return datetime.now().timestamp() - float(hours) * 3600.0
+
+
+def _advice(out: dict) -> str:
+    """把分诊读数翻成一句**能照着做**的话（0 候选时必须说清"为什么"）。"""
+    d = out.get("default") or {}
+    why = "／".join(f"{k}={v}" for k, v in sorted((d.get("skipped_by_reason") or {}).items())) or "无"
+    lad = [x for x in (out.get("ladder") or []) if x.get("candidates")]
+    if d.get("candidates"):
+        return (f"默认策略（--older-than {out['older_than_days']:g} --keep-last {out['keep_last']} "
+                f"--protect-hours {out['protect_hours']:g}）可收 {d['candidates']} 个 / {d['gb']} GB；"
+                f"执行：`{PRUNE_CMD} --apply`（先不带 --apply 看清候选）")
+    if lad:
+        b = lad[0]
+        return (f"默认策略 **0 候选**（跳过：{why}）—— **不是没东西可删，是默认窗比 run 的实际年龄还宽**；"
+                f"降到 `--older-than {b['older_than_days']:g}` 可收 {b['candidates']} 个 / {b['gb']} GB。"
+                f"保留口径属运维决策（删数据），见 `{PRUNE_CMD}`")
+    return (f"1/{'/'.join(f'{w:g}' for w in (out.get('windows') or []))} 天窗**全部 0 候选**"
+            f"（跳过：{why}）⇒ run 目录还太新或没有正式产物证据，此刻无东西可回收")
+
+
+def _main(argv: list[str] | None = None) -> int:
+    """`python apps\\strategy\\runs_lifecycle.py --triage [--json]` —— 人机双接口（只读）。
+
+    为什么不挂在 `strategy runs prune` 下：那入口在 `apps\\strategy\\cli.py`（本轮写权不在它），
+    而**判据侧**（`scripts\\v2\\质检\\磁盘水位.py`）又必须调同一份分诊逻辑。
+    本模块零第三方依赖（只用标准库），所以可以独立跑 —— 命令行与判据**同一个函数**，
+    不可能漂移。缺省 `--triage`（只读）；本入口**没有**删除能力（删只走 `runs prune --apply`）。
+    """
+    import argparse
+    import json as _json
+
+    # 🔴 已知陷阱「GBK 控制台」：Windows 计划任务/管道下 stdout 是 cp936，
+    #    本文件要打 `⇒` / 中文 ⇒ 不 reconfigure 就 UnicodeEncodeError 崩在最后一行
+    #    （2026-11-04 实测：判据全绿、只在打印分诊表时崩，最容易被误读成"业务失败"）。
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")   # type: ignore[union-attr]
+        except Exception:                                        # noqa: BLE001
+            pass
+
+    ap = argparse.ArgumentParser(
+        description="回测 run 目录的分诊（**只读**：能收多少 / 为什么不是更多）")
+    ap.add_argument("--triage", action="store_true", help="出分诊报告（缺省行为）")
+    ap.add_argument("--json", action="store_true", help="机器接口")
+    ap.add_argument("--root", help="runs 根（缺省 工作区/回测/runs）")
+    ap.add_argument("--report-root", help="正式产物根（缺省 报告/回测）")
+    ap.add_argument("--keep-last", type=int, default=DEFAULT_KEEP_LAST)
+    ap.add_argument("--older-than", type=float, default=DEFAULT_OLDER_THAN_DAYS,
+                    metavar="天", help="默认保留窗（天）")
+    ap.add_argument("--protect-hours", type=float, default=DEFAULT_PROTECT_HOURS)
+    ap.add_argument("--per-strategy", action="store_true")
+    ap.add_argument("--windows", default=",".join(str(w) for w in TRIAGE_WINDOWS),
+                    help="探针阶梯（天，逗号分隔；只读不改默认）")
+    a = ap.parse_args(argv)
+    try:
+        wins = tuple(float(x) for x in str(a.windows).split(",") if x.strip())
+    except ValueError:
+        print("bad_args: --windows 要逗号分隔的数字（如 1,3,7）", file=sys.stderr)
+        return 2
+    res = triage(root=a.root, report_root=a.report_root, windows=wins,
+                 keep_last=a.keep_last, older_than_days=a.older_than,
+                 protect_hours=a.protect_hours, per_strategy=a.per_strategy)
+    if a.json:
+        print(_json.dumps({"schema": 1, "ok": res.get("error") is None,
+                           "command": "runs_lifecycle triage", "data": res},
+                          ensure_ascii=False))
+        return 0 if res.get("error") is None else 1
+    if res.get("error"):
+        print(f"[分诊] {res['error']}")
+        return 1
+    d = res["default"] or {}
+    print(f"[分诊] {res['root']}（只读；{res['dirs']} 个 run 目录 / "
+          f"marker {res['n_marker']} / success {res['n_success']} / unknown {res['n_unknown']}）")
+    print(f"  默认策略：候选 {d.get('candidates', 0)} 个 / {d.get('gb', 0)} GB"
+          f"（--older-than {res['older_than_days']:g} / --keep-last {res['keep_last']}"
+          f" / --protect-hours {res['protect_hours']:g}）")
+    if d.get("skipped_by_reason"):
+        print("  跳过：" + "　".join(f"{k}={v}" for k, v in
+                                    sorted(d["skipped_by_reason"].items())))
+    print("  探针阶梯（**只读**，不改默认）：")
+    for x in res["ladder"]:
+        print(f"    --older-than {x['older_than_days']:g} ⇒ 候选 {x['candidates']} 个 / {x['gb']} GB")
+    if res.get("index_needed"):
+        print("  ⚠ 有**无 marker 的老 run**：本次没建 `报告\\回测` 反向索引 ⇒ 它们按"
+              "「无正式产物证据」保护 ⇒ 实际可回收量**可能更高**（保守方向：宁可少报，不多删）。")
+    print(f"  ⇒ {res['advice']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
+

@@ -31,6 +31,11 @@
 **30% / 15%（R4b 原档）→ 20.4% / 20.4%（版本A：0.102 × 2x）→ 18.55% / 18.55%（版本B：0.0618485 × 3x）**，
 panic/ub 名义不变（15% / 10%）。**归一不是降风险，是把"每笔风险"换成"连亏 5.5 笔不破产"的尺度。**
 
+> ⚠️ **这里的"名义不变"= 杠杆归一（特定需求），不是研究探索的默认框架**（老板 2026-11-04 定）：
+> 它回答的是"同一策略从 1x 提到 3x 时，为了让读数与 1x 版可比、且每笔风险尺度不变 ⇒ 把 frac 除以 3"，
+> 属**结构性理由**（可比的同名义对照）。**禁止**把它推广成"研发时先假定名义不变再调杠杆" ——
+> 探索的默认顺序是**保证金 → 杠杆 → 名义**（正本 = `.agents/docs/策略研发方法论.md` §4.5）。
+
 ## 架构（老板 2026-11-01 定的分工）
 
 * **信号层** = 四条腿（各自独立策略文件的 SQL，已逐字内联）：决定"买什么"（方向 + 腿内优先级 + 目标名义）。
@@ -64,6 +69,7 @@ CONFIG = {
     "freq": "15min",
     "period": ["20240201", "20261030"],
     "funding": "live",
+    "bars_start": "20230920",
     "crypto_columns": ["funding_3d"],
     "universe": ["crypto:1000BONKUSDT,1000LUNCUSDT,1000PEPEUSDT,1000SHIBUSDT,AAVEUSDT,ADAUSDT,APEUSDT,APTUSDT,ARBUSDT,ARKUSDT,ATOMUSDT,AVAXUSDT,AXSUSDT,BCHUSDT,BIGTIMEUSDT,BLURUSDT,BNBUSDT,BTCUSDT,CFXUSDT,DOGEUSDT,DOTUSDT,DYDXUSDT,EGLDUSDT,ETCUSDT,ETHUSDT,FETUSDT,FILUSDT,GALAUSDT,GASUSDT,GMTUSDT,ICPUSDT,IMXUSDT,INJUSDT,IOTAUSDT,LDOUSDT,LINKUSDT,LTCUSDT,LUNA2USDT,MASKUSDT,MEMEUSDT,MINAUSDT,NEARUSDT,OPUSDT,ORDIUSDT,PYTHUSDT,RUNEUSDT,SANDUSDT,SEIUSDT,SOLUSDT,STXUSDT,SUIUSDT,SUSHIUSDT,TIAUSDT,TRBUSDT,UNIUSDT,WLDUSDT,XRPUSDT,YFIUSDT"],
     "params": {
