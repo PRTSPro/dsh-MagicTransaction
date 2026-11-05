@@ -24,6 +24,7 @@ r"""磁盘水位：工作区 / 回测中间件 / 缓存 / 盘可用空间的**�
 | **`_state\tmp` 体量**（2026-11-04 新增） | 递归 `st_size`（读不到的**不计** ⇒ 下界） | > 2 GB | > 5 GB |
 | **`_state\tmp` 一层项数 / 不可读项数**（2026-11-04 新增） | `os.scandir` + 逐目录 `try/except` | > 5000 项 / **不可读 > 0** | > 20000 项 |
 | `_cache\mat` 总量（物化缓存，P1 尚未落地） | 递归（约千级 key） | > 150 GB | > 250 GB |
+| **归档区总量**（2026-11-05 新增；根 = `路径.py::ARCHIVE_ROOT`） | 递归 `st_size`（跳过 junction，条目闸 `TREE_CAP`） | > 600 GB | > 1200 GB |
 | E 盘可用 | `shutil.disk_usage` | < 80 GB | < 50 GB |
 | `工作区` 根下**游离** `回测runs` 之类误落点名 | 一层 + junction 判定 | 存在即 WARN | — |
 
@@ -77,6 +78,10 @@ r"""磁盘水位：工作区 / 回测中间件 / 缓存 / 盘可用空间的**�
 整条命令 **3.8 s**。加面前是 0.15 s。慢的根因不是本脚本：`nt.scandir` 在这台机器
 E: 盘上**每次 43 µs**，而 `_state\tmp` 一个临时区就有 **22,975 个目录** ——
 这笔钱**正是本判据要量的东西**（临时区失控），清干净就自动回落。
+
+**2026-11-05 实测**（加「归档区总量」一行之后）：**+1.2 s**（归档区 345.3 GB / 70,922 条目 /
+在另一块盘上），整条命令 **4.6 s**。这 1.2 s 是「只增不减的区第一次进入视野」的固定成本
+（此前**零成本、也零可见性**）；条目闸 `TREE_CAP=150,000` 仍在 2 倍余量上。
 两条已做的优化（都是实测出来的）：
 1. junction 判定用 `DirEntry.stat(follow_symlinks=False)`（scandir 缓存）而非
    `os.path.isjunction()+lstat` 两次 syscall ⇒ 11.9 万条目上 **10.75 s → 3.8 s**；
@@ -138,6 +143,16 @@ PARTIAL_GB_WARN, PARTIAL_GB_FAIL = 2.0, 5.0          # **未完成** run 带 inp
 INPUT_MB_WARN = DONE_MB_WARN                         # 未完成桶的**单 run** 体积只到 WARN（同一 20 MB 线）
 CACHE_GB_WARN, CACHE_GB_FAIL = 150.0, 250.0          # `_cache\mat` 总量
 FREE_GB_WARN, FREE_GB_FAIL = 80.0, 50.0              # E 盘可用（WARN 是下界、FAIL 更低）
+#: **归档区总量**（2026-11-05 新增；路径单一来源 = `路径.py::ARCHIVE_ROOT`，**本文件不写盘符字面量**
+#: —— 门禁「跨盘一致性」D1 对本文件登记的字面量数是 1，多一处就红）。
+#: 为什么要判：`runs prune --apply` 与 `工作区归档.py` **都往归档区搬**，而此前**一条判据都没有**
+#: 看这个区 ⇒ 只增不减，涨到把归档盘打满才被发现（届时同时打断备份与归档）。
+#: 取值依据（2026-11-05 实测）：**345.3 GB / 70,922 条目**，归档盘总 2.79 TB；WARN 600 GB ≈ 21% 盘、
+#: FAIL 1200 GB ≈ 43% 盘 —— 两个数都远在现值之上（判据不是为了立刻变红），越线意味着
+#: 「只增不减已成规模、保留窗该由人定」。本判据**只报水位、不删任何东西**。
+ARCHIVE_GB_WARN, ARCHIVE_GB_FAIL = 600.0, 1200.0
+#: 归档区根的环境变量逃生口（自检夹具用；生产不设 ⇒ 走 `路径.py::ARCHIVE_ROOT`）。
+ENV_ARCHIVE_ROOT = "ADATA_ARCHIVE_ROOT"
 
 # ── 2026-11-04 新增三块面的阈值（**新面，不是放宽**：这些读数此前根本不存在）─────────────
 #: `报告\回测`（正式产物区）的 run 目录数：310 策略 × 累计 run。
@@ -397,6 +412,44 @@ def cache_stats(root: Path) -> dict:
     return out
 
 
+def archive_stats(root: Path) -> dict:
+    r"""**归档区总量**（GB）—— 「只增不减」的第三块面（2026-11-05 新增）。
+
+    路径单一来源 = `scripts\v2\路径.py::ARCHIVE_ROOT`（**不在本文件写盘符字面量**：门禁「跨盘一致性」
+    的 D1 棘轮对本文件登记的路径字面量数是 1，多一处即判红）；`ADATA_ARCHIVE_ROOT` 环境变量优先
+    （自检夹具用，生产不设）。
+
+    口径：`dir_bytes_ex(..., TREE_CAP)` 递归 `st_size`（只读元数据、跳过 junction、有条目闸）；
+    触闸时 `truncated=True` ⇒ 读数改写成**下界**并显示出来（与 `_state\tmp` / `报告\回测` 同口径）。
+    实测 2026-11-05：345.3 GB（十进制）/ 70,922 条目 / 走一遍 **1.2 s**（未触闸，闸 150,000）。
+
+    ⚠️ 本函数**只读**：归档区怎么清、留多久属运维/老板决策，判据只负责「涨到多大有人知道」。
+    """
+    p = os.environ.get(ENV_ARCHIVE_ROOT, "").strip()
+    out = {"path": "?", "exists": False, "gb": 0.0, "entries": 0, "truncated": False,
+           "source": "env" if p else "路径.py", "error": None}
+    if p:
+        ap = Path(p)
+    else:
+        try:
+            import sys as _sys
+            _v2 = str(Path(__file__).resolve().parents[1])          # scripts\v2
+            if _v2 not in _sys.path:
+                _sys.path.insert(0, _v2)
+            from 路径 import ARCHIVE_ROOT as _AR                     # noqa: PLC0415
+            ap = Path(_AR)
+        except Exception as e:                                       # noqa: BLE001
+            out["source"] = "unavailable"
+            out["error"] = f"{type(e).__name__}: {e}"
+            return out
+    out["path"] = str(ap)
+    out["exists"] = ap.is_dir()
+    if out["exists"]:
+        b, n, tr = dir_bytes_ex(ap, TREE_CAP)
+        out.update(gb=round(b / 1e9, 2), entries=n, truncated=tr)
+    return out
+
+
 def disk_stats(root: Path) -> dict:
     """仓所在盘的可用空间（GB）。"""
     anchor = root if root.exists() else Path(root.anchor or "E:/")
@@ -604,6 +657,7 @@ def collect(root: Path) -> dict:
         "reports": reports_stats(root),
         "tmp": tmp_stats(root),
         "cache": cache_stats(root),
+        "archive": archive_stats(root),
         "disk": disk_stats(root),
         "misplaced": misplaced_dirs(root),
     }
@@ -812,6 +866,31 @@ def judge(facts: dict) -> dict:
         elif v == "WARN":
             warns.append(f"`_cache\\mat` {gb} GB > {CACHE_GB_WARN} GB（硬线 {CACHE_GB_FAIL} GB）")
 
+    # ⑤b **归档区总量**（2026-11-05 新增）：`runs prune --apply` 与 `工作区归档.py` 都往这里搬，
+    #     此前**没有任何判据**看它 ⇒ 只增不减（实测已 345.3 GB）。只报水位、不删东西：
+    #     归档保留窗是运维/老板决策，判据的职责是「涨到多大有人知道」。
+    a = facts.get("archive") or {}
+    _ath = f"> {ARCHIVE_GB_WARN} / > {ARCHIVE_GB_FAIL} GB"
+    if a.get("error"):
+        rows.append(("归档区总量", f"读不出来：{a['error']}", _ath, "SKIP"))
+        skips.append(f"归档区总量读不出来（{a['error']}）—— 本项没验（读不到 ≠ 没涨）")
+    elif not a.get("exists"):
+        rows.append(("归档区总量", "归档区不存在（未配/未归档过）", _ath, "SKIP"))
+        skips.append(f"归档区 `{a.get('path')}` 不存在 —— 本项没验")
+    else:
+        gb = float(a.get("gb") or 0.0)
+        v = "FAIL" if gb > ARCHIVE_GB_FAIL else ("WARN" if gb > ARCHIVE_GB_WARN else "PASS")
+        lb = "（下界：条目超闸）" if a.get("truncated") else ""
+        rows.append(("归档区总量", f"{gb} GB{lb} / {a.get('entries')} 条目", _ath, v))
+        if v == "FAIL":
+            fails.append(f"归档区（`路径.py::ARCHIVE_ROOT`）{gb} GB > {ARCHIVE_GB_FAIL} GB ⇒ 只增不减已到硬线；"
+                         f"保留窗属运维决策：先看 `工作区归档.py --plan` 与 `回测runs_gc_*` 的 `_台账.jsonl`"
+                         f"（本判据只报水位、不删任何东西）")
+        elif v == "WARN":
+            warns.append(f"归档区（`路径.py::ARCHIVE_ROOT`）{gb} GB > {ARCHIVE_GB_WARN} GB（硬线 "
+                         f"{ARCHIVE_GB_FAIL} GB）⇒ 归档只增不减已成规模，**保留窗该由老板定**；"
+                         f"复查入口 `工作区归档.py --plan`（只出计划不动盘）")
+
     # ⑥ 盘可用
     d = facts.get("disk") or {}
     if d.get("error") or float(d.get("free_gb") or -1) < 0:
@@ -887,6 +966,10 @@ def _self_test() -> int:
                     "older_unreadable": 0, "bytes": 0, "gb": 0.01,
                     "bytes_lower_bound": True, "unreadable_names": [], "error": None},
             "cache": {"path": "x", "exists": True, "gb": 1.0},
+            # 2026-11-05 新增「归档区总量」的**健康态**夹具（同 cache 的理由：不放进 base 会让
+            # 老用例被新行拖成 SKIP ⇒ 自检就不再是「只测一条口径」）
+            "archive": {"path": "x", "exists": True, "gb": 1.0, "entries": 10,
+                        "truncated": False, "source": "夹具", "error": None},
             "disk": {"path": "E:", "free_gb": 500.0, "total_gb": 512.0, "error": None},
             "misplaced": []}
 
@@ -1011,6 +1094,28 @@ def _self_test() -> int:
     j = judge({**base, "cache": {"path": "x", "exists": False, "gb": 0.0}})
     chk("⑨ 缓存目录不存在 ⇒ 只记「未落地」、不判红（也不假装验过）",
         j["verdict"] == "SKIP" and not j["fails"], j["verdict"])
+
+    # ⑥b 归档区总量（2026-11-05 新增）：**两条阈值线各两侧 + 不存在 ⇒ SKIP + 触闸读数写下界**。
+    #     把 ARCHIVE_GB_WARN/FAIL 往上调 ⇒ 对应负例当场红（阈值有唯一来源、自检写死期望）。
+    for gb, want in ((ARCHIVE_GB_WARN - 1, "PASS"), (ARCHIVE_GB_WARN + 1, "WARN"),
+                     (ARCHIVE_GB_FAIL + 1, "FAIL")):
+        j = judge({**base, "archive": {**base["archive"], "gb": gb}})
+        chk(f"⑨b 归档区 {gb} GB ⇒ {want}", j["verdict"] == want, j["verdict"])
+    j = judge({**base, "archive": {"path": "x", "exists": False, "gb": 0.0,
+                                   "entries": 0, "truncated": False, "error": None}})
+    chk("⑨c 归档区不存在 ⇒ SKIP、不判红（也不假装验过）",
+        j["verdict"] == "SKIP" and not j["fails"], j["verdict"])
+    j = judge({**base, "archive": {"path": "x", "exists": False, "gb": 0.0,
+                                   "entries": 0, "truncated": False,
+                                   "error": "OSError: boom"}})
+    chk("⑨d 归档区读不出来 ⇒ SKIP + 明说「读不到 ≠ 没涨」（不许当 0 报绿）",
+        j["verdict"] == "SKIP" and not j["fails"]
+        and any("归档区" in s for s in j["skips"]), j["skips"][:2])
+    j = judge({**base, "archive": {**base["archive"], "gb": ARCHIVE_GB_WARN + 1,
+                                   "truncated": True}})
+    chk("⑨e 触闸（truncated）⇒ 读数标「下界」且照样按阈值判",
+        any(r[0] == "归档区总量" and "下界" in r[1] for r in j["rows"]),
+        [r for r in j["rows"] if r[0] == "归档区总量"])
 
     # ⑦ 盘可用：100 / 79 / 49 GB（**下界**方向：越小越坏）
     for free, want in ((100.0, "PASS"), (FREE_GB_WARN - 1, "WARN"), (FREE_GB_FAIL - 1, "FAIL")):
