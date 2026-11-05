@@ -28,6 +28,15 @@
 >        · `review_by` < 今天 ⇒ FAIL（排期到了还没清 = 过期未复核，比"没排期"更该拦）；
 >        · 没有 `review_by` 或写不成日期 ⇒ FAIL（宁可让台账欠账显性化，也不许它静默烂在库底）。
 >      ⚠️ 这条**只变严不变松**：原来过期最多 WARN，现在要么清、要么排期、要么红。
+>   D8 正文状态行一致（**2026-11-05 立，缺陷单状态卫生轮**）—— **在册单**（`open`/`fixing`）的
+>      正文 `> 状态：` 行必须存在且等于 frontmatter 的 `status`。`list` 读 frontmatter、
+>      `show` 把正文打在最前面 ⇒ 两者不一致时"同一个单有两个状态"。
+>      实测（2026-11-05）：全库 238 张里 **223 张**不一致 —— 根因是 `缺陷单.py new` 只写一次那行、
+>      `close` 只改 frontmatter，**载体从不维护它**。载体现已同步（`close`/`reopen`/`note` 都改），
+>      历史遗留用 `缺陷单.py sync`（缺省 dry-run，`--apply` 才写）逐张对齐。
+>      ⚠️ **只管在册单**：`closed`/`accepted` 的正文属"证据只增不改"，批量改写 200+ 张已关单的
+>      正文既违反纪律、又没有回滚通道（`工作区` 整目录不入 git）⇒ 历史存量由 `sync` 显式处置，
+>      不许拿本判据当"必须全库重写"的理由。
 >
 > 用法：%PY% scripts\\v2\\质检\\缺陷单体检.py [--json] [--self-test] [--stale-days N] [--accept ID ... --by <签字人> --why <理由>]
 >   ⚠️ `--accept` 必须带 `--by/--why`（2026-10-24 起）：签字流水落 `_state\\质检\\缺陷单签字.jsonl`，只增不改。
@@ -66,6 +75,8 @@ REQUIRED_FRONT = ("id", "title", "status", "severity", "owner", "opened", "area"
 SECTIONS = ("现象", "复现命令", "期望 vs 实际", "影响", "建议动作", "验收判据")
 # 半成品标记：出单工具生成的占位符（出现即"没写完"）
 PLACEHOLDER = "（待填）"
+#: D8 判据用的正文状态行（与 `缺陷单.py::STATUS_LINE_RE` **同一口径**）
+STATUS_LINE_RE = re.compile(r"^>\s*状态[：:]\s*(`?)([A-Za-z]+)(`?)", re.M)
 
 
 def _force_utf8() -> None:
@@ -253,6 +264,31 @@ def check_stale(tickets: list[dict], stale_days: int, today: date) -> tuple[list
     return fails, warns, scheduled
 
 
+def check_status_line(tickets: list[dict]) -> tuple[list[str], int]:
+    """D8：在册单（open/fixing）的正文 `> 状态：` 行必须存在且 == frontmatter status。
+
+    返回 `(fails, 检查张数)`。**不在册的单不看**（`closed`/`accepted` 的正文字面属"证据只增不改"，
+    批量改写 200+ 张已关单没有回滚通道 —— 存量走 `缺陷单.py sync`，缺省 dry-run）。
+    与 `缺陷单.py::sync_status_line` 用**同一个正则**口径（`>\\s*状态[：:]\\s*可选反引号+状态词`），
+    避免"载体写 A、判据认 B"的静默分歧。
+    """
+    fails: list[str] = []
+    checked = 0
+    for t in tickets:
+        st = t["front"].get("status", "")
+        if st not in ("open", "fixing"):
+            continue
+        checked += 1
+        m = STATUS_LINE_RE.search(t["text"])
+        if not m:
+            fails.append(f"D8 {t['dir']}：在册（`{st}`）但正文**没有** `> 状态：` 行 ⇒ "
+                         f"`show` 的头一句话里看不出状态（补：`缺陷单.py sync --apply`）")
+        elif m.group(2) != st:
+            fails.append(f"D8 {t['dir']}：正文 `> 状态：{m.group(2)}` 与 frontmatter `{st}` "
+                         f"**不一致** ⇒ `list` 与 `show` 打架（改：`缺陷单.py sync --apply`）")
+    return fails, checked
+
+
 def self_test() -> int:
     """夹具自检：正例必过、负例必红（含"验收判据被改"/"证据被改"这两条要紧的）。"""
     tmp = Path(tempfile.mkdtemp(prefix="defect_check_"))
@@ -342,6 +378,39 @@ def self_test() -> int:
         f12, w12, s12 = check_stale(t12, stale_days=14, today=date(2026, 10, 20))
         cases.append(("正例 D7：未过期 ⇒ 不进 fails/warns/scheduled",
                       not f12 and not w12 and not s12, f"{f12}{w12}{s12}"))
+        # D8（2026-11-05）：在册单的正文 `> 状态：` 行必须 == frontmatter
+        # ⚠️ 夹具自带这一行（第一版拿 `# 标题` 当锚点 —— 夹具里根本没有那行，自己红了一次）
+        _d8_body = ("---\nid: DEF-20261016-01\ntitle: 好单\nstatus: open\nseverity: high\n"
+                    "owner: dev\nopened: 2026-10-16\nclosed: \narea: 质检\nacceptance: 判据 A\n---\n\n"
+                    "> 状态：`open`｜证据只增不改\n\n"
+                    + "".join("## %d. %s\n\n正文\n" % (i + 1, sec) for i, sec in enumerate(SECTIONS)))
+        (good / "缺陷单.md").write_text(_d8_body, encoding="utf-8")
+        t13, _ = inspect(tmp)
+        f13, n13 = check_status_line(t13)
+        cases.append(("正例 D8：在册单正文状态行 == frontmatter ⇒ 不报错（在册 %d 张）" % n13,
+                      not f13 and n13 == 1, f"n={n13} {f13[:1]}"))
+        # 负例化身①：把那一行删掉 ⇒ 必须判红（缺行也是漂移）
+        (good / "缺陷单.md").write_text(
+            _d8_body.replace("> 状态：`open`｜证据只增不改\n\n", ""), encoding="utf-8")
+        t14, _ = inspect(tmp)
+        f14, n14 = check_status_line(t14)
+        cases.append(("负例 D8：在册单缺 `> 状态：` 行 ⇒ 判红", any("没有" in x for x in f14),
+                      f"n={n14} {f14[:1]}"))
+        # 负例化身②：那一行说 closed、frontmatter 是 open ⇒ 必须判红（list 与 show 打架）
+        (good / "缺陷单.md").write_text(
+            _d8_body.replace("> 状态：`open`", "> 状态：`closed`"), encoding="utf-8")
+        t15, _ = inspect(tmp)
+        f15, n15 = check_status_line(t15)
+        cases.append(("负例 D8：正文 `closed` vs frontmatter `open` ⇒ 判红",
+                      any("不一致" in x for x in f15), f"n={n15} {f15[:1]}"))
+        # 正例：不在册（closed）的单**不看**（历史 229 张不许被本判据判红）
+        (good / "缺陷单.md").write_text(
+            _d8_body.replace("status: open", "status: closed")
+                .replace("closed: \n", "closed: 2026-11-05\n"), encoding="utf-8")
+        t16, _ = inspect(tmp)
+        f16, n16 = check_status_line(t16)
+        cases.append(("正例 D8：不在册（closed）⇒ 不查（正文写 open 也不算红，存量交给 sync）",
+                      not f16 and n16 == 0, f"n={n16} {f16[:1]}"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("== 缺陷单体检 --self-test ==")
@@ -423,12 +492,15 @@ def main() -> int:
 
     stale_fails, warns, sched = check_stale(tickets, stale_days, date.today())
     fails.extend(stale_fails)
+    # D8（2026-11-05）：在册单的正文状态行必须与 frontmatter 一致（`list` vs `show` 不许打架）
+    d8_fails, d8_checked = check_status_line(tickets)
+    fails.extend(d8_fails)
     counts = {s: sum(1 for t in tickets if t["front"].get("status") == s) for s in STATUSES}
     facts = {"n": len(tickets), "counts": counts,
              "ids": [t["front"].get("id", "?") for t in tickets],
              "stale_warns": len(warns), "stale_fails": len(stale_fails),
              "stale_scheduled": len(sched), "stale_days": stale_days,
-             "scheduled": sched}
+             "scheduled": sched, "d8_checked": d8_checked, "d8_fails": len(d8_fails)}
     if as_json:
         print(json.dumps({"schema": 1, "ok": not fails, "problems": fails, "warns": warns,
                           "facts": facts}, ensure_ascii=False))
@@ -449,7 +521,7 @@ def main() -> int:
     # 基线只在**没有 FAIL** 时落盘（否则会把坏状态固化成"合法"）
     BASELINE.parent.mkdir(parents=True, exist_ok=True)
     BASELINE.write_text(json.dumps(new_state, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"\n==> PASS：D1~D7 全过（指纹基线 {BASELINE}）"
+    print(f"\n==> PASS：D1~D8 全过（在册单正文状态行已核 {d8_checked} 张；指纹基线 {BASELINE}）"
           + (f"；{len(sched)} 张已排期复核（未过期或已约复核日）" if sched else "")
           + (f"；{len(warns)} 条 WARN" if warns else ""))
     return 0

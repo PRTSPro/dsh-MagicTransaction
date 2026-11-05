@@ -94,16 +94,20 @@ spawn_teammate({ name:'<kebab-case>', description:'<一行>', mode:'dev'|'prod',
 - **frontmatter 必填**：`id`（`DEF-YYYYMMDD-NN`，与目录名一致）/`title`/`status`(open·fixing·closed·accepted)/
   `severity`(low·medium·high·critical)/`owner`(dev·prod·boss)/`opened`/`closed`/`area`/**`acceptance`**。
 - **正文六段**（缺段 = 没写完）：现象 · 复现命令 · 期望 vs 实际 · 影响 · **建议动作＋反方考量** · 验收判据。
-- **流水线（C）**：`%PY% scripts\v2\缺陷单.py new|list|show|close`（⚠️ `close` 不删证据、不改正文）。
-- **判据 = 门禁「缺陷单域」**（`scripts\v2\质检\缺陷单体检.py`，自检 **14 例**）：D1 库结构 · D2 frontmatter ·
+- **流水线（C）**：`%PY% scripts\v2\缺陷单.py new|list|show|close|reopen|note|sync`
+  （⚠️ `close` 不删证据、不改正文；**2026-11-05 起 `close`/`reopen`/`note` 会同歩正文 `> 状态：` 行** ——
+  此前 `close` 只改 frontmatter ⇒ 全库 238 张里 **223 张** `list` 与 `show` 打架。`note` = 追加读数不动状态；
+  `reopen` = 判据侧关了但**数据面没解决**时才往回走；`sync` = 全库对账，缺省 dry-run、`--apply` 才写）。
+- **判据 = 门禁「缺陷单域」**（`scripts\v2\质检\缺陷单体检.py`，自检 **18 例**）：D1 库结构 · D2 frontmatter ·
   D3 六段无占位 · D4 关单留痕 · **D5 证据不可改（sha256）** ·
-  **D6 验收判据指纹（`acceptance:` 行被改 ⇒ 判红，需人 `--accept <id>` 签字）**。
+  **D6 验收判据指纹（`acceptance:` 行被改 ⇒ 判红，需人 `--accept <id>` 签字）** ·
+  D7 过期未清须有 `review_by` · **D8 在册单正文 `> 状态：` 行 == frontmatter**（`list` 与 `show` 不许打架）。
 - **清理流程（dev 侧四级）**：① `缺陷单.py list` 列单排优先级 → ② 分叉先 `ask_user_question`
   **一次性**问老板（带推荐项），**拿到表态立即执行** → ③ **建团并行**：一单一个队友（写域不重叠），
   Lead 兜底合并与门禁 → ④ 修完写报告 + `close <id> --note '<判据怎么变绿>'`。
 - 🔴 **不许把"清理"做成"放宽"**：修缺陷 = 让它符合**原判据**；放宽判据 / 登记豁免仍属三类红线
   （**D6 就是这条的机械化身** —— 改"什么算合格"必须经老板）。
-- 📖 frontmatter/六段/生命周期/D1~D6 逐条：`references\协作细则.md` §B。
+- 📖 frontmatter/六段/生命周期/D1~D8 逐条：`references\协作细则.md` §B。
 
 ## 5. 共享任务板（老板 2026-10-16 定：纳入协议）
 

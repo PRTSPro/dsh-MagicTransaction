@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""研报域质检（ducklake_rep）—— R1~R9，已挂 门禁.py「研报域质检」。
+r"""研报域质检（ducklake_rep）—— R1~R10，已挂 门禁.py「研报域质检」。
 
 用法：%PY% scripts\v2\质检\研报质检.py [--json] [--limit N] [--online]
       [--r9-limit N] [--r9-all] [--r9-skip]
@@ -22,6 +22,12 @@ r"""研报域质检（ducklake_rep）—— R1~R9，已挂 门禁.py「研报域
   R9b（**默认联网**、抽样 `--r9-limit`，`--r9-skip` 可关）重取 PDF 逐条核
   **%PDF- 能打开 + 抽出 0 字符 + 体量 ≥100KB + 页数 ≥1**，缺一 ⇒ FAIL 并点名。
   取不到样本 ⇒ WARN 且明写"未核，不是通过"。**它防的是"抽取器坏了被记成 empty"（正文静默丢）**。
+- **R10 `empty` 的分线**（2026-11-05，KE-005 审计）：R9 管"每条 empty 配不配叫 empty"，
+  R10 管"**一天有几条**"。窗口 = 最近 14 个发布日，两条线各自独立：
+  单日 `empty` ≥ **10 篇或占比 ≥10%** ⇒ FAIL；≥ **6 篇或 6%** ⇒ WARN（占比线只在当日 ≥50 篇时生效，
+  小样本占比不可判）。**`fail`（我方解析失败、可重试）与 `empty`（源侧图片型、重试无用）在这里彻底分家**
+  —— 合成一个"失败篇数"等于每天都在越界（历史峰值 12 篇/日），分线才能既接受少量图片型、
+  又抓住"源侧批量转图片型 / 抽取器退化"。
 
 ## 跑法
     %PY% scripts\v2\质检\研报质检.py                 # 离线判据 + R9b 抽样真核（6 篇，~6s）
@@ -42,9 +48,9 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 _KNOWN_FLAGS = ("--json", "--html", "--online", "--limit", "--days", "--self-test", "--no-color",
-                "--top", "--r9-limit", "--r9-all", "--r9-skip")
+                "--top", "--r9-limit", "--r9-all", "--r9-skip", "--r10-window")
 _KNOWN_SWITCHES = ()
-_VALUE_FLAGS = ("--limit", "--days", "--top", "--r9-limit")
+_VALUE_FLAGS = ("--limit", "--days", "--top", "--r9-limit", "--r10-window")
 
 import hashlib                                                  # noqa: E402
 import json                                                     # noqa: E402
@@ -537,6 +543,127 @@ def r9_empty_evidence(con, rep, *, limit=R9_SAMPLE, deep=True):
                 warn=True)
 
 
+# ---------------------------------------------------------------- R10 `empty` 的分线
+#
+# 🔴 2026-11-05（KE-005 审计；**只加线，不放宽任何既有判据**）：
+#   KE-005（`_state\判据\已知异常.json`，老板 2026-10-23 签字）的口径是「≤2 篇/日」，
+#   复查触发是「失败篇数 > 5 篇/日 或连续 3 天 > 2 篇」。审计实测（正本
+#   `工作区\研报KE005审计_20261105\报告.md`）发现这个"篇数"三个口径能算出三个结论：
+#     · `fail`（我方解析失败 ⇒ 可重试、真缺陷形态）：近 12 个发布日 **恒 0**；
+#     · `empty`（源侧**图片型 PDF**，pdfium/pypdf 两个引擎都抽 0 字符 ⇒ 重试无用）：
+#       近 14 日 0~5 篇/日（11-04 峰值 5），历史峰值 **12 篇/日（2026-10-11，14.5%）**；
+#     · `fail + empty` 合成一个数 ⇒ 天天越界 ⇒ accepted 边界等于**永不成立**。
+#   ⇒ 判读力的问题不在"计数"（台账里 `md_ok/md_empty/md_fail` 早就分开了），在"**没有线**"：
+#     R9 只核"每一条 empty 配不配叫 empty"，没有任何判据会因"empty 突然变多"而红 ⇒
+#     源侧把某家机构整批转成图片型（或抽取器退化被 R9 抽样漏掉）**可以静默发生**。
+#   两条线各自独立（`R9_MIN_PDF_BYTES`/`R9_SAMPLE` 那套只管单条证据，本节管每日总量）：
+#     · FAIL：单日 empty ≥ 10 篇 或 占比 ≥ 10%（≈ 观测峰值 5 篇的两倍，抓"批量转图片型"）；
+#     · WARN：单日 empty ≥ 6 篇 或 占比 ≥ 6%（≈ 观测峰值的 1.2 倍，抓"开始漂"）。
+#   占比线只在当日 ≥ `R10_MIN_DENOM` 篇时生效 —— 节假日低量日 3 篇里有 1 篇空就是 33%，
+#   那是分母的噪声，不是源侧退化（不加这条会造出假红，假红会训练人忽略告警）。
+R10_WINDOW = 14          # 判决窗口（按发布日）
+R10_WARN_N, R10_FAIL_N = 6, 10
+R10_WARN_PCT, R10_FAIL_PCT = 6.0, 10.0
+R10_MIN_DENOM = 50       # 占比线的最小分母（小样本占比不可判）
+
+
+def r10_verdict(n_empty: int, n_total: int) -> tuple:
+    """**纯函数**：一日 `empty` 的分线判定 → `("PASS"|"WARN"|"FAIL", 为什么)`。
+
+    这是本判据的牙口，`--self-test` 直接喂历史/构造读数（不联网、不连库）。
+    顺序刻意是 **FAIL 先于 WARN**：两条线任一越线即取更严的那档（不许"篇数没到线就放过占比"）。
+    """
+    n_empty, n_total = int(n_empty), int(n_total)
+    if n_total <= 0:
+        return "PASS", "无篇目（无从判起，不是通过 —— 但也没有对象）"
+    pct = n_empty / n_total * 100.0
+    hit_pct = n_total >= R10_MIN_DENOM
+    if n_empty >= R10_FAIL_N or (hit_pct and pct >= R10_FAIL_PCT):
+        return "FAIL", ("%d 篇 / %d 篇 = %.1f%% ⇒ 越 FAIL 线（%d 篇 或 %s%%）"
+                        % (n_empty, n_total, pct, R10_FAIL_N, R10_FAIL_PCT))
+    if n_empty >= R10_WARN_N or (hit_pct and pct >= R10_WARN_PCT):
+        return "WARN", ("%d 篇 / %d 篇 = %.1f%% ⇒ 越 WARN 线（%d 篇 或 %s%%）"
+                        % (n_empty, n_total, pct, R10_WARN_N, R10_WARN_PCT))
+    return "PASS", "%d 篇 / %d 篇 = %.1f%%（线：WARN %d 篇/%s%% · FAIL %d 篇/%s%%%s）" % (
+        n_empty, n_total, pct, R10_WARN_N, R10_WARN_PCT, R10_FAIL_N, R10_FAIL_PCT,
+        "" if hit_pct else "；占比线未生效（当日 < %d 篇）" % R10_MIN_DENOM)
+
+
+def r10_empty_line(con, rep, *, window=R10_WINDOW):
+    """R10：`empty` 每日总量线（窗口内逐日判，任一日越线即红/警）。"""
+    rows = con.execute("""
+        SELECT CAST(pub_date AS VARCHAR) AS d,
+               count(*) FILTER (WHERE status = 'empty') AS n_empty,
+               count(*) AS n_total
+        FROM rep_md_index GROUP BY 1 ORDER BY 1 DESC LIMIT ?""", [window]).fetchall()
+    if not rows:
+        rep.add("R10 empty 分线（无发布日）", True, "窗口内没有发布日 ⇒ 无对象")
+        return
+    worst_fail, worst_warn, peak = [], [], (0, 0, 0.0, "")
+    day_txt = []
+    for d, ne, nt in rows:
+        ne, nt = int(ne or 0), int(nt or 0)
+        verdict, why = r10_verdict(ne, nt)
+        pct = (ne / nt * 100.0) if nt else 0.0
+        day_txt.append("%s=%d/%d(%.1f%%)" % (d[5:], ne, nt, pct))
+        if verdict == "FAIL":
+            worst_fail.append("%s %s" % (d, why))
+        elif verdict == "WARN":
+            worst_warn.append("%s %s" % (d, why))
+        if ne > peak[0] or (ne == peak[0] and nt and pct > peak[2]):
+            peak = (ne, nt, pct, d)
+    # 主要来源（给"该找谁"的线索；不参与判级）
+    top = con.execute("""
+        SELECT m.org_sname, count(*) AS n, any_value(m.title) AS t
+        FROM rep_md_index i JOIN rep_master m USING (rep_id)
+        WHERE i.status = 'empty' AND i.pub_date >= (
+              SELECT min(pub_date) FROM (SELECT DISTINCT pub_date FROM rep_md_index
+                                          ORDER BY pub_date DESC LIMIT ?))
+        GROUP BY 1 ORDER BY n DESC LIMIT 3""", [window]).fetchall()
+    src = "；".join("%s《%s》%d 篇" % (r[0], str(r[2])[:12], int(r[1])) for r in top) or "无"
+    detail = ("近 %d 个发布日：峰值 %d 篇/%d 篇（%.1f%% @%s）｜来源 %s｜近 3 日 %s"
+              % (len(rows), peak[0], peak[1], peak[2], peak[3], src,
+                 "、".join(reversed(day_txt[:3]))))
+    if worst_fail:
+        rep.add("R10 empty 分线（篇数/占比）", False,
+                "**%d 日越 FAIL 线**：%s｜%s" % (len(worst_fail), "；".join(worst_fail[:3]), detail))
+    elif worst_warn:
+        rep.add("R10 empty 分线（篇数/占比）", True,
+                "**%d 日越 WARN 线**：%s｜%s" % (len(worst_warn), "；".join(worst_warn[:3]), detail),
+                warn=True)
+    else:
+        rep.add("R10 empty 分线（篇数/占比）", True, detail)
+
+
+def _self_test_r10() -> list:
+    """R10 牙口（**纯函数**，不连库不联网）：正例 + **三条能变红的负例**。
+
+    负例化身（变异证据见 `工作区\研报KE005审计_20261105\报告.md`）：
+      · 删掉篇数 FAIL 线 ⇒ "10 篇/159" 那条立刻红；
+      · 删掉占比 FAIL 线 ⇒ "12 篇/83（14.5%）"在篇数线内时仍必须红；
+      · 删掉 `R10_MIN_DENOM` 门槛 ⇒ "1 篇/3（33%）"会假红（本用例守的是**不许造假红**）。
+    """
+    fails = []
+    cases = [
+        # (n_empty, n_total) → 期望 verdict, 说明
+        ((0, 159), "PASS", "全 ok"),
+        ((5, 159), "PASS", "2026-11-04 实测（5 篇 / 3.1%）⇒ 不许红（这是已建立的源侧画像）"),
+        ((5, 90), "PASS", "低量日 5/90 = 5.6% ⇒ 两条线都在线下"),
+        ((6, 100), "WARN", "恰好 6 篇 / 6.0% —— **边界值踩线即警**（不许四舍五入放过）"),
+        ((6, 200), "WARN", "篇数踩 WARN 线"),
+        ((2, 30), "PASS", "**小样本占比不作数**（2/30=6.7% 但当日 < 50 篇 ⇒ 不许借占比判警）"),
+        ((1, 3), "PASS", "节假日低量日 1/3=33% ⇒ 分母噪声，不许假红"),
+        ((10, 159), "FAIL", "篇数踩 FAIL 线"),
+        ((12, 83), "FAIL", "2026-10-11 实测峰值（12 篇 / 14.5%）⇒ 两条线都越，必须红"),
+        ((0, 0), "PASS", "无篇目 ⇒ 无对象（不是通过，但也不许红）"),
+    ]
+    for (ne, nt), want, why in cases:
+        got, _ = r10_verdict(ne, nt)
+        if got != want:
+            fails.append("R10 牙口 (%d,%d) → %s（期望 %s，%s）" % (ne, nt, got, want, why))
+    return fails
+
+
 def _self_test_r9() -> list:
     """R9 牙口（**纯函数**，不联网）：能变红的负例三条 + 正例两条。
 
@@ -601,8 +728,14 @@ def cmd_self_test() -> int:
         for f in r9f:
             print("  -", f)
         return 1
+    r10f = _self_test_r10()
+    if r10f:
+        print("研报质检 self-test: FAIL（R10 empty 分线牙口）")
+        for f in r10f:
+            print("  -", f)
+        return 1
     print("研报质检 self-test: PASS（口径自检 + 表清单一致 + R4 牙口命中 1/3 + R5 三态 7 例"
-          " + R9 empty 牙口 6 例）")
+          " + R9 empty 牙口 6 例 + R10 empty 分线牙口 10 例）")
     return 0
 
 
@@ -673,6 +806,8 @@ def main(argv) -> int:
     ap.add_argument("--r9-limit", type=int, default=R9_SAMPLE)
     ap.add_argument("--r9-all", action="store_true")
     ap.add_argument("--r9-skip", action="store_true")
+    # R10（2026-11-05）：empty 分线的判决窗口（默认 14 个发布日）
+    ap.add_argument("--r10-window", type=int, default=R10_WINDOW)
     args, _u = ap.parse_known_args(argv)
     if args.self_test:
         return cmd_self_test()
@@ -699,6 +834,8 @@ def main(argv) -> int:
         r9_empty_evidence(con, rep,
                           limit=(_r9_n if args.r9_all else args.r9_limit),
                           deep=not args.r9_skip)
+        # R10（2026-11-05）：empty 每日总量线（`fail` 与 `empty` 分家的那一半）
+        r10_empty_line(con, rep, window=args.r10_window)
         if args.online:
             r8_online(con, rep, args.limit)
         emit(args.json, rep, t0)

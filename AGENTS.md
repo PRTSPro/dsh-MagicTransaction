@@ -81,11 +81,11 @@
 | **加密订单流数据方案**（可行性 · 体量 · 链路改造 · **未实施**） | `.agents/docs/加密订单流数据方案.md` |
 | **ETF 域**（迁移口径 / 单位归一 / 池族 / 池调参 / 已知缺陷） | `.agents/docs/ETF域迁移与池子系统.md` |
 | **期货域**（5 表 / 夜盘归属 / 1 万元档品种 / 源事实与硬限制 / F1~F9） | `.agents/docs/期货域.md` |
-| **研报域**（东财全市场枚举 / PDF→markdown / 5 派生表 / R1~R8） | `.agents/docs/研报系统.md` |
+| **研报域**（东财全市场枚举 / PDF→markdown / 5 派生表 / R1~R10） | `.agents/docs/研报系统.md` |
 | **实盘信号台**（apps\live：候选清单 / 持仓台账 / manage 退出建议 / T+1 复盘）· **实盘容器化**（Docker + 腾讯云两容器；**加密 5m 事件引擎** `ADATA_CRYPTO_MODE=intraday`，风控档 `intraday` = **testnet-only** 5x/3.80；**策略外置 `<state>/strategies` + `deploy-strategy` 一条命令换策略**）。🔴 **信号=建议、持仓=事实、不自动下单** | `.agents/docs/实盘系统设计.md` + `.agents/docs/实盘容器化.md` |
 | **★ 系统定义：投资系统总纲**（系统 / 铁律 / 资产类别 / 七层链路 / **三模式设计§6**）—— 改结构、加资产类别、接手项目**先读它** | `.agents/docs/投资系统总纲.md` |
 | 技能：数据层 `data-cli` / 备份 `backup-cli` / 策略文件 `strategy-dev` / 回测 `backtest-cli` / 股票池 `pool-cli` / 加密 `crypto-cli` / 公告 `ann-cli` / 研报 `rep-cli` / 期货 `fut-cli` / 因子 `alpha-cli` / 实盘 `live-cli` / 投研台 `investment-desk` / 日志 `log-cli` / 数据源 `free-source-data` / 文档同步 `doc-sync` / 深度审查 `deep-review` / 每日复盘 `daily-review` / 预设 `mode-preset` / 岗位 `staff-mode`/`dev-mode`/`prod-mode` / 协作 `team-collab` / `/mtw` | `.agents/skills/<名字>/SKILL.md` |
-| **★ 缺陷单库**（`工作区\缺陷单\<YYYYMMDD>-NN>\`；载体 `scripts\v2\缺陷单.py`；判据门禁「缺陷单域」D1~D6，**D6 = 验收判据指纹被改即判红**） | `工作区\缺陷单\README.md` + 技能 `team-collab` §4 |
+| **★ 缺陷单库**（`工作区\缺陷单\<YYYYMMDD>-NN>\`；载体 `scripts\v2\缺陷单.py`；判据门禁「缺陷单域」D1~D8，**D6 = 验收判据指纹被改即判红**） | `工作区\缺陷单\README.md` + 技能 `team-collab` §4 |
 
 ## 定位（系统是什么 · 只记事实，不记演进史）
 
@@ -131,7 +131,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
   质检 = `公告质检.py`（A1~A7）；`md_tools status` 的 `ann` 行（只报不判）。
 - **研报 `ducklake_rep`**：8 张表 = `rep_master`（唯一键 `rep_id`）/ `rep_import_log` / `rep_md_index` + 5 张派生；
   落地 = `scripts\v2\落地\研报日更.py` + `研报汇总.py`；规则层 = `scripts\v2\研报规则.py`（落地与质检**共用一份**）；
-  正文存档 = `rep_md\<YYYY>\<日期>\<rep_id>.md`；质检 = `研报质检.py`（R1~R8）；`md_tools status` 的 `rep` 行（只报不判）。
+  正文存档 = `rep_md\<YYYY>\<日期>\<rep_id>.md`；质检 = `研报质检.py`（R1~R10）；`md_tools status` 的 `rep` 行（只报不判）。
 - **期货 `ducklake_fut`**：5 张表 = `fut_kline`（`ts` = Asia/Shanghai naive，标签是该分钟的**结束**时刻）/
   `fut_contract` / `fut_variety` / `fut_main` / `fut_import_log`；落地 = `scripts\v2\落地\期货日更.py`；
   质检 = `期货质检.py`（F1~F9）；原始层域 `fut`；`md_tools status` 的 `fut` 行（只报不判）。

@@ -12,8 +12,16 @@
 >   list  [--status open|fixing|closed|accepted|all] [--json]
 >   show  <id>
 >   close <id> --note T [--commit SHA]
+>   reopen <id> --note T        重开（判据侧关了但数据面没解决 / 结论被新读数推翻）
+>   note  <id> --text T         追加一段**复核读数**（不动状态：只增不改的正文）
+>   sync  [--apply]             全库对账「正文 > 状态 行 vs frontmatter」，缺省 dry-run
 >   --self-test   纯函数自检（含负例：坏 frontmatter 必须被报出来，而不是静默当 0 条）
 > 退出码：0 成功 / 1 失败（--self-test 时 0 = 全部用例通过）/ 2 用法错误
+>
+> 🔴 2026-11-05（缺陷单状态卫生轮，实测）：`new` 只在出单时写一次 `> 状态：` 行，而 `close`
+> **只改 frontmatter** ⇒ 全库 238 张里 **223 张**的正文头部与 frontmatter 相反（200 张是这样
+> 自相矛盾地被关掉的）。`list` 读 frontmatter、`show` 把人读的正文打在最前面 ⇒ 两个视图打架。
+> 现在 `close`/`reopen`/`note` 一律**同步正文那一行**；历史遗留用 `sync` 先看后改。
 """
 from __future__ import annotations
 
@@ -36,6 +44,49 @@ SECTIONS = ("现象", "复现命令", "期望 vs 实际", "影响", "建议动�
 STATUS_RANK = {"open": 0, "fixing": 1, "accepted": 2, "closed": 3}
 SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 FRONT_KEYS = ("id", "title", "status", "severity", "owner", "opened", "closed", "area", "acceptance")
+#: 正文里的人读状态行（`> 状态：\`open\`（出单 …）｜…`）；`list` 读 frontmatter、人读正文 ⇒ 必须一致
+STATUS_LINE_RE = re.compile(r"^>\s*状态[：:]\s*(`?)([A-Za-z]+)(`?)", re.M)
+
+
+def body_status(text: str) -> str:
+    """取正文 `> 状态：` 行里的状态词（没有这行 ⇒ `""`）。"""
+    m = STATUS_LINE_RE.search(text)
+    return m.group(2) if m else ""
+
+
+def sync_status_line(text: str, status: str) -> tuple:
+    """把正文 `> 状态：` 行改成 `status`（没有该行就补一行）→ `(新文本, 改了什么)`。
+
+    🔴 这是「`list` 与 `show` 打架」的**唯一修法**：`close` 过去只改 frontmatter，
+    正文那行永远停在出单时的 `open`（全库 223/238 命中）。改成在**每次写正文时同步**，
+    而不是靠人记得手改 —— 手改正文既违反"只增不改"，又会被下一次 `close` 再抛下车。
+
+    返回的第二个元素：`"unchanged"` / `"rewritten"` / `"inserted"`（自检按它判牙口）。
+    """
+    def _rep(m):
+        tick = m.group(1) or "`"
+        return "> 状态：%s%s%s" % (tick, status, tick)
+
+    new, n = STATUS_LINE_RE.subn(_rep, text, count=1)
+    if n:
+        return new, ("unchanged" if new == text else "rewritten")
+    # 没有该行 ⇒ 插到首个 `# ` 标题之后；连标题都没有就插到 frontmatter 结束线之后
+    lines = text.splitlines()
+    ins = None
+    for i, ln in enumerate(lines):
+        if ln.startswith("# "):
+            ins = i + 1
+            break
+    if ins is None:
+        for i, ln in enumerate(lines):
+            if i and ln.strip() == "---":
+                ins = i + 1
+                break
+    if ins is None:
+        ins = len(lines)
+    lines.insert(ins, "> 状态：`%s`｜六段缺段 = 没写完｜证据放本目录、**只增不改**" % status)
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else ""), "inserted"
+
 
 
 def _force_utf8() -> None:
@@ -250,6 +301,93 @@ def cmd_show(args: list[str]) -> int:
     return 0
 
 
+def _load_ticket(tid: str) -> tuple:
+    """`<id>` → `(md 路径, 文本)`；形状/存在性不合格一律 `SystemExit(2|1)`（fail fast）。"""
+    m = ID_RE.match(tid)
+    if not m:
+        print(f"id 形状不对：{tid}（应 DEF-YYYYMMDD-NN）", file=sys.stderr)
+        raise SystemExit(2)
+    md = DEFECT_ROOT / f"{m.group(1)}-{m.group(2)}" / "缺陷单.md"
+    if not md.is_file():
+        print(f"没有这张单：{tid}（查 {md.parent}）", file=sys.stderr)
+        raise SystemExit(1)
+    return md, md.read_text(encoding="utf-8")
+
+
+def _set_front(text: str, key: str, val: str) -> str:
+    """只改 frontmatter 里的 `key:` 行（`count=1`，不动正文同名文字）。"""
+    return re.sub(rf"^{key}:.*$", f"{key}: {val}", text, count=1, flags=re.M)
+
+
+def cmd_reopen(args: list[str]) -> int:
+    """重开：判据侧关了但数据面没解决 / 结论被新读数推翻。**只有它能合法地往回走。**"""
+    opt = _parse_opts(args, {"--note": str})
+    pos = [a for a in args if not a.startswith("--")]
+    if not pos or not opt.get("--note"):
+        print("用法：缺陷单.py reopen <id> --note '为什么重开（引读数）'", file=sys.stderr)
+        return 2
+    md, text = _load_ticket(pos[0])
+    today = date.today().isoformat()
+    text = _set_front(text, "status", "open")
+    text = _set_front(text, "closed", "")
+    text = text.rstrip() + f"\n\n---\n\n**重开（{today}）**：{opt['--note']}\n"
+    text, how = sync_status_line(text, "open")
+    _write_with_bak(md, text)
+    print(f"✓ 已重开 {pos[0]}（正文状态行 {how}）—— {opt['--note'][:60]}")
+    return 0
+
+
+def cmd_note(args: list[str]) -> int:
+    """追加复核读数（**不动状态**）：正文只增不改，但状态行会被对齐到 frontmatter。"""
+    opt = _parse_opts(args, {"--text": str})
+    pos = [a for a in args if not a.startswith("--")]
+    if not pos or not opt.get("--text"):
+        print("用法：缺陷单.py note <id> --text '读数/证据（写清命令与数字）'", file=sys.stderr)
+        return 2
+    md, text = _load_ticket(pos[0])
+    today = date.today().isoformat()
+    cur = parse_frontmatter(text).get("status", "")
+    text = text.rstrip() + f"\n\n---\n\n**复核读数（{today}）**：{opt['--text']}\n"
+    text, how = sync_status_line(text, cur)
+    _write_with_bak(md, text)
+    print(f"✓ 已追加读数 {pos[0]}（状态仍 `{cur}`，正文状态行 {how}）")
+    return 0
+
+
+def cmd_sync(args: list[str]) -> int:
+    """全库对账「正文 `> 状态：` 行 vs frontmatter」。**缺省 dry-run**，`--apply` 才写。"""
+    apply_ = "--apply" in args
+    tickets, problems = scan(DEFECT_ROOT)
+    drift = []
+    for t in tickets:
+        text = Path(t["path"]).read_text(encoding="utf-8", errors="replace")
+        st = t["front"].get("status", "")
+        bd = body_status(text)
+        if bd != st:
+            drift.append((t["dir"], st, bd or "(无行)"))
+    print(f"== 缺陷单状态行对账（{len(tickets)} 张）==")
+    for d, st, bd in drift:
+        print(f"  {d}  frontmatter={st:<8} 正文={bd}")
+    print(f"  不一致 {len(drift)} 张" + ("" if apply_ else "（dry-run：未写任何文件）"))
+    if problems:
+        print("  结构问题：")
+        for p in problems:
+            print(f"    - {p}")
+    if not apply_:
+        if drift:
+            print("  写入：缺陷单.py sync --apply"
+                  "（逐张先留 `.bak` 再改那一行；正文其余内容与验收判据一字不动）")
+        return 0 if not problems else 1
+    for d, st, _bd in drift:
+        md = DEFECT_ROOT / d / "缺陷单.md"
+        text = md.read_text(encoding="utf-8")
+        text, how = sync_status_line(text, st)
+        _write_with_bak(md, text)
+        print(f"  ✓ {d} → {st}（{how}）")
+    print(f"==> 已对齐 {len(drift)} 张")
+    return 0 if not problems else 1
+
+
 def cmd_close(args: list[str]) -> int:
     opt = _parse_opts(args, {"--note": str, "--commit": str})
     pos = [a for a in args if not a.startswith("--")]
@@ -275,9 +413,10 @@ def cmd_close(args: list[str]) -> int:
     text = _set(text, "closed", today)
     commit = f"（commit {opt['--commit']}）" if opt.get("--commit") else ""
     text = text.rstrip() + (f"\n\n---\n\n**关闭（{today}{commit}）**：{opt['--note']}\n")
+    text, how = sync_status_line(text, "closed")
     _write_with_bak(md, text)
     print(f"✓ 已关单 {tid} —— {opt['--note'][:60]}{commit}")
-    print("  （正文与同目录证据**未改动**；状态字段已置 closed）")
+    print(f"  （正文与同目录证据**未改动**；状态字段已置 closed，正文状态行 {how}）")
     return 0
 
 
@@ -368,6 +507,26 @@ def self_test() -> int:
                       _bak.read_text(encoding="utf-8")[:20] if _bak.is_file() else "(无 .bak)"))
         cases.append(("③ 正写仍然生效（.bak 不许顶掉正文）",
                       _bk.read_text(encoding="utf-8") == "第二版正文\n", _bk.read_text(encoding="utf-8")[:20]))
+        # ⑭（2026-11-05，缺陷单状态卫生轮）：正文 `> 状态` 行必须与 frontmatter 同步
+        _body = ("---\nid: DEF-20261016-01\ntitle: 好单\nstatus: open\nseverity: high\n"
+                 "owner: dev\nopened: 2026-10-16\nclosed: \narea: 质检\nacceptance: 判据\n---\n\n"
+                 "# DEF-20261016-01 · 好单\n\n"
+                 "> 状态：`open`（出单 2026-10-16）｜证据只增不改\n\n"
+                 "## 1. 现象\n\n正文\n")
+        _t1, _how1 = sync_status_line(_body, "open")
+        cases.append(("⑭-sync 已是目标状态 ⇒ 一个字都不改（unchanged）",
+                      _how1 == "unchanged" and _t1 == _body, _how1))
+        _t2, _how2 = sync_status_line(_body, "closed")
+        cases.append(("⑭-sync 改状态 ⇒ 只改那一行，末尾说明与六段正文原样保留",
+                      _how2 == "rewritten" and body_status(_t2) == "closed"
+                      and "证据只增不改" in _t2 and "## 1. 现象\n\n正文" in _t2, _how2))
+        _t3, _how3 = sync_status_line("# 标题\n\n正文\n", "fixing")
+        cases.append(("⑭-sync 没有状态行 ⇒ 补一行（缺行也是漂移，不许静默放过）",
+                      _how3 == "inserted" and body_status(_t3) == "fixing", _how3))
+        # 负例化身：把 sync 的 subn(count=1) 改成 0（不动正文）⇒ 上面第二条立刻红
+        cases.append(("⑭-sync 不碰 `> 引述` 里的同名文字（只改第一个状态行）",
+                      body_status("> 状态：`open`\n\n> 状态：`closed`\n") == "open",
+                      body_status("> 状态：`open`\n\n> 状态：`closed`\n")))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("== 缺陷单.py --self-test ==")
@@ -386,6 +545,9 @@ SUBCOMMANDS = (
     ("list", "列单（--status/--area/--json）"),
     ("show", "看单据正文与六段完整度"),
     ("close", "关单（--id/--note）"),
+    ("reopen", "重开（--id/--note）：判据侧关了但数据面没解决时用"),
+    ("note", "追加复核读数（--id/--text），不动状态"),
+    ("sync", "全库对账正文 `> 状态` 行 vs frontmatter（--apply 才写）"),
 )
 
 
@@ -414,9 +576,15 @@ def main() -> int:
             return cmd_show(rest)
         if cmd == "close":
             return cmd_close(rest)
+        if cmd == "reopen":
+            return cmd_reopen(rest)
+        if cmd == "note":
+            return cmd_note(rest)
+        if cmd == "sync":
+            return cmd_sync(rest)
     except SystemExit as e:
         return int(e.code or 0)
-    print(f"未知子命令：{cmd}（new|list|show|close|--self-test）", file=sys.stderr)
+    print(f"未知子命令：{cmd}（new|list|show|close|reopen|note|sync|--self-test）", file=sys.stderr)
     return 2
 
 
