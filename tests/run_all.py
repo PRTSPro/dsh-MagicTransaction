@@ -401,6 +401,17 @@ SUITES = [
     # 判据能变红：真在役文件的「删掉 bars_start」副本 ⇒ FAIL（临时目录里跑同一套扫描，不改本体）。
     ("magic_bars_start", "test_magic_bars_start.py",
      "组合策略全员必须声明 bars_start（r5 漏项根因：扫全部 crypto_magic_* / 门槛检测 / 留档例外可验 / 端到端变红）"),
+    # ================= 2026-11-05（REQ-20261105-02）：交易复盘的 R4「期望根数/桶对齐」=========
+    # 病灶：`trade_review._expected_bars` 用 `round(Δ/4h)+1`（强平）⇒ 强平成交时刻**不在 4h 栅格上**
+    # 时多算一根（实测 r5 基准 run：LUNA2/TRB/TIA/DYDX 四笔 Δ=3.75/6/115.75/15h，期望 2/3/30/5 根 /
+    # 实得 1/2/29/4 根）⇒ R4 假红 ⇒ **fail-closed 一个字节都不落盘**，标准回合层（roundtrips.parquet /
+    # review.json）在这条 run 上根本生成不出来，复盘只能自写脚本绕过。另一处：1m 精算窗末 `close_time+4h`
+    # 会扫过平仓后的行情（TIAUSDT `--precise all` MAE 虚增 2.83pp、极值时刻落在平仓之后）。
+    # 判据：① 4 笔真强平 + 网格性质 + 银行家舍入反例；② 1m 窗 == 4h 窗逐桶相同；
+    # ③ 旧公式负对照（回滚 ⇒ 必红）；④ **合成库**正常绿 / **真缺一根必须红**（fail-closed 不许放宽）/
+    # 旧公式必须红；⑤ r5 真 run 端到端（缺件 SKIP）；⑥ 栅格平仓新旧逐位相同（只可能动非栅格强平）。
+    ("trade_review_bucket", "test_trade_review_bucket.py",
+     "交易复盘 R4 期望根数/4h 桶对齐（REQ-20261105-02：非栅格强平不再假红 / 真缺 bar 仍红 / 1m窗≡4h窗）"),
 ]
 
 

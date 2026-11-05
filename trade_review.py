@@ -116,7 +116,8 @@ CHECKS = {
           "且**回合数 == `metrics.stats.closes`**（少算一条就红）",
     "R2": "pnl 对账：|Σ pnl − metrics.crypto.realized_pnl| ≤ max(1.0, 1e-6×|realized|)",
     "R3": "分类穷尽：八类合计 == 回合数，未分类 == 0",
-    "R4": "路径完整：每个回合的 4h bar 数与时间戳推出的期望根数相等且 > 0",
+    "R4": "路径完整：每个回合的 4h bar 数与时间戳推出的**期望根数**（= 持有窗内的 4h 起点标签个数，"
+          "栅格锚点 = `open_time`）相等且 > 0",
     "R5": "极值合法：mae ≤ pnl/notional ≤ mfe（价格口径自洽）且 mae ≤ 0",
     "R6": "腿归属：leg_unknown == 0",
     "R7": "分类聚合自洽：八类各自带齐 `agg_fields` 全部字段、Σn == 回合数、"
@@ -445,14 +446,80 @@ def _window(p: dict[str, Any]) -> tuple[str, str, bool]:
     return t0, t1, p["exit_reason"] == "liquidation"
 
 
+def _path_1m_end(p: dict[str, Any]) -> str:
+    """该回合 1m 精算窗的右端点（开区间上界）= 与 4h 路径窗**逐个桶相同**。
+
+    半开窗（普通平仓）⇒ 就是 `close_time`；闭窗（强平，含平仓当根）⇒ 该桶的桶末。
+    两条路径的窗若不一致，"1m 幅度 = 4h 幅度"就没法自证（旧实现强平一律 `t1 + 4h`，见 `_bucket_end`）。
+    """
+    t0, t1, incl = _window(p)
+    if not incl:
+        return t1
+    return _bucket_end(t0, t1) or t1
+
+
+def _bars_in_window(t0: str, t1: str, *, inclusive_end: bool) -> int | None:
+    r"""持有窗内落在 **4h 栅格**上的 bar **起点**个数（`None` = 时间戳不可解析）。
+
+    🔴 栅格**锚点 = `t0`**（入场那根的起点标签），不假定全库栅格从 epoch 起算 ——
+    数据里两个前提都成立（`.agents\docs\交易复盘口径.md` §2.2）：① 相邻 4h bar 标签相差恰好 4h；
+    ② `open_time` 本身是 bar 标签（入场在该 bar 成交）。于是"`t1` 落在第几个桶"是精确整数：
+
+    | 窗 | 公式 | 例（本 run 实测 Δ=3.75h） |
+    |:--|:--|:--|
+    | 半开 `[t0, t1)`（普通平仓：`t1` 那根的开盘成交，当根不属于持仓期） | `ceil(Δ/4h)` | **1** |
+    | 闭 `[t0, t1]`（强平：含平仓当根） | `floor(Δ/4h)+1` | **1** |
+
+    ⚠️ **旧实现（2026-11-05 修）**：强平用 `round(Δ/4h)+1`、普通用 `round(Δ/4h)`。
+    普通平仓的 `close_time` 必在栅格上（Δ 是 4h 整数倍）⇒ 恰好对；但**强平的成交时刻由强平价触发，
+    落点任意**（实测 LUNA2USDT 16:00→19:45，Δ=3.75h）⇒ `round(0.9375)+1 = 2`，而窗内只有 1 根
+    ⇒ `bars_missing_n=4` ⇒ **R4 假红、整份复盘不落盘**（fail-closed 把工具自身挡在门外）。
+    另 `round()` 走**银行家舍入**（`round(2.5)=2`）⇒ 普通平仓遇到非 4h 整数倍也会少算，一并消除。
+    """
+    from datetime import datetime
+
+    try:
+        a = datetime.fromisoformat(str(t0))
+        b = datetime.fromisoformat(str(t1))
+    except ValueError:
+        return None
+    step = int(round(BAR_HOURS * 3600))
+    td = b - a
+    secs = td.days * 86400 + td.seconds                     # 本域 ts 是秒级，忽略微秒
+    if inclusive_end:
+        return secs // step + 1                            # floor(Δ/step) + 1
+    return secs // step + (0 if secs % step == 0 else 1)    # ceil(Δ/step)
+
+
+def _bucket_end(t0: str, t1: str) -> str | None:
+    """`t1` 所在 4h 桶的**右端点（开区间上界）** —— 1m 精算窗与 4h 路径窗**同一个桶**。
+
+    公式 = `t0 + (floor(Δ/4h)+1) × 4h`（锚点同样取 `open_time`）。栅格上的 `t1` 退化为
+    `t1 + 4h`（旧行为）；非栅格的 `t1`（强平实测）取**所在桶的桶末**，不再多扫。
+
+    ⚠️ **旧实现（2026-11-05 修）**：一律 `t1 + 4h`。强平 `t1` 不在栅格上时（如 19:45）
+    1m 窗会**扫过平仓后 3h45m 的行情**（实测 TIAUSDT `--precise all`：MAE −27.61% vs 桶对齐
+    −24.78%，虚增 2.83pp）⇒ 1m 与 4h 两条路径的窗不一致，直接违反"幅度以 4h 为准"的自证。
+    """
+    from datetime import datetime, timedelta
+
+    try:
+        a = datetime.fromisoformat(str(t0))
+        b = datetime.fromisoformat(str(t1))
+    except ValueError:
+        return None
+    step = int(round(BAR_HOURS * 3600))
+    td = b - a
+    secs = td.days * 86400 + td.seconds
+    return (a + timedelta(seconds=(secs // step + 1) * step)).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _expected_bars(p: dict[str, Any]) -> int:
-    """由时间戳推出的期望 4h bar 根数（强平 +1：含强平当根）。"""
-    h = _hours_between(p["open_time"], p["close_time"])
-    if h is None:
-        return 0
-    n = int(round(h / BAR_HOURS))
-    if p["exit_reason"] == "liquidation":
-        n += 1
+    """由时间戳推出的期望 4h bar 根数（4h 桶对齐；强平含平仓当根）。 """
+    n = _bars_in_window(p["open_time"], p["close_time"],
+                        inclusive_end=p["exit_reason"] == "liquidation")
+    if n is None:
+        return 0                                       # 时间戳不可解析 ⇒ 交给 R4 的 no_path_n 判红
     return max(1, n)
 
 
@@ -545,10 +612,7 @@ def attach_paths_1m(pairs: list[dict[str, Any]], max_bars: int) -> dict[str, Any
     vals = []
     for p in targets:
         t0, t1, incl = _window(p)
-        end = t1
-        if incl:                                   # 强平：含强平当根的 4h（= 240 分钟）
-            from datetime import datetime, timedelta
-            end = (datetime.fromisoformat(t1) + timedelta(hours=BAR_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+        end = _path_1m_end(p)                      # 与 4h 路径**同桶**（强平：桶末；普通：t1）
         vals.append(f"('{p['symbol'].replace(chr(39), chr(39) * 2)}', TIMESTAMP '{t0}', TIMESTAMP '{end}')")
     con = _crypto_con()
     try:
@@ -566,10 +630,7 @@ def attach_paths_1m(pairs: list[dict[str, Any]], max_bars: int) -> dict[str, Any
 
     for p in targets:
         t0, t1, incl = _window(p)
-        end = t1
-        if incl:
-            from datetime import datetime, timedelta
-            end = (datetime.fromisoformat(t1) + timedelta(hours=BAR_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+        end = _path_1m_end(p)                      # 同上：必须与那条 4h 路径窗逐位同桶
         lst = by.get(p["symbol"]) or []
         win = [r for r in lst if t0 <= r[0] < end]
         want = max(1, int(round((_hours_between(t0, end) or 0) * 60)))
