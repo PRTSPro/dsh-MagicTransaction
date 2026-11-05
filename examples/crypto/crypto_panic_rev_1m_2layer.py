@@ -94,7 +94,7 @@ CONFIG = {
         "alts_sl": 0.12, "alts_tp": 0.0, "alts_arm": 0.0, "alts_trail": 0.006,
         "alts_lev": 2.205, "alts_weight": 0.1103, "alts_cap": 4,
         # 引擎侧真实约束
-        "leverage": 1.0, "notional_lev": 1.0,
+        "leverage": 1.0,   # `notional_lev` 已于 2026-11-02 随引擎移除（本策略一直是 1.0 ⇒ 删键零变化）
         "leverage_brackets": "E:\\A-data\\报告\\元数据\\crypto\\leverage_brackets.json",
         "symbol_filters": "E:\\A-data\\报告\\元数据\\crypto\\symbol_filters.json",
         "liq_trigger": "liqprice", "liq_fee_fallback": "exchange_worst",

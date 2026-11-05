@@ -8,7 +8,9 @@ r"""crypto_panic_rev_5m_2layer.py — 加密永续 5m「恐慌反转」· 两层
 | 主流层 | BTC/ETH/SOL/BNB/XRP/BCH（6 只） | 单根跌 >=1.5% + BB(120,2sig) | 3% | 12 根 | **5x** | 2 槽 x 20% = 40% | 1.00 |
 | 山寨层 | 其余 34 只 | 单根跌 >=2% + BB(120,2sig) | 2% | 12 根 | **3x** | 4 槽 x 15% = 60% | 0.45 |
 
-名义 = 权益 x weight x notional_lev(全局 1.0)；保证金 = 名义 / 逐笔 leverage（决策带 leverage 列，契约 v7）。
+名义 = 权益 x weight；保证金 = 名义 / 逐笔 leverage（决策带 leverage 列，契约 v7）。
+（2026-11-05：原写法「权益 x weight x notional_lev(全局 1.0)」已随引擎移除该键而化简 ——
+ `× 1.0` 在 IEEE754 下**逐位恒等**，故删键后行为零变化，见 REQ-20261105-24。）
 每层并发各自封顶（主流<=2、山寨<=4），封顶判据只用**已发生的出场时间**，无前视。
 
 ## 标的池规则（老板 2026-10-24 定：静态池 + 年度重选）
@@ -62,7 +64,7 @@ E:\A-data\.venv\Scripts\python.exe -m strategy backtest ^
 ## 研究副本遗留说明（以下为研究期记录，保留备查）
 
 资本口径（老板 2026-10-24 令：非山寨层 >= 40%）：
-  单笔名义 = 权益 x weight_layer x notional_lev
+  单笔名义 = 权益 x weight_layer（`notional_lev` 恒 1.0，2026-11-05 已删键，见上）
   majors: weight 0.20 x 最多 2 仓 = 名义预算 0.40  (= 40%)
   alts  : weight 0.15 x 最多 4 仓 = 名义预算 0.60  (= 60%)
   => 合计 6 仓 / 1.00 预算；山寨永远吃不到非山寨那 40%。
@@ -90,7 +92,8 @@ CONFIG = {
         "majors_trail": 0.015,
         # 老板 2026-10-25 令（定稿）：分层杠杆 —— 主流层 5x、山寨层 3x。
         # 资金（保证金）分配：主流 2 槽 x 20% = 40%；山寨 4 槽 x 15% = 60%。
-        # 名义 = 权益 x weight x notional_lev（全局 1.0）；保证金 = 名义 / 逐笔 leverage。
+        # 名义 = 权益 x weight；保证金 = 名义 / 逐笔 leverage（`notional_lev` 已于 2026-11-02 移除，
+        # 本策略一直是 1.0 ⇒ 删键行为零变化）。
         # ⇒ weight = 保证金比例 x 层杠杆：主流 0.20x3 = 0.60；山寨 0.15x2 = 0.30。
         "majors_lev": 5.0,
         "majors_weight": 1.00,   # = 0.20 保证金 x 5 倍（契约 weight 上限 1.0，已顶格）
@@ -110,7 +113,8 @@ CONFIG = {
         "depth_prio": 1,
         # 引擎侧真实约束
         "leverage": 1.0,        # 全局兜底（所有决策都带逐笔 leverage）
-        "notional_lev": 1.0,    # 曝光已折进 weight
+        # 🔴 `notional_lev` 已于 2026-11-02 随引擎移除（策略层现 fail-closed 拒跑）；
+        #    本策略一直是 1.0（曝光早就折进 weight）⇒ 直接删键，行为零变化。
         "leverage_brackets": "E:\\A-data\\报告\\元数据\\crypto\\leverage_brackets.json",
         "symbol_filters": "E:\\A-data\\报告\\元数据\\crypto\\symbol_filters.json",
         "liq_trigger": "liqprice",

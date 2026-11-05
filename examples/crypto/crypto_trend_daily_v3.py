@@ -7,14 +7,17 @@ r"""crypto_trend_daily_v3 —— 定稿候选（2026-10-23）
 
   · `weight` = **目标名义/权益**（契约 v7）—— 取代旧 `frac`（保证金占可用现金）
   · `--weight-rebalance`（双向：目标下移**减仓**）+ `--rebalance-tol`（死区）
-  · `--notional-lev`（目标名义倍数）—— 敞口与保证金效率**正交**
+  · ~~`--notional-lev`（目标名义倍数）~~ —— 🔴 **2026-11-02 已移除**（老板裁决 A：它名字带
+    "lev" 却不是杠杆，是 `weight` 的乘数）。本策略当时取值恒 `1.0` ⇒ **删键行为零变化**
+    （`× 1.0` 在 IEEE754 下逐位恒等）；要放大名义直接抬 `weight`，或 `frac` + `leverage`。
   · 引擎缺省同时换成：taker 4bp / 强平费 2% / 币安 10 档 / 逐标的杠杆档位 + 下单过滤器
 
 仓位表达式（详见 `_signal_sql` 的 docstring）：
     weight_i = Wg_i / max(ΣWg, 1)      ⇒ **Σweight ≤ 1 恒成立**（永远不会因 weight 越界拒单）
-    真实敞口 = notional_lev × min(ΣWg, 1)   # notional_lev 缺省 1.0 = 与旧口径实际风险同档
+    真实敞口 = min(ΣWg, 1)             # 与旧口径实际风险同档（2026-11-05：原式还乘了个
+                                       #  恒 1.0 的 notional_lev，删键后化简成这个形态）
 
-参数：`sizing_mode`（weight / frac 旧口径，历史 run 复现用）· `notional_lev` ·
+参数：`sizing_mode`（weight / frac 旧口径，历史 run 复现用）·
 `weight_rebalance` · `rebalance_tol` · `lev`（每笔杠杆 = 保证金效率，与敞口正交）。
 
 读数（同引擎同成本 taker4/maker2/滑点5bp/强平费2%/币安档位全开/funding=live，100k USD）：
@@ -46,6 +49,7 @@ r"""crypto_trend_daily_v3 —— 定稿候选（2026-10-23）
 
 **新口径不合格**：夏普 0.959（再平衡版）/ 0.737、MDD 26.54% / 24.44%；**alpha 尚未计算**。
 试图用 `notional_lev=1.74` 提杠杆救收益 ⇒ +7pp 收益 / **+8.9pp 回撤**（只会更不合格）。
+（历史记录：该键已于 2026-11-02 移除，不可再用 —— 现在的等价写法是抬 `weight` 或 `frac`+`leverage`。）
 待办（未做）：再平衡死区扫描（0.02/0.05）、alpha 计算、窗口敏感性复核。
 
 ## 🔴 2026-10-31 定稿候选（生产模式）：开 `target_portfolio` + vol_target 0.30 → 0.16
@@ -234,14 +238,16 @@ CONFIG = {
         "gate_cut": 0.5,
         # ===== 仓位口径（2026-10-23 引擎改口径后的正本）=====
         #   weight（缺省）—— 目标权重协议：weight = 设计权重归一化到 1x 权益，恒 ≤1；
-        #                    杠杆由 `notional_lev` 单独表达（与敞口正交），日频再平衡由
-        #                    `weight_rebalance` 开（目标下移 = 减仓）。
+        #                    敞口就是这个 weight（`notional_lev` 已于 2026-11-02 移除 ——
+        #                    它从来不是杠杆，只是 weight 的乘数；本策略恒 1.0 ⇒ 删键零变化），
+        #                    日频再平衡由 `weight_rebalance` 开（目标下移 = 减仓）。
         #   frac（旧口径）—— 保证金占可用现金比例 + runsum 分母补丁，**仅供历史 run 逐位复现**。
         "sizing_mode": "weight",
-        # 真实敞口倍数：目标名义 = 权益 × weight × notional_lev。
-        # =1.0 ⇒ 与旧口径的实际风险同档（总名义 ≤ 1× 权益）；>1 是**提杠杆**（G 可到 vol_cap=3），
-        # 要单独决策 —— 缺省不开（老板口径：不许用杠杆换收益）。
-        "notional_lev": 1.0,
+        # 真实敞口倍数：目标名义 = 权益 × weight。
+        # （原式 = 权益 × weight × notional_lev，本策略 notional_lev 恒 1.0 ⇒ 同一表达式。
+        #  2026-11-05 修契约漂移：该键已随引擎移除、策略层现 fail-closed，故删键。）
+        # 要提敞口只能抬 weight（G 可到 vol_cap=3），**不许用杠杆换收益**（老板口径）；
+        # 交易所杠杆 `lev` 只决定保证金占用与强平距离，与敞口正交。
         # 日频再平衡（契约 v7 的双向 weight）：开着 ⇒ 每根 bar 都按目标补/减；
         # 关着 ⇒ 只有信号边沿建仓，目标下移会**拒单**（"目标已满足"）。
         "weight_rebalance": True,
@@ -296,20 +302,22 @@ def _signal_sql(p):
     ## 仓位口径（2026-10-23 引擎改口径后的正本 = `sizing_mode="weight"`）
 
     引擎的 `weight` = **目标名义 / 权益**（绝对口径，不是增量），且
-    `目标名义 = 权益 × weight × notional_lev`；`weight ∈ [0,1]` 是契约 v7 的硬边界。
+    `目标名义 = 权益 × weight`；`weight ∈ [0,1]` 是契约 v7 的硬边界。
+    （2026-11-02 起 `notional_lev` 已移除 —— 原式 `权益 × weight × notional_lev` 的乘数恒 1.0，
+     删键即化简为上式，逐位恒等；要放大名义请抬 `weight` 或走 `frac` + `leverage`。）
     于是本策略这样表达（**杠杆与仓位彻底解耦**）：
 
         Wg_i     = |score_i|/Σ|score_j| × scale × gf_i      （设计权重，含闸门）
         G        = Σ_i Wg_i                                  （当日设计总敞口，≤ vol_cap）
         weight_i = Wg_i / max(G, 1)                          （**归一化到 1x 权益**，恒 ≤ 1）
-        真实敞口 = notional_lev × min(G, 1)                  （引擎参数，缺省 1.0）
+        真实敞口 = min(G, 1)
 
-    ⇒ `notional_lev=1` 与旧口径的**实际风险同档**（旧口径 frac 是保证金占可用现金，
+    ⇒ `weight` 口径与旧口径的**实际风险同档**（旧口径 frac 是保证金占可用现金，
     1x 杠杆下总名义被现金卡在 1× 权益内），但**不再有"逐笔现金衰减"**：旧口径要在
     SQL 里写 `runsum` 分母去抵消它（历史补丁），现在引擎按"权益×weight − 已有市值"
     补买/减仓，天然没有顺序偏斜、也不产生"资金不足"拒单。
-    ⇒ `notional_lev>1` 才是"按设计满仓"（G 可到 vol_cap=3）—— 那是**提杠杆**，
-    要单独决策，**缺省不开**。
+    ⇒ 要"按设计满仓"（G 可到 vol_cap=3）现在只能把 `weight` 写到 >1 —— 那是**提杠杆**，
+    要单独决策、**缺省不开**；而 `weight ∈ [0,1]` 是硬边界 ⇒ 走不通就别硬塞。
 
     `weight_rebalance=True`（缺省开）⇒ 每根 bar 都出目标决策：目标下移走**减仓**
     （`rebalance_tol` = 死区，占权益），这正是"日频调仓"在旧口径里表达不出来的那半。
@@ -570,9 +578,10 @@ WITH b AS (
                             "THEN CASE WHEN sc_rk <= %d THEN 1 ELSE 0 END" % int(p["top_n"]))
         body = body.replace("    FROM rk\n), pk AS (", "    FROM rk2\n), pk AS (")
     if sizing_mode == "weight":
-        # 🔴 新口径（2026-10-23，引擎契约 v7 + `--weight-rebalance` + `--notional-lev`）：
+        # 🔴 新口径（2026-10-23，引擎契约 v7 + `--weight-rebalance`）：
         #    `weight = wg / max(gross, 1)` ⇒ Σweight = min(gross, 1) ≤ 1（**恒满足 weight∈[0,1]**，
-        #    因此永远不会因"weight 越界"被拒单），"几倍名义"完全交给 `notional_lev`（缺省 1.0）。
+        #    因此永远不会因"weight 越界"被拒单），"几倍名义"= `weight` 本身
+        #    （`notional_lev` 已于 2026-11-02 移除，别再写它；要放大名义就抬 weight 或 frac+leverage）。
         #    `leverage` 列 = 每笔杠杆（保证金效率，与敞口正交）：=1 时保证金 = 名义。
         tail = """
 SELECT f.ts_code, f.time,
