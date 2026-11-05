@@ -2419,6 +2419,102 @@ def check_wrap(root: Path, activity_days: list, now: datetime | None = None) -> 
     return []
 
 
+#: 「投递 → 首步」的夜间窗口（`IMP-20261019-02` 的 E1）：D 的复盘首步必须在 **D+1 的这段本地时间**内起来。
+#: 为什么锚 D+1：03:00 档的本质是「回顾昨天」，`会话收尾` 缺省 `--date = 昨天`；
+#: 白天补跑**不算**成功 —— 那正是 10-18 的现场（投递到了、夜里没人跑，10-17 那篇拖到 10-19 03:00 才补）。
+HANDOFF_WINDOW = ("00:00", "06:00")
+
+
+def check_handoff_first_step(root: Path, activity_days: list,
+                             now: datetime | None = None) -> list:
+    r"""E1（`IMP-20261019-02` 落地）：**调度投递 → 首步执行** 有没有真发生（逐日可判红）。
+
+    为什么需要：2026-10-18 那次「03:00 复盘」调度**投递成功**（schedule deliveryHistory 有记录），
+    但当天**没有产生任何复盘会话**；而当时**没有任何判据**看"投递之后首步跑没跑" —— 产物缺了要等
+    次日 `check_freshness` 才发现，且分不清"没投递"还是"投递了没人跑"。本条只看**执行面**。
+
+    判据（对每个「已到出片时点」的活动日 D，只读 `logs\<D+1>\*.jsonl`）：
+      找 `event=run.start` + `logger=复盘` + `data.argv[0]=="会话收尾"` 的记录：
+        · 开始时刻**不在** `HANDOFF_WINDOW`（00:00–06:00）⇒ FAIL「首步晚于窗口」（点名实际时刻）；
+        · 窗口内**根本没有** ⇒ FAIL「投递后首步未执行」；
+        · 有 start 但**无配对 `run.finish`** ⇒ FAIL「首步起了没收尾（进程死在半路）」；
+        · `run.finish.rc != 0` ⇒ FAIL「首步失败 rc=N」。
+      `--date` 语义：带 `--date X` 只对 X 生效（`X == D` 才算）；不带 `--date` 按缺省「昨天」= D 生效。
+
+    ⚠️ 四条边界（输出里逐条写清，避免"关机也判红"）：
+      ① 只看 **D+1 的 00:00–06:00**；白天人工补跑不算首步成功（但会在报错里点名几点补的）；
+      ② 未到出片时点（`review_pending(D)`）不判 —— 与 `check_freshness`/`check_wrap` 同一条规则；
+      ③ `logs\<D+1>` 目录不存在（机器关机/当天无任何活动）⇒ **不判红**（无日志不该冤枉它）；
+         D+1 **有**日志却缺首步 ⇒ 判红 —— 那才是"投递成功、会话没执行"；
+      ④ 只认 `logger=复盘` 且 `argv[0]=="会话收尾"` 的 run（其它脚本同名的子串不算，避免误绿）。
+
+    ⚠️ 能力边界（写出来，别当它验过）：本判据证明的是「机械层的首步有没有跑」，**不证明**
+    调度器真的投递了（投递记录在 DSH 侧，日志里没有）；两者的衔接缺口由 `日更自动化体检` ④c/④d 覆盖。
+    """
+    fails: list = []
+    if not activity_days:
+        return fails
+    lo, hi = HANDOFF_WINDOW
+    for d in activity_days:
+        if review_pending(d, now):
+            continue
+        nxt = (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+        lg = root / "logs" / nxt
+        if not lg.is_dir():
+            continue
+        starts, outs = [], {}
+        for f in sorted(lg.glob("*.jsonl")):
+            try:
+                fh = f.open("r", encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            with fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:                              # noqa: BLE001
+                        continue
+                    ev = rec.get("event") or ""
+                    rid = rec.get("run_id") or ""
+                    if ev == "run.finish":
+                        outs[rid] = rec.get("rc")
+                    elif ev == "run.start":
+                        if str(rec.get("logger") or "") != "复盘":
+                            continue
+                        argv = [str(x) for x in ((rec.get("data") or {}).get("argv") or [])]
+                        if not argv or argv[0] != "会话收尾":
+                            continue
+                        eff = d
+                        if "--date" in argv:
+                            i = argv.index("--date")
+                            eff = argv[i + 1] if len(argv) > i + 1 else ""
+                        if eff != d:
+                            continue
+                        ts = str(rec.get("ts") or "")
+                        starts.append({"run_id": rid, "hhmm": ts[11:16], "ts": ts})
+        inwin = [s for s in starts if lo <= s["hhmm"] <= hi]
+        if not inwin:
+            if starts:
+                late = "、".join("%s（%s）" % (s["hhmm"], s["run_id"]) for s in starts[:3])
+                fails.append("`logs\\%s` 的「会话收尾」**晚于夜间窗口 %s–%s**（实际：%s）⇒ D=%s 的"
+                             "投递→首步没在夜间档发生（白天补跑不算）" % (nxt, lo, hi, late, d))
+            else:
+                fails.append("`logs\\%s` 里**没有**「会话收尾」的运行记录 ⇒ D=%s 的复盘首步未执行"
+                             "（=「投递成功但会话没跑」那一类）" % (nxt, d))
+            continue
+        for s in inwin:
+            if s["run_id"] not in outs:
+                fails.append("「会话收尾」%s（%s）**没有配对 run.finish** ⇒ 首步起了没收尾：`logs\\%s`"
+                             % (s["hhmm"], s["run_id"], nxt))
+            elif int(outs[s["run_id"]] or 0) != 0:
+                fails.append("「会话收尾」%s（%s）**rc=%s** ⇒ 首步失败：`logs\\%s`"
+                             % (s["hhmm"], s["run_id"], outs[s["run_id"]], nxt))
+    return fails
+
+
 def check_ledger_evidence(items: list, root: Path | None = None) -> list:
     r"""**台账「当天即撤销」判据**（红队评审 2026-10-17 抓的 elenco 洞：`drop` 无证据即清零）。
 
@@ -2597,6 +2693,10 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
     fails += check_dialog_index(root, fr["activity_days"], now=_tj_now)
     fails += check_reading(root, fr["activity_days"])
     fails += check_wrap(root, fr["activity_days"], now=_tj_now)
+    # ④g 投递→首步（`IMP-20261019-02` 的 E1，2026-11-05 落地）：产物在 ≠ 夜间档跑过。
+    #    与 check_wrap 的分工：check_wrap 判**产物结构**，本条判**执行时刻**（白天补跑会判红）。
+    hf = check_handoff_first_step(root, fr["activity_days"], now=_tj_now)
+    fails += hf
     fails += check_ledger_evidence(items)
     warns += read_reading_warn(root, fr["activity_days"])
     # ⑨-b 薄判断篇判据（`IMP-20261031-05`，2026-11-01 落地）：判据原来只看**最新一天**，
@@ -2735,6 +2835,10 @@ def cmd_体检(root: Path, a, with_self_test: bool = True) -> int:
             "0 条" if not relax else "**%d 条无留痕**（%d 条 ≤24h 判红）：%s" % (
                 len(relax), len(_rf),
                 "｜".join("%s「%s」" % (x["hash"], x["subject"][:40]) for x in relax[:3]))))
+        print("  ④g 投递→首步（夜间 %s–%s 有没有跑「会话收尾」）：%s"
+              % (HANDOFF_WINDOW[0], HANDOFF_WINDOW[1],
+                 "PASS（近 %d 个活动日都在窗口内跑完且 rc=0）" % len(fr["activity_days"])
+                 if not hf else "**%d 条红**（白天补跑不算；详见下方 ✗）" % len(hf)))
         print("  ④f 并发写者：%s" % (
             "读不到（非 git 仓）" if not act.get("available")
             else ("近 90 分钟**无**提交 ⇒ 工作树读数可当稳定" if not act.get("n")
@@ -2817,6 +2921,27 @@ def _fixture(root: Path) -> tuple:
     _mklog(root / "logs" / D1 / ("%s-000500-5-回看.jsonl" % D1.replace("-", "")),
            [dict(ops[2], seq=1, data=dict(ops[2]["data"], op_ts=D + "T23:30:00.000+08:00",
                                           session="session-aaa"))])
+    # 🔴 2026-11-05：新增「投递→首步」判据（`IMP-20261019-02` E1）⇒ 夹具必须造一对
+    #    「D+1 夜间窗口内的 会话收尾 run.start + run.finish(rc=0)」，否则 ⑨/⑭b 两条自检自己红。
+    #    ⚠️ 时点故意放在 03:05（窗口内）而不是 09:00：白天补跑必须判红（见自检 ⑧g 的负例）。
+    _mklog(root / "logs" / D1 / ("%s-030500-7-复盘.jsonl" % D1.replace("-", "")), [
+        {"schema": 1, "ts": D1 + "T03:05:00.000+08:00", "level": "INFO", "logger": "复盘",
+         "event": "run.start", "msg": "开始：复盘", "run_id": "r-wrap", "seq": 1,
+         "data": {"argv": ["会话收尾", "--date", D], "cwd": str(root)}},
+        {"schema": 1, "ts": D1 + "T03:05:20.000+08:00", "level": "INFO", "logger": "复盘",
+         "event": "run.finish", "msg": "结束 rc=0", "run_id": "r-wrap", "seq": 2, "rc": 0,
+         "dur_ms": 20000},
+    ])
+    # 同理：夹具还有第 2 个有活动日 D2（= 今天−2，见自检 ⑯），它的首步落在 logs\D 的窗口内。
+    _mklog(root / "logs" / D / ("%s-030500-8-复盘.jsonl" % D.replace("-", "")), [
+        {"schema": 1, "ts": D + "T03:05:00.000+08:00", "level": "INFO", "logger": "复盘",
+         "event": "run.start", "msg": "开始：复盘", "run_id": "r-wrap2", "seq": 1,
+         "data": {"argv": ["会话收尾", "--date", (_today() - timedelta(days=2)).isoformat()],
+                  "cwd": str(root)}},
+        {"schema": 1, "ts": D + "T03:05:20.000+08:00", "level": "INFO", "logger": "复盘",
+         "event": "run.finish", "msg": "结束 rc=0", "run_id": "r-wrap2", "seq": 2, "rc": 0,
+         "dur_ms": 20000},
+    ])
     # 会话归档（模式标签：selected 权威 / session 快照带 *）
     (root / "dsh_sessions").mkdir(parents=True, exist_ok=True)
     (root / "dsh_sessions" / "状态.json").write_text(json.dumps({"last_run": D1 + "T00:30:00+08:00", "sessions": {
@@ -3134,6 +3259,58 @@ def self_test() -> tuple:
             str({k: _rr.get(k) for k in ("reaffirm_n", "review_by")}))
         # 清掉夹具项：它已 reaffirm_n=2，留着会让后面的 ⑨/⑭b/⑭e 看见"顺延满 2 次"⇒ 假红
         cmd_台账(root, argparse.Namespace(action="drop", id=rid, why="夹具清理：本条只为验顺延上限", json=True))
+
+        # ⑧g 投递→首步（`IMP-20261019-02` 的 E1，2026-11-05 落地）：**四态各一例**，删掉任一分支就必红。
+        #    正例（夹具已有：D+1 03:05 的 会话收尾 + finish rc=0）⇒ 绿；
+        #    负例必须覆盖 10-18 的现场形态：夜里没跑（只有白天补跑）/ 根本没跑 / 起了没收尾 / rc≠0。
+        _noon2 = _noon()
+        chk("⑧g 正例：D+1 夜间窗口内跑完「会话收尾」⇒ 不报红",
+            check_handoff_first_step(root, [D], now=_noon2) == [],
+            str(check_handoff_first_step(root, [D], now=_noon2)))
+        _h = Path(tempfile.mkdtemp(prefix="复盘首步_"))
+        (_h / "logs" / D1).mkdir(parents=True, exist_ok=True)
+
+        def _handoff_case(name: str, recs: list) -> list:
+            for _f in (_h / "logs" / D1).glob("*.jsonl"):
+                _f.unlink()
+            _mklog(_h / "logs" / D1 / "x-030000-1-复盘.jsonl", recs)
+            return check_handoff_first_step(_h, [D], now=_noon2)
+
+        _r1 = _handoff_case("none", [])
+        chk("⑧g 负例①：D+1 日志里没有「会话收尾」⇒ 判红（投递成功但会话没跑）",
+            len(_r1) == 1 and "没有" in _r1[0], str(_r1))
+        _r2 = _handoff_case("late", [
+            {"schema": 1, "ts": D1 + "T09:30:00.000+08:00", "level": "INFO", "logger": "复盘",
+             "event": "run.start", "msg": "开始", "run_id": "r-late", "seq": 1,
+             "data": {"argv": ["会话收尾", "--date", D]}},
+            {"schema": 1, "ts": D1 + "T09:30:20.000+08:00", "level": "INFO", "logger": "复盘",
+             "event": "run.finish", "msg": "结束 rc=0", "run_id": "r-late", "seq": 2, "rc": 0}])
+        chk("⑧g 负例②：白天补跑（09:30）**不算**首步 ⇒ 判红并点名实际时刻",
+            len(_r2) == 1 and "晚于夜间窗口" in _r2[0] and "09:30" in _r2[0], str(_r2))
+        _r3 = _handoff_case("nofinish", [
+            {"schema": 1, "ts": D1 + "T03:05:00.000+08:00", "level": "INFO", "logger": "复盘",
+             "event": "run.start", "msg": "开始", "run_id": "r-nf", "seq": 1,
+             "data": {"argv": ["会话收尾", "--date", D]}}])
+        chk("⑧g 负例③：起了没收尾（无配对 run.finish）⇒ 判红",
+            len(_r3) == 1 and "没有配对" in _r3[0], str(_r3))
+        _r4 = _handoff_case("rc1", [
+            {"schema": 1, "ts": D1 + "T03:05:00.000+08:00", "level": "INFO", "logger": "复盘",
+             "event": "run.start", "msg": "开始", "run_id": "r-bad", "seq": 1,
+             "data": {"argv": ["会话收尾", "--date", D]}},
+            {"schema": 1, "ts": D1 + "T03:05:20.000+08:00", "level": "INFO", "logger": "复盘",
+             "event": "run.finish", "msg": "结束 rc=1", "run_id": "r-bad", "seq": 2, "rc": 1}])
+        chk("⑧g 负例④：窗口内跑完但 rc≠0 ⇒ 判红",
+            len(_r4) == 1 and "rc=1" in _r4[0], str(_r4))
+        _r5 = _handoff_case("otherdate", [
+            {"schema": 1, "ts": D1 + "T03:05:00.000+08:00", "level": "INFO", "logger": "复盘",
+             "event": "run.start", "msg": "开始", "run_id": "r-od", "seq": 1,
+             "data": {"argv": ["会话收尾", "--date", (_today() - timedelta(days=5)).isoformat()]}},
+            {"schema": 1, "ts": D1 + "T03:05:20.000+08:00", "level": "INFO", "logger": "复盘",
+             "event": "run.finish", "msg": "结束 rc=0", "run_id": "r-od", "seq": 2, "rc": 0}])
+        chk("⑧g 边界：`--date` 指向别的一天 ⇒ 对 D 不算（不许张冠李戴）",
+            len(_r5) == 1 and "没有" in _r5[0], str(_r5))
+        chk("⑧g 边界：未到出片时点（now < review_due_at(D)）⇒ 不判红",
+            check_handoff_first_step(_h, [D], now=review_due_at(D) - timedelta(minutes=5)) == [])
 
         # ⑨ 体检：缺判断篇 ⇒ 红；补上 ⇒ 绿（with_self_test=False：避免自检↔体检互递归）
         a = argparse.Namespace(days=3, json=True)
