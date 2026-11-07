@@ -72,6 +72,38 @@ plugin_manager remove_bundle   target=@local/dsh-modes-preset
 # 迁移（不可直接 Move）：remove_bundle → 挪目录 → install_bundle(link:新路径) → §3 四条
 ```
 
+### 2.0 🔴 **改完 yml 必须"真重载"：`install_bundle` 不是重载手段**（2026-11-07 实锤，本轮最贵的一条）
+
+事故形态（`REQ-20261107-09` 文档同步轮）：`cordis.patch.yml` 已改（域数 45/27/75 → 47/27/76、
+「一处两模式」→「一处三模式」），`预设体检.py` 全绿、`list_plugins` 三条 preset 全 `enabled/active`、
+`install_bundle` 也跑了 —— **但新开的 dev 会话读到的仍是旧 persona**。
+
+实测定位（四条互相印证，别再重新查）：
+
+| 观测 | 值 | 含义 |
+|:--|:--|:--|
+| 源 `cordis.patch.yml` mtime / sha256 | 12:22:45 / `5f0aeaf2…` | 改动确已落盘 |
+| **profile 侧 junction 落地 sha256** | **同 sha** | ⇒ **不是**"装了旧拷贝/指错目录"，内容一直是对的 |
+| **DSH host 进程启动时间** | **03:15:51**（远早于 12:22） | ⇒ 内存里的 composition 停在启动那一刻 |
+| `install_bundle` 返回 | `{"changed":false,"application":"failed","error":{"code":"already-installed"}}` | ⇒ **完全 no-op，什么都没重载** |
+| `set_bundle enabled=false` → `true` | 两次都 `{"changed":true,"application":"applied"}` | ⇒ **这才是重载**；重载后新会话读到 47/27/76 + 一处三模式（外探针 `persona-probe2` 复验） |
+
+**定论**：
+1. `install_bundle` 只用于**首次安装 / 换路径**；对**已装且版本未变**的 bundle 是 no-op（`already-installed`）——
+   **它不是"改完 yml 让它生效"的手段**，写进流程会让人以为做过了。
+2. 真重载 = **`set_bundle enabled=false` → `set_bundle enabled=true`**，判据 = 两步都返回
+   `application: "applied"`（`restart-required` ⇒ 才按原命令行重启 `dsh web`）。
+3. **唯一真判据 = 新会话里读到的 persona 原文**（已开会话保留启动时的组合，拿老会话验是假阴性）。
+   核这几条**字面**：`47 域` / `27 域` / `76 域` / `一处三模式`；出现 `45 域` / `75 域` / `一处两模式` /
+   「两个同事」= **没重载**。
+4. **机械留痕**（`预设体检.py`，门禁「预设域」）：
+   - `judge_install_copy`：每个装了本 bundle 的 profile，落地 `cordis.patch.yml` 的 sha256 必须 == 源仓那份；
+   - `judge_reconcile_state`：读 `.agents\state\预设装配.json` —— **源 sha 变了却没登记 ⇒ 判红**
+     （就是上面这次的形态）；`persona_expect` 里的串在源文本找不到 ⇒ 判红；
+   - 流程：改 yml → `预设体检.py` → `set_bundle false→true`（看 `applied`）→ **新开会话核 persona**
+     → `预设体检.py --mark-reconciled` → `预设体检.py --new-session-verified`（`new_session_verified_at` 缺失只 WARN，
+     因为"内存是否真重载"只有开新会话能证，判据不冒充）。
+
 ⚠️ **`install_bundle target=<路径>` 不幂等**（2026-10-13 实测）：对**已装且版本未变**的 bundle 会抛
 `ambiguous-install`（源码 `dsh-plugin-manager/lib/index.js:1778-1782` —— `installed` 只收**版本有变化**
 的依赖，为空时回退按 `spec === name` 匹配，而**路径 spec 匹配不上包名** `@local/dsh-modes-preset`
@@ -96,10 +128,16 @@ plugin_manager remove_bundle   target=@local/dsh-modes-preset
 | ① | Loader 行在且 active | `list_plugins` → `include:preset-dev` / `include:preset-prod` / `include:preset-staff`：`enabled: true` + `fiberPhase: active` —— ⚠️ **这只证明"声明行在"，不证明"预设健康"**（`activate()` 把异常吞进 `record.broken`，行照样 active）⇒ 真正的判据是 ④ |
 | ② | 注册表登记 | `cordis_inspect_query` host/Config/listConfigs `{name:'@deepseek-ai/dsh-agent-preset'}` → 内置 4 + 本包 3 = **7** 条（排障期临时加的诊断预设会让它变多；临时预设也必须登记进 `预设体检.py`，否则判红） |
 | ③ | bundle 在册 | `list_bundles` → `@local/dsh-modes-preset`：`installed: true`，rows 含 `preset-dev`/`preset-prod`/`preset-staff` |
-| ④ | **真在会话里生效** | **开新会话分别选三个模式**，看人格是否生效（唯一真判据）；预设"坏"了会在 `retain` 拒启动会话，起不来就是它 |
+| ④ | **真在会话里生效** | **开新会话分别选三个模式**，看人格是否生效（唯一真判据）；预设"坏"了会在 `retain` 拒启动会话，起不来就是它。🔴 要**核字面**：`47 域` / `27 域` / `76 域` / `一处三模式`；出现 `45 域` / `75 域` / `一处两模式` / 「两个同事」= **没重载**（见 §2.0）。验完跑 `预设体检.py --new-session-verified` 留痕 |
 
 补充：`%PY% scripts\v2\质检\预设体检.py`（改过 YAML 后必跑）+ `--dump-rows` 看解析出的行集合
 （本文件第一次写就靠它发现"差异表写错了"）。
+
+**改完 yml 的完整顺序（2026-11-07 起，缺一步就白改）**：
+`改 cordis.patch.yml` → `预设体检.py`（结构/差异/真渲染）→ **`set_bundle false→true`（两步 `applied`）**
+→ **新开会话核 persona 四条字面** → `预设体检.py --mark-reconciled` → `预设体检.py --new-session-verified`。
+⚠️ 夹在中间的 `install_bundle` **不是重载**（见 §2.0）；`--mark-reconciled` 之后若又改了 yml，
+判据会**判红**直到重新走一遍重载 + 登记（门禁「预设域」）。
 
 ## 4. 改动后的收尾
 

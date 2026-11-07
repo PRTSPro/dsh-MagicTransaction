@@ -1,6 +1,6 @@
 ---
 name: team-collab
-description: 'A-data 三模式「Agent team 协作」协议正本(E:\A-data)：**幕僚模式（staff）作为老板唯一接口把任务派给开发/生产模式队友**，以及 dev/prod **互相拉人干活**的操作规程 —— 什么时候拉队友、`spawn_teammate` 的 `mode`（dev/prod/staff、未知 id fail-closed、不可嵌套建团）、写权怎么切（不重叠、系统本体只归 dev、staff 只写台账）、缺陷单的固定格式与清理流程（缺陷单=输入、清理=输出）、拉 prod 做只读验收的边界与项目-验收分离纪律、任务板用不用、全过程留痕与报告口径。本技能应在 Agent 要「拉一个队友/建个团/让生产模式现场验收/让开发模式清缺陷单/跨模式协作」，或需要判断"这活儿该 Lead 干还是队友干、谁有写权、怎么收尾"时使用。⚠️ 预设装配与漂移判据走 mode-preset；三个岗位手册走 dev-mode / prod-mode / staff-mode。'
+description: 'A-data 三模式「Agent team 协作」协议正本(E:\A-data)：**幕僚模式（staff）作为老板唯一接口把任务派给开发/生产模式队友**，以及 dev/prod **互相拉人干活**的操作规程 —— 什么时候拉队友、`spawn_teammate` 的 `mode`（dev/prod/staff、未知 id fail-closed、不可嵌套建团）、写权怎么切（不重叠、系统本体只归 dev、staff 只写台账）、缺陷单的固定格式与清理流程（缺陷单=输入、清理=输出）、拉 prod 做只读验收的边界与项目-验收分离纪律、任务板用不用、全过程留痕与报告口径。本技能应在 Agent 要「拉一个队友/建个团/让生产模式现场验收/让开发模式清缺陷单/跨模式协作」，或需要判断"这活儿该 Lead 干还是队友干、谁有写权、怎么收尾"时使用。⚠️子代理被运行时切断时不发结算通知（inactive≠做完）⇒§2.5 静默三闸。⚠️ 预设装配与漂移判据走 mode-preset；三个岗位手册走 dev-mode / prod-mode / staff-mode。'
 ---
 
 # Agent team 协作协议（team-collab）
@@ -64,7 +64,35 @@ spawn_teammate({ name:'<kebab-case>', description:'<一行>', mode:'dev'|'prod',
 - **回传格式写死在 prompt 里**：逐条编号 + 要求实测证据 + **要求它写"哪些没验证"**。
 - 收报告：`wait_agent`（等状态/信箱变化）→ 报告到了直接读；落盘证据**自己再核一遍**
   （2026-10-16 实测：队友自述"命中"的证据文件，Lead 复读后确认，并对其中一条**更正了队友的判读**）。
-- 队友跑完会 `inactive`；**inactive ≠ 任务完成**，判据是**它交回的证据**。
+- 队友跑完会 `inactive`；**inactive ≠ 任务完成**；⚠️ 更关键：**「被切断」与「做完了」在 `list_agents` 上长得一模一样**
+  （都报 `inactive`，且被切断时**没有任何通知**）⇒ 收尾判据见 **§2.5 静默三闸**，别用 `inactive` 当结论。
+
+## 2.5 静默三闸（2026-11-06 A1；老板 11-05 一天 5 次说「子代理停了」）
+
+> 🔴 **实测机制（别再猜）**：DSH 子代理只有两条收尾路径，而 Lead 的工具把两者显示成同一个样子 ——
+> · **正常收尾** = `turn/end reason.kind=completed` ⇒ 父会话 0~10 秒内收到
+>   `Background subagent <id> finished …` 结算通知（11-05 实测 15:53:24→15:53:24、16:35:54→16:36:04）；
+> · **被切断**（宿主进程 dispose/重启、agent loop 被 abort）= 会话里**没有 live 收尾**，只在下次唤醒时由
+>   `dsh-session\lib\types\repair.js::openTurnClosers` 补写**合成** `turn/end reason.kind=interrupted`
+>   ⇒ **一句通知都不发**；`list_agents` 照样只报 `status:"inactive"`（`team/member` 只有
+>   `provisioning`/`active`/`failed` 三种相位，**没有 finished**）。
+> ⇒ **「inactive + 没有结算通知」= 异常中断**，不是"做完了在等我"。
+
+1. **闸一（子代理侧）收工必回执**：任务书里写死 —— 每次收工前 `send_message` **三行**：
+   **①交了什么（文件路径）②没交什么（缺口/未验证）③下一步建议**。
+   **不许**用"最后一条助手消息"代替回传（被切断时那句话根本到不了 Lead 手里）。长报告 = 先回传摘要再落文件。
+2. **闸二（Lead 侧）双信号才算一轮结束**：只有收到**结算通知**或**队友回传**，才允许向老板报"做完/在跑"；
+   `inactive` 不算。派单后 **≤10 分钟**自查一次（`list_agents` + 看产物 mtime），其后每 15~20 分钟一次；
+   两次自查无新增产物 ⇒ 按异常中断处置：**续派（`send_message`，它上下文还在）或重派，并立刻回报老板**，
+   不许静默干等。
+3. **闸三（机械判据）静默体检**：`references\子代理静默体检.py`（只读会话日志；13 例自检）
+   ```bat
+   %PY% .agents\skills\team-collab\references\子代理静默体检.py --self-test   :: rc=0，纯内存
+   %PY% ...\子代理静默体检.py --sid <Lead会话uuid>    :: 真读会话需 zstandard ⇒ 隔离解释器
+   ```
+   rc=1 = 本团存在「被切断后**老板先发现**」或「Lead 超阈值才发现」。**团收尾必跑**；
+   老板问"子代理停了？"时先跑它再答。🔴 rc=1 不许只记台账：必须落一条 Lead 侧动作（续派/重派/回报）。
+   📖 判据细节与 11-05 五次实证 → `references\协作细则.md` §D。
 
 ## 3. 写权切分（同一文件只给一个人）
 

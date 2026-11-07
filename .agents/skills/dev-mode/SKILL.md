@@ -101,9 +101,9 @@ description: 'A-data 投资系统「开发模式」(id: dev) 岗位手册(E:\A-d
 
 预设是 **bundle 补丁**，不是配置项；改它四步（细节 `mode-preset`）：
 
-1. 改 `apps\dsh_modes_preset\cordis.patch.yml`（**一处两模式**，别分裂成两份声明）；
-2. `%PY% scripts\v2\质检\预设体检.py` —— 它判「两个预设的行集与值只允许差在声明过的差异上」，
-   漂移即红；`--self-test` 是 **14 例**负例 + **真渲染 2 例**（含"生产被打开装插件能力"这条越权、
+1. 改 `apps\dsh_modes_preset\cordis.patch.yml`（**一处三模式**，别分裂成多份声明）；
+2. `%PY% scripts\v2\质检\预设体检.py` —— 它判「**三个预设逐对**（dev↔prod / dev↔staff / prod↔staff）的行集与值只允许差在声明过的差异上」，
+   漂移即红；`--self-test` 是 **19 例**负例 + **真渲染 2 例**（含"生产被打开装插件能力"这条越权、
    `customSkillDirs` 兜底与锚定、`plan-mode.section` 空正文、未登记预设 id）；
 3. `plugin_manager install_bundle` 重装（**junction 不是拷贝**；挪目录先 `remove_bundle`）；
 4. 自检四条 + **新开会话**看人格（唯一真判据）；同步 `dev-mode`/`prod-mode`/`mode-preset` 与总纲 §6。

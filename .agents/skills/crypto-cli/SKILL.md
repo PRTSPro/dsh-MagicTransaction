@@ -40,6 +40,7 @@ $ST  = E:\A-data\scripts\md_tools\target\release\strategy.exe
 
 - 🔴 **水位口径（2026-10-28 改，技术债 19）**：水位 = **逐标的**最后 ts 的 `中位落后(h)`/`p90` + `新鲜/总`（距水位 ≤6h，与 C7 同口径）；判据 = **中位落后 > `--cadence-hours`（缺省 26h）⇒ stale**。`latest`/`lag_hours` 只作参考（全库 `max(ts)` 会被少数领先标的刷成"新鲜"——实测 529 只里 8 只新鲜也叫"最新"）→ 字段全表 `references\表结构与引擎口径.md` §10.6。
 - ⚠️ **两条"像 bug 其实不是"**：标的符号**含 CJK 正常**（528 只里 5 个 `牛来USDT`/`哈基米USDT` 等 meme 名，2026-10-30 实测）；统计类端点**每标的单独请求**（525 只×3 集 >240s ⇒ 补拉预算 900s、跑不完续）→ `references\质检与运维.md` §1~§2。
+- 🔴 **落后的起算点（2026-11-06 修）**：`ts` 是**开盘**标记 ⇒ **`1d` 从「覆盖结束」（ts+24h）起算**（先前按 ts 算，日线 `now−ts` 恒 24~32h ⇒ 结构上永远 stale，老板："crypto 从没有 ok 过"）；1m/1h 等日内档仍按 `ts`（**读数不变**），4h/8h 仍按 `ts`（**已知残差**：最多少报一个桶长）→ 正本 `.agents\docs\加密域数据源与完整性.md` §35.6。
 - 🔴 **显式清单字符集窄于真实符号集**（DEF-20261016-06）：`crypto:<符号串>` 只允许 `[A-Z0-9]{2,20}` ⇒ 含 CJK 的清单会被**整段拒跑**（引擎点名是哪一个）；全池写 **`crypto:ALL`**。
 
 ## 2. 日更（⑥b 步）
@@ -56,7 +57,9 @@ $ST  = E:\A-data\scripts\md_tools\target\release\strategy.exe
 
 - 🔴 **节奏（2026-10-31 老板令，**覆盖** 2026-10-20 的"每小时只落原始层"）**：加密日更 = **每天一次集中批处理**
   `--phase cryptobatch`（十步：整日全档取数 → 原始层 → 事实层 → 期望清单 → day_source → 业务层 → 归档/覆盖自愈/事实层自愈/质检/维护）。
-  **`--phase crypto` 已改成同一批处理的"带闸入口"**：计划任务每小时唤醒，`crypto_batch_gate()` 三闸（北京 ≥08:15 + 库里该日不齐 + 今日未试满 6 次）⇒ 关闸时 **0 步 / rc=0**。
+  **`--phase crypto` 已改成同一批处理的"带闸入口"**：计划任务（现为 11:15 / 15:15 两次）唤醒，`crypto_batch_gate()` **四道判据**（北京 ≥08:15 + 库里该日不齐 + 今日未试满 6 次 + **b5 积压**）⇒ 关闸时 **0 步 / rc=0**。
+  🆕 **库齐但 b5（归档源）还有待办 ⇒ 只跑 `b5+b8` 补跑通道**（`CRYPTO_B5_MAX_TRY=2`，**不烧** `attempts`；不重跑 b0/b1/b4）。
+  起因（DEF-20261105-01，2026-11-05）：旧闸只问"该日 kline 齐不齐"，b5 的 `deferred` 没有任何判据接手（11-04 实测 107 个单元被两条重试双双跳过）；待办量由 `落地\加密归档源.py --dry-run --json` 的 `plan_units` 实测（只读、不联网）。自检 = `日更机械.py --self-test` ⑬n/⑬p/⑬q 组。
   旧口径（每小时 c1 只取 2 档 + `--budget 400`）**已废**：实测覆盖率靠运气（10-28 齐 522 / **10-29 只有 155~216** / **10-30 只有 200~215**）。
   旧 `--phase cryptonight`（n0~n4）保留作**手动补跑/夜间兜底**；判据 = `日更机械.py --self-test` ⑬b/⑬i（批处理十步齐备 + 日=UTC 昨天）。
 - 🔴 **大规模回补先选通道**：**`--source vision`**（`data.binance.vision` CDN 静态文件、**不占 API weight**）= 1.52 亿行 34 分钟；REST 1 路 = 11.3 小时。两阶段仍是 **API 通道**唯一并行姿势（`--raw-only` 无锁切片并行 / `--from-raw` 单写者回放）。⚠️ **长跑安全并发 = 1 路，≥4 路实测 HTTP 418 封 IP**（短时 bench 8 路 18.7s ≠ 长跑能力）；两阶段的 `--start/--end/--freqs/--datasets` 尽量一致（`--from-raw` 现按每标的 cover 自动切窗，缺段显式报 `raw_missing`）→ `references\质检与运维.md` §3b~§3e + docs §18。
@@ -90,7 +93,7 @@ $MD crypto query --dataset funding --symbol ETHUSDT --out funding.parquet   # �
 ## 5. 质检与运维
 
 ```bash
-%PY% E:\A-data\scripts\v2\质检\加密质检.py            # 离线 C1~C16（2026-10-30 实测 316.6s，C2 唯一键占 251.7s）
+%PY% E:\A-data\scripts\v2\质检\加密质检.py            # 离线 C1~C17（2026-10-30 实测 316.6s，C2 唯一键占 251.7s；C17 为后加档、耗时未重测）
 %PY% ...\加密质检.py --full                           # C15 硬档：逐日真 count(*) 对事实层（分钟级）
 %PY% ...\加密质检.py --online --funding-xcheck 2       # 加源站抽样对拍（需代理；C8 是"缺条"的判据）
 $MD lake-maintain --key crypto                        # 过期快照 + 无引用数据文件；$MD backup anchor = 数据层锚点
