@@ -1,0 +1,19 @@
+# @local/dsh-adata-console — bundle patch layer（Host 半）。
+#
+# 一行 Host 插件：进程内只读扫描 报告\回测 产物 → 建索引缓存 → 在既有 Web 载体上
+# 注册 /adata-console 路由（GUI 的「仪表台」tab 与 CLI 都读它）。
+#
+# 配置项：
+#   reportRoot     回测产物根（默认 E:\A-data\报告\回测，只读）
+#   canvasRoot     画布（自定义图表/报告）目录（默认 E:\A-data\报告\仪表台\自定义）
+#   refreshMinutes 索引缓存刷新间隔（默认 15 分钟；过期后台增量重建）
+#
+# Client 半是独立包 @local/dsh-adata-console-ui（会话顶部 tab 由它注册），
+# 原因见 ui/README.md：dsh-client-modules 按 specifier 缓存「是不是客户端包」。
+- insert:
+    - id: adata-console
+      name: '@local/dsh-adata-console'
+      config:
+        reportRoot: 'E:\A-data\报告\回测'
+        canvasRoot: 'E:\A-data\报告\仪表台\自定义'
+        refreshMinutes: 15

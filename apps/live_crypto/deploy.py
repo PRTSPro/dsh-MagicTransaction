@@ -48,11 +48,16 @@ def sha256_of(path: Any) -> str:
 
 
 def _need_for(spec: dict) -> dict:
+    """窗口需求 = **实盘口径**（`bars_cache.need_for_live`）：桶/根数判据 + 4h 重采样行数下限。
+
+    🔴 2026-11-05（换源）：G1 的叙述与 G4 的窗口长度都必须用**引擎真会用的那个需求**，
+       否则会出现"部署闸门判够、引擎按 38,400 根判不够"的自相矛盾（sh 腿静默关闭的成因）。
+    """
     from . import bars_cache                                   # noqa: PLC0415
 
-    return bars_cache.window_need(str(spec.get("interval") or "5m"),
-                                 warmup_bars=spec.get("warmup_bars"),
-                                 bucket_4h=(spec.get("mode") == "layer_event"))
+    return bars_cache.need_for_live(str(spec.get("interval") or "5m"),
+                                    warmup_bars=spec.get("warmup_bars"),
+                                    bucket_4h=(spec.get("mode") == "layer_event"))
 
 
 def gate_contract(path: Any, *, engine: str | None = None) -> dict:
@@ -331,7 +336,9 @@ def build_plan(strategy_file: Any, *, force: bool = False, skip_parity: bool = F
     g2 = gate_admission(str(spec.get("name")), force=force, report_root=report_root,
                         strategy_file=strategy_file)
     g3 = gate_interval(spec, engine_intervals=engine_intervals)
-    keep = int(cache_bars or (bars_cache.KEEP_DAYS * bars_cache.bars_per_day(int(need["bar_ms"]))))
+    keep = int(cache_bars or max(
+        bars_cache.KEEP_DAYS * bars_cache.bars_per_day(int(need["bar_ms"])),
+        int(need["min_bars"])))          # 🔴 缓存窗口 = 真会用的那个长度（含 4h 行数下限）
     if skip_parity:
         g4 = {"id": "G4 窗口 parity", "ok": True, "state": "skipped",
               "detail": "按 --skip-parity 显式跳过（未验证项，会写进指针）"}

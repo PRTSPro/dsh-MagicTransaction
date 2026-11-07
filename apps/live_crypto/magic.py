@@ -157,8 +157,37 @@ FUNDING_FLOOR_MS = 1_567_296_000_000          # 2019-09-01T00:00:00Z
 #: 回填起点比 `need_lo` 再往前一天 —— 保证"老标的必然取到一笔 ≤ need_lo 的结算"
 #: ⇒ 覆盖率守门可以直接用 `series.min`（见 `funding_series` 里的等价性论证），省一次探测请求。
 FUNDING_BACKFILL_MARGIN_S = 86_400
-#: 资金费缓存滚动保留天数（窗口只用 24 天，留 60 天余量）
+#: 资金费缓存滚动保留天数（**下限**，缺省 60）。
+#: 🔴 2026-11-06（REQ-20261105-25 部署阻塞项）：只留 60 天 + 需求窗口 437 天 ⇒ **每轮都触发
+#:    `need_backfill` ⇒ 每轮 58 只重拉 ⇒ 撞官方 `500/5min/IP` 请求数限频 ⇒ 连跑 9 轮实测
+#:    第 5 轮起全 `FUNDING_UNAVAILABLE` 拒跑（引擎停摆、裸仓无人管）。
+#:    修法：保留天数**按本轮真实需要的跨度自动放大**（`funding_cache_keep_days`），
+#:    于是"补满一次 → 稳态只做前向增量"。数值口径不变（`funding_3d` 定义一个字没动）。
 FUNDING_CACHE_ROWS_KEEP_DAYS = 60
+#: 保留天数的环境覆盖（**只许更大**，与项目"只能更严"同风格）。不设则按需求自动算。
+FUNDING_CACHE_DAYS_ENV = "ADATA_FUNDING_CACHE_DAYS"
+#: 需求跨度之外再留的余量（天）：让"窗口头部 bar 的 cut_lo − N 天"仍落在缓存内
+FUNDING_CACHE_HEAD_MARGIN_DAYS = 1
+
+
+def funding_cache_keep_days(*, now_s: int, need_lo_s: int, env=None) -> int:
+    """资金费缓存**保留天数** = `max(60, 本轮需求跨度 + 1 天, env 覆盖值)`。纯函数，可单测。
+
+    为什么按"需求跨度"而不是固定值：需求跨度 = 策略窗口长度（`funding_3d` 要对**每根 bar**
+    算出与回测同口径的值 ⇒ 序列必须覆盖窗口最早那根 bar 的 `cut_lo`）。固定 60 天时，
+    窗口 440 天会让"左侧永远覆盖不到"⇒ 每轮重拉（限频 + 贴预算），可证伪的判据见
+    `tests/test_bars_source_mainnet.py::S7`（同一需求窗口连跑两次，第二次请求数必须为 0）。
+    """
+    e = os.environ if env is None else env
+    span_days = int(math.ceil(max(0.0, float(now_s) - float(need_lo_s)) / 86_400.0))
+    need = span_days + int(FUNDING_CACHE_HEAD_MARGIN_DAYS)
+    try:
+        ov = int(e.get(FUNDING_CACHE_DAYS_ENV) or 0)
+    except (TypeError, ValueError):
+        ov = 0
+    return max(int(FUNDING_CACHE_ROWS_KEEP_DAYS), need, ov if ov > 0 else 0)
+
+
 #: 前向补拉的**最小间隔**（秒）：防"结算尚未发布"时每轮都打一次
 FUNDING_REFRESH_MIN_GAP_S = 120.0
 #: 缺省结算周期（8h）—— 系列不足以估周期时用它判断"该补了"
@@ -185,6 +214,72 @@ def funding_env(env=None) -> str:
     if v in ("testnet", "test"):
         return "testnet"
     return DEFAULT_FUNDING_ENV
+
+
+# ───────────────────── 取数源 × 执行场所 **解耦**（2026-11-05，REQ-20261105-25）─────────────────────
+#
+# 🔴 为什么必须解耦（老板 2026-11-05 "换源"）：信号必须由 **主网** K 线算出（测试网成交额单侧虚高
+#   6.6×~1243×、价格也不同 ⇒ qv20/MA/布林带全偏 ⇒ 假空头 + 缺腿，实测 37/37 个可评估 mark 与回测
+#   不一致）；而**下单/账户/风控落点仍是 testnet**（真实资金只有 5,000 USDT 模拟盘，`intraday` 档还是
+#   testnet-only）。所以"取数据"与"下单"必须是**两个独立 base_url**，绝不能共用一个 client：
+#   把下单也指到主网 = 打到真钱账户，这是本仓库最不能出的错。
+#
+# 🆕 另一个必须一起换的东西：`/fapi/v1/klines` 是**公开端点**，主网取数不许签名
+#   （环境里配的 `BINANCE_API_KEY` 是 testnet 的，拿它签主网必被拒；本地无 key 时直接 UmConfigError）。
+
+#: K 线取数源的默认环境（`UmClient` 的 env：`live` = 主网公开端点）。**别改成 testnet**。
+DEFAULT_BARS_ENV = "live"
+#: 取数源环境变量（与 `ADATA_FUNDING_ENV` 同风格，互不影响：funding 另有自己的开关）
+BARS_ENV_KEY = "ADATA_BARS_ENV"
+
+
+def bars_env(env=None) -> str:
+    """K 线取数环境（`ADATA_BARS_ENV`，缺省 `live` = **主网公开端点**）。非法值 ⇒ 回缺省。"""
+    e = os.environ if env is None else env
+    v = (e.get(BARS_ENV_KEY) or "").strip().lower()
+    if v in ("live", "mainnet", "fapi"):
+        return "live"
+    if v in ("testnet", "test"):
+        return "testnet"
+    return DEFAULT_BARS_ENV
+
+
+def bars_base_url(source: str | None = None) -> str:
+    """取数源的 base_url（**只用于读行情**；下单地址见 `exec_base_url`）。"""
+    from .binance_um import ENVS                                # noqa: PLC0415
+
+    return str(ENVS[bars_env() if source is None else source]).rstrip("/")
+
+
+def exec_base_url(env: str) -> str:
+    """**下单/账户**的 base_url（= 引擎的 `env`，生产是 testnet）—— 与取数源无关。"""
+    from .binance_um import ENVS                                # noqa: PLC0415
+
+    return str(ENVS[env]).rstrip("/")
+
+
+def _bars_client(source: str, *, budget_s: float = 300.0):
+    """建**行情专用**客户端：keyless（key/secret 显式置空，不读环境）+ 走同一个 `ADATA_CRYPTO_PROXY`。
+
+    ⚠️ 为什么显式传 `api_key=""` / `api_secret=""`：`UmClient` 缺省从 `BINANCE_API_KEY` /
+    `BINANCE_API_SECRET` 读（那是 **testnet** 的钥匙），不置空就会拿 testnet 的 key 去签主网请求。
+    """
+    from .binance_um import UmClient                            # noqa: PLC0415
+    from .intraday import make_bucket                           # noqa: PLC0415
+
+    return UmClient(env=source, api_key="", api_secret="",
+                    recv_window_ms=60_000, budget_s=budget_s, bucket=make_bucket())
+
+
+def live_need(spec: dict) -> dict:
+    """**实盘口径的窗口需求**（引擎/部署闸门/preflight/selfcheck 共用的唯一走法）。
+
+    与 `bars_cache.need_for_live` 的关系：这里只负责把 `spec` 的三个字段取出来，
+    下限（4h 重采样行数 `MIN_4H_ROWS`）由 `bars_cache` 一处定义。
+    """
+    return bars_cache.need_for_live(str(spec.get("interval") or "5m"),
+                                    warmup_bars=spec.get("warmup_bars"),
+                                    bucket_4h=(spec.get("mode") == "layer_event"))
 
 
 def funding_cols_of(spec: dict) -> dict[str, int]:
@@ -384,10 +479,11 @@ def funding_series(*, symbols: list[str], need_lo_s: int, need_hi_s: int,
     #    ⇒ 两种情况用 `series.min` 都得到与回测 `fm.t_first` **一致**的判定，省掉每符号一次探测请求。
     t_first = {sym: (ts[0] if ts else None) for sym, (ts, _r) in series.items()}
 
-    # ── 落盘（原子；滚动保留 60 天）──
+    # ── 落盘（原子；保留天数**按本轮需求跨度放大**，见 `funding_cache_keep_days`）──
     try:
         rows_out = []
-        keep_from = int(now_s) - FUNDING_CACHE_ROWS_KEEP_DAYS * 86_400
+        keep_days = funding_cache_keep_days(now_s=int(now_s), need_lo_s=int(need_lo_s))
+        keep_from = int(now_s) - keep_days * 86_400
         for sym, (ts, rates) in series.items():
             for t, r in zip(ts, rates):
                 if t >= keep_from:
@@ -397,6 +493,7 @@ def funding_series(*, symbols: list[str], need_lo_s: int, need_hi_s: int,
         if rows_out:
             pd.DataFrame(rows_out).to_parquet(cache_p, index=False)
         meta["last_fetch_s"] = last_fetch
+        meta["cache_keep_days"] = int(keep_days)
         _write_json_atomic(meta_p, meta)
     except OSError as e:                                        # noqa: BLE001
         meta["errors"].append(f"缓存落盘失败（不影响本轮）：{type(e).__name__}: {str(e)[:120]}")
@@ -1012,8 +1109,20 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     # `make_bucket()` 在**共享出口 IP**（我们走自建 VLESS 节点）下不采信 IP 级用量校准 ——
     # 否则别人的流量会把我们的桶吃光（实测就是这个现象）。
     from .intraday import make_bucket                   # noqa: PLC0415
+    # 🔴 **执行/账户客户端 = 引擎 env（生产 testnet）** —— 下单、持仓、强平价只走它。
     client = UmClient(env=env, recv_window_ms=60_000, budget_s=300.0,
                       bucket=make_bucket())
+    # 🔴 **取数客户端 = 主网公开端点**（2026-11-05 换源；`ADATA_BARS_ENV` 可退 testnet，只影响行情）。
+    #    两者**不许合并**：把下单指到主网 = 打到真钱账户（见 `_bars_client` 上方的解耦说明）。
+    bars_src = bars_env()
+    bars_client = _bars_client(bars_src, budget_s=300.0)
+    out["sources"] = {"bars": {"env": bars_src, "base_url": bars_client.base_url,
+                               "signed": False,
+                               "keyless": not bars_client.has_credentials},
+                      "exec": {"env": env, "base_url": client.base_url}}
+    if bars_src != env:
+        print(f"[info] K 线取数源 {bars_src}（{bars_client.base_url}）≠ 执行场所 {env}"
+              f"（{client.base_url}）—— 信号用主网、下单仍走 {env}", file=sys.stderr)
     # 🔴 **不可交易标的先剔掉**（2026-11-04 实测，magicr5 上实盘时踩到）：
     #    testnet 的 `exchangeInfo` 里**不存在**的标的（如 `ICPUSDT`，testnet 早已下架）
     #    **仍能从 `/fapi/v1/klines` 拉到历史 bar** —— 实测拿到 1000 根、最新只到 2022-06-09。
@@ -1024,6 +1133,8 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     #    处置：按 `exchangeInfo` 过滤 —— 不可交易 ⇒ **不进** fetch/merge/seed/window/funding，
     #    只记进 `symbols_dropped`（与 `targets_absent_symbols` 同语义：它本来就下不了单）。
     #    ⚠️ **可交易**标的的滞后照旧判红 —— 这不是放宽判据，是剔除本交易所根本不存在的标的。
+    #    🔴 2026-11-05：判据仍按**执行场所**（`client` = testnet）的 exchangeInfo 走 ——
+    #    换源只换取数源，不动"哪些标的能下单"这条口径（残留：主网有、testnet 无的 ICPUSDT 仍被剔）。
     keep_syms, dropped_syms = _filter_tradable(client, spec["symbols"])
     if dropped_syms:
         spec = {**spec, "symbols": keep_syms}
@@ -1036,7 +1147,8 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                    reason="过滤后没有任何可交易标的 ⇒ 本轮拒绝运行（先查 exchangeInfo/池子）")
         out["seconds"] = round(time.time() - t0, 2)
         return out
-    bars_by_sym, meta = fetch_bars(client, keep_syms, spec["interval"], limit=limit)
+    bars_by_sym, meta = fetch_bars(bars_client, keep_syms, spec["interval"], limit=limit,
+                                  signed=False)     # 🔴 主网公开端点：不签名（见 _bars_client）
     now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     df = klines_to_frame(bars_by_sym, now_ms=now_ms)
     cur_bar_ms = int(df["time"].max().replace(tzinfo=timezone.utc).timestamp() * 1000) \
@@ -1067,14 +1179,20 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     cache_p = bars_cache.cache_path(st, spec["interval"])
     # 窗口需求**一处算清**（2026-10-28 P2.5）：存量 magic = `layer_event` ⇒ 仍是
     # "完整 4h 桶 ≥ 60"那条口径（逐位不变）；换成 4h/1d 策略时自动切成"bar 根数 ≥ min_bars"。
-    need = bars_cache.window_need(spec["interval"], warmup_bars=spec.get("warmup_bars"),
-                                 bucket_4h=(spec.get("mode") == "layer_event"))
+    # 🔴 2026-11-05 换源：**实盘口径** = 再加上 4h 重采样行数下限（`MIN_4H_ROWS`=2400 ⇒ 38,400 根
+    #    15m）。少了它 sh 腿（`rn >= 2400`）会静默关闭、而所有闸门全绿 —— 见 `bars_cache.MIN_4H_ROWS`。
+    need = live_need(spec)
     try:
         if not len(df) or not cur_bar_ms:
             # 🔴 **本轮一根行情都没拿到**（klines 全失败）⇒ 绝不能拿缓存里的旧 bar 出目标：
             #    那等于"用过期信号下今天的单"，比不交易危险得多（缓存上线后新增的风险面，2026-10-27 自查）。
+            #    🔴 2026-11-05 换源后这条尤其关键：取数源是**主网**，主网不通/代理挂掉时
+            #    **不许静默回退 testnet**、也不许拿 testnet 的老缓存接着交易 —— 一律拒跑。
+            _errs = (meta.get("errors") or {})
             raise bars_cache.BarsCacheError(
-                "本轮 klines 没有任何已收盘 bar（行情全失败）⇒ 拒绝拿过期 bar 出目标")
+                f"取数源 {bars_src}（{bars_client.base_url}）本轮没有拿到任何已收盘 bar"
+                f"（{len(_errs)}/{len(keep_syms)} 只失败：{list(_errs.items())[:2]}）"
+                f"⇒ 拒绝拿过期 bar 出目标（不回退其它源）")
         # 🔴 **跨源对拍**（2026-10-28）：本轮 REST 的 bar vs 缓存里的同键旧值。
         #    必须在 merge **之前**（merge 是"新覆盖旧"，比完就一样了）。
         #    动机（实测）：旧镜像写进缓存的 251 行与**源字节**不符
@@ -1082,7 +1200,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         #    而它们仍在 21 天窗口里、会污染策略目标 —— 这类污染在任何日志里都看不出来。
         _mism = bars_cache.diff_against(df, path=cache_p, symbols=spec["symbols"])
         cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms,
-                                 need=need)
+                                 need=need, source=bars_src)
         if not cinfo.get("ok"):
             # 冷启动 / 长停机：每轮只花 45s 补种子（分几轮自动补满；期间 fail-closed 不交易）
             # 🔴 `interval=` **必须传**（2026-11-04 实测事故）：`bars_cache.seed()` 用**函数参数**
@@ -1090,12 +1208,13 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
             #    再经 merge 落进 15m 缓存 ⇒ 下一轮起永久 fail-closed（rc=0 + skipped，看起来正常）。
             #    实测症状：15m 缓存里混进 44,720 根 5m 行，最早时间 = `now − ADATA_BARS_CACHE_DAYS`。
             out["cache_seed"] = bars_cache.seed(
-                client, spec["symbols"], path=cache_p, now_ms=now_ms,
+                bars_client, spec["symbols"], path=cache_p, now_ms=now_ms,
                 days=bars_cache.KEEP_DAYS, need=need, interval=spec["interval"],
-                time_limit_s=bars_cache.DEFAULT_SEED_TIME_LIMIT_S)
+                time_limit_s=bars_cache.DEFAULT_SEED_TIME_LIMIT_S, source=bars_src)
             cinfo = bars_cache.merge(df, path=cache_p, symbols=spec["symbols"], now_ms=now_ms,
-                                     need=need)
-        win = bars_cache.read_window(cache_p, symbols=spec["symbols"], now_ms=now_ms, need=need)
+                                     need=need, source=bars_src)
+        win = bars_cache.read_window(cache_p, symbols=spec["symbols"], now_ms=now_ms, need=need,
+                                     source=bars_src)
         win_max = int(win["time"].max().replace(tzinfo=timezone.utc).timestamp() * 1000)
         if win_max < cur_bar_ms:
             # 窗口最新 bar **早于**本轮行情 ⇒ 缓存没跟上（写盘/裁剪出问题）⇒ 不拿旧 bar 出目标
@@ -1103,18 +1222,24 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                 f"缓存窗口最新 bar {_iso(win_max)} 早于本轮行情 {_iso(cur_bar_ms)} ⇒ 拒绝出目标")
     except Exception as e:                              # noqa: BLE001  —— 一律 fail-closed
         out["cache"] = {"ok": False, "bars_median": 0, "buckets_4h_median": 0.0,
-                        "buckets_4h_min": 0.0, "lag_bars": -1,
+                        "buckets_4h_min": 0.0, "lag_bars": -1, "source": bars_src,
+                        "need_bars": int(need["min_bars"]), "need_source": str(need["source"]),
+                        "min_4h_rows": int(need.get("min_4h_rows") or 0),
                         "detail": f"{type(e).__name__}: {str(e)[:200]}"}
         print(f"[warn] bars 缓存不可用 ⇒ 本轮不下单（fail-closed，DEF-20261027-14）："
               f"{out['cache']['detail']}", file=sys.stderr)
         _st_snapshot(client, dry=bool(dry_run))         # 心跳照写（selfcheck C1 靠它）
-        out.update({"skipped": True,
+        out.update({"skipped": True, "code": "BARS_UNAVAILABLE",
                     "reason": "bars 缓存/行情不可用（fail-closed：本轮不计算不下单）"})
         _append_round_log(st, out, cur_bar_ms=cur_bar_ms, exec_on=exec_on, dry_run=dry_run)
         out["seconds"] = round(time.time() - t0, 2)
         return out
     out["cache"] = {"ok": bool(cinfo.get("ok")), "rows": int(cinfo.get("rows") or 0),
                     "mismatch": _mism,
+                    "source": cinfo.get("source") or bars_src, "need_bars": int(need["min_bars"]),
+                    "need_source": str(need["source"]),
+                    "min_4h_rows": int(need.get("min_4h_rows") or 0),
+                    "rows_4h_min": int(cinfo.get("rows_4h_min") or 0),
                     "bars_median": int(cinfo.get("bars_median") or 0),
                     "buckets_4h_median": float(cinfo.get("buckets_4h_median") or 0.0),
                     "buckets_4h_min": float(cinfo.get("buckets_4h_min") or 0.0),

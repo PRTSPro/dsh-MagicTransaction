@@ -209,7 +209,7 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
                     gaps["accepted"].add(k)
             # 只有"全部异常都已登记且未过期"才把 content_ok 翻绿
             content_ok = (not gaps["unregistered"] and not gaps["open"]
-                          and not gaps["expired"]) 
+                          and not gaps["expired"])
         age = _reconcile_age_s(rec) if _reconcile_age_s is not None else None
         if _reconcile_age_s is None:
             add("C3", "对账", False,
@@ -916,7 +916,10 @@ def _check_bars_cache(state_dir: Path) -> tuple[bool, str]:
         why = f"策略 {spec.get('name')}｜{iv}"
     except Exception as e:                                    # noqa: BLE001
         why = f"{why}（{type(e).__name__}: {str(e)[:60]}）"
-    s = bars_cache.stats(state_dir=state_dir, interval=iv, bucket_4h=bucket, warmup_bars=warm)
+    # 🔴 2026-11-05 换源：判据走**实盘口径**（`need_for_live`，含 4h 重采样行数下限 MIN_4H_ROWS）
+    #    —— 与引擎 `run_round` 同一需求，否则"引擎拒跑"会被 C9 判成绿的。
+    s = bars_cache.stats(state_dir=state_dir, interval=iv, bucket_4h=bucket, warmup_bars=warm,
+                         need=bars_cache.need_for_live(iv, warmup_bars=warm, bucket_4h=bucket))
     ok = bool(s.get("ok"))
     cov = (f"4h 桶 中位 {s.get('buckets_4h_median')} / 最小 {s.get('buckets_4h_min')}"
            f"（需 ≥ {bars_cache.MIN_BUCKETS_4H}）" if s.get("criterion", "").startswith("完整")

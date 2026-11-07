@@ -1,0 +1,15 @@
+# @local/dsh-adata-console-ui — bundle patch layer.
+#
+# 只有一行 Host 占位（apply 为空）：这个包的实质是**浏览器半边**（会话顶部「仪表台」tab），
+# 由 package.json 的 `dsh.client` 声明，不需要为 Client 半单独写一行。
+# 数据全部来自 @local/dsh-adata-console 已经跑通的 Host 路由：
+#   GET  /adata-console/api/status       索引状态 + 建索引进度
+#   GET  /adata-console/api/strategies   策略清单（q/sort/limit）
+#   GET  /adata-console/api/versions     版本链（按 strategy_sha256 分组 + 实时 sha）
+#   GET  /adata-console/api/run          单 run 详情（绩效/权益/基准/回撤/report.md/产物）
+#   GET  /adata-console/api/canvas       画布文件清单
+#   GET  /adata-console/api/raw          受栅栏的只读文件（png/svg/md）
+#   POST /adata-console/api/reindex      重建索引
+- insert:
+    - id: adata-console-ui
+      name: '@local/dsh-adata-console-ui'

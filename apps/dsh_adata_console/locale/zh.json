@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "A-data 仪表台（Host）",
+    "description": "只读扫描 报告\\回测 产物建索引缓存，经 /adata-console 路由提供策略清单 / 版本链 / 回测详情 / 画布数据。"
+  }
+}

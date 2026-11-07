@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "A-data console (Host)",
+    "description": "Read-only index over the backtest artifact tree, served through /adata-console for the strategy research console (strategy list / version chain / run detail / canvas)."
+  }
+}

@@ -422,11 +422,13 @@ def check_strategy() -> dict:
     except Exception as e:                                     # noqa: BLE001
         return _bad("P6 策略", f"载入失败：{type(e).__name__}: {str(e)[:80]}")
     legs = len(spec.get("layers") or {})
-    # 窗口需求（2026-10-28 P2.5）：按**策略自己的周期**算，别再把 5m 口径套到 4h/1d 策略上
+    # 窗口需求（2026-10-28 P2.5）：按**策略自己的周期**算，别再把 5m 口径套到 4h/1d 策略上。
+    # 🔴 2026-11-05 换源：必须用**实盘口径**（`need_for_live`，含 4h 重采样行数下限 MIN_4H_ROWS）
+    #    —— 否则这里报"够"、引擎按 38,400 根判"不够"，值班时会被误导。
     try:
-        need = bars_cache.window_need(str(spec.get("interval") or "5m"),
-                                     warmup_bars=spec.get("warmup_bars"),
-                                     bucket_4h=(spec.get("mode") == "layer_event"))
+        need = bars_cache.need_for_live(str(spec.get("interval") or "5m"),
+                                        warmup_bars=spec.get("warmup_bars"),
+                                        bucket_4h=(spec.get("mode") == "layer_event"))
         need_txt = f"{need['criterion']}（{need['source']}）"
     except Exception:                                          # noqa: BLE001
         need = {}

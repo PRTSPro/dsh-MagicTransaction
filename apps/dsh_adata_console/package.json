@@ -1,0 +1,26 @@
+{
+  "name": "@local/dsh-adata-console",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "A-data 仪表台（Host 半）：只读扫描 报告\\回测 产物建索引缓存，经 /adata-console 路由提供策略清单 / 版本链 / 回测详情 / 画布数据。不写产物区。",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "engine.js",
+    "cordis.patch.yml",
+    "locale/zh.json",
+    "locale/en.json",
+    "README.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

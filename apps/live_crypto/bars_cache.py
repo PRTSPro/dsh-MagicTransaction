@@ -126,6 +126,18 @@ DEFAULT_KEEP_DAYS = 21               # 6048 根/只 = 126 个 4h 桶（≥60，�
 #: 往前挪，**消不掉**它 —— 任何有限窗口的头部状态都是冷的（见模块头 §0 与对拍报告）。
 KEEP_DAYS = int(os.environ.get("ADATA_BARS_CACHE_DAYS") or DEFAULT_KEEP_DAYS)
 MIN_BUCKETS_4H = 60                  # 策略 `amt60b` 的硬需求（`ma50b` 要 50）
+#: 🆕 2026-11-05（K 线换源，REQ-20261105-25）：**4h 重采样行数**的硬需求。
+#:
+#: 为什么需要它：magic 引擎把 15m bar **精确重采样成 4h**（策略 SQL 里的 `b4` CTE，
+#: `time_bucket(INTERVAL '4 hours', time)` + `row_number() … AS rn`）⇒ 策略里最强的历史需求
+#: 写的是 **4h 行号**，不是 15m 根数。`crypto_magic_r5.py` 的 sh 腿硬门槛
+#: `rn >= 2400`（同腿还有 `atr_base` 720 根、`ma_t` 300 根，2400 是最大者）。
+#: ⇒ 15m 缓存至少要装下 2400 根 4h = 2400 × 16 = **38,400 根 15m**（= 400 天）。
+#: 旧口径（`MIN_BARS_DEFAULT_MS` = 10 天 = 960 根 15m）算出的 4h 行数只有 600 根
+#: ⇒ 门槛永远不成立 ⇒ **sh 腿静默关闭**、而所有闸门全绿（正是"换源后目标又对不上"的形态）。
+#: 🔴 这个数**绑在策略正本上**：`tests/test_bars_source_mainnet.py::P4` 会扫活跃策略文件的
+#: `rn >= N` 门槛，策略侧一旦要求更多就判红（常数不许悄悄落后于策略）。
+MIN_4H_ROWS = 2400
 #: 非"4h 桶"判据下的**缺省历史深度** = 60 个 4h 桶 = 10 天（跨周期统一：5m⇒2880 根 / 4h⇒60 根 / 1d⇒10 根）。
 #: 为什么用"时间深度"而不是"根数固定"：策略的 SQL 状态量（`amt60b`/`ma50b`）是按**时长**定义的，
 #: 换成 4h 原生序列后 60 个 4h 桶就是 60 根；要求"2880 根"反而等于把 4h 策略钉死在 10 天×48 倍的错误量级上。
@@ -161,7 +173,7 @@ def bars_per_day(bar_ms: int) -> int:
 
 
 def window_need(interval: str = "5m", *, warmup_bars: int | None = None,
-               bucket_4h: bool | None = None) -> dict:
+               bucket_4h: bool | None = None, min_4h_rows: int | None = None) -> dict:
     """**策略窗口需求** —— 全模块唯一来源：要多少根、用哪条判据判"够不够"。
 
     两条判据（二选一，不再混着用）：
@@ -188,31 +200,120 @@ def window_need(interval: str = "5m", *, warmup_bars: int | None = None,
     can_bucket = bms <= MS_PER_4H and (MS_PER_4H % bms == 0)
     use_bucket = bool((iv == "5m") if bucket_4h is None else (bucket_4h and can_bucket))
     per_bucket = (MS_PER_4H // bms) if can_bucket else 0
+    # 4h 重采样行数下限（2026-11-05，`MIN_4H_ROWS`）：只在**根数判据**那一支生效 ——
+    # 桶判据（5m `layer_event` 存量口径）逐位不变，别顺手改它。
+    floor_rows = int(min_4h_rows or 0)
+    floor_bars = (int(math.ceil(floor_rows * MS_PER_4H / bms))
+                  if (floor_rows > 0 and can_bucket) else 0)
     if use_bucket:
         min_bars, source = MIN_BUCKETS_4H * per_bucket, "bucket4h"
     else:
         default = int(math.ceil(MIN_BARS_DEFAULT_MS / bms))
         declared = int(warmup_bars or 0)
         min_bars, source = (declared, "declared") if declared > 0 else (default, "default")
+        if floor_bars > min_bars:                        # 4h 行数门槛更高 ⇒ 以它为准
+            min_bars, source = floor_bars, "4h_rows"
     return {"interval": iv, "bar_ms": bms, "bucket_4h": use_bucket,
             "min_buckets": MIN_BUCKETS_4H if use_bucket else 0,
             "bars_per_bucket": per_bucket, "min_bars": int(min_bars), "source": source,
+            "min_4h_rows": floor_rows, "min_bars_4h_floor": int(floor_bars),
             "criterion": (f"完整 4h 桶 ≥ {MIN_BUCKETS_4H}" if use_bucket
                           else f"bar 数 ≥ {int(min_bars)}")}
 
 
 def _need_from(need: dict | None, *, interval: str, bar_ms: int | None,
                warmup_bars: int | None, bucket_4h: bool | None,
-               min_bars: int | None = None) -> dict:
+               min_bars: int | None = None, min_4h_rows: int | None = None) -> dict:
     """把调用方给的 `need` / 散参数收敛成**一个** `window_need()` 结果（参数优先级：need > 散参数）。"""
     if need:
         return dict(need)
-    out = window_need(interval, warmup_bars=warmup_bars, bucket_4h=bucket_4h)
+    out = window_need(interval, warmup_bars=warmup_bars, bucket_4h=bucket_4h,
+                      min_4h_rows=min_4h_rows)
     if bar_ms:                                           # 只允许覆盖 bar_ms（老调用点的兼容姿势）
         out["bar_ms"] = int(bar_ms)
     if min_bars is not None:                             # 老参数 `min_buckets` 的等价换算由调用方负责
         out["min_bars"] = int(min_bars)
     return out
+
+
+def need_for_live(interval: str = "5m", *, warmup_bars: int | None = None,
+                  bucket_4h: bool | None = None,
+                  min_4h_rows: int = MIN_4H_ROWS) -> dict:
+    """**实盘生产口径的窗口需求** = `window_need()` + 4h 重采样行数下限（`MIN_4H_ROWS`）。
+
+    🔴 为什么实盘要单独一层（2026-11-05，K 线换源）：magic 引擎喂给策略的明明是 15m bars，
+       但策略先把它们重采样成 4h 再按 **4h 行号**写门槛（`rn >= 2400`）。只看"15m 根数"
+       会把 10 天当成"够"，实际 4h 只有 600 行 ⇒ 腿静默关闭。所有**实盘侧**判据
+       （引擎 `run_round` / 部署 G1·G4 / preflight P6 / selfcheck C9）必须走这同一处，
+       否则"引擎拒跑"与"闸门判绿"会互相矛盾。
+
+    纯研究/回测路径不要用它（那边窗口由回测自己按 `bars_warmup_bars` 决定）。
+    """
+    return window_need(interval, warmup_bars=warmup_bars, bucket_4h=bucket_4h,
+                       min_4h_rows=min_4h_rows)
+
+
+# ────────────────────────── 缓存**数据源**标记（2026-11-05 换源） ──────────────────────────
+#
+# 为什么必须有（这是换源最容易出事的一处）：`bars_cache_15m.parquet` 是**滚动**缓存，
+# 换源前里面装的是 **testnet** K 线（成交额单侧虚高 6.6×~1243×，价格也差），而 `merge()`
+# 是"新覆盖旧" —— 换源后第一轮只覆盖最近 1500 根，**更老的那几万根还是 testnet 的**
+# ⇒ 策略在"混合序列"上算 qv20 / ma / 布林带 ⇒ 目标与回测照样对不上，而且任何日志都看不出来。
+# 处置：缓存文件旁挂一份 `<缓存名>.source.json`，写清它装的是哪个市场的 bars；
+# `read_window(source=…)` 发现标记不同/缺失 ⇒ **fail-closed 拒跑**（宁可这一轮不交易）。
+
+#: 数据源标记文件名后缀（与 parquet 同目录）
+SOURCE_META_SUFFIX = ".source.json"
+
+
+def source_meta_path(path: Any) -> Path:
+    """缓存文件 → 它的数据源标记文件路径（`bars_cache_15m.parquet` → `…parquet.source.json`）。"""
+    return Path(str(path) + SOURCE_META_SUFFIX)
+
+
+def read_source(path: Any) -> dict:
+    """读数据源标记；**读不到/坏了 ⇒ `{}`**（不抛 —— 判它合不合规是 `check_source` 的事）。"""
+    try:
+        obj = json.loads(source_meta_path(path).read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_source(path: Any, source: str, *, interval: str | None = None, **extra: Any) -> None:
+    """写数据源标记（原子；坏不了缓存本体）。"""
+    p = source_meta_path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    obj = {"source": str(source), "interval": (str(interval) if interval else None),
+           "written_ms": int(time.time() * 1000), "schema": 1, **extra}
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def check_source(path: Any, source: str) -> dict:
+    """**断言缓存装的就是 `source` 的 bars**；不同 / 无标记 ⇒ `BarsCacheError`（fail-closed）。
+
+    * 标记一致 ⇒ 返回标记；
+    * 标记是别的市场（换源后的第一轮就是这种）⇒ 拒绝 —— 混源序列会静默改变信号；
+    * **没有标记**（换源前写的老缓存）⇒ 也拒绝：拿不到证据就不能假设它同源
+      （部署动作里必须"移走老缓存 + 用新源 seed 一遍"，见交付的部署清单）。
+    """
+    src = str(source or "").strip()
+    if not src:
+        raise BarsCacheError("check_source 需要显式 source（拒绝用空值绕过同源检查）")
+    tag = read_source(path)
+    got = str(tag.get("source") or "").strip()
+    if got == src:
+        return tag
+    if not got:
+        raise BarsCacheError(
+            f"bars 缓存没有数据源标记：{source_meta_path(path)}"
+            f"（当前要 {src!r} 的 bars）⇒ 拒绝出窗（无法证明缓存与取数源同源；"
+            f"请先移走老缓存并用新源重新 seed）")
+    raise BarsCacheError(
+        f"bars 缓存的数据源是 {got!r}，而本轮取数源是 {src!r} ⇒ 拒绝出窗"
+        f"（混源序列会让信号静默偏离回测；请重新用 {src!r} seed 一遍）")
 
 
 # ────────────────────────────── 路径 / 时间小工具 ──────────────────────────────
@@ -398,7 +499,7 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
           keep_days: int = KEEP_DAYS, now_ms: int | None = None,
           interval: str = "5m", bar_ms: int | None = None,
           need: dict | None = None, warmup_bars: int | None = None,
-          bucket_4h: bool | None = None) -> dict:
+          bucket_4h: bool | None = None, source: str | None = None) -> dict:
     """把本轮 klines 合进缓存并落盘；返回**统计字典**（含 `ok`）。
 
     * `(ts_code,time)` 去重、**新覆盖旧**；
@@ -407,7 +508,9 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
       `need` 要的历史比 `keep_days` 长时**自动放大保留窗口**（否则"要 210 根日线、只留 21 根"
       这种自相矛盾的配置会永远判红，且看起来像数据问题）；
     * `symbols` 给了 ⇒ 顺手把**已不在池子里**的标的清掉（标的换掉/退市时不会
-      留下一条永远滞后的旧数据把 `lag_bars` 拖红）。
+      留下一条永远滞后的旧数据把 `lag_bars` 拖红）；
+    * `source` 给了 ⇒ ① 缓存里若标着**别的数据源**（换源场景），老行**整份丢弃**
+      （不丢 = 新旧混源，信号静默偏离回测，见 `check_source`）；② 落盘后写标记。
     """
     import pandas as pd                                  # noqa: PLC0415
 
@@ -425,6 +528,16 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
     keep_days = max(int(keep_days), int(math.ceil(int(nd["min_bars"]) * bms / MS_PER_DAY)))
 
     old = load(p, bar_ms=bms) if p.exists() else _empty()
+    dropped_foreign = 0
+    if source:
+        tag = read_source(p)
+        got = str(tag.get("source") or "").strip()
+        # 🔴 标记**不同**或**缺失**都算异源（2026-11-05）：缺标记的老缓存正是"换源前写的 testnet 缓存"，
+        #    若只覆盖最近 1500 根就给它盖个"live"的戳 ⇒ 新旧混源、而且从此看起来合规。
+        #    宁可这一轮把老行整份丢掉（⇒ 覆盖不足 ⇒ fail-closed，等 seed 补满），也不许混着算信号。
+        if got != str(source):
+            dropped_foreign = int(len(old))
+            old = _empty()
     df = pd.concat([old, add], ignore_index=True) if len(add) else old
     if len(df) == 0:                                     # 空 + 空 ⇒ 不建文件
         return _stats_of(df, now_ms=now, need=nd, path=p)
@@ -443,6 +556,9 @@ def merge(new_df: Any, *, path: Any = None, state_dir: Any = None,
     df = df.sort_values(["ts_code", "time"], kind="stable").reset_index(drop=True)
 
     _write_atomic(df, p)
+    if source:
+        _write_source(p, str(source), interval=str(nd["interval"]),
+                      rows=int(len(df)), dropped_foreign_rows=int(dropped_foreign))
     return _stats_of(df, now_ms=now, need=nd, path=p)
 
 
@@ -521,12 +637,17 @@ def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None) -> dict:
     res: dict[str, Any] = {"ok": False, "symbols": 0, "rows": int(len(df) if df is not None else 0),
                            "bars_median": 0, "bars_min": 0,
                            "buckets_4h_median": 0.0, "buckets_4h_min": 0.0,
+                           "rows_4h_min": 0,
                            "lag_bars": MAX_LAG_BARS + 1,
                            "interval": str(need["interval"]), "criterion": str(need["criterion"]),
                            "need_bars": int(need["min_bars"]), "need_source": need["source"],
+                           "min_4h_rows": int(need.get("min_4h_rows") or 0),
                            "detail": ""}
     if path is not None:
         res["path"] = str(path)
+        tag = read_source(path)
+        if tag.get("source"):
+            res["source"] = str(tag["source"])
     if df is None or len(df) == 0:
         res["detail"] = "缓存为空（无任何 bar）"
         return res
@@ -541,6 +662,11 @@ def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None) -> dict:
     res["symbols"] = int(len(bars))
     res["bars_median"] = int(bars.median())
     res["bars_min"] = int(bars.min())
+    # 「4h 行数」= 每只标的有多少个**不同的** 4h 桶（完整与否都算）——
+    # 这正是策略 `b4` 重采样后 `row_number()` 能到的最大行号（2026-11-05 换源加）。
+    if bms <= MS_PER_4H and MS_PER_4H % bms == 0:
+        _b4 = df.assign(_b=df["time"].dt.floor("4h")).groupby("ts_code")["_b"].nunique()
+        res["rows_4h_min"] = int(_b4.min()) if len(_b4) else 0
     if need.get("bucket_4h"):
         res["buckets_4h_median"] = round(float(cnt.median()) if len(cnt) else 0.0, 2)
         res["buckets_4h_min"] = round(float(cnt.min()) if len(cnt) else 0.0, 2)
@@ -610,7 +736,8 @@ def read_window(path: Any = None, *, state_dir: Any = None,
                 symbols: Sequence[str] | None = None, now_ms: int | None = None,
                 min_buckets: int | None = None, interval: str = "5m",
                 bar_ms: int | None = None, need: dict | None = None,
-                warmup_bars: int | None = None, bucket_4h: bool | None = None) -> Any:
+                warmup_bars: int | None = None, bucket_4h: bool | None = None,
+                source: str | None = None) -> Any:
     """取出喂给 `targets_from_bars()` 的窗口；**覆盖不足 ⇒ `BarsCacheError`**（fail-closed）。
 
     * 只返回**已收盘** bar；
@@ -619,6 +746,8 @@ def read_window(path: Any = None, *, state_dir: Any = None,
       其它周期 ⇒ bar 根数 ≥ `min_bars`；
     * 返回整段缓存（默认 21 天）而不是"刚好够判据"：策略的 `UNBOUNDED PRECEDING`
       状态量（`up_t` / `dn_trig_t`）越长越接近回测长窗口语义。
+    * `source` 给了 ⇒ 先断言缓存装的就是这个数据源的 bars（`check_source`），
+      不同源/无标记 ⇒ **拒绝出窗**（换源后最危险的是"新数据盖旧数据"的混源窗口）。
     """
     nd = _need_from(need, interval=interval, bar_ms=bar_ms, warmup_bars=warmup_bars,
                     bucket_4h=bucket_4h)
@@ -630,6 +759,8 @@ def read_window(path: Any = None, *, state_dir: Any = None,
     bms = int(nd["bar_ms"])
     p = Path(path) if path else cache_path(state_dir, nd["interval"])
     now = int(now_ms if now_ms is not None else time.time() * 1000)
+    if source:
+        check_source(p, source)                           # fail-closed：混源窗口一律不喂策略
     df = load(p, bar_ms=bms)
     if symbols is not None:
         keep = [str(s) for s in symbols]
@@ -718,7 +849,8 @@ def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: An
          page_limit: int = PAGE_LIMIT_MAX, time_limit_s: float | None = DEFAULT_SEED_TIME_LIMIT_S,
          max_pages_per_symbol: int | None = None, save_every: int = 5,
          progress: bool = False, need: dict | None = None,
-         bucket_4h: bool | None = None, warmup_bars: int | None = None) -> dict:
+         bucket_4h: bool | None = None, warmup_bars: int | None = None,
+         source: str | None = None) -> dict:
     """冷启动/尾部补齐：**只补缓存里缺的区间**，按页前进（`startTime`+`endTime`+`limit`）。
 
     请求**一律**走 `binance_um.UmClient._request`（复用代理/令牌桶/预算/重试/封禁退避）。
@@ -763,7 +895,7 @@ def seed(client, spec_symbols: Sequence[str], *, path: Any = None, state_dir: An
         df = _klines_df(buf, now_ms=now)
         buf = {}
         if len(df):
-            merge(df, path=p, keep_days=days, now_ms=now, need=nd)
+            merge(df, path=p, keep_days=days, now_ms=now, need=nd, source=source)
 
     for i, sym in enumerate(syms):
         if stop:
@@ -849,19 +981,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--state", default=None, help="state 目录（缺省 = ADATA_STATE_DIR）")
     ap.add_argument("--interval", default="5m", help="周期（1m/5m/…/4h/1d；缺省 5m）")
     ap.add_argument("--days", type=int, default=KEEP_DAYS, help="seed 补多少天")
-    ap.add_argument("--env", default="testnet", help="testnet | live")
+    ap.add_argument("--env", default=None,
+                    help="取数环境 testnet | live（缺省 = `ADATA_BARS_ENV`，即 live=主网）")
     ap.add_argument("--symbols", default="", help="逗号分隔；缺省从策略文件读 universe")
     ap.add_argument("--strategy", default=None, help="策略文件（缺省 = 当前生产的 magic 策略）")
     ap.add_argument("--time-limit", type=float, default=None, help="seed 墙钟上限秒（缺省不限）")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
+    # 🔴 观测也走**实盘口径**（2026-11-05 换源）：否则 `stats` 报"够"、引擎判"不够"（4h 行数下限）。
+    nd = need_for_live(a.interval)
     p = cache_path(a.state, a.interval)
     if a.cmd == "path":
         print(str(p))
         return 0
     if a.cmd == "stats":
-        st = stats(p, interval=a.interval)
+        st = stats(p, interval=a.interval, need=nd)
         if a.json:
             print(json.dumps(st, ensure_ascii=False))
         else:
@@ -890,10 +1025,18 @@ def main(argv: list[str] | None = None) -> int:
         spec = load_spec(strat)
         syms = spec["symbols"]
         strat = spec["path"]
-    client = UmClient(env=a.env, recv_window_ms=60_000, budget_s=1800.0, bucket=make_bucket())
+    # 🔴 `--env` 缺省跟**取数源**走（`ADATA_BARS_ENV`，缺省 live=主网），不是写死 testnet：
+    #    2026-11-05 换源后 K 线必须来自主网，而 seed 又是"部署后补满缓存"的那条命令 ——
+    #    缺省写 testnet 会把 38,400 根**测试网** bar 灌进缓存，且带 testnet 标记 ⇒ 引擎拒跑。
+    from .magic import bars_env as _bars_env             # noqa: PLC0415  与引擎同一处定义
+
+    env_src = a.env or _bars_env()
+    client = UmClient(env=env_src, api_key="", api_secret="",
+                      recv_window_ms=60_000, budget_s=1800.0, bucket=make_bucket())
     res = seed(client, syms, path=p, days=a.days, interval=a.interval,
-               time_limit_s=a.time_limit, progress=not a.json)
+               time_limit_s=a.time_limit, progress=not a.json, need=nd, source=env_src)
     res["strategy"] = strat
+    res["source"] = env_src
     if a.json:
         print(json.dumps(res, ensure_ascii=False, default=str))
     else:

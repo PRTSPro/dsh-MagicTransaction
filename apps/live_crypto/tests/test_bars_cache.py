@@ -344,6 +344,10 @@ class FakeEngineClient:
         self.now_ms = now_ms
         self.symbols = list(symbols)
         self.eq = addr
+        #: 与真 `UmClient` 同名的属性（2026-11-05 换源后 `run_round` 会把 base_url 记进轮明细
+        #   —— fake 必须镜像真实接口，否则等于"假绿"）
+        self.base_url = "https://testnet.binancefuture.com"
+        self.has_credentials = True
         self.klines_calls: list[dict] = []
         #: True ⇒ **分页** klines（带 startTime，只有 `bars_cache.seed` 这么问）全部失败，
         #: 用来构造"缓存补不满"的冷启动场景；本轮 `fetch_bars`（无 startTime）不受影响。

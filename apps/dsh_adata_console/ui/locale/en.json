@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "A-data console (UI)",
+    "description": "Adds a 仪表台 session view tab (same row as 对话/轨迹) rendering the strategy research page: strategy list / version chain / backtest detail and charts / canvas."
+  }
+}

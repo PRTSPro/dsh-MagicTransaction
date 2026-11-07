@@ -1,0 +1,36 @@
+{
+  "name": "@local/dsh-adata-console-ui",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Client half of @local/dsh-adata-console: a 仪表台 session view tab (same row as 对话/轨迹) rendering the strategy research page (strategy list / version chain / backtest detail + charts / canvas).",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/zh.json",
+    "locale/en.json",
+    "README.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
+    }
+  }
+}

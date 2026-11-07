@@ -415,8 +415,14 @@ def load_spec(strategy_path: str | None = None, *,
 
 def fetch_bars(client: UmClient, symbols: list[str], interval: str,
                limit: int = 260, now_ms: int | None = None,
-               workers: int = 8) -> tuple[dict[str, list[dict]], dict]:
+               workers: int = 8, signed: bool = True) -> tuple[dict[str, list[dict]], dict]:
     """拉每只标的的最近 K 线，**只保留已收盘的 bar**（`close_time ≤ now`）。
+
+    `signed`（2026-11-05，K 线换源）：`klines` 是**公开端点**，不必签名。缺省 `True` =
+    保持存量行为（testnet 生产用同一把 key 签名，行为逐位不变）；**取数源换到主网时必须传
+    `signed=False`** —— 环境里配的 `BINANCE_API_KEY` 是 testnet 的，拿它签主网的请求必然被拒
+    （本地无 key 时则是 `UmConfigError: 缺少 API key`，2026-11-05 实测）。
+    `magic.run_round` 的 bars 客户端固定 keyless + `signed=False`（见 `magic._bars_client`）。
 
     ## 为什么要并发（2026-10-24 线上实测）
 
@@ -439,7 +445,8 @@ def fetch_bars(client: UmClient, symbols: list[str], interval: str,
             try:
                 rows = client._request("GET", "/fapi/v1/klines",      # noqa: SLF001
                                        [("symbol", s), ("interval", interval),
-                                        ("limit", limit)])
+                                        ("limit", limit)],
+                                       signed=signed)
                 return s, rows, None
             except Exception as e:                                 # noqa: BLE001
                 last = e
