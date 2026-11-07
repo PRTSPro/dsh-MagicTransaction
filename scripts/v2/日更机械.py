@@ -784,6 +784,82 @@ def classify_busy(tail, rc) -> bool:
     return not re.search(r"failed=([1-9]\d*)", t)
 
 
+#: 「被**门禁单例锁**挡下、一个域都没跑」的机器可读标记（2026-11-08；`门禁.py` rc=4 的两句原文）。
+#: ⚠️ 只配合 `rc == 4` 使用：门禁的契约是"被挡 ⇒ 返回 RC_PARTIAL(4)、绝不返回 0"。
+LOCK_BLOCKED_MARKERS = (
+    "已有门禁在跑",       # 门禁.py：被挡下的第一行（含持有者 PID 与 argv）
+    "未执行任何域",       # 门禁.py：等锁超时那行（`--wait-lock` 用尽）与 JSON 口径
+)
+
+
+def classify_lock_blocked(tail, rc) -> bool:
+    """这一步是不是**撞上门禁单例锁、连一个域都没跑**？→ True = 锁占用（不是失败、也不是跑过）。
+
+    🔴 为什么需要它（老板 2026-11-08 05:4x 实测，`机械_rawbackfill_20261108-033003.json`）：
+    `b4`（`门禁.py --full --yes`）在 03:30 起跑时撞上别的会话的 `门禁.py --affect` ⇒ **0.3 秒**
+    返回 rc=4。旧的 `state = "fail"` + `summarize()` 把它归进 `failed` ⇒ 台账写
+    `failed=['b1','b4']`、verdict=FAIL，**与"门禁真跑完、有域红了"长得一模一样** ——
+    而那一晚 **77 个域一个都没跑**（门禁 `--status` 自述窗口内被挡下 173 次）。
+    `rc=4` 本身没错（不返回 0、不冒充绿），错的是**记账把它当成了"跑过"**。
+
+    判定规则（**从严，宁可判 FAIL 也不许吞真失败**）：
+      · `rc` 必须**恰好 4**（门禁的"未执行"契约；别的 rc 一律不认 —— 认错方向会把真失败洗成锁）；
+      · 尾部必须出现门禁自己的原话（`LOCK_BLOCKED_MARKERS`）—— 不靠"用时 0.3s"这类推断
+        （短跑门禁真实存在：`--only` 单域也是秒级，不能拿时长当判据）；
+      · 非关键步才享受本分类（关键步被挡 = 整轮 FAIL，由调用方保证）。
+
+    ⚠️ **这是语义拆分不是放宽**：`skipped_locked` 既**不是** PASS（整轮 verdict 落 `SKIP(busy)`）
+    ，也**不进** `failed`（它不是"判据红了"），**rc 仍非 0**（`exit_code()` 的 busy 分支 = 1）。
+    判据 = `--self-test` ㉗a~㉗c（含"别的脚本的 rc=4 不许认成锁"的负例）+ ㉗d（不许记 PASS）。
+    """
+    if rc != 4:
+        return False
+    t = str(tail or "")
+    return any(m in t for m in LOCK_BLOCKED_MARKERS)
+
+
+def classify_lock_info(tail, rc) -> dict:
+    """撞门禁单例锁 ⇒ 返回台账用的**结构化明细** `{holder_pid, holder_age, holder_argv, waited_s}`；
+    不是锁 ⇒ `{}`（空 dict = 假值，调用方据此判"正常路径"）。
+
+    为什么要解析而不是只记一句话：事后要回答**"是谁挡的、挡了多久、我等了多久"** ——
+    2026-11-08 那次只留了 `rc=4 / el=0.3s`，要靠人去翻 `门禁.py --status` 才知道
+    "是被 PID 31388 的 `--affect` 挡的、持锁 9 分钟"。解析失败**不影响判定**
+    （`classify_lock_blocked` 只看 rc 与标记），明细缺项就留 None。
+    """
+    if not classify_lock_blocked(tail, rc):
+        return {}
+    t = str(tail or "")
+    info = {"holder_pid": None, "holder_age": None, "holder_argv": None, "waited_s": None}
+    m = re.search(r"已有门禁在跑：PID\s*(-?\d+)", t)
+    if m:
+        info["holder_pid"] = int(m.group(1))
+    m = re.search(r"已有门禁在跑：PID\s*-?\d+（([^）]*)）", t)
+    if m:
+        info["holder_age"] = m.group(1).strip()
+    m = re.search(r"argv=(.+)", t)
+    if m:
+        info["holder_argv"] = m.group(1).strip().splitlines()[0][:300]
+    m = re.search(r"等了\s*([0-9.]+)s", t)
+    if m:
+        try:
+            info["waited_s"] = float(m.group(1))
+        except ValueError:
+            info["waited_s"] = None
+    return info
+
+
+def _step_is_lock_blocked(s) -> bool:
+    """台账里的这一步是否"被门禁锁挡下"—— **`state` 优先（新台账），旧台账靠尾部文字重判**。
+
+    `--status`/复盘读的是**历史**台账：2026-11-08 那份写的是 `state=fail`（旧口径），
+    这里按新口径重判，所以"那晚门禁没跑"在 `--status` 里**当天就能看见**，不必等新台账。
+    """
+    if str(s.get("state") or "") == "skipped_locked":
+        return True
+    return classify_lock_blocked(_step_tail(s), s.get("rc"))
+
+
 def _step_is_pending(s, rc) -> bool:
     """这一步算不算「没跑完」—— **预计算的 `pending` 优先，但任何可得的 blocker 一律否决**。
 
@@ -882,6 +958,10 @@ def summarize(results: list) -> tuple[str, list, list, list, list]:
       · `rc is None`（`--skip` 人工跳过）  → 不计失败
       · 🆕 **`rc != 0` 但脚本自陈"没跑完"**（见 `classify_pending`）→ 记 `pending`：**不进 failed_any**，
         整轮 verdict 记 **`PARTIAL`**（**不是 PASS**，台账里可见；若同时还有真失败 ⇒ 仍 FAIL）。
+      · 🆕 **`rc == 4` 且是"门禁单例锁占用"**（见 `classify_lock_blocked`）→ 记 `busy`：
+        **不进 failed_any**（它一个域都没跑，谈不上"判据红了"），verdict 落 `SKIP(busy)`
+        （**不是 PASS**），`exit_code()` 仍非 0。台账另记 `locked` 列表 + 该步
+        `state=skipped_locked` + `note`「单例锁占用（PID=…）⇒ 未执行任何域」。
     `failed_any` 决定**整轮退出码**（0 = 全成功；1 = 有任一失败或没跑完）；
     `failed_critical` 仅用于报告"有没有关键步失败"。**缺省 rc=0 才算成功，这条不许放宽**。
     """
@@ -892,6 +972,12 @@ def summarize(results: list) -> tuple[str, list, list, list, list]:
             continue
         if rc == 0:
             ok.append(s["id"])
+        elif not bool(s.get("critical")) and _step_is_lock_blocked(s):
+            # 🆕 2026-11-08：**撞门禁单例锁**（`门禁.py` rc=4「未执行任何域」）⇒ 记 busy。
+            #    与"撞上别的写方"同族：**没轮到**，不是判据红了。必须先于 pending 判（两者都 rc≠0，
+            #    但"没跑"比"没跑完"更彻底）；也先于 fail（否则整晚 77 域没跑会被读成"跑过且红"）。
+            #    ⚠️ 不是放宽：verdict 落 `SKIP(busy)`（非 PASS）、`exit_code()` 的 busy 分支仍 rc=1。
+            busy.append(s["id"])
         elif not bool(s.get("critical")) and classify_busy(_step_tail(s), rc):
             # 🔴 **撞锁优先于"没跑完"**（2026-10-17 修：实现与下面 verdict 段的注释相反，属真缺陷）：
             #    实测 15:00 那轮 c1 —— 它一边打了 `⏱ …剩余未跑`（预算耗尽，pending 标记），
@@ -2174,6 +2260,29 @@ GATE_FULL_P95_S = 2733.3     # 实测整轮墙钟 p95（n=4 ⇒ 最大；另有�
 GATE_BUDGET_S = int(GATE_FULL_P95_S * 1.2 + 59.99) // 60 * 60                   # = 3300
 GATE_OLD_BUDGET_S = 2400     # 旧值（只用来算"长跑相位的上限被抬高了多少"）
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 🔴 2026-11-08：**b4 遇门禁单例锁不再静默放弃**（`--wait-lock 420`）
+#
+# 现场（老板 2026-11-08 05:4x 实测，`_state\日更\机械_rawbackfill_20261108-033003.json`）：
+#   b4 = `门禁.py --full --yes`，03:30 起跑时恰有别的会话在跑 `门禁.py --affect`
+#   （03:39 一次、03:5x 一次、还有一次持锁 4 分钟以上）⇒ b4 **0.3 秒**返回 rc=4 就收场。
+#   台账写的是 `failed=['b1','b4']`、`state=fail` ⇒ **读的人以为"门禁跑过且红了"**；
+#   真相是那晚 **77 个域一个都没跑**（`门禁.py --status` 自述窗口内被挡下 173 次）。
+#   `rc=4` 的语义本来就是"没跑、也不是失败"，问题不是记错，是**没人等它**。
+#
+# 口径（2026-11-08 改；**不放宽任何判据**）：
+#   · b4 argv 追加 `--wait-lock GATE_LOCK_WAIT_S`（420s = 门禁侧 60/120/240 退避，总等待 ≤8 分钟）；
+#     **等待期间不持锁、不跑任何域** ⇒ B0 的单写者语义原样保留；
+#   · 等不到 ⇒ 门禁仍 rc=4，但 b4 在台账里记 `state=skipped_locked`（**不进 `failed`**）+
+#     `lock_blocked{holder_pid,…}` + `note`「单例锁占用（PID=…）⇒ 未执行任何域」；
+#     整轮 verdict 落 `SKIP(busy)`（与"撞锁没轮到"同族：**不是 PASS、rc 仍非 0**）；
+#   · 步超时 = `GATE_BUDGET_S + GATE_LOCK_WAIT_S`（3300+420=3720s）：**等锁不许挤掉跑域的预算**
+#     （否则等到锁后只剩 2880s，而 11-06 实测整轮 3224.1s 会被砍）。
+#   ⚠️ 代价（必须一起算）：`rawbackfill` 最坏墙钟 +420s ⇒ 见 `RAW_BACKFILL_CEILING_S`。
+#   判据 = `--self-test` ㉕f（argv 里必须在场且值一致、超时必须含等锁预算）+ ㉗a~㉗e（记账口径）。
+# ══════════════════════════════════════════════════════════════════════════════
+GATE_LOCK_WAIT_S = 420       # = `门禁.py::LOCK_WAIT_PLAN` 之和（60+120+240），≤8 分钟
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 🔴 2026-11-05（**DEF-20261103-18**）：**锁等待预算按相位分级**（原为全局常量 2400s 一刀切）
@@ -2199,12 +2308,14 @@ GATE_OLD_BUDGET_S = 2400     # 旧值（只用来算"长跑相位的上限被抬
 #     `cryptonight` 2402.3 / 2412.8s（10-21 / 10-22）。
 #   · 那个 4517.1s 是**下界**：该轮 b4 被 2400s 杀掉。b4 预算改 3300s 后，按实测 p95 2733.3s
 #     算 ⇒ 阻塞方上限 = 4517.1 + (2733.3 − 2400) = **4850.4s**（`RAW_BACKFILL_CEILING_S`）。
+#     🆕 2026-11-08：b4 再加 `--wait-lock 420`（等门禁单例锁）⇒ b4 步超时 3720s
+#     ⇒ 阻塞上限重算 = 4517.1 + (3720 − 2400) = **5837.1s** ⇒ 主链等待预算 5880 → **7020s**。
 #
 # 分级（判据 = `--self-test` ㉖；把任何一条改回 2400 即红）：
 #   · **主链**（ashare 键的 4 个 phase：`main`/`ingest`/`derive`/`pools`）⇒ `MAIN_CHAIN_WAIT_S`
-#     = ceil(4850.4 × 1.2 / 60) × 60 = **5880s**：> 改后阻塞上限 × 1.2，也 > 缺陷单要求的
-#     "≥3000s 长跑相位"。代价 = 最坏多等 98 分钟（17:00 起 ⇒ 18:38 开跑，当晚仍收尾：
-#     ingest 实测一轮 2531.9s ⇒ 约 19:20 完）；收益 = 不再出现"当天数据全缺且**没有第二次机会**"。
+#     = ceil(5837.1 × 1.2 / 60) × 60 = **7020s**：> 改后阻塞上限 × 1.2，也 > 缺陷单要求的
+#     "≥3000s 长跑相位"。代价 = 最坏多等 117 分钟（17:00 起 ⇒ 18:57 开跑，当晚仍收尾：
+#     ingest 实测一轮 2531.9s ⇒ 约 19:40 完）；收益 = 不再出现"当天数据全缺且**没有第二次机会**"。
 #   · `crypto`（每小时一轮，错过只晚一小时）⇒ `CRYPTO_LOCK_WAIT_S`（240s，2026-10-27 已定）。
 #   · 其余（`rawbackfill`/`futures`/`research`/`cryptonight`/`cryptobatch`）⇒ 保持 2400s：
 #     它们**没有**实测饿死记录；且 `cryptonight`/`cryptobatch` 的执行窗口已被 ⑬h/⑬f 的
@@ -2213,9 +2324,14 @@ GATE_OLD_BUDGET_S = 2400     # 旧值（只用来算"长跑相位的上限被抬
 # ══════════════════════════════════════════════════════════════════════════════
 RAW_BACKFILL_WALL_MAX_S = 4517.1     # 实测最大墙钟（`机械_rawbackfill_20261104-033002.json`）
 RAW_BACKFILL_WALL_P50_S = 3402.0     # 实测中位墙钟（n=21）
-#: 改后阻塞上限 = 实测最大 + b4 预算带来的实际增量（p95 − 旧 2400）⇒ 4850.4s
-RAW_BACKFILL_CEILING_S = round(RAW_BACKFILL_WALL_MAX_S + (GATE_FULL_P95_S - GATE_OLD_BUDGET_S), 1)
-MAIN_CHAIN_WAIT_S = int(RAW_BACKFILL_CEILING_S * 1.2 + 59.99) // 60 * 60         # = 5880
+#: 改后阻塞上限 = 实测最大 + b4 预算带来的实际增量（**2026-11-08 起 = 新 b4 预算 − 旧 2400**）
+#:   新 b4 预算 = `GATE_BUDGET_S`(3300) + `GATE_LOCK_WAIT_S`(420) = 3720 ⇒ 上限
+#:   = 4517.1 + (3720 − 2400) = **5837.1s**（旧值 4850.4）。
+#:   ⚠️ 用 `GATE_BUDGET_S`（按 p95×1.2 向上取整）而不是裸 p95 2733.3 —— 更保守一点不吃亏：
+#:      它才是 b4 真能跑到的墙钟；用裸 p95 会系统性低估阻塞方（见本段 §"不许按每域 p50 之和定"）。
+RAW_BACKFILL_CEILING_S = round(
+    RAW_BACKFILL_WALL_MAX_S + (GATE_BUDGET_S + GATE_LOCK_WAIT_S - GATE_OLD_BUDGET_S), 1)
+MAIN_CHAIN_WAIT_S = int(RAW_BACKFILL_CEILING_S * 1.2 + 59.99) // 60 * 60         # = 7020
 PHASE_WAIT_S = {
     "main": MAIN_CHAIN_WAIT_S,       # 手工两族全跑（补链/排障/演练）
     "ingest": MAIN_CHAIN_WAIT_S,     # 17:00 盘后拉取族 —— 当天唯一一次
@@ -3111,8 +3227,14 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
             #   p95 2733.3s × 1.2 向上取整到分钟）**。原 2400s **低于实测 p50（2541.4s）** ⇒
             #   11-03 / 11-04 两晚 rc=124、elapsed 打满 2400.0s（后半程的域一个都没跑）。
             #   ⚠️ **不许**改成 `--dev`/跳域来"解决超时"——那是假绿；档位仍由 ㉕b 钉死全量。
-            ("b4", "全项目门禁（收尾判据）", Q("门禁.py") + ["--full", "--yes"], ["b3"], False,
-             GATE_BUDGET_S),
+            # 🔴 2026-11-08：加 `--wait-lock GATE_LOCK_WAIT_S`（420s）。现场：03:30 起跑时恰有
+            #   别的会话在跑 `门禁.py --affect` ⇒ b4 **0.3 秒** rc=4 收场，台账 `failed=['b1','b4']`
+            #   把"一个域都没跑"记成"跑过且红"。等锁机制见 `GATE_LOCK_WAIT_S` 段注释；
+            #   步超时同步改成 `GATE_BUDGET_S + GATE_LOCK_WAIT_S`（**等锁不许挤掉跑域的预算**：
+            #   否则等到锁只剩 2880s，而 11-06 实测整轮 3224.1s 会被砍成 rc=124）。判据 = ㉕f。
+            ("b4", "全项目门禁（收尾判据）",
+             Q("门禁.py") + ["--full", "--yes", "--wait-lock", str(GATE_LOCK_WAIT_S)],
+             ["b3"], False, GATE_BUDGET_S + GATE_LOCK_WAIT_S),
         ]
     if phase == "pools":
         return [
@@ -4542,6 +4664,19 @@ def _selftest() -> int:
         "--full" in _rst["b4"][2] and "--yes" in _rst["b4"][2]
         and not any(f in _rst["b4"][2] for f in ("--dev", "--sec", "--fast", "--only")),
         f"b4 argv={_rst['b4'][2][-4:]}")
+    # ㉕f（2026-11-08）**b4 必须带等锁预算，且等锁不许挤掉跑域预算**
+    #   负例：把 `--wait-lock` 从 argv 里摘掉 ⇒ "遇锁立刻 rc=4 收场"复活（11-08 那个坑）⇒ 红；
+    #        把步超时改回 `GATE_BUDGET_S`（3300）⇒ 等到锁后只剩 2880s（< 11-06 实测 3224.1s）⇒ 红。
+    _b4argv = _rst["b4"][2]
+    _wl = (_b4argv[_b4argv.index("--wait-lock") + 1]
+           if "--wait-lock" in _b4argv and _b4argv.index("--wait-lock") + 1 < len(_b4argv) else None)
+    chk(f"㉕f b4 带 `--wait-lock {GATE_LOCK_WAIT_S}`（缺了 = 遇锁 0.3s 收场、整晚 0 域）",
+        _wl is not None and str(_wl) == str(GATE_LOCK_WAIT_S), f"--wait-lock={_wl}")
+    chk(f"㉕f' 等锁预算有界（{GATE_LOCK_WAIT_S}s ≤ 8 分钟）且 > 0（0 = 又变成不等）",
+        0 < GATE_LOCK_WAIT_S <= 480, GATE_LOCK_WAIT_S)
+    chk(f"㉕f'' b4 步超时 ≥ 跑域预算 + 等锁预算（{_b4_tmo}s ≥ {GATE_BUDGET_S}+"
+        f"{GATE_LOCK_WAIT_S}）：否则等到锁也没时间跑完",
+        _b4_tmo >= GATE_BUDGET_S + GATE_LOCK_WAIT_S, f"b4 timeout={_b4_tmo}s")
     # ㉕c/㉕d/㉕e 超时后要能说出"跑到第几域"（合成日志夹具，**不读产线 logs**）
     _gtmp = Path(tempfile.mkdtemp(prefix="mech_gate_"))
     try:
@@ -4610,6 +4745,54 @@ def _selftest() -> int:
         f"（17:00 起 ⇒ 次日 05:00 前收工；超了说明等待预算已经加到荒谬）",
         phase_wait_budget("ingest") + _sum_ing <= 12 * 3600,
         f"{phase_wait_budget('ingest')} + {_sum_ing} = {phase_wait_budget('ingest') + _sum_ing}s")
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ㉗ 「撞门禁单例锁」既不是失败、也不是跑过（**2026-11-08**；老板 05:4x 现场）
+    #   病灶：`rawbackfill` 的 b4（全项目门禁）在 03:30 撞上别的会话的 `--affect` ⇒ 0.3s rc=4
+    #   ⇒ 台账 `failed=['b1','b4']` / `state=fail` ⇒ **与"跑过且域红"同形**，而实际 **77 域一个没跑**。
+    #   这组就是"能变红的回归"：谁能把 rc=4 记回 `fail`（或把整轮记成 PASS）⇒ ㉗d 立刻红；
+    #   谁能把"任何 rc=4"都当锁 ⇒ ㉗b 红；谁能把带同样文字的 rc=1/rc=0 也当锁 ⇒ ㉗c 红。
+    # ══════════════════════════════════════════════════════════════════════════
+    # 真实现场（**原文照抄** `机械_rawbackfill_20261108-033003.json` 的 b4 tail）
+    _lk_real = "\n".join([
+        "全量档：已确认（--yes）",
+        "⋯ 已有门禁在跑：PID 31388（已跑 9 分钟） argv=--affect scripts/v2/落地/ETF日更.py",
+        "   —— 本轮**不执行**（rc=4：不是失败，也不是成功）。",
+    ])
+    _lk_info = classify_lock_info(_lk_real, 4)
+    chk("㉗a 真实现场（rc=4 + 门禁原话）⇒ 判「锁挡下」，且解析出持有者 PID（不是只记一句人话）",
+        classify_lock_blocked(_lk_real, 4) is True
+        and _lk_info.get("holder_pid") == 31388
+        and "已跑 9 分钟" in str(_lk_info.get("holder_age")),
+        (_lk_info.get("holder_pid"), _lk_info.get("holder_age")))
+    chk("㉗b 负例：**别的脚本**的 rc=4（没有门禁原话）⇒ 不算锁（不许把任何 rc=4 都当锁）",
+        classify_lock_blocked("加密日更：未跑完（预算耗尽）", 4) is False
+        and classify_lock_info("加密日更：未跑完（预算耗尽）", 4) == {}, "无标记")
+    chk("㉗c 负例：同样文字但 rc=1 / rc=0 ⇒ 不算锁（防把真失败洗成「没跑」）",
+        classify_lock_blocked(_lk_real, 1) is False
+        and classify_lock_blocked(_lk_real, 0) is False, "rc≠4")
+    # ㉗d **负例③（任务书要求的那条）**：b4 被锁挡下 ⇒ 整轮**不得**记 PASS、b4 也不得进 failed
+    _lk_rec = {"id": "b4", "name": "全项目门禁（收尾判据）", "rc": 4, "critical": False,
+               "state": "skipped_locked", "pending": False, "elapsed_s": 0.3,
+               "tail": _lk_real.splitlines()}
+    _vl, _fl, _fcl, _pl, _bl = summarize([{"id": "b3", "rc": 0, "state": "ok",
+                                           "critical": False}, _lk_rec])
+    _el = exit_code(_fl, _pl, _bl, yield_failed=False)
+    chk("㉗d **负例③**：b4 被锁挡下 ⇒ verdict≠PASS（落 SKIP(busy)）、不进 failed、"
+        "但 `exit_code` 仍非 0（「没跑」不许被当成「跑过」、也不许被当成「通过」）",
+        _vl == "SKIP(busy)" and _fl == [] and _bl == ["b4"] and _el != 0,
+        (f"verdict={_vl}", f"failed={_fl}", f"busy={_bl}", f"exit_code={_el}"))
+    # 对照组：**去掉门禁原话**（把 tail 换成普通 PARTIAL 文本 + rc=4）⇒ 必须**回到 fail**
+    #   （证明 ㉗d 不是「任何 rc=4 都算没跑」那条恒真断言的反面）
+    _lk_bad = dict(_lk_rec, state="fail", tail=["未跑完（预算耗尽）"])
+    _vb, _fb, _, _pb, _bb = summarize([_lk_bad])
+    chk("㉗d' 对照组：rc=4 **但没有门禁原话** ⇒ 仍判 FAIL 且进 failed（分类没有放宽「没跑完」）",
+        _vb == "FAIL" and _fb == ["b4"] and _bb == [], (_vb, _fb, _bb))
+    chk("㉗e 旧台账（`state=fail` + 锁原话）也按新口径认出来 ⇒ `--status` 当天就能看见",
+        _step_is_lock_blocked({"id": "b4", "rc": 4, "state": "fail",
+                               "tail": _lk_real.splitlines()}) is True,
+        _step_is_lock_blocked({"id": "b4", "rc": 4, "state": "fail",
+                               "tail": _lk_real.splitlines()}))
     # ㉖d/㉖e **端到端夹具**（时间缩放：真夹具要 ≥3000s，自检不能跑一小时）
     _etmp = Path(tempfile.mkdtemp(prefix="mech_starve_"))
     try:
@@ -5563,6 +5746,13 @@ def main() -> int:
                     bad = "未跑完：" + ",".join(pend) + ("（真失败：" + bad + "）" if f_any else "")
                 if f_any and v == "PASS":               # 旧台账：当时判成了 PASS
                     bad += "（旧台账记为 PASS，按现口径重判为 FAIL）"
+            # 🆕 2026-11-08：**"被门禁锁挡下 ⇒ 一个域都没跑"必须在 `--status` 里一眼看见**
+            #    （旧台账按新口径重判，见 `_step_is_lock_blocked`）：否则一行 `FAIL / b4`
+            #    与"门禁真跑过且域红"长得一样 —— 后者是正常形态，前者等于那晚没做收尾判据。
+            _lk = [str(s.get("id")) for s in (d.get("steps") or []) if _step_is_lock_blocked(s)]
+            if _lk:
+                bad = ("🔒锁挡下(未执行任何域)：" + ",".join(_lk)
+                       + ("" if bad == "无" else "；" + bad))
             print("%-22s %-10s %6d %7.0fs  %s" % (
                 d["started"][:19], v, len(d.get("steps") or []), d.get("elapsed_s") or 0, bad))
         return 0
@@ -5885,16 +6075,40 @@ def main() -> int:
         rc, el, tail, out = run_step(st, env)
         # 🔴 rc≠0 一律记 fail（**不再按 critical 降级成 warn**）—— 见 summarize() 的根因注释。
         #    critical 只决定"下游是否被跳过"，不决定"这算不算失败"。
-        state = "ok" if rc == 0 else "fail"
+        # 🆕 2026-11-08：**唯一例外 = 撞门禁单例锁**（rc=4「未执行任何域」）⇒ `skipped_locked`。
+        #    它不是"失败"、也不是"跑过"（那晚 77 个域一个没跑），台账必须让人**一眼看出**；
+        #    下游判据照旧不绿（`summarize` 落 SKIP(busy)、`exit_code` 非 0，见 ㉗d）。
+        _lockblk = classify_lock_info(out, rc) if (not bool(crit)) else {}
+        state = "ok" if rc == 0 else ("skipped_locked" if _lockblk else "fail")
         # 🆕 IMP-20261015-08：在这里就分类"没跑完"（此处有**完整输出** out）。
         #    2026-11-03 DEF-20261103-06 起，台账 tail = 末尾 TAIL_KEEP 行 ∪ 最后 3 条失败行
         #    （见 step_tail）⇒ 失败行不会再被"提示明细"挤出台账。critical 步一律不享受
         #    pending 分类 ⇒ 关键步没跑完仍是 FAIL。
-        _pend = bool(rc) and not bool(crit) and classify_pending(out, rc)
+        _pend = bool(rc) and not bool(crit) and not _lockblk and classify_pending(out, rc)
         _rec = {"id": sid, "name": name, "rc": rc, "state": state,
                 "critical": bool(crit), "pending": _pend,
                 "elapsed_s": el, "tail": tail,
                 "argv": subprocess.list2cmdline(argv)}
+        if _lockblk:
+            _rec["lock_blocked"] = _lockblk
+            _rec["note"] = (f"门禁单例锁占用（PID={_lockblk.get('holder_pid')}"
+                            f"{'，' + str(_lockblk.get('holder_age')) if _lockblk.get('holder_age') else ''}）"
+                            f" ⇒ **未执行任何域**"
+                            + (f"（已等 {_lockblk.get('waited_s')}s 仍未拿到锁）"
+                               if _lockblk.get("waited_s") else "")
+                            + "：不是'跑过且红'，本轮该步**等于没跑**")
+            print(f"  🔒 {sid} **被门禁单例锁挡下**：PID {_lockblk.get('holder_pid')}"
+                  f"（{_lockblk.get('holder_age') or '已跑 ?'}，argv="
+                  f"{str(_lockblk.get('holder_argv') or '')[:120]}）"
+                  f" ⇒ **未执行任何域**（等锁 {_lockblk.get('waited_s') or 0}s 后仍被占）")
+            print(f"     ⚠️ 这一行**不代表门禁跑过** —— 想真跑：等持锁方结束，或手工 "
+                  f"`%PY% scripts\\v2\\质检\\门禁.py --full --yes`", flush=True)
+            if LOG:
+                try:
+                    LOG.warn(f"{sid} 被门禁单例锁挡下：未执行任何域",
+                             event="日更机械.step_lock_blocked", step=sid, **_lockblk)
+                except Exception:                                   # noqa: BLE001
+                    pass
         # 🔴 2026-11-05（**DEF-20261103-09** 验收 ②）：**步超时必须能被单独告警**，且要说清
         #    "跑到哪了"。旧实现只留一个 `rc=124` + `⏱ 超时（>2400s）` 的 tail ——
         #    事后只知道"超时"，不知道 b4 的 76 个域里跑完了几个（顺序执行 ⇒ 后半程一个没跑）。
@@ -5957,6 +6171,11 @@ def main() -> int:
            "verdict": verdict, "elapsed_s": elapsed, "steps": results,
            "failed": failed_any, "failed_critical": failed_crit, "ok": sorted(done_ok),
            "pending": pending_any, "busy": busy_any,
+           # 🆕 2026-11-08：**撞门禁单例锁**的步单列（它们是 busy 的子集，但性质不同：
+           #    `busy` 是"撞上别的写方（DuckLake 单写者）"，`locked` 是"撞上门禁自己的单例锁
+           #    ⇒ 这一轮**一个域都没跑**"）。单列的理由：读台账的人要能一眼分开
+           #    "门禁跑过且域红"（正常形态）与"门禁压根没跑"（需要补跑）。判据 = ㉗d/㉗e。
+           "locked": [s["id"] for s in results if str(s.get("state") or "") == "skipped_locked"],
            "lock": {k: v for k, v in (lock_info or {}).items() if k != "blocker"},
            "priority": a.priority, "yields": yields,
            # 退出码**写进台账**（2026-10-27，DEF-20261027-08）：事后只看台账就能分清
@@ -6029,8 +6248,18 @@ def main() -> int:
     if busy_any:
         # ⚠️ 撞锁**不是成功、也不是"脚本坏了"**：verdict=SKIP(busy)、不进 failed、rc 仍非 0。
         #    病根在"有写方没走 --with-lock"（见 classify_busy 的 docstring 与 日更编排.md §3.1）。
-        print("撞上别的写方（database is locked，非失败）：" + ", ".join(busy_any)
-              + " —— 病根是「有写方没走 --with-lock」，见 日更编排.md §3.1")
+        # 🆕 2026-11-08：busy 里两族要**分开说** —— 门禁单例锁占用是"这步压根没跑"（等于没做
+        #    收尾判据），而 DuckLake 单写者是"没轮到"。混成一句会把前者指错处置（去查 with-lock）。
+        _lk_ids = [str(s.get("id")) for s in results if _step_is_lock_blocked(s)]
+        _bsy_only = [i for i in busy_any if i not in _lk_ids]
+        if _lk_ids:
+            print("🔒 被门禁单例锁挡下、**一个域都没跑**（不是失败，也**不是跑过**）："
+                  + ", ".join(_lk_ids)
+                  + " —— 处置：等持锁方结束，或手工 `门禁.py --full --yes`；"
+                    "夜间链路已给 `--wait-lock %ds`（等不到才落这里）" % GATE_LOCK_WAIT_S)
+        if _bsy_only:
+            print("撞上别的写方（database is locked，非失败）：" + ", ".join(_bsy_only)
+                  + " —— 病根是「有写方没走 --with-lock」，见 日更编排.md §3.1")
     if yields:
         print("让路记录：" + "; ".join(f"{y['at_step']}→{y['to']}(prio={y['to_priority']}) "
                                        f"{y['seconds']}s {'OK' if y['ok'] else '失败'}" for y in yields))

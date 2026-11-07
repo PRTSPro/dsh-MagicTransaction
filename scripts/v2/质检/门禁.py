@@ -1449,6 +1449,24 @@ def exit_code_of(failed, partial, warned, fail_on_warn: bool = False) -> int:
 # （改坏风险高）；atexit 在 return / sys.exit / 未捕获异常下都会执行。
 _LOCK = ROOT / "_state" / "门禁.lock"
 
+# ── `--wait-lock S`：被占时最多等 S 秒（2026-11-08，DEF 现场：夜间 b4 被挡 ⇒ 整晚门禁等于没跑）
+# 🔴 **为什么加**（老板 2026-11-08 05:4x 实测）：`rawbackfill` 的 `b4`（全项目门禁）在 03:30 起跑，
+#    03:3x 恰有别的会话在跑 `门禁.py --affect`（03:39 一次、03:5x 一次、还有一次持锁 4 分钟以上）
+#    ⇒ b4 **0.3 秒**返回 rc=4「未执行任何域」。而 rc=4 在夜间编排里被记成 `state=fail`、
+#    `failed=['b1','b4']` ⇒ **读的人以为"门禁跑过且红了"**，实际那晚 77 个域**一个都没跑**。
+#    rc=4 的语义本来是"没跑，也不是失败"（不返回 0，不冒充绿），问题在**没人等它**。
+#
+# 口径（**不改变单写者语义、不放宽任何判据**）：
+#   · 等待期间**不持锁、不跑任何域** ⇒ 任何时刻仍只有一个门禁在跑域（B0 的互斥原样保留）；
+#   · 退避计划 60 / 120 / 240s（最多 3 次重试），总等待 ≤ `LOCK_WAIT_MAX_S` = **480s（8 分钟）**；
+#     超上限一律**截断**（不许 `--wait-lock 3600` 把一架门禁挂一小时）；
+#   · 等不到 ⇒ **行为与今天逐字相同**：rc=4（未执行，非失败）+ 打印持有者；只多一句"等锁超时"；
+#   · 缺省 `--wait-lock 0` = **完全旧行为**（立即 rc=4），无人值守/手工调用都不受影响。
+LOCK_WAIT_PLAN = (60.0, 120.0, 240.0)
+LOCK_WAIT_MAX_S = 480.0          # 8 分钟（老板/任务书给的硬上限，`lock_wait_plan` 强制截断）
+#: 等待计划的**缩短倍率**（自检/演练用；**只许 < 1**，>1 一律按 1 —— 没人能把门禁挂得更久）
+LOCK_WAIT_SCALE_ENV = "ADATA_GATE_LOCK_WAIT_SCALE"
+
 #: 探测型调用的 token（CLI体检 拿它们逐脚本探活）—— 这类调用**不写台账、不 tee**
 #: （2026-10-24~30 实测 301 次落进 logs，占全部 run 的 31%，把 gate.domain 稀释成噪声）。
 _PROBE_TOKENS = ("--help", "-h", "--bogus-flag-cli-check")
@@ -1957,6 +1975,84 @@ def _lock_age_min(holder: dict) -> str:
         return "已跑 ?"
 
 
+def lock_wait_plan(wait_s, scale=None) -> list:
+    """把「最多等 S 秒」摊成**指数退避**等待序列（秒）—— 纯函数，自检 ④e 钉死。
+
+    口径（`LOCK_WAIT_PLAN` / `LOCK_WAIT_MAX_S` 是唯一真相）：
+      · `wait_s <= 0` ⇒ `[]`（**缺省零等待**，行为与 2026-11-08 之前逐字相同）；
+      · 顺序走 60 / 120 / 240，累计到 `wait_s` 为止（不足则取剩余，如 `S=100` ⇒ `[60, 40]`）；
+      · `wait_s > LOCK_WAIT_MAX_S` ⇒ **先截断到 480s**（不许无限等：它是"让路",不是"挂起"）。
+
+    `scale`（**只许把它变短**）：自检/演练用（真等 60/120/240 秒没法写进秒级自检），
+    取 `ADATA_GATE_LOCK_WAIT_SCALE`；`> 1` 一律按 1 处理 —— **没有任何办法让门禁等得比
+    `LOCK_WAIT_PLAN` 更久**（等待不是判据，但也不许被环境变量拿去无限挂）。
+    ⚠️ 返回值是**每次等待的秒数**，第 0 次尝试不在里面（拿锁的第一发永不等待）。
+    """
+    try:
+        s = float(wait_s or 0)
+    except (TypeError, ValueError):
+        s = 0.0
+    if s <= 0:
+        return []
+    s = min(s, LOCK_WAIT_MAX_S)
+    plan, total = [], 0.0
+    for w in LOCK_WAIT_PLAN:
+        if total >= s - 1e-9:
+            break
+        step = min(float(w), round(s - total, 3))
+        if step <= 0:
+            break
+        plan.append(step)
+        total += step
+    if scale is None:
+        try:
+            scale = float(os.environ.get(LOCK_WAIT_SCALE_ENV) or 1)
+        except (TypeError, ValueError):
+            scale = 1.0
+    try:
+        scale = float(scale)
+    except (TypeError, ValueError):
+        scale = 1.0
+    scale = min(max(scale, 0.0), 1.0)          # **只许更短**：>1 按 1 处理
+    if scale < 1.0:
+        plan = [round(w * scale, 3) for w in plan]
+    return plan
+
+
+def _lock_acquire_wait(argv, wait_s, lock_path=None, plan=None, sleep=None,
+                       log=None) -> 'tuple[bool, dict, float]':
+    """带**有界等待**地取单例锁 → `(got, holder, waited_s)`（`_lock_acquire` 的等待版）。
+
+    · 第一发**不等待**（锁空 ⇒ 立刻拿到，与旧行为零差异）；
+    · 被挡 ⇒ 按 `lock_wait_plan(wait_s)` 退避重试（每次重试前打印持有者与进度）；
+    · 每次重试都调 `_lock_acquire`（⇒ **陈旧锁自动回收**的语义原样继承）；
+    · 等不到 ⇒ 返回 `(False, 最后一个 holder, 实际等待秒数)`，**调用方照旧 rc=4**。
+
+    `plan` / `sleep` / `log` 只给自检注入（真实调用一律缺省）：自检用毫秒级计划验"等了再试、
+    等到了就真跑"，不必真等 60/120/240 秒。
+    """
+    t0 = time.time()
+    ok, holder = _lock_acquire(argv, lock_path=lock_path)
+    if ok:
+        return True, {}, 0.0
+    steps = list(lock_wait_plan(wait_s) if plan is None else plan)
+    if not steps:
+        return False, holder, 0.0
+    _lp = log if log is not None else (lambda m: print(m, flush=True))
+    _sl = sleep if sleep is not None else time.sleep
+    budget = sum(steps)
+    for i, w in enumerate(steps, 1):
+        _lp(f"⋯ 单例锁仍被占：PID {holder.get('pid')}（{_lock_age_min(holder)}）"
+            f" ⇒ 等 {w:.0f}s 后第 {i}/{len(steps)} 次重试"
+            f"（累计上限 {budget:.0f}s；**等待期间本进程不持锁、不跑任何域**）")
+        _sl(w)
+        ok, holder = _lock_acquire(argv, lock_path=lock_path)
+        if ok:
+            _lp(f"✓ 等到锁（等了 {time.time() - t0:.0f}s）⇒ 本轮开始跑已选域")
+            return True, {}, round(time.time() - t0, 1)
+    return False, holder, round(time.time() - t0, 1)
+
+
 def _self_test(verbose: bool = False) -> list:
     """门禁侧判据自证（DEF-20261026-23 ②/①）：rc 四态映射、PARTIAL 不冒充失败、红归因。
 
@@ -2038,6 +2134,56 @@ def _self_test(verbose: bool = False) -> list:
                                    "argv": ["dead"]}, ensure_ascii=False), encoding="utf-8")
         _ok3, _h3 = _lock_acquire(["probe-3"], lock_path=_lp)
         chk("④d 陈旧锁（pid 已死）⇒ 自动清理并接管", _ok3 and _h3 == {}, (_ok3, _h3))
+        _lock_release(lock_path=_lp)
+
+        # ── ④e~④k `--wait-lock`：**"没跑"不许静默**（2026-11-08，DEF：夜间 b4 被挡 ⇒ 整晚 0 域）──
+        #   要求（老板任务书）：遇锁 ⇒ 退避重试（最多 3 次 / 总等待 ≤8 分钟）；等不到 ⇒ 仍 rc=4
+        #   且**明说"未执行任何域"**；等到 ⇒ 真跑。等待期间**不持锁** ⇒ 单写者语义不变。
+        #   这里用毫秒级注入计划（`plan`/`sleep`）验机制；**真 60/120/240 秒的现场**由
+        #   任务书负例①②在产线路径上实测（见 `工作区\判据整改_20261108\锁重试_20261108.md`）。
+        chk("④e `--wait-lock 0`（缺省）⇒ 计划为空 = **与旧行为逐字相同**（立刻放弃）",
+            lock_wait_plan(0) == [] and lock_wait_plan(None) == [] and lock_wait_plan(-5) == [],
+            (lock_wait_plan(0), lock_wait_plan(None), lock_wait_plan(-5)))
+        chk("④f 缺省计划 = 60/120/240（3 次重试、总等待 420s ≤ 8 分钟）",
+            lock_wait_plan(420) == [60.0, 120.0, 240.0] and sum(lock_wait_plan(420)) <= 480,
+            lock_wait_plan(420))
+        chk("④g 计划**有界**：给 3600s 也只到 480s 上限（不许一架门禁挂一小时）",
+            sum(lock_wait_plan(3600)) <= LOCK_WAIT_MAX_S + 1e-6
+            and lock_wait_plan(3600) == lock_wait_plan(LOCK_WAIT_MAX_S),
+            (lock_wait_plan(3600), LOCK_WAIT_MAX_S))
+        chk("④h 不足一次的预算照给（`S=30` ⇒ [30]；`S=100` ⇒ [60,40]，不是空计划）",
+            lock_wait_plan(30) == [30.0] and lock_wait_plan(100) == [60.0, 40.0],
+            (lock_wait_plan(30), lock_wait_plan(100)))
+        # ④h' 缩短倍率**只许更短**（自检/演练用；同样一条也不许把门禁挂得更久）
+        chk("④h' 倍率只能缩短：scale=2 按 1 处理（不许变长）；scale=0.01 ⇒ 0.6/1.2/2.4",
+            lock_wait_plan(420, scale=2) == [60.0, 120.0, 240.0]
+            and lock_wait_plan(420, scale=0.01) == [0.6, 1.2, 2.4]
+            and lock_wait_plan(420, scale=-1) == [0.0, 0.0, 0.0],
+            (lock_wait_plan(420, scale=2), lock_wait_plan(420, scale=0.01)))
+        # ④i **等不到 ⇒ 不执行、且如实报等待时长与持有者**（不是"以为跑过了"）
+        _lp.write_text(json.dumps({"pid": os.getpid(), "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                   "argv": ["holder"]}, ensure_ascii=False), encoding="utf-8")
+        _seen = []
+        _okw, _hw, _ww = _lock_acquire_wait(
+            ["probe-w1"], 0.3, lock_path=_lp, plan=[0.05, 0.05], sleep=lambda s: None,
+            log=_seen.append)
+        chk("④i 等锁超时 ⇒ got=False + 报持有者 + 真等待时长（调用方据此 rc=4 且说'未执行任何域'）",
+            _okw is False and int(_hw.get("pid") or -1) == os.getpid()
+            and len(_seen) == 2 and any("不跑任何域" in m for m in _seen),
+            (_okw, _hw.get("pid"), len(_seen)))
+        # ④j **等到就真跑**：持锁进程到点放锁（真子进程删锁文件）⇒ 第 2 次重试拿到锁
+        _lp.write_text(json.dumps({"pid": os.getpid(), "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                   "argv": ["holder"]}, ensure_ascii=False), encoding="utf-8")
+        import subprocess as _spw
+        _releaser = _spw.Popen([sys.executable, "-c",
+                                "import time,sys;time.sleep(0.4);"
+                                "import pathlib;pathlib.Path(sys.argv[1]).unlink(missing_ok=True)",
+                                str(_lp)])
+        _okw2, _hw2, _ww2 = _lock_acquire_wait(["probe-w2"], 5, lock_path=_lp, plan=[1.2],
+                                               sleep=time.sleep, log=lambda _m: None)
+        _releaser.wait(timeout=30)
+        chk("④j 锁被释放后重试**成功** ⇒ got=True（负例②：等到锁就得真跑，不是空转）",
+            _okw2 is True and _hw2 == {} and _ww2 >= 0.4, (_okw2, _ww2))
         _lock_release(lock_path=_lp)
     finally:
         import shutil as _sh
@@ -2696,6 +2842,8 @@ def _build_parser() -> argparse.ArgumentParser:
                     "全量必须显式 `--full --yes`。",
         epilog="单例锁：同一时刻只允许一个门禁实例（_state\\门禁.lock）—— 被占时本轮**不执行**、"
                "返回 rc=4（未执行，非失败）并打印持有者；陈旧锁（持有进程已死）自动清理。"
+               "无人值守链路用 `--wait-lock S`（退避 60/120/240，总等待 ≤480s；等待期间不持锁、"
+               "不跑任何域 ⇒ 单写者语义不变），等不到仍是 rc=4。"
                "逃生阀 ADATA_GATE_NO_LOCK=1（只用于排查锁本身）。"
                "全量入口逃生阀 ADATA_GATE_ALLOW_FULL=1（只用于 --full/--yes 入口本身坏了时）。")
     ap.add_argument("--fast", action="store_true",
@@ -2714,6 +2862,12 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="--status 的回看窗口天数（缺省 7）")
     ap.add_argument("--timeout", type=int, default=1800, metavar="SEC",
                     help="单个域的超时秒数（缺省 1800；超时判 rc=124，不再无限等）")
+    # ── 等锁（2026-11-08）：**只影响"要不要等锁"，不改任何域的判据** ─────────────────
+    ap.add_argument("--wait-lock", type=float, default=0.0, metavar="S",
+                    help="单例锁被占时**最多等 S 秒**（退避 60/120/240，总等待硬上限 480s）；"
+                         "等不到仍返回 rc=4（未执行、非失败）并打印持有者。缺省 0 = 立即放弃"
+                         "（旧行为）。无人值守的夜间链路应显式给它（如 `--wait-lock 420`）——"
+                         "否则竞态下一整轮门禁会**一个域都不跑**却只在台账留一行 rc=4")
     # ── 分档（B1，2026-10-30；入口收紧 2026-11-03）──────────────────────────────
     ap.add_argument("--sec", action="store_true",
                     help="只跑结构/静态/契约档（%s；改文档/技能/预设/小脚本用它，秒级）"
@@ -2878,26 +3032,41 @@ def main() -> int:
     # ------------------------------------------------------------------ 单例锁（2026-10-30，B0）
     # 同一时刻只允许一个门禁在跑。逃生阀 `ADATA_GATE_NO_LOCK=1`（只在排查"锁本身有问题"时用，
     # 不改变任何域的判据；用了它就要自己承担三份重复跑）。
-    _lock_ok, _holder = ((True, {}) if os.environ.get("ADATA_GATE_NO_LOCK") == "1"
-                         else _lock_acquire(sys.argv[1:]))
+    # 🆕 2026-11-08：`--wait-lock S` ⇒ 被占时**有界等待**（60/120/240 退避，总等待 ≤480s）。
+    #    等待期间不持锁、不跑域 ⇒ 单写者语义不变；等不到 ⇒ 与旧行为**逐字相同**（rc=4）。
+    _lock_ok, _holder, _lock_waited = (
+        (True, {}, 0.0) if os.environ.get("ADATA_GATE_NO_LOCK") == "1"
+        else _lock_acquire_wait(sys.argv[1:], getattr(a, "wait_lock", 0)))
     if not _lock_ok:
         print(f"⋯ 已有门禁在跑：PID {_holder.get('pid')}（{_lock_age_min(_holder)}）"
               f" argv={' '.join(_holder.get('argv') or [])}")
         print("   —— 本轮**不执行**（rc=4：不是失败，也不是成功）。")
+        if _lock_waited:
+            print(f"   —— **等锁超时**：等了 {_lock_waited:.0f}s（预算 --wait-lock "
+                  f"{getattr(a, 'wait_lock', 0)}s）仍被占 ⇒ 本轮**未执行任何域**。")
         print("   —— 三个并行会话同时跑门禁会把同一批域算 3 遍"
               "（2026-10-30 实测：3 组 × 91 域，CPU 顶 100%、内存掉到 19GB）。")
-        print("   —— 处置：① 等它结束再跑；② 先看台账 `--status`（~10s，不跑任何域）；"
+        print("   —— 处置：① 等它结束再跑（无人值守场景给 `--wait-lock S`，最多等 8 分钟）；"
+              "② 先看台账 `--status`（~10s，不跑任何域）；"
               "③ 只跑本次改动影响的域（`--only`）。")
         try:
             _LOG.event("gate.lock_blocked", f"被 {_holder.get('pid')} 挡住", quiet=True,
                        holder_pid=_holder.get("pid"), holder_argv=_holder.get("argv"),
-                       holder_ts=_holder.get("ts"))
+                       holder_ts=_holder.get("ts"), waited_s=_lock_waited,
+                       wait_lock_s=getattr(a, "wait_lock", 0))
+            if _lock_waited:
+                # 单列一条：**"等过但没等到"**与"没等就放弃"是两种现场，仪表台/复盘要能分开数
+                _LOG.event("gate.lock_wait_timeout",
+                           f"等锁 {_lock_waited:.0f}s 仍被 {_holder.get('pid')} 占 ⇒ 未执行任何域",
+                           quiet=True, holder_pid=_holder.get("pid"), waited_s=_lock_waited,
+                           wait_lock_s=getattr(a, "wait_lock", 0))
         except Exception:                       # noqa: BLE001 —— 台账失败不影响判据
             pass
         if a.json:
             print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁",
                               "data": {"gates": [], "failed": [], "warned": [],
-                                       "skipped_marked": [], "lock_holder": _holder}},
+                                       "skipped_marked": [], "lock_holder": _holder,
+                                       "lock_waited_s": _lock_waited}},
                              ensure_ascii=False))
         return RC_PARTIAL
     import atexit as _atexit
