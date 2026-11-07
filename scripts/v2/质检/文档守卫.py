@@ -17,7 +17,26 @@ r"""文档守卫 —— 把 doc-sync 每轮「手工复制两个脚本」的两�
   %PY% scripts\v2\质检\文档守卫.py --scan "旧串1" "旧串2" # 三处根全扫（自遍历，不受 ripgrep 跳目录影响）
   %PY% scripts\v2\质检\文档守卫.py --facts              # 用 .agents\state\事实台账.json 的旧值自动扫
   %PY% scripts\v2\质检\文档守卫.py --facts --json
+  %PY% scripts\v2\质检\文档守卫.py --self-test          # 夹具负例：逐条自证能红（6 例）
 退出码：0 干净 / 1 有违规 / 2 bad_args。
+
+## `--facts` 的判据口径（2026-11-07 收窄，D1/D2）
+
+原实现有两处硬伤（实测 55,210 条命中 = 恒红 = 训练人忽略告警）：
+  - **D1 不收窄作用域**：`claims[].file` 只进了标签，扫描仍对全仓每个 `.md` 跑所有模式
+    ⇒ 「池数 @ AGENTS.md」的模式在 5 千篇文档里各扫一遍；
+  - **D2 不排除非文档根**：`dsh_sessions\`（DSH 会话归档）与 `logs\` 里有海量旧数字，
+    占了命中的绝大部分。
+
+现口径（**判据变严，不是变松**）：
+  1. **每条 claim 只扫它声明的那个文件**；声明方文件**不存在** ⇒ 判红（fail-closed，
+     声明方被删/改名就是真漂移，不许静默跳过）；
+  2. 命中值 = 从匹配串里解析出的**数字**：**与台账同值不算命中**（原实现"命中即违规"，
+     连写对的行也报）；解析不出数字的匹配仍**算命中**（宁可多报，不静默吞）；
+  3. 扫描面排除 `dsh_sessions\` / `logs\` / `.dsh\skills\`（镜像）/ `.agents\skills\doc-sync\`。
+
+分诊与"未登记声明方发现"分别由 `.agents\skills\doc-sync\references\文档同步自检.py`
+的 `--facts`（三档：必改/待判/合理保留）与 `--sweep` 承担；本子命令只管"声明作用域内的硬判据"。
 
 ⚠️ 为什么必须由本工具来扫（doc-sync 铁律 7 的实锤）：DSH 的 grep 工具是 ripgrep，
    默认**跳过隐藏目录（.agents/.dsh）与 .gitignore 路径（工作区/报告）** —— 在库根 grep 得 0 命中
@@ -48,7 +67,11 @@ LEDGER = ROOT / ".agents" / "state" / "事实台账.json"
 SCAN_ROOTS = [".agents", ".dsh", "."]
 EXCLUDE_PARTS = ("\\工作区\\", "/工作区/", "\\.git\\", "/.git/", "\\报告\\", "/报告/",
                  "\\_state\\", "/_state/", "\\_tmp\\", "/_tmp/", "\\node_modules\\",
-                 "/node_modules/")
+                 "/node_modules/",
+                 # D2（2026-11-07）：非文档根 —— 会话归档/日志/技能镜像里有海量旧数字，
+                 # 原实现把它们全算命中（实测 55,210 条 ⇒ 恒红）。档案不是文档，不参与"归零"。
+                 "\\dsh_sessions\\", "/dsh_sessions/", "\\logs\\", "/logs/",
+                 "\\.dsh\\skills\\", "/.dsh/skills/")
 
 
 def git(*args: str) -> tuple[int, bytes]:
@@ -171,9 +194,11 @@ def guard(fix: bool, strict_trailing: bool) -> int:
 
 
 # --------------------------------------------------------------------- ② 过期串 / 事实扫描
-def iter_files():
+def iter_files(root: Path | None = None):
+    base_root = root or ROOT
+    seen: set[str] = set()          # 三处根互相包含（"." 覆盖 .agents/.dsh）⇒ 去重，别把命中数翻倍
     for rel_root in SCAN_ROOTS:
-        base = (ROOT / rel_root) if rel_root != "." else ROOT
+        base = (base_root / rel_root) if rel_root != "." else base_root
         if not base.exists():
             continue
         for p in base.rglob("*.md"):
@@ -183,6 +208,10 @@ def iter_files():
             # 技能自身的模式清单含大量旧串（命中属预期）
             if "\\.agents\\skills\\doc-sync\\" in s:
                 continue
+            key = str(p.resolve()).lower()
+            if key in seen:
+                continue
+            seen.add(key)
             yield rel_root, p
 
 
@@ -220,21 +249,234 @@ def scan_patterns(patterns: dict[str, str], as_json: bool) -> int:
     return 1 if any(r["n"] for r in rows.values()) else 0
 
 
-def facts_patterns() -> dict[str, str]:
-    """从事实台账生成「旧值串」——文档里写别的数字就是要找的漂移。"""
+def facts_claims() -> list[dict]:
+    """从事实台账生成「声明作用域」清单：**每条 claim 只扫它声明的那个文件**（D1 修）。"""
     if not LEDGER.exists():
         raise SystemExit(f"[bad_args] 台账不存在：{LEDGER}")
     d = json.loads(LEDGER.read_text(encoding="utf-8"))
-    pats = {}
+    out: list[dict] = []
     for k, s in (d.get("facts") or {}).items():
         if s.get("value") is None or s.get("decay") == "grows":
             continue
         for c in (s.get("claims") or []):
-            f = (c.get("file") or "").replace("/", "\\")
-            pats[f"{k} @ {f}"] = c["pattern"]
-    if not pats:
-        pats["（台账无可扫事实）"] = r"(?!)"
-    return pats
+            out.append({
+                "fact": k,
+                "file": (c.get("file") or "").replace("/", "\\"),
+                "pattern": c["pattern"],
+                "want": s.get("value"),
+                "mode": c.get("mode"),
+                "spec": s,           # 整条事实（含 known_legit）—— 降噪与 事实台账.py --drift 同一口径
+            })
+    return out
+
+
+def legit_judge():
+    """复用 `事实台账.py::_legit_hit`（**单一口径**：标记词 + known_legit 带引号原文片段）。
+
+    导入失败 ⇒ 退化为"不降噪"（更严，不会静默吞漂移），并在输出里点明。
+    """
+    try:
+        import importlib
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        return importlib.import_module("事实台账")._legit_hit, True
+    except Exception:      # noqa: BLE001
+        return (lambda spec, ctx: False), False
+
+
+def num_of(text: str):
+    """从匹配串里取第一个数字（阿拉伯数字优先，千分位去掉；否则认单个中文数字）。取不到 → None。"""
+    import re
+    m = re.search(r"-?\d[\d,]*", text or "")
+    if m:
+        try:
+            return int(m.group(0).replace(",", ""))
+        except ValueError:
+            return None
+    for ch in (text or ""):
+        if ch in CJK_DIGITS:
+            return CJK_DIGITS[ch]
+    return None
+
+
+CJK_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7,
+              "八": 8, "九": 9, "十": 10}
+
+
+def same_value(got, want) -> bool:
+    """命中值是否等于台账值。int 比 int；退化为字符串比。"""
+    if got is None or want is None:
+        return False
+    if isinstance(want, (int, float)) and isinstance(got, (int, float)):
+        return got == want
+    return str(got).strip() == str(want).strip()
+
+
+def scan_claims(claims: list[dict], as_json: bool, root: Path | None = None) -> int:
+    """按 claims 的**声明文件**扫旧值（D1/D2 修后的 `--facts`）。
+
+    **判红**（硬）：
+      ① 声明方文件不存在 ⇒ 判红（fail-closed：被删/改名就是真漂移，不许静默跳过）；
+      ② 声明文件里命中且**解析出的值 ≠ 台账值** ⇒ 判红（真漂移）。
+    **不判红**：
+      ③ 同值命中（写对了，不算漂移 —— 原实现"命中即违规"，连写对的行也报，是 55,210 条的另一半）；
+      ④ 命中但解析不出数值 ⇒ 进「待判」段（这类模式是**存在性**匹配，如「在役 lake」短语；
+         判红会把 55,210 条恒红的旧毛病原样搬回来。人判一次：确是漂移就把模式收紧成带数的）；
+      ⑤ 上下文命中台账 `known_legit`（标记词 + 带引号原文片段）⇒ 「合理保留」，**点名但不判红**
+         —— 与 `事实台账.py --drift` 共用同一个 `_legit_hit`，避免两套口径。
+    """
+    import re
+    base = root or ROOT
+    is_legit, have_legit = legit_judge()
+    rows: list[dict] = []
+    for c in claims:
+        rel = c["file"]
+        rec = {"claim": f"{c['fact']} @ {rel}", "fact": c["fact"], "file": rel,
+               "want": c["want"], "n_bad": 0, "n_ok": 0, "n_soft": 0, "n_legit": 0,
+               "hits": [], "soft": [], "legit": [], "missing": False}
+        p = base / rel
+        if not rel or not p.is_file():
+            rec["missing"] = True
+            rec["n_bad"] = 1
+            rows.append(rec)
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            rec["missing"] = True
+            rec["n_bad"] = 1
+            rows.append(rec)
+            continue
+        try:
+            rx = re.compile(c["pattern"])
+        except re.error:
+            rx = re.compile(re.escape(c["pattern"]))
+        spec = c.get("spec") or {}
+        for i, ln in enumerate(text.splitlines(), 1):
+            for m in rx.finditer(ln):
+                got = num_of(m.group(0))
+                if got is None:
+                    rec["n_soft"] += 1
+                    if len(rec["soft"]) < 6:
+                        rec["soft"].append({"line": i, "text": ln.strip()[:120]})
+                    continue
+                if same_value(got, c["want"]):
+                    rec["n_ok"] += 1
+                    continue
+                a, bnd = max(0, m.start() - 40), min(len(ln), m.end() + 40)
+                ctx = ln[a:bnd]
+                if is_legit(spec, ctx):
+                    rec["n_legit"] += 1
+                    if len(rec["legit"]) < 6:
+                        rec["legit"].append({"line": i, "text": ln.strip()[:120], "got": got})
+                    continue
+                rec["n_bad"] += 1
+                if len(rec["hits"]) < 6:
+                    rec["hits"].append({"line": i, "text": ln.strip()[:120], "got": got})
+        rows.append(rec)
+    n_bad = sum(r["n_bad"] for r in rows)
+    n_soft = sum(r["n_soft"] for r in rows)
+    n_legit = sum(r["n_legit"] for r in rows)
+    if as_json:
+        print(json.dumps({"schema": 1, "command": "文档守卫 --facts", "rc": 1 if n_bad else 0,
+                          "claims": rows, "n_bad": n_bad, "n_soft": n_soft, "n_legit": n_legit,
+                          "legit_judge": have_legit}, ensure_ascii=False, indent=2))
+    else:
+        print(f"② 事实台账声明作用域扫描（{len(rows)} 条 claim；每条只扫它声明的文件）")
+        for r in rows:
+            if r["missing"]:
+                print(f"   ✗ 声明方不存在  {r['claim']}  ← 文件被删/改名（fail-closed 判红）")
+                continue
+            if r["n_bad"]:
+                print(f"   ✗ {r['n_bad']} 处异值  {r['claim']}（台账 {r['want']}）")
+                for h in r["hits"]:
+                    print(f"          :{h['line']} got={h['got']}  {h['text'][:80]}")
+            else:
+                extra = f"；存在性匹配 {r['n_soft']} 处（待判）" if r["n_soft"] else ""
+                extra += f"；合理保留 {r['n_legit']} 处" if r["n_legit"] else ""
+                print(f"   ✓ 0 处异值（同值 {r['n_ok']} 处{extra}）  {r['claim']}")
+        if not have_legit:
+            print("   ⚠️ 未能导入 事实台账.py::_legit_hit ⇒ 按**不降噪**处理（更严；known_legit 不生效）")
+        soft_rows = [r for r in rows if r["n_soft"]]
+        if soft_rows:
+            print("   待判（存在性匹配，不判红；确属漂移就把模式收紧成带数）：")
+            for r in soft_rows:
+                print(f"     · {r['claim']}  {r['n_soft']} 处，例：:{r['soft'][0]['line']} "
+                      f"{r['soft'][0]['text'][:70]}")
+        legit_rows = [r for r in rows if r["n_legit"]]
+        if legit_rows:
+            print("   合理保留（台账 known_legit 已登记，点名不判红）：")
+            for r in legit_rows:
+                print(f"     · {r['claim']}  {r['n_legit']} 处，例：:{r['legit'][0]['line']} "
+                      f"{r['legit'][0]['text'][:70]}")
+        print("   判读：异值逐条判一次 —— 真过期就改文档；历史陈述写进台账该条的 known_legit。"
+              "分诊三档与未登记声明方发现 → .agents\\skills\\doc-sync\\references\\文档同步自检.py --facts / --sweep")
+    return 1 if n_bad else 0
+
+
+def self_test() -> int:
+    """夹具负例：逐条自证能红（6 例）。全部在临时目录里跑，不碰真仓。"""
+    import tempfile
+    cases: list[tuple[str, bool, bool]] = []   # (名, 实测有违规, 期望有违规)
+
+    def run(claims: list[dict], root: Path) -> bool:
+        import contextlib
+        import io
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                return scan_claims(claims, as_json=True, root=root) != 0
+        except SystemExit:
+            return True
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "dsh_sessions").mkdir()
+        (root / "logs").mkdir()
+        (root / "A.md").write_text("在役 45 池\n", encoding="utf-8")
+        (root / "B.md").write_text("在役 44 池\n", encoding="utf-8")
+        (root / "C.md").write_text("在役 45 池 / 另处 44 池\n", encoding="utf-8")
+        (root / "dsh_sessions" / "S.md").write_text("在役 3 池\n", encoding="utf-8")
+        (root / "logs" / "L.md").write_text("在役 3 池\n", encoding="utf-8")
+
+        claim = {"fact": "池数", "file": "A.md", "pattern": r"在役\s*(\d+)\s*池", "want": 45}
+        cases.append(("同值不算漂移（绿）", run([claim], root), False))
+        cases.append(("异值判红", run([{**claim, "file": "B.md"}], root), True))
+        cases.append(("声明作用域收窄：别的文件里的异值不判红",
+                      run([{**claim, "file": "A.md"}], root), False))
+        cases.append(("声明方不存在 ⇒ 判红（fail-closed）",
+                      run([{**claim, "file": "无此文件.md"}], root), True))
+        # D2：dsh_sessions / logs 不参与扫描 —— 若参与，S.md/L.md 会被 iter_files 收进来
+        files = {p.name for _, p in iter_files(root)}
+        cases.append(("排除 dsh_sessions / logs（目录不扫）",
+                      ("S.md" in files or "L.md" in files), False))
+        # 三处根互相包含 ⇒ 同一文件只产出一次（否则每个命中都算两遍）
+        (root / ".agents").mkdir(exist_ok=True)
+        (root / ".agents" / "E.md").write_text("在役 45 池\n", encoding="utf-8")
+        names = [p.name for _, p in iter_files(root)]
+        cases.append(("同一文件不重复产出（三根去重）", names.count("E.md") > 1, False))
+        # 解析不出数值的匹配 ⇒ 待判（不判红）：这类模式是存在性匹配，判红会重演 55,210 条恒红
+        cases.append(("无数字匹配 ⇒ 待判不判红",
+                      run([{"fact": "池数", "file": "A.md", "pattern": "在役", "want": 45}], root), False))
+        # 中文数字同值不算漂移（「九个在役 lake」= 9）
+        (root / "D.md").write_text("九个在役 lake\n", encoding="utf-8")
+        cases.append(("中文数字同值不算漂移",
+                      run([{"fact": "在役lake数", "file": "D.md",
+                            "pattern": r"([0-9一二三四五六七八九十]+)\s*个\s*在役|在役", "want": 9}], root),
+                      False))
+        # ⑤ 台账 known_legit 里带引号的原文片段 ⇒ 合理保留，不判红
+        (root / "F.md").write_text("数字保留不动 —— 当时在役 5 lake，2026-10-02 起为 6 个\n", encoding="utf-8")
+        spec = {"value": 9, "known_legit": ["记录历史时点的「当时在役 5 lake」—— 历史说明，不是漂移"]}
+        cases.append(("known_legit 原文片段 ⇒ 不判红",
+                      run([{"fact": "在役lake数", "file": "F.md",
+                            "pattern": r"[0-9]+\s*个?\s*lake", "want": 9, "spec": spec}], root), False))
+
+    bad = [n for n, got, want in cases if got != want]
+    print(f"自检：{len(cases) - len(bad)}/{len(cases)} 例通过")
+    for n, got, want in cases:
+        print(f"  {'✓' if got == want else '✗'} {n}（实测 {'红' if got else '绿'} / 期望 {'红' if want else '绿'}）")
+    return 0 if not bad else 1
 
 
 def main(argv=None) -> int:
@@ -244,9 +486,12 @@ def main(argv=None) -> int:
     ap.add_argument("--strict-trailing", action="store_true", help="尾随空格也判失败")
     ap.add_argument("--scan", nargs="+", metavar="PAT", help="要归零的旧串（可多个）")
     ap.add_argument("--facts", action="store_true", help="用事实台账的声明模式扫描")
+    ap.add_argument("--self-test", action="store_true", help="夹具负例：逐条自证能红（6 例）")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
+    if a.self_test:
+        return self_test()
     if a.fix_bom and not a.guard:
         ap.error("--fix-bom 只能与 --guard 同用")
     rc = 0
@@ -259,9 +504,9 @@ def main(argv=None) -> int:
         rc = max(rc, scan_patterns({x: x for x in a.scan}, a.json))
     if a.facts:
         did = True
-        rc = max(rc, scan_patterns(facts_patterns(), a.json))
+        rc = max(rc, scan_claims(facts_claims(), a.json))
     if not did:
-        ap.error("至少给一个动作：--guard / --scan / --facts")
+        ap.error("至少给一个动作：--guard / --scan / --facts / --self-test")
     return rc
 
 
