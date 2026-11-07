@@ -214,7 +214,12 @@ def judge(facts: dict, exempt: dict[str, str] | None = None) -> dict:
 
 
 def _self_test() -> int:
-    """判据自证：**7 例**（纯函数喂合成事实，不碰真仓）。"""
+    """判据自证：**9 例**（①~⑦ 纯函数喂合成事实；⑧⑨ 读真仓，只读 ast/文件）。
+
+    ⑧⑨ 是 2026-11-06「治理三件·件1」加的可证伪回归：`交付口径体检.py` 曾经有 `--self-test`
+    却没人跑；光"这次补进聚合器"不算修好，**必须钉住"删掉登记 ⇒ 判据红"**，否则下一轮
+    重构会把它悄悄删回去而没人知道（本文件存在的理由）。
+    """
     checks: list[tuple[str, bool, str]] = []
 
     def chk(name, ok, detail=""):
@@ -250,6 +255,31 @@ def _self_test() -> int:
         j["n_candidates"] == 2 and j["c2"] == 1 and j["uncovered"] == ["g.py"],
         f"{j['n_candidates']}/{j['c2']}/{j['uncovered']}")
 
+    # ── ⑧⑨ 真仓回归（2026-11-06 治理三件·件1）────────────────────────────────────
+    # 事故形态：`交付口径体检.py`（判 A2 频率迁移口径 + A3 交付必含「总收益/月度热力图」）
+    # 带了 `--self-test`，但门禁/聚合器/豁免**三处都没有它** ⇒ 自检从不执行，而它判的正是
+    # 老板连问两次的交付要素。修法 = 登记进 `判据自检.py::TARGETS`（C2）；下面两例把它钉死：
+    #   ⑧ **正向**：真仓聚合器必须登记它 —— **把 TARGETS 里那一行删掉，本例立刻变红**（要求的可证伪回归）；
+    #   ⑨ **反向**：拿掉这条登记后，判据必须**真的**红并点名（证明覆盖不是被 C1 门禁 / EXEMPT /
+    #      UNCONDITIONAL 掩掉的假绿）。若哪天它改由别处覆盖 ⇒ 本例自动改判"不适用"（不误红）。
+    _NAME = "交付口径体检.py"
+    facts_real = collect()
+    agg_real = list(facts_real.get("aggregator") or [])
+    chk(f"⑧ 真仓回归：`判据自检.py::TARGETS` 必须登记 {_NAME}（删掉该行 ⇒ 本例红）",
+        _NAME in agg_real, f"聚合器共 {len(agg_real)} 条")
+    covered_elsewhere = (
+        _NAME in EXEMPT or _NAME in UNCONDITIONAL
+        or any(_NAME in cmd and ("--self-test" in cmd or "--with-self-test" in cmd)
+               for _d, cmd in facts_real.get("gate_commands", [])))
+    j = judge({**facts_real, "aggregator": [x for x in agg_real if x != _NAME]})
+    if covered_elsewhere:
+        chk(f"⑨ 证伪：{_NAME} 已由门禁/豁免覆盖 ⇒ 拿掉聚合器条目不再判红（本例不适用）",
+            j["verdict"] != "FAIL", j["verdict"])
+    else:
+        chk(f"⑨ 证伪：拿掉聚合器条目 ⇒ 判据必须红并点名 {_NAME}（不许被别处掩成假绿）",
+            j["verdict"] == "FAIL" and any(_NAME in x for x in j["fails"]),
+            (j["verdict"], j["fails"][:1]))
+
     ok = 0
     print(f"【{COMMAND} 自检】{len(checks)} 例")
     for name, passed, detail in checks:
@@ -262,9 +292,9 @@ def _self_test() -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=COMMAND)
     ap.add_argument("--json", action="store_true", help="envelope schema=1")
-    ap.add_argument("--self-test", action="store_true", help="判据自证（7 例）")
+    ap.add_argument("--self-test", action="store_true", help="判据自证（9 例）")
     ap.add_argument("--with-self-test", action="store_true",
-                    help="先跑 7 例自检，再跑真判据（同 `模块级引用顺序检查.py` 的做法）")
+                    help="先跑 9 例自检，再跑真判据（同 `模块级引用顺序检查.py` 的做法）")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:

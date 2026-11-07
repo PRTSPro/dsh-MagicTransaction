@@ -150,6 +150,18 @@ TARGETS: list[tuple[str, str, list[str]]] = [
     #    为什么不登记全量 `--self-test`：实测 **229s**，紧贴本聚合器的单目标超时 300s
     #    ⇒ 一台机器忙一点就变成"超时红"的脆弱判据。快档实测 **2s**，判据一条不少。
     ("加密重建账本", "加密重建.py", ["--self-test-ledger"]),
+    # 🔴 2026-11-06（治理三件·件1）：`交付口径体检.py`（03:00 复盘轮 04:03 新建，`--self-test` 判 A2 频率迁移
+    #    口径 + A3 交付必含「总收益/月度热力图」）此前**门禁/聚合器/豁免三处都没有它** ⇒ 它的自检从不执行
+    #    （`自检覆盖.py` 当场点名）。它判的是**老板连问两次**的那两项交付要素，判据腐烂代价极高。
+    #    实测 `--self-test` 纯临时目录夹具、秒级 rc=0（A2 三例 + A3 五例，正例绿/负例红都有）。
+    #    互锁：`自检覆盖.py::_self_test` 第 ⑧⑨ 例钉住"**删掉本行 ⇒ 自检覆盖必须红**"。
+    ("交付口径体检", "交付口径体检.py", ["--self-test"]),
+    # 🔴 2026-11-07（`REQ-20261107-09` 文档同步轮）：`文档守卫.py` 本轮**新加**了 `--self-test`
+    #    （9 例：D1 声明作用域收窄 / D2 排除 dsh_sessions+logs / 三根去重 / 值级判漂移 /
+    #      中文数字同值 / known_legit 复用 / 声明方缺失 fail-closed），但加完没登记
+    #    ⇒ `自检覆盖.py` 当轮判红：「有自检旗标，但门禁/聚合器/豁免三处都没有它 ⇒ 它的自检从不执行」。
+    #    这条互锁**实测有效**：本轮全量门禁 `--full --yes` 就是靠它抓到的（rc=1，点名 文档守卫.py）。
+    ("文档守卫", "文档守卫.py", ["--self-test"]),
 ]
 
 
@@ -277,9 +289,13 @@ def scan_text_encoding_wide(root: Path = ROOT, roots=SCAN_ROOTS) -> dict:
 
 
 def _self_test() -> int:
-    """聚合器自检（**9 例**）：①~③ 证明"子进程 rc 非 0 ⇒ 本域红"没写反；
+    """聚合器自检（**12 例**）：①~③ 证明"子进程 rc 非 0 ⇒ 本域红"没写反；
     ④~⑨ 是 ④d 扩面判据的**正反例**（DEF-20261027-07 的验收判据：partial / 透传各一个夹具，
-    判据必须报出来；带 `encoding=` 与 `text=False` 必须不报）。
+    判据必须报出来；带 `encoding=` 与 `text=False` 必须不报）；
+    ⑩~⑫ 钉「超时必须留下诊断」（2026-11-06 b4 两红归因：旧实现超时只说"超时 >300s"，
+    目标内部跑到哪一步全丢 ⇒ 归因被迫另写探针）——把 `_run_one` 改回
+    `subprocess.run(capture_output=True)` 并丢掉 `exc.stdout` ⇒ ⑪ 立刻红（实测该异常里
+    确实带着 `b'PROGRESS-MARKER\\r\\n'`，只是旧代码没读它）。
     """
     import tempfile
     checks: list[tuple[str, bool, str]] = []
@@ -328,6 +344,23 @@ def _self_test() -> int:
                        "_bad_direct.py" in st, st[:60]))
         checks.append(("⑨ ④d：分母必报 —— `scanned` = 真扫到的 .py 数（5 个夹具）",
                        got["scanned"] == 5, f"scanned={got['scanned']}"))
+
+        # ── ⑩~⑫ 超时诊断（2026-11-06 b4 两红归因）──────────────────────────────────
+        # 夹具 = 先打一行标记再睡死 ⇒ 超时后必须能读回那行标记（旧实现读不回 ⇒ ⑪ 红）。
+        hang_py = Path(td) / "hang.py"
+        hang_py.write_text("import sys, time\n"
+                           "print('PROGRESS-MARKER', flush=True)\n"
+                           "time.sleep(60)\n", encoding="utf-8")
+        _h0 = time.time()
+        r_hang, _ = _run_one("HANG", str(hang_py), [], 2)
+        _h_wall = round(time.time() - _h0, 1)
+        checks.append(("⑩ 超时 ⇒ rc=124 / ok=False（不许被当成通过）",
+                       r_hang["rc"] == 124 and r_hang["ok"] is False, r_hang["tail"][:60]))
+        checks.append(("⑪ 超时仍留下被杀前的最后一行（诊断；改回 capture_output 即红）",
+                       "PROGRESS-MARKER" in r_hang["tail"], r_hang["tail"][:80]))
+        # ⑫ 防"超时反而挂死"：kill 后不许再等管道 EOF（Windows 孙进程持有管道时旧实现会挂）
+        checks.append(("⑫ 超时后按时返回（2s 超时 ⇒ ≤15s 墙钟；挂死即红）",
+                       _h_wall <= 15.0, f"{_h_wall}s"))
     ok = 0
     print(f"【{COMMAND} 自检】{len(checks)} 例")
     for name, passed, detail in checks:
@@ -337,30 +370,78 @@ def _self_test() -> int:
     return 0 if ok == len(checks) else 1
 
 
+#: 超时后 kill 子进程、再等它的宽限（秒）。**子进程已 TerminateProcess**，等的是句柄回收，
+#: 不可能是"等它跑完"；给不到就放弃（读数照样返回，绝不把判据挂死）。
+KILL_GRACE_S = 30
+
+
 def _run_one(name: str, script: str, args: list[str], timeout: int) -> tuple[dict, float]:
+    r"""跑一个目标，**超时也要留下"跑到哪儿"**。
+
+    🔴 2026-11-06（b4 两红归因）实测：`日更机械` 目标在 04:09 的全量门禁里撞 300s 超时，
+    而旧实现超时后只回一句「超时 >300s」——**目标内部跑到第几项、卡在哪一步，全丢**
+    （旧代码的 `except subprocess.TimeoutExpired` 分支把 `exc.stdout` 直接扔了；Windows 上
+    `run()` 其实已经 `communicate()` 过一次并把它塞进了异常 ⇒ 信息**拿到了却被丢弃**）
+    ⇒ 归因只能靠另写探针。现在改成**两个临时文件**接 stdout/stderr：`kill()` 之后照样能读回
+    子进程已写出的字节。
+
+    为什么不是"只读 `TimeoutExpired.stdout`"：Windows 上 `subprocess.run` 的超时分支会
+    再 `communicate()` 一次等**管道 EOF**（见 CPython `subprocess.run` 源码注释），而它杀掉的
+    只是直接子进程 —— **孙进程若继承了管道句柄，那个 EOF 永远不来** ⇒ 300s 超时会退化成
+    "无限挂"。落文件不依赖 EOF（写完就能读），比两条路都更不容易挂。
+
+    ⚠️ 语义**一点没放宽**：超时仍然 `rc=124 / ok=False`，`tail` 仍以原来那句开头
+    （台账/报告/复盘都按这句话认"超时"），只是**在后面补一行诊断**。
+    """
     p = Path(script)
     t0 = time.time()
     if not p.exists():
         return ({"name": name, "script": script, "rc": None, "ok": False,
                  "tail": "脚本不存在", "secs": 0.0}, 0.0)
-    try:
-        r = subprocess.run([PY, str(p), *args], capture_output=True, timeout=timeout,
-                           cwd=str(ROOT))
-        out = (r.stdout or b"").decode("utf-8", "replace").strip().split("\n")
-        err = (r.stderr or b"").decode("utf-8", "replace").strip().split("\n")
-        tail = out[-1] if out and out[-1] else (err[-1] if err else "")
-        return ({"name": name, "script": p.name, "rc": r.returncode, "ok": r.returncode == 0,
-                 "tail": tail[:160], "secs": round(time.time() - t0, 1)}, time.time() - t0)
-    except subprocess.TimeoutExpired:
+    import tempfile
+    with tempfile.TemporaryFile() as fo, tempfile.TemporaryFile() as fe:
+        try:
+            pr = subprocess.Popen([PY, str(p), *args], stdout=fo, stderr=fe, cwd=str(ROOT))
+        except OSError as e:                                       # 解释器/权限问题
+            return ({"name": name, "script": p.name, "rc": None, "ok": False,
+                     "tail": f"启动失败（{type(e).__name__}: {str(e)[:70]}）",
+                     "secs": round(time.time() - t0, 1)}, time.time() - t0)
+        timed_out = False
+        try:
+            rc = pr.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            rc = None
+            try:
+                pr.kill()                       # Windows = TerminateProcess（只杀直接子进程）
+            except OSError:
+                pass
+            try:
+                pr.wait(timeout=KILL_GRACE_S)
+            except subprocess.TimeoutExpired:
+                pass
+        secs = round(time.time() - t0, 1)
+        fo.seek(0)
+        fe.seek(0)
+        out = fo.read().decode("utf-8", "replace").strip().split("\n")
+        err = fe.read().decode("utf-8", "replace").strip().split("\n")
+    lines = [x for x in (out + err) if x.strip()]
+    if timed_out:
+        last = lines[-1] if lines else ""
+        tail = f"超时 >{timeout}s（该目标没跑完，不是通过）"
+        tail += (f"；被杀前最后一行：{last[:110]}" if last
+                 else "；被杀前**零输出**（还在导入/刚起）")
         return ({"name": name, "script": p.name, "rc": 124, "ok": False,
-                 "tail": f"超时 >{timeout}s（该目标没跑完，不是通过）",
-                 "secs": round(time.time() - t0, 1)}, time.time() - t0)
+                 "tail": tail[:200], "secs": secs}, time.time() - t0)
+    tail = out[-1] if out and out[-1] else (err[-1] if err else "")
+    return ({"name": name, "script": p.name, "rc": rc, "ok": rc == 0,
+             "tail": tail[:160], "secs": secs}, time.time() - t0)
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=COMMAND)
     ap.add_argument("--json", action="store_true", help="envelope schema=1")
-    ap.add_argument("--self-test", action="store_true", help="聚合器自检（3 例）")
+    ap.add_argument("--self-test", action="store_true", help="聚合器自检（12 例）")
     ap.add_argument("--only", help="只跑这些目标（逗号分隔显示名）")
     ap.add_argument("--timeout", type=int, default=300, help="单目标超时秒（默认 300）")
     try:

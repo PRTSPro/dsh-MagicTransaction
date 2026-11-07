@@ -44,6 +44,9 @@ from pathlib import Path
 ROOT = Path(r"E:\A-data")
 PRESET_DIR = ROOT / "apps" / "dsh_modes_preset"
 PATCH = PRESET_DIR / "cordis.patch.yml"
+# 装配登记状态（2026-11-07 新增判据的载体；见 check_install_copy / check_reconcile_state）
+STATE = ROOT / ".agents" / "state" / "预设装配.json"
+REPORT_PATH = PRESET_DIR / "cordis.patch.yml"
 # 🔴 TMP 钉扎（2026-10-22 老板批准的第二批；**只改临时根，不动判据/业务逻辑**）：
 #    受限会话下 %TEMP% 不可写时 CPython `tempfile` 会静默回落到 **cwd**（stdlib 原话
 #    "As a last resort, the current directory."）⇒ `mkdtemp()` 把临时目录建进**仓根**
@@ -902,9 +905,40 @@ def self_test() -> int:
           f"{'红' if rp_good else '不红'}  {note_good}"
           + (f"  例：{rp_good[0][:90]}" if rp_good else ""))
     ok = ok and bool(rp_bad) and not rp_good
-    print(f"==> {'自检通过' if ok else '自检失败'}（{len(cases)} 例 + 真渲染 2 例）")
-    return 0 if ok else 1
 
+    # ── 2026-11-07 新增：装配落地一致 / 重载登记 两条判据也要能红（治"改了 yml 以为生效"）──
+    def _lvl(res: list[tuple[str, str]]) -> bool:
+        return any(lv == "FAIL" for lv, _ in res)
+
+    sc: list[tuple[str, bool, bool]] = []      # (名, 实测有 FAIL, 期望有 FAIL)
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        a = tdp / "a.yml"
+        a.write_text("同一份源", encoding="utf-8")
+        b = tdp / "b.yml"
+        b.write_text("另一份落地（旧拷贝）", encoding="utf-8")
+        sha_a = _sha256(a)
+        sc.append(("装配:落地同 sha 不红", judge_install_copy(sha_a, [("web", a)]) and _lvl(
+            judge_install_copy(sha_a, [("web", a)])), False))
+        sc.append(("装配:落地不同 sha 判红", _lvl(judge_install_copy(sha_a, [("web", b)])), True))
+        sc.append(("装配:落地文件缺失判红", _lvl(judge_install_copy(sha_a, [("web", tdp / "无.yml")])), True))
+    sc.append(("装配:未装任何 profile 不红（只 WARN）", _lvl(judge_install_copy("S", [])), False))
+    good_st = {"source_sha256": "S1", "persona_expect": ["47 域"], "new_session_verified_at": "t"}
+    sc.append(("登记:同 sha 且期望在场 不红",
+               _lvl(judge_reconcile_state(good_st, "S1", "门禁 --dev 47 域")), False))
+    sc.append(("登记:缺登记文件判红", _lvl(judge_reconcile_state(None, "S1", "47 域")), True))
+    sc.append(("登记:源 sha 变了判红",
+               _lvl(judge_reconcile_state({**good_st, "source_sha256": "S0"}, "S1", "47 域")), True))
+    sc.append(("登记:persona_expect 空判红",
+               _lvl(judge_reconcile_state({**good_st, "persona_expect": []}, "S1", "47 域")), True))
+    sc.append(("登记:期望串不在源文本判红",
+               _lvl(judge_reconcile_state(good_st, "S1", "文案里没有那个数")), True))
+    for label, got, want in sc:
+        mark = "PASS" if got == want else "FAIL"
+        print(f"  {mark}  {label:26s} 期望{'红' if want else '不红'} 实际{'红' if got else '不红'}")
+    ok = ok and all(got == want for _, got, want in sc)
+    print(f"==> {'自检通过' if ok else '自检失败'}（{len(cases)} 例 + 真渲染 2 例 + 装配 {len(sc)} 例）")
+    return 0 if ok else 1
 
 def _force_utf8() -> None:
     """stdout/stderr 一律 UTF-8（**带 errors=replace 兜底**）。
@@ -922,11 +956,163 @@ def _force_utf8() -> None:
             pass
 
 
+# ---------------------------------------------------------------- 装配落地 / 重载登记（2026-11-07 新增）
+# 🔴 为什么加这两条（事故复盘 2026-11-07）：
+#   源 `cordis.patch.yml` 在 12:0x/12:22 改好（域数 45/27/75 → 47/27/76、一处两模式 → 一处三模式），
+#   `预设体检.py` 全绿、`list_plugins` 三条 preset 全 `enabled/active`、`install_bundle` 报 `already-installed`
+#   —— 但**新开的 dev 会话读到的仍是旧 persona**。根因：`install_bundle` 对"已装且版本未变"的 bundle 是
+#   **no-op**（`already-installed`），真正的重载入口只有 `plugin_manager set_bundle enabled=false → true`
+#   （返回 `application: "applied"` 才算重载；技能 `mode-preset` §2/§5 有记，2026-11-02 实测）。
+#   ⇒ 旧的四步协议里"install_bundle 重装"这一步**在 link/junction 形态下根本不触发重载**，
+#     而"新会话验人格"是人做的、会漏 ⇒ 必须把"改完 → 重载 → 登记"做成机械判据。
+#
+# 这两条判据能机械抓到的：
+#   ① **落地一致**：profile 侧 junction 指向的 `cordis.patch.yml` 内容 sha256 必须 == 源仓那份
+#      （抓：junction 断链/指向旧目录/装了拷贝版）；
+#   ② **重载登记**：源 yml 的 sha256 变了却没人 `--mark-reconciled` ⇒ 判红
+#      （抓："改了文件以为生效"这一次事故）；并把"新会话该看到的原文"写成 `persona_expect`
+#      清单，清单里任一串**不在源文本**里 ⇒ 判红（防"改了数忘了改期望值"的假绿）。
+# 抓不到的：内存里那份 composition 是否真的重载 —— **只有开新会话能证**，故 `new_session_verified_at`
+#   只做 WARN，不冒充 FAIL（判据不许假装能证明它证不了的事）。
+def _sha256(p: Path) -> str:
+    import hashlib
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def profile_copies() -> list[tuple[str, Path]]:
+    """扫 ~/.dsh/profiles/*/package.json，找出所有装了本 bundle 的 profile 及其落地路径。"""
+    out: list[tuple[str, Path]] = []
+    base = Path(os.path.expanduser("~")) / ".dsh" / "profiles"
+    if not base.is_dir():
+        return out
+    for pkg in sorted(base.glob("*/package.json")):
+        try:
+            d = json.loads(pkg.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        name = (d.get("dependencies") or {}).get("@local/dsh-modes-preset")
+        if not name:
+            continue
+        landing = pkg.parent / "node_modules" / "@local" / "dsh-modes-preset" / "cordis.patch.yml"
+        out.append((pkg.parent.name, landing))
+    return out
+
+
+def judge_install_copy(src_sha: str, copies: list[tuple[str, Path]]) -> list[tuple[str, str]]:
+    """落地一致判据（纯函数，便于自检）。未装 ≠ 失败（允许在没有该 bundle 的 profile 上体检）。"""
+    if not copies:
+        return [("WARN", "未发现任何 profile 装了 @local/dsh-modes-preset（未装即跳过落地判据）")]
+    res: list[tuple[str, str]] = []
+    for profile, landing in copies:
+        if not landing.is_file():
+            res.append(("FAIL", f"profile `{profile}` 声明了该 bundle 但落地文件不存在：{landing}"
+                                "（junction 断了/被删 ⇒ 新会话拿不到预设）"))
+            continue
+        got = _sha256(landing)
+        if got != src_sha:
+            res.append(("FAIL", f"profile `{profile}` 的落地 cordis.patch.yml 与源不一致"
+                                f"（落地 {got[:12]} ≠ 源 {src_sha[:12]}）⇒ 装的是旧拷贝或指向别处，"
+                                "按 mode-preset §2 用 `install_bundle target=link:<源路径>` 重装"))
+        else:
+            res.append(("PASS", f"profile `{profile}` 落地与源同 sha（{src_sha[:12]}）"))
+    return res
+
+
+def judge_reconcile_state(state: dict | None, src_sha: str, src_text: str) -> list[tuple[str, str]]:
+    """重载登记判据（纯函数，便于自检）。"""
+    if state is None:
+        return [("FAIL", f"缺装配登记 {STATE}：改过 cordis.patch.yml 后必须 "
+                         "`plugin_manager set_bundle enabled=false → true`（application=applied）"
+                         "再跑 `预设体检.py --mark-reconciled` 登记")]
+    res: list[tuple[str, str]] = []
+    if state.get("source_sha256") != src_sha:
+        res.append(("FAIL", f"源 cordis.patch.yml 已变（{(state.get('source_sha256') or '')[:12]} → "
+                            f"{src_sha[:12]}）但没重新装配：跑 `set_bundle enabled=false → true`，"
+                            "新会话核完 persona 再 `--mark-reconciled`"))
+    expect = state.get("persona_expect") or []
+    if not expect:
+        res.append(("FAIL", "装配登记的 `persona_expect` 为空 ⇒ 无从判「新会话该看到什么」；"
+                            "按三处门禁域数 + 模式措辞填（例：47 域 / 27 域 / 76 域 / 一处三模式）"))
+    miss = [s for s in expect if s not in src_text]
+    if miss:
+        res.append(("FAIL", "装配登记的期望串在源 yml 里找不到：" + "、".join(miss)
+                            + "（改了文案/数字却没同步登记 ⇒ 期望值本身过期）"))
+    if not state.get("new_session_verified_at"):
+        res.append(("WARN", "`new_session_verified_at` 仍空：内存 composition 是否真重载**只有开新会话能证**"
+                            "（验完跑 `--new-session-verified`）"))
+    if not res:
+        res.append(("PASS", f"装配登记与源同 sha（{src_sha[:12]}），期望串 {len(expect)} 个全在源文本里"))
+    return res
+
+
+def _read_state() -> dict | None:
+    if not STATE.is_file():
+        return None
+    try:
+        return json.loads(STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def mark_reconciled() -> int:
+    """登记"已按 §2 重载"：写源 sha + 期望串 + 时间。**只该在 set_bundle applied 之后跑。**"""
+    src_text = PATCH.read_text(encoding="utf-8")
+    old = _read_state() or {}
+    state = {
+        "_doc": "预设装配登记：源 cordis.patch.yml 的 sha256 + 新会话该看到的原文串。"
+                "改完 yml 必须 set_bundle false→true 再跑 --mark-reconciled；"
+                "判据 = 预设体检.py::check 组（门禁「预设域」）。",
+        "source": str(PATCH),
+        "source_sha256": _sha256(PATCH),
+        "reconciled_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+        "reconcile_command": "plugin_manager set_bundle target=@local/dsh-modes-preset enabled=false → true"
+                             "（两步都须 application=applied）",
+        "persona_expect": old.get("persona_expect") or DEFAULT_PERSONA_EXPECT,
+        "persona_stale_markers": old.get("persona_stale_markers") or DEFAULT_STALE_MARKERS,
+        "new_session_verified_at": old.get("new_session_verified_at"),
+    }
+    miss = [s for s in state["persona_expect"] if s not in src_text]
+    if miss:
+        print(f"✗ 期望串在源文本里找不到，拒绝登记：{'、'.join(miss)}")
+        print("  先确认源 yml 的实际措辞，再改 DEFAULT_PERSONA_EXPECT（或本文件里的 persona_expect）")
+        return 1
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"✓ 已登记装配：sha {state['source_sha256'][:12]} → {STATE}")
+    print(f"  期望串：{'、'.join(state['persona_expect'])}")
+    print("  ⚠️ 还差最后一步：**开新会话**核这些串真的出现（然后跑 --new-session-verified）")
+    return 0
+
+
+def mark_new_session_verified() -> int:
+    """登记"已在新会话里核过 persona"（人判；本判据只留痕）。"""
+    st = _read_state()
+    if st is None:
+        print("✗ 先跑 --mark-reconciled")
+        return 1
+    st["new_session_verified_at"] = __import__("datetime").datetime.now().isoformat(timespec="seconds")
+    st["new_session_verified_note"] = "已开新会话逐字核 persona 出现 persona_expect 全部串、无 stale 标记"
+    STATE.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"✓ 已登记新会话验证时间：{st['new_session_verified_at']}")
+    return 0
+
+
+#: 新会话**必须**看到的原文串（与门禁域数、模式措辞同源；改数就改这里，
+#: 判据 `judge_reconcile_state` 会核对"这些串在源文本里存在"，`--mark-reconciled` 会拒绝过期值）
+DEFAULT_PERSONA_EXPECT = ["47 域", "27 域", "76 域", "一处三模式"]
+#: 旧值 —— 新会话里出现任一 = 没重载（人工核 persona 时用；不参与门禁判红）
+DEFAULT_STALE_MARKERS = ["45 域", "75 域", "一处两模式"]
+
+
 def main() -> int:
     _force_utf8()
     as_json = "--json" in sys.argv
     if "--self-test" in sys.argv:
         return self_test()
+    if "--mark-reconciled" in sys.argv:
+        return mark_reconciled()
+    if "--new-session-verified" in sys.argv:
+        return mark_new_session_verified()
     if "--dump-rows" in sys.argv:
         text = PATCH.read_text(encoding="utf-8")
         blocks, _ = load(text)
@@ -961,6 +1147,19 @@ def main() -> int:
     facts["team_section_chars"] = check_team_protocol(blocks, _tp)
     problems.extend(_tp)
     facts.update(check_refs(problems))
+    # 装配落地一致 + 重载登记（2026-11-07；见 judge_* 的注释：治"改了文件以为生效"）
+    _src_sha = _sha256(PATCH)
+    _copies = profile_copies()
+    _ic = judge_install_copy(_src_sha, _copies)
+    facts["install_copy"] = [{"level": lv, "detail": d} for lv, d in _ic]
+    _rs = judge_reconcile_state(_read_state(), _src_sha, text)
+    facts["reconcile_state"] = [{"level": lv, "detail": d} for lv, d in _rs]
+    _warn_only: list[str] = []
+    for lv, d in _ic + _rs:
+        if lv == "FAIL":
+            problems.append(d)
+        elif lv == "WARN":
+            _warn_only.append(d)
     # 真渲染 —— 本判据的**唯一真 oracle**：白名单只证明"名字在集合里"，它证明"这套 harness
     # 收得下这段文本"（2026-10-18 事故：白名单假绿，真渲染当场抛错）
     rp, rp_note = render_probe(probe_items(blocks))
@@ -987,6 +1186,11 @@ def main() -> int:
                   f"prod−staff = {len(set(blocks['prod'].rows) - set(st.rows))} 行（须等于 PAIR_DIFF 声明）")
     print(f"  插值变量：{sorted(_rv)}（{_rv_src}）")
     print(f"  真渲染：{rp_note}")
+    for lv, d in _ic + _rs:
+        if lv != "WARN":
+            print(f"  装配：{'✓' if lv == 'PASS' else '✗'} {d}")
+    for d in _warn_only:
+        print(f"  ⚠️ 装配：{d}")
     if facts.get("retired_hits"):
         print("  已退役预设名残留：" + "; ".join(facts["retired_hits"]))
     if problems:
@@ -1009,7 +1213,7 @@ if __name__ == "__main__":
     # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
     # -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
     # `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
-    _KNOWN_FLAGS = ('--dump-rows', '--json', '--self-test')
+    _KNOWN_FLAGS = ('--dump-rows', '--json', '--self-test', '--mark-reconciled', '--new-session-verified')
     _VALUE_FLAGS = ()
     import os as _os_q, sys as _sys_q
     _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))

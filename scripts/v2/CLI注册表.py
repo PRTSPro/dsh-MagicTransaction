@@ -237,6 +237,8 @@ _PY: list[dict] = [
     dict(domain="qc", verb="影响面", kind="py", entry="scripts/v2/质检/影响面.py", stability="实验", writes=False, machine=True, dry=False, doc="影响面：改动路径 → 该跑哪些门禁域（门禁 `--affect` 的推导器，B1 2026-10-30）；共享层/载体/inputs 三条规则，**未登记路径 fail-closed rc=4**（不猜、不静默退化）。"),
     dict(domain="qc", verb="门禁域清单生成", kind="py", entry="scripts/v2/质检/门禁域清单生成.py", stability="工作台", writes=False, machine=False, dry=False, doc="生成 `.agents/docs/门禁域清单与演进.md` 的「当前域清单」（机械生成，**别手改那张表**）"),
     dict(domain="qc", verb="预设体检", kind="py", entry="scripts/v2/质检/预设体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="预设体检 —— DSH 双模式预设（dev 开发模式 / prod 生产模式）的机械判据。"),
+    dict(domain="qc", verb="交付口径体检", kind="py", entry="scripts/v2/质检/交付口径体检.py", stability="工作台", writes=False, machine=True, dry=False, doc="交付口径体检（2026-11-06）—— A3：交付读数必含「总收益（金额+%）」+「月度热力图」（D1~D4）；A2：频率迁移对照表必须按 K 线根数不变（F1~F3）；`--self-test` 自证能红。"),
+    dict(domain="app", verb="交付图表", kind="py", entry="scripts/v2/交付图表.py", stability="工作台", writes=False, machine=True, dry=False, doc="交付图表（2026-11-06）—— 老板「总收益多少 + 月度收益热力图」的固定出口：读 run 九件套出三联热力图 PNG + 打印总收益（金额+%），`--append-md` 把交付块幂等写进交付读数 md。"),
 ]
 
 # ─────────────────────────────────────────────────────────── Rust 侧（md_tools 子命令，12 个）

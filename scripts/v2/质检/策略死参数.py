@@ -51,7 +51,11 @@ ENGINE_READ = frozenset({
     "share_of_daily_amount_p50", "share_of_daily_amount_p95", "sizing_ref_rounds",
     "slippage_ticks", "snapshot_after", "snapshot_before", "taker_rate", "universe",
     "universe_mode", "violent_bar_threshold", "weight_rebalance", "xdxr",
-    "lev", "notional_lev", "size_fraction",
+    # 🔴 2026-11-05（REQ-20261105-24）：`notional_lev` **已从本白名单摘除** —— 引擎 2026-11-02
+    #    就把它删了（老板裁决 A），策略层现 fail-closed。留着它 = 本判据替一个**已不存在**的
+    #    引擎能力背锅：策略文件写了它，本判据当"引擎会读"放过 ⇒ 没人发现那文件跑不起来。
+    #    （谁再写回来，本判据按"死参数"点名，`apps\strategy\tests\test_removed_params.py` 先一步判红。）
+    "lev", "size_fraction",
     # 2026-10-27 实测补：这三个引擎也读（cli.py/pipeline.py/sources.py、engine_crypto.rs）
     "leverage_brackets", "symbol_filters", "liq_partial_buffer",
     # pipeline.py:1740 把它当 size_fraction 的别名读

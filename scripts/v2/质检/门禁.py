@@ -1332,19 +1332,36 @@ def verdict_of_rc(rc) -> str:
 #    命中不了 ⇒ 归「未知」并要求人工复核（**不猜、不按记忆登记**）。
 _KIND_DATA_GAP = "数据未补"
 _KIND_PARTIAL = "未跑完"
-_RED_ATTRIBUTION = {
+#: 🆕 2026-11-07：**已知异常未签字**（源侧脏值 / 台账 KE 状态不是 accepted·known）。
+#: 与「数据未补」处置相反：补数补不回来，要么老板在台账签字，要么改判据口径。
+_KIND_PENDING_SIGN = "待签字（已知异常未登记）"
+#: 每条 = (类别, 指纹正则, 下一步命令)。**一个域可登记多条**，按顺序**首命中生效**
+#: （2026-11-07 起：同一个域可能有两类红，旧结构只允许一条 ⇒ 只能写宽泛指纹 ⇒ 误归因）。
+_RED_ATTRIBUTION: dict[str, list[tuple[str, "re.Pattern[str]", str]]] = {
     # 池库体检：原始层缺 17 份中证调样公告详情 + 8 份附件（2026-10-27 实测 errors 原文）
-    "池库体检": (_KIND_DATA_GAP, re.compile(r"原始层只有|补落调样公告|缺 \d+ 份"),
-                 "%PY% scripts\\v2\\落地\\补落调样公告.py"),
+    "池库体检": [(_KIND_DATA_GAP, re.compile(r"原始层只有|补落调样公告|缺 \d+ 份"),
+                  "%PY% scripts\\v2\\落地\\补落调样公告.py")],
     # 加密域质检：C11*/C12* 库内落后（补数中）
-    "加密域质检": (_KIND_DATA_GAP, re.compile(r"C11[ab]?|C12[ab]?|库内落后|落后|缺口"),
-                   "%PY% scripts\\v2\\落地\\加密日更.py --from-raw"),
+    "加密域质检": [(_KIND_DATA_GAP, re.compile(r"C11[ab]?|C12[ab]?|库内落后|落后|缺口"),
+                    "%PY% scripts\\v2\\落地\\加密日更.py --from-raw")],
     # ETF 域质检：E6（源侧封禁期补不了）
-    "ETF 域质检": (_KIND_DATA_GAP, re.compile(r"E6|塌方|封禁"),
-                   "%PY% scripts\\v2\\质检\\ETF质检.py"),
-    # 东财域质检：em_margin 台账连续空批（源侧空批）
-    "东财域质检": (_KIND_DATA_GAP, re.compile(r"空批"),
-                   "%PY% scripts\\v2\\落地\\东财落地.py"),
+    "ETF 域质检": [(_KIND_DATA_GAP, re.compile(r"E6|塌方|封禁"),
+                    "%PY% scripts\\v2\\质检\\ETF质检.py")],
+    # 东财域质检：**两类红必须分开归因**（2026-11-07 修，见 §③e/③f 回归）
+    "东财域质检": [
+        # ① A4 非负红 = 源侧脏值 / 已知异常台账未签字。真形态（2026-11-07 实测 errors 原文）：
+        #    `em_margin.非负  负值列 {'rzche': 1}｜台账 A4 条目未生效：KE-006（状态=open…）`
+        #    🔴 旧指纹 `re.compile("空批")` 会先命中**通过**的 A7 行
+        #       `em_margin.台账连续空批 … 均不足连续 2 个交易日` ⇒ 把签字问题报成"数据未补"（假归因）。
+        #    指纹只认**负值非空**的形态：通过时 message 是「负值列 无」⇒ 不命中。
+        (_KIND_PENDING_SIGN, re.compile(r"负值列\s*\{\s*['\"]"),
+         "请老板在 _state\\判据\\已知异常.json 把对应 KE 条目改成 accepted/known"
+         "（本域不代签）；若是口径问题则改 A4 非负清单"),
+        # ② A7 连续空批**真红**（源侧未发布）才是「数据未补」。指纹必须命中 FAIL 分支独有措辞
+        #    `连续空批 N 个交易日`；PASS 分支是「均不足连续 2 个交易日」⇒ 不命中。
+        (_KIND_DATA_GAP, re.compile(r"连续空批\s*\d+\s*个交易日"),
+         "%PY% scripts\\v2\\落地\\东财落地.py"),
+    ],
 }
 # 「未跑完 / 不是失败」的文本指纹（与 `日更机械.py` 的人读串一致；**只在 rc≠0 时**用来区分
 # 「没跑完」与「真失败」—— 与 `日更机械.classify_pending` 同族，但这里只做归因展示，不判 rc）。
@@ -1358,15 +1375,16 @@ def classify_red(name: str, rc, text: str) -> dict:
         return {"kind": _KIND_PARTIAL,
                 "evidence": "该域报「未跑完/撞锁/让路失败」—— 不是失败，等下一轮续",
                 "next": ""}
-    ent = _RED_ATTRIBUTION.get(name)
-    if ent:
-        kind, rx, nxt = ent
-        m = rx.search(text)
-        if m:
-            return {"kind": kind, "evidence": f"台账文本命中指纹 {m.group(0)!r}", "next": nxt}
+    rules = _RED_ATTRIBUTION.get(name)
+    if rules:
+        for kind, rx, nxt in rules:            # 多规则 ⇒ **首命中生效**（顺序即优先级）
+            m = rx.search(text)
+            if m:
+                return {"kind": kind, "evidence": f"台账文本命中指纹 {m.group(0)!r}", "next": nxt}
+        kinds = "/".join(dict.fromkeys(r[0] for r in rules))
         return {"kind": "未知",
-                "evidence": f"登记为「{kind}」但台账文本**没命中指纹** {rx.pattern!r}"
-                            f" ⇒ 判据可能已失效或形态变了，人工复核",
+                "evidence": f"登记为「{kinds}」但台账文本**没命中任何指纹** "
+                            f"{[r[1].pattern for r in rules]} ⇒ 判据可能已失效或形态变了，人工复核",
                 "next": ""}
     return {"kind": "未知", "evidence": "无归因登记（先复跑该域看 errors 全文）", "next": ""}
 
@@ -1444,9 +1462,15 @@ DOMAIN_CLASS: dict[str, str] = {
     "加密事实层": "data", "公告域质检": "data", "研报域质检": "data", "期货域质检": "data", "日志域质检": "data", "数据层健康检查": "data",
     "财务质检（PIT 事件表）": "data", "ETF 域质检": "data", "内容指纹": "data", "知识库域": "data", "东财域质检": "data",
     "原始层质检": "data", "数据量级合理性（真跑档）": "data", "复盘域": "data", "业务层重建": "data", "财务可重建性": "data",
-    # ── external（6）
+    # ── external（5）
     "内存红线（占用 ≤85%）": "external", "日更载体": "external", "备份域": "external", "实盘容器": "external",
-    "磁盘水位": "external", "孤儿进程": "external",
+    "磁盘水位": "external",
+    # 🔴 2026-11-07 从 `external` **挪进 `code`**（变严）：`--dev` 档只含 struct+code，
+    #    放在 external ⇒ **开发收尾永远看不到僵尸进程**。实证代价：2026-11-06 一个僵尸
+    #    `grep` 活了 **7.6 小时**没人发现，就是因为夜间轮次跑的是 `--dev`。
+    #    成本实测 3s（`孤儿进程.py --json`）⇒ 放 code 档不拖慢收尾。
+    #    判据 = `--self-test`「⑤e `--dev` 档必须包含孤儿进程」。
+    "孤儿进程": "code",
     # ── meta（3）
     "因子域交付档": "meta", "门禁可信度": "meta", "判据自检（汇总）": "meta"
 }
@@ -1627,6 +1651,27 @@ DOMAIN_INPUTS: dict = {
     #    改技能后 `--affect .agents/skills/xxx/SKILL.md` 此前直接 rc=4（未登记），只能改用 `--sec`。
     #    登记后：改任何技能 ⇒ 命中「技能体检」域（外加 `--sec` 里的文本完整性/必驻层等仍要自己跑）。
     "技能体检": [".agents/skills"],
+    # 🔴 2026-11-05（P1-3，老板批准「你自己提的那笔账」）：**仪表台插件此前没有任何域登记输入面** ——
+    #    `apps/dsh_adata_console/**`（DSH 仪表台的 Host/Client 两个包）与
+    #    `报告/仪表台/**`（画布：自定义图表/报告的投递目录）改完后 `--affect` 直接 fail-closed（rc=4）。
+    #    为什么该命中这两个域（**只登记输入面，不改任何判据逻辑**）：
+    #      · 「文本完整性」：它扫全仓文本（SCAN_EXT 含 `.js/.json/.md`），`报告` 下按 `DIR_EXT_LIMIT`
+    #        只扫 `.md` —— 仪表台的 `client.js`/`engine.js`/`package.json`/README 与画布契约 md
+    #        本来就在它的扫描面里 ⇒ 改了必须重跑（否则"改了没人验编码/控制字符/行尾族"）。
+    #      · 「仓根洁净度」：`EXTRA_SCAN = ("scripts/v2/质检", "apps")` 会扫 `apps` **一层**目录名，
+    #        `apps/dsh_adata_console` 正在其中 ⇒ 该插件目录里若落 `tmp*/_adata_*` 这类瞬时产物家族，
+    #        正是这个域要抓的（判据 R1）。
+    #    ⚠️ 这是**变严**（多跑两个秒级静态域），不放宽任何判据；也不新增域（新增判据要另开单）。
+    # 🔴 2026-11-05（REQ-20261105-24）：两份**跨域 ledger 类 md** 此前没有输入面 ⇒ `--affect` 改它们
+    #    直接 fail-closed（rc=4，"没有任何域登记输入面"）。它们不归任何单一判据，但**「文本完整性」
+    #    真的逐字扫它们**（`SCAN_EXT` 含 `.md`：编码 / 控制字符 / 行尾族三件事）⇒ 登记到本域，
+    #    与上面仪表台「只登记输入面、不改判据」同形。⚠️ 变严（多跑一个秒级静态域）。
+    #    · `域演进与审查记录.md` = 各域历次审查/结论数字的**总 ledger**（改它必须验文本完整性；
+    #      它没有判据语义，所以不该塞进任何一个判据域去假装"复核过了"）。
+    #    · `加密域数据源与完整性.md` = 加密域源协议 + **§29 策略侧定仓口径** 的正本 ⇒ 另见 `策略契约` 行。
+    "文本完整性": ["apps/dsh_adata_console", "报告/仪表台",
+                ".agents/docs/域演进与审查记录.md", ".agents/docs/加密域数据源与完整性.md"],
+    "仓根洁净度": ["apps/dsh_adata_console"],
     "策略层测试": ["apps/strategy", "apps/strategy_rs/src", "crates"],
     # 🔴 2026-11-03（判据变严，Lead 授权）：**新增源码文件写死盘符在 `--affect` 档完全看不见** ——
     #    实测 `门禁.py --affect apps/strategy/trade_review.py` 只命中「策略层测试」+「策略契约」，
@@ -1653,7 +1698,11 @@ DOMAIN_INPUTS: dict = {
               #    （§4.5「杠杆与仓位实验的默认框架」= 老板 2026-11-04 定的「保证金→杠杆→名义」顺序，
               #    以及"禁止把名义不变当默认探索框架"）⇒ 改它等于改研发契约，必须触发本域复核。
               #    实测：未登记时 `--affect .agents/docs/策略研发方法论.md` 直接 fail-closed（rc=4）。
-              ".agents/docs/策略研发方法论.md"],
+              ".agents/docs/策略研发方法论.md",
+              # 🔴 2026-11-05（REQ-20261105-24）：`加密域数据源与完整性.md` §29 是**加密策略侧的
+              #    定仓口径正本**（weight / weight_rebalance / target_portfolio / 已移除的 notional_lev）
+              #    ⇒ 改它等于改策略契约。未登记时 `--affect` 直接 rc=4。
+              ".agents/docs/加密域数据源与完整性.md"],
     "实盘测试（快档）": ["apps/live"],
     "加密实盘测试（快档）": ["apps/live_crypto"],
     "加密容器健康（live_core）": ["apps/live_core"],
@@ -1722,6 +1771,19 @@ DOMAIN_INPUTS: dict = {
     #    `.agents/docs/已知陷阱.md` 后 `--affect` 直接 fail-closed：「1 条改动路径没有任何域登记输入面」。
     #    登记后：改陷阱文档 / 侧车索引 ⇒ 必跑「陷阱台账」域（与上面 `复盘域` 同一类补登记）。
     "陷阱台账": [".agents/docs/已知陷阱.md", ".agents/docs/陷阱台账.json"],
+    # 🔴 2026-11-07（`REQ-20261107-09` 文档同步轮；**Lead 明确批准**）：**「台账体检」域此前
+    #    一条输入面都没登记** ⇒ 实测 `门禁.py --affect README.md` 直接 fail-closed（rc=4
+    #    「1 条改动路径**没有任何域登记输入面**」）；而 `README.md` / `AGENTS.md` 正是
+    #    **事实台账的声明面**（`claims[].file` 里 4 条指向 README、多条指向 AGENTS）——
+    #    ⇒ 改这两份人读正本**不触发任何域**，声明值被写错也没人验（判据静默漏检）。
+    #    登记后：改台账本体 / 载体 / 两份人读正本 ⇒ 必跑「台账体检」。
+    #    **只加输入面（变严），不改任何域的判据与档位**；对照面 = `--affect README.md` 由 rc=4 变 rc=0。
+    "台账体检": ["scripts/v2/质检/台账体检.py", "scripts/v2/质检/事实台账.py",
+              ".agents/state/事实台账.json", "AGENTS.md", "README.md"],
+    # 2026-11-07：`预设装配.json` 是「预设域」的新登记载体（源 yml 的 sha + 期望串）——
+    # 改它等于动"装配是否已重载"的判据依据 ⇒ 必须重跑「预设域」（不登记 ⇒ `--affect` fail-closed）。
+    "预设域": ["scripts/v2/质检/预设体检.py", "apps/dsh_modes_preset",
+             ".agents/state/预设装配.json"],
     # 🔴 2026-11-03：`缺陷单.py` 是「缺陷单域」的**载体**，此前没登记输入面 ⇒ 本轮给它加
     #    `_write_with_bak()`（写前留 .bak）时 `--affect` 直接 fail-closed（"没有任何域登记输入面"）。
     #    登记后：改缺陷单库载体 ⇒ 必跑「缺陷单域」（D1~D7）。
@@ -1896,6 +1958,26 @@ def _self_test(verbose: bool = False) -> list:
     _r = classify_red("某域", RC_PARTIAL, "")
     chk("③d rc=4 ⇒ 未跑完（不论文本）", _r["kind"] == _KIND_PARTIAL, _r["kind"])
 
+    # ③e/③f 🔴 2026-11-07 回归（东财归因误判）：**同一个域可以同时有"通过的空批行"与"非负红"**。
+    #   事故：`errors` 是东财质检的**整份 JSON**（含全部 45 条，通过的行也在里面），而 A7 通过行的
+    #   name 就叫 `em_margin.台账连续空批` ⇒ 旧指纹 `re.compile("空批")` 先命中它，
+    #   把 KE-006 签字问题报成「数据未补」，把人指去跑 `东财落地.py`（补不回来的东西）。
+    _txt_em = ('{"items": [{"name": "em_margin.台账连续空批", "ok": true, "message": '
+               '"台账 27 批（0 行 7 批，均不足连续 2 个交易日）｜阈值：连续 ≥2 交易日空批即红"}, '
+               '{"name": "em_margin.非负", "ok": false, "message": '
+               "\"负值列 {'rzche': 1}｜台账 A4 条目未生效：KE-006（状态=open）\"}]}")
+    _r = classify_red("东财域质检", 1, _txt_em)
+    chk("③e 通过的 A7 空批行 + 非负红 ⇒ 归因必须指向**非负**（旧指纹 '空批' 会误报数据未补）",
+        _r["kind"] == _KIND_PENDING_SIGN and "负值列" in _r["evidence"]
+        and "东财落地" not in _r["next"], (_r["kind"], _r["evidence"][:60], _r["next"][:30]))
+    # ③f 反方向：A7 **真红**的措辞（`连续空批 N 个交易日`）仍必须归「数据未补」——
+    #    收紧指纹不许把真缺口放走（这条是 ③e 的对照组，缺它就成了"把判据改到永远绿"）。
+    _r = classify_red("东财域质检", 1,
+                      '{"name": "em_margin.台账连续空批", "ok": false, "message": '
+                      '"连续空批 3 个交易日（2026-10-30~2026-11-03）｜台账 27 批中 0 行的 3 批"}')
+    chk("③f A7 连续空批**真红** ⇒ 仍归「数据未补」（收紧指纹没把真缺口放走）",
+        _r["kind"] == _KIND_DATA_GAP and "东财落地" in _r["next"], (_r["kind"], _r["next"][:40]))
+
     # ④ 单例锁（2026-10-30，B0）：**用临时锁路径**，不碰真 `_state\门禁.lock`
     #    （否则自检会与正在跑的门禁抢同一把锁，变成"自检随机红"）。
     import tempfile as _tf
@@ -1936,6 +2018,11 @@ def _self_test(verbose: bool = False) -> list:
     chk("⑤e `--dev` 是 `--sec` 的超集（改代码不许比改文档跑得更少）",
         set(_domains_by_class(CLASS_SETS["sec"])) <= set(_domains_by_class(CLASS_SETS["dev"])),
         (len(_sec_domains), len(_domains_by_class(CLASS_SETS["dev"]))))
+    # ⑤f 🔴 2026-11-07（变严）：**僵尸进程必须在开发收尾档里**。
+    #    「进程泄漏」是开发/夜间轮次最该抓的自我污染形态，而 `--dev` 只跑 struct+code；
+    #    它原先挂在 `external`（只 `--full` 跑）⇒ 2026-11-06 一个僵尸 grep 存活 7.6h 才被发现。
+    chk("⑤f `--dev` 档必须包含「孤儿进程」（否则开发收尾看不见僵尸进程）",
+        "孤儿进程" in _domains_by_class(CLASS_SETS["dev"]), _class_of("孤儿进程"))
 
     # ⑥ JSON 优先（B2，2026-10-30）：**只许加严、不许洗白**。这四条钉住四个方向。
     _rc, _v, _w, _s, _n = decide_verdict(0, {"verdict": "FAIL"}, False, False)

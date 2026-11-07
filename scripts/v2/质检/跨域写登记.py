@@ -109,7 +109,7 @@ D3 口径（2026-11-01 换：**按行为认，不按函数名认**）
     python scripts\v2\质检\跨域写登记.py                # 人读报告（rc 0/1/2）
     python scripts\v2\质检\跨域写登记.py --check        # 短输出（门禁用）
     python scripts\v2\质检\跨域写登记.py --json         # envelope schema=1（ASCII 转义）
-    python scripts\v2\质检\跨域写登记.py --self-test    # 判据自证（19 例，临时目录里真跑）
+    python scripts\v2\质检\跨域写登记.py --self-test    # 判据自证（20 例，临时目录里真跑）
     python scripts\v2\质检\跨域写登记.py --dump-baseline  # 打印 D3 棘轮基线文本 + 与文件内基线的差异
     python scripts\v2\质检\跨域写登记.py --root DIR     # 换扫描根（自证/沙箱用；非仓根时探针断言不适用）
 
@@ -1189,6 +1189,37 @@ def _self_test() -> int:
             [(x["func"], x["line"]) for x in det] == [("run", 4)],
             str([(x["func"], x["line"]) for x in det]))
 
+        # ⑳ **2026-11-07 回归（`日志.py` D3 2→3 的真实现形态）**：基线内既有 helper 被多处**调用**
+        #    不算新副本（复用不改份数）；但**再手写一份同构 dict** ⇒ 必须判红。
+        #    事故原样：`日志.py::_emit_env` 是既有 helper（1 份）+ `cmd_grep` 的 partial 档（第 2 份），
+        #    而 `logs help --json` 又就地 `print(json.dumps({...}))` ⇒ 2→3，门禁 FAIL。
+        #    这条把"复用 helper = 不涨"与"手写 = 判红"两半都钉住 —— 只钉后半会退化成 ⑧（1→2）的同义反复。
+        _helper = ('import json\n\n\n'
+                   'def _emit_env(cmd, ok, data):\n'
+                   '    print(json.dumps({"schema": 1, "ok": ok, "command": cmd, "data": data}))\n\n\n'
+                   'def cmd_a(argv):\n'
+                   '    _emit_env("a", True, {})\n\n\n'
+                   'def cmd_b(argv):\n'
+                   '    _emit_env("b", True, {})\n')
+        w("夹具样本", _helper)
+        r = scan(root)
+        base_one = {"JSON envelope": {"夹具样本.py": 1}}
+        j_reuse = J(r, baseline=base_one)
+        row_reuse = next(x for x in j_reuse["d3"] if x["role"] == "JSON envelope")
+        w("夹具样本", _helper + '\n\ndef cmd_help(argv):\n'
+                              '    print(json.dumps({"schema": 1, "ok": True, "command": "help"}))\n')
+        r = scan(root)
+        j_hand = J(r, baseline=base_one)
+        row_hand = next(x for x in j_hand["d3"] if x["role"] == "JSON envelope")
+        chk("⑳ 复用既有 helper ⇒ 不增份数（D3 无新增/无增多）；再手写一份 ⇒ 棘轮判红（1→2，日志.py 事故形态）",
+            row_reuse["cur_all"].get("夹具样本.py") == 1
+            and not row_reuse["grown"] and not row_reuse["new_files"]
+            and j_hand["verdict"] == "FAIL" and row_hand["cur_all"].get("夹具样本.py") == 2
+            and row_hand["grown"] == [("夹具样本.py", 1, 2)],
+            f"复用后 cur_all={row_reuse['cur_all']} grown={row_reuse['grown']} "
+            f"new={row_reuse['new_files']}｜手写后 cur_all={row_hand['cur_all']} "
+            f"grown={row_hand['grown']} verdict={j_hand['verdict']}")
+
     ok = 0
     print(f"【{COMMAND} 自检】临时目录里真跑扫描，{len(checks)} 例")
     for name, passed, detail in checks:
@@ -1203,7 +1234,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=COMMAND)
     ap.add_argument("--json", action="store_true", help="envelope schema=1")
     ap.add_argument("--check", action="store_true", help="短输出（门禁用）")
-    ap.add_argument("--self-test", action="store_true", help="判据自证（19 例）")
+    ap.add_argument("--self-test", action="store_true", help="判据自证（20 例）")
     ap.add_argument("--dump-baseline", action="store_true", help="打印 D3 棘轮基线文本（收敛后重铸）")
     ap.add_argument("--root", default=str(BASE), help="扫描根（缺省 scripts\\v2）")
     a = ap.parse_args(argv)
