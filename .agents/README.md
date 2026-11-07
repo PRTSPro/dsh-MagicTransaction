@@ -5,7 +5,7 @@
 
 ## 技能清单（统一结构：`SKILL.md` = 铁律 + 任务路由，细节在各自 `references\`）
 
-共 22 个技能（2026-10-28 实测；判据 = `.agents\skills\` 目录数，与 `技能体检.py` 同源）。
+共 24 个技能（2026-11-07 实测；判据 = `.agents\skills\` 目录数，与 `技能体检.py` 同源）。
 
 | 技能 | 入口 | 用途 |
 |:--|:--|:--|
@@ -13,10 +13,10 @@
 | strategy-dev | [skills/strategy-dev/SKILL.md](skills/strategy-dev/SKILL.md) | 策略文件本身：CONFIG/REQUIRES 契约、信号形态、manage、loop 研发循环、参数规范（params_override） |
 | backtest-cli | [skills/backtest-cli/SKILL.md](skills/backtest-cli/SKILL.md) | 回测规范：`bars="lake"` **双视图**数据源（后复权信号＋原始价撮合）、**除权除息会计层**（xdxr）、复现五件套、重放对拍、9 件套产物、研究统计（study）；kline 冻结库与快照均已退役 |
 | pool-cli | [skills/pool-cli/SKILL.md](skills/pool-cli/SKILL.md) | 股票池（`ducklake_pools`，2026-09-29 由 pools.duckdb 迁入）：12 子命令、区间制语义、pit 真伪判定、csi800/预增池刷新 |
-| crypto-cli | [skills/crypto-cli/SKILL.md](skills/crypto-cli/SKILL.md) | 加密域（`ducklake_crypto`，2026-10-02 新增，`lakedb.LAKES` 第 6 条 · **在役 9 个 lake** 之一）：UTC 口径与三条硬边界、日更 ⑥b、资金费三选一、回测目标方向协议（含 `reduce_only`）、加密质检与运维 |
+| crypto-cli | [skills/crypto-cli/SKILL.md](skills/crypto-cli/SKILL.md) | 加密域（`ducklake_crypto_v2`，2026-10-02 新增、**2026-10-28 P4 切库**，`lakedb.LAKES` 第 6 条 · **在役 9 个 lake** 之一）：UTC 口径与三条硬边界、日更 ⑥b、资金费三选一、回测目标方向协议（含 `reduce_only`）、加密质检与运维 |
 | free-source-data | [skills/free-source-data/SKILL.md](skills/free-source-data/SKILL.md) | A 股免费数据源工程：通达信/腾讯/巨潮/csindex 接入配方、按值锚定、验证门、幂等日更、单位陷阱表 |
 | mtw | [skills/mtw/SKILL.md](skills/mtw/SKILL.md) | `/mtw`：打开交易模拟器 Web 控制台 + 挂实时监听（仓库副本 `apps/sim_train/mtw.skill.md`，改完两边同步） |
-| doc-sync | [skills/doc-sync/SKILL.md](skills/doc-sync/SKILL.md) | 文档同步：事实基线探针 → 过期十六类清单处置（改/补/标史/登记待修）→ 终检核验与提交 |
+| doc-sync | [skills/doc-sync/SKILL.md](skills/doc-sync/SKILL.md) | 文档同步：事实基线探针 + 台账新鲜度自检（`--fresh`）→ 过期类型清单处置（改/补/标史/登记待修）→ 终检核验与提交 |
 | deep-review | [skills/deep-review/SKILL.md](skills/deep-review/SKILL.md) | 全项目深度审查：分批编排（**并发 ≤4**）+ **结论强制落盘** + 分档对抗式证伪 + 分级 + 预算与收敛 DoD + 修复批次纪律 |
 | backup-cli | [skills/backup-cli/SKILL.md](skills/backup-cli/SKILL.md) | 整仓快照备份与灾备：snapshot/list/prune/verify/**restore**/anchor/auto/hook 八子命令、保留策略与空间守卫、恢复与演练 |
 | investment-desk | [skills/investment-desk/SKILL.md](skills/investment-desk/SKILL.md) | 投研台：知识库（`E:\投资知识库`，`md_tools kb stats/search/advise/log/review`）＋下单前建议闭环（底线集裁决、**基率默认关闭**、DEC-4 未签字只有引用权、DEC-10 来源四分类、DEC-11 解析回显）；门禁「知识库域」 |
@@ -27,20 +27,21 @@
 | fut-cli | [skills/fut-cli/SKILL.md](skills/fut-cli/SKILL.md) | 期货域（`ducklake_fut`，2026-10-13 新增）：1min 多周期落地与查询、**夜盘归下一交易日**、1 万元档品种筛选、期货回测（`--market fut`） |
 | log-cli | [skills/log-cli/SKILL.md](skills/log-cli/SKILL.md) | 统一日志系统 + 回看模块（`logs\` 分段/封口、`日志.py` list·tail·stats·grep·prune、`回看.py` 会话归档+操作台账）；门禁「日志域质检」L1~L10 |
 | daily-review | [skills/daily-review/SKILL.md](skills/daily-review/SKILL.md) | 每日复盘（DSH 03:00）：证据包 → 判断篇九节 → 改进台账闭环；**零遗留是判据**（approved 跨天判红）；判断分叉先 grill；门禁「复盘域」 |
-| deep-review | [skills/deep-review/SKILL.md](skills/deep-review/SKILL.md) | （见上表同名行）※ 本行占位勿删 |
-| mode-preset | [skills/mode-preset/SKILL.md](skills/mode-preset/SKILL.md) | 双模式预设装配（bundle→install_bundle→Loader 行→新会话验证）：一处两模式、漂移判据 `预设体检.py`、改动四步协议 |
-| dev-mode | [skills/dev-mode/SKILL.md](skills/dev-mode/SKILL.md) | 开发模式岗位：对**系统本体**负责（脚本/链路/池/因子/回测/文档/门禁 + 两个预设本身）；落盘判据与"这活儿归谁"边界 |
+| trade-review | [skills/trade-review/SKILL.md](skills/trade-review/SKILL.md) | 交易复盘（**逐轮盘内**，`strategy review`）：把已平回合还原成「入场→持仓期内路径→出场」，给 MFE/MAE、八类形态、兑现率、止损止盈反事实与分层统计；**只描述不做合格判定**（合格线 = `backtest-cli` 的 verdict + 老板三条线） |
+| mode-preset | [skills/mode-preset/SKILL.md](skills/mode-preset/SKILL.md) | 三模式（dev/prod/staff）预设装配（bundle→install_bundle→Loader 行→新会话验证）：一处三模式、漂移判据 `预设体检.py`、改动四步协议 |
+| dev-mode | [skills/dev-mode/SKILL.md](skills/dev-mode/SKILL.md) | 开发模式岗位：对**系统本体**负责（脚本/链路/池/因子/回测/文档/门禁 + 三个预设本身）；落盘判据与"这活儿归谁"边界 |
 | prod-mode | [skills/prod-mode/SKILL.md](skills/prod-mode/SKILL.md) | 生产模式岗位：投资全能员工·生产（研发策略/回测/投顾/操作单/复盘/知识沉淀）；**只读系统、只写产出**；缺陷三段处置 |
+| staff-mode | [skills/staff-mode/SKILL.md](skills/staff-mode/SKILL.md) | 幕僚模式岗位（`staff`，2026-11-02 新增）：老板的**唯一对外接口** —— 问清需求 / 把任务派给 dev·prod 队友 / 验收证据 / 用老板语言汇报；**自身不做具体开发与生产**（tool-fs 只读、无子代理/编排/装插件工具） |
 | team-collab | [skills/team-collab/SKILL.md](skills/team-collab/SKILL.md) | Agent team 跨模式协作：`spawn_teammate` 的 mode 语义与 fail-closed、**不可嵌套建团**、写权不重叠、缺陷单六段格式、拉 prod 做只读验收 |
 
 ## 常驻文档（`.agents/docs\`，AGENTS.md 索引按需读）
 
 `md_tools子命令速查` / `高频任务配方` / `日更编排` /
-`CLI接口规范` / `CLI清单` / `契约冻结清单` / `已知陷阱` / `门禁域清单与演进` / `域演进与审查记录` /
-`回测产物规范` / `对拍规范` / `备份体系` / `复盘日报` / `策略层契约` /
-`日志系统` / `技能体系` / `因子系统` / `加密域数据源与完整性` /
-`ETF域迁移与池子系统` / `期货域` / `研报系统` / `公告域` / `实盘系统设计` / `投资系统总纲`
-（共 **24 篇**，2026-10-22 实测 `ls .agents/docs/*.md`；与 `AGENTS.md` 索引一致）。
+`CLI接口规范` / `CLI清单` / `契约冻结清单` / `已知陷阱` / `门禁域清单与演进` / `门禁重构_B0-B4_结案` / `域演进与审查记录` /
+`回测产物规范` / `交易复盘口径` / `策略研发方法论` / `对拍规范` / `备份体系` / `复盘日报` / `策略层契约` / `交易口径统一` /
+`日志系统` / `技能体系` / `因子系统` / `加密域数据源与完整性` / `加密订单流数据方案` /
+`ETF域迁移与池子系统` / `期货域` / `研报系统` / `公告域` / `实盘系统设计` / `实盘容器化` / `投资系统总纲`
+（共 **30 篇**，2026-11-07 实测 `ls .agents/docs/*.md`；与 `AGENTS.md` 索引一致）。
 > **2026-10-22 文档减量（IMP-20261020-01）**：第 1 批 —— `产品方向与推进` 全文并入 `投资系统总纲` **§附**；
 > `sim_train迁Rust契约映射` + `加密域审查与迁移记录` 全文并入 `域演进与审查记录` **§附**；
 > 两篇带日期的过程产物（`CLI升级进度_20261020` / `CLI面审计_20261020`）移出 `docs\` 到 `工作区\CLI升级_20261021\`。

@@ -409,7 +409,7 @@ guard_argv(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS, command="脚本名")
    ⚠️ **指纹不许用 mtime**：DuckLake 的**只读挂载**也会更新 `catalog.db` 的 mtime（reader 打开就 touch），
    实测把 8 个脚本全判成"写了库" = 100% 假红。
    ⚠️ **排他**：对拍期间若**另一个任务**正在写某个 lake（实测：`加密收敛_20261020\_fill_driver3.py`
-   在写 `ducklake_crypto`），该 lake 的体积每几秒就变 ⇒ 必须排除并**显式标注**，不能静默当作"我写的"；
+   在写 `ducklake_crypto`，**当时（2026-10-28 切库前）的目录名**），该 lake 的体积每几秒就变 ⇒ 必须排除并**显式标注**，不能静默当作"我写的"；
 3. **编排层**：`日更机械.py --phase <phase> --dry-run` 仍列出这些步骤（加旗标不能把编排打坏）。
 
 **2026-10-21 实测**：8 个新增 `--dry-run` 的脚本 —— **8/8 通过**（rc=0 且零写入）。

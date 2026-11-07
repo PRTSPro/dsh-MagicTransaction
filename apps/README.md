@@ -6,15 +6,19 @@
 |:--|:--|
 | `sim_train\` | 交易模拟训练（Python：CLI + Python 库）：逐根/逐日回放、下单、结算、同行情重练、指标形态训练、尝试对比报表、**本地 Web 控制台（serve）+ 操作台账**；交易约束（停牌/涨跌停封板不可成交，可 `--ignore-*` 关闭）。⚠️ 2026-09-23 起为独立本地仓（主仓 ignore、永不推送）；Rust 版转正后保留为**回退实现** |
 | `sim_train_rs\` | sim_train 的 Rust 侧（workspace 成员）：接管 `serve` / `watch` / `tui` 等 **15 命令**（仅 `ind` 未迁；`report` 命令已迁但 **`report --out` 导出未迁** —— 传入按 `bad_args` 拒绝并提示走 Python 版）；二进制 `E:\A-data\scripts\md_tools\target\release\sim_train.exe`；跨语言契约互验 25 项测试 + 27 例 HTTP golden；`/mtw` 控制台走它 |
-| `strategy\` | **策略层 Python 运行器**（独立本地仓、永不推送）：loader/ctx/runner + manage 两遍管线 + 回测产物 `reports` + 股票池 universe + 快照（已退役）/研究统计；**测试总入口 `tests\run_all.py`（**12 套件**，退出码可作门禁）**；`python -m strategy …` 各子命令**须在 `E:\A-data\apps` 下运行**（否则 `No module named strategy`）；数据源正本 `bars="lake"` **双视图**直连（2026-09-29 定：`open/high/low/close`=后复权做信号 + `raw_*`=原始价做撮合/涨跌停/资金，`"lake2"` 为等价别名；财务 PIT 走 `fin_sql\fin_point_views.sql` 口径正本），**除权除息会计层默认开启**（`parquet_v2\xdxr\`），分钟级用 `bars_intraday="lake[:5min]"`（`bars="kline"` 与 `ducklake_bt` 冻结库 2026-09-29 已退役）；策略文件在 `examples\{ashare,crypto}\`（**分域**：A 股 / 加密，loader 强制校验） |
+| `strategy\` | **策略层 Python 运行器**（独立本地仓、永不推送）：loader/ctx/runner + manage 两遍管线 + 回测产物 `reports` + 股票池 universe + 快照（已退役）/研究统计；**测试总入口 `tests\run_all.py`（**12 套件**，退出码可作门禁）**；`python -m strategy …` 各子命令**须在 `E:\A-data\apps` 下运行**（否则 `No module named strategy`）；数据源正本 `bars="lake"` **双视图**直连（2026-09-29 定：`open/high/low/close`=后复权做信号 + `raw_*`=原始价做撮合/涨跌停/资金，`"lake2"` 为等价别名；财务 PIT 走 `fin_sql\fin_point_views.sql` 口径正本），**除权除息会计层默认开启**（`D:\A-data\fact\xdxr\`；2026-10-17 起，旧名 `parquet_v2\xdxr\`），分钟级用 `bars_intraday="lake[:5min]"`（`bars="kline"` 与 `ducklake_bt` 冻结库 2026-09-29 已退役）；策略文件在 `examples\{ashare,crypto}\`（**分域**：A 股 / 加密，loader 强制校验） |
 | `strategy_rs\` | 策略层 Rust 侧（workspace 成员）：撮合引擎 binary `strategy`（子命令 **`backtest` / `pool`** —— ⚠️ `runs list` **不在 Rust 侧**，它是 Python 侧 `python -m strategy runs list`）+ 股票池 CLI `strategy pool`（12 子命令） |
-| `live\` | **实盘信号台**（独立本地仓、永不推送；2026-10-09 立项）：盘后（数据 17:30 入库后）产操作单 —— 候选清单 + 持仓退出建议（**跑策略自己的 `manage()`**，与回测同源）+ 组合风控读数 + T+1 复盘；**信号=建议、持仓=事实、不自动下单**；命令 `python -m live init/buy/sell/cash/positions/run/report/eval/logs/doctor`（`--json` schema=1）；台账 `data\live.duckdb`、报告 `data\reports\<账户>\<日期>\操作单.md`；测试 `tests\run_all.py [--full]`（含**独立 SQL oracle 对拍**）；设计正本 `.agents\docs\实盘系统设计.md` |
+| `live_crypto\` | **加密实盘**（币安 U 本位合约；与 `live\` **并列、互不 import**，故障域隔离）：`risk.py` 下单前风控闸门（`intraday` 档 = **testnet-only** 5x/3.80）+ `tick.py` 日频一轮（目标权重口径）+ `intraday.py` **5m 事件**一轮 + `reconcile.py` 本地台账 vs 交易所真值对账 + `ledger.py` 台账（含 5m 事件仓）；**策略外置** `<state>/strategies` + `deploy-strategy` 一条命令换策略；🔴 信号=建议、**不自动下单**；正本 `.agents\docs\实盘容器化.md` |
+| `live_core\` | 两个实盘容器**共用**的最小原语（**不装业务逻辑**）：版本清单（`version.py`）/ 容器级健康检查（`health.py`）/ 运行锁与心跳 / 日志桥（沿用 `scripts\v2\日志.py`）；🔴「容器该不该重启」与「今天该不该出单」是两个问题 ⇒ 健康检查独立成包，`docker healthcheck` 只认退出码 |
+| `dsh_data_daily\` | **数据日更载体**（DSH 原生插件：独立调度器 + GUI 仪表盘，到点直接 spawn 脚本、不经会话）：唯一真相 = 其 `tasks.json`（**12 条全 enabled**，含 `crypto-batch` 08:15 与 11:15/15:15 两条带闸重试）；🔴 Windows `A-data *` 10 条任务全 Disabled 是**预期态、不许重建**（会与插件双跑抢 crypto 写锁）；用法 → `apps\dsh_data_daily\README.md` |
+| `dsh_modes_preset\` | **三模式预设正本**（一个 bundle 声明 `dev` 开发 / `prod` 生产 / `staff` 幕僚三个 Agent 预设）：改预设走「改 `cordis.patch.yml` → `预设体检.py` → `install_bundle` → **新开会话验人格**」四步；设计正本 `.agents\docs\投资系统总纲.md` §6，驱动技能 `dev-mode` / `prod-mode` / `staff-mode` |
+| `dsh_adata_console\` | **A-data 仪表台**（Host 半 + `ui\` 半；P0 = 「策略研发」页：策略清单 / 版本链 / 回测可视化 / 画布）：Host 半在进程内**只读**扫描 `报告\回测` 产物、建索引缓存、经 `/adata-console` 路由供数 |
 
 ## 约定
 
 1. **只读生产库**：应用读 `ducklake`（业务层 lake）、`ducklake_ind`（指标 lake）等 lake
-   （注册项八条：biz/fin/idx/pools/ind/crypto/ann/bt（**在役 7 个**，`crypto` 2026-10-02、`ann` 2026-10-05 加入），
-   其中 **`bt` 目录已于 2026-09-29 退役删除**，注册项暂留）
+   （注册项**十条**：biz/fin/idx/pools/ind/crypto/ann/rep/fut/bt（**在役 9 个**，`crypto` 2026-10-02、`ann` 2026-10-05、
+   `rep` 2026-10-12、`fut` 2026-10-13 加入），其中 **`bt` 目录已于 2026-09-29 退役删除**，注册项暂留）
    （统一挂载层 `scripts\v2\lakedb.py`，2026-09-29 五库全部 lake 化），
    一律以 `READ_ONLY` / 只读方式挂载，不写
    （lake 原生 MVCC 读写可并发；只有 `ADATA_DB_MODE=legacy` 回落单体 `.duckdb` 才有互斥语义，见 AGENTS.md 硬约束 4）

@@ -1,11 +1,12 @@
 {
  "_schema": 1,
- "_doc": "事实台账 —— 文档里反复出现的『结构计数/口径值』的单一正本。docs/skills 里凡出现这些值，必须与这里同值；值变了改这里一处，然后跑 `python scripts\\v2\\质检\\事实台账.py --漂移` 找出全部文案漂移处。新增事实见 references\\事实台账.md。",
+ "_doc": "事实台账 —— 文档里反复出现的『结构计数/口径值』的单一正本。docs/skills 里凡出现这些值，必须与这里同值；值变了改这里一处，然后跑 `python scripts\\v2\\质检\\事实台账.py --drift` 找出全部文案漂移处。新增事实见 references\\事实台账.md。",
  "_维护规则": [
   "值只由『权威来源』给出 —— 不允许从别的文档抄（那正是漂移的来源）",
-  "实测日期必填；口径未变而数字自然增长（体量/水位/快照份数）不必追，见 doc-sync SKILL 铁律 5",
+  "实测日期必填；口径未变而数字自然增长（体量/水位/快照份数）不必追，见 doc-sync SKILL 铁律 9",
   "声明方（claims）是本仓内『会写这个数』的路径，只用于扫描收窄，不是白名单",
-  "退役/历史意义上的旧值必须用 note 说明，否则会被判漂移"
+  "退役/历史意义上的旧值必须用 note 说明，否则会被判漂移",
+  "🔴 2026-11-07 新增：本文件的值**也会过期** —— `--drift` 绿只证明『文档与台账同值』，不证明值对。台账↔权威源由 `%PY% .agents\\skills\\doc-sync\\references\\文档同步自检.py --fresh` 核（每条事实必须有机械解析器，没有则判红）"
  ],
  "facts": {
   "在役lake数": {
@@ -13,7 +14,7 @@
    "unit": "个",
    "authority": "python -c \"import sys;sys.path.insert(0,r'E:\\A-data\\scripts\\v2');import lakedb;print([k for k in lakedb.LAKES])\"",
    "authority_note": "LAKES 注册项 10 条，其中 bt 已退役（catalog 不存在）⇒ 在役 9：biz/fin/idx/pools/ind/crypto/ann/rep/fut｜2026-10-28：模式加了 `(?<![a-zA-Z])` 负向断言 —— 原模式会把 `ducklake_*` 里的 lake 当命中，在总纲里误报 3 处（写的是 None/19）",
-   "measured": "2026-10-14",
+   "measured": "2026-11-07",
    "claims": [
     {
      "file": "AGENTS.md",
@@ -60,8 +61,8 @@
    "value": 76,
    "unit": "个",
    "authority": "%PY% scripts\\v2\\质检\\门禁域清单生成.py --check  # 末行「✓ 门禁域清单与 GATES 一致（N 域）」里的 N 就是域数；不一致时 rc=1",
-   "authority_note": "门禁自身不硬编码域数（门禁.py 用 len(rows)/len(GATES)）。2026-10-26 实测 AST 解析 `门禁.py::GATES` = **83**（+本次新增的「CLI 统一入口」「台账体检」两域）。⚠️ 旧值 61 的权威命令是 `%PY% -c \"…\"` 那一串转义引号，**在 shell 下 rc=1 打不开**（DEF-20261026-26 的实锤：判据自己先坏了）。本值现由**门禁自身完整性 I4** 机械核对：`门禁.py --only <任一路径>` 启动时会比 `len(GATES)`，不一致当场 rc=1。",
-   "measured": "2026-10-30",
+   "authority_note": "门禁自身不硬编码域数（门禁.py 用 len(rows)/len(GATES)）。🔴 **2026-11-07 实测重定口径**：`门禁域清单生成.py --check` rc=1 **不等于域数过期** —— 该脚本比对的是整份生成文本（HEADER+表+演进段），实测当天 rc=1 的唯一差异是**第 75 域「磁盘水位」的说明文字**与 GATES 字面量不同，域数本身 76=76。⇒ 判『域数是否过期』只看本条的机械解析器（GATES 条数）；说明文字漂移归「门禁域清单」文档自己的链路，别混成一个判据（混了会变成「永远红的仪器」）。",
+   "measured": "2026-11-07",
    "claims": [
     {
      "file": "README.md",
@@ -91,8 +92,8 @@
    "value": 45,
    "unit": "个",
    "authority": "scripts\\md_tools\\target\\release\\strategy.exe pool list  # 数据行数（表头+分隔线各 1 行）",
-   "authority_note": "2026-10-14 实测 47 行输出 ⇒ 45 池；文档多处仍写 44（2026-10-11 值）",
-   "measured": "2026-10-14",
+   "authority_note": "2026-11-07 重测：47 行输出（表头+分隔线各 1 行）⇒ 45 池，与台账同值",
+   "measured": "2026-11-07",
    "claims": [
     {
      "file": ".agents/docs/ETF域迁移与池子系统.md",
@@ -100,6 +101,11 @@
     },
     {
      "file": ".agents/docs/投资系统总纲.md",
+     "pattern": "在役\\s*\\d+\\s*池",
+     "mode": "exact"
+    },
+    {
+     "file": "README.md",
      "pattern": "在役\\s*\\d+\\s*池",
      "mode": "exact"
     },
@@ -115,11 +121,11 @@
    "history": "2026-10-11 实测 44；2026-10-14 实测 45（新增池）"
   },
   "技能数": {
-   "value": 22,
+   "value": 24,
    "unit": "个",
-   "authority": "Get-ChildItem E:\\A-data\\.agents\\skills -Directory  # 每个目录一个技能（SKILL.md 存在于全部）",
-   "authority_note": ".agents\\README.md 技能表与 AGENTS.md 技能清单段必须同值；技能体检.py 校验 name=目录名",
-   "measured": "2026-10-18",
+   "authority": "%PY% -c \"import pathlib;print(len(list(pathlib.Path('.agents/skills').glob('*/SKILL.md'))))\"  # 一个技能 = 一个含 SKILL.md 的目录",
+   "authority_note": "🔴 2026-11-07：**本条就是「台账自身过期」的活样本** —— 它从 2026-10-18 起停在 22，而真值已是 24（`staff-mode`/`trade-review` 两个技能加了没登记），整整 20 天无人重测；期间 `事实台账.py --drift` 全绿（因为文档与台账写了同一个错数），`事实台账.py --check` 对本条直接 `[SKIP]（权威源需人工实测）`。⇒ 现由 `文档同步自检.py --fresh` 用上面这条**可机械执行的**权威命令核。`.agents\\README.md` 技能表与 AGENTS.md 技能清单段必须同值；技能体检.py 校验 name=目录名",
+   "measured": "2026-11-07",
    "claims": [
     {
      "file": ".agents/README.md",
@@ -127,14 +133,14 @@
      "mode": "exact"
     }
    ],
-   "coverage_note": "技能清单以『名字枚举』形式书写，没有可靠的数字锚 → 本事实**不做数字扫描**，靠 .agents\\README.md 与 AGENTS.md 两处清单逐名对照（属人工判据）｜2026-10-28：已在 .agents/README.md 技能清单段加『共 22 个技能』作数字锚，本事实改为可机械核"
+   "coverage_note": "技能清单以『名字枚举』形式书写，没有可靠的数字锚 → 本事实**不做数字扫描**，靠 .agents\\README.md 与 AGENTS.md 两处清单逐名对照（属人工判据）｜2026-10-28：已在 .agents/README.md 技能清单段加『共 N 个技能』作数字锚，本事实改为可机械核｜🔴 **2026-11-07：那个数字锚现在就写着旧值 22（真值 24）** —— 本条由 22 改 24 之后，`事实台账.py --drift` 会**由绿转红**并点名 `.agents\\README.md:8`；那是**真红**（数与真值不符），不是误报，属第二阶段全仓同步的必改项（本单写权不含该文件）"
   },
   "git跟踪md数": {
-   "value": 131,
+   "value": 168,
    "unit": "篇",
    "authority": "git -c core.quotePath=false ls-files '*.md'",
-   "authority_note": "doc-sync 的分工与工作量估算基准；2026-10-02 文档同步曾记『97 篇』，2026-10-14 上午记 128 篇",
-   "measured": "2026-10-14",
+   "authority_note": "doc-sync 的分工与工作量估算基准；2026-10-02 文档同步曾记『97 篇』，2026-10-14 上午记 128 篇，2026-11-07 实测 168 篇（自然增长，decay=grows ⇒ 只报不判）",
+   "measured": "2026-11-07",
    "decay": "grows",
    "claims": []
   },
@@ -143,7 +149,7 @@
    "unit": "行",
    "authority": "scripts\\v2\\质检\\技能体检.py 的 MAX_LINES 常量",
    "authority_note": "权威 = `技能体检.py::MAX_LINES`（**硬上限 300**，DEF-20261026-19 老板 2026-10-26 拍板 120→300）；另有 `WARN_LINES = 120` 是**告警线**（超了只提示下沉 references，不判红）—— 本事实只登记硬上限，120 属另一档，别混读",
-   "measured": "2026-10-28",
+   "measured": "2026-11-07",
    "claims": [
     {
      "file": "AGENTS.md",
@@ -164,10 +170,29 @@
    "value": 66867,
    "unit": "条",
    "authority": "duckdb: SELECT count(*) FROM read_parquet('D:/A-data/fact/xdxr/*.parquet')",
-   "authority_note": "随日更/回补增长 ⇒ 数字增长不必追（见 doc-sync SKILL 铁律 5）；只有口径变（列名/过滤规则）才需全链路改",
+   "authority_note": "随日更/回补增长 ⇒ 数字增长不必追（见 doc-sync SKILL 铁律 9）；只有口径变（列名/过滤规则）才需全链路改",
    "measured": "2026-10-03",
    "decay": "grows",
    "claims": []
+  },
+  "过期类型数": {
+   "value": 18,
+   "unit": "类",
+   "authority": "%PY% .agents\\skills\\doc-sync\\references\\文档同步自检.py --fresh  # 机械解析器 = 数 references\\过期类型清单.md 里 `| N |` 编号行数",
+   "authority_note": "🔴 这条事实是「计数会漂」的**原始样本**：doc-sync 自己的「过期类型数」历史上 13→14→15→16 漂了四次（连维护过期清单的技能自己也过期）。2026-11-07 加了第 17 类（计数正本自身过期 = 假绿）与第 18 类（扫描面失效 → 假归零），并**把它登记进台账 + 配机械解析器**，从此改清单不改台账 ⇒ `文档同步自检.py --fresh` 当场判红。值只许由解析器给，不许从任何文档抄",
+   "measured": "2026-11-07",
+   "claims": [
+    {
+     "file": ".agents/skills/doc-sync/SKILL.md",
+     "pattern": "过期类型清单[^\\n]{0,8}列出的\\s*(\\d+)\\s*条",
+     "mode": "exact"
+    },
+    {
+     "file": ".agents/skills/doc-sync/references/事实台账.md",
+     "pattern": "过期类型清单[^\\n]{0,8}列出的\\s*(\\d+)\\s*条",
+     "mode": "exact"
+    }
+   ]
   }
  }
 }

@@ -109,6 +109,7 @@
   口径正本与实测 → `.agents\docs\加密域数据源与完整性.md` §36 + `工作区\加密业务层重建_20261028\dev-cutover_自证_B3资金费同源判定_20261028.md`。
   🔴 **2026-10-28 起 `crypto status` 的"水位"= 逐标的覆盖率分位，不再是全库 `max(ts)`**（P6，缺陷实测：首行报"滞后 12.3h ok"而 528 只里只有 8 只在 6h 内新鲜）：
   人读表列 = `行数 / 新鲜/总 / 中位落后(h) / p90(h) / 全库最新(非水位) / 状态`；判据 = **中位落后 > `--cadence-hours`（缺省 26h）⇒ stale**。
+  🔴 **落后的起算点（2026-11-06 修）**：`ts` 是**开盘**标记 ⇒ **`1d` 从「覆盖结束」（ts+24h）起算**（先前按 ts 算，日线 `now−ts` 恒 24~32h ⇒ 结构上永远 stale，老板："crypto 从没有 ok 过"）；1m/1h 等日内档仍按 `ts`（**读数逐值不变**），4h/8h 仍按 `ts`（**已知残差**：最多少报一个桶长）。`md_tools status` 的 `crypto` 节同源（`status.rs::lag_cover_correction_hours`）。口径正本 → `.agents\docs\加密域数据源与完整性.md` §35.6。
   🆕 **时区可见性（同日加固，lead 拍板）**：**人读首行打印两个时钟** —— `水位基准 = **系统 UTC** <t>；duckdb 会话墙钟 <t>，相对 UTC <±h>`（会话非 UTC 时追加 ⚠️）。
   落后小时一律按**系统 UTC**（`crypto.rs::utc_now_str()`，纯 `std::time`）算，SQL 侧时刻走**参数**而不是 `now()` ⇒ 会话时区怎么变都不漂（实测踩过 Rust duckdb=UTC / 本机 Python duckdb=本地+8，差 8.1h）。
   JSON 另加 `session_wallclock` / `session_tz_offset_hours` / `session_is_utc`。
