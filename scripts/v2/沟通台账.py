@@ -17,6 +17,9 @@
 >   show   <id> [--json]
 >   update <id> [--status S] [--understood U] [--dispatch "名字|mode|任务"]
 >                [--evidence P] [--report T] [--feedback T] [--note T]
+>                ⚠️ `--dispatch`/`--evidence`/`--report`/`--feedback`/`--note` **可重复给**（多条累积）；
+>                   `--status`/`--understood` 仍是单值（set 语义）。
+>                   （2026-11-08 修：此前一律覆盖式取值 ⇒ 连发 3 条 `--dispatch` 只记最后 1 条）
 >   close  <id> --result T
 >   --self-test   纯函数 + 临时目录自检（含负例：坏 frontmatter/非法状态必须被报出来）
 > 退出码：0 成功 / 1 失败（--self-test 时 0 = 全部用例通过）/ 2 用法错误
@@ -56,6 +59,11 @@ FRONT_KEYS = ("id", "title", "status", "kind", "owner", "opened", "closed", "req
 # 列表排序：在办的排前面（等人拍板的最前）→ 完结的排后面
 STATUS_RANK = {"clarifying": 0, "blocked": 1, "dispatched": 2, "running": 3,
                "reviewing": 4, "reporting": 5, "done": 8, "cancelled": 9}
+
+#: `update` 里**可重复**的旗标（值累积成 list）—— 语义都是"追加一段正文"。
+#: 🔴 2026-11-08 加：11-07 03:00 轮实测「Only the last --dispatch was recorded」⇒
+#:    覆盖式取值会把前几条**静默丢掉**（不报错）。`--status`/`--understood` 是 set 语义，仍单值。
+_MULTI_OPTS = frozenset({"--dispatch", "--evidence", "--report", "--feedback", "--note"})
 
 
 def _force_utf8() -> None:
@@ -331,7 +339,7 @@ def cmd_update(args: list[str]) -> int:
         return 2
     eid = pos[0]
     opt = _parse_opts(args, {"--status", "--understood", "--dispatch", "--evidence",
-                             "--report", "--feedback", "--note"})
+                             "--report", "--feedback", "--note"}, multi=_MULTI_OPTS)
     e = _find(eid)
     if e is None:
         print(f"没有这条台账：{eid}", file=sys.stderr)
@@ -352,33 +360,47 @@ def cmd_update(args: list[str]) -> int:
     if understood:
         text = _replace_section(text, "我的理解", understood)
         changed.append("理解已更新")
-    dispatch = (opt.get("--dispatch") or "").strip()
-    if dispatch:
-        parts = [p.strip() for p in dispatch.split("|")]
-        if len(parts) != 3 or parts[1] not in ("dev", "prod"):
+    # 派单：可多条（重复给 `--dispatch`）。**校验全部前置** —— 任一条格式非法 ⇒ rc=2 且
+    # 一个字节都不落盘（与修前同一条原子性保证：先全验，再统一写）。
+    _raw_dispatch = opt.get("--dispatch") or []
+    _parsed_dispatch: list[list] = []
+    for _d in _raw_dispatch:
+        _parts = [p.strip() for p in str(_d).split("|")]
+        if len(_parts) != 3 or _parts[1] not in ("dev", "prod"):
             print("--dispatch 格式：\"队友名|dev|任务\"（mode 必须是 dev 或 prod）", file=sys.stderr)
+            if len(_raw_dispatch) > 1:
+                print("  （多条请重复给 `--dispatch`；本次收到 %d 条，第 %d 条不合法：%r）"
+                      % (len(_raw_dispatch), len(_parsed_dispatch) + 1, _d), file=sys.stderr)
             return 2
-        text = _append_section(text, "分派", f"- {_now()} 派给 **{parts[0]}**（mode={parts[1]}）：{parts[2]}")
-        if not status and parse_frontmatter(text).get("status") == "clarifying":
-            text = _set_front(text, "status", "dispatched")
-            text = _append_section(text, "证据与状态", f"- {_now()} 状态 = dispatched（派单）")
+        _parsed_dispatch.append(_parts)
+    for _i, parts in enumerate(_parsed_dispatch, 1):
+        _tag = "(%d/%d) " % (_i, len(_parsed_dispatch)) if len(_parsed_dispatch) > 1 else ""
+        text = _append_section(text, "分派",
+                               f"- {_now()} {_tag}派给 **{parts[0]}**（mode={parts[1]}）：{parts[2]}")
         changed.append(f"派单→{parts[0]}({parts[1]})")
-    evidence = (opt.get("--evidence") or "").strip()
-    if evidence:
-        text = _append_section(text, "证据与状态", f"- {_now()} 证据：`{evidence}`")
-        changed.append("证据")
-    report = (opt.get("--report") or "").strip()
-    if report:
-        text = _append_section(text, "汇报记录", f"- {_now()} {report}")
-        changed.append("汇报")
-    feedback = (opt.get("--feedback") or "").strip()
-    if feedback:
-        text = _append_section(text, "老板反馈", f"- {_now()} {feedback}")
-        changed.append("老板反馈")
-    note = (opt.get("--note") or "").strip()
-    if note:
-        text = _append_section(text, "证据与状态", f"- {_now()} 备注：{note}")
-        changed.append("备注")
+    if _parsed_dispatch and not status and parse_frontmatter(text).get("status") == "clarifying":
+        text = _set_front(text, "status", "dispatched")
+        text = _append_section(text, "证据与状态", f"- {_now()} 状态 = dispatched（派单）")
+    for _ev in (opt.get("--evidence") or []):
+        _ev = str(_ev).strip()
+        if _ev:
+            text = _append_section(text, "证据与状态", f"- {_now()} 证据：`{_ev}`")
+            changed.append("证据")
+    for _rp in (opt.get("--report") or []):
+        _rp = str(_rp).strip()
+        if _rp:
+            text = _append_section(text, "汇报记录", f"- {_now()} {_rp}")
+            changed.append("汇报")
+    for _fb in (opt.get("--feedback") or []):
+        _fb = str(_fb).strip()
+        if _fb:
+            text = _append_section(text, "老板反馈", f"- {_now()} {_fb}")
+            changed.append("老板反馈")
+    for _nt in (opt.get("--note") or []):
+        _nt = str(_nt).strip()
+        if _nt:
+            text = _append_section(text, "证据与状态", f"- {_now()} 备注：{_nt}")
+            changed.append("备注")
     if not changed:
         print("没有任何要更新的字段（见 --help）", file=sys.stderr)
         return 2
@@ -409,9 +431,17 @@ def cmd_close(args: list[str]) -> int:
     return 0
 
 
-def _parse_opts(args: list[str], value_flags: set[str]) -> dict:
-    """`--k v` 形式取值（本 CLI 不接受 `--k=v`）。"""
-    out: dict[str, str] = {}
+def _parse_opts(args: list[str], value_flags: set[str],
+                multi: "set[str] | frozenset[str]" = frozenset()) -> dict:
+    r"""`--k v` 形式取值（本 CLI 不接受 `--k=v`）。
+
+    🔴 2026-11-08：`multi` 里的旗标**可重复**，值累积成 `list`；其余仍是单值。
+    修的病（11-07 03:00 轮实测留痕「Only the last --dispatch was recorded」）：
+    原来一律 `out[a] = args[i+1]` ⇒ **连发 3 条 `--dispatch` 只留下最后 1 条**，前两条静默丢失
+    （不报错、不告警）。受影响的 5 个旗标全是"追加一段正文"语义（派单/证据/汇报/反馈/备注），
+    天然可以多条 —— 所以按多值解析，不是给某一旗标打特例补丁。
+    """
+    out: dict = {}
     i = 0
     while i < len(args):
         a = args[i]
@@ -419,7 +449,11 @@ def _parse_opts(args: list[str], value_flags: set[str]) -> dict:
             if a in value_flags:
                 if i + 1 >= len(args):
                     raise SystemExit(f"{a} 缺值")
-                out[a] = args[i + 1]
+                if a in multi:
+                    out.setdefault(a, [])
+                    out[a].append(args[i + 1])
+                else:
+                    out[a] = args[i + 1]
                 i += 2
                 continue
             raise SystemExit(f"未知旗标 {a}（用 --help 看用法）")
@@ -484,6 +518,28 @@ def self_test() -> int:
         with redirect_stdout(StringIO()):
             rc_bad = cmd_update([ID2, "--status", "finished"])
         chk("非法 status 被拒", rc_bad == 2, f"rc={rc_bad}")
+        # ⑥b **多条 `--dispatch` 必须全部落盘**（2026-11-08 新增，负例/正例成对）
+        #     回滚前实测：`_parse_opts` 覆盖式存值 ⇒ 3 条只留最后 1 条，前两条**静默丢失**。
+        #     这里断的是"正文里三条都在"，不是"rc=0"—— 后者修前也成立（假绿）。
+        _before_n = (_find(ID2, LEDGER_ROOT) or {"text": ""})["text"].count("派给 **")
+        with redirect_stdout(StringIO()):
+            rc = cmd_update([ID2, "--dispatch", "d-one|dev|一", "--dispatch", "d-two|dev|二",
+                             "--dispatch", "d-three|prod|三"])
+        e = _find(ID2, LEDGER_ROOT) or {"text": "", "front": {}}
+        _n_disp = e["text"].count("派给 **") - _before_n        # 只数本次新增（⑤ 已派过 1 条）
+        chk("3 条 --dispatch 全部落盘（修前只 1 条）", rc == 0 and _n_disp == 3, f"rc={rc} 新增={_n_disp}")
+        chk("3 条 --dispatch 逐条点名",
+            all(x in e["text"] for x in ("d-one", "d-two", "d-three")),
+            "缺：" + "/".join(x for x in ("d-one", "d-two", "d-three") if x not in e["text"]))
+        chk("多条时带 (i/N) 序号（人读可数）", "(3/3)" in e["text"])
+        # ⑥c 负例：3 条里**第 2 条**非法 ⇒ rc=2 且台账**逐字节未变**（原子性，免半写）
+        _before = (LEDGER_ROOT / f"{D}-02" / "台账.md").read_bytes()
+        with redirect_stdout(StringIO()):
+            rc_bad2 = cmd_update([ID2, "--dispatch", "ok|dev|合法",
+                                  "--dispatch", "bad|qa|mode 非法", "--dispatch", "ok2|dev|合法2"])
+        _after = (LEDGER_ROOT / f"{D}-02" / "台账.md").read_bytes()
+        chk("第 2 条 mode 非法 ⇒ rc=2 且台账逐字节未变",
+            rc_bad2 == 2 and _before == _after, f"rc={rc_bad2} 变={_before != _after}")
         # ⑦ close 结单
         with redirect_stdout(StringIO()):
             rc = cmd_close([ID2, "--result", "完成"])

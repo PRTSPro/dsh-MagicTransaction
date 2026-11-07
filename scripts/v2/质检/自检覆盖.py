@@ -55,6 +55,18 @@ AGG = ROOT / "scripts" / "v2" / "质检" / "判据自检.py"
 #: 判据脚本扫描面（新增判据目录要加在这里 —— 漏加 = 漏检，见已知陷阱「判据的 --path 就是覆盖面」）
 SCAN_DIRS = ["scripts/v2/质检", "scripts/v2/策略契约"]
 
+#: 🔴 2026-11-08 加：**目录外的点名脚本**（只收编点名的那一个，不整目录纳入）。
+#:
+#: 起因：`scripts\v2\沟通台账.py --self-test`（23 例，含「3 条 --dispatch 全部落盘」的负例）
+#: **没有任何门禁/聚合器在跑** —— 与「判据腐烂」是同族（写了自检却没人跑 ⇒ 可以长期漂移）。
+#: 为什么不把整目录 `scripts/v2` 加进 `SCAN_DIRS`：实测该目录根下**16 个**脚本带 `--self-test`，
+#: 按本脚本的三条通道（C1 门禁命令带旗标 / C2 判据自检登记 / C3 豁免）逐个算，
+#: **13 个未覆盖**（`CLI注册表` `CLI词表` `_cli` `交付图表` `原始层` `回看` `备份删除窗口` `复盘`
+#: `工作区归档` `日志` `缺陷单` `补拉原始层` `沟通台账`）。其中多条其实**由具体域在跑**
+#: （例：`复盘.py` 的 self_test 由「复盘域」在主判据路径里无条件调用，静态判据看不见）⇒
+#: 整目录纳入会造 13 条假红，正确做法是**逐条核过后点名收编**。本表就是那个名单，按需增长。
+SCAN_FILES = ["scripts/v2/沟通台账.py"]
+
 #: 豁免表：{脚本文件名: 理由}。**新增条目必须写清"谁在跑它的自检"**，否则不批。
 EXEMPT: dict[str, str] = {
     "东财质检.py": "自检 6 例的语义由「落地脚本回归」域 EM-06 覆盖（A6 落后基准口径）；本脚本自检仍可手工跑",
@@ -173,6 +185,16 @@ def collect() -> dict:
             flags = _selftest_flags(_read(p))
             if flags:
                 cands.append({"rel": str(p.relative_to(ROOT)), "name": p.name, "flags": flags})
+    # 目录外的点名脚本（SCAN_FILES）：找不到文件**不静默跳过** —— 名单留着、文件没了
+    # 等于"判据被删却没人发现"，这条由 R3「点名脚本不存在」显式报出来。
+    for rel in SCAN_FILES:
+        p = ROOT / rel
+        if not p.is_file():
+            cands.append({"rel": rel, "name": p.name, "flags": [], "missing": True})
+            continue
+        flags = _selftest_flags(_read(p))
+        if flags:
+            cands.append({"rel": rel, "name": p.name, "flags": flags})
     return {"candidates": cands, "gate_commands": _gate_commands(),
             "aggregator": sorted(_aggregator_targets())}
 
@@ -186,7 +208,13 @@ def judge(facts: dict, exempt: dict[str, str] | None = None) -> dict:
     warns: list[str] = []
     n_c1 = n_c2 = n_c3 = n_c4 = 0
     uncovered: list[str] = []
+    missing: list[str] = []
     for c in facts.get("candidates", []):
+        if c.get("missing"):                    # SCAN_FILES 点名了但文件没了 ⇒ 不许静默跳过
+            missing.append(c["rel"])
+            fails.append(f"{c['rel']}：`SCAN_FILES` 点名的脚本**不存在** ⇒ 判据被删/被挪却没人知道"
+                         "（改路径就同步改名单；真要删判据就把名单一行也删掉并在交付里说明）")
+            continue
         if any(c["name"] in cmd and ("--self-test" in cmd or "--with-self-test" in cmd)
                for _d, cmd in gcmds):
             n_c1 += 1
@@ -210,7 +238,8 @@ def judge(facts: dict, exempt: dict[str, str] | None = None) -> dict:
     verdict = "FAIL" if fails else ("WARN" if warns else "PASS")
     return {"verdict": verdict, "fails": fails, "warns": warns,
             "n_candidates": len(facts.get("candidates", [])),
-            "c1": n_c1, "c2": n_c2, "c3": n_c3, "c4": n_c4, "uncovered": uncovered}
+            "c1": n_c1, "c2": n_c2, "c3": n_c3, "c4": n_c4,
+            "uncovered": uncovered, "missing": missing}
 
 
 def _self_test() -> int:
@@ -279,6 +308,26 @@ def _self_test() -> int:
         chk(f"⑨ 证伪：拿掉聚合器条目 ⇒ 判据必须红并点名 {_NAME}（不许被别处掩成假绿）",
             j["verdict"] == "FAIL" and any(_NAME in x for x in j["fails"]),
             (j["verdict"], j["fails"][:1]))
+
+    # ── ⑩⑪ SCAN_FILES（点名收编，2026-11-08）──────────────────────────────────────
+    # 事故形态：`scripts\v2\沟通台账.py --self-test`（23 例，含「3 条 --dispatch 全部落盘」）
+    # **没有任何门禁/聚合器在跑** —— 与 ⑧⑨ 同族（写了自检却永不执行）。修法 = ①点名收编进
+    # `SCAN_FILES` ②登记聚合器 `TARGETS`。下面两例把"名单生效"与"名单漂了会红"钉死：
+    #   ⑩ 反向：名单点名的脚本不存在 ⇒ 必须红并点名（删判据/改路径却不改名单 = 静默失明）；
+    #   ⑪ 正向：真仓扫描结果里**必须**出现 `scripts/v2/沟通台账.py`（证明 SCAN_FILES 真生效，
+    #      不是"名单写了但 collect() 没读"—— 那是最典型的假绿形态）。
+    _NAME2 = "沟通台账.py"
+    j = judge({**base, "candidates": [{"rel": "scripts/v2/沟通台账.py", "name": _NAME2,
+                                       "flags": [], "missing": True}]}, {})
+    chk("⑩ 名单点名的脚本不存在 ⇒ 判红且点名（不许静默跳过）",
+        j["verdict"] == "FAIL" and any("沟通台账.py" in x for x in j["fails"]),
+        (j["verdict"], j["fails"][:1]))
+    _rels = [c.get("rel") for c in facts_real.get("candidates") or []]
+    chk("⑪ 真仓回归：`SCAN_FILES` 生效 ⇒ 扫描结果里有 scripts/v2/沟通台账.py",
+        "scripts/v2/沟通台账.py" in _rels, str(_rels[-3:]))
+    chk("⑪b 真仓回归：沟通台账.py 已被判为「已覆盖」（C2 聚合器），不许出现在 uncovered",
+        _NAME2 not in (judge(facts_real).get("uncovered") or []),
+        str(judge(facts_real).get("uncovered")[:3]))
 
     ok = 0
     print(f"【{COMMAND} 自检】{len(checks)} 例")
