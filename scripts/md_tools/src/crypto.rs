@@ -511,6 +511,9 @@ const DEFAULT_CADENCE_H: f64 = 26.0;
 //    `工作区/加密水位_20261028/加密数据水位报告_20261028.md` §0/§1.2）。
 // 新口径（**只加不改**：`latest`/`lag_hours` 保留原义，判据另立）：
 //    · `median_lag_hours` / `p90_lag_hours` = **逐标的**最后 ts 相对"现在"的落后小时分位；
+//      🆕 2026-11-06：`1d` 等**日及以上**档位改从 **bar 覆盖结束**（`ts+24h`）起算 ——
+//      `ts` 是全档的**开盘**标记（实测，见 `status.rs::bar_span_hours`），按 ts 起算会让
+//      日线读数恒多 24h ⇒ `kline:1d` **永远 stale**（rc=1，老板："crypto 从没有 ok 过"）。
 //    · `symbols_fresh` / `symbols_total` = 距本次水位 ≤`COVER_TOL_H` 的标的数（与
 //      `加密质检.py` C7、`md_tools status` 的加密节**同口径**：容差 6h）；
 //    · 判据 = **中位落后 > 节奏(fresh cadence)** ⇒ stale（"超过一半的标的都落后了"才算落后；
@@ -637,14 +640,16 @@ pub(crate) fn quantile_sorted(sorted: &[f64], p: f64) -> Option<f64> {
 }
 
 /// 逐标的落后小时（相对 `now`；升序）。`now` 解析失败 ⇒ 空（调用方按 unknown 处理）。
-fn lags_hours_sorted(per: &[String], now: &str) -> Vec<f64> {
+fn lags_hours_sorted(per: &[String], now: &str, cover_h: f64) -> Vec<f64> {
     let Some(nm) = ts_minutes(now) else {
         return Vec::new();
     };
+    // 覆盖时长换算成分钟取整（`1d` = 1440）—— 与 `status.rs::symbol_coverage` 同算法。
+    let cover_min = (cover_h * 60.0) as i64;
     let mut v: Vec<f64> = per
         .iter()
         .filter_map(|s| ts_minutes(s))
-        .map(|m| (nm - m) as f64 / 60.0)
+        .map(|m| (nm - m - cover_min) as f64 / 60.0)
         .collect();
     v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     v
@@ -664,7 +669,18 @@ pub(crate) struct SymbolWatermark {
     pub level: Option<String>,
 }
 
-pub(crate) fn symbol_watermark(per: &[String], now: &str, cadence_h: f64) -> SymbolWatermark {
+/// `cover_h` = **该数据集的覆盖时长**（小时）：`kline` 走 [`crate::status::lag_cover_correction_hours`]
+/// （日及以上档位从「覆盖结束」起算），点快照类表（funding/OI/LS/taker）传 `0.0`。
+///
+/// 🔴 2026-11-06：`kline` 的 `ts` 是**开盘**标记（实测，见 `status.rs::bar_span_hours`），
+/// 原先一律 `now - ts` ⇒ 1d 的读数恒含 +24h 偏移 ⇒ `crypto status` **永远**报
+/// `kline:1d=stale`（rc=1），与 `md_tools status` 的加密节是同一个口径 bug。
+pub(crate) fn symbol_watermark(
+    per: &[String],
+    now: &str,
+    cadence_h: f64,
+    cover_h: f64,
+) -> SymbolWatermark {
     let tol_min = (crate::status::COVER_TOL_H * 60.0) as i64;
     let mut mins: Vec<i64> = per.iter().filter_map(|s| ts_minutes(s)).collect();
     mins.sort_unstable();
@@ -674,7 +690,7 @@ pub(crate) fn symbol_watermark(per: &[String], now: &str, cadence_h: f64) -> Sym
         Some(lm) => mins.iter().filter(|m| lm - **m <= tol_min).count() as i64,
         None => 0,
     };
-    let lags = lags_hours_sorted(per, now);
+    let lags = lags_hours_sorted(per, now, cover_h);
     let fresh_now = lags.iter().filter(|h| **h <= cadence_h).count() as i64;
     SymbolWatermark {
         n,
@@ -847,7 +863,13 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let mut wm_note = String::new();
             let (st, wm) = match &per {
                 Ok(per) if n > 0 => {
-                    let wm = symbol_watermark(per, &now_utc, lim);
+                    // 覆盖时长：`1d` 等日及以上档位从 bar 结束起算（日内档 0 ⇒ 读数不变）
+                    let wm = symbol_watermark(
+                        per,
+                        &now_utc,
+                        lim,
+                        crate::status::lag_cover_correction_hours(f),
+                    );
                     let st = match wm.median_lag_hours {
                         // 🔴 判据 = **中位落后 > 节奏** ⇒ stale（"超过一半标的落后了"才算落后）
                         Some(md) if md > lim => "stale",
@@ -933,7 +955,9 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let mut wm_note = String::new();
         let (st, wm) = match &per {
             Ok(per) if n > 0 => {
-                let wm = symbol_watermark(per, &now_utc, lim);
+                // ⚠️ `cover_h = 0.0`：这 4 张是**点快照**（某一小时的持仓量/多空比/主动买卖量、
+                // 8h 结算的资金费），`ts` 就是这个观测时刻、不覆盖一段区间 ⇒ 不加覆盖时长。
+                let wm = symbol_watermark(per, &now_utc, lim, 0.0);
                 let st = match wm.median_lag_hours {
                     Some(md) if md > lim => "stale",
                     Some(_) => "ok",
@@ -1125,6 +1149,9 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         out(&format!(
             "    「中位落后 / p90」= 逐标的最后 ts 相对**现在**的小时数分位（nearest-rank）；判据 = 中位落后 > 节奏（本次 {cadence_h:.0}h）⇒ stale。"
         ));
+        out(
+            "    ⚠️ `1d` 等**日及以上**档位从 **bar 覆盖结束**（ts+24h）起算 —— `ts` 是开盘标记（实测），按 ts 起算会恒多 24h ⇒ 日线永远 stale（2026-11-06 修）；1m/1h 等日内档仍按 ts。",
+        );
         out("    「全库最新(非水位)」= 全库 max(ts)，只作参考：实测 529 只里 8 只新鲜也叫“最新”。");
         out("注：持仓量/多空比/主动买卖量 交易所只保留最近 30 天 —— 更早区间要不到，不算缺口。");
         out("    本命令纯只读、不联网；数据更新请跑 scripts\\v2\\落地\\加密日更.py。");
@@ -1727,7 +1754,7 @@ mod tests {
         let now = "2026-10-28 08:06:00";
         let mut per = vec!["2026-10-27 19:44:00".to_string(); 8];
         per.extend(vec!["2026-10-23 00:00:00".to_string(); 520]);
-        let wm = symbol_watermark(&per, now, 26.0);
+        let wm = symbol_watermark(&per, now, 26.0, 0.0);
         assert_eq!(wm.n, 528);
         assert_eq!(wm.fresh, 8, "新鲜（距水位≤6h）应只有 8 只");
         assert_eq!(wm.fresh_now, 8, "距现在≤26h 的也只有那 8 只");
@@ -1752,12 +1779,12 @@ mod tests {
         let per: Vec<String> = (0..528)
             .map(|i| format!("2026-10-28 {:02}:00:00", (i % 6) + 1))
             .collect();
-        let wm = symbol_watermark(&per, now, 26.0);
+        let wm = symbol_watermark(&per, now, 26.0, 0.0);
         assert_eq!(wm.fresh, 528);
         assert_eq!(wm.fresh_now, 528);
         assert!(wm.median_lag_hours.unwrap() < 8.0);
         // 空输入（该档还没数据）⇒ 三项都是 None/0，不许 panic、也不许算成"新鲜"
-        let e = symbol_watermark(&[], now, 26.0);
+        let e = symbol_watermark(&[], now, 26.0, 0.0);
         assert_eq!((e.n, e.fresh, e.fresh_now), (0, 0, 0));
         assert_eq!(e.median_lag_hours, None);
         assert_eq!(e.level, None);

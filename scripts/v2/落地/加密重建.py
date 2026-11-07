@@ -87,7 +87,7 @@ A 股 `biz` 46.4 亿行（4.8 倍）却只有 457 个文件 —— 因为它「�
 | `--load --month YYYY-MM` | 重建一个月（可 `--datasets` / `--freqs` 缩小） |
 | `--load-all` | 重建事实层里所有月份（断点续跑；`--max-units` 可分批） |
 | `--resume` | 等价 `--load-all`，但要求进度文件存在（续跑语义显式化） |
-| `--verify` | 逐 (数据集,档,日) 与**旧库**对拍行数与内容指纹；不一致 **rc=1**。允许的"预期正差"只有两种：**差异台账**点名（`raw_fuller/raw_only`，差值逐单元相符）**或事实层背书**（业务层该日行数 == 事实层该日行数且比旧库多；2026-11-04 起，DEF-20261104-02）。**失败也 emit data**（2026-10-29 起）—— 判据红了必须点得出名 |
+| `--verify` | 逐 (数据集,档,日) 与**旧库**对拍行数与内容指纹；不一致 **rc=1**。允许的"预期正差"只有两种：**差异台账**点名（`raw_fuller/raw_only`，差值逐单元相符）**或事实层背书**（业务层该日行数 == 事实层该日行数且比旧库多；2026-11-04 起，DEF-20261104-02）。**失败也 emit data**（2026-10-29 起）—— 判据红了必须点得出名。2026-11-06 起判红日**再带一句「时段分解」**（多出的行落在哪一小时，见 `hour_delta_hint`）—— 只是诊断，**不动判定口径** |
 | `--maintain` | v2 收尾：expire_snapshots + cleanup_old_files（`--compact` 再加小文件合并） |
 | `--status` | v2 现状：逐表行数/文件数/分区/快照 + 与旧库行数对照 |
 | `--print-ddl` | 打印冻结 DDL（不含任何写操作） |
@@ -995,6 +995,74 @@ def fact_day_rows(fact_root, ds: str, freq: str | None, day: str, con,
     return n
 
 
+def day_hour_profile(con, qualifier: str, spec: Spec, day: str) -> dict[int, int]:
+    r"""某 `(表, 日)` 的**逐小时行数**（只用于 `--verify` 失败日的对账诊断）。
+
+    为什么要有（2026-11-06，`加密重建对拍 --fast` 红的对账轮）：
+    判词原来只会说「台账 delta=12006 与实测差 +12,187 **矛盾** ⇒ 必须人工对账」——
+    名字点了、数给了，但**差在哪一段时间完全靠人去猜**。实测那天多出的 181 行
+    **全部**是 `23:00` 那一个小时（`taker_ratio` 单日窗口只回 `[D-1 23:00, D 22:00]`，
+    D 的最后一小时在 D+1 分片里）⇒ 加一次按小时的分解，判词当场就能自证。
+    ⚠️ 本函数**不参与判定**（判定仍然是 `day_verdict` 那条纯函数，口径一个字没动）。
+    """
+    q = (f"SELECT extract(hour FROM {spec.ts}) AS h, count(*) AS n "
+         f"FROM {qualifier}.{spec.name} WHERE CAST({spec.ts} AS DATE) = CAST(? AS DATE) "
+         f"GROUP BY 1 ORDER BY 1")
+    return {int(r[0]): int(r[1]) for r in con.execute(q, [day]).fetchall()}
+
+
+def fact_day_hour_profile(fact_root, spec: Spec, freq: str | None, day: str, con,
+                          cache: dict | None = None) -> dict[int, int] | None:
+    """事实层某 `(表, 档, 日)` parquet 的逐小时行数；没有该日文件 ⇒ `None`（不许当 0）。"""
+    cache = {} if cache is None else cache
+    key = ("H", spec.name, freq or "", day)
+    if key in cache:
+        return cache[key]
+    p = Path(fact_root) / spec.name
+    if freq:
+        p = p / freq
+    p = p / day[:7] / f"{day}.parquet"
+    if not p.is_file():
+        cache[key] = None
+        return None
+    q = (f"SELECT extract(hour FROM {spec.ts}) AS h, count(*) AS n "
+         f"FROM read_parquet(?) GROUP BY 1 ORDER BY 1")
+    out = {int(r[0]): int(r[1]) for r in con.execute(q, [p.as_posix()]).fetchall()}
+    cache[key] = out
+    return out
+
+
+def hour_delta_hint(v2: dict[int, int] | None, fact: dict[int, int] | None,
+                    top: int = 3) -> str:
+    r"""把"两侧逐小时行数"压成一句**可执行的诊断**（纯函数，`--self-test` 直接喂构造数据）。
+
+    输出三种形态：
+      · 两侧都没有差 ⇒ `""`（**空串 = 没有可说的**，调用方就不加这条尾巴）；
+      · 差异集中在少数小时 ⇒ `时段分解：23 时 v2 181 / 事实层 0（+181）；…`；
+      · 没有事实层文件 ⇒ `时段分解：事实层无该日文件，v2 该日 23 时 181 行`。
+
+    🔴 判据本身**不看这个字符串**（`day_verdict` 说了算）；它只回答"差在哪儿"。
+    """
+    if v2 is None:
+        return ""
+    if fact is None:
+        hot = sorted(v2.items(), key=lambda kv: -kv[1])[:top]
+        body = "；".join(f"{h} 时 {n:,} 行" for h, n in hot if n)
+        return f"时段分解：事实层**无该日文件**，v2 该日最多的小时 = {body}" if body else ""
+    diffs = []
+    for h in sorted(set(v2) | set(fact)):
+        a, b = int(v2.get(h, 0)), int(fact.get(h, 0))
+        if a != b:
+            diffs.append((a - b, h, a, b))
+    if not diffs:
+        return ""
+    diffs.sort(key=lambda x: -abs(x[0]))
+    body = "；".join(f"{h} 时 v2 {a:,} / 事实层 {b:,}（{dv:+,}）"
+                     for dv, h, a, b in diffs[:top])
+    more = f"；另 {len(diffs) - top} 个小时也不同" if len(diffs) > top else ""
+    return f"时段分解：{body}{more}"
+
+
 def _nsym(t: tuple) -> int | None:
     """`day_counts` 的逐日元组里取"只数"；`--no-content` 时元组只有 1 项（只比行数）⇒ None。"""
     return int(t[1]) if len(t) > 1 else None
@@ -1491,7 +1559,19 @@ def cmd_verify(con, args) -> int:
                 None if d not in old else _nsym(old[d]),
                 fr, kind, jdelta)
             if verdict == "bad":
-                daybad.append(f"{d}: {detail}")
+                # 2026-11-06：判红必须**点得出名**，包括"差在哪一段时间"。
+                # 只对 bad 日多跑两次 `GROUP BY hour`（一天一个 parquet/一个日区间），
+                # 判定口径一个字没动 —— 这条只往 detail 尾巴上追加诊断。
+                _hint = ""
+                if not args.no_content:
+                    try:
+                        _v2p = day_hour_profile(con, V2_ALIAS, spec, d)
+                        _fpp = (fact_day_hour_profile(args.fact_root, spec, fq, d, con, _fact_cache)
+                                if fr is not None else None)
+                        _hint = hour_delta_hint(_v2p, _fpp)
+                    except Exception:                          # noqa: BLE001
+                        _hint = ""                             # 诊断不许把判据搞崩
+                daybad.append(f"{d}: {detail}" + (f"｜{_hint}" if _hint else ""))
             elif verdict == "fact_equal":
                 dayexpected.append(f"{d}: {detail}")
                 explained_delta += dv
@@ -3448,6 +3528,25 @@ def cmd_self_test(args) -> int:
         chk(_vd(288, 1, 288, 1, 288, "", 0)[0] == "bad",
             "⑮j 行数相同但内容摘要不同 ⇒ 必红，且判词必须点明「行数相同 ⇒ 内容指纹不同」"
             if "内容指纹" in _vd(288, 1, 288, 1, 288, "", 0)[2] else "⑮j 判词没点明内容差异")
+        # ⑯ 2026-11-06（本轮回访）：`--verify` 失败日**必须能自证"差在哪一段时间"**。
+        #    起因 = `加密重建对拍 --fast` 红在 taker_ratio 2026-11-01~03：判词只说
+        #    「台账 delta=12006 与实测差 +12,187 矛盾 ⇒ 必须人工对账」，多出的 181 行
+        #    **全在 23:00**（事实层该小时 0 行），却完全靠人肉去查。
+        #    负例化身：① `hour_delta_hint` 恒返回 `""` ⇒ ⑯a 红；
+        #              ② 改成"只比两侧总数"⇒ ⑯b（总数相同、逐小时不同）红；
+        #              ③ 把 `cmd_verify` 里追加 `_hint` 的那两行删掉 ⇒ 真跑时判词不再带"时段分解"
+        #                 （⑯a~⑯d 是纯函数用例，钉的是"能算出来"；接线由 detail 实测复核）。
+        _p_all = {h: 522 for h in range(23)}
+        chk(hour_delta_hint({**{h: 522 for h in range(23)}, 23: 181}, _p_all)
+            .startswith("时段分解：23 时 v2 181"),
+            "⑯a 多出的行集中在 23 时 ⇒ 判词当场点名（" +
+            hour_delta_hint({**{h: 522 for h in range(23)}, 23: 181}, _p_all)[:46] + "…）")
+        chk(hour_delta_hint({0: 100, 1: 200}, {0: 200, 1: 100}) != "",
+            "⑯b 两侧**总数相同**但逐小时分布不同 ⇒ 仍要点名（不是只看总数）")
+        chk(hour_delta_hint({0: 100, 1: 200}, {0: 100, 1: 200}) == "",
+            "⑯c 逐小时全等 ⇒ 空串（不往判词上加噪声）")
+        chk("无该日文件" in hour_delta_hint({23: 5}, None),
+            "⑯d 事实层没有该日文件 ⇒ 明说「无该日文件」并列出 v2 行最多的小时")
     finally:
         try:
             shutil.rmtree(scratch, ignore_errors=True)

@@ -1276,6 +1276,31 @@ def binance_funding(http: HttpClient, symbol: str,
     return uniq
 
 
+def _clamp_stats_end(cur_end: int, today0_ms: int) -> int:
+    r"""统计族 `endTime` 的**「只认已收线 UTC 日」钳位**（纯函数，`--self-test` 直接喂构造值）。
+
+    规则（三档，**严格大于**才钳）：
+      · `cur_end <  today0` ⇒ 原样（历史窗口，本来就全收线）；
+      · `cur_end == today0` ⇒ **原样放行**（2026-11-07 修：原实现 `>=` 把它钳掉，是 off-by-one）；
+      · `cur_end >  today0` ⇒ 钳到 `today0 - 1`（**保守行为不变**：越界到今天的请求一律不许要未收线数据）。
+
+    🔴 为什么 `== today0` 必须放行（2026-11-07 实测，老板令「这个是要修的」）：
+      本族端点（`takerlongshortRatio` 等）按**桶的收盘时刻**过滤 —— `endTime = D+1 00:00`
+      返回的最后一根是「`D 23:00`（收盘于 `D+1 00:00`）」。取 `D = 昨天` 时 `D+1 00:00`
+      **恰好等于** `today0`，于是原实现把 endTime 钳回 `today0 - 1ms`，
+      那一根就永远取不到 ⇒ 每天"昨天"都只有 23 小时（实测事实层 2026-10-26~11-06 全部 12,006 = 522×23）。
+      探针（`工作区\加密taker修复_20261107\_probe_clamp.py`，2026-11-07 03:39 UTC）：
+        `endTime = 今天00:00 - 1ms` → 24 行 `[11-05 23:00 … 11-06 22:00]`（**没有** 11-06 23:00）
+        `endTime = 今天00:00 整`    → 25 行 `[11-05 23:00 … 11-06 23:00]`（**有**，且全是已收线桶）
+
+    ⚠️ **这不是放宽护栏**：钳位要防的是"请求**还没收线**的数据 ⇒ 落盘 cover 虚报 ⇒ partial 分片
+    被回放侧 fail-closed 拒收"。而 `endTime == today0` 的窗口**整段都在过去**（`[start, today0)`），
+    返回的桶全部已收盘，`cover` 不会虚报 ⇒ 放行 `==` 是修 off-by-one；
+    **`> today0` 仍然照钳**（那条才是真的要防的情形）。
+    """
+    return today0_ms - 1 if int(cur_end) > int(today0_ms) else int(cur_end)
+
+
 def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
                         start_ms: int, end_ms: int, parse, *,
                         limit: int = 500, label: str = "",
@@ -1319,9 +1344,11 @@ def _page_binance_stats(http: HttpClient, path: str, symbol: str, period: str,
     #   （它按 1m/5m 粒度取到当前时刻是正常的），故那条路径一字未动。
     # 代价（已知且可接受）：统计族**当天取不到**，库里最多落后 1 个 UTC 日 ——
     #   这与 `.agents\docs\加密域数据源与完整性.md` 的既定口径一致，且如实写在 C7/C11 判据的容差里。
+    # 🔴 2026-11-07：钳位本体已抽成 `_clamp_stats_end()`（纯函数，可被 `--self-test` 直接喂值）。
+    #   当天口径由 `>=` 改 `>`：**只多放行 `endTime == 今天 00:00`** 这一种（排他上界、
+    #   返回的桶全已收盘），`> 今天 00:00` 仍照钳 —— 详见该函数 docstring 与 `--self-test` ⑳ 组。
     _today0_ms = dt_to_ms(datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0))
-    if cur_end >= _today0_ms:
-        cur_end = _today0_ms - 1
+    cur_end = _clamp_stats_end(cur_end, _today0_ms)
     pages = 0
     # 覆盖性断言用的**实际最早时间戳**（见函数末尾；CD-05）
     oldest_seen: int | None = None
@@ -2866,6 +2893,36 @@ def _self_test() -> int:
                   f"truncated={_r12['truncated']}：",
                   "OK" if good12 else "FAIL（半截分片的窗口被日粒度取整吃掉）")
             ok &= bool(good12)
+
+            # ---- ⑬ 🔴 2026-11-07（老板令「这个是要修的」）：统计族 `endTime` 钳位的 **off-by-one**。
+            #      原行为 `if cur_end >= today0: cur_end = today0 - 1` —— 把 `endTime == 今天 00:00`
+            #      （= 昨天那一整天的**排他上界**）也钳掉 ⇒ 昨天最后一根桶（收盘于今天 00:00）
+            #      永远取不到 ⇒ 每天"昨天"只有 23 小时（实测事实层 2026-10-26~11-06 = 522×23）。
+            #      新行为：**只放行 `== today0`**；`> today0` 仍钳到 `today0 - 1`（保守不变）。
+            #      负例化身：把 `_clamp_stats_end` 的 `>` 改回 `>=` ⇒ ⑬-a **必须 FAIL**（= 本项存在的理由）。
+            _T0 = dt_to_ms("2026-11-07 00:00:00")          # 今天 00:00（构造值，与真实时钟无关）
+            _c_eq = _clamp_stats_end(_T0, _T0)             # == 今天 00:00 ⇒ **不钳**
+            _c_gt = _clamp_stats_end(_T0 + 1, _T0)         # > 今天 00:00 ⇒ 钳到 T0-1
+            _c_lt = _clamp_stats_end(_T0 - 3_600_000, _T0)  # < 今天 00:00 ⇒ 不钳
+            good13a = (_c_eq == _T0)
+            good13b = (_c_gt == _T0 - 1)
+            good13c = (_c_lt == _T0 - 3_600_000)
+            print(f"  ⑬-a endTime == 今天 00:00 ⇒ **原样放行**：{ms_to_dt(_c_eq)}",
+                  "OK" if good13a else "FAIL（被钳成 {} ⇒ 昨天最后一根取不到）".format(ms_to_dt(_c_eq)))
+            ok &= bool(good13a)
+            print(f"  ⑬-b endTime = 今天 00:00 + 1ms ⇒ **仍钳到 今天 00:00 - 1ms**：{ms_to_dt(_c_gt)}",
+                  "OK" if good13b else "FAIL（越界请求被放行 = 真放宽了护栏，红线）")
+            ok &= bool(good13b)
+            print(f"  ⑬-c endTime < 今天 00:00（历史窗口）⇒ 不钳：{ms_to_dt(_c_lt)}",
+                  "OK" if good13c else "FAIL（历史窗口被误钳）")
+            ok &= bool(good13c)
+            # ⑬-d **kline 不受影响**：`_page_binance_klines` 的源码里不许出现本钳位（静态断言）。
+            import inspect as _insp
+            _kl_src = _insp.getsource(_page_binance_klines)
+            good13d = ("_clamp_stats_end" not in _kl_src) and ("_today0_ms" not in _kl_src)
+            print("  ⑬-d kline 分页器不含本钳位（分钟线不需要'收线'，行为一字未变）：",
+                  "OK" if good13d else "FAIL（钳位漏到 kline 路径）")
+            ok &= bool(good13d)
         finally:
             _R.RAW_ROOT = saved
             RAW_ENABLED = saved_enabled

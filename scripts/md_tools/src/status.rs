@@ -952,6 +952,59 @@ pub(crate) const COVER_WARN_FRAC: f64 = 0.5;
 /// 现在判**逐标的中位落后**，阈值走这个常量（一处定义，`crypto status` 与本节不各写一个数）。
 pub(crate) const CRYPTO_CADENCE_H: f64 = 26.0;
 
+/// 各档 bar 的**覆盖时长**（小时）—— 即 `[ts, ts + span)` 这根 bar 管多长时间。
+///
+/// 🔴 **`ts` 是全档的「区间开始（开盘）」标记，不是结束标记** —— 2026-11-06 实测，
+/// 方法与证据（对账脚本 `工作区\status水位修正_20261106\_verify_ts_semantics.py`）：
+/// 用 1m 聚合出真实区间，与高档位单根 bar 的 O/H/L/C/V **逐值比对**（crypto.kline / BTCUSDT）：
+///   · `1h ts=2026-11-05 23:00` open=75685.0 close=76050.1 vol=15233.81
+///     == 1m `[23:00,24:00)` 首开/末收/量与**全等**；而 `[22:00,23:00)` 是 75825.6/75685.0/6745.579；
+///   · `4h ts=20:00` == 1m `[20:00,24:00)`；`8h ts=16:00` == 1m `[16:00,24:00)`；
+///   · `1d ts=2026-11-05 00:00` open=80466.4 close=76050.1 vol=267547.773
+///     == 1m `[11-05 00:00, 11-06 00:00)`（**不是** `[11-04,11-05)`，那组是 77441.6/80466.5/250597.48）；
+///   · `1m/5m/15m/30m` 同理（`1m ts=23:59` 覆盖 23:59~24:00）。
+///
+/// ⚠️ 这张表是**语义事实**，不是"阈值"：改动前先按上面方法对账。
+pub(crate) fn bar_span_hours(freq: &str) -> Option<f64> {
+    Some(match freq {
+        "1m" => 1.0 / 60.0,
+        "5m" => 5.0 / 60.0,
+        "15m" => 0.25,
+        "30m" => 0.5,
+        "1h" => 1.0,
+        "4h" => 4.0,
+        "8h" => 8.0,
+        "1d" => 24.0,
+        _ => return None, // 未知档 ⇒ 不猜，按旧口径（不加修正）
+    })
+}
+
+/// 水位落后的**覆盖时长修正**（小时）：判据问的是"这批数据**覆盖到哪一刻**"，
+/// 故落后该从 `ts + span`（覆盖结束）起算，而不是从 `ts`（开盘）。
+///
+/// 🔴 **为什么必须修 1d**（2026-11-06，老板实测："crypto 从没有 ok 过"）：
+///   日线的 `ts` 是**当日 00:00**，而判据原先用 `now - ts` ⇒ 一天里的任何时刻
+///   `now - ts` 都落在 **24~32h**，超过 26h 节奏 ⇒ **结构上永远判 stale**。
+///   实测那一轮：`now = 2026-11-06 02:29`、1d 最新 `2026-11-05 00:00`
+///   ⇒ 旧口径 26.5h（stale），真值 = `now - 2026-11-06 00:00` = **2.5h**（新鲜）。
+///   **这不是数据落后，是口径 bug** —— 数据本身完全新鲜（522/529 只齐 11-05）。
+///
+/// ⚠️ **只对「日及以上」（span ≥ 24h）应用**，日内档位按旧口径不动 —— 两条理由：
+///   ① 相对量级：26h 节奏下，1m/5m/15m/30m/1h 的偏移 ≤1h = 节奏的 4%，改不动判红/判绿；
+///      而 1d 的 24h = 92%（判据分辨的是"天"，不是"分钟"）；
+///   ② 影响面：1m/1h 的现读数被下游与文档引用，无判据收益的改动只会污染对拍
+///      （本次验收硬要求 S2：1m/1h 逐值不变）。
+///   **已知残差（登记未修）**：`4h`/`8h`（span 4h/8h）在 `crypto status` 里仍按旧口径
+///   ⇒ 对它们最多**少报**一个 span 的落后（8h 档最多少报 8h，= 节奏的 31%）。
+///   那是**改前就有**的读数、不是本次引入；要一并修只需把下面的 `>= 24.0` 放宽，
+///   但会改 4h/8h 的对外读数 ⇒ 属另一个口径决定，留给 lead 拍板。
+pub(crate) fn lag_cover_correction_hours(freq: &str) -> f64 {
+    match bar_span_hours(freq) {
+        Some(s) if s >= 24.0 => s,
+        _ => 0.0,
+    }
+}
+
 /// 自 1970-01-01 的分钟数 → "YYYY-MM-DD HH:MM:SS"。
 /// `pub(crate)`：`crypto status` 的逐标的水位（`crypto.rs::symbol_watermark`）共用一份格式化
 /// —— 两处各写一遍必然漂移（时间戳口径是全项目最喜欢分叉的地方）。
@@ -969,6 +1022,11 @@ pub(crate) fn fmt_ts_minutes(m: i64) -> String {
 ///   · `lag_frac = lagging / n`（n = 该 freq **有数据**的标的数）；
 ///   · `total` = **全库标的数**（分母与 n 分开，才能显示"只有 21 只有 1m 数据"这种覆盖事实）；
 ///   · `lag_frac > 0.5` ⇒ WARN（事实照打），否则 PASS；无数据 ⇒ SKIP。
+///
+/// 🔴 2026-11-06 补：**落后从「覆盖结束」起算**（`ts + span`，见 [`lag_cover_correction_hours`]）。
+/// 原先一律 `now - ts`，而 `ts` 是**开盘**标记（实测）⇒ 1d 的 `now - ts` 恒在 24~32h，
+/// 结构上永远 > 26h 节奏 ⇒ `status` 的加密节恒 stale（老板：「crypto 从没有 ok 过」）。
+/// 现只对日及以上档位加覆盖时长；1m/1h 等日内档读数**逐值不变**。
 ///
 /// 🔴 为什么需要：水位判据原先只看**全库 `max(ts)`** ⇒ 实测 528 只里只有 **21 只**有 10-03
 /// 数据、其余 **507 只 1h/1d 停在 10-02 07~08:00**，而 status 报 stale=0
@@ -1045,10 +1103,24 @@ pub(crate) fn symbol_coverage(
         "PASS"
     };
     let level = fmt_ts_minutes(level_m);
+    // 🆕 2026-11-06：日及以上档位的落后**从「覆盖结束」起算**（`ts + span`，见
+    // `lag_cover_correction_hours`）；日内档位 corr = 0 ⇒ 与改前**逐值相同**。
+    let corr_min = (lag_cover_correction_hours(freq) * 60.0) as i64;
+    let basis = if corr_min > 0 {
+        format!(
+            "（覆盖至 {}；落后按**覆盖结束**起算）",
+            fmt_ts_minutes(level_m + corr_min)
+        )
+    } else {
+        String::new()
+    };
     // 🆕 逐标的落后小时（相对"现在"；`now` 解析不出来 ⇒ 三项留空，**不假装算过**）
     let (median_lag_hours, p90_lag_hours, fresh_now) = match ts_minutes(now) {
         Some(nm) => {
-            let mut lags: Vec<f64> = mins.iter().map(|m| (nm - m) as f64 / 60.0).collect();
+            let mut lags: Vec<f64> = mins
+                .iter()
+                .map(|m| (nm - m - corr_min) as f64 / 60.0)
+                .collect();
             lags.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let q = |p: f64| -> Option<f64> {
                 let idx = ((p * n as f64).ceil() as usize).clamp(1, n as usize);
@@ -1061,7 +1133,7 @@ pub(crate) fn symbol_coverage(
     };
     SymbolCoverage {
         detail: format!(
-            "[{freq}] 覆盖 {fresh}/{tot} 只（有数据 {n}/{tot} 只；水位 {level}；\
+            "[{freq}] 覆盖 {fresh}/{tot} 只（有数据 {n}/{tot} 只；水位 {level}{basis}；\
              落后 >{tol_h}h 的 {lagging} 只 = {:.1}%；中位落后 {}）",
             frac * 100.0,
             match median_lag_hours {
@@ -1079,7 +1151,9 @@ pub(crate) fn symbol_coverage(
         level,
         newest: fmt_ts_minutes(level_m),
         oldest: fmt_ts_minutes(mins[0]),
-        watermark_age_hours: ts_minutes(now).map(|nm| (nm - level_m) as f64 / 60.0),
+        // 同上：1d 的"水位距今多久"也按覆盖结束算，否则同一份 JSON 里会出现
+        // `median_lag_hours=2.5` 与 `coverage_watermark_age_hours=26.5` 互相打脸。
+        watermark_age_hours: ts_minutes(now).map(|nm| (nm - level_m - corr_min) as f64 / 60.0),
         median_lag_hours,
         p90_lag_hours,
         fresh_now,
@@ -1250,7 +1324,10 @@ fn sec_crypto() -> Section {
                 .ok()
                 .flatten();
             if let Some(h) = lag {
-                worst_lag = worst_lag.max(h);
+                // 🆕 2026-11-06：同样减掉该档的覆盖时长（日及以上），否则 1d 永远带一个
+                // 恒定的 +24h 偏移（改前实测 23.98h = `1m 23:59` − `1d 00:00`，纯噪声）。
+                // `.max(0.0)`：同一批写的一整天，1d 的**覆盖结束**本就可能落在 1m 水位之后。
+                worst_lag = worst_lag.max((h - lag_cover_correction_hours(f)).max(0.0));
             }
         }
         for (tab, tcol) in tables {
@@ -1306,6 +1383,7 @@ fn sec_crypto() -> Section {
                     "**逐标的水位（判据依据）** {}；新鲜=距本次水位≤{COVER_TOL_H}h 的标的数；\
                      {n_sym_all} 标的 / {total} 行（不含 kline 5m/15m/30m：本表只列 1m/1h/1d）；\
                      全库 K 线最新 {l}（= max(ts)，**只作参考不是水位**）；{lag_txt}；\
+                     1d 的落后按**覆盖结束**（ts+24h；ts 是开盘标记）起算，1m/1h 按 ts 起算；\
                      覆盖率 {cov_txt}（与 加密质检 C7 同口径、落后占比 >{COVER_WARN_FRAC} 记 WARN）；\
                      UTC 口径，只报不判",
                     wm_txt.join(" "),
@@ -2138,5 +2216,124 @@ mod tests {
         assert!(empty.detail.contains("覆盖 0/528 只"), "{}", empty.detail);
         let bad = symbol_coverage(&["junk".to_string()], "1d", 528, wm);
         assert_eq!((bad.n, bad.fresh, bad.verdict), (0, 0, "SKIP"));
+    }
+
+    /// 🔴 2026-11-06：`ts` 是**开盘**标记 ⇒ 日线的水位必须从「覆盖结束」起算。
+    ///
+    /// 复刻老板 2026-11-06 实测的那一轮（`md_tools status --json`）：
+    ///   `now = 2026-11-06 02:29`、1d 最新 = `2026-11-05 00:00`（529 只里 522 只有）。
+    ///   · 旧口径 `now - ts` = **26.48h** > 26h ⇒ **恒 stale**（"crypto 从没有 ok 过"）；
+    ///   · 真值 = `now - 覆盖结束(11-06 00:00)` = **2.48h** ⇒ 新鲜。
+    /// 这条测试同时是"能变红"的回归：把 [`lag_cover_correction_hours`] 里 `>= 24.0` 去掉 ⇒
+    /// 第一条断言当场红。
+    #[test]
+    fn crypto_1d_lag_is_measured_from_bar_end() {
+        let now = "2026-11-06 02:29:00";
+        let last: Vec<String> = vec!["2026-11-05 00:00:00".to_string(); 522];
+        let c = symbol_coverage(&last, "1d", 529, now);
+        let md = c.median_lag_hours.expect("中位落后必须可算");
+        assert!(
+            (md - 2.4833).abs() < 0.01,
+            "1d 中位落后应≈2.48h（= now − 2026-11-06 00:00），实际 {md}"
+        );
+        assert!(
+            md <= CRYPTO_CADENCE_H,
+            "修好后必须在 {CRYPTO_CADENCE_H}h 节奏内（实际 {md}）"
+        );
+        // 旧口径的读数必须**仍然是 26.48h** —— 留着它当对照，防止"顺手把阈值放大"
+        let old_basis =
+            (ts_minutes(now).unwrap() - ts_minutes("2026-11-05 00:00:00").unwrap()) as f64 / 60.0;
+        assert!(
+            (old_basis - 26.4833).abs() < 0.01 && old_basis > CRYPTO_CADENCE_H,
+            "旧口径必须仍 > 节奏（{old_basis}），否则这条修复就没有对象"
+        );
+        // 别的字段也要跟着同一口径（否则同一份 JSON 自相矛盾）
+        assert!(
+            (c.watermark_age_hours.unwrap() - 2.4833).abs() < 0.01,
+            "水位年龄也应从覆盖结束起算，实际 {:?}",
+            c.watermark_age_hours
+        );
+        assert_eq!(c.fresh_now, 522, "距现在≤26h 的应是全部 522 只");
+        assert!(
+            c.detail.contains("覆盖至 2026-11-06 00:00:00"),
+            "人读句要写清起算点：{}",
+            c.detail
+        );
+    }
+
+    /// 🔴 **缺一天仍红**（本次验收的核心）：修复是"改对起算点"，不是"永远绿"。
+    /// 夹具 = 同样的 522 只，但 1d 最新停在 `2026-11-04 00:00`（缺 11-05 一整天）。
+    #[test]
+    fn crypto_1d_missing_a_day_is_still_stale() {
+        let now = "2026-11-06 02:29:00";
+        let last: Vec<String> = vec!["2026-11-04 00:00:00".to_string(); 522];
+        let c = symbol_coverage(&last, "1d", 529, now);
+        let md = c.median_lag_hours.expect("中位落后必须可算");
+        assert!(
+            (md - 26.4833).abs() < 0.01,
+            "缺一天 ⇒ 覆盖结束 = 2026-11-05 00:00 ⇒ 落后 26.48h，实际 {md}"
+        );
+        assert!(
+            md > CRYPTO_CADENCE_H,
+            "缺一整天必须仍判 stale（{md} 应 > {CRYPTO_CADENCE_H}）"
+        );
+        assert_eq!(c.fresh_now, 0, "缺一天时没有任何标的在节奏内");
+        // 边界：26h 整（11-06 02:00）仍未超 ⇒ ok；过 1 分钟 ⇒ stale。
+        // 与 1m/1h 的边界是**同一时刻**（各档都从覆盖结束起算到"今天 00:00"）⇒ 判据没被推迟。
+        let at = symbol_coverage(&last, "1d", 529, "2026-11-06 02:00:00");
+        assert!(
+            at.median_lag_hours.unwrap() <= CRYPTO_CADENCE_H,
+            "恰 26h 不判超（{:?}）",
+            at.median_lag_hours
+        );
+        let over = symbol_coverage(&last, "1d", 529, "2026-11-06 02:01:00");
+        assert!(
+            over.median_lag_hours.unwrap() > CRYPTO_CADENCE_H,
+            "超 26h 一分钟就判 stale（{:?}）",
+            over.median_lag_hours
+        );
+    }
+
+    /// **S2 的回归锁**：日内档位（1m/1h）的读数与改前**逐值相同** ——
+    /// 那两档按 `ts` 起算（偏移 ≤1h = 26h 节奏的 4%，改不动判红/判绿）。
+    #[test]
+    fn crypto_intraday_lag_basis_is_unchanged() {
+        let now = "2026-11-06 02:29:00";
+        let m1: Vec<String> = vec!["2026-11-05 23:59:00".to_string(); 522];
+        let h1: Vec<String> = vec!["2026-11-05 23:00:00".to_string(); 522];
+        assert!(
+            (symbol_coverage(&m1, "1m", 529, now)
+                .median_lag_hours
+                .unwrap()
+                - 2.5)
+                .abs()
+                < 1e-9,
+            "1m 必须仍是 2.5h（= now − 23:59）"
+        );
+        assert!(
+            (symbol_coverage(&h1, "1h", 529, now)
+                .median_lag_hours
+                .unwrap()
+                - 3.4833)
+                .abs()
+                < 0.01,
+            "1h 必须仍是 3.48h（= now − 23:00）"
+        );
+        // 覆盖时长表本身 + "只对 ≥24h 应用"的口径（改口径必须同时改这几条断言）
+        assert_eq!(bar_span_hours("1m"), Some(1.0 / 60.0));
+        assert_eq!(bar_span_hours("1h"), Some(1.0));
+        assert_eq!(bar_span_hours("4h"), Some(4.0));
+        assert_eq!(bar_span_hours("8h"), Some(8.0));
+        assert_eq!(bar_span_hours("1d"), Some(24.0));
+        assert_eq!(bar_span_hours("7d"), None, "未知档不猜");
+        assert_eq!(lag_cover_correction_hours("1d"), 24.0);
+        for f in ["1m", "5m", "15m", "30m", "1h"] {
+            assert_eq!(lag_cover_correction_hours(f), 0.0, "{f} 不加修正（S2）");
+        }
+        // 已知残差：4h/8h 在 `crypto status` 里仍走旧口径（登记未修，见函数注释）。
+        // 若哪天决定一并修 ⇒ 这两条断言必须同步改（口径变更不许静默发生）。
+        assert_eq!(lag_cover_correction_hours("4h"), 0.0);
+        assert_eq!(lag_cover_correction_hours("8h"), 0.0);
+        assert_eq!(lag_cover_correction_hours("unknown_freq"), 0.0);
     }
 }

@@ -3374,9 +3374,15 @@ def main(argv: list) -> int:
                     todo += 1
                 if todo:
                     plan.append({"day": str(d), "symbols_todo": todo})
+            # 🔴 2026-11-05：`plan_units` = **待办单元总数**（一个单元 = 一个归档 zip，与
+            #    `--limit` 同粒度）。用途 = 机械层的 b5 积压闸（`日更机械.crypto_b5_backlog`）
+            #    —— 只报"有几个日子有待办"是**看不出严重程度**的：1 天 524 只 vs 1 天 1 只同样
+            #    是 `plan_days=1`，而前者要 ~420s、后者 1s。判据 = 机械层 `--self-test` ⑬n 组
+            #    （删掉本行 ⇒ ⑬q-1 的源码契约断言当场红）。
+            _units = sum(int(p["symbols_todo"]) for p in plan)
             log(f"[dry-run] metrics：{len(plan)} 个日有待办（共 {len(days)} 日候选）"
-                f"｜最近 3 日 = {plan[:3]}")
-            agg = dict(agg, plan_days=len(plan))
+                f"｜**待办单元 {_units}**｜最近 3 日 = {plan[:3]}")
+            agg = dict(agg, plan_days=len(plan), plan_units=_units)
         else:
             # 🔴 候选顺序 = **账本新鲜度升序**（最落后/从没取过的先做）：`--limit` 是"预算不够时的
             # 截断"，而字母序每轮都从同一头开始 ⇒ 尾部符号**永远轮不到**（Q9(a) 同形，实测过）。
@@ -3453,8 +3459,12 @@ def main(argv: list) -> int:
                         (onboard[s].date() if isinstance(onboard[s], datetime) else onboard[s]).month, 1)))
                 if todo:
                     plan.append({"month": str(m)[:7], "symbols_todo": todo})
-            log(f"[dry-run] funding：{len(plan)} 个月有待办（共 {len(months)} 月候选）｜{plan[:3]}")
+            # 同 metrics：`plan_units` = 待办单元总数（一个单元 = 一个符号×月的归档 zip）。
+            _units = sum(int(p["symbols_todo"]) for p in plan)
+            log(f"[dry-run] funding：{len(plan)} 个月有待办（共 {len(months)} 月候选）"
+                f"｜**待办单元 {_units}**｜{plan[:3]}")
             agg2["plan_months"] = len(plan)
+            agg2["plan_units"] = _units
         else:
             # 同 metrics：候选顺序 = 账本水位升序（否则 `--limit` 永远截在同一批字母序靠前的符号）
             symbols_f = order_symbols_by_ledger(con, "funding", symbols, lo=f_start,
@@ -3538,7 +3548,12 @@ def main(argv: list) -> int:
             f"{sum(p[2] for p in pend)} 行）")
         if a["dry_run"]:
             agg3["plan_pairs"] = len(pend)
-            log(f"[dry-run] mark_price：{len(pend)} 个 (符号,月) 有待补坏行｜前 3 = {pend[:3]}")
+            # `plan_units` 与 `plan_pairs` **同值**：本数据集的单元就是 (符号, 月) 对。
+            # 为什么要两个键：机械层的积压闸对三个数据集**用同一个键读**（少一处口径分裂）；
+            # `plan_pairs` 是这个数据集的历史键，不能删（既有 `--json` 消费方）。
+            agg3["plan_units"] = len(pend)
+            log(f"[dry-run] mark_price：{len(pend)} 个 (符号,月) 有待补坏行"
+                f"（**待办单元 {len(pend)}**）｜前 3 = {pend[:3]}")
         else:
             by_month: dict = {}
             month_order: list = []

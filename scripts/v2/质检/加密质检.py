@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 r"""
-加密域质检（ducklake_crypto，2026-10-02 新增）
+加密域质检（ducklake_crypto_v2，2026-10-02 新增；2026-10-28 P4 切库后读 v2）
 ==============================================
 与 A 股质检（`质检\run_all.py` 的 T1~T10）**并列成域**，不混进 T 系列：
 加密 7×24、UTC 口径、独立源、独立 lake —— 塞进按交易日历设计的 T 检查里只会互相别扭。
@@ -11,7 +11,11 @@ r"""
 
 检查项（默认全离线；`--online` 才打网络）：
 
-    C1 表齐备与非空          7 张表都在、且核心表有行
+    C1 表齐备与非空          `c1_tables` 的 `want` = **8 张表**（kline/funding/open_interest/long_short/
+                             taker_ratio/symbol_meta/import_log/fingerprint_log）都在且非空。
+                             ⚠️ 实库 11 张：`metrics_5m` / `daily_universe` / `funding_effective`
+                             **不在 C1 判据内**（已知缺口，登记于 `工作区\文档同步_20261107\过期清单` R-2，
+                             补进 `want` = 判据变严，需另立批次并先验这三表非空）
     C2 K 线唯一键             (symbol, freq, ts) 无重复
     C3 周期连续性             **逐周期**的日完整性（1m/5m/15m/30m/1h/**4h/8h**/1d；当日与各标的自身首日豁免），
                               缺口**分四档归因**（Q12(a)，2026-10-15）：

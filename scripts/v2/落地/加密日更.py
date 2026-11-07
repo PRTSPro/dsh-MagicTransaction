@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 r"""
-加密日更落地（Binance 免费公共源 → ducklake_crypto）
+加密日更落地（Binance 免费公共源 → ducklake_crypto_v2；2026-10-28 P4 切库，旧库只读保留）
 ====================================================
 2026-10-02 新增（加密支持 阶段 1）。**加密独立成域**，不触碰 A 股任何库。
 
@@ -730,8 +730,20 @@ def _fetch_stats(http, dataset: str, kind: str, symbol: str,
                                      e - timedelta(seconds=1),
                                      not_before_ms=nb_ms)
     else:
-        rows = CS.binance_taker(http, symbol, STATS_PERIOD, s, e - timedelta(seconds=1),
-                                not_before_ms=nb_ms)
+        # 🔴 2026-11-07（老板令「这个是要修的」）：**taker 不能像 oi/long_short 那样传 `e - 1s`**。
+        #    实测（`工作区\加密taker修复_20261107\_probe_window.py`，2026-11-05 BTCUSDT，period=1h）：
+        #      · 请求 `[D 00:00, D 23:59:59.999]` → 24 行 = `[D−1 23:00 … D 22:00]`
+        #        ⇒ **D 日只有 23 小时**（`23:00` 那根不在里面）—— 2026-10-26 起每天如此；
+        #      · 请求 `[D 00:00, D+1 00:00]` → **25 行 = `[D−1 23:00 … D 23:00]`** ⇒ D 日 24 小时齐；
+        #      · 对照 `openInterestHist` 同窗口 → 24 行 = `[D 00:00 … D 23:00]`（它本来就完整，
+        #        所以本函数**只改 taker 这一支**，oi / long_short 的窗口一个字不动）。
+        #    ⇒ 本端点按**周期结束时刻**过滤：`endTime` 必须 ≥ `D+1 00:00` 才带得上 D 的 `23:00`。
+        #    多回的 `[D−1 23:00]` 那行有两道裁剪兜住：`_page_binance_stats` 的
+        #    `start_ms <= ts <= end_ms` 先丢一次，下面的 `clip_rows(..., s, e)` 再按 `[s, e)` 丢一次。
+        #    ⚠️ 窗口变了 ⇒ 原始层 `.meta.params.endTime` 也变（`D+1 00:00`）；旧分片
+        #    （`endTime = D 23:59:59.999`）仍在 `REPLAY_WINDOW_TOL_MS = 1 天` 容差内可回放，
+        #    只是重放出来的还是旧的 23 行 ⇒ **历史日想补齐必须重取**（本轮就是干这个）。
+        rows = CS.binance_taker(http, symbol, STATS_PERIOD, s, e, not_before_ms=nb_ms)
     return clip_rows(rows, s, e)
 
 
@@ -890,7 +902,17 @@ def raw_replay_units(http, ident: str, days: list) -> tuple:
     want = set(days)
     covered: set = set()
     units: list = []
-    for ws, we in wins:
+    # 🔴 2026-11-07（taker 修复轮实测）：**按窗口宽度升序**切段（窄窗先认领自己的那几天）。
+    #    起因（实测 `1000BONKUSDT.taker_ratio`，10 天窗口）：原始层里**同时**存在
+    #    逐日分片（`[10-30 00:00, 10-31 00:00]`）和历史宽段分片（`[10-26 00:00, 11-02 00:00]`）；
+    #    原来按 `unit_windows` 的返回顺序切段 ⇒ 一个单元跨 [10-30, 10-31] 两天、窗口取自宽段，
+    #    而 `RawReplayClient._match` 的"游标最大优先"实际挑中的是**逐日分片**（`startTime` 更大）
+    #    ⇒ 载荷只含 10-30 ⇒ `_mk_recs(keep={10-30,10-31})` **静默丢掉 10-31**
+    #    （实测 10-31 只有 312/523 只，其余 211 只 0 行，而 `失败 0 / 答不了 0`）。
+    #    窄窗优先后：每天由自己的逐日分片认领（= 与 `_match` 的选择一致）；
+    #    只有宽段分片覆盖的日仍聚成一个宽单元（那份宽分片本来就答得出整段）。
+    #    ⚠️ 这不是放宽：没有窗口覆盖的日照旧进 `missing`（fail-closed 不变）。
+    for ws, we in sorted(wins, key=lambda w: (int(w[1]) - int(w[0]), int(w[0]))):
         try:
             lo = CS.ms_to_dt(ws).date()
             # `endTime` 是"闭区间近似"（`_fetch_*` 传 `s_end-1s`）⇒ 减 1ms 取**最后一个有数据的日**
