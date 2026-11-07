@@ -134,6 +134,115 @@ REPORT_DIR = ROOT / "工作区" / "日更自动化_20261009"
 #: 新栏目验收报告的**必含五段**（口径正本 = `工作区\数据运维\README.md`）
 REPORT_SECTIONS_NEW = ("结论", "判据数字", "派了什么", "未验证", "下一步")
 
+#: 🔴 2026-11-08（判据缺口：幕僚化改造 2026-11-04 的遗留）：**两栏固定归档 = 幕僚轮唯一的可验收产物**，
+#: 而 ⑩ 只判「日期最大的那一份」⇒ **中间缺日不可见**；且同一天两轮共用 `<D>` 目录（02:10 写
+#: `验收报告.md` / 10:00 写 `验收报告_早晨.md`）⇒ 早晨轮会把 02:10 轮的缺位**洗白**。
+#: 实测现场（2026-11-08 03:2x，`--json` 读数 `ok=true failures=0`）：
+#:   · `工作区\系统复盘\20261107\验收报告.md` —— **目录都不存在**（整轮没交付）
+#:   · `工作区\数据运维\20261107\验收报告.md` —— 缺（该目录只有 10:15 的 `验收报告_早晨.md`）
+#: ⇒ 加 ⑩c「**逐日**存在性」：三件产物按日逐个判，缺 ⇒ FAIL 并点名绝对路径。
+#: ⚠️ 日期口径（用 mtime 反证过，别写错）：`系统复盘\<D>\` 的 D = **跑批日**；
+#:    同一轮写的判断篇是 `报告\复盘\<D-1>\复盘.md`（例：11-07 03:00 轮写 `2026-11-06\复盘.md`）。
+STAFF_ROUNDS = (
+    ("02:10 数据运维轮", ("工作区", "数据运维", "{D}", "验收报告.md")),
+    ("03:00 系统复盘轮", ("工作区", "系统复盘", "{D}", "验收报告.md")),
+    ("判断篇（复盘本体，D-1）", ("报告", "复盘", "{DPREV}", "复盘.md")),
+)
+
+#: 起判日 = 两栏投产首日（2026-11-06）。早于它的日子**不判**（历史缺日不可追溯补写 ——
+#: 补写等于事后编造；11-06/11-07 两处历史缺口登记在 `.agents\docs\复盘日报.md` 的备案节）。
+#: 🔴 2026-11-08 Lead 拍板改成 **2026-11-09**：按 11-06 起判会让 11-07 连红 3 天，
+#: 正中「门禁可信度」G4「连续 3 次红 ⇒ 长期红训练人忽略告警」的坑 ⇒ 起判日推后一天。
+STAFF_START_DAY = "20261109"
+
+#: D 当天到这个点之后才判 D 的产物（02:10 + 03:00 两轮都该收工 + 宽限）。
+#: 早于它就进 `pending`（**可见但不红**）—— 否则 02:10/03:00 那轮跑门禁时会把自己判红。
+STAFF_DUE_HOUR = 5
+
+#: 验收报告的 `## ` 节下限（五段各占一节 ⇒ 5 是"真的分节写了"，不是把五段挤在一段里）
+STAFF_MIN_SECTIONS = 5
+
+
+def judge_staff_rounds(root, now=None, days: int = 3, start_day: str = STAFF_START_DAY) -> tuple:
+    r"""⑩c 幕僚轮产物**逐日**存在性 → `(fails, pending, info)`。
+
+    纯函数（判据与 `--self-test` 共用同一份口径；只读文件系统，输入只有 root/now/days）。
+    三件产物（口径正本 = `工作区\数据运维\README.md` / `工作区\系统复盘\README.md`）：
+      ① `工作区\数据运维\<D>\验收报告.md`      （02:10 夜间运维轮）
+      ② `工作区\系统复盘\<D>\验收报告.md`      （03:00 系统复盘轮）
+      ③ `报告\复盘\<D-1>\复盘.md`              （判断篇；**只在证据包存在时判** —— 见下）
+    合格 = 存在 + 五段齐（结论/判据数字/派了什么/未验证/下一步）+ ≥600 字 + ≥5 个 `## ` 节。
+    ③ 只判**存在性**（形状/会话阅读节归门禁「复盘域」`复盘.py 体检`，不重复造尺子）；
+      且只在 `报告\复盘\<D-1>\` 里**已有证据包**（`证据.json`/`会话收尾.json`）时才判 ——
+       有证据包 = 03:00 那轮跑过了 ⇒ 判断篇必须产出；连证据包都没有 = 那轮没跑，
+       由「复盘域」的新鲜度判（无活动不误报），这里不重复判、也不假红。
+    """
+    from datetime import date as _date, datetime as _dt, timedelta as _td, time as _dtime
+    now = now or _dt.now()
+    root = pathlib.Path(root)
+    fails: list[str] = []
+    pending: list[str] = []
+    rows: list[dict] = []
+    start = _dt.strptime(start_day, "%Y%m%d").date()
+    for i in range(max(1, int(days))):
+        day = now.date() - _td(days=i)
+        ds = day.strftime("%Y%m%d")
+        dprev = (day - _td(days=1)).strftime("%Y%m%d")
+        if day < start:
+            rows.append({"date": ds, "skipped": "早于起判日 %s（两栏投产首日）" % start_day})
+            continue
+        due = _dt.combine(day, _dtime(hour=STAFF_DUE_HOUR))
+        for label, parts in STAFF_ROUNDS:
+            p = root.joinpath(*[x.format(D=ds, DPREV=dprev) for x in parts])
+            rel = str(p.relative_to(root)) if str(p).startswith(str(root)) else str(p)
+            row = {"date": ds, "round": label, "path": rel, "exist": p.is_file(),
+                   "missing": [], "state": ""}
+            if label.startswith("判断篇"):
+                _ev = root / "报告" / "复盘" / dprev
+                if not p.is_file() and not any((_ev / n).is_file()
+                                               for n in ("证据.json", "会话收尾.json")):
+                    row["state"] = "skip"          # 那轮没跑（无证据包）⇒ 交给「复盘域」新鲜度判
+                    row["why"] = "无证据包（该轮未跑），不重复判"
+                    rows.append(row)
+                    continue
+            if not p.is_file():
+                if now < due:
+                    row["state"] = "pending"
+                    pending.append("%s：`%s` 未到出片时点（%02d:00 后判）⇒ 本轮不判红"
+                                   % (label, rel, STAFF_DUE_HOUR))
+                else:
+                    row["state"] = "missing"
+                    near = ""
+                    if p.parent.is_dir():
+                        _sib = sorted(x.name for x in p.parent.iterdir() if x.is_file())[:6]
+                        near = "（该目录实际有：%s）" % ("、".join(_sib) if _sib else "空")
+                    fails.append("⑩c 缺幕僚轮产物：`%s` —— %s 那轮没交付%s"
+                                 % (rel, label, near))
+                rows.append(row)
+                continue
+            if label.startswith("判断篇"):
+                row["state"] = "ok"
+                rows.append(row)
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            miss = judge_report_shape(txt, "new")
+            n_h2 = len(re.findall(r"(?m)^## ", txt))
+            if n_h2 < STAFF_MIN_SECTIONS and not any("## " in m for m in miss):
+                miss.append("`## ` 节 %d 个 < %d" % (n_h2, STAFF_MIN_SECTIONS))
+            row.update({"missing": miss, "chars": len(txt), "n_h2": n_h2})
+            if miss:
+                row["state"] = "bad_shape"
+                fails.append("⑩c 幕僚轮产物不合格：`%s`（%s）⇒ %s"
+                             % (rel, label, "；".join(miss)))
+            else:
+                row["state"] = "ok"
+            rows.append(row)
+    info = {"days": int(days), "start_day": start_day, "rows": rows,
+            "n_checked": sum(1 for r in rows if r.get("state") not in ("skip",)),
+            "n_missing": sum(1 for r in rows if r.get("state") == "missing"),
+            "n_pending": len(pending)}
+    return fails, pending, info
+
 
 def latest_report() -> tuple:
     r"""最新一份 02:10/10:00 轮报告 → (日期串, 全文, 载体)；没有 ⇒ ("", "", "")。
@@ -1090,6 +1199,126 @@ def self_test() -> int:
     _p, _b = judge_pauses([{**_ok_row, "paused": True, "kind": "active", "expiring_soon": True}])
     ck("㉔ 3 天内到期（expiring_soon）⇒ 仍算正常暂停（告警靠人读视图与编排器每轮打印）",
        len(_p) == 1 and _b == [] and _p[0]["expiring_soon"] is True)
+    # ── ⑩c（2026-11-08 加）：幕僚轮产物**逐日**存在性 ────────────────────────────────
+    #   负例的化身就是本轮实测的那个假绿现场：⑩ 只看"日期最大的那一份" ⇒
+    #     ① `工作区\系统复盘\20261107\` **整目录不存在**（03:00 那轮没交付）
+    #     ② `工作区\数据运维\20261107\` 只有 10:15 的 `验收报告_早晨.md`（02:10 那轮没交付）
+    #   两处真缺在 `--json` 里是 `ok=true failures=0`。下列 9 例逐形态钉死（缺/被早晨轮洗白/
+    #   缺段/过短/不成节/未到出片时点/判断篇缺/判断篇那轮没跑）。
+    import tempfile as _tf_sc
+    from datetime import datetime as _dt_sc
+    _SC_OK = ("# 验收报告\n\n## 结论\n绿（0 个红）\n## 判据数字\nopen: 3 → 2（−1）\n"
+              "## 派了什么\n派 dev 1 单（回传判据：`--self-test` 全绿）\n"
+              "## 未验证\n没核 X；怎么验：跑 Y\n## 下一步\n等老板拍板 Z\n" + "正文填充。" * 120)
+
+    def _sc_fixture(sub: str):
+        d = pathlib.Path(_tf_sc.mkdtemp(prefix="adata_staff_%s_" % sub))
+        (d / "报告" / "复盘" / "20261109").mkdir(parents=True, exist_ok=True)
+        (d / "报告" / "复盘" / "20261109" / "复盘.md").write_text("# 判断篇\n## 会话阅读\n- `deadbeef`\n",
+                                                               encoding="utf-8")
+        (d / "报告" / "复盘" / "20261109" / "证据.json").write_text("{}", encoding="utf-8")
+        return d
+
+    def _sc_put(d, kind: str, day: str, name: str, text: str):
+        p = d / "工作区" / kind / day / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    _NOW = _dt_sc(2026, 11, 10, 6, 0)          # 判 D=20261110（判断篇 = 20261109）
+
+    # ① 三件齐全 ⇒ 不红
+    d1 = _sc_fixture("ok")
+    _sc_put(d1, "数据运维", "20261110", "验收报告.md", _SC_OK)
+    _sc_put(d1, "系统复盘", "20261110", "验收报告.md", _SC_OK)
+    (d1 / "报告" / "复盘" / "20261109" / "复盘.md").write_text("# 判断篇\n## 会话阅读\n", encoding="utf-8")
+    _f, _pd, _i = judge_staff_rounds(d1, _NOW, days=1)
+    ck("⑩c-1 三件产物齐全 + 五段 + ≥600 字 + ≥5 节 ⇒ **不红**", not _f)
+
+    # ② 缺 `工作区\系统复盘\<D>\验收报告.md` ⇒ 红且点名路径
+    d2 = _sc_fixture("nosys")
+    _sc_put(d2, "数据运维", "20261110", "验收报告.md", _SC_OK)
+    _f, _, _ = judge_staff_rounds(d2, _NOW, days=1)
+    ck("⑩c-2 缺「系统复盘轮」产物 ⇒ 判红且路径可见（复刻 2026-11-07 现场①）",
+       len(_f) == 1 and "工作区\\系统复盘\\20261110\\验收报告.md" in _f[0])
+
+    # ③ **早晨轮洗白**（本轮修掉的核心假绿）：同日只有 `验收报告_早晨.md` ⇒ 02:10 轮仍判红
+    d3 = _sc_fixture("morning")
+    _sc_put(d3, "数据运维", "20261110", "验收报告_早晨.md", _SC_OK)
+    _sc_put(d3, "系统复盘", "20261110", "验收报告.md", _SC_OK)
+    _f, _, _ = judge_staff_rounds(d3, _NOW, days=1)
+    ck("⑩c-3 只有 `验收报告_早晨.md`（10:00 轮）⇒ 02:10 轮仍判红，且列出该目录实际文件"
+       "（复刻 2026-11-07 现场② —— ⑩ 会被早晨轮洗白）",
+       len(_f) == 1 and "02:10" in _f[0] and "验收报告_早晨.md" in _f[0])
+
+    # ④ 缺「未验证」段 ⇒ 红并点名缺哪段
+    d4 = _sc_fixture("sec")
+    _sc_put(d4, "数据运维", "20261110", "验收报告.md", _SC_OK.replace("## 未验证", "## 其他"))
+    _sc_put(d4, "系统复盘", "20261110", "验收报告.md", _SC_OK)
+    _f, _, _ = judge_staff_rounds(d4, _NOW, days=1)
+    ck("⑩c-4 缺「未验证」段 ⇒ 判红并点名缺哪段", len(_f) == 1 and "未验证" in _f[0])
+
+    # ⑤ 字数边界：599 字红 / 600 字绿（不是"差不多"）
+    d5 = _sc_fixture("len")
+    _short = _SC_OK[:599]
+    _sc_put(d5, "数据运维", "20261110", "验收报告.md", _short)
+    _sc_put(d5, "系统复盘", "20261110", "验收报告.md", _SC_OK)
+    _f5a, _, _ = judge_staff_rounds(d5, _NOW, days=1)
+    _sc_put(d5, "数据运维", "20261110", "验收报告.md", _SC_OK[:600])
+    _f5b, _, _ = judge_staff_rounds(d5, _NOW, days=1)
+    ck("⑩c-5 599 字 ⇒ 红 / 600 字 ⇒ 绿（边界对拍，同上限 600）",
+       bool(_f5a) and not _f5b)
+
+    # ⑥ `## ` 节不足 5 ⇒ 红（五段挤在一段里不算写清）
+    d6 = _sc_fixture("h2")
+    _sc_put(d6, "数据运维", "20261110", "验收报告.md",
+            _SC_OK.replace("## 未验证", "未验证（未分节）"))
+    _sc_put(d6, "系统复盘", "20261110", "验收报告.md", _SC_OK)
+    _f, _, _ = judge_staff_rounds(d6, _NOW, days=1)
+    ck("⑩c-6 `## ` 节只有 4 个 ⇒ 判红（五段挤在一段里 = 没分节写）",
+       len(_f) == 1 and "## " in _f[0])
+
+    # ⑦ 未到出片时点（D 04:59）⇒ pending，**不判红**（防把正在跑的那一轮判红）
+    d7 = _sc_fixture("due")
+    _f7, _p7, _ = judge_staff_rounds(d7, _dt_sc(2026, 11, 10, 4, 59), days=1)
+    ck("⑩c-7 D=今天但未到 05:00 ⇒ **pending 不判红**（可见）：%s" % (len(_p7),),
+       not _f7 and len(_p7) == 2)
+
+    # ⑧ 判断篇缺 但 03:00 那轮的**证据包在** ⇒ 判红（那轮跑过了，判断篇必须产出）
+    d8 = _sc_fixture("judge_missing")
+    _sc_put(d8, "数据运维", "20261110", "验收报告.md", _SC_OK)
+    _sc_put(d8, "系统复盘", "20261110", "验收报告.md", _SC_OK)
+    (d8 / "报告" / "复盘" / "20261109" / "复盘.md").unlink()
+    _f, _, _ = judge_staff_rounds(d8, _NOW, days=1)
+    ck("⑩c-8 判断篇缺、但证据包在 ⇒ 判红（03:00 那轮跑过，判断篇必须产出）",
+       len(_f) == 1 and "复盘.md" in _f[0])
+
+    # ⑨ 判断篇缺 **且** 证据包也没有 ⇒ 不判红（那轮没跑，交给「复盘域」新鲜度判，不重复）
+    d9 = _sc_fixture("judge_noev")
+    _sc_put(d9, "数据运维", "20261110", "验收报告.md", _SC_OK)
+    _sc_put(d9, "系统复盘", "20261110", "验收报告.md", _SC_OK)
+    (d9 / "报告" / "复盘" / "20261109" / "复盘.md").unlink()
+    (d9 / "报告" / "复盘" / "20261109" / "证据.json").unlink()
+    _f, _, _i9 = judge_staff_rounds(d9, _NOW, days=1)
+    ck("⑩c-9 判断篇缺且无证据包 ⇒ **不判红**（那轮没跑，归「复盘域」新鲜度；不重复造尺子）",
+       not _f and any(r.get("state") == "skip" for r in _i9.get("rows") or []))
+
+    # ⑩ 起判日之前的日子不判（历史缺口不可追溯补写）
+    #    证伪成对：**同一次调用把起判日提前 ⇒ skipped 必须消失**（证明 skip 真来自 start_day，
+    #    而不是"碰巧没扫到那些天"—— 单边断言做不到这一点）。
+    d10 = _sc_fixture("startday")
+    _f10, _p10, _i10 = judge_staff_rounds(d10, _dt_sc(2026, 11, 10, 6, 0), days=6)
+    _skipped = {r.get("date") for r in (_i10.get("rows") or []) if r.get("skipped")}
+    _fails_txt = " ".join(_f10)
+    _f10b, _p10b, _i10b = judge_staff_rounds(d10, _dt_sc(2026, 11, 10, 6, 0), days=6,
+                                             start_day="20261101")
+    _skipped_b = [r for r in (_i10b.get("rows") or []) if r.get("skipped")]
+    ck("⑩c-10 早于起判日（%s）的日子标 skipped 且**不出现在 fails 里**（实 skipped：%s；"
+       "把起判日提前 ⇒ skipped 归零且这些日子开始判红）"
+       % (STAFF_START_DAY, ",".join(sorted(_skipped))),
+       bool(_skipped) and not any(d in _fails_txt for d in _skipped)
+       and not _skipped_b and bool(_f10b))
+
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1
 
@@ -1617,6 +1846,15 @@ def main() -> int:
             fails.append("⑩ 最新验收报告 %s（载体=%s）缺交付下限：%s" % (_rd, _rkind, "；".join(_rmiss)))
     info["latest_report"] = _rpt_info
 
+    # ⑩c **幕僚轮产物逐日存在性**（2026-11-08 加）—— ⑩ 的镜像缺口：⑩ 只看"最新一份"，
+    # 缺的是"某一天整轮没交付"。实测现场见 `STAFF_ROUNDS` 上方那段注释（11-07 两处真缺，
+    # 而 ⑩ 报 ok=true）。判据放在这里是因为**02:10 轮跑的就是 `门禁 --full --yes`**
+    # （`.agents\prompts\每日质检_0210.md:108`）⇒ 加进来后每天早上必被跑一次，不用改任何任务书。
+    _sc_fail, _sc_pending, _sc_info = judge_staff_rounds(ROOT)
+    fails.extend(_sc_fail)
+    info["staff_rounds"] = _sc_info
+    info["staff_rounds_pending"] = _sc_pending
+
     # ⑪ **文档任务登记表 ↔ tasks.json 双向一致**（2026-11-04 加，DEF-20261103-10 验收 ③）
     #    起因：载体迁移最容易漏改的就是「文档里那张"谁在什么时候跑什么"的表」——
     #    2026-11-03 迁移当天：插件 10 条、文档仍写 11 条 Windows 任务，
@@ -1739,6 +1977,28 @@ def main() -> int:
             if not _r.get("paused") and _r.get("kind") == "expired":
                 print("     ⏰ %s：暂停已于 %s 到期（**已自动解冻 = 不算暂停**，但仍建议删文件）"
                       % (_r.get("phase"), _r.get("until")))
+        # ⑩c 幕僚轮产物逐日存在性（2026-11-08 加）：**必须可见** —— 同 ⑦/⑩ 的理由，
+        # 否则又变成"判据只活在源码里"，而它的失效形态正是"某一整轮没交付却全绿"。
+        _sc = info.get("staff_rounds") or {}
+        _scb = [r for r in (_sc.get("rows") or []) if r.get("state") in ("missing", "bad_shape")]
+        print("  ⑩c 幕僚轮产物逐日存在性（近 %s 天，起判 %s）：%s"
+              % (_sc.get("days"), _sc.get("start_day"),
+                 "齐" if not _scb else "有 %d 件不合格" % len(_scb)))
+        for _r in (_sc.get("rows") or []):
+            if not _r.get("round"):
+                continue                      # 起判日前的整日跳过行：由下面一行汇总，不逐日刷屏
+            _st = _r.get("state")
+            _mark = {"ok": "✓", "missing": "✗", "bad_shape": "✗", "pending": "⋯", "skip": "—"}.get(_st, "?")
+            _tail = ("缺：" + "；".join(_r.get("missing") or [])) if _st == "bad_shape" else (
+                (_r.get("why") or "") if _st == "skip" else "")
+            print("     %s %s %s｜`%s`%s"
+                  % (_mark, _r.get("date"), _r.get("round"), _r.get("path"),
+                     ("｜" + _tail) if _tail else ""))
+        _sk = [r.get("date") for r in (_sc.get("rows") or []) if r.get("skipped")]
+        if _sk:
+            print("     — 起判日（%s）之前不判：%s" % (_sc.get("start_day"), "、".join(sorted(_sk))))
+        for _p in (info.get("staff_rounds_pending") or []):
+            print("     ⋯ " + _p)
         # ⑪ 文档登记表 ↔ tasks.json（2026-11-04 加）：判据必须**可见**，否则又是"只活在源码里"。
         _dt = info.get("doc_tasks") or {}
         print("  ⑪ 文档任务登记表 ↔ tasks.json（%s §2.1）：%s"

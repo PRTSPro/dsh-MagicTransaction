@@ -690,6 +690,29 @@ GATES = [
                           "--days", "30", "--json"],
      str(ROOT / "scripts" / "v2" / "质检"),
      "M1~M4 真库判据实际执行（非仅自检）：未登记异常即红；已登记例外走 KNOWN 降 WARN", True),
+    # 🔴 2026-11-08 新增：**会话异常（零回应）** —— 会话「出口失明」第一次进视野。
+    #
+    # 为什么必须单独成域：本仓 76 个域**没有一个读会话归档的"回没回"**。
+    # 实测（2026-11-08，746 段会话 / 0.7s）：**4 段真零回应**（`d9fc1f17` / `e2ce2d1c` /
+    # `session-e2b63909` / `session-eb05880a`，11-05~11-07），原始事件流里
+    # `assistant/attempt=6 / llm/retry=5 / provider=opencode-go / inputTokens=0`
+    # ⇒ 用户发了 4~5 条消息、模型侧重试 5 次全空、**一个字都没回**，而归档/门禁/复盘全绿。
+    # 代价：老板或队友交代的活直接消失（"派了就不管"的另一种形态，且连"派了"都没记录）。
+    #
+    # 判据 Z1~Z6 + 射程（**定窄射程，不放宽任何现有判据**——这条写进脚本 docstring，别改回去）：
+    #   Z1 用户轮≥1 且 助手轮=0 ⇒ 红；Z2 头部无计数 ⇒ 红（归档坏=判据失明）；
+    #   Z3 轨迹 0 字节 且 助手轮=0 ⇒ 并入 Z1；
+    #   **Z4 轨迹 0 字节但助手轮≥1 ⇒ 只计数不判红**（实测 19 段健康会话"只对话没调工具"，
+    #      任务书初稿「或轨迹 0 字节」按字面会造 19 条假红 —— 见脚本 docstring 的原始读数）；
+    #   Z5 用户轮0且助手轮0 ⇒ 只计数（派了没给任务，清理线索）；Z6 对话↔轨迹不同步 ⇒ 红。
+    #
+    # 档位：struct（实测 0.7s）⇒ `--sec`/`--dev`/全量都跑（会话异常是"每天都会有"的形态，
+    # 只在交付前全量看不够）。自检 8 例（人造零回应必被抓 / 正常人必过 / 反误伤 / 窗口对拍）
+    # 走「判据自检（汇总）」的 TARGETS（C2 通道），不塞进本行 —— 理由同上方第 34 域。
+    ("会话异常", [str(ROOT / "scripts" / "v2" / "质检" / "会话异常体检.py"), "--json"],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "零回应会话（用户轮≥1 且 助手轮=0）/ 归档坏 / 对话↔轨迹不同步；"
+     "轨迹 0 字节但助手有回复**不判红**（反误伤，19 例实测）；8 例判据自证（实测 0.7s）", True),
     # 2026-10-14 新增：**门禁可信度（元判据）** —— 老板当天定的验收标准 ①②③ 的机械载体：
     # ① 每天日更后 T1~T10 与原始层全部在役域都**真跑过**；② 每条红灯都有台账+定性+状态；
     # ③ **不存在"无判据覆盖"的已知异常**。
@@ -1442,13 +1465,16 @@ _PROBE_TOKENS = ("--help", "-h", "--bogus-flag-cli-check")
 # 🔴 **每个 GATES 域名必须在这里有值**（`check_carriers` 的 I5 判据：缺一或值非法 ⇒ 整体 rc=1）。
 #    不加"名字规则猜"是因为猜错了没人发现 —— 显式表 + 覆盖判据才能保证新增域必须被分类。
 DOMAIN_CLASS: dict[str, str] = {
-    # ── struct（27）
+    # ── struct（28）
     "策略死参数": "struct", "技能体检": "struct", "预设域": "struct", "缺陷单域": "struct", "工作区归档域": "struct",
     "lake 视图路径": "struct", "未定义名检查": "struct", "模块级引用顺序（含自检）": "struct", "制品新鲜度": "struct",
     "原始层接入": "struct", "原始层开关一致性": "struct", "必驻层": "struct", "注册表同构": "struct", "挂载硬编码收敛": "struct",
     "跨盘一致性": "struct", "共享层边界": "struct", "跨域写登记": "struct", "架构边界": "struct", "CLI 注册表": "struct",
     "CLI 统一入口": "struct", "仓根洁净度": "struct", "文本完整性": "struct", "自检覆盖": "struct", "反模式扫描": "struct",
     "台账体检": "struct", "陷阱台账": "struct", "lake 元数据体检": "struct",
+    # 2026-11-08：会话异常（零回应）。实测 0.7s ⇒ struct；它判的是"每天都会发生"的形态
+    # （会话出口失明），只在交付前全量看不够 ⇒ 进 --sec/--dev 档。
+    "会话异常": "struct",
     # ── code（18）
     "加密取数回归": "code", "落地脚本回归": "code", "因子组合层": "code", "策略层测试": "code", "策略契约": "code", "实盘测试（快档）": "code",
     "加密实盘测试（快档）": "code", "加密容器健康（live_core）": "code", "Rust 四环 test": "code", "Rust lint 门 clippy": "code",
@@ -1754,7 +1780,16 @@ DOMAIN_INPUTS: dict = {
     "门禁可信度": ["scripts/v2/质检/门禁.py"],
     "自检覆盖": ["scripts/v2/质检/门禁.py", "scripts/v2/质检/判据自检.py"],
     "判据自检（汇总）": ["scripts/v2/质检"],
-    "必驻层": ["AGENTS.md", "scripts/v2/质检/门禁.py"],
+    "必驻层": ["AGENTS.md", "scripts/v2/质检/门禁.py",
+             # 🔴 2026-11-08：`门禁域清单与演进.md` 是 A5「门禁域清单覆盖 GATES 全部域名」的**判据载体**
+             #    （`必驻层体检.py` 直接读它）。此前没登记输入面 ⇒ 本轮加「会话异常」域、重生成该文档后
+             #    `--affect` 直接 fail-closed rc=4（「没有任何域登记输入面」），只能手工 --only。
+             #    登记后：改域清单/加域 ⇒ 必跑「必驻层」（防"加域忘了登记"再退化）。
+             ".agents/docs/门禁域清单与演进.md"],
+    # 🔴 2026-11-08：`.agents/docs/日志系统.md` 是「日志域质检」的**口径正本**（L1~L10 + O1/O2 的
+    #    判据说明与落盘位置都在里面）。同样此前没登记 ⇒ 本轮补「`--dispatch` 落点纠正」后
+    #    `--affect` fail-closed。登记后：改日志口径正本 ⇒ 必跑「日志域质检」。
+    "日志域质检": [".agents/docs/日志系统.md"],
     # 🔴 2026-10-31：**复盘域此前没有任何输入面登记** ⇒ 改 `复盘.py` / 改口径正本 `复盘日报.md`
     #    时 `--affect` 要么 rc=4 拒绝（fail-closed，正确）要么落到别的域（错配）——
     #    现场：本轮改了 `复盘.py` + `.agents/docs/复盘日报.md` + `daily-review` 技能，
@@ -1767,6 +1802,12 @@ DOMAIN_INPUTS: dict = {
              # 🔴 2026-11-05：`_dsh解码.py` 是 `回看.py` 的依赖（DSH 会话原文解码）——
              #    改它同样必须重跑「复盘域」，否则"回看能不能读原文"这件事没人验。
              "scripts/v2/回看.py", "scripts/v2/_dsh解码.py"],
+    # 🔴 2026-11-08：**「会话异常」的输入面** —— 它读的是 `dsh_sessions\` 归档（对话 md + 轨迹 jsonl），
+    #    产出这些归档的是 `回看.py` / `_dsh解码.py`（`ingest` 每 30 分钟一次）。三件缺一不可：
+    #    改判据 / 改归档生成器 / 改归档口径说明 ⇒ 都必须重跑本域，否则"回没回"这件事没人验。
+    #    （不登记 ⇒ `--affect dsh_sessions/README.md` 会 fail-closed rc=4，只能靠人记得手跑。）
+    "会话异常": ["scripts/v2/质检/会话异常体检.py", "scripts/v2/回看.py",
+              "scripts/v2/_dsh解码.py", "dsh_sessions/README.md"],
     # 🔴 2026-11-01：**「陷阱台账」此前没有输入面登记** —— 实测改陷阱全集正本
     #    `.agents/docs/已知陷阱.md` 后 `--affect` 直接 fail-closed：「1 条改动路径没有任何域登记输入面」。
     #    登记后：改陷阱文档 / 侧车索引 ⇒ 必跑「陷阱台账」域（与上面 `复盘域` 同一类补登记）。
@@ -2160,6 +2201,18 @@ def _self_test(verbose: bool = False) -> list:
             _shj.rmtree(_jbase, ignore_errors=True)
         except Exception:                           # noqa: BLE001
             pass
+    # ⑫ 逐域进度行（2026-11-08 加，`IMP-20261102-15`）—— 三例：开始/通过/失败各一形态，
+    #    **符号必须与末尾结果表同一套**（✓/✗/⋯），否则人读会以为进度和结果对不上。
+    chk("⑫ 进度行·开始 = `[i/N] ▶ 域名`",
+        _progress_line(3, 77, "会话异常", "start") == "[3/77] ▶ 会话异常",
+        _progress_line(3, 77, "会话异常", "start"))
+    chk("⑫b 进度行·通过 = `[i/N] ✓ 域名 12.3s`",
+        _progress_line(3, 77, "会话异常", "ok", 12.34) == "[3/77] ✓ 会话异常 12.3s",
+        _progress_line(3, 77, "会话异常", "ok", 12.34))
+    chk("⑫c 进度行·失败/未跑完 = ✗ / ⋯（与结果表同符号）",
+        _progress_line(1, 2, "x", "fail", 0.4).startswith("[1/2] ✗ x")
+        and _progress_line(1, 2, "x", "partial", 0.4).startswith("[1/2] ⋯ x"),
+        (_progress_line(1, 2, "x", "fail", 0.4), _progress_line(1, 2, "x", "partial", 0.4)))
     if verbose:
         print(f"【门禁 判据自证】{total[0]} 例，失败 {len(fails)} 例")
     return fails
@@ -2211,6 +2264,19 @@ def _cost_hints(days: int = 3) -> dict:
                         per.setdefault((e.get("msg") or "").rsplit(" rc=", 1)[0],
                                        []).append(float(sec))
     return {k: _st.median(v) for k, v in per.items() if v}
+
+
+def _progress_line(i: int, n: int, name: str, tag: str, el: float = 0.0) -> str:
+    r"""逐域进度行（纯函数，`_self_test` 钉死格式）。
+
+    🔴 2026-11-08 加（`IMP-20261102-15`；老板原话「不用跑门禁了十几分钟都没有结果」）：
+    域循环此前**零输出**，结果表要到全部跑完才打 ⇒ 外部无法区分"在跑慢域"与"挂死了"
+    （历史事故：Rust 四环 test 那一域 12.4 分钟一字不写，实际只是慢 32.3s 的域被并发争 I/O 拖长）。
+    **只加可见性**：不改判据、不改 rc、不改域集 —— 所以 tag 用的是与末尾结果表**同一套符号**。
+    """
+    sym = {"start": "▶", "ok": "✓", "fail": "✗", "partial": "⋯"}.get(tag, "?")
+    head = f"[{i}/{n}] {sym} {name}"
+    return head if tag == "start" else f"{head} {el:.1f}s"
 
 
 def _print_plan(picked, skipped: dict, as_json: bool = False, tier: str = "") -> int:
@@ -2901,8 +2967,14 @@ def main() -> int:
 
     rows, warned, failed = [], [], []
     partial: list = []
-    for name, argv, cwd, why in picked:
+    _n_total = len(picked)
+    for _i, (name, argv, cwd, why) in enumerate(picked, 1):
         t0 = time.time()
+        # 🔴 2026-11-08 加：**逐域进度行**（`IMP-20261102-15` / 老板原话「不用跑门禁了十几分钟
+        # 都没有结果」）。此前域循环**零输出**，结果表要到全部跑完才打 ⇒ 外部无法区分
+        # 「在跑慢域」与「挂死了」（历史事故：12.4 分钟一字不写，实际只是慢）。
+        # 只加 stdout 行：**不改任何判据、不改 rc、不改域集**；`flush=True` 是重点（不然被缓冲掉）。
+        print(_progress_line(_i, _n_total, name, "start"), flush=True)
         # 🔴 2026-10-14 加超时（起因：实测门禁在「Rust 四环 test」卡死 22 分钟、
         # CPU 零增长，而我当时误判成"卡死"并 kill 掉 —— 复盘发现真相是**慢**（策略层套件
         # 120s + 机械任务在并发争 I/O）。但"卡住无输出且无退出"这种形态必须能被区分出来：
@@ -2951,6 +3023,10 @@ def main() -> int:
         _jd = _env.get("data") or {}
         rc, _vd, has_warn, has_skip, _json_note = decide_verdict(
             rc, _jd, has_warn, has_skip, env_ok=_env.get("ok") if _env else None)
+        # 逐域收尾进度行（2026-11-08）：与开头那行配对，一眼看出"这一域跑完了、用了多久"。
+        # tag：✓ 通过 / ✗ 失败 / ⋯ 未跑完（rc=4）—— 与末尾结果表的符号同一套。
+        _tag = "ok" if rc == 0 else ("partial" if rc == RC_PARTIAL else "fail")
+        print(_progress_line(_i, _n_total, name, _tag, el), flush=True)
         rows.append((name, rc, round(el, 1), why, tail[0][:90], has_warn, has_skip, concl[:160]))
         # 统一日志：逐域一条结构化事件（谁跑多久、rc 几、WARN/SKIP 判读、尾行）
         # —— 人读表已由 tee 收进日志，这条让它能被 日志.py stats/grep 按域直接筛（域级耗时对比）
