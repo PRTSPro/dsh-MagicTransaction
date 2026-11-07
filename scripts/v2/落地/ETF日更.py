@@ -208,6 +208,11 @@ EV_BARS = 200       # qfq 拉取根数（覆盖 ~9 个月）
 #: 单列 `no_data` 不计失败。取 30 天与 `--days` 的缺省回看窗口同量级（源侧停牌超过一个
 #: 月还拉不到，就不是"今天刚好没有行情"了）。
 NO_DATA_DAYS = 30
+#: 🕒 收盘 + 数据落定余量。两处消费它，口径必须一致（2026-11-06 引入）：
+#:   · `default_end()`：≥ 此刻 ⇒ 目标日取今天，否则回退到上一个交易日；
+#:   · `replay_bars()` 的**终值判据**：某日 D 的原始层字节，只有落在 D 的此刻**之后**
+#:     才算"D 的终值" —— 盘中落的分时快照（close/vol 都是半截）**不许**被当成终值重放。
+ETF_CLOSE_HHMM = (15, 30)
 
 #: 🔴 **2026-11-04（DEF-20261103-02 / DEF-20261104-01）源侧额度实测后的两个结构性改动** ——
 #:   现场（见 `工作区\ETF源修复_20261104\诊断_源侧配额与请求账.md`）：
@@ -449,22 +454,41 @@ def _replay_index(days: int = 8, recent_h: float = 24.0) -> dict:
     return out
 
 
+def _close_epoch(day: str) -> float:
+    """某交易日「收盘数据落定」的本地 epoch（消费 `ETF_CLOSE_HHMM`）。纯函数。"""
+    try:
+        d = datetime.date.fromisoformat(day)
+    except (ValueError, TypeError):
+        return 0.0
+    return time.mktime(datetime.datetime.combine(d, datetime.time(*ETF_CLOSE_HHMM)).timetuple())
+
+
 def replay_bars(idx: dict, ts_code: str, fq: str, target_end: str, need_start: str = "",
                 allow_older: bool = False, fresh_h: float = 24.0):
-    """**纯函数**（`--self-test` ⑨ 覆盖）：从原始层找一份**够新**的响应重放 → `(bars, 来源)`。
+    r"""**纯函数**（`--self-test` ⑨/⑬ 覆盖）：从原始层找一份**够新**的响应重放 → `(bars, 来源)`。
 
-    复用判据（三条都要满足，任一不满足就老实发网络请求）：
+    复用判据（四条都要满足，任一不满足就老实发网络请求）：
       ① 响应里**最新一根 K 线日 ≥ `target_end`** —— 否则那份字节是旧的，重放等于把今天的数据吃掉；
       ② `need_start` 非空时还要求**最早一根 ≤ `need_start`**（更早区间的补拉必须真覆盖到区间起点）；
-      ③ 同一 `(code, fq)` 多份候选时取**最新目录日 + 根数最多**的那份。
+      ③ 同一 `(code, fq)` 多份候选时取**最新目录日 + 根数最多**的那份；
+      ④ 🆕 **终值判据（2026-11-06）**：若最新一根就是 `target_end`，那份字节必须在
+         `target_end` 的 **`ETF_CLOSE_HHMM`（15:30）之后**落盘，否则它只是**盘中分时快照**
+         （close/vol 都是半截）⇒ **不许**当该日的终值。
 
     `allow_older=True`（**只给事实层里长期无数据/从无历史的死码用**）：这类标的的源侧最新一根
     K 线本来就停在很多年前，拿"最新 K 线 ≥ 今天"去要求它等于每轮都重拉一遍（白烧额度）。
     此时放宽为"**最近 `fresh_h` 小时内从源拿过**即可复用"，即"今天已经确认过它没新数据"。
+
+    🔴 ④ 的现场（2026-11-06 实测，不是假想）：盘中手工补数 `--end 2026-11-05` 时，
+    响应里最新一根是**当天盘中的半截 11-06**，`raw_day()` 按"响应最新交易日"把它放进
+    `raw\etf\2026-11-06\`；次日 `end=2026-11-06` 的重放会认它"够新"⇒ **半截 bar 从此
+    固化进事实层、而且再也不真取**（重放永远命中）。有了 ④ 这批字节被自动忽略、等收盘后
+    真取一次即可覆盖 —— 不需要删任何数据（删数据不在本模式的授权内）。
     """
     cands = idx.get((ts_code, fq)) or []
     best = None
     _now = time.time()
+    _final_after = _close_epoch(target_end)
     for dir_day, start, count, path, mt in cands:
         if allow_older and (not mt or (_now - mt) > fresh_h * 3600):
             continue
@@ -487,6 +511,9 @@ def replay_bars(idx: dict, ts_code: str, fq: str, target_end: str, need_start: s
         if not allow_older and newest < target_end:
             continue
         if need_start and oldest > need_start:
+            continue
+        # ④ 终值判据：目标日那根必须是**收盘后**落的（盘中落的分时快照不许当终值）
+        if newest == target_end and (not mt or mt < _final_after):
             continue
         score = (dir_day, count)
         if best is None or score > best[0]:
@@ -840,6 +867,344 @@ from 日志 import setup as _日志setup
 _LOG = _日志setup("ETF日更")
 
 
+#: 熔断时**没有结果的只数**（2026-11-06 修）：`drain_jobs` 熔断会把还没跑的 future 全部
+#: cancel（`CancelledError` 是 `BaseException`，不会进 `except Exception` 的失败桶）⇒
+#: 它们既不进 `fails` 也不进 `empties`。收口若只打"失败 2 只"，看日志的人会以为只有 2 只坏
+#: ——2026-11-05 17:34 与 11-06 03:50 的现场就是：**真凶是 1,316 / 1,590 只从未发过请求**，
+#: 而日志显示"失败 2 只 / 状态 501×2"。这个计数器把"根本没走到"显式抬进日志与侧车。
+_UNREACHED = [0]
+
+
+def abort_report(kind: str, pulled_n: int, unreached_n: int, *,
+                 chal_hosts=None, cool_left_min: float = 0.0, challenges: int = 0) -> str:
+    """**纯函数**（`--self-test` ⑫b 覆盖）：熔断收口文案。
+
+    负例化身：把 `unreached_n` 从文案里删掉 ⇒ ⑫b 立刻 FAIL —— 那就退回
+    "只报失败 2 只、把 1,300 只从未取到藏起来"的旧姿态（2026-11-05 现场）。
+
+    `all_cooling` 还要再分两种（2026-11-06 实测踩到）：**本轮自己**打出的挑战页把三台
+    都冷却了，与"上一轮留下的封禁窗口（本轮一个新挑战页都没有）"是完全不同的处置
+    （前者要降速/分批，后者只要等），旧文案一律说成后者 ⇒ 会把人往错的方向带。
+    """
+    if kind == "challenges":
+        why = "挑战页累计到阈值 %d 次" % CHALLENGE_ABORT_N
+    elif challenges > 0:
+        why = (f"**三台源主机全在冷却期**（本轮 {challenges} 次挑战页把它们逐个打进冷却；"
+               f"请求量/速率触发了源侧 WAF）")
+    else:
+        why = ("**三台源主机全在冷却期**（本轮一个新挑战页都没打出来，"
+               "是上一轮留下的封禁窗口）")
+    return (f"⛔ 本轮中止：{why}。已取到 {pulled_n} 只，"
+            f"**未取到 {unreached_n} 只**（熔断取消，一次请求都没发/结果丢弃） ⇒ **不写事实层**。"
+            f"（最早一台主机还需冷却 {cool_left_min:.0f} 分钟）"
+            f"\n   被挑战主机计数：{dict(chal_hosts or {})}")
+
+
+def drain_jobs(jobs, sink, *, workers: int, tag: str, fails: list, empties: list,
+               abort_check: bool = True) -> tuple[bool, int]:
+    """并发跑一批 fetch job、边收边判熔断 → `(是否熔断, 没拿到结果的只数)`。
+
+    🔴 **2026-11-06（本函数从 `main()` 内联块提出来，第一步就是补回 `return`）**：
+      2026-11-05 把这段从内联块提成嵌套函数时**丢掉了 `return aborted`** ⇒ 恒返回 None
+      ⇒ `main` 的熔断分支（不写事实层 / 报"本轮中止"）变成**死代码**。现场三连后果：
+      ① 日志把"三台主机全冷却"谎报成"部分成功闸门 49.9%｜失败 2 只"（真凶是 1,316 只
+         从未发过请求）；② `etf_source_health.json` 的 `aborted` 恒 `false`（诊断位被写坏，
+         而 DEF-20261104-01③ 正要消费它）；③ bfq 已熔断后还白跑 qfq 阶段（480 个 future
+         被 cancel ⇒ `qfq 0 只` 看着像 qfq 通道坏了，其实单测 41 根正常）。
+      ⇒ 返回值现在**参与判定**，且 `--self-test` ⑫ 钉住它（旧实现下必红）。
+
+    熔断只在**真的失败之后**才判：早先是在每收到一个结果时就判 `host_pick() is None`，
+    结果"本轮所有标的都能从原始层重放（零网络请求）"的轮次也会被中止 —— 那恰恰是最该
+    成功写盘的一轮（断点续传把活干完了）。`EmptyResponse` 也**不触发**熔断判（不是主机级
+    故障，见 A-02 的三桶分类）。
+    """
+    aborted = False
+    done = 0
+    with ThreadPoolExecutor(workers) as ex:
+        futs = {ex.submit(fn, c): c for c, fn in jobs}
+        for f in as_completed(futs):
+            code = futs[f]
+            done += 1
+            _host_fault = False
+            try:
+                bars = f.result()
+            except EmptyResponse as e:                 # 源返回 200 但没 K 线（A-02）⇒ 计异常
+                empties.append((code, tag, str(e)[:120]))
+                continue
+            except SourceChallenge as e:               # 挑战页：带主机/状态，计入失败
+                fails.append((code, tag, str(e)[:120], e.host, e.status))
+                _host_fault = True
+                if len(_CHAL_SAMPLE) < 3:
+                    _CHAL_SAMPLE.append({"host": e.host, "status": e.status,
+                                         "body": e.body_head[:120]})
+            except Exception as e:                                          # noqa: BLE001
+                fails.append((code, tag, str(e)[:120]))
+                _host_fault = True
+            else:
+                if bars:                           # empty_ok 的区间拉取：确实没有数据
+                    sink[code] = bars
+                continue
+            # 熔断条件：① 挑战页累计到阈值；② **三台主机全在冷却期**（本轮已无路可走 ——
+            # 这时再逐标的跑完只会把剩下几千只全记成同名失败，把日志和额度都糊掉）。
+            # ⚠️ `abort_check=False`（东财备用源）时**一律不熔断**：那套判据看的是**腾讯**三台
+            #    边缘机的冷却账；拿腾讯在冷却去中止东财，等于"因为 A 家封了我们，就别用 B 家"
+            #    —— 2026-11-06 实测就撞到这条（腾讯三台全冷却时跑 em 会立刻误中止）。
+            if abort_check and _host_fault and (
+                    _CHAL["n"] >= CHALLENGE_ABORT_N or host_pick() is None):
+                aborted = True
+                _ABORT_KIND[0] = ("challenges" if _CHAL["n"] >= CHALLENGE_ABORT_N
+                                  else "all_cooling")
+                for _f in futs:
+                    _f.cancel()
+                break
+    # 提交总数 − 已处理数 = 被 cancel/来不及作数的只数（`shutdown(wait=True)` 会把在飞的
+    # 跑完，但它们的结果没进 sink，所以对"本轮取到多少"而言同样等于没取到）。
+    return aborted, (len(futs) - done) if aborted else 0
+
+
+def default_end(now=None) -> str:
+    """默认目标日 = **最近一个已收盘的交易日**（纯函数，`--self-test` ⑫c 覆盖）。
+
+    🔴 **2026-11-06 修（每晚必白烧一个窗口的真凶之一）**：旧行为是 `end = 今天`。
+    `原始层补拉` 在 **03:30** 重跑本脚本 —— 那时今天**根本没有 K 线** ⇒
+    `replay_bars` 的「最新一根 ≥ 目标日」对全池每一只都判假 ⇒ 原始层里明明躺着昨天刚落的
+    同一批字节，却把 2,695 只**全部重拉一遍**，把当晚那份请求预算烧光（现场：b1 的 etf
+    行 `13468→13468 0` 却 rc=1，连续 4 天）。
+    收盘后（≥15:30）仍取今天 —— 17:00 的 ⑥c 语义不变。
+
+    ⚠️ 只做"自然日 + 周末回退"，**不引交易日历**：节假日的次日会退化成"重拉一遍"
+    （与旧行为等价，不产生错数据），换掉的是"每晚必然重拉"这个 100% 会发生的浪费。
+    """
+    now = now or datetime.datetime.now()
+    d = now.date()
+    if (now.hour, now.minute) < ETF_CLOSE_HHMM:
+        d -= datetime.timedelta(days=1)
+    while d.weekday() >= 5:                     # 周六/周日没有 K 线 ⇒ 回到周五
+        d -= datetime.timedelta(days=1)
+    return d.isoformat()
+
+
+#: 🆕 **2026-11-06：补缺行专用备用源（东财 push2his 日线）** —— 只解决"某一天整日缺行、
+#:   而腾讯当天配额已烧光"的场景（现场：2026-11-05 缺 1 天，腾讯滚动预算已用尽）。
+#:   🔴 **它不是日更通道**，出厂默认关闭（`--day-source em` 才用），理由三条：
+#:     ① 源侧可用性不足：`push2his` 对 keep-alive 复用连接直接 `RemoteDisconnected`
+#:        （已改 `Connection: close` + 失败换新会话 + 3~5 次退避）；但 2026-11-06 11:20 实测
+#:        `--pause 2.0s` + 5 次重试仍只成 **5/8 只、12.5s/只** ⇒ 只适合补几十只，**不适合补上千只**；
+#:     ② 它是**另一家源**，价格/量的口径需要逐值对拍才能当口径依据（腾讯是我们日更的唯一口径源）；
+#:     ③ 原始层里必须**来源可区分**：落盘 ident 的 `fq` 槽位写 `em`（`<code>.day.em.<窗口>`），
+#:        与腾讯的 `bfq`/`qfq` 分开 ⇒ `replay_bars` 只认 bfq/qfq，**永远不会重放到 em 字节**
+#:        （不污染"腾讯字节 = 事实层来源"这条血缘）。
+EM_GW = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+#: 东财 `f51..f57` = `日期,开,收,高,低,量,额` —— ⚠️ **开/收/高/低** 序（不是 OHLC）。
+#: 与腾讯 bar 的 `[日,开,收,高,低,量]` 恰好同序，所以解析后可直接喂现有写盘路径。
+EM_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57"
+
+
+def em_secid(ts_code: str) -> str:
+    """`510300.SH` → `1.510300`（东财的 secid：1=沪 0=深）。纯函数。"""
+    b, m = ts_code.split(".")
+    return ("1." if m == "SH" else "0.") + b
+
+
+def em_sess():
+    """东财会话（线程本地；`trust_env=False` 铁律；必须带 Referer，否则 403）。"""
+    # ⚠️ 必须用 `getattr(...) is None`：失败重试里会把 `_tls.em` 置 None 逼新连接，
+    #    用 `hasattr` 判断会返回 None ⇒ `None.get` 崩（2026-11-06 实测踩到）。
+    if getattr(_tls, "em", None) is None:
+        s = requests.Session()
+        s.trust_env = False
+        s.headers.update({"User-Agent": "Mozilla/5.0",
+                          "Referer": "https://quote.eastmoney.com/",
+                          # 🔴 2026-11-06 实测：东财 push2his 对**复用的 keep-alive 连接**
+                          # 会直接 `RemoteDisconnected`（12 只对拍里 7 只栽在这上面，而换新
+                          # 连接立刻就好）⇒ 显式 close，宁可多付一次 TCP 握手。
+                          "Connection": "close"})
+        _tls.em = s
+    return _tls.em
+
+
+def _raw_land_em(ts_code, day, content, url_params) -> None:
+    """把东财响应的**源原样字节**落原始层（`ident` 的 fq 槽位固定 `em`，来源可区分）。
+
+    `ident = <ts_code>.day.em.<day>_<day>_1` —— 横竖都不与腾讯的
+    `<ts_code>.day.{bfq,qfq}.<窗口>` 撞键；规则表 `etf.day` 的 `ident_lag="{ts_code}.day.*"`
+    仍覆盖它（原始层判据看得到"这一天有字节"），而 `replay_bars` 只查 bfq/qfq ⇒ 不会被重放。
+    """
+    if not _RAW_OK or content is None or DRY[0]:
+        return
+    try:
+        _RAW.write("etf", day, raw_ident(ts_code, "em", day, day, 1), content,
+                   url=EM_GW, params=url_params,
+                   cover={"start": day, "end": day, "days": [day]},
+                   note="东方财富 push2his 日线（补缺行专用；em≠腾讯 bfq/qfq，不进重放）")
+    except Exception as e:                                            # noqa: BLE001
+        print(f"  ⚠️ 原始层写失败(em) {ts_code}@{day}：{type(e).__name__}: {e}（已继续取数）")
+
+
+def fetch_day_em(ts_code, day, retries=3, landing: bool = True):
+    """东财 push2his 日线，**只取 `day` 这一天**，返回与腾讯同构的 bar 列表（含原始层落盘）。
+
+    返回 `[[day, 开, 收, 高, 低, 量(手)], …]`（0 或 1 根）；`[]` = 该标的当日**确实没有行情**
+    （停牌 / 退市 / 未上市）⇒ 由调用方按"空返回"三桶分类。取数失败（HTTP/JSON/连接重置）
+    **重试后抛异常** —— 不许把"取不到"说成"没有"（那是 A-02 的静默姿势）。
+
+    🔴 为什么单独写一个而不用 `fetch()`：`fetch()` 的 ident / 重放 / 主机冷却全是为腾讯 fqkline
+    设计的；东财是另一家源、另一套限速，混在一起会让"重放命中谁的字节"变得不可判定。
+    东财实测 5 次/2s 就 `RemoteDisconnected` ⇒ 必须外部按 ≤1 req/s 串行调用。
+    """
+    s = em_sess()
+    params = {"secid": em_secid(ts_code), "klt": 101, "fqt": 0,
+              "beg": day.replace("-", ""), "end": day.replace("-", ""),
+              "fields1": "f1,f2,f3,f4,f5,f6", "fields2": EM_FIELDS2}
+    last = ""
+    for i in range(retries):
+        try:
+            throttle()          # 东财实测 5 次/2s 就 RemoteDisconnected ⇒ 必须走全局 --pause 限速
+            r = s.get(EM_GW, params=params, timeout=20)
+            js = r.json()
+            break
+        except Exception as e:                                          # noqa: BLE001
+            last = f"{type(e).__name__}: {e}"
+            _tls.em = None          # 连接池可能已被源侧踢掉 ⇒ 下次重试换全新会话
+            time.sleep(1.5 * (i + 1))
+    else:
+        raise RuntimeError(f"东财日线取数失败（{last}）")
+    if landing:
+        _raw_land_em(ts_code, day, r.content, params)
+    d = js.get("data") or {}
+    out = []
+    for k in d.get("klines") or []:
+        f = str(k).split(",")
+        if len(f) < 6 or f[0] != day:
+            continue
+        out.append([f[0], float(f[1]), float(f[2]), float(f[3]), float(f[4]), float(f[5])])
+    return out
+
+
+#: 🆕 **2026-11-06：批次行情（当日线用，出厂默认关闭）** ——
+#:   背景：全池 `2,695 × 1 次 bfq` 在"每窗口 ~1e3 次请求"的源侧预算下**结构上做不完**；
+#:   而 `qt.gtimg.cn` 是**另一套配额**（2026-11-06 11:00 实测：kline 被 501 挡住的同一时刻
+#:   它 200 正常），且**一次能问 120 只**（42KB / 65ms / URL 1,101 字符，60 只抽样字段完整 60/60）
+#:   ⇒ 全池当日线只要 ~23 次请求。
+#:   🔴 **默认关闭**（`--day-source batch` 才用）直到逐值对拍通过；三个不变量不许动：
+#:     ① `MIN_SUCCESS_FRAC` 仍是那一条 90% 闸门；② 熔断/整轮不写语义不变；③ 历史与 qfq 走腾讯。
+BATCH_GW = "https://qt.gtimg.cn/q="
+BATCH_CHUNK = 120        # 实测安全值（一次 120 只 = 42KB）
+#: 批次源落原始层用的 `fq` 槽位：`bq`（batch quote）—— 与腾讯 `bfq`/`qfq`、东财 `em` 三者都分开，
+#: `replay_bars` 只查 bfq/qfq ⇒ 永远不会重放到它（血缘可追溯：看 ident 就知道数据哪来的）。
+BATCH_FQ = "bq"
+#: `--day-source` 的**出厂默认值**（单独提出来是为了能被自检 ⑭f 钉住：
+#: 换源 = 数据血缘变更，谁想把它翻成 batch/em 都必须先改这里 + 过对拍）。
+DAY_SOURCE_DEFAULT = "tx"
+
+
+def parse_batch(text: str, day: str, today: str | None = None,
+                now=None) -> tuple[dict, dict]:
+    """**纯函数**（`--self-test` ⑭ 覆盖）：批次行情响应 → `({ts_code: bar}, 统计桶)`。
+
+    三道闸（缺一不可，全部落成自检）：
+      ① **日期闸**：字段 `[30]` 是源侧时间戳（`20261106110040`）⇒ 前 8 位必须等于 `day`。
+         不满足就**不收**（`skipped_date`）—— 从根上防"把盘中/前一日快照当目标日写进事实层"。
+         加一条：**目标日就是今天**时，**调用时刻**必须已过 `ETF_CLOSE_HHMM`（收盘落定），
+         否则拿到的只是盘中快照 ⇒ 也不收（`skipped_open`）。
+         ⚠️ 判的是"**我们什么时候问的**"，不是字段 `[30]`：`[30]` 是**最后成交时刻**
+         （收盘后是 15:00:00，比 15:30 早）⇒ 拿它判会把"收盘后正常取到"也一并挡掉。
+      ② **停牌闸**：`量 == 0` 或 `现价 == 0` ⇒ **不产生当日 bar**（`halted`）。
+         依据：腾讯 fqkline 对停牌日**压根不给 bar**，两条源口径必须一致，否则换成批次后
+         事实层会凭空多出一批"成交量为 0 的行"。
+      ③ **字段闸**：不足 35 段 / 非数字 / 价格不自洽 ⇒ 丢弃并计数（`bad`），不许把残缺值算成 0。
+
+    bar 形态与腾讯/东财同构：`[day, 开, 收, 高, 低, 量(手)]`
+    （批次字段 `[5]今开 [3]现价 [33]高 [34]低 [6]量(手)`；收盘后 `[3]` 即当日收盘价）。
+    """
+    out, stat = {}, {"rows": 0, "skipped_date": 0, "skipped_open": 0, "halted": 0,
+                     "bad": 0, "wrong_day": set()}
+    want = day.replace("-", "")
+    today = today or time.strftime("%Y-%m-%d")
+    _now = now or datetime.datetime.now()
+    _closed = (_now.hour, _now.minute) >= ETF_CLOSE_HHMM
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("v_") or "=" not in line:
+            continue
+        key, payload = line[2:].split("=", 1)
+        f = payload.strip().strip('";').split("~")
+        if len(f) < 35:
+            stat["bad"] += 1
+            continue
+        if not (key.startswith("sh") or key.startswith("sz")) or len(key) != 8:
+            stat["bad"] += 1
+            continue
+        ts_code = f"{key[2:]}.{'SH' if key[:2] == 'sh' else 'SZ'}"
+        try:
+            open_, close_, high, low = float(f[5]), float(f[3]), float(f[33]), float(f[34])
+            vol = float(f[6])
+        except (TypeError, ValueError):
+            stat["bad"] += 1
+            continue
+        if not str(f[30]).startswith(want):           # ① 日期闸
+            stat["skipped_date"] += 1
+            stat["wrong_day"].add(str(f[30])[:8])
+            continue
+        if day == today and not _closed:
+            stat["skipped_open"] += 1                 # ①b 目标日=今天：盘中快照不收
+            continue
+        if vol <= 0 or close_ <= 0 or open_ <= 0:     # ② 停牌闸
+            stat["halted"] += 1
+            continue
+        if high < low or min(open_, close_, high, low) <= 0:   # ③ 字段闸（价格自洽）
+            stat["bad"] += 1
+            continue
+        out[ts_code] = [[day, open_, close_, high, low, vol]]
+        stat["rows"] += 1
+    stat["wrong_day"] = sorted(stat["wrong_day"])
+    return out, stat
+
+
+def fetch_day_batch(ts_codes, day, retries=3, landing: bool = True):
+    """一批 `ts_codes` 的当日 bar（`qt.gtimg.cn/q=`，一次最多 `BATCH_CHUNK` 只）。
+
+    返回 `({ts_code: bar}, 统计桶)`；`stat` 三桶原样透出，**不许把它们并成"成功"**。
+    原始层：把**该 code 那一行源原样字节**（`v_sh510300="…";` 整行，含前缀与分号）按
+    `ident=<code>.day.bq.<day>_<day>_1` 落盘 —— 批量响应拆成 per-code 片段，不重新编码。
+    """
+    s = sess()
+    keys = ",".join(tp_key(c) for c in ts_codes)
+    last = ""
+    text = ""
+    for i in range(retries):
+        try:
+            throttle()
+            r = s.get(BATCH_GW + keys, timeout=25)
+            text = r.text or ""
+            break
+        except Exception as e:                                          # noqa: BLE001
+            last = f"{type(e).__name__}: {e}"
+            time.sleep(1.0 * (i + 1))
+    else:
+        raise RuntimeError(f"批次行情取数失败（{last}）")
+    bars, stat = parse_batch(text, day)
+    if landing and bars and not DRY[0] and _RAW_OK:
+        by_key = {}
+        for line in text.splitlines():
+            ln = line.strip()
+            if ln.startswith("v_") and "=" in ln and len(ln[2:ln.index("=")]) == 8:
+                by_key[ln[2:ln.index("=")]] = ln
+        for c in bars:
+            ln = by_key.get(tp_key(c))
+            if not ln:
+                continue
+            try:
+                _RAW.write("etf", day, raw_ident(c, BATCH_FQ, day, day, 1),
+                           ln.encode("utf-8"), url=BATCH_GW + tp_key(c),
+                           params={"param": tp_key(c)},
+                           cover={"start": day, "end": day, "days": [day]},
+                           note="腾讯批次行情(qt.gtimg.cn)当日快照；bq≠bfq/qfq，不进重放")
+            except Exception as e:                                      # noqa: BLE001
+                print(f"  ⚠️ 原始层写失败(bq) {c}@{day}：{type(e).__name__}: {e}")
+    return bars, stat
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=30, help="回看自然日数（--since 优先）")
@@ -859,6 +1224,10 @@ def main() -> int:
                     help="每请求的 K 线根数（0 = 按回看窗口自适应；旧行为是固定 260/200 根）")
     ap.add_argument("--no-reuse-raw", action="store_true",
                     help="关掉断点续传（不读原始层已有字节，一律发网络请求）")
+    ap.add_argument("--day-source", choices=("tx", "em", "batch"), default=DAY_SOURCE_DEFAULT,
+                    help="当日线来源（出厂默认 tx；另两条只给「补某一天缺行」用，必须钉 --end）："
+                         "tx=腾讯 fqkline；em=东财 push2his；"
+                         "batch=腾讯批次行情 qt.gtimg.cn（一次 120 只，独立配额）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true", help="判据自检（不联网、不写盘）")
@@ -890,6 +1259,13 @@ def main() -> int:
         print(f"⚠️ 空返回负缓存读取失败（按无缓存处理）：{type(_e).__name__}: {_e}",
               file=sys.stderr)
     t0 = time.time()
+    _UNREACHED[0] = 0            # 熔断"没拿到结果"的只数（跨阶段累加，见 drain_jobs）
+    # 🔴 东财备用源**必须钉住目标日**：它的语义是"取 day 这一天的 bar"，不钉就会拿今天
+    #    （或盘中半截）当目标 ⇒ 补错行。fail-closed：直接拒跑，不许猜。
+    if a.day_source != "tx" and not a.end:
+        print(f"--day-source {a.day_source} 必须同时给 --end（备用源只取指定那一天，不猜目标日）",
+              file=sys.stderr)
+        return 2
 
     if not BASIC.exists():
         print(f"缺名录：{BASIC}", file=sys.stderr)
@@ -915,7 +1291,10 @@ def main() -> int:
     #    原始层里昨天（或最近一个交易日）的源原样字节会因为"最新 K 线 < end"全部判成不够新
     #    而被重拉 —— 2026-11-05 00:5x 实测：1655 只本该 0 请求重放，结果变成全量重拉、
     #    跑到 650 只就被源侧挡住（39.3% < 90% 闸门，整轮没写盘）。
-    end = a.end or time.strftime("%Y-%m-%d")
+    #    🆕 2026-11-06：缺省值从"今天"改成 `default_end()`（最近一个**已收盘**的交易日）——
+    #    03:30 的 `原始层补拉` 轮次里今天还没有 K 线 ⇒ 旧的"今天"会让全池每一只都判"不够新"
+    #    ⇒ 每晚把 2,695 只重拉一遍、白烧一个窗口的预算（b1 连 4 天 rc=1 的成因之一）。
+    end = a.end or default_end()
     start = a.since or (datetime.date.fromisoformat(end)
                         - datetime.timedelta(days=a.days)).isoformat()
     # ── 请求根数自适应（2026-11-04）：近端窗口只需要覆盖 [start, end] ──────────────
@@ -961,7 +1340,7 @@ def main() -> int:
                 "window": [start, end], "bars": n_bars,
                 "codes": len(codes), "planned_requests": n_req,
                 "pulled": len(pulled), "qfq": len(qfq_map),
-                "reused_from_raw": _REPLAY["hits"],
+                "reused_from_raw": _REPLAY["hits"], "unreached": _UNREACHED[0],
                 "fail_codes": len({c for c, *_ in fails}),
                 "empty_codes": len({c for c, *_ in empties}),
                 "challenges": _CHAL["n"],
@@ -979,47 +1358,9 @@ def main() -> int:
             print(f"⚠️ 源侧健康度落盘失败（不影响数据写入）：{type(e).__name__}: {e}",
                   file=sys.stderr)
 
-    def _drain(jobs, sink, tag) -> bool:
-        """并发跑一批 fetch job、边收边判熔断；返回 **True = 本轮被熔断中止**。
-
-        🔴 熔断只在**真的失败之后**才判（2026-11-04 修）：早先是在每收到一个结果时就判
-        `host_pick() is None`，结果"本轮所有标的都能从原始层重放（零网络请求）"的轮次
-        也会被中止 —— 那恰恰是最该成功写盘的一轮（断点续传把活干完了）。
-        `EmptyResponse` 也**不触发**熔断判（它不是主机级故障，见 A-02 的三桶分类）。
-        """
-        aborted = False
-        with ThreadPoolExecutor(a.workers) as ex:
-            futs = {ex.submit(fn, c): c for c, fn in jobs}
-            for f in as_completed(futs):
-                code = futs[f]
-                _host_fault = False
-                try:
-                    bars = f.result()
-                except EmptyResponse as e:                 # 源返回 200 但没 K 线（A-02）⇒ 计异常
-                    empties.append((code, tag, str(e)[:120]))
-                    continue
-                except SourceChallenge as e:               # 挑战页：带主机/状态，计入失败
-                    fails.append((code, tag, str(e)[:120], e.host, e.status))
-                    _host_fault = True
-                    if len(_CHAL_SAMPLE) < 3:
-                        _CHAL_SAMPLE.append({"host": e.host, "status": e.status,
-                                             "body": e.body_head[:120]})
-                except Exception as e:                                          # noqa: BLE001
-                    fails.append((code, tag, str(e)[:120]))
-                    _host_fault = True
-                else:
-                    if bars:                           # empty_ok 的区间拉取：确实没有数据
-                        sink[code] = bars
-                    continue
-                # 熔断条件：① 挑战页累计到阈值；② **三台主机全在冷却期**（本轮已无路可走 ——
-                # 这时再逐标的跑完只会把剩下几千只全记成同名失败，把日志和额度都糊掉）。
-                if _host_fault and (_CHAL["n"] >= CHALLENGE_ABORT_N or host_pick() is None):
-                    aborted = True
-                    _ABORT_KIND[0] = ("challenges" if _CHAL["n"] >= CHALLENGE_ABORT_N
-                                      else "all_cooling")
-                    for _f in futs:
-                        _f.cancel()
-                    break
+    # ── 并发拉取 + 熔断判：**已提为模块级 `drain_jobs()`**（2026-11-06）──────────────
+    #   原来这里是嵌套函数 `_drain`，提取时丢了 `return`（熔断信号恒 None，见 `drain_jobs`
+    #   docstring 的现场后果）⇒ 提到模块级 + 返回值参与判定 + `--self-test` ⑫ 钉住。
 
     # phase 0：**先重放、后联网**（2026-11-05 修）—— 断点续传是本地读盘，不该排进网络并发里。
     #   旧结构把重放塞在 fetch() 内部，一旦并发里先冒出一个主机故障，熔断就会把**还没开始**的
@@ -1041,11 +1382,59 @@ def main() -> int:
         print(f"  ...断点续传：{_REPLAY['hits']} 只**直接从原始层重放（0 请求）**"
               f" ⇒ 本轮真正待取 {len(_todo)} 只")
     # phase 1：bfq（只对原始层没有"够新字节"的标的发请求；近端 n_bars 根）
-    _ABORTED[0] = (_drain([(c, (lambda x: fetch_bfq_recent(x, n_bars))) for c in _todo],
-                          pulled, "bfq") if _todo else False)
+    if _todo:
+        if a.day_source == "em":
+            # 东财备用源（`--day-source em`，出**厂默认关闭**）：每只只取 `end` 这一天的 bar，
+            # 拿到源原样字节立刻按 `ident=<code>.day.em.<窗口>` 落原始层（来源可区分）。
+            # 熔断语义**不适用**（不是腾讯的主机冷却那套）；失败/空返回照样进各自的桶，
+            # 覆盖率闸门最终还是那一条 `MIN_SUCCESS_FRAC` —— 这里不新增、不放宽任何闸门。
+            print(f"  ...当日线来源 = **东财 push2his**（只取 {end} 一天；出厂默认关闭的备用源）")
+            _ABORTED[0], _n_un = drain_jobs(
+                [(c, (lambda x: fetch_day_em(x, end))) for c in _todo],
+                pulled, workers=max(1, min(a.workers, 2)), tag="em-bfq",
+                fails=fails, empties=empties, abort_check=False)
+            _UNREACHED[0] += _n_un
+        elif a.day_source == "batch":
+            # 批次行情：每 BATCH_CHUNK 只一次请求（全池 ~23 次）⇒ 不受"每窗口 ~1e3 次"约束。
+            # 🔴 缺行的三种情况（跨日快照 / 停牌 / 退市）全部走 `empties` 三桶分类，
+            #    **不许**并进"成功"；覆盖率仍由那一条 90% 闸门判。
+            _chunks = [_todo[i:i + BATCH_CHUNK] for i in range(0, len(_todo), BATCH_CHUNK)]
+            _bst = {"rows": 0, "skipped_date": 0, "skipped_open": 0, "halted": 0, "bad": 0}
+            wrong_days = set()
+            for _ci, _ch in enumerate(_chunks, 1):
+                print(f"  ...批次行情 {_ci}/{len(_chunks)} 批（{len(_ch)} 只）")
+                try:
+                    _bars, _st = fetch_day_batch(_ch, end)
+                except Exception as _e:                                 # noqa: BLE001
+                    # 整批取数失败（网络/HTTP）⇒ **整批记失败**，不许把"取不到"静默当成
+                    # "这些票今天没有行情"（那会污染空返回三桶、并让闸门分母虚高）。
+                    print(f"  ⚠️ 第 {_ci} 批取数失败：{type(_e).__name__}: {_e}", file=sys.stderr)
+                    for c in _ch:
+                        fails.append((c, "batch", f"{type(_e).__name__}: {str(_e)[:100]}"))
+                    continue
+                pulled.update(_bars)
+                for _k in _bst:
+                    _bst[_k] += _st.get(_k, 0)
+                wrong_days |= set(_st.get("wrong_day") or [])
+                for c in _ch:
+                    if c not in _bars:
+                        empties.append((c, "batch", "批次无该日行情（跨日/停牌/退市）"))
+            print(f"  ...批次合计：取到 {_bst['rows']} 只 / 日期闸挡下 {_bst['skipped_date']} 只"
+                  f"（源时间戳 {sorted(wrong_days) or '—'} ≠ 目标日 {end}）/ "
+                  f"**未收盘挡下 {_bst['skipped_open']} 只**（目标日=今天但调用时刻 < "
+                  f"{ETF_CLOSE_HHMM[0]}:{ETF_CLOSE_HHMM[1]:02d}）/ "
+                  f"停牌 {_bst['halted']} 只 / 字段不合格 {_bst['bad']} 只")
+            _ABORTED[0] = False
+        else:
+            _ABORTED[0], _n_un = drain_jobs(
+                [(c, (lambda x: fetch_bfq_recent(x, n_bars))) for c in _todo],
+                pulled, workers=a.workers, tag="bfq", fails=fails, empties=empties)
+            _UNREACHED[0] += _n_un
+    else:
+        _ABORTED[0] = False
     # phase 2：qfq —— 只对"本轮轮转槽位内"或"bfq 窗口出现大阶跃（份额折算量级）"的标的发
     _cand = []
-    if not a.no_factor and not _ABORTED[0]:
+    if not a.no_factor and not _ABORTED[0] and a.day_source == "tx":
         _slot = set(sched)
         for c, bars in pulled.items():
             if c in _slot:
@@ -1057,23 +1446,25 @@ def main() -> int:
         if _cand:
             print(f"  ...qfq 阶段：轮转槽位 {len(_slot & set(pulled))} 只 + 大阶跃候选 "
                   f"{len(_cand) - len(_slot & set(pulled))} 只 ⇒ 共 {len(_cand)} 只")
-        _ABORTED[0] = _drain([(c, (lambda x: fetch_qfq_recent(x, n_bars))) for c in _cand],
-                             qfq_map, "qfq")
+        _ABORTED[0], _n_un = drain_jobs(
+            [(c, (lambda x: fetch_qfq_recent(x, n_bars))) for c in _cand],
+            qfq_map, workers=a.workers, tag="qfq", fails=fails, empties=empties)
+        _UNREACHED[0] += _n_un
     n_fail_codes = len({c for c, *_ in fails})
     n_empty_codes = len({c for c, *_ in empties})
     if _ABORTED[0]:
         # 熔断后**不写盘**（半个池子的数据比没有更坏：会被当成"今天就这样"）
         _fb = fail_buckets(fails)
-        _why = ("挑战页累计到阈值 %d 次" % CHALLENGE_ABORT_N
-                if _ABORT_KIND[0] == "challenges"
-                else "**三台源主机全在冷却期**（本轮一个新挑战页都没打出来，是上一轮留下的封禁窗口）")
         _lefts = sorted(float((_HOSTS.get(host_of(u)) or {}).get("cool_until") or 0) - time.time()
                         for u in GWS)
         _left_min = max(0.0, _lefts[0]) / 60 if _lefts else 0.0
-        print(f"⛔ 本轮中止：{_why}。已取到 {len(pulled)} 只，失败 {n_fail_codes} 只 ⇒ **不写事实层**。"
-              f"（断点续传已回收 {_REPLAY['hits']} 次响应；最早一台主机还需冷却 {_left_min:.0f} 分钟）"
+        # 🔴 2026-11-06：收口文案必须同时报出「**未取到 N 只**」与「三台主机全冷却」——
+        #    旧文案只报"失败 2 只"，把 1,316 只从未发请求藏成了假象（见 drain_jobs docstring）。
+        print(abort_report(_ABORT_KIND[0], len(pulled), _UNREACHED[0],
+                           chal_hosts=_CHAL_HOST or _fb["hosts"], cool_left_min=_left_min,
+                           challenges=_CHAL["n"])
+              + f"（断点续传已回收 {_REPLAY['hits']} 次响应；失败 {n_fail_codes} 只）"
               f"\n   失败标的代码：{_fb['codes'][:60]}{'…' if len(_fb['codes']) > 60 else ''}"
-              f"\n   被挑战主机计数：{dict(_CHAL_HOST) or _fb['hosts']}"
               f"\n   HTTP 状态计数：{dict(_CHAL_STATUS) or _fb['status']}"
               f"\n   失败原因计数：{_fb['reasons']}"
               f"\n   挑战页原文样例：{_CHAL_SAMPLE[:2]}"
@@ -1085,14 +1476,16 @@ def main() -> int:
                 "step": "etf", "aborted": True, "abort_kind": _ABORT_KIND[0],
                 "window": {"start": start, "end": end},
                 "codes": len(codes), "pulled": len(pulled), "qfq": len(qfq_map),
-                "reused_from_raw": _REPLAY["hits"],
+                "reused_from_raw": _REPLAY["hits"], "unreached": _UNREACHED[0],
                 "challenges": _CHAL["n"], "challenge_hosts": dict(_CHAL_HOST),
                 "challenge_status": dict(_CHAL_STATUS),
                 "fail_codes": _fb["codes"][:200], "fail_reasons": _fb["reasons"],
                 "cool_left_min": round(_left_min, 1),
                 "seconds": round(time.time() - t0, 1), "ok": False,
             }, ensure_ascii=False))
-        _chk_health(0, aborted=True)
+        # 侧车里的 `rc` = **进程退出码**：本路径 `return 1` ⇒ 这里必须写 1。
+        # 旧值写 0 造成"侧车说 rc=0、机械记 FAIL"的自相矛盾（2026-11-04 那批记录就是这样）。
+        _chk_health(1, aborted=True)
         return 1
     # 🔴 空返回**必须分类**（A-02）：有近期行情却拉不到 = 真异常（计失败 ⇒ rc≠0）；
     # 长期无数据的死码单列，免得每天一批固定假红（见 classify_empty 的 docstring）。
@@ -1143,6 +1536,8 @@ def main() -> int:
         print(f"⛔ 部分成功闸门：本轮取到数据 **{len(pulled)} / {_denom}** 只 = {_frac:.1%}，"
               f"低于下限 {MIN_SUCCESS_FRAC:.0%} ⇒ **整轮不写事实层**（半个池子比没有更坏："
               f"下游会把它当成「今天就这样」）。\n"
+              f"   🔎 其中 **未取到 {_UNREACHED[0]} 只**（熔断取消：一次请求都没发/结果丢弃）；"
+              f"失败 {n_fail_codes} 只；空返回 {n_empty_codes} 只\n"
               f"   失败标的代码：{_fb['codes'][:60]}{'…' if len(_fb['codes']) > 60 else ''}\n"
               f"   失败原因计数：{_fb['reasons']} | 主机 {_fb['hosts']} | 状态 {_fb['status']}\n"
               f"   排查：① 源侧是否在封禁/限流（看上面失败明细与挑战页计数）；"
@@ -1764,6 +2159,131 @@ def _self_test() -> int:
        host_of(host_pick(state={}, now=_now, exclude={host_of(GWS[0])})) != host_of(GWS[0]))
     ck(f"⑪e 挑战页熔断阈值没被放宽（CHALLENGE_ABORT_N={CHALLENGE_ABORT_N} ≥ 12）",
        CHALLENGE_ABORT_N >= 12)
+
+    # ── ⑫ 熔断信号必须**参与判定**（2026-11-06，`return aborted` 回归）────────────────
+    #   负例化身：把 `drain_jobs` 的 `return` 去掉（2026-11-05 的实际事故形态，恒返回 None）
+    #   ⇒ ⑫ 立刻 FAIL；把 `unreached` 计数去掉 ⇒ ⑫a FAIL；把收口文案里的"未取到 N 只"
+    #   删掉 ⇒ ⑫b FAIL（那就退回"只报失败 2 只、把 1,316 只藏起来"的旧姿态）。
+    _save_h = dict(_HOSTS)
+    try:
+        _HOSTS.clear()
+        for _u in GWS:                    # 三台全在冷却期 ⇒ host_pick() 返回 None
+            _HOSTS[host_of(_u)] = {"cool_until": time.time() + 600, "ok": 0, "chal": 1}
+
+        def _boom(_c):                    # 每只都抛主机级故障
+            raise SourceChallenge("三台都挡", host=host_of(GWS[0]), status=501, body_head="<html>")
+
+        _fails, _empties, _sink = [], [], {}
+        _jobs = [(f"C{i}", _boom) for i in range(6)]
+        _res = drain_jobs(_jobs, _sink, workers=2, tag="t", fails=_fails, empties=_empties)
+        _ab, _un = _res
+        ck(f"⑫ 三台全冷却 + 主机级失败 ⇒ `drain_jobs` 返回 **True** 且报出没拿到结果的只数"
+           f"（返回 {_res!r}；旧实现恒 None ⇒ 本行必红）",
+           _ab is True and 0 < _un <= len(_jobs))
+        ck(f"⑫a 「没拿到结果」的只数进账（未取到 {_un} / 提交 {len(_jobs)}）且**不是 0**",
+           _un > 0)
+        # 不熔断的正常轮次：不许误报中止、也不许有"未取到"
+        _HOSTS.clear()
+        _ab2, _un2 = drain_jobs([("C1", lambda c: [["2026-11-05", 1, 1, 1, 1, 1]])],
+                                {}, workers=1, tag="t", fails=[], empties=[])
+        ck(f"⑫a' 健康轮次 ⇒ (False, 0)，不误报中止（实得 {(_ab2, _un2)!r}）",
+           _ab2 is False and _un2 == 0)
+        _msg = abort_report("all_cooling", 1314, 1316, cool_left_min=25)
+        ck(f"⑫b 熔断收口必须同时点名「三台主机全冷却」与「未取到 1,316 只」"
+           f"（{_msg.splitlines()[0][:88]}）",
+           "冷却" in _msg and "未取到 1316 只" in _msg)
+        _msg2 = abort_report("challenges", 900, 40, cool_left_min=0)
+        ck("⑫b' 挑战页型熔断的文案与「全冷却」型可区分", "挑战页累计" in _msg2 and "冷却期" not in _msg2)
+        _msg3 = abort_report("all_cooling", 0, 2, challenges=3)
+        ck("⑫b'' 「本轮自己打出的挑战页把三台打进冷却」与「上一轮遗留窗口」文案必须不同"
+           f"（{_msg3.splitlines()[0][:60]}…）",
+           "本轮 3 次挑战页" in _msg3 and "都没打出来" not in _msg3)
+    finally:
+        _HOSTS.clear()
+        _HOSTS.update(_save_h)
+
+    # ── ⑫c `--end` 缺省值 = 最近一个**已收盘**交易日（2026-11-06）────────────────────
+    #   负例化身：改回 `end = 今天` ⇒ ⑫c/⑫c' FAIL —— 03:30 那轮会把全池 2,695 只重拉一遍
+    #   （原始层里躺着昨天刚落的同一批字节却判"不够新"）⇒ b1 连 4 天 rc=1 的成因之一。
+    _d = datetime.datetime(2026, 11, 6, 10, 20)          # 周五盘中
+    ck(f"⑫c 盘中（10:20）⇒ 目标日回退到上一个交易日 {default_end(_d)}",
+       default_end(_d) == "2026-11-05")
+    _d = datetime.datetime(2026, 11, 6, 17, 0)           # 周五收盘后
+    ck(f"⑫c' 收盘后（17:00）⇒ 目标日 = 今天 {default_end(_d)}（⑥c 语义不变）",
+       default_end(_d) == "2026-11-06")
+    _d = datetime.datetime(2026, 11, 8, 9, 0)            # 周日
+    ck(f"⑫c'' 周末 ⇒ 回退到周五 {default_end(_d)}（周日没有 K 线，别白拉一轮）",
+       default_end(_d) == "2026-11-06")
+
+    # ── ⑬ 盘中落的字节 = 分时快照，**不许当终值**（2026-11-06）────────────────────────
+    #   负例化身：把 `if newest == target_end and (not mt or mt < _final_after)` 删掉 ⇒ ⑬ 立刻
+    #   FAIL —— 现场后果是"半截 bar 固化进事实层、而且永不真取"（重放永远命中）。
+    _tmp3 = pathlib.Path(tempfile.mkdtemp(prefix="etffinal_"))
+    try:
+        _d3 = _tmp3 / "etf" / "2026-11-06"
+        _d3.mkdir(parents=True)
+        _body3 = json.dumps({"data": {"sh510880": {"day": [["2026-11-05", 1, 1, 1, 1, 1],
+                                                          ["2026-11-06", 1, 1.1, 1, 1, 7]]}}})
+        _f3 = _d3 / "510880.SH.day.bfq.____42.gz"
+        _f3.write_bytes(gzip.compress(_body3.encode("utf-8")))
+        _save_root3 = globals()["RAW_ROOT"]
+        globals()["RAW_ROOT"] = _tmp3
+        try:
+            _close = _close_epoch("2026-11-06")          # 该日 15:30 的本地 epoch
+            os.utime(_f3, (_close - 3 * 3600,) * 2)      # 12:30 落盘 = 盘中快照
+            _idx3 = _replay_index(8)
+            _b3, _ = replay_bars(_idx3, "510880.SH", "bfq", "2026-11-06")
+            ck("⑬ 盘中（12:30）落的 11-06 字节 ⇒ **不许**当终值重放"
+               f"（拿到 {0 if _b3 is None else len(_b3)} 根；应为 0）", _b3 is None)
+            os.utime(_f3, (_close + 3600,) * 2)          # 16:30 落盘 = 收盘后
+            _idx3 = _replay_index(8)
+            _b3b, _src3 = replay_bars(_idx3, "510880.SH", "bfq", "2026-11-06")
+            ck(f"⑬b 收盘后（16:30）落的同一份字节 ⇒ 正常重放（{0 if not _b3b else len(_b3b)} 根，"
+               f"{_src3}）", bool(_b3b) and len(_b3b) == 2)
+            _b3c, _ = replay_bars(_idx3, "510880.SH", "bfq", "2026-11-05")
+            ck("⑬c 目标日更早（11-05）⇒ ④ 判据不误伤（照旧可重放）", bool(_b3c))
+        finally:
+            globals()["RAW_ROOT"] = _save_root3
+    finally:
+        shutil.rmtree(_tmp3, ignore_errors=True)
+
+    # ── ⑭ 批次行情解析的三道闸（2026-11-06，`--day-source batch` 的地基）──────────────
+    #   负例化身：删掉日期闸 ⇒ ⑭b FAIL（半截/跨日快照会被写进目标日）；删掉停牌闸 ⇒ ⑭c FAIL
+    #   （事实层凭空多出"量=0 的行"）；把 `len(f) < 35` 去掉 ⇒ ⑭d FAIL（残缺值被当 0 算）。
+    def _bline(key, close_, open_, vol, ts, high, low, n=88):
+        f = ["0"] * n
+        f[3], f[4], f[5], f[6] = str(close_), "0", str(open_), str(vol)
+        f[30], f[33], f[34] = str(ts), str(high), str(low)
+        return f'v_{key}="' + "~".join(f) + '";'
+
+    _txt = "\n".join([
+        _bline("sh510300", 4.133, 4.113, 6862058, 20261106150001, 4.148, 4.095),   # 正常
+        _bline("sz159915", 2.496, 2.485, 33420781, 20261105235959, 2.524, 2.465),  # 真跨日（前一日）
+        _bline("sh510880", 3.4, 3.41, 0, 20261106150001, 3.42, 3.39),              # 停牌（量 0）
+        'v_sh588200="1~x~588200~0.8";',                                            # 残缺
+        _bline("sh512100", 2.6, 2.59, 100, 20261106150001, 2.5, 2.61),             # 高 < 低（不自洽）
+    ])
+    _bars14, _st14 = parse_batch(_txt, "2026-11-06", today="2026-11-06",
+                                 now=datetime.datetime(2026, 11, 6, 17, 0))
+    ck(f"⑭ 正常行成 bar 且形态与腾讯同构 [日,开,收,高,低,量手]（{_bars14.get('510300.SH')}）",
+       _bars14.get("510300.SH") == [["2026-11-06", 4.113, 4.133, 4.148, 4.095, 6862058.0]])
+    ck(f"⑭a 只收当日：rows={_st14['rows']}（应 1）", _st14["rows"] == 1)
+    ck(f"⑭b 日期闸：前一日快照被挡下 skipped_date={_st14['skipped_date']}（应 1）",
+       _st14["skipped_date"] == 1 and "159915.SZ" not in _bars14)
+    _o, _so = parse_batch(_bline("sh510300", 4.1, 4.1, 100, 20261106100000, 4.12, 4.09),
+                          "2026-11-06", today="2026-11-06",
+                          now=datetime.datetime(2026, 11, 6, 10, 0))
+    ck(f"⑭b' 目标日=今天且时间戳 HHMM<15:30（盘中快照）⇒ 也不收"
+       f"（skipped_open={_so['skipped_open']}，rows={_so['rows']}）",
+       _so["skipped_open"] == 1 and _so["rows"] == 0 and not _o)
+    ck(f"⑭c 停牌闸：量=0 不产行 halted={_st14['halted']}（应 1）且 510880 不在结果里",
+       _st14["halted"] == 1 and "510880.SH" not in _bars14)
+    ck(f"⑭d 字段闸：残缺/高<低 各计 bad（bad={_st14['bad']}，应 2）", _st14["bad"] == 2)
+    ck("⑭e 批次源落原始层的槽位是 bq（与 bfq/qfq/em 都分开，不会被 replay_bars 命中）",
+       BATCH_FQ == "bq" and raw_ident("510300.SH", BATCH_FQ, "2026-11-06", "2026-11-06", 1)
+       == "510300.SH.day.bq.2026-11-06_2026-11-06_1")
+    ck(f"⑭f 换源开关出厂**默认关闭**：DAY_SOURCE_DEFAULT={DAY_SOURCE_DEFAULT!r}（必须 tx）"
+       f"⇒ 不显式传 --day-source 时 17:00 那轮行为一个字不变", DAY_SOURCE_DEFAULT == "tx")
 
     print("自检：" + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

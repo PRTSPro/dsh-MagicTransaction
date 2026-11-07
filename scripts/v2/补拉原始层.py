@@ -113,6 +113,24 @@ def _log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def worst_rc(rc_last: int, timed_out: list[int]) -> int:
+    """多条命令的 rc 汇总：**任一条超时/预算用尽 ⇒ 该域算「没跑完」（-9）**。
+
+    🔴 为什么不能只取最后一条（2026-11-05 修，DEF-20261105-04 的同批）：
+      `pool` 域从本轮起是**两条命令**（落地 → 补落）。落地那条必然吃满自己的
+      `timeout_s`（公告存量爬不完），被砍后 `rc=-9`；而第 2 条补落正常返回 0 ⇒
+      旧写法 `rec["rc"] = rc_last` 会把整个域记成 **ok**，"落地还有一大批没下"这条
+      事实就只活在 `tail` 里（= **静默降级**，本仓最忌讳的一类）。
+      `crypto` 三条命令本来就有同一个洞（中间那条超时、最后一条成功 ⇒ 报 ok）。
+
+    判据（从严）：真失败（rc 既不是 0 也不是 -9）**优先**保留 —— 它比"没跑完"严重，
+    不许被 -9 顶掉；`accept` 由调用方用自己的 `ACCEPT_RC` 判，本函数只做汇总。
+    """
+    if rc_last not in (0, RC_NOT_FINISHED):
+        return rc_last
+    return RC_NOT_FINISHED if timed_out else rc_last
+
+
 #: 按"日历日/发布日"组织的域 —— 只有这些域的"缺 N 天"读数才有意义。
 #: ⚠️ gpcw 按**报告期**（`20260630`）、pool 按**调样批次/季度**组织 ⇒ 拿运行日去套
 #:    会得出"缺 400 天"这种误导读数（2026-10-13 dry-run 实测踩到）。对它们只报文件数。
@@ -261,11 +279,13 @@ def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
     rec["cmds"] = [" ".join(c) for c in cmds]
     t0 = time.time()
     rc_last = 0
+    timed_out: list[int] = []
     tails: list[str] = []
     for ci, cmd in enumerate(cmds):
         if time.time() - t0 > budget:
             tails.append(f"[{ci + 1}/{len(cmds)}] 域总预算 {budget}s 用尽，剩余留给下一晚")
             rc_last = -9
+            timed_out.append(ci + 1)
             break
         left_total = int(budget - (time.time() - t0))
         left = per_to[ci] or left_total          # 优先用该命令自己的超时
@@ -278,9 +298,12 @@ def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
             tails.extend(f"[{ci + 1}/{len(cmds)}] {ln}" for ln in tail)
         except subprocess.TimeoutExpired:
             rc_last = -9
+            timed_out.append(ci + 1)
             tails.append(f"[{ci + 1}/{len(cmds)}] 超该命令上限 {left}s，下一晚继续")
             continue                              # 继续下一条（别因一条卡住全放弃）
-    rec["rc"] = rc_last
+    # 🔴 2026-11-05：**多命令域不许只看最后一条的 rc**（见 `worst_rc` 的 docstring）。
+    rec["rc"] = worst_rc(rc_last, timed_out)
+    rec["cmds_timed_out"] = timed_out
     rec["tail"] = tails[-4:]
     rec["elapsed_s"] = round(time.time() - t0, 1)
     miss2, n_have2 = coverage_gap(domain, n)
@@ -346,6 +369,15 @@ def self_test() -> int:
     src = Path(__file__).read_text(encoding="utf-8")
     ck("⑥ 收尾行含机器可读标记「判读：没跑完」（编排层 `PENDING_MARKERS` 认它）",
        "判读：没跑完" in src and "RC_NOT_FINISHED = -9" in src)
+    # ⑦ 多命令域的 rc 汇总（2026-11-05 加）：**任一条超时 ⇒ 整域「没跑完」**。
+    #    负例化身：把 `worst_rc` 改回"只取最后一条 rc" ⇒ ⑦a/⑦b 立刻红
+    #    （pool 域落地超时 + 补落成功 = 报 ok 的那次静默降级）。
+    ck("⑦a 末条成功但前一条超时 ⇒ 仍判「没跑完」（不许被最后一条的 0 抹掉）",
+       worst_rc(0, [1]) == RC_NOT_FINISHED)
+    ck("⑦b 末条真失败（rc=2）+ 有超时 ⇒ 真失败优先，不被 -9 顶掉",
+       worst_rc(2, [1]) == 2)
+    ck("⑦c 无超时 ⇒ 沿用末条 rc（0 仍 ok / 1 仍按域 ACCEPT_RC 判）",
+       worst_rc(0, []) == 0 and worst_rc(1, []) == 1)
 
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1

@@ -18,6 +18,9 @@ r"""原始层质检 —— 「lake 有数据 ⇒ 原始层必须有源原样字�
                     （落后超容差 = WARN；**整域最近 N 天全是空壳 = FAIL** —— 见下面的 2026-10-23 段）
     RW-4 缺口账本   **已接受缺口**必须显式登记（区分「存量不补」与「真回归」）；
                    且**已补好的陈旧条目**必须摘除（`ledger_stale` ⇒ WARN，见下）
+    RW-5 重建输入   csi 池（含主力 `csi800_pit`）的重建输入（中证调样公告 详情/附件/锚点）
+                   **本地有几份、原始层就得有几份**（DEF-20261104-07②：与 `池库体检.py` 的
+                   同一条硬断言**同一实现、两处都红**，不是替代）
 
 🔴 **RW-3 为什么必须读应答体（2026-10-23，DEF-20261021-05；变严，不放宽）**
    旧口径 = `raw_days_of(domain)[-1]`，即「**目录里有文件**就算新鲜」。东财四个族在
@@ -1377,6 +1380,40 @@ def prune_ledger(ledger: dict) -> dict:
 # ---------------------------------------------------------------- 自检
 
 
+#: RW-5 的载体坐标（DEF-20261104-07②）：**同一实现、第二个载体** —— 不复制判据逻辑。
+#: 为什么必须搬进来：那条判据原先只在 `池库体检.py` 一处（`csi_rebuild_inputs_check`）⇒
+#: 池库体检因故没跑 / 被跳过，"csi 池的重建输入在原始层够不够"就**一条读数都没有**，
+#: 而"原始层够不够重建"正是本域（RW-1~RW-4）的归属。两处**都判红、不是替代**
+#: （池库体检里那条硬断言原样保留）。
+def rebuild_inputs_check(raw_pool: Path | None = None,
+                         meta_dir: Path | None = None) -> dict:
+    """RW-5：csi 池重建输入（中证调样公告 详情/附件/锚点）必须在原始层有副本。
+
+    返回 `{"errors": [...], "warnings": [...]}` 或 `{"error": "..."}`（判据没跑 = 不能算通过）。
+    `raw_pool` / `meta_dir` 可注入（`--self-test` 的合成夹具用）。
+    """
+    try:
+        from 池库体检 import csi_rebuild_inputs_check      # noqa: PLC0415  延迟导入（QUAL: 避免 import 期耦合）
+        err, warn = csi_rebuild_inputs_check(raw_pool, meta_dir)
+        return {"errors": list(err), "warnings": list(warn)}
+    except Exception as e:                                 # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def rw5_verdict(rbi: dict) -> tuple[list[str], list[str]]:
+    """RW-5 的**判读**（纯函数）：`{errors,warnings,error}` → `(fails, warns)`。
+
+    单独抽成函数是为了让 `--self-test` 能覆盖**判读这一段**（缺陷单要求的是"判据能变红"，
+    而不是"函数能算出 errors"）：删掉这里的 FAIL 映射 ⇒ 自检 ⑯ 立刻红。
+    **判据没跑（`error`）也判红** —— 本仓口径：没跑不能算通过。
+    """
+    if rbi.get("error"):
+        return [f"RW-5 重建输入未能执行：{rbi['error']} —— 判据没跑就不能算通过"], []
+    fails = [f"RW-5 重建输入：{e}" for e in (rbi.get("errors") or [])]
+    warns = [f"RW-5 重建输入：{w}" for w in (rbi.get("warnings") or [])]
+    return fails, warns
+
+
 def _self_test_domains() -> list[str]:
     """自检要"逐域补一天"的域集合 —— **从规则表推导**，不硬编码。
 
@@ -1867,6 +1904,59 @@ def _self_test() -> int:
                   f"⇒ raw_only={_bj15}：", "OK" if _bj15 == ["BJ"] else f"FAIL（{r15}）")
             ok &= bool(_bj15 == ["BJ"])
 
+            # ⑯ RW-5 重建输入（2026-11-05，DEF-20261104-07②）━━━━━━━━━━━━━━━━━━━━━━━━━━
+            #   合成夹具：「本地详情 3 份 / 原始层 1 份」⇒ 判据必须红；补齐到 3 份 ⇒ 必须转绿。
+            #   负例化身（都是"改回旧行为必判红"）：
+            #     ① `rebuild_inputs_check` 不再复用 `池库体检.csi_rebuild_inputs_check`（口径分裂）
+            #        或它漏判份数差 ⇒ ⑯ 红；
+            #     ② `rw5_verdict` 不再把 errors 映射成 FAIL（判据算出来没人读 = 静默失效）⇒ ⑯ 红；
+            #     ③ 把"判据没跑"当通过 ⇒ ⑯d 红。
+            _rb = tmp / "rw5_raw"
+            (_rb / "d1").mkdir(parents=True, exist_ok=True)
+            (_rb / "d1" / "ann_1.json.gz").write_bytes(b"x")
+            _rm = tmp / "rw5_meta"
+            (_rm / "详情").mkdir(parents=True, exist_ok=True)
+            for _i in (1, 2, 3):
+                (_rm / "详情" / f"{_i}.json").write_text("{}", encoding="utf-8")
+            _r5 = rebuild_inputs_check(raw_pool=_rb, meta_dir=_rm)
+            _f5a, _ = rw5_verdict(_r5)
+            _red5 = any("原始层只有" in x for x in _f5a)
+            print(f"  ⑯ RW-5 本地 3 份 / 原始层 1 份 ⇒ 必须红（点名差 2 份）："
+                  f"{_f5a[:1]}", "OK" if _red5 else "FAIL（判据没红！）")
+            ok &= bool(_red5)
+            for _i in (2, 3):
+                (_rb / "d1" / f"ann_{_i}.json.gz").write_bytes(b"x")
+            _r5b = rebuild_inputs_check(raw_pool=_rb, meta_dir=_rm)
+            _f5b, _ = rw5_verdict(_r5b)
+            _green5 = not _f5b
+            print(f"     补齐到 3 份 ⇒ 必须转绿（本地 3 / 原始层 3）：",
+                  "OK" if _green5 else f"FAIL（{_f5b}）")
+            ok &= bool(_green5)
+            _f5d, _ = rw5_verdict({"error": "boom"})
+            _red5d = any("未能执行" in x for x in _f5d)
+            print(f"     判据没跑（error）⇒ 必须红：", "OK" if _red5d else "FAIL（被当通过）")
+            ok &= bool(_red5d)
+            # ⑯b/⑯c **接线判据**（2026-11-05）：判据再准，缺口的**产生源**没接上就等于没有。
+            #   病灶形态 = "声明 ≠ 接线"（本仓栽过多次）：`元数据/` 的写入方只写本地、不落原始层，
+            #   而补拉链里只有它一条命令 ⇒ 缺口每晚再生、只能等人看见红再手工补。
+            #   负例化身：把 BACKFILL["pool"] 改回单命令（只留落地）⇒ ⑯b 红；
+            #   把某条 timeout_s 调大让两者之和 > 400（b1 传的每域预算）⇒ ⑯c 红（补落永远预算用尽）。
+            import 原始层规则 as _R5
+            _ib = _R5.BACKFILL.get("pool") or {}
+            _cmds5 = _ib.get("cmds") or []
+            _bins5 = [" ".join(str(x) for x in (c.get("cmd") or [])) if isinstance(c, dict)
+                      else " ".join(str(x) for x in c) for c in _cmds5]
+            _has5 = any("补落调样公告.py" in b for b in _bins5)
+            print(f"  ⑯b BACKFILL['pool'] 里挂了「补落调样公告.py」（{len(_bins5)} 条命令）：",
+                  "OK" if _has5 else "FAIL（缺口会每天再生：写入方只写本地）")
+            ok &= bool(_has5)
+            _sum5 = sum(int((c.get("timeout_s") or 0) if isinstance(c, dict) else 0)
+                        for c in _cmds5)
+            _ok5c = bool(_cmds5) and 0 < _sum5 <= 400
+            print(f"  ⑯c 两条命令 timeout_s 之和 {_sum5}s ≤ b1 的每域预算 400s（否则补落永远跑不到）：",
+                  "OK" if _ok5c else "FAIL（预算吃掉补落 = 等于没接线）")
+            ok &= bool(_ok5c)
+
         finally:
             _me.lake_days = real
     finally:
@@ -1939,6 +2029,8 @@ def main(argv: list[str]) -> int:
     except Exception as e:  # noqa: BLE001
         print(f"⚠️ RW-1d 板块双向对拍执行异常：{type(e).__name__}: {e}")
         bp = {"error": f"{type(e).__name__}: {e}"}
+    # RW-5 重建输入（DEF-20261104-07②，2026-11-05）：与 池库体检 的**同一实现**（不复制口径）
+    rbi = rebuild_inputs_check() if not _ONLY_RULE else {}
     stale = ledger_stale(ledger)
 
     if prune:
@@ -2031,6 +2123,10 @@ def main(argv: list[str]) -> int:
             f"RW-1d 板块双向（{bp.get('day')}）：lake 有、原始层**整块没有** ⇒ 原始层缺板块："
             + "、".join(f"{b}（原始层 {r} 只 / lake {l} 只）" for b, r, l in bp["lake_only"])
             + "；原始层板块 " + str(bp.get("raw")) + " / lake 板块 " + str(bp.get("lake")))
+    # RW-5 重建输入（DEF-20261104-07②）：判据没跑 = 不能算通过（本仓口径）
+    _f5, _w5 = rw5_verdict(rbi)
+    fails.extend(_f5)
+    warns.extend(_w5)
     for name, v in rw3.items():
         lag = v.get("lag_days")
         # 🔴 2026-10-23（DEF-20261021-05）：**整域最近 N 天全是空壳** ⇒ 直接判 FAIL。
@@ -2105,14 +2201,16 @@ def main(argv: list[str]) -> int:
     if as_json:
         print(json.dumps({"schema": 1, "ok": not fails,
                           "data": {"rw1": rw1, "rw2": rw2, "rw3": rw3,
-                                   "rw1c_etf": etf, "rw1d_boards": bp, "ledger": str(LEDGER),
+                                   "rw1c_etf": etf, "rw1d_boards": bp,
+                                   "rw5_rebuild_inputs": rbi, "ledger": str(LEDGER),
                                    "ledger_stale": stale, "cover_probe": cover_stat,
                                    "warns": warns},
                           "error": {"code": "raw_gap", "message": "; ".join(fails)}
                           if fails else None}, ensure_ascii=False, default=str))
         return 0 if not fails else 1
 
-    print("原始层质检（RW-1 覆盖 / RW-1c etf / RW-2 字节 / RW-3 新鲜度 / RW-4 缺口账本）")
+    print("原始层质检（RW-1 覆盖 / RW-1c etf / RW-2 字节 / RW-3 新鲜度 / RW-4 缺口账本"
+          " / RW-5 重建输入）")
     print(f"  原始层根：{RAW.RAW_ROOT}（开关 {'on' if RAW.stats()['enabled'] else 'off'}）")
     print(f"  RW-2 抽样校验：{n_checked} 份，不符 {n_bad} 份")
     for name, v in rw1.items():
@@ -2183,6 +2281,16 @@ def main(argv: list[str]) -> int:
                 [(b, f"原{r}", f"湖{l}") for b, r, l in bp["lake_only"]])
         print(f"  {'板块双向 RW-1d':<18} {flag} {bp.get('day')}：原始层板块 {bp.get('raw')} "
               f"/ lake 板块 {bp.get('lake')}{_extra}")
+    if _ONLY_RULE:
+        pass
+    elif rbi.get("error"):
+        print(f"  {'重建输入 RW-5':<18} ⚠️ {rbi['error'][:70]}")
+    else:
+        _e5h = rbi.get("errors") or []
+        print(f"  {'重建输入 RW-5':<18} {'✗' if _e5h else '✓'} 中证调样公告："
+              + (f"**{len(_e5h)} 处份数差**（详情/附件/锚点）" if _e5h
+                 else "详情/附件/锚点 三族：本地份数 ≤ 原始层份数")
+              + (f"；例：{_e5h[0][:90]}" if _e5h else ""))
     for name, v in rw3.items():
         if v.get("error"):
             continue

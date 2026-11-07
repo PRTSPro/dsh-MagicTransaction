@@ -229,6 +229,48 @@ def _ledger_status(recs: list, api_count: int) -> str:
     return "ok" if recs else "empty"
 
 
+def _publish_lag(name: str) -> int:
+    """该族源侧发布滞后（天）：0 = 当日盘后即有；1 = T 日数据 T+1 才发布。"""
+    return int(DATASETS[name].get("publish_lag_days") or 0)
+
+
+def _not_published_yet(name: str, day: str, *, today: str | None = None) -> bool:
+    """该族该日的数据**是否还没到源侧发布窗口**（⇒ 取空只能说明"未发布"）。
+
+    🔴 为什么需要（2026-11-06 实测，DEF 见 `工作区\\东财KE-20261106\\报告.md` §5.1 / §8、
+    本轮复核 `工作区\\东财两融_20261106\\报告.md`）：
+    两融 **T 日数据 T+1 才发布**。实测窗口（2026-11-06 直接探源，生产同款 HTTP 栈）：
+    11-05 那份在 `2026-11-06 03:45:56` 请求 → `code=9201 返回数据为空`（89 字节空壳）、
+    `2026-11-06 09:50` 再请求 → **4,487 行**；11-06（当天）09:50 仍 0 行 ⇒ 发布发生在
+    **T+1 凌晨~盘中之间**。
+    ⚠️ 台账里 "11-02 批 11-03 18:35 落 / 11-03 批 11-04 17:33 落 / 11-04 批 11-05 17:34 落"
+    是**我们 17:00 那趟第一次去取它的时刻**，不是源侧发布时刻 —— 旧注释把这串落库时刻
+    当成了发布窗口，2026-11-06 09:50 探源纠正（15:00 收盘时刻之类的推断都没有依据）。
+    而**请求"今天"的链有两条**（都不看该族发布滞后）：
+      · `日更机械.py::STEPS` 的 `6d` —— 17:00 那趟，`--date {day}` = 当天；
+      · `原始层规则.py:485` 的补拉 —— 03:3x 那趟，`--dataset <族> --date <今天>`
+        （`补拉原始层.py::run_domain` 里 `end = date.today()`，硬编码"今天"）。
+    ⇒ 两趟请求"今天"时**必然取空**；旧实现把这条"必然取空"记成 `status='empty'` 批，
+    与前一天（当天 17:00 那趟之前也是 empty）连成「连续空批 2 个交易日」⇒ 「东财质检」A7
+    每天 **03:46~17:34 结构性假红** ⇒ DEF-20261026-23 ⑥.1「连续 3 天全量档全绿」物理不可达。
+
+    ⚠️ 为什么不能"改记 `status='pending'` 行"：A7 判空是按 **rows==0**、**不看 status**
+    （`东财质检.py::empty_runs` 的设计 —— 防"空批记成 ok"），pending 行照样被计数
+    ⇒ **不改判据的唯一落地侧解法 = 这类"未发布日"批次根本不写台账行**
+    （事实仍在 logs / 人读输出 / 下一趟的补落里，不静默）：
+      · 请求日 **≥ 今天** ⇒ 该日数据不可能已发布 ⇒ **不写批**（"未发布"≠"源声明 0 行"）；
+      · 请求日 **< 今天** 且取空 ⇒ 仍写 `empty`（那是**真缺口**，判据该红就红）。
+    ⚠️ 作用域只有 `publish_lag_days > 0` 的族（**现仅 margin**）：valuation/lhb/block 的
+    T+1 数据次日凌晨前已发布（实测 03:45 能取到 T-1），当日的单条 empty 不会与前一天连坐，
+    语义保持原样（不动别的族）。
+    """
+    if not _publish_lag(name):
+        return False
+    d = _iso(day)
+    t = _iso(today) if today else _iso(date.today())
+    return d >= t
+
+
 def _ledger_status_with_raw(recs: list, api_count: int,
                             raw_info: dict | None) -> tuple[str, str]:
     """账本状态 + **原始层写失败降级**（DEF-20261024-01）→ `(status, 降级说明或 "")`。
@@ -344,6 +386,13 @@ DATASETS: dict[str, dict[str, Any]] = {
     "margin": {
         "report": "RPTA_WEB_RZRQ_GGMX", "mode": "day", "date_field": "DATE",
         "sort": "DATE", "table": "em_margin",
+        # 🔴 2026-11-06：**源侧 T+1 发布**（探源实测：11-05 那份在 11-06 03:45 取不到、
+        #    11-06 09:50 已可取 4,487 行；11-06 当天 09:50 仍 0 行）⇒ 请求日 = 今天时
+        #    **必然取空**（详见 `_not_published_yet()` docstring 与
+        #    `工作区\东财两融_20261106\报告.md`）。
+        #    见 `_not_published_yet()`：这类"未发布日"的批**不写台账**（否则「东财质检」
+        #    A7「连续空批」每天 03:46~17:34 结构性假红）。
+        "publish_lag_days": 1,
         "keys": ["trade_date", "ts_code"],
         "cols": {
             "SECUCODE": "ts_code", "DATE": "trade_date", "SECNAME": "name", "MARKET": "market",
@@ -671,7 +720,7 @@ def land(con, name: str, start: str, end: str, *, rows: list | None = None,
             if cand != requested:
                 print(f"  ⤵ {name}: 请求日 {requested} 源侧无数据（{empty_why}）"
                       f" ⇒ 回退到上一交易日 {cand} 重取"
-                      f"（源侧 T 日数据 T 日盘后才发布，见模块头）", flush=True)
+                      f"（该族源侧 T 日数据 T+1 才发布，见 `_not_published_yet`）", flush=True)
                 skipped.append([requested, empty_why])
             start, end = (cand, cand) if spec["mode"] == "day" else (start, end)
             got, api_count, raw_info = _fetch_once(name, start, end, cand)
@@ -714,6 +763,24 @@ def land(con, name: str, start: str, end: str, *, rows: list | None = None,
     if skipped:
         bits.append(f"请求日 {requested} 未发布 ⇒ 回退 {_iso(start)}")
     note = "；".join(bits) or None
+    # ── 2026-11-06（当日探针空批）：T+1 族的「未发布日」批**不写台账** ────────────────
+    # 为什么不是"改记 status='pending'"：A7 判空按 rows==0、**不看 status**（见 `_not_published_yet`
+    # 的 docstring）⇒ pending 行照样被计数。唯一不改判据的落地侧解法 = 这类批根本不写台账行。
+    # ⚠️ 只对 `publish_lag_days>0` 的族生效（现仅 margin）；别的族 `_dropped` 恒空，行为不变。
+    drop_main = status == "empty" and _not_published_yet(name, start)
+    keep_skipped = [s for s in skipped if not _not_published_yet(name, s[0])]
+    _dropped = ([_iso(start)] if drop_main else []) + \
+               [str(s[0]) for s in skipped if s not in keep_skipped]
+    if _dropped:
+        print(f"  ⏳ {name} {key}：源侧未到发布窗口（T+{_publish_lag(name)}；两融探源实测 "
+              f"T+1 03:45 取不到 / T+1 09:50 已可取）⇒ {'、'.join(_dropped)} **不记台账**"
+              f"（记 empty 会被「东财质检」A7 连续空批判成链路空转）", flush=True)
+    if drop_main:
+        # 只有"今天/未来"的请求会走到这里（过去日取空照旧记 empty = 真缺口信号）
+        return {"dataset": name, "batch": key, "rows": len(recs), "api_count": api_count,
+                "table": tbl, "dup_key_groups": dup_groups, "status": "pending",
+                "requested_day": requested, "data_day": day, "raw": raw_info,
+                "ledger": "skipped:源侧未到发布窗口"}
     # 写库：**显式事务 + register + INSERT ... SELECT**（本仓纪律：写 DuckLake 禁用
     # `executemany` —— 实测 4320 行 157 秒且出现过"跑完 count(*)=0"的静默不提交；
     # 改批量 INSERT ... SELECT 后 0.04 秒）。幂等语义不变：先按日区间 DELETE 再全量插。
@@ -734,7 +801,8 @@ def land(con, name: str, start: str, end: str, *, rows: list | None = None,
                     [name, key, status, len(recs), api_count, datetime.now(), note])
         # 回退掉的请求日**如实记账**（`empty` + 理由）：否则台账里只留一条"那天从没跑过"，
         # 下一个读它的人又要重新查一遍"9201 到底是什么意思"。
-        for d0, why0 in skipped:
+        # ⚠️ 2026-11-06：T+1 族的"未发布日"已在上方 `keep_skipped` 里滤掉（不写批）。
+        for d0, why0 in keep_skipped:
             k0 = f"{_iso(d0)}~{_iso(d0)}"
             con.execute("DELETE FROM em_import_log WHERE dataset=? AND batch_key=?", [name, k0])
             con.execute("INSERT INTO em_import_log VALUES (?,?,?,?,?,?,?)",
@@ -1198,6 +1266,42 @@ def _self_test() -> int:
             tuple(k2) == ("2026-10-09~2026-11-07", "empty"), k2)
     except Exception as e:                                       # noqa: BLE001
         chk("🔴 空应答不 DELETE 既有行（内存库）", False, f"{type(e).__name__}: {e}")
+
+    # ── 2026-11-06（当日探针空批）：T+1 族的「今天」取空**不记账**；过去日仍记 empty ──
+    # 三条各自能变红：作用域放大到别的族 / 把过去日也跳过 / 把今天照记，对应行立刻 FAIL。
+    _today8 = date.today().strftime("%Y%m%d")
+    _past8 = (date.today() - timedelta(days=30)).strftime("%Y%m%d")
+    _np_today = _not_published_yet("margin", _today8)
+    _np_past = _not_published_yet("margin", _past8)
+    chk("🔴 未发布判定：margin 请求『今天』⇒ 未发布（不记账）／请求『过去日』⇒ 已发布（照记）",
+        _np_today is True and _np_past is False, (_np_today, _np_past))
+    chk("未发布判定只对 publish_lag_days 族生效（valuation 今天照旧记 empty）",
+        _not_published_yet("valuation", _today8) is False)
+    try:
+        c3 = duckdb.connect()
+        ensure_tables(c3)
+        i_today = land(c3, "margin", _today8, _today8, rows=[])               # 今天取空
+        land(c3, "margin", _past8, _past8, rows=[])                           # 过去日取空
+        land(c3, "valuation", _today8, _today8, rows=[])                      # 非 T+1 族今天
+        n_today = c3.execute("SELECT COUNT(*) FROM em_import_log WHERE dataset='margin' "
+                             "AND batch_key=?",
+                             [f"{_iso(_today8)}~{_iso(_today8)}"]).fetchone()[0]
+        st_past = c3.execute("SELECT status, rows FROM em_import_log WHERE dataset='margin' "
+                             "AND batch_key=?",
+                             [f"{_iso(_past8)}~{_iso(_past8)}"]).fetchone()
+        st_val = c3.execute("SELECT status, rows FROM em_import_log WHERE dataset='valuation' "
+                            "AND batch_key=?",
+                            [f"{_iso(_today8)}~{_iso(_today8)}"]).fetchone()
+        c3.close()
+        chk("🔴 今天取空 ⇒ **不写台账批**（status=pending）⇒ A7「连续空批」不会再连坐",
+            n_today == 0 and i_today.get("status") == "pending",
+            (n_today, i_today.get("status"), i_today.get("ledger")))
+        chk("🔴 过去日取空 ⇒ 仍写 empty（**真缺口信号不丢**）",
+            st_past is not None and tuple(st_past) == ("empty", 0), st_past)
+        chk("既有 empty 语义不变：非 T+1 族（valuation）今天取空照旧记 empty",
+            st_val is not None and tuple(st_val) == ("empty", 0), st_val)
+    except Exception as e:                                       # noqa: BLE001
+        chk("🔴 T+1 族今天取空不记账（内存库）", False, f"{type(e).__name__}: {e}")
 
     # 🔴 DEF-20261024-01：原始层写失败 ⇒ 账本降级 `partial` 并点名（不许"湖里有、账本说 ok"）
     _r1 = _ledger_status_with_raw([{"x": 1}], 1, {"failed": 0})

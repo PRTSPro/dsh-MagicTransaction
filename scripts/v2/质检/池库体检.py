@@ -81,15 +81,22 @@ def rule_sql_paths_check(pools_rows) -> tuple[list[str], list[str]]:
     return errors, []
 
 
-def csi_rebuild_inputs_check(raw_pool: Path | None = None) -> tuple[list[str], list[str]]:
+def csi_rebuild_inputs_check(raw_pool: Path | None = None,
+                             meta_dir: Path | None = None) -> tuple[list[str], list[str]]:
     """csi 池的重建输入必须在**原始层**里有副本（在不在 + 够不够）。返回 `(errors, warnings)`。
 
     判据形态（为什么不比 sha256）：
       · **内容**由门禁「原始层质检」RW-2 逐字节判（它扫全 `RAW.DOMAINS`）；
       · 这里只判**覆盖**：本地有多少份，原始层就得有至少多少份 —— 抓"新下载的公告没落盘"这类。
-    `raw_pool` 可注入（自检用临时目录）。
+    `raw_pool` / `meta_dir` 可注入（自检用临时目录）。
+
+    🔴 2026-11-05（DEF-20261104-07②）：**本函数是唯一实现，第二个载体在 `原始层质检.py` 的
+    RW-5**（那边 `from 池库体检 import csi_rebuild_inputs_check` 直接复用，不复制逻辑 ——
+    复制出来的第二份口径必然漂移）。两处都判红，不是替代：一条判据挂在"池"域、一条挂在
+    "原始层够不够重建"域，池库体检因故没跑时重建完整性仍有人看着。
     """
     src_root = RAW_ROOT / "pool" if raw_pool is None else raw_pool
+    meta = CSINDEX_META if meta_dir is None else Path(meta_dir)
     errors: list[str] = []
     warnings: list[str] = []
     have_ann = have_att = have_anchor = 0
@@ -103,10 +110,10 @@ def csi_rebuild_inputs_check(raw_pool: Path | None = None) -> tuple[list[str], l
             elif n.endswith("cons.xls.gz"):
                 have_anchor += 1
     local = {
-        "详情": len(list((CSINDEX_META / "详情").glob("*.json"))) if (CSINDEX_META / "详情").is_dir() else 0,
-        "附件": len([p for p in (CSINDEX_META / "附件").iterdir() if p.is_file()])
-                if (CSINDEX_META / "附件").is_dir() else 0,
-        "锚点": len(list((CSINDEX_META / "锚点").glob("*.xls"))) if (CSINDEX_META / "锚点").is_dir() else 0,
+        "详情": len(list((meta / "详情").glob("*.json"))) if (meta / "详情").is_dir() else 0,
+        "附件": len([p for p in (meta / "附件").iterdir() if p.is_file()])
+                if (meta / "附件").is_dir() else 0,
+        "锚点": len(list((meta / "锚点").glob("*.xls"))) if (meta / "锚点").is_dir() else 0,
     }
     have = {"详情": have_ann, "附件": have_att, "锚点": have_anchor}
     for k in ("详情", "附件", "锚点"):
@@ -629,14 +636,30 @@ def self_test() -> int:
 
 # ── 统一日志（2026-10-12 接入）：人读 print 照旧（_LOG.tee 先写原流），逐行同时落盘 logs\
 # 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
-import os as _os_log, sys as _sys_log
-_sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.abspath(__file__))))
-from 日志 import setup as _日志setup
-_LOG = _日志setup("池库体检")
-_LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行）
+# 🔴 2026-11-05（DEF-20261104-07）：**从模块级改成入口显式调用**。
+#   起因：本模块现在会被 `原始层质检.py` import 来复用判据（RW-5 = 同一实现的第二载体）；
+#   模块级 `tee()` 会在 import 那一刻把**调用方**的 stdout 换成"池库体检"的 tee、并把调用方的
+#   输出记到 `池库体检` 的 run 名下（跨载体污染日志）。改成 `main()` 首行调用后，命令行跑法
+#   （含 `--self-test` 也落盘）的行为**一字不变**，而 import 变成无副作用。
+_LOG = None
+
+
+def _setup_log():
+    """入口一次性挂日志（幂等；只由 `main()` 调用）。"""
+    global _LOG
+    if _LOG is not None:
+        return _LOG
+    import os as _os_log, sys as _sys_log
+    _sys_log.path.insert(0, _os_log.path.dirname(
+        _os_log.path.dirname(_os_log.path.abspath(__file__))))
+    from 日志 import setup as _日志setup
+    _LOG = _日志setup("池库体检")
+    _LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行）
+    return _LOG
 
 
 def main() -> int:
+    _setup_log()
     ap = argparse.ArgumentParser(description="池库体检（台账 + pit 真伪 + 区间守恒 + 新鲜度）")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--out", help="另写 Markdown 台账到该路径")

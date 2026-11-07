@@ -445,6 +445,69 @@ def normalize_text(text: str) -> str:
     return t.strip()
 
 
+# ---------------------------------------------------------------- 正文门槛（落地与质检共用一份）
+#
+# 🔴 2026-11-07（R9b 误红 `AP202611051831466516`；归因正本
+#    `工作区\数据运维\20261107\研报R9b_归因.md`）：
+#   同一个判断（这篇到底有没有正文）原来**在两处各写了一遍门槛**，而两条门槛不等价：
+#     · `研报日更.py`：`len(normalize_text(text)) < 50` ⇒ 记 `empty`；
+#     · `研报质检.py::r9_verdict`：`len(text.strip()) > 0` ⇒ 判"不够格叫 empty"。
+#   实测那一篇是 13 页 / 3.02 MB 的**图片型扫描件**（整页栅格图 + 3 个残留文本对象：
+#   页码 `1`、序号 `①②③④`、Word 模板占位符 `单击此处输入文字。`= 共 14 个非空白字符），
+#   于是同一份 PDF 在落地侧被判 `empty`、在质检侧被判"正文被静默丢了"⇒ 每晚 research 相位红一次。
+#   ⇒ 门槛只留这一份（`BODY_MIN_CHARS`），判据改成："同一份 PDF 上，两处用**同一个函数**
+#     得到的结论要不要打架" + "换一个独立抽取引擎复核，有没有正文"。
+BODY_MIN_CHARS = 50
+
+
+def body_chars(text: str) -> int:
+    """**引擎无关**的正文量 = 去掉所有空白后的字符数（**不过滤任何东西**）。
+
+    🔴 不许拿 `len(normalize_text(t))` 跨引擎比较（2026-11-07 实测）：抽取器注入的空行/空格
+    因引擎而异 —— 同一份 13 页扫描件，pdfium 归一后 **18** 字符、pypdf **170** 字符，
+    而**非空白字符都是 14**。"换引擎复核"只能用这个量。
+    ⚠️ 做"有没有正文"的复核请用 `prose_chars`（本函数会把 base64 ID 串也数进去）。
+    """
+    return len("".join((text or "").split()))
+
+
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_LONG_TOKEN = 32          # 超过这个长度且不含 CJK 的"词" = ID/哈希/编码串，不是正文
+
+
+def prose_chars(text: str) -> int:
+    """**正文字符量**（引擎无关 + 剔除 ID/哈希/编码串）—— R9b 跨引擎复核用。
+
+    为什么要剔超长串（2026-11-07 实测，`--r9-all` 全量 110 条抓到的**假红**）：
+    `AP202608301828730505`（19 页 / 5.0 MB 扫描件）pdfium 抽 0 个非空白字符，pypdf 抽出
+    **64 个** —— 那 64 个是**一个 base64 样的 ID 串**（`o5fKC7fPKuy40XJz…`，整串无空白、
+    无中文），不是正文。只按"非空白字符数"计就会把它当成正文 ⇒ 造一条假红。
+    规则：**无 CJK 且长度 > 32 的整词 = 非正文**。中文段落没有空格（整段是一个词），
+    但它含 CJK ⇒ 不会被剔 —— 这是本规则能成立的关键。
+    """
+    keep = []
+    for tok in (text or "").split():
+        if len(tok) > _LONG_TOKEN and not _CJK_RE.search(tok):
+            continue                                          # ID/哈希/编码串
+        keep.append(tok)
+    return len("".join(keep))
+
+
+def judge_body(text: str) -> tuple:
+    """**落地与质检共用的 empty 判定**（唯一口径）→ `(empty, chars, why)`。
+
+    口径 = `normalize_text` 之后的字符数 < `BODY_MIN_CHARS`（与库内既有 110 条 `empty` 同口径）。
+    ⚠️ **不许改成"非空白字符数"**：实测库内 2 篇 `ok` 正文的非空白量只有 **32 / 47**
+    （`normalize_text` 后 54 / 69）—— 换成非空白量会把它们翻成 `empty`、正文被替换成占位符，
+    那是**静默丢正文**，方向正好反了。要更严请加判据，不要动这个数。
+    """
+    body = normalize_text(text)
+    n = len(body)
+    if n < BODY_MIN_CHARS:
+        return True, n, "归一后仅 %d 字符 < 门槛 %d ⇒ 无正文（需 OCR）" % (n, BODY_MIN_CHARS)
+    return False, n, "归一后 %d 字符 ≥ 门槛 %d" % (n, BODY_MIN_CHARS)
+
+
 def iso_day(day) -> str:
     """日期归一 → YYYY-MM-DD。
 
@@ -829,6 +892,28 @@ def self_test() -> list:
        looks_like_text_page("【内容摘要】\r\n正文正文".encode("gb18030")), False)
     # 空格变体归一（源侧真实排版）
     ck("text_page.spaced_mark", _canon_marks("【标 题】 x【分 析 师】 y"), "【标题】 x【分析师】 y")
+
+    # ── 正文门槛 judge_body / body_chars（2026-11-07，R9b 误红 AP202611051831466516）──
+    # 🔴 能变红的回归：把 `judge_body` 的门槛换成"非空白字符数" ⇒ `short_ok_32` 立刻红
+    #    （库内真有 2 篇 ok 正文是非空白 32/47 ⇒ 换了就是静默丢正文）；
+    #    把门槛从 50 改小 ⇒ `scan_stray` 红（14 个残留字符会被当正文）。
+    ck("body.scan_stray", judge_body("1\n\n①②③④\n\n单击此处输入文字。")[:2], (True, 18))
+    ck("body.empty", judge_body("")[:2], (True, 0))
+    ck("body.short_ok_32",
+       judge_body("本报讯 公司今日公告：拟以自有资金回购股份，用于员工持股计划或股权激励，"
+                  "回购价格不超过董事会决议前三十个交易日均价的百分之一百五十。")[0], False)
+    ck("body.exactly_49", judge_body("正" * 49)[:2], (True, 49))
+    ck("body.exactly_50", judge_body("正" * 50)[:2], (False, 50))
+    ck("body.chars_engine_stable", body_chars("1 \n \n\n \n ①②③④\n\n单击此处输入文字。"), 14)
+    ck("body.chars_ignores_space", body_chars("abc  de\n\nf"), 6)
+    # 假红防线（2026-11-07 `--r9-all` 实测 AP202608301828730505）：base64 样 ID 串不是正文。
+    # 删掉 `prose_chars` 里的超长串过滤 ⇒ 本组前两条立刻红（64 个字符被当正文）。
+    _id64 = "o5fKC7fPKuy40XJzL56PTyiWunYD6i/eTkrkgPq2TG1coiDAvHeFX0VlNb0AJTB/"
+    ck("prose.id_token_not_body", prose_chars("\n\n\n" + _id64 + "\n\n\n"), 0)
+    ck("prose.body_chars_would_count_it", body_chars(_id64), 64)
+    ck("prose.scan_stray", prose_chars("1 \n \n\n \n ①②③④\n\n单击此处输入文字。"), 14)
+    ck("prose.cjk_paragraph_kept", prose_chars("上半年冷库市场报告" * 20), 180)
+    ck("prose.english_words_kept", prose_chars("the cold storage market grew 12 percent in the first half"), 47)
 
     data = render_md({"rep_id": "AP1", "pub_date": "2026-10-12", "title": "标题: 带冒号",
                       "org_sname": "某证券", "rating_name": "买入", "rating_dir": "首次",

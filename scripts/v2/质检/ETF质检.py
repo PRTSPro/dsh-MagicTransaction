@@ -22,6 +22,10 @@ fact_max_date）与**当前事实层水位**比。
   **E6 逐日标的数塌方**：任一日 `count(DISTINCT ts_code) < 90% × 近 60 个有数据日的峰值`
       ⇒ FAIL（未登记）／WARN（已登记缺口，见 `_state\缺口账本\etf.json`）；
       并核对落地侧车账本 `etf_day_ledger.json` 与事实层重算逐日一致（账实不符即报）
+  **E7 复权断裂点无对应事件**（2026-11-07 新增，变严方向）：全库扫 `close_adj` 环比，
+      `|环比−1| > 25%` 且 `etf_ca` 里**没有同日事件** ⇒ 断裂点；**已过 ≥1 个交易日仍无事件 = FAIL**，
+      **当日断裂 = WARN**（容忍线 = 事件日 +1 个交易日：`ETF日更.py::detect_events` 的 step-fit
+      需要事件后 ≥`EV_WIN`(3) 根 bar ⇒ 当日事件**最快次日检出**，这是设计边界，不能判红）
 
 🔴 **为什么必须有 E1b（2026-10-26 00:45 质检实测）**：E1/E3 都是**自证式**判据 ——
 E1 只问"能不能读"、E3 只比"侧车水位 vs 事实层水位"。当**两边一起停更**时它们互相印证为绿：
@@ -144,18 +148,119 @@ def day_symbol_shortfall(rows, *, tail: int = 60, min_frac: float = 0.9, peak=No
     return {"peak": pk, "window": [rr[0][0], rr[-1][0]], "bad": bad}
 
 
+#: E7 断裂点阈值（**只许收紧、不许放宽**，`--self-test` ⑧⑤ 钉住）。
+#: 取 0.25 与 `scripts\v2\落地\ETF日更.py` 的 `broken_points` 同一口径 ⇒ 两条读数可逐条对照：
+#: 那条是**落地脚本自报**，这条是**质检独立重算**（不信任自报，与 DEF-20261026-32 同一原则）。
+#: 不往更小调的理由：`<0.5%` 的分红生产侧本就检不出（ETF日更.py 明写的边界）⇒ 调小只会
+#: 造出一批**补不回来的常红**，最后一定被删（"告警训练成噪声"的老现场）。
+E7_MIN_MOVE = 0.25
+
+
+def find_breaks(rows, events, th: float = E7_MIN_MOVE) -> list:
+    """**纯函数**（`--self-test` ⑧ 覆盖）：复权断裂点里**没有对应公司行为事件**的那些。
+
+    `rows = [(ts_code, 'YYYYMMDD', ratio)]`，`ratio = close_adj[t] / close_adj[t-1]`；
+    `events = {(ts_code, 'YYYYMMDD')}`（`etf_ca.ex_date`，**必须与断裂点同日**才算"有事件"）。
+    返回 `[(code, day, ratio)]`，按 (日, 码) 升序。
+
+    🔴 立项依据（2026-11-07 实测，不是假想）：`512220.SH` 2026-11-06 做 1:3 份额折算，
+    `close_adj` 2.749 → 0.872（**−68.3% 假跳空**），而 `etf_ca` 里没有这一条 ——
+    `E1/E1b/E4/E5/E6` 全都管不到"复权断裂"，域 rc 仍为 0，**假绿**。
+    E5 只核一个方向（**有事件 ⇒ 因子有阶跃**），本判据补另一个方向（**因子有断裂 ⇒ 必须有事件**），
+    两个方向合起来，因子与事件表才真正封闭。
+    """
+    ev = {(str(c), str(d).replace("-", "")[:8]) for c, d in (events or ())}
+    out = []
+    for code, day, r in rows or ():
+        try:
+            d8 = str(day).replace("-", "")[:8]
+            rr = float(r)
+        except (TypeError, ValueError):
+            continue
+        if abs(rr - 1.0) <= th:            # 正常波动/小额分红：不算断裂
+            continue
+        if (str(code), d8) in ev:          # 同日事件已登记 ⇒ 这是**合法的**除权跳空
+            continue
+        out.append((str(code), d8, rr))
+    out.sort(key=lambda x: (x[1], x[0]))
+    return out
+
+
+def trading_age(day, today=None, days=None):
+    """**纯函数**（`--self-test` ⑧ 覆盖）：某日**已经过几个交易日** → `int`；算不出 ⇒ `None`。
+
+    口径与 `trading_gap` 一致："已收盘交易日" = **今天之前**（`d < today`）的最后一个交易日；
+    本函数数的是**严格晚于 `day`、且 ≤ 该日**的交易日数。
+      · `2026-11-06` 断裂、今天 `2026-11-07`（周六）⇒ 0 ⇒ **当日断裂**（容忍窗内）；
+      · `2026-11-06` 断裂、今天 `2026-11-10`（11-09 已收盘）⇒ 1 ⇒ **已过 1 个交易日**。
+    `days` / `today` 只为自检注入；日历读不到/日期不可解析 ⇒ `None`（调用方 fail-closed 判 FAIL）。
+    """
+    try:
+        d = datetime.strptime(str(day).replace("-", "")[:8], "%Y%m%d").date()
+    except (TypeError, ValueError):
+        return None
+    try:
+        if days is None:
+            from 交易日历 import read_calendar, open_days   # 局部导入：读不到不拖垮整个域
+            days = [datetime.strptime(x, "%Y%m%d").date() for x in open_days(read_calendar())]
+    except Exception:                                       # noqa: BLE001
+        return None
+    today = today or date.today()
+    return sum(1 for x in (days or ()) if d < x < today)
+
+
+def grade_break(age) -> str:
+    """**纯函数**（`--self-test` ⑧ 覆盖）：断裂点年龄（已过几个交易日）→ `OK|WARN|FAIL`。
+
+    🔴 **容忍线 = 事件日 +1 个交易日**（2026-11-07 定，变严方向）：`ETF日更.py::detect_events`
+    的 step-fit 要求事件日前后各有 `EV_WIN=3` 根 bar ⇒ 源侧最新一根就是事件日时**必然检不出**
+    （脚本 docstring 原话：「当日事件最快次日检出」）。所以：
+      · `age == 0`（当日断裂）⇒ **WARN** —— 这是**设计边界**，判红就是制造假红；
+      · `age >= 1` ⇒ **FAIL** —— 过了一个交易日还缺事件，就是真缺口（事件检测/公司行为重建坏了）；
+      · `age is None`（日历读不到）⇒ **FAIL** —— fail-closed，与 E1b 同一口径。
+    负例化身（`--self-test` ⑧②）：把它改成恒 `WARN`，自检立刻红。
+    """
+    if age is None:
+        return "FAIL"
+    return "WARN" if int(age) <= 0 else "FAIL"
+
+
+def level_of(ok: bool, warn: bool) -> str:
+    """判级纯函数（`--self-test` 覆盖）：**`warn` 优先于 `ok`**。
+
+    🔴 **2026-11-06 修「WARN 档形同虚设」（假绿）**：旧实现是
+    `lvl = "OK" if ok else ("WARN" if warn else "FAIL")` ⇒ 只要 `ok=True`，
+    `warn=True` 就被静默吞掉。而 E1b/E3 的调用形态是 `chk(..., lvl != "FAIL", ..., warn=(lvl == "WARN"))`
+    —— `WARN` 天然满足 `lvl != "FAIL"` ⇒ **`ok` 恒为 True** ⇒ 现场："事实层落后 1 个交易日
+    明确判 WARN"，但 `checks[].level` 记 `OK`、`out["warn"]` 恒 0、域 rc=0（只有人读文本才看得出）。
+    自检之所以漏网：它只测纯函数 `classify_fresh(1) == "WARN"`（那是对的），**没测 chk 这一层接线**。
+    """
+    return "WARN" if warn else ("OK" if ok else "FAIL")
+
+
+def record_check(out: dict, name: str, ok: bool, detail: str = "",
+                 warn: bool = False) -> str:
+    """把一条判据写进 `out` 并**按 `level_of` 判级计数**（`--self-test` 覆盖本函数本体）。
+
+    单独提出来的理由：`chk()` 是 `probe()` 里的闭包，自检够不到它 ——
+    这正是"函数级自检全绿、接线级假绿"的成因（2026-11-06 现场）。
+    """
+    lvl = level_of(ok, warn)
+    out["checks"].append({"name": name, "level": lvl, "detail": detail})
+    if lvl == "WARN":
+        out["warn"] += 1
+    elif lvl == "FAIL":
+        out["fail"] += 1
+    return lvl
+
+
 def probe(sample: int = 20) -> dict:
     con = duckdb.connect()
     con.execute("SET memory_limit='4GB'; SET threads=4")
     out: dict = {"checks": [], "fail": 0, "warn": 0}
 
     def chk(name: str, ok: bool, detail: str = "", warn: bool = False) -> None:
-        lvl = "OK" if ok else ("WARN" if warn else "FAIL")
-        out["checks"].append({"name": name, "level": lvl, "detail": detail})
-        if not ok and not warn:
-            out["fail"] += 1
-        if not ok and warn:
-            out["warn"] += 1
+        record_check(out, name, ok, detail, warn)
 
     mx, rows, codes = con.execute(
         f"SELECT max(trade_date), count(*), count(DISTINCT ts_code) FROM read_parquet('{GLOB}')").fetchone()
@@ -298,6 +403,57 @@ def probe(sample: int = 20) -> dict:
         out["sample"] = {"n": len(pairs), "hit": hit, "rate": round(rate, 4)}
         chk("E5 抽样一致性（事件日确有复权因子阶跃）", rate >= 0.9,
             f"抽样 {len(pairs)} 命中 {hit}（{rate:.0%}）")
+
+    # 🔴 E7（2026-11-07 新增，**变严方向**）：**复权断裂点无对应事件** ────────────────────
+    #    现场（本判据的立项依据）：`512220.SH` 2026-11-06 1:3 份额折算，`close_adj` −68.3%，
+    #    `etf_ca` 无该事件，而 E1/E1b/E4/E5/E6 **全绿** —— 判据盲区，不是数据缺。
+    #    两个方向都要有判据：E5 = 「有事件 ⇒ 因子必须阶跃」；E7 = 「因子断裂 ⇒ 必须有事件」。
+    #    容忍线**按 Lead 口径 = 事件日 +1 个交易日**（`ETF日更.py::detect_events` 的 step-fit
+    #    需要事件后 ≥EV_WIN(3) 根 bar ⇒ 当日事件最快次日检出，这是设计边界，判红就是假红）。
+    #    ⚠️ 不许为了让 E7 变绿去调小 `E7_MIN_MOVE`（自检 ⑧⑤ 钉住）。
+    try:
+        _rows = con.execute(f"""
+            WITH x AS (SELECT ts_code, trade_date, close_adj,
+                              lag(close_adj) OVER (PARTITION BY ts_code ORDER BY trade_date) p
+                       FROM read_parquet('{GLOB}'))
+            SELECT ts_code, strftime(trade_date, '%Y%m%d'), close_adj / nullif(p, 0)
+            FROM x WHERE p IS NOT NULL AND p > 0
+              AND abs(close_adj / nullif(p, 0) - 1) > {E7_MIN_MOVE}""").fetchall()
+        _ev = con.execute(f"SELECT DISTINCT ts_code, CAST(ex_date AS VARCHAR) "
+                          f"FROM read_parquet('{CA}')").fetchall()
+        _br = find_breaks(_rows, set(_ev))
+        _graded = [(c, d, float(r), trading_age(d)) for c, d, r in _br]
+        _hard = [t for t in _graded if grade_break(t[3]) == "FAIL"]
+        out["e7"] = {"breaks": len(_graded), "fail": len(_hard),
+                     "tolerance": "断裂点日 +1 个交易日（当日只 WARN）",
+                     "detail": [{"code": c, "date": d, "ratio": round(r, 4), "age_trading_days": a}
+                                for c, d, r, a in _graded[:50]]}
+
+        def _f1(t) -> str:
+            return (f"{t[1]} {t[0]} 环比{(t[2] - 1):+.1%}"
+                    + ("（日历读不到 ⇒ 无法判龄）" if t[3] is None
+                       else f"（已过 {t[3]} 个交易日）"))
+
+        _head = (f"全库断裂点 {len(_graded)} 个（|环比|>{E7_MIN_MOVE:.0%} 且 etf_ca 无同日事件）"
+                 if _graded else "全库无断裂点（每只票 close_adj 环比都在 25% 内，或跳空都有事件背书）")
+        if _hard:
+            chk("E7 复权断裂点无对应事件（>1 交易日仍缺事件 ⇒ FAIL）", False,
+                _head + "；**已过 ≥1 个交易日仍无事件** "
+                + "、".join(_f1(t) for t in _hard[:6])
+                + (f" 等 {len(_hard)} 个" if len(_hard) > 6 else "")
+                + f"。成因：事件未被检出或 etf_ca 过期（重建：{REBUILD}）；"
+                "事件检测本身「当日事件最快次日检出」⇒ 下一个交易日 ⑥c 应自愈，仍缺即真缺口")
+        elif _graded:
+            chk("E7 复权断裂点无对应事件（>1 交易日仍缺事件 ⇒ FAIL）", True,
+                _head + "；都在容忍窗内（当日断裂，次日 ⑥c 检出后应自动消失）："
+                + "、".join(_f1(t) for t in _graded[:6])
+                + (f" 等 {len(_graded)} 个" if len(_graded) > 6 else "")
+                + "。若下一个交易日仍在 ⇒ E7 会判 FAIL", warn=True)
+        else:
+            chk("E7 复权断裂点无对应事件（>1 交易日仍缺事件 ⇒ FAIL）", True, _head)
+    except Exception as e:                                       # noqa: BLE001
+        chk("E7 复权断裂点无对应事件（>1 交易日仍缺事件 ⇒ FAIL）", False,
+            f"判据自身异常（不许静默当通过）：{type(e).__name__}: {e}")
     con.close()
     return out
 
@@ -365,8 +521,67 @@ def main(argv=None) -> int:
         # ④ 整日缺失不进 E6（那是 E1b 的活）：空窗口/单日正常 ⇒ 无塌方
         if day_symbol_shortfall([])["bad"] or day_symbol_shortfall([("2026-10-23", 1950)])["bad"]:
             bad.append(("E6④ 空窗口/单日正常 ⇒ 无塌方", "bad", "有"))
+        # ── ⑦ **接线级**：WARN 档必须真的存在（2026-11-06 修「WARN 被吞成 OK」）──────
+        #   负例化身：把 `level_of` 改回 `"OK" if ok else ("WARN" if warn else "FAIL")`
+        #   ⇒ ⑦a/⑦b/⑦c 立刻红 —— 那就退回"detail 写着 ⇒ WARN、机器读数却全绿"的假绿现场
+        #   （E1b 事实层落后 1 个交易日，顶层 `warn: 0`、域 rc=0）。
+        #   ⚠️ 旧自检只测了纯函数 `classify_fresh(1)=="WARN"`（那本来是对的），
+        #      漏的正是"纯函数 → chk 计数 → JSON level"这一段接线，所以这里直接测 `record_check`。
+        _o7: dict = {"checks": [], "fail": 0, "warn": 0}
+        _l7 = record_check(_o7, "t-ok", True, "", warn=False)
+        if _l7 != "OK" or _o7["warn"] or _o7["fail"]:
+            bad.append(("⑦ ok=True,warn=False ⇒ OK 且两个计数都不动",
+                        (_l7, _o7["warn"], _o7["fail"]), ("OK", 0, 0)))
+        _o7b: dict = {"checks": [], "fail": 0, "warn": 0}
+        _l7b = record_check(_o7b, "t-warn-ok", True, "", warn=True)     # E1b/E3/E6 的真实形态
+        if _l7b != "WARN" or _o7b["warn"] != 1 or _o7b["fail"]:
+            bad.append(("⑦a ok=True,warn=True ⇒ **必须 WARN 且 warn==1**（旧写法这里是 OK/0）",
+                        (_l7b, _o7b["warn"], _o7b["fail"]), ("WARN", 1, 0)))
+        _o7c: dict = {"checks": [], "fail": 0, "warn": 0}
+        _l7c = record_check(_o7c, "t-warn-false", False, "", warn=True)
+        if _l7c != "WARN" or _o7c["warn"] != 1:
+            bad.append(("⑦b ok=False,warn=True ⇒ WARN 且只计 warn", (_l7c, _o7c["warn"]), ("WARN", 1)))
+        _o7d: dict = {"checks": [], "fail": 0, "warn": 0}
+        _l7d = record_check(_o7d, "t-fail", False, "", warn=False)
+        if _l7d != "FAIL" or _o7d["fail"] != 1 or _o7d["warn"]:
+            bad.append(("⑦c ok=False,warn=False ⇒ FAIL 且只计 fail", (_l7d, _o7d["fail"]), ("FAIL", 1)))
+        # ⑦d 现场复现：gap=1 ⇒ classify_fresh=WARN ⇒ 传进 record_check 后必须落成 WARN
+        _o7e: dict = {"checks": [], "fail": 0, "warn": 0}
+        _gl = classify_fresh(1)
+        record_check(_o7e, "E1b 现场", _gl != "FAIL", "事实层落后 1 个交易日", warn=(_gl == "WARN"))
+        if _o7e["checks"][0]["level"] != "WARN" or _o7e["warn"] != 1:
+            bad.append(("⑦d 现场复现 E1b(gap=1)：checks[].level 必须 WARN、warn 必须 1",
+                        _o7e["checks"][0]["level"], "WARN"))
+        # ── E7（2026-11-07 新增）：复权断裂点无对应事件 ──────────────────────────────
+        #   容忍线 = 事件日 +1 个交易日；「当日断裂」只 WARN（detect_events 的 step-fit 边界）。
+        _e7d = [date(2026, 11, d) for d in (3, 4, 5, 6)] + [date(2026, 11, 9), date(2026, 11, 10)]
+        # ⑧① 现场形状：512220.SH 2026-11-06 断裂 −68.3%、无事件、今天 11-07 ⇒ **只能 WARN**
+        _b1 = find_breaks([("512220.SH", "20261106", 0.3172)], set())
+        _a1 = trading_age("20261106", today=date(2026, 11, 7), days=_e7d)
+        if len(_b1) != 1 or _a1 != 0 or grade_break(_a1) != "WARN":
+            bad.append(("E7① 当日断裂 ⇒ 判 WARN（容忍线内不许判红）",
+                        (len(_b1), _a1, grade_break(_a1)), (1, 0, "WARN")))
+        # ⑧② **能变红的回归**：同一断裂过了 1 个交易日（11-09 已收盘）仍无事件 ⇒ **必须 FAIL**
+        #      负例化身：把 `grade_break` 改成恒 "WARN" ⇒ 本条立刻红（见交付报告的红/绿两次输出）
+        _a2 = trading_age("20261106", today=date(2026, 11, 10), days=_e7d)
+        if _a2 != 1 or grade_break(_a2) != "FAIL":
+            bad.append(("E7② 断裂点已过 1 个交易日仍无事件 ⇒ 必须 FAIL",
+                        (_a2, grade_break(_a2)), (1, "FAIL")))
+        # ⑧③ 负例：断裂点日**有**对应事件 ⇒ 不许报（合法除权跳空）
+        if find_breaks([("512220.SH", "20261106", 0.3172)], {("512220.SH", "20261106")}):
+            bad.append(("E7③ 有同日事件 ⇒ 不许当断裂点", "有", "无"))
+        # ⑧④ 负例：正常波动（|环比−1| ≤ 25%）⇒ 不许当断裂点
+        if find_breaks([("510300.SH", "20261106", 0.90)], set()):
+            bad.append(("E7④ |环比−1|≤25% 不许判断裂", "有", "无"))
+        # ⑧⑤ 阈值不许放宽（调大 E7_MIN_MOVE ⇒ ④ 的 10% 跌幅更不会被看见；调小则造常红）
+        if E7_MIN_MOVE > 0.25:
+            bad.append(("E7⑤ 阈值被放宽（E7_MIN_MOVE 必须 ≤0.25）", E7_MIN_MOVE, 0.25))
+        # ⑧⑥ 日历读不到 ⇒ fail-closed 判 FAIL（不许静默当通过）
+        if grade_break(None) != "FAIL":
+            bad.append(("E7⑥ 日历读不到 ⇒ 必须 FAIL（fail-closed）", grade_break(None), "FAIL"))
         print("判据自检：%s" % ("通过（原 6 档 + E1b 阈值 6 档 + 交易日口径 6 例 + 三态可分 1 例"
-                              " + E6 四例）" if not bad else f"不通过 {bad}"))
+                              " + E6 四例 + 接线级 WARN 四例 + 现场复现 1 例 + E7 六例）"
+                              if not bad else f"不通过 {bad}"))
         return 1 if bad else 0
     r = probe(sample=a.sample)
     ok = r["fail"] == 0

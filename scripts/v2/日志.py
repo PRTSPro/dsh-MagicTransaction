@@ -37,6 +37,13 @@ rc 几、多久、为什么失败"只能靠人回忆。本模块把这件事一�
 常用开关：`--days N`（缺省 7）= **最近 N 天**；`--day D`（list/stats）= **指定某一天**（含历史日）；
   `--max-files N`（list/tail/stats/grep）= 本次最多解析几个 run 文件（0/负数/超 20 万 ⇒ bad_args）。
 
+★ grep 的**扫描预算**（2026-11-06，日志 grep 泄漏单）：`grep` 一次只**读一遍**（单遍流式，每文件只开一次），
+  并带两道硬预算 `--max-mb`（缺省 4096MB）/ `--budget-s`（缺省 900s），0 = 显式关掉预算。
+  触发预算 ⇒ 人读打印「**扫描未完成**」、`--json` 里 `complete=false` + `stopped_by=<触发项>`、
+  **退出码 4（partial，未跑完）** —— 缺口语义同 CLI 规范 §2 的 rc=4：不是失败，也**不是成功**。
+  ⚠️ 事故背景：旧实现 `grep --days 30 … --limit 15` 跑成 **7.6 小时 / 读盘 966.8GB 不结束**
+  （O(run 数 × 段大小)：段内每个 run 都把整段重读一遍，且 run_id 错配）⇒ 见 `grep_stream()` docstring。
+
 自检：python scripts\v2\日志.py --self-test（含"必然失败"的负例；真实 logs\ 目录不动
       ——全程用临时目录 + 环境变量还原）
 """
@@ -98,6 +105,19 @@ ENV_MAX_FILES = "ADATA_LOG_MAX_FILES"
 #: 而不是拿"门禁那条命令恰好传的 `--days 3`"。此前两处各写一个字面量 7 / 3 ⇒ 判据按 3 天算，
 #: 却宣称"默认上限够用"（实测 3 日累计 18,064 / 余量 1,936 的同一时刻，**7 日累计 44,806 / 余量仅 5,194**）。
 DEFAULT_DAYS = 7
+
+# ------------------------------------------------- grep 扫描预算（2026-11-06，日志 grep 泄漏单）
+# 🔴 事故：`日志.py grep --days 30 "…" --limit 15` 跑成 **7.6 小时 / 读盘 966.8 GB 也没结束**
+#    （PID 6900，2026-11-06 03:26 起，父外壳已死 ⇒ 僵尸作业：占满 1 核 + 持续读盘，
+#    与 08:15 的 crypto-batch 并跑，那轮 b0 单请求延迟 0.577→0.829s）。根因见 `grep_stream()` docstring。
+# 预算 = **多一层保护，不是"少干活还说完成"**：一旦触发，CLI **明确打印「扫描未完成」并返回 rc=4(partial)**
+#    （CLI 接口规范 §2：4 = 未跑完，不是失败也不是成功；与 `门禁.py` 撞锁那一档同一写法）。
+# 缺省值按现网实测定（30 天窗口 ≈ 1.3 GB / 46407 个文件；修好后一次全扫 ≈ 分钟级）——
+#   4096MB / 900s 都留了 3 倍以上余量，正常查询不会碰到；碰到就说明窗口/文件数又涨了一个量级。
+DEFAULT_GREP_BUDGET_S = 900.0        # 单次 grep 墙钟上限（秒）；0 = 关掉预算（显式、不推荐）
+DEFAULT_GREP_MAX_MB = 4096.0         # 单次 grep 读盘上限（MB）；0 = 关掉预算
+ENV_GREP_BUDGET_S = "ADATA_LOG_GREP_BUDGET_S"
+ENV_GREP_MAX_MB = "ADATA_LOG_GREP_MB"
 
 # ---------------------------------------------------------------- 脱敏（契约 §2.5）
 # 只按键名 + 显式字面量判，不做"长十六进制一律打码"的启发式 ——
@@ -696,6 +716,90 @@ def _stage_dir(d) -> Path:
     return d.parent / MERGE_DIRNAME / d.name
 
 
+#: 中转站里**上轮遗留**的回收闸门名（与 `_compact.lock` 同款 `O_EXCL`；2026-11-07 新增）。
+RETRY_LOCKNAME = "_retry.lock"
+
+
+def _list_staged_leftovers(d, max_age, dry: bool = False):
+    r"""中转站 `_merge\<day>\` 里**够老的上轮遗留** → 可合并的段路径列表（2026-11-07）。
+
+    为什么需要它（实测 2026-11-07）：`_claim()` 只从**日目录**认领在写段；一个段一旦被
+    rename 进 `_merge\`，如果那一轮**进程死掉** / `_merge_inputs` 写封口段抛异常
+    （"输入段一个都不删"）/ 段尾半截（`bad_tail` ⇒ 整文件跳过），它就会**永远躺在那儿**：
+    `_merge\` 不在日目录 ⇒ 读侧、L9 的日扫描、grep 都看不见它 ⇒ **记录没丢但永远封不了口**
+    （实测 551 个 `*.jsonl.tmp`，抽样 516 个仍含未并入的真记录 ⇒ 不能直接删）。
+
+    只认两类（其余 `.part`/`.jsonl`/`_undel` 是别的语义，不动）：`*.jsonl.tmp` 与已封口命名段。
+    """
+    stage = _stage_dir(d)
+    if not stage.is_dir():
+        return []
+    now, out = time.time(), []
+    try:
+        entries = list(os.scandir(str(stage)))
+    except Exception:                                            # noqa: BLE001
+        return []
+    for e in entries:
+        try:
+            if not e.is_file():
+                continue
+            name = e.name
+            if name.startswith("_"):                             # _compact.lock / _retry.lock / _undel…
+                continue
+            if not (name.endswith(".jsonl.tmp") or SEG_NAME_RE.match(name)):
+                continue
+            if max_age is not None and (now - e.stat().st_mtime) < max_age:
+                continue                                         # 够新 ⇒ 可能正被别的 sealer 合并
+        except Exception:                                        # noqa: BLE001
+            continue
+        out.append(stage / e.name)
+    return sorted(out)
+
+
+def _retry_lock(d):
+    """回收期的**单写者闸门**：`_merge/<day>/_retry.lock`（`O_EXCL`，与 `_compact_lock` 同款）。
+
+    抢不到 ⇒ 这一轮**不重试**（遗留只是"该合的还没合"，晚一轮不影响正确性）。
+    为什么必须有：同一批遗留被两个 sealer 同时喂进 `_merge_inputs` ⇒ 各写一份新封口段
+    ⇒ 同一 `(run_id,seq)` 在当天出现两份（正是 `_compact_lock` docstring 里那条 DEF-20261017-05）。
+    """
+    stage = _stage_dir(d)
+    try:
+        stage.mkdir(parents=True, exist_ok=True)
+    except Exception:                                            # noqa: BLE001
+        return None, None
+    lock = stage / RETRY_LOCKNAME
+    for _ in range(3):
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
+            return fd, lock
+        except FileExistsError:
+            try:
+                if (time.time() - lock.stat().st_mtime) > STALE_PART_AGE:
+                    os.unlink(str(lock))                         # 崩溃残留 ⇒ 清掉再来
+                    continue
+            except Exception:                                    # noqa: BLE001
+                pass
+            return None, lock
+        except Exception:                                        # noqa: BLE001
+            return None, lock
+    return None, lock
+
+
+def _retry_unlock(fd, lock) -> None:
+    """释放回收闸门（**顺序固定**：先关 fd 再 unlink，否则 Windows 上删不掉）。"""
+    try:
+        if fd is not None:
+            os.close(fd)
+    except Exception:                                            # noqa: BLE001
+        pass
+    try:
+        if lock is not None:
+            os.unlink(str(lock))
+    except Exception:                                            # noqa: BLE001
+        pass
+
+
 def _claim(d, max_age, dry: bool = False, own_key=None):
     r"""把「够老」的在写段 claim 进 `_merge\<day>\`：**一个原子 rename 决定归属**。
 
@@ -1040,6 +1144,20 @@ def _compact(d, out, keep: int = KEEP_SEALED, max_bytes: int = None, dry: bool =
             sealed = [p for _s, p, is_tmp in list_segments(d, key) if not is_tmp]
             if len(sealed) <= keep:
                 continue
+            # 🔴 2026-11-07：**只按"能读的段"判超限**。实测（HEAD 版同样复现，属既有行为）：
+            #    10-20/21/22 各有 45/22/10 个**半截尾**的老段（`_read_run_lines` 返回 None ⇒
+            #    `_merge_inputs` 整文件跳过、原地留下），它们让段数**永远** > keep ⇒ 每跑一次 seal
+            #    就把剩下的可读段整体重写一遍（实测 run1/run2 都是「合并 4 / 压缩 4」、白写 8 万行）
+            #    ⇒ `seal` 不幂等。半截段本来就**不该**被合并（合进去等于把半截行固化），
+            #    跳过不影响正确性，且 `bad_tail` 每轮照旧点名（不静默）。
+            _probe = {"errors": [], "bad_tail": []}          # 探针记账丢弃，免得重复计 bad_tail
+            _readable = [p for p in sealed if _read_run_lines(p, _probe) is not None]
+            _bad_n = len(sealed) - len(_readable)
+            if _bad_n:
+                out["compact_skip_bad"] = out.get("compact_skip_bad", 0) + _bad_n
+            if len(_readable) <= keep:
+                continue                                     # 可读的没超限 ⇒ 压了也降不下来，别白写
+            sealed = _readable
             # 先记下"我这一份的指纹"：摘台账时**按 (名字, sha256) 精确匹配**，不许误摘同名的新段
             # （2026-10-23 实测残留竞态：旧视图的一次 `drop` 会把**新指纹**摘掉）。
             for p in sealed:
@@ -1090,39 +1208,84 @@ def seal_day(d, max_age: float = None, dry: bool = False, own_key=None) -> dict:
     age_limit = (DEFAULT_SEAL_AGE / 2.0) if max_age is None else float(max_age)
     mb = int(_seg_mb() * 1024 * 1024)
     out = {"day": d.name, "sealed": [], "merged_inputs": 0, "records": 0,
-           "skipped_open": [], "bad_tail": [], "undeleted": [], "errors": [], "compacted": 0}
+           "skipped_open": [], "bad_tail": [], "undeleted": [], "errors": [], "compacted": 0,
+           # 🆕 2026-11-07：中转站上轮遗留的回收读数（`retried` = 本轮尝试数，
+           # `merged_inputs` 包含它们当中真正合进去的；`retry_skipped` = 抢不到闸门跳过的轮次）
+           "retried": 0, "retry_skipped": False}
     claimed, fresh, errors = _claim(d, age_limit, dry=dry, own_key=own_key)
     out["skipped_open"] = fresh
     out["errors"] = errors
-    if not claimed:
-        if not dry:
-            _compact(d, out, dry=dry)
-            if out.get("compacted_dropped"):                     # 压缩也要同步指纹（否则留悬挂条目）
-                _manifest_note(out, _seal_write_manifest(d, out["sealed"], drop=out["compacted_dropped"],
-                                                         only_missing=True,
-                                                         drop_sha=out.get("compacted_dropped_sha")))
-        return out
-    groups = {}
+
+    # 🔴 2026-11-07（`_merge` 孤儿回收）：**先把中转站里上轮遗留的重试掉**，再合并本轮新认领的。
+    #    `_claim()` 只认日目录；一个段一旦进了 `_merge\` 又没并成（进程死 / 写封口段抛异常 /
+    #    段尾半截），就永远躺在那儿、读侧与 L9 都看不见它（记录没丢，但永远封不了口）。
+    #    闸门：`_retry_lock`（单写者，抢不到跳过）+ `age_limit`（够老才动，避免抢正在被合并的）。
     stage = _stage_dir(d)
-    for name in claimed:
-        m = SEG_NAME_RE.match(name)
-        if not m:
-            continue
-        groups.setdefault(target_key(m.group("key")), []).append(stage / name)
-    for key in sorted(groups):
-        out["sealed"] += _merge_inputs(d, key, sorted(groups[key]), mb, out, dry=dry)
+    _rfd, _rlock = (None, None)
+    staged: list = []
     if not dry:
-        # `only_missing=True`：段在 `_merge_inputs` 里就已经记过指纹了，这里只做"漏了的再补一次"
-        # （绝不重算/覆盖已有指纹 —— 那是 backfill 的 `--force` 语义，不是封口路径的语义）。
-        _manifest_note(out, _seal_write_manifest(d, out["sealed"],
-                                                 drop=out.get("compacted_dropped") or [],
-                                                 only_missing=True,
-                                                 drop_sha=out.get("compacted_dropped_sha")))
-        _compact(d, out, dry=dry)
-        if out.get("compacted_dropped"):
+        _rfd, _rlock = _retry_lock(d)
+        if _rfd is not None:
+            staged = _list_staged_leftovers(d, age_limit)
+        else:
+            out["retry_skipped"] = True
+    else:
+        staged = _list_staged_leftovers(d, age_limit)
+    out["retried"] = len(staged)
+    try:
+        # ⚠️ `--dry-run` 下 `_claim` **不搬文件**（只把名字记进 `claimed`）⇒ 段仍在**日目录**里，
+        #    不能按 `_merge/<day>/<name>` 去读 —— 否则 `_merge_inputs` 逐个 ENOENT，
+        #    dry-run 永远报 "错误 N 个、合并 0 个"（既有 bug，2026-11-07 修：HEAD 版同样复现 33 个假错误）。
+        items = [((d / n) if dry else (stage / n), n) for n in claimed]
+        items += [(p, p.name) for p in staged]
+        # ⚠️ 去重（2026-11-07 实测）：`_claim` 刚搬进 `_merge\` 的段，只要够老就会被同一轮的
+        #    `_list_staged_leftovers` **再收一次** ⇒ 同一路径喂进 `_merge_inputs` 两次 ⇒ 第一次
+        #    unlink 成功、第二次 FileNotFoundError ⇒ 被记成 `undeleted`（`--self-test` ㉒ 当场红：
+        #    "合并后输入段已删（不留孤儿）"）。按**路径**去重，顺序保留。
+        _seen, _uniq = set(), []
+        for _path, _name in items:
+            _k = str(_path)
+            if _k in _seen:
+                continue
+            _seen.add(_k)
+            _uniq.append((_path, _name))
+        items = _uniq
+        if not items:
+            if not dry:
+                _compact(d, out, dry=dry)
+                if out.get("compacted_dropped"):                 # 压缩也要同步指纹（否则留悬挂条目）
+                    _manifest_note(out, _seal_write_manifest(d, out["sealed"],
+                                                             drop=out["compacted_dropped"],
+                                                             only_missing=True,
+                                                             drop_sha=out.get("compacted_dropped_sha")))
+            return out
+        groups = {}
+        for path, name in items:
+            m = SEG_NAME_RE.match(name)
+            if not m:
+                # 🔴 2026-11-07（fail-loud）：段名不合 `SEG_NAME_RE` 的输入**不许静默跳过**。
+                #    实测代价：孤儿清零第一版把待合并段命名成 `seg-misc-carry<hex>.jsonl.tmp`
+                #    （seq 段不是数字）⇒ `seal` 报「回收 2 个 / 合并 0 个」、文件原地留着、
+                #    而**没有任何一个字段说明为什么**。现在逐条记进 `unmatched` 并打出来。
+                out.setdefault("unmatched", []).append(name)
+                continue
+            groups.setdefault(target_key(m.group("key")), []).append(path)
+        for key in sorted(groups):
+            out["sealed"] += _merge_inputs(d, key, sorted(groups[key]), mb, out, dry=dry)
+        if not dry:
+            # `only_missing=True`：段在 `_merge_inputs` 里就已经记过指纹了，这里只做"漏了的再补一次"
+            # （绝不重算/覆盖已有指纹 —— 那是 backfill 的 `--force` 语义，不是封口路径的语义）。
             _manifest_note(out, _seal_write_manifest(d, out["sealed"],
-                                                     drop=out["compacted_dropped"], only_missing=True,
+                                                     drop=out.get("compacted_dropped") or [],
+                                                     only_missing=True,
                                                      drop_sha=out.get("compacted_dropped_sha")))
+            _compact(d, out, dry=dry)
+            if out.get("compacted_dropped"):
+                _manifest_note(out, _seal_write_manifest(d, out["sealed"],
+                                                         drop=out["compacted_dropped"], only_missing=True,
+                                                         drop_sha=out.get("compacted_dropped_sha")))
+    finally:
+        _retry_unlock(_rfd, _rlock)          # 闸门必须释放（含异常路径），否则下一轮只能等它过期
     return out
 
 
@@ -2382,9 +2545,22 @@ def iter_runs(days: int = DEFAULT_DAYS, day=None, command=None, root=None, max_f
     return out
 
 
-def read_events(run: RunInfo, level=None, pattern=None, limit=None, tail: bool = False):
+def read_events(run: RunInfo, level=None, pattern=None, limit=None, tail: bool = False,
+                only_run: bool = True):
+    r"""取一个 run 的事件。
+
+    🔴 `only_run=True`（**缺省，2026-11-06 修**）：**只返回属于 `run.run_id` 的记录**。
+    修前它把 `run.files` 里的记录**整份返回**（完全不过滤 run_id）—— 旧「一 run 一文件」布局下
+    这没问题（一个文件就一个 run），但 2026-10-17 分段改造之后一个段里有几千个 run ⇒ 三处一起错：
+      · `tail <run_id>` 显示**别人**的记录（2026-11-06 实测抽查 20 个 run，**14 个错配**）；
+      · `stats` 的「失败明细」挂上**别家**的 ERROR 消息（判读直接误导）；
+      · `回看.py` 的 `_collect_ops` 把 `op.*` 记到**错的 run_id** 上（操作台账归属错）。
+    这三处都已在同轮校验过（`日志.py --self-test` ㉕ + `回看.py --self-test`）。
+    `only_run=False` = 真的要「这些文件里的全部记录」（当前无调用方，留给排障用）。
+    """
     min_lvl = LEVELS.get(_norm_level(level), 0) if level else 0
     rx = re.compile(pattern) if pattern else None
+    want_rid = run.run_id if only_run else None
     evs = []
     for fp in run.files:
         try:
@@ -2396,6 +2572,8 @@ def read_events(run: RunInfo, level=None, pattern=None, limit=None, tail: bool =
                     try:
                         rec = json.loads(line)
                     except Exception:                            # noqa: BLE001
+                        continue
+                    if want_rid is not None and str(rec.get("run_id") or "") != want_rid:
                         continue
                     if LEVELS.get(str(rec.get("level")), 20) < min_lvl:
                         continue
@@ -2507,7 +2685,7 @@ SUBCOMMANDS = (
     ("list", "列出运行记录（--days/--day/--command/--limit）"),
     ("tail", "追最新记录（-n/--level）"),
     ("stats", "按命令/rc 统计（--days/--day）"),
-    ("grep", "全文检索 JSONL（--run/--level/--limit）"),
+    ("grep", "全文检索 JSONL（--run/--level/--limit；预算 --max-mb/--budget-s）"),
     ("prune", "清理旧日志（--keep-days/--total-gb/--yes/--dry-run）"),
     ("seal", "分段封口 + 指纹（--day/--max-age/--backfill/--dry-run）"),
     ("path", "打印日志目录/今日文件路径"),
@@ -2518,8 +2696,10 @@ KNOWN = {
              "--max-files": True, "--json": False},
     "tail": {"-n": True, "--level": True, "--max-files": True, "--json": False},
     "stats": {"--days": True, "--day": True, "--max-files": True, "--json": False},
+    # 2026-11-06（日志 grep 泄漏单）：`--max-mb` / `--budget-s` = 扫描预算，超限**报「扫描未完成」+ rc=4**
+    # （0 = 关掉预算；默认 4096MB / 900s，见 DEFAULT_GREP_MAX_MB / DEFAULT_GREP_BUDGET_S）。
     "grep": {"--days": True, "--level": True, "--limit": True, "--run": True,
-             "--max-files": True, "--json": False},
+             "--max-files": True, "--max-mb": True, "--budget-s": True, "--json": False},
     "prune": {"--keep-days": True, "--total-gb": True, "--yes": False, "--dry-run": False, "--json": False},
     "path": {"--json": False},
     # 分段封口（2026-10-17）：--day 指定某天；--max-age 秒（0 = 不设门槛，见旧即封）；--days 只扫最近 N 天；
@@ -2545,6 +2725,8 @@ _VALUE_DOMAIN = {
     "--limit": "整数 ≥1（最多显示条数）",
     "-n": "整数 ≥1（追最新几条）",
     "--max-files": "整数 ≥1（单日文件数上限，防仪器出量程）",
+    "--max-mb": "数值 ≥0（grep 单次扫描读盘上限，MB；0 = 关掉预算）",
+    "--budget-s": "数值 ≥0（grep 单次扫描墙钟上限，秒；0 = 关掉预算）",
     "--keep-days": "整数 ≥1（保留天数；0 会清空历史，显式拒绝）",
     "--total-gb": "数值 >0（总量上限，GB）",
     "--max-age": "数值 ≥0（秒；0 = 不设门槛，见旧即封）",
@@ -2591,18 +2773,28 @@ def _sub_usage(sub: str) -> str:
         desc = _VALUE_DOMAIN.get(flag) or ("开关（不带值）" if not takes else "需要值")
         lines.append("  " + flag.ljust(14) + ("<值>  " if takes else "      ") + desc)
     lines += ["", "  公共：-h / --help 打印本帮助（rc=0）",
-              "  退出码：0 成功 / 1 失败（数据侧） / 2 用法错（未知旗标、值域非法） / 3 内部错",
+              "  退出码：0 成功 / 1 失败（数据侧） / 2 用法错（未知旗标、值域非法） / 3 内部错"
+              " / 4 未跑完（partial：只有 `grep` 的扫描预算会走到这一档）",
               "全局用法（各子命令一览）：python scripts\\v2\\日志.py --help"]
     return "\n".join(lines)
 
 
-def _emit_env(command: str, ok: bool, data: dict, code: str = "", msg: str = "") -> None:
+def _emit_env(command: str, ok: bool, data: dict, code: str = "", msg: str = "",
+              *, ensure_ascii: bool = True) -> None:
+    """本文件**唯一**的 envelope 出口（`logs grep` / `logs help --json` 共用）。
+
+    🔴 2026-11-07（门禁「跨域写登记」D3 回归 2→3 的修法）：**不许在别处再手写一份同构 dict** ——
+    `JSON envelope` 是 D3 的棘轮职责，`日志.py` 的基线是 **2 份**（本函数 + `cmd_grep` 的 partial 档）。
+    要加 `--json` 出口就调这里，别再就地 `print(json.dumps({...}))`。
+    判据 = `--self-test` 的「⓪ 私有 envelope 出口 ≤ 2」（`_count_private_envelopes`），手写第 3 份当场红。
+    `ensure_ascii=False` 只给 `help --json` 用（保持与 `_cli.emit_subcommands_json` 相同的字节形态）。
+    """
     env = {"schema": 1, "ok": bool(ok), "command": command}
     if ok:
         env["data"] = data
     else:
         env["error"] = {"code": code or "error", "message": msg}
-    print(json.dumps(env))                                       # ASCII 转义：照 CLI 规范 §1
+    print(json.dumps(env, ensure_ascii=ensure_ascii))             # 缺省 ASCII 转义：照 CLI 规范 §1
 
 
 def _parse(sub: str, argv):
@@ -2789,6 +2981,130 @@ def cmd_stats(argv) -> int:
     return 0
 
 
+def _grep_hay(rec: dict) -> str:
+    """一条记录里参与正则匹配的文本 = `msg + event + data`（与旧 `read_events` 的**同一口径**）。"""
+    return " ".join([str(rec.get("msg", "")), str(rec.get("event", "")),
+                     _fmt_val(rec.get("data", {}))])
+
+
+def grep_stream(days: int = DEFAULT_DAYS, pattern: str = "", level=None, run_sub: str = "",
+                limit: int = 50, max_files=None, max_bytes: int = 0, budget_s: float = 0.0,
+                root=None) -> dict:
+    r"""grep 的**单遍流式**实现（2026-11-06 重写；缺陷：旧实现 O(run 数 × 段大小)）。
+
+    ## 旧实现为什么跑成 7.6 小时（2026-11-06 实测，PID 6900：26023s CPU / 读盘 966.8 GB 仍未结束）
+      旧 `cmd_grep` = `iter_runs(整个窗口建索引)` + **对每个 run 调 `read_events(run)`**。
+      而 `read_events()` **不按 run_id 过滤**：它把 `run.files` 里的文件**整份重读一遍**，
+      只按 level/pattern 过滤 ⇒ 一个封口段里有 N 个 run，**这段就被读 N 遍**。
+      30 天窗口的放大倍数 = `Σ_days(N_runs × 当日段字节)`：11-05 一天 8310 run × 19MB ≈ 158GB，
+      11-02 是 18093 run × 29MB ≈ 520GB ⇒ 实测读盘 **966.8GB / 7.6 小时**，且 `--limit` 形同虚设
+      （它只在"命中够了"之后才 break；**不命中就必然扫完整个窗口**）。
+      附带一个**正确性 bug**：命中的 `run_id` 取自外层循环的那个 run，不是记录自己的
+      ⇒ 同一段里其它 run 的记录会被记到第一个 run 头上（`--limit` 小时尤其明显）。
+
+    ## 现在的口径（每一条都对应上面一个根因）
+      · **每个文件只开一次**（`files_opened` 自报；自检钉死 `files_opened == 扫描过的文件数`）；
+      · **只扫日目录**（`_log_file_names`）⇒ `_merge\` 中转站、`.part`、已合并的**重复副本**不参与
+        （实测 `_merge` 里 595 个旧残留 + 561 个 `.tmp` 一律不进扫描面）；
+      · **命中即停**：按「日倒序 → 文件倒序（段号大=新）→ 文件内行序」扫，够 `limit` 立刻返回，
+        `stopped_by="limit"`，人读行明说"命中数是**下界**"；
+      · **run_id 取记录自己的**（`--run` 也按记录自己的 run_id 做子串过滤）；
+      · **预算**：`max_bytes` / `budget_s` / `max_files` 任一触发 ⇒ `complete=False` +
+        `stopped_by=<触发项>`，CLI **打印「扫描未完成」并返回 rc=4(partial)** ——
+        **绝不把"少读"说成"完成"**（与 `iter_runs` 的 cap/budget 读数同族：缺口必须可见）。
+
+    ## 顺序与旧实现的差异（明写，不藏）
+      旧顺序是"按 run_id 倒序"，但那个顺序建立在「一条记录被重复算 N 次 + run_id 错配」之上
+      ⇒ **无法逐位兼容，也不该兼容**。这里以"新→旧 + 正确归属"为准。
+
+    返回 dict（键即 `--json` 的 data）：`hits / n / limit / days / pattern /
+    files_total / files_opened / bytes_total / bytes_read / complete / stopped_by / elapsed_s`。
+    """
+    rx = re.compile(pattern) if pattern else None
+    min_lvl = LEVELS.get(_norm_level(level), 0) if level else 0
+    cap = resolve_max_files(max_files)
+    t0 = time.monotonic()
+
+    # ① 分母（只 listdir/stat，不读内容）：人读要能报"已读 K/M 个文件 · X/Y MB"
+    plan, files_total, bytes_total = [], 0, 0
+    for dname, dpath in _day_dirs(days, None, root):
+        priced = []
+        for n in reversed(_log_file_names(dpath)):        # 新 → 旧
+            try:
+                size = (dpath / n).stat().st_size
+            except OSError:
+                continue
+            priced.append((n, size))
+            bytes_total += size
+        files_total += len(priced)
+        plan.append((dname, dpath, priced))
+
+    hits, opened, read_bytes, stop = [], 0, 0, ""
+    for dname, dpath, priced in plan:
+        for n, size in priced:
+            if len(hits) >= limit:
+                stop = "limit"
+                break
+            if opened >= cap:
+                stop = "max_files"
+                break
+            if max_bytes and read_bytes + size > max_bytes:
+                stop = "max_bytes"
+                break
+            if budget_s and (time.monotonic() - t0) > budget_s:
+                stop = "budget_s"
+                break
+            opened += 1
+            read_bytes += size                            # 按文件粒度记账（不打开就不计）
+            try:
+                with open(str(dpath / n), "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except Exception:                 # noqa: BLE001 -- 坏行归 L2 判据管
+                            continue
+                        rid = str(rec.get("run_id") or "")
+                        if run_sub and run_sub not in rid:
+                            continue
+                        if LEVELS.get(str(rec.get("level")), 20) < min_lvl:
+                            continue
+                        if rx is not None and not rx.search(_grep_hay(rec)):
+                            continue
+                        hits.append({"run_id": rid, "day": dname, "ts": rec.get("ts", ""),
+                                     "level": rec.get("level", ""), "event": rec.get("event", ""),
+                                     "msg": rec.get("msg", "")})
+                        if len(hits) >= limit:
+                            stop = "limit"
+                            break
+            except Exception:                             # noqa: BLE001 -- 读不了的文件跳过（不静默：计数在 bytes 里）
+                continue
+            if stop:
+                break
+        if stop:
+            break
+    return {"pattern": pattern, "days": days, "n": len(hits), "hits": hits, "limit": limit,
+            "files_total": files_total, "files_opened": opened,
+            "bytes_total": bytes_total, "bytes_read": read_bytes,
+            "complete": stop == "", "stopped_by": (stop or "complete"),
+            "elapsed_s": round(time.monotonic() - t0, 3),
+            "budget_s": budget_s, "max_bytes": max_bytes, "max_files": cap}
+
+
+def _env_budget(name: str, default: float) -> float:
+    """预算类环境开关：**允许 0**（= 关掉预算），非法/负数回落默认值（`_env_float` 不收 0 ⇒ 单独一份）。"""
+    raw = str(os.environ.get(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return v if v >= 0 else default
+
+
 def cmd_grep(argv) -> int:
     opts, pos = _parse("grep", argv)
     if not pos:
@@ -2803,33 +3119,54 @@ def cmd_grep(argv) -> int:
     days = _num_opt("grep", opts, "--days", DEFAULT_DAYS, int, 1)
     limit = _num_opt("grep", opts, "--limit", 50, int, 1)
     cap = _max_files_opt("grep", opts)
-    runs = iter_runs(days=days, max_files=cap)
-    if opts.get("--run"):
-        sel = [r for r in runs if opts["--run"] in r.run_id]
-        if sel:
-            runs[:] = sel                                        # 原地过滤：保住 RunList 的读数属性
-    hits = []
-    for r in runs:
-        for e in read_events(r, level=opts.get("--level"), pattern=pat):
-            hits.append({"run_id": r.run_id, "day": r.day, "ts": e.get("ts", ""), "level": e.get("level", ""),
-                         "event": e.get("event", ""), "msg": e.get("msg", "")})
-            if len(hits) >= limit:
-                break
-        if len(hits) >= limit:
-            break
+    mb = _num_opt("grep", opts, "--max-mb", _env_budget(ENV_GREP_MAX_MB, DEFAULT_GREP_MAX_MB), float, 0)
+    budget = _num_opt("grep", opts, "--budget-s",
+                      _env_budget(ENV_GREP_BUDGET_S, DEFAULT_GREP_BUDGET_S), float, 0)
+    st = grep_stream(days=days, pattern=pat, level=opts.get("--level"),
+                     run_sub=(opts.get("--run") or ""), limit=limit, max_files=cap,
+                     max_bytes=int(mb * 1024 * 1024), budget_s=budget)
+    hits, rc = st["hits"], (0 if st["stopped_by"] in ("complete", "limit") else 4)
     if not opts.get("--json"):
         print("正则：" + pat + "    窗口：" + str(days) + " 天    命中：" + str(len(hits)) +
-              "（上限 " + str(limit) + "）    " + runs.coverage())
-        for w in runs.warn_lines():
-            print("  " + w)
+              "（上限 " + str(limit) + "）    已封口+在写文件 " + str(st["files_total"]) + " 个")
+        print("  扫描：打开 %d/%d 个文件 · 读 %s / %s · %.2fs（预算 %s / %.0fMB）"
+              % (st["files_opened"], st["files_total"], _fmt_bytes(st["bytes_read"]),
+                 _fmt_bytes(st["bytes_total"]), st["elapsed_s"],
+                 ("%gs" % st["budget_s"]) if st["budget_s"] else "关闭", st["max_bytes"] / 1024 / 1024))
+        if st["stopped_by"] == "limit":
+            print("  ⚠ 已达 --limit %d ⇒ 命中数是窗口**新→旧方向的前 %d 条**（更早的没扫）；"
+                  "要看更早的：加 --days N 缩小窗口 或 --run 限定 run 或提高 --limit" % (limit, len(hits)))
+        elif st["stopped_by"] != "complete":
+            _cap_txt = {"max_files": "上限 %d 个文件" % cap,
+                        "max_bytes": "上限 %s" % _fmt_bytes(int(mb * 1024 * 1024)),
+                        "budget_s": "上限 %gs" % budget}.get(st["stopped_by"], "上限 ?")
+            print("  ✗ **扫描未完成**（触发 %s 预算：打开 %d/%d 个文件、读 %s / %s）"
+                  "⇒ 命中只是**已扫部分**的下界，不许当成「窗口内没有更多」："
+                  % (st["stopped_by"], st["files_opened"], st["files_total"],
+                     _fmt_bytes(st["bytes_read"]), _cap_txt))
+            print("     处置：① 缩小窗口 `--days N`；② 限定 run `--run <子串>`；"
+                  "③ 确需全扫就显式抬预算（`--max-files %d --max-mb 0 --budget-s 0`；"
+                  "0 = 关闭该项预算，自己承担耗时）" % (st["files_total"] or 1))
         if hits:
             print(_table([("日期", False), ("时刻", False), ("命令", False), ("级别", False), ("消息", False)],
                          [[h["day"], h["ts"][11:23], h["run_id"].split("-", 2)[-1], h["level"], h["msg"][:110]]
                           for h in hits]))
     if opts.get("--json"):
-        _emit_env("logs grep", True, {"pattern": pat, "days": days, "n": len(hits), "hits": hits,
-                                      **runs.as_dict()})
-    return 0
+        payload = {"pattern": pat, "days": days, "hits": hits,
+                   **{k: v for k, v in st.items() if k != "hits"}}
+        if rc == 0:
+            _emit_env("logs grep", True, payload)
+        else:
+            # rc=4(partial)：`_emit_env(ok=False)` 只留 error、会把 data 丢掉，而这里**必须**把
+            # 已扫到的命中交出去 ⇒ 照 `门禁.py` 撞锁那一档的写法（`ok=false` + `data`），
+            # 额外给 `error.code="partial"` 对齐 CLI 规范 §2 的 rc=4。
+            print(json.dumps({"schema": 1, "ok": False, "command": "logs grep",
+                              "data": {**payload, "partial": True},
+                              "error": {"code": "partial",
+                                        "message": "扫描未完成（触发 %s 预算）：命中只是已扫部分的下界"
+                                                   % st["stopped_by"]}},
+                             ensure_ascii=False))
+    return rc
 
 
 def cmd_prune(argv) -> int:
@@ -2894,12 +3231,18 @@ def cmd_seal(argv) -> int:
         print("日志封口（= 合并）" + ("（dry-run）" if dry else "") + "：max-age " + str(max_age) + "s")
         for r in out:
             print("  %s  合并小段 %d ⇒ 封口 %d 个（记录 %d）；未动 %d 个，半截跳过 %d 个，"
-                  "删不掉 %d 个，压缩 %d 个，错误 %d 个，**指纹没记上 %d 个**"
+                  "删不掉 %d 个，压缩 %d 个，错误 %d 个，**指纹没记上 %d 个**；"
+                  "中转站遗留回收 %d 个%s"
                   % (r["day"], r["merged_inputs"], len(r["sealed"]), r["records"],
                      len(r["skipped_open"]), len(r["bad_tail"]), len(r["undeleted"]),
-                     r["compacted"], len(r["errors"]), len(r.get("manifest_lost") or [])))
+                     r["compacted"], len(r["errors"]), len(r.get("manifest_lost") or []),
+                     r.get("retried", 0),
+                     "（抢不到回收闸门 ⇒ 本轮跳过）" if r.get("retry_skipped") else ""))
             for n in (r["undeleted"] + r["bad_tail"])[:5]:
                 print("    ! " + n + "（点名，绝不静默丢）")
+            for n in (r.get("unmatched") or [])[:5]:
+                print("    ✗ 段名不合契约、本轮**没合并**：" + n +
+                      "（应为 seg-<key>-<4位以上数字>.jsonl[.tmp]；文件原地留着）")
             for n in r["sealed"][:8]:
                 print("    + " + n)
             for e in r["errors"][:8]:
@@ -2946,12 +3289,13 @@ def _cli_main(argv) -> int:
         except Exception:                                        # noqa: BLE001
             pass
     if argv[0] == "help" and "--json" in argv[1:]:
-        # ⚠️ 这里**不 import `_cli`**：`日志.py` 属共享层（`共享层边界` 域允许集为空，
-        #    越界即红）。所以就地打同构 envelope（与 `_cli.emit_subcommands_json` 逐字段一致）。
-        import json as _json
+        # ⚠️ 这里**不 import `_cli`**：`日志.py` 属共享层，而 `质检\共享层边界.py` 的
+        #    `ALLOWED["日志"] == []`（逐模块允许集为空）⇒ import `_cli` 是越界、当场判红。
+        # 🔴 2026-11-07：因此**只能复用本文件既有的 `_emit_env`**，不许就地再手写一份 —— 原先
+        #    这里 `print(_json.dumps({...}))` 被门禁「跨域写登记」D3 判成第 3 份私有副本（基线 2）。
+        #    字段与 `_cli.emit_subcommands_json` 逐字段一致；`ensure_ascii=False` 保住原字节形态。
         _rows = [{"name": n, "summary": s} for n, s in SUBCOMMANDS]
-        print(_json.dumps({"schema": 1, "ok": True, "command": "logs help",
-                           "data": {"commands": _rows, "n": len(_rows)}}, ensure_ascii=False))
+        _emit_env("logs help", True, {"commands": _rows, "n": len(_rows)}, ensure_ascii=False)
         return 0
     if not argv or argv[0] in ("-h", "--help", "help"):
         print((USAGE or "").strip())
@@ -3389,6 +3733,46 @@ def _self_test(verbose: bool = True) -> int:
                   sum(1 for p in _day.glob("seg-*.jsonl") for _ in p.read_text(encoding="utf-8").splitlines()) == KEEP_SEALED + 2)
             shutil.rmtree(_dc, ignore_errors=True)
             os.environ.pop("ADATA_LOG_DIR", None)
+            # ⚠️ 这里**不要用 mkdtemp**（2026-11-07 踩到）：夹具进程的段句柄写的是 **mkdtemp 之前**的
+            #    日志目录（`ADATA_LOG_DIR` 只在 `setup()` 时解析一次）；`seal_day` 会顺带 `_compact`，
+            #    把那个段的 `.tmp` 合进它自己的 `_merge`，于是下一个用例 `㉒ 合并后输入段已删` 看到孤儿。
+            #    ⇒ 用真实日志根下的**不碰中转站**的 `.` 前缀子目录：既隔离，又不会让 `_merge` 凭空长出东西。
+            _iso_dir = _log_dir() / ("._selftest_isolated_%d" % os.getpid())
+            shutil.rmtree(_iso_dir, ignore_errors=True)
+            _iso_dir.mkdir(parents=True, exist_ok=True)
+            os.environ["ADATA_LOG_DIR"] = str(_iso_dir)
+            # ㉗d 🔴 2026-11-07（`_merge` 中转站遗留回收）：上次「没并成」的段，下一轮 `seal` 必须捡回来合并；
+            #    半截尾的**原地留下**（不静默丢）；同命令连跑第二次 ⇒ 合并 0（幂等）。
+            #    反例就是修前状态：遗留永远躺在 `_merge\` 里（实测 551 个、抽样 516 个仍含真记录）——
+            #    读侧与 L9 的日扫描都看不见它 ⇒ **记录没丢但永远封不了口**。
+            _mdy = _iso_dir / datetime.now().strftime("%Y-%m-%d")
+            _mdy.mkdir(parents=True, exist_ok=True)
+            _stage = _mdy.parent / MERGE_DIRNAME / _mdy.name
+            _stage.mkdir(parents=True, exist_ok=True)
+            _ok_name = "seg-misc~p999001-0001.jsonl.tmp"
+            _bad_name = "seg-misc~p999002-0001.jsonl.tmp"
+            (_stage / _ok_name).write_text("".join(
+                json.dumps({"schema": SCHEMA, "ts": _iso(time.time()), "level": "INFO",
+                            "logger": "遗留夹具", "event": "msg", "msg": "遗留 %d" % i,
+                            "run_id": "20261107-0900%02d-1-遗留" % i, "pid": 1, "seq": i},
+                           ensure_ascii=False) + "\n" for i in range(1, 4)), encoding="utf-8")
+            (_stage / _bad_name).write_text(
+                json.dumps({"schema": SCHEMA, "ts": _iso(time.time()), "level": "INFO",
+                            "logger": "遗留夹具", "event": "msg", "msg": "半截",
+                            "run_id": "20261107-090001-1-遗留", "pid": 1, "seq": 1},
+                           ensure_ascii=False) + "\n" + '{"schema":1,"ts":', encoding="utf-8")
+            os.environ["ADATA_LOG_DIR"] = str(_iso_dir)
+            _r1 = seal_day(_mdy, max_age=0)
+            _r2 = seal_day(_mdy, max_age=0)
+            check("㉗d `_merge` 遗留被下一轮 seal 捡回合并（半截的原地留下、不静默丢）；连跑两次幂等（第二次合并 0）",
+                  _r1["retried"] == 2 and _r1["merged_inputs"] == 1
+                  and not (_stage / _ok_name).exists() and (_stage / _bad_name).exists()
+                  and _r2["merged_inputs"] == 0,
+                  "r1 回收 %d/合并 %d；r2 合并 %d；残留 %s"
+                  % (_r1["retried"], _r1["merged_inputs"], _r2["merged_inputs"],
+                     sorted(p.name for p in _stage.glob("*.tmp"))))
+            shutil.rmtree(_iso_dir, ignore_errors=True)
+            os.environ.pop("ADATA_LOG_DIR", None)
             # ㉚ **同进程重复建句柄 / 同秒复跑同命令 ⇒ 段内 (run_id,seq) 必须唯一**
             #    （2026-10-23 修 DEF-20261017-05：0316/0317 那种 `1,1,2,2…` 的根因
             #     = 同一个 logger 上挂了两个文件 sink、两个 fd 写同一个段）。
@@ -3627,6 +4011,124 @@ def _self_test(verbose: bool = True) -> int:
             check("⑱ 上限可配：ADATA_LOG_MAX_FILES=5 生效（--max-files 优先）",
                   resolve_max_files() == 5 and resolve_max_files("9") == 9)
             os.environ.pop(ENV_MAX_FILES, None)
+
+            # ── ㉔ grep：单遍 / 剪枝 / 正确归属 / 提前退出 / 预算 fail-loud ────────────────
+            # 事故现场（2026-11-06）：`grep --days 30 "…" --limit 15` 跑成 **7.6 小时 / 读盘 966.8GB
+            # 也没结束**（PID 6900，父外壳已死 ⇒ 僵尸作业）。根因 = `iter_runs` 之后对**每个 run**
+            # 重读它所在的整段（O(run 数 × 段大小)），且 `read_events` 不按 run_id 过滤 ⇒ 同一段里
+            # 其它 run 的记录被记到外层循环那个 run 头上。下面 5 条把"不许退回去"钉住：
+            #   ① 剪枝（`_merge\`/`.part` 不进扫描面）② 归属正确 ③ **每文件只开一次**（变异靶子）
+            #   ④ 够 limit 立刻停（旧的那天一个字节都不读）⑤ 预算触发 ⇒ 「扫描未完成」+ rc=4。
+            gtmp = Path(tempfile.mkdtemp(prefix="adata_grep_selftest_"))
+            try:
+                os.environ["ADATA_LOG_DIR"] = str(gtmp)
+                _reset_for_test()
+                d_new, d_old = gtmp / "2026-01-02", gtmp / "2026-01-01"
+                d_new.mkdir()
+                d_old.mkdir()
+
+                def _recs(rid, msgs, ts):
+                    return "".join(json.dumps(
+                        {"schema": 1, "ts": ts, "level": "INFO", "logger": "grep夹具", "event": "e",
+                         "msg": m, "run_id": rid, "pid": 1, "seq": i + 1}, ensure_ascii=False) + "\n"
+                        for i, m in enumerate(msgs))
+
+                def _one_run(rid, err_msg, ts):
+                    """一个**失败 run** 的最小记录序列（run.start / ERROR / run.finish rc=1）——
+                    `stats` 只看 `finished and rc not in (0,None)`，`tail` 看消息文本。"""
+                    rows = [{"event": "run.start", "level": "INFO", "msg": "开始 " + rid},
+                            {"event": "step.start", "level": "INFO", "msg": "步骤"},
+                            {"event": "log", "level": "ERROR", "msg": err_msg},
+                            {"event": "run.finish", "level": "INFO", "msg": "结束", "rc": 1}]
+                    return "".join(json.dumps(
+                        {"schema": 1, "ts": ts, "logger": "grep夹具", "run_id": rid, "pid": 1,
+                         "seq": i + 1, **r}, ensure_ascii=False) + "\n"
+                        for i, r in enumerate(rows))
+
+                seg_new = d_new / "seg-misc-0001.jsonl"
+                seg_new.write_text(_recs("R-A", ["填充", "NEEDLE_A", "填充"], "2026-01-02T00:00:01.000+08:00")
+                                   + _recs("R-B", ["NEEDLE_B", "填充"], "2026-01-02T00:00:02.000+08:00")
+                                   # R-C / R-D：**同段里两个失败 run**，各自的 ERROR 消息不同 ——
+                                   # ㉕ 用它钉"tail / stats 不许把别家的记录挂到本 run 头上"。
+                                   + _one_run("R-C", "ERR_C", "2026-01-02T00:00:03.000+08:00")
+                                   + _one_run("R-D", "ERR_D", "2026-01-02T00:00:04.000+08:00"),
+                                   encoding="utf-8")
+                seg_old = d_old / "seg-misc-0001.jsonl"
+                seg_old.write_text(_recs("R-OLD", ["NEEDLE_OLD"], "2026-01-01T00:00:01.000+08:00"),
+                                   encoding="utf-8")
+                stage = gtmp / MERGE_DIRNAME / "2026-01-02"
+                stage.mkdir(parents=True)
+                (stage / "seg-misc~p1abcd-0001.jsonl.tmp").write_text(
+                    _recs("R-DUP", ["NEEDLE_DUP"], "2026-01-02T00:00:03.000+08:00"), encoding="utf-8")
+                (stage / "seg-misc-0009.jsonl.part").write_text(
+                    _recs("R-PART", ["NEEDLE_PART"], "2026-01-02T00:00:04.000+08:00"), encoding="utf-8")
+
+                st_g = grep_stream(days=5, pattern="NEEDLE", limit=50)
+                ids = sorted(h["run_id"] for h in st_g["hits"])
+                check("㉔ grep 剪枝：`_merge\\` 中转站 + `.part` 不参与扫描（分母 = 2 个文件）",
+                      st_g["files_total"] == 2, "files_total=%d" % st_g["files_total"])
+                check("㉔ grep 归属：命中 run_id 取记录自己的（R-A/R-B/R-OLD 各 1 条，无重复无错配）",
+                      ids == ["R-A", "R-B", "R-OLD"], str(ids))
+                _ro_open, opened_paths = open, []
+                import builtins as _bt
+
+                def _count_open(file, *a, **kw):
+                    opened_paths.append(str(file))
+                    return _ro_open(file, *a, **kw)
+
+                _bt.open = _count_open
+                try:
+                    st_g2 = grep_stream(days=5, pattern="NEEDLE", limit=50)
+                finally:
+                    _bt.open = _ro_open
+                n_new = sum(1 for p in opened_paths if p == str(seg_new))
+                check("㉔ grep 读放大：同一文件只开 **1** 次（退回「按 run 重读」⇒ 本例红）",
+                      n_new == 1 and st_g2["files_opened"] == 2,
+                      "seg_new 打开 %d 次 / files_opened=%d" % (n_new, st_g2["files_opened"]))
+                st_g3 = grep_stream(days=5, pattern="NEEDLE_A", limit=1)
+                check("㉔ grep 提前退出：够 --limit 立刻停（旧的那天一个字节都没读）",
+                      st_g3["stopped_by"] == "limit" and st_g3["files_opened"] == 1
+                      and st_g3["bytes_read"] < st_g3["bytes_total"],
+                      "%s / opened=%d / %d<%d" % (st_g3["stopped_by"], st_g3["files_opened"],
+                                                 st_g3["bytes_read"], st_g3["bytes_total"]))
+                b_g = io.StringIO()
+                with contextlib.redirect_stdout(b_g):
+                    rc_budget = cmd_grep(["--days", "5", "--limit", "50", "--max-mb", "0.0001", "NEEDLE"])
+                out_b = b_g.getvalue()
+                st_g4 = grep_stream(days=5, pattern="NEEDLE", limit=50, max_bytes=1)
+                check("㉔ grep 预算 fail-loud：超 `--max-mb` ⇒ complete=false + rc=4 + 明说「扫描未完成」",
+                      st_g4["complete"] is False and st_g4["stopped_by"] == "max_bytes"
+                      and rc_budget == 4 and "扫描未完成" in out_b,
+                      "complete=%s stopped=%s rc=%s 有提示=%s"
+                      % (st_g4["complete"], st_g4["stopped_by"], rc_budget, "扫描未完成" in out_b))
+
+                # ㉕ 归属（同一根因的另一半）：`read_events` 必须**只返回本 run 的记录**
+                rruns = {r.run_id: r for r in iter_runs(days=5, max_files=None)}
+                rc_evs = read_events(rruns["R-C"], limit=50)
+                check("㉕ read_events 只回本 run：R-C 的事件里没有 R-D 的（同段混装）",
+                      bool(rc_evs) and all(e.get("run_id") == "R-C" for e in rc_evs)
+                      and any("ERR_C" in str(e.get("msg")) for e in rc_evs)
+                      and not any("ERR_D" in str(e.get("msg")) for e in rc_evs),
+                      "n=%d ids=%s" % (len(rc_evs), sorted({e.get("run_id") for e in rc_evs})))
+                b_t = io.StringIO()
+                with contextlib.redirect_stdout(b_t):
+                    cmd_tail(["R-C", "-n", "10"])
+                t_tail = b_t.getvalue()
+                check("㉕ `tail <run_id>` 只显示本 run（修前同段里别家的记录会一起冒出来）",
+                      "ERR_C" in t_tail and "ERR_D" not in t_tail, t_tail.strip().splitlines()[:1])
+                b_s = io.StringIO()
+                with contextlib.redirect_stdout(b_s):
+                    cmd_stats(["--days", "5", "--json"])
+                j_s = json.loads([l for l in b_s.getvalue().splitlines() if l.strip()][-1])
+                failed = {f["run_id"]: f for f in (j_s.get("data") or {}).get("failed") or []}
+                chk_s = (all("ERR_D" not in str(x) for x in failed.get("R-C", {}).get("errors") or [])
+                         and all("ERR_C" not in str(x) for x in failed.get("R-D", {}).get("errors") or []))
+                check("㉕ `stats` 失败明细不挂别家的 ERROR（R-C/R-D 同为 rc=1、同段）",
+                      bool(failed) and chk_s, str({k: v.get("errors") for k, v in failed.items()}))
+            finally:
+                shutil.rmtree(gtmp, ignore_errors=True)
+                os.environ["ADATA_LOG_DIR"] = str(cli_root)
+                _reset_for_test()
         finally:
             if keep_root is None:
                 os.environ.pop("ADATA_LOG_DIR", None)

@@ -14,6 +14,8 @@ r"""东财域质检（只读）：账本/实存/接口声明三向对账 + 结�
      （`superseded_batches()`；被覆盖的旧批在输出里显式标注，不静默跳过）
   A3 ts_code 格式：必须 \`.SH\`/\`.SZ\`/\`.BJ\` 结尾（东财给 SECUCODE，映射错会串市场）
   A4 规模/金额列非负（rzye/deal_amt/free_shares/…；负数多为单位或字段错位）
+     ⚠️ 例外**只**走老板可签字的台账 `_state\判据\已知异常.json`（见下节），不写死在代码里；
+        任何未登记/已过期/源字节证据对不上的负值，**照旧判红**。
   A5 主键唯一性（**allow_dup 的族只报组数**：大宗交易无自然键，见落地脚本注释）
   A6 新鲜度：各族最新批次日 vs 业务层最新交易日，差 > 5 个交易日 ⇒ **FAIL（rc=1）**（按**交易日**判，
      不按日历天 —— 否则长假必假红，2026-10-04 已在健康检查上踩过一次）。
@@ -35,15 +37,48 @@ r"""东财域质检（只读）：账本/实存/接口声明三向对账 + 结�
      ⚠️ 这条**必须读应答体**（不是看文件存在）：`raw_body_summary()` 认两种形态 ——
      单片源响应 / 多页合并的 JSON 数组 `[<页1>,<页2>,…]`。
 
+## A4 的「已登记例外」（2026-11-06，窄口径；不放宽列判据）
+
+东财**源侧**偶尔给出物理上不可能的负值（实测 KE-006：`em_margin` 2026-11-04 的
+`920427.BJ` `rzche = -1`，同行 `rzye=1,403,301` / `rzmre=19,977`，且源侧聚合字段
+`RZCHE3D` 把这 −1 计入、`RZJME = RZMRE − RZCHE = 19,978` —— 即**源给的值就是 −1**；
+我方 `normalize()` 逐字段直映，不是截断/单位错）。这类"源侧固有、我方无从修"的单点值
+走**老板可签字的台账**（正本 `_state/判据/已知异常.json`；口径 = `质检/门禁可信度.py`
+G5「每条已知异常必须指向一个存在的判据」）：
+
+    {"id": "KE-006", "状态": "accepted", "判据": "东财域质检", "判据id": "A4",
+     "命中": [{"表": "em_margin", "列": "rzche", "日期": "2026-11-04",
+               "ts_code": "920427.BJ", "值": -1.0}],
+     "证据": {"原始层域": "eastmoney", "原始层日": "2026-11-04",
+              "原始层dataset": "margin", "payload_sha256": "…"},
+     "复查日": "2027-05-04"}
+
+摘行**只**在下面五条**全部**成立时发生（任一不成立 ⇒ 不摘、A4 照红）：
+
+  ① `状态 ∈ {accepted, known}`（`open` = 已知待处置，**不是豁免**）；
+  ② `判据id == "A4"`；
+  ③ `复查日` 可解析且**未过期**（过期 ⇒ 重新变红，逼一次复核）；
+  ④ `命中` 五元组 {表, 列, 日期, ts_code, 值} **全等**（值变了如 −1→−2、票/日/列变了 ⇒ 红）；
+  ⑤ 自带**源字节证据**且 `payload_sha256` 与原始层**当前字节**逐字节相符
+     （东财重发/更正了那份应答 ⇒ 登记失效、重新变红）。
+
+`_exception_checks()` 给这五条各配一个**能变红**的反例，并作为真跑档的一个判据项
+（`A4.例外机制`）执行 —— 摘行逻辑一旦被改松，本域立刻红，不会静默产假绿。
+
 跑法：%PY% scripts\v2\质检\东财质检.py [--json]
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import sys
+import time
+from pathlib import Path
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 sys.path.insert(0, r"E:\A-data\scripts\v2\落地")
+from 路径 import ROOT as _ROOT                                 # noqa: E402  路径单一来源
 
 SCHEMA = 1
 SPECS = {                       # 表 → (日期列, 主键, 非负列, 是否允许重复键)
@@ -70,6 +105,17 @@ FRESH_TRADING_DAYS = 5
 DAY_MODE = ("valuation", "lhb", "margin", "block")
 #: A8 回看窗口（交易日）。10 个交易日足够覆盖"日更断了半个月还没人发现"这类形态。
 RAW_WINDOW_TRADING_DAYS = 12
+
+# ── A4「已登记例外」的载体（2026-11-06，KE-006）───────────────────────────────────
+#: 老板可签字的「已知异常」台账（**唯一正本**；本文件不写死任何例外）。
+#: 判据 = `质检\门禁可信度.py` G5：每条 KE 必须指向一个**存在于门禁 GATES** 的判据。
+#: ⚠️ 路径从 `路径.py::ROOT` 拼（不许再写死盘符 —— 判据 = 门禁「跨盘一致性」D1 棘轮）。
+KNOWN_LEDGER = Path(_ROOT) / "_state" / "判据" / "已知异常.json"
+#: A4 只认这两个状态 —— `open` = 已知待处置，**不是豁免**（与 `量级合理性._ledger_known` 同口径）。
+KNOWN_KE_STATES = ("accepted", "known")
+#: 例外条目里的「表」→ 原始层 dataset（`raw\eastmoney\<日>\<dataset>.gz`），仅用于反查源字节证据。
+RAW_DATASET = {f"em_{n}": n for n in
+               ("valuation", "lhb", "margin", "block", "lockup", "holder", "dividend")}
 
 
 # ── 统一日志（2026-10-12 接入）：人读 print 照旧（_LOG.tee 先写原流），逐行同时落盘 logs\
@@ -188,6 +234,274 @@ def empty_runs(led: list, trading: list[str]) -> list[list[str]]:
     if len(cur) >= 2:
         runs.append(cur)
     return runs
+
+
+# ══════════════════════════════════════════════════════════════════
+# A4「已登记例外」（KE 台账）—— 行级、五元组全等、带源字节证据、带复核日
+# ══════════════════════════════════════════════════════════════════
+def _norm_day(v) -> str:
+    """日期归一成 `YYYYMMDD`（台账里人写 `2027-05-04`，判据里比 `20270504`）。"""
+    s = str(v or "").strip().replace("-", "").replace("/", "")[:8]
+    return s if len(s) == 8 and s.isdigit() else ""
+
+
+def _review_day(item: dict) -> str:
+    """例外条目的**复核日**：`复查日` 优先，否则从 `复查触发` 自由文本里抠第一个日期。
+
+    抠不出 ⇒ 空 ⇒ 该条**不生效**（fail-closed）。⚠️ 与 `量级合理性._ledger_known` 同口径：
+    没有这一档，"登记例外"天然会长成"永久豁免、永不报警"。
+    """
+    d = _norm_day(item.get("复查日"))
+    if d:
+        return d
+    m = re.search(r"(20\d{2})[-/年]?(\d{2})[-/月]?(\d{2})", str(item.get("复查触发") or ""))
+    return "".join(m.groups()) if m else ""
+
+
+def _raw_read(dom: str, day: str, dataset: str) -> bytes | None:
+    """原始层读回**源原样字节**（gunzip 后的 payload）。读不到返回 None。"""
+    import 原始层 as RAW
+    return RAW.read(dom, day, dataset)
+
+
+def _verify_evidence(item: dict, hit: dict, reader=None) -> tuple[bool, str]:
+    """例外条目的**源字节证据**还成立吗 → `(ok, 不成立的理由)`。
+
+    `payload_sha256` 必须与原始层**当前字节**逐字节相符：登记的是"源侧给的值"，
+    那么源字节一旦变了（东财重发/更正、或补落了一份别的应答），这条登记就不再成立
+    ⇒ 必须重新变红逼一次复核，而不是变成永久通行证。缺 `payload_sha256` ⇒ 不生效。
+    `reader` 可注入（自检用，不依赖磁盘）。
+    """
+    ev = item.get("证据") or {}
+    sha = str(ev.get("payload_sha256") or "").strip().lower()
+    if not sha:
+        return False, "缺 payload_sha256（无源字节证据）"
+    dom = str(ev.get("原始层域") or "eastmoney")
+    day = str(ev.get("原始层日") or hit.get("日期") or "")
+    dataset = str(ev.get("原始层dataset") or RAW_DATASET.get(str(hit.get("表")), ""))
+    if not (day and dataset):
+        return False, "证据缺原始层日/dataset，无法反查"
+    try:
+        payload = (reader or _raw_read)(dom, day, dataset)
+    except Exception as ex:                                   # noqa: BLE001
+        return False, f"原始层读取异常 {type(ex).__name__}"
+    if payload is None:
+        return False, f"原始层无该份应答（{dom}/{day}/{dataset}）"
+    got = hashlib.sha256(payload).hexdigest()
+    if got != sha:
+        return False, f"源字节已变：sha256 {got[:12]}… ≠ 登记 {sha[:12]}…"
+    return True, ""
+
+
+def parse_known_negatives(doc, today: str) -> tuple[list[dict], list[tuple[str, str]]]:
+    """台账文档 → (生效的 A4 行级例外, [(条目 id, 未生效理由)])。**纯函数**。
+
+    条件 ①~④ 在此判（状态 / `判据id` / 复核日 / 五元组）；条件 ⑤（源字节 sha）在
+    `load_known_negatives()` 里判 —— 那一步要读盘，纯函数不碰 IO。
+    """
+    items = doc.get("items") if isinstance(doc, dict) else doc
+    if not isinstance(items, list):
+        return [], [("—", "台账结构应为 {\"items\": [...]}")]
+    ok: list[dict] = []
+    skipped: list[tuple[str, str]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        iid = str(it.get("id") or "?")
+        # 先按 `判据id` 过滤：只有 A4 的条目与本判据有关（别的判据的例外不记噪音）
+        if str(it.get("判据id") or "").strip().upper() != "A4":
+            continue
+        st = str(it.get("状态") or "").lower()
+        if st not in KNOWN_KE_STATES:
+            skipped.append((iid, f"状态={st or '空'}（只有 accepted/known 才是豁免）"))
+            continue
+        rv = _review_day(it)
+        if not rv:
+            skipped.append((iid, "缺复核日（fail-closed：不许永久静音）"))
+            continue
+        if rv < today:
+            skipped.append((iid, f"复核日 {rv} 已过期 ⇒ 重新变红"))
+            continue
+        hits = it.get("命中")
+        if not isinstance(hits, list) or not hits:
+            skipped.append((iid, "缺结构化『命中』五元组"))
+            continue
+        bad = []
+        for h in hits:
+            if not isinstance(h, dict):
+                bad.append("命中项不是对象")
+                continue
+            miss = [k for k in ("表", "列", "日期", "ts_code", "值") if h.get(k) in (None, "")]
+            if miss:
+                bad.append(f"命中缺字段 {miss}")
+                continue
+            try:
+                val = float(h["值"])
+            except (TypeError, ValueError):
+                bad.append(f"命中『值』不是数字：{h['值']!r}")
+                continue
+            ok.append({"id": iid, "表": str(h["表"]), "列": str(h["列"]),
+                       "日期": str(h["日期"])[:10], "ts_code": str(h["ts_code"]),
+                       "值": val, "复核日": rv, "证据": it.get("证据") or {},
+                       "定性": str(it.get("定性") or "")[:120]})
+        if bad:
+            skipped.append((iid, "；".join(bad)))
+    return ok, skipped
+
+
+def load_known_negatives(path: Path | str = KNOWN_LEDGER, today: str | None = None,
+                         reader=None) -> tuple[list[dict], list[tuple[str, str]]]:
+    """读 KE 台账 → 生效的 A4 行级例外（含**源字节证据**校验）。
+
+    台账不存在/解析失败 ⇒ `([], 理由)` —— **fail-closed**：一条都不摘，A4 照红。
+    """
+    today = today or time.strftime("%Y%m%d")
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return [], [(str(path), "台账不存在 ⇒ 无例外（fail-closed）")]
+    except Exception as ex:                                   # noqa: BLE001
+        return [], [(str(path), f"台账解析失败 {type(ex).__name__}（fail-closed）")]
+    cand, skipped = parse_known_negatives(doc, today)
+    out = []
+    for e in cand:
+        good, why = _verify_evidence(e, e, reader)
+        if good:
+            out.append(e)
+        else:
+            skipped.append((e["id"], why))
+    return out, skipped
+
+
+def split_known(tbl: str, col: str, rows: list, known: list[dict]) -> tuple[list, list[dict]]:
+    """从某列的负值行里摘掉**已登记且五元组全等**的行 → (未登记行, 命中明细)。
+
+    🔴 只认五元组全等（表 / 列 / 日期 / 票 / **值**）：值变了（−1→−2）、票或日变了、
+    换了一列负 —— 一律留下 ⇒ 仍判红。这是"窄口径"的牙口，不许改成"按票/按日豁免"。
+    """
+    rest, hits = [], []
+    for day, code, val in rows:
+        for k in known:
+            if (k["表"] == tbl and k["列"] == col and k["日期"] == str(day)[:10]
+                    and k["ts_code"] == str(code)
+                    and abs(float(val) - float(k["值"])) < 1e-9):
+                hits.append(dict(k, 值=float(val)))
+                break
+        else:
+            rest.append((day, code, val))
+    return rest, hits
+
+
+def judge_nonneg(con, tbl: str, dcol: str, nonneg: list[str],
+                 known: list[dict], limit: int = 200) -> tuple[dict, list[dict]]:
+    """A4 非负判据（**行级已登记例外**在此摘除）→ `({列: 未登记负值行数}, 命中明细)`。
+
+    ⚠️ 只在某列真出现负值时才拉明细（正常路径零额外开销）；明细 `LIMIT` 只影响
+    "举例"的条数，**不影响计数**（未登记数 = count − 命中数，明细被截断也不失真）。
+    """
+    cols = {r[0] for r in con.execute(f"DESCRIBE {tbl}").fetchall()}
+    neg: dict = {}
+    hits: list = []
+    for c in nonneg:
+        if c not in cols:
+            continue
+        k = con.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {c} < 0").fetchone()[0]
+        if not k:
+            continue
+        rows = con.execute(
+            f"SELECT CAST({dcol} AS VARCHAR), ts_code, {c} FROM {tbl} WHERE {c} < 0 "
+            f"ORDER BY {dcol} DESC LIMIT {int(limit)}").fetchall()
+        _rest, hit = split_known(tbl, c, rows, known)
+        hits += hit
+        n_rest = int(k) - len(hit)
+        if n_rest:
+            neg[c] = n_rest
+    return neg, hits
+
+
+def _exception_checks() -> list[tuple[str, bool, str]]:
+    """A4「行级例外」机制的回归（**纯内存**：不连 lake、不联网、不写盘）。
+
+    每条都能变红 —— 把 `parse_known_negatives` / `split_known` / `judge_nonneg` /
+    `_verify_evidence` 任一处改松，对应项立刻 FAIL。它作为**真跑档**的 `A4.例外机制`
+    判据项执行 ⇒ 这套"摘行"逻辑不会腐烂成静默假绿。
+    """
+    import duckdb
+
+    day = "20261106"
+
+    def doc(status="accepted", value=-1.0, review="2027-05-04", trigger="", *,
+            table="em_margin", col="rzche", d="2026-11-04", code="920427.BJ",
+            evidence=None):
+        it = {"id": "KE-T", "状态": status, "判据": "东财域质检", "判据id": "A4",
+              "命中": [{"表": table, "列": col, "日期": d, "ts_code": code, "值": value}]}
+        if review:
+            it["复查日"] = review
+        if trigger:
+            it["复查触发"] = trigger
+        if evidence is not None:
+            it["证据"] = evidence
+        return {"items": [it]}
+
+    def entries(**kw):
+        got, _sk = parse_known_negatives(doc(**kw), day)
+        return got
+
+    def run(rows, known):
+        """rows = [(日, 票, rzche, rzye)] → (未登记负值, 命中明细)。"""
+        con = duckdb.connect()
+        try:
+            con.execute("CREATE TABLE em_margin (trade_date DATE, ts_code VARCHAR, "
+                        "rzche DOUBLE, rzye DOUBLE)")
+            for d_, c_, a_, b_ in rows:
+                con.execute("INSERT INTO em_margin VALUES (CAST(? AS DATE), ?, ?, ?)",
+                            [d_, c_, a_, b_])
+            return judge_nonneg(con, "em_margin", "trade_date", ["rzche", "rzye"], known)
+        finally:
+            con.close()
+
+    base = [("2026-11-04", "920427.BJ", -1.0, None)]
+    out = []
+    neg, hits = run(base, entries())
+    out.append(("🔴 A4 例外：五元组全等 ⇒ 只摘这一行（A4 不再红）",
+                neg == {} and len(hits) == 1, f"neg={neg} hits={len(hits)}"))
+    neg, _h = run([("2026-11-04", "920427.BJ", -2.0, None)], entries(value=-1.0))
+    out.append(("A4 例外：**值变成 −2**（≠ 登记 −1）⇒ 仍判红", neg == {"rzche": 1}, f"neg={neg}"))
+    neg, _h = run([("2026-11-04", "000001.SZ", -1.0, None)], entries())
+    out.append(("A4 例外：同日同值但**别的票** ⇒ 仍判红", neg == {"rzche": 1}, f"neg={neg}"))
+    neg, _h = run([("2026-11-04", "920427.BJ", None, -1.0)], entries())
+    out.append(("A4 例外：同票同日但**别的列**（rzye）负 ⇒ 仍判红",
+                neg == {"rzye": 1}, f"neg={neg}"))
+    neg, _h = run(base, entries(review="2026-11-05"))
+    out.append(("A4 例外：**复核日已过期** ⇒ 不摘、重新变红", neg == {"rzche": 1}, f"neg={neg}"))
+    neg, _h = run(base, entries(review="", trigger="接上新源后复核"))
+    out.append(("A4 例外：**无复核日**（事件型触发抠不出日期）⇒ 不摘（fail-closed）",
+                neg == {"rzche": 1}, f"neg={neg}"))
+    neg, _h = run(base, entries(status="open"))
+    out.append(("A4 例外：状态 `open`（已知待处置）**不是豁免** ⇒ 仍判红",
+                neg == {"rzche": 1}, f"neg={neg}"))
+    neg, _h = run(base, entries(code=""))
+    out.append(("A4 例外：命中缺 `ts_code` ⇒ 该条不生效 ⇒ 仍判红",
+                neg == {"rzche": 1}, f"neg={neg}"))
+    payload = b'{"result":{"data":[{"SCODE":"920427","RZCHE":-1}]}}'
+    ev_ok = {"payload_sha256": hashlib.sha256(payload).hexdigest(),
+             "原始层日": "2026-11-04", "原始层dataset": "margin"}
+    good, why = _verify_evidence({"证据": ev_ok}, {"表": "em_margin", "日期": "2026-11-04"},
+                                 lambda *a: payload)
+    out.append(("A4 例外：源字节 sha256 **相符** ⇒ 证据成立", good, why or "sha 相符"))
+    good, why = _verify_evidence({"证据": ev_ok}, {"表": "em_margin", "日期": "2026-11-04"},
+                                 lambda *a: payload + b"x")
+    out.append(("A4 例外：源字节**已变**（sha 不符）⇒ 证据不成立、重新变红",
+                not good and "源字节已变" in why, why[:60]))
+    good, why = _verify_evidence({"证据": {"原始层日": "2026-11-04"}},
+                                 {"表": "em_margin", "日期": "2026-11-04"},
+                                 lambda *a: payload)
+    out.append(("A4 例外：**缺 payload_sha256** ⇒ 无证据、不摘", not good, why[:40]))
+    got, why2 = load_known_negatives(KNOWN_LEDGER.with_name("__self_test_not_exists__.json"),
+                                     day, reader=lambda *a: payload)
+    out.append(("A4 例外：**台账不存在** ⇒ 零例外（fail-closed，不给静默降级留口子）",
+                got == [] and bool(why2), str(why2[:1])[:60]))
+    return out
 
 
 def _fmt_days(days: list[str], n: int = 6) -> str:
@@ -429,6 +743,9 @@ def _self_test() -> int:
                    bool(_res8) and all(_de["shell_days"] == ["2026-10-23"]
                                        for _ok, _m, _de in _res8.values()),
                    f"shell_days={[v[2]['shell_days'] for v in _res8.values()][:2]}"))
+    # ── A4「已登记例外」机制回归（2026-11-06，KE-006 验收）：12 例，逐条能变红 ──────────
+    # 为什么放这里：摘行逻辑写松 = A4 静默假绿，而假绿比红更贵（本仓栽过多次）。
+    checks.extend(_exception_checks())
     bad = [c for c in checks if not c[1]]
     print(f"【东财质检 自检】{len(checks)} 项（不连库、不联网）")
     for name, ok, detail in checks:
@@ -460,6 +777,17 @@ def main(as_json: bool = False) -> int:
     # 基准：业务层最新交易日（新鲜度按交易日判）
     base = con.execute("SELECT MAX(trade_date) FROM day_adj").fetchone()[0]
     items.append({"name": "基准", "ok": True, "message": f"业务层最新交易日 {base}", "details": {}})
+
+    # ── A4 的「已登记例外」：① 机制自检（**真跑档里跑**，摘行逻辑改松立刻红）──────────
+    # ② 读 KE 台账（老板签字载体）；台账缺失/解析失败 ⇒ 零例外（fail-closed）。
+    _ek = _exception_checks()
+    _ek_bad = [c[0] for c in _ek if not c[1]]
+    add("A4.例外机制", not _ek_bad,
+        (f"{len(_ek)} 例（五元组全等才摘 / 值·票·列变即红 / 过期·无复核日·open 即红 / "
+         f"源字节 sha 不符即红 / 台账缺失即红）")
+        if not _ek_bad else f"FAIL {len(_ek_bad)}：{_ek_bad}",
+        checks=len(_ek), failed=_ek_bad)
+    known_neg, ke_skipped = load_known_negatives()
 
     for tbl, (dcols, keys, nonneg, allow_dup) in SPECS.items():
         if tbl not in have:
@@ -506,15 +834,19 @@ def main(as_json: bool = False) -> int:
             f"SELECT COUNT(*) FROM {tbl} WHERE ts_code IS NULL OR NOT regexp_matches(ts_code, '\\.(SH|SZ|BJ)$')"
         ).fetchone()[0]
         add(f"{tbl}.ts_code", badcode == 0, f"非法 ts_code {badcode} 行", bad=badcode)
-        # A4 非负
-        neg = {}
+        # A4 非负（**已登记例外**只摘五元组全等的那一行；别的负值照旧判红）
         cols = {r[0] for r in con.execute(f"DESCRIBE {tbl}").fetchall()}
-        for c in nonneg:
-            if c in cols:
-                k = con.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {c} < 0").fetchone()[0]
-                if k:
-                    neg[c] = k
-        add(f"{tbl}.非负", not neg, f"负值列 {neg or '无'}", neg=neg)
+        neg, ke_hits = judge_nonneg(con, tbl, dcols[0], nonneg, known_neg)
+        msg = f"负值列 {neg or '无'}"
+        if ke_hits:
+            msg += ("｜已登记例外 %d 条（%s）" % (len(ke_hits), "；".join(
+                f"{h['id']}：{h['列']} {h['日期']} {h['ts_code']}={h['值']:.10g}"
+                f"（源字节 sha 相符·复核日 {h['复核日']}）" for h in ke_hits)))
+        elif neg and ke_skipped:
+            # 有负值、台账里又有未生效的 A4 条目 ⇒ 把"为什么没豁免"说出来（不静默）
+            msg += "｜台账 A4 条目未生效：" + "；".join(
+                f"{i}（{why}）" for i, why in ke_skipped[:3])
+        add(f"{tbl}.非负", not neg, msg, neg=neg, ke=ke_hits)
         # A5 主键重复（allow_dup 只报不判）
         if all(c in cols for c in keys):
             dup = con.execute(
@@ -569,6 +901,10 @@ def main(as_json: bool = False) -> int:
         # 恒印 "WARN 0" 会让本域长期挂着 WARN+SKIP 标记（2026-10-12 实测踩到）——
         # 长期误报会训练人忽略告警，正是本仓明令禁止的。
         tail = f"WARN {len(warns)}：{warns}" if warns else "无告警"
+        n_ke = sum(len(i["details"].get("ke") or []) for i in items)
+        if n_ke:
+            # 已登记例外**不是告警**（老板签字接受的源侧事实），但结论行必须看得见它
+            tail += f"｜已登记例外 {n_ke} 条（见 A4 行）"
         print(f"结论：{'PASS' if ok else 'FAIL'}（FAIL {len(fails)}｜{tail}）")
     return 0 if ok else 1
 

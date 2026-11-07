@@ -13,15 +13,19 @@ r"""研报域质检（ducklake_rep）—— R1~R10，已挂 门禁.py「研报�
   pub_date 不超过明天；md_chars 下限（正文不该是几十字节）
 - R5 派生一致性：最近 N 日**重算**（研报汇总.derive/eps_revision）与库内逐值指纹比对
   —— 抓"落地成功但派生是旧的"
-- R6 口径自检：研报规则.self_test()（类别映射/代码归一/评级方向/cookie 解析/NaN/markdown 形态）
+- R6 口径自检：研报规则.self_test()（类别映射/代码归一/评级方向/cookie 解析/NaN/markdown 形态/正文门槛）
 - R7 注册表三处同构：lakedb.py / main.rs::LAKES / backup.rs::LAKE_DIRS 的 rep 条目（**路径级**）
 - R8（--online）抽样对拍：随机取 N 篇重下 PDF → 重抽 → 与存档正文比；不等记 WARN（源可改历史文件）
   相似度 < 0.9 记 FAIL
-- **R9 `empty` 的证据门槛**（2026-11-05，DEF-20261103-08 收尾）：`empty` 只该表示"真扫描件
+- **R9 `empty` 的证据门槛**（2026-11-05 建；2026-11-07 修误红）：`empty` 只该表示"真扫描件
   （无文本层）"。R9a（离线、全量）要求 `engine`/`md_pages≥1`/占位正文齐备；
-  R9b（**默认联网**、抽样 `--r9-limit`，`--r9-skip` 可关）重取 PDF 逐条核
-  **%PDF- 能打开 + 抽出 0 字符 + 体量 ≥100KB + 页数 ≥1**，缺一 ⇒ FAIL 并点名。
-  取不到样本 ⇒ WARN 且明写"未核，不是通过"。**它防的是"抽取器坏了被记成 empty"（正文静默丢）**。
+  R9b（**默认联网**、抽样 `--r9-limit`，`--r9-skip` 可关）重取 PDF 后**用两个互不依赖的引擎
+  各抽一遍**（pdfium + pypdf），逐条核：**%PDF- 能打开 + 两个引擎都抽不到正文
+  （门槛 = `研报规则.judge_body` / `prose_chars`，`BODY_MIN_CHARS=50`，与落地**同一个函数**）
+  + 体量 ≥100KB + 页数 ≥1**。缺一 ⇒ FAIL 并点名。
+  `0 < 正文量 < 50` 的残留字符（页码 / 图例序号 / Word 模板占位符）**不算正文**，
+  但**原文会打进 detail** 供人复核。取不到样本 ⇒ WARN 且明写"未核，不是通过"。
+  **它防的是"抽取器坏了被记成 empty"（正文静默丢）**。
 - **R10 `empty` 的分线**（2026-11-05，KE-005 审计）：R9 管"每条 empty 配不配叫 empty"，
   R10 管"**一天有几条**"。窗口 = 最近 14 个发布日，两条线各自独立：
   单日 `empty` ≥ **10 篇或占比 ≥10%** ⇒ FAIL；≥ **6 篇或 6%** ⇒ WARN（占比线只在当日 ≥50 篇时生效，
@@ -35,7 +39,7 @@ r"""研报域质检（ducklake_rep）—— R1~R10，已挂 门禁.py「研报�
     %PY% scripts\v2\质检\研报质检.py --online --limit 3
     %PY% scripts\v2\质检\研报质检.py --r9-all        # R9b 全量真核（106 篇，~2-3 分钟）
     %PY% scripts\v2\质检\研报质检.py --r9-skip       # 跳过 R9b（会留一条 WARN，别当通过）
-    %PY% scripts\v2\质检\研报质检.py --self-test     # 只跑纯函数自检（含 R9 牙口 6 例）
+    %PY% scripts\v2\质检\研报质检.py --self-test     # 只跑纯函数自检（含 R9 牙口 9 例）
 
 契约：--json → {"verdict":"PASS|WARN|FAIL","checks":[...],"failed":N,"notes":[...]}；FAIL → rc=1。
 """
@@ -375,7 +379,8 @@ def r5_derived(con, rep, days=5):
 
 def r6_rules(rep):
     fails = R.self_test()
-    rep.add("R6 口径自检", not fails, "；".join(fails[:6]) if fails else "类别/代码/评级/cookie/NaN/渲染全过")
+    rep.add("R6 口径自检", not fails,
+            "；".join(fails[:6]) if fails else "类别/代码/评级/cookie/NaN/渲染/正文门槛全过")
 
 
 def r7_registry(con, rep):
@@ -446,6 +451,27 @@ def r8_online(con, rep, limit=3):
 #       —— 这才是"抽取器坏了"的唯一直接证据。取不到样本 ⇒ WARN（不是 FAIL：网络/
 #       挑战页不是数据缺陷），但**必须报出来**（不许静默当成通过）。
 #   ⚠️ 默认开是刻意的：只挂 `--online` 的判据等于"没人跑"（本仓栽过四次的坑）。
+#
+# 🔴 2026-11-07（R9b 误红 `AP202611051831466516`；归因正本
+#    `工作区\数据运维\20261107\研报R9b_归因.md`）——上面 ② 那条「非空白字符 = 0」
+#    与**落地口径**（`研报规则.judge_body`：归一后 < 50 字符）**不等价**，同一份 PDF 两处结论相反：
+#      · 实测那一篇是 13 页 / 3.02 MB 的**图片型扫描件**（整页栅格图，渲染页 1 见归因证据），
+#        pdfium 只抽出 3 个残留文本对象 = 页码 `1` + 序号 `①②③④` + Word 模板占位符
+#        `单击此处输入文字。`（**14 个非空白字符**）；按落地口径归一后 18 字符 < 50
+#        ⇒ 记 `empty` **是对的**；
+#      · 旧 R9b 却因为"14 > 0"判红；而它的度量还把**自己注入的 `\n\n` 连接符**算进"非空白字符"
+#        （报告里那句"抽出 38 个非空白字符"实际 = 14 个真字符 + 24 个空白连接符）。
+#    ⇒ 判据改成三条，**门槛与落地共用 `研报规则.judge_body` / `研报规则.prose_chars`**：
+#      ① **同一口径**：重抽文本过 `judge_body` 仍判"有正文" ⇒ FAIL（原意不变：正文被静默丢）；
+#      ② **第二引擎**：pdfium 抽不到时用 pypdf **独立再抽一遍**，正文字符量
+#         （`prose_chars`：去空白 + 剔 ID/哈希/编码串）≥ `BODY_MIN_CHARS` ⇒ FAIL ——
+#         这一条**旧口径是假绿**（旧代码只看 pdfium：抽 0 字符就放过，pdfium
+#         若"能开但抽不出字"没人复核）⇒ **这是变严，不是放宽**；
+#         ⚠️ 必须剔 ID 串：`--r9-all` 实测 `AP202608301828730505` 的 pypdf 只抽出
+#            一个 64 字符 base64 串（`o5fKC7fPKuy…`），不过滤就会造一条假红；
+#      ③ **单个残留文本对象不算正文**：两引擎都抽不到正文（< 门槛）⇒ PASS，但**必须把残留
+#         原文打进 detail**（"这不算正文"要能被人工复核），并报出两引擎读数。
+#    体量/页数门槛（≥100KB / ≥1 页）原样保留。
 R9_MIN_PDF_BYTES = 100_000
 R9_SAMPLE = 6
 
@@ -460,22 +486,42 @@ def _fmt_bytes(n: int) -> str:
     return "%d B" % int(n)
 
 
-def r9_verdict(is_pdf: bool, pages: int, text_chars: int, pdf_bytes: int) -> tuple:
-    """**纯函数**：一条 `empty` 是否"够格"叫 empty（= 真扫描件）。→ `(ok, 为什么)`。
+def _stray(text: str, *, keep: int = 60) -> str:
+    """残留文本样本（连续空白压成单空格）—— 让"这些字符不算正文"**可被人工复核**。"""
+    s = " ".join((text or "").split())
+    return s[:keep] + ("…" if len(s) > keep else "")
 
-    口径见本节抬头。这是本判据的**牙口**，`--self-test` 直接喂构造数据（不联网）。
+
+def r9_verdict(is_pdf: bool, pages: int, body_len: int, pdf_bytes: int,
+               alt_chars=None) -> tuple:
+    """**纯函数**：一条 `empty` 是否"够格"叫 empty（= 真扫描件）→ `(ok, 为什么)`。
+
+    参数：
+      · `body_len`  —— 主引擎（pdfium，**与落地同一套**）重抽文本过
+        `研报规则.judge_body` 后的字符数；
+      · `alt_chars` —— 第二引擎（pypdf）独立重抽文本的**正文字符量**
+        （`研报规则.prose_chars`：引擎无关、且剔除 ID/哈希/编码串）；`None` = 未核。
+    口径见本节抬头；这是本判据的**牙口**，`--self-test` 直接喂构造数据（不联网）。
     """
     if not is_pdf:
         return False, "不是 %PDF-（或打不开）"
     if int(pages) < 1:
         return False, "页数 %d < 1（连页数都没有 ⇒ 更像抽取失败）" % int(pages)
-    if int(text_chars) > 0:
-        return False, ("抽出 %d 个非空白字符却记了 empty ⇒ 有文本层，"
-                       "抽取器/判定不一致（正文被静默丢了）" % int(text_chars))
+    if int(body_len) >= R.BODY_MIN_CHARS:
+        return False, ("主引擎归一后抽出 %d 字符（≥ 门槛 %d）却记了 empty ⇒ 有正文，"
+                       "抽取器/判定不一致（正文被静默丢了）" % (int(body_len), R.BODY_MIN_CHARS))
+    if alt_chars is not None and int(alt_chars) >= R.BODY_MIN_CHARS:
+        return False, ("主引擎归一后只抽到 %d 字符，但 pypdf **独立**抽出 %d 个正文字符"
+                       "（≥ 门槛 %d）⇒ 主引擎漏正文（引擎级抽取缺陷，正文被静默丢了）"
+                       % (int(body_len), int(alt_chars), R.BODY_MIN_CHARS))
     if int(pdf_bytes) < R9_MIN_PDF_BYTES:
         return False, ("体量 %d B < %d B ⇒ 更像空壳/截断/抽取失败，不像图片型扫描件"
                        % (int(pdf_bytes), R9_MIN_PDF_BYTES))
-    return True, "扫描件（%d 页 / 0 字符 / %d B）" % (int(pages), int(pdf_bytes))
+    return True, ("扫描件（%d 页 / 主引擎归一后 %d 字符 / 第二引擎正文 %s / %s）"
+                  % (int(pages), int(body_len),
+                     "未核" if alt_chars is None else "%d 字符" % int(alt_chars),
+                     _fmt_bytes(int(pdf_bytes))))
+
 
 
 def r9_empty_evidence(con, rep, *, limit=R9_SAMPLE, deep=True):
@@ -507,7 +553,7 @@ def r9_empty_evidence(con, rep, *, limit=R9_SAMPLE, deep=True):
                           ORDER BY pub_date DESC, rep_id LIMIT ?""", [limit]).fetchall()
     sys.path.insert(0, str(_LAND_DIR))          # 由 `__file__` 派生（D1：不许写盘符字面量）
     import 研报日更 as LAND
-    bad, unverified, okinfo = [], [], []
+    bad, unverified, alt_miss, okinfo = [], [], [], []
     for rid, day, pages_db in rows:
         try:
             LAND.throttle(LAND.TH["pdf"])
@@ -521,18 +567,37 @@ def r9_empty_evidence(con, rep, *, limit=R9_SAMPLE, deep=True):
         except Exception as e:                                        # noqa: BLE001
             bad.append("%s(%s) pdf_to_text 崩：%s" % (rid, day, str(e)[:60]))
             continue
-        ok, why = r9_verdict(is_pdf, pages, len((text or "").strip()), len(body))
+        _empty, body_len, _why = R.judge_body(text)      # 与落地**同一个函数**（唯一口径）
+        alt_chars = None
+        if is_pdf:
+            try:
+                alt_text, _alt_pages = LAND.pdf_to_text_alt(body)
+                alt_chars = R.prose_chars(alt_text)       # 引擎无关 + 剔除 ID 串（不许用 strip 长度）
+            except Exception as e:                                    # noqa: BLE001
+                alt_miss.append("%s(%s) %s" % (rid, day, str(e)[:40]))
+        ok, why = r9_verdict(is_pdf, pages, body_len, len(body), alt_chars)
         if not ok:
             bad.append("%s(%s) %s" % (rid, day, why))
         else:
-            okinfo.append((int(pages), len(body)))
+            okinfo.append({"rid": rid, "day": day, "pages": int(pages), "bytes": len(body),
+                           "chars": int(body_len), "alt": alt_chars, "stray": _stray(text)})
     if bad:
         detail = "**%d 条不够格叫 empty**：%s" % (len(bad), "；".join(bad[:5]))
     elif okinfo:
-        _p = [x[0] for x in okinfo]
-        _b = [x[1] for x in okinfo]
-        detail = ("%d 条实测为扫描件（页数 %d~%d / 抽出 0 字符 / 体量 %s~%s）"
-                  % (len(okinfo), min(_p), max(_p), _fmt_bytes(min(_b)), _fmt_bytes(max(_b))))
+        _p = [x["pages"] for x in okinfo]
+        _b = [x["bytes"] for x in okinfo]
+        _c = [x["chars"] for x in okinfo]
+        detail = ("%d 条实测为扫描件（页数 %d~%d / 主引擎归一后 %d~%d 字符 / 体量 %s~%s）"
+                  "；两处（落地/质检）同口径 `BODY_MIN_CHARS=%d`"
+                  % (len(okinfo), min(_p), max(_p), min(_c), max(_c),
+                     _fmt_bytes(min(_b)), _fmt_bytes(max(_b)), R.BODY_MIN_CHARS))
+        _st = [x for x in okinfo if x["chars"] > 0 or (x["alt"] or 0) > 0]
+        if _st:
+            detail += ("；其中 %d 条带**残留文本**（页码/图例/模板占位符，不是正文，可复核）：%s"
+                       % (len(_st), "；".join(
+                           "%s「%s」（主 %d / 第二引擎 %s）"
+                           % (x["rid"], x["stray"], x["chars"],
+                              "未核" if x["alt"] is None else "%d" % x["alt"]) for x in _st[:3])))
     else:
         detail = "0 条核成（全部取不到样本）"
     rep.add("R9b empty 真核（抽样 %d/%d）" % (len(rows), n_empty), not bad,
@@ -541,6 +606,12 @@ def r9_empty_evidence(con, rep, *, limit=R9_SAMPLE, deep=True):
         rep.add("R9b empty 未核验（WARN 级）", True,
                 "%d 条取不到样本 ⇒ **未核**（不是通过）：%s" % (len(unverified), "；".join(unverified[:4])),
                 warn=True)
+    if alt_miss:
+        # 第二引擎崩了不判红：落地侧用的也是 pdfium ⇒ 两处口径仍然自洽（本判据要抓的是
+        # "两处结论打架"与"主引擎漏正文"）。但必须报出来，不许当成"两引擎都抽不到"。
+        rep.add("R9b 第二引擎未核（WARN 级）", True,
+                "%d 条 pypdf 抽不了 ⇒ 少了第二意见（不计红）：%s"
+                % (len(alt_miss), "；".join(alt_miss[:4])), warn=True)
 
 
 # ---------------------------------------------------------------- R10 `empty` 的分线
@@ -665,21 +736,32 @@ def _self_test_r10() -> list:
 
 
 def _self_test_r9() -> list:
-    """R9 牙口（**纯函数**，不联网）：能变红的负例三条 + 正例两条。
+    """R9 牙口（**纯函数**，不联网）：正例五条 + 负例四条。
 
-    负例化身：把 `r9_verdict` 的体量门槛删掉 ⇒ ③ 立刻红；把 pages<1 判据删掉 ⇒ ② 红；
-    把 text_chars>0 判据删掉 ⇒ ① 红（那正是"抽取器坏了被记成 empty"这一形态）。
+    负例化身（把修复退回去就能看见红）：
+      · 把 `r9_verdict` 的「同一口径 ≥ `BODY_MIN_CHARS`」改回旧口径「`body_len > 0`」
+        ⇒ 第 ① 例（13 页扫描件 + 14 个残留字符）立刻红 —— 那正是 2026-11-07 的误红；
+      · 删掉第二引擎那一条 ⇒ 第 ⑤ 例（pdfium 0 字符 / pypdf 600 字符）假绿；
+      · 删掉体量门槛 ⇒ 体量 5KB 那例红；删掉 pages<1 ⇒ 页数 0 那例红。
     """
     fails = []
     cases = [
-        # (is_pdf, pages, text_chars, pdf_bytes) → 期望 ok, 说明
-        ((True, 1, 0, 1_415_753), True, "真扫描件（1.4MB / 1 页 / 0 字符）⇒ 够格"),
-        ((True, 3, 0, 4_110_105), True, "真扫描件（4.1MB / 3 页 / 0 字符）⇒ 够格"),
-        ((True, 1, 800, 1_415_753), False,
-         "**抽出 800 字符却记 empty** ⇒ 不许（有文本层，正文被静默丢了）"),
-        ((True, 0, 0, 1_415_753), False, "页数 0 ⇒ 不许（更像抽取失败）"),
-        ((True, 1, 0, 5_000), False, "体量 5KB ⇒ 不许（空壳/截断，不像扫描件）"),
-        ((False, 1, 0, 1_200_000), False, "不是 %PDF- ⇒ 不许"),
+        # (is_pdf, pages, body_len, pdf_bytes, alt_chars) → 期望 ok, 说明
+        ((True, 13, 18, 3_024_657, 14), True,
+         "**2026-11-07 实测（本单 AP202611051831466516）**：13 页 / 3.02 MB 扫描件，"
+         "残留文本只有页码/序号/模板占位符（14 个非空白字符）⇒ 够格叫 empty"),
+        ((True, 1, 0, 1_415_753, 0), True, "真扫描件（1.4MB / 1 页 / 两引擎都 0 字符）⇒ 够格"),
+        ((True, 3, 0, 4_110_105, 0), True, "真扫描件（4.1MB / 3 页 / 两引擎都 0 字符）⇒ 够格"),
+        ((True, 1, 0, 1_415_753, None), True,
+         "第二引擎没抽成（None）⇒ 不假红（落地侧也是 pdfium，两处口径仍自洽；WARN 报出）"),
+        ((True, 1, 800, 1_415_753, 800), False,
+         "**同一口径抽出 800 字符却记 empty** ⇒ 不许（有正文，正文被静默丢了）"),
+        ((True, 3, 0, 4_110_105, 600), False,
+         "**pdfium 0 字符但 pypdf 独立抽出 600 个正文字符** ⇒ 不许（旧口径在这形态下**假绿**；"
+         "这一条是变严）"),
+        ((True, 1, 0, 5_000, 0), False, "体量 5KB ⇒ 不许（空壳/截断，不像扫描件）"),
+        ((True, 0, 0, 1_415_753, 0), False, "页数 0 ⇒ 不许（更像抽取失败）"),
+        ((False, 1, 0, 1_200_000, 0), False, "不是 %PDF- ⇒ 不许"),
     ]
     for args, want, why in cases:
         got, _ = r9_verdict(*args)
@@ -735,7 +817,7 @@ def cmd_self_test() -> int:
             print("  -", f)
         return 1
     print("研报质检 self-test: PASS（口径自检 + 表清单一致 + R4 牙口命中 1/3 + R5 三态 7 例"
-          " + R9 empty 牙口 6 例 + R10 empty 分线牙口 10 例）")
+          " + R9 empty 牙口 9 例 + R10 empty 分线牙口 10 例）")
     return 0
 
 

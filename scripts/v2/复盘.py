@@ -33,6 +33,10 @@ r"""复盘日报 —— 把「今天一天的工作」按 **日 × 模式（开�
 %PY% scripts\v2\复盘.py 台账 list [--open] [--limit N]
 %PY% scripts\v2\复盘.py 台账 close --id IMP-20261014-01 --note "证据"
 %PY% scripts\v2\复盘.py 台账 drop  --id IMP-... --why "理由"
+%PY% scripts\v2\复盘.py 台账 review --id IMP-... --review-by 2026-11-20 --why "为什么定这个复核日"
+%PY% scripts\v2\复盘.py 台账 block --id IMP-... --why "卡什么；触发条件=什么"
+%PY% scripts\v2\复盘.py 台账 reopen --id IMP-... --why "达成的是哪个触发条件 + 证据"
+%PY% scripts\v2\复盘.py 台账 reaffirm|kind|audit ...
 %PY% scripts\v2\复盘.py 体检 [--days 3]              # 门禁「复盘域」入口：自检 + 判断篇新鲜度 + 台账结构
 %PY% scripts\v2\复盘.py --self-test                  # 夹具负例自证（不碰真库）
 ```
@@ -2112,6 +2116,61 @@ def cmd_台账(root: Path, a) -> int:
             if kind == "approved":
                 print("  ⚠️ kind=approved ⇒ **当天必须清**（跨天即判红；卡外部就 `台账 block --why '理由 + 触发条件'`）")
         return 0
+    if act == "review":
+        # 🔵 2026-11-06 新增（本轮现场需求）：给 **open|blocked** 项**定/改复核日**。
+        #
+        # 为什么必须有这条通道（实测，不是设想）：2026-11-06 03:0x 要按分诊结论给 7 条 blocked 项补复核日，
+        # 三条老路**全被拒** ——
+        #   · `reaffirm` 只收 open ⇒ `rejected: 已是 blocked（对已关项复核没有意义）`（rc=1）
+        #   · `block` 根本不接受 review_by（它只写状态 + note）
+        #   · `drop`/`close` 只收 open，且都会**改状态**（用它们"补日期"= 篡改结论）
+        # 结果只剩"手改 改进台账.jsonl"一条路 ⇒ 绕过唯一写者（连 `ledger_save` 的并发合并也绕过，
+        # 见自检 ㉕）⇒ 这就是"没有合规通道"的标准形态：**逼着人违规**。
+        #
+        # 口径（与 `reaffirm` 对齐，但不产生"顺延"语义、不计 reaffirm_n）：
+        #   · 只收 `open` / `blocked`；`done` / `dropped` 判 rejected（已终态，翻案请新登记一条）；
+        #   · `--review-by` **必须晚于今天**（就地归零 = 变相 drop，那种意图请用 drop）；
+        #   · `--why` ≥10 字（否则复核日会退化成"随手挂个日期"）；
+        #   · 写成功在 `note` 留痕：谁（`_whoami()`）+ 什么时候 + 原来的复核日 + 为什么。
+        tid = getattr(a, "id", "") or ""
+        hit = next((x for x in items if x.get("id") == tid), None)
+        if hit is None:
+            print("rejected: 台账里没有 id=%s" % tid, file=sys.stderr)
+            if getattr(a, "json", False):
+                _env("复盘 台账 review", False, {}, code="rejected", msg="id 不存在：%s" % tid)
+            return 1
+        st = (hit.get("status") or "open")
+        if st not in ("open", "blocked"):
+            print("rejected: %s 是 %s（review 只收 open|blocked；done/dropped 不许翻案，"
+                  "要重来做请新登记一条）" % (tid, st), file=sys.stderr)
+            if getattr(a, "json", False):
+                _env("复盘 台账 review", False, {}, code="rejected", msg="状态已是 %s" % st)
+            return 1
+        rb = (getattr(a, "review_by", "") or "").strip()
+        if not DAY_RE.match(rb):
+            print("bad_args: review 必须给 --review-by（YYYY-MM-DD）", file=sys.stderr)
+            return 2
+        if rb <= _today().isoformat():
+            print("bad_args: 新的复核日必须晚于今天（%s）—— 就地归零 = 变相 drop，"
+                  "那种意图请用 `drop --why`" % _today(), file=sys.stderr)
+            return 2
+        why = (getattr(a, "why", "") or "").strip()
+        if len(why) < 10:
+            print("bad_args: review 必须给 --why（≥10 字：为什么定这个复核日、到日子该看什么）",
+                  file=sys.stderr)
+            return 2
+        old = str(hit.get("review_by") or "")
+        by = (getattr(a, "by", "") or "").strip() or _whoami()
+        hit["review_by"] = rb
+        hit["note"] = ("[复核日 %s 由 %s 设定] 原 %s → %s；%s"
+                       % (_today().isoformat(), by, old or "(缺)", rb, why))[:400]
+        ledger_save(root, items)
+        ledger_render(root, items)
+        if getattr(a, "json", False):
+            _env("复盘 台账 review", True, hit)
+        else:
+            print("%s 复核日 → %s（原 %s，%s）" % (tid, rb, old or "(缺)", by))
+        return 0
     if act in ("block", "kind", "reaffirm"):
         tid = getattr(a, "id", "") or ""
         hit = next((x for x in items if x.get("id") == tid), None)
@@ -2575,6 +2634,20 @@ def check_closeout(items: list, today=None) -> dict:
         elif st == "open" and old:
             warns.append("%s（%s 登记，跨天未闭环）%s" % (x.get("id"), d, (x.get("title") or "")[:40]))
     return {"reds": reds, "warns": warns}
+
+
+def _whoami() -> str:
+    """执行者标识 —— `台账 review` 的 note 要记"**谁**定的复核日"（2026-11-06）。
+
+    优先环境变量（Agent 会话可注入），否则本机 `用户@主机`。
+    为什么不留空：`note` 只写"复核日 → 日期"的话，事后没人知道该找谁问"为什么定这天"。
+    """
+    for _k in ("ADATA_AGENT", "DSH_AGENT_NAME", "DSH_AGENT"):
+        _v = (os.environ.get(_k) or "").strip()
+        if _v:
+            return _v
+    return "%s@%s" % (os.environ.get("USERNAME") or os.environ.get("USER") or "?",
+                      os.environ.get("COMPUTERNAME") or "?")
 
 
 def _review_by_of(a, d: str) -> str:
@@ -3636,6 +3709,43 @@ def self_test() -> tuple:
         chk("㉗ 对 open 项再 reopen 必须拒（只能从 blocked 回，不许洗状态）",
             cmd_台账(_lroot, argparse.Namespace(action="reopen", id="IMP-19000102-80",
                                                why="再开一次试试看能不能过", json=False)) == 1)
+        # ⑭f `台账 review`（2026-11-06 新增）：给 open|blocked 项**定/改复核日**。
+        #    为什么要有它（现场，不是设想）：2026-11-06 03:0x 要给 7 条 blocked 项补复核日，
+        #    三条老路**全被拒**（reaffirm 只收 open / block 不吃 review_by / drop 只收 open 且改状态）
+        #    ⇒ 只剩"手改 改进台账.jsonl"= 绕过唯一写者（连 ㉕ 的并发合并也绕过）。
+        #    下面 5 例 = 3 条负例（缺理由 / 日期 ≤ 今天 / 日期格式非法）+ 1 条终态负例 + 1 条正例。
+        _rvb = (_today() + timedelta(days=14)).isoformat()
+        _rv = _lrow("IMP-19000102-90", "卡外部、要补复核日的一项")
+        _rv.update(status="blocked", note="卡外部：等 X；触发条件=Y 达成")
+        _dn = _lrow("IMP-19000102-91", "已经 dropped 的一项")
+        _dn.update(status="dropped", note="明确不做")
+        _lp2.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in (_rv, _dn)) + "\n",
+                        encoding="utf-8")
+        chk("⑭f review 缺 --why（<10 字）必须拒（不许无理由定复核日）",
+            cmd_台账(_lroot, argparse.Namespace(action="review", id="IMP-19000102-90",
+                                               review_by=_rvb, why="以后再", json=False)) == 2)
+        chk("⑭f review 复核日 ≤ 今天必须拒（就地归零 = 变相 drop）",
+            cmd_台账(_lroot, argparse.Namespace(action="review", id="IMP-19000102-90",
+                                               review_by=_today().isoformat(),
+                                               why="理由够十个字了吧再见", json=False)) == 2)
+        chk("⑭f review 复核日格式非法必须拒（不许写 2026/12/01 这种）",
+            cmd_台账(_lroot, argparse.Namespace(action="review", id="IMP-19000102-90",
+                                               review_by="2026/12/01",
+                                               why="理由够十个字了吧再见", json=False)) == 2)
+        chk("⑭f review 对 dropped 必须 rejected（终态不许翻案，rc=1）",
+            cmd_台账(_lroot, argparse.Namespace(action="review", id="IMP-19000102-91",
+                                               review_by=_rvb,
+                                               why="理由够十个字了吧再见", json=False)) == 1)
+        _rc_rv = cmd_台账(_lroot, argparse.Namespace(
+            action="review", id="IMP-19000102-90", review_by=_rvb, by="夹具",
+            why="blocked 项补复核日：严重度 mid，等外部条件，到日子只看触发条件", json=False))
+        _it_rv, _ = ledger_load(_lroot)
+        _hit_rv = next((x for x in _it_rv if x["id"] == "IMP-19000102-90"), {})
+        chk("⑭f review 正例：blocked 项复核日写入 + note 留痕（谁/何时/原值）+ 状态仍 blocked",
+            _rc_rv == 0 and _hit_rv.get("review_by") == _rvb
+            and _hit_rv.get("status") == "blocked"
+            and "复核日" in (_hit_rv.get("note") or "") and "夹具" in (_hit_rv.get("note") or ""),
+            str(_hit_rv)[:200])
 
         it3, _ = ledger_load(root)
         ap = [x for x in it3 if x.get("title") == "已批的活"]
@@ -4650,6 +4760,16 @@ def main() -> int:
                         help="blocked → open（**触发条件已达成**才能回到待办：卡外部时用 block，条件到了用它）")
     q.add_argument("--id", required=True)
     q.add_argument("--why", required=True, help="达成的是哪个触发条件 + 证据（≥10 字）")
+    q.add_argument("--json", action="store_true")
+    q = nest.add_parser("review",
+                        help="定/改**复核日**（只收 open|blocked；必须晚于今天 + 写理由；"
+                             "不产生顺延语义、不计 reaffirm_n）")
+    q.add_argument("--id", required=True)
+    q.add_argument("--review-by", dest="review_by", required=True)
+    q.add_argument("--why", required=True,
+                   help="为什么定这个复核日、到日子该看什么（≥10 字）")
+    q.add_argument("--by", default="",
+                   help="执行者标识（缺省 = 环境变量 ADATA_AGENT / DSH_AGENT_NAME，否则 用户@主机）")
     q.add_argument("--json", action="store_true")
     q = nest.add_parser("close")
     q.add_argument("--id", required=True)

@@ -430,6 +430,27 @@ def per_q(stats: dict) -> tuple:
 
 
 # ---------------------------------------------------------------- 正文层
+def _pypdf_extract(pdf_bytes: bytes) -> tuple:
+    """pypdf 抽取（**独立第二引擎**）→ `(正文, 页数)`。"""
+    import io
+
+    from pypdf import PdfReader
+    rd = PdfReader(io.BytesIO(pdf_bytes))
+    parts = [pg.extract_text() or "" for pg in rd.pages]
+    return "\n\n".join(parts), len(parts)
+
+
+def pdf_to_text_alt(pdf_bytes: bytes) -> tuple:
+    """**第二引擎**（pypdf）单独抽一遍 → `(正文, 页数)`。R9b 用它复核"是不是真没有正文"。
+
+    🔴 2026-11-07（R9b 误红归因）：`pdf_to_text` 的 pypdf 分支**只在 pdfium 抛异常时**才走 ——
+    pdfium 若"能开、但一个字都抽不出来"（嵌入字体无 ToUnicode / 字体残缺），落地会把正文
+    记成 `empty`，而没有任何人复核过"换个引擎是不是就有了"。R9b 现在两个互不依赖的引擎
+    各抽一遍：**两边都抽不到**才算"真没有正文"。
+    """
+    return _pypdf_extract(pdf_bytes)
+
+
 def pdf_to_text(pdf_bytes: bytes) -> tuple:
     """PDF → (正文, 页数, 引擎)。pdfium 优先，失败回落 pypdf（**回落也留痕**）。"""
     engine = "pdfium"
@@ -448,12 +469,8 @@ def pdf_to_text(pdf_bytes: bytes) -> tuple:
         return "\n\n".join(parts), n, engine
     except Exception:                                             # noqa: BLE001
         engine = "pypdf(回落)"
-        import io
-
-        from pypdf import PdfReader
-        rd = PdfReader(io.BytesIO(pdf_bytes))
-        parts = [pg.extract_text() or "" for pg in rd.pages]
-        return "\n\n".join(parts), len(parts), engine
+        text, n = _pypdf_extract(pdf_bytes)
+        return text, n, engine
 
 
 class PdfGone(RuntimeError):
@@ -624,7 +641,7 @@ def do_markdown(con, days: list, scope: str, force: bool, limit: int, keep_pdf: 
                 # ⇒ 一篇正文永久缺 + 整条研报链连续 8 轮 FAIL（见 `研报规则.looks_like_text_page`）。
                 try:
                     body = R.normalize_text(R.text_page_to_md(e.content))
-                    empty = len(body) < 50
+                    empty, _bc, _why = R.judge_body(body)     # 门槛唯一来源（研报规则.judge_body）
                     if empty:
                         body = ""
                     _enc = R.decode_text_page(e.content, limit=R.TEXT_PAGE_HEAD)[1]
@@ -645,7 +662,7 @@ def do_markdown(con, days: list, scope: str, force: bool, limit: int, keep_pdf: 
                 # 源侧 DOCX（2026-10-19 实测又一形态）：同样"正文拿得到、只是不是 PDF"。
                 try:
                     body = R.normalize_text(R.docx_to_text(e.content))
-                    empty = len(body) < 50
+                    empty, _bc, _why = R.judge_body(body)     # 门槛唯一来源（研报规则.judge_body）
                     if empty:
                         body = ""
                     path, nbytes, sha = R.write_md(day, r, body, "docx", empty=empty)
@@ -669,7 +686,9 @@ def do_markdown(con, days: list, scope: str, force: bool, limit: int, keep_pdf: 
             try:
                 text, pages, engine = pdf_to_text(body_bytes)
                 body = R.normalize_text(text)
-                empty = len(body) < 50
+                # 门槛唯一来源 = `研报规则.judge_body`（质检 R9b 复核用的是**同一个函数**，
+                # 2026-11-07：两处各写一遍 + 口径不等价 ⇒ 扫描件被判"正文被静默丢了"）
+                empty, _bc, _why = R.judge_body(body)
                 if empty:
                     body = ""
                 path, nbytes, sha = R.write_md(day, r, body, engine, empty=empty)

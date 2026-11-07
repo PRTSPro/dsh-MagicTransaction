@@ -58,14 +58,14 @@ BOARD = pathlib.Path(os.environ.get("USERPROFILE", "")) / ".dsh" / "task-board" 
 #: 锚点按老板要求**精确到整词**（不做模糊匹配，防以后又被新名字绕过）。
 #: ⚠️ 10:00 早晨卡（`数据层早晨批次检查（幕僚轮）`）**暂不纳入**：它的 prompt 写的是「待拍板」
 #: 而非「待拍板清单」，纳入会误红；等 prompt 措辞统一后再加（老板 2026-11-04 定）。
-NIGHT_CARDS = ("数据层夜间运维检查（幕僚轮）", "A-data 每日复盘")
+NIGHT_CARDS = ("数据层夜间运维检查（幕僚轮）", "系统复盘（幕僚轮）")
 
 #: 夜间任务的**任务书正本**（2026-10-30 起：DSH schedule 的 prompt 只放骨架 + 指向这里）。
 #: 判据 ④d 核它们存在且含关键段 —— 改口径只改这些文件（看板卡的 prompt 已冻结，
 #: schedule 的 prompt 也不必因口径变化而改），这是"搬回 schedule"的主要收益。
 NIGHT_DOCS = {
     "数据层夜间运维检查（幕僚轮）": ROOT / ".agents" / "prompts" / "每日质检_0210.md",
-    "A-data 每日复盘": ROOT / ".agents" / "prompts" / "每日复盘_0300.md",
+    "系统复盘（幕僚轮）": ROOT / ".agents" / "prompts" / "每日复盘_0300.md",
 }
 
 #: 🔴 ④d **每份正本的必含词**（2026-11-03 幕僚化改造：判据口径随岗位变，**不是放宽**）。
@@ -80,7 +80,7 @@ NIGHT_DOCS = {
 #: 是**更严**（多了"派单"这一条，且不许自走红线）。删掉任一词 ⇒ 判红（见自检 ㉘/㉘-4）。
 NIGHT_DOCS_WORDS = {
     "数据层夜间运维检查（幕僚轮）": ("待拍板清单", "幕僚", "派单"),
-    "A-data 每日复盘": ("夜间自主授权", "待拍板清单"),
+    "系统复盘（幕僚轮）": ("幕僚", "派单", "待拍板清单"),
 }
 
 #: ④d-2 **任务书正本逐份必含词**（2026-11-03 加，判据变严）。
@@ -98,7 +98,7 @@ NIGHT_DOCS_WORDS = {
 #: DSH 插件 12 条）⇒ 补两个锚词：`runs.jsonl`（插件运行账本）与 `报告_每日质检`（报告落盘口径）。
 #: 删掉 ⓪ 段 ⇒ 判据红（迁移后最该看的东西又没人看了）。
 NIGHT_DOCS_REQUIRED = {
-    "A-data 每日复盘": ("报告_每日质检", "并发写者"),
+    "系统复盘（幕僚轮）": ("报告_每日质检", "并发写者"),
     "数据层夜间运维检查（幕僚轮）": ("runs.jsonl", "报告_每日质检"),
 }
 
@@ -124,36 +124,54 @@ def morning_doc_missing(text: str) -> list:
     return [kw for kw in MORNING_DOC_WORDS if kw not in (text or "")]
 
 #: 每日质检报告的落盘目录 —— 判据 ⑩ 读它（02:10 那轮**唯一的可验收产物**）
+#: 🔴 2026-11-04（老板令「最终验收报告要放在固定地方，工作区新开两个栏目」）：
+#: **新报告一律进 `工作区\数据运维\<YYYYMMDD>\验收报告.md`**（10:00 早晨轮 = `验收报告_早晨.md`）；
+#: 旧目录 `工作区\日更自动化_20261009\`（`报告_每日质检_<D>.md`）**保留作历史、不搬不改名**。
+#: ⑩ 两处都认（新栏目优先），否则搬家当晚会假红。
+REPORT_DIR_NEW = ROOT / "工作区" / "数据运维"
 REPORT_DIR = ROOT / "工作区" / "日更自动化_20261009"
+
+#: 新栏目验收报告的**必含五段**（口径正本 = `工作区\数据运维\README.md`）
+REPORT_SECTIONS_NEW = ("结论", "判据数字", "派了什么", "未验证", "下一步")
 
 
 def latest_report() -> tuple:
-    """最新一份 02:10 轮报告 → (日期串, 全文)；没有 ⇒ ("", "")。
+    r"""最新一份 02:10/10:00 轮报告 → (日期串, 全文, 载体)；没有 ⇒ ("", "", "")。
 
-    🔴 2026-11-03（幕僚化改造）：02:10 轮改成**幕僚版**后，报告文件名按老板要求加 `_夜` 后缀
-    （与 10:00 早晨轮 `报告_每日运维_<日期>.md` 区分）⇒ 正则必须同时认
-    `报告_每日质检_<YYYYMMDD>.md`（历史 15 份）与 `报告_每日质检_<YYYYMMDD>_夜.md`（新口径）。
-    只认旧名 ⇒ 判据 ⑩ 会把"新口径照做了"误报成"02:10 没交付"（假红）；
-    只认新名 ⇒ 把历史报告全判丢（假红）。同名日期两者并存时取**修改时间更晚**的那份。
+    🔴 2026-11-04（幕僚化 + 固定归档栏目）：判定顺序 = **新栏目优先，旧目录兜底**。
+    新栏目：`工作区\数据运维\<YYYYMMDD>\验收报告.md`（02:10）/ `验收报告_早晨.md`（10:00）；
+    旧目录：`报告_每日质检_<YYYYMMDD>[_夜].md`（2026-11-03 起的幕僚版命名）+ `报告_每日质检_<YYYYMMDD>.md`（历史 15 份）。
+    只认一边都会假红：只认新 ⇒ 搬家当晚会红；只认旧 ⇒ 新口径永远"没交付"。
     """
-    if not REPORT_DIR.exists():
-        return "", ""
-    best, txt, best_mtime = "", "", -1.0
-    for p in REPORT_DIR.glob("报告_每日质检_*.md"):
-        m = re.fullmatch(r"报告_每日质检_(\d{8})(?:_夜)?\.md", p.name)
-        if not m:
-            continue
+    best, txt, kind, best_mtime = "", "", "", -1.0
+
+    def _take(day: str, path, kind_name: str) -> None:
+        nonlocal best, txt, kind, best_mtime
         try:
-            mt = p.stat().st_mtime
+            mt = path.stat().st_mtime
         except OSError:
             mt = 0.0
-        if m.group(1) > best or (m.group(1) == best and mt > best_mtime):
-            best, best_mtime = m.group(1), mt
-            txt = p.read_text(encoding="utf-8", errors="replace")
-    return best, txt
+        if day > best or (day == best and mt > best_mtime):
+            best, kind, best_mtime = day, kind_name, mt
+            txt = path.read_text(encoding="utf-8", errors="replace")
+
+    if REPORT_DIR_NEW.exists():
+        for d in REPORT_DIR_NEW.iterdir():
+            if not d.is_dir() or not re.fullmatch(r"\d{8}", d.name):
+                continue
+            for name in ("验收报告.md", "验收报告_早晨.md"):
+                p = d / name
+                if p.is_file():
+                    _take(d.name, p, "new")
+    if REPORT_DIR.exists():
+        for p in REPORT_DIR.glob("报告_每日质检_*.md"):
+            m = re.fullmatch(r"报告_每日质检_(\d{8})(?:_夜)?\.md", p.name)
+            if m:
+                _take(m.group(1), p, "old")
+    return best, txt, kind
 
 
-def judge_report_shape(txt: str) -> list:
+def judge_report_shape(txt: str, kind: str = "old") -> list:
     r"""质检报告的**交付下限**：→ 缺什么（空列表 = 合格）。纯函数，`--self-test` 覆盖。
 
     为什么需要（2026-10-30 复盘实测）：门禁「日更载体」只核"任务是否挂着"，
@@ -163,9 +181,22 @@ def judge_report_shape(txt: str) -> list:
 
     这里只卡**结构下限**（有这几节、③ 不是一句话、未验证项非空），**不判内容对错**：
     语义对不对仍由人/Agent 判；判据只保证"**没写就不算交付**"，防它静默退化成打卡。
+
+    🔴 2026-11-04：**按载体分两套下限** ——
+      · `kind="new"`（`工作区\数据运维\<D>\验收报告.md`，老板要的固定归档）⇒ 卡**五段**
+        （结论 / 判据数字 / 派了什么 / 未验证 / 下一步，正本 = `工作区\数据运维\README.md`）+ ≥600 字；
+      · `kind="old"`（历史 `报告_每日质检_*.md`）⇒ 保持原口径（主动筛查段 ≥800 字 + 加密段）。
+    两套都不许"写几个字交差"；换载体不改强度（新的五段是**更贴近老板**的等价约束，不是放宽）。
     """
     t = txt or ""
     miss: list = []
+    if kind == "new":
+        if len(t) < 600:
+            miss.append("验收报告过短（%d 字 < 600）" % len(t))
+        for sec in REPORT_SECTIONS_NEW:
+            if sec not in t:
+                miss.append("缺「%s」段" % sec)
+        return miss
     if len(t) < 1500:
         miss.append("报告过短（%d 字 < 1500）" % len(t))
     if "主动筛查" not in t:
@@ -267,7 +298,7 @@ EXPECT_TASKS = [
     #    `报告\复盘\`，补拉写原始层/lake ⇒ 不冲突；但**大型日**的会话若要在里面跑
     #    `门禁 --fast`，先看 `内存守卫.py --check`，别与补拉抢内存）。
     #    它与 23:00 质检**不是重复**：质检判"数据/系统对不对"，复盘判"这一天干了什么、缺什么"。
-    ("A-data 每日复盘", "0 3 * * *"),
+    ("系统复盘（幕僚轮）", "0 3 * * *"),
 ]
 
 #: **Windows 计划任务**（机械式更新的载体）—— 2026-10-14 老板定"机械式下沉 Windows"。
@@ -405,7 +436,7 @@ TASK_REQUIRED: dict[str, list[str]] = {
     #     （老板 2026-10-17 的核心要求：读会话原文、结合子代理回复与缺陷单做当日收尾）；
     #   · `会话阅读` = 判断篇的必填节（老板原话「你不读有个屁用啊」⇒ 判据 `check_reading`）。
     #   删掉任一即 ④ 判红 —— 防"提示词被改瘦 ⇒ 链路退化成只跑数据"。
-    "A-data 每日复盘": ["scripts\\v2\\复盘.py", "报告\\复盘", "会话收尾", "会话阅读"],
+    "系统复盘（幕僚轮）": ["scripts\\v2\\复盘.py", "报告\\复盘", "会话收尾", "会话阅读"],
 }
 
 
@@ -1012,11 +1043,11 @@ def self_test() -> int:
     #   现场：两轮夜间自动化互不读对方产物（IMP-20261102-16），且本轮 03:00 开工时 02:10 轮
     #   还在跑。两词被删 ⇒ 口径回到"各干各的"，判据必须能红。
     ck("㉘ 复盘正本缺「报告_每日质检」⇒ 判红（交接上轮没有载体）",
-       night_doc_missing("并发写者", "A-data 每日复盘") == ["报告_每日质检"])
+       night_doc_missing("并发写者", "系统复盘（幕僚轮）") == ["报告_每日质检"])
     ck("㉘-2 缺「并发写者」⇒ 判红",
-       night_doc_missing("报告_每日质检", "A-data 每日复盘") == ["并发写者"])
+       night_doc_missing("报告_每日质检", "系统复盘（幕僚轮）") == ["并发写者"])
     ck("㉘-3 两词齐 ⇒ 合格",
-       night_doc_missing("报告_每日质检 并发写者", "A-data 每日复盘") == [])
+       night_doc_missing("报告_每日质检 并发写者", "系统复盘（幕僚轮）") == [])
     # 🔴 2026-11-03 晚（幕僚化）：质检正本从 dev 版换成 staff 版 ⇒ ④d 的必含词随之换成岗位词，
     #   ④d-2 新增两个锚词（`runs.jsonl` = 插件运行账本；`报告_每日质检` = 报告落盘口径）。
     #   负例必须能红：删掉「幕僚」/「派单」/`runs.jsonl` 任一 ⇒ 判据要报出来（不是放宽，是换口径 + 变严）。
@@ -1024,9 +1055,9 @@ def self_test() -> int:
        night_doc_words_missing("待拍板清单", "数据层夜间运维检查（幕僚轮）") == ["幕僚", "派单"])
     ck("㉘-5 质检正本缺 ⓪ 插件调度段（`runs.jsonl`）⇒ 判红（迁移后最该看的没人看）",
        night_doc_missing("报告_每日质检", "数据层夜间运维检查（幕僚轮）") == ["runs.jsonl"])
-    ck("㉘-6 质检正本三词齐 ⇒ 合格；复盘仍要「夜间自主授权」（dev 轮次口径没变）",
+    ck("㉘-6 质检正本三词齐 ⇒ 合格；复盘（**2026-11-04 起也改幕僚版**）同样要「幕僚」「派单」",
        night_doc_words_missing("待拍板清单 幕僚 派单", "数据层夜间运维检查（幕僚轮）") == []
-       and night_doc_words_missing("待拍板清单", "A-data 每日复盘") == ["夜间自主授权"])
+       and night_doc_words_missing("待拍板清单", "系统复盘（幕僚轮）") == ["幕僚", "派单"])
     # ㉘-7（2026-11-03 晚）：④f 早晨运维正本 —— 缺任一条任务名 ⇒ 判红（早晨那轮会漏看某条）。
     ck("㉘-7 早晨正本缺 `crypto-batch` / `pools` ⇒ 判红（漏看任务 = 早晨这轮白开）",
        morning_doc_missing("幕僚 派单 runs.jsonl rawbackfill") == ["crypto-batch", "pools"])
@@ -1272,18 +1303,27 @@ def main() -> int:
     info["prompt_ref_missing"] = sorted(set(ref_missing))
 
     # ⑤b-2 独立任务的**内容点名**（2026-10-13 加）：任务挂着、提示词里却没点名关键脚本
-    #      ⇒ "任务在、内容空转"（与 ⑤b 同性质）。现只登记期货域日更这一条。
+    #      ⇒ "任务在、内容空转"（与 ⑤b 同性质）。
+    # 🔴 2026-11-04（幕僚化改造）：夜间卡的 schedule `prompt` 只放**骨架 + 指向正本**（2026-10-30 起的设计），
+    #    细则在 `.agents\prompts\*.md` ⇒ 内容点名必须对 **prompt + 对应正本** 的合并文本做，
+    #    否则"骨架不含细节"会被误判成"内容空转"（假红）。**强度不变**：两处都没有 ⇒ 照样红。
     task_missing: list[str] = []
     for name, kws in TASK_REQUIRED.items():
         hit = [t for t in tasks if t.get("title", "").startswith(name)]
         if not hit:
             continue                      # 任务缺失已由 ④ 报，这里不重复
         pr = hit[0].get("prompt", "")
+        _doc = NIGHT_DOCS.get(name)
+        if _doc is not None:
+            try:
+                pr = pr + "\n" + _doc.read_text(encoding="utf-8")
+            except OSError:
+                pass                      # 正本读不到已由 ④d 报，这里不重复
         for kw in kws:
             if kw not in pr and (kw.endswith(".py") and kw[:-3] in pr):
                 continue
             if kw not in pr:
-                task_missing.append(f"{name} 提示未点名 `{kw}`")
+                task_missing.append(f"{name} 提示/正本未点名 `{kw}`")
     if task_missing:
         fails.append("⑤b-2 独立任务提示缺关键脚本：" + "；".join(task_missing))
     info["task_required_missing"] = task_missing
@@ -1556,23 +1596,25 @@ def main() -> int:
     #    为什么：那份报告是 02:10 轮次唯一可验收的产物，而此前**没有任何判据读它** ⇒
     #    ③ 主动筛查 / ⑤ 加密写"无异常"也能交差（15 份实测 ③ 段 203~8,996 字、⑤ 有 4 份缺失）。
     #    这里只卡"有没有写够"，不判"写得对不对"—— 后者仍由人/Agent 判，判据不越位。
-    _rd, _rt = latest_report()
-    _rpt_info: dict = {"date": _rd, "age_days": None, "shape_missing": []}
+    _rd, _rt, _rkind = latest_report()
+    _rpt_info: dict = {"date": _rd, "age_days": None, "shape_missing": [], "carrier": _rkind}
     if not _rd:
-        fails.append("⑩ 找不到 `工作区\\%s\\报告_每日质检_*.md` —— 02:10 那轮的交付物不在，"
-                     "无法证明 ③ 主动筛查 / ⑤ 加密 做过" % REPORT_DIR.name)
+        fails.append("⑩ 找不到验收报告：`工作区\\%s\\<YYYYMMDD>\\验收报告.md`（2026-11-04 起的新栏目）"
+                     "或历史 `工作区\\%s\\报告_每日质检_*.md` —— 02:10/10:00 那轮的交付物不在，"
+                     "无法证明 ③ 主动筛查 / ⑤ 加密 / 五段 做过"
+                     % (REPORT_DIR_NEW.name, REPORT_DIR.name))
     else:
         from datetime import date as _date, datetime as _dt
         try:
             _age = (_date.today() - _dt.strptime(_rd, "%Y%m%d").date()).days
         except ValueError:
             _age = 999
-        _rmiss = judge_report_shape(_rt)
-        _rpt_info = {"date": _rd, "age_days": _age, "shape_missing": _rmiss}
+        _rmiss = judge_report_shape(_rt, _rkind)
+        _rpt_info = {"date": _rd, "age_days": _age, "shape_missing": _rmiss, "carrier": _rkind}
         if _age > 3:
-            fails.append("⑩ 最新质检报告 %s 已 %d 天未更新（02:10 那轮没交付）" % (_rd, _age))
+            fails.append("⑩ 最新验收报告 %s 已 %d 天未更新（02:10/10:00 那轮没交付）" % (_rd, _age))
         if _rmiss:
-            fails.append("⑩ 最新质检报告 %s 缺交付下限：%s" % (_rd, "；".join(_rmiss)))
+            fails.append("⑩ 最新验收报告 %s（载体=%s）缺交付下限：%s" % (_rd, _rkind, "；".join(_rmiss)))
     info["latest_report"] = _rpt_info
 
     # ⑪ **文档任务登记表 ↔ tasks.json 双向一致**（2026-11-04 加，DEF-20261103-10 验收 ③）

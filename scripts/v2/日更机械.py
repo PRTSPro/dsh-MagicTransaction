@@ -354,7 +354,9 @@ def lockfile_holders(exclude_key: str) -> list:
 #
 #   时间            载体   任务                phase          内容
 #   ─────────────  ─────  ─────────────────  ─────────────  ────────────────────────────
-#   每 30 分钟       Win    A-data review ingest  —            回看归档（既有）
+#   每 30 分钟       —      ~~A-data review ingest~~ —           **已取消**（老板 2026-11-03；2026-11-07 起
+#                                                                回看归档 = 本编排器的 ingest 族 **⓪d** 步，
+#                                                                不进 Windows 任务 ⇒ 别往 Windows 回退）
 #   每 60 分钟       Win    A-data backup auto    —            锚点自动备份（既有）
 #   17:00 工作日     Win    A-data 日更机械        main         ①~⑨b：A股/指数/加密/ETF/财务/公告/快照
 #   17:40 工作日     Win    A-data 期货机械        futures      期货日更 → 期货质检 → 原始层质检
@@ -386,8 +388,14 @@ PHASES = ("main", "ingest", "derive", "crypto", "cryptonight", "cryptobatch", "f
 #:   ⚠️ 副作用与取舍：`8c` 失败时 `8d` 因硬依赖 skipped ⇒ ingest 族整轮 FAIL —— 这是**要的**
 #:   （公告日更挂了必须有人看）；旧形态"derive 次日兜底"并未真正兜住什么（8c 失败那天
 #:   派生跑的是旧数据，A5 照样红）。
+#: 🔴 **2026-11-07 加 `0d`（⓪d 会话回看归档）**：O1 台账水位的自动载体。
+#:   `回看.py ingest` 此前**没有自动载体**（30 分钟任务 2026-11-03 被老板取消、文档说的
+#:   「日更 ⓪d」代码里不存在）⇒ `日志质检.py` O1 一路红到 47.5h。它只写会话归档 + 日志水位
+#:   （不碰 lake）⇒ 归 **`derive` 族**：那是**每日 7/7** 的族（01:30 / 18:30），
+#:   而 `ingest` 族只在**工作日 17:00** 跑 ⇒ 挂 ingest 的话每个周末都有 72h 断采、O1 必红
+#:   （实测周末确有会话活动；详见 `steps` 表里该步上方的三条依据）。与 `main` 同投影 ⇒ 自检 ③c 仍成立。
 _INGEST_IDS = ("0", "1", "2", "3", "3g", "6", "6c", "6d", "8a", "8c", "8d", "8f")
-_DERIVE_IDS = ("0", "4", "5", "5g", "7", "7b", "7g", "8b", "8e", "9", "9b")
+_DERIVE_IDS = ("0", "0d", "4", "5", "5g", "7", "7b", "7g", "8b", "8e", "9", "9b")
 
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
@@ -509,6 +517,91 @@ def other_writer_running() -> list[tuple[int, str]]:
         if h:
             hits.append((pid, h))
     return sorted(set(hits))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 全仓 basename 索引（自检 ① 用）—— **必须剪掉 junction / reparse point**
+# 2026-11-06（b4 两红归因，Lead 批准「修 bug + 更严」，不是放宽）
+#
+# 为什么（实测，不是理论）：①步只用这个索引回答"并发守卫名单里的脚本都在盘上吗"。
+# 旧实现 `os.walk(ROOT)` 会**穿过工作区的 260 个 junction** 进 `G:\A-data_archive`（**机械盘**）：
+# 全仓 431,992 个文件里 **46,731 个文件 / 15,919 个目录其实在机械盘上**
+# （工作区含 junction = 61,883 文件 / 1.51s；排除后 = 15,152 文件 / 0.15s）⇒ 单这一项 **41.38s**，
+# 而且**冷热差 3.0x**（同一次 walk 35.20s 冷 → 11.80s 热）⇒ 一台机器忙一点就撞穿本聚合器的
+# 300s 单目标超时（2026-11-06 04:09 实测 rc=124，`工作区\数据运维\20261106\b4两红归因.md`）。
+# 剪掉之后：walk **13.62s（-67%）**、自检 **98.33s → 83.33s**，① 判据结果**不变**
+# （WRITERS 的 11 个 .py 全在 `scripts\v2\落地\` 实目录里）。也符合 AGENTS「扫工作区先排除 junction」。
+# 🔴 方向是**更严**：存档里若留着一份同名旧副本，旧实现会让"已删掉的写方"看起来还在（假 PASS）；
+#    剪掉后骗不过去。判据 = `--self-test` ①b（夹具：junction 里的幽灵写方必须看不见）
+#    + ①c（真仓：walk 的跳过数与工作区独立计数对得上）。
+# ══════════════════════════════════════════════════════════════════════════════
+def is_reparse_point(p: str) -> bool:
+    """`p` 是否 reparse point（junction / symlink）。
+
+    ⚠️ **junction 不算 symlink**：`os.path.islink()` 只认 `IO_REPARSE_TAG_SYMLINK`，而工作区那
+    260 个是 `IO_REPARSE_TAG_MOUNT_POINT`（`st_reparse_tag = 0xa0000003`）⇒ 只看 islink 的话
+    `os.walk(followlinks=False)` 照样会走进去（2026-11-06 实测）。必须看 `st_reparse_tag`。
+    """
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_reparse_tag", 0)) or os.path.islink(p)
+
+
+def walk_basenames(top, *, skip_reparse: bool = True, scan=None,
+                   is_reparse=None) -> tuple[set, int]:
+    """一次遍历建 `normcase(basename)` 索引 → `(names, skipped_reparse_dirs)`。
+
+    `scan` / `is_reparse` 只为自检注入夹具（产线留空 ⇒ 走 `os.walk` + 真判定）。
+    剪枝写法是 `dn[:] = keep`（**就地改 dirnames** ⇒ `os.walk` 不下钻），不是"过滤结果"。
+    """
+    scan = scan or os.walk
+    _rep = is_reparse or is_reparse_point
+    names: set = set()
+    skipped = 0
+    for dp, dn, fn in scan(str(top)):
+        if skip_reparse:
+            keep = []
+            for d in dn:
+                if _rep(os.path.join(dp, d)):
+                    skipped += 1          # 计到就剪掉：**不下钻**（存档/快照不参与判据）
+                else:
+                    keep.append(d)
+            dn[:] = keep
+        for f in fn:
+            names.add(os.path.normcase(f))
+    return names, skipped
+
+
+def count_reparse_dirs(top, depth: int = 1) -> int:
+    """**独立实现**（自己 scandir、不剪枝）数 `top` 下 `depth` 层内的 reparse 目录。
+
+    只给自检 ①c 做旁证：剪枝被删 ⇒ `walk_basenames` 的 `skipped` 会归零而这里仍 >0 ⇒ 判红。
+    计到就不再下钻（与剪枝口径一致，避免把 junction 里面的东西算进来）。
+    """
+    n, frontier = 0, [str(top)]
+    for _ in range(max(0, depth)):
+        nxt = []
+        for d in frontier:
+            try:
+                it = os.scandir(d)
+            except OSError:
+                continue
+            with it:
+                for e in it:
+                    try:
+                        if not e.is_dir(follow_symlinks=False):
+                            continue
+                        st = e.stat(follow_symlinks=False)
+                        if getattr(st, "st_reparse_tag", 0) or e.is_symlink():
+                            n += 1
+                        else:
+                            nxt.append(e.path)
+                    except OSError:
+                        continue
+        frontier = nxt
+    return n
 
 
 def writer_hit(cmd: str) -> str | None:
@@ -2371,65 +2464,182 @@ def crypto_batch_day(*, now_utc=None, lag_days: int = 1) -> str:
 CRYPTO_BATCH_TRY = ROOT / "_state" / "日更" / "加密批处理_尝试.json"
 #: 闸参数（**改这两个数 = 改行为**，改前先想清楚）
 CRYPTO_BATCH_START_HM = (8, 15)      # 北京时点：UTC 日刚收线（08:00）后再等 15 分钟
-CRYPTO_BATCH_MIN_SYMBOLS = 500       # 库里该日 kline/1h 标的数 ≥ 它 ⇒ 认为"已齐，不必再跑"
+CRYPTO_BATCH_MIN_SYMBOLS = 500       # 库里该日 kline/1h 标的数 ≥ 它 ⇒ 该日"已齐"（≠ b5 跑完了）
 CRYPTO_BATCH_MAX_TRY = 6             # 同一天最多试 6 次（≈ 6 小时窗口），超了等下一天/人工
+#: 🔴 2026-11-05（b5 积压盲区 DEF-20261105-01）：**b5 独立补跑通道**每天的次数上限。
+#:   `2` = 11:15 / 15:15 两条带闸重试各一次（本仓现有的两条重试触发器，见 `日更编排.md`）。
+#:   **不烧** `CRYPTO_BATCH_MAX_TRY`：那是"整日全档取数"的额度（一轮 ~70 分钟、6000s 级），
+#:   而 b5 只补归档源（~35 分钟、2100s 级）；混用一本账会让"便宜的重试"把"贵的那一轮"挤掉。
+CRYPTO_B5_MAX_TRY = 2
+#: b5 积压**探测**的超时（`加密归档源.py --dry-run --json` 实测 2.3s，只读、不联网；给足余量）
+CRYPTO_B5_PROBE_TIMEOUT = 300
 
 
-def crypto_batch_gate(*, now=None, day: str | None = None,
-                      commit: bool = False) -> tuple[bool, str]:
-    """**加密批处理闸**（2026-10-31 老板令）：每小时被计划任务唤醒，只有"该跑"时才真跑。
+def crypto_b5_backlog(data: dict) -> dict:
+    """从 `加密归档源.py --dry-run --json` 的 envelope `data` 算出 b5 的**待办单元数**（纯函数）。
 
-    三道闸（全部通过才开）：
+    单元口径（与 b5 的 `--limit` 同粒度：**一个单元 = 一个归档 zip**）：
+      · `metrics`   —— `(符号, 日)`：dry-run 的 `plan_units`
+      · `funding`   —— `(符号, 月)`：dry-run 的 `plan_units`
+      · `mark_price` —— `(符号, 月)`：dry-run 的 `plan_units`（历史键 `plan_pairs`，同值）
+
+    ⚠️ 三个 `plan_*` 由 `加密归档源.py` 的 dry-run 分支产出 —— 它算的就是 **b5 真跑时会做的事**
+    （同一段规划代码，只是不下载不写库）⇒ 本函数不另立一套待办口径。
+    ⚠️ **缺键 ⇒ 记 0**（不是 `None`/无穷大）：宁可漏开一次闸，也不许凭"读不懂"就无界重跑。
+    """
+    ds = (data or {}).get("datasets") or {}
+    per = {}
+    for name in ("metrics", "funding", "mark_price"):
+        agg = ds.get(name) or {}
+        v = agg.get("plan_units")
+        if v is None:
+            v = agg.get("plan_pairs")                        # 兼容旧 envelope
+        per[name] = int(v or 0)
+    return {"per": per, "total": sum(per.values())}
+
+
+def crypto_b5_probe(*, timeout: int = CRYPTO_B5_PROBE_TIMEOUT) -> tuple[int | None, str]:
+    """**实测** b5 还剩多少待办（只读：`加密归档源.py --dry-run --json` 不联网、不写库、不写原始层）。
+
+    → `(待办单元数, 说明)`；`None` = **探测本身失败**（不静默当 0：调用方据此 fail-open 到跑 b5，
+    而"无待办时跑 b5"是秒级空跑，代价远小于"积压静默长眠"）。
+    """
+    argv = [PY, str(ROOT / "scripts" / "v2" / "落地" / "加密归档源.py"),
+            "--datasets", "metrics,funding,mark_price", "--dry-run", "--json"]
+    try:
+        cp = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", timeout=timeout)
+    except Exception as e:                                       # noqa: BLE001
+        return None, f"探测失败（{type(e).__name__}: {str(e)[:80]}）"
+    line = ""
+    for _ln in (cp.stdout or "").splitlines()[::-1]:
+        if _ln.strip().startswith("{"):
+            line = _ln.strip()
+            break
+    if not line:
+        _err = ((cp.stderr or "").strip().splitlines() or [""])[-1]
+        return None, f"探测失败（rc={cp.returncode}，stdout 无 envelope；stderr 末行={_err[:80]}）"
+    try:
+        env = json.loads(line)
+    except Exception as e:                                       # noqa: BLE001
+        return None, f"探测失败（envelope 解析：{type(e).__name__}: {str(e)[:60]}）"
+    bl = crypto_b5_backlog(env.get("data") or {})
+    return int(bl["total"]), ("待办 %d 个单元（%s）"
+                              % (bl["total"], "｜".join(f"{k}={v}" for k, v in bl["per"].items())))
+
+
+def crypto_kline_symbols(day: str) -> int:
+    """该日库里 `kline/1h` 的标的数（闸②的唯一读数；抽成函数 ⇒ 自检可注入、不靠真库）。"""
+    import duckdb
+    sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+    from lakedb import lake_attach                              # noqa: PLC0415
+    con = duckdb.connect()
+    try:
+        lake_attach(con, "crypto", ro=True, use=True)
+        return int(con.execute(
+            "select count(distinct symbol) from kline "
+            "where freq='1h' and cast(ts as date) = cast(? as date)", [day]).fetchone()[0])
+    finally:
+        con.close()
+
+
+def _crypto_try_state() -> dict:
+    """读「尝试账本」→ `{day, attempts, b5_attempts}`（缺键 = 0；坏文件 = 全 0，不抛）。"""
+    try:
+        st = json.loads(CRYPTO_BATCH_TRY.read_text(encoding="utf-8"))
+    except Exception:                                            # noqa: BLE001
+        st = {}
+    return {"day": str(st.get("day") or ""),
+            "attempts": int(st.get("attempts") or 0),
+            "b5_attempts": int(st.get("b5_attempts") or 0)}
+
+
+def _crypto_try_bump(day: str, key: str, n: int, now) -> None:
+    """记账一次尝试（`key` ∈ {`attempts`, `b5_attempts`}）。**只由 `commit=True` 触发**。"""
+    st = _crypto_try_state()
+    if st["day"] != day:
+        st = {"day": day, "attempts": 0, "b5_attempts": 0}
+    st[key] = n + 1
+    st["at"] = now.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        CRYPTO_BATCH_TRY.parent.mkdir(parents=True, exist_ok=True)
+        CRYPTO_BATCH_TRY.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+    except Exception:                                            # noqa: BLE001
+        pass
+
+
+def crypto_batch_gate(*, now=None, day: str | None = None, commit: bool = False,
+                      probe_fn=None, kline_fn=None) -> tuple[str, str]:
+    """**加密批处理闸**（2026-10-31 老板令）→ `(mode, why)`，`mode ∈ {"off","full","b5"}`。
+
+    三道闸（全部通过才开）+ 一条**独立补跑通道**：
       ① **时间闸**：北京 ≥ 08:15 —— UTC 昨天刚收线（08:00）后再等 15 分钟，
          此时它的分片才全部非 `partial`（早于收线跑 = 拿到半截分片，回放侧 fail-closed）；
-      ② **数据闸**：库里 `crypto_batch_day()` 那天的 `kline/1h` 标的数 < 500 ⇒ 缺，要跑；
-         ≥ 500 ⇒ **已齐，跳过**（以库为准、不另记状态文件 ⇒ 自描述、幂等、失败下轮自动重试）；
-      ③ **次数闸**：同一天已试 ≥ 6 次 ⇒ 关（防"失败后每小时重试一整天"打满机器）。
+      ② **数据闸**：库里 `crypto_batch_day()` 那天的 `kline/1h` 标的数
+         · < 500 ⇒ 缺 ⇒ **`full`**（十步全跑：取数→事实层→入库→归档→…→维护）；
+         · ≥ 500 ⇒ 该日已齐 ⇒ 进 ④ 看 b5；
+      ③ **次数闸**：同一天 `full` 已试 ≥ 6 次 ⇒ 关（防"失败后每小时重试一整天"打满机器）；
+         同一天 `b5` 已补跑 ≥ `CRYPTO_B5_MAX_TRY` 次 ⇒ 关（防无界重刷）。
+      ④ 🔴 **b5 积压闸**（2026-11-05 修盲区，DEF-20261105-01）：
+         **"该日 kline 齐" ≠ "这一天的事做完了"** —— b5（归档源 metrics/funding/mark_price）
+         有自己的预算/额度，跑不完就把剩余记 `deferred` 等下轮。而旧闸只看"该日 kline 齐不齐"
+         ⇒ 实测 2026-11-04：b5 `metrics 2026-11-02 ok=193 deferred=107`，而 11:15 / 15:15
+         两条重试都打「该日已齐 ⇒ 跳过」⇒ **107 个单元永远等不到重试**，直到它滑出 7 天默认窗
+         变成"没人再看一眼"的暗账（metrics 归档永久可补，但没人会记得手动 `--start`）。
+         ⇒ 现在**实测** b5 待办量（`crypto_b5_probe`）：> 0 ⇒ 开 **b5 补跑通道**：
+           · 只跑 `b5 + b8`（**不重跑 b0 取数 / b1 事实层 / b4 入库** —— 那三件的成果已在库里，
+             重跑一轮 70+ 分钟纯属白烧，而且会和当天的正常批处理抢写锁）；
+           · **不烧** `attempts`（全量额度），用自己的 `b5_attempts`（上限 `CRYPTO_B5_MAX_TRY`）；
+           · 探测失败 ⇒ **开 b5**（fail-open：无待办时 b5 是秒级空跑，而"关闸"会让积压静默长眠）。
 
+    开机口径（**谁决定跑什么**，一句话）：库不齐 ⇒ `full`；库齐且有积压 ⇒ `b5`；其余 ⇒ `off`。
     ⚠️ 本函数是 `crypto` phase 的**唯一开关**；`cryptobatch` phase = 强制入口（不过闸）。
+    ⚠️ `probe_fn` / `kline_fn` 只给自检注入用（产线留空 ⇒ 走真探测/真查库）。
     """
     _now = now or datetime.now()
     _day = day or crypto_batch_day()
     hh, mm = CRYPTO_BATCH_START_HM
     if (_now.hour, _now.minute) < (hh, mm):
-        return False, f"未到 {hh:02d}:{mm:02d}（现在 {_now:%H:%M}）"
-    # ③ 次数闸
-    try:
-        st = json.loads(CRYPTO_BATCH_TRY.read_text(encoding="utf-8"))
-    except Exception:                                            # noqa: BLE001
-        st = {}
-    tries = int(st.get("attempts") or 0) if str(st.get("day") or "") == _day else 0
+        return "off", f"未到 {hh:02d}:{mm:02d}（现在 {_now:%H:%M}）"
+    st = _crypto_try_state()
+    turns = st["day"] == _day
+    tries = st["attempts"] if turns else 0
+    b5_tries = st["b5_attempts"] if turns else 0
+    # ③ 次数闸（全量批处理）
     if tries >= CRYPTO_BATCH_MAX_TRY:
-        return False, f"{_day} 今天已试 {tries} 次（上限 {CRYPTO_BATCH_MAX_TRY}）⇒ 明天/人工"
+        return "off", f"{_day} 今天已试 {tries} 次（上限 {CRYPTO_BATCH_MAX_TRY}）⇒ 明天/人工"
     # ② 数据闸
     try:
-        import duckdb
-        sys.path.insert(0, str(ROOT / "scripts" / "v2"))
-        from lakedb import lake_attach                          # noqa: PLC0415
-        con = duckdb.connect()
-        lake_attach(con, "crypto", ro=True, use=True)
-        n = con.execute(
-            "select count(distinct symbol) from kline "
-            "where freq='1h' and cast(ts as date) = cast(? as date)", [_day]).fetchone()[0]
-        con.close()
+        n = int((kline_fn or crypto_kline_symbols)(_day))
     except Exception as e:                                       # noqa: BLE001
-        return True, f"{_day} 读库失败（{type(e).__name__}: {str(e)[:60]}）⇒ 照跑（fail-open 到执行）"
+        if commit:
+            _crypto_try_bump(_day, "attempts", tries, _now)
+        return "full", (f"{_day} 读库失败（{type(e).__name__}: {str(e)[:60]}）"
+                        f"⇒ 照跑（fail-open 到执行）")
     if int(n) >= CRYPTO_BATCH_MIN_SYMBOLS:
-        return False, f"{_day} 已齐（1h {n} 只 ≥ {CRYPTO_BATCH_MIN_SYMBOLS}）⇒ 跳过"
-    # 开闸 ⇒ 记一次尝试（失败则下个小时再来，最多 6 次）
+        # ④ b5 积压闸 —— **该日 kline 齐了，再看 b5 的账**
+        units, detail = (probe_fn or crypto_b5_probe)()
+        if units is not None and units <= 0:
+            return "off", (f"{_day} 已齐（1h {n} 只 ≥ {CRYPTO_BATCH_MIN_SYMBOLS}）"
+                           f"且 b5 无积压（{detail}）⇒ 跳过")
+        if b5_tries >= CRYPTO_B5_MAX_TRY:
+            return "off", (f"{_day} 已齐（1h {n} 只 ≥ {CRYPTO_BATCH_MIN_SYMBOLS}）但 b5 有积压"
+                           f"（{detail}），今日补跑已用满 {b5_tries}/{CRYPTO_B5_MAX_TRY} 次"
+                           f"⇒ 明天/人工（明天 08:15 全量批处理会接着补）")
+        if commit:
+            _crypto_try_bump(_day, "b5_attempts", b5_tries, _now)
+        _tail = ("探测失败 ⇒ 按 fail-open 照跑" if units is None else "库齐但归档源未做完")
+        return "b5", (f"{_day} 已齐（1h {n} 只 ≥ {CRYPTO_BATCH_MIN_SYMBOLS}）但 b5 有积压"
+                      f"（{detail}；{_tail}）⇒ 开 b5 补跑通道"
+                      f"{'（第 %d 次）' % (b5_tries + 1) if commit else '（仅探测，未记账）'}")
+    # 库不齐 ⇒ 跑整轮批处理 ⇒ 记一次 attempts（失败则下个小时再来，最多 6 次）
     # 🔴 2026-11-02（DEF-20261102-05）：**只有真正要执行该 phase 时才记账**（`commit=True`）。
     #    旧行为：建步骤/自检也会走这里 ⇒ 一次 `--self-test` 把当天 6 次额度烧光，
     #    真跑全被"已试 6 次"挡在门外（实测 2026-11-02 08:25：attempts=6 而当天零次批处理）。
     if commit:
-        try:
-            CRYPTO_BATCH_TRY.parent.mkdir(parents=True, exist_ok=True)
-            CRYPTO_BATCH_TRY.write_text(json.dumps(
-                {"day": _day, "attempts": tries + 1, "at": _now.strftime("%Y-%m-%d %H:%M:%S")},
-                ensure_ascii=False), encoding="utf-8")
-        except Exception:                                        # noqa: BLE001
-            pass
-    return True, (f"{_day} 缺（1h {n} 只 < {CRYPTO_BATCH_MIN_SYMBOLS}）⇒ "
-                  f"{'跑批处理（第 %d 次）' % (tries + 1) if commit else '可跑（仅探测，未记账）'}")
+        _crypto_try_bump(_day, "attempts", tries, _now)
+    return "full", (f"{_day} 缺（1h {n} 只 < {CRYPTO_BATCH_MIN_SYMBOLS}）⇒ "
+                    f"{'跑批处理（第 %d 次）' % (tries + 1) if commit else '可跑（仅探测，未记账）'}")
 
 
 def _crypto_fact_dir(dataset: str, freq: str | None) -> Path:
@@ -2473,10 +2683,22 @@ def _crypto_batch_steps() -> list:
     _bd = crypto_batch_day()
     _ALLF = "1m,5m,15m,30m,1h,4h,8h,1d"
     return [
+        # 🔴 2026-11-07（IMP-20261107-02）：b0 的**预算按近期实测 p95 重定**（旧值 `--budget 5400` /
+        #    步超时 6300）。依据（**全量 522 只 × 8 档的整日批次**，7 个连续实测，来自 `logs/*` 的
+        #    `[raw-only] 完成：rows=1,059,8xx` 收尾行）：
+        #      11-01 4,029.9s｜11-02 4,875.7s｜11-03 4,042.7s｜11-04 3,850.7s
+        #      11-05 4,214.8s｜11-06 6,061.9s｜11-07 5,727.4s
+        #    ⇒ p95（nearest-rank, n=7）= **6,061.9s**（= 样本最大；p50 = 4,214.8s）。
+        #    旧预算 5,400 只比 p50 高 28%，**低于 p95 12%** ⇒ 结构上"差不多每 10 天就有 1 天要吃到
+        #    `budget_exhausted`"；2026-11-07 实测已吃到 5,727.8s / 6,300s = **91%**（机械自己告警）。
+        #    新值 = `ceil(p95 × 1.2 / 60) × 60` = **7,320s**（口径与"锁等待预算"同一套推导，不拍脑袋）。
+        #    步超时 = 预算 + 900s 松弛 = **8,220s**（保留旧实现"硬超时永远晚于子进程自停"的关系，
+        #    这样"跑不完"一定以 child 的 `budget_exhausted` + `未跑(预算) N` 形态出现 ——
+        #    可幂等重跑、能被 `classify_pending` 认出来，而**不是**被硬超时砍成 rc=124）。
         ("b0", f"加密取数（整日全档 → 原始层 · {_bd}）",
          P("落地", "加密日更.py") + ["--raw-only", "--symbols", "all", "--freqs", _ALLF,
-                                    "--start", _bd, "--end", _bd, "--budget", "5400"],
-         [], True, 6300),
+                                    "--start", _bd, "--end", _bd, "--budget", "7320"],
+         [], True, 8220),
         ("b1", "加密事实层（原始层 → parquet · 强制重做该日）",
          P("落地", "加密事实层.py") + ["--from-raw", "--date", _bd], ["b0"], True, 1800),
         ("b2", "事实层期望清单（--plan --refresh-inventory）",
@@ -2496,8 +2718,8 @@ def _crypto_batch_steps() -> list:
         #    ⇒ `--budget 2100`（metrics 首窗 700s ≈ 875 文件 @0.8s，覆盖 524 且有 1.6× 余量；
         #       没用完的自动滚给 funding/mark_price）；`--limit 900`（旧 300 < 524，单轮**物理上**
         #       做不完一天）；步超时 460 → **2300**（预算 2100 + 启动/落盘余量）。
-        #    ⚠️ 6h 墙钟上界仍成立：步超时之和 16,400s + 锁等待 240s = 16,640s ≤ 21,600s
-        #       （`--self-test` ⑬/⑬f 两条断言会复核，改大就当场红）。
+        #    ⚠️ 6h 墙钟上界仍成立：步超时之和 18,320s（2026-11-07 b0 6300→8220 后）+ 锁等待 240s
+        #       = 18,560s ≤ 21,600s（`--self-test` ⑬/⑬f 两条断言会复核，改大就当场红）。
         #    ⚠️ 判据一条没关：`deferred>0` 仍 rc=1；真失败仍 rc=1（只有"预算不足"与"真失败"分开表述）。
         ("b5", "加密归档源（metrics/funding/mark_price）",
          P("落地", "加密归档源.py") + ["--datasets", "metrics,funding,mark_price",
@@ -2514,6 +2736,27 @@ def _crypto_batch_steps() -> list:
     ]
 
 
+#: b5 **补跑通道**要跑的步（2026-11-05，DEF-20261105-01）。
+#: 为什么只有两步：库内该日 kline 已齐 ⇒ b0（整日全档取数，~70 分钟）/b1（事实层）/b4（入库）
+#: 的成果早就在库里，重跑它们既不补任何东西，又会与当天的正常批处理抢 crypto 写锁。
+#: b8 = 离线质检（只读）：跑完就能在日志里看到 C3/C10 的前后读数（"补上了没有"不靠猜）。
+CRYPTO_B5_CHANNEL = ("b5", "b8")
+
+
+def _crypto_batch_steps_subset(ids: tuple) -> list:
+    """从十步里**按 id 取子集**，并把 deps 夹到子集内（子集外的依赖直接丢掉）。
+
+    ⚠️ 不许"另写一份 b5 步骤"：那必然与 `_crypto_batch_steps()` 的 argv 漂移（预算/额度改一处漏一处）。
+    判据 = `--self-test` ⑬n-2（子集里 b5 的 argv 必须与十步里**逐字相同**）。
+    """
+    keep = [s for s in _crypto_batch_steps() if s[0] in set(ids)]
+    out = []
+    for sid, name, argv, deps, crit, tmo in keep:
+        out.append((sid, name, argv,
+                    [d for d in deps if d.lstrip("~") in set(ids)], crit, tmo))
+    return out
+
+
 def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
                 gate_commit: bool = False):
     """→ [(id, 名称, argv, deps, critical, timeout_s)]。
@@ -2526,7 +2769,8 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
     `_state\\日更\\加密批处理_尝试.json`（attempts+1）**；而 `build_steps("crypto", …)` 在
     `carrier_scripts()`、自检 ⑬/⑳ 组里会被反复调用（每次 1 次 gate 调用）⇒ **一次 `--self-test`
     就能把当天 6 次额度烧光**，之后每小时的真跑全被闸挡在门外（2026-11-02 08:25 实测：attempts=6
-    而当天一次批处理都没跑）。⇒ 只有 `main()` 真正执行该 phase 时才传 `gate_commit=True`。
+    而当天一次批处理都没跑）。⇒ 只有 `main()` 真正执行该 phase 时才传 `gate_commit=True`；
+    🆕 2026-11-05：`--dry-run` 也**不算**真跑（`gate_commit=not a.dry_run`）—— 取证据不该吃额度。
     """
     P = lambda *a: [PY, str(ROOT / "scripts" / "v2" / Path(*a))]           # noqa: E731
     Q = lambda *a: [PY, str(ROOT / "scripts" / "v2" / "质检" / Path(*a))]  # noqa: E731
@@ -2580,15 +2824,26 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
         #   ⇒ `crypto` phase **不再是"每小时取 2 档"**，改成**批处理入口 + 闸**：
         #     · 计划任务仍每小时唤醒（**改触发器要提权**，见 `安装编排任务.ps1`；唤醒本身 0.1s 成本）；
         #     · `crypto_batch_gate()` 三闸：北京 ≥08:15（UTC 昨天刚收线）+ 库里该日不齐 + 今日未试满 6 次；
+        #     · 🆕 2026-11-05（DEF-20261105-01）**第四道闸 / b5 补跑通道**：库里该日**已齐**
+        #       但 b5（归档源）还有待办单元 ⇒ 开一条**只跑 b5+b8** 的通道（不重跑 b0/b1/b4）。
+        #       起因见 `crypto_batch_gate` docstring ④ —— "该日 kline 齐"看不见 b5 的 `deferred`。
         #     · 开闸 ⇒ 跑与 `cryptobatch` **完全相同**的 10 步（取数→事实层→清单→台账→入库→…→维护）；
         #     · 关闸 ⇒ 返回空步（本轮 0 步、rc=0，台账只留一条 SKIP）。
         #   为什么这样更稳（实测）：每小时每轮 `未跑(预算)` 82~2,336 个单元，覆盖率靠运气
         #   （10-28 齐 522 / 10-29 只有 155~216 / 10-30 只有 200~215）；整日全档一次拉 = 确定性。
-        _ok, _why = ((True, "强制（cryptobatch 入口）") if not gate
-                     else crypto_batch_gate(commit=gate_commit))
-        print(f"  加密批处理闸：{'开' if _ok else '关'} —— {_why}", flush=True)
-        if not _ok:
+        _mode, _why = (("full", "强制（cryptobatch 入口）") if not gate
+                       else crypto_batch_gate(commit=gate_commit))
+        print(f"  加密批处理闸：{'关' if _mode == 'off' else '开'}（{_mode}）—— {_why}", flush=True)
+        if _mode == "off":
             return []
+        if _mode == "b5":
+            # 🔴 2026-11-05（DEF-20261105-01）：**b5 独立补跑通道** —— 库内该日已齐，
+            #    所以取数/事实层/入库那三件（b0/b1/b4，整日全档一轮 70+ 分钟）**不重跑**；
+            #    只补归档源（b5）+ 跑一次离线质检（b8）把补完的读数打出来。
+            _sub = _crypto_batch_steps_subset(("b5", "b8"))
+            print(f"  ↳ b5 独立补跑通道：本次只跑 {'/'.join(s[0] for s in _sub)}"
+                  f"（该日 kline 已齐 ⇒ 不重跑 b0 取数 / b1 事实层 / b4 入库）", flush=True)
+            return _sub
         return _crypto_batch_steps()
     if phase == "cryptonight":
         # 🔴 2026-10-20 老板令：**加密的入库 / 归档 / 质检统一在 23:00 这一轮做**。
@@ -2914,6 +3169,36 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
         #    边界（不许误读成本条放宽）：**只对"体检"这一步松**；①→②③⑥ 等**数据步之间仍是硬依赖**，
         #    源全挂时下游照旧跳过、整轮照旧 FAIL。判据 = `--self-test` ③d（能变红）。
         ("0",   "前置检查（日更自动化体检）", [PY, str(ROOT / "scripts" / "v2" / "质检" / "日更自动化体检.py")], [], False, 120),
+        # 🔴 2026-11-07 加（O1 台账载体修复；按 `工作区\数据运维\20261106\O1口径方案.md` 的 **A2**）：
+        #   **病灶**：`质检\日志质检.py::ops_freshness` 的 O1 要求「源有新活动、台账水位跟上」
+        #   （水位 = `logs\.ops_state.json` 的 `updated`，唯一写方 = `回看.py ingest`）。
+        #   2026-11-03 老板拍板取消 30 分钟任务「A-data review ingest」后，文档（`日更十步.md:24`）
+        #   说替代路径是「日更 ⓪d」，而 **`ingest`/`main` 两族的步骤表里根本没有这一步**
+        #   （`回看`/`ingest` 在本文件零命中）⇒ 水位停在 `2026-11-05T03:02:02`，
+        #   O1 滞后 25.4h → 31.2h → **47.5h(FAIL)**（越拖越红）。
+        #   **成本**（实测 1571 次历史 ingest）：全部 rc=0，p50 0.5s / p95 1.1s / max 22.9s（增量）
+        #   ⇒ 300s 超时 = 13 倍余量，且它不连网（只读本地会话轨迹 + PS 历史）。
+        #   **为什么 `deps=[]` + `crit=False`**：它属**运维步**，一天不采只影响台账新鲜度，
+        #   绝不许把 A 股数据链绑死。⚠️ 只写 `crit=False` **不够** —— 2026-11-03 实测过：
+        #   `unmet_deps()` 只看"上游在不在 failed"，rc≠0 的非 critical 步照样把下游全 skip
+        #   ⇒ 只有 `deps=[]`（没人依赖它）才真正兑现"不连累"，这是 **③c/③d 同族的接线口径**。
+        #   **写集**：`dsh_sessions\`（会话归档）+ `logs\.ops_state.json / .ops_seen.json /
+        #   .ops_ps_state.json`（水位与去重）—— **不碰任何 DuckLake** ⇒ 不进 `WRITERS`（写方卫兵）、
+        #   也不需要在 `STEP_WRITES` 里声明（那张表只管 md_tools 步）。
+        #   **进 main 的方式 = 同一张 `steps` 表**（下面按 id 投影）⇒ 与自检 ③c
+        #   「`ingest ∪ derive` 恰好等于 `main`」天然一致（新增 id 同时进 `_DERIVE_IDS`）。
+        # 🔴 **为什么挂 `derive` 族而不是 `ingest` 族**（偏离 `O1口径方案.md` A2 的族选择，实测依据）：
+        #   ① `ingest` 的载体 cron = **`0 17 * * 1-5`（仅工作日）**，而 O1 判据是 **24h**；
+        #      周末**确有会话活动**（`_ops_state.json` 实测：2026-10-31 六 26 个、11-01 日 26 个、
+        #      11-07 六 8 个）⇒ 挂 ingest 的话，周五 17:00 → 周一 17:00 **72h 无水印推进**
+        #      ⇒ **每个周末都必然 FAIL**（正是"常红判据 = 训练人忽略告警"那个反模式）。
+        #   ② 02:10 每日质检窗口：`derive-0130` 刚跑完 ⇒ 滞后 ≈0.7h **PASS**；
+        #      若挂 17:00 的 ingest ⇒ 滞后 9.2h ⇒ **每天 WARN**（不是 FAIL，但同样会被读成噪声）。
+        #   ③ `derive` 族有 **`30 1 * * *` + `30 18 * * *` 两个每日触发点（7/7）**，
+        #      且**不新增/变更任何任务**（红线：日更载体已迁 DSH 插件、不退回 Windows）。
+        #   ⇒ 族选择只影响**谁跑它**，不影响判据强度；`--phase main` 手工轮照样含它。
+        ("0d",  "⓪d 会话回看归档（O1 台账水位；--source all）",
+         [PY, str(ROOT / "scripts" / "v2" / "回看.py"), "ingest", "--source", "all"], [], False, 300),
         ("1",   "①分钟切片拉取", P("落地", "分钟腾讯日更.py"), ["~0"], True, 3600),
         ("2",   "②通道巡检", [PY, str(ROOT / "scripts" / "v2" / "质检" / "通道巡检.py")], ["1"], False, 300),
         ("3",   "③复权因子", P("落地", "复权因子xdxr.py"), ["1"], True, 1800),
@@ -3114,17 +3399,179 @@ def run_step(st: tuple, env: dict):
         d = latest_fact_day()
         argv = [a.replace("{day}", d) for a in argv]
     t0 = time.time()
-    try:
-        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", cwd=str(ROOT), env=env, timeout=tmo)
-        rc, out = r.returncode, (r.stdout or "") + (r.stderr or "")
-    except subprocess.TimeoutExpired:
-        rc, out = 124, f"⏱ 超时（>{tmo}s）—— 已按失败计"
-    except Exception as e:                                          # noqa: BLE001
-        rc, out = 125, f"启动失败：{type(e).__name__}: {e}"
+    rc, out = _run_capture_with_heartbeat(argv, sid=sid, tmo=tmo, env=env,
+                                          raw_day=_b0_day_of(sid, argv))
     el = time.time() - t0
     tail = step_tail(out)
     return rc, round(el, 1), tail, out
+
+
+# ─────────────────── 步内心跳（2026-11-07，IMP-20261107-01） ───────────────────
+#
+# 🔴 为什么必须加（2026-11-07 实测教训）：b0（整日全档取数 → 原始层）实测要 **6,062s（101 分钟）**，
+#    而旧 `run_step` 用 `subprocess.run(capture_output=True)` **一口气阻塞到结束** ⇒ 这 95 分钟里
+#    机械日志只有开头 4 行（08:15:00~08:15:04）。值班的人 09:02 去看盘，看到的是"库还停在昨天、
+#    日志一动不动" ⇒ **判成"没跑/卡住"**（当天真实情况是正常在跑，10:23 才 rc=0 收尾）。
+#    ⇒ 心跳不是锦上添花，是"**在动还是卡住**"这条判断的唯一可观测依据。
+
+#: 心跳间隔（秒）。取值依据：值班判断"在动/卡住"的时间尺度是**分钟级**，10 分钟太钝；
+#: 300s 既能在一轮 100 分钟的 b0 里给 20 个采样点，又不会被日志量淹没（一轮 ~20 行）。
+STEP_HEARTBEAT_S = 300.0
+#: 环境覆盖（**只许更小** = 更密的心跳；调大按"更钝"处理但也收下 —— 观测参数不是安全边界）
+STEP_HEARTBEAT_ENV = "ADATA_MECH_HB_S"
+
+
+def _hb_interval_s() -> float:
+    try:
+        v = float(os.environ.get(STEP_HEARTBEAT_ENV) or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    if v <= 0:
+        return STEP_HEARTBEAT_S
+    return max(5.0, min(3600.0, v))
+
+
+def _b0_day_of(sid: str, argv: list) -> str:
+    """b0 的取数日（`--start` 参数）—— 心跳要用它去数"原始层已落几份"；非 b0 返回空串。"""
+    if sid != "b0":
+        return ""
+    try:
+        i = argv.index("--start")
+        return str(argv[i + 1])
+    except (ValueError, IndexError):
+        return ""
+
+
+def _dir_mtime_bytes(p: Path) -> int:
+    """目录下文件总字节（**有界**：只数一层，够用来判"在动/静默"）。读不到 ⇒ 0。"""
+    try:
+        return sum(f.stat().st_size for f in p.iterdir() if f.is_file())
+    except OSError:
+        return 0
+
+
+def _raw_gz_count(day: str) -> int:
+    """`<原始层>/crypto/<day>` 下已落的 `*.gz` 份数（b0 的真实进度量）。读不到 ⇒ -1（判不了）。"""
+    if not day:
+        return -1
+    try:
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+        from 路径 import RAW_ROOT as _RR          # noqa: PLC0415 —— 路径单一来源
+        d = Path(_RR) / "crypto" / day
+        if not d.is_dir():
+            return 0
+        return sum(1 for _r, _d, fs in os.walk(d) for f in fs if f.endswith(".gz"))
+    except Exception:                              # noqa: BLE001 —— 心跳绝不许把步骤弄崩
+        return -1
+
+
+def _b0_expected_gz(argv: list) -> int:
+    """b0 **预计**落多少份（只用于"还剩多少"的心跳估算，不参与任何判据）。
+
+    口径 = 标的数 × (K 线档数 + 6 个数据集文件)。6 = funding 1 + open_interest 1 +
+    long_short 3（1h/4h/8h 三档）+ taker_ratio 1 —— 实测 522 只 × 14 = 7,308 份（2026-11-07 核过）。
+    取不到参数 ⇒ 0（心跳就不报"预计剩余"）。
+    """
+    try:
+        if "--symbols" not in argv or "--freqs" not in argv:   # 缺参数 ⇒ 不猜（心跳不报预计）
+            return 0
+        syms = str(argv[argv.index("--symbols") + 1])
+        n_sym = 522 if syms.strip().lower() in ("all", "") else len(syms.split(","))
+        freqs = str(argv[argv.index("--freqs") + 1])
+        n_f = len([f for f in freqs.split(",") if f.strip()])
+        if n_sym <= 0 or n_f <= 0:
+            return 0
+        return int(n_sym) * (int(n_f) + 6)
+    except Exception:                              # noqa: BLE001
+        return 0
+
+
+def _hb_line(sid: str, el: float, tmo: float, *, prev_raw: int, raw: int, exp: int,
+             log_delta: int, since_s: float) -> str:
+    """拼一行心跳（纯函数，便于单测）。`raw/<0` ⇒ 判不了。"""
+    pct = (el / tmo * 100.0) if tmo else 0.0
+    bits = [f"⏳ {sid} 已跑 {el / 60.0:.1f}min / 预算 {tmo / 60.0:.0f}min（{pct:.0f}%）"]
+    moving = False
+    if raw >= 0:
+        delta = raw - prev_raw if prev_raw >= 0 else 0
+        moving = delta > 0
+        rate = (delta / (since_s / 60.0)) if since_s > 0 else 0.0
+        seg = f"原始层 {raw:,} 份"
+        if prev_raw >= 0:
+            seg += f"（本轮 +{delta}，{rate:.1f}/min"
+            if exp > 0 and rate > 0:
+                seg += f"，预计还需 {(exp - raw) / rate:.0f}min"
+            elif exp > 0:
+                seg += f"，剩 ≈{max(0, exp - raw):,} 份（速率不足，无法估时）"
+            seg += "）"
+        bits.append(seg)
+    elif log_delta or log_delta == 0:
+        moving = log_delta > 0
+        bits.append(f"生产日志 {log_delta / 1024.0:+.0f}KB/本心跳")
+    bits.append("在动" if moving else "⚠️ 本心跳无新增（可能在等网络/限频/锁，尚未超时）")
+    return "｜".join(bits)
+
+
+def _run_capture_with_heartbeat(argv: list, *, sid: str, tmo: float, env: dict,
+                                raw_day: str = "") -> tuple[int, str]:
+    """跑一步并**心跳**：返回 `(rc, 完整输出)`，语义与旧 `subprocess.run(capture_output=True)` 一致。
+
+    * 每 `_hb_interval_s()` 秒打一行进度（含"在动/静默"）⇒ 值班 10 分钟内能判断卡没卡；
+    * 超时仍然 **rc=124**（与旧行为逐字一致，`step_timeout` 告警与台账字段全部照旧）；
+    * 输出拼接后原样交给 `step_tail()` / `classify_pending()`，**判据一个字都不动**。
+    """
+    import subprocess as _sp
+
+    hb = _hb_interval_s()
+    exp = _b0_expected_gz(argv)
+    logs_today = ROOT / "logs" / time.strftime("%Y-%m-%d")
+    prev_raw, prev_log, prev_t = -1, -1, time.time()
+    chunks: list[str] = []
+    t0 = time.time()
+    try:
+        p = _sp.Popen(argv, stdout=_sp.PIPE, stderr=_sp.STDOUT, text=True,
+                      encoding="utf-8", errors="replace", cwd=str(ROOT), env=env,
+                      bufsize=1)
+    except Exception as e:                                          # noqa: BLE001
+        return 125, f"启动失败：{type(e).__name__}: {e}"
+    try:
+        while True:
+            try:
+                # 🔴「catch TimeoutExpired 后重试 communicate 不会丢输出」是官方语义
+                #    （CPython 文档 subprocess.Popen.communicate）；这里靠它做心跳，不另起线程。
+                part, _ = p.communicate(timeout=hb)
+                chunks.append(part or "")
+                rc = int(p.returncode)
+                break
+            except _sp.TimeoutExpired as te:
+                got = te.output
+                if isinstance(got, bytes):                          # 防御：text 模式下不该出现
+                    got = got.decode("utf-8", "replace")
+                if got:
+                    chunks.append(got)
+                el = time.time() - t0
+                raw = _raw_gz_count(raw_day) if raw_day else -1
+                log_now = _dir_mtime_bytes(logs_today)
+                print(_hb_line(sid, el, tmo, prev_raw=prev_raw, raw=raw, exp=exp,
+                               log_delta=(log_now - prev_log) if prev_log >= 0 else 0,
+                               since_s=time.time() - prev_t), flush=True)
+                prev_raw, prev_log, prev_t = max(prev_raw, raw), log_now, time.time()
+                if el >= float(tmo):
+                    p.kill()
+                    try:
+                        rest, _ = p.communicate(timeout=30)
+                        chunks.append(rest or "")
+                    except Exception:                           # noqa: BLE001
+                        pass
+                    return 124, "".join(chunks) + f"\n⏱ 超时（>{tmo}s）—— 已按失败计"
+    finally:
+        if p.poll() is None:                                        # 兜底：不留孤儿
+            try:
+                p.kill()
+            except Exception:                                       # noqa: BLE001
+                pass
+    return rc, "".join(chunks)
 
 
 def show_plan() -> int:
@@ -3340,10 +3787,11 @@ def _selftest() -> int:
     #      1. `Path.glob` 在 Windows 上**大小写不敏感**（`分钟腾讯日更.PY` 能命中）⇒ 索引必须
     #         `os.path.normcase`，否则真写方会**漏判**（= 判据变松，属放宽红线）；
     #      2. 遍历面仍是 **ROOT 全树**（含点号/隐藏目录，与 `**/` 一致）—— 不许"只扫 scripts\v2"。
-    _repo_names = set()
-    for _dp, _dn, _fn in os.walk(ROOT):
-        for _f in _fn:
-            _repo_names.add(os.path.normcase(_f))
+    # 🔴 2026-11-06（b4 两红归因）：遍历面**保留全树**，但**剪掉 junction/reparse** ——
+    #    工作区 260 个 junction 通向 `G:\A-data_archive`（机械盘），实测占 walk 的 46,731 文件/
+    #    15,919 目录、41.38s→13.62s（-67%）、自检 98.33s→83.33s；判据结果不变（见
+    #    `walk_basenames` 的注释）。⚠️ 这是**更严**：存档里的旧同名副本不再能冒充"写方还在"。
+    _repo_names, _skipped_links = walk_basenames(ROOT)
     miss = []
     for w in WRITERS:
         if not w.endswith(".py"):
@@ -3351,6 +3799,44 @@ def _selftest() -> int:
         if os.path.normcase(w) not in _repo_names:
             miss.append(w)
     chk("并发守卫名单里的脚本都在盘上（写错名 ⇒ 守卫永不命中）", not miss, miss)
+
+    # ①b **剪枝语义必须有牙**（2026-11-06 b4 两红归因；Lead 要求的"能变红的对拍"）
+    #    夹具：假仓根下 `live/`（真目录）与 `arch/`（假的 junction 指向存档）各放一个写方。
+    #    · 剪枝生效 ⇒ `arch/` 里的**幽灵写方看不见**（也不该看见：那是存档旧副本）；
+    #    · 把剪枝删掉（`skip_reparse=False` / 删掉 `dn[:] = keep`）⇒ 看得见 ⇒ ①②必红。
+    #    负例自证（①b'）：不剪枝时幽灵写方**确实在**索引里 —— 证明 ①b 不是恒真。
+    #    ⚠️ 夹具必须**真的模拟 os.walk 的递归语义**（yield 之后按**被就地改过的** `dn` 递归）：
+    #    首版写成硬编码 yield 序列，剪枝对它无效 ⇒ ①b 恒红（2026-11-06 实测，正是这条被自己抓到）。
+    def _fake_scan(_top):
+        tree = {"live": {"real_writer.py": None},        # None = 文件；dict = 子目录
+                "arch": {"ghost_writer.py": None}}
+
+        def _rec(rel, node):
+            dn = [k for k, v in node.items() if v is not None]
+            fn = [k for k, v in node.items() if v is None]
+            yield (os.path.join("X", rel) if rel else "X"), dn, fn
+            for d in dn:                    # 与 os.walk 一致：用**改后**的 dn 决定下钻
+                yield from _rec(os.path.join(rel, d) if rel else d, node[d])
+
+        yield from _rec("", tree)
+
+    _rep = lambda p: os.path.basename(str(p)).lower() == "arch"          # noqa: E731
+    _n_pruned, _sk_pruned = walk_basenames("X", scan=_fake_scan, is_reparse=_rep)
+    _n_raw, _sk_raw = walk_basenames("X", skip_reparse=False, scan=_fake_scan, is_reparse=_rep)
+    chk("①b 剪枝语义（夹具）：junction 里的幽灵写方看不见、且剪枝计数 +1"
+        "（删剪枝 ⇒ 看得见 ⇒ 本条红）",
+        ("ghost_writer.py" not in _n_pruned) and _sk_pruned == 1,
+        f"names={sorted(_n_pruned)} skipped={_sk_pruned}")
+    chk("①b' 夹具自证：不剪枝时那个幽灵写方**确实在**（①b 不是恒真）",
+        "ghost_writer.py" in _n_raw, f"names={sorted(_n_raw)}")
+    # ①c **真仓读数**：walk 的跳过数必须盖住工作区（深度 1）独立数出来的 junction 数。
+    #    · 剪枝被删 ⇒ `_skipped_links` 归零而这里仍 >0 ⇒ 红；
+    #    · 哪天真把 junction 全清了 ⇒ 两边都是 0 ⇒ 绿（不制造假红）。
+    _n_d1 = count_reparse_dirs(ROOT / "工作区", depth=1)
+    chk("①c 真仓：walk 跳过的 junction 数 ≥ 工作区（深度1）独立计数"
+        "（剪枝被删 ⇒ 0 个跳过 vs %d ⇒ 红）" % _n_d1,
+        (_skipped_links >= _n_d1) if _n_d1 else (_skipped_links == 0),
+        f"walk 跳过 {_skipped_links} 个 / 工作区深度1 独立计数 {_n_d1} 个")
 
     # ② 守卫不得把自己算成"别的写方"（否则自己永远让路给自己 = 死锁）
     #    ⚠️ 首版断言写成 `"日更机械.py" not in hits` 且带 `or True`（恒真 = 假绿）；
@@ -3575,12 +4061,18 @@ def _selftest() -> int:
     #   负例：把 `build_steps` 的 `gate_commit` 默认值改回 True，或让 gate 无条件记账 ⇒ 本条必红。
     import tempfile as _tf
     _orig_try = globals()["CRYPTO_BATCH_TRY"]
+    # 🔴 2026-11-05：把「读库」与「b5 探测」两个真 IO 在自检里换掉 —— 自检**必须**
+    #   与库状态/网络/库锁无关（门禁「日更编排（自检）」域每轮都跑它）。
+    #   真 SQL 的可执行性单列一条 ⑬g'（真跑一次、不断言值）；分支口径用注入的假 kline/probe 钉死。
+    _orig_kline, _orig_probe = globals()["crypto_kline_symbols"], globals()["crypto_b5_probe"]
     with _tf.TemporaryDirectory() as _td:
         _probe = Path(_td) / "加密批处理_尝试.json"
         _probe.write_text(json.dumps({"day": "2026-01-01", "attempts": 1}, ensure_ascii=False),
                           encoding="utf-8")
         try:
             globals()["CRYPTO_BATCH_TRY"] = _probe
+            globals()["crypto_kline_symbols"] = lambda _d: 10        # 假库：该日不齐 ⇒ 走 full
+            globals()["crypto_b5_probe"] = lambda **_k: (0, "自检：不探测")
             carrier_scripts()                                    # 内部遍历所有 phase
             build_steps("crypto", "20260101", "2026-01-01")       # 默认 gate_commit=False
             _a1 = json.loads(_probe.read_text(encoding="utf-8"))["attempts"]
@@ -3588,12 +4080,110 @@ def _selftest() -> int:
             _a2 = json.loads(_probe.read_text(encoding="utf-8"))["attempts"]
             crypto_batch_gate(now=datetime(2026, 11, 2, 9, 0), day="2026-01-01", commit=True)
             _a3 = json.loads(_probe.read_text(encoding="utf-8"))["attempts"]
+            # ── ⑬n/⑬p/⑬q 组：**b5 积压闸**（2026-11-05，DEF-20261105-01）──────────────────────
+            #   起点（实测 2026-11-04 生产那轮）：b5 `metrics 2026-11-02 ok=193 deferred=107`
+            #   （`--budget 330 --limit 300`），而 11:15 / 15:15 两条重试都打
+            #   「2026-11-03 已齐（1h 522 只 ≥ 500）⇒ 跳过」⇒ 107 个单元**无人接手**：
+            #   闸只问"该日 kline 齐不齐"，从不问"b5 的活干完了没有"。
+            #   本组每条都能红（负例：把 b5 分支删掉 / 改成"库齐即关" / 去掉 b5 上限 ⇒ 对应条必 FAIL）。
+
+            def _reset_try(attempts: int = 0, b5: int = 0) -> None:
+                _probe.write_text(json.dumps({"day": "2026-01-01", "attempts": attempts,
+                                              "b5_attempts": b5}, ensure_ascii=False),
+                                  encoding="utf-8")
+
+            def _try_state() -> dict:
+                return json.loads(_probe.read_text(encoding="utf-8"))
+
+            _W = datetime(2026, 11, 5, 11, 15)
+            _reset_try()
+            _m1, _w1 = crypto_batch_gate(
+                now=_W, day="2026-01-01", commit=True, kline_fn=lambda _d: 600,
+                probe_fn=lambda: (527, "待办 527 个单元（metrics=524｜funding=0｜mark_price=3）"))
+            _t1 = _try_state()
+            chk("⑬n-1 库里该日齐（1h 600 ≥ 500）**但 b5 有积压 527 单元 ⇒ 必须开 b5 补跑通道**"
+                "（旧行为只看 kline ⇒ 关闸 ⇒ 积压永远等不到 11:15/15:15 的重试）",
+                _m1 == "b5" and _t1.get("b5_attempts") == 1 and _t1.get("attempts") == 0,
+                (_m1, _w1, _t1))
+            _sub = _crypto_batch_steps_subset(CRYPTO_B5_CHANNEL)
+            _full = {s[0]: s for s in _crypto_batch_steps()}
+            chk("⑬n-2 b5 通道 = 只跑 b5+b8，且 b5 的 argv 与十步里**逐字相同**（不另写一份 ⇒ 预算/额度不会漂）",
+                [s[0] for s in _sub] == ["b5", "b8"] and _sub[0][2] == _full["b5"][2]
+                and all(d.lstrip("~") in ("b5", "b8") for s in _sub for d in s[3]),
+                ([s[0] for s in _sub], _sub[0][2]))
+            _reset_try()
+            _m2, _w2 = crypto_batch_gate(now=_W, day="2026-01-01", commit=True,
+                                         kline_fn=lambda _d: 600,
+                                         probe_fn=lambda: (0, "待办 0 个单元"))
+            chk("⑬n-3 库齐且 b5 **无积压** ⇒ 关（闸不许退化成「每次都开」；负例：把 ⑬n-1 的判断改成"
+                "永远开 b5 ⇒ 本条 FAIL）",
+                _m2 == "off" and _try_state().get("b5_attempts") == 0, (_m2, _w2, _try_state()))
+            _reset_try()
+            _calls = {"n": 0}
+
+            def _probe_noisy():
+                _calls["n"] += 1
+                return (999, "不该被调用")
+
+            _m3, _w3 = crypto_batch_gate(now=_W, day="2026-01-01", commit=True,
+                                         kline_fn=lambda _d: 10, probe_fn=_probe_noisy)
+            chk("⑬n-4 库**不齐** ⇒ full（与 b5 积压无关），且**不调用 b5 探测**（省一次子进程；"
+                "负例：把探测提到数据闸之前 ⇒ 本条 FAIL）",
+                _m3 == "full" and _calls["n"] == 0 and _try_state().get("attempts") == 1,
+                (_m3, _w3, _calls, _try_state()))
+            _reset_try()
+            _m4, _w4 = crypto_batch_gate(now=_W, day="2026-01-01", commit=True,
+                                         kline_fn=lambda _d: 600,
+                                         probe_fn=lambda: (None, "探测失败（TimeoutExpired）"))
+            chk("⑬n-5 探测失败（None）⇒ **开 b5**（fail-open：无待办时 b5 是秒级空跑，"
+                "而「关闸」会让积压静默长眠；负例：把 None 当 0 ⇒ 本条 FAIL）",
+                _m4 == "b5" and _try_state().get("b5_attempts") == 1, (_m4, _w4))
+            _reset_try(b5=CRYPTO_B5_MAX_TRY)
+            _m5, _w5 = crypto_batch_gate(now=_W, day="2026-01-01", commit=True,
+                                         kline_fn=lambda _d: 600,
+                                         probe_fn=lambda: (527, "待办 527 个单元"))
+            chk("⑬n-6 b5 补跑今日已用满 %d 次 ⇒ 关（有积压也**不许无界重刷**）"
+                % CRYPTO_B5_MAX_TRY,
+                _m5 == "off" and _try_state().get("b5_attempts") == CRYPTO_B5_MAX_TRY,
+                (_m5, _w5, _try_state()))
+            _reset_try(attempts=CRYPTO_BATCH_MAX_TRY)
+            _m6, _w6 = crypto_batch_gate(now=_W, day="2026-01-01", commit=True,
+                                         kline_fn=lambda _d: 10,
+                                         probe_fn=lambda: (527, "待办 527 个单元"))
+            chk("⑬n-7 full 今日已试满 %d 次 ⇒ 关（**旧闸语义逐位不变**：次数闸先于数据闸）"
+                % CRYPTO_BATCH_MAX_TRY,
+                _m6 == "off" and _try_state().get("attempts") == CRYPTO_BATCH_MAX_TRY,
+                (_m6, _w6, _try_state()))
         finally:
             globals()["CRYPTO_BATCH_TRY"] = _orig_try
+            globals()["crypto_kline_symbols"] = _orig_kline
+            globals()["crypto_b5_probe"] = _orig_probe
     chk("⑬b' **建步骤/自检不烧额度**：carrier_scripts()/build_steps(crypto) 不动 attempts，"
         "只有 commit=True 才 +1（旧行为一次 self-test 烧光当天 6 次 ⇒ 真跑全被闸挡）",
         _a1 == 1 and _a2 == 1 and _a3 == 2,
         f"carrier+build_steps 后={_a1}（应 1）/ commit=False 后={_a2}（应 1）/ commit=True 后={_a3}（应 2）")
+    # ── ⑬f/g：b5 积压的**跨文件契约**（生产者在 `加密归档源.py` 的 dry-run 分支）──────────
+    chk("⑬p-1 积压口径：三集统一读 `plan_units`（mark_price 兼容旧键 `plan_pairs`）并相加",
+        crypto_b5_backlog({"datasets": {"metrics": {"plan_units": 524},
+                                        "funding": {"plan_units": 36},
+                                        "mark_price": {"plan_pairs": 3}}})
+        == {"per": {"metrics": 524, "funding": 36, "mark_price": 3}, "total": 563},
+        crypto_b5_backlog({"datasets": {"metrics": {"plan_units": 524},
+                                        "funding": {"plan_units": 36},
+                                        "mark_price": {"plan_pairs": 3}}}))
+    chk("⑬p-2 envelope 缺 `plan_units`（命名漂移）⇒ 记 0（不是无穷大：防「读不懂就无界重跑」）",
+        crypto_b5_backlog({"datasets": {"metrics": {"plan_days": 2},
+                                        "funding": {}, "mark_price": {}}})["total"] == 0,
+        crypto_b5_backlog({"datasets": {"metrics": {"plan_days": 2}}}))
+    _arch_src = (ROOT / "scripts" / "v2" / "落地" / "加密归档源.py").read_text(encoding="utf-8")
+    chk("⑬q-1 **跨文件契约**：`加密归档源.py` 的 dry-run 必须给 metrics/funding/mark_price "
+        "**每个数据集**产出 `plan_units`（删/改名 ⇒ 闸永远读成 0 ⇒ 积压盲区静默复活）",
+        "plan_units=_units" in _arch_src and 'agg2["plan_units"] = _units' in _arch_src
+        and 'agg3["plan_units"] = len(pend)' in _arch_src,
+        [ln.strip()[:80] for ln in _arch_src.splitlines() if "plan_units" in ln][:6])
+    chk("⑬q-2 `crypto_kline_symbols` 的 SQL 真能跑（真库执行一次、不断言值 —— 抓 SQL 漂移）",
+        isinstance(crypto_kline_symbols(crypto_batch_day()), int),
+        "读 crypto lake 失败 ⇒ 闸的②数据闸会 fail-open 到 full（旧行为），但那是兜底不是正常路径")
     _nst = {s[0]: s for s in build_steps("cryptonight", "20260101", "2026-01-01")}
     chk("⑬c cryptonight 四段齐备（n0=事实层 / n1=入库 / n2=归档源 / n3=质检 / n4=维护）",
         all(k in _nst for k in ("n0", "n1", "n2", "n3", "n4"))
@@ -3692,11 +4282,26 @@ def _selftest() -> int:
         f"{CRYPTO_LOCK_WAIT_S} + {_sum} = {CRYPTO_LOCK_WAIT_S + _sum}s（上限 21600s）")
     _b0_argv = build_steps("cryptobatch", "20260101", "2026-01-01")[0][2]
     _bg = (_b0_argv[_b0_argv.index("--budget") + 1] if "--budget" in _b0_argv else "")
-    chk("⑬f' b0 是**整日全档一次取**（--raw-only + --budget 5400 + --freqs 全 8 档），"
-        "不是「每小时 2 档」的滚动形态",
-        "--raw-only" in _b0_argv and _bg == "5400"
+    # ⑬f' 2026-11-07 改：预算由 **实测 p95 推导**（p95 6,061.9s × 1.2 = 7,274 ⇒ 取整 7,320），
+    #   判据从"必须等于 5400"改成"**必须等于 7,320 且 ≥ 实测 p95**" —— 谁把它调小到低于 p95，
+    #   这条当场红（不许用"调小预算"来掩盖分布漂移）。
+    _p95_b0_s = 6061.9
+    chk("⑬f' b0 是**整日全档一次取**（--raw-only + --budget 7320（实测 p95×1.2）+ --freqs 全 8 档）",
+        "--raw-only" in _b0_argv and _bg == "7320"
+        and float(_bg) >= _p95_b0_s
         and any("1m,5m,15m,30m,1h,4h,8h,1d" == a for a in _b0_argv),
-        f"--budget={_bg!r} argv={_b0_argv[-8:]}")
+        f"--budget={_bg!r}（p95={_p95_b0_s}s）argv={_b0_argv[-8:]}")
+    chk("⑬f''' b0 步超时 > 子进程自停预算（跑不完要以 budget_exhausted 收尾，不许被硬超时砍成 124）",
+        build_steps("cryptobatch", "20260101", "2026-01-01")[0][5] > float(_bg or 0),
+        f"步超时 {build_steps('cryptobatch', '20260101', '2026-01-01')[0][5]}s vs --budget {_bg}s")
+    # ⑬f'''' 步内心跳（2026-11-07）：b0 实测 101 分钟无任何输出 ⇒ 值班判不了"在动/卡住"。
+    #   判据：①`run_step` 走带心跳的实现 ②间隔 ≤600s（10 分钟内必有采样）③心跳行含"在动/静默"。
+    _src = open(__file__, encoding="utf-8").read()
+    chk("⑬f'''' 步内进度心跳已接（run_step → _run_capture_with_heartbeat；间隔 ≤600s；含在动/静默判读）",
+        "_run_capture_with_heartbeat(argv, sid=sid, tmo=tmo" in _src
+        and STEP_HEARTBEAT_S <= 600
+        and "在动" in _src and "本心跳无新增" in _src,
+        f"STEP_HEARTBEAT_S={STEP_HEARTBEAT_S}s")
     chk("⑬f'' crypto phase 的锁等待上限单独收紧（不再吃全局缺省 ⇒ 光等锁就吃光整轮）",
         phase_wait_budget("crypto") == CRYPTO_LOCK_WAIT_S < DEFAULT_WAIT_S
         and "phase_wait_budget(a.phase, a.wait_writers)" in open(__file__, encoding="utf-8").read(),
@@ -5030,7 +5635,14 @@ def main() -> int:
             return 0
         print(f"  月度守卫：{_pwhy}", flush=True)
 
-    steps = build_steps(a.phase, day, today, gate_commit=True)
+    # 🔴 2026-11-05（DEF-20261105-01 同族）：**`--dry-run` 不许烧额度**。
+    #    实测：`--phase crypto --dry-run` 走的是同一个 `build_steps(..., gate_commit=True)`，
+    #    而 dry-run 分支在 `if a.dry_run: return 0` 处就返回了 —— 额度却已经记上了
+    #    （2026-11-05 09:38 我为了取证据跑了一次 dry-run，`加密批处理_尝试.json` 立刻变成
+    #     `{"day":"2026-11-04","attempts":1,"b5_attempts":0}`；若那一次判的是 b5 通道，
+    #     就会白吃 2 次里的一次，真重试反而被"今日已补跑满"挡住）。
+    #    与 DEF-20261102-05（建步骤/自检不许记账）**同一族病**：判据只该由"真跑"触发。
+    steps = build_steps(a.phase, day, today, gate_commit=not a.dry_run)
     only = set((a.only or "").split(",")) - {""}
     skip = set((a.skip or "").split(",")) - {""}
 
