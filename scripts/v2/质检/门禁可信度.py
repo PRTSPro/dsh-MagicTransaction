@@ -13,6 +13,7 @@ r"""门禁可信度（元判据）—— 回答「**门禁自己可不可信**�
 
 五条判据（全部从**事实**读，不看配置的自我声明）：
   G1 覆盖度      — 每个域在最近 N 天的**非 --fast** 门禁运行里真跑过吗？（事实源：门禁自身的 gate.domain 事件）
+                   **按 `run_id` 归组**（2026-11-09 修：按"文件"归组会把 argv 张冠李戴 ⇒ 覆盖度误报，见 `load_gate_history`）
   G2 空转        — 该域是否**只**以 `--self-test` 形式出现（自检顶替真判据）；有真跑档的不算
   G3 声明≠登记   — 原始层"声明在役的域"必须**全部**登记进规则表（F3 那类假绿的机械版）
   G4 rc 分布     — 连续红（长期红=训练人忽略）与"从未红过且无负例"（假绿嫌疑）都要报出来
@@ -176,21 +177,64 @@ def _gate_run_files(days: int, logs_root: Path | None = None) -> list[Path]:
     return sorted(out)
 
 
-def load_gate_history(days: int):
-    """扫近 N 天的门禁运行日志（布局无关，见 `_gate_run_files`）→ 每次运行的 argv 与逐域 rc。"""
+def _parse_ts(s):
+    """日志 `ts`（ISO 8601 带 +08:00）→ **naive 本地** `datetime`；认不出 ⇒ ``None``。
+
+    为什么必须转 naive：`judge_coverage` 要拿它与 `GATE_SRC` 的 mtime
+    （`datetime.fromtimestamp(...)`，naive）比较来判"新域宽限"；naive 与 aware 相减会
+    `TypeError`。本机时钟 = +08:00 ⇒ `astimezone()` 到本地后抹掉 tzinfo 即为本地墙钟时刻。
+    """
+    if not s:
+        return None
+    if isinstance(s, datetime):
+        return s.replace(tzinfo=None) if s.tzinfo else s
+    try:
+        return datetime.fromisoformat(str(s)).astimezone().replace(tzinfo=None)
+    except (TypeError, ValueError):
+        return None
+
+
+def _domain_rows(j):
+    """把一条 `gate.domain` 事件压成覆盖度需要的四元组。"""
+    return {"name": str(j.get("msg", "")).split(" rc=")[0],
+            "rc": j.get("rc"),
+            "warn": bool((j.get("data") or {}).get("warn")),
+            "skip": bool((j.get("data") or {}).get("skip"))}
+
+
+def load_gate_history(days: int, logs_root: Path | None = None):
+    r"""扫近 N 天的门禁运行日志（布局无关，见 `_gate_run_files`）→ 每次运行的 argv 与逐域 rc。
+
+    🔴 2026-11-09 修「覆盖度事实源串行」真缺陷（**按文件**归组 → **按 `run_id`** 归组）：
+      旧实现把一个**分段文件**当成一次门禁运行，argv 取该文件里**最后一个** `run.start`。
+      分段布局（`logs\<日>\seg-misc-NNNN.jsonl`）是**多进程共享**的，于是：
+        ① 一个文件里常装**多次**门禁运行 ⇒ 它们的逐域 rc 被并成一条记录（次数/rc 序列失真）；
+        ② 文件里最后那个 `run.start` 往往属于**别的命令**（`md_tools backtest`、
+           `archive-month --help`、交付图表 …）⇒ **门禁运行被记成 `unknown` 档**
+           ⇒ G1 判"没有一次 `--sec` 覆盖"**全是误报**。
+      实证（2026-11-09 02:xx）：「会话异常」7 条记录档位全是 `unknown`；
+      按 `run_id` 归组后实为 `--sec`×3 + `--only/--affect`×3 + `--full`×1
+      ⇒ 该域**一直有 sec 档覆盖**，读数错、判据没错。同理，旧读法把"每次运行 77 域"压成
+      "每文件 1 次"，全量档次数也从 `--full` 真实的 49 次读成 19 次。
+      改法：`gate.domain` 自带 `run_id`，**同一 `run_id` 的 `run.start` + 全部 `gate.domain`** 才是一次运行。
+      · 找不到该 `run_id` 的 `run.start` ⇒ ``argv=None``（**档位 unknown，不给任何覆盖**）——
+        **不许**退回 ``[]``：`run_tier([])` 会按"无旗标 = 历史全量"记成真覆盖（那是假绿）。
+      · 老日志若连 `run_id` 都没有（2026-10 以前的布局）⇒ 退回**按文件**归组（旧行为）；
+        这类记录同样受上一条约束（argv 缺失即 unknown）。
+    `logs_root`：只给自检注入临时目录用（真实调用一律缺省 = `LOGS`）。
+    """
     cut = date.today() - timedelta(days=days)
-    runs = []
-    for f in _gate_run_files(days):
+    by_id: dict[str, dict] = {}
+    legacy: list[dict] = []
+    for f in _gate_run_files(days, logs_root=logs_root):
         d = _date_of(f)
         if d is None or d < cut:
             continue
-        argv, doms, ts = None, [], None
+        # 时间戳：老布局 `20261014-021141-33032-门禁.jsonl`（**拿不到不算错**，下面用事件的 ts）
+        m = re.match(r"(\d{8})-(\d{6})-", f.name)
+        fname_ts = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S") if m else None
+        f_argv, f_doms = None, []          # 本文件里**无 run_id** 的老格式记录（≤2026-10 的布局）
         try:
-            # 时间戳：老布局 `20261014-021141-33032-门禁.jsonl`；分段布局 `seg-misc~pXXXX-0001.jsonl`
-            # **拿不到文件名时间戳不算错**（下面仍会用 gate.domain 事件里的 ts），只是排序退化。
-            m = re.match(r"(\d{8})-(\d{6})-", f.name)
-            if m:
-                ts = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
             for ln in f.read_text(encoding="utf-8", errors="replace").splitlines():
                 ln = ln.strip()
                 if not ln:
@@ -200,18 +244,30 @@ def load_gate_history(days: int):
                 except Exception:
                     continue
                 ev = j.get("event")
+                if ev not in ("run.start", "gate.domain"):
+                    continue
+                rid = j.get("run_id")
+                if not rid:                     # 老格式：按文件归组（旧行为）
+                    if ev == "run.start":
+                        f_argv = (j.get("data") or {}).get("argv")
+                    else:
+                        f_doms.append(_domain_rows(j))
+                    continue
+                rec = by_id.setdefault(str(rid), {"file": f.name, "date": d, "ts": None,
+                                                  "argv": None, "doms": []})
                 if ev == "run.start":
-                    argv = (j.get("data") or {}).get("argv")
-                elif ev == "gate.domain":
-                    doms.append({"name": str(j.get("msg", "")).split(" rc=")[0],
-                                 "rc": j.get("rc"),
-                                 "warn": bool((j.get("data") or {}).get("warn")),
-                                 "skip": bool((j.get("data") or {}).get("skip"))})
-        except Exception:
+                    rec["argv"] = (j.get("data") or {}).get("argv")
+                else:
+                    rec["doms"].append(_domain_rows(j))
+                    rec["ts"] = rec["ts"] or _parse_ts(j.get("ts"))
+        except OSError:
             continue
-        if doms:
-            runs.append({"file": f.name, "date": d, "ts": ts, "argv": argv or [], "doms": doms})
-    runs.sort(key=lambda r: (r["date"], r["file"]))
+        if f_doms:
+            legacy.append({"file": f.name, "date": d, "ts": fname_ts,
+                           "argv": f_argv, "doms": f_doms})
+    runs = [r for r in by_id.values() if r["doms"]] + legacy
+    # 排序按**事件时刻**（同一文件里多次运行也能按真实先后排；G4 的"连续 3 次红"依赖此序）。
+    runs.sort(key=lambda r: (r["date"], r["ts"] or datetime.min, r["file"]))
     return runs
 
 
@@ -256,6 +312,18 @@ def run_tier(argv) -> str:
     if not a:
         return "full"          # 2026-11-03 前的"无旗标 = 全量"历史口径（旧日志就是这种）
     return "unknown"
+
+
+def rec_tier(rec: dict) -> str:
+    """一条运行记录属于哪一档 —— **argv 未知（没见过该 `run_id` 的 `run.start`）⇒ `unknown`**。
+
+    为什么不能退回 `run_tier(rec.get("argv") or [])`：`run_tier([])` 的语义是"**老日志没记旗标
+    ⇒ 按历史口径算全量**"。把"读不到 argv"混进"argv 真的是空"，等于给一次来路不明的运行
+    记真覆盖 —— 那正是 `covers()` 里 `unknown` 分支要防的假绿（2026-11-09 修覆盖度事实源时补上）。
+    """
+    if rec.get("argv") is None:
+        return "unknown"
+    return run_tier(rec["argv"])
 
 
 def covers(tier: str, cls: str) -> bool:
@@ -319,7 +387,7 @@ def judge_coverage(gates, runs, days, fresh_gates=None, classes=None):
     cls_of = classes if classes is not None else load_domain_class()
     cov = {}
     for r in runs:
-        tier = run_tier(r["argv"])
+        tier = rec_tier(r)
         for d in r["doms"]:
             c = cov.setdefault(d["name"], {"runs": 0, "full": 0, "rcs": [], "last": None,
                                            "tiers": {}})
@@ -330,7 +398,7 @@ def judge_coverage(gates, runs, days, fresh_gates=None, classes=None):
             c["rcs"].append(d["rc"])
             c["last"] = r["date"]
     rows, fails, warns = [], [], []
-    full_runs = [r for r in runs if run_tier(r["argv"]) == "full"]
+    full_runs = [r for r in runs if rec_tier(r) == "full"]
     # 「新域宽限」：门禁.py 的 GATES 被改过之后还没跑过 ⇒ 该域"从未出现"是**必然**的，
     # 不是缺陷（2026-10-14 首跑就撞上：新加的两条域自己判自己"从未跑过" = 假红）。
     gate_mtime = datetime.fromtimestamp(GATE_SRC.stat().st_mtime)
@@ -589,6 +657,53 @@ def _selftest():
         chk("G1 事实源：老布局仍读得到", "20261014-021141-33032-门禁.jsonl" in _got, str(sorted(_got)))
         chk("G1 事实源：不含 gate.domain 的分段日志不被冒充",
             "seg-misc~p99999999-0001.jsonl" not in _got, str(sorted(_got)))
+
+    # 🔴 2026-11-09 **归组方式**回归（真缺陷：见 `load_gate_history` docstring 与
+    #    `工作区\数据运维\20261109\门禁红域定性.md`）：分段日志是**多进程共享**的 ——
+    #    一个文件里可以装多次运行，且文件里最后那个 `run.start` 常属于**别的命令**。
+    #    旧实现（一个文件 = 一次运行、argv 取文件里最后一个）⇒ 门禁运行被记成 `unknown`。
+    #    事故读数：「会话异常」7 次全 `unknown` ⇒ G1 判"最近 30 天没有一次 --sec 覆盖"，
+    #    而按 `run_id` 归组后实为 `--sec`×3 + `--only/--affect`×3 + `--full`×1（一直有覆盖）。
+    #    下面 5 例各自能红：把归组退回"按文件" ⇒ G1k/G1l 红；argv 缺失退回 `[]`（假绿）⇒ G1n/G1o 红。
+    with _tf.TemporaryDirectory() as _td2:
+        _root2 = Path(_td2)
+        _d2 = (date.today() - timedelta(days=1)).isoformat()
+        (_root2 / _d2).mkdir(parents=True)
+        (_root2 / _d2 / "seg-misc~p11111111-0001.jsonl").write_text("\n".join([
+            json.dumps({"event": "run.start", "run_id": "G-A", "ts": "2026-11-08T09:26:11+08:00",
+                        "data": {"argv": ["--sec"]}}),
+            json.dumps({"event": "gate.domain", "run_id": "G-A", "ts": "2026-11-08T09:26:13+08:00",
+                        "msg": "X域 rc=0", "rc": 0}),
+            # ↓ 同一个文件里**后面**还有别的命令的 run.start —— 旧实现就是被它带错的
+            json.dumps({"event": "run.start", "run_id": "O-B",
+                        "data": {"argv": ["backtest", "--json"]}}),
+            json.dumps({"event": "gate.domain", "run_id": "G-C", "ts": "2026-11-08T10:46:14+08:00",
+                        "msg": "Y域 rc=0", "rc": 0}),
+            json.dumps({"event": "run.start", "run_id": "G-C", "ts": "2026-11-08T10:46:14+08:00",
+                        "data": {"argv": ["--only", "Y域"]}}),
+            # ↓ 这条运行**没有** run.start（日志缺段/被清理）⇒ argv 未知
+            json.dumps({"event": "gate.domain", "run_id": "G-D", "ts": "2026-11-08T11:00:00+08:00",
+                        "msg": "Z域 rc=0", "rc": 0}),
+        ]), encoding="utf-8")
+        _hist = load_gate_history(30, logs_root=_root2)
+        _by = {}
+        for _r in _hist:
+            for _dd in _r["doms"]:
+                _by[_dd["name"]] = _r
+        chk("G1k 同一分段文件里的多次运行**按 run_id 分开**（不被并成一条）",
+            sorted(_by) == ["X域", "Y域", "Z域"], str(sorted(_by)))
+        chk("G1l argv 取自**同一 run_id** 的 run.start（`--sec` 不被文件末尾的 backtest 顶掉）",
+            rec_tier(_by["X域"]) == "sec", rec_tier(_by["X域"]))
+        chk("G1m 同文件内另一条运行仍认出自己的档位（`--only` ⇒ explicit）",
+            rec_tier(_by["Y域"]) == "explicit", rec_tier(_by["Y域"]))
+        chk("G1n 该 run_id 没有 run.start ⇒ `unknown`（**不许**当「无旗标 = 全量」给覆盖）",
+            rec_tier(_by["Z域"]) == "unknown", rec_tier(_by["Z域"]))
+        _g1 = [{"name": n, "entry": "x", "argv": ["x.py"], "why": "", "fast": False,
+                "self_only": False} for n in ("X域", "Y域", "Z域")]
+        _f1k = judge_coverage(_g1, _hist, 30, fresh_gates=False, classes={
+            "X域": "struct", "Y域": "struct", "Z域": "struct"})[1]
+        chk("G1o struct 域：`--sec`/`--only` 算覆盖，argv 缺失的那条**判红**（不放宽）",
+            len(_f1k) == 1 and "Z域" in _f1k[0], str(_f1k)[:120])
     rows, fails, warns = judge_selfonly(
         [{"name": "Y域", "entry": "y", "argv": ["y.py", "--self-test"], "why": "",
           "fast": True, "self_only": True},
@@ -653,7 +768,7 @@ def main() -> int:
     # 日更闭环缺口（只报事实，不判 FAIL）：日更收尾跑的是 --fast，跳过的正是 fast=False 的那批域。
     # 「日更是否必须覆盖它们」属"定义什么算合格"（老板 2026-10-14 标准 ①），故此处只列出让缺口可见。
     skipped = [g["name"] for g in gates if not g["fast"]]
-    last_full = max((r["date"] for r in runs if run_tier(r["argv"]) == "full"), default=None)
+    last_full = max((r["date"] for r in runs if rec_tier(r) == "full"), default=None)
     out(f"    ⇒ 日更档（--fast）会跳过 {len(skipped)} 个 fast=False 的域：{', '.join(skipped)}")
     out(f"    ⇒ 最近一次**全量档**门禁：{last_full.isoformat() if last_full else '（近期没有）'}"
         f"  ← 上述域只有全量档或独立调用才会真跑")

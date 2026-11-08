@@ -16,7 +16,14 @@ r"""K 线**取数源 ↔ 执行场所解耦** + 4h 重采样深度门槛 回归�
 | S3 | 主网取数全失败 ⇒ **fail-closed 拒跑**（`skipped` + `code=BARS_UNAVAILABLE`），**不回退 testnet**、不拿旧缓存出目标 | 去掉那条 raise ⇒ S3 红 |
 | S4 | 缓存数据源标记：标记 ≠ 本轮取数源 / 无标记 ⇒ **拒绝出窗**；`merge(source=…)` 换源时把异源老行整份丢弃 | 删掉 `check_source` ⇒ S4 红 |
 | S5 | 4h 重采样深度：`MIN_4H_ROWS=2400` ⇒ 38,400 根 15m；**用策略同一条 SQL（`time_bucket`+`row_number`）实测** max rn == 2400；少一根 ⇒ 2399（sh 门槛不成立） | 把门槛改小 ⇒ S5 红 |
-| S6 | `MIN_4H_ROWS` **绑在策略正本上**：扫活跃策略的 `rn >= N` 与最大 `ROWS BETWEEN N PRECEDING`，都要 ≤ 2400 | 策略侧把门槛调大 ⇒ S6 红 |
+| S6 | `MIN_4H_ROWS` **绑在策略正本上**：用**生产加载器**加载 `crypto_magic_r5*.py`，调策略自己的 `signals(ctx)` 取**注参后** SQL，扫 `rn >= N` 与最大 `ROWS BETWEEN N PRECEDING`，都要 ≤ 2400；参数与渲染值互相钉住 | 策略侧把门槛改大 / 删掉门槛 ⇒ S6 红（S6f 变异自证常驻跑这两例） |
+
+> 🔴 **2026-11-08 判据修理**（本轮门禁「加密实盘测试（快档）」红的根因）：
+> 旧 S6 用正则扫**源码文本** `rn >= (\d+)`。2026-11-07 `REQ-20261107-03`（A 类重构：SQL 模板
+> 占位 + 参数一处真源）后，门槛变成 `rn >= __SH_MIN_RN__`（数字在 `CONFIG["params"]["sh_min_rn"]`）
+> ⇒ 源码里再无字面量：S6b **恒红**，而 S6c/S6d 的 `max(rns or [0])` 在空集上**恒绿**（空扫假绿）。
+> 现判据与"门槛怎么写"解耦、只认**注参后的数字**；自证 = 临时目录三份变异副本（改大/删除/原样，
+> 见 S6f），**不碰**策略正本。
 """
 from __future__ import annotations
 
@@ -187,6 +194,82 @@ def _tiny_strategy(dirp: Path, symbols: list[str]) -> Path:
         '              FROM bars""")\n',
         encoding="utf-8")
     return p
+
+
+# ────────────────────────── S6 判据：策略正本 → **渲染后** SQL ──────────────────────────
+# 为什么不能扫源码文本（2026-11-08 判据修理的根因）：
+#   2026-11-07 `REQ-20261107-03`（A 类重构：SQL 模板占位 + 参数一处真源）之后，
+#   `crypto_magic_r5.py` 的门槛变成 `rn >= __SH_MIN_RN__`，数字在 `CONFIG["params"]["sh_min_rn"]`
+#   ⇒ 旧正则 `rn >= (\d+)` 在源码里**一条都扫不到**：
+#     ① S6b（源码里存在门槛）**恒红**（本轮门禁红的就是这条）；
+#     ② 更危险的是 S6c/S6d 用 `max(rns or [0])` —— 空集恒绿 ⇒ **空扫假绿**，
+#        策略真把门槛提到 5000 也照样绿。
+# 现口径 = 用**生产加载器** `strategy.loader.load()` 加载正本，再调**策略自己的 `signals(ctx)`**
+#   取**注参后**的 SQL 再抽门槛 ⇒ 与"门槛写成字面量 / 占位符 / f-string"解耦，
+#   但门槛的**数字**一变必红（自证见 S6f：门槛改大 / 删掉门槛 ⇒ 必红；原样 ⇒ 绿）。
+class _SqlCap:
+    """截 `signals()` 产出的 SQL（不执行 SQL、不连库；S6 只需要 ctx 的这一条能力）。"""
+
+    sql: str | None = None
+
+    def sql_signal(self, sql: str) -> str:
+        self.sql = sql
+        return sql
+
+
+def _render_strategy_sql(path: Path) -> tuple[str, dict]:
+    """加载策略正本并取 `signals()` 的**渲染后** SQL（= 回测/实盘同一条注参路径）。"""
+    sys.path.insert(0, str(REPO / "apps"))
+    from strategy import loader                                  # noqa: PLC0415
+
+    strat = loader.load(str(path))
+    cap = _SqlCap()
+    strat.signals(cap)
+    if not cap.sql:
+        raise RuntimeError("signals() 没有调用 ctx.sql_signal ⇒ 取不到 SQL")
+    return cap.sql, dict(strat.config.get("params") or {})
+
+
+def _gate_scan(sql: str) -> tuple[list[int], list[int]]:
+    """从渲染后 SQL 抽 (4h 行号门槛 list, ROWS 窗口前置数 list)。
+
+    * 行号门槛 = `<别名> rn >= <数字>`（`(?<![\\w])rn` 排除 `ev_rn` 这类列名；右值须字面量）；
+    * 窗口深度 = `ROWS BETWEEN <数字> PRECEDING`（窗口长度 = 数字 + 1 根）。
+    """
+    rns = [int(m) for m in re.findall(r"(?<![\w])rn\s*>=\s*(\d+)", sql)]
+    rows = [int(m) for m in re.findall(r"ROWS\s+BETWEEN\s+(\d+)\s+PRECEDING", sql)]
+    return rns, rows
+
+
+def _judge_strategy(path: Path) -> dict:
+    """单只策略的 S6 判读（纯计算：不连库、不执行 SQL）。"""
+    sql, params = _render_strategy_sql(path)
+    rns, rows = _gate_scan(sql)
+    return {
+        "name": path.name,
+        "sql_len": len(sql),
+        "rns": rns,
+        "rows": rows,
+        "rows_max_len": (max(rows) + 1) if rows else None,
+        "declared_sh_min_rn": params.get("sh_min_rn"),
+    }
+
+
+def _s6_problems(j: dict) -> list[str]:
+    """S6 的问题清单（空 = 绿）。变异自证复用**同一段**判断，避免"两套口径"。"""
+    probs: list[str] = []
+    if not j["rns"]:
+        probs.append("no_rn_gate")               # S6b：一条 4h 行号门槛都没有
+    elif max(j["rns"]) > BC.MIN_4H_ROWS:
+        probs.append("rn_gt_min_4h_rows")        # S6c：策略要的比缓存深度还多
+    if j["rows_max_len"] is None:
+        probs.append("no_rows_window")           # S6d：扫不到窗口 ⇒ 判据空转，必须红
+    elif j["rows_max_len"] > BC.MIN_4H_ROWS:
+        probs.append("rows_gt_min_4h_rows")
+    d = j["declared_sh_min_rn"]
+    if d is not None and (not j["rns"] or int(d) != max(j["rns"])):
+        probs.append("declared_param_mismatch")  # S6e：参数与渲染值漂移（一处真源）
+    return probs
 
 
 def main() -> int:                                              # noqa: PLR0915
@@ -397,19 +480,64 @@ def main() -> int:                                              # noqa: PLR0915
                (got is None) is expect_ok, str(got)[:160])
 
     # ── S6：门槛绑在策略正本上（策略侧要求变大 ⇒ 这里红）───────────
-    print("\n== S6 MIN_4H_ROWS 绑策略正本（rn 门槛 / 最大 ROWS 窗口）==")
-    strat_files = sorted((REPO / "apps" / "strategy" / "examples" / "crypto").glob("crypto_magic_r*.py"))
-    strat_files = [p for p in strat_files if p.name in ("crypto_magic_r5.py",)]
-    ok("S6a 找到在役策略正本", len(strat_files) == 1, [p.name for p in strat_files])
+    # 判据口径 = **渲染后** SQL（见本文件上方的 `_judge_strategy`），不是源码文本形态。
+    print("\n== S6 MIN_4H_ROWS 绑策略正本（渲染后 SQL 的 rn 门槛 / 最大 ROWS 窗口）==")
+    # 「在役正本」= r5 家族（`crypto_magic_r5*.py`）：4h bar 行号年龄门槛的唯一使用者。
+    #   r1/r2/r3 的 `rn` 是**事件序号**、r3 走装配层 `age_bars` —— 扫它们会误判，故不含。
+    #   ⚠️ 部署切到新家族（r6 等）时，**先**把这里的 glob 跟上，否则本判据看不见新正本。
+    strat_files = sorted((REPO / "apps" / "strategy" / "examples" / "crypto").glob("crypto_magic_r5*.py"))
+    ok("S6a 找到在役策略正本（r5 家族，且含注册正本 crypto_magic_r5.py）",
+       len(strat_files) >= 1 and any(p.name == "crypto_magic_r5.py" for p in strat_files),
+       [p.name for p in strat_files])
+
+    judged: list[dict] = []
+    for p in strat_files:
+        try:
+            judged.append(_judge_strategy(p))
+        except Exception as e:                                   # noqa: BLE001
+            ok(f"S6 解析 {p.name}（fail-closed：判不了 = 红）", False, f"{type(e).__name__}: {e}")
+    ok("S6 至少判读了一个正本（防 glob 断/改名导致的空扫假绿）", bool(judged), judged)
+    for j in judged:
+        probs = _s6_problems(j)
+        ok(f"S6b {j['name']} 渲染后 SQL 里有 4h 行号门槛", "no_rn_gate" not in probs,
+           f"实测 rn 门槛={j['rns']}（判的是注参后的 SQL，{j['sql_len']}B；源码里可能只有占位符）")
+        ok(f"S6c {j['name']} 所有 rn 门槛 ≤ MIN_4H_ROWS", "rn_gt_min_4h_rows" not in probs,
+           f"max rn={max(j['rns'] or [0])} vs MIN_4H_ROWS={BC.MIN_4H_ROWS}")
+        ok(f"S6d {j['name']} 最大 ROWS 窗口 ≤ MIN_4H_ROWS", "no_rows_window" not in probs
+           and "rows_gt_min_4h_rows" not in probs,
+           f"max rows={j['rows_max_len']} vs {BC.MIN_4H_ROWS}")
+        if j["declared_sh_min_rn"] is not None:
+            ok(f"S6e {j['name']} params.sh_min_rn 与渲染值一致（一处真源不许漂）",
+               "declared_param_mismatch" not in probs,
+               f"params={j['declared_sh_min_rn']} vs 渲染={j['rns']}")
+
+    # ── S6f：变异自证（同一套判读 + 三份临时副本；**不碰**策略正本）──
+    # 这是"判据能变红"的常驻证明：策略侧把门槛改大 / 删掉门槛，S6 必红；原样必绿。
     if strat_files:
-        src = strat_files[0].read_text(encoding="utf-8")
-        rns = [int(m) for m in re.findall(r"rn >= (\d+)", src)]
-        rows = [int(m) for m in re.findall(r"ROWS BETWEEN (\d+) PRECEDING", src)]
-        ok("S6b 策略里存在 4h 行号门槛", bool(rns), rns)
-        ok("S6c 所有 rn 门槛 ≤ MIN_4H_ROWS", max(rns or [0]) <= BC.MIN_4H_ROWS,
-           f"max rn={max(rns or [0])} vs MIN_4H_ROWS={BC.MIN_4H_ROWS}")
-        ok("S6d 最大 ROWS 窗口 ≤ MIN_4H_ROWS", max(rows or [0]) + 1 <= BC.MIN_4H_ROWS,
-           f"max rows={max(rows or [0]) + 1} vs {BC.MIN_4H_ROWS}")
+        anchor = next((p for p in strat_files if p.name == "crypto_magic_r5.py"), strat_files[0])
+        src = anchor.read_text(encoding="utf-8")
+        mut_dir = Path(tempfile.mkdtemp(prefix="_adata_s6_mut_"))
+        try:
+            big = re.sub(r'("sh_min_rn"\s*:\s*)\d+', r"\g<1>5000", src, count=1)
+            drop = re.sub(r"\s+AND\s+rn\s*>=\s*__SH_MIN_RN__", "", src, count=1)
+            fixtures = [
+                ("原样（未变异）", src, []),
+                ("门槛改大（sh_min_rn 5000）", big, ["rn_gt_min_4h_rows"]),
+                ("删掉 rn 门槛", drop, ["no_rn_gate", "declared_param_mismatch"]),
+            ]
+            for k, (tag, text, want) in enumerate(fixtures):
+                f = mut_dir / f"crypto_magic_r5_mut{k}.py"
+                f.write_text(text, encoding="utf-8")
+                got = _s6_problems(_judge_strategy(f))
+                if want:            # 夹具必须真的改动过源码，否则"红"不自证
+                    ok(f"S6f 夹具「{tag}」确实改动了策略源码", text != src,
+                       "正则没命中 ⇒ 下面的红不自证")
+                ok(f"S6f 变异自证「{tag}」⇒ {'必红' if want else '必须绿'}",
+                   bool(got) == bool(want) and all(c in got for c in want),
+                   f"期望 {want or '无问题'}，实测 {got}")
+        finally:
+            import shutil
+            shutil.rmtree(mut_dir, ignore_errors=True)
 
     # ── S7：资金费窗口对齐（部署阻塞项：稳态不许每轮重拉整窗）──────────
     print("\n== S7 资金费缓存保留天数按需求跨度放大（稳态零重拉）==")

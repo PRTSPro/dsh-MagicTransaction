@@ -24,6 +24,11 @@ r"""日更自动化体检 —— 定时任务"还在不在 + 还跑不跑得动"
      2026-10-18 追加 **XML `<Enabled>` 交叉核对**（独立于 ⑦ 的第二条读数：`false` ⇒ 判红）；
   ⑧ **写锁优先级接口在**且**载体一致**（`日更机械.py --help` 可跑且列出 `--priority`/`--yield-max`/
     `--with-lock`；机械任务的 `/TR` **不许**给自己写 `--priority >0`）—— 2026-10-15 加。
+  ⑫ **槽位新鲜度**（2026-11-08 加，DEF-20261108-06）：按 cron 的**星期语义**算近 7 天的到期槽位，
+    与调度器自己的流水 `~/.dsh/storages/data-daily/runs.jsonl` 对账 —— **到期却无触发记录 ⇒ 判红**；
+    `enabled` 但零流水 ⇒ 判红（从未运行）。**周末/未来槽位/上线前一律不算缺**（有负例，见 `--self-test` ⑫）。
+    为什么要有它：`原始层质检` RW-1 的 `want_days` 来自湖内已有日子、`--补漏` 只挑账本 partial/fail
+    ⇒ **"某天整天没跑"这类事故此前三处判据同时看不见**（2026-11-07 实测）。
 
 跑法：%PY% E:\A-data\scripts\v2\质检\日更自动化体检.py [--json] [--self-test]
 退出码：0 全过 / 1 有不过（每项 FAIL 都给出修法）。
@@ -969,6 +974,289 @@ def judge_pauses(rows: list) -> tuple[list, list]:
     return paused, bad
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# ⑫ 槽位新鲜度（2026-11-08 加，DEF-20261108-06 建议动作 5b）
+#
+# 判据：**按 cron 的星期语义**算区间内「本该有几次运行」（到期槽位），与**调度器自己的流水**
+#       `runs.jsonl` 对账 —— 到期却无触发记录 ⇒ FAIL；`enabled` 但零流水 ⇒ FAIL（从未运行）。
+#
+# 🔴 为什么载体必须是 `runs.jsonl` 而不是 `_state\日更\机械_*.json`（**实测踩过两个坑**）
+#    1. **任务 id ≠ phase**：`daily-ingest` 跑 `--phase ingest`、`crypto-batch` 跑
+#       `--phase cryptobatch`、`derive-0130`/`derive-1830` **共用** `--phase derive`；
+#       拿 id 当 phase ⇒ 除 4 个恰好同名的以外**全判红**（原型实测 10/12 任务误报）。
+#    2. **闸/幂等跳过不写机械台账**：`pools` 的月度闸跳过时调度器**有 run 记录**但没有
+#       `机械_pools_*.json` ⇒ 用机械台账会把"闸正常跳过"判成缺槽。
+#    ⇒ 判据回答的是"**这个槽位有没有被触发**"（调度器的账）；机械台账回答的是"跑出了什么"，
+#      只作**旁证列**，不判红。
+# 🔴 另外两条口径（同样有负例，见自检 ⑫）：
+#    · **未来槽位不算缺**（否则每天先红一次再自愈）；
+#    · **引擎/任务上线前不算缺**（`since` = `runs.jsonl` 最早一条；逐任务再取"首条流水 − 容差"）。
+# ─────────────────────────────────────────────────────────────────────────────
+
+#: 到期槽位与触发记录的**匹配容差（分钟）**。覆盖"排队/让路推迟启动"
+#: （实测 2026-11-03 的 17:00 槽，机械台账是 17:40 的让路留痕）。
+SLOT_TOLERANCE_MIN = 180
+
+#: 🔴 **in-flight 宽限（分钟）** —— 槽位到期后这么久之内、即使还没有触发记录，也**不判缺**。
+#:
+#: 为什么必须有（2026-11-08 首日实跑踩到，**自指误报**）：`derive-1830` 18:30:00 起跑，
+#: **第一步就是跑本体检**（derive 的 step 0），而调度器的 `runs.jsonl` **只在进程结束时才写**
+#: ⇒ 体检检查"18:30 这个槽位有没有触发"时**必然**看到"到期而(还)没记录" ⇒ 每轮自己把自己判红
+#: （实测 `机械_derive_20261108-183002.json` step 0 rc=1，原文见 DEF-20261108-06 §0b）。
+#: 同理 `derive-0130` 01:30 也会自红。
+#: ⚠️ 不能用 `state.json` 的 `lastRun` 判"在跑"：引擎的 `rt.running` **只在内存**
+#: （`engine.js:337` 明写"运行镜像（只在内存：nextFire / running / 补跑标记）"），
+#: state.json 里 `lastRun` 仍是**上一次**的记录。
+#: ⚠️ 也不用进程存在性：要枚举 Windows 进程 cmdline，代价与本判据"秒级离线"的定位不符。
+#: ⇒ 取"**槽位太新 ⇒ 可能仍在跑**"这条可靠且便宜的判据。宽限 **180 分钟**的依据是实测最长任务
+#:   时长（`crypto-batch` 08:15 那轮实测 **117~145 分钟**、`ingest` 46 分钟、`rawbackfill` 30 分钟、
+#:   `derive` 3 分钟）⇒ 3 小时覆盖任何一次运行。
+#:   代价：真漏跑要等 3 小时才判红（回看窗是 7 天 ⇒ 不影响"当天发现"）。
+SLOT_INFLIGHT_GRACE_MIN = 180
+
+#: ⑫ 的回看天数（与 b1 的 ann 窗口 7 天对齐：周末延迟最长 2 天，7 天够看）。
+SLOT_WINDOW_DAYS = 7
+
+#: 插件调度器的两个真相源（只读）：任务定义 + 运行流水。
+SCHED_TASKS_JSON = ROOT / "apps" / "dsh_data_daily" / "tasks.json"
+SCHED_RUNS_JSONL = (pathlib.Path(os.path.expanduser("~")) / ".dsh" / "storages"
+                    / "data-daily" / "runs.jsonl")
+
+#: 编排器台账目录（⑫ 的**旁证列**用；判红不看它）。
+MECH_LEDGER_DIR = ROOT / "_state" / "日更"
+
+_DOW_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+
+
+def cron_field(spec: str, lo: int, hi: int, *, dow: bool = False) -> set[int]:
+    """解析单个 cron 字段（`*` / `a` / `a-b` / `a-b/s` / 逗号列表）。dow 的 7 归一到 0（周日）。"""
+    out: set[int] = set()
+    for part in str(spec).split(","):
+        part = part.strip()
+        step = 1
+        if "/" in part:
+            part, st = part.split("/", 1)
+            step = int(st)
+        if part in ("*", ""):
+            a, b = lo, hi
+        elif "-" in part:
+            a_s, b_s = part.split("-", 1)
+            a, b = int(a_s), int(b_s)
+        else:
+            a = b = int(part)
+        for v in range(a, b + 1, step):
+            out.add(0 if (dow and v == 7) else v)
+    return out
+
+
+def cron_due_slots(expr: str, start, end, now=None) -> list:
+    """`expr` 在 [start, end]（含两端日）内的**到期时刻**；`now` 给定时**只保留已过去的**。
+
+    Vixie cron 的 dom/dow **OR 语义**：两者都受限时，**任一**匹配即到期。
+    """
+    from datetime import datetime as _dt, timedelta as _td      # noqa: PLC0415
+    f = str(expr).split()
+    if len(f) != 5:
+        raise ValueError(f"不是 5 段 cron：{expr!r}")
+    mins = cron_field(f[0], 0, 59)
+    hours = cron_field(f[1], 0, 23)
+    doms = cron_field(f[2], 1, 31)
+    months = cron_field(f[3], 1, 12)
+    dows = cron_field(f[4], 0, 6, dow=True)
+    dom_any = f[2].strip() == "*"
+    dow_any = f[4].strip() == "*"
+    out: list = []
+    d = start
+    while d <= end:
+        if d.month in months:
+            dom_ok = d.day in doms
+            dow_ok = ((d.weekday() + 1) % 7) in dows        # cron: 0 = 周日
+            if dom_any and dow_any:
+                day_ok = True
+            elif dom_any:
+                day_ok = dow_ok
+            elif dow_any:
+                day_ok = dom_ok
+            else:
+                day_ok = dom_ok or dow_ok                    # ← Vixie 的 OR
+            if day_ok:
+                for h in sorted(hours):
+                    for m in sorted(mins):
+                        out.append(_dt(d.year, d.month, d.day, h, m))
+        d += _td(days=1)
+    if now is not None:
+        out = [dt for dt in out if dt <= now]
+    return out
+
+
+def task_phase(task: dict) -> str | None:
+    """从 argv 取 `--phase X`（只用于机械台账旁证列，**不参与判红**）；取不到 ⇒ None。"""
+    args = (task.get("command") or {}).get("args") or []
+    for i, a in enumerate(args):
+        if a == "--phase" and i + 1 < len(args):
+            return str(args[i + 1])
+    return None
+
+
+def sched_tasks(path=None) -> dict:
+    """读插件任务定义 → {id: task}（只读）。文件缺失/坏 ⇒ 抛异常由调用方 fail-closed。"""
+    p = pathlib.Path(path or SCHED_TASKS_JSON)
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    ts = doc.get("tasks") or doc
+    if isinstance(ts, dict):
+        ts = list(ts.values())
+    return {t["id"]: t for t in ts if isinstance(t, dict) and t.get("id")}
+
+
+def sched_fires(path=None) -> dict:
+    """读调度器流水 → {task id: [触发时刻]}（只读）。文件缺失 ⇒ 空 dict（上层据此判红）。"""
+    p = pathlib.Path(path or SCHED_RUNS_JSONL)
+    out: dict = {}
+    if not p.exists():
+        return out
+    from datetime import datetime as _dt                         # noqa: PLC0415
+    for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            r = json.loads(ln)
+            ms = int(r["startedAt"])
+        except Exception:                                        # noqa: BLE001
+            continue
+        out.setdefault(str(r.get("task")), []).append(_dt.fromtimestamp(ms / 1000))
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def sched_fire_rcs(path=None) -> dict:
+    """调度器流水里的**退出码**：`{task: {触发时刻: rc}}`（只读，供 ⑫ 的 `rc` 旁证列）。
+
+    🔴 为什么要它（2026-11-08，老板/幕僚点出）：**"触发" ≠ "跑成"**。
+    实测 `crypto-retry-1515` 15:15 那轮**触发过**、但 `rc=3` 且**0 步一步没跑**（被外部写方饿死：
+    `加密日更.py` 长跑占着 crypto 域，`waited_s=258.7 > wait_budget_s=240` ⇒ 放弃）。
+    只报"到期/触发"会把这类事故显示成 `✓`。加 `rc` 列让它**看得见**（只展示、不判红 ——
+    判红会让"某轮失败"与"链断了"混成一种形态，而失败本身有 `failed` 台账）。
+    """
+    p = pathlib.Path(path or SCHED_RUNS_JSONL)
+    out: dict = {}
+    if not p.exists():
+        return out
+    from datetime import datetime as _dt                         # noqa: PLC0415
+    for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            r = json.loads(ln)
+            ms = int(r["startedAt"])
+        except Exception:                                        # noqa: BLE001
+            continue
+        out.setdefault(str(r.get("task")), {})[_dt.fromtimestamp(ms / 1000)] = r.get("exitCode")
+    return out
+
+
+def mech_ledger_count(phase: str | None, mech_dir=None) -> int:
+    """该 phase 在 `_state\\日更\\` 里的编排器台账份数（**旁证列**，不判红）。"""
+    if not phase:
+        return 0
+    d = pathlib.Path(mech_dir or MECH_LEDGER_DIR)
+    if not d.exists():
+        return 0
+    return len(list(d.glob(f"机械_{phase}_*.json")))
+
+
+def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
+                         mech_dir=None, fire_rcs: dict | None = None) -> tuple[list[str], dict]:
+    """⑫ 的判据本体（**纯函数**：只吃内存里的 tasks/fires，不读盘；自检直接喂夹具）。
+
+    返回 (fails, info)。判红条件：
+      · 某个**到期槽位**（≥ since、≤ now、按星期语义）在容差内**没有**触发记录；
+      · 任务 `enabled` 且 cron 合法，但**零**流水记录（从未运行）。
+    不判红：无到期槽位（如周末对 `1-5`）、未来槽位、上线前的槽位。
+    """
+    from datetime import datetime as _dt, timedelta as _td       # noqa: PLC0415
+    all_ts = [t for v in (fires or {}).values() for t in v]
+    g_since = min(all_ts) if all_ts else _dt(1970, 1, 1)
+    rows: list = []
+    fails: list[str] = []
+    notes: list[str] = []
+    for tid in sorted(tasks or {}):
+        t = tasks[tid] or {}
+        sch = t.get("schedule") or {}
+        if sch.get("kind") != "cron" or not t.get("enabled"):
+            continue
+        expr = sch.get("expr") or ""
+        got = list((fires or {}).get(tid) or [])
+        # 逐任务下界 = `max(引擎上线, 该任务首条流水)` **再减容差**。
+        # ⚠️ 减容差是必须的（实测两处踩到）：流水的 `startedAt` 常**略晚于**槽位时刻
+        #    （`backup-raw` 11-08 的 05:30 槽，run 记的是 05:30:00.974）⇒ 不减容差会把
+        #    "任务自己的第一个槽位"漏在窗口外，整个任务从表里消失（比误报更糟：静默）。
+        t_since = (max(g_since, min(got)) - _td(minutes=SLOT_TOLERANCE_MIN)
+                   if got else g_since)
+        try:
+            due_all = cron_due_slots(expr, start, end, now=now)
+        except Exception as e:                                   # noqa: BLE001
+            fails.append("⑫ %s：cron `%s` 解析失败（%s）—— 解析不了就算不过（fail-closed）"
+                         % (tid, expr, str(e)[:120]))
+            continue
+        due = [dt for dt in due_all if dt >= t_since]
+        ph = task_phase(t)
+        led = mech_ledger_count(ph, mech_dir)
+        if not got:
+            rows.append({"task": tid, "cron": expr, "due": len(due), "fired": 0,
+                         "ledgers": led, "missing": [], "never": True})
+            fails.append("⑫ %s：`enabled` 但**从未运行**（`runs.jsonl` 里零记录）—— "
+                         "任务挂了却一次都没跑，等于没挂" % tid)
+            continue
+        missing_all = [dt for dt in due
+                       if not any(abs((g - dt).total_seconds()) <= SLOT_TOLERANCE_MIN * 60
+                                  for g in got)]
+        # 🔴 **in-flight 宽限**（2026-11-08 修自指误报，见 `SLOT_INFLIGHT_GRACE_MIN`）：
+        #    槽位"太新"（距 now 不足宽限）且还没有触发记录 ⇒ 很可能**正在跑**（或刚跑完未落账）
+        #    ⇒ **不判红**，但要**可见**（列进 `in_flight`，打印时标 ⋯）。
+        #    这正是 `derive-1830` 18:30 / `derive-0130` 01:30 自查自己那一槽的情形。
+        missing, in_flight = [], []
+        for dt in missing_all:
+            if (now - dt).total_seconds() <= SLOT_INFLIGHT_GRACE_MIN * 60:
+                in_flight.append(dt)
+            else:
+                missing.append(dt)
+        # `rc` 旁证：该任务在窗口内的触发**退出码**（"触发 ≠ 跑成"，见 `sched_fire_rcs`）
+        rcs = sorted({rc for dt, rc in ((fire_rcs or {}).get(tid) or {}).items()
+                      if start <= dt.date() <= end and rc is not None})
+        if rcs and any(rc not in (0,) for rc in rcs):
+            notes.append("⚠ %s：窗口内触发过但**有非 0 退出码** %s —— 「触发 ≠ 跑成」，"
+                         "先看该轮台账（不是本判据判红；失败本身归 `failed`）"
+                         % (tid, rcs))
+        rows.append({"task": tid, "cron": expr, "due": len(due),
+                     "fired": len(due) - len(missing_all), "ledgers": led,
+                     "missing": [dt.strftime("%Y-%m-%d %H:%M") for dt in missing],
+                     "in_flight": [dt.strftime("%Y-%m-%d %H:%M") for dt in in_flight],
+                     "rcs": rcs, "never": False})
+        if in_flight:
+            notes.append("⋯ %s：%d 个槽位**到期未落账但在 in-flight 宽限（%d 分）内**，"
+                         "本轮不判红（%s）"
+                         % (tid, len(in_flight), SLOT_INFLIGHT_GRACE_MIN,
+                            "、".join(dt.strftime("%Y-%m-%d %H:%M") for dt in in_flight[:3])))
+        if missing:
+            fails.append("⑫ %s：cron `%s` 有 %d 个**到期槽位未触发**（%s）—— 调度链断了，"
+                         "数据不会自己补（先看 `scheduler.log` 与 `runs.jsonl`）"
+                         % (tid, expr, len(missing),
+                            "、".join(dt.strftime("%Y-%m-%d %H:%M") for dt in missing[:5])))
+    notes.append("起判 since=%s（引擎首条流水）；容差 ±%d 分；in-flight 宽限 %d 分；"
+                 "周末/未来/上线前不算缺"
+                 % (g_since.strftime("%Y-%m-%d %H:%M"), SLOT_TOLERANCE_MIN,
+                    SLOT_INFLIGHT_GRACE_MIN))
+    info = {"days": (end - start).days + 1,
+            "since": g_since.strftime("%Y-%m-%d %H:%M"),
+            "now": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "tolerance_min": SLOT_TOLERANCE_MIN,
+            "inflight_grace_min": SLOT_INFLIGHT_GRACE_MIN,
+            "rows": rows, "notes": notes,
+            "missing": [f for f in fails]}
+    return fails, info
+
+
 def self_test() -> int:
     """`judge_restartproof` / `judge_task_enabled` / `judge_xml_enabled` 的负例自检（纯函数，不碰 schtasks、不联网）。
 
@@ -1318,6 +1606,87 @@ def self_test() -> int:
        % (STAFF_START_DAY, ",".join(sorted(_skipped))),
        bool(_skipped) and not any(d in _fails_txt for d in _skipped)
        and not _skipped_b and bool(_f10b))
+
+    # ── ⑫ **槽位新鲜度**（2026-11-08 加，DEF-20261108-06 建议动作 5b）────────────────────
+    #    这组负例的存在理由：判据本身**极易误报**（原型第一版 10/12 任务误报），
+    #    而"长期误报训练人忽略告警"是本仓明令禁止的。每条都对应一次实测踩坑。
+    from datetime import date as _d11, datetime as _dt11                   # noqa: PLC0415
+    _MON, _SAT, _SUN = _d11(2026, 11, 2), _d11(2026, 11, 7), _d11(2026, 11, 8)
+    _ing = {"daily-ingest": {"id": "daily-ingest", "enabled": True,
+                             "schedule": {"kind": "cron", "expr": "0 17 * * 1-5"},
+                             "command": {"args": ["日更机械.py", "--phase", "ingest"]}}}
+    ck("⑫a `0 17 * * 1-5` 在 2026-11-07（周六）**到期槽位 = 0** —— 周末不得误报",
+       cron_due_slots("0 17 * * 1-5", _SAT, _SAT) == [])
+    ck("⑫b 同一 cron 在 2026-11-02（周一）~11-06（周五）= 5 个槽位，都在 17:00",
+       [d.strftime("%Y-%m-%d %H:%M") for d in cron_due_slots("0 17 * * 1-5", _MON, _d11(2026, 11, 6))]
+       == [f"2026-11-{d:02d} 17:00" for d in (2, 3, 4, 5, 6)])
+    ck("⑫c 口径区分：`0 17 * * *`（每天）在周六 = 1 ⇒ ⑫a 的 0 是**星期语义**换来的，不是实现漏了",
+       len(cron_due_slots("0 17 * * *", _SAT, _SAT)) == 1)
+    ck("⑫d 负例化身：把 `1-5` 当\"每天\" ⇒ 周六变 1（⑫a 立刻红）",
+       len(cron_field("1-5", 0, 6, dow=True)) == 5
+       and len(cron_field("*", 0, 6, dow=True)) == 7)
+    ck("⑫e Vixie dom/dow **OR** 语义：`0 0 1 * 1` 在 2026-11-01（周日且 1 号）= 1 次",
+       len(cron_due_slots("0 0 1 * 1", _d11(2026, 11, 1), _d11(2026, 11, 1))) == 1)
+    ck("⑫f dow 的 7 归一到 0（周日）：`0 0 * * 7` 与 `0 0 * * 0` 等价",
+       cron_due_slots("0 0 * * 7", _SUN, _SUN) == cron_due_slots("0 0 * * 0", _SUN, _SUN) != [])
+    # ⑫g **未来槽位不算缺**：13:00 判今天 22:40 的槽 ⇒ 到期 0（否则每天先红一次再自愈）
+    ck("⑫g **未来槽位不算缺**：13:00 判当天 22:40 的槽 ⇒ 到期 0 次；23:00 判 ⇒ 1 次",
+       cron_due_slots("40 22 * * *", _SUN, _SUN, now=_dt11(2026, 11, 8, 13, 0)) == []
+       and len(cron_due_slots("40 22 * * *", _SUN, _SUN, now=_dt11(2026, 11, 8, 23, 0))) == 1)
+    # ⑫h **任务 id ≠ phase**：拿 id 当 phase 会 100% 误报
+    ck("⑫h 任务 id ≠ phase：`daily-ingest` 的机械台账 phase 是 `ingest`；`backup-*` 无 phase",
+       task_phase(_ing["daily-ingest"]) == "ingest"
+       and task_phase({"command": {"args": ["md_tools.exe", "backup", "auto"]}}) is None)
+    # ⑫i **载体必须是 runs.jsonl**：闸跳过只有 run 记录、没有机械台账 ⇒ 不许判红
+    _fi = {"daily-ingest": [_dt11(2026, 11, 3, 17, 0, 5), _dt11(2026, 11, 4, 17, 0, 3),
+                            _dt11(2026, 11, 5, 17, 0, 2), _dt11(2026, 11, 6, 17, 0, 1)]}
+    _nodir = pathlib.Path("__no_such_mech_dir__")          # 旁证列必须能取 0（不读真实台账）
+    _f11, _i11 = judge_slot_freshness(_ing, _fi, _MON, _SAT, _dt11(2026, 11, 7, 12, 0),
+                                      mech_dir=_nodir)
+    ck("⑫i **载体必须是调度器流水**：4 条 run 记录 + 0 份机械台账 ⇒ **不判红**"
+       "（`pools` 闸跳过就是这形态）；且 11-07 周六不计、11-02 在 since 前不计 ⇒ 到期 4",
+       _f11 == [] and _i11["rows"][0]["due"] == 4 and _i11["rows"][0]["ledgers"] == 0)
+    # ⑫j **真缺槽位必红**（⑫i 的证伪成对：把 11-05 的 run 去掉 ⇒ 必须红）
+    _fi2 = {"daily-ingest": [t for t in _fi["daily-ingest"] if t.day != 5]}
+    _f12, _i12 = judge_slot_freshness(_ing, _fi2, _MON, _SAT, _dt11(2026, 11, 7, 12, 0),
+                                      mech_dir=_nodir)
+    ck("⑫j **真缺槽位必红**（证伪成对：去掉 11-05 的 run ⇒ 报「到期槽位未触发」，且只报那一个）",
+       bool(_f12) and "2026-11-05 17:00" in " ".join(_f12)
+       and sum(len(r["missing"]) for r in _i12["rows"]) == 1)
+    # ⑫k **enabled 但零流水 ⇒ 从未运行**（防止"逐任务下界"把"从来没跑过"掩盖掉）
+    _f13, _i13 = judge_slot_freshness(_ing, {}, _MON, _SAT, _dt11(2026, 11, 7, 12, 0))
+    ck("⑫k `enabled` 但 `runs.jsonl` 零记录 ⇒ 判红「从未运行」（不被下界规则掩盖）",
+       bool(_f13) and any("从未运行" in f for f in _f13) and _i13["rows"][0]["never"])
+    # ⑫l 禁用的任务不判（`enabled=false` ⇒ 不进判据，避免"故意关掉的"被算成缺槽）
+    _off = {"x": {"id": "x", "enabled": False,
+                  "schedule": {"kind": "cron", "expr": "0 17 * * 1-5"}, "command": {"args": []}}}
+    _f14, _i14 = judge_slot_freshness(_off, {}, _MON, _SAT, _dt11(2026, 11, 7, 12, 0))
+    ck("⑫l `enabled=false` 的任务**不进判据**（故意关掉的不算缺槽）",
+       _f14 == [] and _i14["rows"] == [])
+    # ⑫m cron 写坏 ⇒ fail-closed 判红（解析不了不许算过）
+    _badc = {"y": {"id": "y", "enabled": True,
+                   "schedule": {"kind": "cron", "expr": "not-a-cron"}, "command": {"args": []}}}
+    _f15, _ = judge_slot_freshness(_badc, {"y": [_dt11(2026, 11, 3, 17, 0)]},
+                                   _MON, _SAT, _dt11(2026, 11, 7, 12, 0))
+    ck("⑫m cron 写坏 ⇒ **fail-closed 判红**（解析不了就等于没判据）", bool(_f15))
+    # ⑫n/⑫o **in-flight 宽限**（2026-11-08 首日实跑踩到自指误报：`derive-1830` 18:30 起跑、
+    #    第一步就是跑本体检，而 `runs.jsonl` 只在结束时写 ⇒ 它必然看到"自己这一槽到期未落账"）。
+    #    负例化身 = 去掉宽限（⑫n 立刻红 = 每轮 derive 自红）。
+    _ing2 = {"daily-ingest": {"id": "daily-ingest", "enabled": True,
+                              "schedule": {"kind": "cron", "expr": "30 18 * * *"},
+                              "command": {"args": ["日更机械.py", "--phase", "derive"]}}}
+    _fir = {"daily-ingest": [_dt11(2026, 11, 7, 18, 30, 1)]}   # 前一天跑过，今天这一槽还没落账
+    _f16, _i16 = judge_slot_freshness(_ing2, _fir, _MON, _SUN,
+                                      _dt11(2026, 11, 8, 18, 40), mech_dir=_nodir)
+    ck("⑫n **槽位到期 10 分钟、无触发记录 ⇒ 不判红**（in-flight 宽限内：任务很可能正在跑 —— "
+       "`derive-1830` 自查自己那一槽就是这个形态）",
+       _f16 == [] and _i16["rows"][0]["in_flight"] == ["2026-11-08 18:30"]
+       and _i16["rows"][0]["missing"] == [])
+    _f17, _i17 = judge_slot_freshness(_ing2, _fir, _MON, _SUN,
+                                      _dt11(2026, 11, 8, 22, 0), mech_dir=_nodir)
+    ck("⑫o **同一槽位到期 3.5 小时后仍无触发记录 ⇒ 必须判红**（真缺不许被宽限吞掉）",
+       bool(_f17) and "2026-11-08 18:30" in " ".join(_f17)
+       and _i17["rows"][0]["in_flight"] == [])
 
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1
@@ -1880,6 +2249,35 @@ def main() -> int:
     info["doc_tasks"] = {"ids": sorted(_doc_ids), "why": _doc_why,
                          "only_doc": _only_doc, "only_tasks": _only_tasks, "bad": _doc_bad}
 
+    # ⑫ **槽位新鲜度**（2026-11-08 加，DEF-20261108-06 建议动作 5b；判据**变严**）
+    #    起因（实测）：2026-11-07 是周六，`daily-ingest` 的 cron 是 `0 17 * * 1-5` ⇒ 那天
+    #    **没有到期槽位**（设计），公告源却照发 1095 条；而三处判据同时看不见"整日无记录"：
+    #      · `原始层质检` RW-1 的 `want_days` 来自**湖内已有日子** ⇒ 整天不在湖里 = 判据输入里没有；
+    #      · `公告日更.py --补漏` 只挑账本 `partial/fail` ⇒ 一行都没有的日子看不见；
+    #      · 本体检此前**不按 cron 推"本该有几次运行"** ⇒ 槽位漏触发零告警。
+    #    判据 = 按 cron 的**星期语义**算区间内到期槽位，与**调度器自己的流水** `runs.jsonl` 对账；
+    #    到期却无触发记录 ⇒ FAIL；`enabled` 但零流水 ⇒ FAIL（从未运行）。
+    #    ⚠️ 判据变严，但**四条口径必须按下面实现**，否则会天天误报（每条都有自检负例）：
+    #      ① 星期语义（周末不算到期）· ② 未来槽位不算缺 · ③ 载体必须是 runs.jsonl（闸跳过
+    #      只有 run 记录、没有机械台账）· ④ 引擎/任务上线前不算缺。
+    from datetime import date as _sf_d, datetime as _sf_dt, timedelta as _sf_td  # noqa: PLC0415
+    _sf_start = _sf_d.today() - _sf_td(days=SLOT_WINDOW_DAYS - 1)
+    _sf_now = _sf_dt.now()
+    try:
+        _sf_tasks = sched_tasks()
+        _sf_fires = sched_fires()
+        _sf_fails, _sf_info = judge_slot_freshness(
+            _sf_tasks, _sf_fires, _sf_start, _sf_d.today(), _sf_now,
+            mech_dir=MECH_LEDGER_DIR, fire_rcs=sched_fire_rcs())
+    except Exception as _e:                                    # noqa: BLE001
+        # fail-closed：算不出来**不许算过**（判据自己坏了也要看得见）
+        _sf_fails = ["⑫ 槽位新鲜度**无法计算**（%s: %s）—— 判据没跑就不能算通过"
+                     % (type(_e).__name__, str(_e)[:160])]
+        _sf_info = {"error": f"{type(_e).__name__}: {_e}"}
+    if _sf_fails:
+        fails.extend(_sf_fails)
+    info["slot_freshness"] = _sf_info
+
     if as_json:
         print(json.dumps({"ok": not fails, "schema": 1, "data": info, "failures": fails},
                          ensure_ascii=False, indent=1))
@@ -2006,6 +2404,30 @@ def main() -> int:
                  if not (_dt.get("bad") or []) else "不一致 %d 处" % len(_dt.get("bad") or [])))
         for _b in (_dt.get("bad") or []):
             print("     ✗ " + _b)
+        # ⑫ 槽位新鲜度（2026-11-08 加）：判据必须**可见**，否则又是"只活在源码里"。
+        _sf = info.get("slot_freshness") or {}
+        if _sf.get("error"):
+            print("  ⑫ 槽位新鲜度：**无法计算**（%s）" % _sf["error"])
+        else:
+            print("  ⑫ 槽位新鲜度（近 %s 天，起判 %s，容差 ±%d 分）：%s"
+                  % (_sf.get("days"), _sf.get("since"), SLOT_TOLERANCE_MIN,
+                     "全部按时触发" if not _sf.get("missing")
+                     else "**%d 个到期槽位未触发**" % len(_sf.get("missing") or [])))
+            for _r in (_sf.get("rows") or []):
+                _mk = "✓" if not _r.get("missing") and not _r.get("never") else "✗"
+                _why = ("**enabled 但从未运行**" if _r.get("never")
+                        else ("、".join(_r.get("missing") or [])))
+                print("     %s %s｜cron `%s`｜到期 %d / 触发 %d｜phase 旁证 %s 份台账%s"
+                      % (_mk, _r.get("task"), _r.get("cron"), _r.get("due"), _r.get("fired"),
+                         _r.get("ledgers"),
+                         ("｜rc=" + ",".join(str(x) for x in (_r.get("rcs") or [])))
+                         if _r.get("rcs") else ""
+                         ) + (("｜" + _why) if _why else ""))
+                for _fl in (_r.get("in_flight") or []):
+                    print("       ⋯ %s **到期未落账但在 in-flight 宽限（%d 分）内 ⇒ 不判红**"
+                          % (_fl, SLOT_INFLIGHT_GRACE_MIN))
+            for _n in (_sf.get("notes") or []):
+                print("     · " + _n)
         print("判读：%s%s" % ("PASS" if not fails else "FAIL",
                             "" if not fails else "（%d 项，见下）" % len(fails)))
         for f in fails:
