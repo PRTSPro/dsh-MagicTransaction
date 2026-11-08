@@ -77,12 +77,24 @@
      "pattern": "门禁\\s*(\\d+)\\s*域"
     },
     {
-     "file": ".agents/skills/data-cli/SKILL.md",
-     "pattern": "门禁\\.py --fast\\`?（\\*\\*(\\d+)\\s*个域"
+     "file": ".agents/docs/投资系统总纲.md",
+     "pattern": "一次跑完\\s*\\*\\*(\\d+)\\s*个域"
     },
     {
      "file": ".agents/docs/日更编排.md",
      "pattern": "门禁全量（(\\d+)\\s*域"
+    },
+    {
+     "file": "apps/dsh_modes_preset/cordis.patch.yml",
+     "pattern": "全量\\*\\*\\s*(\\d+)\\s*域"
+    },
+    {
+     "file": ".agents/skills/dev-mode/SKILL.md",
+     "pattern": "全量\\s*(\\d+)\\s*域"
+    },
+    {
+     "file": ".agents/skills/mode-preset/SKILL.md",
+     "pattern": "全量\\s*(\\d+)\\s*域"
     }
    ],
    "history": "10-11 报告记『14/15/18/19/20/21 六种说法』；10-13 实测 34；2026-10-14 10:38 实测 36（--fast）；2026-10-19 实测 61 —— 台账自己停在 46，反把总纲的 50 报成漂移（判据先过期的实例）；**2026-10-26 实测 81 → 同日加两个域后 83**（DEF-20261026-26：台账停在 61 差 20 个域、且其 authority 命令 rc=1 打不开 —— 从此改由门禁 I4 自动核对）",

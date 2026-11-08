@@ -5,16 +5,17 @@
   "reconciled_at": "2026-11-07T12:57:06",
   "reconcile_command": "plugin_manager set_bundle target=@local/dsh-modes-preset enabled=false → true（两步都须 application=applied）",
   "persona_expect": [
-    "47 域",
-    "27 域",
-    "76 域",
+    "48 域",
+    "28 域",
+    "77 域",
     "一处三模式"
   ],
   "persona_stale_markers": [
-    "45 域",
-    "75 域",
+    "47 域",
+    "27 域",
+    "76 域",
     "一处两模式"
   ],
-  "new_session_verified_at": "2026-11-07T13:08:32",
+  "new_session_verified_at": null,
   "new_session_verified_note": "已开新会话逐字核 persona 出现 persona_expect 全部串、无 stale 标记"
 }
