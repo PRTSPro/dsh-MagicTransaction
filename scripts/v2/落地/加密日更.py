@@ -1435,7 +1435,71 @@ def land_funding(con, http, symbol: str, days: list, *, force: bool,
             "raw_unfetched": unfetched}
 
 
-def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) -> dict:
+def _lake_day_symbols(con, dataset: str, kind: str, s, e) -> set:
+    r"""**湖侧**逐单元索引：`{(UTC 日, symbol)}`，`[s, e)` 区间内**湖里真有的**。
+
+    🔴 2026-11-08（DEF-20261108-05 §0b.3，老板批方案 A）：统计族此前**完全没有跳过逻辑** ——
+    `land_recent_stats()` 无条件对每个 (标的 × 数据集 × 口径) 把整个窗口重取一遍
+    ⇒ b1 每晚 400s 只做一小角、永远 `rc=-9`（实测 force 集为空、窗口收到 2 天都仍是 429s/+0 份）。
+    **跳过必须以"湖里真有"为准，不能以账本为准**（老板硬约束 ①）：账本 `import_log` 在
+    10-13~10-24 每天只有 1 行（湖里 521~525 标的）⇒ 账本不可信。
+    所以这里直接问**业务层表**要 `(日, 标的)` 对，**逐单元**取证 —— 比 `day_source` 的
+    (数据集×档×日) 更细一档，满足"跳过某 (数据集, 日, 标的) 必须过湖侧实测"。
+
+    ⚠️ 只**读**（`SELECT`），不写任何表；`con` 是调用方已有的写连接，读同一连接安全。
+    ⚠️ 结果按 `(dataset, kind, s, e)` 进程内缓存：一轮里 523 个标的共用一份，别按标的重复查。
+    """
+    key = (dataset, kind, str(s), str(e))
+    if key in _LAKE_UNIT_CACHE:
+        return _LAKE_UNIT_CACHE[key]
+    out: set = set()
+    try:
+        if dataset == "long_short":
+            sql = ("SELECT CAST(ts AS DATE) d, symbol FROM long_short "
+                   "WHERE kind=? AND period=? AND ts>=? AND ts<?")
+            rows = con.execute(sql, [kind, STATS_PERIOD, s, e]).fetchall()
+        elif dataset == "open_interest":
+            sql = ("SELECT CAST(ts AS DATE) d, symbol FROM open_interest "
+                   "WHERE period=? AND ts>=? AND ts<?")
+            rows = con.execute(sql, [STATS_PERIOD, s, e]).fetchall()
+        elif dataset == "taker_ratio":
+            sql = ("SELECT CAST(ts AS DATE) d, symbol FROM taker_ratio "
+                   "WHERE period=? AND ts>=? AND ts<?")
+            rows = con.execute(sql, [STATS_PERIOD, s, e]).fetchall()
+        else:
+            rows = []
+        out = {(r[0], r[1]) for r in rows if r[0] is not None}
+    except Exception as ex:                                      # noqa: BLE001
+        # 🔴 fail-open **到"重取"这一侧**：查不到就不跳过（多取只浪费带宽，少取会静默丢数据）
+        log(f"  ⚠ 湖侧单元索引查询失败（{dataset}/{kind or '-'}）：{type(ex).__name__}: "
+            f"{str(ex)[:120]} ⇒ 本轮**不做跳过**（宁可重取）")
+        out = set()
+    _LAKE_UNIT_CACHE[key] = out
+    return out
+
+
+#: `_lake_day_symbols` 的进程内缓存（一轮一份）。
+_LAKE_UNIT_CACHE: dict = {}
+
+
+def _contig_runs(days: list) -> list:
+    """把日期列表切成**连续段**（升序，每段是 list）。纯函数，自检 ⑬k 测它。
+
+    为什么需要：跳过是按"日"判的，剔掉湖里已有的日子后剩下的往往**不连续**
+    （例如窗口 30 天只剩最后 2 天）⇒ 必须按连续段各发一次请求，
+    否则要么把跳过段重取回来（白干），要么把两段之间的空洞也一起取（白干 + 越界）。
+    """
+    out: list = []
+    for d in sorted(set(days)):
+        if out and (d - out[-1][-1]).days == 1:
+            out[-1].append(d)
+        else:
+            out.append([d])
+    return out
+
+
+def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple,
+                      force_days: set = frozenset()) -> dict:
     """持仓量 / 多空比 / 主动买卖量 —— **交易所只保留最近 30 天**。
 
     超出窗口的日**不记为 fail**（那是交易所限制，不是故障），返回里单列 `out_of_window`，
@@ -1457,10 +1521,24 @@ def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) ->
     _win = _stats_window(days)           # 窗口口径的**唯一来源**（见 `_stats_window`）
     in_win = _win[2] if _win else []
     res = {"ok": 0, "failed": 0, "deferred": 0,
-           "out_of_window": len(days) - len(in_win), "rows": 0}
+           "out_of_window": len(days) - len(in_win), "rows": 0, "skipped": 0}
     if _win is None:
         return res
     s, e, in_win = _win
+    # 🔴 2026-11-08（方案 A）：**跳过必须以"湖里真有"为准**（见 `_lake_day_symbols`）。
+    #    对每个 (数据集, 口径)：把"该标的在 in_win 里湖里已有的那些日"整段剔除；
+    #    `--force-days` 点名的日子**永不跳过**（强制语义优先）。
+    _force = set(force_days or set())
+    _todo_days: dict = {}          # (dataset, kind) -> 还要取的日（升序）
+    for _ds0, _k0 in (("open_interest", ""), ("long_short", "global_account"),
+                      ("long_short", "top_account"), ("long_short", "top_position"),
+                      ("taker_ratio", "")):
+        if _ds0 not in datasets:
+            continue
+        _have = _lake_day_symbols(con, _ds0, _k0, s, e)
+        _keep = [d for d in in_win if d in _force or (d, symbol) not in _have]
+        _todo_days[(_ds0, _k0)] = _keep
+        res["skipped"] += len(in_win) - len(_keep)
 
     jobs = []
     if "open_interest" in datasets:
@@ -1477,45 +1555,52 @@ def land_recent_stats(con, http, symbol: str, days: list, *, datasets: tuple) ->
         jobs.append(("taker_ratio", ""))
 
     for dataset, kind in jobs:
-        t = time.time()
-        try:
-            # 上市时刻（库内 symbol_meta）—— 早于窗口起点的空窗不算"少取"（2026-10-26 新上币假失败）
-            _ob = onboard_date(con, symbol)
-            rows = _fetch_stats(http, dataset, kind, symbol, s, e,
-                                not_before=(str(_ob) if _ob else None))
-            if dataset == "open_interest":
-                n = bulk_replace(con, "open_interest", "symbol=? AND period=? AND ts>=? AND ts<?",
-                                 [symbol, STATS_PERIOD, s, e],
-                                 [(symbol, STATS_PERIOD) + r + ("binance",) for r in rows])
-                verify_rows(con, "open_interest", "symbol=? AND period=? AND ts>=? AND ts<?",
-                            [symbol, STATS_PERIOD, s, e], n)
-            elif dataset == "long_short":
-                n = bulk_replace(con, "long_short",
-                                 "symbol=? AND kind=? AND period=? AND ts>=? AND ts<?",
-                                 [symbol, kind, STATS_PERIOD, s, e],
-                                 [(symbol, kind, STATS_PERIOD) + r + ("binance",) for r in rows])
-                verify_rows(con, "long_short", "symbol=? AND kind=? AND period=? AND ts>=? AND ts<?",
-                            [symbol, kind, STATS_PERIOD, s, e], n)
-            else:
-                n = bulk_replace(con, "taker_ratio", "symbol=? AND period=? AND ts>=? AND ts<?",
-                                 [symbol, STATS_PERIOD, s, e],
-                                 [(symbol, STATS_PERIOD) + r + ("binance",) for r in rows])
-                verify_rows(con, "taker_ratio", "symbol=? AND period=? AND ts>=? AND ts<?",
-                            [symbol, STATS_PERIOD, s, e], n)
-            mark(con, dataset, symbol, _utcnow().date(), n, "ok",
-                 int((time.time() - t) * 1000), period=STATS_PERIOD, kind=kind)
-            res["ok"] += 1
-            res["rows"] += n
-            log(f"  {dataset}{'/' + kind if kind else ''} {symbol} → {n} 行")
-        except CS.CryptoSourceError as ex:
-            if classify_source_error(ex) == "defer":
-                log(f"  ⏱ {dataset}{'/' + kind if kind else ''} {symbol} 超预算未跑（下轮续）")
-                res["deferred"] += 1
-            else:
-                mark(con, dataset, symbol, _utcnow().date(), 0, "fail",
+        _keep = _todo_days.get((dataset, kind)) or []
+        if not _keep:
+            continue                       # 整段都已在湖里 ⇒ 一个请求都不发
+        for _run in _contig_runs(_keep):
+            s = datetime(_run[0].year, _run[0].month, _run[0].day)
+            e = datetime(_run[-1].year, _run[-1].month, _run[-1].day) + timedelta(days=1)
+            t = time.time()
+            try:
+                # 上市时刻（库内 symbol_meta）—— 早于窗口起点的空窗不算"少取"（2026-10-26 新上币假失败）
+                _ob = onboard_date(con, symbol)
+                rows = _fetch_stats(http, dataset, kind, symbol, s, e,
+                                    not_before=(str(_ob) if _ob else None))
+                if dataset == "open_interest":
+                    n = bulk_replace(con, "open_interest", "symbol=? AND period=? AND ts>=? AND ts<?",
+                                     [symbol, STATS_PERIOD, s, e],
+                                     [(symbol, STATS_PERIOD) + r + ("binance",) for r in rows])
+                    verify_rows(con, "open_interest", "symbol=? AND period=? AND ts>=? AND ts<?",
+                                [symbol, STATS_PERIOD, s, e], n)
+                elif dataset == "long_short":
+                    n = bulk_replace(con, "long_short",
+                                     "symbol=? AND kind=? AND period=? AND ts>=? AND ts<?",
+                                     [symbol, kind, STATS_PERIOD, s, e],
+                                     [(symbol, kind, STATS_PERIOD) + r + ("binance",) for r in rows])
+                    verify_rows(con, "long_short", "symbol=? AND kind=? AND period=? AND ts>=? AND ts<?",
+                                [symbol, kind, STATS_PERIOD, s, e], n)
+                else:
+                    n = bulk_replace(con, "taker_ratio", "symbol=? AND period=? AND ts>=? AND ts<?",
+                                     [symbol, STATS_PERIOD, s, e],
+                                     [(symbol, STATS_PERIOD) + r + ("binance",) for r in rows])
+                    verify_rows(con, "taker_ratio", "symbol=? AND period=? AND ts>=? AND ts<?",
+                                [symbol, STATS_PERIOD, s, e], n)
+                mark(con, dataset, symbol, _utcnow().date(), n, "ok",
                      int((time.time() - t) * 1000), period=STATS_PERIOD, kind=kind)
-                log(f"  ✗ {dataset}{'/' + kind if kind else ''} {symbol} 失败：{str(ex)[:140]}")
-                res["failed"] += 1
+                res["ok"] += 1
+                res["rows"] += n
+                log(f"  {dataset}{'/' + kind if kind else ''} {symbol} → {n} 行"
+                    f"（{_run[0]}~{_run[-1]}）")
+            except CS.CryptoSourceError as ex:
+                if classify_source_error(ex) == "defer":
+                    log(f"  ⏱ {dataset}{'/' + kind if kind else ''} {symbol} 超预算未跑（下轮续）")
+                    res["deferred"] += 1
+                else:
+                    mark(con, dataset, symbol, _utcnow().date(), 0, "fail",
+                         int((time.time() - t) * 1000), period=STATS_PERIOD, kind=kind)
+                    log(f"  ✗ {dataset}{'/' + kind if kind else ''} {symbol} 失败：{str(ex)[:140]}")
+                    res["failed"] += 1
     return res
 
 
@@ -2947,6 +3032,28 @@ def self_test() -> int:
     finally:
         _sys.stderr = _keep_err
 
+    # ── ⑬k 统计族「湖侧逐单元跳过」的纯逻辑（2026-11-08，DEF-20261108-05 方案 A）──────────
+    #    负例化身 = **改回"无条件全量重取"**（⑬k-1 立刻红：那正是 b1 每晚 -9 的病）。
+    _d13k = _date(2026, 11, 4)
+    for _name, _in, _want in (
+        ("⑬k-1 尾巴 2 天 ⇒ 1 段 2 天",
+         [_date(2026, 11, 6), _date(2026, 11, 7)],
+         [[_date(2026, 11, 6), _date(2026, 11, 7)]]),
+        ("⑬k-2 中间有洞 ⇒ 切两段（不许把洞一起取回来）",
+         [_date(2026, 11, 3), _date(2026, 11, 4), _date(2026, 11, 7)],
+         [[_date(2026, 11, 3), _date(2026, 11, 4)], [_date(2026, 11, 7)]]),
+        ("⑬k-3 去重 + 乱序入参 ⇒ 稳定升序",
+         [_date(2026, 11, 7), _date(2026, 11, 3), _date(2026, 11, 7)],
+         [[_date(2026, 11, 3)], [_date(2026, 11, 7)]]),
+        ("⑬k-4 空入参 ⇒ 空（不产生「取整窗口」的退化解）", [], []),
+        ("⑬k-5 单日 ⇒ 单段", [_d13k], [[_d13k]]),
+    ):
+        _got = _contig_runs(_in)
+        _flag = "✓" if _got == _want else "✗"
+        if _got != _want:
+            ok = False
+        print(f"  {_flag} {_name}：入参 {len(_in)} 日 ⇒ {len(_got)} 段（期望 {len(_want)} 段）")
+
     print("自检：全部通过" if ok else "自检：**有失败**")
     return 0 if ok else 1
 
@@ -3939,10 +4046,10 @@ def main(argv: list) -> int:
                     agg["budget_exhausted"] = True
                     agg["pending"] = pending
                     break
-                r = land_recent_stats(con, http, sym, days, datasets=(ds,))
-                for k in ("ok", "failed", "deferred", "rows"):
+                r = land_recent_stats(con, http, sym, days, datasets=(ds,),
+                                      force_days=force_set)
+                for k in ("ok", "failed", "deferred", "rows", "skipped"):
                     agg[k] += r.get(k, 0)
-                agg["skipped"] += r.get("out_of_window", 0)
         else:
             # Q9(a)：kline 取"**最差周期**的水位"（任一周期落后 ⇒ 该标的排前面）；
             # funding 取其自身水位。统计族在上一支路。
