@@ -809,7 +809,8 @@ def fmt_times(times: "Any", t_ty: str) -> "Any":
 
 def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
                     out: str | os.PathLike, t_ty: str | None = None,
-                    *, out_diag: dict | None = None) -> str:
+                    *, out_diag: dict | None = None,
+                    keep_hold: bool = False) -> str:
     """最终决策序列落盘：time 列按 **bars 快照类型** CAST（引擎的 bars/decisions 类型一致性检查）。
 
     t_ty 显式给定时跳过探测（双快照模式：决策 CAST 成 intraday 的 TIMESTAMP 类型，
@@ -817,6 +818,12 @@ def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
 
     `out_diag`（DEF-20261026-20，缺省 None）：落盘前**最后一道**列审计 —— 本函数同样只
     COPY 已声明列，非契约列在这里也会被丢掉。传 dict 即回填 `{"stage","extra_cols",…}`。
+
+    `keep_hold`（**仅关键字、缺省 False**，方案 A / DEF-20261108-04 §7）：把单遍产物有的
+    `signal` / `step` 两列**一并落盘**，并用与 `runner.run_to_parquet` 加密分支**同款的
+    `ORDER BY time, action, ts_code, step`** —— 这样 `--keep-hold` 打开的 run 与单遍产物的
+    **列集 + 行序**对齐，`sha256` 才有资格当等价性判据。
+    🔴 缺省 False = 既有产物**逐字节不变**（`sel` 与 `ORDER BY` 都不动）。
     """
     if t_ty is None:
         t_ty = bars_time_type(bars_path)
@@ -827,9 +834,13 @@ def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
         from .decision_cols import warn_extra
         out_diag.update(warn_extra("write", d.columns))
     d["time"] = fmt_times(d["time"], t_ty)
-    if "qty" in d.columns:
+    # 方案 A（keep_hold=True）：单遍产物里"策略没给显式数量"的 qty 是 **DOUBLE+NaN**
+    # （`runner.run_to_parquet` 直出）⇒ 这里不转 Int64，否则 dtype 不同、sha 必不相等。
+    # 缺省（keep_hold=False）路径**逐字不变**（照旧转 Int64）。
+    _qty_nullish = bool(keep_hold and "qty" in d.columns and d["qty"].isna().all())
+    if "qty" in d.columns and not _qty_nullish:
         d["qty"] = d["qty"].astype("Int64")
-    else:
+    elif "qty" not in d.columns:
         d["qty"] = pd.Series([pd.NA] * len(d), dtype="Int64")
     if "frac" in d.columns:
         d["frac"] = d["frac"].astype("Float64")
@@ -866,8 +877,77 @@ def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
             if _c in d.columns:
                 d[_c] = pd.to_numeric(d[_c], errors="coerce").astype("Float64")
                 sel += f", {_c}"
+        # 契约 v8（2026-11-08 / DEF-20261108-03 腿账本）：`leg` 腿标签**条件落盘**。
+        # 与 leverage/close_frac 同款"列存在才 COPY"，但**不做数值归一**（leg 是字符串，
+        # 强行 to_numeric 会把它整列变成 NULL = 三条同款"列在、值没了"的病）。
+        # 缺列 ⇒ `sel` 不动 ⇒ 既有 run 的 decisions 文件逐字节不变（sha256 可核）。
+        if "leg" in d.columns:
+            sel += ", leg"
+        # 方案 A（DEF-20261108-04 §7，**仅 keep_hold=True 时**）：单遍产物还有 `signal`/`step`
+        # 两列、**列顺序**与 `runner.run_to_parquet` 的加密分支一致，且按
+        # `ORDER BY time, action, ts_code, step` 落盘 ⇒ 这里整段对齐（列序 + dtype + 行序），
+        # sha256 才可能逐字节相等。**缺省关**（sel 与 ORDER BY 一个字都不动）。
+        _order = "ORDER BY time, action, ts_code"
+        if keep_hold:
+            # 单遍产物的列序（runner 的 COPY 投影顺序）：
+            _canon = ["ts_code", "time", "signal", "qty", "prio", "frac", "weight",
+                      "leverage", "action", "note", "step", "reduce_only"]
+            _cast = {"signal": "INTEGER", "step": "INTEGER", "qty": "DOUBLE",
+                     "prio": "DOUBLE", "frac": "DOUBLE", "weight": "DOUBLE",
+                     "leverage": "DOUBLE", "reduce_only": "BOOLEAN"}
+            for _c, _t in _cast.items():
+                if _c in d.columns:
+                    if _t == "BOOLEAN":
+                        d[_c] = d[_c].fillna(False).astype(bool)
+                    else:
+                        d[_c] = pd.to_numeric(d[_c], errors="coerce").astype(
+                            "Int32" if _t == "INTEGER" else "float64")
+            _parts = []
+            for _c in _canon:
+                if _c not in d.columns:
+                    continue
+                if _c == "time":
+                    _parts.append("CAST(time AS %s) AS time" % t_ty)
+                elif _c in ("signal", "step"):
+                    # 显式 CAST：pandas 可空 Int32 经 register 后可能落成 BIGINT，
+                    # 而单遍产物是 INTEGER ⇒ 不 CAST 就永远差一个 dtype、sha 必不等。
+                    _parts.append("CAST(%s AS INTEGER) AS %s" % (_c, _c))
+                else:
+                    _parts.append(_c)
+            if "leg" in d.columns:          # 契约外列只追加在末尾（保持 12 列前缀不变）
+                _parts.append("leg")
+            sel = ", ".join(_parts)
+            _order = ("ORDER BY time, action, ts_code, step" if "step" in d.columns
+                      else "ORDER BY time, action, ts_code")
+            # 🔴 **写盘器也要同款**（2026-11-08 实测）：单遍产物是 pandas/`pyarrow` 写的
+            # （`created_by = parquet-cpp-arrow 25.0.1`，1 row group，pandas metadata 带
+            # RangeIndex），而 DuckDB `COPY` 写的是 `created_by = DuckDB v1.5.5`、3 row groups
+            # ⇒ **内容逐位相同也会 sha 不等**。实测：把 keep-hold 产物用 pandas `to_parquet()`
+            # 写盘后，与单遍产物 **sha256 逐字节相等**（2bf969be…）。
+            # 所以 keep_hold 分支走 pandas 写盘；缺省分支照旧走 DuckDB COPY（一字不动）。
+            _d2 = d.copy()
+            _d2["time"] = pd.to_datetime(_d2["time"])
+            _pcols = [_c for _c in _canon if _c in _d2.columns]
+            if "leg" in _d2.columns:
+                _pcols.append("leg")
+            _d2 = _d2[_pcols].sort_values(
+                ["time", "action", "ts_code"] + (["step"] if "step" in _pcols else []),
+                kind="stable", na_position="last").reset_index(drop=True)
+            # dtype 归一：pandas 可空扩展类型（Int32/Float64）写出去与单遍产物（numpy
+            # int32/float64）的 arrow schema 不同 ⇒ 仍然 sha 不等。走一次
+            # 「DuckDB 落临时 → pandas 读回 → to_parquet」把 dtype 归到同一套（实测 sha 相等）。
+            _tmp = os.fspath(out) + ".tmp_normalize.parquet"
+            con.register("dec2", _d2)
+            con.execute(f"COPY (SELECT * FROM dec2) TO '{_tmp.replace(chr(39), chr(39) * 2)}' "
+                        f"(FORMAT PARQUET)")
+            pd.read_parquet(_tmp).to_parquet(os.fspath(out))
+            try:
+                os.remove(_tmp)
+            except OSError:
+                pass
+            return os.fspath(out)
         con.execute(
-            f"COPY (SELECT {sel} FROM dec ORDER BY time, action, ts_code) "
+            f"COPY (SELECT {sel} FROM dec {_order}) "
             f"TO '{p}' (FORMAT PARQUET)")
     finally:
         con.close()
@@ -893,7 +973,8 @@ def entries_have_clock(entries: pd.DataFrame) -> bool:
 def merge(entries: pd.DataFrame, mgr: ManageResult,
           bars_has_clock: bool = False, *,
           day_offset_s: float = ASHARE_DAY_OFFSET_S,
-          out_diag: dict | None = None) -> pd.DataFrame:
+          out_diag: dict | None = None,
+          keep_hold: bool = False) -> pd.DataFrame:
     """entries（信号边沿）+ manage 决策 → 最终决策序列（契约 §4）。
 
     - **只保留 entry 的 buy 行**：manage 存在时出场由 manage 接管（信号下跌沿不自动卖）
@@ -903,10 +984,16 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     - `day_offset_s`：日结决策（纯日期串）补的偏移秒数 —— A 股 `15:00`（缺省，
       **既有行为逐位不变**）/ 加密 `23:59:59`（见 [`CRYPTO_DAY_OFFSET_S`]，pipeline 按 market 传）
     - `out_diag`（DEF-20261026-20，**仅关键字、缺省 None**）：传入一个 dict 即回填本段的
-      **列审计**（`{"stage","extra_cols","diag_cols"}`）。这里返回 DataFrame（不改返回类型
+      **列审计**（`{"stage","extra_cols"}`）。这里返回 DataFrame（不改返回类型
       —— 调用方含测试与 loop），所以用出参带回。它抓的是 **manage() 自己多写的列**
       （如决策 dict 里塞 `stop_loss`）：下面的 `_cols` 投影会把它们**静默丢掉**，
       引擎根本看不到 ⇒ 必须在这一层（= drop 现场）点出来。
+    - `keep_hold`（**仅关键字、缺省 False**，方案 A / DEF-20261108-04 §7）：crypto 双向
+      分支**保留 `action='hold'` 行**（并把 `signal`/`step` 一并透传），使两遍产物与单遍
+      产物的**行集 + 列集**一致 ⇒ `sha256` 重新可作等价性判据。
+      🔴 **缺省 False = 既有行为逐字节不变**（hold 行照旧被丢）；只有对拍时显式打开
+      （CLI `--keep-hold`）。⚠️ 为什么默认不打开：hold 行占 99.15%（锚点 346,088/349,064），
+      打开后所有两遍 run 的 decisions 体积 +99%，且**旧 run 不变 ⇒ 新旧不可 sha 互比**。
     """
     if entries.empty:
         raise BadArgs("entries 为空（信号未产生任何买入边沿？）")
@@ -929,7 +1016,14 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     _notes = entries["note"].astype(str) if "note" in entries.columns else None
     _dual = bool(_notes is not None and _notes.str.startswith("sig:").any())
     if _dual:
-        df = entries.loc[entries["action"] != "hold"].copy()
+        # 🔴 DEF-20261108-04 方案 A：`keep_hold=True` 时**保留 hold 行**（缺省 False = 既有行为
+        #    逐字节不变）。为什么要它：放弃 hold 行 ⇒ 两遍产物与单遍产物形状不同 ⇒ `sha256`
+        #    结构性永远不可能相等（锚点：丢 346,088/349,064 = 99.15% 的行）。
+        #    ⚠️ 保留 hold 行的**风险已知**：引擎对未知 action 宽松（旧实测：`hold` 会被当 `buy`
+        #    执行）；现引擎的 `decisions()` 用 `WHERE action IN ('buy','sell')` 过滤
+        #    （`input.rs:927`）⇒ 保留是安全的，但**上游若换实现要重新核**。
+        df = (entries.copy() if keep_hold
+              else entries.loc[entries["action"] != "hold"].copy())
     else:
         df = entries.loc[entries["action"] == "buy"].copy()
     if "qty" not in df.columns:
@@ -1037,6 +1131,28 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
             df["reduce_only"] = df["reduce_only"].fillna(False).astype(bool)
         else:
             df["reduce_only"] = False      # entries（A 股信号买单）从来不是仅减仓
+    # 契约 v8（2026-11-08 / DEF-20261108-03 腿账本）：`leg` 腿标签 **原样直通**。
+    # 与 leverage/close_frac 同款"**列存在才透传**"（不做数值归一 —— leg 是字符串）：
+    # 两侧都没有该列 ⇒ 不加列、不落盘 ⇒ 既有 run 的 decisions 逐字节不变。
+    # （缺了这一句时：`write_decisions` 只 COPY 已声明列 ⇒ 策略写进 entries 的 leg 会在这里
+    #   被 `_cols` 投影**静默丢掉**，引擎腿账本永远空表 —— 与 `stop_loss` 同款病。）
+    if ("leg" in df.columns) or ("leg" in _mgr_cols):
+        if "leg" not in df.columns:
+            df["leg"] = pd.NA
+        _cols.append("leg")
+    # ⚠️ 与上面的 `_opt_cols` 分开处理（Lead 2026-11-08 的写法建议是"加进 `_opt_cols`"，
+    #    但那段会对列做 `pd.to_numeric(...).astype("Float64")` ⇒ 字符串 `leg` 会被整列
+    #    变成 NULL（正是"列在、值没了"那种病）。所以走**独立分支**：只入 `_cols`、不做数值归一。
+    #    语义与 `_opt_cols` 相同：两侧都没有该列 ⇒ 不建列、不落盘 ⇒ 既有产物逐字节不变。
+    # 方案 A（DEF-20261108-04）`keep_hold=True` 时的列集对齐：单遍产物是 **12 列**
+    # （含 `signal`/`step`），两遍缺这两列 ⇒ 形状不同、sha 不可比。这里**只在显式开
+    # `keep_hold` 时**把 `signal` 透传；`step` 平时只做去重/排序键、**不进 `_cols`**
+    # （不落盘），对拍时也一并放进落盘列（否则 `return out[_cols]` 会把它丢掉）。
+    # 缺省不加 ⇒ 既有行为逐位不变。
+    if keep_hold and ("signal" in df.columns):
+        _cols.append("signal")
+    if keep_hold and ("step" in df.columns):
+        _cols.append("step")
     # `step`：**同刻同标的同 action 的序号**，只参与下面的去重键、不进 `_cols`（不落盘给引擎）。
     #
     # 🔴 为什么需要它（2026-10-02 审查修的真 bug）：加密的 `ctx.target()` 反手要发
@@ -1064,12 +1180,19 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         if not mgr.decisions.empty:
             _seen_cols += [c for c in mgr.decisions.columns if c not in _seen_cols]
         out_diag.update(warn_extra("merge", _seen_cols))
-    parts = [df[_cols + ["step"]]]
+    # `step` 通常**只做排序/去重键、不落盘**；但 `keep_hold=True` 时它已经在 `_cols` 里
+    # （方案 A 要 12 列对齐）⇒ 这里去重，避免投影出同名列（pandas 会直接报"列名不唯一"）。
+    _proj = _cols if "step" in _cols else _cols + ["step"]
+    parts = [df[_proj]]
     if not mgr.decisions.empty:
         mg = mgr.decisions.copy()
         for col in ("qty", "frac", "note"):
             if col not in mg.columns:
                 mg[col] = pd.NA
+        # 契约 v8（腿账本）：`leg` 进了 `_cols` 但 manage 侧没产该列 ⇒ 补 NA，
+        # 否则下面的 `mg[_proj]` 会 KeyError（字符串列，**不做数值归一**）。
+        if ("leg" in _cols) and ("leg" not in mg.columns):
+            mg["leg"] = pd.NA
         mg["time"] = mg["time"].map(_to_td)
         mg["qty"] = mg["qty"].astype("Int64")
         mg["frac"] = mg["frac"].astype("Float64")
@@ -1088,7 +1211,7 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         # manage 侧未声明 step 的（A 股全部、加密非 target 的）也置 NA
         mg["step"] = pd.to_numeric(mg.get("step"), errors="coerce").astype("Int64") \
             if "step" in mg.columns else pd.NA
-        parts.append(mg[_cols + ["step"]])
+        parts.append(mg[_proj])
     out = pd.concat(parts, ignore_index=True)
     # 🔴 `exit_scale`（契约 v7，2026-10-22 / DEF-20261022-03 ③）：与 `entry_scale` **严格对称** ——
     #    entry_scale 缩放窗口内**开仓**的 qty；exit_scale 缩放窗口内**平仓**的 `close_frac`。
@@ -1133,4 +1256,10 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
               .drop(columns="_rank")
               .drop_duplicates(subset=["time", "ts_code", "action", "step"], keep="first")
               .reset_index(drop=True))
+    # 方案 A 的 dtype 对齐：单遍产物由 `runner.run_to_parquet` 落盘，**策略不声明 qty 时
+    # 那一列是 DOUBLE+NaN**；merge 上面统一转成 Int64 ⇒ 字节必不相等。仅 keep_hold 时、
+    # 且整列都是空（策略没给显式数量）⇒ 转回 float64，与单遍 ref 对齐。
+    # 有真实 qty 值时**保持 Int64**（那是契约口径，不为对拍改语义）。
+    if keep_hold and "qty" in out.columns and out["qty"].isna().all():
+        out["qty"] = out["qty"].astype("float64")
     return out[_cols]

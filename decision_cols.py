@@ -47,13 +47,18 @@ from collections.abc import Iterable
 DECISION_COLUMNS: tuple[str, ...] = (
     "ts_code", "time", "action", "qty", "prio", "frac", "weight", "leverage",
     "close_frac", "reduce_only", "note", "signal", "step",
+    # 契约 v8（2026-11-08 / DEF-20261108-03 腿账本）：腿标签。
+    # 🔴 与 `scripts\v2\策略契约\契约校验.py::DECISION_COLUMNS` 的 `leg` **必须同项**
+    # （`tests\test_decision_cols.py` 的漂移钉子盯这里）；写入侧走"列存在才落盘"，
+    # 缺列时产物 schema 逐字节不变。
+    "leg",
 )
 
 #: **信号 SQL 真正能生效的输出列**（`runner.run_to_parquet` 的透传清单 + 三个键列）。
 #: 超出的列 = 写了也不生效（引擎读不到）—— 这正是 `stop_loss` 出事的地方。
 SIGNAL_SQL_COLS: frozenset[str] = frozenset({
     "ts_code", "time", "signal",
-    "qty", "prio", "frac", "weight", "leverage", "close_frac",
+    "qty", "prio", "frac", "weight", "leverage", "close_frac", "leg",
 })
 
 #: 诊断列家族（策略自用的中间量；**不得**冒充风控字段 —— 同契约校验器的口径）

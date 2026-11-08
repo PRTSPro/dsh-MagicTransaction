@@ -59,6 +59,7 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
                               [--max-positions N]
                               [--manage-state-mode trial|prev]   # A股/ETF 的 manage 参考态
                               [--manage-once]                    # 单轮 manage（只跑真实本金两遍）
+                              [--keep-hold]                      # 两遍产物保留 hold 行（方案A/对拍用；缺省关）
                               [--crypto-anchor trial|prev]      # 加密/期货 的 manage 锚点
                               [--mode full|rolling|signal]      # ⚠ rolling 只是**目录标签**
                               [--bars lake] [--ind F] [--out-dir DIR] [--report-root DIR]
@@ -1294,6 +1295,11 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
             # DEF-20261023-04 ②：单轮 manage 模式（只跑真实本金的两遍、跳过收敛迭代）
             given.add(k)
             i += 1
+        elif k == "--keep-hold":
+            # 方案 A（DEF-20261108-04 §7）：两遍产物保留 hold 行（+ signal/step 列 + 行序对齐），
+            # 让 `decisions_final.parquet` 的 sha256 重新可作等价性判据。**缺省关**。
+            given.add(k)
+            i += 1
         elif k.startswith("-"):
             raise BadArgs(f"未知参数 {k}")
         else:
@@ -1517,6 +1523,8 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         pl["liq_partial"] = True
     if "--manage-once" in given:
         pl["manage_once"] = True      # 单轮 manage（DEF-20261023-04 ②，见 pipeline.manage_once_guard）
+    if "--keep-hold" in given:
+        pl["keep_hold"] = True        # 方案 A（DEF-20261108-04 §7）：两遍产物保留 hold 行
     if strs["--liq-fee-fallback"]:
         pl["liq_fee_fallback"] = strs["--liq-fee-fallback"]
     if strs["--liq-trigger"]:

@@ -374,7 +374,8 @@ class CryptoManageCtx:
     def _emit(self, symbol: str, action: str, *, frac: float | None,
               reason: str, at: str | None, step: int | None = None,
               reduce_only: bool = False, weight: float | None = None,
-              leverage: float | None = None, close_frac: float | None = None) -> None:
+              leverage: float | None = None, close_frac: float | None = None,
+              leg: str | None = None) -> None:
         self._decisions.append({
             "ts_code": symbol,               # 决策契约的通用键；加密域承载 symbol
             "time": str(at or self.today),
@@ -399,10 +400,16 @@ class CryptoManageCtx:
             "weight": None if weight is None else float(weight),
             "leverage": None if leverage is None else float(leverage),
             "close_frac": None if close_frac is None else float(close_frac),
+            # 契约 v8（2026-11-08 / DEF-20261108-03）：**腿标签**（引擎侧腿账本的一等公民）。
+            # 缺省 None ⇒ 该行不参与腿口径，列只在真的用到时才落盘（见下面的条件列）。
+            # ⚠️ 引擎语义：`leg` + `close_frac=f` ⇒ 只平**该腿份额**的 f（别的腿逐位不变）；
+            #    只给 `leg` 不给 close_frac ⇒ 整条腿平掉。
+            "leg": None if leg is None else str(leg),
         })
 
     def close(self, symbol: str, reason: str = "", at: str | None = None,
-              *, step: int | None = None, close_frac: float | None = None) -> None:
+              *, step: int | None = None, close_frac: float | None = None,
+              leg: str | None = None) -> None:
         """**平掉当前持仓**（缺省全平；`close_frac` 给定时只平该比例 —— 契约 v7）。
 
         按当前方向自动选 action：持多 → `sell`；持空 → `buy`。
@@ -429,7 +436,7 @@ class CryptoManageCtx:
         self._emit(symbol, "sell" if p["direction"] == "long" else "buy",
                    frac=None, reason=reason or "平仓", at=at, step=step,
                    reduce_only=True,      # 🔴 C-2：引擎侧只允许「平掉反向持仓」
-                   close_frac=close_frac)
+                   close_frac=close_frac, leg=leg)
 
     def open(self, symbol: str, direction: str, frac: float | None = None,
              reason: str = "", at: str | None = None,
@@ -571,7 +578,8 @@ class CryptoManageCtx:
                            leverage=leverage)
 
     def reduce(self, symbol: str, frac: float, reason: str = "",
-               at: str | None = None, *, step: int | None = None) -> None:
+               at: str | None = None, *, step: int | None = None,
+               leg: str | None = None) -> None:
         """**缩仓**：把**已持仓**平掉 `frac` 比例（0<frac≤1；1.0 等价全平）——
         契约 v7 的 `close_frac` 列（DEF-20261022-03 ③）。
 
@@ -593,7 +601,7 @@ class CryptoManageCtx:
                           f"要全平也可以直接用 ctx.close()）")
         self._emit(symbol, "sell" if p["direction"] == "long" else "buy",
                    frac=None, reason=reason or f"缩仓 {f:.2%}", at=at, step=step,
-                   reduce_only=True, close_frac=f)
+                   reduce_only=True, close_frac=f, leg=leg)
 
     def reduce_all(self, frac: float, reason: str = "", at: str | None = None) -> None:
         """对**全部持仓**缩仓 `frac`（组合级削峰；逐标的调 [`reduce`]）。"""
@@ -680,7 +688,9 @@ def run_manage_crypto(strategy: LoadedStrategy, state_dir: str | os.PathLike,
     #    decisions_final.parquet **sha256 会变**（而它们的行为本该逐字节不变）。
     #    ⇒ 判据 = "至少有一条决策给了该字段"。
     base_cols = ["ts_code", "time", "action", "qty", "frac", "note", "step", "reduce_only"]
-    opt_cols = [c for c in ("weight", "leverage", "close_frac")
+    # 契约 v8（2026-11-08 / DEF-20261108-03）：`leg` 与三个 v7 可选列**同一款条件落盘** ——
+    # 只有"至少一条决策给了它"才成为列 ⇒ 不用腿账本的 run 的 decisions schema 逐字节不变。
+    opt_cols = [c for c in ("weight", "leverage", "close_frac", "leg")
                 if any(d.get(c) is not None for d in decisions)]
     dec = pd.DataFrame(decisions, columns=base_cols + opt_cols)
     return CryptoManageResult(decisions=dec, exit_scales=exit_scales, events=len(events),

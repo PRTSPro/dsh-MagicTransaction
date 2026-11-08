@@ -2369,6 +2369,11 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     #: 相对差 ≤ tol」⇒ 连续量型 manage（`reduce(1-tgt/cur)` 之类）终于能判稳。
     #: 只影响**显式传 `--converge-tol` 的 run**；tol 会写进产物（`manage.converge_tol`）。
     _ctol = float(pl.get("converge_tol") or 0.0)
+    #: **方案 A（DEF-20261108-04 §7）**：`--keep-hold` ⇒ 两遍产物保留 `action='hold'` 行，
+    #: 并把单遍产物有的 `signal`/`step` 一并落盘 + 对齐 `ORDER BY ... , step`，
+    #: 使两遍产物与单遍产物的**行集 + 列集 + 行序**一致 ⇒ `sha256` 重新可作等价性判据。
+    #: 🔴 **缺省 False = 既有产物逐字节不变**（hold 行照旧被丢、sel/ORDER BY 一个字不动）。
+    _keep_hold = bool(pl.get("keep_hold"))
     _prev_final = None
     if _ctol:
         print(f"[info] converge_tol={_ctol:g}：收敛判据改为「行数+键列逐位 + 数值列相对差 ≤ tol」"
@@ -2509,7 +2514,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             manage_once_guard("runtime", sorted(used_primitives & set(_FB_PRIMS)))
         if _anchor_keys and _tgt_run and _ref_mode != "prev":
             raise BadArgs(_d2_msg.format(prims=_tgt_run, mode=_ref_mode))
-        final = merge(entries_df, mgr, day_offset_s=_day_off_s, out_diag=_audit_m)
+        final = merge(entries_df, mgr, day_offset_s=_day_off_s, out_diag=_audit_m,
+                      keep_hold=_keep_hold)
         # 拒单键的 time 变换必须与 merge 同源（2026-10-01 修复，见 _mgr_time_keys 注释；
         # 2026-10-02 交付评估 B5：`_day_off_s` 也一并同源，否则加密侧剪枝静默归零）
         _is_ts = entries_have_clock(entries_df)
@@ -2519,7 +2525,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         more_first = (i == 0 or (i + 1 < converge)) and not _manage_once
         nxt_state = str(out_dir / f"manage_state_r{i + 1}")
         run_extra = extra + (["--trial", "--emit-state", nxt_state] if more_first else [])
-        write_decisions(final, bars, final_path, t_ty=t_ty, out_diag=_audit_w)
+        write_decisions(final, bars, final_path, t_ty=t_ty, out_diag=_audit_w,
+                            keep_hold=_keep_hold)
         # 策略层 fail-closed（2026-11-02 老板裁决）：加密域多列定仓 ⇒ 报错（引擎接受面不动）
         check_sizing_columns(final_path, _rd.single_sizing_column)
         d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra + crypto_extra)
@@ -2531,10 +2538,12 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             # 同 action 的信号腿被一起删；实测该轮 39 个 sig:open / 102 个 sig:close 从未执行）
             _n_sig0 = _n_sig_rows(final)
             mgr = _prune_mgr_decisions(mgr, keys, t_ty, _is_ts, _day_off_s)
-            final = merge(entries_df, mgr, day_offset_s=_day_off_s, out_diag=_audit_m)
+            final = merge(entries_df, mgr, day_offset_s=_day_off_s, out_diag=_audit_m,
+                      keep_hold=_keep_hold)
             if _n_sig_rows(final) != _n_sig0:   # fail-closed：剪枝不得动信号腿
                 raise BadArgs(f"manage 剪枝误删信号腿：{_n_sig0} → {_n_sig_rows(final)}")
-            write_decisions(final, bars, final_path, t_ty=t_ty, out_diag=_audit_w)
+            write_decisions(final, bars, final_path, t_ty=t_ty, out_diag=_audit_w,
+                            keep_hold=_keep_hold)
             d = _run_exe(exe, bars, final_path, fill_mode, defer_max, run_extra + crypto_extra)
         sig = _decisions_digest(final)
         # 收敛判据（DEF-20261022-19）：tol=0（缺省）= 原样逐位比较；>0 才走容差比较。
