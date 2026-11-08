@@ -57,14 +57,22 @@ EDGE_DOMAINS = ("ashare", "etf")          # 买卖边沿域
 # 白名单口径 = **契约文档声明的列集合**，不是"引擎恰好读的那些"：
 #   `ts_code` 标的 · `time` 决策时刻 · `action` 买/卖 · `qty` 数量 · `prio` 同刻排序 ·
 #   `frac` 现金/保证金比例 · `weight` 目标权重 · `leverage` 杠杆 · `close_frac` 平仓比例 ·
-#   `reduce_only` 只减仓 · `note` 备注（`sig:open` 等）· `signal` 信号原值 · `step` 网格步长
+#   `reduce_only` 只减仓 · `note` 备注（`sig:open` 等）· `signal` 信号原值 · `step` 网格步长 ·
+#   `leg` 腿标签（契约 v8，2026-11-08 / DEF-20261108-03，仅加密消费）
 # 实测依据（2026-10-26 全仓 5,857 份 `decisions_final.parquet` 的列集合 UNION）：
 #   **13 列全覆盖 + 仅 11 份带 `c0NN_*` 诊断列**（`c000_hold_days` / `c001_top_n` …）。
 #   ⇒ `c<三位数字>_*` 是既有的人工诊断列家族，**登记放行但计数可见**（见 `DIAG_COL_RE`），
 #     其余未声明列一律判错。这样 `stop_loss` 必红，而历史诊断列不误伤。
+#   ⚠️ 2026-11-08 追加第 14 列 `leg`：**只许加列**（契约冻结清单 §1）—— 存量决策文件
+#     全都没有该列 ⇒ 对它们的校验结论逐字不变；`stop_loss` 这类"引擎不读的伪风控列"
+#     仍必红（本条只放行一个**引擎真的消费**的新契约列，不是放宽白名单口径）。
+#     🔴 元组里**只许放字符串字面量**：Rust 侧
+#     `input::tests::decision_allowlist_matches_python_contract` 按逗号切分本元组逐项对拍，
+#     "不以逗号结尾的行内注释"会把紧随其后的元素一起吞掉（本次就踩过：`"leg"` 被吃掉）。
 DECISION_COLUMNS: tuple[str, ...] = (
     "ts_code", "time", "action", "qty", "prio", "frac", "weight", "leverage",
     "close_frac", "reduce_only", "note", "signal", "step",
+    "leg",
 )
 #: 诊断列家族（策略自用的中间量，引擎不读、也**不得**冒充风控字段）
 DIAG_COL_RE = re.compile(r"^c\d{3}_")
@@ -451,7 +459,9 @@ SELF_TEST_CASES: list[tuple[str, str, dict[str, Any], bool]] = [
 #: 🔴 负例里 `stop_loss` 那条**就是 DEF-20261026-20 的钉子**：它必须被点名判错；
 #:    把白名单改成"不过滤未知列"，这条会立刻从"失败"变"通过" ⇒ 自检红。
 DECISION_COL_CASES: list[tuple[str, tuple[str, ...], tuple[str, ...], bool]] = [
-    ("正例·契约 13 列全集", DECISION_COLUMNS, (), True),
+    ("正例·契约全集（14 列，含 v8 `leg`）", DECISION_COLUMNS, (), True),
+    # 契约 v8（2026-11-08）：`leg` 必须**单独**也放行（不是"只有全列才放行"）
+    ("正例·带 `leg` 的 4 列", ("action", "leg", "time", "ts_code"), (), True),
     ("正例·实测最常见组合（7 列）",
      ("action", "frac", "note", "prio", "qty", "time", "ts_code"), (), True),
     # 决定性负例：策略以为自己设了止损（crypto_boll_ub_4h.py 的 `{sl} AS stop_loss`）

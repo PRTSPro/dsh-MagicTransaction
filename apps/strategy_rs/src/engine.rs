@@ -365,6 +365,10 @@ pub fn run(
                         .get("reduce_only")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
+                    // 契约 v8（2026-11-08 / DEF-20261108-03）：腿标签只在**加密**引擎消费。
+                    // A 股现货是单腿（无杠杆/无做空）⇒ 挂单里即便带 `leg` 也不使用；
+                    // 消费矩阵（`input::DECISION_FIELD_SPECS`）会在入口就拒绝 A 股决策文件带该列。
+                    leg: None,
                     // 成交回报要继续用**原始**决策时间（见 Decision::orig_time）
                     orig_time: v
                         .get("orig_time")

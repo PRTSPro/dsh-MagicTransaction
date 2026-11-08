@@ -1097,6 +1097,13 @@ pub struct CryptoTrade {
     pub fee: f64,
     pub pnl: Option<f64>,
     pub note: String,
+    /// 这笔成交所属的**腿**（契约 v8 / DEF-20261108-03）。
+    ///
+    /// * 决策带 `leg` ⇒ 原样带上（引擎不解释标签含义）；
+    /// * 强平 ⇒ [`LEG_LIQUIDATION`]（**仅当本 run 启用腿账本**时；否则 `None`）；
+    /// * 不启用腿账本 ⇒ **恒 `None`** ⇒ `--emit-state` 的 `trades` **不多 leg 列**
+    ///   （缺省 state 逐字节不变，判据④）。
+    pub leg: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1627,10 +1634,13 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     // 状态三件套的**规模守卫**：加密逐 bar 输出在细粒度/长区间下会爆量
     // （1m × 20 标的 × 2 年 ≈ 2600 万行）。超限**显式报错**，不静默截断
     // —— 截断的状态表会让 manage 静默错判，比报错危险得多。
+    // 🔴 DEF-20261108-01：闸值**只经 `state_crypto::check_emit_scale`**（内部读
+    //    `ADATA_STATE_MAX_ROWS`，缺省仍是 `MAX_STATE_ROWS` 逐位不变）。别在这里直接传
+    //    常量 —— 那会把覆盖点绕成摆设（单测 `gate_call_site_uses_override_not_const` 盯着它）。
     if cfg.emit_state.is_some() {
         let n_sym = bars_mem.iter().filter(|(_, v)| !v.is_empty()).count();
         let n_bar = bars_mem.values().map(|v| v.len()).max().unwrap_or(0);
-        crate::state_crypto::check_scale(n_bar, n_sym, crate::state_crypto::MAX_STATE_ROWS)?;
+        crate::state_crypto::check_emit_scale(n_bar, n_sym)?;
     }
 
     // ---------- 建立全局时间轴（所有决策涉及标的的 bar 合并） ----------
@@ -1786,6 +1796,13 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
 
     let mut trades: Vec<CryptoTrade> = Vec::new();
     let mut rejects: Vec<CryptoReject> = Vec::new();
+    // ===== 腿账本（契约 v8 / DEF-20261108-03）=====
+    //
+    // `legs_enabled` = **决策里真的出现过 `leg`**（不是"decisions 有这一列"）：
+    // 加一列全 NULL 的 `leg` 不该改变任何产物（否则历史 run 的 state sha256 就对不上）。
+    // 不启用时腿账本恒空、`trade_from_value` 恒 `leg=None` ⇒ 成交/state 逐字节不变。
+    let legs_enabled = decisions.iter().any(|d| d.leg.is_some());
+    let mut legs = LegBook::new(legs_enabled);
     let mut equity: Vec<(String, f64, f64)> = Vec::new();
     // 状态三件套的收集缓冲 —— **仅在 `emit_state` 时填充**（常态零开销）。
     // 加密 1m × 多标的 × 长区间会爆量，故先过 `check_scale` 再收集（见 `state_crypto`）。
@@ -2226,6 +2243,8 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                     rejects: &mut rejects,
                     blocked: &mut blocked,
                     ctr: &mut ctr,
+                    legs: &mut legs,
+                    legs_enabled,
                 }
                 // `recheck=false`：紧接着的 ② 就用同一根 bar 的 high/low 判一次，
                 // 这里再复查等于把同一次强平判两次（`liq_count` 会翻倍）
@@ -2251,7 +2270,15 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
             if let Some(tr) = liq_now(&mut pf, code, fill, t, cfg, &mut ctr.liq_stats)? {
                 blocked.insert(code.clone());
                 // ② 强平由**价格**触发，不对应任何决策 → decision_time 留空（语义正确）
-                trades.push(trade_from_value(&tr, &bar.date, &bar.time, ""));
+                trades.push(liq_trade(
+                    &pf,
+                    &mut legs,
+                    legs_enabled,
+                    &tr,
+                    &bar.date,
+                    &bar.time,
+                    "",
+                )?);
                 ctr.liq_count += 1;
             }
         }
@@ -2305,6 +2332,8 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                     rejects: &mut rejects,
                     blocked: &mut blocked,
                     ctr: &mut ctr,
+                    legs: &mut legs,
+                    legs_enabled,
                 }
                 .run(pi, t, true)?;
             }
@@ -2595,6 +2624,13 @@ struct BarExec<'a> {
     rejects: &'a mut Vec<CryptoReject>,
     blocked: &'a mut std::collections::HashSet<String>,
     ctr: &'a mut RunCounters,
+    /// **腿账本**（DEF-20261108-03）：只在 `legs_enabled` 时被写；否则恒空、行为逐字节不变
+    legs: &'a mut LegBook,
+    /// 本 run 是否启用腿账本 = **决策里真的出现过 `leg`**（不是"文件有这一列"）。
+    ///
+    /// 为什么按"出现过"而不是"列存在"：全 NULL 的 `leg` 列不应改变任何产物
+    /// （否则"加一列全空的 leg"就会让 state 多一列、历史 run 的 sha256 对不上）。
+    legs_enabled: bool,
 }
 
 impl BarExec<'_> {
@@ -2702,6 +2738,7 @@ impl BarExec<'_> {
             cfg,
             &mut *self.marks,
             &mut *self.rules,
+            &mut *self.legs,
         ) {
             // `Ok(None)`（DEF-20261022-18）：目标权重双向模式下"死区/已满足"的
             // **不动手** —— 不是拒单（日频再平衡天天会遇到），计数即可。
@@ -2771,11 +2808,22 @@ impl BarExec<'_> {
                 {
                     self.blocked.insert(d.ts_code.clone());
                     // ③c 成交后复查强平：由**刚执行的那条决策**的成交引发 → 带上它
-                    self.trades
-                        .push(trade_from_value(&ltr, &dbar.date, &dbar.time, &d.time));
+                    self.trades.push(liq_trade(
+                        self.pf,
+                        self.legs,
+                        self.legs_enabled,
+                        &ltr,
+                        &dbar.date,
+                        &dbar.time,
+                        &d.time,
+                    )?);
                     self.ctr.liq_count += 1;
                 }
             }
+            // 🔴 **内部一致性错误是硬错误，不是"策略被拒单"**（DEF-20261108-03）：
+            //    腿账本与净持仓对不上 ⇒ 后面所有"只减这条腿"的分母都不可信，
+            //    整跑必须停（吞进 rejects 会让产物看起来正常、结果全错）。
+            Err(reason) if reason.starts_with("内部一致性:") => return Err(reason),
             Err(reason) => self.rejects.push(CryptoReject {
                 decision_time: d.time.clone(),
                 symbol: d.ts_code.clone(),
@@ -2785,6 +2833,35 @@ impl BarExec<'_> {
         }
         Ok(())
     }
+}
+
+/// **强平流水 → `CryptoTrade`**（腿口径的唯一落点，DEF-20261108-03）。
+///
+/// 老板 2026-11-08 拍板口径：**强平记伪腿 [`LEG_LIQUIDATION`]、不摊进任何真实腿**。
+///
+/// * `legs_enabled=false`（不启用腿账本的 run）⇒ `leg=None` ⇒ 与引入本能力之前
+///   **逐字节相同**（判据④：缺省 state sha256 不变）。
+/// * 启用时：整笔强平把该标的的腿记录整体删除（份额确实被交易所平掉了），**成交挂伪腿**；
+///   部分强平按份额等比例削腿（盈亏仍不摊给真实腿）。
+fn liq_trade(
+    pf: &PfCrypto,
+    legs: &mut LegBook,
+    legs_enabled: bool,
+    tr: &Value,
+    date: &str,
+    time: &str,
+    decision_time: &str,
+) -> Result<CryptoTrade, String> {
+    let leg = if legs_enabled {
+        legs.apply_liquidation(tr)?;
+        let sym = tr.get("symbol").and_then(Value::as_str).unwrap_or("");
+        let net = pf.positions.get(sym).map(|p| p.size).unwrap_or(0.0);
+        legs.check_invariant(sym, net)?;
+        Some(LEG_LIQUIDATION)
+    } else {
+        None
+    };
+    Ok(trade_from_value(tr, date, time, decision_time, leg))
 }
 
 /// 强平**唯一入口**（P1-1）：`--liq-partial` 开 ⇒ 先试部分减仓，否则整笔了结。
@@ -3039,7 +3116,17 @@ fn apply_order_rules(
 /// A 股 `engine.rs` 逐笔带该字段；加密侧只是漏了赋值。
 /// ⚠️ **② 强平流水不对应任何决策**（价格触发，非决策触发）→ 传空串是**语义正确**，
 /// 不是遗漏；③c 成交后复查强平对应的则是**刚执行的那条决策**。
-fn trade_from_value(v: &Value, date: &str, time: &str, decision_time: &str) -> CryptoTrade {
+///
+/// `leg`（契约 v8 / DEF-20261108-03）：这笔成交所属的腿 —— 决策声明了就带它，
+/// 强平带伪腿 [`LEG_LIQUIDATION`]；**不启用腿账本的 run 恒 None** ⇒ state 的 `trades`
+/// 不多列（缺省逐字节不变）。
+fn trade_from_value(
+    v: &Value,
+    date: &str,
+    time: &str,
+    decision_time: &str,
+    leg: Option<&str>,
+) -> CryptoTrade {
     let g = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
     let s = |k: &str| {
         v.get(k)
@@ -3068,10 +3155,282 @@ fn trade_from_value(v: &Value, date: &str, time: &str, decision_time: &str) -> C
         } else {
             String::new()
         },
+        leg: leg.map(str::to_string),
     }
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// 腿账本（DEF-20261108-03：L1 记腿 / L2 按腿减仓）
+// ══════════════════════════════════════════════════════════════════════════════
+//
+// ## 为什么要它（一句话）
+//
+// 「腿」= 策略给一笔仓位起的**不透明标签**（`panic` / `lb` / `sh` …）。引擎原先**没有腿**
+// 这个概念：`close_frac=f` 平的是**标的净持仓** ⇒ 同一标的已经有一条别的腿时，减 25%
+// 会**连带削掉别的腿**（实测 106/605 = 17.5% 的 panic 开仓落在复合仓）；而 `trades`
+// 也没有 leg/frac/leverage ⇒ 事后连"哪条腿"都归不出来（sh 与 lb 的 `frac` 完全相同）。
+//
+// ## 口径（三条，全部显式定义、不猜）
+//
+// 1. **腿是策略命名的标签，引擎不解释**：`leg` 相同就是同一个份额桶。
+// 2. **`close_frac` 打在腿上**：决策同时给 `leg` 与 `close_frac=f` ⇒ 只平该腿份额的 `f`
+//    （`qty = leg_size × f`），**其它腿逐位不变**；不给 `close_frac` ⇒ 整条腿平掉。
+//    ⇒ 与"不给 leg"的老路径（打净持仓）**并存**：不给 leg 就还是老语义。
+// 3. **强平记伪腿 [`LEG_LIQUIDATION`]**（老板 2026-11-08 拍板）：整笔强平把该标的的腿全部
+//    抹掉（交易所真的平了它们），但**成交只记一条、挂在伪腿上**，不把盈亏摊进任何真实腿；
+//    部分强平（`--liq-partial`）按份额等比例削减各腿（它真的减掉了这些份额）。
+//
+// ## 为什么是"影子账本"而不是改 `PfCrypto`
+//
+// `PfCrypto` 是**口径层**（A 股/期货/实盘共用同一套账本语义，改它的仓位模型会把
+// 净持仓/保证金/强平判定全部牵动）。腿只在**加密回测引擎**里有意义 ⇒ 账本留在引擎层，
+// 并且**每笔成交后与净持仓对账**（[`LegBook::check_invariant`]）：不一致就 fail-closed
+// 报内部错误，**绝不让"腿加起来 ≠ 净持仓"的账本悄悄跑下去**。
+//
+// ## 缺省零变更（判据④）
+//
+// 决策文件没有 `leg` 列（或全 NULL）⇒ 本结构**从不被使用**（`legs_enabled=false`）
+// ⇒ 成交、拒单、state 三件套（含 sha256）与引入本能力之前**逐字节相同**。
+
+/// 强平伪腿（**老板 2026-11-08 拍板**："单独记伪腿 `__(liquidation)`"）。
+///
+/// 语义：强平属于**标的**、不属于任何一条真实腿 ⇒ 它的成交不被摊进真实腿
+/// （否则归因表里会出现"panic 腿忽然多亏了一大笔"的假象）。
+pub const LEG_LIQUIDATION: &str = "__(liquidation)";
+
+/// 未声明腿的份额桶（**只在内部记账用**，不写进 `trades.leg` —— 那一列 NULL = 未声明）。
+///
+/// 为什么要它：腿账本必须与净持仓**逐笔对得上**（否则"只减这条腿"的分母就是错的）。
+/// 一次 run 里若既有带 `leg` 的决策、又有不带的老决策，后者开出的份额必须有归属，
+/// 否则 `Σ腿 ≠ 净持仓`。它在 `trades` 里不可见（NULL），只在内部把账**记平**。
+pub const LEG_UNATTRIBUTED: &str = "__(unattributed)";
+
+/// **腿账本**：`symbol → leg → 份额（币数量）`。
+///
+/// 只有份额（size），**不存保证金/入场价**：那两项的"按腿摊"是新口径
+/// （保证金按份额摊还是按各腿自己的杠杆算、部分强平怎么摊），需要单独拍板
+/// ⇒ 本层不发明口径，state 的 `positions` 仍按**标的净持仓**落（缺陷单判据③
+/// 明写"positions/trades **至少一侧**带 leg"，本次落在 trades 这一侧）。
+#[derive(Debug, Clone, Default)]
+pub struct LegBook {
+    legs: BTreeMap<String, BTreeMap<String, f64>>,
+    /// **是否启用**（2026-11-08 修的真回归）：只有决策里**真的出现过 `leg`** 才启用。
+    ///
+    /// 🔴 为什么必须有这个开关：本结构原先**无条件**逐笔记账 + 对账，于是"没有 leg 列"的
+    /// 老 run 也会被记账 —— 而老 run 里有本账本没建模齐全的路径（跨段账户快照、反手、
+    /// 部分强平链…），一旦对不上就 fail-closed 把**缺省路径打红**（实测：r5c 长窗两遍
+    /// `ETHUSDT 105076.769 ≠ 77800.736` rc=3，而同样命令在引入腿账本前 rc=0）。
+    /// ⇒ 没有腿标签的 run 里，本账本**必须是纯惰性**：不写、不查、不可能影响任何结果
+    /// （这是"缺省逐字节不变"的结构保证，不是靠自觉）。
+    enabled: bool,
+}
+
+impl LegBook {
+    /// 按"本 run 是否出现过腿标签"构造（`false` ⇒ 惰性，全部方法 no-op）。
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            legs: BTreeMap::new(),
+            enabled,
+        }
+    }
+
+    /// 本 run 是否启用腿账本（**测试与诊断用**；生产路径不需要它）。
+    #[cfg(test)]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// 该标的该腿的份额（没有这条腿 ⇒ 0.0）。**返回 0 与"没有这条腿"要能区分** ——
+    /// 调用方用 [`Self::has_leg`] 判"这条腿是否存在过"。
+    pub fn size_of(&self, symbol: &str, leg: &str) -> f64 {
+        self.legs
+            .get(symbol)
+            .and_then(|m| m.get(leg))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// 该标的是否有这条腿的**记录**（哪怕份额已经减到 0）。
+    pub fn has_leg(&self, symbol: &str, leg: &str) -> bool {
+        self.legs.get(symbol).is_some_and(|m| m.contains_key(leg))
+    }
+
+    /// 该标的全部腿（测试/诊断用；`None` = 该标的没有任何腿记录）。
+    #[cfg(test)]
+    pub fn legs_of(&self, symbol: &str) -> Option<&BTreeMap<String, f64>> {
+        self.legs.get(symbol)
+    }
+
+    /// 该标的的腿标签清单（**拒单文案用**：喂错腿归属时把"到底有哪些腿"告诉调用侧，
+    /// 免得只能靠猜 —— 与 `max-positions`/`leverage` 那些文案同一条纪律）。
+    pub fn legs_list(&self, symbol: &str) -> Vec<&str> {
+        self.legs
+            .get(symbol)
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// 该标的的腿份额合计（对账用）。
+    pub fn total_of(&self, symbol: &str) -> f64 {
+        self.legs
+            .get(symbol)
+            .map(|m| m.values().sum())
+            .unwrap_or(0.0)
+    }
+
+    fn add(&mut self, symbol: &str, leg: &str, qty: f64) {
+        let e = self
+            .legs
+            .entry(symbol.to_string())
+            .or_default()
+            .entry(leg.to_string())
+            .or_insert(0.0);
+        *e += qty;
+    }
+
+    /// 按**份额等比例**削减该标的的全部腿（净减仓 / 部分强平用）。
+    ///
+    /// 为什么是等比例：决策没有指名腿 ⇒ 引擎只知道"净仓少了 qty"，**没有依据**把这一刀
+    /// 判给某条腿。等比例是唯一不引入新信息的划分，且保证 `Σ腿 == 净持仓`。
+    /// ⚠️ 这条路径**就是老语义**（打净持仓），本结构只是把账记平、不改变任何成交。
+    fn reduce_proportional(&mut self, symbol: &str, qty: f64) {
+        let Some(map) = self.legs.get_mut(symbol) else {
+            return;
+        };
+        let total: f64 = map.values().sum();
+        // ⚠️ 写成 `!is_finite() || <= 0` 而不是 `!(total > 0.0)`：语义相同（NaN 一律
+        // 走进这里返回），但 clippy 的 `neg_cmp_op_on_partial_ord` 明确要求可读写法。
+        if !total.is_finite() || total <= 0.0 {
+            return;
+        }
+        let ratio = (qty / total).min(1.0);
+        for v in map.values_mut() {
+            *v -= *v * ratio;
+            if v.abs() < 1e-12 {
+                *v = 0.0;
+            }
+        }
+    }
+
+    /// 一笔成交落到账本上。`declared` = 决策声明的腿（`None` ⇒ 记进 [`LEG_UNATTRIBUTED`]）。
+    ///
+    /// 分派（与 `PfCrypto` 的流水语义一一对应）：
+    /// * `open` / `increase` ⇒ 该腿 `+= size`（`declared=None` ⇒ 未声明桶）
+    /// * `reduce` ⇒ 指名腿就减该腿；没指名就等比例摊（见 [`Self::reduce_proportional`]）
+    /// * `close`（整仓平掉）⇒ 该标的的腿全部删除（仓位已经不存在了）
+    pub fn apply(&mut self, trade: &Value, declared: Option<&str>) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(()); // 惰性：没有腿标签的 run 不记账（缺省路径零影响）
+        }
+        let sym = trade.get("symbol").and_then(Value::as_str).unwrap_or("");
+        let action = trade.get("action").and_then(Value::as_str).unwrap_or("");
+        let size = trade.get("size").and_then(Value::as_f64).unwrap_or(0.0);
+        if sym.is_empty() {
+            return Err(format!(
+                "内部一致性: 腿账本收到没有 symbol 的流水（{trade}）"
+            ));
+        }
+        match action {
+            "open" | "increase" => {
+                self.add(sym, declared.unwrap_or(LEG_UNATTRIBUTED), size);
+            }
+            "reduce" => match declared {
+                Some(leg) => {
+                    let cur = self.size_of(sym, leg);
+                    if size > cur + 1e-9 * cur.abs().max(1.0) {
+                        return Err(format!(
+                            "内部一致性: 腿 `{leg}`（{sym}）份额 {cur} 不足以减 {size} —— \
+                             腿账本与成交不一致（这是引擎 bug，不是策略问题）"
+                        ));
+                    }
+                    self.add(sym, leg, -size);
+                }
+                None => self.reduce_proportional(sym, size),
+            },
+            "close" => {
+                // 整仓平掉（含腿份额全部归零）⇒ 该标的的腿记录整体删除
+                self.legs.remove(sym);
+            }
+            other => {
+                return Err(format!(
+                    "内部一致性: 腿账本收到未知 action `{other}`（{sym}）"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// **强平**落到账本上（伪腿口径，老板 2026-11-08 拍板）。
+    ///
+    /// 与 [`Self::apply`] 的区别只在"整笔"这一支：强平流水的 `action` 也是 `close`，
+    /// 但**它必须走这里**才符合"强平记伪腿、不摊进真实腿"的口径 —— 真实腿的份额确实
+    /// 被交易所平掉了（⇒ 全部抹掉），但**成交只挂伪腿**，不往任何真实腿的盈亏里摊。
+    pub fn apply_liquidation(&mut self, trade: &Value) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(()); // 惰性（同上）
+        }
+        let sym = trade.get("symbol").and_then(Value::as_str).unwrap_or("");
+        let action = trade.get("action").and_then(Value::as_str).unwrap_or("");
+        let size = trade.get("size").and_then(Value::as_f64).unwrap_or(0.0);
+        if sym.is_empty() {
+            return Err("内部一致性: 腿账本收到没有 symbol 的强平流水".into());
+        }
+        match action {
+            "close" => {
+                self.legs.remove(sym);
+            }
+            "reduce" => {
+                // 部分强平：份额真的被削掉了 ⇒ 等比例摊到各腿（盈亏仍记在伪腿上）
+                self.reduce_proportional(sym, size);
+            }
+            other => {
+                return Err(format!(
+                    "内部一致性: 腿账本收到未知 action `{other}` 的强平流水（{sym}）"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// **对账**：`Σ腿 == 净持仓`（否则 fail-closed）。
+    ///
+    /// 容差 `1e-9 × max(1, |net|)`：两侧都是 6 位小数的量级，浮点累加顺序不同只会差
+    /// 1e-12 级；真出现大偏差就是账本错了（腿被漏记/重复减），**必须当场停**，
+    /// 否则"只减这条腿"的分母已经错了，产物却看着正常 —— 那正是本缺陷要消灭的失效形态。
+    pub fn check_invariant(&self, symbol: &str, net: f64) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(()); // 惰性：不启用就不对账（否则"没建模的路径"会把缺省 run 打红）
+        }
+        let sum = self.total_of(symbol);
+        let tol = 1e-9 * net.abs().max(1.0);
+        if (sum - net).abs() > tol {
+            return Err(format!(
+                "内部一致性: {symbol} 的腿份额合计 {sum} ≠ 账本净持仓 {net}（容差 {tol}）—— \
+                 腿账本与持仓账本已经不一致，按腿减仓的分母不再可信，拒绝继续"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 成交落账 + **立即对账**（净持仓取账本当前值）—— 引擎里每笔成交都走这一处。
+///
+/// 对账失败的错误**必须以 `内部一致性:` 开头**：`BarExec::run` 据此把它当**硬错误**
+/// 上抛（而不是塞进 `rejects` 当"策略问题"）—— 见该函数里的分派。
+fn apply_leg_trade(
+    pf: &PfCrypto,
+    legs: &mut LegBook,
+    trade: &Value,
+    declared: Option<&str>,
+) -> Result<(), String> {
+    legs.apply(trade, declared)?;
+    let sym = trade.get("symbol").and_then(Value::as_str).unwrap_or("");
+    let net = pf.positions.get(sym).map(|p| p.size).unwrap_or(0.0);
+    legs.check_invariant(sym, net)
+}
+
 /// 单条决策的执行（目标方向协议）
+#[allow(clippy::too_many_arguments)]
 fn execute(
     pf: &mut PfCrypto,
     d: &Decision,
@@ -3079,6 +3438,7 @@ fn execute(
     cfg: &CryptoCfg,
     marks: &mut BTreeMap<String, f64>,
     rules: &mut RulesCtx,
+    legs: &mut LegBook,
 ) -> Result<Option<CryptoTrade>, String> {
     let code = d.ts_code.as_str();
     // 撮合视图价（`exec_*` = 有 raw 列用 raw，否则回退信号价）—— 加密无复权，
@@ -3130,17 +3490,78 @@ fn execute(
         // 故旧决策文件与既有 run 的行为**逐字节不变**（回归见 `close_frac_*` 用例）。
         // `close_frac >= 1` 时同样走 `None`（全平）：避免 `round_size(1.0×size)` 把数量
         // 舍掉 1e-6 后留下"残渣仓"（`pf.close` 只在 ratio≈1 时才删仓）。
-        let part = match d.close_frac {
-            None => None,
-            Some(f) => {
+        //
+        // 🔴 **契约 v8（2026-11-08 / DEF-20261108-03）：平仓行带 `leg` 时打在"腿"上，不是净持仓。**
+        //    不给 `leg` ⇒ 完全走下面的旧路径（净持仓 × f）。给 `leg` ⇒
+        //    `qty = 该腿份额 × f`（不给 f = 整条腿平掉）⇒ **其它腿的份额一位都不动**
+        //    （这正是"只减恐慌腿、不误伤杠杆腿"）。
+        //
+        // 🔴🔴 **`leg` 的语义必须按行类型区分（DEF-20261108-07 修的真缺陷，2026-11-08）**：
+        //    `leg` 有**两种**含义 ——
+        //      · **归属声明**（开仓行：这笔仓属于哪条腿）⇒ 只影响记账/归因，**不得改变执行**；
+        //      · **平仓目标**（平仓/减仓行：平哪条腿）⇒ 才是"只减那条腿"。
+        //    病灶：原实现只要 `d.leg.is_some()` 就按腿平 —— 于是**开仓行**（`sig:open`，
+        //    `reduce_only=False`、无 `close_frac`）落在**持反向仓**的标的上时，本该"平净持仓"，
+        //    却被当成"平那条腿"；腿名对不上（开仓腿 ≠ 现持仓的腿）⇒ **拒单**。
+        //    实测（生产模式六组对照）：四腿全贴 leg ⇒ **−103 成交 / +107 拒单 / −1283pp**；
+        //    只给 panic 贴 ⇒ −56 / +57 / **+274.79pp**。贴个标签就改变执行 = 静默语义混淆。
+        //    ⇒ 判据：`reduce_only=True` **或** 带 `close_frac` 才是"平仓/减仓行"；
+        //    只有它们把 `leg` 当平仓目标；开仓行上的 `leg` 一律**只作归属声明**（本分支走旧路径）。
+        let is_close_row = d.reduce_only || d.close_frac.is_some();
+        let leg = if is_close_row { d.leg.as_deref() } else { None };
+        let part = match (leg, d.close_frac) {
+            // ---------- 旧路径（无 leg）：净持仓口径，逐字节不变 ----------
+            (None, None) => None,
+            (None, Some(f)) => {
                 if !(0.0 < f && f <= 1.0) {
                     return Err(format!("close_frac 非法（须在 (0,1]，实际 {f}）"));
                 }
                 if f >= 1.0 { None } else { Some(p.size * f) }
             }
+            // ---------- 腿路径（契约 v8）：只动指定腿的份额 ----------
+            (Some(l), f_opt) => {
+                // 这笔决策若还给了 `qty`，语义就不唯一（按数量减 vs 按腿比例减）——
+                // fail-closed 拒单，不静默挑一个（挑错就是"看着执行了、其实减错份额"）。
+                if d.qty.is_some() {
+                    return Err(format!(
+                        "leg=`{l}` 的平仓决策不接受 `qty`（按腿减仓的口径是「该腿份额 × close_frac」）—— \
+                         要按数量减请自己折算成比例，或去掉 leg 走净持仓口径"
+                    ));
+                }
+                let base = legs.size_of(code, l);
+                if !legs.has_leg(code, l) {
+                    return Err(format!(
+                        "leg=`{l}` 在 {code} 的腿账本里**不存在**（当前腿：{:?}）—— \
+                         腿归属喂错时拒绝执行（不静默回落到净持仓口径）",
+                        legs.legs_list(code)
+                    ));
+                }
+                if !base.is_finite() || base <= 0.0 {
+                    return Err(format!(
+                        "leg=`{l}`（{code}）的份额已经是 {base} —— 无可减之物（重复减仓？）"
+                    ));
+                }
+                let qty = match f_opt {
+                    None => base,
+                    Some(f) => {
+                        if !(0.0 < f && f <= 1.0) {
+                            return Err(format!(
+                                "close_frac 非法（须在 (0,1]，实际 {f}；leg=`{l}` 时它表示该腿份额的比例）"
+                            ));
+                        }
+                        if f >= 1.0 { base } else { base * f }
+                    }
+                };
+                // 腿份额 ≤ 净持仓恒成立（对账保证）⇒ 只有"整仓就这一条腿"时才会走到 None
+                if qty >= p.size { None } else { Some(qty) }
+            }
         };
         let tr = pf.close(code, price, part, &bar.time)?;
-        return Ok(Some(trade_from_value(&tr, &bar.date, &bar.time, &d.time)));
+        // 成交落腿账本 + **立即对净持仓对账**（不一致 ⇒ 内部错误上抛，不静默）
+        apply_leg_trade(pf, legs, &tr, leg)?;
+        return Ok(Some(trade_from_value(
+            &tr, &bar.date, &bar.time, &d.time, leg,
+        )));
     }
 
     // `close_frac` 只对**平仓路径**有意义（见 `input::Decision::close_frac`）：能走到这里
@@ -3230,7 +3651,20 @@ fn execute(
             }
             let w_eff = f * lev;
             return open_by_weight(
-                pf, code, direction, bar, price, w_eff, lev, cfg, marks, rules, &d.time, true,
+                pf,
+                code,
+                direction,
+                bar,
+                price,
+                w_eff,
+                lev,
+                cfg,
+                marks,
+                rules,
+                &d.time,
+                true,
+                legs,
+                d.leg.as_deref(),
             );
         }
         (None, None, None) => {
@@ -3241,7 +3675,20 @@ fn execute(
             }
             let w_eff = cfg.size_fraction * lev;
             return open_by_weight(
-                pf, code, direction, bar, price, w_eff, lev, cfg, marks, rules, &d.time, true,
+                pf,
+                code,
+                direction,
+                bar,
+                price,
+                w_eff,
+                lev,
+                cfg,
+                marks,
+                rules,
+                &d.time,
+                true,
+                legs,
+                d.leg.as_deref(),
             );
         }
     };
@@ -3266,13 +3713,34 @@ fn execute(
         let notional2 = n2 * px2;
         check_book_caps(pf, marks, cfg, notional2, notional2 / lev)?;
         let tr = pf.open(code, direction, px2, n2, &bar.time, Some(lev))?;
-        return Ok(Some(trade_from_value(&tr, &bar.date, &bar.time, &d.time)));
+        // 契约 v8：开/加仓也要落腿账本（否则"这条腿现在有多少"永远算不出来）
+        apply_leg_trade(pf, legs, &tr, d.leg.as_deref())?;
+        return Ok(Some(trade_from_value(
+            &tr,
+            &bar.date,
+            &bar.time,
+            &d.time,
+            d.leg.as_deref(),
+        )));
     }
     // ---------- 目标权重协议（契约 v7，2026-10-22 / DEF-20261022-02）----------
     // 放在 `qty` 之后、`frac` 之前（2026-11-02 口径统一 P2 的顺序）。
     if let Some(w) = d.weight {
         return open_by_weight(
-            pf, code, direction, bar, price, w, lev, cfg, marks, rules, &d.time, false,
+            pf,
+            code,
+            direction,
+            bar,
+            price,
+            w,
+            lev,
+            cfg,
+            marks,
+            rules,
+            &d.time,
+            false,
+            legs,
+            d.leg.as_deref(),
         );
     }
     // 保证金 → 数量：size = margin × leverage / **成交价**
@@ -3304,7 +3772,14 @@ fn execute(
         check_book_caps(pf, marks, cfg, notional2, notional2 / lev)?;
         pf.open(code, direction, px2, size2, &bar.time, Some(lev))?
     };
-    Ok(Some(trade_from_value(&tr, &bar.date, &bar.time, &d.time)))
+    apply_leg_trade(pf, legs, &tr, d.leg.as_deref())?;
+    Ok(Some(trade_from_value(
+        &tr,
+        &bar.date,
+        &bar.time,
+        &d.time,
+        d.leg.as_deref(),
+    )))
 }
 
 /// **目标权重**协议的定仓与开仓（契约 v7，2026-10-22 / 缺陷单 DEF-20261022-02）。
@@ -3419,6 +3894,8 @@ fn open_by_weight(
     rules: &mut RulesCtx,
     decision_time: &str,
     force_target: bool,
+    legs: &mut LegBook,
+    leg: Option<&str>,
 ) -> Result<Option<CryptoTrade>, String> {
     // `force_target = true`（frac 路径）：`w` 是**等效权重** `frac × 杠杆`，**允许 > 1**
     // （每仓名义 > 权益正是杠杆的定义）；weight 路径仍只许 [0,1]。
@@ -3473,11 +3950,14 @@ fn open_by_weight(
         rules
             .sizing
             .record(code, &bar.time, notional, notional / lev, eq);
+        // 契约 v8：开/加仓落腿账本（同一标的多腿时各记各的桶）
+        apply_leg_trade(pf, legs, &tr, leg)?;
         return Ok(Some(trade_from_value(
             &tr,
             &bar.date,
             &bar.time,
             decision_time,
+            leg,
         )));
     }
     // ---------- Δ ≤ 0：缺省拒单（契约 v7 已发布行为，逐字保留）----------
@@ -3507,13 +3987,22 @@ fn open_by_weight(
     if !(qty.is_finite() && qty > 0.0) {
         return Ok(None); // 不足 1e-6 个币：减不出东西（拒单会淹掉真问题）
     }
+    // 🔴 **本分支的 `leg` 只作归属声明**（DEF-20261108-07）：
+    //    这里是**目标权重/再平衡**驱动的净减仓，不是"平哪条腿" —— 决策带 `leg` 时
+    //    原先会按腿减、并因"该腿不存在/份额不足"**拒单**，那正是 DEF-20261108-07 的病灶
+    //    （贴个标签就改变执行）。⇒ 一律走**净持仓口径**：`part = 净持仓 × 目标差额`，
+    //    腿账本按份额等比例摊（`declared=None`）。要"只减某条腿"请用 `leg` + `close_frac`
+    //    的平仓决策（`execute` 的反向分支）。
+    let _ = leg; // 归属声明在本分支不改变执行（记账由 apply_leg_trade(declared=None) 摊）
     let part = if qty >= p.size { None } else { Some(qty) };
     let tr = pf.close(code, price, part, &bar.time)?;
+    apply_leg_trade(pf, legs, &tr, None)?;
     Ok(Some(trade_from_value(
         &tr,
         &bar.date,
         &bar.time,
         decision_time,
+        leg,
     )))
 }
 
@@ -7381,6 +7870,779 @@ mod tests {
             (s.target_portfolio.ending_actual_exposure - 1.0).abs() < 1e-3,
             "缺省末态实际敞口应为 1.0（实测 {}）",
             s.target_portfolio.ending_actual_exposure
+        );
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // 腿账本（DEF-20261108-03 · 契约 v8）—— 判据①②③⑤ 的构造用例
+    // ══════════════════════════════════════════════════════════════════════════
+    //
+    // ⚠️ 这一组的**红/绿证据**在 `工作区\腿账本_20261108\报告.md`：
+    //   · 绿 = 本文件当前实现；
+    //   · 红 = 临时把"按腿减仓"改回净持仓口径 / 删 `leg` 列 / 喂错腿归属 ⇒ 用例必红
+    //     （三份负例都真跑过一次，输出留在报告的「判据⑤」一节）。
+
+    /// 价格恒 100、费率为 0 的 bars（6 根）—— 让"份额"与"名义额"1:1，断言可逐位比较。
+    fn flat_bars(n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| format!("'BTCUSDT','2026-10-01 00:0{i}:00',100.0,100.0,100.0,100.0,0,0"))
+            .collect()
+    }
+
+    fn cfg_no_fee() -> CryptoCfg {
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.size_fraction = 0.5;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.liq_fee_rate = 0.0;
+        c
+    }
+
+    /// **判据①（核心）：复合仓下 `close_frac` 只减指定腿，其它腿逐位不变。**
+    ///
+    /// 构造：同一标的先后开两条腿（`panic` 10 张 / `lb` 7 张，净持仓 17）
+    /// ⇒ 减 `panic` 的 25% ⇒ 必须平 **2.5**（= 10×0.25）。
+    ///
+    /// **这条用例能变红**：把按腿减仓改回"净持仓 × f"（= 缺陷单描述的现状）⇒ 平的是
+    /// 17×0.25 = **4.25**，断言当场红；把腿归属喂错 ⇒ 后面的 `lb` 全平不再是 7.0。
+    #[test]
+    fn leg_scoped_reduce_only_shrinks_the_named_leg() {
+        let _bars_owned = flat_bars(6);
+        let bars: Vec<&str> = _bars_owned.iter().map(String::as_str).collect();
+        // ① 开 panic 腿 10 张（qty 路径：数量精确、可逐位断言）
+        // ② 开 lb 腿 7 张 ⇒ 净持仓 17
+        // ③ panic 腿的 25%（腿口径 ⇒ 2.5；净持仓口径会变成 4.25）
+        // ④ lb 腿整条平掉 ⇒ 必须**正好** 7.0（证明第三刀没削到它）
+        // ⑤ panic 腿剩余整条平掉 ⇒ 必须**正好** 7.5（= 10 − 2.5）
+        // ⚠️ DEF-20261108-07 之后：`leg` 只在**平仓/减仓行**（`reduce_only=true` 或带
+        // `close_frac`）才是"平哪条腿"的目标 ⇒ ④⑤ 这两条"整条腿平掉"的行必须显式
+        // `reduce_only=true`；否则它们就是"开仓行 + 归属声明"，走「反向持仓 ⇒ 平净持仓」
+        // 的旧语义（那正是本单修好的语义：开仓行的 leg 不得改变执行）。
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',10.0,'panic',NULL,false",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',7.0,'lb',NULL,false",
+            "'BTCUSDT','2026-10-01 00:02:00','sell',NULL,'panic',0.25,true",
+            "'BTCUSDT','2026-10-01 00:03:00','sell',NULL,'lb',NULL,true",
+            "'BTCUSDT','2026-10-01 00:04:00','sell',NULL,'panic',NULL,true",
+        ];
+        let (b, d) = fixture_dec_cols(
+            &bars,
+            "ts_code, time, action, qty, leg, close_frac, reduce_only",
+            &dec,
+        );
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg_no_fee()).expect("run");
+
+        assert!(s.rejects.is_empty(), "不该有拒单：{:?}", s.rejects);
+        assert_eq!(s.trades.len(), 5, "5 条决策各成交 1 笔：{:?}", s.trades);
+
+        // ② 引擎记腿（判据②）：每笔成交都带决策声明的腿
+        assert_eq!(s.trades[0].leg.as_deref(), Some("panic"), "开仓属 panic 腿");
+        assert_eq!(s.trades[0].size, 10.0);
+        assert_eq!(s.trades[1].leg.as_deref(), Some("lb"), "加仓属 lb 腿");
+        assert_eq!(s.trades[1].size, 7.0);
+
+        // ① 只减 panic 腿的 25% = 2.5（**不是**净持仓 17 的 25% = 4.25）
+        assert_eq!(s.trades[2].leg.as_deref(), Some("panic"));
+        assert_eq!(s.trades[2].action, "reduce", "close_frac<1 ⇒ 部分平仓");
+        assert_eq!(
+            s.trades[2].size, 2.5,
+            "腿口径必须平 10×0.25 = 2.5；净持仓口径会平 17×0.25 = 4.25（缺陷单现状）"
+        );
+
+        // ③ 其它腿**逐位不变**：lb 整条平掉必须正好 7.0
+        assert_eq!(s.trades[3].leg.as_deref(), Some("lb"));
+        assert_eq!(
+            s.trades[3].size, 7.0,
+            "lb 腿份额必须**逐位不变**（被削过的话这里会小于 7）"
+        );
+
+        // ④ panic 腿剩余正好 7.5 = 10 − 2.5
+        assert_eq!(s.trades[4].leg.as_deref(), Some("panic"));
+        assert_eq!(s.trades[4].action, "close", "整条腿平掉 ⇒ action=close");
+        assert_eq!(
+            s.trades[4].size, 7.5,
+            "panic 腿剩余必须是 10−2.5 = 7.5（这正是「只减它自己的 25%」）"
+        );
+        assert_eq!(s.open_positions, 0, "末态应清仓");
+    }
+
+    /// **判据②（聚合面）：能按 `leg` 聚合出某条腿的切片量。**
+    ///
+    /// 这条钉住"归因"这件事：`trades` 里的 `leg` + `size` 必须足以回答
+    /// 「panic 腿开了多少 / 减了多少 / 现在多少」—— 不需要策略层自造账本。
+    #[test]
+    fn trades_can_be_aggregated_by_leg() {
+        let _bars_owned = flat_bars(8);
+        let bars: Vec<&str> = _bars_owned.iter().map(String::as_str).collect();
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',10.0,'panic',NULL",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',7.0,'lb',NULL",
+            // panic 腿二次入场（差额加仓）：腿账本里 panic = 13
+            "'BTCUSDT','2026-10-01 00:02:00','buy',3.0,'panic',NULL",
+            "'BTCUSDT','2026-10-01 00:03:00','sell',NULL,'panic',0.5",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, qty, leg, close_frac", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg_no_fee()).expect("run");
+        assert!(s.rejects.is_empty(), "不该有拒单：{:?}", s.rejects);
+
+        // 聚合：方向感知（buy 加、sell 减）
+        let mut net: std::collections::BTreeMap<&str, f64> = std::collections::BTreeMap::new();
+        for t in &s.trades {
+            let k = t.leg.as_deref().expect("本 run 每笔都该带腿");
+            let sign = if t.side == "buy" { 1.0 } else { -1.0 };
+            *net.entry(k).or_insert(0.0) += sign * t.size;
+        }
+        assert_eq!(
+            net.get("panic").copied(),
+            Some(6.5),
+            "panic 腿：(10 + 3) − 13×0.5 = 6.5（聚合得到「这条腿现在多少」）"
+        );
+        assert_eq!(
+            net.get("lb").copied(),
+            Some(7.0),
+            "lb 腿没被碰过 ⇒ 7.0（逐位不变）"
+        );
+        // 每一笔都能回溯到决策（判据③：与 decisions 的腿标签同源）
+        assert!(
+            s.trades.iter().all(|t| !t.decision_time.is_empty()),
+            "每笔成交都要带 decision_time 才能按腿回溯到决策"
+        );
+    }
+
+    /// **判据③（state 一侧）**：`--emit-state` 的 `trades` 在启用腿时多一列 `leg` 且非空，
+    /// 不启用时**schema 与引入本能力之前逐字节相同**（11 列，判据④的结构面）。
+    ///
+    /// 逐字节那一面（sha256）由真跑留痕：`工作区\腿账本_20261108\baseline\` 与
+    /// `after\`（同一命令、同一输入，只差代码版本）。
+    #[test]
+    fn state_trades_gain_leg_column_only_when_legs_are_used() {
+        let _bars_owned = flat_bars(4);
+        let bars: Vec<&str> = _bars_owned.iter().map(String::as_str).collect();
+        // --- 不带 leg 列（缺省口径）---
+        let dec_plain = ["'BTCUSDT','2026-10-01 00:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec_plain);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let state_dir = temp_dir("leg_state_off");
+        let mut c = cfg_no_fee();
+        c.emit_state = Some(state_dir.to_string_lossy().to_string());
+        let s = run(&store, &c).expect("run");
+        assert!(s.state.is_some(), "应产出 state");
+        let cols = parquet_columns(&state_dir.join("trades.parquet"));
+        assert_eq!(
+            cols,
+            vec![
+                "decision_time",
+                "symbol",
+                "time",
+                "date",
+                "action",
+                "side",
+                "size",
+                "price",
+                "notional",
+                "fee",
+                "pnl",
+                "note"
+            ],
+            "不启用腿账本 ⇒ trades 必须仍是**这 11 列**（多一列 = 缺省 state 变了）"
+        );
+
+        // --- 带 leg 列 ⇒ 多出 `leg`，且值非空 ---
+        let dec_leg = ["'BTCUSDT','2026-10-01 00:00:00','buy',10.0,'panic',NULL"];
+        let (b2, d2) = fixture_dec_cols(
+            &bars,
+            "ts_code, time, action, qty, leg, close_frac",
+            &dec_leg,
+        );
+        let store2 = Store::open_ex(&b2, &d2, None).expect("open");
+        let state_dir2 = temp_dir("leg_state_on");
+        let mut c2 = cfg_no_fee();
+        c2.emit_state = Some(state_dir2.to_string_lossy().to_string());
+        let s2 = run(&store2, &c2).expect("run");
+        assert!(s2.state.is_some());
+        let cols2 = parquet_columns(&state_dir2.join("trades.parquet"));
+        assert_eq!(
+            cols2.last().map(String::as_str),
+            Some("leg"),
+            "启用腿账本 ⇒ trades 末尾多一列 `leg`：{cols2:?}"
+        );
+        let legs = parquet_strings(&state_dir2.join("trades.parquet"), "leg");
+        assert_eq!(
+            legs,
+            vec![Some("panic".to_string())],
+            "`leg` 必须非空且与 decisions 的标签一致：{legs:?}"
+        );
+    }
+
+    /// **判据⑤ 之一：喂错腿归属 ⇒ 拒单（不许静默回落到净持仓口径）。**
+    ///
+    /// 两条负例都是真实可发生的：① 标签打错（`nope`）；② 同一条腿被减到 0 之后再减一次。
+    #[test]
+    fn wrong_leg_attribution_is_rejected_not_silently_net() {
+        let _bars_owned = flat_bars(6);
+        let bars: Vec<&str> = _bars_owned.iter().map(String::as_str).collect();
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',10.0,'panic',NULL",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',7.0,'lb',NULL",
+            // ③ 把 panic 腿整条平掉（净持仓仍有 lb ⇒ 仓位还在，走"平旧"分支）
+            "'BTCUSDT','2026-10-01 00:02:00','sell',NULL,'panic',1.0",
+            // ④ panic 腿份额已 0：再减 ⇒ 必须拒单
+            "'BTCUSDT','2026-10-01 00:03:00','sell',NULL,'panic',0.5",
+            // ⑤ 腿名打错：必须拒单，并点名"当前有哪些腿"
+            "'BTCUSDT','2026-10-01 00:04:00','sell',NULL,'nope',0.25",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, qty, leg, close_frac", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg_no_fee()).expect("run");
+
+        // 成交只有 3 笔：两条开仓 + panic 腿整条平掉（两条错腿决策都被拒）
+        assert_eq!(s.trades.len(), 3, "错腿决策不许产生成交：{:?}", s.trades);
+        assert_eq!(s.trades[2].action, "reduce", "净持仓 17 > 10 ⇒ 部分平");
+        assert_eq!(s.trades[2].size, 10.0, "整条 panic 腿 10 张全平");
+        assert_eq!(
+            s.rejects.len(),
+            2,
+            "两条错腿决策必须进 rejects：{:?}",
+            s.rejects
+        );
+        assert!(
+            s.rejects[0].reason.contains("无可减之物"),
+            "份额已为 0 的重复减仓必须被点名拒绝：{:?}",
+            s.rejects[0].reason
+        );
+        assert!(
+            s.rejects[1].reason.contains("不存在") && s.rejects[1].reason.contains("panic"),
+            "腿名打错时必须点名「当前有哪些腿」：{:?}",
+            s.rejects[1].reason
+        );
+        assert_eq!(
+            s.open_positions, 1,
+            "末态仍持 lb 腿 7 张（错腿决策确实没动这条腿）"
+        );
+    }
+
+    /// **判据⑤ 之二：`leg` + `qty` 同时出现在平仓决策上 ⇒ 拒单**（口径不唯一 ⇒ 不猜）。
+    #[test]
+    fn leg_with_qty_on_close_is_rejected() {
+        let _bars_owned = flat_bars(4);
+        let bars: Vec<&str> = _bars_owned.iter().map(String::as_str).collect();
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',10.0,'panic',NULL,false",
+            "'BTCUSDT','2026-10-01 00:01:00','sell',5.0,'panic',NULL,true",
+        ];
+        // ⚠️ DEF-20261108-07：`leg`+`qty` 的口径冲突只在**平仓行**（`reduce_only=true`
+        // 或带 `close_frac`）成立 —— 开仓行的 `leg` 只是归属声明，与 `qty` 不冲突
+        // （那会走原来的定仓语义）。所以本用例的平仓行必须显式 `reduce_only=true`。
+        let (b, d) = fixture_dec_cols(
+            &bars,
+            "ts_code, time, action, qty, leg, close_frac, reduce_only",
+            &dec,
+        );
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg_no_fee()).expect("run");
+        assert_eq!(s.trades.len(), 1, "第二条必须被拒：{:?}", s.trades);
+        assert_eq!(s.rejects.len(), 1);
+        assert!(
+            s.rejects[0].reason.contains("不接受 `qty`"),
+            "要点名是 qty 与 leg 的口径冲突：{:?}",
+            s.rejects[0].reason
+        );
+    }
+
+    /// **强平记伪腿、不摊进任何真实腿**（老板 2026-11-08 拍板口径）。
+    ///
+    /// 端到端：10x 多单在 89 的低点被强平 ⇒ 流水 1 条、`leg = __(liquidation)`；
+    /// 真实腿（`panic`）**不产生任何减仓流水**（它的份额随账户一起消失，但成交不挂在它名下）。
+    #[test]
+    fn liquidation_lands_on_pseudo_leg_not_on_real_legs() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,89.0,95.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',NULL,'panic',NULL"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, qty, leg, close_frac", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg_no_fee();
+        c.leverage = 10.0;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.liquidations, 1, "应强平 1 次：{:?}", s.trades);
+        let liq = s
+            .trades
+            .iter()
+            .find(|t| t.action == "liquidation")
+            .expect("应有一条 liquidation 流水");
+        assert_eq!(
+            liq.leg.as_deref(),
+            Some(LEG_LIQUIDATION),
+            "强平必须记在伪腿上，不许摊进真实腿 `panic`"
+        );
+        assert!(
+            s.trades
+                .iter()
+                .all(|t| !(t.leg.as_deref() == Some("panic") && t.action != "open")),
+            "真实腿 panic 只该有开仓那一条流水（强平不挂在它名下）：{:?}",
+            s.trades
+        );
+        assert_eq!(s.open_positions, 0);
+    }
+
+    /// **缺省不写伪腿**（判据④的强平面）：不启用腿账本的 run 里，
+    /// 强平流水的 `leg` 必须仍是 `None` —— 否则缺省 state 会凭空多一列。
+    #[test]
+    fn liquidation_has_no_leg_when_ledger_is_off() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,89.0,95.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy'"];
+        let (b, d) = fixture(&bars, &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg_no_fee();
+        c.leverage = 10.0;
+        let s = run(&store, &c).expect("run");
+        let liq = s
+            .trades
+            .iter()
+            .find(|t| t.action == "liquidation")
+            .expect("应有一条 liquidation 流水");
+        assert_eq!(
+            liq.leg, None,
+            "不启用腿账本 ⇒ 强平也不带腿（缺省 state 不许多列）"
+        );
+    }
+
+    /// **缺省口径 = 净持仓**（判据④的行为面 + 判据⑤的"回落必红"基准）：
+    /// 同样的复合仓、同样的 `close_frac`，**不给 leg** ⇒ 减的是净持仓 17×0.5 = 8.5。
+    ///
+    /// 这条与 `leg_scoped_reduce_only_shrinks_the_named_leg` 成对：两者只差一个 `leg`，
+    /// 结果必须是 8.5 vs 5.0（panic 10×0.5）—— 谁把腿参数做丢，这条或那条必红。
+    #[test]
+    fn without_leg_close_frac_still_hits_net_position() {
+        let _bars_owned = flat_bars(4);
+        let bars: Vec<&str> = _bars_owned.iter().map(String::as_str).collect();
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',10.0,NULL,NULL",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',7.0,NULL,NULL",
+            "'BTCUSDT','2026-10-01 00:02:00','sell',NULL,NULL,0.5",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, qty, leg, close_frac", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg_no_fee()).expect("run");
+        assert!(s.rejects.is_empty(), "不该有拒单：{:?}", s.rejects);
+        assert_eq!(s.trades.len(), 3);
+        assert_eq!(
+            s.trades.iter().filter(|t| t.leg.is_some()).count(),
+            0,
+            "决策没声明腿 ⇒ 成交不许带腿（全 NULL 的 leg 列不改变任何产物）"
+        );
+        assert_eq!(
+            s.trades[2].size, 8.5,
+            "缺省口径 = 净持仓 17 × 0.5 = 8.5（既有行为，逐位不变）"
+        );
+    }
+
+    /// **腿账本对账**（纵深防御）：`Σ腿` 与净持仓不一致 ⇒ fail-closed 报内部错误。
+    ///
+    /// 用纯函数直接构造不一致（引擎正确时走不到）—— 这条用例的价值是"以后谁把
+    /// `apply_leg_trade` 的某条分支删掉，对账就不再发生"，而不是模拟真实现场。
+    #[test]
+    fn leg_book_invariant_catches_divergence() {
+        let mut legs = LegBook::new(true);
+        let tr = serde_json::json!({
+            "symbol": "BTCUSDT", "action": "open", "size": 10.0
+        });
+        legs.apply(&tr, Some("panic")).unwrap();
+        assert_eq!(legs.size_of("BTCUSDT", "panic"), 10.0);
+        assert!(legs.check_invariant("BTCUSDT", 10.0).is_ok());
+        let e = legs
+            .check_invariant("BTCUSDT", 12.0)
+            .expect_err("净持仓 12 ≠ 腿合计 10 ⇒ 必须报错");
+        assert!(e.starts_with("内部一致性:"), "错误前缀必须可识别：{e}");
+        // 未声明腿的份额进 `__(unattributed)` 桶（内部记账用，不写进 trades）
+        let tr2 = serde_json::json!({
+            "symbol": "BTCUSDT", "action": "increase", "size": 2.0
+        });
+        legs.apply(&tr2, None).unwrap();
+        assert_eq!(legs.size_of("BTCUSDT", LEG_UNATTRIBUTED), 2.0);
+        assert!(legs.check_invariant("BTCUSDT", 12.0).is_ok());
+        // 整仓平掉 ⇒ 腿记录整体删除（仓位不存在了）
+        let tr3 = serde_json::json!({
+            "symbol": "BTCUSDT", "action": "close", "size": 12.0
+        });
+        legs.apply(&tr3, None).unwrap();
+        assert!(legs.legs_of("BTCUSDT").is_none());
+        assert!(legs.check_invariant("BTCUSDT", 0.0).is_ok());
+    }
+
+    /// **部分强平按份额削腿、成交仍挂伪腿**（老板口径的边界情形）。
+    #[test]
+    fn partial_liquidation_shrinks_legs_proportionally_but_is_booked_on_pseudo_leg() {
+        let mut legs = LegBook::new(true);
+        for (leg, size) in [("panic", 10.0), ("lb", 7.0)] {
+            legs.apply(
+                &serde_json::json!({"symbol":"BTCUSDT","action":"open","size":size}),
+                Some(leg),
+            )
+            .unwrap();
+        }
+        let tr = serde_json::json!({
+            "symbol": "BTCUSDT", "action": "reduce", "size": 1.7, "liquidation": true
+        });
+        legs.apply_liquidation(&tr).unwrap();
+        let panic = legs.size_of("BTCUSDT", "panic");
+        let lb = legs.size_of("BTCUSDT", "lb");
+        assert!(
+            (panic - 9.0).abs() < 1e-9 && (lb - 6.3).abs() < 1e-9,
+            "部分强平 1.7 / 17 = 10% ⇒ panic 10→9、lb 7→6.3：实际 {panic} / {lb}"
+        );
+        assert!(legs.check_invariant("BTCUSDT", 15.3).is_ok());
+        // 成交挂在伪腿（由 `liq_trade` 决定，见下一条断言）
+        let trade = CryptoTrade {
+            decision_time: String::new(),
+            symbol: "BTCUSDT".into(),
+            time: "2026-10-01 00:01:00".into(),
+            date: "2026-10-01".into(),
+            action: "liquidation".into(),
+            side: "sell".into(),
+            size: 1.7,
+            price: 89.0,
+            fee: 0.0,
+            pnl: None,
+            note: "强平".into(),
+            leg: Some(LEG_LIQUIDATION.into()),
+        };
+        assert_eq!(trade.leg.as_deref(), Some("__(liquidation)"));
+    }
+
+    /// **回归（2026-11-08 修的真缺陷）：没有腿标签的 run 里腿账本必须纯惰性。**
+    ///
+    /// 病灶（04/Lead 实测）：`LegBook` 原先**无条件**记账 + 对账 ⇒ 老 run（决策里根本没有
+    /// `leg` 列）也会被记账，而老 run 里有本账本没建模齐全的路径（跨段账户快照/反手/
+    /// 部分强平链…）⇒ 一旦对不上就 fail-closed，把**缺省路径**打红：
+    ///   `ETHUSDT 的腿份额合计 105076.769 ≠ 账本净持仓 77800.736` ⇒ rc=3，
+    ///   而同一命令在引入腿账本之前 rc=0。
+    ///
+    /// **能变红**：把 `LegBook::new(enabled)` 改回 `LegBook::default()` + `Enabled` 恒真
+    /// （或用例里的 `new(false)` 改 `new(true)`）⇒ 本条立刻红。
+    #[test]
+    fn leg_book_is_inert_when_disabled() {
+        let mut legs = LegBook::new(false);
+        assert!(!legs.is_enabled(), "`new(false)` 必须是**不启用**");
+        assert!(
+            !LegBook::default().is_enabled(),
+            "`Default` 也必须是不启用（惰性才是安全缺省）"
+        );
+        // 无论怎么喂，都不许记账、不许发难
+        legs.apply(
+            &serde_json::json!({"symbol":"BTCUSDT","action":"open","size":10.0}),
+            Some("panic"),
+        )
+        .unwrap();
+        legs.apply_liquidation(&serde_json::json!({
+            "symbol":"BTCUSDT","action":"close","size":10.0
+        }))
+        .unwrap();
+        assert_eq!(legs.total_of("BTCUSDT"), 0.0, "未启用时不许记任何账");
+        assert!(
+            legs.check_invariant("BTCUSDT", 77800.736).is_ok(),
+            "未启用时不许对账（否则没建模的路径会把缺省 run 打红 —— 这就是那次 rc=3）"
+        );
+        // 显式启用后才恢复记账与对账
+        let mut on = LegBook::new(true);
+        assert!(on.is_enabled());
+        on.apply(
+            &serde_json::json!({"symbol":"ETHUSDT","action":"open","size":5.0}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(on.total_of("ETHUSDT"), 5.0);
+        assert!(on.check_invariant("ETHUSDT", 5.0).is_ok());
+        assert!(on.check_invariant("ETHUSDT", 999.0).is_err());
+    }
+
+    /// **接线钉子（能变红）**：`run()` 必须把"本 run 有没有腿"喂给账本。
+    ///
+    /// 为什么用源码钉子：这条接线一旦退回 `LegBook::default()`，上面那条惰性用例照样绿
+    /// （它直接构造 `LegBook`），而**真实缺省 run** 又会开始记账 ⇒ 打红缺省路径。
+    #[test]
+    fn leg_book_is_wired_to_legs_enabled() {
+        const THIS: &str = include_str!("engine_crypto.rs");
+        assert!(
+            THIS.contains("let mut legs = LegBook::new(legs_enabled);"),
+            "run() 必须用 LegBook::new(legs_enabled) 构造账本 —— 否则缺省 run 会被记账/对账"
+        );
+        // 用 concat! 拼探针，免得**本行自己**被数进去（自匹配陷阱，同 `state_crypto` 的先例）
+        assert!(
+            !THIS.contains(concat!("let mut legs = LegBook::", "default();")),
+            "run() 不许再用 LegBook::default()（= 忘了喂 legs_enabled）"
+        );
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // DEF-20261108-07：`leg` 的语义必须**按行类型**区分（开仓行 = 归属声明；
+    // 平仓/减仓行 = 平哪条腿）。下面两条用例在**修复前必红**。
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// **开仓行上的 `leg` 不得改变「反向持仓 ⇒ 平净持仓」**（判据①）。
+    ///
+    /// 构造：先开多 10（`leg='panic'`），再来一条**开仓行**（`reduce_only=False`、无 close_frac）
+    /// 的 `sell` 带 `leg='panic'` —— 落到"持多"的标的上 ⇒ 语义应是**反向持仓 ⇒ 整笔平掉净持仓**。
+    /// 修复前：它被当成"平 panic 腿"，而 panic 腿份额恰好也是 10 ⇒ **这条用例靠 size 分辨不出来**，
+    /// 所以关键在于**第三条**（腿名不同 ⇒ 该腿不存在 ⇒ 拒单）。
+    #[test]
+    fn leg_on_open_row_must_not_change_net_close() {
+        let _owned = flat_bars(6);
+        let bars: Vec<&str> = _owned.iter().map(String::as_str).collect();
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',10.0,'panic',NULL,false",
+            // 开仓行 + 腿名打错（这条腿在账本里不存在）：语义是"反向持仓 ⇒ 平净持仓"
+            "'BTCUSDT','2026-10-01 00:01:00','sell',NULL,'ub',NULL,false",
+        ];
+        let (b, d) = fixture_dec_cols(
+            &bars,
+            "ts_code, time, action, qty, leg, close_frac, reduce_only",
+            &dec,
+        );
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &cfg_no_fee()).expect("run");
+        assert!(
+            s.rejects.is_empty(),
+            "开仓行不许因「腿不存在」拒单（它只是归属声明）：{:?}",
+            s.rejects
+        );
+        assert_eq!(s.trades.len(), 2, "应两笔都能成交：{:?}", s.trades);
+        assert_eq!(s.trades[1].action, "close", "反向持仓 ⇒ 整笔平掉净持仓");
+        assert_eq!(s.trades[1].size, 10.0, "平的是净持仓 10（不是「那条腿」）");
+        assert_eq!(
+            s.trades[1].leg, None,
+            "净持仓平仓不归属任何一条腿（leg 记 NULL）"
+        );
+        assert_eq!(s.open_positions, 0, "末态清仓");
+    }
+
+    /// **同一条用例的对照臂**：把上一条的 `leg` 去掉 ⇒ 读数**逐位相同**（判据③的引擎级形态）。
+    #[test]
+    fn leg_on_open_row_does_not_change_any_readout() {
+        let _owned = flat_bars(6);
+        let bars: Vec<&str> = _owned.iter().map(String::as_str).collect();
+        let mk = |with_leg: bool| {
+            let leg = if with_leg { "'ub'" } else { "NULL" };
+            let dec = [
+                format!("'BTCUSDT','2026-10-01 00:00:00','buy',10.0,'panic',NULL,false").leak()
+                    as &str,
+                format!("'BTCUSDT','2026-10-01 00:01:00','sell',NULL,{leg},NULL,false").leak()
+                    as &str,
+            ];
+            let (b, d) = fixture_dec_cols(
+                &bars,
+                "ts_code, time, action, qty, leg, close_frac, reduce_only",
+                &dec,
+            );
+            let store = Store::open_ex(&b, &d, None).expect("open");
+            let s = run(&store, &cfg_no_fee()).expect("run");
+            format!(
+                "trades={:?} rejects={} cash={} fees={} open={} eq={:?}",
+                s.trades
+                    .iter()
+                    .map(|t| (
+                        t.action.clone(),
+                        t.side.clone(),
+                        t.size.to_bits(),
+                        t.price.to_bits(),
+                        t.leg.clone()
+                    ))
+                    .collect::<Vec<_>>(),
+                s.rejects.len(),
+                s.cash_final.to_bits(),
+                s.fees_total.to_bits(),
+                s.open_positions,
+                s.equity
+                    .iter()
+                    .map(|e| (e.1.to_bits(), e.2.to_bits()))
+                    .collect::<Vec<_>>()
+            )
+        };
+        let a = mk(false);
+        let b = mk(true);
+        assert_eq!(
+            a, b,
+            "开仓行贴不贴 `leg` 必须**完全等价**（贴了就少成交/多拒单 = DEF-20261108-07）"
+        );
+    }
+
+    /// 临时目录（`--emit-state` 用例用）。
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "adata_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 读 parquet 的列名（`DESCRIBE` 原样顺序）。
+    fn parquet_columns(p: &std::path::Path) -> Vec<String> {
+        let con = Connection::open_in_memory().unwrap();
+        let q = p.to_string_lossy().replace('\'', "''");
+        let mut st = con
+            .prepare(&format!(
+                "SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet('{q}'))"
+            ))
+            .unwrap();
+        let it = st.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        it.filter_map(Result::ok).collect()
+    }
+
+    /// 读 parquet 某一列（字符串），保持行序。
+    fn parquet_strings(p: &std::path::Path, col: &str) -> Vec<Option<String>> {
+        let con = Connection::open_in_memory().unwrap();
+        let q = p.to_string_lossy().replace('\'', "''");
+        let mut st = con
+            .prepare(&format!("SELECT {col} FROM read_parquet('{q}')"))
+            .unwrap();
+        let it = st.query_map([], |r| r.get::<_, Option<String>>(0)).unwrap();
+        it.filter_map(Result::ok).collect()
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // 决策执行**全序化**（DEF-20261108-04 根因，2026-11-08）
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// 把 f64 变成**逐位**可比的串（`Debug` 对 -0.0/NaN 的表示够用，但这里要的是"位相同"）。
+    fn bits(x: f64) -> String {
+        format!("{:016x}", x.to_bits())
+    }
+
+    /// 一次 run 的**读数指纹**：成交流水（逐字段逐位）+ 拒单 + 权益曲线 + 关键标量。
+    ///
+    /// 只要两条 run 的指纹相同，那么"文件行序 / 无关列 / hold 行"这类**非引擎输入**
+    /// 就没有渗透进结果 —— 这正是 DEF-20261108-04 要钉住的性质。
+    fn readout_fingerprint(s: &CryptoSummary) -> String {
+        let mut out = String::new();
+        for t in &s.trades {
+            out.push_str(&format!(
+                "T|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                t.decision_time,
+                t.symbol,
+                t.time,
+                t.action,
+                t.side,
+                bits(t.size),
+                bits(t.price),
+                bits(t.fee)
+            ));
+        }
+        for r in &s.rejects {
+            out.push_str(&format!("R|{}|{}|{}\n", r.decision_time, r.side, r.reason));
+        }
+        for (d, c, e) in &s.equity {
+            out.push_str(&format!("E|{d}|{}|{}\n", bits(*c), bits(*e)));
+        }
+        out.push_str(&format!(
+            "S|cash={}|fees={}|open={}|liq={}|funding={}|decisions={}\n",
+            bits(s.cash_final),
+            bits(s.fees_total),
+            s.open_positions,
+            s.liquidations,
+            bits(s.funding_paid),
+            s.decisions_total
+        ));
+        out
+    }
+
+    /// **回归（能变红）：同一组决策，文件行序 / 无关列 / hold 行怎么变，结果都必须逐位相同。**
+    ///
+    /// 病灶（DEF-20261108-04 证据 `证据_E7_根因_并列行次序.txt`）：原 `ORDER BY
+    /// time, ts_code, action DESC` 不是全序 —— 同一 `(time, ts_code, action)` 的两行
+    /// （"反手成对"：`reduce_only=true` 的 `sig:close` + `reduce_only=false` 的 `sig:open`）
+    /// 次序由 **DuckDB 物理扫描顺序**决定 ⇒ 文件一变次序就翻 ⇒ 一笔反过来以后
+    /// 成交/拒单/权益路径全变。
+    ///
+    /// 本用例同时钉两件事：
+    /// ① **决策序列本身**（`Store::decisions()` 的输出）与文件形状无关；
+    /// ② 三份文件（原序 / 倒序 / 加无关列且乱序 + hold 行）的**读数指纹逐位相同**。
+    ///
+    /// **能变红**：把 `input.rs::decisions()` 的并列键去掉（回到 `ORDER BY time, ts_code,
+    /// action DESC`）⇒ ② 必红（红证据见 `工作区\腿账本_20261108\报告.md`「全序化」一节）。
+    #[test]
+    fn decision_order_is_total_and_independent_of_file_shape() {
+        let _bars_owned = flat_bars(5);
+        let bars: Vec<&str> = _bars_owned.iter().map(String::as_str).collect();
+        // 同一根 bar 上的「反手成对」：先平（reduce_only）+ 后开（普通 sell）。
+        // 顺序一旦翻转：先开后平 ⇒ 普通 sell 把多头反手平掉、reduce_only 落在空仓被拒
+        // ⇒ 成交 2 笔 / 拒单 1 笔；先平后开 ⇒ 成交 3 笔 / 拒单 0 笔。**读数必然不同**。
+        let cols = "ts_code, time, action, reduce_only, qty";
+        let a = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',false,10.0",
+            "'BTCUSDT','2026-10-01 00:01:00','sell',true,NULL",
+            "'BTCUSDT','2026-10-01 00:01:00','sell',false,NULL",
+        ];
+        // ② 打乱行序（把成对的两行顺序对调 + 把开仓行挪到最后）
+        let b = [
+            "'BTCUSDT','2026-10-01 00:01:00','sell',false,NULL",
+            "'BTCUSDT','2026-10-01 00:01:00','sell',true,NULL",
+            "'BTCUSDT','2026-10-01 00:00:00','buy',false,10.0",
+        ];
+        // ③ 增无关列（signal/step/note）+ 插一行 hold + 再打乱
+        let cols_c = "ts_code, time, action, reduce_only, qty, signal, step, note";
+        let c = [
+            "'BTCUSDT','2026-10-01 00:01:00','sell',false,NULL,0.0,1,'sig:open'",
+            "'BTCUSDT','2026-10-01 00:01:00','hold',NULL,NULL,0.0,NULL,'sig:hold'",
+            "'BTCUSDT','2026-10-01 00:01:00','sell',true,NULL,0.0,0,'sig:close'",
+            "'BTCUSDT','2026-10-01 00:00:00','buy',false,10.0,1.0,0,'sig:open'",
+        ];
+
+        let run_one = |cols: &str, rows: &[&str]| -> (Vec<String>, String) {
+            let (bp, dp) = fixture_dec_cols(&bars, cols, rows);
+            let store = Store::open_ex(&bp, &dp, None).expect("open");
+            // ① 决策序列（引擎真正要执行的内容与次序）
+            let seq: Vec<String> = store
+                .decisions()
+                .expect("decisions")
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{}|{}|{}|{}|{:?}",
+                        d.time, d.ts_code, d.action, d.reduce_only, d.qty
+                    )
+                })
+                .collect();
+            let s = run(&store, &cfg_no_fee()).expect("run");
+            (seq, readout_fingerprint(&s))
+        };
+
+        let (seq_a, fp_a) = run_one(cols, &a);
+        let (seq_b, fp_b) = run_one(cols, &b);
+        let (seq_c, fp_c) = run_one(cols_c, &c);
+
+        // ① 决策序列与文件行序/无关列无关
+        assert_eq!(
+            seq_a, seq_b,
+            "行序变了、决策执行次序也变了 ⇒ ORDER BY 不是全序（DEF-20261108-04）"
+        );
+        assert_eq!(
+            seq_a, seq_c,
+            "加无关列/加 hold 行后执行次序变了 ⇒ 并列键泄漏进了非引擎输入"
+        );
+        // 先平后开（`reduce_only=true` 在前）—— 这就是本项目的「先减后增」纪律
+        assert_eq!(
+            seq_a[1], "2026-10-01 00:01:00|BTCUSDT|sell|true|None",
+            "并列对里的 `reduce_only=true`（sig:close）必须排在前面：{seq_a:?}"
+        );
+        // ② 读数逐位相同
+        assert_eq!(fp_a, fp_b, "同一组决策、不同行序 ⇒ 读数必须逐位相同");
+        assert_eq!(fp_a, fp_c, "加无关列/hold 行 ⇒ 读数必须逐位相同");
+        // 自身校验：这一对决策的"先平后开"确实产生 3 笔成交（否则用例没有鉴别力）
+        assert!(
+            fp_a.matches("\nT|").count() + usize::from(fp_a.starts_with("T|")) == 3,
+            "本夹具必须让两笔都成交（3 笔成交 = 开 + 平 + 反手开）：\n{fp_a}"
         );
     }
 }

@@ -133,6 +133,20 @@ pub struct Decision {
     ///
     /// 缺列/NULL = false ⇒ A 股与历史决策文件**逐位不变**（A 股引擎不读该字段）。
     pub reduce_only: bool,
+    /// **腿标签**（契约 v8，2026-11-08 / DEF-20261108-03）：可选列 `leg`。
+    ///
+    /// 「腿」= 策略给一笔仓位起的**不透明标签**（如 `panic` / `lb` / `sh`）—— 引擎**不解释**
+    /// 它的含义，只把它当成「同一标的下可以分别减仓的份额桶」。缺列/NULL ⇒ `None`
+    /// ⇒ 引擎不启用腿账本，行为与本字段引入前**逐字节不变**（见 `engine_crypto::LegBook`）。
+    ///
+    /// 只有**加密**引擎消费它（A 股现货无杠杆/单腿，期货见下）；其它域出现该列 ⇒
+    /// `check_decision_columns` 按消费矩阵拒单（`bad_args`，不静默忽略）。
+    ///
+    /// 🔴 为什么它必须是引擎列而不是"策略自己记"：`close_frac` 现在打的是**标的净持仓**
+    /// ⇒ 同一标的已有别的腿时，减 25% 会连带削掉别的腿（实测 106/605 = 17.5% 的 panic
+    /// 开仓落在复合仓）；而 `trades` 又是 11 列、无 leg/frac/leverage ⇒ 事后**归不出腿**
+    /// （sh 与 lb 的 `frac` 完全相同）。两条都只能靠"引擎记腿"解决，见缺陷单 DEF-20261108-03。
+    pub leg: Option<String>,
 }
 
 pub struct Store {
@@ -157,6 +171,9 @@ pub struct Store {
     dec_has_prio: bool,
     /// 契约 v4：决策带 `reduce_only` 列（仅加密 manage 平仓单会写 true）
     dec_has_reduce_only: bool,
+    /// 契约 v8（2026-11-08 / DEF-20261108-03）：决策带 `leg` 列（腿标签）。
+    /// 缺列 ⇒ 恒 None ⇒ 引擎不启用腿账本（行为与本列引入前**逐字节不变**）
+    dec_has_leg: bool,
     /// decisions 的**完整列清单**（`DESCRIBE decisions` 的原样顺序）—— 列白名单校验用
     /// （[`check_decision_contract_columns`]，DEF-20261026-20）。为什么不复用上面那组
     /// `dec_has_*`：那些是"能力列在不在"，回答不了"有没有**契约外**的列"（开放集合）。
@@ -404,6 +421,18 @@ pub const DECISION_FIELD_SPECS: &[DecisionFieldSpec] = &[
         fut: true,
         hint: "",
     },
+    DecisionFieldSpec {
+        // 契约 v8（2026-11-08 / DEF-20261108-03）：腿标签只在加密引擎消费。
+        // A 股现货是单腿（无杠杆/无做空）⇒「腿」没有对应物；期货本轮未实现
+        // （要先定「多空两条腿 + 逐合约保证金」的口径，属另开的单）⇒ 两者出现该列一律
+        // `bad_args`，**不静默忽略**（忽略 = 策略以为按腿减，实际打净持仓 = 本缺陷的原始形态）。
+        column: "leg",
+        ashare: false,
+        crypto: true,
+        fut: false,
+        hint: "腿标签只在加密引擎消费（`leg` 列 + `close_frac` 一起用 = 只减指定腿）；\
+               A 股现货单腿无此概念，期货本轮未实现（见 DEF-20261108-03）",
+    },
 ];
 
 // ⚠️ **`prio` 故意不在本矩阵里**（2026-10-26 查证后决定，别"顺手补上"）：//   ① 它是**排序提示**、不是仓位/方向能力列（不改变任何成交口径）；
@@ -483,7 +512,7 @@ pub fn check_decision_columns(domain: DecisionDomain, present: &[&str]) -> Resul
 // 白名单与 Python 侧 `scripts\v2\策略契约\契约校验.py::DECISION_COLUMNS` **必须一致**
 // （判据：`input::tests::decision_allowlist_matches_python_contract` 直接读那份 py 源码对拍）。
 
-/// decisions 的**契约列**（13 列；与 Python 契约校验同一份口径）
+/// decisions 的**契约列**（14 列；与 Python 契约校验同一份口径）
 pub const DECISION_CONTRACT_COLUMNS: &[&str] = &[
     "ts_code",
     "time",
@@ -498,6 +527,11 @@ pub const DECISION_CONTRACT_COLUMNS: &[&str] = &[
     "note",
     "signal",
     "step",
+    // 契约 v8（2026-11-08 / DEF-20261108-03）：腿标签。
+    // 「只许加列」的既有纪律：缺列时必须回落旧行为（`NULL::VARCHAR`），落盘侧缺列就不写
+    // 该列（schema 逐字节不变）；判据 = `engine_crypto::tests::leg_*` +
+    // `input::tests::decision_allowlist_matches_python_contract`（与 Python 白名单对拍）。
+    "leg",
 ];
 
 /// **诊断列**前缀规则：`c<三位数字>_*`（如 `c000_hold_days`）。
@@ -635,6 +669,7 @@ impl Store {
         let mut dec_has_close_frac = false;
         let mut dec_has_prio = false;
         let mut dec_has_reduce_only = false;
+        let mut dec_has_leg = false;
         let mut bars_has_raw = false;
         // decisions 的**完整列清单**（列白名单校验用，DEF-20261026-20）
         let mut dec_all_cols: Vec<String> = Vec::new();
@@ -686,6 +721,8 @@ impl Store {
                 dec_has_close_frac = n.split(',').any(|x| x == "close_frac");
                 dec_has_prio = n.split(',').any(|x| x == "prio");
                 dec_has_reduce_only = n.split(',').any(|x| x == "reduce_only");
+                // 契约 v8（2026-11-08 / DEF-20261108-03）：腿标签列（缺列 ⇒ 恒 NULL）
+                dec_has_leg = n.split(',').any(|x| x == "leg");
             }
         }
 
@@ -828,6 +865,7 @@ impl Store {
             dec_has_close_frac,
             dec_has_prio,
             dec_has_reduce_only,
+            dec_has_leg,
             dec_all_cols,
             has_intraday,
         })
@@ -838,7 +876,7 @@ impl Store {
     }
 
     /// 决策文件里**实际存在**的「能力列」（`qty`/`frac`/`weight`/`leverage`/`close_frac`/
-    /// `reduce_only`/`prio`）。
+    /// `reduce_only`/`leg`/`prio`）。
     /// 用途：三域的**消费矩阵**校验（[`check_decision_columns`]，DEF-20261026-08）——
     /// 某个引擎不消费的列出现在决策文件里 ⇒ `bad_args`，而不是"解析层读进来、消费层不碰"
     /// 的**静默丢弃**（那会让仓位按另一个口径算出来，而报告一切正常）。
@@ -862,6 +900,9 @@ impl Store {
         if self.dec_has_reduce_only {
             v.push("reduce_only");
         }
+        if self.dec_has_leg {
+            v.push("leg");
+        }
         // ⚠️ `prio` **不返回**：它是排序提示、不是仓位能力列；`engine_fut` 从不读它，
         //    而存量期货 decisions 都带该列 ⇒ 纳入校验会误伤 24 份历史 run
         //    （详见 [`DECISION_FIELD_SPECS`] 后面的说明）。
@@ -877,8 +918,36 @@ impl Store {
         &self.dec_all_cols
     }
 
-    /// 决策（非 hold），按 (time, ts_code, action DESC=卖先于买) 升序 —— 全局时序
+    /// 决策（非 hold），按**全序**升序输出 —— 全局时序
     ///（原生 time 排序，与候选批量查询同键；同刻卖先买后 = 契约 v2 时序规则）
+    ///
+    /// ## 🔴 为什么必须有「全序」（DEF-20261108-04 根因，2026-11-08）
+    ///
+    /// 原写法 `ORDER BY time, ts_code, action DESC` **不是全序**：同一 `(time, ts_code, action)`
+    /// 可以有两行 —— 本策略实测 **18 组"反手成对"**（`sig:close`(reduce_only=true, step=0)
+    /// 与 `sig:open`(reduce_only=false, step=1) 同一根 bar 同一个 `sell`）。两行的相对次序
+    /// **由 DuckDB 的物理扫描顺序决定** ⇒ **文件的行集/列集/内容一变，某些并列对的次序就翻**：
+    /// 实测 8/18 组随文件变，铁证 = 2024-11-13 20:00 FETUSDT 那对并列行 ——
+    /// 单遍文件里"先开后平"（先开的那条把空头平掉，随后的 close 落在空仓 + reduce_only
+    ///   ⇒ **拒单**，少一笔开仓），去 hold 行文件里"先平后开"（两笔都成交）
+    ///   ⇒ 此后 19 笔成交 / 1,639 笔手数 / 12 项读数偏移**全是这一笔的权益路径连锁**。
+    ///
+    /// 修法：在既有优先级（`time` → `ts_code` → `action DESC` 卖先于买）之后补**确定性
+    /// 并列键**，全部取自**引擎自己读的能力列**（不碰 `signal`/`step`/`note` 这类"策略自述"
+    /// 字段 —— 那会让"有没有这一列"改变执行结果，正是本 bug 的另一副面孔）：
+    ///
+    /// | 并列键 | 方向 | 依据 |
+    /// |:--|:--|:--|
+    /// | `reduce_only` | **true 在前** | 「先减后增」是本项目既有的时序纪律（`--target-portfolio` 的净减优先、契约 v2 的卖先买后）；对反手成对行，`true` 那一行就是 `sig:close` |
+    /// | `leg` | 升序（NULL 后） | 同一 bar 同标的多腿同时开仓时，腿名固定顺序 ⇒ 归因可复现（契约 v8） |
+    /// | `qty`/`frac`/`weight`/`close_frac` | 升序（NULL 后） | 仅用于"其余键全等"的最后兜底；取值本身不参与语义 |
+    ///
+    /// 缺列的键**不进 ORDER BY**（缺列 ⇒ 恒 NULL/常量，加进去只是噪声）；于是
+    /// "删掉 `signal`/`step`/`note` 或插入 hold 行"**不可能**改变执行次序（回归用例
+    /// `decision_order_is_total_and_independent_of_file_shape` 钉住这一点）。
+    ///
+    /// ⚠️ 边界：两条**在所有引擎读取字段上都相同**的决策仍然并列 —— 但那时它们的效果
+    /// 可交换（同量同向：谁先谁后的成交/拒单计数与份额完全对称），故读数不敏感。
     pub fn decisions(&self) -> Result<Vec<Decision>, String> {
         let qty_expr = if self.dec_has_qty {
             "qty"
@@ -919,12 +988,42 @@ impl Store {
         } else {
             "NULL::DOUBLE AS close_frac"
         };
+        // 契约 v8（2026-11-08 / DEF-20261108-03）：腿标签；缺列 ⇒ 恒 NULL
+        //（既有决策文件**逐字段不变** —— 引擎据此判定"本 run 不启用腿账本"）
+        let leg_expr = if self.dec_has_leg {
+            "leg"
+        } else {
+            "NULL::VARCHAR AS leg"
+        };
+        // ---------- 全序的并列键（见上面「为什么必须有全序」）----------
+        // 只列**文件里真的有**的列：缺列时它恒为常量，进 ORDER BY 只会让 SQL 变噪声，
+        // 而"有没有这一列"绝不允许改变执行次序（那正是本 bug 的形态）。
+        let mut tie = String::new();
+        if self.dec_has_reduce_only {
+            // `reduce_only` 为 NULL 视同 false（与 SELECT 里的 COALESCE 同口径）
+            tie.push_str(", COALESCE(reduce_only, FALSE) DESC");
+        }
+        if self.dec_has_leg {
+            tie.push_str(", leg NULLS LAST");
+        }
+        for (has, key) in [
+            (self.dec_has_qty, "qty"),
+            (self.dec_has_frac, "frac"),
+            (self.dec_has_weight, "weight"),
+            (self.dec_has_close_frac, "close_frac"),
+        ] {
+            if has {
+                tie.push_str(&format!(", {key} NULLS LAST"));
+            }
+        }
         let mut st = self
             .con
             .prepare(&format!(
                 "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr}, {frac_expr}, \
-                 {weight_expr}, {prio_expr}, {ro_expr}, {lev_expr}, {cf_expr} FROM decisions \
-                 WHERE action IN ('buy','sell') ORDER BY time, ts_code, action DESC"
+                 {weight_expr}, {prio_expr}, {ro_expr}, {lev_expr}, {cf_expr}, {leg_expr} \
+                 FROM decisions \
+                 WHERE action IN ('buy','sell') \
+                 ORDER BY time, ts_code, action DESC{tie}"
             ))
             .map_err(|e| format!("bad_args: 读决策失败: {e}"))?;
         let rows = st
@@ -940,6 +1039,7 @@ impl Store {
                     reduce_only: r.get(7)?,
                     leverage: r.get(8)?,
                     close_frac: r.get(9)?,
+                    leg: r.get(10)?,
                     orig_time: None,
                 })
             })
@@ -1602,10 +1702,13 @@ mod tests {
     }
 
     /// **DEF-20261026-20 判据（列白名单，纯函数）**：
-    /// 契约 13 列 ⇒ 放行；`c<三位数字>_*` 诊断列 ⇒ 放行；其余 ⇒ `bad_args` **点名**。
+    /// 契约 14 列 ⇒ 放行；`c<三位数字>_*` 诊断列 ⇒ 放行；其余 ⇒ `bad_args` **点名**。
     ///
-    /// **能变红**：从 `DECISION_CONTRACT_COLUMNS` 里删一列 ⇒ "13 列全集应放行" 立刻红；
+    /// **能变红**：从 `DECISION_CONTRACT_COLUMNS` 里删一列 ⇒ "14 列全集应放行" 立刻红；
     /// 把 `is_diagnostic_decision_column` 写成恒 false ⇒ 诊断列用例红。
+    ///
+    /// ⚠️ 计数钉子（2026-11-08 由 13 → 14，随契约 v8 `leg` 同步）：
+    /// 这个数**必须与 Python `契约校验.py::DECISION_COLUMNS` 同步**，改一处这里就红。
     #[test]
     fn decision_contract_allowlist_rejects_unknown_and_allows_diagnostics() {
         let all: Vec<String> = DECISION_CONTRACT_COLUMNS
@@ -1614,12 +1717,12 @@ mod tests {
             .collect();
         assert_eq!(
             all.len(),
-            13,
-            "契约列数变了（Python 侧也是 13），同步改两边"
+            14,
+            "契约列数变了（Python 侧也是 14），同步改两边"
         );
         assert!(
             check_decision_contract_columns(&all).is_ok(),
-            "13 列全集必须放行"
+            "14 列全集必须放行"
         );
 
         // 诊断列家族放行（存量 sweep 产物就带这种列）

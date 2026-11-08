@@ -23,6 +23,12 @@ mod state;
 mod state_crypto;
 mod state_fut;
 
+// DEF-20261108-02 回归：决策戳 → 成交 bar 的换算契约（正本 .agents\docs\策略层契约.md §11）。
+// 独立成文件而不是塞进既有测试模块：本 crate 是 binary-only（无 [lib]），`tests/` 集成测试
+// reach 不到 crate 内条目，只能挂在 crate 根上（见该文件头注）。
+#[cfg(test)]
+mod decision_fill_contract_tests;
+
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
