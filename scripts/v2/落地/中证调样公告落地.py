@@ -70,6 +70,14 @@ LIST_URL = "https://www.csindex.com.cn/csindex-home/announcement/queryAnnounceme
 DETAIL_URL = "https://www.csindex.com.cn/csindex-home/announcement/queryAnnouncementById"
 SLEEP, RETRY = 0.8, 3
 
+#: 🔴 落地目标的下界（`publishDate >=` 该日）。2026-11-08 老板批 A 案（DEF-20261108-05）：
+#: 源侧「指数样本调整名单.xlsx」附件**只有 2020-06 起的公告带**，2010~2019 那段的附件在官网
+#: 改版中已丢 ⇒ 爬下来只有没有名单的正文。而"2005-06 起全量 2,219 条"是**无界存量爬取**，
+#: 单晚 300s 上限永远追不上 ⇒ 该域连续 5 晚 `rc=-9`。
+#: 收窄后目标 927 条（本地已有 655 ⇒ 剩 272 条待爬）。**不删任何已有数据**。
+#: 要恢复全量：`--since 2005-01-01`（或 `git revert` 对应 hunk）。
+TARGET_SINCE = "2020-06-01"
+
 
 def session():
     s = requests.Session()
@@ -210,9 +218,12 @@ _LOG = _日志setup("中证调样公告落地")
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0, help="只处理前 N 条(试跑)")
+    ap.add_argument("--since", default=TARGET_SINCE,
+                    help=f"只落 publishDate >= 该日的公告(缺省 {TARGET_SINCE} = 有附件的段;"
+                         f"传 2005-01-01 恢复全量 2219 条)")
     ap.add_argument("--relevant-only", action="store_true",
                     help="只拉标题命中调样/名单/退市的公告(建中证800 时点池所需子集,~数百条;"
-                         "不带则全量 2214 条)")
+                         "不带则按 --since 后的全集)")
     ap.add_argument("--no-raw", action="store_true",
                     help="本次不落原始层(等价 ADATA_RAW_LAYER=0;只影响落盘)")
     ap.add_argument("--no-rules", action="store_true", help="跳过规则 SQL 快照")
@@ -243,6 +254,20 @@ def main():
     recs = fetch_list(s)
     (OUT / "公告清单.json").write_text(
         json.dumps(recs, ensure_ascii=False, indent=1), encoding="utf-8")
+    # 🔴 2026-11-08（老板批 A 案，DEF-20261108-05）：**落地目标收窄到 2020-06 起**。
+    #   为什么是 2020-06：源侧「指数样本调整名单.xlsx」附件**只有 2020-06 起的公告带**，
+    #   2010~2019 那段的附件在官网改版中已丢（本文件 docstring 第 13 行已写明）⇒ 爬下来只有
+    #   没有名单的正文。而落地是**无界存量爬取**（源侧 2005-06 起 ~2,219 条），单晚 300s 上限
+    #   ⇒ 永远追不上、该域永远 `rc=-9`（实测 2026-11-04~11-08 五晚全 -9，每晚 21~26 份 × 14.3s/份）。
+    #   收窄后：目标 2,219 → **927** 条（放弃 1,292 条更早的），本地已有 655 ⇒ 剩 **272** 条待爬。
+    #   ⚠️ **不删任何已有数据**：只是"不再抓更早的"；已落盘的 655 份详情/249 份附件原样保留。
+    #   ⚠️ `公告清单.json` 仍写**全量**（2,219 条）—— 它是源侧清单的完整快照，收窄只影响"抓哪些"。
+    #   回滚：`git revert` 本 hunk，或临时传 `--since 2005-01-01` 恢复全量。
+    _n_all = len(recs)
+    if args.since:
+        recs = [r for r in recs if str(r.get("publishDate") or "") >= args.since]
+        print(f"目标收窄（--since {args.since}，老板 2026-11-08 批）：{_n_all} → {len(recs)} 条"
+              f"（放弃 {_n_all - len(recs)} 条更早的；本地已有详情不删）", flush=True)
     if args.relevant_only:
         # 紧匹配:影响中证800 的公告 = 大家族定期/临时调整 + 退市类 + 专门名单公告
         # (松匹配『调整』会命中几乎全部 2028 条,无节省)

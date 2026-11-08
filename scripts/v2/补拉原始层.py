@@ -25,6 +25,7 @@ r"""原始层补拉 —— 凌晨无人值守任务的正本（"lake 有、原�
     %PY% scripts\v2\补拉原始层.py --only crypto,ann
     %PY% scripts\v2\补拉原始层.py --dry-run       # 只报缺口，不拉
     %PY% scripts\v2\补拉原始层.py --lookback 3    # 覆盖回看天数（调试用）
+    %PY% scripts\v2\补拉原始层.py --budget-total 2700   # 凌晨窗口模式（见下）
     %PY% scripts\v2\补拉原始层.py --json
     %PY% scripts\v2\补拉原始层.py --self-test      # 判据自检（纯函数，不联网）
 
@@ -32,11 +33,19 @@ r"""原始层补拉 —— 凌晨无人值守任务的正本（"lake 有、原�
 🆕 2026-10-17（Stage 0）：`rc=-9` = "这一域这晚没跑完"（本脚本的约定），与真失败**分开**
    在收尾行报出（`判读：没跑完（…下一晚继续）`），编排层据此记 `pending/PARTIAL`；
    两类都仍返回 rc=1 —— **"没跑完"不是成功**。
+
+🔴 两种预算模式（2026-11-08 修；病灶见 `NIGHTLY_BUDGET_S` 的注释）
+    · **不给 `--budget-total`**（手工跑）：每域用 `原始层规则.LIMITS[域].budget_s`，或被
+      `--timeout` 整体覆盖 —— 与 2026-11-08 之前**逐位相同**（零回归）。
+    · **给 `--budget-total N`**（凌晨 b1 用）：启用 `NIGHTLY_BUDGET_S` 每域上限表 + **全局墙钟
+      上限 N 秒**（到点后剩下的域记「没跑完」，不再起新命令）。
 """
 from __future__ import annotations
 
 import json
 import os
+import re
+import statistics
 import subprocess
 import sys
 import time
@@ -85,6 +94,193 @@ ACCEPT_RC = {d: {0, 1} for d in ("crypto", "ann", "rep", "eastmoney", "gpcw", "p
 #: 🔴 2026-10-17（Stage 0，老板批）：此前它只被当成"一种非 0 的 rc"⇒ 每晚都写
 #: `✗ xxx：rc=-9` 并整轮 rc=1，编排层按“真失败”记 FAIL（实测 3/3 晚假失败）。
 RC_NOT_FINISHED = -9
+
+#: 一域最少值得起的秒数 —— 低于它就**不起了**（记「本轮总预算用尽」而不是给它 5 秒硬跑）。
+MIN_DOMAIN_S = 60
+
+#: 🔴 **凌晨 b1 窗口的每域预算上限（秒）** —— 仅在给了 `--budget-total` 时生效（2026-11-08 加）。
+#:
+#: 为什么需要它（**根因，实测**）：`日更机械.py` 的 b1 从 2026-10-15 起传 `--timeout 400`
+#:   （= 每域 400s，因为 8 域 × 400 = 3200s < 编排器步超时 3600s）。这个"一刀切 400s"对三个域
+#:   **结构上必然 -9**，连续 24 晚（2026-10-16~11-08 台账 rc 全 1 / FAIL）：
+#:   · `ann`：窗口 7 天（`--起 today-7 --止 today`）**每晚把整窗重抓一遍**（`公告日更.py` 的
+#:     窗口模式**没有**"已 ok 就跳过"，实测 11-08 03:31~03:37 把 11-01~11-05 重抓了一遍）。
+#:     窗口页数实测 **160 页**（11-01~11-06）× **2.58 s/页 = 413s > 400s** ⇒ 每晚死在窗口中途，
+#:     且**总是从最老的一天开始** ⇒ 最新的 2~3 天**永远走不到**。
+#:     代价（2026-11-08 实测）：`daily-ingest` 的 cron 是 **`0 17 * * 1-5`**（只在周一~周五排槽，
+#:     周六/周日**没有到期槽位、是设计**，见 `apps\dsh_data_daily\tasks.json`）⇒ **周末公告照发**
+#:     （2026-11-07 周六实测 **1095 条**）但要等下周一 17:00 的 ingest 才入库
+#:     （实测 10-24 六→10-26 一 17:43、10-31 六→11-02 一 17:24，延迟 ~2.4 天）。
+#:     **b1 这个日历窗口是唯一能缩短它的通道**：`--补漏` 兜不住（它只挑账本 `partial/fail` 的行，
+#:     **"整日无记录"的日子一行都没有**），RW-1 也看不见（它的 `want_days` 来自**湖内已有日子**）
+#:     ⇒ 400s 让这个通道**从未缩短过**（11-07 那次拖到本文件修好后的手工补跑才入库，~1.4 天）。
+#:     ⚠️ **别读成"调度器漏跑"** —— 归因与定级见 `工作区\缺陷单\20261108-06\缺陷单.md`
+#:     （初版曾错判为"11-07 17:00 整轮没跑"，2026-11-08 由幕僚复核后更正）。
+#:   · `crypto`：三条命令的 `timeout_s` = 950+1300+1000 = **3250s**，被 400s 覆盖 ⇒ 第 1 条被砍在
+#:     400s、第 2/3 条直接「域总预算用尽」⇒ **后两条从来没跑过**；且 `--force-days` 被本文件
+#:     设成"最近 30 天全量强制"（≈30 日 × 523 标的 × 3 数据集 = **47,070 单元**，实测 ~0.69 s/请求
+#:     ⇒ 需 ~32,000s/轮）⇒ **物理上永远做不完**（本轮实测缺口 0，纯空转）。
+#:   · `pool`：第 1 条（落地）`timeout_s=300` **每晚吃满**（源侧存量 ~2200 条、本地 655 条 ⇒
+#:     剩 ~1545 条 × 14.3 s/份 ≈ 6.1 小时/晚才追得上）⇒ 该域永远 -9；第 2 条（补落）正常跑完
+#:     且把 RW-5 维持在绿 ⇒ **缺口 0**。
+#:
+#: 本表怎么来的（**不是拍的**）：每域取"实测耗时 × 余量"，而不是统一 400：
+#:   · `ann` 900：窗口 = `--起 today-7 --止 today` = **8 个日历日**，实测 11-08 那轮
+#:     7 天/约 200 页用掉 699s（≈3.5s/页，含新抓日的 md 生成）⇒ 8 天窗口在"有缺口要补"的
+#:     夜里需要 ~700s、稳态（全 ok、md 已有）约 530s ⇒ 给 900s 才**稳定跑完整窗**。
+#:     ⚠️ 这是唯一能补"**整日无记录**"的通道（`--补漏` 只挑账本 partial/fail，无记录的日子
+#:     一行都没有 ⇒ 兜不住）—— 2026-11-07 的整日缺口就是这么漏掉的（见 DEF-20261108-06）。
+#:   · `pool` 400：两条 `timeout_s` 之和 300+90=390 ≤ 400 ⇒ 两条都跑得到（2026-11-05 的设计前提）。
+#:   · `crypto` 400：**刻意不放大**。3250s 装不进 3600s 的步超时（还要留给另外 8 个域）⇒ 结构上
+#:     不可能在本窗口跑完；放大只会挤掉别的域。它的真载体是 `cryptobatch`（08:15）的 b6/b7
+#:     （`加密覆盖自愈 --max-days 7 --budget 1200` / `加密事实层自愈 --apply --max-days 3`）。
+#:   · 其余 = **实测最大耗时 × ~1.3 余量**（2026-11-04~11-08 台账）：etf 231.9→300、fut 205.1→300、
+#:     gpcw 138.6→250、eastmoney ~228→300、index 1.2→60、rep 54.5→100。
+#:     不按 400 一刀切，是为了让"上限之和"（3010s）贴近全局墙钟，避免"某个域吃满上限就把后面的
+#:     域饿死"（那正是 2026-10-15 那次 rc=124 的同族形态）。
+#:
+#: ⚠️ **这张表不改任何判据**：`原始层质检` 的 RW-1~RW-5、各域 ACCEPT_RC、"没跑完"的 -9 语义
+#:   一个字都没动。它只决定"凌晨这一轮每个域**最多**花多久"。
+#: ⚠️ `--timeout` 仍然优先于本表（单域调试用），`原始层规则.LIMITS` 仍是手工跑的缺省值。
+NIGHTLY_BUDGET_S: dict[str, int] = {
+    "ann": 900,
+    "pool": 400,
+    "crypto": 400,
+    "eastmoney": 300,
+    "etf": 300,
+    "fut": 300,
+    "gpcw": 250,
+    "index": 60,
+    "rep": 100,
+}
+
+
+def pick_budget(domain: str, lim: dict, timeout_s: int, nightly: bool,
+                total_left: int | None) -> int:
+    """算这一域本轮的预算（秒）—— 纯函数，`--self-test` ⑧ 测它。
+
+    优先级（从高到低）：
+      ① `--timeout N`（显式、单域调试）；
+      ② 凌晨模式（`nightly=True`，即给了 `--budget-total`）⇒ `NIGHTLY_BUDGET_S`；
+      ③ `原始层规则.LIMITS[域].budget_s`（手工跑的缺省，与旧版一致）；
+    然后被"全局剩余预算" `total_left` 夹住，并抬到 `MIN_DOMAIN_S` 以上。
+
+    ⚠️ `nightly=False` 时**完全不看** `NIGHTLY_BUDGET_S` ⇒ 手工跑的行为与 2026-11-08 之前逐位相同。
+    """
+    if timeout_s:
+        cap = int(timeout_s)
+    elif nightly:
+        cap = int(NIGHTLY_BUDGET_S.get(domain) or lim.get("budget_s", 600))
+    else:
+        cap = int(lim.get("budget_s", 600))
+    if total_left is not None:
+        cap = min(cap, int(total_left))
+    return max(MIN_DOMAIN_S, cap)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 加密「份数骤降日」判定（2026-11-08，老板批 A 案 / DEF-20261108-05）
+#
+# 背景：旧口径 `force_days = days_back(30)` 是**盲扫最近 30 天全量**
+#       （30 日 × 523 标的 × 3 数据集 ≈ 47,070 单元 ≈ 32,000s/轮），而 b1 只给该域 400s
+#       ⇒ 每晚做 ~1.2%、永远 -9，而实测缺口为 0（纯空转）。老板批的 A 案 = 只点名"真有洞"的天。
+#
+# 判据（**上线日钳制 + 稳态基线**，不是"邻日中位数"也不是"全窗口中位数"—— 两者实测都会误报）：
+#   · **候选窗** = 最近 `SHORT_DAY_JUDGE_DAYS`(30，= `LIMITS["crypto"]["lookback_days"]`) 个
+#     **完整日**（排除今天），再钳到**原始层上线日之后**（`原始层规则.INIT_HINT["crypto"]`）；
+#   · **基线** = 最近 `SHORT_DAY_BASE_DAYS`(14) 个完整日里**有文件**的日子的份数中位数；
+#   · `count(D) == 0` 或 `count(D) < SHORT_DAY_RATIO × 基线` ⇒ 点名。
+#
+# 🔴 为什么不能拿"全窗口中位数"当基线（**实测数据**，2026-11-08 现场）：近 30 天逐日 gz 份数是
+#   **双峰漂移**的 —— 10-10~10-12 = 4,721/4,790/6,001（上线初期档位与数据集还没接全）、
+#   10-19~10-29 有 12,058~16,151（回补/归档请求把那几天撑高）、11 月起稳定 7,834。
+#   全窗口中位数 = 8,898 ⇒ 拿它当基线会把 10-10~10-12 判成"骤降"**天天点名**、每晚重拉那 3 天。
+#   🔴 而**真正挡住它们的是上线日钳制**（10-10~10-12 早于 `INIT_HINT["crypto"]=2026-10-13`，
+#   那时还没接原始层，"份数少"不是洞）—— 自检 ⑩e-2 用"去掉钳制 ⇒ 立刻误报"反证这一点。
+# 🔴 为什么"邻日中位数"不行（自检 ⑩e-3 钉死）：陡升期里 10-11(4,790) 的邻日是
+#   10-10(4,721)/10-12(6,001)/10-13(13,116) ⇒ 中位数被拉到 6,001 ⇒ 判成骤降（假红）。
+#
+# 阈值依据（实测）：近 7 个稳态日 7,309~7,834 ⇒ 最大向下抖动 = 7,309/7,834 = **93.3%**；
+#   取 85% ⇒ 留 **8.3pp** 余量（正常天不点名）。能抓：整日无文件（0）、整块数据集缺失
+#   （统计族 3×523 = 1,569 份 ≈ −20%）、大批标的没取、连续多日缺失。
+#   **抓不住**：少量标的缺（那由 `import_log` 逐 (symbol,freq) + cryptobatch 的 b6 覆盖自愈兜）。
+SHORT_DAY_RATIO = 0.85
+
+#: 候选窗（最近几个完整日参与判定）—— 与 `LIMITS["crypto"]["lookback_days"]` 一致，**保留原 30 天覆盖**。
+SHORT_DAY_JUDGE_DAYS = 30
+
+#: 基线窗（最近几个完整日取中位数当基线）。14 天 = 覆盖两个周末周期，又不被"一个月前的时代"污染。
+SHORT_DAY_BASE_DAYS = 14
+
+
+#: 候选日最少要有这么多份才算"有文件"（0 ⇒ 整日无文件，直接点名）。
+_SHORT_MIN_FILES = 1
+
+
+def crypto_short_days(*, today: date | None = None,
+                      counts: dict[str, int] | None = None,
+                      raw_root: Path | None = None,
+                      ratio: float = SHORT_DAY_RATIO,
+                      judge_days: int = SHORT_DAY_JUDGE_DAYS,
+                      base_days: int = SHORT_DAY_BASE_DAYS,
+                      since: str | None = None) -> tuple[list[str], dict]:
+    """近 `judge_days` 天里**份数骤降**的日子（要 `--force-days` 点名的那批）—— 纯函数。
+
+    `counts` 给定时**直接用它**（自检夹具用，不碰盘）；否则真去数
+    `raw_root/crypto/<YYYY-MM-DD>/*.gz`。
+
+    **不参与判定的日子**（缺一条就会天天误报或空转）：
+      · **今天** —— UTC 日未收线，份数天然只有几份；它的取数是 cryptobatch（08:15）的活；
+      · **原始层上线日之前** —— 那时还没接原始层，份数少不是"洞"（`原始层规则.INIT_HINT`）；
+      · 判定窗之外（8~30 天前）—— A 案批准的收窄，见上面注释。
+
+    返回 `(要重拉的日子升序, 诊断信息)`。
+    """
+    t = today or date.today()
+    since_s = since or RULES.INIT_HINT.get("crypto") or "1970-01-01"
+    root = raw_root or RAW.RAW_ROOT
+
+    def _count(day: str) -> int:
+        if counts is not None:
+            return int(counts.get(day, 0))
+        p = Path(root) / "crypto" / day
+        if not p.exists():
+            return 0
+        return sum(1 for _ in p.rglob("*.gz"))
+
+    # ⚠️ 扫描窗必须取 `max(judge_days, base_days)`：只按 base_days 铺会**把候选窗压窄**
+    #    （自检 ⑩e-1 实测踩到：base=14 ⇒ judged 只有 14 天，30 天窗形同虚设）。
+    span = [(t - timedelta(days=i)).isoformat()
+            for i in range(0, max(judge_days, base_days) + 1)]
+    cnt = {d: _count(d) for d in span}
+    complete = [d for d in span if d < t.isoformat() and d >= since_s]
+    judged = complete[:judge_days]
+    base_window = complete[:base_days]
+
+    pool = [cnt[d] for d in base_window if cnt.get(d, 0) >= _SHORT_MIN_FILES]
+    base = int(statistics.median(pool)) if pool else 0
+
+    named: list[str] = []
+    for d in judged:
+        n = cnt.get(d, 0)
+        if n < _SHORT_MIN_FILES:
+            named.append(d)                     # 整日无文件 ⇒ 无条件点名
+        elif base > 0 and n < ratio * base:
+            named.append(d)                     # 相对稳态基线骤降
+    diag = {
+        "today": t.isoformat(),
+        "since": since_s,
+        "ratio": ratio,
+        "judge_days": judge_days,
+        "base_days": base_days,
+        "judged": judged,
+        "baseline_recent": base,
+        "counts": {d: cnt[d] for d in span},
+        "named": named,
+    }
+    return sorted(named), diag
+
+
 
 
 def split_bad(results: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -198,17 +394,19 @@ def coverage_gap(domain: str, lookback_days: int) -> tuple[list[str], int]:
 
 
 def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
-               timeout_s: int) -> dict:
+               timeout_s: int, nightly: bool = False,
+               total_left: int | None = None) -> dict:
     cfg = RULES.BACKFILL.get(domain)
     if not cfg:
         return {"domain": domain, "skipped": "无补拉入口（配置未登记）"}
     lim = RULES.LIMITS.get(domain, {})
     n = int(lookback or lim.get("lookback_days", 14))
-    budget = int(timeout_s or lim.get("budget_s", 600))
+    budget = pick_budget(domain, lim, timeout_s, nightly, total_left)
 
     miss, n_have = coverage_gap(domain, n)
     n_files0, n_bytes0 = raw_file_count(domain)
     rec: dict = {"domain": domain, "lookback_days": n,
+                 "budget_s": budget,
                  "day_keyed": domain in DAY_KEYED,
                  "missing_days_before": len(miss) if domain in DAY_KEYED else None,
                  "have_days_before": n_have if domain in DAY_KEYED else None,
@@ -227,11 +425,11 @@ def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
             if domain in _NO_DAILY_PUSH else ""
         _log(f"--- {domain}：回看 {n} 天 / 原始层覆盖 {n_have} 天 / 缺 {len(miss)} 天"
              + (f"（{miss[0]}~{miss[-1]}）" if miss else "")
-             + f"｜现 {n_files0} 份文件" + _hint)
+             + f"｜现 {n_files0} 份文件｜本轮预算 {budget}s" + _hint)
     else:
         # 非按日域：只报文件数（日期维度对它不适用，别给误导读数）
         _log(f"--- {domain}：按批/期组织，日期维度不适用｜现 {n_files0} 份文件 / "
-             f"{n_bytes0/1048576:.1f} MiB")
+             f"{n_bytes0/1048576:.1f} MiB｜本轮预算 {budget}s")
     if rec["never_backfill"]:
         _log(f"    ⚠️ 该域存量不补：{rec['never_backfill']}")
 
@@ -245,18 +443,41 @@ def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
     # （各脚本参数格式不同：公告 `--起/--止` 要 `YYYYMMDD`，东财 `--date` 要 `YYYY-MM-DD`）
     fmt = dict(PY=PY, DAYS=n, END=end, START=start,
                END8=end.replace("-", ""), START8=start.replace("-", ""))
-    # 加密：用 `--force-days` 强制最近 N 天 —— 覆盖"**账本缺该标的的行**"这类缺口。
+    # 加密：用 `--force-days` 强制重拉**份数骤降的那几天** —— 覆盖"**账本缺该标的的行**"这类缺口。
     #
-    # 为什么必须强制（2026-10-13 实测）：加密日更按 `import_log` 判定缺口 ——
+    # 为什么需要强制（2026-10-13 实测）：加密日更按 `import_log` 判定缺口 ——
     # **账本里没有某 (symbol, freq, 日) 的行**时它认为"无缺口"直接跳过
     # ⇒ 那些格子**永远补不上**（实测 ZECUSDT/ALGOUSDT 的 1m 在 10-05~10-07 零记录，
     # 而源侧明明有 1441 根/天；而账本里那几天**有别的标的**的记录 ⇒
     # "账本无据日"级检测抓不到它，只有逐 (symbol,freq) 才准，成本太高）。
     # 强制重拉是**幂等**的（原始层按内容 sha 去重、账本重写）⇒ 代价只是带宽。
+    #
+    # 🔴 2026-11-08（老板批 A 案，DEF-20261108-05）：**从"盲扫最近 N 天全量"改成"只点名骤降日"**。
+    #   旧口径 `force_days = days_back(n)` = 30 天 × 523 标的 × 3 数据集 ≈ **47,070 单元**
+    #   （实测 ~0.69 s/请求 ⇒ ≈ 32,000s/轮），而 b1 给该域的预算只有 400s ⇒ 每晚只做 ~1.2%、
+    #   永远 -9，且**实测缺口为 0**（纯空转）。
+    #
+    # 🔴 同日实测：**改完 force-days 后 crypto 仍 `rc=-9`**（2026-11-08 14:33 / 14:42 两次实测）
+    #   —— 说明 force-days 不是这个 -9 的根因。真正的病根（已定位、**不在本脚本可修范围**）：
+    #   `加密日更.py::_done_days()` 用
+    #     `status='ok' AND created_at >= trade_date + INTERVAL 1 DAY AND kind=?`
+    #   判"这一天是否已完成"，而账本里 `long_short` 的 6,332 行 `kind=''`、
+    #   取数侧却按 `kind='global_account'/'top_account'/'top_position'` 去查 ⇒ **永远查不到**
+    #   （`open_interest`/`taker_ratio` 全是 `kind=''`，同样对不上）⇒ 每晚把 507 标的当"未跑"重拉。
+    #   实测：force 集为空、窗口收到 2 天（11-06~11-07）时，仍 `rc=-9 429.1s / +0 新增`
+    #   —— 纯空转，且**与窗口无关**。⇒ 修法在 `加密日更.py`（写权外）或修账本，见 DEF-20261108-05。
+    #   ⚠️ 本脚本因此**只改 force_days，不动窗口**（不做无依据的覆盖收窄）。
     force_days: list[str] = []
     if domain == "crypto":
-        force_days = days_back(n)
-        _log(f"    将强制重拉最近 {len(force_days)} 天（覆盖『账本缺行』型缺口；幂等）")
+        force_days, _cdiag = crypto_short_days()
+        rec["crypto_force_days"] = _cdiag
+        if force_days:
+            _log(f"    强制重拉 {len(force_days)} 天（份数骤降："
+                 f"{', '.join(force_days)}；判据 = 近 {SHORT_DAY_BASE_DAYS} 日中位数 × "
+                 f"{SHORT_DAY_RATIO:.0%}）")
+        else:
+            _log(f"    强制重拉集合为**空**（近 {SHORT_DAY_JUDGE_DAYS} 天无份数骤降的日子；"
+                 f"中位基线 {_cdiag.get('baseline_recent')} 份/日）⇒ 本轮按账本增量跑")
 
     # 一个域可以有多条命令（如东财七数据集 / 加密按数据集拆三条）。
     # ⚠️ 每条命令可以有**独立超时**（`timeout_s`）：否则第一条大命令吃光总预算，
@@ -378,6 +599,90 @@ def self_test() -> int:
        worst_rc(2, [1]) == 2)
     ck("⑦c 无超时 ⇒ 沿用末条 rc（0 仍 ok / 1 仍按域 ACCEPT_RC 判）",
        worst_rc(0, []) == 0 and worst_rc(1, []) == 1)
+    # ⑧ 每域预算分配（2026-11-08 加）：**负例化身 = 改回"一刀切 400s"**（⑧b/⑧c 立刻红）。
+    #    实测病灶：`ann` 的 7 天窗口实测需 413s > 400s ⇒ 每晚死在窗口中途、最新几天永远走不到
+    #    （2026-11-07 的整日缺口就是这么漏的，见 `NIGHTLY_BUDGET_S` 注释）。
+    _lim_ann = {"budget_s": 3600}
+    _lim_pool = {"budget_s": 400}
+    ck("⑧a 手工跑（nightly=False）⇒ 用 LIMITS，与 2026-11-08 之前逐位相同（ann 仍 3600）",
+       pick_budget("ann", _lim_ann, 0, False, None) == 3600
+       and pick_budget("pool", _lim_pool, 0, False, None) == 400)
+    ck("⑧b 凌晨模式 ⇒ ann 拿到 900s（> 实测 8 天窗口需求 ~700s），不再是一刀切 400",
+       pick_budget("ann", _lim_ann, 0, True, None) == NIGHTLY_BUDGET_S["ann"] == 900
+       and NIGHTLY_BUDGET_S["ann"] > 700)
+    ck("⑧c `--timeout` 显式优先于凌晨表（单域调试仍可钉死 400）",
+       pick_budget("ann", _lim_ann, 400, True, None) == 400)
+    ck("⑧d 全局剩余不足 ⇒ 被夹住（不会超出本轮墙钟），但仍有下限 60s",
+       pick_budget("ann", _lim_ann, 0, True, 120) == 120
+       and pick_budget("ann", _lim_ann, 0, True, 5) == MIN_DOMAIN_S)
+    ck("⑧e 未登记的域在凌晨模式回落到 LIMITS，不会变成 0 秒",
+       pick_budget("brand_new", {"budget_s": 900}, 0, True, None) == 900)
+    # ⑨ 凌晨模式最坏耗时必须 < 编排器步超时（3600s）—— 这条钉死"别把窗口撑爆"。
+    #    实测约束：`日更机械` b1 步超时 3600s、03:30 起跑 ⇒ 04:30 硬墙（之后 08:15 是 crypto-batch）。
+    #    最坏耗时 = min(① 各域上限之和, ② 全局墙钟 + 排在后面那些域里最大的上限)
+    #      —— ① 是"每域都吃满"的上界；② 是"全局墙钟到点、但已起跑的那个域还会再跑满自己上限"。
+    #    🔴 ② 里的全局墙钟**从 `日更机械.py` 的 b1 argv 现场读**（不是抄一个常数）：
+    #      谁改了 b1 的参数而没同步这张表，这条当场红。
+    _b1_src = (ROOT / "scripts" / "v2" / "日更机械.py").read_text(encoding="utf-8")
+    _m_bt = re.search(r"--budget-total\",\s*\"(\d+)\"", _b1_src)
+    _bt = int(_m_bt.group(1)) if _m_bt else 0
+    _sum_caps = sum(NIGHTLY_BUDGET_S.values())
+    _first = SUBCMDS[0] if SUBCMDS else ""
+    _late_max = max(v for d, v in NIGHTLY_BUDGET_S.items() if d != _first)
+    _worst = min(_sum_caps, _bt + _late_max)
+    ck(f"⑨ b1 的 --budget-total={_bt}（现场读自 日更机械.py）+ 每域上限之和 {_sum_caps} "
+       f"⇒ 最坏 {_worst}s < 步超时 3600s（03:30 起跑 ⇒ 不越过 04:30 硬墙）",
+       _bt > 0 and _worst < 3600)
+    # ⑩ 加密「份数骤降日」判定（2026-11-08，老板批 A 案 / DEF-20261108-05）。
+    #    负例化身 = **改回 `force_days = days_back(30)`**（⑩b/⑩e-1 立刻红：
+    #    盲扫会把"没洞的日子"也点名，那正是这轮要修的病）。
+    #    ⚠️ 夹具必须**铺满整个候选窗**（默认 30 天）：缺的日子会被当成"整日无文件"而点名 ——
+    #       这正是 ⑩d 的判据，别让别的用例被它污染。
+    _T = date(2026, 11, 8)                       # 今天（周日，不参与判定）
+
+    def _fi(**over) -> dict:
+        """铺满 10-09~11-07 全 30 天为稳态 7,834，再按用例覆盖指定日。"""
+        d = {(date(2026, 11, 7) - timedelta(days=i)).isoformat(): 7834 for i in range(0, 30)}
+        d["2026-11-08"] = 5                      # 今天，未收线
+        for k, v in over.items():
+            d[k.replace("_", "-")] = v
+        return d
+
+    _n1, _d1 = crypto_short_days(today=_T, counts=_fi(**{"2026-11-04": 700}))
+    ck("⑩a 夹具「某天份数骤降（7834→700）」⇒ **必须点名那一天**（真有洞一定被点名）",
+       _n1 == ["2026-11-04"])
+    _J = _fi(**{"2026-11-07": 7309, "2026-11-04": 7833, "2026-11-01": 7833})
+    _n2, _d2 = crypto_short_days(today=_T, counts=_J)          # 7309/7834 = 93.3%
+    ck("⑩b 夹具「正常抖动（7,309 vs 7,834 = 93.3%）」⇒ **不点名**（正常天一律不点名）",
+       _n2 == [])
+    ck("⑩c 今天（未收线，只有 5 份）**不参与判定** ⇒ 不被点名",
+       "2026-11-08" not in _n2 and _d2["today"] == "2026-11-08")
+    _n3, _ = crypto_short_days(today=_T, counts=_fi(**{"2026-11-04": 0}))
+    ck("⑩d 整日无文件（0 份）⇒ **无条件点名**（哪怕邻居也是 0）", _n3 == ["2026-11-04"])
+    # ⑩e **时代差**（上线初期档位/数据集没接全，份数天然低）⇒ 不许点名。
+    #    这一条钉死两个被实测否决的实现：① 全窗口中位数（8,898）会把 10-10~10-12 天天点名；
+    #    ② **邻日中位数**在陡升期也会误报（10-11=4,790 的邻日 10-10/10-12/10-13 = 4,721/6,001/13,116
+    #    ⇒ 中位数被拉到 6,001 ⇒ 判成骤降）。现口径「上线日钳制 + 近 14 日中位数基线」免疫。
+    _AGE = _fi(**{"2026-10-12": 6001, "2026-10-11": 4790, "2026-10-10": 4721,
+                  "2026-10-09": 4700, "2026-10-13": 13116, "2026-10-14": 8901,
+                  "2026-10-15": 8889, "2026-10-16": 8898, "2026-10-17": 10848,
+                  "2026-10-18": 12216})
+    _n4, _d4 = crypto_short_days(today=_T, counts=_AGE)
+    ck("⑩e-1 夹具「时代差（上线初期 4.7k~6.0k，之后稳态 7.8k）」+ **默认口径（30 天窗 / 14 天基线）**"
+       "⇒ 不点名，基线 7,834",
+       _n4 == [] and _d4["baseline_recent"] == 7834 and len(_d4["judged"]) >= 25)
+    _n4b, _ = crypto_short_days(today=_T, counts=_AGE, since="1970-01-01")
+    ck("⑩e-2 反证「上线日钳制」是**载重前提**：同一夹具去掉 `since` 钳制 ⇒ 10-10~10-12 立刻被点名"
+       "（那就是每晚重拉 3 天、永远跑不完）",
+       {"2026-10-10", "2026-10-11", "2026-10-12"} <= set(_n4b))
+    # ⑩f 上线日（2026-10-13）之前的日子**一律不判**（那时还没接原始层，份数少不是洞）
+    _n5, _d5 = crypto_short_days(today=_T, counts=_fi(**{"2026-10-10": 0}))
+    ck("⑩f 原始层上线日（2026-10-13）之前**不判**（`INIT_HINT['crypto']`；上线前少不是洞）",
+       "2026-10-10" not in _n5 and _n5 == [])
+    # ⑩g **连续两日骤降**都要点名（基线法能抓，而"邻日法"会因邻居也低而漏掉）
+    _n6, _ = crypto_short_days(today=_T, counts=_fi(**{"2026-11-04": 600, "2026-11-03": 600}))
+    ck("⑩g 连续两日骤降（600/600）⇒ **两日都点名**（基线法能抓；邻日法会漏）",
+       _n6 == ["2026-11-03", "2026-11-04"])
 
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1
@@ -391,6 +696,7 @@ def main(argv: list[str]) -> int:
     lookback = None
     only = list(SUBCMDS)
     timeout_s = 0
+    budget_total = 0
     i = 0
     while i < len(argv):
         x = argv[i]
@@ -400,23 +706,46 @@ def main(argv: list[str]) -> int:
             only = [s.strip() for s in argv[i + 1].split(",") if s.strip()]; i += 1
         elif x == "--timeout" and i + 1 < len(argv):
             timeout_s = int(argv[i + 1]); i += 1
+        elif x == "--budget-total" and i + 1 < len(argv):
+            budget_total = int(argv[i + 1]); i += 1
         i += 1
     bad = [d for d in only if d not in RULES.BACKFILL]
     if bad:
         print(f"bad_args: 未知域 {bad}（可用：{'/'.join(SUBCMDS)}）")
         return 2
+    if budget_total < 0:
+        print("bad_args: --budget-total 必须是正整数秒")
+        return 2
 
+    nightly = budget_total > 0
     _log(f"原始层补拉：{len(only)} 个域"
          + ("（dry-run）" if dry else "")
-         + f"｜根 {RAW.RAW_ROOT}｜开关 {'on' if RAW.stats()['enabled'] else 'off'}")
+         + f"｜根 {RAW.RAW_ROOT}｜开关 {'on' if RAW.stats()['enabled'] else 'off'}"
+         + (f"｜凌晨模式：全局 {budget_total}s + 每域上限 {NIGHTLY_BUDGET_S}" if nightly else ""))
     if not RAW.stats()["enabled"]:
         _log("⚠️ 原始层落盘开关是关的（ADATA_RAW_LAYER=0）—— 补拉不会产生原始层文件")
 
+    # 🔴 全局墙钟上限（`--budget-total`）：每域预算 = min(本域上限, 全局剩余)。
+    #    到点后**剩下的域不再起命令**，逐个记 rc=-9「本轮总预算用尽」—— 与"域内没跑完"同一个
+    #    语义桶（`split_bad` 归 pending），**不吞成 ok**：它们没跑，就得看得见。
+    t_run = time.time()
     results = []
     for d in only:
+        total_left = None
+        if nightly:
+            total_left = int(budget_total - (time.time() - t_run))
+            if total_left < MIN_DOMAIN_S:
+                _log(f"--- {d}：跳过 —— 本轮全局预算 {budget_total}s 已用尽"
+                     f"（剩 {max(0, total_left)}s < 最少 {MIN_DOMAIN_S}s）")
+                results.append({"domain": d, "rc": RC_NOT_FINISHED, "verdict": "bad_rc",
+                                "budget_s": 0,
+                                "tail": [f"本轮全局预算 {budget_total}s 用尽，本域未起命令"
+                                         f"（下一晚继续）"]})
+                continue
         try:
             results.append(run_domain(d, lookback=lookback, dry_run=dry,
-                                      timeout_s=timeout_s))
+                                      timeout_s=timeout_s, nightly=nightly,
+                                      total_left=total_left))
         except Exception as e:  # noqa: BLE001
             _log(f"    ✗ {d} 执行异常：{type(e).__name__}: {e}")
             results.append({"domain": d, "rc": -1, "error": f"{type(e).__name__}: {e}"})
@@ -515,8 +844,9 @@ if __name__ == "__main__":
     # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
     # -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
     # `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
-    _KNOWN_FLAGS = ('--self-test', '--dry-run', '--json', '--lookback', '--only', '--timeout')
-    _VALUE_FLAGS = ('--lookback', '--only', '--timeout')
+    _KNOWN_FLAGS = ('--self-test', '--dry-run', '--json', '--lookback', '--only', '--timeout',
+                    '--budget-total')
+    _VALUE_FLAGS = ('--lookback', '--only', '--timeout', '--budget-total')
     import os as _os_q, sys as _sys_q
     _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
     for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
