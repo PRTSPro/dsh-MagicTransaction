@@ -193,6 +193,33 @@ GWS = (GW, GW_FALLBACK, GW_ALT)
 #: （10-26 05:35 起 ↔ 11-04 21:5x 仍挡），30 分钟是最保守的量级 —— 冷却期内该主机
 #: **零请求**，只换别的健康主机。
 HOST_COOLDOWN_S = 1800
+#: 🆕 **2026-11-08 指数退避（B1）**：同一台主机**接二连三**被打中时，固定 1800s 是不够的 ——
+#: 实测（`fact\etf\etf_source_health.json` 的 challenge_samples，2026-11-07 凌晨）：
+#: `ifzq.gtimg.cn` 在 **01:04:18 → 01:45:18 → 03:47:30** 三次被打中，间隔恰好是"
+#: 30 分钟冷却刚过期就再去撞一次"。每次撞都白烧 1~3 次请求 + 把整轮往熔断推一步。
+#: ⇒ 冷却期按该主机**近期**被挡次数翻倍：1800 → 3600 → 7200 → 14400，封顶 6h；
+#:   6 小时没再被打中（`reset_gap`）⇒ 视作首次、退回 1800s。
+HOST_COOLDOWN_MAX_S = 6 * 3600
+HOST_RESET_GAP_S = 6 * 3600
+#: 🆕 **2026-11-08 请求节奏（B1）**：`throttle()` 的全局间隔缺省值与并发缺省值。
+#:   · `PAUSE_DEFAULT` 0.2 → 0.3：全局上限 5.0 req/s → **3.33 req/s**，压在实测安全速率
+#:     **3.42 req/s** 之下（2026-11-04 21:14 实测 78 次请求、最高 3.42 req/s、零挑战页；
+#:     见 `工作区\ETF源修复_20261104\诊断_源侧配额与请求账.md`）。
+#:     代价（实测账）：全池 3,262 个计划请求 **全打网络** 时 3,262×0.3 = 979s，仍在 ⑥c 的
+#:     1200s 步超时内；而断点续传把绝大多数请求变成读原始层（11-07 03:49 实测 3,262 计划
+#:     里 2,565 是重放），真实耗时远低于此。
+#:   · `WORKERS_DEFAULT` 8 → 4：`throttle()` 只限**速率**、不限**在飞并发**；8 路时同一秒
+#:     最多 8 个请求在飞，而挑战页常成"同一秒 3 次"的簇（11-07 03:47:30 ×3）⇒ 并发减半让
+#:     单台主机的瞬时形态更接近人手动浏览。
+PAUSE_DEFAULT = 0.3
+WORKERS_DEFAULT = 4
+#: 🆕 **2026-11-08 挑战页后的「全局软化窗口」（B1 里"跨主机"那一半）**：
+#: 三台是**同一个后端的边缘机**，11-06 17:32~17:33 实测 9 次挑战页在 1 分钟内把三台逐个打中
+#: （`{'ifzq': 3, 'web': 3, 'proxy': 3}`）⇒ 一次 501 不只是"这台坏了"，而是"本机 IP 正在被
+#: 加严"。所以**任何一台**被打中 ⇒ 接下来 `SOFT_SLOW_N` 个请求全体降速 `SOFT_SLOW_MULT` 倍。
+#: 有界：每次挑战最多多花 `SOFT_SLOW_N × PAUSE_DEFAULT`(=15s)，12 次熔断前最多 ~180s。
+SOFT_SLOW_N = 50
+SOFT_SLOW_MULT = 2.0
 #: 主机健康账（进程内 + 跨轮持久化到 `fact\etf\etf_source_health.json` 的 `hosts` 段）：
 #:   `cool_until` = 该主机冷却到期的 epoch 秒（0 = 健康）；`ok`/`chal` = 累计成功/被挑战次数。
 _HOSTS: dict = {}
@@ -204,6 +231,12 @@ TMP = BASE / "_tmp"
 EV_WIN = 3          # 事件检测 step-fit 半径（交易日）
 EV_TH = 0.005       # 事件阈值：比例阶跃 > 0.5%
 EV_BARS = 200       # qfq 拉取根数（覆盖 ~9 个月）
+#: 🆕 **2026-11-08 尾部（未确认）阶跃门槛** —— 见 `detect_events` 里"尾部阶跃"那段。
+#: 取值比 `EV_TH`(0.5%) 高一个量级（15%）的理由：窗口检测能拿"阶跃前后各 3 根的中位数"证伪
+#: 单根毛刺，尾部只有 1 根、没有事后 bar 可核 ⇒ 门槛必须自己扛住噪声；而份额折算/拆分
+#: 是 15% 量级以上的跳变（实测 512220 1:3 = 200%、588200 1:3 = 200%、513100 1:5 = 400%），
+#: 所以这条更高的门槛**不会漏掉**折算式事件，只挡"尾部单根小毛刺"。
+EV_TAIL_MIN = 0.15
 #: 空返回分类用：事实层最后行情早于 (今天 − N 自然日) 的码算"长期无数据"（退市/停牌），
 #: 单列 `no_data` 不计失败。取 30 天与 `--days` 的缺省回看窗口同量级（源侧停牌超过一个
 #: 月还拉不到，就不是"今天刚好没有行情"了）。
@@ -248,7 +281,9 @@ _EMPTY_HITS: dict = {}
 
 _lock = threading.Lock()
 _last = [0.0]
-PAUSE = [0.2]
+PAUSE = [PAUSE_DEFAULT]
+#: 软化窗口剩余请求数（>0 ⇒ 间隔 ×`SOFT_SLOW_MULT`）；纯状态，判定走 `pace_now()`
+_SOFT = {"n": 0}
 _tls = threading.local()
 
 
@@ -261,9 +296,24 @@ def sess():
     return _tls.s
 
 
+def pace_now(base=None, soft=None) -> float:
+    """**纯函数**（`--self-test` ⑮d 覆盖）：当前生效的**请求间隔**（秒）。
+
+    = `base × (SOFT_SLOW_MULT if 软化窗口未过 else 1)`。`base`/`soft` 只为自检注入。
+    为什么要把它单独提出来：`throttle()` 里那句乘 2 是"跨主机背压"的唯一落点，
+    藏在闭包里就又是一个"算得对但没人测"的地方（DEF-20261026-28 的老毛病）。
+    """
+    b = PAUSE[0] if base is None else float(base)
+    n = _SOFT["n"] if soft is None else int(soft)
+    return b * (SOFT_SLOW_MULT if n > 0 else 1.0)
+
+
 def throttle():
     with _lock:
-        wait = PAUSE[0] - (time.time() - _last[0])
+        _p = pace_now()
+        if _SOFT["n"] > 0:
+            _SOFT["n"] -= 1
+        wait = _p - (time.time() - _last[0])
         if wait > 0:
             time.sleep(wait)
         _last[0] = time.time()
@@ -567,8 +617,26 @@ def host_pick(hosts=GWS, state=None, now=None, exclude=()) -> str | None:
     return best[1] if best else None
 
 
+def cool_next(rec: dict, now: float, base: float = HOST_COOLDOWN_S,
+              cap: float = HOST_COOLDOWN_MAX_S, reset_gap: float = HOST_RESET_GAP_S):
+    """**纯函数**（`--self-test` ⑮c 覆盖）：本次被挑战页打中 ⇒ `(冷却秒数, 新退避档位)`。
+
+    口径：`base × 2^(档位-1)`，封顶 `cap`；上次被挡距今 > `reset_gap` ⇒ 视作首次（退回 base）。
+    为什么要指数退避（实测，不是假想）：`etf_source_health.json` 的 `challenge_samples`
+    显示 `ifzq.gtimg.cn` 在 2026-11-07 的 **01:04:18 / 01:45:18 / 03:47:30** 三次被打中 ——
+    间隔 = 1800s 冷却**刚过期就再撞一次**。固定 1800s 等于"每半小时白烧一批请求"。
+    ⚠️ 退避只改**等多久再来**，不改熔断阈值、不改 `MIN_SUCCESS_FRAC`（都不许动）。
+    """
+    last = float(rec.get("last_chal") or 0)
+    esc = int(rec.get("esc") or 0)
+    if last <= 0 or (now - last) > reset_gap:
+        esc = 0
+    esc = min(esc + 1, 16)                     # 16 档足够（base×2^15 远大于 cap）
+    return float(min(base * (2 ** (esc - 1)), cap)), esc
+
+
 def host_mark(host: str, *, ok: bool = False, cool_s: float = 0.0, now=None) -> None:
-    """记账：成功 +1；被挑战页打中 ⇒ 冷却 `cool_s` 秒（调小 cool_until 由 host_pick 体现）。"""
+    """记账：成功 +1；被挑战页打中 ⇒ 冷却 `cool_s` 秒（**按档位翻倍**，见 `cool_next`）。"""
     now = time.time() if now is None else now
     with _lock:
         rec = _HOSTS.setdefault(host, {"cool_until": 0.0, "ok": 0, "chal": 0})
@@ -576,7 +644,10 @@ def host_mark(host: str, *, ok: bool = False, cool_s: float = 0.0, now=None) -> 
             rec["ok"] = int(rec.get("ok") or 0) + 1
         if cool_s:
             rec["chal"] = int(rec.get("chal") or 0) + 1
-            rec["cool_until"] = max(float(rec.get("cool_until") or 0), now + cool_s)
+            _cool, _esc = cool_next(rec, now, base=float(cool_s))
+            rec["esc"] = _esc
+            rec["last_chal"] = now
+            rec["cool_until"] = max(float(rec.get("cool_until") or 0), now + _cool)
 
 
 def fetch(ts_code, start, end, fq="bfq", count=800, retries=3, empty_ok=False):
@@ -637,6 +708,8 @@ def fetch(ts_code, start, end, fq="bfq", count=800, retries=3, empty_ok=False):
                             _CHAL["n"] += 1
                             _CHAL_HOST[_h] += 1
                             _CHAL_STATUS[str(r.status_code)] += 1
+                            # 跨主机背压（2026-11-08）：任何一台被挡 ⇒ 全体降速 N 个请求
+                            _SOFT["n"] = max(int(_SOFT["n"]), SOFT_SLOW_N)
                         host_mark(_h, cool_s=HOST_COOLDOWN_S)
                         if len(_CHAL_SAMPLE) < 3:
                             _CHAL_SAMPLE.append({"host": _h, "status": r.status_code,
@@ -698,8 +771,21 @@ def fetch_bfq_recent(ts_code, bars=EV_BARS + 60):
     return fetch(ts_code, "", "", fq="bfq", count=bars)
 
 
-def detect_events(bfq, qfq, th=EV_TH, win=EV_WIN):
-    """比例阶跃检测 → [(date, ratio)]；ratio = 事件后水平 / 事件前水平。"""
+def detect_events(bfq, qfq, th=EV_TH, win=EV_WIN, tail_min=EV_TAIL_MIN):
+    """比例阶跃检测 → [(date, ratio)]；ratio = 事件后水平 / 事件前水平。
+
+    🔴 **2026-11-08 补「尾部阶跃」（512220.SH 1:3 份额拆分闭环，DEF-20261108-01）**：
+      `scan()` 的 step-fit 要求事件**前后各 `win` 根 bar 都在窗口内**（`hi - win + 1`），
+      而源侧最新一根就是事件日时，事件后一根都没有 ⇒ **结构性检不出**（原 docstring 的
+      「当日事件最快次日检出」）。份额折算/拆分恰好就是"除权日 = 最新一根"的形态：
+      `512220.SH` 2026-11-06 除权（1:3），当日未检出 ⇒ `adj_factor` 停在 1.0 ⇒
+      `close_adj` 留下 **−68.3% 假跳空**；而"次日自愈"要靠**下一轮 ⑥c 成功**才成立
+      （11-04/05/06 连续三轮 rc=1 的现场说明这条不能当保证）⇒ 判据 E7 会在下一交易日判红。
+      这里补一条**未确认尾部判据**：`r[-1] / median(前 win 根)` 突变 > `tail_min` ⇒ 记事件日
+      在最后一根。门槛 `EV_TAIL_MIN=15%` 远高于窗口口径 0.5%（理由见常量注释）。
+      ⚠️ 这条只**加覆盖**、不放宽任何东西：把 `tail_min` 提到 1.0（=关闭）时，512220 形态
+      回到"0 事件"（自检 ⑮b 钉住这条，改回去必红）。
+    """
     mb = {r[0]: float(r[2]) for r in bfq}
     mq = {r[0]: float(r[2]) for r in qfq}
     days = [d for d in sorted(set(mb) & set(mq)) if mb[d] > 0 and mq[d] > 0]
@@ -731,6 +817,15 @@ def detect_events(bfq, qfq, th=EV_TH, win=EV_WIN):
         scan(i, hi)
 
     scan(0, len(r))
+    # ── 尾部（未确认）阶跃：最新一根的比值 vs 之前 win 根中位数 ─────────────────────
+    #    为什么不是"最后 1 根 vs 倒数第 2 根"：单根毛刺会直接把后者带偏；取前 win 根中位数
+    #    与窗口检测的 `before` 同一口径。事件日已由窗口检测报过的（正常情况不会）不重复记。
+    if len(r) >= 2 and (not out or out[-1][0] != days[-1]):
+        _base = st.median(r[max(0, len(r) - 1 - win):-1])
+        if _base > 0:
+            _tr = r[-1] / _base
+            if abs(_tr - 1) > tail_min:
+                out.append((days[-1], round(_tr, 8)))
     out.sort()
     return out
 
@@ -1215,8 +1310,12 @@ def main() -> int:
     ap.add_argument("--codes", default=None, help="逗号分隔 ts_code；缺省=etf_basic 全量")
     ap.add_argument("--codes-file", default=None,
                     help="从文件读 ts_code（一行一个）；用于「只补某个子集」（与 --codes 互斥，本项优先）")
-    ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--pause", type=float, default=0.2, help="全局礼貌间隔（秒/请求）")
+    ap.add_argument("--workers", type=int, default=WORKERS_DEFAULT,
+                    help=f"并发（默认 {WORKERS_DEFAULT}；2026-11-08 由 8 降到 4：throttle 只限速率，"
+                         f"不限在飞并发，8 路时同一秒最多 8 个请求在飞，正是挑战页触发的形态）")
+    ap.add_argument("--pause", type=float, default=PAUSE_DEFAULT,
+                    help=f"全局礼貌间隔（秒/请求；默认 {PAUSE_DEFAULT} = 3.33 req/s，"
+                         f"压在实测安全速率 3.42 req/s 之下）")
     ap.add_argument("--no-factor", action="store_true", help="跳过 qfq 事件检测（只更价量）")
     ap.add_argument("--factor-cadence", type=int, default=FACTOR_CADENCE,
                     help=f"qfq 事件巡检轮转周期（1=每轮全量；默认 {FACTOR_CADENCE} ⇒ 每 N 轮覆盖全池）")
@@ -1642,26 +1741,37 @@ def main() -> int:
             continue
         con.execute(f"CREATE OR REPLACE TEMP VIEW old AS SELECT * FROM read_parquet('{f.as_posix()}')")
         n_old = con.execute("SELECT count(*) FROM old").fetchone()[0]
-        # 本次拉取行：已有行沿用库内因子（只覆盖价量），新行用 k_new
-        con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE ny AS
-        SELECT p.ts_code, p.trade_date, p.open_raw, p.high_raw, p.low_raw, p.close_raw,
-               COALESCE(o.adj_factor, p.k_new) AS adj_factor,
-               p.open_raw  * COALESCE(o.adj_factor, p.k_new) AS open_adj,
-               p.high_raw  * COALESCE(o.adj_factor, p.k_new) AS high_adj,
-               p.low_raw   * COALESCE(o.adj_factor, p.k_new) AS low_adj,
-               p.close_raw * COALESCE(o.adj_factor, p.k_new) AS close_adj,
-               p.vol, p.amount, NULL AS pct_chg, 1 AS trade_status, 'tx_bfq' AS amount_unit
-        FROM pull p LEFT JOIN old o ON o.ts_code = p.ts_code AND o.trade_date = p.trade_date
-        WHERE year(p.trade_date) = {y}""")
-        rep = con.execute("SELECT count(*) FROM ny n JOIN old o USING (ts_code, trade_date)").fetchone()[0]
-        # 自愈修正：事件比例乘到事件日及之后的库内行
+        # ── 自愈修正表（**必须先于 ny 建**，理由见下面 `ny` 的 DEF-20261108-02 注释）─────
+        #    事件比例乘到"事件日及之后"的库内行：adj_factor × Π(ratio of 事件 in [e.d, 该行])
         con.execute(f"""
         CREATE OR REPLACE TEMP TABLE mult AS
         SELECT o.ts_code, o.trade_date, product(e.ratio) m
         FROM old o JOIN ev_need e ON e.ts_code = o.ts_code AND e.d <= o.trade_date
         WHERE year(o.trade_date) = {y} GROUP BY 1, 2""")
         n_fix = con.execute("SELECT count(*) FROM mult").fetchone()[0]
+        # 本次拉取行：已有行沿用库内因子（只覆盖价量），新行用 k_new
+        # 🔴 **DEF-20261108-02（2026-11-08 实测）**：`ny` 原来**不吃** `mult` ⇒ 自愈修正被
+        #    "本轮重拉到的同一批行"整个吞掉。现场：512220 修 11-06 折算时，11-06 恰在近端
+        #    拉取窗口内（窗口 = end−30d 起的 ~22 个交易日）⇒ 它走 `ny` 分支拿回**旧因子 1.0**，
+        #    `kept` 只含窗口外的行（而最新的行一定在窗口内）⇒ "打印因子修正 1 行、实际一行没改"。
+        #    这不是只在重跑时发生：事件日的行**永远**在下一轮窗口内 ⇒ 文档里那句"次日自愈"
+        #    在原实现下**从来没生效过**（存量事件的因子全部来自 2026-10-11 那次全量重建）。
+        #    修法：`ny` 也乘 `mult`（`COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0)`）。
+        #    不会重复计：`mult` 只由 `old` 的行生成，新行（o 为空）不在 `mult` 里，其 `k_new`
+        #    已经含过事件比例；`kept` 与 `ny` 的行集互斥且各自只乘一次。
+        con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE ny AS
+        SELECT p.ts_code, p.trade_date, p.open_raw, p.high_raw, p.low_raw, p.close_raw,
+               COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS adj_factor,
+               p.open_raw  * COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS open_adj,
+               p.high_raw  * COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS high_adj,
+               p.low_raw   * COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS low_adj,
+               p.close_raw * COALESCE(o.adj_factor, p.k_new) * COALESCE(m.m, 1.0) AS close_adj,
+               p.vol, p.amount, NULL AS pct_chg, 1 AS trade_status, 'tx_bfq' AS amount_unit
+        FROM pull p LEFT JOIN old o ON o.ts_code = p.ts_code AND o.trade_date = p.trade_date
+        LEFT JOIN mult m ON m.ts_code = p.ts_code AND m.trade_date = p.trade_date
+        WHERE year(p.trade_date) = {y}""")
+        rep = con.execute("SELECT count(*) FROM ny n JOIN old o USING (ts_code, trade_date)").fetchone()[0]
         con.execute(f"""COPY (
             WITH old_fix AS (
               SELECT o.ts_code, o.trade_date, o.open_raw, o.high_raw, o.low_raw, o.close_raw,
@@ -1680,6 +1790,18 @@ def main() -> int:
         n_ny = con.execute("SELECT count(*) FROM ny").fetchone()[0]
         if n_out != n_old - rep + n_ny:
             raise SystemExit(f"行数校验失败 {y}：旧 {n_old:,} - 覆盖 {rep:,} + 新 {n_ny:,} ≠ 出 {n_out:,}，拒绝落盘")
+        # 🔴 **fail-closed：自愈修正必须真的落进文件**（DEF-20261108-02 的判据化）——
+        #    "打印了因子修正 N 行"≠"改到了"。逐行核对 `mult` 声称要改的每一行：
+        #    出文件的 adj_factor 必须等于 `old.adj_factor × m`，差 1 行就**拒绝落盘**。
+        if n_fix:
+            con.execute(f"""CREATE OR REPLACE TEMP TABLE exp AS
+                SELECT o.ts_code, o.trade_date, o.adj_factor * m.m AS f
+                FROM old o JOIN mult m USING (ts_code, trade_date)""")
+            _bad_fix = con.execute(f"""
+                SELECT count(*) FROM read_parquet('{(TMP / f'{y}.parquet').as_posix()}') n
+                JOIN exp e USING (ts_code, trade_date) WHERE abs(n.adj_factor - e.f) > 1e-9""").fetchone()[0]
+            if _bad_fix:
+                raise SystemExit(f"因子修正未落盘 {y}：{_bad_fix:,} 行 adj_factor 与期望不符，拒绝落盘")
         os.replace(TMP / f"{y}.parquet", f)
         added += n_out - n_old + rep
         replaced += rep
@@ -2284,6 +2406,70 @@ def _self_test() -> int:
        == "510300.SH.day.bq.2026-11-06_2026-11-06_1")
     ck(f"⑭f 换源开关出厂**默认关闭**：DAY_SOURCE_DEFAULT={DAY_SOURCE_DEFAULT!r}（必须 tx）"
        f"⇒ 不显式传 --day-source 时 17:00 那轮行为一个字不变", DAY_SOURCE_DEFAULT == "tx")
+
+    # ── ⑮ 份额折算闭环（2026-11-08，512220.SH 1:3 拆分）+ B1 源侧降触发 ──────────────
+    #   现场（DEF-20261108-01）：512220.SH 2026-11-06 除权（1:3 拆分，权益登记/拆分日 11-05），
+    #   bfq 2.749 → 0.872、qfq 0.916 → 0.872（源侧**已按 1/3 复权**，40 根逐根比对全中）
+    #   ⇒ r=qfq/bfq 在事件日由 1/3 跳到 1；而 `detect_events` 的 step-fit 要事件后 win(=3) 根
+    #   ⇒ 事件日正好是"源侧最新一根"时**恒检不出** ⇒ adj_factor 停在 1.0 ⇒ close_adj 留
+    #   −68.3% 假跳空 ⇒ ETF质检 E7 到下一个交易日判红（而 E7 的容忍线只有 1 个交易日）。
+    #   负例化身：删掉 `detect_events` 里"尾部阶跃"那段（或 `tail_min` 调到 99）⇒ ⑮a 立刻红。
+    _EVDAY = "2026-11-06"
+    _days15 = [f"2026-10-{d:02d}" for d in range(1, 21)] + [
+        "2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", _EVDAY]
+
+    def _mk(pre_ratio, last_ratio, p_before=2.749, p_after=0.872):
+        """造一对 (bfq, qfq)：`_EVDAY` 之前比值 `pre_ratio`、当日 `last_ratio`。"""
+        _b, _q = [], []
+        for _d in _days15:
+            _p = p_before if _d < _EVDAY else p_after
+            _k = pre_ratio if _d < _EVDAY else last_ratio
+            _v = round(_p * _k, 3)
+            _b.append([_d, _p, _p, _p, _p, 1])
+            _q.append([_d, _v, _v, _v, _v, 1])
+        return _b, _q
+
+    _b15, _q15 = _mk(1 / 3, 1.0)                 # 512220 现场形态：除权日 = 最新一根
+    _ev15 = detect_events(_b15, _q15)
+    ck(f"⑮a 尾部阶跃：最新一根就是除权日（1:3）⇒ **必须检出** {_ev15}"
+       f"（旧口径这里是 [] ⇒ 折算永远晚一天，⑥c 下一轮失手就永远补不上）",
+       len(_ev15) == 1 and _ev15[0][0] == _EVDAY and abs(_ev15[0][1] - 3.0) < 0.02)
+    ck("⑮b 关掉尾部判据（tail_min=99）⇒ 同一份数据 **0 事件**"
+       "（证明 ⑮a 是这条规则在扛，不是别的路径顺手捞到的）",
+       detect_events(_b15, _q15, tail_min=99.0) == [])
+    _b15c2, _q15c2 = _mk(1 / 3, (1 / 3) * 1.05)  # 尾部只有 5%（< EV_TAIL_MIN 15%）
+    ck(f"⑮c 尾部单根 5% 比值毛刺 ⇒ 不许判事件（实测 {detect_events(_b15c2, _q15c2)}，"
+       f"15% 尾部门槛就是为挡它）", detect_events(_b15c2, _q15c2) == [])
+    # ⑮a' 窗口内的经典阶跃（事件后还有 2 根）必须**照旧**检得出来 —— 改动不许把老路弄坏
+    _b15w, _q15w = [], []
+    for _d in _days15:
+        _p = 2.749 if _d < "2026-11-04" else 0.872
+        _v = round(_p * (1 / 3 if _d < "2026-11-04" else 1.0), 3)
+        _b15w.append([_d, _p, _p, _p, _p, 1])
+        _q15w.append([_d, _v, _v, _v, _v, 1])
+    _ev15w = detect_events(_b15w, _q15w)
+    ck(f"⑮a' 窗口内阶跃（事件后还有 2 根）仍按老路检出 {_ev15w}",
+       len(_ev15w) == 1 and _ev15w[0][0] == "2026-11-04" and abs(_ev15w[0][1] - 3.0) < 0.02)
+    # ⑮d/⑮e 挑战页**指数退避** + **跨主机软化窗口**（B1；不改任何闸门阈值）
+    _rec15: dict = {}
+    _seq15, _t15 = [], 1_000_000.0
+    for _i in range(6):
+        _c15, _e15 = cool_next(_rec15, _t15, base=HOST_COOLDOWN_S)
+        _seq15.append(int(_c15))
+        _rec15["last_chal"], _rec15["esc"] = _t15, _e15
+        _t15 += _c15 + 1                         # 冷却刚过期就再撞一次（实测就是这个节奏）
+    ck(f"⑮d 指数退避 {_seq15}（1800→3600→7200→14400→21600 封顶 6h；"
+       f"封顶后再撞 ⇒ 因为间隔已 ≥ reset_gap(6h) 而按首次归 1800）",
+       _seq15[:5] == [1800, 3600, 7200, 14400, 21600] and _seq15[5] == 1800)
+    _cr15, _er15 = cool_next({"last_chal": 1000.0, "esc": 4},
+                             1000.0 + HOST_RESET_GAP_S + 1, base=HOST_COOLDOWN_S)
+    ck(f"⑮d' 6h 没再被打中 ⇒ 视作首次退回 {int(_cr15)}s（不永久惩罚一台好机器）",
+       int(_cr15) == 1800 and _er15 == 1)
+    ck(f"⑮e 软化窗口：常态间隔 {pace_now(0.3, 0)}s / 挑战页后 {pace_now(0.3, 5)}s",
+       pace_now(0.3, 0) == 0.3 and pace_now(0.3, 5) == 0.6)
+    ck(f"⑮f 缺省节奏**不许调回激进**（PAUSE_DEFAULT={PAUSE_DEFAULT}≥0.3、"
+       f"WORKERS_DEFAULT={WORKERS_DEFAULT}≤4、EV_TAIL_MIN={EV_TAIL_MIN}≤0.15）",
+       PAUSE_DEFAULT >= 0.3 and WORKERS_DEFAULT <= 4 and EV_TAIL_MIN <= 0.15)
 
     print("自检：" + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
