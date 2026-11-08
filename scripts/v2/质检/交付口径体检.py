@@ -324,6 +324,240 @@ def check_readable(md: Path) -> "tuple[list[str], dict]":
     return fails, info
 
 
+# ═════════════ B3/B4/B5：老板"看不懂"的**三种真实形态**（2026-11-09 加）═════════════
+#: 立单证据（老板 2026-11-08 当天原话，`session-cb4b927d` 归档）：
+#:   ① 「你归因的的引擎层原因是什么，我没太看懂」
+#:   ② 「（减太多 → 释放保证金 → 后续仓位更大）这是为什么，**什么机制**造成的」
+#:   ③ 「**规则全关** 这个里面的规则是什么」/ 「引擎层」/ 腿名 lb·sh·ub / bar12
+#:   ④ 「讲道理 1.135% 是先亏后赢的亏损峰值中位数吧，**为什么超过 3% 的止损会爆增**」
+#: ⇒ B1 只查 10 个生词（prio/frac/腿…），上面四类**一条都抓不到**：①③ 是"用了内部概念没解释"，
+#:   ② 是"只给链条不给机制"，④ 是"两个读数互相打架却没人点名"。
+#: 判据设计原则（与 B1 同款）：**宁可漏报，不误报** —— 误报会让判据被删掉。
+
+#: B4 词表：**内部概念 / 开关名 / 腿名**（老板点名的那批）。
+#: ⚠️ 与 B1 的 `JARGON` 分开维护：这些词里有 2 字母缩写（`lb`/`sh`/`ub`），
+#:    必须用**更紧的词边界**（否则 `.sh` 路径、URL、`XXub` 都会假红），而 B1 的边界口径**不许动**（那属放宽）。
+JARGON2: dict[str, str] = {
+    "lb": "布林下轨做多腿",
+    "sh": "下跌后反弹做空腿",
+    "ub": "布林上轨做多腿",
+    "bar5": "入场后第 5 根 15m K 线（t_fill+75min）",
+    "bar12": "入场后第 12 根 15m K 线（t_fill+180min）",
+    "bar16": "入场后第 16 根 15m K 线（到期那根）",
+    "precise_on": "腿级精确减仓**总开关**",
+    "cut5_on": "bar5 减仓开关",
+    "cut12_on": "bar12 平仓开关",
+    "reduce_only": "只减不增标志（引擎只让平仓/减仓行带 leg）",
+    "规则全关": "把本轮新加的规则全部关掉（= 空转基线，与锚点等价性用）",
+    "引擎层": "引擎代码实现层（对齐策略层：同一决策在引擎里怎么执行）",
+    "MTF": "多周期共振过滤",
+    "盯市": "逐 bar 按 mark 价重估持仓（MTM，含未实现盈亏）",
+}
+
+#: 2 字母/短 ASCII 词用**紧边界**：前后不许接字母数字，且左边不许是 `. / \ - @`（挡掉 `run.sh`、路径、URL）
+_TIGHT_TERMS = {"lb", "sh", "ub"}
+
+
+def _term_re_tight(term: str) -> "re.Pattern[str]":
+    if term in _TIGHT_TERMS:
+        return re.compile(r"(?<![A-Za-z0-9_.@/\\-])" + re.escape(term) + r"(?![A-Za-z0-9_])")
+    return _term_re(term)
+
+
+#: 括号里这些内容**不算解释**（是状态值/开关档，不是人话）；2026-11-09 实测：
+#: `bar12（无延迟）` / `cut12_on=True` 这种写法在真实交付里大量出现，若都算"定义过"则 B4 形同虚设。
+_NOT_DEF = re.compile(r"^(?:true|false|on|off|开|关|开启|关闭|启用|禁用|无延迟|有延迟|"
+                      r"[01]|0\.\d+|\d+(?:\.\d+)?%?)$", re.I)
+
+
+def plain_defined2(text: str, term: str) -> bool:
+    """B4 专用"给过人话解释"判定 —— 比 B1 的 `plain_defined` **多认一条**补充通道。
+
+    ⚠️ 这是**新判据自己的**宽松度，不是放宽 B1（B1 仍走 `plain_defined`，一字未改）：
+      ⑤ `term（≥2 字）`：把 `盯市（MTM）` / `lb（布林下轨做多）` 这类短注也算落地；
+         —— 但**状态值不算**（`bar12（无延迟）`、`cut12_on=True` 都不是解释，见 `_NOT_DEF`）。
+    """
+    if plain_defined(text, term):
+        return True
+    for m in re.finditer(re.escape(term) + r"[`』」]?\s*[（(]([^）)\n]{2,})[）)]", text):
+        if not _NOT_DEF.match(m.group(1).strip()):
+            return True
+    return False
+
+
+#: 因果箭头（`→ ⇒ -> =>`）；数值前后对比也用它，所以还要下面的"叙述型"过滤
+_ARROW = re.compile(r"(?:→|⇒|->|=>)")
+_DIGIT = re.compile(r"\d")
+#: 括号内因果链：`（A ⇒ B ⇒ C）` —— 老板 2026-11-08 引用的正是这种形态
+_PAREN_CHAIN = re.compile(r"[（(【「]([^（）()【】「」\n]{4,90}?)[）)】」]")
+#: "这条链是被当作解释给出的"的因果连接词（**不含箭头**：`⇒` 是链条分隔符，含它等于不判）
+_CAUSAL_WORD = re.compile(r"因为|由于|所以|因此|导致|造成|使得|机制|原因|解释|结果是|带来的|才会")
+_DIST_WORD = re.compile(r"分布|分位|p50|p75|p90|中位|中位数|占比|直方图|histogram", re.I)
+#: "点名叫落差"的写法（把"中位 X% 远小于止损 Y%，所以…"这类句子认出来）
+_GAP_WORD = re.compile(r"远小|小于|低于|以内|之内|这一段|这一档|砍在|落在|介于|覆盖|才|所以|因此|"
+                       r"解释|说明|这就是为什么")
+
+
+def _chain_prose(node: str) -> bool:
+    """这一环算不算**中文短语**（= 人话叙述，而不是代码/字段名）。
+
+    2026-11-09 实测（扫 11-08 全部 154 份工作区交付）：不加这条会假红 5 条 ——
+    `symbol→leg→份额`、`time→ts_code→action DESC`、`def check_read(...) -> tuple[...]`、
+    `"DuckDB 落临时→pandas 读回→to_parquet"` 这些是**数据流/函数签名/流程**，不是"机制没讲"。
+    口径：**≥2 个汉字 且 英文字母 ≤4**（允许 `后续按 frac 开的仓更大` 这种夹一个短词的写法）。
+    """
+    cjk = sum(1 for c in node if "\u4e00" <= c <= "\u9fff")
+    ascii_alpha = sum(1 for c in node if c.isascii() and c.isalpha())
+    return cjk >= 2 and ascii_alpha <= 4
+
+
+def _narrative_chains(text: str, lines: list) -> list:
+    """挑出**叙述型因果链**：→ (行号, 链原文, 节点表, 链起止字符位置)。
+
+    为什么这些过滤（每条都是实测出来的，别删）：
+      · **≥3 节点**：`A → B` 只是对比，`A → B → C` 才是"链"；
+      · **每环都得是中文字短语**（`_chain_prose`）：真实交付里 `→` 大量出现在
+        **数值对比**（`18.7302% → 18.4671%`）与**代码/数据流**（`symbol→leg→份额`）里，那不是机制链；
+      · **整行无数字**（对非括号链）：纯叙述才算；带数字的行多是读数对比；
+      · **跳过含 `公式` / `=` 的行**：公式推导链（`决策戳 T ⇒ 成交 bar ⇒ 成交价 = close(T)`）自带定义，
+        不是"没讲机制"（2026-11-09 实测在 `MagicR5_精确化腿减仓\\报告.md:75` 假红过一条）。
+    """
+    out = []
+
+    def _ok(nodes: list, ctx: str) -> bool:
+        if len(nodes) < 3 or not all(_chain_prose(x) for x in nodes):
+            return False
+        # 必须是**被当作解释给出的**链：同一行（括号链取整行）要有因果连接词。
+        # ⚠️ 因果词表**不含箭头本身**（`⇒` 是链的分隔符，含它等于不判）；
+        #    2026-11-09 实测：不加这条会把流程链当机制链（`理解→派单→验收→汇报`、
+        #    `数据→研究→策略→回测`、`观测→判别→派单→记账` 全是工作流，不是"没讲机制"）⇒ 假红 8 条。
+        return bool(_CAUSAL_WORD.search(ctx))
+
+    # ① 括号内链：`（A ⇒ B ⇒ C）` —— 老板 2026-11-08 引用的就是这种形态
+    for mm in _PAREN_CHAIN.finditer(text):
+        inner = mm.group(1)
+        nodes = [x.strip() for x in _ARROW.split(inner)]
+        ln_s = text.rfind("\n", 0, mm.start()) + 1
+        ln_e = text.find("\n", mm.end())
+        ctx = text[ln_s:ln_e if ln_e >= 0 else len(text)]
+        if _ok(nodes, ctx):
+            out.append((text.count("\n", 0, mm.start()) + 1, inner, nodes, mm.start(), mm.end()))
+    # ② 行内链（整行无数字、无公式）
+    for i, ln in enumerate(lines):
+        if "公式" in ln or "=" in ln or _DIGIT.search(ln):
+            continue
+        nodes = [x.strip() for x in _ARROW.split(ln)]
+        if _ok(nodes, ln):
+            pos = sum(len(x) + 1 for x in lines[:i])
+            out.append((i + 1, ln, nodes, pos, pos + len(ln)))
+    return out
+
+
+def _bigrams(s: str) -> set:
+    cs = [c for c in s if "\u4e00" <= c <= "\u9fff"]
+    return {"".join(cs[i:i + 2]) for i in range(len(cs) - 1)}
+
+
+def check_explainable(md: Path) -> "tuple[list[str], dict]":
+    r"""B3 机制链 / B4 内部概念 / B5 读数自洽 → (红清单, 明细)。空清单 = 绿。
+
+    只对**显式声明的人工交付**（`--md`）判 —— 与 B1/B2 同一边界，不宽扫机器产物。
+
+    ### B3 机制链门（U36/U42）—— 判据 = **一条因果链不许只出现一次**
+    老板 2026-11-08 原话：「（减太多 → 释放保证金 → 后续仓位更大）这是为什么，什么机制造成的」
+    —— 箭头链**不是解释**：读者不知道每个箭头凭什么成立。判据落地为：
+    **链上 ≥2/3 的节点必须在链行之外各有 ≥2 个中文 bigram 重现**（= 这条链在别处被讲过第二遍）。
+    · 为什么是 2/3 而不是全部：节点措辞会换（`释放保证金` vs `保证金释放`），要求 100% 会假红；
+    · 为什么每节点要 ≥2 个 bigram：单个 bigram（`触发`/`不同`/`实测`）太容易偶然重现 ⇒ 等于没判。
+
+    ### B4 内部概念门（U55/U36）
+    `JARGON2` 里的内部概念/开关名/腿名在交付里出现，且同一文件没给解释 ⇒ 红。
+
+    ### B5 读数不自洽门（U89）
+    · B5a：报了"阈值触发 N 笔/暴增"却全无分布/分位依据 ⇒ 读者判不出正常还是异常 ⇒ 红；
+    · B5b：同时给了止损线 S 与中位数 M，且 `M < S`（大多数回合按理碰不到止损）却**没有一行点名
+      这个落差** ⇒ 红 —— 这正是老板 2026-11-08 自己动手算的那笔账。
+    """
+    fails: list[str] = []
+    info: dict = {"chains": 0, "chain_reds": 0, "jargon2": {}, "threshold_hits": 0,
+                  "median_pct": [], "stop_pct": None}
+    if not md.is_file():
+        return ([f"B0 交付文件不存在：{md}"], info)
+    text = md.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+
+    # ── B3 机制链门 ──
+    chains = _narrative_chains(text, lines)
+    info["chains"] = len(chains)
+    for ln_no, raw, nodes, s0, s1 in chains:
+        rest = text[:max(0, s0)] + "\n" + text[s1:]          # 链自身之外的全部正文
+        rbg = _bigrams(rest)
+        explained = [n for n in nodes if len(_bigrams(n) & rbg) >= 2]
+        need = -(-2 * len(nodes) // 3)                       # ⌈2N/3⌉
+        if len(explained) < need:
+            info["chain_reds"] += 1
+            miss = [n for n in nodes if n not in explained]
+            fails.append(
+                "B3 第 %d 行的因果链「%s」**只有 %d/%d 环在别处被讲过**（缺：%s）⇒ 箭头不等于解释，"
+                "老板只能看到一句没落地的因果（2026-11-08：「这是为什么，什么机制造成的」）；"
+                "补法：给每一环写一句「为什么这条成立」（带读数）"
+                % (ln_no, "→".join(n[:14] for n in nodes[:4]), len(explained), len(nodes),
+                   "、".join(x[:14] for x in miss[:3])))
+
+    # ── B4 内部概念/开关名/腿名 没解释就用了（U55「规则全关」里的"规则"、U36「引擎层」、腿名、bar12）──
+    for term, plain in JARGON2.items():
+        rex = _term_re_tight(term)
+        if not rex.search(text):
+            continue
+        if plain_defined2(text, term):
+            continue
+        ln = next((i + 1 for i, s in enumerate(lines) if rex.search(s)), 0)
+        info["jargon2"][term] = ln
+        fails.append(
+            "B4 「%s」（人话＝%s）出现在第 %d 行，但同一文件里没给过解释 ⇒ 老板可能根本不知道这个开关/"
+            "腿名/记号是什么（2026-11-08：「规则全关 这个里面的规则是什么」）；补法：`%s（%s）`"
+            % (term, plain, ln, term, plain))
+
+    # ── B5 读数逻辑不自洽要**点名**（U89）──
+    # B5a：阈值触发率必须带分布依据（说了"触发 N 笔/暴增"就得给分布）
+    trig = [(i + 1, s) for i, s in enumerate(lines)
+            if re.search(r"(?:触发|命中|被止损|爆仓|止损)[^\n]{0,20}\d+\s*(?:笔|次)", s)
+            or re.search(r"(?:暴增|爆增|激增|骤增|翻倍)", s)]
+    info["threshold_hits"] = len(trig)
+    if trig:
+        has_dist = any(_DIST_WORD.search(s) and _DIGIT.search(s) for s in lines)
+        if not has_dist:
+            fails.append(
+                "B5 第 %d 行报了阈值触发读数（「%s」），但全文**没有分布/分位依据** ⇒ 读者无法判断这个"
+                "触发量是正常还是异常（2026-11-08：「为什么超过 3%% 的止损会爆增」）"
+                % (trig[0][0], trig[0][1].strip()[:60]))
+    # B5b：中位 M < 止损线 S ⇒ 大多数回合本来就不该被止损，必须点名这个落差
+    #   ⚠️ 取数**只认紧邻**（`止损 3%` / `20% 止损`）：2026-11-09 实测松口径会把表格里的
+    #      `| 动态止损 前20根最低 | 163.36% |`（那是收益）和 `止损触发率 24.43%` 当成止损档位
+    #      ⇒ 337 份真实交付里假红 2 份。宁可漏报：抓不到 S 就不判。
+    stops = [float(x) for x in re.findall(r"止损(?:线|位|档|设|设为|为|在|[=:：])?\s*(\d+(?:\.\d+)?)\s*%", text)]
+    stops += [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*%\s*(?:的)?止损", text)]
+    stops = [x for x in stops if 0 < x <= 100]           # >100% 不是止损档位（是收益/涨幅）
+    meds = [float(x) for x in re.findall(r"(?:中位数?|p50)[^\n]{0,12}?(\d+(?:\.\d+)?)\s*%", text)]
+    meds += [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*%[^\n]{0,8}?中位", text)]
+    if stops and meds:
+        s_min, m_min = min(stops), min(meds)                 # 最紧的那条止损线最该被解释
+        info["stop_pct"], info["median_pct"] = s_min, sorted(set(meds))[:4]
+        if m_min < s_min:
+            def _num_in(x: float, s: str) -> bool:
+                return any(t in s for t in ("%g" % x, "%.1f" % x, "%.2f" % x, "%.3f" % x))
+            named = [s for s in lines
+                     if _GAP_WORD.search(s) and (_num_in(m_min, s) or _num_in(s_min, s))
+                     and (_DIST_WORD.search(s) or "触发" in s or "笔" in s)]
+            if not named:
+                fails.append(
+                    "B5 中位数 %.4g%% < 止损线 %.4g%%（大多数回合按理碰不到止损），但交付里**没有一行"
+                    "点名这个落差** ⇒ 老板得自己算（2026-11-08 原话：「讲道理 1.135%% 是先亏后赢的亏损"
+                    "峰值中位数吧，为什么超过 3%% 的止损会爆增」）；补法：写一行「中位 %.4g%% 远小于 "
+                    "止损 %.4g%%，所以 N 笔里 M 笔是被止损线砍掉的」" % (m_min, s_min, m_min, s_min))
+    return fails, info
+
+
 # ─────────────────────────── 判据自检（能红证明） ───────────────────────────
 _FREQ_DOC_OK = """# 假文档
 
@@ -452,6 +686,88 @@ def self_test() -> tuple[bool, list[str]]:
         f_e, _ = check_readable(md_en)
         chk(not any(x.startswith("B1") for x in f_e),
             "B1 反误报：`cap`/`span`/`leg` 是英文本义，**不得**判红（词表已排除）", str(f_e[:2]))
+
+        # ── B3/B4/B5（2026-11-09 加）：老板 2026-11-08 说"看不懂"的**三种真实形态** ────────────
+        # ① B3 机制链门：负例 = U42 的逐字形态（括号里一条箭头链，别处再没讲过）
+        md_bare = d / "bt_bare_chain.md"
+        md_bare.write_text("# 交付\n\n- 收益 −17.09%，因为（减太多 → 释放保证金 → 后续仓位更大）。\n"
+                           "- **总收益：+37.62%　+3,762.00 USDT**\n", encoding="utf-8")
+        f_c, i_c = check_explainable(md_bare)
+        chk(any(x.startswith("B3") for x in f_c),
+            "B3 负例：括号因果链只有一次、别处没落地 ⇒ 必须红（U42 原话「什么机制造成的」）",
+            f"{f_c[:1]} chains={i_c.get('chains')}")
+        # 正例 = 逐环起名再解释（这是"能读懂"的写法，也是判据认的形态）
+        md_chain_ok = d / "bt_chain_ok.md"
+        md_chain_ok.write_text(
+            "# 交付\n\n- 收益 −17.09%，因为（减太多 → 释放保证金 → 后续仓位更大）。\n"
+            "- **总收益：+37.62%　+3,762.00 USDT**\n\n"
+            "### 机制：三环逐一量化\n"
+            "1. **减太多**：每笔砍 25% 名义，594 笔里 326 笔砍在盈利单上（放弃 +109.24 价格 pp）。\n"
+            "2. **释放保证金**：保证金占用 76.56% → 72.90%，同日同值、逐位相同。\n"
+            "3. **后续仓位更大**：按净值 frac 下单，保证金释放后同一 frac 的名额不变（敞口峰值 2.2453 未变）。\n",
+            encoding="utf-8")
+        f_co, i_co = check_explainable(md_chain_ok)
+        chk(not any(x.startswith("B3") for x in f_co),
+            "B3 正例：链上三环都在「机制」节里各讲一遍 ⇒ 不红",
+            f"{f_co[:1]} chains={i_co.get('chains')}")
+
+        # ② B4 内部概念门：负例 = U55 的形态（"规则全关"、开关名、bar12 都没解释）
+        md_j2 = d / "bt_jargon2.md"
+        md_j2.write_text("# 交付\n\n- 规则全关 vs 锚点：bar12 触发 54 笔，precise_on=true 时成交 3026 笔\n",
+                         encoding="utf-8")
+        f_j2, i_j2 = check_explainable(md_j2)
+        chk(len([x for x in f_j2 if x.startswith("B4")]) >= 3,
+            "B4 负例：`规则全关`/`bar12`/`precise_on` 没解释就用了 ⇒ 必须红（U55 原话）",
+            str(sorted(i_j2.get("jargon2") or {})))
+        md_j2_ok = d / "bt_jargon2_ok.md"
+        md_j2_ok.write_text(
+            "# 交付\n\n- 规则全关（把本轮新加的规则全部关掉，用来和锚点做等价性对照）vs 锚点：\n"
+            "- bar12（入场后第 12 根 15m K 线的收盘）触发 54 笔；\n"
+            "- precise_on（腿级精确减仓的总开关）= true 时成交 3026 笔。\n", encoding="utf-8")
+        f_j2o, i_j2o = check_explainable(md_j2_ok)
+        chk(not [x for x in f_j2o if x.startswith("B4")],
+            "B4 正例：三个词都给了人话解释 ⇒ 不红", f"{[x[:60] for x in f_j2o][:2]}")
+        md_path = d / "bt_paths.md"
+        md_path.write_text("# 交付\n\n- 跑 `deploy.sh`；subset 与 clublb 里也有一样的子串；"
+                           "- 真实口径（内部名 仓位比例 frac）= 0.03\n", encoding="utf-8")
+        f_p, _ = check_explainable(md_path)
+        chk(not [x for x in f_p if x.startswith("B4")],
+            "B4 反误报：`deploy.sh` / `subset` / `clublb` 里的 sh·ub·lb **不得**判红（紧边界）",
+            f"{[x[:60] for x in f_p][:2]}")
+
+        # ③ B5 读数自洽门：负例 = U89 的形态（阈值触发量/落差都没被点名）
+        md_b5a = d / "bt_b5a.md"
+        md_b5a.write_text("# 交付\n\n- 止损 3% 触发 182 笔（暴增），收益从 +4010% 掉到 +1810%。\n",
+                          encoding="utf-8")
+        f_b5a, _ = check_explainable(md_b5a)
+        chk(any(x.startswith("B5") and "分布" in x for x in f_b5a),
+            "B5 负例（分布依据）：报了「止损触发 182 笔」却没有分布 ⇒ 必须红", str(f_b5a[:1]))
+        md_b5b = d / "bt_b5b.md"
+        md_b5b.write_text("# 交付\n\n- MAE 中位 1.135%、p75 2.034%。\n"
+                          "- 止损 3% 触发 182 笔，panic 腿已实现 PnL 从 +590,345 掉到 +84,484。\n",
+                          encoding="utf-8")
+        f_b5b, i_b5b = check_explainable(md_b5b)
+        chk(any(x.startswith("B5") and "落差" in x for x in f_b5b),
+            "B5 负例（落差点名）：中位 1.135% < 止损 3% 却没一行点名 ⇒ 必须红（U89 原话）",
+            f"{f_b5b[:1]} 止损={i_b5b.get('stop_pct')} 中位={i_b5b.get('median_pct')}")
+        md_b5ok = d / "bt_b5_ok.md"
+        md_b5ok.write_text(
+            "# 交付\n\n- MAE 中位 1.135%、p75 2.034%。\n"
+            "- 止损 3% 触发 182 笔，panic 腿已实现 PnL 从 +590,345 掉到 +84,484。\n"
+            "- **点名叫落差**：MAE 中位 1.135% 远小于止损 3%（p90 才 3.491%），所以 182 笔里绝大部分"
+            "是「本来能回本、浮亏不到 3%」的仓位被止损线砍掉 —— 这就是收益腰斩的机制。\n",
+            encoding="utf-8")
+        f_b5o, _ = check_explainable(md_b5ok)
+        chk(not [x for x in f_b5o if x.startswith("B5")],
+            "B5 正例：把落差写明白 ⇒ 不红", f"{[x[:60] for x in f_b5o][:2]}")
+
+        # ④ 纯口径文档**不许**被这三条新判据判红（防"把口径说明当交付审"）
+        md_kj = d / "口径说明.md"
+        md_kj.write_text("# 口径说明\n\n- 敞口倍数 = 持仓市值合计 ÷ 净值\n"
+                         "- 保证金占用 = 保证金 ÷ 净值\n- 交易所杠杆只取整数档（逐仓）\n", encoding="utf-8")
+        f_kj, i_kj = check_explainable(md_kj)
+        chk(not f_kj, "B3/B4/B5 反误报：纯口径文档（无归因/无链/无阈值触发）必须绿",
+            f"{f_kj} info={i_kj}")
     return (not errs), errs
 
 
@@ -519,6 +835,15 @@ def main(argv: list) -> int:
         print(f"【B2 解读门】策略/回测类={r_info.get('is_bt')} / 图引用 {r_info.get('png_refs', 0)} 个"
               f"（≥{MIN_PNG_BYTES // 1024}KB 的 {'✓' if r_info.get('png_ok') else '✗'}）"
               f" / 解读句 {r_info.get('interp_lines', 0)} 行")
+        # B3/B4/B5（2026-11-09 加）：老板"看不懂"的三种真实形态
+        e_fails, e_info = check_explainable(p)
+        all_fails += e_fails
+        detail["explainable"] = e_info
+        print(f"【B3 机制链门】叙述型因果链 {e_info.get('chains', 0)} 条（其中没落地 {e_info.get('chain_reds', 0)} 条）")
+        print(f"【B4 内部概念门】没解释就用的内部词 {len(e_info.get('jargon2') or {})} 个"
+              + ("：" + "、".join(e_info["jargon2"]) if e_info.get("jargon2") else ""))
+        print(f"【B5 读数自洽门】阈值触发读数 {e_info.get('threshold_hits', 0)} 处 / "
+              f"止损线 {e_info.get('stop_pct')} / 中位 {e_info.get('median_pct')}")
 
     for f in all_fails:
         print(f"  ✗ {f}")
