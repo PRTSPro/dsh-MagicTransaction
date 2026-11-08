@@ -106,12 +106,12 @@
 
                 预设 = bundle 补丁，**不是配置项**。要改：
 
-                1. 改 `apps\dsh_modes_preset\cordis.patch.yml`（**一处两模式**，别分裂成两份声明）；
-                2. 跑 `%PY% scripts\v2\质检\预设体检.py` —— 它会红：**两个预设的工具矩阵必须只差
-                   在"声明允许的差异"上**（否则就是漂移）；
+                1. 改 `apps\dsh_modes_preset\cordis.patch.yml`（**一处三模式** dev/prod/staff，别分裂成多份声明）；
+                2. 跑 `%PY% scripts\v2\质检\预设体检.py` —— 它会红：**三个预设的工具矩阵逐对（dev↔prod、
+                   dev↔staff、prod↔staff）只许差在"声明允许的差异"上**（否则就是漂移）；
                 3. `plugin_manager install_bundle` 重装（**junction 不是拷贝**；要挪目录先
                    `remove_bundle`）；
-                4. 自检四条：`list_plugins` 的 `preset-dev`/`preset-prod` = `enabled/fiberPhase: active`
+                4. 自检四条：`list_plugins` 的 `preset-dev`/`preset-prod`/`preset-staff` = `enabled/fiberPhase: active`
                    · `Config.listConfigs` 的 preset 行数 · `list_bundles` 在册 · **新开会话看人格是否真生效**
                    （唯一真判据：已开会话保留启动时的组合）；
                 5. 同步 `.agents\skills\dev-mode`/`prod-mode`/`mode-preset` 与总纲 §6 —— 变了结构不更新文档 = 没交付。
@@ -138,7 +138,7 @@
                 - 并行：多路审查/互不相干的探数可用 `subagent` / `workflow`（**写入范围不重叠**）；
                   同一文件的写入权只给一个人。
                 - 收尾：跑门禁（**分档**：`%PY% scripts\v2\质检\门禁.py --affect <本次改的文件>` /
-                  `--dev`（45 域/~8min）/ 只改文档用 `--sec`（27 域/~1min）；**交付前无旗标全量** 75 域）。
+                  `--dev`（48 域/~13min）/ 只改文档用 `--sec`（28 域/~1min）；**交付前无旗标全量** 77 域，域数以 `--dry-run --full` 实查为准（2026-11-08 实测））。
                   `--fast` 是历史旗标（只跳 1 个域 ≈ 全量），别再当快档用。与相关域质检，
                   **看「判读」列**（尾部 WARN/SKIP 也要交代），不只是 rc。
                 - 报告写清：改了什么 / 判据怎么变红变绿 / **哪些没验证、怎么验证**。
@@ -205,7 +205,8 @@
           #   （只有 junction 到全局安装）⇒ 照抄必 MODULE_NOT_FOUND 抛错 ⇒ 审计把**整条预设**
           #   判失败。⚠️ 但这是**潜伏**风险（本机解析实测），**不是** 2026-10-12「加载失败」的成因 ——
           #   那次**三条预设全失败**（含没有本行的探针），真因是 `plan-mode.section` 必填非空；
-          #   见 预设体检.py 的必填 Config 判据与 .agents\docs\已知陷阱.md「DSH 双模式预设」条。
+          #   见 预设体检.py 的必填 Config 判据与 .agents\docs\已知陷阱.md「DSH 双模式预设」条
+          #   （该条标题是 **2026-10-12 双模式时代** 的原文，2026-11-02 起为三模式 dev/prod/staff）。
           #   ✅ 改为锚定**全局安装**的包路径（本机实测该路径存在，skills 内含 4 个作者技能），
           #   并用 `catch { return []; }` 兜底：表达式一旦求值失败就退化成"没有额外技能目录"，
           #   绝不拖垮挂载。
