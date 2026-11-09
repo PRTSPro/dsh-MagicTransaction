@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-r"""交付口径体检 —— 两条**能变红**的判据：交付读数是否齐全、频率迁移是否按根数。
+r"""交付口径体检 —— 能变红的**交付口径**判据：读数齐全（A3）/ 频率迁移（A2）/ 可读性（B1·B2）/
+讲得清（B3·B4·B5）/ **收益率量纲（B6，2026-11-10 加）**。
 
 ## 它判什么
 
@@ -29,6 +30,25 @@ r"""交付口径体检 —— 两条**能变红**的判据：交付读数是否�
 | F1 | 找不到标记块，或块内解析不出 ≥1 行 | 口径被删/被改得机器读不出（等于没有可执行口径） |
 | F2 | 某行「1h（根）」≠「日线（根）」 | 有人又按**日历时间等价**换算（15 天 → 360 根 1h）—— 老板明确否掉的那条 |
 | F3 | 缺 `windows` 的 15/20/25/30/35 任一档，或缺 `vol_win`=30、`gate_ma`=100 | 对照表不完整（老板点名的六个数必须都在） |
+
+### B6 `--md <交付读数.md>` —— **收益率量纲**（2026-11-10 加）
+
+立单事实（**不是老板原话** —— 他不是提出方）：2026-11-09 23:0x，幕僚长在 staff 会话 `a5fc99d5` 里
+向老板汇报加密重构 P-1 的影响，写的是「总收益 **+31.43% → 约 −10.4%**」，并据此建议"紧急派生产模式
+核实实盘盈亏"。复核后是**错 100 倍**：`报告\回测\...\report.md:13` 的 `total_return` = **31.42538855
+是分数**（= **+3142.54%**），被当成百分数读；反推 `equity_curve.csv` 首行 100,000 → 末行
+**3,242,538.86**，`3242538.86/100000 − 1 = 31.425389` 与其一致。正确结论：末值 −4.5%（32.4x→31.0x）、
+MDD 19.57%→19.68%（+0.11pp）、**仍合格**。老板**已经看过错的那一版** —— 属"差点拿着错数做决策"。
+
+| 编号 | 判据 | 红时说明什么 |
+|:--|:--|:--|
+| B6a | 收益类读数的数字**没带量纲标记**（`%` / `％` / `倍` / 「分数」） | 裸数字 = 量纲不明（`total_return: 31.42538855` 就是这一类） |
+| B6b | **头条总收益**读数与同文权益反推值**差 ≥8 倍** | 分数当百分数（`+31.43%` 实为 `+3142.54%`），错 100 倍 |
+| B6c | **头条总收益**读数同文**既无期末权益也无收益金额** ⇒ 反推不了 | 读数不可核对 ⇒ 老板没法自己验，正是 11-09 那次 |
+
+条件（a）量纲标记 与（b）可反推核对**都要满足，任一不满足即红**；（b）只压**头条**读数
+（`总收益`/`累计收益`/`区间收益`/`total_return`），不压月度/季度/基准收益率 —— 那些天然没有
+期末权益可配，压全体会把正常交付判成红（**误报会让判据被删掉**，与 B1/B3 同一条收敛原则）。
 
 ## 用法
 
@@ -558,6 +578,258 @@ def check_explainable(md: Path) -> "tuple[list[str], dict]":
     return fails, info
 
 
+# ═════════════ B6：收益率量纲门（2026-11-10 加）═════════════
+#: 立单事实（**不是老板原话** —— 他不是提出方）：2026-11-09 23:0x，幕僚长在 staff 会话 `a5fc99d5`
+#: 里向老板汇报加密重构 P-1 的影响，写「总收益 **+31.43% → 约 −10.4%**」并据此建议"紧急派生产模式
+#: 核实实盘盈亏"。复核是**错 100 倍**：
+#:   · `报告\回测\...\report.md:13` 的 `total_return` = **31.42538855 是分数**（= **+3142.54%**），
+#:     被当成百分数读；
+#:   · 反推验证：`equity_curve.csv` 首行 100,000 → 末行 **3,242,538.86**，
+#:     `3242538.86/100000 − 1 = 31.425389`，与 `total_return` 一致；
+#:   · 正确结论：末值 −4.5%（32.4x→31.0x）、MDD 19.57%→19.68%（+0.11pp）、**仍合格**。
+#: 老板**已经看过错的那一版** —— 属"差点拿着错数做决策"。
+#: 纪律依据（既有铁律，不新造）：`AGENTS.md` 硬性约定 3b「汇报口径 = 真实交易口径……不许把一个
+#: 概念说成另一个」+ 技能 `backtest-cli` 的 verdict 交付读数口径。
+#:
+#: 判据 = **两条件都要满足，任一不满足即红**：
+#:   (a) **量纲标记**：收益类读数的数字必须带 `%` / `％` / `倍` / 「分数」之一；
+#:   (b) **可反推核对**：**头条总收益**读数还必须在同文里有「期末权益 + 初始权益」（或「收益金额 +
+#:       本金」），且反推出的比例与读数**同量纲**（差 ≥8 倍 ⇒ 红，正是"分数当百分数"那一类）。
+#: 🔴 (b) 只压**头条**读数（`总收益`/`累计收益`/`区间收益`/`total_return`），不压
+#:    `收益率`/`年化收益`/`return` 全体 —— 月度/季度/基准/逐笔收益率天然没有期末权益可配，
+#:    压全体会把正常交付判成红（**误报会让判据被删掉**，与 B1/B3 同一条收敛原则）。
+_B6_T1 = re.compile(r"(?:总收益率|总收益|累计收益|区间收益|total_return|total\s+return)", re.I)
+_B6_T2 = re.compile(r"(?:收益率|年化收益|(?<![A-Za-z0-9_])return(?![A-Za-z0-9_]))", re.I)
+_B6_NUM = re.compile(r"[-+−]?\s*(\d[\d,]*(?:\.\d+)?)")
+_B6_UNIT = re.compile(r"\s*(%|％|倍)")
+_B6_FRAC = re.compile(r"分数")
+#: 关键词与数字之间出现这些 ⇒ 是**公式/口径定义**（`总收益率 = 期末权益 ÷ 初始权益 − 1`），不是读数
+_B6_FORMULA = ("÷", "×", "/", "期末", "初始", "本金", "权益", "净值", "归一")
+#: 数字后面紧跟钱单位 ⇒ 这是**金额**不是收益率（`总收益：+1,005,155 元（+1005.16%）` 的第一个数）
+_B6_MONEY_AFTER = re.compile(r"\s*(?:元|USDT|USD|U\b)")
+_B6_END = re.compile(
+    r"(?:期末(?:权益|净值|资产|资金|余额)|期末|末值|最终(?:权益|净值|资产|资金)|"
+    r"ending\s+equity|final\s+equity)[^\n\d]{0,16}?(\d[\d,]*(?:\.\d+)?\s*万?)", re.I)
+_B6_START = re.compile(
+    r"(?:初始(?:权益|净值|资产|资金|余额)|初始|本金|起始(?:权益|净值|资产|资金)|"
+    r"资金\s*[:：]|starting\s+equity|initial\s+(?:equity|capital))[^\n\d]{0,16}?(\d[\d,]*(?:\.\d+)?\s*万?)",
+    re.I)
+_B6_MONEY = re.compile(r"([-+]?\d[\d,]*(?:\.\d+)?)\s*(?:元|USDT|USD|U\b)")
+#: 量纲错的判红带：**只抓"差一个数量级"**（11-09 那条 = 31.43 vs 3142.54 ⇒ 比值 0.01），
+#: 不抓口径差（交付口径 vs 曲线口径的差是 pp 级、实测最大 4.15pp，永远进不了这个带）。
+_B6_RATIO_LO, _B6_RATIO_HI = 8.0, 1250.0
+
+
+def _b6_val(raw: str) -> float:
+    """`1,005,155` / `10 万` / `−19.64` → float。"""
+    s = raw.replace(",", "").replace("−", "-").strip()
+    mul = 10000.0 if s.endswith("万") else 1.0
+    return float(s.rstrip("万")) * mul
+
+
+def _b6_mask_fences(text: str) -> str:
+    """围栏代码块里的 `return 0.5` 之类不是交付读数 —— 抹成空格，但**保留换行**。
+
+    🔴 必须保留 `\\n`：行号是判红消息的一部分（"第 N 行"），把围栏内的换行也抹掉会让
+    后面所有行号整体前移（2026-11-10 实测：`NOTES.md` 的真实行号 476 被报成 457）。
+    """
+    m = list(text)
+    for mm in re.finditer(r"```.*?```", text, re.S):
+        for i in range(mm.start(), mm.end()):
+            if m[i] not in "\r\n":
+                m[i] = " "
+    return "".join(m)
+
+
+def _b6_unit(scan: str, num_start: int, num_end: int) -> "str | None":
+    """读数的量纲标记：紧跟的 `%` / `％` / `倍`，或附近出现「分数」。"""
+    um = _B6_UNIT.match(scan[num_end:num_end + 4])
+    if um:
+        return um.group(1)
+    if _B6_FRAC.search(scan[max(0, num_start - 8):num_end + 10]):
+        return "分数"
+    return None
+
+
+def _b6_table_cell(scan: str, key_end: int) -> "str | None":
+    r"""关键词落在 markdown 表**表头**单元格里 ⇒ 取下一行**同一列**的单元格文本。
+
+    为什么要这条：真实交付的主格式是 `| 总收益 | 年化 | 夏普 |` 表头 + 下一行 `| +3142.54% | …`
+    （2026-11-10 实测 179 份真实交付里 176 份是这种），只扫关键词后 40 字会**一份都抓不到**。
+    """
+    ls = scan.rfind("\n", 0, key_end) + 1
+    le = scan.find("\n", key_end)
+    head = scan[ls: le if le >= 0 else len(scan)]
+    if not head.lstrip().startswith("|"):
+        return None
+    # 单元格序号 = 关键词所在位置**之前**的 `|` 个数 − 1（`| a | b |` 里 a 前面只有 1 个 `|` ⇒ 第 0 列）
+    col = max(0, head[: key_end - ls].count("|") - 1)
+    i = le + 1
+    while 0 < i < len(scan):
+        j = scan.find("\n", i)
+        row = scan[i: j if j >= 0 else len(scan)]
+        if not row.strip().startswith("|"):
+            return None
+        cells = row.strip().strip("|").split("|")
+        if not all(set(c.strip()) <= set(":- ") for c in cells if c.strip()):
+            return cells[col].strip() if col < len(cells) else None
+        i = j + 1
+    return None
+
+
+def _b6_readings(text: str) -> "list[dict]":
+    """抽出全部收益类读数 → [{tier, key, num, unit, line, has_amount}]。"""
+    scan = _b6_mask_fences(text)
+    out: list[dict] = []
+    t1_spans: list[tuple[int, int]] = []
+    for tier, pat in ((1, _B6_T1), (2, _B6_T2)):
+        for m in pat.finditer(scan):
+            if tier == 2 and any(a <= m.start() < b for a, b in t1_spans):
+                continue                                  # `总收益率` 已被 1 档认领，别数两遍
+            if tier == 1:
+                t1_spans.append((m.start(), m.end()))
+            tail = scan[m.end():m.end() + 40]
+            num, unit = None, None
+            has_amount = False          # ← 本行是否还带着**金额**（`总收益：+X%　+Y 元`）
+            bare = None
+            for c in list(_B6_NUM.finditer(tail))[:3]:
+                if c.start() > 24:
+                    break
+                if any(w in tail[:c.start()] for w in _B6_FORMULA):
+                    continue                              # 公式/口径定义，不是读数
+                n_end = m.end() + c.end()
+                if _B6_MONEY_AFTER.match(scan[n_end:n_end + 8]):
+                    has_amount = True                     # 这是金额，继续找真正的收益率
+                    continue
+                u = _b6_unit(scan, m.end() + c.start(1), n_end)
+                if u:
+                    num, unit = _b6_val(c.group(1)), u
+                    break
+                if bare is None:
+                    bare = _b6_val(c.group(1))
+            if num is None and bare is not None:
+                num = bare
+            if num is None:                               # 兜底：表头 + 下一行同列
+                cell = _b6_table_cell(scan, m.end())
+                if cell:
+                    cm = _B6_NUM.search(cell)
+                    if cm and not _B6_MONEY_AFTER.match(cell[cm.end():]):
+                        num = _b6_val(cm.group(1))
+                        unit = _b6_unit(cell, cm.start(1), cm.end())
+            if num is None:
+                continue
+            out.append({"tier": tier, "key": m.group(), "num": num, "unit": unit,
+                        "line": scan.count("\n", 0, m.start()) + 1,
+                        "has_amount": has_amount})
+    return out
+
+
+def _b6_anchor(rx: "re.Pattern[str]", text: str) -> "tuple[float | None, tuple[int, int] | None]":
+    """权益锚（`期末权益 X` / `本金 Y`）。两处过滤：
+    ① 公式里的裸 `1`（`= 期末权益 ÷ 初始权益 − 1`）不算 —— 位数 <3 且无小数点即跳；
+    ② **紧跟 `%` 的不算**：`累计手续费 51891（占初始资金 +51.89%）` 是**比例**不是金额
+       （2026-11-10 实测：不过滤会把 51.89 当成初始资金 ⇒ 反推值离谱）。
+    """
+    for mm in rx.finditer(text):
+        raw = mm.group(1)
+        if len(raw.replace(",", "").replace(".", "").replace("万", "")) < 3 and "." not in raw:
+            continue
+        if re.match(r"\s*[%％]", text[mm.end():mm.end() + 3]):
+            continue
+        try:
+            v = _b6_val(raw)
+        except ValueError:
+            continue
+        if v > 0:
+            return v, mm.span()
+    return None, None
+
+
+def check_units(md: Path) -> "tuple[list[str], dict]":
+    r"""B6 收益率量纲门 → (红清单, 明细)。空清单 = 绿。
+
+    三条红（细则见本段顶部注释）：
+      · **B6a** 读数数字没有量纲标记（`%/％/倍/分数`）⇒ 量纲不明；
+      · **B6b** 头条读数与同文权益反推值差 ≥8 倍 ⇒ 分数当百分数（11-09 的错 100 倍）；
+      · **B6c** 头条读数同文**既无期末权益也无收益金额** ⇒ 反推不了、量纲无从核对。
+    """
+    fails: list[str] = []
+    info: dict = {"tier1": 0, "tier2": 0, "end": None, "start": None,
+                  "amount": None, "derived_pct": None}
+    if not md.is_file():
+        return ([f"B0 交付文件不存在：{md}"], info)
+    text = md.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+
+    end_v, _end_sp = _b6_anchor(_B6_END, text)
+    start_v, start_sp = _b6_anchor(_B6_START, text)
+    info["end"], info["start"] = end_v, start_v
+
+    # 收益金额：**含头条关键词的那一行**上的钱（`+390,216.25 元`），排除本金锚本身
+    amount = None
+    for i, ln in enumerate(lines):
+        if not _B6_T1.search(ln):
+            continue
+        base = sum(len(x) + 1 for x in lines[:i])
+        for mm in _B6_MONEY.finditer(ln):
+            s0, s1 = base + mm.start(), base + mm.end()
+            if start_sp and not (s1 < start_sp[0] or s0 > start_sp[1]):
+                continue
+            try:
+                amount = _b6_val(mm.group(1))
+            except ValueError:
+                continue
+            break
+        if amount is not None:
+            break
+    info["amount"] = amount
+
+    reads = _b6_readings(text)
+    info["tier1"] = sum(1 for r in reads if r["tier"] == 1)
+    info["tier2"] = sum(1 for r in reads if r["tier"] == 2)
+    # 读数明细进 info：① `--json` 能复核判据看到的到底是什么；② `--self-test` 用它断言
+    # `has_amount` 等字段**结构完整**（2026-11-10 Lead 抓到过一次"字段被删掉但仍在用"的崩溃，
+    # 光靠"跑一遍没崩"是碰运气，得把结构钉进自检）。
+    info["readings"] = reads
+
+    for r in reads:
+        if r["unit"] is None:
+            fails.append(
+                "B6a 第 %d 行「%s」的读数 %g **没有量纲标记**（%% / ％ / 倍 / 「分数」）⇒ 量纲不明"
+                "（11-09 那次就是把 `total_return` 的分数当百分数读）；补法：写成 `+3142.54%%`"
+                " 或 `31.42538855（分数）`" % (r["line"], r["key"], r["num"]))
+            continue
+        if r["tier"] != 1:
+            continue
+        derived, src = None, ""
+        if end_v and start_v:
+            derived = (end_v / start_v - 1.0) * 100.0
+            src = "期末权益 %s ÷ 初始权益 %s − 1" % (f"{end_v:,.2f}", f"{start_v:,.2f}")
+        elif start_v and amount is not None:
+            derived = amount / start_v * 100.0
+            src = "收益金额 %s ÷ 本金 %s" % (f"{amount:,.2f}", f"{start_v:,.2f}")
+        if derived is None:
+            fails.append(
+                "B6c 第 %d 行「%s」= %g%s，但同文**既没有期末权益也没有收益金额** ⇒ 反推不了、"
+                "量纲无从核对（11-09 老板没法自己验的就是这个）；补法：加一行"
+                " `期末权益 X / 初始权益 Y`，或 `+X 元（本金 Y 元）`"
+                % (r["line"], r["key"], r["num"], r["unit"]))
+            continue
+        info["derived_pct"] = derived
+        if abs(derived) < 1e-9:
+            continue
+        ratio = r["num"] / derived
+        if _B6_RATIO_LO <= abs(ratio) <= _B6_RATIO_HI or \
+                1 / _B6_RATIO_HI <= abs(ratio) <= 1 / _B6_RATIO_LO:
+            fac = max(abs(ratio), 1.0 / abs(ratio))       # 报**倍数**（差 100 倍），不报比值 0.01
+            fails.append(
+                "B6b 第 %d 行「%s」= %g%s，但同文反推（%s）= %.4g%% ⇒ **差 %.0f 倍**"
+                "（量纲错：分数当百分数那一类，11-09 就是错 100 倍）；补法：改写成 `+%.2f%%`"
+                " 并核 `equity_curve.csv` 末值"
+                % (r["line"], r["key"], r["num"], r["unit"], src, derived, fac, derived))
+    return fails, info
+
+
 # ─────────────────────────── 判据自检（能红证明） ───────────────────────────
 _FREQ_DOC_OK = """# 假文档
 
@@ -575,13 +847,15 @@ _FREQ_DOC_OK = """# 假文档
 """.replace("{begin（由脚本生成） -->", MD_BEGIN + "（由脚本生成） -->")
 
 
-def self_test() -> tuple[bool, list[str]]:
-    """正例必须绿、负例必须红 —— 判据自己也得能被证伪。"""
+def self_test() -> tuple[bool, list[str], int]:
+    """正例必须绿、负例必须红 —— 判据自己也得能被证伪。返回 (通过, 失败清单, 例数)。"""
     import tempfile
     errs: list[str] = []
+    n = [0]                                  # 例数（2026-11-10 起打印，便于"例数只许增不许减"）
 
     def chk(ok: bool, msg: str, detail: str = "") -> None:
         # 第三个参数（2026-11-08 加）：失败时把实测值带上 —— 只说"红了"没法判是判据坏了还是夹具坏了
+        n[0] += 1
         if not ok:
             errs.append(msg + (f"　[实际] {detail}" if detail else ""))
 
@@ -768,7 +1042,71 @@ def self_test() -> tuple[bool, list[str]]:
         f_kj, i_kj = check_explainable(md_kj)
         chk(not f_kj, "B3/B4/B5 反误报：纯口径文档（无归因/无链/无阈值触发）必须绿",
             f"{f_kj} info={i_kj}")
-    return (not errs), errs
+
+        # ── B6（2026-11-10 加）：收益率量纲门 —— 11-09 那条"错 100 倍"的三种形态 + 两个正例 ────
+        # 真值：`total_return` = 31.42538855（分数）= +3142.54%；equity_curve 末值 3,242,538.86 / 初始 100,000。
+        md_b6_1109 = d / "b6_1109.md"                      # ← 任务书那句负例的**逐字形态**
+        md_b6_1109.write_text(
+            "# 加密重构 P-1 影响\n\n- `total_return`: 31.42538855\n- 总收益 +31.43% → 约 −10.4%\n",
+            encoding="utf-8")
+        f_09, _ = check_units(md_b6_1109)
+        chk(len([x for x in f_09 if x.startswith("B6")]) >= 2,
+            "B6 负例0（11-09 原错：`total_return` 31.42538855 被写成 总收益 +31.43%）⇒ 必须红 ≥2 条"
+            "（裸分数 B6a + 无锚 B6c）", str([x[:40] for x in f_09[:3]]))
+        md_b6a = d / "b6_bare.md"
+        md_b6a.write_text("# 交付\n\n- `total_return`: 31.42538855\n", encoding="utf-8")
+        f_a, i_a = check_units(md_b6a)
+        chk(any(x.startswith("B6a") for x in f_a),
+            "B6 负例1（裸分数无量纲）：`total_return: 31.42538855` ⇒ 必须 B6a 红", str(f_a[:1]))
+        md_b6c = d / "b6_nocheck.md"
+        md_b6c.write_text("# 交付\n\n- 总收益 +31.43%\n", encoding="utf-8")
+        f_c, i_c = check_units(md_b6c)
+        chk(any(x.startswith("B6c") for x in f_c),
+            "B6 负例2（11-09 原错：+31.43% 且无权益可反推）⇒ 必须 B6c 红",
+            f"{f_c[:1]} tier1={i_c.get('tier1')}")
+        md_b6b = d / "b6_x100.md"
+        md_b6b.write_text(
+            "# 交付\n\n- 总收益 +31.43%（期末权益 3,242,538.86 / 初始 100,000）\n", encoding="utf-8")
+        f_b, i_b = check_units(md_b6b)
+        chk(any(x.startswith("B6b") for x in f_b),
+            "B6 负例3（分数当百分数 + 有权益锚）：反推 3142.54% 却写 +31.43% ⇒ 必须 B6b 红（差 100 倍）",
+            f"{f_b[:1]} derived={i_b.get('derived_pct')}")
+        md_b6ok = d / "b6_ok.md"
+        md_b6ok.write_text(
+            "# 交付\n\n- 总收益 +3142.54%（期末权益 3,242,538.86 / 初始 100,000）\n", encoding="utf-8")
+        f_ok6, _ = check_units(md_b6ok)
+        chk(not f_ok6, "B6 正例1（任务书原文正例：+3142.54% + 期末/初始权益）⇒ 不红", str(f_ok6[:2]))
+        md_b6tab = d / "b6_table.md"
+        md_b6tab.write_text(
+            "# 交付\n\n| 总收益 | 夏普 |\n|--:|--:|\n| +3142.54% | 2.741 |\n\n"
+            "- 本金 100,000 元\n- 总收益金额 +3,142,538.86 元\n", encoding="utf-8")
+        f_t, i_t = check_units(md_b6tab)
+        chk(not f_t, "B6 正例2（真实主格式：`| 总收益 |` 表头 + 金额 + 本金）⇒ 不红",
+            f"{f_t[:2]} tier1={i_t.get('tier1')} amount={i_t.get('amount')}")
+        md_b6t2 = d / "b6_tier2.md"                          # 泛收益读数（不要求权益锚，只要求量纲）
+        md_b6t2.write_text("# 交付\n\n- 年化收益率 1.26（未标单位）\n", encoding="utf-8")
+        f_t2, _ = check_units(md_b6t2)
+        chk(any(x.startswith("B6a") for x in f_t2),
+            "B6 负例4（泛读数 `年化收益率 1.26` 无量纲）⇒ 必须 B6a 红", str(f_t2[:1]))
+        # ⑤ 结构钉死（2026-11-10 Lead 实测：`_b6_readings()` 里删了 `has_amount` 却仍在用它 ⇒
+        #    `--md` 直接 NameError 崩，而当时 29 例自检全 PASS）。这一例走**全文入口** `check_units()`：
+        #    ① 断言不抛异常；② 断言返回结构里每条读数都带 `has_amount` 键（字段被删/被改名 ⇒ 本例红）。
+        md_b6_struct = d / "b6_struct.md"
+        md_b6_struct.write_text(
+            "# 交付\n\n- 总收益：+3142.54%　+3,142,538.86 元（本金 100,000 元）\n"
+            "- 期末权益 3,242,538.86 / 初始权益 100,000\n", encoding="utf-8")
+        try:
+            f_st, i_st = check_units(md_b6_struct)
+            boom = ""
+        except Exception as e:                               # noqa: BLE001
+            f_st, i_st, boom = [], {}, repr(e)
+        rds = (i_st or {}).get("readings") or []
+        chk(not boom and bool(rds) and all("has_amount" in r for r in rds),
+            "B6 结构钉死：`check_units()` 全文入口**不抛异常**，且每条读数都带 `has_amount` 键",
+            f"异常={boom} 读数={rds}")
+        chk(not [x for x in f_st if x.startswith("B6")],
+            "B6 结构例兼正例：`+3142.54%` + 金额 + 本金 ⇒ 不红", str(f_st[:2]))
+    return (not errs), errs, n[0]
 
 
 # ─────────────────────────── 主流程 ───────────────────────────
@@ -792,12 +1130,14 @@ def main(argv: list) -> int:
         return None
 
     if "--self-test" in argv:
-        ok, errs = self_test()
+        ok, errs, n = self_test()
         for e in errs:
             print(f"  ✗ {e}")
-        print("判据自证：" + ("PASS" if ok else "FAIL"))
+        # 2026-11-10 起把**例数**打进末行：例数只许增不许减（判据被悄悄删掉时看得见）
+        print(f"判据自证：{n} 例 → " + ("PASS" if ok else "FAIL"))
         if as_json:
-            emit_verdict("交付口径体检", "PASS" if ok else "FAIL", errs, extra={"mode": "self-test"})
+            emit_verdict("交付口径体检", "PASS" if ok else "FAIL", errs,
+                         extra={"mode": "self-test", "cases": n})
         return 0 if ok else 1
 
     md_s, png_s = _val("--md"), _val("--png")
@@ -844,6 +1184,15 @@ def main(argv: list) -> int:
               + ("：" + "、".join(e_info["jargon2"]) if e_info.get("jargon2") else ""))
         print(f"【B5 读数自洽门】阈值触发读数 {e_info.get('threshold_hits', 0)} 处 / "
               f"止损线 {e_info.get('stop_pct')} / 中位 {e_info.get('median_pct')}")
+        # B6（2026-11-10 加）：收益率量纲 —— 11-09 "总收益 +31.43%" 实为 +3142.54%（错 100 倍）
+        u_fails, u_info = check_units(p)
+        all_fails += u_fails
+        detail["units"] = u_info
+        _end, _start, _amt = u_info.get("end"), u_info.get("start"), u_info.get("amount")
+        _drv = u_info.get("derived_pct")
+        print(f"【B6 收益率量纲门】收益读数 头条 {u_info.get('tier1', 0)} / 泛 {u_info.get('tier2', 0)}；"
+              f"权益锚 期末={_end} 初始={_start} 金额={_amt}"
+              f" ⇒ 反推 {'—' if _drv is None else format(_drv, '.4g') + '%'}")
 
     for f in all_fails:
         print(f"  ✗ {f}")
