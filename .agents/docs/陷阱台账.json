@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-11-08",
+ "seeded_at": "2026-11-10",
  "entries": {
   "0c3b3ffb5923": {
    "title": "已知陷阱（历史踩过，勿重蹈）",
@@ -3150,6 +3150,16 @@
    "judge": "scripts/v2/落地/ETF日更.py::--self-test ⑬/⑬b/⑬c（终值判据）+ ⑫c（default_end）",
    "review_due": "2027-03-06",
    "note": "盘中落的分时快照不许当终值：replay_bars ④ 要求目标日那根 15:30 后落盘；default_end 让盘中默认取上一交易日"
+  },
+  "c7dc246aa7cb": {
+   "title": "🚨 `import_log` 两粒度（symbol/unit）：任何「声明行数」聚合都必须按（dataset,freq,day,symbol）取 **symbol 明细**，unit 汇总行会把声明行数翻倍（2026-1",
+   "line": 3164,
+   "kind": "header",
+   "status": "FIXED",
+   "carrier": "scripts\\v2\\质检\\内容指纹.py::_declared_rows（探列后优先取 granularity='symbol' 明细之和）+ _selftest_declared_unit_no_double / 分域守卫 checked_zero_domains",
+   "judge": "内容指纹",
+   "review_due": "2027-03-10",
+   "note": "2026-11-10 修：unit 汇总行（symbol=''）被当成第 523 个标的再累加 ⇒ 声明恒 2 倍 ⇒ crypto 全判未定稿、checked=0（--domain all 仍假绿）。残留未收口：_unsettled 仍按行状态读（含 unit 行）＝DEF-20261110-03；重建路径 DELETE+无条件 INSERT 当前 digest ＝DEF-20261110-02。"
   }
  }
 }
