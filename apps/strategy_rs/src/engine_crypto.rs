@@ -158,6 +158,11 @@ pub struct CryptoCfg {
     /// 这是老板 2026-10-31「场口」口径的机器表达（场口 = **保证金占用**上限，默认 100%）。
     /// 缺省 `None` = 不拦。
     pub max_margin_ratio: Option<f64>,
+    /// **关掉「保证金 ≥ 维持保证金」这道校验**（`--no-margin-check`，DEF-20261109-03）。
+    ///
+    /// 缺省 `false` = **校验开启**（那是 bug 修复，不是可选功能）；`true` 只用于
+    /// "重跑历史口径做对照"。见 [`apply_order_rules`] 的第三道校验。
+    pub no_margin_check: bool,
     /// **逐标的杠杆档位表**（P0-2；JSON，生成器 `scripts\v2\落地\加密杠杆与下单规则.py`）。
     ///
     /// 给了就按符号校验「该杠杆 + 该名义额真实能不能下」；未覆盖的符号**如实点名**
@@ -253,6 +258,8 @@ impl Default for CryptoCfg {
             liq_partial_buffer: 0.05,
             max_gross_ratio: None,
             max_margin_ratio: None,
+            // DEF-20261109-03：缺省 false = 「保证金 ≥ 维持保证金」校验**开启**
+            no_margin_check: false,
             leverage_brackets: None,
             symbol_filters: None,
             liq_trigger: rules::LiqTrigger::Extreme,
@@ -593,6 +600,25 @@ pub struct RulesCtx {
     pub min_notional_blocked: Vec<String>,
     /// 目标名义/权益、保证金/权益的样本（P0-3 回显；只留聚合 + top5，不逐笔膨胀）
     pub sizing: SizingStats,
+    /// **维持保证金表**（逐符号档位；来自 `--maint-tiers` 装进 `pf.tiers_by_symbol` 的那份，
+    /// 在 `run()` 里复制进来）。用途：开仓前算 `maintenance_margin_progressive(名义额)`，
+    /// 与初始保证金 `名义额 / 杠杆` 比较 —— 见 `apply_order_rules` 第三道校验。
+    ///
+    /// 🔴 **为什么现在才有它**（DEF-20261109-03，2026-11-09 老板：「这明显是个逻辑bug呀」）：
+    /// 原校验只查"首档杠杆上限"与"该杠杆档的 notional cap"，**从不比较维持保证金与初始保证金**。
+    /// 而逐仓下强平条件是「仓位权益 ≤ mmr × 名义额」，入场瞬间未实现盈亏 = 0 ⇒
+    /// **只要 `mmr ≥ 1/杠杆`，开仓那一刻就已经可被强平**。实测 R5E（5x）9 笔 lb 强平里
+    /// **4 笔**属于这一类（mmr 26.281~32.877% > 20%），而同样 5 笔在 3x 下都是赚钱的正常平仓。
+    pub maint_tiers: BTreeMap<String, Vec<MaintenanceTier>>,
+    /// **保证金不足（开仓即强平）** 的拒单点名 —— **独立一桶**。
+    ///
+    /// 🔴 不许并进 `lever_rejects`：缺陷单 DEF-20261109-02 已指出那张桶把
+    /// "首档杠杆超限"与"名义额超该档 cap"两类混在一起（A/B 混桶），再塞第三类
+    /// 会让 `leverage_caps.rejects_n` 彻底不可解释。
+    pub margin_short_rejects: Vec<String>,
+    /// **关闭第三道校验**（`--no-margin-check`）—— 只给"重跑历史口径做对照"用，
+    /// **缺省 false = 校验开启**（这是 bug 修复，不是可选功能；开关存在只为可证伪）。
+    pub no_margin_check: bool,
 }
 
 /// 定仓口径的**生效证据**（P0-3）：消费侧要能回答"这档到底是几倍"。
@@ -1202,6 +1228,11 @@ pub struct CryptoSummary {
     pub leverage_caps_uncovered: Vec<String>,
     /// 杠杆档位/下单过滤器引起的**拒单条数**与拒单原因（前 20 条，逐条点名）。
     pub leverage_cap_rejects_n: usize,
+    /// **保证金不足（开仓即强平）** 的拒单条数与前 20 条点名（DEF-20261109-03）。
+    /// 与 `leverage_cap_rejects_n` **分开两桶**：前者是"档位/过滤器"，本项是
+    /// "初始保证金 < 维持保证金"（见 `apply_order_rules` 第三道校验）。
+    pub margin_short_n: usize,
+    pub margin_short_samples: Vec<String>,
     pub order_filter_rejects_n: usize,
     pub rule_rejects_sample: Vec<String>,
     pub order_filters_used: usize,
@@ -2041,7 +2072,15 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     // ---------- 逐标的杠杆档位（P0-2）与下单过滤器（P1-2）----------
     // 两个表都**显式给才生效**（缺省 None ⇒ 一个字段都不动，既有 run 逐位不变）：
     // 杠杆档位若自动启用，会改变既有 run 的拒单/成交集合 —— 那是未批准的改口径。
-    let mut rules = RulesCtx::default();
+    // **第三道校验**（保证金 ≥ 维持保证金，DEF-20261109-03）需要的两样东西：
+    //  · 逐符号维持保证金档位（上面已按 `--maint-tiers` 装进 `pf.tiers_by_symbol`；
+    //    表为空 ⇒ 校验自然跳过，与"未覆盖 ≠ 拒单"的既有口径一致）；
+    //  · 对照开关（`--no-margin-check`；缺省 false = 校验开启）。
+    let mut rules = RulesCtx {
+        maint_tiers: pf.tiers_by_symbol.clone(),
+        no_margin_check: cfg.no_margin_check,
+        ..Default::default()
+    };
     if let Some(path) = &cfg.leverage_brackets {
         let b = load_leverage_brackets(path)?;
         for w in &b.warns {
@@ -2521,6 +2560,14 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         }),
         leverage_caps_uncovered: rules.lever_uncovered.clone(),
         leverage_cap_rejects_n: rules.lever_rejects.len(),
+        // 第三道校验的拒单（DEF-20261109-03）：独立一桶，绝不并进 lever_rejects
+        margin_short_n: rules.margin_short_rejects.len(),
+        margin_short_samples: rules
+            .margin_short_rejects
+            .iter()
+            .take(20)
+            .cloned()
+            .collect(),
         order_filter_rejects_n: rules.filter_rejects.len(),
         rule_rejects_sample: rules
             .lever_rejects
@@ -3098,6 +3145,46 @@ fn apply_order_rules(
             );
             rules.lever_rejects.push(msg.clone());
             return Err(format!("杠杆档位拒单：{msg}"));
+        }
+    }
+    // ─────────────────────────────────────────────────────────────────────────────
+    // 第三道：**初始保证金 ≥ 维持保证金**（DEF-20261109-03，2026-11-09 老板拍板「这明显是个
+    // 逻辑bug呀。这个肯定要修，优先修」）
+    //
+    // 为什么必须有：逐仓下强平条件 = 「仓位权益 ≤ `mmr × 名义额`」。入场瞬间未实现盈亏 = 0
+    // ⇒ 仓位权益 = 初始保证金 = `名义额 / 杠杆` ⇒ **`mmr ≥ 1/杠杆` 时开仓即已可被强平**。
+    // 前两道校验（首档杠杆上限 / 该档 notional cap）都不回答这件事：档位表只保证"这个杠杆
+    // 配这个名义额在交易所的**档位**内"，而 mmr 是**随名义额累进上升**的第三个维度。
+    // 实测（R5E 5x 全周期）：9 笔 lb 强平里 4 笔 mmr 26.281~32.877% > 20%，其中 3 笔的
+    // 理论强平跌幅为负（强平线在入场价**上方**）；同样 5 笔在 3x 下全是赚钱的正常平仓。
+    //
+    // 口径三条（改之前先读）：
+    //  ① 必须用**累进式** `maintenance_margin_progressive`（2026-10-15 D-MMR 认定的交易所
+    //     当前口径）；**不要**用跳变式 `maintenance_margin_tiered`。
+    //  ② 超末档 ⇒ `Err` 时**本校验跳过**（不新增一类拒单）：那种名义额在强平价计算处
+    //     本来就会 Err，本单只补"保证金不够"这一条，不动既有的超末档语义。
+    //  ③ 该标的档位表**未覆盖** ⇒ 跳过（与 `tiers_uncovered` 的口径一致：未检测 ≠ 合规 ≠ 拒单）。
+    if !rules.no_margin_check
+        && lev > 0.0
+        && let Some(tiers) = rules.maint_tiers.get(code)
+        && !tiers.is_empty()
+        && let Ok(mm) = rules::maintenance_margin_progressive(size * px, tiers)
+    {
+        let notional = size * px;
+        let init_margin = notional / lev;
+        if mm + 1e-9 >= init_margin {
+            let mmr_pct = if notional > 0.0 {
+                mm / notional * 100.0
+            } else {
+                0.0
+            };
+            let msg = format!(
+                "{code}: 名义 {notional:.2} / 杠杆 {lev}x ⇒ 初始保证金 {init_margin:.2} \
+                 < 维持保证金 {mm:.2}（mmr {mmr_pct:.3}%，≥ 1/杠杆 = {:.3}%）⇒ 开仓即强平",
+                100.0 / lev
+            );
+            rules.margin_short_rejects.push(msg.clone());
+            return Err(format!("保证金不足拒单：{msg}"));
         }
     }
     Ok((size, px))
@@ -4096,6 +4183,8 @@ mod tests {
             liq_partial_buffer: 0.05,
             max_gross_ratio: None,
             max_margin_ratio: None,
+            // DEF-20261109-03：缺省 false = 「保证金 ≥ 维持保证金」校验**开启**
+            no_margin_check: false,
             leverage_brackets: None,
             symbol_filters: None,
             liq_trigger: rules::LiqTrigger::Extreme,
@@ -7563,6 +7652,12 @@ mod tests {
             c.leverage = 100.0;
             c.liq_fee_rate = 0.0125;
             c.liq_partial = partial;
+            // 🔴 **DEF-20261109-03 的必然结果**：本用例刻意构造"开仓即已在维持保证金之上"的仓位
+            //    （名义 10,000 / 100x ⇒ 初始保证金 100 < 维持保证金 432），那正是新校验要拦的形态。
+            //    ⇒ 修好后这种仓位**开不出来**，部分强平的三条 regime 就无从观测。
+            //    这里显式走对照开关（只为构造夹具，**不是**说生产该关它）；不这么做就得
+            //    放弃"跨档位可自愈 / 平档位不可自愈"这组判据，那才是真损失。
+            c.no_margin_check = true;
             c.maint_tiers = if with_tiers {
                 Some(tiers.clone())
             } else {
@@ -8644,5 +8739,136 @@ mod tests {
             fp_a.matches("\nT|").count() + usize::from(fp_a.starts_with("T|")) == 3,
             "本夹具必须让两笔都成交（3 笔成交 = 开 + 平 + 反手开）：\n{fp_a}"
         );
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // DEF-20261109-03：**初始保证金 ≥ 维持保证金**（开仓即强平）—— 第三道校验
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// 判据①（任务书给的数）：**名义 136.3 万 / 5x / mmr 26.281% ⇒ 必须拒单**。
+    ///
+    /// 口径复刻实测那批（PYTHUSDT 2026-02-05，见 `方向1_逐笔.csv`）：
+    /// * 权益 140 万、`frac=0.1947`、杠杆 5x ⇒ 名义 **1,362,900**、初始保证金 **272,580**；
+    /// * 维持保证金（累进式，单档 26.281%）= **358,152** > 272,580 ⇒ **开仓即强平**。
+    ///
+    /// 关键：本用例**不装杠杆档位表**（`leverage_brackets=None`）⇒ 拒单只可能来自第三道校验，
+    /// 不是 DEF-20261109-02 说的"名义额超该档 cap"。
+    ///
+    /// 同时验证对照开关：`no_margin_check=true` ⇒ 同一笔**能开出来**（证明拦它的是这条校验）。
+    #[test]
+    fn margin_check_rejects_open_when_mmr_exceeds_inverse_leverage() {
+        let path = tmp_json(
+            "mmr_short",
+            r#"{"symbols":{"BTCUSDT":{"liq_fee_rate":0.0125,"tiers":[
+                 {"notional_cap":1000000000000.0,"maintenance_rate":0.26281,
+                  "cumulative_maintenance_amount":0.0}]}}}"#,
+        );
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.1947,5"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, frac, leverage", &dec);
+
+        let mut c = cfg();
+        c.capital = 1_400_000.0;
+        c.maint_tiers = Some(path.clone());
+
+        // ── 5x：必须拒单，且进**独立桶**（不是 lever_rejects）──
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let s = run(&store, &c).expect("run");
+        assert_eq!(
+            s.trades.len(),
+            0,
+            "5x + mmr 26.281% ⇒ 初始保证金 < 维持保证金，不该成交：{:?}",
+            s.trades
+        );
+        assert_eq!(
+            s.margin_short_n, 1,
+            "必须进独立桶 margin_short：{:?}",
+            s.rejects
+        );
+        assert_eq!(
+            s.leverage_cap_rejects_n, 0,
+            "本条不许落进 lever_rejects（那是 DEF-20261109-02 的 A/B 混桶）"
+        );
+        let msg = s.margin_short_samples.first().expect("必须有拒单样本点名");
+        assert!(
+            msg.contains("开仓即强平") && msg.contains("26.281") && msg.contains("5x"),
+            "拒单原因必须点名 杠杆 / mmr / 结论：{msg}"
+        );
+
+        // ── 对照开关：关掉校验 ⇒ 同一笔能开出来（证明拦它的就是这条校验）──
+        let mut c2 = c.clone();
+        c2.no_margin_check = true;
+        let s2 = run(&store, &c2).expect("run");
+        assert!(
+            s2.trades.iter().any(|t| t.action == "open"),
+            "关掉校验后必须能开仓（否则本用例没有鉴别力）：{:?}",
+            s2.trades
+        );
+        assert_eq!(s2.margin_short_n, 0, "关掉校验时不许再记这条拒单");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 判据①后半：**同一名义额改 3x（保证金 45.4 万 > 维持 35.8 万）⇒ 必须放行成交**。
+    ///
+    /// 这条是"别把校验写过头"的反向判据：5x 该拒、3x 必须成 —— 差别只在保证金够不够。
+    #[test]
+    fn margin_check_allows_same_notional_at_3x_when_margin_covers_maintenance() {
+        let path = tmp_json(
+            "mmr_ok3x",
+            r#"{"symbols":{"BTCUSDT":{"liq_fee_rate":0.0125,"tiers":[
+                 {"notional_cap":1000000000000.0,"maintenance_rate":0.26281,
+                  "cumulative_maintenance_amount":0.0}]}}}"#,
+        );
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        // 同一名义 1,362,900：3x ⇒ frac=0.3245（保证金 454,300 > 维持 358,152）⇒ 放行
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.3245,3"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, frac, leverage", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 1_400_000.0;
+        c.maint_tiers = Some(path.clone());
+        let s = run(&store, &c).expect("run");
+        assert_eq!(
+            s.trades.len(),
+            1,
+            "3x 下保证金 454,300 > 维持 358,152 ⇒ 必须成交（校验不许写过头）：{:?}",
+            s.rejects
+        );
+        assert_eq!(s.margin_short_n, 0, "3x 不该触发这条拒单：{:?}", s.rejects);
+        assert_eq!(s.liquidations, 0, "3x 下开仓即强平不该发生");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 判据补充：**没装维持保证金表 ⇒ 这条校验一次都不生效**（未覆盖 ≠ 拒单）。
+    ///
+    /// 这是"不许把它变成隐性全局闸"的守门：存量 run 里没有 `--maint-tiers` 的那部分
+    /// 必须与改动前**逐位相同**（以此为据，历史读数才敢继续引用）。
+    #[test]
+    fn margin_check_inactive_without_maint_tiers_table() {
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.1947,5"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, frac, leverage", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 1_400_000.0;
+        c.maint_tiers = None; // 没表
+        let s = run(&store, &c).expect("run");
+        assert_eq!(
+            s.trades.len(),
+            1,
+            "没表 ⇒ 校验不启用，照常成交：{:?}",
+            s.rejects
+        );
+        assert_eq!(s.margin_short_n, 0);
     }
 }

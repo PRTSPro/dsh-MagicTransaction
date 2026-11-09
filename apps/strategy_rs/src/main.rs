@@ -106,6 +106,9 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
                   `costs.maint_tiers.symbols_uncovered` 里**点名**（不静默）；缺省不传 ⇒
                   管线自动带该文件（payload 键 maint_tiers 可覆盖，置空串关闭）。
   --no-liquidation 关闭强平检查（对拍用：无约束场景不该被强平打断）
+  --no-margin-check 关闭「保证金 ≥ 维持保证金」校验（**只为重跑历史口径做对照**；
+                  缺省**不关** = 开仓前若 维持保证金 ≥ 初始保证金 就拒单，
+                  reason 前缀「保证金不足拒单」，进独立桶 crypto.margin_short）
   --max-gross-ratio R  **账户级总敞口上限**（2026-11-02 交易口径统一 P3）：
                   `(Σ现有名义 + 本笔) ÷ 净值 ≤ R`，超限**拒单**（reason 前缀 R_GROSS）。
                   与实盘 risk.max_gross_ratio **同轴同义**（实盘生产档 1.60）。
@@ -387,6 +390,13 @@ struct BacktestArgs {
     /// 加密：**账户级保证金占用上限**（P3，`--max-margin-ratio`）：`Σ保证金 ÷ 权益 ≤ 该值`。
     /// 老板 2026-10-31「场口」口径的机器表达（场口 = 保证金占用上限，默认 100%）。
     max_margin_ratio: Option<f64>,
+    /// 加密：**关掉"保证金 ≥ 维持保证金"这道校验**（`--no-margin-check`，DEF-20261109-03）。
+    ///
+    /// 缺省 **false = 校验开启**（这是 bug 修复，不是可选功能）：开仓前若
+    /// `维持保证金(mmr×名义额) ≥ 初始保证金(名义额/杠杆)` ⇒ 拒单（reason 前缀
+    /// `保证金不足拒单`，进独立桶 `crypto.margin_short`，**不并入** `leverage_caps`）。
+    /// 本开关只为"重跑历史口径做对照"存在 —— **不许把它设成缺省**。
+    no_margin_check: bool,
     /// 加密：**逐标的杠杆档位表**（P0-2；JSON）
     leverage_brackets: String,
     /// 加密：**逐标的下单过滤器**（P1-2；step/tick/minNotional，JSON）
@@ -557,6 +567,7 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         liq_partial_buffer: 0.05,
         max_gross_ratio: None,
         max_margin_ratio: None,
+        no_margin_check: false,
         leverage_brackets: String::new(),
         symbol_filters: String::new(),
         liq_trigger: sim_core::crypto::LiqTrigger::Extreme,
@@ -900,6 +911,10 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             }
             "--liq-partial" => {
                 a.liq_partial = true;
+            }
+            // DEF-20261109-03：关掉"保证金 ≥ 维持保证金"校验（**只为对照**，缺省不关）
+            "--no-margin-check" => {
+                a.no_margin_check = true;
             }
             "--liq-partial-buffer" => {
                 let v = take(&mut i, "--liq-partial-buffer")?;
@@ -1565,6 +1580,16 @@ static FLAG_SPECS: &[FlagSpec] = &[
         probe: Some("0.05"),
         pre: &["--liq-partial"],
         note: "",
+    },
+    FlagSpec {
+        name: "--no-margin-check",
+        names: &["--no-margin-check"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: None,
+        pre: &[],
+        note: "（只用于重跑历史口径做对照；缺省 = 校验开启）",
     },
     // ⚠️ 2026-11-02 已移除（只保留"认识它并给出人话报错"的能力）：见 `parse_backtest` 的同名臂。
     //    保留在矩阵里是为了让"旗标 → 引擎接线"的对拍仍然逐条可见（否则它会变成幽灵参数）。
@@ -2302,6 +2327,8 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         liq_partial_buffer: a.liq_partial_buffer,
         max_gross_ratio: a.max_gross_ratio,
         max_margin_ratio: a.max_margin_ratio,
+        // DEF-20261109-03：缺省 false = "保证金 ≥ 维持保证金"校验**开启**
+        no_margin_check: a.no_margin_check,
         leverage_brackets: if a.leverage_brackets.is_empty() {
             None
         } else {
@@ -2805,6 +2832,21 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 "symbols_uncovered": s.leverage_caps_uncovered.clone(),
                 "rejects_n": s.leverage_cap_rejects_n as u64,
                 "rejects_sample": s.rule_rejects_sample.clone(),
+            },
+            // 🔴 **第三道：保证金 ≥ 维持保证金**（DEF-20261109-03，2026-11-09 老板：「这明显是个
+            //    逻辑bug呀。这个肯定要修，优先修」）。
+            //
+            //    为什么单独一桶：`leverage_caps.rejects_n` 已被缺陷单 DEF-20261109-02 指出是
+            //    A（首档杠杆超限）/ B（名义额超该档 cap）混桶 —— 再塞第三类就没人能解释了。
+            //
+            //    口径：`n` = 因「初始保证金 < 维持保证金（开仓即强平）」被拒的开仓决策条数；
+            //    `samples` 前 20 条逐条点名（符号 / 名义 / 杠杆 / 两个保证金 / mmr）。
+            //    ⚠️ `enabled=false`（`--no-margin-check`）= **对照口径，不是推荐口径**。
+            "margin_short": {
+                "enabled": !cfg.no_margin_check,
+                "rule": "初始保证金(名义额/杠杆) ≥ 维持保证金(mmr×名义额, 累进式) ⇒ 拒单（开仓即强平）",
+                "n": s.margin_short_n as u64,
+                "samples": s.margin_short_samples.clone(),
             },
             // 🔴 **P1-2 下单过滤器**（step / tick / minNotional）：取整与拒单证据。
             "order_filters": {
@@ -3780,6 +3822,11 @@ mod fmt {
                 // 总名义÷净值、Σ保证金÷净值都以"交易所杠杆/逐仓保证金"为前提，A股/期货没有这两个量。
                 "--max-gross-ratio|C",
                 "--max-margin-ratio|C",
+                // DEF-20261109-03（2026-11-09）：加密专属对照开关 —— 「保证金 ≥ 维持保证金」校验的
+                // 关闭位。加到冻结指纹**是因为要显式问一句**："它凭什么是加密专属？"
+                // 答：维持保证金表（`--maint-tiers`）只有加密域有，A 股/期货没有这个概念，
+                // 所以只能在加密域有意义（喂给别的域 = bad_args，由表驱动守卫保证）。
+                "--no-margin-check|C",
                 "--specs|F",
                 "--slippage-ticks|F",
                 "--no-roll|F",
@@ -3815,7 +3862,9 @@ mod fmt {
                 "支持矩阵与冻结指纹不符 ——\n  表里新增/改动：{added:?}\n  指纹里有而表里没有：{removed:?}\n\
                  （真要改支持面 ⇒ 同时改 `FLAG_SPECS` 与 `FROZEN`，并在缺陷单/文档里说明理由）"
             );
-            assert_eq!(want.len(), 58, "冻结矩阵条目数变了");
+            // 2026-11-09 DEF-20261109-03：58 → 59（新增 `--no-margin-check|C`，加密专属对照开关；
+            // 理由见上面 FROZEN 里该条的注释 —— 维持保证金表只有加密域有）
+            assert_eq!(want.len(), 59, "冻结矩阵条目数变了");
         }
 
         /// **反漂移判据（另一半）**：解析层 match 臂里出现的每个 `--flag` 字面量都必须
