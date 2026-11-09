@@ -43,8 +43,25 @@ r"""内容指纹（Q5/Q10 落地，2026-10-04）
   ② **定稿判据升级为「数据面自证」**：除 partial 外，还要求「现算行数 >= import_log 声明行数
      （按 symbol 取最新、只认 ok）」；不足即视为未定稿，**不进基线**（防止再产生 premature 基线）。
   ③ **假绿守卫**：`checked == 0`（一条都没比对）直接判红 —— 否则「检查了 0 条」也会打印「无变化」。
+      🔴 **2026-11-10 加（分域档）**：上面这条只看**合计** checked ⇒ 一个域真比了、另一个域
+      `checked=0`，整轮照样判绿（实测 `--days 5 --no-write`：biz 25 条 / crypto **0 条** ⇒ `ok=true`、
+      门禁 PASS）。现口径 = **逐域** `checked > 0`，否则**点名**判红（`zero_checked_domains`）；
+      `underfilled` 也从"只报个数"改成**具名清单**（`key / 日` 逐个列出）——
+      「被跳过的东西」必须能被看见，否则"跳过"就是"不检查"的同义词。
 
 `grown` 条目默认**不写回**（与 `changed` 同：保持可见）；确认是补齐后用 `--accept-grown` 一次性接受。
+
+🔴 **2026-11-10 修订（"crypto 域一条都没比对"的根因）**：上面 ② 里的「import_log 声明行数」
+**有两种粒度**（P4.3 起；口径正本 = `加密质检.py::c6b_ledger_hierarchy`）：
+`granularity='symbol'` = 逐标的明细（`symbol` 非空），`granularity='unit'` = **每个
+(dataset, freq, 日) 一行的入库事务汇总**（`symbol` 为空、`rows` = 明细 `rows` 之和）。
+旧 `_declared_rows` 只按 `(dataset, freq, trade_date, symbol)` 去重 ⇒ 汇总行被当成
+「多出来的一个标的」再加一遍 ⇒ **声明恒为实际值的 2 倍** ⇒ crypto 六键 × 5 日**全部**
+被判"未定稿" ⇒ `checked=0`（假绿）。实测 `kline/15m` 2026-11-05：明细 522 × 96 = **50,112**
+（= 湖内实际 50,112）、unit 行也是 **50,112** ⇒ 旧算法得 **100,224**。
+现口径 = **优先明细行、该键没有明细行才回退 unit 行**（同一份健康账本两者相等 ——
+C6b 钉的就是这条不变量）。⚠️ 本改动不改 `digest_of`/聚合式 ⇒ **不 bump FP_VER**
+（它只影响"哪天算定稿"，不影响指纹本身）。
 
 **边界**：本脚本是**写方**，按硬约束 4 不得与对应域的日更/构建并发
 （biz 与 build-biz 互斥；crypto 与 加密日更.py 互斥）。
@@ -176,8 +193,8 @@ def _selftest_write_path(dom_days=(date(2026, 1, 5),)):
             "specs": {"k1": "SELECT 1, 1, 0, 0, 0, 0"},
             "days_sql": "SELECT DATE '2026-01-05'",
         }
-        cur, vb, dup, _sk, _un = process(con, dom, list(dom_days), ["k1"],
-                                         "fingerprint_log", no_write=False)
+        cur, vb, dup, _sk, _un, _ud = process(con, dom, list(dom_days), ["k1"],
+                                              "fingerprint_log", no_write=False)
         if len(cur) != len(dom_days):
             return "写路径冒烟: 条数不符 %d != %d" % (len(cur), len(dom_days))
         if vb or dup:
@@ -192,18 +209,177 @@ def _selftest_write_path(dom_days=(date(2026, 1, 5),)):
         con.close()
 
 
+def _selftest_gap_heal():
+    """🔴 2026-11-10 加：**缺口补扫的真跑路径冒烟**（内存库，不连 lake、不碰真账本）。
+
+    构造：账本只到 D1；日期源有 D1/D2/D3/D4（含周末跳空）；本次只请求最近 1 天 = D4。
+    期望：D2、D3 被补进窗口 ⇒ 账本 4 份，且**必须打印补扫说明**（盲区要能被看见，不是偷偷补）。
+    若补扫被删/失效 ⇒ 账本只剩 D1+D4（2 份）。
+    返回 `None` = 通过；返回字符串 = 失败原因（与 `_selftest_write_path` 同口径）。
+    """
+    import contextlib
+    import io
+    from types import SimpleNamespace
+    import duckdb as _dd
+    q = chr(39)
+    con = _dd.connect()
+    try:
+        con.execute("CREATE TABLE days (d DATE)")
+        for s in ("2026-05-01", "2026-05-02", "2026-05-03", "2026-05-06"):
+            con.execute("INSERT INTO days VALUES (DATE " + q + s + q + ")")
+        con.execute("CREATE TABLE fingerprint_log (freq VARCHAR, trade_date DATE, n_rows BIGINT, "
+                    "digest VARCHAR, computed_at TIMESTAMP)")
+        con.execute("INSERT INTO fingerprint_log VALUES (" + q + "k1" + q + ", DATE " + q
+                    + "2026-05-01" + q + ", 1, " + q + "old1" + q + ", TIMESTAMP " + q
+                    + "2026-05-01 00:00:00" + q + ")")
+        DOMAINS["_gap_smoke"] = {"lake": "_gap_smoke", "table": "fingerprint_log",
+                                 "specs": {"k1": "SELECT 1, 0, 0, 0, 0.0, 0.0"},
+                                 "days_sql": "SELECT d FROM days ORDER BY d DESC",
+                                 "days_note": "内存夹具"}
+        a = SimpleNamespace(no_write=False, all=False, days=1, chunk=200, rebaseline=False,
+                            why="", accept_grown=False, accept_changed=False)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            r = run_domain(con, "_gap_smoke", a, quiet=True)
+        said = buf.getvalue()
+        got = con.execute("SELECT count(*), max(trade_date) FROM fingerprint_log").fetchone()
+        if r is None:
+            return "缺口补扫冒烟: run_domain 返回 None（%s）" % said.strip()[:120]
+        if int(got[0]) != 4 or str(got[1]) != "2026-05-06":
+            return ("缺口补扫冒烟: 账本 %s 行 / 截至 %s（应 4 行 / 2026-05-06 —— "
+                    "中间两天被漏扫 = 检测盲区）" % (got[0], got[1]))
+        if "缺口补扫" not in said:
+            return "缺口补扫冒烟: 补了但不打印说明（盲区没被看见）：%r" % said[:120]
+        return None
+    except Exception as e:                                       # noqa: BLE001
+        return "缺口补扫冒烟: %s: %s" % (type(e).__name__, e)
+    finally:
+        DOMAINS.pop("_gap_smoke", None)
+        con.close()
+
+
+def zero_checked_domains(results):
+    """**分域假绿守卫**：返回「本次一条都没比对」的域名清单（按传入顺序）。
+
+    🔴 2026-11-10 起因（crypto 域假绿）：原守卫只判**合计** `checked == 0`。
+    实测 `--days 5 --no-write`：biz 25 条、crypto **0 条**（30 条全被判未定稿）⇒
+    合计 25 > 0 ⇒ `ok=true`、门禁 PASS ⇒ **crypto 那半是瞎的却全程绿灯**。
+    辩护："合计有比对"不能替某个域背书 —— **每个进了本次运行的域都必须自己比过至少一条**。
+
+    抽成纯函数是为了让判据能被验牙（`self_test` 里给 "某域 checked=0" 的夹具 ⇒ 必须点名）。
+    ⚠️ 这里是**变严**（不放宽任何既有判据）：它只把原本会静默通过的形态改成显式判红。
+    """
+    return [r["domain"] for r in (results or []) if len(r.get("cur") or []) == 0]
+
+
+def _selftest_declared_unit_no_double():
+    """🔴 2026-11-10 加：**账本两种粒度不许重复计数**（本次 crypto 假绿的根因回归）。
+
+    夹具（内存库，不连 lake、不碰真账本）：同一 (dataset='kline', freq='15m', 日) 上
+      · 2 条 `granularity='symbol'` 明细：各 96 行（合计 192 = 湖内实际行数）；
+      · 1 条 `granularity='unit'` 汇总：192 行（C6b 不变量：unit == 明细之和）。
+    期望：声明 = **192** ⇒ 不判未定稿 ⇒ `checked == 1`（1 键 × 1 日）。
+    若 `_declared_rows` 退化成"把 unit 行也当明细累加"（2026-11-10 之前的实况）⇒ 声明 384 >
+    实际 192 ⇒ 该条被判未定稿 ⇒ `checked == 0` ⇒ 本用例必红。
+    """
+    import duckdb as _dd
+    from types import SimpleNamespace
+    con = _dd.connect()
+    try:
+        con.execute("CREATE TABLE k (d DATE, vol DOUBLE, close DOUBLE)")
+        con.execute("INSERT INTO k SELECT DATE '2026-05-01', 1.0, 10.0 FROM range(192)")
+        con.execute("CREATE TABLE fingerprint_log (freq VARCHAR, trade_date DATE, n_rows BIGINT, "
+                    "digest VARCHAR, computed_at TIMESTAMP)")
+        con.execute("CREATE TABLE import_log (dataset VARCHAR, symbol VARCHAR, freq VARCHAR, "
+                    "trade_date DATE, rows BIGINT, status VARCHAR, created_at TIMESTAMP, "
+                    "granularity VARCHAR)")
+        con.execute(
+            "INSERT INTO import_log VALUES "
+            "('kline','A','15m', DATE '2026-05-01',  96, 'ok', TIMESTAMP '2026-05-02 01:00:00', 'symbol'),"
+            "('kline','B','15m', DATE '2026-05-01',  96, 'ok', TIMESTAMP '2026-05-02 01:00:00', 'symbol'),"
+            "('kline','', '15m', DATE '2026-05-01', 192, 'ok', TIMESTAMP '2026-05-02 01:00:01', 'unit')")
+        dom = _fixture_dom("kline", "15m")
+        day = date(2026, 5, 1)
+        dec = _declared_rows(con, dom, [day]).get(("kline", "15m", day))
+        if dec != 192:
+            return ("账本粒度夹具: 声明行数 = %s（应 192 —— unit 汇总行被当成第 3 个标的重复累加；"
+                    "这会让全域被判未定稿、checked=0 假绿）" % dec)
+        a = SimpleNamespace(no_write=True, all=False, days=1, chunk=200, rebaseline=False,
+                            why="", accept_grown=False, accept_changed=False)
+        r = run_domain(con, "_gran_smoke", a, quiet=True)
+        if not r or len(r["cur"]) != 1 or r.get("underfilled"):
+            return ("账本粒度夹具: checked=%s underfilled=%s（应 checked=1 / underfilled=0 —— "
+                    "1 键 × 1 日）"
+                    % (len(r["cur"]) if r else "None", r.get("underfilled") if r else "None"))
+        # 第二半：**真·未长齐**仍要被拦住（证明这道闸没被"修"成永远不拦）。
+        con.execute("DELETE FROM import_log WHERE granularity='symbol'")
+        con.execute("INSERT INTO import_log VALUES "
+                    "('kline','A','15m', DATE '2026-05-01', 100, 'ok', TIMESTAMP '2026-05-02 01:00:00', 'symbol'),"
+                    "('kline','B','15m', DATE '2026-05-01', 100, 'ok', TIMESTAMP '2026-05-02 01:00:00', 'symbol')")
+        r2 = run_domain(con, "_gran_smoke", a, quiet=True)
+        if not r2 or len(r2["cur"]) != 0 or r2.get("underfilled") != 1:
+            return ("账本粒度夹具: 真·未长齐（声明 200 > 实际 192）未拦住 —— "
+                    "checked=%s underfilled=%s（应 checked=0 / underfilled=1）"
+                    % (len(r2["cur"]) if r2 else "None",
+                       r2.get("underfilled") if r2 else "None"))
+        if r2.get("under_detail")[0].get("declared") != 200:
+            return ("账本粒度夹具: 未定稿具名清单缺声明数详情：%r" % (r2.get("under_detail")[:1],))
+        # 第三半：某域 checked=0 ⇒ **分域守卫必须点名**（合计不为 0 也不许替它背书）。
+        if zero_checked_domains([{"domain": "biz", "cur": [1]}, r2]) != ["_gran_smoke"]:
+            return "账本粒度夹具: 分域假绿守卫没点名 checked=0 的域"
+        if zero_checked_domains([{"domain": "biz", "cur": [1, 2]}]) != []:
+            return "账本粒度夹具: 分域假守卫把有比对的域也点名了（误报）"
+        return None
+    except Exception as e:                                       # noqa: BLE001
+        return "账本粒度夹具: %s: %s" % (type(e).__name__, e)
+    finally:
+        DOMAINS.pop("_gran_smoke", None)
+        con.close()
+
+
+def _fixture_dom(dataset, freq):
+    """把 `DOMAINS` 里一个内存夹具域登记进去并返回它（键 = dataset:freq，指向表 `k`）。"""
+    dom = {"lake": "_gran_smoke", "table": "fingerprint_log",
+           "specs": {"%s:%s" % (dataset, freq):
+                     "SELECT count(*), sum(CAST(vol AS BIGINT)), sum(CAST(vol AS BIGINT)), "
+                     "sum(CAST(round(close * 10000) AS BIGINT)), min(close), max(close) "
+                     "FROM k WHERE d = DATE '{d}'"},
+           "days_sql": "SELECT DATE '2026-05-01'",
+           "days_note": "内存夹具",
+           "key_src": {"%s:%s" % (dataset, freq): (dataset, freq)}}
+    DOMAINS["_gran_smoke"] = dom
+    return dom
+
+
 def self_test(verbose=False):
-    """判据自检（**给判据验牙**）：6 个场景必须全过，否则 rc=1。"""
+    """判据自检（**给判据验牙**）：10 个场景必须全过，否则 rc=1。"""
     _wp = _selftest_write_path()
+    _gh = _selftest_gap_heal()
+    _gd = _selftest_declared_unit_no_double()
+    _hg = _heal_gap_days([date(2026, 11, 3), date(2026, 11, 4), date(2026, 11, 5),
+                          date(2026, 11, 6), date(2026, 11, 9)],
+                         date(2026, 11, 3), [date(2026, 11, 9)])
     cases = [
         ("同 digest ⇒ same", classify(("d1", 10), "d1", 10) == "same"),
         ("无旧值 ⇒ new", classify(None, "d1", 10) == "new"),
         ("行数增加 ⇒ grown（补齐，不判红）", classify(("d1", 30), "d2", 342) == "grown"),
         ("行数相同而 digest 变 ⇒ changed（真改写，判红）", classify(("d1", 100), "d2", 100) == "changed"),
         ("行数减少 ⇒ shrunk（判红）", classify(("d1", 100), "d2", 90) == "shrunk"),
+        # 🔴 2026-11-10 加：**缺口补扫**（`--days N` 不许把「账本之后又长出来、却没进最近 N 天」的
+        #    日子永远排除在基线之外 —— 那是静默关掉一段历史的检测能力；删掉补扫 ⇒ 此条必红）。
+        ("缺口补扫：账本之后的日子必须进窗口",
+         _hg == ([date(2026, 11, 4), date(2026, 11, 5), date(2026, 11, 6), date(2026, 11, 9)],
+                 [date(2026, 11, 4), date(2026, 11, 5), date(2026, 11, 6)])),
+        ("首次建档（账本空）⇒ 不补扫，照窗口跑",
+         _heal_gap_days([date(2026, 11, 9)], None, [date(2026, 11, 9)]) == ([date(2026, 11, 9)], [])),
         # 🔴 写路径冒烟（2026-10-29 加）：这是**唯一能抓到 `process` 里 NameError 的那条**
         ("写路径能真跑通（process(no_write=False) 不抛异常且落库）", _wp is None),
+        ("缺口补扫真跑路径（run_domain 补写中间日 + 打印补扫说明）", _gh is None),
+        # 🔴 2026-11-10 加：**账本两粒度不重复计数** + **分域假绿守卫点名**
+        #    （crypto `checked=0 / underfilled=30` 却整轮判绿的根因回归；退回旧实现此条必红）。
+        ("账本两粒度：unit 汇总行不许当明细再累加一次（否则全域 checked=0 假绿）", _gd is None),
     ]
+
     if verbose:
         for n, ok in cases:
             print("    %s %s" % ("✓" if ok else "✗", n))
@@ -267,6 +443,16 @@ def _declared_rows(con, dom, days):
     🔴 2026-10-08 L7-02：`partial` 只说明「记录时没走完」，而账本记 `ok` 也可能当时数据没齐
     （实测 funding 基线 30 行 vs 现值 342）。故定稿判据要能用**数据面**自证：现算行数是否
     已达源声明的行数。域无 key_src（biz）⇒ 返空 dict，行为不变。
+
+    🔴 2026-11-10（crypto 假绿根因）：`import_log` 有**两种粒度** ——
+    `granularity='symbol'`（逐标的明细，`symbol` 非空）与 `granularity='unit'`
+    （**每个 (dataset,freq,日) 一行的汇总**，`symbol` 为空、`rows` = 明细之和）。
+    旧实现只按 `(dataset,freq,trade_date,symbol)` 分区去重 ⇒ 汇总行 = "第 N+1 个标的" ⇒
+    声明 **2 倍** ⇒ 所有键被判未定稿 ⇒ crypto `checked=0`（门禁却绿）。
+    现口径：**优先明细行；该键没有明细行时才回退 unit 行**。
+    ⚠️ 别把两条分支改成「两种都累加」（= 回到 bug）；也别改成「只认 unit」
+    （账本若缺汇总行就再也判不出未定稿 —— 那是把判据关掉）。
+    ⚠️ 旧库没有 `granularity` 列 ⇒ 退回旧口径（全行累加），fail-open 不崩。
     """
     key_src = dom.get("key_src")
     if not key_src or not days:
@@ -275,27 +461,53 @@ def _declared_rows(con, dom, days):
     # ⚠️ fail-open：这是**额外**一道守卫（partial 之外的数据面自证）。`import_log` 不存在
     # 或缺 `rows` 列时（单测夹具、旧库）不许把整个域打成异常 —— 退回「只按 partial 判」的旧口径。
     try:
+        _cols = {str(r[0]).lower() for r in con.execute("DESCRIBE import_log").fetchall()}
+    except Exception:  # noqa: BLE001
+        return {}
+    if not _cols:
+        return {}
+    _has_gran = "granularity" in _cols
+    # 有 granularity 列 ⇒ 明细/汇总分别识别；没有 ⇒ 视为"全部都是明细"（旧库旧口径）。
+    _is_det = "coalesce(granularity, '') = 'symbol'" if _has_gran else "TRUE"
+    _is_unit = "coalesce(granularity, '') = 'unit'" if _has_gran else "FALSE"
+    _gcol = ", granularity" if _has_gran else ""
+    _gpart = ", coalesce(granularity, '')" if _has_gran else ""
+    try:
         rows = con.execute(
             "WITH latest AS ("
-            "  SELECT dataset, freq, CAST(trade_date AS DATE) AS d, symbol, status, rows,"
-            "         row_number() OVER (PARTITION BY dataset, freq, trade_date, symbol"
+            "  SELECT dataset, freq, CAST(trade_date AS DATE) AS d, symbol, status, rows%s,"
+            "         row_number() OVER (PARTITION BY dataset, freq, trade_date, symbol%s"
             "                            ORDER BY created_at DESC) AS rn"
             "  FROM import_log WHERE CAST(trade_date AS DATE) IN (%s))"
-            " SELECT dataset, freq, d, sum(rows) FROM latest"
-            " WHERE rn = 1 AND status = 'ok' GROUP BY 1,2,3" % dlist).fetchall()
+            " SELECT dataset, freq, d,"
+            "        CASE WHEN count(*) FILTER (WHERE rn = 1 AND status = 'ok' AND %s) > 0"
+            "             THEN sum(rows) FILTER (WHERE rn = 1 AND status = 'ok' AND %s)"
+            "             ELSE sum(rows) FILTER (WHERE rn = 1 AND status = 'ok' AND %s) END"
+            " FROM latest GROUP BY 1, 2, 3" % (_gcol, _gpart, dlist, _is_det, _is_det, _is_unit)
+        ).fetchall()
     except Exception:  # noqa: BLE001
         return {}
     return {(ds, (fq or None), d): int(s or 0) for ds, fq, d, s in rows}
 
 
-def _is_underfilled(dom, declared, key, d, actual):
-    """现算行数 < 源声明行数 ⇒ 数据还没长齐（未定稿），不该进基线。"""
+def _declared_of(dom, declared, key, d):
+    """该 (key, 日) 的**源声明行数**；key 无 key_src 映射或账本无该键 ⇒ `None`。"""
     src = (dom.get("key_src") or {}).get(key)
     if not src:
-        return False
+        return None
     ds, fq = src
-    dec = declared.get((ds, fq, d))
+    return declared.get((ds, fq, d))
+
+
+def _is_underfilled(dom, declared, key, d, actual):
+    """现算行数 < 源声明行数 ⇒ 数据还没长齐（未定稿），不该进基线。"""
+    dec = _declared_of(dom, declared, key, d)
     return dec is not None and actual < dec
+
+
+#: 「未定稿」具名清单最多留多少条（`--all` 下 6 键 × 2,620 日 = 15,720 条，不能无界堆内存）。
+#: 计数不受此限（`underfilled` 字段是全量计数）。
+_UNDER_KEEP = 200
 
 
 def process(con, dom, days, keys, table, no_write, accept_grown=False,
@@ -309,6 +521,9 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False,
     cur, rows = [], []
     now = datetime.now()
     n_under = 0
+    # 🔴 2026-11-10：「未定稿」原先只报个数 ⇒ 三十条全被跳过也只看到 `underfilled=30`。
+    # 具名清单让它**指向具体 (key, 日) 与差多少**（"跳过的东西"必须能被看见）。
+    under_detail: list = []
     for key in keys:
         tmpl = dom["specs"][key]
         for d in days:
@@ -316,8 +531,12 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False,
                 continue   # 未定稿（账本 partial），跳过（不计入条数，见下方打印）
             n, v, ao, co, lo, hi = con.execute(tmpl.format(d=d)).fetchone()
             n = int(n or 0)
-            if _is_underfilled(dom, declared, key, d, n):
+            _dec = _declared_of(dom, declared, key, d)
+            if _dec is not None and n < _dec:
                 n_under += 1
+                if len(under_detail) < _UNDER_KEEP:
+                    under_detail.append({"key": key, "date": str(d), "rows": n,
+                                         "declared": int(_dec)})
                 continue   # 未定稿（行数未达源声明），跳过
             dg = digest_of(key, d, n, v, ao, co, lo, hi)
             old = stored.get((key, d))
@@ -335,7 +554,7 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False,
         # 现口径：唯一性是**只读判据**，no-write 下照样算（实测两库当前均无重复）。
         _dup = con.execute("SELECT count(*)-count(DISTINCT (freq, trade_date)) FROM %s"
                             % table).fetchone()[0]
-        return cur, [], _dup, len(skip), n_under
+        return cur, [], _dup, len(skip), n_under, under_detail
 
     import pandas as pd
     # 🔴 2026-10-05 review GATE-NEW-02：**changed 的键不写回** —— 旧 digest 留在账本里，
@@ -420,7 +639,30 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False,
     # 注：rows 只含**本次真的写进去**的键（changed/grown/shrunk 不在内）⇒ 写后核对不会把保留的旧 digest 判成错
     dup = con.execute("SELECT count(*)-count(DISTINCT (freq, trade_date)) FROM %s"
                       % table).fetchone()[0]
-    return cur, verify_bad, dup, len(skip), n_under
+    return cur, verify_bad, dup, len(skip), n_under, under_detail
+
+
+def _heal_gap_days(all_days, ledger_max, requested):
+    """写模式下的「缺口补扫」：日期源里**比账本 max 更新**的日子必须进本次窗口。
+
+    🔴 2026-11-10 起因（biz 基线断了 7 天，2026-11-03 → 11-09 才补上）：本脚本**不在日更链里**
+    （日更链只有 `加密重建.py` 会往 crypto 那本写），biz 基线只由「待派单」手工推进 ⇒ 会静默长毛。
+    而 `--days N` 只取日期源最近 N 天：一旦断开超过 N 个交易日，中间的 (key, 日)
+    **永远不会进基线**，且**没有任何判据会报**（门禁跑的是同一套 `--no-write --days 5` 固定窗口）
+    —— 那是把一段历史的检测能力**静默关掉**，与 docstring 里「比假报更糟」那条同构。
+    实测本次：账本止于 11-03，`--days 5` 恰好覆盖 11-03~11-09 才没留洞；断开再久一天就留洞。
+
+    返回 (要跑的日子, 补扫的日子)；「补扫的日子」只算**窗口之外**补回来的那些（用于打印与计数）。
+    首次建档（ledger_max=None）不补扫，照窗口跑。
+    """
+    if ledger_max is None or not all_days:
+        return sorted(requested), []
+    extra = [d for d in all_days if d > ledger_max]
+    _req = set(requested)
+    healed = [d for d in extra if d not in _req]
+    if not healed:
+        return sorted(requested), []
+    return sorted(_req | set(extra)), sorted(healed)
 
 
 def run_domain(con, name, a, quiet=False):
@@ -458,28 +700,50 @@ def run_domain(con, name, a, quiet=False):
             con.execute("COMMIT")
             print("  [%s] --rebaseline：旧账本 %d 行已**归档**到 %s，当前账本清空（FP_VER=%d，why=%s）"
                   % (name, len(old_rows), hist.relative_to(ROOT), FP_VER, why[:40]), flush=True)
-    days = [r[0] for r in con.execute(
-        dom["days_sql"] + ("" if a.all else " LIMIT %d" % max(a.days, 1))).fetchall()]
+    all_days = [r[0] for r in con.execute(dom["days_sql"]).fetchall()]
+    days = all_days if a.all else all_days[:max(a.days, 1)]
     if dom.get("exclude_today"):
         # 未走完的当日不进基线（见 DOMAINS 里的说明）；🔴 2026-10-07 修正：原注释写「本地日期 >= UTC 日期 ⇒ 用本地今天即可」——**这是错的**。
         # 本地(UTC+8) 01:00 = UTC 前一天 17:00，此时本地日期比 UTC 日期**大一天**，
         # 按本地日期截断会把**正在走的 UTC 那天**放进来（少排 8 小时）。
         # crypto 域是 UTC 日 ⇒ 一律用 UTC 日期。
         _cut = datetime.now(timezone.utc).date().isoformat()
+        all_days = [d for d in all_days if str(d) < _cut]
         days = [d for d in days if str(d) < _cut]
+    all_days = sorted(all_days)
     days = sorted(days)
     if not days:
         print("no_data: %s 的日期源（%s）为空" % (name, dom["days_note"]))
         return None
+    # 🔴 2026-11-10（质检夜修）：写模式下把「账本之后又长出来、却没进最近 N 天」的日子**补进窗口**
+    #    （判据与起因见 _heal_gap_days 的 docstring）。只写模式做：`--no-write` 是门禁的只读档，
+    #    补扫在那里没有意义（无基线可比 ⇒ 只会多花时间）。
+    if not a.no_write and not a.all and days:
+        try:
+            _row = con.execute("SELECT max(trade_date) FROM %s" % table).fetchone()
+            _ledger_max = _row[0] if _row else None
+        except Exception:                                        # noqa: BLE001
+            _ledger_max = None      # 账本不存在/读不到 ⇒ 当首次建档，照窗口跑
+        _win = (days[0], days[-1])
+        days, _healed = _heal_gap_days(all_days, _ledger_max, days)
+        if _healed:
+            print("  [%s] 缺口补扫 %d 天：账本止于 %s，本次窗口 %s ~ %s 之前还有未进基线的日子 ⇒ "
+                  "一并补进（%s ~ %s）"
+                  % (name, len(_healed), _ledger_max, _win[0], _win[1], _healed[0], _healed[-1]),
+                  flush=True)
     keys = sorted(dom["specs"].keys())
     slabs = [days[i:i + a.chunk] for i in range(0, len(days), a.chunk)]
     allcur, vb_all, dup, skipped, under = [], [], 0, 0, 0
+    under_detail: list = []
     for si, slab in enumerate(slabs, 1):
-        cur, vb, d, nsk, nu = process(con, dom, slab, keys, table, a.no_write,
-                                      accept_grown=bool(getattr(a, "accept_grown", False)),
-                              accept_changed=bool(getattr(a, "accept_changed", False)))
+        cur, vb, d, nsk, nu, nud = process(con, dom, slab, keys, table, a.no_write,
+                                           accept_grown=bool(getattr(a, "accept_grown", False)),
+                                           accept_changed=bool(getattr(a, "accept_changed", False)))
         skipped += nsk
         under += nu
+        for x in nud:
+            if len(under_detail) < _UNDER_KEEP:
+                under_detail.append(x)
         allcur += cur
         vb_all += vb
         dup = max(dup, d)
@@ -493,7 +757,7 @@ def run_domain(con, name, a, quiet=False):
                   % (name, si, len(slabs), slab[0], slab[-1], len(cur), ch, gr, nsk, nu,
                      "  !! 写后核对不过 %d" % len(vb) if vb else ""), flush=True)
     return {"domain": name, "days": len(days), "keys": keys, "chunks": len(slabs),
-            "skipped": skipped, "underfilled": under,
+            "skipped": skipped, "underfilled": under, "under_detail": under_detail,
             "cur": allcur, "verify_bad": vb_all, "dup": dup,
             "range": [str(days[0]), str(days[-1])]}
 
@@ -591,6 +855,16 @@ def main() -> int:
         print("FAIL：本次一条都没比对（checked=0）—— 日期源/账本为空或全被判未定稿，"
               "不许当作「无变化」")
         ok = False
+    # 🔴 2026-11-10 分域假绿守卫（**变严**）：合计 checked 不能替某个域背书。
+    #    实测起因：biz 25 条 / crypto 0 条（30 条全被判未定稿）⇒ 合计 25 > 0 ⇒ 整轮判绿。
+    zero_doms = zero_checked_domains(results)
+    if zero_doms:
+        print("FAIL：以下域的 checked=0（本次**一条都没比对**）：%s\n"
+              "      —— 分域假绿守卫：合计 checked=%d 不能替这些域背书"
+              "（2026-11-10 实测：biz 25 条把 crypto 0 条一起带成了绿）。\n"
+              "      逐个域的原因见上方「未定稿」具名清单与 --json 的 underfilled_detail。"
+              % ("、".join(zero_doms), checked))
+        ok = False
     # 真·源改历史 = 行数不变而内容变 / 行数变少；「补齐」（行数增加）不判红（见 docstring）。
     rewrite = changed + shrunk
 
@@ -601,8 +875,12 @@ def main() -> int:
                                                 "checked": len(r["cur"]),
                                                 "range": r["range"], "skipped": r["skipped"],
                                                 "underfilled": r.get("underfilled", 0),
+                                                # 具名清单（截断在 _UNDER_KEEP 条，计数不受限）
+                                                "underfilled_detail": r.get("under_detail", []),
                                                 "verify_failed": len(r["verify_bad"]),
                                                 "dup_rows": r["dup"]} for r in results],
+                                   # 分域假绿守卫的点名结果（空 = 每个域都真比过）
+                                   "checked_zero_domains": zero_doms,
                                    "checked": checked, "new": new,
                                    "changed": len(changed), "shrunk": len(shrunk),
                                    "grown": len(grown),
@@ -616,6 +894,18 @@ def main() -> int:
     print("  合计 %d 条（新增 %d）/ **检出历史改写 %d**（另：补齐 %d、缩水 %d、未定稿 %d）"
           % (checked, new, len(rewrite), len(grown), len(shrunk),
              sum(r.get("underfilled", 0) for r in results)))
+    # 🔴 2026-11-10：未定稿**具名**（原先只有个数）—— "被跳过的东西"必须能被看见，
+    #    否则「跳过」与「不检查」无从区分（本次假绿正是 30 条全被跳过而不自知）。
+    _under_all = [dict(x, domain=r["domain"]) for r in results for x in r.get("under_detail", [])]
+    if _under_all:
+        print("  「未定稿」明细（现算行数 < 源声明行数 ⇒ 数据还没长齐，按口径不进基线；"
+              "逐个列出前 %d 条）：" % min(len(_under_all), 12))
+        for x in _under_all[:12]:
+            print("    [%s] %-10s %s  rows=%s < 声明=%s"
+                  % (x["domain"], x["key"], x["date"],
+                     format(x["rows"], ","), format(x["declared"], ",")))
+        if len(_under_all) > 12:
+            print("    ...（共 %d 条）" % len(_under_all))
     if grown:
         print("  「补齐」明细（基线记在数据没长齐的日子 ⇒ **不是**源改历史，无需处置）：")
         for r in grown[:20]:
