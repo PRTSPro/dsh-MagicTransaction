@@ -20,6 +20,7 @@ _KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 import importlib.util
 import os
 import sys
+from collections import namedtuple
 from pathlib import Path
 
 # 子进程编码自洽（2026-10-12）：本套件用 encoding="utf-8" 解码子进程输出，故**必须**让子进程也按
@@ -51,6 +52,32 @@ def _load(name: str, path: Path):
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+#: `内容指纹.process()` 的返回契约 —— **按字段名**取用，禁止位置解包。
+#:
+#: 🔴 2026-11-10（b4 门禁「落地回归」164/167 的根因）：`process()` 由 **5 元变 6 元**
+#:    （2026-11-10 质检夜修在末尾追加 `under_detail` = 未定稿具名清单，
+#:    见 `内容指纹.py::process` 的两处 `return`），而本文件的 3 条用例
+#:    （FP02 / FP05 / FP07）还按位置解 5 ⇒ 三条**同时**崩在
+#:    `ValueError: too many values to unpack (expected 5)`。
+#:    崩的**不是被测判据**，是测试脚手架自己 —— 看起来像"判据坏了"，实际是"跑不起来"，
+#:    而且崩点分散在三条用例里，日志里只看到 `执行异常`，很难一眼看出是上游加了字段。
+#: 现口径：显式字段名 + **元数不符时点名报错**（报错直接说"上游返回几元 / 本处按几个字段取用"）。
+#: ⚠️ 上游再动返回契约 ⇒ 这里必红（一条可读的 AssertionError），**不许**用 `*_` 或切片糊过去：
+#:    那会把"契约变了"重新变成静默。
+_FP_FIELDS = ("cur", "verify_bad", "dup", "n_skip", "n_under", "under_detail")
+_FPResult = namedtuple("_FPResult", _FP_FIELDS)
+
+
+def _fp_result(r):
+    """把 `内容指纹.process()` 的返回值按**字段名**绑定（由来见 `_FP_FIELDS` 的注释）。"""
+    if len(r) != len(_FP_FIELDS):
+        raise AssertionError(
+            "内容指纹.process() 返回 %d 元，本文件按 %d 个字段名取用（%s）"
+            "—— 上游返回契约变了，先改 _FP_FIELDS 再用"
+            % (len(r), len(_FP_FIELDS), ", ".join(_FP_FIELDS)))
+    return _FPResult(**dict(zip(_FP_FIELDS, r)))
 
 
 def _row(code: str, ann_date: str, title: str, suffix: str = "SZ") -> dict:
@@ -1304,14 +1331,17 @@ def case_FP02_changed_not_washed() -> list:
                           'WHERE d = DATE ' + chr(39) + '{d}' + chr(39)}}
 
     def run():
-        return mod.process(con, dom, [date(2026, 10, 1)], ['k'], 'fingerprint_log', False)
+        return _fp_result(mod.process(con, dom, [date(2026, 10, 1)], ['k'],
+                                      'fingerprint_log', False))
 
-    cur1, vb1, dup1, _sk1, _un1 = run()
+    r1 = run()                       # 字段：cur / verify_bad / dup / n_skip / n_under / under_detail
     d1 = con.execute('SELECT digest FROM fingerprint_log WHERE freq=' + chr(39) + 'k' + chr(39)).fetchone()[0]
     con.execute('UPDATE t SET v = 2')
-    cur2, vb2, dup2, _sk2, _un2 = run()
+    r2 = run()
     d2 = con.execute('SELECT digest FROM fingerprint_log WHERE freq=' + chr(39) + 'k' + chr(39)).fetchone()[0]
-    cur3, vb3, dup3, _sk3, _un3 = run()
+    r3 = run()
+    cur1, cur2, cur3 = r1.cur, r2.cur, r3.cur
+    vb1, vb2, dup1, dup2 = r1.verify_bad, r2.verify_bad, r1.dup, r2.dup
     return [
         ('FP-02 首次建档 = new 且写回', cur1[0]['state'] == 'new' and bool(d1), cur1[0]['state'])
         ,
@@ -1367,8 +1397,9 @@ def case_FP05_settled_only() -> list:
                                 'WHERE CAST(ts AS DATE) = DATE ' + q + '{d}' + q},
            'key_src': {'kline:1d': ('kline', '1d')}}
     days = [date(2026, 10, 3), date(2026, 10, 4), date(2026, 10, 5), date(2026, 10, 6)]
-    cur, vb, dup, nsk, _un = mod.process(con, dom, days, ['kline:1d'], 'fingerprint_log', False)
-    got = {str(r['date']): r['state'] for r in cur}
+    r = _fp_result(mod.process(con, dom, days, ['kline:1d'], 'fingerprint_log', False))
+    cur, nsk = r.cur, r.n_skip
+    got = {str(x['date']): x['state'] for x in cur}
     n_ledger = con.execute('SELECT count(*) FROM fingerprint_log').fetchone()[0]
     return [
         ('FP-05 全 ok 的日进基线', got.get(d1) == 'new', got),
@@ -1404,23 +1435,24 @@ def case_FP07_grown_not_a_rewrite() -> list:
     days = [date(2026, 10, 1)]
 
     def run(**kw):
-        return mod.process(con, dom, days, ['k'], 'fingerprint_log', False, **kw)
+        return _fp_result(mod.process(con, dom, days, ['k'], 'fingerprint_log', False, **kw))
 
     def dg():
         return con.execute('SELECT digest FROM fingerprint_log WHERE freq=' + q + 'k' + q).fetchone()[0]
 
-    cur, _vb, _dup, _sk, _un = run()
+    r1 = run()
     d1 = dg()
     # 补齐：多了一行（行数 1 → 2）⇒ grown，且默认**不写回**
     con.execute("INSERT INTO t VALUES (DATE '2026-10-01', 5)")
-    cur2, _vb2, _dup2, _sk2, _un2 = run()
+    r2 = run()
     d2 = dg()
     # --accept-grown 才接受补齐（写回后基线行数 = 2）
-    cur3, _vb3, _dup3, _sk3, _un3 = run(accept_grown=True)
+    r3 = run(accept_grown=True)
     d3 = dg()
     # 真改写：行数与基线**相同**（2）而内容变 ⇒ changed
     con.execute('UPDATE t SET v = 99 WHERE v = 5')
-    cur4, _vb4, _dup4, _sk4, _un4 = run()
+    r4 = run()
+    cur, cur2, cur3, cur4 = r1.cur, r2.cur, r3.cur, r4.cur
     return [
         ('FP-07 首次建档 = new', cur[0]['state'] == 'new', cur[0]),
         ('FP-07 **行数增加 ⇒ grown**（不是 changed）', cur2[0]['state'] == 'grown', cur2[0]),
