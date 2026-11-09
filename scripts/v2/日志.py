@@ -1817,6 +1817,41 @@ class _Step:
         return False
 
 
+def make_run_id(command: str, now: float = None, pid: int = None) -> str:
+    r"""run_id = `<YYYYMMDD>-<HHMMSSµs 6 位>-<pid>-<slug>`（**微秒**时间戳；2026-11-10 修 DEF-20261110-01）。
+
+    🔴 为什么要改到微秒（**实测**，不是设想）：旧实现 `<秒>-<pid>-<slug>` 的唯一性依赖
+    「pid 不被复用」，而这个前提在本机**不成立**。铁证在 `logs\2026-11-08\seg-misc-0618.jsonl`
+    （行 4677~4680）：`run=20261108-103508-25408-md_tools` 出现 **两对**记录（n=4, uniq=2，
+    seq 序列 `1,1,2,2`），两条 `run.start` 的时间戳分别是 `.138` 与 `.959` —— **同一秒、同一个
+    pid 值(25408)、同一个命令(`backup,auto`)**，且各自落在**不同的写者段**
+    （`seg-misc~p254080f1d-*` / `seg-misc~p254084bec-*`）。写者标识是**每进程一个**（`WRITER_TAG`，
+    Rust 侧同义 `writer_tag()` 用 `OnceLock`）⇒ 两个段 = **两个不同进程**；两个进程的 pid 都是
+    25408 ⇒ **同一个 pid 值先后被两个进程拿到（Windows pid 复用）**。秒级戳下两次运行算出同一个
+    run_id，各自的 `seq` 都从 1 数 ⇒ 合并后 `1,1,2,2` ⇒ L2（seq 必须 1..N 排列）判红。
+    统计佐证：7 天日志里 **7346/7666 个 pid 值对应过 >1 个写者标签**（同一个 pid 值被多个进程用过）。
+
+    微秒为什么够（结构上的理由，不是"概率小"）：pid 回收必须发生「旧进程退出 + 新进程创建」
+    两个内核动作，二者耗时远大于 1µs；而同一时刻一个 pid 只能属于一个活进程。⇒ 两个进程的
+    `(微秒戳, pid, slug)` 完全相同在结构上不可能。进程内另有 `_RUN` 守卫（一次进程只建一个 run，
+    见 `_make_run`）⇒ `(戳, pid, slug)` 唯一 ⇒ run_id 唯一 ⇒ 每个 run 的 seq 各自是 1..N 排列。
+
+    ⚠️ **判据强度未变**：L2 仍然只接受「seq 恰为 1..N 的排列」，本函数只负责让 run_id 真的唯一
+    （旧实现靠"pid 不复用"这个假前提，修的是**生成侧**，不是判据侧）。
+
+    纯函数（`now`/`pid` 可注入）：回归用例 ㉞ 靠它构造「同一秒、同 pid、同命令的两个进程」。
+    """
+    t = time.time() if now is None else float(now)
+    sec = int(t)
+    us = int(round((t - sec) * 1000000))
+    if us >= 1000000:                                            # 浮点边界的进位
+        sec, us = sec + 1, us - 1000000
+    if us < 0:
+        sec, us = sec - 1, us + 1000000
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(sec)) + "%06d" % us
+    return "%s-%d-%s" % (stamp, os.getpid() if pid is None else int(pid), _slug(command))
+
+
 def _make_run(command: str, directory: Path, file_on: bool, max_mb: float):
     """建（或**复用**）本进程的 run 与写侧 handler。
 
@@ -1824,13 +1859,15 @@ def _make_run(command: str, directory: Path, file_on: bool, max_mb: float):
     （`itertools.count(1)`）。同一进程出现两个 `_Run` ⇒ 两个计数器都从 1 数 ⇒ 同一个段里出现
     `1,1,2,2…`（0316/0317 那个形态）。这里做结构性防呆：已有 run 就直接复用它（并计数），
     **绝不新建第二个计数器**。
+
+    🔴 **跨进程的唯一性交给 `make_run_id()`**（2026-11-10，DEF-20261110-01）：run_id 的时间戳
+    精度从「秒」提到「微秒」，因为本机 pid 会被复用 —— 详见 `make_run_id` 的 docstring（带实测行号）。
     """
     global _RUN_REFUSED
     if _RUN is not None:
         _RUN_REFUSED += 1
         return _RUN, _RUN.handler
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    run_id = os.environ.get("ADATA_RUN_ID") or (stamp + "-" + str(os.getpid()) + "-" + _slug(command))
+    run_id = os.environ.get("ADATA_RUN_ID") or make_run_id(command)
     day = time.strftime("%Y-%m-%d")
     path = None
     handler = None
@@ -3903,6 +3940,62 @@ def _self_test(verbose: bool = True) -> int:
                   str(sorted(_ent_g))[:120])
             shutil.rmtree(_de, ignore_errors=True)
             os.environ.pop("ADATA_LOG_DIR", None)
+            # ㉞ run_id 跨进程唯一性（2026-11-10，DEF-20261110-01）：**事故现场等价构造** ——
+            #    同一秒、同一个 pid 值、同一个命令，两个"进程"。旧实现（秒级戳）在这种现场**必撞**，
+            #    新实现（微秒戳）必不撞。这条用例的价值 = 把"run_id 必须唯一"这个**前提**钉在生成侧；
+            #    L2（seq 1..N 排列）本身一个字都没改。
+            _inc_t0 = 1762655708.138          # 2026-11-08 10:35:08.138（事故第 1 条 run.start）
+            _inc_t1 = 1762655708.959          # 2026-11-08 10:35:08.959（事故第 2 条 run.start，同一秒）
+            _old_rid = lambda t: (time.strftime("%Y%m%d-%H%M%S", time.localtime(t))
+                                 + "-%d-%s" % (25408, _slug("md_tools")))
+            check("㉞ 现场有效：旧实现（秒级戳 + pid）在同一秒、同 pid、同命令下**确实撞车**",
+                  _old_rid(_inc_t0) == _old_rid(_inc_t1),
+                  "%s vs %s" % (_old_rid(_inc_t0), _old_rid(_inc_t1)))
+            _new0 = make_run_id("md_tools", now=_inc_t0, pid=25408)
+            _new1 = make_run_id("md_tools", now=_inc_t1, pid=25408)
+            check("㉞ 修复后：同一秒、同 pid、同命令 ⇒ run_id 不同（旧的会相同 ⇒ 本条变红）",
+                  _new0 != _new1, "%s vs %s" % (_new0, _new1))
+            check("㉞ 且两条仍落在**同一秒**（只差微秒段；旧口径下就会重号）",
+                  _new0.split("-")[1][:6] == _new1.split("-")[1][:6] == "103508",
+                  "%s / %s" % (_new0.split("-")[1], _new1.split("-")[1]))
+            _rp = _new0.split("-")
+            check("㉞ 形状不变量（L1/L2/Rust 侧解析不受影响）：日 8 位 + 时间 12 位 + pid + slug",
+                  len(_rp) == 4 and len(_rp[0]) == 8 and _rp[0].isdigit()
+                  and len(_rp[1]) == 12 and _rp[1].isdigit() and _rp[2] == "25408"
+                  and _rp[3] == "md_tools" and _new0[:8] == time.strftime("%Y%m%d", time.localtime(_inc_t0)),
+                  _new0)
+            # 采样间隔 0.4ms（float 在 1.7e9 量级的 ε≈2.4e-7 s，采样间隔必须大于它，否则是**用例**丢精度）
+            _same_sec = {make_run_id("md_tools", now=_inc_t0 + i * 0.0004, pid=25408) for i in range(2000)}
+            check("㉞ 同一秒内 2000 次采样（同 pid、同命令，间隔 0.4ms）⇒ 全唯一",
+                  len(_same_sec) == 2000, "唯一 %d/2000" % len(_same_sec))
+            _e2e = Path(tempfile.mkdtemp(prefix="adata_log_rid_"))
+            try:
+                os.environ["ADATA_LOG_DIR"] = str(_e2e)
+                _ids, _seqs = [], {}
+                for _ in range(2):                     # 同一秒内的"两次运行"（同进程 ⇒ 同写者段）
+                    _reset_for_test()
+                    _lg = setup("md_tools")
+                    _lg.done(0)                        # run.start + run.finish ⇒ 每个 run 2 条
+                    _ids.append(_lg.run_id)
+                _seg = next(iter(sorted((_e2e / time.strftime("%Y-%m-%d")).glob("seg-*.jsonl*"))))
+                for _ln in _seg.read_text(encoding="utf-8").splitlines():
+                    try:
+                        _r = json.loads(_ln)
+                    except Exception:                                # noqa: BLE001
+                        continue
+                    _seqs.setdefault(_r.get("run_id"), []).append(_r.get("seq"))
+                _all_keys = [(k, s) for k, v in _seqs.items() for s in v]
+                check("㉞ 端到端：同秒两次建 run ⇒ 段内 (run_id,seq) 无重复、各 run 的 seq 仍是 1..N"
+                      "（旧实现两次会算出同一个 run_id ⇒ 1,1,2,2）",
+                      len(_ids) == 2 and _ids[0] != _ids[1] and len(_seqs) == 2
+                      and all(sorted(v) == list(range(1, len(v) + 1)) for v in _seqs.values())
+                      and len(_all_keys) == len(set(_all_keys)) and len(_all_keys) >= 4,
+                      "%s keys=%d uniq=%d seqs=%s" % (_ids, len(_all_keys), len(set(_all_keys)),
+                                                      {k[-24:]: v for k, v in _seqs.items()}))
+            finally:
+                _reset_for_test()
+                os.environ.pop("ADATA_LOG_DIR", None)
+                shutil.rmtree(_e2e, ignore_errors=True)
             # ㉘ `--backfill` **只补缺失**（独立验收 ① 的抹红通道）：已存在且 sha 不同 ⇒ **拒绝覆盖**
             _reset_for_test()
             _db = Path(tempfile.mkdtemp(prefix="adata_log_backfill_"))
