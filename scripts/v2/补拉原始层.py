@@ -18,6 +18,10 @@ r"""原始层补拉 —— 凌晨无人值守任务的正本（"lake 有、原�
 4. **失败不静默**：逐域报 rc 与"补拉后还缺几天"，收尾给总表；任一步 rc≠0 时 rc=1。
 5. 位置：**03:30**（主日更 17:30 / 复核 22:00 / 研报 22:40 之后；此时各源无新数据、
    不与生产链路抢源与抢 catalog 写锁）。
+6. **收尾可见性**（2026-11-09 修，观测缺陷）：域表之后再打一次**紧凑速览**（每域一行）并
+   **压在输出最末**。因为编排层只把**末 12 行**写进台账（`日更机械.step_tail`），而域表后面
+   还有「⏱ 没跑完 / 判读 / ✗ 真失败」数行 ⇒ 表头两行（`ann` / `crypto`）**每晚被截掉**
+   （2026-11-09 03:30 台账实测；11-04/11-07/11-08 同读数）。见 `tail_digest()` 与自检 ⑫。
 
 跑法
 =====
@@ -49,7 +53,7 @@ import statistics
 import subprocess
 import sys
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(r"E:\A-data")
@@ -217,6 +221,33 @@ SHORT_DAY_BASE_DAYS = 14
 _SHORT_MIN_FILES = 1
 
 
+def crypto_data_today() -> date:
+    r"""crypto 的"今天" = **UTC 数据日**（= 原始层目录口径），不是本机本地日。
+
+    为什么必须用 UTC（**实测病灶**，2026-11-09 修；P2）
+    --------------------------------------------------
+    · 加密域整体是 **UTC naive**：`加密日更.py` 模块 docstring 写死「加密 7×24，日频
+      date = **UTC 日**，与 A 股 Asia/Shanghai 交易日正交」；原始层落点也是
+      `raw\crypto\<UTC 日>\`（`加密日更.py` §原始层）。**目录名就是 UTC 日**。
+    · b1（`补拉原始层.py` 的凌晨档）跑在**本地 03:30** = **UTC 前一天 19:30**。本机 UTC+8
+      ⇒ 那一刻 `date.today()`（本地日）**永远比 UTC 日超前整 1 天**。
+    · 于是旧默认把"**UTC 的今天**"当成了完整日：`crypto_short_days` 的参与集是 `d < t`，
+      本地 `t` 比 UTC 日大 1 ⇒ **未收线的 UTC 今天被塞进判定集**（UTC 24:00 = 本地次日
+      08:00 才收线，那时只有零星几份）⇒ 份数对 14 日基线判成"份数骤降" ⇒ 对**还在长的
+      日子**下发 `--force-days`（纯浪费带宽，且把真洞淹进噪音里）。
+    · 实测（2026-11-09 05:5x，本机 UTC+8；真实目录）：
+        `today=date.today()` = 2026-11-09 ⇒ 点名 `['2026-11-08']`（该日 87 份 `.gz`，
+        基线 7,834）；`today=crypto_data_today()` = 2026-11-08 ⇒ 点名 `[]`。
+    · 与 A 股系各域**必须分开**：`ann`/`rep`/`eastmoney`/`index`/`etf`/`fut`/`gpcw`/`pool`
+      的日界是**本地日/交易日**（Asia/Shanghai），一律**不许**改 UTC —— 那会把它们的
+      窗口整体挪一天。所以本脚本只给 crypto 换日界（按域区分），不做全局 UTC 化。
+    · 同一份"今天"的**另一个用途**（`run_domain` 里的补拉窗口 `{START}/{END}`）本轮
+      **不动**：那是"拉哪段"（由 `加密日更.py` 自己的收线守卫 `_status_for` / landed-day
+      判定兜着），不是"判谁"，改窗口属于另一件事、需单独验证（见回访单未验证项）。
+    """
+    return datetime.now(timezone.utc).date()
+
+
 def crypto_short_days(*, today: date | None = None,
                       counts: dict[str, int] | None = None,
                       raw_root: Path | None = None,
@@ -230,13 +261,19 @@ def crypto_short_days(*, today: date | None = None,
     `raw_root/crypto/<YYYY-MM-DD>/*.gz`。
 
     **不参与判定的日子**（缺一条就会天天误报或空转）：
-      · **今天** —— UTC 日未收线，份数天然只有几份；它的取数是 cryptobatch（08:15）的活；
+      · **今天**（= `crypto_data_today()`，**UTC 数据日**，不是本地日）—— UTC 日未收线，
+        份数天然只有几份；它的取数是 cryptobatch（08:15）的活；
+        ⚠️ 这里传**本地日**就会把未收线的 UTC 今天判成"骤降"（P2，2026-11-09 实测）；
       · **原始层上线日之前** —— 那时还没接原始层，份数少不是"洞"（`原始层规则.INIT_HINT`）；
       · 判定窗之外（8~30 天前）—— A 案批准的收窄，见上面注释。
 
     返回 `(要重拉的日子升序, 诊断信息)`。
     """
-    t = today or date.today()
+    # 🔴 2026-11-09（P2 修）：默认"今天"必须是 **UTC 数据日** —— crypto 的原始层目录按 UTC
+    #   日分（`raw\crypto\<UTC 日>\`），而 b1 在本地 03:30（= UTC 前一天 19:30）跑 ⇒
+    #   本地 `date.today()` 比 UTC 日超前 1 天，会把**未收线的 UTC 今天**当完整日判成骤降。
+    #   旧写法（病灶）默认取**本地** `date.today()`；`--self-test` ⑪c 钉死不许回退。
+    t = today or crypto_data_today()
     since_s = since or RULES.INIT_HINT.get("crypto") or "1970-01-01"
     root = raw_root or RAW.RAW_ROOT
 
@@ -552,6 +589,42 @@ def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
     return rec
 
 
+def tail_digest(results: list[dict], tot_new: int) -> list[str]:
+    """收尾**域速览**：**每个域一行** + 合计行 —— 纯函数（自检 ⑫ 直接验它）。
+
+    为什么要有它（2026-11-09 观测缺陷，老板点名；**不是**判据变更）
+    ------------------------------------------------------------------
+    编排层落台账时只保留**末 12 行**（`日更机械.step_tail`：`TAIL_KEEP=12` 的末 12 行
+    ∪ 末 3 条失败行）。本脚本的域表按 `sorted(RULES.BACKFILL)` 打印
+    （`ann, crypto, eastmoney, etf, fut, gpcw, index, pool, rep`），而表**后面**还有
+    「⏱ 没跑完 × N / 判读 / ✗ 真失败 × M」数行 ⇒ **表的头两行每晚被截掉**：
+    · 2026-11-09 03:30 那轮 `_state\\日更\\机械_rawbackfill_20261109-033002.json` 的 12 行
+      tail 里只剩 `eastmoney…rep` 七个域，`ann` / `crypto` 的 rc 只能靠"另有 2 个域没跑完"反推；
+    · 同族读数在 2026-11-04 / 11-07 / 11-08 的会话记录里反复出现 —— **不是偶发**。
+    ⇒ 收尾**再打一次**紧凑版，且**压在输出最末**：台账 12 行里必然包含它。
+
+    ⚠️ 只改**可见性**：域表照旧、判读行照旧、rc / 预算 / 判据一个字没动。
+    ⚠️ 块长必须 ≤ 9 行：末 12 行 = 速览 9 + 合计 1 + 判读 1 + 上一行 1 ⇒ 判读（尤其
+      「判读：没跑完」，它**不匹配** `_FAIL_LINE`）才落在 tail 内。**别在这里加行**。
+    """
+    rows: list[str] = []
+    for r in results:
+        fb, fa = r.get("files_before", "-"), r.get("files_after", "-")
+        nf = r.get("new_files")
+        tag = str(r.get("verdict", "-"))
+        if r.get("day_keyed") and r.get("missing_days_after") is not None:
+            tag += f"（仍缺 {r['missing_days_after']} 天）"
+        elif r.get("day_keyed") is False:
+            tag += "（按批/期）"
+        rows.append(f"[速览] {str(r.get('domain', '-')):<10}"
+                    f"{str(fb) + '→' + str(fa):>13}"
+                    f"{('+' + str(nf)) if isinstance(nf, int) else '-':>6}"
+                    f"{(str(r.get('elapsed_s', '-')) + 's'):>9}"
+                    f"{('rc=' + str(r.get('rc', '-'))):>7}  {tag}")
+    rows.append(f"合计新增原始层文件：{tot_new}")
+    return rows
+
+
 def self_test() -> int:
     """`split_bad` 的判据自检（**不联网、不连库、不起进程**）。
 
@@ -683,6 +756,78 @@ def self_test() -> int:
     _n6, _ = crypto_short_days(today=_T, counts=_fi(**{"2026-11-04": 600, "2026-11-03": 600}))
     ck("⑩g 连续两日骤降（600/600）⇒ **两日都点名**（基线法能抓；邻日法会漏）",
        _n6 == ["2026-11-03", "2026-11-04"])
+    # ⑪ crypto 的"今天"必须是 **UTC 数据日**（2026-11-09 修，P2 回归）。
+    #    病灶：默认"今天"用**本地日**，而 b1 跑在本地 03:30（= UTC 前一天 19:30）⇒ 本地日
+    #    比 UTC 日**超前 1 天** ⇒ 把**还没收线的 UTC 今天**当完整日判定 ⇒ 份数（实测 87）对
+    #    基线 7,834 判成"骤降" ⇒ 对未收线的日子下发 `--force-days`。
+    #    负例化身 = **把默认改回本地 `date.today()`**：⑪c 立刻红（源码断言），⑪b 是它的行为形态。
+    _UTC_T = date(2026, 11, 8)                  # 本地 11-09 03:30 时的 **UTC 今天**（未收线）
+    _UNCLOSED = _fi(**{"2026-11-08": 87})       # 真实份数（`raw\crypto\2026-11-08` 的 87 个 .gz）
+    _n11a, _d11a = crypto_short_days(today=_UTC_T, counts=_UNCLOSED)
+    ck("⑪a 传 **UTC 今天** ⇒ 未收线的当天不参与判定、不点名（修复后的行为）",
+       _n11a == [] and _d11a["today"] == "2026-11-08")
+    _n11b, _ = crypto_short_days(today=_UTC_T + timedelta(days=1), counts=_UNCLOSED)
+    ck("⑪b 传「本地今天」（= UTC 今天 + 1）⇒ 未收线的 UTC 今天**立刻被点名**"
+       "（这就是 2026-11-09 03:30 的假阳性；证明「用哪一天当今天」是载重前提）",
+       _n11b == ["2026-11-08"])
+    #    ⚠️ 负例针必须**拼**出来：本文件自身就是被扫对象，写成一个字面量会让这条自证为真。
+    _bad_default = "t = today or " + "date.today()"
+    ck("⑪c DEFAULT 必须来自 `crypto_data_today()`（UTC）；源码里不许再有「本地 date.today() 作默认」"
+       "（改回本地日这条立刻红）",
+       "t = today or crypto_data_today()" in src and _bad_default not in src)
+    _n11d, _d11d = crypto_short_days(counts=_fi())      # 不传 today ⇒ 走默认值
+    ck("⑪d 不传 `today` ⇒ 走 UTC 数据日（`crypto_data_today()`），不是本地 `date.today()`"
+       "（本机 00:00~08:00 两者不同，这条在窗口内会红）",
+       _d11d["today"] == crypto_data_today().isoformat()
+       and crypto_data_today() == datetime.now(timezone.utc).date())
+
+    # ⑫ 收尾「域速览」必须扛得住台账 12 行截断（2026-11-09 观测缺陷修）。
+    #    负例化身 = **把速览放回判读行之前**（= 改前布局）⇒ ⑫c 立刻红（ann/crypto 被截掉）。
+    #    ⚠️ 截断规则**不抄第二份**：直接调 `日更机械.step_tail`（生产用的真实截断函数，
+    #       `TAIL_KEEP=12` = 台账 tail 行数）。
+    import 日更机械 as _MECH
+    _doms = ["ann", "crypto", "eastmoney", "etf", "fut", "gpcw", "index", "pool", "rep"]
+    _res9: list[dict] = []
+    for _i, _d in enumerate(_doms):
+        _res9.append({"domain": _d, "files_before": 100, "files_after": 100 + _i,
+                      "new_files": _i, "elapsed_s": 1.0 + _i, "rc": 0, "verdict": "ok",
+                      "day_keyed": True, "missing_days_after": 0})
+    _res9[0].update({"rc": RC_NOT_FINISHED, "verdict": "bad_rc"})      # ann 没跑完
+    _res9[1].update({"rc": RC_NOT_FINISHED, "verdict": "bad_rc"})      # crypto 没跑完
+    _res9[3].update({"rc": 1, "verdict": "bad_rc", "day_keyed": False,
+                     "still_missing_sample": []})                     # etf 真失败（rc=1）
+    _dig = tail_digest(_res9, 250)
+    ck(f"⑫a 速览 = **每域一行** + 合计（{len(_doms)} 域 ⇒ {len(_doms) + 1} 行），"
+       "每行首字段是自己的域名（编排层/人眼都靠它定位）",
+       len(_dig) == len(_doms) + 1
+       and all(ln.split()[1] == _d for ln, _d in zip(_dig, _doms))
+       and _dig[-1].startswith("合计新增原始层文件："))
+    # 台账那 12 行（混合场景 = 2 个没跑完 + 1 个真失败）：
+    _verdict = [f"   ⏱ {d}：rc=-9 预算/超时用尽（下一晚继续）"
+                for d in ("crypto", "pool")] + \
+               ["判读：FAIL（1 个域真失败，另有 2 个域没跑完）",
+                "   ✗ etf：rc=1 []"]
+    _tail = _MECH.step_tail("\n".join(_verdict + _dig))
+    ck("⑫b 台账 12 行 tail（真函数 `step_tail`）里 **ann 与 crypto 行都在**（改前布局会掉）",
+       any(ln.startswith("[速览] ann") for ln in _tail)
+       and any(ln.startswith("[速览] crypto") for ln in _tail))
+    ck("⑫c 同一 tail 里判读行与真失败行也都还在（速览没把它们挤出 tail）",
+       any("判读：FAIL" in ln for ln in _tail) and any("✗ etf" in ln for ln in _tail))
+    # 反证：速览放回判读行**之前**（= 改前的位置）⇒ 同样的 12 行装不下 ann/crypto
+    _tail_old = _MECH.step_tail("\n".join(_dig + _verdict))
+    ck("⑫d 反证：速览放在判读行**之前** ⇒ ann/crypto 被截掉"
+       "（= 2026-11-09 台账实测到的缺陷形态，证明「压在最后」是载重前提）",
+       not any("[速览] ann" in ln for ln in _tail_old)
+       and not any("[速览] crypto" in ln for ln in _tail_old))
+    # 纯 pending 场景（没有 ✗ 行）：靠"判读：FAIL"这条失败特征救不了「判读：没跑完」，
+    # 它只能靠"块长 ≤ 9 行"落进 tail ⇒ 这条钉死块长上限，谁给速览加行就红。
+    _tail_pend = _MECH.step_tail("\n".join(
+        _verdict[:2] + ["判读：没跑完（2 个域预算/超时用尽，下一晚继续）—— 不是失败，别按失败排查"]
+        + _dig))
+    ck("⑫e 纯 pending 场景（无 ✗ 行）下「判读：没跑完」**也落在 12 行 tail 内**"
+       "（它不匹配 `_FAIL_LINE`，只能靠速览块长 ≤9 保证 ⇒ 这条钉死块长上限）",
+       any("判读：没跑完" in ln for ln in _tail_pend)
+       and any(ln.startswith("[速览] ann") for ln in _tail_pend))
 
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1
@@ -790,8 +935,14 @@ def main(argv: list[str]) -> int:
               f"{str(nf if nf is not None else '-'):>7}"
               f"{(str(r.get('elapsed_s', '-')) + 's'):>10}"
               f"{str(r.get('rc', '-')):>5}  {verdict}")
-    print(f"合计新增原始层文件：{tot_new}")
     print()
+    # 🔴 2026-11-09（观测缺陷修）：收尾**再打一次**紧凑域速览，且**压在输出最末**。
+    #    病灶见 `tail_digest()` 的 docstring（台账 tail 只留末 12 行 ⇒ `ann`/`crypto` 每晚被截掉）。
+    #    ⚠️ 只改**可见性**：域表、判读行、rc、预算、判据一个字没动。
+    def _emit_digest() -> None:
+        for _ln in tail_digest(results, tot_new):
+            print(_ln)
+
     if real_bad:
         for r in pending_domains:              # 两类都要报，但不混在一个桶里
             print(f"   ⏱ {r['domain']}：rc={r.get('rc')} 预算/超时用尽（下一晚继续）")
@@ -800,14 +951,17 @@ def main(argv: list[str]) -> int:
         for r in real_bad:
             print(f"   ✗ {r['domain']}：rc={r.get('rc')} "
                   f"{r.get('error') or r.get('still_missing_sample')}")
+        _emit_digest()
         return 1
     if pending_domains:
         for r in pending_domains:
             print(f"   ⏱ {r['domain']}：rc={r.get('rc')} 预算/超时用尽（下一晚继续）")
-        # 🔴 收尾行**必须放在最后**：编排层只取输出尾部做判读（`日更机械._step_tail` /
-        #    `classify_pending` 的标记表），标记语落在尾部才认得出「没跑完」。
+        # 🔴 收尾行**必须落在台账 tail 内**：编排层只取输出尾部做判读（`日更机械._step_tail` /
+        #    `classify_pending` 的标记表）。`tail_digest()` 的块长 ≤9 行保证了这一点
+        #    （末 12 行 = 速览 9 + 合计 1 + 判读 1 + 前一行 1）。
         print(f"判读：没跑完（{len(pending_domains)} 个域预算/超时用尽，下一晚继续）"
               f"—— 不是失败，别按失败排查")
+        _emit_digest()
         return 1      # ⚠️ 仍是 1：「没跑完」**不是成功**（编排层记 PARTIAL、rc 仍非 0）
     # ---------------------------------------------------------------- 收尾：补完原料 ⇒ 重算派生
     # 🔴 2026-10-19 新增（**当天实测踩到**）：补拉会把**新正文/新数据**带进来，而派生表
@@ -837,6 +991,7 @@ def main(argv: list[str]) -> int:
             print(f"   派生重算（{_why}）：异常 {type(_e).__name__}: {_e}（不改 rc）")
     print(f"判读：PASS（{ok_n} 个域跑完；rc=1 表示该域「有失败项已记 fail、重跑自愈」，"
           f"不算编排失败）")
+    _emit_digest()
     return 0
 
 
