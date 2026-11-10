@@ -337,7 +337,14 @@ GATES = [
      str(ROOT / "scripts" / "v2" / "质检"),
      "表齐备/唯一键/分钟连续性/资金费结构/内部一致/水位（**离线**；对拍用 --online）", True,
      # 🆕 B3b：轻档跳过 C2 唯一键（211s / 占本域 262s 的 81%，且几乎恒绿）；全量档仍真跑。
-     [str(ROOT / "scripts" / "v2" / "质检" / "加密质检.py"), "--no-uniq", "--json"]),
+     [str(ROOT / "scripts" / "v2" / "质检" / "加密质检.py"), "--no-uniq", "--json"],
+     # 🆕 2026-11-10（Lead 拍板④，治 P0-4「判据写了没人跑」）：**全量档追加 `--full`**。
+     #    起因：门禁命令行一直没有 `--full` ⇒ **C15 硬档（逐日真 `count(*)`）与 C15b（内容摘要）
+     #    在门禁里永不执行**，于是"门禁全绿" ≠ "事实层↔业务层一致"（体检报告 §B.5 实测）。
+     #    为什么**只加在全量档**：`--full` 实测多花 ~5 分钟（C15 16s + C15b 86s + 因不走轻档
+     #    而真跑 C2 ~230s）⇒ 塞进 `--affect/--sec/--dev` 会让每次交付白等。
+     #    ⚠️ 这是**变严**（多跑两条判据），不是放宽；「交付档覆盖不减」的老规矩照旧。
+     ["--full"]),
     # 2026-10-28 新增（加密业务层重建 P1+P2）：**加密事实层** —— 事实层是「业务层可从
     # 原始层+事实层重建」的**唯一承接点**，它坏了（列序变了 / `_meta` 丢了 / 基线冒充可重建 /
     # 文件被截断）下游 P3 会把坏数据固化进新 lake，而**旧库那边一切照绿**（既有 C1~C18 一句都看不见）。
@@ -1687,15 +1694,24 @@ def _domains_by_class(kinds) -> 'list[str]':
     return [g[0] for g in GATES if _class_of(g[0]) in want]
 
 
-def pick_argv(gate, light_tier: bool) -> 'list[str]':
+def pick_argv(gate, light_tier: bool, full_tier: bool = False) -> 'list[str]':
     """→ 该域本轮实际执行的 argv（B3b，2026-10-30）。
 
-    规则：**只有非全量档**（`--sec/--dev/--affect`）且该域在 GATES 里声明了第 6 项（轻档命令）
-    才用轻档；**全量/交付档一律用完整命令**（交付档覆盖不减是硬要求）。
-    抽成纯函数是为了自检能直接喂 4 种组合（这条逻辑改错会让交付档悄悄少判据）。
+    规则（两条，互不替代）：
+      · **只有非全量档**（`--sec/--dev/--affect`）且该域声明了第 6 项（轻档命令）才用轻档；
+        **全量/交付档一律用完整命令**（交付档覆盖不减是硬要求）。
+      · 🆕 2026-11-10（Lead 拍板④）：第 7 项 = **全量档追加参数**（只加不减、永不替换），
+        **只在 `tier == "full"` 时**拼到末尾（`full_tier` 显式传，**不从 `light_tier` 反推** ——
+        `--only` 也是"非轻档"，但老板的原话是"**只在 --full 档跑**"，故 `--only` 不加）。用途 = 某域有一条「只在交付档值得跑」的重判据
+        （如「加密域质检」的 `--full` = C15 硬档 + C15b，实测 +5 分钟）—— 用第 7 项表达，
+        别另开第三条路（那会让「什么时候跑什么」变成两处真相）。
+    抽成纯函数是为了自检能直接喂多种组合（这条逻辑改错会让交付档悄悄少判据）。
     """
-    full = gate[1]
-    quick = gate[5] if len(gate) >= 6 else None
+    full = list(gate[1])
+    quick = list(gate[5]) if len(gate) >= 6 and gate[5] else None
+    extra = list(gate[6]) if len(gate) >= 7 and gate[6] else None
+    if full_tier and extra:
+        full = full + extra
     return quick if (light_tier and quick) else full
 
 
@@ -2290,6 +2306,18 @@ def _self_test(verbose: bool = False) -> list:
     chk("⑦ 全量档 ⇒ 用完整 argv", pick_argv(_g5, False) == ["full"], pick_argv(_g5, False))
     chk("⑦b 开发档 + 声明轻档 ⇒ 用 quick argv", pick_argv(_g6, True) == ["quick"], pick_argv(_g6, True))
     chk("⑦c 开发档 + 未声明轻档 ⇒ 仍用完整 argv", pick_argv(_g5, True) == ["full"], pick_argv(_g5, True))
+    # 🆕 2026-11-10（拍板④）：第 7 项「全量档追加参数」的两条边界
+    _g7 = ("D", ["x.py", "--json"], "cwd", "why", True, ["x.py", "--no-uniq", "--json"],
+           ["--full"])
+    chk("⑦e **全量档 + 第 7 项（全量追加）⇒ argv 末尾带 `--full`**（P0-4 的接线判据）",
+        pick_argv(_g7, False, True) == ["x.py", "--json", "--full"],
+        pick_argv(_g7, False, True))
+    chk("⑦f **快档（sec/dev/affect）+ 第 7 项 ⇒ 不许追加**（否则每次交付白等 5 分钟）",
+        pick_argv(_g7, True, False) == ["x.py", "--no-uniq", "--json"],
+        pick_argv(_g7, True, False))
+    chk("⑦g `--only` 档（非轻档但也不是 --full）⇒ **不许追加**（老板原话：只在 `--full` 档跑）",
+        pick_argv(_g7, False, False) == ["x.py", "--json"],
+        pick_argv(_g7, False, False))
     chk("⑦d **全量档 + 声明轻档 ⇒ 仍用完整**（交付档覆盖不减）",
         pick_argv(_g6, False) == ["full"], pick_argv(_g6, False))
 
@@ -2497,8 +2525,13 @@ def _print_plan(picked, skipped: dict, as_json: bool = False, tier: str = "") ->
     for name, argv, cwd, why in picked:
         s = hints.get(name)
         tot += s or 0.0
+        _g = next((g for g in GATES if g[0] == name), None)
+        # 2026-11-10（拍板④）：把「全量档追加参数」显出来 —— 否则 `--dry-run` 看不出
+        # `--full` 到底有没有接进去（判据看不见 = 等于没接）。
+        _fo = list(_g[6]) if (_g is not None and len(_g) >= 7 and _g[6]) else None
         rows.append({"domain": name, "class": _class_of(name),
-                     "cost_p50_s": (round(s, 1) if s is not None else None)})
+                     "cost_p50_s": (round(s, 1) if s is not None else None),
+                     "full_only_args": _fo})
     n_unk = sum(1 for r in rows if r["cost_p50_s"] is None)
     by_cls: dict = {}
     for g in GATES:
@@ -2526,6 +2559,11 @@ def _print_plan(picked, skipped: dict, as_json: bool = False, tier: str = "") ->
             print(f"{k:<10}{v[0]:>4}{v[1]:>6}")
     if skipped:
         print("跳过原因：" + "；".join(f"{k} {v} 个" for k, v in sorted(skipped.items())))
+    _fo_rows = [r for r in rows if r.get("full_only_args")]
+    if _fo_rows:
+        _eff = "**已生效**" if tier == "full" else "**不生效**（只有 `--full` 档才加）"
+        print("全量档追加参数（本档" + _eff + "）："
+              + "；".join(f"{r['domain']} → {' '.join(r['full_only_args'])}" for r in _fo_rows))
     for k in CLASSES:
         names = [r["domain"] for r in rows if r["class"] == k]
         if names:
@@ -3065,7 +3103,7 @@ def main() -> int:
         if _why_skip:
             _skipped[_why_skip] = _skipped.get(_why_skip, 0) + 1
             continue
-        picked.append((name, pick_argv(g, _light_tier), cwd, why))
+        picked.append((name, pick_argv(g, _light_tier, _tier == "full"), cwd, why))
     if a.dry_run:                      # B1：先看计划与预估，再决定跑不跑（dry-run 不跑域 ⇒ 不用确认）
         return _print_plan(picked, _skipped, as_json=a.json, tier=_tier)
     if not picked:
