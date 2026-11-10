@@ -2823,6 +2823,16 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                     if let LegHit::Stop(px) | LegHit::TakeProfit(px) = hit {
                         // 走**普通平仓**路径（不是强平：无清算费、不 blocked、不记 liquidations）
                         let tr = pf.close(code, px, None, t)?;
+                        // 🔴 **腿账本必须跟着净持仓一起动**（B5 缺陷修复，2026-11-11）：
+                        //    正常成交路径走 `apply_leg_trade`、强平路径走 `liq_trade`，两条都同步
+                        //    腿账本；价位出场是第一版**漏掉**的第三条 ⇒ 只要策略给仓位打了 `leg`
+                        //    标签，止损伤掉一条腿后「腿份额合计 ≠ 账本净持仓」⇒ `check_invariant`
+                        //    直接 fail-closed（实测 R5E：WLDUSDT 26116 ≠ 7749，整条回测被拒）。
+                        //    ⚠️ 这条不是"可选加固"：不打 `leg` 的策略走不到（`legs_enabled=false`
+                        //    时 `LegBook::apply` 是空操作），一旦打标签就是**必须**。
+                        if legs_enabled {
+                            apply_leg_trade(&pf, &mut legs, &tr, None)?;
+                        }
                         levels.clear(code);
                         match hit {
                             LegHit::Stop(_) => levels.stop_hit_n += 1,
