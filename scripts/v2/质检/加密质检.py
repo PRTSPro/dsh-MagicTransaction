@@ -11,11 +11,17 @@ r"""
 
 检查项（默认全离线；`--online` 才打网络）：
 
-    C1 表齐备与非空          `c1_tables` 的 `want` = **8 张表**（kline/funding/open_interest/long_short/
-                             taker_ratio/symbol_meta/import_log/fingerprint_log）都在且非空。
-                             ⚠️ 实库 11 张：`metrics_5m` / `daily_universe` / `funding_effective`
-                             **不在 C1 判据内**（已知缺口，登记于 `工作区\文档同步_20261107\过期清单` R-2，
-                             补进 `want` = 判据变严，需另立批次并先验这三表非空）
+    C1 表齐备与非空          `c1_tables` 的 `want` = **11 张表**（kline/funding/open_interest/long_short/
+                             taker_ratio/symbol_meta/import_log/fingerprint_log + **metrics_5m /
+                             daily_universe / funding_effective**）都在且**非空**。
+                             〔2026-11-10 **B9**：此前写死 **8 张** ⇒ 三张新表可以坏着而全绿
+                             （PLAN §3.2 S6 / 已知缺口 R-2）；补进来 = 判据变严〕
+    C18 v2 新表（3 张）      **B9 新增**：C18a 唯一键（`metrics_5m(symbol,period,ts)` /
+                             `daily_universe(trade_date,symbol)` / `funding_effective(symbol,funding_time)`）·
+                             C18b 逐日覆盖（以各表**自身最新一天**为右端取 14 天，单日符号数须
+                             ≥ 窗口中位×50% ⇒ 抓"某天只剩几只"；**不判新鲜度**，那是 C7/C11/C12 的事）·
+                             C18c `funding_effective.period_h` 合法集 `{1,2,4,8,12,24,NULL}`
+                             （周期真值错 ⇒ 资金费收付次数错；同符号多档 = 交易所行为，只报不判）
     C2 K 线唯一键             (symbol, freq, ts) 无重复
     C3 周期连续性             **逐周期**的日完整性（1m/5m/15m/30m/1h/**4h/8h**/1d；当日与各标的自身首日豁免），
                               缺口**分四档归因**（Q12(a)，2026-10-15）：
@@ -490,8 +496,13 @@ def q1(con, sql, params=None):
 
 def c1_tables(con, rep: Report) -> None:
     # 🔴 2026-10-05 review：fingerprint_log（2026-10-04 新增的内容指纹账本）原先不在表齐备判据里
+    # 🔴 **B9（2026-11-10）：C1 从 8 张补到 11 张**（加密域重构 PLAN §4 B9 / §3.2 S6 / 已知缺口 R-2）：
+    #    `metrics_5m`（2026-10-19 加）/ `daily_universe` / `funding_effective`（2026-10-28 P4 切库时加）
+    #    长期**不在 C1 的 `want` 里** ⇒ 新表可以坏着而全绿。补进来 = **判据变严**（不是放宽）。
+    #    同时新增 **C18**（`c18_v2_tables`）判这三张表的唯一键 / 逐日覆盖 / `period_h` 合法集。
     want = ["kline", "funding", "open_interest", "long_short", "taker_ratio",
-            "symbol_meta", "import_log", "fingerprint_log"]
+            "symbol_meta", "import_log", "fingerprint_log",
+            "metrics_5m", "daily_universe", "funding_effective"]
     have = {r[0] for r in con.execute(
         "SELECT table_name FROM information_schema.tables").fetchall()}
     missing = [t for t in want if t not in have]
@@ -512,6 +523,121 @@ def c1_tables(con, rep: Report) -> None:
                 f"空表 {empty} —— 表在但零行（先跑 落地\\加密日更.py 落该数据集）")
     else:
         rep.add("C1", "表齐备与非空", "PASS", f"{len(want)} 张表均有数据")
+
+
+# ---------------------------------------------------------------- C18 三张 v2 表（B9，2026-11-10）
+
+#: 2026-10-28 P4 切库后实库 = 11 张，而 C1 的 `want` 长期写死 8 张（`metrics_5m` /
+#: `daily_universe` / `funding_effective` 三张**不在判据里**）⇒ 新表可以坏着而全绿
+#: （加密域重构 PLAN §3.2 **S6** / 已知缺口 R-2）。B9 把三张补进 C1，并加本判据。
+#: 口径：(表, 唯一键列, 时间列, 说明)。
+C18_TABLES = (
+    ("metrics_5m", ("symbol", "period", "ts"), "ts", "5m 统计族（归档 daily/metrics）"),
+    ("daily_universe", ("trade_date", "symbol"), "trade_date", "逐日标的宇宙（PIT 池）"),
+    ("funding_effective", ("symbol", "funding_time"), "funding_time", "资金费生效行（带 period_h）"),
+)
+
+#: `funding_effective.period_h` 的**合法集合**（真实结算周期）。
+#: 2026-11-10 实测分布：1h 73,164 / 2h 559 / 4h 1,386,870 / 8h 771,466 / 24h 310 / NULL 588
+#: ⇒ 出现集合外的值（例 `3`）说明周期真值写错了 ⇒ **资金费收付次数就错了**，必须判红。
+#: `12` 也在集合里：交易所历史上个别标的用过 12h（保守留档，不放宽"非整小时"的判定）。
+PERIOD_H_LEGAL = (1, 2, 4, 8, 12, 24, None)
+
+#: 逐日覆盖窗口（相对**该表自己的最新一天**，不是相对今天）——本判据**不判新鲜度**：
+#: "表整体落后"是 C7/C11/C12 的事，这里只看"窗口内有没有某天整片空/只剩几只"。
+C18_DAYS = 14
+#: 窗口内单日符号数下限 = 窗口内**中位数 × 50%**（相对自身水平，避免把 529 只写死成阈值）
+C18_MIN_RATIO = 0.5
+
+
+def c18_v2_tables(con, rep: Report, *, check_uniq: bool = True) -> None:
+    """C18：三张 v2 新表（`metrics_5m` / `daily_universe` / `funding_effective`）的结构与覆盖。
+
+    四件事，各自能红：
+
+    - **C18a 唯一键**（`--no-uniq` 轻档跳过并记 **SKIP**，与 C2 同口径 —— "没验"不许记成 PASS）：
+      逐表 `GROUP BY 唯一键 HAVING count(*)>1`，非 0 ⇒ FAIL 并点名首例。
+    - **C18b 逐日覆盖**：以该表**自己的最新一天**为右端取 `C18_DAYS` 天，逐日 `count(DISTINCT symbol)`
+      必须 ≥ 窗口中位数 × `C18_MIN_RATIO`；某天塌到几只 ⇒ FAIL 并点名日期。
+      ⚠️ **不判新鲜度**（整体落后不归本条；那是 C7/C11/C12 的活），否则每天都会假红一次。
+    - **C18c `period_h` 合法集**：值必须 ∈ `{1,2,4,8,12,24,NULL}`，否则 FAIL
+      （周期真值错 ⇒ 资金费收付次数错，属"静默改数"那一类）。
+      「同符号多档」（周期切换，2026-11-10 实测 420 只）**只报不判** —— 那是交易所行为。
+    - **C18d 表缺失 ⇒ FAIL**（C1 已判齐备，这里独立再判一次：让 C18 自己能说清缺哪张，
+      而不是"因为 C1 红了所以 C18 没结论"）。
+    """
+    have = {r[0] for r in con.execute(
+        "SELECT table_name FROM information_schema.tables").fetchall()}
+    missing = [t for t, *_ in C18_TABLES if t not in have]
+    if missing:
+        rep.add("C18", "v2 新表（3 张）", "FAIL",
+                f"缺表 {missing} —— 这三张是 2026-10-28 P4 切库后的在役表（C1 的 want 已含它们）")
+        return
+    rep.add("C18", "v2 新表（3 张）", "PASS",
+            f"三张表齐备：{', '.join(t for t, *_ in C18_TABLES)}")
+
+    # ── C18a 唯一键
+    if not check_uniq:
+        rep.add("C18a", "v2 新表唯一键", "SKIP",
+                "轻档跳过（--no-uniq）—— 全量档会真跑；别把 SKIP 当 PASS")
+    else:
+        bad = []
+        detail = []
+        for t, keys, _tcol, _why in C18_TABLES:
+            k = ", ".join(keys)
+            n = q1(con, f"SELECT count(*) FROM (SELECT {k}, count(*) c FROM {t} "
+                        f"GROUP BY {k} HAVING count(*)>1)")[0]
+            detail.append(f"{t} {n}")
+            if n:
+                sample = con.execute(
+                    f"SELECT {k} FROM {t} GROUP BY {k} HAVING count(*)>1 LIMIT 3").fetchall()
+                bad.append(f"{t} 重复 {n} 组（首例 {sample[0] if sample else '?'}）")
+        if bad:
+            rep.add("C18a", "v2 新表唯一键", "FAIL", "；".join(bad))
+        else:
+            rep.add("C18a", "v2 新表唯一键", "PASS",
+                    "三表唯一键无重复（" + " / ".join(detail) + "）")
+
+    # ── C18b 逐日覆盖（相对该表自己的最新一天）
+    bad = []
+    detail = []
+    for t, _keys, tcol, _why in C18_TABLES:
+        rows = con.execute(
+            f"SELECT CAST({tcol} AS DATE) d, count(DISTINCT symbol) ns FROM {t} "
+            f"GROUP BY 1 ORDER BY 1 DESC LIMIT {C18_DAYS}").fetchall()
+        if not rows:
+            bad.append(f"{t} 窗口内一行都没有")
+            continue
+        ns = sorted(int(r[1] or 0) for r in rows)
+        med = ns[len(ns) // 2]
+        floor = int(med * C18_MIN_RATIO)
+        thin = [(str(r[0]), int(r[1] or 0)) for r in rows if int(r[1] or 0) < max(floor, 1)]
+        detail.append(f"{t} {len(rows)} 天（{rows[-1][0]}~{rows[0][0]}）中位 {med} 只/天")
+        if thin:
+            bad.append(f"{t} 有 {len(thin)} 天符号数 < 中位×50%（{floor} 只）：{thin[:3]}")
+    if bad:
+        rep.add("C18b", "v2 新表逐日覆盖", "FAIL", "；".join(bad) + "｜" + "；".join(detail))
+    else:
+        rep.add("C18b", "v2 新表逐日覆盖", "PASS",
+                f"最近 {C18_DAYS} 天无塌方（相对各表自身水平，**不判新鲜度**）："
+                + "；".join(detail))
+
+    # ── C18c period_h 合法集
+    rows = con.execute("SELECT period_h, count(*) n FROM funding_effective "
+                       "GROUP BY 1 ORDER BY 1").fetchall()
+    illegal = [(p, int(n)) for p, n in rows if p not in PERIOD_H_LEGAL]
+    dist = " / ".join(f"{p}:{int(n)}" for p, n in rows)
+    if illegal:
+        rep.add("C18c", "period_h 合法集", "FAIL",
+                f"非法周期 {illegal}（合法集 {PERIOD_H_LEGAL}）—— 周期真值错 ⇒ 资金费收付次数错；"
+                f"全量分布 {dist}")
+    else:
+        multi = q1(con, "SELECT count(*) FROM (SELECT symbol FROM funding_effective "
+                        "WHERE period_h IS NOT NULL GROUP BY 1 "
+                        "HAVING count(DISTINCT period_h)>1)")[0]
+        rep.add("C18c", "period_h 合法集", "PASS",
+                f"全部落在 {PERIOD_H_LEGAL}（{dist}）；同符号多档（周期切换）{multi} 只"
+                f" = 交易所行为，只报不判")
 
 
 # ---------------------------------------------------------------- C2 唯一键
@@ -3633,6 +3759,67 @@ def _selftest_db_cases() -> list:
     ])
     _fc = _failclosed()
 
+    # ── B9（2026-11-10）：C1 补到 11 张 + C18 两条负例 ────────────────────────────
+    # 为什么必须"库上跑"：C1 与 C18 都是**查表的判据**，纯函数自证一条都测不到它们。
+    # 这三例钉住「新判据真的在判」：
+    #   ⑧ 只给 8 张（P4 切库前的旧形态）⇒ C1 **必须 FAIL 并点名三张新表**
+    #     （负例化身 = 把 `want` 改回 8 张 ⇒ 本例如绿 ⇒ 判据失效）；
+    #   ⑨ 11 张齐备 ⇒ C1 PASS（正例，防"恒红也算红"）；
+    #   ⑩ `period_h=3` ⇒ C18c 必须 FAIL（周期真值写错的形态）；合法 4/8 ⇒ PASS。
+    _WANT11 = ["kline", "funding", "open_interest", "long_short", "taker_ratio",
+               "symbol_meta", "import_log", "fingerprint_log",
+               "metrics_5m", "daily_universe", "funding_effective"]
+
+    def _mk_c1(tables):
+        """建一组**一行的**空壳表（C1 只看"在且非空"）。"""
+        c = duckdb.connect()
+        for t in tables:
+            c.execute(f"CREATE TABLE {t}(x VARCHAR)")
+            c.execute(f"INSERT INTO {t} VALUES ('a')")
+        return c
+
+    def _c1(tables):
+        c = _mk_c1(tables)
+        rep = Report()
+        try:
+            c1_tables(c, rep)
+        finally:
+            c.close()
+        return rep.checks[-1] if rep.checks else {"status": "（无结论）", "detail": ""}
+
+    def _mk_c18(period_hs):
+        """三张 v2 表的最小可跑形态：3 天 × 2 只 + 指定周期。"""
+        c = duckdb.connect()
+        c.execute("CREATE TABLE metrics_5m(symbol VARCHAR, period VARCHAR, ts TIMESTAMP)")
+        c.execute("CREATE TABLE daily_universe(trade_date DATE, symbol VARCHAR)")
+        c.execute("CREATE TABLE funding_effective(symbol VARCHAR, funding_time TIMESTAMP, "
+                  "period_h BIGINT)")
+        for d in range(3):
+            for s in ("AAAUSDT", "BBBUSDT"):
+                c.execute("INSERT INTO metrics_5m VALUES (?, '5m', ?)",
+                          [s, datetime(2026, 11, 1 + d, 0, 0)])
+                c.execute("INSERT INTO daily_universe VALUES (?, ?)",
+                          [datetime(2026, 11, 1 + d).date(), s])
+                c.execute("INSERT INTO funding_effective VALUES (?, ?, ?)",
+                          [s, datetime(2026, 11, 1 + d, 8, 0), period_hs[d % len(period_hs)]])
+        return c
+
+    def _c18(period_hs):
+        c = _mk_c18(period_hs)
+        rep = Report()
+        try:
+            c18_v2_tables(c, rep)
+        finally:
+            c.close()
+        rows = {r["id"]: r for r in rep.checks}
+        return rows.get("C18c") or {"status": "（无结论）", "detail": "C18c 没产出"}
+
+    _c1_8 = _c1([t for t in _WANT11 if t not in
+                 ("metrics_5m", "daily_universe", "funding_effective")])
+    _c1_11 = _c1(_WANT11)
+    _c18_bad = _c18((3, 4))
+    _c18_ok = _c18((4, 8))
+
     return [
         ("C2★ 分块回归：干净库 ⇒ PASS（25 只 = 2 块都扫过）",
          _c2_ok["status"] == "PASS", f"{_c2_ok['status']} {_c2_ok['detail'][:60]}"),
@@ -3652,6 +3839,19 @@ def _selftest_db_cases() -> list:
          f"{_c3_short['status']} {_c3_short['detail'][:80]}"),
         ("C★ fail-closed：判据自己炸了 ⇒ 记 FAIL（含 fail-closed 字样）、**不许崩掉整轮**",
          _fc[0], _fc[1]),
+        # ── B9（2026-11-10）三条 ──────────────────────────────────────────────
+        ("C1★ B9 负例：只给 8 张（P4 切库前形态）⇒ **必须 FAIL 并点名三张新表**"
+         "（把 want 改回 8 张 ⇒ 本例变绿 ⇒ 说明判据没在判）",
+         _c1_8["status"] == "FAIL" and "metrics_5m" in _c1_8["detail"]
+         and "funding_effective" in _c1_8["detail"], f"{_c1_8['status']} {_c1_8['detail'][:100]}"),
+        ("C1★ B9 正例：11 张齐备 ⇒ PASS 且判词写「11 张表均有数据」",
+         _c1_11["status"] == "PASS" and "11 张表均有数据" in _c1_11["detail"],
+         f"{_c1_11['status']} {_c1_11['detail'][:100]}"),
+        ("C18★ B9 负例：`period_h=3`（非法周期）⇒ **必须 FAIL**（周期真值错 ⇒ 资金费次数错）",
+         _c18_bad["status"] == "FAIL" and "非法周期" in _c18_bad["detail"],
+         f"{_c18_bad['status']} {_c18_bad['detail'][:100]}"),
+        ("C18★ B9 正例：`period_h ∈ {4,8}` ⇒ PASS（防'恒红也算红'）",
+         _c18_ok["status"] == "PASS", f"{_c18_ok['status']} {_c18_ok['detail'][:100]}"),
     ]
 
 
@@ -4918,6 +5118,10 @@ def main(argv: list) -> int:
         emit(as_json, rep, t0)
         return 1
     c1_tables(con, rep)
+    # C18（2026-11-10，B9）：三张 v2 新表的结构与覆盖 —— C1 只判"在且非空"，
+    # 判不了"唯一键有没有重复 / 某天是不是只剩几只 / period_h 写没写错"。
+    rep.step("c18_v2_tables", c18_v2_tables, con, rep, check_uniq=not no_uniq,
+             cid="C18", cname="v2 新表（3 张）")
     if no_uniq:
         rep.add("C2", "唯一键无重复", "SKIP", "轻档跳过（--no-uniq）—— 全量档会真跑；别把 SKIP 当 PASS")
     else:

@@ -158,6 +158,13 @@ _PY: list[dict] = [
     dict(domain="qc", verb="制品新鲜度", kind="py", entry="scripts/v2/质检/制品新鲜度.py", stability="稳定", writes=False, machine=True, dry=False, doc="制品新鲜度门禁：release 二进制必须比它依赖的源码新。"),
     dict(domain="qc", verb="加密取数回归", kind="py", entry="scripts/v2/质检/加密取数回归.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密取数回归 —— 2026-10-20「脚本升级」三条验收判据的机械版（**离线、可判红**）。"),
     dict(domain="qc", verb="加密口径对拍", kind="py", entry="scripts/v2/质检/加密口径对拍.py", stability="工作台", writes=False, machine=True, dry=False, doc="加密市场规则口径 oracle + Rust 金标生成器（2026-10-02，加密支持 阶段 3）"),
+    # 🔴 2026-11-10（加密域重构 PLAN §4 B0 / B0b）：两个新判据脚本。`stability="稳定"` 的依据 =
+    #    注册表口径「被 `质检\门禁.py` 引用」——两者都是门禁域载体（域「加密口径代数」/「加密文档断言」），
+    #    不是人工按需调用的工作台工具。⚠️ 本块是机械生成块（生成器 = 一次性工作区脚本
+    #    `工作区\CLI升级_20261020\_生成注册表2.py`，已停更 3 周、重跑会丢后期手加条目）⇒ 本轮手工加行，
+    #    判据交给门禁「CLI 注册表」域（F11 双向一致）逐条核。
+    dict(domain="qc", verb="加密口径代数", kind="py", entry="scripts/v2/质检/加密口径代数.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密口径世代判据（PLAN §4 B0）：扫 1,977 个 metrics.json 把 costs 组合映射到世代；未登记组合 / 与 NOTES 声明不一致 ⇒ 红；5 例自证恒跑"),
+    dict(domain="qc", verb="加密文档断言", kind="py", entry="scripts/v2/质检/加密文档断言.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密域文档断言台账判据（PLAN §4 B0b）：逐项 proof（grep≥N / 必须已消失 / 命令 rc=0）+ 错句还在=红；5 例自证恒跑"),
     dict(domain="qc", verb="加密质检", kind="py", entry="scripts/v2/质检/加密质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密域质检（ducklake_crypto，2026-10-02 新增）"),
     # 🔴 2026-10-29（生产就绪轮，DEF-20261029-05）：
     #   · `加密覆盖自愈` = 缺口自愈载体（C16 口径找缺口 → vision/REST 补原始层；挂 cryptonight 的 n2b）
