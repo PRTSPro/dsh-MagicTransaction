@@ -95,13 +95,21 @@ _RE_SUMMARY = re.compile(r"结果：PASS=(\d+)\s*FAIL=(\d+)(?:\s*SKIP=(\d+))?")
 _RE_SUMMARY_OLD = re.compile(r"合计：(\d+)\s*通过\s*/\s*(\d+)\s*失败")
 
 # (键, 文件名, 说明)
+# 🔴 `文件名` 可以是**一个字符串**，也可以是**多个文件的元组**（B1 · 2026-11-10）：
+#    多文件 = 同一套件的多个钉子，聚合口径见 main() 里的循环（rc 取任一非 0、计数求和、
+#    每个文件都必须打汇总行）。为什么需要：新增判据若另起一个套件键，`--only <老键>`
+#    就**跑不到它** —— 本仓栽过四次的「判据没人跑」正是这个形态。
 SUITES = [
     ("core", "run_tests.py", "阶段 2 验收：防前视/性能/契约"),
     ("manage", "test_manage.py", "manage 契约与两遍管线"),
     ("universe", "test_universe.py", "universe 解析/池/逐日成分"),
     ("loop", "test_loop.py", "研发循环状态机"),
     ("reports", "test_reports.py", "回测产物 9 件套/复现"),
-    ("crypto", "test_crypto.py", "加密域：源判定/universe/装配口径/市场路由/两域守卫"),
+    ("crypto", ("test_crypto.py", "test_crypto_cost_provenance.py",
+                "test_crypto_meta_provenance.py"),
+     "加密域：源判定/universe/装配口径/市场路由/两域守卫"
+     " + **成本/资金费来源回显**（B1：EngineDefault/Config/Flag 三态 + 零回归 + 撒谎必拒）"
+     " + **交易所真值入仓**（B6：meta_source 三态 + tiers_env + 新鲜度判据能变红）"),
     # 2026-10-16 缺陷单 DEF-20261016-06：crypto: 清单的字符集 [A-Z0-9]{2,20} 比库内真实符号集窄
     # （symbol_meta 528 行里 5 个非 ASCII 符号）⇒ 一个符号就让整串（253 只）失配。本套件钉住
     # 「逐符号点名」：含负对照（旧文案必须判红）+ 真变异证明（关掉修复 ⇒ 17 例 FAIL）。
@@ -485,28 +493,45 @@ def main() -> int:
     rows, failed = [], []
     t_all = time.time()
     for key, fn, desc in picked:
-        path = os.path.join(HERE, fn)
+        # 🔴 一个套件可以是**多个文件**（B1 · 2026-11-10）：`test_crypto_cost_provenance.py`
+        #    挂在 `crypto` 套件里，而不是另起一个键 —— 否则判据 `--only crypto` 跑不到它，
+        #    而"新测试没人跑"正是本仓栽过四次的同款（见文件头 D3 段）。
+        #    聚合口径：套件 rc = 任一文件非 0 即非 0；PASS/FAIL/SKIP 逐文件求和；
+        #    **每个文件都必须打汇总行**（任一文件缺 ⇒ 整个套件按「无汇总行」判红）。
+        fns = (fn,) if isinstance(fn, str) else tuple(fn)
         t0 = time.time()
-        r = subprocess.run([PY, path] + extra, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", cwd=HERE,
-                           # 子套件也钉 UTF-8：它们同样打印 `✓`/`⚠`（同上，防 GBK 假红）
-                           # + 临时根（2026-10-22）：套件的 mkdtemp 不许落仓根
-                           env={**os.environ, "PYTHONIOENCODING": "utf-8", **_TMP_ENV})
+        outs: list[str] = []
+        rcs: list[int] = []
+        sums = []
+        for _fn in fns:
+            path = os.path.join(HERE, _fn)
+            r = subprocess.run([PY, path] + extra, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", cwd=HERE,
+                               # 子套件也钉 UTF-8：它们同样打印 `✓`/`⚠`（同上，防 GBK 假红）
+                               # + 临时根（2026-10-22）：套件的 mkdtemp 不许落仓根
+                               env={**os.environ, "PYTHONIOENCODING": "utf-8", **_TMP_ENV})
+            _out = (r.stdout or "") + (r.stderr or "")
+            rcs.append(r.returncode)
+            outs.append(_out if len(fns) == 1 else f"### {_fn}\n{_out}")
+            sums.append(_summary_of(_out))
         el = time.time() - t0
-        out = (r.stdout or "") + (r.stderr or "")
-        sm = _summary_of(out)
-        rows.append({"key": key, "fn": fn, "rc": r.returncode, "el": el,
+        out = "\n".join(outs)
+        sm = None if any(s is None for s in sums) else (
+            sum(s[0] for s in sums), sum(s[1] for s in sums), sum(s[2] for s in sums))
+        rc = next((c for c in rcs if c != 0), 0)
+        fn_label = "+".join(fns)
+        rows.append({"key": key, "fn": fn_label, "rc": rc, "el": el,
                      "sum": sm, "out": out})
-        if r.returncode != 0:
-            failed.append((key, fn, out, f"rc={r.returncode}"))
+        if rc != 0:
+            failed.append((key, fn_label, out, f"rc={rc}（逐文件 rc={rcs}）"))
         elif sm is None:
             # D3：rc=0 但**没有汇总行** ⇒ 这套件到底跑了几条判据没人能核（修复前
             # `test_etf_source.py` 就是这样，总表只能显示「（无汇总行）」）。
-            failed.append((key, fn, out,
+            failed.append((key, fn_label, out,
                            "rc=0 但没有汇总行（每套件必须打一行 "
                            "`结果：PASS=… FAIL=… SKIP=…`）"))
         elif sm[1] != 0:
-            failed.append((key, fn, out, f"汇总行 FAIL={sm[1]} 但 rc=0（自相矛盾）"))
+            failed.append((key, fn_label, out, f"汇总行 FAIL={sm[1]} 但 rc=0（自相矛盾）"))
 
     # 清掉测试临时目录（D8，2026-10-21 扩口径）：
     # ① `_adata_*` = **唯一名**家族（mkdtemp）⇒ 只可能是测试产物、永不复用 ⇒ **全删**（含

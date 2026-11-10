@@ -1303,6 +1303,34 @@ def _inputs_block(before: dict[str, Any] | None, after: dict[str, Any] | None,
     }
 
 
+def _tiers_env_of(used: list[str], repo: Path, ws: Path) -> str:
+    """读**实际使用的**档位文件 `_meta` 里的环境标记（B6 · 2026-11-10）。
+
+    为什么必须有：`mmr_tiers_binance.json` 的 `_meta.env = "testnet"`，而它自述
+    "testnet 档位是否等于 live **未验证**"（U-3 未验证项）⇒ 用了它就必须在产物里
+    **标明这是未验证的 testnet 档位**，不许让 testnet 值冒充 live。
+
+    返回：`testnet_unverified` / `live` / `unknown`（读不到文件或缺字段）。
+    """
+    for _nm in ("mmr_tiers_binance.json", "mmr_tiers.json"):
+        if _nm not in used:
+            continue
+        for _root in (repo, ws):
+            _p = _root / _nm
+            if not _p.exists():
+                continue
+            try:
+                _m = json.loads(_p.read_text(encoding="utf-8")).get("_meta") or {}
+            except (OSError, json.JSONDecodeError):
+                return "unknown"
+            # `source_env`（B6 新增字段）优先，兼容旧文件的 `env`（mmr_tiers_binance.json 用它）
+            _env = str(_m.get("source_env") or _m.get("env") or "").strip().lower()
+            if _env == "testnet":
+                return "testnet_unverified"
+            return _env or "unknown"
+    return "unknown"
+
+
 def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     """pl 需含 strategy（策略文件）与 bars（快照）；可选 out_dir/fill_mode/defer_max/exe/
     converge（manage 迭代上限）/max_positions（缺省读策略 params）。"""
@@ -1580,6 +1608,79 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 时间 UTC naive、无复权（恒等双视图）、7×24 无停牌涨跌停 —— 见 sources 段注释。
         # 成交口径缺省（`next_open`）已在上方按**表声明**统一处理（`default_fill_mode`）。
         _cf = crypto_freq(bars_in)
+        # ══════════════════════════════════════════════════════════════════════════
+        # B1（加密域重构 W0，2026-11-10）：**成本/资金费来源回显**（PLAN §3.2 S2）
+        # ══════════════════════════════════════════════════════════════════════════
+        # 问题：产物 `crypto.costs` 此前只有**值**，没有"这个值是谁选的"。D1（平仓按 maker、
+        # 实盘 100% MARKET = taker 5bp）与 D3（资金费按 8h 槽位、库里 4h 占 62.1%）的共同
+        # 根因之一就是：**没人知道自己用的是缺省**。
+        #
+        # 做法：本段把每一项的来源算出来，用**一个**透传旗标 `--cost-provenance <json>`
+        # 交给引擎；引擎只把它写进产物（`crypto.costs.sources` / `crypto.costs_incomplete`
+        # / `crypto.generation`），**不改任何计算**（缺省不给 ⇒ 引擎侧全 `Unknown`）。
+        # 来源判定：`pl`（CLI）显式 → `Flag`；策略 `CONFIG`/`CONFIG.params` 声明 → `Config`；
+        # 交易所真值表 → `Table`；管线自动装配/本轮不适用 → `Auto`；都没人给 → `EngineDefault`。
+        _cost_src: dict[str, str] = {}
+
+        def _pick(_key):
+            """取值**并记来源**：`pl` > `CONFIG` 顶层 > `CONFIG.params`；都没有 ⇒ (None, EngineDefault)。
+
+            ⚠️ 与既有口径对齐：本段几个加密键（`liq_trigger` / `leverage_brackets` /
+            `symbol_filters` / 账户级闸…）本来就是"pl > CONFIG > params"三级，
+            这里把成本键并对齐 —— 代价：**策略在 CONFIG 里声明的成本键此前被静默忽略**
+            （文档还写着"成本只能走 CLI"），现在首次生效。仓内 0 个策略声明这些键
+            （`grep` 实测，2026-11-10），故**存量读数逐位不变**（零回归判据已实测）。
+            为什么必须这样：`Config` 这个来源若不能真生效，产物就会说"这是策略选的"
+            而实际用的是引擎缺省 —— 那比没有这个字段更坏。
+            """
+            if pl.get(_key) is not None:
+                _cost_src[_key] = "Flag"
+                return pl[_key]
+            if strat.config.get(_key) is not None:
+                _cost_src[_key] = "Config"
+                return strat.config[_key]
+            if (strat.params or {}).get(_key) is not None:
+                _cost_src[_key] = "Config"
+                return (strat.params or {})[_key]
+            _cost_src.setdefault(_key, "EngineDefault")
+            return None
+
+        # 🔴 **交易所真值文件的查找顺序**（B6，2026-11-10）：`pl` 显式 > **仓内快照**
+        # （`scripts\v2\元数据\crypto\`，进版本控制）> `报告\元数据\crypto\`（legacy，
+        # gitignore —— 新 clone / 换目录就没有）> 引擎缺省。
+        # 两个目录都可用环境变量改道（**只给测试/临时复现用**，缺省行为不变；
+        # 与 `ADATA_RUNS_ROOT` 同款理由：让"没有 `报告\元数据\` 的目录"这种真实场景
+        # 能被一条判据钉住，而不是靠人手改盘符）。
+        _meta_repo = Path(os.environ.get("ADATA_CRYPTO_META_REPO")
+                          or (Path(REPO_ROOT) / "scripts" / "v2" / "元数据" / "crypto"))
+        _meta_ws = Path(os.environ.get("ADATA_CRYPTO_META_WS")
+                        or (Path(REPO_ROOT) / "报告" / "元数据" / "crypto"))
+        _meta_used: list[str] = []
+        _meta_missing: list[str] = []
+        #: 文件名 → 实际用的**根**（`repo` / `workspace`）—— `meta_source` 与事后对账都靠它
+        _meta_roots: dict[str, str] = {}
+
+        def _meta_lookup_desc(_nm: str) -> str:
+            """告警文案用：把查找顺序写成一行（两个根相同时去重，别打印同一个路径两遍）。"""
+            _seen: list[str] = []
+            for _r in (_meta_repo, _meta_ws):
+                _p = _r / _nm
+                if str(_p) not in _seen:
+                    _seen.append(str(_p))
+            return " 与 ".join(_seen)
+
+        def _meta_find(*_names):
+            """按 仓内 > legacy 顺序找真值文件；返回 `Path | None`，并记账来源。"""
+            for _root, _label in ((_meta_repo, "repo"), (_meta_ws, "workspace")):
+                for _nm in _names:
+                    _p = _root / _nm
+                    if _p.exists():
+                        _meta_used.append(_nm)
+                        _meta_roots[_nm] = _label
+                        return _p
+            _meta_missing.append(_names[0])
+            return None
+
         # 🔴 **成本/成交口径透传（2026-10-04 实盘保真轮）**：此前策略层**从不传**
         # `--taker-rate/--maker-rate/--slippage`（只有 xcheck 测试手搓 exe 时传），
         # 于是所有人的回测都跑在"开仓 taker、平仓 maker、两侧各吃 5bp 滑点"这一套
@@ -1587,28 +1688,48 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 平仓改 taker ⇒ 总收益 −3.02pp；滑点关掉 ⇒ −21.73% → −10.75%（10.98pp）。
         # ⇒ 让调用侧能显式指定，并把这些值**回显进产物**（引擎 `crypto.costs`）。
         #   缺省仍走引擎缺省（参考实现口径）—— 不改历史 run 的语义，但可一键贴近实盘。
+        # 🔴 B1（2026-11-10）：取值改走 `_pick`（多了来源记账 + **策略 CONFIG 声明首次生效**；
+        #    仓内 0 个策略声明这些键 ⇒ 存量读数逐位不变，理由见 `_pick` 的 docstring）。
         for _k, _flag in (("taker_rate", "--taker-rate"), ("maker_rate", "--maker-rate"),
                           ("slippage", "--slippage"), ("exit_fill", "--exit-fill"),
                           ("liq_fee_rate", "--liq-fee-rate")):
-            if pl.get(_k) is not None:
-                crypto_extra += [_flag, str(pl[_k])]
-        if pl.get("liq_forfeit_margin"):
+            _v = _pick(_k)
+            if _v is not None:
+                crypto_extra += [_flag, str(_v)]
+        # ⚠️ 布尔开关没有"关"的旗标形态：值 falsey ⇒ **不传旗标** ⇒ 来源必须回到
+        # `EngineDefault`（"声明成与缺省同值"在引擎眼里就是没给）。若在这里写 `Flag`，
+        # 引擎的一致性校验会当场 bad_args（2026-11-10 实测踩过 `funding_rate` 同款）。
+        _lfm = _pick("liq_forfeit_margin")
+        if _lfm:
             crypto_extra.append("--liq-forfeit-margin")
+        else:
+            _cost_src["liq_forfeit_margin"] = "EngineDefault"
         # 🔴 **逐符号维持保证金档位 + 强平清算费**（2026-10-15 缺陷单 D-MMR / D-LIQFEE）：
         # 档位是**逐标的**的（BTC 首档 0.4% / DOGE 1.0% / PEPE 2%），简化表是一张全局表
         # ⇒ 大仓位下差 2~7 倍，而强平距离对 mmr 线性敏感。产物 `报告\元数据\crypto\mmr_tiers.json`
         # 由 `工作区\缺陷清算_20261015\_gen_mmr_tiers.py` 从交易所档位页生成（逐符号 + 累进式）。
-        # 优先级：`pl["maint_tiers"]`（显式，含显式关闭 `""`）> 产物文件存在即自动启用 > 不用。
+        # 优先级：`pl["maint_tiers"]`（显式，含显式关闭 `""`）> 真值文件存在即自动启用 > 不用。
         # ⚠️ 自动启用会**改加密回测的强平判定**（收紧方向、产物里 `costs.maint_tiers` 可见）
         #    —— 这是 D-MMR 的修复本体，不是静默漂移。
-        # 🔴 DEF-20261027-12（2026-10-27）：把"仓内真值用了哪一份 / 缺了哪几份"记进产物
+        # 🔴 DEF-20261027-12（2026-10-27）：把"真值用了哪一份 / 缺了哪几份"记进产物
         #    （`keep["crypto_meta"]`），让"在新目录跑 ⇒ 静默退回引擎缺省"这件事**可被检索/判据抓**，
         #    而不是只靠 stderr 告警（告警会被日志淹没）。这是**加字段**（契约只许加不许改）。
-        _meta_used: list[str] = []
-        _meta_missing: list[str] = []
+        # 🔴 B6（2026-11-10）：查找顺序改为 **`pl` 显式 > 仓内快照 > `报告\元数据\` legacy > 缺省**
+        #    —— 仓内快照进版本控制 ⇒ 新 clone / 换目录跑不再"静默退回缺省"（S5）。
+        _mt_found = False
         if "maint_tiers" in pl:
             if pl.get("maint_tiers"):
                 crypto_extra += ["--maint-tiers", str(pl["maint_tiers"])]
+                _cost_src["maint_tiers"] = "Flag"
+                _mt_found = True
+            else:
+                # 显式传空串 = **显式关闭档位**：没有旗标可传 ⇒ 记 `Auto`（"本轮不适用"），
+                # 不许记 `Flag`（否则引擎的一致性校验会判"说显式却没旗标"= bad_args）。
+                _cost_src["maint_tiers"] = "Auto"
+        elif _pick("maint_tiers") is not None:
+            # 策略 CONFIG/params 声明的路径（已在 `_pick` 里记成 Config）
+            crypto_extra += ["--maint-tiers", str(_pick("maint_tiers"))]
+            _mt_found = True
         else:
             # 🔴 **2026-10-23 修：优先用币安真值**。此前只找 `mmr_tiers.json`，而那份文件的
             #    档位 `source = "okx_public_position_tiers_archived"` —— **档位来自 OKX**、
@@ -1616,22 +1737,18 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             #    DOGEUSDT 48×、XRPUSDT 66×；SOLUSDT 维持保证金率 0.40% vs 币安 **1.00%**。
             #    ⇒ 中大规模仓位被判进错误的低档（低 MMR）⇒ 强平价系统性偏乐观。
             #    口径正确性 > 读数可比性：引擎只对**真实交易规则**负责（老板 2026-10-23 明示）。
-            _mtd = Path(REPO_ROOT) / "报告" / "元数据" / "crypto"
-            for _name in ("mmr_tiers_binance.json", "mmr_tiers.json"):
-                _mt = _mtd / _name
-                if _mt.exists():
-                    crypto_extra += ["--maint-tiers", str(_mt)]
-                    _meta_used.append(_name)
-                    break
+            _mt = _meta_find("mmr_tiers_binance.json", "mmr_tiers.json")
+            if _mt is not None:
+                crypto_extra += ["--maint-tiers", str(_mt)]
+                _cost_src["maint_tiers"] = "Table"
+                _mt_found = True
             else:
                 # 🔴 DEF-20261027-12（2026-10-27）：**缺真值表必须出声**（此前是静默跳过）。
-                # `报告\` 是 gitignore 的 ⇒ 在新 clone / git worktree / 拷到别的目录里跑时，
-                # 这两份真值文件不存在，档位静默退回引擎缺省 ⇒ 同一份代码两个目录读数差 ~3%
-                # （实测 total_return 0.020521 vs 0.021108，各自稳定）。只告警、不改行为。
-                _meta_missing.append("mmr_tiers_binance.json")
-                print(f"[crypto] ⚠️ 缺维持保证金真值表：{_mtd / 'mmr_tiers_binance.json'} 不存在 ⇒ "
-                      f"档位退回**引擎缺省**，本 run 的强平/费用读数与其他目录的 run **不可直接比**"
-                      f"（报告\\元数据\\ 不在 git 里）", file=sys.stderr)
+                # 仓内快照与 legacy 都没有 ⇒ 档位静默退回引擎缺省 ⇒ 同一份代码两个环境读数
+                # 差 ~3%（实测 total_return 0.020521 vs 0.021108，各自稳定）。只告警、不改行为。
+                print(f"[crypto] ⚠️ 缺维持保证金真值表：{_meta_lookup_desc('mmr_tiers_binance.json')} "
+                      f"都不存在 ⇒ 档位退回**引擎缺省**，本 run 的强平/费用读数与其他环境的 run "
+                      f"**不可直接比**", file=sys.stderr)
         # 🔴 **杠杆/强平口径加固（2026-10-23，杠杆体系 P0/P1/P2）**：全部 **opt-in**。
         # 优先级与其它加密键一致：`pl`（CLI/API）> `CONFIG` 顶层 > `CONFIG.params`。
         # 缺省一个都不传 ⇒ 引擎行为与引入前逐位一致（零回归）。
@@ -1707,38 +1824,56 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 if not _p.exists():
                     raise BadArgs(f"{_k} 指向的文件不存在：{_v}")
                 crypto_extra += [_flag, str(_p)]
+                # 来源按**谁给的**记（pl=Flag / CONFIG=Config）—— 与 `_pick` 同口径
+                _cost_src[_k] = ("Flag" if pl.get(_k) is not None else "Config")
+            elif _v == "":
+                # 显式空串 = **显式关闭真值**（保留关闭能力）：没有旗标可传 ⇒ `Auto`（本轮不适用）
+                _cost_src[_k] = "Auto"
             elif _v is None:
                 # 🔴 **2026-10-23 修：缺省自动加载真值**。此前这两个键**只在显式传参时**注入
-                #    ⇒ `报告\元数据\crypto\symbol_filters.json` 明明存在却完全不生效，
-                #    回测里能下 5 USDT 的单、数量也不量化 —— 而实盘 `MIN_NOTIONAL=50`、
-                #    `stepSize` 卡着。**引擎只对真实交易规则负责**：有真值就必须用。
+                #    ⇒ 真值文件明明存在却完全不生效，回测里能下 5 USDT 的单、数量也不量化
+                #    —— 而实盘 `MIN_NOTIONAL=50`、`stepSize` 卡着。
+                #    **引擎只对真实交易规则负责**：有真值就必须用。
                 #    （显式传 `""` ⇒ `_v == ""` 不是 None ⇒ 走上面的 `if _v` 不成立、也不进本分支
                 #      = 显式关闭，保留关闭能力。）
-                _cand = Path(REPO_ROOT) / "报告" / "元数据" / "crypto" / f"{_k}.json"
-                if _cand.exists():
+                # 🔴 B6（2026-11-10）：查找顺序 = 仓内快照 > `报告\元数据\` legacy（见 `_meta_find`）。
+                _cand = _meta_find(f"{_k}.json")
+                if _cand is not None:
                     crypto_extra += [_flag, str(_cand)]
-                    _meta_used.append(f"{_k}.json")
+                    _cost_src[_k] = "Table"
                 else:
                     # 🔴 DEF-20261027-12（2026-10-27）：缺真值文件要出声（同 mmr_tiers 那条）。
                     # 缺 `symbol_filters.json` ⇒ 下单不量化、MIN_NOTIONAL 不生效 ⇒ 成交/费用全变。
-                    _meta_missing.append(f"{_k}.json")
-                    print(f"[crypto] ⚠️ 缺交易规则真值：{_cand} 不存在 ⇒ {_flag} 退回**引擎缺省**"
-                          f"（报单不按 stepSize/minNotional 卡），本 run 的成交/费用读数与其他目录的 run"
-                          f"**不可直接比**（报告\\元数据\\ 不在 git 里）", file=sys.stderr)
-        # 🔴 DEF-20261027-12：把真值来源记进产物（**加字段**，不改既有键）——
-        #    `meta_source="repo"` = 三份仓内真值都在；`"partial"` = 缺了一部分（读数不可跨目录比）；
-        #    `"default"` = 全缺（新 clone/拷目录的典型形态）。判据可据此对"拿缺省读数当结论"判红。
+                    print(f"[crypto] ⚠️ 缺交易规则真值：{_meta_lookup_desc(_k + '.json')} 都不存在 ⇒ "
+                          f"{_flag} 退回**引擎缺省**（报单不按 stepSize/minNotional 卡），本 run 的"
+                          f"成交/费用读数与其他环境的 run **不可直接比**", file=sys.stderr)
+        # 🔴 B6（2026-11-10）：`meta_source` 语义**改了三态**（PLAN §4-B6）——
+        #    `repo`      = 全部真值来自**仓内快照**（`scripts\v2\元数据\crypto\`，进版本控制）
+        #    `workspace` = 至少一份来自 `报告\元数据\crypto\`（legacy/gitignore 那份，含混合形态）
+        #    `default`   = 一份都没找到 ⇒ 引擎缺省（同一份代码两个读数，跨目录不可比）
+        #    ⚠️ 旧口径的 `partial` 已并入 `workspace`；逐文件的真实根另给 `roots`（不藏信息）。
+        #    判据可据此对"拿缺省读数当结论"判红（`加密元数据新鲜度.py` + B6 的跑测判据）。
         if _meta_missing:
-            keep["crypto_meta"] = {
-                "meta_source": "partial" if _meta_used else "default",
-                "used": sorted(set(_meta_used)),
-                "missing": sorted(set(_meta_missing)),
-                "note": "报告\\元数据\\ 不在版本控制里；meta_source != 'repo' ⇒ 本 run 的"
-                        "强平/费用/报单读数与本仓真值环境下的 run **不可直接比**",
-            }
+            _mstat = "workspace" if _meta_used else "default"
+        elif _meta_roots and all(v == "repo" for v in _meta_roots.values()):
+            _mstat = "repo"
+        elif _meta_used:
+            _mstat = "workspace"
         else:
-            keep["crypto_meta"] = {"meta_source": "repo", "used": sorted(set(_meta_used)),
-                                   "missing": []}
+            _mstat = "default"
+        # `.agents\docs\加密域数据源与完整性.md` §28 / 回测产物规范.md 都按这三个值读
+        keep["crypto_meta"] = {
+            "meta_source": _mstat,
+            "used": sorted(set(_meta_used)),
+            "missing": sorted(set(_meta_missing)),
+            "roots": dict(_meta_roots),
+            # 🔴 **真值环境标记**（B6 · PLAN §4-B6 风险条）：`mmr_tiers_binance.json` 的
+            # `_meta.env = "testnet"` ⇒ 档位**是否等于 live 未验证**（U-3）。不许让 testnet 值
+            # 冒充 live：用了 testnet 档位就在产物里标 `tiers_env="testnet_unverified"`。
+            "tiers_env": _tiers_env_of(_meta_used, _meta_repo, _meta_ws),
+            "note": "meta_source=repo ⇒ 仓内真值快照（可复现）；workspace ⇒ 用了 报告\\元数据\\ "
+                    "那份（不在版本控制里，读数不可跨环境比）；default ⇒ 两份都没找到、引擎缺省",
+        }
         # 守卫①：**两域不混跑**。universe 里同时出现 crypto: 与 pool:/裸代码 = 配置矛盾
         # （一个回测只能属于一个市场），fail-closed 而不是"忽略另一边的项"。
         from .universe import crypto_symbols_of
@@ -1811,6 +1946,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         # 此前这条通路只能靠手工导出的工作区文件（写死在策略里），换机/清理即断；
         # 现在策略只需说"用库里的真实费率"。口径：列契约 symbol/funding_time/funding_rate/
         # mark_price（引擎 load_funding 的硬契约），非法行丢弃并计数（meta.dropped_bad_rows）。
+        # B1：这一支 = **管线自动从库里物化** ⇒ 产物来源记 `Auto`（不是交易所原样表、
+        #     也不是人选的路径）。
         if isinstance(_fund, str) and _fund.strip().lower() in ("live", "library"):
             _fcodes = ((_roll_res or {}).get("codes")
                        or pl.get("codes") or strat.config.get("crypto_symbols"))
@@ -1846,12 +1983,30 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                   else strat.config.get("funding_rate"))
         if _fund:
             crypto_extra += ["--funding", str(_fund)]
+            # B1：资金费走**真实费率表** ⇒ 本轮 `funding_rate`（固定费率）**不适用**
+            # ⇒ `Auto`。⚠️ 这里**绝不能**记 `Flag`：没有传 `--funding-rate`，引擎的一致性
+            # 校验会判"说显式却没旗标" = bad_args（2026-11-10 实测：真策略
+            # `crypto_short_vol15m` 与 `crypto_b2_reversal` 正是走这条支，当场 rc=2）。
+            _cost_src["funding_rate"] = "Auto"
         elif _frate is not None:
             crypto_extra += ["--funding-rate", str(float(_frate))]
+            _cost_src["funding_rate"] = ("Flag" if pl.get("funding_rate") is not None
+                                         else "Config")
         elif pl.get("no_funding") or strat.config.get("no_funding"):
             crypto_extra += ["--no-funding"]
+            # 资金费整轮关掉 ⇒ `funding_rate` 本轮**不适用**（不是"用了缺省"）
+            _cost_src["funding_rate"] = "Auto"
         if pl.get("no_liquidation") or strat.config.get("no_liquidation"):
             crypto_extra += ["--no-liquidation"]
+        # 🔴 B1（2026-11-10）收口：把**来源**交给引擎（一个旗标，只进产物、不改计算）。
+        #    10 项全标注（引擎侧 `CostSource` 枚举），缺省项显式写 EngineDefault
+        #    —— 这样 `costs_incomplete` 才有意义（"没人选过它"）。顺序固定便于对拍。
+        _cost_prov = {k: _cost_src.get(k, "EngineDefault")
+                      for k in ("taker_rate", "maker_rate", "slippage", "exit_fill",
+                                "liq_fee_rate", "liq_forfeit_margin", "funding_rate",
+                                "maint_tiers", "symbol_filters", "leverage_brackets")}
+        crypto_extra += ["--cost-provenance",
+                         json.dumps(_cost_prov, ensure_ascii=False, sort_keys=True)]
     elif _rd.key == "fut":
         # 期货域（2026-10-13）：与加密同构，但**多一张规格表**（乘数/tick/保证金率/三档手续费）
         # —— 期货没有这些参数就算不出任何结论，引擎对缺规格 fail-closed（不按 0 糊）。
