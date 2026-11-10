@@ -796,7 +796,7 @@ def _purge_stale(conflicts: dict, prog: dict, pd: dict) -> tuple[int, int]:
     return n_c, n_p
 
 
-def raw_plan(*, refresh: bool = False) -> dict:
+def raw_plan(*, refresh: bool = False, datasets=None, freqs=None) -> dict:
     """原始层 REST 链清单（**逐 ident 逐文件的覆盖窗口**）：`{"stamp","groups","files"}`。
 
     枚举 `原始层.iter_stored`（**不解压**），再逐文件读一次 `.meta`（小 sidecar）把
@@ -807,45 +807,101 @@ def raw_plan(*, refresh: bool = False) -> dict:
     实际有大量**年/月宽段请求**（实测 `1000FLOKIUSDT.klines.5m` 一份文件覆盖
     2023-05-06~2023-12-31、`*.funding` 有整年窗口）⇒ 可重建天数远大于 191。真值只能按
     `.meta` 窗口算，**不许拿目录数当覆盖数**。
+
+    🔴 **2026-11-10（层次一 · 按组收窄；老板批的"源头优化"第一步）**：
+    `datasets` / `freqs` 给了就**只读命中组的 `.meta`**。`classify_ident()` 是**纯字符串解析、
+    零 I/O** ⇒ 过滤本身免费，而且**语义精确**（命中组仍然读它的**全部**文件 ⇒ `plan_days` 的
+    `raw`/`partial`/`windows`/`idents` 四个键与全量**逐值相同**；判据 =
+    `工作区\加密域重构_W5\_probe_plan_equiv.py --check`）。
+    实测（2026-11-10，523,177 份文件）：全量读 484,652 份 `.meta` = **354s**；
+    只做 `kline|1d`（B10 回填的口径）时 ~31k 份 ≈ **23s（~15×）**。
+
+    ⚠️ **不做"按日收窄"**（故意不做，别后来加）：`.meta` 的 `cover.start` 可能**早于**它
+    所在的 day 目录（"落层日 ≠ 数据日"，见 `_dedupe_idents` 注释）⇒ 不读 `.meta` 就
+    **无法判断**一份文件是否覆盖目标日 ⇒ 按日过滤会改变 `idents`/`windows` 与
+    `raw`/`partial` 集合（等价性判据当场红）。按日收窄要靠"原始层索引"（层次二）。
+
+    🔴 **缓存改成按组记 stamp（`schema 2`）**：每组的指纹 = `文件数|最大 day`（枚举时**免费**
+    得到）。某组没变就复用该组，不再因"原始层任意一处增删"而全量重算 —— 旧 `schema 1` 的
+    全局 `stamp` 正是那个"牵一发动全身"的设计（实测回滚删 2 个分片 ⇒ 全量重算 354s）。
     """
+    # ① 枚举（唯一必须走盘的部分；523k 文件 ≈ 57s）—— 顺手按组归集，`classify_ident` 不命中即丢
+    by_group: dict[str, list] = {}
     files = 0
     newest = ""
-    for day, _ident, _p in RAWLAYER.iter_stored("crypto"):
+    for day, ident, _p in RAWLAYER.iter_stored("crypto"):
         files += 1
         if day > newest:
             newest = day
-    stamp = f"{files}|{newest}"
-    if not refresh:
-        try:
-            doc = json.loads(RAWPLAN_PATH.read_text(encoding="utf-8"))
-            if doc.get("stamp") == stamp and isinstance(doc.get("groups"), dict):
-                return doc
-        except Exception:                                        # noqa: BLE001
-            pass
-    groups: dict[str, dict] = {}
-    n_meta = 0
-    n_noproof = 0
-    for day, ident, _p in RAWLAYER.iter_stored("crypto"):
         key = classify_ident(ident)
         if key is None:
             continue
-        meta = RAWLAYER.read_meta("crypto", day, ident) or {}
-        n_meta += 1
-        win = _cover_window(meta)
-        if win is None:
-            n_noproof += 1
-        g = groups.setdefault(f"{key[0]}|{key[1] or '-'}",
-                              {"dataset": key[0], "freq": key[1], "idents": {}})
-        g["idents"].setdefault(ident, []).append(
-            {"dir": day, "s": win[0] if win else None, "e": win[1] if win else None,
-             "partial": bool(meta.get("partial")),
-             "src": str((meta.get("cover") or {}).get("src") or "")})
-    doc = {"schema": 1, "stamp": stamp, "files": files, "metas": n_meta,
-           "no_proof": n_noproof, "tool": TOOL_VERSION, "generated_at": _now(),
-           "groups": groups}
+        by_group.setdefault(f"{key[0]}|{key[1] or '-'}", []).append((day, ident))
+    stamp = f"{files}|{newest}"
+
+    # ② 每组的变更指纹（免费）：文件数 + 该组最大 day
+    gstamp = {gk: f"{len(v)}|{(max(d for d, _ in v) if v else '')}" for gk, v in by_group.items()}
+
+    want_ds = set(datasets) if datasets else None
+    want_fq = set(freqs) if freqs else None
+
+    def _want(gk: str) -> bool:
+        ds, _, fq = gk.partition("|")
+        if fq == "-":
+            fq = ""
+        if want_ds is not None and ds not in want_ds:
+            return False
+        # 与 `from_raw` 的 `groups` 过滤**同口径**：`freqs` 只筛 kline（统计族 freq 位是空的）
+        if ds == "kline" and want_fq is not None and fq not in want_fq:
+            return False
+        return True
+
+    # ③ 读缓存（只认 schema 2；旧 schema 1 当 miss，重算一次就升上来）
+    cached: dict = {}
+    if not refresh:
+        try:
+            _d0 = json.loads(RAWPLAN_PATH.read_text(encoding="utf-8"))
+            if _d0.get("schema") == 2 and isinstance(_d0.get("groups"), dict):
+                cached = _d0["groups"]
+        except Exception:                                        # noqa: BLE001
+            pass
+
+    groups: dict = {}
+    n_meta = n_noproof = n_reuse = 0
+    for gk, items in by_group.items():
+        _c = cached.get(gk)
+        _hit = bool(_c) and _c.get("stamp") == gstamp[gk] and isinstance(_c.get("idents"), dict)
+        if not _want(gk):
+            if _hit:                     # 不在本次范围：缓存有效就原样留着（下次别的范围能用）
+                groups[gk] = _c
+            continue
+        if _hit:
+            groups[gk] = _c
+            n_reuse += 1
+            continue
+        ds, _, fq = gk.partition("|")
+        fq = "" if fq == "-" else fq
+        idents: dict = {}
+        for day, ident in items:
+            meta = RAWLAYER.read_meta("crypto", day, ident) or {}
+            n_meta += 1
+            win = _cover_window(meta)
+            if win is None:
+                n_noproof += 1
+            idents.setdefault(ident, []).append(
+                {"dir": day, "s": win[0] if win else None, "e": win[1] if win else None,
+                 "partial": bool(meta.get("partial")),
+                 "src": str((meta.get("cover") or {}).get("src") or "")})
+        groups[gk] = {"dataset": ds, "freq": fq, "idents": idents, "stamp": gstamp[gk]}
+
+    doc = {"schema": 2, "stamp": stamp, "files": files, "metas": n_meta,
+           "reused": n_reuse, "no_proof": n_noproof, "tool": TOOL_VERSION,
+           "generated_at": _now(), "groups": groups}
     atomic_write_json(RAWPLAN_PATH, doc)
-    log(f"原始层窗口清单：{files} 份文件 / 读 .meta {n_meta} 份 → {len(groups)} 组"
-        f"（其中 {n_noproof} 份**载荷里扫不出覆盖**⇒ 不认作可重建，交基线兜）")
+    log(f"原始层窗口清单：{files} 份文件 / 读 .meta {n_meta} 份 / 复用缓存 {n_reuse} 组 "
+        f"→ {len(groups)} 组（收窄 datasets={sorted(want_ds) if want_ds else '全部'}"
+        f" freqs={sorted(want_fq) if want_fq else '全部'}；其中 {n_noproof} 份"
+        f"**载荷里扫不出覆盖**⇒ 不认作可重建，交基线兜）")
     return doc
 
 
@@ -1371,15 +1427,19 @@ def from_raw(con, opts: dict, prog: dict, hb: Heartbeat | None,
     http = CS.RawReplayClient(domain="crypto", log=log)
     onboard = _onboard_map(con)
     stage_con = connect_stage()          # 暂存表落**自己的**连接（旧库是只读挂载）
-    plan = raw_plan(refresh=bool(opts.get("refresh_inventory")))
+    want = opts.get("days")
+    ds_filter = opts.get("datasets") or DATASET_ORDER
+    fq_filter = opts.get("freqs") or FREQS
+    # 🔴 2026-11-10（层次一）：把范围**传进** `raw_plan` —— 只读命中组的 `.meta`
+    #    （全量 484,652 份 = 354s；只做 kline|1d 时 ~31k 份 ≈ 23s）。
+    #    `ds_filter`/`fq_filter` 必须先算出来，所以从这里上移。
+    plan = raw_plan(refresh=bool(opts.get("refresh_inventory")),
+                    datasets=ds_filter, freqs=fq_filter)
     pd = plan_days(plan)
     res = {"units": 0, "rows": 0, "skipped": 0, "failed": [], "raw_only": 0,
            "raw_fuller": 0, "raw_short": 0, "windows": 0, "empty_units": 0,
            "raw_unservable": {},
            "partial_days": sum(len(v["partial"]) for v in pd.values())}
-    want = opts.get("days")
-    ds_filter = opts.get("datasets") or DATASET_ORDER
-    fq_filter = opts.get("freqs") or FREQS
     conflicts = load_conflicts()
     _purge_stale(conflicts, prog, pd)
     seen = {(it.get("dataset"), it.get("freq"), it.get("day")) for it in conflicts["items"]}
