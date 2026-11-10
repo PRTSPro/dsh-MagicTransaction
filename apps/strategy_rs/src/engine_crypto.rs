@@ -3324,6 +3324,41 @@ impl BarExec<'_> {
             });
             return Ok(());
         };
+        // 🔴 **价位列只对开/加仓有意义**（B5 补齐，2026-11-11；lead 拍板"缺口必须先修"）：
+        //    `stop_px`/`tp_px` 是**挂在仓位上的**价位 —— 平/减仓行带上它，既不会挂上任何东西、
+        //    也不改变成交价 ⇒ 就是 `DEF-20261026-20` 要防的「读进来却不生效」（我 B5 的 docstring
+        //    承诺了"拒单"却没实现，本次补上）。
+        //
+        // 判定（两条，都是**行级可判**的，不靠猜意图）：
+        //   ① 显式只减仓（`reduce_only=true`）⇒ 这行只可能平仓；
+        //   ② 该标的有反向持仓 ⇒ `execute` 会走「平旧」分支，这行也是平仓。
+        // 两条之外（开/加仓）才允许带价位；否则拒单并点名。
+        if d.stop_px.is_some() || d.tp_px.is_some() {
+            let which = if d.stop_px.is_some() {
+                "stop_px"
+            } else {
+                "tp_px"
+            };
+            let want_long = d.action == "buy";
+            let will_close = d.reduce_only
+                || self
+                    .pf
+                    .positions
+                    .get(&d.ts_code)
+                    .is_some_and(|p| (p.direction > 0) != want_long);
+            if will_close {
+                self.rejects.push(CryptoReject {
+                    decision_time: d.time.clone(),
+                    symbol: d.ts_code.clone(),
+                    side: d.action.clone(),
+                    reason: format!(
+                        "价位列 `{which}` 只对开/加仓有意义：本行是平/减仓（reduce_only 或反向持仓）                         ⇒ 拒单。这个价位不会被挂到任何仓位上，也就不会影响任何成交价 ——                          与其让它「读进来却不生效」，不如显式拒绝（DEF-20261026-20）。                         要止损/止盈请把它写在**开仓那一行**上。"
+                    ),
+                });
+                return Ok(());
+            }
+        }
+
         // 🔴 **目标敞口观测**（DEF-20261023-03 兜底，2026-10-26）：在这里记"这笔决策声明了什么目标、
         //    以及它**真要下单多少**"，**在成交/拒单判定之前** —— 因为要回答的正是
         //    "目标组合想要 N 只、账本只兑现了 M 只"，被拒的那几笔恰恰是最重要的证据。
@@ -5348,6 +5383,9 @@ mod tests {
             "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0".to_string(),
             "'BTCUSDT','2026-10-01 00:01:00',100.0,130.0,70.0,100.0,0,0".to_string(),
             "'BTCUSDT','2026-10-01 00:02:00',100.0,101.0,99.0,100.0,0,0".to_string(),
+            // 第 4 根：给「00:02 的决策」一个 next_open 成交 bar（否则它会因"区间末端无 bar"被拒，
+            // 而我们这条用例要验的是**价位守卫**的拒单 —— 两者混在一起会看不出是哪条判据在说话）。
+            "'BTCUSDT','2026-10-01 00:03:00',100.0,101.0,99.0,100.0,0,0".to_string(),
         ]
     }
 
@@ -5449,6 +5487,68 @@ mod tests {
         }
         assert_eq!(off.cash_final, on_s.cash_final, "末值现金必须一致");
         assert_eq!(off.levels.armed_n, 0, "没给价位 ⇒ 从未挂过");
+    }
+
+    /// **B5 补齐（2026-11-11）**：`stop_px` 只对开/加仓有意义 —— 平/减仓行带上它 ⇒ **拒单并点名**。
+    ///
+    /// 为什么必须有这条：`Decision::stop_px` 的 docstring 承诺了"平/减仓带它 ⇒ 拒单"，
+    /// 而首版只实现了"挂价位（open/increase）"与"`--bar-path off` + 带列 ⇒ bad_args"两条 ⇒
+    /// 平/减仓行带上价位会被**静默忽略**（`DEF-20261026-20` 要防的形态，lead 2026-11-11 判定必须先修）。
+    ///
+    /// **能变红**：把 `BarExec::run` 开头那段价位守卫删掉 ⇒ 本用例立刻红（拒单消失）。
+    #[test]
+    fn stop_px_on_close_row_is_rejected() {
+        // ① `reduce_only=true` 的平仓行带 stop_px ⇒ 拒单
+        let _bars_owned = bp_bars();
+        let bars: Vec<&str> = _bars_owned.iter().map(String::as_str).collect();
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',1.0,NULL,NULL,false",
+            // 平仓行（reduce_only）却带了价位
+            "'BTCUSDT','2026-10-01 00:02:00','sell',NULL,70.0,NULL,true",
+        ];
+        let (b, d) = fixture_dec_cols(
+            &bars,
+            "ts_code, time, action, qty, stop_px, tp_px, reduce_only",
+            &dec,
+        );
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg_no_fee();
+        c.bar_path = BarPath::HFirst; // 价位列必须配非 off，否则会在入口被 bad_args 拦掉
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.rejects.len(), 1, "平仓行带价位必须被拒：{:?}", s.rejects);
+        assert!(
+            s.rejects[0].reason.contains("stop_px") && s.rejects[0].reason.contains("平/减仓"),
+            "拒单文案必须点名列与原因：{:?}",
+            s.rejects[0].reason
+        );
+    }
+
+    /// ② **反向持仓行**（不带 `reduce_only`，但持仓方向相反 ⇒ `execute` 走"平旧"分支）带价位 ⇒ 同样拒单。
+    #[test]
+    fn stop_px_on_reverse_row_is_rejected() {
+        let _bars_owned = bp_bars();
+        let bars: Vec<&str> = _bars_owned.iter().map(String::as_str).collect();
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',1.0,NULL,NULL",
+            // 已持多，这条 sell 会平多 —— 且带了 tp_px
+            "'BTCUSDT','2026-10-01 00:02:00','sell',NULL,NULL,120.0",
+        ];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, qty, stop_px, tp_px", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg_no_fee();
+        c.bar_path = BarPath::HFirst;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(
+            s.rejects.len(),
+            1,
+            "反向持仓行带价位必须被拒：{:?}",
+            s.rejects
+        );
+        assert!(
+            s.rejects[0].reason.contains("tp_px"),
+            "文案要点名是哪一列：{:?}",
+            s.rejects[0].reason
+        );
     }
 
     /// **带价位列但 `--bar-path off` ⇒ `bad_args`**（不许"读进来却不生效"的装饰列）。
