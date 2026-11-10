@@ -1183,6 +1183,54 @@ def _export_month_partitioned(con, ds: str, fq: str, month: str, days: list[str]
     return out
 
 
+def _delivery_map(con) -> dict:
+    """`{symbol: delivery_date | None}` —— 标的的**退市日**（`symbol_meta.delivery_date`）。
+
+    🔴 2026-11-10（Lead 批 C · **零量裁剪的作用域修正**，第 2 版）：
+    `trim_trailing_zero_bars` 的"尾部"是**取数窗口**的尾部，不是**标的生命**的尾部。
+
+    ⚠️ **抽象层级必须在「日」上，不能落在「标的」上**（第 1 版就错在这里，靠小样本验抓到）：
+    第 1 版返回 `{symbol: bool}`（整只是否已退市）⇒ `AERGOUSDT` 的 `max(ts)=2026-06-30`、
+    今天 11-10 ⇒ 判成"已退市" ⇒ `allow_trim=True` ⇒ 把 **2025-03-28~04-15 这 19 天
+    （在退市日之前、属存续期中间）** 的零成交日也裁了。
+    ⇒ 正确判据**逐日**：只有当**本次取数窗口的最后一天 ≥ 退市日**时才许裁
+    （见 `_raw_group` 里 `_allow_trim` 的计算）。
+
+    ⚠️ **基线库 `symbol_meta` 没有 `status` / `delivery_date` 列**（实测 `BinderException`）
+    ⇒ **不能假设基线库有**，靠**在役 v2 库**兜住；读不到就是 `None` ⇒ 调用方按"不裁"处理
+    （fail-open 到保留：多留一根可查，少留一根不可恢复）。
+    """
+    out: dict = {}
+
+    def _load(c, tag: str) -> None:
+        try:
+            for sym, dd in c.execute(
+                    "SELECT symbol, try_cast(delivery_date AS TIMESTAMP) FROM symbol_meta"
+            ).fetchall():
+                if sym not in out or dd is not None:
+                    out[sym] = dd
+        except Exception as e:                                   # noqa: BLE001
+            log(f"  ⚠️ 读 {tag} symbol_meta 失败（{type(e).__name__}）"
+                f"⇒ 退市日未知 ⇒ **保留**零量尾（fail-open）")
+
+    _load(con, "基线库")          # ⚠️ 基线库多半没这两列（BinderException），正常
+    try:
+        import duckdb as _duck
+        from lakedb import lake_attach as _la
+        _c2 = _duck.connect()
+        _c2.execute("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false")
+        _c2.execute("SET memory_limit='2GB'")
+        _c2.execute("SET threads=2")
+        try:
+            _la(_c2, "crypto", ro=True, use=True)
+            _load(_c2, "在役 v2 库")
+        finally:
+            _c2.close()
+    except Exception as e:                                       # noqa: BLE001
+        log(f"  ⚠️ 补读在役 v2 库失败（{type(e).__name__}）⇒ 退市日只用基线库")
+    return out
+
+
 def _lake_detail(ds: str, fq: str, day: str) -> str:
     spec = DATASETS[ds]
     cond = f"freq='{fq}' AND " if spec["freq_layer"] else ""
@@ -1427,6 +1475,7 @@ def from_raw(con, opts: dict, prog: dict, hb: Heartbeat | None,
     period = E.STATS_PERIOD
     http = CS.RawReplayClient(domain="crypto", log=log)
     onboard = _onboard_map(con)
+    delivery = _delivery_map(con)          # Lead 批 C：零量裁剪按**退市日**逐日判
     stage_con = connect_stage()          # 暂存表落**自己的**连接（旧库是只读挂载）
     want = opts.get("days")
     ds_filter = opts.get("datasets") or DATASET_ORDER
@@ -1486,7 +1535,7 @@ def from_raw(con, opts: dict, prog: dict, hb: Heartbeat | None,
         g = plan["groups"][f"{ds}|{fq or '-'}"]
         log(f"  ▶ {ds} {fq or '-'}：{len(todo)}/{len(days)} 天待做（idents {v['idents']}）")
         got = _raw_group(stage_con, E, http, ds, fq, g["idents"], set(todo), onboard,
-                         inv, res, conflicts, seen, opts, period, lake_con=con)
+                         delivery, inv, res, conflicts, seen, opts, period, lake_con=con)
         for day, rows, sha, kind in got:
             prog["units"][unit_key((ds, fq, day))] = {
                 "rows": rows, "sha256": sha, "source_kind": kind, "at": _now()}
@@ -1630,8 +1679,9 @@ def _unservable_on_error(ds: str, fq: str, day: str, ident: str, res: dict) -> N
 
 
 def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
-               onboard: dict, inv: dict, res: dict, conflicts: dict, seen: set,
-               opts: dict, period: str, lake_con=None) -> list[tuple[str, int, str, str]]:
+               onboard: dict, delivery: dict, inv: dict, res: dict, conflicts: dict,
+               seen: set, opts: dict, period: str,
+               lake_con=None) -> list[tuple[str, int, str, str]]:
     """一个 (dataset,freq) 组：**上界预筛** → 解析 → 暂存表 → 逐日写文件 + 冲突点名。"""
     spec = DATASETS[ds]
     # —— 上界预筛（2026-10-28：可证明赢不了的日子不解析，省下小时级 CPU）——
@@ -1765,7 +1815,28 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                     #    `_raw_fetch` 是"取数 + trim"一体，拿不到 trim 前的计数。
                     _pre = E._fetch_kline(http, sym, fq, s, e)
                     _pre_n = len(_pre)
-                    rows, _ = E.trim_trailing_zero_bars(_pre, fq)
+                    # 🔴 2026-11-10（Lead 批 C）：**只有真退市的标的才许裁零量尾**。
+                    #    `trim_trailing_zero_bars` 的"尾部"是**取数窗口**的尾部，不是标的生命的
+                    #    尾部 ⇒ 存续期中间的零成交日（实测 AERGOUSDT 2025-03-28~04-15 共 19 天
+                    #    `volume=0`）在"窗口恰以其结尾"时会被误裁 ⇒ 不落盘 ⇒ C3 报洞。
+                    #    判不出来 ⇒ False（fail-open 到保留：多留一根可查，少留一根不可恢复）。
+                    # 逐日判：**只有窗口最后一天 >= 退市日**才许裁（抽象层级在「日」上）
+                    _dd = delivery.get(sym)
+                    _win_last = datetime.fromisoformat(sorted(sel)[-1]).date()
+                    _allow_trim = bool(_dd is not None and _win_last >= _dd.date())
+                    rows, _cut = E.trim_trailing_zero_bars(_pre, fq, allow_trim=_allow_trim)
+                    if not _allow_trim:
+                        # `zero_tail_kept_reason`：让"本会裁但没裁"**可被审**（不是静默多留）
+                        try:
+                            _w, _wn = E.trim_trailing_zero_bars(_pre, fq, allow_trim=True)
+                            if _wn:
+                                res.setdefault("zero_tail_kept", []).append(
+                                    {"ident": ident, "would_trim": _wn,
+                                     "reason": "窗口尾未达退市日（或退市日未知）⇒ fail-open 保留零量尾"})
+                                log(f"    · 零量尾**保留**（窗口尾未达退市日）{ident}：本会裁 {_wn} 根 "
+                                    f"⇒ 记 zero_tail_kept")
+                        except Exception:                        # noqa: BLE001
+                            pass
                 else:
                     rows = _raw_fetch(E, http, ds, fq, ident, sym, s, e, onboard, period)
             except CS.CryptoSourceError as ex:
@@ -3119,6 +3190,24 @@ def self_test() -> int:
         _daysource_stale_problem(None, "2026-11-10 21:17:01") is not None
         and _daysource_stale_problem("2026-11-10 21:27:58", None) is not None,
         "缺值两条都应判红")
+
+    # ⑰ 零量裁剪的**作用域**（Lead 批 C）：`allow_trim` 两态必须分开，且默认保持旧行为。
+    #    夹具坑：`is_zero_vol_bar` 判的是**下标 5 与 6**（volume **且** quote_volume），
+    #    行数还要 ≥ `bars_per_day(freq)`（1d ⇒ 1 根）才会触发裁剪。
+    _E17 = _raw_engine()
+    _zrow = (0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0, 0.0, 0.0)
+    _zrows = [_zrow] * 3
+    _t17 = _E17.trim_trailing_zero_bars(_zrows, "1d")
+    _f17 = _E17.trim_trailing_zero_bars(_zrows, "1d", allow_trim=False)
+    chk("⑰a 退市标的（allow_trim=True）⇒ 零量尾**被裁**（旧行为不变，purge 成果不倒退）",
+        len(_t17[0]) == 0 and _t17[1] == 3, f"保留 {len(_t17[0])} 根 / 裁 {_t17[1]} 根")
+    chk("⑰b 未退市（allow_trim=False）⇒ 零量尾**一根不裁**"
+        "（AERGOUSDT 2025-03-28~04-15 那 19 天存续期零成交）",
+        len(_f17[0]) == 3 and _f17[1] == 0, f"保留 {len(_f17[0])} 根 / 裁 {_f17[1]} 根")
+    chk("⑰c 默认（不传 allow_trim）必须等价于 True —— **不动任何现有调用方**",
+        _t17 == _E17.trim_trailing_zero_bars(_zrows, "1d", allow_trim=True),
+        f"默认裁 {_t17[1]} 根 vs 显式True裁 "
+        f"{_E17.trim_trailing_zero_bars(_zrows, '1d', allow_trim=True)[1]} 根")
 
     # ⑥ `onboard` 时间格式坑（2026-10-28 崩过整轮）：`dt_to_ms` 只认空格格式，`isoformat` 带 T
     try:

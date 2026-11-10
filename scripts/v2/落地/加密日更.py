@@ -1022,7 +1022,7 @@ def is_zero_vol_bar(row) -> bool:
         return False
 
 
-def trim_trailing_zero_bars(rows: list, freq: str) -> tuple[list, int]:
+def trim_trailing_zero_bars(rows: list, freq: str, *, allow_trim: bool = True) -> tuple[list, int]:
     """**纯函数**：砍掉**尾部**「连续零量持平 bar」块 —— 若该块 ≥ **一个完整 UTC 日**的根数。
 
     返回 `(保留的行, 被砍掉的根数)`。
@@ -1044,6 +1044,16 @@ def trim_trailing_zero_bars(rows: list, freq: str) -> tuple[list, int]:
         不许记 `fail`（会让 `加密质检` C6 永久积压、且每轮重取烧预算），也不许静默。
     """
     if not rows:
+        return rows, 0
+    # 🔴 2026-11-10（Lead 批 C · **作用域修正**）：`allow_trim=False` ⇒ **一根都不裁**。
+    #    起因（实测，AERGO 2025-03-28~04-15）：本函数的"尾部"是**取数窗口**的尾部，
+    #    不是**标的生命**的尾部。AERGO 那 19 天在存续期中间（数据一直到 2026-06-30），
+    #    但单跑 `--start 2025-03-28 --end 2025-04-15` 时它们恰是窗口尾 ⇒ 被当退市尾巴裁掉
+    #    ⇒ 不落盘 ⇒ C3 报 19 个洞。
+    #    ⇒ 调用方必须按"**该标的是否真的退市**"决定 `allow_trim`（见 `加密事实层._raw_group`）；
+    #      判不出来时**一律 False**（fail-open 到"保留"：多留一根可查，少留一根不可恢复）。
+    #    ⚠️ 默认 `True` = 保持旧行为，**不动任何现有调用方**。
+    if not allow_trim:
         return rows, 0
     run = 0
     for r in reversed(rows):
