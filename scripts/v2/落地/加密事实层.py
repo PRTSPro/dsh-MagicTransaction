@@ -3000,7 +3000,9 @@ def emit_day_source() -> dict:
     重建器侧的映射（写进规格，免得两边各猜）：`src = 'raw' if source_kind=='raw' else 'baseline'`。
 
     自洽断言（不通过就 rc=1，绝不写半张表）：
-      ① 行数 == 期望清单的单元数；② `source_kind` 非空率 100%；
+      ① 行数 == **期望清单 ∪ 事实层现有单元**的单元数（2026-11-10 起；此前只等于期望清单
+         —— 那条口径会让"只存在于 v2、冻结旧库没有"的事实层单元永远进不了台账，
+         详见下面 `_want_units` 那段注释）；② `source_kind` 非空率 100%；
       ③ `conflict_kind` 非空行数 == 差异账本条数；④ 每个单元的 `rebuildable` 与 `_meta` 逐值相等。
     """
     try:
@@ -3070,9 +3072,43 @@ def emit_day_source() -> dict:
         log(f"  ⚠️ W1b 集合构建失败（{type(_ex).__name__}: {str(_ex)[:80]}）"
             f" ⇒ raw_only_in_short_unit 记为 0（**不静默**：本条日志就是痕迹）")
     rows, miss_meta, bad_reb = [], [], []
-    for g in inv.get("groups", []):
-        ds, fq = g.get("dataset"), g.get("freq") or ""
-        for day in (g.get("expected_days") or []):
+    # 🔴 **2026-11-10（持久化修复，Lead 拍板）**：台账的覆盖集合 =
+    #    **期望清单 `expected_days` ∪ 事实层现有单元**。
+    #
+    #    为什么必须扩（实测事故）：期望清单的 `lake_days` 来自 `resolve_baseline_lake()`，
+    #    而日更 b2（`--plan --refresh-inventory`，**不传 `--baseline-lake`**）解析到的是
+    #    **冻结旧库** `_old_ducklake_crypto_20261028` ⇒ 任何"只存在于 v2、冻结旧库没有"的
+    #    事实层单元都不在期望集合里 ⇒ **台账缺行** ⇒ 那些日子一旦要 `--load-day` 或走灾备
+    #    "回拷 + 重建业务层"，就会撞 `加密重建.py` 的 B1 门禁「质量标记缺失」**整单元回滚**
+    #    ⇒ **重建链断在那一格**（老板 2026-10-18 定的"业务层必须能从原始层+事实层重建"
+    #    在这 6 个 metrics 单元上不成立）。
+    #    台账的语义本来就是"**事实层有什么**的一次性摊平"（见本函数 docstring 第 1 段），
+    #    所以它的定义域**应当**是事实层，而不是某一份会过期的清单。
+    #
+    #    ⚠️ **这不是放宽**：写进去的 `rebuildable` 仍逐值来自该单元的 `_meta`
+    #       （与 `source_kind` 不一致照样 `bad_reb` 判红），`conflict_kind` 仍只来自差异账本；
+    #       自洽断言 ① 只把"期望数"换成"期望 ∪ 事实层的单元数"——**仍是精确等式**，
+    #       少写一个单元照样红。
+    _want_units: set = set()
+    for _g in inv.get("groups", []):
+        _ds0, _fq0 = _g.get("dataset"), _g.get("freq") or ""
+        for _d0 in (_g.get("expected_days") or []):
+            _want_units.add((_ds0, _fq0, str(_d0)))
+    _n_expected_only = len(_want_units)
+    try:
+        _fact_units = set(_iter_units())
+    except Exception as _e:                                       # noqa: BLE001
+        # 扫不出事实层 = 不知道"事实层有什么" ⇒ 拒绝产出半张台账（fail-closed）
+        raise SystemExit(f"事实层单元扫描失败（{type(_e).__name__}: {_e}）"
+                         f" ⇒ 拒绝产出 day_source（半张台账比没有更危险）")
+    _extra = sorted(_fact_units - _want_units)
+    _want_units |= _fact_units
+    if _extra:
+        log(f"  台账补充 {len(_extra)} 个「期望清单之外」的事实层单元"
+            f"（清单口径过期；首个 {_extra[0][0]}/{_extra[0][1] or '-'}/{_extra[0][2]}）"
+            f" —— 不补它们，这些日子的 --load-day / 灾备重建会撞 B1 门禁")
+    for ds, fq, day in sorted(_want_units):
+        if True:                              # 保留原缩进层级（下面整段是同一作用域）
             doc = _meta_doc(ds, fq, day)
             if doc is None:
                 miss_meta.append(f"{ds}/{fq or '-'}/{day}")
@@ -3212,7 +3248,8 @@ def emit_day_source() -> dict:
            "sha256": file_sha256(DAY_SOURCE_PATH),
            "bytes": DAY_SOURCE_PATH.stat().st_size}
     log(f"day_source → {DAY_SOURCE_PATH}")
-    log(f"  行 {check['rows']}（期望 {check['expected']}）｜source_kind {by_kind}｜"
+    log(f"  行 {check['rows']}（期望 {check['expected']} = 清单 {_n_expected_only} + "
+        f"清单外事实层单元 {len(_extra)}）｜source_kind {by_kind}｜"
         f"conflict_kind {ck}（账本 {check['ledger_items']} 条）｜"
         f"{out['bytes'] / 1024:.0f} KB")
     if problems:

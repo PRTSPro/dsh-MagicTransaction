@@ -3224,6 +3224,21 @@ def _day_source_conflicts() -> dict:
 #: 台账里认可"事实层基线是**有损**baseline、业务层更全"的 `conflict_kind` 取值。
 C15_LOSSY_KINDS = ("source_skipped", "raw_fuller", "raw_only")
 
+#: ★ **2026-11-10（Lead 拍板①）：不可重建单元改判「业务层 ⊇ 事实层」，不再判 `==`。**
+#:
+#: 起因（本轮实测）：C15 的 30 个红单元里 **26 个是 `rebuildable=False`** —— 它们的事实层是
+#: `--from-lake` 从**冻结旧库**（`_old_ducklake_crypto_20261028`）导出的存量基线，而旧库冻结后
+#: v2 又经 10-29~11-08 多轮补数把统计族补得更全（实测 `long_short` 10-10：fact 12,840 vs v2 37,512）。
+#: ⇒ 「事实层 < 业务层」在这类单元上是**合理的历史**，不是账实分叉；继续判 `==` 会让这 26 格
+#: **永久红且修不掉**（源侧 30 天墙已过、raw 侧从来没有那些字节），只会训练人忽略告警。
+#:
+#: 🔴 **边界三条（缺一条就变成放水）**：
+#:   ① 只对 `_meta.rebuildable is False` 生效；`True`（有原始字节）与 `None`（读不到）**一律严格 `==`**；
+#:   ② 必须 `业务层 >= 事实层`；**业务层更少照样判红**（那说明基线本身过期/被删，是真缺陷）；
+#:   ③ 命中后进 `base_superset` 桶并**在判词里逐类点名条数**，不许静默计入"通过"。
+#: ⇒ 这是**修正判据的适用范围**（对不同性质的单元用不同关系），不是放宽阈值。
+C15_BASELINE_SUPERSET = True
+
 
 def c15_classify(meta: dict, have: dict, flags: dict, confs: dict, deltas: dict | None = None):
     """C15 归因（**纯函数**，轻/硬两档共用 ⇒ 两个档位口径不可能漂）。
@@ -3247,7 +3262,7 @@ def c15_classify(meta: dict, have: dict, flags: dict, confs: dict, deltas: dict 
       · 且**账本里必须有这个单元**（只缺账本 ⇒ 照旧判红，那是"根本没入过库"）。
       三条缺一 ⇒ 进 `bad`，照旧 FAIL。
     """
-    bad, lossy, ok_allowed = [], [], 0
+    bad, lossy, ok_allowed, base_superset = [], [], 0, []
     for k in sorted(meta):
         f = meta[k]
         l = have.get(k)
@@ -3261,13 +3276,22 @@ def c15_classify(meta: dict, have: dict, flags: dict, confs: dict, deltas: dict 
                 continue
         if l is not None and flags.get(k) is False and confs.get(k) in C15_LOSSY_KINDS:
             lossy.append((k, f, l, confs.get(k)))
-        else:
-            bad.append((k, f, l))
-    return bad, lossy, ok_allowed
+            continue
+        # ★ 2026-11-10（Lead 拍板①）：**不可重建基线** ⇒ 判「业务层 ⊇ 事实层」，不判 `==`。
+        #    依据：这类单元的事实层是冻结旧库导出的存量基线，旧库冻结后 v2 又经多轮补数变得更全
+        #    ⇒ "事实层 < 业务层"是**合理的历史**，不是账实分叉（26/30 个 C15 红单元都是这一族）。
+        #    ⚠️ 边界三条（缺一条就是放水）：① 只对 `rebuildable is False`；`True`/`None` 严格 `==`
+        #    ② 必须 `业务层 >= 事实层`（业务层更少 ⇒ 落到下面的 `bad`）
+        #    ③ 命中后进 `base_superset` 桶，**判词里逐类点名条数**（不许静默计入"通过"）
+        if l is not None and flags.get(k) is False and l >= f:
+            base_superset.append((k, f, l, confs.get(k) or ""))
+            continue
+        bad.append((k, f, l))
+    return bad, lossy, ok_allowed, base_superset
 
 
 def _selftest_c15_cases() -> list:
-    """C15 归因（2026-11-03，metrics_5m 10-25 账实分叉）的**离线**回归 —— 六例。
+    """C15 归因（2026-11-03，metrics_5m 10-25 账实分叉）的**离线**回归 —— 九例。
 
     判据本体已抽成纯函数 `c15_classify()`，故这里只喂构造数据；每条都能变红：
       · ① 已登记有损基线（`rebuildable=False` + `source_skipped`）⇒ **WARN 桶**，不许判红；
@@ -3275,30 +3299,75 @@ def _selftest_c15_cases() -> list:
       · ③ `rebuildable=None`（读不到/没标）⇒ **判红**（fail-closed，不许当豁免）；
       · ④ 台账里没登记（`conflict_kind` 不在白名单）⇒ **判红**；
       · ⑤ 账本里整个单元都没有（不是"行数不等"）⇒ **判红**（那是根本没入过库）；
-      · ⑥ 硬档逐单元允许差异（`deltas` 命中）⇒ 计 ok_allowed、不判红（旧口径必须保留）。
+      · ⑥ 硬档逐单元允许差异（`deltas` 命中）⇒ 计 ok_allowed、不判红（旧口径必须保留）；
+      · ⑦（2026-11-10 Lead 拍板①）`rebuildable=False` + 业务层更全 ⇒ **⊇ 判通过**（新口径）；
+      · ⑧ **反向不许豁免**：`rebuildable=False` 但**业务层更少** ⇒ **判红**（新口径不是逃生门）；
+      · ⑨ `rebuildable=True` + 业务层更全 ⇒ **仍判红**（拍板① 明文：有原始字节就严格 `==`）；
+      · ⑩（与拍板① 同源的 C15b 口径）`c15b_should_compare`：`False` ⇒ **不比内容**、
+        `True`/`None` ⇒ **照旧比**（`None` 是 fail-closed，不许当豁免）；
+      · ⑪ 把开关 `C15B_SKIP_BASELINE` 关掉 ⇒ ⑩ 的判定立刻回到"一律比"（证明它不是静默开关）。
     """
     K = ("metrics_5m", "", "2026-10-25")
     meta = {K: 43200}
     led = {K: 149091}
     cases = []
-    bad, lossy, ok = c15_classify(meta, led, {K: False}, {K: "source_skipped"})
+    bad, lossy, ok, base = c15_classify(meta, led, {K: False}, {K: "source_skipped"})
     cases.append(("C15① 已登记有损基线（rebuildable=false + source_skipped）⇒ WARN 桶，不判红",
-                  bad == [] and len(lossy) == 1 and ok == 0, f"bad={len(bad)} lossy={len(lossy)}"))
-    bad2, lossy2, _ = c15_classify(meta, led, {K: True}, {K: "source_skipped"})
+                  bad == [] and len(lossy) == 1 and ok == 0,
+                  f"bad={len(bad)} lossy={len(lossy)} base_superset={len(base)}"))
+    bad2, lossy2, _, base2 = c15_classify(meta, led, {K: True}, {K: "source_skipped"})
     cases.append(("C15② `rebuildable=True` 却有台账 ⇒ 判红（标签与事实矛盾）",
                   len(bad2) == 1 and lossy2 == [], f"bad={len(bad2)} lossy={len(lossy2)}"))
-    bad3, lossy3, _ = c15_classify(meta, led, {K: None}, {K: "source_skipped"})
+    bad3, lossy3, _, _b3 = c15_classify(meta, led, {K: None}, {K: "source_skipped"})
     cases.append(("C15③ `rebuildable` 读不到（None）⇒ 判红（fail-closed，不许当豁免）",
                   len(bad3) == 1 and lossy3 == [], f"bad={len(bad3)} lossy={len(lossy3)}"))
-    bad4, lossy4, _ = c15_classify(meta, led, {K: False}, {K: ""})
-    cases.append(("C15④ 台账里没登记（conflict_kind 空）⇒ 判红（豁免必须有据）",
-                  len(bad4) == 1 and lossy4 == [], f"bad={len(bad4)} lossy={len(lossy4)}"))
-    bad5, lossy5, _ = c15_classify({K: 43200}, {}, {K: False}, {K: "source_skipped"})
+    bad4, lossy4, _, base4 = c15_classify(meta, led, {K: False}, {K: ""})
+    cases.append(("C15④ 不可重建基线 + 台账无差异条目 + 业务层更全 ⇒ **⊇ 判通过**"
+                  "（拍板①：`source_never_had`/`source_window_expired` 不在有损白名单，"
+                  "但同属「源侧没有」这一族）",
+                  bad4 == [] and lossy4 == [] and len(base4) == 1,
+                  f"bad={len(bad4)} lossy={len(lossy4)} base_superset={len(base4)}"))
+    bad5, lossy5, _, _b5 = c15_classify({K: 43200}, {}, {K: False}, {K: "source_skipped"})
     cases.append(("C15⑤ 账本里整个单元都没有 ⇒ 判红（不是「行数不等」，是根本没入过库）",
                   len(bad5) == 1 and lossy5 == [], f"bad={len(bad5)} lossy={len(lossy5)}"))
-    bad6, lossy6, ok6 = c15_classify(meta, led, {K: True}, {K: "raw_fuller"}, deltas={K: 105891})
+    bad6, lossy6, ok6, _b6 = c15_classify(meta, led, {K: True}, {K: "raw_fuller"},
+                                          deltas={K: 105891})
     cases.append(("C15⑥ 硬档逐单元允许差异（deltas 命中）⇒ 计 ok_allowed、不判红（旧口径保留）",
                   bad6 == [] and lossy6 == [] and ok6 == 1, f"bad={len(bad6)} ok={ok6}"))
+    # ⑦ 新口径的正例：不可重建 + 业务层更全 ⇒ ⊇ 通过（且**明确不判红**）
+    bad7, lossy7, ok7, base7 = c15_classify(meta, {K: 149091}, {K: False}, {K: "source_never_had"})
+    cases.append(("C15⑦（拍板①）`rebuildable=False` + 业务层更全（149,091 > 43,200）⇒ "
+                  "**⊇ 判通过**并进 base_superset",
+                  bad7 == [] and len(base7) == 1
+                  and base7[0][1:] == (43200, 149091, "source_never_had"),
+                  f"bad={len(bad7)} base_superset={base7}"))
+    # ⑧ 反向：不可重建但业务层**更少** ⇒ 必须判红（否则新口径就成了万能逃生门）
+    bad8, lossy8, _, base8 = c15_classify(meta, {K: 37512}, {K: False},
+                                          {K: "source_never_had"})
+    cases.append(("C15⑧（拍板①边界②）`rebuildable=False` 但**业务层更少**（37,512 < 43,200）"
+                  " ⇒ 必 **FAIL**（新口径不许当逃生门）",
+                  len(bad8) == 1 and base8 == [], f"bad={len(bad8)} base_superset={len(base8)}"))
+    # ⑨ 有原始字节的单元：业务层更全也**仍然严格 ==**（拍板① 明文）
+    bad9, lossy9, _, base9 = c15_classify(meta, {K: 149091}, {K: True}, {K: ""})
+    cases.append(("C15⑨（拍板①边界①）`rebuildable=True` + 业务层更全 ⇒ **仍 FAIL**（严格 `==`）",
+                  len(bad9) == 1 and base9 == [], f"bad={len(bad9)} base_superset={len(base9)}"))
+    # ⑩ C15b 的配对口径（与拍板① 同源）：基线单元不比内容，其余照旧比
+    cases.append(("C15⑩（拍板①，C15b 配对口径）`rebuildable=False` ⇒ 不比内容；"
+                  "`True`/`None` ⇒ 照旧比（None 是 fail-closed）",
+                  (not c15b_should_compare(False)) and c15b_should_compare(True)
+                  and c15b_should_compare(None),
+                  f"False→{c15b_should_compare(False)} True→{c15b_should_compare(True)} "
+                  f"None→{c15b_should_compare(None)}"))
+    # ⑪ 开关可回滚：关掉它 ⇒ 立刻回到"一律比"（证明 ⑩ 不是写死的静默开关）
+    global C15B_SKIP_BASELINE
+    _keep = C15B_SKIP_BASELINE
+    try:
+        C15B_SKIP_BASELINE = False
+        _off = c15b_should_compare(False) is True
+    finally:
+        C15B_SKIP_BASELINE = _keep
+    cases.append(("C15⑪ 开关 `C15B_SKIP_BASELINE=False` ⇒ 立即回到「一律比」（可一键回滚，不是静默开关）",
+                  _off, f"关掉后 False→{_off}；复原={C15B_SKIP_BASELINE}"))
     return cases
 
 
@@ -3316,7 +3385,7 @@ def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
                 "SELECT dataset, freq, CAST(trade_date AS DATE), rows FROM import_log "
                 "WHERE granularity='unit' AND status='ok'").fetchall():
             led[(ds, freq or "", str(d))] = int(n)
-        bad, lossy, _ = c15_classify(meta, led, flags, confs)
+        bad, lossy, _, _base = c15_classify(meta, led, flags, confs)
         if bad:
             ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 账本 {l}" for k, m, l in bad[:4])
             rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 vs 事实层）", "FAIL",
@@ -3336,16 +3405,29 @@ def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
                     f"⚠️ 本档**只验账本**，硬证据需 `--full`（逐日真 count(*)）")
         return
     lake = _lake_day_counts(con)
-    bad, lossy, ok_allowed = c15_classify(meta, lake, flags, confs, deltas=_allowed_deltas())
+    bad, lossy, ok_allowed, base_sup = c15_classify(meta, lake, flags, confs,
+                                                    deltas=_allowed_deltas())
+    # ★ 判词必须让读的人**一眼看出两类单元是分开判的**（Lead 拍板① 明令）
+    _split = ""
+    if base_sup:
+        _bk = {}
+        for _k, _f, _l, _ck in base_sup:
+            _bk[_ck or "(账本无差异条目)"] = _bk.get(_ck or "(账本无差异条目)", 0) + 1
+        _split = (f"；**另有 {len(base_sup):,} 个「不可重建基线」单元按 `业务层 ⊇ 事实层` 判通过**"
+                  f"（不按 `==` 判 —— 它们的事实层是冻结旧库导出的存量基线，旧库冻结后 v2 又经多轮"
+                  f"补数变得更全；按台账归类：" +
+                  "、".join(f"{k} {v}" for k, v in sorted(_bk.items())) + "）")
     if bad:
         ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {f:,} vs 业务层 {l}（差 {0 if l is None else l - f:+d}）"
                        for k, f, l in bad[:4])
         rep.add("C15", "事实层↔业务层逐日对账（**硬档 --full**：真 count(*)）", "FAIL",
-                f"**{len(bad):,} 个单元**对不上（既非相等、也不在允许差异台账内）；例：{ex}")
+                f"**{len(bad):,} 个单元**对不上（`rebuildable=True` ⇒ 严格要求 `==`；"
+                f"既非相等、也不在允许差异台账内）；例：{ex}{_split}")
     else:
         _ls = f"；另有 {len(lossy):,} 个已登记有损基线单元（WARN，见轻档）" if lossy else ""
         rep.add("C15", "事实层↔业务层逐日对账（**硬档 --full**：真 count(*)）", "PASS",
-                f"{len(meta):,} 个单元：逐日 count(*) 全对上（相等 {ok_allowed:,}{_ls}）")
+                f"{len(meta):,} 个单元：逐日 count(*) 全对上"
+                f"（`rebuildable=True` 严格相等 {ok_allowed:,}{_ls}）{_split}")
 
 
 
@@ -3364,6 +3446,28 @@ def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
 #
 # 窗口：近 `C15B_DAYS` 天（缺省 30）。**窗口必须显式打印**，别让人以为全库都验过了。
 C15B_DAYS = 30
+#: ★ **2026-11-10（与 C15 拍板① 同源）：`rebuildable=False` 的单元不参与 C15b 的**内容**比对。**
+#:
+#: 理由与 C15 的「⊇」完全同源：这类单元的事实层是**冻结旧库的快照**（内容必为业务层的一个子集），
+#: 拿"顺序无关摘要"去要求它与业务层**逐值相等**是同一类范畴错误 —— 而且**永远修不掉**
+#: （源侧 30 天墙已过、raw 侧从来没有那些字节）。实测：C15 转绿后 C15b 剩下 7 个红单元
+#: **全部**是 `rebuildable=False`（`open_interest` 10-11 · `long_short` 10-11/12/13/14 ·
+#: `taker_ratio` 10-11/12），与 C15 的 26 个基线单元同族。
+#:
+#: 🔴 **边界三条**（与 C15 同款，缺一条就变放水）：
+#:   ① 只对 `_meta.rebuildable is False` 生效；`True`（有原始字节）与 `None`（读不到）**照旧严格比对**；
+#:   ② 不参与比对的单元**必须逐类点名计数**写进判词，不许静默；
+#:   ③ 开关是一个常量（`C15B_SKIP_BASELINE`），关掉即恢复旧口径 ⇒ 可一键回滚。
+C15B_SKIP_BASELINE = True
+
+
+def c15b_should_compare(rebuildable) -> bool:
+    """**纯函数**（`--selftest` 覆盖）：该单元是否要参与 C15b 的**内容**比对。
+
+    `False`（显式标了不可重建）⇒ 不比对（见 `C15B_SKIP_BASELINE` 的三条边界）；
+    `True` / `None`（读不到 = fail-closed）⇒ **照旧比对**。
+    """
+    return not (C15B_SKIP_BASELINE and rebuildable is False)
 _CONTENT_SKIP = {"symbol", "freq", "period", "kind", "ts", "funding_time", "trade_date",
                  "src", "rebuildable", "is_gap", "src_diff"}
 
@@ -3410,7 +3514,8 @@ def c15b_content(con, rep: Report, *, days: int = C15B_DAYS) -> None:
     import datetime as _dt
     since = (_dt.date.today() - _dt.timedelta(days=days)).isoformat()
     meta = _fact_meta_rows()
-    bad, checked = [], 0
+    flags = _fact_meta_flags()          # ★ 2026-11-10：区分"有原始字节"与"存量基线"
+    bad, checked, skipped_base = [], 0, []
     for ds in ("kline", "funding", "open_interest", "long_short", "taker_ratio", "metrics_5m"):
         cols = _content_cols(con, ds)
         if not cols:
@@ -3434,6 +3539,10 @@ def c15b_content(con, rep: Report, *, days: int = C15B_DAYS) -> None:
                     continue
                 checked += 1
                 if f_agg != l_agg:
+                    # ★ 2026-11-10（与 C15 ⊆/⊇ 同源）：不可重建基线单元不参与**内容**比对
+                    if not c15b_should_compare(flags.get((ds, fr, day))):
+                        skipped_base.append(f"{ds}/{fr or '-'}/{day}")
+                        continue
                     fd = content_digest(f_agg)
                     ld = content_digest(l_agg)
                     # 首个差异列（点名用）
@@ -3445,22 +3554,28 @@ def c15b_content(con, rep: Report, *, days: int = C15B_DAYS) -> None:
                                 break
                     if fd != ld:
                         bad.append((ds, fr, day, fd, ld, diff or "行数不同"))
+    _sb = ""
+    if skipped_base:
+        _sb = (f"；**另有 {len(skipped_base):,} 个「不可重建基线」单元不参与内容比对**"
+               f"（`rebuildable=False`：事实层是冻结旧库的快照，内容必为业务层子集，"
+               f"要求逐值相等属范畴错误，且源侧 30 天墙已过 ⇒ 永远修不掉。"
+               f"开关 `C15B_SKIP_BASELINE`）：{skipped_base[:5]}")
     if checked == 0:
         rep.add("C15b", "事实层↔业务层内容一致", "SKIP",
-                f"窗口近 {days} 天里没有可比单元（**不是通过**）")
+                f"窗口近 {days} 天里没有可比单元（**不是通过**）{_sb}")
         return
     if bad:
         ex = "; ".join(f"{ds}/{fr or '-'}/{day}: 事实层 {fd} vs 业务层 {ld}（{why}）"
                        for ds, fr, day, fd, ld, why in bad[:4])
         rep.add("C15b", f"事实层↔业务层内容一致（窗口近 {days} 天）", "FAIL",
                 f"**{len(bad):,} 个单元内容不一致**（行数可能相同 —— 这正是数量判据抓不到的形态）；"
-                f"已验 {checked:,} 个单元；例：{ex}；修：`加密重建.py --load-day <该日>` 重做")
+                f"已验 {checked:,} 个单元；例：{ex}；修：`加密重建.py --load-day <该日>` 重做{_sb}")
     else:
         rep.add("C15b", f"事实层↔业务层内容一致（窗口近 {days} 天）", "PASS",
                 f"{checked:,} 个单元逐日内容摘要全一致（顺序无关整数摘要；"
                 f"**窗口 = 近 {days} 天，不是全库**）。⚠️ 语义边界（lead 2026-10-29 要求写死）："
                 f"**本判据只证明「此刻没有内容漂移」，不证明「过去没被改写过」** —— "
-                f"要追历史只能看 `内容指纹.py` 的基线链（它是唯一记录历史摘要的地方）")
+                f"要追历史只能看 `内容指纹.py` 的基线链（它是唯一记录历史摘要的地方）{_sb}")
 
 
 # ---------------------------------------------------------------- C16 逐日逐档标的覆盖率
