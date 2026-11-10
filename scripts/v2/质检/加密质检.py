@@ -457,6 +457,11 @@ def connect():
     # 不是上限太低 ⇒ 本轮把算法改成**分块/单趟台账**（见 c2_unique / c3_minute_continuity），
     # 上限随之回到 AGENTS.md 的「脚本 4GB 级」。4GB 也是**可证伪的护栏**：
     # 谁再把某个判据写成"全表一个哈希表"，它会当场 OOM 而不是慢慢吃掉 7.4GB 把夜里门禁拖死。
+    # 🔴 **`'4GB'` 实际是 3.7 GiB，不是 4 GiB**（2026-11-10 实测，别按 4 GiB 算余量）：
+    #    DuckDB 的 `GB` = **十进制 10⁹** ⇒ 4 GB = 4,000,000,000 B = **3.725 GiB**；
+    #    `SELECT current_setting('memory_limit')` 回读 `3.7 GiB`，而 OOM 报文的
+    #    `(3.1 GiB/3.7 GiB used)` 的**分母就是它**（要 4.0 GiB 得写 `'4GiB'`）。
+    #    这 7% 的落差正是 10-25 那次"按 4GB 估余量、结果贴脸"的原因之一。
     con.execute("SET memory_limit='4GB'")
     con.execute("SET preserve_insertion_order=false")
     con.execute("SET temp_directory='E:/A-data/_tmp/duck_spill'")
@@ -1302,6 +1307,19 @@ C2_ROW_BUDGET = 24_000_000
 #: —— 实测省 ~70s；按只数切小表**没有任何内存意义**，只是把 27 次固定开销白付一遍。
 C2_MAX_SYMBOLS = 600
 
+#: `C2_ROW_BUDGET` 的**实测上限（棘轮）**：分批预算不许越过它 —— 越过就是"把内存上限当补丁用"
+#: 的另一副面孔（**放大分批**去换速度，峰值内存随之回到天花板）。
+#:   · 24,000,000 行 @ `memory_limit='4GB'`（= **3.7 GiB**，见 `connect()`）= 实测**安全**：
+#:     2026-11-10 隔离复跑 235.2s / 进程峰值 RSS **2,114 MB** / duckdb 侧最大块 23,889,621 行；
+#:   · 对照（同一上限、同一份数据）**旧口径**（按 20 只分批、块组成随机）峰值 RSS **4,432 MB**
+#:     ⇒ 贴着 3.7 GiB 天花板；08:15 批处理那轮就是在这里抛
+#:     `OutOfMemoryException: could not allocate block of size 256.0 KiB (3.1 GiB/3.7 GiB used)`。
+#: 🔴 **要抬它必须重测并把读数写进这段注释 + 同步抬 raise（本文件 `c2_unique` 的 preflight）**：
+#:    抬预算 = 改内存契约，`--selftest` 有一条用例专门钉住这件事（见 `_selftest_db_cases` C2★）。
+#: ⚠️ 它不是**判据阈值**（C2 判的是"同一键有没有出现两次"，与该数值无关）；
+#:    动它不改变任何"什么算合格"，只改变"判据自己会不会先被内存打死"。
+C2_ROW_BUDGET_MAX = 24_000_000
+
 
 def c2_pack(sizes, row_budget: int = C2_ROW_BUDGET,
             max_symbols: int = C2_MAX_SYMBOLS) -> list[list[str]]:
@@ -1331,6 +1349,15 @@ def c2_pack(sizes, row_budget: int = C2_ROW_BUDGET,
 
 def c2_unique(con, rep: Report, *, row_budget: int = C2_ROW_BUDGET,
               max_symbols: int = C2_MAX_SYMBOLS) -> None:
+    # 🔴 preflight（2026-11-10）：分批预算越过实测上限 ⇒ **当场拒绝**，让它变成一条写明原因的
+    #    红（`Report.step` 翻成 fail-closed FAIL），而不是跑到一半 OOM、把整轮判据一起拖成
+    #    "判据未跑完"。抬上限的唯一合法路径 = 重测峰值内存 + 同步改 `C2_ROW_BUDGET_MAX`
+    #    （见该常量注释）。判据语义零改动：拒绝的是"怎么分批"，不是"判什么"。
+    if int(row_budget) > C2_ROW_BUDGET_MAX:
+        raise ValueError(
+            f"C2 分批预算 {int(row_budget):,} 行 > 实测上限 {C2_ROW_BUDGET_MAX:,} 行"
+            f"（memory_limit=4GB=3.7 GiB 下的实测安全值）—— 抬高须重测峰值内存并同步改 "
+            f"C2_ROW_BUDGET_MAX；不许用放大分批换速度")
     bad = []
     note = ""                       # kline 的分块实数（写进判词，下一轮一眼看出分块有没有退化）
     # 🔴 2026-10-25 改实现（语义不变）：原写法对**全表**做 `count(DISTINCT (symbol,freq,ts))`，
@@ -4266,7 +4293,7 @@ def symbol_staleness(rows, *, limit_days: int = SYMBOL_STALE_DAYS):
         离线分不清这两者（实测那 3 只已 SETTLING 但 `symbol_meta` 仍写 TRADING），
         故记 WARN + **点名**，并提示用 `--online` 核实 —— 与 C4 同族
         （C4 那一路已由 `crypto-data-audit` 于 2026-11-10 全史对拍核实为**交易所行为**；
-        本条是「停更 vs 窗口缺陷」，仍未核实，别把 C4 的结论套过来）。
+        本条是"停更 vs 窗口缺陷"，仍未核实，别把 C4 的结论套过来）。
         ⚠️ 不许把 `all_stale` 静默算成 PASS：**"已下架"会变成掩盖缺口的后门**
         （本轮那 3 只看门狗全绿的教训）。
     """
@@ -4958,6 +4985,70 @@ def _selftest_db_cases() -> list:
     _c18_bad = _c18((3, 4))
     _c18_ok = _c18((4, 8))
 
+    # ── 2026-11-10（b8 OOM 收口）：分批的**内存不变量** + 预算棘轮 ──────────────────
+    # 现场：08:15 批处理 b8 在 c2_unique 抛 `OOM … (3.1 GiB/3.7 GiB used)` ⇒ 整步被判
+    # "判据未跑完（fail-closed）"。病根**不是"上限太低"**，而是"每块喂多少行没上限 + 块组成
+    # 不可复现"（旧口径按 20 只分批，行的多少被当成均匀的）。
+    # 上面 ㊆㊈ 钉的是"预算真生效 + 判据牙齿不变"；下面两条补的是**能变红的内存护栏**：
+    #   ㊉ 不变量（纯函数）：任意分布下每块行数 ≤ max(预算, 该块单只最大) —— 这正是"峰值内存
+    #      与数据分布无关"的数学形式。把 `c2_pack` 的 `>` 写成 `>=`、先 append 再累加、或删掉
+    #      "单只自身超预算就独占"那一支 ⇒ 本例红。
+    #   ㊉' 棘轮（库上）：`row_budget` 越过 `C2_ROW_BUDGET_MAX` ⇒ **必须拒绝**（写成 fail-closed
+    #      FAIL），不许靠放大分批把 OOM 换成"跑得快"。本仓 10-21 抬 8GB、10-25 又回落那段历史
+    #      就是"把上限当补丁"，由这一条当场拦住。
+    def _pack_invariant() -> tuple:
+        import random as _rnd                                # noqa: PLC0415
+        cases = [
+            [(f"S{i:03d}", 1) for i in range(600)],                        # 全等
+            [("BIG", 99_999_999)] + [(f"S{i:03d}", 1) for i in range(30)],  # 一只独大
+            [(f"S{i:03d}", 2 ** (i % 12)) for i in range(120)],            # 指数分布
+            [],                                                            # 空
+            [("ONLY", 7)],                                                 # 单只
+            [(f"S{i:03d}", 0) for i in range(5)],                          # 全 0 行
+        ]
+        rnd = _rnd.Random(20261110)                          # 固定种子 ⇒ 失败可复现
+        for _ in range(60):
+            n = rnd.randint(1, 80)
+            cases.append([(f"R{i:03d}", rnd.randint(0, 40_000_000)) for i in range(n)])
+        for budget, maxsym in ((1, 1), (10, 99), (24_000_000, 600), (5, 3)):
+            for sizes in cases:
+                parts = c2_pack(sizes, row_budget=budget, max_symbols=maxsym)
+                flat = [s for p in parts for s in p]
+                if flat != [s for s, _ in sizes]:            # **全覆盖 + 不重叠 + 保序**
+                    return False, f"覆盖/重叠破了：budget={budget} sizes={sizes[:3]}…"
+                sz = dict(sizes)
+                for p in parts:
+                    cap = max(budget, max(sz[s] for s in p))
+                    if sum(sz[s] for s in p) > cap:
+                        return False, (f"块超上限：budget={budget} 块={p[:3]}… "
+                                       f"{sum(sz[s] for s in p):,} > {cap:,}")
+                    if len(p) > max(maxsym, 1):
+                        return False, f"块超标只数：{len(p)} > {maxsym}"
+        return (True, f"{len(cases)} 种分布 × 4 组预算：覆盖不重叠保序 + "
+                      f"每块 ≤ max(预算, 单只最大)")
+
+    def _budget_ratchet() -> tuple:
+        """预算越过实测上限 ⇒ 必须被 preflight 拦成 fail-closed FAIL（而不是跑到一半 OOM）。"""
+        c = _mk([("AUSDT", "1d", TS, 1.0)])
+        rep = Report()
+        try:
+            ret = rep.step("c2_unique", c2_unique, c, rep,
+                           row_budget=C2_ROW_BUDGET_MAX + 1,
+                           cid="C2", cname="唯一键无重复")
+        except Exception as e:                                # noqa: BLE001
+            return False, f"异常穿透了 step()：{type(e).__name__}"
+        finally:
+            c.close()
+        chk = rep.checks[-1] if rep.checks else {}
+        ok = (ret is None and chk.get("status") == "FAIL"
+              and "实测上限" in chk.get("detail", ""))
+        return ok, (f"默认预算={C2_ROW_BUDGET:,} ≤ 上限={C2_ROW_BUDGET_MAX:,}"
+                    f"；越界调用 → status={chk.get('status')} "
+                    f"detail={chk.get('detail', '')[:70]}")
+
+    _pk_inv = _pack_invariant()
+    _pk_ratchet = _budget_ratchet()
+
     return [
         ("C2★ 分块回归：干净库 ⇒ PASS（25 只 = 2 块都扫过）",
          _c2_ok["status"] == "PASS", f"{_c2_ok['status']} {_c2_ok['detail'][:60]}"),
@@ -4987,6 +5078,12 @@ def _selftest_db_cases() -> list:
          "（分块口径变了但判据牙口不变）",
          _c2_b["status"] == "FAIL" and "重复 2" in _c2_b["detail"],
          f"{_c2_b['status']} {_c2_b['detail'][:90]}"),
+        ("C2★ 分块内存不变量：任意分布下每块行数 ≤ max(预算, 单只最大)、且覆盖不重叠保序"
+         "（这正是「峰值内存与数据分布无关」的数学形式）",
+         _pk_inv[0], _pk_inv[1]),
+        ("C2★ 预算棘轮：`row_budget` 越过 `C2_ROW_BUDGET_MAX` ⇒ 必被拦成 fail-closed FAIL"
+         "（不许靠放大分批换速度）",
+         _pk_ratchet[0], _pk_ratchet[1]),
         # ── B9（2026-11-10）三条 ──────────────────────────────────────────────
         ("C1★ B9 负例：只给 8 张（P4 切库前形态）⇒ **必须 FAIL 并点名三张新表**"
          "（把 want 改回 8 张 ⇒ 本例变绿 ⇒ 说明判据没在判）",
