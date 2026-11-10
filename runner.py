@@ -368,6 +368,12 @@ def run_to_parquet(
     has_stop = "stop_px" in cols
     stop_col = "stop_px" if has_stop else "NULL::DOUBLE"
     stop_sel = ", stop_px" if has_stop else ""
+    # 🔴 **价位只属于"开新"那一侧**（2026-11-11，lead 批）：分支 ① 是**反手第一步·平旧**
+    #    （`reduce_only=TRUE`、`step=0`）—— 引擎的守卫是「`reduce_only` 且带价位 ⇒ 拒单」
+    #    ⇒ 若把 `stop_px` 也塞进分支 ①，**反手会整条被打掉**（`runner.py` 本文件下方记着
+    #    当年 CRITICAL-1 实测"24/24 反手点缺开仓腿"，同一个位置不能再犯）。
+    #    判据：反手点 `step=0` 行 `stop_px` **全 NULL** / `step=1` 行非空。
+    stop_sel_close = ", CAST(NULL AS DOUBLE) AS stop_px" if has_stop else ""
     # 🔴 allow_short（2026-10-03，加密域专属）：`_edges_to_actions` 的 SQL 同构版。
     #    值域 {-1,0,1} = 目标方向；**反手发两条同刻决策**（step=0 平旧 + reduce_only、
     #    step=1 开新）—— 与 `manage` 的 `ctx.target()` 同构，理由同：引擎「每条决策
@@ -406,7 +412,7 @@ def run_to_parquet(
           )
           SELECT * FROM (
             -- ① 反手第一步：平旧（reduce_only ⇒ 引擎只允许平反向持仓，同向/空仓拒单）
-            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel}{lev_sel}{cf_sel}{leg_sel}{stop_sel},
+            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel}{lev_sel}{cf_sel}{leg_sel}{stop_sel_close},
                    CASE WHEN prev = 1 THEN 'sell' ELSE 'buy' END AS action,
                    'sig:close' AS note, 0 AS step, TRUE AS reduce_only
             FROM nn WHERE (prev = 1 AND signal = -1) OR (prev = -1 AND signal = 1)

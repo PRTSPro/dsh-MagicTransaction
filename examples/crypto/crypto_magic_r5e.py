@@ -332,6 +332,9 @@ CONFIG = {
         "ub_lev": 3.0,
         # 各腿 adverse 价格止损幅度（四腿同一口径 20%）
         "lb_stop": 0.99,  # 拆止损 sentinel: SQL 无 lb_stop>0 保护, 0.99 = 实质无止损 (见 报告.md)
+        # 🔴 2026-11-11：价位列生效必须配 `--bar-path != off`（否则引擎 fail-closed 拒跑）
+        #    `h_first` = 一根 bar 内按 O→H→L→C 走；单价位时与 l_first 等价（见 B5 判据）。
+        "bar_path": "h_first",
         "pn_stop": 0.20,
         "ub_stop": 0.20,
 
@@ -786,13 +789,21 @@ WITH b AS (
       FROM span s JOIN g p ON p.ts_code = s.ts_code AND p.rn >= s.ev_rn AND p.rn < s.end_rn
       GROUP BY s.ts_code, p.rn
     )
+    , sh_sel AS (
     SELECT g.ts_code, g.time,
            CAST(CASE WHEN g.time >= TIMESTAMP '__SH_SIGNAL_FROM__' AND c.rn IS NOT NULL THEN -1 ELSE 0 END AS INTEGER) AS signal,
            -coalesce(c.ev_ret5, 0.0) AS prio,
            -- 流动性分档乘数：乘在**保证金 frac** 上（缺省 sh_liq_mult = 1.0 ⇒ 恒 1.0，与重构前完全一致）
-           CASE WHEN g.qv20 >= __SH_LIQ_QV_TH__ THEN __SH_LIQ_MULT__ ELSE 1.0 END AS liq_mult
+           CASE WHEN g.qv20 >= __SH_LIQ_QV_TH__ THEN __SH_LIQ_MULT__ ELSE 1.0 END AS liq_mult,
+           -- 入场价锚 = **下一根 4h 的开盘**（= 引擎实际成交那根；旧口径的止损谓词用的就是它）
+           lead(g.open) OVER (PARTITION BY g.ts_code ORDER BY g.rn) AS nxt_open
     FROM g LEFT JOIN cover c ON c.ts_code = g.ts_code AND c.rn = g.rn
-    ORDER BY g.time, g.ts_code
+    )
+    SELECT ts_code, time, signal, prio, liq_mult,
+           -- 🔴 空头腿：**止损在价格上方** ⇒ × (1 + stop)；方向符号在 SQL 内算完，不在下游乘
+           CASE WHEN signal = -1 AND nxt_open IS NOT NULL AND nxt_open > 0
+                THEN nxt_open * (1.0 + __SH_STOP__) END AS stop_px
+    FROM sh_sel ORDER BY time, ts_code
     )
     -- ═══ 腿「lb」 ← crypto_boll_lb_4h.py@544a733eff9134e2（跨腿 prio=-100.0）
     , lb_s AS (
@@ -1053,9 +1064,27 @@ WITH RECURSIVE b AS (
     ), ranked AS (
       SELECT *, row_number() OVER (PARTITION BY time, signal ORDER BY prio DESC, ts_code) AS ord FROM raw
     )
-    SELECT ts_code, time, signal, prio, t_exit FROM ranked
-    WHERE signal = 0 OR ord <= __PN_RANK_CAP__
-    ORDER BY time, ts_code
+    , pn_sel AS (
+    SELECT r.ts_code, r.time, r.signal, r.prio, r.t_exit, p.entry_px
+    FROM ranked r
+    -- 入场价锚 = plan.entry_px（开仓后第一根 4h 桶的 open）；plan.t0 是**相位之前**的桶起点
+    -- ⚠️ 必须先聚合成「每 (标的, 决策时刻) 一行」再 JOIN：plan 一行一次事件，
+    --    直接 JOIN 在极端情况下（同标的同刻多事件）会把 ranked 的行放大 ⇒ 腿账本份额翻倍
+    --    （实测 WLDUSDT 腿份额合计 26116 ≠ 账本 7749，引擎 fail-closed 拒绝继续）。
+    LEFT JOIN (SELECT ts_code,
+                      t0 + INTERVAL __PN_PHASE__ SECOND AS t0s,
+                      max(entry_px) AS entry_px
+               FROM plan GROUP BY 1, 2) p
+           ON p.ts_code = r.ts_code AND p.t0s = r.time
+    WHERE r.signal = 0 OR r.ord <= __PN_RANK_CAP__
+    )
+    SELECT ts_code, time, signal, prio, t_exit,
+           -- 🔴 多头腿：止损在价格下方 ⇒ × (1 - stop)。
+           --    ⚠️ `pn_stop_mode='pct'` ⇒ 止损幅度恒 = `__PN_STOP__`（0.20）；
+           --    若将来切到 `atr`/`low` 档，这里必须改用该档算出的 `stop_d`，不能继续写死。
+           CASE WHEN signal = 1 AND entry_px IS NOT NULL AND entry_px > 0
+                THEN entry_px * (1.0 - __PN_STOP__) END AS stop_px
+    FROM pn_sel ORDER BY time, ts_code
     )
     -- ═══ 腿「ub」 ← crypto_boll_ub_4h_v2.py@39f1a586006834e1（跨腿 prio=100.0）
     , ub_s AS (
@@ -1117,14 +1146,21 @@ WITH base AS (
     ), kk AS (
       SELECT * FROM lst WHERE time >= TIMESTAMP '__TRADE_START__'
     )
+    , ub_sel AS (
     SELECT ts_code, time,
            CASE WHEN last_entry_t IS NOT NULL
                  AND time >= last_entry_t
                  AND (last_exit IS NULL OR last_entry_t > last_exit)
                 THEN 1 ELSE 0 END AS signal,
-           (ma_b + __UB_BOLL_K__ * sd_b) / NULLIF(close, 0) AS prio
+           (ma_b + __UB_BOLL_K__ * sd_b) / NULLIF(close, 0) AS prio,
+           entry_px
     FROM kk
-    ORDER BY time, ts_code
+    )
+    SELECT ts_code, time, signal, prio,
+           -- 🔴 多头腿：止损在价格下方 ⇒ × (1 - stop)
+           CASE WHEN signal = 1 AND entry_px IS NOT NULL AND entry_px > 0
+                THEN entry_px * (1.0 - __UB_STOP__) END AS stop_px
+    FROM ub_sel ORDER BY time, ts_code
     ),
     -- ── panic 持仓区间（pn_exit_own）：直接取递归 walk 的 kept.t0 / kept.t_exit ──
     --    ⚠️ 两个端点都已是**决策时刻**口径（见 plan2），跨层比较**不再**补 *_phase。
@@ -1137,17 +1173,17 @@ WITH base AS (
            CAST(__SH_FRAC__ AS DOUBLE) * liq_mult AS w_leg,
            CAST(-1000.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
            CAST(__SH_LEV__ AS DOUBLE) AS leverage,
-           -- 结构步（2026-11-11，lead 选 b）：价位列先占位、**一律 NULL**（不生效）
-           CAST(NULL AS DOUBLE) AS stop_px
+           CAST(sh_s.stop_px AS DOUBLE) AS stop_px
     -- 🔴 腿开关的**唯一**切点：关掉的腿在本分支输出 0 行 ⇒ 一行都不进 `u`（详见文件头「四腿独立开关」）
-    FROM (SELECT ts_code, time + INTERVAL __SH_PHASE__ SECOND AS time, signal, prio, liq_mult
+    FROM (SELECT ts_code, time + INTERVAL __SH_PHASE__ SECOND AS time, signal, prio, liq_mult, stop_px
           FROM sh_s WHERE __LEG_SH_ON__) sh_s
     UNION ALL
     SELECT CAST(NULL AS VARCHAR) AS leg, ts_code, time, signal,
            CAST(__LB_FRAC__ AS DOUBLE) AS w_leg,
            CAST(-100.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
            CAST(__LB_LEV__ AS DOUBLE) AS leverage,
-           -- 结构步（2026-11-11，lead 选 b）：价位列先占位、**一律 NULL**（不生效）
+           -- 🔴 lb 腿**不给价位**：`lb_stop=0.99` 是**设计性拆除**（5x 下强平线 ≈ −17% 比 20%
+           --    止损线更近 ⇒ 装回去也是装饰，见文件头 §「拆止损」）。要复活必须先改杠杆档再谈。
            CAST(NULL AS DOUBLE) AS stop_px
     FROM (SELECT ts_code, time, signal, prio
           FROM lb_s WHERE __LEG_LB_ON__) lb_s
@@ -1160,20 +1196,18 @@ WITH base AS (
            CAST(__PN_FRAC__ AS DOUBLE) AS w_leg,
            CAST(0.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
            CAST(__PN_LEV__ AS DOUBLE) AS leverage,
-           -- 结构步（2026-11-11，lead 选 b）：价位列先占位、**一律 NULL**（不生效）
-           CAST(NULL AS DOUBLE) AS stop_px
+           CAST(panic_s.stop_px AS DOUBLE) AS stop_px
     -- ⚠️ panic 的 time 在 panic_s 内部就已是**决策时刻**（4h 档 = 桶末 / 15m 档 = 触发+15min）
     --    ⇒ 这里**不再**加 `pn_phase`（加了会让 15m 档的出场推迟到下一个 4h 边界）。
-    FROM (SELECT ts_code, time, signal, prio
+    FROM (SELECT ts_code, time, signal, prio, stop_px
           FROM panic_s WHERE __LEG_PN_ON__) panic_s
     UNION ALL
     SELECT CAST(NULL AS VARCHAR) AS leg, ts_code, time, signal,
            CAST(__UB_FRAC__ AS DOUBLE) AS w_leg,
            CAST(100.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
            CAST(__UB_LEV__ AS DOUBLE) AS leverage,
-           -- 结构步（2026-11-11，lead 选 b）：价位列先占位、**一律 NULL**（不生效）
-           CAST(NULL AS DOUBLE) AS stop_px
-    FROM (SELECT ts_code, time + INTERVAL __UB_PHASE__ SECOND AS time, signal, prio
+           CAST(ub_s.stop_px AS DOUBLE) AS stop_px
+    FROM (SELECT ts_code, time + INTERVAL __UB_PHASE__ SECOND AS time, signal, prio, stop_px
           FROM ub_s WHERE __LEG_UB_ON__) ub_s
     ), live_sig AS (
       SELECT * FROM u WHERE signal <> 0
