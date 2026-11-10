@@ -3300,6 +3300,16 @@
    "judge": null,
    "review_due": "2027-03-11",
    "note": null
+  },
+  "9d5bd7aeb89a": {
+   "title": "📌 总纲：**一个\"能力列/能力开关\"要真正生效，四道闸缺一不可**（2026-11-11 立，由 B5 `stop_px` 全链路暴露）",
+   "line": 3320,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-11",
+   "note": null
   }
  }
 }
