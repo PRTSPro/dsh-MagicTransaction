@@ -1611,6 +1611,23 @@ def _served_empty(pre_n: int) -> bool:
     return pre_n == 0
 
 
+def _unservable_on_error(ds: str, fq: str, day: str, ident: str, res: dict) -> None:
+    """逐日窄取**抛错** ⇒ 该 (ident, 日) 记入 `raw_unservable`（⇒ 从 `planned` 分母扣掉）。
+
+    🔴 2026-11-10（C3 分母修正 · **第二形态**）：语义与 `_raw_group` 里那条
+    "原始层载荷到此为止 ⇒ raw_unservable"（`:1758` 附近）**完全一致** ——
+    "这一天这个 ident 答不了"，只是从**逐日降级**这条路进来，原来**只记 `degraded`**
+    （人看得到、分母不知道）⇒ `served < planned` ⇒ 整天判 `raw_half_shard` ⇒ 保留基线
+    ⇒ 回填标的这些天一行没落。
+
+    实证（2026-11-10）：`AERGOUSDT` 的**月档** `AERGOUSDT.klines.1d.csv` 声称覆盖
+    2024-09-01，但载荷端点对不上 ⇒ 逐日窄取抛错 ⇒ 只进 `degraded` ⇒
+    2024-09-01 起 37 天被判半截、整月保留基线（`差集诊断 … 差 1 只 AERGOUSDT`）。
+    """
+    res.setdefault("raw_unservable", {})[unit_key((ds, fq, day))] = ident
+    res.setdefault("raw_unservable_idents", set()).add((ds, fq or "", str(day), ident))
+
+
 def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                onboard: dict, inv: dict, res: dict, conflicts: dict, seen: set,
                opts: dict, period: str, lake_con=None) -> list[tuple[str, int, str, str]]:
@@ -1857,6 +1874,11 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                     except CS.CryptoSourceError as _ex:
                         res.setdefault("degraded", []).append(
                             {"ident": ident, "day": _d, "reason": str(_ex)[:120]})
+                        # 🔴 2026-11-10（C3 分母修正 · 第二形态）：抛错 ⇒ **这一天这个 ident 答不了**
+                        #    ⇒ 必须进 `raw_unservable` 从 `planned` 扣掉。原来只记 `degraded`
+                        #    ⇒ 分母不知道 ⇒ `served < planned` ⇒ 整天判 `raw_half_shard` ⇒ 保留基线
+                        #    ⇒ 回填标的这些天一行没落（实测 AERGOUSDT 2024-09-01.. 共 37 天）。
+                        _unservable_on_error(ds, fq, _d, ident, res)
                         continue
                     if _g > 0:
                         _got_any += _g
@@ -3064,6 +3086,21 @@ def self_test() -> int:
         decide_kind(planned=528, served=500, rows=19008, lake_rows=9266,
                     raw_wins_always=True)[0] == "raw_half_shard",
         f"{decide_kind(planned=528, served=500, rows=19008, lake_rows=9266, raw_wins_always=True)[0]}")
+
+    # ⑮ 负例C（2026-11-10）：**逐日窄取抛错 ⇒ 该 (ident,日) 必须进 `raw_unservable`**
+    #    语义 = "这一天这个 ident 答不了" ⇒ 从 `planned` 分母扣掉，不是"缺数据"。
+    #    这条能变红：把 `_unservable_on_error` 改成 pass 即红。
+    _r15: dict = {}
+    _unservable_on_error("kline", "1d", "2024-09-01", "AERGOUSDT.klines.1d.csv", _r15)
+    _uns15 = {i for (d2, f2, dd, i) in (_r15.get("raw_unservable_idents") or set())
+              if d2 == "kline" and f2 == "1d" and dd == "2024-09-01"}
+    chk("⑮a 负例C：逐日窄取**抛错** ⇒ 记入 `raw_unservable`（键 + ident 集合两处都要有）",
+        _r15.get("raw_unservable", {}).get(unit_key(("kline", "1d", "2024-09-01")))
+        == "AERGOUSDT.klines.1d.csv" and _uns15 == {"AERGOUSDT.klines.1d.csv"},
+        f"raw_unservable={_r15.get('raw_unservable')} idents={_uns15}")
+    chk("⑮b 负例C：抛错的 ident 必须**从 planned 分母扣掉**（扣完 planned 应为 0，不判缺）",
+        len({"AERGOUSDT.klines.1d.csv"} - _uns15) == 0,
+        f"扣后 planned={len({'AERGOUSDT.klines.1d.csv'} - _uns15)}")
 
     # ⑥ `onboard` 时间格式坑（2026-10-28 崩过整轮）：`dt_to_ms` 只认空格格式，`isoformat` 带 T
     try:
