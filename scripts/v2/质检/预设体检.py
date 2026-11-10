@@ -60,9 +60,10 @@ _TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E4
 
 # 行**存在性**差异（dev vs prod 只有这两条）：
 PRESENCE_DEV_ONLY = {"tool-cordis"}
-PRESENCE_PROD_ONLY = {"tool-presentation"}
+PRESENCE_PROD_ONLY = {"tool-executor-ptc"}
 # 共有行的**启用**差异（dev 开 / prod 禁）：
-ENABLE_DIFF = {"delegation/workflow-ptc", "delegation/tool-workflow", "tool-plugin-manager"}
+ENABLE_DIFF = {"delegation/workflow-ptc", "delegation/tool-workflow",
+               "tool-plugin-manager", "tool-plugin-market"}
 # 值比对豁免（差异由专门判据承担）：
 #   persona          → 文本本就不同，由 check_personas 单独判
 #   skill-filesystem → dev 多一段 `config.customSkillDirs`（预设作者技能），由 check_semantics 判
@@ -76,17 +77,19 @@ VALUE_DIFF_EXEMPT = {"persona", "skill-filesystem"}
 # 无 planning/goal/workflow、无 plugin-manager/cordis/presentation；`tool-fs` 只读。
 # ⇒ 与 dev/prod 的差异主要是**整行不存在**（不是配置漂移），故按「预设对」逐对比对。
 _DELEGATION_CHILDREN = {
-    "delegation/tool-subagent-control", "delegation/tool-subagent-list-agents",
+    "delegation/tool-subagent-control",
     "delegation/tool-subagent", "delegation/tool-subagent-fork",
-    "delegation/tool-subagent-codex", "delegation/tool-subagent-claude-code",
-    "delegation/workflow-ptc", "delegation/tool-workflow", "delegation/tool-ralph",
+    "delegation/workflow-ptc", "delegation/tool-workflow",
 }
+# 2026-11-10 DSH 0.2.2 重同步：删掉已从原生预设移除的 tool-subagent-list-agents /
+# -codex / -claude-code / tool-ralph（旧版遗留；现行能力由官方 bundle 提供）。
 # prod 比 staff 多出来的行（staff 是 prod 的子集：去掉 goal/plan-mode/delegation/装插件/长输出压缩）
 PROD_STAFF_ONLY = ({"command-goal", "tool-goal", "planning", "planning/plan-mode",
-                    "delegation", "tool-presentation", "tool-plugin-manager"}
+                    "delegation", "tool-executor-ptc", "tool-plugin-manager",
+                    "tool-plugin-market"}
                    | _DELEGATION_CHILDREN)
-# dev 比 staff 多出来的行 = prod 那批（去掉 prod 独有 presentation）+ dev 独有的 cordis
-DEV_STAFF_ONLY = (PROD_STAFF_ONLY - {"tool-presentation"}) | {"tool-cordis"}
+# dev 比 staff 多出来的行 = prod 那批（去掉 prod 独有的 PTC executor）+ dev 独有的 cordis
+DEV_STAFF_ONLY = (PROD_STAFF_ONLY - {"tool-executor-ptc"}) | {"tool-cordis"}
 # 每个预设对：(a, b) → a 独有 / b 独有 / 值比对豁免 / 允许的启用差异
 PAIR_DIFF = {
     ("dev", "prod"): dict(a_only=PRESENCE_DEV_ONLY, b_only=PRESENCE_PROD_ONLY,
@@ -98,19 +101,25 @@ PAIR_DIFF = {
                             value_exempt={"persona", "tool-fs"}, enable_diff=set()),
 }
 # 幕僚模式**必须**有的行（沟通/派单/验收底座；少一行就干不了活）
-STAFF_REQUIRED = {"persona", "agent-instructions", "tool-bash", "tool-pwsh", "tool-fs",
+STAFF_REQUIRED = {"persona", "agent-instructions", "time-context",
+                  "tool-bash", "tool-pwsh", "tool-fs",
                   "tool-fs-search", "tool-jobs", "skill-filesystem", "tool-skill",
                   "tool-schedule", "compaction", "tool-ask-user", "tool-todo", "tool-web",
                   "present"}
 # 幕僚模式**必须没有**的行（"自己干活 / 自己改系统"的能力面）
-STAFF_FORBIDDEN = ({"tool-cordis", "tool-plugin-manager", "planning", "delegation",
-                    "tool-presentation", "command-goal", "tool-goal"}
+STAFF_FORBIDDEN = ({"tool-cordis", "tool-plugin-manager", "tool-plugin-market",
+                    "planning", "delegation", "tool-executor-ptc",
+                    "command-goal", "tool-goal"}
                    | _DELEGATION_CHILDREN)
-SHARED_EXPECTED_LEN = {"dev": 34, "prod": 34, "staff": 18}
-# ⚠️ 2026-10-30 33 → 34：两个预设各加一行 `tool-schedule`
-#    （`@local/dsh-schedule-tools-plus`，「自动化任务」页的模型侧四个工具）。
-#    老板明确表态「dev + prod 都加」⇒ 属**已授权的 prod 能力面扩展**（红线③），
-#    不是漂移：两边逐字相同、值级比对无差异，所以 PRESENCE_*/ENABLE_DIFF 都不用动。
+SHARED_EXPECTED_LEN = {"dev": 32, "prod": 32, "staff": 19}
+# ⚠️ 2026-11-10 DSH 升级 0.2.2-rc.1 重同步：行集对齐**新版原生 cordis/ptc**（各 32 行）。
+#    dev/prod 32 的算法：源 33 − 旧版遗留 3 行（tool-subagent-codex / -claude-code /
+#    tool-ralph，0.2.2 已从原生预设移除）+ time-context + tool-plugin-market = 32；
+#    prod 另把 tool-presentation(mode:ptc) 换成官方 tool-executor-ptc（一进一出）。
+#    staff 18 → 19：补 time-context（三条预设以前都漏挂 ⇒ 会话拿不到"当前日期"）。
+# ⚠️ 2026-10-30（历史）33 → 34：两个预设各加一行 tool-schedule
+#    （`@local/dsh-schedule-tools-plus`，「自动化任务」页的模型侧四个工具）；
+#    老板明确表态「dev + prod 都加」⇒ 属已授权的 prod 能力面扩展（红线③）。
 # persona 长度下限豁免：只给**临时诊断预设**（二分探针那类）用 —— 当前**空集**。
 # ⚠️ 登记口径（2026-10-13 删探针时立）：临时预设必须与正式预设一样登记进
 #    PID_NAMES / SHARED_EXPECTED_LEN；不登记就**判红**（check_structure 的「未登记」分支），
@@ -190,15 +199,15 @@ def registered_vars() -> tuple[set[str], str]:
 # 已退役的预设包/行 id：残留在文档里会让后来者照着不存在的资产干活（实测踩过："技能不存在"）
 RETIRED = ["dsh-invest-preset", "preset-invest", "invest-preset"]
 
-CONSTANT_KEYS = ("agent-instructions", "tool-bash", "tool-pwsh", "tool-fs", "tool-fs-search",
+CONSTANT_KEYS = ("agent-instructions", "time-context", "tool-bash", "tool-pwsh",
+                 "tool-fs", "tool-fs-search",
                  "tool-jobs", "tool-skill", "command-goal", "tool-goal", "tool-schedule",
                  "planning/plan-mode",
                  "compaction/compaction-basic", "compaction/command-compact",
                  "compaction/tool-result-pruner",
-                 "delegation/tool-subagent-control", "delegation/tool-subagent-list-agents",
+                 "delegation/tool-subagent-control",
                  "delegation/tool-subagent", "delegation/tool-subagent-fork",
-                 "delegation/tool-subagent-codex", "delegation/tool-subagent-claude-code",
-                 "delegation/tool-ralph", "tool-ask-user", "tool-todo", "tool-web", "present")
+                 "tool-ask-user", "tool-todo", "tool-web", "present")
 
 
 class Block:
@@ -508,10 +517,14 @@ def check_semantics(blocks: dict, problems: list[str]) -> None:
                             "（bundle 相对解析，本机实测 MODULE_NOT_FOUND）")
     if "tool-cordis" in prod.rows:
         problems.append("生产模式不该有 `tool-cordis`")
-    if "mode: ptc" not in prod.rows.get("tool-presentation", ""):
-        problems.append("生产模式缺 `tool-presentation`（mode: ptc，长输出压缩）")
-    if "tool-presentation" in dev.rows:
-        problems.append("开发模式不该有 `tool-presentation`（差异表里没声明）")
+    # 2026-11-10 0.2.2 重同步：tool-presentation 已废弃 ⇒ 生产改挂官方 tool-executor-ptc
+    if "tool-executor-ptc" not in prod.rows:
+        problems.append("生产模式缺 `tool-executor-ptc`（0.2.2 起 PTC 呈现/长输出压缩的官方做法）")
+    if "tool-presentation" in prod.rows:
+        problems.append("生产模式仍挂已废弃的 `tool-presentation`"
+                        "（0.2.2 起改用 `tool-executor-ptc`）")
+    if "tool-executor-ptc" in dev.rows:
+        problems.append("开发模式不该有 `tool-executor-ptc`（差异表里没声明）")
     if "disabled: true" not in prod.rows.get("delegation/tool-workflow", "disabled: true"):
         problems.append("生产模式的 `delegation/tool-workflow` 应为禁用（重编排只归开发模式）")
     # ── 幕僚模式（2026-11-02 老板令）：不做具体工作 = **能力面砍掉**，不是 persona 里写一句 ──
@@ -756,9 +769,15 @@ def self_test() -> int:
         "          # ★ 开发模式独有：Cordis 开发工具（插件 / composition 的作者-验证循环）\n"
         "          - id: tool-cordis\n"
         "            name: '@deepseek-ai/dsh-tool-cordis'\n", "")))
-    cases.append(("prod-loses-presentation", re.sub(
-        r"          # ★ 生产模式独有：长 CLI 输出压缩.*?\n            config:\n              mode: ptc\n",
-        "", real, flags=re.S)))
+    # 2026-11-10 0.2.2 重同步：prod 行从 tool-presentation(mode:ptc) 换成 tool-executor-ptc。
+    # 负例 = 把这一行摘掉 ⇒ 生产模式的 PTC 呈现能力缺失必须判红。
+    _ptc_exec = (
+        "          # ★ 生产模式独有：PTC 工具执行（长 CLI 输出压缩；0.2.2 起 tool-presentation 废弃，直接用 executor）\n"
+        "          - id: tool-executor-ptc\n"
+        "            name: '@deepseek-ai/dsh-tool-executor-ptc'\n"
+    )
+    assert _ptc_exec in real, "自检用例 prod-loses-ptc-executor 的 mutation 锚点不存在"
+    cases.append(("prod-loses-ptc-executor", real.replace(_ptc_exec, "", 1)))
     cases.append(("shared-row-drift", real.replace(
         "          - id: tool-todo\n            name: '@deepseek-ai/dsh-tool-todo'\n"
         "            config:\n              allowParallelInProgress: true",

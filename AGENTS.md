@@ -10,7 +10,7 @@
 > 🔴 **必驻层预算（2026-10-18 定）**：本文件 **≤ 420 行 / ≤ 52 KB**（当前值见体检输出，别在本行写死读数）。
 > 判据 = `%PY% scripts\v2\质检\必驻层体检.py`（门禁「必驻层」域）——**超预算判红**。
 > 要加内容先问一句：**"不读这句会不会做错事？"** 不会 ⇒ 写进 docs 并在此加一行指针。
-> 历史上本文件涨到 **836 行 / 122 KB**（每个会话先烧掉十几万字符，是"每轮顺手补一句"累积出来的）。
+> 历史上本文件涨到 **836 行 / 122 KB**。
 
 ## ★ 投资偏好（**老板 2026-10-16 定，最高优先级**）
 
@@ -76,6 +76,7 @@
 | **每日复盘**（自我审查 + 收尾 + 机制迭代 · 九节判断篇 + 改进台账） | `.agents/docs/复盘日报.md` + `.agents/docs/日更编排.md` |
 | **统一日志系统 + 回看模块**（JSONL 契约 / 分段与封口 / 日志.py · 回看.py · 复盘.py） | `.agents/docs/日志系统.md` |
 | **技能体系**（frontmatter 铁律 / 技能不存在怎么查 / 体检与镜像 / 子代理资产化） | `.agents/docs/技能体系.md` |
+| **DSH 升级与版本适配** | `.agents/docs/DSH升级与适配.md` |
 | **因子(alpha)研究系统**（DSL / 注册表 / 严格门 / 组合层 §10~§18 / note §19）· **因子→策略六道闸**（池先行→全库筛选→诊断→组合→口径对齐→验证→上线）· **策略研发方法论**（信号族路径：四问立项 / 三资产矩阵 / 五层归因 / 参数vs逻辑 / 口径前置 / 验证阶梯 / 上线判据与下线条件） | `.agents/docs/因子系统.md` §18；知识库 METHOD-005；`.agents/docs/策略研发方法论.md` |
 | **加密域**（数据源协议 / 完整性 / 逐符号缺口 / 维持保证金 / §8 §11 §15）· **历次审查与迁移记录** | `.agents/docs/加密域数据源与完整性.md`；`.agents/docs/域演进与审查记录.md`（§附：加密域审查与迁移记录） |
 | **加密订单流数据方案**（可行性 · 体量 · 链路改造 · **未实施**） | `.agents/docs/加密订单流数据方案.md` |
@@ -117,7 +118,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
   落地 = `scripts\v2\落地\加密日更.py`（原始层）+ `加密事实层.py`（事实层 + 台账）+ `加密重建.py`（业务层 v2）—— **七步入库顺序见技能 `crypto-cli`，漏 ②`--plan`/④`--emit-day-source` 会被拒写**；
   查询 = `md_tools crypto status|query|overview`（**水位按逐标的覆盖率分位报**：`新鲜/总` + `中位落后(h)` + `p90`，不用全库 `max(ts)`；并打印**当前指向哪个库**）；质检 = `加密质检.py`（**C0~C17**：C15b = 事实层↔业务层内容一致 / C16 = 逐日逐档标的覆盖率 / C17 = magic 目标↔持仓；C15b 仅 `--full`）；`md_tools status` 的 `crypto` 行（**只报不判**）。
   🔴 **节奏（2026-10-31 老板令，**覆盖** 2026-10-20 的"每小时只落原始层"）：加密日更 = **每天一次、集中批处理** —— `--phase cryptobatch` 十步（十步清单 → 技能 `crypto-cli`）；
-  🔴 **载体（2026-11-03 改造，`REQ-20261103-07` 已 closed；**取代** 11-02「Windows 任务」口径）**：数据日更 = **DSH 原生插件** `apps\dsh_data_daily\`（独立调度器+仪表盘）；唯一真相 = 其 `tasks.json`：`crypto-batch`（cron `15 8 * * *`、enabled、`catchUp=once`）跑 `--phase cryptobatch` + `crypto-retry-1115`/`crypto-retry-1515`（11:15/15:15 带闸重试）。🔴 **`A-data *` Windows 任务全 Disabled 是预期状态、不许重建**（会与插件双跑抢 crypto 写锁）。判据 = `--self-test` ⑬b'。
+  🔴 **载体（2026-11-03 改造，`REQ-20261103-07` 已 closed；**取代** 11-02「Windows 任务」口径）**：数据日更 = **DSH 原生插件** `apps\dsh_data_daily\`（独立调度器+仪表盘）；唯一真相 = 其 `tasks.json`：`crypto-batch`（cron `15 8 * * *`、enabled、`catchUp=once`）跑 `--phase cryptobatch` + `crypto-retry-1115`/`crypto-retry-1515`（11:15/15:15 带闸重试）+ `crypto-online-c8`（周日 03:00）。🔴 **`A-data *` Windows 任务全 Disabled 是预期状态、不许重建**（会与插件双跑抢 crypto 写锁）。判据 = `--self-test` ⑬b'。
   旧口径（每小时 c1 只取 2 档）**已废**（覆盖率靠运气）。旧 `--phase cryptonight`（n0~n4）保留作**手动补跑/夜间兜底**；判据 = `--self-test` ⑬b/⑬i（批处理十步齐备 + 日=UTC 昨天）。
   🟢 **2026-10-29 重建收官、写链已解闸**（重刷单元数/物理文件读数 → 技能 `crypto-cli` `references\变更与口径.md`）：V1~V8 全绿；**C3 = 13,055 存量缺口已 accepted**（架构限制：c1 每小时 2 档追不上新上架，**判据不放宽**）⇒ 目标 ⑤ 改判「连续 3 天：覆盖率 ≥95% + C7/C12a/C12b 全绿 + **C3 净变化 ≤ 0**」。
   三层落点（**动加密任何一层前先读**）：原始层 `D:\A-data\raw\crypto\` · 事实层 `D:\A-data\fact\crypto\<dataset>\[<freq>]\<YYYY-MM>\<YYYY-MM-DD>.parquet` · 台账 `D:\A-data\fact\crypto\_state\day_source.parquet`（**22,961 单元**，`src/rebuildable/is_gap` 唯一真源；⚠️ **不在仓根 `_state\`**）· 期望清单 `E:\A-data\_state\加密事实层_期望清单.json`。
