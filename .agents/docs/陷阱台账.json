@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-11-10",
+ "seeded_at": "2026-11-11",
  "entries": {
   "0c3b3ffb5923": {
    "title": "已知陷阱（历史踩过，勿重蹈）",
@@ -3240,6 +3240,56 @@
    "judge": null,
    "review_due": "2027-03-10",
    "note": "a7bf9f2 + ea1d269 = 1,492 洞的主因修复；曾因验证窗口不含 09-12~30 病灶月被判「无效」。"
+  },
+  "32ba987a755b": {
+   "title": "🚨 声明列清单**加了列**，探针就被自己静音了 —— 列在\"上游没送\"这条路上**全程无声消失**（2026-11-11 R5E 止损改造实测）",
+   "line": 3273,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-11",
+   "note": null
+  },
+  "b57775077bc3": {
+   "title": "加列时**三处一起改**，且每处都保持\"**缺列不加该列**\"（存量 run 的 decisions 逐字节不变）；",
+   "line": 3289,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-11",
+   "note": null
+  },
+  "fc1b35b2286e": {
+   "title": "**产物侧验**：DESCRIBE decisions_final.parquet 必须**看得到**该列；再看 count(*) where 列 is not null；",
+   "line": 3290,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-11",
+   "note": null
+  },
+  "ab0ade901097": {
+   "title": "**负对照**：拿一个**不声明**该列的策略跑同一窗口，decisions_final 的 **sha256 必须逐字节相同**（本次实测 717056af… 不变）；",
+   "line": 3291,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-11",
+   "note": null
+  },
+  "58351497d0bf": {
+   "title": "⚠️ 别用\"extra_cols 为空\"当\"列送进去了\"的证据 —— 声明过就永远为空。",
+   "line": 3292,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-11",
+   "note": null
   }
  }
 }
