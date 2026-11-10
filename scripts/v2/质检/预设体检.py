@@ -1099,7 +1099,7 @@ def mark_new_session_verified() -> int:
 
 #: 新会话**必须**看到的原文串（与门禁域数、模式措辞同源；改数就改这里，
 #: 判据 `judge_reconcile_state` 会核对"这些串在源文本里存在"，`--mark-reconciled` 会拒绝过期值）
-DEFAULT_PERSONA_EXPECT = ["48 域", "28 域", "77 域", "一处三模式"]
+DEFAULT_PERSONA_EXPECT = ["50 域", "29 域", "79 域", "一处三模式"]
 #: 旧值 —— 新会话里出现任一 = 没重载（人工核 persona 时用；不参与门禁判红）
 DEFAULT_STALE_MARKERS = ["47 域", "27 域", "76 域", "一处两模式"]
 

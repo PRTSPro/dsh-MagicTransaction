@@ -94,7 +94,7 @@ plugin_manager remove_bundle   target=@local/dsh-modes-preset
 2. 真重载 = **`set_bundle enabled=false` → `set_bundle enabled=true`**，判据 = 两步都返回
    `application: "applied"`（`restart-required` ⇒ 才按原命令行重启 `dsh web`）。
 3. **唯一真判据 = 新会话里读到的 persona 原文**（已开会话保留启动时的组合，拿老会话验是假阴性）。
-   核这几条**字面**：`48 域` / `28 域` / `77 域` / `一处三模式`；出现 `47 域` / `27 域` / `76 域` / `一处两模式` /
+   核这几条**字面**：`50 域` / `29 域` / `79 域` / `一处三模式`；出现 `47 域` / `27 域` / `76 域` / `一处两模式` /
    「两个同事」= **没重载**。
 4. **机械留痕**（`预设体检.py`，门禁「预设域」）：
    - `judge_install_copy`：每个装了本 bundle 的 profile，落地 `cordis.patch.yml` 的 sha256 必须 == 源仓那份；
@@ -128,7 +128,7 @@ plugin_manager remove_bundle   target=@local/dsh-modes-preset
 | ① | Loader 行在且 active | `list_plugins` → `include:preset-dev` / `include:preset-prod` / `include:preset-staff`：`enabled: true` + `fiberPhase: active` —— ⚠️ **这只证明"声明行在"，不证明"预设健康"**（`activate()` 把异常吞进 `record.broken`，行照样 active）⇒ 真正的判据是 ④ |
 | ② | 注册表登记 | `cordis_inspect_query` host/Config/listConfigs `{name:'@deepseek-ai/dsh-agent-preset'}` → 内置 4 + 本包 3 = **7** 条（排障期临时加的诊断预设会让它变多；临时预设也必须登记进 `预设体检.py`，否则判红） |
 | ③ | bundle 在册 | `list_bundles` → `@local/dsh-modes-preset`：`installed: true`，rows 含 `preset-dev`/`preset-prod`/`preset-staff` |
-| ④ | **真在会话里生效** | **开新会话分别选三个模式**，看人格是否生效（唯一真判据）；预设"坏"了会在 `retain` 拒启动会话，起不来就是它。🔴 要**核字面**：`48 域` / `28 域` / `77 域` / `一处三模式`；出现 `47 域` / `27 域` / `76 域` / `一处两模式` / 「两个同事」= **没重载**（见 §2.0）。验完跑 `预设体检.py --new-session-verified` 留痕 |
+| ④ | **真在会话里生效** | **开新会话分别选三个模式**，看人格是否生效（唯一真判据）；预设"坏"了会在 `retain` 拒启动会话，起不来就是它。🔴 要**核字面**：`50 域` / `29 域` / `79 域` / `一处三模式`；出现 `47 域` / `27 域` / `76 域` / `一处两模式` / 「两个同事」= **没重载**（见 §2.0）。验完跑 `预设体检.py --new-session-verified` 留痕 |
 
 补充：`%PY% scripts\v2\质检\预设体检.py`（改过 YAML 后必跑）+ `--dump-rows` 看解析出的行集合
 （本文件第一次写就靠它发现"差异表写错了"）。
@@ -147,7 +147,7 @@ plugin_manager remove_bundle   target=@local/dsh-modes-preset
 4. 🔴 **改预设/技能/文档不需要全量门禁**（2026-11-02 老板当场叫停，原话：「我搞不懂，你创建一个预设
    为什么要搞全量质检门禁」）：正确档位 = `%PY% scripts\v2\质检\门禁.py --affect <本次改动路径>`
    （自动命中 预设域/必驻层/CLI 契约/CLI 注册表/技能体检/自检覆盖/判据自检，**约 1 分钟**），
-   或 `--sec`（28 域/~1min）。**不要**跑无旗标全量 77 域（~47min，还会扫数据域）——
+   或 `--sec`（29 域/~1min）。**不要**跑无旗标全量 79 域（~47min，还会扫数据域）——
    `AGENTS.md` 的「交付/验收签字必须全量」是为**系统本体/数据链路**改动定的，**不适用于预设轮**。
    （2026-11-02 本轮实际跑过 `--affect` 8 域 rc=0；全量跑到一半被老板叫停。）
 
