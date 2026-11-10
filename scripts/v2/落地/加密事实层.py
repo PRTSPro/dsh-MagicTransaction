@@ -293,6 +293,7 @@ _KNOWN_FLAGS = (
     "--limit", "--full", "--sample", "--against-lake", "--raw-wins-always",
     "--skip-mem-guard", "--keep-stage", "--refresh-inventory", "--rebuild-progress",
     "--emit-day-source", "--emit-raw-fuller", "--baseline-lake", "--quiet", "--symbols",
+    "--check-daysource",
 )
 _VALUE_FLAGS = ("--date", "--start", "--end", "--datasets", "--freqs", "--limit", "--sample",
                  "--baseline-lake", "--symbols")
@@ -2882,7 +2883,7 @@ def parse_args(argv: list) -> dict:
                  "--dry-run", "--resume", "--json", "--full", "--against-lake",
                  "--raw-wins-always", "--skip-mem-guard", "--keep-stage",
                  "--refresh-inventory", "--rebuild-progress", "--emit-day-source",
-                 "--emit-raw-fuller", "--quiet", "--merge-vision"):
+                 "--emit-raw-fuller", "--quiet", "--merge-vision", "--check-daysource"):
         p.add_argument(flag, action="store_true",
                        dest=flag.lstrip("-").replace("-", "_"))
     p.add_argument("--date", action="append", default=[])
@@ -2962,12 +2963,13 @@ def parse_args(argv: list) -> dict:
             raise SystemExit(f"--freqs 有未知周期 {unknown}（可用：{list(FREQS)}）")
         a["freqs"] = fq
     acts = [k for k in ("plan", "from_lake", "from_raw", "verify", "self_test",
-                        "rebuild_progress", "emit_day_source", "emit_raw_fuller")
+                        "rebuild_progress", "emit_day_source", "emit_raw_fuller",
+                        "check_daysource")
             if a.get(k)]
     if len(acts) != 1:
         _bad_args("必须且只能给一个动作：--plan / --from-lake / --from-raw / "
                   "--verify / --self-test / --rebuild-progress / "
-                  "--emit-day-source / --emit-raw-fuller")
+                  "--emit-day-source / --emit-raw-fuller / --check-daysource")
     return a
 
 
@@ -3102,6 +3104,22 @@ def self_test() -> int:
         len({"AERGOUSDT.klines.1d.csv"} - _uns15) == 0,
         f"扣后 planned={len({'AERGOUSDT.klines.1d.csv'} - _uns15)}")
 
+    # ⑯ `day_source` 陈旧判据（Lead 2026-11-10 批 B）—— 三条都要能变红。
+    #    起因：day_source 写于 17:29、source_conflicts 21:17 才更新 ⇒ 27 个单元停在
+    #    默认归类 source_never_had（19 个其实是 raw_half_shard），而"陈旧得看不出来"。
+    chk("⑯a 冲突账本比 day_source **新** ⇒ 必须判红（这就是本次事故的形态）",
+        _daysource_stale_problem("2026-11-10 17:29:47", "2026-11-10 21:17:01") is not None,
+        str(_daysource_stale_problem("2026-11-10 17:29:47", "2026-11-10 21:17:01"))[:80])
+    chk("⑯b day_source **不早于**冲突账本 ⇒ 必须绿（正常态，不许误报）",
+        _daysource_stale_problem("2026-11-10 21:27:58", "2026-11-10 21:17:01") is None
+        and _daysource_stale_problem("2026-11-10 21:17:01", "2026-11-10 21:17:01") is None,
+        "equal/newer 均应为 None")
+    chk("⑯c 缺 `emitted_at`（老文件）或读不到冲突时间 ⇒ **一律判红**（fail-closed，"
+        "不许把'无法证明不陈旧'当通过）",
+        _daysource_stale_problem(None, "2026-11-10 21:17:01") is not None
+        and _daysource_stale_problem("2026-11-10 21:27:58", None) is not None,
+        "缺值两条都应判红")
+
     # ⑥ `onboard` 时间格式坑（2026-10-28 崩过整轮）：`dt_to_ms` 只认空格格式，`isoformat` 带 T
     try:
         from datetime import datetime as _dt
@@ -3193,6 +3211,33 @@ def self_test() -> int:
 
 
 DAY_SOURCE_PATH: Path = FACT_CRYPTO / "_state" / "day_source.parquet"
+
+
+def _daysource_stale_problem(ds_emitted_at, conflicts_generated_at) -> str | None:
+    """`day_source` **陈旧判据**（Lead 2026-11-10 批 B）：返回问题描述，`None` = 绿。
+
+    规则：**`day_source.emitted_at` 必须 ≥ `source_conflicts.generated_at`**。
+
+    起因（实测，不是设想）：`day_source` 写于 **17:29:47**、`source_conflicts.json`
+    **21:17:01** 才更新 ⇒ 27 个单元停在 `:3341` 的**默认值** `source_never_had`
+    （其中 19 个其实是 `raw_half_shard`）—— 而**陈旧得看不出来**：它带着
+    `source_kind`/`conflict_kind`，读的人（含 C3 之外的任何判据、以及接手的人）会当成事实判定。
+
+    ⚠️ **缺值一律判红**（fail-closed）：读不到 `emitted_at`（老文件没这列）或读不到
+       `source_conflicts.generated_at`，都等于"无法证明它不陈旧"，不许当通过。
+    """
+    if not ds_emitted_at:
+        return ("`day_source` 缺 `emitted_at`（老文件无此列 ⇒ **无法证明不陈旧**）"
+                " ⇒ 跑一次 `加密事实层 --emit-day-source` 重发")
+    if not conflicts_generated_at:
+        return ("读不到 `source_conflicts.generated_at` ⇒ **无法证明 day_source 不陈旧**"
+                "（fail-closed；冲突账本坏了比账本旧更严重）")
+    if str(ds_emitted_at) < str(conflicts_generated_at):
+        return (f"`day_source` **陈旧**：emitted_at={ds_emitted_at} < "
+                f"source_conflicts.generated_at={conflicts_generated_at}"
+                f" ⇒ 跑一次 `加密事实层 --emit-day-source` 重发（这本账的归类是快照，"
+                f"冲突变了它不会自动跟着变）")
+    return None
 #: 上界预筛的**取值快照**（供判据 F6 对拍：上界被调小即红，不许只写在注释里）
 UPPER_BOUND_PATH: Path = FACT_CRYPTO / "_state" / "upper_bound.json"
 #: 「raw 既多又少」的逐单元双向账（A1b 的正式交付物，2026-10-28 Lead 拍板）
@@ -3395,6 +3440,13 @@ def emit_day_source() -> dict:
                                      "rebuildable", "conflict_kind",
                                      "raw_only_in_short_unit"])
     df["day"] = pd.to_datetime(df["day"]).dt.date
+    # 🔴 2026-11-10（Lead 批 B）：**`emitted_at` = 这本账的产出时刻**，供自检判"陈旧"。
+    #    起因（实测）：`day_source` 是 17:29 的快照，`source_conflicts.json` 21:17 才更新
+    #    ⇒ 27 个单元停在默认归类 `source_never_had`（其中 19 个其实是 `raw_half_shard`），
+    #    而**陈旧得看不出来**（它有 source_kind/conflict_kind，看着像事实判定）。
+    #    判据 = `_daysource_stale_problem()`：`emitted_at` 必须 ≥ `source_conflicts.generated_at`。
+    _emit_at = _now()
+    df["emitted_at"] = _emit_at
     import duckdb
     DUCK_SPILL.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect()
@@ -3676,6 +3728,36 @@ def rebuild_progress() -> dict:
 def main(argv: list) -> int:
     t0 = time.time()
     opts = parse_args(argv)
+    if "--check-daysource" in argv:
+        # 🔴 2026-11-10（Lead 批 B）：`day_source` **陈旧判据**的判红入口。
+        #    判据 = `day_source.emitted_at` 必须 ≥ `source_conflicts.generated_at`。
+        #    起因（实测）：day_source 写于 17:29、冲突账本 21:17 才更新 ⇒ 27 个单元停在
+        #    默认归类 `source_never_had`（19 个其实是 `raw_half_shard`），而"陈旧得看不出来"。
+        #    ⇒ 任何门禁/巡检都可以直接调这一条：rc=1 就是红。
+        _ds_at = None
+        _cf_at = None
+        try:
+            import duckdb as _dd
+            _c = _dd.connect()
+            _c.execute("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false")
+            _ds_at = _c.execute(
+                f"SELECT max(emitted_at) FROM read_parquet('{_q(DAY_SOURCE_PATH)}')").fetchone()[0]
+            _c.close()
+        except Exception as _e:                                  # noqa: BLE001
+            _ds_at = None
+            log(f"  ⚠️ 读 day_source.emitted_at 失败（{type(_e).__name__}: {str(_e)[:100]}）")
+        try:
+            _cf_at = (json.loads(CONFLICT_PATH.read_text(encoding="utf-8"))
+                      .get("generated_at"))
+        except Exception as _e:                                  # noqa: BLE001
+            log(f"  ⚠️ 读 source_conflicts.generated_at 失败（{type(_e).__name__}）")
+        _prob = _daysource_stale_problem(str(_ds_at) if _ds_at else None,
+                                         str(_cf_at) if _cf_at else None)
+        _emit(_prob is None, {"day_source_emitted_at": str(_ds_at) if _ds_at else None,
+                              "source_conflicts_generated_at": str(_cf_at) if _cf_at else None,
+                              "problem": _prob},
+              code="" if _prob is None else "daysource_stale")
+        return 0 if _prob is None else 1
     if opts.get("emit_raw_fuller"):
         d = emit_raw_fuller()
         _emit(True, {"raw_fuller_units": d})
