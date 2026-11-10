@@ -93,8 +93,15 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
                   导出：md_tools crypto query --dataset funding --symbol BTCUSDT --out f.parquet
                   给了它就按**真实费率 + 真实结算时刻**逐笔结，`--funding-rate` 失效
   --funding-rate  固定资金费率（**该次结算**的费率小数，默认 0.0001）—— **仅 fixed 路径**：
-                  未给 `--funding` 时才生效，且按 8h 槽位（00/08/16 UTC）结 ⇒ 对 4h 符号
-                  **少收一半**；年化 = rate × (24/period_h) × 365（per-8h 时即 ×3×365）
+                  未给 `--funding` 时才生效；**结算次数按该符号的真实周期**
+                  （`--funding-periods` / `--funding-interval-h`，B4c 起 pipeline 自动读库），
+                  没给周期才退回 8h 槽位（00/08/16 UTC）—— 那时对 4h 符号**少收一半**；
+                  年化 = rate × (24/period_h) × 365
+  --funding-periods JSON
+                  逐符号资金费结算周期（小时）：`{symbol: 小时}`（可带 `_meta`）。
+                  pipeline 从 `crypto.funding_effective.period_h` 取逐符号中位数后写出（B4c）
+  --funding-interval-h H
+                  **全局**周期覆盖（压过逐符号表）；`8` = 一行回到旧口径（`g1`）
   --no-funding    关掉资金费（做「只测价格」的对照实验用）
   --taker-rate R  taker 费率覆盖（缺省 0.0005）—— 传 0 做无成本对拍
   --maker-rate R  maker 费率覆盖（缺省 0.0002）
@@ -354,7 +361,8 @@ struct BacktestArgs {
     roll_cost: bool,
     /// 加密：默认杠杆（决策无覆盖时）
     leverage: f64,
-    /// 加密：固定资金费率（per-8h 小数）—— **仅在未给 --funding 时生效**
+    /// 加密：固定资金费率（**该次结算**的费率，不是 per-8h）—— **仅在未给 --funding 时生效**；
+    /// 结算次数按该符号的真实周期（`--funding-periods` / `--funding-interval-h`，B4c）
     funding_rate: f64,
     /// 加密：真实资金费表（parquet 文件或目录；列 = symbol/funding_time/funding_rate/mark_price）
     funding: String,
@@ -369,12 +377,22 @@ struct BacktestArgs {
     taker_rate: Option<f64>,
     maker_rate: Option<f64>,
     slippage: Option<f64>,
-    /// 加密：**平仓成交方式**（2026-10-04 实盘保真轮；`None` = 参考实现缺省 `maker`）。
+    /// 加密：**平仓成交方式**（2026-10-04 实盘保真轮；`None` = `sim_core` 的缺省）。
     ///
+    /// 🔴 B2（加密域重构 W1，2026-11-10）：缺省已从 `maker` 改为 **`taker`**
+    /// （实盘 `live_crypto.executor` 只下 MARKET；maker 缺省没有现实对应物）。
     /// 三种口径的成本结构差一个量级（实测 5m 双向 1337 笔：平仓全按 taker ⇒ 总收益 −3.02pp）：
-    /// `maker`（挂单费率 + 仍计滑点，参考实现语义）/ `maker_no_slip`（挂单成交，不计滑点）/
+    /// `maker`（挂单费率 + 仍计滑点，**历史口径**）/ `maker_no_slip`（挂单成交，不计滑点）/
     /// `taker`（市价平仓：吃单费率 + 滑点）。
     exit_fill: Option<sim_core::crypto::ExitFill>,
+    /// 加密：**逐符号资金费结算周期表**（B4c，JSON 路径；`None`/空 = 不装表）。
+    ///
+    /// pipeline 从库内 `crypto.funding_effective.period_h` 取逐符号中位数后写出；
+    /// 只在固定费率路径（`--funding-rate`）生效。文件契约：`{symbol: 小时数}`，
+    /// 顶层 `_` 开头的键忽略（允许带 `_meta`）。
+    funding_periods: String,
+    /// 加密：**全局结算周期覆盖**（B4c；`None` = 用逐符号表 / 取不到退 8h）。
+    funding_interval_h: Option<f64>,
     /// 加密：强平清算费率（占名义额）。实盘 = Insurance/Liquidation Clearance Fee，
     /// 量级 ≥ 该标的首档维持保证金率（官方首档中位 2.00%）。缺省 0 = 参考实现。
     liq_fee_rate: Option<f64>,
@@ -568,6 +586,9 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         leverage: 1.0,
         funding_rate: 0.0001,
         funding: String::new(),
+        // B4c（2026-11-10）：空 = 不装周期表 ⇒ 固定费率路径按 8h（与引入前逐位相同）
+        funding_periods: String::new(),
+        funding_interval_h: None,
         no_funding: false,
         // None = 用 sim_core::crypto 的缺省费率（A 股路径完全不看这三个字段）
         taker_rate: None,
@@ -590,7 +611,9 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         symbol_filters: String::new(),
         // B1（2026-11-10）：缺省不给 ⇒ 引擎侧全 Unknown（不猜"是不是策略选的"）
         cost_provenance: None,
-        liq_trigger: sim_core::crypto::LiqTrigger::Extreme,
+        // B3（2026-11-10）：缺省 = **liqprice**（成交价回到与判据自洽的理论爆仓价，
+        // 触发集合与 extreme 完全相同）；`--liq-trigger extreme` 复现旧口径。
+        liq_trigger: sim_core::crypto::LiqTrigger::default(),
         // 🔴 缺省 = **正确语义**（老板 2026-10-24 裁决：错误口径不该当缺省）。
         //    旧口径降级为 LegacyLiqFirst（`--liq-order legacy_liq_first`，仅供复现旧 run）。
         liq_order: sim_core::crypto::LiqOrder::FillFirst,
@@ -845,6 +868,27 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             "--no-funding" => a.no_funding = true,
             "--funding" => {
                 a.funding = take(&mut i, "--funding")?;
+            }
+            // **资金费结算周期**（B4c · 加密域重构 W1，2026-11-10）：加密专属。
+            //
+            // `--funding-periods` = 逐符号周期表（JSON，pipeline 从库内
+            // `crypto.funding_effective.period_h` 取逐符号中位数后写出）；
+            // `--funding-interval-h` = **全局覆盖**（压过表；给 8 就是"回到旧口径"）。
+            // 只在固定费率路径（`--funding-rate`）生效 —— 真实费率表按实际时刻结，与周期无关。
+            "--funding-periods" => {
+                a.funding_periods = take(&mut i, "--funding-periods")?;
+            }
+            "--funding-interval-h" => {
+                let v = take(&mut i, "--funding-interval-h")?;
+                let r: f64 = v
+                    .parse()
+                    .map_err(|_| format!("bad_args: --funding-interval-h 须为数值，得到 {v:?}"))?;
+                if !(r.is_finite() && r > 0.0) {
+                    return Err(format!(
+                        "bad_args: --funding-interval-h 须为正的有限数（小时），得到 {r}"
+                    ));
+                }
+                a.funding_interval_h = Some(r);
             }
             // 加密成本覆盖（对拍/敏感性分析用；不传 = 用缺省费率）
             //
@@ -1466,6 +1510,29 @@ static FLAG_SPECS: &[FlagSpec] = &[
         crypto: true,
         fut: false,
         probe: None,
+        pre: &[],
+        note: "",
+    },
+    // B4c（加密域重构 W1，2026-11-10）：**资金费结算周期**两件 —— 加密专属。
+    // 答"它凭什么是加密专属"：资金费是永续合约特有的成本项，A 股没有、期货走手续费；
+    // 且"周期 4h/8h/1h 三档"这件事只有加密域的 `funding_effective.period_h` 有真值。
+    FlagSpec {
+        name: "--funding-periods",
+        names: &["--funding-periods"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("fp.json"),
+        pre: &[],
+        note: "",
+    },
+    FlagSpec {
+        name: "--funding-interval-h",
+        names: &["--funding-interval-h"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("8"),
         pre: &[],
         note: "",
     },
@@ -2252,7 +2319,8 @@ fn run_backtest_domains(
 ///
 /// 判据（**能红**）：
 /// - `fixed` 路径下若观测到的间隔中位数**不是 8h**（多数符号偏离）⇒ 告警
-///   （固定费率路径按 00/08/16 槽位结，对 4h/1h 符号会**少结** = 低估持仓成本）；
+///   （⚠️ B4c 之后 fixed 路径**按各符号真实周期结算**，这条只在"没拿到周期、退回 8h 槽位"时才有意义；
+///   真正该报的是 `crypto.funding_period.assumed_8h_symbols`，见 `funding_period_warning`）；
 /// - `real` 路径下若各符号间隔**不一致**（有的 4h 有的 8h）⇒ 提示"别拿单一 8h 口径比两次 run"。
 ///
 /// 为什么必须报出来：真实费率路径本身就按表的**实际时刻**逐笔结（口径没错），
@@ -2297,6 +2365,73 @@ fn funding_top_json(by_symbol: &BTreeMap<String, (f64, u32)>, total: f64) -> ser
         })
         .collect();
     json!(items)
+}
+
+/// 读 `--funding-periods` 指向的 JSON（B4c · 加密域重构 W1，2026-11-10）。
+///
+/// 文件契约：`{ "SYMBOL": 小时数, … }`；顶层**以 `_` 开头的键忽略**（允许带 `_meta`）；
+/// 也接受 `{"symbols": {…}}` 包一层（与 `--symbol-filters` 同形，pipeline 两侧都能写）。
+///
+/// **fail-closed**：路径不存在 / 坏 JSON / 值不是数值 / 小时数不在 (0, 24] ⇒ `bad_args`。
+/// 不静默丢弃符号 —— 丢一个符号就等于让它的资金费退回 8h 假设而没人知道。
+fn load_funding_periods(path: &str) -> Result<BTreeMap<String, f64>, String> {
+    let mut out: BTreeMap<String, f64> = BTreeMap::new();
+    if path.trim().is_empty() {
+        return Ok(out); // 旧调用形态：不装表 ⇒ 固定费率路径按 8h（与引入前逐位相同）
+    }
+    let p = std::path::Path::new(path);
+    if !p.exists() {
+        return Err(format!(
+            "bad_args: --funding-periods 路径不存在：{path}（pipeline 会写 <run>/inputs/\
+             funding_periods.json；手工跑请给一个 {{symbol: 小时}} 的 JSON）"
+        ));
+    }
+    let raw = std::fs::read_to_string(p)
+        .map_err(|e| format!("bad_args: 读资金费周期表失败（{path}）：{e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("bad_args: 资金费周期表不是合法 JSON（{path}）：{e}"))?;
+    let obj = match v.get("symbols").and_then(|s| s.as_object()) {
+        Some(o) => o,
+        None => v
+            .as_object()
+            .ok_or_else(|| format!("bad_args: 资金费周期表须为 {{symbol: 小时}} 对象（{path}）"))?,
+    };
+    for (k, val) in obj {
+        if k.starts_with('_') {
+            continue; // `_meta` 等元信息，不是符号
+        }
+        let h = val.as_f64().ok_or_else(|| {
+            format!("bad_args: 资金费周期表 {k} 的值不是数值：{val}（须为小时数）")
+        })?;
+        if !(h.is_finite() && h > 0.0 && h <= 24.0) {
+            return Err(format!(
+                "bad_args: 资金费周期表 {k} 的小时数须在 (0,24]，得到 {h}"
+            ));
+        }
+        out.insert(k.clone(), h);
+    }
+    Ok(out)
+}
+
+/// **口径世代代号**（`g1` / `g2`）—— 判据 = **本轮实际生效的平仓成交方式**。
+///
+/// 背景（PLAN §3.2 S3 + §6.2 规则 2/4）：`报告\回测\crypto_*` 里混着几代口径的读数，
+/// "哪两个 run 能比"以前没有任何判据管。B1 把代号写进产物，B2/B3/B4c 落地即换代（2026-11-10）：
+///
+/// | 代号 | 定义 | 生效 |
+/// |:--|:--|:--|
+/// | `g1` | 平仓 **maker** 2bp（参考实现缺省）· 强平成交价默认 extreme · 资金费按 8h 槽位（fixed 路径） | 2026-10-02 ~ 2026-11-09 |
+/// | `g2` | 平仓 **taker** 5bp（实盘 100% MARKET）· 强平成交价 = 理论爆仓价（liqprice）· fixed 路径按逐符号真实周期 | 2026-11-10 起 |
+///
+/// **为什么只用 `exit_fill` 一个字段判定**：`taker` 是 g2 才可能出现的值（g1 的 1,977 个
+/// 历史 run 里 **0 个** taker，只读扫描实测）⇒ 单值足够区分；而 `maker` 的 run（显式
+/// `--exit-fill maker` 复现旧口径）其四签名组合已全部登记在 `g1` 名下 ⇒ 归 `g1` 才能与
+/// 门禁「加密口径代数」的推导值一致（那边按四字段推导，本字段是权威值；**不一致即判红**）。
+fn generation_of(exit_fill: sim_core::crypto::ExitFill) -> &'static str {
+    match exit_fill {
+        sim_core::crypto::ExitFill::Maker => "g1",
+        sim_core::crypto::ExitFill::MakerNoSlip | sim_core::crypto::ExitFill::Taker => "g2",
+    }
 }
 
 fn funding_interval_warning(intervals: &BTreeMap<String, f64>, mode: &str) -> serde_json::Value {
@@ -2364,11 +2499,14 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         taker_rate: a.taker_rate.unwrap_or(sim_core::crypto::TAKER_RATE),
         maker_rate: a.maker_rate.unwrap_or(sim_core::crypto::MAKER_RATE),
         slippage: a.slippage.unwrap_or(sim_core::crypto::SLIPPAGE),
-        exit_fill: a.exit_fill.unwrap_or(sim_core::crypto::ExitFill::Maker),
+        // B2（2026-11-10）：缺省 = `ExitFill::default()` = **taker**（唯一真相在 sim_core）
+        exit_fill: a.exit_fill.unwrap_or_default(),
         liq_fee_rate: a
             .liq_fee_rate
             .unwrap_or(sim_core::crypto::LIQUIDATION_FEE_RATE),
         liq_forfeit_margin: a.liq_forfeit_margin,
+        funding_periods: load_funding_periods(&a.funding_periods)?,
+        funding_interval_h: a.funding_interval_h,
         maint_tiers: if a.maint_tiers.is_empty() {
             None
         } else {
@@ -2494,8 +2632,53 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         };
         ("real", v)
     } else {
-        ("fixed", sim_core::crypto::annualize_funding(a.funding_rate))
+        ("fixed", {
+            // B4c（2026-11-10）：年化按**本轮实际生效的结算周期**算，而不是写死 ×3×365。
+            // 优先级 = 显式覆盖 > 逐符号观测中位数 > 8h 假设（与结算次数同一套来源）。
+            let iv = cfg
+                .funding_interval_h
+                .or_else(|| s.funding_period_obs.median_h())
+                .unwrap_or(sim_core::crypto::FUNDING_INTERVAL_HOURS);
+            sim_core::crypto::annualize_funding_with_interval(a.funding_rate, iv)
+        })
     };
+    // 本轮 fixed 路径的"代表周期"（产物回显用；8h = 退回假设）
+    let funding_effective_period_h = cfg
+        .funding_interval_h
+        .or_else(|| s.funding_period_obs.median_h())
+        .unwrap_or(sim_core::crypto::FUNDING_INTERVAL_HOURS);
+    // fixed 路径的**周期来源**（`observed` / `override` / `assumed_8h`）—— B4c 的核心回显：
+    // "自动读库"若变成静默改数，这一格与 `assumed_8h_symbols` 会当场露馅。
+    let funding_period_source = if funding_mode == "fixed" {
+        s.funding_period_obs
+            .source(cfg.funding_interval_h.is_some())
+    } else {
+        "not_applicable" // real 路径按表里真实时刻逐笔结，与"周期假设"无关
+    };
+    let funding_interval_mode = match funding_mode {
+        "real" => "observed",
+        "off" => "off",
+        // fixed：周期是观测来的 / 显式覆盖的 / 还是退回 8h 假设（B4c 拆成三档）
+        _ => funding_period_source,
+    };
+    let funding_period_warning =
+        if funding_mode == "fixed" && !s.funding_period_obs.assumed_8h.is_empty() {
+            let names: Vec<String> = s
+                .funding_period_obs
+                .assumed_8h
+                .iter()
+                .take(10)
+                .cloned()
+                .collect();
+            json!(format!(
+                "固定费率路径：{} 个符号**没有结算周期记录** ⇒ 按 8h 假设结（{}）—— \
+             这些符号若真是 4h/1h 周期，资金费成本会被低估；用 --funding 真实费率表可消除",
+                s.funding_period_obs.assumed_8h.len(),
+                names.join(", ")
+            ))
+        } else {
+            funding_interval_warning(&s.funding_intervals_h, funding_mode)
+        };
 
     // 未建模清单（**随本轮输入动态生成**，见 `costs.unmodeled` 的注释）
     //
@@ -2594,16 +2777,19 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "codes": store.codes().len() as u64,
         },
         "crypto": {
-            // 🔴 **口径世代标记**（B1 · 加密域重构 W0，2026-11-10；PLAN §3.2 S3）：
+            // 🔴 **口径世代标记**（B1 · 加密域重构 W0；**B2/B3/B4c 落地即换代，2026-11-10**）：
             //    1977 个 run 混在同一个 `报告\回测\` 里、口径各不相同却可被直接比较。
-            //    `g1` = 当前这套口径（maker 平仓 / extreme 强平 / 8h 槽位 fixed 资金费 …）
-            //    的代号；跨代比较必须显式声明（世代台账 = `.agents\docs\加密口径代数登记.md`，
-            //    B0 批次建）。
+            //    `g1` = 平仓 maker / 强平 extreme / fixed 资金费按 8h 槽位（2026-10-02~11-09）；
+            //    `g2` = 平仓 **taker** / 强平 **liqprice** / fixed 资金费按逐符号真实周期
+            //    （2026-11-10 起，W1 三批）。**代号由本轮实际生效口径推导**（见 `generation_of`），
+            //    不是写死的字符串 —— 这样"显式 `--exit-fill maker` 复现旧口径"的 run 会如实归 `g1`，
+            //    不会与门禁「加密口径代数」J5 的推导值打架。
+            //    跨代比较必须显式声明（世代台账 = `.agents\docs\加密口径代数登记.md`）。
             //    ⚠️ 位置 = **`crypto` 块的顶层**（PLAN 原文写"顶层"）：口径世代是**域级**概念
             //    （A 股/期货没有 g1/g2），而产物**顶层键是跨域白名单**
             //    （`pipeline._build_result` 只放行固定几个键）—— 放产物顶层就得给所有域的
             //    产物加一个与它无关的键。消费侧读 `metrics.crypto.generation`。
-            "generation": "g1",
+            "generation": generation_of(cfg.exit_fill),
             // 🔴 **成本口径是否完整**（B1；PLAN §3.2 S2）：**任一关键成本项**（taker/maker/
             //    slippage/exit_fill/liq_fee_rate/liq_forfeit_margin/funding_rate）还是
             //    **引擎缺省**或**未标注** ⇒ true。true 不是"错"，是"这一轮的成本口径不是
@@ -2622,7 +2808,16 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             // 口径标记：real（真实费率表）/ fixed（配置固定费率）/ off（--no-funding）
             "funding_mode": funding_mode,
             "funding_rate_8h": if funding_mode == "fixed" { a.funding_rate } else { 0.0 },
+            // 🔴 **单位明确的别名**（B4c，2026-11-10；S4 同源问题）：费率是**该次结算**的值，
+            //    周期由 `funding_period.median_h` 决定；`funding_rate_8h` 这个名字是历史包袱
+            //    （它只对 8h 周期等价），新消费者请读这个键。
+            "funding_rate_per_settlement": if funding_mode == "fixed" {
+                json!(a.funding_rate)
+            } else {
+                json!(null)
+            },
             "funding_annualized": sim_core::fmt::round_n(funding_annualized, 6),
+            "funding_annualized_period_h": sim_core::fmt::round_n(funding_effective_period_h, 4),
             // 🔴 **资金费结算间隔口径**（2026-10-15 缺陷单 D-FUNDIDX）：
             // 引擎的 real 路径按表里**实际结算时刻**逐笔结（天然对 1h/4h/8h 都对），
             // 但产物原先只报 `funding_mode`，消费侧无从判断"固定 8h 假设对本轮准不准"。
@@ -2630,13 +2825,7 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             // `intervals_h` = {symbol: 中位间隔}；`assumed_settlements_per_day` =
             //   real 路径：该符号的 24/中位间隔（如实代表表内事实）；
             //   fixed 路径：3.0（= 24/8，**这是假设不是事实**，见 `assumption_is`）。
-            "funding_interval_mode": if funding_mode == "real" {
-                "observed"
-            } else if funding_mode == "fixed" {
-                "assumed_8h"
-            } else {
-                "off"
-            },
+            "funding_interval_mode": funding_interval_mode,
             "funding_intervals_h": s
                 .funding_intervals_h
                 .iter()
@@ -2644,7 +2833,41 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 .collect::<serde_json::Map<String, serde_json::Value>>(),
             "funding_assumed_settlements_per_day":
                 if funding_mode == "fixed" { json!(3.0) } else { json!(null) },
-            "funding_interval_warning": funding_interval_warning(&s.funding_intervals_h, funding_mode),
+            "funding_interval_warning": funding_period_warning,
+            // 🔴 **结算周期口径**（B4c · 加密域重构 W1，2026-11-10；PLAN §4 B4c）：
+            //    "自动读库"必须**出声** —— 周期从 8h 换成 4h/1h 会让结算次数 ×2 / ×8，
+            //    资金费成本同向变；没有这块，读数变了没人知道为什么。
+            //    · `source` = observed（逐符号都取到库内周期）/ override（`--funding-interval-h`
+            //      显式指定）/ assumed_8h（有符号无记录 ⇒ 退回 8h，**点名**）/
+            //      not_applicable（走 `--funding` 真实表或关掉资金费）
+            //    · `period_h_by_symbol` = 本轮**实际用上的**周期（只含真被结算过的符号）
+            //    · `median_h` = 代表周期（年化用它）
+            "funding_period": {
+                "source": funding_period_source,
+                "source_values": ["observed", "override", "assumed_8h", "not_applicable"],
+                "period_h_by_symbol_n": s.funding_period_obs.used.len() as u64,
+                "period_h_by_symbol": s
+                    .funding_period_obs
+                    .used
+                    .iter()
+                    .map(|(k, v)| (k.clone(), json!(v)))
+                    .collect::<serde_json::Map<String, serde_json::Value>>(),
+                "assumed_8h_symbols_n": s.funding_period_obs.assumed_8h.len() as u64,
+                "assumed_8h_symbols": s
+                    .funding_period_obs
+                    .assumed_8h
+                    .iter()
+                    .take(50)
+                    .cloned()
+                    .collect::<Vec<String>>(),
+                "interval_h_override": cfg.funding_interval_h,
+                "median_h": s.funding_period_obs.median_h(),
+                "annualized_period_h": sim_core::fmt::round_n(funding_effective_period_h, 4),
+                "note": "fixed 路径（--funding-rate）的结算次数 = bar 跨度 / 该符号周期；\
+                         周期来源见 source。real 路径（--funding）按表里真实结算时刻逐笔结，\
+                         与周期假设无关 ⇒ source=not_applicable。旧口径一行复现：\
+                         `--funding-interval-h 8`",
+            },
             // 🔴 **逐标的资金费分解**（2026-10-22 DEF-20261022-20 交付）：
             // 原先只有 `funding_paid` 一个总数 ⇒ 复核者看不出"这笔钱是谁贡献的"，
             // 于是把"单一标的贡献 94%"误读成"符号/单位写反了"（实测 OOS 基线：
@@ -2808,11 +3031,27 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             //    它就是 `extreme` 相对 `liqprice` 的**成交价悲观度**（实测可达数千 bp，见 docs）。
             "liquidation_trigger": {
                 "mode": cfg.liq_trigger.as_str(),
+                "default": "liqprice",
                 "modes_available": ["extreme", "liqprice", "close"],
                 "triggered_n_extreme": s.liq_trigger.n_extreme as u64,
                 "triggered_n_close": s.liq_trigger.n_close as u64,
                 "extreme_only_n": s.liq_trigger.n_extreme_only as u64,
                 "note": "extreme/close 两种**触发判定**在同一轮里各判一次（只读）；close 的触发集合基本是 extreme 的子集；liqprice 与 extreme 触发相同、只改成交价",
+                // 🔴 **强平价不变量**（B3 · W1，2026-11-10；03 §5 第 7 条）：
+                //    档位率在**爆仓价**处重算一次再反解 vs 成交用的一次反解，差 > 1 tick 的次数。
+                //    **只计数、不判红**（先观测建基线）；它回答"用单一费率反解强平价在本轮可不可信"。
+                "invariant_violations": {
+                    "n": s.liq_trigger.inv_n as u64,
+                    "violations": s.liq_trigger.inv_violations as u64,
+                    "max_gap_bp": sim_core::fmt::round_n(s.liq_trigger.inv_max_gap_bp, 2),
+                    "tolerance_bp_min": s
+                        .liq_trigger
+                        .inv_tol_bp_min
+                        .map(|v| sim_core::fmt::round_n(v, 4)),
+                    "tolerance_rule": "1 tick（给了 --symbol-filters 时 = tick_size / 爆仓价 × 1e4）；未给 ⇒ 1bp",
+                    "counts_only": true,
+                    "meaning": "档位是分段函数：爆仓价与 bar 极值跨档位时，'一次反解'与'档位反算价'不自洽。violations 越多 ⇒ 该轮强平价的费率假设越不可信（不改变任何成交）",
+                },
                 "extreme_fill_gap_vs_liqprice_bp": {
                     "n": s.liq_trigger.gap_n as u64,
                     "mean": if s.liq_trigger.gap_n > 0 {
@@ -3892,6 +4131,12 @@ mod fmt {
                 "--funding-rate|C",
                 "--funding|C",
                 "--no-funding|C",
+                // B4c（加密域重构 W1，2026-11-10）：资金费**结算周期**两件 —— 加密专属。
+                // 加到冻结指纹**是因为要显式问一句**："它凭什么是加密专属？"
+                // 答：资金费是永续特有成本项（A 股无、期货走手续费），且"4h/8h/1h 三档周期"
+                // 只有 `crypto.funding_effective.period_h` 有真值；喂给别的域 = bad_args。
+                "--funding-periods|C",
+                "--funding-interval-h|C",
                 "--taker-rate|C",
                 "--maker-rate|C",
                 "--slippage|C",
@@ -3966,7 +4211,9 @@ mod fmt {
             // 2026-11-09 DEF-20261109-03：58 → 59（新增 `--no-margin-check|C`，加密专属对照开关；
             // 理由见上面 FROZEN 里该条的注释 —— 维持保证金表只有加密域有）
             // 2026-11-10 B1（加密域重构 W0）：59 → 60（新增 `--cost-provenance|C`，理由同上）
-            assert_eq!(want.len(), 60, "冻结矩阵条目数变了");
+            // 2026-11-10 B4c（加密域重构 W1）：60 → 62（新增 `--funding-periods|C` 与
+            // `--funding-interval-h|C`，理由见上面 FROZEN 里那两条的注释）
+            assert_eq!(want.len(), 62, "冻结矩阵条目数变了");
         }
 
         /// **反漂移判据（另一半）**：解析层 match 臂里出现的每个 `--flag` 字面量都必须

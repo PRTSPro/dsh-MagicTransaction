@@ -28,7 +28,7 @@
 //! | 费用 | maker/taker 分离，**无印花税/无最低佣金** | 佣金 max(万2.5, ¥5) + 印花税万5 + 过户费 |
 //! | T+1 | **无** | 有 |
 //! | 杠杆 | 可配（默认 1，可到 100） | 恒 1 |
-//! | 资金费 | **每 8h 结算** | 无 |
+//! | 资金费 | **按真实结算周期收付**（4h/8h/1h 三档） | 无 |
 //! | 强平 | 有（维持保证金档位） | 无 |
 //! | 年化 | **365** 天（1m = 1440 bar/天） | 244 天（1m = 240 bar/天） |
 //! | 计价 | USDT（按 USD 锚） | CNY |
@@ -42,7 +42,11 @@
 //! 本模块提供**简化轨**的全部纯函数；账本轨的档位表结构见 `MaintenanceTier`，
 //! 其消费（逐仓/全仓快照）留在引擎侧，避免把状态塞进口径层。
 
-/// 资金费结算小时（UTC）—— 交易所固定 00:00 / 08:00 / 16:00
+/// 资金费结算小时（UTC），**8h 周期的槽位**：00:00 / 08:00 / 16:00。
+///
+/// ⚠️ 这是**其中一档**，不是交易所的全部口径：库内实测 4h 占 **62.1%** / 8h 34.5% / 1h 3.3%
+/// ⇒ 需要按周期结算时用 [`is_funding_hour_with_interval`] 与
+/// [`funding_settlements_with_interval`]（B4c，2026-11-10）；本常量只服务 8h 旧口径。
 pub const FUNDING_HOURS: [u32; 3] = [0, 8, 16];
 
 /// 默认 taker 费率（开仓通常吃单）
@@ -167,15 +171,23 @@ pub const MAX_LEVERAGE: f64 = 125.0;
 ///
 /// | 模型 | 费率 | 滑点 | 实盘对应 |
 /// |:--|:--|:--|:--|
-/// | [`ExitFill::Maker`] | maker | **计** | 参考实现缺省（自相矛盾：限价成交不该再吃滑点） |
+/// | [`ExitFill::Taker`] | taker | 计 | **缺省（B2，2026-11-10）**：市价平仓 —— 实盘 100% MARKET |
+/// | [`ExitFill::Maker`] | maker | **计** | 挂单 + 仍吃一次滑点（自相矛盾）；**历史复现用**，需显式 `--exit-fill maker` |
 /// | [`ExitFill::MakerNoSlip`] | maker | 不计 | 挂单成交：拿到的是自己的价 |
-/// | [`ExitFill::Taker`] | taker | 计 | 市价平仓（止损/反手通常如此） |
+///
+/// 🔴 **缺省为什么从 `Maker` 改成 `Taker`**（B2 · 加密域重构 W1；老板 2026-11-09 授权 P-1）：
+/// 实盘 `apps\live_crypto\executor.py` **只下 MARKET + reduceOnly**（100% taker 5bp），
+/// 而回测缺省按 maker 2bp 算 —— **"缺省 maker"在实盘里没有现实对应物**。
+/// 实测口径差（5m 双向 1,337 笔）：手续费 **+40%**、总收益 **−3.02pp**；
+/// 1977/1977 个历史 run 全部受影响 ⇒ 换代号 `g1 → g2`（见 `.agents\docs\加密口径代数登记.md`）。
+/// **旧口径仍可逐位复现**：`--exit-fill maker`（策略侧 `pl["exit_fill"]="maker"` 亦可）。
 ///
 /// ⚠️ `Maker`/`MakerNoSlip` 都**默认挂单必成交**——真实挂单可能不成交。要建模"没成交"，
 /// 用引擎的 `--exit-fill` 之上再加挂单成交概率/回退策略（属独立议题，尚未实现）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitFill {
-    /// 挂单 + 仍计滑点（**缺省，与参考实现逐位一致**；改缺省会让既有 run 数字变）
+    /// 挂单 + 仍计滑点（**历史口径**，与参考实现逐位一致；要复现 2026-11-10 之前的 run
+    /// 必须显式 `--exit-fill maker`）
     Maker,
     /// 挂单成交：maker 费率、**不计滑点**
     MakerNoSlip,
@@ -215,6 +227,17 @@ impl ExitFill {
     }
 }
 
+/// **缺省 = taker**（B2 · 加密域重构 W1，2026-11-10；老板授权 P-1）。
+///
+/// 唯一真相放这里（而不是让 `CryptoCfg::default` / `main.rs` 各写一个字面量）：
+/// 三处都调 `ExitFill::default()`，于是"改缺省"这件事只有一处可改，
+/// 而回归用例 `exit_fill_default_is_taker` 钉住它 —— 把它改回 `Maker` 必红。
+impl Default for ExitFill {
+    fn default() -> Self {
+        ExitFill::Taker
+    }
+}
+
 /// 强平**判定价口径**（`--liq-trigger`，2026-10-23 生产侧提出：它决定杠杆研究的结论）。
 ///
 /// 为什么需要它：引擎缺省用 **bar 的不利极值**（多单 `low` / 空单 `high`）判强平，
@@ -225,18 +248,25 @@ impl ExitFill {
 ///
 /// | 口径 | 触发 | 成交 | 偏差方向 |
 /// |:--|:--|:--|:--|
-/// | [`LiqTrigger::Extreme`]（缺省 = 现行为） | bar 不利极值越过强平线 | **同一个极值价** | **悲观**：插针会触发；且按 bar 最差价成交（真实交易所是按标记价触线、在该价附近了结） |
-/// | [`LiqTrigger::LiqPrice`]（2026-10-23 新增，**最接近交易所**） | 同 `Extreme`（连续盯盘的近似） | **与判据自洽的爆仓价** | 中等：触发仍偏保守（假定盯盘），成交价不再是 bar 最差价 —— 实测这是**最大**的一处悲观源（见 docs） |
+/// | [`LiqTrigger::LiqPrice`]（**缺省（B3，2026-11-10）**） | 同 `Extreme`（连续盯盘的近似） | **与判据自洽的爆仓价** | 中等：触发仍偏保守（假定盯盘），成交价不再是 bar 最差价 —— 实测这是**最大**的一处悲观源（见 docs） |
+/// | [`LiqTrigger::Extreme`] | bar 不利极值越过强平线 | **同一个极值价** | **悲观**：插针会触发；且按 bar 最差价成交（真实交易所是按标记价触线、在该价附近了结）⇒ **历史复现用**，需显式 `--liq-trigger extreme` |
 /// | [`LiqTrigger::Close`] | 该 bar **收盘价**越过强平线 | 收盘价 | **乐观**：插针后收回的 bar 不触发；亏损也被收盘价截断 |
+///
+/// 🔴 **缺省为什么从 `Extreme` 改成 `LiqPrice`**（B3 · 加密域重构 W1；老板授权 P-2）：
+/// 交易所在价格**穿过**爆仓价那一刻了结，而不是等 bar 走到最差处再按最差价成交。
+/// 两种口径的**触发集合完全相同**（都判 `check_liquidation(不利极值)`），只改成交价 ⇒
+/// **强平笔数必须不变**（判据：同决策同窗口 `crypto.liquidations` 条数相等）。
+/// 实测成交价悲观度 mean **301.7bp** / max **1,125.9bp**（1,065 个历史 run 受影响，其中
+/// 463 个存在"只在极值口径触发"的强平）；**旧口径仍可逐位复现**：`--liq-trigger extreme`。
 ///
 /// ⇒ 真实值在 `LiqPrice` ~ `Close` 之间（`Extreme` 作悲观下界）；**报告必须写明用的是哪一档**。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LiqTrigger {
-    /// 缺省 = 现行为：bar 的不利极值（多 low / 空 high），判定价 = 成交价
-    #[default]
-    Extreme,
     /// 触发同 `Extreme`，但**成交价 = 与判据自洽的理论爆仓价**（`liquidation_price_exact`）
+    #[default]
     LiqPrice,
+    /// bar 的不利极值（多 low / 空 high），判定价 = 成交价（**历史口径**，复现旧 run 用）
+    Extreme,
     /// 该 bar 的收盘价（更接近"交易所按标记价连续结算"的近似，但**偏乐观**）
     Close,
 }
@@ -482,15 +512,48 @@ pub fn margin(size: f64, price: f64, leverage: f64) -> f64 {
 /// `dedup_hit` 用于调用方做 `(symbol, date, hour)` / `(symbol, date)` 两级去重：
 /// 返回 `true` 表示"这个槽位本轮已经算过了，别再算"。
 pub fn funding_settlements(bar_span_hours: Option<f64>, hour: u32, dedup_hit: bool) -> u32 {
+    // 旧口径 = 间隔恒 8h。**逐位相同的委托**（B4c 只新增函数，不改旧函数语义 ⇒
+    // 金标 476 例里 12 条 `funding_settlements` 用例逐值不变）。
+    funding_settlements_with_interval(bar_span_hours, hour, dedup_hit, FUNDING_INTERVAL_HOURS)
+}
+
+/// 单根 bar 内的资金费结算次数 —— **显式给结算间隔**（B4c · 加密域重构 W1，2026-11-10）。
+///
+/// ## 为什么需要它（PLAN §3.1 D3 / S4）
+///
+/// 固定费率路径（`--funding-rate`）原先**只能**按 8h 槽位推断，而库里
+/// `crypto.funding_effective.period_h` 已给出逐次结算的真实周期（实测 4h **62.1%** /
+/// 8h 34.5% / 1h 3.3%）。对 4h 符号，按 8h 结 = **只收一半**（虚低 2 倍）；
+/// 对 1h 符号 = **只收 1/8**。⇒ 周期必须是**输入**，不是常量。
+///
+/// ## 语义（与旧函数逐条对齐，只是把 8 换成 `interval_h`）
+/// - `span ≥ interval` ⇒ `floor(span / interval).max(1)`（日线 bar 落不到槽位上，按跨度折算）
+/// - `span < interval` ⇒ 命中槽位（`hour` 是 `interval` 的整数倍）才 1 次，否则 0 次
+/// - `span` 未知 ⇒ 1 次（"每日一次"兜底，仍由调用方按日去重）
+///
+/// ⚠️ `interval_h` 非法（非有限 / ≤0）⇒ **退回 8h**，但调用方必须在产物里出声
+/// （`funding_period.source = "assumed_8h"`）—— 本函数只兜底，不替调用方假装知道。
+///
+/// 例（4h 周期）：1d bar ⇒ 6 次/天；4h bar ⇒ 1 次/根；1h bar ⇒ 命中 {0,4,8,12,16,20} 各 1 次。
+/// 例（1h 周期）：1d bar ⇒ 24 次；1h bar ⇒ 每小时 1 次。
+pub fn funding_settlements_with_interval(
+    bar_span_hours: Option<f64>,
+    hour: u32,
+    dedup_hit: bool,
+    interval_h: f64,
+) -> u32 {
     if dedup_hit {
         return 0;
     }
+    let iv = if interval_h.is_finite() && interval_h > 0.0 {
+        interval_h
+    } else {
+        FUNDING_INTERVAL_HOURS
+    };
     match bar_span_hours {
-        Some(span) if span >= FUNDING_INTERVAL_HOURS => {
-            (span / FUNDING_INTERVAL_HOURS).floor().max(1.0) as u32
-        }
+        Some(span) if span >= iv => (span / iv).floor().max(1.0) as u32,
         Some(_) => {
-            if FUNDING_HOURS.contains(&hour) {
+            if is_funding_hour_with_interval(hour, iv) {
                 1
             } else {
                 0
@@ -577,7 +640,26 @@ pub fn funding_row_valid_vals(rate: f64, mark_price: f64) -> Option<&'static str
 ///
 /// 参考实现专门强调这个单位口径（表格里的 `%` 要 ÷100 才能进代码）。
 pub fn annualize_funding(rate_8h: f64) -> f64 {
-    24.0 / FUNDING_INTERVAL_HOURS * BARS_PER_YEAR as f64 * rate_8h
+    annualize_funding_with_interval(rate_8h, FUNDING_INTERVAL_HOURS)
+}
+
+/// 资金费年化 —— **显式给结算周期**（B4c · 加密域重构 W1，2026-11-10）。
+///
+/// `rate × (24 / interval_h) × 365`：
+/// - `interval_h = 8` ⇒ 与 [`annualize_funding`] **逐位相同**（`×3×365`，金标 6 例不变）；
+/// - `interval_h = 4` ⇒ `×6×365`（旧口径少一半）；
+/// - `interval_h = 1` ⇒ `×24×365`（旧口径少 8 倍）。
+///
+/// ⚠️ 这里年化的是**固定费率**（"若全年维持该费率"的意思）。真实费率路径的年化
+/// **不走这里** —— 它按 `实付 / 平均权益 × 365/天数` 算，与结算间隔无关。
+/// `interval_h` 非法（非有限 / ≤0）⇒ 退回 8h（调用方须在产物里出声）。
+pub fn annualize_funding_with_interval(rate: f64, interval_h: f64) -> f64 {
+    let iv = if interval_h.is_finite() && interval_h > 0.0 {
+        interval_h
+    } else {
+        FUNDING_INTERVAL_HOURS
+    };
+    24.0 / iv * BARS_PER_YEAR as f64 * rate
 }
 
 // ---------------------------------------------------------------- 维持保证金与强平
@@ -908,9 +990,25 @@ pub fn uses_adjustment() -> bool {
     false
 }
 
-/// 资金费结算日的"槽位键"：`(date, hour)` 里的 hour 是否落在结算小时上。
+/// 资金费结算日的"槽位键"：`(date, hour)` 里的 hour 是否落在结算小时上（**8h 旧口径**）。
+///
+/// 逐位等价于 [`is_funding_hour_with_interval`]`(hour, 8.0)`（小时网格 {0,8,16}）。
 pub fn is_funding_hour(hour: u32) -> bool {
     FUNDING_HOURS.contains(&hour)
+}
+
+/// 同上，但**显式给结算周期**（B4c）：`hour` 是 `interval_h` 的整数倍即命中。
+///
+/// 4h ⇒ {0,4,8,12,16,20}；8h ⇒ {0,8,16}（= [`FUNDING_HOURS`]）；1h ⇒ 全部小时；
+/// 12h ⇒ {0,12}；24h ⇒ {0}。非整数周期（如 6.5h）按"整数倍"判 ⇒ 一天最多 3 次命中，
+/// 这是**保守**方向（宁可少结不多收），与 `infer_bar_span_hours` 的平局取大间隔同源。
+pub fn is_funding_hour_with_interval(hour: u32, interval_h: f64) -> bool {
+    let iv = if interval_h.is_finite() && interval_h > 0.0 {
+        interval_h
+    } else {
+        FUNDING_INTERVAL_HOURS
+    };
+    (hour as f64 / iv).fract().abs() < 1e-9
 }
 
 #[cfg(test)]
@@ -1832,8 +1930,10 @@ mod tests {
     // ---------------- P0-1 强平费兜底策略（2026-10-23） ----------------
 
     #[test]
-    fn liq_trigger_parses_and_defaults_to_extreme() {
-        assert_eq!(LiqTrigger::default(), LiqTrigger::Extreme);
+    fn liq_trigger_parses_and_defaults_to_liqprice() {
+        // 🔴 B3（加密域重构 W1，2026-11-10）：缺省 = **liqprice**（成交价回到与判据自洽的
+        // 理论爆仓价，触发集合与 extreme 完全相同）。有人把它改回 Extreme ⇒ 本行立刻判红。
+        assert_eq!(LiqTrigger::default(), LiqTrigger::LiqPrice);
         assert_eq!(LiqTrigger::parse("extreme").unwrap(), LiqTrigger::Extreme);
         assert_eq!(LiqTrigger::parse("LOW").unwrap(), LiqTrigger::Extreme);
         assert_eq!(LiqTrigger::parse("liqprice").unwrap(), LiqTrigger::LiqPrice);
@@ -1847,6 +1947,127 @@ mod tests {
         assert_eq!(LiqTrigger::Extreme.as_str(), "extreme");
         assert_eq!(LiqTrigger::LiqPrice.as_str(), "liqprice");
         assert_eq!(LiqTrigger::Close.as_str(), "close");
+    }
+
+    // ---------------- B2/B3 缺省口径（加密域重构 W1，2026-11-10） ----------------
+
+    /// **B2 判据**：平仓 fill 缺省 = **taker**（实盘 100% MARKET）。
+    ///
+    /// 红法：把 `impl Default for ExitFill` 改回 `Maker`（或删掉这个 impl 让派生默认认为
+    /// 第一个变体 `Maker`）⇒ 本用例必红。
+    #[test]
+    fn exit_fill_default_is_taker() {
+        assert_eq!(
+            ExitFill::default(),
+            ExitFill::Taker,
+            "缺省必须是 taker：实盘只下 MARKET（taker 5bp），maker 缺省没有现实对应物"
+        );
+        // 三个变体的语义不受缺省改动影响（旧口径必须仍可解析、仍可复现）
+        assert!(ExitFill::Taker.is_taker());
+        assert!(!ExitFill::Maker.is_taker());
+        assert_eq!(ExitFill::parse("maker").unwrap(), ExitFill::Maker);
+        assert_eq!(ExitFill::parse("taker").unwrap(), ExitFill::Taker);
+        // ⚠️ 两种口径都**计滑点**（只有 maker_no_slip 不计）—— 这是 B2 只改费率的前提
+        assert!(ExitFill::Maker.charges_slippage());
+        assert!(ExitFill::Taker.charges_slippage());
+        assert!(!ExitFill::MakerNoSlip.charges_slippage());
+    }
+
+    // ---------------- B4c 显式结算周期（加密域重构 W1，2026-11-10） ----------------
+
+    /// **零回归判据**：`interval_h = 8` 时新函数与旧函数**逐值相同**（金标 12 例的口径）。
+    ///
+    /// 红法：把 `funding_settlements` 的委托参数从 `FUNDING_INTERVAL_HOURS` 改成别的值 ⇒ 红。
+    #[test]
+    fn funding_settlements_with_interval_reduces_to_old_at_8h() {
+        let spans = [
+            None,
+            Some(1.0 / 60.0),
+            Some(1.0),
+            Some(4.0),
+            Some(8.0),
+            Some(24.0),
+            Some(168.0),
+            Some(31.0 * 24.0),
+        ];
+        for span in spans {
+            for hour in 0..24u32 {
+                for dup in [false, true] {
+                    assert_eq!(
+                        funding_settlements_with_interval(span, hour, dup, 8.0),
+                        funding_settlements(span, hour, dup),
+                        "interval=8 必须与旧口径逐值相同（span={span:?} hour={hour} dup={dup}）"
+                    );
+                }
+            }
+        }
+        // 非法 interval ⇒ 退回 8h（不 panic、不返回 0 —— 兜底要"能算"，出声是调用方的事）
+        for bad in [0.0, -4.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                funding_settlements_with_interval(Some(24.0), 0, false, bad),
+                3,
+                "非法 interval={bad} ⇒ 退回 8h"
+            );
+        }
+    }
+
+    /// 4h 周期：1d bar 一天 **6 次**（旧口径 3 次 ⇒ 少收一半）；4h bar 每根 1 次。
+    ///
+    /// 红法：把槽位判据退回 `FUNDING_HOURS.contains` ⇒ 04:00/12:00/20:00 那三根变 0 ⇒ 红。
+    #[test]
+    fn funding_settlements_with_interval_4h_doubles_daily_bars() {
+        assert_eq!(
+            funding_settlements_with_interval(Some(24.0), 0, false, 4.0),
+            6,
+            "1D bar × 4h 周期 = 6 次/天（旧口径只收 3 次 = 少一半）"
+        );
+        assert_eq!(
+            funding_settlements_with_interval(Some(4.0), 0, false, 4.0),
+            1,
+            "4h bar 恰好 = 1 次"
+        );
+        // 4h bar 的 6 根（0/4/8/12/16/20）每根都命中槽位 ⇒ 一天 6 次
+        let day: u32 = [0u32, 4, 8, 12, 16, 20]
+            .iter()
+            .map(|h| funding_settlements_with_interval(Some(4.0), *h, false, 4.0))
+            .sum();
+        assert_eq!(day, 6, "4h 周期下一天 6 次");
+        // 1h 周期：1d bar 24 次；1h bar 每小时 1 次
+        assert_eq!(
+            funding_settlements_with_interval(Some(24.0), 0, false, 1.0),
+            24,
+            "1D bar × 1h 周期 = 24 次/天（旧口径只收 3 次 = 少 8 倍）"
+        );
+        assert_eq!(
+            funding_settlements_with_interval(Some(1.0), 13, false, 1.0),
+            1,
+            "1h 周期下 13:00 也是结算槽（旧口径 0 次）"
+        );
+        // 去重：同一 (symbol,date,hour) 只结一次 —— 与旧口径同语义
+        assert_eq!(
+            funding_settlements_with_interval(Some(1.0), 13, true, 1.0),
+            0
+        );
+    }
+
+    /// 年化按周期折算：8h 逐位不变、4h ×2、1h ×8。
+    ///
+    /// 红法：把 `annualize_funding_with_interval` 写成恒 `×3×365` ⇒ 红。
+    #[test]
+    fn annualize_funding_with_interval_scales_by_period() {
+        let r = 1e-4;
+        assert_eq!(
+            annualize_funding_with_interval(r, 8.0),
+            annualize_funding(r),
+            "8h 必须与旧口径逐位相同"
+        );
+        let a8 = annualize_funding_with_interval(r, 8.0);
+        assert!((annualize_funding_with_interval(r, 4.0) - a8 * 2.0).abs() <= 1e-12 * a8);
+        assert!((annualize_funding_with_interval(r, 1.0) - a8 * 8.0).abs() <= 1e-12 * a8);
+        assert!((annualize_funding_with_interval(r, 12.0) - a8 * (8.0 / 12.0)).abs() <= 1e-12 * a8);
+        // 非法周期 ⇒ 退回 8h
+        assert_eq!(annualize_funding_with_interval(r, 0.0), a8);
+        assert_eq!(annualize_funding_with_interval(r, f64::NAN), a8);
     }
 
     // ---------------- DEF-20261024-02 强平 vs 开盘撮合次序（2026-10-24） ----------------

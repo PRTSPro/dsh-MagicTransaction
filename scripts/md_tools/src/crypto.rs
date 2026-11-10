@@ -222,14 +222,34 @@ struct Row {
     last: Option<f64>,
     last_ts: Option<String>,
     chg24: Option<f64>,
-    funding: Option<f64>, // per-8h 小数
+    /// **最近一次结算**的资金费率（`funding.funding_rate` 原值；B4b 前被错叫作 per-8h）
+    funding: Option<f64>,
     /// 该标的**实际**每日结算次数（最近 7 天均值；数据驱动，不写死 3）
     funding_per_day: Option<f64>,
+    /// 该标的的**结算周期（小时）**：优先 `funding_effective.period_h` 真值，
+    /// 取不到退回 `24 / funding_per_day`（B4b，2026-11-10）。`None` = 两项都算不出。
+    funding_interval_h: Option<f64>,
     funding_ts: Option<String>,
     oi: Option<f64>,
     oi_chg24: Option<f64>,
     ls_ratio: Option<f64>,
     taker_share: Option<f64>, // 主动买占比 0~1
+}
+
+/// **折算成 per-8h 的等价费率**（B4b，2026-11-10）—— `rate × interval_h / 8`。
+///
+/// 为什么需要它：`--funding-rate` 与历史文档里"per-8h 小数"那个口径说的都是 8h 一次；
+/// 而库里 4h 周期占 **62.3%**、1h 占 3.3% ⇒ 把"一次结算的费率"直接当 per-8h 用会
+/// **差 2 倍 / 8 倍**。旧面板把它叫 `funding_rate_8h` 就是这个错的来源（PLAN §3.2 S4）。
+///
+/// 边界：`interval_h` 缺失 / 非法（非有限 / ≤0）⇒ 返回 `None`（**不假装 8h**）；
+/// `rate` 必须有限，否则同样 `None`。
+fn funding_rate_8h_equiv(rate: Option<f64>, interval_h: Option<f64>) -> Option<f64> {
+    let (r, iv) = (rate?, interval_h?);
+    if !r.is_finite() || !iv.is_finite() || iv <= 0.0 {
+        return None;
+    }
+    Some(r * iv / 8.0)
 }
 
 fn overview_row(conn: &Connection, sym: &str, max_ts: &str) -> Row {
@@ -287,6 +307,17 @@ fn overview_row(conn: &Connection, sym: &str, max_ts: &str) -> Row {
          (SELECT max(funding_time) FROM funding WHERE symbol=?) - INTERVAL 7 DAY",
         &[&sym, &sym],
     );
+    // 🔴 **结算周期真值**（B4b，2026-11-10；PLAN §3.2 S4）：`funding_effective.period_h`
+    // 是源侧给的逐次周期（4h/8h/1h/2h 实测四档，2026-11-10 扫描 2,245,991 行）。
+    // 取**该符号最近一次结算**的周期（与 `funding_rate_last` 同一行，口径自洽）。
+    // 取不到（补历史的老行可能为 NULL）⇒ 退回 `24 / 每日结算次数`（实测口径），再不行才 None。
+    r.funding_interval_h = q_f64(
+        conn,
+        "SELECT period_h::DOUBLE FROM funding_effective WHERE symbol=? AND period_h IS NOT NULL \
+         ORDER BY funding_time DESC LIMIT 1",
+        &[&sym],
+    )
+    .or_else(|| r.funding_per_day.filter(|n| *n > 0.0).map(|n| 24.0 / n));
 
     r.oi = q_f64(
         conn,
@@ -408,7 +439,23 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "last": r.last,
                     "last_ts": r.last_ts,
                     "chg24": r.chg24,
+                    // 🔴 **B4b（加密域重构 W1，2026-11-10）标签纠错**（PLAN §3.2 S4）：
+                    //    这个数是**最近一次结算**的费率，不是"每 8h"的费率 —— 旧键
+                    //    `funding_rate_8h` 把 4h/1h 符号的口径说错了，用户会把它当 per-8h
+                    //    抄进 `--funding-rate`（那正是 D3 的复发路径）。
+                    //    ⇒ 新增 `funding_rate_last`（正确名）+ `funding_interval_h` 真值
+                    //      + `funding_rate_8h_equiv`（折算到 per-8h，用于和旧口径/文档对齐）；
+                    //    **旧键保留**（只加不改：下游还按它读），但语义以新键为准。
+                    "funding_rate_last": r.funding,
                     "funding_rate_8h": r.funding,
+                    "funding_interval_h": r.funding_interval_h,
+                    "funding_rate_8h_equiv": funding_rate_8h_equiv(r.funding, r.funding_interval_h),
+                    "funding_rate_units": {
+                        "funding_rate_last": "该次结算的费率（小数）；周期见 funding_interval_h",
+                        "funding_rate_8h_equiv": "rate × interval_h / 8（折算成 per-8h，供与旧文档/--funding-rate 对齐）",
+                        "funding_rate_8h": "**历史键，等于 funding_rate_last**（名字是错的，只为不破下游而保留）",
+                        "per_day": "实际每日结算次数（近 7 天）；年化 = 费率 × per_day × 365",
+                    },
                     // 年化 = 费率 × **实际**每日结算次数 × 365（不是写死 ×3×365）
                     "funding_per_day": r.funding_per_day,
                     "funding_annualized": match (r.funding, r.funding_per_day) {
@@ -443,7 +490,9 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ("标的", 10, false),
         ("最新价", 14, true),
         ("24h", 10, true),
-        ("资金费(8h)", 13, true),
+        // B4b：原表头「资金费(8h)」是**错标签**（那是"最近一次结算"的费率，周期可能是 4h/1h）
+        ("资金费/次", 13, true),
+        ("折算8h", 11, true),
         ("年化", 10, true),
         ("持仓量", 12, true),
         ("24h", 10, true),
@@ -469,8 +518,15 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         l.push_str(&pad_r(&r.symbol, 10));
         l.push_str(&cell_num(r.last, 14, |v| group_fixed(v, 2), color));
         l.push_str(&cell_num(r.chg24, 10, |v| pct(v, 2), color));
-        // 资金费按百分数显示（per-8h 小数 ×100），保留 5 位小数避免"看着像 0"
+        // 资金费按百分数显示（每次结算的小数 ×100），保留 5 位小数避免"看着像 0"
         l.push_str(&cell_num(r.funding, 13, |v| pct(v, 5), color));
+        // B4b：折算到 per-8h（rate × interval / 8）—— 与旧文档/`--funding-rate` 同口径
+        l.push_str(&cell_num(
+            funding_rate_8h_equiv(r.funding, r.funding_interval_h),
+            11,
+            |v| pct(v, 5),
+            color,
+        ));
         // 与 JSON 同口径：费率 × 实际每日结算次数 × 365
         let per_day = r.funding_per_day.filter(|n| *n > 0.0).unwrap_or(3.0);
         l.push_str(&cell_num(
@@ -487,10 +543,13 @@ fn cmd_overview(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     out("");
     out(
-        "列说明：资金费 为**最近一次结算**的 per-8h 费率；年化 = 费率 × **该标的实际每日结算次数** × 365",
+        "列说明：资金费/次 = **最近一次结算**的费率（不是 per-8h；周期见 --json 的 funding_interval_h，",
     );
     out(
-        "        （Binance 会把部分合约调成 4h ⇒ 6 次/天，写死 ×3 会少算一半；实际次数见 --json 的 funding_per_day）；",
+        "        库里实测 4h 占 62.3% / 8h 34.4% / 1h 3.3%）；折算8h = 费率 × 周期 ÷ 8（对齐 --funding-rate 的 8h 口径）；",
+    );
+    out(
+        "        年化 = 费率 × **该标的实际每日结算次数** × 365（写死 ×3 会少算一半；次数见 --json 的 funding_per_day）；",
     );
     out("        持仓量 24h 变化＝相对 24 小时前；多空比＝**全体账户**多空比（global_account）；");
     out("        主动买占比＝taker buy_vol/(buy_vol+sell_vol)，>50% 表示主动买占优。");
@@ -1566,6 +1625,47 @@ mod tests {
         assert_eq!(disp_width("BTCUSDT"), 7);
         // 资(2)金(2)费(2) + "(" + "8" + "h" + ")" = 10（ASCII 括号算 1 列）
         assert_eq!(disp_width("资金费(8h)"), 10);
+    }
+
+    // ---------------- B4b（加密域重构 W1，2026-11-10）：资金费标签纠错 ----------------
+
+    /// 折算到 per-8h：4h ⇒ 一半、8h ⇒ 原值、1h ⇒ 八分之一（三档各一例）。
+    ///
+    /// 红法：把 `funding_rate_8h_equiv` 写成恒等（`Some(r)`）⇒ 4h/1h 两例立刻红。
+    #[test]
+    fn funding_rate_8h_equiv_scales_by_interval() {
+        let r = 0.0001_f64; // 一次结算 1bp
+        let eq = |iv: f64| funding_rate_8h_equiv(Some(r), Some(iv)).unwrap();
+        assert!(
+            (eq(8.0) - r).abs() <= 1e-18,
+            "8h 周期 ⇒ 折算值 = 原值（逐位）"
+        );
+        assert!(
+            (eq(4.0) - r / 2.0).abs() <= 1e-18,
+            "4h 周期 ⇒ 折算值 = 一半"
+        );
+        assert!(
+            (eq(1.0) - r / 8.0).abs() <= 1e-18,
+            "1h 周期 ⇒ 折算值 = 八分之一"
+        );
+        assert!(
+            (eq(2.0) - r / 4.0).abs() <= 1e-18,
+            "2h 周期 ⇒ 折算值 = 四分之一"
+        );
+        // 反例守卫：4h 的折算值**必须不等于**原值（否则就是"把费率当 per-8h"的老错误）
+        assert!((eq(4.0) - r).abs() > 1e-12, "4h 折算值不许等于原值");
+    }
+
+    /// 缺周期 / 周期非法 ⇒ `None`（**不假装 8h**）。红法：把 `None` 改成 `.unwrap_or(8.0)` ⇒ 红。
+    #[test]
+    fn funding_rate_8h_equiv_requires_a_valid_interval() {
+        assert_eq!(funding_rate_8h_equiv(Some(0.0001), None), None);
+        assert_eq!(funding_rate_8h_equiv(Some(0.0001), Some(0.0)), None);
+        assert_eq!(funding_rate_8h_equiv(Some(0.0001), Some(-4.0)), None);
+        assert_eq!(funding_rate_8h_equiv(Some(0.0001), Some(f64::NAN)), None);
+        // 费率本身缺失/非法 ⇒ 同样 None（`--` 表示"没有数据"，不是 0）
+        assert_eq!(funding_rate_8h_equiv(None, Some(8.0)), None);
+        assert_eq!(funding_rate_8h_equiv(Some(f64::INFINITY), Some(8.0)), None);
     }
 
     #[test]

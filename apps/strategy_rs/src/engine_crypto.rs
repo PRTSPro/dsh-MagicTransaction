@@ -46,9 +46,11 @@
 //! ## 时序（每根 bar 的处理次序）
 //!
 //! ```text
-//!   ① 资金费结算（该 bar 落在 00/08/16 UTC 槽位时）
+//!   ① 资金费结算（**真实费率路径**：按表里真实结算时刻；**固定费率路径**：按该符号的
+//!      **真实周期**（B4c：`--funding-periods` / `--funding-interval-h`，pipeline 自动读库），
+//!      取不到周期才退回 8h 槽位 00/08/16 UTC —— 那时对 4h 符号会少收一半）
 //!   ②' 本根**开盘**就该成交的「平/减仓」决策先成交（缺省口径填写：见下）
-//!   ② 强平检查（用本 bar 的**不利极值**：多单 low / 空单 high）
+//!   ② 强平检查（用本 bar 的**不利极值**：多单 low / 空单 high；成交价缺省 = 理论爆仓价）
 //!   ③ 其余撮合成交（这一根是该决策的成交 bar 时）+ ③b 成交后复查强平
 //!   ④ UTC 日切换时记一条权益
 //! ```
@@ -90,7 +92,7 @@ pub struct CryptoCfg {
     pub taker_rate: f64,
     pub maker_rate: f64,
     pub slippage: f64,
-    /// **平仓成交方式**（`maker` 缺省 = 参考实现；`maker_no_slip` 挂单成交；`taker` 市价平仓）
+    /// **平仓成交方式**（缺省 = [`rules::ExitFill::Taker`] = 实盘口径；`maker` 为历史复现口径）
     pub exit_fill: rules::ExitFill,
     /// 强平手续费率（占名义额）；缺省 0 = 参考实现。实盘 = Insurance/Liquidation Clearance Fee
     pub liq_fee_rate: f64,
@@ -104,6 +106,19 @@ pub struct CryptoCfg {
     pub funding_rate: f64,
     /// 真实资金费表路径（parquet 文件或目录）；给了就用真实费率与真实结算时刻
     pub funding: Option<String>,
+    /// **逐符号资金费结算周期（小时）**（B4c · 加密域重构 W1，2026-11-10）：
+    /// 由 pipeline 从库内 `crypto.funding_effective.period_h` 取**逐符号中位数**
+    /// （窗口 = 本轮回测 `[start, end)`）后经 `--funding-periods` 传入。
+    ///
+    /// 🔴 **只在固定费率路径（`--funding-rate`）生效** —— 真实费率路径（`--funding`）
+    /// 按表里**实际结算时刻**逐笔结，天然与周期无关（那是它的正确性来源）。
+    /// 空 map（旧调用形态）⇒ 周期恒 8h ⇒ 与引入前**逐位相同**。
+    pub funding_periods: BTreeMap<String, f64>,
+    /// **全局结算周期覆盖**（`--funding-interval-h`）：显式给定 ⇒ **压过**逐符号表。
+    ///
+    /// 用途 = 复现旧口径（`--funding-interval-h 8` 一行回到"全年按 8h 结"）。
+    /// `None`（缺省）= 用逐符号观测值，取不到则退回 8h 并在产物里出声。
+    pub funding_interval_h: Option<f64>,
     /// 关掉资金费（做"只测价格"的对照实验用）
     pub funding_enabled: bool,
     /// 关掉强平（1x 无杠杆跑时强平本就不触发，此项用于诊断）
@@ -178,7 +193,9 @@ pub struct CryptoCfg {
     pub symbol_filters: Option<String>,
     /// **强平判定价口径**（`--liq-trigger`，2026-10-23 生产侧提出）。
     ///
-    /// 缺省 [`rules::LiqTrigger::Extreme`] = 现行为（bar 不利极值，判定价 = 成交价）。
+    /// 缺省 [`rules::LiqTrigger::LiqPrice`]（B3，2026-11-10）= 触发用 bar 不利极值、
+    /// **成交价 = 与判据自洽的理论爆仓价**（交易所穿过爆仓价即了结）。
+    /// [`rules::LiqTrigger::Extreme`] = bar 不利极值，判定价 = 成交价（**历史口径**，需显式给）。
     /// `Close` = 用该 bar 收盘价判定与成交 —— **偏乐观**（插针后收回的 bar 不触发）。
     /// 产物 `crypto.liquidation_trigger` 会把两种口径的**判定次数差**与"成交价悲观度"一起回显。
     pub liq_trigger: rules::LiqTrigger,
@@ -251,11 +268,16 @@ impl Default for CryptoCfg {
             taker_rate: rules::TAKER_RATE,
             maker_rate: rules::MAKER_RATE,
             slippage: rules::SLIPPAGE,
-            exit_fill: rules::ExitFill::Maker,
+            // B2（加密域重构 W1，2026-11-10）：缺省 = **taker**（实盘只下 MARKET）。
+            // 唯一真相在 `rules::ExitFill::default()`（回归用例 `exit_fill_default_is_taker`）。
+            exit_fill: rules::ExitFill::default(),
             liq_fee_rate: rules::LIQUIDATION_FEE_RATE,
             liq_forfeit_margin: false,
             funding_rate: 0.0001,
             funding: None,
+            // B4c：空周期表 + 无覆盖 ⇒ 周期恒 8h ⇒ 与引入前逐位相同（旧调用形态零回归）
+            funding_periods: BTreeMap::new(),
+            funding_interval_h: None,
             funding_enabled: true,
             liquidation_enabled: true,
             maint_tiers: None,
@@ -272,7 +294,7 @@ impl Default for CryptoCfg {
             no_margin_check: false,
             leverage_brackets: None,
             symbol_filters: None,
-            liq_trigger: rules::LiqTrigger::Extreme,
+            liq_trigger: rules::LiqTrigger::default(),
             // 🔴 缺省 = **正确语义**（老板 2026-10-24 裁决：错误口径不该是缺省）。
             //    旧口径降级为 LegacyLiqFirst，只为复现 2026-10-24 之前的 run。
             liq_order: rules::LiqOrder::FillFirst,
@@ -1482,6 +1504,8 @@ pub struct CryptoSummary {
     /// 真实资金费表里各符号的**结算间隔中位数（小时）**（D-FUNDIDX 回显）；
     /// 无表时为空。消费侧用它判"固定 8h 口径对该符号准不准"。
     pub funding_intervals_h: BTreeMap<String, f64>,
+    /// **固定费率路径实际用的结算周期**（B4c）：哪些符号用了观测周期、哪些退回 8h 假设。
+    pub funding_period_obs: FundingPeriodObs,
     /// **逐标的**资金费累计：`code → (净支出, 结算笔数)`（DEF-20261022-20 交付）。
     ///
     /// 消费侧最常问的两个问题都由它回答：①"这 12 万是谁贡献的"（实测 OOS 基线
@@ -1765,6 +1789,48 @@ fn infer_bar_span_hours(bars_mem: &HashMap<String, Vec<Bar>>) -> Option<f64> {
         .map(|(g, _)| g as f64 / 3600.0)
 }
 
+/// **资金费周期观测**（B4c · 加密域重构 W1，2026-11-10）—— 固定费率路径到底用了什么周期。
+///
+/// 存在的唯一理由：**"自动读库"不许变成"静默改数"**。周期从 8h 换成 4h/1h 会让结算次数
+/// 翻倍/涨 8 倍（资金费成本同向变），所以"哪些符号真的用上了观测周期、哪些退回了 8h 假设"
+/// 必须进产物（PLAN §4 B4c 判据 ②③）。
+#[derive(Debug, Default, Clone)]
+pub struct FundingPeriodObs {
+    /// 真正用上的周期：`code → interval_h`（`--funding-interval-h` 覆盖或库内观测值）
+    pub used: BTreeMap<String, f64>,
+    /// **没有周期记录 ⇒ 退回 8h 假设**的符号（点名，不静默）
+    pub assumed_8h: std::collections::BTreeSet<String>,
+}
+
+impl FundingPeriodObs {
+    /// 产物口径：`observed`（全部符号都有观测周期）/ `assumed_8h`（有符号退回假设）/
+    /// `override`（本轮由 `--funding-interval-h` 显式给定）。
+    pub fn source(&self, override_given: bool) -> &'static str {
+        if override_given {
+            "override"
+        } else if self.assumed_8h.is_empty() && !self.used.is_empty() {
+            "observed"
+        } else {
+            "assumed_8h"
+        }
+    }
+
+    /// 本轮"实际生效周期"的代表值（中位数）—— fixed 路径的年化用它，不用写死的 8。
+    pub fn median_h(&self) -> Option<f64> {
+        if self.used.is_empty() {
+            return None;
+        }
+        let mut v: Vec<f64> = self.used.values().copied().collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = v.len();
+        Some(if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            (v[n / 2 - 1] + v[n / 2]) / 2.0
+        })
+    }
+}
+
 /// 资金费推进的**时间上下文** —— 打包成结构体而非三个平铺参数：
 /// 既避开 clippy `too_many_arguments`，也让「上一根时刻 / 当前时刻 / bar 跨度」
 /// 三者的关系在调用点一目了然（它们必须来自同一次时钟推进）。
@@ -1777,20 +1843,32 @@ struct FundingClock<'a> {
     span_h: Option<f64>,
 }
 
+/// 资金费推进的**可变状态**（三件互不重叠的记账）—— 打包成结构体而不是三个平铺参数：
+/// `apply_funding` 的参数已到 clippy `too_many_arguments` 阈值（B4c 加 `period_obs` 后判红），
+/// 而且这三件**必须活过整个 run**（每次调用只借用一次），打包后调用点也短了。
+struct FundingState<'a> {
+    /// 固定费率路径的 `(symbol, day, hour)` 去重集合
+    done: &'a mut std::collections::HashSet<(String, String, u32)>,
+    /// 真实费率路径的每标的**结算游标**（见 `apply_funding` 内真实费率分支的说明）
+    cursor: &'a mut std::collections::HashMap<String, usize>,
+    /// B4c：固定费率路径实际用了哪些周期（只记账，不改计算 —— 判据要能回答"数为什么变了"）
+    period_obs: &'a mut FundingPeriodObs,
+}
+
 /// 两条路径（**互斥，由 `--funding` 是否给出决定**）：
 /// - **真实费率**：按表里的**实际结算时刻**逐笔结，用表里的 `mark_price`
-/// - **固定费率**（兜底/对照）：按 00/08/16 槽位结，用该标的**最近一次已知收盘价**
-///   （`marks` 里的值 —— 不是当前 bar 的价，当前 bar 属于别的标的）
+/// - **固定费率**（兜底/对照）：按该符号的**真实结算周期**折算次数
+///   （B4c：`--funding-periods` / `--funding-interval-h`；没给才退回 8h 槽位 00/08/16 UTC），
+///   用该标的**最近一次已知收盘价**（`marks` 里的值 —— 不是当前 bar 的价，当前 bar 属于别的标的）
 fn apply_funding(
     pf: &mut PfCrypto,
     funding: Option<&FundingTable>,
     cfg: &CryptoCfg,
-    done: &mut std::collections::HashSet<(String, String, u32)>,
     marks: &BTreeMap<String, f64>,
     clock: &FundingClock<'_>,
-    // 每标的的**结算游标**（见函数内真实费率分支的说明）
-    cursor: &mut std::collections::HashMap<String, usize>,
+    state: &mut FundingState<'_>,
 ) {
+    let (done, cursor, period_obs) = (&mut *state.done, &mut *state.cursor, &mut *state.period_obs);
     let (last_t, t, span_h) = (clock.last_t, clock.t, clock.span_h);
     if !cfg.funding_enabled {
         return;
@@ -1829,23 +1907,17 @@ fn apply_funding(
     }
     // 固定费率兜底路径
     //
-    // 🔴 **本路径假设 8h 结算周期（00/08/16 UTC）—— 对 4h 周期的合约会少收一半。**
-    //    2026-10-02 扩库实测：Binance 会在高波动期把某些合约的资金费周期从 8h 调成 4h，
-    //    实测 20 只里 3 只（ENAUSDT / MOVRUSDT / TAOUSDT）是 `[0,4,8,12,16,20]`、一天 6 次。
-    //    固定费率路径**没有数据可依据**，只能按最常见的 8h 假设 —— 这是它相对
-    //    `--funding` 真实费率表（按表里**实际时刻**结，天然正确）的固有缺陷。
-    //    ⇒ **要准确就用 `--funding`**；`--funding-rate` 只适合"粗略对照"。
-    //
-    // ⚠️ 但**跨度必须传**（2026-10-02 修）：`bar_span_h` 由 `infer_bar_span_hours` 从
-    //    时刻网格推断。原先恒传 `None` → `funding_settlements` 恒返回 1，而 1d bar 的时刻
-    //    恒为 `00:00` ⇒ **每天只结 1 次（真实 3 次），低估持仓成本 2/3**。
-    //    回归：`daily_bars_settle_funding_three_times_a_day`。
+    // 🔴 **本路径的结算周期来自 `cfg.funding_periods` / `cfg.funding_interval_h`**（B4c，
+    //    2026-11-10）：库内 `crypto.funding_effective.period_h` 实测 4h **62.1%** / 8h 34.5% /
+    //    1h 3.3% ⇒ 一律按 8h 结会让 4h 符号**少收一半**、1h 符号**少收 7/8**。
+    //    没给周期（旧调用形态）⇒ `iv = 8.0` ⇒ 与引入前**逐位相同**。
+    //    退回 8h 的符号进 `period_obs.assumed_8h`（**出声**，不静默）。
     let hour: u32 = t.get(11..13).and_then(|h| h.parse().ok()).unwrap_or(99);
     // 🔴 **不要在这里按槽位早退**（2026-10-02 交付评估 F-06）：`funding_settlements`
-    // 的 `span ≥ 8h` 分支**故意不看 hour**（日线 bar 落不到 00/08/16 三个槽位上，
+    // 的 `span ≥ interval` 分支**故意不看 hour**（日线 bar 落不到槽位上，
     // 不按跨度折算就只收 1 次、系统性低估 2/3 —— 那是 CE-01 修过的 bug）。
-    // 而原先这里先 `if !is_funding_hour(hour) { return }` ⇒ 对"跨度 ≥8h 但时刻
-    // ∉ {0,8,16}"的网格（06:00 对齐的日线、被缺口拉成 9h 的稀疏网格）
+    // 而原先这里先 `if !is_funding_hour(hour) { return }` ⇒ 对"跨度 ≥interval 但时刻
+    // ∉ 槽位"的网格（06:00 对齐的日线、被缺口拉成 9h 的稀疏网格）
     // **一次都不收**（不是少收 2/3，是全漏）。hour 门交给口径层按跨度自行决定。
     let day = &t[..10.min(t.len())];
     for code in &held {
@@ -1855,9 +1927,23 @@ fn apply_funding(
         let Some(price) = marks.get(code).copied() else {
             continue; // 该标的还没有任何 bar → 无价可依，跳过（会在 rejects/notes 侧可见）
         };
-        // 按 bar 跨度折算结算次数（`None` = 推断不出，退化为每天 1 次）。
-        // 1d bar → floor(24/8)=3 次/天；1h/1m → 命中 0/8/16 槽位各 1 次；4h → 一天 3 次。
-        let n = rules::funding_settlements(span_h, hour, false);
+        // 本轮该符号的结算周期（显式覆盖 > 逐符号观测 > 8h 假设）
+        let (iv, observed) = match cfg.funding_interval_h {
+            Some(v) => (v, true),
+            None => match cfg.funding_periods.get(code) {
+                Some(v) => (*v, true),
+                None => (rules::FUNDING_INTERVAL_HOURS, false),
+            },
+        };
+        if observed {
+            period_obs.used.insert(code.clone(), iv);
+        } else {
+            period_obs.assumed_8h.insert(code.clone());
+            period_obs.used.insert(code.clone(), iv);
+        }
+        // 按 bar 跨度与**该符号的周期**折算结算次数（`None` = 推断不出，退化为每天 1 次）。
+        // 1d bar + 8h ⇒ 3 次/天；+ 4h ⇒ 6 次/天；+ 1h ⇒ 24 次/天。
+        let n = rules::funding_settlements_with_interval(span_h, hour, false, iv);
         if n > 0 {
             pf.apply_funding(code, price, cfg.funding_rate, n);
         }
@@ -2162,6 +2248,8 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     // 见 `apply_funding` 里真实费率分支的说明（原先每 bar 全表扫，47 秒级开销）
     let mut funding_cursor: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
+    // B4c：固定费率路径用了哪些周期（产物 `crypto.funding_period` 的来源）
+    let mut funding_period_obs = FundingPeriodObs::default();
 
     // ---------- 真实资金费表：加载 + **覆盖性 fail-closed 检查** ----------
     let funding: Option<FundingTable> = match &cfg.funding {
@@ -2504,14 +2592,17 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                 &mut pf,
                 funding.as_ref(),
                 cfg,
-                &mut funding_done,
                 &marks,
                 &FundingClock {
                     last_t: &last_t,
                     t,
                     span_h: bar_span_h,
                 },
-                &mut funding_cursor,
+                &mut FundingState {
+                    done: &mut funding_done,
+                    cursor: &mut funding_cursor,
+                    period_obs: &mut funding_period_obs,
+                },
             );
             last_t = t.clone();
         }
@@ -2587,15 +2678,19 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
             }
         }
 
-        // ② 强平：判定价口径由 `--liq-trigger` 决定（缺省 = 不利极值，判定价 = 成交价）
+        // ② 强平：判定价口径由 `--liq-trigger` 决定（缺省 = liqprice：成交价回到与判据
+        //    自洽的理论爆仓价；触发集合与 extreme 完全相同）
         if cfg.liquidation_enabled
             && pf.positions.contains_key(code)
             && let Some(fill) = decide_liquidation(
                 &pf,
-                code,
-                bar.high,
-                bar.low,
-                price_close,
+                &LiqBarObs {
+                    code,
+                    high: bar.high,
+                    low: bar.low,
+                    close: price_close,
+                    tick: tick_size_of(&rules, code),
+                },
                 cfg,
                 &mut ctr.liq_trig,
             )?
@@ -2838,6 +2933,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         liq_fee_unmodeled_n,
         liq_fee_covered,
         funding_intervals_h,
+        funding_period_obs,
         funding_by_symbol: pf.funding_by_symbol.clone(),
         frac_zero_n: ctr.frac_zero_n,
         rebalance_noop_n: ctr.rebalance_noop_n,
@@ -3133,10 +3229,13 @@ impl BarExec<'_> {
                     && self.pf.positions.contains_key(&d.ts_code)
                     && let Some(fill) = decide_liquidation(
                         &*self.pf,
-                        &d.ts_code,
-                        dbar.high,
-                        dbar.low,
-                        dbar.close,
+                        &LiqBarObs {
+                            code: &d.ts_code,
+                            high: dbar.high,
+                            low: dbar.low,
+                            close: dbar.close,
+                            tick: tick_size_of(self.rules, &d.ts_code),
+                        },
                         cfg,
                         &mut self.ctr.liq_trig,
                     )?
@@ -3276,6 +3375,19 @@ pub struct LiqTriggerStats {
     pub gap_n: usize,
     pub gap_sum_bp: f64,
     pub gap_max_bp: f64,
+    /// **强平价不变量**（B3 · 加密域重构 W1，2026-11-10；PLAN §4 B3 / 03 §5 第 7 条）：
+    /// 触发时把"档位率在**爆仓价**处重算一次再反解"得到的价 `px_recon` 与"一次反解"的
+    /// 成交价 `px_fill` 比，差超过 **1 tick** 的次数。**只计数、不判红**（先观测建基线）。
+    ///
+    /// 为什么会有差：档位是**分段函数**（逐符号 progressive / 账本轨 tiered），
+    /// 而 `liquidation_price_exact` 用的是"极值价处的档位率"这一个常数 ⇒ 当爆仓价与
+    /// 极值价跨档位时，两者不自洽。差得越大 ⇒ 用单一费率反解越不可信。
+    pub inv_n: usize,
+    pub inv_violations: usize,
+    pub inv_max_gap_bp: f64,
+    /// 本轮用过的最小容差（bp）：没给 `--symbol-filters` 时恒 1bp；给了则 = 该符号
+    /// `tick_size / 价 × 1e4`。产物据此可判断"这条判据在什么精度上算数"。
+    pub inv_tol_bp_min: Option<f64>,
 }
 
 impl LiqTriggerStats {
@@ -3291,6 +3403,58 @@ impl LiqTriggerStats {
         self.gap_sum_bp += gap_bp;
         self.gap_max_bp = self.gap_max_bp.max(gap_bp);
     }
+
+    /// 记一次**强平价不变量**检查（`px_fill` = 一次反解、`px_recon` = 档位反算价）。
+    fn note_invariant(&mut self, px_fill: f64, px_recon: f64, tick: Option<f64>) {
+        if !(px_fill.is_finite() && px_recon.is_finite() && px_fill > 0.0 && px_recon > 0.0) {
+            return;
+        }
+        let gap_bp = (px_recon - px_fill).abs() / px_fill * 1e4;
+        if !gap_bp.is_finite() {
+            return;
+        }
+        // 容差：有 tick 表 ⇒ 1 tick 的 bp 表示；没有 ⇒ 1bp（**写死并回显**，不假装更精确）
+        let tol_bp = match tick {
+            Some(t) if t.is_finite() && t > 0.0 => t / px_fill * 1e4,
+            _ => 1.0,
+        };
+        self.inv_n += 1;
+        self.inv_max_gap_bp = self.inv_max_gap_bp.max(gap_bp);
+        self.inv_tol_bp_min = Some(match self.inv_tol_bp_min {
+            Some(v) => v.min(tol_bp),
+            None => tol_bp,
+        });
+        if gap_bp > tol_bp {
+            self.inv_violations += 1;
+        }
+    }
+}
+
+/// 该符号的交易所价格最小变动单位（`--symbol-filters` 未给 / 未覆盖该符号 ⇒ `None`）。
+///
+/// **只服务 B3 的强平价不变量观测**（给"1 tick"一个可算的容差），**不参与任何成交价计算**
+/// —— 成交价的 tick 取整在 [`apply_order_rules`] 里，两者别混。
+fn tick_size_of(rules: &RulesCtx, code: &str) -> Option<f64> {
+    rules
+        .filters
+        .as_ref()
+        .and_then(|f| f.by_symbol.get(code))
+        .map(|r| r.tick_size)
+        .filter(|t| t.is_finite() && *t > 0.0)
+}
+
+/// **强平判定的一次观测**：同一根 bar 的价格三件 + 该符号的价格最小变动单位。
+///
+/// 为什么打包成结构体（B3 加 `tick` 后 clippy `too_many_arguments` 当场判红）：
+/// 也让"这三个价必须来自**同一根 bar**"在调用点一目了然 —— 混用别的 bar 的价是无声的错。
+#[derive(Debug, Clone, Copy)]
+struct LiqBarObs<'a> {
+    code: &'a str,
+    high: f64,
+    low: f64,
+    close: f64,
+    /// 该符号的 tick（只服务不变量观测的容差；`None` ⇒ 容差退回 1bp，不参与成交价计算）
+    tick: Option<f64>,
 }
 
 /// 强平判定（`--liq-trigger`）：**两种口径都判、只按选中口径动手**。
@@ -3299,18 +3463,16 @@ impl LiqTriggerStats {
 /// 的既有承诺）；`None` = 不动手（或该标的无持仓）。
 fn decide_liquidation(
     pf: &PfCrypto,
-    code: &str,
-    high: f64,
-    low: f64,
-    close: f64,
+    obs: &LiqBarObs<'_>,
     cfg: &CryptoCfg,
     st: &mut LiqTriggerStats,
 ) -> Result<Option<f64>, String> {
+    let (code, high, low, close) = (obs.code, obs.high, obs.low, obs.close);
     let Some(p) = pf.positions.get(code) else {
         return Ok(None);
     };
     let (entry, dir) = (p.entry_price, p.direction);
-    // 极值口径（现行为）：多 low / 空 high，缺失回退 close、再回退开仓价
+    // 极值口径（历史行为）：多 low / 空 high，缺失回退 close、再回退开仓价
     let extreme = rules::liquidation_mark(Some(high), Some(low), Some(close), entry, dir);
     // 收盘口径：该 bar 的收盘价（非正数时退回极值，保证判据总能算）
     let close_px = if close.is_finite() && close > 0.0 {
@@ -3333,6 +3495,18 @@ fn decide_liquidation(
     // 这样 `close` 模式下也能看到"躲掉的那次强平本来会按多差的价成交"。
     if trig_extreme && let Some((liq_px, _mmr)) = pf.liquidation_price(code, extreme)? {
         st.note_gap(extreme, liq_px);
+        // 🔴 **强平价不变量**（B3，只计数不判红）：把档位率在**爆仓价**处重算一次再反解，
+        //    与"一次反解"（= 成交价来源）比。档位是分段函数，爆仓价与极值价跨档位时两者
+        //    不自洽 ⇒ 差得越大，"用单一费率反解强平价"越不可信（03 §5 第 7 条）。
+        let notional_at_fill = p.size * liq_px;
+        if notional_at_fill.is_finite()
+            && notional_at_fill > 0.0
+            && let Ok(mm) = pf.maint_amount(code, notional_at_fill)
+        {
+            let mmr_at_fill = mm / notional_at_fill;
+            let px_recon = rules::liquidation_price_exact(entry, dir, p.leverage, mmr_at_fill);
+            st.note_invariant(liq_px, px_recon, obs.tick);
+        }
     }
     let (act, fill) = match cfg.liq_trigger {
         rules::LiqTrigger::Extreme => (trig_extreme, extreme),
@@ -4461,12 +4635,18 @@ mod tests {
             taker_rate: 0.0005,
             maker_rate: 0.0002,
             slippage: 0.0,
+            // ⚠️ 测试基线**刻意保持显式 maker**（不是缺省！）：本 fixture 被几十个用例当作
+            // 固定数值基准，改它会连带改那些断言 —— 而 B2 要证明的是**缺省**变了。
+            // 缺省由 `sim_core::crypto::crypto::tests::exit_fill_default_is_taker` 钉住。
             exit_fill: rules::ExitFill::Maker,
             liq_fee_rate: 0.0,
             liq_forfeit_margin: false,
             funding_rate: 0.0, // 默认关掉资金费，让价格/费用口径单独可验
             funding: None,
             funding_enabled: false,
+            // B4c：测试基线不装周期表（= 旧调用形态，周期恒 8h）
+            funding_periods: BTreeMap::new(),
+            funding_interval_h: None,
             liquidation_enabled: true,
             maint_tiers: None,
             liq_fee_explicit: false,
@@ -4483,7 +4663,9 @@ mod tests {
             no_margin_check: false,
             leverage_brackets: None,
             symbol_filters: None,
-            liq_trigger: rules::LiqTrigger::Extreme,
+            // B3（加密域重构 W1）：测试基线也走**新缺省** liqprice；要测 extreme 口径的
+            // 用例显式 `c.liq_trigger = rules::LiqTrigger::Extreme`（见 `mk(...)`）
+            liq_trigger: rules::LiqTrigger::default(),
             // 缺省 = **正确语义** fill_first（老板 2026-10-24）；旧口径用例显式设
             // `LegacyLiqFirst`（见 `close_uses_open_price_when_fill_first`）
             liq_order: rules::LiqOrder::FillFirst,
@@ -6290,6 +6472,9 @@ mod tests {
         let store = Store::open_ex(&b, &d, None).expect("open");
         let mut c = cfg();
         c.leverage = 10.0;
+        // 本用例钉的是**极值口径**（判定价=成交价=bar 不利极值）—— B3 之后缺省是 liqprice，
+        // 所以要显式选 extreme（"历史口径仍可复现"由本条顺带证）。
+        c.liq_trigger = rules::LiqTrigger::Extreme;
         let s = run(&store, &c).expect("run");
         assert_eq!(s.liquidations, 1, "应强平 1 次：trades={:?}", s.trades);
         let liq = s.trades.iter().find(|t| t.action == "liquidation");
@@ -6299,6 +6484,109 @@ mod tests {
             "判定价=成交价=不利极值"
         );
         assert!(s.cash_final < 100_000.0);
+    }
+
+    /// **B3 判据（PLAN §4 B3 判据 3）**：缺省口径（liqprice）下，强平**成交价 =
+    /// 与判据自洽的理论爆仓价** `liquidation_price_exact`，多空各一例逐位相等。
+    ///
+    /// 为什么必须是这个价（而不是 bar 最差价）：交易所是价格**穿过**爆仓价那一刻了结，
+    /// 不是等 bar 走到最差处再按最差价成交。旧缺省（extreme）把两者当成一个价，实测
+    /// 成交价悲观度 mean 301.7bp / max 1,125.9bp（1,065 个历史 run 受影响）。
+    ///
+    /// **能变红**：把 `LiqTrigger` 的 `#[default]` 改回 `Extreme`（或 engine 的缺省改回去）
+    /// ⇒ 成交价会退回 89 / 111 ⇒ 两条断言同时红。
+    #[test]
+    fn liqprice_fills_at_theoretical_price() {
+        // 仓位固定为**首档**（名义 ≤ 50k ⇒ mmr = 0.4%），这样理论爆仓价可以手算核对：
+        // capital 100,000 × size_fraction 0.01 × 10x = 保证金 1,000 ⇒ 名义 10,000 ⇒ 数量 100。
+        let size = 100.0_f64;
+        let mmr = rules::maintenance_rate(size * 89.0);
+        assert!(
+            (mmr - 0.004).abs() < 1e-15,
+            "首档 mmr 应为 0.4%，实得 {mmr}"
+        );
+        let long_expect = rules::liquidation_price_exact(100.0, 1, 10.0, mmr);
+        let short_expect = rules::liquidation_price_exact(100.0, -1, 10.0, mmr);
+        assert!(
+            (long_expect - 90.361_445_783_132_53).abs() < 1e-9,
+            "多单理论爆仓价推导错：{long_expect}"
+        );
+        assert!(
+            (short_expect - 109.561_752_988_047_81).abs() < 1e-9,
+            "空单理论爆仓价推导错：{short_expect}"
+        );
+
+        // ---- 多单：bar low = 89 越过强平线 90.36 ⇒ 触发，成交价 = 90.36（不是 89）----
+        let bars_long = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,89.0,95.0,0,0",
+        ];
+        let dec_long = ["'BTCUSDT','2026-10-01 00:00:00','buy'"];
+        let (b, d) = fixture(&bars_long, &dec_long);
+        let store = Store::open_ex(&b, &d, None).expect("open long");
+        let mut c = cfg();
+        c.leverage = 10.0;
+        c.size_fraction = 0.01;
+        assert_eq!(
+            c.liq_trigger,
+            rules::LiqTrigger::default(),
+            "夹具必须走**缺省**口径（这条判据的内容就是'缺省是什么'）"
+        );
+        assert_eq!(
+            c.liq_trigger,
+            rules::LiqTrigger::LiqPrice,
+            "缺省应为 liqprice"
+        );
+        let s = run(&store, &c).expect("run long");
+        assert_eq!(s.liquidations, 1, "多单应强平 1 次：{:?}", s.trades);
+        let liq = s
+            .trades
+            .iter()
+            .find(|t| t.action == "liquidation")
+            .expect("应有 liquidation 流水");
+        assert!(
+            // 成交价在账本里按 6 位小数落账（`round_size` / `fmt::round_n`）⇒ 容差取 1e-6
+            (liq.price - long_expect).abs() <= 1e-6,
+            "多单成交价须 = 理论爆仓价 {long_expect}，实得 {}（89 = 旧 extreme 口径）",
+            liq.price
+        );
+        assert!(
+            (liq.price - 89.0).abs() > 1e-6,
+            "不许再按 bar 极值 89 成交（那就是 B3 要修的偏差）"
+        );
+
+        // ---- 空单：bar high = 111 越过强平线 109.56 ⇒ 触发，成交价 = 109.56（不是 111）----
+        let bars_short = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,111.0,100.0,105.0,0,0",
+        ];
+        let dec_short = ["'BTCUSDT','2026-10-01 00:00:00','sell'"];
+        let (b2, d2) = fixture(&bars_short, &dec_short);
+        let store2 = Store::open_ex(&b2, &d2, None).expect("open short");
+        let mut c2 = cfg();
+        c2.leverage = 10.0;
+        c2.size_fraction = 0.01;
+        let s2 = run(&store2, &c2).expect("run short");
+        assert_eq!(s2.liquidations, 1, "空单应强平 1 次：{:?}", s2.trades);
+        let liq2 = s2
+            .trades
+            .iter()
+            .find(|t| t.action == "liquidation")
+            .expect("应有 liquidation 流水");
+        assert!(
+            (liq2.price - short_expect).abs() <= 1e-6,
+            "空单成交价须 = 理论爆仓价 {short_expect}，实得 {}（111 = 旧 extreme 口径）",
+            liq2.price
+        );
+        // 触发集合与 extreme 完全相同（只改成交价）⇒ 复现统计里 n_extreme 记过 1 次
+        assert_eq!(
+            s2.trades
+                .iter()
+                .filter(|t| t.action == "liquidation")
+                .count(),
+            1,
+            "只允许一条强平流水"
+        );
     }
 
     #[test]
@@ -6350,6 +6638,9 @@ mod tests {
         let store = Store::open_ex(&b, &d, None).expect("open");
         let mut c = cfg();
         c.leverage = 3.0;
+        // 本用例钉的是**次序**（强平 vs 开盘撮合）—— 成交价断言按极值口径写，
+        // 故显式选 extreme（B3 之后缺省是 liqprice，见下面的 `liqprice_fills_*` 用例）。
+        c.liq_trigger = rules::LiqTrigger::Extreme;
 
         // ① **缺省 = fill_first**（老板 2026-10-24 裁决：正确语义当缺省）
         assert_eq!(
@@ -6419,6 +6710,8 @@ mod tests {
         let mut c = cfg();
         c.leverage = 3.0;
         c.liq_order = rules::LiqOrder::FillFirst;
+        // 成交价断言按**极值口径**写（本用例钉次序与"剩余仓位照常强平"）⇒ 显式选 extreme
+        c.liq_trigger = rules::LiqTrigger::Extreme;
         let s = run(&store, &c).expect("run");
         let close = s
             .trades
@@ -7950,6 +8243,9 @@ mod tests {
             c.leverage = 100.0;
             c.liq_fee_rate = 0.0125;
             c.liq_partial = partial;
+            // 本用例钉"部分强平的三种 regime"（构造在**极值成交价**下）—— B3 之后缺省是
+            // liqprice，成交价变高 ⇒ 自愈点跟着变 ⇒ 显式选 extreme 保持夹具形状不变。
+            c.liq_trigger = rules::LiqTrigger::Extreme;
             // 🔴 **DEF-20261109-03 的必然结果**：本用例刻意构造"开仓即已在维持保证金之上"的仓位
             //    （名义 10,000 / 100x ⇒ 初始保证金 100 < 维持保证金 432），那正是新校验要拦的形态。
             //    ⇒ 修好后这种仓位**开不出来**，部分强平的三条 regime 就无从观测。
