@@ -118,8 +118,12 @@ r"""
     python 加密质检.py --online --funding-xcheck 5 # 资金费对拍抽样只数（缺省 2）
     python 加密质检.py --no-baseline   # 不读不写"缺口收敛"基线**与 C18e 薄日台账**（纯只读跑一次）
     python 加密质检.py --selftest      # 离线判据自证（C3 缺口分档+收敛 / C7 覆盖 / C4 资金费结构 /
-                                       #   C4b 点级完整性 / C9 周期契约 / C10 标记价可用率 / C11 齐整度
-                                       #   / C18e 滑窗遗忘，不连库）；`--self-test` 是同义写法
+                                       #   C4b 点级完整性 / C9 周期契约 / C10 标记价可用率 + **归因三分支**
+                                       #   / C11 齐整度 / C18e 滑窗遗忘，不连库）；`--self-test` 是同义写法
+    ⚠️ C10 自 **2026-11-10** 起多一列**归因**（`--json` → `checks[].extra`）：
+       `source_absent`（源侧缺，不可愈）/ `pending`（待补，可愈）/ `unknown`（归档读不出）。
+       归因证据 = **原始层 `markPriceKlines` 归档**（不是库内 kline 1h —— 两者洞不重合）；
+       **阈值一个字没动**（全库 1% / 逐符号 90% / 30 行豁免，仍按全部无效行判）。
 """
 from __future__ import annotations
 
@@ -491,8 +495,19 @@ class Report:
         finally:
             self.step_ms[label] = int((time.perf_counter() - t) * 1000)
 
-    def add(self, cid: str, name: str, status: str, detail: str = "") -> None:
-        self.checks.append({"id": cid, "name": name, "status": status, "detail": detail})
+    def add(self, cid: str, name: str, status: str, detail: str = "",
+            extra: dict | None = None) -> None:
+        """登记一条判据结论。
+
+        `extra`（2026-11-10 加，B 轮 C10 归因列）：**结构化附注**，只出现在 `--json` 的
+        `checks[]` 里（人读输出不变）。用途 = 「同一句话里既有可愈也有不可愈的量」时
+        让消费方拿到**可算的数**（如 C10 的 `source_absent` / `pending`），
+        而不是去正则抠 detail。缺省 `None` ⇒ 信封里没有这个键（向后兼容）。
+        """
+        row = {"id": cid, "name": name, "status": status, "detail": detail}
+        if extra:
+            row["extra"] = extra
+        self.checks.append(row)
         mark = {"PASS": "✓", "WARN": "⚠", "FAIL": "✗", "SKIP": "·"}.get(status, "?")
         out(f"  {mark} {cid} {name}" + (f" —— {detail}" if detail else ""))
 
@@ -2191,6 +2206,232 @@ MARK_BAD_MAX_RATIO = 0.01
 MARK_SYM_MIN_COVER = 0.90
 MARK_SYM_MIN_ROWS = 30
 
+#: 标记价**归档起点**（= `落地\加密归档源.py::MARK_PRICE_FLOOR`，本机 S3 列举实测 2026-10-20）。
+#: 此前的月份**没有** `markPriceKlines` 月度归档 ⇒ 那些结算行的标记价**物理不可补**（不是"没补"）。
+#: ⚠️ 本常量**只做归因边界**，不参与任何阈值判定：`MARK_BAD_MAX_RATIO` / `MARK_SYM_MIN_COVER` /
+#:    `MARK_SYM_MIN_ROWS` 一个字都没动（分归因 ≠ 放宽；阈值仍按"全部无效行"算）。
+#: 🔴 自检钉住"两处同值"（`_selftest` 里读 `加密归档源.py` 源码比对）——改一处即红。
+MARK_PRICE_FLOOR = _date(2020, 1, 1)
+
+
+def _mark_price_archive_hours(sym: str, month: str, *, raw_root=None,
+                              cache: dict | None = None) -> set | None:
+    """→ 该 (符号, 月) **标记价归档**里有标记价的整点集合（毫秒 UTC 整点）；无归档 ⇒ `None`。
+
+    🔴 为什么必须读**原始层**（2026-11-10，C10 归因轮）：判断"源侧到底有没有这一格"只能看源给过什么。
+    库内 kline 1h 是个**错的代理**：实测 `1000CHEEMSUSDT` 2026-06 **kline 1h 30 天全 24 根**，
+    而 `markPriceKlines` 归档该月只有 **696/720 根、恰缺 06-29 全天**（两种归档的洞不重合）。
+    用 kline 当代理会把这一族**全判成"待补"**，让人反复去补一个源侧根本没有的洞。
+
+    读法（三层口径，`AGENTS.md` 硬约束 3b）：原始层 `.gz` 只是容器，**gunzip 后 = 源字节 = zip**
+    ⇒ 必须再解 zip 取包内 CSV。路径 `<RAW_ROOT>\\crypto\\<YYYY-MM-01>\\<SYM>.markPriceKlines.1h.gz`
+    （月度归档落在月首日的目录下；实测 588/595 个 (符号,月) 对命中）。
+
+    ⚠️ 归档 CSV **无表头**、`open_time` 2025 年起可能给**微秒** ⇒ 按数量级归一到毫秒。
+    只有 `close > 0` 的行才算"有标记价"（源偶尔给空列）。
+    解析失败**抛异常**（由调用方记 `unknown`）—— 不许静默当成"源侧缺"，那会低估可补量。
+    """
+    import gzip
+    import io
+    import zipfile
+    from pathlib import Path as _P
+    root = _P(raw_root) if raw_root is not None else _RAW_ROOT
+    ck = (sym, month)
+    if cache is not None and ck in cache:
+        return cache[ck]
+    f = root / "crypto" / f"{month}-01" / f"{sym}.markPriceKlines.1h.gz"
+    out: set | None
+    if not f.is_file():
+        out = None                                   # 该月没有归档 ⇒ 物理不可补
+    else:
+        raw = gzip.decompress(f.read_bytes())
+        if raw[:2] != b"PK":
+            raise RuntimeError(f"{f.name}: gunzip 后不是 zip 容器（前 4 字节 {raw[:4]!r}）")
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+        names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+        if not names:
+            raise RuntimeError(f"{f.name}: zip 内无 csv（{zf.namelist()[:5]}）")
+        out = set()
+        for ln in zf.read(names[0]).decode("utf-8", "replace").splitlines():
+            p = ln.split(",")
+            if not p or not p[0].strip().isdigit():
+                continue                             # 表头/空行
+            t = int(p[0])
+            if t > 10 ** 15:
+                t //= 1000                           # 微秒 → 毫秒
+            elif t < 10 ** 11:
+                t *= 1000                            # 秒 → 毫秒
+            try:
+                if not (float(p[4]) > 0):            # close 必须可解析且 > 0
+                    continue
+            except (IndexError, ValueError):
+                continue
+            out.add(t)
+    if cache is not None:
+        cache[ck] = out
+    return out
+
+
+def _hour_ms(ts) -> int:
+    """时间戳 → 所在**整点**的毫秒（UTC；与归档 `open_time` 同一口径）。"""
+    if isinstance(ts, str):
+        ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    return int(ts.replace(minute=0, second=0, microsecond=0).timestamp()) * 1000
+
+
+def mark_price_attribution(bad_rows: list, hours_of, *, floor: _date = MARK_PRICE_FLOOR) -> dict:
+    """把「无效 `mark_price` 的行」分成 **源侧缺（不可愈）/ 待补（可愈）/ 归因未知**（纯函数）。
+
+    `bad_rows` = `[(symbol, funding_time), …]`（`funding_time` 为 datetime 或 ISO 串）；
+    `hours_of(symbol, "YYYY-MM")` → 该月归档整点集合 / `None`（无归档）；解析失败让它抛。
+
+    规则（**顺序敏感**）：
+      ① `funding_time` 的日期 < `floor` ⇒ **源侧缺**：归档起点之前，物理不可补；
+         ——必须先判：这些月份偶尔有零星归档文件，混进"待补"会指错修复动作；
+      ② 该 (符号,月) **无归档文件** ⇒ 源侧缺；
+      ③ 归档**有**该整点 ⇒ **待补**（源侧给过，库内坏值可以补）；
+      ④ 归档**没有**该整点 ⇒ 源侧缺（整月/整天缺段，如 06-29 那种）；
+      ⑤ 归档解析失败 ⇒ **归因未知**（`unknown`）—— 不许默认成"源侧缺"（会低估可补量），
+         也不许默认成"待补"（会派错修复动作）。
+
+    🔴 不变量：`source_absent + pending + unknown == len(bad_rows)`（自检钉住；
+       任一支被写歪都会在自检里立刻红 —— 这是"归因列不许吞行"的牙齿）。
+    🔴 本函数**不改任何阈值**：`status` 仍由 `mark_usable_stats` 按**全部无效行**判。
+    """
+    n_abs = n_pend = n_unk = 0
+    ex_abs: list = []
+    ex_pend: list = []
+    unreadable: list = []
+    for sym, ts in bad_rows:
+        t = ts if not isinstance(ts, str) else datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if t.date() < floor:
+            n_abs += 1
+            if len(ex_abs) < 5:
+                ex_abs.append((sym, str(t)[:16]))
+            continue
+        try:
+            hrs = hours_of(sym, str(t)[:7])
+        except Exception as e:                            # noqa: BLE001
+            n_unk += 1
+            if len(unreadable) < 5:
+                unreadable.append(f"{sym}@{str(t)[:7]}: {type(e).__name__}")
+            continue
+        if hrs is None:
+            n_abs += 1
+            if len(ex_abs) < 5:
+                ex_abs.append((sym, str(t)[:16]))
+        elif _hour_ms(t) in hrs:
+            n_pend += 1
+            if len(ex_pend) < 5:
+                ex_pend.append((sym, str(t)[:16]))
+        else:
+            n_abs += 1
+            if len(ex_abs) < 5:
+                ex_abs.append((sym, str(t)[:16]))
+    total = n_abs + n_pend + n_unk
+    if total != len(bad_rows):                            # 防御：分支写漏一条就当场炸，不许静默吞行
+        raise RuntimeError(f"归因丢行：{total} != {len(bad_rows)}")
+    return {"rows": len(bad_rows), "source_absent": n_abs, "pending": n_pend,
+            "unknown": n_unk, "floor": floor.isoformat(),
+            "absent_examples": ex_abs, "pending_examples": ex_pend,
+            "unreadable_examples": unreadable}
+
+
+def _selftest_c10_attrib_cases() -> list:
+    """C10 归因列（2026-11-10，数据侧三件套 ①）的自证：**每条分支都要能变红**。
+
+    反证（改哪个 ⇒ 哪条红）：
+      · 把「归档有该整点」也判成源侧缺 ⇒ ①红；
+      · 把 floor 判断挪到归档判断之后（或删掉）⇒ ②红；
+      · 把「无归档文件」判成待补 ⇒ ③红；
+      · 把解析失败吞成"源侧缺"⇒ ④红（会**低估**可补量，指错修复动作）；
+      · 分支漏写一支（丢行）⇒ ⑤红（函数内不变量 raise，这里也复核）；
+      · `_mark_price_archive_hours` 少解一层（只 gunzip 不解 zip）⇒ ⑥红（现场 `.gz` 里是 zip）；
+      · 归档起点与 `加密归档源.py` 分叉 ⇒ ⑦红。
+    """
+    import gzip as _gz
+    import io as _io
+    import re as _re
+    import tempfile as _tf
+    import zipfile as _zf
+    from pathlib import Path as _P
+
+    MONTH = "2026-06"
+    H_OK = datetime(2026, 6, 28, 20, 0)      # 归档里**有**
+    H_HOLE = datetime(2026, 6, 29, 8, 0)     # 归档里**没有**（06-29 整天缺那一族）
+    H_OLD = datetime(2019, 9, 10, 8, 0)      # floor 之前
+    hrs = {_hour_ms(H_OK)}                   # 该月归档只有这一个整点
+
+    def hours_of(sym, month):
+        if (sym, month) == ("A", MONTH):
+            return set(hrs)
+        if (sym, month) == ("BOOM", MONTH):
+            raise RuntimeError("归档坏了")
+        return None                          # 无归档文件
+
+    rows = [("A", H_OK), ("A", H_HOLE), ("BOOM", H_OK), ("A", H_OLD), ("NOARC", H_OK)]
+    got = mark_price_attribution(rows, hours_of)
+    cases = [
+        ("C10归因① 归档**有**该整点 ⇒ 待补；归档**没有**该整点 ⇒ 源侧缺（两条分支各自成立）",
+         got["pending"] == 1 and ("A", str(H_OK)[:16]) in got["pending_examples"]
+         and any(s == "A" and str(H_HOLE)[:10] in t for s, t in got["absent_examples"]),
+         f"pending={got['pending']} absent={got['source_absent']} "
+         f"pend_ex={got['pending_examples']}"),
+        ("C10归因② floor（归档起点）之前的结算行**一律**源侧缺 —— 即便归档里恰好有该整点"
+         "（顺序敏感：先判 floor，否则会指错修复动作）",
+         not any(str(H_OLD)[:10] in t for _s, t in got["pending_examples"])
+         and any(s == "A" and str(H_OLD)[:4] == t[:4] for s, t in got["absent_examples"]),
+         f"floor={got['floor']} abs_ex={got['absent_examples']}"),
+        ("C10归因③ 该 (符号,月) **无归档文件** ⇒ 源侧缺（不是「待补」：补也补不出来）",
+         any(s == "NOARC" for s, _t in got["absent_examples"]), f"{got['absent_examples']}"),
+        ("C10归因④ 归档**解析失败** ⇒ 记 `unknown`，**不许**算成源侧缺（会低估可补量）也"
+         "不许算成待补（会派错工）",
+         got["unknown"] == 1 and got["unreadable_examples"]
+         and any("BOOM" in x for x in got["unreadable_examples"]), f"unknown={got['unknown']}"),
+        ("C10归因⑤ 不变量：`源侧缺 + 待补 + 未知 == 无效行数`（归因列不许吞行）",
+         got["source_absent"] + got["pending"] + got["unknown"] == len(rows) == got["rows"],
+         f"{got['source_absent']}+{got['pending']}+{got['unknown']} vs {len(rows)}"),
+    ]
+
+    # ⑥ 真实读盘：临时 raw_root 造 `<root>\crypto\2026-06-01\A.markPriceKlines.1h.gz`
+    #    （**gzip 容器里装 zip**，与现场一致），只有 close>0 的行才算数。
+    with _tf.TemporaryDirectory() as d:
+        base = _P(d) / "crypto" / f"{MONTH}-01"
+        base.mkdir(parents=True)
+        csv = ("1719532800000,1,2,0.5,123.5,9,1719536399999,0,0,0,0,0\n"
+               "1719536400000,1,2,0.5,0,9,1719539999999,0,0,0,0,0\n")  # close=0 ⇒ 不算
+        buf = _io.BytesIO()
+        with _zf.ZipFile(buf, "w") as z:
+            z.writestr("A-1h-2026-06.csv", csv)
+        (base / "A.markPriceKlines.1h.gz").write_bytes(_gz.compress(buf.getvalue()))
+        cache: dict = {}
+        got6 = _mark_price_archive_hours("A", MONTH, raw_root=_P(d), cache=cache)
+        got6b = _mark_price_archive_hours("NOPE", MONTH, raw_root=_P(d), cache=cache)
+        got6c = _mark_price_archive_hours("A", MONTH, raw_root=_P(d), cache=cache)  # 命中缓存
+        cases.append((
+            "C10归因⑥ 真读原始层：gz 里是 **zip**（gunzip 后须再解 zip）；`close<=0` 的行不算；"
+            "无归档 ⇒ None；缓存复用一致",
+            got6 == {1719532800000} and got6b is None and got6c == got6,
+            f"hours={got6} noarc={got6b}"))
+
+    # ⑦ 归档起点与「加密归档源.py」同值（两处必须一个数，改一处就红）
+    try:
+        src = (Path(__file__).resolve().parents[1] / "落地" / "加密归档源.py").read_text(
+            encoding="utf-8")
+        m = _re.search(r"^MARK_PRICE_FLOOR\s*=\s*_date\((\d+),\s*(\d+),\s*(\d+)\)", src, _re.M)
+        same = bool(m) and _date(int(m.group(1)), int(m.group(2)), int(m.group(3))) == \
+            MARK_PRICE_FLOOR
+    except OSError:
+        same = False
+    cases.append(("C10归因⑦ 归档起点 `MARK_PRICE_FLOOR` 与 `落地\\加密归档源.py` **同值**"
+                  "（分叉 ⇒ 归因边界与补齐脚本不一致，本条红）",
+                  same, f"{MARK_PRICE_FLOOR}"))
+    # ⑧ 阈值一个字都没动（分归因不是放宽）
+    cases.append(("C10归因⑧ 分归因**没有**放宽阈值：全库 1% / 逐符号 90% / 30 行豁免 仍是原值",
+                  (MARK_BAD_MAX_RATIO, MARK_SYM_MIN_COVER, MARK_SYM_MIN_ROWS) == (0.01, 0.90, 30),
+                  f"{MARK_BAD_MAX_RATIO}/{MARK_SYM_MIN_COVER}/{MARK_SYM_MIN_ROWS}"))
+    return cases
+
 
 def mark_usable_stats(rows: list, *, max_bad_ratio: float = MARK_BAD_MAX_RATIO,
                       sym_min_cover: float = MARK_SYM_MIN_COVER,
@@ -2250,8 +2491,46 @@ def c10_funding_mark_price(con, rep: Report) -> None:
                 f"查询失败：{type(e).__name__}: {str(e)[:160]}（fail-closed：判不了就判红）")
         return
     got = mark_usable_stats([tuple(r) for r in rows])
+    # 🔴 2026-11-10（数据侧三件套 ①）：**分归因** —— 同样一句"3,534 行无效"，其中
+    #    「源侧缺」再补也补不出来、「待补」才值得派工。归因证据 = **原始层 markPriceKlines 归档**
+    #    （不是库内 kline 1h —— 实测两者洞不重合，用错的代理会把 06-29 那族全判成"待补"）。
+    #    ⚠️ 阈值一个字没改：`got["status"]` 仍由 `mark_usable_stats` 按**全部无效行**定。
+    attr = None
+    if got["bad"]:
+        try:
+            bad_rows = con.execute("""
+                WITH k AS (SELECT symbol, min(ts) AS kmin, max(ts) AS kmax
+                           FROM kline WHERE freq IN ('1h', '1d') GROUP BY symbol)
+                SELECT f.symbol, f.funding_time
+                FROM funding f JOIN k ON k.symbol = f.symbol
+                WHERE f.funding_time >= k.kmin AND f.funding_time <= k.kmax
+                  AND (f.mark_price IS NULL OR NOT isfinite(f.mark_price)
+                       OR f.mark_price <= 0)
+            """).fetchall()
+            _cache: dict = {}
+            attr = mark_price_attribution(
+                [tuple(r) for r in bad_rows],
+                lambda s, m: _mark_price_archive_hours(s, m, cache=_cache))
+        except Exception as e:                                    # noqa: BLE001
+            # 归因失败**不许**把判据降级：`got` 已经算出来了，照常按它判红/绿；
+            # 归因只是"指向修复动作"的附加信息 ⇒ 记进 detail 让它是可见的失败，而不是静默。
+            attr = {"error": f"{type(e).__name__}: {str(e)[:120]}"}
+    _attr_txt = ""
+    _attr_col: dict = {}
+    if attr and "error" not in attr:
+        _attr_txt = (f"｜归因：**源侧缺 {attr['source_absent']:,} 行（不可愈**，归档起点 "
+                     f"{attr['floor']} 之前或无该整点/整月）**/ 待补 {attr['pending']:,} 行（可愈）**")
+        if attr["unknown"]:
+            _attr_txt += f" / 归因未知 {attr['unknown']:,} 行（归档解析失败，见 --json）"
+        _attr_col = {"source_absent": attr["source_absent"], "pending": attr["pending"],
+                     "unknown": attr["unknown"], "floor": attr["floor"],
+                     "absent_examples": attr["absent_examples"],
+                     "pending_examples": attr["pending_examples"]}
+    elif attr:
+        _attr_txt = f"｜归因失败（{attr['error']}）—— 判据不受影响，仅缺归因"
     fix = ("修：`%PY% scripts\\v2\\落地\\加密归档源.py --datasets mark_price`"
-           "（归档 markPriceKlines/1h → 只补无效行；补不动的加 `--force`）")
+           "（归档 markPriceKlines/1h → 只补无效行；补不动的加 `--force`）"
+           "—— **只对待补那部分有效**，源侧缺的那部分补不出来（见归因）")
     if got["status"] == "PASS":
         rep.add("C10", "资金费标记价可用率", "PASS",
                 f"可回测窗内 {got['rows']:,} 行资金费**引擎全部可用**"
@@ -2265,7 +2544,8 @@ def c10_funding_mark_price(con, rep: Report) -> None:
     if got["worst"]:
         ex = ", ".join(f"{s}({n - b}/{n}={c:.0%})" for s, n, b, c in got["worst"][:4])
         detail += f"；不达标符号 {len(got['worst'])} 只，例：{ex}"
-    rep.add("C10", "资金费标记价可用率", got["status"], detail + "；" + fix)
+    rep.add("C10", "资金费标记价可用率", got["status"], detail + _attr_txt + "；" + fix,
+            extra=_attr_col or None)
 
 
 # ---------------------------------------------------------------- C11 频段水位 / 5m 齐整度
@@ -3589,12 +3869,23 @@ def c15b_content(con, rep: Report, *, days: int = C15B_DAYS) -> None:
 #    ⇒ 必须有一条判据直接问："这一天、这一档，究竟有多少只标的？"
 #
 # 口径（写死，别改）：
-#   · **参考基数 = `symbol_meta` 的标的数**（当前在册/可交易口径，一次查询；不随行情漂移）；
+#   · **参考基数 = `symbol_meta` 里 `status='TRADING'` 的标的数**（2026-11-10 修正，见下）；
 #   · **逐 (dataset, freq, day)** 数 `distinct symbol`，day ∈ 近 `C16_DAYS` 天且 **< UTC 今天**
 #     （当天永远不完整 ⇒ 判它没有意义，也会制造噪音）；
 #   · 任一 (档,日) 低于 `C16_MIN_RATIO` ⇒ 红（**宽限期内先 WARN**，见 `C16_GRACE_UNTIL`）。
 #   · 统计族（funding/open_interest/long_short/taker_ratio）**同等对待** —— 它们有 30 天墙，
 #     漏一天就永久不可再生，比 kline 更急。
+#
+# 🔴 **2026-11-10：分母改成「可交易标的」**（lead 追加，期限 2026-11-12；B10 之后必改，否则转 FAIL）：
+#   B10 给 `symbol_meta` 加了 `status` / `delivery_date` 并登记退市标的 ⇒ 行数 529 → **658**
+#   （实测现库 522 TRADING + 136 SETTLING + 31 DELISTED_ARCHIVED = 689）。
+#   旧口径 `count(*) FROM symbol_meta` 隐含"symbol_meta = 可交易集"，现在退市标的也在表里 ⇒
+#   分母 522 → 658 而实际有 bar 的仍 522 ⇒ 79% < 90% ⇒ 宽限期(2026-11-12)后**每天 FAIL**。
+#   ⚠️ 这是**判据适用范围修正，不是放宽**：退市/已交割标的**本来就不该被要求有近 7 天的 bar**，
+#      分母必须是"真正该有数据的集合"。分子（`count(DISTINCT symbol)`）**没动** —— 实测近 8 天
+#      **没有任何非 TRADING 标的留下 bar**（7 个 (数据集×档) 全是 0），故今天不存在"退市标的的旧
+#      bar 把分子撑高、掩盖真缺口"的形态；若将来出现，那要另开一条（分子按 status 过滤）——
+#      已在 docs 登记为**已知残差**。
 C16_DAYS = 7
 C16_MIN_RATIO = 0.90
 #: 宽限期（IMP-20261029-13 的做法：新判据先 WARN 两周，免得一上线就把门禁打红到没人看）。
@@ -3605,16 +3896,31 @@ C16_GRACE_UNTIL = "2026-11-12"
 def c16_day_coverage(con, rep: Report, *, days: int = C16_DAYS,
                      min_ratio: float = C16_MIN_RATIO,
                      grace_until: str = C16_GRACE_UNTIL) -> None:
-    """C16：**逐日逐档标的覆盖率**（近 N 天，含统计族）。"""
+    """C16：**逐日逐档标的覆盖率**（近 N 天，含统计族）。
+
+    🔴 分母口径（2026-11-10 起）= `symbol_meta` 里 **`status='TRADING'`** 的标的数：
+    B10 登记退市标的之后，全表行数（689）已经不是"该有数据的集合"。详见上方长注释。
+    ⚠️ 旧库/夹具没有 `status` 列 ⇒ 退回全表，**并把这件事写进 detail**（不许静默换口径）。
+    """
     import datetime as _d16
     try:
-        ref = int(con.execute("SELECT count(*) FROM symbol_meta").fetchone()[0] or 0)
-    except Exception as exc:                                  # noqa: BLE001
-        rep.add("C16", "逐日逐档标的覆盖率", "SKIP",
-                f"读不到 symbol_meta（{type(exc).__name__}）—— 参考基数取不到，判据不成立")
-        return
+        ref = int(con.execute(
+            "SELECT count(*) FROM symbol_meta WHERE status='TRADING'").fetchone()[0] or 0)
+        _base_txt = f"参考基数 = 可交易标的 {ref} 只（status='TRADING'）"
+    except Exception:                                         # noqa: BLE001
+        # 没有 status 列（旧库 / 内存夹具）⇒ 退回旧口径，但**显式标注**（可见的降级，不是静默）。
+        try:
+            ref = int(con.execute("SELECT count(*) FROM symbol_meta").fetchone()[0] or 0)
+            _base_txt = (f"参考基数 = {ref} 只（⚠️ 全表：本库 `symbol_meta` **无 status 列** ⇒ "
+                         f"退回旧口径；B10 落库后自动按 TRADING 计）")
+        except Exception as exc:                              # noqa: BLE001
+            rep.add("C16", "逐日逐档标的覆盖率", "SKIP",
+                    f"读不到 symbol_meta（{type(exc).__name__}）—— 参考基数取不到，判据不成立")
+            return
     if ref <= 0:
-        rep.add("C16", "逐日逐档标的覆盖率", "SKIP", "symbol_meta 为空 ⇒ 参考基数 0，判据不成立")
+        rep.add("C16", "逐日逐档标的覆盖率", "SKIP",
+                "symbol_meta 里该口径的标的数为 0（status='TRADING' 或全表）⇒ 参考基数 0，"
+                "判据不成立")
         return
     today = _d16.datetime.now(_d16.timezone.utc).date()
     win = [(today - _d16.timedelta(days=i)).isoformat() for i in range(1, days + 1)]
@@ -3642,7 +3948,7 @@ def c16_day_coverage(con, rep: Report, *, days: int = C16_DAYS,
         return
     severe = [b for b in bad if b[3] < 0]
     low = sorted([b for b in bad if b[3] >= 0], key=lambda b: b[3])
-    detail_core = (f"参考基数 {ref} 只（symbol_meta）｜窗口近 {days} 天（不含 UTC 今天）｜"
+    detail_core = (_base_txt + f"｜窗口近 {days} 天（不含 UTC 今天）｜"
                    f"阈值 {min_ratio:.0%}｜已查 {checked} 个 (数据集×档,日)")
     if not bad:
         rep.add("C16", f"逐日逐档标的覆盖率（近 {days} 天）", "PASS",
@@ -5319,7 +5625,7 @@ def _selftest_c16_cases() -> list:
     c, today = _mk_c16(today_syms=1)
     ok = _run16(c)
     cases.append(("C16① 全覆盖 + UTC 今天只有 1 只 ⇒ PASS（今天永远不完整，判它没意义）",
-                  ok["status"] == "PASS" and "参考基数 500" in ok["detail"],
+                  ok["status"] == "PASS" and "参考基数 = 500 只" in ok["detail"],
                   f"{ok['status']}｜{ok['detail'][:120]}"))
     c.close()
 
@@ -5366,6 +5672,87 @@ def _selftest_c16_cases() -> list:
     skip = _run16(c)
     cases.append(("C16⑦ symbol_meta 为空 ⇒ SKIP（参考基数不成立 ⇒ 不许当 PASS）",
                   skip["status"] == "SKIP", skip["detail"]))
+    c.close()
+
+    # ── 2026-11-10（lead 追加，期限 2026-11-12）：分母改成 `status='TRADING'` ────────────
+    # B10 把退市标的也登记进 symbol_meta（522 TRADING + 136 SETTLING + 31 DELISTED_ARCHIVED）
+    # ⇒ 旧口径 `count(*)` 隐含的"symbol_meta = 可交易集"不再成立。
+    # 下面三条是**这次修正的正/负证据**（改回 `count(*)` ⇒ ⑧ 立刻红）。
+    N_TR, N_SE = 7, 3
+
+    def _mk_c16_status(*, settle_has_data=False, drop_trading=0, no_status_col=False):
+        """造 10 只（7 TRADING + 3 SETTLING）的小库：TRADING 铺满 bar，退市标的默认**没有** bar。"""
+        c = _dd16.connect()
+        if no_status_col:
+            c.execute("CREATE TABLE symbol_meta (symbol VARCHAR, onboard_date TIMESTAMP)")
+        else:
+            c.execute("CREATE TABLE symbol_meta (symbol VARCHAR, onboard_date TIMESTAMP, "
+                      "status VARCHAR)")
+        c.execute("CREATE TABLE kline (symbol VARCHAR, freq VARCHAR, ts TIMESTAMP)")
+        for t, col in STATS:
+            c.execute(f"CREATE TABLE {t} (symbol VARCHAR, {col} TIMESTAMP)")
+        today = _d16.datetime.now(_d16.timezone.utc).date()
+        tr = [f"T{i}USDT" for i in range(N_TR)]
+        se = [f"X{i}USDT" for i in range(N_SE)]
+        if no_status_col:
+            c.executemany("INSERT INTO symbol_meta VALUES (?, NULL)", [(s,) for s in tr + se])
+        else:
+            c.executemany("INSERT INTO symbol_meta VALUES (?, NULL, ?)",
+                          [(s, "TRADING") for s in tr] + [(s, "SETTLING") for s in se])
+        days = [today - _d16.timedelta(days=i) for i in range(1, N_DAYS + 1)]
+        have = tr + (se if settle_has_data else [])
+        st = ",".join(f"('{s}')" for s in have)
+        ds = ",".join(f"(DATE '{d}')" for d in days)
+        fq = ",".join(f"('{f}')" for f in FREQS)
+        c.execute(f"INSERT INTO kline SELECT s.sym, f.freq, CAST(d.d AS TIMESTAMP) "
+                  f"FROM (VALUES {st}) s(sym), (VALUES {fq}) f(freq), (VALUES {ds}) d(d)")
+        for t, _col in STATS:
+            c.execute(f"INSERT INTO {t} SELECT s.sym, CAST(d.d AS TIMESTAMP) "
+                      f"FROM (VALUES {st}) s(sym), (VALUES {ds}) d(d)")
+        if drop_trading:                       # 让 N 只 TRADING 标的**整段没有 bar**
+            gone = ",".join(f"'{s}'" for s in tr[:drop_trading])
+            c.execute(f"DELETE FROM kline WHERE symbol IN ({gone})")
+            for t, _col in STATS:
+                c.execute(f"DELETE FROM {t} WHERE symbol IN ({gone})")
+        return c, today
+
+    # ⑧ **正向证据**：退市标的（SETTLING）**没有**近 7 天 bar 不该判缺 ——
+    #    分母=7（TRADING）⇒ 7/7=100% PASS；改回 `count(*)`=10 ⇒ 7/10=70% ⇒ 假红。
+    c, today = _mk_c16_status()
+    ok8 = _run16(c, grace_until="2026-01-01")
+    cases.append(("C16⑧ 🔴 分母 = `status='TRADING'`：退市标的(SETTLING)**没有**近 7 天 bar "
+                  "**不判缺**（改回 `count(*)` ⇒ 7/10=70% ⇒ 本条红）",
+                  ok8["status"] == "PASS" and "可交易标的 7 只" in ok8["detail"],
+                  f"{ok8['status']}｜{ok8['detail'][:150]}"))
+    c.close()
+
+    # ⑨ **负向证据**：`status='TRADING'` 但**整段没数据** ⇒ 必须判缺（修正不许漏抓真缺）
+    c, today = _mk_c16_status(drop_trading=1)      # 6/7 = 86% < 90%
+    bad9 = _run16(c, grace_until="2026-01-01")
+    cases.append(("C16⑨ 🔴 `status='TRADING'` 但某只**整段没有 bar** ⇒ 必须判缺"
+                  "（6/7=86% < 90%，点名 kline 等；修正后不许漏抓）",
+                  bad9["status"] == "FAIL" and "86%" in bad9["detail"]
+                  and "kline" in bad9["detail"],
+                  f"{bad9['status']}｜{bad9['detail'][:150]}"))
+    c.close()
+
+    # ⑩ 退市标的**有**数据也不影响判定（多算进分子只会更宽松；今天实测 0 例，见 C16 长注释）
+    c, today = _mk_c16_status(settle_has_data=True)
+    ok10 = _run16(c, grace_until="2026-01-01")
+    cases.append(("C16⑩ 退市标的**有** bar 时照数（分母仍是 7 ⇒ 10/7 不负向），"
+                  "且判词与 ⑧ 同口径",
+                  ok10["status"] == "PASS" and "可交易标的 7 只" in ok10["detail"],
+                  f"{ok10['status']}｜{ok10['detail'][:130]}"))
+    c.close()
+
+    # ⑪ 没有 status 列（旧库/夹具）⇒ 退回全表**且必须在判词里点名**（可见的降级，不是静默换口径）
+    c, today = _mk_c16_status(no_status_col=True)
+    ok11 = _run16(c, grace_until="2026-01-01")
+    cases.append(("C16⑪ 旧库无 `status` 列 ⇒ 退回旧口径但**判词点名**「无 status 列」"
+                  "（静默换口径 = 下一个人无从判断分母是什么）",
+                  "无 status 列" in ok11["detail"] and ok11["status"] in ("PASS", "WARN",
+                                                                         "FAIL"),
+                  f"{ok11['status']}｜{ok11['detail'][:130]}"))
     c.close()
     return cases
 
@@ -6072,6 +6459,8 @@ def selftest() -> int:
         ("C10 纯函数：空输入 ⇒ WARN（不是 PASS —— 判不了就别说过关）",
          mark_usable_stats([])["status"] == "WARN", "vacuous"),
     ]
+    # C10 归因列（2026-11-10，数据侧三件套 ①）：源侧缺 / 待补 / 未知 三分支 + 真读原始层 + 起点同值。
+    cases += _selftest_c10_attrib_cases()
 
     # ── 2026-10-21（老板批准的三个口径）各配一条能变红的回归 ─────────────────────────
     import json as _json
