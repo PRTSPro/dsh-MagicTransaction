@@ -263,9 +263,17 @@ def main() -> int:
         # 端到端**数值不变量**：末值权益必须能被「现金 + 净持仓 × 末根收盘」**独立重算**。
         # 审查指出「端到端只断非零/非空」是四个真 bug 长期全绿的机制之一 ——
         # 所以这里断的是**数值关系**，不是"有没有产出"。
-        # 推导（1 倍杠杆）：equity = cash + Σ(margin + unrealized)
-        #                = cash + size×entry + dir×size×(mark − entry) = cash + dir×size×mark
-        # 净持仓由产物 trades 独立重算（不读引擎内部状态）。
+        #
+        # 🔴 **2026-11-10 B7（逐仓语义）把这条恒等式改了，必须知道**：
+        # 旧推导（1 倍杠杆，资金费从 `cash` 扣）：
+        #     equity = cash + Σ(margin + unrealized) = cash + dir×size×mark      （margin 只含初始保证金）
+        # 新推导（B7 起资金费**从逐仓保证金里扣**，`cash` 不动）：
+        #     margin_i = size_i×entry_i − funding_i
+        #     equity  = cash + Σ(dir×size×mark) − Σ funding_i = cash + dir×size×mark − paid
+        # ⇒ 重算必须**减去累计资金费**。两条断言都留着：
+        #   ① 新恒等式（严判据，rel ≤ 1e-6）；
+        #   ② 旧式与新式的差**恰好等于 paid** —— 这条是"B7 语义还在不在"的反向指纹：
+        #      若有人把资金费改回从 cash 扣，② 会立刻红（差变 0）。
         tr = e_fix.get("trades", [])
         size = sum(t["size"] if t["side"] == "buy" else -t["size"] for t in tr)
         cash = e_fix["stats"]["cash_final"]
@@ -274,10 +282,17 @@ def main() -> int:
             f"SELECT close FROM read_parquet('{bars}') ORDER BY time DESC LIMIT 1"
         ).fetchone()[0]
         con.close()
-        recon = cash + size * last_close
+        recon_old = cash + size * last_close          # B7 之前的写法（资金费在 cash 里）
+        recon = recon_old - paid                      # B7 之后（资金费在逐仓保证金里）
         rel = abs(recon - eq_fix) / max(abs(eq_fix), 1e-12)
-        ok(f"🔴 末值权益可由「现金 + 净持仓×末根收盘」独立重算（相对误差 {rel:.2e}）",
-           rel <= 1e-6, f"重算={recon:,.4f} 引擎报={eq_fix:,.4f} 末根收盘={last_close}")
+        ok(f"🔴 末值权益可由「现金 + 净持仓×末根收盘 − 累计资金费」独立重算（相对误差 {rel:.2e}）",
+           rel <= 1e-6, f"重算={recon:,.4f} 引擎报={eq_fix:,.4f} 末根收盘={last_close} paid={paid:,.4f}")
+        if paid > 0:
+            gap = (recon_old - eq_fix)
+            ok(f"🔴 旧式与引擎的差 == 累计资金费（{gap:,.4f} vs paid {paid:,.4f}）"
+               f"—— 资金费确实扣在逐仓保证金里、没从 cash 再扣一次",
+               abs(gap - paid) <= max(abs(paid) * 1e-6, 1e-6),
+               f"gap={gap:,.6f} paid={paid:,.6f}")
         print(f"       末值 equity={eq_fix:,.2f}  cash={cash:,.2f}  "
               f"net_size={size:.6f}  资金费={paid:,.2f}")
         if cash < 0:
