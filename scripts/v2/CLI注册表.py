@@ -165,6 +165,10 @@ _PY: list[dict] = [
     #    判据交给门禁「CLI 注册表」域（F11 双向一致）逐条核。
     dict(domain="qc", verb="加密口径代数", kind="py", entry="scripts/v2/质检/加密口径代数.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密口径世代判据（PLAN §4 B0）：扫 1,977 个 metrics.json 把 costs 组合映射到世代；未登记组合 / 与 NOTES 声明不一致 ⇒ 红；5 例自证恒跑"),
     dict(domain="qc", verb="加密文档断言", kind="py", entry="scripts/v2/质检/加密文档断言.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密域文档断言台账判据（PLAN §4 B0b）：逐项 proof（grep≥N / 必须已消失 / 命令 rc=0）+ 错句还在=红；5 例自证恒跑"),
+    # 🔴 2026-11-10（lead 派单）：**加密账本新鲜度** —— 门禁域载体（「稳定」的依据 = 被 `质检\门禁.py` 引用）。
+    #    判据本体**不在这里**：唯一实现 = `scripts/v2/落地/加密事实层.py --check-daysource`（`1bbff1a`）；
+    #    本脚本只做包装（起子进程 → 转信封）+ 自证（红/绿/fail-closed 五例）⇒ `writes=False`。
+    dict(domain="qc", verb="加密账本新鲜度", kind="py", entry="scripts/v2/质检/加密账本新鲜度.py", stability="稳定", writes=False, machine=True, dry=False, doc="加密账本新鲜度：`day_source.emitted_at` ≥ `source_conflicts.generated_at`（缺值一律红，fail-closed）；口径唯一实现 = 落地\\加密事实层.py --check-daysource；自证 5 例恒跑"),
     # 🔴 2026-11-10（**lead 扩权**：B6 队友本轮没有 CLI 注册表写权，由本轮代登记）：
     #    **加密元数据新鲜度** = B6（PLAN §4-B6）的判据载体 —— 仓内真值快照
     #    `scripts\v2\元数据\crypto\*.json` 的过期判据（>90 天 WARN / >180 天 FAIL；

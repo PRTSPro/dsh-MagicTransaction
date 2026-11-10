@@ -369,6 +369,22 @@ GATES = [
      "F1 目录/列契约（含契约漂移 AST 对拍）· F2 天数连续（期望清单定版 + 心跳区分『填充中/填坏了』）· "
      "F3 `_meta` 齐备 + rebuildable↔source_kind + rows==文件行数 · F4 指纹可复算 · "
      "**F0 判据自检 12 例恒跑**（离线，实测 ≈3s）", True),
+    # 🔴 2026-11-10 新增（lead 派单）：**加密账本新鲜度** —— `day_source` 是不是比
+    #    `source_conflicts` 旧了（判据实现 = 落地\加密事实层.py --check-daysource，commit 1bbff1a）。
+    #
+    # 为什么要成域（同族病第五例："脚本写了、没人跑"）：那条 `--check-daysource` 之前
+    #    **不在任何门禁里** ⇒ 判据存在但不生效。现场实测（2026-11-10）：`day_source` 写于 17:29、
+    #    冲突账本 21:17 才更新 ⇒ **27 个单元停在默认归类 `source_never_had`**（其中 19 个其实是
+    #    `raw_half_shard`），而"陈旧"这件事**没有任何判据在看**。
+    # 判什么：`day_source.emitted_at`（这本账的产出时刻）**必须 ≥** `source_conflicts.generated_at`；
+    #    **缺值一律判红**（老文件没有该列 / 冲突账本读不到 ⇒ 无法证明"不陈旧"，fail-closed）。
+    # 载体（本域只做包装，**不复制判据**）：`质检\加密账本新鲜度.py` 起子进程跑那一条命令
+    #    ⇒ 门禁红就是它红，两边不会分叉；红法 = 换成无 `emitted_at` 列的老快照 ⇒ 必红（自检 A/C/D/E 四例）。
+    ("加密账本新鲜度", [str(ROOT / "scripts" / "v2" / "质检" / "加密账本新鲜度.py"), "--json"],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "`day_source.emitted_at` ≥ `source_conflicts.generated_at`（账本产出必须晚于它所依据的冲突账本）；"
+     "缺值一律红（fail-closed）· 口径唯一实现 = `落地\\加密事实层.py --check-daysource` · "
+     "**自证 5 例恒跑**（红/绿/缺列/缺键/缺文件）", True),
     # 🔴 2026-11-10 新增（加密域重构 PLAN §4 **B0**）：**口径世代** —— 把「改口径 = 换代号 =
     #    跨代不可比」做成能红的断言。
     #
@@ -1556,7 +1572,10 @@ DOMAIN_CLASS: dict[str, str] = {
     "加密口径代数": "code",
     # ── data（21）
     "数据层质检 T1~T10": "data", "待处理日全集": "data", "池库体检": "data", "加密域质检": "data", "加密重建对拍": "data",
-    "加密事实层": "data", "公告域质检": "data", "研报域质检": "data", "期货域质检": "data", "日志域质检": "data", "数据层健康检查": "data",
+    "加密事实层": "data",
+    # 2026-11-10：判**数据层账本的新鲜度**（读 parquet + json，秒级）⇒ data 类：
+    # `--full` / `--affect` / `--only` 都跑；`--sec`/`--dev` 不跑（它不判代码/结构）。
+    "加密账本新鲜度": "data", "公告域质检": "data", "研报域质检": "data", "期货域质检": "data", "日志域质检": "data", "数据层健康检查": "data",
     "财务质检（PIT 事件表）": "data", "ETF 域质检": "data", "内容指纹": "data", "知识库域": "data", "东财域质检": "data",
     "原始层质检": "data", "数据量级合理性（真跑档）": "data", "复盘域": "data", "业务层重建": "data", "财务可重建性": "data",
     # ── external（5）
@@ -1936,6 +1955,10 @@ DOMAIN_INPUTS: dict = {
                 ".agents/skills/crypto-cli/references/表结构与引擎口径.md",
                 ".agents/docs/加密域数据源与完整性.md"],
     "加密事实层": ["scripts/v2/落地/加密事实层.py", f"{_F}/crypto"],
+    # 2026-11-10：判据本体在 `落地\加密事实层.py`（`--check-daysource`）；数据面 = 那个 `_state`
+    # 目录里的 `day_source.parquet` + `source_conflicts.json` ⇒ 任一处变都必须命中本域。
+    "加密账本新鲜度": ["scripts/v2/质检/加密账本新鲜度.py", "scripts/v2/落地/加密事实层.py",
+                     f"{_F}/crypto/_state"],
     "加密重建对拍": ["scripts/v2/落地/加密重建.py", f"{_E}/ducklake_crypto_v2"],
     "原始层质检": ["scripts/v2/原始层*.py", _D],
     # 🔴 2026-11-05：`公告规则.py` 是**共用规则源**（`公告日更.py` / `公告事件派生.py` /

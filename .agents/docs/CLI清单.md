@@ -123,13 +123,14 @@
 | qc | 稳定 | `scripts/v2/质检/制品新鲜度.py` | `%PY% scripts\v2\质检\制品新鲜度.py` | argparse | — | — | ✓ | ✓ | 制品新鲜度门禁：release 二进制必须比它依赖的源码新。 |
 | qc | 稳定 | `scripts/v2/质检/加密事实层自愈.py` | `%PY% scripts\v2\质检\加密事实层自愈.py` | guard | W | — | ✓ | ✓ | 加密「事实层落后」自愈 —— 把 C3 归因出的 `fact_stale` 自动重做并重载。 |
 | qc | 稳定 | `scripts/v2/质检/加密事实层质检.py` | `%PY% scripts\v2\质检\加密事实层质检.py` | argparse | — | — | ✓ | ✓ | 加密事实层质检（`fact\crypto`，2026-10-28，门禁域「加密事实层」） |
-| — | — | `scripts/v2/质检/加密元数据新鲜度.py` | `%PY% scripts\v2\质检\加密元数据新鲜度.py` | argparse | — | — | ✓ | ✓ | 加密元数据新鲜度 —— 仓内**交易所真值快照**的过期判据（B6 · PLAN §4-B6，2 |
+| qc | 工作台 | `scripts/v2/质检/加密元数据新鲜度.py` | `%PY% scripts\v2\质检\加密元数据新鲜度.py` | argparse | — | — | ✓ | ✓ | 加密元数据新鲜度 —— 仓内**交易所真值快照**的过期判据（B6 · PLAN §4-B6，2 |
 | qc | 稳定 | `scripts/v2/质检/加密取数回归.py` | `%PY% scripts\v2\质检\加密取数回归.py` | guard | — | — | ✓ | ✓ | 加密取数回归 —— 2026-10-20「脚本升级」三条验收判据的机械版（**离线、可判红**） |
 | qc | 稳定 | `scripts/v2/质检/加密口径代数.py` | `%PY% scripts\v2\质检\加密口径代数.py` | guard | — | — | ✓ | ✓ | 加密口径代数 —— 「改口径 = 换代号 = 跨代不可比」的机器判据（加密域重构 PLAN §4 |
 | qc | 工作台 | `scripts/v2/质检/加密口径对拍.py` | `%PY% scripts\v2\质检\加密口径对拍.py` | guard | — | — | ✓ | ✓ | 加密市场规则口径 oracle + Rust 金标生成器（2026-10-02，加密支持 阶段  |
 | qc | 稳定 | `scripts/v2/质检/加密文档断言.py` | `%PY% scripts\v2\质检\加密文档断言.py` | guard | — | — | ✓ | ✓ | 加密域文档断言 —— 把「文档说'尚未修'、代码其实早修好了」这类**过期断言**变成能红的判据 |
 | qc | 稳定 | `scripts/v2/质检/加密生产就绪验收.py` | `%PY% scripts\v2\质检\加密生产就绪验收.py` | guard | — | — | ✓ | ✓ | 加密域**生产就绪验收**（一条命令跑完全部判据，出判决）。 |
 | qc | 稳定 | `scripts/v2/质检/加密覆盖自愈.py` | `%PY% scripts\v2\质检\加密覆盖自愈.py` | guard | W | ✓ | ✓ | ✓ | 加密**覆盖缺口自愈**：找「某天某档只覆盖了部分标的」的日子，把原始层补齐。 |
+| qc | 稳定 | `scripts/v2/质检/加密账本新鲜度.py` | `%PY% scripts\v2\质检\加密账本新鲜度.py` | literal | — | — | ✓ | ✓ | 加密账本新鲜度 —— **`day_source` 是不是比 `source_conflicts |
 | qc | 稳定 | `scripts/v2/质检/加密质检.py` | `%PY% scripts\v2\质检\加密质检.py` | guard | — | — | ✓ | ✓ | 加密域质检（ducklake_crypto_v2，2026-10-02 新增；2026-10-2 |
 | qc | 稳定 | `scripts/v2/质检/加密重建对拍.py` | `%PY% scripts\v2\质检\加密重建对拍.py` | literal | — | — | ✓ | ✓ | 门禁「加密重建对拍」域的载体（2026-10-28，第 93 个域，lead 点名）。 |
 | qc | 稳定 | `scripts/v2/质检/原始层开关一致性.py` | `%PY% scripts\v2\质检\原始层开关一致性.py` | argparse | W | — | ✓ | ✓ | 原始层开关一致性（`ADATA_RAW_LAYER`）—— **只问谓词，不落盘**。 |
