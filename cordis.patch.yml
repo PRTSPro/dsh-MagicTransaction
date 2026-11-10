@@ -15,15 +15,22 @@
 #   tool-cordis                       ✅     ✗      ✗       插件/composition 作者-验证循环（开发独有）
 #   skill-filesystem.customSkillDirs  ✅     ✗      ✗       挂"预设作者"技能（开发独有）
 #   tool-plugin-manager               ✅开   ⛔禁   —       **装/卸 bundle ＝改预设的能力闸门**
+#   tool-plugin-market                ✅开   ⛔禁   —       自定义插件索引（0.2.2 新增；官方 cordis/ptc 同款条件）
 #   workflow-ptc + tool-workflow      ✅开   ⛔禁   —       多路并行编排（deep-review 的并发 lane）
-#   delegation 整组(subagent/编排/ralph) ✅   ✅     —       幕僚**不能拉子代理**（只能派 dev/prod 队友）
+#   delegation 整组(subagent/编排)    ✅     ✅     —       幕僚**不能拉子代理**（只能派 dev/prod 队友）
 #   planning(plan-mode)               ✅     ✅     —       幕僚不做实现计划（拆解是队友的活）
 #   command-goal / tool-goal          ✅     ✅     —       幕僚单点需求，不需要 goal
-#   tool-presentation(mode:ptc)       ✗      ✅     —       长 CLI 输出压缩（生产读大量 JSON/表格）
+#   tool-executor-ptc                 ✗      ✅     —       PTC 工具执行（长 CLI 输出压缩；0.2.2 起
+#                                                            原 tool-presentation 已废弃，直接用 executor）
 #   tool-fs **只读**(write/edit=false) ✗     ✗      ✅      幕僚"不做具体工作"靠**能力面**保证
-#   其余 18 行（pwsh/fs-search/jobs/skill/schedule/compaction/ask-user/todo/web/present）三个预设逐字相同
-#   ⚠️ staff 共 18 行（= prod 34 − 16 行差）；Agent team 工具（spawn_teammate 等）**不在本 bundle**，
+#   上表未列的其余行（time-context/agent-instructions/pwsh/fs-search/jobs/skill/schedule/
+#   compaction/ask-user/todo/web/present）三个预设逐字相同
+#   ⚠️ staff 共 19 行（= prod 32 − 13 行差）；Agent team 工具（spawn_teammate 等）**不在本 bundle**，
 #      由 profile 级 @deepseek-ai/dsh-experimental-agent-team-profile 提供 ⇒ 三个预设一视同仁。
+#   📌 2026-11-10 DSH 0.2.2-rc.1 升级重同步：行集对齐**新版原生 cordis/ptc 预设**（各 32 行）——
+#      删除旧版遗留（tool-subagent-list-agents / -codex / -claude-code / tool-ralph / backgroundMode），
+#      补 time-context（此前三条预设一直漏挂 ⇒ 会话拿不到"当前日期"）、tool-plugin-market；
+#      prod 的 tool-presentation(mode:ptc) 换成 0.2.2 官方 tool-executor-ptc。
 #
 # ⚠️ 实测事实（2026-10-12 起，勿凭直觉）：
 #   ① bundle 源码目录**不可挪删** —— profile 侧是 junction（`link:...`）不是拷贝；
@@ -39,6 +46,10 @@
 #   ⑥ 2026-11-02 实测：本 profile 有 HMR（include:hmr active），改本文件后 **不必重启 DSH** ——
 #      `plugin_manager set_bundle(@local/dsh-modes-preset) false→true` 显式触发一次 reconcile
 #      （会重读 bundle 层）；真判据仍是开新会话/新队友。
+#   ⑦ 2026-11-10 DSH 升级 0.2.2-rc.1 的教训：**旧行/旧键会静默失效**（子路径导出删除、
+#      Config 键改名、插件标废弃都不报错）⇒ 升级后必须把本文件与原生的
+#      `dsh-web-app/presets/{cordis,ptc}.patch.yml` 逐行 diff（方法见 `.agents\docs\DSH升级与适配.md`），
+#      再跑 预设体检.py + 真重载 + 新开会话/新队友核人格。
 
 - insert:
     # ═══════════════════════════════════════════════════════════════════
@@ -184,6 +195,9 @@
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
               maxBytes: 131072
+          # DSH 0.2.2 原生预设标配：把当前日期/时区注入提示词（此前三条预设都漏挂）
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
           - id: tool-bash
             name: '@deepseek-ai/dsh-tool-bash'
             disabled: !!js process.platform === 'win32'
@@ -278,37 +292,19 @@
             config:
               - id: tool-subagent-control
                 name: '@deepseek-ai/dsh-tool-subagent-control'
-              - id: tool-subagent-list-agents
-                name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
               - id: tool-subagent
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
                   provider: spawn
                   toolName: subagent
-                  modelSelectionSettings: true
-                  backgroundMode: continuable
+                  # DSH 0.2.2：backgroundMode 已从 Config 移除；改用官方 cordis/ptc 的模型选择两键
+                  modelSelection: true
+                  modelDiscovery: true
               - id: tool-subagent-fork
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
                   provider: fork
                   toolName: subagent_fork
-                  backgroundMode: continuable
-              - id: tool-subagent-codex
-                name: '@deepseek-ai/dsh-tool-subagent'
-                disabled: true
-                config:
-                  provider: codex
-                  toolName: subagent_codex
-                  backgroundMode: one-shot
-                  maxDepth: provider-managed
-              - id: tool-subagent-claude-code
-                name: '@deepseek-ai/dsh-tool-subagent'
-                disabled: true
-                config:
-                  provider: claude-code
-                  toolName: subagent_claude_code
-                  backgroundMode: one-shot
-                  maxDepth: provider-managed
               # ★ 开发模式独有：多路并行编排（deep-review 的并发 lane）
               - id: workflow-ptc
                 name: '@deepseek-ai/dsh-workflow-ptc'
@@ -316,12 +312,6 @@
                   provider: spawn
               - id: tool-workflow
                 name: '@deepseek-ai/dsh-tool-workflow'
-              - id: tool-ralph
-                name: '@deepseek-ai/dsh-tool-ralph'
-                disabled: true
-                config:
-                  subagentProvider: spawn
-                  maxRounds: 64
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-todo
@@ -338,6 +328,10 @@
           # ★ 开发模式独有：装/卸 bundle —— **改自身与生产预设的能力闸门**
           - id: tool-plugin-manager
             name: '@deepseek-ai/dsh-plugin-manager/tools'
+          # DSH 0.2.2 新增：自定义插件索引的模型侧工具（官方 cordis 同款 profileContext 条件）
+          - id: tool-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
+            disabled: !!js "!ctx.get('profileContext')"
 
     # ═══════════════════════════════════════════════════════════════════
     # ② 生产模式 —— 对**老板的投资结果**负责
@@ -470,6 +464,9 @@
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
               maxBytes: 131072
+          # DSH 0.2.2 原生预设标配：把当前日期/时区注入提示词（此前三条预设都漏挂）
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
           - id: tool-bash
             name: '@deepseek-ai/dsh-tool-bash'
             disabled: !!js process.platform === 'win32'
@@ -547,37 +544,19 @@
             config:
               - id: tool-subagent-control
                 name: '@deepseek-ai/dsh-tool-subagent-control'
-              - id: tool-subagent-list-agents
-                name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
               - id: tool-subagent
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
                   provider: spawn
                   toolName: subagent
-                  modelSelectionSettings: true
-                  backgroundMode: continuable
+                  # DSH 0.2.2：backgroundMode 已从 Config 移除；改用官方 cordis/ptc 的模型选择两键
+                  modelSelection: true
+                  modelDiscovery: true
               - id: tool-subagent-fork
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
                   provider: fork
                   toolName: subagent_fork
-                  backgroundMode: continuable
-              - id: tool-subagent-codex
-                name: '@deepseek-ai/dsh-tool-subagent'
-                disabled: true
-                config:
-                  provider: codex
-                  toolName: subagent_codex
-                  backgroundMode: one-shot
-                  maxDepth: provider-managed
-              - id: tool-subagent-claude-code
-                name: '@deepseek-ai/dsh-tool-subagent'
-                disabled: true
-                config:
-                  provider: claude-code
-                  toolName: subagent_claude_code
-                  backgroundMode: one-shot
-                  maxDepth: provider-managed
               - id: workflow-ptc
                 name: '@deepseek-ai/dsh-workflow-ptc'
                 disabled: true
@@ -586,12 +565,6 @@
               - id: tool-workflow
                 name: '@deepseek-ai/dsh-tool-workflow'
                 disabled: true
-              - id: tool-ralph
-                name: '@deepseek-ai/dsh-tool-ralph'
-                disabled: true
-                config:
-                  subagentProvider: spawn
-                  maxRounds: 64
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-todo
@@ -605,14 +578,16 @@
               searchTimeoutMs: 60000
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
-          # ★ 生产模式独有：长 CLI 输出压缩（一次 status/门禁动辄上百行）
-          - id: tool-presentation
-            name: '@deepseek-ai/dsh-agent-tool-presentation'
-            config:
-              mode: ptc
+          # ★ 生产模式独有：PTC 工具执行（长 CLI 输出压缩；0.2.2 起 tool-presentation 废弃，直接用 executor）
+          - id: tool-executor-ptc
+            name: '@deepseek-ai/dsh-tool-executor-ptc'
           # ★ 生产模式**不给**装插件的能力（改预设只归开发模式）
           - id: tool-plugin-manager
             name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: true
+          # DSH 0.2.2 新增：自定义插件索引的模型侧工具（生产禁用；官方 ptc 同款）
+          - id: tool-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
             disabled: true
     # ═══════════════════════════════════════════════════════════════════
     # ③ 幕僚模式 —— 老板的唯一接口：沟通 / 派单 / 验收 / 汇报（2026-11-02 老板定）
@@ -798,6 +773,9 @@
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
               maxBytes: 131072
+          # DSH 0.2.2 原生预设标配：把当前日期/时区注入提示词（此前三条预设都漏挂）
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
           - id: tool-bash
             name: '@deepseek-ai/dsh-tool-bash'
             disabled: !!js process.platform === 'win32'
