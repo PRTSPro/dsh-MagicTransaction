@@ -10,7 +10,7 @@ r"""test_selfcheck_signals.py —— selfcheck 的**业务判据**回归（DEF-2
 | ① | C7「有信号未落单」按 **`gross>0`** 判（不是 `targets` 计数） | `_nonzero_targets()` 改回 `int(r['targets'])>0` ⇒ T2/T3 红 |
 | ② | C7 真有非零目标 + `placed=0` ⇒ **仍红** | 删掉 `bad.append(r)` 分支 ⇒ T2 红 |
 | ③ | C10「对账非空转」：`checked.orders/trades` 全 0 ⇒ **红** | `_check_reconcile_not_vacuous` 返回 True ⇒ V1/V2 红 |
-| ④ | C11「业务非空转」：**连续空决策点** 黄 ≥35 / 红 ≥73（1 点 = 1 根策略 bar）+ 独立硬判据「连续 3 轮 planned>0 但 placed==0」 | 把 `_check_not_idle` 改回旧 24h 口径 ⇒ I6 红；把红线放大到 75 点 ⇒ I2 红；删掉硬判据 ⇒ I10/I11 绿 ⇒ 红；把 `_at_target_only` 的排除去掉 ⇒ I12 红 |
+| ④ | C11「业务非空转」：**连续空决策点** 黄 ≥35 / 红 ≥73（**1 点 = 活跃策略的信号栅格**：`grid_hours=4` ⇒ 4h/点；执行 bar 只是盯市栅格）+ 独立硬判据「连续 3 轮 planned>0 但 placed==0」 | 点宽改回执行 bar ⇒ **A1/A2/A3 红**；把栅格一律当 4h ⇒ **B1/B2 红**；红线放大到 75 点 ⇒ A2 红；删掉硬判据 ⇒ I10 绿 ⇒ 红；恢复按 strategy 名过滤 ⇒ **A5 红** |
 | ⑤ | C1 心跳的 `last_age` 用**本地**时间（UTC 基准会让它恒负 ⇒ 永久绿） | 把 `datetime.now()` 改回 `datetime.now(timezone.utc)` ⇒ H2 红 |
 
 ## 为什么必须"空仓期绿、真故障红"两条同时钉
@@ -193,124 +193,171 @@ def _iso(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, tz=_tz.utc).strftime("%Y-%m-%dT%H:%M:%S")
 
 
-def t_c11() -> None:
-    """C11「业务非空转」= **连续空决策点**（老板 2026-11-10 签字：黄 35 / 红 73）。
+def _spec(*, grid_hours=None, bar_ms: int = 900_000, interval: str = "15m",
+          name: str = "t") -> dict:
+    """造一个"活跃策略 spec"：`params.grid_hours` = **信号栅格**（点宽）；`bar_ms` = 执行 bar。"""
+    return {"name": name, "interval": interval, "bar_ms": bar_ms,
+            "params": {} if grid_hours is None else {"grid_hours": grid_hours}}
 
-    变红方式（把哪行改回去）：
-      · `_idle_check` 改回旧「24h 窗内每轮 planned=0 且 gross 不变 ⇒ 红」⇒ **I6 红**
-        （4h 策略 24h 全空 = 6 点，旧口径判红、新口径绿 —— 这正是老板说的
-        「正常行情下三成时间天然是红的，不具备故障分辨力」）；
-      · 红线放大到 75 点 ⇒ I2 红；黄线放大到 37 点 ⇒ I5 红；
+
+def t_c11() -> None:
+    """C11「业务非空转」= **连续空决策点**，**1 点 = 活跃策略的信号栅格**（不是执行 bar）。
+
+    老板 2026-11-10 签字阈值 黄 35 / 红 73；点宽口径 2026-11-10 更正为「信号栅格」
+    （证据：`crypto_magic_r5e.py` §⑤ "信号栅格 = 4h，`bars=crypto:15m` 只是执行/盯市栅格"；
+    11-08 空窗基线 "15 个空决策点 ↔ ≈61.7h" ⇒ 1 点 ≈ 4h）。
+
+    变红方式（把哪行/哪个口径改回去）：
+      · 点宽从"信号栅格"改回"执行 bar" ⇒ **A1 红、A2 红、A3 红**（Lead 要求的 C）；
+      · 把 `grid_hours` 一律当 4h（不读 param）⇒ **B1/B2 红**（15m 栅格策略被误当 4h）；
+      · 红线放大到 75 点 ⇒ A2 红；黄线放大到 37 点 ⇒ I5 红；
       · 删掉「连续 N 轮 planned>0 但 placed==0」硬判据 ⇒ I10 变绿 ⇒ 红；
       · 把 `_at_target_only` 的排除去掉 ⇒ I12 红（健康稳态被误判）；
-      · 点数换算写死 15m（不按 bar_ms）⇒ I6 红。
+      · 恢复"按 strategy 名过滤" ⇒ **A5 红**（改名/换版会把空窗时钟清零）。
     """
-    print("\n== C11 业务非空转（连续空决策点口径，2026-11-10 改）==")
+    print("\n== C11 业务非空转（点宽 = 信号栅格，2026-11-10 口径更正）==")
     now = int(time.time() * 1000)
     m15, m4h = 900_000, 14_400_000
 
-    def series(points: int, *, bar_ms: int, **kw) -> list[dict]:
-        """造 `points + 1` 轮（每根 bar 一轮），使「最后一次业务动作 → now」正好 `points` 点。"""
-        return [_r(ts=_iso(now - i * bar_ms), **kw) for i in range(points + 1)]
+    def series(span_ms: int, *, step_ms: int = m15, **kw) -> list[dict]:
+        """从 now 往回铺 `span_ms` 的轮明细（每 `step_ms` 一轮）。"""
+        n = int(span_ms // step_ms)
+        return [_r(ts=_iso(now - i * step_ms), **kw) for i in range(n + 1)]
 
-    def verdict(points: int, *, bar_ms: int, **kw) -> dict:
-        return S._idle_check(_rounds(series(points, bar_ms=bar_ms, **kw)),
-                             now_ms=now, bar_ms=bar_ms)          # noqa: SLF001
+    def verdict(span_ms: int, *, spec: dict | None = None, step_ms: int = m15,
+                **kw) -> dict:
+        return S._idle_check(_rounds(series(span_ms, step_ms=step_ms, **kw)),  # noqa: SLF001
+                             now_ms=now, spec=spec or _spec())
 
-    # I1 15m × 96 点（= 24h 全空）⇒ 红（新口径同样能红：> 历史最长 72 点）
-    v = verdict(96, bar_ms=m15, gross=0.0)
-    ok("I1 15m 96 点全空 ⇒ 红", not v["ok"], v["detail"])
+    # ── A 组：4h 信号栅格 + 15m 执行 bar（= 线上 crypto_magic_r5e 的形状）──
+    sp4 = _spec(grid_hours=4, bar_ms=m15, interval="15m")
+
+    # A1 空 24 点（96h）⇒ **绿**（按执行 bar 折算会是 384 点 ⇒ 误判红）
+    v = verdict(96 * 3_600_000, spec=sp4, gross=0.0)
+    ok("A1 4h 栅格空 24 点（96h）⇒ 绿", v["ok"] and v["level"] == "ok", v)
+    ok("A1 点数 = 24", int(v["points"]) == 24, v["points"])
+
+    # A2 空 74 点（296h）⇒ **红**（超基线最长 72 点）
+    v = verdict(296 * 3_600_000, spec=sp4, gross=0.0)
+    ok("A2 4h 栅格空 74 点（296h）⇒ 红", not v["ok"], v["detail"])
+
+    # A3 叙述必须**自证点宽来源**（读的人要能看出不是按 15m 算的）
+    v = verdict(96 * 3_600_000, spec=sp4, gross=0.0)
+    ok("A3 叙述写明点宽 240 分钟/点", "240 分钟/点" in v["detail"], v["detail"])
+    ok("A3 叙述写明来源 grid_hours=4", "grid_hours=4" in v["detail"], v["detail"])
+    ok("A3 叙述同时标明执行 bar 15m", "执行 bar 15m" in v["detail"], v["detail"])
+
+    # A4 边界：正好 73 点（292h）⇒ 红；72 点（288h）⇒ 黄
+    v = verdict(292 * 3_600_000, spec=sp4)
+    ok("A4 4h 栅格 73 点（红线端点）⇒ 红", not v["ok"], v["detail"])
+    v = verdict(288 * 3_600_000, spec=sp4)
+    ok("A4 4h 栅格 72 点 ⇒ 黄（ok + level=warn）",
+       v["ok"] and v["level"] == "warn", v)
+
+    # A5 **不按 strategy 名过滤**：最后一次业务动作是上一版策略名（r5）也照算
+    #    （线上正是这种形状：r5e 自 11-09 起 0 动作，但全库最后一次动作是 11-06 的 r5 平仓单）
+    recs = series(296 * 3_600_000, gross=0.0)
+    recs[-1] = dict(recs[-1], strategy="crypto_magic_r5", planned=1, placed=1, gross=0.0)
+    for r in recs[:-1]:
+        r["strategy"] = "crypto_magic_r5e"
+    v = S._idle_check(_rounds(recs), now_ms=now, spec=sp4)           # noqa: SLF001
+    ok("A5 上一版策略名的业务动作照样重置时钟（空窗 74 点 ⇒ 红，不被改名清零）",
+       not v["ok"], v["detail"])
+
+    # ── B 组：15m 栅格策略**仍按 15m/点**（别把 A 的改法套成"所有策略都用 4h"）──
+    sp15 = _spec(grid_hours=0.25, bar_ms=m15, interval="15m")
+    v = verdict(8 * 3_600_000, spec=sp15, gross=0.0)
+    ok("B1 15m 栅格空 8h = 32 点 ⇒ 绿（未到黄线 35）", v["ok"] and v["level"] == "ok", v)
+    ok("B1 点数 = 32", int(v["points"]) == 32, v["points"])
+    v = verdict(96 * 3_600_000, spec=sp15, gross=0.0)
+    ok("B2 15m 栅格空 96h = 384 点 ⇒ 红（没被当成 4h）", not v["ok"], v["detail"])
+
+    # B3 没有 grid_hours 的策略 ⇒ **回落**执行 bar 宽度，并在叙述里写明回落
+    sp_none = _spec(grid_hours=None, bar_ms=m15, interval="15m")
+    v = verdict(96 * 3_600_000, spec=sp_none, gross=0.0)
+    ok("B3 无 grid_hours ⇒ 按执行 bar 折算（96h = 384 点 ⇒ 红）", not v["ok"], v["detail"])
+    ok("B3 叙述写明『回落执行 bar 宽度』", "回落执行 bar 宽度" in v["detail"], v["detail"])
+
+    # ── I 组：回落路径上的边界与行为（与上一版数值逐位一致，防止口径改造顺手改坏别的）──
+    # I1 24h 全空（15m/点 = 96 点）⇒ 红
+    v = verdict(24 * 3_600_000, spec=sp_none, gross=0.0)
+    ok("I1 24h 全空（96 点）⇒ 红", not v["ok"], v["detail"])
     ok("I1 叙述给出点数与黄/红阈值", "96" in v["detail"] and "73" in v["detail"], v["detail"])
     ok("I1 叙述指出要查 EXEC / 目标解析 / 调度器",
        "ADATA_CRYPTO_EXEC" in v["detail"], v["detail"])
 
-    # I2 边界：正好 73 点 ⇒ 红（红线含端点）
-    v = verdict(73, bar_ms=m15)
-    ok("I2 15m 73 点（红线端点）⇒ 红", not v["ok"], v["detail"])
+    # I2 正好 73 点 ⇒ 红；I3 72 点 ⇒ 黄；I4 34 点 ⇒ 绿；I5 35 点 ⇒ 黄（全部走回落 15m/点）
+    ok("I2 73 点（红线端点）⇒ 红", not verdict(73 * m15, spec=sp_none)["ok"])
+    v = verdict(72 * m15, spec=sp_none)
+    ok("I3 72 点 ⇒ 黄", v["ok"] and v["level"] == "warn", v)
+    v = verdict(34 * m15, spec=sp_none)
+    ok("I4 34 点 ⇒ 绿", v["ok"] and v["level"] == "ok", v)
+    v = verdict(35 * m15, spec=sp_none)
+    ok("I5 35 点（黄线端点）⇒ 黄", v["ok"] and v["level"] == "warn", v)
 
-    # I3 边界：72 点 ⇒ 黄（历史最长 72，还没破纪录 ⇒ 预警不判死）
-    v = verdict(72, bar_ms=m15)
-    ok("I3 15m 72 点 ⇒ 黄（ok 但 level=warn）", v["ok"] and v["level"] == "warn", v)
-    ok("I3 叙述带「黄」字样", "黄" in v["detail"], v["detail"])
-
-    # I4 34 点（P95 内侧）⇒ 绿
-    v = verdict(34, bar_ms=m15)
-    ok("I4 15m 34 点（P95 内）⇒ 绿", v["ok"] and v["level"] == "ok", v)
-
-    # I5 边界：35 点（黄线含端点）⇒ 黄
-    v = verdict(35, bar_ms=m15)
-    ok("I5 15m 35 点（黄线端点）⇒ 黄", v["ok"] and v["level"] == "warn", v)
-
-    # 🔴 I6 **本次改造的靶心**：4h 策略 24h 全空 = 6 点 ⇒ 绿
-    #    （旧口径按 24h 窗判 ⇒ 红；老板 11-08 结论"正常行情下三成时间天然是红的"）
-    v = verdict(6, bar_ms=m4h)
-    ok("I6 4h 策略 24h 全空 = 6 点 ⇒ 绿（旧口径会判红 ← 病灶）",
+    # I6 执行 bar 本身是 4h、且没有 grid_hours ⇒ 按 4h/点算（回落 + 24h = 6 点 ⇒ 绿）
+    v = verdict(24 * 3_600_000, spec=_spec(grid_hours=None, bar_ms=m4h, interval="4h"))
+    ok("I6 无 grid_hours 且执行 bar=4h ⇒ 24h = 6 点 ⇒ 绿",
        v["ok"] and v["level"] == "ok", v)
-    ok("I6 叙述按 4h 折算（没写死 15m）", "240m" in v["detail"] or "4h" in v["detail"], v["detail"])
 
-    # I7 窗口内有业务动作（45 分钟前下过单）⇒ 绿
-    #    ⚠️ `series()` 是**从新到旧**排的（下标 0 = 现在）⇒ 45 分钟前 = 下标 3
-    recs = series(96, bar_ms=m15)
+    # I7 窗口内有业务动作（3 轮前下过单）⇒ 绿；I8 目标变过也算动作
+    recs = series(96 * m15, gross=0.0)
     recs[3] = _r(ts=recs[3]["ts"], gross=1.5, planned=3, placed=3)
-    v = S._idle_check(_rounds(recs), now_ms=now, bar_ms=m15)      # noqa: SLF001
+    v = S._idle_check(_rounds(recs), now_ms=now, spec=sp_none)       # noqa: SLF001
     ok("I7 窗口内有落单 ⇒ 绿（空窗只有 3 点）", v["ok"] and v["level"] == "ok", v)
-
-    # I8 目标变过（gross 变化）但没下单 ⇒ 业务动作（引擎在算，不是"死住"）
-    recs = series(96, bar_ms=m15)
+    recs = series(96 * m15, gross=0.0)
     recs[3] = _r(ts=recs[3]["ts"], gross=2.5, planned=0, placed=0)
-    v = S._idle_check(_rounds(recs), now_ms=now, bar_ms=m15)      # noqa: SLF001
+    v = S._idle_check(_rounds(recs), now_ms=now, spec=sp_none)       # noqa: SLF001
     ok("I8 目标变化过 ⇒ 算业务动作（空窗 3 点 ⇒ 绿）",
        v["ok"] and v["level"] == "ok", v)
 
     # I9 EXEC=off / dry 的轮次不算业务机会（既不算动作，也不算空转）
     recs = [_r(ts=_iso(now - i * m15), gross=0.0, exec_on=False, dry=True) for i in range(30)]
-    v = S._idle_check(_rounds(recs), now_ms=now, bar_ms=m15)      # noqa: SLF001
+    v = S._idle_check(_rounds(recs), now_ms=now, spec=sp_none)       # noqa: SLF001
     ok("I9 EXEC=off 的轮次不进空转窗口", v["ok"], v["detail"])
     ok("I9 叙述写明『观察窗不足』", "观察窗不足" in v["detail"], v["detail"])
 
-    # ── 独立硬判据：连续 N 轮「planned>0 但 placed==0」 ──
+    # ── 独立硬判据：连续 N 轮「planned>0 但 placed==0」（**按轮**算，与栅格无关）──
     def nofill(n: int, codes: dict, *, fail: int = 0) -> list[dict]:
         return [_r(ts=_iso(now - i * m15), gross=0.4, planned=2, placed=0,
                    rejected=sum(codes.values()), rejected_codes=dict(codes),
                    failed=fail) for i in range(n)]
 
     # I10 连续 3 轮「想下单却 0 落单」（被风控拒）⇒ 红，且报 code
-    #     ⚠️ 注意：这 3 轮都 `planned>0` ⇒ 空窗点数是 0（算"业务动作"）
-    #     ⇒ 只有硬判据能抓住它 —— 这就是"独立硬判据不被空窗口径放宽"的证据。
+    #     ⚠️ 这 3 轮都 `planned>0` ⇒ 空窗点数是 0（算"业务动作"）⇒ 只有硬判据能抓住
     v = S._idle_check(_rounds(nofill(3, {"DAILY_LOSS_HALT": 2})), now_ms=now,
-                      bar_ms=m15)                              # noqa: SLF001
+                      spec=sp4)                                   # noqa: SLF001
     ok("I10 连续 3 轮 planned>0 但 placed==0 ⇒ 红", not v["ok"], v["detail"])
     ok("I10 报出 rejected_codes", "DAILY_LOSS_HALT" in v["detail"], v["detail"])
 
     # I11 只连续 2 轮 ⇒ 不判红（阈值 3；单轮抖动/一次重试不该判死）
     v = S._idle_check(_rounds(nofill(2, {"GROSS_EXCEEDED": 1})), now_ms=now,
-                      bar_ms=m15)                              # noqa: SLF001
+                      spec=sp4)                                   # noqa: SLF001
     ok("I11 连续 2 轮 ⇒ 不因硬判据红", v["ok"], v["detail"])
 
     # I12 「已到目标」的合法拒单（差额 < 最小名义）⇒ 不算漏单（健康稳态不许常红）
     v = S._idle_check(_rounds(nofill(6, {"BELOW_MIN_NOTIONAL": 1})), now_ms=now,
-                      bar_ms=m15)                              # noqa: SLF001
+                      spec=sp4)                                   # noqa: SLF001
     ok("I12 连续 6 轮 BELOW_MIN_NOTIONAL（已到目标）⇒ 绿", v["ok"], v["detail"])
 
     # I13 failed>0 的轮次不算「已到目标」（有报错 ⇒ 不是"无需再动"）
     v = S._idle_check(_rounds(nofill(3, {"BELOW_MIN_NOTIONAL": 1}, fail=1)), now_ms=now,
-                      bar_ms=m15)                              # noqa: SLF001
+                      spec=sp4)                                   # noqa: SLF001
     ok("I13 拒单码是 at-target 但带 failed ⇒ 仍判红", not v["ok"], v["detail"])
 
     # I14 明细读不懂 ⇒ 红（判据缺失 ≠ 通过）
     d = Path(tempfile.mkdtemp())
     (d / "magic_rounds.jsonl").write_text("{不是 JSON\n", encoding="utf-8")
-    v = S._idle_check(d, now_ms=now, bar_ms=m15)                  # noqa: SLF001
+    v = S._idle_check(d, now_ms=now, spec=sp4)                        # noqa: SLF001
     ok("I14 明细读不懂 ⇒ 红（不许静默放过）", not v["ok"], v["detail"])
 
     # I15 `check()` 里 C11 带 `level` 字段（黄不改 rc，但必须看得见）
     import live_crypto.intraday as IN                            # noqa: PLC0415
 
-    d = _rounds(series(40, bar_ms=m15))
+    d = _rounds(series(35 * m15, gross=0.0))
     old_spec = IN.load_spec
     try:
-        IN.load_spec = lambda *a, **k: {"name": "t", "interval": "15m",
-                                        "bar_ms": m15, "mode": "target_weight"}
+        IN.load_spec = lambda *a, **k: _spec(grid_hours=None, bar_ms=m15)
         c11 = {c["id"]: c for c in S.check(d, now_ms=now)["checks"]}["C11"]
     finally:
         IN.load_spec = old_spec
