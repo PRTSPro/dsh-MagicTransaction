@@ -93,7 +93,7 @@ python -m live doctor --strategy X          # 上线前自检
 
 | 步 | 看什么 | 判据 |
 |:--|:--|:--|
-| ⓪ 先跑自检 | `docker exec adata-crypto python -m live_crypto.selfcheck` | **C1~C9 全绿再谈信号**；C9 红 = 窗口不够（引擎 fail-closed 不交易），C8 红 = 持仓掉出白名单（平不掉） |
+| ⓪ 先跑自检 | `docker exec adata-crypto python -m live_crypto.selfcheck` | **C1~C11 全绿再谈信号**；C9 红 = 窗口不够（引擎 fail-closed 不交易），C8 红 = 持仓掉出白名单（平不掉），**C11 黄/红 = 连续空决策点 35/73**（1 点 = 1 根 bar；2026-11-10 改口径，黄不改 rc） |
 | ① 在跑吗 | `docker logs --tail 20 adata-crypto \| grep -v 已处理` | 有 `=== <策略> 5m · bar <时间> ===` = 真在处理 bar |
 | ② 行情到位吗 | 同上 | `行情 40 只 · 39960 根（错误 0）` |
 | ③ bar 推进吗 | `cat /srv/adata/state/crypto/magic_last_bar`（magic）/ `intraday_last_bar`（intraday） | 每 5 分钟前进 |

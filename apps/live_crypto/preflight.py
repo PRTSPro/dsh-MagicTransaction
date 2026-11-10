@@ -47,8 +47,20 @@ POOL_WINDOW_DAYS = 20
 #: 正常时落后 **1~2 根**；一次容器重启（40s）就可能摸到 2 根 ⇒ 阈值定 2 会**误红**。
 #: 定 3 根 = 容忍一次重启/一次网络抖动，但仍能在 15 分钟内抓住真停摆（`ROUND_GAP_MAX_S` 同档）。
 MAX_BAR_LAG = 3
-#: 对账新鲜度上限（与 selfcheck C3 缺省同源）
-RECONCILE_STALE_S = 660.0
+#: P4 对账新鲜度上限的**下限/回落值** = **18 分钟**（老板 2026-11-10 09:3x 签字：「改成 18 分钟」）。
+#:
+#: 口径：**= 策略 bar 周期 + 3 分钟容差**，与 C2（`selfcheck.STALE_TOLERANCE_MS`）同口径；
+#: 实际判定走 `reconcile_stale_limit_s()`（按**活跃策略**折算，见该函数 docstring），
+#: 本常量是它的**下限**（也是取不到策略时的回落值）⇒ 15m 策略两边同为 **1080s**。
+#:
+#: 🔴 为什么 11 分钟（原值）是假红：magic 是 **15 分钟一个 bar**，而 `reconcile.json`
+#: 只在**完整轮**里写 ⇒ 对账/轮明细严格 15 分钟一条（2026-11-10 实测
+#: `00:02:39 / 00:17:31 / 00:32:34 / 00:47:08 / 01:02:04 / 01:17:06`）。
+#: ⇒ 11 分钟阈值在**健康状态**下每 15 分钟就有约 4 分钟为红（≈27%），
+#: 判据失去故障分辨力（"习惯性红 = 判据失效"）。18 分钟 = 一根 bar + 3 分钟容差。
+RECONCILE_STALE_S = 1080.0
+#: P4 的容差（毫秒）：**与 C2 同一个 3 分钟**（`selfcheck.STALE_TOLERANCE_MS`）
+RECONCILE_TOLERANCE_MS = 180_000
 #: 轮次账本文件名（`magic.run_round` 每轮 append 一行）
 MAGIC_ROUNDS_FILE = "magic_rounds.jsonl"
 #: 两轮之间允许的最大间隔（正常 5 分钟一根 bar；给 15 分钟容差）
@@ -77,6 +89,42 @@ def _warn(name: str, detail: str, **kw) -> dict:
     ⚠️ 与 `unknown` 的区别：`unknown` 是"我该判但判不了"；`warn` 是"这条本来就不该拦"。
     """
     return {"id": name, "state": "warn", "detail": detail, **kw}
+
+
+# ─────────────────────── 周期折算（P3/P4 共用，单一来源） ───────────────────────
+def active_bar_ms() -> tuple[int, str]:
+    """当前**活跃策略**的 bar 宽度（毫秒）+ 周期名；取不到 ⇒ `(BAR_MS, "5m")`。
+
+    🔴 **必须与引擎同源解析**（`intraday.load_spec(None)`：指针 > env > 内置缺省）——
+    否则 P3/P4 会按"另一支策略"的周期折算（2026-10-28 出现过 P6 报 env 那支、
+    P7 判指针那支的自相矛盾）。`load_spec` **在调用时查模块属性**，
+    所以测试里 `intraday.load_spec = …` 的桩对它生效（`test_preflight_p3_interval` 就这么打桩）。
+    """
+    try:
+        from .intraday import load_spec                          # noqa: PLC0415
+
+        spec = load_spec(None)
+        return int(spec.get("bar_ms") or BAR_MS), str(spec.get("interval") or "5m")
+    except Exception:                                            # noqa: BLE001
+        return BAR_MS, "5m"
+
+
+def reconcile_stale_limit_s() -> tuple[float, str]:
+    """P4 的新鲜度上限（秒）+ 口径说明：**= 活跃策略 bar + 3 分钟容差**。
+
+    * 15m 策略 ⇒ `900 + 180 = 1080s`（= 老板 2026-11-10 签字的值，与 C2 的 1080s 同口径）；
+    * 更短的周期（5m）⇒ **取下限** `RECONCILE_STALE_S`（1080s）；
+      （下限就是签字值本身：签的是"这条判据的阈值"，不是"给 5m 单独留 8 分钟"）
+    * 更长的周期（4h 等）⇒ 跟着放大（`4h + 3 分钟`）——
+      否则固定 18 分钟对 4h 策略**必然周期性假红**（P3/C2/C3 都踩过同一个坑）。
+    """
+    bar_ms, iv = active_bar_ms()
+    derived = (float(bar_ms) + float(RECONCILE_TOLERANCE_MS)) / 1000.0
+    mins = RECONCILE_TOLERANCE_MS // 60_000
+    if derived >= float(RECONCILE_STALE_S) - 1e-9:
+        return derived, f"{iv} bar + {mins} 分钟容差 = {derived / 60:g} 分钟"
+    return float(RECONCILE_STALE_S), (f"下限 {RECONCILE_STALE_S / 60:g} 分钟"
+                                      f"（{iv} bar + {mins} 分钟容差 = {derived / 60:g} 分钟 < 下限）")
 
 
 # ─────────────────────────── 逐项检查 ───────────────────────────
@@ -113,17 +161,9 @@ def check_bar_freshness(state: Path, now_ms: int) -> dict:
     按 5m 折算必然"落后 3 根以上" ⇒ **15m 策略的 P3 大多数时间是红的**（r5 实测：
     marker 12:30、墙钟 12:57 ⇒ 按 5m 算 5 根 > 3 ⇒ 判红，而引擎完全正常）。
     改法：按**当前活跃策略自己的周期**折算（`spec['bar_ms']`）；取不到 spec ⇒ 回落 5m
-    （5m 策略逐位不变 —— 有回归钉住）。
+    （5m 策略逐位不变 —— 有回归钉住）。折算实现收在 `active_bar_ms()`（P3/P4 共用一份）。
     """
-    bar_ms, iv_note = BAR_MS, "5m"
-    try:
-        from .intraday import load_spec                            # noqa: PLC0415
-
-        _spec = load_spec(None)
-        bar_ms = int(_spec.get("bar_ms") or BAR_MS)
-        iv_note = str(_spec.get("interval") or "5m")
-    except Exception:                                              # noqa: BLE001
-        pass
+    bar_ms, iv_note = active_bar_ms()
     f = state / "magic_last_bar"
     if not f.exists():
         return _bad("P3 bar 闸", f"{f} 不存在 ⇒ magic 一次都没跑过（或状态目录不对）")
@@ -152,6 +192,11 @@ def check_reconcile(state: Path) -> dict:
     * **账本文件缺失/坏 JSON/结构不对** ⇒ **fail-closed 全红**（绝不当"全接受"）。
 
     语义实现在 `live_core.health.sort_accepted_gaps()`（与 H5 共用，杜绝三处漂移）。
+
+    🔴 **2026-11-10（老板签字）**：新鲜度阈值 `RECONCILE_STALE_S` **11 分钟 → 18 分钟**。
+    口径 = **策略 bar 周期 + 3 分钟容差**（与 C2 的 1080s 同口径，实现见
+    `reconcile_stale_limit_s()`）。原值在**健康状态**下每 15 分钟就有 ~27% 时间假红
+    （对账严格 15 分钟一条），实证见常量处的注释。
     """
     f = state / "reconcile.json"
     if not f.exists():
@@ -185,12 +230,14 @@ def check_reconcile(state: Path) -> dict:
     except Exception:                                    # noqa: BLE001
         return _unknown("P4 对账", "内容正常，但拿不到新鲜度判据（live_core 不可导入）")
     age = reconcile_age_s(rec)
+    limit_s, limit_note = reconcile_stale_limit_s()
     if age is None:
         return _bad("P4 对账", f"缺 ts（ts={rec.get('ts')!r}）⇒ 无法判新鲜度")
-    if age > RECONCILE_STALE_S:
-        return _bad("P4 对账", f"对账**停更** {age / 60:.1f} 分钟 > {RECONCILE_STALE_S / 60:.0f} 分钟"
-                              f"（文件停在 ts={rec.get('ts')}）")
-    return _ok("P4 对账", f"零异常{gaps_note_txt}，{age / 60:.1f} 分钟前")
+    if age > limit_s:
+        return _bad("P4 对账", f"对账**停更** {age / 60:.1f} 分钟 > {limit_s / 60:g} 分钟"
+                              f"（上限口径：{limit_note}；文件停在 ts={rec.get('ts')}）")
+    return _ok("P4 对账", f"零异常{gaps_note_txt}，{age / 60:.1f} 分钟前"
+                          f"（上限 {limit_s / 60:g} 分钟 = {limit_note}）")
 
 
 def check_rounds(state: Path, now_ms: int) -> dict:

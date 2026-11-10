@@ -535,6 +535,65 @@ def test_margin_mode() -> None:
         chk("L6 快照过旧 ⇒ unknown（历史不冒充现在）", r["state"], "unknown")
 
 
+def test_p4_stale_threshold() -> None:
+    """P4 对账停更阈值 = **策略 bar + 3 分钟容差**（老板 2026-11-10 签字：11 分钟 → 18 分钟）。
+
+    背景（2026-11-10 实测）：magic 是 **15 分钟一个 bar**，`reconcile.json` 只在**完整轮**写
+    ⇒ 对账严格 15 分钟一条（`00:02:39 / 00:17:31 / 00:32:34 / 00:47:08 / 01:02:04 / 01:17:06`）。
+    11 分钟阈值下，**健康状态**每 15 分钟就有约 4 分钟为红（≈27%）⇒ 判据失去分辨力。
+
+    变红方式（把哪行改回去）：
+      · `RECONCILE_STALE_S` 改回 `660.0` ⇒ **B4b 红**（15m 策略 12 分钟龄是健康的）；
+      · 上限放到 20 分钟以上 ⇒ **B4c 红**（19 分钟龄必须红）；
+      · 上限写成死值 18 分钟（不按周期放大）⇒ **B4d 红**（4h 策略 1 小时龄被误判红）；
+      · 把口径说明里的"bar + 3 分钟"删掉 ⇒ **B4a 红**（口径必须能自证）。
+    """
+    import live_crypto.intraday as IN
+    import tempfile as _tf
+
+    print("=== M P4 对账停更阈值（15m bar + 3 分钟容差）===")
+    chk("M1 常量 = 1080s（18 分钟）", P.RECONCILE_STALE_S, 1080.0)
+
+    def p4(age_s: float, *, bar_ms: int, interval: str) -> dict:
+        old = IN.load_spec
+        try:
+            IN.load_spec = lambda *a, **k: {"name": "t", "interval": interval,
+                                            "bar_ms": bar_ms}      # noqa: ARG005
+            with _tf.TemporaryDirectory() as d:
+                return P.check_reconcile(mkstate(Path(d), rec_age_s=age_s))
+        finally:
+            IN.load_spec = old
+
+    m15, m5, m4h = 900_000, 300_000, 14_400_000
+
+    # B4b 15m 策略 · 对账 12 分钟龄 ⇒ **绿**（旧 11 分钟口径会判红 ← 病灶）
+    r = p4(12 * 60, bar_ms=m15, interval="15m")
+    chk("M2 15m 策略 12 分钟龄 ⇒ P4 绿（旧口径会判红）", r["state"], "ok")
+    chk("M3 叙述写明上限口径（bar + 3 分钟 = 18 分钟）",
+        ("18 分钟" in r["detail"]) and ("3 分钟容差" in r["detail"]), True)
+
+    # B4c 15m 策略 · 对账 19 分钟龄 ⇒ **红**（真停更照红：超过一根 bar + 容差）
+    r = p4(19 * 60, bar_ms=m15, interval="15m")
+    chk("M4 15m 策略 19 分钟龄 ⇒ P4 阻塞", r["state"], "blocked")
+
+    # 边界：17.9 分钟 ⇒ 绿
+    r = p4(int(17.9 * 60), bar_ms=m15, interval="15m")
+    chk("M5 15m 策略 17.9 分钟龄 ⇒ P4 绿（容差内）", r["state"], "ok")
+
+    # B4d 4h 策略 · 对账 1 小时龄 ⇒ 绿（**按周期放大**，否则非 15m 策略必然周期性假红）
+    r = p4(60 * 60, bar_ms=m4h, interval="4h")
+    chk("M6 4h 策略 1 小时龄 ⇒ P4 绿（上限跟着周期放大）", r["state"], "ok")
+    # 4h 策略真停更（5 小时）⇒ 照红
+    r = p4(5 * 3600, bar_ms=m4h, interval="4h")
+    chk("M7 4h 策略 5 小时龄 ⇒ P4 阻塞", r["state"], "blocked")
+
+    # 5m 策略：取下限 1080s（= 签字值本身，不给更短周期单独留更紧的窗）
+    r = p4(12 * 60, bar_ms=m5, interval="5m")
+    chk("M8 5m 策略 12 分钟龄 ⇒ P4 绿（下限 18 分钟）", r["state"], "ok")
+    r = p4(19 * 60, bar_ms=m5, interval="5m")
+    chk("M9 5m 策略 19 分钟龄 ⇒ P4 阻塞", r["state"], "blocked")
+
+
 def main() -> int:
     test_tradable()
     test_blockers()
@@ -548,6 +607,7 @@ def main() -> int:
     test_orders_today()
     test_cache_mismatch()
     test_margin_mode()
+    test_p4_stale_threshold()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 

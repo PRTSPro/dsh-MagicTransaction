@@ -24,7 +24,7 @@ r"""selfcheck.py —— 加密实盘的**运行体检**（一条命令回答"策
 | **C8 持仓在白名单外**（2026-10-27 加，**只报不拦**） | 最新持仓快照里 `amt≠0` 的标的是否都在 `<state>/liquidity.json` 的 narrowed 白名单内 | 标的掉出白名单 ⇒ **平仓单会被 R_SYMBOL 拒**（老板 2026-10-27 选"保持 fail-closed + 只报警"） |
 | **C9 bars 缓存覆盖**（2026-10-27 加；2026-10-28 按周期） | `bars_cache.stats()`：判据随**活跃策略周期**（5m/layer_event ⇒ 完整 4h 桶 ≥ 60；其它 ⇒ bar 根数 ≥ min_bars），且水位落后 ≤ 2 根本周期 bar | 窗口不够 ⇒ 策略 4h 腿口径失真（DEF-20261027-14，magic 引擎专用） |
 | **C10 对账非空转**（2026-11-01，DEF-20261031-06 ④） | 台账 `reconcile` 表最近 N 条的 `checked.orders/trades`：**全都为 0** ⇒ 红 | 对账在跑但**一条都没比过**（旧实现只比 openOrders，MARKET 单恒 0）⇒ "零异常"是假的 |
-| **C11 业务非空转**（2026-11-01，DEF-20261031-09 ②） | `magic_rounds.jsonl` 最近 `IDLE_H`（缺省 24h）内：`planned`/`placed` **全 0** 且 `gross` **一个值都没变** ⇒ 红 | 引擎每轮都在跑（C1/C2 绿）却 24h 零业务动作 ⇒ 要么 EXEC 被关、要么目标解析死住、要么调度器空转（判据不许永远绿） |
+| **C11 业务非空转**（2026-11-01，DEF-20261031-09 ②；**2026-11-10 老板签字改口径**） | `magic_rounds.jsonl` 里**连续空决策点**数（1 点 = 1 根策略 bar）：**黄 ≥ 35 / 红 ≥ 73**；另有一条**独立硬判据**：连续 `NOFILL_STREAK_N` 轮「`planned>0` 但 `placed==0`（且不是"已到目标"的合法拒单）」⇒ 直接红并报 `rejected_codes` | 引擎每轮都在跑（C1/C2 绿）却**连续空窗超过历史最长**（11-08 基线：一年 n=74 段，P95=34 / 最长 72）⇒ 要么 EXEC 被关、要么目标解析死住、要么调度器空转；后一条抓的是"信号堆住不下单" |
 
 退出码：`0` 全绿 / `1` 有红。`--json` 给 envelope。`--healthcheck` 给容器
 HEALTHCHECK / systemd 用的单行输出（rc 同义）—— 见 DEF-20261031-09 ③ 的驱动口径。
@@ -52,8 +52,31 @@ AT_TARGET_REJECT_CODES = ("BELOW_MIN_NOTIONAL", "QTY_UNQUANTIZABLE")
 HEARTBEAT_LIMIT_S = 90
 #: C10 回看多少条对账裁决（缺省 50 条 ≈ 5m 引擎 4 小时 / 15m 引擎 12 小时）
 RECONCILE_VACUOUS_LOOKBACK = 50
-#: C11 「业务空转」的时间窗（小时）。缺省 24h = 缺陷单 DEF-20261031-09 ② 的口径。
-IDLE_LIMIT_H = float(os.environ.get("ADATA_SELFCHECK_IDLE_H") or 24.0)
+#: C11「连续空决策点」的 **黄/红** 阈值（老板 2026-11-10 09:3x 签字：「改成 35/73 点」）。
+#:
+#: **1 个决策点 = 1 根策略 bar** —— 按**活跃策略自己的周期**换算（15m ⇒ 15 分钟/点、
+#: 4h ⇒ 4 小时/点），**不写死 15m**（旧口径写死 24 小时窗，等于假设了 5m/15m）。
+#:
+#: 依据 = 2026-11-08 空窗基线实测（最近一年 n=74 段，按决策点计）：
+#:   中位 **10** / P75 **18** / P90 **27** / P95 **34** / P99 **65** / 最长 **72**；
+#:   （换"无成交"口径则是 黄 25 / 红 71 —— 本判据取"无业务动作"口径，即上面那组数）
+#: ⇒ **黄 35** = P95（34）之外一格（"这一年里只有 5% 的空窗这么长"）；
+#:    **红 73** = 历史最长（72）+ 1（"这一年里从没出现过这么长的空窗"）。
+#: 原 24h 口径的病（老板 11-08 原话）：「该判据在正常行情下三成时间天然是红的，
+#: 不具备故障分辨力」—— 也就是"习惯性红 = 判据失效"（本仓反复踩的同一族缺陷）。
+IDLE_WARN_POINTS = float(os.environ.get("ADATA_SELFCHECK_IDLE_WARN") or 35.0)
+IDLE_RED_POINTS = float(os.environ.get("ADATA_SELFCHECK_IDLE_RED") or 73.0)
+#: C11 **独立硬判据**：连续 N 轮「`planned>0` 但 `placed==0`」⇒ 直接判红（报 `rejected_codes`）。
+#:
+#: 为什么单列一条（不许被上面的"空决策点"改造放宽）：`planned>0` 在"空决策点"口径里算
+#: **业务动作**（会重置空窗计数）⇒ 若只有空窗判据，"信号堆住不下单"会被算成"有动作"而永远绿。
+#: 这条防的正是这个：**"策略就是没信号"** 与 **"信号出了但一张没落地"** 是两件事。
+#: 缺省 3 轮（15m 策略 = 3 根 bar = 45 分钟）；单轮网络抖动/一次重试不算连续。
+#: 口径与 C7 互补：C7 看"最近 30 轮窗口里有没有漏落单"，本条看"**最近连续**几轮都漏"。
+NOFILL_STREAK_N = int(os.environ.get("ADATA_SELFCHECK_NOFILL_STREAK") or 3)
+#: C11 读多少轮明细（`magic_rounds.jsonl` 自身滚动保留 500 条 ≈ 5 天@15m；
+#: 读满即可 —— 73 点 @4h 策略 = 292 小时，也只需要 73 条轮明细）
+IDLE_LOOKBACK_ROUNDS = 2000
 #: C3 对账新鲜度阈值（DEF-20261027-18）：缺省 11 分钟 = 2 根 5m bar + 60s 余量
 #: （老板 2026-10-27 拍板的口径：对账死了要在个位数分钟内被发现，而不是等 14 天 soak）。
 #: 可用 `ADATA_RECONCILE_STALE_S` 覆盖（daily 引擎 15 分钟一轮，需要调大）。
@@ -113,8 +136,18 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     out: list[dict] = []
 
-    def add(cid: str, name: str, ok: bool, detail: str) -> None:
-        out.append({"id": cid, "name": name, "ok": bool(ok), "detail": detail})
+    def add(cid: str, name: str, ok: bool, detail: str,
+            level: str | None = None) -> None:
+        """追加一条判据。`level` 三档 `ok / warn(黄) / fail(红)`（2026-11-10 加）。
+
+        🔴 **黄不改 rc**（`ok` 仍为 True）：它是"值得人看一眼"的预警，不是故障
+        —— 否则 C11 黄线会把容器 healthcheck 打成 unhealthy，等于把预警做成停机。
+        但必须落进结果（`level` 字段）**并且**在叙述里带「⚠ 黄」，
+        否则"黄"就成了看不见的状态（本仓踩过"不适用=绿"的同族坑）。
+        """
+        lv = level or ("ok" if ok else "fail")
+        out.append({"id": cid, "name": name, "ok": bool(ok), "level": lv,
+                    "detail": detail})
 
     # ── C2 bar 新鲜（不依赖台账，最先查）──
     # 🔴 两种引擎的状态文件名不同（`intraday.py` = `intraday_last_bar`，
@@ -260,11 +293,12 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
     else:
         add("C9", "bars 缓存覆盖", True, "未启用 magic 引擎（无 magic_last_bar）⇒ 本判据不适用")
 
-    # ── C11 业务**非空转**（2026-11-01，DEF-20261031-09 ②）──
+    # ── C11 业务**非空转**（2026-11-01，DEF-20261031-09 ②；2026-11-10 改「连续空决策点」口径）──
     #    只读 `<state>/magic_rounds.jsonl`，不依赖台账 ⇒ 与 C7 同款放在台账分支之前。
     if (sd / "magic_rounds.jsonl").exists():
         try:
-            add("C11", "业务非空转", *_check_not_idle(sd, now_ms=now))
+            _c11 = _idle_check(sd, now_ms=now)                 # {"ok", "level", "detail"}
+            add("C11", "业务非空转", _c11["ok"], _c11["detail"], level=_c11["level"])
         except Exception as e:                            # noqa: BLE001
             add("C11", "业务非空转", False, f"无法判定：{type(e).__name__}: {str(e)[:80]}")
     else:
@@ -634,9 +668,38 @@ def _check_magic_positions(state_dir: Path, con, *, now_ms: int | None = None) -
                 f"bar {bar_ms / 60_000:.0f} 分钟 ⇒ 宽限 {MAGIC_LEG_GRACE_BARS} 根）")
 
 
-def _check_not_idle(state_dir: Path, *, now_ms: int,
-                    idle_h: float = IDLE_LIMIT_H) -> tuple[bool, str]:
-    """C11：**业务空转**检测（DEF-20261031-09 ②，2026-11-01 加）。
+def _at_target_only(r: dict) -> bool:
+    """本轮"计划下单但 0 落单"是否属于**已到目标**的合法情形（2026-11-04）。
+
+    背景（magicr5 实测）：目标 `−0.1855455` ≈ 824.6U，实际持仓 820.46U ⇒ 差额 4~13 张
+    ≈ 1.4~4.5 USDT **小于最小名义 5U** ⇒ 引擎按 `BELOW_MIN_NOTIONAL` / `QTY_UNQUANTIZABLE`
+    拒单，这是**正确**行为（不硬凑一张垃圾单）。旧口径把它当成"信号未落单"⇒ C7 假红。
+
+    三条**同时**成立才算"已到目标"：
+      ① 有拒单记录（`rejected_codes` 非空）；
+      ② 拒单码**全部** ∈ `AT_TARGET_REJECT_CODES`；
+      ③ 没有 `failed`。
+    其它任何码（风控/限额/急停/未知）或"无任何拒单却一单没下" ⇒ **照旧判红**。
+
+    ⚠️ **C7 与 C11 的硬判据共用这一份**（2026-11-10 从 `_check_signal_no_fill` 内部提出来）：
+    否则两处各写一套"什么算已到目标"，迟早漂移，而漂移的方向必然是"一边红一边绿"。
+    """
+    if int(r.get("failed") or 0) > 0:
+        return False
+    codes = r.get("rejected_codes") or {}
+    if not isinstance(codes, dict) or not codes:
+        return False
+    return set(map(str, codes)) <= set(AT_TARGET_REJECT_CODES)
+
+
+def _idle_check(state_dir: Path, *, now_ms: int, bar_ms: int | None = None,
+                warn_points: float = IDLE_WARN_POINTS,
+                red_points: float = IDLE_RED_POINTS,
+                streak_n: int | None = None) -> dict:
+    """C11：**业务非空转**（DEF-20261031-09 ②，2026-11-01 加；2026-11-10 老板签字改口径）。
+
+    返回 `{"ok": bool, "level": "ok"|"warn"|"fail", "detail": str, "points": float, ...}`
+    —— 黄档要能被区分出来，所以不是一个 bool 能表达的。
 
     ## 判的是什么
 
@@ -644,25 +707,51 @@ def _check_not_idle(state_dir: Path, *, now_ms: int,
     C1~C10 **全绿**。实测：10-29T20:10→10-31T07:31 共 397 轮 × 4 腿全被风控拒（33 小时），
     而 selfcheck 全程 rc=0 —— 判据不缺，缺的是"**判据不许永远绿**"这一条。
 
-    ## 判据（缺省 24h，`ADATA_SELFCHECK_IDLE_H` 可调）
+    ## 口径（老板 2026-11-10 09:3x 签字：「改成 35/73 点」）
 
-    窗口 = 最近 `idle_h` 小时内**会真下单的轮次**（`exec_on` 且非 `dry`）：
-      · 至少要 `MIN_ROUNDS` 轮才判（轮次太少 = 观察窗不够，**不判红**也不判绿，
-        叙述里写清"样本不足"）；
-      · 每轮 `planned==0` 且 `placed==0`，**并且** `gross` 只有一个取值（目标一点没变）
-        ⇒ **判红**：24h 零业务动作。
-      · 有任一轮 `planned>0` / `placed>0` / `gross` 变过 ⇒ 绿。
+    **1 个决策点 = 1 根策略 bar**（按活跃策略自己的周期换算：15m ⇒ 15 分钟/点，4h ⇒ 4 小时/点）。
 
-    ⚠️ 口径提醒：一条**真正扁平**的策略若连续 24h 没有任何目标变化，本判据**会红**
-    （这是老板口径"连续 24h 每轮 planned=0 且无任何目标变化 ⇒ 红"的字面要求）。
-    要放宽窗口请改部署侧 `ADATA_SELFCHECK_IDLE_H` 并留痕 —— **判据默认值不在代码里放宽**。
+    * **连续空决策点数** = 「最后一次业务动作」到「现在」的时长 ÷ bar 宽度（向下取整）；
+      **业务动作** = 该轮 `planned>0` 或 `placed>0` 或 `gross` 与上一轮不同（目标变了）；
+    * **黄 ≥ 35 点**（P95=34 之外一格）、**红 ≥ 73 点**（历史最长 72 + 1）——
+      依据 = 2026-11-08 空窗基线（最近一年 n=74 段：中位 10 / P75 18 / P90 27 / P95 34 /
+      P99 65 / 最长 72）。原 24h 口径"正常行情下三成时间天然是红的，不具备故障分辨力"。
+    * **黄不改 rc**（`level="warn"`）：预警要能被看见，但不许把容器打成 unhealthy。
+
+    ## 另加一条**独立硬判据**（不许因上面的改造整体放宽）
+
+    连续 `streak_n`（缺省 `NOFILL_STREAK_N`=3）轮「`planned>0` 但 `placed==0`」⇒ **直接红**，
+    并报 `rejected_codes`。为什么必须单列：`planned>0` 在空窗口径里算**业务动作**（会重置计数）
+    ⇒ 只有空窗判据时，"信号堆住不下单"会被算成"有动作"而永久绿。
+    「已到目标」的合法拒单（差额 < 最小名义 / 不可量化，见 `_at_target_only`）**不算**这一条
+    —— 否则 magic 这类权重再平衡策略的健康稳态会常红（2026-11-04 实测踩过）。
+
+    ⚠️ 只看**当前活跃策略**的轮次（切过策略后，退休策略的空窗/漏单不许算在新策略头上，
+    与 C7 同一处理），缺 `strategy` 字段的旧轮次保留（fail-safe，不靠缺字段减样本）。
     """
-    min_rounds = 6
-    recs = _tail_rounds(state_dir, lookback=1000)
+    bar_ms_explicit = bar_ms is not None
+    iv_note = "5m"
+    if bar_ms is None:
+        bar_ms, iv_note = BAR_MS, "5m"
+        try:
+            from .intraday import load_spec                        # noqa: PLC0415
+
+            _spec = load_spec(None)
+            bar_ms = int(_spec.get("bar_ms") or BAR_MS)
+            iv_note = str(_spec.get("interval") or "5m")
+        except Exception:                                          # noqa: BLE001
+            pass
+    bar_ms = max(60_000, int(bar_ms))
+    if bar_ms_explicit:
+        iv_note = f"{bar_ms // 60_000}m"
+    n_streak = int(NOFILL_STREAK_N if streak_n is None else streak_n)
+
+    recs = _tail_rounds(state_dir, lookback=IDLE_LOOKBACK_ROUNDS)
     if recs is None:
-        return False, "magic 引擎在跑但 magic_rounds.jsonl 读不懂 ⇒ 无法判定空转（不许静默放过）"
-    bar_ms = BAR_MS
-    from datetime import datetime as _dt                             # noqa: PLC0415
+        return {"ok": False, "level": "fail", "points": None,
+                "detail": "magic 引擎在跑但 magic_rounds.jsonl 读不懂 ⇒ 无法判定空转（不许静默放过）"}
+
+    from datetime import datetime as _dt                            # noqa: PLC0415
 
     def _ts_ms(r: dict) -> int | None:
         try:
@@ -671,32 +760,97 @@ def _check_not_idle(state_dir: Path, *, now_ms: int,
         except (TypeError, ValueError):
             return None
 
-    horizon = int(idle_h * 3_600_000)
-    win = [r for r in recs
-           if (m := _ts_ms(r)) is not None and now_ms - m <= horizon
-           and bool(r.get("exec_on")) and not r.get("dry")]
-    if len(win) < min_rounds:
-        return True, (f"最近 {idle_h:g}h 内会真下单的轮次只有 {len(win)} 轮"
-                      f"（< {min_rounds}）⇒ 观察窗不足，不判空转（也不算通过：判据未触发）")
-    # 窗口**覆盖时长**也必须够：否则"30 分钟里挤了 6 轮全空转"会被当成"24h 空转"判红
-    # （假红）。要求最早一轮距今 ≥ 半个窗口，即这个窗真的跨了那么久。
-    stamps = [m for m in (_ts_ms(r) for r in win) if m is not None]
-    span = (max(stamps) - min(stamps)) if stamps else 0
-    if span < horizon / 2:
-        return True, (f"最近 {idle_h:g}h 内会真下单的轮次 {len(win)} 轮只跨越 "
-                      f"{span / 3_600_000:.1f}h（< {idle_h / 2:g}h）⇒ 观察窗覆盖不足，"
-                      f"不判空转（也不算通过：判据未触发）")
-    planned = [int(r.get("planned") or 0) for r in win]
-    placed = [int(r.get("placed") or 0) for r in win]
-    gross = {round(float(r.get("gross") or 0), 8) for r in win}
-    changed = max(planned) > 0 or max(placed) > 0 or len(gross) > 1
-    if changed:
-        return True, (f"最近 {idle_h:g}h {len(win)} 轮：planned 峰值 {max(planned)}、"
-                      f"placed 峰值 {max(placed)}、gross 取值 {len(gross)} 种 ⇒ 有业务动作")
-    return False, (f"最近 {idle_h:g}h {len(win)} 轮**全部空转**：每轮 planned=0、placed=0、"
-                   f"gross 恒 {sorted(gross)[0] if gross else 'n/a'}（目标一次没变）⇒ "
-                   f"查 ADATA_CRYPTO_EXEC 是否被关 / 目标解析是否死住 / 调度器是否空转"
-                   f"（判据口径 DEF-20261031-09 ②；窗口可调 ADATA_SELFCHECK_IDLE_H）")
+    # 只留**当前策略**的轮次（C7 同款口径；缺 strategy 字段的旧轮次保留）
+    try:
+        from .intraday import load_spec as _load_spec               # noqa: PLC0415
+
+        _active = str(_load_spec(None).get("name") or "")
+    except Exception:                                               # noqa: BLE001
+        _active = ""
+    seq_all = [r for r in recs
+               if (not _active) or (not r.get("strategy"))
+               or str(r.get("strategy")) == _active]
+    n_other = len(recs) - len(seq_all)
+    # 会真下单的轮次才进判据（EXEC 关 / dry 轮不算业务机会，也不算"空转"）
+    seq = sorted(((m, r) for r in seq_all
+                  if (m := _ts_ms(r)) is not None
+                  and bool(r.get("exec_on")) and not r.get("dry")),
+                 key=lambda kr: kr[0])
+    tail_note = (f"（其它策略 {n_other} 轮不计）" if n_other else "")
+
+    # ── 硬判据 ①：连续 N 轮「planned>0 但 placed==0」⇒ 信号堆住不下单 ──
+    streak, streak_codes, streak_from = 0, {}, None
+    for m, r in reversed(seq):
+        p = int(r.get("planned") or 0)
+        if p <= 0 or int(r.get("placed") or 0) > 0 or _at_target_only(r):
+            break
+        streak += 1
+        streak_from = m
+        for k, v in (r.get("rejected_codes") or {}).items():
+            streak_codes[str(k)] = streak_codes.get(str(k), 0) + int(v or 0)
+    if streak >= max(1, n_streak):
+        codes_txt = ("、".join(f"{k}×{v}" for k, v in list(streak_codes.items())[:6])
+                     or "（无 rejected_codes：查 failed / 明细写出方）")
+        return {"ok": False, "level": "fail", "points": None, "streak": streak,
+                "detail": (f"**连续 {streak} 轮「planned>0 但 placed==0」** ⇒ 信号堆住不下单"
+                           f"（自 {_iso(streak_from)} 起，阈值 {n_streak} 轮）"
+                           f"｜拒单码：{codes_txt}｜与「策略就是没信号」是两件事 —— "
+                           f"查风控限额 / 执行器 placed 路径 / 账户权限"
+                           f"（独立硬判据，见 C11 docstring）{tail_note}")}
+
+    if len(seq) < 2:
+        return {"ok": True, "level": "ok", "points": 0.0,
+                "detail": (f"会真下单的轮次只有 {len(seq)} 轮（EXEC 关 / dry / 其它策略不算）"
+                           f"⇒ 观察窗不足，不判空转（也不算通过：判据未触发）{tail_note}")}
+
+    # ── 空决策点口径：最后一次业务动作 → 现在 ──
+    last_act = None
+    prev_gross: float | None = None
+    for i, (m, r) in enumerate(seq):
+        try:
+            g = float(r["gross"]) if r.get("gross") is not None else None
+        except (TypeError, ValueError):
+            g = None
+        act = (int(r.get("planned") or 0) > 0 or int(r.get("placed") or 0) > 0
+               or (g is not None and prev_gross is not None and abs(g - prev_gross) > 1e-9))
+        if act:
+            last_act = i
+        if g is not None:
+            prev_gross = g
+    t_first, t_last = seq[0][0], seq[-1][0]
+    if last_act is None:
+        # 整窗一次业务动作都没有 ⇒ 真实空窗**至少**从窗口起点开始（下界，只会低估不会高估）
+        idle_from, has_act = t_first, False
+    elif last_act + 1 < len(seq):
+        idle_from, has_act = seq[last_act + 1][0], True
+    else:
+        idle_from, has_act = t_last, True
+    idle_ms = max(0, int(now_ms) - int(idle_from))
+    points = idle_ms / float(bar_ms)
+    coverage = (t_last - t_first) / float(bar_ms)
+    act_txt = (f"最后一次业务动作 {_iso(seq[last_act][0])}" if has_act
+               else "**本窗口内一次业务动作都没有**（空窗 ≥ 窗口跨度）")
+    body = (f"连续空决策点 **{int(points)}**（{iv_note}/点；黄 {warn_points:g} / 红 {red_points:g}）"
+            f"｜{act_txt}｜窗口 {len(seq)} 轮 / 覆盖 {coverage:.0f} 点{tail_note}")
+    if points >= red_points:
+        return {"ok": False, "level": "fail", "points": points,
+                "detail": (body + f" ⇒ **超过历史最长空窗**（11-08 基线最长 72 点）⇒ "
+                                   f"查 ADATA_CRYPTO_EXEC 是否被关 / 目标解析是否死住 / "
+                                   f"调度器是否空转（判据口径 DEF-20261031-09 ②，2026-11-10 改）")}
+    if points >= warn_points:
+        return {"ok": True, "level": "warn", "points": points,
+                "detail": ("⚠ **黄** " + body + " ⇒ 空窗已超出 P95（34 点），先看一眼"
+                                                    "（未到红：不改 rc）")}
+    note = (f"｜（窗口只覆盖 {coverage:.0f} 点，够不到黄线 {warn_points:g} ⇒ 判据未触发）"
+            if coverage < warn_points else "")
+    return {"ok": True, "level": "ok", "points": points, "detail": body + note}
+
+
+def _check_not_idle(state_dir: Path, *, now_ms: int,
+                    bar_ms: int | None = None) -> tuple[bool, str]:
+    """`(ok, detail)` 兼容壳（黄档 `ok=True`；黄/红的区分看 `_idle_check` 的 `level`）。"""
+    v = _idle_check(state_dir, now_ms=now_ms, bar_ms=bar_ms)
+    return bool(v["ok"]), str(v["detail"])
 
 
 def _c7_lookback() -> int:
@@ -807,24 +961,8 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
             return None
 
     def _is_at_target_only(r: dict) -> bool:
-        """本轮"计划下单但 0 落单"是否属于**已到目标**的合法情形（2026-11-04）。
-
-        背景（magicr5 实测）：目标 `−0.1855455` ≈ 824.6U，实际持仓 820.46U ⇒ 差额 4~13 张
-        ≈ 1.4~4.5 USDT **小于最小名义 5U** ⇒ 引擎按 `BELOW_MIN_NOTIONAL` / `QTY_UNQUANTIZABLE`
-        拒单，这是**正确**行为（不硬凑一张垃圾单）。旧口径把它当成"信号未落单"⇒ C7 假红。
-
-        三条**同时**成立才算"已到目标"：
-          ① 有拒单记录（`rejected_codes` 非空）；
-          ② 拒单码**全部** ∈ `AT_TARGET_REJECT_CODES`；
-          ③ 没有 `failed`。
-        其它任何码（风控/限额/急停/未知）或"无任何拒单却一单没下" ⇒ **照旧判红**。
-        """
-        if int(r.get("failed") or 0) > 0:
-            return False
-        codes = r.get("rejected_codes") or {}
-        if not isinstance(codes, dict) or not codes:
-            return False
-        return set(map(str, codes)) <= set(AT_TARGET_REJECT_CODES)
+        """兼容名（口径实现见模块级 `_at_target_only`，C11 硬判据共用同一份）。"""
+        return _at_target_only(r)
 
     # ③ 最新一个**活跃轮次**缺字段 ⇒ 判红（防写出方回退；旧明细不至于把整个窗口空红）
     latest_active = next((r for r in reversed(recs) if _is_active_round(r)), None)
