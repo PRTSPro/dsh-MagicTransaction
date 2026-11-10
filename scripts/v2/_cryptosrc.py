@@ -1068,14 +1068,28 @@ def parse_taker(raw: list) -> list[tuple]:
     ]
 
 
-def parse_exchange_info(raw: dict) -> list[tuple]:
-    """Binance U 本位合约标的表 → `(symbol, base, quote, contract_type, onboard_ms, status, tick, step, min_notional)`。
+def parse_exchange_info(raw: dict, *, include_non_trading: bool = False) -> list[tuple]:
+    """Binance U 本位合约标的表 → `(symbol, base, quote, contract_type, onboard_ms, status,
+    tick, step, min_notional, delivery_date)`（**第 10 项 2026-11-10 新增**）。
 
-    过滤规则：只保留 `status=TRADING` 且 `contractType=PERPETUAL` 的**线性 USDT 永续**。
+    过滤规则：只保留 `contractType=PERPETUAL` 的**线性 USDT 永续**；`status` 的门槛由参数控制：
+
+      · `include_non_trading=False`（**缺省，一切既有调用点**）⇒ 只出 `status=TRADING`
+        ⇒ 行为与改前**逐字相同**（既有对拍不用重跑）；
+      · `include_non_trading=True`（**只有** `加密日更.land_symbol_meta` 用）⇒ 连
+        `SETTLING` / `PENDING_TRADING` 一起出，并带 `delivery_date`。
+
+    🔴 为什么留缺省不过滤（B10 / PLAN §4，2026-11-10）：`加密日更.contract_table` 的 D4
+    交叉核对是「源侧解析器 vs 本地分类器必须同集合」。把解析侧一并放开 ⇒ `parse_only`
+    立刻变成几百条假漂移（SETTLING 是**故意**被分类器排除的）。所以放开的是"登记路径"，
+    不是"轮转路径"：
+      · 轮转集（`cls['rows']`）仍 = TRADING ∩ 分类器可交易 ⇒ 一个标的都没变；
+      · 登记集（`cls['rows_all']`）= 全部 PERPETUAL·USDT（含已退市）⇒ `symbol_meta`
+        从此能回答"这只曾存在过、什么时候下架"（存活偏差回填的前提）。
     """
     out = []
     for s in raw.get("symbols", []):
-        if s.get("status") != "TRADING":
+        if not include_non_trading and s.get("status") != "TRADING":
             continue
         if s.get("contractType") != "PERPETUAL":
             continue
@@ -1094,6 +1108,9 @@ def parse_exchange_info(raw: dict) -> list[tuple]:
             s["symbol"], s.get("baseAsset", ""), s.get("quoteAsset", ""),
             s.get("contractType", ""), ms_to_dt(s.get("onboardDate")), s.get("status", ""),
             tick, step, min_notional,
+            # 🆕 B10：`deliveryDate`（永续为 far-future / 已退市的是真实下架时刻）——
+            #    时点存活语义靠它；`None` 表示源侧没给（**不许**当"还在交易"用）。
+            ms_to_dt(s.get("deliveryDate")),
         ))
     return out
 

@@ -334,7 +334,8 @@ DDL: dict[str, str] = {
     symbol VARCHAR, base_asset VARCHAR, quote_asset VARCHAR, contract_type VARCHAR,
     onboard_date TIMESTAMP, status VARCHAR,
     tick_size DOUBLE, step_size DOUBLE, min_notional DOUBLE,
-    updated_at TIMESTAMP
+    updated_at TIMESTAMP,
+    delivery_date TIMESTAMP
 )""",
     # 🔴 2026-10-29（DEF-20261029-01）：这两张账本的 DDL 上一版停在**旧库形状**
     #    （import_log 10 列 / fingerprint_log 5 列），而 P4.3 已给生产库加了
@@ -386,6 +387,20 @@ QUALITY_COLS: tuple[tuple[str, str], ...] = (
     ("src_diff", "VARCHAR"))
 #: 业务层新增的派生表（旧库没有 ⇒ `--init` 的 DDL 对拍 SKIP，另走 B2/B3 判据）
 DERIVED_TABLES: tuple[str, ...] = ("daily_universe", "funding_effective")
+
+#: 🔴 2026-11-10（B10）：**逐表的"新增列"精确期望**。
+#:
+#: 改前只有一句 `want_extra = list(QUALITY_COLS) if t in QUALITY_TABLES else []`
+#: ⇒ 两处**早已存在**的业务层加列（P4.3 的 `import_log.granularity` /
+#: `fingerprint_log.dataset`）把 `--init` 钉在 **rc=1**（旧期望没跟上）；
+#: B10 又加了第三处 `symbol_meta.delivery_date`。**永久红 = 训练人忽略告警**，
+#: 所以改成逐表精确期望：**多一列、少一列、类型不对、顺序不对照样红**（不是放宽，是补准）。
+#: ⚠️ 加列时**必须同时**在这里登记 —— 这就是"加列要走的两处"的第二处。
+EXTRA_COLS: dict[str, tuple[tuple[str, str], ...]] = {
+    "import_log": (("granularity", "VARCHAR"),),
+    "fingerprint_log": (("dataset", "VARCHAR"),),
+    "symbol_meta": (("delivery_date", "TIMESTAMP"),),
+}
 
 #: 旧库的表集（顺序固定，便于逐表比对）
 TABLES: tuple[str, ...] = ("kline", "funding", "open_interest", "long_short", "taker_ratio",
@@ -1168,6 +1183,22 @@ def cmd_init(con, args) -> int:
 
     for t in TABLES:
         con.execute(DDL[t])
+    # 🆕 2026-11-10（B10 / PLAN §4；**附录 C-1 已实测**：DuckLake **支持**
+    #    `ALTER TABLE ADD COLUMN`，且在一次性小 lake 上连 ADD 后再 UPDATE 新列都 OK）。
+    #    为什么需要这一步：`CREATE TABLE IF NOT EXISTS` 对**已存在的表是空操作** ⇒
+    #    往 DDL 字典里加一列**永远落不到存量 lake 上**（B10 的 `symbol_meta.delivery_date`
+    #    就是这么卡住的）。这里补一步**只加不删、不改类型、不重排**的 schema 同步。
+    #    护栏：① 只按 DDL 字典（权威副本）补**缺列**；② 逐条打印，可复核；③ 已有列一律不动。
+    _added = []
+    for t in TABLES:
+        _want = describe_sql(t)                    # DDL 字典 → [(列名, 类型), …]
+        _cur = {r[0] for r in con.execute(f"DESCRIBE {V2_ALIAS}.{t}").fetchall()}
+        for _name, _typ in _want:
+            if _name not in _cur:
+                con.execute(f"ALTER TABLE {V2_ALIAS}.{t} ADD COLUMN {_name} {_typ}")
+                _added.append(f"{t}.{_name} {_typ}")
+    hr(f"  {'✓' if _added else '·'} schema 同步（只加缺列）："
+       + (f"补齐 {len(_added)} 列 → {_added}" if _added else "无需补列（现有列 = DDL 全列）"))
     have = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
     missing = [t for t in TABLES if t not in have]
     if missing:
@@ -1203,7 +1234,8 @@ def cmd_init(con, args) -> int:
         old = describe(con, OLD_ALIAS, t)
         diff = [f"{i}:{a}!={b}" for i, (a, b) in enumerate(zip(new, old)) if a != b]
         extra = new[len(old):]
-        want_extra = list(QUALITY_COLS) if t in QUALITY_TABLES else []
+        want_extra = (list(QUALITY_COLS) if t in QUALITY_TABLES else []) + \
+            list(EXTRA_COLS.get(t, ()))
         if len(new) < len(old):
             diff.append(f"列数 {len(new)} < 旧库 {len(old)}")
         if extra != want_extra:
@@ -2330,8 +2362,20 @@ def cmd_load_symbol_meta(con, args) -> int:
     con.execute("BEGIN TRANSACTION")
     try:
         con.execute(f"DELETE FROM {V2_ALIAS}.symbol_meta")
-        con.execute(f"INSERT INTO {V2_ALIAS}.symbol_meta BY NAME "
-                    f"SELECT * FROM {OLD_ALIAS}.symbol_meta")
+        # 🔴 2026-11-10（B10）：**禁 `SELECT *`**（PLAN §4 的前置条件）。
+        #    v2 的 `symbol_meta` 比旧库多 `delivery_date` ⇒ `BY NAME SELECT *` 虽然能跑
+        #    （缺的列取 NULL），但"靠 BY NAME 兜"正是本仓反复吃亏的写法
+        #    （AGENTS 陷阱 4-③：DuckLake 的 `INSERT OR IGNORE/REPLACE` 静默退化）。
+        #    这里把两边的列**逐字写出来**，缺列显式写 NULL ⇒ 加列不再等于"靠巧合能跑"。
+        con.execute(
+            f"INSERT INTO {V2_ALIAS}.symbol_meta "
+            f"(symbol, base_asset, quote_asset, contract_type, onboard_date, status, "
+            f" tick_size, step_size, min_notional, updated_at, delivery_date) "
+            f"SELECT symbol, base_asset, quote_asset, contract_type, onboard_date, status, "
+            f"       tick_size, step_size, min_notional, "
+            f"       updated_at, "
+            f"       CAST(NULL AS TIMESTAMP) AS delivery_date    -- 旧库无此列（B10 之后从源侧重取）"
+            f"FROM {OLD_ALIAS}.symbol_meta")
         n = int(con.execute(f"SELECT count(*) FROM {V2_ALIAS}.symbol_meta").fetchone()[0])
         con.execute("COMMIT")
     except Exception as exc:                                     # noqa: BLE001

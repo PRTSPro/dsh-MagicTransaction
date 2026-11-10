@@ -1950,6 +1950,28 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                     f"WHERE symbol NOT IN ({_ph3})").fetchone()[0] or 0)
                 log(f"    ↻ {unit_key((ds, fq, day))}：合并写（保留旧文件 {_n_keep:,} 行 + "
                     f"本批 {r:,} 行）")
+                # 🔴🔴 2026-11-10（B10 退市回填，实测抓到的**假绿**）：
+                #    合并写把"旧行"留在文件里，但上面 `decide_kind(...)` 算 `kind` 时
+                #    是按"**本批 raw 是否覆盖全市场**"判的 ⇒ 会给出
+                #    `source_kind='raw'` / `rebuildable=True`，而文件里 {_n_keep} 行
+                #    **根本没有原始字节可重放**（它们来自冻结旧库的存量基线）。
+                #    这正是设计里最忌讳的「把基线说成可重建」（方案 §6 债 7）——
+                #    `_meta` 一错，`C15` 就按 `rebuildable=True` 走严格 `==`，
+                #    而灾备"从原始层重建"会**丢掉这批旧行且没人知道**。
+                #    修法：只要真的合并了旧行、且旧单元的 source_kind 不是 raw
+                #    ⇒ **整单元降级记 `lake_baseline`**（保守、如实），判词写清原因。
+                # ⚠️ **无条件降级**（不是"旧单元非 raw 才降级"）：保留的那部分到底是不是
+                #    从 raw 来的，**事后无法证明**（旧 meta 可能就是上一轮被错标的 raw）。
+                #    这里的取舍 = 宁可保守（不声称可重建）也不假绿 —— 与"把基线说成可重建"
+                #    相比，保守的代价只是 `--verify` 多查一遍，代价方向是对的。
+                _prev_kind = str((_meta_doc(ds, fq, day) or {}).get("source_kind") or "lake_baseline")
+                if True:
+                    kind = "lake_baseline"
+                    detail += (f"｜🔴 **合并写降级**：保留的 {_n_keep:,} 行原属 "
+                               f"`{_prev_kind}`（无原始字节可重放）⇒ 整单元按 "
+                               f"`lake_baseline`/`rebuildable=False` 记，"
+                               f"**上面「以 raw 为准」的说法不成立**；"
+                               f"本次只新增 {r:,} 行（vision 归档回填）")
             else:
                 _q_src = q
             sql = (f"COPY ({_q_src} ORDER BY {spec['order_by']}) TO '{_q(tmp)}' "
@@ -1969,8 +1991,15 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                 res["failed"].append(f"{unit_key((ds, fq, day))}：COPY 写 {n_copy} 行 ≠ "
                                      f"期望 {_r_expect} 行（暂存 {r} + 保留 {_n_keep}）")
             err: list[str] = []
-            n, sha = _write_unit_meta(ds, fq, day, source_kind="raw", source_detail=detail,
-                                      rows_expected=_r_expect, err=err)
+            # 🔴 2026-11-10（B10）：**合并写过的单元一律记 `lake_baseline`**。
+            #    原来这里写死 `source_kind="raw"` ⇒ 只要走过一次 `--symbols` 合并，
+            #    单元就被标成"整份可从 raw 重建"，而文件里保留下来的旧行**没有原始字节**
+            #    ⇒ `rebuildable=True` 是假绿（灾备按它做，会丢掉那批行且没人知道）。
+            #    保守方向 = 宁可少声称可重建。
+            n, sha = _write_unit_meta(
+                ds, fq, day,
+                source_kind=("lake_baseline" if _n_keep else "raw"),
+                source_detail=detail, rows_expected=_r_expect, err=err)
             res["failed"].extend(err)
             if r == 0:
                 res["empty_units"] += 1
@@ -2696,7 +2725,7 @@ def parse_args(argv: list) -> dict:
                  "--dry-run", "--resume", "--json", "--full", "--against-lake",
                  "--raw-wins-always", "--skip-mem-guard", "--keep-stage",
                  "--refresh-inventory", "--rebuild-progress", "--emit-day-source",
-                 "--emit-raw-fuller", "--quiet"):
+                 "--emit-raw-fuller", "--quiet", "--merge-vision"):
         p.add_argument(flag, action="store_true",
                        dest=flag.lstrip("-").replace("-", "_"))
     p.add_argument("--date", action="append", default=[])
@@ -3481,8 +3510,9 @@ def main(argv: list) -> int:
         _emit(rc == 0, {"self_test": {"ok": rc == 0}},
                   code="" if rc == 0 else "self_test_failed")
         return rc
-    act = [k for k in ("plan", "from_lake", "from_raw", "verify", "rebuild_progress",
-                       "emit_day_source", "emit_raw_fuller") if opts.get(k)][0]
+    act = [k for k in ("plan", "from_lake", "from_raw", "merge_vision", "verify",
+                       "rebuild_progress", "emit_day_source", "emit_raw_fuller")
+           if opts.get(k)][0]
     log(f"加密事实层 {TOOL_VERSION}｜动作 = {act}"
         + (f"｜日期过滤 {sorted(opts['days'])[:3]}…({len(opts['days'])} 天)"
            if opts.get("days") else ""))
@@ -3502,6 +3532,13 @@ def main(argv: list) -> int:
                         "expected_days": len(g["expected_days"])}
                        for g in doc["groups"]]}})
         return 0
+
+    if act == "merge_vision":
+        con = connect_lake()
+        d = merge_vision(con, opts)
+        _emit(not d["errors"], {"merge_vision": d},
+              code="" if not d["errors"] else "merge_incomplete")
+        return 0 if not d["errors"] else 1
 
     if act == "verify":
         rep = verify(opts)

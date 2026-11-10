@@ -208,8 +208,13 @@ COLS = {
     "long_short": ("symbol", "kind", "period", "ts", "long_account", "short_account",
                    "long_short_ratio", "source"),
     "taker_ratio": ("symbol", "period", "ts", "buy_vol", "sell_vol", "buy_sell_ratio", "source"),
+    # 🆕 2026-11-10（B10）：加 `delivery_date` —— 退市标的的**真实下架时刻**（时点存活语义靠它）。
+    #    ⚠️ 列序**必须与两处 DDL 逐字一致**（本文件 + `加密重建.py` 的 DDL 字典）：
+    #    `bulk_replace` 虽走显式列名，但 `加密重建.py` 的 `--load-symbol-meta` 走的是位置/显式列，
+    #    两边错序就是静默错值。判据 = `加密取数回归` R5（静态列契约）。
     "symbol_meta": ("symbol", "base_asset", "quote_asset", "contract_type", "onboard_date",
-                    "status", "tick_size", "step_size", "min_notional", "updated_at"),
+                    "status", "tick_size", "step_size", "min_notional", "updated_at",
+                    "delivery_date"),
     # 幂等账本自身（`mark_many` 批量写用；列序须与 DDL 一致）
     # 🔴 2026-10-28（P4.3，lead 拍板）：加 `granularity` 列 —— `symbol` = 逐标的明细行，
     #    `unit` = (dataset,freq,day) 事务行（v2 回填 + 新 n1 都会写）。两层的完整性约束
@@ -355,7 +360,8 @@ CREATE TABLE IF NOT EXISTS symbol_meta (
     symbol VARCHAR, base_asset VARCHAR, quote_asset VARCHAR, contract_type VARCHAR,
     onboard_date TIMESTAMP, status VARCHAR,
     tick_size DOUBLE, step_size DOUBLE, min_notional DOUBLE,
-    updated_at TIMESTAMP
+    updated_at TIMESTAMP,
+    delivery_date TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS import_log (
     dataset VARCHAR, symbol VARCHAR, freq VARCHAR, period VARCHAR, kind VARCHAR,
@@ -1701,8 +1707,16 @@ def contract_table(http, *, refresh: bool = False) -> dict:
                                 label="exchangeInfo") or {}
         cls = classify_contracts(raw.get("symbols", []))
         tsym = set(cls["tradable"])
-        parsed = CS.parse_exchange_info(raw)
-        cls["rows"] = [r for r in parsed if r[0] in tsym]
+        parsed = CS.parse_exchange_info(raw)                    # 只 TRADING（D4 交叉核对口径，**不变**）
+        cls["rows"] = [r for r in parsed if r[0] in tsym]       # 轮转集口径，**一行不动**
+        # 🆕 2026-11-10（B10 / PLAN §4）：**登记集** = 全部 PERPETUAL·USDT（含 SETTLING/已下架）。
+        #    `symbol_meta` 从此能回答"这只曾存在过、什么时候下架" —— 存活偏差回填的前提。
+        #    ⚠️ 与轮转集**互不影响**：`cls["rows"]` 仍 = 可交易 ⇒ 日更取数面 0 变化。
+        _pa = CS.parse_exchange_info(raw, include_non_trading=True)
+        cls["rows_all"] = [r for r in _pa if r[3] == "PERPETUAL" and r[2] == "USDT"]
+        # 🆕 B10：exchangeInfo 的**全部** symbol（含 TRADIFI / 非 USDT / 季度合约）。
+        #    用途 = 判"某标的是**源侧已完全移除**（不在这个集合）"还是"在但不可交易（在集合）"。
+        cls["all_symbols"] = {str(s.get("symbol") or "") for s in (raw.get("symbols") or [])}
         # 交叉核对（口径漂移必须可见）：源侧解析器与本地分类器对同一份 exchangeInfo
         # 必须给出同一个集合；对不上就打出来，落库**取交集**（宁少不多）。
         cls["parse_only"] = sorted({r[0] for r in parsed} - tsym)
@@ -1738,13 +1752,42 @@ def land_symbol_meta(con, http, symbols: list) -> dict:
     t = time.time()
     cls = contract_table(http)               # 原始 exchangeInfo（927）→ 分类 + 可落行
     want = set(symbols)
-    rows = [r for r in cls["rows"] if r[0] in want]
+    # 🔴 2026-11-10（B10）：落**登记集**（含已退市），不是只落轮转集 ——
+    #    退市标的必须能被登记（`status=SETTLING` + `delivery_date`），否则存活偏差
+    #    既查不到也修不了（PLAN §4 B10 判据 ①「symbol_meta 全集 vs exchangeInfo 差集 = 0」）。
+    #    ⚠️ 取数面不受影响：轮转集仍是 `cls["rows"]`（= 可交易），这里只扩"登记"。
+    rows = [r for r in cls.get("rows_all") or cls["rows"] if r[0] in want]
+    # 🆕 2026-11-10（B10，Lead 拍板选 A）：**源侧已完全移除的标的也要能登记**。
+    #    这类标的（实测 31 只：LUNAUSDT / MATICUSDT / EOSUSDT / RNDRUSDT …）在
+    #    `exchangeInfo` 里**连条目都没有** ⇒ 拿不到 `status` / `deliveryDate`。
+    #    不登记 = 它们在最深那段存活偏差里**继续隐身**（正是 B10 要修的东西）。
+    #    口径（写进 docs，别当交易所状态读）：
+    #      · `status = 'DELISTED_ARCHIVED'` —— **非交易所状态**，是我们据 vision 归档
+    #        "确认它存在过"的标记；
+    #      · `delivery_date` 留 **NULL** —— **不假造日期**（归档末月不是官方下架日）；
+    #      · `contract_type='PERPETUAL'` / `quote_asset=margin_asset='USDT'` / 三档精度 0.0。
+    #    只在"显式点名"时生效（`--symbols all` 取的是库内清单，未登记的不在 `want` 里）。
+    _known = {r[0] for r in rows}
+    _all_syms = cls.get("all_symbols") or set()
+    _ghost = [w for w in sorted(want) if w not in _known and w not in _all_syms]
+    if _ghost:
+        rows += [(sym, sym[:-4] if sym.endswith("USDT") else sym, "USDT", "PERPETUAL",
+                  None, "DELISTED_ARCHIVED", 0.0, 0.0, 0.0, None) for sym in _ghost]
+        log(f"  🆕 源侧已移除但仍登记 {len(_ghost)} 只（status=DELISTED_ARCHIVED，"
+            f"delivery_date 留空**不假造**）：{_ghost[:6]}{' …' if len(_ghost) > 6 else ''}")
     got = [r[0] for r in rows]
     now = _utcnow()
     n = 0
     if got:
         ph = ",".join("?" * len(got))
-        n = bulk_replace(con, "symbol_meta", f"symbol IN ({ph})", got, [r + (now,) for r in rows])
+        # 🔴 2026-11-10（B10）：**显式重排**，不再 `r + (now,)` ——
+        #    `parse_exchange_info` 的元组末项是 `delivery_date`，而表列序是
+        #    `…min_notional, updated_at, delivery_date`（`delivery_date` 必须在末尾，
+        #    否则存量 lake 经 `ALTER ... ADD COLUMN` 追加出来的列序会与 DDL 不一致，
+        #    `--init` 的「旧库列 = 新表列前缀」对拍当场红）。
+        #    `pd.DataFrame(rows, columns=COLS)` 是**位置绑定** ⇒ 这里必须换到位。
+        _rows_out = [tuple(r[:9]) + (now, r[9]) for r in rows]
+        n = bulk_replace(con, "symbol_meta", f"symbol IN ({ph})", got, _rows_out)
         # 🔴 **写后核对**（2026-10-02 全项目审查 CD-06 修）：`symbol_meta` 是唯一**不做**
         # 核对就记账的落地路径（kline/funding/统计类都走 `verify_rows`）。
         # 而"返回值 ≠ 真落库"在 DuckLake 上有**实测先例**（`executemany` 跑完 157 秒、
