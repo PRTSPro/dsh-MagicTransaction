@@ -13,6 +13,9 @@ CONFIG = {"name": "t_cli_frac", "freq": "60min",
           "bars": "crypto:1h",
           "universe": ["crypto:BTCUSDT,ETHUSDT"],
           "period": ["20260901", "20261010"],
+          # B4a（2026-11-10）：crypto 策略必须显式声明资金费口径（否则 pipeline 直接
+          # BadArgs）。本夹具只钉 frac 透传，资金费与它无关 ⇒ 显式关掉。
+          "no_funding": True,
           "params": {"frac_mode": "const", "frac_val": 0.05, "max_positions": 2,
                      # 对照用：不给 frac 时引擎按它给保证金（可用 --params 覆盖）
                      "size_fraction": 0.5}}

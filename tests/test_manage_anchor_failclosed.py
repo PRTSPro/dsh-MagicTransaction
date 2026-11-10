@@ -86,6 +86,9 @@ _HEAD = '''CONFIG = {
     "bars": "crypto:1d",
     "universe": ["crypto:BTCUSDT"],
     "period": ["20190912", "20261022"],
+    # B4a（2026-11-10）：资金费口径必须显式声明（否则 pipeline 直接 BadArgs）。
+    # 本用例只钉"锚点 + 状态反馈型原语"的 fail-closed，与资金费无关 ⇒ 显式关掉。
+    "no_funding": True,
     "params": {"max_positions": 1, "size_fraction": 0.5, "vol_cap": 0.6},
 }
 REQUIRES = {"fields": [], "warmup_bars": 0}

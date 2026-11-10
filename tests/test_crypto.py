@@ -806,8 +806,24 @@ def main() -> int:
     _ex = seen_fr[0] if seen_fr else []
     _fr = [_ex[i + 1] for i, x in enumerate(_ex) if x == "--funding-rate"]
     ok("🔴 显式 funding_rate=0.0 真传给引擎（不被当假值吞掉）", _fr == ["0.0"], f"extra={_ex}")
-    ok("对照：不传 funding_rate 时不注入该旗标（缺省交给引擎）",
-       "--funding-rate" not in (seen[0] if seen else []), seen[:1])
+    # B4a（2026-11-10）之后的**对照组重写**：策略必须显式声明资金费口径（不声明就 BadArgs），
+    # 所以"不注入"这个旧断言不再成立 —— 换成更有意义的等价判据：
+    # 不传 `pl["funding_rate"]` 时，旗标值来自**策略 CONFIG**（Config），而不是引擎缺省；
+    # 且管线**不许**自作主张换值（值必须等于策略里写的 0.0001）。
+    _ex0 = seen[0] if seen else []
+    _fr0 = [_ex0[i + 1] for i, x in enumerate(_ex0) if x == "--funding-rate"]
+    _prov0 = {}
+    import json as _json
+    for _i, _x in enumerate(_ex0):
+        if _x == "--cost-provenance" and _i + 1 < len(_ex0):
+            try:
+                _prov0 = _json.loads(_ex0[_i + 1])
+            except Exception:  # noqa: BLE001
+                _prov0 = {}
+    ok("对照：不传 pl['funding_rate'] ⇒ 旗标值 = 策略 CONFIG 的 0.0001，且来源记 Config"
+       "（不是引擎缺省）",
+       _fr0 == ["0.0001"] and (_prov0 or {}).get("funding_rate") == "Config",
+       f"funding_rate={_fr0} prov={( _prov0 or {}).get('funding_rate')}")
 
     # 🔴 P1-3b 回归（2026-10-16 生产模式验收）：**不带 `--bars`** 时，
     # 「生效数据源」现在由策略 `CONFIG["bars"]` 提供（cli.py 读它）⇒ 判域的
@@ -887,6 +903,9 @@ def main() -> int:
     sp_strat = Path(tempfile.gettempdir()) / "_crypto_sparse.py"
     sp_strat.write_text(
         "CONFIG = {'name':'sp','freq':'5min','period':['20260901','20261004'],"
+        # B4a（2026-11-10）：资金费口径必须显式声明（否则 pipeline 直接 BadArgs）。
+        # 本用例只钉「平仓腿带 reduce_only」，资金费与它无关 ⇒ 显式关掉。
+        "'no_funding':True,"
         "'universe':['crypto:BTCUSDT']}\n"
         "REQUIRES = {'fields': [], 'warmup_bars': 0}\n"
         "def signals(ctx):\n"

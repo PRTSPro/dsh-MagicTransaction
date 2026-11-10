@@ -26,6 +26,9 @@ CONFIG = {
     "bars": "crypto:1h",
     "universe": ["crypto:BTCUSDT,ETHUSDT,SOLUSDT"],
     "period": ["20251001", "20251231"],
+    # 资金费口径（B4a，2026-11-10）：**必须显式声明**，否则 pipeline 直接 BadArgs。
+    # 显式写 `0.0001` = 把此前隐含的引擎缺省摆到明面上（读数与旧 run 逐位可比）。
+    "funding_rate": 0.0001,
     "params": {
         "lookback": 168,          # 均线窗口（小时）—— 168h = 7 天
         "max_positions": 3,

@@ -871,6 +871,75 @@ def materialize_funding_crypto(out_dir: Path, codes: list, *,
     return out, meta
 
 
+def funding_periods_crypto(codes: list, period: tuple[str | None, str | None] | None = None
+                           ) -> tuple[dict[str, float], dict]:
+    r"""**逐符号资金费结算周期（小时）** —— 从库内 `crypto.funding_effective.period_h` 取中位数。
+
+    B4c（加密域重构 W1，2026-11-10）。为什么需要它：固定费率路径（`--funding-rate`）原先只能
+    按 8h 槽位推断，而库内 `period_h` 是**现成真值**（实测 4h **62.3%** / 8h 34.4% / 1h 3.3% /
+    2h 0.02%，2026-11-10 只读扫描 2,245,991 行），对 4h 符号按 8h 结 = **少收一半**。
+
+    口径（**写死，不许调用点各写一份**）：
+    - 窗口 = 本轮回测 `[start, end]`（含首尾；与 bars 物化同区间），只取 `period_h` 非空的行；
+    - 每符号取 `median(period_h)` —— 交易所会在 8h/4h/1h 之间切（触 cap 自动切 1h），
+      均值会被切换期离群值带偏，中位数才代表"这个符号通常多久结一次"；
+    - **不按 `is_valid` 过滤**：`period_h` 是**结算时刻表**的事实，某行费率/标记价无效
+      （`is_valid=false`）不改变"这个符号是 4h 一结"。
+
+    返回 `(map, meta)`：`map = {symbol: 小时}`（只有取到的符号），`meta` 带行数/覆盖/窗口，
+    供 pipeline 落 `inputs/funding_periods.json` 与产物回显。**取不到 ⇒ 空 map**（调用方
+    必须出声：引擎会把这些符号记进 `funding_period.assumed_8h_symbols`）。
+    """
+    from . import dblink
+
+    if not codes:
+        raise BadArgs("加密资金费周期要求给标的（`codes`）—— 空标的集无处可取周期")
+    p = list(period or [])
+    p0 = str(p[0]) if len(p) > 0 and p[0] else "20190901"
+    p1 = str(p[1]) if len(p) > 1 and p[1] else "20991231"
+    for v, nm in ((p0, "start"), (p1, "end")):
+        if not (len(v) == 8 and v.isdigit()):
+            raise BadArgs(f"period.{nm} 须为 8 位日期，得到 {v!r}")
+    t0 = f"{p0[:4]}-{p0[4:6]}-{p0[6:]} 00:00:00"
+    t1 = f"{p1[:4]}-{p1[4:6]}-{p1[6:]} 23:59:59"
+    sym_lit = ",".join(_q(str(c).strip().upper()) for c in codes)
+    con = duckdb.connect(":memory:")
+    con.execute("SET threads=2; SET memory_limit='2GB'")
+    try:
+        dblink.attach_crypto(con)
+        df = con.execute(f"""
+            SELECT symbol, median(period_h::DOUBLE) AS h, count(*) AS n
+            FROM crypto.funding_effective
+            WHERE symbol IN ({sym_lit})
+              AND period_h IS NOT NULL AND period_h > 0
+              AND funding_time >= CAST({_q(t0)} AS TIMESTAMP)
+              AND funding_time <= CAST({_q(t1)} AS TIMESTAMP)
+            GROUP BY symbol
+            ORDER BY symbol
+        """).df()
+    finally:
+        con.close()
+    out: dict[str, float] = {}
+    rows_by_symbol: dict[str, int] = {}
+    for _, r in df.iterrows():
+        out[str(r["symbol"])] = float(r["h"])
+        rows_by_symbol[str(r["symbol"])] = int(r["n"])
+    missing = sorted({str(c).strip().upper() for c in codes} - set(out))
+    meta = {
+        "source": "crypto.funding_effective.period_h",
+        "statistic": "median",
+        "window": [t0, t1],
+        "codes_requested": len({str(c).strip().upper() for c in codes}),
+        "codes_observed": len(out),
+        "rows_by_symbol": rows_by_symbol,
+        # 取不到周期的符号**点名**（引擎会按 8h 假设结，产物里 `assumed_8h_symbols` 再报一次）
+        "missing_symbols": missing,
+        "missing_symbols_n": len(missing),
+        "values_h": sorted(set(out.values())),
+    }
+    return out, meta
+
+
 def materialize_bars_crypto(strat, out_dir: Path, *,
                             period: tuple[str | None, str | None] | None = None,
                             freq: str = CRYPTO_DEFAULT_FREQ,

@@ -17,7 +17,7 @@ B1 加了三样东西（**只加字段，不改任何计算**）：
 
 | # | 判据 | 变红条件 |
 |:--|:--|:--|
-| ① | 策略没声明、CLI 也没给 ⇒ `costs.sources.exit_fill=="EngineDefault"`、`costs.exit_fill=="maker"`（引擎缺省）、`costs_incomplete==true`、`generation=="g1"`；真值表类 = `Table` | 把来源写死成 `Flag`/`Config` ⇒ 断言立即红（它就不是"缺省"了） |
+| ① | 策略没声明、CLI 也没给 ⇒ `costs.sources.exit_fill=="EngineDefault"`、`costs.exit_fill=="taker"`（**B2 之后的引擎缺省**）、`costs_incomplete==true`、`generation=="g2"`；真值表类 = `Table` | 把来源写死成 `Flag`/`Config` ⇒ 断言立即红（它就不是"缺省"了） |
 | ② | 策略 `CONFIG` 声明 `exit_fill="taker"` ⇒ `sources.exit_fill=="Config"` **且** `costs.exit_fill=="taker"` | 只改标注不通值 ⇒ 产物说"策略选的"却跑 maker（本判据当场红） |
 | ③ | CLI/`pl` 显式给 `exit_fill` ⇒ `sources.exit_fill=="Flag"` 且**压过** CONFIG（`maker_no_slip`） | 优先级反了/来源写错 ⇒ 红 |
 | ④ | **零回归**：把 `--cost-provenance` 从 argv 摘掉（= 引入前的调用形态）⇒ `sources` 全 `Unknown` 且 **`perf` 与 ① 逐位相同** | 新字段参与了计算 ⇒ perf 变 |
@@ -193,16 +193,16 @@ def main() -> int:
         costs_off = c_off.get("costs") or {}
         src_off = costs_off.get("sources") or {}
         print(f"   costs.sources = {json.dumps(src_off, ensure_ascii=False)}")
-        ok("① generation == 'g1'（口径世代标记）", c_off.get("generation") == "g1",
-           c_off.get("generation"))
+        ok("① generation == 'g2'（B2 之后：平仓缺省 taker ⇒ 换代；见 `generation_of`）",
+           c_off.get("generation") == "g2", c_off.get("generation"))
         ok("① 10 个可标注项都在（接线没断）", set(src_off) == set(ALL_ITEMS),
            sorted(set(ALL_ITEMS) ^ set(src_off)))
         ok("① 每个来源值都合法（6 个枚举之一）",
            all(v in VALID_SOURCES for v in src_off.values()), src_off)
         ok("① exit_fill 来源 == EngineDefault（**不许**写成 Flag/Config）",
            src_off.get("exit_fill") == "EngineDefault", src_off.get("exit_fill"))
-        ok("① 成本值是引擎缺省 maker（与来源自洽）",
-           costs_off.get("exit_fill") == "maker", costs_off.get("exit_fill"))
+        ok("① 成本值是引擎缺省 taker（B2 之后；与来源自洽）",
+           costs_off.get("exit_fill") == "taker", costs_off.get("exit_fill"))
         ok("① costs_incomplete == true（关键项还有缺省）",
            c_off.get("costs_incomplete") is True, c_off.get("costs_incomplete"))
         ok("① costs_incomplete_items 点名了 exit_fill / slippage",
@@ -236,8 +236,10 @@ def main() -> int:
            c_on.get("costs_incomplete_items"))
         fe_off = (r_off["metrics"].get("stats") or {}).get("total_fees")
         fe_on = (r_on["metrics"].get("stats") or {}).get("total_fees")
-        ok(f"② 平仓 taker ⇒ 总费用 >= 缺省 maker（{fe_off} → {fe_on}：配置真的改变了成本）",
-           fe_on is not None and fe_off is not None and fe_on >= fe_off, (fe_off, fe_on))
+        # 🔴 B2（2026-11-10）之后**缺省也是 taker** ⇒ 声明 taker 与不声明**费用应当逐位相同**。
+        #    这条比原来的 ">= " 更强：它证明"策略声明"没有偷偷换成别的口径（例如又把 maker 请回来）。
+        ok(f"② 声明 taker 与引擎缺省（B2 之后也是 taker）费用逐位相同（{fe_off} vs {fe_on}）",
+           fe_on is not None and fe_off is not None and fe_on == fe_off, (fe_off, fe_on))
 
         # ─────────────────── ③ pl 显式 ⇒ Flag 且压过 CONFIG
         print("\n== ③ CLI/pl 显式给 exit_fill ⇒ 来源 Flag，且优先于 CONFIG ==")

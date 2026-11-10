@@ -45,6 +45,10 @@ CONFIG = {
     "bars": "crypto:5m",
     "universe": ["crypto:BTCUSDT"],
     "period": ["20240101", "20261004"],
+    # 资金费口径（B4a，2026-11-10）：**必须显式声明**，否则 pipeline 直接 BadArgs。
+    # 这里显式写 `0.0001` = **把此前隐含的引擎缺省摆到明面上**（读数与旧 run 逐位可比）；
+    # 换成 `"funding": "live"`（库内真实费率表）是**改口径**，属另一次交付，别顺手改。
+    "funding_rate": 0.0001,
     "params": {
         "drop_thr": 0.010,      # 做多触发：单根 5m 跌 ≥1.0%（实测 1.0% 起才有 edge）
         "pump_thr": 0.010,      # 做空触发：单根 5m 涨 ≥1.0%（实测负 ⇒ enable_short 默认关）

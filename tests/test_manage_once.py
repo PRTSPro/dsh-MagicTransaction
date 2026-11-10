@@ -96,6 +96,9 @@ CONFIG = {{
     "bars": "crypto:1d",
     "universe": ["crypto:BTCUSDT,ETHUSDT"],
     "period": ["20250101", "20250630"],
+    # B4a（2026-11-10）：资金费口径必须显式声明（否则 pipeline 直接 BadArgs）；
+    # 本用例只钉 manage_once 的**轮次语义**，资金费与它无关 ⇒ 显式关掉。
+    "no_funding": True,
     "params": {{"stop_pct": 0.004, "size_fraction": 0.5, "bars_warmup_bars": 30,
                 "manage_once": False}},
 }}

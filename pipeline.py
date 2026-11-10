@@ -1463,6 +1463,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     #   数据源 = biz.minute_*_adj（双视图）；"kline…" → bad_args（退役提示）；
     #   其它字符串仍按**显式 parquet 快照路径**透传（既有行为，供测试/手工快照用）。
     from .sources import (crypto_exclude_symbols, crypto_freq, fut_freq,   # noqa: F401
+                        funding_periods_crypto,
                         is_intraday_lake_spec,
                         lake_ind_sql, materialize_bars_crypto, materialize_bars_etf,
                         materialize_bars_fut, materialize_bars_lake, materialize_funding_crypto,
@@ -1588,7 +1589,9 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                  "leverage_brackets", "symbol_filters", "liq_trigger",
                  # DEF-20261024-02（2026-10-24）：bar 内「强平 vs 开盘撮合」次序
                  # + 未建模滑点暴露度的阈值（观测项，不影响成交）
-                 "liq_order", "violent_bar_threshold")
+                 "liq_order", "violent_bar_threshold",
+                 # B4c（加密域重构 W1，2026-11-10）：资金费结算周期的显式覆盖
+                 "funding_interval_h")
     if not _rd.supports_leverage_keys:          # 读表（DEF-20261026-11；原 `_rd.key != "crypto"`）
         _lev_hit = [k for k in _LEV_KEYS
                     if pl.get(k) is not None or strat.config.get(k) is not None
@@ -1992,10 +1995,76 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             crypto_extra += ["--funding-rate", str(float(_frate))]
             _cost_src["funding_rate"] = ("Flag" if pl.get("funding_rate") is not None
                                          else "Config")
+            # ══════════════════════════════════════════════════════════════════════
+            # B4c（加密域重构 W1，2026-11-10）：**结算周期自动读库**（PLAN §4 B4c / S2）
+            # ══════════════════════════════════════════════════════════════════════
+            # 为什么是"自动"而不是"手填旗标"：手填的失败模式是"人忘了填/填错档"，而库里
+            # `funding_effective.period_h` 是**现成真值**（2,245,991 行，实测 4h 62.3% /
+            # 8h 34.4% / 1h 3.3%）—— 只在显式旗标时才读库等于把"必须记得填"这个坑留在原地。
+            # 零回归边界：`--funding <parquet>` 那条路径**一行行为都不变**（按真实结算时刻
+            # 逐笔结，与周期无关）；变的只有 `--funding-rate`，而它此前对 4h 符号少收一半。
+            # 旧值仍可复现：`funding_interval_h = 8`（或 CLI `--funding-interval-h 8`）。
+            _ivh = _crypto_opt("funding_interval_h")
+            if _ivh is not None:
+                crypto_extra += ["--funding-interval-h", str(float(_ivh))]
+                keep["funding_period_src"] = {
+                    "source": "override",
+                    "interval_h": float(_ivh),
+                    "note": "显式覆盖（pl/CONFIG 的 funding_interval_h）⇒ 不读库内周期",
+                }
+            else:
+                # 本轮标的集（与 `funding:"live"` 支同一套解析顺序）
+                _pcodes = ((_roll_res or {}).get("codes")
+                           or pl.get("codes") or strat.config.get("crypto_symbols"))
+                if _is_all_syms(_pcodes):
+                    _pcodes = (bars_src_meta or {}).get("symbols_resolved")
+                else:
+                    _pcodes = _pcodes or crypto_symbols_of(strat.config.get("universe"))
+                    if _is_all_syms(_pcodes):
+                        _pcodes = (bars_src_meta or {}).get("symbols_resolved")
+                if _excl_decl["symbols"]:
+                    _ex_set = set(_excl_decl["symbols"])
+                    _pcodes = [c for c in (_pcodes or [])
+                               if str(c).strip() not in _ex_set]
+                _pmap, _pmeta = funding_periods_crypto(list(_pcodes or []),
+                                                       period=(start, end))
+                if _pmap:
+                    _pf = Path(out_dir) / "inputs" / "funding_periods.json"
+                    _pf.parent.mkdir(parents=True, exist_ok=True)
+                    _pf.write_text(json.dumps({"_meta": _pmeta, "symbols": _pmap},
+                                              ensure_ascii=False, indent=1,
+                                              sort_keys=True), encoding="utf-8")
+                    crypto_extra += ["--funding-periods", str(_pf)]
+                    keep["funding_period_src"] = dict(_pmeta, path=str(_pf),
+                                                     source=("observed"
+                                                             if not _pmeta.get("missing_symbols")
+                                                             else "observed_partial"))
+                else:
+                    # 一个符号都没取到周期 ⇒ 引擎按 8h 假设结（产物 `assumed_8h_symbols` 会点名）
+                    keep["funding_period_src"] = dict(_pmeta, source="assumed_8h")
+                    print(f"[crypto] ⚠️ 固定费率路径取不到结算周期（{len(_pcodes or [])} 个标的"
+                          f"在 crypto.funding_effective 无 period_h 记录）⇒ 按 8h 假设结；"
+                          f"产物 funding_period.source=assumed_8h", file=sys.stderr)
         elif pl.get("no_funding") or strat.config.get("no_funding"):
             crypto_extra += ["--no-funding"]
             # 资金费整轮关掉 ⇒ `funding_rate` 本轮**不适用**（不是"用了缺省"）
             _cost_src["funding_rate"] = "Auto"
+        else:
+            # ══════════════════════════════════════════════════════════════════════
+            # B4a（加密域重构 W1，2026-11-10；老板授权 P-3）：**资金费 fail-closed**
+            # ══════════════════════════════════════════════════════════════════════
+            # 此前 crypto 策略不声明资金费口径 ⇒ 静默落引擎缺省 `0.0001/8h`
+            # （≈ 10.95%/年），而库里真实周期 4h 占 62.3% ⇒ 那个缺省比真实**约高一倍**
+            # （实测 `real/fixed = 0.494`）。"没人选择过的假设"不许冒充成本口径 ——
+            # 与 nautilus「无数据即不收费」相反：我们选**拒跑**，因为静默的错成本比缺数据更贵。
+            raise BadArgs(
+                "未声明资金费口径：crypto 回测本轮会用到资金费，请在三者中**显式选一条** —— "
+                '① CONFIG["funding"] = "live"（用库内真实费率表，最准；按真实结算时刻逐笔结）；'
+                "② CONFIG[\"funding_rate\"] = <每次结算的费率，如 0.0001>"
+                "（固定费率敏感性分析；结算周期自动从 funding_effective.period_h 读）；"
+                "③ CONFIG[\"no_funding\"] = True（整轮不计资金费，只测价格）。"
+                "为什么不给缺省：旧行为是不声明就静默按 0.0001/8h 计，而库内实测 4h 周期占 "
+                "62.3% ⇒ 那个数比真实成本约高一倍，且没人知道自己用的是它（B4a，2026-11-10）")
         if pl.get("no_liquidation") or strat.config.get("no_liquidation"):
             crypto_extra += ["--no-liquidation"]
         # 🔴 B1（2026-11-10）收口：把**来源**交给引擎（一个旗标，只进产物、不改计算）。

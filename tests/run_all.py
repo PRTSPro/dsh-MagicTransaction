@@ -106,10 +106,13 @@ SUITES = [
     ("loop", "test_loop.py", "研发循环状态机"),
     ("reports", "test_reports.py", "回测产物 9 件套/复现"),
     ("crypto", ("test_crypto.py", "test_crypto_cost_provenance.py",
-                "test_crypto_meta_provenance.py"),
+                "test_crypto_meta_provenance.py",
+                "test_crypto_funding_required.py"),
      "加密域：源判定/universe/装配口径/市场路由/两域守卫"
      " + **成本/资金费来源回显**（B1：EngineDefault/Config/Flag 三态 + 零回归 + 撒谎必拒）"
-     " + **交易所真值入仓**（B6：meta_source 三态 + tiers_env + 新鲜度判据能变红）"),
+     " + **交易所真值入仓**（B6：meta_source 三态 + tiers_env + 新鲜度判据能变红）"
+     " + **资金费 fail-closed**（B4a：未声明 ⇒ BadArgs 给三条路；"
+     "B4c：fixed 路径自动读 period_h + 产物 period_source 出声 + `--funding-interval-h 8` 复现旧口径）"),
     # 2026-10-16 缺陷单 DEF-20261016-06：crypto: 清单的字符集 [A-Z0-9]{2,20} 比库内真实符号集窄
     # （symbol_meta 528 行里 5 个非 ASCII 符号）⇒ 一个符号就让整串（253 只）失配。本套件钉住
     # 「逐符号点名」：含负对照（旧文案必须判红）+ 真变异证明（关掉修复 ⇒ 17 例 FAIL）。
