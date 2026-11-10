@@ -7,7 +7,7 @@ r"""
 落什么（7 张表，全部 UTC naive 时间戳）：
 
     kline         symbol × freq × ts    OHLCV + 成交额 + 笔数 + 主动买入量
-    funding       symbol × funding_time 资金费率（per-8h 小数）+ 标记价
+    funding       symbol × funding_time 资金费率（**该次结算**的费率，不是 per-8h；周期见 period_h）+ 标记价
     open_interest symbol × period × ts  持仓量（币量 / 计价币额）
     long_short    symbol × kind × period × ts   多空比（三种口径）
     taker_ratio   symbol × period × ts  主动买卖量
@@ -58,8 +58,9 @@ r"""
 ⚠️ 必须知道的边界（写死在代码里，不靠调用方自觉）：
   ① **持仓量 / 多空比 / 主动买卖量 交易所只保留最近 30 天** —— 回补更早区间拿不到数据，
      不是本脚本的 bug（端点本身如此），`--full` 对这三个数据集无意义。
-  ② 资金费**每 8 小时**结算一次（00:00 / 08:00 / 16:00 UTC）；费率是 per-8h 小数，
-     **年化 = rate × 3 × 365**（不是 × 365）。
+  ② 资金费按**交易所给的周期**结算（**4h / 8h / 1h 三档**，库内实测 4h 62.1% / 8h 34.5% /
+     1h 3.3%；8h 档 = 00/08/16 UTC）；费率是**该次结算**的费率（不是 per-8h），
+     年化 = `rate × (24 / period_h) × 365` —— 只有折算成 per-8h 等价费率后才等价于 `× 3 × 365`。
   ③ 时间一律 UTC naive；加密 7×24，日频 date = **UTC 日**，与 A 股 Asia/Shanghai 交易日正交。
   ④ **标的池口径（D4，2026-10-15）**：`--symbols all` = Binance U 本位里的**可交易集** ——
      **非加密**（`TRADIFI_PERPETUAL`：黄金/美股/商品等，实测 221 个，`quoteAsset` 也是 USDT、

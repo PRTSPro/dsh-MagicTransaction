@@ -1018,7 +1018,10 @@ def parse_okx_candles(raw: list) -> list[tuple]:
 def parse_funding(raw: list) -> list[tuple]:
     """Binance 资金费历史 → `(funding_time, funding_rate, mark_price)`。
 
-    ⚠️ 费率是 **per-8h 小数**（`0.0001` = 0.01%）。**年化 = × 3 × 365**。
+    ⚠️ 费率是 **该次结算**的费率（`0.0001` = 0.01%），**不是 per-8h**（DEF-20261022-20）：
+    结算周期有 **4h / 8h / 1h** 三档（库内实测 4h 62.1% / 8h 34.5% / 1h 3.3%，真值列 =
+    `funding_effective.period_h`）⇒ **年化 = rate × (24 / period_h) × 365**；
+    只有把费率折算成「per-8h 等价」（`rate × interval_h / 8`）之后，才等价于旧的 `× 3 × 365`。
 
     ⚠️ **结算时间戳有毫秒抖动**：实测 `2026-09-27 08:00:00.001000`（交易所内部调度延迟）。
     不归整会让「8h 槽位判定」（`hour ∈ {0,8,16}`）与「按结算时刻去重」双双失效 ——
