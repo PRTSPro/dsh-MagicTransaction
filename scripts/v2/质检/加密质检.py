@@ -3598,6 +3598,39 @@ def c15_classify(meta: dict, have: dict, flags: dict, confs: dict, deltas: dict 
     return bad, lossy, ok_allowed, base_superset
 
 
+def _c15_base_split(base_sup: list) -> str:
+    """把 `base_superset` 桶渲染成判词片段（**轻/硬两档共用** ⇒ 措辞不会漂）。
+
+    🔴 2026-11-10（Lead 授权；拍板① 边界③ 的落地）：原**轻档**把 `c15_classify` 的第 4 个
+    返回值丢成 `_base` ⇒ "不可重建基线按 ⊇ 容忍"的单元被**静默计入"逐个对得上"**。
+    实测（`工作区/加密域重构_W5/_probe_c15_cause.py`，2026-10-06）：
+      `_fact_meta_rows()=525` / `_lake_day_counts()=528` / `_fact_meta_flags()=False`
+      ⇒ 命中 `base_superset`（不判红，这是对的）⇒ 但轻档判词写的是
+      "23,119 个单元**逐个对得上**" ⇒ **报告失真**，让人看不见"回填在基线日一行没落"。
+    本函数**只补报告**：`c15_classify()` 的判定逻辑（⊇ 规则 / 四桶 / 边界三条）**一个字没动**。
+    """
+    if not base_sup:
+        return ""
+    bk: dict = {}
+    per: dict = {}
+    for k, f, l, ck in base_sup:
+        _c = ck or "(账本无差异条目)"
+        bk[_c] = bk.get(_c, 0) + 1
+        per.setdefault(f"{k[0]}|{k[1] or '-'}", []).append((k[2], f, l))
+    parts = []
+    for g, items in sorted(per.items()):
+        days = sorted(d for d, _f, _l in items)
+        f0, l0 = items[0][1], items[0][2]
+        _l0 = "None" if l0 is None else f"{l0:,}"
+        _d0 = 0 if l0 is None else l0 - f0
+        parts.append(f"{g} {days[0]}..{days[-1]}（{len(days)} 天，事实层 {f0:,} vs 账本 "
+                     f"{_l0}，差 {_d0:+d}）")
+    return (f" / **{len(base_sup):,} 个「不可重建基线」单元按 `账本 ⊇ 事实层` 容忍**"
+            f"（不按 `==` 判：它们的事实层是冻结旧库导出的存量基线，旧库冻结后 v2 又经多轮"
+            f"补数变得更全；按台账归类：" + "、".join(f"{k} {v}" for k, v in sorted(bk.items()))
+            + "；点名：" + "；".join(parts[:3]) + ("…" if len(parts) > 3 else "") + "）")
+
+
 def _selftest_c15_cases() -> list:
     """C15 归因（2026-11-03，metrics_5m 10-25 账实分叉）的**离线**回归 —— 九例。
 
@@ -3676,6 +3709,15 @@ def _selftest_c15_cases() -> list:
         C15B_SKIP_BASELINE = _keep
     cases.append(("C15⑪ 开关 `C15B_SKIP_BASELINE=False` ⇒ 立即回到「一律比」（可一键回滚，不是静默开关）",
                   _off, f"关掉后 False→{_off}；复原={C15B_SKIP_BASELINE}"))
+    # ⑫ 拍板① 边界③ 的**报告侧**回归（2026-11-10）：轻档判词必须**点名** base_superset，
+    #    不许把它静默计入"逐个对得上"。这条能变红：把 `_c15_base_split` 改成 return "" 就红。
+    _b12 = [(("kline", "1d", "2026-10-06"), 525, 528, "")]
+    _t12 = _c15_base_split(_b12)
+    cases.append(("C15⑫（拍板①边界③）轻档判词必须**点名**「不可重建基线按 ⊇ 容忍」"
+                  "（含事实层/账本行数与差），空桶时**必须一个字都不产生**（否则正常单元也会被写脏）",
+                  ("容忍" in _t12 and "525" in _t12 and "528" in _t12 and "+3" in _t12
+                   and _c15_base_split([]) == ""),
+                  f"非空桶→{_t12[:70]}…；空桶→{_c15_base_split([])!r}"))
     return cases
 
 
@@ -3693,23 +3735,29 @@ def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
                 "SELECT dataset, freq, CAST(trade_date AS DATE), rows FROM import_log "
                 "WHERE granularity='unit' AND status='ok'").fetchall():
             led[(ds, freq or "", str(d))] = int(n)
-        bad, lossy, _, _base = c15_classify(meta, led, flags, confs)
+        bad, lossy, _, base_sup = c15_classify(meta, led, flags, confs)
+        # ★ 2026-11-10（Lead 授权）：**轻档也必须点名 `base_superset`** —— 拍板① 边界③ 明写
+        #    "命中后进 `base_superset` 桶并在判词里逐类点名条数，**不许静默计入通过**"，
+        #    而原轻档把第 4 个返回值丢成 `_base` ⇒ 26 个单元被静默算进"逐个对得上"（实测失真）。
+        #    ⚠️ 只补报告：`c15_classify()` 的判定逻辑一个字没动。
+        _sp = _c15_base_split(base_sup)
         if bad:
             ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 账本 {l}" for k, m, l in bad[:4])
             rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 vs 事实层）", "FAIL",
                     f"**{len(bad):,} 个单元**对不上（事实层 _meta.rows ≠ import_log unit.rows）——"
-                    f"账本与事实层已经分叉，先修账本（重跑对应单元入库）；例：{ex}")
+                    f"账本与事实层已经分叉，先修账本（重跑对应单元入库）；例：{ex}{_sp}")
         elif lossy:
             ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 账本 {l:,}（{w}）"
                            for k, m, l, w in lossy[:3])
             rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 vs 事实层）", "WARN",
                     f"{len(meta):,} 个单元中 **{len(lossy):,} 个是已登记的有损基线**"
                     f"（`_meta.rebuildable=false` + 台账 `source_skipped/raw_fuller/raw_only` ⇒ "
-                    f"业务层比事实层更全，**重跑修不回来**、不是账本分叉）：{ex}；"
+                    f"业务层比事实层更全，**重跑修不回来**、不是账本分叉）：{ex}{_sp}；"
                     f"⚠️ 本档只验账本，硬证据需 `--full`（逐日真 count(*)）")
         else:
             rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 vs 事实层）", "PASS",
-                    f"{len(meta):,} 个单元逐个对得上（事实层 _meta.rows == import_log unit.rows）；"
+                    f"{len(meta) - len(base_sup):,} 个单元逐个对得上（事实层 _meta.rows == "
+                    f"import_log unit.rows）{_sp}；"
                     f"⚠️ 本档**只验账本**，硬证据需 `--full`（逐日真 count(*)）")
         return
     lake = _lake_day_counts(con)
