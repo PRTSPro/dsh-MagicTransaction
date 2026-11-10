@@ -594,6 +594,73 @@ def test_p4_stale_threshold() -> None:
     chk("M9 5m 策略 19 分钟龄 ⇒ P4 阻塞", r["state"], "blocked")
 
 
+def test_p8_round_gap() -> None:
+    """P8 轮间隔上限 = **策略 bar + 3 分钟容差**（老板 2026-11-10 10:0x 签字：900s → 1080s）。
+
+    背景（2026-11-10 实测）：magic 一根 bar 一轮，近 500 轮间隔 **中位 897s / 最长 1011s**
+    （45.3% 的间隔 > 900s）⇒ 原 900s 阈值在健康态下每周期末尾假红 0~111 秒，
+    实测 02:47:36 命中一次（`间隔 > 15 分钟 ⇒ 调度器停摆`），02:50:20 自动恢复 TRADABLE。
+
+    变红方式（把哪行改回去）：
+      · `ROUND_GAP_MAX_S` 改回 `900.0` ⇒ **N3（1011s）、N4a（1040s）、N6（5m 1040s）红** ——
+        这几条正是线上假红的形状（N2 的 897s 在 900 以下，单靠它区分不出新旧口径）；
+      · 上限放到 20 分钟以上 ⇒ **N4b 红**（1081s 必须红）；
+      · 上限写成死值（不跟周期放大）⇒ **N5 红**（4h 策略 1 小时龄被误判）。
+    """
+    import live_crypto.intraday as IN
+    import tempfile as _tf
+
+    print("=== N P8 轮间隔上限（bar + 3 分钟容差）===")
+    chk("N1 常量 = 1080s（18 分钟）", P.ROUND_GAP_MAX_S, 1080.0)
+
+    def p8(age_s: float, *, bar_ms: int, interval: str, rounds: int = 3) -> dict:
+        """造一个轮次账本：**最新一行**距今 `age_s`（顺序与线上一致：新在末）。
+
+        ⚠️ 不能复用 `mkstate()`：那个 helper 是**倒序**写的（`rows[-1]` 是最旧的一行），
+        而 P8 读 `rows[-1]` 当"最后一行" ⇒ 用它造状态会让年龄凭空多出 (rounds-1)*300 秒。
+        """
+        old = IN.load_spec
+        d = Path(_tf.mkdtemp())
+        now_s = time.time()
+        with (d / "magic_rounds.jsonl").open("w", encoding="utf-8") as fh:
+            for i in reversed(range(rounds)):        # 先写最旧，最后写最新
+                ts = now_s - age_s - i * 897
+                fh.write(json.dumps({
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts)),
+                    "bar": "2026-11-10T01:15:00", "failed": 0, "placed": 0, "rejected": 0,
+                    "cache": {"ok": True}}) + "\n")
+        try:
+            IN.load_spec = lambda *a, **k: {"name": "t", "interval": interval,
+                                            "bar_ms": bar_ms}      # noqa: ARG005
+            return P.check_rounds(d, int(time.time() * 1000))
+        finally:
+            IN.load_spec = old
+
+    m5, m15, m4h = 300_000, 900_000, 14_400_000
+
+    # N2 15m 策略 · 轮间隔 897s（实测中位）⇒ **绿**（健康态）
+    chk("N2 15m 897s ⇒ P8 ok", p8(897, bar_ms=m15, interval="15m")["state"], "ok")
+
+    # N3 15m 策略 · 轮间隔 1011s（实测最长）⇒ **绿**（旧 900s 口径在线上判红的正是这一段）
+    r = p8(1011, bar_ms=m15, interval="15m")
+    chk("N3 15m 1011s ⇒ P8 ok（旧 900s 会判红）", r["state"], "ok")
+    chk("N3 叙述自证上限口径（bar 900s + 180s 容差）",
+        ("900s + 3 分钟容差" in r["detail"]) and ("1080s" in r["detail"]), True)
+
+    # 1040s（仍在 1080 内）⇒ 绿；1081s ⇒ **红**（真停摆照红）；端点 1080s ⇒ 绿
+    chk("N4a 15m 1040s ⇒ P8 ok", p8(1040, bar_ms=m15, interval="15m")["state"], "ok")
+    chk("N4b 15m 1081s ⇒ P8 blocked", p8(1081, bar_ms=m15, interval="15m")["state"], "blocked")
+    chk("N4c 15m 1079s（端点内侧）⇒ P8 ok", p8(1079, bar_ms=m15, interval="15m")["state"], "ok")
+
+    # N5 4h 策略 · 轮间隔 1 小时 ⇒ **绿**（上限跟着周期放大：4h+3 分钟）；5 小时 ⇒ 红
+    r = p8(3600, bar_ms=m4h, interval="4h")
+    chk("N5 4h 策略 3600s ⇒ P8 ok（上限随周期放大）", r["state"], "ok")
+    chk("N5b 4h 策略 5 小时 ⇒ blocked", p8(5 * 3600, bar_ms=m4h, interval="4h")["state"], "blocked")
+    # N6 5m 策略：取下限 1080s（= 签字值本身）
+    chk("N6 5m 策略 1040s ⇒ ok（下限 1080s）", p8(1040, bar_ms=m5, interval="5m")["state"], "ok")
+    chk("N6b 5m 策略 1081s ⇒ blocked", p8(1081, bar_ms=m5, interval="5m")["state"], "blocked")
+
+
 def main() -> int:
     test_tradable()
     test_blockers()
@@ -608,6 +675,7 @@ def main() -> int:
     test_cache_mismatch()
     test_margin_mode()
     test_p4_stale_threshold()
+    test_p8_round_gap()
     print(f"\n=== {PASS} PASS / {FAIL} FAIL ===")
     return 0 if FAIL == 0 else 1
 

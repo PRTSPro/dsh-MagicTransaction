@@ -63,8 +63,18 @@ RECONCILE_STALE_S = 1080.0
 RECONCILE_TOLERANCE_MS = 180_000
 #: 轮次账本文件名（`magic.run_round` 每轮 append 一行）
 MAGIC_ROUNDS_FILE = "magic_rounds.jsonl"
-#: 两轮之间允许的最大间隔（正常 5 分钟一根 bar；给 15 分钟容差）
-ROUND_GAP_MAX_S = 900.0
+#: P8 两轮之间允许的最大间隔的**下限/回落值** = **1080s（18 分钟）**
+#: （老板 2026-11-10 10:0x 签字：「P8 一并修」）。
+#:
+#: 口径与 P4/C2 **同一套**：**= 策略 bar + 3 分钟容差**（实际判定走 `round_gap_limit_s()`，
+#: 按活跃策略折算；本常量是下限 + 取不到策略时的回落值）⇒ 15m 策略 = **1080s**。
+#:
+#: 🔴 为什么 900s（原值）是假红：magic 现在是**一根 bar 一轮**，实测近 500 轮间隔
+#: **中位 897s / 最长 1011s**（45.3% 的间隔 > 900s）⇒ 每个周期末尾有 0~111 秒判红，
+#: 那一刻 `preflight` 整体 BLOCKED（2026-11-10T02:47:36 实测命中一次，02:50:20 自动恢复）。
+ROUND_GAP_MAX_S = 1080.0
+#: P8 的容差（毫秒）：**与 P4/C2 同一个 3 分钟**（`selfcheck.STALE_TOLERANCE_MS`）
+ROUND_GAP_TOLERANCE_MS = 180_000
 #: 保证金模式快照的新鲜度上限（`state/margin_mode.json`，由 execute 每轮回读后落盘）。
 #: 取 1 小时：magic 每 60s 一轮，一小时没更新 = 引擎已停，此时"逐仓"是历史事实，不能当现在的绿。
 MARGIN_MODE_STALE_S = 3600.0
@@ -125,6 +135,23 @@ def reconcile_stale_limit_s() -> tuple[float, str]:
         return derived, f"{iv} bar + {mins} 分钟容差 = {derived / 60:g} 分钟"
     return float(RECONCILE_STALE_S), (f"下限 {RECONCILE_STALE_S / 60:g} 分钟"
                                       f"（{iv} bar + {mins} 分钟容差 = {derived / 60:g} 分钟 < 下限）")
+
+
+def round_gap_limit_s() -> tuple[float, str]:
+    """P8 的轮间隔上限（秒）+ 口径说明：**= 活跃策略 bar + 3 分钟容差**（与 P4/C2 同口径）。
+
+    * 15m 策略 ⇒ `900 + 180 = 1080s`（= 老板 2026-11-10 签字的值，与 C2/P4 的 1080s 同口径）；
+    * 更短周期（5m）⇒ 取下限 `ROUND_GAP_MAX_S`（1080s，与 P4 同一处理：签的是判据阈值本身）；
+    * 更长周期（4h）⇒ 跟着放大（`4h + 3 分钟`），否则固定 18 分钟对 4h 策略**必然周期性假红**
+      （P3/C2/C3/P4 都踩过同一个坑）。
+    """
+    bar_ms, iv = active_bar_ms()
+    derived = (float(bar_ms) + float(ROUND_GAP_TOLERANCE_MS)) / 1000.0
+    mins = ROUND_GAP_TOLERANCE_MS // 60_000
+    if derived >= float(ROUND_GAP_MAX_S) - 1e-9:
+        return derived, f"{iv} bar {bar_ms / 1000:g}s + {mins} 分钟容差 = {derived:g}s"
+    return float(ROUND_GAP_MAX_S), (f"下限 {ROUND_GAP_MAX_S:g}s"
+                                    f"（{iv} bar {bar_ms / 1000:g}s + {mins} 分钟容差 = {derived:g}s < 下限）")
 
 
 # ─────────────────────────── 逐项检查 ───────────────────────────
@@ -248,8 +275,13 @@ def check_rounds(state: Path, now_ms: int) -> dict:
     看上去像"没信号"，实际是"跑一轮挂一轮"。本判据直接看**轮次账本**。
 
     判据（都不看"有没有下单"——没信号时不下单是正确的）：
-    * 最近一行 `ts` 距现在 > `ROUND_GAP_MAX_S` ⇒ 调度器停了；
+    * 最近一行 `ts` 距现在 > 轮间隔上限 ⇒ 调度器停了；上限 = **策略 bar + 3 分钟容差**
+      （`round_gap_limit_s()`；15m ⇒ 1080s。2026-11-10 老板签字：900s → 1080s，
+      原值在健康态下每周期末尾假红 0~111 秒，实测近 500 轮间隔中位 897s / 最长 1011s）；
     * 最近 6 轮里出现 `failed > 0` ⇒ 连续失败，点名最近的失败轮。
+
+    🔴 `detail` 必须**自证上限口径**（"上限 Xs = bar Ys + 180s"）—— 读的人要能一眼看出
+    这个上限是按 15m 还是 4h 算的，而不是又一个写死的常数。
     """
     f = state / MAGIC_ROUNDS_FILE
     if not f.exists():
@@ -293,9 +325,12 @@ def check_rounds(state: Path, now_ms: int) -> dict:
     detail = (f"共 {len(rows)} 轮｜最近 6 轮 failed={sum(int(r.get('failed') or 0) for r in recent)}"
               f"｜cache_ok 异常 {len(cache_bad)} 轮"
               f"｜最后 {gap_s / 60:.1f} 分钟前（bar={last.get('bar')}）")
-    if gap_s > ROUND_GAP_MAX_S:
-        return _bad("P8 轮次连续", detail + f"｜间隔 > {ROUND_GAP_MAX_S / 60:.0f} 分钟 ⇒ 调度器停摆",
-                    gap_s=round(gap_s, 1))
+    gap_limit_s, gap_note = round_gap_limit_s()
+    if gap_s > gap_limit_s:
+        return _bad("P8 轮次连续",
+                    detail + f"｜间隔 {gap_s:.0f}s > 上限 {gap_limit_s:g}s"
+                             f"（= {gap_note}）⇒ 调度器停摆",
+                    gap_s=round(gap_s, 1), gap_limit_s=gap_limit_s)
     if fails:
         return _bad("P8 轮次连续", detail + f"｜最近失败轮：{[r.get('ts') for r in fails][-3:]}",
                     failed=len(fails))
@@ -315,7 +350,8 @@ def check_rounds(state: Path, now_ms: int) -> dict:
         return _warn("P8 轮次连续",
                      detail + f"｜缓存与本轮有精度级差异（最大 {_prec[-1].get('max_rel')}，"
                               f"{_prec[-1].get('n_over_tol')} 行）—— 多源小数位不同，非污染")
-    return _ok("P8 轮次连续", detail)
+    return _ok("P8 轮次连续",
+               detail + f"（上限 {gap_limit_s:g}s = {gap_note}）")
 
 
 def check_pool_data(now_ms: int) -> dict:
