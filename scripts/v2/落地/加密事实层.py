@@ -812,7 +812,7 @@ def raw_plan(*, refresh: bool = False, datasets=None, freqs=None) -> dict:
     `datasets` / `freqs` 给了就**只读命中组的 `.meta`**。`classify_ident()` 是**纯字符串解析、
     零 I/O** ⇒ 过滤本身免费，而且**语义精确**（命中组仍然读它的**全部**文件 ⇒ `plan_days` 的
     `raw`/`partial`/`windows`/`idents` 四个键与全量**逐值相同**；判据 =
-    `工作区\加密域重构_W5\_probe_plan_equiv.py --check`）。
+    `工作区/加密域重构_W5/_probe_plan_equiv.py --check`）。
     实测（2026-11-10，523,177 份文件）：全量读 484,652 份 `.meta` = **354s**；
     只做 `kline|1d`（B10 回填的口径）时 ~31k 份 ≈ **23s（~15×）**。
 
