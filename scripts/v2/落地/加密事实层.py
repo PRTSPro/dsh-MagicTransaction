@@ -1145,12 +1145,42 @@ def _raw_engine():
 
 
 def _onboard_map(con) -> dict:
+    """`{symbol: onboard TIMESTAMP}` —— **基线库 ∪ 在役 v2 库**（v2 优先）。
+
+    🔴 2026-11-10（C3 回归修复的**前置**）：`connect_lake()` 挂的是**冻结基线库**，
+    它的 `symbol_meta` 是"当时的可交易快照"（实测 **528 行、不含任何退市标的**）⇒
+    `MYROUSDT` / `VANRYUSDT` / `AGIXUSDT` 这些退市标的**拿不到 onboard** ⇒
+    `_raw_group` 里"上市前不进 planned 分母"那条修不动（实测改完仍是 81/79）。
+    在役 v2 库的 `symbol_meta` 已被 B10 扩到 **689 行（含 SETTLING + delivery_date）**，
+    才是 onboard/status 的真源 ⇒ **并集：基线库打底，v2 覆盖**。
+    """
+    out: dict = {}
     try:
-        return {r[0]: r[1] for r in con.execute(
+        out = {r[0]: r[1] for r in con.execute(
             "SELECT symbol, try_cast(onboard_date AS TIMESTAMP) FROM symbol_meta").fetchall()}
     except Exception as e:                                       # noqa: BLE001
-        log(f"  ⚠️ 读 symbol_meta 失败（统计族上市下界退回窗口起点）：{type(e).__name__}: {e}")
-        return {}
+        log(f"  ⚠️ 读基线库 symbol_meta 失败（统计族上市下界退回窗口起点）："
+            f"{type(e).__name__}: {e}")
+    # 在役 v2 库（含退市标的）—— 单独连一次，读不到就退回只用基线库（安全方向）
+    try:
+        import duckdb as _duck
+        from lakedb import lake_attach as _la
+        _c2 = _duck.connect()
+        _c2.execute("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false")
+        _c2.execute("SET memory_limit='2GB'")
+        _c2.execute("SET threads=2")
+        try:
+            _la(_c2, "crypto", ro=True, use=True)
+            for s, d in _c2.execute(
+                    "SELECT symbol, try_cast(onboard_date AS TIMESTAMP) FROM symbol_meta").fetchall():
+                if d is not None:
+                    out[s] = d
+        finally:
+            _c2.close()
+    except Exception as e:                                       # noqa: BLE001
+        log(f"  ⚠️ 补读在役 v2 库 symbol_meta 失败（{type(e).__name__}: {e}）"
+            f"⇒ onboard 只用基线库（退市标的的上市下界将缺失）")
+    return out
 
 
 def _archive_engine():
@@ -1603,9 +1633,20 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
         #    正确口径：`planned` = `raw_replay_units` **给出的单元覆盖到的** (ident, 日)；
         #    "答不了"的那些已经进 `raw_unservable`（可数、点名），不该再算进 completeness 分母。
 
+        _onb = onboard.get(sym)          # `symbol_meta.onboard_date`（TIMESTAMP；可能 None）
         for _ud, _s2, _e2 in units:
             for _d in _ud:
                 if _d.isoformat() in days:
+                    # 🔴 2026-11-10（C3 回归修复 / 分母口径）：**上市前不可能有数据 ⇒ 不进 `planned`**。
+                    #    现场（实测）：`2024-03-01~04` 的 `planned 81 / served 79`，差的 2 只是
+                    #    `MYROUSDT` / `VANRYUSDT`（2024-03 才上市）⇒ 缺口 **2/81 = 2.47% > 2% 门槛**
+                    #    ⇒ `decide_kind` 判 `raw_half_shard` ⇒ **整天保留基线** ⇒ 167 只回填标的
+                    #    在这些日子**一行都没落** ⇒ C3 从 0 变 276（`AGIXUSDT 1d 2024-03-01..04`）。
+                    #    这是**分母错**（不是"证据不够"），与 `raw_unservable` 扣分母同族：
+                    #    "答不了"的 ident 已在 `raw_unservable` 点名，不该再算进 completeness 分母；
+                    #    同理"那天还没上市"的 ident 也不该算 —— 它本来就不该出数。
+                    if _onb is not None and _onb.date() > _d:
+                        continue
                     day_planned.setdefault(_d.isoformat(), set()).add(ident)
 
         def _consume(sel: list, s, e, window_mode: str = "unit") -> int:
