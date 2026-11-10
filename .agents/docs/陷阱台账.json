@@ -3170,6 +3170,16 @@
    "judge": null,
    "review_due": "2027-03-10",
    "note": null
+  },
+  "6e9782b90be8": {
+   "title": "🚨 加密 `--start/--end` **必须 `YYYY-MM-DD`** —— 照归档的「月」格式传参会让 `加密日更.py` 直接 `ValueError`（2026-11-10 实测，B10 回填踩到）",
+   "line": 3212,
+   "kind": "header",
+   "status": "KNOW",
+   "carrier": "scripts/v2/落地/加密日更.py::_d()",
+   "judge": null,
+   "review_due": "2027-03-10",
+   "note": "用法陷阱（**不是**代码缺陷）：`--start/--end` 的全链契约是 `YYYY-MM-DD`；`_visionsrc.py` docstring 写的是**归档路径**的月粒度，照它传月格式 ⇒ `加密日更.py::_d()` 抛 ValueError 且进程被异常打断（无台账行，易误读成源故障）。复现：`加密日更.py --raw-only --start 2023-01`。同族闭集（`kline.src` 只许可 baseline/raw/NULL）见技能 crypto-cli references/变更与口径.md §5。"
   }
  }
 }
