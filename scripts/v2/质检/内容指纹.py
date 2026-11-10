@@ -11,7 +11,14 @@ r"""内容指纹（Q5/Q10 落地，2026-10-04）
 
 **两个域**（各自独立的 lake 与账本表，故障域不串线）：
   biz    ：业务层 5 频（1/5/15/30min + day），账本 biz.fingerprint_log
-  crypto ：K 线 5 频 + 资金费，账本 crypto.fingerprint_log（UTC 日口径）
+  crypto ：K 线 **8 频**（1m/5m/15m/30m/1h/4h/8h/1d）+ 资金费 + **4 个统计族**
+           （open_interest / long_short / taker_ratio / metrics_5m）= **13 个 key**，
+           账本 crypto.fingerprint_log（UTC 日口径）。
+           🔴 2026-11-10（数据侧三件套 ②）：原只覆盖 6 个 key（K 线 5 频 + 资金费）⇒
+           30m/4h/8h 与统计族的"源静默改历史"**完全没有判据**。补齐到 13 个，同时引入
+           **按日批量查询**（kline 8 档 `GROUP BY freq` 一条、四族+funding `UNION ALL` 一条）
+           —— 13 个 key 的墙钟反而比原来 6 个**更快**（实测 6.81s → 3.76s，见
+           `DOMAINS["crypto"]["batch"]` 的实测读数）。
 
 指纹 = sha1(键|日|行数|sum(vol)|sum(int(amount))|sum(int(close*1e4))|min|max) 前 16 位。
 ⚠️ **所有分量必须「顺序无关且精确」**：实测 sum(double) 在并行下求和顺序不定 ——
@@ -107,7 +114,7 @@ def _biz_specs():
 
 def _crypto_specs():
     out = {}
-    for f in ("1m", "5m", "15m", "1h", "1d"):
+    for f in ("1m", "5m", "15m", "30m", "1h", "4h", "8h", "1d"):
         out["kline:" + f] = ("SELECT count(*), sum(CAST(volume AS BIGINT)), "
                              "sum(CAST(round(quote_volume) AS BIGINT)), "
                              "sum(CAST(round(close * 10000) AS BIGINT)), min(close), max(close) "
@@ -115,7 +122,72 @@ def _crypto_specs():
     out["funding"] = ("SELECT count(*), sum(CAST(round(funding_rate * 10000000000) AS BIGINT)), "
                       "0, 0, min(mark_price), max(mark_price) "
                       "FROM funding WHERE CAST(funding_time AS DATE) = DATE '{d}'")
+    # 🔴 2026-11-10（数据侧三件套 ②「内容指纹覆盖面 6/13 → 全量」）：补 4 张**统计族**。
+    #    为什么它们也该有指纹：源侧同样会**静默重算历史**（交易所按标的合并/回算统计），
+    #    而统计族**只有 ~30 天源侧窗口** ⇒ 被改过就永久不可再生，比 kline 更急。
+    #    ⚠️ 聚合式纪律与 kline 同源：**所有 double 先 round 成整数再求和**
+    #    （浮点求和在并行下顺序不定 ⇒ 会天天假报「历史改写」，见模块 docstring 第 18 行）。
+    #    ⚠️ 第 4 位对 open_interest/metrics_5m 写 0（没有"第 3 个可求和的量"），
+    #       但要与 `_batch_stats` 里的字面量**逐字一致**（批量档与单查档同式，否则 digest 会岔）。
+    out["open_interest"] = (
+        "SELECT count(*), sum(CAST(round(sum_open_interest) AS BIGINT)), "
+        "sum(CAST(round(sum_open_interest_value) AS BIGINT)), 0, "
+        "min(sum_open_interest), max(sum_open_interest) "
+        "FROM open_interest WHERE CAST(ts AS DATE) = DATE '{d}'")
+    out["long_short"] = (
+        "SELECT count(*), sum(CAST(round(long_account * 1000000) AS BIGINT)), "
+        "sum(CAST(round(short_account * 1000000) AS BIGINT)), "
+        "sum(CAST(round(long_short_ratio * 1000000) AS BIGINT)), "
+        "min(long_short_ratio), max(long_short_ratio) "
+        "FROM long_short WHERE CAST(ts AS DATE) = DATE '{d}'")
+    out["taker_ratio"] = (
+        "SELECT count(*), sum(CAST(round(buy_vol) AS BIGINT)), "
+        "sum(CAST(round(sell_vol) AS BIGINT)), "
+        "sum(CAST(round(buy_sell_ratio * 1000000) AS BIGINT)), "
+        "min(buy_sell_ratio), max(buy_sell_ratio) "
+        "FROM taker_ratio WHERE CAST(ts AS DATE) = DATE '{d}'")
+    out["metrics_5m"] = (
+        "SELECT count(*), sum(CAST(round(sum_open_interest) AS BIGINT)), "
+        "sum(CAST(round(sum_open_interest_value) AS BIGINT)), "
+        "sum(CAST(round(count_long_short_ratio * 1000000) AS BIGINT)), "
+        "min(sum_open_interest), max(sum_open_interest) "
+        "FROM metrics_5m WHERE CAST(ts AS DATE) = DATE '{d}'")
     return out
+
+
+#: 统计族在批量档里的 (表, 时间列, 聚合式) —— 聚合式**必须与 `_crypto_specs` 里逐字相同**
+#: （`_selftest` 用内存库逐值比对 ⇒ 任一处岔开就红）。
+_CRYPTO_STATS_BATCH = (
+    ("open_interest", "ts",
+     "count(*), sum(CAST(round(sum_open_interest) AS BIGINT)), "
+     "sum(CAST(round(sum_open_interest_value) AS BIGINT)), 0, "
+     "min(sum_open_interest), max(sum_open_interest)"),
+    ("long_short", "ts",
+     "count(*), sum(CAST(round(long_account * 1000000) AS BIGINT)), "
+     "sum(CAST(round(short_account * 1000000) AS BIGINT)), "
+     "sum(CAST(round(long_short_ratio * 1000000) AS BIGINT)), "
+     "min(long_short_ratio), max(long_short_ratio)"),
+    ("taker_ratio", "ts",
+     "count(*), sum(CAST(round(buy_vol) AS BIGINT)), sum(CAST(round(sell_vol) AS BIGINT)), "
+     "sum(CAST(round(buy_sell_ratio * 1000000) AS BIGINT)), "
+     "min(buy_sell_ratio), max(buy_sell_ratio)"),
+    ("metrics_5m", "ts",
+     "count(*), sum(CAST(round(sum_open_interest) AS BIGINT)), "
+     "sum(CAST(round(sum_open_interest_value) AS BIGINT)), "
+     "sum(CAST(round(count_long_short_ratio * 1000000) AS BIGINT)), "
+     "min(sum_open_interest), max(sum_open_interest)"),
+)
+_CRYPTO_KLINE_FREQS = ("1m", "5m", "15m", "30m", "1h", "4h", "8h", "1d")
+_CRYPTO_KLINE_AGG = ("count(*), sum(CAST(volume AS BIGINT)), "
+                     "sum(CAST(round(quote_volume) AS BIGINT)), "
+                     "sum(CAST(round(close * 10000) AS BIGINT)), min(close), max(close)")
+#: funding 也并进同一条 `UNION ALL`（它是单 key，单独一条查询与并进去**代价相同**，
+#: 并进去还能少 1 条/日；聚合式必须与 `_crypto_specs["funding"]` 逐字一致）。
+_CRYPTO_FUNDING_BATCH = ("funding", "funding_time",
+                         "count(*), sum(CAST(round(funding_rate * 10000000000) AS BIGINT)), "
+                         "0, 0, min(mark_price), max(mark_price)")
+#: 批量档「union 组」的完整零件表：四统计族 + funding（键 = 表名，与 `specs` 的 key 同名）。
+_CRYPTO_BATCH_PARTS = _CRYPTO_STATS_BATCH + (_CRYPTO_FUNDING_BATCH,)
 
 DOMAINS = {
     "biz": {"lake": "biz", "table": "fingerprint_log", "specs": _biz_specs(),
@@ -124,12 +196,30 @@ DOMAINS = {
     "crypto": {"lake": "crypto", "table": "fingerprint_log", "specs": _crypto_specs(),
                "days_sql": "SELECT DISTINCT CAST(ts AS DATE) AS d FROM kline WHERE freq='1d' ORDER BY d DESC",
                "days_note": "kline 1d 的 UTC 日",
+               # 🔴 2026-11-10（覆盖面 6→13 的**成本**对策）：批量档 = **一个 (组, 日) 一条查询**。
+               #    实测（干净进程，近 5 天）：kline 8 档逐 (key,日) 单查 40 条 = **4,645ms**，
+               #    而逐日 `GROUP BY freq` 5 条 = **596ms**（7.8×）；四统计族 20 条 = 1,340ms、
+               #    UNION ALL 5 条 = 1,126ms。⇒ 13 个 key 的总代价 ≈ **1.9s，比原来的 6 个 key
+               #    还快**（原 5 档 kline 单查 ≈ 3.4s）。逐值等价性由 `_selftest` 在内存库上钉死。
+               #    ⚠️ **别改成"整窗口一条 `IN (d1,d2,…)`"**：实测 37.8s（分区裁剪失效，慢 10 倍）。
+               "batch": [
+                   {"kind": "freq", "table": "kline", "ts": "ts", "agg": _CRYPTO_KLINE_AGG,
+                    "freqs": _CRYPTO_KLINE_FREQS, "key": "kline:{freq}"},
+                   {"kind": "union", "parts": _CRYPTO_BATCH_PARTS},
+               ],
                # 指纹 key -> import_log 的 (dataset, freq)；freq=None 表示该 dataset 下不分 freq。
-               # ⚠️ 只有 **参与指纹的** 数据集才映射 —— long_short/open_interest/taker_ratio/
-               # symbol_meta 不进指纹，它们的 partial 与我们无关（多算会误排除）。
+               # ⚠️ 只有 **参与指纹的** 数据集才映射 —— symbol_meta 不进指纹（它没有时间序列）。
+               # 🔴 2026-11-10：30m/4h/8h + 四个统计族全部登记（漏登记 = 该 key 永远判不了"定稿"，
+               #    会被 `_unsettled`/`_declared_rows` 静默放行，等于检测能力没开）。
                "key_src": {"kline:1m": ("kline", "1m"), "kline:5m": ("kline", "5m"),
-                           "kline:15m": ("kline", "15m"), "kline:1h": ("kline", "1h"),
-                           "kline:1d": ("kline", "1d"), "funding": ("funding", None)},
+                           "kline:15m": ("kline", "15m"), "kline:30m": ("kline", "30m"),
+                           "kline:1h": ("kline", "1h"), "kline:4h": ("kline", "4h"),
+                           "kline:8h": ("kline", "8h"), "kline:1d": ("kline", "1d"),
+                           "funding": ("funding", None),
+                           "open_interest": ("open_interest", None),
+                           "long_short": ("long_short", None),
+                           "taker_ratio": ("taker_ratio", None),
+                           "metrics_5m": ("metrics_5m", None)},
                # 🔴 2026-10-05 review GATE-NEW-01：crypto 的 1d 日期源**含当日未走完的 UTC 日**
                # （biz 侧取 import_log，天然不含当日 ⇒ 两域口径原本不对称）。基线于是记的是
                # provisional 快照，次日 ⑥b 一补完就判「历史改写」⇒ 每个日更周期末门禁红一次
@@ -258,6 +348,102 @@ def _selftest_gap_heal():
         con.close()
 
 
+def zero_checked_keys(results):
+    """**逐 key 覆盖守卫**（2026-11-10 加）：返回 `[(域, key)]` —— 声明了但本窗口里**一条都没比过**。
+
+    🔴 起因（覆盖面 6→13 的配套）：`zero_checked_domains` 只保证"这个域至少比了一条"。
+    13 个 key 里某个 key 没有基线（新加 key 还没建档）或整窗被判未定稿时，它**一条也没比**，
+    而域级 `checked` 依然 > 0 ⇒ 那个 key 的检测能力是**没开**却全程绿灯
+    —— 与 2026-11-10 那次"crypto 域 0 条被 biz 带绿"是同一个病的**下一层**。
+
+    判据：`declared keys` − `keys_compared`（`keys_compared` 由 `run_domain` 给，state != new）。
+    ⚠️ 纯函数，便于自证（`self_test` 里造"某 key 没基线"的夹具 ⇒ 必须点名）。
+    """
+    out = []
+    for r in (results or []):
+        compared = set(r.get("keys_compared") or [])
+        for k in (r.get("keys") or []):
+            if k not in compared:
+                out.append((r.get("domain", "?"), k))
+    return out
+
+
+def _selftest_batch_equivalence():
+    """🔴 2026-11-10（覆盖面 6→13）：**批量档与逐 key 单查必须逐值等价**（内存库，离线）。
+
+    批量档（`DOMAINS["crypto"]["batch"]`）是为了**成本**才引入的；它一旦与 `specs` 的聚合式
+    分叉，digest 就会全账本失配（= 天天假报"历史改写"）。这里在内存库里造 8 档 kline +
+    4 张统计族的同形数据，**逐 key** 比 `_batch_rows_for_day` 与 `specs[key]` 的六元组。
+
+    红法：把任一聚合式改一个字符（如 `round(... * 1000000)` → `* 100000`）、
+    或把某张表从 `batch.parts` 里删掉（⇒ 该 key 回落到单查，值仍等 ⇒ 需要另外一条断言
+    检查"批量档确实覆盖了它"，见 `_selftest_batch_covers_all_keys`）。
+    """
+    import duckdb as _dd
+    c = _dd.connect()
+    c.execute("CREATE TABLE kline (symbol VARCHAR, freq VARCHAR, ts TIMESTAMP, "
+              "volume DOUBLE, quote_volume DOUBLE, close DOUBLE)")
+    for tbl, _ts, _agg in _CRYPTO_STATS_BATCH:
+        cols = {"open_interest": "sum_open_interest DOUBLE, sum_open_interest_value DOUBLE",
+                "long_short": "long_account DOUBLE, short_account DOUBLE, long_short_ratio DOUBLE",
+                "taker_ratio": "buy_vol DOUBLE, sell_vol DOUBLE, buy_sell_ratio DOUBLE",
+                "metrics_5m": ("sum_open_interest DOUBLE, sum_open_interest_value DOUBLE, "
+                               "count_long_short_ratio DOUBLE")}[tbl]
+        c.execute(f"CREATE TABLE {tbl} (symbol VARCHAR, ts TIMESTAMP, {cols})")
+    # funding 单独建（列名不同：`funding_time`），它在批量档里与四族共用同一条 UNION ALL。
+    c.execute("CREATE TABLE funding (symbol VARCHAR, funding_time TIMESTAMP, "
+              "funding_rate DOUBLE, mark_price DOUBLE)")
+    day = "2026-11-09"
+    for i, f in enumerate(_CRYPTO_KLINE_FREQS):
+        for s in (1, 2, 3):                       # 3 只标的、值取到 6 位小数（测 round 保真）
+            c.execute("INSERT INTO kline VALUES (?, ?, CAST(? AS TIMESTAMP), ?, ?, ?)",
+                      [f"S{s}", f, f"{day} 0{i % 10}:00:00",
+                       1000.123456 + s + i, 2000.5 + s, 3.1415926 + i + s * 0.0000001])
+    for tbl, ts, _agg in _CRYPTO_STATS_BATCH:
+        for s in (1, 2, 3):
+            if tbl == "open_interest":
+                c.execute(f"INSERT INTO {tbl} VALUES (?, CAST(? AS TIMESTAMP), ?, ?)",
+                          [f"S{s}", f"{day} 00:00:00", 1234.5678 + s, 9876.54321 + s])
+            elif tbl == "long_short":
+                c.execute(f"INSERT INTO {tbl} VALUES (?, CAST(? AS TIMESTAMP), ?, ?, ?)",
+                          [f"S{s}", f"{day} 00:00:00", 0.5123456 + s / 1000,
+                           0.4876544 + s / 1000, 1.0501234 + s / 1000])
+            elif tbl == "taker_ratio":
+                c.execute(f"INSERT INTO {tbl} VALUES (?, CAST(? AS TIMESTAMP), ?, ?, ?)",
+                          [f"S{s}", f"{day} 00:00:00", 111.5 + s, 222.25 + s, 0.5012345 + s / 1000])
+            else:
+                c.execute(f"INSERT INTO {tbl} VALUES (?, CAST(? AS TIMESTAMP), ?, ?, ?)",
+                          [f"S{s}", f"{day} 00:00:00", 55555.5 + s, 66666.25 + s,
+                           1.2345678 + s / 1000])
+    c.execute("INSERT INTO funding VALUES ('S1', CAST('2026-11-09 08:00:00' AS TIMESTAMP), "
+              "0.00012345, 68000.5)")
+    dom = DOMAINS["crypto"]
+    batch = _batch_rows_for_day(c, dom, day)
+    bad = []
+    for key, tmpl in dom["specs"].items():
+        single = tuple(float(x) if isinstance(x, float) else x
+                       for x in c.execute(tmpl.format(d=day)).fetchone())
+        got = batch.get((key, day))
+        if got is None:
+            continue                              # 该 key 不走批量档（funding 就是这样，允许）
+        if tuple(float(x) if isinstance(x, float) else x for x in got) != single:
+            bad.append((key, got, single))
+    c.close()
+    return bad
+
+
+def _selftest_batch_covers_all_keys():
+    """批量档必须真的覆盖"它声明覆盖"的 key（否则某个 key 悄悄回落到单查 = 成本失控而无人知）。"""
+    dom = DOMAINS["crypto"]
+    claimed = set()
+    for b in dom.get("batch") or []:
+        if b.get("kind") == "freq":
+            claimed |= {b["key"].format(freq=f) for f in b["freqs"]}
+        elif b.get("kind") == "union":
+            claimed |= {tbl for tbl, _ts, _agg in b["parts"]}
+    return sorted(claimed - set(dom["specs"].keys())), sorted(set(dom["specs"].keys()) - claimed)
+
+
 def zero_checked_domains(results):
     """**分域假绿守卫**：返回「本次一条都没比对」的域名清单（按传入顺序）。
 
@@ -378,6 +564,35 @@ def self_test(verbose=False):
         # 🔴 2026-11-10 加：**账本两粒度不重复计数** + **分域假绿守卫点名**
         #    （crypto `checked=0 / underfilled=30` 却整轮判绿的根因回归；退回旧实现此条必红）。
         ("账本两粒度：unit 汇总行不许当明细再累加一次（否则全域 checked=0 假绿）", _gd is None),
+    ]
+    # 🔴 2026-11-10（覆盖面 6/13 → 13）：批量化不许改 digest + 逐 key 覆盖守卫 + key_src 齐备。
+    _bq = _selftest_batch_equivalence()
+    _bc_missing, _bc_uncovered = _selftest_batch_covers_all_keys()
+    _dom = DOMAINS["crypto"]
+    cases += [
+        ("覆盖面：crypto 声明 **13 个 key**（8 档 kline + funding + 4 统计族）；"
+         "退回 6 个 ⇒ 本条红（现 %d 个：%s）" % (len(_dom["specs"]), sorted(_dom["specs"])),
+         len(_dom["specs"]) == 13),
+        ("覆盖面：**每个 key 都有 `key_src`**（漏登记 ⇒ 该 key 永远判不了「定稿」，"
+         "检测能力静默没开；缺：%s）" % (sorted(set(_dom["specs"]) - set(_dom["key_src"])) or "无"),
+         set(_dom["specs"]) - set(_dom["key_src"]) == set()),
+        ("批量档**逐值等价**于逐 key 单查（内存库 8 档 + 4 族；聚合式改一个字符 ⇒ "
+         "digest 全账本失配；不一致：%s）" % (_bq[:2],),
+         _bq == []),
+        ("批量档没声明超出 `specs` 的 key、也没漏掉该批量的 key（漏 ⇒ 悄悄回落单查、成本失控；"
+         "多余=%s 未覆盖=%s）" % (_bc_missing, _bc_uncovered),
+         _bc_missing == [] and _bc_uncovered == []),
+        # 逐 key 覆盖守卫：某 key 一条都没比过 ⇒ 必须点名（纯函数夹具）
+        ("逐 key 假绿守卫：窗口内没比过的 key ⇒ 点名（域级 checked>0 不能替它背书）",
+         zero_checked_keys([{"domain": "crypto", "keys": ["a", "b", "c"],
+                             "keys_compared": ["a", "c"]}]) == [("crypto", "b")]
+         and zero_checked_keys([{"domain": "x", "keys": ["a"], "keys_compared": ["a"]}]) == []),
+        # 阈值与口径没被顺手放宽（本轮只加覆盖面，不动松紧）
+        ("覆盖面轮**没放宽**：`FP_VER`=1、crypto 排除当日、classify 口径不变"
+         "（FP_VER=%s exclude_today=%s）" % (FP_VER, _dom.get("exclude_today")),
+         FP_VER == 1 and _dom.get("exclude_today") is True
+         and classify(("d1", 100), "d2", 100) == "changed"
+         and classify(("d1", 30), "d2", 342) == "grown"),
     ]
 
     if verbose:
@@ -510,6 +725,33 @@ def _is_underfilled(dom, declared, key, d, actual):
 _UNDER_KEEP = 200
 
 
+def _batch_rows_for_day(con, dom, day) -> dict:
+    """→ `{(key, day): (n, v, ao, co, lo, hi)}`（该日**批量档**覆盖的全部 key）。
+
+    批量档（`dom["batch"]`）= 把"一个组内所有 key"并成一条查询：
+      · `kind="freq"`：`GROUP BY freq`（kline 8 档 → 1 条）；
+      · `kind="union"`：每张表一条 SELECT 再 `UNION ALL`（四统计族 → 1 条）。
+    ⚠️ **只按"日"批，不按"窗口"批**：实测整窗口一条 `IN (d1..d5)` 会 37.8s
+    （分区裁剪失效，慢 10 倍）——见 `DOMAINS["crypto"]["batch"]` 的注释。
+    ⚠️ 聚合式必须与 `specs[key]` **逐字一致**（`_selftest` 在内存库上逐值比对）。
+    """
+    out = {}
+    for b in dom.get("batch") or []:
+        if b.get("kind") == "freq":
+            freqs = b["freqs"]
+            sql = ("SELECT freq, %s FROM %s WHERE freq IN (%s) AND CAST(%s AS DATE) = DATE '%s' "
+                   "GROUP BY freq"
+                   % (b["agg"], b["table"], ",".join("'%s'" % x for x in freqs), b["ts"], day))
+            for r in con.execute(sql).fetchall():
+                out[(b["key"].format(freq=r[0]), day)] = tuple(r[1:])
+        elif b.get("kind") == "union":
+            parts = ["SELECT '%s' AS k, %s FROM %s WHERE CAST(%s AS DATE) = DATE '%s'"
+                     % (tbl, agg, tbl, ts, day) for tbl, ts, agg in b["parts"]]
+            for r in con.execute(" UNION ALL ".join(parts)).fetchall():
+                out[(r[0], day)] = tuple(r[1:])
+    return out
+
+
 def process(con, dom, days, keys, table, no_write, accept_grown=False,
             accept_changed=False):
     stored = read_stored(con, table)
@@ -524,12 +766,25 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False,
     # 🔴 2026-11-10：「未定稿」原先只报个数 ⇒ 三十条全被跳过也只看到 `underfilled=30`。
     # 具名清单让它**指向具体 (key, 日) 与差多少**（"跳过的东西"必须能被看见）。
     under_detail: list = []
+    # 批量档（2026-11-10）：一个"组"一天一条查询；取不到就直接回落逐 key 单查（结果等价，只是慢）。
+    # 任何异常 ⇒ 整批放弃（`batch_by_day=None`）—— 优化失败不许影响判据本身。
+    batch_by_day = None
+    if dom.get("batch"):
+        try:
+            batch_by_day = {}
+            for d in days:
+                batch_by_day.update(_batch_rows_for_day(con, dom, d))
+        except Exception:                                        # noqa: BLE001
+            batch_by_day = None
     for key in keys:
         tmpl = dom["specs"][key]
         for d in days:
             if (key, d) in skip:
                 continue   # 未定稿（账本 partial），跳过（不计入条数，见下方打印）
-            n, v, ao, co, lo, hi = con.execute(tmpl.format(d=d)).fetchone()
+            row = batch_by_day.get((key, d)) if batch_by_day is not None else None
+            if row is None:
+                row = con.execute(tmpl.format(d=d)).fetchone()
+            n, v, ao, co, lo, hi = row
             n = int(n or 0)
             _dec = _declared_of(dom, declared, key, d)
             if _dec is not None and n < _dec:
@@ -758,6 +1013,10 @@ def run_domain(con, name, a, quiet=False):
                      "  !! 写后核对不过 %d" % len(vb) if vb else ""), flush=True)
     return {"domain": name, "days": len(days), "keys": keys, "chunks": len(slabs),
             "skipped": skipped, "underfilled": under, "under_detail": under_detail,
+            # 🔴 2026-11-10（覆盖面 6→13 的**配套守卫**）：哪些 key 本窗口里**真的比过基线**。
+            #    "声明的 key" ≠ "有牙的 key" —— 新加的 key 若没有基线（或整窗被跳过），
+            #    它就一条都没比 ⇒ `checked` 总数照样 > 0，但那个 key 的检测能力等于**没开**。
+            "keys_compared": sorted({x["key"] for x in allcur if x["state"] != "new"}),
             "cur": allcur, "verify_bad": vb_all, "dup": dup,
             "range": [str(days[0]), str(days[-1])]}
 
@@ -865,6 +1124,21 @@ def main() -> int:
               "      逐个域的原因见上方「未定稿」具名清单与 --json 的 underfilled_detail。"
               % ("、".join(zero_doms), checked))
         ok = False
+    # 🔴 2026-11-10（覆盖面 6→13 的配套守卫，**变严**）：**逐 key** 也要真比过。
+    #    `zero_checked_domains` 只保证"这个域至少比了一条"；13 个 key 里若有一个没基线
+    #    （新加 key 还没建档 / 整窗被跳过），它的检测能力就是**没开**，而总数照样绿 ——
+    #    与 2026-11-10 那次"crypto 域 0 条被 biz 带绿"是同一个病的下一层。
+    zero_keys = zero_checked_keys(results)
+    if zero_keys:
+        _names = "、".join("%s/%s" % (d, k) for d, k in zero_keys)
+        _dom0 = zero_keys[0][0]
+        _days0 = (results[0]["days"] if results else 5)
+        print("FAIL：以下 key 在本窗口**一条都没比过**（没有基线，或整窗被判未定稿）：" + _names + "\n"
+              "      —— 逐 key 覆盖守卫：`checked=" + str(checked) + "` 是合计，"
+              "不能替某个 key 的检测能力背书。\n"
+              "      处置：`" + "%PY% scripts\\v2\\质检\\内容指纹.py --domain " + _dom0
+              + " --days " + str(_days0) + "`（**写模式**建档）后重跑。")
+        ok = False
     # 真·源改历史 = 行数不变而内容变 / 行数变少；「补齐」（行数增加）不判红（见 docstring）。
     rewrite = changed + shrunk
 
@@ -878,9 +1152,14 @@ def main() -> int:
                                                 # 具名清单（截断在 _UNDER_KEEP 条，计数不受限）
                                                 "underfilled_detail": r.get("under_detail", []),
                                                 "verify_failed": len(r["verify_bad"]),
+                                                # 2026-11-10：本窗口**真比过基线**的 key（逐 key 覆盖的证据）
+                                                "keys_compared": r.get("keys_compared", []),
                                                 "dup_rows": r["dup"]} for r in results],
                                    # 分域假绿守卫的点名结果（空 = 每个域都真比过）
                                    "checked_zero_domains": zero_doms,
+                                   # 逐 key 覆盖守卫的点名结果（空 = 13 个 key 每个都至少比了一条）
+                                   "checked_zero_keys": [{"domain": d, "key": k}
+                                                         for d, k in zero_keys],
                                    "checked": checked, "new": new,
                                    "changed": len(changed), "shrunk": len(shrunk),
                                    "grown": len(grown),
