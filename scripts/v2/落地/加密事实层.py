@@ -293,7 +293,7 @@ _KNOWN_FLAGS = (
     "--limit", "--full", "--sample", "--against-lake", "--raw-wins-always",
     "--skip-mem-guard", "--keep-stage", "--refresh-inventory", "--rebuild-progress",
     "--emit-day-source", "--emit-raw-fuller", "--baseline-lake", "--quiet", "--symbols",
-    "--check-daysource",
+    "--check-daysource", "--merge-vision",
 )
 _VALUE_FLAGS = ("--date", "--start", "--end", "--datasets", "--freqs", "--limit", "--sample",
                  "--baseline-lake", "--symbols")
@@ -3033,7 +3033,9 @@ def parse_args(argv: list) -> dict:
         if unknown:
             raise SystemExit(f"--freqs 有未知周期 {unknown}（可用：{list(FREQS)}）")
         a["freqs"] = fq
-    acts = [k for k in ("plan", "from_lake", "from_raw", "verify", "self_test",
+    # `merge_vision` 列进"动作"只为让它走到 main 的**显式 not-implemented**
+    # （DEF-20261111-17）；不给它实现、也不让它落进下面的泛化"未知动作"分支。
+    acts = [k for k in ("plan", "from_lake", "from_raw", "merge_vision", "verify", "self_test",
                         "rebuild_progress", "emit_day_source", "emit_raw_fuller",
                         "check_daysource")
             if a.get(k)]
@@ -3889,11 +3891,18 @@ def main(argv: list) -> int:
         return 0
 
     if act == "merge_vision":
-        con = connect_lake()
-        d = merge_vision(con, opts)
-        _emit(not d["errors"], {"merge_vision": d},
-              code="" if not d["errors"] else "merge_incomplete")
-        return 0 if not d["errors"] else 1
+        # 🔴 2026-11-11（DEF-20261111-17）：`--merge-vision` 在 2026-11-10 的 B10 提交
+        #    （8439c91）里只登记了**动作名 / 参数 / 分支**，实现函数**从未落地** ——
+        #    该分支一旦被选中就是 NameError（门禁「未定义名检查」2026-11-11 02:43 抓到）。
+        #    B10 的合并写正解已由 `--from-raw --symbols` 承担（`_write_unit_meta` 在
+        #    `_n_keep>0` 时降级成 `lake_baseline`/`rebuildable=False`），**不需要**独立动作。
+        #    ⇒ 显式 fail-closed 成 bad_args（rc=2）：既不静默删选项、也不留 NameError。
+        _emit(False, {"merge_vision": {"errors": [
+            "not implemented: `--merge-vision` 从未实现；B10 合并写请用 "
+            "`--from-raw --symbols`（保留本批之外标的，单元按 lake_baseline 降级）"]}},
+              code="bad_args",
+              msg="--merge-vision 未实现（B10 合并写走 --from-raw --symbols）")
+        return 2
 
     if act == "verify":
         rep = verify(opts)
