@@ -907,7 +907,13 @@ def c18e_ledger(con, rep: Report, *, obs: list | None = None, write: bool = True
     `write=False`（`--no-baseline`）⇒ 只读复检、不落盘，判词里写"本次未写"（不许静默）。
     """
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    rec, err = c18e_load(path)
+    # 🔴 落点必须**在这里定一次**再分别传下去（2026-11-10 实测踩过）：`c18e_load()` 的缺省落点是
+    # `C18E_LEDGER`，而 `save_baseline()` 的缺省落点是 **`BASELINE_PATH`（C3 缺口基线）**
+    # ⇒ 一手 load 台账、一手 save 到 C3 基线：台账永远落不了盘，还把 C3 的 `missing_total` 覆盖成
+    # 非整数 ⇒ **C3 的「缺口在收敛」当场静默降级成"无基线、不判"**（一个判据被另一个判据悄悄关掉）。
+    # 自检 ⓽ 钉住这条（不传 path 时两边都必须是 C18E_LEDGER）。
+    p = Path(path or C18E_LEDGER)
+    rec, err = c18e_load(p)
     if err:
         # 台账坏了 = 记忆坏了 ⇒ **fail-closed**：不许当成"没红过"静默通过；也**不覆盖**坏文件（留证据）。
         rep.add("C18e", "历史薄日台账", "FAIL",
@@ -1014,7 +1020,7 @@ def c18e_ledger(con, rep: Report, *, obs: list | None = None, write: bool = True
            "under_ratio": C18E_UNDER_RATIO,
            "hist_open_status": C18E_HIST_OPEN_STATUS,
            "entries": merged}
-    werr = save_baseline(led, path) if write else ""
+    werr = save_baseline(led, p) if write else ""
 
     # ⑤ 判定 + 判词（**条数必须显式**：不许"登记了就算完"）
     live_op = [e for e in op_judge if e.get("origin") == "live"]
@@ -5486,6 +5492,32 @@ def _selftest_c18e_cases() -> list:
             and "偏薄 1 条" in getattr(rep, "c18e_line", ""),
             f"C18b={b['status']}；C18e={e['status']}；kind={_kinds}；"
             f"结论行片段=「{getattr(rep, 'c18e_line', '')}」"))
+
+    # ── ⓽ 缺省落点：不传 path 时台账必须写进 `C18E_LEDGER`（写错落点会污染 C3 缺口基线）──────
+    # 真踩过（2026-11-10）：`c18e_load` 的缺省是台账、`save_baseline` 的缺省是 C3 基线 ⇒
+    # 台账永远落不了盘，还把 C3 的 `missing_total` 覆盖成非整数 ⇒ **C3「缺口在收敛」静默降级成
+    # "无基线、不判"**（一个判据把另一个判据悄悄关掉 —— 正是本单要防的那类假绿）。
+    with _tf.TemporaryDirectory() as td:
+        _saved = globals()["C18E_LEDGER"]
+        _tmp = Path(td) / "默认台账.json"
+        globals()["C18E_LEDGER"] = _tmp
+        try:
+            c = _mk(14, thin={1: 3})
+            rep = Report()
+            obs: list = []
+            c18_v2_tables(c, rep, obs=obs)
+            c18e_ledger(c, rep, obs=obs)               # **不传 path** = 走缺省落点
+            c.close()
+            _ok = _tmp.exists() and bool(
+                json.loads(_tmp.read_text(encoding="utf-8")).get("entries"))
+        finally:
+            globals()["C18E_LEDGER"] = _saved
+    cases.append((
+        "C18e⓽ 不传 path 时台账落 **C18E_LEDGER**（≠ C3 缺口基线）：写错落点会把另一个判据"
+        "（C3「缺口在收敛」）悄悄降级成'无基线、不判'",
+        _ok and Path(C18E_LEDGER) != Path(BASELINE_PATH)
+        and Path(C18E_LEDGER).name == "加密C18b薄日台账.json",
+        f"缺省落点={Path(C18E_LEDGER).name}，落盘={_ok}"))
     return cases
 
 
