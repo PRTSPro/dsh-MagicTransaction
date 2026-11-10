@@ -393,7 +393,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
    只认专属变量 `ADATA_CRYPTO_PROXY`（`direct` = 强制直连）。**"本机能否连通某外部服务"的结论必须用生产同款
    HTTP 栈复测**（PS 默认走 WinINET 系统代理，会给出"全部 200"的假结论）。
 7. **`edit`/`write` 与行尾**（**2026-10-22 收窄，实测**）：对**单一族**行尾的文件（全 CRLF 或全 LF）`edit` **保持行尾不变**；
-   但对**混合族**文件（如 `备份体系.md` 748 CRLF + 1 裸 LF）会把那根游离 LF **归一成 CRLF** ⇒ `文档守卫` 报「行尾族种类变了」。
+   但对**混合族**文件会把那根游离 LF **归一成 CRLF** ⇒ `文档守卫` 报「行尾族种类变了」。
    ⇒ **判据不变**：改完任何存量文件都看 `git diff --stat`，出现整文件重写或行尾族变化就还原行尾重做。
 8. **改文件一律 `open(p,'rb')` 读 + `open(p,'wb')` 写**：文本模式 `'w'` **在 `open` 那一刻就截断文件**
    （曾把 18KB 的 `加密质检.py` 变成 0 字节）。⚠️ 恢复前先看 `git status`：`git checkout --` 会连**同批未提交的正确改动**一起丢。
@@ -408,6 +408,6 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
     —— 一律先查 `.agents/docs/md_tools子命令速查.md` / `.agents/docs/因子系统.md`，别凭印象写 SQL。
 14. **GBK 控制台下打印 `⇒` / `⏳` / emoji 会 `UnicodeEncodeError` 崩溃**：Windows 计划任务与管道重定向下
     Python stdout 是 **cp936**（不带 `PYTHONIOENCODING`）⇒ 一句话没打出来、进程先炸，且常被误读成"业务失败"。
-    脚本入口一律 `sys.stdout.reconfigure(encoding="utf-8", errors="replace")`（或只打 ASCII）。**2026-10-18 又踩一次**。
-15. **Rust 构建报 `LNK1104: 无法打开文件 ...lnk{GUID}.tmp` ⇒ 已由 `build.py` 自动兜底**（2026-10-22）：
-    它强制把子进程 `TMP/TEMP` 指到仓内 `.tmp_build`（`ADATA_BUILD_KEEP_TMP=1` 可关）。起因 = 本机 TMP 目录对 Rust 不可用（LNK1104 连挂 3 次 + `adata_log` 21 个单测瞬败 16 个）；仍需人工换目录的场景 = `md_tools.exe` 正被计划任务持有。全案 → `.agents/docs/已知陷阱.md`。
+    脚本入口一律 `sys.stdout.reconfigure(encoding="utf-8", errors="replace")`（或只打 ASCII）。
+15. **Rust 构建报 `LNK1104: ...lnk{GUID}.tmp` ⇒ 已由 `build.py` 兜底**（2026-10-22，`ADATA_BUILD_KEEP_TMP=1` 可关）；仍需人工换目录 = `md_tools.exe` 被计划任务持有。全案 → `.agents/docs/已知陷阱.md`。
+16. **"某步很慢"先分清「常态成本」与「首次开销」再报数**：实测某月 454s 里 **74% 是一次性缓存重建**、常态只有 105s ⇒ 直接外推会把 1 小时报成 4.5 小时。**先分段计时、问"这是首次还是每次"，再给 ETA。**（细节 → `.agents/docs/已知陷阱.md`）

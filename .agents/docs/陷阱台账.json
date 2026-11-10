@@ -3160,6 +3160,16 @@
    "judge": "内容指纹",
    "review_due": "2027-03-10",
    "note": "2026-11-10 修：unit 汇总行（symbol=''）被当成第 523 个标的再累加 ⇒ 声明恒 2 倍 ⇒ crypto 全判未定稿、checked=0（--domain all 仍假绿）。残留未收口：_unsettled 仍按行状态读（含 unit 行）＝DEF-20261110-03；重建路径 DELETE+无条件 INSERT 当前 digest ＝DEF-20261110-02。"
+  },
+  "53f6df210254": {
+   "title": "🚨 「某步很慢」先分清**常态成本**与**首次开销**再报数 —— 我把 1.06 小时报成了 4.5 小时（B10 退市回填 ETA，2026-11-10 实测）",
+   "line": 3180,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-10",
+   "note": null
   }
  }
 }
