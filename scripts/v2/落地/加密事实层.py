@@ -1586,6 +1586,31 @@ def _dedupe_idents(idents: dict, days: set[str]) -> dict:
     return out
 
 
+def _served_empty(pre_n: int) -> bool:
+    """`_consume` 返回 0 行时，该 (ident, 日) 是否算**已服务**（= "看过了，确实没有"）。
+
+    🔴 2026-11-10（Lead 批 · **分母语义修正**，不是放宽阈值）：
+    分片的 `cover` 是**请求窗口**（月度档 = 整月），但某天**确实可能没有该标的的行**
+    （无成交 / 停牌 / 月中上市退市的边界）⇒ 回放"成功、但 0 行"是**正常**，不是缺数据。
+    旧口径把它算成 `planned - served` ⇒ `served < planned` ⇒ 整天判 `raw_half_shard`
+    ⇒ 保留基线 ⇒ 回填标的在这些天**一行没落**（实测 72 只标的 / 1,493 天，
+    例 `AERGOUSDT 1d 2024-09-12..`）。
+
+    判法（**fail-closed 方向**）：
+      · `pre_n == 0`  ⇒ 分片对这天**一行都没有** ⇒ **算 served**（我们确实看过了）；
+      · `pre_n == -1` ⇒ 取数**没报**原始行数 ⇒ **不算**（未知不等于没有）；
+      · `pre_n > 0`   ⇒ 取回了又被 `trim_trailing_zero_bars` 裁光 ⇒ 走"全零量"分支，
+                        那条**独立**记 `day_served`（见 `_raw_group` 里的 zero_volume_served）。
+
+    ⚠️ **真半截分片仍能变红**（两条独立的路，都不靠这个函数）：
+      ① 载荷物理不全 ⇒ `raw_replay_units` 把它放进 `missing` ⇒ `raw_unservable` ⇒
+         **从 `planned` 分母里扣掉**（本来就该扣：它答不了）；
+      ② `_consume` **抛错**（取数失败/窗口对不上）⇒ 该 ident 不进 `day_served`
+         ⇒ `served < planned` ⇒ 仍判 `raw_half_shard`（自检 ⑭c 守着）。
+    """
+    return pre_n == 0
+
+
 def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                onboard: dict, inv: dict, res: dict, conflicts: dict, seen: set,
                opts: dict, period: str, lake_con=None) -> list[tuple[str, int, str, str]]:
@@ -1777,6 +1802,15 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                 for d in sel:
                     day_rows.setdefault(d, 0)
                     day_wins.setdefault(d, set()).add(f"{sel[0]}~{sel[-1]}")
+                # 🔴 2026-11-10（Lead 批 · 分母语义修正）：`pre_n == 0` ⇒ 分片对这天**一行都没有**
+                #    ⇒ 记 **served**（"看过了，确实没有"）。不记就会 `served < planned`
+                #    ⇒ 整天判 `raw_half_shard` ⇒ 保留基线 ⇒ 回填标的这些天一行没落
+                #    （实测 72 只标的 / 1,493 天，例 `AERGOUSDT 1d 2024-09-12..`）。
+                #    `pre_n == -1`（取数没报原始行数）**不记** —— fail-closed，未知不等于没有。
+                #    判法正本见 `_served_empty()` 的 docstring（含"真半截仍能变红"的两条路）。
+                if _served_empty(_pre_n):
+                    for d in sel:
+                        day_served.setdefault(d, set()).add(ident)
                 return 0
             wn = int((e - s).total_seconds())
             _insert_stage(con, stage, cols, recs, wn)
@@ -3018,6 +3052,18 @@ def self_test() -> int:
                       raw_wins_always=False)
     chk("完整回放 + 行数更少 ⇒ raw_short 且保留基线",
         _k4[0] == "raw_short" and _k4[1] is False, f"{_k4[0]}/{_k4[1]}")
+
+    # ⑭ C3 分母语义（2026-11-10 Lead 批）：两条负例必须能变红。
+    chk("⑭a 负例B：分片对这天**一行都没有**（pre_n=0）⇒ 记 served、**不判缺**"
+        "（否则 1,493 天被误判 raw_half_shard、回填一行没落）",
+        _served_empty(0) is True, f"_served_empty(0)={_served_empty(0)}")
+    chk("⑭b 取数**没报**原始行数（pre_n=-1）⇒ **不算 served**（fail-closed：未知≠没有）",
+        _served_empty(-1) is False, f"_served_empty(-1)={_served_empty(-1)}")
+    chk("⑭c 负例A：`_consume` 抛错 ⇒ 该 ident 不进 served ⇒ planned>served **仍判 raw_half_shard**"
+        "（分母修正不许把真半截变成静默通过）",
+        decide_kind(planned=528, served=500, rows=19008, lake_rows=9266,
+                    raw_wins_always=True)[0] == "raw_half_shard",
+        f"{decide_kind(planned=528, served=500, rows=19008, lake_rows=9266, raw_wins_always=True)[0]}")
 
     # ⑥ `onboard` 时间格式坑（2026-10-28 崩过整轮）：`dt_to_ms` 只认空格格式，`isoformat` 带 T
     try:
