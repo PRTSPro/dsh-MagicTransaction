@@ -11,7 +11,7 @@
 //! | 数量 | `i64` 整手（100 股） | `f64` 小数（6 位），按**保证金**下单 |
 //! | 账本 | `sim_core::portfolio::Pf` | `sim_core::pf_crypto::PfCrypto` |
 //! | 费用 | 佣金+印花税+过户费 | maker/taker |
-//! | 资金费 | 无 | 每 8h 结算（00/08/16 UTC） |
+//! | 资金费 | 无 | 每次结算收付；周期 **4h/8h/1h 三档**（库内实测 4h 62.1%），按表里真实结算时刻 |
 //! | 强平 | 无 | 逐 bar 用**不利极值**判定，判定价=成交价 |
 //! | 除权除息 | `ca.rs` 会计层 | **无此概念**（`sim_core::crypto::uses_adjustment()` 恒 false） |
 //! | 年化 | 244 天（见 `sim_core::perf` 的调用方） | **365** 天 |
@@ -96,7 +96,11 @@ pub struct CryptoCfg {
     pub liq_fee_rate: f64,
     /// 强平是否没收残余保证金（实盘逐仓语义：进强平即 Bankrupt Position，残余不退）
     pub liq_forfeit_margin: bool,
-    /// 固定资金费率（per-8h 小数）—— **仅在未给 `funding` 时生效**
+    /// 固定资金费率（**该次结算**的费率小数）—— **仅在未给 `funding` 时生效**。
+    ///
+    /// ⚠️ 这条路径按 **8h 槽位**（00/08/16 UTC，3 次/天）结算；而交易所实际周期有
+    /// **4h/8h/1h** 三档（库内实测 4h 占 62.1%）⇒ 4h 符号会**少收一半**。要准确必须给
+    /// `funding`（真实费率表 + 真实结算时刻）。年化 = `rate × (24 / period_h) × 365`。
     pub funding_rate: f64,
     /// 真实资金费表路径（parquet 文件或目录）；给了就用真实费率与真实结算时刻
     pub funding: Option<String>,
@@ -228,6 +232,12 @@ pub struct CryptoCfg {
     /// * 🔴 **缺省 `false` ⇒ 与引入前逐位相同**：本模式下所有分支都在 `target_portfolio`
     ///   开关之内，且不改任何既有分支的判定（回归用例 `target_portfolio_off_is_bit_identical`）。
     pub target_portfolio: bool,
+    /// **成本/资金费来源回显**（B1 · 加密域重构 W0，2026-11-10）。**只记录，不参与计算**。
+    ///
+    /// 缺省 = 全 [`CostSource::Unknown`]（= 调用方没给 `--cost-provenance`）⇒ 引擎行为与引入前
+    /// **逐位相同**；产物 `crypto.costs.sources` / `crypto.costs_incomplete` 从这里来。
+    /// 语义与"为什么不许猜"见 [`CostProvenance`] 的模块注释。
+    pub cost_provenance: CostProvenance,
 }
 
 impl Default for CryptoCfg {
@@ -270,8 +280,294 @@ impl Default for CryptoCfg {
             violent_bar_threshold: rules::VIOLENT_BAR_THRESHOLD,
             // 目标组合重设模式（DEF-20261023-03）：缺省关 ⇒ 与引入前逐位相同
             target_portfolio: false,
+            // B1（加密域重构 W0）：缺省 = 全 `Unknown` ⇒ 不冒充"已声明"，也不改任何计算
+            cost_provenance: CostProvenance::default(),
         }
     }
+}
+
+// ============================================================================
+// 成本/资金费**来源回显**（B1 · 加密域重构 W0，2026-11-10）
+// ============================================================================
+//
+// ## 它解决什么（PLAN §3.2 S2）
+//
+// 产物 `crypto.costs` 此前只有**值**，没有"这个值是谁选的"（flag / 策略声明 / 引擎缺省 /
+// 交易所真值表 / 管线自动装）。D1（平仓按 maker 而实盘 100% taker）与 D3（资金费按 8h 槽位
+// 而库里 4h 占 62.1%）的共同根因之一就是：**没人知道自己用的是缺省**。
+//
+// ## 两条硬约束（违反就不是本批了）
+//
+// 1. **只记录，不参与计算**：`CostProvenance` 的每个字段都只进产物，任何成交/费用/强平
+//    分支都不读它 ⇒ 缺省 `Unknown` 时引擎行为与引入前**逐位相同**。
+// 2. **不传就不猜**：没有 `--cost-provenance` 时**全部 `Unknown`**（而不是"猜成 Flag"）——
+//    引擎自己只知道"argv 里有没有这个旗标"，不知道"这个值是不是策略作者选的"
+//    （管线/调用方才知道）。所以"策略声明 vs 调用方声明"这一层**必须由调用方告诉它**。
+
+/// 一个成本/资金费参数值的**来源**。只进产物，不参与任何计算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CostSource {
+    /// 未标注（没有 `--cost-provenance`，或该键没被标注）—— **不许当成"已声明"**
+    #[default]
+    Unknown,
+    /// 本次 run 由**调用方**（CLI / `pl`）显式给定
+    Flag,
+    /// **策略文件 `CONFIG`**（顶层或 `params`）显式声明，并由管线透传给引擎
+    Config,
+    /// 引擎缺省（没给旗标、策略也没声明）—— 这就是"缺省冒充显式选择"的那一类
+    EngineDefault,
+    /// 来自**交易所真值表**（维持保证金档位 / 下单过滤器 / 杠杆档位 / 资金费表）
+    Table,
+    /// **管线自动装配**（不需要人决定，但也不是交易所原样值，如按兜底费率计）
+    Auto,
+}
+
+impl CostSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CostSource::Unknown => "Unknown",
+            CostSource::Flag => "Flag",
+            CostSource::Config => "Config",
+            CostSource::EngineDefault => "EngineDefault",
+            CostSource::Table => "Table",
+            CostSource::Auto => "Auto",
+        }
+    }
+
+    /// 严格解析（**fail-closed**：认不出的写法一律 `None`，由调用方报 bad_args）。
+    ///
+    /// 接受规范名与大小写/分隔符无关的别名：`unknown` / `flag` / `config` /
+    /// `default` / `engine_default` / `engine-default` / `EngineDefault` / `table` / `auto`。
+    /// ⚠️ 归一化时**去掉** `-` 与 `_` 再比：`EngineDefault`（驼峰）与 `engine_default`
+    /// （蛇形）必须都认 —— 2026-11-10 实跑踩过：只按 `-`→`_` 归一 ⇒ 驼峰被拒，
+    /// 整条加密回测 bad_args。
+    pub fn parse(s: &str) -> Option<Self> {
+        let k: String = s
+            .trim()
+            .chars()
+            .filter(|c| *c != '-' && *c != '_')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        Some(match k.as_str() {
+            "unknown" => CostSource::Unknown,
+            "flag" => CostSource::Flag,
+            "config" => CostSource::Config,
+            "default" | "enginedefault" => CostSource::EngineDefault,
+            "table" => CostSource::Table,
+            "auto" => CostSource::Auto,
+            _ => return None,
+        })
+    }
+}
+
+/// 参与 `costs_incomplete` 判定的**关键成本项**（= 会直接改读数的那几个）。
+///
+/// 为什么是这几个：`taker/maker/slippage/exit_fill` 决定每一笔成交的成本，
+/// `liq_fee_rate/liq_forfeit_margin` 决定强平时剩多少权益，`funding_rate` 决定持有成本
+/// —— 它们**任一**用的是引擎缺省，这一轮的成本口径就不完整（D1/D3 的形态）。
+/// 真值表类（档位/过滤器/杠杆档位）另有 `Table` 来源，不算"缺省"。
+pub const COST_KEY_ITEMS: &[&str] = &[
+    "taker_rate",
+    "maker_rate",
+    "slippage",
+    "exit_fill",
+    "liq_fee_rate",
+    "liq_forfeit_margin",
+    "funding_rate",
+];
+
+/// 全部可标注项（含真值表类）。顺序即产物里的顺序。
+pub const COST_ALL_ITEMS: &[&str] = &[
+    "taker_rate",
+    "maker_rate",
+    "slippage",
+    "exit_fill",
+    "liq_fee_rate",
+    "liq_forfeit_margin",
+    "funding_rate",
+    "maint_tiers",
+    "symbol_filters",
+    "leverage_brackets",
+];
+
+/// 逐项来源（`CryptoCfg::cost_provenance`）。只记录，不参与计算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CostProvenance {
+    pub taker_rate_source: CostSource,
+    pub maker_rate_source: CostSource,
+    pub slippage_source: CostSource,
+    pub exit_fill_source: CostSource,
+    pub liq_fee_rate_source: CostSource,
+    pub liq_forfeit_margin_source: CostSource,
+    pub funding_rate_source: CostSource,
+    pub maint_tiers_source: CostSource,
+    pub symbol_filters_source: CostSource,
+    pub leverage_brackets_source: CostSource,
+}
+
+impl CostProvenance {
+    /// 全 `Unknown`（= 没有 `--cost-provenance` 时的形态）。
+    pub fn unknown() -> Self {
+        Self::default()
+    }
+
+    /// 取某项（未知键 ⇒ `None`）。
+    pub fn get(&self, key: &str) -> Option<CostSource> {
+        Some(match key {
+            "taker_rate" => self.taker_rate_source,
+            "maker_rate" => self.maker_rate_source,
+            "slippage" => self.slippage_source,
+            "exit_fill" => self.exit_fill_source,
+            "liq_fee_rate" => self.liq_fee_rate_source,
+            "liq_forfeit_margin" => self.liq_forfeit_margin_source,
+            "funding_rate" => self.funding_rate_source,
+            "maint_tiers" => self.maint_tiers_source,
+            "symbol_filters" => self.symbol_filters_source,
+            "leverage_brackets" => self.leverage_brackets_source,
+            _ => return None,
+        })
+    }
+
+    /// 设某项（未知键 ⇒ `false`，调用方据此报 bad_args）。
+    pub fn set(&mut self, key: &str, src: CostSource) -> bool {
+        match key {
+            "taker_rate" => self.taker_rate_source = src,
+            "maker_rate" => self.maker_rate_source = src,
+            "slippage" => self.slippage_source = src,
+            "exit_fill" => self.exit_fill_source = src,
+            "liq_fee_rate" => self.liq_fee_rate_source = src,
+            "liq_forfeit_margin" => self.liq_forfeit_margin_source = src,
+            "funding_rate" => self.funding_rate_source = src,
+            "maint_tiers" => self.maint_tiers_source = src,
+            "symbol_filters" => self.symbol_filters_source = src,
+            "leverage_brackets" => self.leverage_brackets_source = src,
+            _ => return false,
+        }
+        true
+    }
+
+    /// 解析 `--cost-provenance` 的 JSON：`{"exit_fill":"EngineDefault", ...}`。
+    ///
+    /// **fail-closed**：非法 JSON / 未知键 / 未知取值 ⇒ `Err`（点名是哪一项）。
+    /// 为什么这么严：这个旗标的**唯一作用**就是"让产物说真话"，静默忽略一个拼错的键
+    /// 等于让产物继续把缺省写成 Unknown/声明值 —— 正是本批要修的形态。
+    pub fn from_json_str(s: &str) -> Result<Self, String> {
+        let v: serde_json::Value = serde_json::from_str(s).map_err(|e| {
+            format!("不是合法 JSON（{e}）；示例：{{\"exit_fill\":\"EngineDefault\"}}")
+        })?;
+        let obj = v.as_object().ok_or_else(|| {
+            "须为 JSON 对象（键 = 成本项名，值 = 来源枚举），例如 \
+             {\"exit_fill\":\"EngineDefault\"}"
+                .to_string()
+        })?;
+        let mut out = CostProvenance::default();
+        for (k, val) in obj {
+            let raw = val
+                .as_str()
+                .ok_or_else(|| format!("键 {k:?} 的值须为字符串（来源枚举），得到 {val}"))?;
+            let src = CostSource::parse(raw).ok_or_else(|| {
+                format!(
+                    "键 {k:?} 的来源 {raw:?} 不认识；可用：Flag / Config / EngineDefault / \
+                     Table / Auto / Unknown"
+                )
+            })?;
+            if !out.set(k, src) {
+                return Err(format!(
+                    "未知成本项 {k:?}；可用：{}",
+                    COST_ALL_ITEMS.join(" / ")
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// **一致性校验**：来源声明必须与"argv 里到底有没有那个旗标"自洽。
+    ///
+    /// 为什么必须有：`Flag`/`Config` 说"这个值是显式给的"，`EngineDefault` 说"用的是缺省"。
+    /// 只要这两条能对不上，产物就**又**变成"说真话的工具说谎"（比没有这个字段更坏）。
+    ///
+    /// 规则（只查能查实的两个方向，`Table`/`Auto`/`Unknown` 不查）：
+    /// * `EngineDefault` ⇒ 对应旗标**不许**出现（真用缺省）
+    /// * `Flag` / `Config` ⇒ 对应旗标**必须**出现（真有显式值）
+    ///
+    /// `Table` / `Auto` 放宽的理由：真值表可能由管线自动装配（`--maint-tiers` 由管线传），
+    /// 兜底费率/自动读库也不一定落到同名旗标上。
+    pub fn validate_against(
+        &self,
+        seen: &std::collections::BTreeSet<String>,
+    ) -> Result<(), String> {
+        for key in COST_ALL_ITEMS {
+            let src = self.get(key).unwrap_or_default();
+            let Some(flag) = flag_of(key) else { continue };
+            let given = seen.contains(flag);
+            match src {
+                CostSource::EngineDefault if given => {
+                    return Err(format!(
+                        "bad_args: --cost-provenance 说 {key} 是 EngineDefault（引擎缺省），\
+                         但 argv 里给了 {flag} —— 二者矛盾（产物会自相矛盾）"
+                    ));
+                }
+                CostSource::Flag | CostSource::Config if !given => {
+                    return Err(format!(
+                        "bad_args: --cost-provenance 说 {key} 是 {}（显式给定），\
+                         但 argv 里没有 {flag} —— 不许把缺省标成显式",
+                        src.as_str()
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// 关键项里**是否还有引擎缺省**（`Unknown` 也算不完整 —— "不知道"不等于"完整"）。
+    pub fn is_incomplete(&self) -> bool {
+        COST_KEY_ITEMS.iter().any(|k| {
+            matches!(
+                self.get(k).unwrap_or_default(),
+                CostSource::EngineDefault | CostSource::Unknown
+            )
+        })
+    }
+
+    /// 关键项里用引擎缺省/未标注的项清单（产物里点名，别让人自己猜）。
+    pub fn incomplete_items(&self) -> Vec<&'static str> {
+        COST_KEY_ITEMS
+            .iter()
+            .copied()
+            .filter(|k| {
+                matches!(
+                    self.get(k).unwrap_or_default(),
+                    CostSource::EngineDefault | CostSource::Unknown
+                )
+            })
+            .collect()
+    }
+
+    /// 产物用：`[(项名, 来源字符串)]`（顺序 = [`COST_ALL_ITEMS`]）。
+    pub fn items(&self) -> Vec<(&'static str, &'static str)> {
+        COST_ALL_ITEMS
+            .iter()
+            .map(|k| (*k, self.get(k).unwrap_or_default().as_str()))
+            .collect()
+    }
+}
+
+/// 成本项 ↔ CLI 旗标名（一致性校验用；`None` = 该键没有对应旗标）。
+pub fn flag_of(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "taker_rate" => "--taker-rate",
+        "maker_rate" => "--maker-rate",
+        "slippage" => "--slippage",
+        "exit_fill" => "--exit-fill",
+        "liq_fee_rate" => "--liq-fee-rate",
+        "liq_forfeit_margin" => "--liq-forfeit-margin",
+        "funding_rate" => "--funding-rate",
+        "maint_tiers" => "--maint-tiers",
+        "symbol_filters" => "--symbol-filters",
+        "leverage_brackets" => "--leverage-brackets",
+        _ => return None,
+    })
 }
 
 /// 逐符号档位表（`--maint-tiers` 文件）的解析结果。
@@ -4194,6 +4490,8 @@ mod tests {
             violent_bar_threshold: 0.15,
             // 目标组合重设模式：测试基线也走"关"（= 引入前行为）
             target_portfolio: false,
+            // B1（成本来源回显）：测试基线 = 全 Unknown（只记录、不参与计算）
+            cost_provenance: CostProvenance::unknown(),
         }
     }
 

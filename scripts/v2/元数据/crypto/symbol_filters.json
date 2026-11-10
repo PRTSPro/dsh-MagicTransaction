@@ -1,0 +1,3932 @@
+{
+ "_meta": {
+  "cross_check": {
+   "compared_n": 456,
+   "examples": [
+    {
+     "binance": 0.015,
+     "mmr_tiers": 0.02,
+     "symbol": "0GUSDT"
+    },
+    {
+     "binance": 0.01,
+     "mmr_tiers": 0.02,
+     "symbol": "1000BONKUSDT"
+    },
+    {
+     "binance": 0.025,
+     "mmr_tiers": 0.02,
+     "symbol": "1000CATUSDT"
+    },
+    {
+     "binance": 0.01,
+     "mmr_tiers": 0.02,
+     "symbol": "1000FLOKIUSDT"
+    },
+    {
+     "binance": 0.01,
+     "mmr_tiers": 0.02,
+     "symbol": "1000LUNCUSDT"
+    },
+    {
+     "binance": 0.02,
+     "mmr_tiers": 0.025,
+     "symbol": "1000RATSUSDT"
+    },
+    {
+     "binance": 0.02,
+     "mmr_tiers": 0.05,
+     "symbol": "1000SATSUSDT"
+    },
+    {
+     "binance": 0.01,
+     "mmr_tiers": 0.025,
+     "symbol": "1000XECUSDT"
+    }
+   ],
+   "max_abs_diff": 0.085
+  },
+  "generated_at": "2026-10-23T17:18:28+0800",
+  "source_env": "live",
+  "source_endpoint": "GET https://fapi.binance.com/fapi/v1/exchangeInfo",
+  "n_symbols": 522,
+  "generated_by": "scripts\\v2\\落地\\加密杠杆与下单规则.py",
+  "ignored_not_usdt_perp": [
+   "1000000BOBUSDT",
+   "1000BONKUSDC",
+   "1000BTTCUSDT",
+   "1000LUNCBUSD",
+   "1000PEPEUSDC",
+   "1000SHIBBUSD",
+   "1000SHIBUSDC",
+   "1000WHYUSDT",
+   "1000XUSDT",
+   "42USDT",
+   "A2ZUSDT",
+   "AAOIUSDT",
+   "AAPLUSDT",
+   "AAVEUSDC",
+   "ACNUSDT",
+   "ACXUSDT",
+   "ADABUSD",
+   "ADAUSDC",
+   "ADBEUSDT",
+   "AERGOUSDTSETTLED",
+   "AERGOUSDTSETTLEDSETTLED",
+   "AGIXBUSD",
+   "AGIXUSDT",
+   "AGPUUSDT",
+   "AI16ZUSDT",
+   "AIAUSDTSETTLED",
+   "AIUSDT",
+   "AKAMUSDT",
+   "AKROUSDT",
+   "ALABUSDT",
+   "ALPACAUSDT",
+   "ALPHAUSDT",
+   "AMATUSDT",
+   "AMBBUSD",
+   "AMBUSDT",
+   "AMCUSDT",
+   "AMDUSDT",
+   "AMZNUSDT",
+   "ANCBUSD",
+   "ANCUSDT",
+   "ANETUSDT",
+   "ANTHROPICUSDT",
+   "ANTUSDT",
+   "APEBUSD",
+   "APLDUSDT",
+   "APPUSDT",
+   "APTBUSD",
+   "ARBUSDC",
+   "ARMUSDT",
+   "ASMLUSDT",
+   "ASTSUSDT",
+   "ATAUSDT",
+   "AUCTIONBUSD",
+   "AUDIOUSDT",
+   "AVAXBUSD",
+   "AVAXUSDC",
+   "AVGOUSDT",
+   "AXTIUSDT",
+   "B3USDT",
+   "BABAUSDT",
+   "BACUSDT",
+   "BADGERUSDT",
+   "BAKEUSDT",
+   "BALUSDT",
+   "BBXUSDT",
+   "BCHUSDC",
+   "BDXNUSDTSETTLED",
+   "BEUSDT",
+   "BIDUSDT",
+   "BIOUSDC",
+   "BITOUSDT",
+   "BLUEBIRDUSDT",
+   "BLZUSDT",
+   "BMNRUSDT",
+   "BNBBUSD",
+   "BNBUSDC",
+   "BNCUSDT",
+   "BNXUSDT",
+   "BNXUSDTSETTLED",
+   "BOBUSDT",
+   "BOMEUSDC",
+   "BONDUSDT",
+   "BOTUSDT",
+   "BRKBUSDT",
+   "BSPUSDT",
+   "BSWUSDT",
+   "BTCBUSD",
+   "BTCBUSD_210129",
+   "BTCBUSD_210226",
+   "BTCSTUSDTSETTLED",
+   "BTCU",
+   "BTCUSD1",
+   "BTCUSDC",
+   "BTCUSDT_210326",
+   "BTCUSDT_210625",
+   "BTCUSDT_210924",
+   "BTCUSDT_211231",
+   "BTCUSDT_220325",
+   "BTCUSDT_220624",
+   "BTCUSDT_220930",
+   "BTCUSDT_221230",
+   "BTCUSDT_230331",
+   "BTCUSDT_230630",
+   "BTCUSDT_230929",
+   "BTCUSDT_231229",
+   "BTCUSDT_240329",
+   "BTCUSDT_240628",
+   "BTCUSDT_240927",
+   "BTCUSDT_241227",
+   "BTCUSDT_250328",
+   "BTCUSDT_250627",
+   "BTCUSDT_250926",
+   "BTCUSDT_251226",
+   "BTCUSDT_260327",
+   "BTCUSDT_260626",
+   "BTCUSDT_260925",
+   "BTCUSDT_261225",
+   "BTCUSDT_270326",
+   "BTSUSDT",
+   "BTTUSDT",
+   "BWETUSDT",
+   "BXUSDT",
+   "BYDUSDT",
+   "BZRXUSDT",
+   "BZUSDT",
+   "CATUSDT",
+   "CBRSUSDT",
+   "CBRSUSDTSETTLED",
+   "CEGUSDT",
+   "CHESSUSDT",
+   "CIENUSDT",
+   "CLUSDT",
+   "COCOSUSDT",
+   "COHRUSDT",
+   "COINUSDT",
+   "COMBOUSDT",
+   "COMMONUSDT",
+   "COPPERUSDT",
+   "COSTUSDT",
+   "COSUSDT",
+   "CRCLUSDT",
+   "CRDOUSDT",
+   "CRMLUSDT",
+   "CRMUSDT",
+   "CRVUSDC",
+   "CRWDUSDT",
+   "CRWVUSDT",
+   "CSCOUSDT",
+   "CSOPSAMSUNG2LUSDT",
+   "CSOPSKHYNIX2LUSDT",
+   "CTKUSDTSETTLED",
+   "CUDISUSDT",
+   "CVCUSDTSETTLED",
+   "CVNAUSDT",
+   "CVXBUSD",
+   "CVXUSDTSETTLED",
+   "CXMTUSDT",
+   "CYPHUSDT",
+   "DAMUSDT",
+   "DARUSDT",
+   "DATAIPUSDC",
+   "DDOGUSDT",
+   "DEFAULT_BRACKETS",
+   "DEFIUSDT",
+   "DEGENUSDT",
+   "DEGOUSDT",
+   "DELLUSDT",
+   "DENTUSDT",
+   "DFUSDT",
+   "DGBUSDT",
+   "DISUSDT",
+   "DJTUSDT",
+   "DKNGUSDT",
+   "DMCUSDT",
+   "DODOBUSD",
+   "DODOUSDT",
+   "DOGEBUSD",
+   "DOGEUSDC",
+   "DOTBUSD",
+   "DOTECOUSDT",
+   "DRAMUSDT",
+   "DUSDT",
+   "EBAYUSDT",
+   "ENAUSDC",
+   "EOSUSDT",
+   "EPICUSDT",
+   "EPTUSDT",
+   "ETCBUSD",
+   "ETHBTC",
+   "ETHBUSD",
+   "ETHFIUSDC",
+   "ETHU",
+   "ETHUSD1",
+   "ETHUSDC",
+   "ETHUSDT_210326",
+   "ETHUSDT_210625",
+   "ETHUSDT_210924",
+   "ETHUSDT_211231",
+   "ETHUSDT_220325",
+   "ETHUSDT_220624"
+  ],
+  "n_ignored_not_usdt_perp": 547,
+  "n_symbols_brackets": 522,
+  "n_symbols_filters": 522,
+  "n_symbols_universe": 522,
+  "purpose": "引擎 --leverage-brackets / --symbol-filters 的输入（P0-2 逐标的杠杆上限、P1-2 step/tick/minNotional）",
+  "sources": {
+   "brackets": {
+    "data_version": "1792747107917_1792747107917",
+    "kind": "binance_web_bapi（前端公开；**未登记在官方 API 文档**，字段对应需人工核对）",
+    "n_rows": 1069,
+    "official_counterpart": "GET /fapi/v1/leverageBracket（**需签名**；本机无 key，实测 401 -2014）",
+    "url": "https://www.binance.com/bapi/futures/v1/friendly/future/common/brackets"
+   },
+   "filters": {
+    "kind": "binance_fapi_exchangeInfo（公开免鉴权）",
+    "url": "https://fapi.binance.com/fapi/v1/exchangeInfo"
+   }
+  },
+  "uncovered": {}
+ },
+ "symbols": {
+  "0GUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "1000000MOGUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "1000BONKUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "1000CATUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "1000CHEEMSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "1000FLOKIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "1000LUNCUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "1000PEPEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "1000RATSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "1000SATSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-08
+  },
+  "1000SHIBUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "1000XECUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "1INCHUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "1MBABYDOGEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "2ZUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "4USDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "AAVEUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.01
+  },
+  "ACEUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 1e-05
+  },
+  "ACHUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "ACTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "ACUUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ADAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "AEROUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "AEVOUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "AGLDUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "AGTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "AIAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "AIGENSYNUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "AINUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "AIOTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "AIOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "AIXBTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "AKEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "AKTUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "ALCHUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ALGOUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "ALICEUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "ALLOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ALLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 10.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "ALPINEUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "ALTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "ANIMEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "ANKRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "APEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "API3USDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "APRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "APTUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "ARBUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "ARCUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ARIAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ARKMUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "ARKUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "ARPAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "ARUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "ARXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "ASRUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "ASTERUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "ASTRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "ATHUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "ATOMUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.001
+  },
+  "ATUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "AUCTIONUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.001
+  },
+  "AUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "AVAAIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "AVAUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "AVAXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.001
+  },
+  "AVNTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "AWEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "AXLUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "AXSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "AZTECUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "B2USDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "BABYUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BANANAS31USDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "BANANAUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "BANDUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "BANKUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BANUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BARDUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "BASEDUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BASUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "BATUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "BBUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "BCHUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 20.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 0.01
+  },
+  "BEAMXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "BEATUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BELUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BERAUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "BICOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BIGTIMEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "BILLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "BIOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BIRBUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BLESSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "BLUAIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "BLURUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BMTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BNBUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.01
+  },
+  "BNTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "BOMEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "BRETTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "BREVUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BROCCOLI714USDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BROCCOLIF3BUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "BRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "BSBUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BSVUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.01
+  },
+  "BTCDOMUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 5.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 0.1
+  },
+  "BTCUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 50.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 0.1
+  },
+  "BTRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BTWUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "BULLAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "BUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "C98USDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CAKEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "CAPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CARVUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CATIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CCUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CELOUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "CELRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "CETUSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CFGUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "CFXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CGPTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CHILLGUYUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "CHIPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CHRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CHZUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CKBUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "CLANKERUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.01
+  },
+  "CLOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "COAIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "COLLECTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "COMPUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 5.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 0.01
+  },
+  "COOKIEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "COTIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "COWUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "CROSSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CRVUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "CTKUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "CTRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "CTSIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CVCUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "CVXUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "CYBERUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "CYSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "DASHUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 5.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 0.01
+  },
+  "DATAIPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "DEEPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "DEXEUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.001
+  },
+  "DIAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "DODOXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "DOGEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "DOGSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-08
+  },
+  "DOLOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "DOODUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "DOSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "DOTUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "DRIFTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "DUSKUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "DYDXUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "DYMUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "EDENUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "EDGEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "EDUUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "EGLDUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "EIGENUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "ELSAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ENAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ENJUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ENSOUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "ENSUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "ERAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ESPORTSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "ESPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ETCUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 20.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.001
+  },
+  "ETHFIUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "ETHUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 20.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 0.01
+  },
+  "ETHWUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "EULUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "EVAAUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "FARTCOINUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "FETUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "FFUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "FHEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "FIDAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "FIGHTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "FILUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "FLOCKUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "FLOWUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "FLUIDUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "FLUXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "FOGOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "FOLKSUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "FORMUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "FRAXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "FUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "GALAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "GASUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "GENIUSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "GIGGLEUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.01
+  },
+  "GLMUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "GMTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "GMXUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.001
+  },
+  "GOATUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "GPSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "GRAMUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "GRASSUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "GRIFFAINUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "GRTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "GRVTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "GTCUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "GUAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "GUNUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "GUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "GWEIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "HAEDALUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "HANAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "HBARUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "HEIUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "HEMIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "HIVEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "HMSTRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "HOLOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "HOMEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "HOTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "HUMAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "HUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "HYPERUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "HYPEUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.001
+  },
+  "ICNTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "ICPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.001
+  },
+  "IDOLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "IDUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ILVUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "IMXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "INITUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "INJUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "INUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "INXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "IOSTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "IOTAUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "IOTXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "IOUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "IRYSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "JASMYUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "JCTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "JELLYJELLYUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "JOEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "JSTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "JTOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "JUPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "KAIAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "KAITOUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "KASUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "KATUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "KAVAUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "KERNELUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "KGENUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "KITEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "KMNOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "KNCUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "KOMAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "KSMUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "LABUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "LAUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "LAYERUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "LDOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "LIGHTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "LINEAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "LINKUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 20.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.001
+  },
+  "LISTAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "LITUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "LPTUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "LQTYUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "LSKUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "LTCUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 20.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 0.01
+  },
+  "LUMIAUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "LUNA2USDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "LYNUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "MAGICUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "MAGMAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "MANAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "MANTAUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "MANTRAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "MARSCOINUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "MASKUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "MAVIAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "MAVUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "MEGAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "MELANIAUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 1e-05
+  },
+  "MEMEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "MERLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "METISUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.001
+  },
+  "METUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "MEUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "MEWUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "MINAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "MIRAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "MMTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "MOCAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "MONUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "MOODENGUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "MORPHOUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "MOVEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "MOVRUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.0001
+  },
+  "MTLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "MUBARAKUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "MUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "MYXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "NAORISUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "NEARUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.001
+  },
+  "NEIROUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-08
+  },
+  "NEOUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.001
+  },
+  "NEWTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "NIGHTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "NILUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "NMRUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "NOMUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "NOTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "NXPCUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "OGNUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "OGUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "ONDOUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "ONEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "ONGUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ONTUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "ONUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "OPENUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "OPGUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "OPNUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "OPUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "ORCAUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "ORDERUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ORDIUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "OUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "PARTIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "PAXGUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 5.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 0.01
+  },
+  "PENDLEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "PENGUUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "PEOPLEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "PHAROSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "PHAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "PIEVERSEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "PIPPINUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "PIXELUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "PLAYUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "PLUMEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "PNUTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "POLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "POLYXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "PONSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "POPCATUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "PORTALUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "POWERUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "POWRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "PRLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "PROMUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "PROVEUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "PUMPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "PUNDIXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "PYTHUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "QNTUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.01
+  },
+  "QTUMUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "QUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "RAREUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "RAVEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "RAYSOLUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "RECALLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "REDUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "RENDERUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "RESOLVUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "REUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "REZUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "RIFUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "RIVERUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "RLCUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "ROBOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "RONINUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "ROSEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "RPLUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "RSRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "RUNEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "RVNUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "SAFEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SAGAUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "SAHARAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "SANDUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SANTOSUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "SAPIENUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SCRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SEIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SENTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SFPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "SHELLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SIGNUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "SIRENUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SKLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "SKRUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "SKYAIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SKYUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SLPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "SLXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SNXUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "SOLUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.01
+  },
+  "SOLVUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "SOMIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "SONICUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "SOONUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "SOPHUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "SPACEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "SPELLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "SPKUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SPORTFUNUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SPXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "SQDUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SSVUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.001
+  },
+  "STABLEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "STARUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "STBLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "STEEMUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "STOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "STRKUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "STXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "SUIUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "SUNUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "SUPERUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SUSHIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "SWARMSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "SXTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "SYNUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "SYRUPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "TACUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "TAGUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "TAIKOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "TAKEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "TAOUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 5.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 0.01
+  },
+  "TAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "THETAUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "THEUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "TIAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "TLMUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "TNSRUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-05
+  },
+  "TOSHIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "TOWNSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "TRADOORUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "TRBUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "TREEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "TRIAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "TRUMPUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.001
+  },
+  "TRUSTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "TRUTHUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "TRXUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "TSTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "TURBOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "TURTLEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "TUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "TUTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "TWTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "UAIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "UBUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "UMAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "UNIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.001
+  },
+  "USDCUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "USELESSUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "USTCUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "USUALUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "USUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "VANAUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.0001
+  },
+  "VELODROMEUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "VELVETUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "VETUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "VIRTUALUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "VTHOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "VVVUSDT": {
+   "market_step_size": 0.01,
+   "min_notional": 5.0,
+   "min_qty": 0.01,
+   "step_size": 0.01,
+   "tick_size": 0.001
+  },
+  "WALUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "WAXPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "WCTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "WETUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "WIFUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "WLDUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "WLFIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "WOOUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "WUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 1e-06
+  },
+  "XAIUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "XANUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "XAUTUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 5.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 0.01
+  },
+  "XLMUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "XMRUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 5.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 0.01
+  },
+  "XNYUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "XPINUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-07
+  },
+  "XPLUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "XRPUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "XTZUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "XVGUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "XVSUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "YBUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "YFIUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 5.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 1.0
+  },
+  "YGGUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ZAMAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ZBTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ZECUSDT": {
+   "market_step_size": 0.001,
+   "min_notional": 5.0,
+   "min_qty": 0.001,
+   "step_size": 0.001,
+   "tick_size": 0.01
+  },
+  "ZENUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.001
+  },
+  "ZEREBROUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "ZESTUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ZETAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ZILUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "ZKCUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ZKPUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "ZKUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "ZORAUSDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "ZROUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "ZRXUSDT": {
+   "market_step_size": 0.1,
+   "min_notional": 5.0,
+   "min_qty": 0.1,
+   "step_size": 0.1,
+   "tick_size": 0.0001
+  },
+  "哈基米USDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "币安人生USDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 0.0001
+  },
+  "我踏马来了USDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-06
+  },
+  "牛来USDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  },
+  "龙虾USDT": {
+   "market_step_size": 1.0,
+   "min_notional": 5.0,
+   "min_qty": 1.0,
+   "step_size": 1.0,
+   "tick_size": 1e-05
+  }
+ }
+}

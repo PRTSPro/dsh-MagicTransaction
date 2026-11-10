@@ -84,19 +84,31 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
        buy  = 目标「持多」： 无仓→开多   持多→加多   持空→平空（全部）
        sell = 目标「持空」： 无仓→开空   持空→加空   持多→平多（全部）
   ⚠️ 与 A 股的差异：7×24 无停牌/涨跌停/顺延 · 多空双向 · **小数仓位**（按保证金下单，
-      仓位 = 保证金×杠杆/价格）· maker/taker · 逐 8h 资金费 · 逐 bar 强平 ·
+      仓位 = 保证金×杠杆/价格）· maker/taker · 资金费**按表里真实结算时刻**逐次收付
+      （周期有 **4h/8h/1h 三档**，库内实测 4h 62.1%；固定费率路径才按 8h 槽位）· 逐 bar 强平 ·
       **无除权除息** · 绩效年化 **365**（A 股 244）
   --leverage      默认杠杆（默认 1；仓位 = 保证金 × 杠杆 ÷ 价格）
   --funding       真实资金费表（parquet 文件或目录）。列契约**不可改名**：
                   symbol, funding_time, funding_rate, mark_price
                   导出：md_tools crypto query --dataset funding --symbol BTCUSDT --out f.parquet
                   给了它就按**真实费率 + 真实结算时刻**逐笔结，`--funding-rate` 失效
-  --funding-rate  固定资金费率（per-8h 小数，默认 0.0001）—— **仅在未给 --funding 时生效**；
-                  年化 = rate × 3 × 365
+  --funding-rate  固定资金费率（**该次结算**的费率小数，默认 0.0001）—— **仅 fixed 路径**：
+                  未给 `--funding` 时才生效，且按 8h 槽位（00/08/16 UTC）结 ⇒ 对 4h 符号
+                  **少收一半**；年化 = rate × (24/period_h) × 365（per-8h 时即 ×3×365）
   --no-funding    关掉资金费（做「只测价格」的对照实验用）
   --taker-rate R  taker 费率覆盖（缺省 0.0005）—— 传 0 做无成本对拍
   --maker-rate R  maker 费率覆盖（缺省 0.0002）
   --slippage R    滑点覆盖（缺省 0.0005）
+  --cost-provenance JSON
+                  **成本/资金费来源回显**（B1，2026-11-10）：告诉引擎「每个成本值是谁选的」，
+                  引擎只把它**写进产物**（`crypto.costs.sources`），**不改任何计算**。
+                  格式：`{\"exit_fill\":\"Config\",\"slippage\":\"EngineDefault\",…}`
+                  取值：`Flag`（调用方显式）/ `Config`（策略 CONFIG 声明）/ `EngineDefault`
+                  （引擎缺省）/ `Table`（交易所真值表）/ `Auto`（管线自动装配）/ `Unknown`。
+                  **不传 ⇒ 全 Unknown**（引擎不猜「是不是策略选的」）；产物另出
+                  `crypto.costs_incomplete`（关键项还有缺省/未标注 ⇒ true）与 `generation`。
+                  **fail-closed**：未知键/未知取值/与 argv 矛盾（说 Flag 却没给旗标、
+                  说 EngineDefault 却给了旗标）一律 bad_args —— 否则产物会说谎。
   --liq-fee-rate R 强平清算费率覆盖（占名义额，缺省 0）—— 显式给 ⇒ **压过**
                   `--maint-tiers` 文件里的逐符号费率，并在产物里记 `liq_fee_source=explicit`
   --maint-tiers F **逐符号**维持保证金档位 JSON（**累进式**：每档只对该档区间乘自己的率；
@@ -401,6 +413,12 @@ struct BacktestArgs {
     leverage_brackets: String,
     /// 加密：**逐标的下单过滤器**（P1-2；step/tick/minNotional，JSON）
     symbol_filters: String,
+    /// 加密：**成本/资金费来源回显**（`--cost-provenance`，B1 · 加密域重构 W0，2026-11-10）。
+    ///
+    /// 原始 JSON（`{"exit_fill":"Config",…}`），在 `run_backtest_crypto` 里解析成
+    /// [`engine_crypto::CostProvenance`] 并**只写进产物**（不参与任何计算）。
+    /// `None` ⇒ 全 `Unknown`（引擎不猜"这个值是不是策略选的"）。
+    cost_provenance: Option<String>,
     /// 加密：**强平判定价口径**（`extreme` 缺省 = 现行为 / `close` = 用 bar 收盘价，偏乐观）
     liq_trigger: sim_core::crypto::LiqTrigger,
     /// 加密：**同一根 bar 内「强平」与「当根开盘撮合」的先后次序**（`--liq-order`，
@@ -570,6 +588,8 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         no_margin_check: false,
         leverage_brackets: String::new(),
         symbol_filters: String::new(),
+        // B1（2026-11-10）：缺省不给 ⇒ 引擎侧全 Unknown（不猜"是不是策略选的"）
+        cost_provenance: None,
         liq_trigger: sim_core::crypto::LiqTrigger::Extreme,
         // 🔴 缺省 = **正确语义**（老板 2026-10-24 裁决：错误口径不该当缺省）。
         //    旧口径降级为 LegacyLiqFirst（`--liq-order legacy_liq_first`，仅供复现旧 run）。
@@ -862,6 +882,16 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
                 a.slippage = Some(r);
             }
             "--no-liquidation" => a.no_liquidation = true,
+            // **成本/资金费来源回显**（B1，2026-11-10）：只进产物，不改任何计算。
+            //
+            // 解析期只校验 JSON 结构/键名/取值集合（fail-closed）；"声明值与 argv 是否自洽"
+            // 要等 `seen` 齐了才能查 ⇒ 在 `run_backtest_crypto` 里做（见 CostProvenance::validate_against）。
+            "--cost-provenance" => {
+                let v = take(&mut i, "--cost-provenance")?;
+                engine_crypto::CostProvenance::from_json_str(&v)
+                    .map_err(|e| format!("bad_args: --cost-provenance {e}"))?;
+                a.cost_provenance = Some(v);
+            }
             // 实盘保真三件套（2026-10-04）：平仓成交方式 / 强平清算费 / 是否没收残余保证金
             "--exit-fill" => {
                 let v = take(&mut i, "--exit-fill")?;
@@ -1591,6 +1621,19 @@ static FLAG_SPECS: &[FlagSpec] = &[
         pre: &[],
         note: "（只用于重跑历史口径做对照；缺省 = 校验开启）",
     },
+    // B1（加密域重构 W0，2026-11-10）：成本/资金费**来源回显**。
+    // 加密专属 —— 这三个成本模型（maker/taker、逐符号档位、按结算时刻的资金费）只有加密域有；
+    // A 股/期货的成本走 `--commission-rate` 那一套（`fees`），没有"来源是哪一档"这个维度。
+    FlagSpec {
+        name: "--cost-provenance",
+        names: &["--cost-provenance"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("{\"exit_fill\":\"Config\"}"),
+        pre: &[],
+        note: "（只写进产物、不改任何计算；不传 ⇒ 全 Unknown）",
+    },
     // ⚠️ 2026-11-02 已移除（只保留"认识它并给出人话报错"的能力）：见 `parse_backtest` 的同名臂。
     //    保留在矩阵里是为了让"旗标 → 引擎接线"的对拍仍然逐条可见（否则它会变成幽灵参数）。
     FlagSpec {
@@ -2301,6 +2344,17 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     // 加密状态三件套**已支持**（2026-10-02）：走单开的 `state_crypto.rs`
     // —— 列契约与 A 股不同（`size` 为 f64、有 `direction`、无 T+1/整手/涨跌停/复权）。
     let store = Store::open_ex(&a.bars, &a.decisions, None)?;
+    // 🔴 B1（加密域重构 W0，2026-11-10）：**成本/资金费来源回显**。
+    //    `--cost-provenance` 只在解析期校验过 JSON 结构；"声明的来源与 argv 到底给没给"
+    //    必须等 `seen` 齐了才能查 ⇒ 在这里做一致性校验（fail-closed：产物不许自相矛盾）。
+    //    不给 ⇒ 全 `Unknown`（引擎不猜"这个值是不是策略选的"）。
+    // ⚠️ 未标注的项**不补**成 `EngineDefault`：调用方没说的是"不知道"，不是"用的缺省"
+    //    —— 把 Unknown 说成 EngineDefault 正是本批要消灭的那类谎言。
+    let cost_prov = match a.cost_provenance.as_deref() {
+        Some(s) => engine_crypto::CostProvenance::from_json_str(s)?,
+        None => engine_crypto::CostProvenance::unknown(),
+    };
+    cost_prov.validate_against(&a.seen)?;
     let cfg = engine_crypto::CryptoCfg {
         capital: a.capital,
         size_fraction: a.size_fraction,
@@ -2348,6 +2402,8 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         rebalance_tol: a.rebalance_tol,
         // 目标组合重设模式（DEF-20261023-03 主体）：缺省关 ⇒ 既有 run 逐位不变
         target_portfolio: a.target_portfolio,
+        // B1（2026-11-10）：成本/资金费来源回显 —— **只记录，不参与计算**
+        cost_provenance: cost_prov,
         funding_rate: a.funding_rate,
         funding: if a.funding.is_empty() {
             None
@@ -2538,6 +2594,25 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "codes": store.codes().len() as u64,
         },
         "crypto": {
+            // 🔴 **口径世代标记**（B1 · 加密域重构 W0，2026-11-10；PLAN §3.2 S3）：
+            //    1977 个 run 混在同一个 `报告\回测\` 里、口径各不相同却可被直接比较。
+            //    `g1` = 当前这套口径（maker 平仓 / extreme 强平 / 8h 槽位 fixed 资金费 …）
+            //    的代号；跨代比较必须显式声明（世代台账 = `.agents\docs\加密口径代数登记.md`，
+            //    B0 批次建）。
+            //    ⚠️ 位置 = **`crypto` 块的顶层**（PLAN 原文写"顶层"）：口径世代是**域级**概念
+            //    （A 股/期货没有 g1/g2），而产物**顶层键是跨域白名单**
+            //    （`pipeline._build_result` 只放行固定几个键）—— 放产物顶层就得给所有域的
+            //    产物加一个与它无关的键。消费侧读 `metrics.crypto.generation`。
+            "generation": "g1",
+            // 🔴 **成本口径是否完整**（B1；PLAN §3.2 S2）：**任一关键成本项**（taker/maker/
+            //    slippage/exit_fill/liq_fee_rate/liq_forfeit_margin/funding_rate）还是
+            //    **引擎缺省**或**未标注** ⇒ true。true 不是"错"，是"这一轮的成本口径不是
+            //    你选的"—— 断言读数前先看它（D1/D3 的根因就是没人知道自己用的是缺省）。
+            "costs_incomplete": cfg.cost_provenance.is_incomplete(),
+            "costs_incomplete_items": cfg.cost_provenance.incomplete_items(),
+            "costs_incomplete_note": "true ⇒ 关键成本项里还有引擎缺省/未标注的（清单见 \
+                                      costs_incomplete_items）。要么在策略 CONFIG/CLI 里显式声明，\
+                                      要么在引用读数时注明用的是缺省口径",
             "funding_paid": sim_core::fmt::round_n(s.funding_paid, 4),
             "realized_pnl": sim_core::fmt::round_n(s.realized_pnl, 4),
             "liquidations": s.liquidations as u64,
@@ -2629,6 +2704,26 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             // 滑点 5bp 关掉 ⇒ −21.73% → −10.75%）。把"用的什么假设"钉进产物，
             // 消费侧才不必猜、也不会把不同假设的两次 run 直接比。
             "costs": {
+                // 🔴 **每项成本的来源**（B1 · 加密域重构 W0，2026-11-10；PLAN §3.2 S2）。
+                //    取值：`Flag`（调用方显式）/ `Config`（策略 CONFIG 声明并透传）/
+                //    `EngineDefault`（引擎缺省 —— 这就是"缺省冒充显式选择"的那一类）/
+                //    `Table`（交易所真值表）/ `Auto`（管线自动装配）/ `Unknown`（未标注）。
+                //
+                // ⚠️ **为什么不把每个值改成 `{value, source}`**：`costs.taker_rate` 这些键
+                //    是**已发布契约**（`verdict.py` / `sweep` / `stress` / 333 份历史 run 都在
+                //    按标量读它）。把它们变成对象 = 改既有键的类型 = 破坏"只加不改"。
+                //    ⇒ 实现为**并列映射** `costs.sources.{项}`，值本身一个都不动。
+                "sources": cfg.cost_provenance.items().into_iter()
+                    .map(|(k, v)| (k.to_string(), json!(v)))
+                    .collect::<serde_json::Map<String, serde_json::Value>>(),
+                "sources_semantics": {
+                    "Flag": "本次 run 由调用方（CLI/pl）显式给定",
+                    "Config": "策略文件 CONFIG（顶层或 params）显式声明并透传给引擎",
+                    "EngineDefault": "引擎缺省 —— 没有人在这一轮选择过它",
+                    "Table": "来自交易所真值表（维持保证金档位/下单过滤器/杠杆档位/资金费表）",
+                    "Auto": "管线自动装配（不需要人决定，但也不是交易所原样值）",
+                    "Unknown": "未标注（没有 --cost-provenance）⇒ **不等于**完整",
+                },
                 "taker_rate": cfg.taker_rate,
                 "maker_rate": cfg.maker_rate,
                 "slippage": cfg.slippage,
@@ -3827,6 +3922,12 @@ mod fmt {
                 // 答：维持保证金表（`--maint-tiers`）只有加密域有，A 股/期货没有这个概念，
                 // 所以只能在加密域有意义（喂给别的域 = bad_args，由表驱动守卫保证）。
                 "--no-margin-check|C",
+                // B1（加密域重构 W0，2026-11-10）：成本/资金费**来源回显** —— 加密专属。
+                // 加到冻结指纹**是因为要显式问一句**："它凭什么是加密专属？"
+                // 答：maker/taker 费率模型、逐符号维持保证金档位、按结算时刻收付的资金费
+                // 这三件事只有加密域有；A 股/期货的成本走 `--commission-rate` 那一套，
+                // 没有"这个值是谁选的"这一维度（喂给别的域 = bad_args，由表驱动守卫保证）。
+                "--cost-provenance|C",
                 "--specs|F",
                 "--slippage-ticks|F",
                 "--no-roll|F",
@@ -3864,7 +3965,8 @@ mod fmt {
             );
             // 2026-11-09 DEF-20261109-03：58 → 59（新增 `--no-margin-check|C`，加密专属对照开关；
             // 理由见上面 FROZEN 里该条的注释 —— 维持保证金表只有加密域有）
-            assert_eq!(want.len(), 59, "冻结矩阵条目数变了");
+            // 2026-11-10 B1（加密域重构 W0）：59 → 60（新增 `--cost-provenance|C`，理由同上）
+            assert_eq!(want.len(), 60, "冻结矩阵条目数变了");
         }
 
         /// **反漂移判据（另一半）**：解析层 match 臂里出现的每个 `--flag` 字面量都必须
