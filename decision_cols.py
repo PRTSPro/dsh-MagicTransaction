@@ -52,6 +52,11 @@ DECISION_COLUMNS: tuple[str, ...] = (
     # （`tests\test_decision_cols.py` 的漂移钉子盯这里）；写入侧走"列存在才落盘"，
     # 缺列时产物 schema 逐字节不变。
     "leg",
+    # 契约 v9（2026-11-10 / 加密域重构 W3 的 B5）：价格触发型出场价位（仅加密，必须配 `--bar-path`）。
+    # 🔴 与 `scripts\v2\策略契约\契约校验.py::DECISION_COLUMNS` 这两项**必须同项**
+    # （`tests\test_decision_cols.py` 的契约漂移钉子盯这里）；`SIGNAL_SQL_COLS` 也要同步，
+    # 否则策略写了却被 runner 拦掉 = 换一种形态的"装饰列"。
+    "stop_px", "tp_px",
 )
 
 #: **信号 SQL 真正能生效的输出列**（`runner.run_to_parquet` 的透传清单 + 三个键列）。
@@ -59,6 +64,7 @@ DECISION_COLUMNS: tuple[str, ...] = (
 SIGNAL_SQL_COLS: frozenset[str] = frozenset({
     "ts_code", "time", "signal",
     "qty", "prio", "frac", "weight", "leverage", "close_frac", "leg",
+    "stop_px", "tp_px",
 })
 
 #: 诊断列家族（策略自用的中间量；**不得**冒充风控字段 —— 同契约校验器的口径）

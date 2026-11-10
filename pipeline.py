@@ -1815,6 +1815,21 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                       "**不得用于新结论**。新回测请去掉该键（缺省 fill_first = 正确语义）。",
                       file=sys.stderr)
             crypto_extra += ["--liq-order", str(_lo)]
+        # **bar 内 4 腿路径**（B5 · 加密域重构 W3，2026-11-10；老板拍板 A）：
+        # `CONFIG["bar_path"] ∈ {off, h_first, l_first}`（pipeline 只**透传、不自动开**）。
+        # 不传 ⇒ 引擎缺省 off ⇒ 与引入前逐字节相同（判据 `bar_path_*` + 金标 476）。
+        # ⚠️ 只有它非 off 时策略才允许在 signals SQL 里输出 `stop_px` / `tp_px` 列；
+        #    off + 带价位列 ⇒ 引擎 `bad_args`（不许装饰列），这里的文案与引擎一致。
+        _bp = _crypto_opt("bar_path")
+        if _bp is not None:
+            _bpv = str(_bp).strip().lower()
+            if _bpv in ("off", "h_first", "l_first", "on"):
+                crypto_extra += ["--bar-path", _bpv]
+            else:
+                raise BadArgs(
+                    f"CONFIG['bar_path'] 只认 off | h_first | l_first（on = h_first），"
+                    f"收到 {_bp!r}。"
+                )
         # 未建模滑点暴露度的阈值（观测项，不影响成交）
         _vbt = _crypto_opt("violent_bar_threshold")
         if _vbt is not None:
