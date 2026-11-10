@@ -410,6 +410,39 @@
       ],
       "stdoutTailKiB": 128,
       "doc": "原 Windows 任务「A-data backup raw」（周日 05:30）1:1 搬；老板只把快照改成一天一次，raw 仍是周级"
+    },
+    {
+      "id": "crypto-online-c8",
+      "title": "加密在线对拍 C8（每周日 03:00）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 3 * * 0"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\质检\\加密质检.py",
+          "--online",
+          "--json"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 1800,
+      "retries": 1,
+      "retryDelaySec": 120,
+      "catchUp": "skip",
+      "maxCatchUpMinutes": 240,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "C8 在线抽样对拍（缺条的唯一判据）原先只能人手加 --online ⇒ 挂周度：每周日 03:00 跑一次全量加密质检 + 在线对拍（实测只多 20.6s）。probe 语义 = 只读+联网抽样，不写库；catchUp=skip（周任务不跨周补跑）。2026-11-10 lead 令（crypto-data-audit 实测 C8 PASS）"
     }
   ]
 }
