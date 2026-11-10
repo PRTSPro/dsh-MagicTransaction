@@ -231,11 +231,14 @@ impl PfCrypto {
             .unwrap_or(self.liquidation_fee_rate)
     }
 
-    /// 该仓位在**当前判定价**下的**理论爆仓价**（P0 加固，2026-10-23）。
+    /// 该仓位在**当前判定价**下的**理论爆仓价**（P0 加固，2026-10-23；**B7 起用逐仓实际保证金**）。
     ///
-    /// 用途：`--liq-trigger extreme` 的成交价是 bar 的**最差价**（悲观方向），这里给出
-    /// 与 [`Self::check_liquidation`] **同一份判据反解**出来的爆仓价 —— 两者的差（bp）
-    /// 就是"成交价悲观度"，产物把它聚合出来，供生产侧判断"读数到底是市场狠还是口径狠"。
+    /// 用途：`--liq-trigger liqprice`（缺省）的成交价 = 这个价；也是
+    /// [`Self::check_liquidation`] 的**反解**，两者由同一份公式保证自洽。
+    ///
+    /// 🔴 **B7（2026-11-10）**：反解用的左边从"按杠杆重算的初始保证金"换成**账本里的
+    /// `p.margin`** —— 于是资金费把保证金吃掉后，爆仓价**会向开仓价靠近**（实盘逐仓语义）。
+    /// 没付过资金费的仓位 `p.margin == size×entry/leverage` ⇒ 与旧值**逐位相同**（零回归）。
     ///
     /// 返回 `(爆仓价, 该价下的维持保证金率)`；以下返回 `None`：
     /// 无持仓 / 1x 多单豁免（破产价 0，给出来是噪声）/ `mmr ≥ 1`（判据无解）。
@@ -250,11 +253,18 @@ impl PfCrypto {
         if !is_positive_finite(p.size) || !is_positive_finite(adverse_price) {
             return Ok(None);
         }
-        if p.leverage <= 1.0 && p.direction > 0 {
+        // 1x 多单豁免（保证金覆盖全部名义额 ⇒ 破产价 0，不报噪声数）
+        if p.direction > 0 && p.margin >= p.size * p.entry_price {
             return Ok(None);
         }
         let mmr = self.maint_rate(code, p.size * adverse_price)?;
-        let px = crypto::liquidation_price_exact(p.entry_price, p.direction, p.leverage, mmr);
+        let px = crypto::liquidation_price_from_margin(
+            p.size,
+            p.entry_price,
+            p.direction,
+            p.margin,
+            mmr,
+        );
         Ok(if px.is_finite() && px > 0.0 {
             Some((px, mmr))
         } else {
@@ -263,6 +273,10 @@ impl PfCrypto {
     }
 
     /// 强平判定（用 `adverse_price` = 多单 low / 空单 high，见 [`crypto::liquidation_mark`]）
+    ///
+    /// 🔴 **B7（2026-11-10）**：左边换成**账本里的 `p.margin`**（见
+    /// [`crypto::check_liquidation_with_margin`] 的说明）⇒ 资金费能推近强平价。
+    /// 没付过资金费的仓位与旧判据**逐位相同**（`p.margin == size×entry/leverage`）。
     pub fn check_liquidation(&self, code: &str, adverse_price: f64) -> Result<bool, String> {
         let Some(p) = self.positions.get(code) else {
             return Ok(false);
@@ -270,14 +284,14 @@ impl PfCrypto {
         if !is_positive_finite(p.size) {
             return Ok(false);
         }
-        // 1x 多单豁免由 crypto::check_liquidation 内部处理；此处先按**实际档位率**判定
+        // 实际档位率（逐符号 progressive / 账本轨 tiered / 简化表，见 `maint_rate`）
         let notional = p.size * adverse_price;
         let mmr = self.maint_rate(code, notional)?;
-        Ok(crypto::check_liquidation_with(
+        Ok(crypto::check_liquidation_with_margin(
             p.size,
             p.entry_price,
             p.direction,
-            p.leverage,
+            p.margin,
             adverse_price,
             mmr,
         ))
@@ -527,26 +541,21 @@ impl PfCrypto {
             return 0.0;
         };
         let payment = crypto::funding_fee(p.size, mark_price, rate, p.direction, settlements);
-        // payment > 0（多头付）→ 现金减少；payment < 0（多头收）→ 现金增加
-        self.cash -= payment;
-        // 🔴 **不要再动 `p.margin`**（2026-10-02 修的真 bug，权益被扣两次）
+        // 🔴 **B7（2026-11-10）改成逐仓语义：从该仓保证金扣，不再动 `cash`**。
         //
-        // 曾写成「逐仓：保证金同步吸收」，照抄参考实现的
-        // `self._isolated_margins[symbol] -= payment`。但**参考实现的权益不读那个 dict**：
-        //     locked_margin = sum(self._calc_margin(sym, size, entry_price, leverage) ...)
-        //     wallet_balance = self.capital + locked_margin
-        // —— 它按 `size×entry/lev` **重算**保证金，`_isolated_margins` 只用于上报
-        // `PositionState.isolated_margin`。故参考实现里资金费只经 `capital` 影响权益**一次**。
+        // 为什么改（PLAN §4 B7 / 拍板 P-4 选项 A「宣告 isolated-only」）：
+        // 币安逐仓的判据是「该仓的`钱包余额 + 未实现盈亏` ≥ 维持保证金」，资金费是从
+        // **该仓保证金**里扣的 ⇒ 资金费必须能**推近强平价**。旧实现只扣 `cash`
+        // （`check_liquidation` 又按 `size×entry/leverage` 重算保证金）⇒ 资金费永远推不近强平，
+        // 与实盘不符（PLAN §3.1 D4）。
         //
-        // 本实现的 `equity()` 直接加 `p.margin`，而 `close()` 又按 `p.margin` 比例还给现金
-        // （`cash += released + pnl - fee`）⇒ 同扣两处，一来一回净 **−2×payment**。
-        //
-        // 实测（`_probe_funding2.py`，名义 5 万 × 0.1% × 2 次）：`funding_paid=100`
-        // 而权益掉 **200**，比值 2.0000。修后为 1.0000。
-        //
-        // 强平判定**不受影响**：`check_liquidation` 是纯价格判定
-        // （`crypto::check_liquidation_with(size, entry, direction, leverage, adverse, mmr)`），
-        // 从头到尾不读 `p.margin` —— 故这里保持保证金为名义值也不会削弱风控。
+        // 🔴 **为什么这次不会重演 2026-10-02 的"权益被扣两次"**：那次是**同扣两处**
+        // （`cash -= payment` **且** `p.margin -= payment`）。现在 `cash` **一个字节都不动**，
+        // 只动 `p.margin` —— 而 `equity() = cash + Σ(p.margin + 未实现盈亏)`，
+        // 所以权益恰好掉 **1×payment**（与改前**逐位相同**）。
+        // 判据：`funding_hits_equity_exactly_once`（值不变）+
+        //       `funding_moves_isolated_margin_and_pushes_liq_price`（保证金↓、强平价↑）。
+        p.margin -= payment;
         self.funding_paid += payment;
         // 逐标的分解（DEF-20261022-20）：只累加，不参与任何判定 ⇒ 对既有读数零影响
         let e = self
@@ -675,11 +684,19 @@ impl PfCrypto {
         // 先在**只借用 &self** 的块里求根（出了块才能做可变操作）
         let outcome = {
             let mm = |n: f64| self.maint_amount(code, n);
+            // 🔴 **B7（2026-11-10）**：求根用的"单位权益"必须与**新判据**同源 ——
+            // 判据左边是 `p.margin`，所以这里把杠杆换成**由实际保证金反推的等效杠杆**
+            // `size×entry/margin`。没付过资金费时它 == `p.leverage` ⇒ 与旧行为逐位相同。
+            let lev_eff = if p.margin > 0.0 {
+                p.size * p.entry_price / p.margin
+            } else {
+                p.leverage
+            };
             match crypto::partial_reduce_qty(
                 p.size,
                 p.entry_price,
                 p.direction,
-                p.leverage,
+                lev_eff,
                 adverse_price,
                 buffer,
                 mm,
@@ -985,9 +1002,88 @@ mod tests {
         );
     }
 
-    /// 资金费**不该**削弱强平判定 —— 强平是纯价格判定，不读 `p.margin`。
+    /// 🔴 **B7 核心不变量（老板 2026-11-10 指定的判据 1）**：
+    /// 10x / 名义 1 万 / 资金费 1% × 3 次 ⇒ `Pos.margin` 减少、**`equity()` 逐位不变**。
+    ///
+    /// 口径（写死，别改）：
+    /// * 开仓 `size=1 @ 10_000`、`leverage=10` ⇒ 保证金 `1_000`（= 名义 1 万 / 10x）；
+    /// * 资金费 `rate=0.01`（1%/次）× `settlements=3` ⇒ 每次 `size×mark×rate = 100`，合计 **300**；
+    /// * **`equity()` 必须恰好掉 300**（= 改前"只扣 cash"的同一个数，**逐位**）；
+    /// * **`p.margin` 必须恰好少 300**（逐仓语义：资金费从该仓保证金里扣）；
+    /// * **`pf.cash` 必须一个字节都不动**（否则就是"同扣两处"⇒ 权益会掉 600 ⇒ 判红）。
+    ///
+    /// **能变红**：把 `apply_funding` 改回 `self.cash -= payment`（只扣现金）⇒ margin 断言红；
+    /// 两句都写（同扣两处）⇒ cash 断言 + 权益断言同时红（掉 2×）。
     #[test]
-    fn funding_does_not_change_liquidation_price() {
+    fn funding_moves_isolated_margin_and_keeps_equity_bit_identical() {
+        let rate = 0.01_f64; // 1% / 次
+        let n = 3u32;
+        let per = 1.0 * 10_000.0 * rate; // 每次 100
+        let total = per * n as f64; // 合计 300
+
+        let mk = || {
+            let mut pf = PfCrypto::new(100_000.0);
+            pf.slippage = 0.0;
+            pf.taker_rate = 0.0;
+            pf.maker_rate = 0.0;
+            pf.open("BTCUSDT", 1, 10_000.0, 1.0, "t0", Some(10.0))
+                .unwrap();
+            pf
+        };
+        let mut marks = BTreeMap::new();
+        marks.insert("BTCUSDT".to_string(), 10_000.0);
+
+        let base = mk();
+        let (eq0, cash0, m0) = (
+            base.equity(&marks),
+            base.cash,
+            base.positions["BTCUSDT"].margin,
+        );
+        assert!(
+            (m0 - 1_000.0).abs() < 1e-9,
+            "开仓保证金应为名义/杠杆 = 1_000，得 {m0}"
+        );
+        assert!(
+            (eq0 - 100_000.0).abs() < 1e-9,
+            "无费用无盈亏 ⇒ 权益 == 本金，得 {eq0}"
+        );
+
+        let mut with = mk();
+        let paid = with.apply_funding("BTCUSDT", 10_000.0, rate, n);
+        assert!((paid - total).abs() < 1e-9, "实付应为 {total}，得 {paid}");
+
+        let eq1 = with.equity(&marks);
+        // ① 权益：恰好掉 1×（逐位，与改前"只扣 cash"的实现**同值**）
+        assert!(
+            ((eq0 - eq1) - total).abs() < 1e-9,
+            "权益应恰好掉 1×{total}，实际掉 {}（≈2× ⇒ 又被扣了两次）",
+            eq0 - eq1
+        );
+        // ② 保证金：逐仓语义 ⇒ 恰好少 1×total
+        let m1 = with.positions["BTCUSDT"].margin;
+        assert!(
+            ((m0 - m1) - total).abs() < 1e-9,
+            "Pos.margin 应恰少 {total}（逐仓语义），实际少 {}（m0={m0} m1={m1}）",
+            m0 - m1
+        );
+        // ③ 现金：**一动不动**（这是"不会同扣两处"的正面证据）
+        assert!(
+            (with.cash - cash0).abs() < 1e-12,
+            "现金不应因资金费变动（应恒 {cash0}），实际 {}",
+            with.cash
+        );
+    }
+
+    /// 🔴 **B7 语义判据**：资金费**会**推近强平价（逐仓），且方向正确（多单上移 / 空单下移）。
+    ///
+    /// 这条**取代**旧的 `funding_does_not_change_liquidation_price` ——
+    /// 那条是"资金费不推近强平"的旧（全仓近似）语义，B7 起按 PLAN §4 B7 与拍板 P-4 选项 A
+    /// 改成 isolated-only，旧结论作废（语义翻转，已在本报告单列）。
+    ///
+    /// **能变红**：把 `check_liquidation` / `liquidation_price` 改回按 `p.leverage` 重算保证金
+    /// ⇒ 两者都不再随资金费变化 ⇒ 断言红。
+    #[test]
+    fn funding_pushes_isolated_margin_toward_liquidation() {
         let mut a = PfCrypto::new(100_000.0);
         a.slippage = 0.0;
         a.open("BTCUSDT", 1, 60_000.0, 0.5, "t0", Some(10.0))
@@ -996,13 +1092,76 @@ mod tests {
         b.slippage = 0.0;
         b.open("BTCUSDT", 1, 60_000.0, 0.5, "t0", Some(10.0))
             .unwrap();
-        b.apply_funding("BTCUSDT", 60_000.0, 0.01, 6); // 大额资金费
-        for px in [59_000.0, 57_000.0, 55_000.0, 54_500.0, 54_000.0] {
-            assert_eq!(
-                a.check_liquidation("BTCUSDT", px).unwrap(),
-                b.check_liquidation("BTCUSDT", px).unwrap(),
-                "价格 {px} 处的强平判定不该因资金费而变"
-            );
+        // 大额资金费：mark 60k × size 0.5 × 1% × 6 次 = 1800（初始保证金 3000 的 60%！）
+        let paid = b.apply_funding("BTCUSDT", 60_000.0, 0.01, 6);
+        assert!((paid - 1_800.0).abs() < 1e-9, "实付应为 1800，得 {paid}");
+
+        // ① 爆仓价：多单**上移**（更靠近开仓价）
+        let (pa, _) = a.liquidation_price("BTCUSDT", 54_000.0).unwrap().unwrap();
+        let (pb, _) = b.liquidation_price("BTCUSDT", 54_000.0).unwrap().unwrap();
+        assert!(
+            pb > pa + 1.0,
+            "资金费后爆仓价应上移（多单更危险），实得 {pb} vs {pa}"
+        );
+        // ② 强平判定：在"资金费前不触发、资金费后触发"的价格上必须翻转
+        //    初始 10x ⇒ 爆仓价 ≈ 54,216；吃掉 60% 保证金后 ≈ 57,831
+        let mid = 56_000.0;
+        assert!(
+            !a.check_liquidation("BTCUSDT", mid).unwrap(),
+            "price {mid} 在无资金费时不该触发（爆仓价 {pa}）"
+        );
+        assert!(
+            b.check_liquidation("BTCUSDT", mid).unwrap(),
+            "price {mid} 在资金费 1800 后应触发（爆仓价 {pb}）—— 逐仓语义：资金费吃掉保证金"
+        );
+        // ③ 权益仍只掉 1×payment（不因"推近强平"再扣一次）
+        let mut marks = BTreeMap::new();
+        marks.insert("BTCUSDT".to_string(), 60_000.0);
+        assert!(
+            ((a.equity(&marks) - b.equity(&marks)) - paid).abs() < 1e-9,
+            "权益差应 == 1×payment={paid}，实际 {}",
+            a.equity(&marks) - b.equity(&marks)
+        );
+    }
+
+    /// **零回归**：没付过资金费的仓位，逐仓判据与旧的"按杠杆重算"判据**逐点相同**。
+    ///
+    /// 这条保证 B7 只改"资金费吃保证金"这一条路径 —— 全库所有没吃资金费的仓位读数不变。
+    /// **能变红**：把 `p.margin` 换成别的左边（如 `p.size*entry/lev` 之外的量）⇒ 任一点对不上。
+    #[test]
+    fn isolated_judgment_matches_leverage_judgment_without_funding() {
+        for (dir, lev) in [
+            (1, 10.0),
+            (-1, 10.0),
+            (1, 3.0),
+            (-1, 5.0),
+            (1, 1.0),
+            (-1, 1.0),
+        ] {
+            let mut pf = PfCrypto::new(100_000.0);
+            pf.slippage = 0.0;
+            pf.open("BTCUSDT", dir, 50_000.0, 0.4, "t0", Some(lev))
+                .unwrap();
+            for px in [
+                20_000.0, 30_000.0, 40_000.0, 45_000.0, 48_000.0, 50_000.0, 52_000.0, 60_000.0,
+                70_000.0, 90_000.0, 150_000.0,
+            ] {
+                let p = &pf.positions["BTCUSDT"];
+                let mmr = pf.maint_amount("BTCUSDT", p.size * px).unwrap() / (p.size * px);
+                let old = crypto::check_liquidation_with(
+                    p.size,
+                    p.entry_price,
+                    p.direction,
+                    p.leverage,
+                    px,
+                    mmr,
+                );
+                let new = pf.check_liquidation("BTCUSDT", px).unwrap();
+                assert_eq!(
+                    old, new,
+                    "dir={dir} lev={lev} price={px}：没付资金费时两种判据必须一致"
+                );
+            }
         }
     }
 

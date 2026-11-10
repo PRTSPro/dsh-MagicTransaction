@@ -863,6 +863,72 @@ pub fn check_liquidation_with(
     m + unrealized <= notional * maint_rate
 }
 
+/// 强平判定（**逐仓实际保证金**版，B7 · 加密域重构 W3，2026-11-10）—— 左边用 `Pos.margin`。
+///
+/// ## 为什么要它（PLAN §4 B7 / 拍板 P-4 选项 A：**宣告 isolated-only**）
+///
+/// 旧判据的左边是 `margin(size, entry, leverage)`（**按杠杆重算**的初始保证金），
+/// 于是"资金费把保证金吃掉"这件事**推不近强平价** —— 而币安逐仓的真实语义是
+/// 「按该仓的`钱包余额 + 未实现盈亏` 判维持保证金」，资金费**直接从该仓保证金扣**。
+/// 本函数把左边换成**账本里记着的** `pos_margin`，于是：
+/// * 资金费 → `Pos.margin` 减少 → **强平价向开仓价靠近**（实盘如此）；
+/// * 权益 `equity()` **不变**（因为资金费不再额外从 `cash` 扣，见 `pf_crypto::apply_funding`）；
+/// * 没有资金费时 `pos_margin == size×entry/leverage` ⇒ 与 [`check_liquidation_with`] **逐位相同**。
+///
+/// ## 1x 多单豁免（保留，且是**推导出来的**）
+/// 当 `pos_margin ≥ size×entry`（保证金覆盖全部名义额，1x 多单即如此）时，多头在任何正价格
+/// 都不该被强平（破产价 = 0）。这里显式短路（而不是靠浮点恰好相等），
+/// 与旧的 `leverage <= 1.0 && direction > 0` 在"仅按杠杆计保证金"时**等价**。
+pub fn check_liquidation_with_margin(
+    size: f64,
+    entry: f64,
+    direction: i32,
+    pos_margin: f64,
+    mark_price: f64,
+    maint_rate: f64,
+) -> bool {
+    // `!(size > 0.0)` 会同时挡掉 NaN，但 clippy 的 `neg_cmp_op_on_partial_ord` 不允许那种写法
+    // ⇒ 拆成"非有限 或 非正"两个显式判据（语义等价：NaN 下两个条件都为真）。
+    if !size.is_finite() || size <= 0.0 {
+        return false;
+    }
+    if direction > 0 && pos_margin >= size * entry {
+        return false; // 1x 多单豁免（保证金已覆盖全部名义额 ⇒ 破产价 = 0）
+    }
+    let unrealized = direction as f64 * size * (mark_price - entry);
+    let notional = size * mark_price;
+    pos_margin + unrealized <= notional * maint_rate
+}
+
+/// 用**实际逐仓保证金**反解爆仓价（B7；与 [`check_liquidation_with_margin`] 自洽）。
+///
+/// 多：`P = (size·entry − margin) / (size·(1 − mmr))`；空：`P = (size·entry + margin) / (size·(1 + mmr))`。
+///
+/// * 当 `margin = size·entry/leverage` 时**退化为** [`liquidation_price_exact`]（逐位相等，
+///   单测 `liquidation_price_from_margin_reduces_to_exact` 钉住）⇒ 没付过资金费的仓位读数不变；
+/// * 付过资金费 ⇒ `margin` 变小 ⇒ 多单爆仓价**上移**（更靠近开仓价）= 逐仓语义的正确方向；
+/// * `mmr ≥ 1`（多单）或无解 ⇒ `f64::NAN`（调用方必须显式处理，不许当 0 处理）。
+pub fn liquidation_price_from_margin(
+    size: f64,
+    entry: f64,
+    direction: i32,
+    pos_margin: f64,
+    maint_rate: f64,
+) -> f64 {
+    if !size.is_finite() || size <= 0.0 || !entry.is_finite() || entry <= 0.0 {
+        return f64::NAN;
+    }
+    if direction >= 0 {
+        let d = 1.0 - maint_rate;
+        if d <= 0.0 {
+            return f64::NAN;
+        }
+        (size * entry - pos_margin) / (size * d)
+    } else {
+        (size * entry + pos_margin) / (size * (1.0 + maint_rate))
+    }
+}
+
 /// 部分强平的**判定**（P1-1，`--liq-partial`）。
 ///
 /// 触发语义：仓位已进入强平区（`margin + 未实现盈亏 ≤ 名义 × mmr`）。交易所（全仓）不是
@@ -1481,6 +1547,75 @@ mod tests {
         assert!(
             check_liquidation(1.0, e, -1, l, sp * (1.0 + 1e-9)),
             "略高于精确解 → 强平"
+        );
+    }
+
+    // ---------------- B7 逐仓语义（隔离保证金判据/反解，2026-11-10） ----------------
+
+    /// 逐仓反解：`margin = size×entry/leverage` 时**退化为** `liquidation_price_exact`（逐位）。
+    ///
+    /// 这是 B7 的**零回归**面：没付过资金费的仓位，爆仓价读数一点都不变。
+    /// **能变红**：把 `liquidation_price_from_margin` 的分子/分母写错任一常数 ⇒ 立刻红。
+    #[test]
+    fn liquidation_price_from_margin_reduces_to_exact() {
+        for (size, entry, lev, dir) in [
+            (1.0_f64, 60_000.0_f64, 10.0_f64, 1),
+            (1.0, 60_000.0, 10.0, -1),
+            (0.4, 50_000.0, 3.0, 1),
+            (1234.5, 0.001, 100.0, -1),
+            (7.0, 2_500.0, 20.0, 1),
+        ] {
+            let mmr = maintenance_rate(size * entry);
+            let m = margin(size, entry, lev);
+            let got = liquidation_price_from_margin(size, entry, dir, m, mmr);
+            let want = liquidation_price_exact(entry, dir, lev, mmr);
+            assert!(
+                close_enough(got, want, 1e-9),
+                "size={size} entry={entry} lev={lev} dir={dir}: 逐仓反解 {got} vs 精确解 {want}"
+            );
+        }
+        // 非法输入 ⇒ NaN（不许当 0 用）
+        assert!(liquidation_price_from_margin(0.0, 100.0, 1, 10.0, 0.004).is_nan());
+        assert!(liquidation_price_from_margin(1.0, 0.0, 1, 10.0, 0.004).is_nan());
+        assert!(
+            liquidation_price_from_margin(1.0, 100.0, 1, 10.0, 1.5).is_nan(),
+            "mmr ≥ 1 ⇒ 多单无解"
+        );
+    }
+
+    /// 逐仓判据：保证金被吃掉 ⇒ 强平价**向开仓价靠近**；且 1x 多单仍豁免。
+    ///
+    /// **能变红**：把 `check_liquidation_with_margin` 的左边换回 `margin(size,entry,lev)`
+    /// ⇒ 保证金减少后判定不变 ⇒ 红。
+    #[test]
+    fn check_liquidation_with_margin_moves_with_margin_and_keeps_one_x_exemption() {
+        let (size, entry, lev, mmr) = (1.0_f64, 60_000.0_f64, 10.0_f64, maintenance_rate(60_000.0));
+        let m_full = margin(size, entry, lev); // 6,000
+        let m_eaten = m_full - 3_600.0; // 吃掉 60% 保证金
+        // 价格 56,000：满保证金不触发、吃掉后触发
+        let a = check_liquidation_with_margin(size, entry, 1, m_full, 56_000.0, mmr);
+        let b = check_liquidation_with_margin(size, entry, 1, m_eaten, 56_000.0, mmr);
+        assert!(!a, "满保证金时 56,000 不该触发");
+        assert!(b, "吃掉 60% 保证金后 56,000 应触发（逐仓语义）");
+        // 与旧判据在"没吃保证金"时逐位相同
+        assert_eq!(
+            a,
+            check_liquidation_with(size, entry, 1, lev, 56_000.0, mmr),
+            "没吃保证金时新旧判据必须一致"
+        );
+        // 1x 多单豁免：margin == size×entry ⇒ 任意正价格都不触发
+        let m_1x = margin(size, entry, 1.0);
+        for px in [1.0, 100.0, 30_000.0, 59_999.0] {
+            assert!(
+                !check_liquidation_with_margin(size, entry, 1, m_1x, px, mmr),
+                "1x 多单在 {px} 仍应豁免"
+            );
+        }
+        // 1x 空单**不**豁免：价格翻倍即爆
+        let m_1x_short = margin(size, entry, 1.0);
+        assert!(
+            check_liquidation_with_margin(size, entry, -1, m_1x_short, entry * 2.0, mmr),
+            "1x 空单翻倍应强平"
         );
     }
 

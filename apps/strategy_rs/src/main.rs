@@ -2693,6 +2693,11 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     if !cfg.liq_partial {
         unmodeled_items.push("liquidation_partial_reduce");
     }
+    // 🔴 **B7（2026-11-10）之后这条**仍然保留 —— 老板明确要求"不许悄悄删"：
+    //    本仓现在**只建模逐仓（isolated）**（PLAN §4 B7 / 拍板 P-4 选项 A）；
+    //    全仓（cross）**没有建模**，而实盘容器已经强制 ISOLATED 并回读校验
+    //    （`apps\live_crypto\binance_um.py`）⇒ 这条"未建模"是**关于 cross 的事实**，不是缺口。
+    //    改口在 `crypto.margin_model` 里写明（"cross 未建模且不打算建模"）。
     unmodeled_items.push("margin_mode_cross_isolated");
     if !(cfg.symbol_filters.is_some() && s.order_filters_uncovered.is_empty()) {
         unmodeled_items.push("step_tick_min_notional");
@@ -2800,6 +2805,24 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                                       costs_incomplete_items）。要么在策略 CONFIG/CLI 里显式声明，\
                                       要么在引用读数时注明用的是缺省口径",
             "funding_paid": sim_core::fmt::round_n(s.funding_paid, 4),
+            // 🔴 **保证金模式：isolated-only**（B7 · 加密域重构 W3，2026-11-10；PLAN §4 B7 / 拍板 P-4 选项 A）。
+            //
+            // 本仓**只建模逐仓**：判据左边 = 该仓 `Pos.margin`（账本里记着的逐仓保证金），
+            // 资金费**从该仓保证金扣** ⇒ 资金费会**推近强平价**（实盘如此）。
+            // 全仓（cross）**不建模**（`unmodeled` 里 `margin_mode_cross_isolated` 保留，不许删）。
+            // 为什么不做 cross：实盘容器已强制 ISOLATED 并回读校验
+            // （`apps\live_crypto\binance_um.py`），建模一个跑不到的模式只会制造"看着有其实没用"的口径。
+            "margin_mode": "isolated",
+            "margin_model": {
+                "mode": "isolated",
+                "cross_supported": false,
+                "liq_judge": "pos_margin + unrealized <= notional * mmr（左边 = 逐仓保证金，不是按杠杆重算）",
+                "funding_hits": "pos_margin（该仓保证金），不动 cash ⇒ equity 只掉 1×payment",
+                "unmodeled_kept": "margin_mode_cross_isolated（cross 未建模，保留登记）",
+                "why_no_cross": "实盘容器已强制 ISOLATED 并回读校验（apps\\live_crypto\\binance_um.py）；\
+                                 建模一个跑不到的模式 = 制造假口径（老板 2026-11-10 按 P-4 选项 A 拍板）",
+                "note": "资金费推近强平价是**逐仓的正确方向**；没付过资金费的仓位与 B7 之前**逐位相同**",
+            },
             "realized_pnl": sim_core::fmt::round_n(s.realized_pnl, 4),
             "liquidations": s.liquidations as u64,
             // P1-1：强平事件按"部分减仓 / 整笔了结"拆开（`liquidations == 两者之和`）
