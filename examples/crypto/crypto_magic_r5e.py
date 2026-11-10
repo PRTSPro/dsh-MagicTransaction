@@ -1136,7 +1136,9 @@ WITH base AS (
     SELECT CAST(NULL AS VARCHAR) AS leg, ts_code, time, signal,
            CAST(__SH_FRAC__ AS DOUBLE) * liq_mult AS w_leg,
            CAST(-1000.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
-           CAST(__SH_LEV__ AS DOUBLE) AS leverage
+           CAST(__SH_LEV__ AS DOUBLE) AS leverage,
+           -- 结构步（2026-11-11，lead 选 b）：价位列先占位、**一律 NULL**（不生效）
+           CAST(NULL AS DOUBLE) AS stop_px
     -- 🔴 腿开关的**唯一**切点：关掉的腿在本分支输出 0 行 ⇒ 一行都不进 `u`（详见文件头「四腿独立开关」）
     FROM (SELECT ts_code, time + INTERVAL __SH_PHASE__ SECOND AS time, signal, prio, liq_mult
           FROM sh_s WHERE __LEG_SH_ON__) sh_s
@@ -1144,7 +1146,9 @@ WITH base AS (
     SELECT CAST(NULL AS VARCHAR) AS leg, ts_code, time, signal,
            CAST(__LB_FRAC__ AS DOUBLE) AS w_leg,
            CAST(-100.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
-           CAST(__LB_LEV__ AS DOUBLE) AS leverage
+           CAST(__LB_LEV__ AS DOUBLE) AS leverage,
+           -- 结构步（2026-11-11，lead 选 b）：价位列先占位、**一律 NULL**（不生效）
+           CAST(NULL AS DOUBLE) AS stop_px
     FROM (SELECT ts_code, time, signal, prio
           FROM lb_s WHERE __LEG_LB_ON__) lb_s
     UNION ALL
@@ -1155,7 +1159,9 @@ WITH base AS (
     SELECT 'panic' AS leg, ts_code, time, signal,
            CAST(__PN_FRAC__ AS DOUBLE) AS w_leg,
            CAST(0.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
-           CAST(__PN_LEV__ AS DOUBLE) AS leverage
+           CAST(__PN_LEV__ AS DOUBLE) AS leverage,
+           -- 结构步（2026-11-11，lead 选 b）：价位列先占位、**一律 NULL**（不生效）
+           CAST(NULL AS DOUBLE) AS stop_px
     -- ⚠️ panic 的 time 在 panic_s 内部就已是**决策时刻**（4h 档 = 桶末 / 15m 档 = 触发+15min）
     --    ⇒ 这里**不再**加 `pn_phase`（加了会让 15m 档的出场推迟到下一个 4h 边界）。
     FROM (SELECT ts_code, time, signal, prio
@@ -1164,7 +1170,9 @@ WITH base AS (
     SELECT CAST(NULL AS VARCHAR) AS leg, ts_code, time, signal,
            CAST(__UB_FRAC__ AS DOUBLE) AS w_leg,
            CAST(100.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
-           CAST(__UB_LEV__ AS DOUBLE) AS leverage
+           CAST(__UB_LEV__ AS DOUBLE) AS leverage,
+           -- 结构步（2026-11-11，lead 选 b）：价位列先占位、**一律 NULL**（不生效）
+           CAST(NULL AS DOUBLE) AS stop_px
     FROM (SELECT ts_code, time + INTERVAL __UB_PHASE__ SECOND AS time, signal, prio
           FROM ub_s WHERE __LEG_UB_ON__) ub_s
     ), live_sig AS (
@@ -1183,14 +1191,16 @@ WITH base AS (
       SELECT b.ts_code, b.time, b.signal,
              b.w_leg * __SCHED_EXPO_CAL__ AS frac,
              CAST(NULL AS DOUBLE) AS weight,
-             b.prio, b.leverage, b.leg
+             b.prio, b.leverage, b.leg,
+             b.stop_px
       FROM best b WHERE b.rn = 1
       UNION ALL
       -- ── 调度层 ②：本 bar 没有任何腿想法 ⇒ **目标权重 ≈ 0**（`weight` = 目标语义：清了就平；
       --    `frac` 是"开仓/加仓多少保证金"，**没有平仓语义** ⇒ 平仓这一路必须留 weight）──
       SELECT u.ts_code, u.time, 0 AS signal, CAST(NULL AS DOUBLE) AS frac,
              0.000001 AS weight, 9.0 AS prio, u.leverage,
-             CAST(NULL AS VARCHAR) AS leg
+             CAST(NULL AS VARCHAR) AS leg,
+             CAST(NULL AS DOUBLE) AS stop_px
       FROM (SELECT DISTINCT ts_code, time, leverage FROM u) u
       WHERE NOT EXISTS (SELECT 1 FROM live_sig s WHERE s.ts_code = u.ts_code AND s.time = u.time)
         -- ★pn_exit_own：panic 正在持有的 (标的,bar) ⇒ **不写**兜底平仓标记。
@@ -1202,7 +1212,7 @@ WITH base AS (
     )
     -- 两列都在、但**每行只填一列**（开仓 → frac；平仓 → weight）⇒ 满足"定仓只许一列"的策略层闸
     SELECT ts_code, time, CAST(signal AS INTEGER) AS signal, frac, weight, prio, leverage,
-           leg
+           leg, stop_px
     FROM out_rows ORDER BY time, ts_code
 """
 

@@ -360,6 +360,14 @@ def run_to_parquet(
     has_leg = "leg" in cols
     leg_col = "leg" if has_leg else "NULL::VARCHAR"
     leg_sel = ", leg" if has_leg else ""
+    # 🔴 契约 v9（2026-11-10/11，加密域重构 W3 的 B5）：`stop_px` = 价格触发型止损价位（DOUBLE）。
+    #    与 leg/close_frac **同款**：缺列时不加该列（不是恒填 NULL）⇒ 既有 run 的 decisions
+    #    文件**逐字节不变**；带列时透传（引擎只在 `--bar-path != off` 时才允许它非空）。
+    #    ⚠️ 这条透传是 B5 的**真缺口**：`SIGNAL_SQL_COLS` 声明过该列后 `warn_extra` 就不再提示
+    #    "未被消费"，若这里也不透传，列会**全程静默消失**且所有探针都是绿的。
+    has_stop = "stop_px" in cols
+    stop_col = "stop_px" if has_stop else "NULL::DOUBLE"
+    stop_sel = ", stop_px" if has_stop else ""
     # 🔴 allow_short（2026-10-03，加密域专属）：`_edges_to_actions` 的 SQL 同构版。
     #    值域 {-1,0,1} = 目标方向；**反手发两条同刻决策**（step=0 平旧 + reduce_only、
     #    step=1 开新）—— 与 `manage` 的 `ctx.target()` 同构，理由同：引擎「每条决策
@@ -392,12 +400,13 @@ def run_to_parquet(
             SELECT ts_code, time, signal, {qty_expr} AS qty, {prio_expr} AS prio,
                    {frac_col} AS frac, {weight_col} AS weight,
                    {lev_col} AS leverage, {cf_col} AS close_frac, {leg_col} AS leg,
+                   {stop_col} AS stop_px,
                    coalesce(prev, 0) AS prev, nxt
             FROM n
           )
           SELECT * FROM (
             -- ① 反手第一步：平旧（reduce_only ⇒ 引擎只允许平反向持仓，同向/空仓拒单）
-            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel}{lev_sel}{cf_sel}{leg_sel},
+            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel}{lev_sel}{cf_sel}{leg_sel}{stop_sel},
                    CASE WHEN prev = 1 THEN 'sell' ELSE 'buy' END AS action,
                    'sig:close' AS note, 0 AS step, TRUE AS reduce_only
             FROM nn WHERE (prev = 1 AND signal = -1) OR (prev = -1 AND signal = 1)
@@ -408,7 +417,7 @@ def run_to_parquet(
             --    同一信号（持多）期间永远没有第二条决策去减仓（缺陷单 §1 的现象）。
             --    `reduce_only=false`：这条决策既可能加也可能减，方向由**目标 vs 现有**决定
             --    （引擎 `open_by_weight` 在 `--weight-rebalance` 下双向）。
-            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel}{lev_sel}{cf_sel}{leg_sel},
+            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel}{lev_sel}{cf_sel}{leg_sel}{stop_sel},
                    CASE WHEN signal > 0 THEN 'buy' ELSE 'sell' END AS action,
                    'wgt:rebalance' AS note, 1 AS step, FALSE AS reduce_only
             FROM nn WHERE {_rb_where}
@@ -420,7 +429,7 @@ def run_to_parquet(
             --    ① 只负责平旧那条。2026-10-05 全项目 review CRITICAL-1：原先此处写成
             --    WHERE NOT (反转) ⇒ 反手只平不开（实测 24/24 个反手点缺开仓腿，
             --    该 run 开仓类 679 vs 平仓类 703）。回归见 tests/test_crypto.py 5b 段。
-            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel}{lev_sel}{cf_sel}{leg_sel},
+            SELECT ts_code, time, signal, qty, prio{frac_sel}{weight_sel}{lev_sel}{cf_sel}{leg_sel}{stop_sel},
                    -- 🔴 **必须判边沿**（不能只看 signal 的值）：信号是"目标方向"，
                    -- 保持窗内同值会连续出现 N 根，若每根都出 buy ⇒ **连环加仓**
                    -- （实测 17 根 = 17 次 increase，且引擎对未知 action 宽松，

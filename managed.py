@@ -883,6 +883,11 @@ def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
         # 缺列 ⇒ `sel` 不动 ⇒ 既有 run 的 decisions 文件逐字节不变（sha256 可核）。
         if "leg" in d.columns:
             sel += ", leg"
+        # 契约 v9（B5 `stop_px`）：**列存在才 COPY**（与 leg/leverage 同款）⇒ 缺列时既有
+        # run 的 decisions 文件逐字节不变；带列时按 DOUBLE 落盘（引擎按 Option<f64> 读）。
+        if "stop_px" in d.columns:
+            d["stop_px"] = pd.to_numeric(d["stop_px"], errors="coerce").astype("Float64")
+            sel += ", stop_px"
         # 方案 A（DEF-20261108-04 §7，**仅 keep_hold=True 时**）：单遍产物还有 `signal`/`step`
         # 两列、**列顺序**与 `runner.run_to_parquet` 的加密分支一致，且按
         # `ORDER BY time, action, ts_code, step` 落盘 ⇒ 这里整段对齐（列序 + dtype + 行序），
@@ -1140,6 +1145,15 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         if "leg" not in df.columns:
             df["leg"] = pd.NA
         _cols.append("leg")
+    # 🔴 契约 v9（2026-11-10/11，B5 的 `stop_px`）：价格触发型止损价位，**列存在才透传**。
+    #    与 leg/leverage 同款：两侧都没有该列 ⇒ 不建列、不落盘 ⇒ 既有 run 逐字节不变。
+    #    ⚠️ 这是"三处闸"里的第二处（runner 的 COPY 投影 → **这里 `_cols`** → write_decisions 的 `sel`）：
+    #    只补一处的话列照样静默消失（B5 首版就漏了这三处，报告见 工作区 下 R5E止损改造_20261111 目录）。
+    if ("stop_px" in df.columns) or ("stop_px" in _mgr_cols):
+        if "stop_px" not in df.columns:
+            df["stop_px"] = pd.NA
+        df["stop_px"] = pd.to_numeric(df["stop_px"], errors="coerce").astype("Float64")
+        _cols.append("stop_px")
     # ⚠️ 与上面的 `_opt_cols` 分开处理（Lead 2026-11-08 的写法建议是"加进 `_opt_cols`"，
     #    但那段会对列做 `pd.to_numeric(...).astype("Float64")` ⇒ 字符串 `leg` 会被整列
     #    变成 NULL（正是"列在、值没了"那种病）。所以走**独立分支**：只入 `_cols`、不做数值归一。
@@ -1183,6 +1197,12 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     # `step` 通常**只做排序/去重键、不落盘**；但 `keep_hold=True` 时它已经在 `_cols` 里
     # （方案 A 要 12 列对齐）⇒ 这里去重，避免投影出同名列（pandas 会直接报"列名不唯一"）。
     _proj = _cols if "step" in _cols else _cols + ["step"]
+    # 🔴 `stop_px` 兜底（B5，2026-11-11）：`_cols` 里声明了它，但 **entries 侧不一定带**
+    #    （信号 SQL 没输出该列 / 单遍路径的中间产物没有它）⇒ `df[_proj]` 会 KeyError。
+    #    这里与 `leg` 的同款处理一致：**只补到投影用的帧上**，值全 NA ⇒ 落盘仍 DOUBLE、
+    #    语义等于"没声明价位"。
+    if "stop_px" in _cols and "stop_px" not in df.columns:
+        df["stop_px"] = pd.Series([pd.NA] * len(df), dtype="Float64")
     parts = [df[_proj]]
     if not mgr.decisions.empty:
         mg = mgr.decisions.copy()
@@ -1193,6 +1213,8 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
         # 否则下面的 `mg[_proj]` 会 KeyError（字符串列，**不做数值归一**）。
         if ("leg" in _cols) and ("leg" not in mg.columns):
             mg["leg"] = pd.NA
+        if ("stop_px" in _cols) and ("stop_px" not in mg.columns):
+            mg["stop_px"] = pd.NA
         mg["time"] = mg["time"].map(_to_td)
         mg["qty"] = mg["qty"].astype("Int64")
         mg["frac"] = mg["frac"].astype("Float64")
@@ -1262,4 +1284,9 @@ def merge(entries: pd.DataFrame, mgr: ManageResult,
     # 有真实 qty 值时**保持 Int64**（那是契约口径，不为对拍改语义）。
     if keep_hold and "qty" in out.columns and out["qty"].isna().all():
         out["qty"] = out["qty"].astype("float64")
+    # 🔴 `stop_px` 兜底（B5，2026-11-11）：`_cols` 里声明了它，但 `out` 可能来自
+    #    entries/manage 两侧都**没有**该列的 concat ⇒ 投影会 KeyError。
+    #    这里补一列全 NA ⇒ 落盘类型仍是 DOUBLE、值全 NULL（与"策略没声明"语义一致）。
+    if "stop_px" in _cols and "stop_px" not in out.columns:
+        out["stop_px"] = pd.Series([pd.NA] * len(out), dtype="Float64")
     return out[_cols]
