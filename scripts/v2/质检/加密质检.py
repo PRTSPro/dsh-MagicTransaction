@@ -22,6 +22,23 @@ r"""
                              ≥ 窗口中位×50% ⇒ 抓"某天只剩几只"；**不判新鲜度**，那是 C7/C11/C12 的事）·
                              C18c `funding_effective.period_h` 合法集 `{1,2,4,8,12,24,NULL}`
                              （周期真值错 ⇒ 资金费收付次数错；同符号多档 = 交易所行为，只报不判）
+    C18e 历史薄日台账        **2026-11-10 新增**（判据**假绿**补口，变严）：C18b 的 14 天滚动窗一滑，
+                             「曾红过的日子」就再也不被报出（现场：`metrics_5m` 10-19/20/21/23/24
+                             = 300/300/347/169/189 只 + 10-22 整天无分片，6 天**已全部滑出窗口**）。
+                             本条把塌方日登记成台账（`_state\质检\加密C18b薄日台账.json`）并**逐轮
+                             按冻结线复检**：判据线以下（中位×50%）的活红滑出后仍 **FAIL**；只剩历史
+                             遗留 ⇒ **WARN + 结论行显式报条数**；判据线以上但**偏薄**（<中位×90%，
+                             如 10-19/20/21）⇒ **只登记 + 报条数、不判定**（不许借登记偷抬判据线）；
+                             台账坏了 ⇒ FAIL（fail-closed）。首建/口径变更时**回扫 2× 窗口**。
+    C19 三表新鲜度          **2026-11-10 新增**（体检报告 P0-3）：`funding_effective` 停更 13 天 /
+                             `daily_universe` 停更 10 天 / `symbol_meta` 停更 9 天，而三张表
+                             **一条新鲜度判据都没有**（C18b 的窗口右端取各表自身最新一天 ⇒
+                             停更表在自己窗口里天天"齐"）。本条按各表**真实产出节奏**判：
+                             · C19a/C19b（`funding_effective` / `daily_universe`）= 月度物化
+                               （`--build-funding|--build-universe --month`）⇒ **已收线自然月
+                               必须满月**（首月与当月豁免）；不满 ⇒ FAIL 并点名缺几天
+                             · C19c（`symbol_meta`）= 日更注册表 ⇒ 落后 > 3 天 **WARN**；
+                               「库里有 bar 的标的没进注册表」⇒ **FAIL**（那才会产错数）
     C2 K 线唯一键             (symbol, freq, ts) 无重复
     C3 周期连续性             **逐周期**的日完整性（1m/5m/15m/30m/1h/**4h/8h**/1d；当日与各标的自身首日豁免），
                               缺口**分四档归因**（Q12(a)，2026-10-15）：
@@ -99,9 +116,10 @@ r"""
     python 加密质检.py --json          # 机器接口（envelope schema=1）
     python 加密质检.py --symbols BTCUSDT,ETHUSDT   # 限定标的（缺省：库内全部）
     python 加密质检.py --online --funding-xcheck 5 # 资金费对拍抽样只数（缺省 2）
-    python 加密质检.py --no-baseline   # 不读不写"缺口收敛"基线（纯只读跑一次；收敛判据本次未验）
+    python 加密质检.py --no-baseline   # 不读不写"缺口收敛"基线**与 C18e 薄日台账**（纯只读跑一次）
     python 加密质检.py --selftest      # 离线判据自证（C3 缺口分档+收敛 / C7 覆盖 / C4 资金费结构 /
-                                       #   C4b 点级完整性 / C9 周期契约 / C10 标记价可用率 / C11 齐整度，不连库）
+                                       #   C4b 点级完整性 / C9 周期契约 / C10 标记价可用率 / C11 齐整度
+                                       #   / C18e 滑窗遗忘，不连库）；`--self-test` 是同义写法
 """
 from __future__ import annotations
 
@@ -132,11 +150,16 @@ import sys as _sys_pin                                                # noqa: E4
 _sys_pin.path.insert(0, str(Path(__file__).resolve().parent.parent))  # scripts\v2
 from 路径 import harden_tempfile as _harden_tmp                       # noqa: E402
 from 路径 import FACT_ROOT as _FACT_ROOT                              # noqa: E402
+from 路径 import RAW_ROOT as _RAW_ROOT                                # noqa: E402  （C18e 原始层佐证）
 #   ↑ 盘符唯一来源（门禁「跨盘一致性」D1：除 `路径.py` 外不许出现 `D:/A-data/...` 字面量）
 _TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E402
 
 
 _KNOWN_FLAGS = ("--online", "--json", "--help", "--symbols", "--seed", "--selftest",
+                # 2026-11-10：**别名** `--self-test`（下划线版）。实测有人照技能文档写 `--self-test`
+                # ⇒ 被 fail-fast 判 `bad_args: 未知参数`（"自检跑不起来"，很容易被误读成判据坏了）。
+                # 纯别名，行为与 `--selftest` 完全相同（只加一个被认的拼法，不放松任何东西）。
+                "--self-test",
                 "--funding-xcheck", "--no-baseline",
                 # 2026-10-28：C15 **硬档**开关（逐日真 count(*)，分钟级）—— 缺省只跑轻档
                 "--full",
@@ -550,7 +573,8 @@ C18_DAYS = 14
 C18_MIN_RATIO = 0.5
 
 
-def c18_v2_tables(con, rep: Report, *, check_uniq: bool = True) -> None:
+def c18_v2_tables(con, rep: Report, *, check_uniq: bool = True,
+                  obs: list | None = None) -> None:
     """C18：三张 v2 新表（`metrics_5m` / `daily_universe` / `funding_effective`）的结构与覆盖。
 
     四件事，各自能红：
@@ -560,6 +584,9 @@ def c18_v2_tables(con, rep: Report, *, check_uniq: bool = True) -> None:
     - **C18b 逐日覆盖**：以该表**自己的最新一天**为右端取 `C18_DAYS` 天，逐日 `count(DISTINCT symbol)`
       必须 ≥ 窗口中位数 × `C18_MIN_RATIO`；某天塌到几只 ⇒ FAIL 并点名日期。
       ⚠️ **不判新鲜度**（整体落后不归本条；那是 C7/C11/C12 的活），否则每天都会假红一次。
+      🆕 **2026-11-10（C18e）**：`obs` 非 None 时，把本段**已经算出来的扫描事实**（窗口跨度 / 中位 /
+      下限 / 塌方日 / **日期空洞**）抄进 `obs`，供 `c18e_ledger` 登记成台账。
+      ⚠️ 这一步**只记账、不参与判定** —— 本段的窗口、中位、50% 口径**一个字没改**（判据仍是本段下文）。
     - **C18c `period_h` 合法集**：值必须 ∈ `{1,2,4,8,12,24,NULL}`，否则 FAIL
       （周期真值错 ⇒ 资金费收付次数错，属"静默改数"那一类）。
       「同符号多档」（周期切换，2026-11-10 实测 420 只）**只报不判** —— 那是交易所行为。
@@ -605,6 +632,11 @@ def c18_v2_tables(con, rep: Report, *, check_uniq: bool = True) -> None:
         rows = con.execute(
             f"SELECT CAST({tcol} AS DATE) d, count(DISTINCT symbol) ns FROM {t} "
             f"GROUP BY 1 ORDER BY 1 DESC LIMIT {C18_DAYS}").fetchall()
+        # 🆕 2026-11-10（C18e）：把这一次扫描的**事实**抄给台账 —— 含 C18b 自己看不见的「日期空洞」
+        #    （它只 GROUP BY 有行的日子 ⇒ 整天没行的那天在它眼里不存在，2026-10-22 就这么漏的）。
+        #    ⚠️ 只记账，**不参与判定**：下面的窗口/中位/50% 口径一个字没改。
+        if obs is not None:
+            obs.append(dict(c18e_scan(rows, days=C18_DAYS), table=t))
         if not rows:
             bad.append(f"{t} 窗口内一行都没有")
             continue
@@ -640,16 +672,646 @@ def c18_v2_tables(con, rep: Report, *, check_uniq: bool = True) -> None:
                 f" = 交易所行为，只报不判")
 
 
+# ---------------------------------------------------------------- C18e 历史薄日台账（2026-11-10）
+#
+# 由来（本单 = 判据**假绿**口子，改法是**变严**）：C18b 是 **14 天滚动窗**（右端 = 该表自己
+# 最新一天），塌方日只在它还留在窗内时报出；**滑出窗口后那盏红就自己消失** ⇒ 缺口被遗忘。
+# 现场（2026-11-10 实测，`crypto-qc-oom-1110` 回传 + 本轮复核）：
+#   · `metrics_5m` 的 2026-10-19/20/21/23/24 = 300/300/347/169/189 只（窗内中位 524 ⇒ 下限 262）；
+#   · **2026-10-22 整天没有任何 `metrics` 分片**（库里那天一行都没有）；
+#   · 该表窗口 = 2026-10-26~11-08 ⇒ 这 6 天**全部在窗口左端之外**，C18b 对它们永久失明。
+#
+# 本判据不是新的"数据判据"，而是**记忆**：把"曾红过的日子"登记成台账，并**逐轮复检**。
+# 三条口径，各自可证伪（自检 `_selftest_c18e_cases` ⓵~⓼ 钉住）：
+#   ① **只增不删**：C18b 在窗内抓到的塌方日（origin=`live`）与首建台账时的回扫日
+#      （origin=`bootstrap`）都写进台账；**没有任何自动删条目的代码路径** —— 删了就回到遗忘。
+#   ② **按每条自己的冻结 target 复检**：`ns >= target` 记 `healed`（留档，报"已修复 N 条"），
+#      否则 `open`（**仍报**）—— **与它还在不在窗内无关**，这就是本单要堵的那道口子。
+#      `target` = 该条目**登记时冻结**的线：`thin`/`missing` ⇒ 判据线（中位×50%）；
+#      `under`（偏薄）⇒ 中位×90%。
+#   ③ **判定分级**（`kind` 决定"算不算判据"）：
+#      · `thin` / `missing`（**判据线以下**）open：origin=`live` ⇒ **FAIL**；只剩 `bootstrap` ⇒
+#        **WARN + 结论行显式报条数**；一条都没有 ⇒ PASS。
+#      · `under`（**偏薄**，判据线以上、中位×90% 以下，如 10-19/20/21 = 57%~66%）⇒ **只登记、报条数、
+#        不判定** —— 把 90% 也做成判红/判 WARN 等于**偷偷把判据线从 50% 抬到 90%**，那是老板该拍板
+#        的口径，不该由一个质检脚本顺手改（自检 ⓼ 钉住这个分界）。
+#
+# ⚠️ 为什么历史遗留（bootstrap）不直接判红（写死理由，免得后人当成漏洞）：这 6 天**原始层当天
+#   就只有那么少**（`raw\crypto\2026-10-20\*.metrics.gz` = 300 个分片、`2026-10-22` **一个都没有**，
+#   2026-11-10 实测）⇒ 从原始层**补不出来**，要修只能回源重取。把它们判红会让**整个加密域每天
+#   恒红**（本仓对长期误报的定论是"训练人忽略告警"，见 `COVER_WARN_FRAC` 注释）。要改成判红
+#   **只要改一行**：`C18E_HIST_OPEN_STATUS = "FAIL"`（自检 ⓸ 钉住 WARN；改常量它当场变红 ⇒
+#   不是静默开关）。升格路径也不必改代码：某天若被 C18b 在窗内亲手抓到，origin 自动升为 `live` ⇒ 判红。
+
+#: 台账落点（与 C3 缺口基线同目录、同族命名；**唯一真源**，别在别处再写一份）。
+C18E_LEDGER = BASELINE_PATH.with_name("加密C18b薄日台账.json")
+
+#: 首建台账时**向前回扫**多少天（= 2× C18b 窗口）。
+#: 为什么必须回扫：台账当天才建，只看窗内一定"假绿" —— 窗口左端之外已经躺着的薄日子没人登记
+#: （现场就是 10-19~10-24）。为什么只回扫 2× 而不是"全历史"：`daily_universe` / `funding_effective`
+#: 有 2,600+ 天历史，而标的数**单调增长**（全历史中位 126 只 vs 现在 528 只）⇒ 拿"相对自身中位×50%"
+#: 去量 2019 年，会把整片历史判成塌方（那不是缺陷，是宇宙在长大）。自检 ⓻ 钉住"回扫有边界"。
+C18E_BOOTSTRAP_DAYS = 2 * C18_DAYS
+
+#: 历史遗留（origin=`bootstrap`）仍有 open 条目时的判据状态。改 `"FAIL"` = 连历史遗留也判红。
+C18E_HIST_OPEN_STATUS = "WARN"
+
+#: 🔴 **登记线（比判据线更严）** = 窗口中位 × 90%：`floor <= ns < med×0.9` 的日子登记为
+#: `kind="under"`（**偏薄**），但**不判红、也不判 WARN** —— 只`报条数`。
+#:
+#: 为什么需要它（2026-11-10 实测驱动）：老板点名的 6 个薄日里，**10-19/20/21 是 300/300/347 只**
+#: （= 中位 524 的 57%/57%/66%），**按判据线（50% = 262 只）它们不算薄** ⇒ 只按判据线登记，
+#: 台账第一天就会漏掉 3 天（老板的原话："首次建立台账时要把当前窗口外已知的薄日子一并登记进去，
+#: 否则新机制第一天就是假绿"）。而 523 vs 524 这种 0.2% 的日间抖动**不许**被登记 ⇒ 必须有条线。
+#:
+#: ⚠️ 为什么**只登记不判**：把 90% 也做成判红/判 WARN，等于**偷偷把 C18b 的判据线从 50% 抬到 90%**
+#: —— 那是"改判据口径"，属于老板拍板的事，不该由一个质检脚本顺手改。所以这里只管"记住"，
+#: 判定仍严格按 `C18_MIN_RATIO`（50%）。自检 ⓼ 钉住这个分界（偏薄 ⇒ PASS + 报数）。
+C18E_UNDER_RATIO = 0.9
+
+#: 登记口径的**版本串**（写进台账）。改了上面任何一条登记规则就必须改它 —— 台账里存的版本与
+#: 当前不一致时会**自动重跑首建回扫**（把新口径能看见的日子补登进来，旧条目按 `c18e_merge`
+#: 只增不删地保留）。没有它，口径一改，旧台账就永远停在旧口径上（"机制改了、记忆没跟上"）。
+C18E_CRITERION = (f"c18b-window={C18_DAYS}d; thin<med*{C18_MIN_RATIO}; "
+                  f"under<med*{C18E_UNDER_RATIO}; bootstrap={C18E_BOOTSTRAP_DAYS}d; +date-holes")
+
+#: 表 → 原始层 dataset 名（**只用来把"原始层当天有几个分片"写进台账**，让下一个人不用重复调研；
+#: `daily_universe` 是派生表、没有对应原始 dataset ⇒ None。不参与判定，读不到也不判红）。
+C18E_RAW_DATASET = {"metrics_5m": "metrics", "daily_universe": None,
+                    "funding_effective": "funding"}
+
+
+def c18e_scan(rows, *, days: int = C18_DAYS, min_ratio: float = C18_MIN_RATIO,
+              under_ratio: float = C18E_UNDER_RATIO) -> dict:
+    """**纯函数**：`[(day, ns)]` → 一次窗口扫描的结论（C18b 同口径 **+ 偏薄 + 日期空洞**）。
+
+    与 C18b 的 C18b 段**逐条同源**：同一对常量、同样 `len(ns)//2` 取中位、同样 `max(floor, 1)`
+    下限、同样"取最近 `days` 个**有行的日子**"。多出来的只有三件事：
+      · **`thin`**：ns < `floor`（判据线 = 中位×`C18_MIN_RATIO`）—— 这是 C18b 会判红的那一档；
+      · **`under`**：`floor <= ns < 中位×under_ratio`（偏薄）—— **只登记、不判定**（见 `C18E_UNDER_RATIO`）；
+      · **`missing`**：**日期空洞** —— C18b 只 `GROUP BY` 有行的日子，**整天没有行的那天在它眼里
+        不存在**（2026-10-22 就是这么漏掉的）。只统计 `lo~hi` **之间**；`hi` 之后属"表整体落后"
+        （C7/C11/C12 的事，C18 不判新鲜度）。
+
+    返回 `{"days", "span": (lo, hi), "median", "floor", "under_floor", "thin", "under", "missing"}`
+    （day 一律 `datetime.date`；空输入全 0/空）。
+    """
+    rows = sorted((_as_date(d), int(n or 0)) for d, n in rows)
+    if not rows:
+        return {"days": 0, "span": (None, None), "median": 0, "floor": 0, "under_floor": 0,
+                "thin": [], "under": [], "missing": []}
+    rows = rows[-int(days):]
+    ns = sorted(n for _, n in rows)
+    med = ns[len(ns) // 2]
+    floor = int(med * min_ratio)
+    under_floor = int(med * under_ratio)
+    thin = [(d, n) for d, n in rows if n < max(floor, 1)]
+    under = [(d, n) for d, n in rows if max(floor, 1) <= n < max(under_floor, 1)]
+    seen = {d for d, _ in rows}
+    lo, hi = min(seen), max(seen)
+    missing: list = []
+    cur = lo
+    while cur <= hi:
+        if cur not in seen:
+            missing.append(cur)
+        cur += timedelta(days=1)
+    return {"days": len(rows), "span": (lo, hi), "median": med, "floor": floor,
+            "under_floor": under_floor, "thin": thin, "under": under, "missing": missing}
+
+
+def c18e_merge(old, new) -> list:
+    """**纯函数**：台账条目合并 —— **只增不删**，且"第一次红"的历史字段不许被覆盖。
+
+    键 = `(table, day)`。已存在 ⇒ 保留 `origin` / `detected_at` / `detected_ns` / `median` /
+    `floor` / `first_seen`（"什么时候第一次红、当时几只"是证据），只推进 `last_seen`；
+    不存在 ⇒ 追加。origin 冲突（同一天既被首建回扫登记、又被 C18b 在窗内抓到）⇒ **升格为 `live`**
+    （严重的一侧赢，判定随之从 WARN 升到 FAIL）。
+
+    ⚠️ 这里**故意没有删除分支**：自动删条目 = 回到"缺口被遗忘"，那正是本判据要堵的东西。
+    条目要消掉只能靠"复检 healed"（留档）或**人**改台账文件。
+    """
+    merged: dict = {}
+    for e in old:
+        merged[(str(e["table"]), _as_date(e["day"]))] = dict(e)
+    for e in new:
+        k = (str(e["table"]), _as_date(e["day"]))
+        cur = merged.get(k)
+        if cur is None:
+            merged[k] = dict(e, first_seen=e.get("first_seen") or e.get("detected_at") or "")
+            continue
+        cur["last_seen"] = e.get("last_seen") or e.get("detected_at") or cur.get("last_seen", "")
+        if cur.get("origin") != "live" and e.get("origin") == "live":
+            cur["origin"] = "live"
+            for f in ("detected_at", "detected_ns", "median", "floor", "under_floor",
+                      "kind", "target", "window"):
+                if e.get(f) is not None:
+                    cur[f] = e[f]
+            cur.pop("raw", None)
+    return [merged[k] for k in sorted(merged)]
+
+
+def c18e_load(path=None) -> tuple:
+    """读台账 ⇒ `(rec | None, err)`：**文件不存在 = 首建 `(None, "")`；坏文件 = 错误串 ⇒ 判红**。
+
+    🔴 与 C3 基线（`load_baseline`：读失败按"首轮无基线"处理、**不判红**）**故意不同**：
+    基线只是"跟上一轮比"的参照物，缺了照样能判；**台账是记忆本身** —— 读不出来就等于"什么都
+    没登记过"，若照基线那样静默跳过，坏掉的台账会让本判据**永久假绿**。⇒ fail-closed。
+    """
+    p = Path(path or C18E_LEDGER)
+    try:
+        if not p.exists():
+            return None, ""
+        rec = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:                                    # noqa: BLE001
+        return None, f"台账不可读（{type(e).__name__}: {e}）：{p}"
+    if not isinstance(rec, dict) or not isinstance(rec.get("entries"), list):
+        return None, f"台账结构不对（缺 entries 列表）：{p}"
+    bad = []
+    for i, e in enumerate(rec["entries"]):
+        miss = [k for k in ("table", "day", "kind", "origin", "floor")
+                if not isinstance(e, dict) or e.get(k) is None]
+        if miss:
+            bad.append(f"第 {i} 条缺 {miss}")
+    if bad:
+        return None, f"台账条目不合规（{bad[:3]}）：{p}"
+    return rec, ""
+
+
+def c18e_raw_probe(table: str, day) -> dict | None:
+    """原始层佐证：`raw\\crypto\\<day>\\*.{dataset}.gz` 有几个分片 / 几个标的。
+
+    只写事实、**不参与判定**（读不到就记 `error`，绝不因此判红 —— 对账是 C12 的活）。
+    目的：让台账自己说明"这条是**源侧**薄/缺、不是落库丢条"，省掉下一个人一次调研。
+    """
+    ds = C18E_RAW_DATASET.get(str(table))
+    if not ds:
+        return None
+    d = _as_date(day)
+    p = _RAW_ROOT / "crypto" / d.isoformat()
+    try:
+        if not p.is_dir():
+            return {"dataset": ds, "day_dir": str(p), "day_dir_missing": True,
+                    "files": 0, "symbols": 0}
+        files, syms = 0, set()
+        for f in p.glob(f"*.{ds}.gz"):
+            files += 1
+            syms.add(f.name.split(".")[0])
+        return {"dataset": ds, "day_dir": str(p), "files": files, "symbols": len(syms)}
+    except Exception as e:                                    # noqa: BLE001
+        return {"dataset": ds, "day_dir": str(p), "error": f"{type(e).__name__}: {e}"}
+
+
+def c18e_recheck(con, entries) -> dict:
+    """把台账条目**按当下库内容重新量** ⇒ `{(table, day): ns | None}`（None = 那天一行都没有）。
+
+    按表分组、每表一次 `IN (...)`：条目最多几百条 ⇒ 3 次小查询（实测 < 0.1s）。
+    表缺失 / 查询失败 ⇒ 该表的条目**保持 None**（= 仍未修复，宁可报红也不许当成修好）。
+    """
+    want: dict = defaultdict(set)
+    for e in entries:
+        want[str(e["table"])].add(_as_date(e["day"]))
+    tcol = {t: c for t, _k, c, _w in C18_TABLES}
+    got: dict = {}
+    for t, days in want.items():
+        col = tcol.get(str(t))
+        if not col:
+            continue
+        lst = sorted(days)
+        ph = ",".join("?" * len(lst))
+        try:
+            rows = con.execute(
+                f"SELECT CAST({col} AS DATE) d, count(DISTINCT symbol) ns FROM {t} "
+                f"WHERE CAST({col} AS DATE) IN ({ph}) GROUP BY 1", lst).fetchall()
+        except Exception:                                     # noqa: BLE001
+            continue
+        for d, n in rows:
+            got[(str(t), _as_date(d))] = int(n or 0)
+    return got
+
+
+def _c18e_day_txt(e) -> str:
+    """台账条目 → 人读片段：`metrics_5m 2026-10-23(169 只)` / `metrics_5m 2026-10-22(缺日)`。"""
+    ns = e.get("last_ns")
+    tail = "·偏薄" if e.get("kind") == "under" else ""
+    if e.get("kind") == "missing" and ns is None:
+        return f"{e.get('table')} {e.get('day')}(缺日)"
+    return f"{e.get('table')} {e.get('day')}({'?' if ns is None else int(ns)} 只{tail})"
+
+
+def c18e_ledger(con, rep: Report, *, obs: list | None = None, write: bool = True,
+                path=None) -> None:
+    """C18e：把"曾红过的日子"登记成台账并**逐轮复检**（C18b 滑窗遗忘的补口）。
+
+    `obs` = C18b 本轮在窗内看到的扫描事实（`c18e_scan` 的结果 + `table`）。**首建台账**时
+    （文件不存在）**无视窗口、回扫 `C18E_BOOTSTRAP_DAYS` 天** —— 否则新机制第一天就是假绿。
+    `write=False`（`--no-baseline`）⇒ 只读复检、不落盘，判词里写"本次未写"（不许静默）。
+    """
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rec, err = c18e_load(path)
+    if err:
+        # 台账坏了 = 记忆坏了 ⇒ **fail-closed**：不许当成"没红过"静默通过；也**不覆盖**坏文件（留证据）。
+        rep.add("C18e", "历史薄日台账", "FAIL",
+                f"{err} —— 台账是「曾红过的日子」的唯一记忆，读不出来就等于什么都没登记过；"
+                f"**不许**静默当通过（修好它再跑；删掉 = 下一轮首建回扫重建）")
+        rep.c18e_line = "C18e 台账**不可读**（fail-closed）"
+        return
+    # 🔴 `first` 不只判"文件不存在"：**登记口径变了也必须重跑回扫**（`C18E_CRITERION` 版本串）。
+    # 否则口径一改，旧台账就永远停在旧口径上（"机制改了、记忆没跟上"）—— 2026-11-10 实测就踩到：
+    # 先按"只登记判据线以下的日"建过一次台账 ⇒ 老板点名的 10-19/20/21（57%~66%）根本没登记。
+    first = rec is None or rec.get("criterion") != C18E_CRITERION
+    old = list((rec or {}).get("entries") or [])
+    # 老条目迁移：补 `target`（修复目标）与 `kind`；判定口径不变（target 缺省 = 冻结下限 floor）
+    for e in old:
+        e.setdefault("kind", "thin")
+        if not e.get("target"):
+            e["target"] = e.get("floor") or 0
+
+    # ① C18b 窗内抓到的**活红 / 偏薄 / 缺日**（C18b 的判定口径一字未改，这里只是抄它算出的扫描事实）
+    new: list = []
+    for sc in (obs or []):
+        t = str(sc.get("table") or "")
+        span = sc.get("span") or (None, None)
+        win = [str(span[0]), str(span[1])] if span[0] else []
+        base = {"table": t, "origin": "live", "detected_at": now,
+                "median": int(sc.get("median") or 0), "floor": int(sc.get("floor") or 0),
+                "under_floor": int(sc.get("under_floor") or 0),
+                "window": win, "first_seen": now, "last_seen": now}
+        for d, n in (sc.get("thin") or []):
+            new.append(dict(base, day=_as_date(d).isoformat(), kind="thin",
+                            detected_ns=int(n), target=int(sc.get("floor") or 0)))
+        for d, n in (sc.get("under") or []):
+            new.append(dict(base, day=_as_date(d).isoformat(), kind="under",
+                            detected_ns=int(n), target=int(sc.get("under_floor") or 0)))
+        for d in (sc.get("missing") or []):
+            new.append(dict(base, day=_as_date(d).isoformat(), kind="missing",
+                            detected_ns=None, target=int(sc.get("floor") or 0)))
+
+    # ② 首建 / 口径变更：回扫 2× 窗口（**只看账本自己的行**，与 C18b 的窗口无关）
+    boot_meta: dict = {}
+    if first:
+        for t, _keys, tcol, _why in C18_TABLES:
+            try:
+                rows = con.execute(
+                    f"SELECT CAST({tcol} AS DATE) d, count(DISTINCT symbol) ns FROM {t} "
+                    f"GROUP BY 1 ORDER BY 1 DESC LIMIT {C18E_BOOTSTRAP_DAYS}").fetchall()
+            except Exception as e:                            # noqa: BLE001
+                boot_meta[t] = {"error": f"{type(e).__name__}: {e}"}
+                continue
+            sc = c18e_scan(rows, days=C18E_BOOTSTRAP_DAYS)
+            span = sc["span"]
+            boot_meta[t] = {"days": sc["days"],
+                            "span": [str(span[0]), str(span[1])] if span[0] else [],
+                            "median": sc["median"], "floor": sc["floor"],
+                            "under_floor": sc["under_floor"],
+                            "thin": len(sc["thin"]), "under": len(sc["under"]),
+                            "missing": len(sc["missing"])}
+            base = {"table": t, "origin": "bootstrap", "detected_at": now,
+                    "median": sc["median"], "floor": sc["floor"],
+                    "under_floor": sc["under_floor"],
+                    "window": [str(span[0]), str(span[1])] if span[0] else [],
+                    "first_seen": now, "last_seen": now}
+            for d, n in sc["thin"]:
+                new.append(dict(base, day=d.isoformat(), kind="thin", detected_ns=int(n),
+                                target=sc["floor"], raw=c18e_raw_probe(t, d)))
+            for d, n in sc["under"]:
+                new.append(dict(base, day=d.isoformat(), kind="under", detected_ns=int(n),
+                                target=sc["under_floor"], raw=c18e_raw_probe(t, d)))
+            for d in sc["missing"]:
+                new.append(dict(base, day=d.isoformat(), kind="missing", detected_ns=None,
+                                target=sc["floor"], raw=c18e_raw_probe(t, d)))
+
+    merged = c18e_merge(old, new)
+
+    # ③ 逐轮复检：**按每条自己的冻结 target** 重新量（与"还在不在窗内"无关）
+    now_ns = c18e_recheck(con, merged)
+    op, he = [], []
+    for e in merged:
+        k = (str(e["table"]), _as_date(e["day"]))
+        ns = now_ns.get(k)
+        tg = max(1, int(e.get("target") or e.get("floor") or 0))
+        e["last_check_at"] = now
+        e["last_ns"] = ns
+        if ns is not None and int(ns) >= tg:
+            if e.get("state") != "healed":
+                e["healed_at"] = now
+            e["state"] = "healed"
+            he.append(e)
+        else:
+            e["state"] = "open"
+            op.append(e)
+    # 判定只认**判据线以下**的（`thin` / `missing`）；`under`（偏薄）只登记报数、不判定
+    op_judge = [e for e in op if e.get("kind") != "under"]
+    op_under = [e for e in op if e.get("kind") == "under"]
+
+    # ④ 落盘（原子写；复用 C3 基线的 save_baseline）
+    led = {"schema": 1, "kind": "c18b_thin_days",
+           "criterion": C18E_CRITERION,
+           "written_at": now,
+           "first_built_at": (rec or {}).get("first_built_at") or now,
+           "bootstrap": {"at": now, "days": C18E_BOOTSTRAP_DAYS, "tables": boot_meta}
+                        if first else (rec or {}).get("bootstrap") or {},
+           "window_days": C18_DAYS, "min_ratio": C18_MIN_RATIO,
+           "under_ratio": C18E_UNDER_RATIO,
+           "hist_open_status": C18E_HIST_OPEN_STATUS,
+           "entries": merged}
+    werr = save_baseline(led, path) if write else ""
+
+    # ⑤ 判定 + 判词（**条数必须显式**：不许"登记了就算完"）
+    live_op = [e for e in op_judge if e.get("origin") == "live"]
+    hist_op = [e for e in op_judge if e.get("origin") != "live"]
+    if live_op:
+        status = "FAIL"
+        head = f"**活红滑出窗口后仍未修复 {len(live_op)} 条**（origin=live：C18b 在窗内抓到过）"
+    elif hist_op:
+        status = C18E_HIST_OPEN_STATUS
+        head = f"**历史遗留未修复 {len(hist_op)} 条**（origin=bootstrap：机制上线前就已在窗口外）"
+    else:
+        status, head = "PASS", ""
+    txt = [f"台账 {len(merged)} 条：判据线以下未修复 {len(op_judge)} / 偏薄未修复 {len(op_under)}"
+           f" / 已修复 {len(he)}"]
+    if first:
+        txt.append(f"**本次首建/口径变更后重建回扫**（回扫 {C18E_BOOTSTRAP_DAYS} 天 = C18b 的 "
+                   f"{C18_DAYS} 天窗 ×2）")
+    if head:
+        txt.append(head)
+    if op_judge:
+        txt.append("未修复：" + "、".join(_c18e_day_txt(e) for e in op_judge[:8])
+                   + (f" …等 {len(op_judge)} 条" if len(op_judge) > 8 else ""))
+    if op_under:
+        txt.append(f"偏薄（中位×{C18E_UNDER_RATIO:.0%} 以下，**只登记不判定**）："
+                   + "、".join(_c18e_day_txt(e) for e in op_under[:8])
+                   + (f" …等 {len(op_under)} 条" if len(op_under) > 8 else ""))
+    if he:
+        txt.append("已修复：" + "、".join(_c18e_day_txt(e) for e in he[:4])
+                   + (f" …等 {len(he)} 条" if len(he) > 4 else ""))
+    if op_judge or op_under:
+        txt.append(f"这些天**已滑出 {C18_DAYS} 天窗、C18b 看不见**；修法 = 回源重取"
+                   f"（原始层佐证见台账 `raw` 字段）")
+    if not write:
+        txt.append("⚠️ 本次未写台账（--no-baseline）")
+    if werr:
+        txt.append(f"⚠️ 台账写失败：{werr}")
+    rep.add("C18e", "历史薄日台账", status, "｜".join(txt))
+    # 结论行（老板的验收口径：**条数必须在这一行上**，否则等于静默）
+    _seg = f"C18e 台账：判据线以下 {len(op_judge)} 条"
+    if op_judge:
+        by = Counter(str(e["table"]) for e in op_judge)
+        _seg += "（%s；%s，已滑出 %d 天窗）" % (
+            "、".join(f"{k} {v}" for k, v in by.items()),
+            "活红" if live_op else "历史遗留", C18_DAYS)
+    if op_under:
+        _seg += "＋偏薄 %d 条（登记）" % len(op_under)
+    if he:
+        _seg += "＋已修复 %d 条" % len(he)
+    if not merged:
+        _seg += "（空台账）"
+    rep.c18e_line = _seg
+
+
+# ---------------------------------------------------------------- C19 三表新鲜度
+#
+# 由来（2026-11-10，`工作区\加密数据层体检_20261110\数据层体检报告.md` P0-3）：
+# `funding_effective` 停更 13 天 / `daily_universe` 停更 10 天 / `symbol_meta` 停更 9 天，
+# 而**这三张表一条新鲜度判据都没有**。C18b 的窗口右端取「该表**自己**的最新一天」⇒
+# 停更表在自己的窗口里天天"齐" ⇒ **停更永远不红**（C18b 判词里自己写着"不判新鲜度"，
+# 那本来就不是它的活）。
+#
+# 🔴 阈值**不是拍的** —— 按各表**真实产出节奏**定，而且这三张表是**两条不同的节奏**：
+#
+# ① `funding_effective` / `daily_universe` = `加密重建.py --build-funding|--build-universe
+#    --month YYYY-MM` 的产物：**一个月一个事务**，内容是**日粒度**。
+#    实测（2026-11-10）：2026-05~09 五个月**全部满月**（31/31、30/30、31/31、31/31、30/30）
+#    ⇒「已收线自然月必须满月」是**既有事实**，不是本轮新加的期望值。
+#    ⚠️ **当月不算**：月度任务在月界才跑，按自然月给"当月未物化"定罪 = 每月天天假红。
+#    ⚠️ **首月豁免**：数据起点在月中（`funding_effective` 起 2019-09-10）⇒ 首月天生不满。
+#
+# ② `symbol_meta` = 注册表快照：`加密日更.land_symbol_meta()` 每轮把**可交易**标的的
+#    `updated_at` 刷成 now。节奏 = 日更批处理**每天一次**（老板 2026-10-31 令）+ 11:15/15:15
+#    两次带闸重试 ⇒ 一天最多 **3** 次刷新机会 ⇒ `3 天`（= 9 次机会全落空）才算真故障。
+#    🔴 **停更本身不直接产出错数**（它只影响"新上架何时进轮转集"）⇒ 停更记 **WARN**；
+#       真正会产错数的形态是「库里有 bar 的标的没进注册表」⇒ 那一条 **FAIL**。
+#       （分级依据 = "会不会直接污染数据"，不是"哪个更容易变绿"。）
+C19_MONTH_TABLES = (
+    # (表, 日列, 补它的命令)
+    ("funding_effective", "funding_time", "--build-funding --month <YYYY-MM>"),
+    ("daily_universe", "trade_date", "--build-universe --month <YYYY-MM>"),
+)
+#: `symbol_meta.updated_at` 落后多少天开始 WARN（= 日更每天 3 次机会 × 3 天）
+C19_SYMBOL_META_WARN_DAYS = 3
+#: 注册表覆盖面回看窗口（近 N 天有 kline bar 的标的必须都在 `symbol_meta` 里）
+C19_REGISTRY_LOOKBACK_DAYS = 7
+
+
+def c19_month_days(y: int, m: int) -> int:
+    """该自然月的天数（纯日历）。"""
+    import calendar
+    return calendar.monthrange(int(y), int(m))[1]
+
+
+def c19_month_cover(month_days: dict, today) -> tuple[str, str]:
+    """**纯函数**（`--selftest` 直接覆盖）：月度物化表的「已收线自然月必须满月」。
+
+    `month_days` = `{'YYYY-MM': distinct 日数}`（**表里出现过的月份**）。
+    判据（逐条可复核）：
+      · **首月**（最小月）豁免 —— 数据起点可能在月中；
+      · **今天所在月**豁免 —— 月度任务在月界才跑；
+      · 其余每个月：`distinct 日数 == 该月天数`，否则 FAIL 并点名缺几天；
+      · 中间整月没出现（连一行都没有）⇒ FAIL 并标 **整月缺**（"停更"最狠的形态）。
+    ⇒ 返回 `(status, detail)`；**判不了就判红**（fail-closed）。
+    """
+    import datetime as _d
+    try:
+        t = today if isinstance(today, _d.date) else _d.date.fromisoformat(str(today)[:10])
+    except Exception:                                             # noqa: BLE001
+        return "FAIL", f"判据日读不出（{today!r}）—— fail-closed：判不了就判红"
+    keys = [str(k) for k in (month_days or {})]
+    if not keys:
+        return "FAIL", "表里一行都没有 —— 水位不成立（**缺表 ≠ 通过**）"
+    months = sorted(keys)
+    first = months[0]
+    cur = f"{t.year:04d}-{t.month:02d}"
+    if cur < first:
+        return "FAIL", f"最新月 {max(months)} 早于判据月 {cur} —— 表整体倒退（判不了 ⇒ 判红）"
+    gen: list[str] = []
+    y, m = int(first[:4]), int(first[5:7])
+    while len(gen) < 600:
+        mo = f"{y:04d}-{m:02d}"
+        gen.append(mo)
+        if mo >= cur:
+            break
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    bad: list[str] = []
+    checked = 0
+    for mo in gen:
+        if mo in (first, cur):
+            continue
+        want = c19_month_days(int(mo[:4]), int(mo[5:7]))
+        got = int(month_days.get(mo) or 0)
+        checked += 1
+        if got != want:
+            bad.append(f"{mo}：{got}/{want} 天" + ("（**整月缺**）" if got == 0 else ""))
+    if checked == 0:
+        return "FAIL", (f"没有可核的已收线月（表只有 {', '.join(months)}）—— "
+                        f"判不了 ⇒ 判红（fail-closed）")
+    if bad:
+        return "FAIL", (f"{len(bad)} 个已收线自然月不满月：" + "；".join(bad[:4])
+                        + (f" …共 {len(bad)} 个" if len(bad) > 4 else "")
+                        + f"（已核 {checked} 月）")
+    return "PASS", (f"{checked} 个已收线自然月**逐月满月**（首月与当月按口径豁免）；"
+                    f"最新月 {max(months)}")
+
+
+def c19_symbol_meta_verdict(max_updated, today, missing) -> tuple[str, str]:
+    """**纯函数**：注册表（`symbol_meta`）的水位 + 覆盖面。
+
+    顺序即优先级（前一条判红就不看后一条）：
+      ① `max_updated` 读不出 ⇒ **FAIL**（判据自己失效 = 最坏的一种绿）；
+      ② 库里有 bar 的标的**没进注册表** ⇒ **FAIL**（这才是会产错数的形态：
+         `--symbols all` 的轮转集取的就是这张表 ⇒ 漏掉的标的**再也不会被取新数据**，
+         而且库里没有任何记录说"它该被取"⇒ 自指盲区）；
+      ③ 水位落后 `> C19_SYMBOL_META_WARN_DAYS 天` ⇒ **WARN**（可见、但不阻断 ——
+         依据见本节抬头 ②：注册表停更只延后"新上架进轮转"，不会改写已有数据）；
+      ④ 其余 ⇒ PASS。
+    """
+    import datetime as _d
+    try:
+        t = today if isinstance(today, _d.date) else _d.date.fromisoformat(str(today)[:10])
+    except Exception:                                             # noqa: BLE001
+        return "FAIL", f"判据日读不出（{today!r}）—— fail-closed"
+    miss = [str(s) for s in (missing or [])]
+    if miss:
+        return "FAIL", (f"**{len(miss)} 只标的有 kline bar 但不在 `symbol_meta`**"
+                        f"（近 {C19_REGISTRY_LOOKBACK_DAYS} 天）：{miss[:5]}"
+                        f" —— 轮转集漏它们 ⇒ 这些标的的新数据再也不会被取")
+    if max_updated is None:
+        return "FAIL", ("`symbol_meta.updated_at` 读不出 —— 水位不成立"
+                        "（判据自己失效 ≠ 通过）")
+    try:
+        mu = max_updated if isinstance(max_updated, _d.date) else \
+            _d.date.fromisoformat(str(max_updated)[:10])
+    except Exception:                                             # noqa: BLE001
+        return "FAIL", f"`symbol_meta.updated_at` 解析不了（{max_updated!r}）—— fail-closed"
+    lag = (t - mu).days
+    if lag > C19_SYMBOL_META_WARN_DAYS:
+        return "WARN", (f"注册表停更 **{lag} 天**（末次刷新 {mu}；阈值 "
+                        f"{C19_SYMBOL_META_WARN_DAYS} 天 = 日更每天 3 次机会 × 3 天）"
+                        f" ⇒ 新上架标的会延后进轮转集；覆盖面本身仍完整")
+    return "PASS", (f"末次刷新 {mu}（落后 {lag} 天 ≤ {C19_SYMBOL_META_WARN_DAYS} 天）；"
+                    f"近 {C19_REGISTRY_LOOKBACK_DAYS} 天有 bar 的标的全部在册")
+
+
+def c19_freshness(con, rep: Report, today=None) -> None:
+    """C19：三张「派生 / 注册」表的水位（**C18b 明确不判新鲜度 ⇒ 本条补它**）。
+
+    三条子判据各自独立可红、互不牵连：`C19a` `funding_effective` / `C19b` `daily_universe`
+    （月度物化 ⇒ 已收线月必须满月）、`C19c` `symbol_meta`（日更注册表 ⇒ 水位 + 覆盖面）。
+    ⚠️ 本判据**只加判据、不改数据**：红了就按每条 detail 末尾给的命令补物化。
+    """
+    import datetime as _d
+    t = today if today is not None else _d.datetime.now(_d.timezone.utc).date()
+    have = {r[0] for r in con.execute(
+        "SELECT table_name FROM information_schema.tables").fetchall()}
+    for cid, (tbl, col, fix) in zip(("C19a", "C19b"), C19_MONTH_TABLES):
+        name = f"{tbl} 新鲜度（月度物化 · 已收线月必须满月）"
+        if tbl not in have:
+            rep.add(cid, name, "FAIL", "表不存在 —— **缺表 ≠ 通过**")
+            continue
+        try:
+            rows = con.execute(
+                f"SELECT strftime(CAST({col} AS DATE), '%Y-%m') m, "
+                f"count(DISTINCT CAST({col} AS DATE)) n FROM {tbl} "
+                f"GROUP BY 1 ORDER BY 1").fetchall()
+        except Exception as e:                                    # noqa: BLE001
+            rep.add(cid, name, "FAIL",
+                    f"查询失败：{type(e).__name__}: {str(e)[:160]}（fail-closed）")
+            continue
+        md = {str(m): int(n) for m, n in rows}
+        st, de = c19_month_cover(md, t)
+        rep.add(cid, name, st, de + f"；修：`加密重建.py {fix}`")
+    # ── C19c symbol_meta
+    name = "symbol_meta 新鲜度 + 注册表覆盖面"
+    if "symbol_meta" not in have:
+        rep.add("C19c", name, "FAIL", "表不存在 —— **缺表 ≠ 通过**")
+        return
+    try:
+        mu = q1(con, "SELECT max(CAST(updated_at AS DATE)) FROM symbol_meta")[0]
+    except Exception as e:                                        # noqa: BLE001
+        rep.add("C19c", name, "FAIL",
+                f"读 updated_at 失败：{type(e).__name__}: {str(e)[:160]}（fail-closed）")
+        return
+    try:
+        since = t - _d.timedelta(days=C19_REGISTRY_LOOKBACK_DAYS)
+        miss = [r[0] for r in con.execute(
+            "SELECT DISTINCT symbol FROM kline WHERE ts >= CAST(? AS TIMESTAMP) "
+            "EXCEPT SELECT symbol FROM symbol_meta", [since.isoformat()]).fetchall()]
+    except Exception as e:                                        # noqa: BLE001
+        rep.add("C19c", name, "FAIL",
+                f"覆盖面查询失败：{type(e).__name__}: {str(e)[:160]}（fail-closed）")
+        return
+    st, de = c19_symbol_meta_verdict(mu, t, miss)
+    if st == "WARN":
+        de += "；修：`加密日更.py --datasets symbol_meta --symbols all`（1 个 exchangeInfo 请求）"
+    rep.add("C19c", name, st, de)
+
+
 # ---------------------------------------------------------------- C2 唯一键
 
-#: C2 的**真分批**粒度（一次喂多少只标的）。7.07 亿行的 `count(DISTINCT (symbol,freq,ts))`
-#: 一次性算会 OOM；`GROUP BY symbol` 也不够（DuckDB 仍把所有组状态留在内存）。
-#: 20 只 ≈ 2,600 万行，哈希状态约 1~2 GB，稳。
-C2_CHUNK = 20
+#: C2 的**真分批**：两道上限同时生效。
+#:   · `C2_ROW_BUDGET` = 每块最多喂 **多少行**（**主上限**，2026-11-10 加）；
+#:   · `C2_MAX_SYMBOLS` = 每块最多 **多少只标的**（工程上限，不是内存护栏 —— 见该常量注释）。
+#:
+#: 🔴 为什么从"按只数"改成"按行数"（2026-11-10，本轮 OOM 定性的直接产物）：
+#:    旧口径 `C2_CHUNK = 20 只` 的前提是"20 只 ≈ 2,600 万行"—— 那是**全库平均值**。
+#:    实测 `kline`：**行数最多的 20 只 1m 合计 7,142 万行**（单只最多 481 万行/全档），
+#:    该块峰值 duckdb 内存 **3,815 MB**，离 `memory_limit=4GB` 只剩 1 步 ——
+#:    2026-11-10 10:19 的 b8 就在这个位置抛
+#:    `OutOfMemoryException: could not allocate block of size 256.0 KiB (3.1 GiB/3.7 GiB used)`
+#:    （**不是**上限太低：同一天同一份代码 13:00 复跑 267.9s 通过 ⇒ 是"贴着天花板 + 块组成不确定"）。
+#:    块组成为什么会不确定：旧代码取标的用 `SELECT DISTINCT symbol FROM kline`（**没有 ORDER BY**），
+#:    哪 20 只被凑成一块由执行计划决定 ⇒ 相邻两次运行的内存峰值可以差到 OOM 与否。
+#:    改成按行数装箱后，块大小**与数据分布无关**：最大块 2,389 万行、实测整轮 c2_unique
+#:    **245.4s / 峰值 duckdb 内存 1.82 GiB**（旧写法最坏块 3,815 MB）—— 占 4 GiB 上限的 46%，
+#:    余量 ~1.9 GiB，且块组成逐次可复现。
+#:    ⚠️ 判据语义一个字没改：仍是"同一键出现两次算一次重复"，只是每块喂多少行有了硬上限。
+C2_ROW_BUDGET = 24_000_000
+
+#: 每块最多带多少只标的 —— **纯工程上限**（`IN (...)` 列表长度/绑定开销），**不是内存护栏**；
+#: 内存由 `C2_ROW_BUDGET` 兜（所以这里给得宽）。600 = 当前 529 只全塞一块也够，
+#: 好处是小表（funding/open_interest/…，合计 2.2M 行以下）从 27 次查询降到 1 次
+#: —— 实测省 ~70s；按只数切小表**没有任何内存意义**，只是把 27 次固定开销白付一遍。
+C2_MAX_SYMBOLS = 600
 
 
-def c2_unique(con, rep: Report) -> None:
+def c2_pack(sizes, row_budget: int = C2_ROW_BUDGET,
+            max_symbols: int = C2_MAX_SYMBOLS) -> list[list[str]]:
+    """**纯函数**：把 `[(标的, 行数)]` 按行数预算贪心装成若干块（`--selftest` 直接覆盖）。
+
+    它只决定"一次喂多少行给 SQL"，**不参与判据** —— 但必须保证 **全覆盖 + 不重叠**：
+    少装一只就少扫一只的键，那只标的的重复会漏掉（C2 假绿）。
+    单只自身就超预算时**独占一块**（宁可一块大，也不许跳过）。
+
+    边界都用例子钉住（`_selftest_db_cases` ㊆/㊇）：
+      `c2_pack([("A",5),("B",5),("C",5),("D",5),("E",5),("F",5)], row_budget=10)` ⇒ 3 块；
+      `c2_pack([("X",99),("Y",1)], row_budget=10)` ⇒ `[["X"], ["Y"]]`（X 独占，Y 不被吞）。
+    """
+    out: list[list[str]] = []
+    cur: list[str] = []
+    acc = 0
+    for sym, n in sizes:
+        if cur and (acc + int(n) > row_budget or len(cur) >= max_symbols):
+            out.append(cur)
+            cur, acc = [], 0
+        cur.append(sym)
+        acc += int(n)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def c2_unique(con, rep: Report, *, row_budget: int = C2_ROW_BUDGET,
+              max_symbols: int = C2_MAX_SYMBOLS) -> None:
     bad = []
+    note = ""                       # kline 的分块实数（写进判词，下一轮一眼看出分块有没有退化）
     # 🔴 2026-10-25 改实现（语义不变）：原写法对**全表**做 `count(DISTINCT (symbol,freq,ts))`，
     #    加密全量补齐后 `kline` 从 2.8 亿涨到 **7.07 亿行** ⇒ 哈希整表直接 OOM
     #    （实测 `OutOfMemoryException … 7.4 GiB/7.4 GiB used`，2026-10-25 07:21）。
@@ -666,7 +1328,7 @@ def c2_unique(con, rep: Report) -> None:
         else:
             # ⚠️ 仅仅 `GROUP BY symbol` **不管用**（2026-10-25 实测仍 OOM：DuckDB 的
             #   分组聚合会把所有组的 DISTINCT 中间状态同时留在内存里，7 亿行照样炸）。
-            #   必须**真分批**：一次只喂 C2_CHUNK 个标的。
+            #   必须**真分批**。
             # ⚠️ 分组的第二列必须带上**剩下的键**（`GROUP BY symbol, freq`），让每组的 DISTINCT
             #   只对 `ts` 做 —— 实测同判据下 `count(DISTINCT ts) GROUP BY symbol,freq`
             #   比 `count(DISTINCT (freq,ts)) GROUP BY symbol` **快 13%**（145s vs 166s，
@@ -674,25 +1336,35 @@ def c2_unique(con, rep: Report) -> None:
             #   两式**逐位等价**：键 = (symbol) × (其余键)，重复数 = Σ各组 (行数 − 组内不同键数)。
             #   这里分组 = **除最后一列外的全部键**（`kline` → `(symbol,freq)`、`funding` → `(symbol)`），
             #   DISTINCT 只对**最后一列**（一律是时间戳 `ts`/`funding_time`）做。
-            syms = [r[0] for r in con.execute(
-                f"SELECT DISTINCT {keys[0]} FROM {tab}").fetchall() if r[0] is not None]
+            # 🔴 2026-11-10：分批的**依据换成行数**（旧口径"20 只"把行数当成均匀的 —— 实测
+            #   最重的 20 只 1m 有 7,142 万行，是平均值的 2.6 倍，峰值 3,815 MB ⇒ 贴天花板）。
+            #   行数从 `count(*) GROUP BY 标的` 取：DuckLake 走元数据作答（实测 kline 9.5 亿行
+            #   只要 2.2s / 230 MB），比再扫一遍全表便宜得多。
+            sizes = [(r[0], int(r[1])) for r in con.execute(
+                f"SELECT {keys[0]} AS s, count(*) AS n FROM {tab} "
+                f"WHERE {keys[0]} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC").fetchall()]
             grp = ", ".join(keys[:-1])
             dist = keys[-1]
+            parts = c2_pack(sizes, row_budget=row_budget, max_symbols=max_symbols)
             n = 0
-            for i in range(0, len(syms), C2_CHUNK):
-                part = syms[i:i + C2_CHUNK]
+            for part in parts:
                 ph = ",".join("?" * len(part))
                 n += q1(con, f"""
                     SELECT coalesce(sum(dup), 0) FROM (
                       SELECT {grp}, count(*) - count(DISTINCT {dist}) AS dup
                         FROM {tab} WHERE {keys[0]} IN ({ph})
                        GROUP BY {grp})""", part)[0]
+            if tab == "kline":
+                _sz = dict(sizes)
+                note = (f"（kline 分 {len(parts)} 块 / 最大块 "
+                        f"{max((sum(_sz[s] for s in p) for p in parts), default=0):,} 行"
+                        f"，上限 {row_budget:,} 行·{max_symbols} 只）")
         if n:
             bad.append(f"{tab} 重复 {n}")
     if bad:
-        rep.add("C2", "唯一键无重复", "FAIL", "；".join(bad))
+        rep.add("C2", "唯一键无重复", "FAIL", "；".join(bad) + note)
     else:
-        rep.add("C2", "唯一键无重复", "PASS", "5 张时序表键唯一")
+        rep.add("C2", "唯一键无重复", "PASS", "5 张时序表键唯一" + note)
 
 
 # ---------------------------------------------------------------- C3 周期连续性
@@ -3656,7 +4328,7 @@ def _selftest_db_cases() -> list:
     """**库上真跑**的离线回归（2026-10-25，DEF-20261025-01 验收 ④）。
 
     为什么必须"库上跑"：本轮改的是 **SQL 的执行方式**，不是纯函数口径 ——
-      · C2：`count(DISTINCT (symbol,freq,ts))` 全表一次 ⇒ **按 symbol 真分块**（`C2_CHUNK`）；
+      · C2：`count(DISTINCT (symbol,freq,ts))` 全表一次 ⇒ **按 symbol 真分块**（行数预算 + 标的只数上限）；
       · C3：`GROUP BY symbol,freq,day` 的 391.9 万行 `fetchall()` 进 Python ⇒ **单趟扫描 +
         临时台账表 + 所有判断在 SQL 里派生**。
     纯函数自证（下面那几百例）**一条都测不到**这两处；而"分块漏了一块"和"SQL 派生写错一个
@@ -3670,6 +4342,8 @@ def _selftest_db_cases() -> list:
       ㊃ 中间缺一天（账本无据）⇒ FAIL 且落「从未尝试」桶；
       ㊄ 同一天账本写 `ok` ⇒ FAIL 且落「取了但缺」桶（两桶不许互相算错）；
       ㊅ 某日 8h 档只有 2 根（应 3 根）⇒ FAIL 且落「根数不足」。
+      （2026-11-10 追加 ㊆㊇㊈：C2 分批改成"按行数预算"后，纯函数装箱与库上负例各钉一遍，
+        见下方 `_pk_*` / `_c2_budget` 段。）
     """
     try:
         import duckdb                                        # noqa: PLC0415
@@ -3696,11 +4370,13 @@ def _selftest_db_cases() -> list:
             c.execute("INSERT INTO import_log VALUES " + vals)
         return c
 
-    def _c2(rows):
+    def _c2(rows, **kw):
+        """⚠️ 2026-11-10：缺省 `max_symbols=600`（够宽），要演示"多块"必须**显式**传 20 ——
+        否则 25 只 1 行的库会被装成 1 块，这条回归就退化成"单块也能抓到重复"。"""
         c = _mk(rows)
         rep = Report()
         try:
-            c2_unique(c, rep)
+            c2_unique(c, rep, **kw)
         finally:
             c.close()
         return rep.checks[-1] if rep.checks else {"status": "（无结论）", "detail": ""}
@@ -3736,7 +4412,8 @@ def _selftest_db_cases() -> list:
 
     # C2 ㊁：把重复行放在 **zebra**（排序后最后一只）⇒ 只有扫到第 2 块才看得见
     dup = clean + [("S024USDT", "1d", TS, 1.0)]
-    _c2_ok, _c2_dup = _c2(clean), _c2(dup)
+    _c2_ok, _c2_dup = (_c2(clean, max_symbols=20),
+                       _c2(dup, max_symbols=20))
 
     # C3 ㊂/㊃/㊄：三天齐全 / 缺中间那天 / 同一天账本 ok
     day = [(("AAAUSDT", "1d", TS + D * i, 1.0)) for i in (0, 1, 2)]
@@ -3758,6 +4435,37 @@ def _selftest_db_cases() -> list:
         ("BBBUSDT", "8h", TS + D * 3 + timedelta(hours=16), 1.0),
     ])
     _fc = _failclosed()
+
+    # ── 2026-11-10（本轮 OOM 定性的回归）：C2 分批改成**按行数预算** ──────────────────
+    # 病灶：旧口径按"20 只"分批，把行数当均匀的；实测最重的 20 只 1m 有 7,142 万行 ⇒ 峰值
+    # 3,815 MB，贴 4GB 天花板；而标的顺序没有 ORDER BY ⇒ 同一份代码有时过、有时 OOM。
+    # 三例钉住新写法（"能变红" = 末列必须失败）：
+    #   ㊆ 纯函数：覆盖/不重叠/预算 —— 少装一只标的就是少扫一只键（C2 会假绿）；
+    #   ㊇ 纯函数：单只自身超预算 ⇒ 独占一块，**不许被吞**（否则那只标的整只漏扫）；
+    #   ㊈ 库上：首块被"大标的"独占、重复键分别落在**首块**与**最后一块** ⇒ 必须数到 2 个。
+    _pk_sizes = [("A", 5), ("B", 5), ("C", 5), ("D", 5), ("E", 5), ("F", 5)]
+    _pk = c2_pack(_pk_sizes, row_budget=10, max_symbols=99)
+    _pk_sz = dict(_pk_sizes)
+    _pk_ok = (_pk == [["A", "B"], ["C", "D"], ["E", "F"]]
+              and all(sum(_pk_sz[s] for s in part) <= 10 for part in _pk))
+    _pk_huge = c2_pack([("X", 99), ("Y", 1)], row_budget=10, max_symbols=99)
+
+    def _c2_budget():
+        """行数预算下的库上负例：S000 6 行（自身超预算 ⇒ 首块独占）、S001/S002/S003 各 1~2 行。"""
+        rows = [("S000USDT", "1d", TS + timedelta(days=i), 1.0) for i in range(5)]
+        rows += [("S001USDT", "1d", TS, 1.0), ("S002USDT", "1d", TS, 1.0),
+                 ("S003USDT", "1d", TS, 1.0)]
+        rows += [("S000USDT", "1d", TS, 1.0)]                 # 重复键落在首块
+        rows += [("S003USDT", "1d", TS, 1.0)]                 # 重复键落在最后一块
+        c = _mk(rows)
+        rep = Report()
+        try:
+            c2_unique(c, rep, row_budget=5, max_symbols=99)
+        finally:
+            c.close()
+        return rep.checks[-1] if rep.checks else {"status": "（无结论）", "detail": ""}
+
+    _c2_b = _c2_budget()
 
     # ── B9（2026-11-10）：C1 补到 11 张 + C18 两条负例 ────────────────────────────
     # 为什么必须"库上跑"：C1 与 C18 都是**查表的判据**，纯函数自证一条都测不到它们。
@@ -3839,6 +4547,16 @@ def _selftest_db_cases() -> list:
          f"{_c3_short['status']} {_c3_short['detail'][:80]}"),
         ("C★ fail-closed：判据自己炸了 ⇒ 记 FAIL（含 fail-closed 字样）、**不许崩掉整轮**",
          _fc[0], _fc[1]),
+        # ── C2 行数预算（2026-11-10，本轮 OOM 定性）三条 ────────────────────────
+        ("C2★ 分块纯函数：6 只各 5 行、预算 10 ⇒ 必是 3 块且**全覆盖/不重叠/不超预算**"
+         "（少装一只 = 少扫一只键 ⇒ 假绿）",
+         _pk_ok, f"{_pk}"),
+        ("C2★ 分块纯函数：单只自身 99 行 > 预算 10 ⇒ **独占一块**，后面的标的不许被吞",
+         _pk_huge == [["X"], ["Y"]], f"{_pk_huge}"),
+        ("C2★ 行数预算库上负例：重复键落在首块 + 最后一块 ⇒ 必须判「重复 2」"
+         "（分块口径变了但判据牙口不变）",
+         _c2_b["status"] == "FAIL" and "重复 2" in _c2_b["detail"],
+         f"{_c2_b['status']} {_c2_b['detail'][:90]}"),
         # ── B9（2026-11-10）三条 ──────────────────────────────────────────────
         ("C1★ B9 负例：只给 8 张（P4 切库前形态）⇒ **必须 FAIL 并点名三张新表**"
          "（把 want 改回 8 张 ⇒ 本例变绿 ⇒ 说明判据没在判）",
@@ -4530,6 +5248,247 @@ def _selftest_c16_cases() -> list:
     c.close()
     return cases
 
+
+# ---------------------------------------------------------------- C19 自证用例
+
+def _selftest_c19_cases() -> list:
+    """C19 的**纯函数**负例（2026-11-10）：**造旧水位 ⇒ 必红**，且不许误报。
+
+    九例，每条都钉住一个具体的失败形态（标题即判据）：
+      ① 满月 ⇒ PASS（基线：别把正常态判红）
+      ② **造旧水位**：2026-10 只 27/31 天（= 体检当天的真实现状）⇒ 必 FAIL 且点名 10 月
+      ③ **整月丢失**（中间某月一行没有）⇒ 必 FAIL 且打「整月缺」
+      ④ 首月不满**豁免**（数据起点在月中：`funding_effective` 的 2019-09 只 21 天）⇒ PASS
+      ⑤ 当月未物化**不算缺口**（月度任务在月界才跑）⇒ PASS
+      ⑥ `symbol_meta` **造旧水位**（停在 40 天前）⇒ 必 **WARN**（不许 PASS）
+      ⑦ 注册表漏标的（有 bar 但不在册）⇒ 必 **FAIL** 且点名那只标的
+      ⑧ `updated_at` 读不出 ⇒ FAIL（fail-closed：判不了就判红）
+      ⑨ 阈值/回看窗**没被放宽**（把 WARN 阈值抬到 >3 天就等于把"停更 9 天"重新洗绿）
+    """
+    import datetime as _d
+    T = _d.date(2026, 11, 10)             # 体检当天（判据日）
+    cases: list = []
+
+    ok = {"2026-08": 31, "2026-09": 30, "2026-10": 31}
+    st, de = c19_month_cover(ok, T)
+    cases.append(("C19① 已收线月逐月满月 ⇒ PASS（基线：不误报）",
+                  st == "PASS", f"{st}｜{de[:90]}"))
+
+    cur = {"2026-08": 31, "2026-09": 30, "2026-10": 27}
+    st, de = c19_month_cover(cur, T)
+    cases.append(("C19② **造旧水位**：2026-10 只 27/31 天 ⇒ **必 FAIL** 且点名 2026-10",
+                  st == "FAIL" and "2026-10" in de, f"{st}｜{de[:110]}"))
+
+    hole = {"2026-08": 31, "2026-10": 31}          # 2026-09 整月没有
+    st, de = c19_month_cover(hole, T)
+    cases.append(("C19③ **整月丢失**（2026-09 一行没有）⇒ FAIL 且打「整月缺」",
+                  st == "FAIL" and "整月缺" in de, f"{st}｜{de[:110]}"))
+
+    st, de = c19_month_cover({"2019-09": 21, "2019-10": 31, "2019-11": 30},
+                             _d.date(2019, 12, 5))
+    cases.append(("C19④ 首月不满**豁免**（数据起点在月中：2019-09 只 21 天）⇒ PASS",
+                  st == "PASS", f"{st}｜{de[:90]}"))
+
+    st, de = c19_month_cover({"2026-09": 30, "2026-10": 31, "2026-11": 5}, T)
+    cases.append(("C19⑤ 当月未物化**不算缺口**（11 月才 5 天）⇒ PASS",
+                  st == "PASS", f"{st}｜{de[:90]}"))
+
+    st, de = c19_symbol_meta_verdict(_d.date(2026, 10, 1), T, [])
+    cases.append(("C19⑥ **造旧水位**：symbol_meta 停在 40 天前 ⇒ 必 **WARN**（不许 PASS）",
+                  st == "WARN" and "40" in de, f"{st}｜{de[:110]}"))
+
+    st, de = c19_symbol_meta_verdict(T, T, ["NEWUSDT"])
+    cases.append(("C19⑦ 有 bar 但不在注册表 ⇒ 必 **FAIL** 且点名该标的",
+                  st == "FAIL" and "NEWUSDT" in de, f"{st}｜{de[:110]}"))
+
+    st, de = c19_symbol_meta_verdict(None, T, [])
+    cases.append(("C19⑧ `updated_at` 读不出 ⇒ FAIL（fail-closed）",
+                  st == "FAIL", f"{st}｜{de[:90]}"))
+
+    cases.append(("C19⑨ 阈值未被放宽（symbol_meta WARN ≤3 天、注册表回看 ≥7 天）",
+                  C19_SYMBOL_META_WARN_DAYS <= 3 and C19_REGISTRY_LOOKBACK_DAYS >= 7,
+                  f"warn={C19_SYMBOL_META_WARN_DAYS}d lookback={C19_REGISTRY_LOOKBACK_DAYS}d"))
+    return cases
+
+
+def _selftest_c18e_cases() -> list:
+    """C18e 的**滑窗遗忘**回归（2026-11-10）：七例，内存 DuckDB + 临时台账文件。
+
+    病灶：C18b 是 14 天滚动窗 ⇒ 塌方日滑出窗口后**那盏红自己消失**（现场 6 天已全部滑出）。
+    这一组钉住"记忆"的两件事：**记得住**（滑出去仍报）与**不静默**（条数进结论行 / 坏台账判红）。
+
+    ⓵ 同一份数据跑两次：塌方日还在 14 天窗内 ⇒ C18b FAIL；再加 14 天把它挤出窗口 ⇒
+       **C18b 变 PASS（这就是假绿）**，而 C18e 从台账复检 ⇒ **必须仍 FAIL 且点名那一天**；
+    ⓶ 把那天的标的补回去 ⇒ C18e **PASS**，且台账条目**留着**（state=healed —— 掉历史不算遗忘）；
+    ⓷ **整天没有行**（2026-10-22 形态）⇒ C18b **看不见**（它只 GROUP BY 有行的日子）⇒ C18e 必须报；
+    ⓸ 首建回扫捡到的**历史遗留**（origin=bootstrap）⇒ 只 **WARN**，但**结论行必须带条数**；
+       把 `C18E_HIST_OPEN_STATUS` 改成 FAIL ⇒ 本例变红 ⇒ 它不是静默开关；
+    ⓹ 台账坏了 ⇒ **FAIL（fail-closed）**，不许当成"没红过"通过；
+    ⓺ 合并**只增不删** + origin 升格 + `first_seen` 不被覆盖（纯函数）；
+    ⓻ 首建回扫**有边界**（只 2× 窗口）：40 天前的薄日**不许**被登记（否则 2019 年整片会假红）；
+    ⓼ **偏薄只登记不判定**（10-19/20/21 形态：判据线以上、中位×90% 以下）⇒ 登记进台账 +
+       结论行报条数，但**不改判定**（否则等于把判据线偷偷从 50% 抬到 90%）。
+    """
+    import datetime as _dt                                          # noqa: PLC0415
+    import duckdb as _dd                                            # noqa: PLC0415
+    import tempfile as _tf                                          # noqa: PLC0415
+
+    D0 = _dt.date(2026, 10, 1)
+
+    def _mk(days: int, thin: dict | None = None, hole: set | None = None, ns: int = 20):
+        """mini 三表库：从 `D0` 起 `days` 天、每天 `ns` 只。
+
+        `thin` = {第几天: 几只} 指定薄日（只对 `metrics_5m`）；`hole` = {第几天} 整天无行。
+        另两张表**恒定满**（`ns` 只/天）⇒ 不干扰 metrics 的判定。
+        """
+        c = _dd.connect()
+        c.execute("CREATE TABLE metrics_5m(symbol VARCHAR, period VARCHAR, ts TIMESTAMP)")
+        c.execute("CREATE TABLE daily_universe(trade_date DATE, symbol VARCHAR)")
+        c.execute("CREATE TABLE funding_effective(symbol VARCHAR, funding_time TIMESTAMP, "
+                  "period_h BIGINT)")
+        thin = thin or {}
+        hole = hole or set()
+        for i in range(days):
+            d = D0 + _dt.timedelta(days=i)
+            n = int(thin.get(i, ns))
+            if i not in hole:
+                for k in range(n):
+                    c.execute("INSERT INTO metrics_5m VALUES (?, '5m', ?)",
+                              [f"M{k:04d}USDT", _dt.datetime.combine(d, _dt.time(0, 0))])
+            for k in range(ns):
+                c.execute("INSERT INTO daily_universe VALUES (?, ?)", [d, f"U{k:04d}USDT"])
+                c.execute("INSERT INTO funding_effective VALUES (?, ?, 4)",
+                          [f"U{k:04d}USDT", _dt.datetime.combine(d, _dt.time(8, 0))])
+        return c
+
+    def _rows(rep, cid):
+        for r in rep.checks:
+            if r["id"] == cid:
+                return r
+        return {"status": "（无结论）", "detail": f"{cid} 没产出"}
+
+    def _run(con, path, *, write=True):
+        """跑 C18（拿 obs）+ C18e（落/读台账）⇒ `(C18b 行, C18e 行, Report)`。"""
+        rep = Report()
+        obs: list = []
+        c18_v2_tables(con, rep, obs=obs)
+        c18e_ledger(con, rep, obs=obs, write=write, path=path)
+        return _rows(rep, "C18b"), _rows(rep, "C18e"), rep
+
+    cases: list = []
+
+    # ── ⓵⓶ 核心：塌方日**滑出 14 天窗**后仍判红；补好后转绿且留档 ─────────────────────
+    with _tf.TemporaryDirectory() as td:
+        led = Path(td) / "加密C18b薄日台账.json"
+        c_a = _mk(14, thin={1: 3})                  # D0..D0+13，2026-10-02 只有 3 只
+        b_a, e_a, _ = _run(c_a, led)
+        c_a.close()
+        c_b = _mk(28, thin={1: 3})                  # 多 14 天 ⇒ 2026-10-02 滑出窗口
+        b_b, e_b, _ = _run(c_b, led)
+        # ⓵ 同一份"薄"事实：窗内 FAIL，滑出后 C18b 变 PASS —— C18e 必须接住
+        cases.append((
+            "C18e⓵ 薄日滑出 14 天窗后**仍判红**（同一份数据 C18b 已变 PASS = 那个假绿）",
+            b_a["status"] == "FAIL" and b_b["status"] == "PASS"
+            and e_b["status"] == "FAIL" and "2026-10-02" in e_b["detail"]
+            and "活红" in e_b["detail"],
+            f"C18b 窗内={b_a['status']} / 滑出后={b_b['status']}；"
+            f"C18e 滑出后={e_b['status']}｜{e_b['detail'][:90]}"))
+        # ⓶ 把 20 只补回去 ⇒ 复检 healed ⇒ PASS；条目**必须留着**
+        c_c = _mk(28, thin={})
+        _, e_c, _ = _run(c_c, led)
+        c_c.close()
+        kept = json.loads(led.read_text(encoding="utf-8"))["entries"]
+        cases.append((
+            "C18e⓶ 补齐后转 **PASS** 且台账条目**留着**（state=healed，不许靠删条目变绿）",
+            e_c["status"] == "PASS" and len(kept) == 1
+            and kept[0].get("state") == "healed" and kept[0].get("healed_at"),
+            f"补后={e_c['status']}；台账 {len(kept)} 条 state={kept[0].get('state') if kept else '?'}"))
+        c_b.close()
+
+    # ── ⓷ 缺日（2026-10-22 形态）：C18b 结构上看不见，C18e 必须报 ─────────────────────
+    with _tf.TemporaryDirectory() as td:
+        led = Path(td) / "led.json"
+        c = _mk(14, hole={4})                       # 2026-10-05 整天没有 metrics 行
+        b, e, _ = _run(c, led)
+        c.close()
+        cases.append((
+            "C18e⓷ **整天没有行**（10-22 形态）：C18b 看不见（只 GROUP BY 有行的日子）⇒ C18e 必须判红点名",
+            b["status"] == "PASS" and e["status"] == "FAIL" and "2026-10-05" in e["detail"],
+            f"C18b={b['status']}；C18e={e['status']}｜{e['detail'][:90]}"))
+
+    # ── ⓸ 历史遗留（首建回扫）⇒ WARN + 结论行报条数；⓹ 台账坏了 ⇒ FAIL ────────────────
+    with _tf.TemporaryDirectory() as td:
+        led = Path(td) / "led.json"
+        c = _mk(28, thin={2: 3})                    # 2026-10-03 薄，且已在 C18b 窗口外
+        b, e, rep = _run(c, led)
+        cases.append((
+            "C18e⓸ 首建回扫捡到的**历史遗留**（origin=bootstrap）⇒ WARN，且结论行**显式带条数**"
+            "（改 C18E_HIST_OPEN_STATUS=FAIL ⇒ 本例变红）",
+            b["status"] == "PASS" and e["status"] == "WARN"
+            and "历史遗留" in e["detail"] and "2026-10-03" in e["detail"]
+            and "判据线以下未修复 1" in e["detail"]
+            and "判据线以下 1 条" in getattr(rep, "c18e_line", ""),
+            f"C18b={b['status']}；C18e={e['status']}；结论行片段=「{getattr(rep, 'c18e_line', '')}」"))
+        led.write_text("{ 这不是 json", encoding="utf-8")
+        _, e5, rep5 = _run(c, led)
+        c.close()
+        cases.append((
+            "C18e⓹ 台账**不可读** ⇒ FAIL（fail-closed；坏台账不许当成'没红过'静默通过）",
+            e5["status"] == "FAIL" and "台账不可读" in e5["detail"]
+            and "不可读" in getattr(rep5, "c18e_line", ""),
+            f"{e5['status']}｜{e5['detail'][:90]}"))
+
+    # ── ⓺ 合并纯函数：只增不删 / origin 升格 / first_seen 不被覆盖 ────────────────────
+    _old = [{"table": "metrics_5m", "day": "2026-10-02", "kind": "thin", "origin": "bootstrap",
+             "floor": 10, "detected_ns": 3, "detected_at": "T0", "first_seen": "T0"}]
+    _new = [{"table": "metrics_5m", "day": "2026-10-02", "kind": "thin", "origin": "live",
+             "floor": 10, "detected_ns": 3, "detected_at": "T1", "last_seen": "T1"},
+            {"table": "metrics_5m", "day": "2026-10-09", "kind": "missing", "origin": "live",
+             "floor": 10, "detected_at": "T1", "last_seen": "T1"}]
+    _m = c18e_merge(_old, _new)
+    _e02 = next((e for e in _m if str(e["day"]) == "2026-10-02"), {})
+    cases.append((
+        "C18e⓺ 合并**只增不删**：新日子进来、老日子不被丢、origin 升格 live、first_seen 不被覆盖",
+        len(_m) == 2 and _e02.get("origin") == "live" and _e02.get("first_seen") == "T0"
+        and len(c18e_merge(_old, [])) == 1 and len(c18e_merge(_m, [])) == 2,
+        f"合并后 {len(_m)} 条（{_e02.get('day')} origin={_e02.get('origin')} "
+        f"first_seen={_e02.get('first_seen')}）"))
+
+    # ── ⓻ 首建回扫**有边界**：40 天前的薄日不许被登记（否则 2019 年整片历史会假红）────────
+    with _tf.TemporaryDirectory() as td:
+        led = Path(td) / "led.json"
+        c = _mk(40, thin={1: 2})                    # D0+1 只有 2 只，但在 28 天回扫范围**之外**
+        b, e, _ = _run(c, led)
+        rec = json.loads(led.read_text(encoding="utf-8"))
+        c.close()
+        cases.append((
+            "C18e❼ 首建回扫**有边界**（2× 窗口）：窗口外 40 天～12 天前的薄日**不许**登记"
+            "（否则全历史中位 126 只 ⇒ 2019 年整片假红）",
+            b["status"] == "PASS" and e["status"] == "PASS" and rec["entries"] == []
+            and rec["bootstrap"]["days"] == C18E_BOOTSTRAP_DAYS,
+            f"C18b={b['status']}；C18e={e['status']}；台账 {len(rec['entries'])} 条"
+            f"（回扫 {rec['bootstrap']['days']} 天）"))
+
+    # ── ⓼ 偏薄（10-19/20/21 形态：判据线以上、中位×90% 以下）⇒ **登记 + 报数，但不判定** ────
+    with _tf.TemporaryDirectory() as td:
+        led = Path(td) / "led.json"
+        c = _mk(28, thin={2: 11})                   # 11/20 = 55%：过判据线（10 只），但在 90%（18）以下
+        b, e, rep = _run(c, led)
+        rec = json.loads(led.read_text(encoding="utf-8"))
+        c.close()
+        _kinds = {x["day"]: x["kind"] for x in rec["entries"]}
+        cases.append((
+            "C18e⓼ **偏薄只登记不判定**（10-19/20/21 形态）：C18b PASS、C18e **PASS**，"
+            "但台账里有这条且结论行带「偏薄」条数（把 90% 也判红 = 偷抬判据线 50%→90%）",
+            b["status"] == "PASS" and e["status"] == "PASS"
+            and _kinds.get("2026-10-03") == "under"
+            and "偏薄未修复 1" in e["detail"]
+            and "偏薄 1 条" in getattr(rep, "c18e_line", ""),
+            f"C18b={b['status']}；C18e={e['status']}；kind={_kinds}；"
+            f"结论行片段=「{getattr(rep, 'c18e_line', '')}」"))
+    return cases
+
+
 def selftest() -> int:
     """离线判据自证（**不连库、不联网、秒级**）：C7 覆盖 + C4 资金费结构。
 
@@ -5029,7 +5988,7 @@ def selftest() -> int:
     # （C2 的按标的分块、C3 的单趟台账 + SQL 派生）—— 纯函数测不到。
     # 这里在**内存 DuckDB** 里搭一张 mini `kline`（不连 lake、不联网、秒级），
     # 直接调 `c2_unique` / `c3_minute_continuity` 看它们**能不能变红**：
-    #   · 重复行出现在**最后一块**（25 只 × C2_CHUNK=20 ⇒ 2 块）⇒ 少扫一块就漏 ⇒ 必须 FAIL；
+    #   · 重复行出现在**最后一块**（25 只 × max_symbols=20 ⇒ 2 块）⇒ 少扫一块就漏 ⇒ 必须 FAIL；
     #   · 缺一天 / 根数不足 / 账本 ok 的缺口 ⇒ 三个桶各自必须判红（口径不许放宽）。
     cases += _selftest_db_cases()
     # C11（2026-10-26，DEF-20261024-05）：频段水位 + 策略池齐整度 —— 内存库里搭一份
@@ -5053,6 +6012,13 @@ def selftest() -> int:
     # C6b（2026-11-04，在飞日误报）：层次化账本 —— 内存库里造「在飞日只有明细、没有 unit 行」
     # 的真实现场（08:15 批处理的 b5 tail-refresh 就会造出来）⇒ 旧判据每天红，新口径只豁免在飞日。
     cases += _selftest_c6b_cases()
+    # C19（2026-11-10，体检报告 P0-3）：三张表**没有新鲜度判据** ⇒ 停更 9~13 天全绿。
+    # 九例纯函数负例（造旧水位 / 整月丢失 / 首月豁免 / 当月不算 / 注册表漏标的 / 阈值没放宽）。
+    cases += _selftest_c19_cases()
+    # C18e（2026-11-10，**判据假绿口子**）：C18b 是 14 天滚动窗 ⇒ 塌方日滑出窗口后那盏红
+    # 自己消失（缺口被遗忘）。七例：滑出窗口仍判红 / 修好后转绿且留档 / 缺日仍可见 /
+    # 历史遗留只 WARN 但结论行报条数 / 台账坏了 fail-closed / 合并只增不删 / 首建回扫有边界。
+    cases += _selftest_c18e_cases()
 
     bad = 0
     out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")
@@ -5075,7 +6041,7 @@ _LOG.tee()          # 人读输出字节不变；逐行落盘（上限 20000 行
 
 
 def main(argv: list) -> int:
-    if "--selftest" in argv:
+    if "--selftest" in argv or "--self-test" in argv:
         return selftest()             # 离线判据自证（CD-CR-04，不连库；见该函数 docstring）
     full = "--full" in argv          # C15 重档（逐日 count(*) 对账，分钟级）；缺省只跑轻档
     as_json = "--json" in argv
@@ -5120,8 +6086,22 @@ def main(argv: list) -> int:
     c1_tables(con, rep)
     # C18（2026-11-10，B9）：三张 v2 新表的结构与覆盖 —— C1 只判"在且非空"，
     # 判不了"唯一键有没有重复 / 某天是不是只剩几只 / period_h 写没写错"。
+    # `obs` 只接收 C18b 的**扫描事实**（不参与 C18 自己的判定），交给下面的 C18e 记账。
+    _c18_obs: list = []
     rep.step("c18_v2_tables", c18_v2_tables, con, rep, check_uniq=not no_uniq,
-             cid="C18", cname="v2 新表（3 张）")
+             obs=_c18_obs, cid="C18", cname="v2 新表（3 张）")
+    # C18e（2026-11-10）：**C18b 的滑窗遗忘补口** —— C18b 的 14 天窗一滑，「曾红过的日子」
+    # 就再也不被报出（10-19~10-24 那 6 天已全部滑出）。本条把它们登记成台账并**逐轮复检**：
+    # 活红（C18b 在窗内抓到过）滑出窗口后仍判 **FAIL**；只登记历史遗留时 **WARN + 结论行报条数**。
+    # ⚠️ 判据是**变严**：不放宽任何既有口径（C18b 的 14 天/50% 一个字没改）。
+    rep.step("c18e_ledger", c18e_ledger, con, rep, obs=_c18_obs, write=use_baseline,
+             cid="C18e", cname="历史薄日台账")
+    # C19（2026-11-10，体检报告 P0-3）：`funding_effective` 停更 13 天 / `daily_universe` 停更
+    # 10 天 / `symbol_meta` 停更 9 天，而三张表**一条新鲜度判据都没有**（C18b 的窗口右端取
+    # 各表自身最新一天 ⇒ 停更表在自己窗口里天天"齐"）。本条按各表**真实产出节奏**判水位：
+    # 月度物化两张 ⇒ 已收线月必须满月；注册表 ⇒ 水位 WARN + 覆盖面 FAIL。
+    rep.step("c19_freshness", c19_freshness, con, rep,
+             cid="C19", cname="三表新鲜度（月度物化 / 注册表）")
     if no_uniq:
         rep.add("C2", "唯一键无重复", "SKIP", "轻档跳过（--no-uniq）—— 全量档会真跑；别把 SKIP 当 PASS")
     else:
@@ -5202,8 +6182,14 @@ def emit(as_json: bool, rep: Report, t0: float) -> int:
     # （离线是设计）。原先汇总行只报 FAIL/WARN，读者会以为 8 条判据**都验过了**。
     # 显式报 SKIP 数 + 提示，让"没验"与"验过且通过"在输出里长得不一样。
     _skip = sum(1 for c in rep.checks if c["status"] == "SKIP")
+    # 🆕 2026-11-10（C18e）：把**历史薄日台账**的条数**挂在结论行上**（与 verdict 同一行）。
+    # 为什么必须挂这里：台账里"已登记但未修复"的日子按设计多数只判 WARN，而 WARN 在门禁里
+    # 不使 rc≠0 ⇒ 只写在明细里 = 迟早没人看见。老板的验收口径原话是"要么仍 FAIL，要么进台账并
+    # **在结论行显式报出条数**（'没验/已登记'不许静默）"。
+    _led = getattr(rep, "c18e_line", "")
     out(f"结论 {rep.verdict}（FAIL {rep.failed} / WARN {rep.warned} / SKIP {_skip}）"
-        f" 耗时 {wall_ms / 1000:.1f}s｜峰值 RSS {rss}MB")
+        + (f"｜{_led}" if _led else "")
+        + f" 耗时 {wall_ms / 1000:.1f}s｜峰值 RSS {rss}MB")
     if rep.step_ms:
         # 给"哪一项吃了多少"一个**常显**的事实行（2026-10-25 DEF-20261025-01）：
         # 这一轮之前没人量得出"320s 里 C2 占了 166s"，只能靠大概猜。
