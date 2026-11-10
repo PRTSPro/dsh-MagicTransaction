@@ -208,6 +208,8 @@ pub struct CryptoCfg {
     ///   极值判，那张"本根开盘卖"的单子从未成交）。**只为复现旧 run 保留**：
     ///   用它时 stderr 会警告、产物 `crypto.liq_order.deprecated = true`。
     pub liq_order: rules::LiqOrder,
+    /// **bar 内路径**（B5，2026-11-10）：--bar-path {off,h_first,l_first}；缺省 Off = 零回归。
+    pub bar_path: BarPath,
     /// **剧烈 bar 阈值**（振幅 `(high − low) / open` 超过它就算"流动性异常"），
     /// 只用于观测项 [`FillSlipExposure`]，**不影响任何成交**。缺省 `0.15`（15%）。
     ///
@@ -298,6 +300,7 @@ impl Default for CryptoCfg {
             // 🔴 缺省 = **正确语义**（老板 2026-10-24 裁决：错误口径不该是缺省）。
             //    旧口径降级为 LegacyLiqFirst，只为复现 2026-10-24 之前的 run。
             liq_order: rules::LiqOrder::FillFirst,
+            bar_path: BarPath::Off,
             // 观测项阈值（剧烈 bar = 振幅 > 15%）；不影响成交
             violent_bar_threshold: rules::VIOLENT_BAR_THRESHOLD,
             // 目标组合重设模式（DEF-20261023-03）：缺省关 ⇒ 与引入前逐位相同
@@ -1460,6 +1463,8 @@ pub struct CryptoReject {
 
 #[derive(Debug)]
 pub struct CryptoSummary {
+    /// **价位账本回执**（B5）：stop_hit_n / tp_hit_n / armed_n（off 时全 0）
+    pub levels: LevelBook,
     pub trades: Vec<CryptoTrade>,
     pub rejects: Vec<CryptoReject>,
     /// UTC 日级 [(date, 现金, 权益)]
@@ -2216,6 +2221,26 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     // 不启用时腿账本恒空、`trade_from_value` 恒 `leg=None` ⇒ 成交/state 逐字节不变。
     let legs_enabled = decisions.iter().any(|d| d.leg.is_some());
     let mut legs = LegBook::new(legs_enabled);
+    // 🔴 **价位账本**（B5，2026-11-10）：`--bar-path off` 时恒空 ⇒ 整段腿内判定被跳过。
+    let mut levels = LevelBook::default();
+    // 🔴 **fail-closed**（B5）：决策带 stop_px/tp_px 但 --bar-path off ⇒ 拒跑。
+    // 为什么拒而不是忽略：忽略 = 读进来却不影响任何成交价 = DEF-20261026-20 要防的**装饰列**
+    // （策略以为挂了止损、读数里根本没有）。宁可 bad_args 点名，也不许静默。
+    if !cfg.bar_path.is_on()
+        && let Some(d) = decisions
+            .iter()
+            .find(|d| d.stop_px.is_some() || d.tp_px.is_some())
+    {
+        let which = if d.stop_px.is_some() {
+            "stop_px"
+        } else {
+            "tp_px"
+        };
+        return Err(format!(
+            "bad_args: 决策文件带 {which} 列（例如 {} {}），但 --bar-path 是 off ——              价格触发型出场只在 bar 内 4 腿判定下才有意义。             要么给 --bar-path h_first（或 l_first），要么删掉该列：             **本引擎不许「读进来却不生效」的装饰列**（DEF-20261026-20）。",
+            d.ts_code, d.time
+        ));
+    }
     let mut equity: Vec<(String, f64, f64)> = Vec::new();
     // 状态三件套的收集缓冲 —— **仅在 `emit_state` 时填充**（常态零开销）。
     // 加密 1m × 多标的 × 长区间会爆量，故先过 `check_scale` 再收集（见 `state_crypto`）。
@@ -2573,6 +2598,8 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         if time_advanced {
             blocked.clear();
         }
+        // B5：fresh（本根刚挂牌价的标的）**每根 bar** 清 —— 它只描述"这一根 bar 的成交"
+        levels.begin_bar();
         // 该时刻的**最后一根** bar 吗？（`timeline` 按 (time, code) 排序）
         let is_last_of_time = timeline
             .get(ti + 1)
@@ -2670,6 +2697,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                     blocked: &mut blocked,
                     ctr: &mut ctr,
                     legs: &mut legs,
+                    levels: &mut levels,
                     legs_enabled,
                 }
                 // `recheck=false`：紧接着的 ② 就用同一根 bar 的 high/low 判一次，
@@ -2763,9 +2791,47 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                     blocked: &mut blocked,
                     ctr: &mut ctr,
                     legs: &mut legs,
+                    levels: &mut levels,
                     legs_enabled,
                 }
                 .run(pi, t, true)?;
+            }
+        }
+
+        // ③d **bar 内 4 腿路径**（B5，2026-11-10；老板拍板 A）：
+        //       `--bar-path {h_first,l_first}` 打开时，按腿序找**第一个**被穿过的价位
+        //       （止损 `stop_px` / 止盈 `tp_px`），命中就**在该腿价位成交**并清仓
+        //       （= 真实交易所里挂着的条件单：价格穿过即成交，不等下一根开盘 —— 那正是 D6）。
+        //
+        // 🔴 为什么在 ③ 之后：价位是**开仓那一刻**挂上的，所以本根 bar 刚成交的仓位只能从
+        //    "开盘之后"的腿开始判（`LevelBook::is_fresh` ⇒ 跳过 `O` 腿）；而**早已持有**的
+        //    仓位从 `O` 腿起判（跳空开盘直接穿过价位的情形必须能抓到）。
+        //
+        // ⚠️ **只有止损、或只有强平**时 `h_first`/`l_first` 给出**同值**（单调下穿一定先碰到
+        //    更高的那个价位）—— 数学事实，不是实现缺陷；两个顺序有差异的**唯一**条件是
+        //    "同一仓位在 bar 两侧各有一个价位"（止损在下 + 止盈在上）。
+        if cfg.bar_path.is_on()
+            && levels.armed()
+            && let Some(p) = pf.positions.get(code).cloned()
+        {
+            {
+                let (stop, tp) = levels.levels(code);
+                if stop.is_some() || tp.is_some() {
+                    let seq = cfg.bar_path.legs(bar.open, bar.high, bar.low, price_close);
+                    let from = if levels.is_fresh(code) { 1 } else { 0 };
+                    let hit = first_leg_hit(&seq[from..], p.direction, stop, tp);
+                    if let LegHit::Stop(px) | LegHit::TakeProfit(px) = hit {
+                        // 走**普通平仓**路径（不是强平：无清算费、不 blocked、不记 liquidations）
+                        let tr = pf.close(code, px, None, t)?;
+                        levels.clear(code);
+                        match hit {
+                            LegHit::Stop(_) => levels.stop_hit_n += 1,
+                            _ => levels.tp_hit_n += 1,
+                        }
+                        trades.push(trade_from_value(&tr, &bar.date, &bar.time, "", None));
+                        marks.insert(code.clone(), price_close);
+                    }
+                }
             }
         }
 
@@ -2914,6 +2980,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     }
 
     Ok(CryptoSummary {
+        levels,
         trades,
         rejects,
         equity,
@@ -3051,6 +3118,162 @@ struct RunCounters {
 /// **提前**执行同一批决策里的平/减仓单，两处必须走**同一段代码**（否则计数器、拒单口径、
 /// `blocked` 语义迟早分叉）。闭包做不到：它会在整个逐 bar 循环里持有 `pf`/`marks`/`rules`
 /// 的 `&mut`，而 ① 资金费与 ② 强平每根 bar 都要用它们（借用冲突）。
+/// **bar 内路径**（B5 · 加密域重构 W3，2026-11-10；老板拍板 A = 加价位能力列 + 4 腿判定）。
+///
+/// 4 腿 = `O → H/L → L/H → C`：一根 bar 只有开、高、低、收四个价，"bar 内先到哪个价"就是
+/// 这根 bar 的**路径假设**。两种配置的差别**只在同一仓位在 bar 两侧各有一个价位时**才显现
+/// （止损在下 + 止盈在上 ⇒ `h_first` 先摸到止盈、`l_first` 先摸到止损）；
+/// 单个价位（只有止损 或 只有强平）时两个顺序**必然同值**（单调下穿一定先碰到更高的那个），
+/// 这一点写在这里是为了防止后人以为"开了 h_first/l_first 就一定会有差异"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BarPath {
+    /// **缺省**：不做腿内判定 —— 完全走既有的单点成交路径（与引入前逐字节相同）
+    #[default]
+    Off,
+    /// 先高后低：`O → H → L → C`
+    HFirst,
+    /// 先低后高：`O → L → H → C`
+    LFirst,
+}
+
+impl BarPath {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "" => Ok(Self::Off),
+            "h_first" | "h-first" | "hfirst" | "on" => Ok(Self::HFirst),
+            "l_first" | "l-first" | "lfirst" => Ok(Self::LFirst),
+            other => Err(format!(
+                "bad_args: --bar-path 只认 off | h_first | l_first（也接受 on = h_first），收到 {other:?}"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::HFirst => "h_first",
+            Self::LFirst => "l_first",
+        }
+    }
+
+    pub fn is_on(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// 4 腿序列（`O → H/L → L/H → C`）。`off` 时退回"单点"= 只有 `C`（不会被用到）。
+    pub fn legs(self, o: f64, h: f64, l: f64, c: f64) -> [f64; 4] {
+        match self {
+            Self::LFirst => [o, l, h, c],
+            _ => [o, h, l, c],
+        }
+    }
+}
+
+/// **价位账本**（B5）：哪个标的有保护性止损/止盈。
+///
+/// 为什么不放进 `Pos`：T-1 明确不许改 `PfCrypto` 的公共类型；而且价位是**引擎层的执行假设**
+/// （`stop_px` 只在该 run 的 `--bar-path != off` 时才有意义），不该污染账本。
+#[derive(Debug, Default)]
+pub struct LevelBook {
+    stop: BTreeMap<String, f64>,
+    tp: BTreeMap<String, f64>,
+    /// **本根 bar 刚挂上价位**的标的（本根只能从 O 之后的腿开始判 —— 那是开仓之后才有的路径）
+    fresh: std::collections::BTreeSet<String>,
+    /// 止损触发的笔数（产物回显；`off` 时恒 0）
+    pub stop_hit_n: u64,
+    /// 止盈触发的笔数
+    pub tp_hit_n: u64,
+    /// 该 run 是否真的挂过任何价位（= 决策里出现过非空 `stop_px`/`tp_px`）
+    pub armed_n: u64,
+}
+
+impl LevelBook {
+    pub fn armed(&self) -> bool {
+        self.armed_n > 0
+    }
+
+    /// 决策成交后记账：开/加仓 ⇒ 挂价位；平/减/强平 ⇒ 摘掉。
+    pub fn note(&mut self, code: &str, action: &str, stop: Option<f64>, tp: Option<f64>) {
+        if action == "open" || action == "increase" {
+            let mut armed = false;
+            if let Some(s) = stop.filter(|v| v.is_finite() && *v > 0.0) {
+                self.stop.insert(code.to_string(), s);
+                self.armed_n += 1;
+                armed = true;
+            }
+            if let Some(t) = tp.filter(|v| v.is_finite() && *v > 0.0) {
+                self.tp.insert(code.to_string(), t);
+                self.armed_n += 1;
+                armed = true;
+            }
+            if armed {
+                self.fresh.insert(code.to_string());
+            }
+        } else if matches!(action, "close" | "reduce" | "liquidation") {
+            self.clear(code);
+        }
+    }
+
+    pub fn clear(&mut self, code: &str) {
+        self.stop.remove(code);
+        self.tp.remove(code);
+        self.fresh.remove(code);
+    }
+
+    /// 本根 bar 刚挂上价位？（bar 循环每根开头 begin_bar() 清）
+    pub fn is_fresh(&self, code: &str) -> bool {
+        self.fresh.contains(code)
+    }
+
+    pub fn begin_bar(&mut self) {
+        self.fresh.clear();
+    }
+
+    pub fn levels(&self, code: &str) -> (Option<f64>, Option<f64>) {
+        (self.stop.get(code).copied(), self.tp.get(code).copied())
+    }
+}
+
+/// 4 腿路径命中的**第一个事件**（B5）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LegHit {
+    /// 止损在该腿价位触发（成交价 = 腿价位）
+    Stop(f64),
+    /// 止盈在该腿价位触发
+    TakeProfit(f64),
+    /// 都没命中（交给既有的强平判定）
+    None,
+}
+
+/// 在一根 bar 的 4 腿序列里找**第一个**命中的价位（B5 的核心判定）。
+///
+/// 语义（写死）：
+/// * 多单：价格 `≤ stop` ⇒ 止损；价格 `≥ tp` ⇒ 止盈。
+/// * 空单：价格 `≥ stop` ⇒ 止损；价格 `≤ tp` ⇒ 止盈。
+/// * 同一腿同时命中两者（不可能：stop < tp 对多单）⇒ 取止损（保守）。
+/// * **腿价位即成交价**：真实交易所里止损/止盈是**挂着的条件单**，价格穿过就成交，
+///   不会等到下一根开盘（那正是 D6 病灶：策略在收盘判、次根开盘成交，最坏差一整根 bar）。
+pub fn first_leg_hit(legs: &[f64], direction: i32, stop: Option<f64>, tp: Option<f64>) -> LegHit {
+    for px in legs.iter().copied() {
+        if !px.is_finite() || px <= 0.0 {
+            continue;
+        }
+        if let Some(s) = stop {
+            let hit = if direction > 0 { px <= s } else { px >= s };
+            if hit {
+                return LegHit::Stop(s);
+            }
+        }
+        if let Some(t) = tp {
+            let hit = if direction > 0 { px >= t } else { px <= t };
+            if hit {
+                return LegHit::TakeProfit(t);
+            }
+        }
+    }
+    LegHit::None
+}
+
 struct BarExec<'a> {
     decisions: &'a [Decision],
     plans: &'a [Plan],
@@ -3065,6 +3288,8 @@ struct BarExec<'a> {
     ctr: &'a mut RunCounters,
     /// **腿账本**（DEF-20261108-03）：只在 `legs_enabled` 时被写；否则恒空、行为逐字节不变
     legs: &'a mut LegBook,
+    /// **价位账本**（B5，2026-11-10）：`stop_px`/`tp_px` 挂在哪；`--bar-path off` 时恒空
+    levels: &'a mut LevelBook,
     /// 本 run 是否启用腿账本 = **决策里真的出现过 `leg`**（不是"文件有这一列"）。
     ///
     /// 为什么按"出现过"而不是"列存在"：全 NULL 的 `leg` 列不应改变任何产物
@@ -3183,6 +3408,10 @@ impl BarExec<'_> {
             // **不动手** —— 不是拒单（日频再平衡天天会遇到），计数即可。
             Ok(None) => self.ctr.rebalance_noop_n += 1,
             Ok(Some(tr)) => {
+                // 🔴 **价位账本**（B5）：开/加仓按决策的 `stop_px`/`tp_px` 挂上，平/减/强平摘掉。
+                //    `--bar-path off` 时入口已拒掉"带价位列"的决策 ⇒ 这里恒 no-op
+                //    （`d.stop_px` 为 None ⇒ `note` 什么都不做）。
+                self.levels.note(&d.ts_code, &tr.action, d.stop_px, d.tp_px);
                 if d.weight.is_some()
                     && cfg.weight_rebalance
                     && tr.action != "open"
@@ -4669,6 +4898,7 @@ mod tests {
             // 缺省 = **正确语义** fill_first（老板 2026-10-24）；旧口径用例显式设
             // `LegacyLiqFirst`（见 `close_uses_open_price_when_fill_first`）
             liq_order: rules::LiqOrder::FillFirst,
+            bar_path: BarPath::Off,
             violent_bar_threshold: 0.15,
             // 目标组合重设模式：测试基线也走"关"（= 引入前行为）
             target_portfolio: false,
@@ -5101,6 +5331,134 @@ mod tests {
         );
         assert_eq!(s.exposure.status, "unusable", "{:?}", s.exposure);
         assert!(s.exposure.warning, "目标只兑现 1/10 ⇒ 必须告警");
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // B5 · bar 内 4 腿路径 + `stop_px`/`tp_px`（加密域重构 W3，2026-11-10；老板拍板 A）
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// 3 根 bar：开仓 bar / **穿越 bar**（同时穿过止损与止盈）/ 收尾 bar。
+    ///
+    /// 穿越 bar = `O=100 H=130 L=70 C=100`，价位 = 止损 80 / 止盈 120：
+    /// * `h_first`（O→H→L→C）⇒ 先摸到 **130 ≥ tp=120** ⇒ 止盈成交在 **120**
+    /// * `l_first`（O→L→H→C）⇒ 先摸到 **70 ≤ stop=80** ⇒ 止损成交在 **80**
+    /// ⇒ 两序**必须给出不同的成交价**（这条就是 A 存在的意义）。
+    fn bp_bars() -> Vec<String> {
+        vec![
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,101.0,99.0,100.0,0,0".to_string(),
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,130.0,70.0,100.0,0,0".to_string(),
+            "'BTCUSDT','2026-10-01 00:02:00',100.0,101.0,99.0,100.0,0,0".to_string(),
+        ]
+    }
+
+    fn bp_store(stop: &str, tp: &str) -> Store {
+        let _bars_owned = bp_bars();
+        let bars: Vec<&str> = _bars_owned.iter().map(String::as_str).collect();
+        // 00:00 的决策在 00:01 开盘成交（`fill_mode=next_open`），价位随成交挂上
+        let dec = [format!(
+            "'BTCUSDT','2026-10-01 00:00:00','buy',1.0,{stop},{tp}"
+        )];
+        let dec_rows: Vec<&str> = dec.iter().map(String::as_str).collect();
+        let (b, d) = fixture_dec_cols(
+            &bars,
+            "ts_code, time, action, qty, stop_px, tp_px",
+            &dec_rows,
+        );
+        Store::open_ex(&b, &d, None).expect("open")
+    }
+
+    /// **核心判据（老板 2026-11-10）：同一根 bar + 同一组价位，`h_first` 与 `l_first`
+    /// 的成交价必须不同。** 同值 ⇒ 4 腿没生效（或价位没接线）⇒ 判红。
+    #[test]
+    fn bar_path_h_first_and_l_first_fill_at_different_prices() {
+        let store = bp_store("80.0", "120.0");
+
+        let mut c = cfg_no_fee();
+        c.bar_path = BarPath::HFirst;
+        let s_h = run(&store, &c).expect("h_first run");
+        let mut c2 = cfg_no_fee();
+        c2.bar_path = BarPath::LFirst;
+        let s_l = run(&store, &c2).expect("l_first run");
+
+        let last = |s: &CryptoSummary| s.trades.last().expect("至少一笔成交").price;
+        assert_eq!(
+            s_h.trades.len(),
+            2,
+            "h_first 应只有「开仓 + 止盈」两笔：{:?}",
+            s_h.trades
+        );
+        assert_eq!(
+            last(&s_h),
+            120.0,
+            "先高后低 ⇒ 先摸到止盈 120（成交价 = 价位）"
+        );
+        assert_eq!(s_h.levels.tp_hit_n, 1, "止盈计数");
+        assert_eq!(s_h.levels.stop_hit_n, 0);
+
+        assert_eq!(
+            s_l.trades.len(),
+            2,
+            "l_first 应只有「开仓 + 止损」两笔：{:?}",
+            s_l.trades
+        );
+        assert_eq!(
+            last(&s_l),
+            80.0,
+            "先低后高 ⇒ 先摸到止损 80（成交价 = 价位）"
+        );
+        assert_eq!(s_l.levels.stop_hit_n, 1, "止损计数");
+        assert_eq!(s_l.levels.tp_hit_n, 0);
+
+        assert_ne!(
+            last(&s_h),
+            last(&s_l),
+            "两序成交价相同 ⇒ bar 内路径没生效（本用例的意义就是抓这个）"
+        );
+    }
+
+    /// **只有止损时两序同值**（数学事实，写在判据里防后人误以为"换顺序就该有差"）。
+    #[test]
+    fn bar_path_single_level_is_order_independent() {
+        let store = bp_store("80.0", "NULL");
+        let mut c = cfg_no_fee();
+        c.bar_path = BarPath::HFirst;
+        let s_h = run(&store, &c).expect("run");
+        let mut c2 = cfg_no_fee();
+        c2.bar_path = BarPath::LFirst;
+        let s_l = run(&store, &c2).expect("run");
+        assert_eq!(s_h.trades.last().unwrap().price, 80.0, "止损成交在价位");
+        assert_eq!(
+            s_h.trades.last().unwrap().price,
+            s_l.trades.last().unwrap().price,
+            "单一价位下两序必然同值"
+        );
+    }
+
+    /// **`stop_px`/`tp_px` 全 NULL ⇒ `--bar-path` 开与不开必须逐位相同**（零行为承诺）。
+    #[test]
+    fn bar_path_null_levels_keep_behavior_identical() {
+        let store = bp_store("NULL", "NULL");
+        let off = run(&store, &cfg_no_fee()).expect("off");
+        let mut on = cfg_no_fee();
+        on.bar_path = BarPath::HFirst;
+        let on_s = run(&store, &on).expect("on");
+        assert_eq!(off.trades.len(), on_s.trades.len(), "成交笔数必须一致");
+        for (a, b) in off.trades.iter().zip(on_s.trades.iter()) {
+            assert_eq!(a.price, b.price, "成交价必须一致（无价位 ⇒ 不该有新行为）");
+            assert_eq!(a.size, b.size);
+        }
+        assert_eq!(off.cash_final, on_s.cash_final, "末值现金必须一致");
+        assert_eq!(off.levels.armed_n, 0, "没给价位 ⇒ 从未挂过");
+    }
+
+    /// **带价位列但 `--bar-path off` ⇒ `bad_args`**（不许"读进来却不生效"的装饰列）。
+    #[test]
+    fn bar_path_off_with_levels_is_rejected() {
+        let store = bp_store("80.0", "120.0");
+        let e = run(&store, &cfg_no_fee()).expect_err("off + 价位列必须拒跑");
+        assert!(e.starts_with("bad_args:"), "必须是 bad_args：{e}");
+        assert!(e.contains("stop_px"), "文案要点名该列：{e}");
+        assert!(e.contains("--bar-path"), "文案要给修法：{e}");
     }
 
     /// 决策带**任意可选列**的 fixture（契约 v7 用）：`cols` 给定决策表的列名/列序，
@@ -5727,7 +6085,7 @@ mod tests {
     ///
     /// ⚠️ **写这个用例踩到的坑**（值得留痕）：input.rs::load_view_inmem 只载入
     /// **决策涉及的标的**（WHERE ts_code IN (SELECT DISTINCT ts_code FROM decisions)），
-    /// 所以"陪跑标的"必须**自己也有决策**才会进 	imeline —— 首版只给 BBB 决策，
+    /// 所以"陪跑标的"必须**自己也有决策**才会进 timeline —— 首版只给 BBB 决策，
     /// 结果 AAA 压根不在时间轴上，用例在**修前也通过**（假绿）。
     /// 这正是审查说的"测试与实现同源 ⇒ 抓不到同类错"的又一例。
     ///

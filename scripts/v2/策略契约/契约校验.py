@@ -66,6 +66,11 @@ EDGE_DOMAINS = ("ashare", "etf")          # 买卖边沿域
 #   ⚠️ 2026-11-08 追加第 14 列 `leg`：**只许加列**（契约冻结清单 §1）—— 存量决策文件
 #     全都没有该列 ⇒ 对它们的校验结论逐字不变；`stop_loss` 这类"引擎不读的伪风控列"
 #     仍必红（本条只放行一个**引擎真的消费**的新契约列，不是放宽白名单口径）。
+#   ⚠️ 2026-11-10 追加第 15/16 列 `stop_px` / `tp_px`（加密域重构 W3 的 B5，老板拍板 A）：
+#     价格触发型出场价位，**只有加密引擎消费**且必须配 `--bar-path h_first|l_first`；
+#     带列但 `--bar-path off` ⇒ 引擎 `bad_args`（不许装饰列）。存量决策文件都没有这两列
+#     ⇒ 校验结论逐字不变。⚠️ 它们**不是** `stop_loss` 的翻版：`stop_loss` 是"写进 SQL
+#     却无人读"，这两个是"引擎按腿内价位真的改成交价"（判据 `bar_path_*`）。
 #     🔴 元组里**只许放字符串字面量**：Rust 侧
 #     `input::tests::decision_allowlist_matches_python_contract` 按逗号切分本元组逐项对拍，
 #     "不以逗号结尾的行内注释"会把紧随其后的元素一起吞掉（本次就踩过：`"leg"` 被吃掉）。
@@ -73,6 +78,7 @@ DECISION_COLUMNS: tuple[str, ...] = (
     "ts_code", "time", "action", "qty", "prio", "frac", "weight", "leverage",
     "close_frac", "reduce_only", "note", "signal", "step",
     "leg",
+    "stop_px", "tp_px",
 )
 #: 诊断列家族（策略自用的中间量，引擎不读、也**不得**冒充风控字段）
 DIAG_COL_RE = re.compile(r"^c\d{3}_")

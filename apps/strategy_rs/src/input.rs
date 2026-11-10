@@ -147,6 +147,32 @@ pub struct Decision {
     /// 开仓落在复合仓）；而 `trades` 又是 11 列、无 leg/frac/leverage ⇒ 事后**归不出腿**
     /// （sh 与 lb 的 `frac` 完全相同）。两条都只能靠"引擎记腿"解决，见缺陷单 DEF-20261108-03。
     pub leg: Option<String>,
+    /// **保护性止损价**（契约 v9，2026-11-10 / 加密域重构 W3 的 B5；老板拍板 A）。
+    ///
+    /// 语义（**只对加密引擎生效**，且只在 `--bar-path != off` 时）：
+    /// 开/加仓决策若带 `stop_px`，引擎给该仓位挂一个**价格触发**的保护性止损 ——
+    /// 价格穿过该价位的那一腿就按**该价位**成交（不是等下一根开盘）。多单：`price ≤ stop_px`
+    /// 触发；空单：`price ≥ stop_px` 触发。平/减仓决策带它 ⇒ **拒单**（对平仓没有意义）。
+    ///
+    /// 🔴 **缺列 / NULL 必须逐位回到旧行为**（这是"只许加列"的硬要求，与 `leg` 同一套做法）：
+    /// 缺列 ⇒ SELECT 里 `NULL::DOUBLE` ⇒ `None` ⇒ 引擎不挂止损、`--bar-path` 也退化为
+    /// "没有价位可判" ⇒ 读数与今天逐字节相同（判据 `bar_path_off_is_bit_identical` /
+    /// `stop_px_null_keeps_behavior_identical`）。
+    ///
+    /// ⚠️ **与 `--bar-path off` 组合 ⇒ `bad_args`**：`off` 时引擎不做腿内判定，
+    /// 带 `stop_px` 就等于"读进来却不影响成交价" = `DEF-20261026-20` 要防的**装饰列**
+    /// ⇒ 宁可拒跑，也不许静默忽略。
+    pub stop_px: Option<f64>,
+    /// **止盈价**（契约 v9，2026-11-10，与 `stop_px` 同批）。
+    ///
+    /// 为什么需要它（**这是 4 腿判定能产生差异的前提**）：一根 bar 里只有**一个**保护性价位时，
+    /// "先高后低 / 先低后高"**必然同值**（单调下穿一定先碰到更高的那个价位 ⇒ 止损与强平谁先
+    /// 都一样）。只有**同一仓位在 bar 两侧各有一个价位**（止损在下 / 止盈在上），bar 内路径
+    /// 才真的决定"先触发哪个" ⇒ 4 腿展开才有意义。语义：多单 `price ≥ tp_px` / 空单
+    /// `price ≤ tp_px` 触发，按 `tp_px` 成交（与止损对称）。
+    ///
+    /// 缺列 / NULL ⇒ 无此行为（同 `stop_px` 的零回归承诺）。
+    pub tp_px: Option<f64>,
 }
 
 pub struct Store {
@@ -174,6 +200,10 @@ pub struct Store {
     /// 契约 v8（2026-11-08 / DEF-20261108-03）：决策带 `leg` 列（腿标签）。
     /// 缺列 ⇒ 恒 None ⇒ 引擎不启用腿账本（行为与本列引入前**逐字节不变**）
     dec_has_leg: bool,
+    /// 契约 v9（2026-11-10 / B5）：决策带 `stop_px` / `tp_px` 列（价格触发型出场价位）。
+    /// 缺列 ⇒ 恒 None ⇒ 引擎不挂价位（行为与本列引入前**逐字节不变**）
+    dec_has_stop_px: bool,
+    dec_has_tp_px: bool,
     /// decisions 的**完整列清单**（`DESCRIBE decisions` 的原样顺序）—— 列白名单校验用
     /// （[`check_decision_contract_columns`]，DEF-20261026-20）。为什么不复用上面那组
     /// `dec_has_*`：那些是"能力列在不在"，回答不了"有没有**契约外**的列"（开放集合）。
@@ -433,6 +463,25 @@ pub const DECISION_FIELD_SPECS: &[DecisionFieldSpec] = &[
         hint: "腿标签只在加密引擎消费（`leg` 列 + `close_frac` 一起用 = 只减指定腿）；\
                A 股现货单腿无此概念，期货本轮未实现（见 DEF-20261108-03）",
     },
+    // 契约 v9（2026-11-10 / 加密域重构 W3 的 B5，老板拍板 A）：价格触发型出场价位。
+    // 只有加密引擎在 `--bar-path != off` 时按 bar 内 4 腿判定；A 股/期货不消费 ⇒ 出现即
+    // `bad_args`（**不静默忽略**：读进来却不影响成交价正是 DEF-20261026-20 的病灶形态）。
+    DecisionFieldSpec {
+        column: "stop_px",
+        ashare: false,
+        crypto: true,
+        fut: false,
+        hint: "价格触发止损只在加密引擎消费，且必须同时给 `--bar-path h_first|l_first`；\
+               A 股/期货请在信号状态机里表达止损（本域无逐价位撮合）",
+    },
+    DecisionFieldSpec {
+        column: "tp_px",
+        ashare: false,
+        crypto: true,
+        fut: false,
+        hint: "价格触发止盈只在加密引擎消费，且必须同时给 `--bar-path h_first|l_first`；\
+               A 股/期货请在信号状态机里表达止盈",
+    },
 ];
 
 // ⚠️ **`prio` 故意不在本矩阵里**（2026-10-26 查证后决定，别"顺手补上"）：//   ① 它是**排序提示**、不是仓位/方向能力列（不改变任何成交口径）；
@@ -532,6 +581,11 @@ pub const DECISION_CONTRACT_COLUMNS: &[&str] = &[
     // 该列（schema 逐字节不变）；判据 = `engine_crypto::tests::leg_*` +
     // `input::tests::decision_allowlist_matches_python_contract`（与 Python 白名单对拍）。
     "leg",
+    // 契约 v9（2026-11-10 / 加密域重构 W3 的 B5，老板拍板 A）：**价格触发型出场价位**。
+    // 只有加密引擎消费，且只在 `--bar-path != off` 时生效（`off` + 带列 ⇒ bad_args）。
+    // 缺列 ⇒ `NULL::DOUBLE` ⇒ 不挂价位 ⇒ 读数逐字节不变（判据见 `Decision::stop_px` 的 doc）。
+    "stop_px",
+    "tp_px",
 ];
 
 /// **诊断列**前缀规则：`c<三位数字>_*`（如 `c000_hold_days`）。
@@ -670,6 +724,8 @@ impl Store {
         let mut dec_has_prio = false;
         let mut dec_has_reduce_only = false;
         let mut dec_has_leg = false;
+        let mut dec_has_stop_px = false;
+        let mut dec_has_tp_px = false;
         let mut bars_has_raw = false;
         // decisions 的**完整列清单**（列白名单校验用，DEF-20261026-20）
         let mut dec_all_cols: Vec<String> = Vec::new();
@@ -723,6 +779,9 @@ impl Store {
                 dec_has_reduce_only = n.split(',').any(|x| x == "reduce_only");
                 // 契约 v8（2026-11-08 / DEF-20261108-03）：腿标签列（缺列 ⇒ 恒 NULL）
                 dec_has_leg = n.split(',').any(|x| x == "leg");
+                // 契约 v9（2026-11-10 / B5）：价格触发型出场价位（缺列 ⇒ 恒 NULL）
+                dec_has_stop_px = n.split(',').any(|x| x == "stop_px");
+                dec_has_tp_px = n.split(',').any(|x| x == "tp_px");
             }
         }
 
@@ -866,6 +925,8 @@ impl Store {
             dec_has_prio,
             dec_has_reduce_only,
             dec_has_leg,
+            dec_has_stop_px,
+            dec_has_tp_px,
             dec_all_cols,
             has_intraday,
         })
@@ -995,6 +1056,18 @@ impl Store {
         } else {
             "NULL::VARCHAR AS leg"
         };
+        // 契约 v9（2026-11-10 / B5）：价格触发型出场价位；缺列 ⇒ 恒 NULL
+        //（既有决策文件逐字节不变 —— 引擎据此判定"本 run 不挂价位"）
+        let stop_expr = if self.dec_has_stop_px {
+            "stop_px"
+        } else {
+            "NULL::DOUBLE AS stop_px"
+        };
+        let tp_expr = if self.dec_has_tp_px {
+            "tp_px"
+        } else {
+            "NULL::DOUBLE AS tp_px"
+        };
         // ---------- 全序的并列键（见上面「为什么必须有全序」）----------
         // 只列**文件里真的有**的列：缺列时它恒为常量，进 ORDER BY 只会让 SQL 变噪声，
         // 而"有没有这一列"绝不允许改变执行次序（那正是本 bug 的形态）。
@@ -1020,7 +1093,8 @@ impl Store {
             .con
             .prepare(&format!(
                 "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr}, {frac_expr}, \
-                 {weight_expr}, {prio_expr}, {ro_expr}, {lev_expr}, {cf_expr}, {leg_expr} \
+                 {weight_expr}, {prio_expr}, {ro_expr}, {lev_expr}, {cf_expr}, {leg_expr}, \
+                 {stop_expr}, {tp_expr} \
                  FROM decisions \
                  WHERE action IN ('buy','sell') \
                  ORDER BY time, ts_code, action DESC{tie}"
@@ -1040,6 +1114,8 @@ impl Store {
                     leverage: r.get(8)?,
                     close_frac: r.get(9)?,
                     leg: r.get(10)?,
+                    stop_px: r.get(11)?,
+                    tp_px: r.get(12)?,
                     orig_time: None,
                 })
             })
@@ -1717,8 +1793,8 @@ mod tests {
             .collect();
         assert_eq!(
             all.len(),
-            14,
-            "契约列数变了（Python 侧也是 14），同步改两边"
+            16,
+            "契约列数变了（Python 侧也是 16），同步改两边"
         );
         assert!(
             check_decision_contract_columns(&all).is_ok(),

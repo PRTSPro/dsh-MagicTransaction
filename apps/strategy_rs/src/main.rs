@@ -439,6 +439,9 @@ struct BacktestArgs {
     cost_provenance: Option<String>,
     /// 加密：**强平判定价口径**（`extreme` 缺省 = 现行为 / `close` = 用 bar 收盘价，偏乐观）
     liq_trigger: sim_core::crypto::LiqTrigger,
+    /// **bar 内路径**（B5，2026-11-10）：off(缺省) / h_first / l_first（on≡h_first）。
+    /// 只有它非 off 时 stop_px/tp_px 才允许出现（否则 bad_args：不许装饰列）。
+    bar_path: engine_crypto::BarPath,
     /// 加密：**同一根 bar 内「强平」与「当根开盘撮合」的先后次序**（`--liq-order`，
     /// 缺陷单 DEF-20261024-02，2026-10-24；**老板同日裁决把缺省改成 `fill_first`**）。
     ///
@@ -614,6 +617,7 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         // B3（2026-11-10）：缺省 = **liqprice**（成交价回到与判据自洽的理论爆仓价，
         // 触发集合与 extreme 完全相同）；`--liq-trigger extreme` 复现旧口径。
         liq_trigger: sim_core::crypto::LiqTrigger::default(),
+        bar_path: engine_crypto::BarPath::Off,
         // 🔴 缺省 = **正确语义**（老板 2026-10-24 裁决：错误口径不该当缺省）。
         //    旧口径降级为 LegacyLiqFirst（`--liq-order legacy_liq_first`，仅供复现旧 run）。
         liq_order: sim_core::crypto::LiqOrder::FillFirst,
@@ -1048,6 +1052,12 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             "--liq-trigger" => {
                 let v = take(&mut i, "--liq-trigger")?;
                 a.liq_trigger = sim_core::crypto::LiqTrigger::parse(&v)?;
+            }
+            // B5（2026-11-10）：bar 内 4 腿路径 + 价格触发型出场价位（stop_px/tp_px 列）。
+            // **缺省 off** ⇒ 完全走既有单点成交路径（零回归）。
+            "--bar-path" => {
+                let v = take(&mut i, "--bar-path")?;
+                a.bar_path = engine_crypto::BarPath::parse(&v)?;
             }
             // DEF-20261024-02（2026-10-24）：本根 bar 内「强平」与「开盘撮合」的先后。
             // **缺省 `fill_first` = 正确语义**（老板 2026-10-24 裁决）；`legacy_liq_first`
@@ -1523,6 +1533,19 @@ static FLAG_SPECS: &[FlagSpec] = &[
         crypto: true,
         fut: false,
         probe: Some("fp.json"),
+        pre: &[],
+        note: "",
+    },
+    // B5（加密域重构 W3，2026-11-10）：bar 内 4 腿路径 —— 加密专属。
+    // 凭什么加密专属：A 股/ETF 是日频/T+1、期货引擎各自有撮合假设，只有加密是
+    // 分钟级永续（价位触发型出场 + 强平都需要 bar 内路径）。
+    FlagSpec {
+        name: "--bar-path",
+        names: &["--bar-path"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("off"),
         pre: &[],
         note: "",
     },
@@ -2534,6 +2557,7 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
         liq_trigger: a.liq_trigger,
         // DEF-20261024-02（2026-10-24）：缺省 fill_first = 正确语义；legacy 仅复现旧 run
         liq_order: a.liq_order,
+        bar_path: a.bar_path,
         violent_bar_threshold: a.violent_bar_threshold,
         // 目标权重双向（DEF-20261022-18，2026-10-23）：缺省关 ⇒ 既有 run 逐位不变
         weight_rebalance: a.weight_rebalance,
@@ -2886,10 +2910,7 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 "interval_h_override": cfg.funding_interval_h,
                 "median_h": s.funding_period_obs.median_h(),
                 "annualized_period_h": sim_core::fmt::round_n(funding_effective_period_h, 4),
-                "note": "fixed 路径（--funding-rate）的结算次数 = bar 跨度 / 该符号周期；\
-                         周期来源见 source。real 路径（--funding）按表里真实结算时刻逐笔结，\
-                         与周期假设无关 ⇒ source=not_applicable。旧口径一行复现：\
-                         `--funding-interval-h 8`",
+                "note": "fixed 路径（--funding-rate）的结算次数 = bar 跨度 / 该符号周期； 周期来源见 source。real 路径（--funding）按表里真实结算时刻逐笔结， 与周期假设无关 ⇒ source=not_applicable。旧口径一行复现： `--funding-interval-h 8`",
             },
             // 🔴 **逐标的资金费分解**（2026-10-22 DEF-20261022-20 交付）：
             // 原先只有 `funding_paid` 一个总数 ⇒ 复核者看不出"这笔钱是谁贡献的"，
@@ -3053,6 +3074,21 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             //    另给 `extreme_fill_gap_vs_liqprice_bp`：极值价与理论爆仓价的相对差（bp）——
             //    它就是 `extreme` 相对 `liqprice` 的**成交价悲观度**（实测可达数千 bp，见 docs）。
             "liquidation_trigger": {
+                // 🔴 **bar 内 4 腿路径**（B5，2026-11-10；老板拍板 A）
+                //    缺省 off ⇒ 单点成交（与引入前逐字节相同）。
+                //    stop_hit_n/tp_hit_n = 价格触发型出场的笔数（stop_px/tp_px 列）；
+                //    armed = 本轮是否真的挂过价位（决策里出现过非空列）。
+                //    h_first 与 l_first **只在该仓位 bar 两侧都有价位时才可能不同** ——
+                //    这一点写进产物，防止读表的人以为"换个顺序就该有差"。
+                "bar_path": {
+                    "mode": cfg.bar_path.as_str(),
+                    "legs": "O -> H/L -> L/H -> C",
+                    "stop_hit_n": s.levels.stop_hit_n,
+                    "tp_hit_n": s.levels.tp_hit_n,
+                    "armed_n": s.levels.armed_n,
+                    "order_matters_when": "同一仓位在 bar 两侧各有一个价位（止损在下 + 止盈在上）； 只有止损或只有强平时两序必然同值（数学事实）",
+                    "note": "off = 单点成交（停损/止盈仍只能写在策略信号状态机里）； on 时 stop_px/tp_px 列在**穿过的那一腿价位**成交",
+                },
                 "mode": cfg.liq_trigger.as_str(),
                 "default": "liqprice",
                 "modes_available": ["extreme", "liqprice", "close"],
@@ -3313,8 +3349,7 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 } else {
                     "已开闸：超限单进 rejects（R_GROSS / R_MARGIN），分母 = 决策时刻净值"
                 },
-                "note": "gross_peak / margin_peak 是同一条时间序列上的两个**不同时刻**的峰值 —— \
-                         不许拿 gross_peak ÷ leverage 反推保证金占用（实测差 40pp）",
+                "note": "gross_peak / margin_peak 是同一条时间序列上的两个**不同时刻**的峰值 ——  不许拿 gross_peak ÷ leverage 反推保证金占用（实测差 40pp）",
             },
         },
         // 状态三件套回显（与 A 股同形；未开 --emit-state 时为 null）
@@ -4160,6 +4195,11 @@ mod fmt {
                 // 只有 `crypto.funding_effective.period_h` 有真值；喂给别的域 = bad_args。
                 "--funding-periods|C",
                 "--funding-interval-h|C",
+                // B5（加密域重构 W3，2026-11-10）：bar 内 4 腿路径 —— 加密专属。
+                // 答"它凭什么是加密专属"：价位触发型出场（stop_px/tp_px）与强平都要求
+                // "bar 内先到哪个价"这件事有意义 —— 只有加密是分钟级永续；A 股日频 T+1、
+                // 期货各自有撮合假设，喂给别的域 = bad_args。
+                "--bar-path|C",
                 "--taker-rate|C",
                 "--maker-rate|C",
                 "--slippage|C",
@@ -4236,7 +4276,7 @@ mod fmt {
             // 2026-11-10 B1（加密域重构 W0）：59 → 60（新增 `--cost-provenance|C`，理由同上）
             // 2026-11-10 B4c（加密域重构 W1）：60 → 62（新增 `--funding-periods|C` 与
             // `--funding-interval-h|C`，理由见上面 FROZEN 里那两条的注释）
-            assert_eq!(want.len(), 62, "冻结矩阵条目数变了");
+            assert_eq!(want.len(), 63, "冻结矩阵条目数变了");
         }
 
         /// **反漂移判据（另一半）**：解析层 match 臂里出现的每个 `--flag` 字面量都必须
