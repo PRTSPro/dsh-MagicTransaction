@@ -3180,6 +3180,66 @@
    "judge": null,
    "review_due": "2027-03-10",
    "note": "用法陷阱（**不是**代码缺陷）：`--start/--end` 的全链契约是 `YYYY-MM-DD`；`_visionsrc.py` docstring 写的是**归档路径**的月粒度，照它传月格式 ⇒ `加密日更.py::_d()` 抛 ValueError 且进程被异常打断（无台账行，易误读成源故障）。复现：`加密日更.py --raw-only --start 2023-01`。同族闭集（`kline.src` 只许可 baseline/raw/NULL）见技能 crypto-cli references/变更与口径.md §5。"
+  },
+  "55e5eedd27f4": {
+   "title": "🚨 先量准再下结论：五条同族问法（2026-11-10 · B10 排查轮 · 老板要求记进 AGENTS.md 第 16 条）",
+   "line": 3233,
+   "kind": "header",
+   "status": "KNOW",
+   "carrier": "AGENTS.md（已知陷阱速查第 16 条一行五问）+ .agents/docs/已知陷阱.md 本节",
+   "judge": null,
+   "review_due": "2027-03-10",
+   "note": "老板 2026-11-10 亲令「记到 agents.md 里」；必驻层预算只余 53 B ⇒ 必驻层一行问法 + 完整案例在本节。"
+  },
+  "c1a3b6f3be9b": {
+   "title": "**① \"某步很慢\"先分清「常态成本」与「首次开销」再报数**（2026-11-10 前已有）",
+   "line": 3238,
+   "kind": "entry",
+   "status": "KNOW",
+   "carrier": "AGENTS.md 第 16 条①",
+   "judge": null,
+   "review_due": "2027-03-10",
+   "note": "可复用判据：同一命令连跑两次，耗时差 >2× ⇒ 必报首跑/常态两个数。"
+  },
+  "43a2e012546a": {
+   "title": "**② \"修好了\"先用「判据自己的口径」核一次计数**（2026-11-10，B10 排查轮）",
+   "line": 3242,
+   "kind": "entry",
+   "status": "KNOW",
+   "carrier": "scripts/v2/质检/加密质检.py（C3 口径）",
+   "judge": null,
+   "review_due": "2027-03-10",
+   "note": "四套口径 = 诊断行/探针/库内 SQL/day_source 台账；结论必须用「将来会判红的那条判据」自己的口径核。"
+  },
+  "a08a64130238": {
+   "title": "**③ \"这是缺口\"先到「源侧」抽验源上到底有没有**（2026-11-10，B10 排查轮）",
+   "line": 3249,
+   "kind": "entry",
+   "status": "KNOW",
+   "carrier": "scripts/v2/质检/加密质检.py（C3「根数不足」分类）",
+   "judge": null,
+   "review_due": "2027-03-10",
+   "note": "实害：3 个「标了可重建却无原始层」最后查实原始层分片都在 ⇒ 是 C3 缺「标的中途退市」模型。"
+  },
+  "3cd1962382e2": {
+   "title": "**④ \"账本说 X\"先确认那本账是谁写的、写的是什么语义**（2026-11-10；幕僚长踩、老板被误导）",
+   "line": 3255,
+   "kind": "entry",
+   "status": "KNOW",
+   "carrier": "D:\\A-data\\fact\\crypto\\_state\\day_source.parquet",
+   "judge": "加密账本新鲜度",
+   "review_due": "2027-03-10",
+   "note": "source_never_had = 默认归类，不是事实判定；该账本已加 emitted_at，由门禁「加密账本新鲜度」判它是否比冲突账本旧。"
+  },
+  "82da8d61e281": {
+   "title": "**⑤ \"修了但没效果\"先核「我验证的样本是否覆盖了病灶」**（2026-11-10，B10 收口勘误）",
+   "line": 3263,
+   "kind": "entry",
+   "status": "KNOW",
+   "carrier": ".agents/docs/域演进与审查记录.md（2026-11-10 B10 收口勘误节）",
+   "judge": null,
+   "review_due": "2027-03-10",
+   "note": "a7bf9f2 + ea1d269 = 1,492 洞的主因修复；曾因验证窗口不含 09-12~30 病灶月被判「无效」。"
   }
  }
 }
