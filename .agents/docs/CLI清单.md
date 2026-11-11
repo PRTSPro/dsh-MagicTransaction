@@ -227,7 +227,7 @@
 | `sim_train` | 稳定 | （未声明） | `%PY% -m sim_train --help` |
 | `strategy` | 一次性 | `paper` | `%PY% -m strategy paper --help` |
 
-## 3. 库豁免（6 个，非 CLI 面）
+## 3. 库豁免（7 个，非 CLI 面）
 
 | 模块 | 理由 |
 |:--|:--|
@@ -237,6 +237,7 @@
 | `scripts/v2/公告规则.py` | 公告域规则表（被落地/派生/质检 3 处 import），无 argv、无 CLI 入口 |
 | `scripts/v2/原始层规则.py` | 原始层域规则表（被 _cryptosrc/补拉/质检 3 处 import），无 argv |
 | `scripts/v2/期货规则.py` | 期货域规则表（被落地/质检/apps.live 3 处 import），无 argv |
+| `scripts/v2/落地/财务库DDL.py` | 财务库（ducklake_fin）DDL 正本：表/视图 DDL + 不可重建清单；无 argv（`__main__` 只跑自检），被 业务层重建.py 动态加载 |
 
 ## 3b. 数据流 JSON（`--json` 输出数据本身，不套 envelope — 已登记 + **绑活 DEF 锚**）
 

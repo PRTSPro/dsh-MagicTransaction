@@ -149,6 +149,12 @@ LIBRARY_REGISTRY = {
     "scripts/v2/公告规则.py": "公告域规则表（被落地/派生/质检 3 处 import），无 argv、无 CLI 入口",
     "scripts/v2/原始层规则.py": "原始层域规则表（被 _cryptosrc/补拉/质检 3 处 import），无 argv",
     "scripts/v2/期货规则.py": "期货域规则表（被落地/质检/apps.live 3 处 import），无 argv",
+    # 2026-11-11（DEF-20261110-64 收尾）：新建的 DDL 正本**没有参数面** —— 无 argparse/无守卫，
+    #   `__main__` 只跑 5 例自检（`python 财务库DDL.py` 无旗标）；被 `业务层重建.py` 用
+    #   `importlib.spec_from_file_location` **动态加载**（静态 import 扫描看不到）⇒ 不登记会被
+    #   F2/F6/F11 判红。登记为纯库**不是放宽**：W7 仍在（一旦它长出 --help/守卫就点名摘除）。
+    "scripts/v2/落地/财务库DDL.py": "财务库（ducklake_fin）DDL 正本：表/视图 DDL + 不可重建清单；"
+                                    "无 argv（`__main__` 只跑自检），被 业务层重建.py 动态加载",
 }
 
 #: **"数据流 JSON"登记**（不是 envelope，但也不是"永久豁免"）。
