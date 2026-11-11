@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -49,7 +50,12 @@ for _s in (sys.stdout, sys.stderr):
         pass
 
 COMMAND = "自检覆盖"
-ROOT = Path(r"E:\A-data")
+#: 仓根：`ADATA_ROOT` 可覆盖（2026-11-11 加，与 `路径.py` / `共享层边界.py` / `判据自检.py` 同款约定）。
+#:
+#: 为什么：本判据读的是**仓内文件**（门禁 GATES 表 + 判据自检 TARGETS + 判据脚本面）。
+#: 写死 `E:\A-data` ⇒ 在 git worktree（并行缺陷单清理）/ 灾备异路径里跑，读到的是**主仓**的树，
+#: 于是「工作树新增的判据登记了没」当场验不了 —— 读数看着 PASS，实际根本没看我的改动（假绿）。
+ROOT = Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
 GATE = ROOT / "scripts" / "v2" / "质检" / "门禁.py"
 AGG = ROOT / "scripts" / "v2" / "质检" / "判据自检.py"
 #: 判据脚本扫描面（新增判据目录要加在这里 —— 漏加 = 漏检，见已知陷阱「判据的 --path 就是覆盖面」）

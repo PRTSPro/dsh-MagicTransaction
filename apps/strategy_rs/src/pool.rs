@@ -23,11 +23,22 @@ use serde_json::{Value, json};
 
 use crate::emit;
 
-/// 池库目录（DuckLake：catalog.db + data/）。db 参数一律是"目录"，catalog = <db>/catalog.db。
-pub const DEFAULT_DB: &str = "E:/A-data/ducklake_pools";
-/// 业务层 = DuckLake(2026-09-28 切换):ATTACH 前须 LOAD ducklake/sqlite
-const BIZ_ATTACH: &str = "ducklake:sqlite:E:/A-data/ducklake/catalog.db";
-const BIZ_DATA: &str = "E:/A-data/ducklake/data";
+/// 池库的 lake **目录名**（DuckLake：catalog.db + data/）。db 参数一律是"目录"，
+/// catalog = `<db>/catalog.db`。
+///
+/// 🔴 DEF-20261110-68（2026-11-11）：**不再写死盘符**。原先这里是
+/// `pub const DEFAULT_DB: &str = "E:/A-data/ducklake_pools"` + 两个写死盘符的
+/// `BIZ_ATTACH`/`BIZ_DATA` ⇒ 容器里（数据卷 `/data/lakes`）除非每条命令都显式 `--db`，
+/// 否则读的是镜像里的空目录且**不报错**。现在缺省值走 [`default_db`]，
+/// 业务层 DSN 走 `paths::lake_catalog`（同一 lake 根现拼）。
+pub const POOL_LAKE_DIR: &str = "ducklake_pools";
+/// 业务层（A 股）lake 目录名 —— 与 `lakedb.LAKES["biz"]` 同源。
+const BIZ_LAKE_DIR: &str = "ducklake";
+
+/// 缺省池库目录 = `<lake 根>/ducklake_pools`（`ADATA_LAKE_ROOT` 优先，缺省 `E:/A-data`）。
+pub fn default_db() -> String {
+    crate::paths::lake_dir(POOL_LAKE_DIR)
+}
 /// 静态池全区间起点（远早于任何回测区间；asof 另存 pools 表作 provenance）
 const FULL_FROM: &str = "1900-01-01";
 const FULL_TO: &str = "9999-12-31";
@@ -240,21 +251,10 @@ fn to_ts_code(raw: &str) -> Result<String, String> {
 
 // ---------------------------------------------------------------------------
 // 中文显示宽度对齐（硬性约定三：不能用字符数补位）
+// 🔴 实现只有一份 = `crates/sim_core/src/width.rs`（DEF-20261110-67 收敛）。
 // ---------------------------------------------------------------------------
 
-fn disp_width(s: &str) -> usize {
-    s.chars()
-        .map(|c| {
-            let cp = c as u32;
-            let wide = matches!(cp,
-                0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
-                | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
-                | 0xFE10..=0xFE19 | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6
-                | 0x1F300..=0x1F64F | 0x20000..=0x3FFFD);
-            if wide { 2 } else { 1 }
-        })
-        .sum()
-}
+use sim_core::width::disp_width;
 
 fn pad_r(s: &str, w: usize) -> String {
     let d = disp_width(s);
@@ -736,8 +736,8 @@ fn validate_rule_sql(conn: &Connection, rule: &str) -> Result<Vec<String>, Strin
         conn.execute(
             &format!(
                 "ATTACH '{}' AS biz (DATA_PATH '{}', READ_ONLY)",
-                BIZ_ATTACH.replace('\'', "''"),
-                BIZ_DATA
+                crate::paths::lake_catalog(BIZ_LAKE_DIR).replace('\'', "''"),
+                crate::paths::lake_data(BIZ_LAKE_DIR)
             ),
             [],
         )
@@ -1870,7 +1870,7 @@ fn human(sub: &str, data: &Value) -> String {
 pub fn cmd_pool(args: &[String]) -> std::process::ExitCode {
     let command = "pool";
     let mut json_mode = false;
-    let mut db = DEFAULT_DB.to_string();
+    let mut db = default_db();
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0usize;
     let mut parse_err: Option<String> = None;

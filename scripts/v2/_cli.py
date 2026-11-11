@@ -41,7 +41,9 @@ r"""CLI 公共守卫（2026-09-30 CLI 审计 P0-2；2026-10-20 升级轮批 B：
 from __future__ import annotations
 
 import sys
-import unicodedata
+
+# 显示宽度：唯一实现 = `scripts/v2/宽度.py`（DEF-20261110-67）；同目录，直接 import
+from 宽度 import disp_width as _disp_width                                      # noqa: E402
 
 # 模块导入即做 stdout/stderr 编码兜底（2026-09-30 CLI 审计 P0-1）：
 # Windows 下 stdout 为管道/文件时 Python 按 locale(cp936) 编码，本模块要把脚本 docstring
@@ -58,8 +60,8 @@ EXIT_CODES = "退出码：0 成功 / 1 业务失败（rejected·partial_fail·no
 
 
 def _w(s: str) -> int:
-    """显示宽度：东亚宽字符算 2（硬性约定三：中文按显示宽度对齐，不能用 len()）。"""
-    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
+    """显示宽度（薄壳 → `宽度.disp_width`）：东亚宽字符算 2，不能用 len()。"""
+    return _disp_width(str(s))
 
 
 def _pad(s: str, width: int) -> str:

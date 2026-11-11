@@ -10,20 +10,21 @@ from __future__ import annotations
 
 import json
 import os
-import unicodedata
 from pathlib import Path
 
 from . import config
 
+# 显示宽度：唯一实现 = `scripts/v2/宽度.py`（DEF-20261110-67；config 已把 scripts/v2 入 path）
+from 宽度 import disp_width as _disp_width, pad as _pad_by_width  # noqa: E402
+
 
 def w(s: str) -> int:
-    """显示宽度（中文=2）—— 对齐用，禁止 len() 补位。"""
-    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in str(s))
+    """显示宽度（薄壳 → `宽度.disp_width`）—— 对齐用，禁止 len() 补位。"""
+    return _disp_width(str(s))
 
 
 def pad(s: str, n: int) -> str:
-    s = str(s)
-    return s + " " * max(0, n - w(s))
+    return _pad_by_width(str(s), n, "<")
 
 
 def table(headers: list[str], rows: list[list], aligns: list[str] | None = None) -> str:

@@ -39,6 +39,9 @@ import shutil
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))          # scripts\v2
+from 宽度 import ljust as _ljust, rjust as _rjust                     # noqa: E402
+
 ROOT = Path(r"E:\A-data")
 CANON = ROOT / ".agents" / "skills"        # 内容正本（入 git、跨 Agent 通用）
 MIRROR = ROOT / ".dsh" / "skills"           # Harness 侧镜像（DSH 与 .agents 双根都会被发现，同名自动去重）
@@ -418,10 +421,11 @@ def main() -> int:
                                    "copies_ok": copies_ok, "copy_diffs": copy_diffs,
                                    "errors": errors, "warnings": warns}}, ensure_ascii=False, indent=1))
     else:
-        print(f"{'技能':16s} {'行数':>4s} {'desc':>5s} {'when':>5s}  状态")
+        print(f"{_ljust('技能', 16)} {_rjust('行数', 4)} {_rjust('desc', 5)} "
+              f"{_rjust('when', 5)}  状态")
         for s in skills:
             flag = "OK" if s["ok"] else "FAIL"
-            print(f"{s['name']:16s} {s.get('lines', 0):4d} {s.get('desc_len', 0):5d} "
+            print(f"{_ljust(s['name'], 16)} {s.get('lines', 0):4d} {s.get('desc_len', 0):5d} "
                   f"{s.get('when_len', 0):5d}  {flag}")
         print(f"\n镜像（.agents → .dsh）: {'一致' if same else '不一致'}")
         for d in diffs[:20]:

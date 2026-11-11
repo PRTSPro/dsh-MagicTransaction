@@ -21,3 +21,4 @@ pub mod pf_crypto;
 pub mod pf_fut;
 pub mod portfolio;
 pub mod rules;
+pub mod width;

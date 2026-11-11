@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -53,7 +54,11 @@ for _s in (sys.stdout, sys.stderr):
         pass
 
 COMMAND = "判据自检"
-ROOT = Path(r"E:\A-data")
+#: `ADATA_ROOT` 优先、字面量兜底 —— 与 `scripts\v2\路径.py:51-56`、`共享层边界.py`、
+#: `挂载硬编码收敛.py` 同款约定。为什么必须支持：门禁本身要在**工作树**里能跑
+#: （2026-11-11 实测：写死 `E:\A-data` 时在 worktree 跑本器，全部目标都报「脚本不存在」，
+#:  新登记的判据当场验不了）。
+ROOT = Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
 QC = ROOT / "scripts" / "v2" / "质检"
 PY = sys.executable or str(ROOT / ".venv" / "Scripts" / "python.exe")
 
@@ -70,6 +75,11 @@ TARGETS: list[tuple[str, str, list[str]]] = [
     ("池库体检", "池库体检.py", ["--self-test"]),
     ("仓根洁净度", "仓根洁净度.py", ["--self-test"]),
     ("文本完整性", "文本完整性.py", ["--self-test"]),
+    # 2026-11-11（缺陷批次3 · DEF-20261110-67）：**显示宽度单一实现**的对拍判据。
+    # 为什么收在这里、不新开一个域：67 的验收只要"判据能跑 + 别新开域"；而 `宽度对拍.py --self-test`
+    # 是**超集**（24 探针 金标⟷Python⟷Rust 三方逐字节 + 定义点 ≤2 棘轮 + 4 条旧实现反例必须红），
+    # 挂进本聚合器 = 每次门禁真跑一遍；同时满足「自检覆盖」的 C2 通道（不是"写了没人跑"）。
+    ("宽度对拍", "宽度对拍.py", ["--self-test"]),
     # 2026-10-22 第二批（`自检覆盖.py` 首跑点名的 9 个）：全部实测 `--self-test` rc=0。
     ("t5_业务层", "t5_业务层.py", ["--self-test"]),
     ("t6_指标库", "t6_指标库.py", ["--self-test"]),

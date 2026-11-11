@@ -1,114 +1,30 @@
 //! 通用渲染原语 —— 对齐 render.py：显示宽度对齐、调色板、数值格式、表格。
 //! 约定三：中文按显示宽度对齐（CJK=2 列），着色不影响测宽（先剥 ANSI 再算）。
 #![allow(dead_code)] // truncate/rule 等原语待 console/tui 批次接线
-//! 零新依赖：Unicode 宽度用手写 W/F 区间表（覆盖 CJK/全角/emoji 常用区，
-//! 边缘码位差异由人读 golden 裁判）；终端能力用 std::io::IsTerminal + Win32 FFI。
+//! 宽度算法**不在本文件**：CJK/全角/emoji/组合字符的判定只有一份 =
+//! `crates/sim_core/src/width.rs`（DEF-20261110-67 收敛；判据 `scripts/v2/质检/宽度对拍.py`）。
+//! 终端能力用 std::io::IsTerminal + Win32 FFI。
 
-/// 按显示宽度截断（超出加省略号）
-pub fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            // ESC [ ... letter
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                while let Some(&n) = chars.peek() {
-                    if n.is_ascii_alphanumeric() {
-                        chars.next();
-                        break;
-                    }
-                    chars.next();
-                }
-                continue;
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
+// 🔴 显示宽度实现只有一份 = `crates/sim_core/src/width.rs`（DEF-20261110-67 收敛；
+// 判据 `scripts/v2/质检/宽度对拍.py`）。本文件只保留**本视图签名**的薄壳。
+pub use sim_core::width::disp_width;
+// 不 re-export `strip_ansi`：本 crate 没有人走 `render::strip_ansi`（要剥 ANSI 直接用
+// `sim_core::width::strip_ansi`）；留着会触发 `unused import: strip_ansi` 告警
+// （2026-11-11 infra 队友 release 编译报的，Lead 转来清掉）。
 
-fn is_combining(c: char) -> bool {
-    let u = c as u32;
-    // 常用 combining（Mn/Me 主区间；全表以 golden 裁判）
-    matches!(u,
-        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 |
-        0x05C4..=0x05C5 | 0x05C7 | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 |
-        0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED |
-        0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF |
-        0x20D0..=0x20FF | 0xFE20..=0xFE2F)
-}
-
-fn is_wide(c: char) -> bool {
-    let u = c as u32;
-    // East Asian Width = W/F 主区间（Unicode EastAsianWidth.txt 摘要）
-    matches!(u,
-        0x1100..=0x115F | 0x2329..=0x232A | 0x2E80..=0x303E | 0x3041..=0x33FF |
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xA960..=0xA97F |
-        0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE10..=0xFE19 | 0xFE30..=0xFE6F |
-        0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x16FE0..=0x16FE4 | 0x17000..=0x18CD5 |
-        0x1B000..=0x1B2FB | 0x1F004 | 0x1F0CF | 0x1F18E | 0x1F191..=0x1F19A |
-        0x1F200..=0x1F320 | 0x1F32D..=0x1F335 | 0x1F337..=0x1F37C | 0x1F37E..=0x1F393 |
-        0x1F3A0..=0x1F3CA | 0x1F3CF..=0x1F3D3 | 0x1F3E0..=0x1F3F0 | 0x1F3F4 |
-        0x1F3F8..=0x1F43E | 0x1F440 | 0x1F442..=0x1F4FC | 0x1F4FF..=0x1F53D |
-        0x1F54B..=0x1F54E | 0x1F550..=0x1F567 | 0x1F57A | 0x1F595..=0x1F596 |
-        0x1F5A4 | 0x1F5FB..=0x1F64F | 0x1F680..=0x1F6C5 | 0x1F6CC | 0x1F6D0..=0x1F6D2 |
-        0x1F6EB..=0x1F6EC | 0x1F6F4..=0x1F6FC | 0x1F7E0..=0x1F7EB | 0x1F90C..=0x1F93A |
-        0x1F93C..=0x1F945 | 0x1F947..=0x1F978 | 0x1F97A..=0x1F9CB | 0x1F9CD..=0x1F9FF |
-        0x1FA70..=0x1FA74 | 0x1FA78..=0x1FA7C | 0x1FA80..=0x1FA86 | 0x1FA90..=0x1FAA8 |
-        0x1FAB0..=0x1FAB6 | 0x1FAC0..=0x1FAC2 | 0x1FAD0..=0x1FAD6 |
-        0x20000..=0x2FFFD | 0x30000..=0x3FFFD)
-}
-
-/// 终端显示宽度（CJK 宽/全角=2，ANSI 序列不计，combining=0）
-pub fn disp_width(s: &str) -> usize {
-    let mut w = 0usize;
-    for c in strip_ansi(s).chars() {
-        if is_combining(c) {
-            continue;
-        }
-        w += if is_wide(c) { 2 } else { 1 };
-    }
-    w
-}
-
-/// 按显示宽度截断（超出加省略号）
+/// 按显示宽度截断（超出补 `…`）—— 薄壳 → `sim_core::width::truncate`
 pub fn truncate(s: &str, width: usize) -> String {
-    if disp_width(s) <= width {
-        return s.to_string();
-    }
-    let ell = "…";
-    let limit = width.saturating_sub(disp_width(ell));
-    let mut out = String::new();
-    let mut w = 0usize;
-    for c in strip_ansi(s).chars() {
-        let cw = if is_wide(c) { 2 } else { 1 };
-        if w + cw > limit {
-            break;
-        }
-        out.push(c);
-        w += cw;
-    }
-    out.push_str(ell);
-    out
+    sim_core::width::truncate(s, width, "…")
 }
 
 /// 按显示宽度补位（left/right/center；含 ANSI 也安全）
 pub fn pad(s: &str, width: usize, align: &str) -> String {
-    let dw = disp_width(s);
-    if dw >= width {
-        return s.to_string();
-    }
-    let gap = width - dw;
-    match align {
-        "right" => format!("{}{}", " ".repeat(gap), s),
-        "center" => {
-            let left = gap / 2;
-            format!("{}{}{}", " ".repeat(left), s, " ".repeat(gap - left))
-        }
-        _ => format!("{}{}", s, " ".repeat(gap)),
-    }
+    let a = match align {
+        "right" => sim_core::width::Align::Right,
+        "center" => sim_core::width::Align::Center,
+        _ => sim_core::width::Align::Left,
+    };
+    sim_core::width::pad(s, width, a)
 }
 
 /// ANSI 着色；enabled=false 全部退化为原文

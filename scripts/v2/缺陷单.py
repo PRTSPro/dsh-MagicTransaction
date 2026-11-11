@@ -35,6 +35,10 @@ from pathlib import Path
 
 ROOT = Path(r"E:\A-data")
 DEFECT_ROOT = ROOT / "工作区" / "缺陷单"
+# 🔴 DEF-20261110-78：`list` 的标题列原来是 `title[:44]:46s` —— **按字符数**截断并按字符补位，
+#    中文标题的实际列宽会翻倍（44 字 ≈ 88 列），后面 status/area 全错位。改走单一实现。
+sys.path.insert(0, str(Path(__file__).resolve().parent))          # scripts\v2
+from 宽度 import ljust as _ljust, truncate as _truncate            # noqa: E402
 ID_RE = re.compile(r"^DEF-(\d{8})-(\d{2})$")
 DIR_RE = re.compile(r"^(\d{8})-(\d{2})$")
 STATUSES = ("open", "fixing", "closed", "accepted")
@@ -271,7 +275,8 @@ def cmd_list(args: list[str], as_json: bool) -> int:
         flag = " ".join(filter(None, [
             "" if not r["missing_sections"] else f"⚠️缺段{len(r['missing_sections'])}",
             "" if not r["errors"] else f"🔴结构错{len(r['errors'])}"]))
-        print(f"  [{r['status']:8s}] {r['severity']:8s} {r['id']}  {r['title'][:44]:46s}{r['area']:12s}{flag}")
+        print(f"  [{r['status']:8s}] {r['severity']:8s} {r['id']}  "
+              f"{_ljust(_truncate(r['title'], 44), 46)}{_ljust(r['area'], 12)}{flag}")
     if problems:
         print("  结构问题：")
         for p in problems:

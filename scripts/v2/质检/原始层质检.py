@@ -88,6 +88,8 @@ _TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E4
 
 import duckdb  # noqa: E402
 
+from 宽度 import ljust as _ljust  # noqa: E402  （DEF-20261110-78：规则名列按显示宽度补位）
+
 import 原始层 as RAW            # noqa: E402
 import 原始层规则 as RULES      # noqa: E402
 from lakedb import lake_attach  # noqa: E402
@@ -2215,16 +2217,16 @@ def main(argv: list[str]) -> int:
     print(f"  RW-2 抽样校验：{n_checked} 份，不符 {n_bad} 份")
     for name, v in rw1.items():
         if "error" in v:
-            print(f"  {name:<18} ⚠️ {v['error'][:80]}")
+            print(f"  {_ljust(name, 18)} ⚠️ {v['error'][:80]}")
             continue
         if v.get("period_keyed"):
             flag = "✓" if v.get("raw_files") else "✗"
-            print(f"  {name:<18} {flag} 非日频：落 {v.get('raw_files', 0)} 份 / "
+            print(f"  {_ljust(name, 18)} {flag} 非日频：落 {v.get('raw_files', 0)} 份 / "
                   f"{v.get('raw_days', 0)} 个目录（{v.get('note', '')}）")
             continue
         n_det = v.get("missing_detail_total", 0)
         flag = "✓" if (not v["missing_days"] and not n_det) else "✗"
-        print(f"  {name:<18} {flag} lake {v['lake_days']:>5} 天 / 原始层 {v['raw_days']:>5} 天"
+        print(f"  {_ljust(name, 18)} {flag} lake {v['lake_days']:>5} 天 / 原始层 {v['raw_days']:>5} 天"
               f" / 缺 {v['missing_days']:>4} 天"
               + (f" / 细判缺 {n_det:>5} 个（{v.get('detail_days', 0)} 天 / "
                  f"查 {v.get('detail_idents_checked', 0):,} 个标识）"
@@ -2248,28 +2250,28 @@ def main(argv: list[str]) -> int:
         pass                    # 窄化模式：gpcw/etf 段没跑，不打印（旧写法会 KeyError）
     elif not gpcw.get("error"):
         flag = "✓" if not gpcw.get("missing") else "✗"
-        print(f"  {'gpcw（按期）':<18} {flag} lake {gpcw['periods_in_lake']} 期 / "
+        print(f"  {_ljust('gpcw（按期）', 18)} {flag} lake {gpcw['periods_in_lake']} 期 / "
               f"原始层 {gpcw['periods_have_raw']} 期 / 缺 {len(gpcw.get('missing', []))} 期")
     else:
-        print(f"  {'gpcw（按期）':<18} ⚠️ {gpcw['error'][:70]}")
+        print(f"  {_ljust('gpcw（按期）', 18)} ⚠️ {gpcw['error'][:70]}")
     if _ONLY_RULE:
         pass
     elif etf.get("error"):
-        print(f"  {'etf（逐日）':<18} ⚠️ {etf['error'][:70]}")
+        print(f"  {_ljust('etf（逐日）', 18)} ⚠️ {etf['error'][:70]}")
     elif etf.get("skipped"):
-        print(f"  {'etf（逐日）':<18} – {etf['skipped']}")
+        print(f"  {_ljust('etf（逐日）', 18)} – {etf['skipped']}")
     else:
         flag = "✓" if not etf.get("missing_total") else "✗"
-        print(f"  {'etf（逐日）':<18} {flag} since {etf.get('since') or '-'} / "
+        print(f"  {_ljust('etf（逐日）', 18)} {flag} since {etf.get('since') or '-'} / "
               f"判 {etf.get('judged_days', 0)} 天 / 查 {etf.get('codes_checked', 0)} 个"
               f" / 缺 {etf.get('missing_total', 0)} 个"
               + ("（**已截断**）" if etf.get("truncated") else ""))
     if _ONLY_RULE:
         pass
     elif bp.get("error"):
-        print(f"  {'板块双向 RW-1d':<18} ⚠️ {bp['error'][:70]}")
+        print(f"  {_ljust('板块双向 RW-1d', 18)} ⚠️ {bp['error'][:70]}")
     elif bp.get("skipped"):
-        print(f"  {'板块双向 RW-1d':<18} – {bp['skipped']}")
+        print(f"  {_ljust('板块双向 RW-1d', 18)} – {bp['skipped']}")
     else:
         flag = "✓" if not (bp.get("raw_only") or bp.get("lake_only")) else "✗"
         _extra = ""
@@ -2279,15 +2281,15 @@ def main(argv: list[str]) -> int:
         elif bp.get("lake_only"):
             _extra = " ⇒ **lake 有、原始层没有**：" + str(
                 [(b, f"原{r}", f"湖{l}") for b, r, l in bp["lake_only"]])
-        print(f"  {'板块双向 RW-1d':<18} {flag} {bp.get('day')}：原始层板块 {bp.get('raw')} "
+        print(f"  {_ljust('板块双向 RW-1d', 18)} {flag} {bp.get('day')}：原始层板块 {bp.get('raw')} "
               f"/ lake 板块 {bp.get('lake')}{_extra}")
     if _ONLY_RULE:
         pass
     elif rbi.get("error"):
-        print(f"  {'重建输入 RW-5':<18} ⚠️ {rbi['error'][:70]}")
+        print(f"  {_ljust('重建输入 RW-5', 18)} ⚠️ {rbi['error'][:70]}")
     else:
         _e5h = rbi.get("errors") or []
-        print(f"  {'重建输入 RW-5':<18} {'✗' if _e5h else '✓'} 中证调样公告："
+        print(f"  {_ljust('重建输入 RW-5', 18)} {'✗' if _e5h else '✓'} 中证调样公告："
               + (f"**{len(_e5h)} 处份数差**（详情/附件/锚点）" if _e5h
                  else "详情/附件/锚点 三族：本地份数 ≤ 原始层份数")
               + (f"；例：{_e5h[0][:90]}" if _e5h else ""))
@@ -2301,7 +2303,7 @@ def main(argv: list[str]) -> int:
             mark = "✓" if (lag is None or lag <= FRESH_TOL_DAYS) else "⚠"
         # ⚠️ 从 2026-10-23 起这里的"原始层"= **最近一个有真数据的日**（读应答体，不看目录在不在），
         #    取证跟着打出来，读的人才不会把"空壳目录"当成数据日。
-        print(f"  {name:<18} {mark} 新鲜度：原始层 {v['raw_last'] or '-'} / "
+        print(f"  {_ljust(name, 18)} {mark} 新鲜度：原始层 {v['raw_last'] or '-'} / "
               f"lake {v['lake_last'] or '-'}"
               + (f"（落后 {lag} 天）" if lag is not None else "")
               + (f"｜取证 {v['raw_note']}" if v.get("raw_note") else "")

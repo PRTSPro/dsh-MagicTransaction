@@ -63,13 +63,18 @@ import sys
 import threading
 import time
 import traceback
-import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCHEMA = 1                                  # 契约版本（Rust adata_log::SCHEMA 必须同值 -> 门禁 L6）
 ROOT = Path(r"E:\A-data")
 DEFAULT_DIR = ROOT / "logs"
+# 显示宽度：唯一实现 = `scripts/v2/宽度.py`（DEF-20261110-67）。
+# 按**文件位置**入 path（不依赖调用方有没有 insert；本模块被 apps 各处 import）
+_SV2 = Path(__file__).resolve().parent
+if str(_SV2) not in sys.path:
+    sys.path.insert(0, str(_SV2))
+from 宽度 import disp_width as _disp_width                                  # noqa: E402
 CST = timezone(timedelta(hours=8))
 LEVELS = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40, "CRITICAL": 50}
 REQUIRED_FIELDS = ("schema", "ts", "level", "logger", "event", "msg", "run_id", "pid", "seq")
@@ -2688,8 +2693,8 @@ def prune(keep_days: int = DEFAULT_KEEP_DAYS, total_gb: float = DEFAULT_TOTAL_GB
 
 # ---------------------------------------------------------------- 显示宽度 / 表格
 def _w(s) -> int:
-    """显示宽度（中文/全角算 2）—— 硬性约定 3：不能用 len() 补位。"""
-    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in str(s))
+    """显示宽度（薄壳 → `宽度.disp_width`）—— 硬性约定 3：不能用 len() 补位。"""
+    return _disp_width(str(s))
 
 
 def _pad(s, width: int, right: bool = False) -> str:
