@@ -225,6 +225,24 @@ window.__ModuleLoader__.load({
 .adc-livecathead{display:flex;align-items:center;gap:8px;margin-bottom:6px}
 .adc-livecat .adc-canvasgrid{margin:0 0 6px}
 .adc-livecat .adc-cmp-table{width:100%;margin-bottom:4px}
+/* 最近一轮目标：**响应式多列网格**（宽屏 4 列 / 窄屏 2 列）—— 老板 2026-11-06：
+   「一列一长串不方便查看」⇒ 每格 SYMBOL + 权重 一行，一眼扫完。 */
+.adc-targetgrid{display:grid;gap:2px 10px;margin:6px 0 4px;
+  grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}
+@media (max-width:760px){.adc-targetgrid{grid-template-columns:repeat(auto-fill,minmax(200px,1fr))}}
+.adc-targetcell{display:flex;justify-content:space-between;align-items:baseline;gap:10px;
+  padding:3px 8px;border-radius:6px;font-size:12px;
+  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.06))}
+.adc-targetsym{font-family:ui-monospace,Consolas,monospace}
+.adc-targetw{font-variant-numeric:tabular-nums}
+/* 信号流「有信号」行：左侧色条 + 轻背景（老板 2026-11-06：滚列表要一眼看到哪几轮真出了信号） */
+.adc-has-signal{background:rgba(16,185,129,.10);box-shadow:inset 3px 0 0 rgba(16,185,129,.75)}
+.adc-has-signal:hover{background:rgba(16,185,129,.16)}
+.adc-signal-yes{color:#0a7f43;font-weight:600;white-space:nowrap}
+.adc-signal-none{color:var(--dsw-alias-label-caption,#8b949e);white-space:nowrap}
+/* 信号流 8 列：窄屏横向滚动，不压列不串列 */
+.adc-tablewrap{overflow-x:auto;max-width:100%}
+.adc-tablewrap > table{min-width:820px}
 .adc-chip.ok{color:#0a7f43;background:rgba(16,185,129,.14);border-color:rgba(16,185,129,.35)}
 .adc-chip.bad{color:#c0392b;background:rgba(239,68,68,.14);border-color:rgba(239,68,68,.36)}
 .adc-body{flex:1 1 auto;min-height:0;display:grid;
@@ -319,6 +337,8 @@ window.__ModuleLoader__.load({
 .adc-sections .adc-btn{border-color:transparent}
 .adc-sections .adc-btn[aria-pressed="true"]{background:var(--dsw-alias-interactive-bg-active,rgba(59,130,246,.16));
   border-color:var(--dsw-alias-brand-primary,#3b82f6)}
+/* 实盘三个界面（加密 / A股 / 期货）的市场切换条 */
+.adc-tabs{display:flex;gap:6px;padding:8px 14px 2px;align-items:center;flex-wrap:wrap}
 .adc-section{flex:1 1 auto;min-height:0;overflow:auto;padding:0 0 14px}
 .adc-section .adc-head{padding-left:0;padding-right:0;border-bottom:0}
 .adc-section .adc-canvasgrid,.adc-section .adc-cmp-table,.adc-section .adc-card,.adc-section .adc-banner,
@@ -1336,203 +1356,356 @@ window.__ModuleLoader__.load({
     }
 
     /** 实盘：只读台账/持仓/操作单。🔴 信号=建议 · 持仓=事实 · 不自动下单 —— 页面上没有下单/改台账入口。 */
-    function LiveSection({ t }) {
-      const [overview, setOverview] = useState(null)
+    /**
+     * 实盘 = **本机信号监测**（老板 2026-11-06 改方向：「不是一个账本台账，而是实盘信号监测」）。
+     *
+     * 三个界面：**加密（默认，完整版）/ A 股（骨架）/ 期货（占位）**。
+     * 🔴 只产出信号：EXEC 恒 off、不读账户（本机无 key）、不下单、不写事实表；
+     *    隔离根 `_state\console_monitor\<market>`（独立锁 / 独立 bars_cache / 独立 jsonl），与生产 state 零共享。
+     */
+    function LiveMonitorSection({ t }) {
+      const [market, setMarket] = useState('crypto')
+      const [status, setStatus] = useState(null)
+      const [strategies, setStrategies] = useState(null)
+      const [strategy, setStrategy] = useState('')
+      const [engine, setEngine] = useState('magic')
+      const [intervalSec, setIntervalSec] = useState(300)
       const [error, setError] = useState(null)
-      const [picked, setPicked] = useState(null)
-      const [report, setReport] = useState(null)
-      const [reportError, setReportError] = useState(null)
+      const [busy, setBusy] = useState(null)
+      const [pickedRound, setPickedRound] = useState(null)
+      const [notice, setNotice] = useState(null)
 
-      useEffect(() => {
+      const refresh = useCallback(() => {
         let alive = true
-        apiGet('/live').then((data) => { if (alive) setOverview(data) }).catch((err) => { if (alive) setError(String(err.message || err)) })
+        apiGet('/monitor/status?market=' + market + '&limit=60')
+          .then((data) => { if (alive) { setStatus(data); setError(null) } })
+          .catch((err) => { if (alive) setError(String(err.message || err)) })
+        apiGet('/monitor/strategies?market=' + market)
+          .then((data) => { if (alive) setStrategies(data) })
+          .catch(() => { if (alive) setStrategies(null) })
         return () => { alive = false }
-      }, [])
+      }, [market])
 
+      useEffect(() => { const stop = refresh(); const id = setInterval(refresh, 10000); return () => { clearInterval(id); stop() } }, [refresh])
+
+      /* 换市场：清掉上一市场的选择/错误（策略名在两个市场不通用） */
       useEffect(() => {
-        if (picked === null) return undefined
-        let alive = true
-        setReport(null)
-        setReportError(null)
-        apiGet('/live/report?strategy=' + encodeURIComponent(picked.strategy) + '&date=' + encodeURIComponent(picked.date))
-          .then((data) => { if (alive) setReport(data) })
-          .catch((err) => { if (alive) setReportError(String(err.message || err)) })
-        return () => { alive = false }
-      }, [picked])
+        setStrategy('')
+        setPickedRound(null)
+        setError(null)
+        setNotice(null)
+        setEngine(market === 'ashare' ? 'live-signals' : 'magic')
+      }, [market])
 
-      if (error !== null) return h('div', { className: 'adc-col' }, h('div', { className: 'adc-banner bad' }, error))
-      if (overview === null) return h('div', { className: 'adc-empty' }, t('loading'))
+      const list = strategies?.strategies ?? []
+      const first = list.length > 0 ? list[0].name : ''
+      const effectiveStrategy = strategy !== '' ? strategy : first
 
-      const runs = overview.runs ?? []
-      const positions = overview.positions ?? {}
-      const s = report?.summary ?? null
-
-      /**
-       * 实盘按类别分块（老板 2026-11-06：「实盘按类别分开，A股与ETF，加密，期货」）。
-       * 分类规则**只按名字**，且规则写在页面上，不猜：
-       *   `fut*` → 期货　`crypto*` → 加密　`b2_*`/`etf_*`/`csi*` → A股与ETF
-       *   其余 → 仍放 A股与ETF，但行上标「域名未知」（拿不准就标出来，不自己编归属）。
-       */
-      const classifyLive = (name) => {
-        const n = String(name ?? '')
-        if (/^fut/i.test(n)) return { id: 'fut', unknown: false }
-        if (/^crypto/i.test(n)) return { id: 'crypto', unknown: false }
-        if (/^(b2_|etf_|csi)/i.test(n)) return { id: 'ashare', unknown: false }
-        return { id: 'ashare', unknown: true }
-      }
-      const CATEGORIES = [
-        { id: 'ashare', label: 'A 股与 ETF', empty: '暂无 A 股 / ETF 策略或账户' },
-        { id: 'crypto', label: '加密', empty: '暂无加密策略或账户' },
-        { id: 'fut', label: '期货', empty: '暂无期货策略（期货域还没有策略，按老板原话「可以不做，或留空」——这块保留占位）' },
-      ]
-      const grouped = { ashare: { runs: [], strategies: [] }, crypto: { runs: [], strategies: [] }, fut: { runs: [], strategies: [] } }
-      for (const row of runs) {
-        const cls = classifyLive(row.strategy)
-        grouped[cls.id].runs.push({ ...row, _unknown: cls.unknown })
-      }
-      for (const name of overview.strategies ?? []) {
-        const cls = classifyLive(name)
-        grouped[cls.id].strategies.push({ name, _unknown: cls.unknown })
+      const act = (kind) => {
+        setBusy(kind)
+        setNotice(null)
+        const body = { market, strategy: effectiveStrategy, engine, interval: intervalSec }
+        const path = kind === 'once' ? '/monitor/once' : (kind === 'start' ? '/monitor/start' : '/monitor/stop')
+        const payload = kind === 'stop' ? { market } : body
+        fetch(API + path, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        }).then((r) => r.json().then((json) => ({ ok: r.ok, json })))
+          .then(({ ok, json }) => {
+            if (json.ok === true) {
+              setNotice(kind === 'once'
+                ? '跑完一轮：' + (json.record ? (json.record.bar + ' · 目标 ' + Object.keys(json.record.targets ?? {}).length + ' 只 · ' + json.record.ms + 'ms') : '')
+                : (kind === 'start' ? '已启动监测（pid ' + json.pid + '，每 ' + json.interval + 's）' : '已停止（pid ' + json.pid + '，残留进程=' + String(json.aliveAfter) + '）'))
+              setError(null)
+            } else {
+              setError(String(json.message || json.error || ('HTTP ' + String(ok))))
+            }
+            refresh()
+          })
+          .catch((err) => setError(String(err.message || err)))
+          .finally(() => setBusy(null))
       }
 
-      const runTable = (rows, catId) => h('table', {
-        className: 'adc-cmp-table', key: 'runs-' + catId, 'data-table': 'live-runs', 'data-category': catId,
-      }, [
-        h('thead', { key: 'h' }, h('tr', { key: 'r' }, [
-          h('th', { key: 'c0' }, '策略'),
-          h('th', { key: 'c1' }, '日期'),
-          h('th', { key: 'c2' }, '判定'),
-          h('th', { key: 'c3' }, '候选'),
-          h('th', { key: 'c4' }, '退出建议'),
-          h('th', { key: 'c5' }, '拦截'),
-          h('th', { key: 'c6' }, '持仓'),
-          h('th', { key: 'c7' }, '秒'),
-        ])),
-        h('tbody', { key: 'b' }, rows.map((row) => h('tr', {
-          key: row.strategy + row.date,
-          'data-live-run': row.strategy + '@' + row.date,
-          'data-unknown-domain': row._unknown ? 'true' : undefined,
-          onClick: () => setPicked({ strategy: row.strategy, date: row.date }),
-          style: { cursor: 'pointer' },
-          className: picked !== null && picked.strategy === row.strategy && picked.date === row.date ? 'changed' : '',
-        }, [
-          h('td', { key: 's' }, [
-            h('span', { key: 'n' }, row.strategy),
-            row._unknown
-              ? h('span', { className: 'adc-chip unknown', key: 'u', style: { marginLeft: '4px' } }, '域名未知')
-              : null,
-          ]),
-          h('td', { key: 'd' }, row.date),
-          h('td', { key: 'v', className: row.verdict === 'ok' ? '' : 'adc-neg' }, row.verdict),
-          h('td', { key: 'c' }, String(row.summary?.candidates ?? '—')),
-          h('td', { key: 'e' }, String(row.summary?.exit_suggests ?? '—')),
-          h('td', { key: 'b' }, String(row.summary?.blocks ?? '—')),
-          h('td', { key: 'p' }, String(row.summary?.positions ?? '—')),
-          h('td', { key: 't' }, String(row.seconds ?? '—')),
-        ]))),
+      const last = status?.lastRound ?? null
+      const rounds = status?.rounds ?? []
+      const why = last?.why ?? null
+      const targets = last?.targets ?? {}
+      /* 目标列表：**只保留真正有目标的标的**（|w|>1e-12）——老板 2026-11-06：
+         「这个应该就是展现有目标的标的，一列一长串不方便查看」。全 0 时给明确空态，不铺一屏 0。 */
+      const targetRows = Object.keys(targets)
+        .map((sym) => ({ sym, w: Number(targets[sym]) }))
+        .filter((row) => Number.isFinite(row.w) && Math.abs(row.w) > 1e-12)
+        .sort((a, b) => Math.abs(b.w) - Math.abs(a.w))
+      const blocked = last?.blocked ?? []
+
+      const marketTabs = h('div', { className: 'adc-tabs', key: 'mt', 'data-live-market-tabs': 'true' },
+        [['crypto', '加密'], ['ashare', 'A 股'], ['fut', '期货']].map(([id, label]) => h('button', {
+          type: 'button',
+          key: id,
+          className: 'adc-btn' + (market === id ? ' on' : ''),
+          'data-live-market-tab': id,
+          'aria-pressed': market === id ? 'true' : 'false',
+          onClick: () => setMarket(id),
+        }, label + (id === 'crypto' ? '（默认）' : ''))))
+
+      const rule = h('div', { className: 'adc-banner warn', key: 'rule', 'data-role': 'live-rule' }, [
+        h('div', { key: 'a' }, '🔴 本机信号监测：只产出信号 · 不读账户 · 不下单 · 不写事实表'),
+        h('div', { className: 'adc-note', key: 'b' },
+          'EXEC 恒 off；隔离根与生产 state（容器 /srv/adata、本机 apps\\live\\data）零共享。台账/持仓仍是事实，但不在本页改动。'),
       ])
 
-      const categoryBlock = (cat) => {
-        const bucket = grouped[cat.id]
-        const total = bucket.runs.length + bucket.strategies.length
-        return h('div', {
-          className: 'adc-livecat',
-          key: 'cat-' + cat.id,
-          'data-live-category': cat.id,
-          'data-live-category-count': String(bucket.strategies.length),
-        }, [
-          h('div', { className: 'adc-livecathead', key: 'h' }, [
-            h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, cat.label),
-            h('span', { className: 'adc-chip ' + (total === 0 ? 'unknown' : 'ok'), key: 'c' },
-              bucket.strategies.length + ' 个策略/账户 · ' + bucket.runs.length + ' 条运行'),
-          ]),
-          total === 0
-            ? h('div', { className: 'adc-empty', key: 'e', 'data-live-empty': cat.id }, cat.empty)
-            : h('div', { key: 'body' }, [
-              bucket.strategies.length > 0
-                ? h('div', { className: 'adc-canvasgrid', key: 'pos' }, bucket.strategies.map((item) => {
-                  const p = positions[item.name] ?? {}
-                  return h('div', { className: 'adc-canvasitem', key: item.name, 'data-live-position': item.name }, [
-                    h('div', { className: 'adc-canvasname', key: 'n' }, [
-                      h('span', { key: 'a' }, item.name),
-                      item._unknown
-                        ? h('span', { className: 'adc-chip unknown', key: 'u' }, '域名未知')
-                        : null,
-                      h('span', { className: 'adc-chip ' + (p.ok ? 'ok' : 'bad'), key: 'b' }, p.ok ? '持仓可读' : 'CLI 拒绝'),
-                    ]),
-                    p.ok
-                      ? h('div', { className: 'adc-kv', key: 'k' }, [
-                        h('span', { key: 'l1' }, '现金'), h('b', { key: 'v1' }, fmtMoney(p.cash)),
-                        h('span', { key: 'l2' }, '持仓数'), h('b', { key: 'v2' }, String(p.positions?.length ?? 0)),
-                      ])
-                      : h('div', { className: 'adc-note', key: 'e', title: p.error?.message ?? '' },
-                        String(p.error?.message ?? '读不到').slice(0, 220)),
-                  ])
-                }))
-                : null,
-              bucket.runs.length > 0 ? runTable(bucket.runs, cat.id) : null,
-            ]),
+      if (market === 'fut') {
+        return h('div', { className: 'adc-section', 'data-section': 'live', 'data-live-market': 'fut' }, [
+          rule,
+          marketTabs,
+          h('div', { className: 'adc-empty', key: 'ph', 'data-live-placeholder': 'fut' },
+            '暂无期货实盘（占位）—— 期货域还没有上线策略，按老板口径「可以不做，或留空」。'),
         ])
       }
 
-      return h('div', { className: 'adc-section', 'data-section': 'live' }, [
-        h('div', { className: 'adc-banner warn', key: 'rule', 'data-role': 'live-rule' },
-          h('div', null, '🔴 信号=建议 · 持仓=事实 · 不自动下单'),
-          h('div', { className: 'adc-note' }, '本页只读：不提供下单、不改台账、不动持仓。台账口径以 apps\\live 为准。')),
-        h('div', { className: 'adc-head', key: 'head' }, [
-          h('span', { className: 'adc-title', key: 't' }, '实盘台账'),
-          h('span', { className: 'adc-sub', key: 's' },
-            runs.length + ' 条运行记录 · ' + (overview.strategies ?? []).length + ' 个策略/账户 · python -m live logs/positions/report --json'),
-          h('span', { className: 'adc-spacer', key: 'sp' }),
-          h('span', { className: 'adc-note', key: 'c' }, overview.cached ? '缓存' : '刚取'),
+      const selector = h('div', { className: 'adc-livecat', key: 'sel', 'data-monitor-selector': market }, [
+        h('div', { className: 'adc-livecathead', key: 'h' }, [
+          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '选择要监测的策略'),
+          h('span', { className: 'adc-note', key: 'n' }, '策略 ' + String(list.length) + ' 个 · 引擎 ' + ((status?.engines ?? []).join(' / ') || '—')),
         ]),
-        h('div', { className: 'adc-note', key: 'clsrule', 'data-role': 'live-classify-rule', style: { margin: '0 14px 8px' } },
-          '分类规则（只按名字，不猜归属）：`fut*` → 期货　`crypto*` → 加密　`b2_*` / `etf_*` / `csi*` → A股与ETF　其余 → A股与ETF 并标「域名未知」。'),
-        ...CATEGORIES.map(categoryBlock),
-        picked !== null
-          ? h('div', { className: 'adc-chart', key: 'detail', 'data-role': 'live-report' }, [
-            h('div', { className: 'adc-charthead', key: 'h' },
-              '操作单 · ' + picked.strategy + ' · ' + picked.date + (report?.mode ? '（' + report.mode + '）' : '')),
-            reportError !== null
-              ? h('div', { className: 'adc-banner bad', key: 'e' }, reportError)
-              : report === null
-                ? h('div', { className: 'adc-empty', key: 'l' }, t('loading'))
-                : h('div', { key: 'body' }, [
-                  h('div', { className: 'adc-metrics', key: 'm' }, [
-                    ['守门', s?.gate?.ok === true ? '通过' : '不通过'],
-                    ['候选', String((s?.candidates ?? []).length)],
-                    ['目标持仓', String((s?.targetHold ?? []).length)],
-                    ['计划退出', String((s?.plannedExits ?? []).length)],
-                    ['卖出建议', String((s?.suggestions?.sells ?? []).length)],
-                    ['拦截', String((s?.suggestions?.blocks ?? []).length)],
-                  ].map(([label, value]) => h('div', { className: 'adc-metric', key: label }, [
-                    h('div', { className: 'adc-mlabel', key: 'l' }, label),
-                    h('div', { className: 'adc-mval', key: 'v' }, value),
-                  ]))),
-                  h('div', { className: 'adc-kv', key: 'k' }, [
-                    h('span', { key: 'l1' }, '生成时间'), h('b', { key: 'v1' }, s?.generatedAt ?? '—'),
-                    h('span', { key: 'l2' }, '策略 sha'), h('b', { key: 'v2' }, String(s?.strategySha ?? '').slice(0, 12)),
-                    h('span', { key: 'l3' }, '操作单'), h('b', { key: 'v3' }, report.markdownPath ?? '—'),
-                  ]),
-                  (s?.positions ?? []).length > 0
-                    ? h('table', { className: 'adc-cmp-table', key: 'pos' }, [
-                      h('thead', { key: 'h' }, h('tr', { key: 'r' }, [
-                        h('th', { key: 'c0' }, '代码'), h('th', { key: 'c1' }, '数量'),
-                        h('th', { key: 'c2' }, '成本'), h('th', { key: 'c3' }, '现价'),
-                      ])),
-                      h('tbody', { key: 'b' }, (s.positions ?? []).slice(0, 30).map((p, i) => h('tr', { key: i }, [
-                        h('td', { key: 'c' }, String(p.code ?? p.ts_code ?? '—')),
-                        h('td', { key: 'q' }, String(p.qty ?? p.quantity ?? '—')),
-                        h('td', { key: 'b' }, String(p.cost ?? p.avg_cost ?? '—')),
-                        h('td', { key: 'p' }, String(p.price ?? p.last ?? '—')),
-                      ]))),
-                    ])
-                    : h('div', { className: 'adc-note', key: 'nopos' }, '该日无持仓（positions=[]）'),
-                  h('div', { className: 'adc-note', key: 'sha' },
-                    '口径：信号=建议、持仓=事实、不自动下单。此面板只是把 `python -m live report` 的 JSON 读出来展示。'),
-                ]),
-          ])
-          : h('div', { className: 'adc-note', key: 'pick' }, '点上面任意一行看那天的操作单（候选 / 退出建议 / 持仓 / 守门）'),
+        h('div', { className: 'adc-tools', key: 'row' }, [
+          h('select', {
+            key: 's', className: 'adc-input', style: { maxWidth: '320px' },
+            'data-monitor-strategy': 'true',
+            value: effectiveStrategy,
+            onChange: (event) => setStrategy(event.target.value),
+          }, list.slice(0, 200).map((item) => h('option', { key: item.name, value: item.name }, item.name))),
+          market === 'crypto'
+            ? h('select', {
+              key: 'e', className: 'adc-input', style: { maxWidth: '140px' },
+              'data-monitor-engine': 'true',
+              value: engine,
+              onChange: (event) => setEngine(event.target.value),
+            }, ['magic', 'intraday'].map((name) => h('option', { key: name, value: name }, name)))
+            : null,
+          h('select', {
+            key: 'i', className: 'adc-input', style: { maxWidth: '120px' },
+            'data-monitor-interval': 'true',
+            value: String(intervalSec),
+            onChange: (event) => setIntervalSec(Number(event.target.value)),
+          }, [60, 300, 900, 1800].map((sec) => h('option', { key: sec, value: String(sec) }, sec + 's'))),
+          h('button', {
+            type: 'button', className: 'adc-btn', key: 'start', 'data-monitor-start': 'true',
+            disabled: busy !== null || status?.running === true,
+            onClick: () => act('start'),
+          }, busy === 'start' ? '启动中…' : '启动监测'),
+          h('button', {
+            type: 'button', className: 'adc-btn', key: 'stop', 'data-monitor-stop': 'true',
+            disabled: busy !== null || status?.running !== true,
+            onClick: () => act('stop'),
+          }, busy === 'stop' ? '停止中…' : '停止'),
+          h('button', {
+            type: 'button', className: 'adc-btn', key: 'once', 'data-monitor-once': 'true',
+            disabled: busy !== null,
+            onClick: () => act('once'),
+          }, busy === 'once' ? '跑一轮中…（约 10~60s）' : '跑一轮'),
+        ]),
+        error !== null ? h('div', { className: 'adc-banner bad', key: 'err' }, error) : null,
+        notice !== null ? h('div', { className: 'adc-note', key: 'ok', 'data-monitor-notice': 'true' }, notice) : null,
+      ])
+
+      const statusBar = h('div', { className: 'adc-livecat', key: 'st', 'data-monitor-status': market, 'data-running': status?.running === true ? 'true' : 'false' }, [
+        h('div', { className: 'adc-livecathead', key: 'h' }, [
+          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '监测状态'),
+          h('span', { className: 'adc-chip ' + (status?.running === true ? 'ok' : 'unknown'), key: 'r', 'data-monitor-running': 'true' },
+            status?.running === true ? '在跑（pid ' + String(status.pid) + '）' : '未运行'),
+          h('span', { className: 'adc-note', key: 'n' },
+            '引擎 ' + String(last?.engine ?? (market === 'ashare' ? 'live-signals' : 'magic'))
+            + ' · 节奏 ' + String(status?.status?.interval ?? '—') + 's'
+            + ' · 上次 bar ' + String(last?.bar ?? '—')
+            + ' · ' + (last === null ? '尚无轮次'
+              : (last.computed === true || (last.computed === undefined && last.ok === true
+                && (last.code === null || last.code === undefined))
+                ? '已计算' : '未计算（' + String(last.code ?? 'NOT_COMPUTED') + '）'))
+            + ' · rc ' + String(last?.rc ?? '—') + ' / ' + String(last?.ms ?? '—') + 'ms'),
+        ]),
+        h('div', { className: 'adc-kv', key: 'kv' }, [
+          h('span', { key: 'l1' }, '隔离目录'), h('b', { key: 'v1', style: { fontFamily: 'ui-monospace, monospace', fontSize: '11px' } }, String(status?.paths?.root ?? '—')),
+          h('span', { key: 'l2' }, 'state'), h('b', { key: 'v2', style: { fontFamily: 'ui-monospace, monospace', fontSize: '11px' } }, String(status?.paths?.stateDir ?? '—')),
+          h('span', { key: 'l3' }, '落盘'), h('b', { key: 'v3' }, String(status?.roundsTotal ?? 0) + ' 轮 · monitor.jsonl ' + String(status?.jsonlBytes ?? 0) + ' B'),
+        ]),
+        (status?.files ?? []).length > 0
+          ? h('div', { className: 'adc-note', key: 'files', 'data-monitor-files': 'true' },
+            '目录内容：' + status.files.map((f) => f.name + (f.dir ? '/' : ' (' + f.size + 'B)')).join(' · '))
+          : null,
+      ])
+
+      const whyBlock = why === null ? null : h('div', { className: 'adc-livecat', key: 'why', 'data-monitor-why': 'true' }, [
+        h('div', { className: 'adc-livecathead', key: 'h' }, [
+          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '为什么没触发'),
+        ]),
+        h('div', { className: 'adc-note', key: 's', 'data-monitor-why-summary': 'true' }, String(why.summary ?? '')),
+        why.closest === null
+          ? h('div', { className: 'adc-note', key: 'c', 'data-monitor-why-closest': 'none' }, String(why.closest_why ?? '该策略未暴露触发距离'))
+          : h('table', { className: 'adc-cmp-table', key: 'c', 'data-monitor-why-closest': 'table' }, [
+            h('thead', { key: 'th' }, h('tr', { key: 'r' }, [
+              h('th', { key: 'a' }, '标的'), h('th', { key: 'b' }, 'prio'), h('th', { key: 'c' }, 'weight'), h('th', { key: 'd' }, 'signal'),
+            ])),
+            h('tbody', { key: 'tb' }, why.closest.map((row) => h('tr', { key: row.symbol }, [
+              h('td', { key: 'a' }, row.symbol), h('td', { key: 'b' }, String(row.prio)),
+              h('td', { key: 'c' }, String(row.weight)), h('td', { key: 'd' }, String(row.signal)),
+            ]))),
+          ]),
+        why.basis !== null && why.basis !== undefined
+          ? h('div', { className: 'adc-note', key: 'b' }, String(why.basis))
+          : null,
+        Object.keys(why.params ?? {}).length > 0
+          ? h('div', { className: 'adc-note', key: 'p', 'data-monitor-why-params': 'true' },
+            '策略参数（阈值来源，原样）：' + Object.keys(why.params).map((k) => k + '=' + JSON.stringify(why.params[k])).join(' · '))
+          : null,
+      ])
+
+      const flow = h('div', { className: 'adc-livecat', key: 'flow', 'data-monitor-flow': market }, [
+        h('div', { className: 'adc-livecathead', key: 'h' }, [
+          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '信号流'),
+          h('span', { className: 'adc-note', key: 'n' },
+            '最近 ' + String(rounds.length) + ' 轮（点一行看该轮完整 JSON）'),
+          h('span', { className: 'adc-spacer', key: 'sp' }),
+          h('span', { className: 'adc-chip ok', key: 'c1', 'data-monitor-count': 'computed' },
+            '已计算 ' + String(status?.counts?.computed ?? 0) + ' 轮'),
+          h('span', {
+            className: 'adc-chip ' + ((status?.counts?.notComputed ?? 0) > 0 ? 'bad' : 'unknown'),
+            key: 'c2', 'data-monitor-count': 'not-computed',
+          }, '未计算 ' + String(status?.counts?.notComputed ?? 0) + ' 轮'),
+        ]),
+        rounds.length === 0
+          ? h('div', { className: 'adc-empty', key: 'e' }, '还没有轮次 —— 点「跑一轮」或「启动监测」')
+          : h('div', { className: 'adc-tablewrap', key: 'tw', 'data-table-wrap': 'monitor-rounds' },
+            h('table', { className: 'adc-cmp-table', key: 'tb', 'data-table': 'monitor-rounds' }, [
+            h('thead', { key: 'th' }, h('tr', { key: 'r' }, [
+              h('th', { key: 'a' }, '时间'), h('th', { key: 'b' }, 'bar'), h('th', { key: 'e' }, '引擎'),
+              /* 「参与」= 参与计算的标的数（57）；老板曾把它误读成"信号数" ⇒ 改名 + 旁边单列「信号」 */
+              h('th', { key: 'c', title: '参与本轮计算的标的数（不是信号数）' }, '参与'),
+              h('th', { key: 's', title: '本轮真正有目标（非零权重）的标的数' }, '信号'),
+              h('th', { key: 'g' }, '是否已计算'),
+              h('th', { key: 'd' }, '原因码'), h('th', { key: 'f' }, '耗时'),
+            ])),
+            h('tbody', { key: 'b' }, rounds.slice().reverse().map((row, i) => {
+              /* 🔴 「算了但没信号」vs「根本没算」必须长得不一样（老板 2026-11-06 要求） */
+              const rowComputed = row.computed === true
+                || (row.computed === undefined && row.ok === true && (row.code === null || row.code === undefined))
+              const code = row.code ?? (rowComputed ? null : 'NOT_COMPUTED')
+              /* 「参与」与「信号」**直接读引擎给的现成字段**（`why.n_symbols` / `why.n_nonzero`），不另算口径；
+                 老记录没有 why 时退回 targets 的长度（同样不是新口径）。 */
+              const tgt = row.targets ?? {}
+              const nPart = Number(row.why?.n_symbols ?? Object.keys(tgt).length)
+              const nNonzero = Number(row.why?.n_nonzero
+                ?? Object.values(tgt).filter((w) => Math.abs(Number(w)) > 1e-12).length)
+              const maxW = Object.values(tgt).reduce((acc, w) => {
+                const v = Math.abs(Number(w))
+                return Number.isFinite(v) && v > acc ? v : acc
+              }, 0)
+              const hasSignal = rowComputed && nNonzero > 0
+              return h('tr', {
+                key: String(row.ts_ms ?? i) + i,
+                'data-monitor-round': String(row.ts_ms ?? i),
+                'data-round-computed': rowComputed ? 'true' : 'false',
+                'data-round-code': code ?? '',
+                'data-round-ok': row.ok === true ? 'true' : 'false',
+                'data-round-signal': hasSignal ? 'true' : 'false',
+                'data-round-nonzero': String(rowComputed ? nNonzero : ''),
+                'data-round-participating': String(rowComputed ? nPart : ''),
+                onClick: () => setPickedRound(row),
+                style: { cursor: 'pointer' },
+                className: (pickedRound !== null && pickedRound.ts_ms === row.ts_ms ? 'changed ' : '')
+                  + (hasSignal ? 'adc-has-signal ' : '')
+                  + (rowComputed ? '' : 'adc-neg'),
+              }, [
+                h('td', { key: 'a' }, String(row.ts ?? '—')),
+                h('td', { key: 'b' }, String(row.bar ?? '—')),
+                h('td', { key: 'e' }, String(row.engine ?? '—')),
+                h('td', { key: 'c', 'data-round-participating-cell': rowComputed ? 'true' : 'false' },
+                  rowComputed ? String(nPart) : '—'),
+                h('td', {
+                  key: 's',
+                  'data-round-signal-cell': rowComputed ? (hasSignal ? 'yes' : 'none') : 'na',
+                  className: hasSignal ? 'adc-signal-yes' : (rowComputed ? 'adc-signal-none' : ''),
+                }, hasSignal
+                  ? h('span', null, [
+                    h('b', { key: 'n' }, '● ' + String(nNonzero) + ' 只'),
+                    h('span', { className: 'adc-note', key: 'm' }, ' 最大 +' + maxW.toFixed(4)),
+                  ])
+                  : (rowComputed ? '0 只' : '—')),
+                h('td', { key: 'g', 'data-round-computed-cell': rowComputed ? 'true' : 'false' },
+                  rowComputed
+                    ? '✓ 已计算'
+                    : '✗ 未计算（' + String(row.reason ?? code ?? '原因未给').slice(0, 40) + '）'),
+                h('td', { key: 'd' }, code === null ? '—' : String(code)),
+                h('td', { key: 'f' }, String(row.ms ?? '—') + 'ms'),
+              ])
+            })),
+            ])),
+        pickedRound === null
+          ? null
+          : h('div', { className: 'adc-note', key: 'json', 'data-monitor-round-json': String(pickedRound.ts_ms ?? '') },
+            JSON.stringify(pickedRound, null, 1).slice(0, 4000)),
+      ])
+
+      const lastComputed = last !== null && (last.computed === true
+        || (last.computed === undefined && last.ok === true && (last.code === null || last.code === undefined)))
+      const targetBlock = h('div', { className: 'adc-livecat', key: 'tg', 'data-monitor-targets': market, 'data-last-computed': lastComputed ? 'true' : 'false' }, [
+        h('div', { className: 'adc-livecathead', key: 'h' }, [
+          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '最近一轮目标'),
+          lastComputed
+            ? h('span', { className: 'adc-note', key: 'n' },
+              String(Object.keys(targets).length) + ' 只 · 非零 ' + String(targetRows.filter((r) => Math.abs(r.w) > 1e-12).length)
+              + ' · gross ' + String(last?.gross ?? '—'))
+            : h('span', { className: 'adc-chip bad', key: 'n', 'data-monitor-not-computed': 'true' },
+              '未计算（' + String(last?.code ?? 'NOT_COMPUTED') + '）'),
+        ]),
+        lastComputed ? null : h('div', { className: 'adc-banner bad', key: 'nc' },
+          '本轮**未计算**：' + String(last?.reason ?? '原因未给') + '　—— 这不是"算了但没信号"，是根本没算出目标。'),
+        blocked.length > 0
+          ? h('div', { className: 'adc-note', key: 'bl', 'data-monitor-blocked': 'true' },
+            '被挡：' + blocked.map((b) => b.code + (b.symbols && b.symbols.length ? '(' + b.symbols.join(',') + ')' : '')).join(' · '))
+          : null,
+        market === 'ashare'
+          ? (!lastComputed ? null : h('div', { key: 'sig' }, (last?.signals ?? []).length === 0
+            ? h('div', { className: 'adc-empty', key: 'e', 'data-ashare-signal-empty': 'true' }, '本轮无有效信号')
+            : h('table', { className: 'adc-cmp-table', key: 'tb', 'data-table': 'ashare-signals' }, [
+              h('thead', { key: 'th' }, h('tr', { key: 'r' }, [
+                h('th', { key: 'a' }, '标的'), h('th', { key: 'b' }, '类型'), h('th', { key: 'c' }, '当时建议'), h('th', { key: 'd' }, '状态'),
+              ])),
+              h('tbody', { key: 'b' }, (last.signals ?? []).map((row, i) => h('tr', { key: i, 'data-ashare-signal': String(row.ts_code) }, [
+                h('td', { key: 'a' }, String(row.ts_code)), h('td', { key: 'b' }, String(row.kind ?? '')),
+                h('td', { key: 'c' }, String(row.brief ?? '')), h('td', { key: 'd' }, String(row.status ?? '')),
+              ]))),
+            ])))
+          : (!lastComputed
+            ? null
+            : (targetRows.length === 0
+              ? h('div', { className: 'adc-empty', key: 'e', 'data-monitor-target-empty': 'true' },
+                '本轮 ' + String(Object.keys(targets).length) + ' 只全部为 0（无目标标的）· gross ' + String(last?.gross ?? '—'))
+              : h('div', { className: 'adc-targetgrid', key: 'grid', 'data-monitor-targetgrid': 'true' },
+                targetRows.map((row) => h('div', {
+                  className: 'adc-targetcell',
+                  key: row.sym,
+                  'data-monitor-target': row.sym,
+                  title: row.sym + ' = ' + String(row.w),
+                }, [
+                  h('span', { className: 'adc-targetsym', key: 's' }, row.sym),
+                  h('b', { className: 'adc-targetw', key: 'w' },
+                    (row.w >= 0 ? '+' : '') + row.w.toFixed(4)),
+                ]))))),
+      ])
+
+      /* 页面顺序（老板 2026-11-06 排版意见）：
+         状态 → **最近一轮目标（主位）** → 信号流（历史）→ 为什么没触发（沉底）。 */
+      return h('div', { className: 'adc-section', 'data-section': 'live', 'data-live-market': market }, [
+        rule,
+        marketTabs,
+        selector,
+        statusBar,
+        targetBlock,
+        flow,
+        whyBlock,
       ])
     }
 
@@ -1956,7 +2129,7 @@ window.__ModuleLoader__.load({
             ? h(HealthSection, { key: 'health', t })
             : section === 'gate'
               ? h(GateSection, { key: 'gate', t })
-              : h(LiveSection, { key: 'live', t }),
+              : h(LiveMonitorSection, { key: 'live', t }),
         section === 'strategy' && canvasOpen
           ? h(CanvasPanel, { key: 'canvas', canvas, onClose: () => setCanvasOpen(false), t })
           : null,

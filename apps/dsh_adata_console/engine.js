@@ -23,8 +23,10 @@
  * 所有数值字段返回 `null`（**绝不填 0 或旧值冒充绿**），前端显示「未验证」。
  */
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   renameSync,
@@ -1443,6 +1445,276 @@ export async function start(ctx, config = {}) {
 
   /* ------------------------------------------------------------ 路由 */
 
+  /* ------------------------------------ P3：本机信号监测（加密 / A股 / 期货） */
+
+  /**
+   * 隔离根（老板 2026-11-06：「在本机跑……像服务器端隔离出一个环境，但是只负责产出信号」）。
+   * 与 `apps\live_crypto\monitor.py` 共用同一默认值；三个市场各一个子目录 ⇒ 独立锁 / 独立 bars_cache / 独立 jsonl。
+   */
+  const monitorRoot = path.resolve(String(config.monitorRoot || process.env.ADATA_CONSOLE_MONITOR_ROOT
+    || path.join(repoRoot, '_state', 'console_monitor')))
+
+  /** 市场 → 引擎入口（`fut` 还没有策略，占位） */
+  const MONITOR_MARKETS = {
+    crypto: {
+      label: '加密',
+      module: 'live_crypto.monitor',
+      engines: ['magic', 'intraday'],
+      strategiesDir: path.join(appsDir, 'strategy', 'examples', 'crypto'),
+    },
+    ashare: {
+      label: 'A 股',
+      module: 'live.monitor',
+      engines: ['live-signals'],
+      strategiesDir: path.join(appsDir, 'strategy', 'examples', 'ashare'),
+    },
+    fut: { label: '期货', module: null, engines: [], strategiesDir: null, placeholder: '暂无期货实盘（占位）' },
+  }
+
+  /** 本进程启动的子进程（market → child）；停止时优先杀它，其次按 status.json 的 pid 杀。 */
+  const monitorProcs = new Map()
+
+  const monitorPaths = (market) => {
+    const root = path.join(monitorRoot, market)
+    return {
+      root,
+      stateDir: path.join(root, 'state'),
+      jsonl: path.join(root, 'monitor.jsonl'),
+      status: path.join(root, 'monitor_status.json'),
+      log: path.join(root, 'monitor.stdout.log'),
+    }
+  }
+
+  const normalizeMarket = (raw) => {
+    const key = String(raw ?? '').trim().toLowerCase()
+    return Object.prototype.hasOwnProperty.call(MONITOR_MARKETS, key) ? key : null
+  }
+
+  const readJsonFile = (file) => {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8'))
+    } catch {
+      return null
+    }
+  }
+
+  /** 读 monitor.jsonl 的**尾部** N 行（单行坏掉只跳过那一行，不改写）。 */
+  const readMonitorRounds = (market, limit) => {
+    const { jsonl } = monitorPaths(market)
+    let text = ''
+    try {
+      text = readFileSync(jsonl, 'utf8')
+    } catch {
+      return { rounds: [], total: 0, bytes: 0 }
+    }
+    const lines = text.split(/\r?\n/).filter((line) => line.trim() !== '')
+    const rounds = []
+    for (const line of lines.slice(-limit)) {
+      try {
+        rounds.push(JSON.parse(line))
+      } catch {
+        /* 坏行跳过 */
+      }
+    }
+    return { rounds, total: lines.length, bytes: Buffer.byteLength(text, 'utf8') }
+  }
+
+  const pidAlive = (pid) => {
+    if (!Number.isInteger(pid) || pid <= 0) return false
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch (error) {
+      return error?.code === 'EPERM'
+    }
+  }
+
+  /** 整树 kill（Windows：taskkill /T /F；python 子进程树必须整棵杀，否则留孤儿）。 */
+  const killTree = async (pid) => {
+    if (!Number.isInteger(pid) || pid <= 0) return { ok: false, reason: 'bad_pid' }
+    const r = await runCli('taskkill', ['/pid', String(pid), '/T', '/F'], { cwd: repoRoot, timeoutMs: 20_000 })
+    return { ok: true, rc: r.rc, stdout: r.stdout.trim(), stderr: r.stderr.trim() }
+  }
+
+  const monitorStatus = (market, limit) => {
+    const meta = MONITOR_MARKETS[market]
+    const paths = monitorPaths(market)
+    const status = readJsonFile(paths.status)
+    const { rounds, total, bytes } = readMonitorRounds(market, limit)
+    const child = monitorProcs.get(market)
+    const statusPid = Number(status?.pid ?? 0)
+    const pid = Number.isInteger(child?.pid) && child.pid > 0 ? child.pid : statusPid
+    const running = (child !== undefined && child.exitCode === null)
+      || (status?.running === true && pidAlive(statusPid))
+    const last = rounds.length > 0 ? rounds[rounds.length - 1] : null
+    /* 🔴 老板 2026-11-06：「ok 不许只看子进程 rc」——
+       `computed=true` 才叫"算过"（引擎内层 code 非空 = 没算，如 BARS_UNAVAILABLE / SEEDING）。
+       老记录没有 computed 字段时按「ok 且无 code」视为算过（只为向后兼容旧 jsonl 行）。 */
+    const isComputed = (row) => (row?.computed === true
+      || (row?.computed === undefined && row?.ok === true
+        && (row?.code === null || row?.code === undefined)))
+    const computedRounds = rounds.filter((row) => isComputed(row)).length
+    let files = []
+    try {
+      files = readdirSync(paths.root).map((name) => {
+        const full = path.join(paths.root, name)
+        const st = statSync(full)
+        return { name, size: st.size, mtime: st.mtime.toISOString(), dir: st.isDirectory() }
+      })
+    } catch {
+      files = []
+    }
+    return {
+      market,
+      label: meta.label,
+      placeholder: meta.placeholder ?? null,
+      engines: meta.engines,
+      running,
+      pid: pid > 0 ? pid : null,
+      ownedByThisProcess: child !== undefined,
+      status,
+      lastRound: last,
+      rounds,
+      roundsTotal: total,
+      counts: {
+        rounds: rounds.length,
+        computed: computedRounds,
+        notComputed: rounds.length - computedRounds,
+      },
+      lastComputed: isComputed(last),
+      jsonlBytes: bytes,
+      paths: { root: paths.root, stateDir: paths.stateDir, jsonl: paths.jsonl, status: paths.status, log: paths.log },
+      files,
+      note: '只产出信号：EXEC 恒 off、不读账户（本机无 key）、不写事实表、不下单；隔离根与生产 state 零共享',
+    }
+  }
+
+  const monitorStrategies = (market) => {
+    const meta = MONITOR_MARKETS[market]
+    if (meta.strategiesDir === null) return { market, dir: null, strategies: [] }
+    let names = []
+    try {
+      names = readdirSync(meta.strategiesDir).filter((name) => name.endsWith('.py') && !name.startsWith('_'))
+    } catch {
+      names = []
+    }
+    const strategies = names.map((name) => {
+      const full = path.join(meta.strategiesDir, name)
+      let mtime = null
+      try {
+        mtime = statSync(full).mtime.toISOString()
+      } catch {
+        mtime = null
+      }
+      return { name: name.replace(/\.py$/, ''), path: full, mtime }
+    }).sort((a, b) => String(b.mtime ?? '').localeCompare(String(a.mtime ?? '')))
+    return { market, dir: meta.strategiesDir, strategies }
+  }
+
+  const startMonitor = async (market, body) => {
+    const meta = MONITOR_MARKETS[market]
+    if (meta.module === null) {
+      return { ok: false, error: 'bad_args', message: `${meta.label}还没有实盘策略（占位，不启动监测）` }
+    }
+    const current = monitorStatus(market, 1)
+    if (current.running) {
+      return { ok: false, error: 'busy', message: `已有监测会话在跑（pid=${current.pid}）——先停止再启动` }
+    }
+    const strategy = String(body?.strategy ?? '').trim()
+    if (strategy === '') return { ok: false, error: 'bad_args', message: 'monitor/start 需要 strategy' }
+    const engine = String(body?.engine ?? meta.engines[0]).trim()
+    if (!meta.engines.includes(engine)) {
+      return { ok: false, error: 'bad_args', message: `engine 必须是 ${meta.engines.join(' | ')}` }
+    }
+    const interval = Number(body?.interval ?? 300)
+    if (!Number.isFinite(interval) || interval < 30) {
+      return { ok: false, error: 'bad_args', message: 'interval 必须 ≥ 30 秒' }
+    }
+    const paths = monitorPaths(market)
+    mkdirSync(paths.root, { recursive: true })
+    const args = ['-m', meta.module, '--strategy', strategy, '--interval', String(Math.round(interval)),
+      '--root', paths.root]
+    if (market === 'crypto') args.push('--engine', engine)
+    const out = openSync(paths.log, 'a')
+    let child
+    try {
+      child = spawn(pythonBin, args, {
+        cwd: appsDir,
+        windowsHide: true,
+        stdio: ['ignore', out, out],
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+      })
+    } catch (error) {
+      closeSync(out)
+      return { ok: false, error: 'spawn_failed', message: String(error) }
+    }
+    closeSync(out)
+    monitorProcs.set(market, child)
+    child.on('exit', () => { monitorProcs.delete(market) })
+    log('info', `监测启动 ${market} pid=${child.pid} ${strategy} ${engine} ${Math.round(interval)}s`)
+    return {
+      ok: true, started: true, pid: child.pid, market, strategy, engine,
+      interval: Math.round(interval), root: paths.root,
+    }
+  }
+
+  const stopMonitor = async (market) => {
+    const paths = monitorPaths(market)
+    const child = monitorProcs.get(market)
+    const status = readJsonFile(paths.status) ?? {}
+    const targetPid = Number.isInteger(child?.pid) && child.pid > 0 ? child.pid : Number(status.pid ?? 0)
+    if (!(targetPid > 0)) return { ok: true, stopped: false, reason: '没有在跑的监测会话' }
+    const killed = await killTree(targetPid)
+    monitorProcs.delete(market)
+    /* 复核：整树杀完 pid 必须消失（M6「停止后不留孤儿」） */
+    let aliveAfter = pidAlive(targetPid)
+    for (let i = 0; i < 10 && aliveAfter; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      aliveAfter = pidAlive(targetPid)
+    }
+    const fixed = readJsonFile(paths.status)
+    if (fixed !== null) {
+      fixed.running = false
+      fixed.stopped_at = new Date().toISOString()
+      try {
+        writeFileSync(paths.status, JSON.stringify(fixed, null, 1), 'utf8')
+      } catch {
+        /* 状态文件写不动不阻断"已停"这个事实 */
+      }
+    }
+    log('info', `监测停止 ${market} pid=${targetPid} killed=${killed.ok} aliveAfter=${aliveAfter}`)
+    return { ok: !aliveAfter, stopped: true, pid: targetPid, killed, aliveAfter }
+  }
+
+  /** 跑一轮（同步等结果，最多 300s；落盘由 monitor.py 自己写 jsonl，这里只回传那一轮 record）。 */
+  const monitorOnce = async (market, body) => {
+    const meta = MONITOR_MARKETS[market]
+    if (meta.module === null) {
+      return { ok: false, error: 'bad_args', message: `${meta.label}还没有实盘策略（占位）` }
+    }
+    const strategy = String(body?.strategy ?? '').trim()
+    if (strategy === '') return { ok: false, error: 'bad_args', message: 'monitor/once 需要 strategy' }
+    const engine = String(body?.engine ?? meta.engines[0]).trim()
+    if (!meta.engines.includes(engine)) {
+      return { ok: false, error: 'bad_args', message: `engine 必须是 ${meta.engines.join(' | ')}` }
+    }
+    const paths = monitorPaths(market)
+    mkdirSync(paths.root, { recursive: true })
+    const args = ['-m', meta.module, '--strategy', strategy, '--once', '--json', '--root', paths.root]
+    if (market === 'crypto') args.push('--engine', engine)
+    const r = await runCli(pythonBin, args, { cwd: appsDir, timeoutMs: 300_000 })
+    const env = parseEnvelope(r.stdout)
+    return {
+      ok: env?.ok === true,
+      rc: r.rc,
+      ms: r.ms,
+      timedOut: r.timedOut,
+      record: env?.record ?? null,
+      stderrTail: r.stderr.trim().split(/\r?\n/).slice(-4).join('\n'),
+      paths: { root: paths.root, jsonl: paths.jsonl },
+    }
+  }
+
   const pageAllowed = (req) => ctx.connection.requestRejection(req) === undefined
   const apiAllowed = (req) => {
     const header = req.headers['x-adata-console-token']
@@ -1800,6 +2072,57 @@ export async function start(ctx, config = {}) {
         if (!/^\d{8}$/.test(compact)) return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'date 必须是 YYYYMMDD 或 YYYY-MM-DD' })
         const report = await liveReport(strategyName, compact)
         return sendJson(res, 200, { schema: 1, ok: true, ttlMs: LIVE_REPORT_TTL_MS, ...report })
+      }
+
+      /* ---- P3：本机信号监测（GET 只读缓存/落盘；启动·停止·跑一轮只接受 POST）---- */
+
+      if (action === 'monitor/status') {
+        const market = normalizeMarket(url.searchParams.get('market') ?? 'crypto')
+        if (market === null) {
+          return sendJson(res, 400, {
+            schema: 1, ok: false, error: 'bad_args',
+            message: 'market 必须是 crypto | ashare | fut',
+          })
+        }
+        const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 50) || 50))
+        return sendJson(res, 200, { schema: 1, ok: true, ...monitorStatus(market, limit) })
+      }
+
+      if (action === 'monitor/strategies') {
+        const market = normalizeMarket(url.searchParams.get('market') ?? 'crypto')
+        if (market === null) {
+          return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'market 必须是 crypto | ashare | fut' })
+        }
+        return sendJson(res, 200, { schema: 1, ok: true, ...monitorStrategies(market) })
+      }
+
+      if (action === 'monitor/start') {
+        if (req.method !== 'POST') return sendJson(res, 405, { schema: 1, ok: false, error: 'method_not_allowed', message: 'monitor/start 只接受 POST' })
+        const body = await readJsonBody(req)
+        if (body === null) return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_body', message: 'body 必须是 JSON' })
+        const market = normalizeMarket(body.market ?? 'crypto')
+        if (market === null) return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'market 必须是 crypto | ashare | fut' })
+        const result = await startMonitor(market, body)
+        return sendJson(res, result.ok ? 200 : (result.error === 'busy' ? 409 : 400), { schema: 1, ...result })
+      }
+
+      if (action === 'monitor/stop') {
+        if (req.method !== 'POST') return sendJson(res, 405, { schema: 1, ok: false, error: 'method_not_allowed', message: 'monitor/stop 只接受 POST' })
+        const body = await readJsonBody(req)
+        const market = normalizeMarket(body?.market ?? 'crypto')
+        if (market === null) return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'market 必须是 crypto | ashare | fut' })
+        const result = await stopMonitor(market)
+        return sendJson(res, 200, { schema: 1, ...result })
+      }
+
+      if (action === 'monitor/once') {
+        if (req.method !== 'POST') return sendJson(res, 405, { schema: 1, ok: false, error: 'method_not_allowed', message: 'monitor/once 只接受 POST' })
+        const body = await readJsonBody(req)
+        if (body === null) return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_body', message: 'body 必须是 JSON' })
+        const market = normalizeMarket(body.market ?? 'crypto')
+        if (market === null) return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'market 必须是 crypto | ashare | fut' })
+        const result = await monitorOnce(market, body)
+        return sendJson(res, result.ok ? 200 : (result.error === 'bad_args' ? 400 : 200), { schema: 1, ...result })
       }
 
       if (action === 'reindex') {
