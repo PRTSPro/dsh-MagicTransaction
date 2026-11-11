@@ -708,6 +708,11 @@ def targets_from_decisions(dec_pq: str, *,
         # `leverage` 列缺席时给 NULL（而不是让 SQL 直接 binder error）——这样 frac 口径会走到
         # `frac_to_weight` 的**结构化报错**，而不是一句 DuckDB 内部错误。
         lev_expr = "leverage" if "leverage" in cols else "CAST(NULL AS DOUBLE)"
+        # 🔴 `stop_px` 必须与尺寸列**同一行同源**（2026-11-11）：策略只在开仓那一行写价位，
+        #    而"目标权重"也来自那一行 ⇒ 两者同源才是同一个仓位的语义。
+        #    ⚠️ 不许改成"每标的取最近一条非空 stop_px"：`lb` 腿没有价位，那样会让它
+        #    继承上一条 `sh` 腿的旧止损 ⇒ 把 lb 的仓位提前打掉（回测里不存在这种行为）。
+        stop_expr = "stop_px" if "stop_px" in cols else "CAST(NULL AS DOUBLE)"
         latest = con.execute(
             "SELECT max(time) FROM read_parquet(?)", [dec_pq]).fetchone()[0]
         n_rows = int(con.execute(
@@ -718,39 +723,289 @@ def targets_from_decisions(dec_pq: str, *,
             "WITH d AS (SELECT * FROM read_parquet(?)),\n"
             "     cur AS (SELECT ts_code, time, signal FROM d\n"
             "             WHERE time = (SELECT max(time) FROM d)),\n"
-            f"    real AS (SELECT ts_code, time, {size_col} AS w, {lev_expr} AS lev FROM d\n"
+            f"    real AS (SELECT ts_code, time, {size_col} AS w, {lev_expr} AS lev,\n"
+            f"                      {stop_expr} AS sp FROM d\n"
             f"             WHERE abs({size_col}) > {PLACEHOLDER}),\n"
             "     j AS (SELECT c.ts_code AS ts_code, c.signal AS signal, r.w AS w,\n"
-            "                  r.time AS w_time, r.lev AS lev,\n"
+            "                  r.time AS w_time, r.lev AS lev, r.sp AS sp,\n"
             "                  row_number() OVER (PARTITION BY c.ts_code\n"
             "                                     ORDER BY r.time DESC) AS rn\n"
             "           FROM cur c LEFT JOIN real r\n"
             "             ON r.ts_code = c.ts_code AND r.time <= c.time)\n"
-            "SELECT ts_code, signal, w, w_time, lev FROM j WHERE rn = 1",
+            "SELECT ts_code, signal, w, w_time, lev, sp FROM j WHERE rn = 1",
             [dec_pq]).fetchall()
     finally:
         con.close()
 
     # 🔴 `frac` ⇒ 名义：显式换算（**不是**在 SQL 里悄悄乘，方便单测逐位验证）
     triples: list[tuple] = []
-    for ts_code, sig, w, w_time, lev in rows:
+    stops: dict = {}
+    for ts_code, sig, w, w_time, lev, sp in rows:
         if size_col == "frac" and w is not None:
             try:
                 w = frac_to_weight(w, lev)
             except SizingUnavailable as e:
                 raise SizingUnavailable(f"{ts_code}: {e}") from e
         triples.append((ts_code, sig, w))
+        # 🔴 价位只对**当前仍持有**的标的生效：`w` 为空/0 的行不产价位（否则平仓后还挂着旧单）
+        if sp is not None and w is not None:
+            try:
+                _v = float(sp)
+            except (TypeError, ValueError):
+                _v = 0.0
+            if _v > 0.0 and math.isfinite(_v):
+                stops[str(ts_code)] = {"stop_px": _v,
+                                       "time": str(w_time) if w_time is not None else None}
     targets, absent = map_targets(triples)
+    # 只保留目标非零（= 有仓位意图）的标的的价位 —— 与 `held` 双闸，判据 5 的另一半
+    stops = {k: v for k, v in stops.items() if abs(targets.get(k) or 0.0) > 0.0}
     # 🔴 DEF-20261031-04 新鲜度闸：来源时刻过老 ⇒ 目标置 0（见 `apply_freshness` docstring）
     w_times = {str(r[0]): r[3] for r in rows if r[3] is not None}
     max_age = _max_weight_age_s() if max_age_s is None else float(max_age_s)
     targets, expired = apply_freshness(targets, w_times, as_of=latest, max_age_s=max_age)
-    return {"targets": targets, "absent": absent, "as_of": str(latest),
+    return {"targets": targets, "stops": stops, "absent": absent, "as_of": str(latest),
             "expired": expired, "max_weight_age_s": max_age,
             "sizing": SIZING_WEIGHT if size_col == "weight" else SIZING_FRAC_X_LEV,
             "size_basis": basis,
             "gross": round(sum(abs(v) for v in targets.values()), 6),
             "rows": n_rows}
+
+
+def stops_from_decisions(dec_pq: str) -> dict:
+    """**决策 parquet（策略输出）→ 每标的的止损价位**（纯读盘；不跑策略、不联网 ⇒ 可离线测）。
+
+    2026-11-11 老板令：「实盘和回测跑同一份代码、同样语义」⇒ 回测引擎读 `stop_px` 在 bar 内按
+    价位成交，实盘也必须读同一个 `stop_px`，把它挂成交易所侧 `STOP_MARKET`（整仓）。
+
+    取值口径（与 `targets_from_decisions` 的"最近一次真实尺寸"**同构**，别改成别的）：
+    对每个标的，取 `time = max(time)` 那一行所对应的、`<= 该行`的**最近一条非空 `stop_px`**
+    —— 因为策略只在**开仓那一行**写价位（`runner.py` 的分支①平旧行恒 NULL），
+    持有期的每根 bar 决策不会再重复写；直接取"最新一行的 stop_px"会得到 NULL。
+
+    返回 `{symbol: {"stop_px": float, "time": iso_str}}`；`stop_px` 全空的标的**不出现**
+    （`lb` 腿是设计性拆除，见策略文件 §「拆止损」）。
+    """
+    import duckdb                                       # noqa: PLC0415
+
+    con = duckdb.connect(":memory:")
+    try:
+        cols = {r[0] for r in con.execute(
+            "DESCRIBE SELECT * FROM read_parquet(?)", [dec_pq]).fetchall()}
+        if "stop_px" not in cols:
+            # 策略没声明价位列 ⇒ 天然"不挂止损"，不是错误（A 股/旧加密策略都走这条）
+            return {}
+        rows = con.execute(
+            "WITH d AS (SELECT * FROM read_parquet(?)),\n"
+            "     cur AS (SELECT ts_code, max(time) AS t FROM d GROUP BY ts_code),\n"
+            "     ok AS (SELECT d.ts_code, d.time, d.stop_px FROM d\n"
+            "             JOIN cur c ON c.ts_code = d.ts_code AND d.time <= c.t\n"
+            "            WHERE d.stop_px IS NOT NULL),\n"
+            "     j AS (SELECT ts_code, time, stop_px,\n"
+            "                  row_number() OVER (PARTITION BY ts_code ORDER BY time DESC) AS rn\n"
+            "             FROM ok)\n"
+            "SELECT ts_code, stop_px, time FROM j WHERE rn = 1",
+            [dec_pq]).fetchall()
+    finally:
+        con.close()
+    out: dict = {}
+    for ts_code, stop_px, tm in rows:
+        try:
+            v = float(stop_px)
+        except (TypeError, ValueError):
+            continue
+        if not (v > 0.0) or not math.isfinite(v):
+            continue
+        out[str(ts_code)] = {"stop_px": v, "time": str(tm)}
+    return out
+
+
+#: 本系统挂的条件单 clientAlgoId 前缀 —— 只撤自己挂的，绝不碰别人/手工单
+SIGNAL_STOP_CID_PREFIX = "mxsl"
+
+
+def _existing_signal_stops(algs) -> dict:
+    """把 `openAlgoOrders` 里**本系统挂的** STOP_MARKET 整仓单按 `symbol` 归堆。
+
+    只认 `closePosition=true`（整仓）或本系统 cid 前缀的 `STOP_MARKET`：
+    别人（或历史兜底模块）挂的 `quantity+reduceOnly` 单**不动**，只报出来（`others`）。
+    """
+    mine: dict = {}
+    others: list = []
+    for o in algs or []:
+        typ = str(o.get("orderType") or o.get("type") or o.get("origType") or "").upper()
+        if typ != "STOP_MARKET":
+            continue
+        sym = str(o.get("symbol") or "")
+        cid = str(o.get("clientAlgoId") or o.get("clientOrderId") or "")
+        is_close_all = bool(o.get("closePosition"))
+        if is_close_all and cid.startswith(SIGNAL_STOP_CID_PREFIX):
+            mine.setdefault(sym, []).append(o)
+        elif is_close_all or cid.startswith(SIGNAL_STOP_CID_PREFIX):
+            mine.setdefault(sym, []).append(o)
+        else:
+            others.append({"symbol": sym, "cid": cid, "qty": o.get("quantity") or o.get("origQty")})
+    return {"mine": mine, "others": others}
+
+
+def _stop_trigger(price: float, symbol_info: dict) -> dict:
+    """`stop_px` → 交易所可接受的 `triggerPrice`；**不夹紧、不加缓冲**。
+
+    ⚠️ 只做**格式必需的 tick 量化**（交易所要求 `PRICE_FILTER.tickSize` 的整数倍，
+    否则 `-1111 BAD_PRECISION`），且取**最近 tick**（绝对误差最小，最贴近回测"按 stop_px 成交"）。
+    量化后的差值如实回报（`raw` / `sent` / `delta_ticks`），**不允许**任何"取整到好看价位"。
+
+    拒绝（**不静默改价**，交调用方进 `refused` 并让判据看见）：
+    `price <= 0` / 拿不到 `tickSize` / 量化后越出 `PRICE_FILTER` 的 [minPrice, maxPrice]。
+    """
+    from decimal import ROUND_HALF_UP, Decimal              # noqa: PLC0415
+
+    from .binance_um import filter_map                      # noqa: PLC0415
+
+    if not (isinstance(price, (int, float)) and math.isfinite(price) and price > 0.0):
+        return {"ok": False, "reason": f"stop_px 非正/非有限：{price!r}"}
+    P = filter_map(symbol_info or {}).get("PRICE_FILTER") or {}
+    tick_s = P.get("tickSize")
+    if not tick_s:
+        return {"ok": False, "reason": "交易所没有返回 PRICE_FILTER.tickSize（不能猜精度）"}
+    tick = Decimal(str(tick_s))
+    if tick <= 0:
+        return {"ok": False, "reason": f"tickSize 非法：{tick_s!r}"}
+    raw = Decimal(str(price))
+    sent = (raw / tick).to_integral_value(rounding=ROUND_HALF_UP) * tick
+    lo_s, hi_s = P.get("minPrice"), P.get("maxPrice")
+    if lo_s:
+        lo = Decimal(str(lo_s))
+        if lo > 0 and sent < lo:
+            return {"ok": False,
+                    "reason": f"量化后 {sent} < PRICE_FILTER.minPrice {lo}（**不夹紧**，明确拒挂）"}
+    if hi_s:
+        hi = Decimal(str(hi_s))
+        if hi > 0 and sent > hi:
+            return {"ok": False,
+                    "reason": f"量化后 {sent} > PRICE_FILTER.maxPrice {hi}（**不夹紧**，明确拒挂）"}
+    return {"ok": True, "sent": sent, "raw": raw, "tick": tick,
+            "delta_ticks": int((sent - raw) / tick)}
+
+
+def sync_signal_stops(client, positions, stops: dict, *, dry_run: bool = False,
+                      utc_date: str | None = None, round_tag: str | None = None,
+                      strategy_tag: str = "r5e") -> dict:
+    """**策略止损单即唯一止损**（2026-11-11 老板令）：把决策里的 `stop_px` 挂成交易所侧
+    `STOP_MARKET(closePosition=true)`，并保证"一张不多、一张不少"。
+
+    六条判据（离线可跑，见 `工作区\\实盘止损挂单_20261111\\`）：
+    1. 有 `stop_px` 且有持仓 ⇒ 必须有对应 STOP_MARKET（整仓、`triggerPrice` = 该价位）；
+    2. **宽度不夹紧**：量化只做格式必需的最近 tick，越过滤器界 ⇒ **明确拒挂 + 原因**，不静默改价；
+    3. **幂等**：已有同价位整仓 STOP ⇒ 不重复挂（交易所对 `closePosition=true` 本来就限一张/方向/类型）；
+    4. **平仓后撤单**：仓位归零 ⇒ 撤掉该标的的整仓 STOP（不留孤儿单）；
+    5. `stop_px` 为空（如 `lb` 腿）⇒ **不挂**，且若此前挂着 ⇒ 撤掉；
+    6. 只动**本系统挂的**整仓 STOP（`closePosition=true` 或 cid 前缀），别人的单只报不动。
+
+    返回产物（进轮明细，判据读它）：`{"ok", "kept", "placed", "canceled", "refused",
+    "not_held", "others", "n_positions"}`。
+    """
+    from decimal import Decimal                             # noqa: PLC0415
+
+    from .binance_um import UmConfigError, valid_client_order_id  # noqa: PLC0415
+
+    res: dict = {"ok": True, "kept": [], "placed": [], "canceled": [], "refused": [],
+                 "not_held": [], "others": [], "n_positions": 0, "dry_run": bool(dry_run)}
+    held: dict = {}
+    for p in positions or []:
+        try:
+            amt = float(p.get("positionAmt") or 0)
+        except (TypeError, ValueError):
+            continue
+        if amt != 0:
+            held[str(p.get("symbol"))] = amt
+    res["n_positions"] = len(held)
+    try:
+        algs = client.open_algo_orders() or []
+    except Exception as e:                                  # noqa: BLE001
+        return {**res, "ok": False, "error": f"open_algo_orders: {type(e).__name__}: {str(e)[:160]}"}
+    got = _existing_signal_stops(algs)
+    mine, res["others"] = got["mine"], got["others"]
+
+    def _cancel(sym: str, o: dict) -> None:
+        oid = o.get("algoId") or o.get("orderId")
+        cid = o.get("clientAlgoId")
+        if dry_run:
+            res["canceled"].append({"symbol": sym, "algoId": oid, "dry_run": True})
+            return
+        try:
+            if oid is not None:
+                client.cancel_algo_order(algo_id=int(oid))
+            elif cid:
+                client.cancel_algo_order(client_algo_id=str(cid))
+            else:
+                raise UmConfigError("条件单既无 algoId 也无 clientAlgoId，无法撤")
+            res["canceled"].append({"symbol": sym, "algoId": oid})
+        except Exception as e:                              # noqa: BLE001
+            res["ok"] = False
+            res["refused"].append({"symbol": sym, "algoId": oid,
+                                   "reason": f"撤单失败：{type(e).__name__}: {str(e)[:140]}"})
+
+    # ① 有仓位：按 stop_px 保证"一张、同价位"
+    for sym, amt in sorted(held.items()):
+        want = stops.get(sym)
+        cur = mine.get(sym) or []
+        if not want:
+            # 判据 5：没有价位 ⇒ 不挂；若已有本系统的 ⇒ 撤（策略自己会在信号里平）
+            for o in cur:
+                _cancel(sym, o)
+            res["not_held"].append(sym)
+            continue
+        try:
+            info = client.symbol_info(sym)
+        except Exception as e:                              # noqa: BLE001
+            res["ok"] = False
+            res["refused"].append({"symbol": sym, "reason": f"symbol_info: {type(e).__name__}: {str(e)[:140]}"})
+            continue
+        trig = _stop_trigger(want["stop_px"], info)
+        if not trig.get("ok"):
+            res["refused"].append({"symbol": sym, "stop_px": want["stop_px"],
+                                   "reason": trig.get("reason")})
+            continue
+        sent = trig["sent"]
+        same = [o for o in cur
+                if str(o.get("triggerPrice") or o.get("stopPrice") or "") != ""
+                and Decimal(str(o.get("triggerPrice") or o.get("stopPrice"))) == sent]
+        if same:
+            # 判据 3：幂等 —— 同价位整仓单已在，不动
+            res["kept"].append({"symbol": sym, "triggerPrice": str(sent),
+                                "algoId": same[0].get("algoId")})
+            continue
+        # 价位不同（或没有）⇒ 先撤后挂（判据 3 的另一半：不堆单）
+        for o in cur:
+            _cancel(sym, o)
+        side = "SELL" if amt > 0 else "BUY"
+        cid = (f"{SIGNAL_STOP_CID_PREFIX}-{strategy_tag}-{sym}-"
+               f"{(round_tag or 'x')[:6]}-{utc_date or 'd'}")[:36]
+        if not valid_client_order_id(cid):
+            res["ok"] = False
+            res["refused"].append({"symbol": sym, "reason": f"clientAlgoId 非法：{cid!r}"})
+            continue
+        rec = {"symbol": sym, "side": side, "triggerPrice": str(sent),
+               "stop_px": want["stop_px"], "delta_ticks": trig["delta_ticks"], "cid": cid,
+               "source_time": want.get("time")}
+        if dry_run:
+            res["placed"].append({**rec, "dry_run": True})
+            continue
+        try:
+            r = client.place_algo_stop(symbol=sym, side=side, quantity=None,
+                                       trigger_price=sent, client_algo_id=cid,
+                                       close_position=True, working_type="MARK_PRICE")
+            order = r if isinstance(r, dict) else {}
+            res["placed"].append({**rec, "algoId": order.get("algoId")})
+        except Exception as e:                              # noqa: BLE001
+            res["ok"] = False
+            res["refused"].append({**rec, "reason": f"挂单失败：{type(e).__name__}: {str(e)[:200]}"})
+
+    # ② 无仓位但挂着本系统的整仓 STOP ⇒ 撤（判据 4：不留孤儿单）
+    for sym in sorted(set(mine) - set(held)):
+        for o in mine[sym]:
+            _cancel(sym, o)
+    return res
 
 
 def _max_weight_age_s() -> float:
@@ -797,6 +1052,11 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
     #    · 来源时刻的新鲜度闸（DEF-20261031-04）不变。
     #    历史口径注释（为什么不能直接 `signal × weight`）随实现搬到了那个函数里。
     out = targets_from_decisions(dec_pq)
+    # 🔴 2026-11-11 老板令（实盘=回测同语义）：`stop_px` **与目标权重同一行同源**取出
+    #    （见 `targets_from_decisions`），由执行层挂成交易所侧 STOP_MARKET。
+    #    **不是兜底**：价位就是策略自己给的那个；不夹紧、不加缓冲。
+    #    `out["stops"]` 已由 `targets_from_decisions` 给出（无需二次读盘 —— 二次读盘用过
+    #    "最近一条非空"口径，会让无价位的腿继承旧止损，见该函数注释）
     out["seconds"] = round(time.time() - t0, 2)
     return out
 
@@ -1088,6 +1348,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     from . import ledger as led_mod                     # noqa: PLC0415
     from . import risk as risk_mod                      # noqa: PLC0415
     from .binance_um import UmClient                    # noqa: PLC0415
+    from .binance_um import UmConfigError               # noqa: PLC0415  —— 免账户分支要接住"没 key"
     from .intraday import _iso, _reconcile, _utc_date, fetch_bars, load_spec  # noqa: PLC0415
     from .tick import _price_of, liquidity_whitelist, sync_fills       # noqa: PLC0415
 
@@ -1317,36 +1578,60 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     #    `positionRisk` 仍然要读 —— 下单/强平/护栏需要 `liquidationPrice`（account 响应里没有）。
     from .account import AccountUnavailable, account_snapshot        # noqa: PLC0415
 
+    # 🔴 2026-11-06（P3 本机信号监测）——**可关闭的免账户分支**（默认关，缺省行为与过去**完全一致**）：
+    #    `ADATA_CRYPTO_ACCOUNT_OPTIONAL=1` **且** dry_run 时：账户读不到（无 key / AccountUnavailable）
+    #    不再早退丢目标，而是「无权益」继续把本轮**目标权重**算完 —— 本机监测只产出信号、不碰账户。
+    #    为什么必须加：本机（E:\A-data 工作站）**没有任何 BINANCE_* key**，而 `/fapi/v2/account`
+    #    是强账户依赖 ⇒ 过去 keyless 的 dry 轮直接抛 `UmConfigError` 崩在 1321 行，
+    #    连"策略这轮想买什么"都拿不到。开着这个开关就只剩「目标 + 触发 + 被挡原因」，权益恒 null。
+    #    ⚠️ 开关**不改变**下单路径：`exec_on` 仍由 `ADATA_CRYPTO_EXEC` 决定，且下面再加一道
+    #    「无权益 ⇒ 强制不下单」的守卫（双保险，避免有人拿它当"免账户下单"后门）。
+    _acct_optional = bool(dry_run) and (os.environ.get("ADATA_CRYPTO_ACCOUNT_OPTIONAL") or "").strip() == "1"
+    raw_acc = None
+    acct = None
     try:
         raw_acc = client.account()
         acct = account_snapshot(_ReplayAccount(raw_acc))
-    except AccountUnavailable as e:
-        # 不下单、也不写 equity 心跳（本轮**没有可信权益**，写一条 0 会把 C1 心跳判据污染成"正常"）
-        out.update(ok=False, code="ACCOUNT_UNAVAILABLE", reason=str(e)[:200])
+    except (AccountUnavailable, UmConfigError) as e:
+        if not _acct_optional:
+            # 不下单、也不写 equity 心跳（本轮**没有可信权益**，写一条 0 会把 C1 心跳判据污染成"正常"）
+            out.update(ok=False, code="ACCOUNT_UNAVAILABLE", reason=str(e)[:200])
+            out["account"] = {"equity": None, "wallet": None, "available": None, "margin_used": None}
+            out["seconds"] = round(time.time() - t0, 2)
+            return out
+        out["account_optional"] = {"enabled": True, "reason": str(e)[:200],
+                                   "why": "ADATA_CRYPTO_ACCOUNT_OPTIONAL=1 且 dry_run ⇒ 只算目标，不读账户"}
+    positions = client.position_risk() if acct is not None else []
+    equity = acct["equity"] if acct is not None else None
+    if acct is None:
         out["account"] = {"equity": None, "wallet": None, "available": None, "margin_used": None}
-        out["seconds"] = round(time.time() - t0, 2)
-        return out
-    positions = client.position_risk()
-    equity = acct["equity"]
-    out["account"] = {"equity": equity, "wallet": acct["wallet"],
-                      "available": acct["available"], "margin_used": acct["margin_used"]}
-    _snap_pos = positions_from_account(raw_acc)
-    if _snap_pos is None:                       # 响应里没有 positions[] ⇒ 退回 positionRisk（可见）
-        _snap_pos = [_pos_row(p) for p in positions if _amt(p) != 0]
-        out["snapshot_positions_from"] = "positionRisk_fallback"
+        out["snapshot_positions_from"] = None
+        out["snapshot_positions_n"] = 0
     else:
-        out["snapshot_positions_from"] = "account"
-    out["snapshot_positions_n"] = len(_snap_pos)
-    led.snapshot_account(equity=equity,
-                         wallet=out["account"]["wallet"],
-                         available=out["account"]["available"],
-                         unrealized=acct["unrealized"],
-                         margin_used=out["account"]["margin_used"],
-                         positions=_snap_pos,
-                         # DEF-20261031-10: dry_run rounds must not write fact rows
-                         dry=bool(dry_run))
+        out["account"] = {"equity": equity, "wallet": acct["wallet"],
+                          "available": acct["available"], "margin_used": acct["margin_used"]}
+        _snap_pos = positions_from_account(raw_acc)
+        if _snap_pos is None:                   # 响应里没有 positions[] ⇒ 退回 positionRisk（可见）
+            _snap_pos = [_pos_row(p) for p in positions if _amt(p) != 0]
+            out["snapshot_positions_from"] = "positionRisk_fallback"
+        else:
+            out["snapshot_positions_from"] = "account"
+        out["snapshot_positions_n"] = len(_snap_pos)
+        led.snapshot_account(equity=equity,
+                             wallet=out["account"]["wallet"],
+                             available=out["account"]["available"],
+                             unrealized=acct["unrealized"],
+                             margin_used=out["account"]["margin_used"],
+                             positions=_snap_pos,
+                             # DEF-20261031-10: dry_run rounds must not write fact rows
+                             dry=bool(dry_run))
 
     tgts = res["targets"]
+    if exec_on and equity is None:
+        # 双保险：免账户分支永远不许走到下单（没有权益就没有尺寸口径）
+        exec_on = False
+        out["exec_on"] = False
+        out.setdefault("warnings", []).append("无权益（免账户分支）⇒ 强制 exec_on=False，不下单")
     if exec_on:
         px = _price_of(client, list(tgts))
         plans = ex.plan_orders(tgts, equity=equity, positions=positions,
@@ -1392,26 +1677,31 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         except Exception as e:                              # noqa: BLE001
             out["exec"]["liq"] = {"error": f"{type(e).__name__}: {str(e)[:160]}"}
 
-    # 🔴 DEF-20261031-08（2026-11-01）：**交易所侧兜底止损**（不依赖本进程存活）。
-    #    实盘实测：5 笔订单全是 MARKET、零 STOP 单 ⇒ 容器挂了持仓裸奔。
-    #    开关缺省 off（`ADATA_STOP_GUARD=on` 才真挂单）：新机制首次上线要灰度 + 部署窗口验证
-    #    （ac ③「kill 容器后 30 分钟仍有兜底」只能在部署后验，本轮不部署）。
-    #    ⚠️ 即使不挂单，也要把「有多少持仓没有兜底」报出来 —— 那是 ac ① 的判据入口。
+    # 🔴 **策略止损单即唯一止损**（老板 2026-11-11 令：「不要兜底」「实盘和回测跑同一份代码、
+    #    同样语义」）：把策略决策里的 `stop_px` **原样**挂成交易所侧 `STOP_MARKET(closePosition=true)`，
+    #    由交易所撮合。这**取代**过去的"兜底止损"（`protective_stops.ensure()`，宽度 6% 与策略无关）：
+    #    · 回测引擎在 bar 内按 `stop_px` 成交 ⇒ 实盘挂同一个价位 ⇒ 两边**同一个止损**；
+    #    · `protective_stops.py` **代码保留**（历史资产 + 它记的实测有价值），但本路径**不再调用**它
+    #      ⇒ `ADATA_STOP_GUARD` 在本路径上**不再有任何作用**（别指望开它能兜底）；
+    #    · **宽度不夹紧**：只做交易所必需的 tick 量化（最近 tick，误差如实回报），越过滤器界 ⇒ 明确拒挂；
+    #    · 幂等 + 平仓撤单：同价位不重挂、价位变了先撤后挂、仓位归零撤单（不留孤儿单）。
     try:
-        from . import protective_stops as ps_mod                    # noqa: PLC0415
-        if ps_mod.guard_enabled():
-            out["protective_stops"] = ps_mod.ensure(
-                client, client.position_risk(),
-                dry_run=bool(dry_run or not exec_on), utc_date=_utc_date(now_ms))
-        else:
-            _a = ps_mod.audit(client, positions)
-            out["protective_stops"] = {"enabled": False,
-                                       "n_positions": _a.get("n_positions"),
-                                       "n_protected": _a.get("n_protected"),
-                                       "unprotected": _a.get("unprotected")}
-    except Exception as e:                              # noqa: BLE001  —— 兜底失败不阻断轮次
-        out["protective_stops"] = {"ok": False,
-                                   "error": f"{type(e).__name__}: {str(e)[:160]}"}
+        _stops = res.get("stops") or {}
+        out["signal_stops"] = sync_signal_stops(
+            client, positions, _stops,
+            dry_run=bool(dry_run or not exec_on),
+            utc_date=_utc_date(now_ms),
+            round_tag=(time.strftime("%H%M%S", time.gmtime(cur_bar_ms / 1000))
+                       if cur_bar_ms else None))
+        out["signal_stops"]["n_stop_px"] = len(_stops)
+        if res.get("stops_error"):
+            out["signal_stops"]["stops_error"] = res["stops_error"]
+    except Exception as e:                              # noqa: BLE001  —— 挂单失败不阻断轮次（但可见）
+        out["signal_stops"] = {"ok": False,
+                               "error": f"{type(e).__name__}: {str(e)[:200]}"}
+    # 显式登记：本路径**不用**兜底止损（老板令）。保留这一行是为了让读者/判据一眼看到"没有兜底"。
+    out["protective_stops"] = {"enabled": False,
+                               "why": "2026-11-11 老板令：不要兜底。策略止损单（stop_px）即唯一止损"}
 
     syms = sorted({*(p.get("symbol") for p in positions
                      if float(p.get("positionAmt") or 0) != 0),

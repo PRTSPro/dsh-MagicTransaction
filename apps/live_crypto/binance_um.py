@@ -1334,7 +1334,8 @@ class UmClient(HttpClient):
 
     def place_algo_stop(self, *, symbol: str, side: str, quantity, trigger_price,
                         client_algo_id: str, reduce_only: bool = True,
-                        working_type: str = "MARK_PRICE") -> dict:
+                        working_type: str = "MARK_PRICE",
+                        close_position: bool = False) -> dict:
         """**交易所侧条件单**（`STOP_MARKET`）—— 走 **Algo Order** 端点。
 
         ## 为什么不能用 `/fapi/v1/order`（2026-11-01 实测 + 官方公告）
@@ -1358,18 +1359,40 @@ class UmClient(HttpClient):
           `-1111 BAD_PRECISION`（实测：RUNEUSDT 传 0.61899 ⇒ 拒；量化到 0.6189 ⇒ 成功）。
 
         返回交易所原样 dict（含 `algoId` / `algoStatus`）。
+
+        ## `close_position=True`（2026-11-11，老板令：策略止损单即唯一止损）
+
+        **整仓止损**走这条：挂单时**不传 `quantity`、不传 `reduceOnly`**，改传
+        `closePosition=true` —— 二者**互斥**（官方参数表：`quantity` 仅在
+        `closePosition != true` 时必填；`closePosition` 与 `reduceOnly` 不可同时为真）。
+        语义差别是硬的：`closePosition=true` 触发时**平掉该标的整个持仓**
+        （数量由交易所去查），而 `quantity+reduceOnly` 只平指定数量。
+
+        ⚠️ 交易所对 `closePosition=true` 还有一条**每方向每类型只允许一张**的限制
+        ⇒ 换价位必须先撤再挂（调用方负责幂等，见 `magic.sync_signal_stops`）。
+        来源：[binxr `futures_place_algo_order`](https://rdrr.io/cran/binxr/man/futures_place_algo_order.html)
+        （`quantity` 明确写 "Omit only when `close_position` is TRUE"）、
+        [mcp-binance-futures `place_order`](https://glama.ai/mcp/servers/Muvon/mcp-binance-futures/tools/place_order)
+        （"Binance allows at most 1 active close_position=True order per type per direction"）。
+        🔴 官方开发者文档页本次**取不到**（403 / 超时），故以这两份第三方文档 + **testnet 实打**为准
+        —— 部署前必须实打一张验证（见 `工作区\\实盘止损挂单_20261111\\` 报告 §未验证）。
         """
         if not valid_client_order_id(client_algo_id):
             raise UmConfigError(f"clientAlgoId 非法：{client_algo_id!r}")
-        q = quantity if isinstance(quantity, Decimal) else Decimal(str(quantity))
         tp = trigger_price if isinstance(trigger_price, Decimal) else Decimal(str(trigger_price))
         pairs: list[tuple[str, Any]] = [
             ("algoType", "CONDITIONAL"), ("symbol", symbol), ("side", side.upper()),
-            ("type", "STOP_MARKET"), ("quantity", q), ("triggerPrice", tp),
+            ("type", "STOP_MARKET"), ("triggerPrice", tp),
             ("workingType", working_type.upper()), ("clientAlgoId", client_algo_id),
         ]
-        if reduce_only is not None:
-            pairs.append(("reduceOnly", bool(reduce_only)))
+        if close_position:
+            # 🔴 整仓止损：只给 closePosition，**不带 quantity / reduceOnly**（二者互斥）
+            pairs.append(("closePosition", True))
+        else:
+            q = quantity if isinstance(quantity, Decimal) else Decimal(str(quantity))
+            pairs.append(("quantity", q))
+            if reduce_only is not None:
+                pairs.append(("reduceOnly", bool(reduce_only)))
         return self._request("POST", "/fapi/v1/algoOrder", pairs)
 
     def cancel_algo_order(self, *, algo_id: int | None = None,
