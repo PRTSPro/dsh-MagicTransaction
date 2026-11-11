@@ -132,6 +132,53 @@ RULES: list[dict] = [
         "ident_lag": None,
         "spec": "合约清单刷新的那天，原始层该有 contracts_* 文件（ident 按 market 分 6 份）",
     },
+    # ── 期货：两张**派生表** + 一张**快照表**（2026-11-11 登记，DEF-20261110-63）──────
+    #
+    # 🔴 为什么登记（同「加域不加规则 = 该域永远没人管」那族）：`fut_main`（主力合约映射）与
+    #    `fut_oi_daily`（逐日逐合约持仓量）是**从原始层派生**的表 —— 它们本身没有独立取数，
+    #    但"派生表的每一天都必须有当天的原始层输入"是可判的：`期货日更.py` 每次跑都会落
+    #    `contracts_<market>`（快照）+ 每合约 jsonp（K 线，+ `margin_jifco` 日频）。
+    #    ⇒ 判据 = **日级**（`ident_lag=None`：原始层的 ident 是 `contracts_*`/合约代码，
+    #    与 `fut_main` 的行推不出精确对应），证"那天日更真跑过"。
+    #    ⚠️ 强度说实话：日级只证"那天有输入"，不证"派生得对"。派生正确性由
+    #    `期货质检.py`（F1~F9）与 `加密重建对拍`/业务层重建负责，本表不重复造。
+    {
+        "name": "fut.main",
+        "domain": "fut",
+        "key": "fut",
+        "table": "fut_main",
+        "date_col": "trading_day",
+        "lake_since": "@INIT",
+        "id_col": None,
+        "ident_lag": None,              # 日级：只判"该交易日有原始层输入"
+        "spec": "每个有主力合约映射的交易日，原始层该有当天的 contracts_*/合约 jsonp"
+                "（派生表；日级判据只证当天日更真跑过）",
+    },
+    {
+        "name": "fut.oi_daily",
+        "domain": "fut",
+        "key": "fut",
+        "table": "fut_oi_daily",
+        "date_col": "trading_day",
+        "lake_since": "@INIT",
+        "id_col": None,
+        "ident_lag": None,              # 日级（同上）
+        "spec": "每个有持仓量的交易日，原始层该有当天输入（F6「同日」证据表；日级判据）",
+    },
+    # 品种清单（2026-11-11 登记）：**全量快照**（82 行、`updated_at` 只有一个值簇）⇒
+    # 拿"快照的写入时刻"去逐日比对无意义（与 `crypto.symbol_meta`/`pool.rules` 同族）。
+    {
+        "name": "fut.variety",
+        "domain": "fut",
+        "key": "",
+        "table": "fut_variety",
+        "date_col": "",
+        "lake_since": "@INIT",
+        "ident_lag": None,
+        "period_keyed": True,           # 语义="本表不逐日比 lake"
+        "note": "品种清单是全量快照（覆盖写）⇒ 只做存在性判据，不做逐日对照",
+        "spec": "品种清单的源响应体（由 contracts 快照派生，落盘于同一批原始层文件里）",
+    },
     # ── 加密：源窗口最紧（OI/多空/主动买卖 30 天），P0 ──────────────────────
     #
     # 🔴 **E-04（2026-10-18 老板批，红线①明确授权）**：`crypto.kline` 的 ident 曾是
@@ -203,6 +250,84 @@ RULES: list[dict] = [
         "cover_back_days": 60,
         "spec": "每个有资金费的 (UTC 日 × 标的) 都要有一份覆盖它的响应"
                 "（区间响应的字节可在更早的目录里，须能从字节证明）",
+    },
+    # ── 加密统计族三兄弟（2026-11-11 登记，DEF-20261110-63）──────────────────
+    #
+    # 🔴 为什么现在登记：本源类**从 2026-10 起就在写原始层**（`加密日更.py` 逐标的落
+    #    `<SYM>.open_interest.gz` / `<SYM>.long_short.<kind>.gz` / `<SYM>.taker_ratio.gz`），
+    #    但规则表里只有 `crypto.kline` 与 `crypto.funding` ⇒ RW-1 **结构上永远判不到它们**
+    #    （加域不加规则 = 该域永远没人管，与 `xdxr.events` 同型的假绿）。
+    #    实测（2026-11-11 只读盘点）：原始层三族各 41 天有文件（各 522/1566/522 份/天），
+    #    lake 侧各 69 天 —— 差额全是 2026-10-13 上线日之前的存量（源侧 30 天墙已过，
+    #    物理不可再生）⇒ 用 `@INIT`（= 2026-10-13）卡住，与 `crypto.kline` 同一口径。
+    # ⚠️ 覆盖语义同 crypto 全家：区间请求的字节归档在**请求起点日**，覆盖 D 的响应可能在
+    #    更早的目录里（`cover_back_days=60` 与 kline/funding 一致）。
+    # ⚠️ 统计族源侧**只保留最近 30 天** ⇒ 漏一天就永久不可再生，比 kline 更急（判据价值最高）。
+    {
+        "name": "crypto.open_interest",
+        "domain": "crypto",
+        "key": "crypto",
+        "table": "open_interest",
+        "date_col": "ts",
+        "lake_since": "@INIT",
+        "id_col": "symbol",
+        "ident_lag": "{symbol}.open_interest",
+        "cover_semantics": True,
+        "cover_probe": "binance_json",
+        "cover_back_days": 60,
+        "spec": "每个有持仓量的 (UTC 日 × 标的) 都要有一份覆盖它的响应"
+                "（源侧只留 30 天；逐标的 ident 见 `_cryptosrc.py`）",
+    },
+    {
+        # `kind` ∈ {global_account, top_account, top_position}（2026-11-11 实测库内取值）：
+        # 同一 (标的×日) 有**三份**响应，故必须 `id_cols` 两列细判 —— 只按 symbol 判会
+        # 让"某一口径整族没落"看不见（3 份里缺 2 份仍是"该 symbol 有文件"）。
+        "name": "crypto.long_short",
+        "domain": "crypto",
+        "key": "crypto",
+        "table": "long_short",
+        "date_col": "ts",
+        "lake_since": "@INIT",
+        "id_col": "symbol",
+        "id_cols": ["symbol", "kind"],
+        "ident_lag": "{symbol}.long_short.{kind}",
+        "cover_semantics": True,
+        "cover_probe": "binance_json",
+        "cover_back_days": 60,
+        "spec": "每个有多空比的 (UTC 日 × 标的 × 口径 kind) 都要有一份覆盖它的响应",
+    },
+    {
+        "name": "crypto.taker_ratio",
+        "domain": "crypto",
+        "key": "crypto",
+        "table": "taker_ratio",
+        "date_col": "ts",
+        "lake_since": "@INIT",
+        "id_col": "symbol",
+        "ident_lag": "{symbol}.taker_ratio",
+        "cover_semantics": True,
+        "cover_probe": "binance_json",
+        "cover_back_days": 60,
+        "spec": "每个有主动买卖比的 (UTC 日 × 标的) 都要有一份覆盖它的响应",
+    },
+    # ── 合约元数据（2026-11-11 登记，DEF-20261110-63）：**全量快照**，非日频 ─────────
+    #
+    # 原始层 ident = `exchange_info`（`_cryptosrc.py::symbol_meta` 一次拉全市场），
+    # 目录日 = 请求日；lake `symbol_meta` 是**覆盖写**的当前快照（689 行、updated_at 只有一个
+    # 值簇）⇒ 拿"lake 的日"逐日对照会一片假红。`period_keyed=True` = 只判"该域落过东西"。
+    # ⚠️ 强度说实话：这条**弱**（只证明"有快照"，不证明"今天的快照新鲜"）。新鲜度另有
+    #    `加密质检.py::C19`（三表新鲜度）在判 —— 本规则不重复造第二套口径。
+    {
+        "name": "crypto.symbol_meta",
+        "domain": "crypto",
+        "key": "",
+        "table": "symbol_meta",
+        "date_col": "",
+        "lake_since": "@INIT",
+        "ident_lag": "exchange_info",
+        "period_keyed": True,
+        "note": "全量快照（非日频）⇒ 逐日对照无意义；新鲜度由 加密质检 C19 判",
+        "spec": "合约元数据快照的源响应体（exchange_info，一次全市场）",
     },
     # ── 公告：按 ann_date（源分组日）────────────────────────────────────────
     {
@@ -322,6 +447,37 @@ RULES: list[dict] = [
         }
         for ds, table in (("margin", "em_margin"), ("lhb", "em_lhb"),
                           ("block", "em_block"), ("valuation", "em_valuation"))
+    ],
+    # ── 东财**窗口族**三张（2026-11-11 登记，DEF-20261110-63）────────────────
+    #
+    # 🔴 为什么改了上面那条"刻意不登记"的决定：不登记的代价是**判据结构上永远判不到**
+    #    （RW-1 从本表推导域与规则）—— 而"判不到"与"判错"一样危险，因为没人知道它没被管。
+    #    正确的做法是**登记 + 把判据强度写实**，而不是留白：
+    #      · 它们的日期列是 `free_date`（解禁日）/`end_date`（报告期末）/`ex_date`（除权日），
+    #        **都不是请求日**；原始层目录键是**请求日** ⇒ 拿这些列逐日对照 = 一片假红（原注释的顾虑成立）；
+    #      · 所以这里用 `period_keyed=True`：**只做"该域落过东西"的存在性判据**，不做逐日对照。
+    #        ⚠️ 强度说实话：这条**弱**（它只证明"窗口族在落"，不证明"某个请求日没漏"）。
+    #      · 精确判据的正确对照源是 `biz.em_import_log`（`dataset + batch_key + fetched_at`）：
+    #        逐 (dataset × 请求日) 核原始层有没有 `<dataset>.gz`。本轮的通用框架
+    #        `lake_days()` **不支持按 dataset 过滤**（它按整表取日集合）⇒ 需要一条新的
+    #        非日频判据（与 `gpcw_check()`/`etf_check()` 同族的"专用判据"），登记为下一步。
+    #    口径提醒：`原始层.py::DOMAINS` 里 `eastmoney` 的文件名就是 `<dataset>.gz`（实测 33 个日目录）。
+    *[
+        {
+            "name": f"eastmoney.{ds}",
+            "domain": "eastmoney",
+            "key": "",
+            "table": table,
+            "date_col": "",
+            "lake_since": "@INIT",
+            "ident_lag": f"{ds}",
+            "period_keyed": True,        # 语义="本表不逐日比 lake"（见上）
+            "note": "窗口族：lake 只有事件日列（无请求日）⇒ 逐日对照一片假红；"
+                    "精确判据须按 em_import_log 的请求日，属 RW-1b 下一步",
+            "spec": f"{ds} 窗口族的源响应体（目录键=请求日；lake 侧无请求日列，故只判存在性）",
+        }
+        for ds, table in (("lockup", "em_lockup"), ("holder", "em_holder"),
+                          ("dividend", "em_dividend"))
     ],
     # ── 股票池：规则 SQL 快照（2026-10-13，B 路接入后补）────────────────────
     # ⚠️ **非日频**：按 `updated_at` 日组织（SQL 变更才新增一份，不覆盖）。

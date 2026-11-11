@@ -204,6 +204,13 @@ SUITES = [
     # **只报不判红**（本轮写权不含 cli.py），列在输出里以免藏盲区。
     ("dispatch", "check_dispatch_single_source.py",
      "域分派单一来源（四文件 0 直调/0 市场字面/0 spec 前缀；AST 扫描）"),
+    # 2026-11-11（DEF-20261110-36）：`strategy snapshot` 退役收口 —— 它 2026-09-28 就"退役"了，
+    # 但只补了一条 stderr 警告 ⇒ 照跑照产**前复权**基础层（与双视图口径不同），没有任何一层报错。
+    # 本套件钉四件：模块已移入 `_retired/` 且无残留导入；两个作用域的 `--help` 都标「已退役+替代入口」；
+    # 不带 `--i-know` ⇒ **rc=2 且不产文件**；带 `--i-know` ⇒ 明确 degraded（不是静默产出）。
+    # 可证伪性：同一文件跑主仓（未修）⇒ 判据 1/3 必红（红证留痕见缺陷单）。
+    ("snapshot_retired", "test_snapshot_retired.py",
+     "snapshot 退役收口（模块搬家/两处 --help 标注/缺省 rc=2 不产文件/--i-know 显式 degraded）"),
     # ================= 2026-10-21 深度审查「策略层测试有效性」两条新增（test-efficacy）========
     # 结构与行为两层分开两个文件：`test_engine_behaviors.py` 直喂引擎（撮合/会计层），
     # `test_layers.py` 走管线（跨层透传面 + 收敛）。

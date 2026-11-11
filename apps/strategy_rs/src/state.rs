@@ -224,13 +224,37 @@ pub(crate) fn verify_parquet(
             |r| r.get(0),
         )
         .map_err(|e| format!("error: 读回 {name}.parquet 失败（行数）: {e}"))?;
-    if n_got as usize != n_want {
+    // 🔴 **负例注入口（只给回归用，生产不设 = 行为不变）**：DEF-20261110-61 的验收要求
+    // 「构造读回不一致 ⇒ 进程 rc≠0」——而真实的磁盘写坏/DuckDB 少写**不可按需制造**，
+    // 故给出一个显式的期望偏移量：`ADATA_STATE_VERIFY_EXPECT_DELTA=N` 时按 `n_want+N`
+    // 比对行数，于是「写后读回」这条分支能被一个正常回测强制走红（见
+    // `工作区\缺陷单清理_20261111\_61_state_readback_check.py`）。
+    // 语义只允许**加严**（只接受非负整数；解析失败/为 0 ⇒ 不偏移），绕过不了核对本身。
+    let d = expect_delta();
+    let n_want_eff = n_want + d;
+    if n_got as usize != n_want_eff {
+        let note = if d == 0 {
+            String::new()
+        } else {
+            format!("（含回归注入偏移 +{d}，ADATA_STATE_VERIFY_EXPECT_DELTA）")
+        };
         return Err(format!(
-            "error: {name}.parquet 行数不符 —— 内存账本 {n_want} 行，文件实得 {n_got} 行\
-             （写入不完整，fail-closed）"
+            "error: {name}.parquet 行数不符 —— 内存账本 {n_want_eff} 行，文件实得 {n_got} 行\
+             （写入不完整，fail-closed）{note}"
         ));
     }
     Ok(())
+}
+
+/// 回归专用偏移量（`ADATA_STATE_VERIFY_EXPECT_DELTA`，见 `verify_parquet` 内说明）。
+///
+/// 只接受**非负整数**：负值等价于"让文件行数看起来更多"，那不是加严而是掩盖残缺，
+/// 故直接忽略（退化为 0）。未设该变量时向量零开销、行为与 DEF 修复前一致。
+fn expect_delta() -> usize {
+    match std::env::var("ADATA_STATE_VERIFY_EXPECT_DELTA") {
+        Ok(s) => s.trim().parse::<usize>().unwrap_or(0),
+        Err(_) => 0,
+    }
 }
 
 type PosRow = (String, String, String, i64, f64, String, f64);

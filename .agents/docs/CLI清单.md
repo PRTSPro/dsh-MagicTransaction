@@ -71,12 +71,12 @@
 | land | 工作台 | `scripts/v2/落地/加密重建.py` | `%PY% scripts\v2\落地\加密重建.py` | argparse | W | ✓ | ✓ | ✓ | 加密业务层 v2 批量重建器（P3）—— 事实层 → `ducklake_crypto_v2`， |
 | land | 稳定 | `scripts/v2/落地/加密静态站补数.py` | `%PY% scripts\v2\落地\加密静态站补数.py` | guard | W | — | — | — | 用 vision 静态站把 kline 原始层补齐（**只落原始层，不写库**；B 方案）。 |
 | land | 稳定 | `scripts/v2/落地/复权因子xdxr.py` | `%PY% scripts\v2\落地\复权因子xdxr.py` | argparse | — | — | — | — | T3b · 落地_复权因子xdxr(免费源自算) |
-| land | 工作台 | `scripts/v2/落地/复权因子落地.py` | `%PY% scripts\v2\落地\复权因子落地.py` | guard | — | — | ✓ | ✓ | T3 · 落地_复权因子 |
+| land | 一次性 | `scripts/v2/落地/复权因子落地.py` | `%PY% scripts\v2\落地\复权因子落地.py` | guard | — | — | ✓ | ✓ | T3 · 落地_复权因子 |
 | land | 工作台 | `scripts/v2/落地/实时快照.py` | `%PY% scripts\v2\落地\实时快照.py` | guard | — | — | ✓ | ✓ | 实时快照通道 —— A 股**当日快照**（协议正本；apps\live 只调用、不重写协议）。 |
 | land | 工作台 | `scripts/v2/落地/快讯日更.py` | `%PY% scripts\v2\落地\快讯日更.py` | argparse | — | ✓ | ✓ | ✓ | 快讯日更.py —— **消息面（快讯/新闻）拉取**：源原样字节 → 原始层 → 事实层 pa |
-| land | 工作台 | `scripts/v2/落地/指数成分月度落地.py` | `%PY% scripts\v2\落地\指数成分月度落地.py` | argparse | W | — | — | — | 指数成分月度快照落地(tushare index_weight → ducklake_pools |
+| land | 一次性 | `scripts/v2/落地/指数成分月度落地.py` | `%PY% scripts\v2\落地\指数成分月度落地.py` | argparse | W | — | — | — | 指数成分月度快照落地(tushare index_weight → ducklake_pools |
 | land | 稳定 | `scripts/v2/落地/指数日线腾讯.py` | `%PY% scripts\v2\落地\指数日线腾讯.py` | argparse | — | ✓ | ✓ | ✓ | T4i · 落地_指数日线腾讯(免费源) |
-| land | 稳定 | `scripts/v2/落地/日切片落地.py` | `%PY% scripts\v2\落地\日切片落地.py` | argparse | — | ✓ | — | — | T1 · 落地_日切片 |
+| land | 一次性 | `scripts/v2/落地/日切片落地.py` | `%PY% scripts\v2\落地\日切片落地.py` | argparse | — | ✓ | — | — | T1 · 落地_日切片 |
 | land | 稳定 | `scripts/v2/落地/期货日更.py` | `%PY% scripts\v2\落地\期货日更.py` | argparse | W | ✓ | ✓ | ✓ | 期货日更落地（新浪分钟/日线 + 东财合约清单 → ducklake_fut） |
 | land | 稳定 | `scripts/v2/落地/派生频率落地.py` | `%PY% scripts\v2\落地\派生频率落地.py` | argparse | — | ✓ | ✓ | ✓ | T3b · 落地_派生频率 |
 | land | 工作台 | `scripts/v2/落地/知识库元数据增强.py` | `%PY% scripts\v2\落地\知识库元数据增强.py` | argparse | — | ✓ | ✓ | ✓ | 知识库卡片元数据增强（架构约定·档2，2026-10-10）。 |
@@ -90,7 +90,7 @@
 | land | 稳定 | `scripts/v2/落地/财务免费源日更.py` | `%PY% scripts\v2\落地\财务免费源日更.py` | guard | W | ✓ | ✓ | ✓ | ⑨ 落地_财务免费源日更(通达信 gpcw 期文件 → ducklake_fin) |
 | land | 一次性 | `scripts/v2/落地/财务公告流.py` | `%PY% scripts\v2\落地\财务公告流.py` | guard | W | — | ✓ | ✓ | ⑪ 落地_财务公告流【已退役 2026-10-05】 |
 | land | 稳定 | `scripts/v2/落地/财务指标工厂.py` | `%PY% scripts\v2\落地\财务指标工厂.py` | guard | W | ✓ | ✓ | ✓ | ⑩ 财务指标工厂:gpcw 三大报表 → fina_indicator 派生指标(ind_cal |
-| land | 工作台 | `scripts/v2/落地/财务数据落地.py` | `%PY% scripts\v2\落地\财务数据落地.py` | guard | — | ✓ | — | — | T6 · 落地_财务数据 |
+| land | 一次性 | `scripts/v2/落地/财务数据落地.py` | `%PY% scripts\v2\落地\财务数据落地.py` | guard | — | ✓ | — | — | T6 · 落地_财务数据 |
 | land | 稳定 | `scripts/v2/落地/财务时点事件落地.py` | `%PY% scripts\v2\落地\财务时点事件落地.py` | guard | W | ✓ | ✓ | ✓ | 财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化进 duckla |
 | land | 稳定 | `scripts/v2/落地/财务视图重铸.py` | `%PY% scripts\v2\落地\财务视图重铸.py` | guard | W | ✓ | ✓ | ✓ | 财务视图重铸 —— 九张财务事实表 → `biz` lake 视图的**唯一重铸入口**（DEF |
 | qc | 工作台 | `scripts/v2/质检/A股制度与流动性实测.py` | `%PY% scripts\v2\质检\A股制度与流动性实测.py` | argparse | — | — | ✓ | ✓ | A股制度与流动性实测：用本机全量分钟数据实证交易制度约束与容量锚。 |
@@ -210,7 +210,6 @@
 | app | 稳定性 | 子命令 | 真实命令 |
 |:--|:--|:--|:--|
 | `live` | 稳定 | （未声明） | `%PY% -m live --help` |
-| `strategy` | 稳定 | `paper` | `%PY% -m strategy paper --help` |
 | `strategy` | 稳定 | `backtest` | `%PY% -m strategy backtest --help` |
 | `strategy` | 稳定 | `verdict` | `%PY% -m strategy verdict --help` |
 | `strategy` | 稳定 | `review` | `%PY% -m strategy review --help` |
@@ -226,6 +225,7 @@
 | `strategy` | 稳定 | `loop` | `%PY% -m strategy loop --help` |
 | `strategy` | 稳定 | `mat` | `%PY% -m strategy mat --help` |
 | `sim_train` | 稳定 | （未声明） | `%PY% -m sim_train --help` |
+| `strategy` | 一次性 | `paper` | `%PY% -m strategy paper --help` |
 
 ## 3. 库豁免（6 个，非 CLI 面）
 

@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 r"""快照导出（strategy snapshot）—— 回测数据定格的统一入口（2026-09-25 固化，取代工作区一次性脚本）。
 
+🔴 **已退役（2026-09-28 直连改造；2026-11-11 移入 `_retired/`，DEF-20261110-36）**：
+本模块造的基础层是**前复权**，与双视图消费侧（后复权信号 + 原始价撮合）口径不一致；
+生产回测一律用 `CONFIG.bars="lake"`。保留它只为**复现历史快照产物**，且只能经
+`python -m strategy snapshot --i-know` 走到（缺省 rc=2，见 `cli._snapshot`）。
+
 三层契约（2026-09-25 架构讨论定稿）：事实层管真（原始凭证）、业务层管稳（后复权物化）、
 快照管用（按消费场景现场缩放）。本模块把"缩放"从各工作区临时脚本收编为体系内正式命令：
 
@@ -35,8 +40,8 @@ from typing import Any
 
 import duckdb
 
-from . import dblink
-from .errors import BadArgs
+from .. import dblink
+from ..errors import BadArgs
 
 # 财务库：2026-09-29 由单体 financial.duckdb 迁入 DuckLake（ducklake_fin）。
 # 2026-09-30 CLI 审计 P1-2：原先直连已删除的 financial.duckdb → rc=3
@@ -153,7 +158,7 @@ def run_snapshot(*, spec: list[str], start: str, end: str, out: str,
     if os.path.exists(out):
         raise BadArgs(f"--out 已存在，拒绝覆盖（快照即版本，重导请改名或先删）：{out}")
 
-    from .universe import resolve
+    from ..universe import resolve
     res = resolve(spec, start, end)
     codes = res["codes"][:limit] if limit else res["codes"]
     if not codes:

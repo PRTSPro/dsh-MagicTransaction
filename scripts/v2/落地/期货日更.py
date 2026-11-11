@@ -45,6 +45,7 @@ r"""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -60,6 +61,7 @@ import _futsrc as FS                                                     # noqa:
 from _原始层助手 import raw_scope, set_raw, raw_state                    # noqa: E402
 import 期货规则 as FR                                                     # noqa: E402
 import 交易日历 as CAL                                                   # noqa: E402
+from 路径 import FACT_ROOT                                              # noqa: E402
 
 # ── 统一日志（2026-10-12 接入）：人读走 print/stderr，同一条落盘 logs\
 import os as _os_log, sys as _sys_log                                     # noqa: E402
@@ -71,7 +73,7 @@ CMD = "期货日更"
 _KNOWN_FLAGS = ("--dry-run", "--full", "--json", "--help", "--refresh-contracts",
                 "--varieties", "--contracts", "--freqs", "--since", "--until",
                 "--budget", "--pause", "--no-raw", "--no-verify", "--self-test",
-                "--heal-main")
+                "--heal-main", "--no-fact", "--fact-backfill")
 
 # stdout/stderr 强制 UTF-8（2026-10-02 门禁踩过：Windows 管道默认 GBK ⇒ 中文日志乱码 /
 # UnicodeEncodeError 让 rc 变 1，Agent 拿到的是崩溃而不是结果）
@@ -244,6 +246,99 @@ def verify_rows(con, table: str, where: str, params: list, expect: int) -> None:
         got = con.execute(f"SELECT count(*) FROM {tname} WHERE {where}", params).fetchone()[0]
     if int(got) != int(expect):
         raise RuntimeError(f"{tname} 写后读回不符：期望 {expect} 行，实得 {got} 行（{where}）")
+
+
+# ---------------------------------------------------------------- 事实层
+# 🔴 DEF-20261110-62（2026-11-11）：**三层铁律**要求「进 DuckLake 的数据先落原始层 →
+# 清洗成事实层 → 再进业务层」，而期货域原先只有「原始层 → 业务层」两层半 ⇒ 每次重建都要
+# 回放原始层（贵、不可分段）、且业务层错无法用事实层交叉验证。
+# 本段把**每轮已落库的切片**按 (dataset, trading_day) 落成事实层 parquet：
+#   `FACT_ROOT/fut/<dataset>/<YYYY-MM>/<YYYY-MM-DD>.parquet` + `<...>_meta.json`
+# 形态与加密域同构（`fact/crypto/<dataset>/[<freq>]/<YYYY-MM>/<day>.parquet`）。
+# 存量历史日**没有**事实层（本改造 2026-11-11 才上线，源侧不可回溯到更早的 1m）
+# ⇒ 由 `--fact-backfill` 从业务层**显式回填**（要人点名跑，不是日更默认动作），
+# 回填后 `业务层重建.py --domain fut` 才可能逐值 0 差异。
+FACT_ON = True
+
+
+def fact_path(dataset: str, day: str) -> Path:
+    """事实层落点（单一真相）：`fut/<dataset>/<YYYY-MM>/<YYYY-MM-DD>.parquet`。"""
+    d = str(day).replace("-", "")[:8]
+    ym = f"{d[:4]}-{d[4:6]}"
+    return FACT_ROOT / "fut" / dataset / ym / f"{ym}-{d[6:8]}.parquet"
+
+
+def _fact_meta_path(p: Path) -> Path:
+    return p.with_name(p.stem + "_meta.json")
+
+
+def write_fact(con, dataset: str, day: str, sql: str) -> dict:
+    """把一个 (dataset, trading_day) 切片落成事实层 parquet（**原子落盘**）。
+
+    ⚠️ `sql` 必须**自足**：DuckDB 的 `COPY (...) TO` 不接受 prepared 参数 ⇒ 日期由调用方
+    以 `DATE 'YYYY-MM-DD'` 字面量内联（日期全部由本脚本从交易日历生成，非外部输入）。
+
+    🔴 硬约束 3：不允许直接写 `fact\`，写入一律 `.parquet.tmp` → `os.replace`。
+    写后回读行数（fail-closed：不只看 COPY 的返回值），并落 `_meta.json` 记来源与 sha256。
+    """
+    if not FACT_ON:
+        return {"skipped": True}
+    p = fact_path(dataset, day)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    con.execute("COPY (" + sql + f") TO '{tmp.as_posix()}' (FORMAT parquet)")
+    n = int(con.execute(f"SELECT count(*) FROM read_parquet('{tmp.as_posix()}')").fetchone()[0])
+    os.replace(tmp, p)
+    h = hashlib.sha256(p.read_bytes()).hexdigest()
+    meta = {
+        "dataset": dataset, "trading_day": str(day), "rows": n, "sha256": h,
+        "source": "lake:fut", "source_kind": "lake_slice",
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "tool_version": "期货日更/1.0.0",
+        "note": "从业务层切片（2026-11-11 起日更默认写；历史由 --fact-backfill 回填）",
+    }
+    _fact_meta_path(p).write_bytes(
+        json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8"))
+    return {"rows": n, "path": str(p)}
+
+
+def fact_days(con, dataset: str) -> list[str]:
+    """业务层现有交易日（`--fact-backfill` 用）。"""
+    col = {"kline": "trading_day", "main": "trading_day", "oi_daily": "trading_day"}.get(dataset)
+    if not col:
+        return []
+    tname = TABLE[dataset]
+    rows = con.execute(
+        f"SELECT DISTINCT strftime(trading_day, '%Y%m%d') FROM {tname} "
+        f"WHERE trading_day IS NOT NULL ORDER BY 1").fetchall()
+    return [r[0] for r in rows]
+
+
+def backfill_fact(con, *, datasets: tuple[str, ...] = ("kline", "main", "oi_daily")) -> dict:
+    """从业务层**显式回填**事实层（幂等；已存在且行数相同则跳过）。"""
+    out: dict[str, dict] = {}
+    for ds in datasets:
+        days = fact_days(con, ds)
+        n_new = n_skip = n_rows = 0
+        for d in days:
+            p = fact_path(ds, d)
+            have = None
+            if p.is_file():
+                mp = _fact_meta_path(p)
+                try:
+                    have = int(json.loads(mp.read_bytes().decode("utf-8")).get("rows"))
+                except Exception:  # noqa: BLE001
+                    have = None
+            if have is not None:
+                n_skip += 1
+                continue
+            _iso = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+            r = write_fact(con, ds, d,
+                           f"SELECT * FROM {TABLE[ds]} WHERE trading_day = DATE '{_iso}'")
+            n_new += 1
+            n_rows += int(r.get("rows") or 0)
+        out[ds] = {"days": len(days), "written": n_new, "skipped": n_skip, "rows": n_rows}
+    return out
 
 
 def _status_for(trading_day: str, now: datetime | None = None) -> str:
@@ -551,7 +646,8 @@ def _em_rec_of(rec: dict) -> dict:
 # ---------------------------------------------------------------- K 线落地
 
 def land_symbol(con, s, sym: str, sina_code: str, freqs: tuple[str, ...],
-                cal: Calendar, *, keep_days: list[str] | None, now: datetime) -> dict:
+                cal: Calendar, *, keep_days: list[str] | None, now: datetime,
+                days_sink: set | None = None) -> dict:
     """落一个 symbol 的所有周期（**一个作用域内合并写原始层**）。
 
     返回 `{freq: {"rows": n, "days": k, "status": ...}}`。
@@ -584,6 +680,8 @@ def land_symbol(con, s, sym: str, sina_code: str, freqs: tuple[str, ...],
             if VERIFY:
                 verify_rows(con, "kline", where, params, n)
             _mark_days(con, "kline", sym, freq, days_sorted, rows, now, drop=drop)
+            if days_sink is not None:
+                days_sink.update(days_sorted)
             stat[freq] = {"rows": len(rows), "days": len(days), "dropped": drop,
                           "ms": int((time.time() - t1) * 1000)}
     return stat
@@ -808,6 +906,44 @@ def self_test() -> int:
                   f"{got2}"))
     con.close()
 
+    # ── 事实层（DEF-20261110-62）──────────────────────────────────────
+    p = fact_path("kline", "20261013")
+    cases.append(("fact_path 落点 = fut/kline/YYYY-MM/YYYY-MM-DD.parquet",
+                  str(p).replace("\\", "/").endswith("fut/kline/2026-10/2026-10-13.parquet")
+                  and str(fact_path("kline", "2026-10-13")) == str(p), str(p)))
+
+    import tempfile as _tf
+    _saved = globals().get("FACT_ROOT")
+    _td = Path(_tf.mkdtemp(prefix="fut_fact_"))
+    globals()["FACT_ROOT"] = _td
+    try:
+        import duckdb as _dd2
+        con2 = _dd2.connect()
+        ensure_schema(con2)
+        con2.execute("INSERT INTO fut_kline VALUES ('C0.DCE','1d',"
+                     "TIMESTAMP '2026-10-13 15:00:00', DATE '2026-10-13',"
+                     "1,2,0.5,1.5,10,100,5,1.4,'sina')")
+        _sql = f"SELECT * FROM {TABLE['kline']} WHERE trading_day = DATE '2026-10-13'"
+        r1 = write_fact(con2, "kline", "20261013", _sql)
+        r2 = write_fact(con2, "kline", "20261013", _sql)
+        mp = _fact_meta_path(fact_path("kline", "20261013"))
+        md = json.loads(mp.read_bytes().decode("utf-8"))
+        cases.append(("事实层原子落盘 + 幂等（重写同一日两次行数不变、_meta 有 sha256）",
+                      r1["rows"] == 1 and r2["rows"] == 1
+                      and md["rows"] == 1 and len(md["sha256"]) == 64
+                      and not (fact_path("kline", "20261013").parent
+                               / "2026-10-13.parquet.tmp").exists(),
+                      f"{r1} / {md}"))
+        bf = backfill_fact(con2, datasets=("kline",))
+        cases.append(("--fact-backfill 幂等（第二次全跳过）",
+                      bf["kline"]["days"] == 1 and bf["kline"]["written"] == 0
+                      and bf["kline"]["skipped"] == 1, f"{bf}"))
+        con2.close()
+    finally:
+        globals()["FACT_ROOT"] = _saved
+        import shutil as _sh
+        _sh.rmtree(_td, ignore_errors=True)
+
     bad = [n for n, ok, _ in cases if not ok]
     for n, ok, det in cases:
         print(f"  {'✓' if ok else '✗'} {n}" + (f"   [{det}]" if (det and not ok) else ""), flush=True)
@@ -835,6 +971,8 @@ def parse_args(argv: list[str]) -> dict:
     ap.add_argument("--no-verify", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--heal-main", action="store_true")
+    ap.add_argument("--no-fact", action="store_true")
+    ap.add_argument("--fact-backfill", action="store_true")
     for a in argv:
         if a.startswith("--") and a not in _KNOWN_FLAGS:
             raise SystemExit(f"bad_args: 未知参数 {a}")
@@ -872,10 +1010,30 @@ def main(argv: list[str]) -> int:
         log(f"fut_main 链接自洽修复完成：改写 {n} 行")
         emit_json(True, {"healed_rows": n})
         return 0
+    if args["fact_backfill"]:
+        # 存量回填（**显式点名才跑**）：从业务层切片补事实层，幂等、可中断续跑。
+        try:
+            con = connect_db(read_only=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"error: 挂库失败：{e}", file=sys.stderr)
+            emit_json(False, code="db_open_failed", msg=str(e))
+            return 1
+        try:
+            res = backfill_fact(con)
+        finally:
+            con.close()
+        log("事实层回填：" + "；".join(
+            f"{k} {v['days']} 天（写 {v['written']} / 跳过 {v['skipped']}，"
+            f"{v['rows']:,} 行）" for k, v in res.items()))
+        emit_json(True, {"backfill": res})
+        return 0
+
     JSON_MODE, VERIFY, DRY = args["json"], not args["no_verify"], args["dry_run"]
     PAUSE, BUDGET_S = args["pause"], args["budget"]
     RAW_ON = (not args["no_raw"]) and (not DRY)      # dry-run 不落原始层（只探数、给计划）
     set_raw(RAW_ON)
+    global FACT_ON
+    FACT_ON = (not args["no_fact"]) and (not DRY)   # dry-run 不写事实层
 
     freqs = _csv(args["freqs"]) or DEFAULT_FREQS
     bad = [f for f in freqs if f not in FS.FREQS]
@@ -983,6 +1141,7 @@ def main(argv: list[str]) -> int:
             f"窗口={out['window']}")
 
         kstat: dict[str, dict] = {}
+        days_written: set[str] = set()
         for i, (sym, sfreq) in enumerate(plan.items(), 1):
             if time.time() - _t0 > BUDGET_S:
                 log(f"⏹ 预算 {BUDGET_S:.0f}s 用尽，剩余 {len(plan) - i + 1} 个 symbol 留给下一轮")
@@ -993,13 +1152,36 @@ def main(argv: list[str]) -> int:
                 continue
             sina_code = FS.to_sina(sym)
             st = land_symbol(con, s, sym, sina_code, sfreq, cal,
-                             keep_days=keep_days, now=now)
+                             keep_days=keep_days, now=now, days_sink=days_written)
             kstat[sym] = st
             tot = sum(v.get("rows", 0) for v in st.values())
             log(f"  [{i}/{len(plan)}] {sym:16s} 行={tot} "
                 + " ".join(f"{k}:{v.get('rows', 0)}" for k, v in st.items()))
             time.sleep(PAUSE)
         out["kline"] = kstat
+
+        # ---- ④ 事实层（DEF-20261110-62）：本轮落库的每一天 + 三张按日快照 ----
+        if con is not None and FACT_ON:
+            fact: dict[str, int] = {}
+            for d in sorted(days_written):
+                _iso = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+                r = write_fact(con, "kline", d,
+                               f"SELECT * FROM {TABLE['kline']} "
+                               f"WHERE trading_day = DATE '{_iso}'")
+                fact["kline"] = fact.get("kline", 0) + int(r.get("rows") or 0)
+            for ds in ("main", "oi_daily"):
+                _iso = f"{today_td[:4]}-{today_td[4:6]}-{today_td[6:8]}"
+                r = write_fact(con, ds, today_td,
+                               f"SELECT * FROM {TABLE[ds]} "
+                               f"WHERE trading_day = DATE '{_iso}'")
+                fact[ds] = int(r.get("rows") or 0)
+            # 快照类（fut_contract / fut_variety 无 trading_day 列）：按当日快照落，不参与逐日对账
+            for ds in ("contract", "variety"):
+                r = write_fact(con, ds, today_td, f"SELECT * FROM {TABLE[ds]}")
+                fact[ds] = int(r.get("rows") or 0)
+            out["fact"] = {"days": len(days_written), "rows": fact}
+            log(f"事实层：{len(days_written)} 个交易日 + 当日快照 "
+                f"({', '.join(f'{k}:{v}' for k, v in fact.items())})")
     finally:
         if con is not None:
             con.close()

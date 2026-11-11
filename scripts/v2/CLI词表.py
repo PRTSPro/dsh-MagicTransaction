@@ -13,8 +13,8 @@ r"""CLI 词表与别名表（2026-10-20 CLI 升级轮批 C）。
 存量 16 个入口有中文旗标（`--日期` `--起` `--止` `--补漏` `--只做md` `--引擎` `--忽略锁` …），
 契约冻结**不许改名**；但如果不约束新增，词表只会越来越乱。判据 F14 因此这样定：
 
-  1. **存量**：出现在 `LEGACY_CJK` 里的中文旗标 → 不判（登记即豁免，理由=冻结）；
-  2. **新增**：任何**不在** `LEGACY_CJK` 里的中文旗标 → **红**（要么改英文，要么先登记进本表并由老板拍板）；
+  1. **存量**：出现在 `LEGACY_CJK` / `RETIRED_CJK` 里的中文旗标 → 不判（登记即豁免，理由=冻结）；
+  2. **新增**：任何**不在**上面两张表里的中文旗标 → **红**（要么改英文，要么先登记进本表并由老板拍板）；
   3. 英文旗标必须是 `[a-z][a-z0-9-]*`（不许下划线/大写/中英混拼）→ 红；
   4. 别名（`ALIASES`）里的英文名 → 只做**文档提示**，不强制脚本实现（实现由批 C 的采纳清单推进）。
 
@@ -53,8 +53,6 @@ LEGACY_CJK: dict[str, str] = {
     "--重算自": "复权因子xdxr",
     "--限": "复权因子xdxr",
     "--回补": "指数日线腾讯",
-    "--回溯天数": "日切片落地",
-    "--强制日": "日切片落地",
     "--引擎": "知识库入库",
     "--忽略锁": "知识库入库",
     "--排除": "知识库入库",
@@ -70,6 +68,19 @@ LEGACY_CJK: dict[str, str] = {
     "--期": "财务免费源日更",
     "--重建视图": "财务免费源日更",
     "--报表": "财务指标工厂",
+}
+
+#: **退役词条**（2026-11-11，DEF-20261110-27）：所属入口**全部已退役**的中文旗标。
+#:
+#: 为什么单列而不是直接删：这些脚本还在树上（默认 rc=2 拒跑），它们的 `_KNOWN_FLAGS` 里还写着这些
+#: 汉字 —— 直接删词条会让 F14 把退役脚本判成"新增中文旗标"。所以口径是**跟着入口一起退场**：
+#:   · 词条留在这里 ⇒ F14 仍视为"已登记"，不产生假红；
+#:   · 判据 F22 盯着「词条所属入口必须都 `retired=True`」+「在役入口不许用这些旗标」
+#:     + 「LEGACY_CJK 里不许留全退役的词条」⇒ 退场是**搬一次、有判据**，不是靠记忆。
+#: 新增方式：脚本退休时把它的词条从 `LEGACY_CJK` **搬**到这里（值填入口名，与注册表 `verb` 一致）。
+RETIRED_CJK: dict[str, str] = {
+    "--回溯天数": "日切片落地",
+    "--强制日": "日切片落地",
     "--增量": "财务数据落地",
     "--注册视图": "财务数据落地",
     "--表": "财务数据落地",
@@ -115,10 +126,19 @@ def is_canonical(flag: str) -> bool:
     return bool(CANON.match(flag))
 
 
+def owners(entry_names: str) -> list[str]:
+    """把 `LEGACY_CJK` / `RETIRED_CJK` 的"所属入口"值拆成名字列表（`、` 分隔）。"""
+    return [s.strip() for s in str(entry_names).split("、") if s.strip()]
+
+
 def classify(flag: str) -> str:
-    """`canonical` / `legacy-cjk` / `new-cjk` / `bad-shape`。"""
+    """`canonical` / `legacy-cjk` / `new-cjk` / `bad-shape`。
+
+    `RETIRED_CJK` 里的词条也归 `legacy-cjk`：它们**已登记**（所属入口确用过），只是入口退役了 ——
+    F14 因而不产生假红，退场由 F22 单独判（词条必须跟着入口走，别留在 LEGACY_CJK）。
+    """
     if CJK.match(flag):
-        return "legacy-cjk" if flag in LEGACY_CJK else "new-cjk"
+        return "legacy-cjk" if (flag in LEGACY_CJK or flag in RETIRED_CJK) else "new-cjk"
     return "canonical" if is_canonical(flag) else "bad-shape"
 
 
