@@ -64,12 +64,18 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
 
   | 文件 | 内容 |
   |:--|:--|
-  | `state.json` | 每任务：paused / lastScheduledAt / 最近一次 run / 计数器（原子写） |
-  | `runs.jsonl` | 审计流水：每次尝试一行（runId/trigger/rc/耗时/日志路径/输出尾） |
+  | `state.json` | 每任务：paused / lastScheduledAt / 最近一次 run / 计数器 / **inFlight（在飞）** / **interrupted（最近一次中断）**；顶层另有 `engine{id,pid,startedAt,codeVersion}`（原子写） |
+  | `runs.jsonl` | **终态**审计流水：一次 runTask 结束（成功/失败/超时/spawn_error/`interrupted`）一行，带 `runId/trigger/rc/耗时/当日 catchUpFor/日志路径/输出尾`。**只在收尾时写** —— "起跑了但没跑完"在这里**没有**记录（见下一行） |
+  | `runs_started.jsonl` | **启动态**账本（2026-11-11 加）：一次 attempt 起跑即一行 `kind:'start'`（`runId/task/trigger/startedAt/engineId/enginePid/catchUpFor/logPath`）。用来证明"槽位确实起跑过"；**有 start ≠ 跑完** |
   | `alerts.jsonl` | 失败告警流水（`alertOn: ["fail"]`） |
   | `runs\<ts>-<task>-<runId>.log` | 单次运行的完整输出（argv / cwd / stdout / stderr / spawnError） |
-  | `scheduler.log` | 调度器自身日志（装载、补跑判定、跳跑、失败） |
+  | `scheduler.log` | 调度器自身日志（装载、补跑判定、跳跑、失败、**重启对账**、代码版本） |
   | `control.token` | 本机同用户令牌（60 秒内可轮换：删掉它 → 重启插件即重生成） |
+
+  > 🔴 **两个账本别混读**（2026-11-11 DEF-20261111-07 的血泪）：`runs.jsonl` 是**终态**，
+  > `runs_started.jsonl` 是**启动态**。2026-11-10 22:40 `research` 被 DSH 自动升级杀掉进程树
+  > （22:42:25），因为旧版只有终态账本 ⇒ 它在 `runs.jsonl` 里"从未存在"，
+  > 体检只能误报"未触发"。判"某槽位有没有跑成"必须**同时**看两个账本。
 
 ## 4. 任务定义 schema（`tasks.json`）
 
@@ -92,8 +98,8 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
       "timeoutSec": 3600,               // 超时：整棵进程树终止，status=timeout
       "retries": 0,                     // 失败重试次数（不含首次）
       "retryDelaySec": 60,              // 重试间隔
-      "catchUp": "once",                // 漏跑策略：once=补一次 / skip=不补（默认）
-      "maxCatchUpMinutes": 180,         // 补跑窗口：超出窗口只记 skipped，不补
+      "catchUp": "once",                // 漏跑/中断策略：once=补一次 / skip=不补（默认）
+      "maxCatchUpMinutes": 180,         // 补跑窗口：超出窗口只记 skipped/interrupted，不补
       "dependsOn": ["poc-tick"],        // 上游最近一次必须 success，否则本次记 blocked
       "alertOn": ["fail"],              // 失败写 alerts.jsonl（后续可接通知）
       "stdoutTailKiB": 64               // 输出进内存的尾部上限（全文另有 spill 文件）
@@ -114,15 +120,28 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
   arm ──┴─► due ──► queued ──► running ──┬─► success ──► arm（推进 nextFire）
                              ▲            ├─► failed  ──► retry（retries）──► alerts.jsonl
                              │            ├─► timeout ──► alerts.jsonl
-     running 中又来一次 ⇒ skipped（不排队、不并发）        └─► spawn_error（exe 解析/spawn 抛错）
-                             │
+     running 中又来一次 ⇒ skipped（不排队、不并发）        ├─► spawn_error（exe 解析/spawn 抛错）
+                             │            └─► interrupted（引擎重启对账：有 start 无 finish）
               dependsOn 上游最近一次非 success ⇒ blocked
               插件停用/卸载 ⇒ 在跑的子进程整树 terminate
 ```
 
 - **防重入**：内存 `running` 标志 + 先推进 `nextFire` 再执行 ⇒ 上一轮没跑完时，本次只记 `skipped`，不排队、不并发。
 - **漏跑**：激活时用 `state.lastScheduledAt` 与当前时间算错过次数；`catchUp=once` 且未超 `maxCatchUpMinutes` ⇒ 立即补跑一次（trigger=`catchup`），否则只记 `skipped`。
-- **重启恢复**：调度状态全在 `state.json`；DSH 重启后插件重新激活，按"加载定义 → 读状态 → 算下次 → 补跑判定"恢复。
+- **在飞与中断（2026-11-11 加，核心）**：每次 attempt 拿到子进程后立刻写
+  `runs_started.jsonl`（`kind:start`）+ `state.inFlight`，收尾时清 `inFlight` 并写 `runs.jsonl` 终态。
+  引擎重启时（`start()` 里 `reconcileInflight()`）把**上一引擎实例**留下的「有 start 无 finish」
+  对账成 `status:'interrupted'` 终态：写 `runs.jsonl`、清 `inFlight`、存 `state.interrupted`，
+  然后按任务自己的策略决定补跑：
+  - `catchUp=once` 且 `now - startedAt ≤ maxCatchUpMinutes` ⇒ 立即补跑一次，终态记录带
+    `catchUpFor=<被中断的原槽位 ms>`（体检靠它把补跑挂回原槽位；**只有补跑成功才转绿**）；
+  - 超窗 / `catchUp=skip` ⇒ 只记账不补跑（`scheduler.log` 写明原因，数据缺口人工处理）。
+  > ⚠️ 判据细节：`SubprocessHandle` **不暴露子进程 pid**（`@deepseek-ai/dsh-subprocess` 的
+  > types.d.ts 实测），所以"进程已不在"用 **`engineId`（每次 `start()` 随机生成）不同** 来判：
+  > 旧引擎实例已 dispose ⇒ 它托管的 Windows Job 整树终止。插件「停用→启用」会换 engineId
+  > 但 DSH 进程 pid 不变 ⇒ 不能用 pid 判。
+- **重启恢复**：调度状态全在 `state.json`；DSH 重启后插件重新激活，按"加载定义 → 读状态 →
+  **在飞对账** → 算下次 → 补跑判定"恢复。
 - **单实例**：状态目录是单一真源，两个 DSH 实例同时挂同一 profile 会互相覆盖 `state.json`（见"已知限制"）。
 
 ## 6. 安全边界
@@ -139,6 +158,11 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
 3. `dependsOn` 只看"上游最近一次结果"，不做"今日第 N 次成功"这类日历语义。
 4. 告警只落 `alerts.jsonl` + 仪表盘红行，没接通知渠道（后续可接 DSH 的 webhook/schedule）。
 5. ~~没有 Client 半~~ → **已补**：`ui\` 子包在 DSH GUI 左侧栏提供「数据日更」入口（整页调度台）。仍是"全局页面"形态，**没有**做"聊天窗格里的小卡片"，也没有右侧栏 tab（见 §3 的理由）。
+6. **在飞对账的边界（2026-11-11）**：只能证明"有起点、没有终点"，不能证明子进程真的死了（seam 不暴露 pid）。
+   若极端情况下子进程在引擎重启后仍存活，补跑会与它并发 —— 真日更有跨进程写锁兜底（后到者让路/rc=3），
+   不会写坏数据。插件热重载期间正在跑的任务也可能被记成 interrupted（旧实例 dispose 会终止其进程树）
+   ⇒ **换代码尽量选空闲窗口**。⚠️ 多实例共享同一 `state.json` 时（见 §7.2），第二个实例启动会对账出
+   "对方在飞"⇒ 把别人的运行判成 interrupted；**单实例是硬前提**，多开前先隔离状态目录。
 
 ## 8. 文件
 
@@ -147,6 +171,7 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
 | `index.js` | Cordis 入口：`inject=['webServer','connection','subprocess','clientModules']`，带 `?v=` 装载 engine（改代码只需停用→启用） |
 | `engine.js` | 引擎：cron 匹配 / 调度 tick / spawn 与超时 / 状态机 / 路由（页面、state、log、ui 自证、action）与 HTML 渲染 |
 | `tasks.json` | **任务定义唯一真源**（入仓、可版本化） |
+| `test\inflight.test.mjs` | 在飞/中断记账回归（`node --test apps\dsh_data_daily\test\inflight.test.mjs`；跑临时 DSH_HOME，不碰真实状态） |
 | `cordis.patch.yml` | bundle 补丁：插入一行 `data-daily`，`config.tasksFile` 指向上面的文件 |
 | `locale/{zh,en}.json` / `icon.svg` | 插件管理页的标题/说明/图标 |
 | `ui/` | **UI 半（独立 bundle `@local/dsh-data-daily-ui`）**：`client.js` 手写零构建，注册 `sidebar.panellist`（左侧栏入口）+ `main`（整页）；数据全部走上面那套 `/data-daily/api/*` |

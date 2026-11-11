@@ -16,9 +16,22 @@
  *      超时可整树终止，输出有界 + spill 全文）；
  *   4) 在既有 Web 载体上注册 `/data-daily`（服务端渲染 HTML + JSON API）——
  *      零前端构建、改完不用刷页面。
+ *   5) **在飞记账**（2026-11-11 加，DEF-20261111-07）：每次 attempt 拿到子进程后，先把
+ *      `kind=start` 记录追加到 `runs_started.jsonl`、并在 `state.json` 的
+ *      `tasks[id].inFlight` 落一份；引擎重启时把「有 start 无 finish」对账成 `interrupted`
+ *      **终态**（追加进 `runs.jsonl`），再按任务自己的 `catchUp` / `maxCatchUpMinutes`
+ *      决定是否补跑一次（补跑记录带 `catchUpFor` = 被中断的那个槽位）。
+ *      为什么：2026-11-10 22:40 `research` **被 DSH 自动升级杀掉进程树**（22:42:25），
+ *      旧引擎既没有在飞账本、重启后的补跑判定又因 `lastScheduledAt` 已推进而算出
+ *      「漏跑 0 次」⇒ 既没人补跑、也没人知道；⑫ 只能把它误读成「未触发」。
  *
- * 状态落点：$DSH_HOME/storages/data-daily/（state.json / runs.jsonl / alerts.jsonl /
- * control.token / runs/*.log）。任务定义入仓、运行状态不进仓。
+ * 状态落点：$DSH_HOME/storages/data-daily/（state.json / runs.jsonl / runs_started.jsonl /
+ * alerts.jsonl / control.token / runs/*.log）。任务定义入仓、运行状态不进仓。
+ * 🔴 两个账本的分工（别混读）：
+ *   · `runs_started.jsonl` = **启动态**：一次 attempt 一行 `{kind:'start', runId, task, trigger,
+ *     startedAt, engineId, enginePid, catchUpFor, logPath}`。**不代表跑完**。
+ *   · `runs.jsonl` = **终态**：一次 runTask 结束（或重启对账判为 `interrupted`）后一行，
+ *     带 status / exitCode / endedAt / durationMs。⑫ 的「触发」口径以它为准。
  */
 import {
   appendFileSync,
@@ -53,6 +66,12 @@ const MAX_BODY_BYTES = 64 * 1024
 const TAIL_BYTES = 4000
 /** 保留的 run 日志文件条数（runs.jsonl 是审计流水，不裁）。 */
 const KEEP_RUN_LOG_FILES = 200
+
+/** 启动态账本文件名（每 attempt 一行 start；终态仍写 runs.jsonl）。 */
+const STARTS_LEDGER_NAME = 'runs_started.jsonl'
+
+/** 引擎代码版本 —— 启动日志里打出来，热重载后据此确认**新代码真的生效**（不是"以为生效"）。 */
+const ENGINE_CODE_VERSION = 'inflight-ledger/1 (2026-11-11)'
 
 /* -------------------------------------------------------------- 小工具 */
 
@@ -109,6 +128,29 @@ function writeJsonAtomic(file, value) {
   const tmp = file + '.' + process.pid + '.tmp'
   writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8')
   renameSync(tmp, file)
+}
+
+/** 逐行读 JSONL（坏行跳过并计数，不阻断调度；`bad` > 0 会进 scheduler.log）。 */
+function readJsonlFile(file) {
+  if (!existsSync(file)) return { rows: [], bad: 0 }
+  const raw = readFileSync(file, 'utf8')
+  const rows = []
+  let bad = 0
+  for (const line of raw.split(/\r?\n/)) {
+    const text = line.trim()
+    if (text === '') continue
+    try {
+      rows.push(JSON.parse(text))
+    } catch {
+      bad += 1
+    }
+  }
+  return { rows, bad }
+}
+
+/** 一轮 runTask 的基准 runId：重试的 attempt 记作 `<base>.1`、`<base>.2`…；终态按基准配对。 */
+function baseRunId(runId) {
+  return String(runId ?? '').split('.')[0]
 }
 
 /* ------------------------------------------------------------ cron 实现 */
@@ -263,9 +305,13 @@ export async function start(ctx, config = {}) {
   mkdirSync(runsDir, { recursive: true })
   const stateFile = path.join(stateDir, 'state.json')
   const runsLedger = path.join(stateDir, 'runs.jsonl')
+  const startsLedger = path.join(stateDir, STARTS_LEDGER_NAME)
   const alertsLedger = path.join(stateDir, 'alerts.jsonl')
   const tokenFile = path.join(stateDir, 'control.token')
   const logFile = path.join(stateDir, 'scheduler.log')
+
+  /** 本次引擎实例标识。⚠️ 不是 pid：插件「停用→启用」会换实例但 DSH 进程 pid 不变。 */
+  const engineId = randomBytes(8).toString('hex')
 
   const packageDir = path.dirname(fileURLToPath(import.meta.url))
   const tasksFile = String(config.tasksFile || path.join(packageDir, 'tasks.json'))
@@ -314,6 +360,13 @@ export async function start(ctx, config = {}) {
     // 状态坏了不许"全量补跑"：记告警，按全新状态起（nextFire 从当下算）
     log('error', 'state.json 读取失败，按全新状态起: ' + String(error))
   }
+  /** 当前引擎实例（⑫/人工判读"在飞记录是不是这一轮引擎留下的"用）。 */
+  state.engine = {
+    id: engineId,
+    pid: process.pid,
+    startedAt: nowMs(),
+    codeVersion: ENGINE_CODE_VERSION,
+  }
   const persist = () => {
     state.updatedAt = nowMs()
     try {
@@ -328,8 +381,17 @@ export async function start(ctx, config = {}) {
       lastScheduledAt: null,
       lastRun: null,
       counters: { success: 0, fail: 0, timeout: 0, skipped: 0 },
+      inFlight: null,
+      interrupted: null,
     }
-    return state.tasks[id]
+    const st = state.tasks[id]
+    // 老 state（schema 1 早期版本）可能没有 counters / 新字段：补齐而不是让 += 抛错
+    if (!st.counters || typeof st.counters !== 'object') {
+      st.counters = { success: 0, fail: 0, timeout: 0, skipped: 0 }
+    }
+    if (st.inFlight === undefined) st.inFlight = null
+    if (st.interrupted === undefined) st.interrupted = null
+    return st
   }
 
   /* ------------------------------------------------------- 任务定义装载 */
@@ -400,7 +462,7 @@ export async function start(ctx, config = {}) {
       if (st.paused === null || st.paused === undefined) st.paused = task.startPaused === true
       let rt = runtime.get(task.id)
       if (!rt) {
-        rt = { id: task.id, nextFire: null, running: false, pendingCatchUp: false, lastMissed: 0, currentRun: null }
+        rt = { id: task.id, nextFire: null, running: false, pendingCatchUp: false, catchUpFor: null, lastMissed: 0, currentRun: null }
         runtime.set(task.id, rt)
       }
       rt.nextFire = computeNext(task, nowMs())
@@ -456,8 +518,8 @@ export async function start(ctx, config = {}) {
     }
   }
 
-  /** 单次尝试：spawn → 收输出 → 落日志。 */
-  const attempt = async (task, runId, trigger) => {
+  /** 单次尝试：spawn → 记启动态 → 收输出 → 落日志。 */
+  const attempt = async (task, runId, trigger, catchUpFor = null) => {
     const startedAt = nowMs()
     const logPath = path.join(runsDir, `${startedAt}-${task.id}-${runId}.log`)
     const record = {
@@ -472,6 +534,8 @@ export async function start(ctx, config = {}) {
       spawnError: null,
       durationMs: null,
       logPath,
+      /** 补跑时指向被中断的原槽位（ms）；普通调度/manual 为 null。⑫ 靠它把补跑挂回原槽位。 */
+      catchUpFor: catchUpFor ?? null,
       stdoutTail: '',
       stderrTail: '',
     }
@@ -503,6 +567,31 @@ export async function start(ctx, config = {}) {
           env: { ...task.env },
         })
         activeHandles.add(handle)
+        // 🔴 **启动态先落盘再等**（本单核心）：进程被外部杀掉时，这是唯一能证明
+        //    "这个槽位真的起跑过"的证据。顺序 = 账本 append → state.inFlight → persist。
+        //    ⚠️ subprocess seam 的 SubprocessHandle 不暴露子进程 pid（实测
+        //    `@deepseek-ai/dsh-subprocess` types.d.ts 的 SubprocessHandle 只有
+        //    stdin/stdout/stderr/control/collected/done/terminate/waitForExit）⇒ 只能记
+        //    "哪个引擎实例开的"；重启对账据此判断在飞记录已失联（子进程随 Job 一起终止）。
+        const startRecord = {
+          kind: 'start',
+          runId,
+          task: task.id,
+          trigger,
+          startedAt,
+          engineId,
+          enginePid: process.pid,
+          catchUpFor: catchUpFor ?? null,
+          logPath,
+        }
+        try {
+          appendFileSync(startsLedger, JSON.stringify(startRecord) + '\n', 'utf8')
+        } catch (error) {
+          log('error', `${task.id}(${runId}) 启动态账本写失败: ` + String(error))
+        }
+        const st = taskState(task.id)
+        st.inFlight = startRecord
+        persist()
       } catch (error) {
         record.spawnError = 'spawn 抛错: ' + (error instanceof Error ? error.message : String(error))
       }
@@ -565,7 +654,7 @@ export async function start(ctx, config = {}) {
     return record
   }
 
-  const runTask = async (task, trigger) => {
+  const runTask = async (task, trigger, catchUpFor = null) => {
     const rt = runtime.get(task.id)
     const st = taskState(task.id)
     if (!rt || rt.running) {
@@ -583,7 +672,7 @@ export async function start(ctx, config = {}) {
           log('info', `${task.id}: 第 ${i + 1}/${attempts} 次尝试（retryDelaySec=${task.retryDelaySec}）`)
           await new Promise((resolve) => setTimeout(resolve, task.retryDelaySec * 1000))
         }
-        record = await attempt(task, runId + (i > 0 ? '.' + i : ''), trigger)
+        record = await attempt(task, runId + (i > 0 ? '.' + i : ''), trigger, catchUpFor)
         if (record.status === 'success') break
       }
       rt.currentRun = record
@@ -595,6 +684,10 @@ export async function start(ctx, config = {}) {
         appendFileSync(runsLedger, JSON.stringify(record) + '\n', 'utf8')
       } catch (error) {
         log('error', 'runs.jsonl 追加失败: ' + String(error))
+      }
+      // 终态已落账 ⇒ 清在飞（只清自己这条：重试时 record.runId 带 `.i` 后缀，按基准配对）
+      if (st.inFlight && baseRunId(st.inFlight.runId) === baseRunId(record.runId)) {
+        st.inFlight = null
       }
       if (record.status !== 'success' && task.alertOn.includes('fail')) {
         try {
@@ -629,6 +722,134 @@ export async function start(ctx, config = {}) {
     }
   }
 
+  /* ------------------------------------------------------ 重启对账（在飞） */
+
+  /**
+   * 把**上一引擎实例**留下的「有 start 无 finish」对账成 `interrupted` 终态。
+   *
+   * 触发时机：`start()` 末尾（装载任务定义之后、起 tick 之前）。
+   * 判定（任一即中断，按保守顺序）：
+   *   1) `runs_started.jsonl` 里最新一条 start 的 `runId` 在 `runs.jsonl` 里**没有任何终态**
+   *      （含 `base.1`/`base.2` 重试后缀），且 `engineId` 不是本实例；
+   *   2) `state.json` 的 `inFlight` 同样没有终态（账本写失败/老版本残留的兜底）。
+   *   ⚠️ **不判 pid**：`SubprocessHandle` 不暴露子进程 pid（见 attempt 处注释）；
+   *      旧引擎实例已随插件停用/DSH 退出而 dispose，其 Windows Job 会整树终止
+   *      （DSH subprocess seam 的托管范围语义）⇒ `engineId` 不同即视为失联。
+   *   副作用：写一条 `status:'interrupted'` 终态进 `runs.jsonl`、清 `inFlight`、
+   *      按任务自己的 `catchUp`/`maxCatchUpMinutes` 决定补跑一次（`catchUpFor` 指向原槽位）。
+   */
+  const reconcileInflight = () => {
+    const { rows: starts, bad } = readJsonlFile(startsLedger)
+    if (bad > 0) log('warn', `启动态账本 ${startsLedger} 有 ${bad} 行坏数据（已跳过，不影响调度）`)
+    const { rows: terminals } = readJsonlFile(runsLedger)
+    const closed = new Set()
+    for (const row of terminals) {
+      const base = baseRunId(row?.runId)
+      if (base) closed.add(base)
+    }
+    const processed = new Set()
+    let reconciled = 0
+
+    const markInterrupted = (taskId, start, source) => {
+      const task = tasks.find((t) => t.id === taskId)
+      const st = taskState(taskId)
+      const rt = runtime.get(taskId)
+      const detectedAt = nowMs()
+      const startedAt = Number(start.startedAt)
+      const record = {
+        runId: start.runId,
+        task: taskId,
+        trigger: start.trigger ?? 'unknown',
+        startedAt: Number.isFinite(startedAt) ? startedAt : null,
+        endedAt: detectedAt,
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        spawnError: null,
+        durationMs: Number.isFinite(startedAt) ? detectedAt - startedAt : null,
+        logPath: start.logPath ?? null,
+        catchUpFor: start.catchUpFor ?? null,
+        stdoutTail: '',
+        stderrTail: '',
+        status: 'interrupted',
+        interrupted: {
+          reason: 'start_without_finish',
+          source,
+          detectedAt,
+          engineIdAtStart: start.engineId ?? null,
+          enginePidAtStart: start.enginePid ?? null,
+          note: '引擎重启时该次运行有 start 记录、无终态（子进程随旧引擎/DSH 进程一起被杀）',
+        },
+      }
+      try {
+        appendFileSync(runsLedger, JSON.stringify(record) + '\n', 'utf8')
+      } catch (error) {
+        log('error', `${taskId}(${start.runId}) 中断终态写 runs.jsonl 失败: ` + String(error))
+      }
+      st.inFlight = null
+      st.interrupted = { ...record.interrupted, runId: record.runId, at: record.startedAt, endedAt: detectedAt }
+      reconciled += 1
+      if (!task) {
+        log('warn', `${taskId}(${start.runId}): 在飞记录对应任务已不在 tasks.json（来源=${source}），只记账不补跑`)
+        persist()
+        return
+      }
+      const ageMs = Number.isFinite(startedAt) ? detectedAt - startedAt : NaN
+      const ageText = Number.isFinite(ageMs) ? humanMs(ageMs) + ' 前起跑' : '起跑时刻未知'
+      const windowMs = task.maxCatchUpMinutes * 60_000
+      const eligible = task.catchUp === 'once' && Number.isFinite(ageMs) && ageMs <= windowMs
+      if (eligible && rt) {
+        rt.pendingCatchUp = true
+        rt.catchUpFor = startedAt
+        log('warn', `${taskId}(${start.runId}): **触发后被中断**（${ageText}，来源=${source}）`
+          + ` ⇒ 按 catchUp=once 补跑一次（原槽位 ${isoLocal(startedAt)}，窗口 ${task.maxCatchUpMinutes} 分钟）`)
+      } else {
+        const why = task.catchUp === 'once'
+          ? `已超出补跑窗口（${task.maxCatchUpMinutes} 分钟，${ageText}）`
+          : `catchUp=${task.catchUp}`
+        log('warn', `${taskId}(${start.runId}): **触发后被中断**（来源=${source}）—— ${why} ⇒ 不补跑，`
+          + `数据缺口需人工处理（先看 scheduler.log 与 runs.jsonl）`)
+      }
+      persist()
+    }
+
+    // (1) 启动态账本：按任务取**最新一条 start**（重试只有最后一次可能未收尾；
+    //     早先 attempt 的 base runId 已被终态 base.1 的基准覆盖 ⇒ 不会误判）。
+    const latestByTask = new Map()
+    for (const row of starts) {
+      if (!row || row.kind !== 'start' || !row.task || !row.runId) continue
+      const prev = latestByTask.get(row.task)
+      if (!prev || Number(row.startedAt) > Number(prev.startedAt)) latestByTask.set(row.task, row)
+    }
+    for (const [taskId, row] of latestByTask) {
+      if (row.engineId === engineId) continue                 // 本实例刚写的（理论上不会在启动时出现）
+      if (closed.has(baseRunId(row.runId))) continue           // 有终态 ⇒ 已收尾
+      processed.add(baseRunId(row.runId))
+      markInterrupted(taskId, row, 'runs_started.jsonl')
+    }
+
+    // (2) state.inFlight 兜底（账本 append 失败 / 更早版本残留）
+    for (const [taskId, st] of Object.entries(state.tasks)) {
+      if (!st || !st.inFlight) continue
+      if (st.inFlight.engineId === engineId) continue
+      const base = baseRunId(st.inFlight.runId)
+      if (closed.has(base) || processed.has(base)) {
+        st.inFlight = null
+        persist()
+        continue
+      }
+      processed.add(base)
+      markInterrupted(taskId, st.inFlight, 'state.json.inFlight')
+    }
+
+    if (reconciled > 0) {
+      log('warn', `重启对账：${reconciled} 条在飞记录判为 interrupted（已写入 runs.jsonl；补跑策略见上）`)
+    } else {
+      log('info', '重启对账：没有未收尾的在飞记录')
+    }
+    return reconciled
+  }
+
   /* ---------------------------------------------------------- 调度 tick */
 
   const fireIfDue = (task) => {
@@ -637,10 +858,12 @@ export async function start(ctx, config = {}) {
     if (!rt || !task.enabled || st.paused === true) return
     if (rt.pendingCatchUp && !rt.running) {
       rt.pendingCatchUp = false
+      const catchUpFor = rt.catchUpFor ?? null
+      rt.catchUpFor = null
       rt.nextFire = computeNext(task, nowMs())
       st.lastScheduledAt = nowMs()
       persist()
-      void runTask(task, 'catchup')
+      void runTask(task, 'catchup', catchUpFor)
       return
     }
     if (rt.nextFire === null) rt.nextFire = computeNext(task, nowMs())
@@ -726,6 +949,12 @@ export async function start(ctx, config = {}) {
         running: rt?.running === true,
         lastMissed: rt?.lastMissed ?? 0,
         counters: st.counters,
+        /** 在飞（启动态已落盘、终态还没写）——重启对账的输入；null = 没有在飞。 */
+        inFlight: st.inFlight ?? null,
+        /** 最近一次被判中断的槽位（重启对账写入；供仪表盘/⑫ 归因，不参与补跑判定）。 */
+        interrupted: st.interrupted
+          ? { ...st.interrupted, atLocal: isoLocal(st.interrupted.at ?? null) }
+          : null,
         lastRun: st.lastRun
           ? {
               status: st.lastRun.status,
@@ -735,6 +964,9 @@ export async function start(ctx, config = {}) {
               exitCode: st.lastRun.exitCode ?? null,
               durationMs: st.lastRun.durationMs ?? null,
               trigger: st.lastRun.trigger ?? null,
+              catchUpFor: st.lastRun.catchUpFor ?? null,
+              catchUpForLocal: isoLocal(st.lastRun.catchUpFor ?? null),
+              interrupted: st.lastRun.interrupted ?? null,
               note: st.lastRun.note ?? null,
               logPath: st.lastRun.logPath ?? null,
             }
@@ -760,6 +992,7 @@ export async function start(ctx, config = {}) {
     if (row.running) return 'running'
     const s = row.lastRun?.status
     if (s === 'success') return 'ok'
+    if (s === 'interrupted') return 'bad'
     if (s === 'failed' || s === 'timeout' || s === 'spawn_error') return 'bad'
     if (s === 'skipped' || s === 'blocked') return 'warn'
     return 'idle'
@@ -779,6 +1012,14 @@ export async function start(ctx, config = {}) {
             esc(row.lastRun.endedAtLocal),
           ].join(' · ')
         : '从未运行'
+      const inflightNote = row.inFlight
+        ? '<div class="sub warn">在飞：' + esc(row.inFlight.runId) + ' · 起于 ' + esc(isoLocal(row.inFlight.startedAt))
+          + (row.inFlight.catchUpFor ? '（补 ' + esc(isoLocal(row.inFlight.catchUpFor)) + '）' : '') + '</div>'
+        : ''
+      const interruptedNote = row.lastRun?.interrupted
+        ? '<div class="sub warn">中断：' + esc(row.lastRun.interrupted.reason ?? '') + '（'
+          + esc(row.lastRun.interrupted.source ?? '') + '）</div>'
+        : ''
       return [
         '<tr class="' + cls + '">',
         '<td><div class="tid">' + esc(row.id) + '</div><div class="sub">' + esc(row.title) + '</div>',
@@ -789,7 +1030,7 @@ export async function start(ctx, config = {}) {
         '<td>' + esc(row.schedule) + '<div class="sub">下次 ' + esc(row.nextFireLocal) + '</div>',
         (row.lastMissed ? '<div class="sub warn">漏跑 ' + esc(row.lastMissed) + ' 次</div>' : '') + '</td>',
         '<td><span class="badge ' + cls + '">' + esc(row.running ? 'running' : row.paused ? 'paused' : row.enabled ? 'armed' : 'disabled') + '</span></td>',
-        '<td>' + last + (row.lastRun?.note ? '<div class="sub warn">' + esc(row.lastRun.note) + '</div>' : '') + '</td>',
+        '<td>' + last + (row.lastRun?.note ? '<div class="sub warn">' + esc(row.lastRun.note) + '</div>' : '') + inflightNote + interruptedNote + '</td>',
         '<td class="num">' + esc((row.counters.success ?? 0) + ' / ' + (row.counters.fail ?? 0) + ' / ' + (row.counters.timeout ?? 0) + ' / ' + (row.counters.skipped ?? 0)) + '</td>',
         '<td><form method="post" action="/data-daily/api/action"><input type="hidden" name="action" value="run"><input type="hidden" name="task" value="' + esc(row.id) + '"><button' + (row.running ? ' disabled' : '') + '>立即运行</button></form>',
         '<form method="post" action="/data-daily/api/action"><input type="hidden" name="action" value="' + (row.paused ? 'resume' : 'pause') + '"><input type="hidden" name="task" value="' + esc(row.id) + '"><button>' + (row.paused ? '恢复' : '暂停') + '</button></form></td>',
@@ -869,6 +1110,7 @@ export async function start(ctx, config = {}) {
       if (rt) {
         rt.nextFire = computeNext(task, nowMs())
         rt.pendingCatchUp = false
+        rt.catchUpFor = null
       }
       persist()
       log('info', `${taskId}: 已恢复（手动）`)
@@ -966,6 +1208,15 @@ export async function start(ctx, config = {}) {
   /* ------------------------------------------------------- 装配与清理 */
 
   loadTasks()
+  // 🔴 重启对账必须早于第一个 tick：否则"在飞中断"的任务会被当成正常调度继续排队，
+  //    补跑判定也拿不到 interrupted 证据。顺序：装定义 → 对账 → 起 tick。
+  //    ⚠️ 对账失败**不许拦住调度**（否则一个坏账本文件就能让整个日更停摆）：
+  //    记 error 继续起 tick；未对账的 start 记录仍会被 ⑫ 看见并判红。
+  try {
+    reconcileInflight()
+  } catch (error) {
+    log('error', '重启对账失败（调度继续启动；未对账的 start 记录由 ⑫ 判红）: ' + String(error))
+  }
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
@@ -991,6 +1242,7 @@ export async function start(ctx, config = {}) {
   }, 'dsh-data-daily: terminate children on dispose')
 
   log('info', `调度引擎启动：${tasks.length} 条任务，状态目录 ${stateDir}`)
+  log('info', '引擎代码版本: ' + ENGINE_CODE_VERSION + '（启动态账本 ' + STARTS_LEDGER_NAME + '）')
   log('info', '行配置 config=' + JSON.stringify(config))
 
   return {
