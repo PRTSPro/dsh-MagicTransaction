@@ -290,7 +290,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 3. **临时探查**：工作区任务目录内的 `_` 前缀脚本，一次性，可整体清理
 4. **应用**：`apps\` 下的交互式工具与运行器 —— `apps\sim_train\`（交易模拟训练）·
    `apps\strategy\`（策略层 Python 运行器：loader/ctx/runner + manage 两遍管线 + 回测产物 + universe）·
-   `apps\live\`（实盘信号台，**台账含个人交易记录**）。三者均为**独立本地仓、永不入远端**（见 Git 边界节）。
+   `apps\live\`（实盘信号台，**台账含个人交易记录**）。后两者已并入主仓。
 
 - 禁止把 Python 计算逻辑固化为新正式资产：`scripts\` 下**不再新增** Python 正式计算脚本
 - 存量例外（`派生频率落地.py` 等 SQL 编排脚本）维持运行，**需要实质修改时优先迁移为 md_tools 子命令**
@@ -321,25 +321,25 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 - sim_train_rs 已接管 `serve` / `watch` / `tui`（`/mtw` 控制台 2026-09-23 起走 Rust 二进制）。
 - 冷编触发清单（动前先告知用户）：新增/升级依赖、改 features、升级 rustc、删 `target/release` —— 均 30 分钟级。
 
-## Git 与远端边界（2026-09-23 用户定稿）
+## Git 与远端边界（2026-11-11：单仓 + 一个例外）
 
-> 判据：**长期资产入远端；过程性/过渡性代码走本地独立仓** —— 边界由仓库结构保证，不靠纪律。
+> 2026-11-11 老板令「所有仓库统一到同一个仓库」：`apps/strategy`(233 提交)/`apps/live`(25)/
+> `apps/dsh_modes_preset`(12) 已 subtree 并入主仓（**270 提交全保留**、原 `.git` 已归档）；
+> 仓内只剩 `apps/sim_train/` 一个独立本地仓（见下表），边界靠仓库结构不靠纪律。
 
 | 类别 | 归属 | 做法 |
 |:--|:--|:--|
-| 数据层拉取/质检/元数据脚本、Rust 引擎、文档与技能 | **资产 → 入远端** | 正常 track 于主仓（`scripts/`、`docs/`、`.agents/` 等） |
-| 过程性/过渡性 Python（`apps/sim_train`、`apps/strategy`，最终整体重构 Rust） | **不入远端** | 独立本地仓管理 + 主仓 ignore，永不推送 |
-| 会话数据 / 令牌 / 工作区过程文件 | 不入远端 | 既有 ignore（`工作区/`、`*web_token*`、`apps/sim_train/` 等） |
+| 数据层/质检脚本、Rust 引擎、文档与技能、`apps/` 下除 sim_train 的应用 | **资产 → 入远端** | 正常 track 于主仓 |
+| 过程性/过渡性 Python（`apps/sim_train`，最终重构 Rust） | **不入远端** | 独立本地仓 + 主仓 ignore，永不推送 |
+| 会话数据 / 令牌 / 工作区过程文件 | 不入远端 | 既有 ignore（`工作区/`、`*web_token*` 等） |
 
-- **主仓（推 origin）永远零 `apps/sim_train`**：2026-09-23 已树上剥离（`git rm -r --cached` + ignore，
-  commit `ac20c84`）；远端**历史**中已有的 27 个 sim_train 提交保留（private 仓 —— 不重写历史、不 force push）。
-- **独立本地仓**（`apps/sim_train/.git`）：**remotes 为空、永不 git remote add**；exFAT 不记录所有权 →
-  每条 git 命令带 `-c safe.directory=<该目录>`（不动全局 .gitconfig）。
-- **主仓 remote = SSH（2026-10-02）**：`origin = git@github.com:PRTSPro/dsh-MagicTransaction.git`。
-  起因：`gh` token 失效、https 路线被挡；SSH 公钥有效且免代理。
-  ⚠️ 取舍：SSH 在**受限沙箱**下会撞命名管道 —— 那种场景需 https + 有效 token（技能 `github-connect` §配方 E）。
-  `maintenance.autoRepack=false` 已持久配置；⚠️ **别用临时 `GIT_CONFIG_GLOBAL` 顶掉全局配置**
-  （会丢代理 `http.proxy=127.0.0.1:7897` → 直连被重置 → 误判成 token 失效）。
+- **主仓永远零 `apps/sim_train`**：已树上剥离（`git rm -r --cached` + ignore，`ac20c84`）；远端**历史**中
+  27 个 sim_train 提交保留（private 仓 —— 不重写历史、不 force push）。
+- **独立本地仓**（`apps/sim_train/.git`）：**remotes 为空、永不 remote add**；exFAT 不记所有权 ⇒ 每条命令带
+  `-c safe.directory=<目录>`；**新增独立仓必须登记** `scripts\v2\复盘.py::SUB_REPOS`（判据 ㉘），否则其未提交改动在多处读数里不可见。
+- **remote = SSH**：`origin = git@github.com:PRTSPro/dsh-MagicTransaction.git`（gh token 失效、https 被挡后改；
+  沙箱下 SSH 撞命名管道 ⇒ 用 https + 有效 token，`github-connect` §配方 E）。`autoRepack=false` 已持久；
+  ⚠️ **别用临时 `GIT_CONFIG_GLOBAL` 顶掉全局配置**（丢 `http.proxy=127.0.0.1:7897` ⇒ 误判 token 失效）。
 
 ## 文件与工作区（细则：`.agents/docs/投资系统总纲.md` **§附：文件与工作区约定**，2026-10-22 全文并入）
 

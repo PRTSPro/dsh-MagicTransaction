@@ -78,15 +78,14 @@ apps/sim_train_rs/tests/fixtures/work/
 
 # ---- 过程性 Python（模拟交易过渡实现，最终重构为 Rust）：独立本地仓管理，不入远端 ----
 apps/sim_train/
-# ---- 策略层 Python 运行器（阶段 2 打样，Rust 转正走阶段 3；方案 工作区/策略层设计_20260923）----
-apps/strategy/
-# ---- 实盘信号台（2026-10-09 立项）：台账含**个人交易记录**，独立本地仓、永不推送 ----
-apps/live/
-# ---- DSH 双模式预设 bundle（2026-10-12 立；2026-10-13 入库）：独立本地仓、永不推送
-#      （总纲 §6.3「apps 下独立本地仓」；同 sim_train/strategy/live 口径）。
-#      ⚠️ 不加这行，主仓 `git add -A` 会把它记成 **gitlink（假 submodule）** —— 它自带 .git。
-#      装配/自检/排障见 .agents\skills\mode-preset\SKILL.md。
-apps/dsh_modes_preset/
+# ---- ⚠️ 以后别再把自建仓放进 apps/（2026-11-11 仓库合并后的守则）----
+# 2026-11-11 老板令「所有仓库统一到同一个仓库」：`apps/strategy`（233 提交）/ `apps/live`（25）/
+# `apps/dsh_modes_preset`（12）已以 subtree 并入主仓、原 `.git` 归档后删除 ⇒ 三条 ignore 一并撤掉
+# （它们现在**必须**被 track：文件数 183 / 22 / 3，见 工作区\仓库合并_20261111\报告_20261111.md）。
+# 坑一条没变：**自带 `.git` 的目录一旦没被 ignore，`git add -A` 会把它记成 gitlink（假 submodule）**
+# —— 主仓只留 160000 指针、内容全空，克隆与快照都拿不回来。所以新增 apps 子目录先问一句：
+#   要独立成仓 ⇒ 登记在这里 + `scripts\v2\复盘.py::SUB_REPOS`（判据 ㉘）；不独立 ⇒ 直接 track，别 `git init`。
+# 现在只剩 `apps/sim_train/` 一个独立仓（最终整体重构 Rust）；预设装配/自检见 .agents\skills\mode-preset\SKILL.md。
 
 # 2026-10-01 前：全测里 curve 的 next_seq 会推进 data/ 的 seq（当时的"只读"实为机器本地的
 # NTFS 属性，git 不记录，新克隆/快照恢复即失效）——零消费，untrack 止脏。

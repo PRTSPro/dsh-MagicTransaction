@@ -766,7 +766,10 @@ def _classify_path(root: Path, p: str) -> tuple:
 #: 而 2026-11-03 晚对它做的两处改动（prod 路由 `trade-review` / staff「次日验收必须落成本会话内提醒」）
 #: 在 ④b / 证据包 ⑥ / 会话收尾 ⑥ **三处都报 0 项** —— 与 10-27 漏 `apps/strategy` 是同一形态的复发。
 #: 教训：**每新增一个独立仓，必须同时把它加进这里**（判据的分母不能靠记性）。
-SUB_REPOS: tuple[str, ...] = ("apps/strategy", "apps/live", "apps/sim_train", "apps/dsh_modes_preset")
+#: 🔴 2026-11-11 缩减为**一个**：`apps/strategy` / `apps/live` / `apps/dsh_modes_preset` 已以 subtree 并入主仓
+#: （老板令「所有仓库统一到同一个仓库」，270 提交全保留、原 `.git` 归档后删除）⇒ 它们的未提交改动现在由
+#: **主仓** `git status` 直接看见，不必再单独登记；分母口径回到「主仓 + 唯一例外 sim_train」。
+SUB_REPOS: tuple[str, ...] = ("apps/sim_train",)
 
 
 def _unregistered_sub_repos(root: Path) -> list:
@@ -3523,9 +3526,11 @@ def self_test() -> tuple:
         # ㉒ **子仓工作树**（2026-10-27 实测）：主仓干净 ≠ 工作树干净。10-26 全天 `apps/strategy`
         #    有 5 项未提交（4 个新策略文件 + README 15 行 = 生产会话的交付），而 体检/证据包/会话收尾
         #    三处**异口同声报 0 项** —— 判据没坏，是分母漏了三个独立仓。负例：退回"只扫主仓"这里必红。
+        #    🔴 2026-11-11 起夹具改用 `apps/sim_train`：strategy / live / dsh_modes_preset 已 subtree 并入主仓，
+        #    `SUB_REPOS` 只剩 sim_train —— 判据形态不变，只是拿剩下的那个真独立仓当夹具。
         gsub = tmp / "gitsub"
         if shutil.which("git"):
-            sub = gsub / "apps" / "strategy"
+            sub = gsub / "apps" / "sim_train"
             sub.mkdir(parents=True, exist_ok=True)
             subprocess.run(["git", "init", "-q", str(gsub)], capture_output=True, timeout=60)
             subprocess.run(["git", "init", "-q", str(sub)], capture_output=True, timeout=60)
@@ -3537,9 +3542,9 @@ def self_test() -> tuple:
             except OSError:
                 pass
             gd3 = git_dirty(gsub)
-            chk("㉒ 子仓（apps/strategy）的脏文件必须报出，且路径带仓前缀",
-                gd3["available"] and any("apps/strategy/crypto_new.py" in x for x in gd3["items"])
-                and gd3.get("by_repo", {}).get("apps/strategy", 0) >= 1, str(gd3)[:260])
+            chk("㉒ 子仓（apps/sim_train）的脏文件必须报出，且路径带仓前缀",
+                gd3["available"] and any("apps/sim_train/crypto_new.py" in x for x in gd3["items"])
+                and gd3.get("by_repo", {}).get("apps/sim_train", 0) >= 1, str(gd3)[:260])
             chk("㉒ 子仓脏项也进「跨天未提交」（主仓干净时不能报 0）",
                 len(gd3["crossday"]) >= 1, str(gd3.get("crossday"))[:200])
         else:
@@ -4009,14 +4014,14 @@ def self_test() -> tuple:
         # ㉘ `SUB_REPOS` 是手写清单 ⇒ 新增独立仓时很容易漏登记（2026-11-03 的 `apps/dsh_modes_preset`
         #    就是这样漏的：预设改动未提交且三处读数全报 0）。夹具：未登记仓必须被点名、已登记仓不许误报。
         _sc = tmp / "subscan"
-        (_sc / "apps" / "strategy" / ".git").mkdir(parents=True, exist_ok=True)
+        (_sc / "apps" / "sim_train" / ".git").mkdir(parents=True, exist_ok=True)
         (_sc / "apps" / "brand_new_repo" / ".git").mkdir(parents=True, exist_ok=True)
         (_sc / "apps" / "not_a_repo").mkdir(parents=True, exist_ok=True)
         _un = _unregistered_sub_repos(_sc)
         chk("㉘ 未登记的独立仓必须被点名（分母不许靠记性）",
             _un == ["apps/brand_new_repo"], f"unregistered={_un}")
         chk("㉘ 已登记仓/非仓目录不许误报",
-            "apps/strategy" not in _un and "apps/not_a_repo" not in _un, f"unregistered={_un}")
+            "apps/sim_train" not in _un and "apps/not_a_repo" not in _un, f"unregistered={_un}")
     except Exception as _e:                                          # noqa: BLE001
         chk("工作树自检未抛异常", False, f"{type(_e).__name__}: {_e}")
 
@@ -4740,15 +4745,15 @@ def build_wrap(root: Path, d: str, external: bool = True, with_audit: bool = Tru
 
 
 def cmd_工作树(root: Path, a) -> int:
-    """五仓工作树未提交项（主仓 + 4 个独立仓）—— **生产/开发模式收尾自检**（DEF-20261027-06）。
+    """工作树未提交项（主仓 + `SUB_REPOS` 各独立仓）—— **生产/开发模式收尾自检**（DEF-20261027-06）。
 
     为什么单独一条命令：生产会话"自述全部完成"后工作树仍脏，**已复发 4 次**
     （10-16 / 10-17 / 10-19 / 10-26），此前只有次日 03:00 的复盘会看见 ——
     那靠的是"另一班的记性"，不是判据。本条把**同一个真值**（`git_dirty()`，已含 `SUB_REPOS`
-    各独立仓；2026-11-04 起含预设源码仓 `apps/dsh_modes_preset`）暴露成收尾时能自己跑、rc 直接判的一条命令。
+    各独立仓；2026-11-11 起只剩 `apps/sim_train`，另三仓已 subtree 并入主仓）暴露成收尾时能自己跑、rc 直接判的一条命令。
 
     口径与 `体检` / `证据包 ⑥` **完全一致**（都读 `git_dirty()`），不另写一份解码器。
-    退出码：0 = 五仓干净；1 = 有未提交项（或 git 不可用）。
+    退出码：0 = 全部干净；1 = 有未提交项（或 git 不可用）。
     """
     g = git_dirty(root)
     if not g.get("available"):
@@ -4763,7 +4768,7 @@ def cmd_工作树(root: Path, a) -> int:
                            "data": {"items": items, "crossday": cross,
                                     "by_repo": by_repo}}, ensure_ascii=False))
     else:
-        head = f"五仓工作树：{len(items)} 项未提交"
+        head = f"工作树：{len(items)} 项未提交"
         if cross:
             head += f"（其中**跨夜** {len(cross)} 项 —— 过了夜还没提交 = 交付风险）"
         print(head)
@@ -4774,7 +4779,7 @@ def cmd_工作树(root: Path, a) -> int:
         if by_repo:
             print("  按仓：" + " · ".join(f"{k}={v}" for k, v in by_repo.items()))
         print("⇒ 收尾前必须：提交 / 或登记为未完成（**别在报告里说「全部完成」**）"
-              if items else "✓ 五仓工作树干净 —— 可以在报告里说「完成」")
+              if items else "✓ 工作树干净 —— 可以在报告里说「完成」")
     return 0 if not items else 1
 
 
