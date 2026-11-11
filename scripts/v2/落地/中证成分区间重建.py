@@ -112,10 +112,7 @@ def delist_dates():
     import duckdb
     con = duckdb.connect()
     con.execute("SET threads=2")
-    con.execute("LOAD ducklake")
-    con.execute("LOAD sqlite")
-    con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
-                "AS bizck (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
+    lake_attach(con, "biz", alias="bizck", ro=True)
     rows = con.execute(
         "SELECT ts_code, CAST(delist_date AS VARCHAR) FROM bizck.stock_universe "
         "WHERE delist_date IS NOT NULL").fetchall()
@@ -335,10 +332,7 @@ def collect_events():
 def bare_to_ts_map():
     # 2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)
     con = duckdb.connect()
-    con.execute("LOAD ducklake")
-    con.execute("LOAD sqlite")
-    con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
-                "AS bizck (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
+    lake_attach(con, "biz", alias="bizck", ro=True)
     try:
         rows = con.execute("SELECT ts_code FROM bizck.stock_universe").fetchall()
     finally:

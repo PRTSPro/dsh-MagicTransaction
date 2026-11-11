@@ -55,7 +55,14 @@ for _s in (sys.stdout, sys.stderr):
         pass
 
 PY = r"E:\A-data\.venv\Scripts\python.exe"
-ROOT = Path(r"E:\A-data")
+#: 仓根：`ADATA_ROOT` 可覆盖（2026-11-11 加，与 `路径.py` / `自检覆盖.py` / `判据自检.py` 同款约定）。
+#:
+#: 为什么：GATES 的每条命令、`cwd`、`--affect` 的路径校验都从 ROOT 派生。写死 `E:\A-data` ⇒
+#: 在 git worktree（并行缺陷单清理）里跑 `--affect scripts/v2/宽度.py` 会 fail-closed 报
+#: 「路径不存在」（它去主仓找），于是工作树里的改动**一条域都验不了**。
+#: ⚠️ 注意：本脚本的 ROOT 只管「选哪些域 / 路径存不存在」；域子进程里的脚本多数**自己**
+#: 写死 `E:\A-data` ⇒ 工作树里跑出的域判词仍可能读主仓数据，读数要按「环境」解释（见报告）。
+ROOT = Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
 
 
 def _safe_tmp_root() -> str:
@@ -311,8 +318,10 @@ GATES = [
     # 为什么进门前判：内存超限时**后续任何域的结果都不可信**（DuckDB 会退化成溢写/被 OOM 杀，
     # 判据可能假绿或假红）—— 所以它必须是**第一个**跑的域，红了就该停在这里查内存，别读后面的结论。
     # ⚠️ 它不是"资源统计"：rc=1 即表示"现在不该跑重活"（fail-fast），处置见脚本自带的三个出路。
-    ("内存红线（占用 ≤85%）", [str(ROOT / "scripts" / "v2" / "内存守卫.py"), "--check", "--json"],
-     str(ROOT / "scripts" / "v2"), "任何操作不得让系统内存 >85%（老板 2026-10-14 定，全系统适用）", True),
+    ("内存红线（占用 ≤85%）", [str(ROOT / "scripts" / "v2" / "内存守卫.py"), "--check", "--static", "--json"],
+     str(ROOT / "scripts" / "v2"), "任何操作不得让系统内存 >85%（老板 2026-10-14 定，全系统适用）；"
+     "2026-11-11（DEF-20261110-69/-01）起**同域同调再加静态一条**：H12 `memory_limit` >4GB 未登记 ⇒ 红 / "
+     "H79 有 limit 无 `temp_directory` ⇒ 只报 / H13 `read_parquet` 无谓词 ⇒ 只报（`--strict-reads` 才红）", True),
     ("数据层质检 T1~T10", [str(ROOT / "scripts" / "v2" / "质检" / "run_all.py"), "--no-archive"],
      str(ROOT / "scripts" / "v2" / "质检"), "结构/对账/质量/因子/业务/指标/指数/缺口/口径/统计", False),
     # 🔴 2026-10-27（DEF-20261026-35）：**待处理日全集**。
@@ -1000,12 +1009,13 @@ GATES = [
      "有自检旗标的判据脚本必须真有人跑：门禁带旗标 / 收进「判据自检（汇总）」的 TARGETS / "
      "显式 EXEMPT（带理由）/ 主路径无条件执行（带行号）；四处都没有 ⇒ FAIL；"
      "豁免指向已消失的脚本 ⇒ WARN（可收紧）；7 例自证（纯函数喂合成事实，~0.1s）", True),
-    # 2026-10-22 新增：**判据自检（汇总）** —— 把"写了没人跑"的自检真正跑起来（19 个目标）。
+    # 2026-10-22 新增：**判据自检（汇总）** —— 把"写了没人跑"的自检真正跑起来（建域时 19 个目标，
+    # 2026-11-11 实测 `TARGETS` 已 59 行：数字别写死，以 `判据自检.py` 的 `len(TARGETS)` 为准）。
     # 为什么是一个汇总域而不是 19 个「（自检）」域：域数会翻倍，而自检本身只要"被执行"。
     # 与「自检覆盖」互锁：那边保证"没有漏网的自检"，这边保证"已登记的自检真的跑绿"。
     ("判据自检（汇总）", [str(ROOT / "scripts" / "v2" / "质检" / "判据自检.py"), "--json"],
      str(ROOT),
-     "19 个「门禁不带旗标」的判据自检逐个跑 `--self-test`：任一 rc≠0 / 超时 / 脚本不存在 ⇒ FAIL；"
+     "**59 个**「门禁不带旗标」的判据自检逐个跑 `--self-test`：任一 rc≠0 / 超时 / 脚本不存在 ⇒ FAIL；"
      "逐个报 rc 与耗时；聚合器自身 3 例自证（rc=0 判过 / rc=1 判红 / 缺脚本判红）；实测 ~8s", True),
     # 2026-10-22 新增：**财务可重建性** —— 把"fin 不可重建"这句**信念**变成一条判据。
     # 起因：`备份体系.md` 长期写"`tsh_*` 九表 ≈311 万行不可重建"+"fin 不进任何档" ⇒
@@ -1887,7 +1897,11 @@ DOMAIN_INPUTS: dict = {
     # ── meta/struct：读「门禁.py 自身」的元判据（编排器变了 ⇒ 它们必须复核）
     "门禁可信度": ["scripts/v2/质检/门禁.py"],
     "自检覆盖": ["scripts/v2/质检/门禁.py", "scripts/v2/质检/判据自检.py"],
-    "判据自检（汇总）": ["scripts/v2/质检"],
+    # 2026-11-11（批次3 · DEF-20261110-67）：**宽度的单一实现**也是它的输入面 ——
+    # 改 `scripts/v2/宽度.py` 或 `crates/sim_core/src/width*.rs` 而不重跑对拍，等于让"单一实现"
+    # 静默分叉。三条都点进来（目录登记只覆盖 `scripts/v2/质检`，够不到它们）。
+    "判据自检（汇总）": ["scripts/v2/质检", "scripts/v2/宽度.py",
+                     "crates/sim_core/src/width.rs", "crates/sim_core/src/width_tables.rs"],
     "必驻层": ["AGENTS.md", "scripts/v2/质检/门禁.py",
              # 🔴 2026-11-08：`门禁域清单与演进.md` 是 A5「门禁域清单覆盖 GATES 全部域名」的**判据载体**
              #    （`必驻层体检.py` 直接读它）。此前没登记输入面 ⇒ 本轮加「会话异常」域、重生成该文档后
@@ -2483,10 +2497,11 @@ def _self_test(verbose: bool = False) -> list:
     return fails
 
 
+from 宽度 import (disp_width as _disp_width, ljust as _ljust,  # noqa: E402  （scripts/v2 已在 :1763 注入）
+                 rjust as _rjust)   # DEF-20261110-78：表格列宽走显示宽度，不用 len()
 def _dw(s: str) -> int:
-    """显示宽度（中文/全角算 2）。"""
-    import unicodedata as _u
-    return sum(2 if _u.east_asian_width(c) in "WF" else 1 for c in s)
+    """显示宽度（薄壳 → `宽度.disp_width`；DEF-20261110-67 单一实现）。"""
+    return _disp_width(s)
 
 
 def _pad(s: str, width: int) -> str:
@@ -2584,11 +2599,11 @@ def _print_plan(picked, skipped: dict, as_json: bool = False, tier: str = "") ->
     print(f"计划（--dry-run，档位={tier or '（无）'}，**不跑任何域**）：将跑 {len(picked)} 个域，"
           f"按最近 {days} 天 p50 预估约 {tot / 60:.1f} 分钟"
           + (f"（{n_unk} 个域无历史读数，未计入）" if n_unk else ""))
-    print(f"{'档':<10}{'跑':>4}{'跳过':>6}")
+    print(f"{_ljust('档', 10)}{_rjust('跑', 4)}{_rjust('跳过', 6)}")
     for k in CLASSES:
         v = by_cls.get(k)
         if v:
-            print(f"{k:<10}{v[0]:>4}{v[1]:>6}")
+            print(f"{_ljust(k, 10)}{_rjust(str(v[0]), 4)}{_rjust(str(v[1]), 6)}")
     if skipped:
         print("跳过原因：" + "；".join(f"{k} {v} 个" for k, v in sorted(skipped.items())))
     _fo_rows = [r for r in rows if r.get("full_only_args")]
@@ -3375,12 +3390,13 @@ def main() -> int:
         return exit_code_of(failed, partial, warned, a.fail_on_warn)
 
     print("=" * 96)
-    print(f"{'域':<24} {'退出码':<7} {'判读':<9} {'耗时':<8} 结论")
+    print(f"{_ljust('域', 24)} {_ljust('退出码', 7)} {_ljust('判读', 9)} {_ljust('耗时', 8)} 结论")
     print("-" * 96)
     for n, rc, s, w, t, hw, hs, cd in rows:
         mark = "✓" if rc == 0 else ("⋯" if rc == RC_PARTIAL else "✗")
         tag = ("WARN" if hw else "") + ("+SKIP" if hs else "")
-        print(f"{n:<24} {mark} {rc:<5} {tag:<9} {s:>6.1f}s  {(cd if rc != 0 else t)}")
+        print(f"{_ljust(n, 24)} {mark} {_ljust(str(rc), 5)} {_ljust(tag, 9)} "
+              f"{_rjust(f'{s:.1f}s', 7)}  {(cd if rc != 0 else t)}")
     print("=" * 96)
     print(f"覆盖：{len(rows)} 个域（档位={_tier}）"
           + ("（--fast 已跳过 T1~T10）" if a.fast else ""))

@@ -57,19 +57,9 @@ const RATING_DIRS: [&str; 5] = ["首次", "上调", "下调", "维持", "未知"
 
 // ---------------------------------------------------------------- 显示宽度对齐
 
-fn disp_width(s: &str) -> usize {
-    s.chars()
-        .map(|c| {
-            let cp = c as u32;
-            let wide = matches!(cp,
-                0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
-                | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
-                | 0xFE10..=0xFE19 | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6
-                | 0x1F300..=0x1F64F | 0x20000..=0x3FFFD);
-            if wide { 2 } else { 1 }
-        })
-        .sum()
-}
+// 硬性约定三：中文按**显示宽度**对齐，不能用 `len()` 补位。
+// 🔴 实现只有一份 = `crates/sim_core/src/width.rs`（DEF-20261110-67 收敛）。
+use sim_core::width::disp_width;
 
 /// 右补空格 = 文本列**左对齐**
 fn pad_r(s: &str, w: usize) -> String {

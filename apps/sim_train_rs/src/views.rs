@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 use crate::render::{
-    Palette, fmt_int, fmt_money, fmt_pct, fmt_price, fmt_vol, grid, group_fixed, pad, py_round,
+    Palette, disp_width, fmt_int, fmt_money, fmt_pct, fmt_price, fmt_vol, grid, group_fixed, pad, py_round,
     table,
 };
 
@@ -333,7 +333,7 @@ pub fn candles_view(
     let axw = tags
         .iter()
         .flatten()
-        .map(|t| t.chars().count())
+        .map(|t| disp_width(t))
         .max()
         .unwrap_or(0);
     let mut lines = vec![pal.bold(title)];
@@ -381,8 +381,8 @@ pub fn candles_view(
     let t1 = short(&shown[n - 1]);
     let tm = short(&shown[n / 2]);
     put(&mut lab, 0, &t0);
-    put(&mut lab, width as i64 - t1.chars().count() as i64, &t1);
-    let mid = 2 * (n / 2) as i64 - (tm.chars().count() as i64 - 1) / 2;
+    put(&mut lab, width as i64 - disp_width(&t1) as i64, &t1);
+    let mid = 2 * (n / 2) as i64 - (disp_width(&tm) as i64 - 1) / 2;
     put(&mut lab, mid, &tm);
     lines.push(pal.dim(&format!("  {}", lab.iter().collect::<String>().trim_end())));
     if let Some(ff) = flags_of {
@@ -642,13 +642,13 @@ fn axis_line(points: &[Value], width: usize) -> String {
     put(&mut lab, 0, &dt(0));
     put(
         &mut lab,
-        width as i64 - dt(n - 1).chars().count() as i64,
+        width as i64 - disp_width(&dt(n - 1)) as i64,
         &dt(n - 1),
     );
     if n > 1 {
         let mid = n / 2;
         let pos = py_round(mid as f64 * (width as f64 - 1.0) / (n as f64 - 1.0)) as i64
-            - (dt(mid).chars().count() as i64 - 1) / 2;
+            - (disp_width(&dt(mid)) as i64 - 1) / 2;
         put(&mut lab, pos, &dt(mid));
     }
     lab.iter().collect::<String>().trim_end().to_string()
@@ -797,7 +797,7 @@ pub fn curve_view(
         let axw = labels
             .iter()
             .flatten()
-            .map(|v| v.chars().count())
+            .map(|v| disp_width(v))
             .max()
             .unwrap_or(0);
         for cy in 0..h {

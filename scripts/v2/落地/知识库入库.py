@@ -63,7 +63,6 @@ import json                                                  # noqa: E402
 import os                                                    # noqa: E402
 import re                                                    # noqa: E402
 import time                                                  # noqa: E402
-import unicodedata                                           # noqa: E402
 from datetime import datetime                                # noqa: E402
 from pathlib import Path                                     # noqa: E402
 
@@ -109,6 +108,9 @@ _sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.a
 from 日志 import setup as _日志setup
 _LOG = _日志setup("知识库入库")
 
+# 显示宽度：唯一实现 = `scripts/v2/宽度.py`（DEF-20261110-67）
+from 宽度 import disp_width as _disp_width, pad as _pad_by_width, truncate as _truncate  # noqa: E402
+
 
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
@@ -116,32 +118,20 @@ def log(msg: str) -> None:
 
 
 def _w(s) -> int:
-    """显示宽度（硬性约定三：中文按显示宽度对齐，不能用 len() 补位）。"""
-    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in str(s))
+    """显示宽度（薄壳 → `宽度.disp_width`）：中文按显示宽度对齐，不能用 len() 补位。"""
+    return _disp_width(str(s))
 
 
 def pad_r(s, w: int) -> str:
-    s = str(s)
-    return s + " " * max(0, w - _w(s))
+    return _pad_by_width(str(s), w, "<")
 
 
 def pad_l(s, w: int) -> str:
-    s = str(s)
-    return " " * max(0, w - _w(s)) + s
+    return _pad_by_width(str(s), w, ">")
 
 
 def trunc(s, w: int) -> str:
-    s = str(s)
-    if _w(s) <= w:
-        return s
-    out, acc = "", 0
-    for c in s:
-        cw = 2 if unicodedata.east_asian_width(c) in ("W", "F") else 1
-        if acc + cw > max(0, w - 1):
-            break
-        acc += cw
-        out += c
-    return out + "…"
+    return _truncate(str(s), w)
 
 
 def yq(s) -> str:

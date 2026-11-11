@@ -38,6 +38,50 @@ pub fn default_xdxr_dir() -> String {
     }
 }
 
+/// 仓根（lake 的缺省根）：与 md_tools 正本 `scripts\md_tools\src\paths.rs::ROOT` 逐字一致
+/// （由测试 `lake_root_matches_md_tools` 对拍 ⇒ 漂移即判红）。
+///
+/// 🔴 DEF-20261110-68（2026-11-11）：本 crate 原先在 `pool.rs` 里写死
+/// `ducklake:sqlite:` + 盘符 + `E:/A-data/ducklake_pools/catalog.db`。容器里代码在 `/opt/adata`、
+/// 数据卷在 `/data/lakes` ⇒ 只能靠 `--db` 显式传参绕开，**忘传就读错库且不报错**；
+/// 现在 DSN 只在本文件拼，`pool.rs` 一律走 [`lake_catalog`] / [`lake_data`]。
+/// 全仓 `.rs` 的「写死盘符 DSN」由 md_tools 的
+/// `no_hardcoded_ducklake_dsn_in_rust_sources` 测试把守（门禁域只扫 Python）。
+pub const ROOT: &str = "E:/A-data";
+
+/// **运行时** lake 根：`ADATA_LAKE_ROOT` 优先，缺省 = [`ROOT`]。
+///
+/// 语义与 Python 正本 `scripts\v2\lakedb.py::LAKE_ROOT` / md_tools `paths::lake_root()`
+/// 完全一致：未设或空串 ⇒ 常量；设了 ⇒ 去尾分隔符后生效（拼出来不产生双斜杠）。
+pub fn lake_root() -> String {
+    match std::env::var("ADATA_LAKE_ROOT") {
+        Ok(v) => {
+            let t = v.trim();
+            if t.is_empty() {
+                ROOT.to_string()
+            } else {
+                t.trim_end_matches(['/', '\\']).to_string()
+            }
+        }
+        Err(_) => ROOT.to_string(),
+    }
+}
+
+/// lake 的 DuckLake DSN：`ducklake:sqlite:<lake 根>/<dir>/catalog.db`。
+pub fn lake_catalog(dir: &str) -> String {
+    format!("ducklake:sqlite:{}/{dir}/catalog.db", lake_root())
+}
+
+/// lake 的 parquet 数据目录：`<lake 根>/<dir>/data`。
+pub fn lake_data(dir: &str) -> String {
+    format!("{}/{dir}/data", lake_root())
+}
+
+/// lake 的目录本身：`<lake 根>/<dir>`（= `catalog.db` 的父目录，也是 `--db` 那种"传目录"的参数形态）。
+pub fn lake_dir(dir: &str) -> String {
+    format!("{}/{dir}", lake_root())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,8 +116,7 @@ mod tests {
 
     /// **跨 crate 对拍**：md_tools 正本 `paths.rs` 的 `FACT_ROOT` + `/xdxr` 必须等于本常量。
     #[test]
-    fn fact_root_matches_md_tools() {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    fn fact_root_matches_md_tools() {        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts/md_tools/src/paths.rs");
         let src = std::fs::read_to_string(&p)
             .unwrap_or_else(|e| panic!("读不到 md_tools 正本 {}：{e}", p.display()));
@@ -89,6 +132,56 @@ mod tests {
             format!("{fact_root}/xdxr"),
             "strategy_rs 的 xdxr 目录与 md_tools::paths::FACT_ROOT 不一致（迁移漂移）"
         );
+    }
+
+    /// 🔴 DEF-20261110-68（2026-11-11）：策略侧 `ROOT` 必须与 md_tools 正本
+    /// `paths::ROOT` 逐字一致（同一台机器两份副本 ⇒ 必须对拍，不许靠人记得）。
+    ///
+    /// 变红方式：只改一边的盘符/仓名 ⇒ 本测试立刻红并指出两边值。
+    #[test]
+    fn lake_root_matches_md_tools() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/md_tools/src/paths.rs");
+        let src = std::fs::read_to_string(&p)
+            .unwrap_or_else(|e| panic!("读不到 md_tools 正本 {}：{e}", p.display()));
+        let want = src
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("pub const ROOT: &str = \""))
+            .and_then(|rest| rest.strip_suffix("\";"))
+            .unwrap_or_else(|| {
+                panic!("md_tools/src/paths.rs 里找不到 `pub const ROOT: &str = \"...\";`（正本改写法了？）")
+            });
+        assert_eq!(
+            ROOT, want,
+            "strategy_rs 的 ROOT 与 md_tools::paths::ROOT 不一致（跨 crate 漂移）"
+        );
+    }
+
+    /// 🔴 DEF-20261110-68：lake DSN/数据目录**只由 lake 根 + 目录名拼出**（写死一处都不行）。
+    ///
+    /// 变红方式：把 [`lake_catalog`] 改回写死 `E:/A-data`，或让 `lake_root()` 无视
+    /// `ADATA_LAKE_ROOT` ⇒ 第一/二条断言随环境变量红（容器换根的唯一通路）。
+    #[test]
+    fn lake_dsn_is_derived_from_root() {
+        let lr = lake_root();
+        assert_eq!(
+            lake_catalog("ducklake_pools"),
+            format!("ducklake:sqlite:{lr}/ducklake_pools/catalog.db")
+        );
+        assert_eq!(lake_data("ducklake_pools"), format!("{lr}/ducklake_pools/data"));
+        // 只许有一处 lake 根：出现两处说明有人把根又抄进了别的段
+        assert_eq!(
+            lake_catalog("ducklake_pools").matches(&lr).count(),
+            1,
+            "DSN 里 lake 根出现多次（疑似又写回字面量）"
+        );
+        // 缺省（未设环境变量）时必须**回到**编译期根 —— Windows 行为逐位不变
+        if std::env::var("ADATA_LAKE_ROOT").is_err() {
+            assert_eq!(
+                lake_catalog("ducklake_pools"),
+                format!("ducklake:sqlite:{ROOT}/ducklake_pools/catalog.db")
+            );
+        }
     }
 
     /// `strategy --help` 印的缺省路径必须与常量同源。

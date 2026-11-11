@@ -1389,6 +1389,100 @@ def archive_fact_upsert(ds: str, day: str, rows, *, replace: bool = False,
             "shrunk": False, "written": 1, "meta_errors": err}
 
 
+def archive_fact_merge(ds: str, day: str, rows, *, source_detail: str = "",
+                       root: Path | None = None) -> dict:
+    r"""把归档通道解析出的 `rows` **并入**事实层该日 parquet（DEF-20261111-91）。
+
+    与 `archive_fact_upsert` 的差别只有一处、但很关键：**`_meta` 的 `source_kind` 按
+    "文件里到底有没有非 raw 派生行"决定**，不写死 `raw`：
+
+      · 旧单元 `source_kind == "raw"` ⇒ 旧行与新行**都来自 raw**（本函数的调用方只喂
+        归档源解析结果）⇒ 整单元继续保持 `raw`/`rebuildable=True`；
+      · 否则（`lake_baseline` / 无旧文件但有保留行）⇒ 记 `lake_baseline`（与
+        `--from-raw` 的「合并写降级」同一取舍：**宁可少声称可重建，也不假绿**）。
+
+    合并写的两个实数落成结构化字段 `rows_baseline` / `rows_added`（DEF-20261111-16 同族），
+    判据 F5 直接读字段做**精确算术**（不是区间）；判词文本同时带「保留的 N 行」「本次只新增
+    M 行」，供没有任何结构化字段的历史单元走文本兜底。
+
+    🔴 为什么需要它（缺陷单实测）：归档源 `land_funding_month` 原来只写
+    **原始层 + 业务层、跳过事实层** ⇒ 2026-11-11 从 vision 月档回填的 4 只退市/清算标的
+    （690 行）进不了事实层，事实层 61 个单元比业务层薄 ⇒ `C15` 与 `--verify` 判红，
+    而 `--from-raw` 的 REST 通道又把归档 CSV 的 ident 显式映射成 `None`（不在本层口径内）
+    ⇒ 归档回填的数据**没有任何入口**能同步事实层。本函数就是那个入口。
+
+    缩水守卫、原子写（`.tmp` + `os.replace`）与 `archive_fact_upsert` 同源。
+    """
+    import duckdb
+    import pandas as pd
+    cols = list(DATASETS[ds]["cols"])
+    keys = list(DATASETS[ds]["key_cols"])
+    p = fact_path(ds, "", day, root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.parent / (p.name + ".tmp")          # `<day>.parquet.tmp`（`Fact.unit` 会跳过它）
+    df = pd.DataFrame(list(rows), columns=cols)
+    con = duckdb.connect()
+    try:
+        con.execute("SET threads=2")
+        con.execute("SET memory_limit='1GB'")
+        con.execute("SET autoinstall_known_extensions=false")
+        con.execute("SET autoload_known_extensions=false")
+        con.register("_new", df)
+        n_before = 0
+        prev_kind = ""
+        if p.is_file():
+            n_before = int(con.execute(
+                f"SELECT count(*) FROM read_parquet('{p.as_posix()}')").fetchone()[0])
+            try:
+                prev_kind = str(json.loads(meta_path(ds, "", day, root).read_text(
+                    encoding="utf-8")).get("source_kind") or "")
+            except Exception:                                    # noqa: BLE001
+                prev_kind = ""
+        # 保留的旧行数 = 旧文件里**键不在本批**的行（本批键与之相同则被新值覆盖，不算保留）
+        n_keep = 0
+        if p.is_file():
+            cond = " AND ".join(f"n.{k} = o.{k}" for k in keys)
+            n_keep = int(con.execute(
+                f"SELECT count(*) FROM read_parquet('{p.as_posix()}') o "
+                f"WHERE NOT EXISTS (SELECT 1 FROM _new n WHERE {cond})").fetchone()[0])
+        src = (f"SELECT {', '.join(cols)} FROM ("
+               f"SELECT {', '.join(cols)}, 0 AS _pri FROM read_parquet('{p.as_posix()}') "
+               f"UNION ALL SELECT {', '.join(cols)}, 1 AS _pri FROM _new) "
+               f"QUALIFY row_number() OVER (PARTITION BY {', '.join(keys)} "
+               f"ORDER BY _pri DESC) = 1") if p.is_file() else (
+               f"SELECT {', '.join(cols)} FROM _new")
+        con.execute(f"COPY ({src}) TO '{tmp.as_posix()}' (FORMAT PARQUET)")
+        n_after = int(con.execute(
+            f"SELECT count(*) FROM read_parquet('{tmp.as_posix()}')").fetchone()[0])
+        if n_after < n_before:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            log(f"    ⚠️ {ds}/{day} 拒绝写：物化后 {n_after:,} 行 < 已有 {n_before:,} 行"
+                f"（缩水守卫；保留旧文件）")
+            return {"rows": n_before, "rows_new": n_after, "shrunk": True, "written": 0}
+        os.replace(tmp, p)
+    finally:
+        con.close()
+    n_added = n_after - n_keep
+    kind = "raw" if prev_kind == "raw" else ("lake_baseline" if n_keep > 0 else "raw")
+    detail = source_detail or "raw:crypto 归档源 vision 月档（增量并入）"
+    if n_keep:
+        detail += (f"｜本次只新增 {n_added:,} 行（保留的 {n_keep:,} 行原属 "
+                   f"`{prev_kind or '（无 _meta）'}`，本次未重放）")
+    err: list[str] = []
+    n, sha = _write_unit_meta(ds, "", day,
+                              source_kind=kind,
+                              source_detail=detail,
+                              rows_expected=n_after, err=err, root=root,
+                              rows_baseline=(n_keep or None),
+                              rows_added=(n_added if n_keep else None))
+    return {"rows": int(n), "rows_before": n_before, "rows_added": n_added,
+            "rows_baseline": n_keep, "source_kind": kind, "sha256": sha,
+            "shrunk": False, "written": 1, "meta_errors": err}
+
+
 def materialize_archive_day(ds: str, day: str, files: list[Path], E) -> dict:
     """把**一天的归档 zip 全部**解析成事实层（`replace=True`：以原始层为准整天重写）。"""
     d = date.fromisoformat(day)

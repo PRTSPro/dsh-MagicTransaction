@@ -261,6 +261,12 @@ sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 
 from lakedb import LAKES, lake_attach                      # noqa: E402
 from 日志 import setup as _日志setup                        # noqa: E402
+from 宽度 import disp_width as _disp_width, pad as _pad_by_width  # noqa: E402
+
+
+def _pad(s: object, width: int, right: bool = False) -> str:
+    """按显示宽度补空格（薄壳 → `宽度.pad`）：right=True 右对齐（数值列）。"""
+    return _pad_by_width(str(s), width, ">" if right else "<")
 
 LOG = _日志setup("加密重建")
 
@@ -1631,15 +1637,8 @@ def cmd_verify(con, args) -> int:
                         "n_day_expected_fact": len(dayfact)})
         if len(units) > 20 and (i % 25 == 0 or i == len(units)):
             hr(f"    …已比对 {i}/{len(units)}（不一致 {bad}）")
-    # 人读表（中文按显示宽度对齐）
-    def w(s: object) -> int:
-        import unicodedata
-        return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in str(s))
-
-    def pad(s: object, width: int, right: bool = False) -> str:
-        s = str(s)
-        gap = max(0, width - w(s))
-        return (" " * gap + s) if right else (s + " " * gap)
+    # 人读表（显示宽度单一实现 → `scripts/v2/宽度.py`，DEF-20261110-67）
+    w, pad = _disp_width, _pad
 
     widths = [max(w(r[i]) for r in ([tuple(hrs)] + rows_out)) for i in range(len(hrs))] \
         if rows_out else [w(h) for h in hrs]

@@ -363,27 +363,38 @@ _REASON_RE = re.compile(r"^(?P<kind>[A-Za-z_][A-Za-z0-9_]*)")
 #:   而失败**不是**挑战页形态时（连接重置/超时/空体）一轮下来只取到零星几只，
 #:   代码照样把这几只写进事实层 ⇒ 下游 ETF 池/轮动在这 4 天只剩 3 个标的，
 #:   而 ETF质检 当时全绿（E1 只看累计行数 + 最新日 ⇒ 结构性看不见，DEF-20261026-28）。
-#:   ⇒ 闸门口径 = **本轮成功率 = 取到数据的标的 / 本轮"应能取到"的标的**；
-#:     分母**扣掉** `empty_dead`（长期无数据）与 `empty_never`（从无历史）—— 那两类是
-#:     源侧"确实没有"，不是失败，不参与判分母（否则退市票多的日子会假拦）。
-#:     低于 `MIN_SUCCESS_FRAC` ⇒ **整轮不写事实层**（rc=1），与挑战页熔断同一 fail-closed 语义：
-#:     **半个池子的数据比没有更坏**（它会被下游当成"今天就这样"）。
-#:   ⚠️ 这条**不许**为了让某次补数变绿而调低 —— `--self-test` ⑦e 把它钉在 ≥0.9。
+#:   🆕 **2026-11-11 老板批 A 改口径：闸门锚点从「本轮」移到「当日」** ——
+#:     原口径（本轮取到 / 分母 < 90% ⇒ 整轮不写）在"源侧单日 ~1e3 次预算"下**永远红**：
+#:     全池 2,695 只 bfq 要 2,695 次请求，一轮打不完 ⇒ 每天 rc=1、事实层天天缺日
+#:     （DEF-20261106-01 现场）。新口径 = 分子换成 **当日累计**（本轮取到 ∪ 事实层该日已有）：
+#:       · 单轮不足**不再单独判红**（否则结构性做不完的池子永远绿不了）；
+#:       · **当日累计**仍 < 90% ⇒ 本轮 rc=1（供机械 15:15 重试/次晨 b1 累计）+ 数据照写；
+#:       · 可见性没有被放宽 —— 抓到"某日只有 3 只"的是 ETF质检 **E6**（逐日只数 vs 峰值），
+#:         它按**日**判，与本闸门同锚点（自检 ⑦/⑦b 双向钉住）。
+#:     分母**扣掉** `empty_dead`（长期无数据）与 `empty_never`（从无历史）—— 源侧"确实没有"
+#:     不是失败（否则退市票多的日子会假拦）。
+#:   ⚠️ 90% 这条**不许**为了让某次补数变绿而调低 —— `--self-test` ⑦f 把它钉在 ≥0.9。
 MIN_SUCCESS_FRAC = 0.9
 
 
-def partial_success_block(pulled_n: int, denom: int, *,
-                          min_frac: float = MIN_SUCCESS_FRAC) -> tuple[bool, float]:
-    """**纯函数**（`--self-test` ⑥ 覆盖）：部分成功闸门 → `(blocked, frac)`。
+def daily_cumulative_gate(pulled_codes, have_codes, denom: int, *,
+                          min_frac: float = MIN_SUCCESS_FRAC) -> tuple[bool, float, int]:
+    """**纯函数**（`--self-test` ⑦ 覆盖）：**当日累计**覆盖率闸门 → `(blocked, frac, cum)`。
 
-    `denom` = 本轮**应能取到**的标的数（调用方已扣掉 empty_dead / empty_never）。
-    `denom <= 0` ⇒ 无从判定 ⇒ **不拦**（名录/事实层本身有问题，由别的判据报，别在这里制造假红）。
+    `pulled_codes` = 本轮取到、且**目标日 `end` 有 bar**的标的码集合；
+    `have_codes`   = 事实层该日**已有行**的标的码集合（跨轮/次晨的"历史"半边）；
+    `denom`        = 应能取到的标的数（调用方已扣掉 empty_dead / empty_never）。
+
+    口径 = `cum = |pulled ∪ have|`（**并集**：同一只票本轮又取到、库里也有，只算一次），
+    `frac = cum / denom`，`cum < min_frac*denom ⇒ blocked`。
+    `denom <= 0` ⇒ 无从判定 ⇒ **不判红**（名录/事实层本身有问题，由别的判据报，别在这里造假红）。
     显式小样本（`--codes A,B,C`）天然安全：分母就是选中的那几只。
     """
+    cum = len(set(pulled_codes) | set(have_codes))
     if denom <= 0:
-        return False, 1.0
-    frac = pulled_n / denom
-    return (frac < min_frac), frac
+        return False, 1.0, cum
+    frac = cum / float(denom)
+    return (cum < min_frac * denom), frac, cum
 
 
 def factor_slot(ts_code: str, cadence: int, run_index: int) -> bool:
@@ -842,6 +853,21 @@ def event_multiplier(events, after=None, upto=None):
     return m
 
 
+def fact_day_symbols(con, glob, day) -> set:
+    """事实层**某一天已有行的标的集合**（当日累计闸门的"历史"半边，老板 2026-11-11 批 A）。
+
+    读不到（年文件缺失 / 该日尚无行）⇒ **空集**：累计从 0 起算 ⇒ 只可能把"已有"算少、
+    绝不会把缺口算成已覆盖（fail-safe，方向与判据一致）。
+    """
+    try:
+        return {r[0] for r in con.execute(
+            f"SELECT DISTINCT ts_code FROM read_parquet('{glob}') "
+            f"WHERE trade_date = CAST(? AS DATE)", [day]).fetchall()}
+    except Exception:                                              # noqa: BLE001
+        return set()
+
+
+
 def day_ledger(con, glob, start, end):
     """逐日账本（⑥c 判据）：每天有数据的标的数 + ok/partial。
 
@@ -1192,6 +1218,30 @@ BATCH_FQ = "bq"
 #: 换源 = 数据血缘变更，谁想把它翻成 batch/em 都必须先改这里 + 过对拍）。
 DAY_SOURCE_DEFAULT = "tx"
 
+#: 🆕 **2026-11-11（老板批 A：接第二数据源 + 闸门改「当日累计 90%」）** ——
+#:   主备链（**来源逐只可区分**：原始层 ident 的 fq 槽位 + 健康度 `source_mix`）：
+#:     ① 腾讯 fqkline（口径源，不变，槽位 bfq/qfq）→ `tx`
+#:     ② **批次行情 qt.gtimg.cn**（同族但**独立配额**、一次 120 只 ⇒ 全池 ~23 次请求）→ `bq`
+#:     ③ **东财 push2his**（**真正非腾讯族**，实测 12.5s/只 ⇒ 只兜底小批量）→ `em`
+#:   ⚠️ 三跳都**不改**分母口径、**不改** `MIN_SUCCESS_FRAC`（只增"能取到多少"，不放宽判据）。
+FALLBACK_EM_MAX = 120          # 第三跳（东财）最多补多少只（`--fallback-max` 可改）
+FALLBACK_EM_PAUSE = 1.0        # 东财两次请求最小间隔（秒）——实测 5 次/2s 就 RemoteDisconnected
+#: 来源槽位白名单（**记错必须可见**，不许把第二通道的成功静默记成主源成功 —— 老板批 A 原话）。
+SRC_SLOTS = ("raw", "tx", "batch", "em")
+
+
+def source_mix(srcs: dict) -> dict:
+    """**纯函数**（`--self-test` ⑦g 覆盖）：逐只来源 → `{槽位: 只数}`（只留非零项）。
+
+    未知槽位单列 `unknown`，**不**并进任何已知槽位：把"批次/东财取到的"说成"腾讯取到的"
+    就等于谎报血缘（判据/报告都会据此下错结论）。
+    """
+    out = {k: 0 for k in SRC_SLOTS}
+    for v in (srcs or {}).values():
+        k = v if v in out else "unknown"
+        out[k] = out.get(k, 0) + 1
+    return {k: n for k, n in out.items() if n}
+
 
 def parse_batch(text: str, day: str, today: str | None = None,
                 now=None) -> tuple[dict, dict]:
@@ -1327,6 +1377,14 @@ def main() -> int:
                     help="当日线来源（出厂默认 tx；另两条只给「补某一天缺行」用，必须钉 --end）："
                          "tx=腾讯 fqkline；em=东财 push2his；"
                          "batch=腾讯批次行情 qt.gtimg.cn（一次 120 只，独立配额）")
+    ap.add_argument("--no-fallback", action="store_true",
+                    help="关掉主备切换（腾讯族取不到时**不**改走批次行情/东财）")
+    ap.add_argument("--fallback-max", type=int, default=FALLBACK_EM_MAX,
+                    help=f"主备切换第三跳（东财，非腾讯族）最多补多少只（默认 {FALLBACK_EM_MAX}；"
+                         f"实测 ~12.5s/只 ⇒ 越大越慢）")
+    ap.add_argument("--em-pause", type=float, default=FALLBACK_EM_PAUSE,
+                    help=f"东财两次请求最小间隔（秒；默认 {FALLBACK_EM_PAUSE}）")
+
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true", help="判据自检（不联网、不写盘）")
@@ -1376,7 +1434,9 @@ def main() -> int:
         if not _cf.exists():
             print(f"缺标的清单：{_cf}", file=sys.stderr)
             return 2
-        codes = [ln.strip() for ln in _cf.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        # 🔴 按 `[,空白]` 切，不只按换行（2026-11-12 实测：单行逗号清单被当成**一个 399 字符的代码**
+        #    ⇒ 请求 1 次、写出 23 行脏行、原始层文件名超长写失败）
+        codes = [c for c in re.split(r"[,;\s]+", _cf.read_text(encoding="utf-8")) if c]
     elif a.codes:
         codes = [c.strip() for c in a.codes.split(",") if c.strip()]
     else:
@@ -1428,6 +1488,11 @@ def main() -> int:
     #    再 qfq 轮转子集 + 大阶跃候选。旧版是 bfq/qfq 一起提交 ⇒ 撞上挑战页时一半预算
     #    白烧在 qfq 上，而 qfq 只服务于"事件检测"这一件事。
     pulled, qfq_map, fails, empties = {}, {}, [], []
+    # 来源逐只记账：raw（原始层重放）/ tx（fqkline）/ batch（批次行情）/ em（东财）
+    srcs: dict = {}
+    # 当日累计闸门的读数槽（`_chk_health` 在早退路径上也会读它 ⇒ 先给默认值）
+    _gate = {"denom": 0, "have_today": 0, "cum": 0, "frac": 1.0,
+             "blocked": False, "src_mix": {}}
 
     def _chk_health(rc: int, *, aborted: bool = False) -> None:
         """收口：把本轮读数追加进源侧健康度侧车（**只报不判**；失败不阻断日更）。"""
@@ -1449,6 +1514,11 @@ def main() -> int:
                 "fail_reasons": fail_buckets(fails)["reasons"],
                 "hosts": {k: dict(v) for k, v in _HOSTS.items()},
                 "aborted": aborted, "rc": rc,
+                "fallback": (not a.no_fallback) and a.day_source == "tx",
+                "source_mix": dict(_gate["src_mix"]),
+                "denom": _gate["denom"], "have_today": _gate["have_today"],
+                "cum": _gate["cum"], "cum_frac": _gate["frac"],
+                "gate_blocked": _gate["blocked"],
                 "seconds": round(time.time() - t0, 1),
             }, hosts={k: dict(v) for k, v in _HOSTS.items()})
             if _EMPTY_HITS:
@@ -1473,6 +1543,7 @@ def main() -> int:
             if _bars:
                 pulled[c] = _bars
                 _REPLAY["hits"] += 1
+                srcs[c] = "raw"
             else:
                 _todo.append(c)
     else:
@@ -1492,6 +1563,8 @@ def main() -> int:
                 [(c, (lambda x: fetch_day_em(x, end))) for c in _todo],
                 pulled, workers=max(1, min(a.workers, 2)), tag="em-bfq",
                 fails=fails, empties=empties, abort_check=False)
+            for _c in list(pulled):
+                srcs.setdefault(_c, "em")
             _UNREACHED[0] += _n_un
         elif a.day_source == "batch":
             # 批次行情：每 BATCH_CHUNK 只一次请求（全池 ~23 次）⇒ 不受"每窗口 ~1e3 次"约束。
@@ -1512,6 +1585,8 @@ def main() -> int:
                         fails.append((c, "batch", f"{type(_e).__name__}: {str(_e)[:100]}"))
                     continue
                 pulled.update(_bars)
+                for _c in _bars:
+                    srcs[_c] = "batch"
                 for _k in _bst:
                     _bst[_k] += _st.get(_k, 0)
                 wrong_days |= set(_st.get("wrong_day") or [])
@@ -1528,9 +1603,71 @@ def main() -> int:
             _ABORTED[0], _n_un = drain_jobs(
                 [(c, (lambda x: fetch_bfq_recent(x, n_bars))) for c in _todo],
                 pulled, workers=a.workers, tag="bfq", fails=fails, empties=empties)
+            for _c in list(pulled):
+                srcs.setdefault(_c, "tx")
             _UNREACHED[0] += _n_un
     else:
         _ABORTED[0] = False
+    # ── phase 1b：**主备切换**（DEF-20261103-02 ② / DEF-20261106-01；老板 2026-11-11 批 A）──
+    #    现场：腾讯族三台主机在"单日 ~1e3 次请求"的预算下**结构性取不完全池**
+    #    （2026-11-05 17:34 累计 1,005 次 → 7 次挑战页；同日 03:50 已用 ~1,015 次 ⇒ 10:51 只发 31 次就被挡）。
+    #    这里对**本轮没拿到**的标的按主备链补：② 批次行情（独立配额、批量）→ ③ 东财（非腾讯族、限量）。
+    #    🔴 来源必须可区分：拿到的每一只都记 `srcs[code]`（raw/tx/batch/em），
+    #       落进健康度 `source_mix`；原始层 ident 的 fq 槽位（bfq/em/bq）同样分得开。
+    if _todo and not _ABORTED[0] and not a.no_fallback and a.day_source == "tx":
+        _today_s = time.strftime("%Y-%m-%d")
+        _miss = [c for c in _todo if c not in pulled
+                 and _EMPTY_HITS.get(f"{c}|bfq") != _today_s]     # 今天已确认"源侧没有"的不烧第二路
+        if _miss:
+            print(f"  ...主备切换：腾讯族本轮未取到 {len(_miss)} 只 ⇒ ② 批次行情 qt.gtimg.cn"
+                  f"（独立配额，一次 {BATCH_CHUNK} 只）")
+            _chunks = [_miss[i:i + BATCH_CHUNK] for i in range(0, len(_miss), BATCH_CHUNK)]
+            _filled = 0
+            for _ci, _ch in enumerate(_chunks, 1):
+                try:
+                    _bars2, _st2 = fetch_day_batch(_ch, end)
+                except Exception as _e:                                # noqa: BLE001
+                    print(f"  ⚠️ 批次兜底第 {_ci} 批失败：{type(_e).__name__}: {_e}", file=sys.stderr)
+                    continue
+                for _c, _b in _bars2.items():
+                    if _c not in pulled:
+                        pulled[_c] = _b
+                        srcs[_c] = "batch"
+                        _filled += 1
+                if _ci in (1, len(_chunks)):
+                    print(f"  ...批次兜底 {_ci}/{len(_chunks)} 批：累计补入 {_filled} 只"
+                          f"（日期闸挡 {_st2.get('skipped_date', 0)} / 未收盘挡 {_st2.get('skipped_open', 0)}）")
+            _miss2 = [c for c in _miss if c not in pulled][:max(0, a.fallback_max)]
+            if _miss2:
+                print(f"  ...主备切换 ③ 东财 push2his（**非腾讯族**）：最多补 {len(_miss2)} 只、"
+                      f"最小间隔 {a.em_pause}s ⇒ 预计 {len(_miss2) * a.em_pause / 60:.1f} 分钟")
+            _em_ok = _em_bad = 0
+            for _c in _miss2:
+                _t1 = time.time()
+                try:
+                    _b = fetch_day_em(_c, end)
+                except Exception as _e:                                # noqa: BLE001
+                    fails.append((_c, "em-fallback", f"{type(_e).__name__}: {str(_e)[:80]}"))
+                    _em_bad += 1
+                    _b = None
+                if _b:
+                    pulled[_c] = _b
+                    srcs[_c] = "em"
+                    _em_ok += 1
+                elif _b is not None:
+                    empties.append((_c, "em-fallback", "东财该日无 K 线"))
+                _dt = time.time() - _t1
+                if _dt < a.em_pause:
+                    time.sleep(a.em_pause - _dt)
+            if _miss2:
+                print(f"  ...东财兜底：补入 {_em_ok} 只 / 失败 {_em_bad} 只"
+                      f"；仍缺 {len([c for c in _miss if c not in pulled])} 只 ⇒ 下一轮/次晨累计")
+        for _c in list(pulled):
+            srcs.setdefault(_c, "tx")
+        _gate["src_mix"] = source_mix(srcs)
+        if _gate["src_mix"]:
+            print(f"  ...本轮来源构成（逐只可区分）：{_gate['src_mix']}")
+
     # phase 2：qfq —— 只对"本轮轮转槽位内"或"bfq 窗口出现大阶跃（份额折算量级）"的标的发
     _cand = []
     if not a.no_factor and not _ABORTED[0] and a.day_source == "tx":
@@ -1592,7 +1729,10 @@ def main() -> int:
                                                           {k: v[0] for k, v in head.items()},
                                                           empty_cutoff)
     # 回看起点比近端窗口更早 ⇒ 补一次区间拉取（罕见：--since 超过 ~1 年）
-    older = [c for c, b in pulled.items() if b and b[0][0] > start]
+    # 🔴 `--day-source batch|em` 只取 `end` 一天 ⇒ `b[0][0] == end` 恒成立，旧条件会给它们
+    #    补一次 `start~end`（含 end）的区间 ⇒ 同一 (code,date) 两行 ⇒ 行数守卫拒写整轮
+    #    （2026-11-12 实测：388,279 − 72 + 72 ≠ 388,282 ⇒ rc=1 未落盘）。区间回补只对 tx 成立。
+    older = [c for c, b in pulled.items() if b and b[0][0] > start and a.day_source == "tx"]
     if older:
         print(f"  ...{len(older)} 只回看起点早于近端窗口，补区间拉取")
         with ThreadPoolExecutor(a.workers) as ex:
@@ -1625,28 +1765,41 @@ def main() -> int:
         print(f"  注：空返回里 {len(empty_never)} 只在事实层**从无历史**（名录有、行情一行都没有），"
               f"单列不算失败：{empty_never[:10]}")
 
-    # ── 部分成功闸门（DEF-20261026-28 ③）：失败面太大 ⇒ **整轮不写事实层** ─────────────
-    #    现场复现：2026-10-20~10-23 只取到 3~4 只 / 2,515 只（0.1~0.2%）也照样写进了事实层
-    #    ⇒ 下游以为"ETF 就 3 只"，E1/E1b 全绿。这里在**写盘之前**拦（不是写完再报）。
+    # ── 当日累计闸门（老板 2026-11-11 批 A，**取代** 单轮 90% 口径）────────────────
+    #    原口径（DEF-20261026-28 ③）= **本轮**取到 / 分母 < 90% ⇒ 整轮不写事实层。
+    #    现场证明它在"源侧单日 ~1e3 次预算"下**永远红**：全池 2,695 只需要 2,695 次请求，
+    #    一轮打不完 ⇒ 每天 rc=1、事实层天天缺日（DEF-20261106-01）。
+    #    新口径：分母不变，分子 = **当日累计**（本轮目标日取到 ∪ 事实层该日已有）⇒
+    #      · 单轮不足**不再单独判红**；**当日累计**仍 < 90% ⇒ rc=1（供 15:15 重试/次晨 b1 累计）；
+    #      · **数据照写**：不写就永远累计不起来（跨轮累计的前提）；
+    #      · 可见性不放宽：抓到"某日只剩 3 只"的是 ETF质检 E6（按**日**判，与本闸门同锚点）。
     _denom = len(codes) - len(empty_dead) - len(empty_never)
-    _blocked, _frac = partial_success_block(len(pulled), _denom)
-    if _blocked:
+    _today_codes = {c for c, bars in pulled.items() if any(b[0] == end for b in bars)}
+    _have_all = fact_day_symbols(con, glob, end)
+    # 并集只在**本轮标的集合内**取（`--codes 30` 手选轮不该把全池历史行算成「今日已有」）
+    _have_today = _have_all & set(codes)
+    _gate_blocked, _cum_frac, _cum = daily_cumulative_gate(_today_codes, _have_today, _denom)
+    _target = int(MIN_SUCCESS_FRAC * _denom + 0.999999) if _denom > 0 else 0   # ceil(0.9×分母)
+    _need_more = max(0, _target - _cum)
+    _gate.update({"denom": _denom, "have_today": len(_have_today), "cum": _cum,
+                  "frac": round(_cum_frac, 4), "blocked": bool(_gate_blocked)})
+    # 🔴 **无条件**重算来源构成：phase 1b 只在"有待取标的"时执行 ⇒ 全重放轮（0 请求）原来会记成
+    #    `src_mix={}`（2026-11-12 实测：40 只全 raw 重放的轮次侧车里是空字典）。四个分支都记过 srcs。
+    _gate["src_mix"] = source_mix(srcs)
+    print(f"  当日累计覆盖率（{end}）：本轮取到 {len(_today_codes)} 只 / 当日累计 {_cum} / {_denom} 只"
+          f" = {min(_cum_frac, 1.0):.1%}（事实层已有 {len(_have_today)} 只，全池 {len(_have_all)}）| 还差 {_need_more} 只才到 "
+          f"{MIN_SUCCESS_FRAC:.0%}")
+    if _gate_blocked:
         _fb = fail_buckets(fails)
-        print(f"⛔ 部分成功闸门：本轮取到数据 **{len(pulled)} / {_denom}** 只 = {_frac:.1%}，"
-              f"低于下限 {MIN_SUCCESS_FRAC:.0%} ⇒ **整轮不写事实层**（半个池子比没有更坏："
-              f"下游会把它当成「今天就这样」）。\n"
-              f"   🔎 其中 **未取到 {_UNREACHED[0]} 只**（熔断取消：一次请求都没发/结果丢弃）；"
-              f"失败 {n_fail_codes} 只；空返回 {n_empty_codes} 只\n"
+        print(f"⚠️ **当日累计 {min(_cum_frac, 1.0):.1%} < {MIN_SUCCESS_FRAC:.0%}** ⇒ 本轮记 FAIL（rc=1）："
+              f"单轮不足不单独判红，数据**照写**，下一轮/次晨从事实层累计。\n"
+              f"   本轮取到 {len(_today_codes)} 只 / 当日累计 {_cum} / 还差 {_need_more} 只；"
+              f"未取到 {_UNREACHED[0]} 只（熔断取消）；失败 {n_fail_codes} 只；空返回 {n_empty_codes} 只\n"
               f"   失败标的代码：{_fb['codes'][:60]}{'…' if len(_fb['codes']) > 60 else ''}\n"
               f"   失败原因计数：{_fb['reasons']} | 主机 {_fb['hosts']} | 状态 {_fb['status']}\n"
-              f"   排查：① 源侧是否在封禁/限流（看上面失败明细与挑战页计数）；"
-              f"② 过 1~2 小时用 `--workers 1 --pause 1.0` 小流量重试（**已取到的字节在原始层，"
-              f"重跑不会重复请求**）；"
-              f"③ 只想补个别标的用 `--codes A,B,C`（分母随之变成你选的那几只）。\n"
-              f"   本条判据 = DEF-20261026-28（阈值 `MIN_SUCCESS_FRAC` 由 `--self-test` ⑥ 钉住，"
-              f"**不许调低**）。", file=sys.stderr)
-        _chk_health(1)
-        return 1
+              f"   来源构成：{_gate['src_mix']}（raw=原始层重放 / tx=腾讯 / batch=批次行情 / em=东财）\n"
+              f"   本条判据 = 老板 2026-11-11 批 A（阈值 `MIN_SUCCESS_FRAC` 由 `--self-test` ⑦f 钉住，"
+              f"**不许调低**）；该日只数仍 <90%×峰值时 ETF质检 E6 会判红。", file=sys.stderr)
 
     events = {}
     for code, bars in pulled.items():
@@ -1686,6 +1839,7 @@ def main() -> int:
 
     # ── 组装拉取行（新行因子 = 末值顺延 × 事件比例；已有行因子留空待 SQL 取库内值） ──
     rows = []
+    _seen: dict = {}          # (code, date) → rows 下标：**重复日期只留最后一份**（见上方 older 注释）
     for code, bars in pulled.items():
         last_date, last_f = head.get(code, (None, 1.0))
         evs = [(d, r) for d, r in events.get(code, []) if last_date and d > last_date]
@@ -1702,7 +1856,13 @@ def main() -> int:
             else:
                 k = event_multiplier(events.get(code, []), upto=d)      # 无历史的新标的
             vol = int(round(v * 100))
-            rows.append((code, d, o, h, l, c_, k, vol, round(c_ * vol, 2)))
+            _row = (code, d, o, h, l, c_, k, vol, round(c_ * vol, 2))
+            _k2 = (code, d)
+            if _k2 in _seen:                      # 同一天重复 ⇒ 覆盖（后到者 = 更新的那份）
+                rows[_seen[_k2]] = _row
+            else:
+                _seen[_k2] = len(rows)
+                rows.append(_row)
     print(f"拉取完成：{len(pulled)} 只 | 拉取行 {len(rows):,} | 事件 {n_events} 起"
           f"（窗口内 {n_events_win} 起 / 需修正 {n_need} 起）| 失败标的 {n_fail_codes}")
 
@@ -1862,7 +2022,7 @@ def main() -> int:
     #    口径与同仓先例一致（`分钟腾讯日更.py`：fails 非空 ⇒ rc=1）；⑥c 步是 critical=False
     #    ⇒ 失败只记整轮 FAIL、不阻塞下游（可见性与"不误伤链"两者兼顾）。
     #    `empty_dead`（退市/长期停牌）**不算失败**：每天一批固定 fake 红会把告警训成噪声。
-    bad = bool(n_fail_codes or empty_real)
+    bad = bool(n_fail_codes or empty_real or _gate["blocked"])
     _fb = fail_buckets(fails)
     _chk_health(1 if bad else 0)
     if a.json:
@@ -1885,6 +2045,9 @@ def main() -> int:
             "raw_layer": {"domain": "etf", "root": str(RAW_ROOT / "etf"), "ok": _RAW_OK,
                           "enabled": bool(_RAW_OK and not DRY[0]), "err": _RAW_ERR},
             "broken_points": broken, "ledger": ledger,
+            "denom": _gate["denom"], "have_today": _gate["have_today"],
+            "cum": _gate["cum"], "cum_frac": _gate["frac"],
+            "gate_blocked": _gate["blocked"], "source_mix": dict(_gate["src_mix"]),
             "ledger_path": _led_path, "ledger_bad_days": [x["date"] for x in _bad_days],
             "seconds": round(time.time() - t0, 1),
             "factor_mode": "off" if a.no_factor else "qfq_event",
@@ -1900,7 +2063,8 @@ def _self_test() -> int:
       · `fetch` 空返回改回 `return []` ⇒ ① FAIL（那正是 A-02 的静默姿势）；
       · 原始层目录日改回"运行日/请求日" ⇒ ② FAIL（窗口制源必须按响应最新交易日归档）；
       · 空返回分类不分"死码" ⇒ ③ FAIL（每天一批固定假红会把告警训成噪声）；
-      · 部分成功闸门改回"取到多少写多少" ⇒ ⑦/⑦a FAIL（DEF-20261026-28 ③）；
+      · 当日累计闸门改回"只算本轮" ⇒ ⑦b/⑦c FAIL（DEF-20261106-01 的永远红）；
+      · 闸门阈值调低（`MIN_SUCCESS_FRAC` < 0.9）⇒ ⑦/⑦a FAIL（DEF-20261026-28 ③）；
       · 因子轮转用内置 `hash()`（带 PYTHONHASHSEED 随机化）⇒ ⑧ FAIL（有的票永远轮不到）；
       · 断点续传丢掉"最新 K 线 ≥ 目标日"判据 ⇒ ⑨b FAIL（拿旧字节冒充今天）；
       · 失败归因只回计数不回标的代码 ⇒ ⑩ FAIL（DEF-20261103-02 ③ 的原现场）。
@@ -2136,22 +2300,33 @@ def _self_test() -> int:
         sess, _CHAL["n"] = _save_sess, _save_n
         _HOSTS.clear(); _HOSTS.update(_save_hosts)
 
-    # ── ⑦ 部分成功闸门（2026-10-26，DEF-20261026-28 ③）────────────────────────────
-    #   负例化身：把 `partial_success_block` 改成恒 `return False, 1.0`（或把
-    #   `MIN_SUCCESS_FRAC` 调到 0.001）⇒ ⑦/⑦a 立刻 FAIL —— 那就回到"取到 3 只也只管写"
-    #   的旧姿态（10-20~10-23 每天只剩 3~4 只、ETF质检全绿）。
-    _b, _f = partial_success_block(3, 2515)
-    ck(f"⑦ 现场形态 3/2515 = {_f:.2%} ⇒ **必须拦**（10-20~10-23 那 4 天）", _b)
-    _b, _f = partial_success_block(4, 2000)
-    ck(f"⑦a 4/2000 = {_f:.2%} ⇒ 仍必须拦（「零星几只」不是成功）", _b)
-    _b, _f = partial_success_block(1990, 2000)
-    ck(f"⑦b 1990/2000 = {_f:.1%} ⇒ **不拦**（正常零星失败不许误伤日更）", not _b)
-    _b, _f = partial_success_block(3, 3)
-    ck("⑦c 显式小样本（`--codes` 手选 3 只、全成功）⇒ 不拦", not _b)
-    _b, _f = partial_success_block(0, 0)
-    ck("⑦d 分母 ≤0（名录/事实层本身坏了）⇒ 不拦，交别的判据报", not _b)
-    ck(f"⑦e 阈值没被放宽（MIN_SUCCESS_FRAC={MIN_SUCCESS_FRAC} ≥ 0.9；现场是 0.12%）",
-       MIN_SUCCESS_FRAC >= 0.9)
+    # ── ⑦ 当日累计覆盖率闸门（老板 2026-11-11 批 A，**取代**单轮 90%）────────────────
+    #   负例化身 ①：把 `daily_cumulative_gate` 改回"只算本轮"（`cum = len(set(pulled_codes))`）
+    #                ⇒ ⑦b/⑦c 立刻 FAIL（那就退回 DEF-20261106-01 的永远红）；
+    #   负例化身 ②：把 `MIN_SUCCESS_FRAC` 调到 0.001 ⇒ ⑦/⑦a 立刻 FAIL（零星几只也能过）。
+    _b, _f, _c = daily_cumulative_gate({f"S{i}" for i in range(3)}, set(), 2515)
+    ck(f"⑦ 现场形态 本轮 3/2515 = {_f:.2%}、当日累计 3 ⇒ **尚未达标**（10-20~10-23 那 4 天）", _b)
+    _b, _f, _c = daily_cumulative_gate({f"S{i}" for i in range(4)}, set(), 2000)
+    ck(f"⑦a 本轮 4/2000 = {_f:.2%} ⇒ 仍未达标（「零星几只」不是成功）", _b)
+    _b, _f, _c = daily_cumulative_gate({f"A{i}" for i in range(1314)},
+                                       {f"B{i}" for i in range(1100)}, 2632)
+    ck(f"⑦b **跨轮累计**：本轮 1,314 + 历史 1,100 = {_c}/2,632 = {_f:.1%} ⇒ **达标**"
+       f"（旧单轮口径这里 49.9% 直接判红 ⇒ 正是 DEF-20261106-01 的成因）", not _b)
+    _b, _f, _c = daily_cumulative_gate({f"A{i}" for i in range(2000)},
+                                       {f"A{i}" for i in range(2000)}, 2632)
+    ck(f"⑦c 本轮与历史**同一批标的**只算一次（并集语义）⇒ 累计 {_c} = 2,000（76.0% ⇒ 不达标）",
+       _c == 2000 and _b)
+    _b, _f, _c = daily_cumulative_gate({"a", "b", "c"}, set(), 3)
+    ck("⑦d 显式小样本（`--codes` 手选 3 只、全成功）⇒ 达标", not _b)
+    _b, _f, _c = daily_cumulative_gate(set(), set(), 0)
+    ck("⑦e 分母 ≤0（名录/事实层本身坏了）⇒ 不判红，交别的判据报", not _b)
+    ck(f"⑦f 阈值没被放宽（MIN_SUCCESS_FRAC={MIN_SUCCESS_FRAC} ≥ 0.9）", MIN_SUCCESS_FRAC >= 0.9)
+    # ⑦g 来源可区分（老板批 A 的"主备切换要能在判据里区分来源"）：四类槽位必须都在，未知槽位单列
+    _mix = source_mix({"a": "tx", "b": "em", "c": "batch", "d": "raw", "e": "zzz"})
+    ck(f"⑦g 来源构成可区分且未知槽位单列：{_mix} ⇒ tx/em/batch/raw 各 1 + unknown 1",
+       _mix == {"raw": 1, "tx": 1, "batch": 1, "em": 1, "unknown": 1})
+    ck(f"⑦h 来源槽位白名单没被扩成「什么都并进 tx」（SRC_SLOTS={SRC_SLOTS}）",
+       SRC_SLOTS == ("raw", "tx", "batch", "em"))
 
     # ── ⑧ 因子轮转（2026-11-04，DEF-20261103-02）──────────────────────────────
     #   负例化身：把 `factor_slot` 改回"每轮全量"（cadence 失效）⇒ ⑧/⑧b 仍绿，但把稳定哈希

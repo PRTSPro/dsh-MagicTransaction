@@ -32,7 +32,7 @@ for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]:
     os.environ.pop(k, None)
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
-from lakedb import notify_backup                         # noqa: E402
+from lakedb import lake_attach, notify_backup            # noqa: E402
 
 URL = "https://t.xiaodefa.top/"
 ROOT = Path(r"E:\A-data")
@@ -61,10 +61,7 @@ def all_codes():
     2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)。"""
     import duckdb
     con = duckdb.connect()
-    con.execute("LOAD ducklake")
-    con.execute("LOAD sqlite")
-    con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
-                "AS bizck (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
+    lake_attach(con, "biz", alias="bizck", ro=True)
     try:
         rows = con.execute("SELECT ts_code FROM bizck.stock_universe").fetchall()
     finally:

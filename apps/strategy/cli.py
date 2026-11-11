@@ -22,6 +22,12 @@ from .loop import REVIEW_POINTS, STEPS, Loop
 from .pipeline import STRATEGY_EXE
 from .verdict import DEFAULT_BTC_SYMBOL
 
+# 显示宽度：唯一实现 = `scripts/v2/宽度.py`（DEF-20261110-67）——同 `dblink._lakedb()` 的按需入 path
+_SV2 = Path(__file__).resolve().parents[2] / "scripts" / "v2"
+if str(_SV2) not in sys.path:
+    sys.path.insert(0, str(_SV2))
+from 宽度 import disp_width as _disp_width, pad as _pad_by_width  # noqa: E402
+
 SCHEMA = 1
 #: `--mode rolling` 的**实现状态**（缺陷单 DEF-20261022-05，2026-10-22 定）。
 #:
@@ -488,14 +494,13 @@ def _print_human(cmd: str, data: dict[str, Any]) -> None:
 
 
 def _dw(s: Any) -> int:
-    """显示宽度：东亚宽/全角字符算 2（硬性约定 3 —— 中文对齐不能用 len()）。"""
-    import unicodedata
-    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in str(s))
+    """显示宽度（薄壳 → `宽度.disp_width`）：中文对齐不能用 len()。"""
+    return _disp_width(str(s))
 
 
 def _pad(s: Any, width: int, right: bool = False) -> str:
-    gap = max(0, width - _dw(s))
-    return (" " * gap + str(s)) if right else (str(s) + " " * gap)
+    """按显示宽度补空格（薄壳 → `宽度.pad`）。"""
+    return _pad_by_width(str(s), width, ">" if right else "<")
 
 
 def _vpct(v: Any, signed: bool = True) -> str:

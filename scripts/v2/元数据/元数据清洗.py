@@ -40,11 +40,14 @@ import sys
 import sys as _sys_p
 import pathlib as _pl_p
 _sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[3] / "scripts" / "v2"))
-from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
+from 路径 import RAW_ROOT, FACT_ROOT, ROOT  # noqa: E402
+from lakedb import lake_attach  # noqa: E402  (DEF-20261110-68：DSN 单一来源)
 
-META_DIR = Path(r"E:\A-data\元数据")
+META_DIR = ROOT / "元数据"
 META = META_DIR / "全量标的_含退市.csv"
 V2_RAW = FACT_ROOT.as_posix() + "/1min/**/*.parquet"
+#: DuckDB 溢写目录（DEF-20261110-69 / -79）：根跟着 `路径.ROOT`，不再写死 `E:/A-data`。
+_SPILL = (ROOT / "_tmp" / "duck_spill").as_posix()
 # 2026-09-28 DuckLake 切换:业务层 = ducklake(catalog+data),连接见下方 ATTACH 段
 t0 = time.time()
 
@@ -79,12 +82,13 @@ meta = pd.read_csv(META, dtype=str).fillna("")
 log("聚合 v2 事实层每标的数据区间(全历史,约 1~2 分钟)…")
 con = duckdb.connect()
 con.execute("SET threads=6")
-con.execute("SET memory_limit='20GB'")
+# 2026-11-11 · DEF-20261110-69：20GB → **4GB**（本机 31.4GB / 红线 85% ≈ 26.7GB）。
+# 全历史扫事实层 + CAST 连接靠 temp_directory 溢写顶住；验收读数见缺陷单（4GB 下跑通、峰值 <3.7GiB）。
+con.execute("SET memory_limit='4GB'")
 con.execute("SET preserve_insertion_order=false")
-# 溢写目录（2026-10-01 全项目 review #52）：本脚本全历史扫事实层并做 CAST 连接，
-# 20GB 顶格却无 temp_directory → 内存压力下直接 OOM（与 质检\缺口归因.py 同型）。
-# 按硬约束 8 补溢写（与 _common.py:50 同口径）。
-con.execute("SET temp_directory='E:/A-data/_tmp'")
+# 溢写目录（2026-10-01 全项目 review #52）：本脚本全历史扫事实层并做 CAST 连接；
+# 改前注释写着"20GB 顶格却无 temp_directory"—— 硬约束 8 要求长窗口必配溢写（与 _common.py 同口径）。
+con.execute(f"SET temp_directory='{_SPILL}'")
 data = con.execute(f"""
     SELECT ts_code,
            COUNT(*) AS rows,
@@ -173,11 +177,7 @@ u_path = (META_DIR / "标的可用性.csv").as_posix()
 g_path = (META_DIR / "缺因子清单.csv").as_posix()
 con.close()
 con = duckdb.connect()              # 2026-09-28 DuckLake 切换:业务层 = ducklake
-con.execute("LOAD ducklake")
-con.execute("LOAD sqlite")
-con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS biz "
-            "(DATA_PATH 'E:/A-data/ducklake/data')")
-con.execute("USE biz")
+lake_attach(con, "biz", ro=False, use=True)
 if not _DRY:
     con.execute(f"CREATE OR REPLACE TABLE stock_universe AS "
                 f"SELECT * FROM read_csv_auto('{u_path}')")

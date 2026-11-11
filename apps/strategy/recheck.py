@@ -95,6 +95,12 @@ from .errors import BadArgs, StrategyError
 from .pipeline import REPO_ROOT, STRATEGY_EXE, _lake_snapshot
 from .reports import _sha256_file
 
+# 显示宽度：唯一实现 = `scripts/v2/宽度.py`（DEF-20261110-67）
+_SV2 = Path(__file__).resolve().parents[2] / "scripts" / "v2"
+if str(_SV2) not in sys.path:
+    sys.path.insert(0, str(_SV2))
+from 宽度 import disp_width as _disp_width, pad as _pad_by_width  # noqa: E402
+
 SCHEMA = 1
 COMMAND = "recheck"
 
@@ -135,17 +141,13 @@ def _setup_stdio() -> None:
 
 
 def _dw(s: Any) -> int:
-    """显示宽度：东亚宽/全角字符算 2（硬性约定 3 —— 中文对齐不能用 len()）。
-
-    与 `cli._dw` 同口径（不 import cli：避免把整条命令行面拖进本模块）。
-    """
-    import unicodedata
-    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in str(s))
+    """显示宽度（薄壳 → `宽度.disp_width`，与 `cli._dw` 同源）。"""
+    return _disp_width(str(s))
 
 
 def _pad(s: Any, width: int, right: bool = False) -> str:
-    gap = max(0, width - _dw(s))
-    return (" " * gap + str(s)) if right else (str(s) + " " * gap)
+    """按显示宽度补空格（薄壳 → `宽度.pad`）。"""
+    return _pad_by_width(str(s), width, ">" if right else "<")
 
 
 def _num(v: Any) -> str:

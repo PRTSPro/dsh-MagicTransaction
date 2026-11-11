@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 import duckdb
+from lakedb import lake_attach  # noqa: E402  (DEF-20261110-68：DSN 单一来源)
 
 # ── 统一日志（2026-10-12 接入）：人读 print 照旧（_LOG.tee 先写原流），逐行同时落盘 logs\
 # 契约正本 .agents\docs\日志系统.md（一次进程运行 = 一个 logs\<日期>\<run_id>.jsonl）
@@ -35,11 +36,7 @@ g = (META / "缺因子清单.csv").as_posix()
 # 2026-09-28 DuckLake 切换:业务层 = ducklake(catalog+data,目录必须 WAL)
 t0 = time.time()
 con = duckdb.connect()
-con.execute("LOAD ducklake")
-con.execute("LOAD sqlite")
-con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS biz "
-            "(DATA_PATH 'E:/A-data/ducklake/data')")
-con.execute("USE biz")
+lake_attach(con, "biz", ro=False, use=True)
 con.execute("SET threads=6")
 SRC = {"stock_universe": u, "factor_gap": g}   # --table 可选值（2026-09-30 CLI 审计 P1-6）
 if "--table" in _sys_cli.argv:

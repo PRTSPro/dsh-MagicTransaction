@@ -3649,6 +3649,113 @@ def _day_source_conflicts() -> dict:
     return out
 
 
+# ---------------------------------------------------------------- C15 符号级「不可再生」登记
+#
+# 🔴 2026-11-11（DEF-20261110-91；老板当日明确拍板 **B：登记为不可再生差异、不删数据**）：
+#
+# 实测事实（本轮逐层验过，不是推测）：
+#   · `EOSUSDT` / `FRONTUSDT` / `MATICUSDT` 三只标的已退市/改名，业务层 `symbol_meta` 仍记 PERPETUAL；
+#   · 它们在**业务层** `funding` 里各有 183 行（2026-09-01 ~ 2026-10-31，合计 549 行）；
+#   · **事实层 0 行**（`fact/crypto/funding/**` 全历史都查过）、**原始层 0 份**
+#     （`raw/crypto` 下这 3 只的 `<SYM>.funding.gz` 一份都没有，对照 BTCUSDT 有 45 份）；
+#   ⇒ 这 549 行**物理不可再生**（源侧已无此标的）。老板选 B = **登记、不删行、不改库**。
+#
+# 判据形态（**不是放宽阈值，是给"已登记且可核对的差异"一个归属**）：
+#   单元不等时，若 `比对方行数 - 事实层行数` **恰好等于**该日这些登记符号在业务层里的行数
+#   ⇒ 归入 `symbol_exempt` 桶并**逐符号点名**；否则照旧判红。
+#   ⇒ 任何**别的**分叉（多一行、少一行、别的标的、别的表）都仍然红。
+SYMBOL_CONFLICT_KINDS = ("symbol_not_rebuildable",)
+
+#: 符号级登记**单独一个文件**，不塞进 `source_conflicts.json`（2026-11-11 实测的硬理由）：
+#:   · `加密事实层质检.py::f5_raw_short` 对 `source_conflicts.json` 的**每一条**都要求
+#:     `(dataset,freq,day)` 在事实层里存在且 `source_kind/rows` 核得出来，`day=None` 的
+#:     符号级条目会被判成"账本有差异、事实层没有这个单元" ⇒ **F5 直接判红**；
+#:   · `F9` 要求 `day_source.conflict_kind` 与 `source_conflicts.json` **逐条相等**；
+#:   · 门禁「加密账本新鲜度」要求 `day_source.emitted_at ≥ source_conflicts.generated_at`
+#:     ⇒ 改动后者会让它变红，直到 day_source 重新发出（**假红**）。
+#: ⇒ 三类台账（日级差异 / 符号级差异 / 缺口）**各归各的文件**，谁也不用为别人的形状负责。
+SYMBOL_CONFLICTS = FACT_CRYPTO / "_state" / "symbol_conflicts.json"
+
+#: 各表的"日"列（与 `_lake_day_counts()` 的写法保持一致）。
+_DAY_COL = {"kline": "ts", "funding": "funding_time", "open_interest": "ts",
+            "long_short": "ts", "taker_ratio": "ts", "metrics_5m": "ts"}
+
+
+def _symbol_conflicts() -> dict:
+    """台账里的**符号级**不可再生登记 → {(ds, freq): {symbol: detail}}；读不到 = 空。"""
+    out: dict = {}
+    try:
+        j = json.loads(CONFLICTS.read_text(encoding="utf-8"))
+    except Exception:                                         # noqa: BLE001
+        return out
+    items = j.get("items", j if isinstance(j, list) else [])
+    for it in items:
+        if it.get("kind") not in SYMBOL_CONFLICT_KINDS:
+            continue
+        sym = it.get("symbol")
+        if not sym:
+            continue
+        out.setdefault((it.get("dataset"), it.get("freq") or ""), {})[str(sym)] = (
+            it.get("detail") or "")
+    return out
+
+
+def _symbol_exempt_rows(con, key: tuple, day: str, syms) -> int | None:
+    """登记符号在该单元业务层里的行数；`None` = 查不了（调用方**不许**当豁免）。"""
+    ds, freq = key
+    col = _DAY_COL.get(ds)
+    if not col or not syms:
+        return None
+    inlist = ", ".join("'" + str(s).replace("'", "''") + "'" for s in syms)
+    where = f"CAST({col} AS DATE) = CAST(? AS DATE) AND symbol IN ({inlist})"
+    if ds == "kline":
+        where += " AND freq = '" + str(freq).replace("'", "''") + "'"
+    try:
+        # ⚠️ 必须写 `CAST(? AS DATE)`：DuckDB 里 `... = DATE ?` 直接 ParserException（实测）。
+        return int(con.execute(
+            f'SELECT count(*) FROM "{ds}" WHERE {where}', [day]).fetchone()[0])
+    except Exception:                                         # noqa: BLE001
+        return None
+
+
+def c15_symbol_exempt(bad: list, symcon: dict, counter) -> tuple:
+    """把能被**符号级登记**完全解释的红单元挑出来（**纯函数**，`--selftest` 覆盖）。
+
+    → `(still_bad, exempt)`：`exempt` 元素 = `(k, 事实层, 比对方, 登记行数, 符号 dict)`。
+
+    `counter(key, day, syms) -> int | None`（调用方传 `_symbol_exempt_rows` 的闭包；自检传假函数）。
+    判据 = **恰好解释**：`比对方 - 事实层 == 登记行数` 且 `登记行数 > 0`；否则留在 `still_bad`。
+    """
+    still, exempt = [], []
+    for (k, f, l) in bad:
+        syms = symcon.get((k[0], k[1] or ""))
+        if not syms or l is None:
+            still.append((k, f, l))
+            continue
+        n = counter((k[0], k[1] or ""), k[2], syms)
+        if n and (l - f) == n:
+            exempt.append((k, f, l, int(n), syms))
+            continue
+        still.append((k, f, l))
+    return still, exempt
+
+
+def _c15_symbol_split(exempt: list, side: str = "业务层") -> str:
+    """把 `symbol_exempt` 桶渲染成判词片段（轻/硬两档共用 ⇒ 措辞不会漂）。"""
+    if not exempt:
+        return ""
+    syms: set = set()
+    tot = 0
+    for _k, _f, _l, n, sd in exempt:
+        syms |= set(sd)
+        tot += n
+    return (f"；**另有 {len(exempt):,} 个单元按「符号级不可再生」登记豁免**"
+            f"（业务层多出 {tot:,} 行，全部来自 {len(syms)} 只已退市/改名标的："
+            f"{'、'.join(sorted(syms))}；事实层 0 行、原始层 0 份 ⇒ 物理不可再生，"
+            f"老板 2026-11-11 拍板 B「登记不删数据」；差值与登记行数**逐单元核对相等**"
+            f"（比对方 − 事实层 == 登记符号行数），其余任何分叉仍判红）")
+
+
 #: 台账里认可"事实层基线是**有损**baseline、业务层更全"的 `conflict_kind` 取值。
 C15_LOSSY_KINDS = ("source_skipped", "raw_fuller", "raw_only")
 
@@ -3981,6 +4088,32 @@ def _selftest_c15_cases() -> list:
                   and _bsc4[0][0] == _MK2 and "vs 业务层 2,868" in _t4
                   and "业务层 ⊇ 事实层" in _t4 and "账本" not in _t4,
                   f"bad_cnt={len(_bc4)} base_cnt={_bsc4} 片段={_t4[:96]}"))
+    # ⑯ DEF-20261110-91（老板 2026-11-11 拍板 B）：符号级「不可再生」登记。
+    #    正例 = 差值**恰好等于**登记符号在该日的业务层行数 ⇒ 豁免并点名；
+    #    两条负例（差 8 ≠ 登记 9 / 查不到 = None）⇒ **仍判红**（证明它不是逃生门）。
+    _S = ("funding", "", "2026-09-29")
+    _sym = {("funding", ""): {"EOSUSDT": "", "FRONTUSDT": "", "MATICUSDT": ""}}
+    _still, _ex = c15_symbol_exempt([(_S, 2859, 2868)], _sym, lambda k, d, s: 9)
+    _txt = _c15_symbol_split(_ex)
+    cases.append(("C15⑯（拍板 B）符号级登记：差值 9 == 登记符号当日行数 ⇒ 豁免、不判红，"
+                  "且判词**逐符号点名**并写清「事实层 0 行 / 原始层 0 份 / 物理不可再生」",
+                  _still == [] and len(_ex) == 1 and _ex[0][3] == 9
+                  and "符号级不可再生" in _txt and "EOSUSDT" in _txt and "FRONTUSDT" in _txt
+                  and "MATICUSDT" in _txt and "物理不可再生" in _txt,
+                  f"still={len(_still)} exempt={len(_ex)} 片段={_txt[:80]}…"))
+    _still2, _ex2 = c15_symbol_exempt([(_S, 2859, 2868)], _sym, lambda k, d, s: 8)
+    cases.append(("C15⑯b 负例：差 9 但登记符号当日只有 8 行 ⇒ **仍判红**（不是「差一点也算」）",
+                  len(_still2) == 1 and _ex2 == [],
+                  f"still={len(_still2)} exempt={len(_ex2)}"))
+    _still3, _ex3 = c15_symbol_exempt([(_S, 2859, 2868)], _sym, lambda k, d, s: None)
+    cases.append(("C15⑯c 负例：符号行数**查不到**（None）⇒ **仍判红**（fail-closed，不许当豁免）",
+                  len(_still3) == 1 and _ex3 == [],
+                  f"still={len(_still3)} exempt={len(_ex3)}"))
+    _still4, _ex4 = c15_symbol_exempt([(("kline", "1m", "2026-09-29"), 100, 999)], _sym,
+                                      lambda k, d, s: 9)
+    cases.append(("C15⑯d 负例：登记只管 funding ⇒ 别的表分叉**不受影响**（仍红）",
+                  len(_still4) == 1 and _ex4 == [],
+                  f"still={len(_still4)} exempt={len(_ex4)}"))
     return cases
 
 
@@ -4002,6 +4135,16 @@ def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
         _deltas = _allowed_deltas()
         bad_led, bad_cnt, lossy, _ok, base_led, base_cnt = c15_light_cmp(
             meta, led, lake5, flags, confs, _deltas)
+        # ★ 2026-11-11（DEF-20261110-91）：符号级「不可再生」登记的归属（老板拍板 B：
+        #    登记不删数据）。只对**库实分叉**（bad_cnt）生效 —— 账本分叉（bad_led）与符号无关。
+        _symcon = _symbol_conflicts()
+        if _symcon and bad_cnt:
+            bad_cnt, _symex = c15_symbol_exempt(
+                bad_cnt, _symcon,
+                lambda key, day, syms: _symbol_exempt_rows(con, key, day, syms))
+        else:
+            _symex = []
+        _symsp = _c15_symbol_split(_symex)
         # ★ 2026-11-10（Lead 授权）：**轻档也必须点名 `base_superset`** —— 拍板① 边界③ 明写
         #    "命中后进 `base_superset` 桶并在判词里逐类点名条数，**不许静默计入通过**"，
         #    而原轻档把第 4 个返回值丢成 `_base` ⇒ 26 个单元被静默算进"逐个对得上"（实测失真）。
@@ -4041,25 +4184,33 @@ def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
                            f"业务层真 count(*) ≠ 事实层 _meta.rows；按 {len(_per_ds)} 个数据集点名）："
                            + "；".join(_parts_bad))
             rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 + 真 count(*)）", "FAIL",
-                    "；".join(seg) + _sp)
+                    "；".join(seg) + _sp + _symsp)
         elif lossy:
             ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 账本 {l:,}（{w}）"
                            for k, m, l, w in lossy[:3])
             rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 + 真 count(*)）", "WARN",
                     f"{len(meta):,} 个单元中 **{len(lossy):,} 个是已登记的有损基线**"
                     f"（`_meta.rebuildable=false` + 台账 `source_skipped/raw_fuller/raw_only` ⇒ "
-                    f"业务层比事实层更全，**重跑修不回来**、不是账本分叉）：{ex}{_sp}；"
+                    f"业务层比事实层更全，**重跑修不回来**、不是账本分叉）：{ex}{_sp}{_symsp}；"
                     f"⚠️ `kline` 的真行数仍需 `--full`")
         else:
             rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 + 真 count(*)）", "PASS",
-                    f"{len(meta) - _nbase:,} 个单元逐个对得上"
+                    f"{len(meta) - _nbase - len(_symex):,} 个单元逐个对得上"
                     f"（事实层 _meta.rows == import_log unit.rows == "
                     f"业务层真 count(*)，后者仅核 {_n5:,} 个 {len(C15_LIGHT_DATASETS)} 张无档位表单元）"
-                    f"{_sp}；⚠️ `kline` 的真行数仍需 `--full`（9.5 亿行、GROUP BY 12.2s）")
+                    f"{_sp}{_symsp}；⚠️ `kline` 的真行数仍需 `--full`（9.5 亿行、GROUP BY 12.2s）")
         return
     lake = _lake_day_counts(con)
     bad, lossy, ok_allowed, base_sup = c15_classify(meta, lake, flags, confs,
                                                     deltas=_allowed_deltas())
+    # ★ 2026-11-11（DEF-20261110-91）：符号级「不可再生」登记（老板拍板 B）—— 硬档同款归属。
+    _symcon = _symbol_conflicts()
+    if _symcon and bad:
+        bad, _symex = c15_symbol_exempt(
+            bad, _symcon, lambda key, day, syms: _symbol_exempt_rows(con, key, day, syms))
+    else:
+        _symex = []
+    _symsp = _c15_symbol_split(_symex)
     # ★ 判词必须让读的人**一眼看出两类单元是分开判的**（Lead 拍板① 明令）
     _split = ""
     if base_sup:
@@ -4075,12 +4226,12 @@ def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
                        for k, f, l in bad[:4])
         rep.add("C15", "事实层↔业务层逐日对账（**硬档 --full**：真 count(*)）", "FAIL",
                 f"**{len(bad):,} 个单元**对不上（`rebuildable=True` ⇒ 严格要求 `==`；"
-                f"既非相等、也不在允许差异台账内）；例：{ex}{_split}")
+                f"既非相等、也不在允许差异台账内）；例：{ex}{_split}{_symsp}")
     else:
         _ls = f"；另有 {len(lossy):,} 个已登记有损基线单元（WARN，见轻档）" if lossy else ""
         rep.add("C15", "事实层↔业务层逐日对账（**硬档 --full**：真 count(*)）", "PASS",
                 f"{len(meta):,} 个单元：逐日 count(*) 全对上"
-                f"（`rebuildable=True` 严格相等 {ok_allowed:,}{_ls}）{_split}")
+                f"（`rebuildable=True` 严格相等 {ok_allowed:,}{_ls}）{_split}{_symsp}")
 
 
 

@@ -56,7 +56,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import unicodedata
 from collections import Counter
 from datetime import date, datetime, timedelta
 from datetime import time as _dtime
@@ -77,6 +76,8 @@ from 日志 import setup as _日志setup                                     # n
 #    TMP/TEMP/TMPDIR 一起钉，**子进程继承**（只改 `tempfile.tempdir` 管不到子进程）。
 from 路径 import harden_tempfile as _harden_tmp                          # noqa: E402
 from 路径 import is_junction as _is_junction                             # noqa: E402
+# 显示宽度：唯一实现 = `scripts/v2/宽度.py`（DEF-20261110-67）
+from 宽度 import disp_width as _disp_width                              # noqa: E402
 _TMP_ROOT = _harden_tmp(also_env=True)                                   # noqa: E402
 
 CST = LOG.CST
@@ -121,8 +122,8 @@ def _env(command: str, ok: bool, data: dict, code: str = "", msg: str = "") -> N
 
 
 def _disp_w(s: str) -> int:
-    """显示宽度（中文按 2 列）—— 对齐不能用 len()。"""
-    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in str(s))
+    """显示宽度（薄壳 → `宽度.disp_width`）—— 对齐不能用 len()。"""
+    return _disp_width(str(s))
 
 
 def _pad(s: str, w: int, right: bool = False) -> str:

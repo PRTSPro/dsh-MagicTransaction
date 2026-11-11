@@ -39,6 +39,10 @@ r"""
     python 期货日更.py --full                    # 首次建库：把窗口内能拿的全拿（同上，语义显式）
     python 期货日更.py --json
     python 期货日更.py --heal-main               # 存量修复：只重算 fut_main 的 prev_symbol/switched
+    python 期货日更.py --no-fact                 # 只写原始层 + 业务层，不写事实层切片
+    python 期货日更.py --fact-backfill           # 把业务层已有交易日**回填**成事实层
+                                                 #   （D:\\A-data\\fact\\fut\\<数据集>\\<YYYY-MM>\\<日>.parquet；
+                                                 #    幂等：已有 _meta 的单元跳过）
 
 ⚠️ 逗号列表在 PowerShell 下**必须加引号**（`--freqs "1m,5m"`；否则 `1m,5m` 里的字母会被当数值后缀吞掉）。
 """
@@ -303,13 +307,18 @@ def write_fact(con, dataset: str, day: str, sql: str) -> dict:
 
 
 def fact_days(con, dataset: str) -> list[str]:
-    """业务层现有交易日（`--fact-backfill` 用）。"""
+    """业务层现有交易日（`--fact-backfill` 用）。
+
+    🔴 表名必须带 `fut.` 前缀：`--fact-backfill` 走的是 `connect_db(read_only=True)`，
+    该连接**没有** `USE fut`（只有写方才会 USE）⇒ 无前缀会 `Catalog Error: Table with
+    name fut_kline does not exist`（2026-11-11 实测，批次2 漏测）。
+    """
     col = {"kline": "trading_day", "main": "trading_day", "oi_daily": "trading_day"}.get(dataset)
     if not col:
         return []
     tname = TABLE[dataset]
     rows = con.execute(
-        f"SELECT DISTINCT strftime(trading_day, '%Y%m%d') FROM {tname} "
+        f"SELECT DISTINCT strftime(trading_day, '%Y%m%d') FROM fut.{tname} "
         f"WHERE trading_day IS NOT NULL ORDER BY 1").fetchall()
     return [r[0] for r in rows]
 
@@ -334,7 +343,7 @@ def backfill_fact(con, *, datasets: tuple[str, ...] = ("kline", "main", "oi_dail
                 continue
             _iso = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
             r = write_fact(con, ds, d,
-                           f"SELECT * FROM {TABLE[ds]} WHERE trading_day = DATE '{_iso}'")
+                           f"SELECT * FROM fut.{TABLE[ds]} WHERE trading_day = DATE '{_iso}'")
             n_new += 1
             n_rows += int(r.get("rows") or 0)
         out[ds] = {"days": len(days), "written": n_new, "skipped": n_skip, "rows": n_rows}

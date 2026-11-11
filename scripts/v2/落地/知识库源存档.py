@@ -64,7 +64,6 @@ import re                                                    # noqa: E402
 import sys as _sys                                           # noqa: E402
 import tempfile                                              # noqa: E402
 import time                                                  # noqa: E402
-import unicodedata                                           # noqa: E402
 import urllib.error                                          # noqa: E402
 import urllib.parse                                          # noqa: E402
 import urllib.request                                        # noqa: E402
@@ -99,6 +98,9 @@ _sys_log.path.insert(0, _os_log.path.dirname(_os_log.path.dirname(_os_log.path.a
 from 日志 import setup as _日志setup
 _LOG = _日志setup("知识库源存档")
 
+# 显示宽度：唯一实现 = `scripts/v2/宽度.py`（DEF-20261110-67）
+from 宽度 import disp_width as _disp_width  # noqa: E402
+
 
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
@@ -106,7 +108,8 @@ def log(msg: str) -> None:
 
 
 def _w(s) -> int:
-    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in str(s))
+    """显示宽度（薄壳 → `宽度.disp_width`）。"""
+    return _disp_width(str(s))
 
 
 def _guard_argv() -> dict:

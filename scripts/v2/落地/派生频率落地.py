@@ -60,7 +60,7 @@ import duckdb
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
-from lakedb import notify_backup                         # noqa: E402
+from lakedb import lake_attach, notify_backup            # noqa: E402
 from _写后核对 import WriteVerifyError                   # noqa: E402
 
 # 2026-09-28 DuckLake 切换:业务层 = ducklake(catalog+data),连接见 main 内 ATTACH 段
@@ -489,13 +489,18 @@ def main():
 
     # 2026-09-28 DuckLake 切换:业务层主库 = ducklake(SQLite catalog + parquet,须 WAL)
     con = duckdb.connect()
-    con.execute("LOAD ducklake")
-    con.execute("LOAD sqlite")
-    con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS biz "
-                "(DATA_PATH 'E:/A-data/ducklake/data')")
-    con.execute("USE biz")
+    lake_attach(con, "biz", ro=False, use=True)
     con.execute("SET threads=6")
-    con.execute("SET memory_limit='10GB'")
+    # 4GB = **实测后下调**（DEF-20261110-69；原 10GB 是历史拍脑袋值，无实测依据）。
+    # 2026-11-11 实测（月级 = 本脚本内存大头，chunk 区间就是整月，见 `month_range(dts[0])`）：
+    #   · 只读聚合（`SELECT day, count(*) FROM (<bucket_sql>) GROUP BY 1`，2026-09，5min）：
+    #     2.2s / 峰值 WorkingSet **0.485GB** / 0 溢写；
+    #   · **真写路径**（同一段 INSERT 写进工作区临时 DuckLake，代码路径与生产一致）：
+    #     1 个月 5min 5,477,996 行 = 5.5s / **1.180GB**；3 个月（2026-07~09）= 14.1s / **1.299GB** / 0 溢写；
+    #     30min（最重桶）1 个月 = 2.4s / 0.430GB；**10GB 档跑同一 3 个月峰值同样 1.300GB**
+    #     ⇒ 峰值由数据规模决定、与 memory_limit 无关，10GB 档纯属浪费预算。
+    #   ⇒ 4GB 留 3 倍余量；超限时仍有 `temp_directory` 溢写兜底（下一条 SET）。
+    con.execute("SET memory_limit='4GB'")
     # C-03：dry-run 连临时目录都不建（此前的 `--dry-run` 会 mkdir + 跑完 DDL 再报计划）
     if not args.dry_run:
         Path(TMP_DIR).mkdir(parents=True, exist_ok=True)

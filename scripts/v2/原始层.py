@@ -97,6 +97,7 @@ from pathlib import Path
 #    与「数据量级合理性（真跑档）」都是被它拖崩的）。两处一起修。
 sys.path.insert(0, str(Path(__file__).resolve().parent))          # scripts\v2（自足，不依赖 ROOT 变量）
 from 路径 import ROOT, RAW_ROOT, FACT_ROOT                        # noqa: E402
+from 宽度 import ljust as _ljust, rjust as _rjust                  # noqa: E402
 
 #: ⚠️ 这里**曾经是 `ROOT = Path(r"E:\\A-data")`**（B-04 修，2026-10-18）：既是"写死盘符"的
 #:    反面样本（仓规：路径单一来源 = `scripts\v2\路径.py`），又是**零引用死常量**
@@ -832,12 +833,15 @@ def main(argv: list[str]) -> int:
             print(json.dumps({"schema": 1, "ok": True, "data": s}, ensure_ascii=False))
         else:
             print(f"原始层 {s['root']}（开关 {'on' if s['enabled'] else 'off'}）")
-            print(f"{'域':<14}{'文件':>8}{'gz MiB':>10}{'天':>6}{'首日':>13}{'末日':>13}{'补丁':>6}")
+            # 列宽按**显示宽度**补位（DEF-20261110-78）：`{:<14}` 数的是 char 数，
+            # 中文表头会少补 1 列/汉字 ⇒ 表格错位。单一实现 = scripts/v2/宽度.py。
+            print(f"{_ljust('域', 14)}{_rjust('文件', 8)}{_rjust('gz MiB', 10)}"
+                  f"{_rjust('天', 6)}{_rjust('首日', 13)}{_rjust('末日', 13)}{_rjust('补丁', 6)}")
             for k, v in s["domains"].items():
-                print(f"{k:<14}{v['files']:>8}{v['gz_bytes']/1048576:>10.2f}"
+                print(f"{_ljust(str(k), 14)}{v['files']:>8}{v['gz_bytes']/1048576:>10.2f}"
                       f"{v['days']:>6}{v['first']:>13}{v['last']:>13}{v['patched']:>6}")
             t = s["total"]
-            print(f"{'合计':<14}{t['files']:>8}{t['gz_bytes']/1048576:>10.2f}")
+            print(f"{_ljust('合计', 14)}{t['files']:>8}{t['gz_bytes']/1048576:>10.2f}")
         return 0
     if "--check" in argv:
         dom = argv[argv.index("--check") + 1] if len(argv) > argv.index("--check") + 1 else ""

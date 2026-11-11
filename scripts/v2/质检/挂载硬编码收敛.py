@@ -124,59 +124,10 @@ ATTACH_MARKERS = ("ATTACH", "ducklake:sqlite:")
 # --------------------------------------------------------------------------------------------
 BASELINE: list[dict] = [
     {
-        "file": "apps/sim_train/config.py",
-        "sha": "7da621781b1f",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "apps/sim_train/config.py",
-        "sha": "9770ddc49028",
-        "lit": "<DRV>/A-data/ducklake/data",
-        "kind": "path",
-        "note": ""
-    },
-    {
-        "file": "apps/sim_train/config.py",
-        "sha": "a2318234f5bb",
-        "lit": "ducklake_ind",
-        "kind": "path",
-        "note": ""
-    },
-    {
-        "file": "apps/sim_train/tests/smoke_test.py",
-        "sha": "0fbcb48af483",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
         "file": "apps/strategy/reports.py",
         "sha": "101e6eef1bdf",
         "lit": "ducklake_idx",
         "kind": "path",
-        "note": ""
-    },
-    {
-        "file": "apps/strategy/snapshot.py",
-        "sha": "339844f20fcf",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "apps/strategy/tests/run_tests.py",
-        "sha": "0fbcb48af483",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "apps/strategy/tests/run_tests.py",
-        "sha": "0fbcb48af483",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
         "note": ""
     },
     {
@@ -229,76 +180,6 @@ BASELINE: list[dict] = [
         "note": ""
     },
     {
-        "file": "scripts/v2/元数据/元数据清洗.py",
-        "sha": "ef5e0aae536b",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/元数据/同步元数据表.py",
-        "sha": "ef5e0aae536b",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/落地/中证成分区间重建.py",
-        "sha": "0fbcb48af483",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/落地/中证成分区间重建.py",
-        "sha": "0fbcb48af483",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/落地/分钟腾讯日更.py",
-        "sha": "0fbcb48af483",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/落地/复权因子xdxr.py",
-        "sha": "0fbcb48af483",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/落地/复权因子落地.py",
-        "sha": "0fbcb48af483",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/落地/日切片落地.py",
-        "sha": "0fbcb48af483",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/落地/派生频率落地.py",
-        "sha": "ef5e0aae536b",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/落地/财务数据落地.py",
-        "sha": "0fbcb48af483",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
         "file": "scripts/v2/落地/财务时点事件落地.py",
         "sha": "00629d186d18",
         "lit": "<DRV>/A-data/ducklake/catalog.db",
@@ -308,41 +189,6 @@ BASELINE: list[dict] = [
     {
         "file": "scripts/v2/落地/财务时点事件落地.py",
         "sha": "a6a75e88268c",
-        "lit": "<DRV>/A-data/ducklake/data",
-        "kind": "path",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/质检/t4_因子表.py",
-        "sha": "d6af86bace0c",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/质检/t5_业务层.py",
-        "sha": "7da621781b1f",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/质检/t5_业务层.py",
-        "sha": "9770ddc49028",
-        "lit": "<DRV>/A-data/ducklake/data",
-        "kind": "path",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/质检/t6_指标库.py",
-        "sha": "47dc451e2f2b",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
-    },
-    {
-        "file": "scripts/v2/质检/t6_指标库.py",
-        "sha": "9770ddc49028",
         "lit": "<DRV>/A-data/ducklake/data",
         "kind": "path",
         "note": ""
@@ -367,15 +213,9 @@ BASELINE: list[dict] = [
         "lit": "ducklake_pools",
         "kind": "path",
         "note": ""
-    },
-    {
-        "file": "scripts/v2/质检/缺口归因.py",
-        "sha": "339844f20fcf",
-        "lit": "<DRV>/A-data/ducklake/catalog.db",
-        "kind": "attach",
-        "note": ""
     }
 ]
+
 
 
 # ---------------------------------------------------------------- 扫描

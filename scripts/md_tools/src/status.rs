@@ -1817,11 +1817,13 @@ pub fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     ));
     for s in &sections {
+        // 列宽按**显示宽度**补位（DEF-20261110-78）：`{:<11}` 数的是 char 数，段名含中文时
+        // 每汉字少补 1 列 ⇒ 表格错位。单一实现 = `crates/sim_core/src/width.rs`。
         out(&format!(
-            "  {:<11} {} {:<16} {}{}",
-            s.name,
+            "  {} {} {} {}{}",
+            sim_core::width::pad(s.name, 11, sim_core::width::Align::Left),
             s.st.mark(),
-            s.latest,
+            sim_core::width::pad(&s.latest, 16, sim_core::width::Align::Left),
             s.note,
             // 未判段在**人读视图**里也打标（DEF-20261103-13：人眼同样不许读成"绿"）
             if s.judged() { "" } else { "  ← 只报不判" }

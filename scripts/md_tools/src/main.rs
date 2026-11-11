@@ -618,55 +618,72 @@ fn fact_dates(root: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     Ok(days)
 }
 
-/// DuckLake 连接(2026-09-28 Phase 2 切换):业务层主库 = E:\A-data\ducklake\
+/// DuckLake 连接(2026-09-28 Phase 2 切换):业务层主库 = `<lake 根>/ducklake/`
 /// (SQLite catalog + parquet 数据,目录必须 WAL——POC 结论,见 工作区\ducklake_poc\POC报告.md)。
-pub(crate) const DUCKLAKE_ATTACH: &str = "ducklake:sqlite:E:/A-data/ducklake/catalog.db";
-pub(crate) const DUCKLAKE_DATA: &str = "E:/A-data/ducklake/data";
-
+///
+/// 🔴 DEF-20261110-68（2026-11-11）：**这里不再有带盘符的 DSN 字面量**。改前是两个常量
+/// （`DUCKLAKE_ATTACH` / `DUCKLAKE_DATA`，写死 `E:/A-data`），容器里只能靠 `rebase_root`
+/// 事后字符串替换，而且「再抄一处字面量」这类回归没有任何判据拦得住。现在 `LakeSpec` 只存
+/// lake **目录名**，DSN 与 DATA_PATH 一律由 `LakeSpec::catalog()` / `LakeSpec::data()`
+/// 从 `paths::lake_root()`（`ADATA_LAKE_ROOT` 优先）现拼 —— 与 Python 正本
+/// `scripts\v2\lakedb.py::lake_attach` 同源；判据 = 门禁「挂载硬编码收敛」域（带盘符 DSN
+/// 全仓 0 处）。
+///
 /// 分 catalog 形态的库注册表（与 scripts\v2\lakedb.py 的 LAKES 同构，2026-09-29 DuckLake 化）。
 /// `legacy` = 迁移前的单体 .duckdb；ADATA_DB_MODE=legacy 时回落到它（回滚开关）。
 #[derive(Debug)]
 pub(crate) struct LakeSpec {
     pub key: &'static str,
-    pub catalog: &'static str,
-    pub data: &'static str,
+    /// lake **目录名**（= `<lake 根>/<dir>/catalog.db` + `<lake 根>/<dir>/data`）—— 路径唯一真相。
+    pub dir: &'static str,
     pub alias: &'static str,
     pub legacy: Option<&'static str>,
+}
+
+impl LakeSpec {
+    /// SQLite catalog 的 DuckLake DSN：`ducklake:sqlite:<lake 根>/<dir>/catalog.db`。
+    pub(crate) fn catalog(&self) -> String {
+        format!(
+            "ducklake:sqlite:{}/{}/catalog.db",
+            paths::lake_root(),
+            self.dir
+        )
+    }
+
+    /// parquet 数据目录：`<lake 根>/<dir>/data`。
+    pub(crate) fn data(&self) -> String {
+        format!("{}/{}/data", paths::lake_root(), self.dir)
+    }
 }
 
 pub(crate) const LAKES: &[LakeSpec] = &[
     LakeSpec {
         key: "biz",
-        catalog: DUCKLAKE_ATTACH,
-        data: DUCKLAKE_DATA,
+        dir: "ducklake",
         alias: "biz",
         legacy: None,
     },
     LakeSpec {
         key: "fin",
-        catalog: "ducklake:sqlite:E:/A-data/ducklake_fin/catalog.db",
-        data: "E:/A-data/ducklake_fin/data",
+        dir: "ducklake_fin",
         alias: "fin",
         legacy: Some("E:/A-data/financial.duckdb"),
     },
     LakeSpec {
         key: "idx",
-        catalog: "ducklake:sqlite:E:/A-data/ducklake_idx/catalog.db",
-        data: "E:/A-data/ducklake_idx/data",
+        dir: "ducklake_idx",
         alias: "idx",
         legacy: Some("E:/A-data/index.duckdb"),
     },
     LakeSpec {
         key: "pools",
-        catalog: "ducklake:sqlite:E:/A-data/ducklake_pools/catalog.db",
-        data: "E:/A-data/ducklake_pools/data",
+        dir: "ducklake_pools",
         alias: "pool",
         legacy: Some("E:/A-data/pools.duckdb"),
     },
     LakeSpec {
         key: "ind",
-        catalog: "ducklake:sqlite:E:/A-data/ducklake_ind/catalog.db",
-        data: "E:/A-data/ducklake_ind/data",
+        dir: "ducklake_ind",
         alias: "ind",
         legacy: Some("E:/A-data/indicators.duckdb"),
     },
@@ -678,16 +695,14 @@ pub(crate) const LAKES: &[LakeSpec] = &[
     // 旧库已改名 `ducklake_crypto_old_20261028`（只读保留、不删不 compact）。
     LakeSpec {
         key: "crypto",
-        catalog: "ducklake:sqlite:E:/A-data/ducklake_crypto_v2/catalog.db",
-        data: "E:/A-data/ducklake_crypto_v2/data",
+        dir: "ducklake_crypto_v2",
         alias: "crypto",
         legacy: None,
     },
     // bt：**已退役**（2026-09-29 目录已删；注册项暂留，挂载即失败）—— 不占在役序号。
     LakeSpec {
         key: "bt",
-        catalog: "ducklake:sqlite:E:/A-data/ducklake_bt/catalog.db",
-        data: "E:/A-data/ducklake_bt/data",
+        dir: "ducklake_bt",
         alias: "bt",
         legacy: Some("E:/A-data/backtest_kline.duckdb"),
     },
@@ -696,8 +711,7 @@ pub(crate) const LAKES: &[LakeSpec] = &[
     // fin.ann_forecast/ann_express/ann_disclosure 是**本库投影**（见 公告事件派生.py）。
     LakeSpec {
         key: "ann",
-        catalog: "ducklake:sqlite:E:/A-data/ducklake_ann/catalog.db",
-        data: "E:/A-data/ducklake_ann/data",
+        dir: "ducklake_ann",
         alias: "ann",
         legacy: None,
     },
@@ -705,8 +719,7 @@ pub(crate) const LAKES: &[LakeSpec] = &[
     // 东财研报中心按日全市场枚举 + 正文 markdown 存档索引（文件在 E:\A-data\rep_md\）。
     LakeSpec {
         key: "rep",
-        catalog: "ducklake:sqlite:E:/A-data/ducklake_rep/catalog.db",
-        data: "E:/A-data/ducklake_rep/data",
+        dir: "ducklake_rep",
         alias: "rep",
         legacy: None,
     },
@@ -714,8 +727,7 @@ pub(crate) const LAKES: &[LakeSpec] = &[
     // 时间口径 = **Asia/Shanghai naive**，且 `trading_day` 显式落列（夜盘归下一交易日）。
     LakeSpec {
         key: "fut",
-        catalog: "ducklake:sqlite:E:/A-data/ducklake_fut/catalog.db",
-        data: "E:/A-data/ducklake_fut/data",
+        dir: "ducklake_fut",
         alias: "fut",
         legacy: None,
     },
@@ -759,10 +771,12 @@ pub(crate) fn rebase_root(p: &str, root: &str) -> String {
 pub(crate) fn lake_spec_rt(key: &str) -> Result<LakeSpecRt, Box<dyn std::error::Error>> {
     let l = lake_spec(key)?;
     let lr = paths::lake_root();
+    // DEF-20261110-68：catalog/data 不再"先写字面量再重定基"，而是从 lake 根**现拼**；
+    // `legacy` 仍是迁移前的单体库绝对路径，保留 `rebase_root`（容器里跟着 lake 根走）。
     Ok(LakeSpecRt {
         key: l.key,
-        catalog: rebase_root(l.catalog, &lr),
-        data: rebase_root(l.data, &lr),
+        catalog: l.catalog(),
+        data: l.data(),
         alias: l.alias,
         legacy: l.legacy.map(|p| rebase_root(p, &lr)),
     })
@@ -866,7 +880,8 @@ fn cmd_build_biz(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("bad_args: --auto 与 --full/--date 互斥".into());
     }
     out(&format!(
-        "[build-biz] lake={DUCKLAKE_ATTACH} full={full} date={date} auto={auto} force={force}"
+        "[build-biz] lake={} full={full} date={date} auto={auto} force={force}",
+        lake_spec_rt("biz")?.catalog
     ));
 
     let conn = Connection::open_in_memory()?;
@@ -1643,18 +1658,23 @@ mod tests {
     #[test]
     fn lake_root_rebases_only_when_env_differs() {
         // 1) 缺省（root == paths::ROOT）⇒ **原样返回**，一个字节都不许变
-        let cat = "ducklake:sqlite:E:/A-data/ducklake/catalog.db";
-        assert_eq!(super::rebase_root(cat, super::paths::ROOT), cat);
-        let data = "E:/A-data/ducklake/data";
-        assert_eq!(super::rebase_root(data, super::paths::ROOT), data);
+        //    ⚠️ 这里**不许**写带盘符的字面量 DSN（DEF-20261110-68 的 rg 会命中）⇒ 用 ROOT 拼。
+        let root0 = super::paths::ROOT;
+        let cat = format!("ducklake:sqlite:{root0}/ducklake/catalog.db");
+        assert_eq!(super::rebase_root(&cat, root0), cat);
+        let data = format!("{root0}/ducklake/data");
+        assert_eq!(super::rebase_root(&data, root0), data);
 
         // 2) 设了根 ⇒ 两种形态都要换（catalog 带 `ducklake:sqlite:` 前缀，data 是裸路径）
         let root = "/data/lakes";
         assert_eq!(
-            super::rebase_root(cat, root),
+            super::rebase_root(&cat, root),
             "ducklake:sqlite:/data/lakes/ducklake/catalog.db"
         );
-        assert_eq!(super::rebase_root(data, root), "/data/lakes/ducklake/data");
+        assert_eq!(
+            super::rebase_root(&data, root),
+            "/data/lakes/ducklake/data"
+        );
 
         // 3) 只换**第一处**（路径中段若恰好含同一串，不许被误伤）
         let odd = "E:/A-data/ducklake/E:/A-data/data";
@@ -1677,6 +1697,118 @@ mod tests {
         let e_rt = super::lake_spec_rt("nope").unwrap_err().to_string();
         let e_c = super::lake_spec("nope").unwrap_err().to_string();
         assert_eq!(e_rt, e_c);
+    }
+
+    /// 🔴 DEF-20261110-68（2026-11-11）：`LAKES` 的 **目录名**必须与 Python 正本
+    /// `scripts/v2/lakedb.py::LAKES` 逐项一致（两侧同源，谁单向改名都会立刻打架）。
+    ///
+    /// 变红方式：把任一项的 `dir` 改掉/写错（例如 `ducklake_crypto_v2` → `ducklake_crypto`）
+    /// ⇒ 本测试 FAIL；这类漂移以前只能靠"跑起来发现库找不到"才发现。
+    #[test]
+    fn lake_dirs_match_python_lakedb() {
+        let want = [
+            ("biz", "ducklake"),
+            ("fin", "ducklake_fin"),
+            ("idx", "ducklake_idx"),
+            ("pools", "ducklake_pools"),
+            ("ind", "ducklake_ind"),
+            ("crypto", "ducklake_crypto_v2"),
+            ("bt", "ducklake_bt"),
+            ("ann", "ducklake_ann"),
+            ("rep", "ducklake_rep"),
+            ("fut", "ducklake_fut"),
+        ];
+        assert_eq!(
+            super::LAKES.len(),
+            want.len(),
+            "LAKES 条目数变了（新增/删除库必须同步 Python 侧 + 本测试）"
+        );
+        for (key, dir) in want {
+            let l = super::lake_spec(key).expect("key 必须在 LAKES 里");
+            assert_eq!(l.dir, dir, "{key} 的目录名与 Python lakedb.LAKES 不一致");
+        }
+    }
+
+    /// 🔴 DEF-20261110-68（2026-11-11）：catalog/data 必须**从 lake 根现拼**，不许再有字面量。
+    ///
+    /// 变红方式：把 `LakeSpec::catalog()` 改回写死 `E:/A-data`（或让 `lake_spec_rt` 直接返回
+    /// 常量）⇒ 设 `ADATA_LAKE_ROOT` 后本测试红（这正是容器里换根的唯一通路）。
+    /// ⚠️ 环境变量是进程级的 ⇒ 用 `paths::resolve_root_with` 的纯函数路径断言（测试并行安全）。
+    #[test]
+    fn lake_catalog_and_data_follow_lake_root() {
+        let spec = super::lake_spec("biz").expect("biz 必须在 LAKES 里");
+        let lr = super::paths::lake_root();
+        assert_eq!(
+            spec.catalog(),
+            format!("ducklake:sqlite:{lr}/ducklake/catalog.db")
+        );
+        assert_eq!(spec.data(), format!("{lr}/ducklake/data"));
+        // 关键：DSN 里 lake 根只出现**一次** —— 出现两处说明有人把根写进了别的段（疑似字面量回归）
+        let cat = spec.catalog();
+        assert_eq!(
+            cat.matches(&lr).count(),
+            1,
+            "DSN 里 lake 根出现了不止一次（疑似又写回了字面量）：{cat}"
+        );
+    }
+
+    /// 🔴 DEF-20261110-68（2026-11-11）：**Rust 侧 DSN 字面量回归锁**（门禁「挂载硬编码收敛」
+    /// 域只扫 Python，这一条补 Rust —— 改前 Rust 侧 15 处写死盘符，没有任何判据拦得住新增）。
+    ///
+    /// 口径与 acceptance 的 `rg -n "ducklake:sqlite:[A-Za-z]:" scripts apps crates` 同一件事：
+    /// `.rs` 里出现「`ducklake:sqlite:` 紧跟盘符」= 写死路径 ⇒ FAIL。
+    /// 变红方式：在任意 .rs 里加一行
+    /// `let _d = "ducklake:sqlite:" + 盘符 + "/A-data/ducklake/catalog.db";` ⇒ 本测试立刻 FAIL。
+    #[test]
+    fn no_hardcoded_ducklake_dsn_in_rust_sources() {
+        // 拆开拼 needle：本测试源码自己不许命中
+        let head = concat!("ducklake", ":", "sqlite", ":");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let mut stack = vec![root.clone()];
+        let mut hits: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if matches!(name, "target" | ".git" | "node_modules" | "__pycache__") {
+                        continue;
+                    }
+                    stack.push(p);
+                    continue;
+                }
+                if p.extension().and_then(|s| s.to_str()) != Some("rs") {
+                    continue;
+                }
+                let Ok(txt) = std::fs::read_to_string(&p) else {
+                    continue;
+                };
+                scanned += 1;
+                for (i, line) in txt.lines().enumerate() {
+                    let Some(pos) = line.find(head) else { continue };
+                    let rest = &line[pos + head.len()..];
+                    let b = rest.as_bytes();
+                    // 「紧跟盘符 + :」= 写死的绝对路径（`<lake 根>` 现拼的形态不会这样）
+                    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                        hits.push(format!("{}:{}", p.display(), i + 1));
+                    }
+                }
+            }
+        }
+        assert!(
+            scanned > 0,
+            "一个 .rs 都没扫到 —— 扫描根算错了（{root:?}）"
+        );
+        assert!(
+            hits.is_empty(),
+            "发现写死盘符的 DuckLake DSN（改走 paths::lake_root() / LakeSpec::catalog()）：{hits:#?}"
+        );
     }
 
     /// 2026-09-27 修复回归锁定:入库口径必须排除「不可能值」——

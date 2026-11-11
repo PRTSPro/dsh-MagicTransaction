@@ -32,20 +32,13 @@ pub const V1_FREQS: &[&str] = &["day"];
 
 // ════════════════════════════════════════════════════════════════ 显示宽度（硬性约定 3）
 // 中文按显示宽度对齐，绝不能用 len()：两字宽的 CJK 用 len() 补位会整体错位。
+// 🔴 **实现只有一份** = `crates/sim_core/src/width.rs`（DEF-20261110-67 收敛；
+// 判据 `scripts/v2/质检/宽度对拍.py`；Python 侧同名 = `scripts/v2/宽度.py`）。
+use sim_core::width::{char_width, disp_width, Align};
 
-fn is_wide(c: char) -> bool {
-    matches!(c as u32,
-        0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
-        | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFD)
-}
-
-fn disp_width(s: &str) -> usize {
-    s.chars().map(|c| if is_wide(c) { 2 } else { 1 }).sum()
-}
-
+/// 右补空格 = 文本列**左对齐**（薄壳 → `sim_core::width::pad`）
 fn pad(s: &str, width: usize) -> String {
-    let w = disp_width(s);
-    format!("{s}{}", " ".repeat(width.saturating_sub(w)))
+    sim_core::width::pad(s, width, Align::Left)
 }
 
 // ════════════════════════════════════════════════════════════════ DSL：词法 + 语法
@@ -5180,7 +5173,7 @@ fn trunc_dw(s: &str, max: usize) -> String {
     let mut acc = String::new();
     let mut w = 0usize;
     for ch in s.chars() {
-        let cw = if is_wide(ch) { 2 } else { 1 };
+        let cw = char_width(ch);
         if w + cw > max.saturating_sub(1) {
             break;
         }

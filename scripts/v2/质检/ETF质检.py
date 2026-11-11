@@ -75,6 +75,12 @@ LEDGER = FACT_ROOT / "etf" / "etf_day_ledger.json"
 E6_TAIL = 60
 E6_MIN_FRAC = 0.9
 
+#: E8 源侧健康度（DEF-20261104-01 ③）：连续 N 个交易日「当日累计成功率」< 90% ⇒ FAIL。
+#: 侧车由 `落地\ETF日更.py::write_source_health` 原子写（只报不判，判据在这里）。
+HEALTH = FACT_ROOT / "etf" / "etf_source_health.json"
+E8_MIN_FRAC = 0.9
+E8_DAYS = 2
+
 
 def classify(gap_days: int) -> str:
     """纯函数：事件表构建水位之后事实层新增的交易日数 → OK|WARN|FAIL（--self-test 直接覆盖）。"""
@@ -254,6 +260,64 @@ def record_check(out: dict, name: str, ok: bool, detail: str = "",
     return lvl
 
 
+def source_health_days(runs, *, min_frac: float = E8_MIN_FRAC, days_needed: int = E8_DAYS) -> dict:
+    """**纯函数**（`--self-test` 覆盖）：按自然日聚合**源侧**健康度 ⇒ 连续低成功率链。
+
+    `runs` = `etf_source_health.json` 的 `runs[]`（逐轮追加，同一自然日可能多轮）。
+    口径（改口径必先改 `--self-test` 的 E8 五例）：
+      · 同日取**最后一轮** —— 成功率是**当日累计**语义，早轮次的部分成功不算数；
+      · 成功率优先级：`cum_frac`（2026-11-11 起落盘，= 本轮 ∪ 事实层已有的跨轮累计）
+        → `pulled/denom`（老轮次）→ **`None`（不可判定）**；最后一种**只报不判**，
+        绝不假造 0 或 1（`FACT_ROOT` 里 2026-11-11 之前的轮次没有这两个字段）；
+      · `low` = `frac < min_frac`；`aborted=True` **不许**当豁免 —— 熔断轮次本来就是"没取够"。
+
+    返回 `{"per_day": [(day, frac|None, src, n_runs)], "low_days": [...],
+          "max_run": n, "trailing": n, "unknown_days": [...], "verdict": "OK|WARN|FAIL",
+          "last_day": day|None}`：
+      · 窗口内**任一**连续 `days_needed` 天 low ⇒ `FAIL`（哪怕之后已恢复：那 2 天的事实层缺口
+        是既成事实，由 E6/E1b 判数据、由本条判源侧）；
+      · 否则最新一天 low ⇒ `WARN`；否则 `OK`。
+    """
+    by_day: dict = {}
+    for r in runs or ():
+        day = str((r or {}).get("at") or "")[:10]
+        if len(day) == 10 and day[4] == "-" and day[7] == "-":
+            by_day.setdefault(day, []).append(r)
+    per_day = []
+    for day in sorted(by_day):
+        last = by_day[day][-1]
+        frac, s = None, "unknown"
+        try:
+            denom = float(last.get("denom") or 0)
+            cum = last.get("cum_frac")
+            if denom > 0 and cum is not None:
+                frac, s = float(cum), "cum"
+            elif denom > 0:
+                frac, s = float(last.get("pulled") or 0) / denom, "run"
+        except (TypeError, ValueError):
+            frac, s = None, "bad"
+        per_day.append((day, frac, s, len(by_day[day])))
+    low = [d for d, f, _s, _n in per_day if f is not None and f < min_frac]
+    unknown = [d for d, f, _s, _n in per_day if f is None]
+    max_run, cur = 0, 0
+    for _d, f, _s, _n in per_day:
+        if f is not None and f < min_frac:
+            cur += 1
+            max_run = max(max_run, cur)
+        else:
+            cur = 0
+    trail = 0
+    for _d, f, _s, _n in reversed(per_day):
+        if f is not None and f < min_frac:
+            trail += 1
+        else:
+            break
+    verdict = "FAIL" if max_run >= days_needed else ("WARN" if trail else "OK")
+    return {"per_day": per_day, "low_days": low, "max_run": max_run, "trailing": trail,
+            "unknown_days": unknown, "verdict": verdict,
+            "last_day": per_day[-1][0] if per_day else None}
+
+
 def probe(sample: int = 20) -> dict:
     con = duckdb.connect()
     con.execute("SET memory_limit='4GB'; SET threads=4")
@@ -342,6 +406,46 @@ def probe(sample: int = 20) -> dict:
             chk("E6 逐日标的数塌方（< 90%×近 60 日峰值）", True, det)
     except Exception as e:                                       # noqa: BLE001
         chk("E6 逐日标的数塌方（< 90%×近 60 日峰值）", False,
+            f"判据自身异常（不许静默当通过）：{type(e).__name__}: {e}")
+
+    # 🔴 E8（DEF-20261104-01 ③ / 2026-11-12 新增）：**源侧**健康度进门禁 ——
+    #    上面 E1/E1b/E6 全是"数据侧"读数：数据塌了才发现，而源侧可能已经连着几天只拿到
+    #    ~40%（10-20~10-30 每日 1~4 只的现场就是这样，域 rc 却一直是 0）。
+    #    本条读 `etf_source_health.json`（落地侧逐轮如实落盘，只报不判）→ 连续 2 个交易日
+    #    当日累计成功率 <90% ⇒ **FAIL**；只当天低 ⇒ WARN；本月之前的轮次没有
+    #    `denom`/`cum_frac` ⇒ 记 `unknown_days`，**只报不判**（不假造）。
+    try:
+        if not HEALTH.exists():
+            chk("E8 源侧健康度（连续 2 个交易日当日累计成功率 <90%）", False,
+                f"侧车缺失 {HEALTH.name} ⇒ 无法判定源侧健康（fail-closed）；"
+                f"补：跑一轮 ⑥c `%PY% scripts\\v2\\落地\\ETF日更.py`")
+        else:
+            _hd = json.loads(HEALTH.read_text(encoding="utf-8"))
+            _sh = source_health_days(_hd.get("runs") or [])
+            out["e8"] = {"verdict": _sh["verdict"], "max_run": _sh["max_run"],
+                         "trailing": _sh["trailing"], "low_days": _sh["low_days"],
+                         "unknown_days": _sh["unknown_days"], "last_day": _sh["last_day"],
+                         "per_day": [{"day": d, "frac": (None if f is None else round(f, 4)),
+                                      "src": s, "runs": n} for d, f, s, n in _sh["per_day"]],
+                         "generated_at": _hd.get("generated_at")}
+            _tail = [x for x in _sh["per_day"] if x[1] is not None][-8:]
+            det = ("近 8 个可判定日：" + ("、".join(f"{d[5:]}({f:.1%})" for d, f, _s, _n in _tail)
+                                      if _tail else "无（历史轮次都缺 denom/cum_frac）")
+                   + f"；阈值 {E8_MIN_FRAC:.0%} × 连续 {E8_DAYS} 个交易日"
+                   + f"（最长连续低 {_sh['max_run']} 天）")
+            if _sh["low_days"]:
+                det += "；**低成功率日**：" + "、".join(_sh["low_days"][-6:])
+            if _sh["unknown_days"]:
+                det += (f"；{len(_sh['unknown_days'])} 天无 denom/cum_frac（2026-11-11 之前的轮次）"
+                        f"⇒ 不可判定、不判红")
+            if _sh["verdict"] == "FAIL":
+                det += ("；成因见 DEF-20261103-02/04-01（源侧按量预算 + 单轮打满即熔断）⇒ "
+                        "先看该日 `challenge_hosts`/`challenge_status`；"
+                        "东财备用通道与 `--no-fallback` 见 落地侧 `--day-source`/`--fallback-max`")
+            chk("E8 源侧健康度（连续 2 个交易日当日累计成功率 <90%）",
+                _sh["verdict"] != "FAIL", det, warn=(_sh["verdict"] == "WARN"))
+    except Exception as e:                                       # noqa: BLE001
+        chk("E8 源侧健康度（连续 2 个交易日当日累计成功率 <90%）", False,
             f"判据自身异常（不许静默当通过）：{type(e).__name__}: {e}")
 
     exists = CA.exists()
@@ -600,8 +704,52 @@ def main(argv=None) -> int:
         if find_breaks([("512220.SH", "20261106", _adj_bad)],
                        {("512220.SH", "20261106")}):
             bad.append(("E7⑦ 事件入表后同一个跳空**不许**再报（闭环终点）", "有", "无"))
+        # ⑤ **塌方不在最后一天也必须点名**（04-01 ③ 的"广度闸门不得只看最新日"）：
+        #    中间 10-16 只剩 3 只、之后 10-19~10-23 恢复到 1,950 ⇒ 旧口径只看最新日会全绿。
+        _早段 = [(f"2026-10-{d}", 1958) for d in (14, 15)] + [("2026-10-16", 3)] \
+            + [(f"2026-10-{d}", 1950) for d in (19, 20, 21, 22, 23)]
+        if [d for d, _n, _f in day_symbol_shortfall(_早段)["bad"]] != ["20261016"]:
+            bad.append(("E6⑤ 塌方在窗口中部（最新日已恢复）⇒ 仍必须点名 20261016",
+                        [d for d, _n, _f in day_symbol_shortfall(_早段)["bad"]], ["20261016"]))
+        # ── E8（DEF-20261104-01 ③）：源侧健康度连续 2 个交易日 <90% ──────────────────
+        def _run(day, frac=None, denom=2632, pulled=1000, at_hh="17:00", **kw):
+            r = {"at": f"{day} {at_hh}:00", "denom": denom, "pulled": pulled,
+                 "codes": denom, "aborted": False, "rc": 0}
+            if frac is not None:
+                r["cum_frac"] = frac
+            r.update(kw)
+            return r
+        # ① 现场形状：连续 2 天当日累计 50% ⇒ 必须 FAIL
+        _h1 = source_health_days([_run("2026-11-05", 0.5), _run("2026-11-06", 0.52)])
+        if _h1["verdict"] != "FAIL" or _h1["max_run"] != 2:
+            bad.append(("E8① 连续 2 天 50%/52% ⇒ 必须 FAIL", _h1["verdict"], "FAIL"))
+        # ② 只有最新一天低 ⇒ WARN（单日抖动不判红，但必须可见）
+        _h2 = source_health_days([_run("2026-11-05", 0.95), _run("2026-11-06", 0.31)])
+        if _h2["verdict"] != "WARN" or _h2["max_run"] != 1:
+            bad.append(("E8② 只最新一天 31% ⇒ WARN", _h2["verdict"], "WARN"))
+        # ③ 两天都 ≥90% ⇒ OK（假红检测）
+        _h3 = source_health_days([_run("2026-11-05", 0.92), _run("2026-11-06", 0.97)])
+        if _h3["verdict"] != "OK":
+            bad.append(("E8③ 92%/97% ⇒ OK", _h3["verdict"], "OK"))
+        # ④ 同日多轮取最后一轮：早轮 5% + 末轮 93% ⇒ OK（当日累计语义，不许拿早轮判红）
+        _h4 = source_health_days([_run("2026-11-06", 0.05, at_hh="10:51"),
+                                  _run("2026-11-06", 0.93, at_hh="17:00")])
+        if _h4["verdict"] != "OK" or _h4["per_day"][0][3] != 2:
+            bad.append(("E8④ 同日两轮取末轮（5%→93%）⇒ OK", (_h4["verdict"], _h4["per_day"]), ("OK", 2)))
+        # ⑤ 老轮次（无 denom/cum_frac）⇒ 不可判定：不判红、但必须列进 unknown_days
+        _h5 = source_health_days([{"at": "2026-11-04 17:34:00", "pulled": 1005, "aborted": False},
+                                  _run("2026-11-05", 0.95)])
+        if _h5["verdict"] != "OK" or _h5["unknown_days"] != ["2026-11-04"]:
+            bad.append(("E8⑤ 无 denom/cum_frac 的老轮次 ⇒ 不可判定（不判红、要点名）",
+                        (_h5["verdict"], _h5["unknown_days"]), ("OK", ["2026-11-04"])))
+        # ⑥ 阈值/连续天数不许放宽（调大 min_frac 或调小 E8_DAYS ⇒ ① 会变绿）
+        if E8_MIN_FRAC > 0.9 or E8_DAYS > 2:
+            bad.append(("E8⑥ 阈值被放宽（min_frac 必须 ≤0.9、连续天数必须 ≤2）",
+                        (E8_MIN_FRAC, E8_DAYS), (0.9, 2)))
+
         print("判据自检：%s" % ("通过（原 6 档 + E1b 阈值 6 档 + 交易日口径 6 例 + 三态可分 1 例"
-                              " + E6 四例 + 接线级 WARN 四例 + 现场复现 1 例 + E7 七例"
+                              " + E6 五例（含早段塌方 1 例）+ E8 六例（源侧健康度）"
+                              " + 接线级 WARN 四例 + 现场复现 1 例 + E7 七例"
                               "（含 512220 折算闭环 3 例））"
                               if not bad else f"不通过 {bad}"))
         return 1 if bad else 0

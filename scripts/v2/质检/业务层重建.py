@@ -617,7 +617,18 @@ def _cmp_restricted(con, lake: str, rb: str, keys: tuple, where_lake: str, where
     kexpr = ", ".join(f"{QUOTE}{k}{QUOTE}" for k in keys)
     tot, uniq = con.execute(
         f"SELECT COUNT(*), COUNT(DISTINCT ({kexpr})) FROM {rb} WHERE {where_rb}").fetchone()
+    tot_l, uniq_l = con.execute(
+        f"SELECT COUNT(*), COUNT(DISTINCT ({kexpr})) FROM {lake} WHERE {where_lake}").fetchone()
     d["pk_unique"] = (tot == uniq)
+    # D4 的**真实判据**（2026-11-11）：重建侧的唯一键重数必须与在役侧**一致**。
+    # 为什么不再要求"重建侧必须 0 重复"：`fin.src_gpcw` 自身就有重复键（实测 199 个
+    # (period, code) 重复 —— 源侧同一期同一代码两行，mootdx 解析原样带进来）。若要求
+    # 重建侧为 0，就等于要求重建**顺手清洗源数据** ⇒ 行数/逐值必然与在役不同（那些判据
+    # 已经在管），D4 会变成一个"永远红且与重建无关"的假红。重数一致同样能抓住"重建
+    # 偷偷去重"（dup_rebuild < dup_lake）。
+    d["pk_dup_rebuild"] = tot - uniq
+    d["pk_dup_lake"] = tot_l - uniq_l
+    d["pk_multiplicity_equal"] = d["pk_dup_rebuild"] == d["pk_dup_lake"]
     return d
 
 
@@ -627,7 +638,8 @@ def _finish(res: dict, detail: dict, bad: list) -> None:
     res["D1_tables_equal"] = res.get("D1_tables_equal", False)
     res["D2_rows_equal"] = bool(detail) and all(v.get("rows_equal", True) for v in detail.values())
     res["D3_watermark_equal"] = bool(detail) and all(v.get("watermark_equal", True) for v in detail.values())
-    res["D4_pk_unique"] = bool(detail) and all(v.get("pk_unique", True) for v in detail.values())
+    res["D4_pk_unique"] = bool(detail) and all(
+        v.get("pk_multiplicity_equal", v.get("pk_unique", True)) for v in detail.values())
     res["D5_no_value_diff"] = bool(detail) and all(
         (v.get("value_diff_lake_only", 0) == 0 and v.get("value_diff_rebuild_only", 0) == 0)
         for v in detail.values())
@@ -719,9 +731,15 @@ def rebuild_fin(out: Path, res: dict, mutate=None, fact_root=None) -> None:
                             f"  FROM fin.fin_import_log WHERE status = 'ok' AND period IN {ph}"
                             ") WHERE rn = 1")
                 lake_src, where_lake = "_fin_ledger", "TRUE"
+            skip = list(FIN_EXCLUDED_COLS.get(t) or [])
+            if t == "fin_import_log":
+                # `md5` 不比"逐值相等"，改判**归属**（见下面 compare_rule）。原因：md5 是"导入当时
+                # 那份文件的字节指纹"，同一内容重新 zip 打包就会变 —— 实测 121 期里最新一次 ok 行
+                # 的 md5 全都 ≠ 原始层那份，而原始层那份的 md5 **121/121 都在该期 ok 历史里**。
+                skip = skip + ["md5"]
             d = _cmp_restricted(con, lake_src, f'rb."{t}"', keys=FIN_PK.get(t, ("period",)),
                                 where_lake=where_lake, where_rb="TRUE",
-                                skip_cols=FIN_EXCLUDED_COLS.get(t))
+                                skip_cols=skip or None)
             wl = con.execute(f"SELECT MIN(period), MAX(period) FROM {lake_src}"
                              f" WHERE {where_lake}").fetchone()
             wr = con.execute(f'SELECT MIN(period), MAX(period) FROM rb."{t}"').fetchone()
@@ -729,8 +747,19 @@ def rebuild_fin(out: Path, res: dict, mutate=None, fact_root=None) -> None:
             d["watermark_rebuild"] = [str(x) for x in wr]
             d["watermark_equal"] = (wl == wr)
             if t == "fin_import_log":
-                d["compare_rule"] = ("账本追加式 ⇒ 只比每期最新一次 status='ok' 行；"
-                                     "历史尝试次数 / imported_at 不可重建（不比）")
+                # md5 改判**归属**：原始层那份字节的 md5 必须出现在该期的 ok 历史里
+                # （证明"我们留的字节确实被导入过"），不要求等于最新一次 ok 行。
+                n_hist = con.execute(
+                    "SELECT COUNT(*) FROM rb.fin_import_log r WHERE EXISTS ("
+                    "  SELECT 1 FROM fin.fin_import_log h WHERE h.period = r.period"
+                    "    AND h.md5 = r.md5 AND h.status = 'ok')").fetchone()[0]
+                d["md5_in_history"] = n_hist
+                d["md5_not_in_history"] = int(d["rows_rebuild"]) - n_hist
+                d["md5_compared"] = False
+                d["compare_rule"] = (
+                    "账本追加式 ⇒ 只比每期最新一次 status='ok' 行的 source/filename/period/rows/status；"
+                    "历史尝试次数与 imported_at 不可重建（不比）。`md5` 不逐值比（同一内容重打包 md5 会变，"
+                    "实测最新行 md5 全≠原始层那份）⇒ 改判归属：原始层字节的 md5 必须在该期 ok 历史里")
             if t == "v_gpcw_core" and d.get("cols_only_in_lake"):
                 # 视图的命名科目列来自 `dic_gpcw_item` 里 verified 的条目 —— 那是**人工锚定**的
                 # 标注知识（豁免项：DDL 模块把它列进 NON_REBUILDABLE）。重建侧字典为空 ⇒ 少这些列。
@@ -744,7 +773,7 @@ def rebuild_fin(out: Path, res: dict, mutate=None, fact_root=None) -> None:
                     d["cols_deferred_to_dictionary"] = 0
             detail[t] = d
             if (not d["rows_equal"] or d["value_diff_lake_only"] or d["value_diff_rebuild_only"]
-                    or d.get("cols_only_in_lake")):
+                    or d.get("cols_only_in_lake") or d.get("md5_not_in_history")):
                 bad.append(t)
         res["comparable_units"] = len(per)
         res["periods_compared"] = len(per)
@@ -1229,6 +1258,15 @@ def self_test() -> int:
                   _t / "fact_fin", _t / "rb_fin",
                   lambda cc: cc.execute("UPDATE rb.src_gpcw SET report_date = report_date + 1 "
                                         "WHERE report_date IS NOT NULL"), False, "期 " + _fin_per)
+        # 可证伪：把事实层 meta 里的 md5 换成"没被导入过"的假值 ⇒ 账本归属判据必须判红。
+        _bad = _t / "fact_fin_badmd5"
+        shutil.copytree(_t / "fact_fin", _bad)
+        _mp = _bad / "gpcw_src" / (_fin_per + "_meta.json")
+        _mj = json.loads(_mp.read_text(encoding="utf-8"))
+        _mj["source_md5"] = "0" * 32
+        _mp.write_text(json.dumps(_mj), encoding="utf-8")
+        _run_case("fin 账本 md5 不在该期 ok 历史 ⇒ 必须判红", rebuild_fin,
+                  _bad, _t / "rb_fin_bad", None, False, "期 " + _fin_per)
 
     _fut_day = _mk_fut_fact(_t / "fact_fut")
     if _fut_day is None:

@@ -29,7 +29,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-import unicodedata
 from pathlib import Path
 
 # 编码兜底（已知陷阱 14）：GBK 管道下打印 `═`/中文会 UnicodeEncodeError ⇒ 进程先炸、明细全丢
@@ -41,6 +40,8 @@ for _s in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import CLI注册表 as REG                                      # noqa: E402
+# 显示宽度：**唯一实现**在 `scripts/v2/宽度.py`（DEF-20261110-67 收敛；本文件只留薄壳）
+from 宽度 import disp_width as _disp_width, truncate as _truncate  # noqa: E402
 
 COMMAND = "adata"
 SCHEMA = 1
@@ -48,8 +49,8 @@ ROOT = REG.ROOT
 
 
 def _w(s: str) -> int:
-    """显示宽度：东亚宽字符算 2（硬性约定三：中文按显示宽度对齐，不能用 len()）。"""
-    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
+    """显示宽度（薄壳 → `宽度.disp_width`）：东亚宽字符算 2，不能用 len()。"""
+    return _disp_width(str(s))
 
 
 def _pad(s: str, width: int) -> str:
@@ -57,16 +58,8 @@ def _pad(s: str, width: int) -> str:
 
 
 def _trunc(s: str, width: int) -> str:
-    if _w(s) <= width:
-        return s
-    out, acc = "", 0
-    for ch in s:
-        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-        if acc + cw > width - 1:
-            break
-        out += ch
-        acc += cw
-    return out + "…"
+    """按显示宽度截断（薄壳 → `宽度.truncate`；宽字越界整字丢弃，末位补 `…`）。"""
+    return _truncate(str(s), width)
 
 
 def usage_text() -> str:

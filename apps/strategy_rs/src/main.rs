@@ -3801,33 +3801,19 @@ fn human_view_fut(data: &serde_json::Value, top: usize) -> String {
 /// 人读表格的小工具（显示宽度对齐；与 `apps/sim_train_rs/src/render.rs` 同规则，
 /// 此处只取本视图用得到的三个 —— 不引跨 binary 依赖）
 mod fmt {
-    pub fn is_wide(c: char) -> bool {
-        let cp = c as u32;
-        matches!(cp,
-            0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19 | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6
-            | 0x1F300..=0x1F64F | 0x20000..=0x3FFFD)
-    }
-    pub fn disp_width(s: &str) -> usize {
-        s.chars().map(|c| if is_wide(c) { 2 } else { 1 }).sum()
-    }
+    // 🔴 显示宽度实现只有一份 = `crates/sim_core/src/width.rs`（DEF-20261110-67 收敛）。
+    // 不 re-export `disp_width`：本模块只用 `pad`/`Align`，没有人引用 `fmt::disp_width`
+    // ⇒ 留着会触发 `unused import: sim_core::width::disp_width` 告警（Lead 转来清掉）。
+
     pub fn pad_r(s: &str, w: usize) -> String {
-        let d = disp_width(s);
-        if d >= w {
-            s.to_string()
-        } else {
-            format!("{s}{}", " ".repeat(w - d))
-        }
+        sim_core::width::pad(s, w, sim_core::width::Align::Left)
     }
+
+    /// 左补空格 = 数值列**右对齐**（硬约束三：数值列右对齐便于比大小）
     pub fn pad_l(s: &str, w: usize) -> String {
-        let d = disp_width(s);
-        if d >= w {
-            s.to_string()
-        } else {
-            format!("{}{s}", " ".repeat(w - d))
-        }
+        sim_core::width::pad(s, w, sim_core::width::Align::Right)
     }
+
     /// JSON 数值 → 定点串（缺列显式写 `-`，不写 0 —— 0 是"真的是 0"）
     pub fn num(v: Option<&serde_json::Value>, decimals: usize) -> String {
         match v.and_then(serde_json::Value::as_f64) {

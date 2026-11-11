@@ -1296,6 +1296,93 @@ def sync_metrics_fact(day: _date, rows: list) -> dict:
         return {"error": f"{type(e).__name__}: {e}"}
 
 
+def sync_funding_fact(month: _date, symbols: list | None = None, *,
+                      write: bool = True) -> dict:
+    r"""把一个月的 funding **从原始层**并入事实层对应 UTC 日文件（DEF-20261111-91）。
+
+    🔴 为什么要有（缺陷单实测）：`land_funding_month` 原来只写**原始层 + 业务层、跳过事实层**，
+    而归档 CSV 的 ident（`<SYM>.fundingRate`）在 `加密事实层` 的映射里被显式置 `None`
+    （"归档通道"不在 `--from-raw` 的本层口径内）⇒ **归档回填进库的标的永远进不了事实层**。
+    2026-11-11 从 vision 月档回填的 4 只退市/清算标的（EOSUSDT/FRONTUSDT/MATICUSDT/STGUSDT，
+    690 行）就是这样让事实层 61 个单元比业务层薄，`加密质检.C15` 与 `--verify` 同时判红。
+
+    口径（与业务层写入**同源同义**，逐值实测过）：
+      · `funding_rate` ← `<SYM>.fundingRate` 月档 CSV 的 `last_funding_rate`；
+      · `mark_price`   ← `<SYM>.markPriceKlines.1h` 月档的**该整点 `open`**
+        （`fill_mark_price_rows` 用的同一 join 口径；lake 侧就是这么补的）；
+      · `source`       ← `binance-vision`（与 `parse_funding_csv` 一致）。
+    标记价原始层缺失 ⇒ 该行 `mark_price` 记 NaN 并计数（不编造、不跳过）。
+    写入口只有一份 = `加密事实层.archive_fact_merge`（合并写 + 缩水守卫 + `_meta` 契约）。
+    失败**不阻断**入库（取数/入库已成功），但必须计数 + 可见（同 `sync_metrics_fact`）。
+    """
+    out: dict = {"symbols": 0, "rows": 0, "days": 0, "no_raw": 0, "bad": 0,
+                 "no_mark_rows": 0, "fact_rows": {}, "errors": []}
+    if not write:
+        out["errors"].append("write=False ⇒ 未同步（自检/试跑模式）")
+        return out
+    import importlib
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    FL = importlib.import_module("加密事实层")
+    import 原始层 as _R
+    day_key = f"{month:%Y-%m}-01"
+    per_day: dict[str, list[tuple]] = {}
+    for sym in (symbols or []):
+        _sym = norm_symbol(sym)
+        try:
+            payload = _R.read(CS.RAW_DOMAIN, day_key, f"{_sym}.fundingRate")
+        except Exception as e:                                       # noqa: BLE001
+            out["errors"].append(f"{sym}: 原始层读取异常 {type(e).__name__}: {e}")
+            payload = None
+        if payload is None:
+            out["no_raw"] += 1
+            continue
+        try:
+            _n, text = read_zip_csv(payload, expect_name=funding_csv_name(sym, month))
+            rows, _dup, _ivs = parse_funding_csv(text, symbol=sym, month=month)
+        except ArchiveParseError as e:
+            out["bad"] += 1
+            out["errors"].append(f"{sym}: {e}")
+            continue
+        mp: dict = {}
+        try:
+            mp_payload = _R.read(CS.RAW_DOMAIN, day_key,
+                                 f"{_sym}.markPriceKlines.{MARK_PRICE_INTERVAL}")
+            if mp_payload is not None:
+                _n2, t2 = read_zip_csv(mp_payload,
+                                       expect_name=mark_price_csv_name(sym, month))
+                mrows, _d2, _b2 = parse_mark_price_csv(t2, symbol=sym, month=month)
+                mp = {ts: p for _s, ts, p in mrows}
+        except Exception as e:                                       # noqa: BLE001
+            out["errors"].append(f"{sym}: 标记价原始层不可用（mark_price 记 NaN）"
+                                 f"{type(e).__name__}: {e}")
+        _n_nomark = 0
+        for s_, t_, rate_, _old_mp, src_ in rows:
+            key_h = t_.replace(minute=0, second=0, microsecond=0)
+            p = mp.get(key_h)
+            if p is None:
+                _n_nomark += 1
+            per_day.setdefault(f"{t_:%Y-%m-%d}", []).append(
+                (s_, t_, rate_, (float(p) if p is not None else float("nan")),
+                 src_ or "binance-vision"))
+        out["no_mark_rows"] += _n_nomark
+        out["symbols"] += 1
+        out["rows"] += len(rows)
+    for day, drows in sorted(per_day.items()):
+        try:
+            r = FL.archive_fact_merge(
+                "funding", day, drows,
+                source_detail=(f"raw:crypto 归档源 vision 月档 {month:%Y-%m}"
+                               f"（增量并入 {len(drows):,} 行；解析复用 `加密归档源`，"
+                               f"mark_price 取同月 markPriceKlines 1h 的 open）"))
+            out["fact_rows"][day] = int(r.get("rows") or 0)
+            out["days"] += 1
+        except Exception as e:                                       # noqa: BLE001
+            out["errors"].append(f"{day}: 事实层同步失败 {type(e).__name__}: {e}")
+    return out
+
+
 def land_metrics_day(con, http, day: _date, symbols: list, *,
                      fetch: Callable = fetch_bytes, today: _date | None = None,
                      write: bool = True) -> tuple[dict, list]:
@@ -1432,6 +1519,20 @@ def land_funding_month(con, http, month: _date, symbols: list, *,
         stat["inserted"] = res["inserted"]
         stat["same"] = res["same"]
         stat["conflict"] = res["conflict"]
+        # 🔴 三层架构第二层（DEF-20261111-91）：funding 入库后**必须同批并入事实层**。
+        #    原来本函数只写原始层 + 业务层、跳过事实层 ⇒ 归档回填的标的进不了事实层，
+        #    而 `<SYM>.fundingRate` 在 `--from-raw` 的映射里是 None（归档通道不在本层口径）
+        #    ⇒ 这批数据**没有任何入口**能同步事实层（实测 61 个单元 fact < lake）。
+        #    顺序刻意在业务层之后（同 `sync_metrics_fact`）：业务层失败 ⇒ 事实层也不该留
+        #    "库里没有"的行。标记价通常还没补（`land_mark_price_month` 在后），那一步会再同步
+        #    一次把 mark_price 填上（合并写幂等，行数不变）。
+        _fsyms = sorted({m[0] for m in marks if m[2] == "ok"})
+        if _fsyms:
+            _f = sync_funding_fact(month, _fsyms)
+            stat["fact_sync_rows"] = int(sum(_f.get("fact_rows", {}).values()) or 0)
+            stat["fact_sync_bad"] = len(_f.get("errors") or [])
+            if _f.get("errors"):
+                log(f"  ⚠️ funding {month:%Y-%m} 事实层同步告警：{_f['errors'][:2]}")
     if intervals:
         log(f"  funding {month:%Y-%m} 归档 funding_interval_hours 取值 = {sorted(intervals)}"
             f"（既有 funding 表**没有**这一列 ⇒ 只在原始层保留；D3 口径修正时从原始层取）")
@@ -2050,6 +2151,16 @@ def land_mark_price_month(con, http, month: _date, symbols: list, *,
             raise
         for k in ("filled", "still_bad", "no_match"):
             stat[k] = res[k]
+    # 🔴 DEF-20261111-91：标记价补完后再同步一次 fact —— 第一次同步（`land_funding_month`）
+    #    时 mark_price 还可能是 NaN，而事实层的 funding 口径要求「该整点 open」。
+    if write and con is not None and marks:
+        _fsyms2 = sorted({m[0] for m in marks if m[2] == "ok"})
+        if _fsyms2:
+            _f2 = sync_funding_fact(month, _fsyms2)
+            stat["fact_sync_rows"] = int(sum(_f2.get("fact_rows", {}).values()) or 0)
+            stat["fact_sync_bad"] = len(_f2.get("errors") or [])
+            if _f2.get("errors"):
+                log(f"  ⚠️ funding {month:%Y-%m} 事实层同步告警（标记价轮）：{_f2['errors'][:2]}")
     # 🔴 **补不上的对必须留痕、且能被下一轮重试**（2026-10-20 对抗式复核的现实实例）：
     #    旧写法在"归档下到并解析成功"那一刻就记 `ok`，`logged_keys` 只认 ok 即跳过 ⇒
     #    只要 `still_bad > 0`，这些坏行就**永久不再被尝试、也没有任何判据点名**

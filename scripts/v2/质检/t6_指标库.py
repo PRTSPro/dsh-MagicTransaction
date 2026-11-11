@@ -24,8 +24,8 @@ import pandas as pd
 
 from _common import LAKES, duck, lake_attach, out
 
-LAKE_ATTACH = "ducklake:sqlite:E:/A-data/ducklake/catalog.db"   # 业务层(2026-09-28 DuckLake 切换)
-LAKE_DATA = "E:/A-data/ducklake/data"
+# 业务层 = DuckLake(2026-09-28 切换)：DSN 由统一挂载层拼装（DEF-20261110-68），
+# 本文件不再持有任何带盘符的字面量。
 # 2026-09-29 DuckLake 化：指标库 = ducklake_ind（旧 indicators.duckdb 留作回滚）
 IND = LAKES["ind"].catalog
 # freq: (业务层输入表, 时间列, 每日根数)
@@ -226,9 +226,7 @@ def main(allow_partial=False):
     # (2026-09-28 首个 lake 日更实测;探针实测 threads=2 + 关顺序保持 5.8s 通过)
     con.execute("SET threads=2")
     con.execute("SET preserve_insertion_order=false")
-    con.execute("LOAD ducklake")
-    con.execute("LOAD sqlite")
-    con.execute(f"ATTACH '{LAKE_ATTACH}' AS biz (DATA_PATH '{LAKE_DATA}', READ_ONLY)")
+    lake_attach(con, "biz", ro=True)
     lake_attach(con, "ind", alias="ind", ro=True)
 
     # --- 1 各频率:存在性 + 记账对账 + 滞后 ---

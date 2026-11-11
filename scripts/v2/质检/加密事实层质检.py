@@ -690,19 +690,30 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
             elif _want != int(it.get("lake_rows") or 0):
                 n_merged += 1
         elif kind in ("raw_fuller", "raw_only"):
+            # 🔴 DEF-20261111-91（2026-11-12）：与 raw_short 同构 —— **归档通道的合并写**
+            #    （`加密归档源.sync_funding_fact` → `加密事实层.archive_fact_merge`）也让
+            #    文件 = 保留旧行 + 本次新增，而账本 `raw_rows` 是**回放当时**的读数 ⇒ 严格
+            #    等式必然假红（实测：4 只退市/清算标的的 690 行回填后，19 个 raw 单元
+            #    的 raw_rows 都比文件少 9 行/日）。期望值口径与 raw_short 完全一致：
+            #    `f5_expected_rows(md, raw_rows)`（结构化字段优先 → 判词文本兜底 →
+            #    都没有仍严格等于 raw_rows），**不是放宽成区间**。
+            _rw = int(it.get("raw_rows") or 0)
+            _want2, _how2 = f5_expected_rows(md, _rw)
             if md.get("source_kind") != "raw":
                 bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 却 source_kind="
                            f"{md.get('source_kind')}（应写 raw 版）")
-            elif int(md.get("rows") or -1) != int(it.get("raw_rows") or 0):
-                bad.append(f"{ds}/{fq or '-'}/{d}: 事实层 {md.get('rows')} 行 ≠ 账本 "
-                           f"raw_rows={it.get('raw_rows')}")
+            elif int(md.get("rows") or -1) != _want2:
+                bad.append(f"{ds}/{fq or '-'}/{d}: 事实层 {md.get('rows')} 行 ≠ 期望 {_want2} 行"
+                           f"（{_how2}；账本 raw_rows={_rw}）")
+            elif _want2 != _rw:
+                n_merged += 1
         else:
             bad.append(f"{ds}/{fq or '-'}/{d}: 未知 kind {kind!r}")
     rep.add("F5", "raw_short 决定可核", "FAIL" if bad else "PASS",
             f"{len(bad)}/{n} 条对不上：{bad[:4]}" if bad
             else f"{n} 条差异逐条核过（{kinds}）：raw_short/raw_half_shard 均基线版且行数与"
                  f"「账本 / 合并写算术」一致（{n_merged} 条按合并写·零量裁剪实数核过），"
-                 f"raw_fuller/raw_only 均 raw 版")
+                 f"raw_fuller/raw_only 均 raw 版（含归档通道合并写，同上算术）")
 
 
 def f7_raw_fuller_complete(root: Path, rep: Report) -> None:
@@ -1436,6 +1447,67 @@ def self_test() -> int:
 
     case("合并写结构化字段自洽（2+1=3）⇒ F5 不红", merged_rows_ok,
          expect={"F5": "PASS", "F3c": "PASS"})
+
+    # ── DEF-20261111-91：归档通道的合并写（`raw_fuller`/`raw_only` 也走算术）──────────
+    # 真实病灶：4 只退市/清算标的从 vision 月档回填后，19 个 raw 单元的文件 = 账本 raw_rows + 9。
+    # 负例化身 = 把 raw_fuller 分支改回「严格等于 raw_rows」⇒ 上面那条要求回落的旧状态
+    # （2026-11-11 的事实层就是那样：61 个单元红）。
+    def _raw_merge_case(root, *, rows_added: int):
+        """把 long_short 改成「raw_fuller + 归档合并写」：文件 = 旧行 + 1 行。
+
+        `rows_added` = 判词/结构化字段里**声明的**新增行数（=1 应 PASS，≠1 应红）。
+        """
+        import duckdb as _d5
+        p, m = _u(root, "long_short")
+        _c = _d5.connect()
+        n_old = int(_c.execute(
+            f"SELECT count(*) FROM read_parquet('{_q(p)}')").fetchone()[0])
+        # ⚠️ Windows：COPY 不能直接覆盖「正在读的同一个文件」（实测 `IO Error: Could not move
+        #    file: 拒绝访问`）⇒ 先写 `.tmp` 再 `os.replace`（与生产写入方同一姿势）。
+        _tmp = p.parent / (p.name + ".tmp")
+        _c.execute(f"COPY (SELECT * FROM read_parquet('{_q(p)}') UNION ALL BY NAME "
+                   f"(SELECT * FROM read_parquet('{_q(p)}') LIMIT 1)) "
+                   f"TO '{_q(_tmp)}' (FORMAT parquet)")
+        os.replace(_tmp, p)
+        n_new = int(_c.execute(
+            f"SELECT count(*) FROM read_parquet('{_q(p)}')").fetchone()[0])
+        assert n_new == n_old + 1, f"夹具行数构造失败：{n_old} → {n_new}"
+        _c.close()
+        doc = json.loads(m.read_text(encoding="utf-8"))
+        doc.update({"source_kind": "raw", "rebuildable": True, "rows": n_new,
+                    "source_detail": (f"fixture｜保留的 {n_old:,} 行原属 raw｜"
+                                      f"本次只新增 {rows_added:,} 行（vision 归档回填）"),
+                    "rows_baseline": n_old, "rows_added": int(rows_added)})
+        m.write_bytes(json.dumps(doc, ensure_ascii=False).encode("utf-8"))
+        cp = root / "_conflicts_fixture.json"
+        cdoc = json.loads(cp.read_text(encoding="utf-8"))
+        cdoc["items"].append({"dataset": "long_short", "freq": "", "day": day,
+                              "kind": "raw_fuller", "raw_rows": n_old,
+                              "lake_rows": max(0, n_old - 1), "delta": 1,
+                              "planned": n_old, "served": n_old,
+                              "detail": "fixture: 归档通道合并写"})
+        cp.write_bytes(json.dumps(cdoc, ensure_ascii=False).encode("utf-8"))
+        dp = root / "_state" / "day_source.parquet"
+        _c2 = _d5.connect()
+        _c2.execute(
+            f"COPY (SELECT dataset, freq, day, "
+            f"CASE WHEN dataset='long_short' THEN 'raw' ELSE source_kind END AS source_kind, "
+            f"CASE WHEN dataset='long_short' THEN true ELSE rebuildable END AS rebuildable, "
+            f"CASE WHEN dataset='long_short' THEN 'raw_fuller' ELSE conflict_kind END "
+            f"AS conflict_kind FROM read_parquet('{_q(dp)}')) "
+            f"TO '{_q(dp)}' (FORMAT parquet)")
+        _c2.close()
+
+    case("归档合并写 raw_fuller（旧行 + 新增 1 = 文件行数）⇒ F5 不红",
+         lambda root: _raw_merge_case(root, rows_added=1),
+         # ⚠️ 不断言 F8：它读**生产**期望清单（ROOT/_state/...期望清单.json），夹具里
+         #    这个单元的 lake 行数是真数据（上量级），夹造的 3 行必然显得"比旧库少"
+         #    ⇒ 夹具层 F8 恒红，与本例要验的东西无关。
+         expect={"F5": "PASS"})
+
+    case("归档合并写 raw_fuller 声明新增多 1 行 ⇒ F5 必红",
+         lambda root: _raw_merge_case(root, rows_added=2),
+         expect={"F5": "FAIL"})
 
     # 期望清单缺失 ⇒ F2 必须判红（fail-closed），不是 SKIP
     root = base / "no_inventory"

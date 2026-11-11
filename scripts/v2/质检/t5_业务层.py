@@ -27,7 +27,7 @@ BOARD_BASELINE_DAYS = 60
 import os
 from pathlib import Path
 
-from _common import duck, out
+from _common import duck, lake_attach, out
 
 # --- 2026-10-17 三层架构迁移：事实层(D:\A-data\fact)/原始层(D:\A-data\raw) 单一来源 ---
 # ⚠️ 这个头**自足**（不依赖本文件已导入什么）：早期版本用裸 `sys`/`Path`，
@@ -38,9 +38,8 @@ import pathlib as _pl_p
 _sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[3] / "scripts" / "v2"))
 from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
 
-# 业务层 = DuckLake(2026-09-28 切换):catalog + parquet 数据目录;须 LOAD ducklake 后 ATTACH
-LAKE_ATTACH = "ducklake:sqlite:E:/A-data/ducklake/catalog.db"
-LAKE_DATA = "E:/A-data/ducklake/data"
+# 业务层 = DuckLake(2026-09-28 切换)：DSN 由统一挂载层拼装（DEF-20261110-68），
+# 本文件不再持有任何带盘符的字面量。
 V2_1MIN = FACT_ROOT / "1min"
 FAC_DIR = FACT_ROOT / "adj_factor"
 CHECK_CODES = ["600519.SH", "000001.SZ", "000014.SZ"]
@@ -362,9 +361,7 @@ def main():
     out("【T5 业务层】")
     fails = []
     con = duck()
-    con.execute("LOAD ducklake")
-    con.execute("LOAD sqlite")
-    con.execute(f"ATTACH '{LAKE_ATTACH}' AS biz (DATA_PATH '{LAKE_DATA}', READ_ONLY)")
+    lake_attach(con, "biz", ro=True)
 
     # --- 0 抽验日:取事实层 ∩ 业务层的共同最新日(事实层领先时不崩) ---
     one_max = con.execute(
