@@ -1,0 +1,34 @@
+{
+ "_comment": [
+  "参数寻优 spec 模板（python -m strategy sweep --spec 本文件）",
+  "· strategy：相对 spec 所在目录 / 当前工作目录 / apps\\strategy 依次解析；",
+  "· period：训练区间（推荐只从这里产生）；oos：样本外区间（只验证，绝不改参）；",
+  "· grid：{参数名: [候选值…]}，笛卡尔积；参数名必须已在该策略 CONFIG[\"params\"] 里声明；",
+  "· metric：缺省 window_sharpe（窗口口径，短窗口用它；引擎口径 sharpe 会被区间前平坦段稀释）；",
+  "· max_combos：防一次扫出小时级任务的硬上限（超了直接拒跑，不会偷偷截断）。"
+ ],
+ "strategy": "examples/ashare/etf_rotation.py",
+ "period": {
+  "start": "20220101",
+  "end": "20250630"
+ },
+ "oos": {
+  "start": "20250701",
+  "end": "20261009"
+ },
+ "grid": {
+  "top_n": [
+   1,
+   2,
+   3
+  ],
+  "ma_period": [
+   10,
+   20
+  ]
+ },
+ "metric": "window_sharpe",
+ "max_combos": 12,
+ "capital": 100000,
+ "note": "模板：把 strategy/grid 换成你的策略与待扫参数；首次跑先 --dry-run 看组合数"
+}
