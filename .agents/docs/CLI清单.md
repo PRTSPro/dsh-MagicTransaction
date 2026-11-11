@@ -6,7 +6,7 @@
 
 ## 0. 怎么调（Agent 最短路径）
 
-- **统一入口（首选）**：`%PY% scripts\v2\adata.py <域> <动词> [参数…]`（`adata help` 列全部命令；`adata which <域> <动词>` 打印真实命令；域/命令的唯一真相 = `scripts\v2\CLI注册表.py`，门禁「CLI 注册表」域判双向一致）
+- **统一入口（首选）**：`%PY% scripts\v2\adata.py <域> <动词> [参数…]`（`adata help` 列默认面（隐藏 `一次性`，`--all` 全列）；`adata which <域> <动词>` 打印真实命令；域/命令的唯一真相 = `scripts\v2\CLI注册表.py`，门禁「CLI 注册表」域判双向一致）
 - Python 脚本：`%PY% <路径> [--json] [--help]`（`%PY%` = `E:\A-data\.venv\Scripts\python.exe`）
 - Rust 二进制：`md_tools <子命令> [--json]`（制品 `scripts\md_tools\target\release\md_tools.exe`）
 - 机器输出：`--json` → stdout 末行 envelope `{schema:1, ok, command, data|error}`；退出码 0/1/2/3

@@ -651,7 +651,7 @@ def build_payload(merged: dict, carried: list, vanished: list,
 
 def emit_json(ok: bool, summary: dict, code: str = "", msg: str = "") -> None:
     """envelope schema=1（stdout，CLI 接口规范）。"""
-    print(json.dumps({"schema": 1, "cmd": CMD, "ok": bool(ok),
+    print(json.dumps({"schema": 1, "command": CMD, "ok": bool(ok),
                       **({"code": code} if code else {}),
                       **({"msg": msg} if msg else {}),
                       "data": summary}, ensure_ascii=False))

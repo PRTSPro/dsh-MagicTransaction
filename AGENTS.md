@@ -69,7 +69,7 @@
 | sim_train 迁移进度 / 契约映射（Python→Rust） | `.agents/docs/域演进与审查记录.md`（§附：sim_train 迁 Rust 契约映射） |
 | 回测产物规范（策略层，参照 CHESHI 规则）· **★ 交付读数 `strategy verdict`**（一条命令算完 窗口绩效 / 超额 / β 中性 alpha / 反方证据 / 三条合格线） | `.agents/docs/回测产物规范.md` |
 | **交易复盘（逐轮盘内）/ MFE-MAE / 八类形态**（`strategy review` · 头也不回 · 先涨后跌） | 技能 `trade-review` + `.agents/docs/交易复盘口径.md` |
-| **策略层契约 + 风控**（OrderIntent/Fill/AccountSnapshot 三凭证 · 限额与急停 · P0/P1/P2 已交付，P3/P4/P6 地基已交付） | `.agents/docs/策略层契约.md` + `scripts\v2\策略契约\`（`契约校验.py --self-test` **50 例**（含 decisions 列白名单：`stop_loss` 这类引擎不读的列必红），判据 = 门禁「策略契约」域） |
+| **策略层契约 + 风控**（OrderIntent/Fill/AccountSnapshot 三凭证 · 限额与急停 · P0/P1/P2 已交付，P3/P4/P6 地基已交付） | `.agents/docs/策略层契约.md` + `scripts\v2\策略契约\`（`契约校验.py --self-test` **51 例**（含 decisions 列白名单：`stop_loss` 这类引擎不读的列必红），判据 = 门禁「策略契约」域） |
 | **★ 交易口径统一（唯一术语正本）**（杠杆整数只管保证金 / 敞口=Σ名义÷净值 / 保证金占用=Σ保证金÷净值） | `.agents/docs/交易口径统一.md` |
 | **对拍验收**（改动配可证伪的对拍 / 四种形式判据 / 留痕与例外登记） | `.agents/docs/对拍规范.md` |
 | 备份 / 灾备 / 快照 / 恢复演练 / 保留与删除窗口 | `.agents/docs/备份体系.md` |
@@ -116,7 +116,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 - **加密 `ducklake_crypto_v2`**（独立成域，不与 A 股混合；🔴 2026-10-28 P4 已切库：键仍 `crypto`、目录 = v2，旧库改名 `_old_ducklake_crypto_20261028` **只读保留**（读取须 `OVERRIDE_DATA_PATH true`）；目录名唯一来源 = `路径.py::lake_dir()`）：**11 张表** = `kline` / `funding` / `open_interest` /
   `long_short` / `taker_ratio` / `symbol_meta` / `import_log` / `fingerprint_log` / `metrics_5m` / **`daily_universe`** / **`funding_effective`**；**6 张事实表（kline + 5）各带 `src`/`rebuildable`/`is_gap`/`src_diff`**（口径 = 台账，见 docs）；
   落地 = `scripts\v2\落地\加密日更.py`（原始层）+ `加密事实层.py`（事实层 + 台账）+ `加密重建.py`（业务层 v2）—— **七步入库顺序见技能 `crypto-cli`，漏 ②`--plan`/④`--emit-day-source` 会被拒写**；
-  查询 = `md_tools crypto status|query|overview`（**水位按逐标的覆盖率分位报**：`新鲜/总` + `中位落后(h)` + `p90`，不用全库 `max(ts)`；并打印**当前指向哪个库**）；质检 = `加密质检.py`（**C0~C17**：C15b = 事实层↔业务层内容一致 / C16 = 逐日逐档标的覆盖率 / C17 = magic 目标↔持仓；C15b 仅 `--full`）；`md_tools status` 的 `crypto` 行（**只报不判**）。
+  查询 = `md_tools crypto status|query|overview`（**水位按逐标的覆盖率分位报**：`新鲜/总` + `中位落后(h)` + `p90`，不用全库 `max(ts)`；并打印**当前指向哪个库**）；质检 = `加密质检.py`（**C0~C19，35 个 ID**：C15b = 事实层↔业务层内容一致 / C16 = 逐日逐档标的覆盖率 / C17 = magic 目标↔持仓；C15b 仅 `--full`）；`md_tools status` 的 `crypto` 行（**只报不判**）。
   🔴 **节奏（2026-10-31 老板令，**覆盖** 2026-10-20 的"每小时只落原始层"）：加密日更 = **每天一次、集中批处理** —— `--phase cryptobatch` 十步（十步清单 → 技能 `crypto-cli`）；
   🔴 **载体（2026-11-03 改造，`REQ-20261103-07` 已 closed；**取代** 11-02「Windows 任务」口径）**：数据日更 = **DSH 原生插件** `apps\dsh_data_daily\`（独立调度器+仪表盘）；唯一真相 = 其 `tasks.json`：`crypto-batch`（cron `15 8 * * *`、enabled、`catchUp=once`）跑 `--phase cryptobatch` + `crypto-retry-1115`/`crypto-retry-1515`（11:15/15:15 带闸重试）+ `crypto-online-c8`（周日 03:00）。🔴 **`A-data *` Windows 任务全 Disabled 是预期状态、不许重建**（会与插件双跑抢 crypto 写锁）。判据 = `--self-test` ⑬b'。
   旧口径（每小时 c1 只取 2 档）**已废**（覆盖率靠运气）。旧 `--phase cryptonight`（n0~n4）保留作**手动补跑/夜间兜底**；判据 = `--self-test` ⑬b/⑬i（批处理十步齐备 + 日=UTC 昨天）。
@@ -153,7 +153,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 
 > 📚 **各域完整演进史（历次审查逐条 / 策略结论数字 / 源侧踩坑细节 / 性能基线）→ `.agents/docs/域演进与审查记录.md`**；
 > **每条子命令的用法与踩坑 → `.agents/docs/md_tools子命令速查.md`**；
-> **应用层 apps（`live` / **`live_crypto`** / **`dsh_adata_console`** / `dsh_data_daily` / `dsh_modes_preset`）→ `apps/README.md`**。
+> **应用层 apps（9：live / live_core / live_crypto / strategy / strategy_rs / sim_train_rs / dsh_adata_console / dsh_data_daily / dsh_modes_preset）→ `apps/README.md`**。
 
 **配套整仓快照备份** `G:\A-data_snapshots\`（`md_tools backup snapshot|list|prune|verify|restore|anchor|auto|hook`）：
 硬链接去重 + 时间桶保留 + 空间守卫；🔴 **业务层 9 个 `ducklake*` 不进任何档**（2026-10-17 老板令，
@@ -163,7 +163,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 `cmd_auto` 有**策略下限**（`--min-interval` 只能更保守、`ADATA_BACKUP_MIN_INTERVAL_FLOOR=0` 可关）·
 手动"立刻打一份"用 `backup snapshot`（不受节流）· 删除改成周末夜间一次性窗口**；
 代价 = **RPO 从 8h 变 24h**（老板已知并拍板）；改 1440 的实测依据与残骸清理过程 → `.agents/docs/备份体系.md`。
-判据 = 门禁「备份域」`scripts\v2\质检\备份体检.py`（**B1~B8 + B10 + B11，无 B9**；34 例自检）。口径正本 → `.agents/docs/备份体系.md`。
+判据 = 门禁「备份域」`scripts\v2\质检\备份体检.py`（**B1~B8 + B10 + B11，无 B9**；61 例自检）。口径正本 → `.agents/docs/备份体系.md`。
 ⚠️ 恢复演练 PASS 过（读数 → `.agents\docs\域演进与审查记录.md`），但**尚未按"在役 9 lake"形态重跑**（现行形态 = 业务层 EXCLUDE + 恢复走「回拷 + 重建」；见 备份体系 §9.1）。
 
 > **v1 冻结层已于 2026-09-22 退役删除**；现行只有 v2 一层，下文路径与配方均为 v2（旧 v1 路径引用已失效）。
@@ -305,9 +305,9 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 ### Rust 引擎（`scripts\md_tools\`）
 
 - 判据：长期重复运行的计算/写入 → Rust，单二进制制品模式，日更运维永不触发编译。
-- 高频子命令：`status`（全链路新鲜度）· `build-biz` / `build-ind` / `派生频率落地` · `lake-maintain`（日更收尾）·
-  `backup`（快照/恢复/锚点/auto/hook）· `alpha`（因子）· `crypto`（加密只读面板）· `kb`（知识库 + 投研台）·
-  `strategy pool`（股票池）· `strategy backtest`（回测门面）。全部支持 `--json`（envelope `schema=1` 走 stdout）
+- 高频子命令（12 条，全清单见 `CLI清单.md` §1）：`status` · `build-biz` / `build-ind` / `query-ind` · `lake-maintain` · `backup` · `alpha` · `crypto` · `kb` · `rep`。
+  ⚠️ `strategy pool|backtest` 是独立二进制 `strategy.exe`；`派生频率落地` 是 Python（`scripts\v2\落地\`）— 都不在 `md_tools` 里。
+  全部支持 `--json`（envelope `schema=1` 走 stdout）
   + 退出码 `0/1/2/3`（bad_args→2 / rejected·db_locked→1）；未知参数 fail fast；子命令级 `--help` 可用。
 - 🔴 **每条子命令的参数、语义与踩坑台账 → `.agents/docs/md_tools子命令速查.md`**（改动前必查，别凭印象传参）。
 - 四环（全部经 `build.py` 包装）：编辑环 `check`（0.5~0.8 秒）→ 验证环 `test --release`（**2026-10-19 实测全 target 484 例**）

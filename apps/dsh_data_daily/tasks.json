@@ -443,6 +443,38 @@
       ],
       "stdoutTailKiB": 512,
       "doc": "C8 在线抽样对拍（缺条的唯一判据）原先只能人手加 --online ⇒ 挂周度：每周日 03:00 跑一次全量加密质检 + 在线对拍（实测只多 20.6s）。probe 语义 = 只读+联网抽样，不写库；catchUp=skip（周任务不跨周补跑）。2026-11-10 lead 令（crypto-data-audit 实测 C8 PASS）"
+    },
+    {
+      "id": "crypto-meta-fresh",
+      "title": "加密元数据新鲜度（每周日 04:10）",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "10 4 * * 0"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\质检\\加密元数据新鲜度.py",
+          "--json"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 600,
+      "retries": 1,
+      "retryDelaySec": 120,
+      "catchUp": "skip",
+      "maxCatchUpMinutes": 240,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 128,
+      "doc": "DEF-20261110-90：`质检\\加密元数据新鲜度.py`（mmr_tiers_binance / symbol_filters / leverage_brackets 的年龄与 tiers_env）原先只登记在 CLI注册表、**零载体**（判据写了没人跑）。回测每次自动消费这三份真值（apps/strategy/pipeline.py:1743），过期无重生成 ⇒ 挂周度：每周日 04:10 跑一次 --json（只读、秒级；≥90 天 WARN / ≥180 天 FAIL ⇒ rc=1 告警）。catchUp=skip（周任务不跨周补跑）"
     }
   ]
 }

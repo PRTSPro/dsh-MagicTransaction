@@ -34,6 +34,17 @@ import duckdb
 from .errors import BadArgs
 
 
+#: 🔴 **池命令的真入口提示**（DEF-20261110-16，2026-11-11）：池子 CLI 只在 **Rust 侧**
+#: 的 `strategy.exe pool <子命令>`（12 条），`python -m strategy pool …` **不存在**
+#: （实测 rc=2「未知命令 pool」）。此前 5 处用户可见文案把用户指向不存在的命令
+#: ⇒ 接手的人第一步就撞墙。这里收敛成**一个惰性函数**，别再手写第二份。
+#: ⚠️ 惰性（函数内 import）：`pipeline` 会 import 本模块 ⇒ 模块级 import 会成环。
+def _pool_cli() -> str:
+    """`<strategy.exe> pool` —— 只在**报错路径**调用（沿 pipeline 的同一常量，不在 PATH）。"""
+    from .pipeline import STRATEGY_EXE
+    return f"{STRATEGY_EXE} pool"
+
+
 # ---- 池库路径（元数据单一来源 = v2 共享层 lakedb；2026-09-29 DuckLake 化）----
 # 路径写两处必然有一处漏改，故只从 lakedb.LAKES["pools"] 取；顺带继承它的
 # ADATA_DB_MODE=legacy 回落开关（回滚一行）。_lakedb() 与 dblink 同构（不改 dblink）。
@@ -349,7 +360,7 @@ def _resolve_pool(name: str, start: str, end: str,
     if not os.path.exists(need):
         raise BadArgs(
             f"池库不存在（{mode} 形态）：{need}"
-            f" —— lake 形态先迁移/strategy pool init；回滚可设 ADATA_DB_MODE=legacy"
+            f" —— lake 形态先迁移/{_pool_cli()} init；回滚可设 ADATA_DB_MODE=legacy"
             f" 走旧库 {POOLS_LEGACY}")
     con = duckdb.connect()
     try:
@@ -361,7 +372,7 @@ def _resolve_pool(name: str, start: str, end: str,
             "SELECT kind, pit FROM pools WHERE name = ?", [name]
         ).fetchone()
         if row is None:
-            raise BadArgs(f"池不存在：{name}（strategy pool list 看清单）")
+            raise BadArgs(f"池不存在：{name}（{_pool_cli()} list 看清单）")
         pit = bool(row[1])
         win = ("WHERE pool = ? AND valid_from <= CAST(? AS DATE) "
                "AND COALESCE(valid_to, DATE '9999-12-31') >= CAST(? AS DATE) ")

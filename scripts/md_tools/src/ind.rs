@@ -345,7 +345,22 @@ fn fetch_sql(
 // ---- build-ind:物化(staging → 事务 CAST 入正式表 + ind_log 记账) ----
 
 /// 指标湖的**注册目录**（== `main.rs::LAKES["ind"]` 的 catalog 父目录）。
-pub(crate) const IND_LAKE_DIR: &str = "E:/A-data/ducklake_ind";
+///
+/// 🔴 2026-11-11（DEF-20261110-42）：原先写死 `E:/A-data/ducklake_ind`，绕过 `ADATA_LAKE_ROOT`
+/// 重定基（`main.rs::lake_spec_rt` 已按运行期重定基）⇒ 两侧行为相反。现在**运行期派生**，同源同口径。
+pub(crate) fn ind_lake_dir() -> String {
+    ind_lake_dir_from(&crate::paths::lake_root())
+}
+
+/// 纯函数（可单测）：给定 lake 根算指标湖目录（尾斜杠归一）。
+fn ind_lake_dir_from(lake_root: &str) -> String {
+    format!("{}/ducklake_ind", lake_root.trim_end_matches('/'))
+}
+
+/// 纯函数（可单测）：`--out` 是否就是注册目录（决定走注册表挂载还是异路径重建）。
+fn is_registered_ind_out(out_base: &str, lake_dir: &str) -> bool {
+    out_base == lake_dir
+}
 
 /// `--out` 校验（fail-closed）：只接受注册目录。
 ///
@@ -358,12 +373,13 @@ pub(crate) const IND_LAKE_DIR: &str = "E:/A-data/ducklake_ind";
 pub(crate) fn check_ind_out(out_db: &str) -> Result<(), String> {
     let norm = out_db.replace('\\', "/");
     let norm = norm.trim_end_matches('/');
-    if norm == IND_LAKE_DIR {
+    if norm == ind_lake_dir() {
         return Ok(());
     }
     if out_db.ends_with(".duckdb") {
+        let lake_dir = ind_lake_dir();
         return Err(format!(
-            "bad_args: --out 现为 DuckLake 目录（注册目录 {IND_LAKE_DIR}），\
+            "bad_args: --out 现为 DuckLake 目录（注册目录 {lake_dir}），\
              不再是单体 .duckdb 文件：{out_db}"
         ));
     }
@@ -388,7 +404,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let mut warmup: usize = 900;
     // 2026-09-29 DuckLake 化：指标库 = ducklake_ind（catalog.db + parquet 数据目录）；
     // 旧 indicators.duckdb 保留作回滚（见 AGENTS.md 迁移节）
-    let mut out_db = String::from("E:/A-data/ducklake_ind");
+    let mut out_db = ind_lake_dir();
     let mut force = false;
     let mut dry = false;
     let mut as_json = false;
@@ -493,7 +509,7 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     // **手工 ATTACH 到 --out 指的目录**，写哪儿就报哪儿。
     let out_norm = out_db.replace('\\', "/");
     let out_base = out_norm.trim_end_matches('/').to_string();
-    if out_base == IND_LAKE_DIR {
+    if is_registered_ind_out(&out_base, &ind_lake_dir()) {
         crate::lake_attach(&conn, "ind", "ind", false)?;
     } else {
         let cat = format!("{out_base}/catalog.db");
@@ -509,7 +525,8 @@ pub fn cmd_build_ind(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             [],
         )?;
         out(&format!(
-            "[out] 异路径重建：物化到 {out_base}（不碰生产 {IND_LAKE_DIR}）"
+            "[out] 异路径重建：物化到 {out_base}（不碰生产 {}）",
+            ind_lake_dir()
         ));
     }
     conn.execute("USE ind", [])?;
@@ -1045,5 +1062,20 @@ mod tests {
         assert!(e.contains("不再是单体 .duckdb"), "{e}");
         // 空串拒
         assert!(check_ind_out("").is_err());
+    }
+
+    /// DEF-20261110-42：注册目录必须跟 `ADATA_LAKE_ROOT` 重定基（负例：写死 E: 的实现会红）
+    #[test]
+    fn ind_lake_dir_follows_lake_root() {
+        assert_eq!(ind_lake_dir_from("E:/A-data"), "E:/A-data/ducklake_ind");
+        assert_eq!(ind_lake_dir_from("/data/lakes/"), "/data/lakes/ducklake_ind");
+        assert!(is_registered_ind_out(
+            "/data/lakes/ducklake_ind",
+            &ind_lake_dir_from("/data/lakes")
+        ));
+        assert!(!is_registered_ind_out(
+            "E:/A-data/ducklake_ind",
+            &ind_lake_dir_from("/data/lakes")
+        ));
     }
 }

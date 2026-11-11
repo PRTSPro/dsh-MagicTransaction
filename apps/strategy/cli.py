@@ -34,7 +34,7 @@ SCHEMA = 1
 #: 本文件 USAGE / `scripts\v2\CLI注册表.py`（= CLI清单.md 的生成源）/ `.agents\docs\回测产物规范.md`。
 ROLLING_IS_LABEL_ONLY = True
 
-USAGE = r"""\
+USAGE = r"""
 strategy —— A-data 策略层 CLI（阶段 5：研发循环）
 
 ⚠ 运行位置：须在 E:\A-data\apps 目录下执行（或设 PYTHONPATH=E:\A-data\apps），
@@ -59,6 +59,7 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
                               [--max-positions N]
                               [--manage-state-mode trial|prev]   # A股/ETF 的 manage 参考态
                               [--manage-once]                    # 单轮 manage（只跑真实本金两遍）
+                              [--account-loop [--account-loop-segments 4]]   # P3 段间编排（A股/ETF）
                               [--keep-hold]                      # 两遍产物保留 hold 行（方案A/对拍用；缺省关）
                               [--crypto-anchor trial|prev]      # 加密/期货 的 manage 锚点
                               [--mode full|rolling|signal]      # ⚠ rolling 只是**目录标签**
@@ -77,6 +78,13 @@ strategy —— A-data 策略层 CLI（阶段 5：研发循环）
       `--manage-once`（DEF-20261023-04 ②）：单轮 manage —— 只跑真实本金的两遍、跳过 converge
       迭代（止损/止盈类"纯减仓"manage 用；`target_*/reduce` 这类**状态反馈型原语**在单轮模式下
       会 rc=2 拒跑，因为它们要的参考态只有多轮才收敛得出）。
+      🔴 `--account-loop`（DEF-20261111-04，2026-11-11）：**P3 段间编排**的正式入口 ——
+      把长区间切成 `--account-loop-segments N`（缺省 4）段，段间用**真实账户快照**
+      （`--resume-from` / `--emit-account`）推进，策略每段都看到真账户，而不是
+      "幻想试跑态 + 冻结参考态"那套开环近似。只支持 A 股/ETF（加密/期货无账户续跑，
+      传了 rc=2 并指名）。修复前这个开关只能靠未文档化的
+      `loop step --payload '{"account_loop":true,…}'` 旁路触达 —— "能跑但没人知道怎么跑"。
+      ⚠️ 带 `--account-loop` 的 run 与两遍路径的读数**不是同一个口径**，别混比。
       缺省即文档五件套（next_open/close/3/1e5/converge=4）；未显式指定的项在 --json 的
       `cli_defaulted` 里回报。manage 策略要的 ind 快照由管线自建，调用侧无需准备。
       🔴 `--converge-tol T`（DEF-20261022-19，2026-10-27）：**收敛判据的容差**，缺省 0 =
@@ -1273,7 +1281,7 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
             given.add(k)
             i += 2
         elif k in ("--defer-max", "--capital", "--converge", "--max-positions",
-                   "--sizing-ref-rounds", "--converge-tol"):
+                   "--sizing-ref-rounds", "--converge-tol", "--account-loop-segments"):
             try:
                 nums[k] = float(_get(args, k, i))
             except ValueError:
@@ -1293,6 +1301,11 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
             i += 1
         elif k == "--manage-once":
             # DEF-20261023-04 ②：单轮 manage 模式（只跑真实本金的两遍、跳过收敛迭代）
+            given.add(k)
+            i += 1
+        elif k == "--account-loop":
+            # DEF-20261111-04：P3 段间编排的**正式开关**（此前只能靠 `loop step --payload`
+            # 旁路触达）。缺省关 ⇒ 走既有两遍路径，行为逐位不变。
             given.add(k)
             i += 1
         elif k == "--keep-hold":
@@ -1431,6 +1444,22 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         "capital": capital, "converge": converge, "mode": mode,
     }
     pl["sizing_ref_rounds"] = _sr_rounds
+    # 🔴 **P3 段间编排的正式入口**（DEF-20261111-04，2026-11-11）：修复前 `account_loop`
+    # 只有 `pipeline.py` 的 `pl.get("account_loop")` 一个判据，而 `cli._backtest` 的 30 余个
+    # `pl[...]` 里**没有它** ⇒ 唯一触达路径是未文档化的 `loop step --payload
+    # '{"strategy":…,"bars":…,"account_loop":true}'`（属偶然旁路，`--help`/CLI清单/技能都没写）。
+    # 现口径：`--account-loop` 显式 opt-in（缺省关 ⇒ 既有两遍路径逐位不变）；
+    # 段数 `--account-loop-segments N`（缺省 4，与 pipeline 的 `pl.get(...,4)` 同源）。
+    _al_seg = int(nums.get("--account-loop-segments", 4.0))
+    if _al_seg < 1:
+        raise BadArgs(f"--account-loop-segments 须 ≥1，得到 {_al_seg}")
+    if "--account-loop" in given or "--account-loop-segments" in given:
+        # 给了段数但没开开关 = "以为开了"⇒ fail-closed（不许静默无效，DEF-20261026-07 同纪律）
+        if "--account-loop" not in given:
+            raise BadArgs("--account-loop-segments 须与 --account-loop 一起用"
+                          "（只给段数不会打开段间编排）")
+        pl["account_loop"] = True
+        pl["account_loop_segments"] = _al_seg
     if start:
         pl["start"] = start
     if end:
@@ -1654,6 +1683,21 @@ def _backtest(args: list[str], cmd: str, as_json: bool) -> int:
         # —— 而文档与 AGENTS.md 明确要求"跨 run 比年化前先看这三个字段"。
         # ⇒ 与"不静默降级"同源：口径字段在**任何**消费路径上都拿得到。
         "crypto": res.get("crypto"),
+        # 🔴 **期货块同样必须进机器接口**（DEF-20261110-60 暴露）：pipeline 早就透传
+        # `fut`（成本 + `unmodeled`，F-3 修的），但 CLI 这份白名单字典**漏了它** ⇒
+        # `--json` 消费方拿不到 `fut.unmodeled`（"产物里有、CLI 拿不到"第二次踩）。
+        "fut": res.get("fut"),
+        # 维持保证金档位表的**环境与 caveat**（DEF-20261110-81）：`testnet` ⇒ 档位可能≠live，
+        # 消费侧不必翻 `scripts\v2\元数据\crypto\mmr_tiers_binance.json` 的 `_meta` 了。
+        "maint_tiers_env": res.get("maint_tiers_env"),
+        # **未建模清单**（DEF-20261110-59，2026-11-11）：A股/ETF 从无到有（期货/加密各有
+        # 自己的 `fut` / `crypto.costs` 块）。这份 `data` 是 **CLI 侧的白名单字典** ——
+        # 不透传 = 引擎/pipeline 报了也拿不到（与上面 `crypto` 同一个坑：口径字段必须在
+        # **任何**消费路径上都拿得到）。
+        "unmodeled": res.get("unmodeled"),
+        # 未建模滑点暴露度（DEF-20261024-02）：与 metrics.json 的 `fill_slippage_exposure`
+        # 同源；此前 `--json` 没透传（同一类"产物有、CLI 拿不到"）。
+        "fill_slippage_exposure": res.get("fill_slippage_exposure"),
         "sizing_ref": sr_meta or res.get("sizing_ref"),
         "effective_params": res.get("effective_params"),
         "cli_defaulted": cli_defaulted,

@@ -29,6 +29,10 @@ r"""
     A7 注册表同构          lakedb.LAKES / main.rs::LakeSpec / backup.rs::LAKE_DIRS **三处都要有 ann**
                           （漏 backup.rs 最隐蔽：数据层锚点看不见公告库 ⇒ 不触发自动备份）
                           + A7b 用 release 二进制端到端确认（制品陈旧只记 WARN）
+    A8 PDF 归档覆盖率     `land\公告PDF归档.py`（深度解析源料层）**零载体** ⇒ 至少让"跑没跑"看得见：
+                          索引条数 / 状态分布 / 磁盘实存份数 / 近 30 天公告的归档覆盖率。
+                          **只报不判**（存储按季滚动 ⇒ 全库覆盖率天然低，硬判就是恒红假阳）；
+                          唯一软线 = 近 30 天一份都没归档 ⇒ WARN（工具已停跑）。DEF-20261110-86
 
 用法：
     python 公告质检.py                 # 全检（秒级）
@@ -41,6 +45,7 @@ import json
 import os
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
@@ -585,6 +590,53 @@ def a7_registry(con, rep: Report) -> None:
         rep.add("A7b", "二进制认 ann（端到端）", "SKIP", "release 二进制不存在")
 
 
+def a8_pdf_archive(con, rep: Report) -> None:
+    """**A8** 公告 PDF 归档覆盖率 —— **只报不判**（唯一软线：近 30 天一份都没归档 ⇒ WARN）。
+
+    🔴 2026-11-11（`DEF-20261110-86`）：`落地\\公告PDF归档.py` 是"深度解析源料层"
+    （审计意见 / 主营构成 / 预告数值区间的 PDF 原文），但**零载体** ——
+    不在 `日更机械.py` 的 step 表、不在 `apps\\dsh_data_daily\\tasks.json`、
+    `公告日更.py` 也不调它（它只内联 `fetch_pdf()` 抽正文）⇒ **跑没跑没有任何判据看得见**。
+    本仓同族病已复发多次（news 域静默 18 天 / 判据写了没人跑 ×4）。
+
+    为什么**不做成硬判据**：存储口径是**按季滚动**
+    （`--清理 --止 <上季末>` 删老文件、索引永久留、`status=purged`）⇒
+    "全库覆盖率"天然很低，拿它判红就是恒红假阳。能判的只有**近期**：
+    近 30 天公告里已有归档索引的条数 + 索引状态分布 + 磁盘实存份数。
+    （载体处置见缺陷单：手工/批处理工具，不挂日更链；本判据只负责"跑没跑看得见"。）
+    """
+    disk = Path(r"E:\A-data\ann_pdf")
+    n_disk = sum(1 for _ in disk.rglob("*.PDF")) if disk.is_dir() else 0
+    try:
+        n_idx = int(q1(con, "SELECT count(*) FROM fin.ann_pdf_files")[0] or 0)
+        by_st = {str(k): int(v) for k, v in con.execute(
+            "SELECT status, count(*) FROM fin.ann_pdf_files GROUP BY 1").fetchall()}
+        _d0 = (date.today() - timedelta(days=30)).strftime("%Y%m%d")
+        n_m, n_p = q1(con, """
+            SELECT count(DISTINCT m.ann_id), count(DISTINCT p.ann_id)
+            FROM ann.ann_master m
+            LEFT JOIN fin.ann_pdf_files p ON p.ann_id = m.ann_id
+            WHERE replace(CAST(m.ann_date AS VARCHAR), '-', '') >= ?""", [_d0])
+        n_m, n_p = int(n_m or 0), int(n_p or 0)
+    except Exception as e:                                        # noqa: BLE001
+        rep.add("A8", "公告 PDF 归档覆盖率（只报）", "WARN",
+                f"索引表 `fin.ann_pdf_files` 读不到（{type(e).__name__}: {str(e).splitlines()[0][:60]}）"
+                f"｜磁盘 `{disk}` 实存 {n_disk:,} 份 ⇒ 工具可能从未跑过（载体见 DEF-20261110-86）")
+        return
+    cover = (n_p / n_m) if n_m else 0.0
+    detail = (f"索引 {n_idx:,} 条（{by_st}）｜磁盘实存 {n_disk:,} 份｜"
+              f"近 30 天公告 {n_m:,} 条里已归档 {n_p:,}（{cover:.1%}）"
+              f"｜存储口径 = 按季滚动（purged 是设计，不是缺口）")
+    if not n_idx:
+        rep.add("A8", "公告 PDF 归档覆盖率（只报）", "WARN",
+                detail + " ⇒ 索引表为空：工具一次都没跑过")
+    elif n_m and not n_p:
+        rep.add("A8", "公告 PDF 归档覆盖率（只报）", "WARN",
+                detail + " ⇒ 近 30 天一份都没归档：工具已停跑（载体 = 手工/批处理，见单）")
+    else:
+        rep.add("A8", "公告 PDF 归档覆盖率（只报）", "PASS", detail)
+
+
 # ---------------------------------------------------------------- 离线判据自证
 def _self_test() -> int:
     """A3 的**能变红**回归（DEF-20261026-24）。内存 DuckDB + 临时账本，不连 lake、不联网、秒级。
@@ -803,6 +855,7 @@ def main(argv: list) -> int:
     a5_derivation(con, rep)
     a6_baseline(con, rep)
     a7_registry(con, rep)
+    a8_pdf_archive(con, rep)          # DEF-20261110-86：零载体工具至少"跑没跑"看得见
     con.close()
     return emit(as_json, rep, t0)
 

@@ -1228,7 +1228,10 @@ def main(argv: list[str] | None = None) -> int:
                         reconcile_on=not a.no_reconcile)
     except RuntimeError as e:                    # guard_profile 等 fail-closed
         if a.json:
-            print(json.dumps({"schema": 1, "ok": False,
+            # 🔴 `command` 必在（DEF-20261110-71，2026-11-11）：冻结清单 §1.A 的顶层形态 =
+            # `{schema, ok, command, data}`；三个顶层 --json 出口此前**一个都没有**
+            # `command` ⇒ 通用解析器按命令名聚合时这条归不了类（错误分支也一样要能归）。
+            print(json.dumps({"schema": 1, "ok": False, "command": "live_crypto intraday",
                               "error": {"code": "REJECTED", "message": str(e)}},
                              ensure_ascii=False))
         else:
@@ -1236,7 +1239,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except Exception as e:                                        # noqa: BLE001
         if a.json:
-            print(json.dumps({"schema": 1, "ok": False,
+            print(json.dumps({"schema": 1, "ok": False, "command": "live_crypto intraday",
                               "error": {"code": "error",
                                         "message": f"{type(e).__name__}: {e}"}},
                              ensure_ascii=False))
@@ -1244,7 +1247,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[error] {type(e).__name__}: {e}", file=sys.stderr)
         return 3
     if a.json:
-        print(json.dumps({"schema": 1, **res}, ensure_ascii=False, default=str))
+        # 成功分支：`res` 是**自有键集**（含 strategy/interval/bars/account/…），不能再塞进
+        # `data` 子对象（会破存量消费者）。这里只**补一个 `command` 键**（不缺、不覆盖）：
+        # `{**res, "command": ...}` —— 若 `res` 自带同名键则以本处为准（命令名是产物常量）。
+        print(json.dumps({**res, "command": "live_crypto intraday"},
+                         ensure_ascii=False, default=str))
         return 0 if res.get("ok", True) else 1
     if res.get("skipped"):
         print(f"[skip] {res.get('reason')}")

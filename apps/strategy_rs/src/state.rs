@@ -130,12 +130,107 @@ pub fn emit(
         .map_err(|e| format!("error: 导出 {name}.parquet 失败: {e}"))?;
     }
 
+    // 🔴 **写后读回核对**（DEF-20261110-61，2026-11-11）：`COPY … TO` 返回 `Ok` 只代表
+    // **语句执行成功**，不代表文件里的列契约与行数与内存账本一致（磁盘满 / 部分 flush /
+    // 目标路径被换成只读都会静默少写）。三件套是 **manage 的输入**（两遍路径 + paper 逐日
+    // 续跑），写出残缺而 `StateInfo` 仍报内存计数 ⇒ 下游读数对不上且无人报错。
+    // 纪律正本 = AGENTS.md 已知陷阱 #5「写库路径不能只信返回值」；
+    // 实现样板 = `state_fut.rs::emit` 的同一套 DESCRIBE + count(*) 核对。
+    for (name, cols, n_want) in [
+        (
+            "trades",
+            &[
+                "decision_time",
+                "ts_code",
+                "time",
+                "date",
+                "side",
+                "qty",
+                "price",
+                "gross",
+                "fee",
+                "pnl",
+                "defers",
+                "note",
+            ][..],
+            trades.len(),
+        ),
+        (
+            "positions",
+            &[
+                "ts_code",
+                "time",
+                "date",
+                "qty",
+                "entry_price",
+                "entry_date",
+                "close",
+            ][..],
+            pos_rows.len(),
+        ),
+        ("equity", &["date", "cash", "equity"][..], day_state.len()),
+    ] {
+        verify_parquet(
+            &std::path::Path::new(dir).join(format!("{name}.parquet")),
+            name,
+            cols,
+            n_want,
+        )?;
+    }
+
     Ok(StateInfo {
         dir: dir.to_string(),
         trades: trades.len(),
         positions: pos_rows.len(),
         equity_days: day_state.len(),
     })
+}
+
+/// 三件套**写后读回**（DEF-20261110-61）：用**另一个连接**把刚写出的 parquet 读回来，
+/// 逐列核对列契约、再核 `count(*)` 与内存账本行数。
+///
+/// - 路径先按 SQL 字面量转义（`\` → `/`、`'` → `''`）；
+/// - 任一不符即 `Err`（fail-closed）—— 宁可让 `--emit-state` 整轮失败，也不让下游
+///   `manage` 读到缺行的持仓/权益；
+/// - `pub(crate)`：`state_crypto.rs` 复用同一实现（防止两份核对逻辑漂移）。
+pub(crate) fn verify_parquet(
+    path: &std::path::Path,
+    name: &str,
+    cols: &[&str],
+    n_want: usize,
+) -> Result<(), String> {
+    let con = Connection::open_in_memory()
+        .map_err(|e| format!("error: 读回 {name}.parquet 时开库失败: {e}"))?;
+    let lit = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('\'', "''");
+    let cols_got: Vec<String> = con
+        .prepare(&format!("DESCRIBE SELECT * FROM read_parquet('{lit}')"))
+        .map_err(|e| format!("error: 读回 {name}.parquet 失败（列契约）: {e}"))?
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("error: 读回 {name}.parquet 失败（列契约）: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("error: 读回 {name}.parquet 失败（列契约）: {e}"))?;
+    if cols_got.len() != cols.len() || cols_got.iter().zip(cols).any(|(a, b)| a != b) {
+        return Err(format!(
+            "error: {name}.parquet 列契约不符 —— 期望 {cols:?}，实得 {cols_got:?}"
+        ));
+    }
+    let n_got: i64 = con
+        .query_row(
+            &format!("SELECT count(*) FROM read_parquet('{lit}')"),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("error: 读回 {name}.parquet 失败（行数）: {e}"))?;
+    if n_got as usize != n_want {
+        return Err(format!(
+            "error: {name}.parquet 行数不符 —— 内存账本 {n_want} 行，文件实得 {n_got} 行\
+             （写入不完整，fail-closed）"
+        ));
+    }
+    Ok(())
 }
 
 type PosRow = (String, String, String, i64, f64, String, f64);
@@ -248,4 +343,70 @@ fn build_positions(
     // 确定性输出序：时间 → 代码
     out.sort_by(|a, b| (a.1.as_str(), a.0.as_str()).cmp(&(b.1.as_str(), b.0.as_str())));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ashare_state_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// **正例**：三件套落盘后能读回且列契约/行数一致（走的就是新增的 `verify_parquet`）。
+    ///
+    /// 空成交 ⇒ trades/positions 都是 0 行文件 —— 这正好覆盖「0 行 parquet 也要能
+    /// 读回并通过」这条（`COPY` 对 0 行仍写 schema，`count(*)`=0 与内存账本相等）。
+    #[test]
+    fn emit_writes_three_parquet_and_reads_them_back() {
+        let dir = tmp_dir("ok");
+        let info = emit(
+            &HashMap::new(),
+            &[],
+            &[("2026-10-13".to_string(), 100000.0, 100000.0)],
+            &[],
+            dir.to_str().unwrap(),
+            &[],
+        )
+        .expect("emit 应成功");
+        assert_eq!((info.trades, info.positions, info.equity_days), (0, 0, 1));
+        for name in ["trades", "positions", "equity"] {
+            assert!(
+                dir.join(format!("{name}.parquet")).exists(),
+                "{name}.parquet 必须落盘"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **负例（这条就是「读回不是摆设」的回归，DEF-20261110-61 §6）**：
+    /// 行数不符 / 列契约不符必须 `Err` —— 若把 `verify_parquet` 退化成 `Ok(())`，
+    /// 本用例立刻红。
+    #[test]
+    fn verify_parquet_rejects_row_and_column_mismatch() {
+        let dir = tmp_dir("bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.parquet");
+        let con = Connection::open_in_memory().unwrap();
+        con.execute(
+            &format!(
+                "COPY (SELECT 'a' AS x) TO '{}' (FORMAT PARQUET)",
+                p.to_string_lossy().replace('\\', "/")
+            ),
+            [],
+        )
+        .unwrap();
+        assert!(verify_parquet(&p, "t", &["x"], 1).is_ok(), "对得上必须过");
+        assert!(
+            verify_parquet(&p, "t", &["x"], 2).is_err(),
+            "行数不符必须判红（写一半就返回 Ok 是病灶）"
+        );
+        assert!(
+            verify_parquet(&p, "t", &["x", "y"], 1).is_err(),
+            "列契约不符必须判红"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -11,6 +11,9 @@ r"""
 
 检查项（默认全离线；`--online` 才打网络）：
 
+    C0 判据自检              **恒跑**（不靠旗标）：把 C3/C4/C7/C9/C10/C11/C18e 等判据在**内存夹具**上
+                             当场各造一次"该红"的样本 ⇒ 任一条判据失灵立刻在这里红
+                             （本仓栽过 4 次「`--self-test` 写了没人带旗标跑」⇒ 判据退化而门禁全绿）
     C1 表齐备与非空          `c1_tables` 的 `want` = **11 张表**（kline/funding/open_interest/long_short/
                              taker_ratio/symbol_meta/import_log/fingerprint_log + **metrics_5m /
                              daily_universe / funding_effective**）都在且**非空**。
@@ -108,6 +111,16 @@ r"""
                                  不等**只允许** `day_source.conflict_kind ∈ {raw_fuller, raw_only}`
                                  且差值 == `source_conflicts.json` 的 delta；其余不等 ⇒ FAIL 并点名
                                  （dataset/freq/day/事实层/业务层/差）。
+    C15b 事实层↔业务层**内容**一致（**仅 `--full`**，2026-11-10 加）：上一条 C15 硬档只比**行数**，
+                                 行数相同而内容被换掉照样绿 ⇒ 本条按 (dataset,freq,day) 比**内容摘要**
+                                 （`_meta.sha256` ↔ 业务层重算），不等 ⇒ FAIL 点名。实测 +86s。
+    C16 逐日逐档标的覆盖率（近 7 天，2026-10-29 加）：参考基数 = `symbol_meta` 里 `status='TRADING'`
+                                 的可交易标的；逐 (数据集×档, 日) 要求覆盖 ≥ 90% 基数
+                                 ⇒ 抓"某天只落了少数标的"（DEF-20261029-05）。**不判新鲜度**（C7 管）。
+    C17 magic 目标↔持仓一致   （2026-11-04 加）读 `ADATA_STATE_DIR` / `LIVE_DATA` 下的
+                                 `magic_rounds.jsonl` 与 `magic_last_bar`，核"引擎声称的目标持仓"与
+                                 "实际持仓台账"一致；本地无 state ⇒ SKIP 并明说"不适用（不是通过）"
+                                 （magic 引擎跑在远端容器 ⇒ 本地恒 SKIP，见 DEF-20261111-05）。
 
 用法：
     python 加密质检.py                 # 离线全检（秒级；含 C1~C15；C15 为**轻档**）

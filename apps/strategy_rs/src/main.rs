@@ -2335,6 +2335,11 @@ fn run_backtest_domains(
         "trades": trades_json,
         "rejects": rejects_json,
         "equity": equity_json,
+        // **未建模清单**（DEF-20261110-59，2026-11-11）：顶层数组，逐条写清"为什么"未建模。
+        // 与 `fut.unmodeled` / `crypto.costs.unmodeled` 同一条纪律（口径近似必须显式回显），
+        // 但三域清单**语义不同、不许互相抄**（正本说明见 `engine::unmodeled`）。
+        // 只加键、不改既有键 ⇒ 旧消费者行为不变；`reports.py` 会落进 metrics.json/report.md。
+        "unmodeled": engine::unmodeled(&cfg),
     }))
 }
 

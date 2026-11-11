@@ -102,12 +102,17 @@ plugin_manager action=remove_bundle target=@local/dsh-adata-console
 
 ## 怎么验（不装浏览器也能验）
 
+**验法 A：仓内静态自检（不依赖任何工作区脚本，推荐先跑）**
+
 ```powershell
-cd E:\A-data\工作区\仪表台P0_20261105
-node _selftest.mjs crypto_bear_rally_fade_4h   # Host 路由/曲线/栅栏（自带临时服务）
-node _c5_cold.mjs                              # 冷启动进度
-node _c5_timing.mjs                            # 首屏计时
-node _rendertest.mjs crypto_bear_rally_fade_4h # Client 半：tab 注册 + 真渲染（打活着的 DSH）
-python _c2_c3.py                               # 与 CLI / CSV 逐值对拍
-python _zero_write.py diff                     # 零写入对拍
+cd E:\A-data\apps\dsh_adata_console
+node --check index.js; node --check engine.js; node --check ui\index.js; node --check ui\client.js
+python -c "import json;[json.load(open(p,encoding='utf-8')) for p in ('package.json','ui/package.json','locale/zh.json','locale/en.json','ui/locale/zh.json','ui/locale/en.json')];print('json ok')"
 ```
+
+**验法 B：活体渲染（需要装好的 DSH + 浏览器）**：打开仪表台 →「策略研发」页能列出 `报告\回测` 的 run、点开有曲线与指标；这是 Client 半真渲染的判据。
+
+**验法 C：历史工作区脚本（P0 期一次性资产，不随 app 打包、可整体清理）**：
+`E:\A-data\工作区\仪表台P0_20261105\` 下有 `_selftest.mjs` / `_c5_cold.mjs` / `_c5_timing.mjs` / `_rendertest.mjs` / `_c2_c3.py` / `_zero_write.py` 等。
+运行前提：`node` 可用；`_rendertest.mjs` 需**活着的 DSH**（它打真实服务）；夹具服务由 `_fixture_server.mjs` 起。
+这些文件按「需要第二次运行吗？」判据属过程资产 —— **删掉不会让 app 失效**；要长期保留须先迁成正式资产（DEF-20261110-35）。

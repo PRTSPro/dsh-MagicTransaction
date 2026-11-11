@@ -69,7 +69,7 @@
 3. **web profile `cordis.patch.yml`**：恢复 `fs-observation-policy`（变严）；已有 `websocketCompression: none`。
 4. **文档/技能同步**：`.agents/docs/投资系统总纲.md` §6、技能 `mode-preset`（含 references 血缘）、
    `log-cli` 回看模块、`apps/README.md`、`AGENTS.md` 索引、`.agents/prompts/` 两份任务书、`.agents/docs/日更编排.md`。
-5. **顺手修正**：`apps/dsh_data_daily/tasks.json` 实际 **13 条**（文档原写 12，补 `crypto-online-c8` 周日 03:00）；
+5. **顺手修正**：`apps/dsh_data_daily/tasks.json` 实际 **14 条**（文档原写 12，补 `crypto-online-c8` 周日 03:00；2026-11-11 再补 `crypto-meta-fresh` 周日 04:10，DEF-20261110-90）；
    `每日运维_1000.md` 里读 `cron` 字段的旧 bug 改为 `schedule`。
 
 ## 5. 新功能采纳建议（与 A-data 的结合）

@@ -56,7 +56,7 @@ r"""CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」
 判据联动（门禁）
 ================
 - **主检查**：`门禁.py::GATES`「CLI 契约」行（`--check --jobs 8 --check-doc`），**快档**（可离线）。
-- **自检**：同一脚本「CLI 契约（自检）」行（`--self-test`，**42 例**，临时目录真跑）。
+- **自检**：同一脚本「CLI 契约（自检）」行（`--self-test`，**48 例**，临时目录真跑）。
   ⚠️ 必须两行：`门禁可信度.py::G2` 抓「只跑自检/真判据从不执行」两头。
 
 用法
@@ -65,7 +65,7 @@ r"""CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」
     python scripts\v2\质检\CLI体检.py --check               # 门禁用短输出
     python scripts\v2\质检\CLI体检.py --static-only         # 只静态（秒级，不真起进程）
     python scripts\v2\质检\CLI体检.py --json                # envelope schema=1
-    python scripts\v2\质检\CLI体检.py --self-test           # 判据自证 42 例
+    python scripts\v2\质检\CLI体检.py --self-test           # 判据自证 48 例
     python scripts\v2\质检\CLI体检.py --write-doc           # 重写 .agents\docs\CLI清单.md
     python scripts\v2\质检\CLI体检.py --check-doc           # 只比对清单是否最新（不一致 rc=1）
     python scripts\v2\质检\CLI体检.py --list                # 打印 CLI 清单（就是清单正文）
@@ -1760,7 +1760,7 @@ def render_doc(j: dict) -> str:
         "## 0. 怎么调（Agent 最短路径）",
         "",
         "- **统一入口（首选）**：`%PY% scripts\\v2\\adata.py <域> <动词> [参数…]`"
-        "（`adata help` 列全部命令；`adata which <域> <动词>` 打印真实命令；"
+        "（`adata help` 列默认面（隐藏 `一次性`，`--all` 全列）；`adata which <域> <动词>` 打印真实命令；"
         "域/命令的唯一真相 = `scripts\\v2\\CLI注册表.py`，门禁「CLI 注册表」域判双向一致）",
         "- Python 脚本：`%PY% <路径> [--json] [--help]`（`%PY%` = `E:\\A-data\\.venv\\Scripts\\python.exe`）",
         "- Rust 二进制：`md_tools <子命令> [--json]`（制品 `scripts\\md_tools\\target\\release\\md_tools.exe`）",
@@ -2911,7 +2911,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="单次探测超时秒（默认 45；并发探测下重导入脚本会飘，见 W3）")
     ap.add_argument("--help-max-secs", type=float, default=HELP_MAX_SECS, dest="help_max",
                     help=f"--help 耗时告警线（默认 {HELP_MAX_SECS}s）")
-    ap.add_argument("--self-test", action="store_true", help="判据自证（42 例）")
+    ap.add_argument("--self-test", action="store_true", help="判据自证（48 例）")
     ap.add_argument("--write-doc", action="store_true", help="重写 CLI清单.md")
     ap.add_argument("--check-doc", action="store_true", help="只比对 CLI清单.md 是否最新")
     ap.add_argument("--list", action="store_true", help="打印 CLI 清单正文")

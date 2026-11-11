@@ -35,7 +35,7 @@ from typing import Any
 
 import pandas as pd
 
-from .managed import ManageResult, bars_time_type, merge, write_decisions
+from .managed import ManageResult, bars_time_type, merge, write_decisions, write_parquet_atomic
 
 
 def _run_exe(exe: str, bars: str, decisions: str, fill_mode: str, defer_max: int,
@@ -192,8 +192,13 @@ def run_paper(
                     .sort_values("date").reset_index(drop=True)
             else:
                 _c = _b.sort_values("date").reset_index(drop=True)
-            _c.to_parquet(eq_hist_p, index=False)
-            _c.to_parquet(_new_eq_p, index=False)
+            # 🔴 原子 + 读回（DEF-20261110-83，2026-11-11）：`equity_hist.parquet` 是
+            # **跨进程续跑**的状态载体（见文件头 account 目录结构），每天都覆盖写两次；
+            # 直写 `to_parquet` 中途抛错/磁盘满/进程被杀 ⇒ 半截 parquet，下一日 manage
+            # 拿残缺权益曲线算回撤，**没有任何一层会报错**。
+            # 正本 = `managed.write_parquet_atomic`（`.tmp` + 读回行数 + `os.replace`）。
+            write_parquet_atomic(_c, eq_hist_p)
+            write_parquet_atomic(_c, _new_eq_p)
         # ④ state 滚动：把本日 state 作为下一日 manage 的输入
         shutil.rmtree(state_dir, ignore_errors=True)
         shutil.copytree(new_state, state_dir)

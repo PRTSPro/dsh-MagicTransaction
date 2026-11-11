@@ -242,6 +242,78 @@ pub fn emit(
         .map_err(|e| format!("error: 导出 {name}.parquet 失败: {e}"))?;
     }
 
+    // 🔴 **写后读回核对**（DEF-20261110-61，2026-11-11）：与 A 股 `state.rs` 同一纪律
+    // （实现共用 `crate::state::verify_parquet`，防两份核对逻辑漂移）——
+    // `COPY … TO` 返回 Ok 不保证文件列契约/行数与内存账本一致；三件套是 `manage`
+    // 的输入，写出残缺而 `CryptoStateInfo` 仍报内存计数 ⇒ 静默腐烂。
+    // ⚠️ `leg` 列是**条件列**（契约 v8）：有腿才建，故期望列集随 `has_leg` 变化。
+    if has_leg {
+        crate::state::verify_parquet(
+            &std::path::Path::new(dir).join("trades.parquet"),
+            "trades",
+            &[
+                "decision_time",
+                "symbol",
+                "time",
+                "date",
+                "action",
+                "side",
+                "size",
+                "price",
+                "notional",
+                "fee",
+                "pnl",
+                "note",
+                "leg",
+            ],
+            trades.len(),
+        )?;
+    } else {
+        crate::state::verify_parquet(
+            &std::path::Path::new(dir).join("trades.parquet"),
+            "trades",
+            &[
+                "decision_time",
+                "symbol",
+                "time",
+                "date",
+                "action",
+                "side",
+                "size",
+                "price",
+                "notional",
+                "fee",
+                "pnl",
+                "note",
+            ],
+            trades.len(),
+        )?;
+    }
+    crate::state::verify_parquet(
+        &std::path::Path::new(dir).join("positions.parquet"),
+        "positions",
+        &[
+            "symbol",
+            "time",
+            "date",
+            "size",
+            "direction",
+            "entry_price",
+            "entry_time",
+            "leverage",
+            "margin",
+            "mark_price",
+            "unrealized",
+        ],
+        positions.len(),
+    )?;
+    crate::state::verify_parquet(
+        &std::path::Path::new(dir).join("equity.parquet"),
+        "equity",
+        &["date", "cash", "equity", "margin_used", "unrealized"],
+        days.len(),
+    )?;
+
     Ok(CryptoStateInfo {
         dir: dir.to_string(),
         trades: trades.len(),
@@ -763,5 +835,76 @@ mod tests {
             "环境变量只许在 state_max_rows_raw() 一处读取（单一解析点）"
         );
         assert!(THIS.contains("pub fn check_emit_scale("));
+    }
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("crypto_state_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn pos(sym: &str) -> PosSnap {
+        PosSnap {
+            symbol: sym.into(),
+            time: "2026-10-13 15:00:00".into(),
+            date: "2026-10-13".into(),
+            size: 1.0,
+            direction: 1,
+            entry_price: 100.0,
+            entry_time: "2026-10-01 00:00:00".into(),
+            leverage: 3.0,
+            margin: 33.33,
+            mark_price: 101.0,
+            unrealized: 1.0,
+        }
+    }
+
+    /// **正例**：三件套落盘后能读回，且**无腿** run 的 trades 列集恰好 12 列
+    /// （走新增的写后读回；`leg` 是条件列 —— 列集错一位就红）。
+    #[test]
+    fn emit_writes_three_parquet_and_reads_them_back() {
+        let dir = tmp_dir("ok");
+        let info = emit(
+            &[],
+            &[pos("BTCUSDT")],
+            &[DaySnap {
+                date: "2026-10-13".into(),
+                cash: 100000.0,
+                equity: 100100.0,
+                margin_used: 33.33,
+                unrealized: 1.0,
+            }],
+            dir.to_str().unwrap(),
+        )
+        .expect("emit 应成功");
+        assert_eq!((info.trades, info.positions, info.equity_days), (0, 1, 1));
+        for name in ["trades", "positions", "equity"] {
+            assert!(
+                dir.join(format!("{name}.parquet")).exists(),
+                "{name}.parquet 必须落盘"
+            );
+        }
+        // 无腿 ⇒ 12 列（13 列那条只在该 run 真出现过腿时成立）
+        crate::state::verify_parquet(
+            &dir.join("trades.parquet"),
+            "trades",
+            &[
+                "decision_time",
+                "symbol",
+                "time",
+                "date",
+                "action",
+                "side",
+                "size",
+                "price",
+                "notional",
+                "fee",
+                "pnl",
+                "note",
+            ],
+            0,
+        )
+        .expect("无腿 run 的 trades 必须是 12 列");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
