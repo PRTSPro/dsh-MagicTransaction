@@ -1702,6 +1702,18 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     # 显式登记：本路径**不用**兜底止损（老板令）。保留这一行是为了让读者/判据一眼看到"没有兜底"。
     out["protective_stops"] = {"enabled": False,
                                "why": "2026-11-11 老板令：不要兜底。策略止损单（stop_px）即唯一止损"}
+    # 🔴 **代码级断言**（lead 2026-11-11 补）：`ADATA_STOP_GUARD` 在本路径上**已失效**。
+    #    只写文档不够 —— 有人开了它、以为有兜底、实际没有，就是"以为是 A 实际是 B"。
+    #    这里每轮都判一次：开着就**出声**（进 warnings + 进产物字段），让判据/日志都能看见。
+    _sg = (os.environ.get("ADATA_STOP_GUARD") or "").strip().lower()
+    if _sg == "on":
+        _msg = ("ADATA_STOP_GUARD=on 但**本路径已不读该变量**：兜底止损（protective_stops.ensure）"
+                "已按老板 2026-11-11 令移除，止损只由策略 stop_px → STOP_MARKET(closePosition) 承担。"
+                "开这个开关不会提供任何兜底。")
+        out.setdefault("warnings", []).append(_msg)
+        out["protective_stops"]["stop_guard_ignored"] = True
+        out["protective_stops"]["stop_guard_env"] = _sg
+        print(f"[warn] {_msg}", file=sys.stderr)
 
     syms = sorted({*(p.get("symbol") for p in positions
                      if float(p.get("positionAmt") or 0) != 0),
