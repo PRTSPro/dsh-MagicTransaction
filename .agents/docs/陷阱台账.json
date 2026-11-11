@@ -3310,6 +3310,36 @@
    "judge": null,
    "review_due": "2027-03-11",
    "note": null
+  },
+  "4d3cd9e75511": {
+   "title": "🚨 **按\"错误码\"判成败，先确认码的类型** —— 币安 Algo 端点成功回 `{\"code\": \"200\"}`（**字符串**）（2026-11-11 testnet 实测）",
+   "line": 3340,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-11",
+   "note": null
+  },
+  "378c308041b7": {
+   "title": "交易所**已经撤掉了**，调用方却记\"撤单失败\" ⇒ 下一轮**再撤一次 / 再挂一张** ⇒",
+   "line": 3355,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-11",
+   "note": null
+  },
+  "70a77e4878a2": {
+   "title": "而且它会**自我掩盖**：日志里全是\"失败\"，人第一反应是去查网络/权限，不会想到\"成功码类型不对\"。",
+   "line": 3357,
+   "kind": "entry",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-11",
+   "note": null
   }
  }
 }
