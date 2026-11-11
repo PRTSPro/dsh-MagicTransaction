@@ -16,6 +16,9 @@ import os
 import sys
 import time
 
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[3] / "scripts" / "v2"))
+from lakedb import lake_attach  # noqa: E402
+
 import numpy as np
 import pandas as pd
 
@@ -257,10 +260,7 @@ def test_perf_single() -> None:
     try:
         # 2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)
         con = duckdb.connect()
-        con.execute("LOAD ducklake")
-        con.execute("LOAD sqlite")
-        con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
-                    "AS bizck (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
+        lake_attach(con, "biz", alias="bizck", ro=True)
         df = con.execute(
             "SELECT ts_code, trade_date AS time, open, high, low, close, vol, amount "
             "FROM bizck.day_adj WHERE ts_code='600519.SH' ORDER BY trade_date").df()
@@ -299,10 +299,7 @@ def test_perf_full_market() -> None:
         t0 = time.perf_counter()
         # 2026-09-28 起:业务层 = ducklake(minute_v2.duckdb 已退役)
         con = duckdb.connect()
-        con.execute("LOAD ducklake")
-        con.execute("LOAD sqlite")
-        con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
-                    "AS bizck (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
+        lake_attach(con, "biz", alias="bizck", ro=True)
         con.execute("PRAGMA memory_limit='4GB'")     # AGENTS.md 硬约束 8：测试脚本 4GB 级起步
         con.execute("PRAGMA threads=4")
         con.execute(f"PRAGMA temp_directory='{tmp}'")

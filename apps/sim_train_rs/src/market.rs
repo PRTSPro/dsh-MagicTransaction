@@ -4,8 +4,41 @@
 //! mirror\minute_v2.duckdb 镜像退役；只读语义由 ATTACH ... (READ_ONLY) 保证。
 use duckdb::Connection;
 
-const DUCKLAKE_ATTACH: &str = "ducklake:sqlite:E:/A-data/ducklake/catalog.db";
-const DUCKLAKE_DATA: &str = "E:/A-data/ducklake/data";
+/// 仓根（lake 的缺省根）：与 `scripts\md_tools\src\paths.rs::ROOT` 逐字一致。
+///
+/// 🔴 DEF-20261110-68（2026-11-11）：改前本文件写死
+/// `ducklake:sqlite:` + 盘符 + `/A-data/ducklake/catalog.db`。容器里代码在 `/opt/adata`、数据卷在
+/// `/data/lakes` ⇒ sim_train 会去挂镜像里的空目录，**挂载成功、查询空结果、不报错**。
+/// 本 crate 没有 `paths.rs`（不在本次改动范围），故就地解析 `ADATA_LAKE_ROOT`
+/// （与 Python `scripts\v2\lakedb.py::LAKE_ROOT`、md_tools `paths::lake_root()` 同变量同语义）。
+const ROOT: &str = "E:/A-data";
+/// 业务层（A 股）lake 目录名 —— 与 `lakedb.LAKES["biz"]` / md_tools `LAKES[biz].dir` 同源。
+const BIZ_LAKE_DIR: &str = "ducklake";
+
+/// 运行时 lake 根：`ADATA_LAKE_ROOT` 优先，缺省 = [`ROOT`]；设了 ⇒ 去尾分隔符。
+fn lake_root() -> String {
+    match std::env::var("ADATA_LAKE_ROOT") {
+        Ok(v) => {
+            let t = v.trim();
+            if t.is_empty() {
+                ROOT.to_string()
+            } else {
+                t.trim_end_matches(['/', '\\']).to_string()
+            }
+        }
+        Err(_) => ROOT.to_string(),
+    }
+}
+
+/// 业务层 catalog DSN：`ducklake:sqlite:<lake 根>/ducklake/catalog.db`（现拼，不写死）。
+fn biz_attach() -> String {
+    format!("ducklake:sqlite:{}/{BIZ_LAKE_DIR}/catalog.db", lake_root())
+}
+
+/// 业务层 parquet 目录：`<lake 根>/ducklake/data`。
+fn biz_data() -> String {
+    format!("{}/{BIZ_LAKE_DIR}/data", lake_root())
+}
 
 /// 对齐 _iso()/datetime.isoformat()：datetime 用 T 分隔（DATE 无差别）
 pub fn py_iso_time(v: &str) -> String {
@@ -99,7 +132,11 @@ impl Market {
             .and_then(|_| conn.execute("LOAD sqlite", []))
             .map_err(|e| format!("加载 lake 扩展失败：{e}"))?;
         conn.execute(
-            &format!("ATTACH '{DUCKLAKE_ATTACH}' AS v2 (DATA_PATH '{DUCKLAKE_DATA}', READ_ONLY)"),
+            &format!(
+                "ATTACH '{}' AS v2 (DATA_PATH '{}', READ_ONLY)",
+                biz_attach(),
+                biz_data()
+            ),
             [],
         )
         .map_err(|e| format!("挂载业务层 lake 失败：{e}"))?;
@@ -330,5 +367,35 @@ impl Market {
             ));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 🔴 DEF-20261110-68（2026-11-11）：业务层 DSN/数据目录**只由 lake 根现拼**。
+    ///
+    /// 变红方式：把 `biz_attach()` 改回写死 `E:/A-data`（或让 `lake_root()` 无视
+    /// `ADATA_LAKE_ROOT`）⇒ 设了 `ADATA_LAKE_ROOT` 时本测试红 —— 那正是容器换根的通路。
+    #[test]
+    fn biz_dsn_is_derived_from_lake_root() {
+        let lr = lake_root();
+        assert_eq!(
+            biz_attach(),
+            format!("ducklake:sqlite:{lr}/{BIZ_LAKE_DIR}/catalog.db")
+        );
+        assert_eq!(biz_data(), format!("{lr}/{BIZ_LAKE_DIR}/data"));
+        assert_eq!(
+            biz_attach().matches(&lr).count(),
+            1,
+            "DSN 里 lake 根出现多次（疑似又写回字面量）"
+        );
+        if std::env::var("ADATA_LAKE_ROOT").is_err() {
+            assert_eq!(
+                biz_attach(),
+                format!("ducklake:sqlite:{ROOT}/{BIZ_LAKE_DIR}/catalog.db")
+            );
+        }
     }
 }

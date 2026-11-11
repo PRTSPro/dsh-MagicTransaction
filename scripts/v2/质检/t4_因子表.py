@@ -11,7 +11,7 @@ _KNOWN_FLAGS = ("--allow-partial", "--json")   # CLI 参数白名单（2026-09-3
 import sys
 from pathlib import Path
 
-from _common import V2, ADJ_DIR, RESULT_DIR, duck, out, pullers_running
+from _common import V2, ADJ_DIR, RESULT_DIR, duck, lake_attach, out, pullers_running
 
 SAMPLE_CODES = 300
 
@@ -26,10 +26,7 @@ def src_codes_from_universe():
     import duckdb
     try:
         b = duckdb.connect()
-        b.execute("LOAD ducklake")
-        b.execute("LOAD sqlite")
-        b.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' "
-                  "AS bizck (DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
+        lake_attach(b, "biz", alias="bizck", ro=True)
         rows = b.execute("SELECT ts_code FROM bizck.stock_universe WHERE has_data").fetchall()
         b.close()
         return {r[0] for r in rows}
