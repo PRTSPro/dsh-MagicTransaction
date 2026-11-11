@@ -647,15 +647,108 @@ def write_md(day: str, row: dict, body: str, engine: str, empty: bool = False) -
 
 
 # ---------------------------------------------------------------- EdgeOne 反爬（纯函数）
+def _brace_block(text: str, start: int) -> str:
+    """从 `text[start] == '{'` 起取**括号配对**的对象/函数体（跳过字符串里的花括号）。
+
+    为什么不能用 `re.search(r"var e=\\{(.*?)\\}", re.S)`：挑战页的 `e` 里有
+    `dtzqS:function(a,n){return a+n}` —— 非贪婪正则在**函数体**的 `}` 处就截断，
+    实测新变体会只取到 `WTKkN:67183,bOYDu:30` ⇒ 加数和算成 67213（真值 69506）。
+    """
+    depth, quote, esc = 0, "", False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in "\"'`":
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    return ""
+
+
+def _top_level_pairs(obj_body: str) -> list:
+    """对象字面量 `{…}` 的**顶层** `key: value` 对（value 取到下一个顶层逗号）。"""
+    body = obj_body[1:-1]
+    out, cur, depth, quote, esc = [], [], 0, "", False
+    for ch in body:
+        if quote:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in "\"'`":
+            quote = ch
+            cur.append(ch)
+        elif ch in "{[(":
+            depth += 1
+            cur.append(ch)
+        elif ch in "}])":
+            depth -= 1
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        out.append("".join(cur))
+    pairs = []
+    for seg in out:
+        k, sep, v = seg.partition(":")
+        if sep:
+            pairs.append((k.strip().strip("\"'"), v.strip()))
+    return pairs
+
+
+def _edgeone_addends(html: str) -> list:
+    """挑战页里被求和的十进制加数：取 `var <name>={…}` 中**顶层数值属性最多**的那个对象。
+
+    🔴 2026-11-11（DEF-20261111 研报批次）：源侧换挑战页变体，加数从 9 位变成 4~5 位
+    （实测 `WTKkN:67183 + bOYDu:30 + wyeCN:2293 = 69506`），旧的 `\\d{6,}` 一个都抓不到
+    ⇒ 解空 ⇒ 22:40~02:48 间 126 篇 PDF **全部** fail（每篇 45s）。故改为解析 `var e={…}`。
+    两个实测变体都满足「顶层十进制常量 = 被求和的加数」：
+      · 旧变体（2026-10-12）：A:897787281 / B:724639575 / C:34885945 ⇒ 1657312801
+      · 新变体（2026-11-11）：WTKkN:67183 / bOYDu:30 / wyeCN:2293 ⇒ 69506
+    假设边界：若将来 `e` 里出现**未被求和**的十进制常量，本解析会多算 —— 解错时源会**再次**
+    返回挑战页（调用方验 %PDF 魔数 + `challenge_action` 换新会话兜底），不会把挑战页当 PDF 存。
+    """
+    best: list = []
+    for m in re.finditer(r"\bvar\s+[A-Za-z_$][\w$]*\s*=\s*\{", html or ""):
+        obj = _brace_block(html, m.end() - 1)
+        if not obj:
+            continue
+        nums = [int(v) for _k, v in _top_level_pairs(obj) if re.fullmatch(r"\d+", v)]
+        if len(nums) > len(best):
+            best = nums
+    return best
+
+
 def edgeone_cookies(html: str) -> dict:
     """从 EdgeOne 挑战页解出 __tst_status / EO_Bot_Ssid（**纯函数，可离线单测**）。
 
-    页面 987 字节，形如 t=a[_0x649a("0x7")](t,<SID>); 且 var e={K1:<N1>,...,K3:<N3>,...}；
-    脚本最终 document.cookie="__tst_status="+a(0)+"#;" 与 "+a(1)+";"。
-    本机实测（2026-10-12，两次抓取 + Node 现地求值对照）：
-      - EO_Bot_Ssid = (t,<SID>) 里的 **SID 字面量**；
-      - __tst_status = 脚本里**其余大整数之和**（两次抓取都等于 1657312801，
-        但三个加数每次被拆成不同随机组合 ⇒ 不能硬编码，必须现算）。
+    页面形如 `t=a[_0x649a("0x7")](t,<SID>)` + `var e={K1:<N1>,...,K3:<N3>,...}`；
+    脚本最终 `document.cookie="__tst_status="+a(0)+"#;"` 与 `"+a(1)+";"`。
+
+    口径（2026-11-11 更新）：
+      - `EO_Bot_Ssid` = `(t,<SID>)` 里的 **SID 字面量**；
+      - `__tst_status` = `var e={…}` 的**顶层十进制常量之和**（旧变体 1657312801 /
+        新变体 69506；三个加数每次被拆成不同随机组合 ⇒ 必须现算，不能硬编码）；
+      - 没有 `var e={…}` 的**老页面**回落到 `\\d{6,}` 减 SID（保持 2026-10-12 的口径）。
+
     调用方必须验 %PDF 魔数：解错时源会**再次**返回挑战页（200/application/pdf），
     只看状态码会把挑战页当 PDF 存下来。
     """
@@ -663,11 +756,26 @@ def edgeone_cookies(html: str) -> dict:
     if not m:
         return {}
     sid = int(m.group(1))
-    nums = {int(x) for x in re.findall(r"\b\d{6,}\b", html or "")}
-    nums.discard(sid)
+    nums = [n for n in _edgeone_addends(html) if n != sid]
+    if not nums:
+        nums = sorted({int(x) for x in re.findall(r"\b\d{6,}\b", html or "")} - {sid})
     if not nums:
         return {}
     return {"__tst_status": str(sum(nums)) + "#", "EO_Bot_Ssid": str(sid)}
+
+
+def challenge_action(html: str, prev: dict = None) -> tuple:
+    """命中挑战页后的下一步（**纯函数，可离线单测**）：`("retry", cookie)` 或 `("new_session", {})`。
+
+    为什么要有「换新会话」兜底（2026-11-11 实测）：源侧挑战页会换变体，变体可能解不出；
+    而实测**新会话首请求**常直接回真 PDF。旧实现解不出就落在「非 PDF 响应」分支、用**同一个
+    会话**反复重试 ⇒ 整批 md 全红。同一份 cookie 被**再次**挑战（`got == prev`）也视为无效
+    ⇒ 换新会话，不在坏 token 上打转。
+    """
+    got = edgeone_cookies(html)
+    if got and got != (prev or {}):
+        return "retry", got
+    return "new_session", {}
 
 
 def is_challenge(content: bytes) -> bool:
@@ -861,6 +969,37 @@ def self_test() -> list:
          .replace("34885945", "196384787").replace("1928986624", "3182821376"))
     ck("cookie.b", edgeone_cookies(b), {"__tst_status": "1657312801#", "EO_Bot_Ssid": "3182821376"})
     ck("cookie.none", edgeone_cookies("no challenge here"), {})
+
+    # ── EdgeOne 挑战页**新变体**（2026-11-11；DEF-20261111 研报批次）─────────────────
+    # 🔴 真样本 = 2026-11-11 02:44 抓到的 971 B 挑战页（原页 `工作区\数据运维\20261111\
+    #    _challenge.html`）。此处**逐字**嵌入：加数是 4~5 位数（67183 / 30 / 2293），
+    #    旧的 `\d{6,}` 求和只抓到 SID ⇒ 解空 ⇒ 整批 PDF 全 fail（22:40~02:48 实测 126 篇）。
+    #    ⚠️ `e` 里含 `function(a,n){return a+n}`：非贪婪正则会在函数体的 `}` 处截断
+    #    （只算到 67183+30=67213）⇒ 必须括号配对解析。
+    # 🔴 能变红的回归：回退成 `\d{6,}` 求和 ⇒ new_variant 三条红；删掉括号配对 ⇒ addends 红。
+    _new_challenge = (
+        '<script>function a(a){function n(){for(var a={wQzOV:_0x649a("0x4"),iTyzs:function(a,n){retur'
+        'n a+n}},n=a[_0x649a("0x5")][_0x649a("0x6")]("|"),e=0;;){switch(n[e++]){case"0":t+="EO_Bot_Ss'
+        'id=";continue;case"1":return t;case"2":t+="";continue;case"3":t=a[_0x649a("0x7")](t,12209356'
+        '80);continue;case"4":var t="";continue}break}}var e={WTKkN:67183,bOYDu:30,dtzqS:function(a,n'
+        '){return a+n},wyeCN:2293,pCQRM:function(a){return a()}},t=0;return t+=e[_0x649a("0x0")],t+=e'
+        '[_0x649a("0x1")],t=e[_0x649a("0x2")](t,e[_0x649a("0x3")]),[t,e[_0x649a("0x8")](n)][a]}var _0'
+        'x49a6=["wyeCN","4|2|0|3|1","wQzOV","split","iTyzs","pCQRM","cookie","location.href=location.'
+        'href.replace(/[?|&]tads/, \'\')","WTKkN","bOYDu","dtzqS"];(function(a,n){var e=function(n){for'
+        '(;--n;)a.push(a.shift())};e(++n)})(_0x49a6,0x147);var _0x649a=function(a,n){a-=0;var e=_0x49'
+        'a6[a];return e};document[_0x649a("0x9")]="__tst_status="+a(0)+"#;",document[_0x649a("0x9")]='
+        'a(1)+";",setTimeout(_0x649a("0xa"),0x4b0);</script>'
+    )
+    ck("cookie.new_variant", edgeone_cookies(_new_challenge),
+       {"__tst_status": "69506#", "EO_Bot_Ssid": "1220935680"})
+    ck("cookie.new_variant.addends", sorted(_edgeone_addends(_new_challenge)), [30, 2293, 67183])
+    ck("cookie.old_variant.addends", sorted(_edgeone_addends(a)), [34885945, 724639575, 897787281])
+    ck("cookie.new_variant.action", challenge_action(_new_challenge),
+       ("retry", {"__tst_status": "69506#", "EO_Bot_Ssid": "1220935680"}))
+    ck("cookie.no_sid.action", challenge_action("<script>no sid here</script>"), ("new_session", {}))
+    ck("cookie.same_action",
+       challenge_action(_new_challenge, {"__tst_status": "69506#", "EO_Bot_Ssid": "1220935680"}),
+       ("new_session", {}))
     ck("despace", normalize_text("C o m p a n y U p d a t e\nHello World 中文"), "CompanyUpdate\nHello World 中文")
 
     # ── 源侧「文本页」的编码回退（2026-11-05，DEF-20261103-08）─────────────────────

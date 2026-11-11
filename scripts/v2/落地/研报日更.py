@@ -22,7 +22,7 @@ r"""研报日更（东财研报中心 → ducklake_rep + rep_md\ 正文存档）
     %PY% scripts\v2\落地\研报日更.py --init                 # 首次建库（建 8 张表）
     %PY% scripts\v2\落地\研报日更.py --date 2026-10-12      # 当天（缺省就是今天）
     %PY% scripts\v2\落地\研报日更.py --start 2026-10-09 --end 2026-10-12
-    %PY% scripts\v2\落地\研报日更.py --补漏                  # 重跑账本里非 ok 的日子（别名 --backfill，同义）
+    %PY% scripts\v2\落地\研报日更.py --补漏                  # 重跑「账本非 ok / md 不齐 / 有 md fail」的日子（别名 --backfill，同义；判据 = BACKFILL_SQL）
     %PY% scripts\v2\落地\研报日更.py --no-md --date ...     # 只回填元数据（正文稍后补）
     %PY% scripts\v2\落地\研报日更.py --status / --verify    # 看进度 / 账本对账（不拉数）
     %PY% scripts\v2\落地\研报日更.py --self-test            # 离线自检（不联网）
@@ -568,10 +568,17 @@ def fetch_pdf(rep_id: str, keep_path: Path = None) -> bytes:
                 os.replace(tmp, keep_path)
             return body
         if R.is_challenge(body):
-            got = R.edgeone_cookies(resp.text)
-            if got:
-                _cookies = got
+            act, ck = R.challenge_action(resp.text, _cookies)
+            if act == "retry":
+                _cookies = ck
                 continue                       # 带 cookie 重试（不 sleep，直接再取）
+            # 解不出 / 同一份 cookie 被**再次**挑战 ⇒ 换**新会话**再试：实测新会话首请求常直接
+            # 回真 PDF（2026-11-11 02:48 前一位 dev 复现）。旧 cookie 对新会话无意义，一并丢掉，
+            # 免得把坏 token 打进下一次请求。旧实现解不出就落在下面「非 PDF 响应」分支、
+            # 用同一个会话反复重试 ⇒ 挑战窗口内整批 md 全红（22:40~02:48 实测 126 篇 × 45s）。
+            _cookies = {}
+            globals()["S"] = _new_session()
+            continue
         if R.looks_like_text_page(body):
             # 源侧文本页：**只要拿到就记住**，但代码放最后（万一后续某轮真给 PDF，优先用 PDF）
             text_page, text_kind = body, "text"
@@ -618,6 +625,17 @@ def md_candidates(con, day: str, scope: str, force: bool, limit: int = 0) -> lis
     return out[:limit] if limit else out
 
 
+#: `rep_md_index.engine` 的取值口径（**唯一来源**；`refresh_ledger_md` 回填 pdf_* 与自检都读它）：
+#:   ENGINE_PDF_OK         = 真 PDF 拿到**且抽出了正文**（ok / empty 行）
+#:   ENGINE_PDF_PARSE_FAIL = **PDF 拿到了**、但抽文抛异常（fail 行；抓取成功 ⇒ 计入 pdf_ok）
+#:   'text-page' / 'docx'  = 源侧没给 PDF（正文来自文本页 / DOCX）⇒ pdf_ok / pdf_fail 都不计
+#:   ''（fail 行）          = **PDF 没取到**（挑战页 / HTTP / 超时）⇒ pdf_fail
+#:   'gone' 行             = 源侧没有这篇 ⇒ 两边都不计
+ENGINE_PDF_OK = ("pdfium", "pypdf(回落)")
+ENGINE_PDF_PARSE_FAIL = "pdf(抽文失败)"
+ENGINE_PDF_BYTES = ENGINE_PDF_OK + (ENGINE_PDF_PARSE_FAIL,)
+
+
 def do_markdown(con, days: list, scope: str, force: bool, limit: int, keep_pdf: bool) -> dict:
     """正文阶段：逐篇 PDF → markdown → rep_md_index + rep_master.md_*。"""
     stat = {"ok": 0, "empty": 0, "fail": 0, "gone": 0, "pdf_ok": 0, "pdf_fail": 0, "fail_ids": []}
@@ -653,7 +671,7 @@ def do_markdown(con, days: list, scope: str, force: bool, limit: int, keep_pdf: 
                     stat["empty" if empty else "ok"] += 1
                     stat["text_page"] = stat.get("text_page", 0) + 1
                 except Exception as e2:                            # noqa: BLE001
-                    _md_index(con, day, rid, None, None, None, "", "fail",
+                    _md_index(con, day, rid, None, None, None, "text-page", "fail",
                               ("文本页渲染失败：%s: %s" % (type(e2).__name__, e2))[:300])
                     stat["fail"] += 1
                     stat["fail_ids"].append(rid)
@@ -672,7 +690,7 @@ def do_markdown(con, days: list, scope: str, force: bool, limit: int, keep_pdf: 
                     stat["empty" if empty else "ok"] += 1
                     stat["docx_page"] = stat.get("docx_page", 0) + 1
                 except Exception as e2:                            # noqa: BLE001
-                    _md_index(con, day, rid, None, None, None, "", "fail",
+                    _md_index(con, day, rid, None, None, None, "docx", "fail",
                               ("docx 渲染失败：%s: %s" % (type(e2).__name__, e2))[:300])
                     stat["fail"] += 1
                     stat["fail_ids"].append(rid)
@@ -696,7 +714,9 @@ def do_markdown(con, days: list, scope: str, force: bool, limit: int, keep_pdf: 
                           "empty" if empty else "ok", "", sha=sha)
                 stat["empty" if empty else "ok"] += 1
             except Exception as e:                                # noqa: BLE001
-                _md_index(con, day, rid, None, None, None, "", "fail", str(e)[:300])
+                # PDF **字节拿到了**、只是抽文失败 ⇒ engine 记 `ENGINE_PDF_PARSE_FAIL`
+                # （pdf_ok 口径内：抓取是成功的；不记 '' —— 空 engine 在账本里表示"PDF 没取到"）
+                _md_index(con, day, rid, None, None, None, ENGINE_PDF_PARSE_FAIL, "fail", str(e)[:300])
                 stat["fail"] += 1
                 stat["fail_ids"].append(rid)
         # 索引**必须按库里真实状态重建**（含本次未做的），否则 --no-md 会把链接刷空
@@ -752,13 +772,31 @@ def rebuild_index(con, day: str) -> str:
 
 
 def refresh_ledger_md(con, day: str) -> None:
-    """把 md 统计回填进账本，并按 md 失败决定该日状态。"""
+    """把 md 统计 + **PDF 取数计数**回填进账本，并按 md 失败决定该日状态。
+
+    🔴 2026-11-11（DEF-20261111 研报批次）：`pdf_ok/pdf_fail` 以前**永不回填**
+    （`write_day` 硬写 0，本函数不 UPDATE）⇒ 排障时账面像是"一个 PDF 都没取到"
+    （11-10 实际取到 126 篇，账面 0/0）。现在从 `rep_md_index` 的**逐篇真实结果**统计：
+
+      · `pdf_ok`   = 真 PDF 拿到（engine ∈ `ENGINE_PDF_BYTES`：抽文成功的 ok/empty +
+                    **抽文失败但字节拿到了**的 fail）
+      · `pdf_fail` = PDF **没取到**的 fail 行（engine 为空：挑战页 / HTTP / 超时）
+      · 文本页 / DOCX / gone 两边都不计（源侧没给 PDF，不是取数失败）
+
+    为什么用派生而不是拿本轮 `do_markdown` 的计数器：① 计数器是**全批次**的、拆不到天；
+    ② 空跑一轮（0 篇待做）时写 0 会把真实计数**刷掉**。派生是幂等的：重跑不累加、不清零。
+    """
+    ph = ",".join(["?"] * len(ENGINE_PDF_BYTES))
     c = con.execute("""SELECT
             sum(CASE WHEN status='ok' THEN 1 ELSE 0 END),
             sum(CASE WHEN status='empty' THEN 1 ELSE 0 END),
-            sum(CASE WHEN status IN ('fail','gone') THEN 1 ELSE 0 END)
-        FROM rep_md_index WHERE pub_date = ?""", [day]).fetchone()
+            sum(CASE WHEN status IN ('fail','gone') THEN 1 ELSE 0 END),
+            sum(CASE WHEN engine IN (%s) THEN 1 ELSE 0 END),
+            sum(CASE WHEN status='fail' AND coalesce(engine,'')='' THEN 1 ELSE 0 END)
+        FROM rep_md_index WHERE pub_date = ?""" % ph,
+                 list(ENGINE_PDF_BYTES) + [day]).fetchone()
     md_ok, md_empty, md_fail = int(c[0] or 0), int(c[1] or 0), int(c[2] or 0)
+    pdf_ok, pdf_fail = int(c[3] or 0), int(c[4] or 0)
     fails = [r[0] for r in con.execute(
         "SELECT rep_id FROM rep_md_index WHERE pub_date = ? AND status = 'fail'", [day]).fetchall()]
     st = con.execute("SELECT status, declared_hits, stored_rows FROM rep_import_log WHERE pub_date = ? AND source = ?",
@@ -767,8 +805,37 @@ def refresh_ledger_md(con, day: str) -> None:
     if fails and status == "ok":
         status = "partial"
     con.execute("""UPDATE rep_import_log SET status = ?, md_ok = ?, md_empty = ?, md_fail = ?,
-                   md_fail_ids = ?, last_run_at = ? WHERE pub_date = ? AND source = ?""",
-                [status, md_ok, md_empty, md_fail, ",".join(fails[:50]), pd.Timestamp.now(), day, R.SOURCE])
+                   pdf_ok = ?, pdf_fail = ?, md_fail_ids = ?, last_run_at = ?
+                 WHERE pub_date = ? AND source = ?""",
+                [status, md_ok, md_empty, md_fail, pdf_ok, pdf_fail,
+                 ",".join(fails[:50]), pd.Timestamp.now(), day, R.SOURCE])
+
+
+#: `--补漏` 选日判据（**唯一实现**，自检直接跑这段 SQL）。三类盲区都必须选中：
+#:   ① 账本非 ok（源侧少条目 / md 失败被 refresh_ledger_md 标 partial）—— 既有口径；
+#:   ② **md 阶段被外部杀掉**：`write_day` 已把 status 写 ok、`refresh_ledger_md` 还没跑，
+#:      md_ok/md_empty/md_fail 全 0 而 stored_rows=127（2026-11-10 实测 ⇒ 02:31 的 `--补漏`
+#:      只处理了 11-11，11-10 永远补不上）⇒ 用「**库内真实 md 行数** < stored_rows」兜住；
+#:   ③ md 跑完但有 fail、进程在 `refresh_ledger_md` 之前被杀：status 仍 ok、md 行数已齐
+#:      ⇒ 用 EXISTS(status='fail') 兜住（这些行本来就会被 `md_candidates` 重试，这里只是
+#:      让这一天进得来）。
+#: 分子取 `rep_md_index` 的真实行数、**不取**账本 md_* 计数：被杀时恰恰是账本计数没写。
+#: 合法空日（stored_rows=0、无 md 行）不会命中（否则节假日天天重试）。
+BACKFILL_SQL = """
+SELECT CAST(l.pub_date AS VARCHAR) FROM rep_import_log l
+ WHERE l.pub_date >= ?
+   AND (coalesce(l.status, '') <> 'ok'
+        OR (SELECT count(*) FROM rep_md_index m WHERE m.pub_date = l.pub_date)
+           < coalesce(l.stored_rows, 0)
+        OR EXISTS (SELECT 1 FROM rep_md_index m
+                    WHERE m.pub_date = l.pub_date AND m.status = 'fail'))
+ ORDER BY 1
+"""
+
+
+def backfill_days(con, since: str) -> list:
+    """`--补漏` 要处理的日子（`since` 起）：非 ok / md 不齐 / 有 fail（判据见 BACKFILL_SQL）。"""
+    return [r[0] for r in con.execute(BACKFILL_SQL, [since]).fetchall()]
 
 
 # ---------------------------------------------------------------- 视图 / 自检
@@ -875,6 +942,74 @@ def cmd_self_test() -> int:
             return 1
         except RuntimeError:
             pass                                   # 期望：fail-closed 拦住
+    finally:
+        con.close()
+
+    # ── ① `--补漏` 选日 + ③ 账本 pdf_* 回填（2026-11-11；DEF-20261111 研报批次）─────
+    # 🔴 能变红的回归：
+    #    · 把 `backfill_days` 退回「只看 status <> 'ok'」⇒ B/D 两天不再被选中 ⇒ 本组红
+    #      （2026-11-10 就是这样被漏掉的：md 阶段被杀，账本停在 ok）；
+    #    · 把 `refresh_ledger_md` 的 UPDATE 去掉 pdf_ok/pdf_fail ⇒ ③ 的 want3 红（改前恒 0/0）。
+    con = duckdb.connect()
+    try:
+        for ddl in R.DDL.values():
+            con.execute(ddl)
+        # (日期, status, stored_rows, 账本 md_ok, md_empty, md_fail, md 索引行)
+        #   A 齐备（ok / 2 篇 / md 2 行）                              ⇒ 不选
+        #   B **md 阶段被杀**（ok / 3 篇 / md 1 行、账本计数全 0）      ⇒ 必须选（11-10 实测形态）
+        #   C 账本 partial（既有口径）                                 ⇒ 必须选
+        #   D md 跑完有 fail、进程在 refresh 前被杀（ok / 2 / 2 行含 1 fail）⇒ 必须选
+        #   E 合法空日（ok / 0 篇 / 无 md 行）                          ⇒ 不选（节假日不许天天重试）
+        #   F 坏日但在 30 天窗口外                                      ⇒ 不选（窗口外不补）
+        #   G ③ 的夹具日（7 篇：4 成功 + 1 empty + 1 PDF 未取到 + 1 PDF 抽文失败）
+        led = [
+            ("2026-10-01", "ok", 2, 2, 0, 0, [("A1", "ok", "pdfium"), ("A2", "ok", "pdfium")]),
+            ("2026-10-02", "ok", 3, 0, 0, 0, [("B1", "ok", "pdfium")]),
+            ("2026-10-03", "partial", 2, 1, 0, 1, [("C1", "ok", "pdfium"), ("C2", "fail", "")]),
+            ("2026-10-04", "ok", 2, 0, 0, 0, [("D1", "ok", "pdfium"), ("D2", "fail", "")]),
+            ("2026-10-05", "ok", 0, 0, 0, 0, []),
+            ("2026-08-01", "ok", 2, 0, 0, 0, [("F1", "ok", "pdfium")]),
+            ("2026-10-06", "ok", 7, 0, 0, 0, [
+                ("G1", "ok", "pdfium"), ("G2", "ok", "pdfium"), ("G3", "empty", "pdfium"),
+                ("G4", "ok", "text-page"), ("G5", "ok", "docx"),
+                ("G6", "fail", ""), ("G7", "fail", ENGINE_PDF_PARSE_FAIL)]),
+        ]
+        for day, st, stored, mok, mem, mfa, idx in led:
+            con.execute("""INSERT INTO rep_import_log
+                (pub_date, source, status, declared_hits, stored_rows, md_ok, md_empty, md_fail,
+                 pdf_ok, pdf_fail)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)""",
+                        [day, R.SOURCE, st, stored, stored, mok, mem, mfa])
+            for rid, mdst, eng in idx:
+                con.execute("""INSERT INTO rep_md_index (rep_id, pub_date, status, engine)
+                               VALUES (?, ?, ?, ?)""", [rid, day, mdst, eng])
+        got = backfill_days(con, "2026-09-10")
+        want = ["2026-10-02", "2026-10-03", "2026-10-04", "2026-10-06"]
+        if got != want:
+            print("研报日更 self-test: FAIL（① --补漏 选日：got=%s want=%s）" % (got, want))
+            return 1
+        old = [r[0] for r in con.execute(
+            "SELECT CAST(pub_date AS VARCHAR) FROM rep_import_log WHERE status <> 'ok' "
+            "ORDER BY 1").fetchall()]
+        if old != ["2026-10-03"]:
+            print("研报日更 self-test: FAIL（① 夹具没造出'旧口径只选 C'的形态：old=%s）" % (old,))
+            return 1
+        # ③ `refresh_ledger_md`：pdf_ok 只认真 PDF（含"字节拿到但抽文失败"），
+        #    pdf_fail 只认"PDF 没取到"（engine 空），text-page / docx 两边都不计。
+        before = con.execute("SELECT pdf_ok, pdf_fail FROM rep_import_log "
+                             "WHERE pub_date = DATE '2026-10-06'").fetchone()
+        if before != (0, 0):
+            print("研报日更 self-test: FAIL（③ 夹具前置：账本 pdf_* 应尚未回填，得到 %s）" % (before,))
+            return 1
+        want3 = (4, 1, 4, 1, 2, "partial")
+        for round_no in (1, 2):                       # 第 2 遍 = 幂等：不许累加 / 不许清零
+            refresh_ledger_md(con, "2026-10-06")
+            got3 = con.execute("""SELECT pdf_ok, pdf_fail, md_ok, md_empty, md_fail, status
+                                    FROM rep_import_log WHERE pub_date = DATE '2026-10-06'""").fetchone()
+            if got3 != want3:
+                print("研报日更 self-test: FAIL（③ pdf_* 回填第 %d 遍：got=%s want=%s）"
+                      % (round_no, got3, want3))
+                return 1
     finally:
         con.close()
     print("研报日更 self-test: PASS")
@@ -985,11 +1120,8 @@ def main() -> int:
         else:
             days = [today]
         if args.补漏:
-            extra = [r[0] for r in con.execute(
-                """SELECT CAST(pub_date AS VARCHAR) FROM rep_import_log
-                   WHERE status <> 'ok' AND pub_date >= ? ORDER BY pub_date""",
-                [(datetime.now().date() - timedelta(days=30)).strftime("%Y-%m-%d")]).fetchall()]
-            days = sorted(set(days) | set(extra))
+            days = sorted(set(days) | set(backfill_days(
+                con, (datetime.now().date() - timedelta(days=30)).strftime("%Y-%m-%d"))))
         for d in days:
             try:
                 datetime.strptime(d, "%Y-%m-%d")
