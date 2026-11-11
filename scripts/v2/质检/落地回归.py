@@ -890,25 +890,34 @@ def case_QC02_archive_month_tail() -> list:
 
 
 # ---------------------------------------------------------------- F-GW-03
-_GW_DDL = (
-    "CREATE TABLE src_gpcw(period VARCHAR, code VARCHAR, ts_code VARCHAR, "
-    "report_date VARCHAR, c001 DOUBLE)",
-    "CREATE TABLE fin_import_log(source VARCHAR, filename VARCHAR, period VARCHAR, "
-    "md5 VARCHAR, rows BIGINT, imported_at TIMESTAMP, status VARCHAR)",
-    "CREATE TABLE dic_gpcw_item(colidx INTEGER, tsh_table VARCHAR, tsh_field VARCHAR, "
-    "verified BOOLEAN)",
-)
+#: 🔴 2026-11-11（DEF-20261110-64 验收「`_GW_DDL` 改为引用生产 DDL 模块」）：
+#: 原先这里手抄了一份 3 表 DDL（`src_gpcw` 带夹具专用的 `c001` 单列），与生产 DDL 是
+#: **两份真相** —— 生产侧改列名/类型/约束，夹具不会红（它只证明"夹具与夹具一致"）。
+#: 现改为**直接引用生产正本** `scripts\v2\落地\财务库DDL.py`（= `业务层重建.py --domain fin`
+#: 用的同一份 `ensure_core`）⇒ 生产 DDL 一改，本用例立刻跟着动（真正的单一真相）。
+#: 夹具只补"装过数才有"的 `c001`（生产侧由 `财务免费源日更.py` 按源侧列位动态扩列，
+#: 夹具不跑那条装数链，故自己补一列让 `INSERT`/断言有列可写）。
+#: ⚠️ 判据强度**不变**：仍要求不带 `--期` 时静默跳过（库内仍旧 1 行）、带 `--期` 时真重导
+#:    （3 行 + `imported=1` + `forced` 留痕）—— 修前那种"文档化的修复入口是静默 no-op"照旧判红。
+_GW_DDL = _load("fin_ddl_prod", LANDING / "财务库DDL.py")
 
 
 def _gw_seed(con, md5: str) -> None:
-    """最小 fin 库初态：src_gpcw 1 行（旧数据）、账本 1 行同名**同 hash** 的 ok。"""
+    """最小 fin 库初态：src_gpcw 1 行（旧数据）、账本 1 行同名**同 hash** 的 ok。
+
+    表结构 = 生产 DDL（`_GW_DDL.ensure_core`，**唯一正本**）；`c001` 是"装数后才有"的列，
+    夹具自己补一列（见上方 `_GW_DDL` 注释）。`v_gpcw_core` 先删：上一轮 `main()` 可能已建过
+    视图，DuckDB 不允许直接 DROP 有依赖的基表。
+    """
+    con.execute("DROP VIEW IF EXISTS v_gpcw_core")
     for t in ("src_gpcw", "fin_import_log", "dic_gpcw_item"):
         con.execute(f"DROP TABLE IF EXISTS {t}")
-    for ddl in _GW_DDL:
-        con.execute(ddl)
-    con.execute("INSERT INTO src_gpcw VALUES "
+    _GW_DDL.ensure_core(con)
+    con.execute("ALTER TABLE src_gpcw ADD COLUMN c001 DOUBLE")
+    con.execute("INSERT INTO src_gpcw (period, code, ts_code, report_date, c001) VALUES "
                 "('20260630','000001','000001.SZ','20260630',1.0)")
-    con.execute("INSERT INTO fin_import_log VALUES "
+    con.execute("INSERT INTO fin_import_log "
+                "(source, filename, period, md5, rows, imported_at, status) VALUES "
                 "('gpcw','gpcw20260630.zip','20260630',?,1,now(),'ok')", [md5])
 
 

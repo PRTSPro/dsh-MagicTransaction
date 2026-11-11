@@ -3782,18 +3782,34 @@ def _c15_base_split(base_sup: list, side: str = "账本") -> str:
         per.setdefault(f"{k[0]}|{k[1] or '-'}", []).append((k[2], f, l))
     parts = []
     for g, items in sorted(per.items()):
-        days = sorted(d for d, _f, _l in items)
+        items = sorted(items, key=lambda x: x[0])
+        days = [d for d, _f, _l in items]
         f0, l0 = items[0][1], items[0][2]
         _l0 = "None" if l0 is None else f"{l0:,}"
         _d0 = 0 if l0 is None else l0 - f0
-        parts.append(f"{g} {days[0]}..{days[-1]}（{len(days)} 天，事实层 {f0:,} vs {side} "
-                     f"{_l0}，差 {_d0:+d}）")
+        seg = (f"{g} {days[0]}..{days[-1]}（{len(days)} 天，事实层 {f0:,} vs {side} "
+               f"{_l0}，差 {_d0:+d}")
+        # 🔴 2026-11-11（DEF-20261104-09 验收②「点名 dataset/**日**/两侧行数」）：多天组只给
+        #    首日行数 ⇒ 验收点名的 `taker_ratio/2026-10-12`（组内**末日**，7,680 vs 12,536）
+        #    在判词里对不上号。补**末日**一条（同组首末各一条，中间日仍看完整台账）。
+        #    ⚠️ 只是报告：判定逻辑（`c15_classify` / ⊇ 边界三条）一字未动。
+        if len(items) > 1:
+            dl, fl, ll = items[-1]
+            seg += (f"；末日 {dl}：事实层 {fl:,} vs {side} "
+                    f"{'None' if ll is None else f'{ll:,}'}，差 {0 if ll is None else ll - fl:+d}")
+        parts.append(seg + "）")
     return (f" / **{len(base_sup):,} 个「不可重建基线」单元按 `{side} ⊇ 事实层` 容忍**"
             f"（**共 {len(per)} 组**；不按 `==` 判：它们的事实层是冻结旧库导出的存量基线，"
             f"旧库冻结后 v2 又经多轮"
             f"补数变得更全；按台账归类：" + "、".join(f"{k} {v}" for k, v in sorted(bk.items()))
-            + "；点名：" + "；".join(parts[:3])
-            + (f"…（另 {len(parts) - 3} 组见完整台账）" if len(parts) > 3 else "") + "）")
+            # 🔴 2026-11-11（DEF-20261104-09 验收②「默认档必须点名 dataset/日/两侧行数」）：
+            #    原来只点名前 3 组，而实测 base_cnt 恰好是 **4 组**（funding 45 天 /
+            #    long_short 12 天 / open_interest 2 天 / taker_ratio 12 天）⇒ 第 4 组
+            #    `taker_ratio/2026-10-12`（7,680 vs 12,536）被折进"另 1 组见完整台账"，
+            #    **验收点名的两条只看见一条**。上限 3→8：现有 4 组全点名，再多也仍留余量计数。
+            #    ⚠️ 只改点名上限，`c15_classify()` 的判定与 ⊇ 边界三条一字未动。
+            + "；点名：" + "；".join(parts[:8])
+            + (f"…（另 {len(parts) - 8} 组见完整台账）" if len(parts) > 8 else "") + "）")
 
 
 def _selftest_c15_cases() -> list:
@@ -3883,16 +3899,28 @@ def _selftest_c15_cases() -> list:
                   ("容忍" in _t12 and "525" in _t12 and "528" in _t12 and "+3" in _t12
                    and _c15_base_split([]) == ""),
                   f"非空桶→{_t12[:70]}…；空桶→{_c15_base_split([])!r}"))
-    # ⑬ 多组同时命中（2026-11-11 Lead 要求）：`parts[:3]` 截断**不许吞掉"共 N 组"**。
-    #    4 组命中 ⇒ 判词必须给出**总组数**（共 4 组）+ **前 3 组点名** + 明示"另 1 组"。
+    # ⑬ 多组同时命中（2026-11-11 Lead 要求 + **DEF-20261104-09 验收②**）：点名**不许吞组**。
+    #    ① 4 组命中 ⇒ **4 组全点名**（上限 8）。旧实现 `parts[:3]` 把第 4 组折进"另 1 组见
+    #       完整台账"—— 而实测 `base_cnt` 恰好是 4 组（funding/long_short/open_interest/
+    #       taker_ratio）⇒ 验收点名的 `taker_ratio/2026-10-12` 在判词里看不见。
+    #    ② 9 组命中 ⇒ 点名 8 组 + **仍明示"另 1 组见完整台账"**（超上限时余量必须有计数，
+    #       不许静默吞掉 —— 这条是①的负例化身：把上限改成"全点"或"吞掉余量"都必须红）。
     _b13 = [(("kline", "1d", "2026-10-06"), 525, 528, ""),
             (("kline", "5m", "2026-10-07"), 100, 120, ""),
             (("funding", "", "2026-10-08"), 3, 4, ""),
-            (("open_interest", "", "2026-10-09"), 7, 9, "")]
+            (("open_interest", "", "2026-10-09"), 7, 9, ""),
+            # 同组第二天（DEF-20261104-09 验收②）：多天组必须补**末日**一条行数，
+            # 否则"点名 dataset/日/两侧行数"里的"日"对不上号（taker_ratio/2026-10-12 形态）。
+            (("open_interest", "", "2026-10-10"), 8, 12, "")]
     _t13 = _c15_base_split(_b13)
-    chk13 = ("共 4 组" in _t13 and "kline|1d" in _t13 and "kline|5m" in _t13
-             and "funding" in _t13 and "open_interest" not in _t13
-             and "另 1 组" in _t13)
+    _b13b = [(("kline", f"{i}d", "2026-10-06"), 100 + i, 120 + i, "") for i in range(1, 10)]
+    _t13b = _c15_base_split(_b13b)
+    chk13 = ("共 4 组" in _t13
+             and all(g in _t13 for g in ("kline|1d", "kline|5m", "funding|-", "open_interest|-"))
+             and "另" not in _t13
+             and "末日 2026-10-10" in _t13 and "事实层 8 vs 账本 12" in _t13
+             and "共 9 组" in _t13b and "kline|8d" in _t13b
+             and "kline|9d" not in _t13b and "另 1 组见完整台账" in _t13b)
     # ⑭ C3 退市感知（Lead 2026-11-11 ①）—— 三条边界，缺一条就必须退回判红。
     import datetime as _dtx
     _pos = delisting_explains_short("2026-10-05", _dtx.datetime(2026, 10, 5, 9, 0),
@@ -3910,10 +3938,14 @@ def _selftest_c15_cases() -> list:
     cases.append(("C3⑭c 负例B：`delivery_date` 为空但根数不足 ⇒ **仍判异常**"
                   "（没有退市日就不许拿退市当理由）",
                   _negB is False, f"得到 {_negB}"))
-    cases.append(("C15⑬ 4 组同时命中 ⇒ 判词必须给**总组数（共 4 组）**+ **前 3 组点名** + "
-                  "明示「另 1 组」；第 4 组不许被静默吞掉",
-                  chk13, f"共4组={'共 4 组' in _t13} 前3点名={'kline|1d' in _t13 and 'funding' in _t13} "
-                         f"第4组未出现={'open_interest' not in _t13} 另1组={'另 1 组' in _t13}"))
+    cases.append(("C15⑬ 多组同时命中 ⇒ 判词**不许吞组**：4 组 ⇒ 4 组全点名（上限 8，"
+                  "旧 `parts[:3]` 会让第 4 组 `taker_ratio/2026-10-12` 看不见）；多天组 ⇒ "
+                  "**补末日行数**（验收②的「日」对得上号）；9 组 ⇒ 点名 8 组 + 明示"
+                  "「另 1 组见完整台账」（超上限余量必须有计数）",
+                  chk13, f"共4组={'共 4 组' in _t13} 4组全点名="
+                         f"{all(g in _t13 for g in ('kline|1d', 'kline|5m', 'funding|-', 'open_interest|-'))} "
+                         f"无省略={'另' not in _t13} 末日={'末日 2026-10-10' in _t13} 9组截断="
+                         f"{'共 9 组' in _t13b and 'kline|9d' not in _t13b and '另 1 组见完整台账' in _t13b}"))
     # ⑮ DEF-20261104-09：轻档（默认档）必须能看见"业务层与事实层已分叉"。
     #    负例化身 = 把 ② 的真行数换成传 `led`（退回"只比账本"）⇒ ⑮ 必须立刻变红（⑮b 反向证）。
     _MK = ("long_short", "", "2026-10-03")
@@ -3987,11 +4019,27 @@ def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
                 seg.append(f"**{len(bad_led):,} 个单元账本分叉**（事实层 _meta.rows ≠ "
                            f"import_log unit.rows）：{ex}")
             if bad_cnt:
-                ex = "; ".join(
-                    f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 业务层 {l:,}"
-                    f"（差 {0 if l is None else l - m:+d}）" for k, m, l in bad_cnt[:4])
+                # 🔴 2026-11-11（DEF-20261104-09 验收②）：原实现 `bad_cnt[:4]` 只印前 4 条，
+                #    而实测 16 条**全是 `funding`**（每个 +9 行）⇒ 同批被验收点名的
+                #    `taker_ratio/2026-10-12` 之类**在判词里完全看不见**（数字对、可读性不达标）。
+                #    改成**按数据集分组点名**：每个数据集至少 2 个单元 + 同数据集余量计数，
+                #    保证"任何一张表分叉都点名"。⚠️ 判定逻辑（`c15_classify`）一字未动。
+                _per_ds: dict = {}
+                for _k, _m, _l in bad_cnt:
+                    _per_ds.setdefault(_k[0], []).append((_k, _m, _l))
+                _parts_bad = []
+                for _ds, _items in sorted(_per_ds.items()):
+                    _items.sort(key=lambda x: x[0][2])
+                    _shown = _items[:2]
+                    _ex = "; ".join(
+                        f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 业务层 {l:,}"
+                        f"（差 {0 if l is None else l - m:+d}）" for k, m, l in _shown)
+                    _more = (f"（同数据集另 {len(_items) - len(_shown)} 个单元）"
+                             if len(_items) > len(_shown) else "")
+                    _parts_bad.append(_ex + _more)
                 seg.append(f"**{len(bad_cnt):,} 个单元库实分叉**（{len(C15_LIGHT_DATASETS)} 张无档位表"
-                           f"业务层真 count(*) ≠ 事实层 _meta.rows）：{ex}")
+                           f"业务层真 count(*) ≠ 事实层 _meta.rows；按 {len(_per_ds)} 个数据集点名）："
+                           + "；".join(_parts_bad))
             rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 + 真 count(*)）", "FAIL",
                     "；".join(seg) + _sp)
         elif lossy:
