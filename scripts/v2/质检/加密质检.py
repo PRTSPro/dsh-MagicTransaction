@@ -3004,6 +3004,10 @@ def c1_progress(rounds: int = C13_ROUNDS, root=None) -> dict:
                     "has_c1": step is not None,
                     # 🆕 2026-11-01：这一轮**一共跑了几步** —— 0 步 = 批处理闸关（新架构的正常形态）
                     "steps_n": len(d.get("steps") or []),
+                    # 🆕 2026-11-11（Lead 批）：**步 id 列表** —— 判"是不是 b5 独立补跑"要用。
+                    #    `_mode=="b5"` 时只跑 b5+b8 是设计（DEF-20261105-01），c1 只在 cryptobatch 的 b0。
+                    "step_ids": sorted(str(x.get("id")) for x in (d.get("steps") or [])
+                                       if x.get("id")),
                     "rows": int(m_rows.group(1)) if m_rows else None,
                     "files": int(m_files.group(1)) if m_files else None,
                     "deferred": int(m_def.group(1)) if m_def else None,
@@ -3145,10 +3149,27 @@ def c13_c1_progress(rep: Report, *, rounds: int = C13_ROUNDS, stall: int = C13_S
     #        ⇒ 判据改成问**真问题**（库内该日齐不齐），而不是"c1 跑没跑"这种形态代理。
     #    ⚠️ 这不放宽：只要该日不齐，照样 FAIL（下一支）；只有"真的跑过 c1"的轮次才回到推进量判据。
     tail_rounds = allr[-stall:]
-    no_c1_rounds = [r for r in tail_rounds if r.get("steps_n") == 0]
+    # 🔴 2026-11-11（Lead 批 · **修正"什么算没跑 c1"的定义**，不是放宽判据）：
+    #    原口径只认 `steps_n == 0`（闸关）⇒ `_mode=="b5"` 的轮次（`steps=['b5','b8']`）
+    #    **绕过了本分支**、掉进 `c1_stall` 被判「连续 3 轮根本没跑 c1」。
+    #    但 **`_mode=="b5"` 只跑 b5+b8 是设计**（DEF-20261105-01）—— `c1` 只在 `cryptobatch`
+    #    的 b0 步里跑，b5 独立补跑**本来就不该有 c1**。
+    #    铁证（2026-11-11 实测）：**同一份数据、同一轮**，11:15 这轮自己的 b8 里写着
+    #    「C13 … 最近 3 轮都没有 c1 步 + 库内该日已齐 ⇒ 正常形态」（那时它自己还没落盘），
+    #    12 分钟后同一轮落盘后 C13 判 FAIL —— **12 分钟内 PASS→FAIL，是判据形态假红**。
+    #    ⇒ 定义改成「**最近 N 轮都没有 c1 步，且步集 ⊆ {b5,b8}**」；之后**照旧判
+    #    `crypto_batch_state()`** —— **库内不齐照样 FAIL，不放宽"库内齐不齐"这条**。
+    _B5_B8 = {"b5", "b8"}
+    no_c1_rounds = [r for r in tail_rounds
+                    if r.get("steps_n") == 0
+                    or (not r.get("has_c1") and set(r.get("step_ids") or []) <= _B5_B8)]
     if tail_rounds and len(no_c1_rounds) == len(tail_rounds):
         _n_busy = sum(1 for r in no_c1_rounds if (r.get("verdict") or "") != "PASS")
-        _kind = f"闸关/让路（其中让路 {_n_busy} 轮）" if _n_busy else "批处理闸关（0 步 PASS）"
+        _n_b5 = sum(1 for r in no_c1_rounds if r.get("steps_n") and not r.get("has_c1"))
+        _kind = (f"闸关/让路（其中让路 {_n_busy} 轮）" if _n_busy
+                 else "批处理闸关（0 步 PASS）")
+        if _n_b5:
+            _kind += f"，其中 {_n_b5} 轮是 b5 独立补跑（`_mode=b5` 只跑 b5+b8，设计如此）"
         gs = gate_state if gate_state is not None else crypto_batch_state()
         if gs.get("ok"):
             rep.add("C13", "日更 c1 推进量", "PASS",
