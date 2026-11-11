@@ -1465,6 +1465,62 @@ def attribute_short_gaps(items, probe, ledger_has) -> dict:
     return out
 
 
+def delisting_explains_short(day, delivery_date, sym_first, sym_last) -> bool:
+    """「根数不足」是否由**退市**解释（Lead 2026-11-11 ①）。True = **不算异常**。
+
+    🔴 起因（实测 2026-11-10）：`1000000BOBUSDT` / `PROMPTUSDT` / `PUMPBTCUSDT` 在
+    2026-10-05 09:00 退市，purge 清掉退市后的假零量尾后，该日 1m 只剩 540/541 根
+    （全天 1440）⇒ C3 判「根数不足·标了可重建却无原始层」**真异常** —— 但原始层分片在、
+    `rebuildable=true` 也是对的，**少的是退市后那段本来就不存在的行情**。
+
+    **三条边界（缺一条就退回判红）**：
+      ① `delivery_date` 必须存在；**空 ⇒ False**（负例 B：无退市日 ⇒ 仍判异常）
+      ② `day <= delivery_date`（退市日当天或之前；之后的数据本就该没有）
+      ③ **首根到 delivery 连续**：`sym_last` 必须 ≥ `delivery_date` 的日期
+         （即数据确实覆盖到退市日）⇒ **中间有空洞 / 数据没到退市日 ⇒ False**（负例 A）
+    ⚠️ 只豁免「**末段**不足」，**不豁免"中间缺"** —— 中间缺由「整天缺失」那几桶管，
+       本函数只管"当天根数没满"。
+    """
+    if delivery_date is None:
+        return False                      # ① 无退市日 ⇒ 不豁免（负例 B）
+    try:
+        _dd = delivery_date.date() if hasattr(delivery_date, "date") else delivery_date
+        _d = day if hasattr(day, "year") else _date.fromisoformat(str(day)[:10])
+    except Exception:                                     # noqa: BLE001
+        return False
+    if _d > _dd:
+        return False                      # ② 退市日之后 ⇒ 不豁免（那时本就没有数据）
+    if sym_last is None:
+        return False                      # ③ 拿不到末根 ⇒ fail-closed
+    try:
+        _last = sym_last if hasattr(sym_last, "year") else _date.fromisoformat(str(sym_last)[:10])
+    except Exception:                                     # noqa: BLE001
+        return False
+    if _last < _dd:
+        return False                      # ③ 数据没覆盖到退市日 ⇒ 可能是真断供（负例 A 的近亲）
+    return True
+
+
+def _sym_delivery(con, sym: str):
+    """`symbol_meta.delivery_date`（TIMESTAMP）；读不到/无此列 ⇒ None（fail-closed）。"""
+    try:
+        r = con.execute("SELECT try_cast(delivery_date AS TIMESTAMP) FROM symbol_meta "
+                        "WHERE symbol=?", [sym]).fetchone()
+        return r[0] if r else None
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
+def _sym_bar_range(con, sym: str, freq: str):
+    """该标的该档的 `(首根日, 末根日)`；拿不到 ⇒ (None, None)。"""
+    try:
+        r = con.execute("SELECT min(CAST(ts AS DATE)), max(CAST(ts AS DATE)) FROM kline "
+                        "WHERE symbol=? AND freq=?", [sym, freq]).fetchone()
+        return (r[0], r[1]) if r and r[0] else (None, None)
+    except Exception:                                     # noqa: BLE001
+        return (None, None)
+
+
 def _meta_rebuildable(sym: str, freq: str, day: str) -> bool | None:
     """事实层该单元的 `_meta.rebuildable`；读不到返回 None（当"未知"⇒ 仍判红，fail-closed）。"""
     import json as _js                                   # noqa: PLC0415
@@ -1702,7 +1758,7 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
     #    `rebuildable=false` = 已登记"不可重建"（AGENTS：crypto 历史物理不可再生）
     #    ⇒ 记 WARN、**不判红**（判它就等于要求物理做不到的事）；但**必须报出来**，不许静音。
     #    `rebuildable=true` 却找不到原始层 ⇒ **仍判红**（标签与事实矛盾，是真异常）。
-    _base_warn, _base_red = [], []
+    _base_warn, _base_red, _base_delist = [], [], []
     if bad_broken:
         _led2 = {(r[0], r[1], r[2]) for r in led}
         _attr0 = attribute_short_gaps(
@@ -1710,7 +1766,16 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
             lambda s, f, d: (s, f, _date.fromisoformat(d)) in _led2)
         for _it in (_attr0.get(SHORT_BASELINE_ONLY) or []):
             _rb = _meta_rebuildable(_it[0], _it[1], _it[2])
-            ( _base_warn if _rb is False else _base_red ).append(_it)
+            if _rb is False:
+                _base_warn.append(_it)
+            else:
+                # ★ 2026-11-11（Lead 批 ①）：**退市日能解释的「根数不足」不算异常**。
+                _dd = _sym_delivery(con, _it[0])
+                _f0, _l0 = _sym_bar_range(con, _it[0], _it[1])
+                if delisting_explains_short(_it[2], _dd, _f0, _l0):
+                    _base_delist.append(_it)
+                else:
+                    _base_red.append(_it)
         if _base_warn:
             _keep = set(map(tuple, _base_red))
             bad_broken = [x for x in bad_broken if tuple(x) in _keep]
@@ -1796,6 +1861,11 @@ def c3_minute_continuity(con, rep: Report, symbols: list, *, use_baseline: bool 
                            f"原始层无分片但库里有基线数据、`_meta.rebuildable=false` ⇒ "
                            f"**不是缺口**（AGENTS：crypto 历史物理不可再生），只报不判红"
                            f"；例：{[x[:3] for x in _base_warn[:3]]}")
+            if _base_delist:
+                det.append(f"**根数不足·退市日解释（不是异常）** {len(_base_delist)} 个 ⇒ "
+                           f"该标的在 `delivery_date` 当天/之前退市，末段根数天然不满"
+                           f"（原始层分片在、`rebuildable=true` 也对）⇒ 只报不判红"
+                           f"；例：{[x[:3] for x in _base_delist[:3]]}")
             if _base_red:
                 det.append(f"**根数不足·标了可重建却无原始层** {len(_base_red)} 个 ⇒ **真异常**"
                            f"（`rebuildable=true` 与「找不到分片」矛盾）⇒ 查原始层或修 `_meta`"
@@ -3730,6 +3800,23 @@ def _selftest_c15_cases() -> list:
     chk13 = ("共 4 组" in _t13 and "kline|1d" in _t13 and "kline|5m" in _t13
              and "funding" in _t13 and "open_interest" not in _t13
              and "另 1 组" in _t13)
+    # ⑭ C3 退市感知（Lead 2026-11-11 ①）—— 三条边界，缺一条就必须退回判红。
+    import datetime as _dtx
+    _pos = delisting_explains_short("2026-10-05", _dtx.datetime(2026, 10, 5, 9, 0),
+                                    _dtx.date(2026, 9, 1), _dtx.date(2026, 10, 5))
+    cases.append(("C3⑭a 正例：`delivery_date=2026-10-05` 且数据覆盖到该日 ⇒ "
+                  "「根数不足」由退市解释、**不算异常**（那 3 只 10-05 退市标的的形态）",
+                  _pos is True, f"得到 {_pos}"))
+    _negA = delisting_explains_short("2026-10-05", _dtx.datetime(2026, 10, 5, 9, 0),
+                                     _dtx.date(2026, 9, 1), _dtx.date(2026, 9, 20))
+    cases.append(("C3⑭b 负例A：有 `delivery_date` 但**数据没覆盖到退市日**（末根 09-20 < 退市日）"
+                  " ⇒ **仍判异常**（退市只豁免『末段不足』，不豁免『中间断供』）",
+                  _negA is False, f"得到 {_negA}"))
+    _negB = delisting_explains_short("2026-10-05", None,
+                                     _dtx.date(2026, 9, 1), _dtx.date(2026, 10, 5))
+    cases.append(("C3⑭c 负例B：`delivery_date` 为空但根数不足 ⇒ **仍判异常**"
+                  "（没有退市日就不许拿退市当理由）",
+                  _negB is False, f"得到 {_negB}"))
     cases.append(("C15⑬ 4 组同时命中 ⇒ 判词必须给**总组数（共 4 组）**+ **前 3 组点名** + "
                   "明示「另 1 组」；第 4 组不许被静默吞掉",
                   chk13, f"共4组={'共 4 组' in _t13} 前3点名={'kline|1d' in _t13 and 'funding' in _t13} "
