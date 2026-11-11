@@ -941,9 +941,16 @@ class UmClient(HttpClient):
                     raise UmProtocolError(
                         f"{m} {path} 返回 2xx 但响应体不是 JSON（前 200 字符）："
                         f"{self._redact(text[:200])}") from None
-                if isinstance(data, dict) and "code" in data and data.get("code") not in (None, 200):
-                    # 200 + code：某些实现会这样回错误（保守按错误处理）
-                    raise make_api_error(_as_int(data.get("code")), str(data.get("msg", "")),
+                # 🔴 `code` 可能是**字符串** `"200"`（2026-11-11 testnet 实测：`DELETE
+                #    /fapi/v1/algoOrder` 成功回 `{"code": "200", "msg": "success"}`）——
+                #    旧写法 `not in (None, 200)` 对字符串不成立 ⇒ **撤单成功却抛
+                #    `UmUnknownCode [200 UNRECOGNIZED] success`**，调用方把每张撤单都记成失败
+                #    （幂等/清孤儿单表面全红）。这里先归一再比。
+                _code_raw = data.get("code") if isinstance(data, dict) else None
+                _code_int = _as_int(_code_raw) if _code_raw is not None else None
+                if isinstance(data, dict) and "code" in data and _code_int not in (None, 200):
+                    # 2xx + 非 200 的业务码：某些实现会这样回错误（保守按错误处理）
+                    raise make_api_error(_code_int, str(data.get("msg", "")),
                                          http_status=status, ctx=f"{m} {path}")
                 return data
 
