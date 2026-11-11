@@ -243,13 +243,26 @@ RULES: list[dict] = [
         "date_col": "",                 # 用 CAST(funding_time AS DATE)
         "lake_since": "@INIT",
         "ident_lag": "{symbol}.funding",
+        # 🔴 **退市标的只有静态站月档**（2026-11-11 加，f3 假红的根因）：`crypto.funding` 的
+        #    API 通道只对**在飞**标的给数据；退市/归档标的（2026-11-11 实测 EOSUSDT /
+        #    FRONTUSDT / MATICUSDT，`symbol_meta.status = DELISTED_ARCHIVED`）只能从
+        #    `data.binance.vision` 的**月度 ZIP** 取 —— `加密归档源.py:97` 落的是
+        #    `<SYM>.fundingRate.gz`、归到**该月 1 日**目录（period='1M'），载荷是 gzip 包 ZIP。
+        #    不加这一行会怎样（现场）：57 个 (交易日 × 标识) 被判"对应日目录里没有原始层文件"
+        #    （2026-10-13~10-29 那 3 只连续每天各一条），而 `2026-10-01\<SYM>.fundingRate.gz`
+        #    里就躺着覆盖整个 10 月的源字节 —— **假红**，不是缺口。
+        #    ⚠️ 取证强度说准：这份走**字节解析**（`probe_vision_zip_csv` 解 ZIP→CSV 的时间列，
+        #    evidence=bytes），比 kline 那两条 `.csv` 的 meta 取证更硬；且仍要求
+        #    ① 期日目录里**真有**文件；② ZIP 的 CSV 里**真有**那一 UTC 日的行。
+        #    第三方通道（REST/API 的 `.funding` JSON）优先级不变：主 ident 仍排在最前。
+        "ident_alts": ["{symbol}.fundingRate"],
         # 同上：包 E 的 6 天回补把 525 份文件落在 `2026-10-13/`，判据须认它能覆盖 10-14~10-18
         # （否则 2625 处"缺"里绝大多数是**把已有字节判成没有** —— 那是判据口径问题，不是缺口）。
         "cover_semantics": True,
         "cover_probe": "binance_json",
         "cover_back_days": 60,
         "spec": "每个有资金费的 (UTC 日 × 标的) 都要有一份覆盖它的响应"
-                "（区间响应的字节可在更早的目录里，须能从字节证明）",
+                "（区间响应的字节可在更早的目录里，须能从字节证明；退市标的的月档 ZIP 算）",
     },
     # ── 加密统计族三兄弟（2026-11-11 登记，DEF-20261110-63）──────────────────
     #

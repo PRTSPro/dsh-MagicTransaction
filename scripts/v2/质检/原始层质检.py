@@ -397,6 +397,94 @@ def probe_binance_json(payload: bytes) -> set | None:
     return days or None
 
 
+def probe_vision_zip_csv(payload: bytes) -> set | None:
+    """data.binance.vision 的**归档 ZIP**（内含 CSV）→ 覆盖的 UTC 日集合。
+
+    形状（2026-11-11 实测）：`futures/um/monthly/fundingRate/<SYM>/<SYM>-fundingRate-<YYYY-MM>.zip`
+    的字节被 gzip 存成 `<SYM>.fundingRate.gz`，`RAW._payload_of` 解开 gzip 后就是 ZIP：
+        calc_time,funding_interval_hours,last_funding_rate
+        1790812800001,8,0.00010000
+    ⚠️ 两种 CSV 形态都要认（2026-11-11 实测）：fundingRate 档**有表头**（`calc_time`），
+    klines 档**无表头**、首列直接是 `open_time`（例 `1580457660000`，13 位毫秒）——
+    所以"有表头才跳过首行"要按内容判，不能一律当表头（否则丢一行）。
+    只认**时间列**（表头 `calc_time`/`open_time`/`fundingTime`/`time`，认不出取首列）且只认
+    毫秒/秒/ISO 三种可判定的形态 —— 认不出**不猜**（返回 None），与其它 prober 同口径；
+    16 位微秒（部分新归档改用 µs）本函数认不出 ⇒ None，宁可另加通道也不瞎折算。
+    ⚠️ 这是"字节 > 元数据"的第三条通道：`<SYM>.fundingRate.gz.meta` 的 `cover` 是 **null**
+    （`"note":"zip-bytes"`）⇒ 只有解 ZIP 才拿得到覆盖区间；`cover_probe=binance_json`
+    对 ZIP 字节 `json.loads` 必然失败 ⇒ 两条取证路径全空（2026-11-11 f3 假红的机制）。
+    """
+    if not payload or payload[:2] != b"PK":
+        return None
+    import io as _io
+    import zipfile as _zip
+    from datetime import datetime as _dt, timezone as _tz
+
+    def _one(v: str) -> str:
+        v = (v or "").strip().strip('"').strip()
+        if not v:
+            return ""
+        if v.isdigit():
+            n = int(v)
+            if 10 ** 12 <= n <= 10 ** 14:                     # 毫秒
+                return _dt.fromtimestamp(n / 1000.0, tz=_tz.utc).strftime("%Y-%m-%d")
+            if 10 ** 9 <= n < 10 ** 11:                       # 秒
+                return _dt.fromtimestamp(float(n), tz=_tz.utc).strftime("%Y-%m-%d")
+            return ""
+        if len(v) >= 10 and v[4:5] == "-" and v[7:8] == "-":
+            return v[:10]                                     # ISO 日期
+        return ""
+
+    days: set = set()
+    try:
+        zf = _zip.ZipFile(_io.BytesIO(payload))
+    except Exception:                                        # noqa: BLE001
+        return None
+    for name in zf.namelist():
+        if not name.lower().endswith(".csv"):
+            continue
+        try:
+            txt = zf.read(name).decode("utf-8", "replace")
+        except Exception:                                    # noqa: BLE001
+            continue
+        lines = txt.splitlines()
+        if len(lines) < 1:
+            continue
+        hdr = [h.strip().strip('"') for h in lines[0].split(",")]
+        idx = 0
+        body = lines[1:]                                      # 默认首行是表头
+        for want in ("calc_time", "open_time", "fundingTime", "time"):
+            if want in hdr:
+                idx = hdr.index(want)
+                break
+        else:
+            # 无表头（klines 归档就是这样）：首行本身是数据，不能丢
+            if _one(hdr[0] if hdr else ""):
+                body = lines
+        for ln in body:
+            parts = ln.split(",")
+            if len(parts) <= idx:
+                continue
+            d = _one(parts[idx])
+            if d:
+                days.add(d)
+    return days or None
+
+
+def probe_binance_any(payload: bytes) -> set | None:
+    """Binance 的两种归档形态：API JSON（逐页）⊕ 静态站月档 ZIP-CSV。
+
+    为什么要合成一个 prober：**同一条规则的同一天**，源字节可能来自任一通道 ——
+    退市标的（2026-11-11 实测 EOSUSDT/FRONTUSDT/MATICUSDT，API 早已不返）只有月档 ZIP，
+    在飞的标的只有 API JSON。规则只点一个 `cover_probe` 名字 ⇒ 那个名字背后必须两种都认，
+    否则"另一种归档形态"永远取证失败（f3 那 57 条假红的直接原因）。
+    """
+    got = probe_binance_json(payload)
+    if got:
+        return got
+    return probe_vision_zip_csv(payload)
+
+
 def probe_fut_jsonp(payload: bytes) -> set | None:
     """新浪 jsonp 合并容器 → 覆盖的**日历日**集合（bar 的 `d` 字段）。
 
@@ -450,7 +538,9 @@ def probe_tencent_day(payload: bytes) -> set | None:
     return days or None
 
 
-_COVER_PROBE = {"binance_json": probe_binance_json,
+_COVER_PROBE = {"binance_json": probe_binance_any,   # JSON ⊕ 月档 ZIP-CSV（2026-11-11 合流）
+                "binance_any": probe_binance_any,
+                "vision_zip_csv": probe_vision_zip_csv,
                 "fut_jsonp": probe_fut_jsonp,
                 "tencent_day": probe_tencent_day}
 
@@ -1958,6 +2048,70 @@ def _self_test() -> int:
             print(f"  ⑯c 两条命令 timeout_s 之和 {_sum5}s ≤ b1 的每域预算 400s（否则补落永远跑不到）：",
                   "OK" if _ok5c else "FAIL（预算吃掉补落 = 等于没接线）")
             ok &= bool(_ok5c)
+
+            # ⑰ **静态站月档 ZIP 也算覆盖**（2026-11-11 加：f3 那 57 条假红的根因）─────
+            #    现场：`crypto.funding` 报 57 个 (交易日 × 标识) "没有原始层文件"，全是
+            #    EOSUSDT/FRONTUSDT/MATICUSDT 在 2026-10-13~10-29 连续每天；那 3 只是退市标的
+            #    （`DELISTED_ARCHIVED`，API 早已不返），源字节只有 `data.binance.vision` 的
+            #    **月档 ZIP**（`<SYM>.fundingRate.gz`，落在 `<YYYY-MM>-01` 目录、`.meta.cover=null`）
+            #    ⇒ ident 名不在 alts、probe 只认 JSON ⇒ 两条取证路径全空 ⇒ 判成缺。
+            #    这里钉三件事：① ZIP 的 CSV 时间列能解析出日集合；② alt ident + 期日目录 +
+            #    **字节**取证 ⇒ 认得覆盖；③ ZIP 里**没有**那天的行 ⇒ 仍然不认（负例）。
+            #    负例化身：把 `probe_vision_zip_csv` 从注册表摘掉 ⇒ ② FAIL；
+            #              把 `covers_day` 换成"有 days 就算覆盖" ⇒ ③ FAIL。
+            import datetime as _dtm17
+            import io as _io17
+            import zipfile as _zip17
+
+            def _ms17(day17: str) -> int:
+                return int(_dtm17.datetime.fromisoformat(day17)
+                           .replace(tzinfo=_dtm17.timezone.utc).timestamp() * 1000)
+
+            def _zip17_of(ident17: str, days17) -> bytes:
+                buf = _io17.BytesIO()
+                with _zip17.ZipFile(buf, "w") as zf:
+                    zf.writestr(
+                        f"{ident17.split('.')[0]}-fundingRate-{d1[:7]}.csv",
+                        "calc_time,funding_interval_hours,last_funding_rate\n"
+                        + "".join(f"{_ms17(x)},8,0.00010000\n" for x in days17))
+                return buf.getvalue()
+
+            _zday17 = f"{d1[:7]}-01"            # 月档归档落点 = 当月 1 日目录
+            RAW.write("crypto", _zday17, "SELF7USDT.fundingRate", _zip17_of("SELF7USDT", [d1]))
+            RAW.write("crypto", _zday17, "SELF8USDT.fundingRate",
+                      _zip17_of("SELF8USDT", [_me._shift(d1, -40)]))
+            _me._DIR_CACHE.clear()
+            _me._RAWDAYS_CACHE.clear()
+            _me._COVER_CACHE.clear()
+            _zip_rule = {"name": "SELFTEST.zip", "domain": "crypto", "key": "",
+                         "table": "", "ident_lag": "{symbol}.funding",
+                         "cover_semantics": True, "cover_probe": "binance_json",
+                         "cover_back_days": 60}
+            _h17 = _me.cover_hit("crypto", d1, "SELF7USDT.funding", _zip_rule,
+                                 alt_idents=["SELF7USDT.fundingRate"])
+            _h17no = _me.cover_hit("crypto", d1, "SELF8USDT.funding", _zip_rule,
+                                   alt_idents=["SELF8USDT.fundingRate"])
+            _pd17 = _me.probe_vision_zip_csv(_zip17_of("SELF7USDT", [d1]))
+            # 无表头形态（klines 归档的 CSV 就是这样）：首行是数据，不许当表头丢掉
+            _buf17nh = _io17.BytesIO()
+            with _zip17.ZipFile(_buf17nh, "w") as _zf17nh:
+                _zf17nh.writestr(f"SELF9USDT-klines-{d1[:7]}.csv",
+                                 f"{_ms17(d1)},0.1,0.2,0.05,0.15,10,0\n")
+            _pd17nh = _me.probe_vision_zip_csv(_buf17nh.getvalue())
+            good17 = (bool(_h17) and _h17.get("evidence") == "bytes"
+                      and _h17.get("dir") == _zday17
+                      and _h17.get("ident") == "SELF7USDT.fundingRate"
+                      and not _h17no
+                      and _pd17 == {d1}
+                      and _pd17nh == {d1}
+                      and _me.probe_vision_zip_csv(b"not a zip") is None
+                      and _me.probe_vision_zip_csv(b"PK\x03\x04garbage") is None)
+            print(f"  ⑰ 月档 ZIP 覆盖（{_zday17} 的 ZIP 罩住 {d1} ⇒ 认得覆盖={bool(_h17)}，"
+                  f"取证 {(_h17 or {}).get('evidence')}/scope={(_h17 or {}).get('scope')}；"
+                  f"ZIP 里**没有**那天的行 ⇒ 认得覆盖={bool(_h17no)}（应 False）；"
+                  f"无表头 CSV 首行不丢 ⇒ {_pd17nh == {d1}}）：",
+                  "OK" if good17 else "FAIL（前者=把月档字节判成缺；中者=ZIP 在就认；后者=丢首行）")
+            ok &= bool(good17)
 
         finally:
             _me.lake_days = real
