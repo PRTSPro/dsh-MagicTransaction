@@ -240,12 +240,12 @@
           # ★ 2026-10-30 老板批（**红线③ prod 能力面**，明确表态「dev + prod 都加」）：
           #   「自动化任务」页的模型侧四个工具 schedule_create/list/update/delete。
           #   它 apply() 里 `ctx.inject(['schedule'])` 取 **Host 的 schedule 服务**
-          #   （= profile 里 `schedule-plus` 行提供，官方 dsh-schedule 行已 disabled），
-          #   官方 standard/ptc 预设挂的也是这一行（schedule-plus 的 patch 把 tool-schedule
-          #   重指到 @local/dsh-schedule-tools-plus）⇒ 我们原样跟随，不自己造工具。
+          #   （= 官方 @deepseek-ai/dsh-schedule 行提供，web-app 默认挂载），
+          #   官方 standard/ptc/cordis 预设挂的也是官方 @deepseek-ai/dsh-tool-schedule
+          #   ⇒ 我们原样跟随，不自己造工具（本地 rc.3 fork 已随 DSH 0.2.2-rc.1 退役）。
           #   ⚠️ 两个预设这 5 行必须**逐字相同**：预设体检对共有行做值级比对，差一个字符判漂移。
           - id: tool-schedule
-            name: '@local/dsh-schedule-tools-plus'
+            name: '@deepseek-ai/dsh-tool-schedule'
           - id: planning
             name: cordis:group
             group: true
@@ -492,12 +492,12 @@
           # ★ 2026-10-30 老板批（**红线③ prod 能力面**，明确表态「dev + prod 都加」）：
           #   「自动化任务」页的模型侧四个工具 schedule_create/list/update/delete。
           #   它 apply() 里 `ctx.inject(['schedule'])` 取 **Host 的 schedule 服务**
-          #   （= profile 里 `schedule-plus` 行提供，官方 dsh-schedule 行已 disabled），
-          #   官方 standard/ptc 预设挂的也是这一行（schedule-plus 的 patch 把 tool-schedule
-          #   重指到 @local/dsh-schedule-tools-plus）⇒ 我们原样跟随，不自己造工具。
+          #   （= 官方 @deepseek-ai/dsh-schedule 行提供，web-app 默认挂载），
+          #   官方 standard/ptc/cordis 预设挂的也是官方 @deepseek-ai/dsh-tool-schedule
+          #   ⇒ 我们原样跟随，不自己造工具（本地 rc.3 fork 已随 DSH 0.2.2-rc.1 退役）。
           #   ⚠️ 两个预设这 5 行必须**逐字相同**：预设体检对共有行做值级比对，差一个字符判漂移。
           - id: tool-schedule
-            name: '@local/dsh-schedule-tools-plus'
+            name: '@deepseek-ai/dsh-tool-schedule'
           - id: planning
             name: cordis:group
             group: true
@@ -800,7 +800,7 @@
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
           - id: tool-schedule
-            name: '@local/dsh-schedule-tools-plus'
+            name: '@deepseek-ai/dsh-tool-schedule'
           - id: compaction
             name: cordis:group
             group: true
