@@ -3340,6 +3340,16 @@
    "judge": null,
    "review_due": "2027-03-11",
    "note": null
+  },
+  "e64100048754": {
+   "title": "🚨 worktree 与主仓**共用 `CARGO_TARGET_DIR`** ⇒ 在 worktree 里编译会把**未合并分支的代码**落到主仓制品里（2026-11-11 ENG 实测，靠门禁「制品新鲜度」域抓到）",
+   "line": 3369,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-11",
+   "note": null
   }
  }
 }

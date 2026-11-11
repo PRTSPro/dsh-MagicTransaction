@@ -337,7 +337,9 @@ SOURCES: list[dict] = [
           ("scripts/v2/质检/t4_因子表.py", "src_codes_from_universe", "biz"),
           ("scripts/v2/质检/健康检查.py", "main", "biz"),
           ("scripts/v2/质检/缺口归因.py", "main", "biz"),
-          ("apps/strategy/snapshot.py", "_connect_biz", "biz"),
+          # 2026-11-11 摘除（缺陷单 B2 收口）：`snapshot.py` 归档进 `apps/strategy/_retired/`
+          # 后，`_connect_biz` 已改走 `dblink.attach_biz`（统一挂载层）——子树里不再有
+          # lake 路径字面量，按 on_absent=note 的约定"收敛掉就摘表"。
           ("apps/strategy/tests/run_tests.py", "test_perf_single", "biz"),
           ("apps/strategy/tests/run_tests.py", "test_perf_full_market", "biz"),
       ]],
@@ -1203,7 +1205,10 @@ def self_test(real_root: Path) -> int:
                   lambda t: t.replace('const LAKE_DIRS: &[(&str, &str)] = &[',
                                       '// 反向控制：加一行注释\nconst LAKE_DIRS: &[(&str, &str)] = &[', 1)))
         case("c15", "例15 反向控制：存量硬编码收敛掉仍绿（只附注）", False, "",
-             _mut("apps/strategy/snapshot.py",
+             # 2026-11-11：原夹具 `apps/strategy/snapshot.py::_connect_biz` 已收敛进
+             # `dblink.attach_biz` 并归档，改用仍带存量硬编码的 `test_perf_single`
+             # （同文件 `test_perf_full_market` 仍保留字面量，故 discover 不会报未登记）。
+             _mut("apps/strategy/tests/run_tests.py",
                   lambda t: t.replace("ducklake:sqlite:" + _F("ducklake"),
                                       "ducklake:sqlite:<由 lakedb 提供>", 1)))
         case("c16", "例16 反向控制：改一处 lake 别名之外的代码仍绿", False, "",

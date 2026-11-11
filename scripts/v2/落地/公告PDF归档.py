@@ -112,10 +112,10 @@ def check_gate(as_json: bool = False) -> bool:
         log(f"公告PDF归档：{why}")
         return True
     if as_json:
-        print(json.dumps({"schema": 1, "ok": True, "command": "公告PDF归档 --gate",
-                          "data": {"enabled": False, "why": why,
-                                   "gate_file": str(GATE_FILE), "skipped": True}},
-                         ensure_ascii=False), flush=True)
+        from _cli import emit_envelope      # 共享层正本（门禁「跨域写登记」D3 的唯一实现）
+        emit_envelope("公告PDF归档 --gate", True,
+                      {"enabled": False, "why": why,
+                       "gate_file": str(GATE_FILE), "skipped": True})
     else:
         print(f"[SKIP] 公告PDF归档：{why} ⇒ 本轮不跑"
               f"（打开方式：写 `{GATE_FILE}` = "

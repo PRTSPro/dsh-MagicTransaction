@@ -737,8 +737,8 @@ def main() -> int:
             cov = fact_coverage(_c)
         finally:
             _c.close()
-        print(json.dumps({"schema": 1, "ok": True, "command": "财务免费源日更",
-                          "data": cov}, ensure_ascii=False, default=str), flush=True)
+        from _cli import emit_envelope      # 共享层正本（门禁「跨域写登记」D3）
+        emit_envelope("财务免费源日更", True, cov)
         return 0
     if "--fact-backfill" in sys.argv:
         _c = duckdb.connect()
@@ -749,8 +749,8 @@ def main() -> int:
             _c.close()
         log(f"事实层回填：{res['periods']} 期（写 {res['written']} / 跳过 {res['skipped']}，"
             f"{res['rows']:,} 行）")
-        print(json.dumps({"schema": 1, "ok": True, "command": "财务免费源日更",
-                          "data": {"backfill": res}}, ensure_ascii=False, default=str), flush=True)
+        from _cli import emit_envelope      # 共享层正本（门禁「跨域写登记」D3）
+        emit_envelope("财务免费源日更", True, {"backfill": res})
         return 0
 
     # 🔴 `--dry-run` 短路（2026-10-21 批 C）：必须落在**第一次写入之前** ——

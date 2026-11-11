@@ -52,10 +52,10 @@ from ..errors import BadArgs
 def _connect_biz():
     """业务层(DuckLake)只读连接:USE biz 后表名无前缀(2026-09-28 切换)"""
     con = duckdb.connect()
-    con.execute("LOAD ducklake")
-    con.execute("LOAD sqlite")
-    con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS biz "
-                "(DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
+    # 2026-11-11（缺陷单 B2 收口）：硬编码 ATTACH 改走统一挂载层 —— 路径与 lake 形态的
+    # 唯一真相在 `dblink`（`lakedb.LAKES`），此处不再自带 catalog/data 字面量
+    # （门禁「注册表同构」「挂载硬编码收敛」「跨盘一致性」三域因此不再点名本文件）。
+    dblink.attach_biz(con)
     con.execute("USE biz")
     return con
 

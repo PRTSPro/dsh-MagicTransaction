@@ -910,12 +910,12 @@ def print_verdicts(as_json: bool = False) -> int:
     rows = verdict_rows()
     n_ok = sum(1 for _n, v, _w in rows if v.startswith("通"))
     if as_json:
-        print(json.dumps({"schema": 1, "ok": True, "command": CMD,
-                          "data": {"domains": [{"domain": n, "verdict": v, "why": w}
-                                               for n, v, w in rows],
-                                   "n_ok": n_ok,
-                                   "n_lakes": len(DOMAIN_VERDICTS)}},
-                         ensure_ascii=False, indent=2))
+        from _cli import emit_envelope      # 共享层正本（门禁「跨域写登记」D3）
+        emit_envelope(CMD, True,
+                      {"domains": [{"domain": n, "verdict": v, "why": w}
+                                   for n, v, w in rows],
+                       "n_ok": n_ok,
+                       "n_lakes": len(DOMAIN_VERDICTS)}, indent=2)
         return 0
     print(f"== {CMD} · 逐域结论（{len(DOMAIN_VERDICTS)} 个 lake + "
           f"{len(DOMAIN_NOT_APPLICABLE)} 个不适用）==")
@@ -1064,16 +1064,15 @@ def main(argv: list) -> int:
         rc = 2
 
     if a.json:
+        from _cli import emit_envelope      # 共享层正本（门禁「跨域写登记」D3）
         if len(todo) == 1:
             res = results[todo[0]]
-            print(json.dumps({"schema": 1, "ok": all_ok and not skipped, "command": CMD,
-                              "data": res}, ensure_ascii=False, default=str))
+            emit_envelope(CMD, all_ok and not skipped, res)
         else:
-            print(json.dumps({"schema": 1, "ok": all_ok and not skipped, "command": CMD,
-                              "data": {"domains": todo, "results": results,
-                                       "skipped": [{"domain": n, "verdict": v, "why": w}
-                                                   for n, v, w in skipped]}},
-                             ensure_ascii=False, default=str))
+            emit_envelope(CMD, all_ok and not skipped,
+                          {"domains": todo, "results": results,
+                           "skipped": [{"domain": n, "verdict": v, "why": w}
+                                       for n, v, w in skipped]})
     else:
         for n in todo:
             _print_domain(a, results[n], all_ok)

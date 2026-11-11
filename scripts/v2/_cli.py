@@ -248,7 +248,8 @@ def emit_subcommands_json(command: str, subcommands) -> None:
                        "data": {"commands": rows, "n": len(rows)}}, ensure_ascii=False))
 
 
-def emit_envelope(command: str, ok: bool, data=None, code: str = "", msg: str = "") -> None:
+def emit_envelope(command: str, ok: bool, data=None, code: str = "", msg: str = "",
+                  indent: int | None = None) -> None:
     r"""**Python 侧 JSON envelope 的唯一共享实现**（`契约冻结清单` §1 的 `schema=1` 形态）。
 
     格式（**逐字节冻结**，与 `落地\加密事实层.py` / `加密日更.py` 历史上的私有副本一致）::
@@ -272,7 +273,7 @@ def emit_envelope(command: str, ok: bool, data=None, code: str = "", msg: str = 
         doc["code"] = code
     if msg:
         doc["msg"] = msg
-    print(_json.dumps(doc, ensure_ascii=False, default=str), flush=True)
+    print(_json.dumps(doc, ensure_ascii=False, default=str, indent=indent), flush=True)
 
 
 # ────────────────────────────────────────────────── 自检（`python _cli.py --self-test`）

@@ -278,7 +278,7 @@ def write_fact(con, dataset: str, day: str, sql: str) -> dict:
     ⚠️ `sql` 必须**自足**：DuckDB 的 `COPY (...) TO` 不接受 prepared 参数 ⇒ 日期由调用方
     以 `DATE 'YYYY-MM-DD'` 字面量内联（日期全部由本脚本从交易日历生成，非外部输入）。
 
-    🔴 硬约束 3：不允许直接写 `fact\`，写入一律 `.parquet.tmp` → `os.replace`。
+    🔴 硬约束 3：不允许直接写 `fact\\`，写入一律 `.parquet.tmp` → `os.replace`。
     写后回读行数（fail-closed：不只看 COPY 的返回值），并落 `_meta.json` 记来源与 sha256。
     """
     if not FACT_ON:
