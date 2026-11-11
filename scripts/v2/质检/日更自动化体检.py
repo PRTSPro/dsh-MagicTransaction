@@ -2342,8 +2342,15 @@ def self_test() -> int:
     #    （引擎 22:44:40 重启），11-11 02:51 那轮台账 `day=20261110`、`exit_code=0`、
     #    声明窗口 `--start 2026-11-05 --end 2026-11-11` ⇒ 当天的活已经干了。
     #    判据不许因此"看不见中断"，也不许让**没覆盖**的后续成功混成绿。
+    # 🔴 2026-11-11（门禁「跨盘一致性」D1）：证据路径**由 ROOT 派生**，不许再写死盘符。
+    #    原先这 4 处写 r"E:\A-data\_state\..." ⇒ 本文件字面量 5 处 > 基线 1 处 ⇒ D1 判红。
+    #    判据要的是"停手写盘符"，不是"收编进基线"（`跨盘一致性.py:257`：只认代码，注释/docstring 不算）。
+    #    ⚠️ `covered_by.ledger` 的消费方是**字符串**（判据里做 `"025109" in ledger`）⇒ 用 str() 包一层，
+    #    否则 `in` 对 Path 会 TypeError。生成结果与原字面量**逐字节相同**，行为不变。
+    _HEAL_LEDGER_025109 = str(ROOT / "_state" / "日更" / "机械_research_20261111-025109.json")
+    _HEAL_LEDGER_023134 = str(ROOT / "_state" / "日更" / "机械_research_20261111-023134.json")
     _heal_ok = {"research": [{
-        "path": r"E:\A-data\_state\日更\机械_research_20261111-025109.json",
+        "path": _HEAL_LEDGER_025109,
         "started": _dt11(2026, 11, 11, 2, 51, 9), "day": "20261110", "exit_code": 0,
         "verdict": "PASS", "windows": [(_d11(2026, 11, 5), _d11(2026, 11, 11))],
         "catchup": True}]}
@@ -2362,7 +2369,7 @@ def self_test() -> int:
        and bool(_h30[0]["killed_by"]) and bool(_h30[0]["evidence"])
        and _i30["rows"][0]["due"] == 2 and _i30["rows"][0]["fired"] == 1)
     _heal_bad = {"research": [{
-        "path": r"E:\A-data\_state\日更\机械_research_20261111-025109.json",
+        "path": _HEAL_LEDGER_025109,
         "started": _dt11(2026, 11, 11, 2, 51, 9), "day": "20261108", "exit_code": 0,
         "verdict": "PASS", "windows": [(_d11(2026, 11, 1), _d11(2026, 11, 8))],
         "catchup": True}]}
@@ -2376,7 +2383,7 @@ def self_test() -> int:
        and (_i31["rows"][0].get("healed") or []) == []
        and _i31["rows"][0]["unresolved_interrupted"] == ["2026-11-10 22:40"])
     _heal_nowin = {"research": [{
-        "path": r"E:\A-data\_state\日更\机械_research_20261111-025109.json",
+        "path": _HEAL_LEDGER_025109,
         "started": _dt11(2026, 11, 11, 2, 51, 9), "day": "20261109", "exit_code": 0,
         "verdict": "PASS", "windows": [], "catchup": False}]}
     _f32, _i32 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
@@ -2386,7 +2393,7 @@ def self_test() -> int:
        bool(_f32) and any("无声明窗口" in f for f in _f32)
        and (_i32["rows"][0].get("healed") or []) == [])
     _heal_fail = {"research": [{
-        "path": r"E:\A-data\_state\日更\机械_research_20261111-023134.json",
+        "path": _HEAL_LEDGER_023134,
         "started": _dt11(2026, 11, 11, 2, 31, 34), "day": "20261110", "exit_code": 1,
         "verdict": "FAIL", "windows": [(_d11(2026, 11, 5), _d11(2026, 11, 11))],
         "catchup": True}]}
