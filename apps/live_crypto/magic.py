@@ -1763,6 +1763,34 @@ def _codes(out: dict) -> dict:
     return dict(sorted(codes.items(), key=lambda kv: -kv[1]))
 
 
+def _stops_summary(out: dict) -> dict | None:
+    """把 `out["signal_stops"]` 压成轮明细里的小摘要（C12 读它）。
+
+    `None` = 本轮没有该字段（旧轮次 / 未走到该段）⇒ C12 判"不适用"，不判红。
+    """
+    ss = out.get("signal_stops")
+    if not isinstance(ss, dict):
+        return None
+    def _n(k: str) -> int:
+        v = ss.get(k)
+        return len(v) if isinstance(v, list) else 0
+    refused = ss.get("refused") or []
+    return {
+        "ok": bool(ss.get("ok")),
+        "dry": bool(ss.get("dry_run")),
+        "n_positions": ss.get("n_positions"),
+        "n_stop_px": ss.get("n_stop_px"),
+        "placed": _n("placed"),
+        "kept": _n("kept"),
+        "refused": len(refused),
+        # 🔴 lb 腿（设计性无价位）：**显式留痕**，不许静默放过
+        "not_held": [str(s) for s in (ss.get("not_held") or [])][:20],
+        "refused_sample": [{"symbol": r.get("symbol"), "reason": str(r.get("reason") or "")[:160]}
+                           for r in refused[:2]],
+        "error": (str(ss.get("error") or "")[:160] or None),
+    }
+
+
 def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
                       exec_on: bool, dry_run: bool) -> None:
     """把本轮**关键指标**追加到 `<state>/magic_rounds.jsonl`（滚动保留 `ROUND_LOG_MAX` 条）。
@@ -1833,6 +1861,10 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         "targets_expired_symbols": ((out.get("targets_expired") or {}).get("symbols") or [])[:20],
         "reconcile": ((out.get("reconcile") or {}).get("verdict")
                       if isinstance(out.get("reconcile"), dict) else None),
+        # 🔴 2026-11-11（C12 的数据来源）：**策略止损单覆盖**必须每轮留痕，否则
+        #    "有持仓但没有交易所侧止损"只能靠人去 `openAlgoOrders` 肉眼比。
+        #    只留计数 + 符号样本（文件滚动 500 条，别把整轮 dict 塞进来）。
+        "signal_stops": _stops_summary(out),
         "cache": out.get("cache"),
     }
     path = st / "magic_rounds.jsonl"

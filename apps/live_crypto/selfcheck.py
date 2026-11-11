@@ -24,6 +24,7 @@ r"""selfcheck.py —— 加密实盘的**运行体检**（一条命令回答"策
 | **C8 持仓在白名单外**（2026-10-27 加，**只报不拦**） | 最新持仓快照里 `amt≠0` 的标的是否都在 `<state>/liquidity.json` 的 narrowed 白名单内 | 标的掉出白名单 ⇒ **平仓单会被 R_SYMBOL 拒**（老板 2026-10-27 选"保持 fail-closed + 只报警"） |
 | **C9 bars 缓存覆盖**（2026-10-27 加；2026-10-28 按周期） | `bars_cache.stats()`：判据随**活跃策略周期**（5m/layer_event ⇒ 完整 4h 桶 ≥ 60；其它 ⇒ bar 根数 ≥ min_bars），且水位落后 ≤ 2 根本周期 bar | 窗口不够 ⇒ 策略 4h 腿口径失真（DEF-20261027-14，magic 引擎专用） |
 | **C10 对账非空转**（2026-11-01，DEF-20261031-06 ④） | 台账 `reconcile` 表最近 N 条的 `checked.orders/trades`：**全都为 0** ⇒ 红 | 对账在跑但**一条都没比过**（旧实现只比 openOrders，MARKET 单恒 0）⇒ "零异常"是假的 |
+| **C12 持仓有策略止损单**（2026-11-11 加） | 轮明细 `signal_stops`：`refused>0` 红 / `ok=False` 红 / `已覆盖 < n_positions − not_held` 红；`not_held`（lb 腿设计性无价位）⇒ **黄 + 列符号**，不静默放过、也不把容器打 unhealthy | 有持仓但**没有交易所侧止损**（容器挂了就裸奔）—— testnet T1~T4 验过"挂得上"之后才加，避免判据红在一片"挂不上"上 |
 | **C11 业务非空转**（2026-11-01，DEF-20261031-09 ②；**2026-11-10 老板签字 + 口径更正**） | `magic_rounds.jsonl` 里**连续空决策点**数（**1 点 = 活跃策略的「信号栅格」**，如 `grid_hours=4` ⇒ 4 小时/点；执行 bar 只是盯市栅格）：**黄 ≥ 35 / 红 ≥ 73**；另有一条**独立硬判据**：连续 `NOFILL_STREAK_N` 轮「`planned>0` 但 `placed==0`（且不是"已到目标"的合法拒单）」⇒ 直接红并报 `rejected_codes` | 引擎每轮都在跑（C1/C2 绿）却**连续空窗超过历史最长**（11-08 基线：一年 n=74 段、按 4h 栅格点计，P95=34 / 最长 72）⇒ 要么 EXEC 被关、要么目标解析死住、要么调度器空转；后一条抓的是"信号堆住不下单" |
 
 退出码：`0` 全绿 / `1` 有红。`--json` 给 envelope。`--healthcheck` 给容器
@@ -312,6 +313,14 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
             "未启用 magic 引擎（无 magic_rounds.jsonl）⇒ 本判据不适用"
             "（intraday 引擎暂无轮次明细，属已知缺口）")
 
+    # ── C12 持仓无策略止损单（2026-11-11；数据源 = 轮明细里的 signal_stops 摘要）──
+    #    只读 `<state>/magic_rounds.jsonl`，不依赖台账 ⇒ 与 C7/C11 同款放在台账分支之前。
+    try:
+        _c12 = _signal_stops_check(sd)
+        add("C12", "持仓有策略止损单", _c12["ok"], _c12["detail"], level=_c12["level"])
+    except Exception as e:                                # noqa: BLE001
+        add("C12", "持仓有策略止损单", False, f"无法判定：{type(e).__name__}: {str(e)[:80]}")
+
     # ── 台账相关 C1 / C4 / C5 / C6 / C8 ──
     lp = _ledger_path(sd)
     con = None
@@ -499,6 +508,69 @@ def _check_reconcile_not_vacuous(con, *, lookback: int = RECONCILE_VACUOUS_LOOKB
     return False, (f"最近 {n} 条对账**全部空转**（checked.orders/trades 都是 0，"
                    f"最近一次 {last_vac_ts}）⇒ 权益/订单维度一次都没真正核对过，"
                    f"『零异常』不构成结论。见 DEF-20261031-06")
+
+
+def _signal_stops_check(state_dir: Path) -> dict:
+    """C12：**持仓无策略止损单**（2026-11-11，lead 要求；testnet T1~T4 已验过才敢加）。
+
+    数据来源：`magic_rounds.jsonl` 最后一轮的 `signal_stops` 摘要（`magic._stops_summary`）。
+
+    ## 判什么
+    * **红**：`signal_stops.ok is False`（挂/撤单过程出错，如交易所拒单）；
+    * **红**：`refused > 0`（挂单被拒 —— 典型 `-2021` 价位已被穿过 / `-4509` 空仓 / `-4130` 已有一张）；
+    * **红**：`有价位的持仓数 < 应覆盖数`。应覆盖数 = `n_positions - len(not_held)`
+      （`not_held` = 有持仓、但策略没给 `stop_px` 的标的）；
+    * **黄**（不是静默）：`not_held` 非空 ⇒ 明细里**列出符号**并写明"这些持仓无策略价位
+      （`lb` 腿设计性拆除 / 决策里没有 `stop_px`）—— **已知口径差**"。
+      黄不改 rc（与 C11 同款理由：预警不该把容器打成 unhealthy）。
+
+    ⚠️ **为什么"无价位的持仓"不能判红**：`lb` 腿是**设计性无止损**（老板 2026-11-11 已认），
+    判红会让判据长期恒红 ⇒ 只能显式登记成黄 + 列符号。**这就是"豁免必须显式"的意思**。
+
+    返回 `{"ok","level","detail"}`；`signal_stops` 缺失（旧轮次）⇒ `{"ok": True, "level": "skip"}`。
+    """
+    rounds = _tail_rounds(state_dir, lookback=3)
+    if not rounds:
+        return {"ok": True, "level": "skip",
+                "detail": "读不到 magic_rounds.jsonl ⇒ 本判据不适用（判据缺失 ≠ 通过）"}
+    latest = None
+    for r in reversed(rounds):
+        if isinstance(r.get("signal_stops"), dict):
+            latest = r["signal_stops"]
+            break
+    if latest is None:
+        return {"ok": True, "level": "skip",
+                "detail": "最近几轮没有 signal_stops 字段（旧版本轮次）⇒ 本判据不适用"}
+    if latest.get("dry"):
+        return {"ok": True, "level": "skip",
+                "detail": "该轮 dry（EXEC=off）⇒ 只产计划不挂单，止损覆盖不判红"}
+
+    n_pos = int(latest.get("n_positions") or 0)
+    not_held = list(latest.get("not_held") or [])
+    covered = int(latest.get("kept") or 0) + int(latest.get("placed") or 0)
+    expect = max(0, n_pos - len(not_held))
+    refuses = int(latest.get("refused") or 0)
+    parts = [f"持仓 {n_pos} / 应覆盖 {expect} / 已覆盖 {covered}"]
+    if not_held:
+        parts.append(f"无策略价位 {len(not_held)}（{'、'.join(not_held[:5])}）"
+                     f"—— lb 腿设计性拆除/该腿无 stop_px，**已知口径差**")
+    if refuses:
+        smp = latest.get("refused_sample") or []
+        why = "；".join(f"{s.get('symbol')}: {str(s.get('reason'))[:80]}" for s in smp[:2])
+        parts.append(f"挂单被拒 {refuses} 张（{why}）")
+    if latest.get("error"):
+        parts.append(f"过程错误：{latest['error']}")
+
+    if latest.get("ok") is False:
+        return {"ok": False, "level": "fail", "detail": "；".join(parts) + " ⇒ 止损挂/撤过程出错"}
+    if refuses > 0:
+        return {"ok": False, "level": "fail", "detail": "；".join(parts) + " ⇒ 有挂单被拒"}
+    if covered < expect:
+        return {"ok": False, "level": "fail",
+                "detail": "；".join(parts) + " ⇒ **有持仓但没有对应的整仓止损单**"}
+    if not_held:
+        return {"ok": True, "level": "warn", "detail": "；".join(parts) + " ⇒ 覆盖完整（余为已知口径差）"}
+    return {"ok": True, "level": "ok", "detail": "；".join(parts) + " ⇒ 覆盖完整"}
 
 
 def _tail_rounds(state_dir: Path, *, lookback: int) -> list[dict] | None:
