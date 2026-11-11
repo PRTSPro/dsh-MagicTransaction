@@ -1671,10 +1671,7 @@ mod tests {
             super::rebase_root(&cat, root),
             "ducklake:sqlite:/data/lakes/ducklake/catalog.db"
         );
-        assert_eq!(
-            super::rebase_root(&data, root),
-            "/data/lakes/ducklake/data"
-        );
+        assert_eq!(super::rebase_root(&data, root), "/data/lakes/ducklake/data");
 
         // 3) 只换**第一处**（路径中段若恰好含同一串，不许被误伤）
         let odd = "E:/A-data/ducklake/E:/A-data/data";
@@ -1759,6 +1756,12 @@ mod tests {
     /// `.rs` 里出现「`ducklake:sqlite:` 紧跟盘符」= 写死路径 ⇒ FAIL。
     /// 变红方式：在任意 .rs 里加一行
     /// `let _d = "ducklake:sqlite:" + 盘符 + "/A-data/ducklake/catalog.db";` ⇒ 本测试立刻 FAIL。
+    ///
+    /// ⚠️ **扫描根 = 三个源码树**（`scripts` / `apps` / `crates`），与 acceptance 的 `rg` 同一分母。
+    /// 2026-11-12（批3 合并收口）修：原来从仓根全树遍历 ⇒ 把 `工作区\` 里的**历史导出快照**
+    /// （`_export*`/`_bak` 下收敛前的 `main.rs` 副本）和 `.agents\worktrees\` 的旧副本也扫进来，
+    /// 63 条命中全部是过程产物、真实源码 0 条 ⇒ 判据假红。收窄到三个源码树**不是放宽**：
+    /// 新增写死盘符仍必红（真源码就在这三棵树里），只是不再把"仓库快照"当源码判。
     #[test]
     fn no_hardcoded_ducklake_dsn_in_rust_sources() {
         // 拆开拼 needle：本测试源码自己不许命中
@@ -1766,7 +1769,11 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..");
-        let mut stack = vec![root.clone()];
+        let mut stack: Vec<std::path::PathBuf> = ["scripts", "apps", "crates"]
+            .iter()
+            .map(|d| root.join(d))
+            .filter(|p| p.is_dir())
+            .collect();
         let mut hits: Vec<String> = Vec::new();
         let mut scanned = 0usize;
         while let Some(d) = stack.pop() {
@@ -1801,10 +1808,7 @@ mod tests {
                 }
             }
         }
-        assert!(
-            scanned > 0,
-            "一个 .rs 都没扫到 —— 扫描根算错了（{root:?}）"
-        );
+        assert!(scanned > 0, "一个 .rs 都没扫到 —— 扫描根算错了（{root:?}）");
         assert!(
             hits.is_empty(),
             "发现写死盘符的 DuckLake DSN（改走 paths::lake_root() / LakeSpec::catalog()）：{hits:#?}"

@@ -12,7 +12,6 @@ pub const TABLES_SPEC: &str = "eaw-wf2-combining0-ansi-strip/unidata-15.1.0";
 pub const WIDE_RANGES: usize = 120;
 pub const ZERO_RANGES: usize = 192;
 
-
 /// 东亚宽/全角码位（`east_asian_width` ∈ {W, F}）⇒ 2 列。
 pub const WIDE: &[(u32, u32)] = &[
     (0x1100, 0x115F),

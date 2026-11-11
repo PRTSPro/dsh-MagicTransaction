@@ -6,8 +6,8 @@
 use serde_json::Value;
 
 use crate::render::{
-    Palette, disp_width, fmt_int, fmt_money, fmt_pct, fmt_price, fmt_vol, grid, group_fixed, pad, py_round,
-    table,
+    Palette, disp_width, fmt_int, fmt_money, fmt_pct, fmt_price, fmt_vol, grid, group_fixed, pad,
+    py_round, table,
 };
 
 pub const SIDE_CN: [(&str, &str); 2] = [("buy", "买入"), ("sell", "卖出")];

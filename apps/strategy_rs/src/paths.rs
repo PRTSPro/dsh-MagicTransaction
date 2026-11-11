@@ -116,7 +116,8 @@ mod tests {
 
     /// **跨 crate 对拍**：md_tools 正本 `paths.rs` 的 `FACT_ROOT` + `/xdxr` 必须等于本常量。
     #[test]
-    fn fact_root_matches_md_tools() {        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    fn fact_root_matches_md_tools() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts/md_tools/src/paths.rs");
         let src = std::fs::read_to_string(&p)
             .unwrap_or_else(|e| panic!("读不到 md_tools 正本 {}：{e}", p.display()));
@@ -168,7 +169,10 @@ mod tests {
             lake_catalog("ducklake_pools"),
             format!("ducklake:sqlite:{lr}/ducklake_pools/catalog.db")
         );
-        assert_eq!(lake_data("ducklake_pools"), format!("{lr}/ducklake_pools/data"));
+        assert_eq!(
+            lake_data("ducklake_pools"),
+            format!("{lr}/ducklake_pools/data")
+        );
         // 只许有一处 lake 根：出现两处说明有人把根又抄进了别的段
         assert_eq!(
             lake_catalog("ducklake_pools").matches(&lr).count(),
