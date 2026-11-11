@@ -232,10 +232,11 @@ SOURCES: list[dict] = [
          role="registry", keys="with_retired", fields=(), discover="none",
          why="契约冻结清单（可加不可减；含 `bt`）"),
     # ---------------------------------------------------------- 单湖路径常量（Rust）
-    dict(rel="scripts/md_tools/src/main.rs", symbol="DUCKLAKE_ATTACH", kind="path_const",
-         role="path_const", bind="biz", expect="catalog", discover="D1", why="业务层 attach 常量"),
-    dict(rel="scripts/md_tools/src/main.rs", symbol="DUCKLAKE_DATA", kind="path_const",
-         role="path_const", bind="biz", expect="data", discover="D1", why="业务层 data 常量"),
+    # 🔴 2026-11-12（DEF-20261110-68 DSN 收敛后合并收口）：`main.rs` 的 `DUCKLAKE_ATTACH` /
+    #    `DUCKLAKE_DATA` 两个写死盘符的常量**已不存在** —— `LakeSpec` 只存 `dir`，
+    #    DSN/DATA 由 `LakeSpec::catalog()` / `data()` 从 `paths::lake_root()` 现拼。
+    #    登记项随之摘除（按 on_absent=note 的约定"收敛掉就摘表"）；新的覆盖形态是
+    #    上面 `LAKES` 那条 `rs_lakes_spec` 的 `dir` 字段级核对 + 下面 `biz_attach` 的派生核对。
     # 🔴 2026-11-11（DEF-20261110-42）：原 `IND_LAKE_DIR` **常量**改成运行期派生函数
     #    （`ind_lake_dir()` → `ind_lake_dir_from(&paths::lake_root())`），因为它要跟
     #    `ADATA_LAKE_ROOT` 重定基。⇒ 登记项跟着换 kind（`rs_derivation`），
@@ -243,16 +244,28 @@ SOURCES: list[dict] = [
     dict(rel="scripts/md_tools/src/ind.rs", symbol="ind_lake_dir", kind="rs_derivation",
          role="path_const", bind="ind", expect="dir", discover="none",
          why="`build-ind --out` 的 fail-closed 白名单源（指错=校验失效）；常量→运行期派生后同义"),
-    dict(rel="apps/sim_train_rs/src/market.rs", symbol="DUCKLAKE_ATTACH", kind="path_const",
-         role="path_const", bind="biz", expect="catalog", discover="D1", why="sim_train_rs 只读行情层"),
-    dict(rel="apps/sim_train_rs/src/market.rs", symbol="DUCKLAKE_DATA", kind="path_const",
-         role="path_const", bind="biz", expect="data", discover="D1", why="sim_train_rs 只读行情层"),
-    dict(rel="apps/strategy_rs/src/pool.rs", symbol="DEFAULT_DB", kind="path_const",
-         role="path_const", bind="pools", expect="dir", discover="D1", why="池库缺省目录（db=目录）"),
-    dict(rel="apps/strategy_rs/src/pool.rs", symbol="BIZ_ATTACH", kind="path_const",
-         role="path_const", bind="biz", expect="catalog", discover="D1", why="池库挂业务层做校验"),
-    dict(rel="apps/strategy_rs/src/pool.rs", symbol="BIZ_DATA", kind="path_const",
-         role="path_const", bind="biz", expect="data", discover="D1", why="池库挂业务层做校验"),
+    # 2026-11-12（DSN 收敛后合并收口）：`market.rs` 的 `DUCKLAKE_ATTACH`/`DUCKLAKE_DATA`
+    # 两个写死盘符常量已不存在 ⇒ 换形态登记：目录名字面量 + 派生函数（写死盘符即红）。
+    # ⚠️ 已知边界（本轮登记时实测，**不是放宽**）：裸目录名常量（`"ducklake"`，无 `ducklake_`
+    #    前缀、无 `/`、无 `.db`）**发现器看不见**（D1 只认全限定路径；D2 要 `ducklake_` 或尾缀；
+    #    D3 要 ≥3 个目录）⇒ 这三条用 `discover="none"`，由 `path_const` 的**值级核对**兜住
+    #    （改错目录仍红；符号被删/改名 ⇒ 判据异常 ⇒ 红，不降级）。发现器覆盖洞记在报告 §未验证。
+    dict(rel="apps/sim_train_rs/src/market.rs", symbol="BIZ_LAKE_DIR", kind="path_const",
+         role="path_const", bind="biz", expect="dir", discover="none",
+         why="sim_train_rs 只读行情层：业务层目录名（收敛后唯一的 lake 字面量）"),
+    dict(rel="apps/sim_train_rs/src/market.rs", symbol="biz_attach", kind="rs_derivation",
+         role="path_const", bind="biz", expect="catalog", discover="none",
+         why="业务层 DSN 由 `lake_root()` 现拼（写死盘符 ⇒ 红）"),
+    # `biz_data()` 的目录名走 `BIZ_LAKE_DIR` 常量引用（函数体里没有目录字面量）⇒ 由上面那条
+    # 值级核对覆盖；此处不再单列（单列会被 `rs_derivation` 的"函数族含目录名"判红，属误报）。
+    # 2026-11-12（DSN 收敛后合并收口）：`pool.rs` 的 `DEFAULT_DB`/`BIZ_ATTACH`/`BIZ_DATA`
+    # 三个写死盘符常量已不存在 ⇒ 换形态登记（目录名字面量；DSN 走 `paths::lake_catalog`）。
+    dict(rel="apps/strategy_rs/src/pool.rs", symbol="POOL_LAKE_DIR", kind="path_const",
+         role="path_const", bind="pools", expect="dir", discover="none",
+         why="池库缺省目录名（db=目录；收敛后唯一的 pools 字面量；裸目录名不在发现器覆盖内）"),
+    dict(rel="apps/strategy_rs/src/pool.rs", symbol="BIZ_LAKE_DIR", kind="path_const",
+         role="path_const", bind="biz", expect="dir", discover="none",
+         why="池库挂业务层做校验：业务层目录名（裸目录名不在发现器覆盖内，值级核对兜住）"),
     dict(rel="apps/strategy_rs/src/pool.rs", symbol="USAGE", kind="path_const",
          role="path_const", bind="pools", expect="dir", discover="D1", on_absent="note",
          why="usage 文本里的池库目录（**文档不许说谎**；改目录即红）"),
@@ -268,14 +281,9 @@ SOURCES: list[dict] = [
          role="path_const", bind="biz", expect="catalog", discover="D1", why="PIT 事件落地写业务层"),
     dict(rel="scripts/v2/落地/财务时点事件落地.py", symbol="LAKE_DATA", kind="path_const",
          role="path_const", bind="biz", expect="data", discover="D1", why="PIT 事件落地写业务层"),
-    dict(rel="scripts/v2/质检/t5_业务层.py", symbol="LAKE_ATTACH", kind="path_const",
-         role="path_const", bind="biz", expect="catalog", discover="D1", why="T5 质检域"),
-    dict(rel="scripts/v2/质检/t5_业务层.py", symbol="LAKE_DATA", kind="path_const",
-         role="path_const", bind="biz", expect="data", discover="D1", why="T5 质检域"),
-    dict(rel="scripts/v2/质检/t6_指标库.py", symbol="LAKE_ATTACH", kind="path_const",
-         role="path_const", bind="biz", expect="catalog", discover="D1", why="T6 质检域"),
-    dict(rel="scripts/v2/质检/t6_指标库.py", symbol="LAKE_DATA", kind="path_const",
-         role="path_const", bind="biz", expect="data", discover="D1", why="T6 质检域"),
+    # 2026-11-12（DSN 收敛后合并收口）：`t5_业务层.py` / `t6_指标库.py` 的
+    # `LAKE_ATTACH` / `LAKE_DATA` 局部常量已删除，改走 `_common.lake_attach` 统一挂载层
+    # ⇒ 登记项摘除（收敛掉就摘表）。若将来它们自己再写死路径，D1 发现器会当场报未登记。
     dict(rel="scripts/v2/质检/性能验收.py", symbol="_lake_root", kind="path_const",
          role="path_const", bind="biz", expect="dir", discover="D1", why="性能验收扫 lake 目录"),
     dict(rel="scripts/v2/质检/新池脚手架.py", symbol="DEFAULT_DB", kind="path_const",
@@ -655,7 +663,8 @@ def parse_rs_lake_specs(body: str, consts: dict[str, str]) -> dict[str, dict]:
                 return sm.group(1)
             return consts.get(raw.split("(")[0].strip(), raw)      # 常量引用
         out[key.group(1)] = dict(catalog=field("catalog"), data=field("data"),
-                                 alias=(field("alias") or "").strip('"'), legacy=field("legacy"))
+                                 alias=(field("alias") or "").strip('"'), legacy=field("legacy"),
+                                 dir=field("dir"))
     if not out:
         raise JudgeError("LAKES 里解析出 0 个 LakeSpec —— 结构变了或解析器失效")
     return out
@@ -1162,17 +1171,19 @@ def self_test(real_root: Path) -> int:
                   lambda t: t.replace('    ("bt", "ducklake_bt"),',
                                       '    ("bt", "ducklake_bt"),\n'
                                       '    ("newlake", "ducklake_newlake"),', 1)))
-        case("c5", "例5 main.rs 字段（fin.catalog）写错必红", True, "catalog[fin]",
+        case("c5", "例5 main.rs 的 LakeSpec.dir 写错必红（fin 指到 idx 目录）", True, "dir[fin]",
+             # 2026-11-12（DSN 收敛后合并收口）：`LakeSpec` 只剩 `key/dir/alias/legacy`，
+             # DSN 由 `catalog()` 现拼 ⇒ 夹具锚 `dir` 字段（旧夹具锚 `catalog:` 字面量，已 no-op）。
              _mut("scripts/md_tools/src/main.rs",
-                  lambda t: t.replace('catalog: "ducklake:sqlite:' + _F("ducklake_fin") + '"',
-                                      'catalog: "ducklake:sqlite:' + _F("ducklake_idx") + '"', 1)))
+                  lambda t: t.replace('key: "fin",\n        dir: "ducklake_fin"',
+                                      'key: "fin",\n        dir: "ducklake_idx"', 1)))
         case("c6", "例6 main.rs 解析不出必红（判据异常不降级）", True, "解析出 0 个",
              _mut("scripts/md_tools/src/main.rs",
                   lambda t: t.replace("LakeSpec {", "LakeSpecRenamed {")))
-        case("c7", "例7 单湖路径常量写错必红（strategy_rs pools→ind）", True, "DEFAULT_DB",
+        case("c7", "例7 单湖路径常量写错必红（strategy_rs pools→ind）", True, "POOL_LAKE_DIR",
              _mut("apps/strategy_rs/src/pool.rs",
-                  lambda t: t.replace('const DEFAULT_DB: &str = "' + _F("ducklake_pools", tail="") + '";',
-                                      'const DEFAULT_DB: &str = "' + _F("ducklake_ind", tail="") + '";', 1)))
+                  lambda t: t.replace('pub const POOL_LAKE_DIR: &str = "ducklake_pools";',
+                                      'pub const POOL_LAKE_DIR: &str = "ducklake_ind";', 1)))
         case("c8", "例8 权威自身目录约定被破坏必红", True, "AUTH.DIR[fin]",
              # ⚠️ 夹具必须跟权威源**同一套拼装式**（2026-10-23：`lakedb` 的 LAKES 由 `ROOT /`
              #    改成 `LAKE_ROOT /`（实盘容器化：代码根与数据根分离）⇒ 这里不同步就
@@ -1204,21 +1215,25 @@ def self_test(real_root: Path) -> int:
              _mut("scripts/md_tools/src/backup.rs",
                   lambda t: t.replace('const LAKE_DIRS: &[(&str, &str)] = &[',
                                       '// 反向控制：加一行注释\nconst LAKE_DIRS: &[(&str, &str)] = &[', 1)))
-        case("c15", "例15 反向控制：存量硬编码收敛掉仍绿（只附注）", False, "",
-             # 2026-11-11：原夹具 `apps/strategy/snapshot.py::_connect_biz` 已收敛进
-             # `dblink.attach_biz` 并归档，改用仍带存量硬编码的 `test_perf_single`
-             # （同文件 `test_perf_full_market` 仍保留字面量，故 discover 不会报未登记）。
-             _mut("apps/strategy/tests/run_tests.py",
-                  lambda t: t.replace("ducklake:sqlite:" + _F("ducklake"),
-                                      "ducklake:sqlite:<由 lakedb 提供>", 1)))
+        case("c15", "例15 自造带盘符 DSN 的文件必红（判据仍抓得住真东西）", True, "未登记",
+             # 2026-11-12（lead 批准，DSN 收敛后合并收口）：真实仓里已无 `ducklake:sqlite:<盘符>`
+             # 字面量，原夹具（改真实文件）必然 no-op ⇒ 判据**静默失效**（比判红更坏）。
+             # 改成**自造 sandbox 文件**：写一份带盘符 DSN 的常量 ⇒ 发现器必须报未登记。
+             _new_file("scripts/v2/_fixture_dsn_probe.py",
+                       'BIZ = "ducklake:sqlite:' + _F("ducklake") + '/catalog.db"\n'))
+        case("c15b", "例15b 反向控制：同样的文件不带 DSN ⇒ 仍绿", False, "",
+             # 证明 c15 的红来自 DSN 字面量本身，而不是"多了一个文件"。
+             _new_file("scripts/v2/_fixture_dsn_probe.py",
+                       'BIZ = "not-a-lake-path"\n'))
         case("c16", "例16 反向控制：改一处 lake 别名之外的代码仍绿", False, "",
              _mut("scripts/md_tools/src/backup.rs",
                   lambda t: t.replace("fn lake_snapshot_stat", "fn lake_snapshot_stat_v2", 1)
                              .replace("lake_snapshot_stat(", "lake_snapshot_stat_v2(", 1)))
-        case("c17", "例17 存量硬编码被指错库必红（旧口径只计数不判）", True, "指错库",
-             _mut("scripts/v2/落地/复权因子落地.py",
-                  lambda t: t.replace("ducklake:sqlite:" + _F("ducklake"),
-                                      "ducklake:sqlite:" + _F("ducklake_idx"), 1)))
+        case("c17", "例17 已登记源被指错库必红（旧口径只计数不判）", True, "指错库",
+             # 2026-11-12：原夹具锚 `复权因子落地.py` 的 DSN 字面量，DSN 收敛后已 no-op
+             # ⇒ 改锚**仍带 lake 字面量**的已登记源 `期货规则.py::LAKE_CATALOG`（bind=fut）。
+             _mut("scripts/v2/期货规则.py",
+                  lambda t: t.replace('"ducklake_fut"', '"ducklake_idx"', 1)))
         case("c18", "例18 新增 lake 未同步到副本必红（本判据的核心价值）", True, "少=",
              _mut(AUTH_REL,
                   lambda t: t.replace(
