@@ -16,12 +16,12 @@ r"""adata —— **统一命令入口**（2026-10-20 CLI 升级轮批 A）。
 
 ## 为什么要有它
 
-Python 侧 129 个脚本 + Rust 侧 12 个子命令，此前只能靠"记住路径"。`adata help` 按域列出全部命令、
+Python 侧 165 个脚本入口 + Rust 侧 12 个子命令（2026-11-11 实测 `len(CLI注册表._PY)`；**数字会漂，引用前当日复算**），此前只能靠"记住路径"。`adata help` 按域列出全部命令、
 `--json` 给机器枚举（与 `md_tools help --json` 同构），`which` 打印可直接复制的真实命令。
 
 ## 退出码
 
-`0` 帮助/查询成功；`2` 用法错误（未知域/动词、帮助子命令参数非法）；其余 = 目标命令的退出码原样透传
+`0` 帮助/查询成功；`1` 帮助接口不自洽（注册表结构异常）；`2` 用法错误（未知域/动词、帮助子命令参数非法）；`130` Ctrl-C 中断；其余 = 目标命令的退出码原样透传
 （`0/1/2/3`，语义见 `.agents/docs/CLI接口规范.md` §2）。
 """
 from __future__ import annotations
@@ -76,11 +76,13 @@ def usage_text() -> str:
         "     %PY% scripts\\v2\\adata.py which <域> <动词>\n"
         "     %PY% scripts\\v2\\adata.py --list-domains\n"
         "\n"
-        "例：adata qc 门禁 --fast        adata land 加密日更 --symbols all --json\n"
+        "例：adata qc 门禁 --sec         adata land 加密日更 --symbols all --json\n"
         "    adata md status --json      adata help qc --all\n"
         "\n"
         "域与命令的唯一真相 = scripts\\v2\\CLI注册表.py（门禁「CLI 注册表」域判双向一致）。\n"
-        "一次性命令默认隐藏（--all 显示）；`which` 打印可直接复制的真实命令行。"
+        "一次性命令默认隐藏（--all 显示）；`which` 打印可直接复制的真实命令行。\n"
+        "退出码：0 成功 / 1 帮助接口不自洽（注册表异常）/ 2 用法错误 / 130 Ctrl-C 中断；"
+        "其余 = 目标命令退出码原样透传（0/1/2/3）。"
     )
 
 

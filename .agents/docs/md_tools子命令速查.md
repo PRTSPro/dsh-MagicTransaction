@@ -100,7 +100,7 @@
   门禁「因子域」域 = `scripts\v2\质检\因子对拍.py --fast`（「因子域交付档」域 = `--status` 查 `--full` 台账新鲜度，
   把「全区间对拍」从可选变成交付要求；台账 `报告\因子\_对拍\<mode>\最新结果.json`）；
   详见 `.agents\docs\因子系统.md` 与技能 `alpha-cli`）/
-  `crypto`（**加密域只读面板**：`status` 水位/规模（`ducklake_crypto`；**注册表第 6 条** —— `lakedb.LAKES` / `main.rs::LAKES` 实测同序 `biz,fin,idx,pools,ind,crypto,…`，2026-10-19 复核；源码用法串写「第 7 个库」为旧序号，待同改）/ `query --symbol S [--freq]` 导出 K 线
+  `crypto`（**加密域只读面板**：`status` 水位/规模（**读 `ducklake_crypto_v2`**；键仍 `crypto`，2026-10-28 P4 切库 —— 注册表第 6 条，`lakedb.LAKES` / `main.rs::LAKES` 同序 `biz,fin,idx,pools,ind,crypto,…`；2026-11-11 起帮助串已去掉旧序号）/ `query --symbol S [--freq]` 导出 K 线
   / `overview` 市场总览；落地在 Python 侧 `加密日更.py`，本子命令不联网）
   🆕 `crypto funding-validity --funding <parquet|目录> [--rows <csv>] [--out <csv>] [--json]`（**2026-10-28，B3 同源判据的机器出口**）：
   逐行判「这一行喂给回测引擎会不会让整轮被拒」，判定 = **`sim_core::crypto::funding_row_valid`**（与引擎 `load_funding` **同一个函数**，不是副本）。

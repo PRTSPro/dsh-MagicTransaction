@@ -118,7 +118,8 @@ def main() -> int:
         # （真池解析/时点语义 · 挂载串冒烟 · daily 逐日成分）静默消失，套件仍显示通过。
         # 缺依赖 = 判据未执行 ⇒ 硬失败；只在这里记一次 FAIL（下面两组不再重复计数）。
         ok("池库存在（[3] 真池解析 / [6b] 挂载串 / [7] daily 逐日成分 三组的前提）", False,
-           f"缺失 {pools_db_path()} —— 先 `python -m strategy pool init` + 种子/迁移；"
+           f"缺失 {pools_db_path()} —— 先 `strategy.exe pool init`（Rust 侧；"
+           f"`python -m strategy pool …` **不存在**，DEF-20261110-16）+ 种子/迁移；"
            f"这是**判据未执行**，不是通过")
     else:
         ok("lake 形态判据 = ducklake_pools\\catalog.db",

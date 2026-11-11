@@ -242,6 +242,23 @@ def main() -> int:
        # 不锁死整串（锁死整串会让"新增一域"这类正确的文案更新变成假红）
        and "专属" in msg and "A 股" in msg, f"rc={r.returncode} {msg[:130]}")
 
+    print("\n== 6. 域级成本缺省（DEF-20261110-58：ETF 依法免印花税）==")
+    # 结构钉子（**能变红**）：`DomainSpec.default_fees` 是域级缺省的正本。
+    # 删掉 etf 的 `{"stamp_tax": 0.0}` 或把它误配到 A 股/加密 ⇒ 本段立刻红。
+    # 为什么钉结构而不是只钉读数：读数要跑完整回测（分钟级 + 依赖数据），
+    # 而"这条口径还在不在"是纯结构事实 —— 两者互补，缺一不可。
+    from strategy.sources import DOMAINS as _D
+    ok("ETF 域缺省 = {stamp_tax: 0.0}（场内 ETF 买卖免印花税）",
+       _D["etf"].default_fees == {"stamp_tax": 0.0}, _D["etf"].default_fees)
+    for _k in ("ashare", "crypto", "fut"):
+        ok(f"{_k} 域无 default_fees（行为逐位不变）",
+           _D[_k].default_fees == {}, _D[_k].default_fees)
+    # 缺省键必须 ∈ 四件套（配错键 = 静默无效，pipeline 会 fail-closed，这里提前钉）
+    _allowed = {"commission_rate", "min_commission", "stamp_tax", "slippage_bp"}
+    ok("所有域的 default_fees 键都 ∈ 成本四件套",
+       all(set(d.default_fees) <= _allowed for d in _D.values()),
+       {k: v.default_fees for k, v in _D.items() if v.default_fees})
+
     print(f"\n结果：PASS={PASS} FAIL={FAIL} SKIP=0")
     return 1 if FAIL else 0
 

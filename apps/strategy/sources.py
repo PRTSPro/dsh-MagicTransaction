@@ -27,7 +27,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -2242,6 +2242,14 @@ class DomainSpec:
     costs_model: str = "ashare"
     #: 成本模型错配时的**修法提示**（原 `pipeline.py:527-531` 的报错文案，逐字抄录）。
     costs_hint: str = ""
+    #: **域级成本缺省**（键 = `_FEE_FLAGS` 四件套之一，值 = 费率小数）。
+    #: 语义：**只在本域**、且调用侧（`pl["fees"]`）**没有显式给该键**时补上；给了就以调用侧为准。
+    #: ETF = `{"stamp_tax": 0.0}` —— 场内 ETF 二级市场买卖**依法免印花税**
+    #: （证券交易印花税只对**股票**出让方按 0.05% 征收；ETF 不是股票），而本域复用 A 股成本模型
+    #: （`costs_model="ashare"`）⇒ 不补就每笔卖出多扣 5bp、全部 ETF 回测成本系统性偏高，且产物里
+    #: 看不出来（DEF-20261110-58；2026-11-11 老板批「按法规修正」）。
+    #: 空字典（缺省）= 不加任何缺省 ⇒ A 股/加密/期货行为逐位不变。
+    default_fees: dict[str, float] = field(default_factory=dict)
     #: `sell_fill` 缺省（A 股/ETF = `"close"`：买 T+1 开盘 / 卖触发日收盘）。
     #: 加密/期货 = None（引擎不吃该旗标，注入即 fail-closed）。
     default_sell_fill: str | None = "close"
@@ -2256,6 +2264,12 @@ class DomainSpec:
     #: （2026-10-11 起缺省挂载；不挂时 8 只 ETF 组合 10.7 年少算约 130pct）。
     #: None = 不注入 ⇒ 引擎用自己缺省（A 股引擎缺省目录 `fact\xdxr`；加密/期货无此概念）。
     ca_events: Path | None = None
+    # ↑ 🔴 **ETF 公司行为事件表的唯一真值就在这个字段**（2026-11-11，DEF-20261110-84）：
+    #   2026-10-11 起缺省挂载 `fact\etf\etf_ca.parquet`（不挂时 8 只 ETF 组合 10.7 年少算约
+    #   130pct）。事件表由 `scripts\v2\落地\ETF公司行为.py` 从复权因子阶跃派生（列契约与 xdxr 同构）。
+    #   为什么 ETF 需要它：ETF 事实层是「原始价 + 复权因子」双视图、撮合走原始价，而 A 股除权
+    #   除息事件表 `fact\xdxr` **不含 ETF** ⇒ 份额折算/分红当日持仓市值会凭空跳空。
+    #   ⚠️ 别在别处再建一个"同值常量"（pipeline 曾有过一个零引用的 `ETF_CA_EVENTS`，已删）。
     #: 试跑（pass 1）**开仓类决策的判定口径**：True = 按 `note == "sig:open"`（双向域必须，
     #: 否则空头全丢）；False = 按 `action == "buy"`（单向域既有口径）。
     #: ⚠️ 期货**刻意是 False** —— 期货虽同为目标方向协议，但 pipeline 既有行为就是走 `buy` 分支；
@@ -2447,6 +2461,10 @@ DOMAINS: dict[str, DomainSpec] = {
         allow_short=False,
         costs_model="ashare",                 # A 股成本四件套对 ETF 同样适用
         costs_hint="",
+        # 🔴 DEF-20261110-58（2026-11-11）：ETF **依法免印花税** —— 只免卖出环节的
+        # 证券交易印花税（0.05%），佣金/滑点与 A 股同口径照收。此前 ETF 复用 A 股成本
+        # 模型且无豁免 ⇒ 每笔卖出多扣 `gross × 0.0005`。
+        default_fees={"stamp_tax": 0.0},
         default_sell_fill="close",
         default_fill_mode=None,
         ind_snapshot=True,                    # 走 materialize_ind_lake（fin_sql = etf_ind.sql）

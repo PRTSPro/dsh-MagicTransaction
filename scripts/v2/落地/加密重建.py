@@ -1838,6 +1838,25 @@ def _fingerprint_rows(con, day: str, datasets_done: set[str],
     return out
 
 
+def fp_write_decision(old: "tuple | None", new_digest: str) -> str:
+    """`fingerprint_log` 该 (key,日) 该不该写 → `'insert' | 'same' | 'changed'`（纯函数）。
+
+    🔴 **2026-11-11（`DEF-20261110-02`）**：`--load-day` 原来是「先 DELETE 再无条件 INSERT
+    当前 digest」⇒ 走重建路径时，**「源侧改了历史」的痕迹被静默洗白**（重建把基线写成当前内容，
+    之后 `内容指纹.py` 一比就是 `changed=0` 假绿）。
+    现在的口径（**只加拦截，不减判据**）：
+      · 本单元**没有**旧行 ⇒ `insert`（新基线）；
+      · 旧 digest == 新 digest ⇒ `same`（幂等，不重写）；
+      · 旧 digest != 新 digest ⇒ `changed`：**保留旧 digest、不写**，并显式打点。
+        要把它变成新基线必须走**已经很明确的**接受路径
+        （`内容指纹.py --accept-changed --why …`），不许由重建器顺手覆盖。
+    `--self-test` ⑰ 的三条直接喂构造数据（负例化身 = 把本函数恒返回 `'insert'` ⇒ ⑰c 红）。
+    """
+    if old is None:
+        return "insert"
+    return "same" if str(old[1]) == str(new_digest) else "changed"
+
+
 def cmd_load_day(con, args, days: list[str]) -> int:
     """**日粒度**入库（P4.3 n1）：一天×一档 = 一个事务，含两层账本 + 指纹。"""
     if not open_v2(con, args, create=False):
@@ -1860,6 +1879,7 @@ def cmd_load_day(con, args, days: list[str]) -> int:
             return 1
 
     rc = 0
+    fp_changed: list[tuple] = []      # 被拦下的指纹变更（DEF-20261110-02）：(key, day, 旧行数, 旧 digest, 新行数, 新 digest)
     for day in days:
         month = day[:7]
         units = []
@@ -1932,9 +1952,22 @@ def cmd_load_day(con, args, days: list[str]) -> int:
                 _fk = (f"kline:{fr}" if ds == "kline" else ("funding" if ds == "funding" else None))
                 for row in (_fingerprint_rows(con, day, {ds}, only_key=_fk) if _fk else []):
                     # DuckLake 无 UNIQUE ⇒ 同 (key,day) 先删后插（幂等；不多不少一条）
-                    con.execute(
-                        "DELETE FROM fingerprint_log WHERE freq=? "
-                        "AND CAST(trade_date AS DATE)=CAST(? AS DATE)", [row[0], day])
+                    # 🔴 2026-11-11（DEF-20261110-02）：**先读旧值再决定** —— 重建路径不许
+                    #    把「源改历史」的痕迹洗白（旧 digest 必须保留，等 `内容指纹.py` 判定）。
+                    _old = con.execute(
+                        "SELECT n_rows, digest FROM fingerprint_log WHERE freq=? "
+                        "AND CAST(trade_date AS DATE)=CAST(? AS DATE)", [row[0], day]).fetchone()
+                    _dec = fp_write_decision(_old, row[3])
+                    if _dec == "changed":
+                        fp_changed.append((row[0], day, int(_old[0] or 0), str(_old[1]),
+                                           int(row[2] or 0), str(row[3] or "")))
+                        hr(f"  ⚠ 指纹变更：{row[0]} {day} 旧 {str(_old[1])[:12]}…/"
+                           f"{int(_old[0] or 0)} 行 → 新 {str(row[3])[:12]}…/{int(row[2] or 0)} 行"
+                           f" ⇒ **保留旧 digest**（不静默覆盖；确认合法后在 "
+                           f"`内容指纹.py --accept-changed` 接受）")
+                        continue
+                    if _dec == "same":
+                        continue
                     con.execute(
                         "INSERT INTO fingerprint_log "
                         "(freq, trade_date, n_rows, digest, computed_at, dataset) "
@@ -1956,6 +1989,13 @@ def cmd_load_day(con, args, days: list[str]) -> int:
                 continue
             hr(f"  ✓ {ds}{('/' + fr) if fr else ''} {day}：{fmt_n(n_exp):>12s} 行 "
                f"+ 账本(unit+明细) + 指纹  {fmt_secs(time.time() - t0)}")
+    if fp_changed:
+        # 🔴 DEF-20261110-02：不是"警告一下就完" —— 逐条已在上面点名；这里给总数，供
+        #    日志/复盘抓到"今天有几个单元的内容与指纹基线不一致"（旧 digest 一律保留）。
+        hr(f"  ⚠ 本日共 {len(fp_changed)} 条 `fingerprint_log` 变更被拦下（旧 digest 保留、未洗白）："
+           f"{[(c[0], c[1]) for c in fp_changed[:5]]}"
+           f"{' …' if len(fp_changed) > 5 else ''} ⇒ 合法修复请跑 "
+           f"`内容指纹.py --accept-changed --why <理由>`")
     return rc
 
 
@@ -3591,6 +3631,50 @@ def cmd_self_test(args) -> int:
             "⑯c 逐小时全等 ⇒ 空串（不往判词上加噪声）")
         chk("无该日文件" in hour_delta_hint({23: 5}, None),
             "⑯d 事实层没有该日文件 ⇒ 明说「无该日文件」并列出 v2 行最多的小时")
+
+        # ⑰ 🔴 `DEF-20261110-02`：`--load-day` 重建路径**不许把「源改历史」洗白**。
+        #    判据 = 三条纯函数决定 + 一条**真跑**：改事实层该日 close（行数不变 ⇒ 内容变 =
+        #    真正的「源改历史」形态）后跑 `--load-day`，`fingerprint_log` 的**旧 digest 必须还在**。
+        #    负例化身：把「先 SELECT 旧值 + 比较」删掉（改回 DELETE 后无条件 INSERT）⇒ ⑰e 必红；
+        #              把 `fp_write_decision` 恒返回 `'insert'` ⇒ ⑰c 与 ⑰e 一起红。
+        chk(fp_write_decision(None, "d1") == "insert", "⑰a 无旧行 ⇒ insert（立新基线）")
+        chk(fp_write_decision((1, "d1"), "d1") == "same", "⑰b 旧 digest == 新 ⇒ same（幂等，不重写）")
+        chk(fp_write_decision((1, "d1"), "d2") == "changed",
+            "⑰c 旧 digest != 新 ⇒ changed（保留旧 digest，等 --accept-changed）")
+        _day = info["days"][0]
+        _q = (f"SELECT digest, n_rows FROM {V2_ALIAS}.fingerprint_log WHERE freq='kline:1d' "
+              "AND CAST(trade_date AS DATE)=CAST(? AS DATE)")
+        # 先按**原内容**跑一次 --load-day ⇒ 立下基线指纹（月批量路径不写 1d 指纹，见 `_fingerprint_rows`）
+        a = ap.parse_args(base + ["--load-day", _day])
+        con = new_con(a)
+        try:
+            rc0 = cmd_load_day(con, a, [_day])
+            open_v2(con, a, create=False)
+            _fp0 = con.execute(_q, [_day]).fetchone()
+        finally:
+            con.close()
+        chk(rc0 == 0 and _fp0 is not None,
+            f"⑰d 先立基线：原内容 --load-day rc=0 且 kline:1d 指纹入库（rc={rc0}，"
+            f"digest={str(_fp0 and _fp0[0])[:10]}…）")
+        import pyarrow as _pa
+        import pyarrow.compute as _pc
+        import pyarrow.parquet as _pq
+        _p = fact / "kline" / "1d" / "2026-09" / f"{_day}.parquet"
+        _tb = _pq.read_table(_p)
+        _ix = _tb.schema.get_field_index("close")
+        _pq.write_table(_tb.set_column(_ix, "close", _pc.add(_tb["close"], 1.0)), _p)
+        a = ap.parse_args(base + ["--load-day", _day])
+        con = new_con(a)
+        try:
+            rc = cmd_load_day(con, a, [_day])
+            open_v2(con, a, create=False)
+            _fp1 = con.execute(_q, [_day]).fetchone()
+        finally:
+            con.close()
+        chk(rc == 0, f"⑰d 内容变了也**不阻断**重建：--load-day rc=0（实得 {rc}）")
+        chk(_fp0 is not None and _fp1 is not None and str(_fp1[0]) == str(_fp0[0]),
+            f"⑰e 「源改历史」被拦下：旧 digest 仍在（前 {str(_fp0 and _fp0[0])[:10]}… / "
+            f"后 {str(_fp1 and _fp1[0])[:10]}…）—— 被洗白即红")
     finally:
         try:
             shutil.rmtree(scratch, ignore_errors=True)

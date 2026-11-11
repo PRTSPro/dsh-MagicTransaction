@@ -11,7 +11,9 @@
 //! **为什么要有这个模块**：迁移前 Rust 侧各文件直接写死事实层字面量（`E:/A-data/parquet_v2/...`）
 //! —— 每个消费点一个盘符耦合点，改盘必漏；**漏一处就是「读到别处的数据还一路绿灯」**
 //! （本项目已经踩过两次同类：lake 视图 SQL 里残留 `F:/A-data` ⇒ 因子整日消失而门禁全绿；
-//! 事实层命名 glob 写错 ⇒ 静默漏数据）。现在盘符只在**本文件**出现。
+//! 事实层命名 glob 写错 ⇒ 静默漏数据）。**本文件是唯一来源**，但仓里仍有历史遗留字面量：
+//! 2026-11-11 实测 `scripts\md_tools\src` = **17 文件 / 97 处**（口径 = 全文匹配 `[Ee]:[\\/]+A-data`，
+//! 按文件去重计数；含注释/DSN）。读数会漂，引用前当日复算，别抄这个数。
 //!
 //! ⚠️ 两条硬约束（各有测试把住）
 //! =============================
@@ -64,12 +66,6 @@ pub const FACT_ROOT: &str = "D:/A-data/fact";
 /// **运行时**事实层根：`ADATA_FACT_ROOT` 优先，缺省 = [`FACT_ROOT`]。
 pub fn fact_root() -> String {
     resolve_root("ADATA_FACT_ROOT", FACT_ROOT)
-}
-
-/// **运行时**原始层根：`ADATA_RAW_ROOT` 优先，缺省 = [`RAW_ROOT`]。
-#[allow(dead_code)]
-pub fn raw_root() -> String {
-    resolve_root("ADATA_RAW_ROOT", RAW_ROOT)
 }
 
 /// **运行时**仓根：`ADATA_ROOT` 优先，缺省 = [`ROOT`]。

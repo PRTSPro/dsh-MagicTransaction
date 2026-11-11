@@ -4872,12 +4872,12 @@ pub fn cmd_kb(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "self-check" => cmd_self_check(&rest),
         "" => {
             out(
-                "usage: md_tools kb <stats|search|find|advise|log|review|decide> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  advise --batch FILE.json              批量裁决（契约 A：任一被拒则 rc=1）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益 + 归因 2×2（--month YYYY-MM 取整月、与 --days 互斥；--write 落盘月报）\n  self-check                               诚实性自检（真库真数据；缺样本判 SKIP 不假绿）\n  decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」——归因闭环的输入（决定文件不覆盖）",
+                "usage: md_tools kb <stats|search|find|advise|log|review|self-check|decide> [...]\n  stats                                    库体检（卡片数/分级/来源完整性 + 建议台账进度）\n  search TEXT [--level L] [--tag T] [--limit N]  检索（BM25 候选）\n  find PATTERN [--glob] [--context N] [--limit N]  grep 优先：路径+行号+行窗（证据位置）\n  advise --code C --dir long|short|watch [--stop P] [--reason R]   建议（自动落盘 90-日志/建议/）\n  advise --batch FILE.json              批量裁决（契约 A：任一被拒则 rc=1）\n  log [--days N]                           建议台账清单（只读文件，不连库）\n  review [--days N]                        到期复查：D+1/D+5/D+20 前瞻收益 + 归因 2×2（--month YYYY-MM 取整月、与 --days 互斥；--write 落盘月报）\n  self-check                               诚实性自检（真库真数据；缺样本判 SKIP 不假绿）\n  decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」——归因闭环的输入（决定文件不覆盖）",
             );
             Ok(())
         }
         other => Err(format!(
-            "bad_args: kb 未知子命令 '{other}'（stats|search|find|advise|log|review|decide）"
+            "bad_args: kb 未知子命令 '{other}'（stats|search|find|advise|log|review|self-check|decide）"
         )
         .into()),
     }

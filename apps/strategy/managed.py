@@ -807,6 +807,34 @@ def fmt_times(times: "Any", t_ty: str) -> "Any":
     return pd.to_datetime(times).dt.strftime(fmt)
 
 
+def write_parquet_atomic(df: pd.DataFrame, path: str | os.PathLike) -> str:
+    r"""**原子 + 读回**落 parquet —— 策略层落盘纪律的唯一正本（DEF-20261110-83，2026-11-11）。
+
+    病灶（修复前）：`paper.py` 的权益合并与 `pipeline.py` 的段间累计权益**直接**
+    `df.to_parquet(path)`：
+      · **非原子** —— 中途抛错/磁盘满/进程被杀会在目标路径留下**半截 parquet**；
+      · **无读回** —— 只信返回值，写成功与否没人核对。
+    而 `equity_hist.parquet` / `state/equity.parquet` 正是**跨进程续跑的状态载体**
+    （paper 的下一日 manage、account_loop 的下一段 manage 都从它算回撤）⇒ 被截断 =
+    下一段用残缺权益曲线算风控，**没有任何一层会报错**（教科书式静默腐烂）。
+
+    口径（与 `reports._write_text_atomic` 同款，文本版 vs parquet 版）：
+      ① 写 `<name>.tmp`；
+      ② **读回来核行数**（`len(df)` 必须相等，否则抛 —— 不许"写成功"就返回）；
+      ③ `os.replace` 原子换名（同卷 rename 是原子操作，读者要么看到旧的、要么看到新的）。
+    """
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    df.to_parquet(tmp, index=False)
+    back = pd.read_parquet(tmp)
+    if len(back) != len(df):
+        raise RuntimeError(
+            f"落盘读回行数不符：{p} 期望 {len(df)} 行，实得 {len(back)} 行（写不完整）")
+    os.replace(tmp, p)
+    return os.fspath(p)
+
+
 def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
                     out: str | os.PathLike, t_ty: str | None = None,
                     *, out_diag: dict | None = None,
@@ -956,6 +984,19 @@ def write_decisions(df: pd.DataFrame, bars_path: str | os.PathLike,
             f"TO '{p}' (FORMAT PARQUET)")
     finally:
         con.close()
+    # 🔴 **写后读回**（DEF-20261110-83 / D-020，2026-11-11）：缺省分支此前 COPY 完就返回，
+    # 只信 DuckDB 的返回值。单遍 runner 的同款路径已读回，两遍没有 —— 同一件事两套做法。
+    # 判据：文件行数必须等于输入行数（`SELECT {sel} FROM dec` 无 WHERE，不丢行）。
+    _con = duckdb.connect()
+    try:
+        _n_file = int(_con.execute(
+            f"SELECT count(*) FROM read_parquet('{os.fspath(out).replace(chr(92), '/').replace(chr(39), chr(39) * 2)}')"
+        ).fetchone()[0])
+    finally:
+        _con.close()
+    if _n_file != len(d):
+        raise RuntimeError(
+            f"决策落盘读回行数不符：{out} 期望 {len(d)} 行，实得 {_n_file} 行（写不完整）")
     return os.fspath(out)
 
 

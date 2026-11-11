@@ -12,10 +12,8 @@
 //! 2. 权重一律归一化到 Σw=1（全零/全 NaN ⇒ 回落等权，不静默给 0）；
 //! 3. 成本只在净值层扣（`nav_net = nav_gross × Π(1 − c·turnover_t)`），不改组合收益本身 —— 便于成本前后对照。
 
-#![allow(dead_code)]
-
-// 模块级 allow：本模块先落地、CLI/bench 接线在后（阶段1 下一步）。接线完成后整块删除。
-// 见 .agents/docs/因子系统.md §9 缺口 #1 与 工作区/ETF轮动迁移_20261010/阶段01_组合构建层_20261010.md
+// 模块级 `#![allow(dead_code)]` 已于 2026-11-11 删除（DEF-20261110-32）：alpha.rs / alpha_bench.rs 已接线；
+// 仍有未用项时按**行级** `#[allow(dead_code)]` 逐个标注，不再整模块静音。
 
 use crate::alpha_ops::Grid;
 
@@ -145,6 +143,8 @@ pub fn weighted_return(ret: &Grid, members: &[usize], w: &[f64], d: usize) -> f6
 }
 
 /// 加权单边换手率 `0.5·Σ|w_t − w_{t−1}|`（成员用 code 下标标识；缺失视为 0 权重）。
+/// 逐期换手（只在单测夹具里用；非 test 构建下由行级 allow 静音）。
+#[allow(dead_code)]
 pub fn turnover_weighted(prev: &[(usize, f64)], cur: &[(usize, f64)]) -> f64 {
     use std::collections::BTreeMap;
     let mut m: BTreeMap<usize, f64> = BTreeMap::new();

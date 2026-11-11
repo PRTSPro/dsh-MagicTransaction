@@ -188,7 +188,13 @@ def main(argv: list[str] | None = None) -> int:
         status["running"] = False
         write_json_atomic(paths["status"], status)
         if a.json:
-            print(json.dumps({"schema": 1, "ok": rec["ok"], "record": rec}, ensure_ascii=False, default=str))
+            # 🔴 **envelope 键名**（DEF-20261110-71，2026-11-11）：冻结清单 §1.A 的顶层形态是
+            # `{schema, ok, command, data}`。此前发的是 `{schema, ok, record}` —— **既缺
+            # `command` 又自造 `record` 顶替 `data`**，通用解析器 `env.get("command")` 拿不到
+            # 命令名 ⇒ 日志/回看/复盘按命令名聚合时这条归不了类。
+            # `record` 保留为**兼容别名**（同一对象，三个月后删）—— 只加不改，旧消费者不破。
+            print(json.dumps({"schema": 1, "ok": rec["ok"], "command": "live monitor",
+                              "data": rec, "record": rec}, ensure_ascii=False, default=str))
         else:
             print(f"=== {rec['strategy']} · A股信号 · 应到日 {rec['bar']} · "
                   f"有效 {rec['n_valid']} 条 · {rec['ms']}ms ===")

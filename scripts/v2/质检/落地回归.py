@@ -2659,7 +2659,14 @@ def case_CRYPTORE01_rebuild_ddl_and_guards() -> list:
 CASES = {
     "CRYPTORE-01 加密 v2 重建器（11 表 DDL 契约 / 质量标记 4 列 / 参数守卫）":
         case_CRYPTORE01_rebuild_ddl_and_guards,
-    "CRYPTO-07 加密杠杆与下单规则（杠杆档位/下单过滤器生成器，自检）": case_CRYPTO07_leverage_rules_selftest,    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
+    "CRYPTO-07 加密杠杆与下单规则（杠杆档位/下单过滤器生成器，自检）": case_CRYPTO07_leverage_rules_selftest,
+    # 🔴 2026-11-11（DEF-20261110-30）：这个用例 **2026-10-30 就写好了、却漏登记** ⇒
+    #    从写下那天起一次都没跑过（"甲绿"：定义在、用例永不执行）。
+    #    同族病本仓已复发多次（判据写了没人跑）；TE-01 覆盖守门按源码字符串判 `def case_`
+    #    是否存在，**不读 CASES 值集** ⇒ 它反而把这个孤儿判成"已覆盖"。
+    #    登记即生效：`len(CASES)` 45 → 46；把本 case 体改成必失败 ⇒ 整体 rc=1（负例自证）。
+    "CRYPTO-07 加密静态站补数（整月切月度/不完整月切日度/未来日 not_yet/url 形态，自检）":
+        case_CRYPTO07_vision_static_selftest,    "REP-01 研报域（类别·路径·NaN·反爬·派生列名·三脚本自检）": case_REP01_report_domain,
     "RT-SNAP-01 实时快照通道（单位/停牌/前缀/failover）": case_RT_SNAP01_snapshot_channel,
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "WV-01 写后读回护栏（公共模块自检 + 五调用点接线，DEF-20261026-32）": case_WV01_write_verified,

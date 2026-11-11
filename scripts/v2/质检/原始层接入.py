@@ -197,7 +197,7 @@ def main(argv: list[str]) -> int:
     bad, legacy, stale = judge(rows, reg)
     n_src = sum(1 for r in rows if r["is_source"])
 
-    res = {"schema": 1, "cmd": CMD, "ok": not bad,
+    res = {"schema": 1, "command": CMD, "ok": not bad,
            "data": {"land_dir": str(LAND), "scripts": len(rows), "source_scripts": n_src,
                     "violations": [r["name"] for r in bad],
                     "registered": sorted(k for k in reg),

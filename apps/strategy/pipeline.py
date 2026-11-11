@@ -77,10 +77,10 @@ STRATEGY_EXE = os.environ.get(
     r"E:\A-data\scripts\md_tools\target\release\strategy.exe",
 )
 
-# ETF 公司行为事件表（2026-10-11 新增）：ETF 事实层是「原始价 + 复权因子」双视图，撮合走原始价，
-# 而 A 股除权除息事件表 parquet_v2\xdxr **不含 ETF** ⇒ 份额折算/分红当日持仓市值凭空跳空。
-# 事件表由 scripts\v2\落地\ETF公司行为.py 从复权因子阶跃派生（列契约与 xdxr 同构）。
-ETF_CA_EVENTS = FACT_ROOT / "etf" / "etf_ca.parquet"
+# ETF 公司行为事件表：**真值只在 `sources.DOMAINS["etf"].ca_events`**（2026-11-11 收敛）。
+# 原处曾有一个 `ETF_CA_EVENTS = FACT_ROOT / "etf" / "etf_ca.parquet"` 常量，**全仓零引用**
+# （真正被消费的是 DomainSpec 字段，`pipeline` 读 `_rd.ca_events`）—— 两个"真值"必然漂移
+# （DEF-20261110-84）。删常量、注释搬去 sources.py 的 ca_events 字段说明。
 
 #: 加密 bars 周期 → `CONFIG.freq`（守卫②的比对基准）。
 #: **必须与 `sources.CRYPTO_SPAN_MINUTES` / `loader.VALID_FREQS` 逐键同步** ——
@@ -543,6 +543,12 @@ def _build_result(*, keep: dict, bars_intraday, decisions, decision_rows, signal
         # 另有 `crypto.fill_slippage_exposure`；A 股/期货是 `applicable=false` 占位块）。
         # 漏传 ⇒ 产物里 `null`，判据④"三域都能生成"在产物层就断了（实测踩过一次）。
         "fill_slippage_exposure": d.get("fill_slippage_exposure"),
+        # **未建模清单**（DEF-20261110-59，2026-11-11）：引擎 `--json` 顶层 `unmodeled`
+        # （A 股/ETF 从无到有；期货/加密的清单在各自的 `fut` / `crypto.costs` 块里）。
+        # 不透传 = 引擎报了也到不了产物 ⇒ 读报告的人照样把「ST 封板判定错」「过户费漏算」
+        # 当成已精确建模（这正是本项目最怕的 silent 失效形态）。
+        # 只加一个顶层键：A 股/ETF 从此有；缺键（旧引擎）⇒ None。
+        "unmodeled": d.get("unmodeled"),
         # 🔴 **拒单明细必须透传**（2026-10-02 交付评估）：原先只留 `stats.rejects` 计数，
         # 实测 manage run 有 **103 笔**"资金不足：可用 −41.81"被拒单却**看不到原因**
         # （要绕过 pipeline 手搓 `strategy.exe backtest` 才能拿到明细）。
@@ -1117,7 +1123,11 @@ def _run_account_loop(
                 _c = pd.concat([_a, _b], ignore_index=True) \
                     .drop_duplicates(subset=["date"], keep="last") \
                     .sort_values("date").reset_index(drop=True)
-                _c.to_parquet(_new_eq, index=False)
+                # 🔴 原子 + 读回（DEF-20261110-83，2026-11-11）：`state/equity.parquet` 是
+                # **段间续跑**的状态载体 —— 下一段的 manage 用它算回撤；直写会在中途抛错/
+                # 磁盘满/进程被杀时留下半截文件，而下一段无人报错。正本 = managed.write_parquet_atomic。
+                from .managed import write_parquet_atomic as _wpq
+                _wpq(_c, _new_eq)
             except Exception as _e:  # noqa: BLE001
                 raise BadArgs(
                     f"account_loop: 累计权益合并失败（state/equity.parquet 契约须含 date 列）：{_e}")
@@ -1559,6 +1569,27 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         _bad = sorted(set(map(str, _fees)) - set(_FEE_FLAGS))
         if _bad:
             raise BadArgs(f'pl["fees"] 含未知键 {_bad}；可用：{sorted(_FEE_FLAGS)}')
+    # 🔴 **域级成本缺省**（DEF-20261110-58，2026-11-11 老板批「按法规修正」）：
+    # ETF 场内二级市场买卖**依法免印花税**（证券交易印花税只对股票出让方按 0.05% 征），
+    # 而 ETF 复用 A 股成本模型且无豁免 ⇒ 每笔卖出多扣 `gross × 0.0005`、全部 ETF 回测
+    # 成本系统性偏高，且产物里看不出来（`effective_params.fees` 只回显"按什么费率算"，
+    # 不回显"这个费率对不对"）。正本 = `DomainSpec.default_fees`（表字段，一处声明）。
+    # 优先级：`pl["fees"]` 显式给到的键 > 域缺省 > 引擎 `defaults`；补过的键进
+    # `defaults_applied`（run.json 可见），**A 股/加密/期货域缺省为空 ⇒ 逐位不变**。
+    if _rd.default_fees:
+        if _rd.costs_model != DEFAULT_DOMAIN.costs_model:
+            # 只有 A 股成本族才有这四个键；别的族配上就是表写错了 ⇒ fail-closed（不静默丢）
+            raise BadArgs(f"域 {_rd.key} 声明了 default_fees 但 costs_model={_rd.costs_model!r}"
+                          f"（只支持 {DEFAULT_DOMAIN.costs_model!r} 族的四件套）")
+        _bad_dflt = sorted(set(_rd.default_fees) - set(_FEE_FLAGS))
+        if _bad_dflt:
+            raise BadArgs(f"域 {_rd.key} 的 default_fees 含未知键 {_bad_dflt}；"
+                          f"可用：{sorted(_FEE_FLAGS)}")
+        _fees = dict(_fees or {})
+        for _k, _v in _rd.default_fees.items():
+            if _fees.get(_k) is None:
+                _fees[_k] = float(_v)
+                _defaults_applied.append(f"fees.{_k}")
     # ⚠️ 2026-10-18（task-3 阶段 2）：**这一段比较的是注册表键（域键），不是 spec 判定** ——
     # "这个 bars 源属于哪个域"已经全部收敛到 `sources.resolve_domain(bars_in)`（见上）；
     # 这里只回答"哪一段域专属接线代码该跑"。新增域若忘了接线 ⇒ 末尾 `else` **fail-closed**
@@ -1745,6 +1776,25 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 crypto_extra += ["--maint-tiers", str(_mt)]
                 _cost_src["maint_tiers"] = "Table"
                 _mt_found = True
+                # 🔴 **档位表的环境与 caveat 必须进产物**（DEF-20261110-81，2026-11-11）：
+                # `mmr_tiers_binance.json._meta` 自己写着 `"source": "binance_fapi(testnet)"`、
+                # `"env": "testnet"`、`"caveat": "testnet 档位是否等于 live **未验证**…"`
+                # —— 而此前**一个字段都没透传** ⇒ 读产物的人会以为档位就是 live 真值。
+                # 现在把 `env / source / generated_at / caveat` 全搬进 `crypto.costs.maint_tiers_env`，
+                # 消费侧 `rg testnet` 就能把「testnet 未验证」的 run 挑出来。
+                try:
+                    _mtm = (json.loads(_mt.read_text(encoding="utf-8")) or {}).get("_meta") or {}
+                except (OSError, ValueError):
+                    _mtm = {}
+                keep["maint_tiers_env"] = {
+                    "path": str(_mt),
+                    "env": _mtm.get("env") or "unknown",
+                    "source": _mtm.get("source") or "unknown",
+                    "generated_at": _mtm.get("generated_at"),
+                    "caveat": _mtm.get("caveat"),
+                    # 机器可判读：testnet ⇒ true（"档位可能≠live，别当已核实真值用"）
+                    "testnet_unverified": str(_mtm.get("env") or "").lower() == "testnet",
+                }
             else:
                 # 🔴 DEF-20261027-12（2026-10-27）：**缺真值表必须出声**（此前是静默跳过）。
                 # 仓内快照与 legacy 都没有 ⇒ 档位静默退回引擎缺省 ⇒ 同一份代码两个环境读数

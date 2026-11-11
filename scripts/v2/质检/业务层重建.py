@@ -552,7 +552,7 @@ def main(argv: list[str]) -> int:
     res["tmp_kept"] = bool(a.keep)
 
     if a.json:
-        print(json.dumps({"schema": 1, "ok": ok, "cmd": CMD, "data": res},
+        print(json.dumps({"schema": 1, "ok": ok, "command": CMD, "data": res},
                          ensure_ascii=False, default=str))
     else:
         print(f"== {CMD} · 域 {a.domain} ==")

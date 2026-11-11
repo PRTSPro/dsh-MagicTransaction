@@ -945,6 +945,36 @@ def _funnel(result) -> dict:
         "open_positions_end": sum(1 for k, v in net.items() if k and abs(v) > 1e-9),
     }
 
+def _costs_meta(result: dict) -> dict:
+    r"""成本口径摘要（写进 `run.json` 的 `costs` 段）—— DEF-20261110-99。
+
+    为什么不能只留 `metrics.json`：`run.json` 是**复现五件套**的元数据载体，
+    复现/比对时先读它。成本假设会改变结论（加密域实测平仓口径差 3pp 量级），
+    而修复前 `run.json` 里一个成本字段都没有 ⇒ "这两条 run 能不能比"只能靠人翻
+    `metrics.json` 反推。
+
+    口径：**只搬运、不重算**（引擎回显是唯一真相，避免产物层再算一份而漂移）。
+    `recorded` 区分「本 run 记到了」与「这条 run 没有成本块」。
+    """
+    ep = result.get("effective_params") or {}
+    cr = result.get("crypto") or {}
+    fu = result.get("fut") or {}
+    fees = ep.get("fees")
+    c_costs = cr.get("costs")
+    f_costs = fu.get("costs")
+    return {
+        # A 股/ETF 四件套实际生效值（`overridden` = 用户显式覆盖了哪几项）
+        "fees": fees,
+        # 加密：成本块 + 资金费口径（`funding_mode` 决定年化含义，必须能分辨）
+        "crypto": c_costs,
+        "crypto_funding_mode": cr.get("funding_mode"),
+        # 期货：成本块（换月价差 / 平今档 / 费率依据）
+        "fut": f_costs,
+        # "记到了"与"产物里没有这一块"必须可区分（旧 run 缺本键 ⇒ 未知；本键为 false ⇒ 跑了但没记到）
+        "recorded": bool(fees or c_costs or f_costs),
+    }
+
+
 def write_run_artifacts(
     result: dict, *, strategy_path: str, strategy_name: str, out_dir: str,
     report_root: str | None = None, bars_path: str | None = None,
@@ -1049,6 +1079,19 @@ def write_run_artifacts(
         # **穿零垃圾数**照打进报告与人读视图，读的人拿不到任何提示。A 股 run 无此键
         # （schema 逐字不变）。显式记 `false` 而不是缺键 —— "没穿零"与"没这个字段"必须可区分。
         run_meta["bankrupt"] = bool((result.get("crypto") or {}).get("bankrupt"))
+    # ---- 成本口径进 run.json（DEF-20261110-99，2026-11-11）----
+    # 病灶：`run.json` 是**复现五件套的元数据载体**，却只记引擎/行情/策略哈希与参数，
+    # **没有任何成本口径字段** ⇒ 无法从产物判定两条 run 是否可比（成本假设会改变结论，
+    # 加密域实测平仓口径差 3pp 量级）。成本口径原先只从 `metrics.json.crypto.costs` 反推。
+    # 修法：run.json 增 `costs` 段（**只加不改**，`schema` 语义不变）：
+    #   · `fees`    = A 股/ETF 成本四件套**实际生效值** + `overridden`（引擎回显）；
+    #   · `crypto`  = 引擎 `crypto.costs` 原样（含 `maint_tiers` / `liq_fee_source` /
+    #                 `liquidation_fee` / taker/maker/slippage / `unmodeled`）；
+    #   · `fut`     = 引擎 `fut.costs` 原样（换月价差/平今档/费率依据）；
+    #   · `recorded`= 本 run 是否**真的记到了**成本口径 —— 旧 run（本键缺省）与
+    #                 "跑了但没有成本块"的 run 必须可区分（后者 `recorded=false`）。
+    # 旧 run 不回填（产物只增不改；要判定旧 run 请读 `metrics.json` 的同名字段）。
+    run_meta["costs"] = _costs_meta(result)
     # ⚠️ metrics.json / run.json 的写盘**已挪到基准之后**（2026-10-07 产物增强）：
     # 新块 window_perf / funnel / benchmarks 要在同一份机器接口里一次写全。
 
@@ -1434,6 +1477,25 @@ def write_run_artifacts(
                 lines += ["  - ⚠️ **" + "；".join(_warn) + "** —— 强平价/强平费与真实值有系统偏差，"
                           "别当「已建模」用（口径见 `.agents/docs/加密域数据源与完整性.md` §11.3）。"]
             lines += [""]
+    # ---- A 股/ETF 未建模清单（DEF-20261110-59，2026-11-11）----
+    # 期货侧早有这一节（F-3），A 股/ETF 侧**从来没有**：已知近似只写在源码注释里
+    # （`sim_core/src/rules.rs` 开篇就写「ST 5% 未建模」），产物一个字都不说
+    # ⇒ 读报告的人会把「ST 股封板判定错」「过户费漏算」当成已精确建模，直接写进投资结论。
+    # ⚠️ 只在 A 股/ETF 域出现；加密/期货的报告 schema 不变（各有自己的块）。
+    if _md.key in ("ashare", "etf"):
+        _unm_a = result.get("unmodeled") or []
+        if _unm_a:
+            lines += ["## 未建模清单（A 股 / ETF）", "",
+                      "> ⚠️ **本回测未建模的部分**（引擎自报，逐条）。读绩效数字前请先读这张清单：",
+                      "> **清单里的项都不是「已精确建模」**。正本 = `engine::unmodeled`"
+                      "（`apps\\strategy_rs\\src\\engine.rs`）。", ""]
+            lines += [f"> - {u}" for u in _unm_a]
+            lines += [""]
+        else:
+            # 引擎没给清单（旧制品）必须说清 —— 空白不等于「全都建模了」
+            lines += ["## 未建模清单（A 股 / ETF）", "",
+                      "> ⚠️ 引擎未给出未建模清单（`unmodeled` 为空/缺键）—— 这**不等于**"
+                      "「全部已建模」，须回读引擎版本与 `--json` 产物契约。", ""]
     # ---- 期货成本与未建模清单（**仅期货**：2026-10-14 缺陷单 F-3「unmodeled 到不了报告」）----
     # 原先 `metrics.json` 有 `crypto` 块却**没有** `fut` 块（pipeline 两条路径都没透传引擎的
     # `fut`），`report.md` 也没有对应章节 ⇒ 读报告的人**看不到**换月价差记了多少、也看不到

@@ -18,8 +18,11 @@ r"""三层架构路径 **单一来源**（2026-10-17 老板令：原始层 / 事
 ===============================================
 2026-10-17 迁移时全仓清点：**39 个源码文件 / 78 处**直接写死了事实层或原始层的路径
 （`ROOT / "parquet_v2" / ...`、`Path(r"E:\A-data\parquet_v2\...")`、SQL 里的
-`read_parquet('E:/A-data/parquet_v2/...')`）。各写一份 = 78 个盘符耦合点，改一次盘要动
-78 处且必然漏 —— 漏一处就是「读到别处的数据还一路绿灯」。单一来源之后：改盘只改本文件。
+`read_parquet('E:/A-data/parquet_v2/...')`）。单一来源之后：改盘只改本文件。
+🔴 **上面 39/78 是 2026-10-17 迁移当时的历史读数，不是现役数字** —— 现役读数会漂，别抄。
+口径（2026-11-11 实测）：对 `scripts\v2\**\*.py` 全文匹配正则 `[Ee]:[\\/]+A-data`，
+按文件去重后 **187 个文件 / 351 处**（绝大多数是注释、文档串、退役脚本里的历史叙述）。
+复算：`%PY% -c "import re,pathlib;fs=[f for f in pathlib.Path('scripts/v2').rglob('*.py') if re.search(r'[Ee]:[\\/]+A-data',f.read_text(encoding='utf-8',errors='replace'))];print(len(fs),sum(len(re.findall(r'[Ee]:[\\/]+A-data',f.read_text(encoding='utf-8',errors='replace'))) for f in fs))"`
 
 覆盖（环境变量）
 =================
@@ -287,7 +290,7 @@ def _main() -> int:
         pass
     r = check()
     if "--json" in sys.argv:
-        print(json.dumps({"schema": 1, "cmd": "路径.check", "ok": r["ok"], "data": r}, ensure_ascii=False))
+        print(json.dumps({"schema": 1, "ok": r["ok"], "command": "路径.check", "data": r}, ensure_ascii=False))
     else:
         print("[路径] 三层架构单一来源自检")
         print(f"  仓根     {r['root']}")

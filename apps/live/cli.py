@@ -5,16 +5,10 @@ r"""cli.py —— 实盘信号台命令面（唯一入口：`python -m live <命
 退出码 0 成功 / 1 业务失败（守门不过、台账缺、无候选等）/ 2 用法错误 / 3 内部错误。
 人读视图与 --json 共用同一份 data（界面层零业务逻辑）。
 
-命令：
-  init      注册策略 + 建账户
-  buy/sell  回填成交（台账事实）
-  cash      出入金
-  positions 当前持仓（由成交聚合）
-  run       盘后闭环：守门 → 信号 → 退出建议 → 台账 → 报告
-  report    重看某日报告
-  eval      T+1 复盘（纸面执行口径）
-  logs      运行台账
-  doctor    自检（水位/除权表/策略/台账）
+命令（**本段不手抄命令表** —— `--help` 的命令表由 `_help_text()` 从 `_USAGE` 机械渲染，
+下面的散文只讲契约）。历史教训（DEF-20261110-17，2026-11-11）：原先这里手抄了 10 条命令，
+而 `COMMANDS` 有 21 条 ⇒ `--help` 只列一半，且每个子命令帮助末行又写「全部命令：
+python -m live --help」指回这份残缺清单（"第二真相"）。现在物理上不可能再漂移。
 """
 from __future__ import annotations
 
@@ -73,6 +67,27 @@ _USAGE = {
 }
 
 
+def _help_text() -> str:
+    r"""`python -m live --help` 的**唯一渲染点**：散文段 + 从 `_USAGE` 机械生成的命令表。
+
+    🔴 为什么不再手抄（DEF-20261110-17，2026-11-11）：`COMMANDS` 是命令面的唯一真相
+    （21 条），而模块 docstring 里手抄过一份 10 条的清单 ⇒ `--help` 只列一半，且每个
+    子命令帮助末行都写「全部命令：python -m live --help」指回那份残缺清单。
+    命令表由 `_USAGE` 渲染后，"帮助里少一条"与"命令表少一条"**物理上不可能分叉**。
+
+    自证（**缺一条就抛**，不静默少列）：`_USAGE` 的键集必须 ⊇ `COMMANDS`。
+    """
+    _miss = [c for c in COMMANDS if c not in _USAGE]
+    if _miss:
+        raise RuntimeError(f"live `_USAGE` 缺命令 {_miss}（`--help` 的单一真相是 `_USAGE`）")
+    _extra = [c for c in _USAGE if c not in COMMANDS]
+    if _extra:
+        raise RuntimeError(f"live `_USAGE` 有未登记进 `COMMANDS` 的命令 {_extra}")
+    head = (__doc__ or "").strip()
+    rows = [f"  {c:<10s} {_USAGE[c][0]}" for c in COMMANDS]
+    return "\n".join([head, "", f"命令（{len(COMMANDS)} 条）：", *rows, ""])
+
+
 def _usage_text(cmd: str) -> str:
     head, flags = _USAGE.get(cmd, ("见命令表", ""))
     return "\n".join([
@@ -93,7 +108,7 @@ class BadArgs(Exception):
 
 def parse(argv: list[str]) -> tuple[str, dict, set]:
     if not argv or argv[0] in ("-h", "--help"):
-        print(__doc__)
+        print(_help_text())
         raise SystemExit(0)
     cmd = argv[0]
     if cmd not in COMMANDS:
@@ -139,6 +154,18 @@ def _fail(cmd: str, code: str, msg: str, as_json: bool, rc: int) -> int:
     else:
         print(f"[{code}] {msg}", file=sys.stderr)
     return rc
+
+
+def _strategy_exe() -> str:
+    r"""`strategy.exe` 的绝对路径（池命令唯一入口，DEF-20261110-16）。
+
+    池子 CLI 只有 Rust 侧 `<strategy.exe> pool <子命令>`（12 条）；`python -m strategy pool …`
+    **不存在**（实测 rc=2「未知命令 pool」）。产物默认位置与 `apps\strategy\pipeline.py` 的
+    `STRATEGY_EXE` 同源（同名环境变量可覆盖）—— 但 `apps\live` 不 import 策略层包
+    （跨应用依赖会拖入 pandas/duckdb 整链），所以这里只复刻**同一个缺省路径**。
+    """
+    return os.environ.get("STRATEGY_EXE",
+                          r"E:\A-data\scripts\md_tools\target\release\strategy.exe")
 
 
 def _resolve_strategy_opt(opts: dict, cmd: str) -> tuple[str, str]:
@@ -1673,7 +1700,10 @@ def cmd_doctor(opts: dict, as_json: bool) -> int:
                     mx8 = str(mx).replace("-", "")   # 池库是 DATE（2026-10-31）、水位是 YYYYMMDD —— 必须先归一
                     add(f"池覆盖 {pool}", mx8 >= biz_d,
                         f"成分区间末端 {mx} / 最新交易日 {biz_d}"
-                        + ("" if mx8 >= biz_d else "（池未刷新：strategy pool refresh）"))
+                        # 池命令只在 Rust 侧 `strategy.exe pool`（DEF-20261110-16）；
+                        # `python -m strategy pool …` 不存在，别再指向它。
+                        + ("" if mx8 >= biz_d else
+                           f"（池未刷新：{_strategy_exe()} pool refresh）"))
             acct = store.get_account(book)
             add("账户存在", acct is not None, json.dumps(acct, ensure_ascii=False) if acct else "未初始化（先 live init）")
         except Exception as e:                        # noqa: BLE001
@@ -1765,7 +1795,8 @@ def _resolve_codes(strat, book: str, scope: str, date: str, limit: int = 0) -> l
             r = _resolve(uni, d8, d8, daily=False)          # 同日区间 = 逐日成分
         except _BadArgs as e:
             raise ValueError(
-                f"池解析为空（{e}）—— 池未刷新或区间不覆盖 {d8}：先 strategy pool refresh") from e
+                f"池解析为空（{e}）—— 池未刷新或区间不覆盖 {d8}："
+                f"先 {_strategy_exe()} pool refresh") from e
         codes += list(r.get("codes") or [])
     out = sorted(set(codes))
     return out[:int(limit)] if limit else out

@@ -11,7 +11,7 @@ r"""tick.py —— 加密实盘的**一轮**：读账户 → 定目标 → 风�
    用于验证执行链路是否真的能下单/成交/对账；
 2. **文件目标**（`<state>/targets.json`）—— 供策略侧（生产模式）日后写进来。
 
-⚠️ `crypto_trend_daily_v3` 这类真策略需要**加密历史数据**（`ducklake_crypto`）才能算信号，
+⚠️ `crypto_trend_daily_v3` 这类真策略需要**加密历史数据**（`ducklake_crypto_v2`）才能算信号，
 而服务器上现在只有 A 股 mini lake ⇒ **本版不接策略**。接策略 = 加密数据面落地（下一轮）。
 **不许**在这里塞一个"看起来像策略"的假逻辑 —— 那会让 14 天对账监测变成对假信号的验证。
 
@@ -241,7 +241,7 @@ def _price_of(client: UmClient, symbols: list[str]) -> dict[str, float]:
 def top_liquid_symbols(client: UmClient, n: int) -> frozenset[str]:
     """**流动性前 N** 白名单：按 `/fapi/v1/ticker/24hr` 的 `quoteVolume`（24h 成交额）降序取前 `n`。
 
-    为什么不读 lake：服务器上暂时没有 `ducklake_crypto`（加密数据面未落地，下一轮）；
+    为什么不读 lake：服务器上暂时没有 `ducklake_crypto_v2`（加密数据面未落地，下一轮）；
     交易所自身的 24h 成交额是**同一语义**且零额外成本。
     ⚠️ 与策略侧的"20 日滚动均额"不完全等价（窗口不同）—— 风控白名单只用于**挡住冷门标的**，
     不参与选股；接策略时应换成库内口径（写进 DEF 待办）。

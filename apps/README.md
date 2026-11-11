@@ -10,7 +10,7 @@
 | `strategy_rs\` | 策略层 Rust 侧（workspace 成员）：撮合引擎 binary `strategy`（子命令 **`backtest` / `pool`** —— ⚠️ `runs list` **不在 Rust 侧**，它是 Python 侧 `python -m strategy runs list`）+ 股票池 CLI `strategy pool`（12 子命令） |
 | `live_crypto\` | **加密实盘**（币安 U 本位合约；与 `live\` **并列、互不 import**，故障域隔离）：`risk.py` 下单前风控闸门（`intraday` 档 = **testnet-only** 5x/3.80）+ `tick.py` 日频一轮（目标权重口径）+ `intraday.py` **5m 事件**一轮 + `reconcile.py` 本地台账 vs 交易所真值对账 + `ledger.py` 台账（含 5m 事件仓）；**策略外置** `<state>/strategies` + `deploy-strategy` 一条命令换策略；🔴 信号=建议、**不自动下单**；正本 `.agents\docs\实盘容器化.md` |
 | `live_core\` | 两个实盘容器**共用**的最小原语（**不装业务逻辑**）：版本清单（`version.py`）/ 容器级健康检查（`health.py`）/ 运行锁与心跳 / 日志桥（沿用 `scripts\v2\日志.py`）；🔴「容器该不该重启」与「今天该不该出单」是两个问题 ⇒ 健康检查独立成包，`docker healthcheck` 只认退出码 |
-| `dsh_data_daily\` | **数据日更载体**（DSH 原生插件：独立调度器 + GUI 仪表盘，到点直接 spawn 脚本、不经会话）：唯一真相 = 其 `tasks.json`（**13 条全 enabled**，含 `crypto-batch` 08:15、11:15/15:15 两条带闸重试、`crypto-online-c8` 周日 03:00 在线对拍）；🔴 Windows `A-data *` 10 条任务全 Disabled 是**预期态、不许重建**（会与插件双跑抢 crypto 写锁）；用法 → `apps\dsh_data_daily\README.md` |
+| `dsh_data_daily\` | **数据日更载体**（DSH 原生插件：独立调度器 + GUI 仪表盘，到点直接 spawn 脚本、不经会话）：唯一真相 = 其 `tasks.json`（**14 条全 enabled**，含 `crypto-batch` 08:15、11:15/15:15 两条带闸重试、`crypto-online-c8` 周日 03:00 在线对拍）；🔴 Windows `A-data *` 10 条任务全 Disabled 是**预期态、不许重建**（会与插件双跑抢 crypto 写锁）；用法 → `apps\dsh_data_daily\README.md` |
 | `dsh_modes_preset\` | **三模式预设正本**（一个 bundle 声明 `dev` 开发 / `prod` 生产 / `staff` 幕僚三个 Agent 预设）：改预设走「改 `cordis.patch.yml` → `预设体检.py` → `install_bundle` → **新开会话验人格**」四步；设计正本 `.agents\docs\投资系统总纲.md` §6，驱动技能 `dev-mode` / `prod-mode` / `staff-mode` |
 | `dsh_adata_console\` | **A-data 仪表台**（Host 半 + `ui\` 半；P0 = 「策略研发」页：策略清单 / 版本链 / 回测可视化 / 画布）：Host 半在进程内**只读**扫描 `报告\回测` 产物、建索引缓存、经 `/adata-console` 路由供数 |
 

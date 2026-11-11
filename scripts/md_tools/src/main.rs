@@ -160,8 +160,9 @@ fn usage_text() -> String {
                                                       投研建议：市场状态 + 底线集裁决 + 检索证据（只读 biz，不联网）
                 log    [--days N] [--json]            建议台账清单（只读文件，不连库）
                 review [--days N] [--json]            到期复查：D+1/D+5/D+20 真实前瞻收益（只读 biz，按卡内基准日）
-                decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」（归因闭环输入）", usage_first_line()) + r#"
-  crypto        status   [--json]                    加密数据层水位/规模（第 7 个库 ducklake_crypto）
+                decide --date D --code C [--seq N] (--did|--not) [--why T]  回填「做没做」（归因闭环输入）
+  self-check [--vault DIR] [--json]                 诚实性自检（真库真数据；缺样本判 SKIP 不假绿）", usage_first_line()) + r#"
+  crypto        status   [--json]                    加密数据层水位/规模（键 crypto；目录 ducklake_crypto_v2）
                 query    --symbol S [--freq 1m|1d|…] [--start D] [--end D]
                          [--out FILE.parquet|.csv] [--limit N] [--json]
                                                        导出加密 K 线（--json 须配 --out）
@@ -669,7 +670,7 @@ pub(crate) const LAKES: &[LakeSpec] = &[
         alias: "ind",
         legacy: Some("E:/A-data/indicators.duckdb"),
     },
-    // crypto：加密货币（2026-10-02 新增，第 7 个库；独立成域，不与 A 股混合）。
+    // crypto：加密货币（2026-10-02 新增；键仍 crypto，目录 2026-10-28 起 = ducklake_crypto_v2；独立成域，不与 A 股混合）。
     // 无 legacy —— 自建立起即 lake 形态。时间口径一律 **UTC naive**（交易所原生毫秒时间戳）。
     //
     // 🔴 **2026-10-28 P4 切换：指向 v2**（`ducklake_crypto_v2`，按月分区 + 按天批量事务），
@@ -682,6 +683,7 @@ pub(crate) const LAKES: &[LakeSpec] = &[
         alias: "crypto",
         legacy: None,
     },
+    // bt：**已退役**（2026-09-29 目录已删；注册项暂留，挂载即失败）—— 不占在役序号。
     LakeSpec {
         key: "bt",
         catalog: "ducklake:sqlite:E:/A-data/ducklake_bt/catalog.db",
