@@ -2834,15 +2834,35 @@ def _crypto_batch_steps() -> list:
         #    ⇒ `--budget 2100`（metrics 首窗 700s ≈ 875 文件 @0.8s，覆盖 524 且有 1.6× 余量；
         #       没用完的自动滚给 funding/mark_price）；`--limit 900`（旧 300 < 524，单轮**物理上**
         #       做不完一天）；步超时 460 → **2300**（预算 2100 + 启动/落盘余量）。
-        #    ⚠️ 6h 墙钟上界仍成立：步超时之和 18,320s（2026-11-07 b0 6300→8220 后）+ 锁等待 240s
-        #       = 18,560s ≤ 21,600s（`--self-test` ⑬/⑬f 两条断言会复核，改大就当场红）。
+        # 🔴 2026-11-11（**DEF-20261111-20**，lead 拍板走"方案 A"）：**11-04 的两个前提都漂了** ——
+        #    实测（2026-11-11 08:15 批处理日志 · run 20261111-081500978764-22108）：
+        #      · 单文件成本 = **1.328 s/文件**（旧设计点 0.8s × 1.66）；
+        #      · metrics 日增 = **684 单元/天**（旧 524 × 1.31）⇒ 要 **684×1.328 ≈ 908s** 才不积压；
+        #      · 而 `--budget 2100` 被 `take_budget_slice` 按数据集切窗 ⇒ metrics 只拿 **700s**
+        #        ⇒ 产能 527 文件 < 日增 684 ⇒ net **−157/天**，水位行自己判「**永久积压**」；
+        #        同期 funding/mark_price 每天只有 7 份文件、预算被白占（699s / 1181s 窗，实际十几秒跑完）。
+        #    ⇒ 改**每数据集独立预算** `--budget-per-dataset 1000`（metrics 独占 1000s ⇒ 产能 ≈753 文件
+        #       > 日增 684 ⇒ 净增转正；另两个数据集各 1000s 只是上限，早退不吃亏）；
+        #       **不再传 `--budget`**（两者混用时 per-dataset 优先，留着总预算会让读代码的人误以为还在切窗）；
+        #       `--limit 900` 保持（> 日增 684，单轮物理上做得完一天）；
+        #       步超时 2300 → **3200**（= 3 个数据集 worst case 3×1000 + 启动/落盘余量 200）。
+        #    ⚠️ 6h 墙钟上界仍成立：步超时之和 18,320 − 2300 + 3200 = **19,220s** + 锁等待 240s
+        #       = 19,460s ≤ 21,600s（`--self-test` ⑬/⑬f 两条断言会复核，改大就当场红；⑬s 钉住产能算术）。
         #    ⚠️ 判据一条没关：`deferred>0` 仍 rc=1；真失败仍 rc=1（只有"预算不足"与"真失败"分开表述）。
+        #    ⚠️ 若实测产能仍 ≤ 日增 ⇒ **不许**动 metrics 的覆盖口径（那是"把积压藏起来"），改走方案 B（提并发，先实测）。
         ("b5", "加密归档源（metrics/funding/mark_price）",
          P("落地", "加密归档源.py") + ["--datasets", "metrics,funding,mark_price",
-                                      "--budget", "2100", "--pause", "0.15", "--limit", "900"],
-         ["b4"], False, 2300),
-        ("b6", "加密覆盖缺口自愈（vision/REST 补原始层 · 近 7 天滚动）",
-         Q("加密覆盖自愈.py") + ["--max-days", "7", "--budget", "1200"], ["b4"], False, 1200),
+                                      "--budget-per-dataset", "1000", "--pause", "0.15", "--limit", "900"],
+         ["b4"], False, 3200),
+        # 🔴 2026-11-11（**DEF-20261111-20**）：`--max-days` 是**单轮天数上限**、**不是**扫描窗口
+        #    （窗口恒为 `加密覆盖自愈.py::WINDOW_DAYS = 7`，与 C16 同口径）⇒ 调小它**不会缩小覆盖**，
+        #    只是每轮先做**最老**的 N 天（`todo_days = all_days[:max_days]`），其余留给 11:15/15:15
+        #    重试轮与次日批处理。实测量程（2026-11-11）：11-04 332.5s / 11-05 354.2s / 11-06 349.3s
+        #    ⇒ 3 天 ≈ 1036s + REST 统计族余量 < **1150s** ≤ 步超时 1200s ✓
+        #    （旧 `--max-days 7` ⇒ 7×345.3 ≈ 2417s > 1200s ⇒ 每天被硬超时砍成 rc=124，只跑完 3 天）。
+        #    判据 = 自检 ⑬t（max_days × 单日实测 355s ≤ --budget ≤ 步超时，且 max_days < 窗口 7 天）。
+        ("b6", "加密覆盖缺口自愈（vision/REST 补原始层 · 7 天扫窗口 / 单轮最多 3 天）",
+         Q("加密覆盖自愈.py") + ["--max-days", "3", "--budget", "1150"], ["b4"], False, 1200),
         ("b7", "加密事实层自愈（C3 fact_stale → 重做 + 重载）",
          Q("加密事实层自愈.py") + ["--apply", "--max-days", "3", "--budget", "600"],
          ["b4"], False, 900),
@@ -3202,7 +3222,8 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
             # 🔴 2026-10-29（DEF-20261029-05 R4）那条结论要**更正一处**：原文写"加密的缺口自愈在
             #    `cryptonight`（23:00）的 n2b 步" —— 自 2026-11-03 起 `cryptonight` **没有调度载体**
             #    （`tasks.json` 只有 `crypto-batch` 08:15 + 11:15/15:15 的 `crypto` 重试），加密的
-            #    缺口自愈实际由 **cryptobatch 的 b6**（`加密覆盖自愈 --max-days 7 --budget 1200`）
+            #    缺口自愈实际由 **cryptobatch 的 b6**（`加密覆盖自愈 --max-days 3 --budget 1150`；
+            #    2026-11-11 DEF-20261111-20 起：7 天扫窗口不变、单轮最多 3 天，避免 2417s 被 1200s 硬超时砍）
             #    与 **b7**（`加密事实层自愈 --apply --max-days 3 --budget 600`）承担。
             #    本步仍给 crypto 400s（30 天窗口的兜底），但**不放大**：3250s 装不进 3600s 步超时。
             ("b1", "原始层补拉", [PY, str(ROOT / "scripts" / "v2" / "补拉原始层.py"),
@@ -4436,6 +4457,32 @@ def _selftest() -> int:
     chk("⑬f''' b0 步超时 > 子进程自停预算（跑不完要以 budget_exhausted 收尾，不许被硬超时砍成 124）",
         build_steps("cryptobatch", "20260101", "2026-01-01")[0][5] > float(_bg or 0),
         f"步超时 {build_steps('cryptobatch', '20260101', '2026-01-01')[0][5]}s vs --budget {_bg}s")
+    # ⑬s **b5 的产能算术**（2026-11-11，DEF-20261111-20）：metrics 的**独占窗口**必须 ≥ 908s
+    #   （= 日增 684 × 实测 1.328 s/文件）；且**不许**再传 `--budget` 总预算 —— 两者混用时
+    #   per-dataset 优先，但留着总预算会让后来的人以为还在按数据集切窗（11-11 就是这么饿回 700s 的）。
+    #   负例：改回 `--budget 2100` ⇒ `--budget-per-dataset` 缺席 ⇒ 本断言当场红。
+    _b5d = {s[0]: s for s in build_steps("cryptobatch", "20260101", "2026-01-01")}["b5"]
+    _b5argv = _b5d[2]
+    _b5pd = (float(_b5argv[_b5argv.index("--budget-per-dataset") + 1])
+             if "--budget-per-dataset" in _b5argv else 0.0)
+    _b5_daily, _b5_sec = 684, 1.328          # 2026-11-11 08:15 批处理实测：metrics 日增（单元/天）/ 单文件成本
+    chk("⑬s b5 用**每数据集预算**且 metrics 窗口 ≥ 日增×单文件成本（908s）；且不再传 --budget 总预算",
+        _b5pd >= _b5_daily * _b5_sec and "--budget" not in _b5argv,
+        f"--budget-per-dataset={_b5pd}s 需要 ≥{_b5_daily * _b5_sec:.0f}s；"
+        f"含 --budget={'--budget' in _b5argv}；argv={_b5argv}")
+    # ⑬t **b6 的每轮天数算术**（同上）：max_days × 实测单日 p95(355s) 必须装进 `--budget`，
+    #   而 `--budget` 必须装进步超时（否则又会被硬超时砍成 124 —— 11-11 前的那个状态）。
+    #   另钉一条语义：`--max-days` 只是**单轮上限**，必须 < 扫窗口 7 天（`WINDOW_DAYS`，与 C16 同口径）
+    #   —— 谁把它当成"窗口"来调小（把 7 天覆盖缩成 3 天）⇒ 这条红。
+    _b6d = {s[0]: s for s in build_steps("cryptobatch", "20260101", "2026-01-01")}["b6"]
+    _b6argv, _b6tmo = _b6d[2], _b6d[5]
+    _b6md = int(_b6argv[_b6argv.index("--max-days") + 1])
+    _b6bg = float(_b6argv[_b6argv.index("--budget") + 1])
+    _b6_day_p95 = 355.0                      # 2026-11-11 实测：单日 vision 332.5~354.2s ⇒ 取 p95≈355
+    chk("⑬t b6 一轮装得下：max_days×单日实测 355s ≤ --budget ≤ 步超时；且 max_days < 扫窗口 7 天（分批≠缩覆盖）",
+        _b6md * _b6_day_p95 <= _b6bg <= _b6tmo and _b6md < 7,
+        f"max_days={_b6md} × {_b6_day_p95:.0f}s = {_b6md * _b6_day_p95:.0f}s ≤ "
+        f"budget={_b6bg}s ≤ tmo={_b6tmo}s；max_days<7 = {_b6md < 7}")
     # ⑬f'''' 步内心跳（2026-11-07）：b0 实测 101 分钟无任何输出 ⇒ 值班判不了"在动/卡住"。
     #   判据：①`run_step` 走带心跳的实现 ②间隔 ≤600s（10 分钟内必有采样）③心跳行含"在动/静默"。
     _src = open(__file__, encoding="utf-8").read()
