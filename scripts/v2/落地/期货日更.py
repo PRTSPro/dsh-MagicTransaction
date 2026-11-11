@@ -929,6 +929,13 @@ def self_test() -> int:
         import duckdb as _dd2
         con2 = _dd2.connect()
         ensure_schema(con2)
+        # 🔴 自检要按**生产形态**跑：`--fact-backfill` 的 SQL 带 `fut.` 前缀（生产里 `fut` 是
+        #    lake 的挂载 alias，`connect_db(read_only=True)` 不 `USE`），而自检是本地裸库
+        #    （表在 main schema）⇒ 造同名的 `fut` schema 视图，否则 `fact_days` 直接
+        #    `Catalog Error: schema "fut" does not exist`（2026-11-12 实测，批次3 漏测）。
+        con2.execute("CREATE SCHEMA IF NOT EXISTS fut")
+        for _t in TABLE.values():
+            con2.execute(f"CREATE OR REPLACE VIEW fut.{_t} AS SELECT * FROM main.{_t}")
         con2.execute("INSERT INTO fut_kline VALUES ('C0.DCE','1d',"
                      "TIMESTAMP '2026-10-13 15:00:00', DATE '2026-10-13',"
                      "1,2,0.5,1.5,10,100,5,1.4,'sina')")

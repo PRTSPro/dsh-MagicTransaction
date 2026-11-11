@@ -969,10 +969,15 @@ def case_FGW03_force_period() -> list:
         Path(downdir or tmpdir).joinpath(filename).write_bytes(b"0" * 4096)
 
     saved = (mod.lake_attach, mod.notify_backup, mod.DOWNDIR, mod.parse_period_file,
-             _affair.Affair.files, _affair.Affair.fetch, list(sys.argv))
+             mod.FACT_ROOT, _affair.Affair.files, _affair.Affair.fetch, list(sys.argv))
     mod.lake_attach = lambda c, key, **kw: (_gw_seed(c, HASH), "fin2")[1]
     mod.notify_backup = lambda *a, **k: False
     mod.DOWNDIR = str(tmpdir)
+    # 🔴 事实层落点必须隔离（2026-11-12 实测踩过）：本用例真跑 `main()`，而 `write_period_fact()`
+    #    用的是模块全局 `FACT_ROOT`（`os.replace` 无条件覆盖）⇒ 不隔离就会把下面 3 行夹具写进
+    #    **生产事实层** `D:\A-data\fact\gpcw_src\20260630.parquet`（实测把 5,568 行写成 3 行、
+    #    `业务层重建 --domain fin` 随即 D2/D5 红）。改到 tmpdir 后跑多少次都不碰 D 盘。
+    mod.FACT_ROOT = tmpdir / "fact"
     mod.parse_period_file = fake_parse
     _affair.Affair.files = staticmethod(
         lambda: [{"filename": "gpcw20260630.zip", "hash": HASH}])
@@ -1018,7 +1023,7 @@ def case_FGW03_force_period() -> list:
                     f"forced={data_b.get('forced')} files={data_b.get('forced_files')}"))
     finally:
         (mod.lake_attach, mod.notify_backup, mod.DOWNDIR, mod.parse_period_file,
-         _affair.Affair.files, _affair.Affair.fetch, sys.argv) = saved
+         mod.FACT_ROOT, _affair.Affair.files, _affair.Affair.fetch, sys.argv) = saved
         _dd.connect = saved_connect
         import shutil
         shutil.rmtree(tmpdir, ignore_errors=True)
