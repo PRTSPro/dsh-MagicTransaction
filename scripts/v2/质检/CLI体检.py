@@ -155,6 +155,12 @@ LIBRARY_REGISTRY = {
     #   F2/F6/F11 判红。登记为纯库**不是放宽**：W7 仍在（一旦它长出 --help/守卫就点名摘除）。
     "scripts/v2/落地/财务库DDL.py": "财务库（ducklake_fin）DDL 正本：表/视图 DDL + 不可重建清单；"
                                     "无 argv（`__main__` 只跑自检），被 业务层重建.py 动态加载",
+    # 2026-11-12（批3 合并收口）：宽度**唯一实现**（`disp_width`/`trunc`/`pad` + 金标表），
+    #   被 15 个模块 import；无 argv、无 `__main__`（`python 宽度.py` 什么也不做）。
+    #   它的**可执行对拍**在 `质检/宽度对拍.py`（那个是真 CLI，已登记进 CLI注册表）。
+    #   登记为纯库**不是放宽**：W7 仍在（一旦它长出 --help/守卫就点名摘除）。
+    "scripts/v2/宽度.py": "中文显示宽度唯一实现（disp_width/trunc/pad + 金标表），被 15 个模块 import；"
+                          "无 argv、无 CLI 入口（对拍在 质检/宽度对拍.py）",
 }
 
 #: **"数据流 JSON"登记**（不是 envelope，但也不是"永久豁免"）。

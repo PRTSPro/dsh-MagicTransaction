@@ -150,6 +150,7 @@
 | qc | 稳定 | `scripts/v2/质检/契约兼容性.py` | `%PY% scripts\v2\质检\契约兼容性.py` | argparse | — | — | ✓ | ✓ | 契约兼容性门禁（2026-10-04 新增，AGENTS.md 契约冻结约定的机器判据） |
 | qc | 稳定 | `scripts/v2/质检/孤儿进程.py` | `%PY% scripts\v2\质检\孤儿进程.py` | argparse | — | — | ✓ | ✓ | 孤儿进程 —— 抓「**跑了很多小时却什么都没在干**」的 python/md_tools 进程 |
 | qc | 稳定 | `scripts/v2/质检/实盘容器体检.py` | `%PY% scripts\v2\质检\实盘容器体检.py` | argparse | — | — | ✓ | ✓ | 实盘容器体检 —— 容器里的 Linux 制品**是不是当前源码编出来的**。 |
+| qc | 稳定 | `scripts/v2/质检/宽度对拍.py` | `%PY% scripts\v2\质检\宽度对拍.py` | argparse | — | — | ✓ | ✓ | 显示宽度对拍（**DEF-20261110-67 的判据**）—— Python ⟷ Rust  |
 | qc | 稳定 | `scripts/v2/质检/工作区归档体检.py` | `%PY% scripts\v2\质检\工作区归档体检.py` | argparse | — | — | ✓ | ✓ | 工作区归档体检 —— `G:\A-data_archive\归档台账.jsonl` 与 E 盘  |
 | qc | 实验 | `scripts/v2/质检/影响面.py` | `%PY% scripts\v2\质检\影响面.py` | argparse | — | — | ✓ | ✓ | 影响面：改动路径 → 该跑哪些门禁域（`门禁.py --affect` 的推导器，B1 2026 |
 | qc | 稳定 | `scripts/v2/质检/待处理日全集.py` | `%PY% scripts\v2\质检\待处理日全集.py` | argparse | — | — | ✓ | ✓ | 门禁判据：**待处理日全集**（DEF-20261026-35）。 |
@@ -227,7 +228,7 @@
 | `sim_train` | 稳定 | （未声明） | `%PY% -m sim_train --help` |
 | `strategy` | 一次性 | `paper` | `%PY% -m strategy paper --help` |
 
-## 3. 库豁免（7 个，非 CLI 面）
+## 3. 库豁免（8 个，非 CLI 面）
 
 | 模块 | 理由 |
 |:--|:--|
@@ -236,6 +237,7 @@
 | `scripts/v2/交易日历.py` | 被 12 处 import 的日历库；--json 仅用于错误信封，无 CLI 入口（无 __main__/无参数面） |
 | `scripts/v2/公告规则.py` | 公告域规则表（被落地/派生/质检 3 处 import），无 argv、无 CLI 入口 |
 | `scripts/v2/原始层规则.py` | 原始层域规则表（被 _cryptosrc/补拉/质检 3 处 import），无 argv |
+| `scripts/v2/宽度.py` | 中文显示宽度唯一实现（disp_width/trunc/pad + 金标表），被 15 个模块 import；无 argv、无 CLI 入口（对拍在 质检/宽度对拍.py） |
 | `scripts/v2/期货规则.py` | 期货域规则表（被落地/质检/apps.live 3 处 import），无 argv |
 | `scripts/v2/落地/财务库DDL.py` | 财务库（ducklake_fin）DDL 正本：表/视图 DDL + 不可重建清单；无 argv（`__main__` 只跑自检），被 业务层重建.py 动态加载 |
 
