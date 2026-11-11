@@ -684,6 +684,91 @@ def mark_many(con, dataset: str, symbol: str, days: list, rows, status: str,
         raise
 
 
+def mark_symbol_meta(con, trade_date, rows: int, status: str = "ok",
+                     elapsed_ms: int = 0) -> int:
+    r"""`symbol_meta` 落地收尾：**明细行 + unit 行在同一事务里写齐**（幂等；写后读回核对）。
+
+    🔴 为什么必须有（`DEF-20261111-19` 的**复发机制**，2026-11-12）：
+    `land_symbol_meta` 原先结尾只调 `mark()`，而 `mark()`/`mark_many()` 只写
+    `granularity='symbol'` 的**明细**层；`granularity='unit'` 那一层全仓只有
+    `加密重建.py::cmd_fix_ledger` 的 symbol_meta 分支（2140-2178）会补
+    ⇒ **每落地一次 symbol_meta，次日 C6b 必红**，除非有人手工跑 `--fix-ledger`。
+    实测证据（三次都是事后补的，时间戳逐条对齐）：
+      11-01 明细 04:37:11 → unit 11-02 13:47:22；11-10 明细 08:22:21 → unit 11-11 02:47:51；
+      11-11 明细 03:34:26 → unit 03:34:44。
+    而日更十步（`日更机械.py`）与 `tasks.json` 里都**没有** `--fix-ledger` 这一步
+    ⇒ 靠"次日兜"等于把判据挂在人手上（C6b 只判 `trade_date < UTC 今天`，当天豁免、
+    次日必红）。
+
+    口径（**与 `cmd_fix_ledger` 的 symbol_meta 分支逐字同义**，不新造第二套）：
+      · `unit.rows` == 该日 `granularity='symbol'` 明细的 `sum(rows)`
+        （快照表没有逐日行 ⇒ 账本自己的明细行才是"当天落了多少"的唯一真相）；
+      · `(dataset='symbol_meta', 该日)` 的 unit 行**恰好 1 条**（先 DELETE 再 INSERT）；
+      · 明细 `symbol` 非空（固定 `'*'`，与 `mark()` 的历史写法一致）；
+      · 明细 0 行 ⇒ **不造 unit**（同 `cmd_fix_ledger` 的 `ndet<=0` 不造 0）。
+    幂等：同日反复落地仍是 1 条 unit（`--self-test` ⑬l 有正例 + 两个负例）。
+    写后读回：核对不过抛 `RuntimeError`（硬约定「写库路径不能只信返回值」）。
+
+    返回：该日明细行数之和（= unit.rows）。
+    """
+    day = trade_date
+    st = _status_for(day, status)
+    con.execute("BEGIN TRANSACTION")
+    try:
+        # ① 明细行（与 `mark()` 同口径：显式 DELETE 保唯一，不用 `INSERT OR IGNORE`）
+        con.execute(
+            "DELETE FROM import_log WHERE dataset='symbol_meta' AND symbol=? AND freq=? "
+            "AND period=? AND kind=? AND granularity='symbol' "
+            "AND CAST(trade_date AS DATE)=CAST(? AS DATE)",
+            ["*", "", "", "", day])
+        con.execute(
+            "INSERT INTO import_log VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ["symbol_meta", "*", "", "", "", day, int(rows), st, int(elapsed_ms),
+             _utcnow(), "symbol"])
+        # ② unit 行 = 明细求和（同一事务内先算后删再插 ⇒ 读者看不到中间态）
+        ndet = int(con.execute(
+            "SELECT coalesce(sum(rows), 0) FROM import_log WHERE dataset='symbol_meta' "
+            "AND granularity='symbol' AND CAST(trade_date AS DATE)=CAST(? AS DATE)",
+            [day]).fetchone()[0] or 0)
+        con.execute(
+            "DELETE FROM import_log WHERE dataset='symbol_meta' AND granularity='unit' "
+            "AND CAST(trade_date AS DATE)=CAST(? AS DATE)", [day])
+        if ndet > 0:
+            # 显式列名 + `SELECT` 形式（`SELECT *` 是位置绑定；这也是 `cmd_fix_ledger`
+            #   已在生产跑通的写法）。`created_at` 用 `_utcnow()` 绑参，不依赖会话时区。
+            con.execute(
+                "INSERT INTO import_log (dataset, symbol, freq, period, kind, trade_date, "
+                "rows, status, elapsed_ms, created_at, granularity) "
+                "SELECT 'symbol_meta', '', '', '', '', CAST(? AS DATE), ?, 'ok', 0, ?, 'unit'",
+                [day, ndet, _utcnow()])
+        con.execute("COMMIT")
+    except Exception:
+        try:
+            con.execute("ROLLBACK")
+        except Exception:                                     # noqa: BLE001
+            pass
+        raise
+    # ③ 写后读回核对（fail-closed）：unit 的条数与行数都必须与明细同源
+    nu, ur = con.execute(
+        "SELECT count(*), coalesce(sum(rows), 0) FROM import_log "
+        "WHERE dataset='symbol_meta' AND granularity='unit' "
+        "AND CAST(trade_date AS DATE)=CAST(? AS DATE)", [day]).fetchone()
+    ns, ds, nbad = con.execute(
+        "SELECT count(*), coalesce(sum(rows), 0), "
+        "count(*) FILTER (WHERE symbol IS NULL OR symbol='') FROM import_log "
+        "WHERE dataset='symbol_meta' AND granularity='symbol' "
+        "AND CAST(trade_date AS DATE)=CAST(? AS DATE)", [day]).fetchone()
+    want_unit = 1 if ndet > 0 else 0
+    if int(nu) != want_unit or int(ur) != ndet or int(ds) != ndet or int(nbad) != 0:
+        raise RuntimeError(
+            f"symbol_meta 账本写后核对失败（{day}）：unit 行 {int(nu)} 条（应 {want_unit}）"
+            f"｜unit.rows={int(ur)} / 明细 sum={int(ds)}（应 {ndet}）｜明细空 symbol "
+            f"{int(nbad)} 条（应 0）｜明细行 {int(ns)} 条")
+    if ndet <= 0:
+        log(f"  ⚠️ symbol_meta/{day}：明细 0 行 ⇒ 按口径不造 unit 行（同 cmd_fix_ledger）")
+    return ndet
+
+
 # ---------------------------------------------------------------- 各数据集落地
 
 # ---------- 取数原语（三处请求形状的**唯一**来源；两阶段落地与边拉边写共用）-------------
@@ -1807,7 +1892,11 @@ def land_symbol_meta(con, http, symbols: list) -> dict:
     else:
         log("  ⚠️ symbol_meta：本轮请求的标的里**没有一个可交易** —— 未写任何行"
             "（旧行保持不变；先看下面的池摘要）")
-    mark(con, "symbol_meta", "*", now.date(), n, "ok", int((time.time() - t) * 1000))
+    # 🔴 2026-11-12（`DEF-20261111-19` 的**复发机制**）：**明细 + unit 同事务写齐**。
+    #    原先只调 `mark()` —— 它只写 `granularity='symbol'` 明细，unit 那一层全仓只有
+    #    `加密重建.py --fix-ledger` 会补（日更十步/`tasks.json` 都没这步）
+    #    ⇒ 每落地一次、次日 C6b 必红。见 `mark_symbol_meta` 的 docstring。
+    mark_symbol_meta(con, now.date(), n, "ok", int((time.time() - t) * 1000))
     # 库内已不在可交易集的标的（**只报不改**）：退市标的的元数据与历史都保留，只是不再进轮转
     stale = []
     try:
@@ -3107,6 +3196,91 @@ def self_test() -> int:
         if _got != _want:
             ok = False
         print(f"  {_flag} {_name}：入参 {len(_in)} 日 ⇒ {len(_got)} 段（期望 {len(_want)} 段）")
+
+    # ── ⑬l symbol_meta 账本两层：**落地即写 unit**（2026-11-12，DEF-20261111-19 复发机制）──
+    #    负例化身 = 把收尾改回 `mark(...)`（只写明细）⇒ ⑬l-1 报 unit 0 条、⑬l-4 报
+    #    `unit_row_missing` —— **正是修前的线上状态**（每落地一次、次日 C6b 必红）。
+    #    这里用**内存 DuckDB**（不连 lake、不联网），判据用**真函数** `c6b_ledger_hierarchy`
+    #    （不是自己抄一遍 SQL ⇒ 判据与 `加密质检.py` 同源，漂移必红）。
+    try:
+        import duckdb as _ddb_m
+        _con_m = _ddb_m.connect()
+        try:
+            ensure_schema(_con_m)
+            _qdir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                 "质检")
+            if _qdir not in sys.path:
+                sys.path.insert(0, _qdir)
+            from 加密质检 import c6b_ledger_hierarchy as _c6b_m
+
+            _d_m = _date(2026, 1, 5)          # 测试日
+            _t_m = _date(2026, 1, 6)          # 判据眼里"这天已收线"
+            _qc = ("SELECT count(*), coalesce(sum(rows),0) FROM import_log "
+                   "WHERE dataset='symbol_meta' AND granularity=? "
+                   "AND CAST(trade_date AS DATE)=CAST(? AS DATE)")
+
+            # ⑬l-1 落地（522 只）⇒ unit 行**自动出现**，且 rows 与明细同源
+            _n1 = mark_symbol_meta(_con_m, _d_m, 522, "ok", 12)
+            _nu1, _ur1 = _con_m.execute(_qc, ["unit", _d_m]).fetchone()
+            _ns1, _sr1 = _con_m.execute(_qc, ["symbol", _d_m]).fetchone()
+            _ok1 = (int(_nu1) == 1 and int(_ur1) == 522 and int(_sr1) == 522
+                    and _n1 == 522)
+            if not _ok1:
+                ok = False
+            print(f"  {'✓' if _ok1 else '✗'} ⑬l-1 落地即写 unit：unit {int(_nu1)} 条/"
+                  f"rows={int(_ur1)}｜明细 rows={int(_sr1)}（应 1 条 / 522 / 522）")
+
+            # ⑬l-2 幂等：同日再落一次（31 只、partial）⇒ **仍 1 条 unit**，rows 跟着明细走
+            mark_symbol_meta(_con_m, _d_m, 31, "partial", 7)
+            _nu2, _ur2 = _con_m.execute(_qc, ["unit", _d_m]).fetchone()
+            _ns2, _sr2 = _con_m.execute(_qc, ["symbol", _d_m]).fetchone()
+            _ok2 = int(_nu2) == 1 and int(_ur2) == 31 and int(_ns2) == 1 and int(_sr2) == 31
+            if not _ok2:
+                ok = False
+            print(f"  {'✓' if _ok2 else '✗'} ⑬l-2 幂等：再落一次 ⇒ unit 仍 {int(_nu2)} 条/"
+                  f"rows={int(_ur2)}、明细 {int(_ns2)} 条/rows={int(_sr2)}（应 1/31 与 1/31，"
+                  f"不许攒出第二条 unit）")
+
+            # ⑬l-3 明细 0 行 ⇒ **不造 unit**（同 cmd_fix_ledger 的 ndet<=0 口径）
+            mark_symbol_meta(_con_m, _date(2026, 1, 7), 0, "ok", 3)
+            _nu3, _ = _con_m.execute(_qc, ["unit", _date(2026, 1, 7)]).fetchone()
+            _ok3 = int(_nu3) == 0
+            if not _ok3:
+                ok = False
+            print(f"  {'✓' if _ok3 else '✗'} ⑬l-3 明细 0 行 ⇒ unit {int(_nu3)} 条（应 0："
+                  f"不凭空造 0 行账）")
+
+            # ⑬l-4 真判据：修好 ⇒ C6b 绿；伪造 rows 不一致 ⇒ 必红（rows_mismatch）；
+            #        删掉 unit ⇒ 必红（unit_row_missing，= 修前的线上形态）
+            _bad0 = _c6b_m(_con_m, _t_m)
+            _ok4 = _bad0 == []
+            if not _ok4:
+                ok = False
+            print(f"  {'✓' if _ok4 else '✗'} ⑬l-4a 修好后 C6b 无违反（实得 {len(_bad0)} 个）")
+            _con_m.execute("UPDATE import_log SET rows=999 WHERE dataset='symbol_meta' "
+                           "AND granularity='unit'")
+            _bad1 = _c6b_m(_con_m, _t_m)
+            _k1 = _bad1[0][5] if len(_bad1) == 1 else "-"
+            _ok5 = (len(_bad1) == 1 and _k1 == "rows_mismatch"
+                    and int(_bad1[0][3]) == 999 and int(_bad1[0][4]) == 31)
+            if not _ok5:
+                ok = False
+            print(f"  {'✓' if _ok5 else '✗'} ⑬l-4b 伪造 unit.rows=999 ⇒ C6b 判红 "
+                  f"（违反 {len(_bad1)} 个、kind={_k1}、unit=999/明细=31）")
+            _con_m.execute("DELETE FROM import_log WHERE dataset='symbol_meta' "
+                           "AND granularity='unit'")
+            _bad2 = _c6b_m(_con_m, _t_m)
+            _k2 = _bad2[0][5] if len(_bad2) == 1 else "-"
+            _ok6 = len(_bad2) == 1 and _k2 == "unit_row_missing"
+            if not _ok6:
+                ok = False
+            print(f"  {'✓' if _ok6 else '✗'} ⑬l-4c 删掉 unit 行（= 修前形态）⇒ C6b 判红 "
+                  f"（违反 {len(_bad2)} 个、kind={_k2}）")
+        finally:
+            _con_m.close()
+    except Exception as _e_m:                                     # noqa: BLE001
+        ok = False
+        print(f"  ✗ ⑬l symbol_meta 账本两层用例自身异常：{type(_e_m).__name__}: {_e_m}")
 
     print("自检：全部通过" if ok else "自检：**有失败**")
     return 0 if ok else 1
