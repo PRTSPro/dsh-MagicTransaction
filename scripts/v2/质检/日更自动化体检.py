@@ -24,9 +24,27 @@ r"""日更自动化体检 —— 定时任务"还在不在 + 还跑不跑得动"
      2026-10-18 追加 **XML `<Enabled>` 交叉核对**（独立于 ⑦ 的第二条读数：`false` ⇒ 判红）；
   ⑧ **写锁优先级接口在**且**载体一致**（`日更机械.py --help` 可跑且列出 `--priority`/`--yield-max`/
     `--with-lock`；机械任务的 `/TR` **不许**给自己写 `--priority >0`）—— 2026-10-15 加。
-  ⑫ **槽位新鲜度**（2026-11-08 加，DEF-20261108-06）：按 cron 的**星期语义**算近 7 天的到期槽位，
-    与调度器自己的流水 `~/.dsh/storages/data-daily/runs.jsonl` 对账 —— **到期却无触发记录 ⇒ 判红**；
-    `enabled` 但零流水 ⇒ 判红（从未运行）。**周末/未来槽位/上线前一律不算缺**（有负例，见 `--self-test` ⑫）。
+  ⑫ **槽位新鲜度**（2026-11-08 加，DEF-20261108-06；2026-11-11 分「未触发 / 触发后中断」，
+     DEF-20261111-07）：按 cron 的**星期语义**算近 7 天的到期槽位，与调度器的**终态**流水
+     `~/.dsh/storages/data-daily/runs.jsonl` 对账 —— 到期却没有终态 ⇒ 判红，并**分开归因**：
+       · **未触发**：调度器根本没认领这个槽位（引擎没起 / cron 没命中 / 任务缺失）；
+       · **触发后中断**：槽位起跑过但没有终态（`runs_started.jsonl` 有 start 无 finish /
+         `state.json` 的 `lastScheduledAt` 已认领 / 终态 `status=interrupted`）——
+         典型事故 = 2026-11-10 22:40 `research` 被 DSH 自动升级杀掉进程树。
+     **两者都判红**（不许放宽）；只有带 `catchUpFor` 关联的**补跑成功**才转绿（留 note）；
+       · 🆕 **已自愈（留痕）** —— 中断槽位**之后**存在一次 `exit_code==0` 的轮次，且它**自己声明**
+         覆盖同一业务日（台账 `day` 字段 / `--start … --end …` 补漏窗口声明）。只对 `HEAL_DECL`
+         **显式登记**的任务启用；**中断本身照旧记在** `interrupted` 与 `healed` 条目里
+         （槽位时刻 / 被杀原因 / 覆盖轮 rc·day·窗口 / 证据路径），只是不再计入 fails。
+         🔴 负例钉住：「后面随便成功过一次」不算覆盖（⑫x/⑫y）、rc≠0 不算（⑫z）、
+         未登记任务不适用（⑫aa）—— 见 `--self-test` ⑫w~⑫ab。
+     `enabled` 但零流水 ⇒ 判红（从未运行；若有中断证据则归因为"触发后中断"）。
+     周末/未来槽位/上线前一律不算缺（有负例，见 `--self-test` ⑫）。
+     🔴 **DSH 升级/重启窗口 = 在飞任务会被杀**（进程树被杀，`runs_started.jsonl` 留 start 无 finish）：
+       2026-11-10 22:42 那次就是这么杀掉 `research` 22:40 槽位的（引擎 22:44:40 重启）。
+       **升级前**避开长任务窗口 —— `research 22:40` / `crypto-batch 08:15`（单轮实测 117~145 分钟）/
+       `rawbackfill 03:30`；**升级后第一件事**：看 `runs_started.jsonl` 有没有 start 无 finish，
+       再看本 ⑫ 的 `interrupted`（未解决）与 `healed`（已自愈·留痕）。本体检每轮都会把这条打出来。
     为什么要有它：`原始层质检` RW-1 的 `want_days` 来自湖内已有日子、`--补漏` 只挑账本 partial/fail
     ⇒ **"某天整天没跑"这类事故此前三处判据同时看不见**（2026-11-07 实测）。
 
@@ -975,10 +993,20 @@ def judge_pauses(rows: list) -> tuple[list, list]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# ⑫ 槽位新鲜度（2026-11-08 加，DEF-20261108-06 建议动作 5b）
+# ⑫ 槽位新鲜度（2026-11-08 加，DEF-20261108-06；2026-11-11 分两类，DEF-20261111-07）
 #
-# 判据：**按 cron 的星期语义**算区间内「本该有几次运行」（到期槽位），与**调度器自己的流水**
-#       `runs.jsonl` 对账 —— 到期却无触发记录 ⇒ FAIL；`enabled` 但零流水 ⇒ FAIL（从未运行）。
+# 判据：**按 cron 的星期语义**算区间内「本该有几次运行」（到期槽位），与调度器的**终态流水**
+#       `runs.jsonl` 对账 —— 到期却没有终态 ⇒ FAIL，并按证据分成两类（**都判红**）：
+#         · 未触发 = 调度器没认领过这个槽位；
+#         · 触发后中断 = 起跑过但没有终态（启动态账本 / state.lastScheduledAt / interrupted 终态）。
+#       `enabled` 但零流水的任务：有中断证据 ⇒ 报"触发后中断"，否则报"从未运行"（都红）。
+#
+# 🔴 **两个账本别混读**（2026-11-11 实测事故：`runs.jsonl` 只在收尾时写，于是"起跑后被杀"
+#    在旧判据里只剩"未触发"一种说法，归因完全错误）：
+#    · `runs_started.jsonl` = **启动态**：一次 attempt 一行 `kind=start`，**不代表跑完**；
+#    · `runs.jsonl`         = **终态**：成功/失败/超时/spawn_error/**interrupted** 各一行。
+#    中断证据 = ① 启动态有 start 且 `runId` 在终态里配不上；② `state.inFlight` 未收尾；
+#               ③ `state.lastScheduledAt` 已认领该槽位但 `lastRun` 更早（老引擎/无启动账本时）。
 #
 # 🔴 为什么载体必须是 `runs.jsonl` 而不是 `_state\日更\机械_*.json`（**实测踩过两个坑**）
 #    1. **任务 id ≠ phase**：`daily-ingest` 跑 `--phase ingest`、`crypto-batch` 跑
@@ -986,7 +1014,7 @@ def judge_pauses(rows: list) -> tuple[list, list]:
 #       拿 id 当 phase ⇒ 除 4 个恰好同名的以外**全判红**（原型实测 10/12 任务误报）。
 #    2. **闸/幂等跳过不写机械台账**：`pools` 的月度闸跳过时调度器**有 run 记录**但没有
 #       `机械_pools_*.json` ⇒ 用机械台账会把"闸正常跳过"判成缺槽。
-#    ⇒ 判据回答的是"**这个槽位有没有被触发**"（调度器的账）；机械台账回答的是"跑出了什么"，
+#    ⇒ 判据回答的是"**这个槽位有没有被触发到收尾**"（调度器的账）；机械台账回答的是"跑出了什么"，
 #      只作**旁证列**，不判红。
 # 🔴 另外两条口径（同样有负例，见自检 ⑫）：
 #    · **未来槽位不算缺**（否则每天先红一次再自愈）；
@@ -1017,10 +1045,14 @@ SLOT_INFLIGHT_GRACE_MIN = 180
 #: ⑫ 的回看天数（与 b1 的 ann 窗口 7 天对齐：周末延迟最长 2 天，7 天够看）。
 SLOT_WINDOW_DAYS = 7
 
-#: 插件调度器的两个真相源（只读）：任务定义 + 运行流水。
+#: 插件调度器的**四个**只读真相源：任务定义 / 终态账本 / 启动态账本 / 状态。
 SCHED_TASKS_JSON = ROOT / "apps" / "dsh_data_daily" / "tasks.json"
 SCHED_RUNS_JSONL = (pathlib.Path(os.path.expanduser("~")) / ".dsh" / "storages"
                     / "data-daily" / "runs.jsonl")
+SCHED_STATE_JSON = (pathlib.Path(os.path.expanduser("~")) / ".dsh" / "storages"
+                    / "data-daily" / "state.json")
+SCHED_STARTS_JSONL = (pathlib.Path(os.path.expanduser("~")) / ".dsh" / "storages"
+                      / "data-daily" / "runs_started.jsonl")
 
 #: 编排器台账目录（⑫ 的**旁证列**用；判红不看它）。
 MECH_LEDGER_DIR = ROOT / "_state" / "日更"
@@ -1109,23 +1141,124 @@ def sched_tasks(path=None) -> dict:
 
 
 def sched_fires(path=None) -> dict:
-    """读调度器流水 → {task id: [触发时刻]}（只读）。文件缺失 ⇒ 空 dict（上层据此判红）。"""
+    """读调度器**终态**流水 → {task id: [触发时刻]}（只读）。文件缺失 ⇒ 空 dict（上层据此判红）。
+
+    口径：`runs.jsonl` 是**终态**账本（成功/失败/超时/spawn_error/`interrupted` 各一行）；
+    启动态在 `runs_started.jsonl`（`kind=start`），**不代表跑完** —— 两者别混读。
+    """
+    out: dict = {}
+    for tid, recs in sched_run_records(path).items():
+        times = [r["startedAt"] for r in recs if r.get("startedAt") is not None]
+        if times:
+            out[tid] = sorted(times)
+    return out
+
+
+def _ms_to_dt(ms):
+    """epoch 毫秒 → 本地 datetime；取不到返回 None（不抛）。"""
+    from datetime import datetime as _dt                         # noqa: PLC0415
+    if ms is None or ms == "":
+        return None
+    try:
+        return _dt.fromtimestamp(int(ms) / 1000)
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def sched_run_records(path=None) -> dict:
+    """读 `runs.jsonl`（**终态**）→ {task: [record...]}（只读；缺失 ⇒ {}）。
+
+    每条记录把 `startedAt` / `endedAt` / `catchUpFor` 转成 datetime（取不到 ⇒ None），
+    其余字段原样保留（`status` / `exitCode` / `runId` / `interrupted` …）。
+    """
     p = pathlib.Path(path or SCHED_RUNS_JSONL)
     out: dict = {}
     if not p.exists():
         return out
-    from datetime import datetime as _dt                         # noqa: PLC0415
     for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
         ln = ln.strip()
         if not ln:
             continue
         try:
             r = json.loads(ln)
-            ms = int(r["startedAt"])
         except Exception:                                        # noqa: BLE001
             continue
-        out.setdefault(str(r.get("task")), []).append(_dt.fromtimestamp(ms / 1000))
-    return {k: sorted(v) for k, v in out.items()}
+        if not isinstance(r, dict) or not r.get("task"):
+            continue
+        rec = dict(r)
+        rec["startedAt"] = _ms_to_dt(r.get("startedAt"))
+        rec["endedAt"] = _ms_to_dt(r.get("endedAt"))
+        rec["catchUpFor"] = _ms_to_dt(r.get("catchUpFor"))
+        out.setdefault(str(r["task"]), []).append(rec)
+    return out
+
+
+def sched_state(path=None) -> dict:
+    """读 `state.json`（调度器**状态**）→ {"engine": {...}|None, "tasks": {id: {...}}}（只读）。
+
+    - 文件缺失 ⇒ 空结构（⑫ 退化为旧口径，不误红）；
+    - 文件坏了 ⇒ **抛**（判据输入坏了就必须红，不许静默当"没有认领证据"）。
+    - 关键字段：`lastScheduledAt`（调度器**认领过的最后槽位**）、`lastRun`（最后一次终态/决策）、
+      `inFlight`（启动态已落盘、终态未写）、`interrupted`（最近一次对账出的中断）。
+    """
+    p = pathlib.Path(path or SCHED_STATE_JSON)
+    out: dict = {"engine": None, "tasks": {}}
+    if not p.exists():
+        return out
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("state.json 顶层不是对象")
+    engine = doc.get("engine")
+    out["engine"] = dict(engine) if isinstance(engine, dict) else None
+    for tid, row in (doc.get("tasks") or {}).items():
+        if not isinstance(row, dict):
+            continue
+        last_run = row.get("lastRun")
+        last_run = dict(last_run) if isinstance(last_run, dict) else None
+        if last_run is not None:
+            last_run["at"] = _ms_to_dt(last_run.get("at") or last_run.get("startedAt"))
+        inf = row.get("inFlight")
+        if isinstance(inf, dict):
+            inf = dict(inf)
+            inf["startedAt"] = _ms_to_dt(inf.get("startedAt"))
+            inf["catchUpFor"] = _ms_to_dt(inf.get("catchUpFor"))
+        else:
+            inf = None
+        out["tasks"][str(tid)] = {
+            "paused": row.get("paused"),
+            "lastScheduledAt": _ms_to_dt(row.get("lastScheduledAt")),
+            "lastRun": last_run,
+            "inFlight": inf,
+            "interrupted": row.get("interrupted"),
+        }
+    return out
+
+
+def sched_starts(path=None) -> dict:
+    """读 `runs_started.jsonl`（**启动态**）→ {task: [{runId, startedAt, catchUpFor, ...}]}。
+
+    一行 = 一次 attempt 起跑。⚠️ **有 start ≠ 跑完**：只有 `runs.jsonl` 里的终态才算数；
+    这里给 ⑫ 提供"槽位确实起跑过、但被杀在收尾前"的证据。
+    """
+    p = pathlib.Path(path or SCHED_STARTS_JSONL)
+    out: dict = {}
+    if not p.exists():
+        return out
+    for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            r = json.loads(ln)
+        except Exception:                                        # noqa: BLE001
+            continue
+        if not isinstance(r, dict) or r.get("kind") != "start" or not r.get("task"):
+            continue
+        rec = dict(r)
+        rec["startedAt"] = _ms_to_dt(r.get("startedAt"))
+        rec["catchUpFor"] = _ms_to_dt(r.get("catchUpFor"))
+        out.setdefault(str(r["task"]), []).append(rec)
+    return {k: sorted(v, key=lambda r: r.get("startedAt") or 0) for k, v in out.items()}
 
 
 def sched_fire_rcs(path=None) -> dict:
@@ -1137,22 +1270,111 @@ def sched_fire_rcs(path=None) -> dict:
     只报"到期/触发"会把这类事故显示成 `✓`。加 `rc` 列让它**看得见**（只展示、不判红 ——
     判红会让"某轮失败"与"链断了"混成一种形态，而失败本身有 `failed` 台账）。
     """
-    p = pathlib.Path(path or SCHED_RUNS_JSONL)
     out: dict = {}
-    if not p.exists():
-        return out
-    from datetime import datetime as _dt                         # noqa: PLC0415
-    for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
-        ln = ln.strip()
-        if not ln:
-            continue
-        try:
-            r = json.loads(ln)
-            ms = int(r["startedAt"])
-        except Exception:                                        # noqa: BLE001
-            continue
-        out.setdefault(str(r.get("task")), {})[_dt.fromtimestamp(ms / 1000)] = r.get("exitCode")
+    for tid, recs in sched_run_records(path).items():
+        row = {}
+        for r in recs:
+            if r.get("startedAt") is not None:
+                row[r["startedAt"]] = r.get("exitCode")
+        if row:
+            out[tid] = row
     return out
+
+
+def start_is_closed(run_id, records) -> bool:
+    """该 start 是否已有终态（`runs.jsonl` 按 runId 配对；重试的后缀 `base.1` 也算收尾）。"""
+    base = str(run_id or "").split(".")[0]
+    if not base:
+        return False
+    for r in records or []:
+        rid = str(r.get("runId") or "")
+        if rid == base or rid.startswith(base + "."):
+            return True
+    return False
+
+
+def open_starts(starts: dict, runs: dict) -> dict:
+    """**有 start 无终态**的启动记录 → {task: [start...]}（⑫ 的中断证据之一）。"""
+    out: dict = {}
+    for tid, rows in (starts or {}).items():
+        recs = (runs or {}).get(tid) or []
+        opened = [r for r in rows if not start_is_closed(r.get("runId"), recs)]
+        if opened:
+            out[tid] = opened
+    return out
+
+
+def _near(a, b, minutes: int) -> bool:
+    """两个时刻相距 ≤ minutes 分钟（None 一律 False）。"""
+    return a is not None and b is not None and abs((a - b).total_seconds()) <= minutes * 60
+
+
+def classify_due_slot(slot, records, state_row=None, opened=None, now=None) -> tuple[str, str]:
+    """⑫ 的**单槽位归因**（纯函数；自检直接喂夹具）。
+
+    返回 `(kind, detail)`，kind ∈
+      · `fired`            ：该槽位有终态（失败也算"触发过"——原有口径，失败另由 rc 旁证列提示）
+      · `recovered`        ：触发后中断、但**补跑成功**且 `catchUpFor` 指回本槽位（转绿，带证据）
+      · `catchup_inflight` ：补跑正在跑（显式 `catchUpFor` 关联）
+      · `interrupted`      ：**触发后中断**（有终态 interrupted / 有 start 无 finish /
+                             state.inFlight 未收尾 / lastScheduledAt 已认领但无终态）——**判红**
+      · `inflight`         ：槽位太新（in-flight 宽限内）且没有终态 ⇒ 可能正在跑，不判红
+      · `untriggered`      ：**真的没触发**（调度器没认领过这个槽位）——**判红**
+    🔴 `interrupted` 与 `untriggered` **都判红**，只是归因不同（2026-11-11 DEF-20261111-07）。
+    """
+    rows = records or []
+    st = state_row or {}
+    tol = SLOT_TOLERANCE_MIN
+    grace = SLOT_INFLIGHT_GRACE_MIN
+    # ① 有终态（非 interrupted）⇒ 触发过。
+    #    ⚠️ 带 `catchUpFor` 的记录是**补跑**，一律按它声明的原槽位归位（②），
+    #    不许拿它的 startedAt 冒充原槽位的触发 —— 实测补跑常在原槽位 2~4 小时后起跑，
+    #    而槽位匹配容差是 ±180 分，混在一起会把"补跑失败"误算成"已触发"（假绿）。
+    for r in rows:
+        if r.get("catchUpFor") is not None:
+            continue
+        if r.get("status") != "interrupted" and _near(r.get("startedAt"), slot, tol):
+            return "fired", ""
+    # ② 补跑成功（显式 catchUpFor 关联）⇒ 数据已被补上，转绿但留证据
+    for r in rows:
+        if r.get("status") == "success" and _near(r.get("catchUpFor"), slot, tol):
+            return "recovered", "补跑成功（%s，trigger=%s）" % (
+                (r.get("startedAt").strftime("%Y-%m-%d %H:%M") if r.get("startedAt") else "—"),
+                r.get("trigger") or "catchup")
+    inf = st.get("inFlight") or {}
+    # ③ 补跑在飞（显式关联）
+    if inf.get("trigger") == "catchup" and _near(inf.get("catchUpFor"), slot, tol):
+        return "catchup_inflight", "补跑在飞（%s 起）" % (
+            inf["startedAt"].strftime("%Y-%m-%d %H:%M") if inf.get("startedAt") else "—")
+    # ④ 显式中断终态（有账可查 ⇒ 立即红，不受 in-flight 宽限影响）
+    for r in rows:
+        if r.get("status") == "interrupted" and (
+                _near(r.get("startedAt"), slot, tol) or _near(r.get("catchUpFor"), slot, tol)):
+            reason = (r.get("interrupted") or {}).get("reason") or "无原因"
+            return "interrupted", "终态 interrupted（%s，runId=%s）" % (reason, r.get("runId"))
+    # ⑤ 在飞证据：启动态 / state.inFlight / lastScheduledAt —— 宽限内算"可能还在跑"
+    evidence = []
+    for s in (opened or []):
+        if _near(s.get("startedAt"), slot, tol):
+            evidence.append("启动态有 start 无终态（runId=%s）" % s.get("runId"))
+    if inf and (_near(inf.get("startedAt"), slot, tol) or _near(inf.get("catchUpFor"), slot, tol)):
+        evidence.append("state.inFlight 未收尾（runId=%s）" % inf.get("runId"))
+    lsa = st.get("lastScheduledAt")
+    lr = st.get("lastRun") or {}
+    lr_at = lr.get("at")
+    # 只认"认领后没有任何后续决策"：`blocked`/`skipped` 会把 lastRun.at 推到认领时刻，
+    # 那种情况归"未触发/调度器主动跳过"，不冒充中断（更准确，不是放宽）。
+    if _near(lsa, slot, tol) and (lr_at is None or lr_at < slot):
+        evidence.append("state.lastScheduledAt 已认领槽位但无终态")
+    if evidence:
+        if now is not None and (now - slot).total_seconds() <= grace * 60:
+            return "inflight", "；".join(evidence)
+        return "interrupted", "；".join(evidence)
+    # ⑥ 到点太新 ⇒ 可能刚开始跑（自指误报的宽限）
+    if now is not None and (now - slot).total_seconds() <= grace * 60:
+        return "inflight", ""
+    # ⑦ 真的没触发
+    return "untriggered", ""
 
 
 def mech_ledger_count(phase: str | None, mech_dir=None) -> int:
@@ -1165,18 +1387,246 @@ def mech_ledger_count(phase: str | None, mech_dir=None) -> int:
     return len(list(d.glob(f"机械_{phase}_*.json")))
 
 
-def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
-                         mech_dir=None, fire_rcs: dict | None = None) -> tuple[list[str], dict]:
-    """⑫ 的判据本体（**纯函数**：只吃内存里的 tasks/fires，不读盘；自检直接喂夹具）。
+# ────────────── ⑫ 的「已自愈（留痕）」语义（2026-11-11 加，DEF-20261111-08） ──────────────
+# 🔴 起因（幕僚 09:30 实测）：2026-11-10 22:40 的 `research` 槽位被 **DSH 自动升级**杀掉进程树
+#    （引擎 22:44:40 重启，见 `scheduler.log`），11-11 02:31/02:51 的轮次已经把当天的活干了
+#    （`机械_research_20261111-025109.json`：day=20261110、exit_code=0）；
+#    但 ⑫ **没有任何 ack/留痕语义** ⇒ 这条已自愈的槽位**永久判红** ——
+#    形态与"告警疲劳"同构：真失效会被这条噪声淹掉（老板口径：告警要能指出具体事实）。
+#
+# 现口径（**只加一条可证的出口，不放宽红**）：
+#   · 中断**照旧被记录**：`interrupted` 列表 + `healed` 台账条目（槽位时刻 / 被杀原因 / 证据路径）
+#     一个不少 —— "已自愈"不等于"没发生过"；
+#   · 只有**同一个 task** 在中断槽位**之后**存在一次**成功终态（exit_code == 0）**、**且覆盖同一业务窗口**
+#     时，才把该槽位从「未解决中断」降级为「已自愈（留痕）」；
+#   · "覆盖"必须由**台账自己声明**：`day` 字段（处理日）或正文里的 `--start … --end …`（补漏窗口声明）。
+#     **不接受"后面随便跑成功过一次"** —— 那是自检 ⑫x（窗口不含）/⑫y（无声明窗口）钉的；
+#   · 只有 `HEAL_DECL` **显式登记**的任务才有这条出口（未登记 ⇒ 保持"中断即红"，自检 ⑫aa 钉住）。
+#   ⚠️ 判据变松的唯一形式 = "多了一条**可证**的出口"；`interrupted` 依旧在 JSON 里，
+#     门禁/幕僚仍能按"未解决中断"（`unresolved`）筛。改这里必须同时跑 ⑫w~⑫ab。
+#: 任务 → 业务窗口口径（**只登记验证过的**；新增前先按"成功槽位台账 day == 槽位当天"实测两轮）
+HEAL_DECL: dict = {
+    "research": {
+        "phase": "research",
+        # 22:40 槽位的业务日 = 槽位**当天**。实测依据（本机台账逐份核）：
+        #   11-04/11-05/11-06/11-07/11-08/11-09 六轮 `机械_research_<日期>-2240*.json`
+        #   的 `day` 字段全等于槽位当天（如 11-09 22:40 → day=20261109）。
+        "business_day": "same_day",
+        "why": ("r1 研报日更 `--补漏` + r2 研报汇总（今日 + 补漏窗口 7 天）⇒ "
+                "每轮台账**自带声明窗口** `--start … --end …`（11-11 02:51 那轮 = 11-05~11-11）"),
+    },
+}
 
-    返回 (fails, info)。判红条件：
-      · 某个**到期槽位**（≥ since、≤ now、按星期语义）在容差内**没有**触发记录；
-      · 任务 `enabled` 且 cron 合法，但**零**流水记录（从未运行）。
-    不判红：无到期槽位（如周末对 `1-5`）、未来槽位、上线前的槽位。
+#: 每任务最多回看多少份台账（7 天窗口 × 每日 1~2 份，留足余量；防目录长毛时读爆）。
+HEAL_LEDGER_MAX = 60
+
+#: `机械_<phase>_<YYYYMMDD-HHMMSS>.json`（编排器台账命名，2026-10-14 起）
+_MECH_NAME_RE = re.compile(r"^机械_(?P<phase>[A-Za-z0-9_]+)_(?P<stamp>\d{8}-\d{6})\.json$")
+
+#: 台账正文里的**声明窗口**：`--start YYYY-MM-DD --end YYYY-MM-DD`
+#: （research 的 r2 = 研报汇总「今日 + 补漏窗口 7 天」⇒ 这就是"补漏窗口声明"的可执行形态）
+_WINDOW_RE = re.compile(r"--start\s+(\d{4}-\d{2}-\d{2})\s+--end\s+(\d{4}-\d{2}-\d{2})")
+
+#: 调度器日志（只用于给「触发后中断」补一条"被谁杀"的旁证：引擎重启会杀掉在飞进程树）
+SCHED_LOG = (pathlib.Path(os.path.expanduser("~")) / ".dsh" / "storages"
+             / "data-daily" / "scheduler.log")
+
+
+def sched_engine_restarts(path=None) -> list:
+    """`scheduler.log` 里的**引擎启动时刻**（近 30 天，按时间升序）。
+
+    用途：⑫ 的「触发后中断」条目要能说"**被谁杀**"。引擎重启（含 DSH 自动升级）
+    会杀掉在飞进程树 —— 2026-11-10 22:42 那次实测：22:40 槽位无终态、22:44:40 引擎重启。
+    ⚠️ 只读、只作旁证；文件缺失 ⇒ 空列表（不误红、不编原因）。
+    """
+    from datetime import datetime as _dt, timedelta as _td      # noqa: PLC0415
+    p = pathlib.Path(path or SCHED_LOG)
+    if not p.exists():
+        return []
+    lo = _dt.now() - _td(days=30)
+    out: list = []
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "调度引擎启动" not in line:
+                    continue
+                try:
+                    ts = _dt.strptime(line[:19], "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    continue
+                if ts >= lo:
+                    out.append(ts)
+    except OSError:
+        return []
+    return sorted(out)
+
+
+def mech_rounds(phase: str | None, mech_dir=None, since=None,
+                limit: int = HEAL_LEDGER_MAX) -> list:
+    """读编排器台账 → 该 phase 的**轮次清单**（⑫「已自愈」的**唯一证据源**，只读）。
+
+    每条 = `{path, started, day, exit_code, verdict, windows, catchup}`：
+      · `day`     = 台账自己声明的**处理日**（`day` 字段，`YYYYMMDD`）；
+      · `windows` = 正文里 `--start … --end …` 的**声明窗口**（补漏窗口声明）；
+      · `catchup` = 正文是否出现「补漏」字样（声明窗口的可读别名，仅展示用）。
+
+    ⚠️ 坏台账/半截文件**跳过**（不因一份坏台账把整条判据打成"执行异常"）；
+       文件不存在/目录不存在 ⇒ 空列表（退化为"没证据"⇒ 中断仍判红）。
+    """
+    from datetime import datetime as _dt, date as _d           # noqa: PLC0415
+    if not phase:
+        return []
+    d = pathlib.Path(mech_dir or MECH_LEDGER_DIR)
+    if not d.exists():
+        return []
+    picked: list = []
+    for p in d.iterdir():
+        m = _MECH_NAME_RE.match(p.name)
+        if not m or m.group("phase") != phase or not p.is_file():
+            continue
+        try:
+            stamp = _dt.strptime(m.group("stamp"), "%Y%m%d-%H%M%S")
+        except ValueError:
+            continue
+        if since is not None and stamp.date() < since:
+            continue
+        picked.append((stamp, p))
+    picked.sort()
+    out: list = []
+    for stamp, p in picked[-limit:]:
+        try:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            j = json.loads(txt)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(j, dict):
+            continue
+        started = None
+        try:
+            started = _dt.fromisoformat(str(j.get("started")))
+        except (TypeError, ValueError):
+            started = stamp
+        wins: list = []
+        for a, b in _WINDOW_RE.findall(txt):
+            try:
+                wins.append((_d.fromisoformat(a), _d.fromisoformat(b)))
+            except ValueError:
+                pass
+        out.append({"path": str(p), "started": started,
+                    "day": str(j.get("day")) if j.get("day") else None,
+                    "exit_code": j.get("exit_code"), "verdict": j.get("verdict"),
+                    "windows": wins, "catchup": "补漏" in txt})
+    return out
+
+
+def slot_business_day(slot, decl: dict | None):
+    """槽位的**业务日**；`decl` 没声明口径 ⇒ None（= 该任务不启用"已自愈"降级）。"""
+    rule = (decl or {}).get("business_day")
+    if rule == "same_day":
+        return slot.date()
+    return None
+
+
+def round_covers(day, rnd: dict) -> tuple[bool, str]:
+    """该轮次**是否覆盖** `day` 这个业务日；返回 `(covered, 人读原因)`。
+
+    ✅ 覆盖（两条都是**台账自己声明**的，不是我们推的）：
+      · `day` 字段 == 业务日（这一轮就是处理那一天）；
+      · 任一 `--start … --end …` 声明窗口**包含**业务日（补漏窗口把它带上了）。
+    ❌ 其余一律不覆盖 —— `windows` 为空且 `day` 不等 ⇒ 不覆盖（**不许**拿"跑成功过"顶替）。
+    """
+    ds = day.strftime("%Y%m%d")
+    if rnd.get("day") and str(rnd["day"]) == ds:
+        return True, "台账处理日 = %s" % ds
+    for ws, we in (rnd.get("windows") or []):
+        if ws <= day <= we:
+            return True, "声明窗口 %s~%s 覆盖 %s" % (ws.isoformat(), we.isoformat(), day.isoformat())
+    have = rnd.get("day") or "—"
+    win = ("、".join("%s~%s" % (a.isoformat(), b.isoformat())
+                    for a, b in (rnd.get("windows") or [])) or "无声明窗口")
+    return False, "处理日 %s、%s 都不含 %s" % (have, win, day.isoformat())
+
+
+def find_healing_round(slot, rounds, decl: dict | None):
+    """在**中断槽位之后**找一次**成功（rc=0）且覆盖该业务日**的轮次（纯函数，自检直接喂夹具）。
+
+    返回 `(healing_round|None, tried)`：`tried` = 每个"之后成功了但不覆盖"的说明（负例要看得见）。
+    口径：**严格晚于槽位** + `exit_code == 0` + `round_covers(...)`；按时间取最早满足的那一轮。
+    """
+    day = slot_business_day(slot, decl)
+    if day is None:
+        return None, []
+    tried: list = []
+    for rnd in sorted((rounds or []), key=lambda r: r.get("started") or slot):
+        st = rnd.get("started")
+        if st is None or st <= slot:
+            continue
+        if rnd.get("exit_code") != 0:
+            tried.append("%s 跑过但 rc=%s（要成功终态）"
+                         % (st.strftime("%m-%d %H:%M"), rnd.get("exit_code")))
+            continue
+        covered, why = round_covers(day, rnd)
+        if covered:
+            return rnd, tried
+        tried.append("%s rc=0 但%s" % (st.strftime("%m-%d %H:%M"), why))
+    return None, tried
+
+
+def killed_by_hint(slot, state_row: dict | None, restarts=None) -> str:
+    """「触发后中断」的**被杀原因**（只报有据的；无据就明说"无显式原因"）。
+
+    证据优先级：① `state.json` 的 `interrupted` 记录；② `scheduler.log` 里槽位之后 1 小时内的
+    引擎重启（**重启/升级会杀掉在飞进程树** —— 2026-11-10 22:42 DSH 自动升级那次就是这形态）。
+    """
+    it = (state_row or {}).get("interrupted")
+    if isinstance(it, dict):
+        at = _ms_to_dt(it.get("at") or it.get("when") or it.get("ts"))
+        why = it.get("reason") or it.get("why") or it.get("msg")
+        if at or why:
+            return "state.json 记的中断：%s%s" % (
+                (at.strftime("%Y-%m-%d %H:%M:%S") + " " if at else ""), why or "（无原因字段）")
+    for r in (restarts or []):
+        dt_s = (r - slot).total_seconds()
+        if 0 <= dt_s <= 3600:
+            return ("无显式中断原因；`scheduler.log` 显示引擎在 %s **重启**"
+                    "（升级/重启会杀掉在飞进程树）" % r.strftime("%Y-%m-%d %H:%M:%S"))
+    return "无显式中断原因（进程树被杀/引擎重启；看 `scheduler.log` 与 runs_started.jsonl）"
+
+
+def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
+                         mech_dir=None, fire_rcs: dict | None = None,
+                         sched_state: dict | None = None, starts: dict | None = None,
+                         runs: dict | None = None, mech_rounds: dict | None = None,
+                         restarts: list | None = None) -> tuple[list[str], dict]:
+    """⑫ 的判据本体（**纯函数**：只吃内存里的数据，不读盘；自检直接喂夹具）。
+
+    返回 (fails, info)。判红条件（两类分开报，**都判红**）：
+      · 某个**到期槽位**（≥ since、≤ now、按星期语义）在容差内**没有**终态记录
+        ⇒ 再归因：**触发后中断**（有 start 无 finish / state 已认领槽位 / 终态 interrupted）
+        或 **未触发**（调度器根本没认领过这个槽位）；
+      · 任务 `enabled` 且 cron 合法，但**零**终态记录（从未运行）——若同时有中断证据，
+        报「触发后中断」，归因不同、仍然红。
+    不判红：无到期槽位（如周末对 `1-5`）、未来槽位、上线前的槽位、in-flight 宽限内的槽位、
+    以及**已用 `catchUpFor` 明确关联并补跑成功**的槽位（数据已补上，留 note）；
+    还有 **2026-11-11 新增**的「**已自愈（留痕）**」—— 中断槽位**之后**存在一次 rc=0 且
+    **台账自己声明覆盖同一业务日**的轮次（见 `HEAL_DECL` / `find_healing_round`）。
+    已自愈的槽位**仍然出现在** `interrupted` 列表里（"已自愈"≠"没发生过"），只是不再计入 fails。
+
+    参数（后几个为 2026-11-11 新增，全部可选 ⇒ 老夹具行为不变）：
+      `sched_state` = `state.json` 的 `tasks` 段（`sched_state()` 的返回值里的 "tasks"）；
+      `starts` = 启动态账本 `{task: [start...]}`；`runs` = 终态记录 `{task: [record...]}`；
+      `mech_rounds` = `{task: mech_rounds(...)}`（编排器台账轮次，⑫ 的「已自愈」**唯一证据源**）；
+      `restarts` = `sched_engine_restarts()`（只用于给中断条目补"被谁杀"的旁证）。
+      只给 `fires` 不给 `runs` 时，按"每条 fire 都是一次成功终态"补齐（保持老自检口径）。
     """
     from datetime import datetime as _dt, timedelta as _td       # noqa: PLC0415
     all_ts = [t for v in (fires or {}).values() for t in v]
     g_since = min(all_ts) if all_ts else _dt(1970, 1, 1)
+    if runs is None:
+        runs = {tid: [{"startedAt": t, "status": "success"} for t in (ts or [])]
+                for tid, ts in (fires or {}).items()}
+    state_map = sched_state or {}
+    opened = open_starts(starts or {}, runs)
     rows: list = []
     fails: list[str] = []
     notes: list[str] = []
@@ -1186,7 +1636,10 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
         if sch.get("kind") != "cron" or not t.get("enabled"):
             continue
         expr = sch.get("expr") or ""
-        got = list((fires or {}).get(tid) or [])
+        recs = list((runs or {}).get(tid) or [])
+        got = [r.get("startedAt") for r in recs if r.get("startedAt") is not None]
+        st_row = state_map.get(tid) or {}
+        open_rows = opened.get(tid) or []
         # 逐任务下界 = `max(引擎上线, 该任务首条流水)` **再减容差**。
         # ⚠️ 减容差是必须的（实测两处踩到）：流水的 `startedAt` 常**略晚于**槽位时刻
         #    （`backup-raw` 11-08 的 05:30 槽，run 记的是 05:30:00.974）⇒ 不减容差会把
@@ -1203,24 +1656,93 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
         ph = task_phase(t)
         led = mech_ledger_count(ph, mech_dir)
         if not got:
-            rows.append({"task": tid, "cron": expr, "due": len(due), "fired": 0,
-                         "ledgers": led, "missing": [], "never": True})
-            fails.append("⑫ %s：`enabled` 但**从未运行**（`runs.jsonl` 里零记录）—— "
-                         "任务挂了却一次都没跑，等于没挂" % tid)
-            continue
-        missing_all = [dt for dt in due
-                       if not any(abs((g - dt).total_seconds()) <= SLOT_TOLERANCE_MIN * 60
-                                  for g in got)]
-        # 🔴 **in-flight 宽限**（2026-11-08 修自指误报，见 `SLOT_INFLIGHT_GRACE_MIN`）：
-        #    槽位"太新"（距 now 不足宽限）且还没有触发记录 ⇒ 很可能**正在跑**（或刚跑完未落账）
-        #    ⇒ **不判红**，但要**可见**（列进 `in_flight`，打印时标 ⋯）。
-        #    这正是 `derive-1830` 18:30 / `derive-0130` 01:30 自查自己那一槽的情形。
-        missing, in_flight = [], []
-        for dt in missing_all:
-            if (now - dt).total_seconds() <= SLOT_INFLIGHT_GRACE_MIN * 60:
-                in_flight.append(dt)
+            # 从没落过终态：先看有没有"起跑过但被中断"的证据（否则报"从未运行"会掩盖真因）
+            interrupted_never = []
+            for dt in due:
+                kind, detail = classify_due_slot(dt, [], st_row, open_rows, now)
+                if kind == "interrupted":
+                    interrupted_never.append((dt, detail))
+            if interrupted_never:
+                rows.append({"task": tid, "cron": expr, "due": len(due), "fired": 0,
+                             "ledgers": led, "missing": [], "never": False,
+                             "interrupted": [dt.strftime("%Y-%m-%d %H:%M")
+                                             for dt, _ in interrupted_never],
+                             "untriggered": [], "in_flight": [], "recovered": [],
+                             "interrupted_detail": [d for _, d in interrupted_never]})
+                fails.append("⑫ %s：**触发后中断**（`runs.jsonl` 零终态；%s）—— "
+                             "任务起跑过但被中断，从未成功完成过一次；先看 `scheduler.log`、"
+                             "`runs_started.jsonl` 与进程树被杀记录"
+                             % (tid, "、".join(dt.strftime("%Y-%m-%d %H:%M")
+                                              for dt, _ in interrupted_never[:5])))
             else:
-                missing.append(dt)
+                rows.append({"task": tid, "cron": expr, "due": len(due), "fired": 0,
+                             "ledgers": led, "missing": [], "never": True,
+                             "interrupted": [], "untriggered": [], "in_flight": [],
+                             "recovered": []})
+                fails.append("⑫ %s：`enabled` 但**从未运行**（`runs.jsonl` 里零记录）—— "
+                             "任务挂了却一次都没跑，等于没挂" % tid)
+            continue
+        missing, in_flight, interrupted, recovered = [], [], [], []
+        healed: list = []                 # 已自愈（留痕）的槽位时刻
+        healed_entries: list = []         # 留痕条目（槽位 / 被杀原因 / 覆盖轮 / 证据路径）
+        unhealed_why: dict = {}           # 未自愈的槽位 → 为什么（负例要看得见）
+        in_flight_detail: list[str] = []
+        interrupted_detail: dict = {}
+
+        def _try_heal(dt, detail):
+            """中断槽位 → 已自愈？返回 True = 已自愈（不判红，但留下条目）。
+
+            ⚠️ 只对 `HEAL_DECL` **登记过**的任务生效；未登记 / 无覆盖证据 ⇒ False（保持判红）。
+            """
+            decl = HEAL_DECL.get(tid)
+            if not decl or mech_rounds is None:
+                return False
+            rnd, tried = find_healing_round(dt, (mech_rounds or {}).get(tid) or [], decl)
+            if rnd is None:
+                if tried:
+                    unhealed_why[dt] = "；".join(tried[:3])
+                return False
+            day = slot_business_day(dt, decl)
+            healed.append(dt)
+            healed_entries.append({
+                "slot": dt.strftime("%Y-%m-%d %H:%M"),
+                "killed_by": killed_by_hint(dt, st_row, restarts),
+                "interrupt_evidence": detail,
+                "covered_by": {
+                    "ledger": rnd.get("path"),
+                    "started": (rnd.get("started").strftime("%Y-%m-%d %H:%M:%S")
+                                if rnd.get("started") else None),
+                    "exit_code": rnd.get("exit_code"), "verdict": rnd.get("verdict"),
+                    "day": rnd.get("day"),
+                    "window": [[a.isoformat(), b.isoformat()]
+                               for a, b in (rnd.get("windows") or [])],
+                    "why": round_covers(day, rnd)[1],
+                },
+                "evidence": [str(p) for p in (SCHED_RUNS_JSONL, SCHED_STARTS_JSONL,
+                                              SCHED_STATE_JSON, SCHED_LOG,
+                                              pathlib.Path(str(rnd.get("path") or "")))
+                             if str(p) and pathlib.Path(p).exists()],
+            })
+            return True
+        for dt in due:
+            kind, detail = classify_due_slot(dt, recs, st_row, open_rows, now)
+            if kind == "fired":
+                continue
+            if kind == "recovered":
+                recovered.append(dt)
+                continue
+            if kind == "interrupted":
+                interrupted.append(dt)          # ⚠️ 无论是否自愈都进 interrupted（留痕）
+                interrupted_detail[dt] = detail
+                _try_heal(dt, detail)
+                continue
+            if kind in ("inflight", "catchup_inflight"):
+                in_flight.append(dt)
+                if detail:
+                    in_flight_detail.append("%s（%s）" % (dt.strftime("%Y-%m-%d %H:%M"), detail))
+                continue
+            missing.append(dt)
+        unresolved = [dt for dt in interrupted if dt not in healed]
         # `rc` 旁证：该任务在窗口内的触发**退出码**（"触发 ≠ 跑成"，见 `sched_fire_rcs`）
         rcs = sorted({rc for dt, rc in ((fire_rcs or {}).get(tid) or {}).items()
                       if start <= dt.date() <= end and rc is not None})
@@ -1229,31 +1751,79 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
                          "先看该轮台账（不是本判据判红；失败本身归 `failed`）"
                          % (tid, rcs))
         rows.append({"task": tid, "cron": expr, "due": len(due),
-                     "fired": len(due) - len(missing_all), "ledgers": led,
+                     "fired": len(due) - len(missing) - len(in_flight) - len(unresolved)
+                              - len(recovered) - len(healed),
+                     "ledgers": led,
                      "missing": [dt.strftime("%Y-%m-%d %H:%M") for dt in missing],
+                     "interrupted": [dt.strftime("%Y-%m-%d %H:%M") for dt in interrupted],
+                     "healed": healed_entries,
+                     "unresolved_interrupted": [dt.strftime("%Y-%m-%d %H:%M")
+                                                for dt in unresolved],
+                     "recovered": [dt.strftime("%Y-%m-%d %H:%M") for dt in recovered],
                      "in_flight": [dt.strftime("%Y-%m-%d %H:%M") for dt in in_flight],
                      "rcs": rcs, "never": False})
+        if recovered:
+            notes.append("✓ %s：%d 个槽位**触发后中断但补跑成功**（%s）—— 数据已补上；"
+                         "中断本身仍见 `runs.jsonl` 的 interrupted 行"
+                         % (tid, len(recovered),
+                            "、".join(dt.strftime("%Y-%m-%d %H:%M") for dt in recovered[:3])))
+        if healed:
+            notes.append("✓ %s：%d 个槽位**触发后中断但已由后续成功轮次覆盖**（已自愈·留痕 %s）"
+                         "—— 中断本身仍记在 `interrupted` 与 `healed` 条目里"
+                         "（含被杀原因 / 覆盖轮 rc 与台账 / 证据路径），只是不再判红；"
+                         "复核看 `--json` 的 `data.slot_freshness.rows[].healed`"
+                         % (tid, len(healed),
+                            "、".join(dt.strftime("%Y-%m-%d %H:%M") for dt in healed[:3])))
         if in_flight:
             notes.append("⋯ %s：%d 个槽位**到期未落账但在 in-flight 宽限（%d 分）内**，"
                          "本轮不判红（%s）"
                          % (tid, len(in_flight), SLOT_INFLIGHT_GRACE_MIN,
                             "、".join(dt.strftime("%Y-%m-%d %H:%M") for dt in in_flight[:3])))
+        if unresolved:
+            _why_all = "；".join(
+                "%s（%s%s）" % (dt.strftime("%Y-%m-%d %H:%M"), interrupted_detail.get(dt, ""),
+                                ("；**后续成功轮次都不覆盖该业务日**：" + unhealed_why[dt])
+                                if dt in unhealed_why else "；**没有后续成功轮次**")
+                for dt in unresolved[:5])
+            fails.append("⑫ %s：cron `%s` 有 %d 个槽位**触发后中断**（%s）—— 触发后没有终态"
+                         "（进程树被杀/引擎重启，如 2026-11-10 22:42 DSH 自动升级杀掉 research），"
+                         "**且没有后续成功轮次覆盖该业务日**（带 `--补漏` 的任务若已被下一轮补上，"
+                         "会判成「已自愈（留痕）」而不再判红；这里判红 = 真没补上）；"
+                         "先看 `scheduler.log` 与 `runs.jsonl`/`runs_started.jsonl`"
+                         % (tid, expr, len(unresolved), _why_all))
         if missing:
-            fails.append("⑫ %s：cron `%s` 有 %d 个**到期槽位未触发**（%s）—— 调度链断了，"
-                         "数据不会自己补（先看 `scheduler.log` 与 `runs.jsonl`）"
+            fails.append("⑫ %s：cron `%s` 有 %d 个**到期槽位未触发**（%s）—— 调度器没有认领"
+                         "这些槽位（引擎没起/cron 没命中/任务缺失），数据不会自己补"
+                         "（先看 `scheduler.log` 与 `runs.jsonl`）"
                          % (tid, expr, len(missing),
                             "、".join(dt.strftime("%Y-%m-%d %H:%M") for dt in missing[:5])))
     notes.append("起判 since=%s（引擎首条流水）；容差 ±%d 分；in-flight 宽限 %d 分；"
-                 "周末/未来/上线前不算缺"
+                 "周末/未来/上线前不算缺；中断与未触发**都判红**；转绿只有两条可证的出口："
+                 "① `catchUpFor` 明确关联的补跑成功；② 「已自愈（留痕）」= 中断槽位**之后**的 "
+                 "rc=0 轮次、其台账 `day`/`--start…--end` **自己声明**覆盖同一业务日"
+                 "（只对 `HEAL_DECL` 登记的任务启用，未解决的中断照旧红）"
                  % (g_since.strftime("%Y-%m-%d %H:%M"), SLOT_TOLERANCE_MIN,
                     SLOT_INFLIGHT_GRACE_MIN))
+    # 🔴 DSH 自动升级的机制提示（2026-11-11 加）：升级窗口 = **在飞任务会被杀**。
+    #    这里写成固定 note 是为了"每次跑都能看见"，不是一次性的文档说明。
+    notes.append("⚠ DSH 升级/重启窗口 = **在飞任务会被杀**（进程树被杀、`runs_started` 有 start 无 finish）："
+                 "升级前请避开长任务窗口 —— research 22:40 / crypto-batch 08:15 / rawbackfill 03:30 "
+                 "（实测 crypto-batch 单轮 117~145 分钟）；升级后**第一件事**：看 `runs_started.jsonl` "
+                 "是否有 start 无终态、再看本 ⑫ 的 `interrupted`/`healed`")
     info = {"days": (end - start).days + 1,
             "since": g_since.strftime("%Y-%m-%d %H:%M"),
             "now": now.strftime("%Y-%m-%d %H:%M:%S"),
             "tolerance_min": SLOT_TOLERANCE_MIN,
             "inflight_grace_min": SLOT_INFLIGHT_GRACE_MIN,
             "rows": rows, "notes": notes,
-            "missing": [f for f in fails]}
+            "missing": [f for f in fails],
+            "interrupted": [f for f in fails if "触发后中断" in f],
+            "untriggered": [f for f in fails if "未触发" in f],
+            # 已自愈（留痕）全景：门禁/幕僚按 `--json` 直接取，不必自己拼
+            "healed": [dict(e, task=r.get("task"))
+                       for r in rows for e in (r.get("healed") or [])],
+            "unresolved_interrupted": [{"task": r.get("task"), "slots": r.get("unresolved_interrupted")}
+                                       for r in rows if r.get("unresolved_interrupted")]}
     return fails, info
 
 
@@ -1687,6 +2257,173 @@ def self_test() -> int:
     ck("⑫o **同一槽位到期 3.5 小时后仍无触发记录 ⇒ 必须判红**（真缺不许被宽限吞掉）",
        bool(_f17) and "2026-11-08 18:30" in " ".join(_f17)
        and _i17["rows"][0]["in_flight"] == [])
+
+    # ── ⑫p~⑫v **触发后中断 vs 未触发**（2026-11-11 加，DEF-20261111-07）──────────────
+    #    真实事故：2026-11-10 22:40 `research` 被 DSH 自动升级（0.2.1-rc.3→0.2.2-rc.1）
+    #    杀掉进程树（22:42:25）。旧判据只认识 `runs.jsonl` 终态 ⇒ 只会说"未触发"，
+    #    把"起跑后被外部杀死"误归因成"调度链断了"。本组锁住：
+    #      ① 两类**都判红**；② 归因可区分；③ 补跑成功（catchUpFor 关联）才转绿；
+    #      ④ in-flight 宽限仍覆盖"刚起跑/正在跑"（防 2026-11-08 的自指误报复发）。
+    _rsch = {"research": {"id": "research", "enabled": True,
+                          "schedule": {"kind": "cron", "expr": "40 22 * * *"},
+                          "command": {"args": ["日更机械.py", "--phase", "research"]}}}
+    _slot = _dt11(2026, 11, 10, 22, 40)
+    _old = _dt11(2026, 11, 9, 22, 40)
+    _after = _dt11(2026, 11, 11, 2, 30)                 # 槽位后 3h50m > in-flight 宽限 180 分
+    _fir_old = {"research": [_old]}
+    _runs_old = {"research": [{"startedAt": _old, "endedAt": _old, "status": "success",
+                               "runId": "old-ok"}]}
+    _st_claimed = {"research": {"lastScheduledAt": _slot,
+                                "lastRun": {"status": "success", "at": _old}}}
+    _f20, _i20 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
+                                      _after, mech_dir=_nodir, sched_state=_st_claimed,
+                                      runs=_runs_old)
+    ck("⑫p 槽位已被调度器认领但无终态（老引擎/启动账本缺失）⇒ 判红「**触发后中断**」，"
+       "不再误报「未触发」",
+       bool(_f20) and any("触发后中断" in f for f in _f20)
+       and not any("未触发" in f for f in _f20)
+       and _i20["rows"][0]["interrupted"] == ["2026-11-10 22:40"]
+       and any("lastScheduledAt" in f for f in _f20))
+    _st_notclaimed = {"research": {"lastScheduledAt": _old,
+                                   "lastRun": {"status": "success", "at": _old}}}
+    _f21, _i21 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
+                                      _after, mech_dir=_nodir, sched_state=_st_notclaimed,
+                                      runs=_runs_old)
+    ck("⑫q 同一槽位**没有认领证据** ⇒ 仍判「到期槽位未触发」（证伪成对：⑫p 的红不是笼统红）",
+       bool(_f21) and any("未触发" in f for f in _f21)
+       and not any("触发后中断" in f for f in _f21)
+       and _i21["rows"][0]["interrupted"] == [])
+    _starts_open = {"research": [{"kind": "start", "runId": "killed-1", "task": "research",
+                                 "startedAt": _slot, "engineId": "old-engine",
+                                 "catchUpFor": None}]}
+    _f22, _i22 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
+                                      _after, mech_dir=_nodir, starts=_starts_open,
+                                      runs=_runs_old)
+    ck("⑫r **有 start 无 finish**（启动态账本有记录、终态缺失）⇒ 判红「触发后中断」，"
+       "且证据点名 runId",
+       bool(_f22) and any("触发后中断" in f for f in _f22)
+       and any("killed-1" in f for f in _f22)
+       and _i22["rows"][0]["interrupted"] == ["2026-11-10 22:40"])
+    _runs_recovered = {"research": _runs_old["research"] + [
+        {"startedAt": _slot, "endedAt": _after, "status": "interrupted", "runId": "killed-1",
+         "interrupted": {"reason": "start_without_finish"}},
+        {"startedAt": _dt11(2026, 11, 11, 0, 30), "endedAt": _dt11(2026, 11, 11, 1, 0),
+         "status": "success", "runId": "catchup-1", "trigger": "catchup", "catchUpFor": _slot},
+    ]}
+    _f23, _i23 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
+                                      _after, mech_dir=_nodir, runs=_runs_recovered)
+    ck("⑫s 中断后**补跑成功**且 `catchUpFor` 指回原槽位 ⇒ 不判红（数据已补上），"
+       "但必须留下 recovered 证据",
+       _f23 == [] and _i23["rows"][0]["recovered"] == ["2026-11-10 22:40"]
+       and any("补跑成功" in n for n in _i23.get("notes") or []))
+    _runs_catchfail = {"research": _runs_old["research"] + [
+        {"startedAt": _slot, "endedAt": _after, "status": "interrupted", "runId": "killed-1",
+         "interrupted": {"reason": "start_without_finish"}},
+        {"startedAt": _dt11(2026, 11, 11, 0, 30), "endedAt": _dt11(2026, 11, 11, 1, 0),
+         "status": "failed", "runId": "catchup-2", "trigger": "catchup", "catchUpFor": _slot},
+    ]}
+    _f24, _i24 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
+                                      _after, mech_dir=_nodir, runs=_runs_catchfail)
+    ck("⑫t 中断后**补跑失败** ⇒ 仍判红「触发后中断」（不许因为跑过一次就转绿）",
+       bool(_f24) and any("触发后中断" in f for f in _f24)
+       and _i24["rows"][0]["recovered"] == [])
+    _f25, _i25 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 10), _d11(2026, 11, 10),
+                                      _dt11(2026, 11, 10, 22, 50), mech_dir=_nodir,
+                                      starts=_starts_open, runs=_runs_old)
+    ck("⑫u 启动态有 start、但槽位只过了 10 分钟 ⇒ **in-flight 宽限内不判红**"
+       "（防止 2026-11-08 的 derive 自指误报复发）",
+       _f25 == [] and _i25["rows"][0]["in_flight"] == ["2026-11-10 22:40"])
+    ck("⑫v **变异闸**：`classify_due_slot` 对该夹具必须返回 interrupted"
+       "（把中断改判成 fired/绿 ⇒ 本断言与 ⑫p 同时红）",
+       classify_due_slot(_slot, [], _st_claimed["research"], [], _after)[0] == "interrupted")
+
+    # ── ⑫w~⑫ab 「已自愈（留痕）」语义（2026-11-11 加，DEF-20261111-08）──────────────────
+    #    每条都对着**真实形态**：2026-11-10 22:40 的 research 槽位被 DSH 自动升级杀掉进程树
+    #    （引擎 22:44:40 重启），11-11 02:51 那轮台账 `day=20261110`、`exit_code=0`、
+    #    声明窗口 `--start 2026-11-05 --end 2026-11-11` ⇒ 当天的活已经干了。
+    #    判据不许因此"看不见中断"，也不许让**没覆盖**的后续成功混成绿。
+    _heal_ok = {"research": [{
+        "path": r"E:\A-data\_state\日更\机械_research_20261111-025109.json",
+        "started": _dt11(2026, 11, 11, 2, 51, 9), "day": "20261110", "exit_code": 0,
+        "verdict": "PASS", "windows": [(_d11(2026, 11, 5), _d11(2026, 11, 11))],
+        "catchup": True}]}
+    _f30, _i30 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
+                                      _after, mech_dir=_nodir, sched_state=_st_claimed,
+                                      runs=_runs_old, mech_rounds=_heal_ok)
+    _h30 = (_i30["rows"][0].get("healed") or [])
+    ck("⑫w 中断槽位**之后**有 rc=0 轮次、且台账**自己声明**覆盖该业务日 ⇒ 不判红；"
+       "但中断**仍留在** `interrupted`，并留下 healed 条目（槽位/被杀原因/覆盖轮 rc·day/证据路径）",
+       _f30 == [] and _i30["rows"][0]["interrupted"] == ["2026-11-10 22:40"]
+       and _i30["rows"][0]["unresolved_interrupted"] == []
+       and len(_h30) == 1 and _h30[0]["slot"] == "2026-11-10 22:40"
+       and _h30[0]["covered_by"]["exit_code"] == 0
+       and _h30[0]["covered_by"]["day"] == "20261110"
+       and "025109" in (_h30[0]["covered_by"]["ledger"] or "")
+       and bool(_h30[0]["killed_by"]) and bool(_h30[0]["evidence"])
+       and _i30["rows"][0]["due"] == 2 and _i30["rows"][0]["fired"] == 1)
+    _heal_bad = {"research": [{
+        "path": r"E:\A-data\_state\日更\机械_research_20261111-025109.json",
+        "started": _dt11(2026, 11, 11, 2, 51, 9), "day": "20261108", "exit_code": 0,
+        "verdict": "PASS", "windows": [(_d11(2026, 11, 1), _d11(2026, 11, 8))],
+        "catchup": True}]}
+    _f31, _i31 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
+                                      _after, mech_dir=_nodir, sched_state=_st_claimed,
+                                      runs=_runs_old, mech_rounds=_heal_bad)
+    ck("⑫x **中断后跑成功过、但窗口不含该业务日 ⇒ 仍判红**（不许拿「后面成功过」顶替覆盖），"
+       "且红文案点名「后续成功轮次都不覆盖」",
+       bool(_f31) and any("触发后中断" in f for f in _f31)
+       and any("都不覆盖" in f for f in _f31)
+       and (_i31["rows"][0].get("healed") or []) == []
+       and _i31["rows"][0]["unresolved_interrupted"] == ["2026-11-10 22:40"])
+    _heal_nowin = {"research": [{
+        "path": r"E:\A-data\_state\日更\机械_research_20261111-025109.json",
+        "started": _dt11(2026, 11, 11, 2, 51, 9), "day": "20261109", "exit_code": 0,
+        "verdict": "PASS", "windows": [], "catchup": False}]}
+    _f32, _i32 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
+                                      _after, mech_dir=_nodir, sched_state=_st_claimed,
+                                      runs=_runs_old, mech_rounds=_heal_nowin)
+    ck("⑫y **无声明窗口且处理日不是该业务日 ⇒ 仍判红**（「没有窗口声明」不许当「覆盖」）",
+       bool(_f32) and any("无声明窗口" in f for f in _f32)
+       and (_i32["rows"][0].get("healed") or []) == [])
+    _heal_fail = {"research": [{
+        "path": r"E:\A-data\_state\日更\机械_research_20261111-023134.json",
+        "started": _dt11(2026, 11, 11, 2, 31, 34), "day": "20261110", "exit_code": 1,
+        "verdict": "FAIL", "windows": [(_d11(2026, 11, 5), _d11(2026, 11, 11))],
+        "catchup": True}]}
+    _f33, _i33 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
+                                      _after, mech_dir=_nodir, sched_state=_st_claimed,
+                                      runs=_runs_old, mech_rounds=_heal_fail)
+    ck("⑫z 覆盖窗口对、但那一轮 **rc≠0（FAIL）⇒ 仍判红**（要「成功终态」，不是「跑过」）",
+       bool(_f33) and any("触发后中断" in f for f in _f33)
+       and any("rc=1" in f for f in _f33)
+       and (_i33["rows"][0].get("healed") or []) == [])
+    # ⑫aa **未登记的任务不许自愈**（`HEAL_DECL` 是白名单，不是"所有任务都行"）
+    _cb_slot, _cb_old = _dt11(2026, 11, 10, 8, 15), _dt11(2026, 11, 9, 8, 15)
+    _cb = {"crypto-batch": {"id": "crypto-batch", "enabled": True,
+                            "schedule": {"kind": "cron", "expr": "15 8 * * *"},
+                            "command": {"args": ["日更机械.py", "--phase", "cryptobatch"]}}}
+    _f34, _i34 = judge_slot_freshness(
+        _cb, {"crypto-batch": [_cb_old]}, _d11(2026, 11, 4), _d11(2026, 11, 10),
+        _dt11(2026, 11, 10, 12, 0), mech_dir=_nodir,
+        sched_state={"crypto-batch": {"lastScheduledAt": _cb_slot,
+                                      "lastRun": {"status": "success", "at": _cb_old}}},
+        runs={"crypto-batch": [{"startedAt": _cb_old, "status": "success", "runId": "old"}]},
+        mech_rounds={"crypto-batch": [{"started": _dt11(2026, 11, 10, 9, 0), "day": "20261110",
+                                      "exit_code": 0, "verdict": "PASS",
+                                      "windows": [(_d11(2026, 11, 8), _d11(2026, 11, 10))],
+                                      "catchup": True, "path": "x"}]})
+    ck("⑫aa **未登记任务（crypto-batch）不许自愈**：给它一条覆盖窗口的 rc=0 轮次，仍判红"
+       "（白名单之外没有「已自愈」这条出口）",
+       bool(_f34) and any("触发后中断" in f for f in _f34)
+       and (_i34["rows"][0].get("healed") or []) == []
+       and find_healing_round(_cb_slot, [{"started": _dt11(2026, 11, 10, 9, 0),
+                                         "day": "20261110", "exit_code": 0,
+                                         "windows": []}], None)[0] is None)
+    # ⑫ab **纯函数变异闸**：覆盖判据一旦被放宽成「后面跑成功就算」，本断言与 ⑫x 同时红
+    ck("⑫ab **变异闸**：`find_healing_round` 对「窗口不含业务日」必须返回 None，"
+       "对真覆盖的轮次必须返回该轮次",
+       find_healing_round(_slot, _heal_bad["research"], HEAL_DECL["research"])[0] is None
+       and find_healing_round(_slot, _heal_ok["research"], HEAL_DECL["research"])[0] is not None)
 
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1
@@ -2266,9 +3003,24 @@ def main() -> int:
     try:
         _sf_tasks = sched_tasks()
         _sf_fires = sched_fires()
+        _sf_runs = sched_run_records()
+        _sf_state = sched_state()
+        _sf_starts = sched_starts()
+        # 「已自愈」证据源（2026-11-11）：**只对 HEAL_DECL 登记过的任务**读台账轮次。
+        # 台账坏/目录缺 ⇒ 空列表（退化成"没证据"⇒ 中断仍判红），**不许**把判据打成异常。
+        _sf_rounds = {}
+        for _tid_d, _decl_d in HEAL_DECL.items():
+            try:
+                _sf_rounds[_tid_d] = mech_rounds(_decl_d.get("phase"), MECH_LEDGER_DIR,
+                                                 since=_sf_start - _sf_td(days=1))
+            except Exception:                                    # noqa: BLE001
+                _sf_rounds[_tid_d] = []
+        _sf_restarts = sched_engine_restarts()
         _sf_fails, _sf_info = judge_slot_freshness(
             _sf_tasks, _sf_fires, _sf_start, _sf_d.today(), _sf_now,
-            mech_dir=MECH_LEDGER_DIR, fire_rcs=sched_fire_rcs())
+            mech_dir=MECH_LEDGER_DIR, fire_rcs=sched_fire_rcs(),
+            sched_state=_sf_state.get("tasks") or {}, starts=_sf_starts, runs=_sf_runs,
+            mech_rounds=_sf_rounds, restarts=_sf_restarts)
     except Exception as _e:                                    # noqa: BLE001
         # fail-closed：算不出来**不许算过**（判据自己坏了也要看得见）
         _sf_fails = ["⑫ 槽位新鲜度**无法计算**（%s: %s）—— 判据没跑就不能算通过"
@@ -2276,6 +3028,8 @@ def main() -> int:
         _sf_info = {"error": f"{type(_e).__name__}: {_e}"}
     if _sf_fails:
         fails.extend(_sf_fails)
+    # 引擎实例信息（只展示）：热重载后 `codeVersion` 能证明新代码生效；排障时先看它。
+    _sf_info["engine"] = _sf_state.get("engine") if isinstance(_sf_state, dict) else None
     info["slot_freshness"] = _sf_info
 
     if as_json:
@@ -2404,25 +3158,66 @@ def main() -> int:
                  if not (_dt.get("bad") or []) else "不一致 %d 处" % len(_dt.get("bad") or [])))
         for _b in (_dt.get("bad") or []):
             print("     ✗ " + _b)
-        # ⑫ 槽位新鲜度（2026-11-08 加）：判据必须**可见**，否则又是"只活在源码里"。
+        # ⑫ 槽位新鲜度（2026-11-08 加；2026-11-11 分「未触发 / 触发后中断」）：判据必须**可见**。
         _sf = info.get("slot_freshness") or {}
         if _sf.get("error"):
             print("  ⑫ 槽位新鲜度：**无法计算**（%s）" % _sf["error"])
         else:
+            # ⚠️ `missing` 是历史字段（= 全部 fails），分类计数必须用 `untriggered`/`interrupted`，
+            #    否则"触发后中断"会被算进"未触发"（实测踩到：摘要显示 1+1 而只有 1 条中断）。
+            _n_miss = len(_sf.get("untriggered") or [])
+            _n_int = len(_sf.get("interrupted") or [])
+            _n_heal = len(_sf.get("healed") or [])
+            if not _n_miss and not _n_int:
+                _sum = ("全部按时触发" if not _n_heal
+                        else "全部按时触发（另有 **%d 个中断已自愈·留痕**）" % _n_heal)
+            else:
+                _sum = "**%d 个未触发 + %d 个触发后中断**" % (_n_miss, _n_int)
+                if _n_heal:
+                    _sum += "（另有 %d 个中断**已自愈·留痕**）" % _n_heal
             print("  ⑫ 槽位新鲜度（近 %s 天，起判 %s，容差 ±%d 分）：%s"
-                  % (_sf.get("days"), _sf.get("since"), SLOT_TOLERANCE_MIN,
-                     "全部按时触发" if not _sf.get("missing")
-                     else "**%d 个到期槽位未触发**" % len(_sf.get("missing") or [])))
+                  % (_sf.get("days"), _sf.get("since"), SLOT_TOLERANCE_MIN, _sum))
+            _eng = _sf.get("engine") or {}
+            if _eng:
+                _eng_at = _ms_to_dt(_eng.get("startedAt"))
+                print("     引擎实例：pid=%s · 起于 %s · 代码版本=%s"
+                      % (_eng.get("pid"),
+                         _eng_at.strftime("%Y-%m-%d %H:%M:%S") if _eng_at else "—",
+                         _eng.get("codeVersion") or "—"))
             for _r in (_sf.get("rows") or []):
-                _mk = "✓" if not _r.get("missing") and not _r.get("never") else "✗"
-                _why = ("**enabled 但从未运行**" if _r.get("never")
-                        else ("、".join(_r.get("missing") or [])))
+                _healed_slots = {h.get("slot") for h in (_r.get("healed") or [])}
+                _mk = "✓" if (not _r.get("missing") and not _r.get("never")
+                              and not _r.get("unresolved_interrupted")) else "✗"
+                _bits = []
+                if _r.get("never"):
+                    _bits.append("**enabled 但从未运行**")
+                if _r.get("interrupted"):
+                    _bits.append("**触发后中断**：" + "、".join(
+                        (_s + ("（已自愈·留痕）" if _s in _healed_slots else ""))
+                        for _s in _r["interrupted"]))
+                if _r.get("missing"):
+                    _bits.append("**未触发**：" + "、".join(_r["missing"]))
+                if _r.get("recovered"):
+                    _bits.append("已补跑成功：" + "、".join(_r["recovered"]))
+                _why = "｜".join(_bits)
                 print("     %s %s｜cron `%s`｜到期 %d / 触发 %d｜phase 旁证 %s 份台账%s"
                       % (_mk, _r.get("task"), _r.get("cron"), _r.get("due"), _r.get("fired"),
                          _r.get("ledgers"),
                          ("｜rc=" + ",".join(str(x) for x in (_r.get("rcs") or [])))
                          if _r.get("rcs") else ""
                          ) + (("｜" + _why) if _why else ""))
+                # 已自愈条目的**证据行**（槽位/被杀原因/覆盖轮 rc·day·窗口/台账路径）——
+                # 必须打出来：降级为绿的前提是"可复核"，只报"已自愈"三个字等于把证据藏起来。
+                for _h in (_r.get("healed") or []):
+                    _cb = _h.get("covered_by") or {}
+                    _win = _cb.get("window") or []
+                    _ws = ("%s~%s" % (_win[-1][0], _win[-1][1])) if _win else "无声明窗口"
+                    print("       ✓ %s **已自愈（留痕）**：%s ｜覆盖轮 %s（rc=%s · day=%s · %s）"
+                          "｜台账 %s"
+                          % (_h.get("slot"), _h.get("killed_by"),
+                             _cb.get("started") or "—", _cb.get("exit_code"),
+                             _cb.get("day") or "—", _ws,
+                             _cb.get("ledger") or "—"))
                 for _fl in (_r.get("in_flight") or []):
                     print("       ⋯ %s **到期未落账但在 in-flight 宽限（%d 分）内 ⇒ 不判红**"
                           % (_fl, SLOT_INFLIGHT_GRACE_MIN))
