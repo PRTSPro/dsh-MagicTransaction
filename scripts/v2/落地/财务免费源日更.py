@@ -43,7 +43,8 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
 _KNOWN_FLAGS = ('--json', '--回填', '--期', '--重建视图', '--no-raw',
                 '--self-test', '--force-unavailable', '--out',
                 '--dry-run',   # --out 2026-10-18（J3 异路径重建）；--dry-run 2026-10-21（批 C）
-                '--fact-coverage', '--fact-backfill')  # 事实层（DEF-20261110-62）
+                '--fact-coverage', '--fact-backfill',
+                '--fact-from-lake', '--fact-force')  # 事实层（DEF-20261110-62）
 # CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import os, sys, time, json, hashlib, zipfile
@@ -466,7 +467,10 @@ def _fact_meta_path(p: Path) -> Path:
     return p.with_name(p.stem + "_meta.json")
 
 
-def write_period_fact(period: str, df, *, filename: str, filehash: str) -> dict:
+def write_period_fact(period: str, df, *, filename: str, filehash: str,
+                      source_kind: str = "raw",
+                      source_detail: str | None = None,
+                      note: str = "") -> dict:
     """把一期 gpcw 的清洗结果落成事实层 parquet（**原子落盘 + 写后回读**）。
 
     🔴 硬约束 3：不许直接写 `fact\\`，一律 `.parquet.tmp` → `os.replace`；
@@ -476,6 +480,12 @@ def write_period_fact(period: str, df, *, filename: str, filehash: str) -> dict:
 
     if not FACT_ON:
         return {"skipped": True}
+    # 🔴 `report_date` 统一成 DOUBLE（= 业务层 `fin.src_gpcw` 的列类型，2026-11-11 实测：
+    #    原始层解析出 BIGINT、lake 是 DOUBLE）。类型不一致虽能隐式比较，但会让
+    #    "事实层 → 业务层" 重建的 schema 对不齐（`DESCRIBE` 逐列比就红）。
+    if "report_date" in getattr(df, "columns", ()):
+        df = df.copy()
+        df["report_date"] = df["report_date"].astype("float64")
     p = fact_period_path(period)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".tmp")
@@ -497,11 +507,15 @@ def write_period_fact(period: str, df, *, filename: str, filehash: str) -> dict:
         "dataset": "gpcw_src", "period": period, "filename": filename,
         "rows": len(df), "source_md5": filehash or "",
         "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
-        "source_kind": "raw", "source_detail": f"raw:gpcw {filename}",
+        "source_kind": source_kind,
+        "source_detail": source_detail or (f"raw:gpcw {filename}" if source_kind == "raw"
+                                           else f"{source_kind}:{filename}"),
         "rebuildable": True, "columns": len(df.columns),
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "tool_version": "财务免费源日更/1.0.0",
     }
+    if note:
+        meta["note"] = note
     _fact_meta_path(p).write_bytes(json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8"))
     return {"rows": len(df), "path": str(p)}
 
@@ -515,10 +529,18 @@ def fact_periods() -> list[str]:
 
 
 def fact_coverage(con=None) -> dict:
-    """事实层 vs 业务层账本的期覆盖（`--fact-coverage`）。"""
+    """事实层 vs 业务层账本的期覆盖（`--fact-coverage`）。
+
+    新增 `raw_periods` / `missing_fact_from_raw` / `missing_fact_lake_only`（2026-11-11，
+    DEF-20261110-62 收尾）：**只有原始层有字节的期**才能真从源重建事实层；没有字节的期
+    回填出来是业务层切片（`source_kind="lake_slice"`，对拍同义反复）—— 两条必须分开计数，
+    不许把"拷贝"混进"可重建"。
+    """
     have = fact_periods()
+    raw = raw_period_entries()
     out = {"fact_dir": str(FACT_ROOT / "gpcw_src"), "fact_periods": len(have),
-           "fact_min": have[0] if have else None, "fact_max": have[-1] if have else None}
+           "fact_min": have[0] if have else None, "fact_max": have[-1] if have else None,
+           "raw_periods": len(raw)}
     if con is not None:
         ok = [r[0] for r in con.execute(
             "SELECT DISTINCT period FROM fin_import_log WHERE status='ok' AND source='gpcw' "
@@ -526,30 +548,117 @@ def fact_coverage(con=None) -> dict:
         miss = sorted(set(ok) - set(have))
         out.update({"lake_periods": len(ok), "missing_fact": len(miss),
                     "missing_fact_sample": miss[:10],
+                    "missing_fact_from_raw": len([p for p in miss if p in raw]),
+                    "missing_fact_lake_only": len([p for p in miss if p not in raw]),
                     "covered_pct": round(100.0 * (len(ok) - len(miss)) / len(ok), 2) if ok else None})
     return out
 
 
-def backfill_fact(con) -> dict:
-    """从业务层 `src_gpcw` **显式回填**事实层（幂等；已存在的期跳过）。"""
-    import pandas as pd
-
-    have = set(fact_periods())
-    periods = [r[0] for r in con.execute(
-        "SELECT DISTINCT period FROM src_gpcw WHERE period IS NOT NULL ORDER BY 1").fetchall()]
-    n_new = n_skip = n_rows = 0
-    for p in periods:
-        if p in have:
-            n_skip += 1
+def raw_period_entries() -> dict:
+    """原始层里可读的 gpcw 期 → ident（`gpcw<期>`）。只扫索引，不读字节。"""
+    import 原始层 as RAW
+    try:
+        ents = RAW.list_entries(RAW_DOMAIN)
+    except Exception as e:                                            # noqa: BLE001
+        log(f"  ⚠ 原始层索引不可读：{type(e).__name__}: {e}（按 0 期处理）")
+        return {}
+    out = {}
+    for r in ents:
+        ident = str(r.get("ident") or r.get("key") or "").lstrip("/")
+        if not ident.startswith("gpcw"):
             continue
+        per = ident[len("gpcw"):].split(".")[0]
+        if per.isdigit() and len(per) == 8:
+            out[per] = ident
+    return dict(sorted(out.items()))
+
+
+def _parse_raw_period(period: str, ident: str):
+    r"""原始层字节 → 临时 zip → `parse_period_file`。返回 `(df, md5hex, nbytes)` 或 None。
+
+    🔴 只把临时 zip 写进系统临时目录（读完即删），**不碰** `_state\财务\gpcw` 缓存、
+    也不写原始层 —— 回填是只读源 + 只写事实层。
+    """
+    import tempfile
+
+    import 原始层 as RAW
+    raw_bytes = RAW.read(RAW_DOMAIN, period, ident)
+    if not raw_bytes:
+        return None
+    with tempfile.TemporaryDirectory(prefix="gpcw_raw_") as td:
+        zp = Path(td) / f"gpcw{period}.zip"
+        zp.write_bytes(raw_bytes)
+        if not _zip_ok(zp):
+            return None
+        df = parse_period_file(str(zp))
+        if df is None or len(df) == 0:
+            return None
+        return df, hashlib.md5(raw_bytes).hexdigest(), len(raw_bytes)
+
+
+def backfill_fact(con, *, from_raw: bool = True, force: bool = False) -> dict:
+    """回填事实层：**优先从原始层真重建**，原始层确实没有字节的期才退化为业务层切片。
+
+    为什么要分两条路（三层架构口径）：事实层 = 源字节的清洗结果。若一律从 `src_gpcw`
+    切，事实层就是业务层的复印件 ⇒ `业务层重建.py --domain fin` 的"逐值 0 差异"变成
+    同义反复，等于把判据废掉。所以：
+    - 原始层有 `gpcw<期>.gz` ⇒ 解压解析 ⇒ `source_kind="raw"`（真·可重建）；
+    - 没有字节 ⇒ 业务层切片 ⇒ `source_kind="lake_slice"` + `note` 写明"不是从源重建"，
+      并在 `--fact-coverage` / 报告里与前者分开计数。
+
+    幂等：事实层已存在该期即跳过。`from_raw=False` = 强制全走业务层切片（诊断用）；
+    `force=True` = **已有的期也重写**（`--fact-force`，用于修掉历史上写坏的期文件：
+    原始层字节就是正本，重写不丢数据）。
+    """
+    have = set(fact_periods())
+    raw = raw_period_entries() if from_raw else {}
+    lake = [r[0] for r in con.execute(
+        "SELECT DISTINCT period FROM src_gpcw WHERE period IS NOT NULL ORDER BY 1").fetchall()]
+    lake_set = set(lake)
+    st = {"periods": len(set(lake) | set(raw)), "written": 0, "skipped": 0, "rows": 0,
+          "from_raw": 0, "from_lake": 0, "raw_bad": 0, "raw_bad_sample": [],
+          "no_lake": 0, "rewritten": 0}
+    for p in sorted(set(lake) | set(raw)):
+        if p in have and not force:
+            st["skipped"] += 1
+            continue
+        if p not in lake_set:
+            # 原始层有、业务层没有的期：**不回填**。事实层是"业务层的原料"，多出来的期
+            # 会让 `业务层重建 --domain fin` 在业务层侧找不到对手（19891231 实测 1 行空表）。
+            st["no_lake"] += 1
+            continue
+        if from_raw and p in raw:
+            try:
+                got = _parse_raw_period(p, raw[p])
+            except Exception as e:                                    # noqa: BLE001
+                got = None
+                if len(st["raw_bad_sample"]) < 5:
+                    st["raw_bad_sample"].append(f"{p}:{type(e).__name__}:{str(e)[:60]}")
+            if got:
+                df, md5hex, nbytes = got
+                write_period_fact(p, df, filename=f"gpcw{p}.zip", filehash=md5hex,
+                                  source_kind="raw",
+                                  source_detail=f"raw:gpcw gpcw{p}.zip（{nbytes:,} B）")
+                st["from_raw"] += 1
+                st["written"] += 1
+                st["rewritten"] += int(p in have)
+                st["rows"] += len(df)
+                continue
+            st["raw_bad"] += 1
+            if len(st["raw_bad_sample"]) < 8:
+                st["raw_bad_sample"].append(f"{p}:{'原始层字节不可解析' if p in raw else '无字节'}")
         df = con.execute("SELECT * FROM src_gpcw WHERE period = ?", [p]).fetch_df()
         md5 = con.execute("SELECT md5 FROM fin_import_log WHERE period=? AND status='ok' "
                           "ORDER BY imported_at DESC LIMIT 1", [p]).fetchone()
-        write_period_fact(p, df, filename=f"gpcw{p}.zip", filehash=(md5[0] if md5 else ""))
-        n_new += 1
-        n_rows += len(df)
-    assert isinstance(pd, object)
-    return {"periods": len(periods), "written": n_new, "skipped": n_skip, "rows": n_rows}
+        write_period_fact(p, df, filename=f"gpcw{p}.zip", filehash=(md5[0] if md5 else ""),
+                          source_kind="lake_slice",
+                          source_detail="lake:fin.src_gpcw",
+                          note="原始层无字节 ⇒ 从业务层切片；不能用于论证业务层可从事实层重建")
+        st["from_lake"] += 1
+        st["written"] += 1
+        st["rewritten"] += int(p in have)
+        st["rows"] += len(df)
+    return st
 
 
 def rebuild_core_view(con):
@@ -741,14 +850,19 @@ def main() -> int:
         emit_envelope("财务免费源日更", True, cov)
         return 0
     if "--fact-backfill" in sys.argv:
+        _from_raw = "--fact-from-lake" not in sys.argv
+        _force = "--fact-force" in sys.argv
         _c = duckdb.connect()
         try:
             lake_attach(_c, "fin", alias="fin2", ro=True, use=True)
-            res = backfill_fact(_c)
+            res = backfill_fact(_c, from_raw=_from_raw, force=_force)
         finally:
             _c.close()
-        log(f"事实层回填：{res['periods']} 期（写 {res['written']} / 跳过 {res['skipped']}，"
-            f"{res['rows']:,} 行）")
+        log(f"事实层回填：{res['periods']} 期候选（写 {res['written']} / 跳过 {res['skipped']}，"
+            f"{res['rows']:,} 行）｜从原始层 {res['from_raw']} 期 / 业务层切片 {res['from_lake']} 期"
+            f"｜原始层解析失败 {res['raw_bad']} 期 / 回填重写 {res['rewritten']} 期"
+            f" / 原始层有而业务层无（不回填）{res['no_lake']} 期"
+            + (f"（样例 {res['raw_bad_sample']}）" if res.get("raw_bad_sample") else ""))
         from _cli import emit_envelope      # 共享层正本（门禁「跨域写登记」D3）
         emit_envelope("财务免费源日更", True, {"backfill": res})
         return 0
