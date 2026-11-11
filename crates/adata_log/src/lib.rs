@@ -254,10 +254,11 @@ impl Logger {
             command
         };
         let pid = std::process::id();
-        let (y, mo, d, h, mi, s) = now_parts();
-        let day = format!("{y:04}-{mo:02}-{d:02}");
-        let stamp = format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}");
-        // §2.1：run_id = <YYYYMMDD-HHMMSS>-<pid>-<slug>；ADATA_RUN_ID 显式指定时用它（测试/复跑对拍）。
+        let parts = now_parts();
+        let day = format!("{:04}-{:02}-{:02}", parts.0, parts.1, parts.2);
+        let stamp = run_stamp(parts, now_micros());
+        // §2.1：run_id = <YYYYMMDD>-<HHMMSSµs>-<pid>-<slug>（**微秒**，2026-11-11 修 DEF-20261110-01
+        // 的 Rust 残项；见 run_stamp 的 docstring）；ADATA_RUN_ID 显式指定时用它（测试/复跑对拍）。
         // 显式 run_id 同样过 slug 清洗 —— 它要当文件名用，含路径分隔符会写到别的目录去。
         let run_id = match env_str("ADATA_RUN_ID") {
             Some(v) => sanitize(&v),
@@ -1245,6 +1246,41 @@ fn tz_offset_hours() -> i64 {
     }
 }
 
+/// 当前时刻的微秒部分（0..999_999）—— run_id 唯一性的来源（见 [`run_stamp`]）。
+fn now_micros() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_micros())
+        .unwrap_or(0)
+}
+
+/// §2.1 run_id 的时间段：`<YYYYMMDD>-<HHMMSSµs 12 位>`（与 Python 侧 `日志.py::make_run_id` 同口径）。
+///
+/// 🔴 为什么必须带**微秒**（2026-11-11 实测，DEF-20261110-01 的 Rust 残项）：
+/// run_id 的唯一性**不能依赖「pid 不被复用」**——Windows 会复用 pid，本机实测
+/// `logs\` 8 天窗口、只取**带写者标签的 run.start** 记录（严格口径）：**3904/4152** 个 pid 值
+/// （**94.0%**）对应过 >1 个写者标签（写者标签 [`writer_tag`] 是**每进程一个**的 `OnceLock`
+/// ⇒ 两个标签 = 两个不同进程）。秒级戳下「同一秒 + 同一个 pid 值 + 同一个命令」的两个进程会算出
+/// **同一个 run_id**，各自从 seq=1 数起 ⇒ 合并后同一 run 呈 `1,1,2,2` ⇒ 门禁 L2 判红。
+/// 两例现场：`20261108-103508-25408-md_tools`（`logs\2026-11-08\seg-misc-0618.jsonl`）、
+/// `20261111-010517-33040-md_tools`（`logs\2026-11-11\`，两段写者 `~p330400828` / `~p330404f1d`；
+/// pid 33040 当天带过 4 个不同写者标签 0828/4f1d/0d54/8289）。
+///
+/// 微秒为什么够（结构理由，不是"概率小"）：pid 回收必须先「旧进程退出」再「新进程创建」，
+/// 两个内核动作耗时远大于 1µs；且同一时刻一个 pid 只属于一个活进程 ⇒ 两个进程的
+/// `(µs 戳, pid, slug)` 完全相同在结构上不可能。进程内另有 [`init`] 的 `OnceLock` 守卫
+/// （一次进程只建一个 Logger ⇒ 恰好一条 `run.start`）⇒ `(戳, pid, slug)` 唯一 ⇒ run_id 唯一。
+///
+/// 纯函数（parts/micros 可注入）：回归用例靠它构造「同一秒、同 pid、不同微秒」的两个进程。
+/// 回退成秒级（丢掉 `micros`）⇒ `run_stamp_has_microseconds_and_distinguishes_same_second` 变红。
+fn run_stamp(parts: (i32, u32, u32, u32, u32, u32), micros: u32) -> String {
+    let (y, mo, d, h, mi, s) = parts;
+    format!(
+        "{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}{:06}",
+        micros % 1_000_000
+    )
+}
+
 /// 公历换算（Howard Hinnant 的 civil_from_days；只含四则运算，无外部依赖）。
 #[cfg(not(windows))]
 fn civil_from_days(z: i64) -> (i32, u32, u32) {
@@ -1794,7 +1830,7 @@ mod tests {
         assert!(info["msg"].as_str().unwrap().contains(sha), "哈希原样保留");
     }
 
-    /// §2.1：run_id 形状 <YYYYMMDD-HHMMSS>-<pid>-<slug>；slug 清洗只留 [0-9A-Za-z_汉字.-]。
+    /// §2.1：run_id 形状 <YYYYMMDD>-<HHMMSSµs>-<pid>-<slug>；slug 清洗只留 [0-9A-Za-z_汉字.-]。
     #[test]
     fn run_id_format_and_slug_sanitize() {
         let case = EnvCase::new("runid", &[]);
@@ -1813,7 +1849,8 @@ mod tests {
         assert_eq!(parts.len(), 4, "run_id 形状不对: {stem}");
         assert_eq!(parts[0].len(), 8);
         assert!(parts[0].chars().all(|c| c.is_ascii_digit()));
-        assert_eq!(parts[1].len(), 6);
+        // 2026-11-11：时间字段 6 → **12 位（HHMMSSµs）**，与 Python 侧 make_run_id 同口径。
+        assert_eq!(parts[1].len(), 12, "时间字段必须 12 位: {stem}");
         assert!(parts[1].chars().all(|c| c.is_ascii_digit()));
         assert!(parts[2].parse::<u32>().is_ok(), "第 3 段必须是 pid: {stem}");
         assert_eq!(
@@ -1821,6 +1858,60 @@ mod tests {
             "空格/斜杠/冒号/星号 → _，汉字保留"
         );
         assert_eq!(parse(&lines(&p)[0])["run_id"], json!(stem));
+    }
+
+    /// 🔴 2026-11-11（DEF-20261110-01 的 Rust 残项）：run_id 时间段必须带**微秒** ——
+    /// 「同一秒、同一个 pid 值」的两个进程（pid 复用的现场）不得算出同一个 run_id。
+    /// 变异判据：把 `run_stamp` 回退成秒级（丢掉 `micros`）⇒ 本条立即变红。
+    #[test]
+    fn run_stamp_has_microseconds_and_distinguishes_same_second() {
+        let parts = (2026, 11, 11, 1, 5, 17);
+        let a = run_stamp(parts, 30_000);
+        let b = run_stamp(parts, 30_001);
+        assert_ne!(
+            a, b,
+            "同一秒、同 pid 的两个进程必须得到不同 run_id 时间段（秒级戳会相同 ⇒ L2 红）"
+        );
+        assert_eq!(a, "20261111-010517030000");
+        assert_eq!(
+            a.split('-').nth(1).unwrap().len(),
+            12,
+            "时间字段必须 12 位（HHMMSSµs，与 Python 侧同口径）"
+        );
+        // 微秒溢出保护（subsec_micros 恒 < 1e6，这里只钉住取模不越界成 7 位）
+        assert_eq!(
+            run_stamp(parts, 1_000_000).split('-').nth(1).unwrap().len(),
+            12
+        );
+    }
+
+    /// 端到端（**真时钟**）：同一秒内连建多个 Logger（同进程 ⇒ 同 pid、同命令）⇒ run_id 必须两两不同。
+    /// 旧实现（秒级戳）在「同一秒内 ≥2 个 logger」时必红（20 次连建必落进同一秒）。
+    #[test]
+    fn run_ids_are_unique_within_one_second_same_pid() {
+        let case = EnvCase::new("runid_unique", &[]);
+        let mut logs = Vec::new();
+        for _ in 0..20 {
+            logs.push(case.logger("md_tools"));
+        }
+        let mut by_sec: std::collections::HashMap<String, Vec<String>> = Default::default();
+        for l in &logs {
+            let sec = l.run_id[..15].to_string(); // 去掉 "-<pid>-<slug>"，只留 <YYYYMMDD>-<HHMMSS>
+            by_sec.entry(sec).or_default().push(l.run_id.clone());
+        }
+        let max_group = by_sec.values().map(|v| v.len()).max().unwrap_or(0);
+        assert!(
+            max_group >= 2,
+            "20 个 logger 必须至少有两个落在同一秒，否则本条测不到病灶"
+        );
+        for (sec, ids) in by_sec {
+            let uniq: std::collections::HashSet<&String> = ids.iter().collect();
+            assert_eq!(
+                uniq.len(),
+                ids.len(),
+                "同一秒 {sec} 内 run_id 撞号（pid 复用 ⇒ L2 的 1,1,2,2）: {ids:?}"
+            );
+        }
     }
 
     /// §2.4：ADATA_RUN_ID 显式指定 run_id（测试/复跑对拍用）；同样过 slug 清洗。
