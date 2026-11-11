@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import re
 import sys
 import tempfile
 import time
@@ -58,13 +59,31 @@ def real_anomalies() -> list[dict]:
     ]
 
 
-#: 与 `_state\缺口账本\实盘对账.json` 一致（复核日都还没过期）
+#: 🔴 2026-11-09：夹具的 `复核日` 一律**相对今天**生成（`_review(+N)`），**不许写死绝对日期**。
+#:
+#: 病灶（实测，2026-11-09 05:5x）：原先这里写死 `2026-11-08`（三条 EQ 口径条目）/ `2026-11-18`
+#: （其余），跑到 2026-11-09 那天，那三条就**按设计过期**了（本文件 A3/A10e 钉死的语义 =
+#: `复核日 < 今天 ⇒ 过期 ⇒ 不豁免`）⇒ A1/A10 的「5 条全部登记且未过期 ⇒ 绿」**前提自动失效**
+#: ⇒ 5 例假红（A1a/A1b/A1c/A10a/A10b）。**判据（实现）没错，错在夹具把"未来"写成了常量。**
+#: ⇒ A12（源码扫描）钉死"带 `"复核日":` 的行不许出现绝对日期"，改回写死立刻红。
+_REVIEW_SOON = 1        # 三条 EQ 口径条目：还要复核，但今天仍有效
+_REVIEW_LATER = 9       # 其余（成交/持仓类）：窗口更长
+
+
+def _review(days: int) -> str:
+    """今天 + `days` 天的 ISO 日期（夹具专用；**别**改成绝对日期常量，A12 会红）。"""
+    return (_dt.date.today() + _dt.timedelta(days=days)).isoformat()
+
+
+#: 与 `_state\缺口账本\实盘对账.json` **同形**（键/状态一致；复核日改为相对生成，
+#: 因为生产账本里那三条的复核日是 2026-11-08，按设计今天起已过期 —— 那是**运维待办**，
+#: 由缺陷单登记、老板拍板续期或真修，不是本套用例该固化的常量）。
 LEDGER_ITEMS = [
-    {"键": "total_wallet_balance", "状态": "accepted", "复核日": "2026-11-08"},
-    {"键": "total_margin_balance", "状态": "accepted", "复核日": "2026-11-08"},
-    {"键": "available_balance", "状态": "accepted", "复核日": "2026-11-08"},
-    {"键": "trade-without-order:oid:325000506", "状态": "accepted", "复核日": "2026-11-18"},
-    {"键": "CRVUSDT/BOTH", "状态": "accepted", "复核日": "2026-11-18"},
+    {"键": "total_wallet_balance", "状态": "accepted", "复核日": _review(_REVIEW_SOON)},
+    {"键": "total_margin_balance", "状态": "accepted", "复核日": _review(_REVIEW_SOON)},
+    {"键": "available_balance", "状态": "accepted", "复核日": _review(_REVIEW_SOON)},
+    {"键": "trade-without-order:oid:325000506", "状态": "accepted", "复核日": _review(_REVIEW_LATER)},
+    {"键": "CRVUSDT/BOTH", "状态": "accepted", "复核日": _review(_REVIEW_LATER)},
 ]
 
 
@@ -100,9 +119,7 @@ def h5(d: Path) -> str | None:
 
 print("=== A1 5 条异常**全部登记且未过期** ⇒ P4 绿 / H5 绿（本次批准的语义）===")
 with tempfile.TemporaryDirectory() as td:
-    full = LEDGER_ITEMS + [{"键": "POSITION_MISMATCH_PLACEHOLDER"}]  # 占位，下面换成真 key
-    full = [it for it in full if it["键"] != "POSITION_MISMATCH_PLACEHOLDER"]
-    full += [{"键": "CRVUSDT/BOTH", "状态": "accepted", "复核日": "2026-11-18"}]
+    full = LEDGER_ITEMS                        # 5 条全部已登记且未过期（相对日期生成）
     d = write_state(Path(td), real_anomalies(), full)
     r, e = p4(d), h5(d)
     ok("A1a P4 判绿（5 条全部已登记）", p4_green(d), r)
@@ -112,11 +129,7 @@ with tempfile.TemporaryDirectory() as td:
 print("=== A2 多一条**未登记**的 key ⇒ 两处都红（新异常必须红）===")
 with tempfile.TemporaryDirectory() as td:
     anoms = real_anomalies() + [{"kind": "QTY_MISMATCH", "key": "ETHUSDT/BOTH", "symbol": "ETHUSDT"}]
-    full = [{"键": "trade-without-order:oid:325000506", "状态": "accepted", "复核日": "2026-11-18"},
-            {"键": "CRVUSDT/BOTH", "状态": "accepted", "复核日": "2026-11-18"},
-            {"键": "total_wallet_balance", "状态": "accepted", "复核日": "2026-11-08"},
-            {"键": "total_margin_balance", "状态": "accepted", "复核日": "2026-11-08"},
-            {"键": "available_balance", "状态": "accepted", "复核日": "2026-11-08"}]
+    full = LEDGER_ITEMS                        # 5 条全部已登记且未过期（相对日期）
     d = write_state(Path(td), anoms, full)
     r, e = p4(d), h5(d)
     ok("A2a P4 判红", not p4_green(d), r)
@@ -126,11 +139,8 @@ with tempfile.TemporaryDirectory() as td:
 
 print("=== A3 登记的**复核日已过期** ⇒ 两处都红（到期自动重判）===")
 with tempfile.TemporaryDirectory() as td:
-    expired = [{"键": "total_wallet_balance", "状态": "accepted", "复核日": "2026-10-01"},
-               {"键": "trade-without-order:oid:325000506", "状态": "accepted", "复核日": "2026-11-18"},
-               {"键": "CRVUSDT/BOTH", "状态": "accepted", "复核日": "2026-11-18"},
-               {"键": "total_margin_balance", "状态": "accepted", "复核日": "2026-11-08"},
-               {"键": "available_balance", "状态": "accepted", "复核日": "2026-11-08"}]
+    expired = [dict(it, 复核日=_review(-30)) if it["键"] == "total_wallet_balance" else it
+               for it in LEDGER_ITEMS]         # 只把一条改成**过期**（今天 −30 天）
     d = write_state(Path(td), real_anomalies(), expired)
     r, e = p4(d), h5(d)
     ok("A3a P4 判红并点名过期", not p4_green(d) and "已过复核日" in str(r.get("detail")),
@@ -140,7 +150,7 @@ with tempfile.TemporaryDirectory() as td:
 print("=== A4 状态 open ⇒ 两处都红（open = 待处置，不豁免）===")
 with tempfile.TemporaryDirectory() as td:
     mixed = [{"键": k, "状态": ("open" if k == "CRVUSDT/BOTH" else "accepted"),
-              "复核日": "2026-11-18"} for k in
+              "复核日": _review(_REVIEW_LATER)} for k in
              ("trade-without-order:oid:325000506", "CRVUSDT/BOTH", "total_wallet_balance",
               "total_margin_balance", "available_balance")]
     d = write_state(Path(td), real_anomalies(), mixed)
@@ -174,9 +184,7 @@ print("=== A7 新出现一笔无 cid 的成交（新 oid ⇒ 新 key）⇒ 两�
 with tempfile.TemporaryDirectory() as td:
     anoms = real_anomalies() + [
         {"kind": "EXTRA_ORDER", "key": "trade-without-order:oid:999999999", "symbol": "BTCUSDT"}]
-    items = [{"键": k, "状态": "accepted", "复核日": "2026-11-18"} for k in
-             ("trade-without-order:oid:325000506", "CRVUSDT/BOTH", "total_wallet_balance",
-              "total_margin_balance", "available_balance")]
+    items = LEDGER_ITEMS                       # 5 条全部已登记且未过期（相对日期）
     d = write_state(Path(td), anoms, items)
     r, e = p4(d), h5(d)
     ok("A7a P4 判红，且点名新的 oid", not p4_green(d)
@@ -186,13 +194,11 @@ with tempfile.TemporaryDirectory() as td:
 print("=== A8 P4 与 H5 结论一致（同一组输入不许分裂）===")
 cases = []
 with tempfile.TemporaryDirectory() as td:
-    items5 = [{"键": k, "状态": "accepted", "复核日": "2026-11-18"} for k in
-              ("trade-without-order:oid:325000506", "CRVUSDT/BOTH", "total_wallet_balance",
-               "total_margin_balance", "available_balance")]
+    items5 = LEDGER_ITEMS                      # 5 条全部已登记且未过期（相对日期）
     cases.append(write_state(Path(td) / "c1", real_anomalies(), items5))
     cases.append(write_state(Path(td) / "c2", real_anomalies(), None))
     cases.append(write_state(Path(td) / "c3", real_anomalies(),
-                             [dict(it, 复核日="2020-01-01") for it in items5]))
+                             [dict(it, 复核日=_review(-30)) for it in items5]))
     cases.append(write_state(Path(td) / "c4", [], None))
     agree = all((p4_green(c)) == (h5(c) is None) for c in cases)
     ok("A8 四个场景下 P4 与 H5 判绿/判红完全一致", agree,
@@ -220,17 +226,16 @@ with tempfile.TemporaryDirectory() as td:
     ok("A10c 空明细 ⇒ error 且不判绿（fail-closed：说不出哪几条异常就不许当绿）",
        g2["error"] is not None and H.gaps_all_accepted(g2) is False, g2)
     #: 复核日"今天"边界：今天到期 **不算过期**（`< today` 才算）
-    today = _dt.date(2026, 11, 18)
-    g3 = H.sort_accepted_gaps([{"key": "CRVUSDT/BOTH"}], d, today=today)
+    #: ⚠️ 边界值取夹具自己的复核日（相对生成），**别写死日期**（写死会随日历腐坏，见 A12）。
+    _due = _dt.date.fromisoformat(_review(_REVIEW_LATER))      # = CRVUSDT/BOTH 的复核日
+    g3 = H.sort_accepted_gaps([{"key": "CRVUSDT/BOTH"}], d, today=_due)
     ok("A10d 复核日 == 今天 ⇒ 仍算有效（不算过期）", g3["expired"] == [], g3)
-    g4 = H.sort_accepted_gaps([{"key": "CRVUSDT/BOTH"}], d, today=_dt.date(2026, 11, 19))
+    g4 = H.sort_accepted_gaps([{"key": "CRVUSDT/BOTH"}], d, today=_due + _dt.timedelta(days=1))
     ok("A10e 复核日 < 今天 ⇒ 过期", g4["expired"] == ["CRVUSDT/BOTH"], g4)
 
 print("=== A11 文件不自洽（有异常条数但没明细 / 明细少于条数）⇒ 两处都红 ===")
 with tempfile.TemporaryDirectory() as td:
-    items5 = [{"键": k, "状态": "accepted", "复核日": "2026-11-18"} for k in
-              ("trade-without-order:oid:325000506", "CRVUSDT/BOTH", "total_wallet_balance",
-               "total_margin_balance", "available_balance")]
+    items5 = LEDGER_ITEMS                      # 5 条全部已登记且未过期（相对日期）
     d = Path(td) / "no-detail"
     d.mkdir(parents=True)
     (d / "reconcile.json").write_text(json.dumps({
@@ -252,6 +257,25 @@ with tempfile.TemporaryDirectory() as td:
     ok("A11c 明细条数 < n_anomalies ⇒ P4 红", not p4_green(d2)
        and "截断" in str(P.check_reconcile(d2).get("detail")), P.check_reconcile(d2))
     ok("A11d 明细条数 < n_anomalies ⇒ H5 红", h5(d2) is not None and "截断" in h5(d2), h5(d2))
+
+print("=== A12 夹具**不许把复核日写死**（时间腐坏回归；2026-11-09 加，绊线）===")
+_SRC = Path(__file__).read_text(encoding="utf-8")
+_ABS_DATE = re.compile(r"20\d\d-\d\d-\d\d")
+_hard = [ln.strip() for ln in _SRC.splitlines()
+         if '"复核日"' in ln and _ABS_DATE.search(ln)]
+ok('A12a 源码里带 `"复核日"` 的行不许出现绝对日期字面量'
+   "（写死 ⇒ 隔天必假红：2026-11-09 实测 5 例）", not _hard, _hard[:3])
+_stale = [it["键"] for it in LEDGER_ITEMS
+          if _dt.date.fromisoformat(it["复核日"]) < _dt.date.today()]
+ok("A12b 夹具 LEDGER_ITEMS 的复核日全部 ≥ 今天（今天过期会让 A1/A10 假红）",
+   not _stale, _stale)
+
+print("=== A13 日历推进一天不会让 A1 的语义变红（证明夹具是相对日期）===")
+with tempfile.TemporaryDirectory() as td:
+    d = write_state(Path(td), real_anomalies(), LEDGER_ITEMS)
+    _g_tmr = H.sort_accepted_gaps(real_anomalies(), d, today=_dt.date.today() + _dt.timedelta(days=1))
+    ok("A13 明天（today+1）同一份登记仍全部有效 ⇒ 不因日历推进产生假红",
+       not _g_tmr["expired"] and len(_g_tmr["accepted"]) == 5, _g_tmr)
 
 print(f"=== {PASS} PASS / {FAIL} FAIL ===")
 sys.exit(1 if FAIL else 0)
