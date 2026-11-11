@@ -3825,6 +3825,11 @@ mod fmt {
     #[cfg(test)]
     mod tests {
         use super::*;
+        // 🔴 2026-11-12（gate-reds-1112）：`disp_width` **不**在本模块 re-export（上面 3804-3806
+        // 的理由：非测试代码不引用它 ⇒ 会 `unused import` 告警），但 `pad_uses_display_width_
+        // not_char_count` 要直接量宽度 ⇒ 在**测试作用域内**自己引一次单一实现。
+        // 修前：`use super::*` 里没有它 ⇒ E0425 ×3（3872/3873/3875），`cargo test --release` 整包红。
+        use sim_core::width::disp_width;
 
         /// 🔴 **DEF-20261030-05（2026-11-01）：`--liq-order` 的 help 文案必须与源码缺省同值**。
         ///

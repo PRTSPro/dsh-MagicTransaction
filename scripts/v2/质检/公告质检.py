@@ -56,7 +56,8 @@ sys.path.insert(0, str(V2))
 sys.path.insert(0, str(V2 / "落地"))
 
 from _cli import guard_argv                            # noqa: E402
-from lakedb import LAKES, lake_attach                  # noqa: E402
+from lakedb import lake_attach                         # noqa: E402  （A7 已改走 注册表同构判据.probe_key，不再直接摸 LAKES）
+from 路径 import ROOT as _ROOT                          # noqa: E402
 
 _KNOWN_FLAGS = ("--json", "--help", "--days", "--self-test")
 CMD = "公告质检"
@@ -531,47 +532,42 @@ def a6_baseline(con, rep: Report) -> None:
 
 
 def a7_registry(con, rep: Report) -> None:
-    """A7 注册表同构：**三处**都要有 `ann` —— Python `lakedb.LAKES` / Rust `main.rs::LakeSpec`
-    / `backup.rs::LAKE_DIRS`。
+    """A7 注册表同构：**三处**都要有 `ann`，且**值级一致**（目录名 / 别名）—— 不查字面量。
 
     为什么单列一条（2026-10-05）：三处漏一处的后果各不相同、且都不报错 ——
     · 漏 `main.rs` → Rust 侧 `md_tools`/`strategy` 挂不上公告库（`lake_spec` 报未知库）；
     · 漏 `backup.rs::LAKE_DIRS` → **数据层锚点看不见公告库** ⇒ 公告数据变了**不会**触发
       `backup auto`，快照悄悄落后（最隐蔽的一种）；
     · 漏 `lakedb.py` → 所有 Python 落地/质检脚本挂不上。
-    判据只看**源码文本**（快速、不依赖编译产物）；另外用 release 二进制做一次**端到端**确认，
-    但只记 WARN（制品可能正当陈旧，制品新鲜度域另有专责）。
+    另外用 release 二进制做一次**端到端**确认，但只记 WARN（制品可能正当陈旧，制品新鲜度域另有专责）。
+
+    🔴 2026-11-12（gate-reds-1112）：原实现是本函数**私有复制**的路径字面量检查
+    （`"ducklake_ann/catalog.db" in main.rs 文本`、`'("ann", "ducklake_ann")' in backup.rs`）。
+    `1f32fb6` 的 DSN 收敛（`DEF-20261110-68`）把 `LakeSpec` 改成只存 `dir`、DSN/DATA 由
+    `LakeSpec::catalog()`/`data()` 从 `paths::lake_root()` 现拼 ⇒ 源码里再没有
+    `ducklake_ann/catalog.db` 这种串：**A7 恒红**（假红）；反过来把 `dir` 写成
+    `ducklake_idx` 它**也看不出来**（`"ducklake_ann"` 这个串在别处仍在）。
+    现在改为调用门禁「注册表同构」域的**正本探针** `注册表同构判据.probe_key("ann")`：
+    期望值只来自 `lakedb.py::LAKES`（权威）+ `路径.py::lake_dir`（目录名约定），副本用同一套
+    解析器读 ⇒ **零私有字面量**，且从"字符串在不在"升级为**值级**（指错库也红）。
     """
-    import lakedb as _lakedb
-    root = Path(r"E:\A-data")
-    py_ok = "ann" in getattr(_lakedb, "LAKES", {})
-    main_rs = (root / "scripts" / "md_tools" / "src" / "main.rs")
-    bk_rs = (root / "scripts" / "md_tools" / "src" / "backup.rs")
-    m_txt = main_rs.read_text(encoding="utf-8", errors="replace") if main_rs.exists() else ""
-    b_txt = bk_rs.read_text(encoding="utf-8", errors="replace") if bk_rs.exists() else ""
-    rust_ok = 'key: "ann"' in m_txt
-    backup_ok = '("ann", "ducklake_ann")' in b_txt
-    # ⚠️ 2026-10-06 强化（用户复查提出）：原先只判**关键字存在** ⇒ 路径写歪也照样 PASS。
-    # 现按**路径级**核对三处是否真指向同一个 `ducklake_ann`。
-    path_checks = [
-        ("main.rs catalog 路径", "ducklake_ann/catalog.db" in m_txt),
-        ("main.rs data 路径", "ducklake_ann/data" in m_txt),
-        ('main.rs alias "ann"', 'alias: "ann"' in m_txt),
-    ]
-    path_bad = [n for n, ok in path_checks if not ok]
-    missing = [n for n, ok in (("lakedb.py", py_ok), ("main.rs::LakeSpec", rust_ok),
-                               ("backup.rs::LAKE_DIRS", backup_ok)) if not ok]
-    if missing:
+    try:
+        import 注册表同构判据 as RJ
+        probe = RJ.probe_key("ann", _ROOT)
+    except Exception as e:                                    # noqa: BLE001
+        # 探针自身异常**不降级**成 WARN（"解析不了 ≠ 干净"）
         rep.add("A7", "注册表同构（三处）", "FAIL",
-                f"缺 ann：{missing}（漏 backup.rs 会导致数据层锚点看不见公告库 ⇒ 不触发自动备份）")
-    elif path_bad:
-        rep.add("A7", "注册表同构（三处）", "FAIL", f"三处存在但**路径不一致**：{path_bad}")
+                f"探针自身异常（**不降级**）：{type(e).__name__}: {str(e)[:180]}")
+        return
+    if probe["problems"]:
+        rep.add("A7", "注册表同构（三处）", "FAIL", "；".join(probe["problems"])[:300])
     else:
         rep.add("A7", "注册表同构（三处）", "PASS",
-                "lakedb.py / main.rs / backup.rs 三处路径级一致"
-                "（key=ann、catalog=ducklake_ann/catalog.db、data=ducklake_ann/data、dir=ducklake_ann）")
+                f"lakedb.py / main.rs / backup.rs 三处**值级**一致"
+                f"（dir={probe['expected_dir']}、alias={probe['authority']['alias']}；"
+                f"DSN 由 `LakeSpec::catalog()` 现拼，已无字面量可查）")
     # 端到端确认（二进制实际认不认这个 key）——只记 WARN
-    exe = root / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
+    exe = _ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
     if exe.exists():
         import subprocess
         try:

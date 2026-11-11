@@ -384,19 +384,30 @@ def r6_rules(rep):
 
 
 def r7_registry(con, rep):
-    """三处注册表同构（**路径级**核对，漏一处各有静默后果）。"""
-    root = _ROOT                    # 盘符唯一来源 = `路径.py`（D1：这里原来是盘符字面量）
-    py = (root / "scripts" / "v2" / "lakedb.py").read_text(encoding="utf-8", errors="ignore")
-    rs_main = (root / "scripts" / "md_tools" / "src" / "main.rs").read_text(encoding="utf-8", errors="ignore")
-    rs_bak = (root / "scripts" / "md_tools" / "src" / "backup.rs").read_text(encoding="utf-8", errors="ignore")
-    checks = [
-        ("lakedb.py LAKES 有 rep", '"rep": Lake("rep"' in py and "ducklake_rep" in py),
-        ("main.rs LakeSpec 有 rep", 'key: "rep"' in rs_main and "ducklake_rep/catalog.db" in rs_main),
-        ("backup.rs LAKE_DIRS 有 rep", '("rep", "ducklake_rep")' in rs_bak),
-        ("目录存在", (root / "ducklake_rep" / "catalog.db").exists()),
-    ]
-    bad = [name for name, ok in checks if not ok]
-    rep.add("R7 注册表三处同构", not bad, "缺：%s" % bad if bad else "lakedb/main.rs/backup.rs + 目录 全在")
+    """三处注册表同构（**值级**核对；口径 = 门禁「注册表同构」域的正本探针）。
+
+    🔴 2026-11-12（gate-reds-1112）：原实现是本域**私有**的字符串存在性检查
+    （`'"rep": Lake("rep"' in py and "ducklake_rep" in py`、`"ducklake_rep/catalog.db" in rs_main`）。
+    `1f32fb6` 的 DSN 收敛（`DEF-20261110-68`）把 `main.rs::LakeSpec` 改成只存 `dir`、DSN 由
+    `LakeSpec::catalog()` 现拼 ⇒ `ducklake_rep/catalog.db` 这个串**永不存在** ⇒ **R7 恒红**
+    （假红），而 `dir` 指错库时它也判不出（`"ducklake_rep"` 在备份表里仍在）。
+    现在改为复用 `注册表同构判据.probe_key("rep", _ROOT)` —— 期望值只来自
+    `lakedb.py::LAKES` + `路径.py::lake_dir`，副本用同一套解析器读，**零私有字面量**。
+    """
+    try:
+        import 注册表同构判据 as RJ
+        probe = RJ.probe_key("rep", _ROOT)
+    except Exception as e:                                          # noqa: BLE001
+        # 探针自身异常**不降级**（"解析不了 ≠ 干净"）
+        rep.add("R7 注册表三处同构", False,
+                "探针自身异常（不降级）：%s: %s" % (type(e).__name__, str(e)[:180]))
+        return
+    probs = list(probe["problems"])
+    if not probe["catalog_on_disk"]:
+        probs.append("库文件不存在：%s" % (_ROOT / probe["expected_dir"] / "catalog.db"))
+    rep.add("R7 注册表三处同构", not probs,
+            "；".join(probs)[:300] if probs else
+            "lakedb/main.rs/backup.rs **值级**一致 + 目录在（dir=%s）" % probe["expected_dir"])
 
 
 def r8_online(con, rep, limit=3):

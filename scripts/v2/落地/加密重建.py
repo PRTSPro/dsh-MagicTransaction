@@ -268,6 +268,18 @@ def _pad(s: object, width: int, right: bool = False) -> str:
     """按显示宽度补空格（薄壳 → `宽度.pad`）：right=True 右对齐（数值列）。"""
     return _pad_by_width(str(s), width, ">" if right else "<")
 
+
+def _dw(s: object) -> int:
+    """显示宽度（薄壳 → `宽度.disp_width`）：**先 `str(s)`**，与 `_pad` 同口径。
+
+    🔴 2026-11-12（gate-reds-1112）：`宽度.disp_width` 只吃 `str`（`strip_ansi` 里
+    `"\\x1b" in s`），而 `cmd_verify` 的人读表要量 `rows_out` 的 3~8 列 —— 那是 int
+    ⇒ 原样透传即 `TypeError: argument of type 'int' is not iterable`，且异常发生在
+    `emit()` 之前 ⇒ `--json` 的 data 恒空、上层判据只能报「跑不动」（门禁「加密重建对拍」
+    因此整域红）。`50def34` 把本地 `w(s: object)`（体内 `str(s)`）换成裸薄壳时漏了这一层。
+    """
+    return _disp_width(str(s))
+
 LOG = _日志setup("加密重建")
 
 CMD = "crypto-rebuild"
@@ -1638,7 +1650,7 @@ def cmd_verify(con, args) -> int:
         if len(units) > 20 and (i % 25 == 0 or i == len(units)):
             hr(f"    …已比对 {i}/{len(units)}（不一致 {bad}）")
     # 人读表（显示宽度单一实现 → `scripts/v2/宽度.py`，DEF-20261110-67）
-    w, pad = _disp_width, _pad
+    w, pad = _dw, _pad
 
     widths = [max(w(r[i]) for r in ([tuple(hrs)] + rows_out)) for i in range(len(hrs))] \
         if rows_out else [w(h) for h in hrs]

@@ -40,7 +40,7 @@ lake 的注册信息（key → catalog / data / alias / legacy）散在**多处*
 ## 判据联动（门禁域「注册表同构」/「注册表同构（自检）」，2026-10-18 接入）
 
 - **主检查**：`门禁.py::GATES` 的「注册表同构」行（不给附加参数 = 人读报告，rc 0/1）；实测约 1.5s。
-- **自检**：同一脚本的「注册表同构（自检）」行（`--self-test`，**19 例**负例/反向控制，
+- **自检**：同一脚本的「注册表同构（自检）」行（`--self-test`，**22 例**负例/反向控制，
   真在系统临时目录造副本后真跑，实测约 40s）。
   ⚠️ 为什么门禁里**必须两行**（主检查 + 自检）：`门禁可信度.py` 的 **G2 空转档**判据 ——
      同一脚本在 GATES 里**只**以 `--self-test` 出现 ⇒ 报「它守的是『自己不会坏』，不是
@@ -52,14 +52,17 @@ lake 的注册信息（key → catalog / data / alias / legacy）散在**多处*
 - 与门禁「挂载硬编码收敛」域的关系：那条判**盘符写死的 lake 路径**是否新增，本判据判**注册表副本
   是否与权威一致**；两者都在 `scripts\v2\质检\` 下、都自带白名单，**互不重叠**（本判据对
   「挂载硬编码收敛.py::BASELINE」按 `exempt` 登记 —— 那是**判据自己的**待收敛清单，不是 lake 注册副本）。
-- 与门禁「研报域质检」R7 的关系：R7 是**同族的重复弱口径**（只查 rep、只查字符串在不在），
-  已按 `exempt` 登记并注明（本判据是真值级、全副本覆盖）——退役 R7 与否见该域 docs。
+- 与门禁「研报域质检」R7 的关系（**2026-11-12 起**）：R7 已不再自带字面量副本，而是**直接复用**
+  本判据的 `probe_key("rep", root)`（`reuse_items` 见 `probe_key` docstring）；
+  对应那条 `exempt` 登记已**摘除**（源里已无 lake 字面量，留着就成了「登记项已消失」的红）。
+  公告 A7 同一天走同一条路（复用 `probe_key("ann", root)`），它此前是**私有副本**、未登记。
+  ⇒ 两域的弱口径都升级成**值级**核对（指错库也红），且不再有第二份期望值。
 
 ## 用法
 
     python scripts\v2\质检\注册表同构判据.py                 # 人读报告（rc=0/1）
     python scripts\v2\质检\注册表同构判据.py --json          # envelope schema=1（ASCII 转义）
-    python scripts\v2\质检\注册表同构判据.py --self-test     # 负例自证：临时目录造副本，真跑（19 例，约 40s）
+    python scripts\v2\质检\注册表同构判据.py --self-test     # 负例自证：临时目录造副本，真跑（22 例，约 95s）
     python scripts\v2\质检\注册表同构判据.py --list-sources  # 打印登记表（源 → 解析方式）
     python scripts\v2\质检\注册表同构判据.py --root DIR      # 覆盖项目根（自证/沙箱用）
 
@@ -366,10 +369,11 @@ SOURCES: list[dict] = [
          why="研报汇总**产物目录**（不含任何 ducklake 路径 ⇒ 审计把它算作湖注册副本是**误计**；"
              "仍做值级核对：改目录名即红）"),
     # ---------------------------------------------------------- 命中但不是注册副本
-    dict(rel="scripts/v2/质检/研报质检.py", symbol="r7_registry", kind="exempt",
-         role="exempt", discover="D2",
-         why="研报域**自带**的 R7 判据（对 lakedb/main.rs/backup.rs 做字符串存在性检查）——"
-             "它本身不是注册副本，且是**弱于**本判据的重复口径（只查 rep、只查字符串在不在）"),
+    # ⚠️ 2026-11-12（gate-reds-1112）：原先这里有一条
+    #   dict(rel="scripts/v2/质检/研报质检.py", symbol="r7_registry", kind="exempt", discover="D2", ...)
+    # 把 R7 的**私有字面量副本**登记成"弱口径重复"。R7 已改为复用本判据的 `probe_key()`（源里不再有
+    # lake 字面量）⇒ 该登记项**已消失**，按判据自己的文案「请从登记表摘掉」摘除（未放宽任何阈值：
+    # 摘掉的是"不再存在的源"，而 R7 本身从严——字符串存在性 → 值级）。
     dict(rel="scripts/v2/质检/跨盘一致性.py", symbol="known_reason", kind="exempt",
          role="exempt", discover="D2",
          why="对**相对路径**的形状谓词（`startswith('ducklake') and endswith('catalog.db')`），"
@@ -1023,6 +1027,86 @@ def _cmp_registry(ck: Checker, code: str, got: dict, auth: dict, s: dict, active
                        f"{k} legacy {g.get('legacy')!r} vs 权威 {a.get('legacy')!r}")
 
 
+# ================================================================ 单键探针（跨域复用）
+def _src_or_die(root: Path, rel: str) -> str:
+    """读源码；读不到 ⇒ `JudgeError`（探针不降级成"跳过"）。"""
+    try:
+        return read_src(root / rel)
+    except OSError as e:
+        raise JudgeError(f"读不了 {rel}：{e}") from None
+
+
+def probe_key(key: str, root: Path) -> dict:
+    """**单键探针**：把一个 lake key 在「权威 + 两处 Rust 注册表」里的真值解析出来并逐值比对。
+
+    用途（2026-11-12，gate-reds-1112）：公告 A7 / 研报 R7 原先各自维护**私有字面量副本**
+    （`"ducklake_ann/catalog.db" in main.rs 文本`、`'("ann","ducklake_ann")' in backup.rs`）。
+    DSN 收敛（DEF-20261110-68，`1f32fb6`）之后 `LakeSpec` 只存 `dir`、DSN/DATA 由
+    `LakeSpec::catalog()` / `data()` 从 `paths::lake_root()` 现拼 ⇒ 源码里再没有
+    `ducklake_ann/catalog.db` 这种串：两域**恒红**（假红）；而真把 `dir` 写成 `ducklake_idx`
+    它们**也看不出来**（`"ducklake_ann"` 这个串仍在别处）。改成调本探针后：期望值只来自
+    `lakedb.py::LAKES`（权威）与 `路径.py::lake_dir`（目录名约定），副本统一用**本判据自己的
+    解析器**读 ⇒ 调用方不再持有任何路径字面量，且判据从"字符串在不在"升级为**值级**。
+
+    与门禁「注册表同构」域的关系：那条判据做**全键、全副本**核对；本探针是它的**单键切片**
+    （同一套解析器 + 同一套期望值），供别的域在自己的判据里复用 —— 原来 R7 那种"同族重复
+    弱口径"正是按 `exempt` 登记在本判据登记表里的（见 SOURCES 末条）。
+
+    返回 dict（**本身不含 PASS/FAIL 语义**，怎么判由调用方决定）：
+      key / expected_dir / authority / main_rs / backup_rs / catalog_on_disk / problems
+
+    解析不出（文件缺失 / 符号找不到 / 权威无此键）⇒ 抛 `JudgeError`（fail-closed）。
+    """
+    auth = parse_py_lakes(_src_or_die(root, AUTH_REL), AUTH_SYMBOL)
+    if key not in auth:
+        raise JudgeError(f"权威 {AUTH_REL}::{AUTH_SYMBOL} 里没有 lake {key!r}")
+    a = auth[key]
+    want_dir = lake_dir_name(key, root)                 # 约定单一来源 = 路径.py::lake_dir
+    problems: list[str] = []
+    auth_dir = _dirname(a["catalog"])
+    if auth_dir != want_dir:
+        problems.append(f"权威 {key} 的目录 {auth_dir!r} ≠ 约定 {want_dir!r}"
+                        f"（{PATHS_REL}::{PATHS_DERIVE_SYMBOL}）")
+
+    main_rel = "scripts/md_tools/src/main.rs"
+    units = rs_scan_units(_src_or_die(root, main_rel))
+    if "LAKES" not in units:
+        raise JudgeError(f"{main_rel} 里找不到 const `LAKES`（结构变了，探针无真值可依）")
+    consts = {k: v[1][0] for k, v in units.items() if v[1]}
+    specs = parse_rs_lake_specs(units["LAKES"][0], consts)
+    entry = specs.get(key)
+    if entry is None:
+        problems.append(f"{main_rel}::LAKES 缺 {key!r}（Rust 侧挂不上该库）")
+    else:
+        got_dir = entry.get("dir") or _dirname(entry.get("catalog") or "")
+        if got_dir != want_dir:
+            problems.append(f"{main_rel}::LAKES[{key}].dir={got_dir!r} ≠ {want_dir!r}（**指错库**）")
+        got_alias = entry.get("alias") or ""
+        if got_alias != a["alias"]:
+            problems.append(f"{main_rel}::LAKES[{key}].alias={got_alias!r} ≠ 权威 {a['alias']!r}")
+
+    bk_rel = "scripts/md_tools/src/backup.rs"
+    bunits = rs_scan_units(_src_or_die(root, bk_rel))
+    if "LAKE_DIRS" not in bunits:
+        raise JudgeError(f"{bk_rel} 里找不到 const `LAKE_DIRS`（结构变了，探针无真值可依）")
+    pairs = parse_rs_key_dirs(bunits["LAKE_DIRS"][0])
+    if key not in pairs:
+        problems.append(f"{bk_rel}::LAKE_DIRS 缺 {key!r}"
+                        f"（**数据层锚点看不见该库 ⇒ 不触发自动备份**，最隐蔽的一种）")
+    elif pairs[key] != want_dir:
+        problems.append(f"{bk_rel}::LAKE_DIRS[{key}]={pairs[key]!r} ≠ {want_dir!r}（**指错库**）")
+
+    return {
+        "key": key,
+        "expected_dir": want_dir,
+        "authority": dict(a),
+        "main_rs": specs,
+        "backup_rs": pairs,
+        "catalog_on_disk": (root / want_dir / "catalog.db").exists(),
+        "problems": problems,
+    }
+
+
 # ================================================================ --self-test
 def _copy_tree(src: Path, dst: Path) -> None:
     for base_rel in DISCOVER_ROOTS:
@@ -1241,6 +1325,25 @@ def self_test(real_root: Path) -> int:
                       '    "newx": Lake("newx", ROOT / "ducklake_newx" / "catalog.db",\n'
                       '                 ROOT / "ducklake_newx" / "data", "newx", None),\n'
                       '    # bt：注册项暂留', 1)))
+        # ---- 例19/19b：**单键探针**（公告 A7 / 研报 R7 复用的那条路径）—— 必须先能红、再能绿。
+        # 为什么单独立例：A7/R7 改成调 `probe_key()` 后，若探针本身"什么都看不出来"，
+        # 那两个域就会变成**恒绿的空转判据**（本仓栽过四次）。这里真造副本、真假值的两向控制。
+        def _probe_case(tag: str, name: str, expect_problems: bool, mutate=None) -> None:
+            d = tmp / tag
+            shutil.copytree(base, d)
+            if mutate is not None:
+                mutate(d)
+            probs = probe_key("ann", d)["problems"]
+            good = bool(probs) == expect_problems
+            cases.append((name, ("PASS" if good else "FAIL")
+                          + f"|expect_red={expect_problems}|实际={'红' if probs else '绿'}"
+                          + "|命中要求=True|" + (probs[0][:170] if probs else "（四处一致）")))
+
+        _probe_case("p1", "例19 探针：main.rs 的 ann 指错库必报（A7/R7 的复用路径）", True,
+                    _mut("scripts/md_tools/src/main.rs",
+                         lambda t: t.replace('key: "ann",\n        dir: "ducklake_ann"',
+                                             'key: "ann",\n        dir: "ducklake_idx"', 1)))
+        _probe_case("p1b", "例19b 探针反向控制：干净沙箱 problems 必空", False)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
