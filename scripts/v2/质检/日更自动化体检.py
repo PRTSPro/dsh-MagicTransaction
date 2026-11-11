@@ -38,8 +38,19 @@ r"""日更自动化体检 —— 定时任务"还在不在 + 还跑不跑得动"
          （槽位时刻 / 被杀原因 / 覆盖轮 rc·day·窗口 / 证据路径），只是不再计入 fails。
          🔴 负例钉住：「后面随便成功过一次」不算覆盖（⑫x/⑫y）、rc≠0 不算（⑫z）、
          未登记任务不适用（⑫aa）—— 见 `--self-test` ⑫w~⑫ab。
+         · 🔵 **归因证据优先取落盘台账**（2026-11-11 23:32 回退事故，`DEF-20261111-24`）：槽位无终态时，
+           若存在**隔天起跑**（起跑日 > 业务日）、rc=0、且台账自己声明覆盖该业务日的轮次 ⇒ 判
+           「触发后中断」并走上面的自愈出口；`state.lastScheduledAt` 只作补充（**易变**：下一轮成功会把它
+           推到新槽位，历史槽位曾因此被误判「未触发」）。同日跑成功 / 窗口不覆盖 ⇒ 仍判红（⑫ak/⑫al）。
      `enabled` 但零流水 ⇒ 判红（从未运行；若有中断证据则归因为"触发后中断"）。
      周末/未来槽位/上线前一律不算缺（有负例，见 `--self-test` ⑫）。
+     🆕 2026-11-11（DEF-20261111-09）：判「从未运行」前**必须先有 ≥1 个到期槽位**，
+     且槽位要落在**任务创建下界**之后 —— 创建时间取 `tasks.json` 的 `createdAt`，缺则取
+     **git 首次引入该任务 id 的提交时间**（`git log -S <id> -- apps/dsh_data_daily/tasks.json`）。
+     病灶（实测）：`crypto-meta-fresh`（cron 周日 04:10）是 2026-11-11 15:08 才注册的，
+     旧判据按 cron 把 **11-08 的周日槽位**算成欠账 ⇒ 报「enabled 但从未运行」（假红，每晚一次）。
+     🔴 **⑫k 不放宽**：`enabled` + 零流水 + **确实有过到期槽位** ⇒ 仍判「从未运行」；
+     取不到创建时间 ⇒ 也仍判红（fail-closed，只是判词里说明"创建时间不可判定"）。自检 ⑫ac~⑫ah。
      🔴 **DSH 升级/重启窗口 = 在飞任务会被杀**（进程树被杀，`runs_started.jsonl` 留 start 无 finish）：
        2026-11-10 22:42 那次就是这么杀掉 `research` 22:40 槽位的（引擎 22:44:40 重启）。
        **升级前**避开长任务窗口 —— `research 22:40` / `crypto-batch 08:15`（单轮实测 117~145 分钟）/
@@ -393,8 +404,10 @@ EXE_SUBCMDS = [
 ]
 # 期望常驻的 DSH 定时任务（重建/改时点后要同步这里）
 # 🔄 **2026-10-30 老板令：这两条从「任务看板定时卡」搬回「DSH schedule」** ——
-#    载体 = `~/.dsh/storages/schedule.json`，`execution=new_session`（每次到点**新开会话**，
-#    继承创建会话的 dev 预设与 `E:\A-data` 工作区）。任务书正本落
+#    载体 = `~/.dsh/storages/schedule.json`，投递模式 = 外层 `target.kind == "new"`
+#    （每次到点**新开会话**，继承创建会话的 dev 预设与 `E:\A-data` 工作区；
+#    ⚠️ 2026-11-11 修：旧注释写的 `execution=new_session` 字段**在现行 schema 里不存在**，
+#    判据已改读 `target.kind`，见 `delivery_mode()`）。任务书正本落
 #    `.agents\prompts\每日质检_0210.md` / `每日复盘_0300.md`（判据 ④d）；
 #    原看板卡已停排期、移入 backlog，仅作历史（prompt 冻结，不能当可改层）。
 #    ⚠️ title 因此带「（DSH 定时）」后缀 —— 判据只锚**稳定前缀**，别为改后缀去改判据。
@@ -937,6 +950,49 @@ def night_prompt_ok(prompt: str) -> bool:
     """
     blob = _night_norm(prompt)
     return ("禁止ask_user_question" in blob) and ("待拍板清单" in blob)
+
+
+def delivery_mode(task: dict) -> tuple[str, str]:
+    r"""夜间任务的**投递模式**判读（纯函数，`--self-test` 覆盖）→ `(mode, why)`。
+
+    `mode` ∈ `{"new_session", "session", "unknown"}` —— **只有 `new_session` 合格**：老板 2026-10-30 令
+    「夜间任务必须每次到点**新开会话**」；投回**固定会话** = 静默退化（那个会话可能早已关了/
+    正跑别的事，任务照样"成功"，但结果没人收）。
+
+    🔴 为什么要读 `target` 而不是 `execution`（2026-11-11 实测；这是每晚假红的根因）：
+      `~/.dsh/storages/schedule.json` 实测结构（22 条任务，2026-11-11）：
+        · 顶层 = `['unit', 'global', 'tables']`；`tables.tasks` 是 **dict**（id → 任务对象）；
+        · 任务对象键 = `{record, target, status, lastDelivery, deliveryHistory, [sessionId]}`
+          （`involvedSessionIds` / `updatedAt` 少数条目才有）；
+        · `record` 的键 = `{id, kind, title, prompt, expression, timeZone, scheduledAt}`
+          （`at` 类只有 `{id, kind, title, prompt, scheduledAt}`）；
+        · **`execution` 字段在整个文件里都不存在**（顶层 / `record` 都没有）
+          ⇒ 旧判据 `t.get("execution")` 恒为 `None` ⇒ ④c 每晚判红（两条夜间卡实测 `execution=None`）。
+        · 投递模式在**外层** `target.kind`：两张夜间卡 = `{"kind":"new","create":{"cwd":"E:\\A-data"}}`
+          （每次新开会话）；本提醒这类卡 = `{"kind":"session","sessionId":"session-…"}`。
+
+    ⚠️ **兼容旧 schema**：任务里仍有 `execution` 时照认（`execution == "new_session"` 算绿）——
+    旧版 DSH / 回滚形态下判据不会凭空失明，也不会凭空变红。
+    ⚠️ **不判 `create.cwd`**：`kind=new` 且未给 cwd 时 DSH 取哪个工作目录**未查证**（不猜）；
+    cwd 只作为证据随 `④` 的 `info.dsh_tasks` 打出，**不当判据** —— 加护栏必须先有实测依据。
+    """
+    tg = task.get("_target")
+    if isinstance(tg, dict) and str(tg.get("kind") or ""):
+        kind = str(tg.get("kind"))
+        if kind == "new":
+            cr = tg.get("create") if isinstance(tg.get("create"), dict) else {}
+            cwd = cr.get("cwd")
+            return ("new_session",
+                    ("target.kind=new（cwd=%s）" % cwd) if cwd else "target.kind=new（cwd 未指定）")
+        if kind == "session":
+            return "session", "target.kind=session（写死投回会话 %s）" % (tg.get("sessionId") or "?")
+        return "unknown", "target.kind=%r 未识别（DSH schema 变更？）" % kind
+    if task.get("execution") is not None:
+        ex = str(task.get("execution"))
+        if ex == "new_session":
+            return "new_session", "旧 schema execution=new_session"
+        return "session", "旧 schema execution=%s" % ex
+    return "unknown", "`record.target` 与 `execution` **都不存在**（DSH schema 变更？）"
 
 
 def deprecated_cmds_in_prompt(text: str) -> list[str]:
@@ -1572,6 +1628,37 @@ def find_healing_round(slot, rounds, decl: dict | None):
     return None, tried
 
 
+def ledger_interrupt_evidence(slot, rounds, decl: dict | None):
+    """槽位**没有终态**时，用**落盘台账**证明它是"触发后中断"而不是"从未触发"（纯函数）。
+
+    ⚠️ 背景（2026-11-11 23:32 回退事故，`DEF-20261111-24`）：`classify_due_slot` 第 ⑤ 条拿
+    `state.lastScheduledAt` 当「认领证据」，可这个字段**易变** —— 下一轮成功（今天 22:40）立刻把它
+    推到新槽位，事故槽位（11-10 22:40）就丢掉唯一证据 ⇒ 被误判成「未触发」⇒ 只对
+    `kind == "interrupted"` 生效的「已自愈（留痕）」出口**永不执行**（17:00 绿、23:32 红）。
+
+    这里改用**台账**（`mech_rounds`，落盘、只增不改）当持久证据，条件与自愈出口同源：
+      ① 该轮次**严格晚于槽位**；② `exit_code == 0`；③ `round_covers(...)` 命中；
+      ④ **起跑日严格晚于业务日**（= 隔天回补）—— 当日常规轮不可能这样起跑。
+    三个覆盖判据一个字没改（复用 `find_healing_round`），只是把**归因证据**从易变字段换成落盘台账。
+
+    返回 `(True, 人读证据)` / `(False, "")`。未登记任务（`decl is None`）一律 False；
+    同日跑成功、窗口不覆盖 ⇒ 也 False（仍按「未触发」判红，自检 ⑫ak/⑫al 钉住）。
+    """
+    day = slot_business_day(slot, decl)
+    if day is None:
+        return False, ""
+    rnd, _tried = find_healing_round(slot, rounds, decl)
+    if rnd is None:
+        return False, ""
+    st = rnd.get("started")
+    if st is None or st.date() <= day:
+        return False, ""
+    return True, ("留痕：%s 起跑的 rc=0 轮次覆盖业务日 %s（%s）"
+                  "⇒ 该业务日的常规槽位没有正常收尾（隔天回补是中断的持久证据）"
+                  % (st.strftime("%Y-%m-%d %H:%M"), day.isoformat(),
+                     round_covers(day, rnd)[1]))
+
+
 def killed_by_hint(slot, state_row: dict | None, restarts=None) -> str:
     """「触发后中断」的**被杀原因**（只报有据的；无据就明说"无显式原因"）。
 
@@ -1593,11 +1680,96 @@ def killed_by_hint(slot, state_row: dict | None, restarts=None) -> str:
     return "无显式中断原因（进程树被杀/引擎重启；看 `scheduler.log` 与 runs_started.jsonl）"
 
 
+#: ⑫ 的创建下界缓存（一个进程只查一次 git；自检不查）。
+_TASK_CREATED_CACHE: dict = {}
+
+
+def task_created_at(tid: str, tasks: dict | None = None,
+                    tasks_file=None, timeout: int = 20):
+    """任务**首次存在**的时刻 → ⑫ 的「创建下界」；取不到 ⇒ `None`（= 不可判定，**不是**"很早就有了"）。
+
+    🔴 为什么要它（2026-11-11 实测，假红根治）：`crypto-meta-fresh`（cron `10 4 * * 0` = 周日 04:10）
+    是 **2026-11-11 15:08** 才登记进 `apps\\dsh_data_daily\\tasks.json` 的（`git log -S` 只有
+    `fdcbdf0 2026-11-11 15:08:31` 一条），首次到期 = 11-15。而 ⑫ 只按 cron 算"窗口内本该有几次运行"
+    ⇒ 把 **11-08 的周日槽位**算成欠账 ⇒ 报「`enabled` 但从未运行」（任务在槽位之后才诞生，
+    从来没欠过那一槽）。判「从未运行」前必须能证明"窗口内**确有** ≥1 个到期槽位"。
+
+    证据优先级（**只用作下界**）：
+      ① 任务定义里的 `createdAt` / `addedAt`（ISO 8601 字符串，或 epoch 毫秒）—— 插件将来可加；
+      ② `git log --reverse -S "<id>" -- apps\\dsh_data_daily\\tasks.json` 的**首条**提交时间
+        （= 该 id 被引入这个文件的那次提交；提交时间晚于写入时刻，偏保守=偏不误红）；
+      ③ 都没有 ⇒ `None`。
+
+    ⚠️ **不用** `state.json` 的 `lastScheduledAt`：它 = "引擎首次见到 / 上次认领槽位"，引擎重启或
+    状态重建会把它刷到"现在"（实测 `crypto-meta-fresh` 那条 = 11-11 16:49，而真实注册是 15:08）
+    ⇒ 拿它当创建下界会让**真·从未运行**被判绿（那是放宽，禁止）。
+    ⚠️ 取不到时的行为 = **保持判红**（fail-closed），只是判词写"创建时间不可判定"。
+    """
+    if tid in _TASK_CREATED_CACHE:
+        return _TASK_CREATED_CACHE[tid]
+    val = None
+    # ① 定义里的显式字段（最可信，且与 git 无关）
+    t = (tasks or {}).get(tid) or {}
+    for key in ("createdAt", "addedAt"):
+        raw = t.get(key)
+        if raw in (None, ""):
+            continue
+        try:
+            if isinstance(raw, (int, float)) or str(raw).isdigit():
+                val = _ms_to_dt(int(raw))
+            else:
+                val = _parse_iso_local(str(raw))
+        except Exception:                                            # noqa: BLE001
+            val = None
+        if val is not None:
+            break
+    # ② git 首次引入该 id 的提交时间
+    if val is None:
+        p = pathlib.Path(tasks_file or SCHED_TASKS_JSON)
+        try:
+            rel = p.resolve().relative_to(ROOT.resolve()).as_posix()
+        except Exception:                                            # noqa: BLE001
+            rel = None
+        if rel:
+            try:
+                r = subprocess.run(
+                    ["git", "-C", str(ROOT), "log", "--reverse", "--format=%cI",
+                     "-S", tid, "--", rel],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=timeout)
+                lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+                if r.returncode == 0 and lines:
+                    val = _parse_iso_local(lines[0])
+            except Exception:                                        # noqa: BLE001
+                val = None          # git 不可用/超时 ⇒ 不可判定（保持判红）
+    _TASK_CREATED_CACHE[tid] = val
+    return val
+
+
+def _parse_iso_local(s: str):
+    """ISO 8601 字符串 → 本地 aware datetime（解析不了 ⇒ None，不抛）。"""
+    from datetime import datetime as _dt                              # noqa: PLC0415
+    txt = str(s or "").strip()
+    if not txt:
+        return None
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    try:
+        d = _dt.fromisoformat(txt)
+    except Exception:                                                # noqa: BLE001
+        return None
+    if d.tzinfo is not None:
+        d = d.astimezone()                                           # 转本机时区（与会话/调度器同口径）
+        d = d.replace(tzinfo=None)
+    return d
+
+
 def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
                          mech_dir=None, fire_rcs: dict | None = None,
                          sched_state: dict | None = None, starts: dict | None = None,
                          runs: dict | None = None, mech_rounds: dict | None = None,
-                         restarts: list | None = None) -> tuple[list[str], dict]:
+                         restarts: list | None = None,
+                         created_at: dict | None = None) -> tuple[list[str], dict]:
     """⑫ 的判据本体（**纯函数**：只吃内存里的数据，不读盘；自检直接喂夹具）。
 
     返回 (fails, info)。判红条件（两类分开报，**都判红**）：
@@ -1611,6 +1783,9 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
     还有 **2026-11-11 新增**的「**已自愈（留痕）**」—— 中断槽位**之后**存在一次 rc=0 且
     **台账自己声明覆盖同一业务日**的轮次（见 `HEAL_DECL` / `find_healing_round`）。
     已自愈的槽位**仍然出现在** `interrupted` 列表里（"已自愈"≠"没发生过"），只是不再计入 fails。
+    🆕 **创建下界**（2026-11-11）：`created_at[tid]` 之前到期的槽位**不算欠账** —— 任务诞生前
+    不该有流水。它只**减少**欠账；`created_at` 里没有该任务（含"取不到创建时间"）⇒ 不过滤，
+    「从未运行」照旧判红（fail-closed）。
 
     参数（后几个为 2026-11-11 新增，全部可选 ⇒ 老夹具行为不变）：
       `sched_state` = `state.json` 的 `tasks` 段（`sched_state()` 的返回值里的 "tasks"）；
@@ -1652,11 +1827,42 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
             fails.append("⑫ %s：cron `%s` 解析失败（%s）—— 解析不了就算不过（fail-closed）"
                          % (tid, expr, str(e)[:120]))
             continue
-        due = [dt for dt in due_all if dt >= t_since]
+        due_after_since = [dt for dt in due_all if dt >= t_since]
+        # 🔴 创建下界（2026-11-11，见 `task_created_at` 的 docstring）：任务**诞生之前**的槽位
+        #    不算欠账 —— 但只许用它**减少**欠账；取不到创建时间 ⇒ 不过滤（fail-closed 保持原判）。
+        created = (created_at or {}).get(tid)
+        _by_created = ([dt for dt in due_after_since if dt < created]
+                       if created is not None else [])
+        due = ([dt for dt in due_after_since if dt >= created]
+               if created is not None else list(due_after_since))
+        if due:
+            due_why = ""
+        elif not due_all:
+            due_why = "窗口内本来没有该 cron 槽位（周语义/月语义）"
+        elif _by_created:
+            due_why = ("任务创建于 %s，晚于窗口内全部 %d 个槽位（最近一个 %s）"
+                       % (created.strftime("%Y-%m-%d %H:%M"), len(_by_created),
+                          _by_created[-1].strftime("%Y-%m-%d %H:%M")))
+        else:
+            due_why = ("窗口内槽位全部早于逐任务下界 %s"
+                       % t_since.strftime("%Y-%m-%d %H:%M"))
+        created_s = created.strftime("%Y-%m-%d %H:%M") if created is not None else None
         ph = task_phase(t)
         led = mech_ledger_count(ph, mech_dir)
         if not got:
+            if not due:
+                # 🆕 2026-11-11：零流水 **且窗口内没有到期槽位** ⇒ 「从未运行」不成立（不红也不是绿）
+                rows.append({"task": tid, "cron": expr, "due": 0, "fired": 0,
+                             "ledgers": led, "missing": [], "never": False,
+                             "interrupted": [], "untriggered": [], "in_flight": [],
+                             "recovered": [], "created": created_s, "due_why": due_why})
+                notes.append("⋯ %s：`enabled` 但窗口内 **0 个到期槽位**（%s）—— "
+                             "不适用「从未运行」判据（到期后仍零流水才会在 ⑫k 判红）"
+                             % (tid, due_why))
+                continue
             # 从没落过终态：先看有没有"起跑过但被中断"的证据（否则报"从未运行"会掩盖真因）
+            _created_tail = ("" if created is not None else
+                             "；⚠️ 创建时间不可判定（`createdAt`/git 均取不到）⇒ 按 fail-closed 仍判红")
             interrupted_never = []
             for dt in due:
                 kind, detail = classify_due_slot(dt, [], st_row, open_rows, now)
@@ -1668,19 +1874,24 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
                              "interrupted": [dt.strftime("%Y-%m-%d %H:%M")
                                              for dt, _ in interrupted_never],
                              "untriggered": [], "in_flight": [], "recovered": [],
+                             "created": created_s, "due_why": due_why,
                              "interrupted_detail": [d for _, d in interrupted_never]})
                 fails.append("⑫ %s：**触发后中断**（`runs.jsonl` 零终态；%s）—— "
                              "任务起跑过但被中断，从未成功完成过一次；先看 `scheduler.log`、"
-                             "`runs_started.jsonl` 与进程树被杀记录"
+                             "`runs_started.jsonl` 与进程树被杀记录%s"
                              % (tid, "、".join(dt.strftime("%Y-%m-%d %H:%M")
-                                              for dt, _ in interrupted_never[:5])))
+                                              for dt, _ in interrupted_never[:5]),
+                                _created_tail))
             else:
                 rows.append({"task": tid, "cron": expr, "due": len(due), "fired": 0,
                              "ledgers": led, "missing": [], "never": True,
                              "interrupted": [], "untriggered": [], "in_flight": [],
-                             "recovered": []})
-                fails.append("⑫ %s：`enabled` 但**从未运行**（`runs.jsonl` 里零记录）—— "
-                             "任务挂了却一次都没跑，等于没挂" % tid)
+                             "recovered": [], "created": created_s, "due_why": due_why})
+                fails.append("⑫ %s：`enabled` 但**从未运行**（`runs.jsonl` 里零记录；窗口内 "
+                             "%d 个到期槽位 %s~%s）—— 任务挂了却一次都没跑，等于没挂%s"
+                             % (tid, len(due),
+                                due[0].strftime("%Y-%m-%d %H:%M"),
+                                due[-1].strftime("%Y-%m-%d %H:%M"), _created_tail))
             continue
         missing, in_flight, interrupted, recovered = [], [], [], []
         healed: list = []                 # 已自愈（留痕）的槽位时刻
@@ -1741,6 +1952,19 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
                 if detail:
                     in_flight_detail.append("%s（%s）" % (dt.strftime("%Y-%m-%d %H:%M"), detail))
                 continue
+            # 2026-11-11（`DEF-20261111-24`）：「未触发 vs 触发后中断」的归因证据必须**持久**。
+            # 上面 `classify_due_slot` 的认领证据是 `state.lastScheduledAt` —— 它会被**下一轮成功**
+            # 顶到新槽位（今天 22:40 就发生过）⇒ 历史中断槽位退化成"未触发"、自愈出口失效。
+            # 这里对 `HEAL_DECL` 登记任务改看**落盘台账**：隔天 rc=0 补跑轮覆盖该业务日
+            # ⇒ 该业务日的常规槽位没有正常收尾 ⇒ 判「触发后中断」并走同一条自愈出口。
+            # ⚠️ 不扩白名单、不改三条覆盖判据；同日成功/窗口不覆盖 ⇒ 仍判「未触发」（⑫ak/⑫al 钉住）。
+            _ev, _why_ev = ledger_interrupt_evidence(
+                dt, (mech_rounds or {}).get(tid) or [], HEAL_DECL.get(tid))
+            if _ev:
+                interrupted.append(dt)
+                interrupted_detail[dt] = _why_ev
+                _try_heal(dt, _why_ev)
+                continue
             missing.append(dt)
         unresolved = [dt for dt in interrupted if dt not in healed]
         # `rc` 旁证：该任务在窗口内的触发**退出码**（"触发 ≠ 跑成"，见 `sched_fire_rcs`）
@@ -1761,7 +1985,11 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
                                                 for dt in unresolved],
                      "recovered": [dt.strftime("%Y-%m-%d %H:%M") for dt in recovered],
                      "in_flight": [dt.strftime("%Y-%m-%d %H:%M") for dt in in_flight],
-                     "rcs": rcs, "never": False})
+                     "rcs": rcs, "never": False,
+                     "created": created_s, "due_why": due_why})
+        if not due:
+            notes.append("⋯ %s：窗口内 **0 个到期槽位**（%s）—— 本轮无欠账可判（不是绿也不是红）"
+                         % (tid, due_why))
         if recovered:
             notes.append("✓ %s：%d 个槽位**触发后中断但补跑成功**（%s）—— 数据已补上；"
                          "中断本身仍见 `runs.jsonl` 的 interrupted 行"
@@ -2432,6 +2660,123 @@ def self_test() -> int:
        find_healing_round(_slot, _heal_bad["research"], HEAL_DECL["research"])[0] is None
        and find_healing_round(_slot, _heal_ok["research"], HEAL_DECL["research"])[0] is not None)
 
+    # ── ⑫ai~⑫al **中断归因证据必须持久**（2026-11-11 23:32 回退事故，DEF-20261111-24）──────
+    #    真实形态：17:00 仍判 `interrupted + healed`；同日 22:40 那轮成功收尾把
+    #    `state.lastScheduledAt` 推到新槽位 ⇒ 11-10 22:40 丢掉唯一"认领"证据 ⇒ 回退成「未触发」、
+    #    `healed=[]`，而台账 `机械_research_20261111-025109.json` 一直躺在盘上（day=20261110、rc=0）。
+    _st_advanced = {"research": {"lastScheduledAt": _dt11(2026, 11, 11, 22, 40),
+                                 "lastRun": {"status": "success",
+                                             "at": _dt11(2026, 11, 11, 22, 55)}}}
+    _runs_today = {"research": _runs_old["research"] + [
+        {"startedAt": _dt11(2026, 11, 11, 22, 40), "endedAt": _dt11(2026, 11, 11, 22, 55),
+         "status": "success", "runId": "today-ok"}]}
+    _after_late = _dt11(2026, 11, 11, 23, 32)
+    _f35, _i35 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
+                                      _after_late, mech_dir=_nodir, sched_state=_st_advanced,
+                                      runs=_runs_today, mech_rounds=_heal_ok)
+    ck("⑫ai **认领证据被后续成功轮顶掉**（lastScheduledAt 已到新槽位）⇒ 仍按落盘台账判"
+       "「触发后中断」：healed 非空、unresolved 与 missing 为空 —— 回归 2026-11-11 23:32 回退",
+       _f35 == [] and _i35["rows"][0]["interrupted"] == ["2026-11-10 22:40"]
+       and len(_i35["rows"][0]["healed"]) == 1
+       and _i35["rows"][0]["unresolved_interrupted"] == []
+       and _i35["rows"][0]["missing"] == [])
+    _f36, _i36 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
+                                      _after_late, mech_dir=_nodir, sched_state=_st_advanced,
+                                      runs=_runs_today, mech_rounds=_heal_bad)
+    ck("⑫aj 落盘台账**不覆盖**该业务日 ⇒ 不许凭它改判「触发后中断」：仍是「未触发」判红、"
+       "healed 与 interrupted 都为空（持久证据只补归因，不补覆盖）",
+       bool(_f36) and any("未触发" in f for f in _f36)
+       and not any("触发后中断" in f for f in _f36)
+       and _i36["rows"][0]["healed"] == [] and _i36["rows"][0]["interrupted"] == []
+       and _i36["rows"][0]["missing"] == ["2026-11-10 22:40"])
+    _heal_sameday = {"research": [{
+        "path": _HEAL_LEDGER_023134, "started": _dt11(2026, 11, 10, 23, 30),
+        "day": "20261110", "exit_code": 0, "verdict": "PASS",
+        "windows": [(_d11(2026, 11, 5), _d11(2026, 11, 11))], "catchup": True}]}
+    _f37, _i37 = judge_slot_freshness(_rsch, _fir_old, _d11(2026, 11, 4), _d11(2026, 11, 10),
+                                      _after_late, mech_dir=_nodir, sched_state=_st_advanced,
+                                      runs=_runs_today, mech_rounds=_heal_sameday)
+    ck("⑫ak **同日起跑的成功轮**不算中断证据（必须是隔天回补）⇒ 仍判「未触发」、healed 为空"
+       "（防把同日常规轮跑成功当认领证据 = 放宽）",
+       bool(_f37) and any("未触发" in f for f in _f37)
+       and _i37["rows"][0]["healed"] == [])
+    ck("⑫al **白名单闸**：`ledger_interrupt_evidence` 对未登记任务（`decl=None`）必须 False，"
+       "对隔天覆盖轮必须 True（⑫ai 的绿不许来自所有任务都能自愈）",
+       ledger_interrupt_evidence(_slot, _heal_ok["research"], None)[0] is False
+       and ledger_interrupt_evidence(_slot, _heal_ok["research"],
+                                     HEAL_DECL["research"])[0] is True
+       and ledger_interrupt_evidence(_slot, _heal_sameday["research"],
+                                     HEAL_DECL["research"])[0] is False)
+
+    # ── ④c **投递模式**读哪层（2026-11-11，DEF-20261111-08；旧判据读 `execution` 恒 None）────
+    _t_new = {"title": "x", "_target": {"kind": "new", "create": {"cwd": "E:\\A-data"}}}
+    ck("④c-1 新 schema `target.kind=new` ⇒ 判 `new_session`（绿），why 带 cwd 证据",
+       delivery_mode(_t_new)[0] == "new_session" and "E:\\A-data" in delivery_mode(_t_new)[1])
+    _t_sess = {"title": "x", "_target": {"kind": "session", "sessionId": "s-1"}}
+    ck("④c-2 新 schema `target.kind=session` ⇒ 判 `session`（写死投回旧会话 = 静默退化）",
+       delivery_mode(_t_sess)[0] == "session" and "s-1" in delivery_mode(_t_sess)[1])
+    ck("④c-3 旧 schema `execution=new_session` ⇒ 仍判绿（兼容回滚/旧版 DSH 形态）",
+       delivery_mode({"title": "x", "execution": "new_session"})[0] == "new_session")
+    ck("④c-4 旧 schema `execution=current` ⇒ 判 `session`（旧判据的告警不许消失）",
+       delivery_mode({"title": "x", "execution": "current"})[0] == "session")
+    ck("④c-5 `target` 与 `execution` **都没有** ⇒ `unknown`，判词点「schema 变更」"
+       "（不再拿 `execution=None` 当唯一理由）",
+       delivery_mode({"title": "x"})[0] == "unknown"
+       and "schema" in delivery_mode({"title": "x"})[1])
+    ck("④c-6 `target.kind` 未识别（将来新增枚举）⇒ `unknown`（fail-closed，不猜）",
+       delivery_mode({"title": "x", "_target": {"kind": "frobnicate"}})[0] == "unknown")
+    _t_nocwd = {"title": "x", "_target": {"kind": "new"}}
+    ck("④c-7 `target.kind=new` 但**不给 cwd** ⇒ 仍判绿、why 明说「cwd 未指定」"
+       "（cwd 只作证据：DSH 默认值未查证，不拿它当判据）",
+       delivery_mode(_t_nocwd)[0] == "new_session"
+       and "cwd 未指定" in delivery_mode(_t_nocwd)[1])
+
+    # ── ⑫ **创建下界**（2026-11-11，DEF-20261111-09）────────────────────────────────
+    # 夹具与 `crypto-meta-fresh` 同构：周日 04:10 的周任务；窗口 11-04~11-11 内**唯一**槽位
+    # 是 11-08 04:10，而该任务 11-11 15:08 才登记 ⇒ 旧判据把 11-08 当欠账（每晚假红）。
+    _wk = {"crypto-meta-fresh": {"id": "crypto-meta-fresh", "enabled": True,
+                                 "schedule": {"kind": "cron", "expr": "10 4 * * 0"}}}
+    _wk_now = _dt11(2026, 11, 11, 12, 0)
+    _f35, _i35 = judge_slot_freshness(
+        _wk, {}, _d11(2026, 11, 4), _d11(2026, 11, 11), _wk_now, mech_dir=_nodir,
+        created_at={"crypto-meta-fresh": _dt11(2026, 11, 11, 15, 8)})
+    ck("⑫ac **创建晚于全部槽位 + 零流水 ⇒ 不判红**（任务诞生前不该有流水）；"
+       "且 due=0 / `due_why` 点明创建时间与槽位（不是静默通过）",
+       _f35 == [] and _i35["rows"][0]["due"] == 0 and not _i35["rows"][0]["never"]
+       and "任务创建于" in (_i35["rows"][0].get("due_why") or "")
+       and _i35["rows"][0].get("created") == "2026-11-11 15:08")
+    _f36, _i36 = judge_slot_freshness(
+        _wk, {}, _d11(2026, 11, 4), _d11(2026, 11, 11), _wk_now, mech_dir=_nodir,
+        created_at={"crypto-meta-fresh": _dt11(2026, 11, 1, 0, 0)})
+    ck("⑫ad **创建早于槽位 + 零流水 ⇒ 仍判红「从未运行」**（⑫k 语义不放宽；窗口内 1 个槽位）",
+       bool(_f36) and any("从未运行" in f for f in _f36)
+       and _i36["rows"][0]["never"] is True and _i36["rows"][0]["due"] == 1)
+    _f37, _i37 = judge_slot_freshness(
+        _wk, {}, _d11(2026, 11, 4), _d11(2026, 11, 11), _wk_now, mech_dir=_nodir)
+    ck("⑫ae **取不到创建时间 ⇒ 不过滤、仍判红**（fail-closed；判词注明「创建时间不可判定」）",
+       bool(_f37) and any("从未运行" in f for f in _f37)
+       and any("创建时间不可判定" in f for f in _f37))
+    _f38, _i38 = judge_slot_freshness(
+        _wk, {}, _d11(2026, 11, 5), _d11(2026, 11, 7), _wk_now, mech_dir=_nodir)
+    ck("⑫af 窗口内**本来就没有**该类槽位（周四~周六无周日）⇒ 不判「从未运行」，due_why 点周语义",
+       _f38 == [] and _i38["rows"][0]["due"] == 0
+       and "本来没有" in (_i38["rows"][0].get("due_why") or ""))
+    _f39, _i39 = judge_slot_freshness(
+        _wk, {"crypto-meta-fresh": [_dt11(2026, 10, 4, 4, 10)]},
+        _d11(2026, 11, 5), _d11(2026, 11, 7), _wk_now, mech_dir=_nodir)
+    ck("⑫ag 有流水 + 窗口内 0 个到期槽位 ⇒ 无欠账（不红）；行里带 due_why（人读能解释）",
+       _f39 == [] and _i39["rows"][0]["due"] == 0
+       and (_i39["rows"][0].get("due_why") or "") != "")
+    ck("⑫ah `task_created_at` 认 `createdAt`（ISO / epoch-ms）与 `addedAt`；"
+       "取不到 ⇒ None（None ≠ 很久以前 ⇒ judge 侧不过滤、保持判红）",
+       task_created_at("t1", tasks={"t1": {"createdAt": "2026-11-11T15:08:31+08:00"}})
+       == _dt11(2026, 11, 11, 15, 8, 31)
+       and task_created_at("t2", tasks={"t2": {"createdAt": 1794386989395}})
+       == _dt11(2026, 11, 11, 16, 49, 49, 395000)
+       and task_created_at("t3", tasks={"t3": {"addedAt": "2026-11-10T08:00:00Z"}})
+       == _dt11(2026, 11, 10, 16, 0, 0)
+       and task_created_at("t4", tasks={"t4": {}}) is None)
+
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1
 
@@ -2483,9 +2828,19 @@ def main() -> int:
     if SCHED.exists():
         try:
             doc = json.loads(SCHED.read_text(encoding="utf-8"))
-            _old = [v.get("record", {}) for v in (doc.get("tables", {}).get("tasks", {}) or {}).values()]
-            for t in _old:
-                t["_source"] = "dsh-schedule"
+            # 🔴 2026-11-11：**不能只摊平 `record`** —— 投递模式（`target`）在**外层**任务对象上，
+            #    只取 record 会把它丢掉 ⇒ ④c 读不到任何模式信息（旧版就是这么每晚假红的，见
+            #    `delivery_mode` 的 docstring）。这里把 `target` / 调度器 id 一起带下去。
+            _old = []
+            for _tid, v in (doc.get("tables", {}).get("tasks", {}) or {}).items():
+                _rec = dict(v.get("record") or {})
+                _rec["_source"] = "dsh-schedule"
+                _rec["_sched_id"] = _tid
+                if isinstance(v.get("target"), dict):
+                    _rec["_target"] = dict(v.get("target") or {})
+                if v.get("execution") is not None:      # 旧 schema 兼容（`delivery_mode` 第二顺位）
+                    _rec.setdefault("execution", v.get("execution"))
+                _old.append(_rec)
             tasks += _old
             _src_notes.append("DSH schedule %d 个" % len(_old))
         except Exception as e:  # noqa: BLE001
@@ -2549,18 +2904,30 @@ def main() -> int:
         # ④c **夜间不阻塞判据**（老板 2026-10-26 令；2026-10-30 扩到两种载体）
         #    要求：夜间任务必须带「半夜禁问 + 待拍板清单」两个词。
         #    为什么：03:00/02:10 的任务**不可能**等到人回话；旧口径"红线必须真问"在这里等于静默死锁。
-        #    🔄 2026-10-30 老板令：**两张夜间任务从任务板卡搬回 DSH schedule**（`execution=new_session`）
+        #    🔄 2026-10-30 老板令：**两张夜间任务从任务板卡搬回 DSH schedule**（每次到点**新开会话**）
         #      ⇒ `schedule.json` 的记录**没有 tags**，口径改由 `prompt` 正本承载 ⇒ 判据按载体分流：
         #        看板卡查 tags 的 `promptPrefix` · DSH schedule 查 `prompt` 正文。
         #      只查一边的后果不对称但都坏：查 tags 对新载体恒红（假红），只查出错的载体则假绿。
-        #      同时按老板同日要求核 `execution == "new_session"`（搬过去却还回旧会话跑 = 静默退化）。
+        #      同时按老板同日要求核「每次新开会话」（搬过去却写死投回旧会话 = 静默退化）。
+        #    🔴 2026-11-11 修：旧实现读 `record.execution`，而该字段在现行 schema 里**根本不存在**
+        #      （实测 22 条任务、顶层与 record 都没有）⇒ ④c 每晚假红。正确字段是**外层**
+        #      `target.kind`（`new` / `session`）；判读逻辑收进纯函数 `delivery_mode()`（可自检）。
         for t in tasks:
             if not str(t.get("title") or "").startswith(NIGHT_CARDS):
                 continue
+            _mode, _why = delivery_mode(t)
+            info.setdefault("night_cards", []).append({
+                "title": t.get("title"), "source": t.get("_source"),
+                "sched_id": t.get("_sched_id"), "mode": _mode, "why": _why})
             if t.get("_source") == "dsh-schedule":
-                if str(t.get("execution") or "") != "new_session":
-                    fails.append("④c 「%s」execution=%s（老板 2026-10-30 令：夜间任务必须 `new_session`）"
-                                 % (t.get("title"), t.get("execution")))
+                if _mode == "session":
+                    fails.append("④c 「%s」投递模式 = **写死会话**（%s；老板 2026-10-30 令："
+                                 "夜间任务必须每次到点**新开会话**，投回旧会话 = 静默退化）"
+                                 % (t.get("title"), _why))
+                elif _mode != "new_session":
+                    fails.append("④c 「%s」**无法判定投递模式**（%s；老板 2026-10-30 令："
+                                 "夜间任务必须每次到点**新开会话**）—— schema 变了就先修判据，"
+                                 "不许当通过" % (t.get("title"), _why))
                 if not night_prompt_ok(t.get("prompt") or ""):
                     fails.append("④c 「%s」prompt 缺「禁止 ask_user_question」或「待拍板清单」"
                                  "（半夜会等人回话 = 死锁）" % t.get("title"))
@@ -3023,11 +3390,27 @@ def main() -> int:
             except Exception:                                    # noqa: BLE001
                 _sf_rounds[_tid_d] = []
         _sf_restarts = sched_engine_restarts()
+        # 🆕 2026-11-11（DEF-20261111-09）：**创建下界** —— 只给「enabled + cron + 窗口内零流水」
+        #    的任务查（有流水的用不到；查 git 也不便宜）。取不到 ⇒ 字典里没有该任务 ⇒
+        #    judge 侧**不过滤**（「从未运行」照旧判红，fail-closed）。
+        _sf_created = {}
+        for _tid_c, _t_c in (_sf_tasks or {}).items():
+            _sch_c = (_t_c or {}).get("schedule") or {}
+            if _sch_c.get("kind") != "cron" or not (_t_c or {}).get("enabled"):
+                continue
+            if (_sf_runs or {}).get(_tid_c):
+                continue
+            try:
+                _c_at = task_created_at(_tid_c, tasks=_sf_tasks)
+            except Exception:                                    # noqa: BLE001
+                _c_at = None
+            if _c_at is not None:
+                _sf_created[_tid_c] = _c_at
         _sf_fails, _sf_info = judge_slot_freshness(
             _sf_tasks, _sf_fires, _sf_start, _sf_d.today(), _sf_now,
             mech_dir=MECH_LEDGER_DIR, fire_rcs=sched_fire_rcs(),
             sched_state=_sf_state.get("tasks") or {}, starts=_sf_starts, runs=_sf_runs,
-            mech_rounds=_sf_rounds, restarts=_sf_restarts)
+            mech_rounds=_sf_rounds, restarts=_sf_restarts, created_at=_sf_created)
     except Exception as _e:                                    # noqa: BLE001
         # fail-closed：算不出来**不许算过**（判据自己坏了也要看得见）
         _sf_fails = ["⑫ 槽位新鲜度**无法计算**（%s: %s）—— 判据没跑就不能算通过"
@@ -3050,6 +3433,11 @@ def main() -> int:
         print("  ④ DSH 任务 %d 个：" % len(tasks))
         for t in info["dsh_tasks"]:
             print("     - %s｜cron `%s`｜%s｜下次 %s" % (t["title"], t["expr"], t["tz"], t["next"]))
+        # ④c 的**通过证据**也要可见（2026-11-11）：判据从 `execution` 改读 `target.kind` 后，
+        # 人读视图必须能看出"绿是因为判对了字段"，而不是又静默失明（免得下次 schema 变了没人发现）。
+        for _nc in (info.get("night_cards") or []):
+            print("  ④c 夜间投递模式：%s = **%s**（%s）"
+                  % (_nc.get("title"), _nc.get("mode"), _nc.get("why")))
         print("  ⑤ 任务提示引用路径：%s" % ("全部存在" if not ref_missing else "缺 %d" % len(ref_missing)))
         print("  ⑥ 配方步骤覆盖：配方 %d 步 %s；提示未覆盖 %s"
               % (len(steps), "/".join(steps), "无" if not uncovered else "、".join(uncovered)))
@@ -3175,6 +3563,9 @@ def main() -> int:
             _n_miss = len(_sf.get("untriggered") or [])
             _n_int = len(_sf.get("interrupted") or [])
             _n_heal = len(_sf.get("healed") or [])
+            # 🆕 2026-11-11：窗口内**零到期槽位**的任务（新注册/周月语义）—— 不适用，不算绿也不算红
+            _na_rows = [_r for _r in (_sf.get("rows") or [])
+                        if not _r.get("due") and _r.get("due_why")]
             if not _n_miss and not _n_int:
                 _sum = ("全部按时触发" if not _n_heal
                         else "全部按时触发（另有 **%d 个中断已自愈·留痕**）" % _n_heal)
@@ -3182,6 +3573,8 @@ def main() -> int:
                 _sum = "**%d 个未触发 + %d 个触发后中断**" % (_n_miss, _n_int)
                 if _n_heal:
                     _sum += "（另有 %d 个中断**已自愈·留痕**）" % _n_heal
+            if _na_rows:
+                _sum += "；另有 %d 个任务窗口内**无到期槽位**（不适用「从未运行」）" % len(_na_rows)
             print("  ⑫ 槽位新鲜度（近 %s 天，起判 %s，容差 ±%d 分）：%s"
                   % (_sf.get("days"), _sf.get("since"), SLOT_TOLERANCE_MIN, _sum))
             _eng = _sf.get("engine") or {}
@@ -3193,11 +3586,17 @@ def main() -> int:
                          _eng.get("codeVersion") or "—"))
             for _r in (_sf.get("rows") or []):
                 _healed_slots = {h.get("slot") for h in (_r.get("healed") or [])}
-                _mk = "✓" if (not _r.get("missing") and not _r.get("never")
-                              and not _r.get("unresolved_interrupted")) else "✗"
+                if not _r.get("due") and _r.get("due_why"):
+                    _mk = "·"                    # 不适用（窗口内没有到期槽位）
+                else:
+                    _mk = "✓" if (not _r.get("missing") and not _r.get("never")
+                                  and not _r.get("unresolved_interrupted")) else "✗"
                 _bits = []
                 if _r.get("never"):
-                    _bits.append("**enabled 但从未运行**")
+                    _bits.append("**enabled 但从未运行**"
+                                 + ("（窗口内 %d 个槽位）" % _r["due"] if _r.get("due") else ""))
+                if _r.get("due_why"):
+                    _bits.append("窗口内无到期槽位：%s" % _r["due_why"])
                 if _r.get("interrupted"):
                     _bits.append("**触发后中断**：" + "、".join(
                         (_s + ("（已自愈·留痕）" if _s in _healed_slots else ""))
@@ -3212,7 +3611,8 @@ def main() -> int:
                          _r.get("ledgers"),
                          ("｜rc=" + ",".join(str(x) for x in (_r.get("rcs") or [])))
                          if _r.get("rcs") else ""
-                         ) + (("｜" + _why) if _why else ""))
+                         ) + (("｜建于 " + _r["created"]) if _r.get("created") else "")
+                + (("｜" + _why) if _why else ""))
                 # 已自愈条目的**证据行**（槽位/被杀原因/覆盖轮 rc·day·窗口/台账路径）——
                 # 必须打出来：降级为绿的前提是"可复核"，只报"已自愈"三个字等于把证据藏起来。
                 for _h in (_r.get("healed") or []):
