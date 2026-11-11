@@ -327,7 +327,12 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
         add("C5", "无下单失败", False, msg + "（无法判定下单错误）")
         add("C6", "风控事件(仅报告)", False, msg)
         add("C8", "持仓在白名单外", False, msg + "（无法判定持仓是否可平）")
-        return {"ok": False, "checks": out, "state_dir": str(sd), "ledger": str(lp)}
+        # 🔴 `now` 必须带上（2026-11-11 修）：`main()` 三个输出分支都读 `res["now"]`，
+        #    而本行是**台账打不开**时的早退路径 —— 少了它 CLI 会抛 `KeyError: 'now'`，
+        #    也就是"**最该报红的那条路径，一跑就崩**"（判据存在但一跑就崩 ⇒ 等于没有）。
+        #    本机（无实盘 state / 台账打不开）实测就是这个形态；服务器上因台账可开，一直没暴露。
+        return {"ok": False, "checks": out, "state_dir": str(sd), "ledger": str(lp),
+                "now": _iso(now)}
 
     try:
         # C1 心跳：equity 最近两条间隔
