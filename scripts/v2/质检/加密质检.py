@@ -2394,9 +2394,24 @@ def _mark_price_archive_hours(sym: str, month: str, *, raw_root=None,
 
 
 def _hour_ms(ts) -> int:
-    """时间戳 → 所在**整点**的毫秒（UTC；与归档 `open_time` 同一口径）。"""
+    """时间戳 → 所在**整点**的毫秒（UTC；与归档 `open_time` 同一口径）。
+
+    🔴 **2026-11-12 修（C10 归因假阳性，实测 815 行）**：naive `datetime` 一律**当 UTC**
+    （`replace(tzinfo=timezone.utc)` 后取 epoch）；**不许**直接 `naive.timestamp()` ——
+    它按**本机时区**解释（本机 Asia/Shanghai = +8）⇒ 整点整体 **−8h**：
+    `2026-06-29 00:00` 被映射成 `06-28 16:00`，于是在月度归档里"命中"了**别的整点**，
+    把「源侧本来就没有这一格」误报成「待补」。带 tzinfo 的输入照原样 `astimezone(utc)`。
+
+    口径依据（实测，`工作区\\数据运维\\20261112\\_probe_tz_truth.py`）：库内**本来有效**的
+    `funding.mark_price` 与归档 `open` 在 **t 整点**对得上（142/144），在 t−8h 对不上 ⇒
+    `funding_time` 与归档都是 **UTC naive**，正确映射就是 t 本身。
+    """
     if isinstance(ts, str):
         ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    else:
+        ts = ts.astimezone(timezone.utc)
     return int(ts.replace(minute=0, second=0, microsecond=0).timestamp()) * 1000
 
 
@@ -2481,7 +2496,13 @@ def _selftest_c10_attrib_cases() -> list:
     H_OK = datetime(2026, 6, 28, 20, 0)      # 归档里**有**
     H_HOLE = datetime(2026, 6, 29, 8, 0)     # 归档里**没有**（06-29 整天缺那一族）
     H_OLD = datetime(2019, 9, 10, 8, 0)      # floor 之前
-    hrs = {_hour_ms(H_OK)}                   # 该月归档只有这一个整点
+    H_SHIFT = datetime(2026, 6, 29, 4, 0)    # 与 H_OK 差 **8h**：时区一偏就会被错判成"待补"
+    # 🔴 夹具**不调用被测函数**（拿 `_hour_ms(H_OK)` 造夹具 = 自指 ⇒ 时区偏移永远绿，
+    #    这正是 2026-11-12 那 815 行假阳性能活过 183 例自检的原因）。
+    #    下面两个 ms 是 `datetime(…, tzinfo=utc).timestamp()*1000` **独立算出的字面量**。
+    H_OK_MS = 1782676800000                  # 2026-06-28 20:00Z
+    H_SHIFT_MS = 1782705600000               # 2026-06-29 04:00Z（= H_OK + 8h）
+    hrs = {H_OK_MS}                          # 该月归档只有这一个整点
 
     def hours_of(sym, month):
         if (sym, month) == ("A", MONTH):
@@ -2490,7 +2511,8 @@ def _selftest_c10_attrib_cases() -> list:
             raise RuntimeError("归档坏了")
         return None                          # 无归档文件
 
-    rows = [("A", H_OK), ("A", H_HOLE), ("BOOM", H_OK), ("A", H_OLD), ("NOARC", H_OK)]
+    rows = [("A", H_OK), ("A", H_HOLE), ("BOOM", H_OK), ("A", H_OLD), ("NOARC", H_OK),
+            ("A", H_SHIFT)]
     got = mark_price_attribution(rows, hours_of)
     cases = [
         ("C10归因① 归档**有**该整点 ⇒ 待补；归档**没有**该整点 ⇒ 源侧缺（两条分支各自成立）",
@@ -2551,6 +2573,19 @@ def _selftest_c10_attrib_cases() -> list:
     cases.append(("C10归因⑧ 分归因**没有**放宽阈值：全库 1% / 逐符号 90% / 30 行豁免 仍是原值",
                   (MARK_BAD_MAX_RATIO, MARK_SYM_MIN_COVER, MARK_SYM_MIN_ROWS) == (0.01, 0.90, 30),
                   f"{MARK_BAD_MAX_RATIO}/{MARK_SYM_MIN_COVER}/{MARK_SYM_MIN_ROWS}"))
+    # ⑨ 时区钉子（2026-11-12 修的那条）：naive 输入按 **UTC** 解释。
+    #    反证：把 `_hour_ms` 改回 `naive.timestamp()`（本机 TZ=+8 ⇒ 整体 −8h）⇒
+    #    H_SHIFT(06-29 04:00) 被映射到 06-28 20:00（归档里恰好有）⇒ 待补 +1 ⇒ 本条红。
+    got9 = mark_price_attribution([("A", H_SHIFT)], hours_of)
+    cases.append((
+        "C10归因⑨ 整点换算按 **UTC**：`2026-06-29 04:00` 不得被映射成 `06-28 20:00`"
+        "（本机 TZ=+8 时 naive `.timestamp()` 整体 −8h ⇒ 源侧缺误报成待补；实测 815 行受害）",
+        _hour_ms(H_SHIFT) == H_SHIFT_MS
+        and _hour_ms("2026-06-29T04:00:00") == H_SHIFT_MS
+        and _hour_ms(H_OK) == H_OK_MS
+        and got9["pending"] == 0 and got9["source_absent"] == 1,
+        f"hour_ms(04:00)={_hour_ms(H_SHIFT)} want={H_SHIFT_MS}｜"
+        f"str={_hour_ms('2026-06-29T04:00:00')}｜pend={got9['pending']}"))
     return cases
 
 
@@ -6290,11 +6325,20 @@ def _selftest_c16_cases() -> list:
         today = _d16.datetime.now(_d16.timezone.utc).date()
         tr = [f"T{i}USDT" for i in range(N_TR)]
         se = [f"X{i}USDT" for i in range(N_SE)]
+        # 🔴 批量 `INSERT ... SELECT`（**禁 executemany**：DuckLake 上 4320 行 157s vs 批量 0.04s，
+        #    且可能静默不落库 —— 纪律见 `反模式扫描.py` 与 AGENTS「已知陷阱」5）。本处虽只是
+        #    **内存夹具**（`_dd16.connect()`，不碰任何 lake），也照样改成批量写法：判据代码里不留
+        #    "只有内存库才安全"的形态，免得被拷进写路径。改前 2 处 executemany 曾被
+        #    「反模式扫描」判红（2026-11-12 夜，n_hits 20 / n_registered 18 ⇒ 这 2 处未登记）。
         if no_status_col:
-            c.executemany("INSERT INTO symbol_meta VALUES (?, NULL)", [(s,) for s in tr + se])
+            st = ",".join(f"('{s}')" for s in tr + se)
+            c.execute(f"INSERT INTO symbol_meta SELECT s.sym, CAST(NULL AS TIMESTAMP) "
+                      f"FROM (VALUES {st}) s(sym)")
         else:
-            c.executemany("INSERT INTO symbol_meta VALUES (?, NULL, ?)",
-                          [(s, "TRADING") for s in tr] + [(s, "SETTLING") for s in se])
+            st = ",".join([f"('{s}','TRADING')" for s in tr]
+                          + [f"('{s}','SETTLING')" for s in se])
+            c.execute(f"INSERT INTO symbol_meta SELECT s.sym, CAST(NULL AS TIMESTAMP), s.st "
+                      f"FROM (VALUES {st}) s(sym, st)")
         days = [today - _d16.timedelta(days=i) for i in range(1, N_DAYS + 1)]
         have = tr + (se if settle_has_data else [])
         st = ",".join(f"('{s}')" for s in have)
