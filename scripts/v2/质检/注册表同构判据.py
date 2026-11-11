@@ -236,9 +236,13 @@ SOURCES: list[dict] = [
          role="path_const", bind="biz", expect="catalog", discover="D1", why="业务层 attach 常量"),
     dict(rel="scripts/md_tools/src/main.rs", symbol="DUCKLAKE_DATA", kind="path_const",
          role="path_const", bind="biz", expect="data", discover="D1", why="业务层 data 常量"),
-    dict(rel="scripts/md_tools/src/ind.rs", symbol="IND_LAKE_DIR", kind="path_const",
-         role="path_const", bind="ind", expect="dir", discover="D1",
-         why="`build-ind --out` 的 fail-closed 白名单源（指错=校验失效）"),
+    # 🔴 2026-11-11（DEF-20261110-42）：原 `IND_LAKE_DIR` **常量**改成运行期派生函数
+    #    （`ind_lake_dir()` → `ind_lake_dir_from(&paths::lake_root())`），因为它要跟
+    #    `ADATA_LAKE_ROOT` 重定基。⇒ 登记项跟着换 kind（`rs_derivation`），
+    #    `discover=none`：D1 只扫 `const/static`，函数形态由本 kind 自证（不是漏登记）。
+    dict(rel="scripts/md_tools/src/ind.rs", symbol="ind_lake_dir", kind="rs_derivation",
+         role="path_const", bind="ind", expect="dir", discover="none",
+         why="`build-ind --out` 的 fail-closed 白名单源（指错=校验失效）；常量→运行期派生后同义"),
     dict(rel="apps/sim_train_rs/src/market.rs", symbol="DUCKLAKE_ATTACH", kind="path_const",
          role="path_const", bind="biz", expect="catalog", discover="D1", why="sim_train_rs 只读行情层"),
     dict(rel="apps/sim_train_rs/src/market.rs", symbol="DUCKLAKE_DATA", kind="path_const",
@@ -871,6 +875,20 @@ def _check_source(ck: Checker, s: dict, text: str, auth: dict, active: list[str]
                        + ("" if got == want else "  ⟵ **指错库**！"))
         return
 
+    if kind == "rs_derivation":
+        # Rust 运行期派生（2026-11-11，DEF-20261110-42）：`const` → `fn`，判据跟着换形态。
+        # 两条：①派生源是 `paths::lake_root()`（又写死盘符即红）②函数族里含该 lake 的目录字面量。
+        _m = re.search(rf"\bfn\s+{re.escape(sym)}\s*\(", text)
+        if _m is None:
+            raise JudgeError(f"没找到函数 `{sym}`")
+        _body = text[_m.start(): _m.start() + 1500]
+        _want_dir = _dirname(auth[s["bind"]]["catalog"])
+        ck.compare(f"{code}.derived_from", "lake_root()" in _body,
+                   f"{sym}() 派生自 `lake_root()`（写死盘符 ⇒ 红）")
+        ck.compare(f"{code}.dir", _want_dir in _body,
+                   f"{sym}() 函数族里含目录名 {_want_dir!r}（lake {s['bind']!r}）")
+        return
+
     if kind == "nonlake_const":
         lits = py_module_literals(text).get(sym) if rel.endswith(".py") else \
             (rs_scan_units(text).get(sym) or (None, []))[1]
@@ -1238,6 +1256,7 @@ def main(argv: list[str] | None = None) -> int:
         kind_doc = {"py_lakes_dict": "Python LAKES dict(ast)", "rs_lakes_spec": "Rust LakeSpec 块",
                     "rs_key_dirs": "Rust (key,dir) 对", "py_key_tuple": "Python key 元组",
                     "py_derivation": "Python 推导函数(真求值)", "path_const": "湖路径常量/SQL",
+                    "rs_derivation": "Rust 推导函数(派生源自证)",
                     "dir_enum_const": "目录清单枚举", "nonlake_const": "非湖产物常量",
                     "exempt": "命中但非副本"}
         for s in SOURCES:

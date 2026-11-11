@@ -605,7 +605,7 @@ def a8_pdf_archive(con, rep: Report) -> None:
     近 30 天公告里已有归档索引的条数 + 索引状态分布 + 磁盘实存份数。
     （载体处置见缺陷单：手工/批处理工具，不挂日更链；本判据只负责"跑没跑看得见"。）
     """
-    disk = Path(r"E:\A-data\ann_pdf")
+    disk = MD_ROOT.parent / "ann_pdf"   # 2026-11-11：不写死盘符（门禁「跨盘一致性」D1）
     n_disk = sum(1 for _ in disk.rglob("*.PDF")) if disk.is_dir() else 0
     try:
         n_idx = int(q1(con, "SELECT count(*) FROM fin.ann_pdf_files")[0] or 0)

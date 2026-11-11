@@ -163,9 +163,15 @@ def _strategy_exe() -> str:
     **不存在**（实测 rc=2「未知命令 pool」）。产物默认位置与 `apps\strategy\pipeline.py` 的
     `STRATEGY_EXE` 同源（同名环境变量可覆盖）—— 但 `apps\live` 不 import 策略层包
     （跨应用依赖会拖入 pandas/duckdb 整链），所以这里只复刻**同一个缺省路径**。
+
+    🔴 2026-11-11（合并收口，门禁「跨盘一致性」D1）：原先这里写死 `E:\A-data\...` 字面量 ⇒
+    新文件带盘符字面量判红。改成从 `__file__` 上溯仓根（`apps/live/cli.py` → parents[2]），
+    不再有任何盘符字面量；环境变量仍优先。
     """
-    return os.environ.get("STRATEGY_EXE",
-                          r"E:\A-data\scripts\md_tools\target\release\strategy.exe")
+    return os.environ.get(
+        "STRATEGY_EXE",
+        str(Path(__file__).resolve().parents[2]
+            / "scripts" / "md_tools" / "target" / "release" / "strategy.exe"))
 
 
 def _resolve_strategy_opt(opts: dict, cmd: str) -> tuple[str, str]:

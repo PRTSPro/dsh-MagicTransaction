@@ -1068,7 +1068,10 @@ mod tests {
     #[test]
     fn ind_lake_dir_follows_lake_root() {
         assert_eq!(ind_lake_dir_from("E:/A-data"), "E:/A-data/ducklake_ind");
-        assert_eq!(ind_lake_dir_from("/data/lakes/"), "/data/lakes/ducklake_ind");
+        assert_eq!(
+            ind_lake_dir_from("/data/lakes/"),
+            "/data/lakes/ducklake_ind"
+        );
         assert!(is_registered_ind_out(
             "/data/lakes/ducklake_ind",
             &ind_lake_dir_from("/data/lakes")
