@@ -3206,6 +3206,20 @@ def self_test() -> int:
     chk("⑰b 未退市（allow_trim=False）⇒ 零量尾**一根不裁**"
         "（AERGOUSDT 2025-03-28~04-15 那 19 天存续期零成交）",
         len(_f17[0]) == 3 and _f17[1] == 0, f"保留 {len(_f17[0])} 根 / 裁 {_f17[1]} 根")
+    # ⑱ 层次一收窄**不许把 `raw_half_shard` 的输入搞没**（Lead 2026-11-11 ③，是 ② 的必要配对）。
+    _plan18 = {"groups": {"kline|1d": {"dataset": "kline", "freq": "1d", "idents": {
+        "X.klines.1d.csv": [{"dir": "2026-10-06", "s": "2026-10-06", "e": "2026-10-31",
+                             "partial": True, "src": "caller"}]}}}}
+    _pd18 = plan_days(_plan18)[("kline", "1d")]
+    chk("⑱a 覆盖不全（`partial=True`）的分片必须进 `partial` 桶、**不进** `raw` 桶"
+        "（收窄不许把『覆盖不全』洗成『可重建』）",
+        "2026-10-06" in _pd18["partial"] and "2026-10-06" not in _pd18["raw"],
+        f"raw={len(_pd18['raw'])} partial={len(_pd18['partial'])}")
+    _k18 = decide_kind(planned=100, served=80, rows=5000, lake_rows=9000,
+                       raw_wins_always=False)
+    chk("⑱b 该日仍会被判 `raw_half_shard`（`served < planned` 的判据输入没被收窄搞没）",
+        _k18[0] == "raw_half_shard" and _k18[1] is False, f"{_k18[0]}/{_k18[1]}")
+
     chk("⑰c 默认（不传 allow_trim）必须等价于 True —— **不动任何现有调用方**",
         _t17 == _E17.trim_trailing_zero_bars(_zrows, "1d", allow_trim=True),
         f"默认裁 {_t17[1]} 根 vs 显式True裁 "

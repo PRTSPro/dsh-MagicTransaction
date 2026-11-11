@@ -3626,9 +3626,11 @@ def _c15_base_split(base_sup: list) -> str:
         parts.append(f"{g} {days[0]}..{days[-1]}（{len(days)} 天，事实层 {f0:,} vs 账本 "
                      f"{_l0}，差 {_d0:+d}）")
     return (f" / **{len(base_sup):,} 个「不可重建基线」单元按 `账本 ⊇ 事实层` 容忍**"
-            f"（不按 `==` 判：它们的事实层是冻结旧库导出的存量基线，旧库冻结后 v2 又经多轮"
+            f"（**共 {len(per)} 组**；不按 `==` 判：它们的事实层是冻结旧库导出的存量基线，"
+            f"旧库冻结后 v2 又经多轮"
             f"补数变得更全；按台账归类：" + "、".join(f"{k} {v}" for k, v in sorted(bk.items()))
-            + "；点名：" + "；".join(parts[:3]) + ("…" if len(parts) > 3 else "") + "）")
+            + "；点名：" + "；".join(parts[:3])
+            + (f"…（另 {len(parts) - 3} 组见完整台账）" if len(parts) > 3 else "") + "）")
 
 
 def _selftest_c15_cases() -> list:
@@ -3718,6 +3720,20 @@ def _selftest_c15_cases() -> list:
                   ("容忍" in _t12 and "525" in _t12 and "528" in _t12 and "+3" in _t12
                    and _c15_base_split([]) == ""),
                   f"非空桶→{_t12[:70]}…；空桶→{_c15_base_split([])!r}"))
+    # ⑬ 多组同时命中（2026-11-11 Lead 要求）：`parts[:3]` 截断**不许吞掉"共 N 组"**。
+    #    4 组命中 ⇒ 判词必须给出**总组数**（共 4 组）+ **前 3 组点名** + 明示"另 1 组"。
+    _b13 = [(("kline", "1d", "2026-10-06"), 525, 528, ""),
+            (("kline", "5m", "2026-10-07"), 100, 120, ""),
+            (("funding", "", "2026-10-08"), 3, 4, ""),
+            (("open_interest", "", "2026-10-09"), 7, 9, "")]
+    _t13 = _c15_base_split(_b13)
+    chk13 = ("共 4 组" in _t13 and "kline|1d" in _t13 and "kline|5m" in _t13
+             and "funding" in _t13 and "open_interest" not in _t13
+             and "另 1 组" in _t13)
+    cases.append(("C15⑬ 4 组同时命中 ⇒ 判词必须给**总组数（共 4 组）**+ **前 3 组点名** + "
+                  "明示「另 1 组」；第 4 组不许被静默吞掉",
+                  chk13, f"共4组={'共 4 组' in _t13} 前3点名={'kline|1d' in _t13 and 'funding' in _t13} "
+                         f"第4组未出现={'open_interest' not in _t13} 另1组={'另 1 组' in _t13}"))
     return cases
 
 
