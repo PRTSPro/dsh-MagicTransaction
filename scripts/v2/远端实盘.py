@@ -42,6 +42,10 @@ r"""远端实盘.py —— **控制面**：本机操控服务器上的实盘容�
     remote deploy-strategy --file X.py [--apply] [--build] [--force] [--skip-parity]
                                        # 换策略一条命令（--build 连镜像一起更新）
                                        # 换策略一条命令（缺省只跑闸门=计划模式；--apply 才上传+切指针）
+                                       # 🔴 `--build` 缺省从 **git 提交**导出纯净树构建（工作树未提交
+                                       #    内容不进镜像，tag 无 -dirty，构建后逐字节对拍）；
+                                       #    `--build-commit <ref>` 换提交、`--build-allow-dirty` 回旧行为
+    remote selftest                    # 构建上下文纯净度离线自证（不需 docker；DEF-20261109-04）
     remote rollback                    # 切回上一版（读 version.prev.json）
     remote audit [--days N]            # 本机审计日志
 
@@ -53,6 +57,7 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -579,6 +584,177 @@ def _live(path_parts: list[str]):
     return importlib.import_module(".".join(["live_crypto", *path_parts]))
 
 
+# ═══════════════ 镜像构建上下文：默认从 git 提交导出纯净树（DEF-20261109-04）═══════════════
+# 问题：`docker build ... .` 直接把**工作树**当上下文 ⇒ ① 镜像里是哪份代码无从追溯；
+#   ② "改了没提交就重建"会得到内容不同、tag 相同的两次构建（2026-10-28 实测踩过，
+#   修了 magic.py 没提交就重建，确看着"没变"）。
+# 口径（本单固化）：**默认 `git archive <commit>` 导出纯净树再构建**，工作树里未提交的改动
+#   **不进镜像**；要拿工作树构建必须显式 `--build-allow-dirty`，且 tag 带 `-dirty` 留痕。
+# 判据（可证伪）：仓里放一个未提交改动，`--build` 出的镜像里该文件仍是**提交版**内容；
+#   纯函数部分见 `--self-test`（不需要 docker，只需要 git）。
+
+#: 构建后必须逐字节对拍的镜像内文件（相对仓根）——「镜像里跑的是哪个提交」的最小证据集
+IMAGE_PARITY_FILES = ("apps/live_crypto/magic.py", "apps/strategy/cli.py")
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=str(root), capture_output=True)
+    # 返回 bytes（stdout），调用方自己 decode —— `git show <sha>:<path>` 是文件内容，不能当文本
+
+
+def git_bytes(root: Path, *args: str) -> bytes:
+    p = _git(root, *args)
+    if p.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} 失败 rc={p.returncode}："
+                           f"{(p.stderr or b'').decode('utf-8', 'replace')[:500]}")
+    return p.stdout or b""
+
+
+def dirty_paths(root: Path) -> list[str]:
+    """工作树里**未提交**的路径（含未跟踪）。`--build` 缺省要让它们**不进镜像**。"""
+    out: list[str] = []
+    raw = git_bytes(root, "status", "--porcelain").decode("utf-8", "replace")
+    for ln in raw.splitlines():
+        if not ln.strip():
+            continue
+        body = ln[3:] if len(ln) > 3 else ""
+        if " -> " in body:                      # 重命名：只看落到哪个路径
+            body = body.split(" -> ", 1)[1]
+        body = body.strip().strip('"')
+        if body:
+            out.append(body)
+    return out
+
+
+def resolve_build_commit(root: Path, override: str | None = None) -> str:
+    """要构建的提交。`--build-commit` 可覆盖（如回滚时复制上一版源码），缺省 = HEAD。"""
+    if override:
+        sha = git_bytes(root, "rev-parse", "--verify", override).decode().strip()
+        if not sha:
+            raise RuntimeError(f"--build-commit {override} 解析不出 sha")
+        return sha
+    return git_bytes(root, "rev-parse", "HEAD").decode().strip()
+
+
+def context_paths_from_dockerfile(dockerfile: Path) -> list[str]:
+    """从 Dockerfile 的 `COPY` 行**反推**构建上下文需要哪些路径（相对仓根）。
+
+    为什么要反推而不是写死一份清单：Dockerfile 加一条 `COPY xxx` 而导出树里没有 xxx 时，
+    只会得到 docker 那句难懂的 `failed to compute cache key: "/xxx": not found`
+    （2026-11-10 实测踩过）——**不如在导出前就 fail-closed 并说清缺什么**。
+    `COPY --from=<stage>` 是镜像内拷贝，不需要上下文，跳过。
+    """
+    import re
+    srcs: list[str] = []
+    for ln in dockerfile.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = ln.strip()
+        if not s.upper().startswith("COPY "):
+            continue
+        parts = s.split()[1:]
+        if parts and parts[0].startswith("--from="):
+            continue
+        parts = [p for p in parts if not p.startswith("--")]
+        srcs.extend(parts[:-1])                      # 最后一个是镜像内目标
+    out: list[str] = []
+    for p in srcs:
+        p = p.strip().strip('"').lstrip("./")
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def export_build_context(root: Path, sha: str, dest: Path,
+                         paths: list[str] | None = None) -> Path:
+    """把 `sha` 的树（或其中 `paths`）导出到 `dest`，返回 dest。
+
+    🔴 不用 `git worktree add` / `git checkout`：那两者会动仓库状态。
+    🔴 用 `--format=zip` + `zipfile` 解包，**不用 tar**：本机 bsdtar 3.8.9 解 git
+       archive 的 tar 时，对**中文路径**报 `Invalid empty pathname` 直接失败
+       （2026-11-11 实测）。zip 走 UTF-8 标志位，Python 侧解码稳定。
+    """
+    paths = list(paths or [])
+    # 缺路径 ⇒ fail-closed（别让 docker 在几分钟后才用 cache-key 错误告诉你）
+    for p in paths:
+        if subprocess.run(["git", "cat-file", "-e", f"{sha}:{p}"], cwd=str(root),
+                          capture_output=True).returncode != 0:
+            raise RuntimeError(f"构建上下文缺路径：{p}（提交 {sha[:12]} 里没有）—— "
+                               f"Dockerfile 的 COPY 指向了它，导出树必须包含它")
+    dest.mkdir(parents=True, exist_ok=True)
+    zf = dest / "_ctx.zip"
+    args = ["archive", "--format=zip", sha, "-o", str(zf)]
+    if paths:
+        args += ["--", *paths]
+    git_bytes(root, *args)
+    import zipfile
+    with zipfile.ZipFile(zf) as z:
+        z.extractall(dest)
+    zf.unlink(missing_ok=True)
+    return dest
+
+
+def commit_file_sha256(root: Path, sha: str, rel: str) -> str | None:
+    """`git show <sha>:<rel>` 的 sha256；该提交里没这个文件 ⇒ None（**不假装对拍通过**）。"""
+    import hashlib
+    p = _git(root, "show", f"{sha}:{rel}")
+    if p.returncode != 0:
+        return None
+    return hashlib.sha256(p.stdout or b"").hexdigest()
+
+
+def image_files_sha256(img: str, files: list[str] | None = None) -> tuple[dict[str, str], str]:
+    """容器内 `sha256sum` 一批文件 ⇒ ({相对路径: sha256}, 错误串)。"""
+    files = list(files or IMAGE_PARITY_FILES)
+    p = subprocess.run(["docker", "run", "--rm", "--entrypoint", "sh", img,
+                        "-c", " ".join(["sha256sum", *files])],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if p.returncode != 0:
+        return {}, (f"容器内 sha256sum 失败 rc={p.returncode}："
+                    f"{((p.stdout or '') + (p.stderr or ''))[-400:]}")
+    got: dict[str, str] = {}
+    for ln in (p.stdout or "").splitlines():
+        parts = ln.split()
+        if len(parts) >= 2:
+            got[parts[-1].lstrip("/")] = parts[0]
+    return got, ""
+
+
+def _parity_rows(files: list[str], want: dict[str, str | None],
+                 got: dict[str, str]) -> list[dict]:
+    """纯判定（不碰 docker/git ⇒ 可单测）：镜像 sha vs 提交 sha ⇒ 每行 status。"""
+    rows: list[dict] = []
+    for rel in files:
+        w = want.get(rel)
+        h = got.get(rel, "")
+        if w is None:
+            status = "absent"
+        elif not h:
+            status = "missing_in_image"
+        elif h == w:
+            status = "ok"
+        else:
+            status = "mismatch"
+        rows.append({"file": rel, "status": status,
+                     "image": h[:16], "commit": (w or "")[:16]})
+    return rows
+
+
+def image_parity(root: Path, sha: str, img: str, files: list[str] | None = None) -> dict:
+    """镜像内文件 vs **提交版**逐字节对拍：证据 = 「镜像里跑的是哪个提交」。
+
+    `status`：`ok` / `mismatch`（镜像里是工作树版本、不是提交版）/ `missing_in_image` / `absent`。
+    任何一种非 ok ⇒ 整体不通过（fail-closed，不把 absent 当绿）。
+    """
+    files = list(files or IMAGE_PARITY_FILES)
+    got, err = image_files_sha256(img, files)
+    if err:
+        return {"ok": False, "rows": [], "reason": err}
+    want = {rel: commit_file_sha256(root, sha, rel) for rel in files}
+    rows = _parity_rows(files, want, got)
+    bad = [r for r in rows if r["status"] != "ok"]
+    return {"ok": not bad, "rows": rows,
+            "reason": "" if not bad else "；".join(f"{r['file']}={r['status']}" for r in bad)}
+
+
 def cmd_deploy_strategy(a) -> int:
     """**一条命令换策略**：本地闸门 G1~G4 → 上传 → 写活跃指针 → 容器内验证（不过就回滚指针）。
 
@@ -642,24 +818,62 @@ def cmd_deploy_strategy(a) -> int:
     # 老板 2026-10-28 口令：「做成可以一键执行的命令，就是方便你来做」⇒ 部署不再让老板手工敲。
     # 顺序：本机构建 → **本机冒烟**（不传 1.2GB 才发现镜像坏了）→ 推上去 → 等健康。
     if a.build:
-        ver = (os.environ.get("ADATA_VERSION") or "").strip()
-        if not ver:
-            sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(ROOT),
-                                 capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace").stdout.strip() or "nogit"
-            # 🔴 工作树脏就打 `-dirty`：否则"镜像里是哪份代码"无从追溯
-            #    （2026-10-28 实测：修了 magic.py 但没提交就重建 ⇒ 两次构建同 tag，看着像没变）
-            _st = subprocess.run(["git", "status", "--porcelain"], cwd=str(ROOT),
-                                 capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace").stdout.strip()
-            ver = f"{sha}{'-dirty' if _st else ''}-{time.strftime('%m%d')}"
-        img = f"{ROLE_IMAGE['crypto']}:{ver}"
-        steps.append({"step": "build", **_srun(subprocess.run(
-            ["docker", "build", "-f", "docker/Dockerfile.crypto", "-t", img, "."],
-            cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace"))})
-        if steps[-1]["rc"] != 0:
-            _emit(cmd, {"ok": False, "steps": steps}, a.json, human + "\n✗ 镜像构建失败（未上传）")
-            return 1
+        # 🔴 DEF-20261109-04：**缺省从 git 提交导出纯净树构建**（不是把工作树当上下文）。
+        #   旧行为（`docker build ... .`）会让"改了没提交就重建"得到内容不同、tag 相同的镜像；
+        #   要保留旧行为必须显式 `--build-allow-dirty`，且 tag 带 `-dirty` 留痕。
+        dirty = dirty_paths(ROOT)
+        allow_dirty = bool(getattr(a, "build_allow_dirty", False))
+        ctx_dir: Path | None = None
+        try:
+            if allow_dirty:
+                sha = resolve_build_commit(ROOT, getattr(a, "build_commit", None))
+                build_ctx = ROOT
+                ver = (os.environ.get("ADATA_VERSION") or "").strip() or \
+                    f"{sha[:12]}-dirty-{time.strftime('%m%d')}"
+            else:
+                sha = resolve_build_commit(ROOT, getattr(a, "build_commit", None))
+                tmp_root = ROOT / "_state" / "tmp"
+                tmp_root.mkdir(parents=True, exist_ok=True)
+                ctx_dir = Path(tempfile.mkdtemp(prefix="_build_ctx_", dir=str(tmp_root)))
+                dockerfile = ROOT / "docker" / "Dockerfile.crypto"
+                ctx_paths = context_paths_from_dockerfile(dockerfile)
+                export_build_context(ROOT, sha, ctx_dir, ctx_paths)
+                build_ctx = ctx_dir
+                ver = (os.environ.get("ADATA_VERSION") or "").strip() or \
+                    f"{sha[:12]}-{time.strftime('%m%d')}"
+                if dirty:
+                    # 不进镜像，但**必须留痕**：否则会以为工作树改动上线了
+                    steps.append({"step": "context", "rc": 0,
+                                  "out": f"构建上下文 = git {sha[:12]}（纯净树）；"
+                                         f"工作树未提交 {len(dirty)} 个路径**未进镜像**："
+                                         f"{', '.join(dirty[:5])}{' …' if len(dirty) > 5 else ''}"})
+            img = f"{ROLE_IMAGE['crypto']}:{ver}"
+            steps.append({"step": "build", **_srun(subprocess.run(
+                ["docker", "build", "-f", "docker/Dockerfile.crypto", "-t", img, str(build_ctx)],
+                cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8",
+                errors="replace"))})
+            if steps[-1]["rc"] != 0:
+                _emit(cmd, {"ok": False, "steps": steps}, a.json,
+                      human + "\n✗ 镜像构建失败（未上传）")
+                return 1
+            # 🔴 构建后对拍：镜像里的文件必须**逐字节等于该提交的版本**（不是"构建成功就算数"）
+            if allow_dirty:
+                steps.append({"step": "image-parity", "rc": 0,
+                              "out": "skipped（--build-allow-dirty：镜像内容本就刻意不等于提交）"})
+            else:
+                par = image_parity(ROOT, sha, img)
+                steps.append({"step": "image-parity", "rc": 0 if par["ok"] else 1,
+                              "out": par["reason"] or "；".join(
+                                  f"{r['file']}={r['status']}" for r in par["rows"])})
+                if not par["ok"]:
+                    _emit(cmd, {"ok": False, "steps": steps, "parity": par}, a.json,
+                          human + f"\n✗ 镜像内容 ≠ 提交 {sha[:12]}（{par['reason']}）⇒ 未上传")
+                    return 1
+        finally:
+            # 构建上下文是临时产物，失败也要清（别把上万文件留在 _state\tmp）；
+            # 工作树本身（allow_dirty 时）**绝不删**。
+            if ctx_dir is not None:
+                shutil.rmtree(ctx_dir, ignore_errors=True)
         smoke = subprocess.run(
             # 🔴 `--entrypoint python`：镜像的 ENTRYPOINT 是调度器，不覆盖就会把我们的 argv
             #    喂给调度器（实测报 `unrecognized arguments: python -m live_crypto.active`）
@@ -842,6 +1056,89 @@ def _jsonable(o):
     return str(o)[:300]
 
 
+def cmd_selftest(a) -> int:
+    """构建上下文纯净度的**离线**自证（不需要 docker、不碰服务器）。
+
+    钉的是 DEF-20261109-04 的两条不变量：
+    ① `git archive <sha>` 导出的树 **逐字节等于该提交**（不是"看起来像"）；
+    ② 工作树里**未提交**的文件**不进导出树**（否则 `--build` 又会把工作树打进镜像）。
+    可证伪：把 `export_build_context` 改成拷工作树 ⇒ 第 5 组必红。
+    """
+    import tempfile as _tf
+    ok = fail = 0
+    rows: list[str] = []
+
+    def chk(name: str, cond: bool, detail: str = "") -> None:
+        nonlocal ok, fail
+        if cond:
+            ok += 1
+        else:
+            fail += 1
+        rows.append(f"  {'[OK]' if cond else '[FAIL]'} {name}{('  ' + detail) if detail else ''}")
+
+    rel = "apps/live_crypto/magic.py"
+
+    # ── 1~3 纯判定（镜像 sha vs 提交 sha）──
+    want = {"a.py": "aa", "b.py": "bb", "c.py": None}
+    got = {"a.py": "aa", "b.py": "zz"}
+    r = _parity_rows(["a.py", "b.py", "c.py"], want, got)
+    st = {x["file"]: x["status"] for x in r}
+    chk("镜像==提交 ⇒ ok", st["a.py"] == "ok", st["a.py"])
+    chk("镜像≠提交（脏树构建）⇒ mismatch", st["b.py"] == "mismatch", st["b.py"])
+    chk("提交里没这文件 ⇒ absent（不判绿）", st["c.py"] == "absent", st["c.py"])
+    r2 = _parity_rows(["d.py"], {"d.py": "dd"}, {})
+    chk("镜像里缺文件 ⇒ missing_in_image", r2[0]["status"] == "missing_in_image", r2[0]["status"])
+
+    # ── 4~7 真导出 ──
+    sha = resolve_build_commit(ROOT, None)
+    chk("resolve_build_commit(HEAD) 是 40 位 sha", len(sha) == 40 and all(c in "0123456789abcdef" for c in sha),
+        sha[:12])
+    try:
+        resolve_build_commit(ROOT, "no-such-ref-xyz")
+        chk("非法 revision ⇒ 抛错（fail-closed）", False, "居然没抛")
+    except Exception:                                        # noqa: BLE001
+        chk("非法 revision ⇒ 抛错（fail-closed）", True)
+
+    tmp_root = ROOT / "_state" / "tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    ctx = Path(_tf.mkdtemp(prefix="_selftest_ctx_", dir=str(tmp_root)))
+    marker = ROOT / "apps" / "live_crypto" / "_selftest_ctx_marker.py"
+    try:
+        marker.write_text("# 只在本自检里存在，绝不进镜像\n", encoding="utf-8")
+        try:
+            chk("未提交文件确实被 dirty_paths 看到",
+                any(p.endswith("_selftest_ctx_marker.py") for p in dirty_paths(ROOT)))
+            ctx_paths = context_paths_from_dockerfile(ROOT / "docker" / "Dockerfile.crypto")
+            chk("Dockerfile COPY 反推出的上下文路径非空",
+                bool(ctx_paths) and "apps/live_crypto" in ctx_paths,
+                ",".join(ctx_paths[:6]))
+            export_build_context(ROOT, sha, ctx, ctx_paths)
+            same = (ctx / rel).read_bytes() == git_bytes(ROOT, "show", f"{sha}:{rel}")
+            chk("导出树的文件逐字节 == 该提交", same)
+            chk("导出树不含 .git", not (ctx / ".git").exists())
+            chk("未提交文件**不在**导出树里（关键不变量）",
+                not (ctx / "apps" / "live_crypto" / "_selftest_ctx_marker.py").exists())
+            chk("导出树含 Dockerfile 需要的全部路径",
+                all((ctx / p).exists() for p in ctx_paths),
+                ",".join(p for p in ctx_paths if not (ctx / p).exists()))
+            try:
+                export_build_context(ROOT, sha, ctx / "_missing", ["no/such/path"])
+                chk("上下文缺路径 ⇒ 抛错（fail-closed）", False, "居然没抛")
+            except Exception:                                  # noqa: BLE001
+                chk("上下文缺路径 ⇒ 抛错（fail-closed）", True)
+        finally:
+            marker.unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(ctx, ignore_errors=True)
+
+    print("\n".join(rows))
+    print(f"结果：PASS={ok} FAIL={fail} SKIP=0")
+    if a.json:
+        _emit("remote selftest", {"ok": not fail, "pass": ok, "fail": fail}, True,
+              "\n".join(rows))
+    return 0 if not fail else 1
+
+
 def cmd_audit(a) -> int:
     if not AUDIT.exists():
         _emit("remote audit", {"ok": True, "n": 0, "items": []}, a.json, "（暂无审计记录）")
@@ -932,8 +1229,18 @@ def main(argv: list[str]) -> int:
                    help="显式跳过 G4 窗口对拍（结果记 skipped，不伪装成 ok）")
     p.add_argument("--long-bars", type=int, default=None, help="G4 长窗口根数（缺省自动）")
     p.add_argument("--report-root", default=None, help="回测报告根（缺省 报告\回测）")
+    p.add_argument("--build-commit", default=None,
+                   help="用哪个提交构建镜像（缺省 HEAD）；`git rev-parse` 认的写法都行")
+    p.add_argument("--build-allow-dirty", action="store_true",
+                   help="🔴 用**工作树**（含未提交改动）构建：镜像内容不再是任何一个提交，"
+                        "tag 带 -dirty。缺省关 —— 缺省从提交导出纯净树（DEF-20261109-04）")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_deploy_strategy)
+
+    p = sub.add_parser("selftest",
+                       help="构建上下文纯净度自证（离线，不需 docker；DEF-20261109-04）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_selftest)
 
     p = sub.add_parser("audit", help="本机审计日志")
     p.add_argument("--days", type=int, default=7)

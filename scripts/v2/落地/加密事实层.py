@@ -956,12 +956,22 @@ def _export_sql(dataset: str, where: str, extra_col: str = "") -> str:
 
 def _write_unit_meta(dataset: str, freq: str, day: str, *, source_kind: str,
                      source_detail: str, rows_expected: int | None,
-                     err: list[str], root: Path | None = None) -> tuple[int, str]:
+                     err: list[str], root: Path | None = None,
+                     rows_baseline: int | None = None,
+                     rows_added: int | None = None) -> tuple[int, str]:
     """footer 读回 + 写 `_meta.json`（原子）。返回 `(真实行数, sha256)`。
 
     `rows_expected` 是**独立来源**的期望行数（旧库清单 / raw 解析计数）：与文件真实行数
     不等 ⇒ 记一条 `err`（**不改期望值去凑**，fail-closed）。
     `root` 只给自检用（默认 = 事实层根 `FACT_CRYPTO`）。
+
+    🔴 2026-11-11（DEF-20261111-16）：**合并写**（`--symbols` 分批）与**零量裁剪**是已生效的
+    两个策略，它们让「文件行数 == 旧库行数」这个等式**天然不成立**（实测 42 个单元：27 个
+    `rows = lake_rows + 本批新增`、15 个 `rows = lake_rows - 3`）。此前只有中文 `source_detail`
+    写着这两个数，判据 `F5` 只能按 `lake_rows` 严格比 ⇒ **42 条假阳性**。
+    这里把两个数落成**结构化字段**（`rows_baseline` = 保留的旧行数、`rows_added` = 本批新增行数），
+    判据直接读字段做精确算术；历史单元没有这两个键 ⇒ 判据回落到解析旧判词（不是放宽）。
+    只在真的合并写时传（纯 raw / 纯基线单元传 None ⇒ `_meta` 与旧形态逐字节同构）。
     """
     p = fact_path(dataset, freq, day, root)
     n, lo, hi = parquet_facts(p, DATASETS[dataset]["day_col"])
@@ -976,6 +986,11 @@ def _write_unit_meta(dataset: str, freq: str, day: str, *, source_kind: str,
         "rebuildable": source_kind == "raw",
         "tool_version": TOOL_VERSION,
     }
+    # 只在真合并写时才出现（默认 None ⇒ 键不出现，历史形态不变；F3a 只查必需键在不在）
+    if rows_baseline is not None:
+        meta["rows_baseline"] = int(rows_baseline)
+    if rows_added is not None:
+        meta["rows_added"] = int(rows_added)
     atomic_write_json(meta_path(dataset, freq, day, root), meta)
     if rows_expected is not None and int(rows_expected) != int(n):
         err.append(f"{unit_key((dataset, freq, day))}：文件 {n} 行 ≠ 期望 {rows_expected} 行"
@@ -2228,7 +2243,10 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
             n, sha = _write_unit_meta(
                 ds, fq, day,
                 source_kind=("lake_baseline" if _n_keep else "raw"),
-                source_detail=detail, rows_expected=_r_expect, err=err)
+                source_detail=detail, rows_expected=_r_expect, err=err,
+                # DEF-20261111-16：合并写的两个实数落结构化字段（判据 F5 靠它做精确算术）
+                rows_baseline=(_n_keep if _n_keep else None),
+                rows_added=(r if _n_keep else None))
             res["failed"].extend(err)
             if r == 0:
                 res["empty_units"] += 1

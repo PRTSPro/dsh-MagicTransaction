@@ -3229,6 +3229,12 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 "symbols_used": s.leverage_caps_used,
                 "symbols_uncovered": s.leverage_caps_uncovered.clone(),
                 "rejects_n": s.leverage_cap_rejects_n as u64,
+                // 🔴 **A/B 拆桶**（DEF-20261109-02）：`rejects_n` = A + B，但两类**处置不同**
+                //    —— A（`rejects_first_tier_n`）= 请求杠杆 > 该标的 `leverageBracket` 首档上限
+                //    ⇒ 策略杠杆配错；B（`rejects_notional_cap_n`）= 名义额 > 该杠杆档 cap
+                //    ⇒ 该降杠杆或减仓。原来混一桶 = 读到 "5 笔拒单" 也判不出该改什么。
+                "rejects_first_tier_n": s.leverage_cap_rejects_first_tier_n as u64,
+                "rejects_notional_cap_n": s.leverage_cap_rejects_notional_cap_n as u64,
                 "rejects_sample": s.rule_rejects_sample.clone(),
             },
             // 🔴 **第三道：保证金 ≥ 维持保证金**（DEF-20261109-03，2026-11-09 老板：「这明显是个

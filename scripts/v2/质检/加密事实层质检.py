@@ -64,6 +64,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -597,6 +598,34 @@ def f4_fingerprint(units: list[tuple], opts: dict, rep: Report, root: Path) -> N
 
 # ---------------------------------------------------------------- F5 raw↔库差异的决定可核
 
+#: 合并写判词里的两个机器可核的数（`加密事实层.py` 的 legacy 形态，2026-10-29 B10 之后写的单元）。
+#: 🔴 为什么要有文本兜底（DEF-20261111-16）：结构化字段是 2026-11-11 才加的，**历史单元没有**
+#: （42 个受影响单元全部落在历史里），而事实层在 D 盘、不许为了"让判据好写"去重写历史 `_meta`。
+#: 兜底解析的是**写入方自己当时算出来的两个实数**（不是猜），解析不出 ⇒ 仍判红（fail-closed）。
+_F5_KEEP_RE = re.compile(r"保留的\s*([\d,]+)\s*行")
+_F5_ADD_RE = re.compile(r"本次只新增\s*([\d,]+)\s*行")
+
+
+def f5_expected_rows(md: dict, lake_rows: int) -> tuple[int, str]:
+    """合并写/零量裁剪单元的**期望行数**（DEF-20261111-16；**不是放宽成区间**）。
+
+    优先级（前一层拿不到才看下一层）：
+      ① 结构化字段 `rows_baseline` + `rows_added` —— 2026-11-11 起的写入；
+      ② 旧判词文本「保留的 N 行」+「本次只新增 M 行」—— 历史单元（数都是写入方算好的实数）；
+      ③ 都没有 ⇒ 期望 = 账本 `lake_rows`（**与改前逐字同义的严格等式**）。
+    返回 `(期望行数, 证据来源)`；证据来源要打在判词里，让人一眼看出这条是按什么核的。
+    """
+    b, a = md.get("rows_baseline"), md.get("rows_added")
+    if isinstance(b, int) and isinstance(a, int):
+        return b + a, "结构化字段 rows_baseline+rows_added"
+    txt = str(md.get("source_detail") or "")
+    m1, m2 = _F5_KEEP_RE.search(txt), _F5_ADD_RE.search(txt)
+    if m1 and m2:
+        return (int(m1.group(1).replace(",", "")) + int(m2.group(1).replace(",", "")),
+                "判词文本（保留的 + 本次只新增）")
+    return int(lake_rows), "账本 lake_rows（无合并写证据 ⇒ 严格等式）"
+
+
 def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
     """**F5**：`source_conflicts.json` 里每条差异的**决定**必须能在事实层里核出来。
 
@@ -622,6 +651,7 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
         return
     have = {(ds, fq, d) for ds, fq, d in units}
     bad, n = [], 0
+    n_merged = 0        # 按「保留旧行 + 本批新增」算术核过的单元数（DEF-20261111-16）
     kinds: dict[str, int] = {}
     for it in items:
         ds, fq, d, kind = it.get("dataset"), it.get("freq") or "", it.get("day"), it.get("kind")
@@ -635,25 +665,30 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
         except Exception:                                        # noqa: BLE001
             bad.append(f"{ds}/{fq or '-'}/{d}: 读不到 _meta")
             continue
-        if kind == "raw_short":
-            if md.get("source_kind") != "lake_baseline":
-                bad.append(f"{ds}/{fq or '-'}/{d}: raw_short 却 source_kind="
-                           f"{md.get('source_kind')}（应保留基线）")
-            elif int(md.get("rows") or -1) != int(it.get("lake_rows") or 0):
-                bad.append(f"{ds}/{fq or '-'}/{d}: 事实层 {md.get('rows')} 行 ≠ 账本 "
-                           f"lake_rows={it.get('lake_rows')}")
-        elif kind == "raw_half_shard":
-            # 半截分片（2026-10-29）：有基线 ⇒ 必须是**基线版**且行数 == 旧库；
-            # 无基线（旧库本来没这个单元）⇒ raw 版且行数 == 账本。两种都不许"半截还标更全"。
+        if kind in ("raw_short", "raw_half_shard"):
+            # 半截分片（2026-10-29）/ 缺口（raw_short）：有基线 ⇒ 必须是**基线版**；
+            # 无基线（旧库本来没这个单元）⇒ raw 版。两种都不许"半截还标更全"。
+            #
+            # 🔴 期望行数（DEF-20261111-16）：改前一律 `rows == 账本 lake_rows`，而**合并写**
+            #    （`--symbols` 分批回填，B10 后整单元降级 `lake_baseline`）让文件 = 保留旧行 + 本批新增、
+            #    **零量裁剪**（退市标的三根假 bar）让文件 = 旧库 - 3 ⇒ 两者都必然对不上账本，
+            #    实测 42 条**假阳性**（27 + 15）。现在按"有据可查的实数"核：
+            #    期望 = 保留旧行 + 本批新增（结构化字段优先、历史单元解析判词），无证据则仍按账本严格比。
+            #    **不是区间**：算术不符/证据缺失照样红；真漂移（少几行）也会红。
             if int(it.get("lake_rows") or 0) > 0:
-                _sk, _want = "lake_baseline", int(it.get("lake_rows") or 0)
+                _sk = "lake_baseline"
+                _want, _how = f5_expected_rows(md, int(it.get("lake_rows") or 0))
             else:
-                _sk, _want = "raw", int(it.get("raw_rows") or 0)
+                _sk, _want, _how = "raw", int(it.get("raw_rows") or 0), "账本 raw_rows（无基线）"
             if md.get("source_kind") != _sk:
-                bad.append(f"{ds}/{fq or '-'}/{d}: raw_half_shard 应为 {_sk} 实际 "
+                bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 应为 {_sk} 实际 "
                            f"{md.get('source_kind')}")
             elif int(md.get("rows") or -1) != _want:
-                bad.append(f"{ds}/{fq or '-'}/{d}: raw_half_shard 行数 {md.get('rows')} ≠ {_want}")
+                bad.append(f"{ds}/{fq or '-'}/{d}: 事实层 {md.get('rows')} 行 ≠ 期望 {_want} 行"
+                           f"（{_how}；账本 lake_rows={it.get('lake_rows')}, "
+                           f"raw_rows={it.get('raw_rows')}）")
+            elif _want != int(it.get("lake_rows") or 0):
+                n_merged += 1
         elif kind in ("raw_fuller", "raw_only"):
             if md.get("source_kind") != "raw":
                 bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 却 source_kind="
@@ -665,7 +700,8 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
             bad.append(f"{ds}/{fq or '-'}/{d}: 未知 kind {kind!r}")
     rep.add("F5", "raw_short 决定可核", "FAIL" if bad else "PASS",
             f"{len(bad)}/{n} 条对不上：{bad[:4]}" if bad
-            else f"{n} 条差异逐条核过（{kinds}）：raw_short 均基线版且行数与账本一致，"
+            else f"{n} 条差异逐条核过（{kinds}）：raw_short/raw_half_shard 均基线版且行数与"
+                 f"「账本 / 合并写算术」一致（{n_merged} 条按合并写·零量裁剪实数核过），"
                  f"raw_fuller/raw_only 均 raw 版")
 
 
@@ -1334,6 +1370,72 @@ def self_test() -> int:
 
     case("raw_short 被写成 raw 版 ⇒ F5 红", summary_short_written_as_raw,
          expect={"F5": "FAIL", "F3a": "PASS"})
+
+    # ── DEF-20261111-16：合并写 / 零量裁剪的算术必须能被独立核（不是放宽成区间）──────
+    def _set_detail(root, ds, *, rows: int, detail: str, extra: dict | None = None):
+        """把某单元的 `_meta` 改成「rows + 合并写判词（+ 可选结构化字段）」。"""
+        _p, m = _u(root, ds)
+        doc = json.loads(m.read_text(encoding="utf-8"))
+        doc["rows"] = int(rows)
+        doc["source_detail"] = detail
+        doc["source_kind"] = "lake_baseline"
+        doc["rebuildable"] = False
+        for k, v in (extra or {}).items():
+            doc[k] = v
+        m.write_bytes(json.dumps(doc, ensure_ascii=False).encode("utf-8"))
+
+    # 合并写：账本 lake_rows=2，判词说「保留 7 行 + 新增 3 行」= 10，而文件只有 2 行
+    # ⇒ 算术不符必须红（负例化身：把 f5_expected_rows 改回 `return lake_rows` ⇒ 这例会变绿）
+    def merged_rows_mismatch(root):
+        _set_detail(root, "funding", rows=2,
+                    detail="fixture｜保留的 7 行原属 lake_baseline｜本次只新增 3 行（vision 归档回填）")
+
+    case("合并写行数不符（判词 7+3 ≠ 文件 2）⇒ F5 红", merged_rows_mismatch,
+         expect={"F5": "FAIL", "F3c": "PASS"})
+
+    # 零量裁剪：判词说保留 1 行、新增 0 行（= 1），文件却 2 行 ⇒ 红
+    # ⚠️ F5 只核**差异账本里的条目** ⇒ 这条负例必须同时把该单元写进夹具账本（并同步 day_source），
+    #    否则它会连一条也不核而"自然 PASS"（这正是"夹具没打中病灶"的形态）。
+    def zero_trim_mismatch(root):
+        _set_detail(root, "long_short", rows=2,
+                    detail="fixture｜保留的 1 行原属 lake_baseline（3 只退市标的零量 bar 已裁）"
+                           "｜本次只新增 0 行（vision 归档回填）")
+        cp = root / "_conflicts_fixture.json"
+        doc = json.loads(cp.read_text(encoding="utf-8"))
+        doc["items"].append({"dataset": "long_short", "freq": "", "day": day,
+                             "kind": "raw_short", "raw_rows": 1, "lake_rows": 2,
+                             "delta": -1, "detail": "fixture: 零量裁剪后行数不符"})
+        cp.write_bytes(json.dumps(doc, ensure_ascii=False).encode("utf-8"))
+        import duckdb as _d4
+        dp = root / "_state" / "day_source.parquet"
+        c4 = _d4.connect()
+        c4.execute(f"COPY (SELECT dataset, freq, day, source_kind, rebuildable, "
+                   f"CASE WHEN dataset='long_short' THEN 'raw_short' ELSE conflict_kind END "
+                   f"AS conflict_kind FROM read_parquet('{_q(dp)}')) "
+                   f"TO '{_q(dp)}' (FORMAT parquet)")
+        c4.close()
+
+    case("零量裁剪数不符（保留 1+新增 0 ≠ 文件 2）⇒ F5 红", zero_trim_mismatch,
+         expect={"F5": "FAIL", "F3c": "PASS"})
+
+    # 正向：结构化字段算术自洽（rows_baseline 7 + rows_added 3 = 10 行文件）⇒ 不许被判红
+    def merged_rows_ok(root):
+        _p = unit_file(root, "open_interest", "", day)
+        import duckdb as _d3
+        _c = _d3.connect()
+        _c.execute(f"COPY (SELECT * FROM (VALUES "
+                   f"('ACUSDT', TIMESTAMP '2026-10-23 00:00:00', 10.0)"
+                   f",('BCUSDT', TIMESTAMP '2026-10-23 00:00:00', 11.0)"
+                   f",('CCUSDT', TIMESTAMP '2026-10-23 00:00:00', 12.0)"
+                   f") AS t(symbol, ts, open_interest)) TO '{_q(_p)}' (FORMAT parquet)")
+        _c.close()
+        _set_detail(root, "open_interest", rows=3, detail="fixture｜合并写（结构化字段）",
+                    extra={"rows_baseline": 2, "rows_added": 1})
+        # 期望清单里该单元的行数也要同步（F8 只判 raw 单元，不受影响；F3c 用 footer 比 rows）
+        return None
+
+    case("合并写结构化字段自洽（2+1=3）⇒ F5 不红", merged_rows_ok,
+         expect={"F5": "PASS", "F3c": "PASS"})
 
     # 期望清单缺失 ⇒ F2 必须判红（fail-closed），不是 SKIP
     root = base / "no_inventory"

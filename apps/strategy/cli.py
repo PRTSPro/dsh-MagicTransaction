@@ -209,11 +209,16 @@ step backtest 自动管线（payload 带 strategy/bars 时）：
       `ADATA_MAT_CACHE_ROOT` 可换缓存根（测试夹具）。`mat verify` 三态：entity / cached /
       broken（**不可复现**，rc=1）。
 
-快照导出（2026-09-25 固化；基础层=行情定格 / 衍生层=fin-sql 插件，两件套成对）：
-  python -m strategy snapshot --pool pool:csi800_mainboard
+快照导出【🔴 已退役 2026-09-28 · 替代入口 = 策略 CONFIG.bars="lake"（后复权信号 + 原始价撮合双视图）】：
+  python -m strategy snapshot --i-know --pool pool:csi800_mainboard
                               --start 20220101 --end 20260828 --out base.parquet
                               [--ind-out ind.parquet --fin-sql f.sql]
                               [--limit N] [--manifest m.json] [--json]
+  🔴 **不带 `--i-know` 一律 rc=2（bad_args）且一个文件都不产**：本命令的基础层是**前复权**，
+  与双视图消费侧（后复权信号 + 原始价撮合）口径不一致；只有复现历史快照产物才需要它。
+  生产回测替代配方：① 策略写 `CONFIG.bars="lake"`；② 要财务列写 `CONFIG.fin_sql="fin_sql/<名>.sql"`
+  （管线按 PIT 现算，不再导出快照）；③ `python -m strategy backtest --strategy <文件> --start … --end latest`
+  实现模块已移入 `apps\strategy\_retired\snapshot.py`（DEF-20261110-36；`apps\strategy\snapshot.py` 不再存在）
   fin-sql 占位符：{codes} / {start} / {end} / {bars}（显式 replace，SQL 内 {} 不受影响）；
   运行时挂财务库 AS fin2（ducklake_fin，2026-09-29 迁 lake）；内置配方见 apps\strategy\fin_sql\
 
@@ -2255,20 +2260,36 @@ def _returns(args: list[str], cmd: str, as_json: bool) -> int:
 
 
 def _snapshot(args: list[str], cmd: str, as_json: bool) -> int:
-    """snapshot 命令组：基础层（行情定格）+ 衍生层（fin-sql 插件）两件套导出。
+    """快照导出（**已退役**）：缺省 rc=2 + 替代配方，只有显式 `--i-know` 才真跑。
 
-    ⚠️ **已退役（2026-09-28 直连改造）** —— 三处文档（backtest-cli / strategy-dev /
-    已知陷阱）都把它写成"退役机制"，但 CLI 仍作为正常功能暴露，且它造的**前复权**
-    基础层与双视图消费侧（后复权信号 + 原始价撮合）口径不一致；直连 `fin_sql` 配方在
-    它的连接下也必然失败（视图在另一条连接里）。**新回测请直接用 `bars="lake"`**。
-    2026-10-01（全项目 review）保留入口但加显式弃用警告（人读走 stderr，`--json` 走
-    `deprecated` 字段），避免"文档说退役、命令照跑"的认知分裂。
+    ⚠️ **已退役（2026-09-28 直连改造；2026-11-11 收口，DEF-20261110-36）** —— 三处文档
+    （backtest-cli / strategy-dev / 已知陷阱）都把它写成"退役机制"，但 CLI 仍作为正常功能
+    暴露，且它造的**前复权**基础层与双视图消费侧（后复权信号 + 原始价撮合）口径不一致；
+    直连 `fin_sql` 配方在它的连接下也必然失败（视图在另一条连接里）。**新回测请直接用
+    `bars="lake"`**。
+
+    两段修复史：
+      · 2026-10-01（全项目 review）保留入口但加显式弃用警告 —— 实测不够：警告只进 stderr，
+        `--json` 调用方与管道调用方根本看不见，且**照样产出前复权文件**（"静默 degraded"）。
+      · 2026-11-11（DEF-20261110-36）改成**默认拒跑**：不带 `--i-know` ⇒ `BadArgs`（rc=2）
+        并打印替代配方，**一个文件都不写**；实现模块移入 `_retired/snapshot.py`，
+        `--i-know` 是唯一入口（保留"复现历史快照产物"的能力，但必须显式说出口）。
     """
     import sys as _sys
     _dep = ("snapshot 已退役（2026-09-28 直连改造）：回测数据源请直接用 bars=\"lake\" 双视图。"
             "本命令仅用于复现历史快照产物，其基础层是**前复权**、与双视图口径不一致。")
-    if not as_json:
-        print(f"[deprecated] {_dep}", file=_sys.stderr)
+    i_know = "--i-know" in args
+    args = [a for a in args if a != "--i-know"]
+    if not i_know:
+        # rc=2（bad_args）：只打配方，**不碰数据、不产文件** —— 原缺陷是"警告完照跑"。
+        raise BadArgs(
+            _dep + "\n\n替代配方（生产回测一律走这条）：\n"
+                   "  ① 策略文件写 `CONFIG.bars = \"lake\"`（后复权信号 + 原始价撮合双视图）；\n"
+                   "  ② 需要财务列写 `CONFIG.fin_sql = \"fin_sql/<名字>.sql\"`（管线按 PIT 现算）；\n"
+                   "  ③ `python -m strategy backtest --strategy <文件> --start … --end latest`；\n"
+                   "  ④ 确实要复现历史快照产物（前复权基础层）⇒ 显式加 `--i-know`。")
+    # 走到这里 = 显式 `--i-know`：仍然在 stderr 留痕（stdout 留给 envelope，不污染机器接口）
+    print(f"[deprecated] {_dep}", file=_sys.stderr)
     opts = {"--pool": "", "--start": "", "--end": "", "--out": "",
             "--ind-out": "", "--fin-sql": "", "--manifest": ""}
     limit = 0
@@ -2288,7 +2309,7 @@ def _snapshot(args: list[str], cmd: str, as_json: bool) -> int:
     missing = [k for k in ("--pool", "--start", "--end", "--out") if not opts[k]]
     if missing:
         raise BadArgs(f"snapshot 缺少参数：{', '.join(missing)}")
-    from .snapshot import run_snapshot
+    from ._retired.snapshot import run_snapshot
     data = run_snapshot(
         spec=[s.strip() for s in opts["--pool"].split(",") if s.strip()],
         start=opts["--start"], end=opts["--end"], out=opts["--out"],
@@ -2296,6 +2317,7 @@ def _snapshot(args: list[str], cmd: str, as_json: bool) -> int:
         limit=limit, manifest_path=opts["--manifest"] or None)
     if isinstance(data, dict):          # 机器接口同步标注退役（见函数 docstring）
         data.setdefault("deprecated", _dep)
+        data.setdefault("degraded", True)   # 显式 degraded 标记（不是静默产出）
     _ok(cmd, data, as_json)
     return 0
 

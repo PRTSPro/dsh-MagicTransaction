@@ -203,6 +203,9 @@ STEP_WRITES: dict[str, tuple[str, ...]] = {
     #    `fact/news`（**不写任何 lake** ⇒ 与 `1`/`3`/`6c` 同形态：只声明对湖有意义的那部分，
     #    `raw` 不在 `ashare` 键的覆盖面里，声明它反而会触发 V3）。
     "8f":  ("fact",),          # ⑧f 快讯日更 → 事实层 fact/news（原始层 raw/news 同写）
+    # 🔴 2026-11-11 加（DEF-20261110-86 走 A：接线）：⑧g 公告 PDF 归档 → `ducklake_fin.ann_pdf_files`
+    #    （索引表）+ 原文 markdown 落 `ann_md\`（**不写任何 lake**，同 8f 形态：只声明对湖有意义的那部分）。
+    "8g":  ("fin",),           # ⑧g 公告 PDF 归档 → ducklake_fin.ann_pdf_files
     "9":   (),                 # ⑨backup auto → G 盘快照（不写任何 lake；备份目录不在 LAKES 里）
     "9b":  ("all",),           # ⑨b lake-maintain --key all → **9 个 lake 全写**（本条即 DEF-30 主体）
     # —— crypto（每小时只落原始层 / 23:00 cryptonight 入库）
@@ -394,7 +397,7 @@ PHASES = ("main", "ingest", "derive", "crypto", "cryptonight", "cryptobatch", "f
 #:   （不碰 lake）⇒ 归 **`derive` 族**：那是**每日 7/7** 的族（01:30 / 18:30），
 #:   而 `ingest` 族只在**工作日 17:00** 跑 ⇒ 挂 ingest 的话每个周末都有 72h 断采、O1 必红
 #:   （实测周末确有会话活动；详见 `steps` 表里该步上方的三条依据）。与 `main` 同投影 ⇒ 自检 ③c 仍成立。
-_INGEST_IDS = ("0", "1", "2", "3", "3g", "6", "6c", "6d", "8a", "8c", "8d", "8f")
+_INGEST_IDS = ("0", "1", "2", "3", "3g", "6", "6c", "6d", "8a", "8c", "8d", "8f", "8g")
 _DERIVE_IDS = ("0", "0d", "4", "5", "5g", "7", "7b", "7g", "8b", "8e", "9", "9b")
 
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
@@ -3416,6 +3419,20 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
         ("8f",  "⑧f快讯日更（默认关，见 _state\\日更\\启用_news.json）",
          P("落地", "快讯日更.py") + ["--gate"], [], False, 600),
         ("8d",  "⑧公告事件派生", P("落地", "公告事件派生.py"), ["8c"], False, 900),
+        # 🔴 2026-11-11 加（DEF-20261110-86 · 走 A 接线，**默认关**）：这是「声明 ≠ 接线」的第三例。
+        #   病灶：`公告PDF归档.py` 在仓（`--dry-run`/`--max` 齐全），但 `日更机械.py` 与
+        #   `apps\dsh_data_daily\tasks.json` 里 **"公告PDF" 命中 0 次** ⇒ 公告正文 PDF 从未被
+        #   日常归档过。**实测覆盖率**（`--coverage --json`，分母 = `ann_forecast`/`ann_express`/
+        #   `ann_disclosure` 里带 PDF 链接的公告 15,381 条，**不是全公告库**）：
+        #   ok **303**（1.97%）、purged 1,074、pending **14,004**（近 90 天：13,595 里 ok 105 = 0.77%）
+        #   ⇒ 源料层基本是空的，且此前**没有任何判据会发现它**。
+        #   `--gate` 读 `_state\日更\启用_ann_pdf.json`（**fail-closed**：缺文件/坏 JSON/`enabled != true`/
+        #   无 `approved_by`/`until` 过期 ⇒ 未启用）：未启用 ⇒ 打印原因 + **rc=0 跳过**
+        #   （跳过不是失败，否则日更链每天多一条红）；启用 ⇒ 按日拉 PDF → markdown + 索引表。
+        #   `critical=False`：PDF 是几十~上百份的慢网络活（每份 1~3s），不拖 ④⑤⑦ 主链；
+        #   独立超时 600s。deps=["8d"]：分母来自 ⑧d 派生的三张投影表，必须先有事件表。
+        ("8g",  "⑧g公告PDF归档（默认关，见 _state\\日更\\启用_ann_pdf.json）",
+         P("落地", "公告PDF归档.py") + ["--gate"], ["8d"], False, 600),
         ("8e",  "⑧e财务时点事件", P("落地", "财务时点事件落地.py"), ["8b"], False, 900),
         # 🔴 2026-10-16（备份体系审查）：**`--no-prune`** —— 删除是慢活（实测删一份 3 万文件的快照
         #    在 G: 上要 40 分钟级），留在日更里会把这个 3600s 预算的步骤拖爆。
@@ -5488,6 +5505,15 @@ def _selftest() -> int:
             "8f" in _i8f and "8f" in _m8f and "--gate" in _i8f["8f"][2]
             and "--gate" in _m8f["8f"][2] and _i8f["8f"][4] is False,
             (_i8f.get("8f", [None, None, None, None, None])[4],))
+        # ⑳m 同一形态**第三例**：公告正文 PDF（DEF-20261110-86）。改前 `公告PDF归档.py` 在仓、
+        #   参数齐全、自己还有 `--self-test`，但编排器与 `tasks.json` 里 **0 命中** ⇒ 从未被
+        #   日常跑过，覆盖率实测 ok 303/15,381 = **1.97%** 而没有任何判据会红。这条钉住"挂上了"，
+        #   改回"只有脚本没有载体" ⇒ 本断言必红（载体判据不许只写在报告里）。
+        chk("⑳m ⑧g 公告PDF归档已挂进 ingest **与** main，argv 带 `--gate`、非关键、依赖 ⑧d",
+            "8g" in _i8f and "8g" in _m8f and "--gate" in _i8f["8g"][2]
+            and "--gate" in _m8f["8g"][2] and _i8f["8g"][4] is False
+            and _i8f["8g"][3] == ["8d"] and "公告PDF归档.py" in _ds,
+            (_i8f.get("8g"), _m8f.get("8g")))
         # 两个开关读法必须**同口径**（`快讯日更.gate_state` 是正本，本文件是编排器侧副本）
         try:
             _gd = _tmp / "newsgate"

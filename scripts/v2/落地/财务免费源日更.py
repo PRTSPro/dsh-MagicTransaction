@@ -42,7 +42,9 @@ for _stream in (_sys_enc.stdout, _sys_enc.stderr):
         pass
 _KNOWN_FLAGS = ('--json', '--回填', '--期', '--重建视图', '--no-raw',
                 '--self-test', '--force-unavailable', '--out',
-                '--dry-run')   # --out 2026-10-18（J3 异路径重建）；--dry-run 2026-10-21（批 C）  # CLI 参数白名单（2026-09-30 审计 P0-2）
+                '--dry-run',   # --out 2026-10-18（J3 异路径重建）；--dry-run 2026-10-21（批 C）
+                '--fact-coverage', '--fact-backfill')  # 事实层（DEF-20261110-62）
+# CLI 参数白名单（2026-09-30 审计 P0-2）
 
 import os, sys, time, json, hashlib, zipfile
 from datetime import date, datetime
@@ -56,6 +58,7 @@ sys.path.insert(0, r"E:\A-data\scripts\v2\落地")     # `_原始层助手` 与�
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
 from _写后核对 import WriteVerifyError, commit_verified                 # noqa: E402
 from _原始层助手 import set_raw, raw_state                              # noqa: E402
+from 路径 import FACT_ROOT                                             # noqa: E402
 
 # 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
 # 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
@@ -143,7 +146,11 @@ def _self_test() -> int:
     """`--self-test`：断言"源不可得"判据**窄**、且 rc 语义**真失败仍红**。"""
     bad = []
 
+    _n_assert = 0
+
     def ck(name, cond, extra=""):
+        nonlocal _n_assert
+        _n_assert += 1
         print(("  ✓ " if cond else "  ✗ ") + name + (("  " + extra) if extra else ""))
         if not cond:
             bad.append(name)
@@ -168,7 +175,41 @@ def _self_test() -> int:
         ck("账本一致：登记的 26 期从无 ok 记录", n_ok == 0, "ok 命中 %d" % n_ok)
     except Exception as e:                  # noqa: BLE001
         print("  ⚠ 账本一致性检查**跳过**（库不可用：%s）" % str(e)[:60])
-    print("判读：%s（%d 项断言，%d 失败）" % ("PASS" if not bad else "FAIL", 8, len(bad)))
+    # ── 事实层（DEF-20261110-62）──────────────────────────────────────────
+    p = fact_period_path("20260930")
+    ck("fact_period_path 落点 = gpcw_src/<期>.parquet",
+       p.name == "20260930.parquet" and p.parent.name == "gpcw_src", str(p))
+    try:
+        import pandas as _pd
+        import shutil as _sh
+        import tempfile as _tf
+        _saved = globals()["FACT_ROOT"]
+        _td = Path(_tf.mkdtemp(prefix="fin_fact_"))
+        globals()["FACT_ROOT"] = _td
+        try:
+            _df = _pd.DataFrame({"period": ["20260930", "20260930"],
+                                 "code": ["000001", "000002"],
+                                 "ts_code": ["000001.SZ", "000002.SZ"],
+                                 "report_date": ["20260930", "20260930"],
+                                 "c001": [1.0, 2.0]})
+            _r1 = write_period_fact("20260930", _df, filename="gpcw20260930.zip", filehash="abc")
+            _r2 = write_period_fact("20260930", _df, filename="gpcw20260930.zip", filehash="abc")
+            _md = json.loads(_fact_meta_path(fact_period_path("20260930"))
+                             .read_bytes().decode("utf-8"))
+            ck("事实层原子落盘 + 幂等（两次都 2 行 / _meta 记 md5·sha256·列数 / 无 .tmp 残留）",
+               _r1["rows"] == 2 and _r2["rows"] == 2 and _md["rows"] == 2
+               and _md["source_md5"] == "abc" and len(_md["sha256"]) == 64
+               and _md["columns"] == 5
+               and not fact_period_path("20260930").with_name(
+                   "20260930.parquet.tmp").exists(),
+               f"{_r1} / {_md}")
+        finally:
+            globals()["FACT_ROOT"] = _saved
+            _sh.rmtree(_td, ignore_errors=True)
+    except Exception as e:                  # noqa: BLE001
+        ck("事实层落盘自检", False, f"{type(e).__name__}: {str(e)[:120]}")
+
+    print("判读：%s（%d 项断言，%d 失败）" % ("PASS" if not bad else "FAIL", _n_assert, len(bad)))
     return 0 if not bad else 1
 
 
@@ -393,8 +434,122 @@ def import_period(con, filename, filehash, force=False):
                              expect=len(df), label=filename)
     con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
                 ("gpcw", filename, period, filehash or "", n_back, "ok"))
+    # 🔴 事实层（DEF-20261110-62）：与入库**同一份 df**落 parquet —— 落盘失败**不阻断取数**，
+    # 但必须显式告警（否则又会变成"日更绿、事实层冻着"的老病灶）。
+    try:
+        fr = write_period_fact(period, df, filename=filename, filehash=filehash or "")
+        if not fr.get("skipped"):
+            log(f"  事实层：{fr['rows']:,} 行 → {fr['path']}")
+    except Exception as e:  # noqa: BLE001
+        log(f"  ⚠ {filename} 事实层落盘失败（{str(e)[:120]}）—— 已继续，业务层不受影响")
     log(f"  {filename}: {n_back:,} 行（回读核对通过）,{time.time()-t0:.0f}s")
     return n_back
+
+
+# ---------------------------------------------------------------- 事实层
+# 🔴 DEF-20261110-62（2026-11-11）：三层铁律要求「原始层 → 事实层 → 业务层」，而财务域
+# 此前只有「原始层 → 业务层（src_gpcw）」—— 事实层唯一写方是**已退役**的
+# `财务数据落地.py`（走 tushare，凭据 2026-10-19 已死）⇒ `fact\income\2026.parquet`
+# 冻在 2026-09-30，业务层**不可从事实层重建**，而日更链天天绿。
+# 本段把每期 gpcw 的**清洗结果**（= 入库 src_gpcw 的同一份 df）落成事实层 parquet：
+#   `FACT_ROOT/gpcw_src/<期>.parquet` + `<期>_meta.json`
+# 存量期（2026-11-11 之前）没有事实层 —— 由 `--fact-backfill` 从业务层显式回填。
+FACT_ON = True
+
+
+def fact_period_path(period: str) -> Path:
+    """事实层落点（单一真相）：`gpcw_src/<YYYYMMDD>.parquet`。"""
+    return FACT_ROOT / "gpcw_src" / f"{period}.parquet"
+
+
+def _fact_meta_path(p: Path) -> Path:
+    return p.with_name(p.stem + "_meta.json")
+
+
+def write_period_fact(period: str, df, *, filename: str, filehash: str) -> dict:
+    """把一期 gpcw 的清洗结果落成事实层 parquet（**原子落盘 + 写后回读**）。
+
+    🔴 硬约束 3：不许直接写 `fact\\`，一律 `.parquet.tmp` → `os.replace`；
+    `executemany`/复用业务层连接都不许（这里用独立 duckdb 连接，避免长事务挂在 lake 上）。
+    """
+    import duckdb as _dd
+
+    if not FACT_ON:
+        return {"skipped": True}
+    p = fact_period_path(period)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    if tmp.exists():
+        tmp.unlink()
+    con2 = _dd.connect()
+    try:
+        con2.register("_df_fact", df)
+        cols = ", ".join(df.columns)
+        con2.execute(f"COPY (SELECT {cols} FROM _df_fact) TO '{tmp.as_posix()}' (FORMAT parquet)")
+        con2.unregister("_df_fact")
+        n = int(con2.execute(f"SELECT count(*) FROM read_parquet('{tmp.as_posix()}')").fetchone()[0])
+        if n != len(df):
+            raise RuntimeError(f"事实层回读 {n} 行 ≠ 写入 {len(df)} 行（{filename}）")
+    finally:
+        con2.close()
+    os.replace(tmp, p)
+    meta = {
+        "dataset": "gpcw_src", "period": period, "filename": filename,
+        "rows": len(df), "source_md5": filehash or "",
+        "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+        "source_kind": "raw", "source_detail": f"raw:gpcw {filename}",
+        "rebuildable": True, "columns": len(df.columns),
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "tool_version": "财务免费源日更/1.0.0",
+    }
+    _fact_meta_path(p).write_bytes(json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8"))
+    return {"rows": len(df), "path": str(p)}
+
+
+def fact_periods() -> list[str]:
+    """事实层现有的期（`--fact-coverage` / 重建用）。"""
+    d = FACT_ROOT / "gpcw_src"
+    if not d.is_dir():
+        return []
+    return sorted(p.stem for p in d.glob("*.parquet") if p.is_file() and not p.name.endswith(".tmp"))
+
+
+def fact_coverage(con=None) -> dict:
+    """事实层 vs 业务层账本的期覆盖（`--fact-coverage`）。"""
+    have = fact_periods()
+    out = {"fact_dir": str(FACT_ROOT / "gpcw_src"), "fact_periods": len(have),
+           "fact_min": have[0] if have else None, "fact_max": have[-1] if have else None}
+    if con is not None:
+        ok = [r[0] for r in con.execute(
+            "SELECT DISTINCT period FROM fin_import_log WHERE status='ok' AND source='gpcw' "
+            "ORDER BY 1").fetchall()]
+        miss = sorted(set(ok) - set(have))
+        out.update({"lake_periods": len(ok), "missing_fact": len(miss),
+                    "missing_fact_sample": miss[:10],
+                    "covered_pct": round(100.0 * (len(ok) - len(miss)) / len(ok), 2) if ok else None})
+    return out
+
+
+def backfill_fact(con) -> dict:
+    """从业务层 `src_gpcw` **显式回填**事实层（幂等；已存在的期跳过）。"""
+    import pandas as pd
+
+    have = set(fact_periods())
+    periods = [r[0] for r in con.execute(
+        "SELECT DISTINCT period FROM src_gpcw WHERE period IS NOT NULL ORDER BY 1").fetchall()]
+    n_new = n_skip = n_rows = 0
+    for p in periods:
+        if p in have:
+            n_skip += 1
+            continue
+        df = con.execute("SELECT * FROM src_gpcw WHERE period = ?", [p]).fetch_df()
+        md5 = con.execute("SELECT md5 FROM fin_import_log WHERE period=? AND status='ok' "
+                          "ORDER BY imported_at DESC LIMIT 1", [p]).fetchone()
+        write_period_fact(p, df, filename=f"gpcw{p}.zip", filehash=(md5[0] if md5 else ""))
+        n_new += 1
+        n_rows += len(df)
+    assert isinstance(pd, object)
+    return {"periods": len(periods), "written": n_new, "skipped": n_skip, "rows": n_rows}
 
 
 def rebuild_core_view(con):
@@ -573,6 +728,31 @@ def main() -> int:
     if "--no-raw" in sys.argv:
         set_raw(False)
         log(f"原始层:关闭（{raw_state()}）")
+    # ── 事实层（DEF-20261110-62）：覆盖读数 / 存量回填 ─────────────────────
+    #   两者都**显式点名才跑**，不进日更默认路径；`--fact-backfill` 只写事实层、不碰业务层。
+    if "--fact-coverage" in sys.argv:
+        _c = duckdb.connect()
+        try:
+            lake_attach(_c, "fin", alias="fin2", ro=True, use=True)
+            cov = fact_coverage(_c)
+        finally:
+            _c.close()
+        print(json.dumps({"schema": 1, "ok": True, "command": "财务免费源日更",
+                          "data": cov}, ensure_ascii=False, default=str), flush=True)
+        return 0
+    if "--fact-backfill" in sys.argv:
+        _c = duckdb.connect()
+        try:
+            lake_attach(_c, "fin", alias="fin2", ro=True, use=True)
+            res = backfill_fact(_c)
+        finally:
+            _c.close()
+        log(f"事实层回填：{res['periods']} 期（写 {res['written']} / 跳过 {res['skipped']}，"
+            f"{res['rows']:,} 行）")
+        print(json.dumps({"schema": 1, "ok": True, "command": "财务免费源日更",
+                          "data": {"backfill": res}}, ensure_ascii=False, default=str), flush=True)
+        return 0
+
     # 🔴 `--dry-run` 短路（2026-10-21 批 C）：必须落在**第一次写入之前** ——
     #    真跑的写从 `lake_attach(ro=False)` 的写挂载 + 逐期 DELETE+INSERT src_gpcw /
     #    fin_import_log，以及 `原始层.write`、`_state\财务\gpcw` 缓存落盘开始。

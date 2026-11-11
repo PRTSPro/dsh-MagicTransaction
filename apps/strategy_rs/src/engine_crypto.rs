@@ -900,6 +900,15 @@ pub struct RulesCtx {
     pub filters: Option<SymbolFilters>,
     /// 杠杆档位检出的**拒单**（点名：符号 / 请求杠杆 / 实际上限 / 名义额）
     pub lever_rejects: Vec<String>,
+    /// 🔴 **A 类**：请求杠杆 > 该标的 `leverageBracket` 首档上限（DEF-20261109-02 拆桶）
+    pub lever_rejects_first_tier: usize,
+    /// 🔴 **B 类**：名义额 > 该杠杆档的 `notional_cap`（DEF-20261109-02 拆桶）
+    ///
+    /// 为什么要拆：`rejects_n` 原来是 A+B 混一桶 ⇒ 读到 "5 笔拒单" 时无法判断
+    /// 是"杠杆配错了"（策略该改）还是"这一档下名义额太大"（该降杠杆或减仓）。
+    /// 两类的处置完全不同，混在一起就是**不可解释的读数**。
+    /// `rejects_n` 保持 = A+B（兼容既有产物与消费侧），A/B 各自另有计数。
+    pub lever_rejects_notional_cap: usize,
     /// 下单过滤器检出的**拒单**（点名：符号 / 规模 / 下限）
     pub filter_rejects: Vec<String>,
     /// 本轮涉及但档位表/过滤器表**未覆盖**的符号（不静默，进产物）
@@ -1553,6 +1562,10 @@ pub struct CryptoSummary {
     pub leverage_caps_uncovered: Vec<String>,
     /// 杠杆档位/下单过滤器引起的**拒单条数**与拒单原因（前 20 条，逐条点名）。
     pub leverage_cap_rejects_n: usize,
+    /// A 类（请求杠杆 > 首档上限）与 B 类（名义额 > 该档 cap）各自的条数 —— DEF-20261109-02。
+    /// `leverage_cap_rejects_n` = A + B（保持兼容）；这两项只做**可解释性**。
+    pub leverage_cap_rejects_first_tier_n: usize,
+    pub leverage_cap_rejects_notional_cap_n: usize,
     /// **保证金不足（开仓即强平）** 的拒单条数与前 20 条点名（DEF-20261109-03）。
     /// 与 `leverage_cap_rejects_n` **分开两桶**：前者是"档位/过滤器"，本项是
     /// "初始保证金 < 维持保证金"（见 `apply_order_rules` 第三道校验）。
@@ -3029,6 +3042,9 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
         }),
         leverage_caps_uncovered: rules.lever_uncovered.clone(),
         leverage_cap_rejects_n: rules.lever_rejects.len(),
+        // A/B 拆桶（DEF-20261109-02）：混桶的 rejects_n 无法解释"该改杠杆还是该减仓"
+        leverage_cap_rejects_first_tier_n: rules.lever_rejects_first_tier,
+        leverage_cap_rejects_notional_cap_n: rules.lever_rejects_notional_cap,
         // 第三道校验的拒单（DEF-20261109-03）：独立一桶，绝不并进 lever_rejects
         margin_short_n: rules.margin_short_rejects.len(),
         margin_short_samples: rules
@@ -3879,6 +3895,7 @@ fn apply_order_rules(
                 "{code}: 请求 {lev}x 超过该标的交易所杠杆上限 {max_lev}x（leverageBracket 首档）"
             );
             rules.lever_rejects.push(msg.clone());
+            rules.lever_rejects_first_tier += 1;
             return Err(format!("杠杆档位拒单：{msg}"));
         }
         let cap = b.max_notional_at(code, lev).unwrap_or(f64::INFINITY);
@@ -3888,6 +3905,7 @@ fn apply_order_rules(
                 "{code}: {lev}x 下名义额 {notional:.2} 超过交易所档位上限 {cap:.2}（leverageBracket）"
             );
             rules.lever_rejects.push(msg.clone());
+            rules.lever_rejects_notional_cap += 1;
             return Err(format!("杠杆档位拒单：{msg}"));
         }
     }
@@ -8338,7 +8356,47 @@ mod tests {
             "拒单理由必须点名符号与实际杠杆上限：{reason}"
         );
         assert_eq!(s.leverage_cap_rejects_n, 1);
+        // DEF-20261109-02：这 1 笔必须落在 **A 类**（首档杠杆超限），B 类（名义超档）为 0
+        assert_eq!(s.leverage_cap_rejects_first_tier_n, 1);
+        assert_eq!(s.leverage_cap_rejects_notional_cap_n, 0);
         assert!(s.leverage_caps_uncovered.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// DEF-20261109-02：**A/B 拆桶** —— 名义额超该杠杆档 `notional_cap` 必须落 **B 类**
+    /// （原来与"首档杠杆超限"混进同一个 `rejects_n`，读到 5 笔也判不出该改杠杆还是该减仓）。
+    #[test]
+    fn leverage_bracket_notional_cap_breach_goes_to_b_bucket() {
+        let path = tmp_json(
+            "brk_notional",
+            r#"{"symbols":{"BTCUSDT":{"max_leverage":20.0,"brackets":[
+                 {"notional_cap":150000.0,"max_leverage":20.0},
+                 {"notional_cap":1000000.0,"max_leverage":10.0}]}}}"#,
+        );
+        let bars = [
+            "'BTCUSDT','2026-10-01 00:00:00',100.0,100.0,100.0,100.0,0,0",
+            "'BTCUSDT','2026-10-01 00:01:00',100.0,100.0,100.0,100.0,0,0",
+        ];
+        // weight 是**权益比例**（须 ≤1）⇒ 用大资金把名义额顶到 cap 之上：
+        // 2,000,000 × 0.9 = 1.8M > 10x 档 cap 1.0M
+        let dec = ["'BTCUSDT','2026-10-01 00:00:00','buy',0.9"];
+        let (b, d) = fixture_dec_cols(&bars, "ts_code, time, action, weight", &dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 2_000_000.0;
+        c.leverage = 10.0; // ≤ 首档 20x ⇒ 不触发 A 类
+        c.leverage_brackets = Some(path.clone());
+        let s = run(&store, &c).expect("run");
+        assert_eq!(s.trades.len(), 0, "超档名义额不该成交");
+        assert_eq!(s.rejects.len(), 1, "应拒单：{:?}", s.rejects);
+        assert!(
+            s.rejects[0].reason.contains("BTCUSDT") && s.rejects[0].reason.contains("档位上限"),
+            "拒单理由必须点名符号与档位上限：{}",
+            s.rejects[0].reason
+        );
+        assert_eq!(s.leverage_cap_rejects_n, 1, "总计数 = A + B");
+        assert_eq!(s.leverage_cap_rejects_first_tier_n, 0, "不是 A 类");
+        assert_eq!(s.leverage_cap_rejects_notional_cap_n, 1, "必须落 B 类");
         let _ = std::fs::remove_file(&path);
     }
 

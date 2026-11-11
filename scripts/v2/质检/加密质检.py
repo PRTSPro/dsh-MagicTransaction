@@ -103,11 +103,21 @@ r"""
                                `unit.rows` == 明细 `rows` 之和；明细 `symbol` 不许为空。
                                ⇒ 防「两套账打架」（unit 说 100 万、明细加起来 99 万而没人发现）。
     C15 事实层↔业务层逐日对账（2026-10-28，P4.3 收尾）**两档，判词里明写档位**：
-                               · **轻档（缺省，秒级）**：`import_log` unit.rows ↔ 事实层
-                                 `_meta.json.rows` —— 验的是**账本记得对不对**，
-                                 **不是**「库里真的是这么多」⇒ 轻档通过 ≠ 硬证据。
+                               · **轻档（缺省，秒级 +3s）**：两路**都判**
+                                 ① `import_log` unit.rows ↔ 事实层 `_meta.json.rows`
+                                    —— 验的是**账本记得对不对**；
+                                 ② **业务层真 `count(*)`** ↔ 事实层 `_meta.json.rows`，限定 5 张
+                                    **无档位表**（funding / open_interest / long_short /
+                                    taker_ratio / metrics_5m，合计实测 3.0s）—— 这才是
+                                    "库里真的是这么多"。
+                                 🔴 ② 是 **2026-11-11（DEF-20261104-09）** 才补的：此前轻档只有 ①，
+                                 而账本与事实层恒等 ⇒ "业务层与事实层已经分叉"的日子一路判绿
+                                 （`long_short/2026-10-03`：事实层 12,844/181 只 vs 业务层
+                                 17,092/240 只，而账本写的正是 12,844）。**kline 不在 ② 内**
+                                 （9.5 亿行、GROUP BY 12.2s）⇒ 留给硬档，这是**成本**分工、
+                                 不是口径放宽；判词里明写"kline 仍需 --full"。
                                · **硬档（`--full`，分钟级）**：业务层逐 (dataset,freq,day)
-                                 **真 `count(*)`** ↔ 事实层 `_meta.rows` —— 这才是硬证据。
+                                 **六表真 `count(*)`** ↔ 事实层 `_meta.rows`。
                                  不等**只允许** `day_source.conflict_kind ∈ {raw_fuller, raw_only}`
                                  且差值 == `source_conflicts.json` 的 delta；其余不等 ⇒ FAIL 并点名
                                  （dataset/freq/day/事实层/业务层/差）。
@@ -3562,8 +3572,12 @@ def _fact_meta_rows() -> dict:
     return out
 
 
-def _lake_day_counts(con) -> dict:
-    """业务层逐 (dataset,freq,day) 真行数（6 个 GROUP BY；重档专用）。"""
+def _lake_day_counts(con, *, include_kline: bool = True) -> dict:
+    """业务层逐 (dataset,freq,day) 真行数（6 个 GROUP BY；重档专用）。
+
+    `include_kline=False` ⇒ 跳过 `kline`（9.5 亿行、GROUP BY 实测 12.2s）只算 5 张
+    无档位表（合计实测 3.0s）—— 供**轻档**（默认档）做真行数对账用（DEF-20261104-09）。
+    """
     out = {}
     q = [("kline", "SELECT freq, CAST(ts AS DATE) AS d, count(*) FROM kline GROUP BY 1,2"),
          ("funding", "SELECT '', CAST(funding_time AS DATE), count(*) FROM funding GROUP BY 1,2"),
@@ -3571,6 +3585,8 @@ def _lake_day_counts(con) -> dict:
          ("long_short", "SELECT '', CAST(ts AS DATE), count(*) FROM long_short GROUP BY 1,2"),
          ("taker_ratio", "SELECT '', CAST(ts AS DATE), count(*) FROM taker_ratio GROUP BY 1,2"),
          ("metrics_5m", "SELECT '', CAST(ts AS DATE), count(*) FROM metrics_5m GROUP BY 1,2")]
+    if not include_kline:
+        q = q[1:]
     for ds, sql in q:
         for freq, d, n in con.execute(sql).fetchall():
             out[(ds, freq or "", str(d))] = int(n)
@@ -3702,8 +3718,51 @@ def c15_classify(meta: dict, have: dict, flags: dict, confs: dict, deltas: dict 
     return bad, lossy, ok_allowed, base_superset
 
 
-def _c15_base_split(base_sup: list) -> str:
+#: 轻档（**默认档**，= 日更 b8 跑的那一档）做**真行数**对账的表（2026-11-11，DEF-20261104-09）。
+#:
+#: 为什么是这 5 张：它们**没有档位维度**（`freq` 恒空），一天一次 GROUP BY 实测
+#: 合计 **3.0s**（funding 0.75 / open_interest 0.64 / long_short 0.55 / taker_ratio 0.85 /
+#: metrics_5m 0.22）⇒ 放进默认档不心疼。
+#: ⚠️ `kline` **不在内**：9.5 亿行、GROUP BY 实测 **12.2s**，且它的行数已由 C14（账本↔库逐日）
+#:    与 C3/C12 侧面覆盖 ⇒ 留给硬档 `--full`（这一条是**成本**分工，不是口径放宽）。
+C15_LIGHT_DATASETS = ("funding", "open_interest", "long_short", "taker_ratio", "metrics_5m")
+
+
+def c15_light_cmp(meta: dict, led: dict, lake5: dict, flags: dict, confs: dict,
+                  deltas: dict | None = None):
+    """**轻档（默认档）的两条对账**（纯函数，`--selftest` 覆盖；DEF-20261104-09 的正身）。
+
+    2026-11-11 前，轻档只做 ①（`import_log` 账本 ↔ 事实层 `_meta.rows`）⇒ 实测三条口径缝隙
+    让"业务层与事实层已分叉"的日子一路判绿（`long_short/2026-10-03`：事实层 12,844/181 只
+    vs 业务层 17,092/240 只，而账本写的正是 12,844 ⇒ 轻档 PASS）。现在补 ②：
+
+      ① `bad_led`：账本 ↔ 事实层（原口径，一字未改 —— 它验的是"账记得对不对"）；
+      ② `bad_cnt`：**这 5 张表业务层真 `count(*)` ↔ 事实层 `_meta.rows`**（`lake5` 由
+         `_lake_day_counts(con, include_kline=False)` 现算）⇒ 验的是"库里真的是这么多"。
+
+    → `(bad_led, bad_cnt, lossy, ok_allowed, base_led, base_cnt)`；两个 `bad` 桶**分开返回**，
+      判词里必须**分两句点名**（哪个是账本分叉、哪个是库实分叉），不许混成一句；
+      `base_superset` 也**按来源分成两桶**返回 —— 两路比的是不同对象（账本 / 业务层），
+      合并成一张表就得给它们贴同一个标签 ⇒ 必然把一侧的行数标成另一侧（2026-11-11 修）。
+
+    🔴 归因仍走**同一个** `c15_classify()`（轻/硬两档共用 ⇒ 口径不可能漂）：
+      `deltas` 必须一并传（缺了会让"逐单元允许差异台账"里的单元在轻档变红、硬档却绿
+      ⇒ 恰好制造验收禁止的"默认红 / 全量绿"）。
+    """
+    bad_led, lossy, ok_allowed, base_led = c15_classify(meta, led, flags, confs, deltas=deltas)
+    m5 = {k: v for k, v in meta.items() if k[0] in C15_LIGHT_DATASETS}
+    bad_cnt, _l5, ok_cnt, base_cnt = c15_classify(m5, lake5, flags, confs, deltas=deltas)
+    return bad_led, bad_cnt, lossy, ok_allowed + ok_cnt, base_led, base_cnt
+
+
+def _c15_base_split(base_sup: list, side: str = "账本") -> str:
+
     """把 `base_superset` 桶渲染成判词片段（**轻/硬两档共用** ⇒ 措辞不会漂）。
+
+    `side` = 被比较那一侧的名字：硬档比的是**业务层真行数**（真 `count(*)`）、轻档第 ① 路比**账本**、
+    第 ② 路比**业务层真行数**。⚠️ 2026-11-11（DEF-20261104-09）：此前没有这个参数、
+    措辞里写死"账本" ⇒ 硬档与轻档第 ② 路（比的都是业务层）**把业务层行数标成了账本行数**；
+    数字本身没错，但标签错会让人去查错地方。
 
     🔴 2026-11-10（Lead 授权；拍板① 边界③ 的落地）：原**轻档**把 `c15_classify` 的第 4 个
     返回值丢成 `_base` ⇒ "不可重建基线按 ⊇ 容忍"的单元被**静默计入"逐个对得上"**。
@@ -3727,9 +3786,9 @@ def _c15_base_split(base_sup: list) -> str:
         f0, l0 = items[0][1], items[0][2]
         _l0 = "None" if l0 is None else f"{l0:,}"
         _d0 = 0 if l0 is None else l0 - f0
-        parts.append(f"{g} {days[0]}..{days[-1]}（{len(days)} 天，事实层 {f0:,} vs 账本 "
+        parts.append(f"{g} {days[0]}..{days[-1]}（{len(days)} 天，事实层 {f0:,} vs {side} "
                      f"{_l0}，差 {_d0:+d}）")
-    return (f" / **{len(base_sup):,} 个「不可重建基线」单元按 `账本 ⊇ 事实层` 容忍**"
+    return (f" / **{len(base_sup):,} 个「不可重建基线」单元按 `{side} ⊇ 事实层` 容忍**"
             f"（**共 {len(per)} 组**；不按 `==` 判：它们的事实层是冻结旧库导出的存量基线，"
             f"旧库冻结后 v2 又经多轮"
             f"补数变得更全；按台账归类：" + "、".join(f"{k} {v}" for k, v in sorted(bk.items()))
@@ -3855,6 +3914,41 @@ def _selftest_c15_cases() -> list:
                   "明示「另 1 组」；第 4 组不许被静默吞掉",
                   chk13, f"共4组={'共 4 组' in _t13} 前3点名={'kline|1d' in _t13 and 'funding' in _t13} "
                          f"第4组未出现={'open_interest' not in _t13} 另1组={'另 1 组' in _t13}"))
+    # ⑮ DEF-20261104-09：轻档（默认档）必须能看见"业务层与事实层已分叉"。
+    #    负例化身 = 把 ② 的真行数换成传 `led`（退回"只比账本"）⇒ ⑮ 必须立刻变红（⑮b 反向证）。
+    _MK = ("long_short", "", "2026-10-03")
+    _meta15 = {_MK: 1000}
+    _led15 = {_MK: 1000}          # 账本与事实层一致（原口径的假绿现场）
+    _lake15 = {_MK: 999}          # 业务层真 count(*) 少 1 行
+    _bl, _bc, _ls, _ok, _bsl, _bsc = c15_light_cmp(
+        _meta15, _led15, _lake15, {_MK: True}, {_MK: ""})
+    cases.append(("C15⑮ 轻档必须对「事实层 1,000 / 业务层 999」判红（账本一致也不行）"
+                  "—— 这就是 DEF-20261104-09 的假绿现场",
+                  _bl == [] and len(_bc) == 1 and _bc[0][0] == _MK and _bc[0][1] == 1000
+                  and _bc[0][2] == 999,
+                  f"bad_led={len(_bl)} bad_cnt={_bc}"))
+    _bl2, _bc2, _ls2, _ok2, _bsl2, _bsc2 = c15_light_cmp(
+        _meta15, _led15, _led15, {_MK: True}, {_MK: ""})
+    cases.append(("C15⑮b 负例化身：把真行数对账**退回成比账本**（`lake5=led`）⇒ 同一单元**不红**"
+                  "（证明⑮真能区分口径，不是恒红的死用例）",
+                  _bl2 == [] and _bc2 == [], f"bad_led={len(_bl2)} bad_cnt={len(_bc2)}"))
+    _MK2 = ("funding", "", "2026-09-29")
+    _bl3, _bc3, _ls3, _ok3, _bsl3, _bsc3 = c15_light_cmp(
+        {_MK2: 2859}, {_MK2: 2859}, {_MK2: 2842}, {_MK2: True}, {_MK2: ""})
+    cases.append(("C15⑮c 反向也要红：**业务层比事实层少**（2,842 < 2,859）⇒ 判红并给两侧行数"
+                  "（⊇ 容忍只对 `rebuildable=False` 的基线族生效，见拍板①边界②）",
+                  len(_bc3) == 1 and _bc3[0][1] == 2859 and _bc3[0][2] == 2842,
+                  f"bad_cnt={_bc3}"))
+    _bl4, _bc4, _ls4, _ok4, _bsl4, _bsc4 = c15_light_cmp(
+        {_MK2: 2859}, {_MK2: 2859}, {_MK2: 2868}, {_MK2: False}, {_MK2: "source_window_expired"})
+    _t4 = _c15_base_split(_bsc4, side="业务层")
+    cases.append(("C15⑮d 拍板①兼容：`rebuildable=False` + 台账 `source_window_expired` + 业务层更全"
+                  " ⇒ 不判红、进 base_superset 桶（轻/硬两档共用同一纯函数，口径不可能漂）；"
+                  "且**标签必须是「业务层」不是「账本」**（数字同一个、标签错会查错地方）",
+                  _bc4 == [] and len(_bsl4) == 0 and len(_bsc4) == 1
+                  and _bsc4[0][0] == _MK2 and "vs 业务层 2,868" in _t4
+                  and "业务层 ⊇ 事实层" in _t4 and "账本" not in _t4,
+                  f"bad_cnt={len(_bc4)} base_cnt={_bsc4} 片段={_t4[:96]}"))
     return cases
 
 
@@ -3872,30 +3966,48 @@ def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
                 "SELECT dataset, freq, CAST(trade_date AS DATE), rows FROM import_log "
                 "WHERE granularity='unit' AND status='ok'").fetchall():
             led[(ds, freq or "", str(d))] = int(n)
-        bad, lossy, _, base_sup = c15_classify(meta, led, flags, confs)
+        lake5 = _lake_day_counts(con, include_kline=False)
+        _deltas = _allowed_deltas()
+        bad_led, bad_cnt, lossy, _ok, base_led, base_cnt = c15_light_cmp(
+            meta, led, lake5, flags, confs, _deltas)
         # ★ 2026-11-10（Lead 授权）：**轻档也必须点名 `base_superset`** —— 拍板① 边界③ 明写
         #    "命中后进 `base_superset` 桶并在判词里逐类点名条数，**不许静默计入通过**"，
         #    而原轻档把第 4 个返回值丢成 `_base` ⇒ 26 个单元被静默算进"逐个对得上"（实测失真）。
         #    ⚠️ 只补报告：`c15_classify()` 的判定逻辑一个字没动。
-        _sp = _c15_base_split(base_sup)
-        if bad:
-            ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 账本 {l}" for k, m, l in bad[:4])
-            rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 vs 事实层）", "FAIL",
-                    f"**{len(bad):,} 个单元**对不上（事实层 _meta.rows ≠ import_log unit.rows）——"
-                    f"账本与事实层已经分叉，先修账本（重跑对应单元入库）；例：{ex}{_sp}")
+        # ⚠️ 2026-11-11：两路 base 桶**各带各的标签**（账本 / 业务层）—— 合并渲染会给
+        #    业务层行数贴上"账本"标签（同一个数字，查错地方）。
+        _sp = _c15_base_split(base_led, side="账本") + _c15_base_split(base_cnt, side="业务层")
+        _nbase = len({*(k for k, *_ in base_led), *(k for k, *_ in base_cnt)})
+        _n5 = sum(1 for k in meta if k[0] in C15_LIGHT_DATASETS)
+        if bad_led or bad_cnt:
+            seg = []
+            if bad_led:
+                ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 账本 {l}"
+                               for k, m, l in bad_led[:3])
+                seg.append(f"**{len(bad_led):,} 个单元账本分叉**（事实层 _meta.rows ≠ "
+                           f"import_log unit.rows）：{ex}")
+            if bad_cnt:
+                ex = "; ".join(
+                    f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 业务层 {l:,}"
+                    f"（差 {0 if l is None else l - m:+d}）" for k, m, l in bad_cnt[:4])
+                seg.append(f"**{len(bad_cnt):,} 个单元库实分叉**（{len(C15_LIGHT_DATASETS)} 张无档位表"
+                           f"业务层真 count(*) ≠ 事实层 _meta.rows）：{ex}")
+            rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 + 真 count(*)）", "FAIL",
+                    "；".join(seg) + _sp)
         elif lossy:
             ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 账本 {l:,}（{w}）"
                            for k, m, l, w in lossy[:3])
-            rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 vs 事实层）", "WARN",
+            rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 + 真 count(*)）", "WARN",
                     f"{len(meta):,} 个单元中 **{len(lossy):,} 个是已登记的有损基线**"
                     f"（`_meta.rebuildable=false` + 台账 `source_skipped/raw_fuller/raw_only` ⇒ "
                     f"业务层比事实层更全，**重跑修不回来**、不是账本分叉）：{ex}{_sp}；"
-                    f"⚠️ 本档只验账本，硬证据需 `--full`（逐日真 count(*)）")
+                    f"⚠️ `kline` 的真行数仍需 `--full`")
         else:
-            rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 vs 事实层）", "PASS",
-                    f"{len(meta) - len(base_sup):,} 个单元逐个对得上（事实层 _meta.rows == "
-                    f"import_log unit.rows）{_sp}；"
-                    f"⚠️ 本档**只验账本**，硬证据需 `--full`（逐日真 count(*)）")
+            rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 + 真 count(*)）", "PASS",
+                    f"{len(meta) - _nbase:,} 个单元逐个对得上"
+                    f"（事实层 _meta.rows == import_log unit.rows == "
+                    f"业务层真 count(*)，后者仅核 {_n5:,} 个 {len(C15_LIGHT_DATASETS)} 张无档位表单元）"
+                    f"{_sp}；⚠️ `kline` 的真行数仍需 `--full`（9.5 亿行、GROUP BY 12.2s）")
         return
     lake = _lake_day_counts(con)
     bad, lossy, ok_allowed, base_sup = c15_classify(meta, lake, flags, confs,

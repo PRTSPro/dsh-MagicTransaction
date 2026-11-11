@@ -45,6 +45,21 @@ r"""CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」
                            来由：契约冻结清单 §1.A 的 envelope 是**全部对外接口**的契约，
                            而 2026-10-26 审计发现 A1~A5 只冻 Rust 侧、147 个 Python CLI 零冻结，
                            且 2 个脚本的 `--json` 输出**裸 dict**（机器解析直接失败）却只 WARN。
+  F20 **注册表 `dry` ↔ 实测 `--dry-run`**（2026-11-11，DEF-20261110-11）
+                           `dry=True` 却没这个旗标 ⇒ **FAIL**：注册表在**谎报能力**，Agent 照它
+                           写命令会当场 bad_args。反向（`dry=False` 却实测有）⇒ W14 漏记。
+                           口径：动态档以 **`--help` 文本**为准 —— `declared` 会**过抽**
+                           （源码里当字符串出现的旗标也算；实测本判据自己被过抽成"有 --dry-run"）。
+  F21 **注册表 `machine=True` ⇒ 必须真有 `--json`**（同上）
+                           否则 **FAIL**；仅 `MACHINE_JSON_DEBT` 登记的（写清分片/理由）降 W19。
+                           反向（`machine=False` 却实测有 `--json`）⇒ W18 漏记。
+                           ⚠️ 退役行（`retired=True`）两侧都不判：它们的参数面**按设计全不可达**
+                           （默认 rc=2 拒跑），给退役脚本补 `--json` 反而是假能力。
+  F22 **中文旗标退场机制**（2026-11-11，DEF-20261110-27）
+                           `CLI词表.RETIRED_CJK` 的每个词条，其**全部**所属入口必须已 `retired=True`
+                           （有在役脚本在用它 ⇒ FAIL「退役旗标复活」）；
+                           `LEGACY_CJK` 里所属入口全已退役的词条 ⇒ FAIL「该迁 RETIRED_CJK」
+                           （否则退场机制空转，词表只增不减）。
   W2 无说明（docstring 首行为空）⇒ WARN（清单/可发现性）
 
 为什么"判据自己不能是事故源"写在判据里
@@ -56,7 +71,7 @@ r"""CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」
 判据联动（门禁）
 ================
 - **主检查**：`门禁.py::GATES`「CLI 契约」行（`--check --jobs 8 --check-doc`），**快档**（可离线）。
-- **自检**：同一脚本「CLI 契约（自检）」行（`--self-test`，**48 例**，临时目录真跑）。
+- **自检**：同一脚本「CLI 契约（自检）」行（`--self-test`，**53 例**，临时目录真跑）。
   ⚠️ 必须两行：`门禁可信度.py::G2` 抓「只跑自检/真判据从不执行」两头。
 
 用法
@@ -65,7 +80,7 @@ r"""CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」
     python scripts\v2\质检\CLI体检.py --check               # 门禁用短输出
     python scripts\v2\质检\CLI体检.py --static-only         # 只静态（秒级，不真起进程）
     python scripts\v2\质检\CLI体检.py --json                # envelope schema=1
-    python scripts\v2\质检\CLI体检.py --self-test           # 判据自证 48 例
+    python scripts\v2\质检\CLI体检.py --self-test           # 判据自证 53 例
     python scripts\v2\质检\CLI体检.py --write-doc           # 重写 .agents\docs\CLI清单.md
     python scripts\v2\质检\CLI体检.py --check-doc           # 只比对清单是否最新（不一致 rc=1）
     python scripts\v2\质检\CLI体检.py --list                # 打印 CLI 清单（就是清单正文）
@@ -811,6 +826,12 @@ def _run(argv: list[str], timeout: float, cwd: Path) -> dict:
     env = dict(os.environ)
     env.pop("PYTHONIOENCODING", None)      # 故意不兜底：要抓到 GBK 管道下的编码崩溃
     env["PYTHONUTF8"] = "0"
+    # 🔴 2026-11-11（DEF-20261110-11 现场抓到）：**解释器告警不是 CLI 契约**。
+    #    `加密质检.py:3752` 的 docstring 里有 `\*` ⇒ 首次编译吐 SyntaxWarning 到 stderr
+    #    ⇒ F16 判成"帮助往 stderr 写"。更糟的是它**只在 pyc 未命中时出现**：同一份代码
+    #    第一次跑红、第二次跑绿 —— 判据随字节码缓存摆，这是典型的假红/假绿同源。
+    #    ⇒ 探针统一静默告警（真帮助跑到 stderr 的公司照旧被抓）。
+    env["PYTHONWARNINGS"] = "ignore"
     t0 = time.time()
     proc = None
     try:
@@ -848,6 +869,9 @@ def _run(argv: list[str], timeout: float, cwd: Path) -> dict:
 _USAGE_PAT = re.compile(r"(用法|\busage\b|Usage\b)", re.I)
 #: 从 `--help` 文本里抽旗标 token（`--x` / `--x-value`，含中文旗标）。
 _FLAG_TOKEN = re.compile(r"(?<![\w-])--[A-Za-z0-9_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5-]*")
+#: `usage:` 行里的子命令组（argparse 子解析器生成的 `{a,b,c}`），用于识别**子命令式 CLI**：
+#: 这种入口的能力旗标挂在各子命令上，根 `--help` 看不到（F20/F21 据此降为 W22 待核）。
+_SUB_USAGE = re.compile(r"\{[^{}]*, *[^{}]*\}")
 
 #: 帮助里"提到但脚本不接受"的**允许**情形（登记制，每条要有理由）：
 #: ① 子命令式 CLI：旗标定义在各子命令解析器里，顶层白名单看不到（→ 由 F13 `help --json` 管）；
@@ -1592,6 +1616,123 @@ def judge(root: Path, jobs: int = 8, timeout: float = 45.0, static_only: bool = 
         warns.append(f"W11 写数据层但无 `--dry-run`（{len(_no_dry)} 个，收敛中）："
                      + "；".join(_no_dry[:6]) + ("…" if len(_no_dry) > 6 else "")
                      + "（补 `--dry-run` 或登记 CLI体检.DRY_EXEMPT 理由）")
+    # ── F20 / W14 / F21 / W18 / W19 注册表能力面 ↔ 实测（2026-11-11，DEF-20261110-11）──
+    # 缺陷形态：注册表四栏（writes/machine/dry）里 `machine`/`dry` **从来没被判过** —— 只有
+    # W11 借 `writes` 顺带看 `--dry-run`。于是 `dry=True` 的脚本可以根本没有这个旗标、`machine=True`
+    # 的脚本可以没有 `--json`，`adata help` 照样把它们当"稳定 + 可试跑 + 有机器接口"推销出去。
+    _caps = (reg_info.get("caps") or {})
+    if _caps:
+        _dry_lie: list[str] = []
+        _dry_unsold: list[str] = []
+        _mach_lie: list[str] = []
+        _mach_unsold: list[str] = []
+        _ambiguous: list[str] = []          # 子命令式 CLI：根 help 看不到，需逐子命令核对（W22）
+        # `help_path == "_cli"` 的入口把参数交给共享 helper（`scripts/v2/_cli.py`）⇒ 自身源码里
+        # 一个旗标都抽不到（实测 `因子组合层.py` / `暖机声明同步.py`：declared=[] 但 `--json` 真存在）。
+        # 静态档要判"注册表有没有谎报"，就必须把这些入口的旗标集**从 `_cli.py` 补上**，
+        # 否则静态档会对它们无条件假红（2026-11-11 实测 2 例）。
+        _cli_extra: set[str] = set()
+        if any((e.get("help_path") == "_cli") for e in by_rel.values()):
+            _cp = root / "scripts" / "v2" / "_cli.py"
+            if _cp.is_file():
+                try:
+                    _cli_extra = set(static_facts(_cp, root).get("declared") or [])
+                except Exception:                            # noqa: BLE001
+                    _cli_extra = set()
+        for _rel, _cap in sorted(_caps.items()):
+            if _rel not in by_rel or _cap.get("retired"):
+                continue                     # 死条目由 F11 判；退役行的参数面按设计全不可达
+            _h = (dyn.get(_rel) or {}).get("help") or {}
+            # 动态档以 `--help` 文本为准：`declared` 会**过抽**（源码里当字符串出现的旗标也算，
+            # 实测本判据自己就被过抽成"有 --dry-run"，而它的 argparse 里根本没有）。
+            _has = (set(_h.get("mentioned") or []) if (not static_only and _h.get("rc") == 0)
+                    else (set(by_rel[_rel].get("declared") or [])
+                          | (_cli_extra if by_rel[_rel].get("help_path") == "_cli" else set())))
+            # 子命令式 CLI（`usage: x.py [-h] {a,b,c} …` 或声明了 SUBCOMMANDS）的能力旗标常
+            # **挂在子命令**上，根 `--help` 里看不到 —— 实测 `scripts/v2/实盘数据面.py`：根 help 无
+            # `--json`，`inspect --help` 有。这种人必须**明说"需逐子命令核对"**，不能判红（假阳性），
+            # 也不能静默放过（那样 F21 就成了摆设）。
+            _is_sub = bool(((dyn.get(_rel) or {}).get("sub_help") or {}).get("commands")) \
+                or bool(_SUB_USAGE.search(str(_h.get("sample") or "")))
+            if _cap.get("dry") and "--dry-run" not in _has:
+                (_ambiguous if _is_sub else _dry_lie).append(_rel)
+            elif (not _cap.get("dry")) and not static_only and "--dry-run" in _has:
+                _dry_unsold.append(_rel)
+            if _cap.get("machine") and "--json" not in _has:
+                (_ambiguous if _is_sub else _mach_lie).append(_rel)
+            elif (not _cap.get("machine")) and not static_only and "--json" in _has:
+                _mach_unsold.append(_rel)
+        if _dry_lie:
+            fails.append(f"F20 注册表 `dry=True` 但入口没有 `--dry-run`（{len(_dry_lie)} 个）："
+                         + "；".join(_dry_lie[:6]) + ("…" if len(_dry_lie) > 6 else "")
+                         + "（注册表在**谎报能力**：Agent 照它写命令会 bad_args；"
+                           "要么补旗标，要么把注册表改成 dry=False）")
+        if _dry_unsold:
+            warns.append(f"W14 注册表 `dry=False` 但实测有 `--dry-run`（{len(_dry_unsold)} 个）："
+                         + "；".join(_dry_unsold[:6]) + ("…" if len(_dry_unsold) > 6 else "")
+                         + "（漏记 ⇒ `dry_run矩阵`/清单少算可选命令）")
+        if _mach_unsold:
+            warns.append(f"W18 注册表 `machine=False` 但实测有 `--json`（{len(_mach_unsold)} 个）："
+                         + "；".join(_mach_unsold[:6]) + "（漏记 ⇒ 机器接口被埋没）")
+        if _mach_lie:
+            _debt = [r for r in _mach_lie if r in MACHINE_JSON_DEBT]
+            _hard = [r for r in _mach_lie if r not in MACHINE_JSON_DEBT]
+            if _hard:
+                fails.append(f"F21 注册表 `machine=True` 但入口没有 `--json`（{len(_hard)} 个）："
+                             + "；".join(_hard[:6]) + ("…" if len(_hard) > 6 else "")
+                             + "（要么补 `--json`（envelope schema=1），要么改 machine=False 并说清理由）")
+            if _debt:
+                warns.append(f"W19 `machine=True` 缺 `--json`，登记为债务（{len(_debt)} 个）："
+                             + "；".join(f"{r}←{MACHINE_JSON_DEBT[r].get('owner', '?')}" for r in _debt[:6])
+                             + ("…" if len(_debt) > 6 else "")
+                             + "（`MACHINE_JSON_DEBT` 是**分期**不是豁免：由 owner 分片补旗标后摘除）")
+        if _ambiguous:
+            warns.append(f"W22 子命令式 CLI 的根 help 看不出能力旗标（{len(_ambiguous)} 个）："
+                         + "；".join(_ambiguous[:6]) + ("…" if len(_ambiguous) > 6 else "")
+                         + "（注册表声称的 `--json`/`--dry-run` 可能在**子命令**上，本判据只看根 help；"
+                           "请逐个 `<入口> <子命令> --help` 核对，别当成已实现）")
+
+    # ── F22 中文旗标退场机制（2026-11-11，DEF-20261110-27）──────────────
+    # 缺陷形态：`LEGACY_CJK` 里 5 个旗标的**全部所属入口都已退役**，词表却照旧冻结它们 ——
+    # 词表只增不减，退役脚本的命令面就永远"看起来还能用"。退场机制 = 词条跟着入口一起退役，
+    # 且"搬走"这件事本身有判据（否则下次退役又忘了搬）。
+    if vocab is not None and _caps and hasattr(vocab, "owners"):
+        _retired_verbs = {c["verb"] for c in _caps.values() if c.get("retired")}
+        _rcjk = getattr(vocab, "RETIRED_CJK", {}) or {}
+        _lcjk = getattr(vocab, "LEGACY_CJK", {}) or {}
+        _known_verbs = {c["verb"] for c in _caps.values()}
+        _unowned = sorted({o for tbl in (_lcjk, _rcjk) for v in tbl.values()
+                           for o in vocab.owners(v) if o not in _known_verbs})
+        if _unowned:
+            warns.append(f"W21 词表里的所属入口名在注册表里找不到（{len(_unowned)} 个）："
+                         + "、".join(_unowned[:6]) + ("…" if len(_unowned) > 6 else "")
+                         + "（要么入口改名了、要么它已不在命令面 —— 词表与注册表在漂）")
+        if _rcjk and not _retired_verbs:
+            fails.append("F22 `CLI词表.RETIRED_CJK` 非空，但注册表**没有任何** `retired=True` 行 —— "
+                         "退场机制空转（退役词条没有任何入口作证）")
+        _revive = [f for f, v in _rcjk.items()
+                   if [o for o in vocab.owners(v) if o not in _retired_verbs]]
+        if _revive:
+            fails.append(f"F22 RETIRED_CJK 词条的所属入口未标退役（{len(_revive)} 个）："
+                         + "、".join(_revive[:6]) + ("…" if len(_revive) > 6 else "")
+                         + "（登记成退役词条了，却还有在役入口 —— 要么入口不属于退役集，要么漏标 retired=True）")
+        _zombie = [f for f, v in _lcjk.items()
+                   if (vocab.owners(v) and all(o in _retired_verbs for o in vocab.owners(v)))]
+        if _zombie:
+            fails.append(f"F22 LEGACY_CJK 里所属入口**已全部退役**的词条（{len(_zombie)} 个）："
+                         + "、".join(_zombie[:6]) + ("…" if len(_zombie) > 6 else "")
+                         + "（该迁 `RETIRED_CJK`：冻结词条要跟着入口一起退场）")
+        _live_use: list[str] = []
+        for _rel, _cap in sorted(_caps.items()):
+            if _cap.get("retired") or _rel not in by_rel:
+                continue
+            _hit = sorted(set(by_rel[_rel].get("declared") or []) & set(_rcjk))
+            if _hit:
+                _live_use.append(f"{_rel}{_hit}")
+        if _live_use:
+            fails.append(f"F22 在役入口用了**退役旗标**（{len(_live_use)} 处）："
+                         + "；".join(_live_use[:6]) + ("（退役词条不许复活；用新旗标）"))
+
     _by = (reg_info.get("by_entry") or {})
     for row in inventory:
         d, s, w = _by.get(row["entry"], ("", "", False))
@@ -1619,6 +1760,33 @@ DRY_EXEMPT: dict[str, str] = {
     "scripts/v2/落地/指数成分月度落地.py":
         "已退役（2026-10-19 缺陷单 DEF-20261019-04：tushare 死通道 + 直接写 pools lake 却零原始层"
         " + 不在任何执行链），默认 rc=2 拒跑 ⇒ 不补 dry-run",
+}
+
+#: `machine=True` 但**确实还没有** `--json` 的入口（2026-11-11，DEF-20261110-11）。
+#:
+#: 🔴 这是**分期债务**，不是豁免：每条必须写清「谁补（owner 分片）」+「为什么这一批补不了」，
+#: 补完旗标就**必须摘除**（摘除后 F21 自动把该行判绿）。没登记的 machine=True 缺 --json 一律 F21 红。
+#: 为什么不分给"自己这一批"：这 4 个入口全在 data/eng 分片的写权之外，本轮只做登记与可见化。
+MACHINE_JSON_DEBT: dict[str, dict] = {
+    "scripts/v2/落地/加密杠杆与下单规则.py":
+        dict(owner="data 分片（scripts/v2/落地）",
+             why="规则表校验器：只被人读调用，`--json` 待补 envelope（DEF-20261110-11 遗留）"),
+    "scripts/v2/落地/复权因子xdxr.py":
+        dict(owner="data 分片（scripts/v2/落地）",
+             why="复权因子自算入口：`--json` 待补（它已是日更链在役步，补时要连带对拍）"),
+    "scripts/v2/落地/加密静态站补数.py":
+        dict(owner="data 分片（scripts/v2/落地）",
+             why="`machine`/`dry` 两栏都失真：既无 `--json` 也无 `--dry-run`（本轮已把 `dry` 改回 False）"),
+    "scripts/v2/质检/因子算子金标生成.py":
+        dict(owner="data 分片（scripts/v2/质检）",
+             why="金标生成器：`--json` 待补（产物是 parquet，机器侧只能靠退出码）"),
+    # 单层 CLI（usage 里没有 `{a,b}` 子命令组）实测 `--help` 无 `--json`：登记债务而非改
+    # `machine=False` —— 它是运维入口，**政策上就该有机器接口**，只是本批写权够不到。
+    "scripts/v2/远端实盘.py":
+        dict(owner="scripts/v2 根（本批写权外）",
+             why="远端实盘运维入口（部署/回滚）：`--json` 待补，现在只有人读文本"),
+    # ⚠️ 本条之外的"根 help 无 --json 但属**子命令式** CLI"（回看/复盘/实盘数据同步/远端实盘）
+    # 不进本表：它们由 W22 点名"需逐子命令核对"，不列为债务 —— 债务表只收**单层 CLI 的确定缺口**。
 }
 
 #: F15 英文别名豁免（登记制）：**已退役脚本**任何参数都 rc=2「已退役」，给它加别名没有意义
@@ -1686,7 +1854,12 @@ def registry_check(root: Path, md_src: Path | None = None) -> tuple[list[str], d
     info.update(loaded=True, n_py=len(reg_py), n_md=len(reg_md),
                 writes=[c["entry"] for c in reg.COMMANDS if c.get("writes")],
                 by_entry={c["entry"]: (c.get("domain", ""), c.get("stability", ""), bool(c.get("writes")))
-                          for c in reg.COMMANDS if c.get("kind") == "py"})
+                          for c in reg.COMMANDS if c.get("kind") == "py"},
+                # 能力面四栏（F20/F21/W14/W18/W19）+ 退役标记（F21 的豁免口径、F22 的判据输入）
+                caps={c["entry"]: dict(verb=c.get("verb", ""), stability=c.get("stability", ""),
+                                       machine=bool(c.get("machine")), dry=bool(c.get("dry")),
+                                       retired=bool(c.get("retired")))
+                      for c in reg.COMMANDS if c.get("kind") == "py"})
     return fails, info
 
 
@@ -1738,13 +1911,31 @@ def apps_subcommands(root: Path | None = None) -> list[dict]:
         entries = [c for c in reg._APPS if c.get("kind") == "py-m"]
     except Exception:                                            # noqa: BLE001
         return []
+    #: 2026-11-11（DEF-20261110-82）：允许把**单个子命令**单独登记一档稳定性。
+    #: `verb_scope="paper"` 表示"这一行只代表 strategy 的 paper 子命令"（理由是它零生产消费者、
+    #: 属手工专用，而整个 app 是「稳定」）—— 不这样就会出现"paper 挂在稳定档下 = 谎报在役"。
+    #: 口径：被 scoped 的动词从 app 主行里**摘掉**，只在该子命令行出现，防重复/防两个稳定性打架。
+    scoped: dict[tuple[str, str], dict] = {}
+    for c in entries:
+        vs = str(c.get("verb_scope") or "").strip()
+        if not vs:
+            continue
+        nm = str(c.get("entry", "")).split(".", 1)[-1]
+        scoped[(nm, vs)] = c
     out = []
     for c in entries:
+        if str(c.get("verb_scope") or "").strip():
+            continue
         name = str(c.get("entry", "")).split(".", 1)[-1]
         cli = root / "apps" / name / "cli.py"
+        verbs = _declared_verbs(cli) if cli.is_file() else []
         out.append({"name": name, "entry": c.get("entry", ""),
                     "stability": c.get("stability", ""), "doc": c.get("doc", ""),
-                    "verbs": _declared_verbs(cli) if cli.is_file() else []})
+                    "verbs": [v for v in verbs if (name, v) not in scoped]})
+    for (name, v), c in sorted(scoped.items()):
+        out.append({"name": name, "entry": c.get("entry", ""),
+                    "stability": c.get("stability", ""), "doc": c.get("doc", ""),
+                    "verbs": [v]})
     return out
 
 
@@ -1793,7 +1984,9 @@ def render_doc(j: dict) -> str:
                      f"{e['kind']} | {'W' if e.get('writes') else '—'} | {dry} | "
                      f"{'✓' if e['json'] else '—'} | {env} | {(e['doc'] or '(无说明)')[:48]} |")
     # ── §2b apps 侧子命令（2026-11-03：`strategy review` 这类子命令此前在清单上完全看不见）──
-    _apps = apps_subcommands()
+    # ⚠️ 2026-11-11：必须传**本次判据的 root**（工作树里跑时默认 ROOT 写死主仓 ⇒ 读到主仓的
+    # 注册表/`cli.py`，§2b 会与本次 inventory 不同源；实测 paper 单列行因此不生效）。
+    _apps = apps_subcommands(Path(j.get("root") or ROOT))
     lines += [
         "",
         "## 2b. apps 侧子命令（`adata app <名>` / `python -m <名>`；机械生成）",
@@ -2717,8 +2910,8 @@ if __name__ == "__main__":
         "scripts/v2/b.py": _REG_OK_SCRIPT,
         "scripts/v2/CLI注册表.py": '''# -*- coding: utf-8 -*-
 COMMANDS = [
-    dict(domain="data", verb="a", kind="py", entry="scripts/v2/a.py"),
-    dict(domain="data", verb="b", kind="py", entry="scripts/v2/b.py"),
+    dict(domain="data", verb="a", kind="py", entry="scripts/v2/a.py", machine=True),
+    dict(domain="data", verb="b", kind="py", entry="scripts/v2/b.py", machine=True),
     dict(domain="md", verb="build-biz", kind="rust", entry="md_tools"),
 ]
 ''',
@@ -2730,7 +2923,7 @@ COMMANDS = [
         "scripts/v2/b.py": _REG_OK_SCRIPT,
         "scripts/v2/CLI注册表.py": '''# -*- coding: utf-8 -*-
 COMMANDS = [
-    dict(domain="data", verb="a", kind="py", entry="scripts/v2/a.py"),
+    dict(domain="data", verb="a", kind="py", entry="scripts/v2/a.py", machine=True),
     dict(domain="md", verb="build-biz", kind="rust", entry="md_tools"),
 ]
 ''',
@@ -2741,12 +2934,95 @@ COMMANDS = [
         "scripts/v2/a.py": _REG_OK_SCRIPT,
         "scripts/v2/CLI注册表.py": '''# -*- coding: utf-8 -*-
 COMMANDS = [
-    dict(domain="data", verb="a", kind="py", entry="scripts/v2/a.py"),
+    dict(domain="data", verb="a", kind="py", entry="scripts/v2/a.py", machine=True),
     dict(domain="data", verb="ghost", kind="py", entry="scripts/v2/ghost.py"),
     dict(domain="md", verb="build-biz", kind="rust", entry="md_tools"),
 ]
 ''',
     }, {"F11"}, set()),
+
+    # ── F20/F21/F22 夹具（2026-11-11，DEF-20261110-11 / -27）─────────────────────
+    # 这些都是**动态**用例：能力面口径以 `--help` 文本为准（静态 `declared` 会过抽）。
+    ("reg_dry_lie", {
+        # F20 负例：注册表 `dry=True`，脚本里根本没有 `--dry-run` ⇒ 谎报能力
+        "scripts/v2/a.py": _REG_OK_SCRIPT,
+        "scripts/v2/CLI注册表.py": '''# -*- coding: utf-8 -*-
+COMMANDS = [
+    dict(domain="data", verb="a", kind="py", entry="scripts/v2/a.py", machine=True, dry=True),
+    dict(domain="md", verb="build-biz", kind="rust", entry="md_tools"),
+]
+''',
+    }, {"F20"}, set()),
+
+    ("reg_dry_unsold", {
+        # W14 正例：实测有 `--dry-run`，注册表写 dry=False ⇒ 漏记（不判红，只是清单少算）
+        "scripts/v2/a.py": _REG_OK_SCRIPT.replace(
+            'ap.add_argument("--json", action="store_true")',
+            'ap.add_argument("--json", action="store_true")\n'
+            'ap.add_argument("--dry-run", action="store_true")'),
+        "scripts/v2/CLI注册表.py": '''# -*- coding: utf-8 -*-
+COMMANDS = [
+    dict(domain="data", verb="a", kind="py", entry="scripts/v2/a.py", machine=True, dry=False),
+    dict(domain="md", verb="build-biz", kind="rust", entry="md_tools"),
+]
+''',
+    }, set(), {"W14"}),
+
+    ("reg_mach_lie", {
+        # F21 负例：注册表 `machine=True`，脚本没有 `--json` ⇒ 机器接口是空承诺
+        "scripts/v2/a.py": '''# -*- coding: utf-8 -*-
+"""没有机器接口的脚本。用法：a.py [--dry-run]"""
+import argparse
+import sys
+for _s in (sys.stdout, sys.stderr):
+    _s.reconfigure(encoding="utf-8", errors="replace")
+ap = argparse.ArgumentParser(description=__doc__)
+ap.add_argument("--dry-run", action="store_true")
+a = ap.parse_args()
+raise SystemExit(0)
+''',
+        "scripts/v2/CLI注册表.py": '''# -*- coding: utf-8 -*-
+COMMANDS = [
+    dict(domain="data", verb="a", kind="py", entry="scripts/v2/a.py", machine=True, dry=True),
+    dict(domain="md", verb="build-biz", kind="rust", entry="md_tools"),
+]
+''',
+    }, {"F21"}, set()),
+
+    ("cjk_revive", {
+        # F22 负例①：退役词条挂在**在役**入口上（"退役旗标复活"）
+        "scripts/v2/a.py": _REG_OK_SCRIPT,
+        "scripts/v2/CLI词表.py": _VOCAB_STUB.replace(
+            "def violations(flags):",
+            'LEGACY_CJK = {}\nRETIRED_CJK = {"--增量": "a"}\n\n\n'
+            "def owners(names):\n"
+            '    return [s.strip() for s in str(names).split("、") if s.strip()]\n\n\n'
+            "def violations(flags):"),
+        "scripts/v2/CLI注册表.py": '''# -*- coding: utf-8 -*-
+COMMANDS = [
+    dict(domain="data", verb="a", kind="py", entry="scripts/v2/a.py", machine=True, dry=False),
+    dict(domain="md", verb="build-biz", kind="rust", entry="md_tools"),
+]
+''',
+    }, {"F22"}, set()),
+
+    ("cjk_zombie", {
+        # F22 负例②：入口已退役，词条却还留在 LEGACY_CJK（该搬 RETIRED_CJK 而没搬 ⇒ 退场机制空转）
+        "scripts/v2/a.py": _REG_OK_SCRIPT,
+        "scripts/v2/CLI词表.py": _VOCAB_STUB.replace(
+            "def violations(flags):",
+            'LEGACY_CJK = {"--增量": "a"}\nRETIRED_CJK = {}\n\n\n'
+            "def owners(names):\n"
+            '    return [s.strip() for s in str(names).split("、") if s.strip()]\n\n\n'
+            "def violations(flags):"),
+        "scripts/v2/CLI注册表.py": '''# -*- coding: utf-8 -*-
+COMMANDS = [
+    dict(domain="data", verb="a", kind="py", entry="scripts/v2/a.py", machine=True, dry=False,
+         retired=True),
+    dict(domain="md", verb="build-biz", kind="rust", entry="md_tools"),
+]
+''',
+    }, {"F22"}, set()),
 
     # ── F16~F19 流路由夹具（2026-10-27，DEF-20261023-05 A/B/C/C'）──────────────
     # 一支"照规范写"的 `日志.py` + 四条负例各改坏一处。
@@ -2820,7 +3096,7 @@ _BENIGN_W = {"F9/F10", "W2", "W3", "W5", "W6", "W7", "W8"}
 
 
 def self_test(timeout: float = 4.0) -> int:
-    """48 例：正例必过 / 负例必红（每条判据都有能变红的样本）。
+    """53 例：正例必过 / 负例必红（每条判据都有能变红的样本）。
 
     其中 1 例是 DEF-20261026-41 的 F12（未登记裸 dict ⇒ FAIL）、1 例是 W12（已登记+活锚 ⇒ WARN），
     另有 4 例锚存活状态直接断言（`_def_state_for` 用临时缺陷单库，**不依赖真实单状态** ——
@@ -2911,7 +3187,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="单次探测超时秒（默认 45；并发探测下重导入脚本会飘，见 W3）")
     ap.add_argument("--help-max-secs", type=float, default=HELP_MAX_SECS, dest="help_max",
                     help=f"--help 耗时告警线（默认 {HELP_MAX_SECS}s）")
-    ap.add_argument("--self-test", action="store_true", help="判据自证（48 例）")
+    ap.add_argument("--self-test", action="store_true", help="判据自证（53 例）")
     ap.add_argument("--write-doc", action="store_true", help="重写 CLI清单.md")
     ap.add_argument("--check-doc", action="store_true", help="只比对 CLI清单.md 是否最新")
     ap.add_argument("--list", action="store_true", help="打印 CLI 清单正文")
