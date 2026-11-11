@@ -32,11 +32,16 @@ import duckdb
 # ⚠️ 必须在下面 RAW/FAC **之前**（原先插在下方 = NameError，只有真跑才炸）
 import sys as _sys_path
 _sys_path.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[3] / "scripts" / "v2"))
-from 路径 import RAW_ROOT, FACT_ROOT                 # noqa: E402
+from 路径 import RAW_ROOT, FACT_ROOT, ROOT            # noqa: E402
+from lakedb import lake_attach                       # noqa: E402  (DEF-20261110-68)
 
 # 业务层(2026-09-28 DuckLake 切换):catalog=SQLite + 数据=parquet,ATTACH 见 main
 RAW = FACT_ROOT.as_posix() + "/1min/**/*.parquet"
 FAC = FACT_ROOT.as_posix() + "/adj_factor/*.parquet"
+
+#: DuckDB 溢写目录（DEF-20261110-69 / -79）：根跟着 `路径.ROOT`，不再写死 `E:/A-data`。
+_SPILL = (ROOT / "_tmp" / "duck_spill").as_posix()
+(ROOT / "_tmp" / "duck_spill").mkdir(parents=True, exist_ok=True)
 
 
 _LAST_NOTES: list[str] = []   # run_all 归档 notes 载体（见 _run_all_entry）
@@ -59,15 +64,17 @@ def main(as_json=False):
     t0 = time.time()
     con = duckdb.connect()
     con.execute("SET threads=6")
-    con.execute("SET memory_limit='20GB'")
+    # 2026-11-11 · DEF-20261110-69：20GB → **4GB**。本机 31.4GB、红线 85% ≈ 26.7GB ⇒
+    # 一个顶格 20GB 的连接再配任何第二个重连接就逼近红线（这是本单的原始动机）。
+    # CAST 等值连接不靠顶格内存顶，靠下面 temp_directory 溢写（缺内存时优雅降级为落盘）。
+    con.execute("SET memory_limit='4GB'")
     con.execute("SET preserve_insertion_order=false")
     # 溢写目录（2026-10-01 全项目 review #52）：本脚本对事实层全量 35.4 亿行做
-    # `CAST(trade_time AS DATE)` 等值连接（无日期预过滤），20GB 顶格却**没有** temp_directory
+    # `CAST(trade_time AS DATE)` 等值连接（无日期预过滤），改前 20GB 顶格却**没有** temp_directory
     # —— 内存压力下直接 OutOfMemory（不是优雅降级），在日更与快照/其它任务并发时最先崩。
-    # 按硬约束 8「长时间窗口排序必须配 temp_directory 溢写」补上（与 _common.py:50 同口径）。
-    # 注：内存上限保留 20GB（存量实测调优值，属硬约束 8 的存量例外）；
-    # 彻底的修法是连接前按 trade_date 预过滤/聚合，见 review #52 建议。
-    con.execute("SET temp_directory='E:/A-data/_tmp'")
+    # 按硬约束 8「长时间窗口排序必须配 temp_directory 溢写」补上（与 _common.py 同口径）。
+    # ⚠️ 路径不再写死盘符：沿用仓库既有 `_tmp/duck_spill` 约定，根跟着 `路径.ROOT`（容器里也在仓内）。
+    con.execute(f"SET temp_directory='{_SPILL}'")
 
     n_all = con.execute(f"SELECT COUNT(*) FROM read_parquet('{RAW}')").fetchone()[0]
     n_nullp = con.execute(
@@ -83,10 +90,7 @@ def main(as_json=False):
           LEFT JOIN fac f ON m.ts_code = f.ts_code AND CAST(m.trade_time AS DATE) = f.d
          WHERE m.open IS NOT NULL AND m.close IS NOT NULL AND f.d IS NULL""").fetchone()
 
-    con.execute("LOAD ducklake")
-    con.execute("LOAD sqlite")
-    con.execute("ATTACH 'ducklake:sqlite:E:/A-data/ducklake/catalog.db' AS biz "
-                "(DATA_PATH 'E:/A-data/ducklake/data', READ_ONLY)")
+    lake_attach(con, "biz", ro=True)
     n_adj = con.execute("SELECT COUNT(*) FROM biz.minute_1_adj").fetchone()[0]
     # 第三桶(2026-09-27):build-biz 过滤的"不可能值"(价<=0/vol<0),台账按 码×日×问题 记账
     has_qe = con.execute("SELECT COUNT(*) FROM duckdb_tables() WHERE database_name='biz' "
