@@ -260,6 +260,24 @@ async function stress(cdp, log) {
   await sleep(1200)
   log.push('symbols×3')
 
+  // ⑤b 指标增删（2026-11-12 21:08 老板「删了一下就白屏」的原始动作）
+  //     指标按钮是开关：点一次删、再点一次加回。这里把叠加型（BOLL/MA）先加后删，
+  //     再把三个默认副图（成交量/MACD/KDJ）逐个删到只剩主图，最后全部加回默认三件套。
+  //     teardown 路径（dispose + 重新 init）正是 DEF-20261112-18 的病灶，必须每次都压。
+  const indStep = async (label) => {
+    const hit = await clickText(cdp, '^' + label + '$', 8)
+    await sleep(320)
+    return label + ':' + (String(hit).startsWith('OK') ? 'ok' : 'MISS')
+  }
+  const indLog = []
+  for (const label of ['BOLL', 'MA', '成交量', 'MACD', 'KDJ']) indLog.push(await indStep(label))
+  await sleep(600)
+  for (const label of ['BOLL', 'MA']) indLog.push(await indStep(label))
+  await sleep(600)
+  for (const label of ['成交量', 'MACD', 'KDJ']) indLog.push(await indStep(label))
+  await sleep(1500)
+  log.push('indicator删改×10[' + indLog.join(' ') + ']')
+
   // ⑥ 改窗口尺寸（含窄屏）
   await cdp.send('Emulation.setDeviceMetricsOverride', { width: 900, height: 620, deviceScaleFactor: 1, mobile: false })
   await sleep(700)
