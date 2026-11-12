@@ -2659,6 +2659,36 @@ def _self_test(verbose: bool = False) -> list:
         _progress_line(1, 2, "x", "fail", 0.4).startswith("[1/2] ✗ x")
         and _progress_line(1, 2, "x", "partial", 0.4).startswith("[1/2] ⋯ x"),
         (_progress_line(1, 2, "x", "fail", 0.4), _progress_line(1, 2, "x", "partial", 0.4)))
+    # ⑬ 复用当日已跑（2026-11-12，老板拍 C + 加强一）：**三种形态各一条**，
+    #    并且第一条必须证明"不是恒真"（第二个用例同一份 run 只因 start 早于数据写就不复用）。
+    _day = "2026-11-12"
+    _w = WATER_DOMAIN
+    _base = {"argv": ["--full", "--yes"], "finish_rc": 1,
+             "start_ts": "2026-11-12T02:13:09+08:00", "finish_ts": "2026-11-12T03:29:01+08:00",
+             "doms": {_w: (0, "ts"), "域A": (0, "ts"), "域B": (1, "ts"),
+                      **{f"域{i}": (0, "ts") for i in range(40)}},
+             "concl": {"域A": "PASS", "域B": "FAIL 某事", _w: "全部 PASS｜WARN：fin"},
+             "secs": {"域A": 1.0, "域B": 2.0, _w: 9.8}, "errors": {}, "repro": {},
+             "blocked": 0, "blocked_ts": None, "dur_ms": 4552500}
+    _rid1, _why1 = _reuse_candidate({"R1": _base}, _day, 0.0, _w)
+    chk("⑬a 复用·命中：今天 + 已 finish + ≥40 域 + 含「数据水位（九域）」+ start 晚于数据写 ⇒ 复用",
+        _rid1 == "R1", (_rid1, _why1))
+    _rid2, _why2 = _reuse_candidate({"R1": _base}, _day,
+                                    _iso_epoch("2026-11-12T03:00:00+08:00"), _w)
+    chk("⑬b 复用·**不复用**（负例）：同一份 run，只因 start 早于最后一次数据写 ⇒ 不复用"
+        "（否则增量数据没被这轮门禁验过）",
+        _rid2 is None and "start 早于" in _why2, (_rid2, _why2))
+    _no_water = dict(_base)
+    _no_water["doms"] = {"域A": (0, "ts"), **{f"域{i}": (0, "ts") for i in range(45)}}
+    _rid3, _why3 = _reuse_candidate({"R3": _no_water}, _day, 0.0, _w)
+    chk("⑬c 复用·**不复用**（负例）：全量但**不含数据水位域** ⇒ 不复用（加强一：水位必须当场重跑）",
+        _rid3 is None and "不含" in _why3, (_rid3, _why3))
+    _half = dict(_base)
+    _half["doms"] = {f"域{i}": (0, "ts") for i in range(20)}
+    _half["doms"][_w] = (0, "ts")
+    _rid4, _why4 = _reuse_candidate({"R4": _half}, _day, 0.0, _w)
+    chk("⑬d 复用·**不复用**（负例）：域数 20 < 40 ⇒ 不算全量档（半轮 rc 不可信）",
+        _rid4 is None and "域数" in _why4, (_rid4, _why4))
     if verbose:
         print(f"【门禁 判据自证】{total[0]} 例，失败 {len(fails)} 例")
     return fails
@@ -2786,18 +2816,24 @@ def _print_plan(picked, skipped: dict, as_json: bool = False, tier: str = "") ->
     return 0
 
 
-def _print_status(days: int, as_json: bool) -> int:
-    """读 logs 里的 gate.domain / run.start，逐域报「上次真跑 / 上次全量绿 / 距今」。"""
+def _load_runs(days: int) -> dict:
+    """读 logs 里门禁的 `run.start` / `gate.domain` / `gate.lock_blocked` / `run.finish`。
+
+    返回 `{run_id: {argv, doms{name:(rc,ts)}, concl, repro, errors, secs{name:秒},
+                    blocked, blocked_ts, start_ts, finish_ts, finish_rc, dur_ms}}`。
+
+    `_print_status`（人看台账）与 `--reuse-today`（机器判"今天跑过没有"）**共用这一份扫描器**
+    —— 两处各写一份必然漂移（此前就是内联在 `_print_status` 里）。
+    """
     import datetime as _dt
     import glob as _glob
-    now = _dt.datetime.now(_dt.timezone.utc)
     dirs = []
     for i in range(max(1, days)):
         d = (_dt.date.today() - _dt.timedelta(days=i)).isoformat()
         p = ROOT / "logs" / d
         if p.is_dir():
             dirs.append(p)
-    runs = {}                       # run_id -> {"argv": [...], "doms": {name: (rc, ts)}}
+    runs = {}
     for d in dirs:
         # 🔴 必须覆盖 `.jsonl.tmp`（2026-10-30 实测）：日志是**分段写盘** —— 写入中的段叫
         # `seg-*.jsonl.tmp`，封口后才重命名成 `.jsonl`。只 glob `*.jsonl` ⇒ **正在写的那一段
@@ -2816,6 +2852,8 @@ def _print_status(days: int, as_json: bool) -> int:
                         pass
                     elif '"run.start"' in ln:
                         pass
+                    elif '"run.finish"' in ln:
+                        pass
                     elif '"gate.lock_blocked"' in ln:   # 2026-10-30（B0）：单例锁挡下的运行
                         pass
                     else:
@@ -2828,11 +2866,18 @@ def _print_status(days: int, as_json: bool) -> int:
                     if not rid.endswith("-门禁"):
                         continue
                     rec = runs.setdefault(rid, {"argv": [], "doms": {}, "concl": {},
-                                                "repro": {}, "errors": {},
-                                                "blocked": 0, "blocked_ts": None})
+                                                "repro": {}, "errors": {}, "secs": {},
+                                                "blocked": 0, "blocked_ts": None,
+                                                "start_ts": "", "finish_ts": None,
+                                                "finish_rc": None, "dur_ms": None})
                     ev = e.get("event")
                     if ev == "run.start":
                         rec["argv"] = (e.get("data") or {}).get("argv") or []
+                        rec["start_ts"] = e.get("ts") or ""
+                    elif ev == "run.finish":
+                        rec["finish_rc"] = e.get("rc")
+                        rec["finish_ts"] = e.get("ts") or ""
+                        rec["dur_ms"] = (e.get("data") or {}).get("dur_ms")
                     elif ev == "gate.lock_blocked":
                         rec["blocked"] = int(rec.get("blocked") or 0) + 1
                         rec["blocked_ts"] = e.get("ts") or rec.get("blocked_ts")
@@ -2841,12 +2886,108 @@ def _print_status(days: int, as_json: bool) -> int:
                         rec["doms"][name] = (e.get("rc"), e.get("ts") or "")
                         _d = e.get("data") or {}
                         rec["concl"][name] = _d.get("conclusion") or ""
+                        if _d.get("seconds") is not None:
+                            rec["secs"][name] = _d.get("seconds")
                         if _d.get("repro"):
                             rec["repro"][name] = _d["repro"]
                         # 2026-10-27（DEF-20261026-23 ①）：失败域的输出全文（门禁落 8000 字）
                         # 是**归因的证据源** —— 没有它，"数据未补 vs 判据失效"只能靠人翻日志。
                         if _d.get("errors"):
                             rec["errors"][name] = _d["errors"]
+    return runs
+
+
+#: 「不是全量档」的子集旗标（`_print_status` 与 `--reuse-today` **同一口径**）
+_SUBSET_FLAGS = ("--fast", "--only", "--affect", "--sec",
+                 # 🔴 2026-11-03：`--dev`（46 域）**不是全量档** ——
+                 #    旧口径漏了它 ⇒ 一条 `--dev` 运行会被记成
+                 #    "上次全量绿"（46≥40 且无子集旗标），
+                 #    而它跳过的正是 data/external/meta 那 30 个域。
+                 #    与「门禁可信度」G1 的 `run_tier()` 同口径。
+                 "--dev")
+#: 数据水位域的门禁名（`--reuse-today` 必须强制重跑它；名字漂移 ⇒ 自检红）
+WATER_DOMAIN = "数据水位（九域）"
+
+
+def _last_data_write_ts() -> float:
+    """最后一次 ingest|derive 数据写的落账时刻（epoch 秒）；无台账 ⇒ 0.0。
+
+    口径（老板 2026-11-12 拍 C 的加强一）：`_state\\日更\\机械_{ingest,derive}_*.json`
+    是"数据步骤跑完才落盘"的台账 ⇒ 其 mtime 是"最后一个数据写动作完成"的下界。
+    刻意只算 ingest|derive（不含 crypto/fut 族）：本判据服务 b4（收尾门禁），
+    加密/期货有各自的批处理与质检；把"任何写"都算进来会让复用几乎永不命中。
+    """
+    best = 0.0
+    for pat in ("机械_ingest_*.json", "机械_derive_*.json"):
+        for p in (ROOT / "_state" / "日更").glob(pat):
+            try:
+                best = max(best, p.stat().st_mtime)
+            except OSError:
+                pass
+    return best
+
+
+def _reuse_candidate(runs: dict, today: str, last_write_ts: float,
+                     water_name: str = WATER_DOMAIN,
+                     min_domains: int = 40) -> "tuple[str | None, str]":
+    """判定「今天是否已有一轮可复用的全量门禁」。**纯函数**（无 IO、无时钟）⇒ 自检直接喂。
+
+    复用条件（老板 2026-11-12 拍 C + 加强一，缺一不可）：
+      ① 该 run **已 `run.finish`**（半轮的 rc 不可信）；
+      ② run 的 start 是**今天**（本地日期）；
+      ③ **全量档**：域数 ≥ `min_domains` 且 argv 无子集旗标（与 `_print_status` 同口径）；
+      ④ **含数据水位域**（否则无法证明"水位新鲜"—— 加强一）；
+      ⑤ start **晚于最后一次 ingest|derive 数据写**（否则数据是在门禁之后才落的）。
+
+    → `(run_id, "命中 …")` / `(None, "原因")`。原因必须能直接打到人读输出（不许静默）。
+    """
+    best: "tuple[str, dict] | None" = None
+    reasons = []
+    for rid, rec in runs.items():
+        if rec.get("finish_rc") is None:
+            reasons.append("未 run.finish")
+            continue
+        if (rec.get("start_ts") or "")[:10] != today:
+            reasons.append("不是今天")
+            continue
+        if len(rec.get("doms") or {}) < min_domains:
+            reasons.append(f"域数 {len(rec.get('doms') or {})} < {min_domains}")
+            continue
+        if any(x in (rec.get("argv") or []) for x in _SUBSET_FLAGS):
+            reasons.append("argv 带子集旗标")
+            continue
+        if water_name not in (rec.get("doms") or {}):
+            reasons.append(f"不含「{water_name}」")
+            continue
+        if last_write_ts and _iso_epoch(rec.get("start_ts")) and \
+                _iso_epoch(rec.get("start_ts")) < last_write_ts:
+            reasons.append("start 早于最后一次数据写")
+            continue
+        if best is None or _iso_epoch(rec.get("finish_ts")) > _iso_epoch(best[1].get("finish_ts")):
+            best = (rid, rec)
+    if best:
+        _rid, _rec = best
+        return _rid, (f"命中：{_rid}（{len(_rec['doms'])} 域，finish rc={_rec.get('finish_rc')}，"
+                      f"{_rec.get('finish_ts')}）")
+    return None, "；".join(sorted(set(reasons))) or "今天没有已完成的门禁 run"
+
+
+def _iso_epoch(ts: str) -> float:
+    """ISO 时间戳 → epoch 秒；解析不了 ⇒ 0.0（**不编时间**）。"""
+    if not ts:
+        return 0.0
+    try:
+        import datetime as _dtm
+        return _dtm.datetime.fromisoformat(ts).timestamp()
+    except Exception:                                  # noqa: BLE001
+        return 0.0
+
+
+def _print_status(days: int, as_json: bool) -> int:
+    """读 logs 里的 gate.domain / run.start，逐域报「上次真跑 / 上次全量绿 / 距今」。"""
+    import datetime as _dt
+    now = _dt.datetime.now(_dt.timezone.utc)
+    runs = _load_runs(days)
     # 「全量档」= argv 里没有子集旗标 **且 实际跑到的域数 ≥ 40**。
     # 🔴 第二个条件不可省（2026-10-20 实测踩到）：一个被中途杀掉、只跑了 16 个域且恰好都绿的 run，
     #    argv 是干净的 `[]` ⇒ 单看 argv 会把它判成"全量档全绿"，从而给那 16 个域记上一条**假绿**。
@@ -3185,6 +3326,12 @@ def _build_parser() -> argparse.ArgumentParser:
                          "则最多等 S 秒再跑（有界；等待期间不持锁、不跑域）；等不到照常继续。"
                          "缺省 0 = 不让路（手工/交互调用不被拖住）；无人值守载体应显式传"
                          "（如 `--full --yes --wait-lock 1800 --data-wait 1800`）")
+    # ── 复用当日已跑（2026-11-12，老板拍 C + 加强一）：**只认显式旗标** ──────────────
+    ap.add_argument("--reuse-today", action="store_true",
+                    help="若**今天**已有一轮**全量档**门禁（≥%d 域、已 run.finish、含「数据水位（九域）」域）"
+                         "且其 start 晚于最后一次 ingest|derive 数据写，则**不再跑全量**："
+                         "只重跑「数据水位（九域）」一个域（13s），其余域复用那一轮的 rc/结论。"
+                         "缺省关：人手跑不加就不复用（不给「忘了跑」开后门）。" % 40)
     # ── 分档（B1，2026-10-30；入口收紧 2026-11-03）──────────────────────────────
     ap.add_argument("--sec", action="store_true",
                     help="只跑结构/静态/契约档（%s；改文档/技能/预设/小脚本用它，秒级）"
@@ -3457,6 +3604,36 @@ def main() -> int:
     for _sc in (_swept.get("selfcheck") or []):
         print(f"  ✗ **清理计数自证失败**：{_sc}")
 
+    # ---------------------------------------------------------------- 复用当日已跑（2026-11-12，老板拍 C）
+    # 为什么（老板 2026-11-12 实测）：一天 **4 轮**全量门禁 / 4.8h，其中 3 轮是会话自己加的，
+    # 与数据更新抢同一台机器 —— **减轮次比抬预算杠杆大**。本旗标**只认显式**（不加就不复用，
+    # 不给"忘了跑"开后门）；命中时**强制重跑「数据水位（九域）」**（加强一：b1~b3 的原始层增量
+    # 不在"晚于最后一次数据写"的条件里），其余域复用那一轮的 rc / 结论（红照红、4 照 4）。
+    _reuse_rid, _reuse_rec, _reuse_note = None, None, ""
+    if a.reuse_today:
+        if _tier != "full":
+            _reuse_note = f"⚠️ --reuse-today 只在 --full 档生效（当前档位={_tier}）⇒ 未复用"
+            print(_reuse_note)
+        else:
+            _runs_today = _load_runs(1)
+            _rid, _why = _reuse_candidate(_runs_today, time.strftime("%Y-%m-%d"),
+                                          _last_data_write_ts())
+            if _rid:
+                _reuse_rid, _reuse_rec = _rid, _runs_today[_rid]
+                print(f"♻️ --reuse-today 命中：{_why}")
+                print(f"   ⇒ 本轮只重跑「{WATER_DOMAIN}」（强制），其余 {len(_reuse_rec['doms']) - 1} 个域"
+                      f"复用该轮 rc/结论（红照红、未跑完照 4）。")
+                _water_pick = [x for x in picked if x[0] == WATER_DOMAIN]
+                if _water_pick:
+                    picked = _water_pick
+                else:
+                    # 名字漂移 = 门禁自己的洞 ⇒ **不复用**（fail-closed：宁可多跑一轮，不许假绿）
+                    print(f"   ⚠️ GATES 里找不到「{WATER_DOMAIN}」⇒ 放弃复用、按全量跑（fail-closed）")
+                    _reuse_rid, _reuse_rec = None, None
+            else:
+                _reuse_note = f"（--reuse-today 未命中：{_why}）⇒ 按全量跑"
+                print(_reuse_note)
+
     rows, warned, failed = [], [], []
     partial: list = []
     _n_total = len(picked)
@@ -3551,6 +3728,30 @@ def main() -> int:
         elif has_warn:
             warned.append(name)
 
+    if _reuse_rec:
+        # 复用域**合成 rows**：与真跑的行同构（name/rc/秒/why/tail/warn/skip/concl），
+        # 因此 JSON、人读表、`failed/partial/warned` 三条归并路径**一个字都不用改**。
+        _reused_ok = 0
+        for _n, (_rc, _ts) in _reuse_rec["doms"].items():
+            if _n == WATER_DOMAIN:
+                continue                    # 水位域本轮已重跑，用新读数（加强一）
+            _cd = _reuse_rec["concl"].get(_n, "")
+            _hw = "WARN" in _cd
+            _hs = "SKIP" in _cd
+            _sec = _reuse_rec["secs"].get(_n)
+            rows.append((_n, _rc, float(_sec or 0.0), f"复用 {_reuse_rid}",
+                         (_cd[:90] or "（复用该轮结论）"), _hw, _hs, _cd[:160]))
+            if _rc == RC_PARTIAL:
+                partial.append((_n, _rc, f"复用 {_reuse_rid}：{_cd}"))
+            elif _rc != 0:
+                failed.append((_n, _rc, f"复用 {_reuse_rid}：{_cd}"))
+            elif _hw:
+                warned.append(_n)
+            else:
+                _reused_ok += 1
+        print(f"♻️ 已复用 {len(_reuse_rec['doms']) - 1} 个域（绿 {_reused_ok}）"
+              f"｜本轮实跑 1 个域「{WATER_DOMAIN}」")
+
     if a.json:
         print(json.dumps({"schema": 1, "ok": not (failed or partial or (a.fail_on_warn and warned)),
                           "command": "全项目门禁",
@@ -3563,7 +3764,13 @@ def main() -> int:
                                    # 2026-10-27（DEF-20261026-23 ②）：rc=4「未跑完」单列
                                    "partial": [n for n, _, _ in partial],
                                    "warned": warned,
-                                   "skipped_marked": [n for n, _, _, _, _, _, hs, _ in rows if hs]}},
+                                   "skipped_marked": [n for n, _, _, _, _, _, hs, _ in rows if hs],
+                                   # 2026-11-12（老板拍 C）：复用当日已跑的可机器核对读数
+                                   "reused": ({"run_id": _reuse_rid, "domains": len(_reuse_rec["doms"]),
+                                               "finished_at": _reuse_rec.get("finish_ts"),
+                                               "forced_rerun": WATER_DOMAIN}
+                                              if _reuse_rec else None),
+                                   "reuse_note": (_reuse_note or None)}},
                          ensure_ascii=False))
         # 退出码：有域失败 ⇒ 1；**只有"未跑完" ⇒ 4**（不是 0，也不是 1：语义单列）；否则 0
         return exit_code_of(failed, partial, warned, a.fail_on_warn)

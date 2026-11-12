@@ -39,7 +39,8 @@ CLI：
 退出码：0 全成功 / 1 有失败或超时 / 2 bad_args / 3 等不到空闲或让路失败（本轮不写库）
 
 ⚠️ 等待预算（`--wait-writers`）自 2026-11-05 起**按相位分级**（DEF-20261103-18）：
-   主链 main/ingest/derive/pools = 5460s · crypto = 240s · 其余 2400s（显式给值一律覆盖）。
+   主链 main/ingest/derive/pools = 14940s（2026-11-12 按"改后阻塞上限 × 1.2"重算；旧 5460s
+   是 11-08 一轮的数）· crypto = 240s · 其余 2400s（显式给值一律覆盖）。
    被饿死/让路失败时除了 rc=3，还会写 `_state\日更\告警.jsonl`（`--alarms` 可查）。
 """
 from __future__ import annotations
@@ -2228,6 +2229,10 @@ CRYPTO_ROUND_MAX_S = 1800
 CRYPTO_LOCK_WAIT_S = 240
 CRYPTO_STEP_TIMEOUT_S = 1500
 CRYPTO_ROUND_BUDGET_S = 1400
+#: `cryptobatch` 的**锁等待预算**（2026-11-12 老板拍 A：cron 08:15→08:30 + 本预算 2300s）。
+#: 依据：十步超时之和 19,220s + 2,300 = 21,520 ≤ 6h 窗口 21,600s（自检 ⑬f 真读本值，缺登记即红）；
+#: 另一头 rawbackfill 最坏 17,820s ⇒ 08:26 收工 < 08:30，两段不重叠。
+CRYPTO_BATCH_WAIT_S = 2300
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2252,16 +2257,27 @@ CRYPTO_ROUND_BUDGET_S = 1400
 #
 # 新预算 = ceil(p95 × 1.2 / 60) × 60 = **3300s**（判据 = `--self-test` ㉕：改小到 2400 即红）。
 #   · 覆盖：p95 2733.3s 的 1.2 倍 = 3280s ⇒ 3300s 留 567s（21%）余量；
-#   · 时间线：03:30 起跑 ⇒ 最迟 **04:25** 收尾（后面没有别的写方；08:15 才是加密日批）；
+#   · 时间线：03:30 起跑 ⇒ 最迟 **04:25** 收尾（后面没有别的写方；08:30 才是加密日批）；
 #   · **不许靠降档解决**（`--dev`/跳域 = 该跑的域没跑 = 假绿）：argv 仍钉死 `--full --yes`，
 #     由 ㉕b 断言"没被降档"。
 #   ⚠️ **副作用（必须一起算）**：b4 不再被 2400s 砍 ⇒ `rawbackfill` 的墙钟上限**跟着涨**
 #      （见下一段 `RAW_BACKFILL_CEILING_S`）—— 所以等待预算要按"改后上限"定，不是旧实测。
 # ══════════════════════════════════════════════════════════════════════════════
-GATE_FULL_P50_S = 2541.4     # 实测整轮墙钟中位（n=4）
-GATE_FULL_P95_S = 2733.3     # 实测整轮墙钟 p95（n=4 ⇒ 最大；另有一轮 2400s 被杀）
-GATE_BUDGET_S = int(GATE_FULL_P95_S * 1.2 + 59.99) // 60 * 60                   # = 3300
+GATE_FULL_P50_S = 4308.75    # 实测整轮墙钟中位（2026-11-12 四轮：4183.6 / 4552.5 / 4155.2 / 4433.9）
+GATE_FULL_P95_S = 4552.5     # 实测整轮墙钟 p95（n=4 ⇒ 最大；2026-11-12 02:13 那轮）
+GATE_BUDGET_S = int(GATE_FULL_P95_S * 1.2 + 59.99) // 60 * 60                   # = 5520（5463 ⇒ 取整到分钟）
 GATE_OLD_BUDGET_S = 2400     # 旧值（只用来算"长跑相位的上限被抬高了多少"）
+
+# 🔴 2026-11-12 再定（老板拍板 ②，数据量增长后的**常态上抬**）：3300 → **5520s**
+#   （老板批的数是 5460 = 4550×1.2；本常量走"p95×1.2 再向上取整到分钟"的既有公式 ⇒ 实得 5520，
+#     比批复值多 60s、更保守，不是放宽。要逐字 5460 就改 `GATE_FULL_P95_S`，那等于改实测值。）
+#   实测（`logs\2026-11-12\*.jsonl` 里 `run.finish` 的 dur_ms，80 域全量档）：
+#     · 00:58 → 4183.6s · 02:13 → 4552.5s · 03:29 → 4155.2s · 09:25 → 4433.9s
+#   旧预算 3300s 的四条依据（p95 2733.3 × 1.2）来自 11-03/11-04；今天**四轮全部超过 4100s**
+#   ⇒ b4 就算拿到锁也会在 3300s 被 rc=124 砍掉（这是 11-12 白天最容易被忽略的一条）。
+#   归因（02:13 那轮逐域）：+789s 摊在 12 个域、最大单域 +121.6s ⇒ **没有单域爆雷**，是数据量增长；
+#   其中 `业务层重建 707.0s` 是**判据变严**（全量 argv 从 idx 扩到 idx,pools），不是变慢。
+GATE_FULL_NOTE = "2026-11-12：四轮 4155.2~4552.5s；旧 3300 已系统性低于实测"
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 🔴 2026-11-08：**b4 遇门禁单例锁不再静默放弃**（`--wait-lock 420`）
@@ -2274,26 +2290,29 @@ GATE_OLD_BUDGET_S = 2400     # 旧值（只用来算"长跑相位的上限被抬
 #   `rc=4` 的语义本来就是"没跑、也不是失败"，问题不是记错，是**没人等它**。
 #
 # 口径（2026-11-08 改；**不放宽任何判据**）：
-#   · b4 argv 追加 `--wait-lock GATE_LOCK_WAIT_S`（2026-11-12 起 1800s；门禁侧退避
-#     60/120/240/480/900，总等待 ≤ 1800s）；
+#   · b4 argv 追加 `--wait-lock GATE_LOCK_WAIT_S`（2026-11-12 起 4800s；门禁侧退避
+#     60/120/240/480/900，总等待 ≤ 4800s）；
 #     **等待期间不持锁、不跑任何域** ⇒ B0 的单写者语义原样保留；
 #   · 等不到 ⇒ 门禁仍 rc=4，但 b4 在台账里记 `state=skipped_locked`（**不进 `failed`**）+
 #     `lock_blocked{holder_pid,…}` + `note`「单例锁占用（PID=…）⇒ 未执行任何域」；
 #     整轮 verdict 落 `SKIP(busy)`（与"撞锁没轮到"同族：**不是 PASS、rc 仍非 0**）；
-#   · 步超时 = `GATE_BUDGET_S + GATE_LOCK_WAIT_S`（3300+1800=5100s）：**等锁不许挤掉跑域的预算**
-#     （否则等到锁后只剩 2880s，而 11-06 实测整轮 3224.1s 会被砍）。
-#   ⚠️ 代价（必须一起算）：`rawbackfill` 最坏墙钟 +1800s ⇒ 见 `RAW_BACKFILL_CEILING_S`；
-#     `tasks.json` 的 rawbackfill 超时 7200 → 10800s 同步（b1 3600 + b2 1200 + b3 300 + b4 5100）。
+#   · 步超时 = `GATE_BUDGET_S + GATE_LOCK_WAIT_S`（5520+4800=10320s）：**等锁不许挤掉跑域的预算**
+#     （否则等到锁后只剩 4800s，而今天实测整轮 4155~4552s 已经贴着上限）。
+#   ⚠️ 代价（必须一起算）：`rawbackfill` 最坏墙钟 +4800s ⇒ 见 `RAW_BACKFILL_CEILING_S`；
+#     `tasks.json` 的 rawbackfill 超时 10800 → **16200s** 同步（b1 3600 + b2 1200 + b3 300 + b4 10320 = 15420）。
 #   判据 = `--self-test` ㉕f（argv 里必须在场且值一致、超时必须含等锁预算）+ ㉗a~㉗e（记账口径）。
 # ══════════════════════════════════════════════════════════════════════════════
-# 🔴 2026-11-12（老板拍板 B：**只做"门禁让路"，不许绕质检阻断**）：等锁预算 420 → **1800s**。
+# 🔴 2026-11-12（老板拍板 B：**只做"门禁让路"，不许绕质检阻断**）：等锁预算 420 → 1800 → **4800s**。
 #   现场（`机械_rawbackfill_20261112-033003.json`）：b4 03:30 起跑时 02:10 那轮全量门禁
 #   **已持锁 61 分钟**（PID 16016）⇒ 等满 420s 仍拿不到 ⇒ `skipped_locked`、整晚 0 域。
-#   ⇒ 与 `门禁.py::LOCK_WAIT_MAX_S` 同步抬到 **1800s**（门禁侧退避 60/120/240/480/900）。
-#   代价：`rawbackfill` 最坏墙钟 +1380s ⇒ `RAW_BACKFILL_CEILING_S` / `MAIN_CHAIN_WAIT_S`
-#   按公式自动上抬（见下一段）；`tasks.json` 的 rawbackfill 超时同步 7200 → **10800s**。
-#   判据 = `--self-test` ㉕f/㉕f'（改回 420 或把上限写死回 480 即红）。
-GATE_LOCK_WAIT_S = 1800      # = `门禁.py::LOCK_WAIT_MAX_S`（60+120+240+480+900 = 1800）
+#   4800s 的依据（老板同日实测）：今天 4 轮全量门禁墙钟 4155.2~4552.5s（旧 p95 2733.3 已过时）
+#   ⇒ 要等到"别人正在跑的那一轮全量"结束，等待预算必须覆盖**一整轮**（60 分钟不够）。
+#   口径没变：**等锁期间不持锁、不跑任何域**；等不到仍 rc=4 + `skipped_locked`（不静默降级）。
+#   配套（同一批）：b4 argv 加 `--reuse-today`（今天已跑过 ⇒ 只重跑数据水位域，13s）；
+#   代价：`rawbackfill` 最坏墙钟 +4800s ⇒ `RAW_BACKFILL_CEILING_S` / `MAIN_CHAIN_WAIT_S` 公式自动上抬；
+#   `tasks.json` 的 rawbackfill 超时同步改为 **16200s**（b1 3600 + b2 1200 + b3 300 + b4 10320 = 15420，留 780s）。
+#   判据 = `--self-test` ㉕f/㉕f'（改回 420/1800 或把上限写死回头即红）。
+GATE_LOCK_WAIT_S = 4800      # = `门禁.py::LOCK_WAIT_MAX_S`（60+120+240+480+900 退避，上限 4800 = 80min）
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2321,36 +2340,41 @@ GATE_LOCK_WAIT_S = 1800      # = `门禁.py::LOCK_WAIT_MAX_S`（60+120+240+480+9
 #   · 那个 4517.1s 是**下界**：该轮 b4 被 2400s 杀掉。b4 预算改 3300s 后，按实测 p95 2733.3s
 #     算 ⇒ 阻塞方上限 = 4517.1 + (2733.3 − 2400) = **4850.4s**（`RAW_BACKFILL_CEILING_S`）。
 #     🆕 2026-11-08：b4 再加 `--wait-lock 420`（等门禁单例锁）⇒ b4 步超时 3720s
-#     🆕 2026-11-12：等锁上限抬到 1800s ⇒ b4 步超时 5100s
-#     ⇒ 阻塞上限重算 = 4517.1 + (5100 − 2400) = **7217.1s** ⇒ 主链等待预算 8700s。
+#     🆕 2026-11-12：等锁上限抬到 4800s、跑域预算抬到 5520s ⇒ b4 步超时 10320s
+#     ⇒ 阻塞上限重算 = 4517.1 + (10320 − 2400) = **12437.1s** ⇒ 主链等待预算 **14940s**。
+#     （旧值链：4850.4 → 5837.1 → 7217.1；每次抬预算都按同一公式重算，不手填。）
 #
 # 分级（判据 = `--self-test` ㉖；把任何一条改回 2400 即红）：
 #   · **主链**（ashare 键的 4 个 phase：`main`/`ingest`/`derive`/`pools`）⇒ `MAIN_CHAIN_WAIT_S`
-#     = ceil(7217.1 × 1.2 / 60) × 60 = **8700s**：> 改后阻塞上限 × 1.2，也 > 缺陷单要求的
-#     "≥3000s 长跑相位"。代价 = 最坏多等 117 分钟（17:00 起 ⇒ 18:57 开跑，当晚仍收尾：
-#     ingest 实测一轮 2531.9s ⇒ 约 19:40 完）；收益 = 不再出现"当天数据全缺且**没有第二次机会**"。
+#     = ceil(12437.1 × 1.2 / 60) × 60 = **14940s**：> 改后阻塞上限 × 1.2，也 > 缺陷单要求的
+#     "≥3000s 长跑相位"。代价 = 最坏多等 209 分钟（17:00 起 ⇒ 20:29 开跑，当晚仍收尾：
+#     ingest 实测一轮 2531.9s ⇒ 约 21:10 完）；收益 = 不再出现"当天数据全缺且**没有第二次机会**"。
 #   · `crypto`（每小时一轮，错过只晚一小时）⇒ `CRYPTO_LOCK_WAIT_S`（240s，2026-10-27 已定）。
-#   · 其余（`rawbackfill`/`futures`/`research`/`cryptonight`/`cryptobatch`）⇒ 保持 2400s：
-#     它们**没有**实测饿死记录；且 `cryptonight`/`cryptobatch` 的执行窗口已被 ⑬h/⑬f 的
-#     "步超时之和"占满（cryptonight 窗口 11400s − 步超时 8560s = 只剩 2840s 给等待）
-#     ⇒ 给它们加等待预算**必须先减步超时**，属另一单（见修复报告"残余风险"）。
+#   · **`cryptobatch` ⇒ `CRYPTO_BATCH_WAIT_S`（2,300s，2026-11-12 老板拍 A）**：08:30 起跑，
+#     十步超时 19,220s + 2,300 = 21,520 ≤ 6h 窗口 21,600s；rawbackfill 最坏 08:26 收工 ⇒ 不重叠。
+#     **必须显式登记**（⑬f 缺登记即红）：未登记就落 2,400s 缺省，最坏 21,620s 会**溢出** 6h 窗口 20s。
+#   · 其余（`rawbackfill`/`futures`/`research`/`cryptonight`）⇒ 保持 2400s：
+#     它们**没有**实测饿死记录；且 `cryptonight` 的执行窗口已被 ⑬h 的"步超时之和"占满
+#     （窗口 11400s − 步超时 8560s = 只剩 2840s 给等待）⇒ 给它加等待预算**必须先减步超时**，
+#     属另一单（见修复报告"残余风险"）。
 # ══════════════════════════════════════════════════════════════════════════════
 RAW_BACKFILL_WALL_MAX_S = 4517.1     # 实测最大墙钟（`机械_rawbackfill_20261104-033002.json`）
 RAW_BACKFILL_WALL_P50_S = 3402.0     # 实测中位墙钟（n=21）
 #: 改后阻塞上限 = 实测最大 + b4 预算带来的实际增量（**2026-11-08 起 = 新 b4 预算 − 旧 2400**）
-#:   新 b4 预算 = `GATE_BUDGET_S`(3300) + `GATE_LOCK_WAIT_S`(1800) = 5100 ⇒ 上限
-#:   = 4517.1 + (5100 − 2400) = **7217.1s**（旧值 4850.4 / 5837.1）。
-#:   ⚠️ 用 `GATE_BUDGET_S`（按 p95×1.2 向上取整）而不是裸 p95 2733.3 —— 更保守一点不吃亏：
+#:   新 b4 预算 = `GATE_BUDGET_S`(5520) + `GATE_LOCK_WAIT_S`(4800) = 10320 ⇒ 上限
+#:   = 4517.1 + (10320 − 2400) = **12437.1s**（旧值 4850.4 / 5837.1 / 7217.1）。
+#:   ⚠️ 用 `GATE_BUDGET_S`（按 p95×1.2 向上取整）而不是裸 p95 4552.5 —— 更保守一点不吃亏：
 #:      它才是 b4 真能跑到的墙钟；用裸 p95 会系统性低估阻塞方（见本段 §"不许按每域 p50 之和定"）。
 RAW_BACKFILL_CEILING_S = round(
     RAW_BACKFILL_WALL_MAX_S + (GATE_BUDGET_S + GATE_LOCK_WAIT_S - GATE_OLD_BUDGET_S), 1)
-MAIN_CHAIN_WAIT_S = int(RAW_BACKFILL_CEILING_S * 1.2 + 59.99) // 60 * 60         # = 8700
+MAIN_CHAIN_WAIT_S = int(RAW_BACKFILL_CEILING_S * 1.2 + 59.99) // 60 * 60         # = 14940
 PHASE_WAIT_S = {
     "main": MAIN_CHAIN_WAIT_S,       # 手工两族全跑（补链/排障/演练）
     "ingest": MAIN_CHAIN_WAIT_S,     # 17:00 盘后拉取族 —— 当天唯一一次
     "derive": MAIN_CHAIN_WAIT_S,     # 01:30 派生族
     "pools": MAIN_CHAIN_WAIT_S,      # 09:00 池库体检/月刷 —— 实测被饿死过（2413.2s）
     "crypto": CRYPTO_LOCK_WAIT_S,    # 每小时一轮，错过只晚一小时
+    "cryptobatch": CRYPTO_BATCH_WAIT_S,  # 08:30 每日主跑；2,300s 装进 6h 窗口（⑬f 真读本值）
 }
 
 
@@ -2581,8 +2605,8 @@ def crypto_batch_day(*, now_utc=None, lag_days: int = 1) -> str:
     所有的数据**（原始层 → 事实层 → 业务层）」。⇒ 批处理只处理**一天**，且必须是
     **已收线**的 UTC 日（否则分片 `partial=true`，回放侧 fail-closed）。
 
-    ⚠️ 时点约束：本 phase 由 Windows 任务在**北京 08:15**（= UTC 00:15）触发 ⇒
-    `lag_days=1` 拿到的正是"昨天(UTC)"，那一刻它刚收线 15 分钟，分片已全部非 partial。
+    ⚠️ 时点约束：本 phase 由 DSH 插件任务在**北京 08:30**（= UTC 00:30；2026-11-12 前为 08:15）触发 ⇒
+    `lag_days=1` 拿到的正是"昨天(UTC)"，那一刻它刚收线 30 分钟，分片已全部非 partial。
     若有人把任务挪到北京 08:00 之前 ⇒ 拿到的是**还没收线**的那天（判据 ⑬i 会红）。
     """
     today = (now_utc or datetime.now(timezone.utc)).date()
@@ -2754,7 +2778,7 @@ def crypto_batch_gate(*, now=None, day: str | None = None, commit: bool = False,
         if b5_tries >= CRYPTO_B5_MAX_TRY:
             return "off", (f"{_day} 已齐（1h {n} 只 ≥ {CRYPTO_BATCH_MIN_SYMBOLS}）但 b5 有积压"
                            f"（{detail}），今日补跑已用满 {b5_tries}/{CRYPTO_B5_MAX_TRY} 次"
-                           f"⇒ 明天/人工（明天 08:15 全量批处理会接着补）")
+                           f"⇒ 明天/人工（明天 08:30 全量批处理会接着补）")
         if commit:
             _crypto_try_bump(_day, "b5_attempts", b5_tries, _now)
         _tail = ("探测失败 ⇒ 按 fail-open 照跑" if units is None else "库齐但归档源未做完")
@@ -2859,8 +2883,9 @@ def _crypto_batch_steps() -> list:
         #       **不再传 `--budget`**（两者混用时 per-dataset 优先，留着总预算会让读代码的人误以为还在切窗）；
         #       `--limit 900` 保持（> 日增 684，单轮物理上做得完一天）；
         #       步超时 2300 → **3200**（= 3 个数据集 worst case 3×1000 + 启动/落盘余量 200）。
-        #    ⚠️ 6h 墙钟上界仍成立：步超时之和 18,320 − 2300 + 3200 = **19,220s** + 锁等待 240s
-        #       = 19,460s ≤ 21,600s（`--self-test` ⑬/⑬f 两条断言会复核，改大就当场红；⑬s 钉住产能算术）。
+        #    ⚠️ 6h 墙钟上界仍成立：步超时之和 18,320 − 2300 + 3200 = **19,220s** + 锁等待 2,300s
+        #       = **21,520s** ≤ 21,600s（`--self-test` ⑬/⑬f 两条断言会复核：⑬f 真读 `PHASE_WAIT_S["cryptobatch"]`，
+        #       缺登记/改大就当场红；⑬s 钉住产能算术）。
         #    ⚠️ 判据一条没关：`deferred>0` 仍 rc=1；真失败仍 rc=1（只有"预算不足"与"真失败"分开表述）。
         #    ⚠️ 若实测产能仍 ≤ 日增 ⇒ **不许**动 metrics 的覆盖口径（那是"把积压藏起来"），改走方案 B（提并发，先实测）。
         ("b5", "加密归档源（metrics/funding/mark_price）",
@@ -3164,7 +3189,7 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
         #     覆盖率靠运气：10-28 齐 522 / **10-29 只有 155~216** / **10-30 只有 200~215**；
         #   · 整日全档一次拉：522 标的 × 8 档 ≈ 4,176 请求 × 0.69s ≈ **48 分钟**（确定性），
         #     加统计族约 70 分钟 ⇒ 一个窗口跑完，不再有"这轮没轮到 / 预算切在标的中途"。
-        #   · 时点 = **UTC 日刚收线之后**（北京 08:15 = UTC 00:15）⇒ 昨天(UTC) 的分片全是
+        #   · 时点 = **UTC 日刚收线之后**（北京 08:30 = UTC 00:30；2026-11-12 前为 08:15）⇒ 昨天(UTC) 的分片全是
         #     已收线（非 partial），回放侧不会 fail-closed。
         #
         # 🔴 顺序 = 「七步入库顺序」的机械版（**缺一步就卡**，2026-10-31 实测）：
@@ -3236,12 +3261,12 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
             #     （`补拉原始层.NIGHTLY_BUDGET_S`：ann 900 / 其余按实测最大耗时×1.3，crypto 刻意保持 400）。
             #     最坏耗时 = min(各域上限之和 3010s, 2900 + 后面域里最大上限 400s) = **3010s < 步超时 3600s**
             #     （`补拉原始层 --self-test` ⑨ 现场读本行的 2900 再判红，改这里不改表就红），
-            #     03:30 起跑 ⇒ 最迟 **04:20** 收工，与 08:15 的 crypto-batch 不重叠、不抢锁。
+            #     03:30 起跑 ⇒ 最迟 **04:20** 收工，与 08:30 的 crypto-batch 不重叠、不抢锁。
             #     ⚠️ 判据一个字没动（RW-1~RW-5 / ACCEPT_RC / "-9 不是成功" 全保留）。
             #
             # 🔴 2026-10-29（DEF-20261029-05 R4）那条结论要**更正一处**：原文写"加密的缺口自愈在
             #    `cryptonight`（23:00）的 n2b 步" —— 自 2026-11-03 起 `cryptonight` **没有调度载体**
-            #    （`tasks.json` 只有 `crypto-batch` 08:15 + 11:15/15:15 的 `crypto` 重试），加密的
+            #    （`tasks.json` 只有 `crypto-batch` 08:30 + 11:15/15:15 的 `crypto` 重试），加密的
             #    缺口自愈实际由 **cryptobatch 的 b6**（`加密覆盖自愈 --max-days 1 --budget 1150`；
             #    2026-11-11 DEF-20261111-20 起：7 天扫窗口不变、单轮 1 天 —— 受控实测 REST 统计族 ≈183s/(数据集×日)，
             #    3 天就吃光 1150s；单轮 1 天最坏 355+732 ≈ 1087s 才装得下）
@@ -3285,17 +3310,25 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
             #   **无人值守脚本必须显式给档位**，否则这一夜门禁会 rc=2 静默不跑（正是老板怕的形态）。
             #   本步语义 = 交付/验收档的**全量**（收尾判据要看全部域）⇒ 显式 `--full --yes`：
             #   `--yes` 是无人值守场景下唯一合法的全量确认凭据（非 tty 下没有它一律拒绝）。
-            # 🔴 2026-11-05（DEF-20261103-09）：步超时 2400 → **`GATE_BUDGET_S`（3300s = 实测
-            #   p95 2733.3s × 1.2 向上取整到分钟）**。原 2400s **低于实测 p50（2541.4s）** ⇒
-            #   11-03 / 11-04 两晚 rc=124、elapsed 打满 2400.0s（后半程的域一个都没跑）。
+            # 🔴 2026-11-05（DEF-20261103-09）：步超时 2400 → **`GATE_BUDGET_S`（实测 p95 × 1.2，
+            #   向上取整到分钟；2026-11-12 起 = 5520s）**。原 2400s **低于当时实测 p50（2541.4s）**
+            #   ⇒ 11-03 / 11-04 两晚 rc=124、elapsed 打满 2400.0s（后半程的域一个都没跑）。
+            #   2026-11-12 复测：四轮全量 4155.2~4552.5s ⇒ 5520 才真正装得下一整轮。
             #   ⚠️ **不许**改成 `--dev`/跳域来"解决超时"——那是假绿；档位仍由 ㉕b 钉死全量。
             # 🔴 2026-11-08：加 `--wait-lock GATE_LOCK_WAIT_S`（420s）。现场：03:30 起跑时恰有
             #   别的会话在跑 `门禁.py --affect` ⇒ b4 **0.3 秒** rc=4 收场，台账 `failed=['b1','b4']`
             #   把"一个域都没跑"记成"跑过且红"。等锁机制见 `GATE_LOCK_WAIT_S` 段注释；
             #   步超时同步改成 `GATE_BUDGET_S + GATE_LOCK_WAIT_S`（**等锁不许挤掉跑域的预算**：
             #   否则等到锁只剩 2880s，而 11-06 实测整轮 3224.1s 会被砍成 rc=124）。判据 = ㉕f。
+            # 🔴 2026-11-12（老板拍 C）：再加 `--reuse-today`。现场：今晚 **4 轮全量门禁 / 4.8 小时**
+            #   （00:58 会话自发、02:13 幕僚轮、03:29 会话接力、09:25 合并轮），四轮全量里没有一轮是
+            #   b4 自己要的；b4 再加一轮纯属第五遍。⇒ 今天已有「含数据水位域、已 finish、≥40 域、
+            #   start 晚于最后一次 ingest|derive」的全量档时，b4 只**当场重跑「数据水位（九域）」**
+            #   （13s，覆盖 b1~b3 的原始层增量），其余域复用那轮读数（rc 原样透传、红域逐条列出）。
+            #   口径：**只认显式旗标**，不是默认行为；复用不到就照常全量跑（fail-closed）。
             ("b4", "全项目门禁（收尾判据）",
-             Q("门禁.py") + ["--full", "--yes", "--wait-lock", str(GATE_LOCK_WAIT_S)],
+             Q("门禁.py") + ["--full", "--yes", "--wait-lock", str(GATE_LOCK_WAIT_S),
+                             "--reuse-today"],
              ["b3"], False, GATE_BUDGET_S + GATE_LOCK_WAIT_S),
         ]
     if phase == "pools":
@@ -4469,15 +4502,21 @@ def _selftest() -> int:
     #    所以"加步/加超时"必须过这一关：填满 3600 就该重新算账，而不是等它某天开始丢槽。
     _tmo = {s[0]: s[5] for s in build_steps("cryptobatch", "20260101", "2026-01-01")}
     _sum = sum(_tmo.values())
-    chk("⑬ crypto 批处理步超时之和 ≤ 6h（北京 08:15 起跑 ⇒ 最迟 14:15 收尾，早于 17:00 A 股 ingest）",
+    chk("⑬ crypto 批处理步超时之和 ≤ 6h（北京 08:30 起跑 ⇒ 最迟 14:30 收尾，早于 17:00 A 股 ingest）",
         _sum <= 6 * 3600, f"合计 {_sum}s：{_tmo}")
 
-    # ⑬f **批处理墙钟上界**（2026-10-31 改写：原为"小时链单轮 ≤ 1800s"，那条随每小时链一起作废）：
-    #   锁等待 + 步超时之和必须装进 6h 窗口（任务 ExecutionTimeLimit / 与 A 股链的时点隔离）。
-    chk(f"⑬f 批处理墙钟上界 = 锁等待 {CRYPTO_LOCK_WAIT_S}s + 步超时 {_sum}s ≤ 6h"
-        f"（谁把步超时调大 ⇒ 当场红）",
-        CRYPTO_LOCK_WAIT_S + _sum <= 6 * 3600,
-        f"{CRYPTO_LOCK_WAIT_S} + {_sum} = {CRYPTO_LOCK_WAIT_S + _sum}s（上限 21600s）")
+    # ⑬f **批处理墙钟上界**（2026-10-31 改写；2026-11-12 修盲区：原式把 `CRYPTO_LOCK_WAIT_S`(240)
+    #   当锁等待，但 `cryptobatch` 真用的是 `PHASE_WAIT_S` 缺省 2400 ⇒ 最坏 21,620 > 21,600 却判绿）。
+    #   现在**真读** `phase_wait_budget("cryptobatch")`；未登记 ⇒ 落缺省会溢出 ⇒ 本条 fail-closed 判红
+    #   （宁可红，不许静默吃缺省）。锁等待 + 步超时之和必须装进 6h 窗口。
+    _cb_wait = phase_wait_budget("cryptobatch")
+    chk("⑬f 批处理墙钟上界 = **真读** cryptobatch 锁等待 + 步超时之和 ≤ 6h"
+        "（未登记 / 改大 ⇒ 当场红）",
+        "cryptobatch" in PHASE_WAIT_S
+        and _cb_wait == CRYPTO_BATCH_WAIT_S
+        and _cb_wait + _sum <= 6 * 3600,
+        f"wait={_cb_wait}s（已登记={'cryptobatch' in PHASE_WAIT_S}）"
+        f" + {_sum} = {_cb_wait + _sum}s（上限 21600s）")
     _b0_argv = build_steps("cryptobatch", "20260101", "2026-01-01")[0][2]
     _bg = (_b0_argv[_b0_argv.index("--budget") + 1] if "--budget" in _b0_argv else "")
     # ⑬f' 2026-11-07 改：预算由 **实测 p95 推导**（p95 6,061.9s × 1.2 = 7,274 ⇒ 取整 7,320），
@@ -4774,11 +4813,15 @@ def _selftest() -> int:
            if "--wait-lock" in _b4argv and _b4argv.index("--wait-lock") + 1 < len(_b4argv) else None)
     chk(f"㉕f b4 带 `--wait-lock {GATE_LOCK_WAIT_S}`（缺了 = 遇锁 0.3s 收场、整晚 0 域）",
         _wl is not None and str(_wl) == str(GATE_LOCK_WAIT_S), f"--wait-lock={_wl}")
-    chk(f"㉕f' 等锁预算有界（{GATE_LOCK_WAIT_S}s ≤ 30 分钟）且 > 0（0 = 又变成不等）",
-        0 < GATE_LOCK_WAIT_S <= 1800, GATE_LOCK_WAIT_S)
+    chk(f"㉕f' 等锁预算有界（{GATE_LOCK_WAIT_S}s ≤ 80 分钟，够等完一整轮全量）且 > 0（0 = 又变成不等）",
+        0 < GATE_LOCK_WAIT_S <= 4800, GATE_LOCK_WAIT_S)
     chk(f"㉕f'' b4 步超时 ≥ 跑域预算 + 等锁预算（{_b4_tmo}s ≥ {GATE_BUDGET_S}+"
         f"{GATE_LOCK_WAIT_S}）：否则等到锁也没时间跑完",
         _b4_tmo >= GATE_BUDGET_S + GATE_LOCK_WAIT_S, f"b4 timeout={_b4_tmo}s")
+    # ㉕g（2026-11-12，老板拍 C）：b4 必须带 `--reuse-today` —— 今天已有全量档时只重跑水位域。
+    #   负例：摘掉旗标 ⇒ 每晚第 5 轮全量复活（今晚实测 4 轮 / 4.8 小时）。
+    chk("㉕g b4 带 `--reuse-today`（缺了 = 今天已跑过的全量不能复用、b4 再全量跑一遍）",
+        "--reuse-today" in _b4argv, _b4argv[-3:])
     # ㉕c/㉕d/㉕e 超时后要能说出"跑到第几域"（合成日志夹具，**不读产线 logs**）
     _gtmp = Path(tempfile.mkdtemp(prefix="mech_gate_"))
     try:
@@ -4821,12 +4864,13 @@ def _selftest() -> int:
         f"{RAW_BACKFILL_CEILING_S * 1.2:.1f}s；实得 {MAIN_CHAIN_WAIT_S}s；改回 2400 即红）",
         MAIN_CHAIN_WAIT_S >= RAW_BACKFILL_CEILING_S * 1.2 and MAIN_CHAIN_WAIT_S > 3000,
         f"MAIN_CHAIN_WAIT_S={MAIN_CHAIN_WAIT_S}s")
-    chk("㉖a 分级确实分级：主链 4 phase 拿大预算 · crypto 仍 240s · 其余仍 2400s",
+    chk("㉖a 分级确实分级：主链 4 phase 拿大预算 · crypto 240s · cryptobatch 2,300s（显式登记）· 其余仍 2400s",
         all(phase_wait_budget(p) == MAIN_CHAIN_WAIT_S
             for p in ("main", "ingest", "derive", "pools"))
         and phase_wait_budget("crypto") == CRYPTO_LOCK_WAIT_S
+        and phase_wait_budget("cryptobatch") == CRYPTO_BATCH_WAIT_S
         and all(phase_wait_budget(p) == DEFAULT_WAIT_S
-                for p in ("rawbackfill", "futures", "research", "cryptonight", "cryptobatch")),
+                for p in ("rawbackfill", "futures", "research", "cryptonight")),
         {p: phase_wait_budget(p) for p in PHASES})
     chk("㉖b 显式 `--wait-writers` **一律覆盖**分级（含显式给 2400 / 0）",
         phase_wait_budget("ingest", 2400) == 2400 and phase_wait_budget("ingest", 0) == 0
@@ -4835,11 +4879,12 @@ def _selftest() -> int:
     chk("㉖c 分级表里的 phase 名都真实存在（写错名字 = 分级静默失效）",
         set(PHASE_WAIT_S) <= set(PHASES), sorted(set(PHASE_WAIT_S) - set(PHASES)))
     # ㉖g 预算**不许无限加**：等待 + 步超时之和必须仍装得进该相位自己的窗口
-    #   （否则"加预算"会变成"跨窗口占锁"：rawbackfill 持 global，一超就到 08:15 的加密日批）。
+    #   （否则"加预算"会变成"跨窗口占锁"：rawbackfill 持 global，一超就到 08:30 的加密日批）。
     _sum_rb = sum(s[5] for s in _rst.values())
     chk(f"㉖g 等待预算没把相位推出窗口：rawbackfill 最坏墙钟 "
         f"{phase_wait_budget('rawbackfill') + _sum_rb}s（等待+步超时）≤ 5h"
-        f"（03:30 起 ⇒ 08:30 前收工，不与 08:15 加密日批抢 global）",
+        f"（03:30 起 ⇒ 08:26 收工 < 08:30 的 crypto-batch；旧口径只差 240s 的挤压"
+        f"已由 2026-11-12 错峰 15 分钟化解）",
         phase_wait_budget("rawbackfill") + _sum_rb <= 5 * 3600,
         f"{phase_wait_budget('rawbackfill')} + {_sum_rb} = {phase_wait_budget('rawbackfill') + _sum_rb}s")
     _sum_ing = sum(s[5] for s in build_steps("ingest", "20260101", "2026-01-01"))
@@ -5753,7 +5798,7 @@ def main() -> int:
                          "只读池库、不取锁、不跑任何日更步骤；与 `--json` 合用出机器视图")
     ap.add_argument("--wait-writers", type=int, default=None, metavar="S",
                     help="**等待预算**：被同/低优先级写方挡住时最多等多久（缺省**按相位分级**："
-                         "主链 main/ingest/derive/pools = 5460s，crypto = 240s，其余 2400s；"
+                         "主链 main/ingest/derive/pools = 14940s，crypto = 240s，其余 2400s；"
                          "见 `phase_wait_budget()`）。给值 = **显式覆盖**，一律尊重（0 = 不等待直接退出）。"
                          "⚠️ 2026-10-14：原缺省 900s 短于单轮加密日更 ⇒ 每小时链空转，改 2400s；"
                          "⚠️ 2026-11-05（DEF-20261103-18）：2400s 全局一刀切把 17:00 主链饿死"
@@ -6011,7 +6056,7 @@ def main() -> int:
         # 🔴 2026-11-05（DEF-20261103-18）：等待预算**按相位分级**（`phase_wait_budget`）。
         #   原实现 = "全局 2400s 一刀切 + crypto 特例压到 240s"，实测代价见分级表上方那段注释：
         #   17:00 主链排队 2415.1s 后 `SKIP(busy)`、`steps=[]`（当天 A 股链一步没跑）。
-        #   现口径：主链 4 phase 5460s / crypto 240s / 其余 2400s；**显式 `--wait-writers` 一律尊重**。
+        #   现口径：主链 4 phase 14940s / crypto 240s / 其余 2400s；**显式 `--wait-writers` 一律尊重**。
         _eff_wait = phase_wait_budget(a.phase, a.wait_writers)
         _wait_src = ("显式 --wait-writers" if a.wait_writers is not None
                      else ("分级表 PHASE_WAIT_S" if a.phase in PHASE_WAIT_S

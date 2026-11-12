@@ -8,7 +8,7 @@
     "★ 2026-11-04（DEF-20261103-10 施工清单①）：补回「加密机械 11:15/15:15 两次带闸重试」⇒",
     "  `crypto-retry-1115` / `crypto-retry-1515`（共 12 条）。老板 2026-11-03 拍板「要补回」；",
     "  review ingest 老板已明确取消 ⇒ 不建。两条都走 `--phase crypto`（闸关 = 0 步 rc=0，不写库）。",
-    "口径：加密只保留每日一整日（cryptobatch 08:15），小时更新作废；快照改一天一次（backup-auto 23:30）；",
+    "口径：加密只保留每日一整日（cryptobatch 08:30；2026-11-12 从 08:15 错峰 15 分钟，避 rawbackfill 最坏 08:26 收工），小时更新作废；快照改一天一次（backup-auto 23:30）；",
     "  会话回看归档（review ingest）关掉不建；业务层派生两个触发点拆成 derive-0130 / derive-1830。",
     "已知限制（老板已接受）：DSH 网络守护是 Interactive（需登录），未登录时插件不触发 —— 见 README。"
   ],
@@ -133,7 +133,7 @@
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1"
       },
-      "timeoutSec": 10800,
+      "timeoutSec": 16200,
       "retries": 0,
       "retryDelaySec": 60,
       "catchUp": "once",
@@ -246,11 +246,11 @@
     },
     {
       "id": "crypto-batch",
-      "title": "加密日批（每天 08:15，加密唯一入口）",
+      "title": "加密日批（每天 08:30，加密唯一入口）",
       "enabled": true,
       "schedule": {
         "kind": "cron",
-        "expr": "15 8 * * *"
+        "expr": "30 8 * * *"
       },
       "command": {
         "exe": "C:\\adata-venv\\Scripts\\python.exe",

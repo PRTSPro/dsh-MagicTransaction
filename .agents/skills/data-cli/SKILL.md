@@ -46,7 +46,7 @@ description: 'A-data 数据层(E:\A-data)CLI 驱动手册——覆盖跑日更/�
 - **Windows 计划任务 → 编排器 `scripts\v2\日更机械.py`（唯一入口，9 个 phase）**：
   `A-data 日更机械`(`--phase ingest`，**17:00**，拉取族 id `0/1/2/3/3g/6/6c/6d/8a/8c/8d`) · `A-data 业务层派生`
   (`--phase derive`，**01:30**，业务层 id `0/4/5/5g/7/7b/7g/8b/8e/9/9b`；两族表 = `日更机械.py::_INGEST_IDS`/`_DERIVE_IDS`) ·
-  `A-data 加密日批`(`--phase cryptobatch`，**每日 08:15**，整日全档十步：取数→原始层→事实层→清单→台账→业务层→归档/自愈/质检/维护) ·
+  `A-data 加密日批`(`--phase cryptobatch`，**每日 08:30**，整日全档十步：取数→原始层→事实层→清单→台账→业务层→归档/自愈/质检/维护) ·
   `A-data 加密机械`(`--phase crypto`，**每日 11:15 / 15:15 两次带闸重试**，当天已齐 ⇒ 0 步 0.1s；🔴 2026-11-02 起**没有每小时链**) ·
   `A-data 期货机械`(futures，17:40) · `A-data 研报机械`(research，22:40) · `A-data 原始层补拉`(rawbackfill，03:30，
   含 b4 全项目门禁) · `A-data 月度池刷新`(pools，09:00 探测) · `backup auto`/`backup raw`/`review ingest`。
