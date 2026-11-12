@@ -186,10 +186,24 @@ def _cache_counts(path: Path, interval: str) -> dict[str, int]:
         return {}
 
 
-def _short_symbols(path: Path, interval: str, need: dict[str, Any]) -> list[str]:
-    """低于 `need["min_bars"]` 的标的（**判据只用 bars_cache 自己的下限**，不另立阈值）。"""
+def _short_symbols(path: Path, interval: str, need: dict[str, Any],
+                   symbols: list[str] | None = None) -> list[str]:
+    """低于 `need["min_bars"]` 的标的（**判据只用 bars_cache 自己的下限**，不另立阈值）。
+
+    🔴 `symbols` 必传（2026-11-12 修复 ②）：旧实现只遍历**缓存里已有的键**
+    ⇒ 缓存为空时"不足标的"= 0 只，可 `seed()` 仍拿着 `symbols` 去补
+    ⇒ 报"补前最小 0 根（0 只不足）"这种自相矛盾的进度，也看不出缺了谁。
+    现在按**请求的标的清单**逐个查；没有记录 = 0 根 = 不足。
+    """
     counts = _cache_counts(path, interval)
-    return sorted([sym for sym, n in counts.items() if n < int(need["min_bars"])])
+    universe = [str(s).strip() for s in (symbols if symbols is not None else counts)
+                if str(s).strip()]
+    return sorted([sym for sym in universe if int(counts.get(sym, 0)) < int(need["min_bars"])])
+
+
+def _min_count(counts: dict[str, int], symbols: list[str]) -> int:
+    """请求标的的**最小**根数；没有记录 = 0（不是"跳过这只"）。"""
+    return min((int(counts.get(str(s).strip(), 0)) for s in symbols), default=0)
 
 
 def _drop_symbols(path: Path, syms: list[str]) -> dict[str, Any]:
@@ -201,6 +215,10 @@ def _drop_symbols(path: Path, syms: list[str]) -> dict[str, Any]:
     删掉后该标的变成"无记录" ⇒ seed 走整段拉取，缺口自然补齐。
     """
     if not syms:
+        return {"dropped": 0, "rows": 0}
+    if not path.exists():
+        # 缓存不存在 = 本来就没有行可删。修复 ② 后"空缓存"会让 short=全部请求标的，
+        # 这里若不挡住，`pd.read_parquet(path)` 会 FileNotFoundError（旧实现 short 恒空，踩不到）。
         return {"dropped": 0, "rows": 0}
     import pandas as pd                                    # noqa: PLC0415
     df = pd.read_parquet(path)
@@ -219,11 +237,34 @@ def _drop_symbols(path: Path, syms: list[str]) -> dict[str, Any]:
     return {"dropped": len(syms), "rows": dropped_rows, "symbols": syms[:20]}
 
 
+def _tradable_symbols(symbols: list[str], env: str, *, time_limit_s: float = 60.0
+                      ) -> tuple[list[str], list[str], str | None]:
+    """按**执行 env** 的 `exchangeInfo` 过滤，和 `magic.run_round` 的 `_filter_tradable` 同源。
+
+    D1（2026-11-12）：monitor 在 magic 之前 seed。若把本交易所不存在的标的也补进缓存，
+    magic 的 `_filter_tradable` 会把它从 `spec["symbols"]` 剔除，随后
+    `bars_cache.merge(..., symbols=...)` 又把该标的从缓存里裁掉 ⇒ 下一轮 monitor 又看到
+    0 根，每轮重拉整段（实测 ICPUSDT 每轮 38,400 根）。两边必须用同一个 universe。
+    """
+    try:
+        from live_crypto.binance_um import UmClient      # noqa: PLC0415
+        from live_crypto.intraday import make_bucket      # noqa: PLC0415
+        from live_crypto.magic import _filter_tradable    # noqa: PLC0415
+        client = UmClient(env=env, api_key="", api_secret="", recv_window_ms=60_000,
+                          budget_s=float(max(60.0, time_limit_s)), bucket=make_bucket())
+        keep, drop = _filter_tradable(client, list(symbols))
+        return list(keep), list(drop), None
+    except Exception as e:                                # noqa: BLE001
+        # 过滤失败不阻断补数；magic 侧仍会再过滤一次，下一轮会重试。
+        return list(symbols), [], f"{type(e).__name__}: {e}"[:200]
+
+
 def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, env: str,
-                       time_limit_s: float = 900.0, progress: bool = False) -> dict[str, Any]:
+                       time_limit_s: float = 900.0, progress: bool = False,
+                       warmup_bars: int | None = None) -> dict[str, Any]:
     """**首次自动 seed / 缺口自动补**（老板 2026-11-06 令：「必要的缓存为什么不上」）。
 
-    判据来源 = `bars_cache.need_for_live(interval)`（**不另立阈值**）：
+    判据来源 = `bars_cache.need_for_live(interval, warmup_bars=...)`（**不另立阈值**）：
       · 已够 ⇒ `{needed: False, ok: True}`，零动作；
       · 不够 ⇒ ① 把不足标的整段删掉（补内部空洞的唯一办法，见 `_drop_symbols`）
               ② `bars_cache.seed()` 补（带 `time_limit_s`，超时就 `partial`，下一轮续）
@@ -233,8 +274,41 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
     from live_crypto.binance_um import UmClient           # noqa: PLC0415
     from live_crypto.intraday import make_bucket          # noqa: PLC0415
 
-    need = bars_cache.need_for_live(interval)
+    need = bars_cache.need_for_live(interval, warmup_bars=warmup_bars)
     path = bars_cache.cache_path(state_dir, interval)
+    requested = [str(s).strip() for s in (symbols or []) if str(s).strip()]
+    if not requested:
+        # 空清单不是"缓存已够"：没有标的就没有可补的东西，fail-closed 让上层显式报错。
+        return {"needed": True, "ok": False, "interval": interval,
+                "need_bars": int(need["min_bars"]), "path": str(path),
+                "n_symbols": 0, "n_requested": 0, "n_tradable": 0, "n_dropped": 0,
+                "dropped_symbols": [], "tradable_filter_error": None,
+                "n_short_before": 0, "n_short_after": 0,
+                "min_before": 0, "min_after": 0,
+                "drop": {"dropped": 0, "rows": 0}, "quarantined": None,
+                "pages": 0, "bars": 0, "seconds": 0.0, "partial": False,
+                "errors": {}, "error": "策略未解析出任何标的（拒绝把空清单当成缓存已就绪）",
+                "before": {"ok": False, "bars_min": 0, "detail": "无标的"},
+                "after": {"ok": False, "bars_min": 0, "detail": "无标的"}}
+    # 🔴 与 magic 共用同一个 universe（D1，2026-11-12）：monitor 若先补了本交易所不存在的标的，
+    #    magic 的 `_filter_tradable` 会在 merge 时把它裁掉 ⇒ 下一轮又从 0 重拉，永远补不完。
+    keep, dropped, filter_error = _tradable_symbols(requested, env, time_limit_s=time_limit_s)
+    symbols = keep
+    if not symbols:
+        return {"needed": True, "ok": False, "interval": interval,
+                "need_bars": int(need["min_bars"]), "path": str(path),
+                "n_symbols": 0, "n_requested": len(requested), "n_tradable": 0,
+                "n_dropped": len(dropped), "dropped_symbols": dropped[:20],
+                "tradable_filter_error": filter_error,
+                "n_short_before": 0, "n_short_after": 0,
+                "min_before": 0, "min_after": 0,
+                "drop": {"dropped": 0, "rows": 0}, "quarantined": None,
+                "pages": 0, "bars": 0, "seconds": 0.0, "partial": False,
+                "errors": {},
+                "error": ("策略标的在本交易所全部不可交易（exchangeInfo 过滤后为空；"
+                          "拒绝把空清单当成缓存已就绪）"),
+                "before": {"ok": False, "bars_min": 0, "detail": "无标的"},
+                "after": {"ok": False, "bars_min": 0, "detail": "无标的"}}
     counts_before = _cache_counts(path, interval)
     st_before = (bars_cache.stats(path, interval=interval, need=need) if path.exists()
                  else {"ok": False, "detail": "缓存文件不存在"})
@@ -253,12 +327,19 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
             counts_before = {}
             st_before = {"ok": False,
                          "detail": ("缓存损坏已隔离（%s: %s）" % (type(e).__name__, e))[:200]}
-    if st_before.get("ok") is True:
+    short = _short_symbols(path, interval, need, symbols)
+    if st_before.get("ok") is True and not short:
         return {"needed": False, "ok": True, "interval": interval, "need_bars": int(need["min_bars"]),
-                "path": str(path), "before": st_before, "after": st_before}
-
-    short = _short_symbols(path, interval, need)
-    drop = _drop_symbols(path, short)
+                "path": str(path), "n_symbols": len(counts_before), "n_requested": len(requested),
+                "n_tradable": len(symbols), "n_dropped": len(dropped),
+                "dropped_symbols": dropped[:20], "tradable_filter_error": filter_error,
+                "n_short_before": 0, "n_short_after": 0,
+                "min_before": _min_count(counts_before, symbols),
+                "min_after": _min_count(counts_before, symbols),
+                "before": st_before, "after": st_before}
+    # 空缓存 + 请求标的非空时 short 会是全部标的；此时没有可删的行，别让 `_drop_symbols`
+    # 去 read 一个不存在的 parquet（修复 ② 之前 short 恒空，这条路踩不到）。
+    drop = _drop_symbols(path, short) if path.exists() else {"dropped": 0, "rows": 0}
     # 🔴 取数源必须是**行情源**（`magic.bars_env()`，缺省 live=主网），**不是执行 env**（testnet）。
     #    2026-11-09 实测事故：把执行 env 当 source 传给 seed ⇒ 缓存被标成 `testnet`，
     #    而引擎 merge 时按 `source=bars_env()="live"` 判**异源** ⇒ 老行整份丢弃
@@ -272,17 +353,25 @@ def ensure_cache_ready(*, interval: str, symbols: list[str], state_dir: Path, en
                               need=need, source=bars_src)
     counts_after = _cache_counts(path, interval)
     st_after = bars_cache.stats(path, interval=interval, need=need)
+    short_after = _short_symbols(path, interval, need, symbols)
     return {
         "needed": True,
-        "ok": bool(st_after.get("ok")),
+        # 🔴 stats.ok 只看"缓存里**已有**的标的"；请求里缺失的标的不在它视野内
+        #    ⇒ 必须再叠加 `short_after`，否则又会把"缺一只"报成 ok（修复 ② 的核心）。
+        "ok": bool(st_after.get("ok")) and not short_after,
         "interval": interval,
         "need_bars": int(need["min_bars"]),
         "path": str(path),
         "n_symbols": len(counts_after),
+        "n_requested": len(requested),
+        "n_tradable": len(symbols),
+        "n_dropped": len(dropped),
+        "dropped_symbols": dropped[:20],
+        "tradable_filter_error": filter_error,
         "n_short_before": len(short),
-        "n_short_after": len(_short_symbols(path, interval, need)),
-        "min_before": int(min(counts_before.values())) if counts_before else 0,
-        "min_after": int(min(counts_after.values())) if counts_after else 0,
+        "n_short_after": len(short_after),
+        "min_before": _min_count(counts_before, symbols),
+        "min_after": _min_count(counts_after, symbols),
         "drop": drop,
         "quarantined": quarantined,
         "pages": seed_res.get("pages"),
@@ -444,13 +533,21 @@ def run_round(*, engine: str, strategy_path: Path, state_dir: Path, engine_env: 
             spec = load_spec(str(strategy_path))
             interval = str(spec.get('interval') or '5m')
             symbols = list(spec.get('symbols') or [])
+            warmup_bars = int(spec.get('warmup_bars') or 0)
             seed_info = ensure_cache_ready(interval=interval, symbols=symbols, state_dir=state_dir,
-                                          env=engine_env, time_limit_s=seed_budget_s)
+                                           env=engine_env, time_limit_s=seed_budget_s,
+                                           warmup_bars=warmup_bars)
         except Exception as e:                             # noqa: BLE001
+            # 全池（crypto:ALL）不是"暂时补不上"，是**结构上没有可执行语义**：
+            # 不能落进 SEEDING 的进度语义里（那会让仪表台永远显示"正在补历史"）。
+            if getattr(e, 'code', None) == 'UNSUPPORTED_UNIVERSE':
+                return _unsupported_record(engine=engine, strategy_path=strategy_path, reason=str(e),
+                                           code=e.code)
             seed_info = {'needed': True, 'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}
         if seed_info is not None and seed_info.get('ok') is not True:
+            code = 'SEEDING' if _seed_made_progress(seed_info) else 'SEED_FAILED'
             return _seeding_record(engine=engine, strategy_path=strategy_path, state_dir=state_dir,
-                                   seed_info=seed_info)
+                                   seed_info=seed_info, code=code)
 
     py = sys.executable
     if engine == 'magic':
@@ -488,16 +585,40 @@ def run_round(*, engine: str, strategy_path: Path, state_dir: Path, engine_env: 
     return rec
 
 
+def _seed_made_progress(seed_info: dict[str, Any]) -> bool:
+    """补历史到底有没有**产生数据**？—— 决定报告 SEEDING（可续）还是 SEED_FAILED（结构性失败）。
+
+    2026-11-12 事故：`ALL` 这种不存在的标的一页都没拉到（pages=0 / bars=0 / min_after=0），
+    旧代码照样报 SEEDING，仪表台连跑 60 轮"正在补历史"，把 BAD_SYMBOL 藏成了"等一会儿就好"。
+    """
+    return bool(int(seed_info.get('pages') or 0) > 0
+                or int(seed_info.get('bars') or 0) > 0
+                or int(seed_info.get('min_after') or 0) > 0)
+
+
 def _seeding_record(*, engine: str, strategy_path: Path, state_dir: Path,
-                    seed_info: dict[str, Any]) -> dict[str, Any]:
-    """缓存还没补齐的那一轮：code=SEEDING、computed=False、带进度（不是 BARS_UNAVAILABLE）。"""
+                    seed_info: dict[str, Any], code: str | None = None) -> dict[str, Any]:
+    """缓存没补齐的那一轮：`SEEDING`（有进展，下一轮续）或 `SEED_FAILED`（一页没补上）。
+
+    🔴 两者**必须分开**：SEEDING = "正在补，等下一轮"；SEED_FAILED = "补不动了，要人看"。
+    旧实现只有 SEEDING ⇒ BAD_SYMBOL 这类结构性错误被伪装成进度（老板看到 60 轮自动补历史）。
+    `code=None` 时按 `_seed_made_progress()` 自判（直接调用也安全；`run_round` 显式传同一结论）。
+    """
+    code = code or ('SEEDING' if _seed_made_progress(seed_info) else 'SEED_FAILED')
     errs = seed_info.get('errors') or {}
-    reason = (f"bars 缓存不足，正在自动补历史：需要 {seed_info.get('need_bars')} 根/只，"
+    prefix = ('bars 缓存补历史失败：' if code != 'SEEDING'
+              else 'bars 缓存不足，正在自动补历史：')
+    reason = (prefix +
+              f"需要 {seed_info.get('need_bars')} 根/只，"
               f"补前最小 {seed_info.get('min_before')} 根（{seed_info.get('n_short_before')} 只不足）→ "
               f"补后最小 {seed_info.get('min_after')} 根（{seed_info.get('n_short_after')} 只不足）")
+    if code != 'SEEDING' and not errs and seed_info.get('error'):
+        reason += f"；原因 {str(seed_info.get('error'))[:160]}"
     if errs:
         first = list(errs.items())[0]
         reason += f'；首个错误 {first[0]}: {str(first[1])[:120]}'
+    tail = ('补历史失败（不是暂无信号）⇒ 不产出假信号' if code != 'SEEDING'
+            else '补历史期间不算目标（没有可信窗口 ⇒ 不产出假信号）')
     return {
         'schema': 1,
         'ts': _iso_local(),
@@ -510,16 +631,16 @@ def _seeding_record(*, engine: str, strategy_path: Path, state_dir: Path,
         'bar': None,
         'ok': False,
         'computed': False,
-        'code': 'SEEDING',
+        'code': code,
         'reason': reason[:400],
         'targets': {},
         'triggered': 0,
         'triggered_symbols': [],
         'gross': None,
         'exec_on': False,
-        'blocked': [{'code': 'SEEDING', 'why': reason[:300], 'symbols': []}],
+        'blocked': [{'code': code, 'why': reason[:300], 'symbols': []}],
         'pos_diff': None,
-        'pos_diff_why': '补历史期间不算目标（没有可信窗口 ⇒ 不产出假信号）',
+        'pos_diff_why': tail,
         'account': 'keyless',
         'bars': None,
         'cache_ok': False,
@@ -530,11 +651,61 @@ def _seeding_record(*, engine: str, strategy_path: Path, state_dir: Path,
         'rc': 0,
         'ms': int(float(seed_info.get('seconds') or 0) * 1000),
         'timed_out': False,
+        # `errors` 最多留 20 条：宽标的池（>500 只）整体失败时，逐轮把几百条错误
+        # 抄进 monitor.jsonl 会把日志撑爆；原文仍在 `error`/首条里，且 `errors_total`
+        # 如实给总数（不静默截断成"只有 20 个错"）。
         'seed': {k: seed_info.get(k) for k in
                  ('needed', 'ok', 'interval', 'need_bars', 'min_before', 'min_after',
-                  'n_short_before', 'n_short_after', 'pages', 'bars', 'seconds', 'partial', 'drop')},
-        'why': {'summary': '本轮未计算（SEEDING）：' + reason[:200],
-                'closest': None, 'closest_why': '补历史期间不计算目标'},
+                  'n_short_before', 'n_short_after', 'pages', 'bars', 'seconds', 'partial',
+                  'drop', 'error')}
+                | {'errors': dict(list(errs.items())[:20]), 'errors_total': len(errs)},
+        'why': {'summary': f'本轮未计算（{code}）：' + reason[:200],
+                'closest': None, 'closest_why': tail},
+    }
+
+
+def _unsupported_record(*, engine: str, strategy_path: Path, reason: str,
+                        code: str = 'UNSUPPORTED_UNIVERSE') -> dict[str, Any]:
+    """策略声明的全池在实盘没有可执行语义 —— **显式红灯**，不是"正在补历史"。
+
+    与 `_seeding_record` 的区别：没有 `seed` 字段（根本没开始补），reason 带策略原话（含 `ALL`），
+    `blocked` 用同一个 code。仪表台据此显示"不支持"，而不是无限转圈的 SEEDING。
+    """
+    tail = '策略声明的全池在实盘没有可执行语义 ⇒ 不产出假信号'
+    return {
+        'schema': 1,
+        'ts': _iso_local(),
+        'ts_ms': int(time.time() * 1000),
+        'engine': engine,
+        'strategy': strategy_path.stem,
+        'strategy_arg': str(strategy_path),
+        'strategy_path': str(strategy_path),
+        'interval': None,
+        'bar': None,
+        'ok': False,
+        'computed': False,
+        'code': code,
+        'reason': str(reason)[:600],
+        'targets': {},
+        'triggered': 0,
+        'triggered_symbols': [],
+        'gross': None,
+        'exec_on': False,
+        'blocked': [{'code': code, 'why': str(reason)[:300], 'symbols': []}],
+        'pos_diff': None,
+        'pos_diff_why': tail,
+        'account': 'keyless',
+        'bars': None,
+        'cache_ok': False,
+        'sources': None,
+        'sizing': None,
+        'size_basis': None,
+        'seconds_engine': None,
+        'rc': 0,
+        'ms': 0,
+        'timed_out': False,
+        'why': {'summary': f'本轮未计算（{code}）：' + str(reason)[:200],
+                'closest': None, 'closest_why': '全池未支持，不计算目标'},
     }
 
 

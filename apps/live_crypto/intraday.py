@@ -287,6 +287,18 @@ def _utc_date(ms: int | None = None) -> str:
     return t.strftime("%Y%m%d")
 
 
+class UnsupportedUniverse(ValueError):
+    """策略声明的**全池**（`crypto:ALL` / `crypto:*`）在当前实盘引擎没有可执行语义。
+
+    为什么单独立类而不是普通 `ValueError`：`monitor.run_round` 必须把它和
+    "缓存还没补完（SEEDING）"分开 —— 后者下一轮还会自己好，前者**永远补不出来**，
+    继续报 SEEDING 就是拿一个结构性错误冒充"正在自愈"（2026-11-12 实测 58 轮）。
+    `code` 属性供不认识本类的调用方（monitor / magic CLI）鸭子类型识别。
+    """
+
+    code = "UNSUPPORTED_UNIVERSE"
+
+
 # ───────────────────────── 策略参数（唯一来源 = 策略文件）─────────────────────────
 
 def load_spec(strategy_path: str | None = None, *,
@@ -340,6 +352,22 @@ def load_spec(strategy_path: str | None = None, *,
         if ":" in first else []
     if not symbols:
         raise ValueError("策略 CONFIG.universe（或 live.symbols）没给出 crypto 标的列表（拒绝猜标的）")
+    # 🔴 全池（crypto:ALL）**不能当标的列表解析**（2026-11-12，59 轮 SEEDING 事故）：
+    #    回测侧 `strategy/sources.py::all_mode` 会把 ALL 展开成 `crypto.kline` 当窗标的；
+    #    实盘侧没有等价展开，旧代码把 "ALL" 原样塞给 `/fapi/v1/klines`
+    #    ⇒ `-1121 BAD_SYMBOL`，然后 monitor 把它标成 SEEDING（假装还能自愈）58 轮。
+    #    这里**显式拒绝**，让上层报 `UNSUPPORTED_UNIVERSE`，不再制造假自愈。
+    wild = next((s for s in symbols if str(s).upper() in ("ALL", "*")), None)
+    if wild is not None:
+        where = "live.symbols" if _ls else "CONFIG.universe"
+        raise UnsupportedUniverse(
+            f"策略 {where}={first!r} 声明了全池 {wild}；实盘 magic 引擎**不支持全池解析**："
+            "① 回测的 crypto:ALL 由 strategy/sources.py 从 crypto.kline 当窗展开，"
+            "实盘没有等价的「全池 → 交易所可交易标的」映射（daily_universe 是月更、已滞后）；"
+            "② 把 ALL 当成一个标的去拉 /fapi/v1/klines 只会得到 -1121 BAD_SYMBOL；"
+            "③ 只补 10 根日线会让策略的 age_bars/MA200 预热全部落空 ⇒ 全 0 权重的假绿。"
+            " ⇒ 请改成显式标的列表，或等「全池实盘化」专项（先定预热深度与标的映射）。"
+        )
     # 🔴 P1 分派：显式 `mode` 优先；没写就按"有没有 majors"判（存量 = layer_event，逐位不变）
     if not mode:
         mode = "layer_event" if str(prm.get("majors") or "").strip() else "target_weight"

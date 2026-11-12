@@ -1362,7 +1362,18 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                            "dry_run": bool(dry_run), "exec_on": exec_on,
                            "risk_profile": prof}
 
-    spec = load_spec(strategy_path)
+    try:
+        spec = load_spec(strategy_path)
+    except Exception as e:                              # noqa: BLE001
+        # 全池（crypto:ALL）不是"标的名"，实盘没有等价展开 ⇒ 显式红，不冒充 BARS_UNAVAILABLE。
+        # 交给 monitor 的 `UNSUPPORTED_UNIVERSE` 分支同一份语义（2026-11-12）。
+        if getattr(e, "code", None) == "UNSUPPORTED_UNIVERSE":
+            out.update(ok=False, code=e.code, reason=str(e)[:400], skipped=True)
+            out["strategy"] = Path(str(strategy_path or "")).stem or "?"
+            out["seconds"] = round(time.time() - t0, 2)
+            _append_round_log(st, out, cur_bar_ms=0, exec_on=exec_on, dry_run=dry_run)
+            return out
+        raise
     out["strategy"] = spec["name"]
     out["interval"] = spec["interval"]   # 2026-10-28：日志/台账要能回答"跑的是哪个周期"
     # `budget_s=300` + `bucket=make_bucket()`：与 `intraday.py` 同款。
