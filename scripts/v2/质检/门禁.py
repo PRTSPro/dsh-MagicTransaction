@@ -1525,6 +1525,140 @@ def exit_code_of(failed, partial, warned, fail_on_warn: bool = False) -> int:
     return 0
 
 
+# ── 收尾结论落盘（2026-11-12，DEF-20261112-06）────────────────────────────────
+# 🔴 为什么：2026-11-12 03:29 那份全量门禁跑完 80 个域，打印收尾表时 stdout 写失败
+#    （`日志.py` tee 的 `self._s.write` 抛 `OSError: [Errno 22]`，终端句柄在 69 分钟里失效），
+#    `main()` 没兜 ⇒ 整轮以 rc=3 收场 —— **69 分钟的体检结论只存在于 stdout，终端一挂就没了**，
+#    而且 rc=3 把"域红"与"工具崩"混成一个，下游按 rc 分档的处置全部失效。
+#    修法 = 单 §5-A + §5-C：**先把域级结论落盘、再打人读表**；打印失败改走 `sys.__stderr__`
+#    直写一句"结果见 <路径>"，退出码仍按域结果返回 0/1/4（rc=3 只留给"门禁自己真崩了"）。
+#    共享件 `日志.py` 的 tee 降级（单 §5-B）**不在这里做**：它是全线共享，要单独立项对拍。
+def _summary_dir() -> Path:
+    """结论落盘目录：缺省 `_state/门禁`；自检用 `ADATA_GATE_SUMMARY_DIR` 指到临时目录。"""
+    env = os.environ.get("ADATA_GATE_SUMMARY_DIR")
+    return Path(env) if env else (ROOT / "_state" / "门禁")
+
+
+def build_summary(rows, failed, partial, warned, *, tier: str, argv, exit_code: int,
+                  run_id: str, reuse=None) -> dict:
+    """把一轮门禁的**域级结论**做成可落盘的字典（纯函数；落盘后才是"记录"，stdout 只是视图）。"""
+    return {
+        "schema": 1,
+        "run_id": run_id,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "argv": list(argv),
+        "tier": tier,
+        "exit": int(exit_code),
+        "counts": {"domains": len(rows), "failed": len(failed),
+                   "partial": len(partial), "warned": len(warned)},
+        "domains": [{"name": n, "rc": rc, "seconds": s, "warn": bool(hw), "skip": bool(hs),
+                     "conclusion": cd, "why": w}
+                    for n, rc, s, w, t, hw, hs, cd in rows],
+        "failed": [n for n, _, _ in failed],
+        "partial": [n for n, _, _ in partial],
+        "warned": list(warned),
+        "reused": reuse,
+    }
+
+
+def write_summary(rec: dict) -> Path:
+    """原子落盘（`.tmp` → `os.replace`），返回文件路径；失败照常抛（由 `persist_summary` 兜）。"""
+    d = _summary_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{rec['run_id']}.json"
+    tmp = p.parent / (p.name + ".tmp")
+    tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+    return p
+
+
+def _stdout_dead(exc: BaseException, path: "Path | None", err: "str | None") -> None:
+    """stdout 写失败时的最后出路：**只写 `sys.__stderr__`**，绝不回头碰已被污染的 stdout。"""
+    tail = (f"结论已落盘：{path}" if path is not None
+            else f"结论**未能落盘**（{err}）")
+    try:
+        sys.__stderr__.write(f"[门禁] stdout 写失败（{type(exc).__name__}: {exc}）—— {tail}\n")
+        sys.__stderr__.flush()
+    except Exception:                                     # noqa: BLE001
+        pass
+
+
+def persist_summary(rows, failed, partial, warned, *, tier, argv, exit_code, reuse=None):
+    """落盘 + 台账事件；返回 `(path, err)`。**永不抛**（落盘失败不许把结论变成 rc=3）。"""
+    rid = str(getattr(_LOG, "run_id", "") or
+              (time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"))
+    rec = build_summary(rows, failed, partial, warned, tier=tier, argv=argv,
+                        exit_code=exit_code, run_id=rid, reuse=reuse)
+    path, err = None, None
+    try:
+        path = write_summary(rec)
+    except Exception as e:                                # noqa: BLE001
+        err = f"{type(e).__name__}: {e}"
+    try:
+        _LOG.event("gate.summary", f"结论落盘：{path or '失败'}", quiet=True,
+                   path=(str(path) if path else None), err=err,
+                   exit=int(exit_code), domains=len(rows))
+    except Exception:                                     # noqa: BLE001
+        pass
+    return path, err
+
+
+def _print_human_summary(rows, failed, partial, warned, *, fast: bool, fail_on_warn: bool,
+                         tier: str) -> None:
+    """人读收尾表（**单一视图**；结论已由 `persist_summary` 落盘，这里只负责显示）。"""
+    print("=" * 96)
+    print(f"{_ljust('域', 24)} {_ljust('退出码', 7)} {_ljust('判读', 9)} {_ljust('耗时', 8)} 结论")
+    print("-" * 96)
+    for n, rc, s, w, t, hw, hs, cd in rows:
+        mark = "✓" if rc == 0 else ("⋯" if rc == RC_PARTIAL else "✗")
+        tag = ("WARN" if hw else "") + ("+SKIP" if hs else "")
+        print(f"{_ljust(n, 24)} {mark} {_ljust(str(rc), 5)} {_ljust(tag, 9)} "
+              f"{_rjust(f'{s:.1f}s', 7)}  {(cd if rc != 0 else t)}")
+    print("=" * 96)
+    print(f"覆盖：{len(rows)} 个域（档位={tier}）"
+          + ("（--fast 已跳过 T1~T10）" if fast else ""))
+    if warned:
+        print(f"\n⚠️ {len(warned)} 个域报 WARN（rc=0，按契约不算失败）：{', '.join(warned)}")
+        print("   —— 判读行含 WARN/SKIP，请逐条看明细；要让它变红加 --fail-on-warn")
+    if partial:
+        # 2026-10-27（DEF-20261026-23 ②）：**未跑完 ≠ 失败**，但**也不是成功**（不返回 0）。
+        print(f"\n⋯ {len(partial)} 个域**未跑完**（rc=4 PARTIAL，不是失败）："
+              f"{', '.join(n for n, _, _ in partial)}")
+        print("   —— 处置：等下一轮续跑即可；门禁整体返回 **4**（不是 0：没跑完不许报成功）")
+    if failed:
+        print(f"\n失败 {len(failed)} 个域 —— 输出尾部：")
+        for n, rc, out in failed:
+            print(f"\n--- {n} (rc={rc}) ---")
+            print("\n".join(out.splitlines()[-15:]))
+        return
+    if fail_on_warn and warned:
+        print(f"\n--fail-on-warn：{len(warned)} 个域报 WARN ⇒ 判失败")
+        return
+    if not partial:
+        print("全部门禁通过 ✓" + (f"（其中 {len(warned)} 个域 WARN，见上）" if warned else ""))
+
+
+def emit_summary(rows, failed, partial, warned, *, tier, argv, exit_code, reuse=None,
+                 as_json: bool = False, payload: "dict | None" = None,
+                 fast: bool = False, fail_on_warn: bool = False) -> int:
+    """**先落盘、再打印**；stdout 挂掉也只丢人读视图，不丢结论（DEF-20261112-06）。
+
+    返回退出码 = 域结果（0/1/4）。**只有 `main()` 自己真崩了才是 rc=3** ——
+    这条边界是单 §3-3 的核心：体检发现红（1）／体检没跑完（4）／工具崩了（3）不许混。
+    """
+    path, err = persist_summary(rows, failed, partial, warned, tier=tier, argv=argv,
+                                exit_code=exit_code, reuse=reuse)
+    try:
+        if as_json:
+            print(json.dumps(payload or {}, ensure_ascii=False))
+        else:
+            _print_human_summary(rows, failed, partial, warned,
+                                 fast=fast, fail_on_warn=fail_on_warn, tier=tier)
+    except OSError as e:
+        _stdout_dead(e, path, err)
+    return int(exit_code)
+
+
 # ── 单例锁：同一时刻只允许一个门禁在跑（2026-10-30，B0）──────────────────────────
 # 🔴 **为什么**（老板 2026-10-30 报的现场）：他同时开了 **3 个并行开发会话**，每个开发完都跑
 #   一次 `门禁.py --fast` ⇒ 实测 **3 组进程同时存在**，各自把 91/92 个域算一遍（原始层质检被
@@ -2689,6 +2823,71 @@ def _self_test(verbose: bool = False) -> list:
     _rid4, _why4 = _reuse_candidate({"R4": _half}, _day, 0.0, _w)
     chk("⑬d 复用·**不复用**（负例）：域数 20 < 40 ⇒ 不算全量档（半轮 rc 不可信）",
         _rid4 is None and "域数" in _why4, (_rid4, _why4))
+
+    # ⑬e/⑬f 收尾结论落盘（2026-11-12，DEF-20261112-06）：**stdout 挂了也不许丢 69 分钟的结论**。
+    #   现状（修前）现场：80 个域跑完 ⇒ 打印收尾表时 `OSError(22)` 冒出 ⇒ 整轮 rc=3、无任何文件。
+    #   这里用同一把"坏 stdout"夹具把两条出口（人读 / --json）都钉死。
+    import shutil as _shutil
+    import tempfile as _tempfile
+
+    class _BadOut:
+        encoding = "utf-8"
+
+        def write(self, _t):
+            raise OSError(22, "Invalid argument")
+
+        def flush(self):
+            pass
+
+        def isatty(self):
+            return False
+
+    _sd_old = os.environ.get("ADATA_GATE_SUMMARY_DIR")
+    _sd = Path(_tempfile.mkdtemp(prefix="gate-sum-"))
+    os.environ["ADATA_GATE_SUMMARY_DIR"] = str(_sd)
+    _rows_fix = [("假域A", 0, 1.2, "夹具", "tail-a", False, False, "PASS"),
+                 ("假域B", 1, 2.3, "夹具", "tail-b", False, False, "FAIL")]
+    _old_out = sys.stdout
+    _rc_e, _exc_e, _dom_e, _file_e = None, "", None, False
+    try:
+        sys.stdout = _BadOut()
+        _rc_e = emit_summary(_rows_fix, [("假域B", 1, "traceback")], [], [], tier="only",
+                             argv=["门禁.py", "--only", "夹具"], exit_code=1,
+                             as_json=False)
+    except BaseException as _ex:                          # noqa: BLE001
+        _exc_e = f"{type(_ex).__name__}: {_ex}"
+    finally:
+        sys.stdout = _old_out
+    _files = sorted(_sd.glob("*.json"))
+    if _files:
+        _file_e = True
+        try:
+            _dom_e = len(json.loads(_files[0].read_text(encoding="utf-8")).get("domains") or [])
+        except Exception:                                 # noqa: BLE001
+            _dom_e = -1
+    chk("⑬e stdout 写失败（OSError 22）⇒ 不抛、rc∉{3}、结论仍落盘且域数=2（DEF-20261112-06）",
+        _exc_e == "" and _rc_e == 1 and _file_e and _dom_e == 2,
+        (_exc_e, _rc_e, [f.name for f in _files], _dom_e))
+    _rc_j, _exc_j = None, ""
+    try:
+        sys.stdout = _BadOut()
+        _rc_j = emit_summary(_rows_fix, [], [], [], tier="only",
+                             argv=["门禁.py", "--json"], exit_code=0,
+                             as_json=True, payload={"schema": 1, "ok": True})
+    except BaseException as _ex:                          # noqa: BLE001
+        _exc_j = f"{type(_ex).__name__}: {_ex}"
+    finally:
+        sys.stdout = _old_out
+    _j = sorted(_sd.glob("*.json"))
+    chk("⑬f `--json` 分支同样先落盘（stdout 挂掉仍有文件；单 §3-1 两条路都不写文件）",
+        _exc_j == "" and _rc_j == 0 and bool(_j),
+        (_exc_j, _rc_j, [f.name for f in _j]))
+    if _sd_old is None:
+        os.environ.pop("ADATA_GATE_SUMMARY_DIR", None)
+    else:
+        os.environ["ADATA_GATE_SUMMARY_DIR"] = _sd_old
+    _shutil.rmtree(_sd, ignore_errors=True)
+
     if verbose:
         print(f"【门禁 判据自证】{total[0]} 例，失败 {len(fails)} 例")
     return fails
@@ -3752,61 +3951,43 @@ def main() -> int:
         print(f"♻️ 已复用 {len(_reuse_rec['doms']) - 1} 个域（绿 {_reused_ok}）"
               f"｜本轮实跑 1 个域「{WATER_DOMAIN}」")
 
+    # 退出码语义只在**一处**算（2026-10-26 DEF-20261026-23 ②）。
+    # 🆕 2026-11-12（DEF-20261112-06）：**先把域级结论落盘，再走人读/JSON 两个视图** ——
+    #    `--json` 与表格都是"视图"，视图挂掉不许把结论一起带走（rc=3 只留给 main 自己崩）。
+    _exit = exit_code_of(failed, partial, warned, a.fail_on_warn)
+    _reuse_info = ({"run_id": _reuse_rid, "domains": len(_reuse_rec["doms"]),
+                    "finished_at": _reuse_rec.get("finish_ts"),
+                    "forced_rerun": WATER_DOMAIN} if _reuse_rec else None)
     if a.json:
-        print(json.dumps({"schema": 1, "ok": not (failed or partial or (a.fail_on_warn and warned)),
-                          "command": "全项目门禁",
-                          "data": {"gates": [{"name": n, "rc": rc, "seconds": s, "why": w,
-                                              "tail": t, "conclusion": cd,
-                                              "verdict": verdict_of_rc(rc),
-                                              "warn": hw, "skip": hs}
-                                             for n, rc, s, w, t, hw, hs, cd in rows],
-                                   "failed": [n for n, _, _ in failed],
-                                   # 2026-10-27（DEF-20261026-23 ②）：rc=4「未跑完」单列
-                                   "partial": [n for n, _, _ in partial],
-                                   "warned": warned,
-                                   "skipped_marked": [n for n, _, _, _, _, _, hs, _ in rows if hs],
-                                   # 2026-11-12（老板拍 C）：复用当日已跑的可机器核对读数
-                                   "reused": ({"run_id": _reuse_rid, "domains": len(_reuse_rec["doms"]),
-                                               "finished_at": _reuse_rec.get("finish_ts"),
-                                               "forced_rerun": WATER_DOMAIN}
-                                              if _reuse_rec else None),
-                                   "reuse_note": (_reuse_note or None)}},
-                         ensure_ascii=False))
-        # 退出码：有域失败 ⇒ 1；**只有"未跑完" ⇒ 4**（不是 0，也不是 1：语义单列）；否则 0
-        return exit_code_of(failed, partial, warned, a.fail_on_warn)
-
-    print("=" * 96)
-    print(f"{_ljust('域', 24)} {_ljust('退出码', 7)} {_ljust('判读', 9)} {_ljust('耗时', 8)} 结论")
-    print("-" * 96)
-    for n, rc, s, w, t, hw, hs, cd in rows:
-        mark = "✓" if rc == 0 else ("⋯" if rc == RC_PARTIAL else "✗")
-        tag = ("WARN" if hw else "") + ("+SKIP" if hs else "")
-        print(f"{_ljust(n, 24)} {mark} {_ljust(str(rc), 5)} {_ljust(tag, 9)} "
-              f"{_rjust(f'{s:.1f}s', 7)}  {(cd if rc != 0 else t)}")
-    print("=" * 96)
-    print(f"覆盖：{len(rows)} 个域（档位={_tier}）"
-          + ("（--fast 已跳过 T1~T10）" if a.fast else ""))
-    if warned:
-        print(f"\n⚠️ {len(warned)} 个域报 WARN（rc=0，按契约不算失败）：{', '.join(warned)}")
-        print("   —— 判读行含 WARN/SKIP，请逐条看明细；要让它变红加 --fail-on-warn")
-    if partial:
-        # 2026-10-27（DEF-20261026-23 ②）：**未跑完 ≠ 失败**，但**也不是成功**（不返回 0）。
-        print(f"\n⋯ {len(partial)} 个域**未跑完**（rc=4 PARTIAL，不是失败）："
-              f"{', '.join(n for n, _, _ in partial)}")
-        print("   —— 处置：等下一轮续跑即可；门禁整体返回 **4**（不是 0：没跑完不许报成功）")
-    if failed:
-        print(f"\n失败 {len(failed)} 个域 —— 输出尾部：")
-        for n, rc, out in failed:
-            print(f"\n--- {n} (rc={rc}) ---")
-            print("\n".join(out.splitlines()[-15:]))
-        return 1
-    if a.fail_on_warn and warned:
-        print(f"\n--fail-on-warn：{len(warned)} 个域报 WARN ⇒ 判失败")
-    _rc = exit_code_of(failed, partial, warned, a.fail_on_warn)
-    if _rc != 0:
-        return _rc
-    print("全部门禁通过 ✓" + (f"（其中 {len(warned)} 个域 WARN，见上）" if warned else ""))
-    return 0
+        _payload = {"schema": 1, "ok": (_exit == 0), "command": "全项目门禁",
+                    "data": {"gates": [{"name": n, "rc": rc, "seconds": s, "why": w,
+                                        "tail": t, "conclusion": cd,
+                                        "verdict": verdict_of_rc(rc),
+                                        "warn": hw, "skip": hs}
+                                       for n, rc, s, w, t, hw, hs, cd in rows],
+                             "failed": [n for n, _, _ in failed],
+                             # 2026-10-27（DEF-20261026-23 ②）：rc=4「未跑完」单列
+                             "partial": [n for n, _, _ in partial],
+                             "warned": warned,
+                             "skipped_marked": [n for n, _, _, _, _, _, hs, _ in rows if hs],
+                             # 2026-11-12（老板拍 C）：复用当日已跑的可机器核对读数
+                             "reused": _reuse_info,
+                             "reuse_note": (_reuse_note or None),
+                             # 2026-11-12（DEF-20261112-06）：落盘路径（stdout 挂了也能找到）
+                             "summary_path": None}}
+        # summary 路径由 emit_summary 写盘后补进 payload（先落盘、后打印）
+        _sp, _serr = persist_summary(rows, failed, partial, warned, tier=_tier,
+                                     argv=sys.argv, exit_code=_exit, reuse=_reuse_info)
+        _payload["data"]["summary_path"] = (str(_sp) if _sp else None)
+        _payload["data"]["summary_error"] = _serr
+        try:
+            print(json.dumps(_payload, ensure_ascii=False))
+        except OSError as _e:                          # noqa: F841
+            _stdout_dead(_e, _sp, _serr)
+        return int(_exit)
+    return emit_summary(rows, failed, partial, warned, tier=_tier, argv=sys.argv,
+                        exit_code=_exit, reuse=_reuse_info, fast=a.fast,
+                        fail_on_warn=a.fail_on_warn)
 
 
 if __name__ == "__main__":
