@@ -205,6 +205,7 @@ def judge_staff_rounds(root, now=None, days: int = 3, start_day: str = STAFF_STA
       ① `工作区\数据运维\<D>\验收报告.md`      （02:10 夜间运维轮）
       ② `工作区\系统复盘\<D>\验收报告.md`      （03:00 系统复盘轮）
       ③ `报告\复盘\<D-1>\复盘.md`              （判断篇；**只在证据包存在时判** —— 见下）
+         ⚠️ ③ 的目录名是 **`YYYY-MM-DD`（带横线）**，与 ①② 的 `\工作区\...\<D>\`（`YYYYMMDD`）**不同格式**。
     合格 = 存在 + 五段齐（结论/判据数字/派了什么/未验证/下一步）+ ≥600 字 + ≥5 个 `## ` 节。
     ③ 只判**存在性**（形状/会话阅读节归门禁「复盘域」`复盘.py 体检`，不重复造尺子）；
       且只在 `报告\复盘\<D-1>\` 里**已有证据包**（`证据.json`/`会话收尾.json`）时才判 ——
@@ -220,8 +221,14 @@ def judge_staff_rounds(root, now=None, days: int = 3, start_day: str = STAFF_STA
     start = _dt.strptime(start_day, "%Y%m%d").date()
     for i in range(max(1, int(days))):
         day = now.date() - _td(days=i)
-        ds = day.strftime("%Y%m%d")
-        dprev = (day - _td(days=1)).strftime("%Y%m%d")
+        ds = day.strftime("%Y%m%d")            # `工作区\<栏目>\<D>\` = 紧凑日期（8 位，无横线）
+        # 🔴 判断篇/证据包的日子是 `报告\复盘\<YYYY-MM-DD>\`（**带横线**）—— 写方 = `scripts\v2\复盘.py`
+        #    （`days.append((base + timedelta(days=k)).strftime("%Y-%m-%d"))`；docstring
+        #    `判断篇由夜间复盘会话写：报告\复盘\%s\复盘.md`；实测 `报告\复盘\` 下全部是 `2026-11-12` 形态）。
+        #    这里曾误用 `%Y%m%d` ⇒ 拼出 `报告\复盘\20261112\复盘.md` ⇒ **生产恒不匹配** ⇒ 该行**永久 skip**
+        #    （且自检夹具当时手写了同一个错格式 ⇒ 自检全绿、生产空转 = 死判据）。
+        #    2026-11-13 修：只改格式；防复发见 `--self-test` ⑩c-0（独立 oracle）/ ⑩c-11（旧 8 位不认）。
+        dprev = (day - _td(days=1)).strftime("%Y-%m-%d")
         if day < start:
             rows.append({"date": ds, "skipped": "早于起判日 %s（两栏投产首日）" % start_day})
             continue
@@ -2289,49 +2296,98 @@ def self_test() -> int:
     #   负例的化身就是本轮实测的那个假绿现场：⑩ 只看"日期最大的那一份" ⇒
     #     ① `工作区\系统复盘\20261107\` **整目录不存在**（03:00 那轮没交付）
     #     ② `工作区\数据运维\20261107\` 只有 10:15 的 `验收报告_早晨.md`（02:10 那轮没交付）
-    #   两处真缺在 `--json` 里是 `ok=true failures=0`。下列 9 例逐形态钉死（缺/被早晨轮洗白/
-    #   缺段/过短/不成节/未到出片时点/判断篇缺/判断篇那轮没跑）。
+    #   两处真缺在 `--json` 里是 `ok=true failures=0`。下列 12 例逐形态钉死（路径口径/缺/被早晨轮
+    #   洗白/缺段/过短/不成节/未到出片时点/判断篇缺/判断篇那轮没跑/起判日/旧 8 位命名）。
     import tempfile as _tf_sc
     from datetime import datetime as _dt_sc
     _SC_OK = ("# 验收报告\n\n## 结论\n绿（0 个红）\n## 判据数字\nopen: 3 → 2（−1）\n"
               "## 派了什么\n派 dev 1 单（回传判据：`--self-test` 全绿）\n"
               "## 未验证\n没核 X；怎么验：跑 Y\n## 下一步\n等老板拍板 Z\n" + "正文填充。" * 120)
 
-    def _sc_fixture(sub: str):
-        d = pathlib.Path(_tf_sc.mkdtemp(prefix="adata_staff_%s_" % sub))
-        (d / "报告" / "复盘" / "20261109").mkdir(parents=True, exist_ok=True)
-        (d / "报告" / "复盘" / "20261109" / "复盘.md").write_text("# 判断篇\n## 会话阅读\n- `deadbeef`\n",
-                                                               encoding="utf-8")
-        (d / "报告" / "复盘" / "20261109" / "证据.json").write_text("{}", encoding="utf-8")
-        return d
+    # 🔴 2026-11-13 修「死判据 / 空壳判据」：`judge_staff_rounds` 拼判断篇路径曾误用 `%Y%m%d`
+    #   （生产写方 `scripts\v2\复盘.py` 写的是 `报告\复盘\<YYYY-MM-DD>\复盘.md`，**带横线**）
+    #   ⇒ 生产恒不匹配 ⇒ 该行**永久 skip**；而**夹具当时手写了同一个错格式**（`报告/复盘/20261109`）
+    #   ⇒ 自检全绿、生产空转。防复发必须两条一起上（缺一条都会复发）：
+    #     ① 夹具**不再手写任何日期字面量** —— 三件产物的落盘路径一律由**被测函数自己**在空目录上
+    #        探针算出来（`_sc_paths`）；判据换路径 ⇒ 夹具跟着换，不可能再"各写一份"；
+    #     ② 另留一条**不依赖被测函数**的独立 oracle（⑩c-0 / ⑩c-11）：函数算出的判断篇路径必须
+    #        等于生产命名，真仓 `报告\复盘\` 最新目录名（= `复盘.py` 实际产物）必须带横线，
+    #        且旧 8 位命名必须**不再被认**（⑩c-11 = 本单病灶形态）。
 
-    def _sc_put(d, kind: str, day: str, name: str, text: str):
-        p = d / "工作区" / kind / day / name
+    def _sc_paths(d) -> dict:
+        """探针：让 `judge_staff_rounds` 在（空）目录上吐出三件产物的相对路径（键 = 槽位）。"""
+        _f0, _p0, _i0 = judge_staff_rounds(d, _NOW, days=1)
+        out: dict = {}
+        for _r in (_i0.get("rows") or []):
+            _lb = _r.get("round") or ""
+            _k = ("运维" if _lb.startswith("02:10") else
+                  "复盘" if _lb.startswith("03:00") else
+                  "判断篇" if _lb.startswith("判断篇") else _lb)
+            out[_k] = _r.get("path")
+        return out
+
+    def _sc_write(d, rel: str, text: str):
+        p = d / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
         return p
 
-    _NOW = _dt_sc(2026, 11, 10, 6, 0)          # 判 D=20261110（判断篇 = 20261109）
+    def _sc_fixture(sub: str, judge: bool = True, evidence: bool = True):
+        """空目录 + 按**被测函数算出的路径**铺证据包/判断篇（不写任何日期字面量）。"""
+        d = pathlib.Path(_tf_sc.mkdtemp(prefix="adata_staff_%s_" % sub))
+        _P = _sc_paths(d)
+        if judge:
+            _sc_write(d, _P["判断篇"], "# 判断篇\n## 会话阅读\n- `deadbeef`\n")
+        if evidence:
+            _sc_write(d, str(pathlib.Path(_P["判断篇"]).parent / "证据.json"), "{}")
+        return d
 
-    # ① 三件齐全 ⇒ 不红
+    def _sc_put(d, slot: str, text: str, name: str = ""):
+        """按被测函数算出的路径写 02:10 / 03:00 报告（slot ∈ {运维, 复盘}；`name` 可换同目录文件名）。"""
+        p = pathlib.Path(_sc_paths(d)[slot])
+        return _sc_write(d, str(p.parent / name if name else p), text)
+
+    _NOW = _dt_sc(2026, 11, 10, 6, 0)          # 判 D=20261110（判断篇 = 2026-11-09）
+
+    # ⓪ 独立 oracle（不依赖被测函数）：判断篇路径必须是**生产命名（带横线）**。
+    _d0 = pathlib.Path(_tf_sc.mkdtemp(prefix="adata_staff_path_"))
+    _P0 = _sc_paths(_d0)
+    _P_JUDGE = pathlib.Path("报告", "复盘", "2026-11-09", "复盘.md")
+    _real_rp = ROOT / "报告" / "复盘"
+    _real_names = ([p.name for p in _real_rp.iterdir() if p.is_dir() and re.match(r"\d", p.name)]
+                   if _real_rp.is_dir() else [])
+    _real_names.sort()
+    _real_latest = _real_names[-1] if _real_names else ""
+    _real_ok = (not _real_names) or bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", _real_latest))
+    ck("⑩c-0 判断篇路径 = 生产命名 `报告\\复盘\\2026-11-09\\复盘.md`（带横线，与 `复盘.py` 一致）；"
+       "实测 = `%s`；真仓最新复盘目录 = `%s` %s"
+       % (_P0.get("判断篇"), _real_latest or "（无 ⇒ 该半条不判）",
+          "带横线 ✓" if _real_ok else "**不是带横线 ⇒ 与写方漂移**"),
+       pathlib.Path(_P0.get("判断篇") or "") == _P_JUDGE and _real_ok)
+
+    # ① 三件齐全 ⇒ 不红；且判断篇必须**判过**（`state=ok`；`skip` 不算过 —— 这正是本单的死判据形态）
     d1 = _sc_fixture("ok")
-    _sc_put(d1, "数据运维", "20261110", "验收报告.md", _SC_OK)
-    _sc_put(d1, "系统复盘", "20261110", "验收报告.md", _SC_OK)
-    (d1 / "报告" / "复盘" / "20261109" / "复盘.md").write_text("# 判断篇\n## 会话阅读\n", encoding="utf-8")
+    _sc_put(d1, "运维", _SC_OK)
+    _sc_put(d1, "复盘", _SC_OK)
     _f, _pd, _i = judge_staff_rounds(d1, _NOW, days=1)
-    ck("⑩c-1 三件产物齐全 + 五段 + ≥600 字 + ≥5 节 ⇒ **不红**", not _f)
+    _j1 = [r for r in (_i.get("rows") or []) if (r.get("round") or "").startswith("判断篇")]
+    ck("⑩c-1 三件产物齐全 + 五段 + ≥600 字 + ≥5 节 ⇒ **不红**；判断篇判 `ok`（**不得 skip**），"
+       "且夹具落盘的路径 = 判据读的路径（`%s`）"
+       % (_j1[0].get("path") if _j1 else "**无该行**"),
+       not _f and len(_j1) == 1 and _j1[0].get("state") == "ok"
+       and _j1[0].get("exist") is True and (d1 / (_j1[0].get("path") or "")).is_file())
 
     # ② 缺 `工作区\系统复盘\<D>\验收报告.md` ⇒ 红且点名路径
     d2 = _sc_fixture("nosys")
-    _sc_put(d2, "数据运维", "20261110", "验收报告.md", _SC_OK)
+    _sc_put(d2, "运维", _SC_OK)
     _f, _, _ = judge_staff_rounds(d2, _NOW, days=1)
     ck("⑩c-2 缺「系统复盘轮」产物 ⇒ 判红且路径可见（复刻 2026-11-07 现场①）",
        len(_f) == 1 and "工作区\\系统复盘\\20261110\\验收报告.md" in _f[0])
 
     # ③ **早晨轮洗白**（本轮修掉的核心假绿）：同日只有 `验收报告_早晨.md` ⇒ 02:10 轮仍判红
     d3 = _sc_fixture("morning")
-    _sc_put(d3, "数据运维", "20261110", "验收报告_早晨.md", _SC_OK)
-    _sc_put(d3, "系统复盘", "20261110", "验收报告.md", _SC_OK)
+    _sc_put(d3, "运维", _SC_OK, name="验收报告_早晨.md")
+    _sc_put(d3, "复盘", _SC_OK)
     _f, _, _ = judge_staff_rounds(d3, _NOW, days=1)
     ck("⑩c-3 只有 `验收报告_早晨.md`（10:00 轮）⇒ 02:10 轮仍判红，且列出该目录实际文件"
        "（复刻 2026-11-07 现场② —— ⑩ 会被早晨轮洗白）",
@@ -2339,27 +2395,26 @@ def self_test() -> int:
 
     # ④ 缺「未验证」段 ⇒ 红并点名缺哪段
     d4 = _sc_fixture("sec")
-    _sc_put(d4, "数据运维", "20261110", "验收报告.md", _SC_OK.replace("## 未验证", "## 其他"))
-    _sc_put(d4, "系统复盘", "20261110", "验收报告.md", _SC_OK)
+    _sc_put(d4, "运维", _SC_OK.replace("## 未验证", "## 其他"))
+    _sc_put(d4, "复盘", _SC_OK)
     _f, _, _ = judge_staff_rounds(d4, _NOW, days=1)
     ck("⑩c-4 缺「未验证」段 ⇒ 判红并点名缺哪段", len(_f) == 1 and "未验证" in _f[0])
 
     # ⑤ 字数边界：599 字红 / 600 字绿（不是"差不多"）
     d5 = _sc_fixture("len")
     _short = _SC_OK[:599]
-    _sc_put(d5, "数据运维", "20261110", "验收报告.md", _short)
-    _sc_put(d5, "系统复盘", "20261110", "验收报告.md", _SC_OK)
+    _sc_put(d5, "运维", _short)
+    _sc_put(d5, "复盘", _SC_OK)
     _f5a, _, _ = judge_staff_rounds(d5, _NOW, days=1)
-    _sc_put(d5, "数据运维", "20261110", "验收报告.md", _SC_OK[:600])
+    _sc_put(d5, "运维", _SC_OK[:600])
     _f5b, _, _ = judge_staff_rounds(d5, _NOW, days=1)
     ck("⑩c-5 599 字 ⇒ 红 / 600 字 ⇒ 绿（边界对拍，同上限 600）",
        bool(_f5a) and not _f5b)
 
     # ⑥ `## ` 节不足 5 ⇒ 红（五段挤在一段里不算写清）
     d6 = _sc_fixture("h2")
-    _sc_put(d6, "数据运维", "20261110", "验收报告.md",
-            _SC_OK.replace("## 未验证", "未验证（未分节）"))
-    _sc_put(d6, "系统复盘", "20261110", "验收报告.md", _SC_OK)
+    _sc_put(d6, "运维", _SC_OK.replace("## 未验证", "未验证（未分节）"))
+    _sc_put(d6, "复盘", _SC_OK)
     _f, _, _ = judge_staff_rounds(d6, _NOW, days=1)
     ck("⑩c-6 `## ` 节只有 4 个 ⇒ 判红（五段挤在一段里 = 没分节写）",
        len(_f) == 1 and "## " in _f[0])
@@ -2372,22 +2427,27 @@ def self_test() -> int:
 
     # ⑧ 判断篇缺 但 03:00 那轮的**证据包在** ⇒ 判红（那轮跑过了，判断篇必须产出）
     d8 = _sc_fixture("judge_missing")
-    _sc_put(d8, "数据运维", "20261110", "验收报告.md", _SC_OK)
-    _sc_put(d8, "系统复盘", "20261110", "验收报告.md", _SC_OK)
-    (d8 / "报告" / "复盘" / "20261109" / "复盘.md").unlink()
+    _sc_put(d8, "运维", _SC_OK)
+    _sc_put(d8, "复盘", _SC_OK)
+    _p8 = _sc_paths(d8)["判断篇"]
+    (d8 / _p8).unlink()
     _f, _, _ = judge_staff_rounds(d8, _NOW, days=1)
-    ck("⑩c-8 判断篇缺、但证据包在 ⇒ 判红（03:00 那轮跑过，判断篇必须产出）",
-       len(_f) == 1 and "复盘.md" in _f[0])
+    ck("⑩c-8 判断篇缺、但证据包在 ⇒ 判红并**点名路径**（`%s`；03:00 那轮跑过，判断篇必须产出）"
+       % _p8,
+       len(_f) == 1 and _p8 in _f[0] and "2026-11-09" in _f[0])
 
     # ⑨ 判断篇缺 **且** 证据包也没有 ⇒ 不判红（那轮没跑，交给「复盘域」新鲜度判，不重复）
-    d9 = _sc_fixture("judge_noev")
-    _sc_put(d9, "数据运维", "20261110", "验收报告.md", _SC_OK)
-    _sc_put(d9, "系统复盘", "20261110", "验收报告.md", _SC_OK)
-    (d9 / "报告" / "复盘" / "20261109" / "复盘.md").unlink()
-    (d9 / "报告" / "复盘" / "20261109" / "证据.json").unlink()
+    #    同时钉住：**正确 skip 的路径也必须是带横线的生产命名** —— 本单要区分的正是
+    #    「路径错导致的 skip」与「那轮真没跑导致的 skip」，后者路径必须是对的。
+    d9 = _sc_fixture("judge_noev", judge=False, evidence=False)
+    _sc_put(d9, "运维", _SC_OK)
+    _sc_put(d9, "复盘", _SC_OK)
     _f, _, _i9 = judge_staff_rounds(d9, _NOW, days=1)
-    ck("⑩c-9 判断篇缺且无证据包 ⇒ **不判红**（那轮没跑，归「复盘域」新鲜度；不重复造尺子）",
-       not _f and any(r.get("state") == "skip" for r in _i9.get("rows") or []))
+    _sk9 = [r for r in (_i9.get("rows") or []) if r.get("state") == "skip"]
+    ck("⑩c-9 判断篇缺且无证据包 ⇒ **不判红**（那轮没跑，归「复盘域」新鲜度；不重复造尺子）；"
+       "且 skip 行路径已是生产命名（`%s`）"
+       % (_sk9[0].get("path") if _sk9 else "**无 skip 行**"),
+       not _f and len(_sk9) == 1 and "2026-11-09" in (_sk9[0].get("path") or ""))
 
     # ⑩ 起判日之前的日子不判（历史缺口不可追溯补写）
     #    证伪成对：**同一次调用把起判日提前 ⇒ skipped 必须消失**（证明 skip 真来自 start_day，
@@ -2404,6 +2464,23 @@ def self_test() -> int:
        % (STAFF_START_DAY, ",".join(sorted(_skipped))),
        bool(_skipped) and not any(d in _fails_txt for d in _skipped)
        and not _skipped_b and bool(_f10b))
+
+    # ⑪ **本单病灶形态防回退**：旧 8 位命名（`报告\复盘\20261109\`）不再被认。
+    #    铺法 = 2026-11-13 之前的错误口径全套（`复盘.md` + `证据.json` 都放 8 位目录里）⇒
+    #    判据**不得**把它读成"那轮跑过"：判断篇必须落 `skip`（不是 `ok`），且不因此判红。
+    #    若哪天有人把格式改回 8 位，⑩c-0 先红、⑩c-1 也会红（夹具按函数路径铺，函数一错就找不到文件）。
+    d11 = _sc_fixture("legacy8", judge=False, evidence=False)
+    _sc_put(d11, "运维", _SC_OK)
+    _sc_put(d11, "复盘", _SC_OK)
+    _legacy = d11 / "报告" / "复盘" / "20261109"
+    _legacy.mkdir(parents=True, exist_ok=True)
+    (_legacy / "复盘.md").write_text("# 判断篇\n## 会话阅读\n", encoding="utf-8")
+    (_legacy / "证据.json").write_text("{}", encoding="utf-8")
+    _f11, _, _i11 = judge_staff_rounds(d11, _NOW, days=1)
+    _j11 = [r for r in (_i11.get("rows") or []) if (r.get("round") or "").startswith("判断篇")]
+    ck("⑩c-11 **旧 8 位命名 `报告\\复盘\\20261109\\` 不再被认**（本单病灶形态防回退）："
+       "判断篇落 `skip` 而非 `ok`，且不因此判红",
+       not _f11 and len(_j11) == 1 and _j11[0].get("state") == "skip")
 
     # ── ⑫ **槽位新鲜度**（2026-11-08 加，DEF-20261108-06 建议动作 5b）────────────────────
     #    这组负例的存在理由：判据本身**极易误报**（原型第一版 10/12 任务误报），
