@@ -15,7 +15,7 @@ r"""crypto_magic_r5e.py —— Magic R5 **E 版**（= R5D + E1 入场闸 + lb 5x
 
 | 角色 | 文件 | sha256（2026-11-09 快照，全 64 位） | 关系 |
 |:--|:--|:--|:--|
-| **母文件（本轮注册的直接来源）** | `工作区\MagicR5D_无止损5x_20261109\L5_same.py` | `1d9bb0a46a4232fa07fa57699866c22de4ab3163c05636cb67470a7893382338` | 本文件 = 它的**逐字副本**，只改 docstring / `CONFIG.name` / `CONFIG.desc` **三处**（+ 2026-11-09 加的 **4 行注释**，只解释 desc 读数为何不更新，见下方 ⚠️） |
+| **母文件（本轮注册的直接来源）** | `工作区\MagicR5D_无止损5x_20261109\L5_same.py` | `1d9bb0a46a4232fa07fa57699866c22de4ab3163c05636cb67470a7893382338` | 本文件 = 它的**逐字副本**，只改 docstring / `CONFIG.name` / `CONFIG.desc` **三处** |
 | 上一环（E1 载体） | `工作区\MagicR5D_lb入场过滤_20261109\E1_r1.py` | `784b5bef6981355ee83adea7ca9256222167cad811571584f1416999c09edfad` | `L5_same` = 它 + **2 行**（`lb_lev` 3→5 / `lb_stop` 0.20→0.99） |
 | 再上一环（B20 母本） | `工作区\MagicR5D_lb入场过滤_20261109\B20_base.py` | `d4570a66aa7a181661e318ed76c45c2e6f0defb0469b6ed6e9f705023e225d04` | `E1_r1` = 它 + **E1 入场闸**（增 9 行 / 删 2 行） |
 | **注册锚点（唯一在册基线）** | `apps\strategy\examples\crypto\crypto_magic_r5d.py` | `30dfc644b134ad737a69241a28118f59c344d6946976a9797f7e6233305bc5aa` | `B20_base` = 它 + **lb 出场结构改造**（增 149 行 / 删 42 行） |
@@ -28,17 +28,6 @@ r"""crypto_magic_r5e.py —— Magic R5 **E 版**（= R5D + E1 入场闸 + lb 5x
 * `工作区\MagicR5_r5e注册_20261109\差异_L5same_vs_r5e.diff` = **本文件 vs 母文件** ⇒ 只允许三处差异；
   出现别的行 = 注册被污染，按 §⑦「回滚」处理。
 * `工作区\MagicR5_r5e注册_20261109\差异_r5d_vs_L5same.diff` = **本文件 vs R5D 在册版** ⇒ 相对 R5D 的全部实质改动，逐块可读。
-
-> ⚠️ **2026-11-09 读数更新改动了本文件的 sha256**（`e0615999d5b9af6e…` → 新值见 §⑧）：
-> 改动 = **模块文档字符串**（§③ 读数时效块 + 若干读数标注）**+ 4 行注释**（`CONFIG["desc"]` 上方，
-> 解释那句旧读数为何不更新）；
-> **可执行代码与 `CONFIG` 取值逐键未变** —— 证据 = 剥掉 docstring 后的 **AST 指纹前后逐位相同**
-> （`3888bf8bb7f7674afcf0a67f1e7cf8c64a0b3f4bec2556dbf5cdfa81f593343f`；
-> 复核脚本 `工作区\MagicR5E文件头更新_20261109\_verify_identical.py` 前后两文件各跑一次）。
-> ⇒ 因此**注册快照** `差异_L5same_vs_r5e.diff`（"只允许三处差异"）**不再逐字成立**；
-> 更新后的差异 = `工作区\MagicR5E文件头更新_20261109\差异_L5same_vs_r5e_更新后.diff`
-> （逐行分类实测：差异 = 模块 docstring 块 + **4 行注释** + `name`/`desc` 那几行（与注册时同一批）；
-> 明细见 `工作区\MagicR5E文件头更新_20261109\判据1b_血统差异分类.txt`。）
 
 ## ② 相对 R5D 的改动清单（逐条；表外没有别的实质改动）
 
@@ -64,91 +53,42 @@ r"""crypto_magic_r5e.py —— Magic R5 **E 版**（= R5D + E1 入场闸 + lb 5x
 > 老板 2026-11-09 已看过这些数并决定注册。以下数字**都有出处**（全周期/2026 单年/滚动 10 窗三份分析报告），
 > 不是估计值；口径 = 本金 10 万、`next_open`、`--crypto-anchor prev --converge 4`、资金费 live、逐仓、
 > taker 5bp / maker 2bp / 滑点 5bp。
->
-> 🕒 **读数时效 = 2026-11-09 mmr 修复后（本节为现行口径）**：当日引擎修了「**开仓即强平**」缺陷
-> （开仓不校验「初始保证金 ≥ 维持保证金」，mmr ≥ 1/杠杆 的仓位一成交就当场强平；提交 `ca161b3`，
-> 收尾报告 `工作区\mmr校验收尾_R5E重跑_20261109\交付报告.md`），并用**修复后引擎重跑本文件同一窗口**：
-> **强平 16 → 12 笔**（少的 4 笔全是假强平：PYTHUSDT 2026-02-05 / 05-19 / 10-30 + TIAUSDT 2026-10-30），
-> **MDD `0.19132897` 逐位未变**。⇒ 本节所有 `R5E` 列读数 = **修复后**值。
->
-> | 口径 | run（唯一读数真源） | 关键指纹 |
-> |:--|:--|:--|
-> | **修复后（现行）** | `E:\A-data\工作区\MagicR5E扩池70_20261109\回测\crypto_magic_r5e\20261109_185425_20240201-20261108_full` | `engine_sha256 bfc0fcea…`／`strategy_sha256 e0615999…`（= 本文件注释更新前的 sha，见 §⑧）／池 n=58 = 本文件默认池 |
-> | 修复前（对照 + 旧读数出处） | `E:\A-data\报告\回测\crypto_magic_r5e\20261109_152528_20240201-20261108_full` | `strategy_prefix.exe`（mmr 校验被关掉的对照二进制）／**无** `crypto.margin_short` 字段 |
->
-> 🔴 **旧读数已作废**：`+6293.09% / 6,393,095 / 夏普 2.5994 / 强平 16 笔 / lb 9 笔 −921,527 / lb 盈亏比 0.6282`
-> 是**修复前**口径（含 4 笔「开仓即强平」），**不许当现状引用**；根因 = 缺陷单 `DEF-20261109-03`（mmr 校验缺失，已修）。
-> **未受修复影响、因此不必重跑的读数（有证据）**：主窗 / 2026 单年 / 滚动 10 窗 / R5D 全周期 —— 这些 run 逐笔复算
-> 「mmr ≥ 1/杠杆」的开仓成交 **= 0 笔**（扫 108 个 run，只有 2 个修复前全周期 run 各命中 4 笔）
-> ⇒ 修复对它们零影响。复算脚本 = `工作区\MagicR5E文件头更新_20261109\_breach_all_runs.py`。
->
-> | 全周期指标 | 修复前（含 4 笔假强平） | **修复后（现行）** |
-> |:--|--:|--:|
-> | 总收益 | +6293.09% | **+6482.11%** |
-> | 期末权益（元） | 6,393,095 | **6,582,106** |
-> | 夏普（window_perf） | 2.5994 | **2.6155** |
-> | MDD | −19.13% | **−19.13%**（`0.19132897` 逐位未变） |
-> | 强平笔数（全腿） | 16 笔 | **12 笔** |
-> | 强平亏损合计（trades `pnl` 合计） | −1,342,057 | **−1,290,540** |
-> | 成交 / 拒单 | 2284 / 945 | **2276 / 949** |
-> | 敞口倍数峰值 / 保证金占用峰值 | 3.8295 / 87.94% | **3.8295 / 87.94%**（逐位未变） |
 
 1. **5x + 拆止损 ⇒ 强平线已经贴在止损线内侧，止损装回去也没用**：
-   lb **强平跌幅中位 17.98%**（2026 单年实测；全周期 **17.20%**（修复后；修复前 17.14%）/ 主窗 18.20%）——
-   **都低于原来的 −20% 价格止损线**。
+   lb **强平跌幅中位 17.98%**（2026 单年实测；全周期 17.14% / 主窗 18.20%）—— **都低于原来的 −20% 价格止损线**。
    ⇒ 原设计前提「3x 时止损先于强平成立」在 5x 下**不成立**：价格还没跌到 −20%，仓位已经没了；
    **把 `lb_stop` 装回 0.20 也救不回来**（它比强平线更远）。
-2. **全周期（2024-02-01 → 2026-11-08，1011 天）：收益更高，但三项风险指标都更差**
-   （R5E 列 = 上条「修复后」口径；R5D 列出处的 run 逐笔复算 mmr 越界 0 笔 ⇒ 不受修复影响，见下注）：
+2. **全周期（2024-02-01 → 2026-11-08，1011 天）：收益更高，但三项风险指标都更差**：
 
    | 指标 | R5E（5x 无止损） | R5D（3x + 20% 止损） |
    |:--|--:|--:|
-   | 总收益（%） | +6482.11% | +4550.63% |
-   | 期末权益（元） | 6,582,106 | 4,650,632 |
-   | 夏普（window_perf） | **2.6155（更差）** | 2.9138 |
+   | 总收益（%） | +6293.09% | +4550.63% |
+   | 期末权益（元） | 6,393,095 | 4,650,632 |
+   | 夏普（window_perf） | **2.5994（更差）** | 2.9138 |
    | MDD | **−19.13%（更差）** | −18.63% |
-   | 强平笔数（全腿） | **12 笔（更差）** | 8 笔 |
-   | lb 单腿强平（笔 / 元） | **5 笔 / −766,800** | 1 笔 / −41,117 |
-   | lb 平均盈亏比 | **0.5793（更差）** | 1.0360 |
+   | 强平笔数（全腿） | **16 笔（更差）** | 8 笔 |
+   | lb 单腿强平（笔 / 元） | **9 笔 / −921,527** | 1 笔 / −41,117 |
+   | lb 平均盈亏比 | **0.6282（更差）** | 1.0360 |
    | 敞口倍数峰值 Σ名义/净值 | 3.8295 | 2.2453 |
    | 保证金占用峰值 Σ保证金/净值 | 0.8794 | 0.7656 |
 
-   * **R5E 列**（修复后）= run `20261109_185425_…`（见上方口径表）+ 腿级归因
-     `工作区\MagicR5E文件头更新_20261109\_legattr_u58_postfix\腿级归因.json`
-     （lb 回合 96 · 强平 **5 笔 / −766,800.38** · 平均盈亏比 **0.5793**；修复前同法 = 回合 100 · 9 笔 / −921,526.95 · 0.6282）。
-   * **R5D 列** = run `E:\A-data\报告\回测\crypto_magic_r5d\20261109_124212_20240201-20261108_full`（引擎 `8f30452d…`，修复前）
-     + 腿级归因 `工作区\MagicR5D_5x无止损_全周期_20261109\_runs\legattr_FULL_R5D`（lb 强平 1 笔 / −41,117.26 · 盈亏比 1.036）。
-     该 run 逐笔复算 mmr 越界 **0 笔** ⇒ 修复对它零影响，**无需重跑**（未重跑，非"过期"）。
-   * **修复让差距缩小、但没翻盘**：强平 16→12、强平亏损 −1,342,057→−1,290,540，
-     **三项风险指标（夏普 / MDD / 强平）仍然全面更差**，MDD 逐位未变。
-
 3. **2026-02-05 单日 −13.38%（同日 R5D −8.17% ⇒ 放大 1.64 倍），而且当天一笔强平都没有**：
-   口径 = **2026 单年 run**（独立 10 万本金）`E:\A-data\报告\回测\crypto_magic_r5d\20261109_134211_20260101-20261108_full`
-   —— 该 run 逐笔复算 mmr 越界 **0 笔** ⇒ 不受 2026-11-09 修复影响（同窗口 R5D = `20261109_134433_…`）。
-   实测当日 **12 条成交**（按 `decision_time` 计）全是开/平仓、`action=liquidation` **0 条**
-   （`equity_curve.csv` 109,330.07 → 94,697.05）。
+   实测当日 12 条成交全是开/平仓、`action=liquidation` **0 条**（`equity_curve.csv` 109,330.07 → 94,697.05）。
    ⇒ 这 −13.38% 是**浮亏直接打穿权益**，不是爆仓；次日（2026-02-06）**+35.80%** 又弹回来。
    ⇒ **日内尾部没有任何拦截机制**：止损已拆（无价格出口）、`max_margin_ratio=1.00` 也不拦未实现浮亏、
    `max_gross_ratio` 未声明 ⇒ 同一天能亏 13%，同一天也能赚 36%。
-   （补充：**全周期口径**下同一天只有 −5.35%，且修复后当天 **0 笔强平** —— 修复前那 1 笔 PYTHUSDT −7,822 正是假强平。）
-4. **lb 盈亏比在 2026 单年反过来**：全周期 **0.5793 vs R5D 1.0360**（更差；修复前 0.6282），
-   但 2026 单年 **0.5246 vs 0.3164**（更好；两个 2026 单年 run 均不受修复影响，见 §③.3 口径）。
+4. **lb 盈亏比在 2026 单年反过来**：全周期 **0.6282 vs R5D 1.0360**（更差），但 2026 单年 **0.5246 vs 0.3164**（更好）。
    ⇒ lb 的劣势**来自 2024–2025，不来自 2026**；别把 2026 的读数当成"5x 让 lb 变强了"。
 5. **滚动 10 窗（6 个月窗 / 每次前移 3 个月，每窗重置本金 10 万）：收益 10 胜 0 负，但夏普只有 2/10 窗更好**；
    中位窗 收益 +144.05% vs +103.92%、**中位夏普 3.244 vs 3.437**、中位 MDD −13.38% vs −12.62%。
    ⇒ 赢的是收益，输的是风险调整后质量。
-   （这 10 个窗的 run 逐笔复算 mmr 越界 **0 笔** ⇒ 不受 2026-11-09 修复影响，未重跑；复算脚本见 §③ 口径表。）
-6. **档位丢单（外部缺陷，未修）**：全周期 **142 笔**被交易所杠杆档位**整笔拒掉**（= `crypto.leverage_caps.rejects_n`；
-   占**开仓决策 1495 条**的 **9.50%**。⚠️ 旧文那个 `10.90%` 是**另一个口径** = **复算超档 163 笔** ÷ 1495，
-   出自 `工作区\MagicR5D_5x无止损_全周期_20261109\报告.md` 的表；两个数别混用，修复后引擎侧同为 142 笔）
+6. **档位丢单（外部缺陷，未修）**：全周期 **142 笔（占开仓决策尝试 10.90%）**被交易所杠杆档位**整笔拒掉**
    （主窗 25 笔） ⇒ **本文件的所有读数都被截断**。缺陷单 `DEF-20261109-02`（status=open，未修）
    已登记该引擎行为；**修复后本文件必须全周期 + 10 窗全部重跑**，现有读数不能作为最终结论。
    注意：R5D 也被拒 55 笔（3.72%）⇒ 这是**两组共有的口径缺陷**，不是 5x 独有，但 5x 被放大。
 7. **一句话结论**：**本版本收益更高，但风险调整后更差；注册 ≠ 已验证 ≠ 可上线。**
    它没有让策略变强，只是让它更激进 —— 差额主要来自「复利路径 + lb 名义额放大 1.67 倍」，
    而不是 alpha 变强（sh / panic / ub 三腿代码一字未改，却因权益路径抬高而分别 +61% / +72% / +23%）。
-   （mmr 修复只摘掉 4 笔假强平：收益 +6293.09%→+6482.11%、强平 16→12，**MDD 逐位未变**、
-   三项风险指标仍全面更差 ⇒ **本条结论不变**。）
 
 ## ④ 已知边界（交付读数时必须一起说）
 
@@ -210,9 +150,6 @@ lb 腿的止损在 SQL 里是**三处**同一个谓词（`L5_same` 第 716 / 729
   **别以为它提供了账户级保护**：它只拦"新开仓把 Σ保证金推过 100%"，**不拦未实现浮亏**（见 §③.3）。
   `max_gross_ratio`（Σ名义/权益）**不声明**（老板 2026-11-02 令：敞口闸 10.0 + 不拦单）；
   本版敞口倍数峰值 3.8295（全周期）/ 4.1166（主窗）。
-  ✅ 这两个峰值（87.94% / 92.52% / 3.8295 / 4.1166）在 **2026-11-09 mmr 修复前后逐位未变** ——
-  实测：修复前 `20261109_152528` 与修复后 `20261109_185425` 的 `crypto.book` 同为
-  `gross_peak 3.829468` / `margin_peak 0.87945`（主窗 4.116558 / 0.925195 亦同）。
 
 ## ⑦ 运行 / 读数 / 回滚
 
@@ -249,17 +186,8 @@ R5D 一个字都没改 ⇒ 删掉本文件、把回测/部署指回 `crypto_magi
 
 * **正式产物（唯一读数真源）** = `报告\回测\crypto_magic_r5e\<run_id>\`（由 `CONFIG.name` 决定命名空间）；
   `run.json` 的 `strategy_sha256` 与本文件**逐字节对应** ⇒ 谁都能核"这份读数是不是这个文件跑出来的"。
-  ⚠️ **2026-11-09 的唯一例外（本单造成的）**：当日做过一次**只改注释/docstring** 的读数更新，
-  本文件全文 sha256 由 `e0615999d5b9af6ed5b5d4e4475af29f84e8bcaa8229de81ac8f2cb9bba32b54`
-  变为**新值** —— ⚠️ 文件里**不能写自己的新 sha**（一写就再变），实测值见交付报告
-  `工作区\MagicR5E文件头更新_20261109\交付报告.md`。
-  ⇒ 现行基线 run `20261109_185425_…` 记的是**更新前**的 `e0615999…`（同一份可执行代码，只是 docstring 不同）。
-  **核对办法**：算**代码指纹**而不是全文 sha —— 剥掉 docstring 后的 AST 指纹
-  `3888bf8bb7f7674afcf0a67f1e7cf8c64a0b3f4bec2556dbf5cdfa81f593343f` 在更新前后逐位相同；
-  再跑一次会得到新的 `strategy_sha256`，**读数应逐位相同**（本单未重跑 ⇒ 列为“未验证”，见交付报告）。
 * 读数解读 / 逐行差异 / 门禁逐域 rc / **哪些没验证怎么验证** = `工作区\MagicR5_r5e注册_20261109\文件说明.md`
   + 同目录 `交付读数.md`（`strategy verdict` 输出）+ 两份 `.diff`。
-  2026-11-09 的读数更新见 `工作区\MagicR5E文件头更新_20261109\交付报告.md`（含 before/after 片段、sha、门禁 rc）。
 * 🔴 交付纪律：**§③ 风险声明与 §④ 已知边界必须随读数一起出现**，不许只贴收益；
   **"注册了"不等于"验证过"，更不等于"可上线"**。
 """
@@ -269,10 +197,6 @@ CONFIG = {
     "market": "crypto",
     # 🔴 注册版（老板 2026-11-08）：= R5C 只改两处（延迟 2 根入场 + 第 12 根仍亏全平）。
     #    **注册 ≠ 已验证**：滚动 10 窗口 6:4 未达 2/3、统计不显著（风险声明见文件头 §③）。
-    # 🔴 **下面这个 `desc` 里的读数是「注册当时（2026-11-09 修复前引擎）」的快照，故意不更新**：
-    #    本单边界 = 不动任何 CONFIG 取值 ⇒ desc 字面值逐字保留（`CONFIG` 逐键与注册时相同）。
-    #    现状读数以文件头 §③ 的「修复后」口径为准（总收益 +6482.11%、夏普 2.6155、**强平 12 笔**、MDD 逐位未变）。
-    #    ⇒ desc 里那句"强平 16 笔"是**历史值，不是现状**；别拿它当交付读数。
     "desc": "MagicR5e = R5D + E1 入场闸 + lb 5x + 拆止损；"
             "🔴 风险未消除：全周期夏普 2.5994<2.9138、MDD −19.13%、强平 16 笔 vs 8 笔；"
             "注册≠已验证≠可上线，详见文件头 §③",
@@ -332,9 +256,6 @@ CONFIG = {
         "ub_lev": 3.0,
         # 各腿 adverse 价格止损幅度（四腿同一口径 20%）
         "lb_stop": 0.99,  # 拆止损 sentinel: SQL 无 lb_stop>0 保护, 0.99 = 实质无止损 (见 报告.md)
-        # 🔴 2026-11-11：价位列生效必须配 `--bar-path != off`（否则引擎 fail-closed 拒跑）
-        #    `h_first` = 一根 bar 内按 O→H→L→C 走；单价位时与 l_first 等价（见 B5 判据）。
-        "bar_path": "h_first",
         "pn_stop": 0.20,
         "ub_stop": 0.20,
 
@@ -789,21 +710,13 @@ WITH b AS (
       FROM span s JOIN g p ON p.ts_code = s.ts_code AND p.rn >= s.ev_rn AND p.rn < s.end_rn
       GROUP BY s.ts_code, p.rn
     )
-    , sh_sel AS (
     SELECT g.ts_code, g.time,
            CAST(CASE WHEN g.time >= TIMESTAMP '__SH_SIGNAL_FROM__' AND c.rn IS NOT NULL THEN -1 ELSE 0 END AS INTEGER) AS signal,
            -coalesce(c.ev_ret5, 0.0) AS prio,
            -- 流动性分档乘数：乘在**保证金 frac** 上（缺省 sh_liq_mult = 1.0 ⇒ 恒 1.0，与重构前完全一致）
-           CASE WHEN g.qv20 >= __SH_LIQ_QV_TH__ THEN __SH_LIQ_MULT__ ELSE 1.0 END AS liq_mult,
-           -- 入场价锚 = **下一根 4h 的开盘**（= 引擎实际成交那根；旧口径的止损谓词用的就是它）
-           lead(g.open) OVER (PARTITION BY g.ts_code ORDER BY g.rn) AS nxt_open
+           CASE WHEN g.qv20 >= __SH_LIQ_QV_TH__ THEN __SH_LIQ_MULT__ ELSE 1.0 END AS liq_mult
     FROM g LEFT JOIN cover c ON c.ts_code = g.ts_code AND c.rn = g.rn
-    )
-    SELECT ts_code, time, signal, prio, liq_mult,
-           -- 🔴 空头腿：**止损在价格上方** ⇒ × (1 + stop)；方向符号在 SQL 内算完，不在下游乘
-           CASE WHEN signal = -1 AND nxt_open IS NOT NULL AND nxt_open > 0
-                THEN nxt_open * (1.0 + __SH_STOP__) END AS stop_px
-    FROM sh_sel ORDER BY time, ts_code
+    ORDER BY g.time, g.ts_code
     )
     -- ═══ 腿「lb」 ← crypto_boll_lb_4h.py@544a733eff9134e2（跨腿 prio=-100.0）
     , lb_s AS (
@@ -1064,27 +977,9 @@ WITH RECURSIVE b AS (
     ), ranked AS (
       SELECT *, row_number() OVER (PARTITION BY time, signal ORDER BY prio DESC, ts_code) AS ord FROM raw
     )
-    , pn_sel AS (
-    SELECT r.ts_code, r.time, r.signal, r.prio, r.t_exit, p.entry_px
-    FROM ranked r
-    -- 入场价锚 = plan.entry_px（开仓后第一根 4h 桶的 open）；plan.t0 是**相位之前**的桶起点
-    -- ⚠️ 必须先聚合成「每 (标的, 决策时刻) 一行」再 JOIN：plan 一行一次事件，
-    --    直接 JOIN 在极端情况下（同标的同刻多事件）会把 ranked 的行放大 ⇒ 腿账本份额翻倍
-    --    （实测 WLDUSDT 腿份额合计 26116 ≠ 账本 7749，引擎 fail-closed 拒绝继续）。
-    LEFT JOIN (SELECT ts_code,
-                      t0 + INTERVAL __PN_PHASE__ SECOND AS t0s,
-                      max(entry_px) AS entry_px
-               FROM plan GROUP BY 1, 2) p
-           ON p.ts_code = r.ts_code AND p.t0s = r.time
-    WHERE r.signal = 0 OR r.ord <= __PN_RANK_CAP__
-    )
-    SELECT ts_code, time, signal, prio, t_exit,
-           -- 🔴 多头腿：止损在价格下方 ⇒ × (1 - stop)。
-           --    ⚠️ `pn_stop_mode='pct'` ⇒ 止损幅度恒 = `__PN_STOP__`（0.20）；
-           --    若将来切到 `atr`/`low` 档，这里必须改用该档算出的 `stop_d`，不能继续写死。
-           CASE WHEN signal = 1 AND entry_px IS NOT NULL AND entry_px > 0
-                THEN entry_px * (1.0 - __PN_STOP__) END AS stop_px
-    FROM pn_sel ORDER BY time, ts_code
+    SELECT ts_code, time, signal, prio, t_exit FROM ranked
+    WHERE signal = 0 OR ord <= __PN_RANK_CAP__
+    ORDER BY time, ts_code
     )
     -- ═══ 腿「ub」 ← crypto_boll_ub_4h_v2.py@39f1a586006834e1（跨腿 prio=100.0）
     , ub_s AS (
@@ -1146,21 +1041,14 @@ WITH base AS (
     ), kk AS (
       SELECT * FROM lst WHERE time >= TIMESTAMP '__TRADE_START__'
     )
-    , ub_sel AS (
     SELECT ts_code, time,
            CASE WHEN last_entry_t IS NOT NULL
                  AND time >= last_entry_t
                  AND (last_exit IS NULL OR last_entry_t > last_exit)
                 THEN 1 ELSE 0 END AS signal,
-           (ma_b + __UB_BOLL_K__ * sd_b) / NULLIF(close, 0) AS prio,
-           entry_px
+           (ma_b + __UB_BOLL_K__ * sd_b) / NULLIF(close, 0) AS prio
     FROM kk
-    )
-    SELECT ts_code, time, signal, prio,
-           -- 🔴 多头腿：止损在价格下方 ⇒ × (1 - stop)
-           CASE WHEN signal = 1 AND entry_px IS NOT NULL AND entry_px > 0
-                THEN entry_px * (1.0 - __UB_STOP__) END AS stop_px
-    FROM ub_sel ORDER BY time, ts_code
+    ORDER BY time, ts_code
     ),
     -- ── panic 持仓区间（pn_exit_own）：直接取递归 walk 的 kept.t0 / kept.t_exit ──
     --    ⚠️ 两个端点都已是**决策时刻**口径（见 plan2），跨层比较**不再**补 *_phase。
@@ -1172,19 +1060,15 @@ WITH base AS (
     SELECT CAST(NULL AS VARCHAR) AS leg, ts_code, time, signal,
            CAST(__SH_FRAC__ AS DOUBLE) * liq_mult AS w_leg,
            CAST(-1000.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
-           CAST(__SH_LEV__ AS DOUBLE) AS leverage,
-           CAST(sh_s.stop_px AS DOUBLE) AS stop_px
+           CAST(__SH_LEV__ AS DOUBLE) AS leverage
     -- 🔴 腿开关的**唯一**切点：关掉的腿在本分支输出 0 行 ⇒ 一行都不进 `u`（详见文件头「四腿独立开关」）
-    FROM (SELECT ts_code, time + INTERVAL __SH_PHASE__ SECOND AS time, signal, prio, liq_mult, stop_px
+    FROM (SELECT ts_code, time + INTERVAL __SH_PHASE__ SECOND AS time, signal, prio, liq_mult
           FROM sh_s WHERE __LEG_SH_ON__) sh_s
     UNION ALL
     SELECT CAST(NULL AS VARCHAR) AS leg, ts_code, time, signal,
            CAST(__LB_FRAC__ AS DOUBLE) AS w_leg,
            CAST(-100.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
-           CAST(__LB_LEV__ AS DOUBLE) AS leverage,
-           -- 🔴 lb 腿**不给价位**：`lb_stop=0.99` 是**设计性拆除**（5x 下强平线 ≈ −17% 比 20%
-           --    止损线更近 ⇒ 装回去也是装饰，见文件头 §「拆止损」）。要复活必须先改杠杆档再谈。
-           CAST(NULL AS DOUBLE) AS stop_px
+           CAST(__LB_LEV__ AS DOUBLE) AS leverage
     FROM (SELECT ts_code, time, signal, prio
           FROM lb_s WHERE __LEG_LB_ON__) lb_s
     UNION ALL
@@ -1195,19 +1079,17 @@ WITH base AS (
     SELECT 'panic' AS leg, ts_code, time, signal,
            CAST(__PN_FRAC__ AS DOUBLE) AS w_leg,
            CAST(0.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
-           CAST(__PN_LEV__ AS DOUBLE) AS leverage,
-           CAST(panic_s.stop_px AS DOUBLE) AS stop_px
+           CAST(__PN_LEV__ AS DOUBLE) AS leverage
     -- ⚠️ panic 的 time 在 panic_s 内部就已是**决策时刻**（4h 档 = 桶末 / 15m 档 = 触发+15min）
     --    ⇒ 这里**不再**加 `pn_phase`（加了会让 15m 档的出场推迟到下一个 4h 边界）。
-    FROM (SELECT ts_code, time, signal, prio, stop_px
+    FROM (SELECT ts_code, time, signal, prio
           FROM panic_s WHERE __LEG_PN_ON__) panic_s
     UNION ALL
     SELECT CAST(NULL AS VARCHAR) AS leg, ts_code, time, signal,
            CAST(__UB_FRAC__ AS DOUBLE) AS w_leg,
            CAST(100.0 + coalesce(prio, 0) AS DOUBLE) AS prio,
-           CAST(__UB_LEV__ AS DOUBLE) AS leverage,
-           CAST(ub_s.stop_px AS DOUBLE) AS stop_px
-    FROM (SELECT ts_code, time + INTERVAL __UB_PHASE__ SECOND AS time, signal, prio, stop_px
+           CAST(__UB_LEV__ AS DOUBLE) AS leverage
+    FROM (SELECT ts_code, time + INTERVAL __UB_PHASE__ SECOND AS time, signal, prio
           FROM ub_s WHERE __LEG_UB_ON__) ub_s
     ), live_sig AS (
       SELECT * FROM u WHERE signal <> 0
@@ -1225,16 +1107,14 @@ WITH base AS (
       SELECT b.ts_code, b.time, b.signal,
              b.w_leg * __SCHED_EXPO_CAL__ AS frac,
              CAST(NULL AS DOUBLE) AS weight,
-             b.prio, b.leverage, b.leg,
-             b.stop_px
+             b.prio, b.leverage, b.leg
       FROM best b WHERE b.rn = 1
       UNION ALL
       -- ── 调度层 ②：本 bar 没有任何腿想法 ⇒ **目标权重 ≈ 0**（`weight` = 目标语义：清了就平；
       --    `frac` 是"开仓/加仓多少保证金"，**没有平仓语义** ⇒ 平仓这一路必须留 weight）──
       SELECT u.ts_code, u.time, 0 AS signal, CAST(NULL AS DOUBLE) AS frac,
              0.000001 AS weight, 9.0 AS prio, u.leverage,
-             CAST(NULL AS VARCHAR) AS leg,
-             CAST(NULL AS DOUBLE) AS stop_px
+             CAST(NULL AS VARCHAR) AS leg
       FROM (SELECT DISTINCT ts_code, time, leverage FROM u) u
       WHERE NOT EXISTS (SELECT 1 FROM live_sig s WHERE s.ts_code = u.ts_code AND s.time = u.time)
         -- ★pn_exit_own：panic 正在持有的 (标的,bar) ⇒ **不写**兜底平仓标记。
@@ -1246,7 +1126,7 @@ WITH base AS (
     )
     -- 两列都在、但**每行只填一列**（开仓 → frac；平仓 → weight）⇒ 满足"定仓只许一列"的策略层闸
     SELECT ts_code, time, CAST(signal AS INTEGER) AS signal, frac, weight, prio, leverage,
-           leg, stop_px
+           leg
     FROM out_rows ORDER BY time, ts_code
 """
 
