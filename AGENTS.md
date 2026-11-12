@@ -153,7 +153,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 
 > 📚 **各域完整演进史（历次审查逐条 / 策略结论数字 / 源侧踩坑细节 / 性能基线）→ `.agents/docs/域演进与审查记录.md`**；
 > **每条子命令的用法与踩坑 → `.agents/docs/md_tools子命令速查.md`**；
-> **应用层 apps（9：live / live_core / live_crypto / strategy / strategy_rs / sim_train_rs / dsh_adata_console / dsh_data_daily / dsh_modes_preset）→ `apps/README.md`**。
+> **应用层 apps（10：live / live_core / live_crypto / strategy / strategy_rs / sim_train_rs / dsh_adata_console / dsh_data_daily / dsh_modes_preset / dsh_chart_board）→ `apps/README.md`**。
 
 **配套整仓快照备份** `G:\A-data_snapshots\`（`md_tools backup snapshot|list|prune|verify|restore|anchor|auto|hook`）：
 硬链接去重 + 时间桶保留 + 空间守卫；🔴 **业务层 9 个 `ducklake*` 不进任何档**（2026-10-17 老板令，

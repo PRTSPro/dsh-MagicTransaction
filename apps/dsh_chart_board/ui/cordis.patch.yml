@@ -1,0 +1,16 @@
+# @local/dsh-chart-board-ui —— bundle patch layer.
+#
+# 只有一行 Host 占位（apply 为空）：这个包的实质是**浏览器半边**（K 线看板组件），
+# 由 package.json 的 `dsh.client` 声明。这一行仍然必须存在：Client 半的 chunk
+# （client.vendor-klinecharts.js）只能挂在**已进 boot graph** 的包 id 下面
+# （dsh-client-modules 的 importChunk 会校验 graphRows，缺行即抛
+#  `chunk owner "<id>" is not a boot graph entry`）。
+#
+# 组件由仪表台 @local/dsh-adata-console-ui 的「K 线看板」分区懒加载：
+#   require.async('@local/dsh-chart-board-ui')  →  { ChartBoardPanel, loadVendor, version, vendor }
+# 数据全部来自 @local/dsh-chart-board 的 Host 路由：
+#   GET  /chart-board/api/health | markets | symbols | kline
+#   POST /chart-board/api/cache/clear
+- insert:
+    - id: chart-board-ui
+      name: '@local/dsh-chart-board-ui'

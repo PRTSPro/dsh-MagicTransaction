@@ -1,0 +1,22 @@
+# A-data K 线看板 —— Host 半（只注册一条只读路由，不碰任何数据层写路径）
+#
+# 取数通道只有一条：`md_tools crypto query --symbol S --freq F --start T --limit N --out X.csv --json`
+# （只读打开 ducklake_crypto_v2，不写任何库）。浏览器侧同源栅栏 + 可选 x-chart-board-token。
+#
+# 配置项：
+#   mdTools     md_tools.exe 路径（默认 E:\A-data\scripts\md_tools\target\release\md_tools.exe）
+#   repoRoot    子进程 cwd（默认 E:\A-data）
+#   defaultBars 首屏根数（默认 500）
+#   maxBars     单次请求上限（默认 1500）
+#   cacheTtlMs  内存 LRU 的 TTL（默认 60000 ms）
+#   cacheMax    LRU 容量（默认 64）
+- insert:
+    - id: chart-board
+      name: '@local/dsh-chart-board'
+      config:
+        mdTools: 'E:\A-data\scripts\md_tools\target\release\md_tools.exe'
+        repoRoot: 'E:\A-data'
+        defaultBars: 500
+        maxBars: 1500
+        cacheTtlMs: 60000
+        cacheMax: 64

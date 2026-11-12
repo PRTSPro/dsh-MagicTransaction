@@ -1709,6 +1709,56 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    /* ---------------- 第五分区：K 线看板（跨包懒加载，形态 A） ----------------
+     * 为什么在仪表台里而不是独立 tab：老板的硬约束是「打开现有仪表台就能看到看板」，
+     * 长出一个并行的 conversation.view tab 不满足这条。看板代码仍放在**独立包**
+     * `@local/dsh-chart-board-ui`（含 240 KB 第三方 vendor chunk），这里只留一个挂载点。
+     * 为什么懒加载：KLineChart 是第三方代码且体积大；只有真点开这一分区才 require.async，
+     * 看板装失败/加载失败只影响本分区，策略研发 / 数据健康 / 门禁 / 实盘四个分区照常可用。
+     */
+    function ChartBoardMount() {
+      const [state, setState] = useState({ phase: 'loading', mod: null, error: null })
+      useEffect(() => {
+        let alive = true
+        let task = null
+        try {
+          task = require.async('@local/dsh-chart-board-ui')
+        } catch (error) {
+          setState({ phase: 'error', mod: null, error: String((error && error.message) || error) })
+          return () => { alive = false }
+        }
+        Promise.resolve(task)
+          .then((mod) => { if (alive) setState({ phase: 'ready', mod, error: null }) })
+          .catch((error) => {
+            if (alive) setState({ phase: 'error', mod: null, error: String((error && error.message) || error) })
+          })
+        return () => { alive = false }
+      }, [])
+
+      const wrap = (children) => h('div', {
+        className: 'adc-section',
+        'data-section': 'chart',
+        style: { display: 'flex', flexDirection: 'column', overflow: 'hidden', paddingBottom: '8px' },
+      }, children)
+
+      if (state.phase === 'loading') {
+        return wrap(h('div', { className: 'adc-banner info', key: 'l' }, '正在加载 K 线看板组件（klinecharts 10.1.0）…'))
+      }
+      if (state.phase === 'error' || typeof (state.mod && state.mod.ChartBoardPanel) !== 'function') {
+        return wrap([
+          h('div', { className: 'adc-banner bad', key: 'bad' },
+            'K 线看板插件未就绪：' + (state.error ?? '插件没有导出 ChartBoardPanel')),
+          h('div', { className: 'adc-banner info', key: 'fix' }, [
+            h('div', { key: 'l1' }, '安装（一次性，Host 半与 Client 半都要装）：'),
+            h('div', { key: 'c1' }, h('code', null, 'plugin_manager install_bundle target=E:\\A-data\\apps\\dsh_chart_board')),
+            h('div', { key: 'c2' }, h('code', null, 'plugin_manager install_bundle target=E:\\A-data\\apps\\dsh_chart_board\\ui')),
+            h('div', { key: 'l2' }, '装完刷新本页（或停用→启用仪表台）。看板是懒加载的，其余四个分区不受影响。'),
+          ]),
+        ])
+      }
+      return h(state.mod.ChartBoardPanel, { key: 'board' })
+    }
+
     function ConsoleView() {
       const [status, setStatus] = useState(null)
       const [statusError, setStatusError] = useState(null)
@@ -1723,7 +1773,7 @@ window.__ModuleLoader__.load({
       const [detailError, setDetailError] = useState(null)
       const [canvas, setCanvas] = useState(null)
       const [canvasOpen, setCanvasOpen] = useState(false)
-      /* 页面分区：策略研发（默认）/ 数据健康 / 门禁 / 实盘 —— 四个是同一 tab 内的分区，不挤掉策略研发 */
+      /* 页面分区：策略研发（默认）/ 数据健康 / 门禁 / 实盘 / K 线看板 —— 五个是同一 tab 内的分区，不挤掉策略研发 */
       const [section, setSection] = useState('strategy')
       /* 两栏可收起（本次会话内记住即可，不持久化）：收起后回测详情自动占满剩余宽度 */
       const [listCollapsed, setListCollapsed] = useState(false)
@@ -1858,13 +1908,22 @@ window.__ModuleLoader__.load({
       const head = h('div', { className: 'adc-head', key: 'head' }, [
         h('span', { className: 'adc-title', key: 't' }, t('title')),
         h('span', { className: 'adc-sub', key: 's' },
-          section === 'strategy' ? t('subtitle') : (section === 'health' ? '数据健康' : section === 'gate' ? '门禁' : '实盘台账')),
+          section === 'strategy'
+            ? t('subtitle')
+            : section === 'health'
+              ? '数据健康'
+              : section === 'gate'
+                ? '门禁'
+                : section === 'chart'
+                  ? 'K 线看板 · 加密（时间轴 UTC）'
+                  : '实盘台账'),
         h('span', { className: 'adc-spacer', key: 'sp0' }),
         h('div', { className: 'adc-sections', key: 'sec', 'data-role': 'section-tabs' }, [
           ['strategy', '策略研发'],
           ['health', '数据健康'],
           ['gate', '门禁'],
           ['live', '实盘'],
+          ['chart', 'K 线看板'],
         ].map(([id, label]) => h('button', {
           key: id,
           type: 'button',
@@ -2129,7 +2188,9 @@ window.__ModuleLoader__.load({
             ? h(HealthSection, { key: 'health', t })
             : section === 'gate'
               ? h(GateSection, { key: 'gate', t })
-              : h(LiveMonitorSection, { key: 'live', t }),
+              : section === 'chart'
+                ? h(ChartBoardMount, { key: 'chart' })
+                : h(LiveMonitorSection, { key: 'live', t }),
         section === 'strategy' && canvasOpen
           ? h(CanvasPanel, { key: 'canvas', canvas, onClose: () => setCanvasOpen(false), t })
           : null,
