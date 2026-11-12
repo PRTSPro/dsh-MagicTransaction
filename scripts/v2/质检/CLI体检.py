@@ -108,7 +108,12 @@ from pathlib import Path
 COMMAND = "CLI体检"
 SCHEMA = 1
 PY = str(Path(sys.executable))
-ROOT = Path(r"E:\A-data")
+# 🔴 2026-11-12（`DEF-20261112-14` P3）：`ROOT` 原来**写死** `E:\A-data` ⇒ `ADATA_ROOT` 与
+#    **工作树**全被无视：`--check-doc` 读的是主仓那份 `CLI清单.md`，在别处（工作树/演练根）
+#    放一份"不同的清单"根本判不出来（修前实测：`ADATA_ROOT=<tmp> --check-doc` 仍打印
+#    `E:\A-data\.agents\docs\CLI清单.md`）。改为**单一来源** `路径.ROOT`
+#    （= `ADATA_ROOT` 环境变量 → 否则按 `路径.py` 自身位置推仓根 ⇒ 工作树天然可用）。
+#    真正的赋值在下面 `from 路径 import ...` 之后（保持 import 顺序：先插 sys.path 再 import）。
 # 🔴 TMP 钉扎（2026-10-22 老板批准的第二批；**只改临时根，不动判据/业务逻辑**）：
 #    受限会话下 %TEMP% 不可写时 CPython `tempfile` 会静默回落到 **cwd**（stdlib 原话
 #    "As a last resort, the current directory."）⇒ `mkdtemp()` 把临时目录建进**仓根**
@@ -117,7 +122,9 @@ ROOT = Path(r"E:\A-data")
 import sys as _sys_pin                                                # noqa: E402
 _sys_pin.path.insert(0, str(Path(__file__).resolve().parent.parent))  # scripts\v2
 from 路径 import harden_tempfile as _harden_tmp                       # noqa: E402
+from 路径 import ROOT as _PATHS_ROOT                                  # noqa: E402
 _TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E402
+ROOT = Path(_PATHS_ROOT)                                              # noqa: E402
 
 
 # 🔴 **判据自己必须守 F3**（2026-10-20 对抗审查实测）：本脚本此前只在 AST/正则里"检查别人有没有
@@ -3268,10 +3275,27 @@ def main(argv: list[str] | None = None) -> int:
         # **单独**用 `--check-doc` 才只比清单；`--check --check-doc`（门禁用）必须两者的结论都算 ——
         # 2026-10-20 验收抓到的假绿：此分支原先无条件 `return`，门禁的硬失败被判丢弃，
         # 判读列只剩「PASS CLI清单最新」而 F1~F10 全不看。
+        # 2026-11-12（`DEF-20261112-14` P3）：补 `--json` —— 负例要能机读"**读的是哪份**文档"，
+        # 否则"rc=1"可能只是主仓文档恰好过期（修前实测就是这样，判别式被污染）。
+        if a.json:
+            print(json.dumps({"schema": SCHEMA, "ok": doc_ok, "command": COMMAND + " --check-doc",
+                              "data": {"doc_path": str(doc_path.resolve()), "doc_ok": doc_ok,
+                                       "doc_lines": len(doc.splitlines()),
+                                       "cur_lines": len(cur.splitlines()),
+                                       "root": j["root"],
+                                       # `DEF-20261112-14` ⑤：**同源生成**的判据只能证明
+                                       # 「文档 == 当前源码的渲染结果」，不能证明「渲染出来的
+                                       # 条目描述与实际 CLI 行为一致」。保留 ⇒ 打标。
+                                       "proxy": True,
+                                       "proxy_reason": "同源生成：只保证文档==渲染，不保证渲染所述与真实 CLI 行为一致"}},
+                             ensure_ascii=False))
+            return 0 if doc_ok else 1
         if not doc_ok:
             print(f"FAIL CLI清单过期：{doc_path}（跑 --write-doc 重写）", file=sys.stderr)
+            print("（代理判据：同源生成，只保证文档==渲染）", file=sys.stderr)
             return 1
         print(f"PASS CLI清单最新：{doc_path}")
+        print("（代理判据：同源生成，只保证文档==渲染，不保证条目描述与实际 CLI 行为一致）")
         return 0
     if a.list:
         print(doc)
@@ -3291,7 +3315,8 @@ def main(argv: list[str] | None = None) -> int:
             print("  ⚠ " + x)
         if a.check_doc:
             # 清单新鲜度与判据结论**并列输出、合成一个 rc**（任一不过即红）
-            print(("PASS" if doc_ok else "FAIL") + f" CLI清单最新：{doc_path}")
+            print(("PASS" if doc_ok else "FAIL") + f" CLI清单最新：{doc_path}"
+                  + "（代理判据：同源生成，只保证文档==渲染）")
         print(f"==> {COMMAND} {j['verdict']}")
         return 0 if (ok and doc_ok) else 1
 

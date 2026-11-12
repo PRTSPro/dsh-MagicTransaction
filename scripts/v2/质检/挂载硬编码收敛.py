@@ -201,9 +201,16 @@ BASELINE: list[dict] = [
     {
         "file": "scripts/v2/质检/健康检查.py",
         "sha": "4b8658042874",
-        "lit": "<DRV>/A-data/ducklake/",
+        "lit": "<DRV>/A-data/ducklake/catalog.db",
         "kind": "path",
-        "note": ""
+        "note": "搜索针（顺着它数全仓硬编码），非挂载；字面量故意拆开避免自计数"
+    },
+    {
+        "file": "scripts/v2/质检/lake元数据体检.py",
+        "sha": "b5ef0b14d39b",
+        "lit": "<DRV>/A-data/ducklake_idx/data",
+        "kind": "path",
+        "note": "自检夹具（`_OLD_DRV=\"F:/\"` 假旧盘，验第 ③ 例），不是真实挂载"
     },
     {
         "file": "scripts/v2/质检/性能验收.py",
@@ -257,6 +264,167 @@ def docstring_nodes(tree: ast.AST) -> set[int]:
             if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
                     and isinstance(first.value.value, str)):
                 out.add(id(first.value))
+    return out
+
+
+def _const_str(node, env: dict | None = None) -> str | None:
+    """把**纯常量**表达式折叠成一个字面量（含同作用域的字面量变量）。
+
+    🔴 2026-11-12（`DEF-20261112-14` P2）：`LAKE_PATH_RE` 只认"盘符+路径**连写**"，
+    于是 `D, B = "E:", "/A-data/"; P = D + B + "ducklake_biz"` 这种**运行期拼接**
+    完整逃逸 —— 本判据的自检夹具自己就是那么写的（`:454`），所以它既抓不到真硬编码，
+    也永远发现不了自己漏了。
+
+    支持：str 常量 / `+` 拼接 / 无占位符或占位符都能解析的 f-string / **已绑定的名字**。
+    不支持（**不许猜**）：函数调用、属性、下标、跨作用域闭包、运行期读配置 ⇒ `None`。
+    """
+    env = env or {}
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _const_str(node.left, env)
+        right = _const_str(node.right, env)
+        return None if left is None or right is None else left + right
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for v in node.values:
+            if isinstance(v, ast.FormattedValue):
+                if v.format_spec is not None or v.conversion != -1:
+                    return None
+                inner = _const_str(v.value, env)
+                if inner is None:
+                    return None
+                parts.append(inner)
+                continue
+            got = _const_str(v, env)
+            if got is None:
+                return None
+            parts.append(got)
+        return "".join(parts)
+    return None
+
+
+#: 字面量绑定收敛的轮数（`P = D + B + X` 这类链只隔一两层；不做无界迭代）。
+_FOLD_ROUNDS = 4
+
+
+def _bind(target, value, env: dict) -> bool:
+    """把字面量绑定写进 `env`；返回是否有变化（供多轮收敛）。"""
+    changed = False
+    if isinstance(target, ast.Name):
+        s = _const_str(value, env)
+        if s is not None and env.get(target.id) != s:
+            env[target.id] = s
+            changed = True
+    elif (isinstance(target, (ast.Tuple, ast.List))
+          and isinstance(value, (ast.Tuple, ast.List))
+          and len(target.elts) == len(value.elts)):
+        for t, v in zip(target.elts, value.elts):
+            changed |= _bind(t, v, env)
+    return changed
+
+
+def _bind_scope(body, env: dict) -> None:
+    """收集**本作用域**的字面量绑定（只认 `Name = 纯常量` / 同长元组解包，多轮收敛）。
+
+    ⚠️ 只看作用域顶层的语句（不进 `if`/`try`/`for` 里的赋值）——保守：
+    宁可漏，也不许把"条件分支里才成立的值"当成常量。
+    """
+    for _ in range(_FOLD_ROUNDS):
+        changed = False
+        for st in body:
+            if isinstance(st, ast.Assign):
+                for t in st.targets:
+                    changed |= _bind(t, st.value, env)
+            elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                changed |= _bind(st.target, st.value, env)
+        if not changed:
+            return
+
+
+def _sites_in_expr(node, env: dict, out: list) -> None:
+    """表达式内找"折叠后含完整 lake 路径"的**最大**子表达式（命中即不再下钻）。
+
+    "命中即停"是为了避免同一处报两条（`"E:/A-data/ducklake_biz" + "/catalog.db"`
+    在旧实现里只报前缀那条；现在报完整的那条，更接近"人眼看到的硬编码"）。
+    """
+    if isinstance(node, (ast.Constant, ast.BinOp, ast.JoinedStr)):
+        folded = _const_str(node, env)
+        if folded is not None and LAKE_PATH_RE.search(folded):
+            out.append((node, folded))
+            return
+    for child in ast.iter_child_nodes(node):
+        _sites_in_expr(child, env, out)
+
+
+def _scan_scope(body, env: dict, out: list) -> None:
+    _bind_scope(body, env)
+    for st in body:
+        _scan_node(st, env, out)
+
+
+def _scan_node(node, env: dict, out: list) -> None:
+    """按**作用域**遍历：嵌套函数/类用**全新的 env**（它们的闭包/外层名字不传播）。
+
+    为什么不做跨作用域传播：自检第 ⑪ 例要求"判据源码扫自己必须 0 命中"，而它的夹具
+    正是用嵌套函数 `L()` 读外层 `D`/`B` 拼出来的；一旦传播，判据就会把自己判成站点，
+    于是"自计数守卫"退化成"把真站点也放过"。跨作用域的碎片在 `fragments` 里**显式可见**。
+    """
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        _scan_scope(node.body, {}, out)
+        for sub in list(node.decorator_list) + [node.args]:
+            _scan_node(sub, env, out)
+        if node.returns is not None:
+            _scan_node(node.returns, env, out)
+        return
+    if isinstance(node, ast.ClassDef):
+        _scan_scope(node.body, {}, out)
+        for sub in list(node.decorator_list) + list(node.bases) + [k.value for k in node.keywords]:
+            _scan_node(sub, env, out)
+        return
+    if isinstance(node, ast.Lambda):
+        _scan_node(node.args, env, out)
+        _scan_node(node.body, env, out)
+        return
+    if isinstance(node, ast.expr):
+        _sites_in_expr(node, env, out)
+        return
+    for child in ast.iter_child_nodes(node):
+        _scan_node(child, env, out)
+
+
+#: "路径碎片"：单独的**盘符+分隔符**（`E:/`）或单独的 **A-data 根**（`/A-data/`）——
+#: 单独看**不构成**完整 lake 路径，但一旦与 `ducklake_*` 在别处（跨作用域/运行期）拼起来
+#: 就是硬编码。判据不做跨作用域传播 ⇒ 这些位置必须**可见**（登记，不判红）。
+#: ⚠️ 只收"带分隔符"的形态：`"E:"` 当容器 tag 前缀（`x:`）、`"a-data"` 当字符串特征，
+#:    实测都是噪音（21 处里 15 处是这种），收进来只会把真站点淹掉。
+_FRAG_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]$")
+_FRAG_ROOT_RE = re.compile(r"^/?A-data/$", re.I)
+
+
+def path_fragments(root: Path = ROOT) -> list[dict]:
+    """盘符/根被拆成独立常量出现的位置（**静态判不出的显式登记**）。"""
+    out: list[dict] = []
+    for p in iter_py_files(root):
+        rel = p.relative_to(root).as_posix()
+        try:
+            src = p.read_text(encoding="utf-8-sig")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                tree = ast.parse(src)
+        except (SyntaxError, UnicodeDecodeError, OSError):
+            continue        # 解析失败由 scan() 判红，这里不重复报
+        docs = docstring_nodes(tree)
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    and id(node) not in docs
+                    and (_FRAG_DRIVE_RE.match(node.value.strip())
+                         or _FRAG_ROOT_RE.match(node.value.strip()))):
+                out.append({"file": rel, "line": getattr(node, "lineno", 0),
+                            "text": node.value.strip()[:20]})
+    out.sort(key=lambda s: (s["file"], s["line"]))
     return out
 
 
@@ -316,12 +484,16 @@ def scan(root: Path = ROOT) -> dict:
             continue
         lines = src.splitlines()
         docs = docstring_nodes(tree)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
-                continue
+        # 🔴 2026-11-12（`DEF-20261112-14` P2）按**作用域**折叠：常量 / `+` 拼接 /
+        #   可解析的 f-string / 同作用域字面量变量。旧实现直接 `ast.walk` 看 Constant
+        #   ⇒ `D, B = "E:", "/A-data/"; P = D + B + "ducklake_biz"` 这种**拼接写法**
+        #   完全逃逸（自检第 ⑫ 例就是它；修前实测 0 命中）。
+        cand: list = []
+        _scan_scope(tree.body, {}, cand)
+        for node, folded in cand:
             if id(node) in docs:            # docstring 里的讲解/表格不算站点
                 continue
-            found = LAKE_PATH_RE.findall(node.value)
+            found = LAKE_PATH_RE.findall(folded)
             if not found:
                 continue
             ln = getattr(node, "lineno", 0)
@@ -333,12 +505,12 @@ def scan(root: Path = ROOT) -> dict:
             #    但"同一常量内任何一行被改写"会 ⇒ 必须重新签字。
             span = lines[ln - 1:endln] if 0 < ln <= len(lines) else []
             nline = norm(" ".join(span))
-            is_attach = any(m in node.value.upper() for m in
+            is_attach = any(m in folded.upper() for m in
                             (m.upper() for m in ATTACH_MARKERS))
             for lit in sorted(set(found)):
                 # 命中字面量的完整路径（用于人读与漂移识别）；**存掩码形态** `<DRV>/A-data/...`
                 m = re.search(r"[A-Za-z]:[\\/]A-data[\\/]" + re.escape(lit) + r"[\\/][^\s'\"]*",
-                              node.value, re.I)
+                              folded, re.I)
                 sites.append({
                     "file": rel, "line": ln, "end_line": endln, "sha": sha12(nline),
                     "lit": mask((m.group(0) if m else lit).replace("\\", "/")),
@@ -347,7 +519,9 @@ def scan(root: Path = ROOT) -> dict:
                 })
     sites.sort(key=lambda s: (s["file"], s["line"], s["lit"]))
     return {"sites": sites, "parse_fail": parse_fail, "missing_roots": missing, "files": files,
-            "skipped": skipped_py(root)}
+            "skipped": skipped_py(root),
+            # 静态判不出的显式登记（盘符/根被拆成独立常量，跨作用域或运行期才拼起来）
+            "fragments": path_fragments(root)}
 
 
 # ---------------------------------------------------------------- 判定
@@ -416,6 +590,13 @@ def render(res: dict, j: dict, verdict: str, fails, warns) -> str:
          f" · 白名单 {len(BASELINE)} 条 · 解析失败 {len(res['parse_fail'])}",
          f"  跳过（非在役：判据/测试夹具、构建产物）：{res.get('skipped') or '无'}",
          f"  判定：已登记 {len(j['known'])} · 新增 {len(j['new'])} · 条目消失 {len(j['gone'])}"]
+    _frg = res.get("fragments") or []
+    if _frg:
+        L.append(f"  · 静态判不出 {len(_frg)} 处（盘符/根被拆成独立常量 —— 只做登记，不做跨作用域传播）：")
+        for f in _frg[:15]:
+            L.append(f"      {f['file']}:{f['line']}  {f['text']!r}")
+        if len(_frg) > 15:
+            L.append(f"      … 其余 {len(_frg) - 15} 处见 --json 的 data.fragments")
     if j["new"]:
         L.append("  ✗ 新增（= 绕过统一挂载层；新代码请用 `from lakedb import lake_attach`）：")
         for s in j["new"]:
@@ -588,6 +769,41 @@ def _self_test() -> int:
             f"自命中 {len(self_sites)} 处：{[ (s['line'], s['lit']) for s in self_sites][:5]}")
         dst.unlink()
 
+        # ⑫ **拼接写法**（本单 P2 的病灶）：盘符与根拆成两个常量、同作用域 `+` 拼起来。
+        #    `LAKE_PATH_RE` 只认"盘符+路径**连写**"⇒ 修前实测 0 命中（假绿）。
+        with tempfile.TemporaryDirectory() as t2:
+            r2 = Path(t2)
+            (r2 / "scripts" / "v2" / "落地").mkdir(parents=True)
+            (r2 / "apps" / "strategy").mkdir(parents=True)
+            (r2 / "scripts" / "v2" / "落地" / "拼接.py").write_text(
+                'D, B = "E:", "/A-data/"\n'
+                'P = D + B + "ducklake_biz"\n'
+                'P2 = P + "/catalog.db"\n'
+                'con.execute(P2)\n',
+                encoding="utf-8")
+            r2s = scan(r2)
+            hits = [(s["line"], s["lit"]) for s in r2s["sites"]]
+            chk("⑫ 拼接写法（盘符/根拆成常量 + `+`）必须命中", bool(hits),
+                f"命中 {hits}")
+
+        # ⑬ **跨作用域闭包**：`L()` 在嵌套函数里读外层 `D`/`B` ⇒ 判据**不假装扫到**
+        #    （否则自检 ⑪ 的"自计数守卫"会失效），但必须把碎片**显式登记**为静态判不出。
+        with tempfile.TemporaryDirectory() as t3:
+            r3 = Path(t3)
+            (r3 / "scripts" / "v2" / "落地").mkdir(parents=True)
+            (r3 / "apps" / "strategy").mkdir(parents=True)
+            (r3 / "scripts" / "v2" / "落地" / "闭包.py").write_text(
+                'D, B = "E:", "/A-data/"\n'
+                'def L(lake=""):\n'
+                '    return D + B + ("ducklake" + lake)\n'
+                'con.execute("ATTACH " + L("biz"))\n',
+                encoding="utf-8")
+            r3s = scan(r3)
+            frags = [(f["line"], f["text"]) for f in r3s["fragments"]]
+            chk("⑬ 跨作用域闭包 ⇒ 不假装扫到、但碎片必须登记为静态判不出",
+                (not r3s["sites"]) and len(r3s["fragments"]) >= 1,
+                f"sites={len(r3s['sites'])} fragments={frags}")
+
     ok = 0
     print(f"【{COMMAND} 自检】临时目录里造副本真跑，{len(checks)} 例")
     for name, passed, detail in checks:
@@ -602,7 +818,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=COMMAND)
     ap.add_argument("--json", action="store_true", help="envelope schema=1")
     ap.add_argument("--check", action="store_true", help="只打结论（门禁用）")
-    ap.add_argument("--self-test", action="store_true", help="判据自证（11 例负例）")
+    ap.add_argument("--self-test", action="store_true", help="判据自证（13 例负例）")
     ap.add_argument("--dump-whitelist", action="store_true", help="打印 BASELINE 文本（机械重铸）")
     ap.add_argument("--root", default=str(ROOT), help="扫描根（演练/自检用）")
     a = ap.parse_args(argv)
@@ -635,13 +851,22 @@ def main(argv=None) -> int:
             "rewritten": [s for s in j["new"] if s.get("diag")],
             "gone": j["gone"], "parse_fail": res["parse_fail"],
             "missing_roots": res["missing_roots"], "fails": fails, "warns": warns,
+            "fragments": res.get("fragments") or [],
+            # `DEF-20261112-14` ⑤：本判据是**静态**判据 —— 它证明的是"源码里没有可见的
+            # 字面量硬编码路径"，不是"运行时一定不拼出硬编码路径"（跨作用域/运行期构造
+            # 判不出，只登记在 fragments）。保留 ⇒ 必须机器可查地打标。
+            "proxy": True,
+            "proxy_reason": "静态扫描：跨作用域闭包/运行期构造的路径判不出（见 fragments）；"
+                            "只保证「可见字面量（含同作用域常量拼接）里没有硬编码」",
         }}))
         return 0 if ok else 1
 
     if a.check:
         print(f"{verdict} {COMMAND}: 站点 {len(res['sites'])} / 白名单 {len(BASELINE)}"
               f" · 新增 {len(j['new'])} · 消失 {len(j['gone'])}"
-              f" · 解析失败 {len(res['parse_fail'])}")
+              f" · 解析失败 {len(res['parse_fail'])}"
+              f" · 静态判不出 {len(res.get('fragments') or [])}"
+              f" · 代理判据（静态扫描：跨作用域拼接判不出）")
         for x in fails:
             print("  ✗ " + x)
         return 0 if ok else 1

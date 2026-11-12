@@ -756,6 +756,90 @@ def cover_hit(domain: str, day: str, ident: str, rule: dict,
     return None
 
 
+#: RW-4 报表里 `repaired` 明细的上限（**超出必须显式标 `repaired_truncated`**）。
+#: 🔴 2026-11-12（`DEF-20261112-07` ② / `-14`）：旧实现硬截 `stale[:20]` 且**不标注** ⇒
+#:   本轮读数 `repaired_n=62` 而列表 40 行，人/Agent 照报表核对会漏掉 11 个日期。
+#:   上限保留是体量考虑，**不许**再让"读数与列表"自相矛盾。
+REPAIRED_LIST_MAX = 500
+
+
+def rule_idents_of_day(con, rule: dict, day: str) -> list:
+    """该规则在 `day` 这一天**期望出现在原始层的自然键**：`[(ident, alts), ...]`。
+
+    🔴 **单一实现**（2026-11-12，`DEF-20261112-14` P1 / `DEF-20261112-07` ①）：
+    `check_rw1` 的细判与 `ledger_stale` 的「缺口补上了吗」都从**这里**取期望集合。
+    两条判据各写一份就是"报的是一批、删的是另一批"的温床（同族缺陷本仓已复发过）。
+
+    取不到（lake 该日没有行 / 模板缺占位符 / 查询失败）⇒ 返回 `[]`；调用方必须把它当
+    **"无法证明已修复"**（fail-closed），**不许**当成"没有缺口"。
+    """
+    tmpl = rule.get("ident_lag") or ""
+    if "{" not in tmpl:
+        return []
+    id_col = rule.get("id_col") or "symbol"
+    id_cols = list(rule.get("id_cols") or ([id_col] if id_col else []))
+    kvs: list[dict] = []
+    if len(id_cols) > 1:
+        try:
+            rows = lake_pairs_of_day(con, rule["key"], rule["table"],
+                                     rule.get("date_col", ""), day, id_cols)
+        except Exception:                                   # noqa: BLE001
+            rows = []
+        for tup in rows:
+            kv = dict(zip(id_cols, tup))
+            kv.setdefault("ann_date", day)
+            kv.setdefault("pub_date", day)
+            kv.setdefault("date", day)
+            kvs.append(kv)
+    else:
+        try:
+            ids = lake_idents_of_day(con, rule["key"], rule["table"],
+                                     rule.get("date_col", ""), day, id_col)
+        except Exception:                                   # noqa: BLE001
+            ids = []
+        kvs = [{id_col: i, "ann_date": day, "pub_date": day, "date": day} for i in ids]
+    out: list = []
+    for kv in kvs:
+        try:
+            out.append((tmpl.format(**kv), _alts_of(rule, kv)))
+        except (KeyError, IndexError):
+            continue
+    return out
+
+
+def ident_present(domain: str, day: str, ident: str, rule: dict,
+                  alts=()) -> dict:
+    """**该自然键在这一天有没有源字节** —— 与 RW-1 细判**逐字同源**的四条路。
+
+    返回 `{"hit": bool, "via": "wildcard"|"has"|"alt"|"cover"|"", "cover": dict|None}`。
+
+    为什么抽出来（2026-11-12，`DEF-20261112-14` P1）：RW-4 的「缺口补上了吗」必须用
+    **与 RW-1 相同的取证**。旧实现用"域级任意 `.gz`"，于是
+    「RW-1 说某日缺 funding 字节」与「RW-4 说该日已修复」可以**同时成立**
+    （同域不同族的 `crypto.kline` 文件替它通过）。
+    """
+    if "*" in ident:
+        pref = ident.split("*")[0]
+        dd = RAW.RAW_ROOT / domain / day
+        hit = bool(dd.exists()) and any(
+            f.name.startswith(pref) and f.name.endswith(".gz") for f in dd.iterdir())
+        if hit:
+            return {"hit": True, "via": "wildcard", "cover": None}
+    else:
+        if RAW.has(domain, day, ident):
+            return {"hit": True, "via": "has", "cover": None}
+        # `ident_alts`：同一份数据事实的另一种归档形态（静态站 CSV / 退市标的月档 ZIP）
+        for a in (alts or ()):
+            if a and a != ident and RAW.has(domain, day, a):
+                return {"hit": True, "via": "alt", "cover": None}
+    # 当日目录没有 ⇒ 只有「能从字节/元数据证明覆盖这一天」才算命中（无证不算）
+    ch = (cover_hit(domain, day, ident, rule, alt_idents=alts)
+          if rule.get("cover_semantics") else None)
+    if ch:
+        return {"hit": True, "via": "cover", "cover": ch}
+    return {"hit": False, "via": "", "cover": None}
+
+
 def _has_prefix(domain: str, day: str, pref: str) -> bool:
     return any(n.startswith(pref) for n in dir_names(domain, day))
 
@@ -855,8 +939,6 @@ def check_rw1(con, ledger: dict) -> dict:
         covered_elsewhere: list[dict] = []
         ev_counts: dict = {}          # 取证方式 → 条数（**全量计数**，不受"例最多 50 条"限制）
         n_covered_period = 0          # 其中命中目录是**期日**（整年/整月落地目录）的条数
-        id_col = r.get("id_col", "symbol")
-        id_cols = list(r.get("id_cols") or ([id_col] if id_col else []))
         detail_days: list[str] = []
         n_ids_checked = 0
         alt_hits = 0                  # 靠"另一种归档形态"（ident_alts）命中的条数
@@ -865,71 +947,31 @@ def check_rw1(con, ledger: dict) -> dict:
             detail_days = [d for d in want_days if d in have and d not in accepted]
             truncated = len(detail_days) > DETAIL_DAY_LIMIT
             for d in detail_days[:DETAIL_DAY_LIMIT]:
-                if len(id_cols) > 1:
-                    try:
-                        rows = lake_pairs_of_day(con, key, r["table"],
-                                                 r.get("date_col", ""), d, id_cols)
-                    except Exception:  # noqa: BLE001
-                        rows = []
-                    idents = []
-                    for tup in rows:
-                        kv = dict(zip(id_cols, tup))
-                        kv.setdefault("ann_date", d)
-                        kv.setdefault("pub_date", d)
-                        kv.setdefault("date", d)
-                        try:
-                            idents.append((r["ident_lag"].format(**kv),
-                                           _alts_of(r, kv)))
-                        except (KeyError, IndexError):
-                            continue
-                else:
-                    try:
-                        ids = lake_idents_of_day(con, key, r["table"],
-                                                 r.get("date_col", ""), d, id_col)
-                    except Exception:  # noqa: BLE001
-                        ids = []
-                    _kvs = [{id_col: i, "ann_date": d, "pub_date": d, "date": d} for i in ids]
-                    idents = [(r["ident_lag"].format(**kv), _alts_of(r, kv)) for kv in _kvs]
+                # 🔴 期望自然键**只从 `rule_idents_of_day` 取**（2026-11-12，DEF-20261112-14 P1）：
+                #    这一段与 RW-4「账本里的缺口补上了吗」必须同源，否则会同时出现
+                #    「RW-1 说缺 funding 字节」与「RW-4 说该日已修复」（同域另一族替它通过）。
+                idents = rule_idents_of_day(con, r, d)
                 n_ids_checked += len(idents)
                 for ident, alts in idents:
-                    if "*" in ident:
-                        pref = ident.split("*")[0]
-                        dd = RAW.RAW_ROOT / domain / d
-                        hit = any(f.name.startswith(pref) and f.name.endswith(".gz")
-                                  for f in dd.iterdir()) if dd.exists() else False
-                    else:
-                        hit = RAW.has(domain, d, ident)
-                        # 🔴 2026-10-20：**同一份数据事实的另一种归档形态**也算命中
-                        #    （`ident_alts` = 静态站 vision 的 `.klines.<IV>.csv`）。
-                        #    起因：生产侧用静态站把 1.58 亿行灌进库，原始层里落的是 **CSV**，
-                        #    而判据只认 API 那份 JSON 的 ident ⇒ 实测 60 个 (日×标识) 被判"缺原始层"
-                        #    （2026-10-17/18 的 5m，例 0GUSDT/ASTERUSDT/币安人生USDT —— 文件就在
-                        #    当日目录里，只是名字带 `.csv`）。这不是放宽：**当日目录里有源字节**
-                        #    才是这条判据的本意；字节格式不是。
-                        if not hit:
-                            for _a in alts:
-                                if _a and _a != ident and RAW.has(domain, d, _a):
-                                    hit = True
-                                    alt_hits += 1
-                                    break
-                    if hit:
-                        continue
-                    # 覆盖语义（老板拍板 (d)）：当日目录没有 ⇒ 找"覆盖这一天"的邻日/**期日**响应，
-                    # 且**必须从字节/meta 取证**（`cover_hit` 无证不算命中）。
-                    ch = (cover_hit(domain, d, ident, r, alt_idents=alts)
-                          if r.get("cover_semantics") else None)
-                    if ch:
-                        ev_counts[ch["evidence"]] = ev_counts.get(ch["evidence"], 0) + 1
-                        if ch.get("scope") == "period":
-                            n_covered_period += 1
-                        if len(covered_elsewhere) < 50:
-                            covered_elsewhere.append({
-                                "date": d, "ident": ident, "bytes_in": ch["dir"],
-                                "file": ch["ident"], "cover": ch["cover"],
-                                "evidence": ch["evidence"], "scope": ch.get("scope")})
-                        else:
-                            covered_elsewhere.append({"date": d, "ident": ident,
-                                                      "bytes_in": ch["dir"]})
+                    # 取证也同源（`ident_present`）：wildcard / 当日文件 / 别名形态 / 邻日期日覆盖。
+                    # 反面样本：旧实现里这一段与 `ledger_stale` 各写一份，口径漂移后互不认账。
+                    got = ident_present(domain, d, ident, r, alts)
+                    if got["via"] == "alt":
+                        alt_hits += 1
+                    if got["hit"]:
+                        ch = got.get("cover")
+                        if ch:
+                            ev_counts[ch["evidence"]] = ev_counts.get(ch["evidence"], 0) + 1
+                            if ch.get("scope") == "period":
+                                n_covered_period += 1
+                            if len(covered_elsewhere) < 50:
+                                covered_elsewhere.append({
+                                    "date": d, "ident": ident, "bytes_in": ch["dir"],
+                                    "file": ch["ident"], "cover": ch["cover"],
+                                    "evidence": ch["evidence"], "scope": ch.get("scope")})
+                            else:
+                                covered_elsewhere.append({"date": d, "ident": ident,
+                                                          "bytes_in": ch["dir"]})
                         continue
                     detail_missing.append({"date": d, "ident": ident})
 
@@ -1404,21 +1446,95 @@ def board_pair_check(con, day: str | None = None) -> dict:
     return {"skipped": f"原始层与 lake 找不到两边都有数据的同一天（原始层最近 {cand[0]}）"}
 
 
-def ledger_stale(ledger: dict) -> dict:
+def _repaired_days(name: str, rule: dict | None, dom: str, acc: list, con,
+                   stats: dict | None = None) -> list:
+    """账本里这些「已接受」的日期中，**哪几天现在真能证明补上了**。
+
+    🔴 **单一判定**（2026-11-12，`DEF-20261112-07` ①② + `DEF-20261112-14` P1）：
+    `ledger_stale`（只报）与 `prune_ledger`（真删）都调**这一个函数**。旧实现把同一段
+    条件抄了两份 —— 改一份就变成"报的是一批、删的是另一批"。
+
+    族级直判（规则带 `ident_lag` 占位符）：
+        lake 该日的**期望自然键** → 逐个 `ident_present`（与 RW-1 细判同一取证）
+        → **全部有据**才算修复。取不到期望集合（lake 无行 / 查询失败 / 无连接）
+        ⇒ 记 `unverifiable`，**不算修复**（fail-closed）。
+    日级（`ident_lag` 无占位符，如 `fut.contract`，或孤儿规则）：只能判"该日目录有文件"，
+        保留为**代理判据**并记入 `proxy_rules`（判读行会打「代理判据」）。
+    """
+    if stats is None:
+        stats = {}
+    stats.setdefault("unverifiable", [])
+    stats.setdefault("proxy_rules", [])
+    stats.setdefault("checked_days", 0)
+    stats.setdefault("dir_missing", 0)
+    stats.setdefault("via", {})
+    tmpl = (rule or {}).get("ident_lag") or ""
+    if not (rule and "{" in tmpl):
+        # 无规则（孤儿）/ 无占位符（日级）⇒ 只能看目录有没有文件（代理口径，显式登记）
+        if name not in stats["proxy_rules"]:
+            stats["proxy_rules"].append(name)
+        out = []
+        for d in acc:
+            dd = RAW.RAW_ROOT / dom / d
+            if dd.exists() and any(f.name.endswith(".gz")
+                                   and not f.name.endswith(".gz.patched")
+                                   for f in dd.iterdir()):
+                out.append(d)
+        return out
+    out = []
+    for d in acc:
+        dd = RAW.RAW_ROOT / dom / d
+        if not dd.exists():
+            stats["dir_missing"] += 1
+            continue
+        stats["checked_days"] += 1
+        if con is None:
+            stats["unverifiable"].append({"rule": name, "date": d, "why": "no_lake_con"})
+            continue
+        want = rule_idents_of_day(con, rule, d)
+        if not want:
+            stats["unverifiable"].append({"rule": name, "date": d, "why": "lake_no_idents"})
+            continue
+        miss: list = []
+        vias: dict = {}
+        for ident, alts in want:
+            got = ident_present(dom, d, ident, rule, alts)
+            if got["hit"]:
+                vias[got["via"]] = vias.get(got["via"], 0) + 1
+            else:
+                miss.append(ident)
+        if miss:
+            continue
+        for k, c in vias.items():
+            stats["via"][k] = stats["via"].get(k, 0) + c
+        out.append(d)
+    return out
+
+
+def ledger_stale(ledger: dict, con=None) -> dict:
     """**已接受缺口的陈旧条目**（B-03）：该缺口现在已经不需要了，条目却还在替它遮掩。
 
-    "已修复"的判据（只读、可复算）：账本里登记的那一天，**原始层目录现在已有正式文件**
-    ⇒ 补拉（或某次日更）已经把缺口填上了 ⇒ 条目必须摘除。留着它的静态危害是**再基准化**：
+    "已修复"的判据（只读、可复算）：账本里登记的那一天，**原始层现在已有该规则自己那族
+    的自然键文件**（或能证明覆盖它的邻日/期日字节）⇒ 补拉（或某次日更）已经把缺口填上了
+    ⇒ 条目必须摘除。留着它的静态危害是**再基准化**：
     账本与 `init_date` 由 `--init-ledger` 一次性写入，只要有人重跑它、或把某条规则的
     `lake_since` 从 `@INIT` 换成更早的硬起点，这批条目立刻变成"已接受"豁免 ⇒
     **整段缺口静默消失，而判据还显示 RW-1 全绿**。
+
+    🔴 2026-11-12（`DEF-20261112-07` ①）：判定从"该域目录里有任意 `.gz`"改成
+    **按规则族逐标识比对**。旧口径下 `crypto.kline` 的文件能让 `crypto.funding` 的条目
+    判成"已修复"，`--prune-ledger` 随即把它**永久删掉** —— 假绿直接变成不可逆的数据丢失。
+    必须传 `con`（lake 连接）；没有它的时候族级条目进 `unverifiable`，**不判修复**。
 
     还检查**孤儿条目**（规则名已不在 `RULES` 里，改名/退役后残留），同样是遮掩源。
 
     ⚠️ 只报 WARN **不自动删**：`--prune-ledger` 才真摘（显式、留痕），因为"判据自己改状态"
     会让下一次跑看不出"这里刚刚变过"。
     """
-    out: dict = {"total": 0, "repaired": [], "repaired_n": 0, "orphan": [], "by_rule": {}}
+    out: dict = {"total": 0, "repaired": [], "repaired_n": 0, "repaired_shown": 0,
+                 "repaired_truncated": False, "orphan": [], "by_rule": {},
+                 "unverifiable": [], "unverifiable_n": 0, "proxy_rules": [],
+                 "checked_days": 0, "dir_missing": 0, "via": {}}
     known = {r["name"] for r in RULES.RULES}
     for name, v in (ledger.get("rules") or {}).items():
         acc = [str(x) for x in (v or {}).get("accepted", []) if x]
@@ -1427,44 +1543,60 @@ def ledger_stale(ledger: dict) -> dict:
         out["total"] += len(acc)
         rule = next((r for r in RULES.RULES if r["name"] == name), None)
         dom = (rule or {}).get("domain") or name.split(".")[0]
-        stale = []
-        for d in acc:
-            dd = RAW.RAW_ROOT / dom / d
-            if dd.exists() and any(f.name.endswith(".gz")
-                                   and not f.name.endswith(".gz.patched")
-                                   for f in dd.iterdir()):
-                stale.append(d)
-        if stale:
-            out["by_rule"][name] = len(stale)
-            out["repaired_n"] += len(stale)
-            out["repaired"].extend({"rule": name, "date": d} for d in stale[:20])
+        stats = {"unverifiable": out["unverifiable"],
+                 "proxy_rules": out["proxy_rules"],
+                 "checked_days": out["checked_days"],
+                 "dir_missing": out["dir_missing"],
+                 "via": out["via"]}
+        days = _repaired_days(name, rule, dom, acc, con, stats)
+        out["checked_days"] = stats["checked_days"]
+        out["dir_missing"] = stats["dir_missing"]
+        if days:
+            out["by_rule"][name] = len(days)
+            out["repaired_n"] += len(days)
+            out["repaired"].extend({"rule": name, "date": d} for d in days)
         if name not in known:
             out["orphan"].append(name)
+    out["unverifiable_n"] = len(out["unverifiable"])
+    # 🔴 `DEF-20261112-07` ②：明细上限必须**显式标注**。旧实现硬截 20 条却不标，
+    #    报表里 `repaired_n=62` 而列表只有 20 行 ⇒ 照报表核对必然漏掉。
+    if len(out["repaired"]) > REPAIRED_LIST_MAX:
+        out["repaired"] = out["repaired"][:REPAIRED_LIST_MAX]
+        out["repaired_truncated"] = True
+    out["repaired_shown"] = len(out["repaired"])
+    # `DEF-20261112-14` ⑤：保留的代理判据必须**机器可查**地打标（`proxy=true`），
+    # 判读行也会打「代理判据」；没有负例的代理判据不许进 GATES。
+    out["proxy"] = bool(out["proxy_rules"])
+    out["proxy_reason"] = (
+        "部分规则族 `ident_lag` 无占位符 ⇒ 只能判「该日目录有任意 .gz」，"
+        "不是该族自己的自然键字节" if out["proxy_rules"] else "")
     return out
 
 
-def prune_ledger(ledger: dict) -> dict:
-    """把**已修复**的陈旧条目从账本摘除（`--prune-ledger` 专用；只删"该日已有文件"的）。
+def prune_ledger(ledger: dict, con=None) -> dict:
+    """把**已修复**的陈旧条目从账本摘除（`--prune-ledger` 专用）。
 
-    ⚠️ 判定与 `ledger_stale` 逐字同源（同一条件），避免"报的是一批、删的是另一批"。
+    ⚠️ 判定与 `ledger_stale` **同源**（都调 `_repaired_days`），避免"报的是一批、
+    删的是另一批"。
+
+    🔴 `con is None` ⇒ **拒绝执行**（fail-closed）：族级判定必须查 lake 的期望自然键。
+    没有连接就只剩"该域有任意 `.gz`"，正是 `DEF-20261112-07` 的根因。摘账本是**破坏性**
+    操作（`accepted` 删了不会自己回来），宁可一条不摘，也不许按代理口径猜。
     """
+    if con is None:
+        return {"error": "prune-ledger 需要 lake 连接（族级判定）：拒绝按「该域有任意 .gz」的代理口径摘账本",
+                "removed": {}, "removed_n": 0, "by_rule": {}}
     gone: dict[str, list[str]] = {}
     for name, v in (ledger.get("rules") or {}).items():
         acc = [str(x) for x in (v or {}).get("accepted", []) if x]
         rule = next((r for r in RULES.RULES if r["name"] == name), None)
         dom = (rule or {}).get("domain") or name.split(".")[0]
-        keep = []
-        for d in acc:
-            dd = RAW.RAW_ROOT / dom / d
-            ok = (dd.exists() and any(f.name.endswith(".gz")
-                                      and not f.name.endswith(".gz.patched")
-                                      for f in dd.iterdir()))
-            if ok:
-                gone.setdefault(name, []).append(d)
-            else:
-                keep.append(d)
+        days = set(_repaired_days(name, rule, dom, acc, con))
+        keep = [d for d in acc if d not in days]
+        gone[name] = [d for d in acc if d in days]
         v["accepted"] = keep
         v["n"] = len(keep)
+    gone = {k: v for k, v in gone.items() if v}
     return {"removed": gone, "removed_n": sum(len(v) for v in gone.values()),
             "by_rule": {k: len(v) for k, v in gone.items()}}
 
@@ -1685,18 +1817,85 @@ def _self_test() -> int:
                   "OK" if same else "FAIL（TIMESTAMP 会带出时间部分 ⇒ 判据空转）")
             ok &= same
 
-            # ⑧ 缺口账本**陈旧条目**（B-03）必被点出：登记的日子现在已有文件 ⇒ WARN 计数 > 0
-            #    负例化身：把 `ledger_stale` 摘掉/改成恒 0 ⇒ 本项 FAIL；反之"没补的日子"
-            #    必须**不**被点出（否则成了"见条目就报"的噪声源，第一半就是在钉这个）。
-            _led = {"rules": {"crypto.kline": {"accepted": ["2026-01-05"], "n": 1}}}
-            st0 = _me.ledger_stale(_led)
-            RAW.write("crypto", "2026-01-05", "AAA.klines", b'[["x"]]')
-            st1 = _me.ledger_stale(_led)
-            pr = _me.prune_ledger({"rules": {"crypto.kline": {"accepted": ["2026-01-05"], "n": 1}}})
-            good8 = (st0["repaired_n"] == 0 and st1["repaired_n"] == 1 and pr["removed_n"] == 1)
-            print(f"  ⑧ 账本陈旧条目：补前 {st0['repaired_n']} / 补后 {st1['repaired_n']}"
-                  f" / 可摘除 {pr['removed_n']}：", "OK" if good8 else "FAIL")
-            ok &= bool(good8)
+            # ⑧ 缺口账本**陈旧条目**（B-03 + `DEF-20261112-07`/`-14` P1）：判定必须**按规则族
+            #    逐标识**，不许再"该域目录里有任意 `.gz`"就算修复。六组一起钉：
+            #      ⑧a 只有 kline 族文件 ⇒ funding 的条目**不许**判"已修复"（旧口径判成已修复）；
+            #      ⑧b 反向：只有 funding 文件 ⇒ kline 条目**不许**判已修复；
+            #      ⑧c 两族都齐 ⇒ 判已修复、`prune_ledger` **只摘这一天**（其余留）；
+            #      ⑧d 没有 lake 连接 ⇒ `prune_ledger` **拒绝执行**（摘账本不可回滚，fail-closed）；
+            #      ⑧e 明细超上限 ⇒ `repaired_n` 保留全量 + `repaired_truncated=true`（不再自相矛盾）；
+            #      ⑧f 无 `ident_lag` 占位的规则只能走**代理判据** ⇒ 记入 `proxy_rules`（proxy=true）。
+            real_ids2, real_pairs2 = _me.lake_idents_of_day, _me.lake_pairs_of_day
+            saved_max = _me.REPAIRED_LIST_MAX
+            try:
+                dA, dB, dC = "2026-01-06", "2026-01-07", "2026-01-08"
+                _fak = {dA: ["AAA"], dB: ["AAA"], dC: ["AAA"]}
+                _me.lake_idents_of_day = (
+                    lambda con, key, table, date_col, day, id_col: list(_fak.get(day, [])))
+                _me.lake_pairs_of_day = (
+                    lambda con, key, table, date_col, day, cols: [(s, "9900")
+                                                                  for s in _fak.get(day, [])])
+                _kl = "{symbol}.klines.{freq}".format(symbol="AAA", freq="9900")
+                RAW.write("crypto", dA, _kl, b'[["x"]]')          # 只有 kline 族
+                RAW.write("crypto", dB, "AAA.funding", b'[["x"]]')  # 只有 funding 族
+                RAW.write("crypto", dC, _kl, b'[["x"]]')          # 两族都齐
+                RAW.write("crypto", dC, "AAA.funding", b'[["x"]]')
+                _me._DIR_CACHE.clear()
+                _me._COVER_CACHE.clear()
+                _me._RAWDAYS_CACHE.clear()
+                _rules8 = {"rules": {"crypto.kline": {"accepted": [dA, dB, dC], "n": 3},
+                                     "crypto.funding": {"accepted": [dA, dB, dC], "n": 3},
+                                     "fut.contract": {"accepted": ["2026-01-09"], "n": 1}}}
+                st8 = _me.ledger_stale(_rules8, _FakeCon())
+                _rep = {(x["rule"], x["date"]) for x in st8["repaired"]}
+                g_a = ("crypto.funding", dA) not in _rep
+                g_b = ("crypto.kline", dB) not in _rep
+                g_c = {("crypto.kline", dC), ("crypto.funding", dC)} <= _rep
+                g_f = st8.get("proxy_rules") == ["fut.contract"]
+                print(f"  ⑧a 只有 kline 文件时 funding 不算修复（repaired={sorted(_rep)}"
+                      f"；checked={st8.get('checked_days')} dir_missing={st8.get('dir_missing')}"
+                      f" unver={st8.get('unverifiable_n')} by_rule={st8.get('by_rule')}）：",
+                      "OK" if g_a else "FAIL（退回域级任意 .gz 口径就会变绿）")
+                print("  ⑧b 反向（只有 funding 文件时 kline 不算修复）：",
+                      "OK" if g_b else "FAIL")
+                print("  ⑧c 两族都齐才判修复：", "OK" if g_c else "FAIL")
+                print("  ⑧f 无占位符规则标记为代理判据：", "OK" if g_f else "FAIL")
+                ok &= bool(g_a and g_b and g_c and g_f)
+                pr8 = _me.prune_ledger({"rules": {"crypto.kline": {"accepted": [dA, dB, dC], "n": 3},
+                                                  "crypto.funding": {"accepted": [dA, dB, dC], "n": 3}}},
+                                       _FakeCon())
+                g_8c = (pr8["removed_n"] == 4
+                        and pr8["removed"].get("crypto.kline") == [dA, dC]
+                        and pr8["removed"].get("crypto.funding") == [dB, dC])
+                print(f"  ⑧c' 只摘各自族真补齐的天（{pr8['removed']}）：",
+                      "OK" if g_8c else "FAIL")
+                ok &= bool(g_8c)
+                # ⑧d 无连接 ⇒ 拒绝摘（fail-closed）；账本一个字节都不许变
+                _led_nc = {"rules": {"crypto.funding": {"accepted": [dA], "n": 1}}}
+                pr_nc = _me.prune_ledger(_led_nc, None)
+                g_d = (bool(pr_nc.get("error")) and pr_nc["removed_n"] == 0
+                       and _led_nc["rules"]["crypto.funding"]["accepted"] == [dA])
+                print("  ⑧d 无 lake 连接时拒绝摘账本：", "OK" if g_d else "FAIL")
+                ok &= bool(g_d)
+                # ⑧e 明细上限：`repaired_n` 报全量，列表截断必须**显式标注**
+                _fak.update({"2026-01-10": ["AAA"], "2026-01-11": ["AAA"],
+                             "2026-01-12": ["AAA"]})
+                for _d in ("2026-01-10", "2026-01-11", "2026-01-12"):
+                    RAW.write("crypto", _d, "AAA.funding", b'[["x"]]')
+                _me._DIR_CACHE.clear(); _me._COVER_CACHE.clear()
+                _me.REPAIRED_LIST_MAX = 2
+                st_e = _me.ledger_stale({"rules": {"crypto.funding": {
+                    "accepted": ["2026-01-10", "2026-01-11", "2026-01-12"], "n": 3}}}, _FakeCon())
+                g_e = (st_e["repaired_n"] == 3 and len(st_e["repaired"]) == 2
+                       and st_e["repaired_truncated"] is True)
+                print(f"  ⑧e 截断时显式标注（n={st_e['repaired_n']} / "
+                      f"shown={len(st_e['repaired'])} / truncated={st_e['repaired_truncated']}）：",
+                      "OK" if g_e else "FAIL")
+                ok &= bool(g_e)
+            finally:
+                _me.lake_idents_of_day = real_ids2
+                _me.lake_pairs_of_day = real_pairs2
+                _me.REPAIRED_LIST_MAX = saved_max
 
             # ⑨ **etf 逐日判据**（RW-1c）必须能红：**全合成**（临时 fact 目录 + 临时 raw 根，
             #    不碰真事实层、不联网）。负例化身：把 `etf_check` 摘掉/让它恒 0 ⇒ 本项 FAIL。
@@ -2151,7 +2350,10 @@ def main(argv: list[str]) -> int:
             if _ONLY_RULE not in names:
                 print(f"✗ 未知规则 {_ONLY_RULE!r}；可用：{sorted(names)}")
                 return 2
-            print(f"（窄化：只跑规则 {_ONLY_RULE}；RW-2/RW-3/gpcw 跳过）")
+            # 🔴 2026-11-12（`DEF-20261112-08`）：横幅**必须走 stderr** —— 原来无条件 print 到
+            #    stdout ⇒ `--only X --json` 的第一行是中文、第二行才是 envelope，
+            #    `json.loads(stdout)` 当场 JSONDecodeError。人读照样看得见（stderr 也上屏）。
+            print(f"（窄化：只跑规则 {_ONLY_RULE}；RW-2/RW-3/gpcw 跳过）", file=sys.stderr)
 
     ledger = load_ledger()
     con = duckdb.connect()
@@ -2187,14 +2389,17 @@ def main(argv: list[str]) -> int:
         bp = {"error": f"{type(e).__name__}: {e}"}
     # RW-5 重建输入（DEF-20261104-07②，2026-11-05）：与 池库体检 的**同一实现**（不复制口径）
     rbi = rebuild_inputs_check() if not _ONLY_RULE else {}
-    stale = ledger_stale(ledger)
+    stale = ledger_stale(ledger, con)
 
     if prune:
-        res = prune_ledger(ledger)
+        res = prune_ledger(ledger, con)
+        if res.get("error"):
+            print(f"✗ 拒绝摘账本：{res['error']}")
+            return 1
         save_ledger(ledger)
         print(f"已摘除缺口账本的**已修复**条目：{res['removed_n']} 条"
               f"（按规则 {res['by_rule']}）→ {LEDGER}")
-        print("⚠️ 只删「该日原始层已有文件」的条目；**没补的缺口一条不动**"
+        print("⚠️ 只删「该规则族的自然键/覆盖证据已齐」的条目；**没补的缺口一条不动**"
               "（不许为了让判据变绿而批量删条目）。")
         return 0
 
@@ -2321,11 +2526,23 @@ def main(argv: list[str]) -> int:
     if stale.get("repaired_n"):
         fails.append(
             f"RW-4 缺口账本：{stale['repaired_n']} 条**已修复但没摘除**的陈旧条目"
-            f"（总 {stale['total']} 条；该日原始层文件已在盘上）"
+            f"（总 {stale['total']} 条；判定 = **该规则族**的自然键字节已齐，含邻日/期日覆盖取证）"
             f"—— 留着的风险是「再基准化」时整段缺口静默消失"
             f"；按规则：{stale['by_rule']}"
             f"；例：{[(x['rule'], x['date']) for x in stale['repaired'][:3]]}"
-            f"；摘除：`--prune-ledger`（本判据不自动删：判据自己改状态会让下次跑看不出这里刚变过）")
+            + ("；🔴 明细已截断（repaired_truncated=true）"
+               if stale.get("repaired_truncated") else "")
+            + "；摘除：`--prune-ledger`（本判据不自动删：判据自己改状态会让下次跑看不出这里刚变过）")
+    if stale.get("unverifiable_n"):
+        warns.append(
+            f"RW-4 缺口账本：{stale['unverifiable_n']} 条**无法判定是否已修复**"
+            f"（lake 该日取不到期望自然键 / 未给连接）—— fail-closed：**不算修复、也不摘**"
+            f"；例：{stale['unverifiable'][:3]}")
+    if stale.get("proxy_rules"):
+        warns.append(
+            f"RW-4 缺口账本：规则 {stale['proxy_rules']} 走**代理判据**（proxy=true："
+            f"`ident_lag` 无占位符，只能判「该日目录有任意 .gz」，不是该族自己的自然键）"
+            f"；族级直判已覆盖 {stale.get('checked_days', 0)} 天（有日目录的 accepted 日）")
     if stale.get("orphan"):
         warns.append(f"RW-4 缺口账本：{len(stale['orphan'])} 条**孤儿条目**"
                      f"（规则名已不在规则表里）：{stale['orphan'][:5]}")
@@ -2354,12 +2571,19 @@ def main(argv: list[str]) -> int:
                      f"（字节能证明覆盖、元数据说不能）—— 以字节为准，但这是个信号："
                      f"该域的 `.meta.cover` 不可信（E-05 那一类）")
 
+    if _ONLY_RULE:
+        # `DEF-20261112-08`：窄化信息必须**机器可读**（横幅已改 stderr）——
+        # 否则只传来一份 JSON 的人无从知道"RW-2/RW-3/gpcw/etf/RW-5 根本没跑"。
+        warns.append(f"窄化运行：只跑规则 {_ONLY_RULE}；RW-2/RW-3/gpcw/etf/RW-5 未跑，"
+                     f"结论只覆盖该规则（别当成全量绿）")
+
     if as_json:
         print(json.dumps({"schema": 1, "ok": not fails,
                           "data": {"rw1": rw1, "rw2": rw2, "rw3": rw3,
                                    "rw1c_etf": etf, "rw1d_boards": bp,
                                    "rw5_rebuild_inputs": rbi, "ledger": str(LEDGER),
                                    "ledger_stale": stale, "cover_probe": cover_stat,
+                                   "only_rule": _ONLY_RULE,
                                    "warns": warns},
                           "error": {"code": "raw_gap", "message": "; ".join(fails)}
                           if fails else None}, ensure_ascii=False, default=str))
@@ -2367,6 +2591,8 @@ def main(argv: list[str]) -> int:
 
     print("原始层质检（RW-1 覆盖 / RW-1c etf / RW-2 字节 / RW-3 新鲜度 / RW-4 缺口账本"
           " / RW-5 重建输入）")
+    if _ONLY_RULE:
+        print(f"  窄化：只跑规则 {_ONLY_RULE}；RW-2/RW-3/gpcw/etf/RW-5 跳过（结论只覆盖该规则）")
     print(f"  原始层根：{RAW.RAW_ROOT}（开关 {'on' if RAW.stats()['enabled'] else 'off'}）")
     print(f"  RW-2 抽样校验：{n_checked} 份，不符 {n_bad} 份")
     for name, v in rw1.items():

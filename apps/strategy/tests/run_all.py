@@ -33,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -456,7 +457,101 @@ def _summary_of(out: str) -> tuple[int, int, int] | None:
     return None
 
 
+#: 产物区**允许清单**：跑完出现这些**不算污染**（Python 字节码 / 缓存）。
+#: 判断口径 = 文件级快照差集 - 允许清单；旧实现用"目录集合差"⇒ 既有目录里多出文件看不见。
+_ALLOW_ARTIFACTS = ("__pycache__/", ".pytest_cache/")
+#: 快照时整体跳过的目录（体积大且与产物无关；它们自身由允许清单兜底）。
+_SNAP_SKIP_DIRS = {"__pycache__", ".pytest_cache"}
+
+
+def _snapshot_files(base: Path) -> dict[str, int]:
+    """产物区**文件级**全量快照 → `{相对 posix 路径: 字节数}`（无界扫描禁止，只走一层层 os.walk）。"""
+    out: dict[str, int] = {}
+    base = Path(base)
+    for dp, dns, fns in os.walk(base):
+        dns[:] = sorted(d for d in dns if d not in _SNAP_SKIP_DIRS)
+        for fn in fns:
+            p = Path(dp) / fn
+            rel = p.relative_to(base).as_posix()
+            try:
+                out[rel] = p.stat().st_size
+            except OSError:
+                out[rel] = -1
+    return out
+
+
+def _classify_files(before: dict, after: dict,
+                    allow: tuple[str, ...] = _ALLOW_ARTIFACTS) -> dict:
+    """纯函数：跑前后**文件集** → 分类。不碰磁盘（自检与主流程共用同一实现）。
+
+    · `pollution`   **跑前目录已存在**却多出的文件（+ tests\\ 根下的新增文件）⇒ 真污染 ⇒ 判红
+                    （旧实现只比"目录集合"，这类完全看不见）
+    · `removed`     跑前有、跑后没了 ⇒ 有人删产物 ⇒ WARN
+    · `allowed`     命中允许清单 ⇒ 只登记，不判
+    """
+    def _allowed(rel: str) -> bool:
+        return any(rel.startswith(a) or rel == a.rstrip("/") for a in allow)
+
+    before_dirs = {r.split("/", 1)[0] for r in before if "/" in r}
+    pollution: list[str] = []
+    allowed: list[str] = []
+    for rel in sorted(set(after) - set(before)):
+        if _allowed(rel):
+            allowed.append(rel)
+        elif "/" not in rel:
+            pollution.append(rel)           # tests\ 根下新增文件（无目录归属）
+        elif rel.split("/", 1)[0] in before_dirs:
+            pollution.append(rel)
+        # 其余 = 新目录里的文件：由主流程按"目录是不是本次临时前缀"分类（泄漏/并发）
+    removed = sorted(set(before) - set(after))
+    return {"pollution": pollution, "allowed": allowed, "removed": removed}
+
+
+def _p4_self_test() -> list[str]:
+    """P4 的**内置负例**（`main()` 开头无条件跑）：判据自己坏了就不许继续跑套件。
+
+    负例钉的是"代理量"本身：①既有目录内多出文件（旧口径看不见）必须判污染；
+    ②新目录里的文件不许算污染（并发回测新增目录不得误红）；③删除必须可见。
+    """
+    fails: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="p4_self_") as td:
+        base = Path(td)
+        (base / "_adata_a").mkdir()
+        (base / "_adata_a" / "keep.txt").write_text("1", encoding="utf-8")
+        b = _snapshot_files(base)
+        # ① 既有目录内新增文件 ⇒ 必须污染（旧"目录集合差"口径下恒绿）
+        (base / "_adata_a" / "leak.txt").write_text("2", encoding="utf-8")
+        r1 = _classify_files(b, _snapshot_files(base))
+        if r1["pollution"] != ["_adata_a/leak.txt"]:
+            fails.append(f"① 既有目录内新增文件没判污染：{r1}")
+        # ② 新目录里的文件 ⇒ **不算污染**（按目录分类，避免并发误红）
+        (base / "concurrent_x").mkdir()
+        (base / "concurrent_x" / "out.txt").write_text("3", encoding="utf-8")
+        r2 = _classify_files(b, _snapshot_files(base))
+        if r2["pollution"] != ["_adata_a/leak.txt"]:
+            fails.append(f"② 新目录里的文件被误判成污染：{r2}")
+        # ③ 删除可见（WARN 用）
+        (base / "_adata_a" / "keep.txt").unlink()
+        r3 = _classify_files(b, _snapshot_files(base))
+        if "_adata_a/keep.txt" not in r3["removed"]:
+            fails.append(f"③ 删除没被发现：{r3}")
+        # ④ 允许清单命中 ⇒ 不判污染
+        (base / "__pycache__").mkdir()
+        (base / "__pycache__" / "x.pyc").write_text("x", encoding="utf-8")
+        r4 = _classify_files(b, _snapshot_files(base))
+        if "__pycache__/x.pyc" in r4["pollution"]:
+            fails.append(f"④ 允许清单失效：{r4}")
+    return fails
+
+
 def main() -> int:
+    _st = _p4_self_test()
+    if _st:
+        print("✗ 产物区判据自检失败（判据自身坏了，先修判据；这不是套件失败）:")
+        for _x in _st:
+            print("  - " + _x)
+        return 3
+
     argv = sys.argv[1:]
     only = None
     if "--only" in argv:
@@ -469,10 +564,9 @@ def main() -> int:
         print(f"--only 未匹配任何套件；可选：{', '.join(s[0] for s in SUITES)}")
         return 2
 
-    def _tmpdirs():
+    def _topdirs() -> set[str]:
         try:
-            _here = Path(HERE)      # HERE 是 str（os.path.dirname 的结果），要包一层 Path
-            return {p for p in _here.iterdir() if p.is_dir() and p.name.startswith(_TMP_PREFIXES)}
+            return {p.name for p in Path(HERE).iterdir() if p.is_dir()}
         except OSError:
             return set()
 
@@ -482,7 +576,13 @@ def main() -> int:
     # 根因：那些套件用 `tempfile.mkdtemp(dir=HERE)` 建夹具后**不删**（改用 `TemporaryDirectory`
     # 要逐个改 13 处套件代码，风险大）。这里在**父进程**做"跑前后快照对比"：
     # **只删本次运行新增的、且前缀属于测试专用的目录** ⇒ 不碰任何既有/用户数据。
-    _before = _tmpdirs()
+    #
+    # 🔴 2026-11-12（`DEF-20261112-14` P4）：旧口径 = **目录集合差** —— 两个方向都错：
+    #    ① 既有目录里**多出文件**（真污染）完全看不见；② 别人并发跑回测新增的目录
+    #    被算成"本次新增" ⇒ **误删/误红**。现改为**文件级全量快照 + 允许清单**：
+    #    既有目录内新增文件 ⇒ 判红；新增目录里的文件 ⇒ 只按目录分类（临时前缀=泄漏，其余=并发 WARN）。
+    _before = _snapshot_files(Path(HERE))
+    _before_dirs = _topdirs()
 
     # D8 跑前清理（2026-10-21）：**已退役的固定名**产物 —— 它们永远不会出现在
     # `_tmpdirs() - _before` 里（前缀不匹配 + 第二次跑时已存在）⇒ 修复前实测留了 11 天。
@@ -545,24 +645,49 @@ def main() -> int:
         elif sm[1] != 0:
             failed.append((key, fn_label, out, f"汇总行 FAIL={sm[1]} 但 rc=0（自相矛盾）"))
 
+    # 跑后：文件级快照 diff + 目录分类（P4，2026-11-12）
     # 清掉测试临时目录（D8，2026-10-21 扩口径）：
     # ① `_adata_*` = **唯一名**家族（mkdtemp）⇒ 只可能是测试产物、永不复用 ⇒ **全删**（含
     #    上一次"单跑套件"留下的孤儿 —— 修复前它们只能等下一次 run_all，实测会留一整天）；
     # ② 其余三族（`mg_scale_` / `strat_snap_` / `tmp`）仍**只删本次新增**：名字可能与人手工
     #    调试目录重名，宁可保守（"不碰既有数据"的口径不变）。
-    _leaked = sorted(p for p in _tmpdirs()
-                     if p not in _before or p.name.startswith("_adata_"))
+    # ③ **新增但前缀不属测试族的目录 = 别人并发跑回测的产物 ⇒ 只 WARN，绝不删**（旧口径会误删）。
+    _after_dirs = _topdirs()
+    _new_dirs = _after_dirs - _before_dirs
+    _leaked_names = sorted(d for d in _new_dirs if d.startswith(_TMP_PREFIXES)) + \
+        sorted(d for d in _after_dirs if d.startswith("_adata_") and d not in _new_dirs)
+    _concurrent = sorted(d for d in _new_dirs if d not in set(_leaked_names))
+    _cls = _classify_files(_before, _snapshot_files(Path(HERE)))
     _freed = 0
-    for _p in _leaked:
+    for _name in dict.fromkeys(_leaked_names):
+        _p = Path(HERE) / _name
+        if not _p.is_dir():
+            continue
         try:
             _sz = sum(f.stat().st_size for f in _p.rglob("*") if f.is_file())
         except OSError:
             _sz = 0
         shutil.rmtree(_p, ignore_errors=True)
         _freed += _sz
-    if _leaked:
-        print(f"（已清理测试临时目录 {len(_leaked)} 个 / {_freed / 1e6:.1f}MB"
-              f"：{', '.join(p.name for p in _leaked[:4])}{' …' if len(_leaked) > 4 else ''}）")
+    if _leaked_names:
+        _uniq = list(dict.fromkeys(_leaked_names))
+        print(f"（已清理测试临时目录 {len(_uniq)} 个 / {_freed / 1e6:.1f}MB"
+              f"：{', '.join(_uniq[:4])}{' …' if len(_uniq) > 4 else ''}）")
+    if _cls["pollution"]:
+        # 🔴 判红：既有目录里多出文件 = 真污染（旧"目录集合差"口径下恒绿，这是本单 P4 的病灶）
+        print(f"✗ 产物区污染 {len(_cls['pollution'])} 个文件（既有目录内新增，非允许清单）：")
+        for _rel in _cls["pollution"][:10]:
+            print(f"    + {_rel}")
+        if len(_cls["pollution"]) > 10:
+            print(f"    … 其余 {len(_cls['pollution']) - 10} 个")
+        failed.append(("产物区", "(跑前后快照)", "\n".join(_cls["pollution"]),
+                       f"既有目录内新增 {len(_cls['pollution'])} 个文件"))
+    if _concurrent:
+        print(f"⚠ 新增目录 {len(_concurrent)} 个不属测试前缀 ⇒ 视为并发产物，**未删未判红**："
+              f"{', '.join(_concurrent[:4])}{' …' if len(_concurrent) > 4 else ''}")
+    if _cls["removed"]:
+        print(f"⚠ 产物区跑后有 {len(_cls['removed'])} 个文件消失（有人删/改了产物区？）："
+              f"{', '.join(_cls['removed'][:3])}{' …' if len(_cls['removed']) > 3 else ''}")
 
     # ---------------- 总表（D3：SKIP 上桌） ----------------
     print("=" * 96)
