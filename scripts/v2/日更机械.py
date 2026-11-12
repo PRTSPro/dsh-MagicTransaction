@@ -2274,17 +2274,26 @@ GATE_OLD_BUDGET_S = 2400     # 旧值（只用来算"长跑相位的上限被抬
 #   `rc=4` 的语义本来就是"没跑、也不是失败"，问题不是记错，是**没人等它**。
 #
 # 口径（2026-11-08 改；**不放宽任何判据**）：
-#   · b4 argv 追加 `--wait-lock GATE_LOCK_WAIT_S`（420s = 门禁侧 60/120/240 退避，总等待 ≤8 分钟）；
+#   · b4 argv 追加 `--wait-lock GATE_LOCK_WAIT_S`（2026-11-12 起 1800s；门禁侧退避
+#     60/120/240/480/900，总等待 ≤ 1800s）；
 #     **等待期间不持锁、不跑任何域** ⇒ B0 的单写者语义原样保留；
 #   · 等不到 ⇒ 门禁仍 rc=4，但 b4 在台账里记 `state=skipped_locked`（**不进 `failed`**）+
 #     `lock_blocked{holder_pid,…}` + `note`「单例锁占用（PID=…）⇒ 未执行任何域」；
 #     整轮 verdict 落 `SKIP(busy)`（与"撞锁没轮到"同族：**不是 PASS、rc 仍非 0**）；
-#   · 步超时 = `GATE_BUDGET_S + GATE_LOCK_WAIT_S`（3300+420=3720s）：**等锁不许挤掉跑域的预算**
+#   · 步超时 = `GATE_BUDGET_S + GATE_LOCK_WAIT_S`（3300+1800=5100s）：**等锁不许挤掉跑域的预算**
 #     （否则等到锁后只剩 2880s，而 11-06 实测整轮 3224.1s 会被砍）。
-#   ⚠️ 代价（必须一起算）：`rawbackfill` 最坏墙钟 +420s ⇒ 见 `RAW_BACKFILL_CEILING_S`。
+#   ⚠️ 代价（必须一起算）：`rawbackfill` 最坏墙钟 +1800s ⇒ 见 `RAW_BACKFILL_CEILING_S`；
+#     `tasks.json` 的 rawbackfill 超时 7200 → 10800s 同步（b1 3600 + b2 1200 + b3 300 + b4 5100）。
 #   判据 = `--self-test` ㉕f（argv 里必须在场且值一致、超时必须含等锁预算）+ ㉗a~㉗e（记账口径）。
 # ══════════════════════════════════════════════════════════════════════════════
-GATE_LOCK_WAIT_S = 420       # = `门禁.py::LOCK_WAIT_PLAN` 之和（60+120+240），≤8 分钟
+# 🔴 2026-11-12（老板拍板 B：**只做"门禁让路"，不许绕质检阻断**）：等锁预算 420 → **1800s**。
+#   现场（`机械_rawbackfill_20261112-033003.json`）：b4 03:30 起跑时 02:10 那轮全量门禁
+#   **已持锁 61 分钟**（PID 16016）⇒ 等满 420s 仍拿不到 ⇒ `skipped_locked`、整晚 0 域。
+#   ⇒ 与 `门禁.py::LOCK_WAIT_MAX_S` 同步抬到 **1800s**（门禁侧退避 60/120/240/480/900）。
+#   代价：`rawbackfill` 最坏墙钟 +1380s ⇒ `RAW_BACKFILL_CEILING_S` / `MAIN_CHAIN_WAIT_S`
+#   按公式自动上抬（见下一段）；`tasks.json` 的 rawbackfill 超时同步 7200 → **10800s**。
+#   判据 = `--self-test` ㉕f/㉕f'（改回 420 或把上限写死回 480 即红）。
+GATE_LOCK_WAIT_S = 1800      # = `门禁.py::LOCK_WAIT_MAX_S`（60+120+240+480+900 = 1800）
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2312,11 +2321,12 @@ GATE_LOCK_WAIT_S = 420       # = `门禁.py::LOCK_WAIT_PLAN` 之和（60+120+240
 #   · 那个 4517.1s 是**下界**：该轮 b4 被 2400s 杀掉。b4 预算改 3300s 后，按实测 p95 2733.3s
 #     算 ⇒ 阻塞方上限 = 4517.1 + (2733.3 − 2400) = **4850.4s**（`RAW_BACKFILL_CEILING_S`）。
 #     🆕 2026-11-08：b4 再加 `--wait-lock 420`（等门禁单例锁）⇒ b4 步超时 3720s
-#     ⇒ 阻塞上限重算 = 4517.1 + (3720 − 2400) = **5837.1s** ⇒ 主链等待预算 5880 → **7020s**。
+#     🆕 2026-11-12：等锁上限抬到 1800s ⇒ b4 步超时 5100s
+#     ⇒ 阻塞上限重算 = 4517.1 + (5100 − 2400) = **7217.1s** ⇒ 主链等待预算 8700s。
 #
 # 分级（判据 = `--self-test` ㉖；把任何一条改回 2400 即红）：
 #   · **主链**（ashare 键的 4 个 phase：`main`/`ingest`/`derive`/`pools`）⇒ `MAIN_CHAIN_WAIT_S`
-#     = ceil(5837.1 × 1.2 / 60) × 60 = **7020s**：> 改后阻塞上限 × 1.2，也 > 缺陷单要求的
+#     = ceil(7217.1 × 1.2 / 60) × 60 = **8700s**：> 改后阻塞上限 × 1.2，也 > 缺陷单要求的
 #     "≥3000s 长跑相位"。代价 = 最坏多等 117 分钟（17:00 起 ⇒ 18:57 开跑，当晚仍收尾：
 #     ingest 实测一轮 2531.9s ⇒ 约 19:40 完）；收益 = 不再出现"当天数据全缺且**没有第二次机会**"。
 #   · `crypto`（每小时一轮，错过只晚一小时）⇒ `CRYPTO_LOCK_WAIT_S`（240s，2026-10-27 已定）。
@@ -2328,13 +2338,13 @@ GATE_LOCK_WAIT_S = 420       # = `门禁.py::LOCK_WAIT_PLAN` 之和（60+120+240
 RAW_BACKFILL_WALL_MAX_S = 4517.1     # 实测最大墙钟（`机械_rawbackfill_20261104-033002.json`）
 RAW_BACKFILL_WALL_P50_S = 3402.0     # 实测中位墙钟（n=21）
 #: 改后阻塞上限 = 实测最大 + b4 预算带来的实际增量（**2026-11-08 起 = 新 b4 预算 − 旧 2400**）
-#:   新 b4 预算 = `GATE_BUDGET_S`(3300) + `GATE_LOCK_WAIT_S`(420) = 3720 ⇒ 上限
-#:   = 4517.1 + (3720 − 2400) = **5837.1s**（旧值 4850.4）。
+#:   新 b4 预算 = `GATE_BUDGET_S`(3300) + `GATE_LOCK_WAIT_S`(1800) = 5100 ⇒ 上限
+#:   = 4517.1 + (5100 − 2400) = **7217.1s**（旧值 4850.4 / 5837.1）。
 #:   ⚠️ 用 `GATE_BUDGET_S`（按 p95×1.2 向上取整）而不是裸 p95 2733.3 —— 更保守一点不吃亏：
 #:      它才是 b4 真能跑到的墙钟；用裸 p95 会系统性低估阻塞方（见本段 §"不许按每域 p50 之和定"）。
 RAW_BACKFILL_CEILING_S = round(
     RAW_BACKFILL_WALL_MAX_S + (GATE_BUDGET_S + GATE_LOCK_WAIT_S - GATE_OLD_BUDGET_S), 1)
-MAIN_CHAIN_WAIT_S = int(RAW_BACKFILL_CEILING_S * 1.2 + 59.99) // 60 * 60         # = 7020
+MAIN_CHAIN_WAIT_S = int(RAW_BACKFILL_CEILING_S * 1.2 + 59.99) // 60 * 60         # = 8700
 PHASE_WAIT_S = {
     "main": MAIN_CHAIN_WAIT_S,       # 手工两族全跑（补链/排障/演练）
     "ingest": MAIN_CHAIN_WAIT_S,     # 17:00 盘后拉取族 —— 当天唯一一次
@@ -4764,8 +4774,8 @@ def _selftest() -> int:
            if "--wait-lock" in _b4argv and _b4argv.index("--wait-lock") + 1 < len(_b4argv) else None)
     chk(f"㉕f b4 带 `--wait-lock {GATE_LOCK_WAIT_S}`（缺了 = 遇锁 0.3s 收场、整晚 0 域）",
         _wl is not None and str(_wl) == str(GATE_LOCK_WAIT_S), f"--wait-lock={_wl}")
-    chk(f"㉕f' 等锁预算有界（{GATE_LOCK_WAIT_S}s ≤ 8 分钟）且 > 0（0 = 又变成不等）",
-        0 < GATE_LOCK_WAIT_S <= 480, GATE_LOCK_WAIT_S)
+    chk(f"㉕f' 等锁预算有界（{GATE_LOCK_WAIT_S}s ≤ 30 分钟）且 > 0（0 = 又变成不等）",
+        0 < GATE_LOCK_WAIT_S <= 1800, GATE_LOCK_WAIT_S)
     chk(f"㉕f'' b4 步超时 ≥ 跑域预算 + 等锁预算（{_b4_tmo}s ≥ {GATE_BUDGET_S}+"
         f"{GATE_LOCK_WAIT_S}）：否则等到锁也没时间跑完",
         _b4_tmo >= GATE_BUDGET_S + GATE_LOCK_WAIT_S, f"b4 timeout={_b4_tmo}s")
@@ -6073,7 +6083,10 @@ def main() -> int:
     # 不能靠调用方记性）。但它同时是机械层的一步 ⇒ 机械已持锁时它必须**跳过自锁**，
     # 否则同一进程链自己跟自己抢锁。标记形态：`<key>`，空串 = 没持锁。
     env = {**os.environ, "PYTHONIOENCODING": "utf-8",
-           "ADATA_MECH_LOCK_HELD": (str(_lk) if lock_info.get("kind") == "acquired" else "")}
+           "ADATA_MECH_LOCK_HELD": (str(_lk) if lock_info.get("kind") == "acquired" else ""),
+           # 🆕 2026-11-12：把"本编排器的 pid"传给子进程 —— `门禁.py --data-wait` 用它做
+           # **父进程豁免**：b4 的爹正持 global 写锁（那是我们自己），不算"外部数据写方"。
+           "ADATA_MECH_PID": str(os.getpid())}
     started = datetime.now()
     t_all = time.time()
     results, done_ok, failed = [], set(), set()

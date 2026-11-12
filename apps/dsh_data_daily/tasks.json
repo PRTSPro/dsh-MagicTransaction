@@ -133,7 +133,7 @@
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1"
       },
-      "timeoutSec": 7200,
+      "timeoutSec": 10800,
       "retries": 0,
       "retryDelaySec": 60,
       "catchUp": "once",

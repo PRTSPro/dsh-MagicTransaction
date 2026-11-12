@@ -1552,12 +1552,18 @@ _LOCK = ROOT / "_state" / "门禁.lock"
 #
 # 口径（**不改变单写者语义、不放宽任何判据**）：
 #   · 等待期间**不持锁、不跑任何域** ⇒ 任何时刻仍只有一个门禁在跑域（B0 的互斥原样保留）；
-#   · 退避计划 60 / 120 / 240s（最多 3 次重试），总等待 ≤ `LOCK_WAIT_MAX_S` = **480s（8 分钟）**；
-#     超上限一律**截断**（不许 `--wait-lock 3600` 把一架门禁挂一小时）；
+#   · 退避计划 60 / 120 / 240 / 480 / 900s（累计到预算为止），总等待 ≤ `LOCK_WAIT_MAX_S`；
+#     超上限一律**截断**（不许 `--wait-lock 99999` 把一架门禁挂一整天）；
 #   · 等不到 ⇒ **行为与今天逐字相同**：rc=4（未执行，非失败）+ 打印持有者；只多一句"等锁超时"；
 #   · 缺省 `--wait-lock 0` = **完全旧行为**（立即 rc=4），无人值守/手工调用都不受影响。
-LOCK_WAIT_PLAN = (60.0, 120.0, 240.0)
-LOCK_WAIT_MAX_S = 480.0          # 8 分钟（老板/任务书给的硬上限，`lock_wait_plan` 强制截断）
+# 🔴 2026-11-12（老板拍板 B：**只做"门禁让路"，不许绕质检阻断**；Lead 转述）：
+#   原上限 480s 不够 —— 现场 `机械_rawbackfill_20261112-033003.json` 里 b4 等 420s 仍撞着
+#   02:10 那轮全量门禁（已跑 61 分钟）⇒ `skipped_locked`、整晚 0 域。把上限抬到 **1800s**，
+#   让 b4 在"数据/别的门禁还在跑"时**等着**而不是放弃。
+#   ⚠️ 这只是**等待上限**（时间），不是判据：等不到仍 rc=4、绝不返回 0；等待期间仍不持锁、
+#   不跑任何域（单写者语义不变）。谁把 `--wait-lock` 拿去当"跑完"（返回 0）⇒ 自检 ④e~④k 红。
+LOCK_WAIT_PLAN = (60.0, 120.0, 240.0, 480.0, 900.0)
+LOCK_WAIT_MAX_S = 1800.0         # 30 分钟（2026-11-12 由 480 抬高；`lock_wait_plan` 强制截断）
 #: 等待计划的**缩短倍率**（自检/演练用；**只许 < 1**，>1 一律按 1 —— 没人能把门禁挂得更久）
 LOCK_WAIT_SCALE_ENV = "ADATA_GATE_LOCK_WAIT_SCALE"
 
@@ -2121,7 +2127,7 @@ def lock_wait_plan(wait_s, scale=None) -> list:
     口径（`LOCK_WAIT_PLAN` / `LOCK_WAIT_MAX_S` 是唯一真相）：
       · `wait_s <= 0` ⇒ `[]`（**缺省零等待**，行为与 2026-11-08 之前逐字相同）；
       · 顺序走 60 / 120 / 240，累计到 `wait_s` 为止（不足则取剩余，如 `S=100` ⇒ `[60, 40]`）；
-      · `wait_s > LOCK_WAIT_MAX_S` ⇒ **先截断到 480s**（不许无限等：它是"让路",不是"挂起"）。
+      · `wait_s > LOCK_WAIT_MAX_S` ⇒ **先截断到 1800s**（不许无限等：它是"让路",不是"挂起"）。
 
     `scale`（**只许把它变短**）：自检/演练用（真等 60/120/240 秒没法写进秒级自检），
     取 `ADATA_GATE_LOCK_WAIT_SCALE`；`> 1` 一律按 1 处理 —— **没有任何办法让门禁等得比
@@ -2191,6 +2197,87 @@ def _lock_acquire_wait(argv, wait_s, lock_path=None, plan=None, sleep=None,
             _lp(f"✓ 等到锁（等了 {time.time() - t0:.0f}s）⇒ 本轮开始跑已选域")
             return True, {}, round(time.time() - t0, 1)
     return False, holder, round(time.time() - t0, 1)
+
+
+# ── `--data-wait S`：门禁启动时**先给数据写方让路**（2026-11-12，老板拍 B：只做"门禁让路"）──
+# 🔴 为什么：日更机械有**自己的**锁（`_state\日更\.mech.lock*`，按域键），门禁只认
+#   `_state\门禁.lock` —— 两把锁互不相识 ⇒ 02:10 的门禁可以在数据还在写时开跑，整轮读到的
+#   是"写到一半"的库；而 b4 又要等门禁 ⇒ 数据/验收互相挤。这里只做**时间上的让路**：
+#   · 有活跃写方 ⇒ **等**（有界），不抢、不打断、不改任何判据；
+#   · 等待期间同样**不持门禁锁、不跑任何域**；
+#   · 等不到 ⇒ **照常继续**（验收不能无限推迟；此时仍只持门禁锁，数据写方不受影响）。
+#   ⚠️ 缺省 `--data-wait 0` = 完全旧行为（手工/交互调用不被拖住）；
+#      无人值守载体（02:10 / b4）要显式传 `--data-wait`。
+#   ⚠️ 排除自己、**自己的父进程**、以及 env `ADATA_MECH_PID` 指定的编排器 pid：
+#      b4 由 `日更机械.py` 拉起，父进程正持有 `global` 写锁 —— 那是"我们自己"，不算外部写方。
+#      （venv 的 python.exe 是重定向 stub，`os.getppid()` 只到 stub ⇒ 必须靠 env 传 pid。）
+MECH_STATE = ROOT / "_state" / "日更"
+MECH_LOCK_GLOB = ".mech.lock*"
+
+
+def mech_lock_holders(exclude_pids=()) -> 'list[dict]':
+    """扫 `_state\\日更\\.mech.lock*`，只返回 **pid 还活着** 的持有者（纯读，不改锁）。"""
+    out: list = []
+    try:
+        paths = sorted(MECH_STATE.glob(MECH_LOCK_GLOB))
+    except OSError:
+        return out
+    for p in paths:
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:                                    # noqa: BLE001
+            continue
+        try:
+            pid = int(doc.get("pid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pid <= 0 or pid in exclude_pids or not _pid_alive(pid):
+            continue
+        key = p.name[len(".mech.lock."):] if p.name.startswith(".mech.lock.") else "global"
+        out.append({"pid": pid, "key": key,
+                    "name": doc.get("name") or doc.get("phase") or "?"})
+    return out
+
+
+def _yield_to_writers(wait_s, *, sleep=None, log=None, holders=None) -> 'tuple[float, list]':
+    """给数据写方让路：有活跃写锁就**有界等待**，返回 `(waited_s, 最后看到的 holders)`。
+
+    `holders` / `sleep` / `log` 只给自检注入（真调用一律缺省）。
+    """
+    try:
+        s = float(wait_s or 0)
+    except (TypeError, ValueError):
+        s = 0.0
+    if s <= 0:
+        return 0.0, []
+    me, parent = os.getpid(), os.getppid()
+    # 🆕 2026-11-12：父进程 pid 从 env 拿 —— venv 的 python.exe 是**重定向 stub**，
+    # 实测链 = mech-stub → mech-real(持锁) → gate-stub → gate-real，`os.getppid()` 只到 stub，
+    # 认不出真正持锁的编排器 ⇒ `日更机械.py` 在每个步骤 env 里传 `ADATA_MECH_PID`。
+    try:
+        _env_pid = int(os.environ.get("ADATA_MECH_PID") or 0)
+    except (TypeError, ValueError):
+        _env_pid = 0
+    _excl = {me, parent, _env_pid} - {0}
+    hs = holders() if holders is not None else mech_lock_holders(_excl)
+    if not hs:
+        return 0.0, []
+    _lp = log if log is not None else (lambda m: print(m, file=sys.stderr, flush=True))
+    _sl = sleep if sleep is not None else time.sleep
+    t0 = time.time()
+    who = ", ".join("PID %d 写锁[%s] %s" % (h["pid"], h["key"], h["name"]) for h in hs)
+    _lp(f"⋯ 数据写入进行中：{who} ⇒ 门禁让路，最多等 {s:.0f}s（等待期间不持锁、不跑任何域；"
+        f"等不到仍照常继续）")
+    while True:
+        left = s - (time.time() - t0)
+        if left <= 0:
+            _lp(f"⋯ 让路等待 {s:.0f}s 用尽，数据仍在写 ⇒ 门禁继续（只持门禁锁，不碰数据写锁）")
+            return round(time.time() - t0, 1), hs
+        _sl(min(15.0, left))
+        hs = holders() if holders is not None else mech_lock_holders(_excl)
+        if not hs:
+            _lp(f"✓ 数据写方已放锁（让路等了 {time.time() - t0:.0f}s）⇒ 本轮开始跑已选域")
+            return round(time.time() - t0, 1), []
 
 
 def _self_test(verbose: bool = False) -> list:
@@ -2284,10 +2371,10 @@ def _self_test(verbose: bool = False) -> list:
         chk("④e `--wait-lock 0`（缺省）⇒ 计划为空 = **与旧行为逐字相同**（立刻放弃）",
             lock_wait_plan(0) == [] and lock_wait_plan(None) == [] and lock_wait_plan(-5) == [],
             (lock_wait_plan(0), lock_wait_plan(None), lock_wait_plan(-5)))
-        chk("④f 缺省计划 = 60/120/240（3 次重试、总等待 420s ≤ 8 分钟）",
-            lock_wait_plan(420) == [60.0, 120.0, 240.0] and sum(lock_wait_plan(420)) <= 480,
+        chk("④f 缺省计划 = 60/120/240（`S=420` 恰好 3 次重试、总等待 420s）",
+            lock_wait_plan(420) == [60.0, 120.0, 240.0] and sum(lock_wait_plan(420)) <= LOCK_WAIT_MAX_S,
             lock_wait_plan(420))
-        chk("④g 计划**有界**：给 3600s 也只到 480s 上限（不许一架门禁挂一小时）",
+        chk(f"④g 计划**有界**：给 3600s 也只到 {LOCK_WAIT_MAX_S:.0f}s 上限（不许无限挂）",
             sum(lock_wait_plan(3600)) <= LOCK_WAIT_MAX_S + 1e-6
             and lock_wait_plan(3600) == lock_wait_plan(LOCK_WAIT_MAX_S),
             (lock_wait_plan(3600), LOCK_WAIT_MAX_S))
@@ -2324,6 +2411,67 @@ def _self_test(verbose: bool = False) -> list:
         _releaser.wait(timeout=30)
         chk("④j 锁被释放后重试**成功** ⇒ got=True（负例②：等到锁就得真跑，不是空转）",
             _okw2 is True and _hw2 == {} and _ww2 >= 0.4, (_okw2, _ww2))
+        # ④l~④o 数据让路（2026-11-12，老板拍 B：**只做门禁让路**，门禁与数据写锁互不相识）
+        _h1 = {"pid": os.getpid(), "key": "ashare", "name": "ingest"}
+        _logs = []
+        _w0, _s0 = _yield_to_writers(0, holders=lambda: [_h1], log=_logs.append)
+        chk("④l `--data-wait 0`（缺省）⇒ **零等待** = 手工调用不被数据锁拖住",
+            _w0 == 0.0 and _s0 == [] and _logs == [], (_w0, _s0, _logs))
+        _calls = {"n": 0}
+
+        def _hold():
+            _calls["n"] += 1
+            return [_h1] if _calls["n"] <= 2 else []
+
+        _w1, _s1 = _yield_to_writers(5, holders=_hold, sleep=lambda _s: None, log=_logs.append)
+        chk("④m 数据写方放锁后 ⇒ 让路结束并真跑（等到就返回、不空转）",
+            _s1 == [] and _calls["n"] >= 3 and any("数据写入进行中" in m for m in _logs),
+            (_w1, _calls["n"]))
+        _w2, _s2 = _yield_to_writers(0.05, holders=lambda: [_h1], sleep=time.sleep,
+                                     log=_logs.append)
+        chk("④n 数据写方一直在 ⇒ **有界**返回（等不到也照常继续，不无限挂）",
+            0.04 <= _w2 <= 1.0 and _s2 == [_h1], (_w2, _s2))
+        # ④o 真读锁文件：自己 pid 的锁**必须排除**（否则 b4 会被它爹的 global 锁挡住）；
+        #    不排除时能解析出域键（证明 glob/JSON 解析没坏）。
+        _md = Path(_td) / "mech"
+        _md.mkdir()
+        (_md / ".mech.lock.ashare").write_text(
+            json.dumps({"pid": os.getpid(), "name": "probe"}, ensure_ascii=False), encoding="utf-8")
+        _orig_state = globals().get("MECH_STATE")
+        try:
+            globals()["MECH_STATE"] = _md
+            _ex = mech_lock_holders({os.getpid(), os.getppid()})
+            _all = mech_lock_holders(set())
+        finally:
+            globals()["MECH_STATE"] = _orig_state
+        chk("④o 扫 `.mech.lock*`：自己/父进程**排除**（b4 不被自己爹挡）· 别人的锁能认出域键",
+            _ex == [] and len(_all) == 1 and _all[0]["key"] == "ashare"
+            and _all[0]["name"] == "probe", (_ex, _all))
+        # ④p env 豁免的真实形态：b4 的爹持 global 锁、pid 经 `ADATA_MECH_PID` 传进来 ⇒ 不算外部写方；
+        #     不设 env ⇒ 同一个锁必须被认成外部写方（否则 b4 会一直让路到预算用尽）。
+        _fake_pid = 424242
+        (_md / ".mech.lock.global").write_text(
+            json.dumps({"pid": _fake_pid, "name": "mech-self"}, ensure_ascii=False), encoding="utf-8")
+        _orig_alive = globals()["_pid_alive"]
+        _orig_env = os.environ.get("ADATA_MECH_PID")
+        _logs2 = []
+        try:
+            globals()["_pid_alive"] = lambda pid: int(pid) == _fake_pid
+            globals()["MECH_STATE"] = _md
+            os.environ.pop("ADATA_MECH_PID", None)
+            _w3, _s3 = _yield_to_writers(0.05, sleep=lambda _s: None, log=_logs2.append)
+            os.environ["ADATA_MECH_PID"] = str(_fake_pid)
+            _w4, _s4 = _yield_to_writers(0.05, sleep=lambda _s: None, log=_logs2.append)
+        finally:
+            globals()["_pid_alive"] = _orig_alive
+            globals()["MECH_STATE"] = _orig_state
+            if _orig_env is None:
+                os.environ.pop("ADATA_MECH_PID", None)
+            else:
+                os.environ["ADATA_MECH_PID"] = _orig_env
+        chk("④p env `ADATA_MECH_PID` = 持锁编排器 ⇒ **不算外部写方**（b4 不被自己爹挡）；"
+            "不设 env ⇒ 认成外部写方",
+            _s3 and _s3[0]["pid"] == _fake_pid and _s4 == [], (_s3, _s4, _w3, _w4))
         _lock_release(lock_path=_lp)
     finally:
         import shutil as _sh
@@ -3005,7 +3153,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     "全量必须显式 `--full --yes`。",
         epilog="单例锁：同一时刻只允许一个门禁实例（_state\\门禁.lock）—— 被占时本轮**不执行**、"
                "返回 rc=4（未执行，非失败）并打印持有者；陈旧锁（持有进程已死）自动清理。"
-               "无人值守链路用 `--wait-lock S`（退避 60/120/240，总等待 ≤480s；等待期间不持锁、"
+               "无人值守链路用 `--wait-lock S`（退避 60/120/240/480/900，总等待 ≤1800s；等待期间不持锁、"
                "不跑任何域 ⇒ 单写者语义不变），等不到仍是 rc=4。"
                "逃生阀 ADATA_GATE_NO_LOCK=1（只用于排查锁本身）。"
                "全量入口逃生阀 ADATA_GATE_ALLOW_FULL=1（只用于 --full/--yes 入口本身坏了时）。")
@@ -3027,10 +3175,16 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="单个域的超时秒数（缺省 1800；超时判 rc=124，不再无限等）")
     # ── 等锁（2026-11-08）：**只影响"要不要等锁"，不改任何域的判据** ─────────────────
     ap.add_argument("--wait-lock", type=float, default=0.0, metavar="S",
-                    help="单例锁被占时**最多等 S 秒**（退避 60/120/240，总等待硬上限 480s）；"
+                    help="单例锁被占时**最多等 S 秒**（退避 60/120/240/480/900，总等待硬上限 1800s）；"
                          "等不到仍返回 rc=4（未执行、非失败）并打印持有者。缺省 0 = 立即放弃"
-                         "（旧行为）。无人值守的夜间链路应显式给它（如 `--wait-lock 420`）——"
+                         "（旧行为）。无人值守的夜间链路应显式给它（如 `--wait-lock 1800`）——"
                          "否则竞态下一整轮门禁会**一个域都不跑**却只在台账留一行 rc=4")
+    # ── 数据让路（2026-11-12，老板拍 B）：启动时先看 `_state\日更\.mech.lock*` ──────────
+    ap.add_argument("--data-wait", type=float, default=0.0, metavar="S",
+                    help="启动时若检测到**活跃的日更数据写锁**（`.mech.lock*`，排除自己/父进程）"
+                         "则最多等 S 秒再跑（有界；等待期间不持锁、不跑域）；等不到照常继续。"
+                         "缺省 0 = 不让路（手工/交互调用不被拖住）；无人值守载体应显式传"
+                         "（如 `--full --yes --wait-lock 1800 --data-wait 1800`）")
     # ── 分档（B1，2026-10-30；入口收紧 2026-11-03）──────────────────────────────
     ap.add_argument("--sec", action="store_true",
                     help="只跑结构/静态/契约档（%s；改文档/技能/预设/小脚本用它，秒级）"
@@ -3196,7 +3350,13 @@ def main() -> int:
     # 同一时刻只允许一个门禁在跑。逃生阀 `ADATA_GATE_NO_LOCK=1`（只在排查"锁本身有问题"时用，
     # 不改变任何域的判据；用了它就要自己承担三份重复跑）。
     # 🆕 2026-11-08：`--wait-lock S` ⇒ 被占时**有界等待**（60/120/240 退避，总等待 ≤480s）。
+    # 🔴 2026-11-12：上限抬到 1800s（老板拍 B：门禁让路；见 `LOCK_WAIT_MAX_S` 段注释）。
     #    等待期间不持锁、不跑域 ⇒ 单写者语义不变；等不到 ⇒ 与旧行为**逐字相同**（rc=4）。
+    # 数据让路（2026-11-12）：**先看日更写锁**，有活跃写方就等（有界），不抢数据写窗口。
+    # 与门禁单例锁是**两把不同的锁**：这里只等、不持有任何东西；等不到照常继续。
+    _data_waited, _data_seen = (0.0, [])
+    if os.environ.get("ADATA_GATE_NO_LOCK") != "1" and getattr(a, "data_wait", 0):
+        _data_waited, _data_seen = _yield_to_writers(getattr(a, "data_wait", 0))
     _lock_ok, _holder, _lock_waited = (
         (True, {}, 0.0) if os.environ.get("ADATA_GATE_NO_LOCK") == "1"
         else _lock_acquire_wait(sys.argv[1:], getattr(a, "wait_lock", 0)))
@@ -3209,7 +3369,7 @@ def main() -> int:
                   f"{getattr(a, 'wait_lock', 0)}s）仍被占 ⇒ 本轮**未执行任何域**。")
         print("   —— 三个并行会话同时跑门禁会把同一批域算 3 遍"
               "（2026-10-30 实测：3 组 × 91 域，CPU 顶 100%、内存掉到 19GB）。")
-        print("   —— 处置：① 等它结束再跑（无人值守场景给 `--wait-lock S`，最多等 8 分钟）；"
+        print("   —— 处置：① 等它结束再跑（无人值守场景给 `--wait-lock S`，最多等 30 分钟）；"
               "② 先看台账 `--status`（~10s，不跑任何域）；"
               "③ 只跑本次改动影响的域（`--only`）。")
         try:
