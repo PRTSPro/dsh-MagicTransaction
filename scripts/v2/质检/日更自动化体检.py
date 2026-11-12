@@ -53,7 +53,7 @@ r"""日更自动化体检 —— 定时任务"还在不在 + 还跑不跑得动"
      取不到创建时间 ⇒ 也仍判红（fail-closed，只是判词里说明"创建时间不可判定"）。自检 ⑫ac~⑫ah。
      🔴 **DSH 升级/重启窗口 = 在飞任务会被杀**（进程树被杀，`runs_started.jsonl` 留 start 无 finish）：
        2026-11-10 22:42 那次就是这么杀掉 `research` 22:40 槽位的（引擎 22:44:40 重启）。
-       **升级前**避开长任务窗口 —— `research 22:40` / `crypto-batch 08:15`（单轮实测 117~145 分钟）/
+       **升级前**避开长任务窗口 —— `research 22:40` / `crypto-batch 08:30`（单轮实测 117~145 分钟）/
        `rawbackfill 03:30`；**升级后第一件事**：看 `runs_started.jsonl` 有没有 start 无 finish，
        再看本 ⑫ 的 `interrupted`（未解决）与 `healed`（已自愈·留痕）。本体检每轮都会把这条打出来。
     为什么要有它：`原始层质检` RW-1 的 `want_days` 来自湖内已有日子、`--补漏` 只挑账本 partial/fail
@@ -1093,7 +1093,7 @@ SLOT_TOLERANCE_MIN = 180
 #: state.json 里 `lastRun` 仍是**上一次**的记录。
 #: ⚠️ 也不用进程存在性：要枚举 Windows 进程 cmdline，代价与本判据"秒级离线"的定位不符。
 #: ⇒ 取"**槽位太新 ⇒ 可能仍在跑**"这条可靠且便宜的判据。宽限 **180 分钟**的依据是实测最长任务
-#:   时长（`crypto-batch` 08:15 那轮实测 **117~145 分钟**、`ingest` 46 分钟、`rawbackfill` 30 分钟、
+#:   时长（`crypto-batch` 08:30 那轮实测 **117~145 分钟**、`ingest` 46 分钟、`rawbackfill` 30 分钟、
 #:   `derive` 3 分钟）⇒ 3 小时覆盖任何一次运行。
 #:   代价：真漏跑要等 3 小时才判红（回看窗是 7 天 ⇒ 不影响"当天发现"）。
 SLOT_INFLIGHT_GRACE_MIN = 180
@@ -2035,7 +2035,7 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
     # 🔴 DSH 自动升级的机制提示（2026-11-11 加）：升级窗口 = **在飞任务会被杀**。
     #    这里写成固定 note 是为了"每次跑都能看见"，不是一次性的文档说明。
     notes.append("⚠ DSH 升级/重启窗口 = **在飞任务会被杀**（进程树被杀、`runs_started` 有 start 无 finish）："
-                 "升级前请避开长任务窗口 —— research 22:40 / crypto-batch 08:15 / rawbackfill 03:30 "
+                 "升级前请避开长任务窗口 —— research 22:40 / crypto-batch 08:30 / rawbackfill 03:30 "
                  "（实测 crypto-batch 单轮 117~145 分钟）；升级后**第一件事**：看 `runs_started.jsonl` "
                  "是否有 start 无终态、再看本 ⑫ 的 `interrupted`/`healed`")
     info = {"days": (end - start).days + 1,

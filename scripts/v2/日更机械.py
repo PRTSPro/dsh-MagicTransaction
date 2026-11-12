@@ -2316,6 +2316,35 @@ GATE_LOCK_WAIT_S = 4800      # = `门禁.py::LOCK_WAIT_MAX_S`（60+120+240+480+9
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# 🔴 2026-11-12（**DEF-20261112-09 §5-A**，老板/Lead 定）：**尾段预算预留 600s**
+#
+# 现场（09 单 §1，`机械_cryptobatch_20261111-081503.json`）：
+#   · 插件 `crypto-batch` 的 `timeoutSec=9000` 是**硬杀**（`runs.jsonl` 记 `timedOut=true`）；
+#   · 11-11 那轮 b6 吃到 1200.1s 后 `rc=124`，**b7/b8/b9 一个都没跑**（`elapsed=8176s` 已贴 9000）；
+#   · 六天实测里 11-12 直接被杀（`durationMs=9000086`）⇒ 尾段永远没机会。
+#
+# 口径（**不改 tasks.json 的 9000**，09 单 §6-4 明写"不接受靠加大超时结案"）：
+#   · `b7`（事实层自愈，实测 12~28s）、`b8`（加密质检，290~492s）、`b9`（lake 维护，3~6s）
+#     是**尾段**，固定预留 `CRYPTO_TAIL_RESERVE_S = 600`（按实测上界留的余量，别手改小）；
+#   · 尾段之前的步（尤其 b6）超时 = `min(自身预算, 距任务 deadline 的余量 − 600)`；
+#   · 收窄后仍 `rc=124` ⇒ 台账记 `state=skipped(budget：尾段预留 600s)` + `pending=true`
+#     ⇒ 整轮 verdict **PARTIAL**（rc=4，不是 PASS、也不是"坏了"）；
+#   · 余量 ≤0 ⇒ **不启动该步**，同样记 `skipped(budget)`，让尾段照跑。
+#   ⚠️ 这不是"跳过失败"：b6 的自愈工作**没做**，只是不让它把 b7/b8/b9 一起吃掉；
+#     判据仍是"台账里三条都有 state"（09 §6-②）。
+#   判据 = `--self-test` ㉘a~㉘d（收窄算术 / 尾段不碰 / 零余量 / 仿真记账）。
+CRYPTO_TAIL_RESERVE_S = 600.0
+TAIL_RESERVE: dict[str, tuple[tuple[str, ...], float]] = {
+    "cryptobatch": (("b7", "b8", "b9"), CRYPTO_TAIL_RESERVE_S),
+}
+PHASE_TASK_ID: dict[str, str] = {"cryptobatch": "crypto-batch"}
+
+# 本进程启动时刻 —— 插件 `timeoutSec` 从 spawn 起算，尾段预算也要按同一根时间轴算
+# （只用 `t_all`（拿到锁之后）会把等锁时间漏掉）。
+_ME_T0 = time.time()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # 🔴 2026-11-05（**DEF-20261103-18**）：**锁等待预算按相位分级**（原为全局常量 2400s 一刀切）
 #
 # 现场（原样台账，`工作区\缺陷单\20261103-18\`）：
@@ -3535,6 +3564,46 @@ def only_unmatched(only: set, step_ids: list) -> bool:
     return bool(only) and not (set(only) & set(step_ids))
 
 
+def tail_reserve_of(phase: str) -> tuple[tuple[str, ...], float]:
+    """该 phase 的尾段步与预留秒数；没有登记 ⇒ `((), 0.0)`（= 行为与旧版完全一致）。"""
+    return TAIL_RESERVE.get(phase, ((), 0.0))
+
+
+def effective_step_timeout(tmo: float, deadline: float, now: float,
+                           reserve: float, is_tail: bool) -> tuple[float, bool]:
+    """尾段预留下的**实际步超时**（纯函数，`--self-test` ㉘a 钉死）。
+
+    → `(实际超时, 是否被收窄)`：
+      · 尾段步 / 没有 deadline ⇒ `(原预算, False)`；
+      · 否则 `min(自身预算, max(0, deadline − now − reserve))`；
+      · 被收窄 ⇒ `capped=True`（调用方据此把 `rc=124` 记成 `skipped(budget)`，
+        而不是"跑过且失败"）；余量 ≤0 ⇒ 返回 0 ⇒ 调用方**不启动**该步。
+    """
+    if is_tail or deadline <= 0:
+        return float(tmo), False
+    remain = deadline - now - reserve
+    if remain < float(tmo):
+        return max(0.0, float(remain)), True
+    return float(tmo), False
+
+
+def _task_timeout_sec(task_id: str) -> float:
+    """从 `apps/dsh_data_daily/tasks.json` 读该任务的 `timeoutSec`（生产调度唯一真相）。
+
+    读不到 / 没这个 task ⇒ **0.0**（调用方据此**不启用**尾段预留 —— 宁可退回旧行为，
+    也不许拿手抄的常数冒充生产值；缺值本身由 `日更自动化体检` 判）。
+    """
+    try:
+        p = ROOT / "apps" / "dsh_data_daily" / "tasks.json"
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        for t in doc.get("tasks") or []:
+            if t.get("id") == task_id:
+                return float(t.get("timeoutSec") or 0)
+    except Exception:                                           # noqa: BLE001
+        return 0.0
+    return 0.0
+
+
 #: 台账 `tail` 默认保留行数（2026-11-03 DEF-20261103-06：原来硬编码 3 行，
 #: 而「结论/❌」段常被后面的「提示明细/⚠️」段挤出 tail ⇒ 台账里只剩 WARN、看不见真因）。
 TAIL_KEEP = int(os.environ.get("ADATA_STEP_TAIL_LINES") or 12)
@@ -3805,6 +3874,36 @@ def _run_capture_with_heartbeat(argv: list, *, sid: str, tmo: float, env: dict,
     return rc, "".join(chunks)
 
 
+def _capacity_report() -> dict | None:
+    """结构化产能账（写进台账 `capacity` 段；读不到 ⇒ None，不阻断）。"""
+    try:
+        qd = ROOT / "scripts" / "v2" / "质检"
+        if str(qd) not in sys.path:
+            sys.path.insert(0, str(qd))
+        import 产能账 as _cap                                     # noqa: PLC0415
+        return _cap.report()
+    except Exception:                                             # noqa: BLE001
+        return None
+
+
+def _capacity_summary_line() -> str | None:
+    """日更前置的一行产能账摘要（DEF-20261112-12 §6-4）。
+
+    只**报**不判：读 `_state\\日更\\机械_*.json` 近 5 次实跑 + `build_steps` 的步超时
+    + `tasks.json` 的任务超时，算出九域/两轴的 需求/预算/比值。
+    失败只提示、**不阻断**（账是显示器，不是闸；拦数据链由水位判据负责）。
+    """
+    try:
+        qd = ROOT / "scripts" / "v2" / "质检"
+        if str(qd) not in sys.path:
+            sys.path.insert(0, str(qd))
+        import 产能账 as _cap                                     # noqa: PLC0415
+        return _cap.summary_line()
+    except Exception as e:                                        # noqa: BLE001
+        print(f"  ⚠️ 产能账读取失败（不阻断链）：{type(e).__name__}: {e}", file=sys.stderr)
+        return None
+
+
 def show_plan() -> int:
     """打印编排总表**实况**（读 Windows schtasks + DSH schedule.json，不靠记忆）。
 
@@ -3813,6 +3912,10 @@ def show_plan() -> int:
     print("=" * 96)
     print("A-data 更新编排总表（实况）")
     print("=" * 96)
+    _cap = _capacity_summary_line()
+    if _cap:
+        print(_cap)
+        print("-" * 96)
     rows = []
     try:
         r = subprocess.run(["schtasks", "/query", "/fo", "CSV", "/nh"],
@@ -4940,6 +5043,50 @@ def _selftest() -> int:
                                "tail": _lk_real.splitlines()}) is True,
         _step_is_lock_blocked({"id": "b4", "rc": 4, "state": "fail",
                                "tail": _lk_real.splitlines()}))
+    # ── ㉘ 尾段预算预留（2026-11-12，DEF-20261112-09 §5-A）──────────────────────
+    _t1, _c1 = effective_step_timeout(1200.0, 1000.0, 100.0, 600.0, False)
+    chk("㉘a 收窄算术：deadline=1000 / now=100 / 预留 600 ⇒ 非尾步只剩 300s（capped=True）",
+        _t1 == 300.0 and _c1 is True, (_t1, _c1))
+    _t2, _c2 = effective_step_timeout(200.0, 1000.0, 100.0, 600.0, False)
+    chk("㉘a' 自身预算本就小于余量 ⇒ 不收窄（不许把 200 写成 300）",
+        _t2 == 200.0 and _c2 is False, (_t2, _c2))
+    _t3, _c3 = effective_step_timeout(1200.0, 1000.0, 100.0, 600.0, True)
+    chk("㉘b 尾段步（b7/b8/b9）**不吃收窄**：原预算原样", _t3 == 1200.0 and _c3 is False,
+        (_t3, _c3))
+    _t4, _c4 = effective_step_timeout(1200.0, 1000.0, 500.0, 600.0, False)
+    chk("㉘c 余量 ≤0 ⇒ 返回 0 + capped（调用方据此**不启动**该步）",
+        _t4 == 0.0 and _c4 is True, (_t4, _c4))
+    _tails_x, _res_x = tail_reserve_of("cryptobatch")
+    chk("㉘c' 尾段登记 = b7/b8/b9 + 600s；crypto-batch 的任务预算**真读** tasks.json = 9000",
+        _tails_x == ("b7", "b8", "b9") and _res_x == 600.0
+        and _task_timeout_sec("crypto-batch") == 9000.0,
+        (_tails_x, _res_x, _task_timeout_sec("crypto-batch")))
+    # ㉘d 仿真（**不执行真进程**）：把 b6 的**自身预算**人为拖到 7200s，
+    #   按真实步表 + 真实预算走一遍"收窄 → 超时 → 尾段照跑"的算术。
+    _sim_steps = build_steps("cryptobatch", "20261112", "2026-11-12", gate=False)
+    _sim_deadline, _sim_now, _sim = 9000.0, 0.0, {}
+    _sim_elapsed = {"b0": 5700.0, "b1": 60.0, "b2": 10.0, "b3": 5.0, "b4": 30.0,
+                    "b5": 300.0, "b6": 7200.0, "b7": 20.0, "b8": 300.0, "b9": 5.0}
+    for _sid_s, _nm_s, _av_s, _dp_s, _cr_s, _tm_s in _sim_steps:
+        if _sid_s == "b6":                   # ← 人为拖长（正是 09 单要证明的场景）
+            _tm_s = 7200.0
+        _eff_s, _cp_s = effective_step_timeout(_tm_s, _sim_deadline, _sim_now,
+                                               _res_x, _sid_s in _tails_x)
+        if _cp_s and _eff_s <= 0:
+            _sim[_sid_s] = "skipped(budget)"
+            continue
+        _want_s = _sim_elapsed.get(_sid_s, 1.0)
+        if _want_s > _eff_s:
+            _sim[_sid_s] = "skipped(budget)" if _cp_s else "fail(124)"
+            _sim_now += _eff_s
+        else:
+            _sim[_sid_s] = "ok"
+            _sim_now += _want_s
+    chk("㉘d 仿真：b6 预算被拖到 7200s ⇒ 收窄后记 skipped(budget)，"
+        "而 b7/b8/b9 仍拿到 state（尾段没被吃掉）",
+        _sim.get("b6") == "skipped(budget)"
+        and all(_sim.get(_x) == "ok" for _x in ("b7", "b8", "b9")),
+        _sim)
     # ㉖d/㉖e **端到端夹具**（时间缩放：真夹具要 ≥3000s，自检不能跑一小时）
     _etmp = Path(tempfile.mkdtemp(prefix="mech_starve_"))
     try:
@@ -5916,6 +6063,12 @@ def main() -> int:
     day = latest_fact_day()
     today = datetime.now().strftime("%Y-%m-%d")
 
+    # 产能账一行摘要（DEF-20261112-12 §6-4）：**只报不判**，不改任何执行逻辑。
+    # `--json` 下走 stderr，避免污染 stdout 的 envelope。
+    _cap_line = _capacity_summary_line()
+    if _cap_line:
+        print(_cap_line, file=(sys.stderr if a.json else sys.stdout))
+
     # 🔴 **phase 暂停硬闸**（2026-10-28，加密业务层重建 P-1；语义见文件上方「phase 暂停硬闸」段）。
     #
     # 位置（刻意选这里）：
@@ -6138,6 +6291,19 @@ def main() -> int:
     yields: list[dict] = []             # 让路留痕（让给谁/让了多久/成不成）
     yield_abort: dict | None = None     # 让路失败的收尾信息（非 None ⇒ rc=3，不写库）
 
+    _tail_ids, _tail_reserve = tail_reserve_of(a.phase)
+    _deadline = 0.0
+    if _tail_ids:                     # 只在登记了尾段的 phase 上生效（当前仅 cryptobatch）
+        _tt = _task_timeout_sec(PHASE_TASK_ID.get(a.phase, ""))
+        if _tt > 0:
+            _deadline = _ME_T0 + _tt
+            print(f"  尾段预算：{','.join(_tail_ids)} 预留 {int(_tail_reserve)}s"
+                  f"（任务预算 {int(_tt)}s，deadline={datetime.fromtimestamp(_deadline):%H:%M:%S}）",
+                  flush=True)
+        else:
+            print(f"  ⚠️ 尾段预算：读不到 tasks.json 的 timeoutSec ⇒ 本相位**不启用**尾段预留"
+                  f"（退回旧行为，不拿手抄常数冒险）", file=sys.stderr, flush=True)
+
     for idx, st in enumerate(steps):
         sid, name, argv, deps, crit, tmo = st
         # ── 让路点（每步之间，2026-10-15 加）──────────────────────────────────────
@@ -6229,25 +6395,54 @@ def main() -> int:
                           f" ⇒ 台账记 skipped(跨域写方占用)；下一轮会重试，不会跨域抢写", flush=True)
                     continue
                 print(f"  ✓ 闸门放行（等了 {int(time.time() - t_w)}s）", flush=True)
+        # ── 尾段预算预留（2026-11-12，DEF-20261112-09 §5-A）──────────────────────
+        # b7/b8/b9 是"每天必须留读数"的尾段（实测 12~28 / 290~492 / 3~6s）；b6 这类
+        # 自愈步可以少跑，但不能把尾段吃掉（11-11 的 b6 吃到 1200s ⇒ b7/b8/b9 全灭）。
+        _eff_tmo, _capped = effective_step_timeout(tmo, _deadline, time.time(),
+                                                   _tail_reserve, sid in _tail_ids)
+        if _capped and _eff_tmo <= 0:
+            results.append({"id": sid, "name": name, "rc": 124,
+                            "state": f"skipped(budget：尾段预留 {int(_tail_reserve)}s 已无余量)",
+                            "critical": bool(crit), "pending": True,
+                            "elapsed_s": 0.0, "tail": [],
+                            "argv": subprocess.list2cmdline(argv),
+                            "budget_cap_s": 0.0})
+            print(f"  ⏭ {sid} 不启动：距任务 deadline 已不足尾段预留 {int(_tail_reserve)}s"
+                  f" ⇒ 记 skipped(budget)，让 {','.join(_tail_ids)} 照跑", flush=True)
+            continue
+        if _capped:
+            print(f"  ⏳ {sid} 预算收窄：{int(tmo)}s → {int(_eff_tmo)}s"
+                  f"（尾段 {','.join(_tail_ids)} 预留 {int(_tail_reserve)}s）", flush=True)
+        _st_run = st if _eff_tmo == tmo else (sid, name, argv, deps, crit, _eff_tmo)
         print(f"\n▶ {sid} {name} …", flush=True)
         _t_step = time.time()
-        rc, el, tail, out = run_step(st, env)
+        rc, el, tail, out = run_step(_st_run, env)
         # 🔴 rc≠0 一律记 fail（**不再按 critical 降级成 warn**）—— 见 summarize() 的根因注释。
         #    critical 只决定"下游是否被跳过"，不决定"这算不算失败"。
         # 🆕 2026-11-08：**唯一例外 = 撞门禁单例锁**（rc=4「未执行任何域」）⇒ `skipped_locked`。
         #    它不是"失败"、也不是"跑过"（那晚 77 个域一个没跑），台账必须让人**一眼看出**；
         #    下游判据照旧不绿（`summarize` 落 SKIP(busy)、`exit_code` 非 0，见 ㉗d）。
         _lockblk = classify_lock_info(out, rc) if (not bool(crit)) else {}
-        state = "ok" if rc == 0 else ("skipped_locked" if _lockblk else "fail")
+        # 🆕 2026-11-12（DEF-20261112-09 §5-A）：被尾段预留收窄后超时 ⇒ **不是失败、是没跑完**
+        #    （`pending=True` ⇒ summarize 记 PARTIAL / rc=4，不把 b6 记成 fail；
+        #     b7/b8/b9 照跑，它们的 state 才是本单要保的读数）。
+        _budget_skip = bool(_capped and rc == 124)
+        state = ("ok" if rc == 0
+                 else (("skipped(budget)" if _budget_skip
+                        else ("skipped_locked" if _lockblk else "fail"))))
         # 🆕 IMP-20261015-08：在这里就分类"没跑完"（此处有**完整输出** out）。
         #    2026-11-03 DEF-20261103-06 起，台账 tail = 末尾 TAIL_KEEP 行 ∪ 最后 3 条失败行
         #    （见 step_tail）⇒ 失败行不会再被"提示明细"挤出台账。critical 步一律不享受
         #    pending 分类 ⇒ 关键步没跑完仍是 FAIL。
-        _pend = bool(rc) and not bool(crit) and not _lockblk and classify_pending(out, rc)
+        _pend = bool(rc) and not bool(crit) and not _lockblk and (
+            _budget_skip or classify_pending(out, rc))
         _rec = {"id": sid, "name": name, "rc": rc, "state": state,
                 "critical": bool(crit), "pending": _pend,
                 "elapsed_s": el, "tail": tail,
                 "argv": subprocess.list2cmdline(argv)}
+        if _capped:
+            _rec["budget_cap_s"] = round(float(_eff_tmo), 1)
+            _rec["budget_orig_s"] = round(float(tmo), 1)
         if _lockblk:
             _rec["lock_blocked"] = _lockblk
             _rec["note"] = (f"门禁单例锁占用（PID={_lockblk.get('holder_pid')}"
@@ -6274,11 +6469,20 @@ def main() -> int:
         #    现在：台账加 `timeout{budget_s,elapsed_s,gate_progress}` + 统一日志 WARN
         #    + stdout 显式一行（`gate_progress` 从日志数已完成域，见 `gate_progress()`）。
         if rc == 124:
-            _to = {"budget_s": tmo, "elapsed_s": el, "step": sid}
+            _to = {"budget_s": (_eff_tmo if _capped else tmo), "elapsed_s": el, "step": sid}
+            if _capped:
+                _to["capped"] = True
+                _to["budget_orig_s"] = tmo
+                _to["tail_reserve_s"] = _tail_reserve
             if sid == "b4":
                 _to["gate_progress"] = gate_progress(_t_step)
             _rec["timeout"] = _to
-            print(f"  ⏰ {sid} **步超时**：预算 {tmo}s 用尽（这不是判据红，是**没跑完**）")
+            if _budget_skip:
+                print(f"  ⏭ {sid} **预算被收窄后超时**：{int(_eff_tmo)}s 用尽"
+                      f"（原预算 {int(tmo)}s；尾段 {','.join(_tail_ids)} 预留 {int(_tail_reserve)}s）"
+                      f" ⇒ 台账记 `skipped(budget)`，整轮 PARTIAL —— 不是「跑过且红」")
+            else:
+                print(f"  ⏰ {sid} **步超时**：预算 {tmo}s 用尽（这不是判据红，是**没跑完**）")
             _gp = _to.get("gate_progress") or {}
             if sid == "b4":
                 print(f"     门禁进度：已跑 {_gp.get('domains_done')} 个域"
@@ -6341,6 +6545,18 @@ def main() -> int:
            # 「未跑完(4)」与「真失败(1)」，不必再反推 rc/verdict 的组合。
            "exit_code": exit_code(failed_any, pending_any, busy_any,
                                   yield_failed=yield_abort is not None)}
+    # 🆕 2026-11-12（DEF-20261112-12 §6-④）：**超支域在台账里显式记 degraded**
+    #    —— 不是等它被 rc=124 杀掉才在事后猜（11-12 那轮就是这么"莫名被杀"的）。
+    #    账是 `estimated=true` 的历史预测（p90），只报不判；执行逻辑不动（拆轴是 11 号单）。
+    _cap_rep = _capacity_report()
+    if _cap_rep and (_cap_rep.get("over_budget") or _cap_rep.get("recon_failed")):
+        doc["capacity"] = {"degraded": True,
+                           "over_budget": _cap_rep["over_budget"],
+                           "killed": _cap_rep["killed"],
+                           "recon_failed": _cap_rep["recon_failed"],
+                           "window": _cap_rep["window"], "estimated": True,
+                           "note": "需求=近 N 次实跑 p90；超支域按 DEF-20261112-11 拆轴，"
+                                   "本相位不放宽任何步"}
     # 🔴 2026-10-24（老板 grill 选项 A：保留逃生口，但每次使用必须留痕）：
     # `--no-writer-guard` 关掉的是「进程名启发式」这半条守卫（文件锁仍独占），
     # 属**有限放宽**。此前它只打在 stdout 一行里，台账查不到 ⇒ 事后无法回答
