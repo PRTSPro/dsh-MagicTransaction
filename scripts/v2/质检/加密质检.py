@@ -2334,6 +2334,48 @@ MARK_SYM_MIN_ROWS = 30
 #: 🔴 自检钉住"两处同值"（`_selftest` 里读 `加密归档源.py` 源码比对）——改一处即红。
 MARK_PRICE_FLOOR = _date(2020, 1, 1)
 
+#: 🔴 daily 归档的物理起点（= `落地\加密归档源.py::MARK_PRICE_DAILY_START`；自检 ⑦b 钉住同值）。
+#: 2026-11-12 DEF-20261112-04：monthly 归档存在**整段缺小时**的洞（2026-06-29 / 2022-10-02 全天），
+#: 而同一时刻的 daily 文件是齐的 ⇒ 归因**必须也看 daily**，否则"每天都能补的行"会被报成
+#: 「源侧缺（不可愈）」，判据在骗人（运维据此得出"补不动"的错误结论）。
+MARK_PRICE_DAILY_START = _date(2019, 12, 23)
+
+
+def _mp_archive_hours_from_gz(path) -> set:
+    """解一个「`.gz` 里装 **zip**、zip 里装 CSV」的标记价归档 → 有标记价的整点毫秒集合。
+
+    ⚠️ 归档 CSV **无表头**、`open_time` 2025 年起可能给**微秒** ⇒ 按数量级归一到毫秒。
+    只有 `close > 0` 的行才算"有标记价"（源偶尔给空列）。解析失败**抛异常**（由调用方记
+    `unknown`）—— 不许静默当成"源侧缺"，那会低估可补量。
+    """
+    import gzip
+    import io
+    import zipfile
+    raw = gzip.decompress(path.read_bytes())
+    if raw[:2] != b"PK":
+        raise RuntimeError(f"{path.name}: gunzip 后不是 zip 容器（前 4 字节 {raw[:4]!r}）")
+    zf = zipfile.ZipFile(io.BytesIO(raw))
+    names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+    if not names:
+        raise RuntimeError(f"{path.name}: zip 内无 csv（{zf.namelist()[:5]}）")
+    out = set()
+    for ln in zf.read(names[0]).decode("utf-8", "replace").splitlines():
+        p = ln.split(",")
+        if not p or not p[0].strip().isdigit():
+            continue                                 # 表头/空行
+        t = int(p[0])
+        if t > 10 ** 15:
+            t //= 1000                               # 微秒 → 毫秒
+        elif t < 10 ** 11:
+            t *= 1000                                # 秒 → 毫秒
+        try:
+            if not (float(p[4]) > 0):                # close 必须可解析且 > 0
+                continue
+        except (IndexError, ValueError):
+            continue
+        out.add(t)
+    return out
+
 
 def _mark_price_archive_hours(sym: str, month: str, *, raw_root=None,
                               cache: dict | None = None) -> set | None:
@@ -2344,53 +2386,46 @@ def _mark_price_archive_hours(sym: str, month: str, *, raw_root=None,
     而 `markPriceKlines` 归档该月只有 **696/720 根、恰缺 06-29 全天**（两种归档的洞不重合）。
     用 kline 当代理会把这一族**全判成"待补"**，让人反复去补一个源侧根本没有的洞。
 
-    读法（三层口径，`AGENTS.md` 硬约束 3b）：原始层 `.gz` 只是容器，**gunzip 后 = 源字节 = zip**
-    ⇒ 必须再解 zip 取包内 CSV。路径 `<RAW_ROOT>\\crypto\\<YYYY-MM-01>\\<SYM>.markPriceKlines.1h.gz`
-    （月度归档落在月首日的目录下；实测 588/595 个 (符号,月) 对命中）。
+    🔴 **两档必须取并集**（2026-11-12，DEF-20261112-04）：monthly 归档存在**整段缺小时**的洞
+    （06-29 / 2022-10-02 整天），而同一时刻的 **daily 归档是齐的**。只读 monthly 会把
+    "每天都能补的行"报成「源侧缺（不可愈）」—— 判据在骗人，运维据此得出"补不动"的错误结论。
+    因此：monthly（月首日目录下的 `.gz`）∪ daily（`<YYYY-MM-DD>/<SYM>.markPriceKlines.1h.daily.gz`，
+    仅 `>= MARK_PRICE_DAILY_START` 的月份才有）。
 
-    ⚠️ 归档 CSV **无表头**、`open_time` 2025 年起可能给**微秒** ⇒ 按数量级归一到毫秒。
-    只有 `close > 0` 的行才算"有标记价"（源偶尔给空列）。
-    解析失败**抛异常**（由调用方记 `unknown`）—— 不许静默当成"源侧缺"，那会低估可补量。
+    读法（三层口径，`AGENTS.md` 硬约束 3b）：原始层 `.gz` 只是容器，**gunzip 后 = 源字节 = zip**
+    ⇒ 必须再解 zip 取包内 CSV。月度路径 `<RAW_ROOT>\\crypto\\<YYYY-MM-01>\\<SYM>.markPriceKlines.1h.gz`
+    （实测 588/595 个 (符号,月) 对命中）；daily 路径
+    `<RAW_ROOT>\\crypto\\<YYYY-MM-DD>\\<SYM>.markPriceKlines.1h.daily.gz`。
+
+    解析失败**抛异常**（由调用方记 `unknown`），两档任一坏都不许静默当成"源侧缺"。
     """
-    import gzip
-    import io
-    import zipfile
     from pathlib import Path as _P
     root = _P(raw_root) if raw_root is not None else _RAW_ROOT
     ck = (sym, month)
     if cache is not None and ck in cache:
         return cache[ck]
-    f = root / "crypto" / f"{month}-01" / f"{sym}.markPriceKlines.1h.gz"
-    out: set | None
-    if not f.is_file():
-        out = None                                   # 该月没有归档 ⇒ 物理不可补
-    else:
-        raw = gzip.decompress(f.read_bytes())
-        if raw[:2] != b"PK":
-            raise RuntimeError(f"{f.name}: gunzip 后不是 zip 容器（前 4 字节 {raw[:4]!r}）")
-        zf = zipfile.ZipFile(io.BytesIO(raw))
-        names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
-        if not names:
-            raise RuntimeError(f"{f.name}: zip 内无 csv（{zf.namelist()[:5]}）")
-        out = set()
-        for ln in zf.read(names[0]).decode("utf-8", "replace").splitlines():
-            p = ln.split(",")
-            if not p or not p[0].strip().isdigit():
-                continue                             # 表头/空行
-            t = int(p[0])
-            if t > 10 ** 15:
-                t //= 1000                           # 微秒 → 毫秒
-            elif t < 10 ** 11:
-                t *= 1000                            # 秒 → 毫秒
-            try:
-                if not (float(p[4]) > 0):            # close 必须可解析且 > 0
-                    continue
-            except (IndexError, ValueError):
+    crypto = root / "crypto"
+    hours: set | None = None
+    f = crypto / f"{month}-01" / f"{sym}.markPriceKlines.1h.gz"
+    if f.is_file():
+        hours = _mp_archive_hours_from_gz(f)
+    # ── daily 兜底档（DEF-20261112-04）：只要该月有 daily 物理起点之后的日目录就读 ──
+    try:
+        _y, _m = int(month[:4]), int(month[5:7])
+        _first = _date(_y, _m, 1)
+    except (TypeError, ValueError):
+        _first = None
+    if _first is not None and _first >= MARK_PRICE_DAILY_START:
+        import calendar
+        for _dd in range(1, calendar.monthrange(_y, _m)[1] + 1):
+            p = crypto / f"{month}-{_dd:02d}" / f"{sym}.markPriceKlines.1h.daily.gz"
+            if not p.is_file():
                 continue
-            out.add(t)
+            ds = _mp_archive_hours_from_gz(p)
+            hours = ds if hours is None else hours | ds
     if cache is not None:
-        cache[ck] = out
-    return out
+        cache[ck] = hours
+    return hours
 
 
 def _hour_ms(ts) -> int:
@@ -2483,7 +2518,8 @@ def _selftest_c10_attrib_cases() -> list:
       · 把解析失败吞成"源侧缺"⇒ ④红（会**低估**可补量，指错修复动作）；
       · 分支漏写一支（丢行）⇒ ⑤红（函数内不变量 raise，这里也复核）；
       · `_mark_price_archive_hours` 少解一层（只 gunzip 不解 zip）⇒ ⑥红（现场 `.gz` 里是 zip）；
-      · 归档起点与 `加密归档源.py` 分叉 ⇒ ⑦红。
+      · 删掉 daily 档（只读 monthly）⇒ ⑥b/⑩红（monthly 缺、daily 有 ⇒ 可补行被误报成源侧缺）；
+      · 归档起点与 `加密归档源.py` 分叉 ⇒ ⑦红；daily 起点分叉 ⇒ ⑦b 红。
     """
     import gzip as _gz
     import io as _io
@@ -2547,15 +2583,40 @@ def _selftest_c10_attrib_cases() -> list:
         with _zf.ZipFile(buf, "w") as z:
             z.writestr("A-1h-2026-06.csv", csv)
         (base / "A.markPriceKlines.1h.gz").write_bytes(_gz.compress(buf.getvalue()))
+        # ⑥b 的 daily 夹具（DEF-20261112-04）：monthly **没有** H_HOLE 那一格，daily 有 ⇒ 并集里必须有它。
+        #    H_HOLE = 2026-06-29 08:00Z ⇒ 1782720000000（同样独立算出的字面量）。
+        H_HOLE_MS = 1782720000000
+        dbase = _P(d) / "crypto" / "2026-06-29"
+        dbase.mkdir(parents=True)
+        dcsv = (f"{H_HOLE_MS},1,2,0.5,123.5,9,{H_HOLE_MS + 3599999},0,0,0,0,0\n")
+        dbuf = _io.BytesIO()
+        with _zf.ZipFile(dbuf, "w") as z:
+            z.writestr("A-1h-2026-06-29.csv", dcsv)
+        (dbase / "A.markPriceKlines.1h.daily.gz").write_bytes(_gz.compress(dbuf.getvalue()))
+        (dbase / "D.markPriceKlines.1h.daily.gz").write_bytes(_gz.compress(dbuf.getvalue()))
         cache: dict = {}
         got6 = _mark_price_archive_hours("A", MONTH, raw_root=_P(d), cache=cache)
         got6b = _mark_price_archive_hours("NOPE", MONTH, raw_root=_P(d), cache=cache)
         got6c = _mark_price_archive_hours("A", MONTH, raw_root=_P(d), cache=cache)  # 命中缓存
+        got6d = _mark_price_archive_hours("D", MONTH, raw_root=_P(d))
         cases.append((
             "C10归因⑥ 真读原始层：gz 里是 **zip**（gunzip 后须再解 zip）；`close<=0` 的行不算；"
             "无归档 ⇒ None；缓存复用一致",
-            got6 == {1719532800000} and got6b is None and got6c == got6,
+            got6 == {1719532800000, H_HOLE_MS} and got6b is None and got6c == got6,
             f"hours={got6} noarc={got6b}"))
+        cases.append((
+            "C10归因⑥b monthly **缺**该整点、daily **有** ⇒ 两档取并集；只有 daily 的符号也**不是** None"
+            "（只读 monthly 会把可补行报成「源侧缺」，判据在骗人 —— DEF-20261112-04）",
+            H_HOLE_MS in (got6 or set()) and got6d == {H_HOLE_MS},
+            f"union={got6} daily_only={got6d}"))
+        # ⑩ 归因联动：真实读盘时，只在 daily 里的那一格必须落 `pending`（不是 `source_absent`）
+        got10 = mark_price_attribution(
+            [("A", H_HOLE)], lambda s, m: _mark_price_archive_hours(s, m, raw_root=_P(d)))
+        cases.append((
+            "C10归因⑩ 只在 daily 归档里的整点 ⇒ 归因落 `待补`、**不落** `源侧缺`"
+            "（修前：monthly-only ⇒ absent+1，正是 2021-07 那 717 行被误报的机制）",
+            got10["pending"] == 1 and got10["source_absent"] == 0,
+            f"pending={got10['pending']} absent={got10['source_absent']}"))
 
     # ⑦ 归档起点与「加密归档源.py」同值（两处必须一个数，改一处就红）
     try:
@@ -2564,11 +2625,19 @@ def _selftest_c10_attrib_cases() -> list:
         m = _re.search(r"^MARK_PRICE_FLOOR\s*=\s*_date\((\d+),\s*(\d+),\s*(\d+)\)", src, _re.M)
         same = bool(m) and _date(int(m.group(1)), int(m.group(2)), int(m.group(3))) == \
             MARK_PRICE_FLOOR
+        # ⑦b daily 起点也必须同值（DEF-20261112-04：monthly∪daily 的边界由它决定）
+        m2 = _re.search(r"^MARK_PRICE_DAILY_START\s*=\s*_date\((\d+),\s*(\d+),\s*(\d+)\)",
+                        src, _re.M)
+        same2 = bool(m2) and _date(int(m2.group(1)), int(m2.group(2)), int(m2.group(3))) == \
+            MARK_PRICE_DAILY_START
     except OSError:
-        same = False
+        same = same2 = False
     cases.append(("C10归因⑦ 归档起点 `MARK_PRICE_FLOOR` 与 `落地\\加密归档源.py` **同值**"
                   "（分叉 ⇒ 归因边界与补齐脚本不一致，本条红）",
                   same, f"{MARK_PRICE_FLOOR}"))
+    cases.append(("C10归因⑦b daily 起点 `MARK_PRICE_DAILY_START` 与 `落地\\加密归档源.py` **同值**"
+                  "（分叉 ⇒ 两档并集边界与补齐脚本不一致，本条红）",
+                  same2, f"{MARK_PRICE_DAILY_START}"))
     # ⑧ 阈值一个字都没动（分归因不是放宽）
     cases.append(("C10归因⑧ 分归因**没有**放宽阈值：全库 1% / 逐符号 90% / 30 行豁免 仍是原值",
                   (MARK_BAD_MAX_RATIO, MARK_SYM_MIN_COVER, MARK_SYM_MIN_ROWS) == (0.01, 0.90, 30),
