@@ -30,7 +30,7 @@ import re
 import shutil
 import sys
 import tempfile
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(r"E:\A-data")
@@ -178,13 +178,60 @@ def sort_key(t: dict):
             f.get("id", ""))
 
 
-def next_dirname(root: Path, today: str) -> str:
+#: 单日序号上限与顺延窗口（DEF-20261111-13）。上限写死 99 是**现状**，不是永恒设计：
+#: 改 3 位序号要同步 ID_RE/DIR_RE 与门禁判据，属于「定义什么算合格」，须老板签字。
+MAX_SEQ_PER_DAY = 99
+MAX_ROLLOVER_DAYS = 30
+
+
+def _find_dirname(root: Path, day: str) -> str | None:
+    """该日第一个空位；用满返回 None（不抛异常，顺延逻辑要能试多天）。"""
     used = {d.name for d in root.iterdir()} if root.exists() else set()
-    for n in range(1, 100):
-        cand = f"{today}-{n:02d}"
+    for n in range(1, MAX_SEQ_PER_DAY + 1):
+        cand = f"{day}-{n:02d}"
         if cand not in used:
             return cand
-    raise SystemExit("当日序号用尽（99）—— 换个日期或清理库")
+    return None
+
+
+def next_dirname(root: Path, today: str) -> str:
+    """兼容入口：只要目录名（自检/探针在用，签名不许变）。"""
+    return next_dirname_ex(root, today)[0]
+
+
+def next_dirname_ex(root: Path, today: str) -> tuple[str, str]:
+    """找下一个可用目录名 → `(dirname, 顺延说明)`；未顺延时说明为空串。
+
+    🔴 DEF-20261111-13（2026-11-12）：当日 01~99 用满后旧实现直接 `SystemExit`，
+    而 `main()` 又把字符串 code 拿去 `int()` ⇒ 用户看到 `ValueError` traceback 而不是处置建议
+    （2026-11-10 实测：用满 99 后 12 张被卡）。
+
+    现行处置 = **自动顺延到次日**（最多 `MAX_ROLLOVER_DAYS` 天），并把「原请求日期」
+    写进正文与输出 —— 证据不丢、id 形状不变。连续 30 天都满才 fail-closed；
+    **绝不覆盖旧目录、绝不自作主张改 2 位序号**。
+    """
+    base = datetime.strptime(today, "%Y%m%d")
+    for off in range(MAX_ROLLOVER_DAYS + 1):
+        day = (base + timedelta(days=off)).strftime("%Y%m%d")
+        cand = _find_dirname(root, day)
+        if cand:
+            note = "" if off == 0 else (
+                f"序号顺延：当日 {today} 已用满（{MAX_SEQ_PER_DAY}），"
+                f"目录日期 = {day}，原请求日期 = {today}")
+            return cand, note
+    raise SystemExit(
+        f"序号容量耗尽：{today} 起连续 {MAX_ROLLOVER_DAYS + 1} 天的 "
+        f"{MAX_SEQ_PER_DAY} 个序号全部用满 —— 清理库或人工指定日期"
+        "（2 位序号改 3 位需老板签字，不在本次修复范围）")
+
+
+def _system_exit_rc(e: SystemExit) -> int:
+    """`SystemExit.code` → 进程退出码。
+
+    🔴 字符串 code 是**人读提示**，不是数字码。旧实现 `int(e.code or 0)` 在这里二次崩
+    （DEF-20261111-13）⇒ 字符串一律映射成 rc=2（用法/容量类错误），由调用方打印原文。
+    """
+    return 2 if isinstance(e.code, str) else int(e.code or 0)
 
 
 def _write_with_bak(p: Path, text: str) -> None:
@@ -220,7 +267,7 @@ def cmd_new(args: list[str]) -> int:
         return 2
     today = date.today().strftime("%Y%m%d")
     DEFECT_ROOT.mkdir(parents=True, exist_ok=True)
-    dirname = next_dirname(DEFECT_ROOT, today)
+    dirname, rollover = next_dirname_ex(DEFECT_ROOT, today)
     d = DEFECT_ROOT / dirname
     d.mkdir()
     tid = f"DEF-{dirname}"
@@ -232,7 +279,8 @@ def cmd_new(args: list[str]) -> int:
         "", f"# {tid} · {title}", "",
         "> 状态：`open`（出单 2026-xx-xx）｜六段缺段 = 没写完｜证据放本目录、**只增不改**",
         "",
-    ] + [f"## {i + 1}. {s}\n\n（待填）\n" for i, s in enumerate(SECTIONS)])
+    ] + ([f"> ⚠️ {rollover}", ""] if rollover else [])
+      + [f"## {i + 1}. {s}\n\n（待填）\n" for i, s in enumerate(SECTIONS)])
     _write_with_bak(d / "缺陷单.md", front + body)
     copied: list[str] = []
     for ev in opt.get("--evidence", []) or []:
@@ -243,6 +291,8 @@ def cmd_new(args: list[str]) -> int:
         shutil.copy2(p, d / ("证据_" + p.name))
         copied.append("证据_" + p.name)
     print(f"✓ 出单 {tid}")
+    if rollover:
+        print(f"  ⚠️ {rollover}")
     print(f"  单据：{d / '缺陷单.md'}")
     if copied:
         print(f"  证据：{', '.join(copied)}")
@@ -497,6 +547,17 @@ def self_test() -> int:
         # next_dirname 不复用
         n1 = next_dirname(tmp, "20261016")
         cases.append(("new 序号不复用", n1 == "20261016-03", n1))
+        # ⑮（2026-11-12，DEF-20261111-13）：当日 99 个序号用满 ⇒ 顺延次日，不再抛裸字符串
+        roll = tmp / "roll"
+        roll.mkdir()
+        for _i in range(1, MAX_SEQ_PER_DAY + 1):
+            (roll / f"20270101-{_i:02d}").mkdir()
+        n2, note2 = next_dirname_ex(roll, "20270101")
+        cases.append(("⑮ 当日 99 满 ⇒ 自动顺延次日 01", n2 == "20270102-01", n2))
+        cases.append(("⑮ 顺延说明写明原请求日期与目录日期",
+                      "序号顺延" in note2 and "20270101" in note2 and "20270102" in note2, note2))
+        cases.append(("⑮ SystemExit 字符串 code ⇒ rc=2（不再 int() 二次崩）",
+                      _system_exit_rc(SystemExit("当日序号用尽（99）")) == 2, ""))
         # parse_frontmatter 值里带冒号只切第一个
         cases.append(("值含冒号只切第一个",
                       parse_frontmatter("---\ntitle: a: b\n---\n").get("title") == "a: b", ""))
@@ -588,7 +649,10 @@ def main() -> int:
         if cmd == "sync":
             return cmd_sync(rest)
     except SystemExit as e:
-        return int(e.code or 0)
+        # 字符串 code = 人读提示（容量耗尽等）。旧实现直接 int() ⇒ ValueError traceback。
+        if isinstance(e.code, str):
+            print(f"✗ {e.code}", file=sys.stderr)
+        return _system_exit_rc(e)
     print(f"未知子命令：{cmd}（new|list|show|close|reopen|note|sync|--self-test）", file=sys.stderr)
     return 2
 

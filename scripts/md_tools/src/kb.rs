@@ -180,16 +180,17 @@ pub struct Card {
 impl Card {
     /// decide 级是否**真的生效**：必须签字（DEC-4）。没签字的 decide 卡只有引用权。
     pub fn is_signed(&self) -> bool {
-        self.level == "decide" && !self.owner.trim().is_empty() && !self.signed_at.trim().is_empty()
+        // `signed_at: null` / `owner: null` 是「没签」，不许当签字证据（DEF-20261111-22）。
+        self.level == "decide" && has_scalar(&self.owner) && has_scalar(&self.signed_at)
     }
     /// 本卡是否**已被取代**（有后继）。
     pub fn is_superseded(&self) -> bool {
-        !self.superseded_by.trim().is_empty()
+        has_scalar(&self.superseded_by)
     }
     /// 本卡引用的后继 id（0 或 1 个）。
     pub fn successor(&self) -> Option<&str> {
         let t = self.superseded_by.trim();
-        if t.is_empty() { None } else { Some(t) }
+        if has_scalar(t) { Some(t) } else { None }
     }
     pub fn source_display(&self) -> String {
         if self.source_ref.is_empty() {
@@ -209,6 +210,32 @@ fn strip_quotes(s: &str) -> String {
         }
     }
     t.to_string()
+}
+
+/// YAML 的**空值字面量**：`null` / `~` / `None`（大小写不敏感，允许被引号包着）。
+///
+/// 🔴 2026-11-12 DEF-20261111-22：此前 `supersedes: null` 被 `strip_quotes` 留成字面
+/// `"null"`，`parse_id_list` 当合法 id ⇒ `kb stats` 报悬挂 2；`superseded_by: null` 更糟，
+/// 让整张卡被判「已被取代」**静默踢出检索面**。YAML 里这些词表示「无值」而不是字符串，
+/// 所有「可选标量」字段都必须按空处理。
+fn is_null_literal(s: &str) -> bool {
+    let t = strip_quotes(s);
+    t == "~" || t.eq_ignore_ascii_case("null") || t.eq_ignore_ascii_case("none")
+}
+
+/// 标量字段取值：YAML 空值 → 空串（其余仍按 `strip_quotes` 去一层引号）。
+fn scalar_or_empty(s: &str) -> String {
+    if is_null_literal(s) {
+        String::new()
+    } else {
+        strip_quotes(s)
+    }
+}
+
+/// 标量是否有值：空串 / 纯空白 / YAML 空值字面量都算「无值」。
+fn has_scalar(s: &str) -> bool {
+    let t = strip_quotes(s);
+    !t.is_empty() && !is_null_literal(&t)
 }
 
 fn parse_tags(v: &str) -> Vec<String> {
@@ -318,12 +345,12 @@ fn apply_kv(c: &mut Card, k: &str, v: &str) {
         "source.ref" => c.source_ref = strip_quotes(v),
         "source.fetched_at" => c.fetched_at = strip_quotes(v),
         "owner" => c.owner = strip_quotes(v),
-        "signed_at" => c.signed_at = strip_quotes(v),
-        "review_by" => c.review_by = strip_quotes(v),
-        "supersedes" => c.supersedes = strip_quotes(v),
-        "superseded_by" => c.superseded_by = strip_quotes(v),
-        "valid_from" => c.valid_from = strip_quotes(v),
-        "valid_to" => c.valid_to = strip_quotes(v),
+        "signed_at" => c.signed_at = scalar_or_empty(v),
+        "review_by" => c.review_by = scalar_or_empty(v),
+        "supersedes" => c.supersedes = scalar_or_empty(v),
+        "superseded_by" => c.superseded_by = scalar_or_empty(v),
+        "valid_from" => c.valid_from = scalar_or_empty(v),
+        "valid_to" => c.valid_to = scalar_or_empty(v),
         "volatile" => c.volatile = strip_quotes(v).eq_ignore_ascii_case("true"),
         "verifiable" => c.verifiable = strip_quotes(v).eq_ignore_ascii_case("true"),
         "rule.expr" => c.rule_expr = strip_quotes(v),
@@ -532,7 +559,8 @@ fn parse_id_list(v: &str) -> Vec<String> {
             s.trim()
                 .trim_matches(|c| c == '\'' || c == '"' || c == '[' || c == ']')
         })
-        .filter(|s| !s.is_empty())
+        // YAML 空值不是 id：`supersedes: null` 不许变成一条指向 "null" 的指针。
+        .filter(|s| !s.is_empty() && !is_null_literal(s))
         .map(|s| s.to_string())
         .collect()
 }
@@ -5546,6 +5574,67 @@ mod tests {
         assert_eq!(c.rule_expr, "position_pct <= 0.15");
         assert!(c.body.contains("正文内容"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// 🔴 2026-11-12 DEF-20261111-22：YAML 的 `null` / `~` / `None` 是**无值**，不是字面 id。
+    ///
+    /// 不带本修复时本用例必须失败：`supersedes: null` 会变成一条指向 "null" 的悬挂指针，
+    /// `superseded_by: null` 会让整张卡被判「已被取代」而**静默踢出检索面**
+    /// （出单现场：stats 悬挂 2 / 已被取代 1，`kb search` 少 1 条）。
+    #[test]
+    fn yaml_null_supersede_keys_are_absent_and_card_stays_searchable() {
+        // ① 词法层：这些写法都必须认作空值；正常 id 仍照旧去引号。
+        for v in [
+            "null", "NULL", "Null", "~", "None", "none", "'null'", "\"None\"",
+        ] {
+            assert!(is_null_literal(v), "{v} 应被当作 YAML 空值");
+            assert!(!has_scalar(v), "{v} 不该算有值");
+        }
+        assert_eq!(scalar_or_empty("'A-1'"), "A-1", "正常 id 仍要去引号");
+        assert!(!has_scalar("  "), "纯空白 = 无值");
+
+        // ② 端到端：真解析两张卡（必须走 parse_card，构造 Card 会绕过 apply_kv）。
+        let dir = std::env::temp_dir().join(format!("kb_null_keys_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, md: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, md).unwrap();
+            parse_card(&p, "").unwrap()
+        };
+        let ctrl = write(
+            "QNT-TEST-001.md",
+            "---\nid: QNT-TEST-001\ntitle: 配对对照\nlevel: inform\n---\n\nzzdqrepro 对照。\n",
+        );
+        let nulled = write(
+            "PRAC-TEST-001.md",
+            "---\nid: PRAC-TEST-001\ntitle: 配对负证据\nlevel: inform\nsupersedes: null\nsuperseded_by: null\nsigned_at: null\nvalid_to: null\n---\n\nzzdqrepro 负证据。\n",
+        );
+        assert!(nulled.supersedes.is_empty(), "supersedes:null 必须归零");
+        assert!(
+            nulled.superseded_by.is_empty(),
+            "superseded_by:null 必须归零"
+        );
+        assert!(
+            nulled.signed_at.is_empty(),
+            "signed_at:null 不许被当成已签字（DEC-4）"
+        );
+        assert!(nulled.valid_to.is_empty(), "valid_to:null 不许成为失效线");
+
+        let cards = vec![ctrl, nulled.clone()];
+        let audit = audit_supersession(&cards);
+        assert!(audit.clean(), "null 键不许产生悬挂/不对称：{audit:?}");
+        assert_eq!(audit.n_superseded, 0, "null 后继不许判「已被取代」");
+        assert_eq!(audit.n_refs, 0, "null 不许计入取代指针");
+
+        let hits = search(&cards, "zzdqrepro", 5, None, None);
+        assert!(
+            hits.iter().any(|h| h.id == "PRAC-TEST-001"),
+            "null 键的卡必须留在检索面：{:?}",
+            hits.iter().map(|h| &h.id).collect::<Vec<_>>()
+        );
+        assert!(hits.iter().any(|h| h.id == "QNT-TEST-001"));
+        assert_eq!(hits.len(), 2, "两张卡都应命中：{:?}", hits.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
