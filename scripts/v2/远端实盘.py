@@ -39,6 +39,9 @@ r"""远端实盘.py —— **控制面**：本机操控服务器上的实盘容�
                                        # 镜像推送 + compose up -d + **首轮成功闸**
                                        # 首轮闸：容器换过 + 新 rc=0 + 新轮明细（≤--round-timeout），
                                        # 否则**自动回滚**到部署前 tag + 报红（DEF-20261101-06 §5③）
+                                       # 🔴 窗口缺省**按活跃策略周期 + 落库余量推导**（15m ⇒ 1200s，
+                                       #    绝不低于旧下限 480s）；显式 `--round-timeout` 仍可覆盖
+                                       #    （REQ-20261112-07：写死 480s 装不下一个 15m 周期 ⇒ 必假失败）
     remote deploy-strategy --file X.py [--apply] [--build] [--force] [--skip-parity]
                                        # 换策略一条命令（--build 连镜像一起更新）
                                        # 换策略一条命令（缺省只跑闸门=计划模式；--apply 才上传+切指针）
@@ -56,6 +59,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -63,6 +67,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
@@ -375,6 +380,93 @@ def _prev_crypto_tag(cfg: dict) -> str:
     return img.rsplit(":", 1)[1] if ":" in img else ""
 
 
+# ──────────────────── 部署闸的等待窗口 = 策略周期 + 落库延迟（REQ-20261112-07）────────────────────
+#
+# 事故（2026-11-12 实测）：`--round-timeout` 默认写死 480s，口径是"一个 5m bar + 调度余量"，
+# 但线上策略周期是 **15m** ⇒ 首行新轮明细要等下一个 15m 边界 **+ 约 2 分钟落库**
+# ⇒ 480s 窗口连一个完整周期都装不下，**健康部署被判假失败并自动回滚**
+# （实测等 482/480s 失败回滚；同一镜像换 `--round-timeout 1200` 一次成功）。
+# ⇒ 默认值不再写死：按「活跃/待部署策略的周期 + 落库与首轮计算余量」推导，
+#    且**绝不低于旧下限**（更小的窗口只会制造假红，不会更快发现真问题）。
+# 显式 `--round-timeout` 仍然原样生效（逃生口；不夹紧、不推导）。
+
+#: 旧默认值 = **下限**。任何推导结果都不许比它更激进。
+ROUND_TIMEOUT_FLOOR_S = 480.0
+#: 周期之外的余量：落库 ~120s（15m bar 关闭后约 2 分钟才落行）+ 首轮取数/计算 ~130s + 零头。
+#: 15m ⇒ 900 + 300 = **1200s**（与 2026-11-12 实测成功值一致）。
+ROUND_TIMEOUT_LAG_S = 300.0
+
+#: 周期单位 → 秒（策略文件里 `CONFIG["interval"]` / 指针 `interval` 用的就是这套写法）
+_INTERVAL_UNIT_S = {"m": 60, "h": 3600, "d": 86400}
+
+
+def interval_seconds(interval: Any) -> int | None:
+    """`"15m"` / `"4h"` / `"1d"` → 秒；认不出 ⇒ `None`（**不猜**，调用方退回旧下限）。纯函数。"""
+    s = str(interval or "").strip().lower()
+    m = re.fullmatch(r"(\d+)\s*([mhd])", s)
+    if not m:
+        return None
+    n = int(m.group(1))
+    if n <= 0:
+        return None
+    return n * _INTERVAL_UNIT_S[m.group(2)]
+
+
+def resolve_round_timeout(interval: Any, explicit: float | None) -> tuple[float, str]:
+    """部署闸等待窗口：**显式 > 按周期推导 > 旧下限**。纯函数。
+
+    返回 `(timeout_s, 来源说明)`（说明会原样打进日志/`--json`，让人看得出这个数从哪来）。
+
+    | 输入 | 结果 | 为什么 |
+    |:--|:--|:--|
+    | `explicit=60` | `60` | 显式传参**原样生效**（逃生口：宁可短、也要可控） |
+    | `interval="15m"` | `1200` | 900 + 300（一天一个周期装不下 ⇒ 必假失败） |
+    | `interval="1h"` | `3900` | 3600 + 300 |
+    | `interval="4h"` | `14700` | 14400 + 300（周期放大 ⇒ 窗口同步放大） |
+    | `interval="1m"` / `None` | `480` | 60 + 300 < 480 ⇒ 撞**旧下限**（不更激进） |
+    """
+    if explicit is not None:
+        return float(explicit), f"显式 --round-timeout {float(explicit):.0f}s（不推导、不夹紧）"
+    period = interval_seconds(interval)
+    if period is None:
+        return (ROUND_TIMEOUT_FLOOR_S,
+                f"周期未知（interval={interval!r}）⇒ 保守沿用旧下限 "
+                f"{ROUND_TIMEOUT_FLOOR_S:.0f}s（显式 --round-timeout 可覆盖）")
+    need = float(period) + ROUND_TIMEOUT_LAG_S
+    if need < ROUND_TIMEOUT_FLOOR_S:
+        return (ROUND_TIMEOUT_FLOOR_S,
+                f"按周期推导：{interval} = {period}s + 余量 {ROUND_TIMEOUT_LAG_S:.0f}s "
+                f"= {need:.0f}s < 旧下限 ⇒ 取 {ROUND_TIMEOUT_FLOOR_S:.0f}s")
+    return (need, f"按策略周期推导：{interval} = {period}s + 落库/计算余量 "
+                  f"{ROUND_TIMEOUT_LAG_S:.0f}s ⇒ {need:.0f}s（旧下限 {ROUND_TIMEOUT_FLOOR_S:.0f}s）")
+
+
+def _pointer_interval(cfg: dict, role: str, dep) -> tuple[Any, str]:
+    """读远端**活跃指针**里的 `interval`（**只读**，用于推导等待窗口）。
+
+    返回 `(interval, 来源说明)`；读不到 ⇒ `(None, 原因)` —— 不猜周期，退回旧下限。
+    `/state` 的宿主目录走 `_probe_script` 同一份解析（docker inspect + 回落），不另写一套。
+    """
+    try:
+        ev = _probe_rounds(cfg, dep)
+    except Exception as e:                              # noqa: BLE001 - 读不到不是错误，只是"推不出"
+        return None, f"读不到容器 /state 宿主目录（{type(e).__name__}）"
+    state_dir = (ev or {}).get("state")
+    if not state_dir:
+        return None, "容器 /state 宿主目录未知"
+    p = _ssh(cfg, f"cat {shlex.quote(str(state_dir))}/active_strategy.json 2>/dev/null || true",
+             timeout=60)
+    txt = (p.stdout or "").strip()
+    if not txt:
+        return None, f"{state_dir}/active_strategy.json 为空或不存在"
+    try:
+        ptr = json.loads(txt)
+    except json.JSONDecodeError:
+        return None, f"{state_dir}/active_strategy.json 不是合法 JSON"
+    iv = ptr.get("interval")
+    return (iv, f"活跃指针 {ptr.get('name') or '?'} 的 interval={iv!r}"
+                if iv else f"活跃指针没有 interval 字段（{state_dir}/active_strategy.json）")
+
 
 def cmd_deploy(a) -> int:
     cfg = _need_cfg("remote deploy", a.json)
@@ -425,6 +517,17 @@ def cmd_deploy(a) -> int:
     #    · 轮次基线：`State.StartedAt` 只有在**部署前**取才有对比意义
     #      （2026-11-01 实测：基线取在 up 之后 ⇒ `restarted` 恒 False ⇒ 健康的部署被判失败并自动回滚）。
     dep = _live(["deploy"]) if "crypto" in roles else None
+    # 🔴 等待窗口（REQ-20261112-07）：显式 > 按活跃策略周期推导 > 旧下限 480s。
+    #    **必须在 up 之前**推导 —— 用的是"当前活跃策略"的周期，这正是新容器要跑的那支；
+    #    推导只做**只读** ssh（读指针 + 容器 /state 宿主目录），不动任何状态。
+    if "crypto" in roles:
+        iv, iv_why = _pointer_interval(cfg, "crypto", dep)
+        rt, rt_why = resolve_round_timeout(iv, a.round_timeout)
+        rt_why = f"{rt_why}｜周期来源：{iv_why}"
+    else:
+        rt, rt_why = resolve_round_timeout(None, a.round_timeout)
+        rt_why = f"{rt_why}｜非 crypto 角色（本角色没有业务轮次闸）"
+    print(f"  [round-gate] timeout {rt:.0f}s ⇒ {rt_why}", flush=True)
     prev_tag = _prev_crypto_tag(cfg) if ("crypto" in roles and not a.dry_run) else ""
     pre_probe = (_probe_rounds(cfg, dep)
                  if (dep is not None and not a.dry_run) else None)
@@ -433,6 +536,8 @@ def cmd_deploy(a) -> int:
         out = "\n".join(f"  [{n}] {' '.join(c)}" for n, c in steps)
         _emit("remote deploy (dry-run)", {"ok": True, "dry_run": True, "roles": roles,
                                           "images": images,
+                                          "round_timeout": rt,
+                                          "round_timeout_why": rt_why,
                                           "steps": [{"step": n, "cmd": " ".join(c)}
                                                     for n, c in steps]},
               a.json, f"将要执行（**未执行、未上传**）：\n{out}")
@@ -458,12 +563,12 @@ def cmd_deploy(a) -> int:
     elif "crypto" not in roles:
         gate = {"state": "n/a", "detail": "只在 crypto 角色上判业务轮次"}
     else:
-        print(f"  [round-gate] 等首轮成功（≤{a.round_timeout:.0f}s）：容器换过 + 新 rc=0 + 新轮明细",
+        print(f"  [round-gate] 等首轮成功（≤{rt:.0f}s）：容器换过 + 新 rc=0 + 新轮明细",
               flush=True)
         print(f"  [round-gate] 基线（部署前）：started={pre_probe.get('started')} "
               f"轮明细={pre_probe.get('rounds_n')} 末行md5={str(pre_probe.get('rounds_md5'))[:8]}",
               flush=True)
-        gate = _round_gate(cfg, dep, baseline=pre_probe, timeout_s=a.round_timeout)
+        gate = _round_gate(cfg, dep, baseline=pre_probe, timeout_s=rt)
         if gate["state"] == "unknown":
             # 基线不可用 ⇒ 判不了（不许据此回滚，但必须报红，不许当成功）
             _audit("deploy", {"version": a.version, "roles": roles,
@@ -495,7 +600,7 @@ def cmd_deploy(a) -> int:
                                     encoding="utf-8", errors="replace")
                 # 回滚后**再看一眼活没活**（只看 rc=0，不要求新轮明细 —— 回滚不该再等一根 5m bar）
                 back = _round_gate(cfg, dep, baseline=pre_rb,
-                                   timeout_s=min(180.0, a.round_timeout),
+                                   timeout_s=min(180.0, rt),
                                    require_rows=False, poll_s=10.0)
                 rollback = {"to": prev_tag, "rc": rp.returncode,
                             "out": ((rp.stdout or "") + (rp.stderr or ""))[-800:],
@@ -888,11 +993,16 @@ def cmd_deploy_strategy(a) -> int:
             _emit(cmd, {"ok": False, "steps": steps}, a.json,
                   human + "\n✗ 新镜像本机冒烟失败（`active engine` 跑不通）⇒ 未上传，线上无变化")
             return 1
+        # 🔴 `--round-timeout` 用**待部署策略**的周期推导（REQ-20261112-07）：
+        #    此刻容器里还是**旧**策略，指针也没切 ⇒ 让 `deploy` 自己读指针会拿到旧周期
+        #    （15m → 4h 这种换法就会把窗口推导小，又变成假失败）。
+        _srt, _srt_why = resolve_round_timeout(spec.get("interval"), None)
         dp = subprocess.run([sys.executable, str(ROOT / "scripts" / "v2" / "远端实盘.py"),
                              "deploy", "--version", ver, "--role", "crypto",
+                             "--round-timeout", f"{_srt:.0f}",
                              *(["--json"] if a.json else [])],
                             capture_output=True, text=True, encoding="utf-8", errors="replace")
-        steps.append({"step": "deploy", **_srun(dp)})
+        steps.append({"step": "deploy", "round_timeout_why": _srt_why, **_srun(dp)})
         if dp.returncode != 0:
             # 🔴 这里失败**最常见的原因**已经不是"镜像推不上去"，而是「首轮成功闸」没过
             #    （DEF-20261101-06：容器起来了但 magic 每轮 rc=1，9 分钟全停）。
@@ -1162,7 +1272,9 @@ def cmd_audit(a) -> int:
     return 0
 
 
-def main(argv: list[str]) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """命令面定义。**独立成函数**：回归（`tests\\test_远端实盘_round_timeout.py`）
+    要在**不联网、不读配置**的前提下验默认值与参数守卫，不能再靠"跑一遍真命令"。"""
     ap = argparse.ArgumentParser(prog="远端实盘", description="远端实盘控制面（SSH 封装）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -1198,8 +1310,10 @@ def main(argv: list[str]) -> int:
                    help="只打印将要执行的命令，不执行、不上传")
     p.add_argument("--no-upload", action="store_true", help="镜像已在服务器上，只重建容器")
     p.add_argument("--round-timeout", type=float,
-                   default=480.0,
-                   help="等「首轮成功」的上限秒数（缺省 480 = 一个 5m bar + 调度余量）；"
+                   default=None,
+                   help="等「首轮成功」的上限秒数。**缺省按活跃/待部署策略的周期推导**："
+                        "周期 + 落库/计算余量 300s，且绝不低于旧下限 480s"
+                        "（15m 策略 ⇒ 1200s；REQ-20261112-07）。显式传值则**原样生效**、不推导；"
                         "超时 ⇒ 报红，能自动回滚就自动回滚")
     p.add_argument("--no-round-gate", action="store_true",
                    help="跳过「首轮成功」闸（**显式**跳过，会写进审计与输出；不建议）")
@@ -1247,7 +1361,11 @@ def main(argv: list[str]) -> int:
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_audit)
 
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str]) -> int:
+    a = build_parser().parse_args(argv)
     try:
         return a.fn(a)
     except subprocess.TimeoutExpired:
