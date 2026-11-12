@@ -2930,13 +2930,31 @@ def _crypto_batch_steps() -> list:
         #        （≈ **500s/(数据集×日)**）⇒ 4 个统计族/天 ≈ **2000s**，比步超时 1200s 还大；
         #      · `--max-days 3` 与 `--max-days 1` **都是 rc=1 + 「⏱ 预算用尽」+ 复检缺口 84 未变**（1160 / 1159s）；
         #        两者的差别只是"这一轮把 funding 推到第 3 天还是第 1 天"⇒ **保留 3 天（进度更多）**。
-        #    ⇒ 本轮**不再**靠调 argv 求绿：守住「`--budget` < 步超时」这一条 ⇒ 到点**优雅退出 rc=1**
+        #    ⇒ 那一轮**不再**靠调 argv 求绿：守住「`--budget` < 步超时」这一条 ⇒ 到点**优雅退出 rc=1**
         #      （绝不被硬超时砍成 rc=124，11-11 之前就是 124）；真正的修法见 DEF-20261111-20：
         #      ①vision 404 且已超 T+2 的缺口要**登记为不可补并移出队列**（否则每轮重试、缺口永不降）
         #      ②REST 统计族要**按数据集拆步或提并发**（现为串行 ~684 次 REST/数据集·日）。
-        #    判据 = 自检 ⑬t（budget < 步超时 ⇒ 优雅 rc=1；max_days < 扫窗口 7 天 ⇒ 分批≠缩覆盖）。
-        ("b6", "加密覆盖缺口自愈（vision/REST 补原始层 · 7 天扫窗口 / 单轮最多 3 天）",
-         Q("加密覆盖自愈.py") + ["--max-days", "3", "--budget", "1150"], ["b4"], False, 1200),
+        #    🔴 2026-11-13（`DEF-20261112-09 §5-B`，幕僚 02:10 派单）：`3 天 / 1150s` → **`1 天 / 300s`**
+        #      + 步超时 `1200 → 700`（预算 300 + 子进程单次上限 `max(120, budget) = 300` + 收尾/复检余量 100）。
+        #      为什么不是 500：2026-11-13 02:52 `--only b6` 实测跑 **421s**（预算检查只在
+        #      "每个 (数据集×日)" 之前做 ⇒ 在飞子进程会越界 121s；最坏 300 + 300 = 600）⇒
+        #      500s 会把 b6 硬砍成 `rc=124`（记 fail，不是 `skipped(budget)`）。700s 才让
+        #      "到点优雅 rc=1" 成为常态；它**不**削弱 A 的保护（真实生效值仍是
+        #      `min(700, deadline−now−600)`，慢日直接被收窄到几十秒）。
+        #      为什么切：11-12 实测 b0..b5 已吃掉 **8,265.9s**（b0 5,589.8 / b1 1,252.7 / b2 321.3 /
+        #      b3 26.7 / b4 19.3 / b5 1,056.1），只剩 **734s** 给 b6+b7+b8+b9 —— 而 b6 自身预算
+        #      1150s、b8 单项就 290~492s ⇒ **声明和结构性大于任务的 9,000s**。A（尾段预留 600s）保住了
+        #      "b7/b8/b9 有份额"，但没给 b6 减负：快日它仍独占 1150s，慢日又被 deadline 收窄到几十秒。
+        #      300s ⇒ 单轮只推**最老的那一天**（`todo_days = all_days[:1]`，7 天扫窗口不变 ⇒ 分批≠缩覆盖）。
+        #      ⚠️ **派单前提在本仓不成立（实测，见回传）**：`crypto-retry-1115/1515` 跑的是
+        #      `--phase crypto`，而 `crypto_batch_gate()` 在 `crypto_kline_symbols(day) ≥ 500` 时只开
+        #      **b5 补跑通道**（`CRYPTO_B5_CHANNEL = ("b5","b8")`，**无 b6**）；只有"当天库不齐"才 full 十步。
+        #      ⇒ 正常日 b6 的欠账**顺延到次日 08:30**，不是当天 11:15/15:15；要真挪下去得改 `--phase crypto`
+        #      的步表或新增相位（越出本单写权，已在回传里给方案）。
+        #    判据 = 自检 ⑬t（budget < 步超时 ⇒ 优雅 rc=1；max_days < 扫窗口 7 天 ⇒ 分批≠缩覆盖；
+        #      并钉死 1 天/300s/700s 三个现值 —— 改回 3/1150/1200 即红）。
+        ("b6", "加密覆盖缺口自愈（vision/REST 补原始层 · 7 天扫窗口 / 单轮最多 1 天）",
+         Q("加密覆盖自愈.py") + ["--max-days", "1", "--budget", "300"], ["b4"], False, 700),
         ("b7", "加密事实层自愈（C3 fact_stale → 重做 + 重载）",
          Q("加密事实层自愈.py") + ["--apply", "--max-days", "3", "--budget", "600"],
          ["b4"], False, 900),
@@ -3296,9 +3314,10 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
             # 🔴 2026-10-29（DEF-20261029-05 R4）那条结论要**更正一处**：原文写"加密的缺口自愈在
             #    `cryptonight`（23:00）的 n2b 步" —— 自 2026-11-03 起 `cryptonight` **没有调度载体**
             #    （`tasks.json` 只有 `crypto-batch` 08:30 + 11:15/15:15 的 `crypto` 重试），加密的
-            #    缺口自愈实际由 **cryptobatch 的 b6**（`加密覆盖自愈 --max-days 1 --budget 1150`；
-            #    2026-11-11 DEF-20261111-20 起：7 天扫窗口不变、单轮 1 天 —— 受控实测 REST 统计族 ≈183s/(数据集×日)，
-            #    3 天就吃光 1150s；单轮 1 天最坏 355+732 ≈ 1087s 才装得下）
+            #    缺口自愈实际由 **cryptobatch 的 b6**（`加密覆盖自愈 --max-days 1 --budget 300`；
+            #    2026-11-13 DEF-20261112-09 §5-B 起：7 天扫窗口不变、单轮 1 天、预算 300s —— 受控实测
+            #    REST 统计族 ≈183s/(数据集×日)，单日 4 族 ≈732s ⇒ 300s **只推进不收口**，欠账顺延次日；
+            #    旧值 3 天/1150s 在 11-12 的 8,265.9s 前置开销下已无意义）
             #    与 **b7**（`加密事实层自愈 --apply --max-days 3 --budget 600`）承担。
             #    本步仍给 crypto 400s（30 天窗口的兜底），但**不放大**：3250s 装不进 3600s 步超时。
             ("b1", "原始层补拉", [PY, str(ROOT / "scripts" / "v2" / "补拉原始层.py"),
@@ -3602,6 +3621,80 @@ def _task_timeout_sec(task_id: str) -> float:
     except Exception:                                           # noqa: BLE001
         return 0.0
     return 0.0
+
+
+def _argv_budget_flags(argv: list) -> str:
+    """从 argv 里摘出**预算类参数**（人读一行；只打印，不参与任何判据）。"""
+    out = []
+    for i, x in enumerate(argv):
+        if x in ("--budget", "--budget-per-dataset", "--budget-total", "--max-days") \
+                and i + 1 < len(argv):
+            out.append(f"{x} {argv[i + 1]}")
+    return " · ".join(out)
+
+
+def budget_summary(phase: str, steps: list, now: float | None = None) -> list[str]:
+    """本 phase 的**预算摘要**（人读文本；**只打印、不新增判据**）。
+
+    为什么要有（2026-11-13，DEF-20261112-09）：`--dry-run` 打印完步表就 `return 0`，而
+    "尾段预算"那行原先只在**拿到写锁之后**才打印 ⇒ 想在 08:25~10:45 之外核对预算算术，
+    只能读源码。这里把同一套函数（`tail_reserve_of` / `effective_step_timeout` /
+    `_task_timeout_sec`）**照原样**再跑一遍打印出来（同一份代码路径，不另写一份算术）。
+
+    恒等式（**由代码强制**，不是人抄的常数；算术本身 = `--self-test` ㉘a~㉘d 钉死）：
+      · 非尾段：`Σ min(自身预算, max(0, D − t − R))` ≤ `D − R`（`t` = 累计用时，`D` = timeoutSec）
+        ⇒ **尾段起跑时至少还剩 R 秒**；
+      · 尾段：本身**不收窄**（㉘b）⇒ 尾段自己的声明和（b7/b8/b9 = 2,400s）比 R 大，
+        **绝对最坏仍可越过 D** —— 这条边界必须明写（保命靠的是尾段**实测**需求 ≤ 526s，见下）；
+      另：**声明步超时之和 > D 是设计**：各步自身预算是"这一步最多能花多少"，不是"总预算的分配额"
+      （b0 的 7,320s 来自实测 p95 6,061.9s×1.2；按"声明和 ≤ 9000"去砍它，只会让主取数在常态日就失败）。
+    """
+    tails, reserve = tail_reserve_of(phase)
+    if not tails:
+        return []
+    task_id = PHASE_TASK_ID.get(phase, "")
+    total = _task_timeout_sec(task_id)
+    if total <= 0:
+        return [f"  预算摘要〔{phase}〕：⚠️ 读不到 tasks.json 的 `{task_id}.timeoutSec`"
+                f" ⇒ 本相位**不启用**尾段预留（退回旧行为）"]
+    _now = time.time() if now is None else now
+    deadline = _now + total
+    declared = sum(float(s[5]) for s in steps)
+    declared_tail = sum(float(s[5]) for s in steps if s[0] in tails)
+    out = [f"  预算摘要〔{phase}〕：任务 `{task_id}` timeoutSec={int(total)}s（真读 tasks.json）"
+           f"｜声明步超时之和 {int(declared)}s"
+           f"（非尾段 {int(declared - declared_tail)} + 尾段 {int(declared_tail)}）"
+           f"｜尾段 {'/'.join(tails)} 预留 {int(reserve)}s"]
+    t, worst, tail_t = _now, [], 0.0
+    for sid, _n, argv, _d, _c, tmo in steps:
+        if sid in tails and not tail_t:
+            tail_t = t - _now                       # 尾段起跑时的已用时（最坏情况口径）
+        eff, capped = effective_step_timeout(float(tmo), deadline, t, reserve, sid in tails)
+        worst.append(f"{sid} {int(tmo)}→{int(eff)}{'*' if capped else ''}")
+        t += eff
+    out.append("    逐步入表（自身→实际；*=被 deadline 收窄；按每步打满算 ⇒ **最坏情况上界**，不是预测）："
+               + " · ".join(worst))
+    _tail_txt = "/".join(tails)
+    if any(s[0] in tails for s in steps):          # `--only` 子集里没有尾段时不谎报"已用 0s"
+        out.append(f"    恒等式①（A 的真正的保证）：尾段起跑时已用 {int(tail_t)}s ≤ D−R = {int(total - reserve)}s"
+                   f" ⇒ **{_tail_txt} 起跑时至少还剩 {int(reserve)}s**（余量 ≤0 的非尾步直接不启动）")
+    # 恒等式② 的数字**从步表里现读**（不硬编码）⇒ 改 b6 参数而忘了改文案时不会说谎
+    _b6 = next((s for s in steps if s[0] == "b6"), None)
+    if _b6 is not None:
+        _b6a, _b6tmo = list(_b6[2]), float(_b6[5])
+        _b6bg = float(_b6a[_b6a.index("--budget") + 1]) if "--budget" in _b6a else 0.0
+        _b6md = _b6a[_b6a.index("--max-days") + 1] if "--max-days" in _b6a else "?"
+        out.append(f"    恒等式②（B 的份额）：b6 自身预算 {int(_b6bg)}s < 步超时 {int(_b6tmo)}s"
+                   f" ⇒ 到点**优雅退出 rc=1**（不被硬砍 124）；单轮最多推 {_b6md} 天"
+                   f"（扫窗口不变，分批≠缩覆盖）")
+    out.append(f"    ⚠️ 已知边界（不是判据）：尾段**不吃收窄**（㉘b）⇒ 声明和 {int(declared_tail)}s > R={int(reserve)}s，"
+               f"绝对最坏可越过 D；保命依据是**实测** b7 12~28s + b8 290~492s + b9 3~6s ≤ 526s ≤ {int(reserve)}s"
+               f"（2026-11 观测，余量 74s）")
+    _bg = [f"{sid}: {_argv_budget_flags(argv)}" for sid, _n, argv, _d, _c, _t in steps
+           if _argv_budget_flags(argv)]
+    if _bg:
+        out.append("    预算类参数：" + " ｜ ".join(_bg))
+    return out
 
 
 #: 台账 `tail` 默认保留行数（2026-11-03 DEF-20261103-06：原来硬编码 3 行，
@@ -4651,15 +4744,20 @@ def _selftest() -> int:
     #   而 `--budget` 必须装进步超时（否则又会被硬超时砍成 124 —— 11-11 前的那个状态）。
     #   另钉一条语义：`--max-days` 只是**单轮上限**，必须 < 扫窗口 7 天（`WINDOW_DAYS`，与 C16 同口径）
     #   —— 谁把它当成"窗口"来调小（把 7 天覆盖缩成 3 天）⇒ 这条红。
+    #   🔴 2026-11-13（DEF-20261112-09 §5-B）：三个值都**钉死现值**（1 天 / 300s / 步超时 700s）。
+    #     理由：本次改动的全部意义就是"把 b6 的份额压到 300s"，被谁悄悄改回 3/1150/1200 ⇒
+    #     慢日它又能把尾段之前的时间吃光（A 只保 600s，其余仍归非尾段抢）。负例：改回任一旧值即红。
     _b6d = {s[0]: s for s in build_steps("cryptobatch", "20260101", "2026-01-01")}["b6"]
     _b6argv, _b6tmo = _b6d[2], _b6d[5]
     _b6md = int(_b6argv[_b6argv.index("--max-days") + 1])
     _b6bg = float(_b6argv[_b6argv.index("--budget") + 1])
     chk("⑬t b6：`--budget` < 步超时（到点**优雅退出 rc=1**，绝不被硬超时砍成 rc=124）；"
-        "且 max_days < 扫窗口 7 天（分批≠缩覆盖）",
-        _b6bg < _b6tmo and _b6md < 7,
-        f"budget={_b6bg}s < tmo={_b6tmo}s = {_b6bg < _b6tmo}；max_days={_b6md} < 7 = {_b6md < 7}"
-        "｜⚠️ 已知不可解：单日 4 统计族 ≈2000s > 步超时，故每轮必 rc=1（预算用尽）—— 见 DEF-20261111-20")
+        "max_days < 扫窗口 7 天（分批≠缩覆盖）；且 = 2026-11-13 定值 1 天/300s/步超时 700s",
+        _b6bg < _b6tmo and _b6md < 7 and (_b6md, int(_b6bg), int(_b6tmo)) == (1, 300, 700),
+        f"budget={_b6bg}s < tmo={_b6tmo}s = {_b6bg < _b6tmo}；max_days={_b6md} < 7 = {_b6md < 7}；"
+        f"现值 ({_b6md}, {int(_b6bg)}, {int(_b6tmo)}) 应为 (1, 300, 700)"
+        "｜⚠️ 已知不可解：单日 4 统计族 ≈732s ≫ 300s ⇒ 每轮必 rc=1（预算用尽、只推进一天）"
+        "—— 见 DEF-20261111-20 + DEF-20261112-09 回传（真修法是拆步/提并发/404 缺口出队）")
     # ⑬f'''' 步内心跳（2026-11-07）：b0 实测 101 分钟无任何输出 ⇒ 值班判不了"在动/卡住"。
     #   判据：①`run_step` 走带心跳的实现 ②间隔 ≤600s（10 分钟内必有采样）③心跳行含"在动/静默"。
     _src = open(__file__, encoding="utf-8").read()
@@ -6164,6 +6262,11 @@ def main() -> int:
         flag = "（跳过）" if sid in skip else ("（仅此）" if only and sid in only else "")
         print(f"  {sid:<4} {name:<24} [{tag}] deps={','.join(deps) or '-'} 超时={tmo}s {flag}")
         print(f"        {subprocess.list2cmdline(argv)}")
+    # 🔴 2026-11-13（DEF-20261112-09）：**预算摘要**——放在 `--dry-run` 之前，因为原来那行
+    #    "尾段预算"只在**拿到写锁之后**才打印 ⇒ 想在主跑窗口（08:25~10:45）之外核对算术，
+    #    只能读源码。这里只**打印**（`budget_summary` 复用真跑同一套函数），不新增任何判据。
+    for _ln in budget_summary(a.phase, steps):
+        print(_ln)
     if a.dry_run:
         print("\n（--dry-run：未执行）")
         return 0
