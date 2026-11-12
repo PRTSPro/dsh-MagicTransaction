@@ -55,6 +55,7 @@ bars(实时 5m) → StrategyContext → strategy.signals(ctx) → decisions
 from __future__ import annotations
 
 from . import bars_cache  # noqa: E402  —— 实盘 bars 缓存（DEF-20261027-14）
+from . import idle  # noqa: E402  —— C11 跨轮次水位（REQ-20261112-04）
 from .intraday import _iso  # noqa: E402  —— 时间戳格式化复用同一份实现，避免两处漂移
 
 import argparse
@@ -1814,6 +1815,14 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
     —— 窗口质量必须**每轮可追溯**：策略窗口来自缓存，缓存覆盖不足时本轮"不下单"是
     **fail-closed 正确行为**，但如果没有这条明细，`selfcheck` 只能看到"一直没目标"，
     分不清"没信号"和"缓存坏了"（这正是缺陷单 §4 说的「判据抓不到」）。
+
+    ## 2026-11-12 追加「业务动作水位」`<state>/magic_last_action.json`（REQ-20261112-04）
+
+    本轮若构成**业务动作**（`planned>0` / `placed>0` / `gross` 与上一轮不同），把轮 `ts`
+    **单调**写进水位文件（实现 = `idle.py`，口径与 `selfcheck` 的 C11 共用一份）。
+    理由：轮明细只留 500 轮（15m 执行 bar ⇒ ≈31 个 4h 决策点）< C11 红线 **73 点**
+    ⇒ 只看窗口时"长空窗"永远只能报下界、红档**结构性不可达**（2026-11-12 实测：
+    真实空窗 36 点、C11 只报 31 点且称"判据未触发"）。水位不随窗口丢失，判据靠它测长空窗。
     """
     rec = {
         "ts": _iso(int(time.time() * 1000)),
@@ -1868,10 +1877,17 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         "cache": out.get("cache"),
     }
     path = st / "magic_rounds.jsonl"
+    prev_gross: float | None = None
     try:
         lines = []
         if path.exists():
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if lines:
+            # 上一轮的 gross：C11 口径里「目标变过」也算业务动作，判它必须跟上一轮比。
+            try:
+                prev_gross = float(json.loads(lines[-1]).get("gross"))
+            except (ValueError, TypeError, AttributeError):
+                prev_gross = None
         lines.append(json.dumps(rec, ensure_ascii=False))
         path.write_text("\n".join(lines[-ROUND_LOG_MAX:]) + "\n", encoding="utf-8")
     except Exception as e:                              # noqa: BLE001
@@ -1879,6 +1895,16 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         #    写失败若一声不响 ⇒ C7 会退化成"无明细"或"看到旧数据"。
         #    不阻断交易（明细是观测，不是业务），但必须留痕。
         print(f"[warn] magic_rounds.jsonl 写入失败：{type(e).__name__}: {e}", file=sys.stderr)
+    # 🔴 2026-11-12（REQ-20261112-04）：**跨轮次水位** —— 轮明细只留 500 轮（15m 执行 bar
+    #    ⇒ ≈31 个 4h 决策点），比 C11 红线 73 点**短** ⇒ 只读窗口时红档结构性不可达
+    #    （真实空窗再长也只报"窗口起点起算"的下界）。水位不随滚动丢失，判据靠它测长空窗。
+    #    口径 = `idle.action_reason()`（与 `selfcheck._idle_check` **同一份实现**，别各写一套）。
+    if rec["exec_on"] and not rec["dry"]:
+        why = idle.action_reason(planned=rec.get("planned"), placed=rec.get("placed"),
+                                 gross=rec.get("gross"), prev_gross=prev_gross)
+        if why:
+            idle.write_last_action(st, rec["ts"], bar=rec.get("bar"), why=why,
+                                   src="magic", writer="live_crypto.magic")
 
 
 def main(argv: list[str] | None = None) -> int:

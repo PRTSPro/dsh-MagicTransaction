@@ -10,7 +10,7 @@ r"""test_selfcheck_signals.py —— selfcheck 的**业务判据**回归（DEF-2
 | ① | C7「有信号未落单」按 **`gross>0`** 判（不是 `targets` 计数） | `_nonzero_targets()` 改回 `int(r['targets'])>0` ⇒ T2/T3 红 |
 | ② | C7 真有非零目标 + `placed=0` ⇒ **仍红** | 删掉 `bad.append(r)` 分支 ⇒ T2 红 |
 | ③ | C10「对账非空转」：`checked.orders/trades` 全 0 ⇒ **红** | `_check_reconcile_not_vacuous` 返回 True ⇒ V1/V2 红 |
-| ④ | C11「业务非空转」：**连续空决策点** 黄 ≥35 / 红 ≥73（**1 点 = 活跃策略的信号栅格**：`grid_hours=4` ⇒ 4h/点；执行 bar 只是盯市栅格）+ 独立硬判据「连续 3 轮 planned>0 但 placed==0」 | 点宽改回执行 bar ⇒ **A1/A2/A3 红**；把栅格一律当 4h ⇒ **B1/B2 红**；红线放大到 75 点 ⇒ A2 红；删掉硬判据 ⇒ I10 绿 ⇒ 红；恢复按 strategy 名过滤 ⇒ **A5 红** |
+| ④ | C11「业务非空转」：**连续空决策点** 黄 ≥35 / 红 ≥73（**1 点 = 活跃策略的信号栅格**：`grid_hours=4` ⇒ 4h/点；执行 bar 只是盯市栅格）+ 独立硬判据「连续 3 轮 planned>0 但 placed==0」；观测窗只有 500 轮 ≈31 点 ⇒ 长空窗靠「水位 `magic_last_action.json` / 台账 `orders.max(intent_ts)`」补齐 | 点宽改回执行 bar ⇒ **A1/A2/A3 红**；把栅格一律当 4h ⇒ **B1/B2 红**；红线放大到 75 点 ⇒ A2 红；删掉硬判据 ⇒ I10 绿 ⇒ 红；恢复按 strategy 名过滤 ⇒ **A5 红**；把跨窗口水位/台账兜底关掉（只信窗口）⇒ **N1/N2/N3 红**（2026-11-12） |
 | ⑤ | C1 心跳的 `last_age` 用**本地**时间（UTC 基准会让它恒负 ⇒ 永久绿） | 把 `datetime.now()` 改回 `datetime.now(timezone.utc)` ⇒ H2 红 |
 
 ## 为什么必须"空仓期绿、真故障红"两条同时钉
@@ -214,6 +214,8 @@ def t_c11() -> None:
       · 删掉「连续 N 轮 planned>0 但 placed==0」硬判据 ⇒ I10 变绿 ⇒ 红；
       · 把 `_at_target_only` 的排除去掉 ⇒ I12 红（健康稳态被误判）；
       · 恢复"按 strategy 名过滤" ⇒ **A5 红**（改名/换版会把空窗时钟清零）。
+      · 关掉跨窗口兜底（`_idle_ext_last_ms` 返回 None = 只信 500 轮窗口）⇒ **N1/N2/N3 红**
+        —— 窗口只有 ≈31 点 < 红线 73，长空窗必须靠水位 / 台账补齐（2026-11-12，REQ-20261112-04）。
     """
     print("\n== C11 业务非空转（点宽 = 信号栅格，2026-11-10 口径更正）==")
     now = int(time.time() * 1000)
@@ -363,6 +365,82 @@ def t_c11() -> None:
         IN.load_spec = old_spec
     ok("I15 check() 的 C11 带 level=warn（黄）", c11.get("level") == "warn", c11)
     ok("I15 黄档 ok=True（不改 rc）", c11["ok"] is True, c11)
+
+    # ── N 组：观测窗盲区（2026-11-12，REQ-20261112-04）────────────────────────────
+    # 线上留存只有 `magic.ROUND_LOG_MAX`=500 轮 × 15m = 125h ≈ **31 个 4h 点** < 红线 73
+    # ⇒ 只信窗口时"长空窗"永远报 31 点、黄/红**结构性不可达**（2026-11-12 实测：真实空窗
+    # 36 点，旧实现报 31 点 + "判据未触发"）。修法 = 窗口内无动作时，起点改取
+    # 「水位 `magic_last_action.json` / 台账 `orders.max(intent_ts)`」里更晚的那个
+    # （两者都是"最后一次业务动作"的直接证据）。
+    import duckdb                                                # noqa: PLC0415
+
+    from live_crypto import idle as IDLE                         # noqa: PLC0415
+
+    def window31() -> Path:
+        """复刻线上留存形状：497 轮 × 15m ≈ 31 点，**全无业务动作**。"""
+        return _rounds(series(31 * 4 * 3_600_000, gross=0.0))
+
+    def ledger(d: Path, intent_ts: str) -> None:
+        con = duckdb.connect(str(d / "ledger.duckdb"))
+        con.execute("CREATE TABLE orders (client_order_id VARCHAR, symbol VARCHAR, side VARCHAR,"
+                    " qty DOUBLE, status VARCHAR, intent_ts VARCHAR, result_ts VARCHAR)")
+        con.execute("INSERT INTO orders VALUES ('t-1','BTCUSDT','SELL',0.1,'FILLED',?,?)",
+                    [intent_ts, intent_ts])
+        con.close()
+
+    # N1 水位 35 点（黄线端点）⇒ **黄**。回退兜底 ⇒ 只报 31 点、level=ok ⇒ 本条红。
+    d = window31()
+    IDLE.write_last_action(d, S._iso(now - 35 * 4 * 3_600_000), why="placed", src="magic")
+    v = S._idle_check(d, now_ms=now, spec=sp4)                    # noqa: SLF001
+    ok("N1 窗口内无动作、水位 35 点 ⇒ 黄", v["level"] == "warn", v)
+    ok("N1 点数 = 35（不再被窗口夹成 31）", int(v["points"]) == 35, v["points"])
+    ok("N1 叙述标明起点来自水位", "magic_last_action.json" in v["detail"], v["detail"])
+    ok("N1 叙述明说窗口只覆盖 31 点 < 红线", "窗口只覆盖 31 点 < 红线 73" in v["detail"],
+       v["detail"])
+
+    # N2 水位 73 点（红线端点）⇒ **红** —— 修复前这一档**不可能**出现
+    d = window31()
+    IDLE.write_last_action(d, S._iso(now - 73 * 4 * 3_600_000), why="placed", src="magic")
+    v = S._idle_check(d, now_ms=now, spec=sp4)                    # noqa: SLF001
+    ok("N2 窗口内无动作、水位 73 点 ⇒ 红", not v["ok"] and v["level"] == "fail", v)
+
+    # N3 水位上线**之前**的历史空窗：没有水位文件，只有台账 ⇒ 也要红（bootstrap 路径）
+    d = window31()
+    ledger(d, S._iso(now - 73 * 4 * 3_600_000))
+    v = S._idle_check(d, now_ms=now, spec=sp4)                    # noqa: SLF001
+    ok("N3 无水位、台账末次下单 73 点 ⇒ 红", not v["ok"], v["detail"])
+    ok("N3 叙述标明台账是下界口径", "下界" in v["detail"], v["detail"])
+
+    # N4 保守性：窗口内**有**动作 ⇒ 不被"更早"的水位拉长空窗（只取更晚者）
+    #    ⚠️ `series()` 是**从 now 往回**铺：`recs[0]` = 最新一轮，`recs[-1]` = 最早一轮
+    recs = series(31 * 4 * 3_600_000, gross=0.0)
+    recs[0] = _r(ts=recs[0]["ts"], gross=0.5, planned=1, placed=1)
+    d = _rounds(recs)
+    IDLE.write_last_action(d, S._iso(now - 100 * 4 * 3_600_000), why="placed", src="magic")
+    v = S._idle_check(d, now_ms=now, spec=sp4)                    # noqa: SLF001
+    ok("N4 窗口末轮有动作 + 更早的水位 ⇒ 空窗仍 ≈0（不被拉长）",
+       v["ok"] and int(v["points"]) == 0, v)
+
+    # N5 水位**单调**（改名 / 清窗口 / 旧轮次回放都不许把空窗时钟往回拨）
+    d = Path(tempfile.mkdtemp())
+    ok("N5 水位首次写入成功",
+       IDLE.write_last_action(d, "2026-11-12T00:00:00", why="placed", src="magic"))
+    ok("N5 更旧的时间戳被拒（不覆盖）",
+       IDLE.write_last_action(d, "2026-11-11T00:00:00", why="placed", src="magic") is False)
+    eq("N5 读回仍是最新那条", (IDLE.read_last_action(d) or {}).get("ts"),
+       "2026-11-12T00:00:00")
+
+    # N6 两来源都在 ⇒ 取**更晚**的那个（空窗更短 = 更保守）
+    d = window31()
+    IDLE.write_last_action(d, S._iso(now - 40 * 4 * 3_600_000), why="placed", src="magic")
+    ledger(d, S._iso(now - 50 * 4 * 3_600_000))
+    ext = S._idle_ext_last_ms(d)                                  # noqa: SLF001
+    ok("N6 水位(40 点)比台账(50 点)晚 ⇒ 取水位", "magic_last_action.json" in ext["src"], ext)
+
+    # N7 三来源都没有 ⇒ 仍按窗口下界（31 点、ok），且叙述必须说"判据未触发"
+    v = S._idle_check(window31(), now_ms=now, spec=sp4)           # noqa: SLF001
+    ok("N7 无水位无台账 ⇒ 退回窗口下界 31 点、ok", v["ok"] and int(v["points"]) == 31, v)
+    ok("N7 叙述明说『判据未触发』", "判据未触发" in v["detail"], v["detail"])
 
 
 # ---------------------------------------------------------------- ⑥ C4 magic 目标↔持仓

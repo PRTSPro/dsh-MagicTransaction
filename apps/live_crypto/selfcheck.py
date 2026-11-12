@@ -82,7 +82,10 @@ NOFILL_STREAK_N = int(os.environ.get("ADATA_SELFCHECK_NOFILL_STREAK") or 3)
 #: C11 读多少轮明细（`magic_rounds.jsonl` 自身滚动保留 500 条 ≈ 5.2 天@15m 执行轮；
 #: 读满即可）。⚠️ **实测上限**：500 轮 ≈ 125h ≈ **31 个 4h 栅格点** ⇒ 4h 栅格策略的
 #: 红线（73 点 = 292h ≈ 12 天）**在这份留存里够不到**（见 `域演进与审查记录.md` 2026-11-10 节
-#: "已知限制"）。要跑满红档得扩 `magic.ROUND_LOG_MAX` 或改用台账成交时间（未做，需拍板）。
+#: "已知限制"）。🟢 2026-11-12（REQ-20261112-04）**已补齐**：窗口外的起点由
+#: 「业务动作水位 `<state>/magic_last_action.json`」（**单调只增**，`magic.py` 每轮真动作时推进）
+#: 与「台账 `orders.max(intent_ts)`（**下界**：只含真下单尝试）」兜底 —— 见 `_idle_ext_last_ms`；
+#: 不再靠扩 `ROUND_LOG_MAX`（500 轮是留存与解析成本的有意权衡）。
 IDLE_LOOKBACK_ROUNDS = 2000
 #: C3 对账新鲜度阈值（DEF-20261027-18）：缺省 11 分钟 = 2 根 5m bar + 60s 余量
 #: （老板 2026-10-27 拍板的口径：对账死了要在个位数分钟内被发现，而不是等 14 天 soak）。
@@ -804,6 +807,56 @@ def _idle_point_ms(grid_hours, bar_ms: int) -> tuple[int, str]:
     return max(60_000, int(bar_ms)), "无 grid_hours ⇒ 回落执行 bar 宽度"
 
 
+def _idle_ext_last_ms(state_dir: Path) -> dict:
+    """C11 的**跨窗口**「最后一次业务动作」来源（2026-11-12，REQ-20261112-04）。
+
+    返回 `{"ts_ms": int|None, "src": str, "note": str}`。`ts_ms is None` ⇒ 两个来源都取不到
+    （此时判据只能按窗口下界叙述，**不许**当成"空窗很小"）。
+
+    取**最晚**的（晚 = 空窗更短 = 更保守，不会凭空判红）：
+
+    * 水位 `<state>/magic_last_action.json`（`idle.py`；`magic` 每轮单调写，口径与 C11 同源）；
+    * 台账 `orders.max(intent_ts)` —— **下界**：只含"真下单尝试"，全程被风控拒的
+      `planned>0`、只改目标没下单的轮次在台账里**看不到** ⇒ 用它当唯一来源时空窗只会
+      偏长不会偏短，叙述里必须标出"下界"。
+    """
+    from . import idle as _idle                             # noqa: PLC0415
+
+    ts_ms: int | None = None
+    src, notes = "", []
+    wm = _idle.read_last_action(state_dir)
+    if wm and wm.get("ts"):
+        m = _ms_of(wm.get("ts"))
+        if m is None:
+            notes.append(f"水位 ts 读不懂({wm.get('ts')!r})")
+        else:
+            ts_ms, src = m, f"水位 {_idle.LAST_ACTION_FILE}"
+    else:
+        notes.append(f"无水位文件 {_idle.LAST_ACTION_FILE}")
+    try:
+        lp = Path(_ledger_path(state_dir))
+        if not lp.exists():
+            notes.append("无台账")
+        else:
+            import duckdb                                    # noqa: PLC0415
+
+            con = duckdb.connect(str(lp), read_only=True)
+            try:
+                row = con.execute("SELECT max(intent_ts) FROM orders").fetchone()
+            finally:
+                con.close()
+            m = _ms_of(row[0]) if row and row[0] else None
+            if m is None:
+                notes.append("台账无下单记录")
+            elif ts_ms is None or m > int(ts_ms):
+                ts_ms, src = m, "台账 orders.max(intent_ts)（下界：只含真下单尝试）"
+    except Exception as e:                                   # noqa: BLE001
+        # 台账是**兜底**来源：打不开就退回水位，绝不因此判红（判据本身不依赖台账，
+        # 与 C1/C4/… 那几条"台账打不开就红"的口径不同 —— 那几条的业务事实只在台账里）。
+        notes.append(f"台账不可用({type(e).__name__}: {str(e)[:60]})")
+    return {"ts_ms": ts_ms, "src": src, "note": "、".join(notes)}
+
+
 def _idle_check(state_dir: Path, *, now_ms: int, spec: dict | None = None,
                 bar_ms: int | None = None,
                 warn_points: float = IDLE_WARN_POINTS,
@@ -841,6 +894,23 @@ def _idle_check(state_dir: Path, *, now_ms: int, spec: dict | None = None,
     ⇒ 只有空窗判据时，"信号堆住不下单"会被算成"有动作"而永久绿。
     「已到目标」的合法拒单（差额 < 最小名义 / 不可量化，见 `_at_target_only`）**不算**这一条
     —— 否则 magic 这类权重再平衡策略的健康稳态会常红（2026-11-04 实测踩过）。
+
+    ## 观测窗（2026-11-12，REQ-20261112-04：窗口只有 ≈31 点 ⇒ 黄/红**结构性不可达**）
+
+    轮明细只留 `magic.ROUND_LOG_MAX`=500 轮（15m 执行 bar ⇒ 500×15min=125h ≈ **31 个 4h 点**），
+    比**红线 73 点短**、也常比黄线 35 点短 ⇒ 只看窗口时，空窗一旦超过窗口跨度，起点就永远被
+    夹在窗口第一轮：读数恒 ≈31 点、detail 只会说"本窗口内一次业务动作都没有"、**红档永远到不了**
+    （2026-11-12 实测：真实空窗 36 点，旧实现报 31 点并写"判据未触发"）。
+
+    ⇒ 空窗起点改取**三个来源里最晚**的那个（晚 = 空窗更短 = 更保守，**绝不凭空判红**）：
+
+    1. 窗口内最后一次业务动作（原口径，粒度最细：能识别 `gross` 变化）；
+    2. 水位 `<state>/magic_last_action.json`（`magic` 每轮**单调**写；实现 = `idle.py`，
+       业务动作口径与这里**同一份代码**，不各写一遍）；
+    3. 台账 `orders.max(intent_ts)`（**兜底**：水位上线前的历史空窗只能靠它回溯；它只含
+       "真下单尝试" ⇒ 拿它当唯一来源时读数只会偏长，detail 里必须标"下界"）。
+
+    窗口覆盖 < 红线时 detail **必须**写明"超出窗口的部分由哪个来源补齐"，不许只丢一个数。
 
     ⚠️ **本判据不按 `strategy` 名过滤**（与 C7 不同，理由见下）：
     C7 判"这一轮有没有漏落单"，必须按策略隔离（否则退休策略的坏轮次会指控新策略）；
@@ -909,22 +979,42 @@ def _idle_check(state_dir: Path, *, now_ms: int, spec: dict | None = None,
                            f"（独立硬判据，见 C11 docstring）{tail_note}")}
 
     if len(seq) < 2:
+        # 窗口判不了空转（EXEC 刚开 / 全是 dry 轮），但**水位/台账**判得了 ——
+        # 重部署不许把空窗时钟清零（理由见 docstring「不按 strategy 名过滤」条）。
+        ext = _idle_ext_last_ms(state_dir)
+        if ext["ts_ms"] is not None:
+            pts = (int(now_ms) - int(ext["ts_ms"])) / float(point_ms)
+            det = (f"会真下单的轮次只有 {len(seq)} 轮（EXEC 关 / dry 轮不算）⇒ 窗口判不了空转，"
+                   f"改按 {ext['src']} 算 **{int(pts)}** 点（点宽 {point_min:g} 分钟/点，"
+                   f"来源 {point_src}｜黄 {warn_points:g} / 红 {red_points:g}）{tail_note}")
+            if pts >= red_points:
+                return {"ok": False, "level": "fail", "points": pts, "point_ms": point_ms,
+                        "detail": det + " ⇒ **超过过去一年最长空窗**（11-08 基线最长 72 点）⇒ "
+                                         "查 ADATA_CRYPTO_EXEC 是否被关 / 目标解析是否死住"}
+            if pts >= warn_points:
+                return {"ok": True, "level": "warn", "points": pts, "point_ms": point_ms,
+                        "detail": ("⚠ **黄** " + det + " ⇒ 空窗已超出 P95（34 点），"
+                                   "先看一眼（未到红：不改 rc）")}
+            return {"ok": True, "level": "ok", "points": pts, "point_ms": point_ms, "detail": det}
         return {"ok": True, "level": "ok", "points": 0.0,
                 "detail": (f"会真下单的轮次只有 {len(seq)} 轮（EXEC 关 / dry 轮不算）"
                            f"⇒ 观察窗不足，不判空转（也不算通过：判据未触发）{tail_note}")}
 
     # ── 空决策点口径：最后一次业务动作 → 现在 ──
+    from . import idle as _idle                                       # noqa: PLC0415
+
     last_act = None
+    last_why = ""
     prev_gross: float | None = None
     for i, (m, r) in enumerate(seq):
         try:
             g = float(r["gross"]) if r.get("gross") is not None else None
         except (TypeError, ValueError):
             g = None
-        act = (int(r.get("planned") or 0) > 0 or int(r.get("placed") or 0) > 0
-               or (g is not None and prev_gross is not None and abs(g - prev_gross) > 1e-9))
-        if act:
-            last_act = i
+        why = _idle.action_reason(planned=r.get("planned"), placed=r.get("placed"),
+                                  gross=g, prev_gross=prev_gross)
+        if why:
+            last_act, last_why = i, why
         if g is not None:
             prev_gross = g
     t_first, t_last = seq[0][0], seq[-1][0]
@@ -935,15 +1025,53 @@ def _idle_check(state_dir: Path, *, now_ms: int, spec: dict | None = None,
         idle_from, has_act = seq[last_act + 1][0], True
     else:
         idle_from, has_act = t_last, True
+
+    # ── 跨窗口兜底（2026-11-12，REQ-20261112-04）─────────────────────────────────
+    # 窗口只有 ≈31 点 < 红线 73：空窗超过窗口跨度时，上面的起点被夹在窗口第一轮 ⇒ 读数恒
+    # ≈31 点、黄/红结构性不可达。补一条**事实**来源：水位 `magic_last_action.json` /
+    # 台账 `orders.max(intent_ts)`，取两者更晚者（它们是"最后一次动作"的直接证据）。
+    # ⚠️ 只有在窗口内**没有**动作时才用它们当起点 —— 窗口内的动作更晚、更细，优先。
+    ext = _idle_ext_last_ms(state_dir)
+    ext_ts = int(ext["ts_ms"]) if ext["ts_ms"] is not None else None
+    src_txt = ""
+    if last_act is None:
+        if ext_ts is not None:
+            idle_from, has_act, src_txt = ext_ts, True, str(ext["src"])
+        else:
+            idle_from, has_act = t_first, False
+    elif ext_ts is not None and last_act + 1 >= len(seq) and ext_ts > t_last:
+        # 末轮就是动作轮、但水位/台账更晚（如 selfcheck 自己推进的水位）⇒ 用更晚的（空窗更短）
+        idle_from, has_act, src_txt = ext_ts, True, str(ext["src"])
+    else:
+        # 动作轮之后的那一轮才是"确定无动作"的起点（原口径，只会低估空窗）
+        idle_from, has_act = seq[last_act + 1][0] if last_act + 1 < len(seq) else t_last, True
+    if last_act is not None:
+        # 顺手推进水位（`write_last_action` 单调：健康检查可能比轮次更勤，绝不会把时钟往回拨）
+        _idle.write_last_action(state_dir, _iso(seq[last_act][0]),
+                                bar=(seq[last_act][1] or {}).get("bar"), why=last_why,
+                                src="selfcheck", writer="live_crypto.selfcheck")
+
     idle_ms = max(0, int(now_ms) - int(idle_from))
     points = idle_ms / float(point_ms)
     coverage = (t_last - t_first) / float(point_ms)
-    act_txt = (f"最后一次业务动作 {_iso(seq[last_act][0])}" if has_act
-               else "**本窗口内一次业务动作都没有**（空窗 ≥ 窗口跨度）")
+    if src_txt:
+        act_txt = (f"最后一次业务动作 {_iso(idle_from)}（来源 {src_txt}；"
+                   f"轮明细 {len(seq)} 轮只回溯到 {_iso(t_first)}）")
+    elif has_act:
+        act_txt = f"最后一次业务动作 {_iso(seq[last_act][0])}"
+    else:
+        act_txt = "**本窗口内一次业务动作都没有**（空窗 ≥ 窗口跨度）"
     # 🔴 点宽必须**自证来源**：读的人要能一眼看出"这点数是按 4h 栅格算的，不是按 15m 执行 bar"。
     body = (f"连续空决策点 **{int(points)}**（点宽 {point_min:g} 分钟/点，来源 {point_src}"
             f"｜执行 bar {bar_ms_eff / 60_000:g}m｜黄 {warn_points:g} / 红 {red_points:g}）"
             f"｜{act_txt}｜窗口 {len(seq)} 轮 / 覆盖 {coverage:.0f} 点{tail_note}")
+    # 观测窗不足**必须说出来**：覆盖 < 红线时单看窗口判不到高档（2026-11-12 的病）。
+    if coverage < float(red_points):
+        body += (f"｜⚠ 窗口只覆盖 {coverage:.0f} 点 < 红线 {red_points:g}"
+                 f"（留存 {IDLE_LOOKBACK_ROUNDS} 轮）"
+                 + (f"⇒ 超窗部分由 {src_txt} 补齐" if src_txt else
+                    "⇒ 更长的空窗只能由水位/台账补齐"
+                    + (f"（{ext['note']}）" if ext["note"] else "")))
     if points >= red_points:
         return {"ok": False, "level": "fail", "points": points, "point_ms": point_ms,
                 "detail": (body + f" ⇒ **超过过去一年最长空窗**（11-08 基线最长 72 点）⇒ "
