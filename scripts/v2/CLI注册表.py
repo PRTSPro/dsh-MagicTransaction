@@ -260,6 +260,8 @@ _PY: list[dict] = [
     dict(domain="qc", verb="预设体检", kind="py", entry="scripts/v2/质检/预设体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="预设体检 —— DSH 双模式预设（dev 开发模式 / prod 生产模式）的机械判据。"),
     dict(domain="qc", verb="交付口径体检", kind="py", entry="scripts/v2/质检/交付口径体检.py", stability="工作台", writes=False, machine=True, dry=False, doc="交付口径体检（2026-11-06）—— A3：交付读数必含「总收益（金额+%）」+「月度热力图」（D1~D4）；A2：频率迁移对照表必须按 K 线根数不变（F1~F3）；B1/B2（2026-11-08）：交付里内部术语必须给人话定义、策略/回测类交付必须给图或一句解读；`--self-test` 自证能红。"),
     dict(domain="qc", verb="会话异常体检", kind="py", entry="scripts/v2/质检/会话异常体检.py", stability="工作台", writes=False, machine=True, dry=False, doc="会话异常体检（2026-11-08，门禁「会话异常」域）—— 零回应会话（用户轮≥1 且 助手轮=0）/ 归档坏 / 对话↔轨迹不同步；轨迹 0 字节但助手有回复**不判红**（反误伤：实测 19 段健康会话）；`--days N` 窗口、`--all` 全量、`--deep` 解码原始事件流；`--self-test` 8 例自证能红。"),
+    dict(domain="qc", verb="数据水位", kind="py", entry="scripts/v2/质检/数据水位.py", stability="稳定", writes=False, machine=True, dry=False, doc="九域数据水位直判（实测 vs 应有：交易日 / UTC 日 / 报告期 / 池覆盖）—— 门禁「数据水位（九域）」域；只查库、不读代理指标；`--stub 域=日期` 只能把水位改旧、改新 rc=2（不许刷绿）；`--self-test` 16 例。"),
+    dict(domain="qc", verb="产能账", kind="py", entry="scripts/v2/质检/产能账.py", stability="稳定", writes=False, machine=True, dry=False, doc="每域产能账（需求 p50/p90/max vs 预算 = min(Σ步超时, tasks.json timeoutSec)，比值按 p90、被杀轮计入超预算）—— 日更前置一行摘要 + `capacity.degraded` 台账；对拍 `机械_*.json` 实测 ≤20%；`--self-test` 11 例。"),
     dict(domain="app", verb="交付图表", kind="py", entry="scripts/v2/交付图表.py", stability="工作台", writes=False, machine=True, dry=False, doc="交付图表（2026-11-06）—— 老板「总收益多少 + 月度收益热力图」的固定出口：读 run 九件套出三联热力图 PNG + 打印总收益（金额+%），`--append-md` 把交付块幂等写进交付读数 md。"),
 ]
 
