@@ -102,7 +102,12 @@ _TMP_ROOT = _harden_tmp(also_env=True)                                # noqa: E4
 
 COMMAND = "挂载硬编码收敛"
 SCAN_DIRS: tuple[str, ...] = ("scripts", "apps")
-SKIP_DIRS = {"__pycache__", ".git", "target", "node_modules", "fixtures", ".venv", ".mypy_cache"}
+SKIP_DIRS = {"__pycache__", ".git", "target", "node_modules", "fixtures", ".venv", ".mypy_cache",
+             # `apps/sim_train/` 是**独立本地仓**（主仓不 track、永不推送，见 AGENTS.md「Git 与远端边界」），
+             # 它的 DSN 写死属该仓自身债务，不能算进主仓站点数（2026-11-12 门禁 [61]：
+             # 4 处 new 全在 apps/sim_train/config.py + tests/smoke_test.py）。跳过 ≠ 放过：
+             # `skipped_py()` 会把跳过的文件数照旧打出来（盲区可见）。
+             "sim_train"}
 
 #: 盘符写死的 lake 路径（catalog 与 data 都算）。**任意域**：ducklake / ducklake_idx / …
 LAKE_PATH_RE = re.compile(r"[A-Za-z]:[\\/]A-data[\\/](ducklake\w*)", re.I)

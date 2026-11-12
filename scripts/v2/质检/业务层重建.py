@@ -643,6 +643,11 @@ def _finish(res: dict, detail: dict, bad: list) -> None:
     res["D5_no_value_diff"] = bool(detail) and all(
         (v.get("value_diff_lake_only", 0) == 0 and v.get("value_diff_rebuild_only", 0) == 0)
         for v in detail.values())
+    # D6（2026-11-12 修）：fin 的 `md5` 归属判据原来只进 `bad_tables`，不进 verdict ⇒
+    # 自检负例「md5 不在该期 ok 历史 ⇒ 必须判红」永远 PASS（判据静默失效，门禁 [72] 抓出来的）。
+    # 现在并进 verdict：`md5_not_in_history > 0` 即 FAIL。其余域无此键 ⇒ 默认 True。
+    res["D6_ledger_md5_in_history"] = bool(detail) and all(
+        v.get("md5_not_in_history", 0) == 0 for v in detail.values())
     res["bad_tables"] = bad
 
 
@@ -987,8 +992,9 @@ def _run_domain(a, domain: str, out: Path) -> tuple:
     res["touched_old_copy"] = (res["watch_old_before"].get("mtime") !=
                                res["watch_old_after"].get("mtime"))
     res["elapsed_s"] = round(time.time() - t0, 1)
-    ok = all(res.get(k) for k in ("D1_tables_equal", "D2_rows_equal", "D3_watermark_equal",
-                                  "D4_pk_unique", "D5_no_value_diff")) \
+    ok = all(res.get(k, True) for k in ("D1_tables_equal", "D2_rows_equal", "D3_watermark_equal",
+                                        "D4_pk_unique", "D5_no_value_diff",
+                                        "D6_ledger_md5_in_history")) \
         and not res["touched_old_copy"]
     res["verdict"] = "PASS" if ok else "FAIL"
     if res.get("skip_reason"):
@@ -1026,6 +1032,8 @@ def _print_domain(a, res: dict, ok: bool) -> None:
     print(f"  D3 水位相等          {'✓' if res['D3_watermark_equal'] else '✗'}")
     print(f"  D4 唯一键唯一        {'✓' if res['D4_pk_unique'] else '✗'}")
     print(f"  D5 逐值 EXCEPT=0     {'✓' if res['D5_no_value_diff'] else '✗'}")
+    if "D6_ledger_md5_in_history" in res:
+        print(f"  D6 账本 md5 在历史  {'✓' if res['D6_ledger_md5_in_history'] else '✗'}")
     print(f"  旧副本未被触碰       {'✓' if not res['touched_old_copy'] else '✗ 有 mtime 变化'}")
     if res.get("skip_reason"):
         print(f"  ⚠ {res['skip_reason']}")
@@ -1119,7 +1127,7 @@ def self_test() -> int:
     """
     out = ROOT / "工作区" / "_业务层重建自检"
     chk = ("D1_tables_equal", "D2_rows_equal", "D3_watermark_equal",
-           "D4_pk_unique", "D5_no_value_diff")
+           "D4_pk_unique", "D5_no_value_diff", "D6_ledger_md5_in_history")
 
     def del_one(con):
         con.execute("DELETE FROM rb.idx_day WHERE ts_code IN "
@@ -1132,10 +1140,10 @@ def self_test() -> int:
         res = {"domain": "idx", "out": str(out), "steps": []}
         try:
             rebuild_idx(out, res, mutate=mut)
-            got_pass = all(res.get(k) for k in chk)
+            got_pass = all(res.get(k, True) for k in chk)
             ok = (got_pass == want_pass)
             ok_all = ok_all and ok
-            red = [k.split("_", 1)[1] for k in chk if not res.get(k)]
+            red = [k.split("_", 1)[1] for k in chk if not res.get(k, True)]
             print(f"  {'✓' if ok else '✗'} {label}：判据={'PASS' if got_pass else 'FAIL'}"
                   + (f"（红了：{red}）" if red else "") + f"｜坏表={res.get('bad_tables')}")
         except Exception as e:                                   # noqa: BLE001
@@ -1238,7 +1246,7 @@ def self_test() -> int:
         _res = {"domain": "", "out": "", "steps": []}
         try:
             fn(out, _res, mutate=mutate, fact_root=root)
-            _got = all(_res.get(k) for k in chk)
+            _got = all(_res.get(k, True) for k in chk)
             _ok = (_got == want_ok) and _res.get("comparable_units", 0) > 0
             ok_all = _ok and ok_all
             print(f"  {'✓' if _ok else '✗'} {label}（{unit}，单元 {_res.get('comparable_units')}）："

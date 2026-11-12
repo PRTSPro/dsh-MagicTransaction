@@ -222,6 +222,10 @@ def main(allow_partial=False):
         return "SKIP", []
     fails, warns = [], []
     con = duck()
+    # T6 是**全量扫描档**：`_common.duck()` 默认 4GB（B3 统一档）不够用 —— 2026-11-12 实测
+    # threads=2 + 4GB ⇒ OutOfMemoryException（门禁两次复跑同报）；6GB ⇒ PASS 32.9s、峰值 4,535MB。
+    # 该站点登记在 `scripts\v2\内存守卫.py::OVERSIZE_REGISTRY`（登记 ≠ 豁免：H12 仍逐条打印它）。
+    con.execute("SET memory_limit='6GB'")
     # lake 化后 day_adj 全表窗口(compare_market_day)在 threads=6 下超 6GB OOM
     # (2026-09-28 首个 lake 日更实测;探针实测 threads=2 + 关顺序保持 5.8s 通过)
     con.execute("SET threads=2")

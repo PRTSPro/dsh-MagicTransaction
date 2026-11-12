@@ -79,7 +79,14 @@ MAX_GB_DEFAULT = 4.0      # 新脚本一律 4GB 级起步（AGENTS.md 硬约束 
 # 📌 现为空：原本两条登记（`质检/性能验收.py` 10GB、`落地/派生频率落地.py` 10GB）在
 #    2026-11-11 全部**实测后降回 4GB**（性能验收全流程峰值 2.647GB；派生频率落地写路径
 #    3 月窗口峰值 1.299GB、10GB 档同为 1.300GB），理由不成立 ⇒ 条目摘除，判据口径不变。
-OVERSIZE_REGISTRY: dict[tuple[str, str], str] = {}
+OVERSIZE_REGISTRY: dict[tuple[str, str], str] = {
+    # 2026-11-12（门禁 [2] 数据层质检 T1~T10 稳定红）：T6 指标库是全量扫描档，
+    # `_common.duck()` 默认 4GB ⇒ `OutOfMemoryException`（两次复跑同报）；实测 6GB ⇒
+    # PASS 32.9s、峰值 WorkingSet **4,535MB**（探针 `_probe_t6_6gb.py`）⇒ 4GB 档确实不够。
+    # 只给这一个站点 6GB，不把公共连接工厂整体调回 6GB。
+    ("scripts/v2/质检/t6_指标库.py", "memory_limit=" + "6GB"):
+        "全量扫描档（各频率存在性/记账对账/滞后 + day_adj 全表窗口）：4GB OOM，实测 6GB 峰值 4,535MB",
+}
 SKIP_DIRS = {"__pycache__", ".git", "target", "node_modules", "fixtures", ".venv", ".mypy_cache"}
 # H79 的**跨文件**补充信息（不改判据口径，只把"事实"标出来）：这些文件自己没写 temp_directory，
 # 但连的是**公共连接工厂**（temp 由被调方设置）⇒ 静态看同文件必然看不见。

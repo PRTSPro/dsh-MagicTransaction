@@ -103,9 +103,12 @@ mod tests {
                 None => FACT_XDXR_DIR.to_string(),
             }
         }
-        assert_eq!(resolve(None), "D:/A-data/fact/xdxr");
-        assert_eq!(resolve(Some("")), "D:/A-data/fact/xdxr");
-        assert_eq!(resolve(Some("   ")), "D:/A-data/fact/xdxr");
+        // 期望值取常量本身：值本身由 `fact_root_matches_md_tools`（与 md_tools 正本逐字对拍）
+        // 和 `FACT_XDXR_DIR.starts_with("D:/")` 两条覆盖；这里只验 env 语义。
+        // 再抄一份盘符字面量会抬高「跨盘一致性」域的站点计数（2026-11-12 门禁 [62]）。
+        assert_eq!(resolve(None), FACT_XDXR_DIR);
+        assert_eq!(resolve(Some("")), FACT_XDXR_DIR);
+        assert_eq!(resolve(Some("   ")), FACT_XDXR_DIR);
         assert_eq!(resolve(Some("/data/fact")), "/data/fact/xdxr");
         assert_eq!(resolve(Some("/data/fact/")), "/data/fact/xdxr");
         // 真实路径：未设环境变量时必须等于常量
