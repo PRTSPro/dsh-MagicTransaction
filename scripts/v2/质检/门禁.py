@@ -342,6 +342,18 @@ GATES = [
      "非归档月全历史：事实层日文件 − import_log（与 build-biz --auto 的 P 集合同源）", True),
     ("池库体检", [str(ROOT / "scripts" / "v2" / "质检" / "池库体检.py"), "--json"],
      str(ROOT / "scripts" / "v2" / "质检"), "pit 真伪/区间守恒/顶段断崖断言", True),
+    # 🔴 2026-11-12 新增：**数据水位（九域）**（老板当日原话「所有的数据都更新得正常呀！」）。
+    #    为什么必须单列一域：既有判据看的是**代理指标** —— 计划任务跑没跑（`日更载体`）、
+    #    台账 rc（`日更机械` 的 json）、文件在不在（`原始层质检`）——这三样可以全绿而
+    #    **数据仍停在更早的一天**（2026-11-02 实测：A 股分钟一天没进库、机械层只显示"0 失败"）。
+    #    本域改为**直接查库**：每域唯一真相表的时间列 max vs 按该域节奏算出的应有水位，
+    #    落后 ⇒ rc=1 并点名该域（biz/crypto/ann/rep/fut/idx/etf/pools/fin）。
+    #    ⚠️ fin 只认活路径 `src_gpcw`（`tsh_*` 是 tushare 死表，拿它当水位 = 判据读错路径）；
+    #    水位到但当期只开闸（当期行数 < 上一期 10%）⇒ WARN，不判红（覆盖归 C14/C16）。
+    #    可证伪：`--stub biz=<前一交易日>` 必须红且点名 biz；去掉 stub 必须绿（两条命令见脚本 docstring）。
+    ("数据水位（九域）", [str(ROOT / "scripts" / "v2" / "质检" / "数据水位.py"), "--json"],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "九域直接查库：实测水位 vs 应有水位（交易日/UTC日/报告期）· 落后即红并点名 · --stub 可证伪", True),
     ("加密域质检", [str(ROOT / "scripts" / "v2" / "质检" / "加密质检.py"), "--json"],
      str(ROOT / "scripts" / "v2" / "质检"),
      "表齐备/唯一键/分钟连续性/资金费结构/内部一致/水位（**离线**；对拍用 --online）", True,
@@ -1597,6 +1609,9 @@ DOMAIN_CLASS: dict[str, str] = {
     "加密账本新鲜度": "data", "公告域质检": "data", "研报域质检": "data", "期货域质检": "data", "日志域质检": "data", "数据层健康检查": "data",
     "财务质检（PIT 事件表）": "data", "ETF 域质检": "data", "内容指纹": "data", "知识库域": "data", "东财域质检": "data",
     "原始层质检": "data", "数据量级合理性（真跑档）": "data", "复盘域": "data", "业务层重建": "data", "财务可重建性": "data",
+    # 2026-11-12：数据水位是**生产数据现状**判据（查库，与代码改动无因果）⇒ data；
+    # 8s 级、不拖 `--sec/--dev`，只在 `--full/--affect/--only` 跑。
+    "数据水位（九域）": "data",
     # ── external（5）
     "内存红线（占用 ≤85%）": "external", "日更载体": "external", "备份域": "external", "实盘容器": "external",
     "磁盘水位": "external",
@@ -1999,6 +2014,10 @@ DOMAIN_INPUTS: dict = {
     "ETF 域质检": ["scripts/v2/落地/ETF*.py", f"{_F}/etf"],
     "东财域质检": ["scripts/v2/落地/东财落地.py", f"{_E}/ducklake_fin"],
     "池库体检": ["scripts/v2/落地/中证*.py", f"{_E}/ducklake_pools"],
+    # 2026-11-12：数据水位的输入面 = 判据脚本自身 + 挂载层 + 交易日历（改它们会改判据口径）
+    # + ETF 年度事实层（唯一走 fact 而非 lake 的域）。不登记 ⇒ 改判据时 `--affect` 命中不到本域。
+    "数据水位（九域）": ["scripts/v2/质检/数据水位.py", "scripts/v2/lakedb.py",
+                   "scripts/v2/交易日历.py", f"{_F}/etf"],
     "财务质检（PIT 事件表）": ["scripts/v2/落地/财务*.py", f"{_E}/ducklake_fin"],
     "财务可重建性": ["scripts/v2/落地/财务*.py", f"{_E}/ducklake_fin"],
     "业务层重建": ["scripts/v2/落地", f"{_E}/ducklake"],
