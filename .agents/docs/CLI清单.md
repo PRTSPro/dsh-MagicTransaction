@@ -151,6 +151,7 @@
 | qc | 稳定 | `scripts/v2/质检/契约兼容性.py` | `%PY% scripts\v2\质检\契约兼容性.py` | argparse | — | — | ✓ | ✓ | 契约兼容性门禁（2026-10-04 新增，AGENTS.md 契约冻结约定的机器判据） |
 | qc | 稳定 | `scripts/v2/质检/孤儿进程.py` | `%PY% scripts\v2\质检\孤儿进程.py` | argparse | — | — | ✓ | ✓ | 孤儿进程 —— 抓「**跑了很多小时却什么都没在干**」的 python/md_tools 进程 |
 | qc | 稳定 | `scripts/v2/质检/实盘容器体检.py` | `%PY% scripts\v2\质检\实盘容器体检.py` | argparse | — | — | ✓ | ✓ | 实盘容器体检 —— 容器里的 Linux 制品**是不是当前源码编出来的**。 |
+| qc | 稳定 | `scripts/v2/质检/客户端插件形态.py` | `%PY% scripts\v2\质检\客户端插件形态.py` | argparse | — | — | ✓ | ✓ | 客户端插件形态 —— 门禁域载体：apps 下每个声明 `dsh.client` 的包，导出形态 |
 | qc | 稳定 | `scripts/v2/质检/宽度对拍.py` | `%PY% scripts\v2\质检\宽度对拍.py` | argparse | — | — | ✓ | ✓ | 显示宽度对拍（**DEF-20261110-67 的判据**）—— Python ⟷ Rust  |
 | qc | 稳定 | `scripts/v2/质检/工作区归档体检.py` | `%PY% scripts\v2\质检\工作区归档体检.py` | argparse | — | — | ✓ | ✓ | 工作区归档体检 —— `G:\A-data_archive\归档台账.jsonl` 与 E 盘  |
 | qc | 实验 | `scripts/v2/质检/影响面.py` | `%PY% scripts\v2\质检\影响面.py` | argparse | — | — | ✓ | ✓ | 影响面：改动路径 → 该跑哪些门禁域（`门禁.py --affect` 的推导器，B1 2026 |

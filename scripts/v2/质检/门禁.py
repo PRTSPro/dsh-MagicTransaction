@@ -587,6 +587,27 @@ GATES = [
                       "--path", r"apps\strategy", "--path", r"apps\sim_train",
                       "--with-self-test", "--json"],
      str(ROOT), "声明/使用**顺序**：模块级执行语句引用了本模块后面才绑定的名字 ⇒ import 期即 NameError（9 例自证：事故形态必红，分支/函数体/推导式不误报）", True),
+    # 🔴 2026-11-12 新增：**客户端插件形态** —— 「导出的东西是不是 Cordis 插件」这一类错的唯一判据。
+    #    起因（当天 19:11 事故）：`@local/dsh-chart-board-ui` 的 client.js 工厂返回**普通对象**
+    #    （只有 ChartBoardPanel/version/vendor/loadVendor、没有 `apply`），宿主交给 Cordis 时抛
+    #    `invalid plugin, expect function or object with an "apply" method, received object`
+    #    ⇒ **整个客户端插件树初始化失败、仪表台白屏**。当时 17 项 `verify-chunk` 全绿 ——
+    #    它只验"chunk 能不能加载"，不验"导出的东西是不是插件"（判据存在但**没人跑** = 本仓老病）。
+    #    本域 = 门禁接线（载体只调用两个已交付工具，**判据口径一个字都不复制**，改判据去改工具）：
+    #      · 静态 `apps\dsh_chart_board\tools\check-client-plugin-shape.mjs`：逐包隔离真跑入口 bundle
+    #        取 exports 判形态（工具内 7 例内存夹具恒跑）；
+    #      · 动态 `...\verify-plugin-load.mjs`：真实 boot graph（含跨包 require.async 懒加载链，
+    #        抓"两包注册同一 id"这类同处一室才暴露的错；3 例变异体恒跑）。
+    #    fail-closed 三条：Node 缺失 / 工具缺失或超时 / 扫描面 0 个包 ⇒ 一律判红
+    #      （"判据没跑成"与"RESULT PASS 0/0"都不许当绿）；非 web 平台由工具打 SKIP、不计失败。
+    #    可证伪：故障树 `工作区\K线看板实现_20261112\_evidence\fault-injection` 上本域必红并点名
+    #      `@local/broken-ui`（缺 apply）与 `@local/no-client-export-ui`（声明了却没有 ./client 导出）。
+    ("客户端插件形态", [str(ROOT / "scripts" / "v2" / "质检" / "客户端插件形态.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "apps 下每个声明 dsh.client 的包：**静态**逐包隔离真跑 bundle + **动态**真实 boot graph"
+     "（含跨包 require.async）判 Cordis 插件形态（function 或 object+apply 函数）；红时点名包/文件/"
+     "形态/与真实加载器同源的报错语义；**Node 缺失 / 工具缺失 / 0 包扫描面 fail-closed**；"
+     "工具内 7+3 例夹具与内置临时树自证恒跑（离线，实测 ~0.6s）", True),
     # 2026-10-10 新增（第 21 域）：**因子组合层** —— 组合层能力全是可静默回退的（旗标消失/列丢失/
     # 尾部剔除不生效/中性化没真正交），其它域一个都不会红；本域含正反例（K1~K5）。
     ("因子组合层", [str(ROOT / "scripts" / "v2" / "质检" / "因子组合层.py")],
@@ -1741,6 +1762,12 @@ DOMAIN_CLASS: dict[str, str] = {
     # 🔴 2026-11-10（加密域重构 B0）：口径世代 = 全量扫 1,977 份 metrics.json（613MB / ≈10s）
     #    ⇒ code 档（`--dev`/`--affect` 跑，不进 `--sec` 的秒级档）。**不许改成抽样**换速度。
     "加密口径代数": "code",
+    # 🔴 2026-11-12 新增：**客户端插件形态** —— 它**真执行** JS bundle（逐包隔离跑入口 + 组真实
+    #    boot graph 再 import），属"跑代码"语义 ⇒ code 档：`--dev`/`--affect`/`--only` 覆盖，
+    #    `--sec`（改文档/技能/预设的秒级档）不跑。不进 struct 的理由：它判"实现产物的形态"，
+    #    不判"仓库自身合不合规"；而 0.6s 的代价对 `--dev` 无感（不设"code 档要慢"的暗示，
+    #    只因语义归位 —— 若哪天它涨到 8s 级，档位不变、仍属 code）。
+    "客户端插件形态": "code",
     # ── data（21）
     "数据层质检 T1~T10": "data", "待处理日全集": "data", "池库体检": "data", "加密域质检": "data", "加密重建对拍": "data",
     "加密事实层": "data",
@@ -1980,6 +2007,13 @@ DOMAIN_INPUTS: dict = {
     #    ⚠️ 这是**变严**（多跑一个秒级静态域），不放宽任何判据；`scripts/md_tools`、`apps/*` 的 .rs
     #    与 .py 一律命中。
     "跨盘一致性": ["apps", "scripts"],
+    # 🔴 2026-11-12：**客户端插件形态**的输入面 = 整个 `apps` 树。任何 `apps/<x>/ui/client.js`
+    #    或 `apps/<x>/package.json`（加包 / 改 `exports["./client"]` / 改 `dsh.client` 声明 /
+    #    改 `platform`）都是本域的判据对象，而 `--affect` 的 R3 只按**显式前缀**推
+    #    （载体是 `scripts/v2/质检/客户端插件形态.py`，推不出 apps）⇒ 不登记就 rc=4 拒绝。
+    #    登记后：改 apps 下任何文件都会重跑本域（实测 0.6s，对 `--affect` 无感）。
+    #    ⚠️ 这是**变严**（多跑一个秒级域），不放宽任何判据。
+    "客户端插件形态": ["apps"],
     # 🔴 2026-11-01：`.agents/docs/策略层契约.md` 是「策略契约」域的**口径正本**，此前没登记输入面
     #    ⇒ `--affect` 改它直接 rc=4（fail-closed 拒绝，不猜）。现场：本晚在 §10 落「分配资金/场口口径」
     #    （老板 2026-10-31 令）却跑不到该域 —— 与 2026-10-31 给「复盘域」补登记同一形态的病。
