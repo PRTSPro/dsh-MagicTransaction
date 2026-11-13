@@ -469,6 +469,106 @@ def liquidity_whitelist(client: UmClient | None, limits, *, state: Path | None =
     return allowed
 
 
+#: 本系统挂的条件单 `clientAlgoId` 前缀。**唯一真相**在 `magic.SIGNAL_STOP_CID_PREFIX`；
+#: 这里复制一份是为了不引入 `tick → magic` 的导入方向（magic 链路重、历史上踩过导入顺序）。
+#: 漂移会被 `tests\test_algo_fill_resolve.py` 断言测红（两者必须相等）。
+ALGO_CID_PREFIX = "mxsl"
+
+
+def _iso_ms(ms: Any) -> str | None:
+    """毫秒时间戳 → `%Y-%m-%dT%H:%M:%S`（UTC）；拿不到/≤0 返回 `None`（**不编数**）。"""
+    try:
+        n = int(ms)
+    except (TypeError, ValueError):
+        return None
+    if n <= 0:
+        return None
+    return datetime.fromtimestamp(n / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def resolve_algo_fills(client, led, rows: list[dict], *,
+                       prefix: str = ALGO_CID_PREFIX) -> dict:
+    """把「**条件单触发**产生的成交」归回我方 `orders`（DEF-20261113-06，**fail-closed**）。
+
+    ## 病灶
+
+    止损 = `magic.sync_signal_stops` 挂的 `closePosition=true` 条件单（2026-11-11 老板令）。
+    触发时是**交易所**生成真实订单，我们没发单 ⇒ `orders` 没有行 ⇒ `userTrades` 里
+    `clientOrderId` 恒空 ⇒ `fills.client_order_id` 永远填不上 ⇒ 对账判 `EXTRA_ORDER`
+    （"有人绕过引擎"）。R4 那条缺口即此（见 `C13上线与演练_20261113.md` §未验证）。
+
+    ## 判据（三条全过才算"我们的"，缺一条就留空）
+
+    1. 条件单里 `actualOrderId` **非空**，且 `int(actualOrderId)` 等于某笔待归成交的 `orderId`；
+    2. `clientAlgoId` **带我方前缀**（`mxsl-…`）—— 证明这张条件单是我们挂的；
+    3. 台账补记成功（`ledger.record_algo_fill_order` 不抛）。
+
+    ⇒ 任何一条不成立 ⇒ **不改 `client_order_id`** ⇒ 对账照旧报 `EXTRA_ORDER`。
+    这就是"对不上不许静默放过"：宁可多报一条孤儿单，也不许把来源不明的成交写成我方的。
+
+    只对**没有 cid 的成交涉及到的符号**发查询（正常轮次 0 次），避免每轮 57 次全量扫。
+    """
+    res: dict = {"algo_resolved": 0, "algo_claimed": [], "algo_errors": []}
+    unresolved: dict[str, set[int]] = {}
+    for r in rows:
+        if r.get("client_order_id"):
+            continue
+        try:
+            oid = int(r.get("order_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if oid <= 0:
+            continue
+        unresolved.setdefault(str(r.get("symbol") or ""), set()).add(oid)
+    if not unresolved:
+        return res
+
+    for sym in sorted(unresolved):
+        want = unresolved[sym]
+        try:
+            # 🔴 **不传时间窗**：条件单可能几天前就挂着、今天才触发（`startTime` 过滤的是
+            #    创建时间，会把老单排除掉）。只对"有未归成交"的符号查，代价可控。
+            algs = client.all_algo_orders(sym, limit=200) or []
+        except Exception as e:                                  # noqa: BLE001
+            res["algo_errors"].append(f"{sym}: {type(e).__name__}: {str(e)[:120]}")
+            continue
+        for a in algs:
+            if not isinstance(a, dict):
+                continue
+            aoid_raw, cid = a.get("actualOrderId"), str(a.get("clientAlgoId") or "")
+            if not aoid_raw or not cid.startswith(prefix):
+                continue
+            try:
+                aoid = int(aoid_raw)
+            except (TypeError, ValueError):
+                continue
+            if aoid not in want:
+                continue
+            grp = [r for r in rows if int(r.get("order_id") or 0) == aoid]
+            qty = sum(float(r.get("qty") or 0) for r in grp)
+            quote = sum(float(r.get("quote_qty") or 0) for r in grp)
+            price = (quote / qty) if qty else None
+            side = str((grp[0].get("side") if grp else a.get("side")) or "").upper()
+            try:
+                led.record_algo_fill_order(
+                    cid, aoid, symbol=str(a.get("symbol") or sym), side=side,
+                    qty=qty, price=price, order_type=str(a.get("orderType") or "STOP_MARKET"),
+                    reduce_only=bool(a.get("reduceOnly", True)),
+                    intent_ts=_iso_ms(a.get("createTime")),
+                    result_ts=_iso_ms(a.get("triggerTime")) or (
+                        grp[0].get("ts") if grp else None),
+                    raw=a)
+            except Exception as e:                              # noqa: BLE001
+                res["algo_errors"].append(f"{sym}#{aoid}: {type(e).__name__}: {str(e)[:120]}")
+                continue                                      # 补记失败 ⇒ 留空（fail-closed）
+            for r in grp:
+                r["client_order_id"] = cid
+            res["algo_resolved"] += 1
+            res["algo_claimed"].append({"symbol": sym, "order_id": aoid,
+                                        "client_order_id": cid, "qty": qty, "price": price})
+    return res
+
+
 def sync_fills(client: UmClient, led, symbols: list[str], days: int = 1) -> dict:
     """把**交易所成交**拉回本地台账（对账的另一半）。
 
@@ -509,8 +609,16 @@ def sync_fills(client: UmClient, led, symbols: list[str], days: int = 1) -> dict
         except Exception as e:                                 # noqa: BLE001
             print(f"[warn] 拉 {s} 成交失败：{type(e).__name__}: {str(e)[:120]}",
                   file=sys.stderr)
+    # 🔴 条件单触发的成交：先补记 `orders`（拿 `actualOrderId` ↔ `clientAlgoId`）再入库，
+    #    这样 `fills.client_order_id` 能同批填上（DEF-20261113-06）。
+    #    反查**绝不许**打断成交入库：任何异常只记进 `algo_errors`（fail-closed 到"照旧报孤儿单"）。
+    try:
+        algo = resolve_algo_fills(client, led, rows)
+    except Exception as e:                                      # noqa: BLE001
+        algo = {"algo_resolved": 0, "algo_claimed": [],
+                "algo_errors": [f"resolve_algo_fills: {type(e).__name__}: {str(e)[:120]}"]}
     added = led.record_fills(rows)
-    return {"symbols": len(symbols), "fetched": len(rows), "added": added}
+    return {"symbols": len(symbols), "fetched": len(rows), "added": added, **algo}
 
 
 def _local_equity(led, positions: list[dict]) -> dict:

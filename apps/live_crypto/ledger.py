@@ -315,6 +315,59 @@ class Ledger:
         finally:
             con.close()
 
+    def record_algo_fill_order(self, client_order_id: str, exch_order_id: int, *,
+                               symbol: str, side: str, qty: float,
+                               price: float | None = None,
+                               order_type: str = "STOP_MARKET",
+                               reduce_only: bool = True,
+                               intent_ts: str | None = None,
+                               result_ts: str | None = None,
+                               raw: dict | None = None,
+                               px_source: str = "algo") -> bool:
+        """补记**交易所侧条件单触发**所产生的真实订单（2026-11-13，DEF-20261113-06）。
+
+        ## 背景：为什么这条路径没有 `record_intent()`
+
+        实盘止损 = `magic.sync_signal_stops` 挂的 `closePosition=true` 条件单
+        （2026-11-11 老板令：策略止损单即唯一止损）。条件单**触发时**是**交易所**生成真实订单，
+        我们**没有发这张单** ⇒ 没有 `record_intent()` 可写 ⇒ `orders` 表里没有这一行
+        ⇒ `fills.client_order_id` 反查不到 ⇒ 对账判 `EXTRA_ORDER`（"有人绕过引擎"）。
+        这不是"对账误报"，是**台账缺了一行事实**；补的是事实，不是把判据改宽。
+
+        ## 调用方必须自己先证明归属（本方法不替你判）
+
+        * `client_order_id` 必须是条件单的 `clientAlgoId`，且**带我方前缀**（`mxsl-…`）；
+        * `exch_order_id` 必须是条件单里**非空**的 `actualOrderId`，且等于某笔成交的 `orderId`。
+
+        证明不了 ⇒ **不许调本方法**（留空 ⇒ 对账照旧报 `EXTRA_ORDER`）。
+        对账那条判据是"有人绕过引擎动了账户"的唯一信号，不能拿它补窟窿。
+
+        返回 `True` = 新写入；`False` = 已有同 `client_order_id`/`exch_order_id` 的行（幂等）。
+        """
+        if not str(client_order_id or "").strip():
+            raise ValueError("record_algo_fill_order: client_order_id 不能为空")
+        con = self._con()
+        try:
+            dup = con.execute(
+                "SELECT count(*) FROM orders WHERE client_order_id = ? "
+                "OR (exch_order_id IS NOT NULL AND exch_order_id = ?)",
+                [client_order_id, int(exch_order_id)]).fetchone()[0]
+            if dup:
+                return False
+            con.execute(
+                "INSERT INTO orders (client_order_id, exch_order_id, symbol, side, order_type, "
+                "qty, price, reduce_only, status, intent_ts, result_ts, raw, px_source) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [client_order_id, int(exch_order_id), symbol, side.upper(),
+                 str(order_type or "STOP_MARKET"), float(qty),
+                 None if price is None else float(price), bool(reduce_only),
+                 "FILLED", str(intent_ts or _now()), str(result_ts or _now()),
+                 None if raw is None else self._slim_json(raw),
+                 px_source])
+            return True
+        finally:
+            con.close()
+
     def record_fills(self, fills: list[dict]) -> int:
         """成交写入（按 `trade_id` 去重）。返回**实际新增**行数（调用侧要读回核对）。"""
         if not fills:

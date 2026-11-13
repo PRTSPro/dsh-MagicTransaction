@@ -1421,6 +1421,49 @@ class UmClient(HttpClient):
             return r.get("orders") or []
         return r or []
 
+    def all_algo_orders(self, symbol: str, *, start_ms: int | None = None,
+                        end_ms: int | None = None, limit: int = 100,
+                        algo_status: str | None = None) -> list:
+        """条件单**历史**（`GET /fapi/v1/allAlgoOrders`）—— 含已撤销 / 已触发的。
+
+        ## 为什么需要它（2026-11-13，DEF-20261113-06）
+
+        `open_algo_orders()` 只看得见**还挂着**的单。条件单被触发后从该列表消失，
+        同时交易所在触发那一刻**自己**生成一张真实订单 —— 成交回报（`userTrades`）里只有
+        那个真实订单的 `orderId`，没有 `clientOrderId`。于是 `tick.sync_fills` 反查不到
+        `client_order_id`，对账把这笔成交判成 `EXTRA_ORDER`（"有人绕过引擎动账户"）。
+        要把它归回我方账，只能从**条件单历史**里拿 `actualOrderId`（真实订单号）
+        与 `clientAlgoId`（我方 cid 前缀）的对应关系。
+
+        ## 2026-11-13 testnet 实测（只读）
+
+        * `symbol` + `limit`（1..1000）、`startTime`/`endTime`、`algoStatus` **都被接受**；
+        * 返回**含 `algoStatus=CANCELED`** 的行（`openAlgoOrders` 里看不到）；
+        * `/fapi/v1/historicalAlgoOrders` 与 `/fapi/v1/algoOrders` 都是 `-5000 UNRECOGNIZED`
+          （这两个路径**不存在**，别再试）。
+
+        ⚠️ `actualOrderId` 在**未触发**时是空串（实测 8/8 条 CANCELED 全空）。触发后是否
+        一定填真实订单号、且该号与 `userTrades.orderId` 相同 —— **未在真实触发上验证**
+        （见 `工作区\\实盘C13上线与最小仓演练_20261113\\C13上线与演练_20261113.md` §未验证）。
+        ⇒ 调用方必须 **fail-closed**：拿不到非空且能对上的 `actualOrderId` 就照旧当来源不明，
+        绝不许"猜一个 cid 填进去"。
+        """
+        if limit < 1 or limit > 1000:
+            raise UmConfigError(f"allAlgoOrders.limit 必须在 1..1000（收到 {limit}）")
+        if start_ms is not None and end_ms is not None and int(start_ms) > int(end_ms):
+            raise UmConfigError(f"start_ms({start_ms}) > end_ms({end_ms})")
+        pairs: list[tuple[str, Any]] = [("symbol", symbol), ("limit", int(limit))]
+        if start_ms is not None:
+            pairs.append(("startTime", int(start_ms)))
+        if end_ms is not None:
+            pairs.append(("endTime", int(end_ms)))
+        if algo_status:
+            pairs.append(("algoStatus", str(algo_status).upper()))
+        r = self._request("GET", "/fapi/v1/allAlgoOrders", pairs)
+        if isinstance(r, dict):
+            return r.get("orders") or []
+        return r or []
+
     def cancel_order(self, symbol: str, *, order_id: int | None = None,
                      orig_client_order_id: str | None = None) -> dict:
         """撤单；`orderId` 与 `origClientOrderId` 二选一（官方）。"""
