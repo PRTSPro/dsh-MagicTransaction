@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-11-12",
+ "seeded_at": "2026-11-13",
  "entries": {
   "0c3b3ffb5923": {
    "title": "已知陷阱（历史踩过，勿重蹈）",
@@ -3360,6 +3360,16 @@
    "judge": "apps/live_crypto/tests/test_selfcheck_signals.py::t_c11 N1/N2（关掉兜底即红）",
    "review_due": "2027-03-12",
    "note": "C11 观测窗 = magic_rounds.jsonl 500 轮 × 15m = 31 点 < 黄 35 / 红 73 ⇒ 高档结构性不可达；真值 36 点被报成 31「判据未触发」。修后同一份远端真实数据（500 轮 + 真实 orders 末单 2026-11-06T00:31:24）读数 31/ok → 36/warn；回退兜底 N1(35 点)/N2(73 点) 变红。同类判据通用自检：窗口跨度 ≥ 最高档阈值吗。"
+  },
+  "49e1183292a2": {
+   "title": "🚨 **判据用代理量会自动变绿** —— 四类真样本 + 一条自查（2026-11-12，`DEF-20261112-14`）",
+   "line": 3417,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-13",
+   "note": null
   }
  }
 }
