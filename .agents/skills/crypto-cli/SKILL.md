@@ -86,7 +86,7 @@ $MD crypto query --dataset funding --symbol ETHUSDT --out funding.parquet   # �
 **资金费三选一**（`--funding` 优先；表列契约**不可改名** `symbol,funding_time,funding_rate,mark_price`）：先用 `$MD crypto query --dataset funding --symbol BTCUSDT --out f.parquet` 导出，再 `--funding f.parquet`（① 推荐）/ `--funding-rate 0.0001`（② 缺省兜底）/ `--no-funding`（③ 只测价格）。⚠️ 缺表标的**拒单**、表未覆盖区间（头/尾缺 >24h）**拒跑**（否则静默按 0 计，实测年化稀释 3.53×）；`crypto.funding_mode` = `real`/`fixed`/`off` —— **年化含义随口径变**，比两次回测前先看它（→ §7）。
 
 - **决策语义 = 目标方向协议**：`buy` = 目标「持多」（无仓→开多/持多→加多/持空→平空）、`sell` = 目标「持空」。⚠️ **与 A 股的 `sell`（减多头）不同**。`reduce_only` = manage `ctx.close()` 的平仓位，引擎只允许平反向持仓（无此位时陈旧平仓单会变**反向开仓**：实测真实 run 125 笔成交全是 buy）→ §8。
-- **成本假设决定结论**：缺省 = 开 taker / **平 maker** / 两侧各 5bp 滑点；实盘要显式选 `pl["exit_fill"]`/`pl["liq_fee_rate"]`/`pl["liq_forfeit_margin"]`（强平一律 taker）。实测（5m 1337 笔）平仓改 taker ⇒ **−3.02pp**、滑点关掉 ⇒ **+10.98pp** → §15。
+- **成本假设决定结论**：**缺省（`g2`，2026-11-10 起）= 开 taker / 平 taker** / 两侧各 5bp 滑点（实盘 `executor.py` 只下 MARKET + reduceOnly ⇒ 平仓 100% taker）；实盘要显式选 `pl["exit_fill"]`/`pl["liq_fee_rate"]`/`pl["liq_forfeit_margin"]`（强平一律 taker）。实测（5m 1337 笔）平仓 maker→taker ⇒ **−3.02pp**、滑点关掉 ⇒ **+10.98pp** → §15。⚠️ 平仓 `maker` 只在"复现 `g1` 旧口径 / 敏感性对照"时显式传，**不当主口径**（老板 2026-11-13 拍板）。
 - **尺寸**：`frac` = 可用现金比例（**作保证金**，仓位 = 保证金×杠杆/价）、`qty` = 数量；⚠️ `frac=1.0` **仍会被拒**（用 0.99）、杠杆 `[1,125]` 越界 fail-closed；契约 v7 另支持 `weight`（名义额/权益，优先）/`leverage`/`close_frac` → §16。🔴 旧 `frac` 的高读数含「按 ts_code 字母序先到先得」的集中度伪影（实测单笔 52% 权益 vs 设计 ~5%），**别为读数好看退回 `frac`**。
 - 年化 **365**；`--emit-state` 单开 `state_crypto`（`size` DOUBLE + `direction`，A 股是 `qty BIGINT`/恒多头）；持仓行 > 200 万即 bad_args。
 

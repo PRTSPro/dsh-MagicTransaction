@@ -1756,7 +1756,14 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
 
 
 #: 每轮摘要留多少条（滚动；够 `selfcheck` 的 C7 回看最近若干轮即可）
-ROUND_LOG_MAX = 500
+#:
+#: 🔴 **500 → 2000（2026-11-13，老板拍板项 ③）**：500 轮 × 15m 执行 bar = 125h ≈ **5.2 天**
+#:   ≈ 31 个 4h 决策点 ⇒ 比 `selfcheck` 的 C11 红线 **73 点**还短 ⇒ 窗口内看一眼就"到顶了"，
+#:   11-08 之前的事实性复盘也全被截断（`工作区\R5E十月以来回测对照_20261113\报告.md` §9.1）。
+#:   2000 轮 × 15m = 500h ≈ **20.8 天** ≈ **125 个 4h 点**（≥ 红线 73，C11 的红档在窗口内也可达）；
+#:   体量实测 ≈1.1 KB/轮（远端 500 行 = 549,884 B）⇒ 2000 行 ≈ **2.2 MB**，每轮整文件重写（15m 一次）
+#:   的 IO 与内存都是零头。**仍是滚动截断，不无限增长**（`path.write_text("\n".join(lines[-N:]))`）。
+ROUND_LOG_MAX = 2000
 
 
 def _codes(out: dict) -> dict:
@@ -1831,9 +1838,11 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
 
     本轮若构成**业务动作**（`planned>0` / `placed>0` / `gross` 与上一轮不同），把轮 `ts`
     **单调**写进水位文件（实现 = `idle.py`，口径与 `selfcheck` 的 C11 共用一份）。
-    理由：轮明细只留 500 轮（15m 执行 bar ⇒ ≈31 个 4h 决策点）< C11 红线 **73 点**
+    理由：当时轮明细只留 500 轮（15m 执行 bar ⇒ ≈31 个 4h 决策点）< C11 红线 **73 点**
     ⇒ 只看窗口时"长空窗"永远只能报下界、红档**结构性不可达**（2026-11-12 实测：
     真实空窗 36 点、C11 只报 31 点且称"判据未触发"）。水位不随窗口丢失，判据靠它测长空窗。
+    （2026-11-13 起 `ROUND_LOG_MAX` 已提到 2000 轮 ≈125 个 4h 点 ≥ 73，窗口本身可达红档；
+    水位仍然保留 —— 它是**改名/清文件/换容器**都抹不掉的那一半证据。）
     """
     rec = {
         "ts": _iso(int(time.time() * 1000)),
@@ -1853,7 +1862,7 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         # 🔴 拒单**原因**（DEF-20261031-02，2026-10-31 补）：旧明细只有数字，
         #    「有目标、placed=0、rejected=4」看不出是风控哪一条挡的（这次是假急停
         #    `DAILY_LOSS_HALT`，明明白白写在 code 里却没人看得见）。
-        #    只给 code 计数 + 最多 3 条样本，保持文件小（滚动 500 条）。
+        #    只给 code 计数 + 最多 3 条样本，保持文件小（滚动 2000 条）。
         "rejected_codes": _codes(out),
         "rejected_sample": [{"symbol": r.get("symbol"), "code": r.get("code"),
                              "reason": str(r.get("reason") or "")[:160]}
@@ -1883,7 +1892,7 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
                       if isinstance(out.get("reconcile"), dict) else None),
         # 🔴 2026-11-11（C12 的数据来源）：**策略止损单覆盖**必须每轮留痕，否则
         #    "有持仓但没有交易所侧止损"只能靠人去 `openAlgoOrders` 肉眼比。
-        #    只留计数 + 符号样本（文件滚动 500 条，别把整轮 dict 塞进来）。
+        #    只留计数 + 符号样本（文件滚动 2000 条，别把整轮 dict 塞进来）。
         "signal_stops": _stops_summary(out),
         "cache": out.get("cache"),
     }
@@ -1906,7 +1915,7 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         #    写失败若一声不响 ⇒ C7 会退化成"无明细"或"看到旧数据"。
         #    不阻断交易（明细是观测，不是业务），但必须留痕。
         print(f"[warn] magic_rounds.jsonl 写入失败：{type(e).__name__}: {e}", file=sys.stderr)
-    # 🔴 2026-11-12（REQ-20261112-04）：**跨轮次水位** —— 轮明细只留 500 轮（15m 执行 bar
+    # 🔴 2026-11-12（REQ-20261112-04）：**跨轮次水位** —— 轮明细当时只留 500 轮（15m 执行 bar
     #    ⇒ ≈31 个 4h 决策点），比 C11 红线 73 点**短** ⇒ 只读窗口时红档结构性不可达
     #    （真实空窗再长也只报"窗口起点起算"的下界）。水位不随滚动丢失，判据靠它测长空窗。
     #    口径 = `idle.action_reason()`（与 `selfcheck._idle_check` **同一份实现**，别各写一套）。

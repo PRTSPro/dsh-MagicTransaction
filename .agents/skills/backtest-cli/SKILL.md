@@ -53,7 +53,11 @@ description: 'A-data 回测规范手册(E:\A-data，把策略跑成回测并解�
    **A 股专属**（停牌/跌停顺延、T+1 现金到账语义），传进 `--market crypto|fut` 会在跑完信号后被
    `bad_args` 拒（"要么去掉它们，要么把 --market 改回 ashare"）—— 白烧一次信号（实测 129s）。
    加密域正确旗标 = `--fill-mode next_open --capital 100000 --converge 4` +（缺省即）taker 0.0005 /
-   maker 0.0002 / slippage 0.0005 / `--exit-fill maker`；成本开关只许换**值**，不许换成宽松口径。
+   maker 0.0002 / slippage 0.0005 / **平仓主口径 `taker`**（显式 `--exit-fill taker` 最稳；引擎缺省
+   自 2026-11-10 `g2` 起已是 taker）；成本开关只许换**值**，不许换成宽松口径。
+   🔴 **平仓 maker 只作敏感性对照，不得当主口径**（老板 2026-11-13 拍板）：线上 `executor.py` 只下
+   MARKET + reduceOnly ⇒ 平仓 **100% taker**；用 `--exit-fill maker` 的读数（如 R5E 42 天窗 +22.09%
+   vs taker +21.78%，差 0.31pp / 费用 285）必须在报告里标「敏感性」并与 taker 版并列给出。
    🔴 **大窗口 5m 策略会撞 4GB 内存上限**（2026-11-01 实测）：`crypto_magic_r3` 全窗（12.35M bars /
    11.55M 决策行）在缺省 `memory_limit=4GB` 下**信号链路 OOM**（`failed to pin block ... 3.7 GiB/3.7 GiB used`，
    98~112s 失败，且**非确定性** —— 同一命令上一次能过），跑法 = 先 `$env:ADATA_STRATEGY_MEM_LIMIT='6GB'`
