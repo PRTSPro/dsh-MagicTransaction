@@ -82,6 +82,7 @@ for _s in (sys.stdout, sys.stderr):
 _V2 = Path(__file__).resolve().parent.parent            # scripts\v2
 sys.path.insert(0, str(_V2))
 from 路径 import ROOT                                     # noqa: E402
+from _cli import emit_envelope                            # noqa: E402  envelope 唯一共享实现
 
 COMMAND = "产能账"
 STATE = ROOT / "_state" / "日更"
@@ -524,20 +525,17 @@ def _emit(rows: list[dict], as_json: bool, window: int) -> int:
     over, recon_bad = judge(rows)
     ok = not over and not recon_bad
     if as_json:
-        print(json.dumps({
-            "schema": 1, "ok": ok, "command": COMMAND,
-            "data": {
-                "estimated": True,
-                "estimated_note": "需求 = 近 N 次实跑台账的 p90（判定值；p50/max 一并给出），"
-                                  "不是今天实测；用 recon 对拍兜底",
-                "window": window,
-                "domains": [r for r in rows if r["kind"] == "domain"],
-                "axes": [r for r in rows if r["kind"] == "axis"],
-                "over_budget": over,
-                "killed": [r["name"] for r in rows if r.get("killed_runs")],
-                "recon_failed": recon_bad,
-            },
-        }, ensure_ascii=False))
+        emit_envelope(COMMAND, ok, data={
+            "estimated": True,
+            "estimated_note": "需求 = 近 N 次实跑台账的 p90（判定值；p50/max 一并给出），"
+                              "不是今天实测；用 recon 对拍兜底",
+            "window": window,
+            "domains": [r for r in rows if r["kind"] == "domain"],
+            "axes": [r for r in rows if r["kind"] == "axis"],
+            "over_budget": over,
+            "killed": [r["name"] for r in rows if r.get("killed_runs")],
+            "recon_failed": recon_bad,
+        })
     else:
         print(f"产能账（estimated=true；需求=近 {window} 次实跑的 p90，p50/max 见列）")
         print("%-14s %10s %10s %10s %10s %7s %8s  %s" % (

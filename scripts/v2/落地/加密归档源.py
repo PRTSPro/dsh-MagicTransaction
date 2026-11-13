@@ -65,6 +65,10 @@ r"""加密归档源落地（Binance 官方公共数据归档 data.binance.vision
   - ⚠️ **最新可用的 daily 文件比"今天"晚 2 天**（2026-10-15 实测：10-14 的文件 404、10-13 的 200）
     —— 与 README 的"次日可用"**不完全一致**（可能只是发布时刻更晚）⇒ `TAIL_LAG_DAYS=2`，
     且窗口尾部 404 一律**不判失败**（记 `partial` 待下轮重试）。
+    ⚠️ **例外（2026-11-13，REQ-20261113-10 A 案）**：metrics 的 404 在账本里记 **`fail`**（不是
+    `partial`）—— 实测 159 个标的在 `metrics_5m` **全期 0 行**（结构性缺席），而 `partial` 会让
+    内容指纹 `_unsettled()` 把整窗判"未定稿"⇒ `crypto/metrics_5m` 一条都没比过（假绿）。
+    funding / mark_price 仍按 `decide_absent` 的 partial 口径（月文件确实可能晚发布）。
   - ⚠️ 归档目录名脏（`…/metrics/AERGO…` 实测有 `SETTLED` 后缀叠加的历史记载）⇒ 本模块
     **只按符号白名单拼 URL，绝不从列举结果反推符号**。
 
@@ -1429,7 +1433,18 @@ def land_metrics_day(con, http, day: _date, symbols: list, *,
             if kind == "missing":
                 st, why = decide_absent(day, today)
                 stat[why] += 1
-                marks.append((sym, 0, st))
+                # 🔴 2026-11-13（REQ-20261113-10 A 案，老板批）：metrics 的 404 = **取到 0 行**，
+                #    账本记 `fail` 而不是 `partial`。
+                #    为什么：`partial` 的语义是「这一天还没走完、数据还会变」——内容指纹
+                #    `_unsettled()` 据此把整个 (key, 日) 跳过；而 metrics 归档的 404 是
+                #    **结构性缺席**（实测 159 个标的在 metrics_5m 全期 0 行，永远不会自己长出来）
+                #    ⇒ 记 partial 等于每天给 metrics_5m 的 4 个日子盖一次"未定稿"，
+                #    把它整窗的指纹检测能力关掉（checked=0 的假绿）。
+                #    `decide_absent` 本身不改：funding/mark_price 的"月文件还没发布"确实该 partial
+                #    （mark_price 还靠 `recently_attempted(status='partial')` 防空转）。
+                #    重试节奏不受影响：`logged_keys`/`plan_days` 只认 ok，fail 与 partial 一样下轮重排；
+                #    metrics 不走 `recently_attempted`（那只给 mark_price 用）。
+                marks.append((sym, 0, "fail" if st == "partial" else st))
                 continue
             stat["failed"] += 1
             marks.append((sym, 0, "fail"))
@@ -2829,6 +2844,20 @@ def self_test() -> int:
                                    fetch=_one_row, today=today, write=False)
     chk("正常文件走通（ok=1 / rows=1 / status='ok'）",
         (st3["ok"], st3["rows"], marks3), (1, 1, [("BTCUSDT", 1, "ok")]))
+
+    # 🔴 回归（REQ-20261113-10 A 案，2026-11-13）：metrics 的 404 = **取到 0 行** ⇒ 账本记 `fail`
+    #    而不是 `partial`。`partial` 在内容指纹里 = 「这一天还没走完」⇒ `_unsettled()` 整窗跳过；
+    #    实测 159 个标的在 metrics_5m 全期 0 行 ⇒ 11-08~11-11 全被跳、该 key 一条都没比过。
+    #    （`decide_absent` 自身不变：下方 ⑦ 仍断言它对近 30 天 404 返回 partial —— 那是给
+    #      funding/mark_price 用的口径，本断言验的是 metrics 落地层的口径。）
+    def _missing(http, url, *, label=""):
+        raise ArchiveMissing("HTTP 404")
+
+    st4, marks4 = land_metrics_day(None, _FakeHttp(), _date(2026, 10, 13), ["BTCUSDT"],
+                                   fetch=_missing, today=today, write=False)
+    chk("近 30 天 404：metrics 账本记 fail（不是 partial ⇒ 指纹不再整窗跳过）",
+        (st4["absent_recent"], st4["failed"], marks4),
+        (1, 0, [("BTCUSDT", 0, "fail")]))
     # 🔴 回归：**zip 名当成员名**（首版真 bug，每个文件都会被误拒）
     chk_raises("zip 名当内层成员名 ⇒ 拒（防 .zip/.csv 混淆回归）", read_zip_csv,
                _one_row(None, None), expect_name=metrics_zip_name("BTCUSDT", _date(2026, 10, 13)))

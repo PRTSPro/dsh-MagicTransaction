@@ -75,6 +75,7 @@ for _s in (sys.stdout, sys.stderr):
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))       # scripts\v2
 from 路径 import ROOT, FACT_ROOT                                      # noqa: E402
 from lakedb import lake_attach                                        # noqa: E402
+from _cli import emit_envelope                                        # noqa: E402  envelope 唯一共享实现
 
 COMMAND = "数据水位"
 
@@ -424,9 +425,7 @@ def main() -> int:
     if a.self_test:
         rc = self_test()
         if a.json:
-            print(json.dumps({"schema": 1, "ok": rc == 0, "command": COMMAND,
-                              "data": {"self_test": "PASS" if rc == 0 else "FAIL"}},
-                             ensure_ascii=False))
+            emit_envelope(COMMAND, rc == 0, data={"self_test": "PASS" if rc == 0 else "FAIL"})
         return rc
 
     only = [x.strip() for x in (a.only or "").split(",") if x.strip()]
@@ -536,12 +535,11 @@ def _emit(rows: list[dict], as_json: bool) -> int:
     bad = [r["domain"] for r in rows if r["verdict"] == "FAIL"]
     ok = not bad
     if as_json:
-        print(json.dumps({
-            "schema": 1, "ok": ok, "command": COMMAND,
-            "data": {"checked_at": _dt.datetime.now().isoformat(timespec="seconds"),
-                     "domains": rows, "failed": bad,
-                     "warned": [r["domain"] for r in rows if r["verdict"] == "WARN"]},
-        }, ensure_ascii=False))
+        emit_envelope(COMMAND, ok, data={
+            "checked_at": _dt.datetime.now().isoformat(timespec="seconds"),
+            "domains": rows, "failed": bad,
+            "warned": [r["domain"] for r in rows if r["verdict"] == "WARN"],
+        })
     else:
         render(rows, _dt.datetime.now().isoformat(timespec="seconds"))
     return 0 if ok else 1

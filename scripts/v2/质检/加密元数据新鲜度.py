@@ -52,6 +52,9 @@ for _s in (sys.stdout, sys.stderr):
 # （判据 = 门禁「跨盘一致性」D1，2026-11-10 实测本文件曾被它判红一次）。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))       # scripts\v2
 from 路径 import ROOT                                                 # noqa: E402
+from _cli import emit_envelope                                        # noqa: E402  envelope 唯一共享实现
+
+COMMAND = "加密元数据新鲜度"
 
 #: 仓内真值快照（B6 新增；进版本控制 ⇒ 每个 clone 都有）
 SNAP_DIR = ROOT / "scripts" / "v2" / "元数据" / "crypto"
@@ -232,17 +235,15 @@ def main() -> int:
     warns = [r for r in rows if r["status"] == "WARN"]
 
     if a.json:
-        print(json.dumps({"schema": 1, "ok": not fails and not st_bad,
-                          "data": {"dir": str(snap), "now": now.strftime("%Y-%m-%d"),
-                                   "files": rows,
-                                   "failed": [r["file"] for r in fails],
-                                   "warned": [r["file"] for r in warns],
-                                   "tiers_env": next((r["tiers_env"] for r in rows
-                                                      if r["tiers_env"]), None),
-                                   "thresholds": {"warn_days": WARN_DAYS,
-                                                  "fail_days": FAIL_DAYS},
-                                   "self_test": {"total": len(st), "failed": st_bad}}},
-                         ensure_ascii=False))
+        emit_envelope(COMMAND, not fails and not st_bad, data={
+            "dir": str(snap), "now": now.strftime("%Y-%m-%d"),
+            "files": rows,
+            "failed": [r["file"] for r in fails],
+            "warned": [r["file"] for r in warns],
+            "tiers_env": next((r["tiers_env"] for r in rows if r["tiers_env"]), None),
+            "thresholds": {"warn_days": WARN_DAYS, "fail_days": FAIL_DAYS},
+            "self_test": {"total": len(st), "failed": st_bad},
+        })
     else:
         print(f"加密元数据新鲜度（仓内真值快照；今天={now:%Y-%m-%d}，"
               f"WARN>{WARN_DAYS}天 / FAIL>{FAIL_DAYS}天）")

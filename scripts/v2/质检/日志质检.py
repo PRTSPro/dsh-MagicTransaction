@@ -75,6 +75,21 @@ RUN_RE = re.compile(r"^(\d{8}-\d{6})-(\d+)-(.+?)\.jsonl(\.\d+)?$")
 TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}\+08:00$")
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+# ---------------------------------------------------------------- L2 窄豁免（2026-11-13，REQ-20261113-10 B）
+# 背景（现场取证见 `.agents\docs\已知陷阱.md`「同秒同 pid 撞 run_id」条）：**修复前** run_id 只有秒级精度
+# （`20261111-010517-33040-md_tools`）⇒ 同一秒里批量起进程 + pid 复用，两个进程算出**同一个 run_id**，
+# 段里于是出现 `seq=1,1,2,2`（两对 start/finish）。修复侧：Python `fb200c0`（`日志.py::make_run_id` 加
+# 6 位微秒 ⇒ 时间戳 15 位）/ Rust `3150d93`（`adata_log/src/lib.rs::run_stamp`）—— 11-12 / 11-13 实测零重复。
+# ⚠️ 这是**存量窄豁免**，不是放宽判据：四条必须同时满足（缺一条就按原判据判红）——
+#   ① 日目录 < LEGACY_DUP_CUTOFF（截点写死；要动截点 = 重新取证，不是改个数字）；
+#   ② run_id 的时间段是 **6 位秒级**（无微秒）—— 新格式带微秒（15 位）⇒ **11-12 之后的新日志一个字不豁免**；
+#   ③ 该 (日,run) 恰好只有「2×run.start + 2×run.finish」四行、同 pid、同一秒（就是那次撞 id 的形态；
+#      多一行 msg / 跨秒 / 两个 pid 都不算）；
+#   ④ 全窗最多 LEGACY_DUP_MAX_SITES 处 —— **超出即自动失效**（新事故/回归不许被这条洗绿）。
+LEGACY_DUP_CUTOFF = "2026-11-12"
+LEGACY_DUP_MAX_SITES = 1
+LEGACY_DUP_RID_RE = re.compile(r"^\d{8}-\d{6}-\d+-.+$")
+
 # 接入登记表（契约 §6.2 正本）：日更十步写方 + 质检/门禁入口。改名单 = 改判据。
 ADOPTED = [
     "落地/交易日历刷新.py", "落地/日切片落地.py", "落地/分钟腾讯日更.py", "落地/复权因子xdxr.py",
@@ -98,6 +113,29 @@ def _bootstrap_ok(rel: str) -> bool:
 
 
 # ---------------------------------------------------------------- 扫描
+def legacy_dup_exempt(day: str, rid: str, acc: dict) -> tuple:
+    """L2 窄豁免的**唯一判据**（纯函数：只读 day/rid/acc，不改任何状态；条件见 LEGACY_DUP_CUTOFF 上方注释）。
+
+    返回 `(是否豁免, 原因)`：`真` 表示这个 (日,run) 的 `seq=1,1,2,2` 属**修复前 run_id 撞号**存量。
+    额度（全窗 ≤ LEGACY_DUP_MAX_SITES）由调用方在 scan() 里记账 —— 纯函数不持有状态，才能被自检逐条证伪。
+    """
+    if not day or day >= LEGACY_DUP_CUTOFF:
+        return False, "日目录 %s ≥ 截点 %s（新日志不豁免）" % (day or "?", LEGACY_DUP_CUTOFF)
+    if not LEGACY_DUP_RID_RE.match(rid):
+        return False, "run_id 时间段不是 6 位秒级（修复后带微秒）⇒ 不豁免"
+    ev = acc.get("ev_c") or {}
+    if ev.get("run.start") != 2 or ev.get("run.finish") != 2 or sum(ev.values()) != 4:
+        return False, "事件形态不是「2×start + 2×finish 共 4 行」（实得 %s）" % dict(sorted(ev.items()))
+    pids = list(acc.get("pids") or ())
+    if len(pids) != 1:
+        return False, "pid 不唯一（%s）⇒ 不是同秒撞 id 形态" % pids
+    secs = list(acc.get("secs") or ())
+    if len(secs) != 1:
+        return False, "跨秒（%s）⇒ 不是同秒撞 id 形态" % secs
+    return True, ("存量：修复前 run_id 无微秒，同秒同 pid（%s）撞成同一 run_id ⇒ seq 1,1,2,2"
+                  % pids[0])
+
+
 def scan(root: Path, days: int) -> dict:
     """扫日志根：**按 run_id 聚合**读（2026-10-17 分段改造），L1/L2 的语义不变、写法更严。
 
@@ -226,6 +264,19 @@ def scan(root: Path, days: int) -> dict:
                     _acc["seqs"].append(r.get("seq"))
                     if f.name not in _acc["files"]:
                         _acc["files"].append(f.name)
+                    # L2 窄豁免的取证（2026-11-13）：只在 seq 判红时才用（见 legacy_dup_exempt）。
+                    # 全量记录都是 list/dict（**不用 set**：st 会被 json 序列化），pid/秒各留前 4 个即可判形态。
+                    _ev = str(r.get("event") or "")
+                    _evc = _acc.setdefault("ev_c", {})
+                    _evc[_ev] = _evc.get(_ev, 0) + 1
+                    _pid = r.get("pid")
+                    _pids = _acc.setdefault("pids", [])
+                    if _pid not in _pids and len(_pids) < 4:
+                        _pids.append(_pid)
+                    _ts_s = str(r.get("ts") or "")
+                    _secs = _acc.setdefault("secs", [])
+                    if len(_ts_s) >= 19 and _ts_s[:19] not in _secs and len(_secs) < 4:
+                        _secs.append(_ts_s[:19])
                     st["run_days"].setdefault(rid, set()).add(d.name)      # 同一 run 不许跨日目录
                     lvl = str(r.get("level"))
                     st.setdefault("by_level", {})
@@ -273,12 +324,26 @@ def scan(root: Path, days: int) -> dict:
             st["n_runs"] = st.get("n_runs", 0) + len(per_run)
         st["days"][d.name] = sizes
     # L2：seq 必须是 1..N 的排列 —— **按 (日,run_id) 跨段聚合**后判（段会在 run 中途滚）
+    st.setdefault("legacy_dup_exempt", 0)
+    st.setdefault("legacy_dup_sites", [])
+    st.setdefault("legacy_dup_over_quota", 0)
     for _k, _acc in sorted(st.get("seq_by_run", {}).items()):
         _xs = [x for x in _acc["seqs"] if isinstance(x, int)]
         if _xs and sorted(_xs) != list(range(1, len(_xs) + 1)):
-            st["l2"].append("L2 seq 不是 1..N 的排列（重复/跳号）：run=%s in %s（n=%d, uniq=%d%s）"
-                            % (_k.split("|", 1)[1], "+".join(_acc["files"]), len(_xs), len(set(_xs)),
-                               "，跨 %d 段已聚合" % len(_acc["files"]) if len(_acc["files"]) > 1 else ""))
+            _day_k, _rid_k = _k.split("|", 1)
+            _ex, _why = legacy_dup_exempt(_day_k, _rid_k, _acc)
+            if _ex and st["legacy_dup_exempt"] < LEGACY_DUP_MAX_SITES:
+                # 存量窄豁免（2026-11-13，REQ-20261113-10 B）：命中 ⇒ 不记判据条目、不判红；原因进 L2 notes
+                st["legacy_dup_exempt"] += 1
+                st["legacy_dup_sites"].append("%s in %s（%s）" % (_rid_k, "+".join(_acc["files"]), _why))
+                continue
+            if _ex:
+                st["legacy_dup_over_quota"] += 1
+                _why += "；⚠️ 豁免额度已用尽（上限 %d 处）⇒ 按原判据判红" % LEGACY_DUP_MAX_SITES
+            st["l2"].append("L2 seq 不是 1..N 的排列（重复/跳号）：run=%s in %s（n=%d, uniq=%d%s）%s"
+                            % (_rid_k, "+".join(_acc["files"]), len(_xs), len(set(_xs)),
+                               "，跨 %d 段已聚合" % len(_acc["files"]) if len(_acc["files"]) > 1 else "",
+                               ("｜" + _why) if _ex else ""))
             st["l2_seq_entries"] = st.get("l2_seq_entries", 0) + 1
             # seq 条目同样做存量/新增归属：**任一**参与段是老的 ⇒ 记存量（保守，不把老账算成新增）
             _fn = st.get("file_new") or {}
@@ -1093,6 +1158,17 @@ def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp
         st["l1"].append("L1 同一 run_id 出现在多个日目录：%s" % ", ".join(sorted(cross)[:5]))
     v = "FAIL" if st["l2"] else "PASS"
     _l2n = list(st["l2"][:6])
+    # 窄豁免必须**在读数里显形**（2026-11-13）：PASS/FAIL 都要打印命中条数与截点，别让豁免成为隐形放宽。
+    _ld_notes = []
+    if st.get("legacy_dup_exempt"):
+        _ld_notes.append(
+            "L2 窄豁免 %d 处 / %d 对 start-finish（截点 %s：只认 6 位秒级 run_id 的「2×start + 2×finish 同秒同 pid」"
+            "存量——修复前 run_id 无微秒撞号，见 fb200c0 / 3150d93；**新日志不豁免**）：%s"
+            % (st["legacy_dup_exempt"], 2 * st["legacy_dup_exempt"], LEGACY_DUP_CUTOFF,
+               "；".join(st.get("legacy_dup_sites") or [])[:300]))
+    if st.get("legacy_dup_over_quota"):
+        _ld_notes.append("L2 豁免额度已用尽（上限 %d 处）⇒ 另有 %d 处同形 seq 已按原判据判红（自动失效）"
+                         % (LEGACY_DUP_MAX_SITES, st["legacy_dup_over_quota"]))
     # 🔴 读数必须给**总数 + 分账**（2026-10-23）：只列前 6 条会把"32 段 725 条坏行"报成"6 段"，
     #    让人以为是小噪声。存量（已封口段）/ 新增（在写段+旧布局）分开报。
     #    ⚠️ 再收一次口径（生产模式现场验收 2026-10-23）：
@@ -1119,7 +1195,7 @@ def run_checks(root: Path, days: int = 3, keep_days: int = 30, adopted=None, tmp
         if st.get("l2_total", 0) > 6:
             _l2n.insert(2, "（下面只列前 6 条明细；合计见上一行 %d 条）" % st["l2_total"])
     res.append({"id": "L2", "verdict": v,
-                "notes": _l2n or ["L2 每个 run 的 seq 均为 1..N 排列；已封口段零坏行（只有 `.tmp`/旧布局活文件的末行可为截断）"]})
+                "notes": (_l2n + _ld_notes) or ["L2 每个 run 的 seq 均为 1..N 排列；已封口段零坏行（只有 `.tmp`/旧布局活文件的末行可为截断）"]})
     # L3 覆盖：静态 FAIL / 动态 WARN
     static_bad = [r for r in adopted if not _bootstrap_ok(r)]
     # ⚠️ 必须是 set：写成 [] 时 dyn.add(...) 会抛 AttributeError，且被外层 except 静默吞掉
@@ -1615,6 +1691,56 @@ def self_test() -> int:
                       for s in (1, 2)) + "\n", encoding="utf-8")
         check("负例 L2：跨段聚合后仍有重复 seq（1 | 1,2）必须 FAIL（聚合=口径修正，不是放宽）",
               verdict(run_checks(splitroot, days=1, adopted=[], with_runtime=False), "L2") == "FAIL")
+        # 🔴 2026-11-13（REQ-20261113-10 B）：L2 窄豁免的**能变红的回归** ——
+        #    存量撞号（旧格式 run_id + 恰好 2 对 start/finish 同秒同 pid）放过；把四条条件任一条改坏 ⇐ 这些用例必红。
+        _L_DUP = [("run.start", 1, ".030", 33040), ("run.start", 1, ".768", 33040),
+                  ("run.finish", 2, ".031", 33040), ("run.finish", 2, ".769", 33040)]
+
+        def _dup_write(dirp, rid, rows, seg="seg-misc-0001.jsonl"):
+            dirp.mkdir(parents=True, exist_ok=True)
+            _ls = [json.dumps({"schema": 1, "ts": "%sT01:05:17%s+08:00" % (dirp.name, _ms),
+                               "level": "INFO", "logger": "撞号夹具", "event": _ev, "msg": _ev,
+                               "run_id": rid, "pid": _pid, "seq": _sq}, ensure_ascii=False)
+                   for _ev, _sq, _ms, _pid in rows]
+            (dirp / seg).write_text("\n".join(_ls) + "\n", encoding="utf-8")
+            return dirp.parent
+
+        _rid_old = "20261111-010517-33040-md_tools"
+        _q1 = tmp / "dup_a"
+        _dup_write(_q1 / "2026-11-11", _rid_old, _L_DUP)
+        _rd = run_checks(_q1, days=1, adopted=[], with_runtime=False)
+        check("正例 L2 窄豁免：11-12 前旧格式 run_id 撞号（seq 1,1,2,2 且恰好 2 对同秒同 pid）⇒ PASS",
+              verdict(_rd, "L2") == "PASS",
+              str([r["notes"][:2] for r in _rd if r["id"] == "L2"])[:300])
+        check("正例 L2 窄豁免必须**在读数里显形**（「窄豁免 1 处 / 2 对」+ 截点；PASS 时也不许隐形）",
+              any(("窄豁免 1 处" in n) and ("2 对" in n) and (LEGACY_DUP_CUTOFF in n)
+                  for r in _rd if r["id"] == "L2" for n in r["notes"]),
+              str([r["notes"][:3] for r in _rd if r["id"] == "L2"])[:400])
+        _q2 = tmp / "dup_cut"
+        _dup_write(_q2 / LEGACY_DUP_CUTOFF, "20261112-010517-33040-md_tools", _L_DUP)
+        check("负例 L2 窄豁免：截点当天（%s）同形必须 FAIL —— 11-12 之后的新日志一个字都不豁免" % LEGACY_DUP_CUTOFF,
+              verdict(run_checks(_q2, days=1, adopted=[], with_runtime=False), "L2") == "FAIL")
+        _q3 = tmp / "dup_micro"
+        _dup_write(_q3 / "2026-11-11", "20261111-010517123456-33040-md_tools", _L_DUP)
+        check("负例 L2 窄豁免：run_id 带微秒（修复后格式）必须 FAIL",
+              verdict(run_checks(_q3, days=1, adopted=[], with_runtime=False), "L2") == "FAIL")
+        _q4 = tmp / "dup_msg"
+        _dup_write(_q4 / "2026-11-11", _rid_old, _L_DUP + [("msg", 3, ".900", 33040)])
+        check("负例 L2 窄豁免：多一行 msg（不是「恰好 4 行 = 两对」）必须 FAIL",
+              verdict(run_checks(_q4, days=1, adopted=[], with_runtime=False), "L2") == "FAIL")
+        _q5 = tmp / "dup_pid"
+        _dup_write(_q5 / "2026-11-11", _rid_old,
+                   _L_DUP[:2] + [("run.finish", 2, ".031", 99999), ("run.finish", 2, ".769", 33040)])
+        check("负例 L2 窄豁免：两个 pid ⇒ 不是同秒撞号形态必须 FAIL",
+              verdict(run_checks(_q5, days=1, adopted=[], with_runtime=False), "L2") == "FAIL")
+        _q6 = tmp / "dup_quota"
+        _dup_write(_q6 / "2026-11-11", _rid_old, _L_DUP)
+        _dup_write(_q6 / "2026-11-11", "20261111-010518-33041-md_tools", _L_DUP, seg="seg-misc-0002.jsonl")
+        _rq = run_checks(_q6, days=1, adopted=[], with_runtime=False)
+        check("负例 L2 窄豁免额度：同窗第二处同形必须 FAIL（上限 1 处 ⇒ 超出即自动失效，新事故不许洗绿）",
+              verdict(_rq, "L2") == "FAIL" and any("额度已用尽" in n for r in _rq if r["id"] == "L2"
+                                                 for n in r["notes"]),
+              str([r["notes"][:3] for r in _rq if r["id"] == "L2"])[:400])
         _l9_note = " ".join(n for r in run_checks(segroot, days=1, adopted=[], with_runtime=False)
                              if r["id"] == "L9" for n in r["notes"])
         check("L9 人读行必须**分开报**「已封口段 / 在写段」两个数（独立验收 ③）",

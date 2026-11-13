@@ -53,6 +53,8 @@ import sys
 import time
 from pathlib import Path
 
+from _cli import emit_envelope  # envelope 唯一共享实现（门禁「跨域写登记」D3）
+
 
 def _repo_root() -> Path:
     """仓根：`ADATA_ROOT` 优先（与 `路径.py` 同变量），否则本文件上两级（= 仓根）。
@@ -241,13 +243,13 @@ def print_static(r: dict, strict_reads: bool) -> None:
 def static_report(r: dict, as_json: bool, strict_reads: bool) -> int:
     ok, h12_bad, h13_bad = static_verdict(r, strict_reads)
     if as_json:
-        print(json.dumps({"schema": 1, "ok": ok, "command": "内存守卫.static",
-                          "root": r["root"], "n_files": r["n_files"], "max_gb": r["max_gb"],
-                          "h12_oversize": r["oversize"],
-                          "h12_registered": r["oversize_registered"],
-                          "h13_unbounded_reads": r["unbounded_reads"],
-                          "h79_no_tempdir": r["no_tempdir"],
-                          "strict_reads": strict_reads}, ensure_ascii=False))
+        emit_envelope("内存守卫.static", ok, extra={
+            "root": r["root"], "n_files": r["n_files"], "max_gb": r["max_gb"],
+            "h12_oversize": r["oversize"],
+            "h12_registered": r["oversize_registered"],
+            "h13_unbounded_reads": r["unbounded_reads"],
+            "h79_no_tempdir": r["no_tempdir"],
+            "strict_reads": strict_reads})
         return 0 if ok else 1
     print_static(r, strict_reads)
     return 0 if ok else 1
@@ -263,18 +265,18 @@ def combined_report(m: dict, run_ok: bool, why: list[str], r: dict, as_json: boo
     s_ok, h12_bad, h13_bad = static_verdict(r, strict_reads)
     ok = run_ok and s_ok
     if as_json:
-        print(json.dumps({"schema": 1, "ok": ok, "command": "内存守卫.check+static",
-                          "limit_pct": limit,
-                          "check": {"ok": run_ok, "used_pct": round(m["used_pct"], 2),
-                                    "avail_gb": round(m["avail_gb"], 2),
-                                    "total_gb": round(m["total_gb"], 2), "why": why},
-                          "static": {"ok": s_ok, "root": r["root"], "n_files": r["n_files"],
-                                     "max_gb": r["max_gb"],
-                                     "h12_oversize": r["oversize"],
-                                     "h12_registered": r["oversize_registered"],
-                                     "h13_unbounded_reads": r["unbounded_reads"],
-                                     "h79_no_tempdir": r["no_tempdir"],
-                                     "strict_reads": strict_reads}}, ensure_ascii=False))
+        emit_envelope("内存守卫.check+static", ok, extra={
+            "limit_pct": limit,
+            "check": {"ok": run_ok, "used_pct": round(m["used_pct"], 2),
+                      "avail_gb": round(m["avail_gb"], 2),
+                      "total_gb": round(m["total_gb"], 2), "why": why},
+            "static": {"ok": s_ok, "root": r["root"], "n_files": r["n_files"],
+                       "max_gb": r["max_gb"],
+                       "h12_oversize": r["oversize"],
+                       "h12_registered": r["oversize_registered"],
+                       "h13_unbounded_reads": r["unbounded_reads"],
+                       "h79_no_tempdir": r["no_tempdir"],
+                       "strict_reads": strict_reads}})
         return 0 if ok else 1
     report_head(m, run_ok, why, limit)
     print()
@@ -351,10 +353,10 @@ def report_head(m: dict, ok: bool, why: list[str], limit: float) -> None:
 
 def report(m: dict, ok: bool, why: list[str], as_json: bool, limit: float) -> int:
     if as_json:
-        print(json.dumps({"schema": 1, "ok": ok, "command": "内存守卫.check",
-                          "limit_pct": limit, "used_pct": round(m["used_pct"], 2),
-                          "avail_gb": round(m["avail_gb"], 2), "total_gb": round(m["total_gb"], 2),
-                          "why": why}, ensure_ascii=False))
+        emit_envelope("内存守卫.check", ok, extra={
+            "limit_pct": limit, "used_pct": round(m["used_pct"], 2),
+            "avail_gb": round(m["avail_gb"], 2), "total_gb": round(m["total_gb"], 2),
+            "why": why})
     else:
         report_head(m, ok, why, limit)
     return 0 if ok else 1

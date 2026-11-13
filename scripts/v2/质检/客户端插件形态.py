@@ -78,6 +78,7 @@ for _s in (sys.stdout, sys.stderr):
 #: （判据 = 门禁「跨盘一致性」D1 棘轮，2026-10-30 起新增硬编码即红）。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from 路径 import ROOT  # noqa: E402
+from _cli import emit_envelope  # noqa: E402  envelope 唯一共享实现（门禁「跨域写登记」D3）
 
 COMMAND = "客户端插件形态"
 #: 判据工具（**唯一口径**；本脚本只调用，不复制判据）
@@ -316,24 +317,19 @@ def _report(result: dict, node: str, version: str, elapsed: float, self_lines: l
         print("注意：端到端自证有一项不符（见上）—— 此时本域的绿读数不可信，先修判据再判数据")
 
 
-def _envelope(result: dict, node: str, version: str, elapsed: float, self_ok: bool) -> dict:
+def _envelope(result: dict, node: str, version: str, elapsed: float, self_ok: bool) -> None:
     stat, dyn = result["static"], result["dynamic"]
-    return {
-        "schema": 1,
-        "ok": result["ok"],
-        "command": COMMAND,
-        "data": {
-            "verdict": "PASS" if result["ok"] else "FAIL",
-            "root": result["root"],
-            "node": {"path": node, "version": version},
-            "packages": {"declared": stat.get("packages"), "web": dyn.get("web_packages")},
-            "static": {k: stat.get(k) for k in ("rc", "result", "passed", "total", "selftest", "seconds")},
-            "dynamic": {k: dyn.get(k) for k in ("rc", "result", "passed", "total", "selftest", "seconds")},
-            "embedded_self_test": {"ok": self_ok},
-            "reasons": result["reasons"],
-            "seconds": round(elapsed, 2),
-        },
-    }
+    emit_envelope(COMMAND, result["ok"], data={
+        "verdict": "PASS" if result["ok"] else "FAIL",
+        "root": result["root"],
+        "node": {"path": node, "version": version},
+        "packages": {"declared": stat.get("packages"), "web": dyn.get("web_packages")},
+        "static": {k: stat.get(k) for k in ("rc", "result", "passed", "total", "selftest", "seconds")},
+        "dynamic": {k: dyn.get(k) for k in ("rc", "result", "passed", "total", "selftest", "seconds")},
+        "embedded_self_test": {"ok": self_ok},
+        "reasons": result["reasons"],
+        "seconds": round(elapsed, 2),
+    })
 
 
 def main(argv: "list[str] | None" = None) -> int:
@@ -355,9 +351,7 @@ def main(argv: "list[str] | None" = None) -> int:
         print("处置：装 Node 或指定 `--node`/`ADATA_NODE`。本域 fail-closed —— "
               "判据没跑成不许当绿（DSH 宿主本身也要求 Node，缺它的环境里仪表台起不来）")
         if args.json:
-            print(json.dumps({"schema": 1, "ok": False, "command": COMMAND,
-                              "data": {"verdict": "FAIL", "reasons": [f"Node 不可用：{why}"]}},
-                             ensure_ascii=False))
+            emit_envelope(COMMAND, False, data={"verdict": "FAIL", "reasons": [f"Node 不可用：{why}"]})
         return 1
 
     version = _node_version(node)
@@ -373,9 +367,7 @@ def main(argv: "list[str] | None" = None) -> int:
             print(f"  · {line}")
         print(f"结论 {'PASS' if ok else 'FAIL'}｜端到端自证 {'全项符合' if ok else '不符（判据接线坏了）'}")
         if args.json:
-            print(json.dumps({"schema": 1, "ok": ok, "command": COMMAND,
-                              "data": {"verdict": "PASS" if ok else "FAIL", "self_test": lines}},
-                             ensure_ascii=False))
+            emit_envelope(COMMAND, ok, data={"verdict": "PASS" if ok else "FAIL", "self_test": lines})
         return 0 if ok else 1
 
     t0 = time.monotonic()
@@ -386,7 +378,7 @@ def main(argv: "list[str] | None" = None) -> int:
 
     _report(result, node, version, elapsed, self_lines, self_ok)
     if args.json:
-        print(json.dumps(_envelope(result, node, version, elapsed, self_ok), ensure_ascii=False))
+        _envelope(result, node, version, elapsed, self_ok)
     return 0 if result["ok"] else 1
 
 
