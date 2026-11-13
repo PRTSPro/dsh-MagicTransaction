@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-11-13",
+ "seeded_at": "2026-11-14",
  "entries": {
   "0c3b3ffb5923": {
    "title": "已知陷阱（历史踩过，勿重蹈）",
@@ -3363,12 +3363,22 @@
   },
   "49e1183292a2": {
    "title": "🚨 **判据用代理量会自动变绿** —— 四类真样本 + 一条自查（2026-11-12，`DEF-20261112-14`）",
-   "line": 3417,
+   "line": 3419,
    "kind": "header",
    "status": "UNVERIFIED",
    "carrier": null,
    "judge": null,
    "review_due": "2027-03-13",
+   "note": null
+  },
+  "633b7f5eeb19": {
+   "title": "🚨 **`URL.pathname` 不是路径** —— percent-encoded 串当路径用会**静默建出 `%E5...` 目录**（2026-11-14 实测，`repo-root-junk-1114`）",
+   "line": 3445,
+   "kind": "header",
+   "status": "UNVERIFIED",
+   "carrier": null,
+   "judge": null,
+   "review_due": "2027-03-14",
    "note": null
   }
  }

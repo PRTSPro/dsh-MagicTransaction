@@ -27,6 +27,7 @@
 import { createHash } from 'node:crypto'
 import { createReadStream, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const args = process.argv.slice(2)
 function argOf(name, fallback) {
@@ -37,9 +38,29 @@ function argOf(name, fallback) {
   return v
 }
 
-const pkgDir = resolve(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..')
-const src = resolve(argOf('src', 'E:\\A-data\\工作区\\K线看板调研_20261112\\_src\\klinecharts.umd.min.js'))
-const out = resolve(argOf('out', resolve(pkgDir, 'ui', 'client.vendor-klinecharts.js')))
+/**
+ * 🔴 2026-11-14：`URL.pathname` 是 **percent-encoded** 的字符串，只能拼 URL，不能当路径用 ——
+ * 旧写法 `new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')` 在中文目录下会得到
+ * `E:/A-data/%E5%B7%A5%E4%BD%9C%E5%8C%BA/...`，`mkdirSync` 会**静默建出字面量 `%E5...` 目录**
+ * （同族事故：2026-11-14 仓根 `E:\A-data\%E5%B7%A5%E4%BD%9C%E5%8C%BA\` 整棵 Chrome profile）。
+ * 取目录一律 `fileURLToPath()`（自带 decode）；下面这个守卫把"已编码的串被当路径"挡在任何 IO 之前。
+ */
+function assertRawPath(p, what = '路径') {
+  const hit = String(p).match(/%(?:[0-9A-Fa-f]{2})/)
+  if (hit !== null) {
+    throw new Error(
+      `${what} 含 percent-encoded 痕迹 ${hit[0]}，拒绝当作文件系统路径使用：${p}\n` +
+      '  正确做法：从 import.meta.url 取目录用 fileURLToPath()（自带 decode）；' +
+      'encodeURIComponent/quote 的结果只能拼 URL，不能拼路径。',
+    )
+  }
+  return p
+}
+
+const hereDir = dirname(fileURLToPath(import.meta.url))
+const pkgDir = assertRawPath(resolve(hereDir, '..'), '包目录')
+const src = assertRawPath(resolve(argOf('src', 'E:\\A-data\\工作区\\K线看板调研_20261112\\_src\\klinecharts.umd.min.js')), '源文件路径')
+const out = assertRawPath(resolve(argOf('out', resolve(pkgDir, 'ui', 'client.vendor-klinecharts.js'))), '输出路径')
 const pkg = argOf('pkg', '@local/dsh-chart-board-ui')
 const chunkName = 'client.vendor-klinecharts.js'
 
