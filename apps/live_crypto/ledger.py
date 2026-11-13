@@ -301,7 +301,7 @@ class Ledger:
                     "UPDATE orders SET exch_order_id = ?, status = ?, result_ts = ?, raw = ?, "
                     "signal_px = COALESCE(signal_px, ?) WHERE client_order_id = ?",
                     [exch_order_id, status, _now(),
-                     None if raw is None else json.dumps(raw, ensure_ascii=False)[:4000],
+                     None if raw is None else self._slim_json(raw),
                      None if signal_px is None else float(signal_px), client_order_id])
             else:
                 con.execute(
@@ -309,7 +309,7 @@ class Ledger:
                     "signal_px = COALESCE(?, signal_px, price), price = ?, px_source = ? "
                     "WHERE client_order_id = ?",
                     [exch_order_id, status, _now(),
-                     None if raw is None else json.dumps(raw, ensure_ascii=False)[:4000],
+                     None if raw is None else self._slim_json(raw),
                      None if signal_px is None else float(signal_px),
                      float(price), px_source, client_order_id])
         finally:
@@ -351,14 +351,14 @@ class Ledger:
             self._log_dry_event({"kind": "risk_event", "code": code, "symbol": symbol,
                                  "side": side, "notional": float(notional),
                                  "detail": (detail if isinstance(detail, str)
-                                            else json.dumps(detail, ensure_ascii=False)[:2000])})
+                                            else self._slim_json(detail, 2000))})
             return
         con = self._con()
         try:
             con.execute("INSERT INTO risk_events VALUES (?,?,?,?,?,?)",
                         [_now(), code, symbol, side, float(notional),
                          detail if isinstance(detail, str)
-                         else json.dumps(detail, ensure_ascii=False)[:2000]])
+                         else self._slim_json(detail, 2000)])
         finally:
             con.close()
 
@@ -427,9 +427,20 @@ class Ledger:
         "到底哪 12 笔成交是孤儿"。对账明细的唯一价值就是**可读**，切坏了等于没有。
 
         策略：先砍长列表（保留前 N 条 + `_truncated` 计数），再退化为 `{"_truncated": true, "keys": [...]}`。
+
+        🔴 2026-11-13（DEF-20261113-05）：**兜底路径也不许切字符串**。旧实现最后一行是
+        `return head[:limit]`（以及非 dict 分支 `json.dumps(obj)[:limit]`）—— 只要 head
+        本身超限，就又切出半句非法 JSON（同一族缺陷的最后一处）。现在两条兜底都只在
+        **天然合法**的完整文档里选，选不出来就给常量 `{"_truncated":true}`。
         """
         if not isinstance(obj, dict):
-            return json.dumps(obj, ensure_ascii=False, default=str)[:limit]
+            text = json.dumps(obj, ensure_ascii=False, default=str)
+            if len(text) <= limit:
+                return text
+            head = json.dumps({"_truncated": True, "type": type(obj).__name__,
+                               "n": (len(obj) if isinstance(obj, (list, tuple)) else None)},
+                              ensure_ascii=False)
+            return head if len(head) <= limit else '{"_truncated":true}'
         cur = dict(obj)
         orig_len = {k: len(v) for k, v in obj.items() if isinstance(v, list)}
         for n in (50, 20, 5, 1):
@@ -443,7 +454,7 @@ class Ledger:
         head = json.dumps({"_truncated": True, "keys": sorted(cur)[:20],
                            "by_kind": cur.get("by_kind"), "checked": cur.get("checked")},
                           ensure_ascii=False, default=str)
-        return head[:limit]
+        return head if len(head) <= limit else '{"_truncated":true}'
 
     def record_reconcile(self, *, zero_anomaly: bool, verdict: str, n_anomalies: int,
                          detail: dict | str) -> None:
@@ -531,7 +542,7 @@ class Ledger:
                  int(rec["entry_bar_ms"]), int(rec["planned_exit_ms"]),
                  int(rec["hold_bars"]), None, None, None, None, None, None, None,
                  rec.get("status") or "open", rec.get("entry_order_id"), None,
-                 json.dumps(rec.get("meta") or {}, ensure_ascii=False)[:2000]])
+                 self._slim_json(rec.get("meta") or {}, 2000)])
             return True
         finally:
             con.close()
@@ -790,12 +801,12 @@ class Ledger:
                     q = ("INSERT INTO funding SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS "
                          "(SELECT 1 FROM funding WHERE symbol = ? AND tran_id = ?)")
                     args = [sym, ts, amount, r.get("asset"), itype, int(tid),
-                            json.dumps(r, ensure_ascii=False)[:1000], sym, int(tid)]
+                            self._slim_json(r, 1000), sym, int(tid)]
                 else:
                     q = ("INSERT INTO funding SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS "
                          "(SELECT 1 FROM funding WHERE symbol = ? AND ts = ? AND amount = ?)")
                     args = [sym, ts, amount, r.get("asset"), itype, None,
-                            json.dumps(r, ensure_ascii=False)[:1000], sym, ts, amount]
+                            self._slim_json(r, 1000), sym, ts, amount]
                 con.execute(q, args)
             after = con.execute("SELECT count(*) FROM funding").fetchone()[0]
             self.last_funding_skipped = skipped
@@ -837,7 +848,7 @@ class Ledger:
                     "INSERT INTO transfers SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS "
                     "(SELECT 1 FROM transfers WHERE ts = ? AND amount = ?)",
                     [sym, ts, amount, r.get("asset"), itype, tid,
-                     json.dumps(r, ensure_ascii=False)[:1000], ts, amount])
+                     self._slim_json(r, 1000), ts, amount])
             after = con.execute("SELECT count(*) FROM transfers").fetchone()[0]
             self.last_transfers_skipped = skipped
             return int(after - before)

@@ -262,6 +262,126 @@ def gaps_note(gaps: dict) -> str:
     return "；".join(bits)
 
 
+#: 豁免账本「**即将到期**」的提醒提前量（天，2026-11-13 加，DEF-20261113-05）。
+#: 只出**黄**（`level="warn"`，不改 rc/healthy）—— 提前一周提醒复核，
+#: 避免"到期那一刻直接红"这种没有过渡的断崖。⚠️ 黄必须能被看见（写进 detail），
+#: 但**不许把预警做成停机**（本仓 2026-11-10 C11 的教训）。
+GAPS_LEDGER_WARN_DAYS = 7
+
+
+def gaps_ledger_audit(st: Path, *, today=None,
+                      warn_days: int = GAPS_LEDGER_WARN_DAYS) -> dict:
+    """审计**豁免账本自身**（`accepted_gaps.json`）是否仍然作数 —— 与"当前有几条异常"无关。
+
+    ## 它补的是哪个洞（DEF-20261113-05，2026-11-13 实测）
+    `sort_accepted_gaps` 只遍历**当前 `reconcile.json` 里出现的**异常。于是有一个盲区：
+    异常一旦**消失**（例：`available_balance` 因为不再有挂单占用而自动对齐），
+    登记它的那条记录就**再也不会被任何判据看见** —— C3 绿、H5 绿、selfcheck 全绿，
+    而账本里躺着一条**已过复核日**的登记。
+    实测：`RECON-EQ-003 available_balance` 复核日 2026-11-08 早已过期，
+    但当日 delta 落在 20 USDT 容差内（无异常）⇒ 无人报。老板 2026-11-09 16:02 的签字是
+    「先复核再续期到 2026-11-16」，过期即意味着**那份授权已经用完**，必须重新表态。
+
+    ## 语义（**独立于异常明细**，逐条扫全账本）
+    | 情形 | 结果 |
+    |:--|:--|
+    | `复核日` ≥ 今天 + `warn_days` | ok |
+    | 今天 ≤ `复核日` < 今天 + `warn_days` | ok + **黄**（即将到期，该排复核了） |
+    | `复核日` < 今天 | **红**（关键：**与今天还在不在异常里无关**） |
+    | `状态 == open` | **红**（待处置的登记不许当有效豁免） |
+    | `复核日` 缺 / 读不懂 / 同一 `键` 出现多次 | **红**（fail-closed：判不了到期就不许当绿） |
+    | 账本缺，但 `reconcile.json` 在 | **红**（对账在跑 ⇒ 登记链必须完整） |
+    | 账本、`reconcile.json` 都不在 | **不适用**（`level="skip"`，`ok=True`；不制造习惯性红） |
+
+    ## 为什么**不**接进 H5 / 容器 healthcheck
+    账本到期是「**治理/文档**」层的失效，不是「服务算错或停了」。接进 H5 会让
+    "一条登记过期"直接把容器打成 `unhealthy` —— 那正是本仓反复踩的"习惯性红 ⇒ 判据失效"。
+    报警出口 = selfcheck **C13**（`rc=1` + `<state>/selfcheck_alert.json` + scheduler 日志，
+    每 ~10 分钟一次），H5 继续只判"账对不对"。
+
+    ## 返回
+    `{"ok": bool, "level": "ok"|"warn"|"fail"|"skip", "detail": str,
+      "n_items": int, "expired": [键], "soon": [(键, 复核日)], "open": [键],
+      "bad": [键], "dup": [键], "error": None|str}`
+    """
+    from datetime import date as _date
+    from datetime import timedelta as _timedelta
+
+    out: dict = {"ok": False, "level": "fail", "detail": "", "n_items": 0,
+                 "expired": [], "soon": [], "open": [], "bad": [], "dup": [],
+                 "error": None}
+    ledger = Path(st) / "accepted_gaps.json"
+    rec_file = Path(st) / "reconcile.json"
+    if not ledger.exists():
+        if not rec_file.exists():
+            out.update(ok=True, level="skip",
+                       detail=f"未启用对账（{rec_file.name} 与 {ledger.name} 都不在）⇒ 本判据不适用")
+            return out
+        out["error"] = f"{ledger.name} 不存在"
+        out["detail"] = (f"对账在跑（有 {rec_file.name}）但缺豁免账本 {ledger.name}"
+                         f" ⇒ 登记链不完整，无法确认哪些差异已被接受（fail-closed）")
+        return out
+    try:
+        doc = json.loads(ledger.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            raise ValueError(f"顶层不是对象（{type(doc).__name__}）")
+        raw_items = doc.get("items")
+        if not isinstance(raw_items, list):
+            raise ValueError("缺 items 列表")
+    except Exception as e:                                   # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+        out["detail"] = f"豁免账本读不懂（{ledger.name}）：{out['error']} ⇒ fail-closed 判红"
+        return out
+
+    day = today or _date.today()
+    soon_before = day + _timedelta(days=int(warn_days))
+    seen: dict = {}
+    for it in raw_items:
+        if not isinstance(it, dict):
+            out["bad"].append("(非对象项)")
+            continue
+        k = str(it.get("键") or "")
+        if not k:
+            out["bad"].append("(缺键)")
+            continue
+        if k in seen:
+            out["dup"].append(k)
+        seen[k] = it
+        if str(it.get("状态", "")).strip().lower() == "open":
+            out["open"].append(k)
+        try:
+            rd = _date.fromisoformat(str(it.get("复核日"))[:10])
+        except Exception:                                    # noqa: BLE001
+            out["bad"].append(k)                # 判不了到期 ⇒ 不许当绿（fail-closed）
+            continue
+        if rd < day:
+            out["expired"].append(k)
+        elif rd < soon_before:
+            out["soon"].append((k, rd.isoformat()))
+    out["n_items"] = len(seen)
+
+    bits = [f"账本 {out['n_items']} 条"]
+    for key, label in (("expired", "已过复核日"), ("open", "状态 open"),
+                       ("bad", "复核日不可判"), ("dup", "重复键")):
+        v = out.get(key) or []
+        if v:
+            bits.append(f"{label} {len(v)} 条：{', '.join(map(str, v[:5]))}"
+                        + ("…" if len(v) > 5 else ""))
+    if out["soon"]:
+        bits.append("即将到期 " + ", ".join(f"{k}({d})" for k, d in out["soon"][:5])
+                    + ("…" if len(out["soon"]) > 5 else ""))
+    hard = bool(out["expired"] or out["open"] or out["bad"] or out["dup"])
+    if hard:
+        out["ok"], out["level"] = False, "fail"
+        bits.append("⇒ 必须复核/续期/摘除（过期登记等于「那份授权已用完」）")
+    elif out["soon"]:
+        out["ok"], out["level"] = True, "warn"
+    else:
+        out["ok"], out["level"] = True, "ok"
+    out["detail"] = "；".join(bits)
+    return out
+
+
 def reconcile_age_s(rec: dict | None, *, now: float | None = None) -> float | None:
     """`reconcile.json` 里的 `ts` 距今多少秒（**纯函数**，读不懂就给 None）。
 

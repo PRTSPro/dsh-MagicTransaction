@@ -10,7 +10,7 @@ r"""selfcheck.py —— 加密实盘的**运行体检**（一条命令回答"策
 2026-10-24 那次事故里，容器 `healthy`、日志每 5 分钟一行、对账零异常 ——
 但**到期平仓连续失败 96 次**，仓位挂了一整天。手工看日志根本看不出来。
 
-## 九条判据（每条都能单独变红；C6 只报不判）
+## 十三条判据（C1~C13；每条都能单独变红；C6 只报不判；C11 黄/红两档）
 
 | 判据 | 查什么 | 红了说明 |
 |:--|:--|:--|
@@ -26,6 +26,7 @@ r"""selfcheck.py —— 加密实盘的**运行体检**（一条命令回答"策
 | **C10 对账非空转**（2026-11-01，DEF-20261031-06 ④） | 台账 `reconcile` 表最近 N 条的 `checked.orders/trades`：**全都为 0** ⇒ 红 | 对账在跑但**一条都没比过**（旧实现只比 openOrders，MARKET 单恒 0）⇒ "零异常"是假的 |
 | **C12 持仓有策略止损单**（2026-11-11 加） | 轮明细 `signal_stops`：`refused>0` 红 / `ok=False` 红 / `已覆盖 < n_positions − not_held` 红；`not_held`（lb 腿设计性无价位）⇒ **黄 + 列符号**，不静默放过、也不把容器打 unhealthy | 有持仓但**没有交易所侧止损**（容器挂了就裸奔）—— testnet T1~T4 验过"挂得上"之后才加，避免判据红在一片"挂不上"上 |
 | **C11 业务非空转**（2026-11-01，DEF-20261031-09 ②；**2026-11-10 老板签字 + 口径更正**） | `magic_rounds.jsonl` 里**连续空决策点**数（**1 点 = 活跃策略的「信号栅格」**，如 `grid_hours=4` ⇒ 4 小时/点；执行 bar 只是盯市栅格）：**黄 ≥ 35 / 红 ≥ 73**；另有一条**独立硬判据**：连续 `NOFILL_STREAK_N` 轮「`planned>0` 但 `placed==0`（且不是"已到目标"的合法拒单）」⇒ 直接红并报 `rejected_codes` | 引擎每轮都在跑（C1/C2 绿）却**连续空窗超过历史最长**（11-08 基线：一年 n=74 段、按 4h 栅格点计，P95=34 / 最长 72）⇒ 要么 EXEC 被关、要么目标解析死住、要么调度器空转；后一条抓的是"信号堆住不下单" |
+| **C13 豁免登记有效性**（2026-11-13 加，DEF-20261113-05） | 逐条扫 `<state>/accepted_gaps.json`（**与当天有没有异常无关**）：`复核日` < 今天 ⇒ 红 / ≤7 天 ⇒ 黄 / `状态==open`、复核日读不懂、重复键 ⇒ 红；账本缺但 `reconcile.json` 在 ⇒ 红；两者都不在 ⇒ 不适用 | **用过期的登记当豁免**：异常消失后（delta 回到容差内）那条登记谁也看不见，而它背后的授权（如"先复核再续期到 2026-11-16"）其实已用完 ⇒ 差异再出现时只能靠放宽容差变绿（硬边界第③类） |
 
 退出码：`0` 全绿 / `1` 有红。`--json` 给 envelope。`--healthcheck` 给容器
 HEALTHCHECK / systemd 用的单行输出（rc 同义）—— 见 DEF-20261031-09 ③ 的驱动口径。
@@ -116,6 +117,30 @@ def _load_reconcile_age():
 
 
 _reconcile_age_s = _load_reconcile_age()
+
+
+def _load_gaps_ledger_audit():
+    """把「豁免账本自身是否有效」的**唯一定义点**（`live_core.health.gaps_ledger_audit`）接进来。
+
+    与 `_load_reconcile_age` 同款两段式导入（容器里 PYTHONPATH 已给；脚本方式跑时补 `apps/`）。
+    **真导不到就返回 None，由 C13 判红** —— 判据缺失 ≠ 通过。
+    """
+    try:
+        from live_core.health import gaps_ledger_audit   # noqa: PLC0415
+        return gaps_ledger_audit
+    except Exception:                                     # noqa: BLE001
+        pass
+    apps = Path(__file__).resolve().parents[1]
+    if str(apps) not in sys.path:
+        sys.path.insert(0, str(apps))
+    try:
+        from live_core.health import gaps_ledger_audit   # noqa: PLC0415
+        return gaps_ledger_audit
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
+_gaps_ledger_audit = _load_gaps_ledger_audit()
 
 
 def _state_dir() -> Path:
@@ -281,6 +306,24 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
                 f"ts={rec.get('ts')}（{age / 60:.1f} 分钟前，上限 {reconcile_stale_s / 60:.0f} 分钟）")
     except Exception as e:                                # noqa: BLE001
         add("C3", "对账", False, f"读不到 {rec_file}：{type(e).__name__}: {e}")
+
+    # ── C13 豁免登记有效性（2026-11-13，DEF-20261113-05）──
+    #    与 C3 **互补**（不是重复）：C3 只看"**当前出现的**异常有没有登记"；
+    #    本判据只看"**登记本身**还作不作数" ⇒ 异常消失后（delta 回到容差内）
+    #    **过期登记仍然会红**。这正是 2026-11-13 实测到的盲区：`available_balance`
+    #    不再有差异 ⇒ 不再出现在 anomalies 里 ⇒ 它那条 2026-11-08 的过期复核日
+    #    谁也看不见。语义（过期/即将到期/open/读不懂/重复键）**全部在 health.py 一处**，
+    #    本处只负责接线与呈现（不复制判据，防三处漂移）。
+    #    只读 `<state>/accepted_gaps.json` + 判在不在 `reconcile.json` ⇒ 放在台账分支之前。
+    try:
+        if _gaps_ledger_audit is None:
+            add("C13", "豁免登记有效性", False,
+                "判据缺失：live_core.health.gaps_ledger_audit 导入失败 —— 判据缺失不许当绿")
+        else:
+            _c13 = _gaps_ledger_audit(sd)
+            add("C13", "豁免登记有效性", _c13["ok"], _c13["detail"], level=_c13["level"])
+    except Exception as e:                                # noqa: BLE001
+        add("C13", "豁免登记有效性", False, f"无法判定：{type(e).__name__}: {str(e)[:80]}")
 
     # ── C7 有信号但一单没下（2026-10-27 老板令加；防 10-24 那类静默失败）──
     # 🔴 **放在台账分支之前**：C7 只读 `<state>/magic_rounds.jsonl`，**不依赖台账**。
@@ -1353,7 +1396,7 @@ def _check_position_in_whitelist(con, state_dir: Path, *, recent_min: int = 30) 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="live_crypto.selfcheck",
-                                 description="加密实盘运行体检（C1~C11）")
+                                 description="加密实盘运行体检（C1~C13）")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--state-dir", default=None)
     # 🔴 DEF-20261031-09 ③（2026-11-01）：**给驱动用的模式**。
