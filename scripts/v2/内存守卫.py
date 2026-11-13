@@ -53,7 +53,20 @@ import sys
 import time
 from pathlib import Path
 
-from _cli import emit_envelope  # envelope 唯一共享实现（门禁「跨域写登记」D3）
+def _emit(command: str, ok: bool, extra: "dict | None" = None) -> None:
+    r"""本模块的 JSON envelope 输出（**只此一份**，供 3 个报告函数共用）。
+
+    为什么不 import `_cli.emit_envelope`（2026-11-13，REQ-20261113-10）：
+    门禁「共享层边界」把 `内存守卫` 的允许依赖集定为 `[]`（它是别人的共享底座，
+    `_cli`/`_common` 都可能反过来用它）⇒ `内存守卫 → _cli` 会被判「共享层越界」。
+    而门禁「跨域写登记」D3（私有副本棘轮）对本文件的基线就是 **1 份** ⇒
+    正解 = 把原先散在 3 处的 envelope 字面量**合并成这一个辅助**（份数 3→1、不增边）。
+    格式与 `_cli.emit_envelope` 冻结形态一致（`schema/ok/command` + `extra` 原样并入）。
+    """
+    doc = {"schema": 1, "ok": bool(ok), "command": command}
+    if extra:
+        doc.update(extra)
+    print(json.dumps(doc, ensure_ascii=False))
 
 
 def _repo_root() -> Path:
@@ -243,7 +256,7 @@ def print_static(r: dict, strict_reads: bool) -> None:
 def static_report(r: dict, as_json: bool, strict_reads: bool) -> int:
     ok, h12_bad, h13_bad = static_verdict(r, strict_reads)
     if as_json:
-        emit_envelope("内存守卫.static", ok, extra={
+        _emit("内存守卫.static", ok, {
             "root": r["root"], "n_files": r["n_files"], "max_gb": r["max_gb"],
             "h12_oversize": r["oversize"],
             "h12_registered": r["oversize_registered"],
@@ -265,7 +278,7 @@ def combined_report(m: dict, run_ok: bool, why: list[str], r: dict, as_json: boo
     s_ok, h12_bad, h13_bad = static_verdict(r, strict_reads)
     ok = run_ok and s_ok
     if as_json:
-        emit_envelope("内存守卫.check+static", ok, extra={
+        _emit("内存守卫.check+static", ok, {
             "limit_pct": limit,
             "check": {"ok": run_ok, "used_pct": round(m["used_pct"], 2),
                       "avail_gb": round(m["avail_gb"], 2),
@@ -353,7 +366,7 @@ def report_head(m: dict, ok: bool, why: list[str], limit: float) -> None:
 
 def report(m: dict, ok: bool, why: list[str], as_json: bool, limit: float) -> int:
     if as_json:
-        emit_envelope("内存守卫.check", ok, extra={
+        _emit("内存守卫.check", ok, {
             "limit_pct": limit, "used_pct": round(m["used_pct"], 2),
             "avail_gb": round(m["avail_gb"], 2), "total_gb": round(m["total_gb"], 2),
             "why": why})
