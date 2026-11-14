@@ -13,7 +13,10 @@ r"""日更自动化体检 —— 定时任务"还在不在 + 还跑不跑得动"
   ① 十步配方引用的**每个脚本/文档**都在盘上；
   ② `md_tools` 的六个被引用子命令可用（`--help` rc=0）；
   ③ `run_all.py` 支持提示里用到的 `--only` / `--no-archive`；
-  ④ DSH 任务存储里**确实挂着**两个 cron（表达式 + 时区 + sessionId 非空）；
+  ④ DSH 任务存储里**确实挂着**两个夜间任务（存在性按标题判 + 时区非空）；④g 另判其
+     **实际排期 ↔ 登记值**一致、且落在夜间窗口 01:00~05:00（2026-11-14 修：排期从 cron 改成
+     rrule 后记录里 `expression`/`time` 皆无 ⇒ 旧实现按 cron 精确匹配恒不命中 ⇒ 报「未挂载」
+     假红，把 derive/ingest 的步 0 连带判成每轮 FAIL）；
   ⑤ 两个任务的 prompt 里引用的脚本路径**逐个存在**（防"任务在、命令已失效"）；
   ⑤b-2 独立任务的**内容点名**（`TASK_REQUIRED`）；⑤b **关键参数覆盖**（`STEP_REQUIRED`）；
   ⑥ 配方步骤被**载体**（任务提示 + 机械脚本源码）覆盖；
@@ -438,7 +441,17 @@ EXPECT_TASKS = [
     #    老板要求**精确到整词**（不做模糊匹配：模糊匹配会让下一个改名又静默绕过判据）。
     #    ⚠️ 改名后**必须同步** `NIGHT_CARDS` / `NIGHT_DOCS` / `NIGHT_DOCS_WORDS` / `NIGHT_DOCS_REQUIRED`
     #    四处 key —— 实测：只改本处会让 ④c/④d/④d-2/④e 对新卡**完全不覆盖**（判据盲区）。
-    ("数据层夜间运维检查（幕僚轮）", "10 2 * * *"),
+    # 🔴 2026-11-14（REQ-20261113-06 复盘；本行的时点**改由 ④g 判**，这里是 `None`）：
+    #    起因（实测）：2026-11-13 11:48 把夜间轮 02:10→02:40 错峰时，排期被落成
+    #    `kind=rrule` + `rrule: "DTSTART;TZID=Asia/Shanghai:20261114T024000\nRRULE:FREQ=DAILY"`
+    #    —— 记录里**既无 `expression` 也无 `time`** ⇒ 旧判据 `_spec_of(t) == "10 2 * * *"`
+    #    恒不命中 ⇒ 每晚报「未挂载」（假红），连带 derive-1830 / derive-0130 / daily-ingest
+    #    的**步 0**（前置检查）每轮 rc=1、整轮 FAIL。**任务从没丢**，是"改了排期没改判据"。
+    #    ⇒ 存在性仍按**标题前缀**判（缺任务照样红，不退化成"有就算过"）；时点改由 ④g
+    #    `judge_night_schedule()` 判：实际排期必须等于 `EXPECT_TASK_SCHEDULE` 的登记值、
+    #    且落在 `NIGHT_SCHEDULE_WINDOW`（01:00~05:00）。
+    #    🔴 **以后改夜间排期必须同步改 `EXPECT_TASK_SCHEDULE`**（唯一登记值，见该表注释）。
+    ("数据层夜间运维检查（幕僚轮）", None),
     # ⚠️ 2026-10-19 改名（老板令：**挪到任务看板 + 提示词要写进 Agent 的判断**）：
     #    旧名 `A-data 每日质检 23:00（机械层覆盖 → T1~T10/健康/门禁全量 → 主动筛查）`
     #    → 新名 `A-data 每日数据库质检与运维（23:00）`（看板卡，`mode=dev` + `goalRun`）。
@@ -452,6 +465,42 @@ EXPECT_TASKS = [
     #    它与 23:00 质检**不是重复**：质检判"数据/系统对不对"，复盘判"这一天干了什么、缺什么"。
     ("系统复盘（幕僚轮）", "0 3 * * *"),
 ]
+
+#: 🔴 **夜间任务排期登记表** —— 判据 ④g 的**唯一登记值**（2026-11-14 加；REQ-20261113-06 复盘）。
+#:
+#: 为什么要有这张表：`EXPECT_TASKS` 的 cron 是"**期望表达式**"，而 DSH 改排期有两条写法 ——
+#: `schedule_create` 落 `kind=cron` + `expression`，`schedule_edit --rrule` 落 `kind=rrule` +
+#: `rrule`（记录里**没有** `expression`/`time`）。两法并存 ⇒ 同一个"02:40"在存储里有两种形态。
+#: 2026-11-13 的假红就是这样来的：排期从 `10 2 * * *` 改成 rrule 02:40，而判据只认 cron 字面量。
+#: ⇒ 现在**以本表为登记值**（分钟数，0~1439），判据把实际排期（cron / rrule DTSTART / daily time）
+#: 统一归一成"本地每日时刻"再比 —— **排期变了但没人改这张表 = 判红**，这正是我们要的守卫。
+#:
+#: 🔴 **改排期时同步哪里**（下次别再脱钩）：
+#:   ① 本表对应行的 `minute`（唯一登记值）＋ 该行 `text`/`source` 的出处说明；
+#:   ② 若排期变更来自老板/幕僚的决定 ⇒ 同步 `.agents\prompts\每日质检_0210.md`（夜间轮任务书
+#:      正文里写着的时点）与台账（`REQ-*` 备注，留回滚值）；
+#:   ③ 改完跑 `%PY% scripts\v2\质检\日更自动化体检.py`（rc=0）与 `--self-test`（④g-1~④g-7、④-归一）。
+#:   只改 ① 不改 ②③ ⇒ 判据绿了但任务书/台账又说另一个时点 —— 那是另一种脱钩。
+EXPECT_TASK_SCHEDULE: dict[str, dict[str, object]] = {
+    "数据层夜间运维检查（幕僚轮）": {
+        "minute": 2 * 60 + 40,          # = 02:40
+        "text": "02:40（`DTSTART;TZID=Asia/Shanghai:20261114T024000` + `RRULE:FREQ=DAILY`）",
+        "source": ("REQ-20261113-06：2026-11-13 11:48 夜间轮 02:10→02:40 **错峰**"
+                   "（schedule-f0de9b97-2063-4c11-8098-b77e1047db77；prompt/title/target 未动）。"
+                   "**旧值/回滚值 = 02:10 = cron `10 2 * * *`**（回滚要老板拍板，见 REQ 备注）。"),
+    },
+    "系统复盘（幕僚轮）": {
+        "minute": 3 * 60,               # = 03:00
+        "text": "03:00（cron `0 3 * * *`）",
+        "source": ("老板 2026-10-14 23:2x 令：复盘从 01:00 改到 **03:00** —— 要等 23:00 质检"
+                   "（含门禁全量）跑完才读得到结论；与 03:30 原始层补拉首尾相接。"),
+    },
+}
+
+#: ④g 的**夜间窗口**（闭区间，分钟数）：实际排期与登记值**都**必须落在里面。
+#: 为什么 01:00~05:00：夜间链 = 01:30 派生 / 02:40 运维 / 03:00 复盘 / 03:30 补拉；被改到白天
+#: 会与写锁抢，而且"晚上那段没人看"这种失效从读数上根本看不出来 ⇒ 必须显式判红。
+NIGHT_SCHEDULE_WINDOW = (1 * 60, 5 * 60)
 
 #: **Windows 计划任务**（机械式更新的载体）—— 2026-10-14 老板定"机械式下沉 Windows"。
 #: 值 = `/TR` 里必须出现的字面量（None = 只要任务在挂）。
@@ -812,6 +861,163 @@ def _spec_of(t: dict) -> str:
     if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
         return f"{int(parts[1])} {int(parts[0])} * * *"
     return ""
+
+
+# ── ④g 夜间排期 ↔ 登记值（2026-11-14 加；REQ-20261113-06 复盘）─────────────────────
+# 真实病因（别再重犯）：判据把"期望"写成 cron 字面量，而 DSH 的排期有**三种存储形态**
+# （cron `expression` / rrule `DTSTART` / daily `time`）。同一时刻换个 API 写法就换个形态 ⇒
+# 判据要么假红（本次：02:40 用 rrule 落库，cron 匹配恒空），要么被迫写三份期望（维护不了）。
+# ⇒ 统一归一成"**本地每日时刻（分钟数）**"再比；登记值只在 `EXPECT_TASK_SCHEDULE` 一处。
+_RRULE_DTSTART_RE = re.compile(
+    r"DTSTART(?:;(?P<params>[^:\n]*))?:(?P<dt>\d{8}T\d{4,6})(?P<z>Z?)")
+
+
+def _fmt_minutes(minutes: int) -> str:
+    """分钟数 → `HH:MM`（判词与人读视图共用，避免各写一份格式化）。"""
+    hh, mm = divmod(int(minutes), 60)
+    return "%02d:%02d" % (hh, mm)
+
+
+def _expr_minutes(expr: str) -> int | None:
+    """`M H * * *` 形式的 cron → 分钟数；**非"每日固定时刻"**（含星期/日期限制）返 None。
+
+    单独抽出来是为了让 `task_time_of()`（读实际排期）与 ④ 的期望比对（读 `EXPECT_TASKS`）
+    **共用同一份解析** —— 两处各写一份就会像 2026-11-13 那样，一处认 cron、一处只认字面量。
+    """
+    parts = (expr or "").split()
+    if len(parts) != 5:
+        return None
+    mn, hr, dom, mon, dow = parts
+    if mn.isdigit() and hr.isdigit() and all(p == "*" for p in (dom, mon, dow)):
+        return int(hr) * 60 + int(mn)
+    return None
+
+
+def task_time_of(t: dict) -> tuple[int | None, str, str]:
+    """任务的**每日本地时刻**（0~1439 分钟）→ `(minutes | None, form, why)`。
+
+    `form` ∈ `rrule` / `cron` / `daily` / `unknown`；`why` = 人读证据（判词里要能看出读到了什么）。
+
+    ⚠️ **认不出就返回 None**（调用方 fail-closed 判红）：排期形态是本脚本能判的前提，
+    形态变了必须有人改判据，不许"读不出 ⇒ 跳过"。
+    """
+    rr = str(t.get("rrule") or "").strip()
+    if rr:
+        m = _RRULE_DTSTART_RE.search(rr)
+        if not m:
+            return None, "rrule", "rrule 里读不出 DTSTART（实得 %r）" % rr[:100]
+        params = m.group("params") or ""
+        tz_m = re.search(r"TZID=([^;]+)", params)
+        tz = (tz_m.group(1) if tz_m else "").strip()
+        up = rr.upper()
+        if "FREQ=DAILY" not in up:
+            tail = rr.split("RRULE:")[-1][:80] if "RRULE:" in up else "缺 RRULE 行"
+            return None, "rrule", "不是 FREQ=DAILY（实得 %s）" % tail
+        if re.search(r"BY(?:DAY|MONTHDAY|MONTH|YEARDAY|WEEKNO|SETPOS|HOUR|MINUTE)=", up):
+            return None, "rrule", "RRULE 带 BY* 限制，归不一到每日固定时刻"
+        if tz and tz.upper().replace("-", "/") not in ("ASIA/SHANGHAI", "UTC"):
+            return None, "rrule", "DTSTART 时区 = %s（不是本机 Asia/Shanghai）" % tz
+        dt = m.group("dt")
+        minutes = int(dt[9:11]) * 60 + int(dt[11:13])
+        utc = m.group("z") == "Z"
+        if utc:
+            minutes = (minutes + 8 * 60) % 1440      # UTC → Asia/Shanghai（UTC+8，无夏令时）
+        why = "DTSTART %sT%s%s%s" % (dt[:8], dt[9:],
+                                     "Z" if utc else ("（TZID=%s）" % tz if tz else ""),
+                                     "；UTC+8 已转本地" if utc else "")
+        return minutes, "rrule", why
+    expr = str(t.get("expression") or "").strip()
+    if expr:
+        minutes = _expr_minutes(expr)
+        if minutes is None:
+            return None, "cron", "cron %r 不是「每日固定时刻」（需 `M H * * *`，dom/mon/dow 必须全 *）" % expr
+        return minutes, "cron", "expression `%s`" % expr
+    hhmmss = str(t.get("time") or "").strip()
+    parts = hhmmss.split(":")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        return int(parts[0]) * 60 + int(parts[1]), "daily", "time `%s`" % hhmmss
+    return None, "unknown", "记录里 rrule/expression/time 皆无（kind=%r）" % t.get("kind")
+
+
+def display_schedule(t: dict) -> str:
+    """人读视图用的一行排期 `HH:MM（form）` —— **只显示，不参与判据**。
+
+    为什么需要（2026-11-14）：rrule 形态的任务 `expression` 是 None，人读视图原样印
+    `cron None` —— 看起来像缺陷，实际是排期存在另一种形态里（与本次假红同一个根因）。
+    """
+    minutes, form, _why = task_time_of(t)
+    if minutes is not None:
+        return "%s（%s）" % (_fmt_minutes(minutes), form)
+    return str(t.get("expression") or "")
+
+
+def judge_night_schedule(tasks: list[dict], name: str, registered: int, *,
+                         window: tuple[int, int] = NIGHT_SCHEDULE_WINDOW,
+                         source: str = "") -> tuple[list[str], dict]:
+    """④g：夜间任务**存在性 + 实际排期 ↔ 登记值 + 夜间窗口** 三合一守卫（纯函数）。
+
+    返回 `(fails, evidence)`；判据主流程与 `--self-test` **共用这一个函数**（防两套口径）。
+
+    三条判据（**缺一不算过**；不做"有就算过"的退化）：
+      ① 按**标题前缀**找到任务 —— 没有 ⇒ 红（夜间任务丢了 = 夜里无人值守）；
+      ② 实际排期**等于登记值** `registered` —— 不等 ⇒ 红，判词写清「改了什么 / 登记值 / 怎么同步」；
+      ③ 实际排期（及登记值本身）**落在** `window`（默认 01:00~05:00）—— 越窗 ⇒ 红（防止改到白天还判绿）。
+    排期**读不出** ⇒ 红（fail-closed：认不出不等于通过）。
+    """
+    ev: dict = {
+        "title": name,
+        "registered": int(registered),
+        "registered_text": _fmt_minutes(registered),
+        "window": [_fmt_minutes(window[0]), _fmt_minutes(window[1])],
+        "source": source,
+        "hits": [],
+    }
+    fails: list[str] = []
+    if not (window[0] <= int(registered) <= window[1]):
+        fails.append(
+            "④g 登记值 %s **越出夜间窗口 %s~%s** —— 先把 `EXPECT_TASK_SCHEDULE` 的登记值改回窗口内"
+            "（不许把白天登记成夜间）" % (_fmt_minutes(registered), _fmt_minutes(window[0]),
+                                    _fmt_minutes(window[1])))
+    hits = [t for t in tasks if str(t.get("title") or "").startswith(name)]
+    if not hits:
+        fails.append(
+            "④g 未挂载「%s」—— 夜间任务丢了 = 夜里无人值守（登记值 %s）；用 "
+            "`task_board_create --schedule` 或 `schedule_create` 重建，并确认排期 = 登记值"
+            % (name, _fmt_minutes(registered)))
+        return fails, ev
+    for t in hits:
+        minutes, form, why = task_time_of(t)
+        ev["hits"].append({
+            "title": t.get("title"), "source": t.get("_source"),
+            "minutes": minutes,
+            "actual": None if minutes is None else _fmt_minutes(minutes),
+            "form": form, "why": why,
+        })
+    readable = [h for h in ev["hits"] if h["minutes"] is not None]
+    # 顶层再放一份「实际」便于 `--json` 消费方（人读视图自己也印，两者同源）；多命中取第一个可读。
+    ev["actual"] = readable[0]["actual"] if readable else None
+    ev["form"] = readable[0]["form"] if readable else None
+    if not readable:
+        fails.append(
+            "④g 「%s」排期**读不出**（%s）—— fail-closed：认不出不等于通过；任务形态变了就先修"
+            " `task_time_of()`/`EXPECT_TASK_SCHEDULE`" %
+            (name, "；".join("%s: %s" % (h.get("form"), h.get("why")) for h in ev["hits"])))
+        return fails, ev
+    if not any(h["minutes"] == int(registered) for h in readable):
+        got = "；".join("%s（%s，%s）" % (h["actual"], h["form"], h["title"]) for h in ev["hits"])
+        fails.append(
+            "④g 「%s」排期与**登记值不一致**：实际 %s，登记值 %s。"
+            "→ 本次是**有意改排期**就同步三处：① 本脚本 `EXPECT_TASK_SCHEDULE` 的「%s」行"
+            "（唯一登记值）② `.agents\\prompts\\每日质检_0210.md`（任务书里写着的时点）"
+            "③ 台账 `REQ-*` 备注（留旧值/回滚值）；→ 若是**误改**就 `schedule_edit` 改回 %s。"
+            "改排期不改本表 = 下次继续脱钩。"
+            % (name, got, _fmt_minutes(registered), name, _fmt_minutes(registered)))
+    for h in readable:
+        if not (window[0] <= h["minutes"] <= window[1]):
+            fails.append(
+                "④g 「%s」**实际排期 %s 越出夜间窗口 %s~%s** —— 改回窗口内并同步登记值"
+                % (name, h["actual"], _fmt_minutes(window[0]), _fmt_minutes(window[1])))
+    return fails, ev
 
 
 def judge_restartproof(logon_type: str, start_when_available: str) -> tuple[bool, str]:
@@ -2808,6 +3014,54 @@ def self_test() -> int:
        delivery_mode(_t_nocwd)[0] == "new_session"
        and "cwd 未指定" in delivery_mode(_t_nocwd)[1])
 
+    # ── ④g **夜间排期 ↔ 登记值**（2026-11-14 加；REQ-20261113-06 复盘）──────────────────
+    # 现场（2026-11-13 11:48 起）：02:40 用 `schedule_edit --rrule` 落成 `kind=rrule` +
+    # `rrule="DTSTART;TZID=Asia/Shanghai:20261114T024000\nRRULE:FREQ=DAILY"`，记录里
+    # **无 `expression`/`time`** ⇒ 旧 ④ 按 cron 精确匹配恒空 ⇒ 每晚假红「未挂载」，连带把
+    # derive/ingest 的步 0 判成每轮 FAIL。
+    # 三个方向都钉死：缺任务要红 / 不一致要红 / 一致要绿；另加「白天」「读不出」两个负例。
+    _g_name = "数据层夜间运维检查（幕僚轮）"
+    _g_rrule = {"title": _g_name, "kind": "rrule", "source": "dsh-schedule",
+                "rrule": "DTSTART;TZID=Asia/Shanghai:20261114T024000\nRRULE:FREQ=DAILY"}
+    _g_missing = judge_night_schedule([], _g_name, 2 * 60 + 40)
+    ck("④g-1 夜间任务**缺失**（按标题）⇒ 判红「未挂载」（存在性不许退化成「有就算过」）",
+       bool(_g_missing[0]) and any("未挂载" in f for f in _g_missing[0]))
+    _g_drift = judge_night_schedule([_g_rrule], _g_name, 2 * 60 + 10)
+    ck("④g-2 实际 02:40（rrule）≠ 登记值 02:10 ⇒ 判红，判词给出「登记值 / 怎么同步」"
+       "（= 2026-11-13 那晚的真实形态）",
+       bool(_g_drift[0])
+       and any("不一致" in f and "02:10" in f and "EXPECT_TASK_SCHEDULE" in f for f in _g_drift[0]))
+    _g_ok = judge_night_schedule([_g_rrule], _g_name, 2 * 60 + 40)
+    ck("④g-3 实际 02:40 == 登记值 02:40 且落在 01:00~05:00 ⇒ 绿（当前现场）",
+       _g_ok[0] == [] and _g_ok[1]["hits"][0]["actual"] == "02:40"
+       and _g_ok[1]["hits"][0]["form"] == "rrule")
+    _g_day = {"title": _g_name, "kind": "cron", "expression": "40 14 * * *"}
+    ck("④g-4 实际被改到白天（14:40，cron）⇒ 判红「越出夜间窗口」（不许白天也判绿）",
+       any("越出夜间窗口" in f
+           for f in judge_night_schedule([_g_day], _g_name, 2 * 60 + 40)[0]))
+    _g_unread = {"title": _g_name, "kind": "at"}
+    ck("④g-5 排期**读不出**（kind=at，无 rrule/expression/time）⇒ fail-closed 判红",
+       any("读不出" in f
+           for f in judge_night_schedule([_g_unread], _g_name, 2 * 60 + 40)[0]))
+    ck("④g-6 rrule 不带 FREQ=DAILY（按周）⇒ 读不出，fail-closed 判红（不猜成每日）",
+       any("读不出" in f for f in judge_night_schedule(
+           [{"title": _g_name, "kind": "rrule",
+             "rrule": "DTSTART;TZID=Asia/Shanghai:20261114T024000\nRRULE:FREQ=WEEKLY"}],
+           _g_name, 2 * 60 + 40)[0]))
+    ck("④g-7 登记值自己越窗（登记成 14:40）⇒ 判红（不许把白天登记成夜间）",
+       any("登记值" in f and "越出夜间窗口" in f for f in judge_night_schedule(
+           [{"title": _g_name, "kind": "cron", "expression": "40 14 * * *"}],
+           _g_name, 14 * 60 + 40)[0]))
+    # ④ 时点比对与 ④g 共用 `_expr_minutes`（2026-11-14）：同一时刻的 cron / rrule 必须归一到
+    # 同一分钟，否则 ④ 仍会重犯"换个写法就假红"的错。这条一旦红 = 两处解析漂了。
+    _n_rrule = task_time_of({"kind": "rrule",
+                             "rrule": "DTSTART;TZID=Asia/Shanghai:20261114T030000\nRRULE:FREQ=DAILY"})[0]
+    _n_cron = _expr_minutes("0 3 * * *")
+    ck("④-归一 同一时刻的 rrule 与 cron 归一成同一分钟（03:00 = 180）—— ④ 与 ④g 解析不许分叉",
+       _n_rrule == 180 and _n_cron == 180)
+    ck("④-归一2 非「每日固定时刻」的 cron（带星期限制）不归一（返 None ⇒ 走字面量比对）",
+       _expr_minutes("10 4 * * 0") is None and _expr_minutes("0 3 * * *") == 180)
+
     # ── ⑫ **创建下界**（2026-11-11，DEF-20261111-09）────────────────────────────────
     # 夹具与 `crypto-meta-fresh` 同构：周日 04:10 的周任务；窗口 11-04~11-11 内**唯一**槽位
     # 是 11-08 04:10，而该任务 11-11 15:08 才登记 ⇒ 旧判据把 11-08 当欠账（每晚假红）。
@@ -2956,17 +3210,30 @@ def main() -> int:
                      % "；".join(_src_notes))
     else:
         for name, expr in EXPECT_TASKS:
-            # `expr=None` ⇒ 只核"任务在挂"（月度 `kind=at` 的一次性任务没有 cron 表达式）
-            if expr is None:
-                hit = [t for t in tasks if str(t.get("title", "")).startswith(name)]
-            else:
-                hit = [t for t in tasks if _spec_of(t) == expr]
+            # ⚠️ 存在性**一律按标题前缀判**（2026-11-14 修）：旧实现让 `_spec_of(t) == expr`
+            #    同时承担"找任务"与"核时点"两职 —— 排期从 cron 改成 rrule 后记录里既无
+            #    `expression` 也无 `time` ⇒ 命中恒空 ⇒ 报「未挂载」（假红，见 EXPECT_TASKS 注释）。
+            #    现在：存在性只看标题；`expr` 非 None 时才在命中集里比时点（不再兼任查找）。
+            hit = [t for t in tasks if str(t.get("title", "")).startswith(name)]
             if not hit:
                 fails.append("④ 未挂载「%s」%s —— 看板用 `task_board_create --schedule`，"
                              "旧法用 `schedule_create` 重建" % (name, "" if expr is None else "（期望 `%s`）" % expr))
-            elif expr is not None and not any(
-                    t.get("title", "").startswith(name) for t in hit):
-                fails.append("④ 「%s」标题不符（实得 %s）" % (name, hit[0].get("title")))
+            elif expr is not None:
+                # 时点比对同样**归一成"每日本地分钟"**（2026-11-14 补）：同一时刻在存储里有
+                # cron / rrule / daily `time` 三种形态，按字面量比会把同一时刻判成不符。
+                # 期望表达式不是"每日固定时刻"（dom/mon/dow 有限制）时退回字面量比对。
+                _want = _expr_minutes(expr)
+                if _want is not None:
+                    _hit = any(task_time_of(t)[0] == _want for t in hit)
+                    _got = "、".join(sorted({display_schedule(t) or "(读不出排期)" for t in hit}))
+                else:
+                    _specs = sorted({_spec_of(t) or "(读不出排期)" for t in hit})
+                    _hit = expr in _specs
+                    _got = "、".join(_specs)
+                if not _hit:
+                    fails.append("④ 「%s」排期不符：期望 `%s`，实得 %s —— 改排期要同步 "
+                                 "`EXPECT_TASKS`（夜间任务见 `EXPECT_TASK_SCHEDULE` / ④g）"
+                                 % (name, expr, _got))
         for t in tasks:
             # ⚠️ 只对**周期任务**要求 timeZone —— 2026-10-12 实测踩过：
             # 当晚另一会话挂了 2 个**一次性 `at` 任务**（「两融 10-12 复查/补跑」，cron=None、
@@ -2978,6 +3245,19 @@ def main() -> int:
             if _spec_of(t) and not t.get("timeZone"):
                 fails.append("④ 周期任务「%s」缺 timeZone（cron 按本地时区解释，缺了会错点）"
                              % t.get("title"))
+        # ④g **夜间排期 ↔ 登记值**（2026-11-14 加；REQ-20261113-06 复盘）
+        #    为什么单列：`EXPECT_TASKS` 的 cron 只是"期望表达式"，而 DSH 排期有 cron / rrule /
+        #    daily 三种存储形态 —— 同一时刻换个写法就换个形态，判据按字面量匹配必然脱钩
+        #    （本次假红的根因）。⇒ 归一成"每日本地时刻"与 `EXPECT_TASK_SCHEDULE`（唯一登记值）
+        #    比对，并压夜间窗口；缺失/读不出/不一致/越窗 四种都判红（判据本体在纯函数里，可自检）。
+        for _gname, _greg in EXPECT_TASK_SCHEDULE.items():
+            _g_fails, _g_ev = judge_night_schedule(
+                tasks, _gname, int(_greg["minute"]),
+                window=NIGHT_SCHEDULE_WINDOW, source=str(_greg.get("source") or ""))
+            _g_ev["registered_text"] = str(_greg.get("text") or _g_ev["registered_text"])
+            _g_ev["n_fails"] = len(_g_fails)
+            fails.extend(_g_fails)
+            info.setdefault("night_schedule", []).append(_g_ev)
         # ④c **夜间不阻塞判据**（老板 2026-10-26 令；2026-10-30 扩到两种载体）
         #    要求：夜间任务必须带「半夜禁问 + 待拍板清单」两个词。
         #    为什么：03:00/02:10 的任务**不可能**等到人回话；旧口径"红线必须真问"在这里等于静默死锁。
@@ -3074,7 +3354,9 @@ def main() -> int:
     info["task_sources"] = _src_notes
     info["n_dsh_tasks"] = len(tasks)
     info["dsh_tasks"] = [{"title": t.get("title"), "expr": t.get("expression"),
-                          "tz": t.get("timeZone"), "next": t.get("scheduledAt")} for t in tasks]
+                          "tz": t.get("timeZone"), "next": t.get("scheduledAt"),
+                          # `sched` 只给人读视图用（cron/rrule/daily 已归一）；判据仍走 ④/④g
+                          "sched": display_schedule(t)} for t in tasks]
 
     # ⑤ prompt 里引用的路径逐个存在（防"任务在、命令已失效"）
     import re
@@ -3509,12 +3791,21 @@ def main() -> int:
         print("  ③ run_all --only/--no-archive：%s" % ("支持" if not any("run_all" in f for f in fails) else "缺失"))
         print("  ④ DSH 任务 %d 个：" % len(tasks))
         for t in info["dsh_tasks"]:
-            print("     - %s｜cron `%s`｜%s｜下次 %s" % (t["title"], t["expr"], t["tz"], t["next"]))
+            print("     - %s｜%s｜%s｜下次 %s"
+                  % (t["title"], t.get("sched") or "—", t["tz"], t["next"]))
         # ④c 的**通过证据**也要可见（2026-11-11）：判据从 `execution` 改读 `target.kind` 后，
         # 人读视图必须能看出"绿是因为判对了字段"，而不是又静默失明（免得下次 schema 变了没人发现）。
         for _nc in (info.get("night_cards") or []):
             print("  ④c 夜间投递模式：%s = **%s**（%s）"
                   % (_nc.get("title"), _nc.get("mode"), _nc.get("why")))
+        # ④g 的通过/失败证据（2026-11-14 加，理由同 ④c）：判据改了口径，人读视图必须能看出
+        # "绿是因为实际排期真的等于登记值"；不一致时**两边数字都印出来**（只印 ✓/✗ 等于没证据）。
+        for _gs in (info.get("night_schedule") or []):
+            _gact = "、".join("%s（%s）" % (h.get("actual") or "读不出", h.get("form"))
+                             for h in (_gs.get("hits") or [])) or "无命中"
+            print("  ④g 夜间排期：%s｜实际 %s｜登记 %s｜%s"
+                  % (_gs.get("title"), _gact, _gs.get("registered_text"),
+                     "✗ %d 条" % _gs.get("n_fails") if _gs.get("n_fails") else "✓"))
         print("  ⑤ 任务提示引用路径：%s" % ("全部存在" if not ref_missing else "缺 %d" % len(ref_missing)))
         print("  ⑥ 配方步骤覆盖：配方 %d 步 %s；提示未覆盖 %s"
               % (len(steps), "/".join(steps), "无" if not uncovered else "、".join(uncovered)))
