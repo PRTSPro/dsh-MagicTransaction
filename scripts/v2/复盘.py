@@ -38,8 +38,18 @@ r"""复盘日报 —— 把「今天一天的工作」按 **日 × 模式（开�
 %PY% scripts\v2\复盘.py 台账 reopen --id IMP-... --why "达成的是哪个触发条件 + 证据"
 %PY% scripts\v2\复盘.py 台账 reaffirm|kind|audit ...
 %PY% scripts\v2\复盘.py 体检 [--days 3]              # 门禁「复盘域」入口：自检 + 判断篇新鲜度 + 台账结构
+%PY% scripts\v2\复盘.py 待验收 add --title "..." --accept "..." --due YYYY-MM-DD [--ref ...] [--owner staff]
+%PY% scripts\v2\复盘.py 待验收 list [--due today|YYYY-MM-DD] [--status open|done|all]
+%PY% scripts\v2\复盘.py 待验收 done --id WAIT-YYYYMMDD-NN --evidence "证据路径/命令/读数"
+%PY% scripts\v2\复盘.py 待验收 defer --id WAIT-... --due YYYY-MM-DD --why "为什么顺延"
 %PY% scripts\v2\复盘.py --self-test                  # 夹具负例自证（不碰真库）
 ```
+
+🔴 **待验收清单（2026-11-14 老板令）**：单次回访的**默认载体** —— 不再"当场建一条一次性提醒"
+（那会任务套任务）。默认把事项登记进 `_state\复盘\待验收.jsonl`，由既有固定轮
+（02:40 夜间运维 / 03:00 系统复盘 / 10:00 早晨批次检查）开轮 `list --due today` 逐条核销；
+只有三类例外才允许新建一次性 schedule（外部硬时点 / 精确到分钟窗口 / 老板点名）。
+判红规则在**任务书**里（有 due≤today 未核 ⇒ 本轮红），本子命令只做载体、不判红。
 
 退出码：0 成功 / 1 业务失败（判据不过、id 不存在、日期没活动）/ 2 bad_args / 3 内部错误。
 """
@@ -4026,6 +4036,93 @@ def self_test() -> tuple:
     except Exception as _e:                                          # noqa: BLE001
         chk("工作树自检未抛异常", False, f"{type(_e).__name__}: {_e}")
 
+    # ---- 待验收清单（2026-11-14）：正例 + 负例都要能变红 ----
+    # 这是「不新建 schedule 任务」新模型的**唯一载体**：它坏了，回访就会退回"人肉记/再建卡"。
+    _wt = Path(tempfile.mkdtemp(prefix="待验收自检_"))
+
+    def _wrun(**kw) -> tuple:
+        args = argparse.Namespace(sub="待验收", json=True, root=str(_wt))
+        args.__dict__.update(kw)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cmd_待验收(_wt, args)
+        out = buf.getvalue().strip()
+        doc = {}
+        if out:
+            try:
+                doc = json.loads(out.splitlines()[-1])
+            except Exception:                                       # noqa: BLE001
+                doc = {}
+        return rc, doc, out
+
+    try:
+        _d0 = _today().isoformat()
+        _d1 = (_today() + timedelta(days=1)).isoformat()
+        _title = "夹具：核 crypto-batch b3/b4"
+        rc, doc, _o = _wrun(action="add", title=_title, accept="b3/b4 state=ok", due=_d0,
+                            ref="夹具", owner="staff")
+        chk("待验收：add 成功且 envelope schema=1",
+            rc == 0 and doc.get("schema") == 1
+            and ((doc.get("data") or {}).get("created") is True), _o)
+        _wid = ((doc.get("data") or {}).get("item") or {}).get("id")
+        rc, doc, _o = _wrun(action="add", title=_title, accept="b3/b4 state=ok", due=_d0,
+                            ref="夹具", owner="staff")
+        chk("待验收：同 title+due 重复 add ⇒ 幂等不新增（只 1 条）",
+            rc == 0 and (doc.get("data") or {}).get("created") is False
+            and len(wait_load(_wt)[0]) == 1, _o)
+        rc, doc, _o = _wrun(action="add", title="夹具：明天的项", accept="x", due=_d1,
+                            ref="", owner="staff")
+        chk("待验收：未来 due 能登记（明天的项）",
+            rc == 0 and len(wait_load(_wt)[0]) == 2, _o)
+        rc, doc, _o = _wrun(action="list", due="today", status="open")
+        _ids = [x.get("id") for x in ((doc.get("data") or {}).get("items") or [])]
+        chk("待验收：list --due today 只命中 due≤today（明天的项不进来）",
+            rc == 0 and _ids == [_wid], _o)
+        _before = wait_path(_wt).read_bytes()
+        rc, doc, _o = _wrun(action="done", id="WAIT-X-99", evidence="夹具")
+        chk("待验收：未知 id 的 done ⇒ rc=1 且**不写盘**",
+            rc == 1 and doc.get("ok") is False and wait_path(_wt).read_bytes() == _before, _o)
+        rc, doc, _o = _wrun(action="done", id=_wid, evidence="报告\\夹具\\证据.md")
+        _hit = next(x for x in wait_load(_wt)[0] if x.get("id") == _wid)
+        chk("待验收：done 后状态 done + 证据落账",
+            rc == 0 and _hit.get("status") == "done"
+            and _hit.get("closed_evidence") == "报告\\夹具\\证据.md", _o)
+        rc, doc, _o = _wrun(action="done", id=_wid, evidence="再来一次")
+        chk("待验收：重复 done ⇒ 幂等（already_done，证据不被覆盖）",
+            rc == 0 and (doc.get("data") or {}).get("already_done") is True
+            and next(x for x in wait_load(_wt)[0]
+                     if x.get("id") == _wid).get("closed_evidence") == "报告\\夹具\\证据.md", _o)
+        _before = wait_path(_wt).read_bytes()
+        rc, doc, _o = _wrun(action="add", title="夹具：坏日期", accept="x", due="2026-13-99",
+                            ref="", owner="staff")
+        chk("待验收：due 非法 ⇒ rc=2 且不写盘",
+            rc == 2 and wait_path(_wt).read_bytes() == _before, _o)
+        rc, doc, _o = _wrun(action="done", id=_wid, evidence="")
+        chk("待验收：done 缺证据 ⇒ rc=2（不许空证据核销）", rc == 2, _o)
+        _d2 = (_today() + timedelta(days=2)).isoformat()
+        rc, doc, _o = _wrun(action="defer", id="WAIT-X-99", due=_d2, why="夹具：没有这个 id")
+        chk("待验收：未知 id 的 defer ⇒ rc=1", rc == 1, _o)
+        _open_id = next(x["id"] for x in wait_load(_wt)[0] if x.get("status") == "open")
+        rc, doc, _o = _wrun(action="defer", id=_open_id, due=_d2, why="夹具：等外部硬时点")
+        _hit = next(x for x in wait_load(_wt)[0] if x.get("id") == _open_id)
+        chk("待验收：defer 顺延 due 且留痕理由",
+            rc == 0 and _hit.get("due") == _d2
+            and (_hit.get("history") or [{}])[-1].get("why") == "夹具：等外部硬时点", _o)
+        # 并发写幂等：两个不同 id 的同 title+due 行（模拟两个进程各自盲写）⇒ 写侧收成一条
+        _dup = [
+            {"id": "WAIT-DUP-01", "created": "2026-01-01T00:00:00+08:00", "due": _d0,
+             "title": "夹具：并发重复", "accept": "x", "ref": "", "status": "open", "owner": "staff"},
+            {"id": "WAIT-DUP-02", "created": "2026-01-01T00:00:01+08:00", "due": _d0,
+             "title": "夹具：并发重复", "accept": "x", "ref": "", "status": "open", "owner": "staff"},
+        ]
+        _kept = wait_save(_wt, _dup)
+        chk("待验收：写侧按 title+due 收口（两个 id 的重复行 ⇒ 只留一条）",
+            len([x for x in _kept if x.get("title") == "夹具：并发重复"]) == 1, str(_kept))
+    except Exception as _e:                                          # noqa: BLE001
+        chk("待验收自检未抛异常", False, f"{type(_e).__name__}: {_e}")
+    finally:
+        shutil.rmtree(_wt, ignore_errors=True)
+
     return (0 if not fails else 1), fails, n
 
 
@@ -4823,13 +4920,288 @@ def cmd_会话收尾(root: Path, a) -> int:
 
 
 
+# ---------------------------------------------------------------- ⑥ 待验收清单（2026-11-14）
+# 🔴 为什么有它（老板 2026-11-14 08:25）：以前"单次回访"靠**当场 `schedule_create` 一条一次性提醒**，
+#    结果"做一个就要设一个自动化任务"，任务套任务（提醒到点又写"到点再建一条"）⇒ 连环。
+#    新模型：**默认动作 = 登记到待验收清单**，由既有固定轮（02:40 / 03:00 / 10:00）开轮逐条消费；
+#    只有三类例外才允许新建一次性提醒（外部硬时点 / 精确到分钟窗口 / 老板点名）——
+#    条款正本 = `apps\dsh_modes_preset\cordis.patch.yml` 的 staff persona。
+#    本子命令**只做载体**（add/list/done/defer），不判红；判红在任务书（due≤today 未核 ⇒ 本轮红）。
+WAIT_SUB = Path("_state") / "复盘"
+WAIT_FILE = "待验收.jsonl"
+WAIT_REQ = ("id", "created", "due", "title", "accept", "status", "owner")
+WAIT_STATUS = ("open", "done", "dropped")
+
+
+def wait_path(root: Path) -> Path:
+    return root / WAIT_SUB / WAIT_FILE
+
+
+def wait_load(root: Path) -> tuple:
+    """→ (items, bad_lines)。与改进台账同口径：读 fail-open，坏行由调用方 fail-closed 处置。"""
+    p = wait_path(root)
+    items, bad = [], []
+    if not p.is_file():
+        return items, bad
+    for i, ln in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            doc = json.loads(ln)
+        except Exception as e:                                          # noqa: BLE001
+            bad.append("第 %d 行不是 JSON：%s" % (i, e))
+            continue
+        miss = [k for k in WAIT_REQ if not str(doc.get(k) or "").strip()]
+        if miss:
+            bad.append("第 %d 行缺必填 %s" % (i, ",".join(miss)))
+        if doc.get("status") not in WAIT_STATUS:
+            bad.append("第 %d 行 status 非法：%r" % (i, doc.get("status")))
+        items.append(doc)
+    ids = [x.get("id") for x in items]
+    dup = [k for k, v in Counter(ids).items() if v > 1]
+    if dup:
+        bad.append("id 重复：%s" % ",".join(map(str, dup)))
+    return items, bad
+
+
+def _wait_merge(disk: list, mine: list) -> list:
+    """并发写合并（与 `_merge_ledger` 同规则）：同一 id 以内存版本为准，别人新增的行补回来。"""
+    known = {str(x.get("id") or "") for x in mine}
+    extra = [d for d in disk if str(d.get("id") or "") not in known]
+    return list(mine) + extra
+
+
+def _wait_dedupe(items: list) -> list:
+    """同一 (title, due) 只留一条 —— 幂等判据的**写侧**兜底。
+
+    读时判定挡不住并发：两个进程各自读到"没有"、各自 append 不同 id，最后会留下两条。
+    这里在写侧再收一次口：优先留 done（有证据的那条），否则 created 最早的，再否则 id 最小。
+    输出按 (due, id) 稳定排序 ⇒ 同一份账重复保存得到同样结果。
+    """
+    best: dict = {}
+    for x in items:
+        key = (str(x.get("title") or "").strip(), str(x.get("due") or ""))
+        cur = best.get(key)
+        if cur is None:
+            best[key] = x
+            continue
+        rank_new = (0 if x.get("status") == "done" else 1,
+                    str(x.get("created") or ""), str(x.get("id") or ""))
+        rank_cur = (0 if cur.get("status") == "done" else 1,
+                    str(cur.get("created") or ""), str(cur.get("id") or ""))
+        if rank_new < rank_cur:
+            best[key] = x
+    return sorted(best.values(), key=lambda t: (str(t.get("due") or ""), str(t.get("id") or "")))
+
+
+def wait_save(root: Path, items: list, *, merge: bool = True) -> list:
+    p = wait_path(root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if merge and p.is_file():
+        disk, _bad = wait_load(root)
+        items = _wait_merge(disk, items)
+    items = _wait_dedupe(items)
+    tmp = p.with_suffix(".jsonl.tmp")
+    tmp.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in items), encoding="utf-8")
+    os.replace(tmp, p)
+    return items
+
+
+def _wait_next_id(items: list, day: str) -> str:
+    tag = day.replace("-", "")
+    used = set()
+    for x in items:
+        m = re.match(r"^WAIT-%s-(\d+)$" % re.escape(tag), str(x.get("id") or ""))
+        if m:
+            used.add(int(m.group(1)))
+    return "WAIT-%s-%02d" % (tag, max(used, default=0) + 1)
+
+
+def _wait_err(a, act: str, code: str, msg: str, rc: int) -> int:
+    if getattr(a, "json", False):
+        _env("待验收 " + act, False, {}, code, msg)
+    else:
+        print("待验收 %s 失败（%s）：%s" % (act, code, msg), file=sys.stderr)
+    return rc
+
+
+def cmd_待验收(root: Path, a) -> int:
+    act = str(getattr(a, "action", "") or "")
+    items, bad_lines = wait_load(root)
+    if bad_lines:
+        # 坏行不静默：先修账（fail-closed），免得"清单看着空、其实有未核项"
+        if getattr(a, "json", False):
+            _env("待验收 " + act, False, {}, "bad_ledger", "；".join(bad_lines[:3]))
+        else:
+            print("待验收清单有坏行，先修账：" + "；".join(bad_lines[:3]), file=sys.stderr)
+        return 1
+
+    if act == "add":
+        title = str(getattr(a, "title", "") or "").strip()
+        accept = str(getattr(a, "accept", "") or "").strip()
+        due = str(getattr(a, "due", "") or "").strip()
+        if not title or not accept:
+            return _wait_err(a, "add", "bad_args",
+                             "title 与 accept 都必填（accept = 写死的验收判据）", 2)
+        if not DAY_RE.match(due):
+            return _wait_err(a, "add", "bad_due", "due 必须是 YYYY-MM-DD：%r" % due, 2)
+        try:
+            date.fromisoformat(due)
+        except ValueError:
+            return _wait_err(a, "add", "bad_due", "due 不是合法日期：%r" % due, 2)
+        for old in items:
+            if str(old.get("title") or "").strip() == title and str(old.get("due") or "") == due:
+                if getattr(a, "json", False):
+                    _env("待验收 add", True, {"created": False, "reason": "same_title_due",
+                                              "item": old, "total": len(items)})
+                else:
+                    print("已存在（同 title+due 幂等，不新增）：%s  %s" % (old.get("id"), title))
+                return 0
+        item = {
+            "id": _wait_next_id(items, _today().isoformat()),
+            "created": _now_iso(),
+            "due": due,
+            "title": title,
+            "accept": accept,
+            "ref": str(getattr(a, "ref", "") or ""),
+            "status": "open",
+            "owner": str(getattr(a, "owner", "") or "").strip() or _whoami(),
+            "closed_evidence": "",
+            "closed_at": "",
+            "history": [],
+        }
+        wait_save(root, items + [item])
+        back, _ = wait_load(root)
+        got = next((x for x in back if x.get("id") == item["id"]), None)
+        if not got:
+            return _wait_err(a, "add", "write_readback_failed",
+                             "写后读回没找到 %s" % item["id"], 1)
+        if getattr(a, "json", False):
+            _env("待验收 add", True, {"created": True, "item": got, "total": len(back)})
+        else:
+            print("已登记：%s  due=%s  owner=%s  %s" % (got.get("id"), got.get("due"),
+                                                        got.get("owner"), got.get("title")))
+        return 0
+
+    if act == "list":
+        due = str(getattr(a, "due", "") or "").strip()
+        st = str(getattr(a, "status", "open") or "open")
+        today = _today().isoformat()
+        rows = list(items)
+        if st != "all":
+            rows = [x for x in rows if x.get("status") == st]
+        if due in ("today", "今日"):
+            rows = [x for x in rows if str(x.get("due") or "") <= today]
+            scope = "due<=%s" % today
+        elif due in ("", "all"):
+            scope = "all"
+        else:
+            if not DAY_RE.match(due):
+                return _wait_err(a, "list", "bad_due",
+                                 "due 只接受 today / YYYY-MM-DD / 省略：%r" % due, 2)
+            rows = [x for x in rows if str(x.get("due") or "") == due]
+            scope = "due=%s" % due
+        rows.sort(key=lambda t: (str(t.get("due") or ""), str(t.get("id") or "")))
+        open_due = [x for x in items
+                    if x.get("status") == "open" and str(x.get("due") or "") <= today]
+        if getattr(a, "json", False):
+            _env("待验收 list", True, {"scope": scope, "status": st, "n": len(rows),
+                                       "n_open_due_today": len(open_due), "items": rows})
+        else:
+            if not rows:
+                print("待验收：0 条（%s / status=%s）" % (scope, st))
+            else:
+                print("待验收：%d 条（%s / status=%s）" % (len(rows), scope, st))
+                print(_table(
+                    [("id", False), ("due", False), ("owner", False),
+                     ("status", False), ("title", False)],
+                    [[x.get("id"), x.get("due"), x.get("owner"), x.get("status"), x.get("title")]
+                     for x in rows]))
+            if open_due:
+                print("⚠️ due≤today 未核 %d 条（按任务书本轮判红）" % len(open_due))
+        return 0
+
+    if act == "done":
+        wid = str(getattr(a, "id", "") or "").strip()
+        ev = str(getattr(a, "evidence", "") or "").strip()
+        if not ev:
+            return _wait_err(a, "done", "bad_args",
+                             "done 必须带 --evidence（证据路径 / 命令 / 读数摘录）", 2)
+        hit = next((x for x in items if x.get("id") == wid), None)
+        if hit is None:
+            return _wait_err(a, "done", "unknown_id", "清单里没有 id=%r（未写盘）" % wid, 1)
+        if hit.get("status") == "done":
+            if getattr(a, "json", False):
+                _env("待验收 done", True, {"already_done": True, "item": hit})
+            else:
+                print("已核销过（幂等）：%s" % wid)
+            return 0
+        hit["status"] = "done"
+        hit["closed_at"] = _now_iso()
+        hit["closed_evidence"] = ev
+        hit["closed_by"] = str(getattr(a, "by", "") or "").strip() or _whoami()
+        wait_save(root, items)
+        back, _ = wait_load(root)
+        got = next((x for x in back if x.get("id") == wid), None)
+        if not got or got.get("status") != "done" or not got.get("closed_evidence"):
+            return _wait_err(a, "done", "write_readback_failed",
+                             "写后读回状态不对：%s" % wid, 1)
+        if getattr(a, "json", False):
+            _env("待验收 done", True, {"already_done": False, "item": got})
+        else:
+            print("已核销：%s  evidence=%s" % (wid, ev))
+        return 0
+
+    if act == "defer":
+        wid = str(getattr(a, "id", "") or "").strip()
+        due = str(getattr(a, "due", "") or "").strip()
+        why = str(getattr(a, "why", "") or "").strip()
+        if len(why) < 5:
+            return _wait_err(a, "defer", "bad_args", "顺延必须写 --why（≥5 字）", 2)
+        if not DAY_RE.match(due):
+            return _wait_err(a, "defer", "bad_due", "新 due 必须是 YYYY-MM-DD：%r" % due, 2)
+        try:
+            if date.fromisoformat(due) <= _today():
+                return _wait_err(a, "defer", "bad_due",
+                                 "新 due 必须晚于今天（%s），否则不叫顺延" % _today().isoformat(), 2)
+        except ValueError:
+            return _wait_err(a, "defer", "bad_due", "新 due 不是合法日期：%r" % due, 2)
+        hit = next((x for x in items if x.get("id") == wid), None)
+        if hit is None:
+            return _wait_err(a, "defer", "unknown_id", "清单里没有 id=%r（未写盘）" % wid, 1)
+        if hit.get("status") != "open":
+            return _wait_err(a, "defer", "bad_status",
+                             "只有 open 项能顺延（%s 现在是 %s）" % (wid, hit.get("status")), 1)
+        hist = list(hit.get("history") or [])
+        hist.append({"at": _now_iso(), "from": hit.get("due"), "to": due, "why": why,
+                     "by": str(getattr(a, "by", "") or "").strip() or _whoami()})
+        hit["history"] = hist
+        hit["due"] = due
+        wait_save(root, items)
+        back, _ = wait_load(root)
+        got = next((x for x in back if x.get("id") == wid), None)
+        if not got or got.get("due") != due:
+            return _wait_err(a, "defer", "write_readback_failed",
+                             "写后读回 due 不对：%s" % wid, 1)
+        if getattr(a, "json", False):
+            _env("待验收 defer", True, {"item": got})
+        else:
+            print("已顺延：%s → due=%s（理由：%s）" % (wid, due, why))
+        return 0
+
+    return _wait_err(a, act or "(none)", "bad_args", "动作只接受 add|list|done|defer", 2)
+
+
 # ---------------------------------------------------------------- main
-#: 子命令单一来源（`help --json` 与门禁 F13 判据都读它；与下面 `add_parser` 的四个子解析器一一对应）
+#: 子命令单一来源（`help --json` 与门禁 F13 判据都读它；与下面 `add_parser` 的五个子解析器一一对应）
 SUBCOMMANDS = (
     ("日报", "采集一天的事实 → 证据包（--date/--no-write/--no-external）"),
     ("台账", "改进项台账闭环（add|list|block|kind|close|drop）"),
     ("体检", "门禁入口：自检 + 判断篇新鲜度 + 台账结构（--days）"),
     ("会话收尾", "读当天所有会话 → 抽待办/错误面/技能面/收尾清单"),
+    ("待验收", "待验收清单载体（add|list|done|defer；due≤today 未核由任务书判红）"),
+    ("工作树", "四仓工作树未提交项（收尾自检，rc 0=干净）"),
 )
 
 
@@ -4934,6 +5306,30 @@ def main() -> int:
     p.add_argument("--no-audit", action="store_true",
                    help="缺会话审计证据包时不自愈（默认自愈：调 .agents\\Agent\\会话审计\\lib\\证据包.py）")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("待验收", help="待验收清单（单次回访的默认载体；不新建 schedule 任务）")
+    nest = p.add_subparsers(dest="action")
+    q = nest.add_parser("add", help="登记待验收项（同 title+due 幂等，不产生两条）")
+    q.add_argument("--title", required=True)
+    q.add_argument("--accept", required=True, help="写死的验收判据（到点照它核，不许含糊）")
+    q.add_argument("--due", required=True, help="到期日 YYYY-MM-DD")
+    q.add_argument("--ref", default="", help="关联引用（改进台账 id / 缺陷单 / 报告路径）")
+    q.add_argument("--owner", default="", help="责任人（缺省 = 当前 Agent 标识；固定轮消费时填 staff）")
+    q.add_argument("--json", action="store_true")
+    q = nest.add_parser("list", help="列清单（--due today = 含逾期未核项）")
+    q.add_argument("--due", default="", help="today | YYYY-MM-DD | 省略=全部")
+    q.add_argument("--status", default="open", choices=["open", "done", "dropped", "all"])
+    q.add_argument("--json", action="store_true")
+    q = nest.add_parser("done", help="核销（必须带证据；未知 id ⇒ rc=1 且不写盘）")
+    q.add_argument("--id", required=True)
+    q.add_argument("--evidence", required=True, help="证据路径 / 命令 / 读数摘录")
+    q.add_argument("--by", default="", help="执行者标识（缺省 = 当前 Agent）")
+    q.add_argument("--json", action="store_true")
+    q = nest.add_parser("defer", help="顺延到期日（必须晚于今天 + 写理由；留痕在 history）")
+    q.add_argument("--id", required=True)
+    q.add_argument("--due", required=True, help="新到期日 YYYY-MM-DD（必须晚于今天）")
+    q.add_argument("--why", required=True, help="为什么顺延（≥5 字）")
+    q.add_argument("--by", default="")
+    q.add_argument("--json", action="store_true")
     p = sub.add_parser("工作树", help="四仓工作树未提交项（收尾自检，rc 0=干净）")
     p.add_argument("--json", action="store_true")
 
@@ -4964,6 +5360,12 @@ def main() -> int:
         rc = cmd_工作树(root, a)
     elif a.sub == "会话收尾":
         rc = cmd_会话收尾(root, a)
+    elif a.sub == "待验收":
+        if not getattr(a, "action", ""):
+            print("bad_args: 待验收 需要 add|list|done|defer", file=sys.stderr)
+            rc = 2
+        else:
+            rc = cmd_待验收(root, a)
     elif a.sub == "体检":
         rc = cmd_体检(root, a)
     else:

@@ -1,8 +1,8 @@
 {
   "_doc": "预设装配登记：源 cordis.patch.yml 的 sha256 + 新会话该看到的原文串。改完 yml 必须 set_bundle false→true 再跑 --mark-reconciled；判据 = 预设体检.py::check 组（门禁「预设域」）。",
   "source": "E:\\A-data\\apps\\dsh_modes_preset\\cordis.patch.yml",
-  "source_sha256": "6c630f6e114d7864e6d79536350bfb070bffd7dea638befafa7fba0a9c6c3847",
-  "reconciled_at": "2026-11-10T23:44:13",
+  "source_sha256": "73321067860aa482e72ef3b660b6c167aded4474307f3068cc8503d7bfc4ae71",
+  "reconciled_at": "2026-11-14T08:39:55",
   "reconcile_command": "plugin_manager set_bundle target=@local/dsh-modes-preset enabled=false → true（两步都须 application=applied）",
   "persona_expect": [
     "50 域",
@@ -16,6 +16,5 @@
     "77 域",
     "一处两模式"
   ],
-  "new_session_verified_at": "",
-  "new_session_verified_note": "⚠️ 未验证（2026-11-11 缺陷批次2）：工作树改的文案尚未合并进 main，bundle 是 link:E:\\A-data\\apps\\dsh_modes_preset ⇒ 运行中 profile 仍是旧文案。待合并后：set_bundle false→true 重装 + 新开会话逐字核 persona 含 50/29/80 域且无 48/28/77 域，再跑 预设体检.py --mark-reconciled（写新 sha，会沿用本文件已填的 50/29/80 期望串） 与 预设体检.py --new-session-verified（写验证时间）两条命令。"
+  "new_session_verified_at": ""
 }
