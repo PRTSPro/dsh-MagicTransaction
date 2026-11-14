@@ -19,7 +19,7 @@ r"""日更自动化体检 —— 定时任务"还在不在 + 还跑不跑得动"
      假红，把 derive/ingest 的步 0 连带判成每轮 FAIL）；
   ⑤ 两个任务的 prompt 里引用的脚本路径**逐个存在**（防"任务在、命令已失效"）；
   ⑤b-2 独立任务的**内容点名**（`TASK_REQUIRED`）；⑤b **关键参数覆盖**（`STEP_REQUIRED`）；
-  ⑥ 配方步骤被**载体**（任务提示 + 机械脚本源码）覆盖；
+  ⑥ 配方步骤被**载体**（任务提示 + 机械脚本源码 + 正本任务书）覆盖；
   ⑦ **Windows 机械任务在挂 + phase 参数对 + 启用态**（`Scheduled Task State` / `Status` 任一为
      `Disabled` ⇒ **判红**；读不到该字段 ⇒ 也判红，fail-closed）—— 启用态这一半 2026-10-18 加（包 B/D-01）；
   ⑦b **常驻任务是「重启也不怕」形态**：`<LogonType>` 非 `InteractiveToken`（= 不管用户是否登录都运行）
@@ -1018,6 +1018,49 @@ def judge_night_schedule(tasks: list[dict], name: str, registered: int, *,
                 "④g 「%s」**实际排期 %s 越出夜间窗口 %s~%s** —— 改回窗口内并同步登记值"
                 % (name, h["actual"], _fmt_minutes(window[0]), _fmt_minutes(window[1])))
     return fails, ev
+
+
+# ── ⑥ 的第三类载体：正本任务书（2026-11-14 加，幕僚 Lead 授权）────────────────────
+# 真实病因：幕僚 Lead 把 3 张固定轮的 DSH 卡片改成**薄入口**（只留「读正本 + 台账写权 +
+# 清单优先」），步骤号/脚本名随之下沉到 `.agents\prompts\` 正本 —— 而旧 ⑥ 只读
+# 「卡片 prompt + 日更机械.py 源码」⇒ 同一份覆盖判据突然报 ⑩e/⑩f 未覆盖（实测：新卡片
+# prompt 对 `⑩/⑩e/⑩f/内容指纹/元数据一致性` 全 0 命中；器 `日更机械.py` 本就 0 命中）。
+# 🔴 口径：**卡片 = 入口，正本 = 步骤真相** ⇒ ⑥ 的输入面必须含正本。
+#   ❌ 禁止为了凑绿把步骤锚点塞回卡片（那会把"薄入口"改回去，且判据再次依赖易漂的卡片文本）。
+PROMPT_DOCS: tuple[str, ...] = (
+    r".agents\prompts\每日质检_0210.md",
+    r".agents\prompts\每日复盘_0300.md",
+    r".agents\prompts\每日运维_1000.md",
+)
+
+
+def prompt_docs_load(root: pathlib.Path, docs: tuple[str, ...] = PROMPT_DOCS) -> tuple[str, list[str]]:
+    """读正本任务书 → `(合并文本, 缺失清单)`。
+
+    **缺失由调用方判红（fail-closed）**：正本是步骤真相，缺了它 ⑥ 只看得到薄入口卡片，
+    覆盖判据会静默失明（退化成"卡片写了就算过"）。`docs` 参数只为 `--self-test` 注入夹具。
+    """
+    chunks: list[str] = []
+    missing: list[str] = []
+    for rel in docs:
+        p = pathlib.Path(root) / rel
+        if not p.is_file():
+            missing.append(rel)
+            continue
+        chunks.append(p.read_text(encoding="utf-8"))
+    return "\n".join(chunks), missing
+
+
+def uncovered_steps(steps: list[str], step_scripts: dict[str, set],
+                    covered_text: str) -> list[str]:
+    """⑥ 覆盖判定的**唯一实现**（主流程与 `--self-test` 共用，防两套口径）。
+
+    口径（2026-11-04 老板批准）：「**步骤号 或 该步骤点名的脚本名** 任一命中」；两者都不命中
+    ⇒ 未覆盖。强度不变：`covered_text` 里多一个来源（正本任务书）不会让"谁都没写"的步骤变绿。
+    """
+    return [s for s in steps
+            if s not in covered_text
+            and not any(n in covered_text for n in step_scripts.get(s, ()))]
 
 
 def judge_restartproof(logon_type: str, start_when_available: str) -> tuple[bool, str]:
@@ -3062,6 +3105,26 @@ def self_test() -> int:
     ck("④-归一2 非「每日固定时刻」的 cron（带星期限制）不归一（返 None ⇒ 走字面量比对）",
        _expr_minutes("10 4 * * 0") is None and _expr_minutes("0 3 * * *") == 180)
 
+    # ── ⑥ 输入面含正本任务书（2026-11-14 加；卡片改薄入口后的口径对齐）──────────────────
+    #   病灶（实测）：Lead 把 3 张固定轮卡片改成薄入口 ⇒ prompt 对 ⑩e/⑩f/内容指纹/元数据一致性
+    #   全 0 命中 ⇒ ⑥ 报 ⑩e/⑩f 未覆盖。以下四条钉死新口径：
+    #   缺文件要红 / 读到就入面 / 靠正本命中（= 现场）/ 三类载体都没写仍红（强度不放宽）。
+    import tempfile as _tf6
+    _td6 = pathlib.Path(_tf6.mkdtemp(prefix="adata_cover6_"))
+    _txt6, _miss6 = prompt_docs_load(_td6, docs=("a.md", "b.md"))
+    ck("⑥-1 正本任务书缺失 ⇒ missing 逐个列出、文本为空（fail-closed 有据，不静默当已覆盖）",
+       _miss6 == ["a.md", "b.md"] and _txt6 == "")
+    (_td6 / "a.md").write_text("⑩e 内容指纹.py\n", encoding="utf-8")
+    _txt6, _miss6 = prompt_docs_load(_td6, docs=("a.md",))
+    ck("⑥-2 正本文本真的进合并面（读到 ⇒ 含特征串，missing 为空）",
+       "内容指纹.py" in _txt6 and _miss6 == [])
+    _steps6 = ["①", "⑩e", "⑩f"]
+    _scr6 = {"⑩e": {"内容指纹.py"}, "⑩f": {"元数据一致性.py"}}
+    ck("⑥-3 卡片薄入口（无 ⑩e/⑩f）但正本点名脚本 ⇒ 判覆盖（= 2026-11-14 现场，旧判据在此假红）",
+       uncovered_steps(_steps6, _scr6, "①\n" + _txt6) == ["⑩f"])
+    ck("⑥-4 三类载体都没写 ⇒ 仍判未覆盖（加输入面不放宽强度）",
+       uncovered_steps(["⑩e"], _scr6, "卡片只说要读正本") == ["⑩e"])
+
     # ── ⑫ **创建下界**（2026-11-11，DEF-20261111-09）────────────────────────────────
     # 夹具与 `crypto-meta-fresh` 同构：周日 04:10 的周任务；窗口 11-04~11-11 内**唯一**槽位
     # 是 11-08 04:10，而该任务 11-11 15:08 才登记 ⇒ 旧判据把 11-08 当欠账（每晚假红）。
@@ -3433,21 +3496,25 @@ def main() -> int:
         mech_src = ""
     else:
         mech_src = mech.read_text(encoding="utf-8")
-    covered_text = prompt_all + "\n" + mech_src
+    # 2026-11-14：卡片改薄入口后，**正本任务书才是步骤真相** ⇒ 输入面必须含正本（见 PROMPT_DOCS 注释）。
+    prompt_docs_text, docs_missing = prompt_docs_load(ROOT)
+    if docs_missing:
+        fails.append("⑥ 正本任务书缺失：%s —— 卡片改薄入口后步骤真相只在正本里，"
+                     "缺了 ⑥ 会静默失明（fail-closed）" % "、".join(docs_missing))
+    covered_text = prompt_all + "\n" + mech_src + "\n" + prompt_docs_text
     # 覆盖判定（2026-11-04 加第二口径，老板批准）：「**步骤号 或 该步骤点名的脚本名** 任一命中」。
     # 起因（实测）：02:10 幕僚卡改由 Lead 重建后，prompt 里写的是脚本名（`内容指纹.py` / `元数据一致性.py`）
     # 而不是步骤号（⑩e/⑩f）⇒ 旧判据只认步骤号 ⇒ ⑥ 假红（口径明明覆盖了，判据看不见）。
     # 为什么脚本名更稳：步骤号会随配方重排而变，脚本名是"谁真干活"的唯一锚；且脚本名**从配方行里抽**，
     # 不是手写清单（手写清单会和配方脱钩）。⚠️ 强度不变：两者都不命中照样红。
-    uncovered = [s for s in steps
-                 if s not in covered_text
-                 and not any(n in covered_text for n in step_scripts.get(s, ()))]
+    uncovered = uncovered_steps(steps, step_scripts, covered_text)
     if uncovered:
         fails.append("⑥ 配方步骤未被覆盖：%s（配方已加步骤，载体必须同步，否则自动日更会整步跳过）"
                      % "、".join(uncovered))
     info["recipe_steps"] = steps
     info["steps_uncovered"] = uncovered
-    info["covered_by"] = {"task_prompt": True, "mechanical_script": mech.exists()}
+    info["covered_by"] = {"task_prompt": True, "mechanical_script": mech.exists(),
+                          "prompt_docs": not docs_missing}
 
     # ⑤b **关键参数覆盖**（2026-10-13 加）：步骤标记在了、参数没写 = 静默降级。
     #
