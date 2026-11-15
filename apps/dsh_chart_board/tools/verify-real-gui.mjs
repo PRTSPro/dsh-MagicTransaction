@@ -481,6 +481,92 @@ async function features(cdp, log) {
   }, 15000, '年度回到全部').catch(() => null)
   out.yearAllOk = afterAll !== null
 
+  // ⑭ 演练：开始（只揭示到开始日第一根）→ 开多 → 略过 → 平仓 → 结束弹窗 → B/S 开关 → 退出
+  out.replayOpen = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-replay="open"]'); if (!b) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  await waitFor(async () => (await ev(cdp, `!!document.querySelector('[data-cb-replay-date]')`)) === true, 8000, '演练日期弹窗').catch(() => null)
+  out.replayDate = await ev(cdp, `(() => {
+    const el = document.querySelector('[data-cb-replay-date]'); if (!el) return 'MISS';
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, '2025-11-01');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return el.value;
+  })()`)
+  out.replayGo = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-replay-go]'); if (!b || b.disabled) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  const started = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.replay !== null && d.replay.active === true && d.replay.bars >= 100 && d.replay.idx >= 10 ? d : null
+  }, 30000, '演练开始').catch(() => null)
+  out.replayStartedOk = started !== null
+  out.replayStartIdx = started === null ? null : started.replay.startIdx
+  out.replayNoFuture = started !== null && started.meta !== null && started.meta !== undefined && started.meta.count === started.replay.idx + 1
+  out.replayOpenAct = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-replay-act="openLong"]'); if (!b || b.disabled) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  const held = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.replay !== null && d.replay.pos !== null && d.replay.pos.side === 'long' ? d : null
+  }, 12000, '演练开多').catch(() => null)
+  out.replayHeldOk = held !== null
+  out.replayEntry = held === null ? null : held.replay.pos.entry
+  out.replayLiq = held === null ? null : held.replay.pos.liq
+  out.replaySkip = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-replay-act="skip"]'); if (!b || b.disabled) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  await new Promise((r) => setTimeout(r, 500))
+  out.replaySkip2 = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-replay-act="skip"]'); if (!b || b.disabled) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  await new Promise((r) => setTimeout(r, 600))
+  const skipped = await debugState(cdp)
+  out.replaySkipOk = held !== null && skipped !== null && skipped.replay !== null && skipped.replay.idx >= held.replay.idx + 2 &&
+    skipped.meta !== null && skipped.meta !== undefined && skipped.meta.count === skipped.replay.idx + 1
+  out.replayCloseAct = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-replay-act="close"]'); if (!b || b.disabled) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  const closed = await waitFor(async () => {
+    const d = await debugState(cdp)
+    if (d === null || d.replay === null || d.replay.pos !== null) return null
+    const n = Array.isArray(d.replay.trades) ? d.replay.trades.length : d.replay.trades
+    return n >= 1 ? d : null
+  }, 12000, '演练平仓').catch(() => null)
+  out.replayClosedOk = closed !== null
+  out.replayTradeCount = closed === null ? 0 : (Array.isArray(closed.replay.trades) ? closed.replay.trades.length : closed.replay.trades)
+  out.replayEndAct = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-replay-act="end"]'); if (!b || b.disabled) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  const ended = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.replay !== null && d.replay.status === 'ended' ? d : null
+  }, 12000, '演练结束').catch(() => null)
+  out.replayEndedOk = ended !== null && ended.replay.endReason === 'manual'
+  out.replayEndText = await ev(cdp, `(() => {
+    const el = document.querySelector('[data-cb-replay-end="open"]');
+    return el ? (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 400) : '';
+  })()`)
+  out.replayEndStatsOk = /交易笔数/.test(out.replayEndText) && /胜率/.test(out.replayEndText) && /总盈利/.test(out.replayEndText)
+  out.replayMarksOn = ended === null ? false : (ended.replay.marks || 0) > 0 && ended.indicators.some((i) => i.name === 'CB_REPLAY')
+  out.replayMarksToggle = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-replay-marks]'); if (!b) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  await new Promise((r) => setTimeout(r, 600))
+  const marksOff = await debugState(cdp)
+  out.replayMarksOffOk = out.replayMarksToggle === 'OK' && marksOff !== null && marksOff.replay !== null &&
+    marksOff.replay.showMarks === false && !marksOff.indicators.some((i) => i.name === 'CB_REPLAY')
+  out.replayExit = await ev(cdp, `(() => {
+    const b = [...document.querySelectorAll('[data-cb-replay-end="open"] button')].find((e) => (e.innerText || '').trim() === '退出演练');
+    if (!b) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  const exited = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.replay === null && d.phase === 'ready' ? d : null
+  }, 20000, '退出演练').catch(() => null)
+  out.replayExitOk = exited !== null
+
   // ⑫ 工具栏可收起 / 展开（收起后所有 .cb-group 必须真的不占位）
   out.barCollapse = await ev(cdp, `(() => {
     const b = document.querySelector('[data-cb-bar-toggle]'); if (!b) return 'MISS';
@@ -524,7 +610,11 @@ async function features(cdp, log) {
     ' 跳时段=' + String(out.tradeViewEnd) + ' 清除=' + String(out.tradeCleared) + ' 回最新=' + String(out.backOk) +
     ' 年度=' + String(out.yearOk) + '/' + String(out.yearAllOk) + '(limit=' + String(out.yearLimit) + ')' +
     ' 收起栏=' + String(out.barCollapsedOk) + '/' + String(out.barExpandedOk) + '/' + String(out.barGroupsHidden) +
-    ' 黄框=' + String(out.marketHiddenOk) + '/' + String(out.marketShownOk))
+    ' 黄框=' + String(out.marketHiddenOk) + '/' + String(out.marketShownOk) +
+    ' 演练=' + String(out.replayStartedOk) + '/' + String(out.replayHeldOk) + '/' + String(out.replayClosedOk) +
+    '(idx=' + String(out.replayStartIdx) + ',noFuture=' + String(out.replayNoFuture) + ',trades=' + String(out.replayTradeCount) + ')' +
+    ' 结束=' + String(out.replayEndedOk) + '/' + String(out.replayEndStatsOk) + ' B/S=' + String(out.replayMarksOn) + '/' + String(out.replayMarksOffOk) +
+    ' 退出=' + String(out.replayExitOk))
   return out
 }
 
@@ -612,6 +702,17 @@ try {
       ok(`r${round} 黄色「只接通加密」说明可隐藏 / 再打开`,
         f.marketHiddenOk === true && f.marketShownOk === true,
         `hide=${f.marketHide} hidden=${f.marketHiddenOk} show=${f.marketShow} shown=${f.marketShownOk}`)
+      ok(`r${round} 演练：开始后只揭示到开始日第一根（不能偷看未来）`,
+        f.replayStartedOk === true && f.replayNoFuture === true && f.replayStartIdx > 0,
+        `open=${f.replayOpen} date=${f.replayDate} go=${f.replayGo} started=${f.replayStartedOk} startIdx=${f.replayStartIdx} noFuture=${f.replayNoFuture}`)
+      ok(`r${round} 演练：开多成交、略过推进、平仓入账`,
+        f.replayHeldOk === true && f.replaySkipOk === true && f.replayClosedOk === true,
+        `openAct=${f.replayOpenAct} held=${f.replayHeldOk} entry=${f.replayEntry} skip=${f.replaySkip}/${f.replaySkip2}/${f.replaySkipOk} close=${f.replayCloseAct}/${f.replayClosedOk} trades=${f.replayTradeCount}`)
+      ok(`r${round} 演练：主动结束出绩效弹窗（笔数/胜率/总盈利）+ B/S 可关`,
+        f.replayEndedOk === true && f.replayEndStatsOk === true && f.replayMarksOn === true && f.replayMarksOffOk === true,
+        `end=${f.replayEndAct}/${f.replayEndedOk} stats=${f.replayEndStatsOk} text="${String(f.replayEndText).slice(0, 160)}" marks=${f.replayMarksOn}/${f.replayMarksOffOk}`)
+      ok(`r${round} 演练：退出后回到正常图（replay=null、phase=ready）`,
+        f.replayExitOk === true, `exit=${f.replayExit}/${f.replayExitOk}`)
     }
   } else if (MODE === 'negative-fault') {
     // 负例 1：面板 render 故意抛错 ⇒ 包内错误边界兜住，页面其它部分照常

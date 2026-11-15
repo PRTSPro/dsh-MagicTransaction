@@ -91,6 +91,34 @@ window.__ModuleLoader__.load({
     const TRADE_IND_NAME = 'CB_TRADES'
     const HLINE_NAME = 'cbHLine'
 
+    /* ------------------------------------------------------------ 演练（回放） */
+    const REPLAY_IND_NAME = 'CB_REPLAY'
+    /** 演练固定口径（老板 m03284 指定）：100 USDT 起步、每笔 10% 保证金、10 倍杠杆。 */
+    const REPLAY_START_EQUITY = 100
+    const REPLAY_MARGIN = 10
+    const REPLAY_LEVERAGE = 10
+    /** 手续费 0.05%/边（需求里没写；按主流永续 taker 计，弹窗里明示）。 */
+    const REPLAY_FEE_RATE = 0.0005
+    const REPLAY_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/
+
+    /** 演练的 B/S 标记缓存（指标 calc 读它；每次成交后整体替换）。 */
+    let replayMarksCache = []
+    function setReplayMarksCache(marks) {
+      replayMarksCache = Array.isArray(marks) ? marks.slice() : []
+    }
+
+    /** 逐仓强平价：10x ⇒ 价格反向 10% 打光保证金（不含手续费）。 */
+    function replayLiqPrice(side, entry, leverage) {
+      const k = 1 / Math.max(1, Number(leverage) || 1)
+      return side === 'long' ? entry * (1 - k) : entry * (1 + k)
+    }
+
+    function replayDateMs(text) {
+      const m = REPLAY_DATE_RE.exec(String(text || '').trim())
+      if (m === null) return NaN
+      return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+    }
+
     /* -------------------------------------------------------------- CSS */
 
     const CSS = [
@@ -125,7 +153,7 @@ window.__ModuleLoader__.load({
       '.cb-banner.ok{background:rgba(16,185,129,.10);border:1px solid rgba(16,185,129,.3);color:#0a7f43}',
       '.cb-banner code{background:rgba(127,127,127,.14);padding:1px 5px;border-radius:4px}',
       '.cb-canvas{position:absolute;inset:0 0 0 54px;overflow:hidden}',
-      '.cb-stats{position:absolute;left:200px;top:2px;z-index:3;display:flex;gap:12px;align-items:center;pointer-events:none;',
+      '.cb-stats{position:absolute;right:64px;top:2px;z-index:3;display:flex;gap:12px;align-items:center;pointer-events:none;',
       'white-space:nowrap;font:11.5px/1.4 "Segoe UI","Microsoft YaHei",sans-serif;color:var(--cb-chip-fg,#6b7280);',
       'background:var(--cb-chip-bg,rgba(255,255,255,.82));border:1px solid rgba(127,127,127,.28);border-radius:6px;padding:2px 8px;}',
       '.cb-stats b{font-weight:600}',
@@ -202,6 +230,29 @@ window.__ModuleLoader__.load({
       '.cb-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;',
       '  border:1px solid rgba(234,179,8,.45);background:rgba(234,179,8,.12);white-space:nowrap}',
       '.cb-legend{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;opacity:.8}',
+      /* 演练 HUD / 统计 */
+      '.cb-replay-hud{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:space-between;padding:6px 10px;border-radius:8px;background:var(--cb-chip-bg,rgba(17,19,24,.92));border:1px solid rgba(127,127,127,.42);font-size:12px;flex:0 0 auto}',
+      '.cb-replay-info{display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-variant-numeric:tabular-nums;color:var(--cb-chip-fg,#d0d6e0)}',
+      '.cb-replay-info b{font-weight:600;color:inherit}',
+      '.cb-replay-long{color:#26a69a}',
+      '.cb-replay-short{color:#ef5350}',
+      '.cb-replay-acts{display:flex;gap:6px;flex-wrap:wrap}',
+      '.cb-replay-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}',
+      '.cb-replay-stat{border:1px solid rgba(127,127,127,.26);background:rgba(127,127,127,.06);border-radius:9px;padding:8px 10px;display:flex;flex-direction:column;gap:2px}',
+      '.cb-replay-stat .k{font-size:11px;opacity:.65}',
+      '.cb-replay-stat .v{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}',
+      '.cb-replay-table{width:100%;border-collapse:collapse;font-size:11.5px;font-variant-numeric:tabular-nums}',
+      '.cb-replay-table th,.cb-replay-table td{border-bottom:1px solid rgba(127,127,127,.18);padding:3px 6px;text-align:right;white-space:nowrap}',
+      '.cb-replay-table th:first-child,.cb-replay-table td:first-child{text-align:left}',
+      '.cb-replay-table th{font-weight:600;opacity:.75}',
+      '.cb-replay-wrap{max-height:260px;overflow:auto;border:1px solid rgba(127,127,127,.2);border-radius:8px}',
+      '.cb-replay-rules{margin:4px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:5px;font-size:11.8px;line-height:1.55;opacity:.85}',
+      '.cb-replay-flat{opacity:.6}',
+      '.cb-replay-stat .v.up,.cb-replay-table .up{color:#26a69a}',
+      '.cb-replay-stat .v.down,.cb-replay-table .down{color:#ef5350}',
+      '.cb-btn.primary{border-color:rgba(59,130,246,.7);background:rgba(59,130,246,.16)}',
+      '.cb-btn.replay-long{border-color:rgba(38,166,154,.55);color:#26a69a}',
+      '.cb-btn.replay-short{border-color:rgba(239,83,80,.55);color:#ef5350}',
     ].join('')
 
     function ensureStyles() {
@@ -263,6 +314,12 @@ window.__ModuleLoader__.load({
       if (Math.abs(n) >= 1000) return n.toFixed(2)
       const s = n.toFixed(digits)
       return s.replace(/\.?0+$/, '')
+    }
+
+    /** 金额：固定两位小数（0 也要显示 0.00，便于对账）。 */
+    function fmtMoney(value) {
+      const n = Number(value)
+      return Number.isFinite(n) ? n.toFixed(2) : '—'
     }
 
     /** UTC naive `YYYY-MM-DD[ HH:MM[:SS]]` → epoch ms（非法 NaN）。 */
@@ -707,6 +764,72 @@ window.__ModuleLoader__.load({
       registered.add(TRADE_IND_NAME)
     }
 
+    /**
+     * 演练成交标记（B/S）：只画「买」「卖」两个字。
+     * 长仓开仓 B / 平仓 S；短仓开仓 S / 平仓 B —— 与交易软件口径一致。
+     * 与 CB_TRADES 一样：calc 返回数值价（KLineChart 才能映射 y），字形由 draw 自绘。
+     */
+    function registerReplayMarks(kc, registered) {
+      if (registered.has(REPLAY_IND_NAME)) return
+      const LETTERS = [
+        { key: 'buy', glyph: 'B', color: '#26a69a', offset: 12 },
+        { key: 'sell', glyph: 'S', color: '#ef5350', offset: -12 },
+      ]
+      kc.registerIndicator({
+        name: REPLAY_IND_NAME,
+        shortName: '演练',
+        calcParams: [],
+        precision: 4,
+        figures: LETTERS.map((m) => ({ key: m.key, type: 'text' })),
+        calc: (dataList) => {
+          const bars = dataList
+          const marks = new Map()
+          if (replayMarksCache.length > 0 && bars.length > 1) {
+            const spacing = Math.max(1, bars[1].timestamp - bars[0].timestamp)
+            for (const mark of replayMarksCache) {
+              const idx = nearestBarIndex(bars, mark.ms, spacing)
+              if (idx < 0) continue
+              let cur = marks.get(idx)
+              if (cur === undefined) { cur = {}; marks.set(idx, cur) }
+              if (mark.letter === 'B') cur.buy = bars[idx].low
+              else cur.sell = bars[idx].high
+            }
+          }
+          const rows = new Array(bars.length)
+          for (let i = 0; i < bars.length; i++) {
+            const m = marks.get(i)
+            rows[i] = m === undefined ? {} : m
+          }
+          return rows
+        },
+        draw: ({ ctx, indicator, xAxis, yAxis }) => {
+          const rows = indicator.result || []
+          if (rows.length === 0) return true
+          const range = xAxis.getRange()
+          const from = Math.max(0, Math.floor(range.from))
+          const to = Math.min(rows.length - 1, Math.ceil(range.to))
+          ctx.save()
+          ctx.font = '700 12px "Segoe UI", system-ui, sans-serif'
+          ctx.textAlign = 'center'
+          ctx.textBaseline = 'middle'
+          for (let i = from; i <= to; i++) {
+            const row = rows[i]
+            if (row === null || row === undefined) continue
+            const x = xAxis.convertToPixel(i)
+            for (const mark of LETTERS) {
+              const price = row[mark.key]
+              if (typeof price !== 'number' || !Number.isFinite(price)) continue
+              ctx.fillStyle = mark.color
+              ctx.fillText(mark.glyph, x, yAxis.convertToPixel(price) + mark.offset)
+            }
+          }
+          ctx.restore()
+          return true
+        },
+      })
+      registered.add(REPLAY_IND_NAME)
+    }
+
     /* ------------------------------------------------------------ 主题 */
 
     const DARK = {
@@ -974,6 +1097,16 @@ window.__ModuleLoader__.load({
 
       const [gears, setGears] = useState([])
 
+      /* ---- 演练（回放）：state 只存快照，重数据在 replayRef ---- */
+      const [replay, setReplay] = useState(null)
+      const replayRef = useRef(null)
+      replayRef.current = replay
+      const [replayStartOpen, setReplayStartOpen] = useState(false)
+      const [replayDate, setReplayDate] = useState('')
+      const [replayStartErr, setReplayStartErr] = useState(null)
+      const [replayStartBusy, setReplayStartBusy] = useState(false)
+      const [replayEndOpen, setReplayEndOpen] = useState(false)
+
       const [freqs, setFreqs] = useState(FALLBACK_FREQS)
       const [markets, setMarkets] = useState([])
       const [symbolList, setSymbolList] = useState([])
@@ -1003,7 +1136,7 @@ window.__ModuleLoader__.load({
       showTradesRef.current = showTrades
 
       /** 当前已应用到图上的东西（chart 换了就整套重建）。 */
-      const appliedRef = useRef({ chart: null, ind: new Map(), lines: new Map(), tradeSig: '' })
+      const appliedRef = useRef({ chart: null, ind: new Map(), lines: new Map(), tradeSig: '', replaySig: '' })
       const gearRafRef = useRef(0)
       const errorRef = useRef(null)
       /** 已注册进 KLineChart 的自定义指标/覆盖物名（kc 模块是全局单例，注册幂等）。 */
@@ -1140,7 +1273,7 @@ window.__ModuleLoader__.load({
             try { kc.dispose(node) } catch { /* 已销毁 */ }
           }
           chartRef.current = null
-          appliedRef.current = { chart: null, ind: new Map(), lines: new Map(), tradeSig: '' }
+          appliedRef.current = { chart: null, ind: new Map(), lines: new Map(), tradeSig: '', replaySig: '' }
           // 只清图表自己的节点；**绝不** innerHTML='' 宿主（React）管辖的容器（根因，见 clearOwned 注释）。
           clearOwned(node)
         }
@@ -1239,6 +1372,21 @@ window.__ModuleLoader__.load({
                 try { callback(list, more) } catch { /* 图已销毁，丢弃这次翻页 */ }
               }
               const dead = () => !alive
+              // 演练中：图上永远只给到当前根；翻页一律拒绝（否则会把未来 K 线翻出来）。
+              const rep = replayRef.current
+              if (rep !== null && rep.active === true) {
+                if (type === 'init') {
+                  const subset = rep.bars.slice(0, rep.idx + 1)
+                  reply(subset, false)
+                  if (alive) {
+                    setBarStat(barStatsOf(subset))
+                    setPhase((prev) => (prev === 'error' ? prev : 'ready'))
+                  }
+                  return
+                }
+                reply([], false)
+                return
+              }
               try {
                 if (type === 'init') {
                   const pre = prefetchRef.current
@@ -1462,6 +1610,7 @@ window.__ModuleLoader__.load({
           applied.ind.clear()
           applied.lines.clear()
           applied.tradeSig = ''
+          applied.replaySig = ''
         }
         const registered = registeredRef.current
 
@@ -1472,6 +1621,7 @@ window.__ModuleLoader__.load({
           }
           registerHLine(kc, registered)
           registerTrades(kc, registered)
+          registerReplayMarks(kc, registered)
         } catch (e) {
           reportError('indicator_register_failed', String((e && e.message) || e))
         }
@@ -1600,6 +1750,26 @@ window.__ModuleLoader__.load({
           }
         }
 
+        // 5) 演练 B/S：演练中（或结束后保留）按标记缓存重建；没有标记就删掉。
+        const rep = replayRef.current
+        const repVisible = rep !== null && rep.showMarks !== false && (rep.active === true || rep.status === 'ended')
+        const marks = repVisible ? replayMarksCache : []
+        const replaySig = marks.length === 0 ? '' : (marks.length + '|' + marks[0].ms + '|' + marks[marks.length - 1].ms)
+        if (replaySig !== applied.replaySig) {
+          const existing = chart.getIndicators ? chart.getIndicators().find((x) => x.name === REPLAY_IND_NAME) : null
+          if (existing !== null && existing !== undefined) {
+            try { chart.removeIndicator({ id: existing.id }) } catch { /* 忽略 */ }
+          }
+          if (marks.length > 0) {
+            try {
+              chart.createIndicator({ name: REPLAY_IND_NAME, id: 'cbi_replay', paneId: 'candle_pane' }, true)
+            } catch (e) {
+              reportError('replay_marks_failed', '演练标记绘制失败：' + String((e && e.message) || e))
+            }
+          }
+          applied.replaySig = replaySig
+        }
+
         relayoutPanes()
         refreshGears()
       }, [variantOf, refreshGears, relayoutPanes, reportError])
@@ -1615,7 +1785,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (phase !== 'ready') return
         applyAll()
-      }, [phase, instances, lines, tradeLegs, showTrades, lib, applyAll])
+      }, [phase, instances, lines, tradeLegs, showTrades, lib, applyAll, replay])
 
       /**
        * 只读测试缝：真 GUI 验收脚本用它在页面里判读「实例 / 副图 / 指标 / 成交点」
@@ -1646,7 +1816,7 @@ window.__ModuleLoader__.load({
               return { id: p.getId(), top: b === null ? null : b.top, height: b === null ? null : b.height }
             }), [])
           return {
-            version: '1.2.5',
+            version: '1.2.6',
             phase,
             libLoaded: lib !== null,
             instances: (instances || []).map((x) => ({ iid: x.iid, id: x.id, params: x.params })),
@@ -1670,6 +1840,24 @@ window.__ModuleLoader__.load({
             meta: meta === null ? null : { count: meta.count, firstIso: meta.firstIso, lastIso: meta.lastIso, rowsRead: meta.rowsRead },
             notice: notice === null ? null : String(notice),
             ui: { barCollapsed: uiPrefs.barCollapsed === true, hideMarketNotice: uiPrefs.hideMarketNotice === true },
+            replay: replay === null ? null : {
+              active: replay.active === true,
+              status: replay.status,
+              endReason: replay.endReason,
+              idx: replay.idx,
+              startIdx: replay.startIdx,
+              bars: replay.bars.length,
+              cash: replay.cash,
+              equity: replay.equity,
+              pos: replay.pos === null ? null : {
+                side: replay.pos.side, entry: replay.pos.entry, size: replay.pos.size, liq: replay.pos.liq,
+              },
+              trades: replay.trades.length,
+              netPnl: replay.trades.reduce((s, t) => s + (Number(t.pnl) || 0), 0),
+              fees: replay.trades.reduce((s, t) => s + (Number(t.openFee) || 0) + (Number(t.exitFee) || 0), 0),
+              marks: replay.marks.length,
+              showMarks: replay.showMarks !== false,
+            },
           }
         }
         window.__CHART_BOARD_DEBUG__ = read
@@ -1678,10 +1866,14 @@ window.__ModuleLoader__.load({
             try { delete window.__CHART_BOARD_DEBUG__ } catch { window.__CHART_BOARD_DEBUG__ = null }
           }
         }
-      }, [phase, lib, instances, lines, showTrades, tradeRun, tradeLegs, tradeData, gears, symbol, freq, limit, viewEnd, year, notice, meta, barStat, uiPrefs])
+      }, [phase, lib, instances, lines, showTrades, tradeRun, tradeLegs, tradeData, gears, symbol, freq, limit, viewEnd, year, notice, meta, barStat, uiPrefs, replay])
 
       /* ---- 交互 ---- */
       const applySymbol = useCallback((raw) => {
+        if (replayRef.current !== null && replayRef.current.active === true) {
+          setNotice('演练进行中：标的已锁定，结束或退出演练后再切换。')
+          return
+        }
         const next = String(raw || '').trim().toUpperCase()
         if (!/^[A-Z0-9]{2,24}$/.test(next)) {
           setError({ message: `标的要形如 BTCUSDT（2~24 位大写字母数字），收到 "${raw}"`, code: 'bad_symbol' })
@@ -1764,6 +1956,10 @@ window.__ModuleLoader__.load({
 
       /* ---- 回测 run 选择 ---- */
       const openRuns = useCallback(() => {
+        if (replayRef.current !== null && replayRef.current.active === true) {
+          setNotice('演练进行中：先结束演练，再看回测成交点。')
+          return
+        }
         setRunsOpen(true)
         setRunsPhase('loading')
         setRunsError(null)
@@ -1826,6 +2022,10 @@ window.__ModuleLoader__.load({
       }, [])
       const freqMetaOf = (id) => freqs.find((f) => f.id === id) || FALLBACK_FREQS.find((f) => f.id === id) || FALLBACK_FREQS[4]
       const applyYear = useCallback((y) => {
+        if (replayRef.current !== null && replayRef.current.active === true) {
+          setNotice('演练进行中：窗口已锁定，结束或退出演练后再切换年度。')
+          return
+        }
         if (y === null) {
           setYear(null)
           setViewEnd(null)
@@ -1845,6 +2045,10 @@ window.__ModuleLoader__.load({
         setNotice(`只看 ${y} 年：日线 ${bars} 根（UTC）；可换周期，点「全部」回到最新。`)
       }, [freq, limit, year, freqs])
       const changeFreq = useCallback((next) => {
+        if (replayRef.current !== null && replayRef.current.active === true) {
+          setNotice('演练进行中：周期已锁定，结束或退出演练后再切换。')
+          return
+        }
         setFreq(next)
         if (year === null) return
         const f = freqMetaOf(next)
@@ -1857,6 +2061,317 @@ window.__ModuleLoader__.load({
           setNotice(`只看 ${year} 年：${f.label} ${bars} 根（UTC）。`)
         }
       }, [year, freqs])
+
+      /* ------------------------------------------------------------ 演练（回放） */
+      const replayActive = replay !== null && replay.active === true && replay.status === 'running'
+
+      /** 把「已揭示的前 idx+1 根」塞进图里（演练开始 / 图被重建时用）。 */
+      const applyReplayToChart = useCallback((rep) => {
+        const chart = chartRef.current
+        if (chart === null || rep === null) return false
+        try {
+          const store = typeof chart.getChartStore === 'function' ? chart.getChartStore() : null
+          if (store === null || typeof store._addData !== 'function') return false
+          const subset = rep.bars.slice(0, rep.idx + 1)
+          store._addData(subset, 'init')
+          try { chart.scrollToDataIndex(subset.length - 1) } catch { /* 忽略 */ }
+          return true
+        } catch {
+          return false
+        }
+      }, [])
+
+      const finishReplay = useCallback((rep, reason) => {
+        if (rep === null) return
+        setReplay({ ...rep, active: false, status: 'ended', endReason: reason })
+        setReplayEndOpen(true)
+        setNotice(reason === 'blown'
+          ? '演练结束：账户已爆仓（权益归零 / 保证金不足）。'
+          : reason === 'data_end'
+            ? '演练结束：已到本次载入数据的最后一根（可换更晚的日期重开）。'
+            : '演练结束：你主动点了结束。')
+      }, [])
+
+      /** 手动结束 / 数据到头时，把还开着的仓位按**当前根收盘**结掉（记一笔 reason='close'）。 */
+      const settleOpenAtClose = useCallback((rep, atIdx) => {
+        if (rep === null || rep.pos === null) return rep
+        const i = Number.isInteger(atIdx) ? atIdx : rep.idx
+        const bar = rep.bars[i]
+        if (bar === undefined) return rep
+        const pos = rep.pos
+        const exit = bar.close
+        const gross = (exit - pos.entry) * pos.size * (pos.side === 'long' ? 1 : -1)
+        // 单笔净盈亏 = 价差 − 双边手续费；现金里从未预扣过开仓费，故这里一次结清。
+        const exitFee = Math.abs(exit * pos.size) * REPLAY_FEE_RATE
+        const pnl = gross - pos.openFee - exitFee
+        const cash = rep.cash + pnl
+        const trades = rep.trades.concat([{
+          ...pos, exitTime: bar.timestamp, exit, pnl, exitFee, exitIdx: i, reason: 'close',
+        }])
+        const marks = rep.marks.concat([{
+          ms: bar.timestamp,
+          letter: pos.side === 'long' ? 'S' : 'B',
+          price: pos.side === 'long' ? bar.high : bar.low,
+        }])
+        setReplayMarksCache(marks)
+        return { ...rep, idx: i, cash, equity: cash, pos: null, trades, marks }
+      }, [])
+
+      const startReplay = useCallback(async () => {
+        if (replayStartBusy) return
+        if (phase !== 'ready') { setReplayStartErr('图还没准备好，等 K 线出来再开始。'); return }
+        const startMs = replayDateMs(replayDate)
+        if (!Number.isFinite(startMs)) { setReplayStartErr('请选择开始日期（UTC，形如 2025-11-01）。'); return }
+        const f = freqMetaOf(freq)
+        const barMs = Number(f.ms) > 0 ? Number(f.ms) : 0
+        if (barMs === 0) { setReplayStartErr('当前周期没有可用的毫秒宽度。'); return }
+        setReplayStartBusy(true)
+        setReplayStartErr(null)
+        try {
+          // end 是排他上界。留一半数据池给「开始日之前的历史」、一半给「未来」：
+          // 图上先显示历史 + 开始日第一根，未来部分藏在内存里逐根揭示。
+          const half = Math.max(2, Math.floor(MAX_LIMIT / 2))
+          const endMs = Math.min(Date.now() + barMs, startMs + half * barMs)
+          const d = await apiGet('kline', {
+            market: 'crypto', symbol, freq, limit: MAX_LIMIT,
+            end: fmtUtcParam(endMs),
+          })
+          const bars = toKLineBars(d.bars)
+          let idx = -1
+          for (let i = 0; i < bars.length; i++) {
+            if (bars[i].timestamp >= startMs) { idx = i; break }
+          }
+          if (idx < 0) { setReplayStartErr('这一天（UTC）之后没有 K 线；换日期或周期再试。'); return }
+          if (bars.length - idx < 2) { setReplayStartErr('该日之后只有 1 根 K 线，不足以演练。'); return }
+          const next = {
+            active: true,
+            status: 'running',
+            endReason: null,
+            symbol,
+            freq,
+            freqMs: barMs,
+            bars,
+            idx,
+            startIdx: idx,
+            cash: REPLAY_START_EQUITY,
+            equity: REPLAY_START_EQUITY,
+            unreal: 0,
+            curve: [REPLAY_START_EQUITY],
+            pos: null,
+            trades: [],
+            marks: [],
+            showMarks: true,
+          }
+          setReplayMarksCache([])
+          setReplay(next)
+          setReplayEndOpen(false)
+          setReplayStartOpen(false)
+          setShowTrades(false) // 演练时先隐藏回测成交点，避免两套标记混在一起
+          const ok = applyReplayToChart(next)
+          if (!ok) { setReplayStartErr('图还没建好（没有 chart 实例）；等一秒再点开始。'); setReplay(null); return }
+          setMeta({
+            ...(d.meta || {}),
+            count: idx + 1,
+            firstIso: fmtUtcParam(bars[0].timestamp),
+            lastIso: fmtUtcParam(bars[idx].timestamp),
+            source: (d.meta && d.meta.source) || d.source || '演练',
+            cached: false,
+          })
+          setBarStat(barStatsOf(bars, idx))
+          setNotice(`演练开始：${fmtUtc(bars[idx].timestamp, true)}（UTC）起，逐根前进；每次动作都在下一根开盘成交。`)
+        } catch (e) {
+          setReplayStartErr(String((e && e.message) || e))
+        } finally {
+          setReplayStartBusy(false)
+        }
+      }, [replayStartBusy, phase, replayDate, symbol, freq, freqs, applyReplayToChart])
+
+      /**
+       * 执行一次动作并揭示下一根：
+       *  - 判断在当前根收盘做 → 下一根开盘成交；
+       *  - 成交后按该根收盘 mark-to-market（权益按收盘计）；
+       *  - 强平用该根 high/low 判（含上下影线），逐仓损失上限 = 保证金。
+       */
+      const replayAct = useCallback((action) => {
+        const cur = replayRef.current
+        const chart = chartRef.current
+        if (cur === null || cur.active !== true || cur.status !== 'running' || chart === null) return
+        const nextIdx = cur.idx + 1
+        if (nextIdx >= cur.bars.length) { finishReplay(settleOpenAtClose(cur, cur.idx), 'data_end'); return }
+        const bar = cur.bars[nextIdx]
+        const feeOf = (notional) => Math.abs(Number(notional) || 0) * REPLAY_FEE_RATE
+        let cash = cur.cash
+        let pos = cur.pos
+        const trades = cur.trades.slice()
+        const marks = cur.marks.slice()
+
+        if (action === 'close' && pos !== null) {
+          const exit = bar.open
+          const gross = (exit - pos.entry) * pos.size * (pos.side === 'long' ? 1 : -1)
+          const exitFee = feeOf(exit * pos.size)
+          const pnl = gross - pos.openFee - exitFee
+          cash += pnl
+          trades.push({ ...pos, exitTime: bar.timestamp, exit, pnl, exitFee, exitIdx: nextIdx, reason: 'close' })
+          marks.push({
+            ms: bar.timestamp,
+            letter: pos.side === 'long' ? 'S' : 'B',
+            price: pos.side === 'long' ? bar.high : bar.low,
+          })
+          pos = null
+        } else if ((action === 'openLong' || action === 'openShort') && pos === null) {
+          if (cash < REPLAY_MARGIN + feeOf(REPLAY_MARGIN * REPLAY_LEVERAGE)) {
+            setNotice(`可用权益 ${fmtNum(cash, 2)} USDT 不足 ${REPLAY_MARGIN} USDT 保证金 + 手续费，无法开仓。`)
+            return
+          }
+          const side = action === 'openLong' ? 'long' : 'short'
+          const entry = bar.open
+          const notional = REPLAY_MARGIN * REPLAY_LEVERAGE
+          const size = notional / entry
+          const openFee = feeOf(notional)
+          // 开仓手续费不在这里扣现金：统一在平仓/强平时从盈亏里结算，
+          // 这样单笔 pnl 就是含双边手续费的净盈亏，现金也不会重复扣。
+          pos = {
+            side, entry, size, margin: REPLAY_MARGIN,
+            entryTime: bar.timestamp, entryIdx: nextIdx, openFee,
+            liq: replayLiqPrice(side, entry, REPLAY_LEVERAGE),
+          }
+          marks.push({
+            ms: bar.timestamp,
+            letter: side === 'long' ? 'B' : 'S',
+            price: side === 'long' ? bar.low : bar.high,
+          })
+        }
+
+        // 强平：同根影线打到强平价即出场（先成交再判 —— 开仓当根也算）。
+        if (pos !== null) {
+          const hit = pos.side === 'long' ? bar.low <= pos.liq : bar.high >= pos.liq
+          if (hit) {
+            const pnl = -(pos.margin + pos.openFee)
+            cash += pnl
+            trades.push({ ...pos, exitTime: bar.timestamp, exit: pos.liq, pnl, exitIdx: nextIdx, reason: 'liquidated' })
+            marks.push({ ms: bar.timestamp, letter: pos.side === 'long' ? 'S' : 'B', price: pos.liq })
+            pos = null
+          }
+        }
+
+        let unreal = 0
+        if (pos !== null) {
+          unreal = (bar.close - pos.entry) * pos.size * (pos.side === 'long' ? 1 : -1) - pos.openFee - feeOf(bar.close * pos.size)
+        }
+        const equity = cash + unreal
+        const curve = (Array.isArray(cur.curve) ? cur.curve : [REPLAY_START_EQUITY]).concat([equity])
+        const next = { ...cur, idx: nextIdx, cash, equity, unreal, curve, pos, trades, marks }
+        setReplayMarksCache(marks)
+        setReplay(next)
+        try {
+          const store = typeof chart.getChartStore === 'function' ? chart.getChartStore() : null
+          if (store !== null && typeof store._addData === 'function') store._addData(bar, 'update')
+          chart.scrollToDataIndex(nextIdx)
+        } catch { /* 揭示失败也不阻断记账 */ }
+        setBarStat(barStatsOf(cur.bars, nextIdx))
+        setMeta((prev) => (prev === null ? prev : { ...prev, count: nextIdx + 1, lastIso: fmtUtcParam(bar.timestamp) }))
+
+        if (pos === null && (cash <= 0 || cash < REPLAY_MARGIN + feeOf(REPLAY_MARGIN * REPLAY_LEVERAGE))) finishReplay(next, 'blown')
+        else if (equity <= 0) finishReplay(settleOpenAtClose(next, nextIdx), 'blown')
+      }, [finishReplay, settleOpenAtClose])
+
+      const endReplay = useCallback(() => {
+        const cur = replayRef.current
+        if (cur === null || cur.status !== 'running') return
+        finishReplay(settleOpenAtClose(cur, cur.idx), 'manual')
+      }, [finishReplay, settleOpenAtClose])
+
+      const exitReplay = useCallback(() => {
+        setReplay(null)
+        setReplayMarksCache([])
+        setReplayEndOpen(false)
+        setReplayStartOpen(false)
+        setShowTrades(tradeRun !== null)
+        setNotice('已退出演练，回到常规看板。')
+        setReloadSeq((n) => n + 1)
+      }, [tradeRun])
+
+      const replayStats = useMemo(() => {
+        if (replay === null) return null
+        const closed = replay.trades
+        const n = closed.length
+        const wins = closed.filter((t) => t.pnl > 0)
+        const losses = closed.filter((t) => t.pnl < 0)
+        const pnlSum = closed.reduce((s, t) => s + t.pnl, 0)
+        const winSum = wins.reduce((s, t) => s + t.pnl, 0)
+        const lossSum = losses.reduce((s, t) => s + t.pnl, 0)
+        const maxWin = closed.reduce((m, t) => Math.max(m, t.pnl), 0)
+        const maxLoss = closed.reduce((m, t) => Math.min(m, t.pnl), 0)
+        const liquidated = closed.filter((t) => t.reason === 'liquidated').length
+        const openFees = closed.reduce((s, t) => s + (Number(t.openFee) || 0), 0)
+        const exitFees = closed.reduce((s, t) => s + (Number(t.exitFee) || 0), 0)
+        const longCount = closed.filter((t) => t.side === 'long').length
+        const shortCount = closed.filter((t) => t.side === 'short').length
+        const holdBars = closed.length === 0 ? 0 : closed.reduce((s, t) => s + Math.max(0, (t.exitIdx - t.entryIdx) + 1), 0) / closed.length
+        let streak = 0
+        let maxStreak = 0
+        for (const t of closed) {
+          if (t.pnl < 0) { streak += 1; maxStreak = Math.max(maxStreak, streak) } else streak = 0
+        }
+        // 权益曲线最大回撤：用每一步的权益（不是只看已平仓）。
+        const curve = Array.isArray(replay.curve) && replay.curve.length > 0 ? replay.curve : [REPLAY_START_EQUITY, replay.equity]
+        let peak = curve[0]
+        let maxDD = 0
+        for (const v of curve) {
+          if (v > peak) peak = v
+          if (peak > 0) maxDD = Math.min(maxDD, (v / peak - 1) * 100)
+        }
+        return {
+          n, wins: wins.length, losses: losses.length, liquidated,
+          winRate: n === 0 ? 0 : (wins.length / n) * 100,
+          pnlSum,
+          avg: n === 0 ? 0 : pnlSum / n,
+          avgWin: wins.length === 0 ? 0 : winSum / wins.length,
+          avgLoss: losses.length === 0 ? 0 : lossSum / losses.length,
+          profitFactor: lossSum === 0 ? (winSum > 0 ? Infinity : 0) : winSum / Math.abs(lossSum),
+          maxWin,
+          maxLoss,
+          fees: openFees + exitFees,
+          longCount, shortCount,
+          holdBars,
+          maxConsecLoss: maxStreak,
+          maxDD,
+          finalEquity: replay.equity,
+          total: replay.equity - REPLAY_START_EQUITY,
+          returnPct: ((replay.equity - REPLAY_START_EQUITY) / REPLAY_START_EQUITY) * 100,
+        }
+      }, [replay])
+
+      /** 把成交记录导出成 CSV（带 BOM，Excel 打开中文不乱码）。 */
+      const exportReplay = useCallback(() => {
+        const rep = replayRef.current
+        if (rep === null || rep.trades.length === 0) { setNotice('还没有已平仓成交，无法导出。'); return }
+        const cell = (v) => {
+          const s = String(v === undefined || v === null ? '' : v)
+          return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s
+        }
+        const rows = [['方向', '开仓时间(UTC)', '开仓价', '数量', '平仓时间(UTC)', '平仓价', '手续费(USDT)', '盈亏(USDT)', '持仓根数', '原因']]
+        for (const t of rep.trades) {
+          const fee = (Number(t.openFee) || 0) + (Number(t.exitFee) || 0)
+          rows.push([
+            t.side === 'long' ? '多' : '空',
+            fmtUtcParam(t.entryTime), fmtNum(t.entry, 6), fmtNum(t.size, 8),
+            fmtUtcParam(t.exitTime), fmtNum(t.exit, 6), fmtMoney(fee), fmtMoney(t.pnl),
+            String(Math.max(0, (t.exitIdx - t.entryIdx) + 1)),
+            t.reason === 'liquidated' ? '强平' : '平仓',
+          ])
+        }
+        const text = '\ufeff' + rows.map((r) => r.map(cell).join(',')).join('\r\n')
+        const stamp = fmtUtcParam(rep.bars[rep.idx].timestamp).replace(/[-: ]/g, '').slice(0, 12)
+        const blob = new Blob([text], { type: 'text/csv;charset=utf-8' })
+        const a = document.createElement('a')
+        a.href = URL.createObjectURL(blob)
+        a.download = `演练成交_${rep.symbol}_${stamp}.csv`
+        document.body.appendChild(a)
+        a.click()
+        setTimeout(() => { try { URL.revokeObjectURL(a.href); a.remove() } catch { /* 忽略 */ } }, 1000)
+        setNotice(`已导出 ${rep.trades.length} 笔成交（CSV）。`)
+      }, [])
 
       const freqLabel = (freqs.find((f) => f.id === freq) || {}).label || freq
       const disabledMarkets = markets.filter((m) => m.enabled === false)
@@ -2322,6 +2837,172 @@ window.__ModuleLoader__.load({
           ]),
         ])) : null
 
+      /* ---- 演练：开始弹窗 / HUD / 结束弹窗 ---- */
+      const replayStartModal = replayStartOpen ? h('div', {
+        className: 'cb-mask',
+        'data-cb-replay-start': 'open',
+        onMouseDown: (e) => { if (e.target === e.currentTarget) setReplayStartOpen(false) },
+      }, h('div', { className: 'cb-modal', style: { background: panelBg, color: panelFg, borderColor: panelLine } }, [
+        h('div', { key: 'h', className: 'cb-modal-head' }, [
+          h('span', { key: 't' }, '开始演练（逐根回放）'),
+          h('button', { key: 'x', type: 'button', className: 'cb-btn sm', onClick: () => setReplayStartOpen(false) }, '关闭'),
+        ]),
+        h('div', { key: 'b', className: 'cb-modal-body' }, [
+          h('div', { key: 'hint', className: 'cb-hint' },
+            '从所选日期（UTC）的第一根 K 线开始；之后每点一次动作才揭示下一根，图上看不到未来。'),
+          h('div', { key: 'date', style: { display: 'flex', gap: '10px', alignItems: 'center', margin: '12px 0' } }, [
+            h('span', { key: 'l', className: 'cb-label' }, '开始日期（UTC）'),
+            h('input', {
+              key: 'i',
+              type: 'date',
+              className: 'cb-input',
+              'data-cb-replay-date': '1',
+              value: replayDate,
+              onChange: (e) => setReplayDate(String(e.target.value || '')),
+              title: '只取该 UTC 日的第一根 K 线；不选则不能开始',
+            }),
+          ]),
+          h('ul', { key: 'rules', className: 'cb-replay-rules' }, [
+            h('li', { key: '1' }, `起始权益 ${REPLAY_START_EQUITY} USDT；每次开仓固定 ${REPLAY_MARGIN} USDT 保证金、${REPLAY_LEVERAGE} 倍杠杆（名义 ${REPLAY_MARGIN * REPLAY_LEVERAGE} USDT）。`),
+            h('li', { key: '2' }, `手续费按名义 ${(REPLAY_FEE_RATE * 100).toFixed(3)}%/边（开、平各收一次）；强平损失上限 = 保证金。`),
+            h('li', { key: '3' }, '判断在当前根收盘做，成交在下一根开盘；成交后按该根收盘计权益。'),
+            h('li', { key: '4' }, '强平按该根最高/最低价判（含上下影线）：多单 low ≤ 强平价、空单 high ≥ 强平价即出场。'),
+            h('li', { key: '5' }, '爆仓或主动结束都会弹绩效；演练中不能切标的/周期/年度/根数，也不能看回测成交点。'),
+          ]),
+          replayStartErr === null ? null : h('div', { key: 'e', className: 'cb-banner err' }, String(replayStartErr)),
+        ]),
+        h('div', { key: 'f', className: 'cb-modal-foot' }, [
+          h('span', { key: 's', className: 'cb-hint' }, '演练只影响本地状态，不写任何数据。'),
+          h('div', { key: 'a', style: { display: 'flex', gap: '8px' } }, [
+            h('button', { key: 'c', type: 'button', className: 'cb-btn', onClick: () => setReplayStartOpen(false) }, '取消'),
+            h('button', {
+              key: 'go',
+              type: 'button',
+              className: 'cb-btn primary',
+              'data-cb-replay-go': '1',
+              disabled: replayStartBusy || String(replayDate || '').trim() === '',
+              onClick: () => { void startReplay() },
+            }, replayStartBusy ? '载入中…' : '开始演练'),
+          ]),
+        ]),
+      ])) : null
+
+      const replayHud = (replay !== null && replay.active === true && replay.status === 'running') ? (() => {
+        const curBar = replay.bars[replay.idx]
+        const pos = replay.pos
+        const canOpen = pos === null && replay.cash >= REPLAY_MARGIN + REPLAY_MARGIN * REPLAY_LEVERAGE * REPLAY_FEE_RATE && replay.idx + 1 < replay.bars.length
+        const canClose = pos !== null
+        return h('div', { className: 'cb-replay-hud', 'data-cb-replay-hud': '1' }, [
+          h('div', { key: 'info', className: 'cb-replay-info' }, [
+            h('span', { key: 'k' }, `演练 · 已揭示 ${replay.idx + 1} / ${replay.bars.length} 根（未来剩 ${replay.bars.length - 1 - replay.idx}）`),
+            h('span', { key: 't' }, fmtUtc(curBar.timestamp, true) + ' UTC'),
+            h('span', { key: 'eq' }, ['权益 ', h('b', { key: 'v' }, fmtMoney(replay.equity) + ' USDT')]),
+            h('span', { key: 'cash' }, '现金 ' + fmtMoney(replay.cash)),
+            pos === null
+              ? h('span', { key: 'flat', className: 'cb-replay-flat' }, '空仓 · 单笔保证金 ' + REPLAY_MARGIN + ' USDT')
+              : h('span', { key: 'pos', className: pos.side === 'long' ? 'cb-replay-long' : 'cb-replay-short' }, [
+                  pos.side === 'long' ? '多 ' : '空 ',
+                  fmtNum(pos.size, 5) + ' @ ' + fmtNum(pos.entry, 4),
+                  ' · 强平 ' + fmtNum(pos.liq, 4),
+                  ' · 保证金 ' + REPLAY_MARGIN + ' · 浮动 ' + fmtMoney(replay.unreal || 0),
+                ]),
+          ]),
+          h('div', { key: 'acts', className: 'cb-replay-acts' }, [
+            h('button', {
+              key: 'ol', type: 'button', className: 'cb-btn replay-long', 'data-cb-replay-act': 'openLong',
+              disabled: !canOpen, onClick: () => replayAct('openLong'),
+              title: '下一根开盘开多；10 USDT 保证金 × 10 倍',
+            }, '开多'),
+            h('button', {
+              key: 'os', type: 'button', className: 'cb-btn replay-short', 'data-cb-replay-act': 'openShort',
+              disabled: !canOpen, onClick: () => replayAct('openShort'),
+              title: '下一根开盘开空；10 USDT 保证金 × 10 倍',
+            }, '开空'),
+            h('button', {
+              key: 'cl', type: 'button', className: 'cb-btn', 'data-cb-replay-act': 'close',
+              disabled: !canClose, onClick: () => replayAct('close'),
+              title: '下一根开盘平掉当前持仓',
+            }, pos === null ? '平仓' : (pos.side === 'long' ? '平多' : '平空')),
+            h('button', {
+              key: 'sk', type: 'button', className: 'cb-btn', 'data-cb-replay-act': 'skip',
+              disabled: replay.idx + 1 >= replay.bars.length,
+              onClick: () => replayAct('skip'),
+              title: '不动作，直接看下一根（持仓继续按收盘结算）',
+            }, '略过'),
+            h('button', {
+              key: 'en', type: 'button', className: 'cb-btn sm', 'data-cb-replay-act': 'end',
+              onClick: endReplay, title: '结束演练并看绩效',
+            }, '结束'),
+          ]),
+        ])
+      })() : null
+
+      const replayEndModal = (replayEndOpen && replay !== null) ? (() => {
+        const st = replayStats
+        const reasonText = replay.endReason === 'blown'
+          ? '账户爆仓'
+          : replay.endReason === 'data_end'
+            ? '数据到头'
+            : '你主动结束'
+        const rows = replay.trades.slice(Math.max(0, replay.trades.length - 15)).reverse()
+        return h('div', {
+          className: 'cb-mask',
+          'data-cb-replay-end': 'open',
+          onMouseDown: (e) => { if (e.target === e.currentTarget) setReplayEndOpen(false) },
+        }, h('div', { className: 'cb-modal', style: { background: panelBg, color: panelFg, borderColor: panelLine } }, [
+          h('div', { key: 'h', className: 'cb-modal-head' }, [
+            h('span', { key: 't' }, '演练结束 · ' + reasonText),
+            h('button', { key: 'x', type: 'button', className: 'cb-btn sm', onClick: () => setReplayEndOpen(false) }, '关闭'),
+          ]),
+          h('div', { key: 'b', className: 'cb-modal-body' }, [
+            st === null ? null : h('div', { key: 'st', className: 'cb-replay-stats' }, [
+              h('div', { key: 'n', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '交易笔数'), h('b', { key: 'v', className: 'v' }, String(st.n))]),
+              h('div', { key: 'w', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '胜率'), h('b', { key: 'v', className: 'v' }, fmtPct(st.winRate, false))]),
+              h('div', { key: 'p', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '总盈利'), h('b', { key: 'v', className: 'v ' + (st.pnlSum >= 0 ? 'up' : 'down') }, fmtMoney(st.pnlSum) + ' USDT')]),
+              h('div', { key: 'r', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '收益率'), h('b', { key: 'v', className: 'v ' + (st.returnPct >= 0 ? 'up' : 'down') }, fmtPct(st.returnPct, true))]),
+              h('div', { key: 'e', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '最终权益'), h('b', { key: 'v', className: 'v' }, fmtMoney(st.finalEquity) + ' USDT')]),
+              h('div', { key: 'l', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '爆仓次数'), h('b', { key: 'v', className: 'v' }, String(st.liquidated))]),
+              h('div', { key: 'mw', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '最大单笔盈利'), h('b', { key: 'v', className: 'v up' }, fmtMoney(st.maxWin))]),
+              h('div', { key: 'ml', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '最大单笔亏损'), h('b', { key: 'v', className: 'v down' }, fmtMoney(st.maxLoss))]),
+              h('div', { key: 'avg', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '平均每笔'), h('b', { key: 'v', className: 'v ' + (st.avg >= 0 ? 'up' : 'down') }, fmtMoney(st.avg))]),
+              h('div', { key: 'pf', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '盈亏比'), h('b', { key: 'v', className: 'v' }, Number.isFinite(st.profitFactor) ? fmtNum(st.profitFactor, 2) : '∞')]),
+              h('div', { key: 'fee', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '总手续费'), h('b', { key: 'v', className: 'v' }, fmtMoney(st.fees))]),
+              h('div', { key: 'dd', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '最大回撤'), h('b', { key: 'v', className: 'v down' }, fmtPct(st.maxDD, false))]),
+              h('div', { key: 'ls', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '多 / 空'), h('b', { key: 'v', className: 'v' }, st.longCount + ' / ' + st.shortCount)]),
+              h('div', { key: 'hd', className: 'cb-replay-stat' }, [h('span', { key: 'k', className: 'k' }, '平均持仓'), h('b', { key: 'v', className: 'v' }, fmtNum(st.holdBars, 1) + ' 根')]),
+            ]),
+            rows.length === 0 ? h('div', { key: 'empty', className: 'cb-empty' }, '这次演练没有已平仓的交易。') : h('div', { key: 'tw', className: 'cb-replay-wrap' },
+              h('table', { className: 'cb-replay-table' }, [
+                h('thead', { key: 'th' }, h('tr', null, ['方向', '开仓', '平仓', '盈亏', '原因'].map((t) => h('th', { key: t }, t)))),
+                h('tbody', { key: 'tb' }, rows.map((t, i) => h('tr', { key: String(t.entryTime) + ':' + i }, [
+                  h('td', { key: 's' }, (t.side === 'long' ? '多' : '空')),
+                  h('td', { key: 'e' }, fmtNum(t.entry, 4) + ' @ ' + fmtUtc(t.entryTime, false)),
+                  h('td', { key: 'x' }, fmtNum(t.exit, 4) + ' @ ' + fmtUtc(t.exitTime, false)),
+                  h('td', { key: 'p', className: t.pnl >= 0 ? 'up' : 'down' }, fmtMoney(t.pnl)),
+                  h('td', { key: 'r' }, t.reason === 'liquidated' ? '强平' : '平仓'),
+                ]))),
+              ])),
+          ]),
+          h('div', { key: 'f', className: 'cb-modal-foot' }, [
+            h('span', { key: 's', className: 'cb-hint' },
+              '已平仓 ' + String(st === null ? 0 : st.n) + ' 笔；结束后仍可把成交点标在图上（B=开仓，S=平仓）。'),
+            h('div', { key: 'a', style: { display: 'flex', gap: '8px' } }, [
+              h('button', {
+                key: 'm',
+                type: 'button',
+                className: 'cb-btn',
+                'data-cb-replay-marks': replay.showMarks === false ? 'off' : 'on',
+                'aria-pressed': replay.showMarks === false ? 'false' : 'true',
+                onClick: () => setReplay((r) => (r === null ? r : { ...r, showMarks: r.showMarks === false })),
+              }, '图上标出 B/S：' + (replay.showMarks === false ? '关' : '开')),
+              h('button', { key: 'csv', type: 'button', className: 'cb-btn', 'data-cb-replay-export': '1', onClick: exportReplay }, '导出 CSV'),
+              h('button', { key: 'x', type: 'button', className: 'cb-btn', onClick: () => setReplayEndOpen(false) }, '留图查看'),
+              h('button', { key: 'e', type: 'button', className: 'cb-btn primary', onClick: exitReplay }, '退出演练'),
+            ]),
+          ]),
+        ]))
+      })() : null
+
       /* ---- 工具栏 ---- */
       const chipPal = readPalette(hostRef.current || document.body)
       return h('div', {
@@ -2364,13 +3045,14 @@ window.__ModuleLoader__.load({
               list: 'cb-symbol-options',
               value: symbolDraft,
               spellCheck: false,
+              disabled: replayActive,
               onChange: (event) => setSymbolDraft(event.target.value.toUpperCase()),
               onKeyDown: (event) => { if (event.key === 'Enter') applySymbol(symbolDraft) },
               title: '可直接手输任意 <SYMBOL>USDT',
             }),
             h('datalist', { key: 'dl', id: 'cb-symbol-options' },
               symbolList.map((s) => h('option', { key: s, value: s }))),
-            h('button', { key: 'go', type: 'button', className: 'cb-btn', onClick: () => applySymbol(symbolDraft) }, '载入'),
+            h('button', { key: 'go', type: 'button', className: 'cb-btn', disabled: replayActive, onClick: () => applySymbol(symbolDraft) }, '载入'),
           ]),
           h('div', { className: 'cb-group', key: 'quick' }, QUICK_SYMBOLS.map((s) =>
             h('button', {
@@ -2378,6 +3060,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               className: 'cb-btn',
               'aria-pressed': symbol === s ? 'true' : 'false',
+              disabled: replayActive,
               onClick: () => applySymbol(s),
             }, s.replace('USDT', '')))),
           h('div', { className: 'cb-group', key: 'freq' }, [
@@ -2387,6 +3070,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               className: 'cb-btn',
               'aria-pressed': freq === f.id ? 'true' : 'false',
+              disabled: replayActive,
               onClick: () => changeFreq(f.id),
             }, f.label)),
           ]),
@@ -2397,6 +3081,7 @@ window.__ModuleLoader__.load({
               className: 'cb-select',
               'data-cb-year': year === null ? 'all' : String(year),
               value: year === null ? 'all' : String(year),
+              disabled: replayActive,
               title: '只看某个 UTC 年度（自动切日线；选「全部」回到最新）',
               onChange: (event) => applyYear(event.target.value === 'all' ? null : Number(event.target.value)),
             }, [
@@ -2406,8 +3091,30 @@ window.__ModuleLoader__.load({
           ]),
           h('div', { className: 'cb-group', key: 'ind' }, [
             h('span', { key: 'l', className: 'cb-label' }, '指标'),
-            h('button', { key: 'lib', type: 'button', className: 'cb-btn', onClick: () => setPickerOpen(true) }, '指标库…'),
-            h('button', { key: 'tr', type: 'button', className: 'cb-btn', 'aria-pressed': showTrades && tradeRun !== null ? 'true' : 'false', onClick: openRuns }, '成交点…'),
+            h('button', { key: 'lib', type: 'button', className: 'cb-btn', disabled: replayActive, onClick: () => setPickerOpen(true) }, '指标库…'),
+            h('button', { key: 'tr', type: 'button', className: 'cb-btn', disabled: replayActive, 'aria-pressed': showTrades && tradeRun !== null ? 'true' : 'false', onClick: openRuns }, '成交点…'),
+          ]),
+          h('div', { className: 'cb-group', key: 'rp' }, [
+            h('span', { key: 'l', className: 'cb-label' }, '演练'),
+            replayActive
+              ? h('span', { key: 'chip', className: 'cb-chip', title: '逐根回放进行中' }, '演练中 · 第 ' + (replay.idx - replay.startIdx + 1) + ' 根')
+              : h('button', {
+                  key: 'open',
+                  type: 'button',
+                  className: 'cb-btn',
+                  'data-cb-replay': 'open',
+                  title: '从某天开始逐根回放，练手/验证手感（100 USDT、10% 保证金、10x）',
+                  onClick: () => { setReplayStartErr(null); setReplayStartOpen(true) },
+                }, '演练'),
+            replayActive
+              ? h('button', {
+                  key: 'stop',
+                  type: 'button',
+                  className: 'cb-btn sm',
+                  'data-cb-replay': 'stop',
+                  onClick: endReplay,
+                }, '结束演练')
+              : null,
           ]),
           h('div', { className: 'cb-group', key: 'op' }, [
             year !== null
@@ -2431,12 +3138,14 @@ window.__ModuleLoader__.load({
               key: 'r',
               type: 'button',
               className: 'cb-btn',
+              disabled: replayActive,
               onClick: () => setReloadSeq((n) => n + 1),
             }, '刷新'),
             h('select', {
               key: 'lim',
               className: 'cb-select',
               value: String(limit),
+              disabled: replayActive,
               onChange: (event) => {
                 // 根数是窗口大小控制，和「只看某年」冲突：手动改根数 ⇒ 退出年度视图（窗口右端保留）。
                 if (year !== null) {
@@ -2482,9 +3191,12 @@ window.__ModuleLoader__.load({
           h('div', { key: 'gears', className: 'cb-gears' }, gearNodes),
           statusNode === null ? null : h('div', { key: 'status', style: { display: 'contents' } }, statusNode),
         ]),
+        replayHud,
         drawer,
         picker,
         runsModal,
+        replayStartModal,
+        replayEndModal,
         catalogInfo === null ? null : h('div', { className: 'cb-info', key: 'cat' },
           h('span', null, catalogInfo.error !== undefined
             ? '标的清单不可用：' + String(catalogInfo.error) + '（可直接手输标的）'
@@ -2497,7 +3209,7 @@ window.__ModuleLoader__.load({
       ChartBoardPanel: ChartBoardErrorBoundary,
       ChartBoardInner: ChartBoardPanel,
       ChartBoardErrorBoundary,
-      version: '1.2.5',
+      version: '1.2.6',
       vendor: 'klinecharts@10.1.0 (Apache-2.0)',
       loadVendor,
       loadLibrary,
