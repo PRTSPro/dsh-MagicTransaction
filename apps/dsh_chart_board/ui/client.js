@@ -810,8 +810,8 @@ window.__ModuleLoader__.load({
               if (idx < 0) continue
               let cur = marks.get(idx)
               if (cur === undefined) { cur = {}; marks.set(idx, cur) }
-              if (mark.letter === 'B') cur.buy = bars[idx].low
-              else cur.sell = bars[idx].high
+              if (mark.letter === 'B') cur.buy = Number.isFinite(mark.price) ? mark.price : bars[idx].low
+              else cur.sell = Number.isFinite(mark.price) ? mark.price : bars[idx].high
             }
           }
           const rows = new Array(bars.length)
@@ -1864,7 +1864,7 @@ window.__ModuleLoader__.load({
               return { id: p.getId(), top: b === null ? null : b.top, height: b === null ? null : b.height }
             }), [])
           return {
-            version: '1.2.7',
+            version: '1.2.8',
             phase,
             libLoaded: lib !== null,
             instances: (instances || []).map((x) => ({ iid: x.iid, id: x.id, params: x.params })),
@@ -1905,6 +1905,9 @@ window.__ModuleLoader__.load({
               fees: replay.trades.reduce((s, t) => s + (Number(t.openFee) || 0) + (Number(t.exitFee) || 0), 0),
               marks: replay.marks.length,
               showMarks: replay.showMarks !== false,
+              extending: replay.extending === true,
+              barsEnded: replay.barsEnded === true,
+              startDate: replay.startDate || null,
             },
           }
         }
@@ -2165,10 +2168,10 @@ window.__ModuleLoader__.load({
         return { ...rep, idx: i, cash, equity: cash, pos: null, trades, marks }
       }, [])
 
-      const startReplay = useCallback(async () => {
+      const startReplayAt = useCallback(async (dateText) => {
         if (replayStartBusy) return
         if (phase !== 'ready') { setReplayStartErr('图还没准备好，等 K 线出来再开始。'); return }
-        const startMs = replayDateMs(replayDate)
+        const startMs = replayDateMs(dateText)
         if (!Number.isFinite(startMs)) { setReplayStartErr('请选择开始日期（UTC，形如 2025-11-01）。'); return }
         const f = freqMetaOf(freq)
         const barMs = Number(f.ms) > 0 ? Number(f.ms) : 0
@@ -2185,6 +2188,10 @@ window.__ModuleLoader__.load({
             end: fmtUtcParam(endMs),
           })
           const bars = toKLineBars(d.bars)
+          if (bars.length === 0 || bars[0].timestamp > startMs + barMs) {
+            setReplayStartErr('这一天早于本库最早 K 线（或该日无数据）；换日期或周期再试。')
+            return
+          }
           let idx = -1
           for (let i = 0; i < bars.length; i++) {
             if (bars[i].timestamp >= startMs) { idx = i; break }
@@ -2198,6 +2205,7 @@ window.__ModuleLoader__.load({
             symbol,
             freq,
             freqMs: barMs,
+            startDate: fmtUtcParam(startMs).slice(0, 10),
             bars,
             idx,
             startIdx: idx,
@@ -2209,6 +2217,9 @@ window.__ModuleLoader__.load({
             trades: [],
             marks: [],
             showMarks: true,
+            extending: false,
+            // 只有窗口右端顶到「现在」才算没有未来；早期窗口 bars 不足 1500 是历史起点，不是数据末端。
+            barsEnded: endMs >= Date.now() - barMs,
           }
           setReplayMarksCache([])
           setReplay(next)
@@ -2232,7 +2243,52 @@ window.__ModuleLoader__.load({
         } finally {
           setReplayStartBusy(false)
         }
-      }, [replayStartBusy, phase, replayDate, symbol, freq, freqs, applyReplayToChart])
+      }, [replayStartBusy, phase, symbol, freq, freqs, applyReplayToChart])
+
+      const startReplay = useCallback(() => { void startReplayAt(replayDate) }, [startReplayAt, replayDate])
+
+      const restartReplay = useCallback(() => {
+        const cur = replayRef.current
+        if (cur === null) return
+        setReplayEndOpen(false)
+        setReplayDate(cur.startDate || fmtUtcParam(cur.bars[cur.startIdx].timestamp).slice(0, 10))
+        void startReplayAt(cur.startDate || fmtUtcParam(cur.bars[cur.startIdx].timestamp).slice(0, 10))
+      }, [startReplayAt])
+
+      /**
+       * 按需加载下一段「未来」K 线（只进内存，不揭示）：
+       * 剩余不足时由 replayAct 触发；到数据末端把 barsEnded 置真。
+       */
+      const extendReplay = useCallback(async () => {
+        const cur = replayRef.current
+        if (cur === null || cur.active !== true || cur.status !== 'running') return
+        if (cur.extending === true || cur.barsEnded === true) return
+        const barMs = Number(cur.freqMs) || 0
+        if (barMs <= 0 || cur.bars.length === 0) return
+        const lastTs = cur.bars[cur.bars.length - 1].timestamp
+        const endMs = Math.min(Date.now() + barMs, lastTs + MAX_LIMIT * barMs)
+        setReplay((r) => (r !== null && r.active === true ? { ...r, extending: true } : r))
+        try {
+          const d = await apiGet('kline', {
+            market: 'crypto', symbol: cur.symbol, freq: cur.freq, limit: MAX_LIMIT,
+            end: fmtUtcParam(endMs),
+          })
+          const got = toKLineBars(d.bars).filter((b) => b.timestamp > lastTs)
+          const latest = replayRef.current
+          if (latest === null || latest.active !== true) return
+          if (got.length === 0) {
+            setReplay({ ...latest, extending: false, barsEnded: true })
+            setNotice('已到数据末端：之后没有更新的 K 线，再前进就会结束演练。')
+            return
+          }
+          const cappedNow = endMs >= Date.now() - barMs
+          setReplay({ ...latest, bars: latest.bars.concat(got), extending: false, barsEnded: cappedNow && got.length < MAX_LIMIT })
+        } catch (e) {
+          const latest = replayRef.current
+          if (latest !== null && latest.active === true) setReplay({ ...latest, extending: false })
+          setNotice('加载下一段 K 线失败：' + String((e && e.message) || e) + '；稍后可再试。')
+        }
+      }, [])
 
       /**
        * 执行一次动作并揭示下一根：
@@ -2245,7 +2301,15 @@ window.__ModuleLoader__.load({
         const chart = chartRef.current
         if (cur === null || cur.active !== true || cur.status !== 'running' || chart === null) return
         const nextIdx = cur.idx + 1
-        if (nextIdx >= cur.bars.length) { finishReplay(settleOpenAtClose(cur, cur.idx), 'data_end'); return }
+        if (nextIdx >= cur.bars.length) {
+          if (cur.barsEnded !== true) {
+            setNotice('正在加载下一段 K 线，稍后再点一次。')
+            void extendReplay()
+            return
+          }
+          finishReplay(settleOpenAtClose(cur, cur.idx), 'data_end')
+          return
+        }
         const bar = cur.bars[nextIdx]
         const feeOf = (notional) => Math.abs(Number(notional) || 0) * REPLAY_FEE_RATE
         let cash = cur.cash
@@ -2321,7 +2385,8 @@ window.__ModuleLoader__.load({
 
         if (pos === null && (cash <= 0 || cash < REPLAY_MARGIN + feeOf(REPLAY_MARGIN * REPLAY_LEVERAGE))) finishReplay(next, 'blown')
         else if (equity <= 0) finishReplay(settleOpenAtClose(next, nextIdx), 'blown')
-      }, [finishReplay, settleOpenAtClose])
+        else if (next.bars.length - (nextIdx + 1) < 60 && next.barsEnded !== true) void extendReplay()
+      }, [finishReplay, settleOpenAtClose, extendReplay])
 
       const endReplay = useCallback(() => {
         const cur = replayRef.current
@@ -2960,7 +3025,8 @@ window.__ModuleLoader__.load({
         const canClose = pos !== null
         return h('div', { className: 'cb-replay-hud', 'data-cb-replay-hud': '1' }, [
           h('div', { key: 'info', className: 'cb-replay-info' }, [
-            h('span', { key: 'k' }, `演练 · 已揭示 ${replay.idx + 1} / ${replay.bars.length} 根（未来剩 ${replay.bars.length - 1 - replay.idx}）`),
+            h('span', { key: 'k' }, `演练 · 已揭示 ${replay.idx + 1} / ${replay.bars.length} 根（未来剩 ${replay.bars.length - 1 - replay.idx}）`
+              + (replay.extending === true ? ' · 加载中…' : (replay.barsEnded === true ? ' · 已到数据末端' : ''))),
             h('span', { key: 't' }, fmtUtc(curBar.timestamp, true) + ' UTC'),
             h('span', { key: 'eq' }, ['权益 ', h('b', { key: 'v' }, fmtMoney(replay.equity) + ' USDT')]),
             h('span', { key: 'cash' }, '现金 ' + fmtMoney(replay.cash)),
@@ -3063,6 +3129,7 @@ window.__ModuleLoader__.load({
               }, '图上标出 B/S：' + (replay.showMarks === false ? '关' : '开')),
               h('button', { key: 'csv', type: 'button', className: 'cb-btn', 'data-cb-replay-export': '1', onClick: exportReplay }, '导出 CSV'),
               h('button', { key: 'x', type: 'button', className: 'cb-btn', onClick: () => setReplayEndOpen(false) }, '留图查看'),
+              h('button', { key: 'r', type: 'button', className: 'cb-btn', 'data-cb-replay-restart': '1', onClick: restartReplay }, '再来一次'),
               h('button', { key: 'e', type: 'button', className: 'cb-btn primary', onClick: exitReplay }, '退出演练'),
             ]),
           ]),
@@ -3275,7 +3342,7 @@ window.__ModuleLoader__.load({
       ChartBoardPanel: ChartBoardErrorBoundary,
       ChartBoardInner: ChartBoardPanel,
       ChartBoardErrorBoundary,
-      version: '1.2.7',
+      version: '1.2.8',
       vendor: 'klinecharts@10.1.0 (Apache-2.0)',
       loadVendor,
       loadLibrary,

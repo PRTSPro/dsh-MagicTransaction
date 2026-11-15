@@ -564,6 +564,20 @@ async function features(cdp, log) {
   const marksOff = await debugState(cdp)
   out.replayMarksOffOk = out.replayMarksToggle === 'OK' && marksOff !== null && marksOff.replay !== null &&
     marksOff.replay.showMarks === false && !marksOff.indicators.some((i) => i.name === 'CB_REPLAY')
+  out.replayRestartAct = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-replay-restart]'); if (!b) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  const restarted = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.replay !== null && d.replay.active === true && d.replay.status === 'running' &&
+      d.replay.trades === 0 && d.replay.idx === d.replay.startIdx ? d : null
+  }, 30000, '演练再来一次').catch(() => null)
+  out.replayRestartOk = out.replayRestartAct === 'OK' && restarted !== null
+  out.replayEndAgain = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-replay-act="end"]'); if (!b || b.disabled) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  await waitFor(async () => (await ev(cdp, `!!document.querySelector('[data-cb-replay-end="open"]')`)) === true,
+    12000, '再次结束弹窗').catch(() => null)
   out.replayExit = await ev(cdp, `(() => {
     const b = [...document.querySelectorAll('[data-cb-replay-end="open"] button')].find((e) => (e.innerText || '').trim() === '退出演练');
     if (!b) return 'MISS'; b.click(); return 'OK';
@@ -725,6 +739,9 @@ try {
       ok(`r${round} 演练：主动结束出绩效弹窗（笔数/胜率/总盈利）+ B/S 可关`,
         f.replayEndedOk === true && f.replayEndStatsOk === true && f.replayMarksOn === true && f.replayMarksOffOk === true,
         `end=${f.replayEndAct}/${f.replayEndedOk} stats=${f.replayEndStatsOk} text="${String(f.replayEndText).slice(0, 160)}" marks=${f.replayMarksOn}/${f.replayMarksOffOk}`)
+      ok(`r${round} 演练：结束弹窗「再来一次」重置到开始根`,
+        f.replayRestartOk === true,
+        `restart=${f.replayRestartAct}/${f.replayRestartOk} endAgain=${f.replayEndAgain}`)
       ok(`r${round} 演练：退出后回到正常图（replay=null、phase=ready）`,
         f.replayExitOk === true, `exit=${f.replayExit}/${f.replayExitOk}`)
     }
