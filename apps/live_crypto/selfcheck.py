@@ -27,7 +27,7 @@ r"""selfcheck.py —— 加密实盘的**运行体检**（一条命令回答"策
 | **C12 持仓有策略止损单**（2026-11-11 加） | 轮明细 `signal_stops`：`refused>0` 红 / `ok=False` 红 / `已覆盖 < n_positions − not_held` 红；`not_held`（lb 腿设计性无价位）⇒ **黄 + 列符号**，不静默放过、也不把容器打 unhealthy | 有持仓但**没有交易所侧止损**（容器挂了就裸奔）—— testnet T1~T4 验过"挂得上"之后才加，避免判据红在一片"挂不上"上 |
 | **C11 业务非空转**（2026-11-01，DEF-20261031-09 ②；**2026-11-10 老板签字 + 口径更正**） | `magic_rounds.jsonl` 里**连续空决策点**数（**1 点 = 活跃策略的「信号栅格」**，如 `grid_hours=4` ⇒ 4 小时/点；执行 bar 只是盯市栅格）：**黄 ≥ 35 / 红 ≥ 73**；另有一条**独立硬判据**：连续 `NOFILL_STREAK_N` 轮「`planned>0` 但 `placed==0`（且不是"已到目标"的合法拒单）」⇒ 直接红并报 `rejected_codes` | 引擎每轮都在跑（C1/C2 绿）却**连续空窗超过历史最长**（11-08 基线：一年 n=74 段、按 4h 栅格点计，P95=34 / 最长 72）⇒ 要么 EXEC 被关、要么目标解析死住、要么调度器空转；后一条抓的是"信号堆住不下单" |
 | **C13 豁免登记有效性**（2026-11-13 加，DEF-20261113-05） | 逐条扫 `<state>/accepted_gaps.json`（**与当天有没有异常无关**）：`复核日` < 今天 ⇒ 红 / ≤7 天 ⇒ 黄 / `状态==open`、复核日读不懂、重复键 ⇒ 红；账本缺但 `reconcile.json` 在 ⇒ 红；两者都不在 ⇒ 不适用 | **用过期的登记当豁免**：异常消失后（delta 回到容差内）那条登记谁也看不见，而它背后的授权（如"先复核再续期到 2026-11-16"）其实已用完 ⇒ 差异再出现时只能靠放宽容差变绿（硬边界第③类） |
-| **C14 资金费同步**（2026-11-15 加，REQ-20261115-05） | `<state>/funding_sync_ok_at`（`tick.sync_funding` 每次成功后写的水位）：缺失 ⇒ 红 / 距现在 > 2h ⇒ 红 | 资金费**入账停摆**：`sync_funding` 原先只挂在 `tick.run_tick`，magic 模式从不调用 ⇒ 2026-11-06~11-15 停了 10 天、漏 13 笔 +0.7027 USDT，权益对账由恒差 +0.5598 翻成 −0.5403，**无人发现**。🔴 刻意不用 `max(funding.ts)`：空仓时没有流水，会把"空仓"误判成"停摆"（假红） |
+| **C14 资金费同步**（2026-11-15 加，REQ-20261115-05） | `<state>/funding_sync_ok_at`（`tick.sync_funding` 每次成功后写的水位）：缺失 ⇒ 红 / 距现在 > `max(2h, 2×策略周期+15min)` ⇒ 红（同步挂在 magic **慢路径**上，节奏 = 策略周期：4h 策略的正常节奏就是 4h 一次，写死 2h 会天天假红） | 资金费**入账停摆**：`sync_funding` 原先只挂在 `tick.run_tick`，magic 模式从不调用 ⇒ 2026-11-06~11-15 停了 10 天、漏 13 笔 +0.7027 USDT，权益对账由恒差 +0.5598 翻成 −0.5403，**无人发现**。🔴 刻意不用 `max(funding.ts)`：空仓时没有流水，会把"空仓"误判成"停摆"（假红） |
 
 退出码：`0` 全绿 / `1` 有红。`--json` 给 envelope。`--healthcheck` 给容器
 HEALTHCHECK / systemd 用的单行输出（rc 同义）—— 见 DEF-20261031-09 ③ 的驱动口径。
@@ -1333,15 +1333,49 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
                    f"rejected={r.get('rejected')}[{why}]、failed={r.get('failed')}）")
 
 
+def _interval_seconds(txt: object) -> int | None:
+    """把策略周期串（`15m` / `5m` / `240min` / `4h` / `1d`）解析成秒；读不懂 ⇒ `None`。"""
+    import re
+    m = re.fullmatch(r"\s*(\d+)\s*(min|m|h|d)\s*", str(txt or "").lower())
+    if not m:
+        return None
+    return int(m.group(1)) * {"min": 60, "m": 60, "h": 3600, "d": 86_400}[m.group(2)]
+
+
+def _funding_max_age_s(state_dir: Path, *, floor_s: float = 2 * 3600) -> tuple[float, str]:
+    """C14 的「停摆」上限 = `max(2h, 2×策略周期 + 15min)`。
+
+    🔴 **为什么不能写死 2 小时**（2026-11-15 自查发现的假红）：资金费同步挂在 magic 的
+       **慢路径**（新 bar 才跑），而慢路径的节奏 = **策略周期**（`magic_last_bar` 按
+       `spec["interval"]` 推进）。挂 4h / 1d 周期策略时，正常节奏本来就是 4h / 24h 一次
+       —— 写死 2h 会把"正常"判成"停摆"，容器天天 `unhealthy`（比不判还糟）。
+    周期从 `<state>/active_strategy.json` 的 `interval` 读（与引擎同一个指针）；
+    读不到/读不懂 ⇒ 退回 2h 下限（fail-closed：宁可早红，不静默）。
+    """
+    try:
+        doc = json.loads((Path(state_dir) / "active_strategy.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return floor_s, "2 小时（读不到活跃指针，用下限）"
+    iv = doc.get("interval") if isinstance(doc, dict) else None
+    sec = _interval_seconds(iv)
+    if sec is None:
+        return floor_s, f"2 小时（指针 interval={iv!r} 读不懂，用下限）"
+    need = 2 * sec + 900
+    if need <= floor_s:
+        return floor_s, f"2 小时（周期 {iv}）"
+    return float(need), f"{need / 3600:.2f} 小时（周期 {iv} × 2 + 15 分钟）"
+
+
 def _check_funding_sync(state_dir: Path, *, now_ms: int | None = None,
-                        max_age_s: float = 2 * 3600) -> tuple[bool, str]:
+                        max_age_s: float | None = None) -> tuple[bool, str]:
     """C14：资金费**入账在跑**（2026-11-15 加，REQ-20261115-05）。
 
     判据 = **同步水位** `<state>/funding_sync_ok_at`（毫秒 epoch，`tick.sync_funding`
     每次成功后写；`skipped`（今日已入账）也算成功 —— 判的是"**拉取动作**发生过"）。
 
     · 文件缺失 ⇒ 红（从未成功同步：要么引擎没跑，要么这条路径根本没接上）
-    · `now − 水位 > max_age_s`（默认 2h）⇒ 红（停摆）
+    · `now − 水位 > max_age_s` ⇒ 红（停摆）。`max_age_s=None` ⇒ 按活跃策略周期推导
+      （`max(2h, 2×周期+15min)`，见 `_funding_max_age_s`：4h 策略的正常节奏就是 4h 一次）
     · 否则绿，detail 报水位距今多久
 
     🔴 **为什么不用 `max(funding.ts)` 当判据**：没有持仓就没有资金费流水 ⇒ 用"最后一行时间"
@@ -1349,6 +1383,10 @@ def _check_funding_sync(state_dir: Path, *, now_ms: int | None = None,
     """
     p = Path(state_dir) / "funding_sync_ok_at"
     now = int(now_ms if now_ms is not None else time.time() * 1000)
+    if max_age_s is None:
+        max_age_s, limit_why = _funding_max_age_s(Path(state_dir))
+    else:
+        limit_why = f"{max_age_s / 3600:.2f} 小时（显式传入）"
     try:
         raw = p.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
@@ -1364,10 +1402,10 @@ def _check_funding_sync(state_dir: Path, *, now_ms: int | None = None,
     ts_iso = datetime.fromtimestamp(at / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if age_s > max_age_s:
         return False, (f"资金费同步**停摆**：水位 {ts_iso}，已 {age_s / 3600:.1f} 小时"
-                       f"（上限 {max_age_s / 3600:.0f} 小时）")
+                       f"（上限 {limit_why}）")
     if age_s < -300:                                   # 时钟回拨/水位写坏：宁可红，不许静默
         return False, f"水位 {ts_iso} 在未来 {-age_s:.0f}s（时钟回拨或文件被写坏）"
-    return True, f"水位 {ts_iso}（{age_s / 60:.1f} 分钟前，上限 {max_age_s / 3600:.0f} 小时）"
+    return True, f"水位 {ts_iso}（{age_s / 60:.1f} 分钟前，上限 {limit_why}）"
 
 
 def _check_bars_cache(state_dir: Path) -> tuple[bool, str]:

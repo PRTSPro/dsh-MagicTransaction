@@ -233,6 +233,30 @@ def test_c14_funding_sync():
         _check("M6e 空仓（没有资金费流水）也是绿 —— 水位与有没有流水无关（防假红）",
                ok is True and _funding_rows(st) == 0, f"{detail} / rows={_funding_rows(st)}")
 
+        # 🔴 2026-11-15 自查补（假红反证）：资金费同步挂在 magic **慢路径**上，节奏 = 策略周期。
+        #    挂 4h 策略时"每 4 小时同步一次"是**正常**的 ⇒ 写死 2h 上限会天天假红。
+        (st / "active_strategy.json").write_text(json.dumps({"interval": "4h"}), encoding="utf-8")
+        (st / T.FUNDING_OK_FILE).write_text(str(now - 3 * 3600 * 1000), encoding="utf-8")
+        ok, detail = SC._check_funding_sync(st, now_ms=now)          # noqa: SLF001
+        _check("M7a 4h 策略 + 水位 3 小时前 ⇒ **绿**（上限随周期推到 8.25h，防假红）",
+               ok is True and "8.25" in detail, detail)
+
+        (st / T.FUNDING_OK_FILE).write_text(str(now - 9 * 3600 * 1000), encoding="utf-8")
+        ok, detail = SC._check_funding_sync(st, now_ms=now)          # noqa: SLF001
+        _check("M7b 4h 策略 + 水位 9 小时前（> 8.25h）⇒ **红**（真停摆照样抓得住）",
+               ok is False and "停摆" in detail, detail)
+
+        (st / "active_strategy.json").write_text(json.dumps({"interval": "??"}), encoding="utf-8")
+        (st / T.FUNDING_OK_FILE).write_text(str(now - 3 * 3600 * 1000), encoding="utf-8")
+        ok, detail = SC._check_funding_sync(st, now_ms=now)          # noqa: SLF001
+        _check("M7c 指针 interval 读不懂 ⇒ 退回 2h 下限 ⇒ 3 小时前仍红（fail-closed）",
+               ok is False and "停摆" in detail, detail)
+
+        (st / "active_strategy.json").unlink()
+        (st / T.FUNDING_OK_FILE).write_text(str(now - 30 * 60 * 1000), encoding="utf-8")
+        ok, detail = SC._check_funding_sync(st, now_ms=now)          # noqa: SLF001
+        _check("M7d 没有指针（首次部署/指针还没写）⇒ 2h 下限，30 分钟前绿", ok is True, detail)
+
 
 def _funding_rows(st: Path) -> int:
     """该 state 目录里有没有台账（没有 = 空仓，`funding` 表 0 行）。"""
