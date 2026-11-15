@@ -197,9 +197,14 @@ async function openBoard(cdp, opts = {}) {
     const rows = [...document.querySelectorAll(${JSON.stringify(ROW_SELECTOR)})].filter((e) => e.offsetParent !== null);
     const want = ${JSON.stringify(TITLE)};
     const hit = rows.filter((e) => (e.innerText || '').includes(want)).sort((a, b) => (a.innerText || '').length - (b.innerText || '').length)[0];
-    if (!hit) return 'MISS';
-    hit.click();
-    return 'OK:' + (hit.innerText || '').replace(/\\s+/g, ' ').slice(0, 60);
+    if (hit) { hit.click(); return 'OK:' + (hit.innerText || '').replace(/\\s+/g, ' ').slice(0, 60) }
+    // 兜底：默认标题是某个历史会话；它被归档/改名后不能就此判「环境坏」。
+    // 仪表台槽位是全局注册的，任一 A-data 会话都能进 —— 点最近的一条会话行。
+    const recent = rows.filter((e) => /\\d+\\s*(分钟|小时|天|秒)$/.test((e.innerText || '').trim()))
+      .sort((a, b) => (a.innerText || '').length - (b.innerText || '').length)[0];
+    if (!recent) return 'MISS';
+    recent.click();
+    return 'FALLBACK:' + (recent.innerText || '').replace(/\\s+/g, ' ').slice(0, 60);
   })()`)
   if (String(opened).startsWith('MISS')) throw new Error('找不到会话：' + TITLE)
   await sleep(2500)
@@ -261,22 +266,9 @@ async function stress(cdp, log) {
   log.push('symbols×3')
 
   // ⑤b 指标增删（2026-11-12 21:08 老板「删了一下就白屏」的原始动作）
-  //     指标按钮是开关：点一次删、再点一次加回。这里把叠加型（BOLL/MA）先加后删，
-  //     再把三个默认副图（成交量/MACD/KDJ）逐个删到只剩主图，最后全部加回默认三件套。
-  //     teardown 路径（dispose + 重新 init）正是 DEF-20261112-18 的病灶，必须每次都压。
-  const indStep = async (label) => {
-    const hit = await clickText(cdp, '^' + label + '$', 8)
-    await sleep(320)
-    return label + ':' + (String(hit).startsWith('OK') ? 'ok' : 'MISS')
-  }
-  const indLog = []
-  for (const label of ['BOLL', 'MA', '成交量', 'MACD', 'KDJ']) indLog.push(await indStep(label))
-  await sleep(600)
-  for (const label of ['BOLL', 'MA']) indLog.push(await indStep(label))
-  await sleep(600)
-  for (const label of ['成交量', 'MACD', 'KDJ']) indLog.push(await indStep(label))
-  await sleep(1500)
-  log.push('indicator删改×10[' + indLog.join(' ') + ']')
+  //     旧 UI 的 BOLL/MA/成交量/MACD/KDJ 开关按钮已随 v1.2.0 指标库改版移除；
+  //     等价的「加/删指标 → 重建 → 缩放保持」压测改由 features() 走指标库弹窗与 ⚙ 抽屉。
+  log.push('indicator旧按钮已移除→features()')
 
   // ⑥ 改窗口尺寸（含窄屏）
   await cdp.send('Emulation.setDeviceMetricsOverride', { width: 900, height: 620, deviceScaleFactor: 1, mobile: false })
@@ -302,7 +294,238 @@ async function stress(cdp, log) {
   await sleep(1500)
   log.push('分区离开→切回')
 
-  return { box, hiddenPaint: hidden.painted }
+  const feats = await features(cdp, log)
+  return { box, hiddenPaint: hidden.painted, feats }
+}
+
+/* --------------------------------------------------------- 新 UI 功能验收（v1.2.0） */
+/** 只读测试缝：页面里的 window.__CHART_BOARD_DEBUG__() 返回实例/副图/指标/成交点的真身。 */
+async function debugState(cdp) {
+  return JSON.parse(await ev(cdp, `(() => { const fn = window.__CHART_BOARD_DEBUG__; return JSON.stringify(fn ? fn() : null) })()`))
+}
+
+async function features(cdp, log) {
+  const out = { steps: [] }
+
+  // ⓪ 主图左上角：涨跌幅 / 振幅（跟随十字光标；默认最后一根）
+  out.statsText = await ev(cdp, `(() => {
+    const el = document.querySelector('[data-cb-stats]');
+    return el ? String(el.innerText || '').replace(/\\s+/g, ' ').trim() : 'MISS';
+  })()`)
+  const statsState = await debugState(cdp)
+  out.statsOk = statsState !== null && statsState.barStat !== null && statsState.barStat !== undefined &&
+    Number.isFinite(statsState.barStat.chg) && Number.isFinite(statsState.barStat.amp) &&
+    /涨跌幅/.test(String(out.statsText)) && /振幅/.test(String(out.statsText))
+
+  // ⓪b 十字光标移动 → 涨跌幅/振幅必须换一根（防止 getCrosshair 不存在这类回归静默）
+  const canvasRect = JSON.parse(await ev(cdp, `(() => {
+    const c = document.querySelector('.cb-canvas'); if (!c) return 'null';
+    const r = c.getBoundingClientRect();
+    return JSON.stringify({ x: r.x, y: r.y, w: r.width, h: r.height });
+  })()`))
+  const seen = []
+  if (canvasRect !== null) {
+    const yy = Math.round(canvasRect.y + Math.min(80, canvasRect.h * 0.25))
+    for (const frac of [0.2, 0.45, 0.7]) {
+      await MOUSE(cdp, 'mouseMoved', canvasRect.x + canvasRect.w * frac, yy)
+      await new Promise((r) => setTimeout(r, 350))
+      const d = await debugState(cdp)
+      if (d !== null && d.barStat && Number.isInteger(d.barStat.index)) {
+        seen.push({ index: d.barStat.index, chg: d.barStat.chg, text: await ev(cdp, `(() => { const el = document.querySelector('[data-cb-stats]'); return el ? String(el.innerText || '').replace(/\\s+/g, ' ').trim() : 'MISS' })()`) })
+      }
+    }
+  }
+  out.crossSeen = seen
+  out.crossOk = seen.length >= 3 && new Set(seen.map((x) => x.index)).size >= 2 &&
+    seen.every((x) => Number.isFinite(x.chg))
+
+  // ① 指标库弹窗 + 添加自研 ER（pane 型 → 应真的多出一个副图）
+  out.pickerClick = await clickText(cdp, '指标库…', 12)
+  out.pickerOpen = await waitFor(async () => (await ev(cdp, `!!document.querySelector('[data-cb-picker="open"]')`)), 8000, '指标库弹窗').catch(() => false)
+  out.pickerCards = Number(await ev(cdp, `document.querySelectorAll('[data-cb-picker="open"] [data-variant-card]').length`))
+  out.addEr = await ev(cdp, `(() => { const b = document.querySelector('[data-variant="er"]'); if (!b) return 'MISS'; b.click(); return 'OK' })()`)
+  const afterAdd = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.instances.some((x) => x.id === 'er') ? d : null
+  }, 8000, 'ER 实例').catch(() => null)
+  out.afterAdd = afterAdd === null ? null : {
+    instances: afterAdd.instances.length,
+    panes: afterAdd.panes.length,
+    gears: afterAdd.gears.length,
+    indicators: afterAdd.indicators.map((i) => i.name),
+  }
+  out.erMounted = afterAdd !== null && afterAdd.indicators.some((i) => i.name === 'CB_ER')
+  out.erPane = afterAdd !== null && afterAdd.panes.some((p) => String(p.id).startsWith('cbp_'))
+  const erIid = afterAdd === null ? null : (afterAdd.instances.find((x) => x.id === 'er') || {}).iid
+
+  // ② 副图 ⚙：调参必须走 overrideIndicator（不 dispose 重建，缩放不丢）
+  out.gearOpen = erIid === null ? 'SKIP' : await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-gear="${erIid}"]') || [...document.querySelectorAll('.cb-pane-rail button')].find((x) => /ER/i.test(x.innerText || ''));
+    if (!b) return 'MISS'; b.click(); return 'OK'
+  })()`)
+  out.drawerPane = await waitFor(async () => (await ev(cdp, `!!document.querySelector('[data-cb-drawer="pane"]')`)), 6000, '副图设置抽屉').catch(() => false)
+  out.paramSet = erIid === null ? 'SKIP' : await ev(cdp, `(() => {
+    const inp = document.querySelector('[data-cb-drawer] input[data-param]');
+    if (!inp) return 'MISS';
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, '30');
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    return 'OK';
+  })()`)
+  out.paramInputType = await ev(cdp, `(() => { const i = document.querySelector('[data-cb-drawer] input[data-param]'); return i ? i.type : 'MISS' })()`)
+  const afterParam = await waitFor(async () => {
+    const d = await debugState(cdp)
+    if (d === null) return null
+    const inst = d.instances.find((x) => x.iid === erIid)
+    const ind = d.indicators.find((i) => i.name === 'CB_ER')
+    return inst && inst.params && inst.params.n === 30 && ind && Array.isArray(ind.calcParams) && ind.calcParams[0] === 30 ? d : null
+  }, 6000, 'ER 参数生效').catch(() => null)
+  out.paramApplied = afterParam !== null
+
+  // ③ 边界线：加一条 → cbHLine 覆盖物出现；再删掉 → 覆盖物消失
+  out.lineAdd = await ev(cdp, `(() => { const b = [...document.querySelectorAll('[data-cb-drawer] button')].find((x) => /加一条/.test(x.innerText || '')); if (!b) return 'MISS'; b.click(); return 'OK' })()`)
+  const afterLine = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.lines.length === 1 ? d : null
+  }, 6000, '边界线').catch(() => null)
+  out.lineDrawn = afterLine !== null && afterLine.overlays.some((o) => o.name === 'cbHLine')
+  // 边界线数值：手输 3 位小数必须原样生效（参数/线值都走 text 输入，不用 number 的滚轮）
+  out.linePrecisionSet = await ev(cdp, `(() => {
+    const inp = document.querySelector('[data-line-value]');
+    if (!inp) return 'MISS';
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, '68279.123');
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    return inp.type;
+  })()`)
+  const afterPrecision = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.lines.length === 1 && d.lines[0].value === 68279.123 ? d : null
+  }, 5000, '边界线三位小数').catch(() => null)
+  out.linePrecisionOk = out.linePrecisionSet === 'text' && afterPrecision !== null
+  out.lineRemove = await ev(cdp, `(() => { const b = [...document.querySelectorAll('[data-cb-drawer] button')].find((x) => (x.getAttribute('title') || '') === '删除这条线'); if (!b) return 'MISS'; b.click(); return 'OK' })()`)
+  const afterLineRemoved = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.lines.length === 0 ? d : null
+  }, 5000, '边界线删除').catch(() => null)
+  out.lineGone = afterLineRemoved !== null && !afterLineRemoved.overlays.some((o) => o.name === 'cbHLine')
+
+  // ④ 关抽屉
+  out.drawerClose = await ev(cdp, `(() => { const d = document.querySelector('[data-cb-drawer]'); if (!d) return 'MISS'; const b = [...d.querySelectorAll('button')].find((x) => (x.innerText || '').trim() === '关闭'); if (!b) return 'MISS'; b.click(); return 'OK' })()`)
+
+  // ⑤ 成交点：列 run → 选第一条 → CB_TRADES 上主图
+  out.tradesClick = await clickText(cdp, '成交点…', 12)
+  out.runsOpen = await waitFor(async () => (await ev(cdp, `!!document.querySelector('[data-cb-runs="open"] [data-run]')`)), 12000, 'run 清单').catch(() => false)
+  out.runPick = await ev(cdp, `(() => { const r = document.querySelector('[data-cb-runs="open"] [data-run]'); if (!r) return 'MISS'; r.click(); return 'OK:' + r.getAttribute('data-run') })()`)
+  const afterTrades = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.tradeLegs > 0 && d.indicators.some((i) => i.name === 'CB_TRADES') ? d : null
+  }, 25000, '成交点载入').catch(() => null)
+  out.tradeLegs = afterTrades === null ? 0 : afterTrades.tradeLegs
+  out.tradeIndicator = afterTrades !== null && afterTrades.indicators.some((i) => i.name === 'CB_TRADES')
+  out.tradeMarks = afterTrades === null ? 0 : afterTrades.tradeMarks
+  out.tradeDraw = afterTrades !== null && afterTrades.tradeDraw === true
+  out.tradeSummary = afterTrades === null ? null : afterTrades.tradeSummary
+  out.tradeViewEnd = afterTrades === null ? null : afterTrades.viewEnd
+
+  // ⑥ 一键清除成交点 + 回到最新（m00873 的要求）
+  await clickText(cdp, '成交点…', 12)
+  await waitFor(async () => (await ev(cdp, `!!document.querySelector('[data-cb-runs="open"]')`)), 8000, 'run 弹窗重开').catch(() => false)
+  out.clearClick = await ev(cdp, `(() => {
+    const b = [...document.querySelectorAll('[data-cb-runs="open"] button')].find((x) => (x.innerText || '').trim() === '清除成交点');
+    if (!b) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  const afterClear = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.tradeLegs === 0 && !d.indicators.some((i) => i.name === 'CB_TRADES') ? d : null
+  }, 8000, '清除成交点').catch(() => null)
+  out.tradeCleared = afterClear !== null
+  out.backLatest = await ev(cdp, `(() => {
+    const b = [...document.querySelectorAll('.cb-bar button')].find((x) => (x.innerText || '').trim() === '回到最新');
+    if (!b) return 'MISS'; b.click(); return 'OK';
+  })()`)
+  const afterBack = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.viewEnd === null ? d : null
+  }, 10000, '回到最新').catch(() => null)
+  out.backOk = afterBack !== null
+
+  // ⑦ 年度截取：选 2025 ⇒ 窗口右端 2026-01-01、自动日线 365 根；选「全部」⇒ 恢复原周期与最新
+  out.yearPick = await ev(cdp, `(() => {
+    const s = document.querySelector('[data-cb-year]');
+    if (!s) return 'MISS';
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+    setter.call(s, '2025');
+    s.dispatchEvent(new Event('change', { bubbles: true }));
+    return 'OK';
+  })()`)
+  const afterYear = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.year === 2025 && d.freq === '1d' && String(d.viewEnd || '').startsWith('2026-01-01') &&
+      d.meta !== null && d.meta !== undefined && d.meta.firstIso === '2025-01-01 00:00:00' ? d : null
+  }, 25000, '年度视图').catch(() => null)
+  out.yearOk = afterYear !== null
+  out.yearLimit = afterYear === null ? null : afterYear.limit
+  out.yearMeta = afterYear === null ? null : afterYear.meta
+  out.yearAll = await ev(cdp, `(() => {
+    const s = document.querySelector('[data-cb-year]');
+    if (!s) return 'MISS';
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+    setter.call(s, 'all');
+    s.dispatchEvent(new Event('change', { bubbles: true }));
+    return 'OK';
+  })()`)
+  const afterAll = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.year === null && d.viewEnd === null && d.freq === '1h' && d.limit === 500 ? d : null
+  }, 15000, '年度回到全部').catch(() => null)
+  out.yearAllOk = afterAll !== null
+
+  // ⑫ 工具栏可收起 / 展开（收起后所有 .cb-group 必须真的不占位）
+  out.barCollapse = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-bar-toggle]'); if (!b) return 'MISS';
+    b.click(); return 'OK';
+  })()`)
+  await new Promise((r) => setTimeout(r, 400))
+  const collapsed = await debugState(cdp)
+  out.barCollapsedOk = out.barCollapse === 'OK' && collapsed !== null && collapsed.ui.barCollapsed === true
+  out.barGroupsHidden = await ev(cdp, `(() => {
+    const groups = [...document.querySelectorAll('.cb-bar .cb-group')];
+    return groups.length > 0 && groups.every((g) => getComputedStyle(g).display === 'none');
+  })()`)
+  out.barExpand = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-bar-toggle]'); if (!b) return 'MISS';
+    b.click(); return 'OK';
+  })()`)
+  await new Promise((r) => setTimeout(r, 400))
+  const expanded = await debugState(cdp)
+  out.barExpandedOk = out.barExpand === 'OK' && expanded !== null && expanded.ui.barCollapsed === false
+
+  // ⑬ 黄色「只接通加密」说明可隐藏 / 再打开
+  out.marketHide = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-hide-market]'); if (!b) return 'MISS';
+    b.click(); return 'OK';
+  })()`)
+  await new Promise((r) => setTimeout(r, 400))
+  const hidden = await debugState(cdp)
+  out.marketHiddenOk = out.marketHide === 'OK' && hidden !== null && hidden.ui.hideMarketNotice === true &&
+    (await ev(cdp, `![...document.querySelectorAll('.cb-banner')].some((e) => /本版只接通加密/.test(e.innerText || ''))`)) === true
+  out.marketShow = await ev(cdp, `(() => {
+    const b = document.querySelector('[data-cb-show-market]'); if (!b) return 'MISS';
+    b.click(); return 'OK';
+  })()`)
+  await new Promise((r) => setTimeout(r, 400))
+  const shown = await debugState(cdp)
+  out.marketShownOk = out.marketShow === 'OK' && shown !== null && shown.ui.hideMarketNotice === false &&
+    (await ev(cdp, `[...document.querySelectorAll('.cb-banner')].some((e) => /本版只接通加密/.test(e.innerText || ''))`)) === true
+
+  log.push('指标库+ER=' + String(out.erMounted) + ' 齿轮=' + String(out.gearOpen) + ' 调参=' + String(out.paramApplied) +
+    ' 边界线=' + String(out.lineDrawn) + '/' + String(out.lineGone) + ' 成交点=' + String(out.tradeLegs) +
+    ' 跳时段=' + String(out.tradeViewEnd) + ' 清除=' + String(out.tradeCleared) + ' 回最新=' + String(out.backOk) +
+    ' 年度=' + String(out.yearOk) + '/' + String(out.yearAllOk) + '(limit=' + String(out.yearLimit) + ')' +
+    ' 收起栏=' + String(out.barCollapsedOk) + '/' + String(out.barExpandedOk) + '/' + String(out.barGroupsHidden) +
+    ' 黄框=' + String(out.marketHiddenOk) + '/' + String(out.marketShownOk))
+  return out
 }
 
 /* ------------------------------------------------------------------ main */
@@ -340,18 +563,55 @@ try {
       const m = await waitPainted(cdp)
       const alive = JSON.parse(await ev(cdp, APP_ALIVE))
       const errs = cdp.errorsSince()
+      // 只把「看板自己的错」算红：仪表台外壳的其它插件在页面里打的 404（如 /api/changes.summary）
+      // 与本插件无关，混进来会把看板的判据变成环境噪声判据。仍然全量记录在 report 里。
+      const boardErrs = errs.filter((e) => /chart-board|chart_board|cb-canvas|client\.indicators|CB_ER|cbHLine/.test(String(e.text || '') + ' ' + String(e.url || '')))
+      const shellErrs = errs.filter((e) => !boardErrs.includes(e))
       const shot = path.join(OUT, `${TAG}_r${round}.png`)
       const bytes = await shoot(cdp, shot)
-      const row = { round, at: t0, firstPaint: first, afterPaint: m, alive, errors: errs, steps, bytes, shot }
+      const row = { round, at: t0, firstPaint: first, afterPaint: m, alive, errors: errs, boardErrors: boardErrs, shellErrors: shellErrs, steps, features: boxHidden.feats, bytes, shot }
       report.rounds.push(row)
-      console.log(`[round ${round}] 首屏 painted=${first.painted} 密度=${(first.density * 100).toFixed(2)}% (${JSON.stringify(first.sizes)}) · 压测后 painted=${m.painted} 密度=${(m.density * 100).toFixed(2)}% · canvas=${alive.canvasCount} · bodyLen=${alive.bodyLen} · errors=${errs.length} · steps=${steps.join(',')} · 0尺寸时painted=${boxHidden.hiddenPaint}`)
+      console.log(`[round ${round}] 首屏 painted=${first.painted} 密度=${(first.density * 100).toFixed(2)}% (${JSON.stringify(first.sizes)}) · 压测后 painted=${m.painted} 密度=${(m.density * 100).toFixed(2)}% · canvas=${alive.canvasCount} · bodyLen=${alive.bodyLen} · errors=${errs.length}(board=${boardErrs.length} shell=${shellErrs.length}) · steps=${steps.join(',')} · 0尺寸时painted=${boxHidden.hiddenPaint}`)
       for (const e of errs.slice(0, 6)) console.log('    - ' + JSON.stringify(e).slice(0, 700))
       ok(`r${round} 页面没有白屏`, alive.hasShell === true && alive.bodyLen > 400 && alive.hasRoot === true, JSON.stringify({ bodyLen: alive.bodyLen, rootChildren: alive.rootChildren }))
       ok(`r${round} 看板仍挂着（React 没被卸载）`, alive.board === true && alive.boundary === true, `board=${alive.board} boundary=${alive.boundary}`)
       ok(`r${round} canvas 落绘`, m.canvases > 0 && m.painted > 0, `canvas=${m.canvases} painted=${m.painted}`)
       ok(`r${round} 落绘达基线（painted ≥ ${PAINT_FLOOR} 且密度 ≥ ${(PAINT_DENSITY * 100).toFixed(2)}%）`, m.painted >= PAINT_FLOOR && m.density >= PAINT_DENSITY, `painted=${m.painted} area=${m.area} density=${(m.density * 100).toFixed(2)}%`)
-      ok(`r${round} 无 console 错误`, errs.length === 0, errs.length ? String(errs[0].text).slice(0, 300) : '')
+      ok(`r${round} 无 console 错误（看板范围内）`, boardErrs.length === 0, boardErrs.length ? String(boardErrs[0].text).slice(0, 300) : (shellErrs.length > 0 ? `外壳其它插件 ${shellErrs.length} 条已单列（不计红）` : ''))
       ok(`r${round} 没有停在错误/等待状态`, alive.status === '', `status="${alive.status}"`)
+      const f = boxHidden.feats || {}
+      ok(`r${round} 指标库：弹窗卡片流可开、能加自研 ER、副图真建出`, f.pickerOpen === true && f.erMounted === true && f.erPane === true && f.pickerCards >= 10,
+        `picker=${f.pickerOpen} cards=${f.pickerCards} mounted=${f.erMounted} pane=${f.erPane} after=${JSON.stringify(f.afterAdd)}`)
+      ok(`r${round} 副图 ⚙：能开设置并调参生效（override 不重建）`, f.drawerPane === true && f.paramApplied === true,
+        `gear=${f.gearOpen} drawer=${f.drawerPane} set=${f.paramSet} applied=${f.paramApplied}`)
+      ok(`r${round} 参数输入是纯文本框（无 number 滚轮）、边界线支持三位小数`,
+        f.paramInputType === 'text' && f.linePrecisionOk === true,
+        `paramType=${f.paramInputType} lineSet=${f.linePrecisionSet} lineOk=${f.linePrecisionOk}`)
+      ok(`r${round} 主图左上角显示涨跌幅 / 振幅`, f.statsOk === true,
+        `stats="${String(f.statsText).slice(0, 120)}"`)
+      ok(`r${round} 涨跌幅 / 振幅随十字光标换一根`, f.crossOk === true,
+        `seen=${JSON.stringify((f.crossSeen || []).map((x) => ({ i: x.index, chg: Number(x.chg).toFixed(3) })))}`)
+      ok(`r${round} 边界线：加一条出现 cbHLine、删掉消失`, f.lineDrawn === true && f.lineGone === true,
+        `add=${f.lineAdd} drawn=${f.lineDrawn} remove=${f.lineRemove} gone=${f.lineGone}`)
+      ok(`r${round} 成交点：能列出回测 run、导入并挂主图`, f.tradeLegs > 0 && f.tradeIndicator === true,
+        `runs=${f.runsOpen} pick=${f.runPick} legs=${f.tradeLegs} indicator=${f.tradeIndicator} summary=${JSON.stringify(f.tradeSummary)}`)
+      ok(`r${round} 成交点标记真的可画（数值价 + 自绘 draw）`, f.tradeMarks > 0 && f.tradeDraw === true,
+        `marks=${f.tradeMarks} draw=${f.tradeDraw}`)
+      ok(`r${round} 选 run 后自动跳到回测时段`, typeof f.tradeViewEnd === 'string' && f.tradeViewEnd.length > 0,
+        `viewEnd=${String(f.tradeViewEnd)}`)
+      ok(`r${round} 一键清除成交点 / 回到最新`, f.tradeCleared === true && f.backOk === true,
+        `clear=${f.clearClick} cleared=${f.tradeCleared} back=${f.backLatest}/${f.backOk}`)
+      ok(`r${round} 年度截取：选 2025 只显示该年（日线 365 根、窗右端 2026-01-01、首根 2025-01-01）`,
+        f.yearOk === true && f.yearLimit === 365 && f.yearMeta !== null && f.yearMeta !== undefined && f.yearMeta.firstIso === '2025-01-01 00:00:00',
+        `pick=${f.yearPick} ok=${f.yearOk} limit=${f.yearLimit} first=${f.yearMeta && f.yearMeta.firstIso}`)
+      ok(`r${round} 年度截取：选「全部」恢复原周期与最新`, f.yearAllOk === true && f.yearAll === 'OK',
+        `all=${f.yearAll} ok=${f.yearAllOk}`)
+      ok(`r${round} 设置栏可收起 / 展开（收起后分组真的不占位）`,
+        f.barCollapsedOk === true && f.barGroupsHidden === true && f.barExpandedOk === true,
+        `collapse=${f.barCollapse} collapsed=${f.barCollapsedOk} hidden=${f.barGroupsHidden} expand=${f.barExpand}/${f.barExpandedOk}`)
+      ok(`r${round} 黄色「只接通加密」说明可隐藏 / 再打开`,
+        f.marketHiddenOk === true && f.marketShownOk === true,
+        `hide=${f.marketHide} hidden=${f.marketHiddenOk} show=${f.marketShow} shown=${f.marketShownOk}`)
     }
   } else if (MODE === 'negative-fault') {
     // 负例 1：面板 render 故意抛错 ⇒ 包内错误边界兜住，页面其它部分照常

@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-chart-board",
-  "version": "1.0.0",
+  "version": "1.2.5",
   "private": true,
   "type": "module",
-  "description": "A-data K 线看板 Host 半：/chart-board/api/kline 把 md_tools crypto query 的 CSV 适配成 KLineChart 数据契约（LRU 缓存 + fail-closed + 令牌/同源栅栏）",
+  "description": "A-data K 线看板 Host 半：/chart-board/api/{kline,indicators,runs,trades} —— K 线取数 + 指标库指纹 + 回测成交点（LRU 缓存 + fail-closed + 令牌/同源栅栏）",
   "main": "index.js",
   "exports": {
     ".": "./index.js"
@@ -13,7 +13,9 @@
     "engine.js",
     "cordis.patch.yml",
     "data/symbols.json",
-    "tools/gen-symbols.py",
+    "ui/**",
+    "indicators/**",
+    "tools/**",
     "README.md",
     "THIRD-PARTY-NOTICES.md",
     "LICENSE-klinecharts.txt"

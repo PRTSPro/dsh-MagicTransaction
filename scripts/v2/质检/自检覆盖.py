@@ -85,6 +85,8 @@ UNCONDITIONAL: dict[str, str] = {
     "lake视图路径.py": "self_test() 在 main 里无条件调用（L202 `errs = self_test()`）",
     "备份体检.py": "self_test() 在主路径无条件调用（2026-10-30 复核：`st = self_test(verbose=not a.json)` "
                  "在 argparse 之后**无条件**执行；旧注释『仅 --json 时跳过』已过时）",
+    "看板指标库.py": "evaluate() 在默认路径调用 _self_test（L205-206），main 传 self_test=not --no-self-test"
+                 "（L224）；门禁「看板指标库」域不带旗标 ⇒ 每次判据都先跑三红一绿自证",
 }
 
 

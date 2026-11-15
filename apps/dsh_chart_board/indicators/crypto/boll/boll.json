@@ -1,0 +1,17 @@
+{
+  "id": "boll",
+  "family": "boll",
+  "familyLabel": "布林带",
+  "label": "BOLL 20/2",
+  "market": "crypto",
+  "kind": "overlay",
+  "engine": "kc",
+  "kcName": "BOLL",
+  "kcParams": ["n", "k"],
+  "order": 52,
+  "description": "布林带：中轨 MA20，上下轨 ±2 倍总体标准差。",
+  "params": [
+    { "key": "n", "label": "中轨窗口", "type": "int", "default": 20, "min": 2, "max": 500, "step": 1 },
+    { "key": "k", "label": "标准差倍数", "type": "float", "default": 2, "min": 0.1, "max": 10, "step": 0.1 }
+  ]
+}

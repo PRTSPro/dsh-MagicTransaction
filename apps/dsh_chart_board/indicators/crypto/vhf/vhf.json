@@ -1,0 +1,24 @@
+{
+  "id": "vhf",
+  "family": "vhf",
+  "familyLabel": "VHF 趋势强度",
+  "label": "VHF 20",
+  "market": "crypto",
+  "kind": "pane",
+  "engine": "cb",
+  "order": 20,
+  "precision": 4,
+  "description": "垂直水平过滤：a×(前 P 高收盘均值 − 前 P 低收盘均值) / Σ|Δclose|；高=趋势干净，低=震荡。",
+  "params": [
+    { "key": "n", "label": "窗口 N", "type": "int", "default": 20, "min": 2, "max": 500, "step": 1 },
+    { "key": "a", "label": "幅度系数 a", "type": "float", "default": 1.0, "min": 0.01, "max": 10, "step": 0.01 },
+    { "key": "p", "label": "极值根数 P", "type": "int", "default": 1, "min": 1, "max": 20, "step": 1 }
+  ],
+  "figures": [
+    { "key": "vhf", "title": "VHF: ", "type": "line", "color": "#ffb454" }
+  ],
+  "lines": [
+    { "value": 0.3, "label": "vhf_min 0.3", "color": "#666666", "dashed": true }
+  ],
+  "calc": "vhf.calc.mjs"
+}

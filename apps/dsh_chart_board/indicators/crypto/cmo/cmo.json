@@ -1,0 +1,23 @@
+{
+  "id": "cmo",
+  "family": "cmo",
+  "familyLabel": "CMO 钱德动量",
+  "label": "CMO 7",
+  "market": "crypto",
+  "kind": "pane",
+  "engine": "cb",
+  "order": 10,
+  "precision": 2,
+  "description": "钱德动量振荡器：100×(bC[j]−bC[j−N]) / Σ|ΔbC|，M 根重采样后计算；>0 多头动量、<0 空头动量。",
+  "params": [
+    { "key": "n", "label": "回看桶数 N", "type": "int", "default": 7, "min": 2, "max": 200, "step": 1 },
+    { "key": "m", "label": "重采样桶宽 M（根）", "type": "int", "default": 1, "min": 1, "max": 288, "step": 1 }
+  ],
+  "figures": [
+    { "key": "cmo", "title": "CMO: ", "type": "line", "color": "#4c9aff" }
+  ],
+  "lines": [
+    { "value": 0, "label": "零轴", "color": "#666666", "dashed": true }
+  ],
+  "calc": "cmo.calc.mjs"
+}

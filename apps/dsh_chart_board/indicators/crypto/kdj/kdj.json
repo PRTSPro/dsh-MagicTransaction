@@ -1,0 +1,18 @@
+{
+  "id": "kdj",
+  "family": "kdj",
+  "familyLabel": "KDJ",
+  "label": "KDJ 9/3/3",
+  "market": "crypto",
+  "kind": "pane",
+  "engine": "kc",
+  "kcName": "KDJ",
+  "kcParams": ["n", "m1", "m2"],
+  "order": 61,
+  "description": "随机指标 K/D/J，窗口 9、平滑 3/3；J=3K−2D。",
+  "params": [
+    { "key": "n", "label": "RSV 窗口", "type": "int", "default": 9, "min": 2, "max": 200, "step": 1 },
+    { "key": "m1", "label": "K 平滑", "type": "int", "default": 3, "min": 1, "max": 50, "step": 1 },
+    { "key": "m2", "label": "D 平滑", "type": "int", "default": 3, "min": 1, "max": 50, "step": 1 }
+  ]
+}

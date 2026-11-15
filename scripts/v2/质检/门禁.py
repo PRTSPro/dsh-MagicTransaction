@@ -608,6 +608,22 @@ GATES = [
      "（含跨包 require.async）判 Cordis 插件形态（function 或 object+apply 函数）；红时点名包/文件/"
      "形态/与真实加载器同源的报错语义；**Node 缺失 / 工具缺失 / 0 包扫描面 fail-closed**；"
      "工具内 7+3 例夹具与内置临时树自证恒跑（离线，实测 ~0.6s）", True),
+    # 🔴 2026-11-14 新增：**看板指标库** —— K 线看板 v1.2.0 把散落 HTML 的指标固化进
+    #    `apps\dsh_chart_board\indicators\`，再编译成 `ui\client.indicators.js`。这条链的
+    #    三个腐烂点全是静默的（改了库没重建 / schema 与 help 漂移 / 算法退化），页面只会
+    #    "指标没出来"，不会报错。本域 = 门禁接线（只调用两个已交付工具，口径不复制）：
+    #      · `build-indicator-chunk.mjs --check`：schema + 参数可调 + 族/市场 README 覆盖
+    #        + **chunk sourceHash 与源码不一致即红**（过期就是页面在跑旧算法）；
+    #      · `selftest-indicators-lib.mjs`：chunk 可执行 + meta 齐全 + 4 个 cb 指标与朴素
+    #        oracle 逐点对拍（≤1e-9）+ er/er_signed 绝对值恒等。
+    #    fail-closed：Node 缺失 / 工具起不来 / 超时 / 结论行缺失 / 库为空 ⇒ 一律判红；
+    #    适配层**每次**在临时副本上自证三种红（删 chunk / 参数越界 / README 漏 id）与一种绿，
+    #    否则"绿"只是接线断了之后的假绿。
+    ("看板指标库", [str(ROOT / "scripts" / "v2" / "质检" / "看板指标库.py")],
+     str(ROOT / "scripts" / "v2" / "质检"),
+     "仪表台 K 线看板加密指标库：json schema/参数可调/README 覆盖 + chunk 过期判红"
+     " + cb 指标逐点对拍（≤1e-9）；Node/工具/结论缺失与库空 fail-closed；"
+     "临时副本自证 3 红 1 绿（删 chunk / 参数越界 / README 漏 id）", True),
     # 2026-10-10 新增（第 21 域）：**因子组合层** —— 组合层能力全是可静默回退的（旗标消失/列丢失/
     # 尾部剔除不生效/中性化没真正交），其它域一个都不会红；本域含正反例（K1~K5）。
     ("因子组合层", [str(ROOT / "scripts" / "v2" / "质检" / "因子组合层.py")],
@@ -1768,6 +1784,10 @@ DOMAIN_CLASS: dict[str, str] = {
     #    不判"仓库自身合不合规"；而 0.6s 的代价对 `--dev` 无感（不设"code 档要慢"的暗示，
     #    只因语义归位 —— 若哪天它涨到 8s 级，档位不变、仍属 code）。
     "客户端插件形态": "code",
+    # 🔴 2026-11-14 新增（第 83 域）：**看板指标库** —— 它**真跑两个 Node 工具**（构建校验 +
+    #    指标实现自检），并在临时副本上自证 3 红 1 绿 ⇒ 与「客户端插件形态」同语义，归 code。
+    #    实测 ~1.6s（含自证），`--dev`/`--affect`/`--only` 覆盖，`--sec` 不跑。
+    "看板指标库": "code",
     # ── data（21）
     "数据层质检 T1~T10": "data", "待处理日全集": "data", "池库体检": "data", "加密域质检": "data", "加密重建对拍": "data",
     "加密事实层": "data",
@@ -1996,7 +2016,13 @@ DOMAIN_INPUTS: dict = {
     #      它没有判据语义，所以不该塞进任何一个判据域去假装"复核过了"）。
     #    · `加密域数据源与完整性.md` = 加密域源协议 + **§29 策略侧定仓口径** 的正本 ⇒ 另见 `策略契约` 行。
     "文本完整性": ["apps/dsh_adata_console", "报告/仪表台",
-                ".agents/docs/域演进与审查记录.md", ".agents/docs/加密域数据源与完整性.md"],
+                ".agents/docs/域演进与审查记录.md", ".agents/docs/加密域数据源与完整性.md",
+                # 🔴 2026-11-14（看板 v1.2.0 收尾）：**总纲 / 高频任务配方**此前没有输入面 ⇒
+                #    `--affect .agents/docs/投资系统总纲.md` / `高频任务配方.md` 直接 fail-closed（rc=4）。
+                #    两份都是跨域总纲/配方，不归任何单一判据；但「文本完整性」真的逐字扫它们
+                #    （SCAN_EXT 含 .md：编码 / 控制字符 / 行尾族）⇒ 登记到本域，与
+                #    域演进与审查记录.md 同形。⚠️ 变严（多跑一个秒级静态域），不改任何判据。
+                ".agents/docs/投资系统总纲.md", ".agents/docs/高频任务配方.md"],
     "仓根洁净度": ["apps/dsh_adata_console"],
     "策略层测试": ["apps/strategy", "apps/strategy_rs/src", "crates"],
     # 🔴 2026-11-03（判据变严，Lead 授权）：**新增源码文件写死盘符在 `--affect` 档完全看不见** ——
@@ -2014,6 +2040,17 @@ DOMAIN_INPUTS: dict = {
     #    登记后：改 apps 下任何文件都会重跑本域（实测 0.6s，对 `--affect` 无感）。
     #    ⚠️ 这是**变严**（多跑一个秒级域），不放宽任何判据。
     "客户端插件形态": ["apps"],
+    # 🔴 2026-11-14（看板 v1.2.0）：**指标库自身没有输入面** —— 实测改
+    #    `apps/dsh_chart_board/indicators/crypto/er/er.json` 时 `--dry-run --affect` 只命中
+    #    「跨盘一致性 + 客户端插件形态」两个域，**不跑「看板指标库」** ⇒ 改了库不重建 chunk、
+    #    参数越界、README 漏 id 全都静默（页面只是"指标没出来"）。输入面必须同宽于
+    #    构建器的读取面：指示库树 + 构建器 + hash 库 + 生成物 + 库自检。
+    #    ⚠️ 变严（多跑一个 ~0.7s 域），不改任何判据。
+    "看板指标库": ["apps/dsh_chart_board/indicators",
+                "apps/dsh_chart_board/tools/build-indicator-chunk.mjs",
+                "apps/dsh_chart_board/tools/lib/library-hash.mjs",
+                "apps/dsh_chart_board/tools/selftest-indicators-lib.mjs",
+                "apps/dsh_chart_board/ui/client.indicators.js"],
     # 🔴 2026-11-01：`.agents/docs/策略层契约.md` 是「策略契约」域的**口径正本**，此前没登记输入面
     #    ⇒ `--affect` 改它直接 rc=4（fail-closed 拒绝，不猜）。现场：本晚在 §10 落「分配资金/场口口径」
     #    （老板 2026-10-31 令）却跑不到该域 —— 与 2026-10-31 给「复盘域」补登记同一形态的病。

@@ -1,0 +1,26 @@
+{
+  "id": "new2",
+  "family": "new2",
+  "familyLabel": "NEW2 复合信号",
+  "label": "NEW2（4/16/21/42）",
+  "market": "crypto",
+  "kind": "pane",
+  "engine": "cb",
+  "order": 40,
+  "precision": 4,
+  "description": "|net21| × 有向 ER42 × 2^((σ4−σ16)×100)：方向由 ER 定，波动压缩时放大。",
+  "params": [
+    { "key": "short", "label": "短波动窗口", "type": "int", "default": 4, "min": 2, "max": 60, "step": 1 },
+    { "key": "long", "label": "长波动窗口", "type": "int", "default": 16, "min": 3, "max": 240, "step": 1 },
+    { "key": "net", "label": "净涨跌根数", "type": "int", "default": 21, "min": 2, "max": 500, "step": 1 },
+    { "key": "er", "label": "有向 ER 窗口", "type": "int", "default": 42, "min": 2, "max": 1000, "step": 1 },
+    { "key": "scale", "label": "倍数缩放", "type": "float", "default": 100, "min": 1, "max": 1000, "step": 1 }
+  ],
+  "figures": [
+    { "key": "new2", "title": "NEW2: ", "type": "line", "color": "#ffd166" }
+  ],
+  "lines": [
+    { "value": 0, "label": "零轴", "color": "#666666", "dashed": true }
+  ],
+  "calc": "new2.calc.mjs"
+}

@@ -1,0 +1,18 @@
+{
+  "id": "macd",
+  "family": "macd",
+  "familyLabel": "MACD",
+  "label": "MACD 12/26/9",
+  "market": "crypto",
+  "kind": "pane",
+  "engine": "kc",
+  "kcName": "MACD",
+  "kcParams": ["fast", "slow", "signal"],
+  "order": 60,
+  "description": "DIF/DEA/柱：EMA(12)−EMA(26)，DEA=EMA(DIF,9)。",
+  "params": [
+    { "key": "fast", "label": "快线", "type": "int", "default": 12, "min": 1, "max": 200, "step": 1 },
+    { "key": "slow", "label": "慢线", "type": "int", "default": 26, "min": 2, "max": 400, "step": 1 },
+    { "key": "signal", "label": "DEA", "type": "int", "default": 9, "min": 1, "max": 200, "step": 1 }
+  ]
+}

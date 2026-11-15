@@ -1,0 +1,18 @@
+{
+  "id": "ma",
+  "family": "ma",
+  "familyLabel": "均线 MA/EMA",
+  "label": "MA 5/10/20",
+  "market": "crypto",
+  "kind": "overlay",
+  "engine": "kc",
+  "kcName": "MA",
+  "kcParams": ["p1", "p2", "p3"],
+  "order": 50,
+  "description": "简单移动平均，默认 5/10/20，叠加主图。",
+  "params": [
+    { "key": "p1", "label": "MA1", "type": "int", "default": 5, "min": 1, "max": 500, "step": 1 },
+    { "key": "p2", "label": "MA2", "type": "int", "default": 10, "min": 1, "max": 500, "step": 1 },
+    { "key": "p3", "label": "MA3", "type": "int", "default": 20, "min": 1, "max": 500, "step": 1 }
+  ]
+}

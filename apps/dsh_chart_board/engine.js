@@ -24,12 +24,13 @@
  * fail-closed：CLI 非 0 / 超时 / CSV 列数不符 / 解析失败 ⇒ 返回 `ok:false` + 错误码，
  * **绝不返回半截数据或填 0 冒充**。窗口内确实没有数据 ⇒ `ok:true, bars:[]` + `emptyReason`。
  */
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { hashLibrary } from './tools/lib/library-hash.mjs'
 
 /* ------------------------------------------------------------------ 常量 */
 
@@ -44,6 +45,14 @@ const LAG_ALLOWANCE_MS = 48 * 3600 * 1000
 const MAX_CSV_LINE_BYTES = 4096
 /** 日志文件保留上限（字节）；超出后截断重写（本插件日志只用于排障）。 */
 const MAX_LOG_BYTES = 512 * 1024
+/** run.json 读取上限（正常 <20 KB；防畸形文件把内存吃满）。 */
+const MAX_RUN_JSON_BYTES = 256 * 1024
+/** trades.json 读取上限（实测 17,794 腿 ≈ 4.5 MB；32 MB 足够覆盖大样本）。 */
+const MAX_TRADES_BYTES = 32 * 1024 * 1024
+/** 单次列出的回测 run 上限（按 created_at 倒序截断）。 */
+const MAX_RUNS = 200
+/** 回测目录名只允许这些字符（防路径穿越；报告目录全是 ASCII 名字）。 */
+const RUN_SEGMENT_RE = /^[A-Za-z0-9._-]{1,120}$/
 
 /* -------------------------------------------------------------- 频率表 */
 
@@ -156,6 +165,23 @@ function readJsonUtf8(file) {
   return JSON.parse(raw)
 }
 
+/**
+ * 有界读 JSON：返回 `{ok,value,size,mtime}` 或 `{ok:false,code,message}`。
+ * 回测产物属于**用户目录**，不外抛异常（一个坏文件不能让整个接口 500）。
+ */
+function readJsonBounded(file, maxBytes) {
+  const st = statSync(file, { throwIfNoEntry: false })
+  if (st === undefined || !st.isFile()) return { ok: false, code: 'missing', message: `文件不存在：${file}` }
+  if (st.size > maxBytes) {
+    return { ok: false, code: 'too_large', message: `文件 ${st.size} 字节，超过上限 ${maxBytes}：${file}` }
+  }
+  try {
+    return { ok: true, value: JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')), size: st.size, mtime: st.mtimeMs }
+  } catch (error) {
+    return { ok: false, code: 'bad_json', message: `JSON 解析失败：${file}（${String(error?.message ?? error)}）` }
+  }
+}
+
 /** 符号合法性：Binance USDT 永续的常见形态；只允许字母数字，2~24 位。 */
 const SYMBOL_RE = /^[A-Z0-9]{2,24}$/
 
@@ -187,6 +213,10 @@ export async function start(ctx, config = {}) {
   const packageDir = path.dirname(fileURLToPath(import.meta.url))
   const mdToolsBin = String(config.mdTools || 'E:\\A-data\\scripts\\md_tools\\target\\release\\md_tools.exe')
   const repoRoot = path.resolve(String(config.repoRoot || 'E:\\A-data'))
+  /** 回测产物根（只读）：`报告/回测/<strategy>/<run_id>/`。 */
+  const reportRoot = path.join(repoRoot, '报告', '回测')
+  const indicatorsDir = path.join(packageDir, 'indicators')
+  const indicatorChunkFile = path.join(packageDir, 'ui', 'client.indicators.js')
   const defaultBars = clamp(Number(config.defaultBars ?? 500), 50, 5000)
   const maxBars = clamp(Number(config.maxBars ?? 1500), defaultBars, 5000)
   const cacheTtlMs = clamp(Number(config.cacheTtlMs ?? 60_000), 1_000, 600_000)
@@ -531,6 +561,200 @@ export async function start(ctx, config = {}) {
     }
   }
 
+  /* ------------------------------------------------ 回测 run / 成交点（只读） */
+
+  const runSegmentOk = (s) => typeof s === 'string' && RUN_SEGMENT_RE.test(s) && s !== '.' && s !== '..'
+
+  /** 从 run.json 推断市场：优先 `run.market`，其次池成员 `crypto:BTCUSDT` 前缀，最后看策略名。 */
+  const inferRunMarket = (run, strategyName) => {
+    if (typeof run.market === 'string' && run.market !== '') return run.market
+    const members = Array.isArray(run.pool && run.pool.members) ? run.pool.members : []
+    for (const m of members) {
+      const hit = /^([a-z]+):/.exec(String((m && m.source) || ''))
+      if (hit !== null) return hit[1]
+    }
+    const name = String(run.strategy ?? strategyName ?? '')
+    if (/crypto/i.test(name)) return 'crypto'
+    return 'unknown'
+  }
+
+  const runSymbols = (run) => {
+    const members = Array.isArray(run.pool && run.pool.members) ? run.pool.members : []
+    const out = []
+    for (const m of members) {
+      const src = String((m && m.source) || '')
+      const hit = /^[a-z]+:(.+)$/.exec(src)
+      const sym = (hit === null ? src : hit[1]).toUpperCase()
+      if (SYMBOL_RE.test(sym) && !out.includes(sym)) out.push(sym)
+    }
+    return out
+  }
+
+  /** 列回测 run（只读，按 created_at 倒序）；坏 run.json 跳过、不阻断整表。 */
+  const listRuns = (marketFilter, limit) => {
+    let strategies = []
+    try {
+      strategies = readdirSync(reportRoot, { withFileTypes: true })
+    } catch (error) {
+      return { ok: false, code: 'report_root_missing', message: `回测目录不可读：${reportRoot}（${String(error?.code ?? error)}）` }
+    }
+    const out = []
+    for (const s of strategies) {
+      if (!s.isDirectory() || !runSegmentOk(s.name)) continue
+      let runs = []
+      try {
+        runs = readdirSync(path.join(reportRoot, s.name), { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const r of runs) {
+        if (!r.isDirectory() || !runSegmentOk(r.name)) continue
+        const dir = path.join(reportRoot, s.name, r.name)
+        const parsed = readJsonBounded(path.join(dir, 'run.json'), MAX_RUN_JSON_BYTES)
+        if (!parsed.ok) continue
+        const run = parsed.value !== null && typeof parsed.value === 'object' ? parsed.value : {}
+        const market = inferRunMarket(run, s.name)
+        if (marketFilter !== 'all' && market !== marketFilter) continue
+        const tradesStat = statSync(path.join(dir, 'trades.json'), { throwIfNoEntry: false })
+        const tradesExists = tradesStat !== undefined && tradesStat.isFile()
+        const createdAt = String(run.created_at ?? isoLocal(parsed.mtime))
+        out.push({
+          strategy: s.name,
+          runId: r.name,
+          market,
+          createdAt,
+          start: run.start ?? null,
+          end: run.end ?? null,
+          bars: run.bars ?? null,
+          mode: run.mode ?? null,
+          symbols: runSymbols(run),
+          trades: { exists: tradesExists, bytes: tradesExists ? tradesStat.size : 0, mtime: tradesExists ? isoLocal(tradesStat.mtimeMs) : null },
+          _sortKey: createdAt + '|' + r.name,
+        })
+      }
+    }
+    out.sort((a, b) => (a._sortKey < b._sortKey ? 1 : a._sortKey > b._sortKey ? -1 : 0))
+    const runs = out.slice(0, limit).map(({ _sortKey, ...rest }) => rest)
+    return { ok: true, runs, total: out.length, root: reportRoot, market: marketFilter }
+  }
+
+  /** 读某个 run 的成交腿（只读）；返回裁剪后的字段，避免把无关大字段回给浏览器。 */
+  const loadTrades = (strategy, runId) => {
+    if (!runSegmentOk(strategy) || !runSegmentOk(runId)) {
+      return { ok: false, code: 'bad_path', message: `策略名/run id 非法："${strategy}" / "${runId}"` }
+    }
+    const dir = path.resolve(reportRoot, strategy, runId)
+    const rel = path.relative(reportRoot, dir)
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      return { ok: false, code: 'bad_path', message: '解析出的路径不在回测目录内' }
+    }
+    const parsed = readJsonBounded(path.join(dir, 'trades.json'), MAX_TRADES_BYTES)
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        code: parsed.code === 'missing' ? 'trades_missing' : parsed.code,
+        message: parsed.code === 'missing' ? `该 run 没有 trades.json：${dir}` : parsed.message,
+      }
+    }
+    if (!Array.isArray(parsed.value)) return { ok: false, code: 'bad_trades', message: 'trades.json 不是腿数组' }
+    const legs = []
+    let opens = 0
+    let closes = 0
+    let win = 0
+    let loss = 0
+    let pnlSum = 0
+    for (const row of parsed.value) {
+      if (row === null || typeof row !== 'object') continue
+      const action = row.action === 'open' || row.action === 'close' ? row.action : null
+      const price = Number(row.price)
+      if (action === null || !Number.isFinite(price)) continue
+      const pnlRaw = Number(row.pnl)
+      const pnl = Number.isFinite(pnlRaw) ? pnlRaw : null
+      if (action === 'open') opens += 1
+      else {
+        closes += 1
+        if (pnl !== null) {
+          pnlSum += pnl
+          if (pnl > 0) win += 1
+          else if (pnl < 0) loss += 1
+        }
+      }
+      legs.push({
+        action,
+        side: row.side === 'sell' ? 'sell' : 'buy',
+        time: String(row.time ?? ''),
+        price,
+        size: Number.isFinite(Number(row.size)) ? Number(row.size) : null,
+        pnl,
+        symbol: String(row.symbol ?? ''),
+        fee: Number.isFinite(Number(row.fee)) ? Number(row.fee) : null,
+      })
+    }
+    const runParsed = readJsonBounded(path.join(dir, 'run.json'), MAX_RUN_JSON_BYTES)
+    const run = runParsed.ok && runParsed.value !== null && typeof runParsed.value === 'object' ? runParsed.value : {}
+    return {
+      ok: true,
+      data: {
+        strategy,
+        runId,
+        dir,
+        legs,
+        summary: {
+          legs: legs.length,
+          opens,
+          closes,
+          roundTrips: closes,
+          win,
+          loss,
+          winRate: closes > 0 ? win / closes : null,
+          pnlSum,
+        },
+        meta: {
+          start: run.start ?? null,
+          end: run.end ?? null,
+          bars: run.bars ?? null,
+          mode: run.mode ?? null,
+          symbols: runSymbols(run),
+          createdAt: String(run.created_at ?? ''),
+          sizeBytes: parsed.size,
+        },
+      },
+    }
+  }
+
+  /** 指标库状态：源码指纹（实时）vs 已构建 chunk 的指纹。 */
+  const indicatorStatus = () => {
+    let source = null
+    try {
+      const h = hashLibrary(indicatorsDir)
+      source = { hash: h.hash, files: h.files, bytes: h.bytes, dir: indicatorsDir }
+    } catch (error) {
+      source = { error: String(error?.message ?? error), dir: indicatorsDir }
+    }
+    let built = { present: false, file: indicatorChunkFile }
+    try {
+      const st = statSync(indicatorChunkFile)
+      const head = readFileSync(indicatorChunkFile, 'utf8').split('\n', 24).join('\n')
+      const hashMatch = /sourceHash\s*=\s*([0-9a-f]{64})/.exec(head)
+      const filesMatch = /files\s*=\s*(\d+)/.exec(head)
+      const variantsMatch = /variants\s*=\s*(\d+)/.exec(head)
+      const builtAtMatch = /生成时间\s*=\s*([^\s*]+)/.exec(head)
+      built = {
+        present: true,
+        file: indicatorChunkFile,
+        bytes: st.size,
+        sourceHash: hashMatch === null ? null : hashMatch[1],
+        files: filesMatch === null ? null : Number(filesMatch[1]),
+        variants: variantsMatch === null ? null : Number(variantsMatch[1]),
+        builtAt: builtAtMatch === null ? null : builtAtMatch[1],
+      }
+    } catch (error) {
+      built = { present: false, file: indicatorChunkFile, error: String(error?.code ?? error) }
+    }
+    const stale = source === null || source.hash === undefined ? true : (!built.present || built.sourceHash !== source.hash)
+    return { source, built, stale, buildCommand: 'node tools/build-indicator-chunk.mjs（在 apps/dsh_chart_board 下）' }
+  }
+
   /* ---------------------------------------------------------- HTTP 层 */
 
   const pageAllowed = (req) => ctx.connection.requestRejection(req) === undefined
@@ -602,6 +826,9 @@ ${rows}
 <tr><td><code>GET /chart-board/api/markets</code></td><td>市场 × 周期矩阵（含未接通市场的原因）</td></tr>
 <tr><td><code>GET /chart-board/api/symbols?market=crypto&amp;q=BTC&amp;limit=50</code></td><td>标的清单（包内 <code>data/symbols.json</code>，按最近 3 日成交额降序）</td></tr>
 <tr><td><code>GET /chart-board/api/kline?market=crypto&amp;symbol=BTCUSDT&amp;freq=1h&amp;limit=500</code></td><td>K 线（可加 <code>&amp;end=YYYY-MM-DD HH:MM:SS</code> 向前翻页；时间一律 UTC）</td></tr>
+<tr><td><code>GET /chart-board/api/indicators</code></td><td>指标库状态：源码指纹 vs 已构建 chunk 指纹（stale=true 表示要重建）</td></tr>
+<tr><td><code>GET /chart-board/api/runs?market=crypto&amp;limit=100</code></td><td>回测 run 清单（只读 <code>报告/回测/</code>，按 created_at 倒序）</td></tr>
+<tr><td><code>GET /chart-board/api/trades?strategy=S&amp;run=R</code></td><td>某次回测的成交腿（开/平仓点，UTC naive）</td></tr>
 <tr><td><code>POST /chart-board/api/cache/clear</code></td><td>清内存缓存（排障用）</td></tr>
 </tbody></table>
 <h2>取数通道</h2>
@@ -712,6 +939,47 @@ ${rows}
         })
       }
 
+      if (action === 'indicators') {
+        return sendJson(res, 200, {
+          schema: 1,
+          ok: true,
+          data: indicatorStatus(),
+        })
+      }
+
+      if (action === 'runs') {
+        const market = String(q.get('market') ?? 'crypto').trim()
+        if (!/^[a-z]+$/.test(market) && market !== 'all') {
+          return fail(res, 400, 'bad_market', `market 非法："${market}"（crypto / ashare / fut / all）`)
+        }
+        const limit = clamp(Number(q.get('limit') ?? 100), 1, MAX_RUNS)
+        const listed = listRuns(market, limit)
+        if (!listed.ok) return fail(res, 500, listed.code, listed.message)
+        return sendJson(res, 200, {
+          schema: 1,
+          ok: true,
+          data: {
+            market,
+            total: listed.total,
+            root: listed.root,
+            runs: listed.runs,
+            note: '按 run.json 的 created_at 倒序；只有存在 run.json 的目录才会列出。',
+          },
+        })
+      }
+
+      if (action === 'trades') {
+        const strategy = String(q.get('strategy') ?? '').trim()
+        const runId = String(q.get('run') ?? '').trim()
+        if (strategy === '' || runId === '') return fail(res, 400, 'bad_args', 'trades 需要 strategy 与 run 两个参数')
+        const loaded = loadTrades(strategy, runId)
+        if (!loaded.ok) {
+          const status = loaded.code === 'trades_missing' ? 404 : 400
+          return fail(res, status, loaded.code, loaded.message)
+        }
+        return sendJson(res, 200, { schema: 1, ok: true, data: loaded.data })
+      }
+
       if (action === 'kline') {
         const market = String(q.get('market') ?? 'crypto')
         const symbolRaw = String(q.get('symbol') ?? '').trim().toUpperCase()
@@ -783,7 +1051,7 @@ ${rows}
         return sendJson(res, 200, { schema: 1, ok: true, data: { cleared: before, cache: { size: cache.size, ...cacheStats } } })
       }
 
-      return fail(res, 404, 'not_found', `未知 action "${action}"（可用：health / markets / symbols / kline / cache/clear）`)
+      return fail(res, 404, 'not_found', `未知 action "${action}"（可用：health / markets / symbols / kline / indicators / runs / trades / cache/clear）`)
     } catch (error) {
       log('error', 'routeHandler 异常: ' + String(error?.stack ?? error))
       try {

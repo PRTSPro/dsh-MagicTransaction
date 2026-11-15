@@ -1,0 +1,20 @@
+{
+  "id": "er",
+  "family": "er",
+  "familyLabel": "ER 效率比",
+  "label": "ER 42（无向）",
+  "market": "crypto",
+  "kind": "pane",
+  "engine": "cb",
+  "order": 30,
+  "precision": 4,
+  "description": "Kaufman 效率比：|净位移| / 路径长度，0..1；高=趋势干净，低=来回磨。",
+  "params": [
+    { "key": "n", "label": "窗口 N", "type": "int", "default": 42, "min": 2, "max": 1000, "step": 1 }
+  ],
+  "figures": [
+    { "key": "er", "title": "ER: ", "type": "line", "color": "#26c6da" }
+  ],
+  "lines": [],
+  "calc": "er.calc.mjs"
+}

@@ -1,0 +1,18 @@
+{
+  "id": "rsi",
+  "family": "rsi",
+  "familyLabel": "RSI",
+  "label": "RSI 6/12/24",
+  "market": "crypto",
+  "kind": "pane",
+  "engine": "kc",
+  "kcName": "RSI",
+  "kcParams": ["p1", "p2", "p3"],
+  "order": 62,
+  "description": "相对强弱指标三条线，默认 6/12/24。",
+  "params": [
+    { "key": "p1", "label": "RSI1", "type": "int", "default": 6, "min": 1, "max": 200, "step": 1 },
+    { "key": "p2", "label": "RSI2", "type": "int", "default": 12, "min": 1, "max": 200, "step": 1 },
+    { "key": "p3", "label": "RSI3", "type": "int", "default": 24, "min": 1, "max": 400, "step": 1 }
+  ]
+}

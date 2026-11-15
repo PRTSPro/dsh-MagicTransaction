@@ -1,0 +1,22 @@
+{
+  "id": "er_signed",
+  "family": "er",
+  "familyLabel": "ER 效率比",
+  "label": "ER 42（有向）",
+  "market": "crypto",
+  "kind": "pane",
+  "engine": "cb",
+  "order": 31,
+  "precision": 4,
+  "description": "有向效率比：净位移（带符号）/ 路径长度，−1..+1；正=净涨、负=净跌，绝对值=效率。",
+  "params": [
+    { "key": "n", "label": "窗口 N", "type": "int", "default": 42, "min": 2, "max": 1000, "step": 1 }
+  ],
+  "figures": [
+    { "key": "er", "title": "ER±: ", "type": "line", "color": "#ab7df6" }
+  ],
+  "lines": [
+    { "value": 0, "label": "零轴", "color": "#666666", "dashed": true }
+  ],
+  "calc": "er_signed.calc.mjs"
+}

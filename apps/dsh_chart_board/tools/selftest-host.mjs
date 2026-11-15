@@ -218,6 +218,35 @@ check('清缓存后再请求 → cached = false', k3.json?.data?.meta?.cached ==
 const wrongMethod = await call(handle, '/chart-board/api/cache/clear', { method: 'GET' })
 check('GET /cache/clear → 405', wrongMethod.status === 405 && wrongMethod.json?.error?.code === 'method_not_allowed', [wrongMethod.status, wrongMethod.json?.error?.code])
 
+/* ---- 指标库指纹 / 回测运行 / 成交点（v1.2.0 新增三项） ---- */
+
+const ind = await call(handle, '/chart-board/api/indicators')
+check('GET /indicators → 200 ok', ind.status === 200 && ind.json?.ok === true, [ind.status, ind.json?.error?.code])
+check('indicators.stale = false（chunk 与源码同指纹）', ind.json?.data?.stale === false, ind.json?.data)
+check('indicators.source.hash 是 64 位十六进制', /^[0-9a-f]{64}$/.test(String(ind.json?.data?.source?.hash ?? '')), ind.json?.data?.source)
+check('indicators.built.variants > 0', (ind.json?.data?.built?.variants ?? 0) > 0, ind.json?.data?.built)
+
+const runs = await call(handle, '/chart-board/api/runs?market=crypto&limit=5')
+const runRows = runs.json?.data?.runs ?? []
+check('GET /runs?market=crypto → 200 ok', runs.status === 200 && runs.json?.ok === true, [runs.status, runs.json?.error?.code])
+check('runs 只返回 crypto 市场的 run', runRows.length > 0 && runRows.every((r) => r.market === 'crypto'), runRows.map((r) => [r.strategy, r.market]))
+check('runs 按 createdAt 倒序', runRows.every((r, i) => i === 0 || String(runRows[i - 1].createdAt) >= String(r.createdAt)), runRows.map((r) => r.createdAt))
+const badMarket = await call(handle, '/chart-board/api/runs?market=Crypto!')
+check('runs 非法 market → 400 bad_market', badMarket.status === 400 && badMarket.json?.error?.code === 'bad_market', [badMarket.status, badMarket.json?.error?.code])
+
+const run0 = runRows[0]
+if (run0 !== undefined) {
+  const tr = await call(handle, `/chart-board/api/trades?strategy=${encodeURIComponent(run0.strategy)}&run=${encodeURIComponent(run0.runId)}`)
+  const td = tr.json?.data
+  const leg0 = (td?.legs ?? [])[0]
+  check('GET /trades → 200 且 legs > 0', tr.status === 200 && (td?.legs?.length ?? 0) > 0, [tr.status, tr.json?.error?.code, td?.legs?.length])
+  check('trades 首腿八个字段齐全', leg0 !== undefined && ['action', 'side', 'time', 'price', 'size', 'pnl', 'symbol', 'fee'].every((k) => k in leg0), leg0)
+  check('trades.time 是 UTC naive', /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(String(leg0?.time ?? '')), leg0?.time)
+  check('trades 汇总自洽（opens+closes = legs）', (td?.summary?.opens ?? -1) + (td?.summary?.closes ?? -1) === (td?.legs?.length ?? -2), td?.summary)
+  const badPath = await call(handle, '/chart-board/api/trades?strategy=..%2F..&run=x')
+  check('trades 非法路径 → 400 bad_path', badPath.status === 400 && badPath.json?.error?.code === 'bad_path', [badPath.status, badPath.json?.error?.code])
+}
+
 /* ---- 降级 HTML 页 ---- */
 
 const page = await call(handle, '/chart-board')

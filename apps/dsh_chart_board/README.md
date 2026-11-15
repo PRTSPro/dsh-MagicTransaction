@@ -3,7 +3,19 @@
 站在**现有仪表台**里的看行情面板：选市场 / 标的 / 周期，看 K 线 + 成交量 + 指标副图，
 十字光标、缩放拖动、周期切换。**打开仪表台 → 点「K 线看板」分区就能看到**（不是另开一个 tab）。
 
-- 定位：**看行情**（不做画线工具、不做多标的对比、不做多窗口）。
+**v1.2.0（2026-11-14）起 = 可配置指标库**：指标不再硬编码 6 个，而是按市场（当前 `crypto`）
+一族一个文件夹、变体同放的**指标库**（`indicators/`），全部参数可调；工具栏「指标库…」弹窗按族选加，
+主图/每个副图**左侧标题行内有「⚙ 设置」**（调参、加/删横向边界线、移除指标）；回测的**开平仓点可一键导入** K 线。
+**v1.2.1（同日）= 交互修正**：指标库与回测选择改成居中弹窗+卡片；导入回测自动**跳到该时段**并可「回到最新」；
+弹窗内可**一键清除成交点**；主图高度预算 + 副图上限 6，加指标不再把 K 线挤成 0 高。
+**v1.2.2（同日）= 年度截取**：工具栏「年度」下拉可**只看某个 UTC 年**（选年 = 自动切日线并把窗口右端收到次年
+1/1，选「全部」回到最新并恢复原周期/根数）；年度内换周期会自动按该年根数收缩/提示上限。
+**v1.2.3 / v1.2.4（同日）= 参数与读数**：参数与边界线改**纯手输文本框**（无 number 滚轮，浮点 0.001、整数只收整数）；
+主图标题行右侧常驻**涨跌幅 / 振幅**并随十字光标换一根（v1.2.4 修掉「公开 chart 没有 getCrosshair」导致的静默不更新）。
+**v1.2.5（同日）= 界面收纳**：顶部黄色「只接通加密」说明可隐藏（工具栏「仅加密说明」恢复），
+设置栏可收起成一行摘要（`标的 · 周期 · 根数`），偏好存 `cb.ui.v1`。
+
+- 定位：**看行情 + 验证信号**（不做自由画线工具、不做多标的对比、不做多窗口）。
 - 范围：**加密域已通**（`ducklake_crypto_v2.kline`，时间轴 **UTC naive**）；
   A 股 / 期货**未接**——这两个域目前没有 K 线查询 CLI，看板把它们在 `/markets` 里标
   `enabled:false` + `reason`，架构留位，补通道后只需在 `engine.js` 的 `MARKETS` 里改一行。
@@ -20,15 +32,25 @@ apps/dsh_chart_board/                 Host 半（Node ESM，ctx.webServer 路由
   data/symbols.json                   标的清单快照（522 个，由 tools/gen-symbols.py 生成）
   tools/gen-symbols.py                清单生成器（只读 lake；可复跑）
   tools/build-vendor-chunk.mjs        第三方 UMD → 包内 chunk（带外壳；可复跑）
+  tools/build-indicator-chunk.mjs     **指标库 → ui\\client.indicators.js**（schema/README 覆盖/sourceHash；`--check` 给门禁）
+  tools/lib/library-hash.mjs          指标库指纹（Host `/api/indicators` 与构建器共用，只此一份）
+  tools/selftest-indicators-lib.mjs   指标库自检：chunk 可执行 + meta 齐全 + 4 个 cb 指标逐点对拍
   tools/verify-chunk.mjs              chunk/模块加载回归（复刻 dsh-client-modules 语义）
   tools/check-client-plugin-shape.mjs 判据 0a（静态）：每个 dsh.client 包的 factory 返回值必须是 Cordis 插件
   tools/verify-plugin-load.mjs       判据 0b（动态）：按真实 boot graph 逐包 import 一次，形态不符即红
-  tools/verify-real-gui.mjs           真 GUI 端到端：headless Chrome 进 3080 仪表台 → 打开看板 → 交互压测（含负例）
+  tools/verify-real-gui.mjs           真 GUI 端到端：headless Chrome 进 3080 仪表台 → 打开看板 → 交互压测（含新 UI 四组功能 + 负例）
   tools/lib/client-loader.mjs        上面三个工具共用的迷你加载器 + 插件形态判据（语义只此一份）
-  tools/selftest-host.mjs             Host 路由全量自检（fake ctx + fake req/res，45 项）
+  tools/selftest-host.mjs             Host 路由全量自检（fake ctx + fake req/res，**58 项**）
   tools/selftest-data.py              判据 2：bar 逐位对拍 lake（只读 SQL）
   tools/selftest-indicators.mjs       判据 3 上半：从 UMD 里取库真实 MACD/KDJ calc
   tools/selftest-indicators.py        判据 3 下半：独立实现对拍（≤1e-6）
+  indicators/                         **指标库源码（按市场分目录；一族一文件夹，变体同放）**
+    README.md                         契约：JSON 字段表 / 参数 schema / 新增 4 步 / 为什么构建
+    crypto/README.md                  市场清单（当前 10 族）
+    crypto/<family>/README.md         族说明（口径 + 参数语义 + 变体差异）
+    crypto/<family>/<id>.json         变体声明（参数范围/默认值/图形/默认边界线）
+    crypto/<family>/<id>.calc.mjs     自研算法（仅 engine:"cb"；纯函数、零 import）
+  ui/client.indicators.js             **构建产物（勿手改）**：库 + 算法 + `sourceHash`，页面懒加载
   LICENSE-klinecharts.txt             随包分发的 Apache-2.0 全文（上游原样）
   NOTICE-klinecharts.txt              上游 NOTICE 原文（Apache-2.0 §4(d) 义务）
   THIRD-PARTY-NOTICES.md              第三方清单与义务、升级/回滚
@@ -140,18 +162,98 @@ E:\A-data\.venv\Scripts\python.exe apps\dsh_chart_board\tools\gen-symbols.py   #
 | GET | `/chart-board/api/markets` | 3 个市场；未接的带 `enabled:false` + `reason` |
 | GET | `/chart-board/api/symbols?limit=1000` | 清单（`s,qv,p,prec,firstTs,lastTs`） |
 | GET | `/chart-board/api/kline?market=crypto&symbol=..&freq=..&limit=..[&end=YYYY-MM-DD HH:MM:SS]` | `data.bars[{t,o,h,l,c,v,qv}]` + `meta{count,requestedLimit,window,firstTs,lastTs,rowsRead,trimmed,csvBytes,cliMs,more,precision,cached,cachedAgeMs,timezone,source,via,emptyReason}` |
+| GET | `/chart-board/api/indicators` | 指标库指纹：`data{source{hash,files,variants,builtAt},built{hash,exists,mtime},stale,buildCommand}`；`stale=true` ⇒ 页面红条提示重建 |
+| GET | `/chart-board/api/runs?market=crypto&limit=100` | 可导入的回测 run：`data{market,total,root,runs[{strategy,runId,market,createdAt,start,end,bars,mode,symbols,trades{exists,bytes,mtime}}]}`（按 `created_at` 倒序；坏 `run.json` 跳过） |
+| GET | `/chart-board/api/trades?strategy=..&run=..` | 成交腿 + 汇总：`data{meta,trades[{action,side,time,price,size,pnl,symbol,fee}],summary{legs,opens,closes,roundTrips,win,loss,winRate,pnlSum}}`；`404 trades_missing` |
 | POST | `/chart-board/api/cache/clear` | 清缓存；`GET` 该方法 → 405 |
 
 错误一律 `{schema:1, ok:false, error:{code,message,detail?}}`：
-`unauthorized(401)` · `forbidden(403)` · `bad_symbol`/`bad_freq`/`bad_limit`/`bad_end`/`unsupported_market(400)` ·
-`not_found(404)` · `method_not_allowed(405)` · `md_tools_missing(500)` · `cli_failed(502)` · `cli_timeout(504)` ·
-`no_csv`/`bad_csv(502)` · `internal_error(500)`。
+`unauthorized(401)` · `forbidden(403)` · `bad_symbol`/`bad_freq`/`bad_limit`/`bad_end`/`bad_market`/`unsupported_market(400)` ·
+`bad_path`/`bad_json`/`bad_trades`/`too_large(400)` · `trades_missing(404)` · `not_found(404)` · `method_not_allowed(405)` ·
+`md_tools_missing(500)` · `cli_failed(502)` · `cli_timeout(504)` · `no_csv`/`bad_csv(502)` · `internal_error(500)`。
 
 **栅栏（照抄 `apps/dsh_adata_console/engine.js` 的模式）**：
 `apiAllowed = (req) => tokenMatches(req.headers['x-chart-board-token']) || pageAllowed(req)`，
 `pageAllowed = (req) => ctx.connection.requestRejection(req) === undefined`（同源已认证浏览器）。
 令牌 = `$DSH_HOME/storages/chart-board/control.token`（`randomBytes(32).hex`，首次启动生成）。
 浏览器侧**不带令牌**（同源靠 pageAllowed）；CLI/Agent 侧带 `x-chart-board-token`。
+
+## 指标库（v1.2.0，2026-11-14）
+
+指标**不是**写死在 `ui/client.js` 里的按钮，而是 `indicators/` 下的数据 + 算法，构建成客户端 chunk：
+
+```
+indicators/
+  README.md                    契约（JSON 字段表 / 参数 schema / 新增 4 步 / 为什么构建）
+  crypto/README.md             市场清单（每族一行；新增族必须在这里列出）
+  crypto/<family>/README.md    族说明：口径、参数语义、变体差异、默认边界线
+  crypto/<family>/<id>.json    变体声明
+  crypto/<family>/<id>.calc.mjs  engine:"cb" 的算法（纯函数，零 import、零 IO）
+        ↓ node tools/build-indicator-chunk.mjs
+ui/client.indicators.js        {meta:{markets:{crypto:{families:[…]}}}, calc:{id:fn}, sourceHash}
+```
+
+- **变体（variant）**= 指标栏里可添加的一项；**族（family）**= 一个文件夹，放同一指标的原版与变体
+  （例：`er/` 下 `er.json` + `er_signed.json`；`ma/` 下 `ma.json` + `ema.json`）。
+- **全部参数可调**：`<id>.json` 的 `params[]` 声明 `key/label/min/max/step/default`，设置抽屉按它生成**纯手输文本框**
+  （`type="text"`，不用 number 输入 ⇒ **滚轮/上下箭头不会误改值**；输入过程中合法且界内即生效，失焦/回车再夹取并规范化）；
+  浮点精度 **0.001**（`type:"float"`），窗口类参数 `type:"int"` 只收整数；
+  改参数走 `chart.overrideIndicator`（**不 dispose、不重置缩放**）。
+- **引擎两类**：`engine:"cb"`（自研，`calc.mjs` 计算，注册成 `CB_<ID>`）与 `engine:"kc"`（复用 KLineChart
+  内置指标，`kcName` + `kcParams` 映射；参数长度必须与声明一致）。
+- **主图叠加 vs 独立副图**：`kind:"overlay"` 挂 `candle_pane`（`isStack=true`），`kind:"pane"` 每个实例一个
+  `cbp_<iid>` 副图；副图高度由布局预算分配，⚙ 在 pane 标题行左侧。
+- **边界线**：每个指标实例可加任意条横向线（`cbHLine` 覆盖物，值/标签/颜色/虚实可改）；变体 JSON 可带
+  `lines` 默认线（CMO 0、VHF 0.3、er_signed 0）。
+- **持久化**：实例参数、边界线、上次导入的 run 存 `localStorage['cb.indicators.v1']`；换会话仍在。
+- **构建过期 = 红条而不是静默旧算法**：chunk 头写 `sourceHash`；页面启动请求 `/api/indicators` 比对实时指纹，
+  不一致就显示「指标库已更新，请重建」+ 构建命令。构建器 `--check` / 指标库自检 / 门禁域「看板指标库」三处同判。
+
+**新增一个指标**（详细契约见 `indicators/README.md`）：
+
+1. 在 `indicators/crypto/<family>/` 建 `<id>.json`（`engine:"cb"` 时再建 `<id>.calc.mjs`）；
+2. 在族 `README.md` 里写清口径与参数（**构建器会检查每个变体 id 被提到**）；
+3. 若是新族，在 `crypto/README.md` 加一行（**构建器同样检查**）；
+4. `node tools/build-indicator-chunk.mjs` → 停用/启用 UI 包（或用页面红条提示的命令重建）。
+
+## 图表布局与设置键（v1.2.0 UX，2026-11-14）
+
+- **弹窗**：指标库、回测 run 选择都是**居中遮罩弹窗**（`.cb-mask` + `.cb-modal`），内容用卡片流
+  （`.cb-card`）而不是密排行；卡片里直接给描述与默认参数，已加进图的变体按钮变成「去调参」。
+- **设置键**：画布左侧留 54 px 檐，每个 pane 的标题/数值行左边有一个「⚙ 设置」（`data-cb-gear=<iid>`，
+  主图是 `main`）；点开是该 pane 的抽屉：参数、恢复默认、移除、边界线（主图另有成交点导入/清除）。
+- **主图涨跌幅 / 振幅（v1.2.3）**：主图标题行右侧（`BTCUSDT · 1小时` 之后、OHLC 行上方）常驻
+  `涨跌幅 ±x.xx%`（红涨绿跌）与 `振幅 x.xx%`，底色跟随深浅主题；基准优先取**前一根收盘**（首根用开盘），
+  随十字光标移动更新，移出画布回最后一根；纯前端计算，不改数据。
+- **主副图**：主图 `candle_pane` 固定高度预算 `max(180, 可用×45%)`，副图均分剩余并 `clamp(52..120)`，
+  **副图最多 6 个**；同一变体只保留一个实例（重复添加会打开它的设置，不再叠加第二个 VOL）。
+  这样加指标不会把 K 线压成 0 高（旧版就是被挤成 0，不是被删）。
+- 指标增删/调参/边界线/成交点走独立同步 effect，**不重建图**；切标的/周期/根数才重建。
+- **年度截取（v1.2.2）**：工具栏「年度」= `全部` + 2019…今年；选年 ⇒ 自动切**日线**、`limit` = 该年根数、
+  窗口右端 = 次年 1/1（UTC），只显示该年；再换周期会按该年根数重算 `limit`，超出单屏上限 1500 时提示
+  「只显示年末一段」；选「全部」恢复年度前的周期/根数并回到最新。年度视图是**纯客户端窗口**，不删数据、不改库。
+- **当年度**同样可选：窗口右端取次年 1/1，但数据只到最新一根，因此显示 1/1 → 最新。
+- **工具栏收起 / 黄色说明可隐藏（v1.2.5）**：工具栏首按钮「收起 ▴ / 展开 ▾」把整条设置栏收成一行摘要
+  （`标的 · 周期 · 根数`，年度/跳时段时带后缀），分组仍在 DOM 里但 `display:none`、不占位；
+  顶部黄色「本版只接通加密」说明右侧有「隐藏」，隐藏后工具栏出现「仅加密说明」可恢复。
+  两者存 `localStorage` 的 `cb.ui.v1`（与指标实例的 `cb.indicators.v1` 分开），刷新/换会话仍生效；
+  判据 = GUI ⑫⑬（`debug.ui.barCollapsed` / `hideMarketNotice` + `.cb-group` 计算样式 + 黄框文案出现/消失）。
+
+## 成交点导入（v1.2.0）
+
+工具栏「成交点…」→ 列出 `报告\回测\<strategy>\<run_id>\run.json`（按 `created_at` 倒序，市场默认 `crypto`）→
+点一行即把该 run 的 `trades.json` 叠到主图：
+
+- 标记：▲ 开多（绿，低点下方）、▼ 开空（红，高点上方）、● 平仓（金=盈利 / 灰=亏损）；
+- **点一行 = 导入成交点 + 把图跳到该回测时段**（`run.end` 次日 0 点作为窗口右端，`end` 8 位日期也认）；
+  工具栏出现「已跳到 …」chip 与「回到最新」；回测弹窗 footer 有**一键清除成交点**；
+- 腿字段 `{action,side,time,price,size,pnl,symbol,fee}`，`time` 是 **UTC naive**（与 kline 同轴）；
+- 服务端汇总 `legs/opens/closes/roundTrips/win/loss/winRate/pnlSum`，页面显示；`trades.json` 缺失 → `404 trades_missing`；
+- 只读：本包不写台账、不碰 `apps/live/data/live.duckdb`。
+- ⚠️ **标记为什么要自绘**：KLineChart 指标 figure 的 y 由数值经 `yAxis.convertToPixel` 映射，text figure 的
+  value 直接当字形 ⇒ 字符串 value 拿不到 y、标记静默不画。所以 `CB_TRADES.calc` 返回**数值价**
+  （openLong=low / openShort=high / close=close），再由指标级 `draw({ctx,indicator,xAxis,yAxis})` 自绘字形；
+  `/api` 调试缝里的 `tradeMarks`（数值价个数）与 `tradeDraw` 就是这条回归的判据。
 
 ## 第三方：KLineChart 10.1.0（Apache-2.0）
 
@@ -178,13 +280,19 @@ node apps\dsh_chart_board\tools\check-client-plugin-shape.mjs
 node apps\dsh_chart_board\tools\verify-plugin-load.mjs
 # 模块加载 + vendor 导出 + 跨包 require.async 契约（17 项，含 1 条反证）
 node apps\dsh_chart_board\tools\verify-chunk.mjs
-# Host 路由全量（45 项：正常/错误码/令牌/缓存/翻页/降级页）
+# Host 路由全量（58 项：正常/错误码/令牌/缓存/翻页/降级页 + indicators/runs/trades）
 node apps\dsh_chart_board\tools\selftest-host.mjs
+# 指标库：schema/README 覆盖/chunk 是否过期（--check 不写盘）
+node apps\dsh_chart_board\tools\build-indicator-chunk.mjs --check
+# 指标库自检：chunk 可执行 + meta 齐全 + 4 个自研指标与朴素 oracle 逐点对拍（≤1e-9）
+node apps\dsh_chart_board\tools\selftest-indicators-lib.mjs
 # 判据 2：bar 与 lake 逐位对拍（先跑 selftest-host 生成 _evidence\bars_dump.json）
 E:\A-data\.venv\Scripts\python.exe apps\dsh_chart_board\tools\selftest-data.py
 # 判据 3：MACD/KDJ 与库实现 + 独立实现对拍
 node apps\dsh_chart_board\tools\selftest-indicators.mjs
 E:\A-data\.venv\Scripts\python.exe apps\dsh_chart_board\tools\selftest-indicators.py
+# 门禁域（适配层；含「临时副本 3 红 1 绿」自证 —— 判据接线断了它自己会红）
+E:\A-data\.venv\Scripts\python.exe scripts\v2\质检\看板指标库.py
 ```
 
 前两条 = **插件形态判据**（静态 / 动态），2026-11-12 事故后新增：`verify-chunk.mjs` 只证明
@@ -196,13 +304,31 @@ Python 工具从**自己文件位置**推仓根，不写盘符字面量（门禁
 
 浏览器侧（真渲染 + 截图 + 控制台错误/pageerror）**只认可一条路径** —— `tools\verify-real-gui.mjs`：
 它用 headless Chrome 进**真实 3080 仪表台**（token 见「已知限制」最后一条）→ 打开会话 → 「仪表台」→
-「K 线看板」，然后做交互压测（逐根 hover / 滚轮缩放 / 拖动翻页 / 快切 8 个周期 / 切标的 /
-**指标增删（BOLL、MA 先加后删；成交量/MACD/KDJ 逐个删到只剩主图再加回）** / 改窗口尺寸 /
-容器压到 0 尺寸再恢复 / 分区离开再切回），每轮断言「页面没白屏 + 看板仍挂着 + 落绘达基线 + 0 console 错误」。
+「K 线看板」，然后做交互压测（逐根 hover / 滚轮缩放 / 拖动翻页 / 快切 8 个周期 / 切标的 / 改窗口尺寸 /
+容器压到 0 尺寸再恢复 / 分区离开再切回），**并在末尾跑 v1.2.0~v1.2.5 的功能断言**：
+① 指标库弹窗可开（12 张卡片）、加自研 ER 后副图真建出；② 副图 ⚙ 能开设置、改参数后 `CB_ER.calcParams` 真变（override 不重建）；
+③ 边界线加一条 `cbHLine` 出现、删掉消失；④ 成交点能列出回测 run、导入后 `legs>0`、`CB_TRADES` 挂上主图，
+**且 `tradeMarks>0`（数值价）+ `tradeDraw=true`（自绘）**；⑤ 选 run 后自动跳时段；⑥ 一键清除成交点 + 回到最新；
+⑦ 年度选 2025 ⇒ 日线 365 根、窗口右端 2026-01-01；⑧ 选「全部」⇒ 恢复原周期/根数并回到最新；
+⑨ 参数输入是纯文本框（非 number）、边界线接受三位小数；⑩ 主图左上角涨跌幅/振幅有值；
+⑪ 十字光标移到三个不同 x ⇒ `barStat.index` 至少出现两个不同值（涨跌幅/振幅真的换了一根）；
+⑫ 设置栏收起/展开（`debug.ui.barCollapsed` 翻转 + 所有 `.cb-group` 计算样式 `display:none`）；
+⑬ 黄色「只接通加密」说明可隐藏（`debug.ui.hideMarketNotice=true`，页面无该文案）并可再打开。
+每轮断言「页面没白屏 + 看板仍挂着 + 落绘达基线 + 看板范围内 0 console 错误」；**20/20 PASS**（2026-11-14 `--tag v14a` 实测，
+`marks=642`、`painted=48627`、`density=4.51%`、`year=true/true(limit=365)`、`first=2025-01-01 00:00:00`、
+`paramType=text`、`lineOk=true`、`stats="涨跌幅 +0.09% 振幅 0.70%"`、
+`seen=[{"i":417,"chg":"-0.866"},{"i":448,"chg":"0.353"},{"i":478,"chg":"-0.994"}]`、
+`收起栏=true/true/true`、`黄框=true/true`）。
+⚠️ 年度断言必须等 `meta.firstIso`（异步取数后才 setState）；只等 `year/freq/viewEnd` 会读到上一段窗口的 meta，
+v13b 就是这样假红一次（`first=2025-12-11 04:00:00`）。
+⚠️ **10.1.0 的公开 chart 实例没有 `getCrosshair()`**（只有内部 ChartStore 有）——v1.2.3 就是在这里踩坑：
+`try { chart.getCrosshair() } catch {}` 把 TypeError 静默吞掉，`cross` 恒 null ⇒ 涨跌幅永远停在最后一根。
+现版本用 `onCrosshairChange` 回调收到的原始 crosshair（含 `x`）→ `chart.convertFromPixel({x}, {paneId})`
+换 `dataIndex`；上面第 ⑪ 条就是给这个 bug 加的**能变红**的回归。
 
-> 指标增删这一步是 2026-11-13 补的：老板 11-12 21:08 报的「删了一下就白屏」，删的正是指标；
-> 而旧压测只切周期/标的，没点过指标按钮 —— 补上后它成为**能变红的回归**（修前该路径即 `innerHTML=''`
-> 清掉 React 节点、commit 期 `removeChild` 抛错）。
+> 指标这一组是 2026-11-14 从旧的「按文本点 BOLL/MA/成交量」改成按 `data-*` 找新 UI（指标库/⚙/边界线/成交点）——
+> 旧按钮已随 v1.2.0 删除，脚本若仍按文本找会假绿（找不到就等于没测）。`errors` 现在拆 `board` / `shell`
+> 两桶：只有看板范围内的错误判红，仪表台外壳其它插件（如 `/api/changes.summary` 404）单列不判红。
 
 ```powershell
 node apps\dsh_chart_board\tools\verify-real-gui.mjs --rounds 5 --tag fix5      # 主路径 5 轮
@@ -221,7 +347,12 @@ effect 清理与槽位挂载** —— 而事故正好发生在 React commit 期�
 
 - **A 股 / 期货未接**：没有 K 线查询 CLI（`adata.py help` 全表里无），本包不补通道；`/markets` 明示原因。
 - **时间轴是 UTC**：加密数据本身是 UTC naive，界面标 `UTC`；别按本地时间读。
-- **切指标会重置缩放**：参数一变就 `dispose + 重新 init`（确定性优先）；代价是视图回到最新一段。
+- **切标的 / 切周期 / 改根数会重建图**（缩放回到最新一段）；**指标增删/调参/边界线不重建**（v1.2.0 起
+  走独立同步 effect + `overrideIndicator`，缩放保持）。
+- **指标库改了必须重建 chunk**：`indicators/` 是源码，页面读 `ui/client.indicators.js`；不重建 ⇒ 页面用旧算法
+  （页面会用 `/api/indicators` 的 `stale` 红条提示，但别指望它替你重建）。
+- **成交点依赖回测产物结构**：`报告\回测\<strategy>\<run_id>/{run.json,trades.json}`；`run.json` **没有 market 字段**，
+  市场靠 `pool.members[].source` 前缀或策略名推断，都没有就归 `unknown`（不会出现在 `market=crypto` 列表里）。
 - **清单会过期**：新增标的要重跑 `gen-symbols.py`（或手输符号，不受限）。
 - **`--end` / `--limit` 两个 CLI 语义坑**：本包已用「只给 `--start` + JS 侧取尾」绕过；
   谁要改取数逻辑，先读上一节，别把坑踩回来。
