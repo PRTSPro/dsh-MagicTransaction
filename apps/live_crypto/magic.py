@@ -1351,7 +1351,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     from .binance_um import UmClient                    # noqa: PLC0415
     from .binance_um import UmConfigError               # noqa: PLC0415  —— 免账户分支要接住"没 key"
     from .intraday import _iso, _reconcile, _utc_date, fetch_bars, load_spec  # noqa: PLC0415
-    from .tick import _price_of, liquidity_whitelist, sync_fills       # noqa: PLC0415
+    from .tick import _price_of, liquidity_whitelist, sync_fills, sync_funding  # noqa: PLC0415
 
     t0 = time.time()
     st = _state()
@@ -1396,6 +1396,12 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     if bars_src != env:
         print(f"[info] K 线取数源 {bars_src}（{bars_client.base_url}）≠ 执行场所 {env}"
               f"（{client.base_url}）—— 信号用主网、下单仍走 {env}", file=sys.stderr)
+    # ── 台账句柄（2026-11-15 **上移**，REQ-20261115-05）──
+    #    原来在资金费率段之后（原 :1572）才创建；而资金费入账必须在 bar 闸之后**立刻**跑
+    #    （见下方 `funding_sync` 段），所以把它提到这里。
+    #    `Ledger` 是 dataclass（`__post_init__` 只 `mkdir`，连接每次开/用完关）
+    #    ⇒ 提前创建**零副作用**，不改变任何写入语义。
+    led = led_mod.Ledger((st / "ledger.duckdb") if st else led_mod.default_path())
     # 🔴 **不可交易标的先剔掉**（2026-11-04 实测，magicr5 上实盘时踩到）：
     #    testnet 的 `exchangeInfo` 里**不存在**的标的（如 `ICPUSDT`，testnet 早已下架）
     #    **仍能从 `/fapi/v1/klines` 拉到历史 bar** —— 实测拿到 1000 根、最新只到 2022-06-09。
@@ -1446,6 +1452,30 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                     "reason": f"bar {_iso(cur_bar_ms)} 已处理（快路径：已拉 {len(df)} 根行情，未重算/未下单）"})
         out["seconds"] = round(time.time() - t0, 2)
         return out
+
+    # ── 资金费入账（2026-11-15，REQ-20261115-05）──
+    # 🔴 病灶：`sync_funding` 的唯一调用点是 `tick.run_tick`（tick.py:833），而生产跑的是
+    #    `ADATA_CRYPTO_MODE=magic` ⇒ 自 2026-11-06 切过来后资金费**永久停更**。
+    #    实测 2026-11-15：`funding` 表末行停在 11-05T08:00，交易所侧已 15 笔、本地缺 13 笔
+    #    （+0.7027 USDT），**10 天无人发现**；权益对账因此从恒差 +0.5598 翻成 −0.5403。
+    # 位置（两句话，都是刻意选的）：
+    #   ① **bar 幂等闸之后** —— 只在慢路径（新 bar，约 15 分钟一次）跑，
+    #      60 秒一次的快路径不占 `income` 的 weight；
+    #   ② **bars 缓存段之前** —— 资金费是**记账**，不该被后面的 `BARS_UNAVAILABLE` /
+    #      `FUNDING_UNAVAILABLE` / `SIZING_UNAVAILABLE` 三个 fail-closed 早退**饿死**
+    #      （那三种状态下策略不能交易，但账照样要记）。
+    # `force=True`：绕开 `sync_funding` 的「每 UTC 日一次」闸 —— 本路径 15m 一轮，
+    #    按游标增量拉（一次 `income` 只取上次右界之后的流水），幂等由 `tran_id` 去重保证。
+    # 失败**不打死整轮**：`sync_funding` 自身不抛（错误放 `ok=False`），外面再兜一层；
+    #    失败同时写 stderr + 进轮明细 `funding_sync`，由 selfcheck C14 判活。
+    try:
+        out["funding_sync"] = sync_funding(client, led, st, now_ms=now_ms, force=True)
+    except Exception as e:                              # noqa: BLE001
+        out["funding_sync"] = {"ok": False,
+                               "error": f"{type(e).__name__}: {str(e)[:200]}"}
+    if not out["funding_sync"].get("ok"):
+        print(f"[warn] 资金费入账失败（不影响本轮交易）：{out['funding_sync'].get('error')}",
+              file=sys.stderr)
 
     # ── bars 缓存（DEF-20261027-14）：窗口与"币安单次上限"解耦 ──
     #    🔴 顺序不能变：merge（落增量）→ 覆盖不足则做一次**有界** seed → read_window（覆盖不足会抛）
@@ -1569,7 +1599,9 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                               "symbols": sorted(_exp)[:10],
                               "detail": {k: _exp[k] for k in sorted(_exp)[:5]}}
 
-    led = led_mod.Ledger((st / "ledger.duckdb") if st else led_mod.default_path())
+    # `led` 已在上面（台账句柄段，2026-11-15 上移）创建 —— 这里**不再重建**：
+    # 两个句柄指向同一个 duckdb 文件时，DuckDB 会为同一进程开两条连接，
+    # 写事务互相等待（本轮新增的资金费入账与这里的 risk_events 会撞）。
     # 🔴 DEF-20261031-04 ac ④：过期目标必须**落 risk_events**（可统计、可告警），
     #    不能只体现在 `targets=0` 里 —— 否则"有多少仓位是因为信号过期才平的"永远查不到。
     for _sym, _info in _exp.items():
@@ -1810,6 +1842,27 @@ def _stops_summary(out: dict) -> dict | None:
     }
 
 
+def _funding_sync_summary(out: dict) -> dict | None:
+    """把 `out["funding_sync"]`（`tick.sync_funding` 的返回）压成轮明细里的小摘要。
+
+    `None` = 本轮没有该字段（旧轮次 / 未走到该段 / 快路径早退）⇒ 判据判"不适用"，不判红。
+    2026-11-15（REQ-20261115-05）：资金费停摆 10 天而轮明细里**一个字都看不到**，
+    所以 ok/error 必须逐轮留痕 —— 但不塞整段 rows（文件滚动 2000 条）。
+    """
+    fs = out.get("funding_sync")
+    if not isinstance(fs, dict):
+        return None
+    return {
+        "ok": bool(fs.get("ok")),
+        "skipped": bool(fs.get("skipped")),
+        "fetched": fs.get("fetched"),
+        "added": fs.get("added"),
+        "funding_total": (round(float(fs["funding_total"]), 8)
+                          if fs.get("funding_total") is not None else None),
+        "error": (str(fs.get("error") or "")[:200] or None),
+    }
+
+
 def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
                       exec_on: bool, dry_run: bool) -> None:
     """把本轮**关键指标**追加到 `<state>/magic_rounds.jsonl`（滚动保留 `ROUND_LOG_MAX` 条）。
@@ -1894,6 +1947,10 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         #    "有持仓但没有交易所侧止损"只能靠人去 `openAlgoOrders` 肉眼比。
         #    只留计数 + 符号样本（文件滚动 2000 条，别把整轮 dict 塞进来）。
         "signal_stops": _stops_summary(out),
+        # 🔴 2026-11-15（REQ-20261115-05）：**资金费入账**必须每轮留痕。
+        #    病灶：`sync_funding` 只挂在 `tick.run_tick`，magic 模式从不调用 ⇒ 停了 10 天，
+        #    而轮明细里连"这一轮有没有记资金费"都看不出来。只留小摘要（不要塞整段 rows）。
+        "funding_sync": _funding_sync_summary(out),
         "cache": out.get("cache"),
     }
     path = st / "magic_rounds.jsonl"

@@ -10,7 +10,7 @@ r"""selfcheck.py —— 加密实盘的**运行体检**（一条命令回答"策
 2026-10-24 那次事故里，容器 `healthy`、日志每 5 分钟一行、对账零异常 ——
 但**到期平仓连续失败 96 次**，仓位挂了一整天。手工看日志根本看不出来。
 
-## 十三条判据（C1~C13；每条都能单独变红；C6 只报不判；C11 黄/红两档）
+## 十四条判据（C1~C14；每条都能单独变红；C6 只报不判；C11 黄/红两档）
 
 | 判据 | 查什么 | 红了说明 |
 |:--|:--|:--|
@@ -27,6 +27,7 @@ r"""selfcheck.py —— 加密实盘的**运行体检**（一条命令回答"策
 | **C12 持仓有策略止损单**（2026-11-11 加） | 轮明细 `signal_stops`：`refused>0` 红 / `ok=False` 红 / `已覆盖 < n_positions − not_held` 红；`not_held`（lb 腿设计性无价位）⇒ **黄 + 列符号**，不静默放过、也不把容器打 unhealthy | 有持仓但**没有交易所侧止损**（容器挂了就裸奔）—— testnet T1~T4 验过"挂得上"之后才加，避免判据红在一片"挂不上"上 |
 | **C11 业务非空转**（2026-11-01，DEF-20261031-09 ②；**2026-11-10 老板签字 + 口径更正**） | `magic_rounds.jsonl` 里**连续空决策点**数（**1 点 = 活跃策略的「信号栅格」**，如 `grid_hours=4` ⇒ 4 小时/点；执行 bar 只是盯市栅格）：**黄 ≥ 35 / 红 ≥ 73**；另有一条**独立硬判据**：连续 `NOFILL_STREAK_N` 轮「`planned>0` 但 `placed==0`（且不是"已到目标"的合法拒单）」⇒ 直接红并报 `rejected_codes` | 引擎每轮都在跑（C1/C2 绿）却**连续空窗超过历史最长**（11-08 基线：一年 n=74 段、按 4h 栅格点计，P95=34 / 最长 72）⇒ 要么 EXEC 被关、要么目标解析死住、要么调度器空转；后一条抓的是"信号堆住不下单" |
 | **C13 豁免登记有效性**（2026-11-13 加，DEF-20261113-05） | 逐条扫 `<state>/accepted_gaps.json`（**与当天有没有异常无关**）：`复核日` < 今天 ⇒ 红 / ≤7 天 ⇒ 黄 / `状态==open`、复核日读不懂、重复键 ⇒ 红；账本缺但 `reconcile.json` 在 ⇒ 红；两者都不在 ⇒ 不适用 | **用过期的登记当豁免**：异常消失后（delta 回到容差内）那条登记谁也看不见，而它背后的授权（如"先复核再续期到 2026-11-16"）其实已用完 ⇒ 差异再出现时只能靠放宽容差变绿（硬边界第③类） |
+| **C14 资金费同步**（2026-11-15 加，REQ-20261115-05） | `<state>/funding_sync_ok_at`（`tick.sync_funding` 每次成功后写的水位）：缺失 ⇒ 红 / 距现在 > 2h ⇒ 红 | 资金费**入账停摆**：`sync_funding` 原先只挂在 `tick.run_tick`，magic 模式从不调用 ⇒ 2026-11-06~11-15 停了 10 天、漏 13 笔 +0.7027 USDT，权益对账由恒差 +0.5598 翻成 −0.5403，**无人发现**。🔴 刻意不用 `max(funding.ts)`：空仓时没有流水，会把"空仓"误判成"停摆"（假红） |
 
 退出码：`0` 全绿 / `1` 有红。`--json` 给 envelope。`--healthcheck` 给容器
 HEALTHCHECK / systemd 用的单行输出（rc 同义）—— 见 DEF-20261031-09 ③ 的驱动口径。
@@ -324,6 +325,22 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
             add("C13", "豁免登记有效性", _c13["ok"], _c13["detail"], level=_c13["level"])
     except Exception as e:                                # noqa: BLE001
         add("C13", "豁免登记有效性", False, f"无法判定：{type(e).__name__}: {str(e)[:80]}")
+
+    # ── C14 资金费同步（2026-11-15，REQ-20261115-05）──
+    #    病灶：`sync_funding` 的**唯一调用点**是 `tick.run_tick`（tick.py:833），而生产跑的是
+    #    `ADATA_CRYPTO_MODE=magic`（`magic.run_round` 只调 `sync_fills`）⇒ 自 2026-11-06
+    #    切过来后资金费**永久停更**：实测 11-15，`funding` 末行停在 11-05T08:00，
+    #    交易所侧已 15 笔、本地缺 13 笔（+0.7027 USDT），**10 天无人发现**；
+    #    权益对账也因此从恒差 +0.5598 翻成 −0.5403。
+    #    判据 = **同步水位** `<state>/funding_sync_ok_at`（`tick.sync_funding` 每次成功后写，
+    #    两种引擎共用一份）：缺失 ⇒ 红（从未成功同步）；距现在 > 2h ⇒ 红（停摆）；否则绿。
+    #    🔴 刻意**不用** `max(funding.ts)`：没有持仓就没有资金费流水 ⇒ 会把"空仓"误判成
+    #       "停摆"（假红）。水位记的是「**拉取动作**发生过」，与有没有流水无关。
+    #    放在台账分支之前：它只读 state 目录，不依赖台账能不能打开。
+    try:
+        add("C14", "资金费同步", *_check_funding_sync(sd, now_ms=now))
+    except Exception as e:                                # noqa: BLE001
+        add("C14", "资金费同步", False, f"无法判定：{type(e).__name__}: {str(e)[:80]}")
 
     # ── C7 有信号但一单没下（2026-10-27 老板令加；防 10-24 那类静默失败）──
     # 🔴 **放在台账分支之前**：C7 只读 `<state>/magic_rounds.jsonl`，**不依赖台账**。
@@ -1314,6 +1331,43 @@ def _check_signal_no_fill(state_dir: Path, *, lookback: int = 30) -> tuple[bool,
     return False, (f"最近 {len(recs)} 轮里有 {len(bad)} 轮「计划下单但 0 落单」"
                    f"（最近一次 {r.get('ts')}：planned={r.get('planned')}、placed=0、"
                    f"rejected={r.get('rejected')}[{why}]、failed={r.get('failed')}）")
+
+
+def _check_funding_sync(state_dir: Path, *, now_ms: int | None = None,
+                        max_age_s: float = 2 * 3600) -> tuple[bool, str]:
+    """C14：资金费**入账在跑**（2026-11-15 加，REQ-20261115-05）。
+
+    判据 = **同步水位** `<state>/funding_sync_ok_at`（毫秒 epoch，`tick.sync_funding`
+    每次成功后写；`skipped`（今日已入账）也算成功 —— 判的是"**拉取动作**发生过"）。
+
+    · 文件缺失 ⇒ 红（从未成功同步：要么引擎没跑，要么这条路径根本没接上）
+    · `now − 水位 > max_age_s`（默认 2h）⇒ 红（停摆）
+    · 否则绿，detail 报水位距今多久
+
+    🔴 **为什么不用 `max(funding.ts)` 当判据**：没有持仓就没有资金费流水 ⇒ 用"最后一行时间"
+       会把"空仓"误判成"停摆"（假红）。水位与有没有流水无关，只证明同步动作在跑。
+    """
+    p = Path(state_dir) / "funding_sync_ok_at"
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    try:
+        raw = p.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return False, (f"从未成功同步（{p.name} 不存在）—— 资金费入账没接上"
+                       f"（2026-11-06~11-15 停摆 10 天即此类）")
+    except OSError as e:
+        return False, f"读不到 {p.name}：{type(e).__name__}: {str(e)[:80]}"
+    try:
+        at = int(float(raw))
+    except (TypeError, ValueError):
+        return False, f"{p.name} 内容读不懂：{raw[:40]!r}"
+    age_s = (now - at) / 1000.0
+    ts_iso = datetime.fromtimestamp(at / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if age_s > max_age_s:
+        return False, (f"资金费同步**停摆**：水位 {ts_iso}，已 {age_s / 3600:.1f} 小时"
+                       f"（上限 {max_age_s / 3600:.0f} 小时）")
+    if age_s < -300:                                   # 时钟回拨/水位写坏：宁可红，不许静默
+        return False, f"水位 {ts_iso} 在未来 {-age_s:.0f}s（时钟回拨或文件被写坏）"
+    return True, f"水位 {ts_iso}（{age_s / 60:.1f} 分钟前，上限 {max_age_s / 3600:.0f} 小时）"
 
 
 def _check_bars_cache(state_dir: Path) -> tuple[bool, str]:

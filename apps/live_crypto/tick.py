@@ -91,8 +91,21 @@ def absent_targets(held, target_symbols) -> list[str]:
 
 FUNDING_CURSOR_FILE = "funding_cursor"        # 上次拉取窗口的右界（毫秒 epoch）
 FUNDING_DAY_FILE = "funding_last_date"        # 上次成功入账的 UTC 日（YYYYMMDD）
+#: **同步水位**（毫秒 epoch）：每次 `sync_funding` 成功（含"今日已入账"的 skipped）都刷新。
+#  2026-11-15 加（REQ-20261115-05）—— `selfcheck` C14 用它判"资金费同步还在跑"。
+#  🔴 为什么不用 `max(funding.ts)` 当判据：**没有持仓就没有资金费流水** ⇒ 用"最后一行时间"
+#     会把"空仓"误判成"停摆"（假红）。水位记的是「**拉取动作**发生过」，与有没有流水无关。
+FUNDING_OK_FILE = "funding_sync_ok_at"
 #: 首次运行的默认回看窗口（秒）。交易所 `income` 单窗口上限 7 天，客户端内部会自滑窗。
 FUNDING_LOOKBACK_S = 7 * 86_400
+
+
+def _stamp_funding_ok(st: Path, now_ms: int) -> None:
+    """刷新「资金费同步水位」。写不进去**不算同步失败**（只影响 C14 的可观测性）。"""
+    try:
+        (Path(st) / FUNDING_OK_FILE).write_text(str(int(now_ms)), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def sync_funding(client, led, st: Path, *, now_ms: int | None = None,
@@ -109,6 +122,7 @@ def sync_funding(client, led, st: Path, *, now_ms: int | None = None,
     if not force:
         try:
             if (st / FUNDING_DAY_FILE).read_text(encoding="utf-8").strip() == today:
+                _stamp_funding_ok(st, now)          # 跳过也是"同步在跑"（C14 判活，不判有没有流水）
                 return {"ok": True, "skipped": True,
                         "reason": f"{today} 已入账过（每 UTC 日一次）"}
         except (OSError, ValueError):
@@ -135,6 +149,7 @@ def sync_funding(client, led, st: Path, *, now_ms: int | None = None,
         try:
             (st / FUNDING_CURSOR_FILE).write_text(str(now), encoding="utf-8")
             (st / FUNDING_DAY_FILE).write_text(today, encoding="utf-8")
+            _stamp_funding_ok(st, now)
         except OSError:
             pass
     except Exception as e:                                   # noqa: BLE001

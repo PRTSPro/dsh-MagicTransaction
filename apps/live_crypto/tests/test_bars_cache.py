@@ -356,6 +356,15 @@ class FakeEngineClient:
         self.fail_all = False
 
     # --- klines（`fetch_bars` 与 `bars_cache.seed` 共用这一个入口）---
+    def income(self, **kw):                              # noqa: ARG002
+        """资金费流水：本用例不关心，返回空。
+
+        2026-11-15（REQ-20261115-05）起 `magic.run_round` **每轮慢路径都会调** `income`
+        ⇒ fake 必须镜像这个入口，否则每轮都打一条 `资金费入账失败：AttributeError`
+        （rc 仍是 0，但"假绿"的噪音会盖住真问题）。
+        """
+        return []
+
     def _request(self, method, path, pairs=(), *, signed=True, weight=None, **kw):
         # ⚠️ 这里**不**断言 signed：生产里 `intraday.fetch_bars` 拉 klines 用的是默认
         #    `signed=True`（带凭据签名），而 `bars_cache.seed` 显式 `signed=False` —— 两种都合法。
