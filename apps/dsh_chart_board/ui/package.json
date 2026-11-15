@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-chart-board-ui",
-  "version": "1.2.6",
+  "version": "1.2.7",
   "private": true,
   "type": "module",
   "description": "A-data K 线看板 Client 半：KLineChart 10.1.0 渲染（随包 vendor，无 npm 依赖）+ 指标库 chunk（client.indicators.js，可构建），由仪表台第五分区懒加载",

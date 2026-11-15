@@ -504,6 +504,8 @@ async function features(cdp, log) {
   out.replayStartedOk = started !== null
   out.replayStartIdx = started === null ? null : started.replay.startIdx
   out.replayNoFuture = started !== null && started.meta !== null && started.meta !== undefined && started.meta.count === started.replay.idx + 1
+  out.replaySaved = await ev(cdp, `(() => { const raw = localStorage.getItem('cb.replay.v1'); if (!raw) return null; const o = JSON.parse(raw); return { idx: o.idx, active: o.active, bars: o.bars.length } })()`)
+  out.replaySavedOk = out.replaySaved !== null && out.replaySaved.active === true && started !== null && out.replaySaved.idx === started.replay.idx
   out.replayOpenAct = await ev(cdp, `(() => {
     const b = document.querySelector('[data-cb-replay-act="openLong"]'); if (!b || b.disabled) return 'MISS'; b.click(); return 'OK';
   })()`)
@@ -536,6 +538,11 @@ async function features(cdp, log) {
   }, 12000, '演练平仓').catch(() => null)
   out.replayClosedOk = closed !== null
   out.replayTradeCount = closed === null ? 0 : (Array.isArray(closed.replay.trades) ? closed.replay.trades.length : closed.replay.trades)
+  out.replayCash = closed === null ? null : closed.replay.cash
+  out.replayNet = closed === null ? null : closed.replay.netPnl
+  out.replayFees = closed === null ? null : closed.replay.fees
+  out.replayFeeOk = closed !== null && Number.isFinite(closed.replay.fees) && closed.replay.fees > 0 &&
+    Math.abs(closed.replay.cash - (100 + closed.replay.netPnl)) < 1e-6
   out.replayEndAct = await ev(cdp, `(() => {
     const b = document.querySelector('[data-cb-replay-act="end"]'); if (!b || b.disabled) return 'MISS'; b.click(); return 'OK';
   })()`)
@@ -566,6 +573,7 @@ async function features(cdp, log) {
     return d !== null && d.replay === null && d.phase === 'ready' ? d : null
   }, 20000, '退出演练').catch(() => null)
   out.replayExitOk = exited !== null
+  out.replayStorageCleared = await ev(cdp, `localStorage.getItem('cb.replay.v1') === null`)
 
   // ⑫ 工具栏可收起 / 展开（收起后所有 .cb-group 必须真的不占位）
   out.barCollapse = await ev(cdp, `(() => {
@@ -708,6 +716,12 @@ try {
       ok(`r${round} 演练：开多成交、略过推进、平仓入账`,
         f.replayHeldOk === true && f.replaySkipOk === true && f.replayClosedOk === true,
         `openAct=${f.replayOpenAct} held=${f.replayHeldOk} entry=${f.replayEntry} skip=${f.replaySkip}/${f.replaySkip2}/${f.replaySkipOk} close=${f.replayCloseAct}/${f.replayClosedOk} trades=${f.replayTradeCount}`)
+      ok(`r${round} 演练：手续费只计一次（现金 = 100 + Σ单笔净盈亏）`,
+        f.replayFeeOk === true,
+        `cash=${f.replayCash} net=${f.replayNet} fees=${f.replayFees}`)
+      ok(`r${round} 演练：开始写 localStorage、退出清掉（刷新可续）`,
+        f.replaySavedOk === true && f.replayStorageCleared === true,
+        `saved=${JSON.stringify(f.replaySaved)} cleared=${f.replayStorageCleared}`)
       ok(`r${round} 演练：主动结束出绩效弹窗（笔数/胜率/总盈利）+ B/S 可关`,
         f.replayEndedOk === true && f.replayEndStatsOk === true && f.replayMarksOn === true && f.replayMarksOffOk === true,
         `end=${f.replayEndAct}/${f.replayEndedOk} stats=${f.replayEndStatsOk} text="${String(f.replayEndText).slice(0, 160)}" marks=${f.replayMarksOn}/${f.replayMarksOffOk}`)
