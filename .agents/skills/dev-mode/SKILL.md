@@ -69,17 +69,17 @@ description: 'A-data 投资系统「开发模式」(id: dev) 岗位手册(E:\A-d
 - 池 `pool-cli`（新增池走 `新池脚手架.py`）· 因子 `alpha-cli` + `.agents\docs\因子系统.md` · 免费源 `free-source-data`
 - 域技能：`crypto-cli` / `ann-cli` / `rep-cli` / `fut-cli` / `live-cli` / `investment-desk` / `backup-cli` / `log-cli`
 - 审查 `deep-review` · 文档过期 `doc-sync` · 每日复盘 `daily-review` · 跨模式协作 `team-collab`
-- 仪表台 **K 线看板**（`apps\dsh_chart_board`，v1.2.8）：加密指标库在
+- 仪表台 **K 线看板**（`apps\dsh_chart_board`，v1.2.9）：加密指标库在
   `indicators\<market>\<family>\`（`<id>.json` + `engine=cb` 时 `<id>.calc.mjs` + 族 `README.md`），
   改完跑 `node tools\build-indicator-chunk.mjs` 重建 `ui\client.indicators.js`，判据 = 门禁
-  「看板指标库」域；v1.2.8 起交互 = 指标库/回测居中弹窗 + 每 pane 左侧「⚙ 设置」+ 导入回测自动跳时段/
+  「看板指标库」域；v1.2.9 起交互 = 指标库/回测居中弹窗 + 每 pane 左侧「⚙ 设置」+ 导入回测自动跳时段/
   一键清除 + 参数纯手输（0.001 精度、无滚轮）+ 主图标题行涨跌幅/振幅（**随十字光标换一根**）+ 主图高度预算（副图上限 6）
   + **年度截取**（工具栏「年度」，自动日线并铺满该年）+ 设置栏可收起/黄框可隐藏（偏好存 `cb.ui.v1`）
   + **逐根演练**（开始日期后只揭示到该根、每根必须开多/开空/平仓/略过、100 USDT 固定 10 保证金 ×10、
   次根开盘成交当根收盘结算、含影线强平、结束绩效 15 项 + 导出 CSV、B/S 标注、刷新续跑、1/2/3/空格快捷键、
-  未来按需分段加载、结束弹窗「再来一次」）；
-  真 GUI 判据 `tools\verify-real-gui.mjs`（**27 项**，含「十字光标移动后 barStat.index 必须变」「收起/隐藏可翻转」
-  「手续费只计一次：现金 = 100 + Σ净盈亏」「演练写/清 localStorage」「再来一次回到开始根」回归）；
+  未来按需分段加载、结束弹窗「再来一次」、持仓 HUD「强平价 X（±10%）」+ 主图红色虚线）；
+  真 GUI 判据 `tools\verify-real-gui.mjs`（**28 项**，含「十字光标移动后 barStat.index 必须变」「收起/隐藏可翻转」
+  「手续费只计一次：现金 = 100 + Σ净盈亏」「持仓 HUD 写强平价 + 主图强平价线」「演练写/清 localStorage」「再来一次回到开始根」回归）；
   口径与新增四步 → 该包 `README.md` / `indicators\README.md`
 - 预设与插件：`mode-preset` + 预设作者技能 `cordis-plugin-development` /
   `editing-cordis-compositions` / `cordis-composition-reference`（**已挂在开发模式**）

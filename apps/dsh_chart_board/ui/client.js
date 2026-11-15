@@ -1177,7 +1177,7 @@ window.__ModuleLoader__.load({
       showTradesRef.current = showTrades
 
       /** 当前已应用到图上的东西（chart 换了就整套重建）。 */
-      const appliedRef = useRef({ chart: null, ind: new Map(), lines: new Map(), tradeSig: '', replaySig: '' })
+      const appliedRef = useRef({ chart: null, ind: new Map(), lines: new Map(), tradeSig: '', replaySig: '', liqShown: false })
       const gearRafRef = useRef(0)
       const errorRef = useRef(null)
       /** 已注册进 KLineChart 的自定义指标/覆盖物名（kc 模块是全局单例，注册幂等）。 */
@@ -1314,7 +1314,7 @@ window.__ModuleLoader__.load({
             try { kc.dispose(node) } catch { /* 已销毁 */ }
           }
           chartRef.current = null
-          appliedRef.current = { chart: null, ind: new Map(), lines: new Map(), tradeSig: '', replaySig: '' }
+          appliedRef.current = { chart: null, ind: new Map(), lines: new Map(), tradeSig: '', replaySig: '', liqShown: false }
           // 只清图表自己的节点；**绝不** innerHTML='' 宿主（React）管辖的容器（根因，见 clearOwned 注释）。
           clearOwned(node)
         }
@@ -1659,6 +1659,7 @@ window.__ModuleLoader__.load({
           applied.lines.clear()
           applied.tradeSig = ''
           applied.replaySig = ''
+          applied.liqShown = false
         }
         const registered = registeredRef.current
 
@@ -1818,6 +1819,35 @@ window.__ModuleLoader__.load({
           applied.replaySig = replaySig
         }
 
+        // 5b) 持仓时把「强平价」画成主图红虚线：HUD 里那是价格，不是已经发生的事件。
+        const shot = replayRef.current
+        const liqVal = shot !== null && shot.active === true && shot.pos !== null ? Number(shot.pos.liq) : null
+        if (liqVal !== null && Number.isFinite(liqVal)) {
+          const liqStyles = {
+            line: { color: '#ef5350', style: 'dashed', size: 1 },
+            text: { color: '#ef5350', size: 10 },
+          }
+          try {
+            if (applied.liqShown === true) {
+              chart.overrideOverlay({ id: 'cbl_replay_liq', points: [{ value: liqVal }], styles: liqStyles, extendData: { label: '强平价' } })
+            } else {
+              const oid = chart.createOverlay({
+                name: HLINE_NAME,
+                id: 'cbl_replay_liq',
+                paneId: 'candle_pane',
+                points: [{ value: liqVal }],
+                lock: true,
+                styles: liqStyles,
+                extendData: { label: '强平价' },
+              })
+              if (oid !== null && oid !== undefined) applied.liqShown = true
+            }
+          } catch { /* 画不出来不影响 HUD */ }
+        } else if (applied.liqShown === true) {
+          try { chart.removeOverlay({ id: 'cbl_replay_liq' }) } catch { /* 忽略 */ }
+          applied.liqShown = false
+        }
+
         relayoutPanes()
         refreshGears()
       }, [variantOf, refreshGears, relayoutPanes, reportError])
@@ -1864,7 +1894,7 @@ window.__ModuleLoader__.load({
               return { id: p.getId(), top: b === null ? null : b.top, height: b === null ? null : b.height }
             }), [])
           return {
-            version: '1.2.8',
+            version: '1.2.9',
             phase,
             libLoaded: lib !== null,
             instances: (instances || []).map((x) => ({ iid: x.iid, id: x.id, params: x.params })),
@@ -2362,6 +2392,7 @@ window.__ModuleLoader__.load({
             cash += pnl
             trades.push({ ...pos, exitTime: bar.timestamp, exit: pos.liq, pnl, exitIdx: nextIdx, reason: 'liquidated' })
             marks.push({ ms: bar.timestamp, letter: pos.side === 'long' ? 'S' : 'B', price: pos.liq })
+            setNotice('强平：' + (pos.side === 'long' ? '多单' : '空单') + ' ' + fmtNum(pos.entry, 4) + ' → ' + fmtNum(pos.liq, 4) + '（' + (pos.side === 'long' ? '-' : '+') + (100 / REPLAY_LEVERAGE).toFixed(1) + '%），亏损 ' + fmtMoney(pos.margin + pos.openFee) + ' USDT')
             pos = null
           }
         }
@@ -3035,7 +3066,7 @@ window.__ModuleLoader__.load({
               : h('span', { key: 'pos', className: pos.side === 'long' ? 'cb-replay-long' : 'cb-replay-short' }, [
                   pos.side === 'long' ? '多 ' : '空 ',
                   fmtNum(pos.size, 5) + ' @ ' + fmtNum(pos.entry, 4),
-                  ' · 强平 ' + fmtNum(pos.liq, 4),
+                  ' · 强平价 ' + fmtNum(pos.liq, 4) + '（' + (pos.side === 'long' ? '-' : '+') + (100 / REPLAY_LEVERAGE).toFixed(1) + '%）',
                   ' · 保证金 ' + REPLAY_MARGIN + ' · 浮动 ' + fmtMoney(replay.unreal || 0),
                 ]),
           ]),
@@ -3342,7 +3373,7 @@ window.__ModuleLoader__.load({
       ChartBoardPanel: ChartBoardErrorBoundary,
       ChartBoardInner: ChartBoardPanel,
       ChartBoardErrorBoundary,
-      version: '1.2.8',
+      version: '1.2.9',
       vendor: 'klinecharts@10.1.0 (Apache-2.0)',
       loadVendor,
       loadLibrary,

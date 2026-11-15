@@ -516,6 +516,9 @@ async function features(cdp, log) {
   out.replayHeldOk = held !== null
   out.replayEntry = held === null ? null : held.replay.pos.entry
   out.replayLiq = held === null ? null : held.replay.pos.liq
+  out.replayHudText = await ev(cdp, `(() => { const el = document.querySelector('[data-cb-replay-hud]'); return el ? (el.innerText || '') : '' })()`)
+  out.replayHudLiqOk = held !== null && /强平价/.test(out.replayHudText) && Number.isFinite(out.replayLiq)
+  out.replayLiqLineOk = held !== null && Array.isArray(held.overlays) && held.overlays.some((o) => o.id === 'cbl_replay_liq')
   out.replaySkip = await ev(cdp, `(() => {
     const b = document.querySelector('[data-cb-replay-act="skip"]'); if (!b || b.disabled) return 'MISS'; b.click(); return 'OK';
   })()`)
@@ -733,6 +736,9 @@ try {
       ok(`r${round} 演练：手续费只计一次（现金 = 100 + Σ单笔净盈亏）`,
         f.replayFeeOk === true,
         `cash=${f.replayCash} net=${f.replayNet} fees=${f.replayFees}`)
+      ok(`r${round} 演练：持仓时 HUD 写「强平价」并在主图画强平价线`,
+        f.replayHudLiqOk === true && f.replayLiqLineOk === true,
+        `hud="${String(f.replayHudText || '').replace(/\s+/g, ' ').slice(0, 120)}" liq=${f.replayLiq} line=${f.replayLiqLineOk}`)
       ok(`r${round} 演练：开始写 localStorage、退出清掉（刷新可续）`,
         f.replaySavedOk === true && f.replayStorageCleared === true,
         `saved=${JSON.stringify(f.replaySaved)} cleared=${f.replayStorageCleared}`)
