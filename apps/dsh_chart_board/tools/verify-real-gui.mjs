@@ -358,6 +358,25 @@ async function features(cdp, log) {
   out.erPane = afterAdd !== null && afterAdd.panes.some((p) => String(p.id).startsWith('cbp_'))
   const erIid = afterAdd === null ? null : (afterAdd.instances.find((x) => x.id === 'er') || {}).iid
 
+  // ①b 新指标 CORR：指标库弹窗加自研 ER 后会关闭，重新打开再加 price_corr
+  out.reopenPicker = await clickText(cdp, '指标库…', 12)
+  out.pickerOpen2 = await waitFor(async () => (await ev(cdp, `!!document.querySelector('[data-cb-picker="open"]')`)), 8000, '指标库弹窗(第二次)').catch(() => false)
+  out.addCorr = out.pickerOpen2 ? await ev(cdp, `(() => {
+    const b = document.querySelector('[data-variant="price_corr"]');
+    if (!b) return 'MISS';
+    b.scrollIntoView({ block: 'center' });
+    b.click();
+    return 'OK';
+  })()`) : 'SKIP'
+  const basePaneCount = afterAdd === null ? 0 : afterAdd.panes.length
+  const afterCorr = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.instances.some((x) => x.id === 'price_corr') ? d : null
+  }, 8000, 'CORR 实例').catch(() => null)
+  out.corrMounted = afterCorr !== null && afterCorr.indicators.some((i) => i.name === 'CB_PRICE_CORR')
+  out.corrPane = afterCorr !== null && afterCorr.panes.length === basePaneCount + 1 &&
+    afterCorr.panes.some((p) => String(p.id).startsWith('cbp_'))
+
   // ② 副图 ⚙：调参必须走 overrideIndicator（不 dispose 重建，缩放不丢）
   out.gearOpen = erIid === null ? 'SKIP' : await ev(cdp, `(() => {
     const b = document.querySelector('[data-cb-gear="${erIid}"]') || [...document.querySelectorAll('.cb-pane-rail button')].find((x) => /ER/i.test(x.innerText || ''));
@@ -382,16 +401,24 @@ async function features(cdp, log) {
   }, 6000, 'ER 参数生效').catch(() => null)
   out.paramApplied = afterParam !== null
 
-  // ③ 边界线：加一条 → cbHLine 覆盖物出现；再删掉 → 覆盖物消失
+  // ③ 边界线：加一条 → cbHLine 覆盖物 +1；删掉 → 回到基线
+  //    指标自带的默认参考线（如 CORR 的 0 / ±0.5）也会进 lines，所以按基线增量断言。
+  const beforeLine = await debugState(cdp)
+  const baseLineCount = beforeLine === null ? 0 : beforeLine.lines.length
+  const baseHLineCount = beforeLine === null ? 0 : beforeLine.overlays.filter((o) => o.name === 'cbHLine').length
   out.lineAdd = await ev(cdp, `(() => { const b = [...document.querySelectorAll('[data-cb-drawer] button')].find((x) => /加一条/.test(x.innerText || '')); if (!b) return 'MISS'; b.click(); return 'OK' })()`)
   const afterLine = await waitFor(async () => {
     const d = await debugState(cdp)
-    return d !== null && d.lines.length === 1 ? d : null
+    return d !== null && d.lines.length === baseLineCount + 1 ? d : null
   }, 6000, '边界线').catch(() => null)
-  out.lineDrawn = afterLine !== null && afterLine.overlays.some((o) => o.name === 'cbHLine')
+  const newLine = afterLine === null || beforeLine === null
+    ? null
+    : afterLine.lines.find((l) => !beforeLine.lines.some((b) => b.lid === l.lid))
+  const newLid = newLine ? newLine.lid : ''
+  out.lineDrawn = newLid !== '' && afterLine.overlays.filter((o) => o.name === 'cbHLine').length === baseHLineCount + 1
   // 边界线数值：手输 3 位小数必须原样生效（参数/线值都走 text 输入，不用 number 的滚轮）
-  out.linePrecisionSet = await ev(cdp, `(() => {
-    const inp = document.querySelector('[data-line-value]');
+  out.linePrecisionSet = newLid === '' ? 'MISS' : await ev(cdp, `(() => {
+    const inp = document.querySelector('[data-line-value="${newLid}"]');
     if (!inp) return 'MISS';
     const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
     setter.call(inp, '68279.123');
@@ -400,15 +427,21 @@ async function features(cdp, log) {
   })()`)
   const afterPrecision = await waitFor(async () => {
     const d = await debugState(cdp)
-    return d !== null && d.lines.length === 1 && d.lines[0].value === 68279.123 ? d : null
+    const line = d === null || newLid === '' ? null : d.lines.find((x) => x.lid === newLid)
+    return line !== null && line !== undefined && line.value === 68279.123 ? d : null
   }, 5000, '边界线三位小数').catch(() => null)
   out.linePrecisionOk = out.linePrecisionSet === 'text' && afterPrecision !== null
-  out.lineRemove = await ev(cdp, `(() => { const b = [...document.querySelectorAll('[data-cb-drawer] button')].find((x) => (x.getAttribute('title') || '') === '删除这条线'); if (!b) return 'MISS'; b.click(); return 'OK' })()`)
+  out.lineRemove = newLid === '' ? 'SKIP' : await ev(cdp, `(() => {
+    const inp = document.querySelector('[data-line-value="${newLid}"]');
+    const row = inp ? inp.closest('.cb-line-row') : null;
+    const b = row ? [...row.querySelectorAll('button')].find((x) => (x.getAttribute('title') || '') === '删除这条线') : null;
+    if (!b) return 'MISS'; b.click(); return 'OK'
+  })()`)
   const afterLineRemoved = await waitFor(async () => {
     const d = await debugState(cdp)
-    return d !== null && d.lines.length === 0 ? d : null
+    return d !== null && d.lines.length === baseLineCount ? d : null
   }, 5000, '边界线删除').catch(() => null)
-  out.lineGone = afterLineRemoved !== null && !afterLineRemoved.overlays.some((o) => o.name === 'cbHLine')
+  out.lineGone = afterLineRemoved !== null && afterLineRemoved.overlays.filter((o) => o.name === 'cbHLine').length === baseHLineCount
 
   // ④ 关抽屉
   out.drawerClose = await ev(cdp, `(() => { const d = document.querySelector('[data-cb-drawer]'); if (!d) return 'MISS'; const b = [...d.querySelectorAll('button')].find((x) => (x.innerText || '').trim() === '关闭'); if (!b) return 'MISS'; b.click(); return 'OK' })()`)
@@ -630,7 +663,7 @@ async function features(cdp, log) {
   out.marketShownOk = out.marketShow === 'OK' && shown !== null && shown.ui.hideMarketNotice === false &&
     (await ev(cdp, `[...document.querySelectorAll('.cb-banner')].some((e) => /本版只接通加密/.test(e.innerText || ''))`)) === true
 
-  log.push('指标库+ER=' + String(out.erMounted) + ' 齿轮=' + String(out.gearOpen) + ' 调参=' + String(out.paramApplied) +
+  log.push('指标库+ER=' + String(out.erMounted) + ' CORR=' + String(out.corrMounted && out.corrPane) + ' 齿轮=' + String(out.gearOpen) + ' 调参=' + String(out.paramApplied) +
     ' 边界线=' + String(out.lineDrawn) + '/' + String(out.lineGone) + ' 成交点=' + String(out.tradeLegs) +
     ' 跳时段=' + String(out.tradeViewEnd) + ' 清除=' + String(out.tradeCleared) + ' 回最新=' + String(out.backOk) +
     ' 年度=' + String(out.yearOk) + '/' + String(out.yearAllOk) + '(limit=' + String(out.yearLimit) + ')' +
@@ -697,6 +730,8 @@ try {
       const f = boxHidden.feats || {}
       ok(`r${round} 指标库：弹窗卡片流可开、能加自研 ER、副图真建出`, f.pickerOpen === true && f.erMounted === true && f.erPane === true && f.pickerCards >= 10,
         `picker=${f.pickerOpen} cards=${f.pickerCards} mounted=${f.erMounted} pane=${f.erPane} after=${JSON.stringify(f.afterAdd)}`)
+      ok(`r${round} 新指标 CORR：能从指标库加入并建出副图`, f.pickerOpen2 === true && f.addCorr === 'OK' && f.corrMounted === true && f.corrPane === true,
+        `reopen=${f.reopenPicker} picker2=${f.pickerOpen2} add=${f.addCorr} mounted=${f.corrMounted} pane=${f.corrPane}`)
       ok(`r${round} 副图 ⚙：能开设置并调参生效（override 不重建）`, f.drawerPane === true && f.paramApplied === true,
         `gear=${f.gearOpen} drawer=${f.drawerPane} set=${f.paramSet} applied=${f.paramApplied}`)
       ok(`r${round} 参数输入是纯文本框（无 number 滚轮）、边界线支持三位小数`,

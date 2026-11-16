@@ -16,7 +16,7 @@ r"""看板指标库 —— 门禁域载体：仪表台 K 线看板的加密指�
 ## 本域跑什么（判据口径**一个字都不复制**）
 
   · `tools\build-indicator-chunk.mjs --check`：schema + README 覆盖 + **chunk 过期**（sourceHash 不符）判红；
-  · `tools\selftest-indicators-lib.mjs`：chunk 可执行 + meta 齐全 + hash 一致 + 4 个 cb 指标对拍。
+  · `tools\selftest-indicators-lib.mjs`：chunk 可执行 + meta 齐全 + hash 一致 + 5 个 cb 指标对拍。
 
 本脚本只是**门禁适配层**：跑两个工具、判退出码与结论行、把读数翻成门禁能读的判读。
 **要改判据请改工具**，不要在门禁侧写第二份口径（分叉 = 两套假判据）。

@@ -1,0 +1,24 @@
+{
+  "id": "price_corr",
+  "family": "corr",
+  "familyLabel": "CORR 价格相关系数",
+  "label": "价格相关系数 42",
+  "market": "crypto",
+  "kind": "pane",
+  "engine": "cb",
+  "order": 35,
+  "precision": 4,
+  "description": "N 根收盘价与时间序号的 Pearson 相关系数（−1..+1）；+1=完美上升直线，−1=完美下降直线，0=无线性趋势。",
+  "params": [
+    { "key": "n", "label": "窗口 N", "type": "int", "default": 42, "min": 2, "max": 1000, "step": 1 }
+  ],
+  "figures": [
+    { "key": "corr", "title": "CORR: ", "type": "line", "color": "#b388ff" }
+  ],
+  "lines": [
+    { "value": 0, "label": "零轴", "color": "#666666", "dashed": true },
+    { "value": 0.5, "label": "+0.5", "color": "#555555", "dashed": true },
+    { "value": -0.5, "label": "−0.5", "color": "#555555", "dashed": true }
+  ],
+  "calc": "price_corr.calc.mjs"
+}

@@ -3,9 +3,9 @@
  * selftest-indicators-lib.mjs —— 指标库自检（可证伪，rc=1 即红）。
  *
  * 覆盖：
- *   A. 生成的 chunk 能执行，meta 齐全（12 变体 / 10 族 / 每变体有参数与描述）；
+ *   A. 生成的 chunk 能执行，meta 齐全（13 变体 / 11 族 / 每变体有参数与描述）；
  *   B. chunk 的 sourceHash 与**当前源码**重算的 hash 一致（防"改了库没重建"）；
- *   C. 4 个 cb 指标与**独立的朴素实现**逐点对拍（≤1e-9），含前导 null 与等长断言；
+ *   C. 5 个 cb 指标与**独立的朴素实现**逐点对拍（≤1e-9），含前导 null 与等长断言；
  *   D. `er` 与 `er_signed` 绝对值恒等（口径交叉校验）。
  */
 import { readFileSync } from 'node:fs'
@@ -62,7 +62,7 @@ for (const mk of Object.values(meta.markets)) {
 ok(variants.length > 0, '指标库没有任何变体')
 const cbIds = variants.filter((v) => v.engine === 'cb').map((v) => v.id)
 ok(Object.keys(calc).length === cbIds.length, `cb calc 数 ${Object.keys(calc).length} != meta 里的 cb 变体数 ${cbIds.length}`)
-for (const id of ['cmo', 'vhf', 'er', 'er_signed', 'new2']) ok(typeof calc[id] === 'function', `${id}: 缺 calc`)
+for (const id of ['cmo', 'vhf', 'er', 'er_signed', 'price_corr', 'new2']) ok(typeof calc[id] === 'function', `${id}: 缺 calc`)
 
 // ---------- 4. 合成 bars ----------
 const N = 240
@@ -98,6 +98,27 @@ function naiveVHF(n, a, p) {
     const bot = win.slice(0, k).reduce((s, v) => s + v, 0) / k
     const dv = prefix[i] - prefix[i - n]
     out[i] = dv > 0 ? (a * (top - bot) / dv) : 0
+  }
+  return out
+}
+function naivePriceCorr(n) {
+  const out = new Array(N).fill(null)
+  for (let i = n - 1; i < N; i++) {
+    const win = C.slice(i - n + 1, i + 1)
+    const xm = (n - 1) / 2
+    let ym = 0
+    for (const v of win) ym += v
+    ym /= n
+    let sxy = 0, sxx = 0, syy = 0
+    for (let k = 0; k < n; k++) {
+      const dx = k - xm
+      const dy = win[k] - ym
+      sxy += dx * dy
+      sxx += dx * dx
+      syy += dy * dy
+    }
+    const den = Math.sqrt(sxx * syy)
+    out[i] = den > 0 ? sxy / den : 0
   }
   return out
 }
@@ -156,10 +177,14 @@ const erAbs = calc.er(bars, { n: 42 }).er
 for (let i = 0; i < N; i++) {
   ok(near(Math.abs(erSigned[i] ?? 0), erAbs[i] ?? 0, 1e-12), `er/er_signed 绝对值不等 @${i}`)
 }
+report('price_corr(42)', calc.price_corr(bars, { n: 42 }).corr, naivePriceCorr(42))
+report('price_corr(7)', calc.price_corr(bars, { n: 7 }).corr, naivePriceCorr(7))
 report('new2(4,16,21,42)', calc.new2(bars, { short: 4, long: 16, net: 21, er: 42, scale: 100 }).new2, naiveNEW2(4, 16, 21, 42, 100))
 
 // 前导 null 断言
 ok(calc.er(bars, { n: 42 }).er.slice(0, 42).every((v) => v === null), 'er 前 42 根不是 null')
+ok(calc.price_corr(bars, { n: 42 }).corr.slice(0, 41).every((v) => v === null), 'price_corr 前 41 根不是 null')
+ok(calc.price_corr(bars, { n: 7 }).corr.slice(0, 6).every((v) => v === null), 'price_corr(7) 前 6 根不是 null')
 ok(calc.vhf(bars, { n: 20, a: 1, p: 1 }).vhf.slice(0, 20).every((v) => v === null), 'vhf 前 20 根不是 null')
 ok(calc.new2(bars, { short: 4, long: 16, net: 21, er: 42, scale: 100 }).new2.slice(0, 42).every((v) => v === null), 'new2 前 42 根不是 null')
 ok(calc.cmo(bars, { n: 7, m: 1 }).cmo.length === N, 'cmo 长度 != bars')

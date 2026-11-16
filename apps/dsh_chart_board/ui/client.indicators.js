@@ -2,10 +2,10 @@
  * client.indicators.js —— 加密指标库（**生成文件，请勿手改**）
  *
  * 由 `tools/build-indicator-chunk.mjs` 从 `indicators/` 编译生成。
- *   sourceHash = cf66278adce95f20f59554863991b41e15f5792033b25ee05ceffdf5959864d0
- *   files      = 29
- *   variants   = 12
- *   生成时间   = 2026-11-14T06:01:58.942Z
+ *   sourceHash = 67ea9ee11e8e46d5b36ff9d05f76ab4ef9ba5d2a7a7b35bdaa13b089dc3e08d0
+ *   files      = 32
+ *   variants   = 13
+ *   生成时间   = 2026-11-16T02:09:53.155Z
  *
  * 改指标：改 indicators/<market>/<family>/ 下的 json/calc/README，然后重跑构建脚本。
  * Host 端 /chart-board/api/indicators 会返回实时 sourceHash；与这里不一致 ⇒ 页面提示需重建。
@@ -15,8 +15,8 @@ window.__ModuleLoader__.load({
   chunk: 'client.indicators.js',
   factory: (require) => {
     var meta = {
-  "sourceHash": "cf66278adce95f20f59554863991b41e15f5792033b25ee05ceffdf5959864d0",
-  "builtAt": "2026-11-14T06:01:58.943Z",
+  "sourceHash": "67ea9ee11e8e46d5b36ff9d05f76ab4ef9ba5d2a7a7b35bdaa13b089dc3e08d0",
+  "builtAt": "2026-11-16T02:09:53.156Z",
   "markets": {
     "crypto": {
       "market": "crypto",
@@ -216,6 +216,64 @@ window.__ModuleLoader__.load({
                 }
               ],
               "calc": "er_signed.calc.mjs"
+            }
+          ]
+        },
+        {
+          "id": "corr",
+          "label": "CORR 价格相关系数",
+          "variants": [
+            {
+              "id": "price_corr",
+              "family": "corr",
+              "familyLabel": "CORR 价格相关系数",
+              "label": "价格相关系数 42",
+              "market": "crypto",
+              "kind": "pane",
+              "engine": "cb",
+              "order": 35,
+              "precision": 4,
+              "description": "N 根收盘价与时间序号的 Pearson 相关系数（−1..+1）；+1=完美上升直线，−1=完美下降直线，0=无线性趋势。",
+              "params": [
+                {
+                  "key": "n",
+                  "label": "窗口 N",
+                  "type": "int",
+                  "default": 42,
+                  "min": 2,
+                  "max": 1000,
+                  "step": 1
+                }
+              ],
+              "figures": [
+                {
+                  "key": "corr",
+                  "title": "CORR: ",
+                  "type": "line",
+                  "color": "#b388ff"
+                }
+              ],
+              "lines": [
+                {
+                  "value": 0,
+                  "label": "零轴",
+                  "color": "#666666",
+                  "dashed": true
+                },
+                {
+                  "value": 0.5,
+                  "label": "+0.5",
+                  "color": "#555555",
+                  "dashed": true
+                },
+                {
+                  "value": -0.5,
+                  "label": "−0.5",
+                  "color": "#555555",
+                  "dashed": true
+                }
+              ],
+              "calc": "price_corr.calc.mjs"
             }
           ]
         },
@@ -706,6 +764,59 @@ function calc(bars, params) {
     }
   }
   return { cmo: out }
+}
+
+        return calc;
+      })(),
+    "price_corr": (function () {
+/* ---- crypto/corr/price_corr.calc.mjs ---- */
+/**
+ * 价格相关系数（CTI / Correlation Trend Indicator）
+ * r = Pearson(close_{i−N+1..i}, x = 0..N−1)
+ *   = Σ(x−x̄)(y−ȳ) / sqrt(Σ(x−x̄)² · Σ(y−ȳ)²)
+ *
+ * 窗口含当前根，前 N−1 根为 null。
+ * 每个窗口以最老一根收盘价为基准做中心化（d = y − ref），
+ * 避免价格绝对值大时 N·Σy² 与 (Σy)² 相减的灾难性抵消。
+ */
+function calc(bars, params) {
+  const n = bars.length
+  const out = new Array(n).fill(null)
+  if (n === 0) return { corr: out }
+
+  const N = Math.max(2, Math.round(Number(params.n)))
+  if (!Number.isFinite(N) || N > n) return { corr: out }
+
+  // x = 0..N−1：Σx、Σ(x−x̄)² 都是常数。
+  const Sx = (N * (N - 1)) / 2
+  const denomX = (N * N * (N * N - 1)) / 12
+
+  for (let i = N - 1; i < n; i++) {
+    const start = i - N + 1
+    const ref = Number(bars[start].close)
+    let Sd = 0
+    let Sd2 = 0
+    let Swd = 0
+    for (let k = 0; k < N; k++) {
+      const d = Number(bars[start + k].close) - ref
+      Sd += d
+      Sd2 += d * d
+      Swd += k * d
+    }
+
+    const denomY = N * Sd2 - Sd * Sd
+    // 价格不变（或方差小于浮点噪声）时线性相关无定义，约定输出 0。
+    if (denomY > 1e-12 * Math.max(N * Sd2, 1)) {
+      let r = (N * Swd - Sx * Sd) / Math.sqrt(denomX * denomY)
+      if (r > 1) r = 1
+      else if (r < -1) r = -1
+      out[i] = r
+    } else {
+      out[i] = 0
+    }
+  }
+
+  return { corr: out }
 }
 
         return calc;

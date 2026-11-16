@@ -7,6 +7,7 @@
 | `cmo` | `cmo` | 副图 | 钱德动量振荡器（按 M 根重采样） |
 | `vhf` | `vhf` | 副图 | 垂直水平过滤：趋势强度 / 噪音 |
 | `er` | `er`、`er_signed` | 副图 | Kaufman 效率比；有向版取值 −1..+1 |
+| `corr` | `price_corr` | 副图 | N 根收盘价与时间序号的 Pearson 相关（CTI，−1..+1） |
 | `new2` | `new2` | 副图 | 净涨跌 × 有向 ER42 × 波动压缩倍数（策略 `ts_new2` 的信号本体） |
 | `ma` | `ma`、`ema` | 主图叠加 | 简单均线 / 指数均线 |
 | `macd` | `macd` | 副图 | KLineChart 内置 MACD |

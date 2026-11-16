@@ -614,7 +614,7 @@ GATES = [
     #    "指标没出来"，不会报错。本域 = 门禁接线（只调用两个已交付工具，口径不复制）：
     #      · `build-indicator-chunk.mjs --check`：schema + 参数可调 + 族/市场 README 覆盖
     #        + **chunk sourceHash 与源码不一致即红**（过期就是页面在跑旧算法）；
-    #      · `selftest-indicators-lib.mjs`：chunk 可执行 + meta 齐全 + 4 个 cb 指标与朴素
+    #      · `selftest-indicators-lib.mjs`：chunk 可执行 + meta 齐全 + 5 个 cb 指标与朴素
     #        oracle 逐点对拍（≤1e-9）+ er/er_signed 绝对值恒等。
     #    fail-closed：Node 缺失 / 工具起不来 / 超时 / 结论行缺失 / 库为空 ⇒ 一律判红；
     #    适配层**每次**在临时副本上自证三种红（删 chunk / 参数越界 / README 漏 id）与一种绿，

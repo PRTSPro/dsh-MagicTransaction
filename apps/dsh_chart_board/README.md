@@ -24,6 +24,8 @@
 每根必须选 开多/开空/平仓/略过 才看下一根；100 USDT 起步、固定 10 USDT 保证金 × 10 倍、0.05%/边手续费、
 **次根开盘成交、当根收盘结算、含影线强平**；结束弹窗出绩效并可导出 CSV，图上可用 **B/S** 标出开平仓；
 刷新页面可从上次那根继续，支持 `1/2/3/空格` 快捷键。
+**v1.3.0（2026-11-16）= 价格相关系数**：新增 `corr/price_corr`（CTI，N 根收盘价与时间序号的 Pearson
+相关，−1..+1），指标库 11 族 / 13 变体；窗口含当前根、前 N−1 根为空，与 ER/VHF 互补。
 
 - 定位：**看行情 + 验证信号**（不做自由画线工具、不做多标的对比、不做多窗口）。
 - 范围：**加密域已通**（`ducklake_crypto_v2.kline`，时间轴 **UTC naive**）；
@@ -44,7 +46,7 @@ apps/dsh_chart_board/                 Host 半（Node ESM，ctx.webServer 路由
   tools/build-vendor-chunk.mjs        第三方 UMD → 包内 chunk（带外壳；可复跑）
   tools/build-indicator-chunk.mjs     **指标库 → ui\\client.indicators.js**（schema/README 覆盖/sourceHash；`--check` 给门禁）
   tools/lib/library-hash.mjs          指标库指纹（Host `/api/indicators` 与构建器共用，只此一份）
-  tools/selftest-indicators-lib.mjs   指标库自检：chunk 可执行 + meta 齐全 + 4 个 cb 指标逐点对拍
+  tools/selftest-indicators-lib.mjs   指标库自检：chunk 可执行 + meta 齐全 + 5 个 cb 指标逐点对拍
   tools/verify-chunk.mjs              chunk/模块加载回归（复刻 dsh-client-modules 语义）
   tools/check-client-plugin-shape.mjs 判据 0a（静态）：每个 dsh.client 包的 factory 返回值必须是 Cordis 插件
   tools/verify-plugin-load.mjs       判据 0b（动态）：按真实 boot graph 逐包 import 一次，形态不符即红
@@ -56,7 +58,7 @@ apps/dsh_chart_board/                 Host 半（Node ESM，ctx.webServer 路由
   tools/selftest-indicators.py        判据 3 下半：独立实现对拍（≤1e-6）
   indicators/                         **指标库源码（按市场分目录；一族一文件夹，变体同放）**
     README.md                         契约：JSON 字段表 / 参数 schema / 新增 4 步 / 为什么构建
-    crypto/README.md                  市场清单（当前 10 族）
+    crypto/README.md                  市场清单（当前 11 族）
     crypto/<family>/README.md         族说明（口径 + 参数语义 + 变体差异）
     crypto/<family>/<id>.json         变体声明（参数范围/默认值/图形/默认边界线）
     crypto/<family>/<id>.calc.mjs     自研算法（仅 engine:"cb"；纯函数、零 import）
@@ -278,7 +280,7 @@ forward/backward，指标也自然只算到当前根（不是靠遮罩）。
   结束弹窗「图上标出 B/S：开/关」可隐藏。强平也记一笔（多记 S、空记 B，价 = 强平价）。
 - **锁定**：演练期间 标的/周期/年度/根数/指标库/成交点/刷新 全部禁用；退出演练回到正常图并恢复原成交点。
 - **判据**：`verify-real-gui.mjs` 的演练 7 条断言（只揭示当前根 / 开平仓入账 / 手续费只计一次 /
-  强平价文案与红线 / localStorage 续跑与退出清理 / 绩效弹窗 + B/S / 再来一次 / 退出恢复正常图），整轮 28/28。单次强平另有任务工作区探针
+  强平价文案与红线 / localStorage 续跑与退出清理 / 绩效弹窗 + B/S / 再来一次 / 退出恢复正常图），整轮 29/29。单次强平另有任务工作区探针
   `工作区\看板指标库_20261114\_dbg_replay_liq.mjs`：2025-10-10 BTC 1h 开多（entry 121,682.2、liq 109,513.98），
   20 根内触发，`cash 99.95 → 89.95`（损失恰 10 USDT）、`marks=2`、`trades=1`，截图 `_dbg-out\26_replay_liq.png`。
   续跑/快捷键另有 `_dbg_replay_resume.mjs`（刷新后 idx 753 恢复、空格键推进、退出后 storage 为 null）。
@@ -329,7 +331,7 @@ node apps\dsh_chart_board\tools\verify-chunk.mjs
 node apps\dsh_chart_board\tools\selftest-host.mjs
 # 指标库：schema/README 覆盖/chunk 是否过期（--check 不写盘）
 node apps\dsh_chart_board\tools\build-indicator-chunk.mjs --check
-# 指标库自检：chunk 可执行 + meta 齐全 + 4 个自研指标与朴素 oracle 逐点对拍（≤1e-9）
+# 指标库自检：chunk 可执行 + meta 齐全 + 5 个自研指标与朴素 oracle 逐点对拍（≤1e-9）
 node apps\dsh_chart_board\tools\selftest-indicators-lib.mjs
 # 判据 2：bar 与 lake 逐位对拍（先跑 selftest-host 生成 _evidence\bars_dump.json）
 E:\A-data\.venv\Scripts\python.exe apps\dsh_chart_board\tools\selftest-data.py
@@ -351,7 +353,7 @@ Python 工具从**自己文件位置**推仓根，不写盘符字面量（门禁
 它用 headless Chrome 进**真实 3080 仪表台**（token 见「已知限制」最后一条）→ 打开会话 → 「仪表台」→
 「K 线看板」，然后做交互压测（逐根 hover / 滚轮缩放 / 拖动翻页 / 快切 8 个周期 / 切标的 / 改窗口尺寸 /
 容器压到 0 尺寸再恢复 / 分区离开再切回），**并在末尾跑 v1.2.0~v1.2.6 的功能断言**：
-① 指标库弹窗可开（12 张卡片）、加自研 ER 后副图真建出；② 副图 ⚙ 能开设置、改参数后 `CB_ER.calcParams` 真变（override 不重建）；
+① 指标库弹窗可开（13 张卡片）、加自研 ER 后副图真建出、加 CORR 后 `CB_PRICE_CORR` 挂载并新建副图；② 副图 ⚙ 能开设置、改参数后 `CB_ER.calcParams` 真变（override 不重建）；
 ③ 边界线加一条 `cbHLine` 出现、删掉消失；④ 成交点能列出回测 run、导入后 `legs>0`、`CB_TRADES` 挂上主图，
 **且 `tradeMarks>0`（数值价）+ `tradeDraw=true`（自绘）**；⑤ 选 run 后自动跳时段；⑥ 一键清除成交点 + 回到最新；
 ⑦ 年度选 2025 ⇒ 日线 365 根、窗口右端 2026-01-01；⑧ 选「全部」⇒ 恢复原周期/根数并回到最新；
@@ -364,9 +366,9 @@ Python 工具从**自己文件位置**推仓根，不写盘符字面量（门禁
 ⑯ 手续费只计一次（`cash === 100 + Σ单笔净盈亏`，且 `fees>0`）；
 ⑰ 演练开始即写 `localStorage['cb.replay.v1']`、退出后清空（刷新可续）；
 ⑱ 主动结束出绩效弹窗（笔数/胜率/总盈利 + 15 项）且 B/S 可关；⑲ 结束弹窗「再来一次」回到开始根、0 笔；
-⑳ 退出演练（`replay=null`、`phase=ready`）。
-每轮断言「页面没白屏 + 看板仍挂着 + 落绘达基线 + 看板范围内 0 console 错误」；**28/28 PASS**（2026-11-15 `--tag v18b` 实测，
-`marks=642`、`painted=47831`、`density=4.44%`、`year=true/true(limit=365)`、`first=2025-01-01 00:00:00`、
+⑳ 退出演练（`replay=null`、`phase=ready`）；㉑ 新指标 CORR 能从指标库加入并建出副图（`CB_PRICE_CORR` 挂载 + 新建 `cbp_` 副图）。
+每轮断言「页面没白屏 + 看板仍挂着 + 落绘达基线 + 看板范围内 0 console 错误」；**29/29 PASS**（2026-11-16 `--tag corr2` 实测，
+`marks=642`、`painted=50722`、`density=4.72%`、`CORR=true`、`year=true/true(limit=365)`、`first=2025-01-01 00:00:00`、
 `paramType=text`、`lineOk=true`、`stats="涨跌幅 +0.97% 振幅 1.40%"`、
 `seen=[{"i":417,"chg":"-0.109"},{"i":448,"chg":"-0.336"},{"i":478,"chg":"-0.885"}]`、
 `收起栏=true/true/true`、`黄框=true/true`、`演练=true/true/true(idx=750,noFuture=true,trades=1)`、
