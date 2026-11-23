@@ -19,6 +19,25 @@ r"""原始层覆盖规则（配置正本）—— "某个 lake 表的日子，�
     ident_lag   原始层文件的 ident 模板（按 lake 的一行推导）；`None` = 只判"该日有文件"
     id_cols     逐标识细判时**从 lake 取哪几列**（缺省 `[id_col]`）；模板里出现的占位符
                 必须都能由它供应（如 `crypto.kline` 要 `symbol`+`freq` 两列）
+    id_where    可选：**只在这个 lake 行的子集上**要求原始层字节（SQL 谓词，如
+                `source <> 'binance'`）。用途 = 同一张表里不同**落地通道**的字节需求不同时，
+                把期望集合锚在"字节只能从这条通道的重建路径取"的那部分行上。
+                ⚠️ 谓词由本文件作者书写（不走命令行输入）；**不许带表别名**（判据的 SQL
+                只有裸列名，没有 alias）。⚠️ 它同时作用于粗判（日）与细判（标识），
+                但**不作用于 RW-3 新鲜度**（那是域级"最新一天"口径，与行子集无关）。
+                🔴 加它的正确姿势是"先量准不加会假红多少"，见 `crypto.mark_price` 的立条依据。
+    derived_evidence  可选：某些标识的**源字节不是"逐标的响应"**时，指定替代证据源。
+                当前唯一取值 `"metrics"`：当某个 (日 × 标识) 在 lake 里**只有
+                `period='5m'` 的行**（那些行由 `metrics_5m` 派生，源侧从未有过对应的
+                REST 响应），证据改为「当日原始层有 `<SYM>.metrics`」。
+                🔴 四条硬约束（少一条就变成静默降级）：
+                  ① **逐标识**判定：同一 (日×标的) 只要还有非 5m 行，那些标识仍按原口径；
+                  ② sidecar 必须自证（`derived_from=='metrics_5m'` ∧ `period=='5m'` ∧
+                     `covered_symbols` 是正整数 ∧ 当日 metrics 档数 ≥ covered_symbols），
+                     否则判红（fail-closed）；
+                  ③ 缺 metrics 档的标的**照样判红并点名** `<SYM>.metrics`；
+                  ④ 只有显式登记了本字段的规则才走这条路（禁止全局开关 —— 其它数据集
+                     一个字节的判定都不许被顺带放宽）。
     spec        说明（给人读，会在 FAIL 明细里带出来）
     known       已知/已接受的缺口（登记在 `_state\原始层\已接受缺口.json`，补拉修好后要清）
 
@@ -31,6 +50,9 @@ r"""原始层覆盖规则（配置正本）—— "某个 lake 表的日子，�
     cover_probe     从**字节**解析覆盖区间的方式（`""` = 只信 `.meta.cover`）：
                 · `"binance_json"` Binance klines/funding/stats 的原样 JSON
                 · `"fut_jsonp"`     新浪 jsonp（`var _t=([...]);`，多周期合并成一份）
+                · `"vision_zip_csv"` data.binance.vision 归档（gzip 包 ZIP、ZIP 内是 CSV，
+                    按 `open_time`/`calc_time` 等时间列取日集合；与 `binance_json` 的区别
+                    只在**不认 JSON**，用于"载荷确定是归档 ZIP"的源，取证强度同样 = 字节）
                 · `"tencent_day"`   腾讯 fqkline day（`data.<code>.day=[[日,…],…]`）
                 ⚠️ **字节 > 元数据**：prober 能解析时以解析结果为准，`.meta.cover` 只作兜底；
                    两者都有且**冲突**时单独计数（`cover_meta_conflict`）——不许静默采信元数据。
@@ -44,6 +66,23 @@ r"""原始层覆盖规则（配置正本）—— "某个 lake 表的日子，�
    真有不补的存量，登记进「已接受缺口」账本并写理由。
 """
 from __future__ import annotations
+
+import csv
+from bisect import bisect_right
+from datetime import datetime, timedelta
+from pathlib import Path
+
+try:  # 路径单一来源 = `scripts\v2\路径.py`（下面只用 ROOT，不另写死盘符）
+    from 路径 import ROOT as _ROOT
+except Exception:  # pragma: no cover - 裸导入/容器兜底（与 `路径.py` 同规则）
+    import os
+
+    # 兜底也**不写死盘符**：与 `路径.py::_resolve_root()` 完全同规则 ——
+    # `ADATA_ROOT` 优先，缺省 = 本文件上两级（`scripts\v2\原始层规则.py` → 仓根），
+    # 从快照恢复到别处 / 容器裸导入时跟着走。⚠️ 必须是上一级 `parents[2]`（不是 `parents[1]`：
+    # 那是 `scripts\`，会错一级）；且必须返回 `Path`（下面 `CALENDAR_CSV = _ROOT / "元数据" / …`
+    # 是做路径拼接，原先的 str 兜底一旦真被触发就 TypeError —— 2026-11-17 一并修正）。
+    _ROOT = Path(os.environ.get("ADATA_ROOT") or Path(__file__).resolve().parents[2])
 
 #: lake 表 → 原始层覆盖规则
 RULES: list[dict] = [
@@ -142,6 +181,16 @@ RULES: list[dict] = [
     #    与 `fut_main` 的行推不出精确对应），证"那天日更真跑过"。
     #    ⚠️ 强度说实话：日级只证"那天有输入"，不证"派生得对"。派生正确性由
     #    `期货质检.py`（F1~F9）与 `加密重建对拍`/业务层重建负责，本表不重复造。
+    #
+    # 🔴 2026-11-14 加 `night_session_label=True`（b2 的 RW-1 连两日红）：
+    #    这两张表的 `trading_day` 是**夜盘归属后的标签**，`期货日更.py` 在 T 日 03:5x 跑完
+    #    会先把 **T+1** 的映射/OI 预置写进去（实测 2026-11-14 03:58~03:59 落
+    #    `trading_day=2026-11-16` 的 fut_main 83 行 / fut_oi_daily 856 行，而 11-16 是
+    #    下一个交易日、当晚还没有自己的运行日目录）。旧判据按"有行 ⇒ 那天该有原始层目录"
+    #    判 ⇒ **每天必然红最后一天**（lake_days 25 / raw_days 24 / missing 1）。
+    #    ⇒ 判据侧把这一种「前视标签」摘成"待判日"（不进缺口、不登记豁免账本）：
+    #      d > max(已有原始层日) 且 d 恰好是 max 之后**第一个**开市日 且 其前一开市日已有目录。
+    #      真实缺日（中间某天没落）**照旧判红** —— 摘的只是"未来标签"这一种。
     {
         "name": "fut.main",
         "domain": "fut",
@@ -151,6 +200,7 @@ RULES: list[dict] = [
         "lake_since": "@INIT",
         "id_col": None,
         "ident_lag": None,              # 日级：只判"该交易日有原始层输入"
+        "night_session_label": True,    # trading_day 是夜盘归属标签 ⇒ 未来标签日不算缺
         "spec": "每个有主力合约映射的交易日，原始层该有当天的 contracts_*/合约 jsonp"
                 "（派生表；日级判据只证当天日更真跑过）",
     },
@@ -163,6 +213,7 @@ RULES: list[dict] = [
         "lake_since": "@INIT",
         "id_col": None,
         "ident_lag": None,              # 日级（同上）
+        "night_session_label": True,    # 同上（OI 与主力映射同一轮预置）
         "spec": "每个有持仓量的交易日，原始层该有当天输入（F6「同日」证据表；日级判据）",
     },
     # 品种清单（2026-11-11 登记）：**全量快照**（82 行、`updated_at` 只有一个值簇）⇒
@@ -264,6 +315,50 @@ RULES: list[dict] = [
         "spec": "每个有资金费的 (UTC 日 × 标的) 都要有一份覆盖它的响应"
                 "（区间响应的字节可在更早的目录里，须能从字节证明；退市标的的月档 ZIP 算）",
     },
+    # ── 标记价归档（markPriceKlines，2026-11-18 登记，DEF-20261112-16）──────────────
+    #
+    # 🔴 这条规则守的是「**只能由归档重建的**标记价」，**不是**"每个 funding 行都要有标记价归档"。
+    #    为什么不能一概要求（2026-11-18 只读实测，读数就是本条的立条依据）：
+    #      · REST 通道的 `funding` JSON **自带 `markPrice`** ⇒ 标记价字节就在 `<SYM>.funding`
+    #        里，已由 `crypto.funding` 守着；再要求 `<SYM>.markPriceKlines.1h` = 要求同一事实
+    #        落两份字节 ⇒ **假红**：@INIT 窗口（2026-10-13~11-17）18,883 个 (日×标的) 里会有
+    #        **16,432 个**被判缺（命中率仅 12.98%）—— 因为归档**只对待补的行才落**。
+    #      · 真正离不开归档的 = **非 REST 通道**的行：当前只有静态站 `binance-vision`
+    #        （`fundingRate` 月档 ZIP 里没有 markPrice 列，`落地\加密归档源.fill_mark_price_rows`
+    #        必须拿 markPriceKlines 把标记价补齐）⇒ `id_where` 把期望集合锚在这批行上。
+    #      · 该批在 @INIT 窗口实测 = **57 个 (日×标的)**：EOSUSDT / FRONTUSDT / MATICUSDT
+    #        三只 `DELISTED_ARCHIVED` × 19 天（2026-10-13~10-31），字节在
+    #        `crypto\2026-10-01\<SYM>.markPriceKlines.1h.gz`（2026-10-01 目录里 130 份月档，
+    #        含这 3 只；实测每份解出 31 个日）⇒ 期日目录 + 字节取证认得，缺口 0。
+    # ⚠️ **未覆盖的一类**（口径上分不出来，别当成已覆盖）：REST 行**当初** markPrice 为空、
+    #    事后由归档补上的 —— 补完后它与 REST 自带值的行长得一样（`funding` 没有 provenance 列）。
+    #    实测 @INIT 以来这类 **0 行**；存量 1,014 行全在 2023 年之前（早于 @INIT，不在判据窗口）。
+    # ⚠️ **新增数据通道时必须回来复核本条**：若某新通道的载荷**自带** markPrice，
+    #    `source <> 'binance'` 就会给它判假红 ⇒ 那时要么把它加进白名单、要么改口径。
+    # ⚠️ hourly 齐不齐**不在本条**（本条只判"该日×标的有没有覆盖它的标记价字节"）：
+    #    逐小时完备性由 `加密质检.py` 的 C10（标记价可用率 + 三分支归因）与 C16 判。
+    {
+        "name": "crypto.mark_price",
+        "domain": "crypto",
+        "key": "crypto",
+        "table": "funding",             # 标记价是 funding 的列（lake 里没有独立表）
+        "date_col": "",                 # 用 CAST(funding_time AS DATE)
+        "lake_since": "@INIT",
+        "id_col": "symbol",
+        "id_where": "source <> 'binance'",
+        "ident_lag": "{symbol}.markPriceKlines.1h",
+        # daily 档（`<YYYY-MM-DD>\<SYM>.markPriceKlines.1h.daily.gz`）= 同一事实的另一种
+        # 归档形态 ⇒ 算齐。⚠️ 实测现有 799 份 daily **全部早于 @INIT**（2025-10~2026-06），
+        # 窗口内不存在 daily 形态 ⇒ 这一行是给将来 daily 兜底留的口径，不是当前读数来源。
+        "ident_alts": ["{symbol}.markPriceKlines.1h.daily"],
+        "cover_semantics": True,
+        # 月档 = gzip 包 ZIP、ZIP 内是 klines CSV（表头 `open_time`，毫秒）⇒ 按时间列取日集合
+        "cover_probe": "vision_zip_csv",
+        "cover_back_days": 60,
+        "spec": "非 REST 通道（静态站归档）的每个 (UTC 日 × 标的) 都要有一份覆盖它的"
+                "标记价响应（markPriceKlines 月/日档，字节须能证明覆盖该日）；"
+                "REST 行的标记价随 `.funding` JSON 落地，由 `crypto.funding` 守",
+    },
     # ── 加密统计族三兄弟（2026-11-11 登记，DEF-20261110-63）──────────────────
     #
     # 🔴 为什么现在登记：本源类**从 2026-10 起就在写原始层**（`加密日更.py` 逐标的落
@@ -285,6 +380,13 @@ RULES: list[dict] = [
         "lake_since": "@INIT",
         "id_col": "symbol",
         "ident_lag": "{symbol}.open_interest",
+        # 派生证据源（A 方案，2026-11-19 老板批；实测依据见本族上方注释的「派生单元」段）：
+        # `open_interest` 在 2026-09 之后同时有 1h（REST，落 `<SYM>.open_interest`）与
+        # 5m（从 `metrics_5m` 派生，源侧无逐标的响应）两种行 ⇒ **只有 5m 行**的标识认
+        # 当日 `<SYM>.metrics`；还有 1h 行的标识仍按原口径要 `<SYM>.open_interest`。
+        # 实测（只读）：2026-10-13~11-18 的 316 条"缺"**全部**是只有 5m 行的标的，
+        # 且当日 `<SYM>.metrics` **316/316 全在**。
+        "derived_evidence": "metrics",
         "cover_semantics": True,
         "cover_probe": "binance_json",
         "cover_back_days": 60,
@@ -304,6 +406,15 @@ RULES: list[dict] = [
         "id_col": "symbol",
         "id_cols": ["symbol", "kind"],
         "ident_lag": "{symbol}.long_short.{kind}",
+        # 派生证据源（A 方案，2026-11-19 老板批）。这一族最典型：
+        # `top_trader_account` / `top_trader_position` 两个口径**只有 5m 派生行**
+        # （原始层从来没有 `<SYM>.long_short.top_trader_*` 这种文件，落地脚本也不产），
+        # 而 `global_account` / `top_account` / `top_position` 有 1h 的 REST 响应。
+        # ⇒ 逐**标识**判：只有 5m 行的那个 kind 认当日 `<SYM>.metrics`；
+        #    有 1h 行的 kind 仍按原口径要 `<SYM>.long_short.<kind>`。
+        # 实测（只读）：37,753 条"缺"里 37,628 条是这类"标的另有 1h、但这个 kind 只有 5m"，
+        # 125 条是整只标的只有 5m；**37,753/37,753 当日都有 `<SYM>.metrics`**。
+        "derived_evidence": "metrics",
         "cover_semantics": True,
         "cover_probe": "binance_json",
         "cover_back_days": 60,
@@ -318,6 +429,10 @@ RULES: list[dict] = [
         "lake_since": "@INIT",
         "id_col": "symbol",
         "ident_lag": "{symbol}.taker_ratio",
+        # 派生证据源（A 方案，2026-11-19 老板批）：口径同 `crypto.open_interest`。
+        # 实测（只读）：2026-10-13~11-18 的 4 条"缺"全是只有 5m 行的标的，
+        # 且当日 `<SYM>.metrics` **4/4 全在**。
+        "derived_evidence": "metrics",
         "cover_semantics": True,
         "cover_probe": "binance_json",
         "cover_back_days": 60,
@@ -594,8 +709,79 @@ LIMITS: dict[str, dict] = {
     "etf": {"budget_s": 1800, "lookback_days": 1},
 }
 
+# ── "最近一个已收盘交易日" —— 给**只能取最新 session 快照**的域钉目标日 ──────────
+#: ETF 收盘时刻（与 `落地\ETF日更.py::ETF_CLOSE_HHMM` 同源；改一处要改两处）
+ETF_CLOSE_HHMM: tuple[int, int] = (15, 30)
+#: 交易日历（与 `交易日历.py::DEFAULT_PATH` **同一个权威文件**）
+CALENDAR_CSV: Path = _ROOT / "元数据" / "交易日历.csv"
+
+#: 开市日缓存 `(升序 YYYYMMDD 列表, 日历覆盖到的最大 cal_date)`
+_CAL_CACHE: tuple[list[str], str] | None = None
+
+
+def _calendar_open_days() -> tuple[list[str], str]:
+    """→ `(全部开市日升序 YYYYMMDD, 日历覆盖到的最大 cal_date)`；读不到 → `([], "")`。
+
+    用 **stdlib csv** 读而不是 `交易日历.read_calendar`（那是 pandas）：本模块被
+    `日更机械.py --plan` 这类**纯判据路径**导入，不该为一个日期把 pandas 拖进来。
+    读失败**不抛**（配置模块不许因为一个日期把整条补拉链搞挂），调用方退回周末规则。
+    """
+    global _CAL_CACHE
+    if _CAL_CACHE is None:
+        try:
+            with CALENDAR_CSV.open("r", encoding="utf-8-sig", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            opens = sorted(str(r["cal_date"]).strip() for r in rows
+                           if str(r.get("is_open", "")).strip() == "1")
+            last_known = max(str(r["cal_date"]).strip() for r in rows)
+            _CAL_CACHE = (opens, last_known)
+        except Exception:  # noqa: BLE001 - 日历缺失/缺列/编码坏 ⇒ 退回周末规则
+            _CAL_CACHE = ([], "")
+    return _CAL_CACHE
+
+
+def last_closed_session(now: datetime | None = None) -> str:
+    r"""最近一个**已收盘交易日**的 ISO 日期（`YYYY-MM-DD`）—— 补拉链要给 `--end` 的那个日子。
+
+    为什么不直接用 `落地\ETF日更.py::default_end()`
+    ----------------------------------------------
+    `default_end()` 刻意**不引交易日历**（对 bfq/qfq 重跑无害：多拉一遍而已）。但
+    **批次行情通道（`--day-source batch`）只能拿到"源侧最新一个 session"的快照**，
+    而 `parse_batch()` 用 `field[30]`（源时间戳）与目标日**逐字符比对**（日期闸）：
+    目标日 ≠ 快照所属日 ⇒ **整批 `skipped_date` ⇒ 0 行 ⇒ rc=1**。
+    ⇒ 节假日早晨若只按"退一天 + 退周末"，目标日会落在**节假日**上（源侧没有那天的 bar），
+    每年国庆/春节/清明等约 10 个晚上会**假红**。这里用日历取"≤ 该日的最后一个开市日"，
+    与源快照必然同日 ⇒ 该步在"没有新数据"的夜里是**干净的 rc=0 / 0 新增**。
+
+    规则（与 `default_end()` 同源的**前半段**，再叠日历）：
+      ① 调用时刻 `< 15:30` ⇒ 先把日子退一天（今天没收盘，不可能有今天的 bar）；
+      ② 日历**覆盖到这一天**（`日子 ≤ 最大 cal_date`）⇒ 取日历里 ≤ 它的最后一个开市日；
+      ③ 日历读不到 / 不覆盖这一天（过期未刷）⇒ 退回 `default_end()` 同款
+         "退一天 + 退周末"（失败可见：目标日错 ⇒ 日期闸挡下数会被打印出来）。
+
+    ⚠️ 本函数**只决定"钉哪一天"**，不放宽任何守卫：`ETF日更.py` 那条
+    「`--day-source≠tx` 必须同时给 `--end`」的 fail-closed 守卫一字未改。
+    """
+    now = now or datetime.now()
+    d = now.date()
+    if (now.hour, now.minute) < ETF_CLOSE_HHMM:
+        d -= timedelta(days=1)
+    ds = d.strftime("%Y%m%d")
+    opens, last_known = _calendar_open_days()
+    if opens and last_known and ds <= last_known:
+        i = bisect_right(opens, ds) - 1
+        if i >= 0:
+            return datetime.strptime(opens[i], "%Y%m%d").date().isoformat()
+    while d.weekday() >= 5:                      # 兜底：与 default_end() 完全同款
+        d -= timedelta(days=1)
+    return d.isoformat()
+
+
 #: 每域的补拉入口（**复用各域已有的补漏命令**，不另写拉取逻辑）。
 #: 占位符：{PY} / {DAYS} / {END} / {START}（由 补拉原始层.py 填）。
+#: ⚠️ 个别域在**导入时**就把日期算成字面值（`etf` 的 `--end` = `last_closed_session()`）：
+#:    批次行情通道只认"源侧最新一个 session"，而 `{END}`/`{START}` 是自然日（今天/今天-N），
+#:    对它是错的（03:30 时"今天"还没收盘）。
 #: 语义 = "把最近 {DAYS} 天的缺口重做一遍"；这些命令都自带幂等（账本/缺口判定）。
 BACKFILL: dict[str, dict] = {
     # 加密：⚠️ 必须带 --symbols all（缺省只有 10 只主流币，日更踩过这个坑）
@@ -706,8 +892,29 @@ BACKFILL: dict[str, dict] = {
         # 同 `index`：**窗口制源**，重跑日更即"把最新窗口重新落一份"。
         # ⚠️ 补拉**不能**回填历史某天（源不给历史窗口快照）⇒ 与 index 一样是"重跑"语义，
         #    不是"按日回填"。缺口由 `原始层质检.py::etf_check()` 判出（对照事实层逐日）。
-        "cmd": ["{PY}", r"scripts\v2\落地\ETF日更.py"],
-        "note": "重跑日更拉最新窗口并落原始层（bfq+qfq；历史窗口不可再生）",
+        # 🔴 2026-11-14 修（b1 的 etf 步连红）：原先**不带参数** ⇒ 吃脚本缺省 `--days 30`
+        #   ⇒ 每晚对 2,695 只各发 bfq+qfq 两条请求（实测 planned_requests=3,237），撞上
+        #   腾讯族 WAF 挑战页后按 `CHALLENGE_ABORT_N` 熔断中止：2026-11-14 03:58 那轮
+        #   `challenges=5 / aborted=true / pulled=1,234 / unreached=1,407 / rc=1`，只落了
+        #   109 个文件 ⇒ b1 判 `bad_rc` 红（连带 b2/b3 的软依赖链）。
+        #   ⇒ 修法两条：①窗口收到 `lookback_days=1` 的本来语义（只补最近 1 天，不再扫 30 天）；
+        #     ②走**批次行情**通道（`--day-source batch`，qt.gtimg.cn 一条 URL 一批、全池 ~23 次
+        #       请求、独立配额与冷却，不碰 bfq/qfq 的三台主机的挑战页配额）。`bq` 槽位同样
+        #       被 RW-1c 的 `ident_lag="{ts_code}.day.*"` 认账（实测 11-13 目录内 bfq 738 +
+        #       bq 1,205 + em 4 = 1,947 份）。
+        #   ⚠️ 17:00 的 ⑥c 主链**不变**（仍是 tx/bfq+qfq 全窗口）——本改动只动凌晨补拉这一条。
+        # 🔴 2026-11-15 修（上一条修完仍**每晚 rc=2**）：`--day-source batch` 没带 `--end`
+        #   ⇒ 撞上 `ETF日更.py:1475` 的 fail-closed 守卫（`--day-source≠tx` 必须钉住目标日）
+        #   ⇒ 0.4s 直接 `return 2`，11-14 之后 etf 一天都没补上（`机械_rawbackfill_
+        #   20261115-033002.json` b1 原文：`etf 26528→26528 +0 0.4s rc=2`）。
+        #   修法 = **在调用侧**算出目标日（`last_closed_session()`：最近一个已收盘交易日），
+        #   **守卫一字不改**（加 `--end last` 这类哨兵 = 让脚本自己猜日 = 放宽 fail-closed，不批）。
+        #   batch 通道只能取"源侧最新一个 session"的快照，`parse_batch` 又拿 `field[30]`
+        #   与目标日逐字符比对 ⇒ 钉错日 = 整批被日期闸挡下（所以必须用交易日历，不能只退周末）。
+        "cmd": ["{PY}", r"scripts\v2\落地\ETF日更.py",
+                "--days", "1", "--day-source", "batch",
+                "--end", last_closed_session()],
+        "note": "重跑最近 1 个**已收盘交易日**并落原始层（批次行情 bq；bfq/qfq 主链在 ⑥c）",
     },
 }
 

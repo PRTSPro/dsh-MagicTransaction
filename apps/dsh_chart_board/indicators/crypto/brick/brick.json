@@ -1,0 +1,27 @@
+{
+  "id": "brick",
+  "family": "brick",
+  "familyLabel": "砖型图",
+  "label": "砖型图（A股原版）",
+  "market": "crypto",
+  "kind": "pane",
+  "engine": "cb",
+  "order": 50,
+  "precision": 2,
+  "description": "通达信短期砖型图：max(S6(S6(pos)) + S4(pos) − 14, 0)，pos 为 4 根 RSV；≡ 价格在过去 4 根区间的相对位置再双 EMA 平滑。灰色 = 逆着 VWAP 与布林中轨的关系那一边（VWAP 在上方时绿砖变灰、下方时红砖变灰）。",
+  "params": [
+    { "key": "n", "label": "RSV 窗口 N", "type": "int", "default": 4, "min": 2, "max": 200, "step": 1 },
+    { "key": "n1", "label": "第一层平滑 n1", "type": "int", "default": 4, "min": 2, "max": 200, "step": 1 },
+    { "key": "n2", "label": "第二层平滑 n2", "type": "int", "default": 6, "min": 2, "max": 200, "step": 1 },
+    { "key": "dedband", "label": "死区扣减", "type": "float", "default": 4, "min": 0, "max": 100, "step": 0.5 },
+    { "key": "bb_n", "label": "布林中轨窗口", "type": "int", "default": 20, "min": 2, "max": 500, "step": 1 },
+    { "key": "vwap_n", "label": "VWAP 窗口", "type": "int", "default": 6, "min": 2, "max": 5000, "step": 1 },
+    { "key": "dim_on", "label": "灰化(1开/0关)", "type": "int", "default": 1, "min": 0, "max": 1, "step": 1 }
+  ],
+  "figures": [
+    { "key": "brick", "title": "砖型图: ", "type": "bar", "stick": "prev", "colorBy": "prev", "color": "#2e9e5b", "colorUp": "#e5484d", "colorDown": "#2e9e5b", "dimKey": "vwap_side", "colorUpAlt": "#8a5cf6", "colorDownAlt": "#2f7ff0" }
+  ],
+  "aux": ["vwap_side"],
+  "lines": [],
+  "calc": "brick.calc.mjs"
+}

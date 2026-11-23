@@ -33,11 +33,16 @@ r"""magic.py —— **5m 目标权重**实盘执行器（`crypto_magic_r1_b` 这
 
 ```
 bars(实时 5m) → StrategyContext → strategy.signals(ctx) → decisions
-                                                    ↓ weight_rebalance=True（每根 bar 都出决策）
+                                                    ↓ 尺寸口径探测（`_signal_cols`）
                                           最新 time 那批 = {symbol: signal × weight}
+                                                    或 {symbol: signal × frac × leverage}
 ```
-🔴 `weight_rebalance=True` 是必须的：缺省只在**信号边沿**出决策，
+🔴 `weight_rebalance=True` **只对 weight 口径必须**：缺省只在**信号边沿**出决策，
 而目标权重口径要**每根 bar 都有**目标（否则平不掉、调不了仓）。
+**frac 口径没有 `weight` 列**，传 True 会被 `runner` 的 BadArgs 守卫挡死（DEF-20261116-03）
+⇒ `targets_from_bars` 先探测信号 SQL 的列：**有 `weight` ⇒ True（旧行为不变）；
+只有 `frac` ⇒ False**（边沿出决策；runner 仍输出**全部** bar 行，
+`targets_from_decisions` 取「最新行 + 最近真实尺寸行」的语义不变）。
 
 ## 三条硬口径
 
@@ -278,9 +283,10 @@ def live_need(spec: dict) -> dict:
     与 `bars_cache.need_for_live` 的关系：这里只负责把 `spec` 的三个字段取出来，
     下限（4h 重采样行数 `MIN_4H_ROWS`）由 `bars_cache` 一处定义。
     """
-    return bars_cache.need_for_live(str(spec.get("interval") or "5m"),
-                                    warmup_bars=spec.get("warmup_bars"),
-                                    bucket_4h=(spec.get("mode") == "layer_event"))
+    return bars_cache.need_for_live(
+        str(spec.get("interval") or "5m"),
+        warmup_bars=bars_cache.warmup_with_hold(spec.get("warmup_bars"), spec.get("params")),
+        bucket_4h=(spec.get("mode") == "layer_event"))
 
 
 def funding_cols_of(spec: dict) -> dict[str, int]:
@@ -764,6 +770,17 @@ def targets_from_decisions(dec_pq: str, *,
     w_times = {str(r[0]): r[3] for r in rows if r[3] is not None}
     max_age = _max_weight_age_s() if max_age_s is None else float(max_age_s)
     targets, expired = apply_freshness(targets, w_times, as_of=latest, max_age_s=max_age)
+    # 🔴 DEF-20261116-03 边界：frac 口径若**只在开仓行给 frac**，持仓期会撞 24h 新鲜度闸
+    #    ⇒ 目标被置 0。闸本身不放宽（fail-closed 不变），但必须在 reason 显式标
+    #    `frac_stale` —— 否则下游只看到「权重过期」，分不清是策略没给新目标，
+    #    还是 frac 口径「只在开仓行给值」的固有形态（不许静默平仓）。
+    if expired and size_col == "frac":
+        for _sym, _info in expired.items():
+            if isinstance(_info, dict):
+                _info["sizing"] = SIZING_FRAC_X_LEV
+                _reason = str(_info.get("reason") or "")
+                if "frac_stale" not in _reason:
+                    _info["reason"] = "frac_stale：" + _reason
     return {"targets": targets, "stops": stops, "absent": absent, "as_of": str(latest),
             "expired": expired, "max_weight_age_s": max_age,
             "sizing": SIZING_WEIGHT if size_col == "weight" else SIZING_FRAC_X_LEV,
@@ -1024,12 +1041,49 @@ def _max_weight_age_s() -> float:
     return min(v, DEFAULT_MAX_WEIGHT_AGE_S)
 
 
+def _signal_cols(strat, bars_pq: str) -> list[str]:
+    """探测策略信号 SQL 的输出列（**只编译 / DESCRIBE，不执行数据**）。
+
+    为什么需要（DEF-20261116-03）：`run_to_parquet(weight_rebalance=True)` 要求信号
+    SQL 输出 `weight` 列（`strategy.runner` 的守卫）；frac 口径的策略只出 `frac`
+    ⇒ 会被这条守卫挡死。magic 用与 runner **同一套 `DESCRIBE`** 机制先弹一次列，
+    再决定开关：有 `weight` ⇒ True（旧行为不变）；只有 `frac` ⇒ False。
+
+    探测失败由调用方兜底成旧行为 `True`（让 runner 用它自己的守卫/报错 fail-closed）。
+    """
+    from strategy.ctx import SqlSignal, StrategyContext   # noqa: PLC0415
+
+    ctx = StrategyContext(
+        os.fspath(bars_pq),
+        freq=str(strat.config["freq"]),
+        requires=strat.requires,
+    )
+    sig = strat.signals(ctx)
+    if not isinstance(sig, SqlSignal):
+        return []
+    con = ctx._duck()
+    try:
+        rows = con.execute(
+            f"SELECT column_name FROM (DESCRIBE ({sig.sql}))").fetchall()
+    finally:
+        # ctx 没有关闭连接的公开 API（`close()` 是策略 API）；这里只是探测连接，
+        # 探完就关，避免与随后 run_to_parquet 的连接叠加（各自 4GB memory_limit）。
+        try:
+            con.close()
+        except Exception:                                # noqa: BLE001
+            pass
+    return [str(r[0]) for r in rows]
+
+
 def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
                       allow_short: bool = True) -> dict:
-    """bars → `run_to_parquet(weight_rebalance=True)` → 最新 time 那批目标权重。
+    """bars → `run_to_parquet` → 最新 time 那批目标权重。
 
-    返回 `{"targets": {sym: signed_weight}, "as_of": "YYYY-MM-DDTHH:MM:SS",
-           "sizing": "weight" | "frac_x_lev", "gross": float, "rows": int, "seconds": float}`。
+    `weight_rebalance` 由信号 SQL 的列**自动判定**（`_signal_cols`）：有 `weight`
+    ⇒ True（每根 bar 都出目标）；只有 `frac` ⇒ False（边沿出决策，下游仍取
+    「最新行 + 最近真实尺寸行」）。返回 `{"targets": {sym: signed_weight},
+    "as_of": "...", "sizing": "weight" | "frac_x_lev", "gross": float,
+    "rows": int, "seconds": float, "weight_rebalance": bool}`。
     """
     apps = _root() / "apps"
     if str(apps) not in sys.path:
@@ -1044,8 +1098,19 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
     bars_df.to_parquet(bars_pq, index=False)
 
     strat = load(str(strategy_path))
+    # 🔴 尺寸口径探测（DEF-20261116-03）：frac 口径没有 weight 列，传 True 必被
+    #    runner 的守卫挡死；有 weight 才开再平衡（旧行为逐行不变）。
+    try:
+        _cols = _signal_cols(strat, bars_pq)
+        _weight_rebalance = ("weight" in _cols) or ("frac" not in _cols)
+    except Exception as e:                                # noqa: BLE001
+        # 探测失败**不改变旧行为**：仍传 True，让 runner 用它自己的守卫/报错 fail-closed
+        print(f"[magic] 信号列探测失败，按旧行为 weight_rebalance=True："
+              f"{type(e).__name__}: {e}", file=sys.stderr)
+        _cols = []
+        _weight_rebalance = True
     run_to_parquet(strat, bars_pq, dec_pq, allow_short=allow_short,
-                   weight_rebalance=True)          # 🔴 每根 bar 都出决策
+                   weight_rebalance=_weight_rebalance)
 
     # 🔴 取目标的**全部逻辑**在 `targets_from_decisions`（2026-11-04 抽出，只读盘 ⇒ 可离线测）：
     #    · 尺寸列按"有没有真实值"选（`_size_basis`）；`frac` 口径乘杠杆（`frac_to_weight`）；
@@ -1053,6 +1118,8 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
     #    · 来源时刻的新鲜度闸（DEF-20261031-04）不变。
     #    历史口径注释（为什么不能直接 `signal × weight`）随实现搬到了那个函数里。
     out = targets_from_decisions(dec_pq)
+    # 诊断键（只加不改）：本轮到底用了哪种开关、信号 SQL 有哪些列。
+    out["weight_rebalance"] = bool(_weight_rebalance)
     # 🔴 2026-11-11 老板令（实盘=回测同语义）：`stop_px` **与目标权重同一行同源**取出
     #    （见 `targets_from_decisions`），由执行层挂成交易所侧 STOP_MARKET。
     #    **不是兜底**：价位就是策略自己给的那个；不夹紧、不加缓冲。
@@ -1596,6 +1663,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     # 🔴 DEF-20261031-04：过期权重的标的必须能被**看见**（C 类判据/告警靠这一行）
     _exp = res.get("expired") or {}
     out["targets_expired"] = {"n": len(_exp), "max_weight_age_s": res.get("max_weight_age_s"),
+                              "sizing": res.get("sizing"),
                               "symbols": sorted(_exp)[:10],
                               "detail": {k: _exp[k] for k in sorted(_exp)[:5]}}
 

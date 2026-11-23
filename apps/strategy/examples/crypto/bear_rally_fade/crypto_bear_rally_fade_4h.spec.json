@@ -1,0 +1,171 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_bear_rally_fade_4h",
+    "status": "registered",
+    "date": "2026-10-31",
+    "code_sha256": "58a43c39d3ddd7d49c3c42e948378edd4615bd2517d5b6ab090d70b457f9a578",
+    "note": "熊市反弹做空族的主频率版与该族 1x 基准（tp 于 2026-11-02 优化轮由 5% 改 9%）；日线低频对照档 = crypto_bear_rally_fade_d1，2x 定档+D1 广度闸变体 = crypto_bear_rally_fade_4h_d1_2x。 2026-11-22 review：保留（老板 2026-10-31 明示接受 MDD 23.85%）。注意：「最新 run」318 天 2.63/10.95% 是 params_override(2x hold40 tp.12) 的**假绿灯**；1x 正本 1763 天 1.4142/23.85%；run 字节不可复原。"
+  },
+  "logic": "下跌趋势里的急涨反弹是多头回补、不是新趋势：加密永续在熊市段常出现「5 天内涨 15%+」的反抽，但没有承接资金，杠杆多头解套即离场——因此在「急涨且价格仍在 50 日线下方」做空，赚反弹衰竭与二次清算的钱。4h 频率的意义是止损精度：日线最早只能次日开盘平仓，4h 能把止损放在当日盘中，同时保留日内资金费结算的前后对称。失效环境：单边强上行的年份（2023 年 −4.3%，是唯一负年），以及反弹直接转成趋势反转——止损按收盘触发，跳空无法防护。",
+  "entry": [
+    "反弹事件：`ret5 = close / lag(close, rally_win) - 1 >= rally_ret` —— 默认 `rally_win=30`（30 根 4h = 5 日）、`rally_ret=0.15`（5 日涨 ≥15%）",
+    "趋势过滤：`close < ma_t`，`ma_t = avg(close) ROWS trend_ma-1 PRECEDING..CURRENT` —— 默认 `trend_ma=300`（300 根 4h = 50 日线）",
+    "流动性过滤：`qv20 = avg(amount) ROWS qv_win-1 PRECEDING..CURRENT * bars_per_day >= min_qv` —— 默认 `qv_win=120`（120 根 4h = 20 日）、`bars_per_day=6.0`（4h ⇒ 每日 6 根）、`min_qv=1e8`",
+    "上市年龄过滤：`rn >= min_bars` —— 默认 `min_bars=2400`（2400 根 4h = 400 日）；⚠️ `rn` 是「本轮装载窗口内行号」，子窗起跑会右移门槛（DEF-20261103-20）",
+    "每日并发限额：`day_rank = row_number() OVER (PARTITION BY CAST(time AS DATE) ORDER BY ret5 DESC, ts_code) <= max_per_day` —— 默认 `max_per_day=0`（不限，Python 侧转 999999）",
+    "入场价 = 事件次根 `rn+1` 的 `open`；`entry_atr` = 入场时 ATR20（`avg((high-low)/close) ROWS 19 PRECEDING`）",
+    "开空：`signal = -1`，仅 `time >= TIMESTAMP trade_start`（默认 `2022-02-01`）后生效；`prio = -ev_ret5`；并发由 `max_positions`（默认 10）在 pipeline 侧限制",
+    "标的集：回测用 `universe: [\"crypto:ALL\"]` 减 `exclude_symbols`（默认 JUPUSDT / LITUSDT）；实盘接入另有 `CONFIG[\"live\"].symbols` 44 只显式快照（引擎不读，供 apps/live_crypto 用；`crypto:ALL` 在实盘无等价映射，会因 `apps\\live_crypto\\intraday.py:355-370` 的 -1121 BAD_SYMBOL 被拒）"
+  ],
+  "exit": [
+    "止盈：`tp > 0 AND close <= entry_px * (1 - tp)` —— 默认 `tp=0.09`（回落 9% 平仓；2026-11-02 R4B 优化轮由 5% 上调，10% 起 MDD 破线）",
+    "止损（价格档）：`sl_atr <= 0 AND sl > 0 AND close >= entry_px * (1 + sl)` —— 默认 `sl=0.20`（4h 上 15% 太紧：止损后 10 根仅 4.1% 继续跌 ⇒ 96% 打在反弹低点）",
+    "止损（ATR 档）：`sl_atr > 0 AND close >= entry_px * (1 + sl_atr * entry_atr)` —— 默认 `sl_atr=0.0`（关闭）",
+    "时间兜底：单段 `rn ∈ [ev_rn+1, ev_rn + hold_bars]`，`span.end_rn = least(coalesce(exit_rn, ev_rn+hold_bars), ev_rn+hold_bars)` —— 默认 `hold_bars=120`（120 根 4h = 20 日，1x 基准值）",
+    "🔴 声明边界（DEF-20261103-19）：以上出场只在单段 span 内成立；连续触发时止损线被一路抬高（永不触发）、`signal` 恒 −1（0 条出场边沿）、`end_rn` 每次重置使时间兜底失效 ⇒ 实际持仓可远超 120 根，**单笔最坏亏损不可上界，不能拿 20% 止损当风险预算**",
+    "实测例（TIAUSDT 2025-07）：11 次触发、持仓 77 根（设计 40）、首笔入场 1.6197 声明止损线 1.9436 而段内 21 根收盘已在其上仍 signal=−1、末次触发止损线抬至 2.2343",
+    "`exit_semantics` / `exit_semantics_ref` / `exit_semantics_text` 三参数即为此声明（监控与回归读取，引擎不消费）"
+  ],
+  "params": {
+    "rally_win": {
+      "type": "int",
+      "default": 30,
+      "desc": "反弹窗口（根数；4h ⇒ 30 根 = 5 日）。调小把日内噪声当反弹、调大要求更长持续上涨；必须与 `bars_per_day` 一起看，换频率时同步换算"
+    },
+    "rally_ret": {
+      "type": "float",
+      "default": 0.15,
+      "desc": "反弹幅度门槛（窗口内涨幅）。0.15 = 5 日涨 15%；调低事件变多但质量下降、调高样本量骤减；与 `trend_ma` 共同定义「熊市急涨」"
+    },
+    "trend_ma": {
+      "type": "int",
+      "default": 300,
+      "desc": "中期均线长度（根数；4h ⇒ 300 根 = 50 日线）。必须远大于 `rally_win`，否则均线被反弹自己抬起、过滤失效；调长更保守"
+    },
+    "hold_bars": {
+      "type": "int",
+      "default": 120,
+      "desc": "单段持有上限（根数；120 根 4h = 20 日，1x 基准值）。⚠️ 单段上限不是持仓上限（DEF-20261103-19）；r4b 等 2x 腿曾用 `--leg-params sh:hold_bars=40` 覆盖为 40 根"
+    },
+    "tp": {
+      "type": "float",
+      "default": 0.09,
+      "desc": "止盈幅度。9% 是 2026-11-02 优化轮定档（同参数全窗：tp 5% ⇒ 202.90%/夏普 2.326，9% ⇒ 237.70%/2.416，10% 起 MDD 破线）⇒ 0.09 是上界附近，别再加"
+    },
+    "sl": {
+      "type": "float",
+      "default": 0.2,
+      "desc": "止损幅度（价格档）。4h 尺度 15% 太紧（止损后 96% 反弹），放宽到 20% 收益 +170%→+201%；⚠️ 收盘触发 ⇒ 跳空无效，且连续触发段止损会被抬高而永不触发（DEF-20261103-19）"
+    },
+    "min_qv": {
+      "type": "float",
+      "default": 100000000.0,
+      "desc": "流动性门槛（20 日均额，USDT；由 `qv_win × bars_per_day` 折算）。默认 1 亿 U；调低引入薄盘标的（扩池实测收益 −29%、MDD −58%）"
+    },
+    "min_bars": {
+      "type": "int",
+      "default": 2400,
+      "desc": "上市年龄门槛（行号；2400 根 4h = 400 日）。⚠️ 行号是装载窗口相对的 ⇒ 组合侧必须钉 `bars_start`（DEF-20261103-20，校准常量 `--bars-start 20230920`）；改这个值 = 改门槛语义"
+    },
+    "frac": {
+      "type": "float",
+      "default": 0.1,
+      "desc": "单笔名义仓位（占可用权益比例，引擎再乘 leverage）。定档 10%（7.5% ⇒ MDD −19.53%、滚动 12M 破线 0%，10% ⇒ MDD −23.85%、破线 26%）；与 `max_positions=10` 共同决定组合上限"
+    },
+    "lev": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "基础杠杆（交易所整数倍，作用在 `frac` 上）。本族 1x 基准；`lev_hi` 是高流动性档的上限覆盖"
+    },
+    "max_positions": {
+      "type": "int",
+      "default": 10,
+      "desc": "最大并发持仓数（pipeline 读 params、CLI `--max-positions` 覆盖）。反弹期多币同时触发时它们本质是同一笔 beta，调大放大同向暴露"
+    },
+    "sl_atr": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "ATR 止损档倍数（>0 时改走 `entry_px*(1+sl_atr*entry_atr)` 并接管 `sl`）。默认 0 关闭；开启后止损宽度随波动自适应，避免固定百分比在低波动标的上过紧"
+    },
+    "lev_hi": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "高流动性标的杠杆档（配合 `lev_hi_qv`；>1.0 才生效）。本族定档 2.0@qv≥2e8：强平 3→1 次、MDD −28.1%→−17.6%（日线版实测）⇒ 压回撤的主力旋钮，但同比放大单笔最坏亏损"
+    },
+    "lev_hi_qv": {
+      "type": "float",
+      "default": 200000000.0,
+      "desc": "杠杆分档阈值（20 日均额，USDT）。2 亿是单点最优、非单调（5 亿/2 亿/1 亿 ⇒ MDD −15.3/−17.6/−28.1%）⇒ 改它必须重扫邻域并重跑读数，不能拍脑袋"
+    },
+    "vol_scale": {
+      "type": "int",
+      "default": 0,
+      "desc": "波动率缩放开关（0=关）。开启后 `frac *= clip(atr_base/atr20, vol_clip, vol_cap)`；默认关（收益贡献未定档）"
+    },
+    "vol_clip": {
+      "type": "float",
+      "default": 0.6,
+      "desc": "波动缩放下限（`greatest(atr_base/atr20, vol_clip)`），仅在 `vol_scale=1` 时生效；调低允许更激进减仓"
+    },
+    "max_per_day": {
+      "type": "int",
+      "default": 0,
+      "desc": "每日最多开仓数（0=不限）。抑制同日多币同时反抽导致的集中开仓；调小降低同日相关性暴露、可能错过事件"
+    },
+    "qv_win": {
+      "type": "int",
+      "default": 120,
+      "desc": "流动性均值窗口（根数；120 根 4h = 20 日）。影响 `qv20` 平滑度与 `lev_hi` 分档判定；调短更敏感"
+    },
+    "atr_base_win": {
+      "type": "int",
+      "default": 720,
+      "desc": "ATR 基准窗口（根数；720 根 4h = 120 日）。仅服务 `vol_scale`，与 20 日瞬时波动配对"
+    },
+    "bars_per_day": {
+      "type": "float",
+      "default": 6.0,
+      "desc": "每日 bar 数换算乘数（4h ⇒ 6.0；日线 = 1.0）。换频率时必须同步改，否则流动性门槛差 6 倍（历史踩过）"
+    },
+    "trade_start": {
+      "type": "str",
+      "default": "2022-02-01",
+      "desc": "信号生效起始日（TIMESTAMP 字面量）。之前的事件不发信号，用于对齐数据可用边界；改它会改首段样本"
+    },
+    "exit_semantics": {
+      "type": "str",
+      "default": "span_union",
+      "desc": "出场语义标签（声明用，引擎不消费）：`span_union` = 连续触发时各段 span 并集、signal 恒 −1"
+    },
+    "exit_semantics_ref": {
+      "type": "str",
+      "default": "DEF-20261103-19",
+      "desc": "该语义对应的缺陷单号（声明用）。`apps/strategy/tests/test_bear_rally_fade_consecutive.py` 会机械核对它与头注释一致"
+    },
+    "exit_semantics_text": {
+      "type": "str",
+      "default": "hold_bars 是单段持有上限，不是持仓上限；连续触发时各段 span 取并集（signal 恒 -1）⇒ 实际持仓可能远更久、单笔最坏亏损不可上界",
+      "desc": "语义文案（声明用，监控读取，不含业务计算）。改文案须与腿文件头注释同步，否则回归的字符串核对会红"
+    }
+  },
+  "data": [
+    "行情：`bars: \"crypto:4h\"`（`ducklake_crypto_v2.kline` 聚合 4h，UTC naive），`bars_warmup_bars: 60`；单跑时 `CONFIG[\"bars_start\"]=\"20200101\"` 让 `rn>=2400` 反映真实上市年龄，但组合装配（compose.py）只搬 warmup、丢 bars_start ⇒ 组合侧必须 `--bars-start 20230920`（DEF-20261103-20）",
+    "标的集：回测 `crypto:ALL` − `exclude_symbols`（JUPUSDT / LITUSDT，资金费源侧覆盖不足，清空即被资金费守卫 fail-closed）；实盘走 `CONFIG[\"live\"].symbols` 44 只显式快照（4h≥2400 根 ∩ 20 日均额≥5000 万 U − exclude_symbols；快照不自动跟随上下架）",
+    "资金费：`funding: \"live\"` 真实资金费入账；成本口径属 g2 世代（2026-11-10 起在役：平仓 taker + 强平 liqprice + 资金费显式声明），目录里另有 g1 旧口径 run，读数不可混比",
+    "窗口：`period: [\"20220101\", \"20261030\"]`；`REQUIRES: {fields: [], warmup_bars: 320}`",
+    "实盘映射缺口：`crypto:ALL` 在实盘无等价符号集 ⇒ 必须用 live.symbols 快照"
+  ],
+  "risk": {
+    "止损": "价格档 20%（收盘触发 ⇒ 跳空无效；连续触发段止损线被抬高而永不触发，DEF-20261103-19）；可选 ATR 档 `sl_atr`（默认关）",
+    "杠杆": "`lev=1.0` 基准 + `lev_hi=2.0`@`lev_hi_qv=2e8` 分档；🔴 单笔最坏亏损不可上界，不能用 20% 当风险预算；2x 腿的机械边界只有「保证金归零/强平」",
+    "资金费": "`funding: \"live\"`；空头可收资金费（牛市段为正贡献，但 2023 单边涨仍录 −4.3%）",
+    "回撤": "定稿 MDD −23.85%，超老板 20.41% 线 3.4pp（2026-10-31 老板明示接受，用回撤换收益）；滚动 12M 有 26% 窗口破线；frac 7.5% 档 MDD −19.53%、破线 0%"
+  },
+  "monitor": {
+    "预期持有": "120 根 4h（20 日）以内为设计值，连续触发段可远超（实测 77 根 vs 40 根）",
+    "预期成交": "全窗 1000 笔、胜率 84.0%、强平 1 次（g2 口径）",
+    "关键告警": "① 同一标的 `signal` 连续多根恒 −1 ⇒ 命中 DEF-20261103-19；② 子窗回测未钉 `bars_start` ⇒ `rn>=2400` 门槛右移、该腿可能完全不启动（2026 子窗实测 signal=−1 行数 0 vs 全窗 5102）；③ `exclude_symbols` 清空 ⇒ 资金费守卫 BadArgs；④ 实盘符号快照与回测全池有差集 ⇒ 广度/机会集不同"
+  },
+  "notes": "全窗（g2 口径，2022-01-01~2026-10-30）+405.63% / 年化 39.87% / 夏普 1.414 / MDD −23.85% / 1000 笔 / 胜率 84.0% / 强平 1；alpha 对同池 +39.49%(t=3.64)、对 BTC +41.73%；IS +91.29%/1.107/−20.46%；OOS +154.79%/1.700/−23.85%；滚动 12M MDD 中位 −11.6%、最差 −23.8%、74% 窗口在 20.41% 内；分年 2023 −4.3% / 2024 +33.5% / 2025 +73.4% / 2026 +32.9%。"
+}

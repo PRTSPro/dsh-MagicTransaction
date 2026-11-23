@@ -29,6 +29,14 @@ P0 只做「**策略研发**」这一页（策略清单 / 版本链 / 回测可�
 | `GET /adata-console/api/page.html` | 与降级页**同一个渲染函数**的 HTML（供 CLI/审计存档，令牌可取） |
 | `GET /adata-console/api/uigraph` | 自证：Client 半在不在浏览器模块图里 + **真取一次浏览器会拿到的 bundle** 看有没有 tab 注册代码 |
 | `POST /adata-console/api/reindex` | 重建索引（增量；签名未变的 run 直接复用） |
+| `GET /adata-console/api/monitor/status?market=crypto&slug=&limit=N` | 单个监测实例状态：跑没跑 / pid / **`runningStrategy`（该实例跑的策略名，未跑为空串）** / `health`（idle·ok·warn·bad）/ 最近一轮（含 `orders.anchor` 与 `gap`）/ 落盘轮数；`slug` 省略 = 旧单策略根（兼容只读） |
+| `GET /adata-console/api/monitor/runs?market=crypto` | **全部监测实例**（多策略并行）：slug / 策略 / 引擎 / 节奏 / running / pid / lastBar / lastTs / rounds / health；含旧根 `''`，按 lastTs 降序 |
+| `GET /adata-console/api/monitor/strategies?market=` | 可监测策略清单（按文件 mtime 降序，**mtime 相同时按 name 兜底**） |
+| `POST /adata-console/api/monitor/start` | 启动监测（body `{market,strategy,engine,interval,slug?}`）；`slug` 缺省 = 策略名（去 `.py`）；**同 slug 在跑、或同一策略已在别的 slug 跑 ⇒ fail-closed 返 `busy`**；同时运行上限 `ADATA_MONITOR_MAX_RUNS`（默认 4）。**带已停止实例的原 `slug` = 「继续」**：沿用同一目录/缓存，轮次从 `rounds` 接着算，不是新建 |
+| `POST /adata-console/api/monitor/stop` | 停掉一个实例（body `{market,slug}`；`slug` 省略时仅当恰好一个在跑才停，否则报 `bad_args` 并列出候选）；`taskkill /T /F` 整棵进程树 + 复核 pid 消失 |
+| `POST /adata-console/api/monitor/once` | 只跑一轮（不常驻；body 同上，`slug` 决定用哪个实例的目录/状态）。**纯预览**：不写 `monitor.jsonl` / `monitor_prev.json` / `monitor_status.json`（2026-11-19 修，旧版会把实例改成 stopped） |
+| `POST /adata-console/api/monitor/remove` | **删除一个已停止的实例**（body `{market,slug}`）：连实例目录（缓存/日志/账本）一起删，返回 `{removed,files,bytes}`。**在跑的实例拒删（409 busy，先 stop）**；`slug` 必须非空且不越界（`../` 之类返 `bad_args`）；目录已不在 ⇒ `removed:false` 幂等 |
+| `GET /adata-console/api/health` · `gate/domains` · `gate/state` · `live` · `live/report` | 数据健康 / 门禁域清单与状态 / 实盘台账只读视图（`gate/run` 与 `health/refresh` 是显式 POST 动作） |
 
 鉴权：浏览器侧用同源 cookie（与官方插件同一道栅栏）；CLI/Agent 侧用
 `$DSH_HOME/storages/adata-console/control.token`（请求头 `x-adata-console-token`），
@@ -84,6 +92,59 @@ plugin_manager action=remove_bundle target=@local/dsh-adata-console
 「停用→启用」即热更新。⚠️ 但**停用后立刻启用**偶尔会带着上一次的失败状态（`changed:false` + 旧诊断），
 再点一次「停用」→「启用」即可。
 
+## 实盘监测页口径（2026-11-17 事故后定死；2026-11-18 多实例改造）
+
+老板报「实盘功能切不了策略，怎么切刷新一下还是跑 R4b」。实测 **Host 与监测进程全程正常、切换链路一直是好的**，
+问题全在界面语义（细节与证据 → `.agents\docs\已知陷阱.md`「UI 不该让用户靠猜判断状态」）。现在写死在实现里：
+
+1. **"正在跑哪个策略"只认 Host**：`monitor/runs` / `monitor/status` 返回的 `running` / `runningStrategy`
+   （由 `monitor_status.json.strategy` 派生，前端保留 `status.status.strategy` 回退 ⇒ 不重启 `dsh web` 也生效）；
+   状态栏 chip `data-monitor-running-strategy` 与信号流「策略」列都显示它。**下拉框只表示"下一次要启动谁"**，绝不拿它当运行态。
+2. **多策略并行（2026-11-18）**：一个市场可同时跑多个实例（`<root>/<market>/<slug>/`，`slug` = 策略名去 `.py`）。
+   - 「监测实例」表列出全部实例（策略/引擎/节奏/状态/健康/上次 bar/上次轮次/轮数/操作），行内可「停止」「跑一轮」；
+     **已停止的行另有「继续」（`data-monitor-resume`）与「删除」**（删除要点两次）。
+   - **「继续」= 带原 `slug` 再 `monitor/start`**：沿用同一目录与缓存，轮次接着上次；主按钮在该策略有已停止实例时也变「继续该实例」。
+   - **宿主重启自动接回**：`engine.js::autoResumeMonitors()` 在插件启动时把 `running:true` 但 pid 已死的实例按原参数拉回同一 slug；
+     用户主动停的不会拉起；`ADATA_MONITOR_AUTO_RESUME=0` 可关。
+   - 主按钮 `data-monitor-start=start|restart|resume`：未运行 =「启动监测」、所选已在跑 =「重启监测」、
+     选了别的策略 =「启动新实例」（**只新增，不停已运行的**；文案 `data-monitor-switch-hint=differs` 明说）。
+   - 同策略只允许一份；同时运行上限 `ADATA_MONITOR_MAX_RUNS`（默认 4）；`stop` 必须带 `slug`（省略时仅当恰好一个在跑才停）。
+3. **禁用按钮必须看得出来**：`.adc-btn:disabled { opacity:.42; cursor:not-allowed }`。
+4. **选择要活过重挂载**：落 `localStorage['adc.monitor.strategy.<market>']`（`ConsoleView` 切分区会卸载重挂
+   `LiveMonitorSection`，纯 React state 必丢）。
+5. **持仓锚点（2026-11-18）**：目标持仓表多一列「持有锚点」（`data-monitor-anchor`）——开仓 bar 时间 @ 开仓价、
+   持有 N/M 根 · 剩 K 根、到期 bar、按参考价的浮动盈亏。锚点由 `monitor.py::_anchor_block` 从 `dec_magic.parquet`
+   的 signal 段反推（开仓价 = 事件 bar 的**下一根 bar 开盘价**，模拟口径、不是成交价）；取不到就明说 `why`，不假装有锚点。
+6. **健康度与漏 bar**：`health.level = idle|ok|warn|bad`（停止 = idle「已停止」；超过 `2×interval+120s` 无新轮 = bad；
+   有连续失败/漏 bar = warn）。`gap` 报 `missed_bars` 与停机期间**错过的开仓事件**；`prev_reset` 表示上轮参照已重置
+   （切策略/首轮），不拿旧策略目标当参照。
+
+⚠️ 前端改动**热生效**（`ui/` 无构建步骤，浏览器跑的就是仓库源码）；`engine.js` / `index.js` 属 Host 半，
+「停用→启用」插件即热更新（`index.js` 用 `?v=<ts>` 装载），**不用重启 `dsh web`**。
+⚠️ `_why_block` / `_anchor_block` 在**监测子进程**里每轮计算 ⇒ 改完要重启监测进程才生效。
+
+## 「怎么买 / 怎么卖」操作单（2026-11-17 老板需求，监测记录 schema=2）
+
+老板原话：「显示最近信号的时候，应该同步显示该怎么买入以及该怎么卖出」。落地在两处：
+
+1. **记录侧**（`apps\live_crypto\monitor.py::orders_block`）：每轮 `monitor.jsonl` 记录多一个
+   `orders`（`schema=2`）——按**真实下单方向**分 `buy[]` / `sell[]` 两组，另有 `positions[]`（本轮目标持仓）、
+   `hold_n`、`skip[]`、`exit{...}`、`summary`、`basis`、`notional_base`。
+   - 意图 `_intent(w, prev)`：`open` / `add` / `reduce` / `close` / `flip` / `hold`（比对**上一轮目标**，本机无账户）；
+     `_order_side`：开多/加多/减多/平空 ⇒ `BUY`，开空/加空/减空/平多 ⇒ `SELL`（**做空开仓 = SELL**）。
+   - 名义/数量按 `notional_base`（默认 1000 USDT）折算；`margin = 名义 ÷ 交易所杠杆`；参考价取 bars 缓存最后一根**已收盘** bar 的 close。
+   - 出场规则 `exit` 只从策略 `CONFIG.params` 原样取（`tp` / `sl` / `hold_bars` / `bars_per_day`），**不代算价位**
+     （真正价位取决于实际入场价，本机无账户）。
+   - 引擎没算出目标（`res` 无 targets）⇒ `orders=None`，**不编空操作单**；`_seeding_record` / `_unsupported_record` 给 `_empty_orders(...)`。
+2. **页面侧**（`ui\client.js::renderOrders`）：放在状态栏之后、最近一轮目标之前的主位；
+   带本金输入（`data-monitor-notional`，落 `localStorage['adc.monitor.notional']`，等比缩放）、
+   目标持仓表（`data-table=monitor-positions`）、增量单表（`monitor-orders-buy|sell`）、
+   「不动 N 只」、跳过说明、出场规则（`data-monitor-order-exit`）+ 口径（`data-monitor-order-exit-how`）；
+   信号流另有「单」列（`data-round-orders` = `B{n}/S{n}` 或 `none`），点开任一轮可见**当时**的操作单。
+
+🔴 三条口径红线（别改回去）：**① frac 不许冒充 weight**（尺寸列按 `decisions` 真实列报）；
+**② 不按当前价代算止盈/止损价位**（只报幅度，价位取决于入场价）；**③ 这是建议、页面永不下单**（`EXEC` 恒 off）。
+
 ## 已知陷阱（都踩过）
 
 1. **`ctx.clientModules` 不能直接取**：没写进 `inject` 的 Host 服务，任何属性访问都抛
@@ -111,6 +172,30 @@ python -c "import json;[json.load(open(p,encoding='utf-8')) for p in ('package.j
 ```
 
 **验法 B：活体渲染（需要装好的 DSH + 浏览器）**：打开仪表台 →「策略研发」页能列出 `报告\回测` 的 run、点开有曲线与指标；这是 Client 半真渲染的判据。
+
+**验法 D：实盘监测页真浏览器 15 判据（零副作用，正式资产）**
+
+```powershell
+node apps\dsh_adata_console\tools\verify-monitor-ui.mjs --json   # rc=0 全绿；需活着的 dsh web + Chrome
+```
+
+**验法 D2：离线渲染验收（不需要 dsh web / 不碰运行中实例，2026-11-20 加）**
+
+```powershell
+node apps\dsh_adata_console\tools\verify-monitor-ui.mjs --offline <monitor.jsonl 里的一条 record.json> --out <输出目录>
+```
+
+把**真实记录**喂给 `ui\client.js` 里真正的渲染函数（经 `globalThis.__ADATA_CONSOLE_TEST_HOOKS__` 取
+`anchorCell/orderTable/renderOrders`，生产无该全局 ⇒ 空转），在 `node:vm` 里渲成文本/HTML 并出图，
+判据 B0~B9（触发价/存活段数/兜底到期/fail-closed/旧格式向后兼容…）。改动展示层后**先跑它**再动真浏览器。
+
+headless Chrome + **临时 profile**（不碰用户浏览器与 localStorage），Host 真相用控制令牌直连 `/monitor/runs` /
+`/monitor/status` 取（不信页面自己的话），**只点导航/改下拉，绝不点启动/停止/重启/继续/跑一轮**。判据 A1~A12 见脚本头注释
+（A1 运行态三态、A4 多实例提示、A7 操作单同源、A8 实例表与 Host 同数、A9 持有锚点列有内容、
+A10 已停止实例有「删除」入口而在跑实例没有、A11 删除要二次确认（第一下只上膛、Host runs 数不变）、
+A12 已停止实例有「继续」入口而在跑实例没有）。
+变异实验两批都做红了：① 状态栏恒「策略未运行」+ `readStoredStrategy` 恒空 ⇒ **4/6，rc=1**；
+② 目标持仓表清空 + 「单」列改名 + 出场规则标题串删掉 ⇒ **7/10，rc=1**（A1~A6 仍绿 ⇒ 判据互不污染）。
 
 **验法 C：历史工作区脚本（P0 期一次性资产，不随 app 打包、可整体清理）**：
 `E:\A-data\工作区\仪表台P0_20261105\` 下有 `_selftest.mjs` / `_c5_cold.mjs` / `_c5_timing.mjs` / `_rendertest.mjs` / `_c2_c3.py` / `_zero_write.py` 等。

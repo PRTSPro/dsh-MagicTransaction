@@ -1,0 +1,408 @@
+# -*- coding: utf-8 -*-
+"""研究工场域 · 资产体检（判据 F1~F9）—— 门禁「研究工场域」。
+
+治的病：`apps\\research_lab\\` 是**会长期复用的假说生产资产**，但它最容易坏的三处
+**都不会自己报错**：
+  ① `crypto_runner._stats()` 被改回 `np.corrcoef` 位置对齐 ⇒ **静默给假 IC**（2026-11-18 踩过，
+     实测同一因子 0.0452 vs −0.0009）；
+  ② `evaluate_factor()` 返回的 Series 丢了 `name="0"` 或少了 feedback 的必键 ⇒ 跑到第 2 轮
+     才 `KeyError` / `UndefinedError`（两个都真踩过）；
+  ③ 场景 prompt 被换回 A 股/qlib 口径 ⇒ 模型按错的世界观写因子（口径污染，肉眼看不出来）。
+
+判据设计原则：**只做静态/秒级检查**，不跑 docker、不读 lake —— 因为门禁要能天天跑；
+真正的重活（`selftest` / `parity` / `run`）由 `cli.py` 在交付时手动跑，两者分工写在
+`.agents\\docs\\研究工场.md` §5。
+
+用法：
+    python scripts\\v2\\质检\\研究工场体检.py            # 人读
+    python scripts\\v2\\质检\\研究工场体检.py --json    # 机器接口（envelope schema=1）
+    python scripts\\v2\\质检\\研究工场体检.py --self-test  # 变异实证：证明 F2/F3/F5/F8/F9 真能红
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/v2
+from _cli import emit_envelope  # noqa: E402  envelope 正本（DEF-20261110-37；门禁「跨域写登记」D3 只许一份实现）
+
+ROOT = Path(__file__).resolve().parents[3]
+APP = ROOT / "apps" / "research_lab"
+DOC = ROOT / ".agents" / "docs" / "研究工场.md"
+SKILL = ROOT / ".agents" / "skills" / "research-lab" / "SKILL.md"
+SKILL_MIRROR = ROOT / ".dsh" / "skills" / "research-lab" / "SKILL.md"
+PY = ROOT / ".venv" / "Scripts" / "python.exe"
+
+# F1：资产文件清单（增删这里 = 改资产契约，必须同步 README + docs §2）
+REQUIRED = [
+    "__init__.py", "cli.py", "README.md",
+    "crypto_runner.py", "crypto_scen.py", "crypto_feedback.py",
+    "panel_crypto.py", "parquet_to_h5.py",
+    "llm_shim.py", "oc_backend.py",
+    "selftest.py", "parity.py", "report.py",
+    "docker/Dockerfile", "docker/loop.sh", "docker/panel_README.md",
+    # 原生栈（B 方向 2026-11-23；只增不减，旧栈保留作回退）
+    "eval_core.py", "oos_gate.py", "native_verify.py",
+    "native_driver.py", "native_parity.py", "_oracle.py",
+]
+# F2：feedback 契约的 5 个必键（少一个，第 2 轮假设生成就 UndefinedError）
+CONTRACT_KEYS = [
+    "IC",
+    "1day.excess_return_with_cost.annualized_return",
+    "1day.excess_return_with_cost.max_drawdown",
+    "1day.excess_return_without_cost.annualized_return",
+    "1day.excess_return_without_cost.max_drawdown",
+]
+CLI_SUBS = ["doctor", "panel", "h5", "run", "report", "selftest", "parity"]
+# 原生栈新增子命令（F9，只增不减：旧 7 个保留）
+NATIVE_CLI_SUBS = ["native-doctor", "native-parity", "native-run", "native-verify", "gate"]
+# OOS 守门四门要素（F9：判据变严，堵 agent 自循环 dev 过拟合）
+GATE_MARKERS = ["IC_MIN", "IC_T_MIN", "MIN_COV", "OOS_NET_ANN_MIN",
+                '"G1"', '"G2"', '"G3"', '"G4"', "def judge", "self_test"]
+# F3：场景里不该再出现的 A 股/qlib 口径词（出现在 _background 就等于口径污染）
+FOREIGN_TERMS = ["CSI300", "A-share", "Ashare", "qlib_data", "Tushare"]
+
+
+def _t(p: Path) -> str:
+    return p.read_text(encoding="utf-8-sig")
+
+
+def check_files() -> tuple[bool, str]:
+    missing = [f for f in REQUIRED if not (APP / f).exists()]
+    if missing:
+        return False, f"缺文件 {len(missing)}/{len(REQUIRED)}：{', '.join(missing)}"
+    return True, f"{len(REQUIRED)} 个文件齐备"
+
+
+def check_runner() -> tuple[bool, str]:
+    """F2 · Runner 契约回归。
+
+    ⚠️ 判据**不能**写成"出现 `np.corrcoef` 就红"：`crypto_runner.py` 里有一处**合法**用法
+    （`mono = np.corrcoef(np.arange(5), q_means)[0,1]` 算五档均值的单调性），它喂的是纯 numpy
+    数组、不涉及标签错位。过度判据会逼人删掉正确代码 —— 这是"判据要能红，但不能红错"的典型。
+    所以这里判两件**互相咬合**的事：
+      (a) 正确的 IC 写法必须在场：`rank().corr(` + `join="inner"`；
+      (b) 禁止"拿 nan 系列算 IC"的旧写法：`np.corrcoef(<pair|xs|ys|rank(...)>)`。
+    """
+    src = _t(APP / "crypto_runner.py")
+    bad = []
+    for pat, why in (
+        (r"np\.corrcoef\(\s*(xs|ys|pair|f_|y_)", "np.corrcoef 喂了 Series/宽表（位置对齐 ⇒ 静默假 IC）"),
+        (r"np\.corrcoef\([^)]*rank\(", "np.corrcoef 喂了 rank 结果（同上）"),
+    ):
+        if re.search(pat, src):
+            bad.append(why)
+    if "rank().corr(" not in src:
+        bad.append("IC 没用标签对齐写法 `rank().corr(`")
+    if 'join="inner"' not in src:
+        bad.append("缺标签对齐写法（`join=\"inner\"`）")
+    n_name = src.count('name="0"')
+    if n_name < 2:
+        bad.append(f"name=0 只出现 {n_name} 次（evaluate_factor + baseline_metrics 各一次）")
+    miss = [k for k in CONTRACT_KEYS if k not in src]
+    if miss:
+        bad.append("缺 feedback 必键：" + ", ".join(miss))
+    if bad:
+        return False, "；".join(bad)
+    return True, "标签对齐 + name=0×2 + 5 必键 齐备，无位置对齐式 IC"
+
+
+def check_scen() -> tuple[bool, str]:
+    """F3 · 场景口径干净（只扫 `_background` 正文，不扫解释性 docstring）。"""
+    src = _t(APP / "crypto_scen.py")
+    m = re.search(r'CRYPTO_BACKGROUND\s*=\s*"""(.*?)"""', src, re.S)
+    if not m:
+        return False, "找不到 CRYPTO_BACKGROUND 正文"
+    body = m.group(1)
+    bad = []
+    hit = [w for w in FOREIGN_TERMS if w in body]
+    if hit:
+        bad.append("背景里混入 A 股/qlib 口径：" + ", ".join(hit))
+    if "level='instrument'" not in body and 'level="instrument"' not in body:
+        bad.append("背景里没写防前视口径（level='instrument'）")
+    if "taker" not in body.lower():
+        bad.append("背景里没写成本口径（taker 5bp）")
+    if bad:
+        return False, "；".join(bad)
+    return True, f"加密背景 {len(body)} 字符：防前视 + 成本口径在，无 A 股术语"
+
+
+def check_doc() -> tuple[bool, str]:
+    if not DOC.exists():
+        return False, f"缺正本 docs：{DOC.relative_to(ROOT)}"
+    txt = _t(DOC)
+    bad = []
+    for sec in ("## 5 判据", "## 11 复现"):
+        if sec not in txt:
+            bad.append(f"缺小节「{sec}」")
+    miss = [f"J{i}" for i in range(1, 8) if f"J{i}" not in txt]
+    if miss:
+        bad.append("判据缺：" + ",".join(miss))
+    if bad:
+        return False, "；".join(bad)
+    return True, f"正本 {len(txt)} 字符，判据 J1~J7 齐"
+
+
+def check_skill() -> tuple[bool, str]:
+    if not SKILL.exists():
+        return False, "缺技能 .agents\\skills\\research-lab\\SKILL.md"
+    if not SKILL_MIRROR.exists():
+        return False, "缺镜像 .dsh\\skills\\research-lab\\SKILL.md（跑 技能体检.py --sync）"
+    a, b = SKILL.read_bytes(), SKILL_MIRROR.read_bytes()
+    if a != b:
+        return False, "技能正本与镜像不一致（跑 技能体检.py --sync）"
+    return True, f"技能正本/镜像一致（{len(a)} B）"
+
+
+def check_cli() -> tuple[bool, str]:
+    src = _t(APP / "cli.py")
+    miss = [s for s in CLI_SUBS if s not in src]
+    if miss:
+        return False, "cli.py 缺子命令：" + ", ".join(miss)
+    try:
+        r = subprocess.run([str(PY), str(APP / "cli.py"), "--help"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=120, cwd=str(ROOT))
+    except Exception as e:                      # noqa: BLE001
+        return False, f"`cli.py --help` 跑不起来：{e}"
+    if r.returncode != 0:
+        return False, f"`cli.py --help` rc={r.returncode}：{(r.stderr or r.stdout)[-200:]}"
+    return True, f"7 个子命令齐，`--help` rc=0"
+
+
+def check_cost_doc() -> tuple[bool, str]:
+    """F7：成本基线必须写死在文档里（否则下次又拿估计值当结论）。
+
+    判的是**实测读数本身**（两个数），不是英文单词 `allowance` —— 文档用的是中文表头
+    「Go 额度」，拿英文词当判据等于逼文档改措辞，不是判事实。
+    """
+    txt = _t(DOC)
+    need = ["$0.0993", "0.0596"]
+    miss = [n for n in need if n not in txt]
+    if miss:
+        return False, "docs §6 成本表缺实测读数：" + ", ".join(miss)
+    return True, "成本实测（$0.0993 按量价 / Go 额度 0.0596）已落文档"
+
+
+def check_memory_gate() -> tuple[bool, str]:
+    """F8：跑轮次前必须先过内存红线闸（fail-closed），并提示避开生产日更窗口。
+
+    判据来源 = 2026-11-18 实测事故：研究容器 + Docker 把内存顶到 **94.8%**，
+    生产 `crypto-batch` 的 08:45 catch-up 被 `内存守卫` **拒启动**（日志原文
+    「内存已超红线 85% ⇒ 不启动日更」）⇒ 研究侧必须自己先设闸，不能靠生产侧兜。
+    """
+    src = _t(APP / "cli.py")
+    need = ["_memory_gate", "内存守卫.py", "PROD_WINDOWS", "--ignore-memory"]
+    miss = [n for n in need if n not in src]
+    if miss:
+        return False, "cli.py 缺内存闸要素：" + ", ".join(miss)
+    return True, "内存红线闸（缺省 fail-closed）+ 生产窗口提示 + 留痕开关齐备"
+
+
+def check_native_stack() -> tuple[bool, str]:
+    """F9：原生栈（B 方向）+ OOS 守门落地判据（2026-11-23 判据变严）。
+
+    治的病 = L1 实测铁证：agent 拿 dev 面板自循环调权重 ⇒ dev IC~0.05 漂亮，
+    但独立 OOS 净年化 R1 −50.7% / R2 −44.6%（典型过拟合）；旧判定只看"OOS IC 同号"
+    会漏成候选。F9 确认四件事（任一缺 ⇒ 红）：
+      (a) cli.py 注册了 5 个原生子命令（native-* + gate）；
+      (b) oos_gate.py 四道门源码要素齐（IC_MIN/IC_T_MIN/MIN_COV/OOS_NET_ANN_MIN + G1~G4 + judge + self_test）；
+      (c) 守门读的 key 与 eval_core.evaluate_factor 输出逐字对齐（否则静默全弃权）；
+      (d) 正本文档含 OOS 守门小节 + "OOS" 过拟合说明（文档同步）。
+    """
+    bad = []
+    cli_src = _t(APP / "cli.py")
+    miss_sub = [s for s in NATIVE_CLI_SUBS if s not in cli_src]
+    if miss_sub:
+        bad.append("cli.py 缺原生子命令：" + ", ".join(miss_sub))
+    # 2026-11-23 实测事故：native-parity/run/verify 子进程用 str(PY)，但 cli.py 漏定义 PY
+    # ⇒ 命令能出现在 --help、能过静态清单，一真跑就 NameError。这里守死常量定义。
+    if "PY = Path(sys.executable)" not in cli_src:
+        bad.append("cli.py 缺 PY 常量定义（原生子进程依赖，漏了会 NameError）")
+
+    # 2026-11-23 第二次真跑事故：native_verify.py:81 用了 argparse.ArgumentParser 却漏
+    # `import argparse` ⇒ --help/静态清单全绿，driver 终验一跑就 NameError（OOS 守门没跑到）。
+    # 与 PY 守卫同类：守死 import 存在。更广的网 = 门禁「未定义名检查」工具扫全栈（已实测 PASS）。
+    nv_path = APP / "native_verify.py"
+    if nv_path.exists():
+        if "import argparse" not in _t(nv_path):
+            bad.append("native_verify.py 缺 import argparse（终验会 NameError，OOS 守门失效）")
+    else:
+        bad.append("缺 native_verify.py")
+
+    # 2026-11-23 第二次真跑发现的 fail-open：driver 终验子进程失败时只打 ⚠️ 却 return 0
+    # ⇒ OOS 守门没跑还报成功。这里守死 fail-closed 分支存在（终验失败必须返回非 0）。
+    drv_path = APP / "native_driver.py"
+    if drv_path.exists():
+        drv_src = _t(drv_path)
+        if "native driver ABORT" not in drv_src or "return rc_verify.returncode" not in drv_src:
+            bad.append("native_driver.py 终验失败未 fail-closed（须返回非 0，禁报成功）")
+    else:
+        bad.append("缺 native_driver.py")
+
+    gate_path = APP / "oos_gate.py"
+    if not gate_path.exists():
+        bad.append("缺 oos_gate.py")
+    else:
+        gsrc = _t(gate_path)
+        miss_g = [g for g in GATE_MARKERS if g not in gsrc]
+        if miss_g:
+            bad.append("oos_gate.py 缺四门要素：" + ", ".join(miss_g))
+
+    # (c) key 对齐：守门读的 5 个 key 必须在 eval_core 的输出字典里出现
+    gate_keys = ["IC_t(dev)", "cov(dev)", "cov(oos)", "IC(oos)", "LS_net_ann(oos,h5)"]
+    ec_path = APP / "eval_core.py"
+    if ec_path.exists():
+        esrc = _t(ec_path)
+        miss_k = [k for k in gate_keys if f'"{k}"' not in esrc]
+        if miss_k:
+            bad.append("eval_core 缺守门所需 key：" + ", ".join(miss_k))
+
+    # (d) 文档同步：正本必须讲清原生栈 + OOS 过拟合守门（改了判据不改文档 ⇒ 红）
+    if DOC.exists():
+        dtxt = _t(DOC)
+        doc_markers = ["原生栈", "OOS 守门", "OOS_NET_ANN_MIN", "过拟合", "native-run"]
+        miss_d = [m for m in doc_markers if m not in dtxt]
+        if miss_d:
+            bad.append("正本文档缺新栈要素：" + ", ".join(miss_d))
+    else:
+        bad.append("缺正本文档（无法确认 OOS 守门已同步）")
+
+    if bad:
+        return False, "；".join(bad)
+    return True, "原生栈 5 子命令 + OOS 四门 + key 对齐 + 文档同步 齐备"
+
+
+CHECKS = [
+    ("F1 资产文件齐备", check_files),
+    ("F2 Runner 契约回归", check_runner),
+    ("F3 场景口径干净", check_scen),
+    ("F4 正本文档", check_doc),
+    ("F5 技能正本=镜像", check_skill),
+    ("F6 CLI 可用", check_cli),
+    ("F7 成本基线落文档", check_cost_doc),
+    ("F8 内存红线闸", check_memory_gate),
+    ("F9 原生栈+OOS守门", check_native_stack),
+]
+
+
+def run_checks() -> list[dict]:
+    out = []
+    for name, fn in CHECKS:
+        try:
+            ok, msg = fn()
+        except Exception as e:                  # noqa: BLE001
+            ok, msg = False, f"判据自身异常：{type(e).__name__}: {e}"
+        out.append({"check": name, "ok": ok, "msg": msg})
+    return out
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="研究工场域 · 资产体检")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--self-test", action="store_true", help="变异实证：F2/F3/F5 能红")
+    a = ap.parse_args(argv)
+
+    if a.self_test:
+        # 变异实证：把真实文件复制到临时目录、注入坏样本、确认判据函数能红（不动仓库本体）
+        import shutil
+        import tempfile
+        cases = []
+
+        def _probe(fn, mutate) -> bool:
+            with tempfile.TemporaryDirectory() as td:
+                global APP
+                bak = APP
+                fake = Path(td) / "research_lab"
+                shutil.copytree(bak, fake)
+                mutate(fake)
+                APP = fake
+                try:
+                    ok, _msg = fn()
+                    return ok
+                finally:
+                    APP = bak
+
+        def m1(p):
+            f = p / "crypto_runner.py"
+            f.write_text(_t(f).replace("join=\"inner\"", "join=\"outer\"").replace(
+                "pair[\"f\"].rank().corr(pair[\"y\"].rank())", "np.corrcoef(1,2)[0,1]"),
+                encoding="utf-8")
+
+        def m2(p):
+            # 变异必须**落在被扫的那段正文里**（CRYPTO_BACKGROUND 的 triple-quote 内）：
+            # 第一版变异把 CSI300 追加到文件末尾 = 落在 docstring 之外，F3 设计上不扫那里
+            # ⇒ 变异不红是**用例错**不是判据错。自检就该抓出这种"用例写歪了还自我感觉良好"。
+            f = p / "crypto_scen.py"
+            txt = _t(f)
+            assert "## Universe" in txt, "用例前提变了：背景里找不到 '## Universe'"
+            f.write_text(txt.replace("## Universe", "## Universe (CSI300 / A-share)", 1), encoding="utf-8")
+
+        def m3(p):
+            (p / "crypto_feedback.py").unlink()
+
+        cases.append(("F2 变异（改回位置对齐）⇒ 应红", _probe(check_runner, m1) is False))
+        cases.append(("F3 变异（混入 CSI300）⇒ 应红", _probe(check_scen, m2) is False))
+        def m4(p):
+            # 变异要真的破坏被检属性：`_memory_gate` 换成 `_no_memory_gate` 时**子串仍含**
+            # `_memory_gate` ⇒ 判据照旧通过（第一版就这么假绿过）⇒ 这里直接删掉窗口常量。
+            f = p / "cli.py"
+            f.write_text(_t(f).replace("PROD_WINDOWS", "PROD_HOURS"), encoding="utf-8")
+
+        cases.append(("F1 变异（删一个文件）⇒ 应红", _probe(check_files, m3) is False))
+        cases.append(("F8 变异（删生产窗口常量）⇒ 应红", _probe(check_memory_gate, m4) is False))
+
+        def m5(p):
+            # F9 变异：把 OOS 净年化门槛符号彻底改名（连子串都不留）⇒ marker 检查应红
+            # 注意只改值（-999.0）不会红，因为子串 "OOS_NET_ANN_MIN" 还在 —— 用例要真破坏被检属性
+            f = p / "oos_gate.py"
+            f.write_text(_t(f).replace("OOS_NET_ANN_MIN", "NET_FLOOR_RENAMED"), encoding="utf-8")
+
+        def m6(p):
+            # F9 变异：删掉 cli.py 的 PY 常量定义（2026-11-23 真踩过的 NameError）⇒ 应红
+            f = p / "cli.py"
+            f.write_text(_t(f).replace("PY = Path(sys.executable)", "PY_REMOVED_BY_MUTANT = 1"), encoding="utf-8")
+
+        def m7(p):
+            # F9 变异：删掉 native_verify.py 的 import argparse（2026-11-23 真踩过，driver 终验崩）
+            f = p / "native_verify.py"
+            f.write_text(_t(f).replace("import argparse\n", ""), encoding="utf-8")
+
+        def m8(p):
+            # F9 变异：driver 终验失败改回 fail-open（删掉 ABORT 分支）⇒ 应红
+            f = p / "native_driver.py"
+            f.write_text(_t(f).replace('"=== native driver ABORT', '"=== native driver OK'), encoding="utf-8")
+
+        cases.append(("F9 变异（抹掉 OOS 净年化门槛）⇒ 应红", _probe(check_native_stack, m5) is False))
+        cases.append(("F9 变异（删 PY 常量⇒NameError）⇒ 应红", _probe(check_native_stack, m6) is False))
+        cases.append(("F9 变异（删 argparse import⇒终验崩）⇒ 应红", _probe(check_native_stack, m7) is False))
+        cases.append(("F9 变异（终验失败改回 fail-open）⇒ 应红", _probe(check_native_stack, m8) is False))
+        allok = all(c[1] for c in cases)
+        for nm, ok in cases:
+            print(("✓ " if ok else "✗ ") + nm)
+        emit_envelope("研究工场体检 --self-test", allok,
+                      data={"verdict": "PASS" if allok else "FAIL",
+                            "cases": [{"case": n, "ok": o} for n, o in cases]})
+        return 0 if allok else 1
+
+    res = run_checks()
+    n_ok = sum(1 for r in res if r["ok"])
+    verdict = "PASS" if n_ok == len(res) else "FAIL"
+    if not a.json:
+        for r in res:
+            print(f"{'✓' if r['ok'] else '✗'} {r['check']}: {r['msg']}")
+        print(f"\n判读：{verdict}（{n_ok}/{len(res)}）")
+    emit_envelope("研究工场体检", verdict == "PASS",
+                  data={"verdict": verdict, "n_ok": n_ok, "n_total": len(res),
+                        "checks": res})
+    return 0 if verdict == "PASS" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -64,7 +64,7 @@ from strategy.sources import materialize_bars_crypto  # noqa: E402
 
 #: 缺陷单号（正文与文档三处必须一字不差地指向它）
 DEF_ID = "DEF-20261103-19"
-LEG = ROOT / "apps" / "strategy" / "examples" / "crypto" / "crypto_bear_rally_fade_4h.py"
+LEG = ROOT / "apps" / "strategy" / "examples" / "crypto" / "bear_rally_fade" / "crypto_bear_rally_fade_4h.py"
 NOTES = ROOT / "报告" / "回测" / "crypto_bear_rally_fade_4h" / "NOTES.md"
 
 #: 🔴 **登记值**（xfail 的等价物）：`False` = "连续触发时声明语义不成立"是**已知行为**。

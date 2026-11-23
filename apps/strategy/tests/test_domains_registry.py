@@ -79,7 +79,7 @@ def _legacy_domain(spec):
 BATTERY = [
     # A 股（真值：examples/ashare/*.py 用的是缺省 lake）
     ("lake", "ashare"), ("lake2", "ashare"), ("LAKE", "ashare"), ("  lake2  ", "ashare"),
-    # 加密（examples/crypto/crypto_momentum.py: "crypto:1h"）
+    # 加密（examples/crypto/demo/versions/crypto_momentum.py: "crypto:1h"）
     ("crypto", "crypto"), ("crypto:1h", "crypto"), ("crypto:1d", "crypto"),
     ("crypto:4h", "crypto"), ("Crypto:15m", "crypto"),
     # 期货（examples/fut/fut_trend_ma.py: "fut:1d"）
@@ -230,7 +230,7 @@ def d7_real_strategies() -> None:
     # (策略文件, 生效 bars 的来源, 期望域)
     cases = [
         ("examples/ashare/pe_gap_np_growth2.py", None, "ashare"),   # CONFIG 无 bars → 缺省 lake
-        ("examples/crypto/crypto_momentum.py", None, "crypto"),     # CONFIG["bars"]="crypto:1h"
+        ("examples/crypto/demo/versions/crypto_momentum.py", None, "crypto"),     # CONFIG["bars"]="crypto:1h"
         ("examples/fut/fut_trend_ma.py", None, "fut"),              # CONFIG["bars"]="fut:1d"
         ("examples/ashare/etf_rotation.py", "etf", "etf"),          # CONFIG **无** bars ⇒ 必须显式 --bars etf
     ]

@@ -13,10 +13,12 @@ vs 批量 `INSERT ... SELECT` 0.04 秒）⇒ **写库路径不能只信返回值
 `派生频率落地.py` / `中证成分区间重建.py` / `指数成分月度落地.py` 都不读回。
 不读回的地方，一旦部分落库 ⇒ **账本写 ok、全链绿、数据少一截**。
 
-本模块把三种姿势固定成三个函数，**不允许多一种写法**：
-  · `write_verified`   —— 纯追加：`INSERT ... SELECT` 后核对"这一次写进去的行数"；
-  · `replace_verified` —— 区间替换：`DELETE ... WHERE` + `INSERT ... SELECT`，核对窗口终值；
-  · `commit_verified`  —— 调用方自己写语句，只做"COMMIT 后 count 对账"。
+本模块把三种**落库**姿势固定成三个函数，外加一个**落盘**核对，**不允许多一种写法**：
+  · `write_verified`           —— 纯追加：`INSERT ... SELECT` 后核对"这一次写进去的行数"；
+  · `replace_verified`         —— 区间替换：`DELETE ... WHERE` + `INSERT ... SELECT`，核对窗口终值；
+  · `commit_verified`          —— 调用方自己写语句，只做"COMMIT 后 count 对账"；
+  · `parquet_replace_verified` —— 事实层 parquet **原子替换之后**读回 footer 行数（DEF-20261110-92：
+    前一族只覆盖了"进 DuckLake"的写路径，`to_parquet(tmp)`+`os.replace` 那条链仍只打日志）。
 
 用法（不改变调用点的行数口径：`expect` 就是"本次应写进去的行数"）
 --------------------------------------------------------------
@@ -107,19 +109,66 @@ def commit_verified(con, table: str, *, where: str | None = None, where_params=N
     return got
 
 
+def parquet_replace_verified(path, *, expect: int, columns=None, tol: int = 0,
+                            label: str = "") -> int:
+    r"""事实层 parquet **原子替换之后**的读回核对（只读 footer，不读全量数据）。
+
+    场景：`df.to_parquet(tmp)` → `os.replace(tmp, path)` 这条链（复权因子年分片 / 指数年文件 /
+    分钟腾讯 / 快讯同型）。`os.replace` 成功只证明"换名成功"，**不证明 parquet 里的行数对**：
+    上游 concat/去重/写盘任一步静默少一行，日志与账本照旧打成功（DEF-20261110-92 的病根）。
+
+    做法：读 Parquet **footer** 的 `num_rows`（O(1)，不扫数据、不读列统计）与 `expect` 对账，
+    再核对 `columns` 是否都在 schema 里（防"写少了一列"）。不符即抛 `WriteVerifyError`。
+
+    `expect` 口径 = **写完那一刻这个文件应有的行数**（调用点自己算，通常是 merge 后的
+    `len(df)`），不是"本次新增的行数" —— 与 `replace_verified` 的窗口行数同义。
+    返**回读值**；日志/账本一律用它，不许拿入参冒充（这正是本单另一处要修的病）。
+
+    为什么专用一个函数而不是 `commit_verified`：那条路的 `table` 是 DuckLake 表名、走 SQL
+    `count(*)`；parquet 文件没有 SQL 入口（`read_parquet()` 数行会把整份读进来）。
+    """
+    from pathlib import Path
+
+    p = Path(path)
+    if not p.exists():
+        raise WriteVerifyError(
+            f"{label or C}：{p.name} 落盘后读不到（`os.replace` 之后必须能打开）")
+    if p.stat().st_size == 0:
+        raise WriteVerifyError(f"{label or C}：{p.name} 落盘后是 **0 字节**")
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(p)
+    got = int(pf.metadata.num_rows)
+    if abs(got - int(expect)) > int(tol):
+        raise WriteVerifyError(
+            f"{label or C}：{p.name} 写后读回不符 —— 应存 {expect:,}、实存 {got:,}"
+            f"（差 {got - int(expect):,}）；parquet 可能只写了一部分。"
+            f"**拒绝当作成功**（账本不许写 ok）")
+    if columns:
+        names = set(pf.schema_arrow.names)
+        miss = [c for c in columns if c not in names]
+        if miss:
+            raise WriteVerifyError(
+                f"{label or C}：{p.name} 写后读回缺列 {miss}（实有 {sorted(names)}）")
+    return got
+
+
 # ---------------------------------------------------------------- 自检
 def self_test() -> int:
-    """能变红的回归：**只写一半**必须抛（4 例）+ 正常路径必须不抛（3 例）。
+    """能变红的回归：**只写一半**这类故障必须抛、正常路径必须不抛（逐条见下面 ①~⑪）。
 
-    负例化身：把 `write_verified` 里的比较删掉（只 count 不比对）⇒ ①② 立刻红；
-    把 `replace_verified` 的 DELETE 后读回删掉 ⇒ ③ 红。
+    负例化身：把 `write_verified` 里的比较删掉（只 count 不比对）⇒ ② 立刻红；
+    把 `replace_verified` 的 DELETE 后读回删掉 ⇒ ③/⑤b 红；
+    把 `parquet_replace_verified` 的 footer 比对删掉 ⇒ ⑨ 红。
     """
     import duckdb
 
     ok = True
+    n_ck = [0]                                  # 例数由 ck() 自己数：加用例不必改汇总文案
 
     def ck(name: str, cond: bool, extra: str = "") -> None:
         nonlocal ok
+        n_ck[0] += 1
         print(("  [OK]   " if cond else "  [FAIL] ") + name + ("" if cond else f"  {extra}"))
         ok = ok and cond
 
@@ -183,7 +232,48 @@ def self_test() -> int:
     ck("⑦ tol 只在调用点显式给时才生效（默认 0 = 严格）；给 2 时 |3-1|=2 才放行", got7 == 3, got7)
 
     con.close()
-    print("写后核对 自检：%s" % ("通过（7 例，含 4 条负例）" if ok else "不通过"))
+
+    # ⑧~⑪ 事实层 parquet 原子替换后的读回（DEF-20261110-92；只读 footer，不读全量）
+    import os as _os
+    import shutil as _shutil
+    import tempfile
+    from pathlib import Path as _Path
+
+    import pandas as _pd
+
+    _d = _Path(tempfile.mkdtemp(prefix="_wv_parquet_"))
+    try:
+        _p = _d / "2026.parquet"
+        _pd.DataFrame({"ts_code": ["a", "a", "b"], "trade_date": ["20260105"] * 3,
+                       "adj_factor": [1.0, 2.0, 3.0]}).to_parquet(str(_p) + ".tmp", index=False)
+        _os.replace(str(_p) + ".tmp", _p)
+        got8 = parquet_replace_verified(_p, expect=3, columns=["ts_code", "adj_factor"], label="T8")
+        ck("⑧ parquet 原子替换后读回 3 行（读 footer，不把数据读进内存）", got8 == 3, got8)
+
+        # ⑨ **少写一行**（文件里 3 行、期望 4）⇒ 必须抛
+        msg9 = _raises(lambda: parquet_replace_verified(_p, expect=4, label="T9"))
+        ck("⑨🔴 parquet 少写一行（应存 4、实存 3）⇒ 必须抛 WriteVerifyError（旧写法只打日志）",
+           "T9" in msg9 and "实存 3" in msg9, msg9[:100])
+
+        # ⑩ 缺列 ⇒ 抛（防"写少了一列"却行数对得上）
+        msg10 = _raises(lambda: parquet_replace_verified(
+            _p, expect=3, columns=["no_such_col"], label="T10"))
+        ck("⑩ parquet 缺列（要求 no_such_col）⇒ 必须抛", "T10" in msg10 and "缺列" in msg10,
+           msg10[:100])
+
+        # ⑪ 文件不存在 / 0 字节 ⇒ 抛（"没落盘"不许当成功）
+        msg11 = _raises(lambda: parquet_replace_verified(_d / "nope.parquet", expect=0,
+                                                        label="T11"))
+        (_d / "empty.parquet").write_bytes(b"")
+        msg11b = _raises(lambda: parquet_replace_verified(_d / "empty.parquet", expect=0,
+                                                         label="T11b"))
+        ck("⑪🔴 parquet 不存在 / 0 字节 ⇒ 都必须抛（os.replace 之后必须读得到内容）",
+           "T11" in msg11 and "T11b" in msg11b and "0 字节" in msg11b,
+           f"{msg11[:60]} | {msg11b[:60]}")
+    finally:
+        _shutil.rmtree(_d, ignore_errors=True)
+
+    print("写后核对 自检：%s" % (f"通过（{n_ck[0]} 例）" if ok else f"不通过（{n_ck[0]} 例）"))
     return 0 if ok else 1
 
 

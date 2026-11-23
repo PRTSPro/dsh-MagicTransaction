@@ -43,7 +43,7 @@
   | `--no-reuse-raw` | 关（即**默认开**） | 关掉**断点续传**：默认先用原始层里"最新 K 线 ≥ 目标日"的源原样字节重放（0 请求），没有才发网络请求 |
   | `--no-factor` | — | 旧开关（只更价量）；**补广度时用它最快** |
 - 🆕 **两个侧车（都在 `D:\A-data\fact\etf\`，原子写）**：
-  - `etf_source_health.json`：**源侧健康度**，逐轮追加 ≤60 轮（请求数/成功数/挑战次数/**分主机计数**/HTTP 状态/断点续传回收数/各主机冷却到期时刻）。**只报不判** —— 未来"连续 2 个交易日成功率<90% 即红"的判据（DEF-20261104-01 ③）从这里取数，判据本体在 `质检\ETF质检.py`（**尚未接**）。
+  - `etf_source_health.json`：**源侧健康度**，逐轮追加 ≤60 轮（请求数/成功数/挑战次数/**分主机计数**/HTTP 状态/断点续传回收数/各主机冷却到期时刻）。**已接判据**：`质检\ETF质检.py` 的 **E8**（连续 2 个交易日成功率 <90% ⇒ FAIL，单日低 ⇒ WARN；阈值 `E8_MIN_FRAC=0.9` / `E8_DAYS=2` 只许更严）。⚠️ 该判据 2026-11-12 落地时对**熔断轮失明**（aborted 轮 `denom=0` ⇒ 记 `unknown`），2026-11-19 由落地方 `gate_snapshot()` 在熔断/零产出收口也写可判读数后修好 —— 见文末附录。
   - `etf_empty_cache.json`：**空返回负缓存**（只当天有效），不再拿"源侧确实没有 K 线"的 180 只从无历史 + 约 40 只长期停牌反复烧额度；分类口径不变（仍进 `empty_never`/`empty_no_data`）。
 - 🆕 **失败必须点名（DEF-20261103-02 ③）**：熔断路径 / 部分成功闸门现在打印
   **失败标的代码全量（前 60）+ 被挑战主机计数 + HTTP 状态计数 + 失败原因计数 + 挑战页原文样例**。
@@ -62,7 +62,7 @@
 1. ~~**尚未挂进「日更十步」与 DSH 定时任务**~~ —— **已挂**：`data-cli\references\日更十步.md` = ⑥c 步；
    机械层载体（2026-10-14 起老板令"机械式全下沉 Windows"）＝ **Windows 计划任务「A-data 日更机械」＝ `日更机械.py --phase ingest`（17:00）**，
    ⑥c 在 ingest 族里（`日更机械.py::_INGEST_IDS` 含 `"6c"`，由它调用 `ETF日更.py`）；原两条 DSH 任务（工作日 `30 17 * * 1-5` 主任务 + 每日 `0 22 * * *` 复核补跑）**已删除**（2026-10-19 实测 DSH 仅剩 23:00 质检 / 03:00 复盘）。
-   仍未做的是 ③ **落地回归离线用例**（`ETF日更.py` 在 `scripts\v2\质检\落地回归.py::KNOWN_UNCOVERED` 的已登记名单里，见 §5）。
+   ③ **落地回归离线用例已于 2026-11-19 补上**（`落地回归.py::case_ETF_PULL_01`，`ETF日更.py` 同时从 `KNOWN_UNCOVERED` 摘除，见文末附录）。
 2. `trade_status` **恒为 1** ⇒ 停牌/无成交**无法识别**（只能靠缺行推断）。腾讯日线对**停牌日不返回行**，故"缺行"即停牌/无行情，判据要按缺行处理而不是按 0 成交。
 3. **存活偏差**：库内 2,515 只 vs 名录 2,695 只（退市/清盘缺）；迁移期数据源已含有退市者则不受影响，无法保证。
 4. 含 混合型/债券型/货币型 ⇒ 池筛选须显式过滤（本仓池按 `fund_type` 过滤）。
@@ -130,7 +130,7 @@
 | # | 事项 | 说明 |
 |:--|:--|:--|
 | 1 | ~~**策略移植**~~ | ✅ 2026-10-10 完成，见下节 §5「策略移植」 |
-| 2 | **ETF 日更的落地回归离线用例** | 脚本已入链（`日更机械.py --phase ingest` 的 ⑥c 步；2026-10-14 起机械层载体 = Windows 计划任务）且已带因子维护；但 `ETF日更.py` 仍在 `落地回归.py::KNOWN_UNCOVERED` 已登记名单（无用例）。清单口径见 `落地回归.py` 的 TE-01 覆盖守门 |
+| 2 | ~~**ETF 日更的落地回归离线用例**~~ | ✅ 2026-11-19 完成：`落地回归.py::case_ETF_PULL_01`（默认源仍 tx / 兜底四闸 / 只补空洞+血缘 / `older` 排除批次 / `gate_snapshot` 收口读数可判），`ETF日更.py` 已从 `KNOWN_UNCOVERED` 摘除（TE-01 三断言全绿）。脚本本身自 2026-10-14 起入 `日更机械.py --phase ingest` 的 ⑥c 步 |
 | 3 | **实盘接入** | 周频调仓 + MA5 日止损适配 `manage()` ⇒ `apps\live` 的 `etf_rot` 账本 |
 | 4 | ~~**复权因子日更**~~ | ✅ 2026-10-11 完成（见 §2.1）；残留：阈值 0.5% 以下的分红、窗口外历史不自愈 |
 | 5 | **ETF 域基础设施**（2026-10-11 review ETF-01~05 遗留） | ✅ 独立质检脚本 `scripts\v2\质检\ETF质检.py` 已建、门禁「**ETF 域质检**」已挂（2026-10-11 新增，第 22 域）；**仍未做**：不在 `md_tools status`（节序止于 rep 第 10 / fut 第 11）；池规模表三方漂移已随本文修订统一 |
@@ -409,8 +409,9 @@ ETF 双视图下撮合走原始价，而 `D:\A-data\fact\xdxr` 是 A 股域、**
 按 2026-11-04 实测额度（~400 次/主機/窗）需要**多波**才收敛 ⇒ 要么
 ① 接第二源（`qt.gtimg.cn` 批量快照做日更 ≈270 请求/日，或新浪 `getKLineData` 做历史），
 要么 ② 编排层把 ETF 补数拆成"夜间多波"（`日更机械.py` 不在本次写域）。
-判据侧该做的第三件事（源侧健康度进门禁：连续 2 个交易日成功率 <90% ⇒ 当天红）**本轮只落了数据侧车**，
-判据本体 `质检\ETF质检.py` 也未在本次写域 —— 两项都记在缺陷单里交回。
+判据侧该做的第三件事（源侧健康度进门禁：连续 2 个交易日成功率 <90% ⇒ 当天红）：**2026-11-12 已在
+`质检\ETF质检.py` 落地为 E8**（`source_health_days`），2026-11-19 又补掉"熔断轮失明"的洞（见文末附录；
+侧车数据侧由 `ETF日更.py` 的 `write_source_health` 提供）。
 ## 附：2026-11-06 —— 源侧是「按量的每日预算」；三条通道与两个时间口径护栏
 
 > 出处：`工作区\数据运维\20261106\ETF域归因.md`、`工作区\缺陷单\20261106-01\缺陷单.md`、
@@ -561,4 +562,168 @@ ETF 双视图下撮合走原始价，而 `D:\A-data\fact\xdxr` 是 A 股域、**
   （1/5,630）。建议下一轮把 E5 升成全量核对（与 E7 同一量级开销），**本单没动**（不在半夜改判据口径）。
 - **⑥c 步超时仍是 1200s**（`scripts\v2\日更机械.py`，不在本单写域）：若要给 pause=0.3 留更大余量，
   应把它抬到 1800s，属下一轮改动。
+
+## 附：2026-11-18 —— 熔断自动兜底（`all_cooling` ⇒ 批次通道补当日 bar）
+
+> 出处：`工作区\ETF源兜底_20261118\`（`_measure.py` 逐日计数、`_neg_ctl.py` 负例控制）、
+> 缺陷单 `DEF-20261104-01`。**这是「取不到就换通道」，不是放宽任何判据。**
+
+### 现场
+
+- 2026-11-18 17:00 ⑥c（无参 ⇒ tx 默认源）：`已取到 789 只 / 未取到 1,877 只 / 三台源主机全在冷却期`
+  ⇒ `abort_kind=all_cooling` ⇒ 旧行为**整轮不写盘 + rc=1** ⇒ 事实层停在 11-17，`数据水位` etf FAIL。
+- 同日 20:32 手工换批次通道：`--day-source batch --end 2026-11-18 --json` ⇒ **11 秒**
+  `pulled=2333 / added=21,439 / replaced=19,503 / challenges=0 / ok=true`，事实层 11-18 到位，
+  `ETF质检` rc=0（E1 max=2026-11-18 rows=2,721,185 codes=2,515；E6 塌方 0 天；E8 97.7%）。
+  ⇒ 通道是**独立配额**（kline 501 的同一时刻它仍 200），缺的只是"链路不会自己切过去"。
+
+### 改动（`落地\ETF日更.py`，只加一层兜底，**零闸门改动**）
+
+- 常量 `AUTO_FB_KINDS = ("all_cooling", "challenges")`（两者都等于"tx 本轮彻底不可用"）。
+- `auto_fallback_plan(abort_kind, day_source, no_fallback, end, todo_n, serve_day=None)`：五条闸
+  ① 源 = `DAY_SOURCE_DEFAULT`（**仍 `"tx"`**，靠"改默认源"绕过兜底会被 ⑭f 判红）② `--no-fallback` 一票否决
+  ③ `abort_kind ∈ AUTO_FB_KINDS` ④ **`end == serve_day`**（`default_end()` = 最近一个已收盘交易日；
+  批次通道是**实时快照**，历史日必然全被日期闸挡下 —— 2026-11-18 实测 `--end 2026-10-20` 挡 2,673 只）
+  ⑤ 有待补标的。返回 `{"from","to","reason","day","todo"}`。
+- `drain_batch_fallback(...)`：按 `BATCH_CHUNK=120` 分块调既有 `fetch_day_batch`（原始层槽位仍是 `bq`），
+  **`if _c in pulled and pulled[_c]: continue`**（已有 tx/raw 行不覆盖、血缘不改）、逐只 `srcs[c]="batch"`、
+  停牌码进 `halted_codes`、真缺进 `empties`（`batch_empties` 既有口径）、整批异常记 `fails`。
+- main `phase 1c`（在 phase 2 qfq **之后**、熔断收口**之前**）：兜底补入 >0 行才 `_ABORTED[0]=False`
+  （= 本轮有可用数据，继续走当日累计闸门与写盘）；**补入 0 行仍 rc=1、不写盘**。
+  兜底后**不重跑 qfq**（tx 仍在冷却，再打只会二度熔断），因子轮转留给下一轮/次晨。
+- **`older_range_codes(pulled, start, day_source, srcs)`**（本件**集成坑**，2026-11-18 自查抓到）：
+  「回看起点早于近端窗口 ⇒ 补一次 `start~end` 区间」那个阶段原本只按 `a.day_source == "tx"` 排除 batch/em
+  （2026-11-12 的行数守卫教训），但**兜底轮的 `a.day_source` 仍是 `tx`**，而兜底补进来的 bar **恒为 `end` 单日**
+  ⇒ 旧条件会把它们全判成"要补区间"⇒ **在 tx 主机仍冷却时对全池再打一轮请求**（= 二度熔断）。
+  修法 = 该阶段收进一个纯函数，排除 `srcs.get(c) == "batch"`（批次 bar 单日，补区间既拿不到历史又白烧配额）；
+  演示：修前 `older` 命中 1,934 只、修后 0 只（⑳h 的变异体读数）。
+- 留痕三处：JSON 成功/中止两条路径都带 `auto_fallback`（`ok` 区分"试过没补进"与"没触发"），
+  dry-run 的 JSON 也带 `auto_fallback` + `source_mix`（演练可判）；
+  侧车 `etf_source_health.json` 的 rec、人读输出一行
+  `tx 熔断 ⇒ 已用批次通道补当日 bar（N 只）；血缘逐只记 srcs=batch（原始层 bq 槽位）`。
+
+### 判据（能变红的回归）
+
+- `--self-test`：**86 → 96 条**，新增 ⑳a/⑳a'/⑳b/⑳c/⑳c'/⑳d/⑳e/⑳f/⑳g/⑳h（真熔断兜底 · 挑战页同兜底 ·
+  历史日不兜底 · `--no-fallback` 不兜底 · 非默认源/无熔断/无待补不兜底 · 只补空洞且血缘记 batch ·
+  已有 tx 行不被覆盖 · 停牌不产 bar · `MIN_SUCCESS_FRAC` 仍 0.9 且默认源仍 tx · 批次兜底码不进 `older`）。实跑 **PASS**。
+- 负例控制（`_neg_ctl.py`：副本变异 7 处再跑自检，本体只读）：删「不覆盖」守卫 ⇒ ⑳d/⑳e 红；
+  血缘记 `tx` ⇒ ⑳d 红；删第④条 ⇒ ⑳b 红；删第②条 ⇒ ⑳c 红；`DAY_SOURCE_DEFAULT="batch"` ⇒ ⑭f/⑳a/⑳a'/⑳c' 红；
+  删 `older` 的批次排除 ⇒ ⑳h 红（待补区间多出 `T500002.SH`）；删 `older` 的 tx-only 早退 ⇒ ⑳h 红。**7/7 全红**。
+- **端到端演练**（`_rehearse_fallback.py`：把 `drain_jobs` 换成「必定 `all_cooling` 熔断」的假实现
+  ⇒ 零 tx 请求，其余全跑生产代码，`--dry-run` 零副作用；批次通道真联网）：池 2,695 只 ⇒
+  兜底 **6.7s 补入 1,934 只**（`parsed=1934 / skipped_date=0 / skipped_open=0 / halted=739 / bad=0`），
+  当日累计 **1,934 / 1,980 = 97.7%**（分母扣掉 12 只长期无行情 + 10 只从无历史），`source_mix={"batch":1934}`，
+  `auto_fallback.ok=true`，**tx 的 `drain_jobs` 全程只被调用 1 次**（无 qfq/older 二次熔断），rc=0。
+- 不放宽的边界：`MIN_SUCCESS_FRAC=90%`、`CHALLENGE_ABORT_N=12`、日期闸、停牌口径、覆盖率分母、
+  写盘前的行数校验与因子自愈 fail-closed 核对 —— **一个字未改**。
+
+### 未验证 / 边界
+
+- **演练是 dry-run**：兜底后的那一半（`pandas` 组装 → 行数校验 → `os.replace` 落盘 → 侧车）
+  没有在"假熔断 + 真批次"组合下跑过；它走的是**未改动的**既有写盘路径，另有 Lead 的 20:32 真批次轮
+  （同一 `fetch_day_batch` + 同一写盘路径，`added=21,439 / replaced=19,503`）作为等价读数。
+- **没有真实复现一次"tx 熔断 ⇒ 链路自动兜底"**：再造一次 WAF 会烧掉次日的 ⑥c 预算（拿生产做实验），
+  只能靠自检 + 负例控制 + 演练 + 那次手工批次轮的等价读数。
+- 兜底只覆盖**当日那一个 bar**；历史日缺口仍只能走 tx 区间或东财（批次通道看不了历史 ——
+  `--day-source batch --end 2026-10-20` 实测被日期闸挡下 2,673 只）。
+- 「侧车 `etf_source_health.json` 的 `auto_fallback`/`aborted` 字段」当时**没有判据消费**；
+  2026-11-19 起 `aborted` 轮的 `denom/cum_frac` 由 `gate_snapshot` 写成可判读数、被 **E8** 消费
+  （`auto_fallback` 本身仍只作留痕，见下一节附录）。
+
+## 附：2026-11-19 —— 源侧健康度闸门补洞（熔断轮不再失明）+ ETF 日更进回归网
+
+> 出处：Lead 派单（DEF-20261104-01 ③ 收口）；证据 `工作区\ETF源兜底_20261118\`。
+
+**① 真洞（先量准，别信"判据已存在"）**：`ETF质检.py` 的 E8（2026-11-12 落地）读侧车算"连续 2 个
+交易日成功率 <90% ⇒ FAIL"。但实测 `etf_source_health.json` 里**所有 `aborted` 轮次都是
+`"denom":0,"have_today":0,"cum":0,"cum_frac":1.0`**（11-17 17:32 / 11-18 17:35 / 11-18 20:34 三轮）
+⇒ `source_health_days` 判 `frac=None`「unknown」⇒ **连续两天 tx 熔断也判不出红**，
+恰好对 DEF-20261104-01 点名的失效模式失明（判据在、但永远看不到那一类失败）。
+
+**② 修法（落地方补可见性，不动任何闸门）**：`落地\ETF日更.py` 新增纯函数
+`gate_snapshot(pulled, codes, have_codes, denom, end) -> dict`（`denom/have_today/cum/frac/blocked/today`，
+内部仍调 `daily_cumulative_gate`），**三处收口共用**：正常收口、**熔断收口**（`_chk_health(1, aborted=True)`
+之前）、**零产出收口**（`if not pulled:` 之前）。熔断轮因此写出真读数（如 789/1980 = 0.3985 ⇒ 计低成功率日），
+仍然 **rc=1、不写事实层** —— 只增加可见性，属于"变严"。`denom<=0` 仍 `frac=1.0/blocked=False`
+（fail-closed 语义不变，自检 ⑳j 钉住）。
+
+**③ 能变红的回归**：`ETF质检.py --self-test` 新增 **E8⑦**（两天 80% ⇒ FAIL）、**E8⑧**（80% 后 97% ⇒ OK
+不红）、**E8⑨**（`aborted=True` 但带真 denom/cum_frac=0.40 连两天 ⇒ FAIL，`unknown_days` 必须为空 ——
+**熔断不许当豁免**）；`ETF日更.py --self-test` 新增 **⑳i/⑳j/⑳k**（熔断轮读数 / 零产出读数 / 与
+`daily_cumulative_gate` 同口径），总量 **96 → 99 条**，实跑 PASS。侧车侧自证：`_rehearse_abort_health.py`
+三模式（`abort` / `abort-old` / `zero`）全 PASS，其中 `abort-old` 把 `gate_snapshot` 换成 `lambda:{}`
+⇒ 复现 `denom=0 / cum_frac=1.0` 的失明形状（负例控制生效）。
+
+**④ 熔断自动兜底的可见性（只报不判）**：`ETF质检.py` 新增纯函数 `last_auto_fallback(runs)`
+（取**最近一条**带 `auto_fallback` 的轮次，老轮次的 `None` 不算），E8 明细追加一行
+「最近一次熔断自动兜底：`all_cooling ⇒ batch 补 N 只（Xs）`」，JSON 里落 `data.e8.last_auto_fallback`。
+用途：今天 17:00 ⑥c 的"兜底生产首秀"不用翻侧车就能一眼看到；自检 **E8⑩** 钉住两个负例
+（去掉 `reversed` ⇒ 取最老；去掉 `isinstance(v, dict)` ⇒ `None` 被当记录）。
+
+**⑤ ETF 日更进回归网（TE-01 摘名单）**：`落地回归.py` 新增 **`case_ETF_PULL_01`**（8 条断言：默认源仍 tx /
+兜底四闸逐一 / 只补空洞且血缘 `batch`、已有 tx 行不覆盖 / 停牌不进空返回三桶 / `older` 排除批次兜底 /
+`gate_snapshot` 收口读数可判），并把 `"ETF日更.py"` 从 `KNOWN_UNCOVERED` 摘除 —— 它自己的 99 条 `--self-test`
+此前**没有任何门禁域会跑**（`grep 质检\*.py` 实测），现在由门禁「落地脚本回归」域带着跑。
+`落地回归.py --json`：**236/237**、TE-01 三断言 + ETF-PULL-01 八断言全绿；唯一 FAIL 始终落在**别人正在改的
+加密脚本**上（08:0x 是 `CRYPTO-03 加密日更 --self-test`、08:52 变成 `CRYPTOMETRICS-01a 加密metrics补史.py` 的 CJK 转义），
+不是本件 —— 判定依据：该文件 mtime 分别 08:14 / 08:48，都在我跑测的时间窗内。
+
+**未验证**：① 熔断轮读数只有 dry-run 注入式演练（没有真造一次 WAF；理由同上节）；② E8 对"真熔断日"的
+红要等**下一次连续两天熔断**才会自然出现（今天 11-19 的 ⑥c 17:00 才跑）；③ `auto_fallback` 只进 E8 明细
+与 JSON（**只报不判**，没有"兜底率过高即红"的判据 —— 那需要先有分布样本）。
+
+## 附：2026-11-20 —— 回收「已解释的尾码」（判据语义变更，老板 07:5x 批）
+
+> 出处：Lead 派单（老板明确「**允许回收：只改归类，不改门槛**」）。证据 `工作区\ETF源兜底_20261118\`
+> （`_probe_*` 只读探针、`_dryrun_reconcile_20261120.log` 真实现场复跑、`_neg_ctl_reconcile.py` 负例控制）。
+
+**① 现场（2026-11-19，5 轮全红）**：⑥c 连续 4 轮 rc=1，而三项闸门全过 —— 当日累计 `1934/1980 = 97.68%`
+（门槛 90%，`_target=1782`、富余 152 只）、`empty_real=0`、`gate_blocked=False`。唯一红项是
+`n_fail_codes=1`（`bad = bool(n_fail_codes or empty_real or _gate["blocked"])`），且**每轮失败的码都不同**：
+159519.SZ / 150238.SZ / 165516.SZ / 160515.SZ —— 全是"tx 三台主机全冷却（501）那一刻正在飞的那一只"。
+
+**② 根因：`fails` 是候选写日志，收口前从不按最终态回收**
+- 同一轮的批次兜底（`drain_batch_fallback`）已把该码补进 `pulled`（铁证：159519.SZ / 165516.SZ 的
+  `2026-11-19` bar 就在事实层里）；
+- 或源侧明说当日无成交（160515.SZ 单码复验 ⇒ `halted_codes=['160515.SZ']`、`bars={}`）；
+- 但 `fails` 里那条记录没人删 ⇒ `n_fail_codes` 恒 ≥1 ⇒ rc=1。**"停牌不计 rc" 此前只在批次通道内部成立**，
+  tx 阶段的同名 fail 不会因后来 batch 判停牌而作废 —— 两条同源：记录未随最终态收敛。
+
+**③ 判据变更（原 → 新 → 为什么 → 回滚）**
+- **原判据**：`n_fail_codes = len({c for c, *_ in fails})` —— 只要本轮出现过一次失败记录就 rc=1。
+- **新判据**：先按最终态回收，再计数 —— 纯函数 `reconcile_fails(fails, *, pulled_codes, halted_codes)
+  -> (remaining, recycled)`：码在 `pulled`（本轮真取到 bar）⇒ 回收 `reason="fetched"`；码在
+  `halted_codes`（**源侧应答**明说停牌/无成交）⇒ 回收 `reason="halted"`；**其余原样保留**。
+- **为什么**：旧口径把"晚一点到 / 本来就没有"判成"失败"，导致 6c 连续几轮红而事实层实际满覆盖
+  ⇒ 告警被训成噪声（且与 `数据水位`/`ETF质检` 的结论自相矛盾）。
+- **没有改动的（红线）**：覆盖率门槛 `MIN_SUCCESS_FRAC=0.9`、`gate_denom` 分母口径、`empty_real` 三桶、
+  `_gate["blocked"]`、日期闸、`CHALLENGE_ABORT_N`、停牌口径 —— 既没取到也没判停牌的**真失败仍 rc=1**。
+- **回滚命令**（一条）：把 `main()` 里那两行回收调用删掉即可恢复原语义（自检 ㉑a/㉑b 会立刻变红提示）：
+  `git diff` 里搜 `reconcile_fails(fails, pulled_codes=set(pulled)`。
+
+**④ 留痕（三处）**：人读 `♻ 回收 N 个已解释尾码（fetched X / halted Y）：码(reason)…`；
+JSON（正常 / `--dry-run` / 中止三路）新增 `fails_recycled: [{code, reason}]` 与 `fails_remaining: <int>`；
+侧车 `etf_source_health.json` 的 `fail_codes` 自然变成"真失败"数（E8 不消费它，只作诊断）。
+
+**⑤ 能变红的回归**：`ETF日更.py --self-test` 新增 **㉑a**（pulled ⇒ 回收）、**㉑b**（halted ⇒ 回收）、
+**㉑c**（两者都不在 ⇒ **必须仍保留**，证明没借回收放宽判据）、**㉑d**（空清单 + 同码多次只记一条），
+总量 **99 → 103 条**，实跑 PASS；负例控制 `_neg_ctl_reconcile.py` 三处变异 **3/3 变红**
+（H 删 fetched 分支 ⇒ ㉑a 红；I 删 halted 分支 ⇒ ㉑b 红；J 把"真失败保留"改成"一律回收" ⇒ ㉑c 红）。
+
+**⑥ 真实现场复跑（2026-11-20 08:0x，`--dry-run`，非合成）**：`tx` 真的熔断（`all_cooling`，
+`aborted_at_s=175.8`）⇒ 批次兜底补 **1,907 只**（`fallback_s=12.0`）⇒ **回收 1 个已解释尾码
+`159037.SZ(fetched)`** ⇒ `pulled=2241 / fails=0 / recycled=1 / remaining=0 / failed_symbols=0`，
+覆盖率 `1934/1980 = 97.7%`，`rc=0`。同一脚本改前（无回收）该轮必为 `failed_symbols=1 ⇒ rc=1`。
+
+**未验证**：① 今晚 17:00 的 ⑥c 是第一次**非 dry-run** 走这条回收（dry-run 恒 `return 0`，rc 的真值
+要看那一轮）；② `halted` 分支在生产里的命中（今天现场那只 159037.SZ 是被 `fetched` 解释的，
+`halted` 只由自检与 11-19 的 160515.SZ 复验证实过）；③ 回收数长期偏高的分布样本还没攒够
+（暂不做"回收率过高即红"的判据）。
+
+**待办（Lead 2026-11-20 定，**排在 2026-11-21、当晚 17:00 前不许动**）**：`empties` 有同源 stale 形状 ——
+空返回记录同样不会因"后来取到了 bar"而作废。口径照本次：① 只有"最终取到 bar"（`pulled`）或
+"源侧明说停牌"（`halted_codes`）才回收；② 只空返回没取到 ⇒ **仍进三桶**；③ `empty_real`/`empty_dead`/
+`empty_never` 三桶的分类判定不许动；④ 回归 ≥3 条且"本地推断一律不许回收"。先跑一天基线再动，避免
+两个变量同时改导致归因不清。
 

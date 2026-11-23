@@ -2241,10 +2241,6 @@ def _log_file_names(d: Path):
         return []
 
 
-def _is_sealed(name: str) -> bool:
-    return name.endswith(".jsonl") and not name.endswith(SEG_TMP_SUFFIX)
-
-
 def _feed_rec(out: dict, d: Path, fp: Path, line: str, is_last: bool, tolerate_tail: bool,
               max_lines: int, diag: dict, nbytes: int, fsp: str = None) -> None:
     """一行记录 → 归到它的 `run_id`（**聚合**读法的核心；旧的「一 run 一文件」也走这里）。"""
@@ -2365,47 +2361,6 @@ def _scan_run(d: Path, run_id: str, names, max_lines: int = 400000) -> RunInfo:
         if other.finished:
             info.finished, info.rc = True, other.rc
     return info
-
-
-def _run_files(d: Path, run_id: str, all_names):
-    """一个 run 的读写次序（旧布局）：后备文件（.N，越旧越先）-> 当前文件。"""
-    names = [n for n in all_names if n.startswith(run_id + ".jsonl")]
-
-    def key(n: str):
-        m = re.search(r"\.jsonl\.(\d+)$", n)
-        return int(m.group(1)) if m else 0
-
-    return [d / n for n in sorted(names, key=key, reverse=True)]
-
-
-def _feed(info: RunInfo, line: str, is_last: bool, max_lines: int) -> None:
-    """把一行喂进 RunInfo；解析不了的：最新文件的最末行 = 截断（容忍），其余 = bad_lines（L2 要红）。"""
-    if info.n >= max_lines:
-        return
-    line = line.rstrip("\n")
-    if not line.strip():
-        return
-    try:
-        rec = json.loads(line)
-    except Exception:                                            # noqa: BLE001
-        if is_last:
-            info.truncated = True
-        else:
-            info.bad_lines += 1
-        return
-    info.n += 1
-    lvl = str(rec.get("level") or "?")
-    info.counts[lvl] = info.counts.get(lvl, 0) + 1
-    ts = str(rec.get("ts") or "")
-    if ts and not info.start:
-        info.start = ts
-    if ts:
-        info.end = ts
-    if rec.get("logger"):
-        info.command = str(rec["logger"])
-    if rec.get("event") == "run.finish":
-        info.finished = True
-        info.rc = rec.get("rc")
 
 
 def _day_dirs(days: int = DEFAULT_DAYS, day=None, root=None):
@@ -3235,12 +3190,29 @@ def cmd_prune(argv) -> int:
     return 0
 
 
+def _seal_rc(n_err: int, n_undeleted: int, n_lost: int) -> int:
+    r"""`logs seal` 的退出码语义（**活跃在写段不算失败**，2026-11-19 修）。
+
+    为什么单独抽出来（而不是写在 `cmd_seal` 里）：这样自检能直接钉住语义、把它变红。
+    历史 bug：`n_left` 曾把 `skipped_open`（不够老/正在写的段）算进去 ⇒ 机器上永远有活跃
+    写方 ⇒ `seal` **恒 rc=1** ⇒ "封口失败"与"一切正常"在退出码上无法区分（实测：孤儿清光
+    了仍 rc=1，只有"未动 4 个"）。活跃段由 sweep / 下一轮按 `ORPHAN_AGE` 收。
+    """
+    return 0 if (int(n_err) == 0 and int(n_undeleted) == 0 and int(n_lost) == 0) else 1
+
+
 def cmd_seal(argv) -> int:
-    """`logs seal` —— 把够老的 `.tmp` 段封口（fsync + rename）并写指纹；语义与判据见 L9/L10。"""
+    """`logs seal` —— 把够老的 `.tmp` 段封口（fsync + rename）并写指纹；语义与判据见 L9/L10。
+
+    🔴 `--days` 缺省 **4**（2026-11-19 修，原来 2）：
+    判据 L9 的窗口是 **3 天**（`日志质检.py`），而孤儿 `.tmp` 的判据年龄是 `ORPHAN_AGE=6h` ——
+    缺省 2 天时，**前天的孤儿永远落不进 seal 的扫描面**，于是 L9 连着几天点名同一批 `.tmp`、
+    而 `日志.py seal` 每次都报「未动 0 个」（看起来像"没有孤兒"）。缺省必须 ≥ 判据窗口 + 1。
+    """
     opts, pos = _parse("seal", argv)
     max_age = _num_opt("seal", opts, "--max-age", DEFAULT_SEAL_AGE, float, 0)
     day = opts.get("--day")
-    days = _num_opt("seal", opts, "--days", 2, int, 1)
+    days = _num_opt("seal", opts, "--days", 4, int, 1)
     dry = bool(opts.get("--dry-run"))
     if opts.get("--backfill"):                                  # 补指纹（不封口）：**只补缺失**
         force = bool(opts.get("--force"))
@@ -3304,9 +3276,14 @@ def cmd_seal(argv) -> int:
                                        "manifest_lost_n": sum(len(x.get("manifest_lost") or []) for x in out),
                                        "errors_n": sum(len(x["errors"]) for x in out)})
     n_err = sum(len(x["errors"]) for x in out)
-    n_left = sum(len(x["skipped_open"]) + len(x["undeleted"]) for x in out)
+    # 🔴 2026-11-19 修：`skipped_open`（还在写 / 不够老的在写段）**不再是失败**。
+    #   原因：正常运行时机器上总有活跃写方 ⇒ `skipped_open` 恒非空 ⇒ `seal` **恒 rc=1**，
+    #   于是"封口失败"与"一切正常"在退出码上无法区分（实测：孤儿都清干净了仍 rc=1，
+    #   只有 `未动 4 个`）。真正要报的失败是：读/写错误、合并后**删不掉输入**、指纹没记上。
+    #   活跃段由 sweep/下一轮按 `ORPHAN_AGE` 收，不归 seal 的失败面。
+    n_left = sum(len(x["undeleted"]) for x in out)                    # 只算"合并后删不掉的输入段"
     n_lost = sum(len(x.get("manifest_lost") or []) for x in out)      # 指纹没记上 ⇒ 供应方失败（rc=1）
-    return 0 if (n_err == 0 and n_left == 0 and n_lost == 0) else 1
+    return _seal_rc(n_err, n_left, n_lost)
 
 
 def cmd_path(argv) -> int:
@@ -3330,7 +3307,10 @@ def _cli_main(argv) -> int:
             s.reconfigure(encoding="utf-8", errors="replace")
         except Exception:                                        # noqa: BLE001
             pass
-    if argv[0] == "help" and "--json" in argv[1:]:
+    # 🔴 2026-11-19：这里原先直接 `argv[0]`，**裸跑 `日志.py` 无参时 IndexError 崩栈**
+    #    （用户/门禁只要打一次不带参数的帮助就撞）。`argv` 可能为空 ⇒ 必须先判长度，
+    #    否则走到下面 `if not argv ...` 的那条帮助分支永远到不了。
+    if argv and argv[0] == "help" and "--json" in argv[1:]:
         # ⚠️ 这里**不 import `_cli`**：`日志.py` 属共享层，而 `质检\共享层边界.py` 的
         #    `ALLOWED["日志"] == []`（逐模块允许集为空）⇒ import `_cli` 是越界、当场判红。
         # 🔴 2026-11-07：因此**只能复用本文件既有的 `_emit_env`**，不许就地再手写一份 —— 原先
@@ -4079,6 +4059,11 @@ def _self_test(verbose: bool = True) -> int:
                   bool(r_orphan["skipped_open"]) and all(
                       (p_live.parent / n).is_file() for n in r_orphan["skipped_open"]),
                   "skipped=%s" % (r_orphan["skipped_open"][:3],))
+            # ㉓b 🔴 2026-11-19：`seal` 的退出码**不许把"活跃在写段"当失败**（否则恒 rc=1 ⇒ 退出码失去信号）
+            check("㉓b seal 的 rc 语义：活跃在写段 ≠ 失败；错误/删不掉输入/指纹没记上 = 失败",
+                  (_seal_rc(0, 0, 0) == 0 and _seal_rc(1, 0, 0) == 1
+                   and _seal_rc(0, 1, 0) == 1 and _seal_rc(0, 0, 1) == 1),
+                  "_seal_rc=%s" % ([_seal_rc(0, 0, 0), _seal_rc(1, 0, 0), _seal_rc(0, 1, 0), _seal_rc(0, 0, 1)],))
             # 复原到 **cli_root**：后面的 ⑰/⑱ 用的就是 ⑯ 那套 7 文件夹具（外层 finally 再还 keep_root）
             os.environ["ADATA_LOG_DIR"] = str(cli_root)
             _reset_for_test()

@@ -1,0 +1,178 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_panic_rev_5m",
+    "status": "registered",
+    "date": "2026-10-23",
+    "code_sha256": "3abc1a68d5248f587730ebef7d95c14e27e196464efcff3fd3daccac8fe18474",
+    "note": "5m 恐慌反转单层版（2026-10-23 建立，库里第一个过三条合格线的策略）；次日按老板令分主流/山寨两层做成 crypto_panic_rev_5m_2layer —— 本文件是家族基准，单层 40 币、统一 weight/lev"
+  },
+  "logic": "5 分钟尺度的恐慌抛售反转：单根 5m 跌 ≥2% 且收盘跌破布林下轨（120 根/2σ）说明卖压是清算级联驱动的一次性供给，次根开盘做多赚回补。超额来自『强平单打完后没有后续卖压』的短时流动性折价，出场设计（2% 浮盈后启动 1.5% 追踪锁利、3% 硬止损截断继续崩、60 分钟时间上限）决定能活多久。失效环境：全市场系统性下跌（标的间相关性趋 1，接刀连续止损）与低波动横盘（跌破下轨但无资金回补）。",
+  "entry": [
+    "单根暴跌：`r1 = close/lag(close,1) − 1 ≤ −drop_thr`（默认 0.02 = 单根 5m 跌 2%）",
+    "布林下轨：`bb_w > 1` 且 `bb_k > 0` 时要求 `sd_bb > 0 且 close ≤ ma_bb − bb_k·sd_bb`（默认窗口 120、k 2.0；把 bb_w 置 0/1 可关掉该条件）",
+    "asym 模式自检：`exit_mode = \"asym\"` 时要求 `sl ∈ (0, 0.2)`，否则 fail-closed 拒跑（缺止损的追踪出场会把亏损放到时间上限）",
+    "`hold_bars ≥ 1`（默认 12 根 5m = 60 分钟）",
+    "可选闸（默认全关）：`btc_gate=1` 时只在 BTC > MA(btc_ma) 接新仓；`vol_mode=up/low` 时要求量比 vrat ≥ / < `vol_mult`；`require_confirm=1` 时等一根阳线（入场与持有期各顺延 1 根）；`rsi_max>0` 时要求 RSI(rsi_win) ≤ rsi_max",
+    "`time ≥ trade_start`（默认 2024-02-01）；成交价 = **次根开盘**（`lead(open,1)`）",
+    "同标的不重叠：递归 `walk` 保证同一标的上一笔出场后才接下一笔"
+  ],
+  "exit": [
+    "硬止损（asym）：`low ≤ entry_px ×(1 − sl)`（默认 sl=0.03）⇒ 按止损价平（`hit_sl`）",
+    "追踪止盈（asym）：峰值高 ≥ entry_px×(1 + arm 0.02) 之后，`close < 峰值高 ×(1 − trail 0.015)` ⇒ 平（峰值窗口 UNBOUNDED PRECEDING … 1 PRECEDING，无前视）",
+    "时间上限：`time ≥ 入场时间 + hold_bars × 5min`（默认 60 分钟）⇒ 平；`ex_time = coalesce(least(coalesce(t_sl, exit_max), coalesce(t_tr, exit_max)), exit_max)` —— 三者取最早",
+    "`exit_mode = \"time\"` 时退化为纯时间出场（不用 sl/arm/trail）",
+    "组合层：每根 bar 输出目标持仓（+1 开 / 0 平），引擎按 `max_positions`(6) 与 `depth_prio` 排序撮合"
+  ],
+  "params": {
+    "drop_thr": {
+      "type": "float",
+      "default": 0.02,
+      "desc": "单根 5m 跌幅门槛（2%）。这是 5m 尺度上『接近清算级联』的量级；放宽到 0.03 事件数骤减、收紧到 0.01 则混入普通噪声"
+    },
+    "bb_w": {
+      "type": "int",
+      "default": 120,
+      "desc": "布林窗口（5m 根数，120 = 10 小时）；`> 1` 才参与下轨条件，置 0/1 = 关闭该条件"
+    },
+    "bb_k": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "布林标准差倍数（0 = 关闭下轨条件）；越小下轨越浅、触发越多"
+    },
+    "trade_start": {
+      "type": "str",
+      "default": "2024-02-01",
+      "desc": "成交起算日（ISO）。⚠️ 与 `CONFIG.period` / `bars_start` 分工：`bars_start=20240101` 供预热，`trade_start` 才是成交起点"
+    },
+    "hold_bars": {
+      "type": "int",
+      "default": 12,
+      "desc": "持有上限（5m 根数，12 = 60 分钟）。恐慌不修复就走，不陪震荡"
+    },
+    "exit_mode": {
+      "type": "str",
+      "default": "asym",
+      "desc": "出场模式：`asym` = 硬止损 + 启动后追踪 + 时间上限三取最早；`time` = 纯时间出场。asym 时若 sl 不在 (0,0.2) 内直接 fail-closed 拒跑"
+    },
+    "sl": {
+      "type": "float",
+      "default": 0.03,
+      "desc": "硬止损比例（`low` 触及即算，不是收盘确认）。3% 是老板 2026-10-24 定稿值（此前 2%）；改它必须重跑读数，历史读数（+151.92%/夏普 1.818/MDD 11.92%）都是 3% 口径"
+    },
+    "arm": {
+      "type": "float",
+      "default": 0.02,
+      "desc": "追踪止盈启动浮盈：峰值高达到 entry×(1+arm) 之后才开始算追踪；调大 = 更晚启动、回吐更多"
+    },
+    "trail": {
+      "type": "float",
+      "default": 0.015,
+      "desc": "追踪回撤比例：close < 峰值高×(1−trail) 即平；0.015 在 5m 尺度上是『回撤一根半的幅度』"
+    },
+    "weight": {
+      "type": "float",
+      "default": 0.1875,
+      "desc": "每槽名义占权益比 = 旧 0.15 × notional_lev 1.25 的等价改写（引擎 2026-11-02 移除 notional_lev）；单槽保证金 = 0.1875/2 = 9.375% 权益"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "交易所杠杆（整数档语义，币安只能设整数 ⇒ 1.25 不可执行，故取 2）；名义 = 保证金 × 杠杆"
+    },
+    "max_positions": {
+      "type": "int",
+      "default": 6,
+      "desc": "组合最大同时持仓数（引擎名额）。6 × 名义 18.75% = 名义 1.125 权益、保证金 0.5625 权益"
+    },
+    "leverage_brackets": {
+      "type": "str",
+      "default": "E:\\A-data\\报告\\元数据\\crypto\\leverage_brackets.json",
+      "desc": "强平阶梯表（维持保证金档位）路径，外部 JSON。缺失/过期 ⇒ 退回简化全局表，强平价与强平费会有系统偏差"
+    },
+    "symbol_filters": {
+      "type": "str",
+      "default": "E:\\A-data\\报告\\元数据\\crypto\\symbol_filters.json",
+      "desc": "交易对规则（最小下单量/价格精度/停牌清单）路径，外部 JSON"
+    },
+    "liq_trigger": {
+      "type": "str",
+      "default": "liqprice",
+      "desc": "强平成交价口径：`liqprice` = 按强平价成交（正确）；`extreme` = 按极端价成交（实测多亏 29%~55%）。上线必须 liqprice"
+    },
+    "liq_fee_fallback": {
+      "type": "str",
+      "default": "exchange_worst",
+      "desc": "缺真实强平费数据时的兜底口径；`exchange_worst` = 取该交易所最差额档，避免把强平费当 0"
+    },
+    "liq_partial": {
+      "type": "int",
+      "default": 1,
+      "desc": "是否允许部分强平（1=允许：逼近强平先减仓，降低穿仓概率）"
+    },
+    "liq_partial_buffer": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "部分强平触发缓冲：距强平价 5% 时先部分减仓"
+    },
+    "depth_prio": {
+      "type": "int",
+      "default": 1,
+      "desc": "同刻排序优先级：1 = 按跌幅 `drop_r` 从深到浅排（越恐慌越优先接）；0 = 按标的代码"
+    },
+    "btc_gate": {
+      "type": "int",
+      "default": 0,
+      "desc": "BTC 均线闸（1 = 只在 BTC > MA(btc_ma) 时接新仓）。⚠️ 已实测证伪（NOTES §已证伪），默认关，保留代码留档"
+    },
+    "btc_ma": {
+      "type": "int",
+      "default": 288,
+      "desc": "BTC 均线窗口（5m 根数，288 = 24 小时）；仅 btc_gate=1 生效"
+    },
+    "vol_mode": {
+      "type": "str",
+      "default": "off",
+      "desc": "量能闸：`off` / `up`（要求本根量 ≥ vol_mult × 前 20 根均量）/ `low`（要求 ≤）。⚠️ 放量/缩量过滤均实测证伪，默认 off"
+    },
+    "vol_mult": {
+      "type": "float",
+      "default": 1.5,
+      "desc": "量能倍数门槛（仅 vol_mode ≠ off 生效）"
+    },
+    "require_confirm": {
+      "type": "int",
+      "default": 0,
+      "desc": "是否等一根阳线确认（1 = 等一根收阳才入，入场推后一根、持有期同步 +1 根）。⚠️ 已证伪，默认关"
+    },
+    "rsi_max": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "RSI 上限闸：>0 时要求 RSI(rsi_win) ≤ 该值才接（防接在反弹末段）；0 = 关"
+    },
+    "rsi_win": {
+      "type": "int",
+      "default": 14,
+      "desc": "RSI 窗口（5m 根数）；仅 rsi_max > 0 生效"
+    }
+  },
+  "data": [
+    "crypto.kline（5m；`CONFIG.bars_start = 20240101` 只用于预热，`period` 20240201~20261019 才是回测窗）",
+    "crypto.funding（live：逐标的真实资金费，成本含符号）",
+    "E:\\A-data\\报告\\元数据\\crypto\\leverage_brackets.json（强平阶梯，`CONFIG.params` 里写死绝对路径）",
+    "E:\\A-data\\报告\\元数据\\crypto\\symbol_filters.json（交易对规则）"
+  ],
+  "risk": {
+    "止损": "asym 模式 3% 硬止损（`low` 触及即算）+ 2% 浮盈后 1.5% 追踪——两者都在 SQL 里，**不是**引擎的 stop_loss 列",
+    "杠杆": "2x；单槽名义 18.75% 权益 / 保证金 9.375%；max_positions 6 ⇒ 名义 1.125×权益、保证金 0.5625×权益",
+    "强平": "必须 `liq_trigger=liqprice`（extreme 会多亏 29%~55%）；`liq_partial=1` 逼近强平先部分减仓；强平费缺真实值时按 exchange_worst 兜底",
+    "资金费": "funding=live",
+    "成本口径": "回测必须显式传 `--taker-rate 0.0005 --maker-rate 0.0002 --slippage 0.0005`（引擎缺省已改 4bp），否则读数不可比",
+    "容量": "资金上限 ≈1.6 万 USDT（约束 = 单笔名义 / 5m 成交额 ≤ 5%）"
+  },
+  "monitor": {
+    "预期持有": "≤12 根 5m（60 分钟），多数由止损或追踪提前结束",
+    "预期成交": "高换手：40 标的 × 5m 尺度，具体笔数以各自 run 的 report 为准（不同成本口径不可混比）",
+    "关键告警": "① **策略刻意不定义 `manage()`**（38 标的 × 294,336 bar 超引擎 200 万行上限会 fail-closed）—— 若有人加上 manage，先确认行数上限；② 强平数量 > 0 立即查 leverage_brackets 是否过期；③ 换成本口径/换池后读数与历史不可比"
+  }
+}

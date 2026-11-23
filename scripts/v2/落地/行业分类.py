@@ -69,12 +69,6 @@ COVER_TOL = 0.95          # 覆盖率下限
 SWITCH_TOL = 0.10         # 相邻快照行业切换率上限
 
 
-def snapshot_dates(con) -> list:
-    """维表的 as_of 候选 = em_valuation 里实际存在的交易日。"""
-    return [str(r[0]).replace("-", "") for r in con.execute(
-        "SELECT DISTINCT trade_date FROM em_valuation ORDER BY 1").fetchall()]
-
-
 def build(con) -> dict:
     """重建 biz.dim_industry（幂等：整表重建；行数小、可原子替换）。"""
     con.execute(f"""CREATE OR REPLACE TABLE {TABLE} (

@@ -82,12 +82,6 @@ def derive_last_success_days(root=None) -> list[str]:
     return days
 
 
-def derive_last_any(root=None) -> dict:
-    """最近一轮派生（不管成败）⇒ `{day, started, verdict}`；读不到 ⇒ `{}`。"""
-    runs = derive_runs(root)
-    return runs[-1] if runs else {}
-
-
 def classify_lag(fact_day: str, biz_day: str, *, slices_after: int,
                  derive_days=None, max_pending: int = MAX_PENDING_SLICES) -> dict:
     """**纯函数**：见模块头「口径」。返回 `{"state": "OK"|"PENDING"|"FAIL", "why": str}`。

@@ -2,7 +2,17 @@
 """
 T6 · 落地_财务数据
 ==================
-全库财务数据拉取(tushare 财务板块九表)→ parquet_v2/<表>/<YYYY>.parquet
+🔴 现状（2026-11-10）：**本脚本已退役** —— tushare 通道凭据已死（40101/2002），且它**不在任何
+   执行链**（实测 `rg` 无调用方，日更编排器不引用）。
+   · 事实层现役口径 = `D:/A-data/fact/<表>/<YYYY>.parquet`（盘符/根目录的唯一来源是
+     `scripts/v2/路径.py::FACT_ROOT`，本脚本第 84 行那句「业务层 = ducklake」也是旧口径）；
+   · 业务层现役 = lake `ducklake_fin`（挂载见 `scripts/v2/lakedb.py`）；
+   · 财务九表的**现役入口** = `scripts/v2/落地/财务免费源日更.py --重建视图`（通达信 gpcw，
+     先落原始层 `gpcw` 域）。
+   · 下面正文出现的 `parquet_v2` 一律是**旧名 / 历史路径**（2026-10-17 三层迁移前 E 盘的
+     `E:/A-data/parquet_v2/`，该目录已删除）；读到它请换成 `FACT_ROOT/<表>/<YYYY>.parquet`。
+
+全库财务数据拉取(tushare 财务板块九表)→ 事实层 `fact/<表>/<YYYY>.parquet`（旧名 `parquet_v2/<表>/<YYYY>.parquet`，2026-10-17 前）
 (按报告期 end_date 年分文件,合并去重 + 原子写;全局限速 + 分钟级限频退避)
 
 表清单(tushare「财务数据」板块全量):
@@ -228,6 +238,21 @@ FIELDS = {
     "fina_mainbz": None,       # 8 列默认即全(type 不传=行业+产品都拉)
     "disclosure_date": None,   # 5 列默认即全
 }
+
+# 🔴 表清单的**唯一正本** = `scripts\v2\财务规则.py::TABLES`（DEF-20261110-40）。
+# 本文件的 FIELDS 只负责**逐表字段串**；表名集合必须与 TABLES 完全一致。
+# 这里做 fail-closed 断言（而不是信任两处人工同步）：谁少一张、谁多一张，
+# **import 那一刻就炸** —— 否则「加表只改一处」会让视图不建、判据不查，且没有任何判据会红。
+# sys.path 已在上面（模块头）插入 scripts\v2，这里直接 import 纯常量模块（无 IO、无 tushare）。
+from 财务规则 import TABLES as _TABLES                            # noqa: E402
+if set(FIELDS) != set(_TABLES):
+    raise SystemExit(
+        "财务表清单不一致（fail-closed）：\n"
+        f"  财务数据落地.py::FIELDS = {sorted(FIELDS)}\n"
+        f"  财务规则.py::TABLES      = {sorted(_TABLES)}\n"
+        f"  只在 FIELDS：{sorted(set(FIELDS) - set(_TABLES))}\n"
+        f"  只在 TABLES：{sorted(set(_TABLES) - set(FIELDS))}\n"
+        "→ 改表清单请改 财务规则.py，并在此补/删对应字段串")
 # 各表去重键(候选,按实际存在的列取用;缺列自动降级)
 # ⚠️ 键必须含 update_flag 且含 ann_date:fina_indicator 的更正版常与原版同日发布
 #    (ann_date 相同),缺 uf 会折叠同日双版本;vip 响应缺 uf 由 dedupe_versions
@@ -747,13 +772,13 @@ def main():
         # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
         notify_backup()
         return
-    apis = list(FIELDS)
+    apis = list(_TABLES)          # 表清单正本 = 财务规则.py::TABLES
     if "--表" in sys.argv:
         apis = [a.strip() for a in
                 sys.argv[sys.argv.index("--表") + 1].split(",") if a.strip()]
         bad = [a for a in apis if a not in FIELDS]
         if bad:
-            sys.exit(f"未知表名: {bad},可选: {list(FIELDS)}")
+            sys.exit(f"未知表名: {bad},可选: {list(_TABLES)}")
     codes = all_codes()
     if "--limit" in sys.argv:
         codes = codes[:int(sys.argv[sys.argv.index("--limit") + 1])]

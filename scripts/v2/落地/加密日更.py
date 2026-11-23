@@ -225,6 +225,18 @@ COLS = {
                    "rows", "status", "elapsed_ms", "created_at", "granularity"),
 }
 
+#: 🔴 质量标记四列（DEF-20261118-13，2026-11-19）：业务层 5 张数据表各带
+#:   `src` / `rebuildable` / `is_gap` / `src_diff`（口径正本 = `加密重建.py` B1）。
+#:   落地方写的是**源侧原始值**（REST 与 Vision 归档同属 raw）⇒ 与
+#:   `加密归档源.py::funding_anti_join_insert` 的 `_QV` **同口径**，别自创：
+#:   `src='raw'` / `rebuildable=TRUE` / `is_gap=FALSE` / `src_diff=NULL`。
+#:   ⚠️ 2026-11-19 之前本文件**不写这四列** ⇒ 走这条路进湖的行四列全 NULL，且天天涨
+#:   （实测 `open_interest`：2026-11-18 夜 238,721 行 → 2026-11-19 早 250,025 行，
+#:   `source='binance'` 而 `src` 空；`kline` 1,179 行同形）。判据 = 自检 `E-10①②`。
+QUALITY_COLS = ("src", "rebuildable", "is_gap", "src_diff")
+QUALITY_TABLES = ("kline", "funding", "open_interest", "long_short", "taker_ratio")
+QUALITY_VALUES = ("raw", True, False, None)
+
 
 # ---------------------------------------------------------------- 基础设施
 
@@ -406,6 +418,14 @@ def bulk_replace(con, table: str, where: str, params: list, rows: list) -> int:
         n = 0
         if rows:
             df = pd.DataFrame(rows, columns=list(COLS[table]))
+            # 🔴 质量标记四列（2026-11-19，DEF-20261118-13）：本文件的写入**一律来自源侧原始值**
+            #   （REST 与 Vision 归档同属 raw）⇒ 统一打 `src='raw'/rebuildable=TRUE/is_gap=FALSE/src_diff=NULL`，
+            #   与 `加密归档源.py` 的 `_QV` 同口径。不写 = 湖里 `src IS NULL` 天天涨（见 QUALITY_COLS 注释）。
+            _qcols = ""
+            if table in QUALITY_TABLES:
+                for _c, _v in zip(QUALITY_COLS, QUALITY_VALUES):
+                    df[_c] = _v
+                _qcols = ", " + ", ".join(QUALITY_COLS)
             con.register("_stage_df", df)
             try:
                 # 🔴 **显式列名，禁 `SELECT *`**（2026-10-29，DEF-20261029-01）：
@@ -415,9 +435,20 @@ def bulk_replace(con, table: str, where: str, params: list, rows: list) -> int:
                 # 才没炸在夜里。显式列名后：本模块只写自己知道的列，多出来的列取默认值，
                 # 加列不再等于写侧崩溃。判据 = `加密取数回归` R5（静态列契约 + 负例）。
                 _cols = ", ".join(COLS[table])
-                con.execute(f"INSERT INTO {table} ({_cols}) SELECT {_cols} FROM _stage_df")
+                con.execute(f"INSERT INTO {table} ({_cols}{_qcols}) "
+                            f"SELECT {_cols}{_qcols} FROM _stage_df")
             finally:
                 con.unregister("_stage_df")
+            # 写后核对（fail-closed）：本批写入的行四列**不许有 NULL** —— 缺列就是"有 source 没出处"，
+            # 下游 C15b/加密重建 都会误读。核对不过 ⇒ 抛错 ⇒ 上面 tran 回滚（不留半截）。
+            if table in QUALITY_TABLES and VERIFY:
+                _n_null = con.execute(
+                    f"SELECT count(*) FROM {table} WHERE {where} AND src IS NULL",
+                    params).fetchone()[0]
+                if _n_null:
+                    raise CS.CryptoSourceError(
+                        f"写后核对失败（质量列缺失）：{table} 有 {_n_null}/{len(rows)} 行 "
+                        f"`src IS NULL`（应全为 'raw'；见 QUALITY_COLS）")
             n = len(rows)
         con.execute("COMMIT")
         return n
@@ -447,6 +478,37 @@ def verify_rows(con, table: str, where: str, params: list, expect: int) -> None:
     if got != expect:
         raise CS.CryptoSourceError(
             f"写后核对失败：{table} 期望 {expect} 行、实得 {got} 行（WHERE {where} {params}）")
+
+
+def assert_ledger_matches_bars(con, symbol: str, freq: str, unit: list, per_day: dict) -> None:
+    """fail-closed：刚落的这批 (标的, 周期, 日) **bar 行数必须等于账本 rows**。
+
+    🔴 为什么必须有（2026-11-18，外域补丁 · DEF-20261113-06）：`land_kline` 里
+    `bulk_replace` → `verify_rows` → `mark_many` 是**三条独立语句**（`mark_many` 自己开事务），
+    进程在这之间被 kill 就留下「**bar 已在库里、账本没有这一行**」的黑户 —— 2026-11-13 实测
+    47 只标的的 1h/1d 全中，直到次日 `加密质检` C12b 才可能看见。`verify_rows` 只核
+    「bar 写了 N 行」，核不到「账本也记了 N 行」⇒ 必须有这一层。
+
+    判据：逐日 `count(kline) == import_log.rows`；任一日不等即抛 `CS.CryptoSourceError`
+    （让本轮记 FAIL，而不是 WARN 或静默）。`per_day` 里没有的日子 = 本轮没记明细，跳过
+    （那是「未入库」口径，由调用方处理，不是数据损坏）。
+    """
+    bad = []
+    for d in unit:
+        want = int((per_day or {}).get(d, 0))
+        got = int(con.execute(
+            "SELECT count(*) FROM kline WHERE symbol=? AND freq=? "
+            "AND CAST(ts AS DATE) = CAST(? AS DATE)", [symbol, freq, str(d)]).fetchone()[0])
+        led = con.execute(
+            "SELECT coalesce(sum(rows), 0) FROM import_log "
+            "WHERE dataset='kline' AND symbol=? AND freq=? AND granularity='symbol' "
+            "AND CAST(trade_date AS DATE) = CAST(? AS DATE)", [symbol, freq, str(d)]).fetchone()[0]
+        if got != want or int(led) != want:
+            bad.append((str(d), want, got, int(led)))
+    if bad:
+        raise CS.CryptoSourceError(
+            f"写后核对失败（bar≠账本）：{symbol} {freq} "
+            + " · ".join(f"{d}: 取回{want}/库{got}/账本{le}" for d, want, got, le in bad[:5]))
 
 
 def _utcnow() -> datetime:
@@ -1078,6 +1140,11 @@ def should_skip_overwrite(old_n: int, new_n: int) -> bool:
 #: 而不是散落在 `if` 里。
 ZERO_TAIL_FREQS = tuple(CS.BINANCE_INTERVALS)
 
+#: **按日粒度**的周期：这类周期的 bar 只有在 UTC 日**收线后**才代表一整天。
+#: 用来挡「把当天未收线的日线 bar 写进湖」（C12b 黑户 bar 的根因，见 `drop_unclosed_day_bars`）。
+#: ⚠️ 只含 `1d` —— `1h`/`4h`/`8h`/`1m`… 到点就收线，**当天照写**（不许被这条一起剔）。
+DAY_GRAN_FREQS = ("1d",)
+
 
 def bars_per_day(freq: str) -> int:
     """该周期**一个 UTC 日**应有的 bar 根数（1d=1 / 8h=3 / 4h=6 / 1h=24 / 1m=1440 …）。
@@ -1150,6 +1217,30 @@ def trim_trailing_zero_bars(rows: list, freq: str, *, allow_trim: bool = True) -
     return rows[:len(rows) - run], run
 
 
+def drop_unclosed_day_bars(rows: list, freq: str, *, today=None) -> tuple[list, int]:
+    r"""剔掉「**未走完的当日**」的**按日粒度** bar（返回 `(保留行, 剔除行数)`）。
+
+    🔴 为什么必须有（2026-11-19，C12b 黑户 bar 现场）：
+      `加密日更.py` 的**联网取数**路径对"未收线的 UTC 日"没有任何闸 —— 只有 `--from-raw`
+      分支有 `days = [d for d in days if d < _today_utc]`（见主流程那段的注释）；而
+      `--start/--end` 显式窗口到今天时（实测：2026-11-18 20:02 有人对 `PREDICTUSDT`
+      定向补 `1d`+`1h`），源侧对**还没走完**的日只能给到"请求那一刻" ⇒ 那根 `1d` bar
+      是**半截**，却被写进湖、账本记 `partial`。C12b 只认 `status='ok' AND rows>0`
+      ⇒ 水位停在昨天 ⇒ 判「库里有、账本没记」= 黑户 bar（生效日之后 ⇒ FAIL）。
+
+    ⚠️ 口径（Lead 2026-11-19 批）：
+      · 只剔 `DAY_GRAN_FREQS`（=`1d`）里 `CAST(ts AS DATE) >= UTC 今天` 的行；
+        **盘中档（1h/4h/8h/1m…）当天照写**——它们到点就收线，不属于"未走完"。
+      · **不静默**：返回值里的剔除根数由调用方 `log` + 汇总上报（`unclosed_dropped`）。
+      · 该日**不写账本行**（见 `land_kline` 里 `_mark_days`），不许拿 `partial` 冒充已落。
+    """
+    if freq not in DAY_GRAN_FREQS or not rows:
+        return rows, 0
+    _t = today or _utcnow().date()
+    keep = [r for r in rows if r[0].date() < _t]
+    return keep, len(rows) - len(keep)
+
+
 def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) -> dict:
     """K 线：按**连续缺口区间**取数、一次删一次插（幂等；见 `contiguous_runs`）。
 
@@ -1164,6 +1255,8 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
     todo = [d for d in days if force or d not in done]
     ok = failed = deferred = row_total = 0
     zero_total = 0
+    unclosed_total = 0
+    _today_utc = _utcnow().date()
     wide = 0
     # 🔴 2026-10-20（规格书 §3.1）：待补日 → 请求单元走 `_units_for_http` ——
     #    `--from-raw` 时它按**原始层实际记录过的窗口**切段（每个标的 cover 不同 ⇒ 整年窗口
@@ -1188,6 +1281,17 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
                 log(f"  ⚠️ kline {symbol} {freq} {unit[0]}~{unit[-1]}：尾部 {zero_tail} 根"
                     f"**零量持平 bar 拒绝入库**（volume=0 且 quote_volume=0；"
                     f"≥1 个完整 UTC 日无成交 ⇒ 退市/结算中，源侧仍在返回最后一根的复制）")
+            # 🔴 2026-11-19（C12b 黑户 bar）：**未走完当日的按日粒度 bar 不入库**
+            #    病灶与口径见 `drop_unclosed_day_bars` 的 docstring；这里只负责调用 + 留痕。
+            #    负例化身：把这行删掉（或把 `DAY_GRAN_FREQS` 改成空元组 / 把函数体的
+            #    `freq not in DAY_GRAN_FREQS` 判断去掉再反过来）⇒ `--self-test` 的 E-09 必红：
+            #    库里会出现一根 UTC 今天的 1d bar，且账本多出该日一行。
+            rows, _unclosed = drop_unclosed_day_bars(rows, freq, today=_today_utc)
+            unclosed_total += _unclosed
+            if _unclosed:
+                log(f"  ⚠️ kline {symbol} {freq} {unit[0]}~{unit[-1]}：{_unclosed} 根"
+                    f"**未走完当日**的 bar 拒绝入库（UTC 今天 {_today_utc} 的 {freq} 还没收线；"
+                    f"等收线后由下一轮 --raw-only / 次日按完整原始层入库）")
             # 🔴 2026-10-22 **不许用更少的数据覆盖更多**（数据丢失类缺陷，实测过的形态）：
             #    `--from-raw` 回放的是**原始层里那份**，而原始层可能是残缺的（小时链容量不足的
             #    时期只落了一部分 → 15m 只 58/96 根）。当时直接 `bulk_replace` 整段 ⇒
@@ -1245,12 +1349,30 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
                         status = "fail"
                     log(f"  kline {symbol} {freq} {unit[0]}~{unit[-1]} → 0 行（源无数据；"
                         f"onboard={_ob} ⇒ 记账 {status}）")
-            mark_many(con, "kline", symbol, unit, _per_day_counts(rows), status, ms, freq=freq)
+            # 🔴 2026-11-19（C12b 黑户 bar 的另一半）：**未走完的当日不写账本行**。
+            #    按日粒度周期把 UTC 今天从 `unit` 里剔掉再记账 —— 否则 `mark_many` 会给
+            #    今天写一行（`_status_for` 记 `partial`），而 C12b 只认 `ok` ⇒ 明天之前
+            #    那行既不是"已落"也不是"没写"，账面永远是半截状态。
+            _mark_days = ([d for d in unit if d < _today_utc] if freq in DAY_GRAN_FREQS
+                          else list(unit))
+            _pdc = _per_day_counts(rows)
+            if not _mark_days:
+                # 整个单元只有"未走完的当日" ⇒ 无账可记（已 log 过剔除根数，不静默）
+                log(f"  · kline {symbol} {freq} {unit[0]}~{unit[-1]}：单元内只有未走完的当日"
+                    f"⇒ 不写账本（下一轮收线后重取）")
+            else:
+                mark_many(con, "kline", symbol, _mark_days, _pdc, status, ms, freq=freq)
+                # 🔴 2026-11-18（外域补丁 · DEF-20261113-06）：记账**之后**再核一次「bar 行数 == 账本 rows」
+                #   —— `verify_rows` 只核 bar 写了没有，核不到账本也记了没有；两条语句之间被 kill
+                #   会留下「有 bar、无账本」的黑户（2026-11-13 实测 47 只标的 1h/1d 全中）。
+                #   只在 status='ok' 时核：fail 那天 `mark_many` 记 0 且没写 bar，闭式相等无意义。
+                if status == "ok":
+                    assert_ledger_matches_bars(con, symbol, freq, _mark_days, _pdc)
             row_total += n
             if status == "ok":
-                ok += len(unit)
+                ok += len(_mark_days)
             else:
-                failed += len(unit)
+                failed += len(_mark_days)
         except CS.CryptoSourceError as ex:
             ms = int((time.time() - t) * 1000)
             if classify_source_error(ex) == "defer":
@@ -1269,6 +1391,8 @@ def land_kline(con, http, symbol: str, freq: str, days: list, *, force: bool) ->
             # DEF-20261022-01：被拒之门外的「零量持平 bar」根数（退市/结算中）——
             # 与"跳过覆盖""未跑"一样，必须可数、可上报，不许静默消失。
             "zero_tail_dropped": zero_total,
+            # C12b 黑户 bar：被拒之门外的「未走完当日的按日粒度 bar」根数（必须可数、可上报）
+            "unclosed_dropped": unclosed_total,
             # `--from-raw` 且原始层没有任何窗口覆盖的日（显式上报；网络侧恒空）
             "raw_missing_days": raw_missing,
             # 其中"原始层从没取过 ⇒ 记 unfetched（不记 fail）"的日数（DEF-20261026-04）
@@ -1384,10 +1508,22 @@ def funding_short_days(con, lo, hi) -> dict:
     成因：`per_symbol_todo_days` 只按**日**补，当日一旦"有数据"水位就推进 ⇒ 缺的那一点永不回取。
 
     口径（与 `质检\加密质检.py::c4b_funding_points` **同一口径**，两处必须一致）：
-    期望点数 = 该标的**近 14 天「日点数」的众数**。
+    期望点数 = 该标的该日**前后各 7 天「日点数」的众数**；若**前 7 天众数 ≠ 后 7 天众数**
+    （= 结算周期在**某一天中途**切换，判据侧 DEF-20261102-07 那段），取二者**较小值**。
     不用「中位结算间隔推算」—— 交易所会改结算频率（实测 `COTIUSDT` 120 天中位 1h / 近期 4h、
     `ONEUSDT` 14 天窗内仍有 1h 残留）⇒ 用间隔推期望会把它们误判成"每天该有 24 点"的假阳。
     众数对频率切换鲁棒（稳定 4h ⇒ 众数 6），而"某天少一个点"仍抓得到（5 ≠ 6）。
+    🔴 2026-11-16（本轮实测；改口径的唯一理由是**与判据对齐**，不是放宽）：
+    旧实现取「**全局**近 14 天众数」，与 C4b 的「**邻近**众数」在两类形态上分歧：
+      · 切换**之后**的正常日：全局众数仍是旧频率（24）⇒ 把 4h 的正常 6 点判成"缺 18 点"
+        （假阳 ⇒ 每轮白重取，还挤占预算）；
+      · 结合 C4b 的「源侧就这些」豁免（要求 `.meta.landed_at` 近 3 天）：像
+        `HOTUSDT@2026-11-08`（源侧实测就是 15 点 = 4 个 4h + 11 个 1h，周期在 12:00 中途切换）
+        这种**全局众数看不出来**的日子，补漏侧永不重取 ⇒ `landed_at` 过期
+        ⇒ **C4b 每 3 天闪红一次**（实测：2026-11-16 强制重取后 PASS，而旧实现算出的
+        short 名单里没有它 ⇒ 11-19 会再红）。
+    ⇒ 现在两侧**同口径**：补漏侧看得到判据看得到的每一个点级缺口。
+    代价 = 每次运行多几条重取（本轮全库实测 5 条：4 个首/末日 + `HOTUSDT@11-08`）。
     ⚠️ 只算 **[lo, hi]（含 `hi`）** —— **"今天算不算"由调用方的 `hi` 决定**，本函数**不做**
     这个剔除（日更调用方必须自己把今天剔出重取集：当日未走完、点数天然不全，与 C4b 同口径）。
 
@@ -1396,24 +1532,46 @@ def funding_short_days(con, lo, hi) -> dict:
     必须能判"**新数据不比旧数据差**"才不会把好数据写坏（护栏见 `land_funding` 的 `no_gain`）。
     点数就在这条 SQL 里，顺手带回，**不为它另开一条查询**（另开 = 两处口径又要漂）。
     """
+    NEAR = 7        # 与 `c4b_funding_points` 的 NEAR_DAYS 同值 —— 改一处必须改两处（有对拍用例钉）
     try:
         rows = con.execute("""
-          WITH daily AS (
-            SELECT symbol, CAST(funding_time AS DATE) AS d, count(*) AS n
-            FROM funding WHERE CAST(funding_time AS DATE) >= ?
-            GROUP BY 1, 2),
-          exp AS (SELECT symbol, mode(n) AS want FROM daily GROUP BY 1)
-          SELECT d.symbol, d.d, d.n, e.want
-          FROM daily d JOIN exp e USING (symbol)
-          WHERE d.n < e.want AND d.d >= ? AND d.d <= ?
-        """, [lo - timedelta(days=14), lo, hi]).fetchall()
+          SELECT symbol, CAST(funding_time AS DATE) AS d, count(*) AS n
+          FROM funding
+          WHERE CAST(funding_time AS DATE) >= ? AND CAST(funding_time AS DATE) <= ?
+          GROUP BY 1, 2
+        """, [lo - timedelta(days=NEAR + 1), hi + timedelta(days=NEAR)]).fetchall()
     except Exception as e:                                   # noqa: BLE001
         print(f"  ⚠️ 算 funding 点级缺口失败：{type(e).__name__}: {e} —— 本轮退回只看水位",
               flush=True)
         return {}
+
+    daily = {(sym, d): int(n) for sym, d, n in rows}
+
+    def _vals(sym, d, k0, k1):
+        return [daily[(sym, d + timedelta(days=k))] for k in range(k0, k1 + 1)
+                if (sym, d + timedelta(days=k)) in daily]
+
+    def _want(sym, d):
+        """期望点数 —— 与 C4b 的 `_want_points` **逐行同语义**（含并列时的取法）。
+
+        `Counter.most_common` 并列时按**首次出现顺序**（这里 k 从负到正升序）返回第一个
+        ⇒ 与 C4b `_side_mode` 的取值顺序一致（同一份数据两侧必须给出同一个 want）。
+        """
+        prev, nxt = _vals(sym, d, -NEAR, -1), _vals(sym, d, 1, NEAR)
+        m_prev = Counter(prev).most_common(1)[0][0] if prev else None
+        m_nxt = Counter(nxt).most_common(1)[0][0] if nxt else None
+        if m_prev and m_nxt and m_prev != m_nxt:
+            return min(m_prev, m_nxt)     # 周期切换日：取切换后更稀的那一侧（否则整段误报）
+        vals = _vals(sym, d, -NEAR, NEAR)
+        return Counter(vals).most_common(1)[0][0] if vals else None
+
     out: dict = {}
-    for sym, d, n, want in rows:
-        out.setdefault(sym, {})[d] = (int(n), int(want))
+    for (sym, d), n in daily.items():
+        if d < lo or d > hi:
+            continue
+        want = _want(sym, d)
+        if want and n < want:
+            out.setdefault(sym, {})[d] = (int(n), int(want))
     return out
 
 
@@ -2537,6 +2695,58 @@ def self_test() -> int:
         else:
             ok = False
             print(f"  ✗ E-07⑤：funding_short_days 实得 {_got}（期望 {_want}）")
+        # ⑤b 🔴 2026-11-16（实盘事故复现：`HOTUSDT@2026-11-08`）：**结算周期在某一天中途切换**
+        #    ⇒ 那天点数既不是"切换前"也不是"切换后"的整数倍（15 = 4 个 4h + 11 个 1h）。
+        #    这里钉死的正是**旧实现漏报、判据（C4b）照报**的那一类日子：
+        #      · 旧实现取全局众数（本例 = 3，因为 8h 段占多数）⇒ 15 ≥ 3 ⇒ **一条都不报**（假绿）；
+        #      · 新实现取邻近众数（切换日取 min(前 7 天, 后 7 天)）⇒ 只报 10-08 = 15/24。
+        #    为什么这条必须存在：漏报 ⇒ 补漏侧永不重取 ⇒ C4b 的「源侧就这些」豁免
+        #    （要求 `.meta.landed_at` 近 3 天）过期 ⇒ **每 3 天闪红一次**（实测 11-16 就是这形态）。
+        _r2 = []
+        for _i in range(13):                      # 09-20..10-02：8h（3 点/天）
+            for _h in (0, 8, 16):
+                _r2.append(("EEEUSDT", datetime(2026, 9, 20) + timedelta(days=_i,
+                                                                        hours=_h), 0.0))
+        for _d2, _hrs in [
+            (_date(2026, 10, 3), range(24)), (_date(2026, 10, 4), range(24)),
+            (_date(2026, 10, 5), range(24)),
+            (_date(2026, 10, 6), (0, 1, 2, 3, 4, 8, 12, 16, 20)),        # 9 点
+            (_date(2026, 10, 7), (0, 4, 8, 12, 16, 20)),                 # 6 点
+            (_date(2026, 10, 8), list(range(0, 13, 4)) + list(range(13, 24))),   # 15 点：12:00 中途切 1h
+            (_date(2026, 10, 9), range(24)), (_date(2026, 10, 10), range(24)),
+            (_date(2026, 10, 11), range(24)),
+            (_date(2026, 10, 12), range(21)),
+            (_date(2026, 10, 13), (0, 4, 8, 12, 16, 20)),
+            (_date(2026, 10, 14), (0, 4, 8, 12, 16, 20)),
+        ]:
+            for _h in _hrs:
+                _r2.append(("EEEUSDT", datetime(_d2.year, _d2.month, _d2.day, _h), 0.0))
+        for _i in range(10):                      # 10-15..10-24：又回 8h
+            for _h in (0, 8, 16):
+                _r2.append(("EEEUSDT", datetime(2026, 10, 15) + timedelta(days=_i,
+                                                                        hours=_h), 0.0))
+        #   一条 INSERT 灌完（全项目禁 `executemany`；自检夹具也不破例 —— 2026-11-16 门禁
+        #   「反模式扫描」把这行判红过，改成单条多值 INSERT 后仍然只走一次执行）
+        _mc.execute(
+            "INSERT INTO funding VALUES " + ", ".join(["(?, ?, ?)"] * len(_r2)),
+            [v for _row in _r2 for v in _row],
+        )
+        # 窗口取到 10-08 为止：同一张内存库里还有 E-07⑤ 的 AAAUSDT（10-15..10-18），
+        #   把 hi 收在 10-08 才让本用例的期望值只含 EEEUSDT（邻近众数的可达范围 = hi+7 = 10-15，
+        #   仍在表内 ⇒ 期望值的算法不受影响）。
+        _got2 = funding_short_days(_mc, _date(2026, 10, 1), _date(2026, 10, 8))
+        _want2 = {"EEEUSDT": {_date(2026, 10, 8): (15, 24)}}
+        _gmode = _mc.execute(
+            "SELECT mode(n) FROM (SELECT CAST(funding_time AS DATE) d, count(*) n FROM funding"
+            " WHERE symbol = 'EEEUSDT' AND CAST(funding_time AS DATE) >= ? GROUP BY 1)",
+            [_date(2026, 10, 1) - timedelta(days=14)]).fetchone()[0]
+        if _got2 == _want2 and _gmode == 3:
+            print("  ✓ E-07⑤b：周期在**日中**切换的那天必须报（EEEUSDT 10-08 = 15/24）；"
+                  "旧口径的全局众数 = 3 ⇒ 15 点算「够」⇒ 一条都不报（本用例能证伪回退）")
+        else:
+            ok = False
+            print(f"  ✗ E-07⑤b：实得 {_got2}（期望 {_want2}）｜全局众数 {_gmode}（期望 3"
+                  f"，= 旧实现会漏报的证明）")
         # ③ 链路：SQL 报出来的那天，即使账本说 done，也必须进本轮 todo
         _rt = {d: c for d, (c, _w2) in _got.get("AAAUSDT", {}).items()}
         _todo = funding_pending_days([_date(2026, 10, 16)], {_date(2026, 10, 16)},
@@ -2547,6 +2757,189 @@ def self_test() -> int:
             ok = False
             print(f"  ✗ E-07⑥：全链路实得 todo={_todo} retry={_rt}")
         _mc.close()
+        # ── 写后对账（2026-11-18，外域补丁 · DEF-20261113-06）──────────────────────────────
+        #    病灶：`bulk_replace` → `verify_rows` → `mark_many` 是**三条独立语句**，进程在中间被
+        #    kill 就留下「bar 已在库里、账本没这行」的黑户（2026-11-13 实测 47 只标的 1h/1d 全中，
+        #    直到次日 C12b 才可能看见）。`verify_rows` 只核 bar，核不到账本 ⇒ 必须有这一层。
+        #    三种形态钉死：一致 ⇒ 不抛；账本缺行 ⇒ 必抛；账本多记 ⇒ 必抛。
+        #    负例化身：把 `assert_ledger_matches_bars` 的 `raise` 删掉（或改 `if False`）
+        #    ⇒ 后两条当场红；把它从 `land_kline` 的调用点删掉 ⇒ §2 的「有 bar 无账本」就没人拦了。
+        try:
+            _bk = _dd.connect()
+            _bk.execute("CREATE TABLE kline(symbol VARCHAR, freq VARCHAR, ts TIMESTAMP)")
+            _bk.execute("CREATE TABLE import_log(dataset VARCHAR, symbol VARCHAR, freq VARCHAR,"
+                        " trade_date DATE, rows BIGINT, status VARCHAR, granularity VARCHAR)")
+            _d1, _d2 = _date(2026, 11, 16), _date(2026, 11, 17)
+            _bk.execute("INSERT INTO kline VALUES " + ", ".join(["(?, ?, ?)"] * 5),
+                        ["AAAUSDT", "1h", datetime(2026, 11, 16, 0),
+                         "AAAUSDT", "1h", datetime(2026, 11, 16, 1),
+                         "AAAUSDT", "1h", datetime(2026, 11, 16, 2),
+                         "AAAUSDT", "1h", datetime(2026, 11, 17, 0),
+                         "AAAUSDT", "1h", datetime(2026, 11, 17, 1)])
+            _pdc = {_d1: 3, _d2: 2}
+            _mk = ("INSERT INTO import_log VALUES "
+                   "('kline','AAAUSDT','1h',?,?,'ok','symbol')")
+            _bk.execute(_mk, [_d1, 3])
+            _bk.execute(_mk, [_d2, 2])
+
+            def _no_raise() -> str:
+                try:
+                    assert_ledger_matches_bars(_bk, "AAAUSDT", "1h", [_d1, _d2], _pdc)
+                    return ""
+                except Exception as _ex:                    # noqa: BLE001
+                    return f"{type(_ex).__name__}: {_ex}"
+
+            _e0 = _no_raise()
+            if _e0 == "":
+                print("  ✓ E-08①：bar 行数 == 账本 rows 时不抛（正常落地路径不被误伤）")
+            else:
+                ok = False
+                print(f"  ✗ E-08①：一致形态竟然抛了：{_e0}")
+            _bk.execute("DELETE FROM import_log WHERE CAST(trade_date AS DATE) = CAST(? AS DATE)", [_d2])
+            _e1 = _no_raise()
+            if "CryptoSourceError" in _e1 and "bar≠账本" in _e1:
+                print("  ✓ E-08②：账本缺行（bar 有、账本没这行 = 黑户）⇒ 必抛 CryptoSourceError")
+            else:
+                ok = False
+                print(f"  ✗ E-08②：黑户形态没被判据抓住：{_e1 or '（没抛）'}")
+            _bk.execute(_mk, [_d2, 2])
+            _bk.execute("UPDATE import_log SET rows = 5 WHERE CAST(trade_date AS DATE) = CAST(? AS DATE)",
+                        [_d1])
+            _e2 = _no_raise()
+            if "CryptoSourceError" in _e2:
+                print("  ✓ E-08③：账本多记（rows 改大）⇒ 必抛")
+            else:
+                ok = False
+                print(f"  ✗ E-08③：账本多记没被判据抓住：{_e2 or '（没抛）'}")
+            _bk.close()
+        except Exception as _e:                       # noqa: BLE001
+            ok = False
+            print(f"  ✗ E-08①②③（写后对账段）异常：{type(_e).__name__}: {_e}")
+        # ── E-09（2026-11-19，C12b 黑户 bar）：未走完当日的**按日粒度** bar 不许入湖/记账 ─────
+        #    负例化身：①删掉 `land_kline` 里 `rows, _unclosed = drop_unclosed_day_bars(...)`
+        #    那两行；②把 `DAY_GRAN_FREQS` 改成空元组；③把 `_mark_days` 换回 `unit`
+        #    ⇒ 本段 ③④ 必红（库里出现 UTC 今天的 1d bar，且账本多出该日一行）。
+        try:
+            _td = _utcnow().date()
+            _yest = _td - timedelta(days=1)
+            _d0 = datetime(_td.year, _td.month, _td.day)
+            _d1 = datetime(_yest.year, _yest.month, _yest.day)
+            _bar = lambda d: (d, 1.0, 1.0, 1.0, 1.0, 9.0, 9.0, 3, 4.0, 4.0)      # noqa: E731
+            _raw9 = [_bar(_d0), _bar(_d1)]
+            _keep, _drop_n = drop_unclosed_day_bars(_raw9, "1d")
+            _keep_h, _drop_h = drop_unclosed_day_bars([_bar(_d0)], "1h")
+            if (len(_keep), _drop_n) == (1, 1) and _keep[0][0] == _d1:
+                print("  ✓ E-09①：`1d` 的未走完当日被剔（保留昨天 1 根、剔除今天 1 根）")
+            else:
+                ok = False
+                print(f"  ✗ E-09①：1d 未收线剔除不成立（keep={len(_keep)} drop={_drop_n}）")
+            if (len(_keep_h), _drop_h) == (1, 0):
+                print("  ✓ E-09②：`1h` 盘中档**照写当天**（不许被按日粒度那条一起剔）")
+            else:
+                ok = False
+                print(f"  ✗ E-09②：1h 当天被误剔（keep={len(_keep_h)} drop={_drop_h}）")
+            _bk9 = _dd.connect()
+            _bk9.execute("CREATE TABLE kline(symbol VARCHAR, freq VARCHAR, ts TIMESTAMP, open DOUBLE,"
+                         " high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, quote_volume DOUBLE,"
+                         " trades BIGINT, taker_buy_volume DOUBLE, taker_buy_quote_volume DOUBLE,"
+                         " source VARCHAR, src VARCHAR, rebuildable BOOLEAN, is_gap BOOLEAN,"
+                         " src_diff VARCHAR)")
+            _bk9.execute("CREATE TABLE import_log(dataset VARCHAR, symbol VARCHAR, freq VARCHAR,"
+                         " period VARCHAR, kind VARCHAR, trade_date DATE, rows BIGINT,"
+                         " status VARCHAR, elapsed_ms BIGINT, created_at TIMESTAMP,"
+                         " granularity VARCHAR)")
+            _s0, _s1 = _d1, _d0 + timedelta(days=1)          # 覆盖 [昨天 00:00, 明天 00:00)
+            _pdc9 = {_yest: 1}
+
+            def _land9(_rows, _days):
+                bulk_replace(_bk9, "kline", "symbol=? AND freq=? AND ts>=? AND ts<?",
+                             ["AAAUSDT", "1d", _s0, _s1],
+                             [("AAAUSDT", "1d") + r + ("binance",) for r in _rows])
+                if _days:
+                    mark_many(_bk9, "kline", "AAAUSDT", _days, _pdc9, "ok", 0, freq="1d")
+
+            _land9(_keep, [_yest])                            # ① 带守卫：只落昨天那根
+            _n_today = _bk9.execute("SELECT count(*) FROM kline WHERE CAST(ts AS DATE)=CAST(? AS DATE)",
+                                    [_td]).fetchone()[0]
+            _n_led = _bk9.execute("SELECT count(*) FROM import_log WHERE trade_date=CAST(? AS DATE)",
+                                  [_td]).fetchone()[0]
+            if _n_today == 0 and _n_led == 0:
+                print("  ✓ E-09③：带守卫落地 ⇒ 库里 0 根今天的 1d bar、账本 0 行（C12b 不会红）")
+            else:
+                ok = False
+                print(f"  ✗ E-09③：守卫失效 ⇒ 今天仍有 {_n_today} 根 bar / {_n_led} 行账本")
+            _land9(_raw9, [_yest])                            # ② 去掉守卫的形态 = 病灶复现
+            _ghost = _bk9.execute(
+                "SELECT count(*) FROM kline k WHERE CAST(ts AS DATE) > "
+                "(SELECT max(trade_date) FROM import_log WHERE dataset='kline' AND status='ok' "
+                " AND rows>0)").fetchone()[0]
+            if _ghost >= 1:
+                print("  ✓ E-09④：去掉守卫立刻复现黑户形态（库内末根 bar 晚于账本 ok 水位）"
+                      " ⇒ C12b 会判红，负例可证伪")
+            else:
+                ok = False
+                print("  ✗ E-09④：去掉守卫后没复现黑户（这段回归抓不住病灶，等于白写）")
+            # ⑤ **接线钉**：纯函数绿 ≠ 落地路径真接了它（本段第一版就漏了这一钉 ——
+            #    红例自证时把 `land_kline` 的调用行删掉，①~④ 全绿、库里照样写今天的 bar）。
+            #    ⚠️ 必须**只看 `land_kline` 的函数体**（`inspect.getsource`）：拿整个文件源码去
+            #    `in` 判断会**匹配到本段断言自己的字符串**（第一版就这么假绿了），红例永远测不出。
+            #    负例化身：删 `land_kline` 里的 `rows, _unclosed = drop_unclosed_day_bars(...)`
+            #    或把 `_mark_days` 换回 `unit` ⇒ 本条必红。
+            import inspect as _insp9
+            _lk_src = _insp9.getsource(land_kline)
+            _wired = ("drop_unclosed_day_bars(rows, freq" in _lk_src
+                      and "_mark_days = ([d for d in unit if d < _today_utc]" in _lk_src
+                      and "mark_many(con, \"kline\", symbol, _mark_days" in _lk_src)
+            if _wired:
+                print("  ✓ E-09⑤：守卫真接在落地路径上（land_kline 剔行 + 账本剔该日）")
+            else:
+                ok = False
+                print("  ✗ E-09⑤：守卫没接在落地路径上（纯函数测试绿，库里仍会写进今天的 1d bar）")
+            # ════════════ E-10：写湖必带质量标记四列（2026-11-19，DEF-20261118-13）════════════
+            # 病灶：`bulk_replace` 原列清单只有 COLS 那些列 ⇒ 走这条路进湖的行
+            #   `src/rebuildable/is_gap/src_diff` 全 NULL 且**天天涨**
+            #   （实测 open_interest 2026-11-18 夜 238,721 → 11-19 早 250,025 行；kline 1,179 行）。
+            # 口径：与 `加密归档源.py::funding_anti_join_insert` 的 `_QV` 同口径
+            #   `src='raw' / rebuildable=TRUE / is_gap=FALSE / src_diff=NULL`（REST 与 Vision 都算源侧原始值）。
+            # 负例化身：① 从 `bulk_replace` 的列清单里删掉 QUALITY_COLS ⇒ E-10① 红；
+            #   ② 删掉写后核对（`src IS NULL` 那段）⇒ E-10③ 红；③ 用旧列清单直插一行 ⇒ E-10② 红。
+            _tot10 = _bk9.execute("SELECT count(*) FROM kline").fetchone()[0]
+            _ok10 = _bk9.execute(
+                "SELECT count(*) FROM kline WHERE src='raw' AND rebuildable"
+                " AND NOT is_gap AND src_diff IS NULL").fetchone()[0]
+            _null10 = _bk9.execute(
+                "SELECT count(*) FROM kline WHERE src IS NULL").fetchone()[0]
+            if _tot10 and _ok10 == _tot10 and _null10 == 0:
+                print(f"  ✓ E-10①：bulk_replace 写 kline 的四列齐全（{_tot10} 行全 "
+                      f"src='raw' / rebuildable / 非 gap / src_diff NULL）")
+            else:
+                ok = False
+                print(f"  ✗ E-10①：质量列没写全（总 {_tot10} / 齐全 {_ok10} / src NULL {_null10}）")
+            _oc10 = ", ".join(COLS["kline"])
+            _bk9.execute(f"INSERT INTO kline ({_oc10}) VALUES "
+                         f"({', '.join(['?'] * len(COLS['kline']))})",
+                         ["BBBUSDT", "1d", _d1, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1, 1.0, 1.0,
+                          "binance"])
+            _null10b = _bk9.execute(
+                "SELECT count(*) FROM kline WHERE src IS NULL").fetchone()[0]
+            if _null10b == 1:
+                print("  ✓ E-10②：按旧列清单直插（不带四列）⇒ `src IS NULL` 1 行"
+                      "（负例成立；线上那条写后核对会抛 CryptoSourceError 并回滚）")
+            else:
+                ok = False
+                print(f"  ✗ E-10②：负例不成立（src NULL {_null10b} 行，应 1）")
+            _br_src = _insp9.getsource(bulk_replace)
+            if ("QUALITY_COLS" in _br_src and "_qcols" in _br_src
+                    and "if table in QUALITY_TABLES and VERIFY:" in _br_src
+                    and "src IS NULL" in _br_src):
+                print("  ✓ E-10③：bulk_replace 真写四列 + 写后核对 `src IS NULL == 0`（fail-closed）")
+            else:
+                ok = False
+                print("  ✗ E-10③：bulk_replace 缺四列或缺写后核对（会静默留 NULL 行）")
+            _bk9.close()
+        except Exception as _e:                       # noqa: BLE001
+            ok = False
+            print(f"  ✗ E-09①②③④（未收线 bar 段）异常：{type(_e).__name__}: {_e}")
     except Exception as _e:                       # noqa: BLE001
         ok = False
         print(f"  ✗ E-07⑤⑥（内存库段）异常：{type(_e).__name__}: {_e}")
@@ -2878,6 +3271,23 @@ def self_test() -> int:
     else:
         ok = False
         print("  ✗ 零量 bar⑤：空输入或整段零量的分支不对")
+    # ⑥ **整天全零量**（DEF-20261118-12 的现场形状，2026-11-19 补；编号接 `E-05` 族 =
+    #    上面 ①~⑤ 那组「零量 bar」用例，①~⑤ 由 DEF-20261022-01 建）：退市后源侧仍给
+    #    288 根 5m（价格冻结、vol=qvol=0）⇒ 该整日**一根都不许入库**；差一根则照旧拦下（阈值 = 一整天）。
+    #    负例化身：把 `trim_trailing_zero_bars` 的 `if run < bars_per_day(freq)` 改成 `if run <= 0`
+    #    ⇒ 288 根那天仍绿，但 287 根那天会被砍成 0 行 ⇒ 本项红（已用 red m2 跑过）。
+    _day5 = [_kb(0.0, 0.0, 20) for _i in range(bars_per_day("5m"))]
+    _day5_short = _day5[1:]
+    _c6, _n6 = trim_trailing_zero_bars(_day5, "5m")
+    _c7, _n7 = trim_trailing_zero_bars(_day5_short, "5m")
+    if (_n6 == bars_per_day("5m") and _c6 == [] and _n7 == 0
+            and len(_c7) == len(_day5_short)):
+        print(f"  ✓ E-05⑥（零量 bar）：整天全零量（5m × {bars_per_day('5m')} 根）⇒ 全砍、0 行入库；"
+              f"少一根（{len(_day5_short)} 根）⇒ 一根不砍（阈值仍是一整天）")
+    else:
+        ok = False
+        print(f"  ✗ E-05⑥（零量 bar）：整天全零量口径不对（整日砍 {_n6} 根应 {bars_per_day('5m')}；"
+              f"少一根砍 {_n7} 根应 0）")
     # ════════════ DEF-20261024-03：原始层「当日 cover 谎报整天」①②③ 的回归 ════════════
     # 这一段守的是**这条缺陷单的本质**（2026-10-25）：
     #   ① 一个 UTC 日只有在**收线之后**落的层才算"已覆盖"（否则 `--raw-only` 永不重取，

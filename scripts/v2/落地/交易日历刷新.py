@@ -18,6 +18,10 @@ r"""交易日历刷新（2026-10-05 全项目 review ASHARE-PIPE-01 的**写方*
 ----
 - **只增不减**：开市日数、最后开市日都不得变小（除非显式 `--allow-shrink`）；
 - **原子写**：`.tmp` + `os.replace`；写前把旧文件复制到 `元数据\_备份\`；
+- **沿用行尾族**（2026-11-17 修）：写盘**只改内容、不改行尾族** —— 沿用现有文件的行尾族
+  （`元数据\*.csv` 现状 = CRLF；文件不存在才默认 CRLF），写完先核 `.tmp` 的行尾族、
+  不一致即删 tmp 并 rc=1（fail-closed）。原实现硬写 `\n` ⇒ 每次刷新都把整篇 CRLF 改 LF，
+  被 `文档守卫` 判「行尾族种类变了 CRLF → LF（整篇重写风险）」；根因在写入方，不在判据。
 - **写后读回核对**：重读并断言行数/开市日数/水平线，不一致即 rc=1（fail-closed）；
 - 退出码：0 成功（含"无变化"）/ 1 rejected（守卫不过或源不可用）/ 2 bad_args。
 """
@@ -79,9 +83,17 @@ def load_rows(path: Path) -> list[dict]:
         d = str(r["cal_date"]).strip()
         if len(d) != 8 or not d.isdigit():
             raise CalendarTooOld(f"cal_date 非 8 位数字：{d!r}（{path}）")
+        pt = str(r["pretrade_date"]).strip()
+        # 读回保真（2026-11-17 修）：pandas 会把全数字列推成 float（`20271230` → `20271230.0`）、
+        # 空值 → `nan`；不还原则"读入→写出"会把 pretrade_date 整列写坏。生产链没暴露是因为
+        # `_fix_pretrade` 在 `_merge` 里重算了全表 —— 但任何"读→写"直接调用都会中招。
+        if pt.endswith(".0"):
+            pt = pt[:-2]
+        if pt.lower() in ("nan", "none", "nat"):
+            pt = ""
         rows.append({"exchange": str(r["exchange"]).strip() or "SSE", "cal_date": d,
                      "is_open": 1 if str(r["is_open"]).strip() in ("1", "1.0", "True", "true") else 0,
-                     "pretrade_date": str(r["pretrade_date"]).strip()})
+                     "pretrade_date": pt})
     if not rows:
         raise CalendarTooOld(f"日历为空：{path}")
     return rows
@@ -174,13 +186,57 @@ def from_tushare(horizon_days_: int = 550) -> list[dict]:
 
 
 # ---------------------------------------------------------------- 写
+def _eol_kind(data: bytes) -> str:
+    """行尾族**种类**（与 `质检\文档守卫.py::eol_kind` 同口径，别各自发明）。"""
+    crlf = data.count(b"\r\n")
+    lf = data.count(b"\n") - crlf
+    if crlf and not lf:
+        return "CRLF"
+    if lf and not crlf:
+        return "LF"
+    if crlf and lf:
+        return "混合"
+    return "无"
+
+
+def _eol_of(path: Path) -> bytes:
+    """沿用**现有文件**的行尾族；文件不存在/空则默认 CRLF（`元数据\\*.csv` 全仓惯例是 CRLF）。
+
+    🔴 2026-11-17 修：原 `write_atomic` 硬写 `"\\n"`，而历史文件是 CRLF ⇒ 03:26 那次
+    `--from-csv` 刷新把整篇 6,575 行 CRLF 改成 LF（`git diff --stat` 虚报 6,940 插入/6,575 删除），
+    `文档守卫 --guard` 判「行尾族种类变了 CRLF → LF（整篇重写风险）」。**写盘只该改内容**。
+    混合文件按多数族走（与 `文档守卫` 的"种类 + 占比"判据不冲突：这里只在整篇重写时选一族）。
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return b"\r\n"
+    crlf = data.count(b"\r\n")
+    lf = data.count(b"\n") - crlf
+    if crlf and not lf:
+        return b"\r\n"
+    if lf and not crlf:
+        return b"\n"
+    return b"\r\n" if crlf >= lf else b"\n"
+
+
 def write_atomic(rows: list[dict], path: Path, *, dry_run: bool) -> None:
+    eol = _eol_of(path)
+    want = "CRLF" if eol == b"\r\n" else "LF"
+    # 判据本体：期望族以**盘上现有文件**为准（新文件 = CRLF）。🔴 不能拿 `_eol_of()` 的返回值自证 ——
+    # 那样 `_eol_of` 被改错时判据跟着一起错（自指判据），回归测试就抓不住了。
+    try:
+        expect = _eol_kind(path.read_bytes())
+    except OSError:
+        expect = "CRLF"
+    if expect not in ("CRLF", "LF"):
+        expect = want          # 混合/空文件：按 `_eol_of` 选定的族归一化
     lines = [",".join(COLS)]
     lines += [",".join([r["exchange"], r["cal_date"], str(r["is_open"]), r["pretrade_date"]])
               for r in rows]
-    text = "\n".join(lines) + "\n"
+    body = eol.join([ln.encode("utf-8") for ln in lines]) + eol
     if dry_run:
-        log(f"[dry-run] 计划写 {len(rows)} 行 → {path}（未落盘）")
+        log(f"[dry-run] 计划写 {len(rows)} 行 → {path}（行尾族 {expect}，未落盘）")
         return
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     if path.exists():
@@ -188,9 +244,13 @@ def write_atomic(rows: list[dict], path: Path, *, dry_run: bool) -> None:
         shutil.copy2(path, bak)
         log(f"旧文件已备份 → {bak}")
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(text.encode("utf-8"))
+    tmp.write_bytes(body)
+    got = _eol_kind(tmp.read_bytes())          # 写后核行尾族：不一致就不提交（fail-closed）
+    if got != expect:
+        tmp.unlink(missing_ok=True)
+        raise OSError(f"行尾族不一致：期望沿用 {expect}，实际 {got}（{path}）—— 已删 tmp，未覆盖原文件")
     os.replace(tmp, path)
-    log(f"已原子写 {len(rows)} 行 → {path}")
+    log(f"已原子写 {len(rows)} 行 → {path}（行尾族 {got}）")
 
 
 def verify(path: Path, before: dict, *, allow_shrink: bool) -> tuple[bool, str]:

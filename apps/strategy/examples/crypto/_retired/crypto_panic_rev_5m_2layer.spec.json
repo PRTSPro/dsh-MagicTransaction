@@ -1,0 +1,203 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_panic_rev_5m_2layer",
+    "status": "retired",
+    "date": "2026-10-24",
+    "code_sha256": "cff3f497d0f2d035413f2929c61bfcb33c65f7d445e265b5432c158bcb8942be",
+    "note": "5m 恐慌反转两层版（2026-10-24 老板令注册）：与单层版 crypto_panic_rev_5m 同池同信号骨架，只把 6 主流币 / 34 山寨拆成两层给不同 weight·lev·cap；单层版为家族基准。 [2026-11-22 策略 review 归档] 详见 `_retired/crypto_panic_rev_5m_2layer.ARCHIVE.md`"
+  },
+  "logic": "同一套 5m 恐慌反转（单根跌 + 跌破布林下轨 ⇒ 次根开盘做多），但按流动性与强平风险分层下注：6 个主流币流动性好、插针浅，给大权重（`majors_weight` 1.00）配 5x，2 个槽位；山寨币滑点与强平风险高，给小权重（`alts_weight` 0.45）配 3x，4 个槽位。这样名义敞口主要压在『接刀后能出来』的标的上，山寨层只贡献分散。超额来自清算级联后的短时回补；失效环境 = 全市场系统性下跌（2025-10-10 单根 −34%~−75% 会直接打穿 5x 主流层的强平线）。",
+  "entry": [
+    "层内单根跌幅门槛：主流层 `close/lag(close,1) − 1 ≤ −majors_drop_thr`（默认 0.015）；山寨层 `≤ −alts_drop_thr`（默认 0.02）",
+    "层内布林下轨：`sd_bb > 0 且 close ≤ ma_bb − 层 bb_k · sd_bb`（每层独立 bb_w 120 / bb_k 2.0）",
+    "`time ≥ trade_start`（默认 2024-02-01）；成交价 = **次根开盘**（`lead(open,1)`）",
+    "层内并发封顶：主流层同刻至多 `majors_cap`(2) 笔、山寨层 `alts_cap`(4) 笔 —— `_cap_cte` 用已发生出场时间过滤开放仓（递归 + `list_filter`），**无前视**",
+    "同层同标的不重叠：`_layer_cte` 内递归 `walk` 保证上一笔出场后才接下一笔",
+    "`majors`（默认 6 币逗号串）只用于声明主流层成员；山寨层 = 池内其余标的"
+  ],
+  "exit": [
+    "层内硬止损：`low ≤ entry_px ×(1 − 层 sl)`（主流 0.03 / 山寨 0.02）⇒ 平",
+    "层内追踪止盈：峰值高 ≥ entry×(1 + 层 arm 0.02) 后，`close < 峰值高×(1 − 层 trail 0.015)` ⇒ 平",
+    "层内时间上限：`time ≥ 入场 + 层 hold_bars(12) × 5min = 60 分钟` ⇒ 平；三者取最早",
+    "组合层：两层 UNION 后输出目标持仓（+1 开 / 0 平），`max_positions`(6) 为引擎侧总名额",
+    "每笔决策行自带 `weight`（层 weight）与 `leverage`（层 lev），全局 `leverage` 只作兜底"
+  ],
+  "params": {
+    "trade_start": {
+      "type": "str",
+      "default": "2024-02-01",
+      "desc": "成交起算日（ISO）；`bars_start=20240101` 只供预热"
+    },
+    "majors": {
+      "type": "str",
+      "default": "BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,BCHUSDT",
+      "desc": "主流层成员清单（逗号分隔字符串，代码按 `:` 后 split）；改它 = 换层成员，读数不可比"
+    },
+    "majors_drop_thr": {
+      "type": "float",
+      "default": 0.015,
+      "desc": "主流层单根 5m 跌幅门槛（1.5%）—— 比山寨层低，因为大币 5m 跌 1.5% 已是尾部事件"
+    },
+    "majors_bb_w": {
+      "type": "int",
+      "default": 120,
+      "desc": "主流层布林窗口（5m 根数，120 = 10 小时）"
+    },
+    "majors_bb_k": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "主流层布林标准差倍数；越小下轨越浅、触发越多"
+    },
+    "majors_hold_bars": {
+      "type": "int",
+      "default": 12,
+      "desc": "主流层持有上限（5m 根数，12 = 60 分钟）"
+    },
+    "majors_sl": {
+      "type": "float",
+      "default": 0.03,
+      "desc": "主流层硬止损（low 触及即算）；主流层配 5x，3% 止损 ≈ 吃 15% 权益"
+    },
+    "majors_arm": {
+      "type": "float",
+      "default": 0.02,
+      "desc": "主流层追踪止盈启动浮盈（2%）"
+    },
+    "majors_trail": {
+      "type": "float",
+      "default": 0.015,
+      "desc": "主流层追踪回撤（1.5%）"
+    },
+    "majors_lev": {
+      "type": "float",
+      "default": 5.0,
+      "desc": "主流层交易所杠杆（整数档）。⚠️ 5x ⇒ 强平距离仅约 −20%，2025-10-10 那种单根急跌会打穿"
+    },
+    "majors_weight": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "主流层每槽权重（保证金比例 × 层杠杆的合成值）；配合 majors_cap=2 ⇒ 主流层名义 ≈ 2×1.00 = 2.0 权益"
+    },
+    "majors_cap": {
+      "type": "int",
+      "default": 2,
+      "desc": "主流层同刻并发槽位上限（`_cap_cte` 递归实现，只用已发生出场时间，无前视）"
+    },
+    "alts_drop_thr": {
+      "type": "float",
+      "default": 0.02,
+      "desc": "山寨层单根 5m 跌幅门槛（2%）"
+    },
+    "alts_bb_w": {
+      "type": "int",
+      "default": 120,
+      "desc": "山寨层布林窗口（5m 根数）"
+    },
+    "alts_bb_k": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "山寨层布林标准差倍数"
+    },
+    "alts_hold_bars": {
+      "type": "int",
+      "default": 12,
+      "desc": "山寨层持有上限（5m 根数，60 分钟）"
+    },
+    "alts_sl": {
+      "type": "float",
+      "default": 0.02,
+      "desc": "山寨层硬止损（2%，比主流层紧——山寨反弹更脆弱、插针更深）"
+    },
+    "alts_arm": {
+      "type": "float",
+      "default": 0.02,
+      "desc": "山寨层追踪止盈启动浮盈（2%）"
+    },
+    "alts_trail": {
+      "type": "float",
+      "default": 0.015,
+      "desc": "山寨层追踪回撤（1.5%）"
+    },
+    "alts_lev": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "山寨层交易所杠杆（整数档）；比主流层低两档，因为流动性差、滑点会把强平提前"
+    },
+    "alts_weight": {
+      "type": "float",
+      "default": 0.45,
+      "desc": "山寨层每槽权重；配合 alts_cap=4 ⇒ 山寨层名义 ≈ 4×0.45 = 1.8 权益"
+    },
+    "alts_cap": {
+      "type": "int",
+      "default": 4,
+      "desc": "山寨层同刻并发槽位上限（递归实现，无前视）"
+    },
+    "max_positions": {
+      "type": "int",
+      "default": 6,
+      "desc": "组合最大同时持仓数（引擎名额）。与两层 cap 之和 2+4 一致"
+    },
+    "depth_prio": {
+      "type": "int",
+      "default": 1,
+      "desc": "同刻排序优先级：1 = 按跌幅 `drop_r` 深者优先；0 = 按标的代码"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "全局兜底杠杆。⚠️ 决策行自带逐笔 `leverage`（= 层 lev），此参数只在没给逐笔值时生效，改它通常不改变回测"
+    },
+    "leverage_brackets": {
+      "type": "str",
+      "default": "E:\\A-data\\报告\\元数据\\crypto\\leverage_brackets.json",
+      "desc": "强平阶梯表（维持保证金档位）路径，外部 JSON；过期 ⇒ 强平价与强平费有系统偏差"
+    },
+    "symbol_filters": {
+      "type": "str",
+      "default": "E:\\A-data\\报告\\元数据\\crypto\\symbol_filters.json",
+      "desc": "交易对规则（最小下单量/价格精度/停牌清单）路径"
+    },
+    "liq_trigger": {
+      "type": "str",
+      "default": "liqprice",
+      "desc": "强平成交价口径：`liqprice` 正确；`extreme` 会多亏 29%~55%。上线必须 liqprice"
+    },
+    "liq_fee_fallback": {
+      "type": "str",
+      "default": "exchange_worst",
+      "desc": "缺真实强平费时的兜底口径（`exchange_worst` = 取最差额档，避免当 0 白算）"
+    },
+    "liq_partial": {
+      "type": "int",
+      "default": 1,
+      "desc": "是否允许部分强平（1=逼近强平先减仓）"
+    },
+    "liq_partial_buffer": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "部分强平触发缓冲（距强平 5% 时先减仓）"
+    }
+  },
+  "data": [
+    "crypto.kline（5m；`bars_start = 20240101` 预热，`period` 20240201~20261019 成交窗）",
+    "crypto.funding（live：逐标的真实资金费结算，成本含符号）",
+    "E:\\A-data\\报告\\元数据\\crypto\\leverage_brackets.json（强平阶梯；5x 主流层的强平线完全取决于它）",
+    "E:\\A-data\\报告\\元数据\\crypto\\symbol_filters.json（交易对规则）"
+  ],
+  "risk": {
+    "止损": "层内硬止损（主流 3% / 山寨 2%，`low` 触及即算）+ 层内追踪止盈，都在 SQL 里，不是引擎 stop_loss 列",
+    "杠杆": "主流层 5x × weight 1.00 × 2 槽 + 山寨层 3x × 0.45 × 4 槽 ⇒ 名义 ≈ 3.80×权益、保证金 ≈ 100% 权益（打满）",
+    "强平": "主流 5x 的强平距离仅约 −20%，2025-10-10 单根 −34%~−75% 会打穿；必须 liqprice 口径 + liq_partial",
+    "资金费": "funding=live",
+    "已知破线": "训练段（2024-02~2025-04）MDD 32.74%，破 20.41% 风险预算线 —— 老板知情并选择注册（NOTES 风险节）",
+    "容量": "资金上限 ≈1.4 万 USDT；池为 528 只零退市幸存偏差口径，实盘需按当期池重选",
+    "成本口径": "回测必须显式传 `--taker-rate 0.0005 --maker-rate 0.0002 --slippage 0.0005`"
+  },
+  "monitor": {
+    "预期持有": "≤12 根 5m（60 分钟），多数由止损/追踪提前结束",
+    "预期成交": "高：990 天全窗 3,157 笔、5 次强平（正式基线 +660.62%/夏普 1.904/MDD 32.98%）",
+    "关键告警": "① 强平次数增加（>5/窗）说明 5x 主流层遇到系统性急跌；② 主流层实际并发贴 2 槽而山寨层空转 = 层配置与市场结构脱节；③ 资金费与手续费比例异常；④ 池成员必须每年 1 月首个交易日按 `选池_年度重选.py` 重选，不重选就是幸存偏差"
+  }
+}

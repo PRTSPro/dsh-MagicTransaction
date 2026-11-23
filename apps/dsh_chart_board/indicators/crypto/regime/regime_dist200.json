@@ -1,0 +1,22 @@
+{
+  "id": "regime_dist200",
+  "family": "regime",
+  "familyLabel": "市场状态",
+  "label": "距长期均线 %",
+  "market": "crypto",
+  "kind": "pane",
+  "engine": "cb",
+  "order": 55,
+  "precision": 2,
+  "description": "收盘价相对 N 根简单均线的偏离百分比（绝对刻度）；用于看「离均线有多远」而不是「相对自己多高」。",
+  "params": [
+    { "key": "window", "label": "均线窗口", "type": "int", "default": 200, "min": 5, "max": 1000, "step": 5 }
+  ],
+  "figures": [
+    { "key": "dist", "title": "偏离: ", "type": "line", "color": "#a45bd8" }
+  ],
+  "lines": [
+    { "value": 0, "label": "均线", "color": "#888888", "dashed": false }
+  ],
+  "calc": "regime_dist200.calc.mjs"
+}

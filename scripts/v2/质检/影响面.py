@@ -54,7 +54,7 @@ COMMAND = "影响面"
 #: 三层路径单一来源（`scripts/v2/路径.py`）—— 不许在这里写盘符字面量。
 #: 判据 = 门禁「跨盘一致性」D1 棘轮（2026-10-30 第一版写了 `Path(r"E:\A-data")` 当场判红）。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from 路径 import ROOT  # noqa: E402
+from 路径 import ROOT, FACT_ROOT, RAW_ROOT  # noqa: E402
 RC_UNMATCHED = 4          # 与门禁 `--affect` 的"未登记输入面"同码（CLI接口规范 §2 的 4）
 
 
@@ -194,6 +194,12 @@ def _load_gate_facts():
 
     ⚠️ GATES 里的路径是**表达式**（`str(ROOT / "scripts" / ...)`），`ast.literal_eval` 解不了 ——
     首版用 literal_eval，独立运行时 GATES 解析成 None（2026-10-30 实测），必须走 `_resolve_node`。
+    🔴 2026-11-16（DEF-20261116-A3 根因）：`DOMAIN_INPUTS` 用的是**同一类表达式**
+    （`_F`/`_D`/`_E` 前缀、`f"{_E}/ducklake"`、`str(ROOT.parent / "投资知识库")`）⇒ 旧实现对整张
+    dict 调 `literal_eval` 抛 ValueError ⇒ 静默退回 `{}` ⇒ **R3 输入面恒空、`--affect` 自登记起
+    就没生效过**（探针实测 `inputs=0`；任何改动路径都 rc=4）。⇒ 数据侧也走**递归求值**
+    （`_resolve_value`），解析失败**抛错**（`main` 判 rc=3，fail-loud），不再静默退化成空字典。
+    防复发 = `--self-test` ⑨（真实仓：`inputs>0` 且 `CLI注册表.py` 命中「CLI 契约」+「CLI 注册表」）。
     """
     import ast
 
@@ -211,14 +217,75 @@ def _load_gate_facts():
                 return node.value
         return None
 
-    def _plain(name, default):
+    #: 模块级名字 → 表达式（懒求值；`_F` / `_D` / `_E` 本身就是表达式）
+    defs = {}
+    for node in tree.body:
+        _tgt = (node.targets if isinstance(node, ast.Assign)
+                else [node.target] if isinstance(node, ast.AnnAssign) else [])
+        for t in _tgt:
+            if isinstance(t, ast.Name):
+                defs[t.id] = node.value
+
+    #: 入口环境：`ROOT` 用本文件已导入的同一来源（`scripts/v2/路径.py`）；`_FACT_ROOT`/`_RAW_ROOT`
+    #: 是 `from 路径 import ... as ...` 的别名（没有赋值节点，只能按 import 表补）。
+    env = {"ROOT": str(ROOT), "FACT_ROOT": FACT_ROOT.as_posix(), "RAW_ROOT": RAW_ROOT.as_posix()}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("路径"):
+            for al in node.names:
+                if al.name in env:
+                    env[al.asname or al.name] = env[al.name]
+
+    def _resolve_value(node, depth=0):
+        """`门禁.py` 里的**数据表达式** → Python 值。只覆盖该文件实际用到的写法，未知形态抛错。"""
+        if depth > 20:
+            raise ValueError("表达式嵌套过深（%s）" % ast.dump(node)[:60])
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Name):
+            if node.id in env:
+                return env[node.id]
+            if node.id in defs:
+                return _resolve_value(defs[node.id], depth + 1)
+            raise ValueError("未知名字 `%s`" % node.id)
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [_resolve_value(x, depth + 1) for x in node.elts]
+        if isinstance(node, ast.Dict):
+            return {_resolve_value(k, depth + 1): _resolve_value(v, depth + 1)
+                    for k, v in zip(node.keys, node.values)}
+        if isinstance(node, ast.JoinedStr):                      # f"{_E}/ducklake"
+            out = []
+            for v in node.values:
+                out.append(str(v.value) if isinstance(v, ast.Constant)
+                           else str(_resolve_value(v.value, depth + 1)))
+            return "".join(out)
+        if isinstance(node, ast.BinOp):
+            left = _resolve_value(node.left, depth + 1)
+            right = _resolve_value(node.right, depth + 1)
+            if isinstance(node.op, ast.Div):
+                return str(Path(str(left)) / str(right)).replace("\\", "/")
+            if isinstance(node.op, ast.Add):
+                return str(left) + str(right)
+            raise ValueError("不支持的运算符 `%s`" % type(node.op).__name__)
+        if isinstance(node, ast.Call):
+            f = node.func
+            if isinstance(f, ast.Name) and f.id in ("str", "Path"):
+                val = _resolve_value(node.args[0], depth + 1) if node.args else ""
+                return str(val) if f.id == "str" else Path(str(val))
+            if isinstance(f, ast.Attribute) and f.attr == "as_posix" and not node.args:
+                return Path(str(_resolve_value(f.value, depth + 1))).as_posix()   # `_FACT_ROOT.as_posix()`
+            raise ValueError("不支持的调用 `%s`" % ast.dump(node)[:80])
+        if isinstance(node, ast.Attribute) and node.attr == "as_posix":
+            return Path(str(_resolve_value(node.value, depth + 1))).as_posix()
+        if isinstance(node, ast.Attribute) and node.attr in ("parent", "name"):
+            base = Path(str(_resolve_value(node.value, depth + 1)))  # `ROOT.parent / "投资知识库"`
+            return base.parent if node.attr == "parent" else base.name
+        raise ValueError("不支持的表达式 `%s`" % ast.dump(node)[:80])
+
+    def _plain(name):
         v = _value_of(name)
         if v is None:
-            return default
-        try:
-            return ast.literal_eval(v)
-        except (ValueError, SyntaxError):
-            return default
+            raise ValueError("门禁.py 里找不到 `%s`" % name)
+        return _resolve_value(v)
 
     gates = []
     gnode = _value_of("GATES")
@@ -231,7 +298,7 @@ def _load_gate_facts():
                     if isinstance(el.elts[1], ast.List) else [])
             gates.append((name, argv))
 
-    return gates, _plain("DOMAIN_INPUTS", {}), _plain("SHARED_FILES", ())
+    return gates, _plain("DOMAIN_INPUTS"), _plain("SHARED_FILES")
 
 
 def main(argv=None) -> int:
@@ -239,7 +306,7 @@ def main(argv=None) -> int:
     ap.add_argument("--path", nargs="+", default=[], metavar="PATH", help="改动路径（可多个）")
     ap.add_argument("--git", action="store_true", help="改用 git status 的改动路径（含未跟踪）")
     ap.add_argument("--json", action="store_true", help="envelope schema=1")
-    ap.add_argument("--self-test", action="store_true", help="判据自证（4 例纯函数）")
+    ap.add_argument("--self-test", action="store_true", help="判据自证（9 例：8 合成 + 1 真实仓）")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
@@ -255,9 +322,16 @@ def main(argv=None) -> int:
         print("bad_args: 至少给 --path <改动路径...> 或 --git")
         return 2
 
-    gates, inputs, shared = _load_gate_facts()
+    try:
+        gates, inputs, shared = _load_gate_facts()
+    except Exception as exc:  # noqa: BLE001 — 解析失败必须可见：旧版静默退化成空输入面 = R3 失效
+        print("error: 解析不到 门禁.py 的事实（GATES/DOMAIN_INPUTS/SHARED_FILES）：%s" % exc)
+        return 3
     if not gates:
         print("error: 解析不到 门禁.py::GATES（结构变了？）")
+        return 3
+    if not inputs:
+        print("error: 门禁.py::DOMAIN_INPUTS 解析成空 ⇒ R3 输入面失效（拒绝静默跑）")
         return 3
     hit, unmatched = domains_for(paths, gates, inputs, shared)
     order = [g[0] for g in gates]
@@ -283,7 +357,7 @@ def main(argv=None) -> int:
 
 
 def _self_test() -> int:
-    """4 例（纯函数，合成事实）：共享层→全量 / 载体→自身 / inputs 前缀 / 未登记→unmatched。"""
+    """9 例：合成事实 ①~⑧（共享层/载体/inputs/未登记/通配三例/目录边界）+ ⑨ 真实仓输入面。"""
     gates = [("A域", ["scripts/v2/质检/a.py"], ".", "x", True),
              ("B域", ["scripts/v2/质检/b.py"], ".", "y", True),
              ("C域", ["scripts/md_tools/../md_tools/build.py"], ".", "z", True)]
@@ -324,6 +398,23 @@ def _self_test() -> int:
     h, u = domains_for(["apps/strategyX/loader.py"], gates, inputs, shared)
     chk("⑧ 非通配条目仍按**目录边界**匹配（`apps/strategy` 不命中 `apps/strategyX/...`）",
         h == set() and len(u) == 1, (sorted(h), u))
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ⑨ **真实仓** DOMAIN_INPUTS（2026-11-16 加；本单根因 = literal_eval 对整张 dict 抛错
+    #    ⇒ `_plain` 退回 `{}` ⇒ R3 输入面**恒空**，而 ①~⑧ 全是合成事实 ⇒ 自检全绿、生产残废）。
+    #    负例：把 `_plain` 换回 `ast.literal_eval` ⇒ inputs=0 ⇒ 本条件立刻红。
+    # ══════════════════════════════════════════════════════════════════════════
+    try:
+        _g_real, _in_real, _sh_real = _load_gate_facts()
+        _h_real, _u_real = domains_for(["scripts/v2/CLI注册表.py"], _g_real, _in_real, _sh_real)
+        _real_ok = (bool(_in_real) and not _u_real
+                    and {"CLI 契约", "CLI 注册表"} <= set(_h_real))
+        _real_detail = (len(_g_real), len(_in_real), len(_sh_real), sorted(_h_real), _u_real)
+    except Exception as exc:  # noqa: BLE001
+        _real_ok, _real_detail = False, repr(exc)
+    chk("⑨ **真实仓** `门禁.py::DOMAIN_INPUTS` 必须解析出 >0 条，且 `scripts/v2/CLI注册表.py` 命中"
+        "「CLI 契约」+「CLI 注册表」（旧版 literal_eval 整张退化成 inputs=0 ⇒ 本条件必红）",
+        _real_ok, _real_detail)
 
     ok = sum(1 for _, c, _ in checks if c)
     print(f"【{COMMAND} 自检】{len(checks)} 例")

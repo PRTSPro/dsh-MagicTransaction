@@ -1,0 +1,78 @@
+{
+ "generated_at": "2026-11-20 01:08:59",
+ "note": "自检函数体里**没换落点**的写盘调用（C5）。只许变小：新增违规必须先修，不许往这里加。键 = 文件::函数::调用::实参；每条都带 `why`（怎么被沙箱化的）。",
+ "hits": {
+  "scripts/v2/复盘.py::self_test::write_text::content,path": {
+   "rel": "scripts/v2/复盘.py",
+   "line": 3861,
+   "func": "self_test",
+   "callee": "write_text",
+   "arg": "content,path",
+   "why": "沙箱-看不见：① 写盘在嵌套助手 `_gc(msg, path, content)` 里，`path` 由调用方传 `with tempfile.TemporaryDirectory()` 造的目录；② 为什么不能沙箱化：`_gc` 是通用的「写文件并回显」小工具，给它加 `path=` 关键字会让**被测行为**（按给定路径落盘）退化成字面量断言；且静态分析看不到跨函数的实参来源，只能人工核这一条"
+  },
+  "scripts/v2/日志.py::_self_test::write_text::json,_sweep_state_path": {
+   "rel": "scripts/v2/日志.py",
+   "line": 4024,
+   "func": "_self_test",
+   "callee": "write_text",
+   "arg": "json,_sweep_state_path",
+   "why": "沙箱-看不见：① 落点由 `ADATA_LOG_DIR` 环境变量在运行期解析（模块加载时缓存），自检在同段开头 `:3992 os.environ['ADATA_LOG_DIR'] = str(_sa)` 指向临时目录、`:4010` 还原；② 为什么不能沙箱化：**落点由环境变量决定是这套日志系统的既有契约**（生产就是靠它切目录），改成显式参数会改生产行为；自检只能通过设环境变量沙箱化"
+  },
+  "scripts/v2/日更机械.py::_selftest::unlink::_k,lock_path": {
+   "rel": "scripts/v2/日更机械.py",
+   "line": 6214,
+   "func": "_selftest",
+   "callee": "unlink",
+   "arg": "_k,lock_path",
+   "why": "沙箱-看不见：① `lock_path()` 读模块级 `STATE`，自检在那一段把 `STATE, LOCK, QUEUE` 整体换成临时目录（`:5981`，`:5969` 存/末尾还原）；② 为什么不能沙箱化：这三个是**编排器全局状态**，要「改成参数」就得贯穿几十个步骤函数的签名（爆炸面大、回归风险高），而「整体替换全局」本来就是这套自检既定的隔离手法"
+  },
+  "scripts/v2/落地/分钟单位修正_688.py::_self_test::save_ledger::?": {
+   "rel": "scripts/v2/落地/分钟单位修正_688.py",
+   "line": 416,
+   "func": "_self_test",
+   "callee": "save_ledger",
+   "arg": "?",
+   "why": "沙箱-看不见：① 自检把 `globals()['LEDGER']` 改指 `_bk`（临时目录）后再连写 7 次，生产台账另有 `⑨`（自检前后 size/mtime 不变）与 `save_ledger()` 写保护双重钉住；② 为什么不能沙箱化：该脚本的 `save_ledger()` **没有路径参数**（生产落点写死在 `LEDGER`）；给它加 `path=` 会让自检与生产共用同一条写路径 ⇒ 反而更容易再写穿（本模块两次事故正是共用路径所致），故宁可「改指全局 + 双指纹断言」"
+  },
+  "scripts/v2/质检/业务层重建.py::self_test::write_text::json,per,root": {
+   "rel": "scripts/v2/质检/业务层重建.py",
+   "line": 1255,
+   "func": "self_test",
+   "callee": "write_text",
+   "arg": "json,per,root",
+   "why": "沙箱-看不见：① `root` 是嵌套助手参数（场景临时根，`tempfile.mkdtemp()` 派生）；② 为什么不能沙箱化：同上 —— 场景根必须由被测流程自己传下来，写成字面量就把被测参数变成常量"
+  },
+  "scripts/v2/质检/共享层边界.py::_self_test::unlink::bad": {
+   "rel": "scripts/v2/质检/共享层边界.py",
+   "line": 530,
+   "func": "_self_test",
+   "callee": "unlink",
+   "arg": "bad",
+   "why": "沙箱-看不见：① `bad` 是临时目录里造出来的**坏语法**文件（`with tempfile.TemporaryDirectory()`），自检要验证解析器对坏文件的态度；② 为什么不能沙箱化：文件名必须由「坏内容」场景决定，加 `path=` 只是把同一路径换个位置传，且在静态层同样看不见（变量间接）"
+  },
+  "scripts/v2/质检/日志质检.py::self_test::write_text::json,_seal_rows,_seal_rows": {
+   "rel": "scripts/v2/质检/日志质检.py",
+   "line": 1972,
+   "func": "self_test",
+   "callee": "write_text",
+   "arg": "json,_seal_rows,_seal_rows",
+   "why": "沙箱-看不见：① `_seal_rows` 是临时日志段文件列表（`ADATA_LOG_DIR` 在自检里指向临时目录）；② 为什么不能沙箱化：段文件路径由日志系统按时间桶命名（生产契约），自检只能改根目录、不能改命名规则；加参数等于把命名规则也参数化，偏离被测行为"
+  },
+  "scripts/v2/远端实盘.py::cmd_selftest::write_text::marker": {
+   "rel": "scripts/v2/远端实盘.py",
+   "line": 1217,
+   "func": "cmd_selftest",
+   "callee": "write_text",
+   "arg": "marker",
+   "why": "**故意留在仓内**：① 本自检的目的就是造一个「**仓内未提交文件**」，验证 `dirty_paths()` 看得见它、而 `export_build_context()` 不许把它带进镜像；② 为什么不能沙箱化：挪进 `_state/tmp`（gitignore）会让「未提交文件」这条不变量**自动成立**、自检失去意义 —— 这不是历史遗留，而是**必须写在仓内**才能被测；`finally` 必删，被强杀只留 37 B 的 `apps/live_crypto/_selftest_ctx_marker.py`（git 可见、一眼能发现）"
+  },
+  "scripts/v2/远端实盘.py::cmd_selftest::unlink::marker": {
+   "rel": "scripts/v2/远端实盘.py",
+   "line": 1240,
+   "func": "cmd_selftest",
+   "callee": "unlink",
+   "arg": "marker",
+   "why": "**故意留在仓内**：① 同上，`finally: marker.unlink(missing_ok=True)` 的清理那一步；② 为什么不能沙箱化：被测对象就是这个仓内 marker，清理它必须指向同一个路径"
+  }
+ }
+}

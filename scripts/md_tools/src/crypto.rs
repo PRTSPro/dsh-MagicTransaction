@@ -557,6 +557,8 @@ const DEFAULT_CADENCE_H: f64 = 26.0;
 // 新口径（**只加不改**：`latest`/`lag_hours` 保留原义，判据另立）：
 //    · `median_lag_hours` / `p90_lag_hours` = **逐标的**最后 ts 相对"现在"的落后小时分位；
 //      🆕 2026-11-06：`1d` 等**日及以上**档位改从 **bar 覆盖结束**（`ts+24h`）起算 ——
+//      🆕 2026-11-23（WAIT-20261119-04）：`8h` 档同构（`ts+8h`；它的 ts 是桶起点，
+//         按 ts 起算结构性多 8h ⇒ 26h 节奏下中位 26.9h ⇒ 永远 stale）；`4h` 仍留旧口径。
 //      `ts` 是全档的**开盘**标记（实测，见 `status.rs::bar_span_hours`），按 ts 起算会让
 //      日线读数恒多 24h ⇒ `kline:1d` **永远 stale**（rc=1，老板："crypto 从没有 ok 过"）。
 //    · `symbols_fresh` / `symbols_total` = 距本次水位 ≤`COVER_TOL_H` 的标的数（与
@@ -715,7 +717,7 @@ pub(crate) struct SymbolWatermark {
 }
 
 /// `cover_h` = **该数据集的覆盖时长**（小时）：`kline` 走 [`crate::status::lag_cover_correction_hours`]
-/// （日及以上档位从「覆盖结束」起算），点快照类表（funding/OI/LS/taker）传 `0.0`。
+/// （8h 及以上档位从「覆盖结束」起算），点快照类表（funding/OI/LS/taker）传 `0.0`。
 ///
 /// 🔴 2026-11-06：`kline` 的 `ts` 是**开盘**标记（实测，见 `status.rs::bar_span_hours`），
 /// 原先一律 `now - ts` ⇒ 1d 的读数恒含 +24h 偏移 ⇒ `crypto status` **永远**报
@@ -908,7 +910,7 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let mut wm_note = String::new();
             let (st, wm) = match &per {
                 Ok(per) if n > 0 => {
-                    // 覆盖时长：`1d` 等日及以上档位从 bar 结束起算（日内档 0 ⇒ 读数不变）
+                    // 覆盖时长：`8h`/`1d` 等档位从 bar 结束起算（日内档 0 ⇒ 读数不变）
                     let wm = symbol_watermark(
                         per,
                         &now_utc,
@@ -1195,7 +1197,7 @@ fn cmd_status(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "    「中位落后 / p90」= 逐标的最后 ts 相对**现在**的小时数分位（nearest-rank）；判据 = 中位落后 > 节奏（本次 {cadence_h:.0}h）⇒ stale。"
         ));
         out(
-            "    ⚠️ `1d` 等**日及以上**档位从 **bar 覆盖结束**（ts+24h）起算 —— `ts` 是开盘标记（实测），按 ts 起算会恒多 24h ⇒ 日线永远 stale（2026-11-06 修）；1m/1h 等日内档仍按 ts。",
+            "    ⚠️ `8h`/`1d` 档位从 **bar 覆盖结束**（`ts+8h` / `ts+24h`）起算 —— `ts` 是桶起点（实测），按 ts 起算会恒多一个桶长 ⇒ 日线/8h 永远 stale（1d 于 2026-11-06 修、8h 于 2026-11-23 修）；1m~4h 日内档仍按 ts。",
         );
         out("    「全库最新(非水位)」= 全库 max(ts)，只作参考：实测 529 只里 8 只新鲜也叫“最新”。");
         out("注：持仓量/多空比/主动买卖量 交易所只保留最近 30 天 —— 更早区间要不到，不算缺口。");

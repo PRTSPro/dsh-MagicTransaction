@@ -1077,6 +1077,21 @@ GATES = [
      "9 张 `tsh_*` 表的 DISTINCT 键集必须 ⊆ 事实层同表：缺键 ⇒ FAIL（点名缺多少）· "
      "事实层目录/parquet 缺失 ⇒ FAIL（读不到 ≠ 没丢）· 行数只报数不判档（`tsh_express` 实测少 58 行属正常）；"
      "5 例自证；实测 **2.3s**（2026-10-22 真库读数：九表 `lake 独有键` 全部 = 0）", True),
+    # 2026-11-18 新增：**分层体检**（DEF-20261111-02/40/37/77/78/54 的载体）——
+    # 把"同一个知识在两处各写一遍 / 写法在退化的路上没人拦"做成结构棘轮：
+    #   A 新增 py 必须登记（含 A2「新增 py 里出现 groupby/rolling/np.* 等计算特征」⇒ 该进 Rust）；
+    #   B 财务九表清单只有一处正本；C·C2 私有 envelope 只在正本里（apps 面单列）；
+    #   D1 中文宽度写法逐文件只许减；E 人读分支不许另算一遍数据（AST 口径，旧 3000 字符窗口口径
+    #   实测 5 处全假阳性）；F 质检目录索引必须与目录逐一对齐。
+    # 实测（2026-11-18）：全扫 200 个 py **0.4s**；实埋负例（新增 py / 新增宽度写法 / 索引漏列）
+    # 逐项确认会红；`--self-test` 29 例。棘轮基线 = `scripts/v2/质检/分层体检基线.json`。
+    ("分层体检", [str(ROOT / "scripts" / "v2" / "质检" / "分层体检.py"), "--json"],
+     str(ROOT),
+     "结构棘轮七项（A 新增 py 必须登记 + A2 新增 py 里的计算特征 / B 财务九表清单唯一正本 / "
+     "C·C2 envelope 唯一正本（apps 面另计）/ D1 中文宽度写法逐文件只许减 / E 人读分支另算数据 / "
+     "F 质检目录索引与目录一致）⇒ 新增或增长即 FAIL，减少只 WARN；基线 "
+     "`scripts/v2/质检/分层体检基线.json`（`--dump-baseline` 重铸，重铸≠批准）；索引 "
+     "`--write-index` 机械生成；29 例自证；200 文件 0.4s", True),
     # 2026-10-22 新增：**反模式扫描** —— 把"文档写着禁用、却没人守"的写法钉成棘轮。
     # 实测依据：`executemany` 当时还有 **3 处真违规**（`指数日线腾讯.py`，已随本域一并修掉：
     # 改注册 Arrow + `INSERT … SELECT`，再按同一交易日重跑，行数与逐列 hash **与改前逐位一致**）。
@@ -1163,6 +1178,37 @@ GATES = [
      str(ROOT / "scripts" / "v2" / "质检"),
      "跑了很多小时却什么都没在干的本仓进程：年龄 ≥6h + 工作区空闲 ≥2h ⇒ 卡死嫌疑；父进程已死 ⇒ 孤儿；"
      "看不出工作区只记 unknown（防误报服务进程）；**只报不杀**；缺省 WARN / --strict 才 FAIL（毫秒级）",
+     True),
+    # 🔴 2026-11-18 新增（第 84 域）：**研究工场域** —— `apps\research_lab\`（假说产能流水线）的
+    #    资产体检。为什么必须有：这个资产的三处坏法**都不会自己报错**（静默假 IC / feedback 契约缺键
+    #    / prompt 口径污染），2026-11-18 一天之内全踩过，靠人记笔记防不住。
+    #    判据 F1~F7 全是**静态 + 一次 `cli.py --help`**（实测 ~1s）：不跑 docker、不读 lake ——
+    #    重活（selftest/parity/run）留在 `cli.py` 的交付流程里，两者分工写进 docs §5。
+    #    `--self-test` 3 例变异实证（F2 改回位置对齐 / F3 背景混入 CSI300 / F1 删文件）
+    #    —— 自检本身也抓到过一次"用例写歪了"（变异落在被扫正文之外）。
+    ("研究工场域", [str(ROOT / "scripts" / "v2" / "质检" / "研究工场体检.py"), "--json"],
+     str(ROOT),
+     "研究工场资产（apps\\research_lab）契约回归：F1 文件齐备 · **F2 Runner 契约**（禁 np.corrcoef "
+     "喂 Series/rank、`rank().corr(`+`join=\"inner\"` 必须在场、name=0×2、feedback 5 必键）· "
+     "F3 场景背景无 A 股/qlib 术语且带防前视/成本口径 · F4 正本 docs · F5 技能正本=镜像 · "
+     "F6 `cli.py --help` rc=0 + 7 子命令 · F7 成本实测读数落文档；`--self-test` 3 例变异实证（~1s）",
+     True),
+    # 🔴 2026-11-22 新增（第 86 域）：**策略库布局** —— 老板当日令：策略要分「正式注册版本」与
+    #    「迭代版本」，一类策略一个家族目录（根=正式、`versions\`=迭代），**正式版必须有声明**
+    #    （逻辑/入场/出场/参数），必要参数必须可传参。此前 39 个策略平铺、谁正式谁研究只写在
+    #    README（且缺 15 行）⇒ 部署/监控/准入三处各解析一遍，2026-11-17 已因"复制父文件漏 live 块"
+    #    出过事故。本域只判**结构合规 + 声明齐备 + 声明指向那一版代码**（静态、~1s），
+    #    **不判策略好坏**（那是准入 + 老板三条线的活）。
+    #    L1 布局（扁平遗留：crypto 红 / ashare·fut 待迁移 WARN）· L2 声明齐备 ·
+    #    L3 声明与 CONFIG.params 一一对应（含默认值）· L4 code_sha256 绑定当前文件 ·
+    #    L5 迭代版不许自称 registered。SQL 裸数字只作 WARN 列出（结构窗口已在 sql_literals 剔除）。
+    #    `--self-test` 7 例变异实证（删声明/漏参数/默认值错/sha 错/扁平文件/迭代自称正式/绿样本）。
+    ("策略库布局", [str(ROOT / "scripts" / "v2" / "质检" / "策略库布局.py"), "--json"],
+     str(ROOT),
+     "策略库正式/迭代分离 + 正式版声明：L1 布局（家族根=正式 / versions=迭代 / 扁平遗留判红；"
+     "ashare·fut 待迁移 WARN）· L2 spec.json 齐备 · L3 声明与 CONFIG.params 一一对应（含默认值）· "
+     "L4 registration.code_sha256 绑定当前 .py · L5 迭代版不许自称 registered；"
+     "SQL 裸数字只列 WARN；`--self-test` 7 例变异实证（~1s）",
      True),
 ]
 
@@ -1576,6 +1622,68 @@ def _summary_dir() -> Path:
     return Path(env) if env else (ROOT / "_state" / "门禁")
 
 
+# ── 失败域「完整内层 stdout」落盘（2026-11-19，Lead 立项）──────────────────────────
+# 🔴 **为什么**：门禁对失败域只在人读表里留**末 15 行**、结论留 160 字、`gate.domain.errors` 留
+#    8000 字 —— 而"哪个目标红了"这类信息往往不在末尾。实锤（2026-11-19 11:35）：
+#    `判据自检（汇总）` 65 个目标里 1 个红，日志里只剩 envelope 开头那截 ⇒ 看不出是哪个目标
+#    ⇒ 每次门禁红都退化成"重跑 8 分钟内层命令去猜"。修法 = **失败域的完整内层 stdout 原样落盘**，
+#    人读摘要与 `--json` 各给一条路径。
+# 口径（**只加这一条捕获路径**）：不改判据/阈值/域清单/`--affect`/锁/`--dry-run`；
+#    落盘失败一律**静默跳过**（日志写不下去不许把域结果变成崩）；只在 `rc != 0` 时写（全绿轮零文件）。
+_FAIL_LOGS: dict = {}
+#: 复用域里"没有可指的上一次日志"的域名（人读写「复用，无本轮输出」；**不新造空文件**）
+_REUSED_NO_LOG: set = set()
+
+
+def _current_run_id() -> str:
+    """本轮 runId（**单一实现**）：结论落盘与失败域日志共用同一个 id。"""
+    return str(getattr(_LOG, "run_id", "") or
+               (time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"))
+
+
+def _domain_slug(name: str) -> str:
+    """域名 → 安全文件名（保留中英文/数字/`._-`，其余折成 `_`；截 80 字符）。"""
+    s = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff._-]+", "_", str(name or "")).strip("._-")
+    return (s or "domain")[:80]
+
+
+def _persist_domain_log(run_id: str, name: str, text: str) -> "Path | None":
+    """把某域**完整**内层 stdout 原子落到 `<结论目录>/<runId>/<域slug>.log`；失败返回 None（绝不抛）。
+
+    🔴 三条口径（Lead 2026-11-19 定）：
+      1. **落盘只是诊断增强，不是判据本体** —— 写不进去（磁盘满 / ACL 拒绝 / 目录不可建）
+         一律**静默跳过**：返回 `None`、`log_path=None`、人读里就不打那行，**绝不改 rc**；
+      2. 只在 `rc != 0` 时调用 ⇒ **全绿轮一个文件都不产生**（不制造"看起来跑过"的噪声）；
+      3. 原子写（`.tmp` → `os.replace`）：半截文件不会以正式名出现。
+    """
+    try:
+        d = _summary_dir() / str(run_id)
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / f"{_domain_slug(name)}.log"
+        tmp = p.parent / (p.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8", errors="replace")
+        os.replace(tmp, p)
+        return p
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
+def _reuse_log_path(run_id: str, name: str) -> "str | None":
+    """复用域（`--reuse-today`）**上一次真跑**的日志路径；拿不到就给 None。
+
+    🔴 口径（Lead 2026-11-19 定）：复用域本轮**没有**内层输出 ⇒ 只能指"它上一次真跑"的那份；
+    取不到（上一次也是复用 / 文件被清 / 老版本没有这机制）就返回 `None`，人读写「复用，无本轮输出」。
+    **绝不新造空文件**：空文件看起来像"跑过且没输出"，比缺更糟。
+    """
+    if not run_id:
+        return None
+    try:
+        p = _summary_dir() / str(run_id) / f"{_domain_slug(name)}.log"
+        return str(p) if p.is_file() else None
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
 def build_summary(rows, failed, partial, warned, *, tier: str, argv, exit_code: int,
                   run_id: str, reuse=None) -> dict:
     """把一轮门禁的**域级结论**做成可落盘的字典（纯函数；落盘后才是"记录"，stdout 只是视图）。"""
@@ -1622,8 +1730,7 @@ def _stdout_dead(exc: BaseException, path: "Path | None", err: "str | None") -> 
 
 def persist_summary(rows, failed, partial, warned, *, tier, argv, exit_code, reuse=None):
     """落盘 + 台账事件；返回 `(path, err)`。**永不抛**（落盘失败不许把结论变成 rc=3）。"""
-    rid = str(getattr(_LOG, "run_id", "") or
-              (time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"))
+    rid = _current_run_id()        # 2026-11-19：抽成 `_current_run_id()`，失败域日志与结论共用同一个 id
     rec = build_summary(rows, failed, partial, warned, tier=tier, argv=argv,
                         exit_code=exit_code, run_id=rid, reuse=reuse)
     path, err = None, None
@@ -1666,6 +1773,12 @@ def _print_human_summary(rows, failed, partial, warned, *, fast: bool, fail_on_w
         print(f"\n失败 {len(failed)} 个域 —— 输出尾部：")
         for n, rc, out in failed:
             print(f"\n--- {n} (rc={rc}) ---")
+            # 2026-11-19（Lead）：**完整内层 stdout 的落盘路径**（上面只是末 15 行，定位要全文）
+            _lp = _FAIL_LOGS.get(n)
+            if _lp:
+                print(f"完整输出：{_lp}")
+            elif n in _REUSED_NO_LOG:
+                print("复用，无本轮输出")
             print("\n".join(out.splitlines()[-15:]))
         return
     if fail_on_warn and warned:
@@ -1760,6 +1873,8 @@ DOMAIN_CLASS: dict[str, str] = {
     "原始层接入": "struct", "原始层开关一致性": "struct", "必驻层": "struct", "注册表同构": "struct", "挂载硬编码收敛": "struct",
     "跨盘一致性": "struct", "共享层边界": "struct", "跨域写登记": "struct", "架构边界": "struct", "CLI 注册表": "struct",
     "CLI 统一入口": "struct", "仓根洁净度": "struct", "文本完整性": "struct", "自检覆盖": "struct", "反模式扫描": "struct",
+    # 2026-11-18：结构棘轮（扫 scripts/v2 + apps 的文件树，0.4s）⇒ struct 档，进 --sec/--dev。
+    "分层体检": "struct",
     "台账体检": "struct", "陷阱台账": "struct", "lake 元数据体检": "struct",
     # 🔴 2026-11-10（加密域重构 B0b）：文档断言 = 纯 grep + 1 次子进程（实测 <0.2s）⇒ struct。
     #    它判的是**文档内容过期**（`文本完整性` 只判编码/控制字符/行尾族，判不到内容）。
@@ -1788,6 +1903,14 @@ DOMAIN_CLASS: dict[str, str] = {
     #    指标实现自检），并在临时副本上自证 3 红 1 绿 ⇒ 与「客户端插件形态」同语义，归 code。
     #    实测 ~1.6s（含自证），`--dev`/`--affect`/`--only` 覆盖，`--sec` 不跑。
     "看板指标库": "code",
+    # 🔴 2026-11-18 新增（第 84 域）：**研究工场域** —— 静态判据 + 一次 `cli.py --help` 子进程，
+    #    实测 ~1s；判的是"实现产物的形态与契约"（Runner 契约 / 场景口径 / 资产清单），
+    #    与「客户端插件形态」「看板指标库」同语义 ⇒ code 档（`--dev`/`--affect`/`--only` 覆盖）。
+    "研究工场域": "code",
+    # 🔴 2026-11-22 新增（第 86 域）：**策略库布局** —— 纯静态（扫目录 + 读 spec + 校验 sha，
+    #    26 个正式版约 1s）⇒ struct 档：`--sec`/`--dev`/`--affect` 都跑。
+    #    它判"仓库里的策略库结构合不合规"，与「策略死参数」同语义（结构棘轮），不是"跑策略"。
+    "策略库布局": "struct",
     # ── data（21）
     "数据层质检 T1~T10": "data", "待处理日全集": "data", "池库体检": "data", "加密域质检": "data", "加密重建对拍": "data",
     "加密事实层": "data",
@@ -1974,6 +2097,10 @@ SHARED_FILES = (
 # **不许写盘符字面量**（判据 = 门禁「跨盘一致性」D1 棘轮；2026-10-30 第一版就因此判红）。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from 路径 import FACT_ROOT as _FACT_ROOT, RAW_ROOT as _RAW_ROOT  # noqa: E402
+try:                                                            # 进程树收尾（2026-11-19 孤儿事故）
+    import 进程树 as _进程树                                     # noqa: E402
+except Exception:                                               # noqa: BLE001
+    _进程树 = None                  # 缺件不阻断门禁：退化成旧行为（只杀直接子进程）
 
 _F = _FACT_ROOT.as_posix()      # 事实层根（D:/A-data/fact）
 _D = _RAW_ROOT.as_posix()       # 原始层根（D:/A-data/raw）
@@ -1983,7 +2110,16 @@ DOMAIN_INPUTS: dict = {
     # ── code：源码树 / 契约文档
     # 🔴 2026-10-30：`日更机械.py` 此前**没有任何域登记输入面** ⇒ 改编排器（改 phase / 改步 /
     #    改窗口 / 改预算）不触发任何判据，`--affect` 直接 rc=4 拒绝。
-    "日更编排（自检）": ["scripts/v2/日更机械.py"],
+    # 🔴 2026-11-17（本次修，判据**变严**）：**`元数据/交易日历.csv` 此前没有任何域登记输入面** ——
+    #    改完日历跑 `--affect 元数据/交易日历.csv` 直接 rc=4 `没有任何域登记输入面（fail-closed，不猜）`
+    #    （实测原文）。可日历是**下游判据的外部锚**：`交易日历.DEFAULT_PATH` 就指向它，
+    #    下面这些域的载体脚本**真的读它**（2026-11-17 逐个 grep 实测，不是推的）：
+    #      · 数据层健康检查（`健康检查.py:141` `from 交易日历 import DEFAULT_PATH as CALENDAR`）
+    #      · 数据水位（九域）、原始层质检、期货域质检、东财域质检、ETF 域质检
+    #      · 日更编排（自检）/日更载体（`日更机械.py` 用日历算待跑日）
+    #    ⚠️ 登记输入面 **只让这些域在改日历后被跑到**，不改任何判据逻辑、不放宽任何阈值
+    #    （与 2026-11-05 仪表台/跨域 ledger 那两笔同形）。
+    "日更编排（自检）": ["scripts/v2/日更机械.py", "元数据/交易日历.csv"],
     # 🔴 2026-10-30：夜间任务搬回 DSH schedule 后，**口径正本落 `.agents/prompts/*.md`**，
     #    判据（日更自动化体检 ④c/④d）读它、`schedule.json` 只是载体 ⇒ 这两类输入必须能触发本域，
     #    否则"改了任务书/判据却不跑该域 = 静默不验"（实测：--affect 对它们直接 rc=4 拒绝）。
@@ -1992,11 +2128,38 @@ DOMAIN_INPUTS: dict = {
               #    ④c/④d/④e/④f 的判据说明也写在它里面），此前没登记输入面 ⇒ 改它之后
               #    `--affect .agents/docs/日更编排.md` 直接 fail-closed（rc=4），只能靠人记得手跑 `--only`。
               #    （实测：2026-11-04 幕僚化改造，改完任务书 + 该文档后 `--affect` 被拒。）
-              ".agents/docs/日更编排.md"],
+              ".agents/docs/日更编排.md",
+              # 🔴 2026-11-17：日历是「日更机械算待跑日」的外部锚（`日更机械.py:1271` 真读
+              #    `交易日历.…`，`DEFAULT_PATH` = 该 CSV）⇒ 改日历必须能触发本域。
+              "元数据/交易日历.csv"],
     # 🔴 2026-10-30：**技能库是「技能体检」的输入面**，载体（技能体检.py）推不出来 ⇒
     #    改技能后 `--affect .agents/skills/xxx/SKILL.md` 此前直接 rc=4（未登记），只能改用 `--sec`。
     #    登记后：改任何技能 ⇒ 命中「技能体检」域（外加 `--sec` 里的文本完整性/必驻层等仍要自己跑）。
     "技能体检": [".agents/skills"],
+    # 🔴 2026-11-18（新增域）：**研究工场域** —— 资产在 `apps\research_lab\`，口径正本在
+    #    `.agents\docs\研究工场.md`，判据脚本是 `质检\研究工场体检.py`。
+    #    不登记会怎样（实测原文）：`--affect .agents/docs/研究工场.md` ⇒
+    #    `1 条改动路径没有任何域登记输入面（fail-closed，不猜）` rc=4 ⇒ 资产化当晚就被挡住一次。
+    #    登记的是**输入面**：改资产代码 / 改正本 / 改判据脚本本身 ⇒ 三个都必须能触发本域
+    #    （改判据脚本尤其重要：它自己坏了没人验，就是"判据腐烂"的标准形态）。
+    "研究工场域": ["apps/research_lab", ".agents/docs/研究工场.md",
+                "scripts/v2/质检/研究工场体检.py", ".agents/skills/research-lab"],
+    # 🔴 2026-11-22（新增域）：**策略库布局** —— 判据扫 `apps/strategy/examples`（家族目录 + 声明），
+    #    规则实现在 `apps/strategy/layout.py`，口径正本在 `.agents/docs/策略研发方法论.md` §9。
+    #    登记输入面（不登记会让改策略库后 `--affect` 直接 rc=4 fail-closed）：
+    #      · 改任何策略文件 / 声明 / 家族目录 ⇒ 本域必须重跑（它是唯一看布局的判据）；
+    #      · 改 `layout.py`（规则本体）⇒ 更要跑（判据自己坏了没人验 = 判据腐烂）；
+    #      · 改正本文档 / 技能 ⇒ 文档与判据容易漂（本次就发现 strategy-dev 仍称独立仓）。
+    "策略库布局": ["apps/strategy/examples", "apps/strategy/layout.py",
+                "scripts/v2/质检/策略库布局.py", ".agents/docs/策略研发方法论.md",
+                ".agents/skills/strategy-dev"],
+    # 🔴 2026-11-18（新增域）：**分层体检** 判的是**整棵 `scripts/v2` 的结构**（新增 py 是否登记、
+    #    中文宽度写法是否增长、人读分支是否另算数据…）⇒ 任何 `scripts/v2/**` 改动都可能让它红。
+    #    不登记会怎样：改 `scripts/v2/质检/新判据.py` 后 `--affect` 只跑该文件自身登记的域，
+    #    本域不跑 ⇒ "刚加的文件没人拦"正是本域存在的理由（fail-open）。故登记整棵 `scripts/v2`。
+    #    ⚠️ 变严（多跑一个 0.4s 静态域），不放宽任何判据。索引/基线也是它的输入面。
+    "分层体检": ["scripts/v2", "scripts/v2/质检/README.md",
+              "scripts/v2/质检/分层体检基线.json"],
     # 🔴 2026-11-05（P1-3，老板批准「你自己提的那笔账」）：**仪表台插件此前没有任何域登记输入面** ——
     #    `apps/dsh_adata_console/**`（DSH 仪表台的 Host/Client 两个包）与
     #    `报告/仪表台/**`（画布：自定义图表/报告的投递目录）改完后 `--affect` 直接 fail-closed（rc=4）。
@@ -2022,7 +2185,13 @@ DOMAIN_INPUTS: dict = {
                 #    两份都是跨域总纲/配方，不归任何单一判据；但「文本完整性」真的逐字扫它们
                 #    （SCAN_EXT 含 .md：编码 / 控制字符 / 行尾族）⇒ 登记到本域，与
                 #    域演进与审查记录.md 同形。⚠️ 变严（多跑一个秒级静态域），不改任何判据。
-                ".agents/docs/投资系统总纲.md", ".agents/docs/高频任务配方.md"],
+                ".agents/docs/投资系统总纲.md", ".agents/docs/高频任务配方.md",
+                # 🔴 2026-11-16：`币安自定义指标语法.md`（币安网页端自定义指标的语法整理件，
+                #    看板指标搬运的参考正本）新建后 `--affect` 直接 rc=4（没有任何域登记输入面）。
+                #    它不归任何单一判据，但「文本完整性」真的逐字扫 `.agents/docs` 下的 md
+                #    （SCAN_EXT 含 `.md`：编码 / 控制字符 / 行尾族）⇒ 登记到本域，
+                #    与上面几份跨域 md 同形。⚠️ 变严（多跑一个秒级静态域），不改任何判据。
+                ".agents/docs/币安自定义指标语法.md"],
     "仓根洁净度": ["apps/dsh_adata_console"],
     "策略层测试": ["apps/strategy", "apps/strategy_rs/src", "crates"],
     # 🔴 2026-11-03（判据变严，Lead 授权）：**新增源码文件写死盘符在 `--affect` 档完全看不见** ——
@@ -2109,6 +2278,16 @@ DOMAIN_INPUTS: dict = {
                #    的对外解释面（`--check-doc` 逐字节比对它）⇒ 它变了必须重跑本域，否则"清单改了没人验"。
                ".agents/docs/CLI清单.md"],
     "CLI 注册表": ["scripts/v2/CLI注册表.py", "scripts/v2/沟通台账.py"],
+    # 🔴 2026-11-16（WAIT-20261115-07 取证）：**注册表是「谁读它谁就该被触发」
+    #    的数据面** —— 除上面两个域外，还有两个判据**直接读** `CLI注册表.py` 才下结论：
+    #      · 「跨域写登记」D3：`load_registry_entries()` 静态 AST 读注册表，判"自带 envelope 但
+    #        未登记 / machine=False 却带 envelope" ⇒ 改注册行会翻 D3 的结论；
+    #      · 「CLI 统一入口」：`adata help` 逐条遍历注册表（n == 分档求和 == 域求和 == 注册表条目），
+    #        注册表 `stability` 越界会让 help 在导入期崩（DEF-20261026-22 就是这么红的）。
+    #    此前两者只靠载体（跨域写登记.py / adata.py）触发 ⇒ 单改注册表不会重跑它们（"改了没人复核"）。
+    #    ⚠️ 这是**变严**（多跑两个秒级 struct 域），不改任何判据。
+    "跨域写登记": ["scripts/v2/CLI注册表.py"],
+    "CLI 统一入口": ["scripts/v2/CLI注册表.py"],
     "因子域": ["scripts/md_tools/src/alpha", "apps/strategy/examples"],
     "因子统计": ["scripts/md_tools/src/alpha"],
     "因子诊断": ["scripts/md_tools/src/alpha"],
@@ -2168,7 +2347,13 @@ DOMAIN_INPUTS: dict = {
     #    登记后：改台账本体 / 载体 / 两份人读正本 ⇒ 必跑「台账体检」。
     #    **只加输入面（变严），不改任何域的判据与档位**；对照面 = `--affect README.md` 由 rc=4 变 rc=0。
     "台账体检": ["scripts/v2/质检/台账体检.py", "scripts/v2/质检/事实台账.py",
-              ".agents/state/事实台账.json", "AGENTS.md", "README.md"],
+              ".agents/state/事实台账.json", "AGENTS.md", "README.md",
+              # 🔴 2026-11-18（研究工场资产化）：`.agents/README.md` 是**事实台账「技能数」的声明面**
+              #    （`facts.技能数.claims[].file` = 该文件，模式 `共 (\d+) 个技能`）。新增
+              #    `research-lab` 技能后它从 24 改 25，`--affect` 直接 fail-closed（rc=4，原文
+              #    「.agents/README.md 没有任何域登记输入面」）—— 与 2026-11-07 给 README/AGENTS
+              #    补登记同一类漏。**只加输入面，不改任何判据/档位**。
+              ".agents/README.md"],
     # 2026-11-07：`预设装配.json` 是「预设域」的新登记载体（源 yml 的 sha + 期望串）——
     # 改它等于动"装配是否已重载"的判据依据 ⇒ 必须重跑「预设域」（不登记 ⇒ `--affect` fail-closed）。
     "预设域": ["scripts/v2/质检/预设体检.py", "apps/dsh_modes_preset",
@@ -2209,10 +2394,18 @@ DOMAIN_INPUTS: dict = {
     "加密账本新鲜度": ["scripts/v2/质检/加密账本新鲜度.py", "scripts/v2/落地/加密事实层.py",
                      f"{_F}/crypto/_state"],
     "加密重建对拍": ["scripts/v2/落地/加密重建.py", f"{_E}/ducklake_crypto_v2"],
-    "原始层质检": ["scripts/v2/原始层*.py", _D],
+    # 🔴 2026-11-17：`原始层质检.py:870` 用日历算「该到哪天/缺哪些日」⇒ 改日历必须能触发本域。
+    "原始层质检": ["scripts/v2/原始层*.py", _D, "元数据/交易日历.csv"],
     # 🔴 2026-11-05：`公告规则.py` 是**共用规则源**（`公告日更.py` / `公告事件派生.py` /
     #    `公告质检.py` 三处 import）⇒ 与研报同一种病，一起补登记。
-    "公告域质检": ["scripts/v2/落地/公告*.py", "scripts/v2/公告规则.py", f"{_E}/ducklake_ann"],
+    # 🔴 2026-11-18（本次补登记，判据变严）：`.agents/docs/公告域.md` 是本域的**口径正本**
+    #    （A1~A8 判据逐条说明、A5「当日待派生」四条规则、派生链 `derive-0130/1830` 的
+    #    时点约定都写在这里）⇒ 改它却跑不到本域就是"改了判据口径没人验"。
+    #    实测原文（未登记前）：`--affect .agents/docs/公告域.md` ⇒
+    #    `1 条改动路径没有任何域登记输入面（fail-closed，不猜）` rc=4。
+    #    ⚠️ 只登记输入面，不改任何判据逻辑/阈值。
+    "公告域质检": ["scripts/v2/落地/公告*.py", "scripts/v2/公告规则.py", f"{_E}/ducklake_ann",
+                ".agents/docs/公告域.md"],
     # 🔴 2026-11-05（Lead 转来，研报单 DEF-20261103-08 挖出）：`研报规则.py` 是**共用规则源**
     #    （`研报日更.py` / `研报汇总.py` / `研报质检.py` 三处 import 同一份），此前**没登记**
     #    ⇒ 改规则源时 `--affect` 只命中 4 个域、**不含「研报域质检」** = 改了判据却没人验。
@@ -2220,15 +2413,23 @@ DOMAIN_INPUTS: dict = {
     #    判据：`--dry-run --affect scripts/v2/研报规则.py` 必须命中「研报域质检」。
     "研报域质检": ["scripts/v2/落地/研报*.py", "scripts/v2/研报规则.py", f"{_E}/ducklake_rep"],
     # 🔴 2026-11-05：`_futsrc.py`（期货取数助手，`期货日更.py`/`期货规则.py` 共用）此前没登记。
+    # 🔴 2026-11-17：`期货质检.py:51` 用日历判 F1~F9 的「该到哪天」⇒ 改日历必须能触发本域。
     "期货域质检": ["scripts/v2/落地/期货*.py", "scripts/v2/期货规则.py",
-               "scripts/v2/_futsrc.py", f"{_E}/ducklake_fut"],
-    "ETF 域质检": ["scripts/v2/落地/ETF*.py", f"{_F}/etf"],
-    "东财域质检": ["scripts/v2/落地/东财落地.py", f"{_E}/ducklake_fin"],
+               "scripts/v2/_futsrc.py", f"{_E}/ducklake_fut", "元数据/交易日历.csv"],
+    # 🔴 2026-11-17：`ETF质检.py:15` 读日历（ETF 年度事实层的期望日）⇒ 改日历必须能触发本域。
+    "ETF 域质检": ["scripts/v2/落地/ETF*.py", f"{_F}/etf", "元数据/交易日历.csv"],
+    # 🔴 2026-11-17：`东财质检.py:173` 读日历（东财域期望日）⇒ 改日历必须能触发本域。
+    "东财域质检": ["scripts/v2/落地/东财落地.py", f"{_E}/ducklake_fin", "元数据/交易日历.csv"],
     "池库体检": ["scripts/v2/落地/中证*.py", f"{_E}/ducklake_pools"],
+    # 🔴 2026-11-17：`健康检查.py:141` 是 `from 交易日历 import DEFAULT_PATH as CALENDAR` —— **真读该 CSV**：
+    #    它的「① 外部锚：一切水位判据的基准 = 交易日历换算出"今天该到哪天"」直接吃这份日历。
+    #    此前本域**根本没有 DOMAIN_INPUTS 键** ⇒ 改日历后 `--affect` 对该域不可见（fail-closed rc=4）。
+    "数据层健康检查": ["元数据/交易日历.csv"],
     # 2026-11-12：数据水位的输入面 = 判据脚本自身 + 挂载层 + 交易日历（改它们会改判据口径）
     # + ETF 年度事实层（唯一走 fact 而非 lake 的域）。不登记 ⇒ 改判据时 `--affect` 命中不到本域。
+    # 🔴 2026-11-17：补上**日历数据本身**（`数据水位.py:140` 真读；原先只登记了 `交易日历.py` 模块）。
     "数据水位（九域）": ["scripts/v2/质检/数据水位.py", "scripts/v2/lakedb.py",
-                   "scripts/v2/交易日历.py", f"{_F}/etf"],
+                   "scripts/v2/交易日历.py", f"{_F}/etf", "元数据/交易日历.csv"],
     "财务质检（PIT 事件表）": ["scripts/v2/落地/财务*.py", f"{_E}/ducklake_fin"],
     "财务可重建性": ["scripts/v2/落地/财务*.py", f"{_E}/ducklake_fin"],
     "业务层重建": ["scripts/v2/落地", f"{_E}/ducklake"],
@@ -2959,6 +3160,108 @@ def _self_test(verbose: bool = False) -> list:
         os.environ["ADATA_GATE_SUMMARY_DIR"] = _sd_old
     _shutil.rmtree(_sd, ignore_errors=True)
 
+    # ⑭ 失败域「完整内层 stdout」落盘（2026-11-19，Lead 立项）：
+    #   钉三件事 —— ① rc≠0 的域确实留了**全文**（不是末 15 行）；② 人读摘要给出路径；
+    #   ③ **反向控制**：全绿轮不产生任何 .log（别把目录堆满）。撤掉落盘逻辑 ⇒ ⑭ 必须红。
+    _dlg_old = os.environ.get("ADATA_GATE_SUMMARY_DIR")
+    _dlg = Path(_tempfile.mkdtemp(prefix="gate-dlog-"))
+    os.environ["ADATA_GATE_SUMMARY_DIR"] = str(_dlg)
+    _dlg_txt = "".join(f"行{i:04d} ⇒ 目标「judge#{i}」rc=1\n" for i in range(200))   # ≈ 6KB
+    _dlg_name = "判据自检（汇总）/带 空格"
+    _dlg_p = _persist_domain_log("20260101-000000-1", _dlg_name, _dlg_txt)
+    _dlg_ok = bool(_dlg_p) and _dlg_p.exists() and len(_dlg_p.read_text(encoding="utf-8")) > 500
+    _dlg_slug = _dlg_p.name if _dlg_p else ""
+    chk("⑭a 失败域全文落盘：`<结论目录>/<runId>/<域slug>.log` 存在且 >500 字符（不是末 15 行）",
+        _dlg_ok and bool(_dlg_p) and _dlg_p.parent.name == "20260101-000000-1"
+        and "/" not in _dlg_slug and " " not in _dlg_slug and _dlg_slug.endswith(".log"),
+        (_dlg_ok, _dlg_slug))
+    _old_out14 = sys.stdout
+
+    class _Cap:
+        encoding = "utf-8"
+
+        def __init__(self):
+            self.buf = []
+
+        def write(self, t):
+            self.buf.append(t)
+
+        def flush(self):
+            pass
+
+        def isatty(self):
+            return False
+
+    _cap14 = _Cap()
+    _dlg_out, _dlg_n0 = "", 0
+    try:
+        _FAIL_LOGS.clear()
+        _FAIL_LOGS[_dlg_name] = str(_dlg_p)
+        sys.stdout = _cap14
+        _print_human_summary([(_dlg_name, 1, 1.0, "夹具", "tail", False, False, "FAIL")],
+                             [(_dlg_name, 1, "traceback")], [], [],
+                             fast=False, fail_on_warn=False, tier="only")
+        _dlg_out = "".join(_cap14.buf)
+        _dlg_n0 = len(list(_dlg.glob("*/*.log")))          # 绿轮前的 .log 计数
+    finally:
+        sys.stdout = _old_out14
+    chk("⑭b 人读摘要给出落盘路径（`完整输出：<路径>` 且路径与文件一致）",
+        ("完整输出：" in _dlg_out) and (str(_dlg_p) in _dlg_out), _dlg_out[-160:])
+    _cap14b = _Cap()
+    _dlg_n1 = _dlg_n0
+    _dlg_green = ""
+    try:
+        _FAIL_LOGS.clear()
+        sys.stdout = _cap14b
+        _print_human_summary([("假绿域", 0, 0.4, "夹具", "PASS", False, False, "PASS")],
+                             [], [], [], fast=False, fail_on_warn=False, tier="only")
+        _dlg_green = "".join(_cap14b.buf)
+        _dlg_n1 = len(list(_dlg.glob("*/*.log")))
+    finally:
+        sys.stdout = _old_out14
+    chk("⑭c 反向控制：全绿轮不打路径行、也**不产生**任何 .log（.log 数不变）",
+        ("完整输出：" not in _dlg_green) and ("全部门禁通过" in _dlg_green) and _dlg_n1 == _dlg_n0,
+        (_dlg_n0, _dlg_n1, _dlg_green[-80:]))
+    # ⑭d/⑭e 复用域（`--reuse-today`）的 `log_path` 语义（2026-11-19，Lead 定）：
+    #   复用域本轮**没有**内层输出 ⇒ 只能指"它上一次真跑"的那份；取不到 ⇒ None + 人读写
+    #   「复用，无本轮输出」。**绝不新造空文件**（空文件看起来像"跑过且没输出"，比缺更糟）。
+    _rrid = "20260101-000000-9"
+    _rname = "复用域A"
+    _rp = _dlg / _rrid / f"{_domain_slug(_rname)}.log"
+    _rp.parent.mkdir(parents=True, exist_ok=True)
+    _rp.write_text("复用域A 上一次的输出\n", encoding="utf-8")
+    _n_before14 = len(list(_dlg.rglob("*.log")))
+    _got_hit = _reuse_log_path(_rrid, _rname)
+    _got_miss = _reuse_log_path("19990101-000000-0", _rname)
+    _n_after14 = len(list(_dlg.rglob("*.log")))
+    chk("⑭d 复用域 log_path：有 ⇒ 指向真实文件；无 ⇒ None（**且不新造任何文件/目录**）",
+        _got_hit == str(_rp) and _rp.is_file() and _got_miss is None
+        and _n_after14 == _n_before14 and not (_dlg / "19990101-000000-0").exists(),
+        (_got_hit, _got_miss, _n_before14, _n_after14))
+    _cap14c = _Cap()
+    _rout = ""
+    try:
+        _FAIL_LOGS.clear()
+        _REUSED_NO_LOG.clear()
+        _REUSED_NO_LOG.add(_rname)
+        sys.stdout = _cap14c
+        _print_human_summary([(_rname, 1, 9.9, f"复用 {_rrid}", "tail", False, False, "FAIL")],
+                             [(_rname, 1, f"复用 {_rrid}：FAIL")], [], [],
+                             fast=False, fail_on_warn=False, tier="only")
+        _rout = "".join(_cap14c.buf)
+    finally:
+        sys.stdout = _old_out14
+    chk("⑭e 复用域拿不到上一次日志 ⇒ 人读写「复用，无本轮输出」（不打路径行、也不编路径）",
+        ("复用，无本轮输出" in _rout) and ("完整输出：" not in _rout), _rout[-140:])
+
+    _FAIL_LOGS.clear()
+    _REUSED_NO_LOG.clear()
+    if _dlg_old is None:
+        os.environ.pop("ADATA_GATE_SUMMARY_DIR", None)
+    else:
+        os.environ["ADATA_GATE_SUMMARY_DIR"] = _dlg_old
+    _shutil.rmtree(_dlg, ignore_errors=True)
+
     if verbose:
         print(f"【门禁 判据自证】{total[0]} 例，失败 {len(fails)} 例")
     return fails
@@ -3624,6 +3927,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    # 🔴 2026-11-19（原始层质检孤儿事故）：把自己放进 Job Object（KILL_ON_JOB_CLOSE）——
+    # 门禁被任何方式打死时，内核连带收掉在跑的域子进程与孙辈；**正常退出**由 atexit 先摘旗标，
+    # 故意 fire-and-forget 的后台件（如落地脚本拉起的 `backup auto`）照旧存活，语义不变。
+    if _进程树 is not None:
+        _进程树.self_guard("门禁")
     ap = _build_parser()
     try:
         a = ap.parse_args()
@@ -3906,6 +4214,8 @@ def main() -> int:
 
     rows, warned, failed = [], [], []
     partial: list = []
+    _FAIL_LOGS.clear()             # 2026-11-19：失败域日志索引按轮清空（视图只反映本轮）
+    _REUSED_NO_LOG.clear()         # 同上：复用域的"无日志"标记也按轮清空
     _n_total = len(picked)
     for _i, (name, argv, cwd, why) in enumerate(picked, 1):
         t0 = time.time()
@@ -3932,7 +4242,13 @@ def main() -> int:
         _fo, _fe = tempfile.TemporaryFile(), tempfile.TemporaryFile()
         try:
             try:
-                r = subprocess.run([PY] + argv, stdout=_fo, stderr=_fe, cwd=cwd, timeout=a.timeout,
+                # 🔴 2026-11-19（原始层质检孤儿事故）：`subprocess.run` 换成 `进程树.run` ——
+                # 语义逐字相同（超时仍抛 `TimeoutExpired` ⇒ 下面照旧 rc=124），唯一区别是超时时
+                # **先 `taskkill /F /T` 收子树、再杀父**。旧写法只杀直接子进程，孙辈（域脚本
+                # fire-and-forget 拉起的 `backup auto` 等）会带着管道句柄活下来（同一夜实测：
+                # 4 个 1800s 超时的 `原始层质检.py` 里有活到 07:41、烧了 113,572 CPU 秒的）。
+                _run = _进程树.run if _进程树 is not None else subprocess.run
+                r = _run([PY] + argv, stdout=_fo, stderr=_fe, cwd=cwd, timeout=a.timeout,
                                    # 子进程也钉 UTF-8（2026-10-02 交付评估）：`tests/run_all.py`
                                    # 汇总行同样打印 `✓`，默认 GBK 下会崩 ⇒ 本域**假红**
                                    # （实测门禁同款调用 rc=1 + UnicodeEncodeError，而套件本身全绿）。
@@ -3967,6 +4283,12 @@ def main() -> int:
         _tag = "ok" if rc == 0 else ("partial" if rc == RC_PARTIAL else "fail")
         print(_progress_line(_i, _n_total, name, _tag, el), flush=True)
         rows.append((name, rc, round(el, 1), why, tail[0][:90], has_warn, has_skip, concl[:160]))
+        # 🔴 2026-11-19：失败域**完整内层 stdout** 落盘（见 `_persist_domain_log` 的注释）。
+        #    只在 rc≠0 时写 ⇒ 全绿轮一个文件都不产生；写不下去就跳过，**不动 rc、不动任何判据**。
+        if rc != 0:
+            _lp = _persist_domain_log(_current_run_id(), name, out_all)
+            if _lp is not None:
+                _FAIL_LOGS[name] = str(_lp)
         # 统一日志：逐域一条结构化事件（谁跑多久、rc 几、WARN/SKIP 判读、尾行）
         # —— 人读表已由 tee 收进日志，这条让它能被 日志.py stats/grep 按域直接筛（域级耗时对比）
         # quiet=True：人读表已由 tee 收进日志，这条只为机器侧按域筛（别污染门禁的人读表格）
@@ -4011,6 +4333,13 @@ def main() -> int:
             _sec = _reuse_rec["secs"].get(_n)
             rows.append((_n, _rc, float(_sec or 0.0), f"复用 {_reuse_rid}",
                          (_cd[:90] or "（复用该轮结论）"), _hw, _hs, _cd[:160]))
+            # 2026-11-19（Lead）：复用域**本轮没有内层输出** ⇒ 只指"上一次真跑"的那份日志；
+            # 取不到就登记到 `_REUSED_NO_LOG`（人读写「复用，无本轮输出」），**绝不新造空文件**。
+            _rlp = _reuse_log_path(_reuse_rid, _n)
+            if _rlp:
+                _FAIL_LOGS[_n] = _rlp
+            elif _rc != 0:
+                _REUSED_NO_LOG.add(_n)
             if _rc == RC_PARTIAL:
                 partial.append((_n, _rc, f"复用 {_reuse_rid}：{_cd}"))
             elif _rc != 0:
@@ -4037,6 +4366,12 @@ def main() -> int:
                                         "warn": hw, "skip": hs}
                                        for n, rc, s, w, t, hw, hs, cd in rows],
                              "failed": [n for n, _, _ in failed],
+                             # 2026-11-19（Lead）：失败域的**完整内层 stdout** 落盘路径
+                             # （`_state/门禁/<runId>/<域slug>.log`；未写成 ⇒ log_path 为 None）。
+                             # 只增字段，不动 `failed` 原有形态（下游按名字取用不受影响）。
+                             "failed_domains": [{"name": n, "rc": rc,
+                                                 "log_path": _FAIL_LOGS.get(n)}
+                                                for n, rc, _ in failed],
                              # 2026-10-27（DEF-20261026-23 ②）：rc=4「未跑完」单列
                              "partial": [n for n, _, _ in partial],
                              "warned": warned,

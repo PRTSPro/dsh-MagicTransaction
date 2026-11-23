@@ -63,7 +63,9 @@ from 交易日历 import load_calendar_or_exit               # noqa: E402
 
 ROOT = Path(r"E:\A-data")
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # 同目录（`_写后核对`）
 from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
+from _写后核对 import WriteVerifyError, parquet_replace_verified        # noqa: E402
 try:                                                     # 原始层（P0-2，2026-10-18）
     from 原始层 import write as _RAW_WRITE, DOMAINS as _RAW_DOMAINS
     _RAW_OK = "xdxr" in _RAW_DOMAINS
@@ -688,7 +690,15 @@ def mode_extend(重算自: str | None = None):
     # 那是**写错的数**，会一路污染后复权价与回测会计层；而事件表是**纯并集**（只会少、不会错），
     # 所以两者的处置不同：事件表照写（让缺口自愈），因子表**整轮不写**、rc=1、下轮重跑（幂等）。
     # 台账点名在下面统一落（失败标的 + 事件表覆盖），"少写的那天"从此有据可查。
-    events_info = _write_events(ev_rows) if ev_rows else {"rows": 0, "years": 0, "max_date": None}
+    # 事件表也是"写盘"，同样要读回（DEF-20261110-92 E-022）：footer 行数对不上 ⇒ 当场拒绝，
+    # 不往下写因子表（fail-closed；否则头注里"纯并集不会写错"这句就只是口号）。
+    try:
+        events_info = (_write_events(ev_rows) if ev_rows
+                       else {"rows": 0, "years": 0, "max_date": None})
+    except WriteVerifyError as e:
+        log(f"rejected: 事件明细表写后读回不符 —— {e}")
+        _ledger_write(st, rc=1, extra={"phase": "events_write_verify_failed", "error": str(e)})
+        return 1
     _write_factor, _rc = _verdict_for_run(failed=len(fails), missing_pc=len(missing_pc))
     if not _write_factor:
         log(f"rejected: 取数失败 {len(fails)} 只（已二次重取）⇒ **本轮不写因子表**，"
@@ -710,7 +720,21 @@ def mode_extend(重算自: str | None = None):
         subset=["ts_code", "trade_date"], keep="last")
     df.sort_values(["ts_code", "trade_date"]).to_parquet(tmp, index=False)
     os.replace(tmp, out)
-    log(f"落地 {len(work_days)} 日 × {len(codes)} 只(除权跳变 {n_jump} 次)→ {out.name}")
+    # 🔴 写后读回（DEF-20261110-92 E-022）：`os.replace` 成功只证明"换名成功"，**不证明 parquet
+    #    里真有 len(df) 行** —— 上游 concat/去重/写盘任一步静默少一行，原写法照旧打"落地成功"、
+    #    台账照绿，缺口要等下游回测会计层对不上才被发现。这里读 footer（不读全量）对账；
+    #    不符即抛 ⇒ 记 rc=1 台账 + **本轮不跑 notify_backup/不写成功账**（fail-closed）。
+    #    期望口径 = merge 后的 `len(df)`（旧行 ∪ 本次，按 ts_code+trade_date 去重 keep=last）。
+    try:
+        n_back = parquet_replace_verified(
+            out, expect=len(df), columns=["ts_code", "trade_date", "adj_factor"],
+            label=f"复权因子xdxr {out.name}")
+    except WriteVerifyError as e:
+        log(f"rejected: 因子分片写后读回不符 —— {e}")
+        _ledger_write(st, rc=1, extra={"phase": "factor_write_verify_failed", "error": str(e)})
+        return 1
+    log(f"落地 {len(work_days)} 日 × {len(codes)} 只(除权跳变 {n_jump} 次)→ {out.name}"
+        f"：写后读回 {n_back:,} 行（= 期望）")
     log(f"  事件明细表同批并集 {events_info['rows']:,} 条 / 覆盖至 {events_info['max_date']}"
         f"（{events_info['years']} 个年份分片）")
     # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
@@ -757,9 +781,15 @@ def _write_events(rows, *, out_dir: Path | None = None) -> dict:
         g = g.sort_values(["ex_date", "ts_code"])
         g.to_parquet(tmp, index=False)
         os.replace(tmp, out)
-        per_year[str(ym)] = int(len(g))
+        # 🔴 写后读回（DEF-20261110-92 E-022）：`per_year` 记的必须是**文件里真有几条**
+        #    （footer `num_rows`），不是入参 `len(g)` —— 前者才能发现"少写/写截断"。
+        #    事件表是纯并集写（只多不错），少写不会产生空洞 ⇒ 只能靠这里的计数暴露。
+        n_back = parquet_replace_verified(
+            out, expect=len(g), columns=EV_COLUMNS,
+            label=f"复权因子xdxr 事件表 {out.name}")
+        per_year[str(ym)] = int(n_back)
         n_year += 1
-        log(f"  {out.name}: {len(g):,} 条")
+        log(f"  {out.name}: {n_back:,} 条（写后读回）")
     return {"rows": int(len(df)), "years": n_year, "max_date": str(df["ex_date"].max()),
             "codes": int(df["ts_code"].nunique()),
             "div": int((df["div_per_share"] > 0).sum()),

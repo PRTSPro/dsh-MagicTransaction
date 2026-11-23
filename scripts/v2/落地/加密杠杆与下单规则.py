@@ -101,9 +101,97 @@ def _fetch_json(cl: "CS.HttpClient", url: str, tag: str, *, refresh: bool) -> di
     p = _cache_path(tag)
     if p.exists() and not refresh:
         return json.loads(p.read_text(encoding="utf-8"))
-    js = cl.get_json(url, None, label=tag)
+    # 🔴 必须带 `raw_key`（= 缓存项名）：不带就回落到 URL 末段（`exchangeInfo` / `brackets`），
+    #    同一端点的多标的/多周期会**互相覆盖**到同一个原始层文件里（`_cryptosrc.py:806` 的
+    #    `key_fallback` 计数会 +1）。2026-11-19 b0c 首跑就吃了这两条 ⚠️ —— 属**真缺陷**
+    #    （原始层字节被覆盖 ⇒ 事后无法按 (标的,周期) 复原），不是噪声。
+    with CS._raw_scope(cl, tag):
+        js = cl.get_json(url, None, label=tag)
     p.write_text(json.dumps(js, ensure_ascii=False), encoding="utf-8")
     return js
+
+
+def shrink_evidence(symbols: list[str]) -> dict[str, dict]:
+    """给"被移除的符号"取证：`symbol_meta` 的 status/delivery_date + 各档末根 bar 日。
+
+    只读挂 `ducklake_crypto_v2`；**取不到就返回 {}**（`judge_shrink` 会把"无证据"当**活着**
+    ⇒ 拒绝收缩，fail-closed —— 宁可让人看一眼，也不许在库不可用时静默砍覆盖）。
+    """
+    out: dict[str, dict] = {}
+    if not symbols:
+        return out
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # scripts\v2
+        import duckdb                                        # noqa: PLC0415
+        from lakedb import lake_attach                        # noqa: PLC0415
+        con = duckdb.connect()
+        try:
+            lake_attach(con, "crypto", ro=True, use=True)
+            _in = ", ".join("?" for _ in symbols)
+            rows = con.execute(
+                f"SELECT symbol, status, CAST(delivery_date AS DATE) FROM symbol_meta"
+                f" WHERE symbol IN ({_in})", symbols).fetchall()
+            status = {r[0]: (r[1], r[2]) for r in rows}
+            bars = dict(con.execute(
+                f"SELECT symbol, max(CAST(ts AS DATE)) FROM kline WHERE symbol IN ({_in})"
+                f" GROUP BY 1", symbols).fetchall())
+        finally:
+            con.close()
+        for s in symbols:
+            st, dd = status.get(s, (None, None))
+            out[s] = {"status": st, "delivery_date": str(dd) if dd else None,
+                      "last_bar": str(bars.get(s)) if bars.get(s) else None}
+    except Exception as exc:                                 # noqa: BLE001
+        print(f"  ⚠️ 收缩取证失败（{type(exc).__name__}: {exc}）⇒ 按【无证据】处理，将拒绝收缩",
+              file=sys.stderr)
+        return {}
+    return out
+
+
+def judge_shrink(old: set[str], new: set[str], allow: bool,
+                 evidence: dict[str, dict], *, today: str | None = None,
+                 alive_days: int = 7) -> tuple[bool, str, list[str]]:
+    """覆盖收缩裁决（纯函数）：`(ok, why, 被移除清单)`。
+
+    · 没缩 ⇒ `(True, "", [])`。
+    · 缩了但**没给 `--allow-shrink`** ⇒ 拒（老行为不变）。
+    · 给了 `--allow-shrink`：逐个看证据 —— `status != TRADING` 或末根 bar 早于 `alive_days` 天
+      ⇒ 认定为**已退市**，放行；任一符号仍 `TRADING` 且末日 bar 在 `alive_days` 天内
+      ⇒ 判成**取数 bug**（不是退市），依然拒。**无证据**的符号一律当活着 ⇒ 拒（fail-closed）。
+    """
+    lost = sorted(set(old) - set(new))
+    if not lost:
+        return True, "", []
+    if not allow:
+        return (False,
+                f"少了 {len(lost)} 个符号（{lost[:10]}{'…' if len(lost) > 10 else ''}）"
+                f"—— 覆盖不许静默缩小；确认要缩就加 --allow-shrink", lost)
+    _t = today
+    if _t is None:
+        _t = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    _tday = datetime.strptime(_t, "%Y-%m-%d").date()
+    alive: list[str] = []
+    for s in lost:
+        ev = evidence.get(s)
+        if not ev:                                           # 无证据 ⇒ 当活着
+            alive.append(f"{s}（无证据）")
+            continue
+        lb = ev.get("last_bar")
+        _old_bar = True
+        if lb:
+            try:
+                _old_bar = (datetime.strptime(str(lb), "%Y-%m-%d").date()
+                            - _tday).days < -alive_days
+            except ValueError:
+                _old_bar = False
+        if ev.get("status") == "TRADING" and not _old_bar:
+            alive.append(f"{s}（status=TRADING 且末根 bar={lb}）")
+    if alive:
+        return (False,
+                f"给的 --allow-shrink 被拒：{len(alive)} 个符号看起来**还在交易**"
+                f"（{'、'.join(alive[:5])}{'…' if len(alive) > 5 else ''}）"
+                f" ⇒ 这是取数 bug 不是退市，先查取数", lost)
+    return True, f"允许收缩 {len(lost)} 个（证据：均已退市/停更 > {alive_days} 天）", lost
 
 
 # ---------------------------------------------------------------- 纯函数（可自证）
@@ -436,6 +524,37 @@ def self_test() -> int:
     rep = cross_check_mmr(b, Path(r"E:\A-data\_no_such_mmr.json"))
     check("skipped" in rep, "mmr 缺失应给 skipped 而不是抛错")
 
+    # ⑦ 覆盖收缩裁决（DEF-20261118-14）：四种分支全钉死，负例化身在注释里
+    _old = {"AAAUSDT", "BBBUSDT", "VELODROMEUSDT"}
+    _new = {"AAAUSDT", "BBBUSDT"}
+    # ⑦-1 没缩 ⇒ 放行
+    check(judge_shrink({"A"}, {"A"}, False, {})[0] is True, "⑦-1 没缩就该放行")
+    # ⑦-2 缩了但没给 --allow-shrink ⇒ 拒（老行为不变；把 allow 改成 True 就红）
+    _ok7, _why7, _lost7 = judge_shrink(_old, _new, False, {})
+    check(_ok7 is False and _lost7 == ["VELODROMEUSDT"], "⑦-2 未授权收缩必须拒")
+    # ⑦-3 给了 --allow-shrink + 证据显示真退市（SETTLING，末根 bar 22 天前）⇒ 放行
+    _ev7 = {"VELODROMEUSDT": {"status": "SETTLING", "delivery_date": "2026-10-28",
+                              "last_bar": "2026-10-27"}}
+    check(judge_shrink(_old, _new, True, _ev7, today="2026-11-19")[0] is True,
+          "⑦-3 真退市应放行（negative：把 status 改成 TRADING 就必红）")
+    # ⑦-4 给了 --allow-shrink 但符号还在交易 / 无证据 ⇒ 一律拒（取数 bug，不是退市）
+    _ev7b = {"VELODROMEUSDT": {"status": "TRADING", "delivery_date": None,
+                               "last_bar": "2026-11-18"}}
+    _ok7b, _why7b, _ = judge_shrink(_old, _new, True, _ev7b, today="2026-11-19")
+    check(_ok7b is False and "取数 bug" in _why7b, "⑦-4 仍在交易的符号不许被 --allow-shrink 放过")
+    check(judge_shrink(_old, _new, True, {}, today="2026-11-19")[0] is False,
+          "⑦-5 无证据必须 fail-closed（当活着）")
+    # ⑦-6 接线钉：`--allow-shrink` 放行时**必须打印被移除清单 + 落 shrink_log**
+    #     （Lead 2026-11-19 要求"不许静默缩"；负例化身 = 删掉打印或删掉日志写入 ⇒ 本断言红）
+    import inspect as _insp7                                   # noqa: PLC0415
+    _mn_src = _insp7.getsource(main)
+    check("--allow-shrink 已确认" in _mn_src and "shrink_log" in _mn_src,
+          "⑦-6 收缩放行必须打印清单并落 shrink_log")
+    check("judge_shrink(" in _mn_src, "⑦-7 覆盖判据必须走 judge_shrink（别再内联一套）")
+    # ⑦-8 raw_key 接线钉：`_fetch_json` 必须带 `_raw_scope`（否则原始层按 URL 末段互相覆盖）
+    _fj_src = _insp7.getsource(_fetch_json)
+    check("_raw_scope" in _fj_src, "⑦-8 _fetch_json 必须带 raw_key（_raw_scope）")
+
     # ⑦ 产物契约反向自检：不存在的产物必须报问题（防止"没产物也说通过"）
     bad_out = verify_outputs()
     check(isinstance(bad_out, list), "verify_outputs 必须返回列表")
@@ -488,13 +607,37 @@ def main(argv: list[str]) -> int:
         meta["filtered_to"] = sorted(only)
 
     # 覆盖只增不减（除非显式 --allow-shrink）：静默掉符号 = 静默把校验关掉
-    if OUT_BRACKETS.exists() and not a.allow_shrink and not only:
-        old = json.loads(OUT_BRACKETS.read_text(encoding="utf-8")).get("symbols") or {}
-        lost = sorted(set(old) - set(brk_obj["symbols"]))
-        if lost:
-            print(f"✗ 本轮杠杆档位少了 {len(lost)} 个符号（{lost[:10]}…）—— "
-                  f"覆盖不许静默缩小；确认要缩就加 --allow-shrink", file=sys.stderr)
+    # 2026-11-19（DEF-20261118-14）：`--allow-shrink` 不再是"关掉判据"，而是"**附证据的收缩**"——
+    # 被移除的符号必须逐个给出 status/末根 bar，且仍 TRADING 的一律拒（那是取数 bug 不是退市）。
+    _old_syms: set[str] = set()
+    if OUT_BRACKETS.exists() and not only:
+        _old_syms = set(json.loads(OUT_BRACKETS.read_text(encoding="utf-8")).get("symbols") or {})
+    if _old_syms:
+        _lost = sorted(_old_syms - set(brk_obj["symbols"]))
+        _ev = shrink_evidence(_lost) if _lost else {}
+        _ok_sh, _why_sh, _ = judge_shrink(_old_syms, set(brk_obj["symbols"]),
+                                          a.allow_shrink, _ev)
+        if not _ok_sh:
+            print(f"✗ {CMD}：{_why_sh}", file=sys.stderr)
             return 1
+        if _lost:
+            print(f"⚠️ 本轮覆盖缩小 {len(_lost)} 个符号（--allow-shrink 已确认，逐个附证据）：")
+            for _s in _lost:
+                _e = _ev.get(_s) or {}
+                print(f"  - {_s}：status={_e.get('status')}"
+                      f" delivery_date={_e.get('delivery_date')}"
+                      f" 末根 bar={_e.get('last_bar')}")
+            _logp = _cache_path("shrink_log")
+            _hist = []
+            if _logp.exists():
+                try:
+                    _hist = json.loads(_logp.read_text(encoding="utf-8"))
+                except ValueError:
+                    _hist = []
+            _hist.append({"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          "removed": _lost, "evidence": _ev, "why": _why_sh})
+            _logp.write_text(json.dumps(_hist, ensure_ascii=False, indent=1), encoding="utf-8")
+            print(f"  （已记入 {_logp.name}：{_why_sh}）")
 
     print(json.dumps({
         "universe": meta["n_symbols_universe"],

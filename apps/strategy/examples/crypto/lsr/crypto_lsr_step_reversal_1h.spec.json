@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_lsr_step_reversal_1h",
+    "status": "registered",
+    "date": "2026-11-20",
+    "code_sha256": "176003c77bc7462606ea52a0ebac7978788620e460c801a66bd9e471f31ca437",
+    "note": "LSR 阶梯反转族正式注册版（1h）；同族 crypto_lsr_step_wide_stop_1h 是宽止损+停手期变体、crypto_lsr_hyst_pnl_exit_1h 是多空非对称+盈亏切换出场变体 [2026-11-22 策略 review 首轮曾归档；当日 12:20 老板令拉回保留] 详见 `lsr/crypto_lsr_step_reversal_1h.REVIEW.md`。 2026-11-22 第二次处置：老板当日决定拉回策略库保留（「这几个我准备后续改造迭代」）⇒ status 恢复 registered。待改造点：① 运行期不自包含（信号来自外部 `_state/LSR信号/signal_*.parquet`）② 逻辑参数全在 `_export_signals.py`、引擎侧不可调参 ③ 无 NOTES、零同版 run。改造完成后按方法论 §9.5 重新出三线读数。"
+  },
+  "logic": "杠杆拥挤度的均值回复：永续账户数多空比处在一年的极高/极低滚动分位时，说明一侧杠杆资金已挤到极限——多头极端拥挤时，后续的强制减仓与多杀多会把价格打回去，故在分位 ≥0.90 做空、≤0.10 做多，赚的是杠杆清算与踩踏的回归，不是趋势延续。超额来自「拥挤一侧被迫平仓」的机械抛压，因此它在急涨急跌后的震荡修复里最强；在单边趋势市（人群持续挤在同一侧、分位长期停在高位）会反复被止损，2025-26 牛市窗口的单变量 alpha 已退化（t≈1.81 未过 95%）。",
+  "entry": [
+    "信号不由本文件计算：`signals()` 只读外部预计算表 `read_parquet('{signal_path}')` 的 `ts_code/time/signal` 三列（信号由 `工作区/研究工场_多币赛道_20261119/_export_signals.py` 离线生成）",
+    "信号发生器规则：账户数多空比 `$lsr_pct`（720 根 1h 滚动分位）≥ 0.90 ⇒ 开空、信号 −0.75；≤ 0.10 ⇒ 开多、信号 +0.75；中间区间维持原方向",
+    "引擎只认边沿：`sig <> 0 AND (prev IS NULL OR prev = 0 OR sign(sig) <> sign(prev))`，`prev = lag(sig)` 按 `ts_code` 分区、`time` 排序 ⇒ 同一方向的持续信号不会反复开仓",
+    "标的固定 10 币（CONFIG.universe）：BTC/ETH/SOL/BNB/XRP/DOGE/ADA/LINK/NEAR/ZEC 的 USDT 永续，等权 `weight`（默认 0.075）",
+    "每标的在 `min(time)` 发一行 0 仓做初始化，避免起点前无持仓状态"
+  ],
+  "exit": [
+    "信号侧平仓：持仓满 6 根 1h 后，空头分位回落到 ≤0.55、多头分位回升到 ≥0.45 ⇒ 信号归 0 平仓（`sig = 0 AND prev <> 0` ⇒ 引擎收到平仓边沿）",
+    "止损：3.5 × ATR14 逆向触发（止损价在信号生成脚本内算，引擎只接收最终 signal，故本文件的 `manage()` 不参与止损）",
+    "硬性时间上限：单笔最长持有 72 根 1h，超时强制平仓",
+    "引擎侧出场边沿：`sig = 0 AND prev <> 0` ⇒ 发 0 仓；两方向互换（sign 变化）⇒ 先平后开，由边沿规则一次性表达"
+  ],
+  "params": {
+    "weight": {
+      "type": "float",
+      "default": 0.075,
+      "desc": "单标的仓位权重（占权益比例），真实名义 = weight × leverage。0.075 是研究层标定值（10 币等权、总敞口约 75%）；放大它等比例放大收益与回撤，不改变夏普；已知边界：与 leverage 相乘后的总名义不得超过账户可用保证金能承受的维持保证金要求"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "交易所杠杆倍数（币安 `POST /fapi/v1/leverage` 语义，必须为正整数，1.0 表示 1x）。它只放大盈亏、不产生 alpha，且会按名义额同比放大资金费与手续费、压缩强平距离；研究期口径一律 1x，调高前须按滚动 MDD 反算强平价"
+    },
+    "signal_path": {
+      "type": "str",
+      "default": "",
+      "desc": "外部预计算信号表（parquet）路径，默认空串。空 ⇒ `signals()` 直接 `raise ValueError('bad_args: params.signal_path 未提供')`（fail-closed，不会静默跑成空仓）；默认研究口径指向 `E:/A-data/_state/LSR信号/signal_lsr_step_reversal.parquet`，调用方须用 `--params '{\"signal_path\": \"<路径>\"}'` 注入。🔴 换信号文件 = 换策略输入（分位阈值/持有根数/ATR 倍数全在生成脚本里），必须与 signals 同源生成，不能与其它变体的 parquet 混用"
+    }
+  },
+  "data": [
+    "信号来源（硬依赖）：`E:/A-data/_state/LSR信号/signal_lsr_step_reversal.parquet` —— 外部预计算文件，由 `工作区/研究工场_多币赛道_20261119/_export_signals.py` 生成，列 `ts_code/time/signal`。删掉或改名则策略无法运行（`signal_path` 缺失即 bad_args）",
+    "底层因子数据：`ducklake_crypto_v2` 的 `long_short`（账户数多空比，720 根 1h 滚动分位）与 K 线（ATR14）；本策略文件不直接查库，只读 parquet",
+    "K 线时间轴与撮合：`bars: \"crypto:1h\"`（60min，UTC naive），`warmup_bars: 0`（REQUIRES 无因子字段需求）",
+    "资金费：`funding: \"live\"` —— 按回测期真实资金费入账，非估算",
+    "标的集：CONFIG.universe 10 币显式清单（含 NEAR/ZEC 等中小市值，流动性差异大）",
+    "窗口：`period: [\"20220101\", \"20261118\"]`，1h 频率"
+  ],
+  "risk": {
+    "止损": "3.5 × ATR14 逆向（在信号生成脚本内实现；本文件 `manage()` 不参与）",
+    "杠杆": "leverage 默认 1.0，必须是正整数；研究期一律 1x 评 alpha",
+    "资金费": "`funding: \"live\"` 按真实资金费入账",
+    "已知脆弱点": "外部 parquet 是唯一输入；maker 费率不可指望（盈亏平衡穿透成本≈6bp，实测区间 22%~38%），按 taker 成本评估"
+  },
+  "monitor": {
+    "预期持有": "6~72 根 1h（0.25~3 天），止损或分位回归即提前出场",
+    "预期成交": "11,480 腿 / 全窗（研究层 n=5,792 笔），拒单 0",
+    "关键告警": "① `signal_path` 未提供或文件缺失 ⇒ bad_args 直接不启动；② 分位长期停在高位（单边趋势市）⇒ 连续止损；③ 胜率约 32.8% 属正常形态（靠盈亏比与危机 alpha），不要把低胜率误判为故障"
+  },
+  "notes": "引擎读数（run `报告/回测/lsr_step_reversal_1h/20261120_074328_...`）：总收益 28.34% / MDD −17.86% / 夏普 1.254 / 11,480 腿 / 胜率 32.79% / 拒单 0；beta 中性 alpha 对 10 币等权 +48.05%(t=3.43)，2025-26 子窗 +34.14%(t=1.81)。研究层：年化 41.64% / MDD −15.86% / 夏普 1.59 / n=5,792。已知：危机 alpha 而非牛市 alpha；2026 年单变量信号归零；未启用高波动减半仓闸门。"
+}

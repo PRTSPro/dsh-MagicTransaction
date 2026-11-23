@@ -1,0 +1,344 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_panic_rev_1m_2layer",
+    "status": "registered",
+    "date": "2026-10-25",
+    "code_sha256": "57f8f6eba9afac20131d9a3f7389ae1905b4764c2cb2100210ad357ceffcf991",
+    "note": "1m 恐慌反转两层版（NOTES 2026-10-25 定稿）：与 5m 两层版同池同层账，但事件判定/入场/出场全部按 1 分钟尺度重写（可配确认、长窗跌幅、逐层 cap）。⚠️ 文件头自评『不合格、不注册』与 NOTES 的『三线达标』读数是矛盾的，尚未仲裁 —— 详见回传。 2026-11-22 review：保留待仲裁。唯一 run 仅 179 天（1.8440/8.73%/alpha 33.41% t=1.26、对 BTC 超额 −37.46pp）；文件自评 +31.66%/0.566/−71.28% 与 NOTES +108.81%/1.677/−9.63% 结论相反；trail 因 arm=0 不生效、`lev 2.205` 非整数、元数据绝对路径。"
+  },
+  "logic": "1 分钟尺度的恐慌反转：把 1m 上的急跌（默认 5 分钟跌 1.5%）+ 跌破布林下轨识别为清算级联造成的瞬时流动性折价，次根开盘做多，赚 15 分钟量级的回补 —— 这个窗口 5m 粒度看不见（事件后 15 分钟的中位反弹只有 1m 才量得出来）。两层账：6 主流币权重 0.882 配 2.205x（2 槽），34 山寨 0.1103 配 2.205x（4 槽），合计保证金打满。每笔再按『1/相对波动率』缩放权重（vol_size=1，注释称是夏普的主要来源）。失效环境：系统性下跌（相关性趋于 1，灾变止损被打穿）与噪声主导的低波动（跌破下轨后无回补，只能等 60 分钟时间出场）。",
+  "entry": [
+    "事件只在网格边界判定：`(epoch(time)+60) % (60·grid_min) = 0`（默认 grid_min=5 ⇒ 每 5 分钟一个决策点，把连续下跌合并成一次事件、降换手；1 = 逐分钟）",
+    "主窗口跌幅：`r1 = close/lag(close, ev_bars) − 1 ≤ −层 drop_thr`（ev_bars 是网格点数，默认 1；主流 0.015 / 山寨 0.020）；`drop_thr ≤ 0` ⇒ 该条件恒真（不设单根条件）",
+    "次长窗跌幅：`r5 = close/lag(close, r5_min/grid_min 个网格点) − 1 ≤ −层 r5_thr`（默认 r5_min=10 分钟；主流 0.018 / 山寨 0.025）",
+    "长窗跌幅（默认关，0 = 不设）：r15（round(15/grid_min) 个网格点）与 r60（round(60/grid_min) 个网格点）各自的门槛",
+    "布林下轨：`sd_bb > 0 且 close ≤ ma_bb − 层 bb_k·sd_bb`（层 bb_w 120 根、bb_k 2.0）",
+    "可选形态/位置闸（默认关）：`rpos_min > 0` 要求 `(close−low)/(high−low) ≥ rpos_min`（收在 bar 上半区）；`green_only=1` 要求当根 `r1 > 0`（收阳、恐慌已停手）",
+    "确认（默认 `entry_confirm_bars=0` 即关）：>0 时在事件后 `entry_abandon_min`(15) 分钟内等到连续 K 根阳线才入，超时放弃；入场价取确认那根的**次根开盘**",
+    "入场价 = `lead(open,1)`（事件/确认当根的下一根开盘）；`time ≥ trade_start`（默认 2024-02-01）",
+    "层内并发封顶：`_cap_cte` 按 (trig_time, ts_code) 顺序，只统计『出场时间 > 当前触发时间』的开放仓数 < 层 cap 才接受（主流 2 / 山寨 4）—— 只用已发生出场时间，**无前视**",
+    "主流/山寨分层：`majors`（默认 6 币逗号串）为主流层成员，山寨层 = `CONFIG.universe` 其余 34 只"
+  ],
+  "exit": [
+    "硬止损：`层 sl_on=low`（默认）时 `low ≤ entry_px×(1 − 层 sl)`（默认 0.12）即平；`sl_on=close` 改用收盘价判定（去 1m 影线噪声）；层 sl=0 关闭止损",
+    "固定止盈：`tp > 0` 且 `high ≥ entry_px×(1 + tp)` ⇒ 平（默认 0 = 关）",
+    "移动止盈：**仅当 `arm > 0` 且 `trail > 0` 时启用**（默认 arm=0 ⇒ 实际关闭）；峰值按 `trail_basis`（high/close）取入场后到前一根的最大值，峰值 ≥ entry×(1+arm) 之后 `close < 峰值×(1 − trail)` ⇒ 平",
+    "输家不给时间：`ff_bar > 0` 时持仓第 K 根收盘仍低于成本 ⇒ 立刻平（默认 0 = 关）",
+    "时间上限：`entry_time + hold_min`（默认 60 分钟）⇒ 平；四个出场时间取最早（`least(coalesce(t_sl,…), coalesce(t_tp,…), coalesce(t_tr,…), coalesce(t_ff,…))`）",
+    "同层同标的不重叠：递归 `walk` 要求新触发时间晚于上一笔出场时间，否则丢弃",
+    "输出：开仓行 signal=1（`weight` = 层 weight × 波动率缩放、`leverage` = 层 lev、`prio` = drop_r 当 depth_prio=1）+ 出场行 signal=0 + 每标的首行 0"
+  ],
+  "params": {
+    "trade_start": {
+      "type": "str",
+      "default": "2024-02-01",
+      "desc": "成交起算日（ISO）；此前 bar 只算指标/持仓状态，不产生成交"
+    },
+    "bars_warmup_bars": {
+      "type": "int",
+      "default": 1200,
+      "desc": "bars 装载预热根数（1m 根数，1200 ≈ 20 小时）。要覆盖 bb_w=120 与 r60 的最大窗口；调小会让开窗初期指标为 NULL 而漏信号"
+    },
+    "majors": {
+      "type": "str",
+      "default": "BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,BCHUSDT",
+      "desc": "主流层成员（逗号分隔字符串，代码按 `:` 后 split）；山寨层 = `CONFIG.universe` 里除它以外的 34 只。改它 = 改分层，读数不可比"
+    },
+    "grid_min": {
+      "type": "int",
+      "default": 5,
+      "desc": "事件判定网格（分钟）：1 = 逐分钟，5 = 每 5 分钟一个决策点。⚠️ 改它会同步改变 r5/r15/r60 的滞后**网格点数**（= 分钟数 / grid_min），不是只改采样频率"
+    },
+    "ev_bars": {
+      "type": "int",
+      "default": 1,
+      "desc": "主窗口长度（网格点数）：r1 = close/lag(close, ev_bars) − 1，实际分钟数 = ev_bars × grid_min（默认 5 分钟）"
+    },
+    "entry_confirm_bars": {
+      "type": "int",
+      "default": 0,
+      "desc": "入场需连续阳线根数（1m）：0 = 不等确认、事件次根开盘即入；>0 会把入场推后 K 根，超时 entry_abandon_min 则放弃该信号"
+    },
+    "entry_abandon_min": {
+      "type": "int",
+      "default": 15,
+      "desc": "等确认的最长分钟数：超过就放弃这笔事件（防『确认等到反弹已经结束』）；仅 entry_confirm_bars>0 生效"
+    },
+    "majors_r15_thr": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "主流层 15 分钟跌幅门槛（0 = 不设条件）；作为主窗口之外的『跌得更久』确认"
+    },
+    "majors_r60_thr": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "主流层 60 分钟跌幅门槛（0 = 不设条件）"
+    },
+    "alts_r15_thr": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "山寨层 15 分钟跌幅门槛（0 = 不设条件）"
+    },
+    "alts_r60_thr": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "山寨层 60 分钟跌幅门槛（0 = 不设条件）"
+    },
+    "vol_size": {
+      "type": "int",
+      "default": 1,
+      "desc": "1 = 每笔 weight 再乘『1/相对波动率』缩放 `LEAST(vol_hi, GREATEST(vol_lo, vol_ref/relsd))`（relsd = sd_bb/close）；0 = 恒定 weight。注释标注这是夏普的主要来源，关掉会明显变差"
+    },
+    "vol_ref": {
+      "type": "float",
+      "default": 0.004,
+      "desc": "缩放基准：relsd = 0.004 时系数为 1.0；调大 = 整体加仓，调小 = 整体减仓（所有标的同步）"
+    },
+    "vol_lo": {
+      "type": "float",
+      "default": 0.5,
+      "desc": "缩放下限：高波动标的至少保留半仓（0.5 倍层 weight），防止单笔仓位被压到 0"
+    },
+    "vol_hi": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "缩放上限：低波动标的至多翻倍（2 倍层 weight），防止死水标的堆满额度"
+    },
+    "majors_ff_bar": {
+      "type": "int",
+      "default": 0,
+      "desc": "主流层『输家不给时间』：>0 = 持有到第 K 根时收盘仍低于成本立刻平；0 = 关"
+    },
+    "alts_ff_bar": {
+      "type": "int",
+      "default": 0,
+      "desc": "山寨层『输家不给时间』（同上，0 = 关）"
+    },
+    "majors_rpos_min": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "主流层收盘位置下限：`(close−low)/(high−low) ≥ x` 才接（0 = 不开该闸；0.3 = 要求收在 bar 上半区，属承接信号）"
+    },
+    "majors_green_only": {
+      "type": "int",
+      "default": 0,
+      "desc": "主流层是否只接收阳的反转（1 = 当根 r1>0 才入，等于等恐慌停手）；0 = 不看当根形态"
+    },
+    "alts_rpos_min": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "山寨层收盘位置下限（0 = 关）"
+    },
+    "alts_green_only": {
+      "type": "int",
+      "default": 0,
+      "desc": "山寨层是否只接收阳的反转（0 = 关）"
+    },
+    "majors_sl_on": {
+      "type": "str",
+      "default": "low",
+      "desc": "主流层止损判定用哪一列：`low` = 影线触及即算（触发早）；`close` = 收盘破位才止损（去 1m 影线噪声，但单笔亏更多）"
+    },
+    "alts_sl_on": {
+      "type": "str",
+      "default": "low",
+      "desc": "山寨层止损判定列（同上）"
+    },
+    "majors_trail_basis": {
+      "type": "str",
+      "default": "high",
+      "desc": "主流层移动止盈的峰值基准列：`high` = 用最高价（峰值更高、更早触发）；`close` = 用收盘价。⚠️ 仅当 arm>0 时才有意义"
+    },
+    "alts_trail_basis": {
+      "type": "str",
+      "default": "high",
+      "desc": "山寨层移动止盈峰值基准列（同上）"
+    },
+    "majors_drop_thr": {
+      "type": "float",
+      "default": 0.015,
+      "desc": "主流层主窗口跌幅门槛（5 分钟跌 1.5%）；≤0 视为不设单根条件（只靠布林下轨）"
+    },
+    "majors_r5_thr": {
+      "type": "float",
+      "default": 0.018,
+      "desc": "主流层次长窗跌幅门槛（窗口 = r5_min = 10 分钟，1.8%）"
+    },
+    "majors_r5_min": {
+      "type": "int",
+      "default": 10,
+      "desc": "主流层次长窗的分钟数；滞后网格点数 = round(r5_min / grid_min)（默认 10/5 = 2 个网格点）"
+    },
+    "majors_bb_w": {
+      "type": "int",
+      "default": 120,
+      "desc": "主流层布林窗口（1m 根数，120 根 = 2 小时）"
+    },
+    "majors_bb_k": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "主流层布林标准差倍数；越小下轨越浅、触发越多"
+    },
+    "majors_hold_min": {
+      "type": "int",
+      "default": 60,
+      "desc": "主流层持有上限（分钟）；`exit_max_time = entry_time + hold_min`"
+    },
+    "majors_sl": {
+      "type": "float",
+      "default": 0.12,
+      "desc": "主流层硬止损（0.12 = 12%，灾变止损）。1m 尺度噪声大，窄止损会被影线打掉；0 = 关闭止损（只剩时间出场，危险）"
+    },
+    "majors_tp": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "主流层固定止盈（`high ≥ entry×(1+tp)`，0 = 关）。注释的设计留档里『+2% 后回撤 1.5% 移动止盈』是参照口径"
+    },
+    "majors_arm": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "主流层移动止盈启动浮盈：⚠️ **必须同时 >0 与 trail>0 才启用**；默认 0 ⇒ 当前追踪止盈实际是关的"
+    },
+    "majors_trail": {
+      "type": "float",
+      "default": 0.006,
+      "desc": "主流层移动止盈回撤比例（0.6%）。⚠️ 与 arm 联动：arm=0 时本参数是死参数，改它不改变信号"
+    },
+    "majors_lev": {
+      "type": "float",
+      "default": 2.205,
+      "desc": "主流层交易所杠杆。⚠️ 2.205 **不是整数档**，币安杠杆只能设整数 ⇒ 上线前必须取整（5m 版已因同一原因把 1.25 改成 2）；本值是回测推演值"
+    },
+    "majors_weight": {
+      "type": "float",
+      "default": 0.882,
+      "desc": "主流层每槽权重（名义/权益×层 lev 的合成值；乘 vol 缩放后才落盘）。配合 majors_cap=2 ⇒ 主流层名义 ≈ 1.764 权益、保证金 1.764/2.205 ≈ 0.80 权益"
+    },
+    "majors_cap": {
+      "type": "int",
+      "default": 2,
+      "desc": "主流层同刻并发槽位上限（`_cap_cte` 递归，只用已发生出场时间，无前视）"
+    },
+    "alts_drop_thr": {
+      "type": "float",
+      "default": 0.02,
+      "desc": "山寨层主窗口跌幅门槛（2%，比主流层高：山寨 5 分钟跌 2% 才等效于主流跌 1.5%）"
+    },
+    "alts_r5_thr": {
+      "type": "float",
+      "default": 0.025,
+      "desc": "山寨层次长窗跌幅门槛（r5_min=10 分钟，2.5%）"
+    },
+    "alts_r5_min": {
+      "type": "int",
+      "default": 10,
+      "desc": "山寨层次长窗分钟数；滞后网格点数 = round(r5_min / grid_min)"
+    },
+    "alts_bb_w": {
+      "type": "int",
+      "default": 120,
+      "desc": "山寨层布林窗口（1m 根数）"
+    },
+    "alts_bb_k": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "山寨层布林标准差倍数"
+    },
+    "alts_hold_min": {
+      "type": "int",
+      "default": 60,
+      "desc": "山寨层持有上限（分钟）"
+    },
+    "alts_sl": {
+      "type": "float",
+      "default": 0.12,
+      "desc": "山寨层硬止损（12%）；与主流层同值——两层差异体现在 weight 与 cap，不在止损"
+    },
+    "alts_tp": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "山寨层固定止盈（0 = 关）"
+    },
+    "alts_arm": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "山寨层移动止盈启动浮盈（⚠️ 默认 0 ⇒ 追踪实际关闭）"
+    },
+    "alts_trail": {
+      "type": "float",
+      "default": 0.006,
+      "desc": "山寨层移动止盈回撤（0.6%）；⚠️ arm=0 时是死参数"
+    },
+    "alts_lev": {
+      "type": "float",
+      "default": 2.205,
+      "desc": "山寨层交易所杠杆（⚠️ 非整数档，上线前必须取整；山寨流动性更差，取整时别向上取）"
+    },
+    "alts_weight": {
+      "type": "float",
+      "default": 0.1103,
+      "desc": "山寨层每槽权重；配合 alts_cap=4 ⇒ 山寨层名义 ≈ 0.4412 权益、保证金 ≈ 0.20 权益（两层合计保证金 ≈ 100%）"
+    },
+    "alts_cap": {
+      "type": "int",
+      "default": 4,
+      "desc": "山寨层同刻并发槽位上限（递归实现，无前视）"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "全局兜底杠杆。⚠️ 决策行自带逐笔 `leverage`（= 层 lev），本参数只在没给逐笔值时生效 —— 改它通常不改变回测"
+    },
+    "leverage_brackets": {
+      "type": "str",
+      "default": "E:\\A-data\\报告\\元数据\\crypto\\leverage_brackets.json",
+      "desc": "强平阶梯表（维持保证金档位）路径，外部 JSON；过期 ⇒ 强平价与强平费有系统偏差"
+    },
+    "symbol_filters": {
+      "type": "str",
+      "default": "E:\\A-data\\报告\\元数据\\crypto\\symbol_filters.json",
+      "desc": "交易对规则（最小下单量/价格精度/停牌清单）路径"
+    },
+    "liq_trigger": {
+      "type": "str",
+      "default": "liqprice",
+      "desc": "强平成交价口径：`liqprice` = 按强平价成交（正确）；`extreme` 会多亏 29%~55%"
+    },
+    "liq_fee_fallback": {
+      "type": "str",
+      "default": "exchange_worst",
+      "desc": "缺真实强平费时的兜底口径（取最差额档，避免当 0 白算）"
+    },
+    "liq_partial": {
+      "type": "int",
+      "default": 1,
+      "desc": "是否允许部分强平（1 = 逼近强平先减仓）"
+    },
+    "liq_partial_buffer": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "部分强平触发缓冲（距强平 5% 时先减仓）"
+    }
+  },
+  "data": [
+    "crypto.kline（1m；`bars_warmup_bars=1200` 预热，`period` 20240201~20261023）",
+    "crypto.funding（live：逐标的真实资金费结算，成本含符号）",
+    "E:\\A-data\\报告\\元数据\\crypto\\leverage_brackets.json（强平阶梯；2.205x 下的强平价靠它算）",
+    "E:\\A-data\\报告\\元数据\\crypto\\symbol_filters.json（交易对规则）",
+    "⚠️ 无外部 parquet 依赖；标的池写在 `CONFIG.universe`（40 只内联清单，非 PIT）"
+  ],
+  "risk": {
+    "止损": "层内硬止损 12%（`sl_on=low` 影线触及即算）；无引擎级 stop_loss 列参与",
+    "杠杆": "两层均 2.205x（⚠️ 不可执行的非整数档）；名义 ≈ 2×0.882 + 4×0.1103 = 2.205×权益，保证金 ≈ 100% 权益（打满）",
+    "强平": "必须 liqprice 口径 + liq_partial；2.205x 的强平距离约 −45%，但 1m 极端插针仍可能触及",
+    "资金费": "funding=live",
+    "已知矛盾": "文件头注释自评『全窗 +31.66%/夏普 0.566/MDD −71.28%，不注册』，而 NOTES.md（同日）记 +108.81%/夏普 1.677/MDD −9.63%『达标』—— 两套读数口径不同（六段拼净值 vs 全窗？）且结论相反，注册与上线前必须重新仲裁",
+    "失效参数": "`majors_trail` / `alts_trail`（0.006）在 `arm=0` 时完全不生效；`majors_tp`/`alts_tp`/`ff_bar` 默认关"
+  },
+  "monitor": {
+    "预期持有": "多数 15 分钟内结束，最迟 60 分钟（hold_min）",
+    "预期成交": "高（1m 尺度、40 标的、两层 cap 合计 6 槽）；具体笔数以各自 run 的 report 为准，且必须与本文件同一份 sha256 的产物对比",
+    "关键告警": "① 追踪止盈被误认为在跑（arm=0 时它不生效）；② 杠杆 2.205 被直接照搬到实盘（币安只能整数）；③ 与 5m 两层版读数混比（粒度不同，不可比）；④ 文件头与 NOTES 结论冲突未仲裁前不许出操作单"
+  }
+}

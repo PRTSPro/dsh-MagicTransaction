@@ -30,6 +30,11 @@ import time
 from datetime import date, timedelta
 from pathlib import Path
 
+import sys as _sys_w
+
+_sys_w.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from 宽度 import ljust as _wljust, rjust as _wrjust  # noqa: E402  中文列按显示宽度补位（DEF-20261110-78）
+
 import duckdb
 
 import sys as _sys_lake
@@ -221,7 +226,7 @@ for name, sql_tpl, _ in PAIRS:
             row[layer] = (None, f"失败 {str(e)[:40]}")
     results.append(row)
 
-w(f"\n  {'查询':<18}{'业务层(表)':>18}{'事实层(parquet)':>20}{'倍数':>10}   命中行数")
+w(f"\n  {_wljust('查询', 18)}{_wrjust('业务层(表)', 18)}{_wrjust('事实层(parquet)', 20)}{_wrjust('倍数', 10)}   命中行数")
 w("  " + "-" * 78)
 for r in results:
     b, f = r["业务层"], r["事实层"]

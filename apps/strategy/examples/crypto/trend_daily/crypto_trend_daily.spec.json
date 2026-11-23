@@ -1,0 +1,108 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_trend_daily",
+    "status": "registered",
+    "date": "2026-10-16",
+    "code_sha256": "8b47d1d3f95968232257030dd65ec0ea0f14413b44749eb628ce2bda582c89ab",
+    "note": "日线趋势跟踪族的 v1 基线版（多窗口动量投票 + 波动率目标 + BTC 均线闸门）；同族新版本 = crypto_trend_daily_v3（weight 口径 + 满仓重定），空头独立窗口变体 = crypto_sw_prio1。 2026-11-22 review：保留（老板按推荐）。A 窗 2024-02~2025-10 夏普 0.6192/MDD 22.64% 双破；B 窗 57% 收益来自资金费净收 119,799，其中 93.7%（112,305）来自 LABUSDT ⇒ 需剔 LABUSDT 做敏感性后再定；spec 另引第三套 1.528/−21.60%。"
+  },
+  "logic": "加密永续有强趋势延续性：日线级别的多窗口动量投票（15~35 日方向一致性）能把「锯齿」摊成「平台」，多头吃主流币的持续上行、空头在熊市里做保护（2022 年空头腿 +3.0% vs 只做多 −47.7% / BTC −65.2%）。超额来自趋势跟随的右侧复利与空头腿的危机对冲，波动率目标把敞口按已实现波动缩放，使风险预算稳定。失效环境：横盘震荡（动量翻向频繁、双边被磨）；单窗口 MDD 判据本身对起点极敏感（起点不同 MDD 跨 12.2pp）；引擎口径下现金不足会产生字母序拒单，实际持仓与设计权重不一致。",
+  "entry": [
+    "选池（每 30 天重排）：`reb_phase = datediff('day', DATE '2019-09-08', CAST(time AS DATE)) % 30`，仅 `reb_phase = 0` 当天按流动性排名 `liq_rk = row_number() OVER (PARTITION BY time ORDER BY amt20 DESC, ts_code) <= top_n` 记 `reb_pick=1`；其余日子 `in_pool = last_value(reb_pick IGNORE NULLS)` 沿用最近一次重排（默认 `top_n=20`）",
+    "参与排名的门槛：`age_bars >= min_age_bars`（默认 90）且 `amt20 > 0`，`amt20 = avg(amount) ROWS 19 PRECEDING..CURRENT`（20 日均成交额）",
+    "打分（多窗口动量投票）：`m<L> = close / lag(close, L) - 1`，L 取 `windows`（默认 `15,20,25,30,35`）；`score = Σ sign(m_L) / n`，取值 −1~+1",
+    "波动率目标：`scale = coalesce(least(vol_target / nullif(stddev_samp(pr) ROWS vol_win PRECEDING AND 1 PRECEDING * sqrt(365), 0), vol_cap), 1.0)`，`pr` = 池内 `score × 次日收益` 的横截面均值（不含当日 ⇒ 无前视）；默认 `vol_target=0.30`、`vol_win=30`、`vol_cap=3.0`",
+    "BTC 市场闸门：`bull = close > avg(close) ROWS gate_ma-1 PRECEDING..CURRENT`（仅 BTCUSDT；BTC 缺失视为 TRUE），多头（`score>0`）在 `bull=FALSE` 时权重乘 `gate_cut`（默认 `gate_ma=100`、`gate_cut=0.5`）",
+    "权重：`tgt.w = |score| / denom * scale`，`denom = sum(|score|) FILTER (WHERE in_pool=1) OVER (PARTITION BY time)`（分母不乘闸门 ⇒ 闸门降的是总敞口而非把空头放大）；`w_before = sum(w) OVER (PARTITION BY time ORDER BY ts_code ROWS UNBOUNDED PRECEDING AND 1 PRECEDING)`",
+    "输出：`signal = CASE WHEN in_pool=1 AND score<>0 THEN sign(score) ELSE 0 END`（多头 +1 / 空头 −1），`frac = least(w * gf / denom_expr / lev, 1.0)`，`denom_expr` 由 `frac_mode` 决定（默认 runsum；amplified 用 `greatest(1-expo_prev,0.20)`，one 恒 1.0）",
+    "标的集：`universe: [\"crypto:ALL\"]` —— 全库是设计口径的一部分（手写清单会改排名分母、引擎读数与研究层不可比，DEF-20261016-06）"
+  ],
+  "exit": [
+    "唯一出场机制 = 信号翻转：次日 `score` 变号 ⇒ `signal` 由 ±1 变 ∓1；`score` 归 0 或跌出池（`in_pool=0`）⇒ `signal=0` 清仓",
+    "`manage()` 返回 None ⇒ **无个股止损、无止盈、无时间止损**（研究层实测：个股止损要么无差别、要么严重有害——跟踪止损把夏普砍半；组合层闸门才有效）",
+    "池变更也构成被动出场：每次 30 日重排后，跌出前 `top_n` 的标的下一次信号即为 0",
+    "日频再平衡：每日重算目标 `frac`，由引擎按目标与实际持仓差换仓（`frac_mode` 决定现金分配的收敛方式）"
+  ],
+  "params": {
+    "top_n": {
+      "type": "int",
+      "default": 20,
+      "desc": "池内标的数（每 30 日按 20 日均额取前 N）。⚠️ 引擎口径实测 top 20 完胜 50（收益 5.6 倍、夏普 +0.69、MDD 小 7.4pct），缺省已回改 20；调小集中度上升（top 10/12 夏普掉到 0.8 级）、调大摊薄 alpha"
+    },
+    "min_age_bars": {
+      "type": "int",
+      "default": 90,
+      "desc": "入选池的最小上市年龄（日线根数，90 ⇒ 约 3 个月）。调低引入新币（插针与数据质量差）、调高错过新上市的趋势品种"
+    },
+    "windows": {
+      "type": "str",
+      "default": "15,20,25,30,35",
+      "desc": "动量窗口列表（逗号分隔的日线根数），投票取 `Σ sign(m_L)/n`。单窗口是锯齿（L=20 夏普 0.414 / 25 0.718 / 30 0.808），多窗口才成平台；改列表长度会改变 score 分辨率（n 变化）"
+    },
+    "vol_target": {
+      "type": "float",
+      "default": 0.3,
+      "desc": "年化波动率目标（30%）。它是敞口缩放旋钮：调高提高收益与回撤、调低压缩波动；⚠️ 引擎实测降 VT 不压 MDD（VT30 22.64% → VT25 23.74% → VT20 22.75%，夏普非单调 1.571/1.596/1.296）"
+    },
+    "vol_win": {
+      "type": "int",
+      "default": 30,
+      "desc": "波动率估计窗口（日数）。窗口越短对波动突变反应越快（敞口跳动大、换手高）；越长越平滑但滞后"
+    },
+    "vol_cap": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "缩放上限（最多放大到 3 倍设计仓位）。它防的是「低波动期把仓位放到离谱」，调高在低波动段更激进、也更容易在波动突然回升时爆敞口"
+    },
+    "gate_ma": {
+      "type": "int",
+      "default": 100,
+      "desc": "BTC 市场闸门的均线长度（日线）。研究实测 MA100 在三窗口一致优于 MA200（夏普 1.101/1.021/1.131 vs 0.912/0.994/1.077）且 MDD 更小；调长更迟钝"
+    },
+    "gate_cut": {
+      "type": "float",
+      "default": 0.5,
+      "desc": "BTC 在均线下方时多头权重的缩放系数（0.5 = 减半）。`0.0` 是「信号型」闸门（多头目标清零，引擎实测生效，夏普 +32%）；研究层最优是仓位型减半，两者口径不同别混用"
+    },
+    "frac_mode": {
+      "type": "str",
+      "default": "runsum",
+      "desc": "仓位分母口径：`runsum`（按累计已分配权重剩余现金逐步分配，缺省）/ `amplified`（按上一期总敞口反向放大）/ `one`（不做现金约束）。引擎里三者都表现为「降仓」，历史实测 `one`↔`runsum` 敞口差 1.56 倍而夏普差 0.0004 ⇒ 敞口是等比缩放旋钮"
+    },
+    "lev": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "杠杆倍数（引擎对 `frac` 做 `w_eff = frac × leverage`）。加密永续取正整数；研究期口径 1x 评 alpha，杠杆只放大盈亏并压缩强平距离"
+    },
+    "size_fraction": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "兜底单笔仓位（仅在策略**没有** `frac`/`weight` 列时才被引擎使用；本策略输出 `frac`，故实际不生效）。保留以与管线契约一致"
+    },
+    "max_positions": {
+      "type": "int",
+      "default": 50,
+      "desc": "最大并发持仓数（pipeline 读 params、CLI `--max-positions` 覆盖）。必须 ≥ `top_n`，否则池内标的会被截断、排名分母与实际持仓不一致；调小等于变相集中"
+    }
+  },
+  "data": [
+    "行情：`bars: \"crypto:1d\"`（`ducklake_crypto_v2.kline` 日线，UTC naive）；`REQUIRES: {fields: [], warmup_bars: 210}`（SQL 自带窗口，不依赖外部因子）",
+    "标的集：`universe: [\"crypto:ALL\"]`（全库永续；手写清单会改排名分母，DEF-20261016-06）",
+    "资金费：`funding: \"live\"` —— 按回测期真实资金费入账（空头腿可收资金费）",
+    "窗口：`period: [\"20190912\", \"20261015\"]`",
+    "选池基准日：`DATE '2019-09-08'` 是 30 日重排的相位锚点（写死在 SQL 里），改它等于改每次重排的日期"
+  ],
+  "risk": {
+    "止损": "无个股止损/止盈/时间止损（`manage()` 返回 None）；保护来自 BTC 均线闸门与波动率目标，均属组合层缩放",
+    "杠杆": "`lev=1.0`；加密永续取正整数，研究期一率 1x",
+    "资金费": "`funding: \"live\"` 按真实资金费入账",
+    "回撤": "引擎最好档（top_n 20 + VT30）夏普 1.528、MDD −21.60%（基准窗 −20.12% 贴线、差 0.29pp）；IS 期 MDD 与收益高度依赖起点（§28.3：跨 12.2pp）"
+  },
+  "monitor": {
+    "预期持有": "无固定持有期：跟随动量翻向，趋势段可持续数十日，震荡段几天就翻",
+    "预期成交": "引擎口径 2830 笔成交 / 拒单 251（top_n 20 + VT30 档）",
+    "关键告警": "① `in_pool` 单调累积（历史缺陷 DEF-20261016 系列：旧写法只置 1 不置 0，池累积到 170 只、拒单 1152、夏普 0.744）⇒ 监控池内标的数应稳定在 top_n；② 拒单偏高（现金不足时按字母序先到先得，实际权重偏离设计）；③ MDD 贴线 ⇒ 勿把单窗口 MDD 当稳定属性"
+  },
+  "notes": "研究 2026-10-16；结论：日线趋势跟踪成立且有正超额（7.1 年夏普 1.06、8 年 7 正）。引擎最好档 = top_n 20 + VT30：夏普 1.528 / MDD −21.60% / 成交 2830 / 拒单 251。§30（2026-10-22）的空头独立窗口实验产出了兄弟文件 crypto_sw_prio1。"
+}

@@ -76,6 +76,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))       # scripts\
 from 路径 import ROOT, FACT_ROOT                                      # noqa: E402
 from lakedb import lake_attach                                        # noqa: E402
 from _cli import emit_envelope                                        # noqa: E402  envelope 唯一共享实现
+from 宽度 import ljust as _wljust, rjust as _wrjust                    # noqa: E402  中文列按显示宽度补位（DEF-20261110-78）
 
 COMMAND = "数据水位"
 
@@ -396,11 +397,13 @@ def self_test() -> int:
 def render(rows: list[dict], checked_at: str) -> None:
     print(f"{COMMAND}  检查时刻 {checked_at}")
     print("-" * 92)
-    print(f"{'域':<7}{'实测水位':<13}{'应有水位':<13}{'落后':>5}  {'判定':<5}{'单位':<7}来源")
+    print(f"{_wljust('域', 8)}{_wljust('实测水位', 14)}{_wljust('应有水位', 14)}"
+          f"{_wrjust('落后', 5)}  {_wljust('判定', 6)}{_wljust('单位', 8)}来源")
     for r in rows:
         lag = "-" if r["lag"] is None else str(r["lag"])
-        print(f"{r['domain']:<8}{str(r['measured']):<14}{str(r['expected']):<14}"
-              f"{lag:>4}  {r['verdict']:<6}{r['unit']:<7}{r['source']}")
+        print(f"{_wljust(r['domain'], 8)}{_wljust(str(r['measured']), 14)}"
+              f"{_wljust(str(r['expected']), 14)}{_wrjust(lag, 5)}  "
+              f"{_wljust(r['verdict'], 6)}{_wljust(r['unit'], 8)}{r['source']}")
         if r.get("note"):
             print(f"        └ {r['note']}")
     print("-" * 92)

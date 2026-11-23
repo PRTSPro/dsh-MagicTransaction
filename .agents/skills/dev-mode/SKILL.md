@@ -34,11 +34,12 @@ description: 'A-data 投资系统「开发模式」(id: dev) 岗位手册(E:\A-d
 6. **先查状态再动手**：`md_tools status` / 门禁；不确定就查（内部先实测/grep，库外联网查证并给链接，
    再回本机复现；搜不到就明说存疑，不许用确定语气包装猜测）。
 7. **改完跑门禁（分档，别一律全量）**：先 `%PY% scripts\v2\质检\门禁.py --status`（~10s，读 logs 报
-   「每域上次全量绿 + 距今」），再按改动选档（**2026-11-14 `--dry-run` 实测：全量 83 域**，以实查为准）：
+   「每域上次全量绿 + 距今」），再按改动选档（**2026-11-22 `--dry-run` 实测：全量 86 域 / `--dev` 55 域 / `--sec` 31 域**，以实查为准）：
    **知道改了哪些文件 ⇒ `--affect <路径...>`**（约 1 分钟；可直接给 `git status` 的路径；未登记路径
    会 **rc=4 点名**，不许跳过、也不许改用全量糊过去）；不确定影响面 ⇒ `--dev`（52 域 / ~14 分钟）；
-   只改文档/技能/预设 ⇒ `--sec`（29 域 / ~1 分钟）；**交付/验收签字必须全量**：`--full --yes`
-   （83 域 / 按最近 3 天 p50 预估 ~66 分钟）。🔴 **2026-11-03 起无旗标不再跑全量**：无档位或单独给 `--fast` 一律
+   只改文档/技能/预设 ⇒ `--sec`（29 域 / ~1 分钟）；**交付不默认全量**：只有跨 `scripts\v2` 公共层 /
+   日更链 / 门禁本体 / 发布前才 `--full --yes`（84 域 / 按最近 3 天 p50 预估 ~66 分钟；口径见 `AGENTS.md` 5b）。
+   🔴 **2026-11-03 起无旗标不再跑全量**：无档位或单独给 `--fast` 一律
    **rc=2 拒绝**（打印正确用法）；全量在非 tty 下没有 `--yes` 一律拒绝（问不出来不当同意）。
    ⚠️ `--fast` 是历史旗标（只跳 1 个域 ≈ 全量），**别再当"快档"用**（正是它造成"开发完跑 28 分钟"）。
    ⚠️ 数据域质检**已由每日全量门禁覆盖**（23:00 质检卡 + 03:30 `rawbackfill` 的 b4 摘要）⇒ 改文档/脚本时
@@ -69,7 +70,7 @@ description: 'A-data 投资系统「开发模式」(id: dev) 岗位手册(E:\A-d
 - 池 `pool-cli`（新增池走 `新池脚手架.py`）· 因子 `alpha-cli` + `.agents\docs\因子系统.md` · 免费源 `free-source-data`
 - 域技能：`crypto-cli` / `ann-cli` / `rep-cli` / `fut-cli` / `live-cli` / `investment-desk` / `backup-cli` / `log-cli`
 - 审查 `deep-review` · 文档过期 `doc-sync` · 每日复盘 `daily-review` · 跨模式协作 `team-collab`
-- 仪表台 **K 线看板**（`apps\dsh_chart_board`，v1.2.9）：加密指标库在
+- 仪表台 **K 线看板**（`apps\dsh_chart_board`，v1.4.0）：加密指标库在
   `indicators\<market>\<family>\`（`<id>.json` + `engine=cb` 时 `<id>.calc.mjs` + 族 `README.md`），
   改完跑 `node tools\build-indicator-chunk.mjs` 重建 `ui\client.indicators.js`，判据 = 门禁
   「看板指标库」域；v1.2.9 起交互 = 指标库/回测居中弹窗 + 每 pane 左侧「⚙ 设置」+ 导入回测自动跳时段/
@@ -81,6 +82,9 @@ description: 'A-data 投资系统「开发模式」(id: dev) 岗位手册(E:\A-d
   真 GUI 判据 `tools\verify-real-gui.mjs`（**28 项**，含「十字光标移动后 barStat.index 必须变」「收起/隐藏可翻转」
   「手续费只计一次：现金 = 100 + Σ净盈亏」「持仓 HUD 写强平价 + 主图强平价线」「演练写/清 localStorage」「再来一次回到开始根」回归）；
   口径与新增四步 → 该包 `README.md` / `indicators\README.md`
+- **指标搬运到币安网页端自定义指标**（给币安图表写公式）：`.agents\docs\币安自定义指标语法.md`
+  —— 官方帮助页动态渲染抓不到，这份是唯一可检索整理件（函数签名/示例 + 原文笔误 §14 + 口径坑 §15）；
+  ⚠️ 币安是**自有语法**（`prev()` 取历史、`**` 求幂），**不是 Pine Script**，`ref()` 不在清单里
 - 预设与插件：`mode-preset` + 预设作者技能 `cordis-plugin-development` /
   `editing-cordis-compositions` / `cordis-composition-reference`（**已挂在开发模式**）
 

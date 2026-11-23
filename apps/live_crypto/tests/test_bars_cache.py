@@ -425,7 +425,7 @@ def test_run_round_end_to_end() -> None:
     import apps.live_crypto.magic as magic_mod
 
     now = int(datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc).timestamp() * 1000)
-    strat = _REPO / "apps" / "strategy" / "examples" / "crypto" / "crypto_magic_r1_b.py"
+    strat = _REPO / "apps" / "strategy" / "examples" / "crypto" / "magic" / "crypto_magic_r1_b.py"
     old_env = {k: os.environ.get(k) for k in ("ADATA_STATE_DIR", "ADATA_CRYPTO_EXEC")}
     real_client = bum.UmClient
     with tempfile.TemporaryDirectory() as d:

@@ -12,6 +12,11 @@ import time
 from contextlib import redirect_stdout
 from pathlib import Path
 
+import sys as _sys_w
+
+_sys_w.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from 宽度 import ljust as _wljust, rjust as _wrjust  # noqa: E402  中文列按显示宽度补位（DEF-20261110-78）
+
 from _common import RESULT_DIR, pullers_running, out
 
 # Windows 控制台/管道常为 GBK 代码页:模块输出含 ✓ 等符号时 stdout 会 UnicodeEncodeError
@@ -104,7 +109,7 @@ def main():
 
     dt = time.time() - t0
     out("")
-    out(f"{'模块':<12}{'结论':<8}备注")
+    out(f"{_wljust('模块', 12)}{_wljust('结论', 8)}备注")
     out("-" * 60)
     for name, verdict, notes in results:
         out(f"{name:<12}{verdict:<8}{'; '.join(notes)[:60]}")

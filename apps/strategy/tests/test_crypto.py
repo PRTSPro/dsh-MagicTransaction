@@ -763,7 +763,7 @@ def main() -> int:
     try:
         try:
             _pl.run_backtest_pipeline({
-                "strategy": r"E:\A-data\apps\strategy\examples\crypto\crypto_momentum.py",
+                "strategy": r"E:\A-data\apps\strategy\examples\crypto\demo\versions\crypto_momentum.py",
                 "bars": "crypto:1h", "out_dir": str(TMP / "route"),
                 "report_root": None, "period": ("20260101", "20261002"),
             })
@@ -794,7 +794,7 @@ def main() -> int:
     try:
         try:
             _pl.run_backtest_pipeline({
-                "strategy": r"E:\A-data\apps\strategy\examples\crypto\crypto_momentum.py",
+                "strategy": r"E:\A-data\apps\strategy\examples\crypto\demo\versions\crypto_momentum.py",
                 "bars": "crypto:1h", "out_dir": str(TMP / "route_fr"),
                 "report_root": None, "period": ("20260101", "20261002"),
                 "funding_rate": 0.0,
@@ -846,7 +846,7 @@ def main() -> int:
         from strategy import cli as _cli
         with _rso(_io.StringIO()):
             _rc_nb = _cli.main(["backtest", "--strategy",
-                                r"E:\A-data\apps\strategy\examples\crypto\crypto_momentum.py",
+                                r"E:\A-data\apps\strategy\examples\crypto\demo\versions\crypto_momentum.py",
                                 "--start", "20260101", "--end", "20261002",
                                 "--out-dir", str(TMP / "nobars"),
                                 "--report-root", str(TMP / "nobars" / "报告"), "--json"])

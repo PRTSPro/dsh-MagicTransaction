@@ -658,7 +658,7 @@ def main() -> int:
     _CK_COSTS = ('liq_fee_source', 'maint_tiers')
     with tempfile.TemporaryDirectory() as _tc:
         rc, out = run_cli(['backtest', '--strategy',
-                           os.path.join(HERE, '..', 'examples', 'crypto', 'crypto_momentum.py'),
+                           os.path.join(HERE, '..', 'examples', 'crypto', 'demo', 'versions', 'crypto_momentum.py'),
                            '--bars', 'crypto:1h', '--start', '20260901', '--end', '20261010',
                            '--out-dir', os.path.join(_tc, 'work'),
                            '--report-root', os.path.join(_tc, 'rep'), '--json'])

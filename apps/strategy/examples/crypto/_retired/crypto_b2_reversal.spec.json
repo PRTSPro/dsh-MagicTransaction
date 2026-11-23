@@ -1,0 +1,189 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_b2_reversal",
+    "status": "retired",
+    "date": "2026-10-03",
+    "code_sha256": "0302da0092ada43d5f0ff9f9b920dc50ab8842a5ff8146ef5faa60fa0bb877b8",
+    "note": "A 股 B2 战法（b2_lowvol.py）的加密日线迁移版（2026-10-03）：保留『低波动池做超跌反弹』核心，池库→信号内每日横截面、KDJ→跌幅+均线偏离、部分止盈删除（引擎恒全平）、重试窗保留（改作两遍管线时序容错）。⚠️ 统一窗口 2026-10-20 实测 −28.06%/夏普 −0.3153，属留档不属在役候选 [2026-11-22 策略 review 归档] 原 status=registered ⇒ retired；详见 `crypto_b2_reversal.ARCHIVE.md`"
+  },
+  "logic": "日线横截面超跌反转（B2 迁移）：在『60 日波动率 1.5%~6% 且 30 日均成交额 ≥2000 万 USDT』的可交易币里，找近 10 日跌 ≥10%、当天收阳且涨 ≥5%、收盘落在当日区间上部（拒绝长上影）且不远离 MA20 的标的做多 —— 逻辑是超跌后的短线均值回归，且只在 BTC 站上自身 MA50（风险偏好环境）时开仓。超额来自『散户恐慌抛售后的一到两周修复』；失血点是高波动票（A 股实测硬止损均值 −11.4%），所以宇宙用低波动区间把高波动端挡在门外。失效环境：系统性下跌（regime 闸挡不全，2024-10~2026-10 统一窗口实测 −28.06%、MDD −51.67%）。",
+  "entry": [
+    "宇宙（每日横截面）：`n_lr ≥ vol_win(60)` 且 `vol60 BETWEEN vol_lo(0.015) AND vol_hi(0.060)` 且 `n_amt ≥ adv_win(30)` 且 `adv30 ≥ adv_min(2.0e7)`",
+    "超跌：`n_all > drop_win(10)` 且 `close / lag(close,10) − 1 ≤ drop_min(−0.10)`",
+    "反转确认三条同时成立：`close > open` 且 `lr = ln(close/lag(close,1)) ≥ ln(1+chg_min 0.05)` 且 `(high − close) ≤ close_pos(0.35) × (high − low)`（收盘在区间上部、拒绝长上影）",
+    "不远离均线：`ma = avg(close, ma_win=20)` 可算且 `|close/ma − 1| ≤ ma_dev_max(0.12)`",
+    "窗口：`time ≥ trade_start`（默认 2024-10-03）；`period` 起点提前 9 个月只用于指标预热（加密装配不支持 `bars_start`）",
+    "regime：`use_btc_regime = true` 时要求 `BTC close > BTC MA(regime_ma=50)`，否则该标的当日 signal 置 0",
+    "信号保持 `cool_bars(15)` 根：`max(s_raw) OVER (ROWS 14 PRECEDING … CURRENT ROW)` ⇒ 冷却窗内不再产生第二个 0→1 边沿；0→1 由引擎次根开盘成交买入"
+  ],
+  "exit": [
+    "初始止损：`stop = min(entry×(1 − hard_stop_pct 0.08), entry − atr_stop_mult 2.0 × ATR(atr_win 14))`（两者取更紧）",
+    "ATR 追踪：浮盈 `> trail_arm(0.06)` 后 `stop = max(stop, peak − trail_atr(2.0)×ATR, entry×(1−hard_stop_pct))`",
+    "`mark ≤ stop` ⇒ `ctx.close()` 全平，原因记为『止损 ±x%』",
+    "到期：持仓 UTC 日数 `bars ≥ expire_bars(15)` ⇒ 全平，原因记『到期 ±x%』",
+    "**出场重发**：首次触发后 `exit_retry_bars(15)` 根内逐日重发 `close`，之后每 `exit_retry_sparse(10)` 根兜底重发一次直到区间末（`0` = 关）—— 补偿两遍管线『锚点是幻想态、终跑入场可能晚很多』的时序错位；删掉它实测会让仓位永不平（BEAMX 持 696 天 −86%）",
+    "组合熔断：`dd_peak_window(120)` 日滚动权益峰值回撤 `> dd_liquidate(0.25)` ⇒ `ctx.close_all()` 清仓",
+    "无部分止盈：`ctx.close()` 恒全平（引擎 `pf.close` 不接受部分量），A 股『12% 卖半→保本抬损』一步已删除"
+  ],
+  "params": {
+    "trade_start": {
+      "type": "str",
+      "default": "2024-10-03",
+      "desc": "交易窗口起点（信号 SQL 里 `time >= trade_start` 硬门槛）；`CONFIG.period` 20240101 起只是预热。⚠️ 加密装配不支持 `bars_start`，改这个才是移动成交窗口"
+    },
+    "vol_win": {
+      "type": "int",
+      "default": 60,
+      "desc": "波动率窗口（日根数）；同时用作 `n_lr >= vol_win` 的样本齐备判定（不足则该标的当日直接不在宇宙）"
+    },
+    "vol_lo": {
+      "type": "float",
+      "default": 0.015,
+      "desc": "vol60 下界（1.5%）：剔除锚定/稳定资产（USDC 0.02%、XAUT 1.34%、PAXG 1.35%、BTCDOM 1.02%）—— 它们的『超跌反弹』没有经济含义"
+    },
+    "vol_hi": {
+      "type": "float",
+      "default": 0.06,
+      "desc": "vol60 上界（6%）：低波动池的加密定标（A 股口径 0.03）。加密 vol60 中位 ≈4.74%、p05 ≈2.94%，照抄 3% 只剩 34/522 只；放宽会放进 B2 的失血点高波动票"
+    },
+    "adv_win": {
+      "type": "int",
+      "default": 30,
+      "desc": "流动性窗口（日根数），配 adv_min 组成第二道宇宙闸"
+    },
+    "adv_min": {
+      "type": "float",
+      "default": 20000000.0,
+      "desc": "30 日均成交额门槛（USDT，2e7）：加密低波动端混着锚定币与低流动性僵尸币，两道门槛缺一不可"
+    },
+    "drop_win": {
+      "type": "int",
+      "default": 10,
+      "desc": "超跌观察窗（日）：`close/lag(close,10) − 1 ≤ drop_min`；拉长会把慢跌当超跌"
+    },
+    "drop_min": {
+      "type": "float",
+      "default": -0.1,
+      "desc": "超跌门槛（−10%，负值）：越负越严。这是『跌够了』的定义，直接决定信号密度"
+    },
+    "chg_min": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "反转日涨幅门槛（`ln(close/lag) ≥ ln(1+0.05)`）：加密日波动是 A 股 2~3 倍，故 5%（A 股原型 4%）"
+    },
+    "close_pos": {
+      "type": "float",
+      "default": 0.35,
+      "desc": "收盘位置闸：`(high − close) / (high − low) ≤ 0.35`（收盘在当日区间上部、拒绝长上影）。A 股用『上影/实体 ≤0.03』，长实体日会被放大，故换成这条更稳的等价语义"
+    },
+    "ma_win": {
+      "type": "int",
+      "default": 20,
+      "desc": "均线窗口（日）；替代 A 股 KDJ 的『不远离均线』语义（加密无指标库、KDJ 是 EMA 递归算不了）"
+    },
+    "ma_dev_max": {
+      "type": "float",
+      "default": 0.12,
+      "desc": "均线偏离上限：`|close/ma − 1| ≤ 0.12`；太松会接『已经离开均线很远的刀』"
+    },
+    "cool_bars": {
+      "type": "int",
+      "default": 15,
+      "desc": "信号保持/冷却窗（日）：一次入场只产生一个 0→1 边沿。⚠️ 加密无 `block_entries`，保持窗过后若仓位仍在（未止损/未到期）仍会加仓 —— 实测 86 笔开仓里 13 笔是 increase"
+    },
+    "use_btc_regime": {
+      "type": "bool",
+      "default": true,
+      "desc": "是否用 BTC regime 闸（true = BTC 收盘 > BTC MA(regime_ma) 才允许开新仓）。系统性下跌里超跌反弹会连续止损；加密没有 `paused` 载体，只能用 regime 代理"
+    },
+    "regime_ma": {
+      "type": "int",
+      "default": 50,
+      "desc": "BTC regime 均线窗口（日）；仅 use_btc_regime=true 生效"
+    },
+    "atr_win": {
+      "type": "int",
+      "default": 14,
+      "desc": "ATR 窗口（日）：manage 内现算 `mean(max(H−L, |H−PC|, |L−PC|), 14)`，只取 t ≤ 当日 ⇒ 无前视。⚠️ 与 A 股 `ducklake_ind.atr_14` 不是同一实现，读数不可对拍"
+    },
+    "atr_stop_mult": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "初始止损宽度（ATR 倍数）：`entry − 2×ATR`，与 hard_stop_pct 取更紧者。ATR=0（数据不足）时只用硬止损"
+    },
+    "hard_stop_pct": {
+      "type": "float",
+      "default": 0.08,
+      "desc": "硬止损比例（8%）：`entry ×(1−8%)`。它同时是 ATR 追踪的下限（追踪永不松于硬止损）"
+    },
+    "trail_arm": {
+      "type": "float",
+      "default": 0.06,
+      "desc": "ATR 追踪的启动浮盈（6%）：不到这个浮盈不动止损（避免刚入场就被追踪扫掉）"
+    },
+    "trail_atr": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "追踪止损宽度（ATR 倍数）：`stop = max(stop, peak − 2×ATR, 硬止损位)`"
+    },
+    "expire_bars": {
+      "type": "int",
+      "default": 15,
+      "desc": "到期无条件出场（持仓 UTC 日数）；『博反弹、不恋战』的最后一道闸"
+    },
+    "exit_retry_bars": {
+      "type": "int",
+      "default": 15,
+      "desc": "出场重试密集窗（日）：触发后 15 根内逐日重发 close。⚠️ 它承担的是**两遍管线时序容错**（manage 读冻结锚点态，终跑入场可能晚 25 天~6 个月），删掉 ⇒ 出场单落在未持有日 → reduce_only 拒单 → 仓位永不平（BEAMX 696 天 −86%）"
+    },
+    "exit_retry_sparse": {
+      "type": "int",
+      "default": 10,
+      "desc": "密集窗之后每 N 根兜底重发一次直到区间末（0 = 关闭）；覆盖『终跑实际入场比锚点晚很多』的长尾"
+    },
+    "dd_peak_window": {
+      "type": "int",
+      "default": 120,
+      "desc": "组合滚动回撤的峰值窗口（日）；加密节奏快，250 日太长，故取 120"
+    },
+    "dd_liquidate": {
+      "type": "float",
+      "default": 0.25,
+      "desc": "组合回撤清仓线（25%，0 = 关闭）：滚动窗口内权益从峰值回撤超过它就 `close_all` 并清空持仓状态"
+    },
+    "max_positions": {
+      "type": "int",
+      "default": 3,
+      "desc": "最大同时持仓数（引擎名额）。⚠️ 它也是两遍管线时序错位的根源之一（终跑受名额限制，入场日可能远晚于锚点）"
+    },
+    "size_fraction": {
+      "type": "float",
+      "default": 0.3,
+      "desc": "每仓保证金占**可用现金**比例（引擎 frac 语义）；1x 时等价于投入现金比例。⚠️ 满仓 `frac=1.0` 恒被引擎拒 ⇒ 用 0.30 × 3 仓 = 90% 上限"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "杠杆（1x）：超跌反弹不加杠杆；1x 多单豁免强平（无强平风险，也不产生强平费）。⚠️ 改成 >1 会让强平建模进入读数，与本文件全部历史读数不可比"
+    }
+  },
+  "data": [
+    "crypto.kline（1d；`period` 20240101~20261002 提前 9 个月预热，成交窗从 trade_start 2024-10-03 起）",
+    "标的池：`CONFIG.crypto_symbols` 内联静态 523 只（2026-10-03 快照，剔除含中文名的 5 个）—— `CONFIG.universe` 的 `crypto:BTCUSDT` 只是必填占位，不是实际池",
+    "资金费：`CONFIG.funding_rate = 0.0001`（固定 8h 费率，假设值；年化 = 0.0001×3×365 ≈ 10.95%）—— 真实费率表只覆盖 21 只主流，池内多数标的不可用",
+    "REQUIRES.fields = [high, low, close]（manage 的 `ctx.code_bars` 只 SELECT 本清单，缺列则 managed_crypto fail-closed）"
+  ],
+  "risk": {
+    "止损": "硬止损 8% + ATR(14) 2 倍止损，取更紧者；浮盈 6% 后抬到 `peak − 2×ATR`（仍不松于硬止损）。无部分止盈（引擎恒全平）",
+    "杠杆": "1x，不加杠杆 ⇒ 无强平风险；每仓 30% 可用现金 × 最多 3 仓 = 90% 上限",
+    "资金费": "固定 0.0001/8h（假设值，非真实结算）；持仓 15 天 ≈ 0.45% 名义额",
+    "已知偏差": "① 静态 523 只清单含**幸存偏差**（退市合约不在库）；② ATR 与 A 股 atr_14 非同实现；③ 信号保持窗过后仍可能加仓（13/86 笔）",
+    "最近实测": "统一窗口 2024-02-01~2026-10-18（run 20261020_123209）：总收益 −28.06% / 年化 −8.43% / MDD −51.67% / 夏普 −0.3153 / 成交 204 笔、拒单 355（其中 160 笔『仓位已满』）；同池等权 buy&hold −33.25% ⇒ 只跑赢等权 5.19pp，不构成 alpha"
+  },
+  "monitor": {
+    "预期持有": "最多 `expire_bars`=15 个 UTC 日，多数由硬止损/到期结束",
+    "预期成交": "低：统一窗口 990 天只有 204 笔成交（0.21 笔/日）",
+    "关键告警": "① 拒单率 45.1%（历史 160 笔『仓位已满 max-positions=3』）—— 名额是硬约束，不是异常；② 组合回撤逼近 25%（dd_liquidate 清仓线）；③ BTC regime 长期关闭 ⇒ 策略空转（C11 业务非空转黄档）；④ 该策略当前是**留档状态**：最近一次统一窗口读数为负，任何『恢复在役』的提议都要先重跑并过三条合格线"
+  }
+}

@@ -45,7 +45,7 @@ import json
 import os
 import sys
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 for _k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
@@ -403,6 +403,74 @@ def a5_level(*, n_fin: int, n_dv: int, only_fin: int, only_dv: int,
     return "PASS"
 
 
+#: 当日派生的时点 —— `apps\dsh_data_daily\tasks.json` 的 `derive-1830`（cron `30 18 * * *`）。
+#: 判据只借用它的**时点**（不读 tasks.json：公告质检不该因为调度器配置改动而改判）。
+A5_DERIVE_DUE = "18:30"
+A5_DERIVE_GRACE_MIN = 5
+
+
+def a5_pending_split(fin_days: dict, dv_days: dict, *, today: str, now_hhmm: str,
+                     due: str = A5_DERIVE_DUE,
+                     grace_min: int = A5_DERIVE_GRACE_MIN) -> tuple:
+    """**纯函数**：把「当日待派生」的日期从逐日差异里摘出来 → `(pending, 其余差异日)`。
+
+    🔴 2026-11-18（DEF-20261113-13，老板批准）：A5 过去把「今天还没到 18:30 派生时点」的
+    投影行算成不一致 ⇒ **白天跑门禁必红**（出单时 2026-11-13 17:02 就是 1 行差异恒红）。
+    这不是数据错，是判据把"还没到点"当成了"派生失败"。
+
+    当日待派生必须**四条全中**（缺一条都照旧 FAIL，防止把它当成万能豁免）：
+      ① 该日 == 今天（Asia/Shanghai 自然日）；
+      ② 该日 fin **0 行**、投影 >0 行 —— 若有部分 fin 行（漏插/写一半）⇒ 不是"没到点"，照旧 FAIL；
+      ③ 现在早于 `due + grace_min`（默认 18:35，给 cron 留 5 分钟余量）；
+      ④ 该日确实出现在 `a5_daily_diff` 里（两边行数不等）。
+
+    返回的 `pending` 只含满足上述四条的日期（升序）；其余差异日照旧进 FAIL 分支。
+    """
+    from datetime import date, datetime, timedelta
+
+    try:
+        hh, mm = (int(x) for x in due.split(":"))
+    except Exception:                                    # noqa: BLE001
+        return [], a5_daily_diff(fin_days, dv_days)      # 时点写坏了 ⇒ 退回原口径（更严）
+    deadline = datetime.combine(date.today(), datetime.min.time()).replace(hour=hh, minute=mm) \
+        + timedelta(minutes=int(grace_min))
+    try:
+        now = datetime.strptime(str(now_hhmm)[:5], "%H:%M").replace(
+            year=date.today().year, month=date.today().month, day=date.today().day)
+    except Exception:                                    # noqa: BLE001
+        return [], a5_daily_diff(fin_days, dv_days)
+    diffs = a5_daily_diff(fin_days, dv_days)
+    if now >= deadline:
+        return [], diffs
+    pending, rest = [], []
+    for d in diffs:
+        n_fin = int(fin_days.get(d, 0) or 0)
+        n_dv = int(dv_days.get(d, 0) or 0)
+        if str(d) == str(today) and n_fin == 0 and n_dv > 0:
+            pending.append(str(d))
+        else:
+            rest.append(str(d))
+    return sorted(pending), rest
+
+
+def a5_level_with_pending(*, n_fin: int, n_dv: int, only_fin: int, only_dv: int,
+                          diff_days: list, pending: list,
+                          pend_fin: int = 0, pend_dv: int = 0) -> str:
+    """**纯函数**：把「当日待派生」那天的行数从总数里摘掉后再定三态（`--self-test` ⑦f/⑦g 钉住）。
+
+    `pending` 为空 ⇒ 完全等价于 `a5_level`（= 到点后/历史缺日，原口径不变）。
+    有 pending ⇒ 先用"摘掉那天"的总数算一次：结果 PASS 才抬成 WARN（**明写理由由调用方补**），
+    其余结论（FAIL）原样保留 —— 当日待派生**不能**替别的表/别的日子背锅。
+    """
+    if not pending:
+        return a5_level(n_fin=n_fin, n_dv=n_dv, only_fin=only_fin,
+                        only_dv=only_dv, diff_days=diff_days)
+    eff = a5_level(n_fin=n_fin - int(pend_fin), n_dv=n_dv - int(pend_dv),
+                   only_fin=only_fin, only_dv=only_dv - int(pend_dv),
+                   diff_days=diff_days)
+    return "WARN" if eff == "PASS" else eff
+
+
 def a5_derivation(con, rep: Report, days: int = 3) -> None:
     """以 ann_master 重放投影，与 fin 三表在**有覆盖的窗口**比对（见文件头判据说明）。"""
     import duckdb
@@ -449,6 +517,7 @@ def a5_derivation(con, rep: Report, days: int = 3) -> None:
         # 「上次成功日-1 ~ 今天」，而 `ann_master` 会被后续回填改写旧日期 ⇒
         # 旧日期的投影永远不刷新（本题的 139 行就是这么来的）。
         # 逐日点名后，一眼能看出是"集中在老日子"（增量窗口没覆盖）还是"最新一天"（派生没跑）。
+        fd, vd, pending = {}, {}, []
         try:
             fd = {str(r[0]): int(r[1]) for r in con2.execute(
                 f"SELECT CAST(ann_date AS VARCHAR), count(*) FROM fin.{table} "
@@ -456,8 +525,12 @@ def a5_derivation(con, rep: Report, days: int = 3) -> None:
             vd = {str(r[0]): int(r[1]) for r in con2.execute(
                 f"SELECT CAST(ann_date AS VARCHAR), count(*) FROM dv "
                 f"WHERE ann_date IN ({in_list}) GROUP BY 1").fetchall()}
-            # 逐日对拍走**纯函数**（`--self-test` ② 用它做夹具回归），不在这里另写一份口径
-            diff_days = a5_daily_diff(fd, vd)
+            # 逐日对拍走**纯函数**（`--self-test` ②/⑦ 用它做夹具回归），不在这里另写一份口径。
+            # 「当日待派生」的日期先摘出去（DEF-20261113-13，2026-11-18 老板批准）：
+            # 今天还没到 18:30 派生时点 ⇒ 那天的投影行不算"不一致"，但必须**明写理由与行数**。
+            pending, diff_days = a5_pending_split(
+                fd, vd, today=date.today().isoformat(),
+                now_hhmm=datetime.now().strftime("%H:%M"))
             if diff_days:
                 msgs.append(f"{table}: 逐日不等 {len(diff_days)} 天（{ws}~{we}）"
                             + "、".join(f"{d}(fin {fd.get(d, 0)}/投影 {vd.get(d, 0)})"
@@ -493,6 +566,21 @@ def a5_derivation(con, rep: Report, days: int = 3) -> None:
             msgs.append(f"{table}: fin 有 {only_fin} 行不在投影里（**不可复现残留**）{resid}")
         if only_dv:
             msgs.append(f"{table}: 投影有 {only_dv} 行未派生进 fin")
+        # 「当日待派生」那天的行数先从总数里摘掉再判三态（2026-11-18，DEF-20261113-13）：
+        # 那天 fin 0 行 ⇒ 它的投影行**必然**全落在 only_dv 里，也只有这一天会让 n_fin != n_dv。
+        # 摘掉是"把还没到点的部分排除出判据"，**不是**放宽 —— 18:35 后 pending 为空、原样 FAIL。
+        if pending:
+            pend_dv = sum(int(vd.get(d, 0) or 0) for d in pending)
+            pend_fin = sum(int(fd.get(d, 0) or 0) for d in pending)
+            lvl = a5_level_with_pending(n_fin=n_fin, n_dv=n_dv, only_fin=only_fin,
+                                        only_dv=only_dv, diff_days=diff_days,
+                                        pending=pending, pend_fin=pend_fin, pend_dv=pend_dv)
+            msgs.append(
+                f"{table}: 当日待派生 {'、'.join(pending)}（投影 {pend_dv} 行 / fin 0 行；"
+                f"`derive-1830` 未到点）⇒ 该日不计入 A5 不一致，本表判 {lvl}；"
+                f"{A5_DERIVE_DUE} + {A5_DERIVE_GRACE_MIN} 分钟余量后仍缺 ⇒ 照旧 FAIL")
+            levels.append(lvl)
+            continue
         # 三态由**纯函数**定（规则与夹具回归同源，见 `a5_level` docstring）
         levels.append(a5_level(n_fin=n_fin, n_dv=n_dv, only_fin=only_fin,
                                only_dv=only_dv, diff_days=diff_days))
@@ -749,6 +837,37 @@ def _self_test() -> int:
        a5_level(n_fin=100, n_dv=103, only_fin=0, only_dv=3, diff_days=["20260828"]) == "WARN"
        or a5_level(n_fin=100, n_dv=100, only_fin=0, only_dv=3, diff_days=[]) == "WARN")
 
+    # ── ⑦f/⑦g A5「当日待派生」的三条硬约束（2026-11-18，DEF-20261113-13）──────────────
+    #   现场：白天跑门禁时今天 18:30 派生还没跑 ⇒ 投影多 1 行 ⇒ A5 恒 FAIL（17:02 出单实测）。
+    #   规则 = `a5_pending_split` 四条件；负例化身：放宽成"任何日期 fin 0/投影>0 都算待派生"
+    #   （去掉 ① today 或 ③ 时点闸）⇒ ⑦f2/⑦f3 立刻红。
+    _p1, _r1 = a5_pending_split({"20261112": 5}, {"20261112": 5, "20261113": 1},
+                                today="20261113", now_hhmm="17:02")
+    ck("⑦f A5 当日待派生：今天 17:02（18:30 未到点）fin 0/投影 1 ⇒ 摘成 pending，不当 FAIL",
+       _p1 == ["20261113"] and _r1 == [], f"pending={_p1} rest={_r1}")
+    _p2, _r2 = a5_pending_split({"20261112": 5}, {"20261112": 5, "20261113": 1},
+                                today="20261113", now_hhmm="18:36")
+    ck("⑦f2🔴 A5 当日待派生：过了 18:35 仍未派生 ⇒ **不许再摘**（必须退回逐日不等 ⇒ FAIL）",
+       _p2 == [] and _r2 == ["20261113"], f"pending={_p2} rest={_r2}")
+    _p3, _r3 = a5_pending_split({"20261110": 3}, {"20261110": 3, "20261111": 2},
+                                today="20261113", now_hhmm="17:02")
+    ck("⑦f3🔴 A5 当日待派生：**不是今天**的日子 fin 0/投影>0 ⇒ 不许摘（历史缺日是真缺口）",
+       _p3 == [] and _r3 == ["20261111"], f"pending={_p3} rest={_r3}")
+    _p4, _r4 = a5_pending_split({"20261113": 2}, {"20261113": 3},
+                                today="20261113", now_hhmm="17:02")
+    ck("⑦g🔴 A5 当日待派生：今天 fin 有**部分**行（写一半/漏插）⇒ 不许摘",
+       _p4 == [] and _r4 == ["20261113"], f"pending={_p4} rest={_r4}")
+    _lvl = a5_level_with_pending(n_fin=100, n_dv=101, only_fin=0, only_dv=1,
+                                 diff_days=[], pending=["20261113"],
+                                 pend_fin=0, pend_dv=1)
+    ck("⑦g2 A5 当日待派生：摘掉那天的行数后三态回到 PASS ⇒ 整体抬成 WARN（不是 PASS、更不是 FAIL）",
+       _lvl == "WARN", _lvl)
+    _lvl2 = a5_level_with_pending(n_fin=100, n_dv=101, only_fin=1, only_dv=1,
+                                  diff_days=[], pending=["20261113"],
+                                  pend_fin=0, pend_dv=1)
+    ck("⑦g3🔴 A5 当日待派生：**别的**病因（fin 独有残留）仍在 ⇒ 不许被待派生糊成 WARN",
+       _lvl2 == "FAIL", _lvl2)
+
     # ── ⑧ A4 **积压进判读**的回归（2026-11-04，DEF-20261103-16）──────────────────────
     #   缺陷单要求「把积压数造到阈值以上 ⇒ 判词必须变」—— 这里造真积压（内存 ann 夹具：
     #   N 条关键范围公告 + 零 md_index 行），**真跑 a4_markdown 本体**，不是只测纯函数。
@@ -819,7 +938,7 @@ def _self_test() -> int:
         and a4_level(n_pending=A4_PENDING_FAIL + 1, n_fail=0) == "FAIL"))
     _shutil.rmtree(_tmp, ignore_errors=True)    # 自检不留残骸（每次跑门禁都会执行）
 
-    print("公告质检自检：%s" % ("通过（A3 六例 + A5 六例 + A4 七例）" if ok else "不通过"))
+    print("公告质检自检：%s" % ("通过（A3 六例 + A5 十二例 + A4 七例）" if ok else "不通过"))
     return 0 if ok else 1
 
 

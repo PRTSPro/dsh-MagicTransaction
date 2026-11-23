@@ -44,7 +44,7 @@ from live_crypto import tick as T                                    # noqa: E40
 
 PASS = FAIL = 0
 CRYPTO = _REPO / "apps" / "strategy" / "examples" / "crypto"
-STRATEGY = CRYPTO / "crypto_magic_r1_b.py"     # 生产同款三腿策略（只读文件，不联网）
+STRATEGY = CRYPTO / "magic" / "crypto_magic_r1_b.py"     # 生产同款三腿策略（只读文件，不联网）
 
 #: 一次真实结算的时间（2026-11-15T00:00:00Z）与其 8 小时后的下一次结算
 T0 = 1763164800000                              # 2026-11-15T00:00:00Z

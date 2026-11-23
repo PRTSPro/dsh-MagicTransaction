@@ -52,15 +52,17 @@ V2 = _V2
 sys.path.insert(0, str(V2 / "质检"))
 
 CMD = "加密事实层自愈"
-KNOWN = ("--apply", "--max-days", "--budget", "--json", "--self-test", "--help", "-h")
+KNOWN = ("--apply", "--dry-run", "--max-days", "--budget", "--json", "--self-test",
+         "--help", "-h")
 # 2026-10-31（门禁「CLI 契约」F6）：未知旗标拒绝改走**共享** `_cli.guard_argv` ——
 #   本脚本原来手写了一份等价的 unknown 检查，行为正确但 F6 是**静态**判据，只认
 #   `_cli.guard_argv` / argparse ⇒ 被判"无拒绝路径"（假红）。改共享实现 = 判据能看见，
 #   且与全仓 CLI 口径（--help 可降级 / 拼错旗标 fail-fast rc=2）真正同源。
 from _cli import guard_argv                                  # noqa: E402
 _VALUE = ("--max-days", "--budget")
-_USAGE = ("用法：加密事实层自愈.py [--apply] [--max-days N] [--budget 秒] [--json] "
-          "[--self-test] [--help]")
+_USAGE = ("用法：加密事实层自愈.py [--apply | --dry-run] [--max-days N] [--budget 秒] "
+          "[--json] [--self-test] [--help]\n"
+          "  --dry-run 显式干跑（只读：不写事实层/业务层）；与 --apply 同时给时 **--dry-run 优先**")
 
 
 def _log(m: str) -> None:
@@ -99,6 +101,18 @@ def verify_no_shrink(before: dict, after: dict, items) -> list:
     return bad
 
 
+def resolve_apply(argv) -> bool:
+    """`--apply` 与 `--dry-run` 同时给时 **`--dry-run` 优先**（fail-safe）。纯函数，自检覆盖。
+
+    病灶（2026-11-19，CLI 体检 W11）：本脚本**默认就是干跑**（不带 `--apply` 只报计划），
+    快照上却因为没有 `--dry-run` 这个**字面旗标**被判「写数据层却没有 dry-run」。
+    补旗标的同时把"两个都给"的口径钉死：**宁可少跑一次，也不许误写**。
+    """
+    if "--dry-run" in argv:
+        return False
+    return "--apply" in argv
+
+
 def _self_test() -> int:
     bad = []
 
@@ -130,12 +144,32 @@ def _self_test() -> int:
     v3 = verify_no_shrink({("Z", "1h", "2026-10-05"): 24}, {("Z", "1h", "2026-10-05"): 0}, it)
     ck("⑤非 fact_stale 单元不在此步职责内", not v3, v3)
 
+    # ⑥ `--dry-run` / `--apply` 口径（2026-11-19 补 W11 旗标时钉死）
+    ck("⑥不带旗标 ⇒ 干跑（默认只读）", resolve_apply([]) is False)
+    ck("⑥--apply ⇒ 真跑", resolve_apply(["--apply"]) is True)
+    ck("⑥--dry-run ⇒ 干跑", resolve_apply(["--dry-run"]) is False)
+    # 负例化身：把 resolve_apply 的 `--dry-run` 判断删掉（改成 `return "--apply" in argv`）
+    #   ⇒ 两个都给时会真跑 ⇒ 本条必须红。
+    ck("⑥两个都给 ⇒ **--dry-run 优先**（宁可少跑也不误写）",
+       resolve_apply(["--apply", "--dry-run"]) is False,
+       resolve_apply(["--apply", "--dry-run"]))
+
+    # ⑦ 接线顺序钉：`main()` 的干跑早退必须在**任何子进程写**之前（纯结构断言，不跑真活）
+    import inspect as _insp
+    _ms = _insp.getsource(main)
+    _i_dry = _ms.find("【dry-run】")
+    _i_sub = _ms.find("subprocess.run")
+    ck("⑦main 里有 resolve_apply 接线", "resolve_apply(argv)" in _ms)
+    ck("⑦干跑早退在所有 subprocess.run 之前", 0 < _i_dry < _i_sub, (_i_dry, _i_sub))
+    # 负例化身：把 `if not apply_:` 那段删掉（干跑直接往下跑真活）⇒ `_i_dry == -1` ⇒ 必红。
+
     if bad:
         _log("✗ self-test 失败：")
         for b in bad:
             _log("   - " + b)
         return 1
-    _log("✓ self-test 全部通过（7 例：按日聚合/max_days 截断/根数变多·不变·变 0/单元消失/范围外）")
+    _log("✓ self-test 全部通过（15 条：按日聚合/max_days 截断/根数变多·不变·变 0/单元消失/"
+         "范围外/--dry-run 与 --apply 口径/干跑早退顺序）")
     return 0
 
 
@@ -161,7 +195,7 @@ def main() -> int:
     if "--self-test" in argv:
         return _self_test()
     as_json = "--json" in argv
-    apply_ = "--apply" in argv
+    apply_ = resolve_apply(argv)
     max_days = 3
     budget = 600
     for i, a in enumerate(argv):

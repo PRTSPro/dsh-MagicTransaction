@@ -12,9 +12,10 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import numpy as np
@@ -275,6 +276,11 @@ class LoadedStrategy:
     #: 不再按 `source` 路径重读 —— 相对路径 + 换 cwd 会让重读失败，而失败若被吞成 ""
     #: 就等于"检测静默失效"（实测：`--strategy ../工作区/…` 那种写法下告警不出现）。
     source_text: str = ""
+    #: 正式注册版本的**声明**（sidecar `<name>.spec.json`；2026-11-22 布局规范）。
+    #: 只从文件路径加载时填（`loads()` 的内联源码没有 sidecar ⇒ 空 dict）。
+    #: 声明放 sidecar 而不是源码里：源码 sha256 是准入证据的绑定键，改一个字节就废证据
+    #: （见 `apps/strategy/layout.py` 文档串）。消费方（部署/监控/审计）读 `strat.spec`。
+    spec: dict = field(default_factory=dict)
 
     @property
     def name(self) -> str:
@@ -396,10 +402,17 @@ def loads(src: str, source: str = "<inline>") -> LoadedStrategy:
 
 
 def load(path: str) -> LoadedStrategy:
-    """从文件加载策略（含 sha256 指纹）。"""
+    """从文件加载策略（含 sha256 指纹 + 正式版本声明 sidecar）。"""
     try:
         with open(path, encoding="utf-8") as f:
             src = f.read()
     except OSError as e:
         raise BadArgs(f"读取策略失败 {path}: {e}") from e
-    return loads(src, source=path)
+    strat = loads(src, source=path)
+    # 2026-11-22 布局规范：正式注册版本的**声明**放 sidecar（`<name>.spec.json`），
+    # 不写进源码 —— 源码 sha256 是准入证据的绑定键（`admission.find_run` 认
+    # `run.json.strategy_sha256`），改一个字节就废掉线上证据；sidecar 零副作用。
+    # 惰性 import 防循环（layout 顶层要 import 本模块的 DOMAIN_DIRS）。
+    from . import layout
+
+    return dataclasses.replace(strat, spec=layout.load_spec(path) or {})

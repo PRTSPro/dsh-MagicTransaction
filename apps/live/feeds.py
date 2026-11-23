@@ -144,7 +144,9 @@ def waterline_lag(waterline: str, now=None) -> int:
 def etf_latest_day() -> str:
     r"""**ETF 事实层**最新交易日（YYYYMMDD）—— `bars="etf"` 策略的水位判据。
 
-    🔴 为什么单开：ETF 策略的数据源是独立事实层（`parquet_v2\etf\etf_day`），
+    🔴 为什么单开：ETF 策略的数据源是独立事实层（`fact\etf\etf_day`，由
+    `scripts\v2\路径.py::FACT_ROOT` 决定；**旧名** `parquet_v2\etf\etf_day` = 2026-10-17
+    三层迁移前的 E 盘路径，该目录已删），
     与业务层 `biz.day_adj`/`indlake.ind_day` **不是同一条链路**（ETF 日更是 ⑥c 步）。
     用 biz/ind 水位判 ETF 会给出**假绿**（biz 到了、ETF 层没到 ⇒ 拿旧数据出信号）。
     """

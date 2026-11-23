@@ -767,6 +767,80 @@ def _prefix_problems(declared, prod_cols) -> list:
     return probs
 
 
+#: 🔴 2026-11-19（Lead m03244 派单）：R5 的覆盖面自检原来只认「写库模块」——
+#:   凡是 `落地\加密*.py` 里出现 `INSERT INTO` 就必须进 `src` 名单，否则判红。
+#:   但 `加密mark补史.py` 属于**只写原始层 + 事实层**的模块：它源码里的 `INSERT INTO`
+#:   只出现在 `--self-test` 的内存临时表 `_t` 上（`con.execute("INSERT INTO _t VALUES (?,?,?,?,?)", r)`），
+#:   业务层一行不写。硬塞进"写库模块"名单会让 R5 的 ①②③ 三条断言对它无意义（它没有落表列序可对），
+#:   而把它排除在射程外又是"判据静默缩水"（正是这条自检要防的假绿）。
+#:   ⇒ 新增**非写库分支**：这类模块也必须**在册**，但用**不同的断言** ——
+#:     不许出现业务层表名上的 INSERT、不许 import 挂载层/重建模块、不许调用 lake 写入口。
+#:   ⚠️ 加新模块时必须写明"为什么只写 fact"，并让下面 ⑤ 的负例继续能红。
+FACT_ONLY_WRITERS = {
+    "加密mark补史.py": "只写原始层 + 事实层（经 加密事实层.archive_fact_upsert）；业务层由 加密重建.py 的 load 步骤负责",
+}
+
+
+def _insert_targets(text: str) -> list:
+    """取**真正会发出去**的 `INSERT INTO <表>` 目标表名（小写）。
+
+    与 `_insert_star_violations` 同一套 ast 口径（只看 `.execute/.executemany` 的实参），
+    避免把注释/文档字符串里的示例 SQL 算进来。
+    """
+    import ast
+    import re
+    pat = re.compile(r"INSERT\s+INTO\s+([A-Za-z_][\w.]*)", re.I)
+    out = []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return out
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("execute", "executemany")):
+            continue
+        parts = []
+        for a in list(node.args) + [k.value for k in node.keywords]:
+            if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                parts.append(a.value)
+            elif isinstance(a, ast.JoinedStr):
+                parts.extend(v.value for v in a.values
+                             if isinstance(v, ast.Constant) and isinstance(v.value, str))
+        for m in pat.finditer("".join(parts)):
+            out.append(m.group(1).split(".")[-1].lower())
+    return out
+
+
+def _fact_only_violations(text: str, prod: dict) -> list:
+    """只写事实层的模块：静态确认它**真的**没碰业务层（返回非空 = 红）。"""
+    import ast
+    probs = []
+    biz = {k.lower() for k in prod}
+    lake = sorted({t for t in _insert_targets(text) if t in biz})
+    if lake:
+        probs.append("出现业务层表上的 INSERT：" + "、".join(lake))
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return probs + ["源码语法坏 —— 无法静态确认「只写事实层」"]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for al in node.names:
+                if al.name.split(".")[0] in ("lakedb", "加密重建"):
+                    probs.append(f"import {al.name}（业务层挂载/重建模块）")
+        elif isinstance(node, ast.ImportFrom):
+            mod = (node.module or "").split(".")[0]
+            if mod in ("lakedb", "加密重建"):
+                probs.append(f"from {node.module} import …（业务层挂载/重建模块）")
+        elif isinstance(node, ast.Call):
+            fn = getattr(node.func, "id", "") or getattr(node.func, "attr", "")
+            if fn in ("lake_attach", "fill_mark_price_rows"):
+                probs.append(f"调用 {fn}(…)（业务层写入口）")
+    return probs
+
+
+
 def _module_source(fname: str) -> str:
     """读写库模块的源码文本（**不 import** —— 见 case_r5 的说明）。
 
@@ -858,12 +932,17 @@ def case_r5() -> None:
     #    不在这里一把扫（那是"一个判据管全部"的假安心，也会让本判据天天红）。
     _writers = sorted(p.name for p in _land.glob("加密*.py")
                       if "INSERT INTO" in p.read_text(encoding="utf-8", errors="replace"))
-    _miss = [n for n in _writers if n not in src]
+    # 非写库分支（只写 fact 的模块）也算"在册"，但走 ⑤ 的不同断言
+    _miss = [n for n in _writers if n not in src and n not in FACT_ONLY_WRITERS]
     if _miss:
         bad("R5 扫描面覆盖加密域全部写库模块",
-            "落地\\加密*.py 里出现 INSERT INTO 但没进 R5 名单：%s（判据射程缩水 = 假绿）" % "、".join(_miss))
+            "落地\\加密*.py 里出现 INSERT INTO 但没进 R5 名单（写库名单或只写事实层名单）：%s"
+            "（判据射程缩水 = 假绿）" % "、".join(_miss))
     else:
-        ok("R5 扫描面覆盖加密域全部写库模块", "%d 个加密写库模块全部在名单内" % len(_writers))
+        ok("R5 扫描面覆盖加密域全部写库模块",
+           "%d 个含 INSERT INTO 的加密模块全部在册（其中写库 %d + 只写事实层 %d）"
+           % (len(_writers), len([n for n in _writers if n in src]),
+              len([n for n in _writers if n in FACT_ONLY_WRITERS])))
 
     # ---- ① 三个写库模块的**真正会执行**的 SQL 里不许有位置式 `INSERT INTO … SELECT *`
     hits = []
@@ -930,6 +1009,35 @@ def case_r5() -> None:
         ok("R5 负例：判据能红", "位置式 INSERT / 列序错位 / 多一列 —— 三条都判红")
     else:
         bad("R5 负例：判据能红", f"只红 {n_neg}/3 条（判据失效，比不判更危险）")
+
+    # ---- ⑤ 非写库分支：只写事实层的模块必须在册，且静态确认它真的没碰业务层
+    fp = []
+    for name in sorted(FACT_ONLY_WRITERS):
+        p = _land / name
+        if not p.is_file():
+            fp.append(f"{name} 已登记但文件不存在（名单该收紧）")
+            continue
+        for pr in _fact_only_violations(p.read_text(encoding="utf-8", errors="replace"), prod):
+            fp.append(f"{name}: {pr}")
+    if fp:
+        bad("R5 非写库分支：只写事实层的模块不许碰业务层", "；".join(fp[:4]))
+    else:
+        ok("R5 非写库分支：只写事实层的模块不许碰业务层",
+           "%d 个在册（%s），0 处业务层 INSERT/挂载/写入口"
+           % (len(FACT_ONLY_WRITERS), "、".join(sorted(FACT_ONLY_WRITERS))))
+
+    # ---- ⑥ ⑤ 的负例：形状喂进去必须红（否则"在册"只是张纸）
+    n_neg2 = 0
+    if _fact_only_violations('con.execute("INSERT INTO funding (symbol) VALUES (1)")', prod):
+        n_neg2 += 1                      # 业务层表上的 INSERT
+    if _fact_only_violations('from lakedb import lake_attach\nlake_attach(con, "crypto")', prod):
+        n_neg2 += 1                      # 挂载业务层
+    if not _fact_only_violations('con.execute("INSERT INTO _t VALUES (?,?,?,?,?)", rows)', prod):
+        n_neg2 += 1                      # 正控：临时表 INSERT 不许被误判
+    if n_neg2 == 3:
+        ok("R5 非写库分支负例：判据能红", "业务层 INSERT / lake_attach / 临时表正控 —— 三条都对")
+    else:
+        bad("R5 非写库分支负例：判据能红", f"只对 {n_neg2}/3 条")
 
 
 # ---------------------------------------------------------------- main

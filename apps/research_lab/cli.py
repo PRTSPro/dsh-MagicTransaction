@@ -15,6 +15,8 @@
     cli.py ts-native-run --rounds 6      # 时序多轮（>5min 后台；1h 面板）
     cli.py ts-native-verify --run latest # 时序终验（全窗口 + ts_gate 四门）
     cli.py ts-gate --run latest          # 时序四门判档汇总
+    cli.py ts-parity                     # heldout↔侧账本逐位对拍（可证伪，带 --self-test）
+    cli.py ts-perf                       # evaluate_factor 分段计时基线（诊断，不改生产语义）
   【回退 · Docker 栈】旧栈原位保留作证据/回退（不删，判据 F1/F6/F8 依赖）：
     doctor / h5 / run / selftest / parity / report（见各 cmd_ 函数）
 
@@ -388,6 +390,8 @@ def cmd_ts_native_run(a: argparse.Namespace) -> int:
         cmd.append("--ignore-memory")
     if getattr(a, "model", None):
         cmd.extend(["--model", str(a.model)])
+    if getattr(a, "timeout", None):
+        cmd.extend(["--timeout", str(a.timeout)])
     return _sh(cmd, cwd=str(ROOT))
 
 
@@ -436,6 +440,26 @@ def cmd_ts_gate(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ts_parity(a: argparse.Namespace) -> int:
+    """时序栈 heldout_metrics↔侧账本逐位对拍（可证伪）。"""
+    if getattr(a, "self_test", False):
+        return _sh([str(PY), str(TS_APP / "ts_parity.py"), "--self-test"], cwd=str(ROOT))
+    panel = Path(a.panel) if getattr(a, "panel", None) else TS_PANEL_DEFAULT
+    cmd = [str(PY), str(TS_APP / "ts_parity.py"), "--panel", str(panel)]
+    if getattr(a, "syms", None):
+        cmd += ["--syms", str(a.syms)]
+    return _sh(cmd, cwd=str(ROOT))
+
+
+def cmd_ts_perf(a: argparse.Namespace) -> int:
+    """时序栈 evaluate_factor 分段计时基线（诊断，不改生产语义）。"""
+    panel = Path(a.panel) if getattr(a, "panel", None) else TS_PANEL_DEFAULT
+    cmd = [str(PY), str(TS_APP / "ts_perf.py"), "--panel", str(panel)]
+    if getattr(a, "syms", None):
+        cmd += ["--syms", str(a.syms)]
+    return _sh(cmd, cwd=str(ROOT))
+
+
 def _resolve_ts_run(spec: str | None) -> Path | None:
     if not spec or spec == "latest":
         cands = sorted(p for p in TS_RUNS_DIR.glob("*") if p.is_dir()) if TS_RUNS_DIR.exists() else []
@@ -481,6 +505,8 @@ def main() -> int:
     p.add_argument("--rounds", type=int, default=6)
     p.add_argument("--panel", default="", help="1h 全窗口面板 parquet；默认多币赛道 _panel2")
     p.add_argument("--model", default="", help="OpenCode 模型（默认用 driver 内 ADATA_TS_MODEL）")
+    p.add_argument("--timeout", type=int, default=1200,
+                   help="单轮 agent 超时秒（默认 1200；超时只跳过本轮，不毁整批）")
     p.add_argument("--ignore-memory", action="store_true", help="跳过内存红线自检（留痕用，别当默认）")
     p.set_defaults(fn=cmd_ts_native_run)
     p = sub.add_parser("ts-native-verify", help="时序栈终验：全窗口 + ts_gate 四门")
@@ -493,6 +519,15 @@ def main() -> int:
     p = sub.add_parser("ts-gate", help="时序栈四门判档汇总（读 verdicts.jsonl）")
     p.add_argument("--run", default="latest")
     p.set_defaults(fn=cmd_ts_gate)
+    p = sub.add_parser("ts-parity", help="时序栈 heldout↔侧账本逐位对拍（可证伪）")
+    p.add_argument("--panel", default="", help="1h 全窗口面板 parquet")
+    p.add_argument("--syms", type=int, default=None, help="只取前 N 标的（快速烟测）")
+    p.add_argument("--self-test", action="store_true", help="判据自检（含能变红例，不读面板）")
+    p.set_defaults(fn=cmd_ts_parity)
+    p = sub.add_parser("ts-perf", help="时序栈 evaluate_factor 分段计时基线（诊断）")
+    p.add_argument("--panel", default="", help="1h 全窗口面板 parquet")
+    p.add_argument("--syms", type=int, default=None, help="只取前 N 标的（快速烟测）")
+    p.set_defaults(fn=cmd_ts_perf)
 
     # ---- Docker 回退栈（原位保留作证据/回退；判据 F1/F6/F8 依赖，勿删）----
     sub.add_parser("doctor", help="[回退] 体检").set_defaults(fn=cmd_doctor)

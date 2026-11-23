@@ -3,7 +3,9 @@
 ⑫ 财务质检(ducklake_fin 全链路巡检)
 用法：%PY% scripts\v2\质检\财务质检.py [--json] [--self-test]
 ========================================
-检查项:T1 表齐全与行数水位 / T2 gpcw 期文件新鲜度 / T3 指标互验抽样
+检查项:T1 表齐全与行数水位 / **T2 gpcw 当期覆盖率**（相对去年同期行数，fail-closed；
+      2026-11-19 收严 —— 旧版只判「期号存在」，2026Q3 只有 4 行空壳仍报 ✓，见 T2 处注释）/
+      T3 指标互验抽样
       (ind_calc vs tsh_* 冻结基线,跨源一致性) / T4 公告流新鲜度
       **T6a 财务九视图年集合 ⊇ 事实层年份**（DEF-20261026-39：视图曾是**冻结年列表**，
       唯一重铸入口在链外 + tushare 凭据双死 ⇒ 新一年文件落盘后永远读不到；
@@ -84,8 +86,88 @@ def tsh_marks(reg: dict, live: dict) -> list:
     return out
 
 
+#: T2 覆盖率阈值（2026-11-19 定）。依据 = `src_gpcw` 全部 121 期实测：**同比同季**（同年
+#: 上一季类型，如 20260930 vs 20250930）覆盖率在 2010 年后 116 组里最小 **100.0%**（除本次空壳）、
+#: 均值 106.1% —— 季度申报家数逐年只增不减，取 90% 留 10pp 余量，既不误杀正常波动
+#: （2010+ 无一例低于 100%），又能把「4 行空壳 / 半批」这类实质缺期钉死（0.1% / 54.8%）。
+COVER_MIN_RATIO = 0.90
+
+
+def _yoy_period(period: str) -> str:
+    """去年的同季报告期（`20260930` → `20250930`）。"""
+    return str(int(period[:4]) - 1) + period[4:]
+
+
+def period_coverage(counts: dict, exp, min_ratio: float = COVER_MIN_RATIO):
+    """**纯函数**：当期（应到披露期 `exp`）的**行数覆盖率**判读 —— T2 收严后的判据本体。
+
+    为什么不再判「期号存在」（2026-11-19 实测教训）：2026Q3 通达信源侧 `gpcw20260930.zip`
+    只发来 4 家公司（源侧空壳，解析没错），`MAX(period) >= EXP` 恒真 ⇒ 财务质检 17 项全绿，
+    而 `v_gpcw_core` 当期从 5,568 行掉到 **4 行（-99.9%）**。判据必须看**行数**、要有**锚点**。
+
+    - `counts`：`{period: rows}`（`period` = `YYYYMMDD` 字符串）
+    - 锚点 = **去年同季**（`_yoy_period`）；库里没有去年同季 ⇒ 退到 `< exp` 的最近一期；
+      两者都没有 ⇒ **判红**（没有锚点就没法证明当期是全的，fail-closed）
+    - 判绿条件：`n_exp >= min_ratio * n_anchor`（`n_anchor > 0`）
+    - `exp is None`（尚未到任何披露期）⇒ 判绿并说明「无到期期次」（不是"数据没问题"）
+
+    返回 `(ok, detail, meta)`；`meta` 供调用方留痕（`anchor` / `ratio` / `n_exp`）。
+    """
+    counts = {str(k): int(v) for k, v in counts.items()}
+    if exp is None:
+        return True, "无到期期次（尚未过披露截止日+30 天宽限）", {"anchor": None}
+    n_exp = counts.get(str(exp), 0)
+    anchor = _yoy_period(str(exp))
+    if anchor not in counts:
+        priors = [p for p in counts if p < str(exp)]
+        anchor = max(priors) if priors else None
+    if anchor is None:
+        return False, f"当期 {exp} {n_exp:,} 行，但库内没有任何更早的期可做锚点 ⇒ 判红（fail-closed）", \
+            {"anchor": None, "n_exp": n_exp}
+    n_anchor = counts[anchor]
+    if n_anchor <= 0:
+        return False, f"当期 {exp} {n_exp:,} 行 / 锚点 {anchor} 0 行（锚点自身是空的）⇒ 判红", \
+            {"anchor": anchor, "n_exp": n_exp}
+    ratio = n_exp / n_anchor
+    ok = n_exp > 0 and ratio >= min_ratio
+    detail = (f"当期 {exp} {n_exp:,} 行 / 锚点 {anchor} {n_anchor:,} 行 = {ratio:.2%}"
+              f"（阈值 {min_ratio:.0%}）")
+    if not ok:
+        detail += " ⇒ **当期实质缺期**（源侧空壳/半批，或落地退化）；补数见 落地\\财务东财补期.py"
+    return ok, detail, {"anchor": anchor, "ratio": round(ratio, 6), "n_exp": n_exp}
+
+
+def t2_verdict(counts: dict, exp, min_ratio: float = COVER_MIN_RATIO):
+    """**纯函数**：T2 的综合判读 —— **应到期** 与 **库内最新期** 两处覆盖率都不许塌。
+
+    为什么还要判「库内最新期」（2026-11-19 实测踩到的第二重盲区）：
+    `expected_period()` 带 **+30 天宽限**（三季报 10/31 截止 ⇒ 11/30 才"应到"），
+    而 `20260930` 的空壳（4 行）在 11-19 就已经躺在库里 —— 只判"应到期"的话，
+    一次明确的缺期能光明正大绿到 11-30；等它"应到"之后，只要期号存在也照样绿（旧判据）。
+    故：**库里已经有的期**就必须是全的，与披露宽限期无关。
+
+    返回 `(ok, detail, meta)`；`meta` = `{期: period_coverage 的 meta}`。
+    """
+    counts = {str(k): int(v) for k, v in counts.items()}
+    latest = max(counts) if counts else None
+    targets = []                                     # [(标签, 期)]
+    if exp is not None:
+        targets.append(("应到期", str(exp)))
+    if latest is not None and (exp is None or str(latest) not in (str(exp),)):
+        targets.append(("库内最新", str(latest)))
+    if not targets:
+        return False, "库内没有任何期次（src_gpcw 空表）", {}
+    oks, details, metas = [], [], {}
+    for label, p in targets:
+        o, d, m = period_coverage(counts, p, min_ratio)
+        oks.append(o)
+        details.append(f"{label} {d}")
+        metas[p] = m
+    return all(oks), "；".join(details), metas
+
+
 def _self_test() -> int:
-    """T6 的**能变红**回归（DEF-20261026-39）。不连库、不联网。
+    """T6 的**能变红**回归（DEF-20261026-39）+ T2 覆盖率回归（2026-11-19 收严）。不连库、不联网。
 
     负例化身：把 `tsh_marks` 的 `drift` 分支删掉 ⇒ ② 红；把 `unregistered` 分支删掉 ⇒ ③ 红；
     让 `frozen_registry` 不问必填 ⇒ ④ 红。
@@ -135,7 +217,39 @@ def _self_test() -> int:
         ck(f"⑥ 现网登记册可解析（{len(_reg)} 张冻结表）", len(_reg) >= 8, len(_reg))
     except Exception as e:                                        # noqa: BLE001
         ck("⑥ 现网登记册可解析", False, f"{type(e).__name__}: {e}")
-    print("财务质检自检：%s" % ("通过（6 例）" if ok else "不通过"))
+
+    # ── T2 覆盖率判据（2026-11-19 收严）：每条都是「旧判据『期号存在即绿』会漏掉」的形态 ──
+    ok1, d1, _ = period_coverage({"20260630": 5568, "20250630": 5545}, "20260630")
+    ck("⑦ 正常期 5,568 / 去年同期 5,545 = 100.4% ⇒ 绿", ok1, d1)
+    ok2, d2, _ = period_coverage({"20260930": 4, "20250930": 5470}, "20260930")
+    ck("⑧🔴 源侧空壳期（4 行 / 去年同期 5,470 = 0.07%）⇒ 必须红", not ok2 and "0.07%" in d2, d2)
+    ok3, d3, _ = period_coverage({"20250630": 5545}, "20260630")
+    ck("⑨🔴 当期完全缺失（只有去年期）⇒ 必须红", not ok3, d3)
+    ok4, d4, _ = period_coverage({"20260930": 3000, "20250930": 5470}, "20260930")
+    ck("⑩🔴 半批（3,000 / 5,470 = 54.84%）⇒ 必须红", not ok4, d4)
+    ok5a, _, _ = period_coverage({"20260930": 4900, "20250930": 5470}, "20260930")
+    ok5b, _, _ = period_coverage({"20260930": 5000, "20250930": 5470}, "20260930")
+    ck("⑪ 阈值位置钉死：89.58% 红 / 91.41% 绿（阈值 90%）", (not ok5a) and ok5b,
+       f"{ok5a}/{ok5b}")
+    ok6, d6, _ = period_coverage({"20260930": 5809}, "20260930")
+    ck("⑫ 无任何锚点（库内无更早期）⇒ 不判绿（fail-closed）", not ok6, d6)
+    ok7, d7, _ = period_coverage({"20260630": 5568}, None)
+    ck("⑬ 未到期（exp=None）⇒ 绿且说明『无到期期次』", ok7 and "无到期期次" in d7, d7)
+    ok8, _, m8 = period_coverage({"20261231": 5500, "20270331": 5600}, "20270331")
+    ck("⑭ 缺同比期 ⇒ 退到最近上期当锚点（锚点写进 meta，判据不静默）",
+       ok8 and m8["anchor"] == "20261231", f"{ok8}/{m8}")
+    # ⑮~⑰：T2 的**第二重盲区**回归（宽限期内已到库的空壳也必须红）
+    ok9, d9, _ = t2_verdict({"20250630": 5545, "20260630": 5568, "20260930": 4},
+                            "20260630")
+    ck("⑮🔴 应到期(20260630)达标、但库内最新期 20260930 只有 4 行 ⇒ 必须红",
+       (not ok9) and "20260930" in d9, d9)
+    ok10, d10, _ = t2_verdict({"20250630": 5545, "20260630": 5568}, "20260630")
+    ck("⑯ 应到期达标且无更新空壳期 ⇒ 绿", ok10, d10)
+    ok11, d11, _ = t2_verdict({"20250630": 5545, "20260630": 5000, "20260930": 5500},
+                              "20260630")
+    ck("⑰ 应到期偏低（5,000/5,545=90.17% 刚过线）且最新期正常 ⇒ 绿（阈值不误杀）",
+       ok11, d11)
+    print("财务质检自检：%s" % ("通过（17 例）" if ok else "不通过"))
     return 0 if ok else 1
 
 
@@ -214,13 +328,25 @@ for t, lo in [("tsh_income", 400_000), ("tsh_fina_indicator", 500_000),
     n = con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
     check(f"T1.{t}", n >= lo, f"{n:,} 行(水位 {lo:,})")
 
-# T2 gpcw 期文件新鲜度（2026-10-03 review MINE-02）：
-# 原判据写死 `p >= "20260630"` —— 只要该期在表里就**永远为真**（当前 max 恰为 20260630），
-# gpcw 断供也报 ✓。现改为对「最近一个已过披露截止日(+30 天宽限)的报告期」下界。
+# T2 gpcw 当期覆盖率（2026-11-19 收严，**取代**「期号存在即绿」）：
+# 旧判据（2026-10-03 MINE-02 版）写 `MAX(period) >= EXP` —— 只要该**期号**在表里就恒真。
+# 2026-11-19 实测打脸：通达信源侧 `gpcw20260930.zip` 只发来 4 家公司（源侧空壳），
+# `MAX(period)=20260930 >= EXP` ⇒ 17 项全绿，而 `v_gpcw_core` 当期 5,568 → **4 行（-99.9%）**，
+# 缺口静默挂了 61 天。现判据 = **行数覆盖率**，且同时判两处（`t2_verdict`）：
+#   ① **应到期** `EXP`（`expected_period`）相对去年同期同季（无则最近上期）的覆盖率；
+#   ② **库内最新期**（`latest` > `EXP` 时）—— 30 天披露宽限让"应到期"落后于库里已有的期，
+#      2026-11-19 实测：`EXP=20260630`（Q3 的 10/31 截止 +30 天 = 11/30 才"应到"），
+#      而 20260930 的空壳早就躺在库里 ⇒ 只判 ① 会一直绿到 11-30。
+# 阈值 `COVER_MIN_RATIO`（依据见该常量注释）；判据本体 = 纯函数 `period_coverage` / `t2_verdict`
+# （`--self-test` ⑦~⑰ 钉死「空壳/缺失/半批/无锚点/宽限期内空壳」必须红的形态）。
 EXP = expected_period(TODAY)
-p = con.execute("SELECT MAX(period) FROM src_gpcw WHERE period <= ?", [TODAY]).fetchone()[0]
-check("T2.gpcw最新期", p is not None and (EXP is None or p >= EXP),
-      f"最新期 {p}（下界 {EXP}）")
+_counts = {str(_p): int(_n) for _p, _n in con.execute(
+    "SELECT period, COUNT(*) FROM src_gpcw GROUP BY 1").fetchall()}
+_ok, _detail, _meta = t2_verdict(_counts, EXP)
+check("T2.gpcw当期覆盖率", _ok, _detail)
+note("T2b.gpcw期集合", f"库内 {len(_counts)} 期，最新 {max(_counts) if _counts else '无'}；"
+                      f"应到披露期 {EXP}，锚点 "
+                      + "；".join(f"{k}→{v.get('anchor')}" for k, v in _meta.items()))
 
 # T3 指标互验抽样:roe/grossprofit_margin/netprofit_margin 与冻结基线逐值比对
 pairs = con.execute("""

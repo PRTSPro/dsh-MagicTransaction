@@ -1,20 +1,32 @@
 {
   "_doc": "预设装配登记：源 cordis.patch.yml 的 sha256 + 新会话该看到的原文串。改完 yml 必须 set_bundle false→true 再跑 --mark-reconciled；判据 = 预设体检.py::check 组（门禁「预设域」）。",
   "source": "E:\\A-data\\apps\\dsh_modes_preset\\cordis.patch.yml",
-  "source_sha256": "73321067860aa482e72ef3b660b6c167aded4474307f3068cc8503d7bfc4ae71",
-  "reconciled_at": "2026-11-14T08:39:55",
+  "source_sha256": "202732018e99fe446954008b0fab4a4effb9596f1d564355f8eb0e1ca2cb4a37",
+  "reconciled_at": "2026-11-22T10:28:13",
   "reconcile_command": "plugin_manager set_bundle target=@local/dsh-modes-preset enabled=false → true（两步都须 application=applied）",
   "persona_expect": [
-    "50 域",
-    "29 域",
-    "80 域",
+    "55 域",
+    "31 域",
+    "86 域",
     "一处三模式"
   ],
   "persona_stale_markers": [
+    "54 域",
+    "30 域",
+    "85 域",
+    "53 域",
+    "29 域",
+    "84 域",
+    "50 域",
+    "83 域",
     "48 域",
     "28 域",
     "77 域",
+    "47 域",
+    "27 域",
+    "76 域",
     "一处两模式"
   ],
-  "new_session_verified_at": ""
+  "new_session_verified_at": "2026-11-22T10:28:41",
+  "new_session_verified_note": "已开新会话逐字核 persona 出现 persona_expect 全部串、无 stale 标记"
 }

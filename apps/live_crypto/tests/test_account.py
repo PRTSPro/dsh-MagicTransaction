@@ -125,7 +125,7 @@ def test_strategy_resolution():
 
     from live_crypto.intraday import load_spec
 
-    magic = str(REPO / "apps" / "strategy" / "examples" / "crypto" / "crypto_magic_r1_b.py")
+    magic = str(REPO / "apps" / "strategy" / "examples" / "crypto" / "magic" / "crypto_magic_r1_b.py")
     old = os.environ.pop("ADATA_CRYPTO_STRATEGY_FILE", None)
     try:
         chk("G1 无 env ⇒ 内置缺省（panic 那支）",

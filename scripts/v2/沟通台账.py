@@ -21,6 +21,10 @@
 >                   `--status`/`--understood` 仍是单值（set 语义）。
 >                   （2026-11-08 修：此前一律覆盖式取值 ⇒ 连发 3 条 `--dispatch` 只记最后 1 条）
 >   close  <id> --result T
+> 🔴 2026-11-23（WAIT-20261122-04）：`kind ∈ {dev, mixed}` 的台账置 done（`update --status done`
+>    或 `close`）前，必须已写**实际派单**（分派段不再只有「（尚未派单）」）且正文里有
+>    **产物绝对路径**（`X:\…` 或 `\\server\…`）；缺任一项 ⇒ rc=1 拒绝写入并逐项说明缺什么。
+>    **无 `--force`、不批量改写历史 done 台账**（放宽判据须老板拍板；只对新写入/新变更生效）。
 >   --self-test   纯函数 + 临时目录自检（含负例：坏 frontmatter/非法状态必须被报出来）
 > 退出码：0 成功 / 1 失败（--self-test 时 0 = 全部用例通过）/ 2 用法错误
 """
@@ -31,7 +35,7 @@ import re
 import shutil
 import sys
 import tempfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
@@ -139,6 +143,15 @@ def _section_bounds(lines: list[str], section: str) -> tuple[int, int] | None:
 
 _PLACEHOLDER_RE = re.compile(r"^（(?:尚未|暂无)[^）]*）\s*$")
 
+#: `done` 校验的扫描面：派单 / 证据与状态 / 汇报记录（老板原话里的路径不算"产物路径"）。
+_DONE_SCAN_SECTIONS = ("分派", "证据与状态", "汇报记录")
+#: Windows 绝对路径（盘符 `X:\…`、`X:/…` 或 UNC `\\server\…`）。
+#: 前视用 ASCII 类（不用 `\w`：中文也算 `\w`，会把「见E:\…」误排除）；同时排除 URL 的 `s://`。
+_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9+.\-])[A-Za-z]:[\\/][^\s`'\"）)，。；]+"
+    r"|\\\\[A-Za-z0-9._$-]+[\\/]"
+)
+
 
 def _append_section(text: str, section: str, line: str) -> str:
     """在指定段末尾追加一行（先清掉"（尚未…）"占位行）。段不存在 ⇒ 报错。"""
@@ -164,6 +177,48 @@ def _replace_section(text: str, section: str, content: str) -> str:
     start, end = bounds
     body = ["", content.strip(), ""]
     return "\n".join(lines[:start + 1] + body + lines[end:]) + ("\n" if text.endswith("\n") else "")
+
+
+def _section_text(text: str, section: str) -> str:
+    """取某段正文（不含 `## 标题` 行）；段不存在 ⇒ 空串。"""
+    lines = text.splitlines()
+    bounds = _section_bounds(lines, section)
+    if bounds is None:
+        return ""
+    start, end = bounds
+    return "\n".join(lines[start + 1:end])
+
+
+def _done_gaps(text: str, kind: str) -> list[str]:
+    """`kind ∈ {dev, mixed}` 置 done 前的必需项缺口（返回空 list = 可结单）。
+
+    🔴 2026-11-23（WAIT-20261122-04）：此前 `--status done` / `close` 允许"既没派单、
+    也没有产物路径"的 dev/mixed 记录结单 ⇒ 台账上"派了没派"分不出来。本函数把
+    （1）实际派单、（2）产物绝对路径 变成结单前置判据；**只对新写入/新变更生效**
+    （不重写历史），且不提供 `--force`（放宽判据须老板拍板）。
+    """
+    if kind not in ("dev", "mixed"):
+        return []
+    gaps: list[str] = []
+    dispatch_body = [ln.strip() for ln in _section_text(text, "分派").splitlines()
+                     if ln.strip() and not _PLACEHOLDER_RE.match(ln.strip())]
+    if not dispatch_body:
+        gaps.append("缺派单：分派段仍是「（尚未派单）」或为空 ⇒ 先 `--dispatch \"队友|dev|任务\"`")
+    scan = "\n".join(_section_text(text, s) for s in _DONE_SCAN_SECTIONS)
+    if not _ABS_PATH_RE.search(scan):
+        gaps.append("缺产物绝对路径：分派/证据与状态/汇报记录里没有 `X:\\…` 或 `\\\\server\\…`"
+                    " ⇒ 先 `--evidence <绝对路径>`")
+    return gaps
+
+
+def _refuse_done(eid: str, kind: str, gaps: list[str]) -> int:
+    """结单前置校验失败：rc=1，逐项说明缺什么（**一个字节都不落盘**）。"""
+    print(f"拒绝置 done：{eid}（kind={kind}）缺 {len(gaps)} 项必需项，未写入任何字节",
+          file=sys.stderr)
+    for g in gaps:
+        print(f"  - {g}", file=sys.stderr)
+    print("  （判据 = WAIT-20261122-04；无 --force；历史记录不受影响）", file=sys.stderr)
+    return 1
 
 
 def entry_template(eid: str, title: str, raw: str, understood: str, kind: str) -> str:
@@ -404,6 +459,12 @@ def cmd_update(args: list[str]) -> int:
     if not changed:
         print("没有任何要更新的字段（见 --help）", file=sys.stderr)
         return 2
+    # 🔴 2026-11-23（WAIT-20261122-04）：置 done 前校验必需项 —— 必须在 `_write` 之前，
+    #    失败即 rc=1 且**逐字节不落盘**（含本次同一条命令里的 --dispatch/--evidence）。
+    if status == "done":
+        _gaps = _done_gaps(text, e["front"].get("kind", ""))
+        if _gaps:
+            return _refuse_done(eid, e["front"].get("kind", ""), _gaps)
     _write(e["path"], text)
     print(f"已更新 {eid}：" + " / ".join(changed))
     return 0
@@ -426,6 +487,10 @@ def cmd_close(args: list[str]) -> int:
     text = _set_front(e["text"], "status", "done")
     text = _set_front(text, "closed", _now())
     text = _append_section(text, "证据与状态", f"- {_now()} 结单：{result}")
+    # 🔴 2026-11-23（WAIT-20261122-04）：同一判据也管 `close`（否则绕开 update 直接结单）。
+    _gaps = _done_gaps(text, e["front"].get("kind", ""))
+    if _gaps:
+        return _refuse_done(pos[0], e["front"].get("kind", ""), _gaps)
     _write(e["path"], text)
     print(f"已结单 {pos[0]}：{result}")
     return 0
@@ -480,6 +545,10 @@ def self_test() -> int:
         #    **自检直接抛异常**（不是"某例 FAIL"，是整条自检崩掉）。而它写得当天（11-02）是通过的。
         D = datetime.now().strftime("%Y%m%d")
         ID1, ID2, ID3 = f"REQ-{D}-01", f"REQ-{D}-02", f"REQ-{D}-03"
+        # 绝对路径夹具**从 tmp 派生**（2026-11-23）：不写死盘符 —— 仓根从快照恢复到 F:/G: 时
+        # 硬编码的 `E:\…` 仍能过校验（假绿：测的是"字符串长得像绝对路径"，不是"这份台账真的在盘上"）。
+        _ev = str(tmp / "演示产物" / "报告.md")
+        _ev2 = str(tmp / "演示产物" / "产物.md")
         # ① 模板结构
         t = entry_template(ID1, "标题", "老板原话", "理解", "dev")
         front = parse_frontmatter(t)
@@ -506,7 +575,8 @@ def self_test() -> int:
         # ⑤ update：状态/派单/证据/汇报
         with redirect_stdout(StringIO()):
             rc = cmd_update([ID2, "--status", "reviewing",
-                             "--dispatch", "dev-x|dev|修 bug", "--evidence", r"工作区\x\报告.md",
+                             "--dispatch", "dev-x|dev|修 bug",
+                             "--evidence", _ev,
                              "--report", "已修好", "--feedback", "老板说好"])
         e = _find(ID2, LEDGER_ROOT) or {"text": "", "front": {}}
         chk("update 返回 0", rc == 0, f"rc={rc}")
@@ -562,6 +632,59 @@ def self_test() -> int:
         bad_e = read_entry(bad / "台账.md")
         chk("坏台账被报出（非法状态+缺段）",
             any("status=" in x for x in bad_e["errors"]) and bad_e["missing_sections"])
+        # ⑨b **done 校验负例/正例**（2026-11-23，WAIT-20261122-04）
+        #     病：dev/mixed 台账"既没派单、也没产物路径"照样能置 done ⇒ 台账上看不出"派了没派"。
+        _id4 = next_id(LEDGER_ROOT, D)
+        with redirect_stdout(StringIO()):
+            rc_new4 = cmd_new(["--title", "done 校验单", "--raw", "原话", "--kind", "dev"])
+        _p4 = LEDGER_ROOT / f"{D}-{_id4.rsplit('-', 1)[-1]}" / "台账.md"
+        _before4 = _p4.read_bytes()
+        _err4 = StringIO()
+        with redirect_stdout(StringIO()), redirect_stderr(_err4):
+            rc_done_bad = cmd_update([_id4, "--status", "done"])
+        chk("done 负例：dev 无派单/无绝对路径 ⇒ rc=1",
+            rc_new4 == 0 and rc_done_bad == 1, f"rc_new={rc_new4} rc={rc_done_bad}")
+        chk("done 负例：台账逐字节未变", _before4 == _p4.read_bytes(),
+            f"变={_before4 != _p4.read_bytes()}")
+        chk("done 负例：stderr 逐项点名缺项",
+            "缺派单" in _err4.getvalue() and "缺产物绝对路径" in _err4.getvalue(),
+            _err4.getvalue()[:160])
+        _err4b = StringIO()
+        with redirect_stdout(StringIO()), redirect_stderr(_err4b):
+            rc_done_ok = cmd_update([_id4, "--dispatch", "dev-self|dev|自检",
+                                     "--evidence", _ev,
+                                     "--status", "done"])
+        _e4 = _find(_id4, LEDGER_ROOT) or {"front": {}, "text": ""}
+        chk("done 正例：补派单+绝对路径 ⇒ rc=0 且 status=done",
+            rc_done_ok == 0 and _e4["front"].get("status") == "done",
+            f"rc={rc_done_ok} status={_e4['front'].get('status')} err={_err4b.getvalue()[:120]}")
+        # ⑨c `close` 走同一判据（防绕开 update 直接结单）
+        _id5 = next_id(LEDGER_ROOT, D)
+        with redirect_stdout(StringIO()):
+            cmd_new(["--title", "close 校验单", "--raw", "原话", "--kind", "mixed"])
+        _p5 = LEDGER_ROOT / f"{D}-{_id5.rsplit('-', 1)[-1]}" / "台账.md"
+        _before5 = _p5.read_bytes()
+        _err5 = StringIO()
+        with redirect_stdout(StringIO()), redirect_stderr(_err5):
+            rc_cl_bad = cmd_close([_id5, "--result", "完成"])
+        chk("close 负例：mixed 无派单/无绝对路径 ⇒ rc=1 且未落盘",
+            rc_cl_bad == 1 and _before5 == _p5.read_bytes(),
+            f"rc={rc_cl_bad} 变={_before5 != _p5.read_bytes()}")
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            _rc_u5 = cmd_update([_id5, "--dispatch", "dev-z|dev|自检",
+                                 "--evidence", _ev2])
+            _rc_cl_ok = cmd_close([_id5, "--result", "完成"])
+        _e5 = _find(_id5, LEDGER_ROOT) or {"front": {}}
+        chk("close 正例：补齐后 rc=0 且 status=done",
+            _rc_u5 == 0 and _rc_cl_ok == 0 and _e5["front"].get("status") == "done",
+            f"update={_rc_u5} close={_rc_cl_ok} status={_e5['front'].get('status')}")
+        # ⑨d kind=answer 免检（否则会把"纯回答"的台账也卡死）
+        _id6 = next_id(LEDGER_ROOT, D)
+        with redirect_stdout(StringIO()):
+            cmd_new(["--title", "answer 单", "--raw", "原话", "--kind", "answer"])
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            rc_answer = cmd_update([_id6, "--status", "done"])
+        chk("done 校验只对 dev|mixed 生效（answer 免检 rc=0）", rc_answer == 0, f"rc={rc_answer}")
         # ⑩ 原子落盘：.tmp 不残留
         chk("无 .tmp 残留", not list(LEDGER_ROOT.rglob("*.tmp")))
     finally:

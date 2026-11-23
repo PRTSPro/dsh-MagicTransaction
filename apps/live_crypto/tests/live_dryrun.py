@@ -135,7 +135,7 @@ def run(*, n_symbols: int | None, equity: float = 5000.0,
     # 缺省就用**生产在跑的那支** magic 策略（不是 `intraday.DEFAULT_STRATEGY_REL` 那支 panic）
     spec_path = (os.environ.get("ADATA_CRYPTO_STRATEGY_FILE")
                  or str(Path(__file__).resolve().parents[3] / "apps" / "strategy"
-                        / "examples" / "crypto" / "crypto_magic_r1_b.py")).strip()
+                        / "examples" / "crypto" / "magic" / "crypto_magic_r1_b.py")).strip()
     spec = load_spec(spec_path)
     syms = list(spec["symbols"])
     if n_symbols:

@@ -42,7 +42,9 @@ sys.path.insert(0, str(APP))
 import duckdb  # noqa: E402
 
 PASS = FAIL = 0
-STRAT = APP / "strategy" / "examples" / "crypto" / "crypto_trend_daily_v3.py"
+STRAT = APP / "strategy" / "examples" / "crypto" / "_retired" / "crypto_trend_daily_v3.py"
+#: 2026-11-22 策略 review 后 v3 已归档（`_retired/`）：本条回归测的是「weight/frac 口径」，
+#: 样本文件在哪一层不影响判据 —— 仍读归档副本，保证判据钉住的是同一份实现。
 PIPELINE = APP / "strategy" / "pipeline.py"
 
 

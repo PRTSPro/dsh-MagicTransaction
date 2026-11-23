@@ -63,6 +63,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 from 路径 import ROOT  # noqa: E402  —— 仓根单一来源（路径.py）
+from 宽度 import ljust as _wljust, rjust as _wrjust  # noqa: E402  中文列按显示宽度补位（DEF-20261110-78）
 
 WS = ROOT / "工作区"
 ARCHIVE_ROOT_DEFAULT = Path(r"G:\A-data_archive")
@@ -522,9 +523,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"== 工作区归档候选（冷却截止 {cooled_before:%Y-%m-%d}，"
                   f"共 {len(cands)} 条 / {tot:.2f} GB）==")
-            print(f"{'条目':<34}{'体积':>10}{'文件':>7}  {'内部最新':<17}")
+            print(f"{_wljust('条目', 34)}{_wrjust('体积', 10)}{_wrjust('文件', 7)}  {_wljust('内部最新', 17)}")
             for c in cands:
-                print(f"{c['name'][:32]:<34}{_human(c['mb']*1024*1024):>10}{c['files']:>7}  {c['newest']:<17}")
+                print(f"{_wljust(c['name'][:32], 34)}{_wrjust(_human(c['mb'] * 1024 * 1024), 10)}"
+                      f"{_wrjust(str(c['files']), 7)}  {_wljust(str(c['newest']), 17)}")
         return 0
 
     if a.verify:

@@ -371,8 +371,10 @@ _REASON_RE = re.compile(r"^(?P<kind>[A-Za-z_][A-Za-z0-9_]*)")
 #:       · **当日累计**仍 < 90% ⇒ 本轮 rc=1（供机械 15:15 重试/次晨 b1 累计）+ 数据照写；
 #:       · 可见性没有被放宽 —— 抓到"某日只有 3 只"的是 ETF质检 **E6**（逐日只数 vs 峰值），
 #:         它按**日**判，与本闸门同锚点（自检 ⑦/⑦b 双向钉住）。
-#:     分母**扣掉** `empty_dead`（长期无数据）与 `empty_never`（从无历史）—— 源侧"确实没有"
-#:     不是失败（否则退市票多的日子会假拦）。
+#:     分母 = **本该能取到**的标的数（`gate_denom()`：见其 docstring）—— 扣的是
+#:     **事实层历史**上的死码/从无历史码，不是"本轮空返回的那批"。源侧"确实没有"
+#:     不是失败（否则退市票多的日子会假拦）；但**停牌/无成交**（批次通道明说没有成交）
+#:     也不产 bar、不进空返回三桶（`batch_empties()`），否则会变成 `empty_real` 假红。
 #:   ⚠️ 90% 这条**不许**为了让某次补数变绿而调低 —— `--self-test` ⑦f 把它钉在 ≥0.9。
 MIN_SUCCESS_FRAC = 0.9
 
@@ -395,6 +397,62 @@ def daily_cumulative_gate(pulled_codes, have_codes, denom: int, *,
         return False, 1.0, cum
     frac = cum / float(denom)
     return (cum < min_frac * denom), frac, cum
+
+
+def gate_snapshot(pulled, codes, have_codes, denom, end) -> dict:
+    """**纯函数**（`--self-test` ⑳i 覆盖）：当日累计闸门的**读数快照**。
+
+    正常收口 / 熔断收口 / 零产出收口**共用这一份口径**，三个分支写进侧车的
+    `denom`/`have_today`/`cum`/`cum_frac`/`gate_blocked` 必须同义 —— 否则
+    `ETF质检` E8（"连续 2 个交易日成功率 <90% ⇒ 红"）各读各的，等于各判各的。
+
+    返回 `{"denom","have_today","cum","frac","blocked","today"}`，其中
+    `today` = 本轮取到**目标日 `end` 那一天** bar 的只数（跨日 bar 不算，见 `parse_batch` 日期闸）。
+
+    🔴 2026-11-19 补的真洞（DEF-20261104-01 ③）：旧版**熔断轮不写这份读数**
+    （`_gate` 保持默认 `denom=0 / cum_frac=1.0`）⇒ E8 把熔断轮判成"不可判定"
+    ⇒ **连续两天 tx 熔断也判不出低成功率** —— 源侧健康度闸门对它本该抓的失效模式恰好失明。
+    这里只**补可见性**：熔断仍然 rc=1、不写事实层（`_chk_health(1, aborted=True)`），
+    一个字节都没多写、也没有任何阈值被放宽。
+
+    负例化身：删掉熔断收口前的 `_gate.update(gate_snapshot(...))` ⇒ 侧车又回
+    `denom=0 / cum_frac=1.0` ⇒ ⑳i/⑳j FAIL（E8 重新失明）。
+    """
+    today = {c for c, bars in (pulled or {}).items()
+             if any(b and b[0] == end for b in (bars or ()))}
+    have = set(have_codes or ())
+    blocked, frac, cum = daily_cumulative_gate(today, have, int(denom or 0))
+    return {"denom": int(denom or 0), "have_today": len(have), "cum": cum,
+            "frac": round(float(frac), 4), "blocked": bool(blocked), "today": len(today)}
+
+
+def gate_denom(codes, head, cutoff: str) -> int:
+    """**纯函数**（`--self-test` ⑲ 覆盖）：当日累计闸门的**分母** = 「本该能取到」的标的数。
+
+    口径 = `len(codes)` − 死码（事实层最后一行 < `cutoff`，退市/长期停牌）− 从无历史
+    （名录有、事实层一行都没有）。两侧都**只按事实层历史判**，与"本轮取到了几只"无关。
+
+    🔴 2026-11-14 修（85.9% 假红的主因之一）：旧实现扣的是"**本轮被请求且空返回**
+    的 dead/never"（`empty_dead`/`empty_never`）⇒ 经原始层重放拿到**旧字节**的长期
+    无数据码根本不进 `empties`、却留在分母里 ⇒ 分母虚高（实测 2026-11-13：2,263 vs
+    `--dry-run` 的 1,979，虚 284）。分子（当日累计）一只没多，换的只是"本该能取到的那批"。
+
+    `head` 取不到（空/None ⇒ 事实层读不出来）⇒ **一个都不扣**（分母 = 全池 ⇒ 只会更严，
+    fail-closed：读不到历史就不许用历史来缩小分母）。
+
+    负例化身：改回 `len(codes) - len(empty_dead) - len(empty_never)` 的用法 ⇒ ⑲ FAIL
+    （死码集合来自"本轮请求结果"而非事实层 ⇒ 不同轮次分母不同、重放轮必然虚高）。
+    """
+    codes = list(codes or ())
+    if not head:
+        return len(codes)
+    n = 0
+    for c in codes:
+        v = head.get(c)
+        last = str((v[0] if v else "") or "")
+        if last and last >= cutoff:
+            n += 1
+    return n
 
 
 def factor_slot(ts_code: str, cadence: int, run_index: int) -> bool:
@@ -464,6 +522,48 @@ def fail_buckets(fails) -> dict:
             stat[m.group(1)] += 1
     return {"codes": sorted(codes), "hosts": dict(hosts), "status": dict(stat),
             "reasons": dict(reasons)}
+
+
+def reconcile_fails(fails, *, pulled_codes, halted_codes) -> tuple[list, list]:
+    """**纯函数**（`--self-test` ㉑a~㉑d 覆盖）：把「已被解释」的尾码从失败清单里回收。
+
+    🔴 **2026-11-20（老板批：只改归类、不改门槛）**：现场是熔断那一刻**正在飞的那 1 只**
+    （tx 三台主机全冷却 ⇒ 501）记进 `fails`，随后同轮的批次兜底把它补到了 bar、或源侧
+    明说当日无成交（`halted_codes`）—— 但 `fails` 是"候选写日志"，没人按最终态回收它，
+    于是 `n_fail_codes` 恒 ≥1 ⇒ `bad=True` ⇒ 6c 连续几轮 rc=1，而事实层其实已满覆盖
+    （2026-11-19 现场：`cum=1934/1980=97.68%`、`empty_real=0`、`gate_blocked=False`，
+    唯一红项就是 1 只 stale fail；159519.SZ / 165516.SZ 的当日 bar 已在事实层）。
+
+    回收理由只有两条，都必须是**本轮拿到的源侧事实**：
+      · `fetched` —— 该码在本轮 `pulled` 里（确实取到了 bar：tx 补到 / 批次兜底补到 / 东财补到）；
+      · `halted`  —— 该码在 `halted_codes` 里（**源侧应答**明说停牌/无成交，不产 bar）。
+    **既没取到也没判停牌 ⇒ 原样保留**（真失败照旧让 rc=1、照旧进 `fail_buckets` 明细）：
+    这一条是本函数不许放宽的边界，负例化身就是把这行删掉 ⇒ ㉑c 变红。
+
+    参数用关键字形式，避免把 `pulled`（dict）与 `halted`（set）误塞成位置参数；
+    `fails` 每项形如 `(code, kind, msg)` 或 `(code, kind, msg, host, status)`（同 `fail_buckets`）。
+    返回 `(remaining, recycled)`：`recycled` 形如 `[{"code": …, "reason": "fetched"|"halted"}]`
+    （同码多次失败只记一条，顺序 = 首次命中顺序），直接进 JSON 的 `fails_recycled`。
+
+    ⚠️ 它**不改变**覆盖率门槛（`MIN_SUCCESS_FRAC`）、`empty_real`、`_gate["blocked"]`、
+    停牌口径、日期闸与熔断阈值 —— 只回答"这只票还算不算失败"。
+    """
+    _pulled = set(pulled_codes or ())
+    _halted = set(halted_codes or ())
+    remaining: list = []
+    recycled: list = []
+    _seen: set = set()
+    for it in (fails or []):
+        code = it[0] if len(it) > 0 else "?"
+        reason = ("fetched" if code in _pulled
+                  else "halted" if code in _halted else "")
+        if not reason:
+            remaining.append(it)          # ← 真失败：不许吞（㉑c 钉住这一行）
+            continue
+        if code not in _seen:
+            _seen.add(code)
+            recycled.append({"code": code, "reason": reason})
+    return remaining, recycled
 
 
 def _replay_index(days: int = 8, recent_h: float = 24.0) -> dict:
@@ -1228,6 +1328,17 @@ FALLBACK_EM_MAX = 120          # 第三跳（东财）最多补多少只（`--fa
 FALLBACK_EM_PAUSE = 1.0        # 东财两次请求最小间隔（秒）——实测 5 次/2s 就 RemoteDisconnected
 #: 来源槽位白名单（**记错必须可见**，不许把第二通道的成功静默记成主源成功 —— 老板批 A 原话）。
 SRC_SLOTS = ("raw", "tx", "batch", "em")
+#: 🆕 **2026-11-18：熔断自动兜底**（DEF-20261104-01 ② / 老板 2026-11-18 派单 A）——
+#:   哪些熔断类型允许**自动**换到批次通道，把当日那一个 bar 补齐并写事实层
+#:   （而不是像旧行为那样 rc=1、**一个字节都不写**）。
+#:   两种都算「**tx 本轮彻底不可用**」：`all_cooling`（三台源主机全在冷却期）与
+#:   `challenges`（连续 `CHALLENGE_ABORT_N` 次挑战页）。二者对批次通道
+#:   （qt.gtimg.cn，**独立配额**）都没有传导性：2026-11-18 17:00 现场正是 all_cooling
+#:   （取到 789 / 未取到 1,877），同日 20:32 换批次通道 **11 秒**补齐 2,333 只、0 挑战。
+#:   🔴 兜底**不动**任何既有闸门（只多一条"取不到就换通道"）：覆盖率仍由当日累计
+#:   `MIN_SUCCESS_FRAC`(90%) 与 ETF质检 E6 判；`--no-fallback` 时一律不兜底；
+#:   兜底也只取 `end` 那一天（`fetch_day_batch` 既有语义），不带病写脏历史。
+AUTO_FB_KINDS = ("all_cooling", "challenges")
 
 
 def source_mix(srcs: dict) -> dict:
@@ -1241,6 +1352,20 @@ def source_mix(srcs: dict) -> dict:
         k = v if v in out else "unknown"
         out[k] = out.get(k, 0) + 1
     return {k: n for k, n in out.items() if n}
+
+
+def batch_empties(chunk, bars, halted_codes) -> list:
+    """**纯函数**（`--self-test` ⑲ 覆盖）：批次通道里「没取到、且**不是**停牌」的票。
+
+    只有这些才进 `empties` 三桶（→ `classify_empty`）。停牌/无成交是**源侧明确的事实**
+    （`量=0 / 开=0`；实测 2026-11-13 那 36 只 LOF/ETF 就是这样，`klines` 同样没有），
+    既不该产 bar、也不该记成"缺" —— 旧实现只留 `halted` 计数、把代码丢了 ⇒ 它们落进
+    `empties` → `empty_real` → `bad=True` ⇒ **rc=1 假红**（36/1,979 就能整轮判红）。
+
+    负例化身：改成 `[c for c in chunk if c not in bars]`（不排除停牌）⇒ ⑲b FAIL。
+    """
+    _h = set(halted_codes or ())
+    return [c for c in chunk if c not in bars and c not in _h]
 
 
 def parse_batch(text: str, day: str, today: str | None = None,
@@ -1263,7 +1388,14 @@ def parse_batch(text: str, day: str, today: str | None = None,
     （批次字段 `[5]今开 [3]现价 [33]高 [34]低 [6]量(手)`；收盘后 `[3]` 即当日收盘价）。
     """
     out, stat = {}, {"rows": 0, "skipped_date": 0, "skipped_open": 0, "halted": 0,
-                     "bad": 0, "wrong_day": set()}
+                     "bad": 0, "wrong_day": set(),
+                     # 🔴 2026-11-14：停牌照旧**不产 bar**（口径不变），但**必须留下是哪几只**
+                     #   —— 旧实现只计 `halted` 计数、把代码丢掉 ⇒ 下游只能把这批票塞进
+                     #   `empties`，再被 `classify_empty` 判成 `empty_real`（"源侧漏发"）
+                     #   ⇒ rc=1 假红（实测 2026-11-13：446 只 halted 里有 36 只近期有历史，
+                     #   36/1,979 = 1.8% 全部记成"真缺"，闸门也被它们的空返回搅乱）。
+                     #   停牌是**源侧明确的事实**（`量=0 / 开=0`），不是"我们没取到"。
+                     "halted_codes": []}
     want = day.replace("-", "")
     today = today or time.strftime("%Y-%m-%d")
     _now = now or datetime.datetime.now()
@@ -1296,6 +1428,7 @@ def parse_batch(text: str, day: str, today: str | None = None,
             continue
         if vol <= 0 or close_ <= 0 or open_ <= 0:     # ② 停牌闸
             stat["halted"] += 1
+            stat["halted_codes"].append(ts_code)      # 留码：停牌≠缺数据（下游据此不记 empty_real）
             continue
         if high < low or min(open_, close_, high, low) <= 0:   # ③ 字段闸（价格自洽）
             stat["bad"] += 1
@@ -1350,7 +1483,113 @@ def fetch_day_batch(ts_codes, day, retries=3, landing: bool = True):
     return bars, stat
 
 
-def main() -> int:
+def auto_fallback_plan(abort_kind, day_source, no_fallback, end, todo_n,
+                       serve_day=None) -> dict | None:
+    """**纯函数**（`--self-test` ⑳ 覆盖）：熔断后**要不要**自动换批次通道补当日 bar。
+
+    返回 `None` = 保持旧行为（熔断收口：rc=1、**不写盘**）；否则返回说明 dict
+    （`from`/`to`/`reason`/`day`/`todo`），`main` 据此执行兜底并把该 dict 原样
+    写进 JSON 的 `auto_fallback` 字段、健康度侧车与人读输出。
+
+    四条**全部**满足才兜底（任一不满足立刻回到旧行为，**不放宽任何既有闸门**）：
+      ① `--day-source` 是默认源 `tx`（"tx 熔断"只对 tx 有意义）；
+      ② 没有 `--no-fallback`（显式关掉兜底时一个字节都不多取）；
+      ③ `abort_kind ∈ AUTO_FB_KINDS`（tx 本轮不可用：三台全冷却 / 连续挑战页）；
+      ④ `end` 就是**源侧此刻能服务的那一天**（`serve_day`，缺省 `default_end()`）：
+         批次通道 qt.gtimg.cn 是**实时快照**，只服务"最近一个已收盘交易日"。
+         钉到更早的日子时 `parse_batch` 的日期闸会把全池挡成 `skipped_date`
+         （2026-11-18 实测 `--day-source batch --end 2026-10-20 --dry-run`：
+         **取到 0 只 / 日期闸挡下 2,673 只**）⇒ 历史日补数不走这条（走 tx 区间或东财）。
+      另外待补只数为 0 时也没有兜底的意义（只为省 23 次请求）。
+
+    负例化身：删掉 ④ ⇒ ⑳b FAIL（历史日会白烧全池请求且必然 0 行）；
+    删掉 ② ⇒ ⑳c'/⑳c'' FAIL（`--no-fallback` 不再生效）；把 ③ 的元组换成 `("",)`
+    ⇒ ⑳a FAIL（真熔断也不兜底了）；把 `DAY_SOURCE_DEFAULT` 翻成 batch ⇒ ⑭f/⑳f FAIL。
+    """
+    if day_source != DAY_SOURCE_DEFAULT:                    # ①
+        return None
+    if no_fallback:                                         # ②
+        return None
+    if (abort_kind or "") not in AUTO_FB_KINDS:             # ③
+        return None
+    _serve = serve_day or default_end()
+    if end != _serve:                                       # ④
+        return None
+    if int(todo_n or 0) <= 0:
+        return None
+    return {"from": "tx", "to": "batch", "reason": abort_kind, "day": end,
+            "todo": int(todo_n)}
+
+
+def drain_batch_fallback(todo_codes, day, pulled, srcs, halted_codes, empties, fails,
+                         *, fetch=None, log=None) -> dict:
+    """把 `todo_codes` 用**批次通道**补进 `pulled`（`--self-test` ⑳ 覆盖）。
+
+    与 phase 1b 的 ② 跳同口径（`fetch_day_batch` + `batch_empties` + 停牌留名），
+    三点不同：
+      · **不覆盖**已有 bar：本轮 tx/raw 已取到的那几只保持原血缘（`srcs` 不许被 batch 冲掉）；
+      · 待补集合 = 全池**没拿到**的（熔断时"从未发出请求"的那些也算缺，不只是 phase 1b 的 `_miss`）；
+      · 统计桶**原样透出**：`skipped_date`/`skipped_open`/`halted`/`bad` 一个都不并进"成功"。
+
+    返回 `{"requested","rows","parsed","skipped_date","skipped_open","halted","bad","seconds"}`：
+    `rows` = **真补进去的只数**（0 ⇒ 调用方必须**放弃兜底、按熔断收口**，绝不带病写盘），
+    `parsed` = 源侧实际回了几行（含本就有的码，用于分清"源没给"与"我们没要"）。
+    `fetch` 可注入（自检用假源，**不联网**）。
+    """
+    _fetch = fetch or fetch_day_batch
+    _log = log or print
+    stat = {"requested": len(todo_codes), "rows": 0, "parsed": 0,
+            "skipped_date": 0, "skipped_open": 0, "halted": 0, "bad": 0, "seconds": 0.0}
+    _t = time.time()
+    _chunks = [todo_codes[i:i + BATCH_CHUNK] for i in range(0, len(todo_codes), BATCH_CHUNK)]
+    for _ci, _ch in enumerate(_chunks, 1):
+        try:
+            _bars, _st = _fetch(_ch, day)
+        except Exception as _e:                                     # noqa: BLE001
+            # 整批取数失败：**整批记失败**（不许把"取不到"静默当成"这些票今天没行情"）
+            _log(f"  ⚠️ 熔断兜底第 {_ci} 批取数失败：{type(_e).__name__}: {_e}")
+            for c in _ch:
+                fails.append((c, "batch-fallback", f"{type(_e).__name__}: {str(_e)[:100]}"))
+            continue
+        stat["parsed"] += int(_st.get("rows", 0) or 0)
+        for _k in ("skipped_date", "skipped_open", "halted", "bad"):
+            stat[_k] += int(_st.get(_k, 0) or 0)
+        halted_codes.update(_st.get("halted_codes") or ())
+        for _c, _b in (_bars or {}).items():
+            if _c in pulled and pulled[_c]:
+                continue      # 已有（tx/raw）⇒ 不覆盖、血缘不改：兜底只补空洞
+            pulled[_c] = _b
+            srcs[_c] = "batch"
+            stat["rows"] += 1
+        for c in batch_empties(_ch, _bars or {}, _st.get("halted_codes")):
+            empties.append((c, "batch-fallback", "批次无该日行情（跨日/停牌/退市）"))
+    stat["seconds"] = round(time.time() - _t, 1)
+    return stat
+
+
+def older_range_codes(pulled, start, day_source, srcs) -> list:
+    """回看起点早于近端窗口、需要**补一次区间拉取**的标的（`--self-test` ⑳h 覆盖）。
+
+    两条排除（都是"补了必亏"的）：
+      ① **只 tx 成立**：`--day-source batch|em` 只取 `end` 一天 ⇒ `b[0][0] == end`
+         恒成立，补 `start~end` 会产生同一 `(code,date)` 两行 ⇒ 行数守卫拒写整轮
+         （2026-11-12 实测：388,279 − 72 + 72 ≠ 388,282 ⇒ rc=1 未落盘）；
+      ② **批次兜底补进来的（`srcs[c] == "batch"`）同样排除**（2026-11-18，A 件的集成坑）：
+         它们的 bar 恒为 `end` 单日（`parse_batch` 的日期闸），补区间既拿不到历史、
+         又要**在 tx 主机仍冷却时再打一轮全池请求** ⇒ 把"熔断自动兜底"变成"二度熔断"。
+    `start` 是回看起点（`--since` / `end - --days`），不是"今日"。
+    """
+    if day_source != "tx":
+        return []
+    return [c for c, b in pulled.items()
+            if b and b[0][0] > start and srcs.get(c) != "batch"]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """CLI 参数表。**抽成函数是给自检用的**：`_self_test` 要用**真 parser** 解析
+    `原始层规则.BACKFILL` 里的实际 argv（⑫d）—— 守卫谓词只有一份定义，才拦得住
+    "调用侧漏了 `--end`"这类事故（2026-11-15）。
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=30, help="回看自然日数（--since 优先）")
     ap.add_argument("--since", default=None, help="起始日 YYYY-MM-DD")
@@ -1388,7 +1627,11 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-test", action="store_true", help="判据自检（不联网、不写盘）")
-    a = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    a = build_parser().parse_args()
     if a.self_test:
         return _self_test()
     DRY[0] = bool(a.dry_run)          # 🔴 原始层落盘也算写盘 ⇒ dry-run 必须一并关掉
@@ -1493,6 +1736,13 @@ def main() -> int:
     # 当日累计闸门的读数槽（`_chk_health` 在早退路径上也会读它 ⇒ 先给默认值）
     _gate = {"denom": 0, "have_today": 0, "cum": 0, "frac": 1.0,
              "blocked": False, "src_mix": {}}
+    # 批次通道明确报"停牌/无成交"的标的全集（2026-11-14）：它们**不进** `empties`
+    #   —— 停牌是源侧事实，不是"我们没取到"，混进空返回三桶会被判成 `empty_real` 假红。
+    _halted_codes: set = set()
+    # 🆕 2026-11-18：熔断**自动兜底**的留痕槽（None = 本轮没发生）。
+    #   必须在 `_chk_health` 定义**之前**绑定：早退路径（`if not pulled: ...`、熔断收口）
+    #   也会调 `_chk_health`，晚绑定会 NameError —— 而那条路径正是"出事了要留痕"的那条。
+    _AF: dict | None = None
 
     def _chk_health(rc: int, *, aborted: bool = False) -> None:
         """收口：把本轮读数追加进源侧健康度侧车（**只报不判**；失败不阻断日更）。"""
@@ -1507,6 +1757,8 @@ def main() -> int:
                 "reused_from_raw": _REPLAY["hits"], "unreached": _UNREACHED[0],
                 "fail_codes": len({c for c, *_ in fails}),
                 "empty_codes": len({c for c, *_ in empties}),
+                # 批次通道报"停牌/无成交"的只数（**不是缺数据**；见 main 里的 `_halted_codes`）
+                "empty_halted": len(_halted_codes),
                 "challenges": _CHAL["n"],
                 "challenge_hosts": dict(_CHAL_HOST),
                 "challenge_status": dict(_CHAL_STATUS),
@@ -1515,6 +1767,8 @@ def main() -> int:
                 "hosts": {k: dict(v) for k, v in _HOSTS.items()},
                 "aborted": aborted, "rc": rc,
                 "fallback": (not a.no_fallback) and a.day_source == "tx",
+                # 🆕 2026-11-18：熔断后**自动**换批次通道补当日 bar 的那一次（None = 没发生）
+                "auto_fallback": dict(_AF) if _AF else None,
                 "source_mix": dict(_gate["src_mix"]),
                 "denom": _gate["denom"], "have_today": _gate["have_today"],
                 "cum": _gate["cum"], "cum_frac": _gate["frac"],
@@ -1590,14 +1844,18 @@ def main() -> int:
                 for _k in _bst:
                     _bst[_k] += _st.get(_k, 0)
                 wrong_days |= set(_st.get("wrong_day") or [])
-                for c in _ch:
-                    if c not in _bars:
-                        empties.append((c, "batch", "批次无该日行情（跨日/停牌/退市）"))
+                # 🔴 停牌/无成交的票**留名**（2026-11-14）：它们不产 bar 是对的（口径不变），
+                #   但**不许**当成"空返回"再被 classified 成 `empty_real`。旧实现只留计数 ⇒
+                #   2026-11-13 那轮 36 只有近期历史的停牌票被记成"源侧漏发"，rc=1 假红。
+                _halted_codes.update(_st.get("halted_codes") or [])
+                for c in batch_empties(_ch, _bars, _st.get("halted_codes")):
+                    empties.append((c, "batch", "批次无该日行情（跨日/退市）"))
             print(f"  ...批次合计：取到 {_bst['rows']} 只 / 日期闸挡下 {_bst['skipped_date']} 只"
                   f"（源时间戳 {sorted(wrong_days) or '—'} ≠ 目标日 {end}）/ "
                   f"**未收盘挡下 {_bst['skipped_open']} 只**（目标日=今天但调用时刻 < "
                   f"{ETF_CLOSE_HHMM[0]}:{ETF_CLOSE_HHMM[1]:02d}）/ "
-                  f"停牌 {_bst['halted']} 只 / 字段不合格 {_bst['bad']} 只")
+                  f"停牌 {_bst['halted']} 只（源侧明说无成交 ⇒ **不计缺**、不产 bar）/ "
+                  f"字段不合格 {_bst['bad']} 只")
             _ABORTED[0] = False
         else:
             _ABORTED[0], _n_un = drain_jobs(
@@ -1634,9 +1892,14 @@ def main() -> int:
                         pulled[_c] = _b
                         srcs[_c] = "batch"
                         _filled += 1
+                _halted_codes.update(_st2.get("halted_codes") or [])
                 if _ci in (1, len(_chunks)):
                     print(f"  ...批次兜底 {_ci}/{len(_chunks)} 批：累计补入 {_filled} 只"
                           f"（日期闸挡 {_st2.get('skipped_date', 0)} / 未收盘挡 {_st2.get('skipped_open', 0)}）")
+            # 停牌/无成交的票**不再烧第二路**（2026-11-14）：东财对停牌日同样没有 K 线，
+            #   去问只会多一条"该日无 K 线"的空返回 ⇒ 被记成 `empty_real` 假红。
+            if _halted_codes:
+                _miss = [c for c in _miss if c not in _halted_codes]
             _miss2 = [c for c in _miss if c not in pulled][:max(0, a.fallback_max)]
             if _miss2:
                 print(f"  ...主备切换 ③ 东财 push2his（**非腾讯族**）：最多补 {len(_miss2)} 只、"
@@ -1686,6 +1949,55 @@ def main() -> int:
             [(c, (lambda x: fetch_qfq_recent(x, n_bars))) for c in _cand],
             qfq_map, workers=a.workers, tag="qfq", fails=fails, empties=empties)
         _UNREACHED[0] += _n_un
+    # ── phase 1c：**熔断自动兜底**（DEF-20261104-01 ② / 老板 2026-11-18 派单 A）────────
+    #    现场（2026-11-18 17:00 ⑥c）：全池只取到 789 只就被"三台源主机全在冷却期"拦下 ⇒
+    #    `abort_kind=all_cooling` ⇒ 旧行为"整轮不写盘 + rc=1" ⇒ 事实层当天缺日、
+    #    `数据水位` etf FAIL。而**同一天** 20:32 换批次通道（qt.gtimg.cn，**独立配额**）
+    #    11 秒就补齐 2,333 只（0 挑战）。⇒ 熔断后自动走这条。
+    #    边界严格卡在 `auto_fallback_plan` 的四条：只 tx 默认源 / `--no-fallback` 一票否决 /
+    #    只在真熔断（AUTO_FB_KINDS）/ 只补"源侧此刻能服务的那一个 session"。
+    #    🔴 兜底成功后的 `_ABORTED[0]=False` **不是"把熔断当没发生"**：它表示"本轮已有可用数据、
+    #       该走写盘与当日累计闸门"；熔断原因、冷却期、挑战页计数、来源构成全部照旧留痕
+    #       （侧车 `etf_source_health.json` 的 `aborted`/`auto_fallback`/`source_mix`）。
+    #    ⚠️ 兜底后**不重跑 phase 2（qfq）**：tx 主机仍在冷却，再打只会二度熔断；因子轮转
+    #       留给下一轮/次晨。写盘时的因子自愈修正与 fail-closed 核对**一字未改**。
+    #    ⚠️ 兜底一行都没补进来 ⇒ **仍按熔断收口**（rc=1、不写盘），绝不带病写盘。
+    _miss_fb = [c for c in codes if c not in pulled]
+    _af_plan = auto_fallback_plan(_ABORT_KIND[0], a.day_source, a.no_fallback, end, len(_miss_fb))
+    if _af_plan:
+        print(f"  ...**熔断自动兜底**：tx {_ABORT_KIND[0]} ⇒ 改用批次通道 qt.gtimg.cn 补 "
+              f"{end} 当日 bar（待补 {len(_miss_fb)} 只 / 一次 {BATCH_CHUNK} 只 / 独立配额）")
+        _af_t0 = time.time()
+        _afst = drain_batch_fallback(_miss_fb, end, pulled, srcs, _halted_codes, empties, fails)
+        _AF = {"from": "tx", "to": "batch", "reason": _ABORT_KIND[0], "day": end,
+               "ok": bool(_afst["rows"]),
+               "requested": _afst["requested"], "pulled": _afst["rows"],
+               "parsed": _afst["parsed"], "skipped_date": _afst["skipped_date"],
+               "skipped_open": _afst["skipped_open"], "halted": _afst["halted"],
+               "bad": _afst["bad"], "fallback_s": _afst["seconds"],
+               "aborted_at_s": round(_af_t0 - t0, 1)}
+        if _afst["rows"]:
+            _ABORTED[0] = False
+            print(f"  ✅ tx 熔断 ⇒ **已用批次通道补当日 bar（{_afst['rows']} 只）**；"
+                  f"血缘逐只记 `srcs=batch`（原始层 `bq` 槽位）⇒ 继续走当日累计闸门与写盘")
+        else:
+            print(f"  ⚠️ 自动兜底也没取到（补入 0 只：源侧回 {_afst['parsed']} 行 / 日期闸挡 "
+                  f"{_afst['skipped_date']} / 未收盘挡 {_afst['skipped_open']} / 停牌 "
+                  f"{_afst['halted']}）⇒ **仍按熔断收口**（rc=1、不写盘）", file=sys.stderr)
+    # 🔴 2026-11-20（老板批：**只改归类，不改门槛**）：按最终态回收"已被解释"的尾码。
+    #    现场 2026-11-19：熔断那刻正在飞的那 1 只（tx 三台主机全冷却 ⇒ 501）记进 `fails`，
+    #    同轮批次兜底已把它补到 bar（159519.SZ / 165516.SZ 当日 bar 就在事实层里），或源侧
+    #    明说当日无成交（160515.SZ ⇒ `halted_codes`）—— 却仍被算成"失败标的" ⇒ rc=1。
+    #    回收后 `fails` 只剩**真失败**（既没取到也没判停牌）⇒ 覆盖率闸门/空返回三桶/日期闸/
+    #    熔断阈值一律不动（负例化身：删掉下面这行回收 ⇒ 自检 ㉑a / ㉑b 变红）。
+    fails, _recycled = reconcile_fails(fails, pulled_codes=set(pulled),
+                                       halted_codes=_halted_codes)
+    if _recycled:
+        _n_rec_f = sum(1 for x in _recycled if x["reason"] == "fetched")
+        print(f"  ♻ 回收 {len(_recycled)} 个已解释尾码（fetched {_n_rec_f} / "
+              f"halted {len(_recycled) - _n_rec_f}）："
+              + "、".join(f"{x['code']}({x['reason']})" for x in _recycled[:8])
+              + ("…" if len(_recycled) > 8 else ""))
     n_fail_codes = len({c for c, *_ in fails})
     n_empty_codes = len({c for c, *_ in empties})
     if _ABORTED[0]:
@@ -1716,9 +2028,26 @@ def main() -> int:
                 "challenges": _CHAL["n"], "challenge_hosts": dict(_CHAL_HOST),
                 "challenge_status": dict(_CHAL_STATUS),
                 "fail_codes": _fb["codes"][:200], "fail_reasons": _fb["reasons"],
+                "fails_recycled": _recycled, "fails_remaining": len(fails),
                 "cool_left_min": round(_left_min, 1),
+                # 🆕 2026-11-18：兜底**尝试过但没补进任何一只**时，这里带着 ok=false 留痕
+                #   （0 只 ⇒ 熔断语义不变：仍然 rc=1、不写盘）
+                "auto_fallback": _AF,
                 "seconds": round(time.time() - t0, 1), "ok": False,
             }, ensure_ascii=False))
+        # 🔴 熔断轮也必须写出**可判的**当日累计读数（2026-11-19；DEF-20261104-01 ③）：
+        #    E8 取 frac 的口径 = 侧车的 `cum_frac`，而旧版这里 `_gate` 还是默认值
+        #    （`denom=0 / cum_frac=1.0`）⇒ "连续两天熔断"被判成"不可判定" ⇒ 该闸门对
+        #    它本该抓的失效模式恰好失明（2026-11-17 / 11-18 两轮熔断实测就是这样）。
+        #    只补读数：仍然 rc=1、仍然不写盘（立刻 `_chk_health(1, aborted=True)`）。
+        _gate.update(gate_snapshot(pulled, codes,
+                                   fact_day_symbols(con, glob, end) & set(codes),
+                                   gate_denom(codes, head, empty_cutoff), end))
+        _gate["src_mix"] = source_mix(srcs)
+        print(f"  熔断轮源侧读数（供 ETF质检 E8 判「连续低」）：当日累计 {_gate['cum']} / "
+              f"{_gate['denom']} 只 = {min(_gate['frac'], 1.0):.1%}"
+              + ("（< 90% ⇒ 本日计低成功率日）" if _gate["frac"] < MIN_SUCCESS_FRAC else ""),
+              file=sys.stderr)
         # 侧车里的 `rc` = **进程退出码**：本路径 `return 1` ⇒ 这里必须写 1。
         # 旧值写 0 造成"侧车说 rc=0、机械记 FAIL"的自相矛盾（2026-11-04 那批记录就是这样）。
         _chk_health(1, aborted=True)
@@ -1732,7 +2061,7 @@ def main() -> int:
     # 🔴 `--day-source batch|em` 只取 `end` 一天 ⇒ `b[0][0] == end` 恒成立，旧条件会给它们
     #    补一次 `start~end`（含 end）的区间 ⇒ 同一 (code,date) 两行 ⇒ 行数守卫拒写整轮
     #    （2026-11-12 实测：388,279 − 72 + 72 ≠ 388,282 ⇒ rc=1 未落盘）。区间回补只对 tx 成立。
-    older = [c for c, b in pulled.items() if b and b[0][0] > start and a.day_source == "tx"]
+    older = older_range_codes(pulled, start, a.day_source, srcs)
     if older:
         print(f"  ...{len(older)} 只回看起点早于近端窗口，补区间拉取")
         with ThreadPoolExecutor(a.workers) as ex:
@@ -1748,6 +2077,11 @@ def main() -> int:
     if not pulled:
         print(f"无新增行（全部失败或源为空）：失败 {n_fail_codes} 只 / 空返回 {n_empty_codes} 只",
               file=sys.stderr)
+        # 同上：零产出轮也要留下可判读数（frac=0 ⇒ E8 计低成功率日），别写默认 `denom=0`
+        _gate.update(gate_snapshot(pulled, codes,
+                                   fact_day_symbols(con, glob, end) & set(codes),
+                                   gate_denom(codes, head, empty_cutoff), end))
+        _gate["src_mix"] = source_mix(srcs)
         _chk_health(1)
         return 1
     if not a.no_factor:
@@ -1764,6 +2098,9 @@ def main() -> int:
     if empty_never:
         print(f"  注：空返回里 {len(empty_never)} 只在事实层**从无历史**（名录有、行情一行都没有），"
               f"单列不算失败：{empty_never[:10]}")
+    if _halted_codes:
+        print(f"  注：批次通道报 **停牌/无成交** {len(_halted_codes)} 只（源侧明说当日没有成交 ⇒ "
+              f"不产 bar、**不计缺、不计 rc**）：{sorted(_halted_codes)[:10]}")
 
     # ── 当日累计闸门（老板 2026-11-11 批 A，**取代** 单轮 90% 口径）────────────────
     #    原口径（DEF-20261026-28 ③）= **本轮**取到 / 分母 < 90% ⇒ 整轮不写事实层。
@@ -1773,27 +2110,40 @@ def main() -> int:
     #      · 单轮不足**不再单独判红**；**当日累计**仍 < 90% ⇒ rc=1（供 15:15 重试/次晨 b1 累计）；
     #      · **数据照写**：不写就永远累计不起来（跨轮累计的前提）；
     #      · 可见性不放宽：抓到"某日只剩 3 只"的是 ETF质检 E6（按**日**判，与本闸门同锚点）。
-    _denom = len(codes) - len(empty_dead) - len(empty_never)
-    _today_codes = {c for c, bars in pulled.items() if any(b[0] == end for b in bars)}
+    #    分母口径（2026-11-14 修，与 `--dry-run` 对齐）：**近期有行情的标的数**
+    #      = len(codes) − 死码(head < cutoff) − 从无历史(名录有、行情一行都没有)。
+    #      🔴 旧写法扣的是"**本轮被请求且空返回**的 dead/never"（`empty_dead`/`empty_never`）
+    #      ⇒ 经原始层重放拿到**旧字节**的长期无数据码根本不进 `empties`、却留在分母里
+    #      ⇒ 分母虚高（实测 2026-11-13：2,263 vs dry-run 的 1,979，虚 284；同日 85.9%
+    #      假红的主因之一）。分子（当日累计）一只没多，换的只是"本该能取到的那批"。
+    #      ⚠️ fail-closed：事实层读不到 head ⇒ **一个都不扣**（分母 = 全池 ⇒ 只会更严）。
+    _denom_legacy = len(codes) - len(empty_dead) - len(empty_never)
+    _denom = gate_denom(codes, head, empty_cutoff)
     _have_all = fact_day_symbols(con, glob, end)
     # 并集只在**本轮标的集合内**取（`--codes 30` 手选轮不该把全池历史行算成「今日已有」）
     _have_today = _have_all & set(codes)
-    _gate_blocked, _cum_frac, _cum = daily_cumulative_gate(_today_codes, _have_today, _denom)
+    # 与熔断收口 / 零产出收口**同一份口径**（gate_snapshot）：三处各写一套 ⇒ 侧车读数各判各的
+    _snap = gate_snapshot(pulled, codes, _have_today, _denom, end)
+    _today_n = int(_snap["today"])
+    _gate_blocked, _cum_frac, _cum = bool(_snap["blocked"]), float(_snap["frac"]), int(_snap["cum"])
     _target = int(MIN_SUCCESS_FRAC * _denom + 0.999999) if _denom > 0 else 0   # ceil(0.9×分母)
     _need_more = max(0, _target - _cum)
-    _gate.update({"denom": _denom, "have_today": len(_have_today), "cum": _cum,
-                  "frac": round(_cum_frac, 4), "blocked": bool(_gate_blocked)})
+    _gate.update(_snap)
     # 🔴 **无条件**重算来源构成：phase 1b 只在"有待取标的"时执行 ⇒ 全重放轮（0 请求）原来会记成
     #    `src_mix={}`（2026-11-12 实测：40 只全 raw 重放的轮次侧车里是空字典）。四个分支都记过 srcs。
     _gate["src_mix"] = source_mix(srcs)
-    print(f"  当日累计覆盖率（{end}）：本轮取到 {len(_today_codes)} 只 / 当日累计 {_cum} / {_denom} 只"
+    print(f"  当日累计覆盖率（{end}）：本轮取到 {_today_n} 只 / 当日累计 {_cum} / {_denom} 只"
           f" = {min(_cum_frac, 1.0):.1%}（事实层已有 {len(_have_today)} 只，全池 {len(_have_all)}）| 还差 {_need_more} 只才到 "
-          f"{MIN_SUCCESS_FRAC:.0%}")
+          f"{MIN_SUCCESS_FRAC:.0%}"
+          + (f"｜分母口径：旧 {_denom_legacy} ⇒ 新 {_denom}（扣无近期行情的死码/无历史码）"
+             if _denom != _denom_legacy else "")
+          + (f"｜批次通道报停牌/无成交 {len(_halted_codes)} 只（**不计缺**，不产 bar）"
+             if _halted_codes else ""))
     if _gate_blocked:
         _fb = fail_buckets(fails)
         print(f"⚠️ **当日累计 {min(_cum_frac, 1.0):.1%} < {MIN_SUCCESS_FRAC:.0%}** ⇒ 本轮记 FAIL（rc=1）："
               f"单轮不足不单独判红，数据**照写**，下一轮/次晨从事实层累计。\n"
-              f"   本轮取到 {len(_today_codes)} 只 / 当日累计 {_cum} / 还差 {_need_more} 只；"
+              f"   本轮取到 {_today_n} 只 / 当日累计 {_cum} / 还差 {_need_more} 只；"
               f"未取到 {_UNREACHED[0]} 只（熔断取消）；失败 {n_fail_codes} 只；空返回 {n_empty_codes} 只\n"
               f"   失败标的代码：{_fb['codes'][:60]}{'…' if len(_fb['codes']) > 60 else ''}\n"
               f"   失败原因计数：{_fb['reasons']} | 主机 {_fb['hosts']} | 状态 {_fb['status']}\n"
@@ -1871,7 +2221,9 @@ def main() -> int:
         if a.json:
             print(json.dumps({"dry_run": True, "pulled_rows": len(rows), "events": n_events,
                               "events_in_window": n_events_win,
-                              "events_to_apply": n_need, "failed_symbols": n_fail_codes},
+                              "events_to_apply": n_need, "failed_symbols": n_fail_codes,
+                              "fails_recycled": _recycled, "fails_remaining": len(fails),
+                              "auto_fallback": _AF, "source_mix": _gate["src_mix"]},
                              ensure_ascii=False))
         return 0
 
@@ -2033,6 +2385,10 @@ def main() -> int:
             "events": n_events, "events_in_window": n_events_win,
             "events_applied": n_need, "rows_fixed": fixes,
             "failed_symbols": n_fail_codes, "fails": fails[:20], "latest": str(latest),
+            # 🆕 2026-11-20（老板批：只改归类不改门槛）：本轮被回收的"已解释尾码"与回收后
+            #   的**真失败**数。`fails_recycled` = [{code, reason=fetched|halted}]；
+            #   `fails_remaining` = 回收后仍在 `fails` 的条数（= `failed_symbols` 的去重源）。
+            "fails_recycled": _recycled, "fails_remaining": len(fails),
             "fail_codes": _fb["codes"], "fail_hosts": _fb["hosts"],
             "fail_status": _fb["status"], "fail_reasons": _fb["reasons"],
             "challenges": _CHAL["n"], "challenge_hosts": dict(_CHAL_HOST),
@@ -2042,12 +2398,18 @@ def main() -> int:
             "qfq_scheduled": 0 if a.no_factor else len(sched),
             "empty_symbols": n_empty_codes, "empty_anomaly": empty_real[:20],
             "empty_no_data": empty_dead[:20], "empty_never": empty_never[:20], "empties": empties[:20],
+            # 批次通道报"停牌/无成交"的票（**不是缺数据**：不产 bar、不计 rc、不进空返回三桶）
+            "empty_halted": sorted(_halted_codes)[:50], "empty_halted_n": len(_halted_codes),
             "raw_layer": {"domain": "etf", "root": str(RAW_ROOT / "etf"), "ok": _RAW_OK,
                           "enabled": bool(_RAW_OK and not DRY[0]), "err": _RAW_ERR},
             "broken_points": broken, "ledger": ledger,
             "denom": _gate["denom"], "have_today": _gate["have_today"],
             "cum": _gate["cum"], "cum_frac": _gate["frac"],
             "gate_blocked": _gate["blocked"], "source_mix": dict(_gate["src_mix"]),
+            # 🆕 2026-11-18：熔断后自动换批次通道的那一次（None = 本轮没熔断/没兜底）。
+            #   同时带 `ok`/`pulled`/`reason`/`aborted_at_s`：自动化据此分得清
+            #   "tx 一路跑通"、"tx 熔断但已用 batch 补齐"、"熔断且兜底也失败（rc=1）"。
+            "auto_fallback": _AF,
             "ledger_path": _led_path, "ledger_bad_days": [x["date"] for x in _bad_days],
             "seconds": round(time.time() - t0, 1),
             "factor_mode": "off" if a.no_factor else "qfq_event",
@@ -2512,6 +2874,43 @@ def _self_test() -> int:
     ck(f"⑫c'' 周末 ⇒ 回退到周五 {default_end(_d)}（周日没有 K 线，别白拉一轮）",
        default_end(_d) == "2026-11-06")
 
+    # ── ⑫d 补拉命令必须**钉住目标日**（2026-11-15；现场 = b1 的 etf 步连红）───────────
+    #   现场：`原始层规则.BACKFILL["etf"]` 走 `--day-source batch` 却漏了 `--end`
+    #   ⇒ 撞上下面的 fail-closed 守卫 ⇒ 每晚 0.4s 直接 `return 2`，原始层 etf **一天都没补上**
+    #   （`机械_rawbackfill_20261115-033002.json` b1 原文：`etf 26528→26528 +0 0.4s rc=2`）。
+    #   负例化身：① 把规则里那个 `--end` 删掉 ⇒ ⑫d FAIL；② 把守卫的 `and not a.end`
+    #   放宽成"自己猜一个日"⇒ ⑫d' 的**负例控制**立刻 FAIL（它要求无 `--end` 必须被拒）。
+    try:
+        # ⚠️ 这里**不再**插 `sys.path`（2026-11-16 门禁「跨盘一致性 D1」红过）：模块头已用
+        #   `__file__` 推仓根插过同一条路径（见模块头 `_sys_p.path.insert` 那行），
+        #   此处再写绝对盘符只会多一处跨盘字面量（换盘/异机恢复时还指错树）。
+        import 原始层规则 as _RULES4                            # noqa: PLC0415
+        _cmd4 = list(_RULES4.BACKFILL["etf"]["cmd"])[2:]        # 丢掉 `{PY}` 与脚本路径（parse_args 吃的是 argv[1:]）
+        _ap4 = build_parser()
+
+        def _guard_ok(argv: list[str]) -> bool:
+            """生产守卫的**谓词本身**（与 `main()` 里那段 fail-closed 判据同义）：
+            `--day-source != tx` ⇒ 必须同时给 `--end`。"""
+            _a4 = _ap4.parse_args(argv)
+            return not (_a4.day_source != "tx" and not _a4.end)
+
+        ck(f"⑫d 规则里的 etf 补拉命令能过守卫（末尾 {_cmd4[-2:]}）", _guard_ok(_cmd4))
+        _neg4 = list(_cmd4)
+        _i4 = _neg4.index("--end")
+        del _neg4[_i4:_i4 + 2]
+        ck("⑫d' 负例控制：同一条命令**去掉 --end** ⇒ 必须被判不合格（证明⑫d 会变红）",
+           not _guard_ok(_neg4))
+        _end4 = (_ap4.parse_args(_cmd4).end or "").strip()
+        try:
+            _e4d = datetime.date.fromisoformat(_end4)
+            _ok4 = (_e4d.weekday() < 5 and 0 <= (datetime.date.today() - _e4d).days <= 14)
+        except ValueError:
+            _ok4 = False
+        ck(f"⑫d'' --end 是**最近的工作日字面值**（{_end4 or '空'}；不是周末、不是超 14 天的僵尸常量）",
+           _ok4)
+    except Exception as _e4:                                   # noqa: BLE001
+        ck(f"⑫d 原始层补拉命令自检可执行（{type(_e4).__name__}: {_e4}）", False)
+
     # ── ⑬ 盘中落的字节 = 分时快照，**不许当终值**（2026-11-06）────────────────────────
     #   负例化身：把 `if newest == target_end and (not mt or mt < _final_after)` 删掉 ⇒ ⑬ 立刻
     #   FAIL —— 现场后果是"半截 bar 固化进事实层、而且永不真取"（重放永远命中）。
@@ -2573,14 +2972,36 @@ def _self_test() -> int:
     ck(f"⑭b' 目标日=今天且时间戳 HHMM<15:30（盘中快照）⇒ 也不收"
        f"（skipped_open={_so['skipped_open']}，rows={_so['rows']}）",
        _so["skipped_open"] == 1 and _so["rows"] == 0 and not _o)
-    ck(f"⑭c 停牌闸：量=0 不产行 halted={_st14['halted']}（应 1）且 510880 不在结果里",
-       _st14["halted"] == 1 and "510880.SH" not in _bars14)
+    ck(f"⑭c 停牌闸：量=0 不产行 halted={_st14['halted']}（应 1）；代码**留名**"
+       f"（halted_codes={_st14.get('halted_codes')}，应 ['510880.SH']）；不在结果里",
+       _st14["halted"] == 1 and _st14.get("halted_codes") == ["510880.SH"]
+       and "510880.SH" not in _bars14)
     ck(f"⑭d 字段闸：残缺/高<低 各计 bad（bad={_st14['bad']}，应 2）", _st14["bad"] == 2)
     ck("⑭e 批次源落原始层的槽位是 bq（与 bfq/qfq/em 都分开，不会被 replay_bars 命中）",
        BATCH_FQ == "bq" and raw_ident("510300.SH", BATCH_FQ, "2026-11-06", "2026-11-06", 1)
        == "510300.SH.day.bq.2026-11-06_2026-11-06_1")
     ck(f"⑭f 换源开关出厂**默认关闭**：DAY_SOURCE_DEFAULT={DAY_SOURCE_DEFAULT!r}（必须 tx）"
        f"⇒ 不显式传 --day-source 时 17:00 那轮行为一个字不变", DAY_SOURCE_DEFAULT == "tx")
+
+    # ── ⑲ 「停牌 ≠ 缺」+ 分母口径（2026-11-14：b1 的 etf 步连红、85.9% 假红的主因）────────
+    #   负例化身：`batch_empties` 不排除停牌码 ⇒ ⑲b FAIL（实测 2026-11-13 那 36 只停牌票会
+    #   被判成 `empty_real` ⇒ `bad=True` ⇒ rc=1）；分母改回"扣本轮的 empty_dead/empty_never"
+    #   ⇒ ⑲a FAIL（经原始层重放拿到旧字节的长期无数据码不进 `empties` ⇒ 分母虚高 284）。
+    _ch19 = ["510300.SH", "510880.SH", "159915.SZ", "512100.SH"]
+    _bars19 = {"510300.SH": [["2026-11-13", 4.1, 4.2, 4.3, 4.0, 100.0]]}
+    _e19 = batch_empties(_ch19, _bars19, ["510880.SH", "512100.SH"])
+    ck(f"⑲b 停牌/无成交的票**不进**空返回（empties={_e19}，应只有 159915.SZ）",
+       _e19 == ["159915.SZ"])
+    _head19 = {"510300.SH": ("2026-11-13", 1.0), "159915.SZ": ("2026-11-12", 1.0),
+               "510880.SH": ("2026-11-13", 1.0),
+               "OLD.SZ": ("2025-01-02", 1.0), "NEW.SZ": None}
+    _codes19 = ["510300.SH", "159915.SZ", "510880.SH", "OLD.SZ", "NEW.SZ"]
+    _dn19 = gate_denom(_codes19, _head19, "2026-10-14")
+    ck(f"⑲a 分母 = 近期有行情的那批（{_dn19}，应 3 = 5 − 死码 1 − 无历史 1；"
+       f"旧口径在重放轮会算成 5 ⇒ 虚高）", _dn19 == 3)
+    ck(f"⑲a' 事实层读不到 head ⇒ 一个都不扣（fail-closed："
+       f"{gate_denom(_codes19, {}, '2026-10-14')}，应 5）",
+       gate_denom(_codes19, {}, "2026-10-14") == 5)
 
     # ── ⑮ 份额折算闭环（2026-11-08，512220.SH 1:3 拆分）+ B1 源侧降触发 ──────────────
     #   现场（DEF-20261108-01）：512220.SH 2026-11-06 除权（1:3 拆分，权益登记/拆分日 11-05），
@@ -2645,6 +3066,157 @@ def _self_test() -> int:
     ck(f"⑮f 缺省节奏**不许调回激进**（PAUSE_DEFAULT={PAUSE_DEFAULT}≥0.3、"
        f"WORKERS_DEFAULT={WORKERS_DEFAULT}≤4、EV_TAIL_MIN={EV_TAIL_MIN}≤0.15）",
        PAUSE_DEFAULT >= 0.3 and WORKERS_DEFAULT <= 4 and EV_TAIL_MIN <= 0.15)
+
+    # ── ⑳ 熔断自动兜底（2026-11-18；DEF-20261104-01 ② · 老板派单 A）───────────────────
+    #   现场：2026-11-18 17:00 的 ⑥c 在"三台源主机全冷却"处熔断 ⇒ 旧行为 rc=1、一个字节不写
+    #   ⇒ 事实层当天缺日（`数据水位` etf FAIL）。修法 = 熔断后**自动**换批次通道补当日那一个 bar。
+    #   负例化身（改一处就变红）：
+    #     · 删 `auto_fallback_plan` 的 ④（`end != serve_day`）⇒ ⑳b FAIL（历史日白烧全池请求）；
+    #     · 删 ② （`no_fallback`）⇒ ⑳c FAIL；
+    #     · 把 ③ 的 `AUTO_FB_KINDS` 换成 `("",)` ⇒ ⑳a/⑳a' FAIL（真熔断也不兜底了）；
+    #     · 删 `drain_batch_fallback` 里的 `if _c in pulled and pulled[_c]: continue`
+    #       ⇒ ⑳e FAIL（已有 tx 行被 batch 覆盖、血缘被冲掉）；
+    #     · 把 `srcs[_c] = "batch"` 改成 `"tx"` ⇒ ⑳d FAIL（谎报血缘 —— 老板批 A 原话禁止）；
+    #     · 删 `older_range_codes` 的 `srcs.get(c) != "batch"` ⇒ ⑳h FAIL（兜底后二度熔断）；
+    #     · 把 `DAY_SOURCE_DEFAULT` 翻成 `batch`（靠"改成默认源"绕过兜底）⇒ ⑭f/⑳g FAIL。
+    _serve20 = "2026-11-18"
+    _p20 = auto_fallback_plan("all_cooling", "tx", False, _serve20, 1906, serve_day=_serve20)
+    ck(f"⑳a 真熔断（all_cooling）+ 默认 tx 源 + 目标日=源侧当前 session ⇒ 自动兜底"
+       f"（reason={(_p20 or {}).get('reason')} / to={(_p20 or {}).get('to')} / "
+       f"待补 {(_p20 or {}).get('todo')} 只）",
+       bool(_p20) and _p20["reason"] == "all_cooling" and _p20["to"] == "batch"
+       and _p20["todo"] == 1906)
+    ck("⑳a' 挑战页熔断（challenges）同样兜底（同属「tx 本轮不可用」）",
+       bool(auto_fallback_plan("challenges", "tx", False, _serve20, 10, serve_day=_serve20)))
+    ck("⑳b 目标日是**历史日**（≠ 源侧当前 session）⇒ 不兜底"
+       "（批次通道是实时快照，历史日必然全被日期闸挡下；2026-11-18 实测 2026-10-20 挡 2,673 只）",
+       auto_fallback_plan("all_cooling", "tx", False, "2026-10-20", 2695,
+                          serve_day=_serve20) is None)
+    ck("⑳c `--no-fallback` ⇒ 不兜底（显式关掉时一个字节都不多取、仍走 rc=1 分支）",
+       auto_fallback_plan("all_cooling", "tx", True, _serve20, 1906, serve_day=_serve20) is None)
+    ck("⑳c' 非默认源（batch/em）⇒ 不兜底；没熔断（abort_kind 空）⇒ 不兜底；无待补 ⇒ 不兜底",
+       auto_fallback_plan("all_cooling", "batch", False, _serve20, 10, serve_day=_serve20) is None
+       and auto_fallback_plan("all_cooling", "em", False, _serve20, 10, serve_day=_serve20) is None
+       and auto_fallback_plan("", "tx", False, _serve20, 10, serve_day=_serve20) is None
+       and auto_fallback_plan("all_cooling", "tx", False, _serve20, 0, serve_day=_serve20) is None)
+    # ⑳d/⑳e/⑳f 执行器：注入**假源**（不联网、不落盘）——已有 1 只(tx) + 2 只新补 + 1 只停牌 + 1 只真缺
+    _pul20 = {"510300.SH": [["2026-11-18", 1.0, 9.9, 1.0, 1.0, 1]]}
+    _src20 = {"510300.SH": "tx"}
+    _halt20: set = set()
+    _emp20: list = []
+    _fail20: list = []
+
+    def _fake_fetch20(chunk, day):
+        _bars20, _stat20 = {}, {"rows": 0, "skipped_date": 0, "skipped_open": 0, "halted": 0,
+                                "bad": 0, "halted_codes": []}
+        for _c in chunk:
+            if _c == "159915.SZ":                    # 停牌：源侧明说无成交
+                _stat20["halted"] += 1
+                _stat20["halted_codes"].append(_c)
+            elif _c == "512880.SH":                  # 退市/无该日行情：**真缺**（进空返回三桶）
+                pass
+            else:                                    # 正常有行情（含 510300 这种本来就有的）
+                _bars20[_c] = [[day, 1.0, 1.1, 1.2, 0.9, 100]]
+                _stat20["rows"] += 1
+        return _bars20, _stat20
+
+    _st20 = drain_batch_fallback(["510300.SH", "512880.SH", "159915.SZ", "588000.SH"],
+                                 _serve20, _pul20, _src20, _halt20, _emp20, _fail20,
+                                 fetch=_fake_fetch20, log=lambda *_a, **_k: None)
+    ck(f"⑳d 兜底只补空洞、血缘逐只记 batch：补入 {_st20['rows']} 只 / 源侧回 "
+       f"{_st20['parsed']} 行（应 1 只 / 2 行 = 588000 新补 + 510300 本来就有）",
+       _st20["rows"] == 1 and _st20["parsed"] == 2
+       and _src20.get("588000.SH") == "batch" and bool(_pul20.get("588000.SH")))
+    ck("⑳e 已有 tx 行**不被覆盖、血缘不被改写**（负例=删掉执行器里的 `if _c in pulled` 守卫）",
+       _src20.get("510300.SH") == "tx" and len(_pul20["510300.SH"]) == 1
+       and _pul20["510300.SH"][0][2] == 9.9)
+    ck(f"⑳f 停牌照旧**不产 bar、不进空返回三桶**（halted={sorted(_halt20)} / "
+       f"empties={[x[0] for x in _emp20]} / 失败={[x[0] for x in _fail20]}）",
+       _halt20 == {"159915.SZ"} and [x[0] for x in _emp20] == ["512880.SH"] and not _fail20)
+    ck("⑳g 兜底**不放宽任何闸门**：MIN_SUCCESS_FRAC 仍 90%、默认源常量与 parser 缺省仍 tx、"
+       "`--no-fallback` 仍可解析",
+       abs(MIN_SUCCESS_FRAC - 0.9) < 1e-12 and DAY_SOURCE_DEFAULT == "tx"
+       and build_parser().parse_args([]).day_source == "tx"
+       and build_parser().parse_args(["--no-fallback"]).no_fallback is True)
+    # ⑳h 集成坑（2026-11-18 自查发现）：批次兜底补进来的 bar **恒为 `end` 单日**
+    #     ⇒ 旧 `older` 条件（`b[0][0] > start and day_source == "tx"`）会把它们全算成
+    #     "回看起点太晚、要补区间"，于是**在 tx 主机仍冷却时对全池再打一轮请求** = 二度熔断。
+    #     负例化身：删 `older_range_codes` 里的 `and srcs.get(c) != "batch"` ⇒ ⑳h FAIL；
+    #              删掉 `if day_source != "tx": return []` ⇒ ⑳h FAIL（batch/em 轮补区间
+    #              会撞 2026-11-12 的行数守卫）。
+    _old20 = {"T500001.SH": [["2026-11-18", 1.0, 1.0, 1.0, 1.0, 1]],   # tx：需补区间
+              "T500002.SH": [["2026-11-18", 1.0, 1.0, 1.0, 1.0, 1]],   # batch：**排除**
+              "T500003.SH": [["2026-10-19", 1.0, 1.0, 1.0, 1.0, 1]],   # 起点已够早
+              "T500004.SH": [["2026-11-18", 1.0, 1.0, 1.0, 1.0, 1]]}   # raw 重放：仍需补
+    _osrc20 = {"T500001.SH": "tx", "T500002.SH": "batch",
+               "T500003.SH": "tx", "T500004.SH": "raw"}
+    _o20 = older_range_codes(_old20, "2026-10-19", "tx", _osrc20)
+    ck(f"⑳h 批次兜底的标的**不进 `older` 区间回补**（否则 tx 冷却期再打全池）："
+       f"待补区间 {sorted(_o20)}",
+       sorted(_o20) == ["T500001.SH", "T500004.SH"]
+       and older_range_codes(_old20, "2026-10-19", "batch", _osrc20) == []
+       and older_range_codes(_old20, "2026-10-19", "em", _osrc20) == [])
+
+    # ⑳i/⑳j/⑳k 熔断轮**必须写出可判读数**（2026-11-19；补 E8 对"连续两天熔断"失明的洞）：
+    #   旧版熔断收口前 `_gate` 还是默认值 `denom=0 / cum_frac=1.0` ⇒ ETF质检 E8 把熔断轮
+    #   判成"不可判定（unknown）"⇒ 连续两天 tx 熔断也判不出低成功率 —— 源侧健康度闸门
+    #   对它本该抓的失效模式恰好失明（DEF-20261104-01 ③）。
+    #   负例化身（改一处就变红）：
+    #     · 删熔断收口 / 零产出收口前的 `_gate.update(gate_snapshot(...))` ⇒ 侧车回
+    #       `denom=0 / cum_frac=1.0` ⇒ ⑳i/⑳j FAIL（E8 重新失明）；
+    #     · 把 `gate_snapshot` 的 `b[0] == end` 放宽成"任意 bar" ⇒ ⑳i 的 today 变 790 ⇒ FAIL
+    #       （昨日 bar 会被算成"今天取到了"⇒ 分子虚高）；
+    #     · 把 `gate_snapshot` 的 `denom<=0` 分支改成"判红" ⇒ ⑳j 后半 FAIL（造假的 red）。
+    _fpull20 = {f"T6{i:05d}.SZ": [["2026-11-18", 1.0, 1.0, 1.0, 1.0, 1]] for i in range(789)}
+    _fpull20["T700001.SZ"] = [["2026-11-17", 1.0, 1.0, 1.0, 1.0, 1]]      # 昨日 bar：不算 today
+    _fsnap20 = gate_snapshot(_fpull20, list(_fpull20), set(), 1980, "2026-11-18")
+    ck(f"⑳i 熔断轮读数可判：当日累计 {_fsnap20['cum']}/1980 = {_fsnap20['frac']:.1%}"
+       f"（today={_fsnap20['today']} / 昨日 bar 不计）⇒ blocked={_fsnap20['blocked']}",
+       _fsnap20["cum"] == 789 and _fsnap20["today"] == 789
+       and abs(_fsnap20["frac"] - round(789 / 1980, 4)) < 1e-9
+       and _fsnap20["blocked"] is True and _fsnap20["denom"] == 1980)
+    _zsnap20 = gate_snapshot({}, ["A", "B"], set(), 2, "2026-11-18")
+    _zsnap20b = gate_snapshot({}, ["A", "B"], set(), 0, "2026-11-18")
+    ck("⑳j 零产出轮 frac=0 ⇒ 计低成功率日；`denom=0` 仍按旧口径不判红（fail-closed 语义未变）",
+       _zsnap20["cum"] == 0 and _zsnap20["frac"] == 0.0 and _zsnap20["blocked"] is True
+       and _zsnap20b["frac"] == 1.0 and _zsnap20b["blocked"] is False)
+    _gb20, _gf20, _gc20 = daily_cumulative_gate({"A"}, {"B"}, 3)
+    _nsnap20 = gate_snapshot({"A": [["2026-11-18", 1, 1, 1, 1, 1]]}, ["A", "B", "C"], {"B"}, 3,
+                             "2026-11-18")
+    ck("⑳k 正常收口与 `daily_cumulative_gate` 同口径（并集去重、have 计入）",
+       (_nsnap20["cum"], _nsnap20["frac"], _nsnap20["blocked"])
+       == (_gc20, round(_gf20, 4), bool(_gb20)) and _nsnap20["have_today"] == 1)
+
+    # ㉑a~㉑d 「回收已解释尾码」（2026-11-20 老板批：只改归类、不改门槛）：
+    #   现场 2026-11-19 —— 熔断那刻正在飞的 1 只记进 `fails`，同轮批次兜底已把它补到 bar
+    #   （159519.SZ / 165516.SZ 当日 bar 就在事实层），或源侧明说当日无成交（160515.SZ
+    #   ⇒ `halted_codes`），却仍被算"失败标的" ⇒ 6c 连续 4 轮 rc=1 而覆盖率 97.68% 达标。
+    #   负例化身（改一处就变红，整轮自检判 FAIL）：
+    #     · 删掉 `reconcile_fails` 的 `fetched` 分支（或删 main 里那次调用）⇒ ㉑a FAIL；
+    #     · 删掉 `halted` 分支 ⇒ ㉑b FAIL；
+    #     · 把"两者都不在 ⇒ 保留"改成"一律回收"⇒ ㉑c FAIL（**这就是放宽判据**，
+    #       真失败必须仍让 rc=1 —— 覆盖率门槛/空返回/日期闸/熔断阈值一概未动）；
+    #     · 把 `recycled` 记成空列表却仍回收 ⇒ ㉑a/㉑b 的 reason 断言 FAIL（留痕丢了）。
+    _f21 = [("T800001.SZ", "bfq", "HTTP 501（proxy.finance.qq.com）"),
+            ("T800002.SZ", "bfq", "HTTP 501（ifzq.gtimg.cn）"),
+            ("T800003.SZ", "bfq", "HTTP 501（web.ifzq.gtimg.cn）")]
+    _r21, _c21 = reconcile_fails(_f21, pulled_codes={"T800001.SZ"}, halted_codes={"T800002.SZ"})
+    ck(f"㉑a 熔断尾码已被批次兜底补到 bar（fetched）⇒ 回收、不再算失败"
+       f"（remaining={[x[0] for x in _r21]} / recycled={_c21}）",
+       [x[0] for x in _r21] == ["T800003.SZ"]
+       and {"code": "T800001.SZ", "reason": "fetched"} in _c21
+       and len(_r21) == len({c for c, *_ in _r21}))
+    ck("㉑b 源侧明说当日无成交（halted）⇒ 同样回收（`halted_codes` 必须来自源侧应答，不自己推断）",
+       {"code": "T800002.SZ", "reason": "halted"} in _c21)
+    _r21c, _c21c = reconcile_fails(_f21, pulled_codes=set(), halted_codes=set())
+    ck("㉑c **既没取到也没判停牌 ⇒ 真失败原样保留**（不许借回收放宽判据：仍 3 只、仍 rc=1）",
+       len(_r21c) == 3 and _c21c == [] and all(x in _f21 for x in _r21c))
+    _r21d, _c21d = reconcile_fails([], pulled_codes={"X"}, halted_codes={"Y"})
+    ck("㉑d 空失败清单 + 同码多次失败只记一条（幂等、不重复留痕）",
+       _r21d == [] and _c21d == []
+       and reconcile_fails([("X", "bfq"), ("X", "bfq")],
+                           pulled_codes={"X"}, halted_codes=set())[1]
+       == [{"code": "X", "reason": "fetched"}])
 
     print("自检：" + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

@@ -29,10 +29,11 @@ import _cryptosrc as CS                                    # noqa: E402
 import _visionsrc as VI                                    # noqa: E402
 
 _KNOWN = ("--symbols", "--freqs", "--start", "--end", "--threads",
-          "--only-missing", "--self-test", "--help", "-h")
+          "--only-missing", "--dry-run", "--self-test", "--help", "-h")
 _VALUE = ("--symbols", "--freqs", "--start", "--end", "--threads")
 _USAGE = ("用法：加密静态站补数.py --symbols all|<A,B> --freqs <f1,f2> "
-          "--start <YYYY-MM-DD> --end <YYYY-MM-DD> [--threads N] [--only-missing]")
+          "--start <YYYY-MM-DD> --end <YYYY-MM-DD> [--threads N] [--only-missing] [--dry-run]\n"
+          "  --dry-run 真只读：只打计划，**不下载、不落原始层**（唯一写点 = _visionsrc.download）")
 
 # 硬性约定 2：`--help` 可降级、未知旗标必须拒绝（手工 `args.index()` 会把拼错的旗标
 # 当成"没给这个参数"静默吞掉 —— CLI 体检 F2/F6 就是钉这个的）。
@@ -89,13 +90,73 @@ def _self_test() -> int:
     ck("④url 形态", not badurl, f"{badurl[:1]}")
     ck("⑤job 带原始层目录日", all("day" in j for j in allj), f"{allj[:1]}")
 
+    # ⑥ 真只读实证：`--dry-run` 跑一次，**原始层文件的 (size, mtime, sha256) 一个都不许变**
+    #    病灶（2026-11-19 CLI 体检 W11）：本脚本把"只落原始层"当干跑，快照上却没有 `--dry-run`
+    #    ⇒ 补旗标的同时必须证明它**真的不写**（不是把旗标收下就完事）。
+    #    取一段与当天无关的老窗口（2026-06-01/02 × BTCUSDT × 1d），与 cryptobatch 互不干扰。
+    import hashlib as _hl
+    import subprocess as _sp
+    import sys as _sys
+    _root = Path(__file__).resolve().parents[2]               # E:\A-data
+    _raw = _root / "raw" / "crypto" if (_root / "raw" / "crypto").exists() else None
+    try:
+        from 路径 import RAW_ROOT as _RR                      # noqa: PLC0415
+        _raw = Path(_RR) / "crypto"
+    except Exception:                                        # noqa: BLE001
+        pass
+
+    def _snap():
+        out = []
+        if _raw is None or not _raw.exists():
+            return out
+        for d in sorted(_raw.glob("2026-06*")):
+            if not d.is_dir():
+                continue
+            for f in sorted(d.glob("BTCUSDT*.gz")):
+                try:
+                    h = _hl.sha256(f.read_bytes()).hexdigest()
+                except Exception:                            # noqa: BLE001
+                    h = "?"
+                out.append((str(f.relative_to(_raw)), f.stat().st_size,
+                            f.stat().st_mtime_ns, h))
+        return out
+
+    _before = _snap()
+    _cmd = [_sys.executable, str(Path(__file__).resolve()), "--dry-run",
+            "--symbols", "BTCUSDT", "--freqs", "1d",
+            "--start", "2026-06-01", "--end", "2026-06-02"]
+    try:
+        _r = _sp.run(_cmd, capture_output=True, text=True, encoding="utf-8",
+                     errors="replace", timeout=180)
+        _co = (_r.stdout or "") + (_r.stderr or "")
+        ck("⑥--dry-run 退出码 0", _r.returncode == 0, f"rc={_r.returncode}｜{_co[-200:]}")
+        ck("⑥--dry-run 打了计划与【dry-run】", "【dry-run】" in _co, _co[-200:])
+        ck("⑥--dry-run 没调下载（无 `下载：ok=` 行）", "下载：ok=" not in _co, _co[-200:])
+    except Exception as _e:                                  # noqa: BLE001
+        ck("⑥--dry-run 子进程可跑", False, repr(_e))
+    _after = _snap()
+    ck("⑥原始层 mtime/hash 前后一致（真只读）", _before == _after,
+       f"before={len(_before)} after={len(_after)}｜"
+       f"diff={[x for x in _after if x not in _before][:2]}")
+    # 负例化身：把下面 `if "--dry-run" in args:` 那段早退删掉 ⇒ 子进程会真下载 ⇒ ⑥ 变红。
+
+    # ⑦ 接线顺序钉（纯源码断言）：干跑早退必须在 `VI.download(` **之前**、且真的 exit
+    _src = Path(__file__).resolve().read_text(encoding="utf-8")
+    _i_dry = _src.find('if "--dry-run" in args:')
+    _i_dl = _src.find("VI.download(")
+    ck("⑦干跑早退在 VI.download 之前", 0 < _i_dry < _i_dl, (_i_dry, _i_dl))
+    ck("⑦干跑分支真的退出（不往下跑）",
+       _i_dry > 0 and "SystemExit(0)" in _src[_i_dry:_i_dry + 600], "no SystemExit(0)")
+    # 负例化身：把早退分支里的 `raise SystemExit(0)` 删掉 ⇒ "干跑"会继续往下走 ⇒ ⑦ 必红。
+
     if bad:
         print("✗ self-test 失败：")
         for b in bad:
             print("   -", b)
         return 1
-    print("✓ self-test 全部通过（5 例：整月切月度/不完整月切日度/不带范围外日子/"
-          "未来日 not_yet/url 与 day 形态）")
+    print("✓ self-test 全部通过（5+4+2 条：整月切月度/不完整月切日度/不带范围外日子/"
+          "未来日 not_yet/url 与 day 形态；--dry-run 真只读（rc/计划行/无下载/mtime·sha256 不变）；"
+          "早退顺序与真退出）")
     return 0
 
 
@@ -130,6 +191,14 @@ jobs = plan["monthly"] + plan["daily"]
 print(f"[vision] 月度 {len(plan['monthly'])} + 日度 {len(plan['daily'])}｜"
       f"源侧尚未发布 {len(plan['not_yet'])}（不是失败）｜月度档到 {b['last_complete_month']}、"
       f"日度档到 {b['daily_available_until']}")
+if "--dry-run" in args:
+    # 真只读早退：**唯一写点**是 `VI.download` → `原始层.write`，所以干跑就停在它之前。
+    # ⚠️ 别把 `--dry-run` 做成"把 download 的 jobs 传空"：那会连 404/not_yet 的判定与
+    #   读回抽验都不跑，看起来干跑、其实少验了一层；这里保持"计划照算、写点跳过"。
+    print(f"[vision] 【dry-run】不下载、不落原始层：计划 {len(jobs)} 个 job"
+          f"（标的 {len(syms)} × 周期 {'/'.join(freqs)} × 窗口 {lo} ~ {hi}）；"
+          f"要真跑去掉 --dry-run（本脚本只落原始层、**不入库**）")
+    raise SystemExit(0)
 dl = VI.download(jobs, domain=CS.RAW_DOMAIN, threads=threads,
                  log=lambda m: print(m, flush=True)) if jobs else {}
 print(f"[vision] 下载：ok={dl.get('ok')} skip={dl.get('skip')} 404={dl.get('missing')} "

@@ -56,6 +56,11 @@ import sys
 import time
 from pathlib import Path
 
+import sys as _sys_w
+
+_sys_w.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from 宽度 import ljust as _wljust, rjust as _wrjust  # noqa: E402  中文列按显示宽度补位（DEF-20261110-78）
+
 import duckdb
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
@@ -601,7 +606,7 @@ def main():
         produced[tab] = {"rows": r[0], "min": str(r[1]), "max": str(r[2])}
         log(f"  {tab:<14}{r[0]:>13,} 行  {r[1]} ~ {r[2]}")
     nw = con.execute("SELECT COUNT(*) FROM week_adj").fetchone()[0]
-    log(f"  {'week_adj(视图)':<14}{nw:>13,} 行")
+    log(f"  {_wljust('week_adj(视图)', 14)}{nw:>13,} 行")
     if healed:                              # C-02：陈旧重算必须出现在人读输出与机器接口里
         n_healed = sum(len(v) for v in healed.values())
         log(f"  陈旧重算(C-02): {n_healed} 日块 —— "

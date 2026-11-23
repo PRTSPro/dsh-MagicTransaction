@@ -1509,18 +1509,6 @@ def binance_exchange_info(http: HttpClient, *, raw_key: str = "") -> list[tuple]
     return parse_exchange_info(raw)
 
 
-def binance_premium_index(http: HttpClient, symbol: str) -> dict:
-    """当期资金费 + 标记价 + 下次结算时刻（`overview` 面板用；单次请求，不落库）。"""
-    return http.get_json(f"{BINANCE_FAPI}/fapi/v1/premiumIndex", {"symbol": symbol},
-                         label=f"{symbol} premiumIndex")
-
-
-def binance_ticker24h(http: HttpClient, symbol: str) -> dict:
-    """24h 行情快照（`overview` 面板用；单次请求，不落库）。"""
-    return http.get_json(f"{BINANCE_FAPI}/fapi/v1/ticker/24hr", {"symbol": symbol},
-                         label=f"{symbol} ticker24h")
-
-
 # ---------------------------------------------------------------- 原始层回放（两阶段落地用）
 #
 # 🔴 2026-10-19（缺陷单 DEF-20261019-04）：把「拉取」与「入库」拆成两个阶段后，入库阶段要
@@ -1554,6 +1542,31 @@ REPLAY_WINDOW_TOL_MS = 86_400_000
 #: 回放找文件时向**更早的日目录**回溯多少天（宽段落在段起点目录，见 `raw_day_runs`）。
 #: 超出这个范围的宽段不会被找到 ⇒ 报"缺原始层"（宁可报缺，不许错配）。
 REPLAY_LOOKBACK_DAYS = 400
+
+#: 回放找文件时向**更晚的日目录**前瞻多少天（2026-11-18 加，DEF-20261118-06 现场）。
+#:
+#: 🔴 为什么必须前瞻（实测）：日目录取的是**请求起点日**（`_raw_day_of`），而落层日
+#:    **不一定等于**请求起点日 —— 典型是"补跑宽段请求"：数据日 10-13、窗口
+#:    10-13 00:00~10-18 23:59、**实际落层发生在 10-18**（实测
+#:    `原始层.read_meta("crypto","2026-10-13","1000PEPEUSDT.funding")` 的
+#:    `landed_at = 2026-10-18T21:21:25+0800`）。候选目录原来只到 `max(请求起点日, until)`，
+#:    而 `until` 是**要回放的数据日上界**（不是落层日）⇒ 10-18 那份**永远扫不到**，
+#:    `_match` 退到 10-12 那份（`ts_last 2026-10-12 16:00`）⇒ 报「分片已用完」= 假缺数据。
+#:    实测后果：2026-10 有 **470 个 (标的,日)** 被这么误判（10-06/10-13/10-18/10-19/10-20）。
+#:
+#: 为什么是 30 天：这批实测的落层滞后是 **0~5 天**（10-13 的数据 10-18 才落）。给 30 天
+#:    既覆盖"补跑落后几天"的常态，又不至于把候选集炸大（日目录 × 3 形态 × 一次 listdir；
+#:    `_files_of` 还有 `.meta` 预筛，解压量不变）。**更长的滞后属异常** ⇒ 应当报
+#:    「缺原始层」而不是被这里静默吞掉 —— 所以有上限，且 `_match` 的三道筛**一个字没改**
+#:    （"答不了的分片"放宽后仍然答不了）。
+#:
+#: 🔴 **这是 opt-in 能力，缺省关闭**（2026-11-18 23:1x lead 裁定）：`RawReplayClient(forward_days=0)`
+#:    是缺省值 ⇒ 不传的调用方（`加密日更.py` 等）扫描语义**一字不变**；只有明确需要
+#:    "往前找落层日"的调用方（`加密事实层.py --from-raw` 回放）才显式传
+#:    `forward_days=REPLAY_FORWARD_DAYS`。理由：共享层的缺省值就是别人的语义，
+#:    "缺省也变宽"曾把 `加密日更.py` 自检「回放切段③」那条能变红的负例弄红 —— 那是判据失效，
+#:    不是实现细节。
+REPLAY_FORWARD_DAYS = 30
 
 
 def _count_items(obj) -> int:
@@ -1757,7 +1770,8 @@ class RawReplayClient:
     """
 
     def __init__(self, *, domain: str = "crypto", store=None, log=None,
-                 lookback_days: int = REPLAY_LOOKBACK_DAYS, budget_s: float = 0.0):
+                 lookback_days: int = REPLAY_LOOKBACK_DAYS, budget_s: float = 0.0,
+                 forward_days: int = 0):
         self.domain = str(domain)
         #: 每数据集墙钟预算（秒）；`<=0` ⇒ 无预算（`left()` 恒 `inf`，自检/基准用旧行为）。
         self.budget_s = float(budget_s or 0.0)
@@ -1781,6 +1795,12 @@ class RawReplayClient:
         self._store = store if store is not None else _RawStore(self.domain)
         self._log = log
         self._lookback = max(0, int(lookback_days))
+        #: 向**更晚**日目录前瞻的天数（落层日可能晚于请求起点日，见 `REPLAY_FORWARD_DAYS`）。
+        #: 🔴 **缺省 0 = 不放宽**（2026-11-18 23:1x 按 lead 裁定改）：这是共享层，
+        #: 「缺省也往前扫」会**静默改掉**所有调用方的扫描语义（实测把 `加密日更.py`
+        #: 自检「回放切段③」那条能变红的负例弄红了）⇒ 只想"按数据日截断"的调用方
+        #: （日更）拿到的行为必须一字不变；需要广搜的调用方**显式**传 `REPLAY_FORWARD_DAYS`。
+        self._forward = max(0, int(forward_days))
         self._days: list | None = None          # 全部日目录名（惰性缓存）
         self._pages: dict = {}                  # (day, ident) → [_Page] | None（不存在）
         self._files: dict = {}                  # ident → (已扫到的请求起点日, [_Page])
@@ -2010,6 +2030,14 @@ class RawReplayClient:
         与"宽段请求"错配 ⇒ 日志刷 **1271 条**「覆盖不了本次请求」、整标 fail-closed
         （实测 run `20261023-230259-33136-加密日更`：rc=1、3112s、522 只 1m **一行没入库**）。
         给一个显式上界后，"扫描范围"与"本次要回放的日期范围"一致，逐日分片能被逐日认领。
+
+        🔴 **前瞻 `forward_days`（2026-11-18 加，DEF-20261118-06）**：日目录 = **请求起点日**
+        由 `_raw_day_of(params)` 定，而**落层日可以晚于它**（补跑的宽段请求：数据日 10-13、
+        落层 10-18）。上界原来只到 `max(want, until)`（`until` = 要回放的数据日上界，
+        **不是落层日**）⇒ 10-18 目录永远扫不到 ⇒ `_match` 退到 10-12 那份 ⇒ 假「分片已用完」。
+        现在上界再 +`self._forward` 天（缺省 `REPLAY_FORWARD_DAYS`=30）。
+        ⚠️ **只放宽候选目录范围**：`_match` 的三道筛（有效窗口覆盖 / 完整优先 / 精确+游标）
+        一字未动 —— 分片真不含该窗口、或真截断，放宽后**仍然答不了**。
         """
         days = self._all_days()
         if not days:
@@ -2021,10 +2049,24 @@ class RawReplayClient:
             import datetime as _dt
             lo = (_dt.date.fromisoformat(want)
                   - _dt.timedelta(days=self._lookback)).isoformat()
+            hi = self._hi_of(want, until)
         except ValueError:
             return list(days)
-        hi = want if not until else max(want, str(until))
         return [d for d in days if lo <= d <= hi] or list(days)
+
+    def _hi_of(self, want: str, until: str | None = None) -> str:
+        """候选日目录的**上界**：`max(请求起点日, until) + forward_days`。
+
+        抽成一处是必须的 —— `_candidate_days()`（实际扫哪些目录）与 `_req_range()`
+        （`_files_of` 的**缓存键**）必须**同一个口径**；两处各算一次就会退化成
+        "缓存说扫过了、实际没扫"（正是本文件上面那些 2026-10-24/25 事故的形态）。
+        """
+        import datetime as _dt
+        base = want if not until else max(want, str(until))
+        if not self._forward:
+            return base
+        return (_dt.date.fromisoformat(base)
+                + _dt.timedelta(days=self._forward)).isoformat()
 
     def _req_range(self, params: dict, until: str | None = None) -> tuple:
         """本次请求**需要扫到**的日目录区间 `(lo, hi)`；认不出时间参数 ⇒ 全量。"""
@@ -2035,9 +2077,9 @@ class RawReplayClient:
             import datetime as _dt
             lo = (_dt.date.fromisoformat(want)
                   - _dt.timedelta(days=self._lookback)).isoformat()
+            hi = self._hi_of(want, until)
         except ValueError:
             return ("", "9999-12-31")
-        hi = want if not until else max(want, str(until))
         return (lo, hi)
 
     #: 归档静态站（vision）落的分片**另一种 ident 形态**：`<SYM>.klines.<IV>.csv`（月度）/
@@ -2367,16 +2409,36 @@ class RawReplayClient:
                 _e = int(pg.params.get("endTime") or 0)
                 if pg.cover_end is None or int(pg.cover_end) >= _e:
                     complete.append(pg)
-            if complete:
-                pages = complete    # 🔴 **优先完整的那份**（半截那份的尾部物理不存在）
-            elif usable:
+            # 🔴 2026-11-19（`DEF-20261118-06` 补）：**先挑"罩得住窗口起点"的那批，再在它们里
+            #    比"完整"。** 顺序反过来就是假缺数据：
+            #    前瞻扫描（`forward_days>0`）会把**更晚落层日**的分片也拉进候选集 —— 那些分片
+            #    在容差内算"能答"，而且它们自己那一天通常**已收线 ⇒ 算完整**；于是原来的
+            #    「完整优先」会把它们抬到更早那份**真能答本窗口**的半截分片之上，接着 ①②
+            #    按游标找不到（更晚分片的 `startTime` 全都 > 本次游标）⇒ 报
+            #    「窗口端点对不上」= 又一次假缺数据。
+            #    实测（2026-11-19）：`1000BONKUSDT.funding` 请求 10-13，候选里
+            #    ①10-13 那份（`10-13 00:00~10-18 13:21` 半截、罩得住起点）
+            #    ②10-14 那份（`10-14 00:00~23:59` 完整、起点在请求窗口之后）
+            #    ⇒ 修前 `_match` 返回 None（选 ②），修后选 ①。
+            def _covers_start(pg) -> bool:
+                ew = self._eff_win(pg)
+                return ew is None or (ew[0] <= win[0] <= ew[1])
+
+            _cov = [pg for pg in usable if _covers_start(pg)]
+            pool = _cov or usable
+            _cmp = [pg for pg in pool
+                    if pg.cover_end is None
+                    or int(pg.cover_end) >= int(pg.params.get("endTime") or 0)]
+            if _cmp:
+                pages = _cmp         # 🔴 在"罩得住起点"的里面优先完整那份
+            else:
                 # 🔴 没有更完整的 ⇒ **仍然用半截那份**（沿用改动前"能答多少答多少"）：
                 #    历史上只有一份半截文件的日子不该被一刀切成"缺数据"，它们由
                 #    `_raw_cover_days` 的"落层日必须晚于该日"驱动 `--raw-only` 重取，
-                #    重取后自然升级成"完整"，本条就走到 `complete` 分支。
-                pages = usable
-            else:
-                return None, (f"{len(pages)} 个分片**都答不了**本次窗口 "
+                #    重取后自然升级成"完整"，本条就走到上面那个分支。
+                pages = pool
+            if not pages:
+                return None, (f"{len(usable)} 个分片**都答不了**本次窗口 "
                               f"{ms_to_dt(win[0])}~{ms_to_dt(win[1])}"
                               f"（窗口端点对不上，或那份是在窗口收线前落层的半截）")
         # ① 精确命中（`_partial` 是内部标记，不参与比较）
@@ -2943,6 +3005,165 @@ def _self_test() -> int:
             print("  ⑬-d kline 分页器不含本钳位（分钟线不需要'收线'，行为一字未变）：",
                   "OK" if good13d else "FAIL（钳位漏到 kline 路径）")
             ok &= bool(good13d)
+
+            # ---- ⑭ 🔴 2026-11-18（`DEF-20261118-06` 现场）：**落层日晚于数据日**的分片必须能回放。
+            #      实测病灶：数据日 10-13、窗口 10-13 00:00~10-18 23:59、实际落层在
+            #      **10-18 目录**（`landed_at 2026-10-18T21:21:25+0800`）。候选日目录原来只到
+            #      `max(请求起点日, until)` ⇒ 10-18 目录永远扫不到 ⇒ `_match` 退到 10-12 那份
+            #      （`ts_last 10-12 16:00`）⇒ 报「分片已用完」= **假缺数据**（2026-10 实测 470 个
+            #      (标的,日) 被这么误判）。
+            #      负例化身：把 `_hi_of()` 的 `+ self._forward` 去掉（或 `forward_days=0`）
+            #      ⇒ ⑭-a 立刻 FAIL（回到"假缺数据"）。
+            #      ② 反向控制（**不许把"缺数据"洗成"有数据"**）：分片窗口离请求窗口远、
+            #      或分片真截断 ⇒ 放宽候选目录后**仍然**必须 `RawMissingError`。
+            _RawStore._listing_cache.clear()          # 前面若干项写过同名日目录，别吃旧 listing
+            _S14 = "RRRUSDT"
+            _d13_0 = dt_to_ms("2026-10-13 00:00:00")
+            _d13_e = dt_to_ms("2026-10-13 23:59:59")
+
+            def _fund_pay(*ms_list):
+                return json.dumps([{"symbol": _S14, "fundingTime": m,
+                                    "fundingRate": "0.0001", "markPrice": "100"}
+                                   for m in ms_list]).encode()
+
+            def _replay(day_dir, params, payload):
+                wrote = _R.write(RAW_DOMAIN, day_dir, f"{_S14}.funding", payload,
+                                 url=f"https://example.invalid/{_S14}", params=params)
+                return wrote
+
+            # ⑭-a 分片落在**更晚**的日目录（10-18），请求的是**更早**的数据日（10-13）
+            _replay("2026-10-18", {"symbol": _S14, "startTime": _d13_0, "endTime": _d13_e},
+                    _fund_pay(_d13_0, _d13_0 + 28_800_000, _d13_0 + 57_600_000))
+            _h14 = RawReplayClient(domain="crypto", budget_s=0.0,
+                                   lookback_days=5, forward_days=REPLAY_FORWARD_DAYS)
+            _h14.raw_key = f"{_S14}.funding"
+            try:
+                _got14 = _h14.get_json("https://fapi.binance.com/fapi/v1/fundingRate",
+                                       {"symbol": _S14, "startTime": _d13_0,
+                                        "endTime": _d13_e, "limit": 1000})
+                _n14 = len(_got14) if isinstance(_got14, list) else -1
+                _e14 = None
+            except Exception as _ex:                     # noqa: BLE001
+                _n14, _e14 = -1, f"{type(_ex).__name__}: {_ex}"
+            good14a = (_n14 == 3)
+            print(f"  ⑭-a 分片落在**更晚**目录（10-18）而请求 10-13 ⇒ 命中（{_n14} 行"
+                  f"{'' if _e14 is None else '，异常 ' + _e14}）：",
+                  "OK" if good14a else "FAIL —— 落层日晚于数据日的分片扫不到（假缺数据）")
+            ok &= bool(good14a)
+
+            # ⑭-b 反向控制①：唯一分片是**别的窗口**（10-01）⇒ 仍必须报缺
+            _S14b = "SSSUSDT"
+            _d01_0 = dt_to_ms("2026-10-01 00:00:00")
+            _R.write(RAW_DOMAIN, "2026-10-18", f"{_S14b}.funding",
+                     json.dumps([{"symbol": _S14b, "fundingTime": _d01_0,
+                                  "fundingRate": "0.0001", "markPrice": "100"}]).encode(),
+                     url="https://example.invalid/x",
+                     params={"symbol": _S14b, "startTime": _d01_0,
+                             "endTime": dt_to_ms("2026-10-01 23:59:59")})
+            _h14b = RawReplayClient(domain="crypto", budget_s=0.0,
+                                    lookback_days=5, forward_days=REPLAY_FORWARD_DAYS)
+            _h14b.raw_key = f"{_S14b}.funding"
+            _miss14b = False
+            try:
+                _h14b.get_json("https://fapi.binance.com/fapi/v1/fundingRate",
+                               {"symbol": _S14b, "startTime": _d13_0,
+                                "endTime": _d13_e, "limit": 1000})
+            except RawMissingError:
+                _miss14b = True
+            except Exception:                            # noqa: BLE001
+                _miss14b = False
+            print(f"  ⑭-b 反向控制①：分片窗口离请求窗口很远 ⇒ 仍 `RawMissingError`"
+                  f"（{'报缺' if _miss14b else '**没报缺**'}）：",
+                  "OK" if _miss14b else "FAIL —— 把'缺数据'洗成了'有数据'（放宽过头）")
+            ok &= bool(_miss14b)
+
+            # ⑭-c 反向控制②：分片真截断（meta 声称 10-13 窗口，载荷最后一条只到 10-12 16:00）
+            _S14c = "TTTUSDT"
+            _d12_16 = dt_to_ms("2026-10-12 16:00:00")
+            _R.write(RAW_DOMAIN, "2026-10-18", f"{_S14c}.funding",
+                     json.dumps([{"symbol": _S14c, "fundingTime": _d12_16,
+                                  "fundingRate": "0.0001", "markPrice": "100"}]).encode(),
+                     url="https://example.invalid/y",
+                     params={"symbol": _S14c, "startTime": _d13_0, "endTime": _d13_e})
+            _h14c = RawReplayClient(domain="crypto", budget_s=0.0,
+                                    lookback_days=5, forward_days=REPLAY_FORWARD_DAYS)
+            _h14c.raw_key = f"{_S14c}.funding"
+            _miss14c = False
+            try:
+                _h14c.get_json("https://fapi.binance.com/fapi/v1/fundingRate",
+                               {"symbol": _S14c, "startTime": _d13_0,
+                                "endTime": _d13_e, "limit": 1000})
+            except RawMissingError:
+                _miss14c = True
+            except Exception:                            # noqa: BLE001
+                _miss14c = False
+            print(f"  ⑭-c 反向控制②：分片截断（`ts_last` 早于请求窗口）⇒ 仍 `RawMissingError`"
+                  f"（{'报缺' if _miss14c else '**没报缺**'}）：",
+                  "OK" if _miss14c else "FAIL —— 截断分片被当成正常回放（= 出半截数据还报成功）")
+            ok &= bool(_miss14c)
+
+            # ⑭-d 🔴 **缺省不许变宽**（2026-11-18 23:1x lead 裁定）：前瞻是 opt-in 能力。
+            #      不传 `forward_days` 的客户端（= `加密日更.py` 等既有调用方的语义）
+            #      必须仍然只扫到"请求起点日"⇒ 同一份 10-18 分片、同样的 10-13 请求，
+            #      **缺省客户端必须报缺**。把 __init__ 的缺省改回 `REPLAY_FORWARD_DAYS`
+            #      这一项立刻红。
+            _h14d = RawReplayClient(domain="crypto", budget_s=0.0, lookback_days=5)
+            _h14d.raw_key = f"{_S14}.funding"
+            _default_widened = False
+            try:
+                _h14d.get_json("https://fapi.binance.com/fapi/v1/fundingRate",
+                               {"symbol": _S14, "startTime": _d13_0,
+                                "endTime": _d13_e, "limit": 1000})
+                _default_widened = True
+            except RawMissingError:
+                _default_widened = False
+            except Exception:                            # noqa: BLE001
+                _default_widened = True
+            print(f"  ⑭-d opt-in 边界：**缺省**客户端（不传 forward_days）仍报缺"
+                  f"（{'被放宽了' if _default_widened else '报缺'}）：",
+                  "OK" if not _default_widened else
+                  "FAIL —— 缺省就往前扫 = 静默改掉所有调用方的扫描语义（`加密日更.py` 回放切段③负例会被弄红）")
+            ok &= not _default_widened
+
+            # ---- ⑮ 🔴 2026-11-19（`DEF-20261118-06` 二次现场）：候选里同时有
+            #      「更早、半截、但**罩得住窗口起点**」和「更晚、完整、起点在窗口之后」两份分片时，
+            #      **必须选前者**。
+            #      实测病灶：`1000BONKUSDT.funding` 请求 10-13，候选 = 10-13 那份
+            #      （`10-13 00:00~10-18 13:21`，半截）+ 10-14 那份（`10-14 00:00~23:59`，完整）；
+            #      旧实现"完整优先" ⇒ 选 10-14 ⇒ 游标找不到 ⇒ `RawMissingError`
+            #      ⇒ 5 天重跑（10-06/10-13/10-18/10-19/10-20）仍然 606 条假缺。
+            #      负例化身：把 `_match` 里的 `_cov = [_covers_start…]` 那层去掉（回到
+            #      「`complete` 优先于覆盖」）⇒ 本条立刻 FAIL（实测过：去掉后 `_match` 返回 None）。
+            #      ⚠️ 夹具必须**直接造 `_Page`**：走 `原始层.write` 的话 `cover_end` 取
+            #      `landed_at` = 今天 ⇒ 半截那份也会被算成"完整"，夹具测不出 complete 偏好
+            #      （2026-11-19 踩过：把 `pool` 改回 `usable` 仍然 PASS）。
+            _S15 = "UUUUSDT"
+            _d14_0 = dt_to_ms("2026-10-14 00:00:00")
+            _d14_e = dt_to_ms("2026-10-14 23:59:59")
+            _d18_e = dt_to_ms("2026-10-18 23:59:59")
+            _h15 = RawReplayClient(domain="crypto", budget_s=0.0,
+                                   lookback_days=5, forward_days=REPLAY_FORWARD_DAYS)
+            _h15.raw_key = f"{_S15}.funding"
+            _p15 = [
+                # 更早那份：窗口 10-13..10-18、**落层时只答到 10-18 13:21**（半截）⇒ 罩得住起点
+                _Page({"symbol": _S15, "startTime": _d13_0, "endTime": _d18_e,
+                       "limit": 1000}, [],
+                      cover_end=dt_to_ms("2026-10-18 13:21:23"), src_dir="2026-10-13"),
+                # 更晚那份：单日 10-14 —— **完整**，但起点在请求窗口之后
+                _Page({"symbol": _S15, "startTime": _d14_0, "endTime": _d14_e,
+                       "limit": 1000}, [],
+                      cover_end=dt_to_ms("2026-11-19 00:00:00"), src_dir="2026-10-14"),
+            ]
+            _pg15, _why15 = _h15._match(list(_p15),
+                                        {"symbol": _S15, "startTime": _d13_0,
+                                         "endTime": _d13_e, "limit": 1000})
+            _got15 = getattr(_pg15, "src_dir", None)
+            good15 = (_got15 == "2026-10-13")
+            print(f"  ⑮-a 更早半截（罩住起点）vs 更晚完整（起点在后）⇒ 必须选更早那份"
+                  f"（选出 {_got15} / {_why15}）：",
+                  "OK" if good15 else
+                  "FAIL —— 「完整优先」盖过了「罩得住窗口起点」⇒ 假缺数据 / 回放了错误的分片")
+            ok &= bool(good15)
         finally:
             _R.RAW_ROOT = saved
             RAW_ENABLED = saved_enabled

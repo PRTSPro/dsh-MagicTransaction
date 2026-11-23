@@ -25,7 +25,12 @@ r"""加密口径代数 —— 「改口径 = 换代号 = 跨代不可比」的�
   缺 `costs.exit_fill` 这类关键字段 ⇒ 同样落到"未登记组合"，但错误文案单独标注「缺字段」
   （本仓实证：`liquidation_trigger` 是 2026-10-23 才加的字段，**老产物没有 ≠ 另一种口径**）。
 - **J4 世代声明一致**：策略目录的 `NOTES.md` 里若写了 `口径世代：<代号>`，该目录下**所有** run
-  必须都是该代号；声明了就必须一致 —— 这是"跨期不可比"落到纸面后的核对。
+  的世代集合必须与**声明集合完全相等**；声明了就必须一致 —— 这是"跨期不可比"落到纸面后的核对。
+  **多代目录**（同一策略目录里既有 g1 又有 g2）必须**逐一列出**：`口径世代：g1,g2`
+  （分隔符 `,` / `，` / `、` / `/` 均可）—— 声明集合 ≠ 实际集合（多写、少写、写错都算）⇒ 判红。
+  ⚠️ 这条 2026-11-18 由老板批准扩展（原实现只认单个代号 ⇒ 跨代目录**无法**如实声明，恒红；
+  扩展后判据**更严**：过去"写一个就算数"，现在必须**写全**）。删声明行**不是**解法
+  （未声明不判红 ⇒ 删行等于关掉该目录的核对）。
   ⚠️ **未声明不判红**（只计数并在判词里点出来）：补标归 §6.2 的 T1/T2 重认证批，
   本判据只管"声明了就必须自洽"；把它判红会变成天天红的噪音（实测 23 个 NOTES 目前 0 个声明）。
 - **J5 权威字段核对（为 B1 预留）**：`metrics.crypto.generation` 存在时以它为准；
@@ -34,13 +39,15 @@ r"""加密口径代数 —— 「改口径 = 换代号 = 跨代不可比」的�
 ## 自证（**恒跑，不靠旗标**）
 
 本仓复发 4 次的病是「判据写了 `--self-test`，但没人带那个旗标跑」⇒ 判据可以长期烂掉而无人知。
-所以下面 5 例**每次运行都真跑一遍**（纯内存夹具，不连库、不写盘）：
+所以下面 7 例**每次运行都真跑一遍**（纯内存夹具，不连库、不写盘）：
 
 | # | 夹具 | 必须的结果 |
 |:--|:--|:--|
 | A | 一条 run 缺 `costs.exit_fill` | **红**（J3 缺字段分支） |
 | B | 一条 run 的组合不在台账里 | **红**（J3 未知组合，点名 run） |
-| C | 同一目录两条 run 分属两代，`NOTES.md` 只声明了一个 | **红**（J4） |
+| C | 同一目录两条 run 分属两代，`NOTES.md` 只声明了一个 | **红**（J4，少写） |
+| C2 | 同一目录两代混存，`NOTES.md` **两代都写了** | **绿**（J4 多代声明，正向控制） |
+| C3 | `NOTES.md` 写了 `g1,gTEST`，目录里实际只有 g1 | **红**（J4，多写 = 声明与事实不一致） |
 | D | 全部命中已登记变体（正向控制） | **绿**（防"恒红也算红"） |
 | E | 台账里两代认领同一个变体 | **红**（J2 分区有歧义） |
 
@@ -203,18 +210,37 @@ def classify(sig: dict, owner: dict) -> tuple:
 _NOTE_GEN = None
 
 
-def declared_generation(notes_text: str):
-    """从 NOTES.md 文本里抽 `口径世代：gN`；没写返回 None。
+def declared_generations(notes_text: str) -> list:
+    """从 NOTES.md 文本里抽 `口径世代：gN[,gM…]`；没写返回 `[]`。
 
-    ⚠️ 只认**行首/列表项**形态（`口径世代：g1`），不接受散文中间提到的代号 ——
-    那会把"讨论 g2 计划"误读成"本目录声明 g2"。
+    返回**去重升序**列表（多代目录 = 逐个列出的结果）。判据（`judge`）拿它与该目录下
+    run 的实际世代集合做**集合相等**比较 —— 少写一个、多写一个都算"声明与事实不一致"。
+
+    ⚠️ 只认**行首/列表项**形态（`口径世代：g1` / `- 口径世代：g1,g2`），不接受散文中间提到的
+    代号 —— 那会把"讨论 g2 计划"误读成"本目录声明 g2"。
     """
     global _NOTE_GEN
+    import re
+
     if _NOTE_GEN is None:
-        import re
-        _NOTE_GEN = re.compile(r"^\s*(?:[-*]\s*)?口径世代\s*[:：]\s*(g[0-9A-Za-z_]+)\s*$", re.M)
+        # 一个或多个代号，用 , ， 、 / 分隔（允许两侧空白）；整行只允许这一个声明。
+        _NOTE_GEN = re.compile(
+            r"^\s*(?:[-*]\s*)?口径世代\s*[:：]\s*"
+            r"(g[0-9A-Za-z_]+(?:\s*[,，、/]\s*g[0-9A-Za-z_]+)*)\s*$", re.M)
     m = _NOTE_GEN.search(notes_text or "")
-    return m.group(1) if m else None
+    if not m:
+        return []
+    out = []
+    for part in re.split(r"\s*[,，、/]\s*", m.group(1)):
+        if part and part not in out:
+            out.append(part)
+    return sorted(out)
+
+
+def declared_generation(notes_text: str):
+    """兼容旧接口：只声明了**一个**代号时返回它，否则（没写 / 写了多个）返回 None。"""
+    gens = declared_generations(notes_text)
+    return gens[0] if len(gens) == 1 else None
 
 
 def judge(runs: list, led: dict, notes: dict) -> dict:
@@ -247,17 +273,18 @@ def judge(runs: list, led: dict, notes: dict) -> dict:
         if not _is_absent(gfield) and gfield != gen:
             errs.append(f"{r['id']}: 产物 `crypto.generation`={gfield!r} 与推导世代 {gen!r} 不一致"
                         f"（J5：B1 之后以产物为准，不一致就是写错了）")
-    # J4：声明了就必须一致
+    # J4：声明了就必须一致（**集合相等**：少写、多写都算不一致）
     for d, rs in sorted(by_dir.items()):
-        g = declared_generation(notes.get(d, ""))
-        if not g:
+        decl = declared_generations(notes.get(d, ""))
+        if not decl:
             continue
         declared_n += 1
         gs = {owner.get(tuple(r["sig"].get(f, ABSENT) for f in SIG_FIELDS)) for r in rs}
         gs.discard(None)
-        if g not in gs or len(gs) != 1:
-            errs.append(f"{d}: NOTES.md 声明「口径世代：{g}」，但该目录下的 run 实际是 "
-                        f"{sorted(gs) or ['<未归代>']}（{len(rs)} 个 run）—— 声明与事实不一致")
+        if decl != sorted(gs):
+            errs.append(f"{d}: NOTES.md 声明「口径世代：{','.join(decl)}」，但该目录下的 run 实际是 "
+                        f"{sorted(gs) or ['<未归代>']}（{len(rs)} 个 run）—— 声明与事实不一致"
+                        f"（多代目录必须把每个世代都列出来；少写/多写/写错都算）")
     # J4 的**事实行**（不判 WARN/FAIL）：全库都没声明时，J4 对真库是"空跑"—— 这件事必须
     # **每轮打印出来**（否则判据看着绿、其实一条都没核对过），但**不判红也不判 WARN**：
     # 补标是 §6.2 的 T1/T2 重认证批的活，判红就是"恒红噪音"（本仓的老教训：恒红会训练人忽略红灯）。
@@ -322,11 +349,25 @@ def self_test() -> list:
         bool(r["errors"]) and "未登记的世代组合" in r["errors"][0] and "t/run1" in r["errors"][0],
         (r["errors"] or ["<没红>"])[0][:120])
 
-    # C 两代混在一个目录、NOTES 只声明一个 ⇒ 必红
+    # C 两代混在一个目录、NOTES 只声明一个 ⇒ 必红（少写）
     r = judge([_run(_sig(), dirname="d", rid="d/a"),
                _run(_sig(exit_fill="taker", liq="liqprice"), dirname="d", rid="d/b")],
               _FIX_LEDGER, {"d": "口径世代：g1\n"})
-    rec("C 目录内两代混存而 NOTES 只声明一个 ⇒ 判红（J4）",
+    rec("C 目录内两代混存而 NOTES 只声明一个 ⇒ 判红（J4 少写）",
+        any("声明与事实不一致" in e for e in r["errors"]),
+        (( [e for e in r["errors"] if "声明" in e] or ["<没红>"])[0])[:120])
+
+    # C2 两代混在一个目录、NOTES **都写了** ⇒ 必绿（2026-11-18 扩的多代声明语法）
+    r = judge([_run(_sig(), dirname="d", rid="d/a"),
+               _run(_sig(exit_fill="taker", liq="liqprice"), dirname="d", rid="d/b")],
+              _FIX_LEDGER, {"d": "- 口径世代：g1,gTEST\n"})
+    rec("C2 两代混存且 NOTES 两代都声明 ⇒ 判绿（J4 多代声明）",
+        not r["errors"], f"errors={r['errors'][:2]}")
+
+    # C3 声明了两代、目录里只有一代 ⇒ 必红（多写 = 声明与事实不一致；防"多写就放行"）
+    r = judge([_run(_sig(), dirname="d", rid="d/a")],
+              _FIX_LEDGER, {"d": "口径世代：g1,gTEST\n"})
+    rec("C3 声明 g1,gTEST 但目录里只有 g1 ⇒ 判红（J4 多写）",
         any("声明与事实不一致" in e for e in r["errors"]),
         (( [e for e in r["errors"] if "声明" in e] or ["<没红>"])[0])[:120])
 

@@ -19,7 +19,7 @@ r"""磁盘水位：工作区 / 回测中间件 / 缓存 / 盘可用空间的**�
 | **已完成** run（有 `metrics.json`）的 `inputs\` **最大**体积 | 枚举全部 run，逐个 `st_size` | 任一个 > 20 MB | 任一个 > 40 MB |
 | **未完成** run（无 `metrics.json`）带 `inputs\` 的**个数 / 总量** | 同上（体积量到 `MEASURE_CAP`=50 个） | > 20 个 / > 2 GB | > 50 个 / > 5 GB |
 | 未完成 run 的**单 run** 体积 | 同上 | 任一个 > 20 MB | **不判红**（保留原始件是刻意的） |
-| **`报告\回测` run 目录数**（2026-11-04 新增） | 两层 `scandir`（策略 × run） | > 3000 | > 6000 |
+| **`报告\回测` run 目录数**（2026-11-04 新增；**2026-11-18 起只数实体目录**） | 两层 `scandir`（策略 × run），junction 进 `archived` 不计入 | > 3000 | > 6000 |
 | **`报告\回测` 体量**（2026-11-04 新增） | 递归 `st_size`（**只读元数据**） | > 20 GB | > 50 GB |
 | **`_state\tmp` 体量**（2026-11-04 新增） | 递归 `st_size`（读不到的**不计** ⇒ 下界） | > 2 GB | > 5 GB |
 | **`_state\tmp` 一层项数 / 不可读项数**（2026-11-04 新增） | `os.scandir` + 逐目录 `try/except` | > 5000 项 / **不可读 > 0** | > 20000 项 |
@@ -119,6 +119,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -488,9 +489,15 @@ def reports_stats(root: Path) -> dict:
 
     口径：两层 `scandir`（`<策略>/<run>/`）+ `run.json` 存在性（**反向索引的同源**），
     体量递归 `st_size`（**只读元数据**，不读内容；实测 5098 目录 / 0.5 s）。
+
+    🔴 **2026-11-18 口径修正（老板 21:17 批准「报告区按冷却归档到 G: + 原路径留 junction」的配套）**：
+    `runs` 只数**实体目录**，junction（已归档到 G:）单独进 `archived`，**不参与阈值**。
+    理由：junction 是链接、不占 E: 空间；把它算进"E: 报告区 run 数"会让归档永远清不掉这条红
+    （实测归档 1,982 个 run 后目录数仍 6117）。`archived` 照常打印，**看得见、藏不了**；
+    实体 run 增长仍然照判 ⇒ 这条修的是"链接被当成实体"的事实错误，**不是放宽**。
     """
     d = root / REPORT_DIR
-    out = {"path": str(d), "exists": d.is_dir(), "strategies": 0, "runs": 0,
+    out = {"path": str(d), "exists": d.is_dir(), "strategies": 0, "runs": 0, "archived": 0,
            "with_run_json": 0, "bytes": 0, "gb": 0.0, "entries": 0, "truncated": False,
            "bytes_lower_bound": False, "error": None}
     if not out["exists"]:
@@ -508,6 +515,9 @@ def reports_stats(root: Path) -> dict:
             with os.scandir(sp) as it:
                 for e in it:
                     if not e.is_dir(follow_symlinks=False):
+                        continue
+                    if _entry_reparse(e):           # 已归档（junction）⇒ 不计入实体 run 数
+                        out["archived"] += 1
                         continue
                     out["runs"] += 1
                     try:
@@ -778,10 +788,12 @@ def judge(facts: dict) -> dict:
         skips.append("`报告\\回测` 不存在 —— 正式产物区本项没验")
     else:
         rn, r_gb = int(rp.get("runs") or 0), float(rp.get("gb") or 0.0)
+        arc = int(rp.get("archived") or 0)
         v = "FAIL" if (rn > REPORT_RUNS_FAIL or r_gb > REPORT_GB_FAIL) else (
             "WARN" if (rn > REPORT_RUNS_WARN or r_gb > REPORT_GB_WARN) else "PASS")
         rows.append(("报告\\回测 run 数/体量",
-                     f"{rn} 个 run（{rp.get('strategies')} 策略 / {rp.get('with_run_json')} 有 run.json）"
+                     f"{rn} 个实体 run（{rp.get('strategies')} 策略 / {rp.get('with_run_json')} 有 run.json）"
+                     f"{f' + {arc} 个已归档 junction（G:）' if arc else ''}"
                      f" / {r_gb} GB",
                      f"> {REPORT_RUNS_WARN} / > {REPORT_RUNS_FAIL} 个 · > {REPORT_GB_WARN} / > {REPORT_GB_FAIL} GB",
                      v))
@@ -1021,6 +1033,12 @@ def _self_test() -> int:
                      (REPORT_GB_FAIL + 0.1, "FAIL")):
         j = judge({**base, "reports": {**base["reports"], "gb": gb}})
         chk(f"⑮b 报告\\回测 体量 {gb} GB ⇒ {want}", j["verdict"] == want, j["verdict"])
+    # ⑮c 🔴 2026-11-18：`archived`（已归档 junction）**不参与阈值** —— 实体 run 未超线时，
+    #    哪怕有 5,000 个 junction 也必须是 PASS。能红：把 judge 里的 rn 换成 rn+archived ⇒ 本例红。
+    j = judge({**base, "reports": {**base["reports"], "runs": REPORT_RUNS_WARN - 1,
+                                   "archived": 5000}})
+    chk("⑮c 已归档 junction 不计入实体 run 数（5,000 junction + 实体未超线 ⇒ PASS）",
+        j["verdict"] == "PASS", j["verdict"])
 
     # ⑯ `_state\tmp`（DEF-20261103-14 ③ / DEF-20261104-04 ②）：体量 + **不可读项数**两条都要在
     for gb, want in ((TMP_GB_WARN - 0.1, "PASS"), (TMP_GB_WARN + 0.1, "WARN"),
@@ -1200,6 +1218,23 @@ def _self_test() -> int:
             f"（判据真看得见正式产物区）",
             _rs["runs"] == REPORT_RUNS_FAIL + 1 and _jr["verdict"] == "FAIL",
             (_rs["runs"], _rs["strategies"], _jr["verdict"]))
+
+        # ⑯f 🔴 2026-11-18（真目录树）：已归档 junction **不计入实体 run 数**。
+        #    能红：把 reports_stats 里的 `_entry_reparse` 判定摘掉 ⇒ junction 被算成实体 run ⇒ 本例红。
+        d_j = Path(tempdir("磁盘水位_selftest")) / "report_tree_junction"
+        (d_j / "报告" / "回测" / "st_j").mkdir(parents=True, exist_ok=True)
+        made.append(d_j)
+        tgt = d_j / "_archive_target"
+        tgt.mkdir(parents=True, exist_ok=True)
+        (tgt / "run.json").write_text("{}", encoding="utf-8")
+        link = d_j / "报告" / "回测" / "st_j" / "r_archived"
+        _mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(tgt)],
+                             capture_output=True)
+        (d_j / "报告" / "回测" / "st_j" / "r_real").mkdir(parents=True, exist_ok=True)
+        _rj = reports_stats(d_j)
+        chk("⑯f 已归档 junction 不计入实体 run 数（实体 1 / 归档 1）",
+            _rj["runs"] == 1 and _rj["archived"] == 1,
+            (_mk.returncode, _rj["runs"], _rj["archived"]))
 
         # ⑰ 🔴 DEF-20261103-01 ④ 的验收面：临时目录造 **3 个 run（1 完成 / 1 中断 / 1 进行中）**，
         #    证明 `runs_lifecycle.plan()` 的分桶与**本判据**的 `DONE_MARKERS` 口径一致。

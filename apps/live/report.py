@@ -81,7 +81,7 @@ def build(payload: dict) -> str:
     # 水位行按**数据源**给（2026-10-11 P4.1）：ETF 策略判的是 ETF 事实层，没有 biz/ind 字段
     #（原先直接取 g["biz_latest"] ⇒ 对 ETF 源 KeyError）
     if (g.get("source") or "lake") == "etf":
-        rows0 = [["目标日", g["target"]], ["数据源", "ETF 事实层 parquet_v2/etf"],
+        rows0 = [["目标日", g["target"]], ["数据源", "ETF 事实层 fact/etf（旧名 parquet_v2/etf，2026-10-17 迁 D 盘后由 FACT_ROOT 决定）"],
                  ["ETF 事实层最新交易日", g.get("etf_latest")],
                  ["守门结论", "PASS" if g["ok"] else "**FAIL**"]]
     elif (g.get("source") or "") == "fut":
@@ -228,7 +228,7 @@ def build(payload: dict) -> str:
     # 源标签按**实际源**写（2026-10-11 P4.1；**2026-10-13 加期货域**）：写错 = 口径漂移
     _src = str((d.get("materialize") or {}).get("source") or "lake")
     if _src.startswith("etf"):
-        _src_txt = "`bars=\"etf\"`（ETF 事实层 parquet_v2/etf）"
+        _src_txt = "`bars=\"etf\"`（ETF 事实层 fact/etf；旧名 parquet_v2/etf）"
         _chain = ("双视图（后复权做信号 / `raw_*` 原始价做参考价）+ "
                   f"策略 `fin_sql={d['fin_sql']}` 衍生视图 + 指标库 `ind_day`")
     elif _src.startswith("fut"):

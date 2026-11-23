@@ -71,7 +71,11 @@ SCAN_DIRS = ["scripts/v2/质检", "scripts/v2/策略契约"]
 #: `工作区归档` `日志` `缺陷单` `补拉原始层` `沟通台账`）。其中多条其实**由具体域在跑**
 #: （例：`复盘.py` 的 self_test 由「复盘域」在主判据路径里无条件调用，静态判据看不见）⇒
 #: 整目录纳入会造 13 条假红，正确做法是**逐条核过后点名收编**。本表就是那个名单，按需增长。
-SCAN_FILES = ["scripts/v2/沟通台账.py"]
+SCAN_FILES = ["scripts/v2/沟通台账.py",
+              # 2026-11-19（原始层质检孤儿事故）：进程树收尾的唯一实现，自检真起"父→子→孙"。
+              # 它在 `scripts\v2\` 根下（不是判据目录），靠本表点名收编；C2 通道 =
+              # `判据自检.py` 的 `("进程树收尾", "进程树.py", ["--self-test"])`。
+              "scripts/v2/进程树.py"]
 
 #: 豁免表：{脚本文件名: 理由}。**新增条目必须写清"谁在跑它的自检"**，否则不批。
 EXEMPT: dict[str, str] = {
@@ -182,6 +186,246 @@ def _aggregator_targets() -> set[str]:
     return names
 
 
+#: 🔴 2026-11-19 加（Lead 要求）：**自检/夹具写生产状态文件**的静态判据。
+#:
+#: 为什么要有它：同类事故已经三例 —— ①`原始层质检.py::save_ledger()` 默认写生产账本
+#: （自检 `⑧c'` 把 91,084 B 的账本写成 184 B）②同文件 `prune_ledger()` 的 `plan_path` 默认落
+#: 生产 `_state\原始层\_prune_plan.json`（每跑一次自检重写一次）③`分钟单位修正_688.py` 的
+#: `save_ledger()` 把夹具条目写进生产台账。三例都是"自检体内调了写盘函数、却没把落点换成临时目录"，
+#: 光靠人抓必然有第四例 ⇒ 上升成静态判据。
+#:
+#: 判定口径（三档，只看**自检函数体内**的写盘调用）：
+#:   · `kw`   —— 调用带了显式路径参数（`*path=` / `dir=` / `file=` / `dst=` / `target=` / `out=`）；
+#:   · `box`  —— 路径实参的根名字是**沙箱变量**（`tmp*` / `temp*` / `sandbox` / `scratch` /
+#:               `fixture` / `mkdtemp(...)` 赋值出来的名字，含 `_p22` 这类按本文件约定命名的）；
+#:   · `bare` —— 都没有 ⇒ **违规**，按 `文件::函数::调用::实参` 作为稳定键记进基线。
+#: 基线棘轮：`SELFTEST_WRITE_BASELINE` 里已有的键放行；**出现新键 ⇒ 判红并点名行号**；
+#: 基线里的键消失了 ⇒ 只 WARN（可收紧）。**基线只许变小**（`--write-baseline` 遇到新键直接拒写）。
+SELFTEST_WRITE_BASELINE = ROOT / ".agents" / "docs" / "自检写盘基线.json"
+#: 写盘调用（Lead 点名的六个 + 同族扩展：删数据/改名同样能破坏生产状态文件）
+WRITE_CALLS = {"save_ledger", "prune_ledger", "write_text", "write_bytes", "to_parquet",
+               "to_csv", "savefig", "dump", "unlink", "rmtree", "copy", "copy2", "move"}
+_PATH_KW = re.compile(r"(^|_)(path|paths|dir|file|fn|dst|target|out|dest)$", re.I)
+_BOX_NAME = re.compile(r"(?i)(tmp|temp|scratch|sandbox|sbx|fixture|fx|mkdtemp|_p\d+$)")
+_SELFTEST_FN = re.compile(r"^_?(self_?test|cmd_self_?test)$", re.I)
+
+#: C5 基线的**逐条理由**（键 = 文件::函数::调用::实参）。`--write-baseline` 只给写了理由的条目建档：
+#: 没理由就拒写 —— 否则"豁免"会变成"谁都能往基线里塞"。
+#:
+#: 每条**必须写两件**（Lead 2026-11-19 要求，只写"历史遗留"不批）：
+#:   ① `怎么被沙箱化的` —— 具体机制（哪个变量/环境/参数把它指向临时目录）；
+#:   ② `为什么不能沙箱化` —— 为什么**不能**改成显式路径参数/不能在静态层看见。
+#: 分档口径：`沙箱-看不见`（静态分析看不见的沙箱机制）/ `故意留在仓内`（该自检的目的就是写仓内文件）。
+WRITE_BASELINE_WHY: dict[str, str] = {
+    "scripts/v2/复盘.py::self_test::write_text::content,path":
+        "沙箱-看不见：① 写盘在嵌套助手 `_gc(msg, path, content)` 里，`path` 由调用方传 "
+        "`with tempfile.TemporaryDirectory()` 造的目录；② 为什么不能沙箱化：`_gc` 是通用的"
+        "「写文件并回显」小工具，给它加 `path=` 关键字会让**被测行为**（按给定路径落盘）退化成"
+        "字面量断言；且静态分析看不到跨函数的实参来源，只能人工核这一条",
+    "scripts/v2/日志.py::_self_test::write_text::json,_sweep_state_path":
+        "沙箱-看不见：① 落点由 `ADATA_LOG_DIR` 环境变量在运行期解析（模块加载时缓存），自检在"
+        "同段开头 `:3992 os.environ['ADATA_LOG_DIR'] = str(_sa)` 指向临时目录、`:4010` 还原；"
+        "② 为什么不能沙箱化：**落点由环境变量决定是这套日志系统的既有契约**（生产就是靠它切目录），"
+        "改成显式参数会改生产行为；自检只能通过设环境变量沙箱化",
+    "scripts/v2/日更机械.py::_selftest::unlink::_k,lock_path":
+        "沙箱-看不见：① `lock_path()` 读模块级 `STATE`，自检在那一段把 `STATE, LOCK, QUEUE` "
+        "整体换成临时目录（`:5981`，`:5969` 存/末尾还原）；② 为什么不能沙箱化：这三个是**编排器"
+        "全局状态**，要「改成参数」就得贯穿几十个步骤函数的签名（爆炸面大、回归风险高），"
+        "而「整体替换全局」本来就是这套自检既定的隔离手法",
+    "scripts/v2/落地/分钟单位修正_688.py::_self_test::save_ledger::?":
+        "沙箱-看不见：① 自检把 `globals()['LEDGER']` 改指 `_bk`（临时目录）后再连写 7 次，"
+        "生产台账另有 `⑨`（自检前后 size/mtime 不变）与 `save_ledger()` 写保护双重钉住；"
+        "② 为什么不能沙箱化：该脚本的 `save_ledger()` **没有路径参数**（生产落点写死在 `LEDGER`）；"
+        "给它加 `path=` 会让自检与生产共用同一条写路径 ⇒ 反而更容易再写穿（本模块两次事故正是"
+        "共用路径所致），故宁可「改指全局 + 双指纹断言」",
+    # 2026-11-20 删除一条：`业务层重建.py::self_test::rmtree::out,shutil`。
+    # 原理由是「`out` 由 `mkdtemp()` 派生」，**与代码不符**（当时是 `out = ROOT / "工作区" /
+    # "_业务层重建自检"` 写进仓内）⇒ 属"豁免理由造假"。已把代码改成真临时目录
+    # （`Path(tempfile.mkdtemp(prefix="biz_rebuild_selftest_"))`），基线随之缩小；
+    # 若将来有人把它改回 `ROOT/...`，"改回必红"的回归会当场点名（C5 棘轮，基线外新键 ⇒ FAIL）。
+    "scripts/v2/质检/业务层重建.py::self_test::write_text::json,per,root":
+        "沙箱-看不见：① `root` 是嵌套助手参数（场景临时根，`tempfile.mkdtemp()` 派生）；"
+        "② 为什么不能沙箱化：同上 —— 场景根必须由被测流程自己传下来，写成字面量就把被测参数变成常量",
+    "scripts/v2/质检/共享层边界.py::_self_test::unlink::bad":
+        "沙箱-看不见：① `bad` 是临时目录里造出来的**坏语法**文件（`with tempfile.TemporaryDirectory()`），"
+        "自检要验证解析器对坏文件的态度；② 为什么不能沙箱化：文件名必须由「坏内容」场景决定，"
+        "加 `path=` 只是把同一路径换个位置传，且在静态层同样看不见（变量间接）",
+    "scripts/v2/质检/日志质检.py::self_test::write_text::json,_seal_rows,_seal_rows":
+        "沙箱-看不见：① `_seal_rows` 是临时日志段文件列表（`ADATA_LOG_DIR` 在自检里指向临时目录）；"
+        "② 为什么不能沙箱化：段文件路径由日志系统按时间桶命名（生产契约），自检只能改根目录、"
+        "不能改命名规则；加参数等于把命名规则也参数化，偏离被测行为",
+    "scripts/v2/远端实盘.py::cmd_selftest::write_text::marker":
+        "**故意留在仓内**：① 本自检的目的就是造一个「**仓内未提交文件**」，验证 `dirty_paths()` "
+        "看得见它、而 `export_build_context()` 不许把它带进镜像；② 为什么不能沙箱化：挪进 "
+        "`_state/tmp`（gitignore）会让「未提交文件」这条不变量**自动成立**、自检失去意义 —— "
+        "这不是历史遗留，而是**必须写在仓内**才能被测；`finally` 必删，被强杀只留 37 B 的 "
+        "`apps/live_crypto/_selftest_ctx_marker.py`（git 可见、一眼能发现）",
+    "scripts/v2/远端实盘.py::cmd_selftest::unlink::marker":
+        "**故意留在仓内**：① 同上，`finally: marker.unlink(missing_ok=True)` 的清理那一步；"
+        "② 为什么不能沙箱化：被测对象就是这个仓内 marker，清理它必须指向同一个路径",
+}
+
+
+def _arg_roots(node) -> list[str]:
+    """取实参表达式里出现的**所有**名字（`_p22 / "a.json"` ⇒ `_p22`；`open(p, "w")` ⇒ `open,p`）。
+
+    为什么要挖到里面：`json.dump(doc, open(os.path.join(tmp2, "a.json"), "w"))` 的路径藏在
+    内层表达式里 —— 只看最外层会把它误判成"裸落点"（假红，2026-11-19 自检 ⑫ 当场抓到）。
+    """
+    out: list[str] = []
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Name):
+            out.append(cur.id)
+        elif isinstance(cur, ast.Attribute):
+            stack.append(cur.value)
+        elif isinstance(cur, ast.BinOp):
+            stack.extend([cur.left, cur.right])
+        elif isinstance(cur, ast.Subscript):
+            stack.extend([cur.value, cur.slice])
+        elif isinstance(cur, ast.Call):
+            stack.append(cur.func)
+            stack.extend(cur.args)
+            stack.extend(k.value for k in cur.keywords)
+        elif isinstance(cur, ast.JoinedStr):
+            stack.extend(cur.values)
+        elif isinstance(cur, ast.FormattedValue):
+            stack.append(cur.value)
+    return out
+
+
+def _sandbox_names(fn: ast.AST) -> set[str]:
+    """自检函数体内的**沙箱变量**：由 `tempfile.*` 或其它沙箱变量派生出来的名字（不动点迭代）。
+
+    为什么要迭代：真实写法是
+        `_td = tempfile.mkdtemp()` → `_bad = Path(_td)/"bad.json"` → `_bad.write_text(...)`
+    只扫一层只能认出 `_td`，`_bad` 会被误判成"裸落点"（2026-11-19 实测 30+ 条假红都栽在这）。
+    """
+    box: set[str] = set()
+    assigns: list[tuple[list[str], str]] = []
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Assign):
+            src = ast.dump(n.value) if n.value is not None else ""
+            hot = bool(re.search(r"mkdtemp|TemporaryDirectory|NamedTemporary|tmp|temp|sandbox"
+                                 r"|scratch|fixture", src, re.I))
+            tgts = [nn.id for t in n.targets for nn in ast.walk(t) if isinstance(nn, ast.Name)]
+            names = [nn.id for nn in ast.walk(n.value) if isinstance(nn, ast.Name)] \
+                if n.value is not None else []
+            for t in tgts:
+                if hot or _BOX_NAME.search(t):
+                    box.add(t)
+            assigns.append((tgts, " ".join(names)))
+        elif isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension)):
+            # 循环变量跟着**被遍历的目录**走：`for p in tmp.glob("*")` ⇒ p 是沙箱里的文件
+            it = n.iter
+            src = " ".join(nn.id for nn in ast.walk(it) if isinstance(nn, ast.Name))
+            tgts = [nn.id for nn in ast.walk(n.target) if isinstance(nn, ast.Name)]
+            assigns.append((tgts, src))
+        elif isinstance(n, (ast.With, ast.AsyncWith)):
+            for it in n.items:
+                # 🔴 上下文里出现 tempfile/TemporaryDirectory/mkdtemp/tmp 就一律算沙箱 ——
+                #    别只看变量名：真实写法是 `with tempfile.TemporaryDirectory() as td:
+                #    run = Path(td)/"run"`，`td` 这名字本身不含 tmp（2026-11-19 实测：只按名字
+                #    判 ⇒ 32 条假红全栽在这里）。
+                src = ast.dump(it.context_expr) if it.context_expr is not None else ""
+                hot = bool(re.search(r"tempfile|TemporaryDirectory|mkdtemp|tmp|temp|sandbox"
+                                     r"|scratch|fixture", src, re.I))
+                t = it.optional_vars
+                for nn in ast.walk(t) if t is not None else []:
+                    if isinstance(nn, ast.Name) and (hot or _BOX_NAME.search(nn.id)):
+                        box.add(nn.id)
+    for _ in range(6):                                  # 不动点：派生变量跟着沙箱走
+        grew = False
+        for tgts, src in assigns:
+            if any(s in box for s in src.split()):
+                for t in tgts:
+                    if t not in box:
+                        box.add(t)
+                        grew = True
+        if not grew:
+            break
+    return box
+
+
+def _selftest_writes(path: Path, rel: str) -> list[dict]:
+    """扫一个文件：返回自检函数体里**没换落点**的写盘调用（三档判定见 `WRITE_CALLS` 上方注释）。"""
+    try:
+        tree = ast.parse(_read(path))
+    except SyntaxError:
+        return []
+    out: list[dict] = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not _SELFTEST_FN.match(fn.name):
+            continue
+        box = _sandbox_names(fn)
+        for call in ast.walk(fn):
+            if not isinstance(call, ast.Call):
+                continue
+            f = call.func
+            name = f.attr if isinstance(f, ast.Attribute) else (f.id if isinstance(f, ast.Name) else "")
+            if name not in WRITE_CALLS:
+                continue
+            # `copy`/`copy2`/`move` 只有 `shutil.*` / `os.*` 才是文件操作 ——
+            # `df.copy()`（pandas）在自检里遍地都是（2026-11-19 实测 4 条假红）。
+            if name in {"copy", "copy2", "move"}:
+                recv = _arg_roots(f.value) if isinstance(f, ast.Attribute) else []
+                if not (set(recv) & {"shutil", "os"}):
+                    continue
+            # open(..., "w") 只在写模式算
+            if name == "open" or (isinstance(f, ast.Name) and f.id == "open"):
+                mode = ""
+                if len(call.args) >= 2 and isinstance(call.args[1], ast.Constant):
+                    mode = str(call.args[1].value or "")
+                if "w" not in mode and "a" not in mode and "+" not in mode:
+                    continue
+            kws = [k.arg or "" for k in call.keywords]
+            if any(_PATH_KW.match(k) for k in kws):
+                continue                                    # 档 1：显式路径参数
+            roots: list[str] = []
+            for a in call.args:                             # 位置实参（含内层表达式）
+                roots += _arg_roots(a)
+            for k in call.keywords:
+                roots += _arg_roots(k.value)
+            if isinstance(f, ast.Attribute):                # `LEDGER.write_text(...)` 的落点是"接收者"
+                roots += _arg_roots(f.value)
+            if any(r and (r in box or _BOX_NAME.search(r)) for r in roots):
+                continue                                    # 档 2：沙箱变量
+            arg = ",".join(roots[:3]) if roots else "?"
+            out.append({"rel": rel, "line": call.lineno, "func": fn.name,
+                        "callee": name, "arg": arg,
+                        "key": f"{rel}::{fn.name}::{name}::{arg}"})
+    return out
+
+
+def scan_selftest_writes() -> dict:
+    """全仓扫（`scripts/v2` 递归 + `SCAN_FILES` 点名），并与基线比对。"""
+    hits: list[dict] = []
+    seen: set[str] = set()
+    files = 0
+    for p in sorted((ROOT / "scripts" / "v2").rglob("*.py")):
+        if "__pycache__" in p.parts:
+            continue
+        rel = str(p.relative_to(ROOT)).replace("\\", "/")
+        files += 1
+        for h in _selftest_writes(p, rel):
+            hits.append(h)
+            seen.add(h["key"])
+    base: dict = {}
+    try:
+        if SELFTEST_WRITE_BASELINE.is_file():
+            base = json.loads(SELFTEST_WRITE_BASELINE.read_text(encoding="utf-8")).get("hits") or {}
+    except Exception:                                              # noqa: BLE001
+        base = {}
+    new = [h for h in hits if h["key"] not in base]
+    gone = sorted(k for k in base if k not in seen)
+    return {"files": files, "hits": hits, "new": new, "gone": gone,
+            "baseline": base, "baseline_path": str(SELFTEST_WRITE_BASELINE),
+            "baseline_exists": bool(base)}
+
+
 def collect() -> dict:
     """采集事实（不做判读）。"""
     cands: list[dict] = []
@@ -204,7 +448,8 @@ def collect() -> dict:
         if flags:
             cands.append({"rel": rel, "name": p.name, "flags": flags})
     return {"candidates": cands, "gate_commands": _gate_commands(),
-            "aggregator": sorted(_aggregator_targets())}
+            "aggregator": sorted(_aggregator_targets()),
+            "std_writes": scan_selftest_writes()}
 
 
 def judge(facts: dict, exempt: dict[str, str] | None = None) -> dict:
@@ -243,11 +488,28 @@ def judge(facts: dict, exempt: dict[str, str] | None = None) -> dict:
     stale = [k for k in exempt if k not in cand_names]
     if stale:
         warns.append(f"EXEMPT 里 {len(stale)} 条已没有自检旗标（可收紧删除）：{stale[:5]}")
+
+    # ── C5：自检函数体里**没换落点**的写盘调用（2026-11-19 第三例事故后加，Lead 点名要的静态判据）
+    sw = facts.get("std_writes") or {}
+    for h in (sw.get("new") or []):
+        fails.append(f"{h['rel']}:{h['line']} 自检函数 {h['func']}() 调了 {h['callee']}({h['arg']}) "
+                     f"但**没换落点**（既没有 `*path=`/`dir=` 这类显式参数，实参也不是沙箱变量）"
+                     f"⇒ 跑一次 `--self-test` 就会写**生产**状态文件（同类事故已三例："
+                     f"缺口账本写成 184 B / 生产 prune 计划被重写 / 688 台账被夹具覆盖）")
+    if (sw.get("gone") or []):
+        warns.append(f"自检写盘基线里 {len(sw['gone'])} 条已消失（可收紧）：{sw['gone'][:3]}")
+
     verdict = "FAIL" if fails else ("WARN" if warns else "PASS")
     return {"verdict": verdict, "fails": fails, "warns": warns,
             "n_candidates": len(facts.get("candidates", [])),
             "c1": n_c1, "c2": n_c2, "c3": n_c3, "c4": n_c4,
-            "uncovered": uncovered, "missing": missing}
+            "uncovered": uncovered, "missing": missing,
+            "std_writes": {"n_files": sw.get("files", 0),
+                           "n_hits": len(sw.get("hits") or []),
+                           "n_new": len(sw.get("new") or []),
+                           "n_gone": len(sw.get("gone") or []),
+                           "baseline_exists": sw.get("baseline_exists", False),
+                           "baseline_path": sw.get("baseline_path", "")}}
 
 
 def _self_test() -> int:
@@ -337,6 +599,34 @@ def _self_test() -> int:
         _NAME2 not in (judge(facts_real).get("uncovered") or []),
         str(judge(facts_real).get("uncovered")[:3]))
 
+    # ── ⑫⑬ C5 静态判据：自检写盘落点（2026-11-19 第三例事故后加）─────────────────
+    # 事故形态（三例）：自检函数体里调写盘函数却没换落点 ⇒ 跑一次自检就把**生产**状态文件
+    # 写成夹具内容。⑫ 钉住三档判定的分界（显式 `path=` / 沙箱变量 / 裸落点），
+    # ⑬ 钉住棘轮（基线外新键 ⇒ 判红；基线键消失 ⇒ 只 WARN）。
+    import tempfile as _tf
+    with _tf.TemporaryDirectory(prefix="stcov_write_") as _td:
+        _p = Path(_td) / "sample.py"
+        _p.write_text(
+            "def _self_test():\n"
+            "    LEDGER.write_text('x')\n"                     # 裸落点 ⇒ 违规
+            "    save_ledger(doc, path=tmp)\n"                   # 显式 path= ⇒ 放行
+            "    tmp2 = tempfile.mkdtemp()\n"
+            "    json.dump(doc, open(os.path.join(tmp2, 'a.json'), 'w'))\n"   # 沙箱 ⇒ 放行
+            "    open('E:/x.json').close()\n",                   # 只读模式 ⇒ 不算
+            encoding="utf-8")
+        _hits = _selftest_writes(_p, "sample.py")
+        chk("⑫ C5 三档判定：`LEDGER.write_text(...)` 判违规；`path=` / 沙箱变量 / 只读 open 放行",
+            len(_hits) == 1 and _hits[0]["callee"] == "write_text" and _hits[0]["arg"] == "LEDGER",
+            [(h["callee"], h["arg"]) for h in _hits])
+    _h = {"rel": "x.py", "line": 3, "func": "_self_test", "callee": "save_ledger",
+          "arg": "LEDGER", "key": "x.py::_self_test::save_ledger::LEDGER"}
+    j = judge({**base, "std_writes": {"new": [_h], "gone": []}}, {})
+    chk("⑬ C5 棘轮：基线外的新违规 ⇒ 判红并点名行号",
+        j["verdict"] == "FAIL" and any("x.py:3" in x for x in j["fails"]), j["fails"][:1])
+    j = judge({**base, "std_writes": {"new": [], "gone": ["old.py::_self_test::dump::f"]}}, {})
+    chk("⑬b C5 棘轮：基线键消失 ⇒ 只 WARN（可收紧，不误红）",
+        j["verdict"] == "WARN" and not j["fails"], j["warns"][:1])
+
     ok = 0
     print(f"【{COMMAND} 自检】{len(checks)} 例")
     for name, passed, detail in checks:
@@ -349,9 +639,11 @@ def _self_test() -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=COMMAND)
     ap.add_argument("--json", action="store_true", help="envelope schema=1")
-    ap.add_argument("--self-test", action="store_true", help="判据自证（9 例）")
+    ap.add_argument("--self-test", action="store_true", help="判据自证（12 例）")
     ap.add_argument("--with-self-test", action="store_true",
-                    help="先跑 9 例自检，再跑真判据（同 `模块级引用顺序检查.py` 的做法）")
+                    help="先跑 12 例自检，再跑真判据（同 `模块级引用顺序检查.py` 的做法）")
+    ap.add_argument("--write-baseline", action="store_true",
+                    help="重写 C5 自检写盘基线（**只许变小**：出现基线外的新违规会拒写）")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
@@ -363,6 +655,28 @@ def main(argv=None) -> int:
         _rc_st = _self_test()
         if _rc_st:
             return _rc_st
+    if a.write_baseline:
+        sw = scan_selftest_writes()
+        _no_reason = [h for h in sw["new"] if h["key"] not in WRITE_BASELINE_WHY]
+        if _no_reason:
+            print(f"✗ 拒绝重写基线：{len(_no_reason)} 条**没写理由**（`WRITE_BASELINE_WHY`）⇒ "
+                  "先修掉，或补一条说明它是怎么被沙箱化的：")
+            for h in _no_reason[:20]:
+                print(f"    - {h['rel']}:{h['line']} {h['func']}() → {h['callee']}({h['arg']})")
+            return 1
+        doc = {"generated_at": __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+               "note": "自检函数体里**没换落点**的写盘调用（C5）。只许变小：新增违规必须先修，"
+                       "不许往这里加。键 = 文件::函数::调用::实参；每条都带 `why`（怎么被沙箱化的）。",
+               "hits": {h["key"]: {"rel": h["rel"], "line": h["line"], "func": h["func"],
+                                   "callee": h["callee"], "arg": h["arg"],
+                                   "why": WRITE_BASELINE_WHY.get(h["key"], "")}
+                        for h in sw["hits"]}}
+        SELFTEST_WRITE_BASELINE.parent.mkdir(parents=True, exist_ok=True)
+        SELFTEST_WRITE_BASELINE.write_text(
+            json.dumps(doc, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        print(f"✓ 已重写基线：{SELFTEST_WRITE_BASELINE}（{len(sw['hits'])} 条；"
+              f"消失 {len(sw['gone'])} 条）")
+        return 0
 
     facts = collect()
     res = judge(facts)
@@ -375,6 +689,10 @@ def main(argv=None) -> int:
     print(f"[{COMMAND}] 判据脚本里**带自检旗标**的 {res['n_candidates']} 个："
           f"门禁带旗标 {res['c1']} · 聚合器 {res['c2']} · 豁免 {res['c3']} · 无条件 {res['c4']} · "
           f"**未覆盖 {len(res['uncovered'])}**")
+    _sw = res.get("std_writes") or {}
+    print(f"[{COMMAND}] C5 自检写盘落点：扫 {_sw.get('n_files', 0)} 个文件、命中 "
+          f"{_sw.get('n_hits', 0)} 处、**基线外新违规 {_sw.get('n_new', 0)}**、"
+          f"基线已消失 {_sw.get('n_gone', 0)}（基线 {_sw.get('baseline_path')}）")
     for f in res["fails"]:
         print(f"  ✗ {f}")
     for w in res["warns"]:

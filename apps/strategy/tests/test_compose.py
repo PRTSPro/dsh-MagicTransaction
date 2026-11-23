@@ -59,7 +59,7 @@ from strategy.compose import LEGS, main as compose_main, render  # noqa: E402
 import strategy.compose as _C  # noqa: E402  （对拍/变异用：模块级引用，patch 得动）
 
 PASS = FAIL = 0
-GEN = ROOT / "apps" / "strategy" / "examples" / "crypto" / "crypto_magic_r4b.py"
+GEN = ROOT / "apps" / "strategy" / "examples" / "crypto" / "magic" / "crypto_magic_r4b.py"
 
 
 def ok(desc: str, cond: bool, detail: object = "") -> None:
@@ -338,6 +338,21 @@ def main() -> int:
            f"{next((i for i, (a, b) in enumerate(zip(rerender, disk)) if a != b), '长度不同')}")
         ok("磁盘文件的 signals() SQL == 重新生成的 SQL（交易逻辑同源）",
            sql_of(disk) == sql_of(rerender))
+        # ── 🔴 2026-11-17 回归（**能变红**）──────────────────────────────────────────────
+        # 病灶：腿文件 `crypto_bear_rally_fade_4h.py` 加了 `live`（部署元数据）块 +13 行 ⇒ 腿 sha 变
+        # ⇒ r4b 的「生成元数据」过期 ⇒ 上面「逐字节 == 磁盘」当场红（真实发生，2026-11-17 由本套件抓到）。
+        # 处置 = 重生成 r4b（只动 3 个 sha16 记号，逐行 diff 已证实）。下面两条把"只许动指纹"钉住：
+        #   · 归一化 sha16 后必须逐字节相同 —— 若**交易文本**变了而有人只刷新指纹（不重生成），这条红；
+        #   · 元数据里的腿 sha 必须等于腿文件**当前** sha —— 漂移要点名到腿，不能只报"整体不等"。
+        def _mask_sha(t: str) -> str:
+            return re.sub(r"(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])", "<sha16>", t)
+        ok("重生成与磁盘的差异**只在 sha16 指纹**（归一化后逐字节相同 ⇒ 交易文本未变）",
+           _mask_sha(rerender) == _mask_sha(disk),
+           "归一化后仍不等 ⇒ 腿的**交易逻辑**变了：必须重跑回测基线，不许只刷新指纹")
+        import hashlib as _hl
+        _drift = [f"{r['leg']}={r['file']}" for r in meta["legs"]
+                  if _hl.sha256(_C._leg_path(r["file"]).read_bytes()).hexdigest()[:16] != r["sha256"]]
+        ok("生成元数据的腿 sha == 腿文件当前 sha（过期要点名到腿）", not _drift, _drift)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     ok(f"磁盘文件的头注释写明「组合组成 = {names}」",

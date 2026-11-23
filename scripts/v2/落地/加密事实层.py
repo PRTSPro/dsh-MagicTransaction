@@ -53,7 +53,8 @@ catalog 68MB / 单次带谓词查询 ~0.5s / 单单元入库 2.2s）。事实层
     * 请求形状：`加密日更._fetch_kline / _fetch_funding / _fetch_stats`（**同一处**，防漂移）；
     * 尾部零量持平 bar：`加密日更.trim_trailing_zero_bars`（DEF-20261022-01 的口径与阈值）；
     * `funding.mark_price` 无效值口径 = `_cryptosrc.parse_funding`（`markPrice` 缺失 ⇒ `0.0`），
-      与日更 REST 路径逐位一致；归档通道那套 `NULL` 口径**不在这里**（见「已知边界 2」）；
+      与日更 REST 路径逐位一致；**归档叠加层**（`*.fundingRate`，见「已知边界 2b」）不走这条：
+      它没有 `markPrice` 字段 ⇒ 真没有就留 `NULL`，绝不补 `0.0`、也不外推相邻值；
     * 时区：一律 **UTC naive**（`_cryptosrc.ms_to_dt`）。
 
 ## 原子写 / 幂等 / 断点续跑（P1.5 / P2.D）
@@ -88,10 +89,26 @@ REST 窗口只覆盖当时已上市的标的；库内 2023 年 5m 是 `加密归
    `加密归档源.py` 的**归档 CSV 通道**（`SYM.metrics`），那是边界 2 明令不进本层的第二套清洗。
    要把这 14 天升级成"可重建"，必须在 `加密归档源.py` 与事实层之间**共用一份解析实现**
    （不是本层再加一套），属 P2/P3 决策项，已登记在交付报告「未验证项」。
-2. **原始层的归档 CSV 通道不在本层口径内**：raw 里 `*.klines.<freq>.csv` / `*.fundingRate` /
-   `*.markPriceKlines` / `*.metrics` 属 `加密归档源.py` 的另一条清洗路径（月/年包直接进库）。
-   本层只承接 **REST 链**（`_fetch_*` 那条），否则就是"第二套清洗"⇒ 这些日子的事实层只有
-   `lake_baseline`（`rebuildable=false`），并在 `source_detail` 点名。
+2. **原始层的归档 CSV/zip 通道**：`*.klines.<freq>.csv` / `*.metrics` / `*.markPriceKlines`
+   属 `加密归档源.py` 的另一条清洗路径（月/年包直接进库），**本层不承接**（本层只承接
+   REST 链 `_fetch_*`；否则就是"第二套清洗"）⇒ 这些日子的事实层只有 `lake_baseline`
+   （`rebuildable=false`），并在 `source_detail` 点名。
+2b. 🔴 **`*.fundingRate` 是 2 的例外 —— 2026-11-18 起纳入本层（DEF-20261118-06 P2）**：
+    原来它与 2 同列"本层口径外"，代价是 **2026 年 89.7% 的 funding 行出处不可证**
+    （事实层只导出旧库基线，业务层 `src='baseline'`，DEF-20261118-05 的观测面）。
+    现在由**归档叠加层**（`ARCHIVE_OVERLAY_DATASETS`，见下节「funding 归档叠加层」）承接，
+    优先级 **归档 > REST > 基线**：
+      · 解析**仍只有一份实现**（`加密归档源.parse_funding_csv`，经 `_archive_engine()`
+        延迟 import），本层不重写清洗 —— 与 2 的取舍不矛盾；
+      · 归档**没有 `mark_price` 字段** ⇒ 同一 `(symbol, funding_time)` 上既有行若带真实观测
+        （`mark > 0`）就**保留该观测**，否则留 `NULL`。**不用 `0.0`**：`funding_row_valid`
+        要求 `mark > 0`，`0.0` 会被判非法（`mark_price_nonpositive`），`NULL` 才是"源侧没有
+        这个字段"的诚实表达；
+      · **旧口径在此作废的部分**：`classify_ident()` 仍把 `SYM.fundingRate` 映射为 `None`
+        —— 那是**REST 单元**的识别符，语义没变；归档 ident 由 `classify_archive_ident()`
+        单独识别（`RAW_OVERLAY` 走独立入口，不进 `raw_plan` 的期望集合）。归档行**不再**
+        是"只能进业务层、进不了事实层"（DEF-20261111-91 的 `archive_fact_merge` 入口保留，
+        供 `加密归档源.py` 直接调用）。
 3. **`symbol_meta` / `import_log` 不是事实层数据集**（注册表/账本，不是"天×档"数据）。
 4. **行序与字节可复算性的准确边界（2026-10-28 实测，别写过头）**：
    文件内行序恒为 `symbol,<ts>` 升序（`ORDER BY` 保证；实测 2023-06-15 5m：38,304 行、
@@ -130,12 +147,28 @@ REST 窗口只覆盖当时已上市的标的；库内 2023 年 5m 是 `加密归
 并由 QC **F5** / `--verify` **V7** 复现点名 —— **不许静默跳过**。
 把上界调小（收紧）就会跳过"本来能赢"的日子 ⇒ 禁止。
 
+## funding 归档叠加层（2026-11-18，DEF-20261118-06 P2）
+    为什么加：vision 月档 `futures/um/monthly/fundingRate/<SYM>/<SYM>-fundingRate-YYYY-MM.zip`
+    覆盖全史（2020-01 起）且逐值可验（2026-11-18 对拍：6 个月 434,909 行 **diff=0**），
+    而 REST `/fapi/v1/fundingRate` 只留 30~90 天 ⇒ 不接它，历史 funding 只能靠旧库基线，
+    `src` 永远是 `baseline`（出处不可证，DEF-20261118-05/06 的根因）。
+    口径（**权威性**）：
+      · 归档覆盖的 `(符号, 月)` 以归档为权威 —— 该符号该月里**归档没有的结算点一律丢弃**
+        （那些是不可证的行：REST 短窗回放/L 旧管线填充），归档有的结算点费率取归档；
+      · 归档**未覆盖**的符号原样保留（无从证伪），计入 `_meta.rows_baseline`；此时该日
+        `source_kind` 按 `archive_fact_merge` 同源规则降级为 `lake_baseline`（不假绿）。
+      · **有依据的缩水**必须写进 `source_detail`（`rows_dropped` 可数），不许静默变小 ——
+        这是 `archive_fact_upsert` 缩水守卫唯一的例外，理由只能是"归档权威覆盖"。
+    调用：`--from-raw`（`--datasets funding` 或全量）在 REST 链之后自动跑；`--date` 显式点名
+    只做该日（且视为强制重做，与 `from_raw_archive` 同口径）；`--dry-run` 只打印计划。
+
 ## 用法
     %PY% scripts\v2\落地\加密事实层.py --plan                     # 定版期望清单（F2 的期望集合）
     %PY% scripts\v2\落地\加密事实层.py --from-lake --dry-run       # 看要导多少单元
     %PY% scripts\v2\落地\加密事实层.py --from-raw --resume         # 可重建区（先跑这个）
     %PY% scripts\v2\落地\加密事实层.py --from-lake --resume        # 存量基线（后跑；会跳过已由 raw 落好的日）
     %PY% scripts\v2\落地\加密事实层.py --date 2026-10-23 --from-raw # 单日重做
+    %PY% scripts\v2\落地\加密事实层.py --from-raw --dates-file 工作区\x\days.json  # 批量点名重做（一次扫描、逐日处理；缺原始层的日点名跳过并计数）
     %PY% scripts\v2\落地\加密事实层.py --verify --against-lake     # 校验 + 与旧库逐值对拍
     %PY% scripts\v2\落地\加密事实层.py --self-test                 # 纯函数/契约自检（可红）
 
@@ -158,6 +191,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -188,6 +222,11 @@ FACT_CRYPTO: Path = FACT_ROOT / "crypto"
 STATE_DIR: Path = ROOT / "_state"
 PROGRESS_PATH: Path = STATE_DIR / "加密事实层进度.json"
 INVENTORY_PATH: Path = STATE_DIR / "加密事实层_期望清单.json"
+#: 期望清单**历史留存**目录（`--plan` 每次定版覆盖唯一一份清单 ⇒ 旧版必须留档，2026-11-20 lead 批）。
+#: 文件名 = 旧清单自己的 `version`（`YYYYMMDD-HHMMSS`，名字升序即时间序），内容 = 旧版**原始字节**。
+INVENTORY_HISTORY_DIR: Path = STATE_DIR / "期望清单历史"
+#: 历史留存上限（份）。超出按名字升序删最旧，删的动作打日志（不静默）。
+INVENTORY_HISTORY_KEEP: int = 10
 #: 原始层上线日（AGENTS.md「定位」节：D 盘原始层 **2026-10-13** 才上线）。
 #: 用途：把「源侧从来没有」与「我们取过但不够」分开 —— 见 `emit_day_source` 里 `source_never_had`。
 #: 实测（2026-10-30）：`rebuildable=False` 且 kind 空的 **14,911** 条里，**14,873** 落在这天之前。
@@ -221,14 +260,18 @@ DATASETS: dict[str, dict] = {
     },
     "open_interest": {
         "day_col": "ts", "freq_layer": False, "order_by": "symbol, ts",
-        "key_cols": ("symbol", "ts"),
+        # 🔴 `period` 必须进 key_cols（2026-11-19 lead 判真缺陷）：同表同时装 `1h`（REST）
+        # 与 `5m`（metrics 派生）两种粒度，而 1h 的时间戳必然落在 5m 网格整点上
+        # ⇒ 只按 (symbol, ts) 合并会把既有 1h 行静默覆盖（实测 2026-09-03 有 456 行同键）。
+        "key_cols": ("symbol", "period", "ts"),
         "cols": ("symbol", "period", "ts", "sum_open_interest",
                  "sum_open_interest_value", "source"),
         "types": ("VARCHAR", "VARCHAR", "TIMESTAMP", "DOUBLE", "DOUBLE", "VARCHAR"),
     },
     "long_short": {
         "day_col": "ts", "freq_layer": False, "order_by": "symbol, kind, ts",
-        "key_cols": ("symbol", "kind", "ts"),
+        # `period` 进键理由同 open_interest（1h REST × 5m 派生同表共存）。
+        "key_cols": ("symbol", "kind", "period", "ts"),
         "cols": ("symbol", "kind", "period", "ts", "long_account", "short_account",
                  "long_short_ratio", "source"),
         "types": ("VARCHAR", "VARCHAR", "VARCHAR", "TIMESTAMP", "DOUBLE", "DOUBLE",
@@ -240,7 +283,8 @@ DATASETS: dict[str, dict] = {
         # 2026-10-28 Lead 转 dev-rebuild 的实测发现时按旧库为准对齐 —— 列数/列名/列序一致是硬要求
         # （v2 侧是 `INSERT … BY NAME SELECT * FROM parquet`，缺列直接报错或丢列）。
         "day_col": "ts", "freq_layer": False, "order_by": "symbol, ts",
-        "key_cols": ("symbol", "ts"),
+        # `period` 进键理由同 open_interest（1h REST × 5m 派生同表共存；不同粒度不许互相吞）。
+        "key_cols": ("symbol", "period", "ts"),
         "cols": ("symbol", "period", "ts", "buy_vol", "sell_vol", "buy_sell_ratio", "source"),
         "types": ("VARCHAR", "VARCHAR", "TIMESTAMP", "DOUBLE", "DOUBLE", "DOUBLE",
                   "VARCHAR"),
@@ -270,6 +314,40 @@ DATASET_ORDER = tuple(DATASETS)
 ARCHIVE_DATASETS: tuple[str, ...] = ("metrics_5m",)
 #: 归档 ident 的后缀（`原始层.iter_stored` 已去掉 `.gz`）
 ARCHIVE_IDENT_SUFFIX = ".metrics"
+#: 🔴 **归档叠加层数据集**（2026-11-18，DEF-20261118-06 P2）：与 `ARCHIVE_DATASETS` 的区别是
+#: **它有两条真来源**（REST 年/日档 `<SYM>.funding` + vision 月档 `<SYM>.fundingRate`），
+#: 优先级 **归档 > REST > 基线** ⇒ 不能并进 `ARCHIVE_DATASETS`（那会让 `from_raw` 把 REST 链
+#: 整条关掉：2019-09~2019-12 与最近 30 天只有 REST 有数据）。
+#: 由 `overlay_funding_archive()` 在 REST 回放**之后**执行，代表"归档权威覆盖"。
+ARCHIVE_OVERLAY_DATASETS: tuple[str, ...] = ("funding",)
+#: 叠加层 ident 后缀：原始层落层目录 = 月首（`<YYYY-MM>-01`），故目录名前 7 位即月份。
+ARCHIVE_OVERLAY_SUFFIX = ".fundingRate"
+#: 写盘时**必须显式 CAST 成 DOUBLE** 的列（判据侧 `TYPES` 的契约 = `double`）。
+#:
+#: 🔴 为什么需要（2026-11-19 实测，门禁「加密事实层」F1b 判红）：
+#: `pd.DataFrame(rows)` 对「整列都是 `None`」会推断成 `object`（pyarrow 落成 `INTEGER`），
+#: 于是 `funding/2020-09/2020-09-19` 的 `mark_price` 变成 `INTEGER` 而契约要 `double`
+#: ⇒ `F1b 列契约 1/200 不符`。归档叠加层恰好会产出「整日 mark 全 None」的日（归档无 mark 字段、
+#: 旧行也没观测），所以这条不是理论风险。
+#: ⇒ 三条写盘路径（`archive_fact_upsert` / `archive_fact_merge` / `archive_fact_overlay`）
+#: 一律走 `_typed_cols_sql()`，**不依赖 pandas 推断**。`trades` 保持 `int64`（契约不是 double）。
+_DOUBLE_COLS: tuple[str, ...] = (
+    "open", "high", "low", "close", "volume", "quote_volume",
+    "taker_buy_volume", "taker_buy_quote_volume",
+    "funding_rate", "mark_price",
+    "sum_open_interest", "sum_open_interest_value",
+    "long_account", "short_account", "long_short_ratio",
+    "buy_vol", "sell_vol", "buy_sell_ratio",
+    "count_toptrader_long_short_ratio", "sum_toptrader_long_short_ratio",
+    "count_long_short_ratio", "sum_taker_long_short_vol_ratio",
+)
+
+
+def _typed_cols_sql(cols) -> str:
+    """把列清单渲成 SELECT 表达式：`_DOUBLE_COLS` 里的列显式 `CAST(... AS DOUBLE)`。"""
+    return ", ".join(
+        (f"CAST({c} AS DOUBLE) AS {c}" if c in _DOUBLE_COLS else c) for c in cols
+    )
 #: 事实层的 `<freq>` 白名单 = **在役 8 档**（正本 = `加密日更.DEFAULT_FREQS`，判据侧 F1c 对拍）。
 #:
 #: 🔴 **不能写成 `tuple(_cryptosrc.BINANCE_INTERVALS)`**（2026-10-28 实测踩到）：
@@ -281,6 +359,19 @@ FREQS: tuple[str, ...] = ("1m", "5m", "15m", "30m", "1h", "4h", "8h", "1d")
 #: `_meta.json` 必填键（缺一即判红；只许加不许改 → `.agents\docs\契约冻结清单.md`）
 META_KEYS = ("source_kind", "source_detail", "cover", "rows", "sha256",
              "generated_at", "rebuildable", "tool_version")
+#: `_meta` 的**规范键全集**（本次写方是权威，覆盖旧值）。
+#: 不在这张表里的键一律视为"别的写方的审计证据"，`_write_unit_meta` 写盘前从旧 `_meta` 继承
+#: （lead m04174：同一单元多写方共存，不许互相吞证据）。
+#: 集中定义**只此一处** —— 散落会让"哪些键该被覆盖"在不同人手里漂移。
+META_CANONICAL_KEYS: tuple[str, ...] = META_KEYS + (
+    "rows_baseline", "rows_added",
+    # 2026-11-18 归档叠加层 attestation（`archive_fact_overlay` 写的七个）
+    "overlay_rows_before", "overlay_rows_after", "rows_dropped",
+    "overlay_rows_retained", "overlay_rows_added",
+    "covered_symbols", "archive_months_used",
+    # 本函数自己也会写的两个
+    "mark_price_null_before", "mark_price_null_after",
+)
 SOURCE_KINDS = ("raw", "lake_baseline")
 #: 一个"单元" = 一天×一档（kline）或 一天×一数据集（其余）
 Unit = tuple[str, str, str]           # (dataset, freq|"", "YYYY-MM-DD")
@@ -293,10 +384,12 @@ _KNOWN_FLAGS = (
     "--limit", "--full", "--sample", "--against-lake", "--raw-wins-always",
     "--skip-mem-guard", "--keep-stage", "--refresh-inventory", "--rebuild-progress",
     "--emit-day-source", "--emit-raw-fuller", "--baseline-lake", "--quiet", "--symbols",
-    "--check-daysource", "--merge-vision",
+    "--check-daysource", "--merge-vision", "--dates-file", "--attest-ledger-gap",
+    "--pending-catchup", "--pending-status", "--pending-max", "--pending-budget",
 )
 _VALUE_FLAGS = ("--date", "--start", "--end", "--datasets", "--freqs", "--limit", "--sample",
-                 "--baseline-lake", "--symbols")
+                 "--baseline-lake", "--symbols", "--dates-file",
+                 "--pending-max", "--pending-budget")
 
 
 def log(msg: str) -> None:
@@ -359,6 +452,354 @@ def file_sha256(p: Path) -> str:
         for blk in iter(lambda: f.read(1 << 22), b""):
             h.update(blk)
     return h.hexdigest()
+
+
+# ---------------------------------------------------------------- metrics 待补台账（DEF-20261120-09）
+# 🔴 病灶（2026-11-20）：vision 的 metrics 归档**比 D+1 晚发布** —— 2026-11-19 的 zip 到
+#    11-20 10:40 仍是 404（11-18 的 10:40 已 200）。而 b1 每天只请求"UTC 昨天"，
+#    `from_raw_archive` 把「原始层没有归档字节」直接推进 `failed` ⇒ b1 rc=1 ⇒ 编排器跳过
+#    b2~b7 ⇒ 那天 5m 永久缺（源侧只留 ~30 天滚动窗，漏一天少一天）。
+# ⇒ 口径修正（不改任何覆盖率判据）：**源侧未发布（404）≠ 真失败**。
+#    · 404 ⇒ 记进本台账（`state=pending`），b1 **不计入 failed**（rc 由真失败决定）；
+#    · 归档出现（200）后由 `--pending-catchup` 自动补：拉原始层 → 物化事实层；
+#    · 超过 `PENDING_EXPIRE_DAYS` 仍 404 ⇒ `state=expired`（**不删**，留给 C16 判红）。
+#    · 台账 schema 由 lead 固定（C16 会读它），**字段名不许改**。
+#    ⚠️ 反向控制：pending 只是"记账"，不是"豁免" —— 队列关掉/条目过期时缺口依然要被判据看见；
+#       本文件只负责"留下可见痕迹 + 自动补齐"，**不碰覆盖率阈值、不碰 加密质检.py**。
+PENDING_SCHEMA = 1
+PENDING_DATASET = "metrics_5m"
+PENDING_EXPIRE_DAYS = 3
+#: 探针标的：S3 归档按**日整批**发布，单只足够回答"这天发了没"（多打一只只是多烧预算）。
+PENDING_PROBE_SYMBOL = "BTCUSDT"
+PENDING_LEDGER: Path = STATE_DIR / "日更" / "metrics_待补.json"
+
+#: 归档相位（14:00 `cryptoarchive` 的 b5）**取数窗口滞后**（天）—— 必须与
+#: `加密归档源.TAIL_LAG_DAYS` 同值（自检 ㉓a 互钉，防两边漂移）。
+#: 用途（2026-11-23，C13 链被 b1 单点掐死的根因）：把「源侧已发布、但**我们自己的**
+#: 归档相位按 tail_lag=2 本来就还没请求它」的天，与「归档相位该取却没取到」的天分开。
+ARCHIVE_DUE_LAG_DAYS: int = 2
+
+
+def _pending_now() -> str:
+    r"""台账用的**毫秒级** ISO 时钟（`_now()` 只到秒 ⇒ 同一秒内两次登记时
+    `last_probe == first_seen`，「`first_seen` 只写一次」就无法观测（DEF-20261120-09 实测）。"""
+    return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def pending_empty() -> dict:
+    return {"schema": PENDING_SCHEMA, "updated_at": _pending_now(), "units": []}
+
+
+def pending_load(path: Path | None = None) -> dict:
+    r"""读待补台账；缺失 ⇒ 空骨架；**坏文件不抛**（改名留证后按空台账继续，日更不许被它卡死）。"""
+    p = Path(path) if path is not None else PENDING_LEDGER
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or not isinstance(doc.get("units"), list):
+            raise ValueError("形状不对（缺 units 数组）")
+        doc.setdefault("schema", PENDING_SCHEMA)
+        doc.setdefault("updated_at", _pending_now())
+        return doc
+    except FileNotFoundError:
+        return pending_empty()
+    except Exception as e:                                       # noqa: BLE001
+        try:
+            bad = p.with_suffix(p.suffix + ".bad")
+            p.replace(bad)
+            log(f"  ⚠️ 待补台账读不出（{type(e).__name__}: {e}）⇒ 已改名 {bad.name}，按空台账继续")
+        except Exception:                                        # noqa: BLE001
+            log(f"  ⚠️ 待补台账读不出且改名失败（{type(e).__name__}）⇒ 按空台账继续")
+        return pending_empty()
+
+
+def pending_save(doc: dict, path: Path | None = None) -> None:
+    r"""原子写 + **写后读回核对**（AGENTS 已知陷阱 5：写库路径不能只信返回值）。"""
+    p = Path(path) if path is not None else PENDING_LEDGER
+    doc["updated_at"] = _pending_now()
+    atomic_write_json(p, doc)
+    back = json.loads(p.read_text(encoding="utf-8"))
+    if len(back.get("units") or []) != len(doc.get("units") or []):
+        raise RuntimeError(
+            f"待补台账写后核对失败：{p} 行数 {len(back.get('units') or [])} "
+            f"≠ 应 {len(doc.get('units') or [])}")
+
+
+def pending_upsert(doc: dict, day: str, *, probe: str, source: str = "b1",
+                   note: str = "") -> str:
+    r"""登记一个待补日：**`first_seen` 只写一次**，`last_probe`/`probe` 每次刷新。
+
+    返回该条目当前 `state`。已有的 `filled` 条目若又缺（源侧回滚/原始层被清）⇒ 重新置 `pending`
+    （不静默：状态回退本身就是一次变更，调用方会打日志）。
+    """
+    now = _pending_now()
+    _d = str(day)
+    for u in doc["units"]:
+        if u.get("dataset") == PENDING_DATASET and str(u.get("day")) == _d:
+            u["last_probe"] = now
+            u["probe"] = str(probe)
+            if note:
+                u["note"] = str(note)
+            if u.get("state") in ("filled", "expired"):
+                u["state"] = "pending"
+            doc["updated_at"] = now
+            return str(u.get("state") or "pending")
+    doc["units"].append({
+        "dataset": PENDING_DATASET, "day": _d, "state": "pending",
+        "first_seen": now, "last_probe": now, "probe": str(probe),
+        "from": str(source or ""), "note": str(note or ""),
+    })
+    doc["updated_at"] = now
+    return "pending"
+
+
+def pending_mark(doc: dict, day: str, state: str, *, note: str = "") -> bool:
+    _ok = state in ("pending", "filled", "expired")
+    if not _ok:
+        raise ValueError(f"未知 state：{state}")
+    for u in doc["units"]:
+        if u.get("dataset") == PENDING_DATASET and str(u.get("day")) == str(day):
+            u["state"] = state
+            if note:
+                u["note"] = str(note)
+            doc["updated_at"] = _now()
+            return True
+    return False
+
+
+def pending_expire(doc: dict, *, today: date | None = None,
+                   days: int = PENDING_EXPIRE_DAYS) -> list:
+    r"""`pending` 且 `first_seen` 距今 **> days** ⇒ `expired`（不删；返回被过期的日）。"""
+    _t = today or datetime.now(_dt.timezone.utc).date()
+    out = []
+    for u in doc["units"]:
+        if u.get("state") != "pending":
+            continue
+        try:
+            _fs = datetime.fromisoformat(str(u.get("first_seen"))).date()
+        except Exception:                                        # noqa: BLE001
+            _fs = _t                                            # 读不出 ⇒ 当作"刚开始待补"（不误判过期）
+        if (_t - _fs).days > int(days):
+            u["state"] = "expired"
+            u["note"] = (str(u.get("note") or "") + f"｜超期 {(_t - _fs).days} 天仍无归档").strip("｜")
+            out.append(str(u.get("day")))
+    if out:
+        doc["updated_at"] = _now()
+    return out
+
+
+def pending_summary(doc: dict) -> dict:
+    pend = [u for u in doc.get("units") or [] if u.get("state") == "pending"]
+    return {
+        "pending_days": sorted(str(u.get("day")) for u in pend),
+        "pending_units": len(pend),
+        "expired_days": sorted(str(u.get("day")) for u in doc.get("units") or []
+                               if u.get("state") == "expired"),
+        "filled_units": sum(1 for u in doc.get("units") or [] if u.get("state") == "filled"),
+    }
+
+
+#: 探针可注入（自检/演练用；`None` = 真打 S3）。**只给测试用**，产线不设。
+_PROBE_FN = None
+
+
+def probe_archive_day(day: str, *, fetch=None) -> str:
+    r"""探源侧 metrics 归档是否已发布 → `'200'` / `'404'` / `'error'`。
+
+    **不写原始层**（`HttpClient(raw_domain="")`）—— 探针只回答"发了没"，落盘是补齐链的事。
+    """
+    if _PROBE_FN is not None and fetch is None:
+        return str(_PROBE_FN(day))
+    try:
+        _d = date.fromisoformat(str(day))
+        import 加密归档源 as A                                    # noqa: PLC0415
+        _fetch = fetch
+        if _fetch is None:
+            def _fetch(url, label=""):                            # noqa: ANN001
+                h = CS.HttpClient(budget_s=60.0, retry=0, raw_domain="")
+                return A.fetch_bytes(h, url, label=label)
+        _fetch(A.metrics_url(PENDING_PROBE_SYMBOL, _d), label=f"probe metrics {day}")
+        return "200"
+    except Exception as e:                                       # noqa: BLE001
+        if type(e).__name__ == "ArchiveMissing" or "404" in str(e):
+            return "404"
+        log(f"  ⚠️ 探针失败（{type(e).__name__}: {e}）⇒ 按 error 处理（**不当已发布**）")
+        return "error"
+
+
+def archive_run_progress(text: str) -> dict:
+    r"""从 `加密归档源.py --json` 的 stdout 取 **metrics 本轮**进度（纯函数，自检可红）。
+
+    该脚本 `log()` 走 **stderr**、envelope 走 **stdout**（`加密归档源.py` 模块 docstring），
+    所以"最后一个带 `"schema"` 的 `{` 行"就是 envelope；`data.datasets.metrics` 里的
+    `files`/`deferred`/`ok`/`failed`/`absent_source`/`plan_units` 都是现成字段。
+    取不到（老版本 / 输出被截断）⇒ `{}` —— 调用方退回"文件数 > 0"的弱守卫。
+    """
+    for line in reversed((text or "").splitlines()):
+        _s = line.strip()
+        if not (_s.startswith("{") and '"schema"' in _s):
+            continue
+        try:
+            doc = json.loads(_s)
+        except Exception:                                        # noqa: BLE001
+            continue
+        _ds = (doc.get("data") or {}).get("datasets") if isinstance(doc, dict) else None
+        _m = _ds.get("metrics") if isinstance(_ds, dict) else None
+        if isinstance(_m, dict):
+            return {k: _m.get(k) for k in ("files", "deferred", "ok", "failed",
+                                           "absent_source", "plan_units")}
+        return {}
+    return {}
+
+
+def archive_day_complete(progress: dict, n_files: int) -> bool:
+    r"""本轮是否把这一天**拉齐**了（纯函数，自检可红）。
+
+    · 拿到本轮进度 ⇒ 要求 `deferred` 为 0（`deferred` = 本数据集"还有多少符号没跑"的累计
+      计数，见 `加密归档源.land_metrics_day` 的 `stat["deferred"] = len(order) - i`）且文件数 > 0；
+    · 没拿到进度 ⇒ 只要求文件数 > 0（退让，不阻断补齐链）。
+    """
+    _n = int(n_files or 0)
+    if _n <= 0:
+        return False
+    if not progress:
+        return True
+    try:
+        return int(progress.get("deferred") or 0) == 0
+    except Exception:                                            # noqa: BLE001
+        return True
+
+
+def _pending_chain(day: str, *, budget_s: float = 300.0) -> int:
+    r"""补齐一天 metrics：`归档源拉原始层（并直写湖区 metrics_5m）` → `本层 --from-raw 物化`。
+
+    口径说明（为什么**不**调 `加密重建.py --load-day`）：`加密归档源.py` 自己就把
+    `metrics_5m` 行写进业务层（`INSERT INTO metrics_5m`，见其 `:1419-1434`）⇒ 落地已在第 1 步
+    完成；第 2 步只补"可重建凭证"（原始层 → parquet）。多调一次重建既不必要，也会在
+    编排器持锁期间撞自己的相位锁。
+    """
+    import subprocess                                            # noqa: PLC0415
+    py = sys.executable or "python"
+    arch = ROOT / "scripts" / "v2" / "落地" / "加密归档源.py"
+    # 🔴 `--tail-lag 0`（2026-11-23，C13）：**显式点名的单日补齐**必须越过归档相位的取数窗口
+    #    —— 14:00 的 b5 用 `tail_lag=2`（D 日要到 D+2 才请求），而这里点名的往往正是 D+1 的
+    #    待补日 ⇒ 不加这一项计划为空、链永远空转（旧实现就这样：探到 200、拉不到、永不补齐）。
+    #    **缺省 `TAIL_LAG_DAYS=2` 一个字没改**，只有这条"已经探到源侧 200 的单日补齐"才这样调
+    #    （与 C16 的修复配方同款）。`--json` 用于下一步的"半天守卫"读数。
+    steps = [
+        (f"归档源 metrics {day}",
+         [py, str(arch), "--datasets", "metrics", "--start", day, "--end", day,
+          "--tail-lag", "0", "--budget", str(int(max(60.0, budget_s * 0.7))), "--json"]),
+        (f"事实层物化 metrics_5m {day}",
+         [py, str(Path(__file__).resolve()), "--from-raw", "--date", day,
+          "--datasets", PENDING_DATASET, "--json"]),
+    ]
+    for _i, (_name, _cmd) in enumerate(steps, start=1):
+        try:
+            r = subprocess.run(_cmd, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+        except Exception as e:                                   # noqa: BLE001
+            log(f"  ✗ 补齐链第 {_i} 步（{_name}）起不来：{type(e).__name__}: {e}")
+            return 1
+        if r.returncode != 0:
+            _tail = ((r.stderr or "").strip().splitlines() or [""])[-1][:180]
+            log(f"  ✗ 补齐链第 {_i} 步（{_name}）rc={r.returncode}：{_tail}")
+            return int(r.returncode)
+        if _i == 1:
+            # 🔴 **半天守卫**（2026-11-23）：预算耗尽时第 1 步只落一部分 zip；若照样进第 2 步，
+            #    `materialize_archive_day` 会把"半天"写成 `source_kind=raw` 的 unit（它只数
+            #    "拿到的文件"、不数"该有的标的"）⇒ 之后 `_meta_ok` 永久跳过这天 ⇒ **静默缺标的**
+            #    （比 rc=1 更坏）。⇒ 不齐就**不物化**，留着 pending 下轮继续攒；本轮返回 1
+            #    = "活没干完"（与 b5b/b6 的预算耗尽语义一致，不是数据坏）。
+            _pg = archive_run_progress(r.stdout)
+            _n_raw = len(archive_raw_days(PENDING_DATASET, days={day}).get(day, []))
+            if not archive_day_complete(_pg, _n_raw):
+                log(f"  ⏸ 补齐链第 1 步只落了 {_n_raw} 份原始层"
+                    f"（本轮 deferred={_pg.get('deferred')}）⇒ **不物化这一天**"
+                    f"（避免把半天写成 raw；下轮续）")
+                return 1
+            log(f"  ✓ 补齐链第 1 步原始层齐（{_n_raw} 份，本轮 deferred=0）")
+        log(f"  ✓ 补齐链第 {_i} 步（{_name}）rc=0")
+    return 0
+
+
+def classify_archive_missing(days, *, probe=None, today: date | None = None,
+                             due_lag: int | None = None) -> dict:
+    r"""把「请求了点名、但原始层没有归档字节」的天**按源侧实况**分三类（纯函数，自检可红）。
+
+    · `404` ⇒ `pending`：源侧还没发布 ⇒ 记账，**不计入失败**；
+    · `200` 且该天**还没进归档相位的取数窗口**（`day > today - due_lag`）⇒ `late`（也是待补）：
+      源侧刚发布、而我们自己的 14:00 归档相位按 `tail_lag=2` **本来就还没请求它** ⇒ 这不是"漏"。
+      🔴 2026-11-23 修复（C13 / WAIT-20261120-04）：旧口径把它一律算 `real` ⇒ b1 rc=1（关键失败）
+      ⇒ 编排器把 b2~b7 全标 `skipped(上游失败)` ⇒ C13 判「链没在推进」（11-21 15:15 现场即此）。
+    · 其余（`200` 且**已过窗口** / `error`）⇒ `real`：源侧有字节却没落下来（或探不通）⇒
+      **必须仍判失败**（`error` 保守当失败 —— 探针抖动不许把缺口洗成"待补"；已过窗口还 200 ⇒
+      14:00 归档 + 15:15 重试两次机会都没落 ⇒ 真失败）。
+    """
+    _pr = probe or probe_archive_day
+    _lag = ARCHIVE_DUE_LAG_DAYS if due_lag is None else int(due_lag)
+    _today = today or datetime.now(_dt.timezone.utc).date()
+    pending, real, late = [], [], []
+    for d in sorted(days):
+        _p = str(_pr(d))
+        if _p == "404":
+            pending.append((d, _p))
+            continue
+        if _p == "200":
+            try:
+                _before_window = date.fromisoformat(str(d)) > (_today - timedelta(days=_lag))
+            except Exception:                                    # noqa: BLE001
+                _before_window = False       # 日串读不出 ⇒ 按"已过窗口"处理（保守判失败）
+            if _before_window:
+                pending.append((d, _p))
+                late.append((d, _p))
+                continue
+        real.append((d, _p))
+    return {"pending": pending, "real": real, "late": late}
+
+
+def pending_catchup(*, probe=None, chain=None, budget_s: float = 300.0,
+                    max_days: int = 1, today: date | None = None,
+                    path: Path | None = None) -> dict:
+    r"""探一次台账里的待补日并按需补齐（b1 开头调用；**失败不改 rc**，只留痕等下一轮）。
+
+    行为：①先 `pending_expire`（超期点名，不删）②按日升序取最老 `max_days` 天 ③探针
+    200 且预算够 ⇒ 走补齐链，成功 `state=filled`；404/error ⇒ 只更新 `last_probe`；
+    链失败 ⇒ 保持 `pending` 并在 `note` 记 rc（下一轮再试）。
+    """
+    doc = pending_load(path)
+    expired = pending_expire(doc, today=today)
+    if expired:
+        log(f"  ⚠️ metrics 待补已超期（>{PENDING_EXPIRE_DAYS} 天仍无归档，**不许静默**）："
+            f"{', '.join(expired)}")
+    todo = sorted((u for u in doc["units"] if u.get("state") == "pending"),
+                  key=lambda u: str(u.get("day")))
+    filled, skipped = [], []
+    t0 = time.time()
+    for u in todo[: max(1, int(max_days))]:
+        _d = str(u.get("day"))
+        _pr = (probe or probe_archive_day)(_d)
+        u["last_probe"] = _now()
+        u["probe"] = _pr
+        if _pr != "200":
+            skipped.append({"day": _d, "probe": _pr})
+            continue
+        if (time.time() - t0) > budget_s:
+            skipped.append({"day": _d, "probe": _pr, "why": "budget"})
+            continue
+        _rc = int((chain or _pending_chain)(_d, budget_s=max(60.0, budget_s - (time.time() - t0))))
+        if _rc == 0:
+            u["state"] = "filled"
+            u["note"] = "已自动补齐（--pending-catchup：原始层 + 事实层）"
+            filled.append(_d)
+        else:
+            u["note"] = f"补齐链 rc={_rc}（下一轮再试）"
+            skipped.append({"day": _d, "probe": _pr, "rc": _rc})
+    pending_save(doc, path)
+    out = {"expired": expired, "filled": filled, "skipped": skipped,
+           "budget_s": float(budget_s), "max_days": int(max_days), **pending_summary(doc)}
+    if filled:
+        log(f"  ✅ metrics 待补已补齐：{', '.join(filled)}")
+    return out
 
 
 def parquet_facts(p: Path, day_col: str):
@@ -958,8 +1399,9 @@ def _write_unit_meta(dataset: str, freq: str, day: str, *, source_kind: str,
                      source_detail: str, rows_expected: int | None,
                      err: list[str], root: Path | None = None,
                      rows_baseline: int | None = None,
-                     rows_added: int | None = None) -> tuple[int, str]:
-    """footer 读回 + 写 `_meta.json`（原子）。返回 `(真实行数, sha256)`。
+                     rows_added: int | None = None,
+                     attest: dict | None = None) -> tuple[int, str]:
+    r"""footer 读回 + 写 `_meta.json`（原子）。返回 `(真实行数, sha256)`。
 
     `rows_expected` 是**独立来源**的期望行数（旧库清单 / raw 解析计数）：与文件真实行数
     不等 ⇒ 记一条 `err`（**不改期望值去凑**，fail-closed）。
@@ -972,6 +1414,17 @@ def _write_unit_meta(dataset: str, freq: str, day: str, *, source_kind: str,
     这里把两个数落成**结构化字段**（`rows_baseline` = 保留的旧行数、`rows_added` = 本批新增行数），
     判据直接读字段做精确算术；历史单元没有这两个键 ⇒ 判据回落到解析旧判词（不是放宽）。
     只在真的合并写时传（纯 raw / 纯基线单元传 None ⇒ `_meta` 与旧形态逐字节同构）。
+
+    🔴 2026-11-20（lead 派单，dev-crypto-history 实测）：`attest["empty_cells"]` 是
+    **last-write 语义** —— 它记的是**最近一次写入那一批**的逐列空值统计，**不是文件全量**。
+    实例：`metrics_5m/2022-11-20` 文件共 41,472 行 / 144 只，`count_toptrader_long_short_ratio`
+    与 `sum_toptrader_long_short_ratio` 两列**各 41,472 个 NULL**（整列空），而 `_meta.empty_cells`
+    只记 `10,368`（= 最后那批 36 只 × 288 行）—— 差额全是先前批次留下的 NULL，本批没碰。
+    ⇒ **"用 `_meta.empty_cells` 核逐格 NULL"只在单次写入内成立**；跨批合并（补史/归档叠加层/
+    统计族派生）要核逐格 NULL，必须走「**原始层逐格 vs 事实层逐格**」对拍（见
+    `工作区\资金费回补_20261118\_empty_cells_semantics.py` 的读法）。
+    `_meta` 里之所以保留它，是因为它回答的是"**这一批**写进来时源侧空了多少格"（出处审计），
+    不是"文件现在有多少 NULL"（那是数据事实）—— 两件事不能互相替代。
     """
     p = fact_path(dataset, freq, day, root)
     n, lo, hi = parquet_facts(p, DATASETS[dataset]["day_col"])
@@ -991,6 +1444,26 @@ def _write_unit_meta(dataset: str, freq: str, day: str, *, source_kind: str,
         meta["rows_baseline"] = int(rows_baseline)
     if rows_added is not None:
         meta["rows_added"] = int(rows_added)
+    # 2026-11-18（DEF-20261118-06 P2，lead 批）：归档叠加层的**数据出处 attestation**。
+    # 只加事实字段（改前/改后行数、丢弃数、覆盖符号数、mark 为 NULL 的前后行数），
+    # 不改任何判据口径；值必须是 int/str/float，写进 `_meta` 供审计与差分账引用。
+    if attest:
+        for k, v in attest.items():
+            if v is None:
+                continue
+            meta[str(k)] = int(v) if isinstance(v, (int, bool)) else v
+    # 🔴 2026-11-19（lead m04174）：**不许吞掉别的写方的 attestation 键**。
+    # 同一单元会被多个写方写（funding 归档叠加层 / metrics 补史 / 统计族派生 / mark 补史 …），
+    # 每个写方都在 `_meta` 里留自己的审计键（`mark_filled_from`、`empty_cells`、
+    # `rest_2019_evidence`、`derived_from` …）。本函数每次从零构造，直接落盘就会把
+    # 前一个写方的证据抹掉（实测 119 个日档丢过 `mark_filled_from` / `mark_filled_rows`）。
+    # 口径：**规范键以本次写为准**（本次是这份 parquet 的权威描述）；非规范键
+    # （= 别人加的审计证据）从旧 `_meta` 原样继承 —— 本次没写它就保留旧值。
+    _old = _meta_doc(dataset, freq, day, root)
+    if isinstance(_old, dict):
+        for k, v in _old.items():
+            if k not in META_CANONICAL_KEYS:
+                meta.setdefault(k, v)
     atomic_write_json(meta_path(dataset, freq, day, root), meta)
     if rows_expected is not None and int(rows_expected) != int(n):
         err.append(f"{unit_key((dataset, freq, day))}：文件 {n} 行 ≠ 期望 {rows_expected} 行"
@@ -998,9 +1471,10 @@ def _write_unit_meta(dataset: str, freq: str, day: str, *, source_kind: str,
     return n, meta["sha256"]
 
 
-def _meta_doc(dataset: str, freq: str, day: str) -> dict | None:
+def _meta_doc(dataset: str, freq: str, day: str, root: Path | None = None) -> dict | None:
+    """读回 `_meta`（`root` 只给自检的临时根用；生产不传 ⇒ 与旧行为逐字节一致）。"""
     try:
-        doc = json.loads(meta_path(dataset, freq, day).read_text(encoding="utf-8"))
+        doc = json.loads(meta_path(dataset, freq, day, root).read_text(encoding="utf-8"))
         return doc if isinstance(doc, dict) else None
     except Exception:                                            # noqa: BLE001
         return None
@@ -1198,7 +1672,7 @@ def _export_month_partitioned(con, ds: str, fq: str, month: str, days: list[str]
     return out
 
 
-def _delivery_map(con) -> dict:
+def _delivery_map(con, *, _v2_reader=None) -> dict:
     """`{symbol: delivery_date | None}` —— 标的的**退市日**（`symbol_meta.delivery_date`）。
 
     🔴 2026-11-10（Lead 批 C · **零量裁剪的作用域修正**，第 2 版）：
@@ -1211,38 +1685,80 @@ def _delivery_map(con) -> dict:
     ⇒ 正确判据**逐日**：只有当**本次取数窗口的最后一天 ≥ 退市日**时才许裁
     （见 `_raw_group` 里 `_allow_trim` 的计算）。
 
-    ⚠️ **基线库 `symbol_meta` 没有 `status` / `delivery_date` 列**（实测 `BinderException`）
-    ⇒ **不能假设基线库有**，靠**在役 v2 库**兜住；读不到就是 `None` ⇒ 调用方按"不裁"处理
-    （fail-open 到保留：多留一根可查，少留一根不可恢复）。
+    🔴 2026-11-20（WAIT-20261117-09，lead 派单）：**fail-open → fail-closed**。
+    旧行为：基线库 `symbol_meta` 没有 `status` / `delivery_date` 列（实测 `BinderException`，
+    **预期**，这两列只在在役 v2 库里有）⇒ 退市日"未知" ⇒ 打印一句"保留零量尾（fail-open）"
+    然后**照写**。问题是：**"某个标的没登记退市日"与"两个来源都读不到"是两件事**，
+    旧代码把它们混成同一个 `None` ⇒ 环境真坏时（v2 库也挂）整个裁剪判据静默失效，
+    只留一行日志，写盘照旧。
+    现在：
+      · **两个来源都读不到 ⇒ 抛 `CS.CryptoSourceError`（调用方拒写、rc=1）**，
+        不许"多留几根"糊过去 —— 留多少不可是猜的，C3 的洞计数与 `zero_tail_kept`
+        审计口径都建在这个判定上；
+      · 单来源读不到（基线库没这两列 = 正常）⇒ 打一行"换下一个来源"的**信息**，不叫 fail-open；
+      · 来源读到了但**该标的 `delivery_date IS NULL`**（未登记退市 / 仍在存续）⇒ 照旧不裁
+        （这不是环境坏，是"没退市"，裁了才是错）。
+    返回 `{symbol: delivery_date|None}`；来源清单与可读性写进日志（口径可见）。
     """
     out: dict = {}
+    srcs: list[str] = []
 
-    def _load(c, tag: str) -> None:
+    def _merge(rows, tag: str) -> None:
+        n = 0
+        for sym, dd in rows or []:
+            if sym not in out or dd is not None:
+                out[sym] = dd
+            n += 1
+        if n:
+            srcs.append(f"{tag} {n} 只")
+
+    def _read_con(c, tag: str):
         try:
-            for sym, dd in c.execute(
-                    "SELECT symbol, try_cast(delivery_date AS TIMESTAMP) FROM symbol_meta"
-            ).fetchall():
-                if sym not in out or dd is not None:
-                    out[sym] = dd
+            return c.execute(
+                "SELECT symbol, try_cast(delivery_date AS TIMESTAMP) FROM symbol_meta"
+            ).fetchall()
         except Exception as e:                                   # noqa: BLE001
-            log(f"  ⚠️ 读 {tag} symbol_meta 失败（{type(e).__name__}）"
-                f"⇒ 退市日未知 ⇒ **保留**零量尾（fail-open）")
+            # 基线库没这两列是**预期**（B10 只给 v2 库加了列）⇒ 信息级，不叫 fail-open。
+            log(f"  · {tag} 的 symbol_meta 读不到 delivery_date（{type(e).__name__}）"
+                f"⇒ 换下一个来源")
+            return None
 
-    _load(con, "基线库")          # ⚠️ 基线库多半没这两列（BinderException），正常
-    try:
-        import duckdb as _duck
-        from lakedb import lake_attach as _la
-        _c2 = _duck.connect()
-        _c2.execute("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false")
-        _c2.execute("SET memory_limit='2GB'")
-        _c2.execute("SET threads=2")
+    _merge(_read_con(con, "基线库"), "基线库")
+    if _v2_reader is not None:                                  # 自检注入点（离线负例用）
         try:
-            _la(_c2, "crypto", ro=True, use=True)
-            _load(_c2, "在役 v2 库")
-        finally:
-            _c2.close()
-    except Exception as e:                                       # noqa: BLE001
-        log(f"  ⚠️ 补读在役 v2 库失败（{type(e).__name__}）⇒ 退市日只用基线库")
+            _rows2 = _v2_reader()
+        except Exception as e:                                   # noqa: BLE001
+            log(f"  · 在役 v2 库读不到 symbol_meta（{type(e).__name__}）⇒ 记来源失败")
+            _rows2 = None
+    else:
+        _rows2 = None
+        try:
+            import duckdb as _duck
+            from lakedb import lake_attach as _la
+            _c2 = _duck.connect()
+            _c2.execute("SET autoinstall_known_extensions=false; "
+                        "SET autoload_known_extensions=false")
+            _c2.execute("SET memory_limit='2GB'")
+            _c2.execute("SET threads=2")
+            try:
+                _la(_c2, "crypto", ro=True, use=True)
+                _rows2 = _c2.execute(
+                    "SELECT symbol, try_cast(delivery_date AS TIMESTAMP) FROM symbol_meta"
+                ).fetchall()
+            finally:
+                _c2.close()
+        except Exception as e:                                   # noqa: BLE001
+            log(f"  · 在役 v2 库读不到 symbol_meta（{type(e).__name__}: {str(e)[:80]}）"
+                f"⇒ 记来源失败")
+            _rows2 = None
+    _merge(_rows2, "在役 v2 库")
+    if not srcs:
+        raise CS.CryptoSourceError(
+            "退市日来源全部不可读：基线库与在役 v2 库的 symbol_meta 都取不到 "
+            "delivery_date ⇒ 零量尾该不该裁**无法判定** ⇒ **拒写**（fail-closed，"
+            "WAIT-20261117-09）。修法：确认 v2 lake 可挂载、symbol_meta 非空，再重跑")
+    log(f"  · 退市日来源：{' + '.join(srcs)}（共 {len(out)} 只；"
+        f"fail-closed：两个来源都读不到就拒写）")
     return out
 
 
@@ -1326,8 +1842,162 @@ def archive_raw_days(ds: str, *, days: set[str] | None = None) -> dict[str, list
     return {k: sorted(v) for k, v in sorted(out.items())}
 
 
+def _pq_rows(p: Path) -> int:
+    r"""**读 parquet 行数而不扫数据**（只看 footer 元数据）。
+
+    为什么不用 `SELECT count(*) FROM read_parquet(...)`：那会**真读一遍全表**（H13 记的"无界读"），
+    而这里要的只是"这个文件有多少行"（缩水守卫 / 写后核对 / 合并基数）。footer 里的
+    `num_rows` 是精确值（不是估算），且 DuckDB 落盘的文件必有它 ⇒ 语义等价、代价从 O(行数) 降到 O(1)。
+    """
+    import pyarrow.parquet as _pq
+    return int(_pq.ParquetFile(p).metadata.num_rows)
+
+
+# ---------------------------------------------------------------------------
+# 差异账本 `delta` 口径：必须含**派生 period**（DEF-20261120-10，2026-11-20）
+#
+# 事故形状（lead 跑干净的 `门禁 --only 加密` 抓到的，不是并发中间态）：
+#   `加密重建对拍` 红 3 个统计族 × 18 天 = 54 个"未解释日"，例：
+#     open_interest 2026-11-02 —— v2 162,872 行 == 事实层 162,872 行，
+#     台账 `delta` 却只有 12,528 ⇒ 判据判「台账与实测差 +162,872 矛盾」。
+#   数据没错（v2 与事实层逐值相等），错的是**台账的 `delta`**：`_add_conf()` 记的是
+#   `raw_rows - lake_rows`，而 `raw_rows` 只有 **REST 回放**那一遍的行数（统计族 = 1h），
+#   **派生出来的 5m 行**（`加密统计族派生.py` 写进同一天同张表）根本不在里面。
+#
+# 所以 `delta` 的口径改成：**事实层该日该单元（全部 period 合计）− 旧库该日**。
+#   · 事实层一个单元 = 一个 parquet 文件；统计族/`metrics_5m` 的**全部 period 都在同一个
+#     日文件里**（`period` 只是列），所以 footer 行数天然就是"全部 period 合计"；
+#     kline 则是**每档一个目录**，`fact_path(ds, fq, day)` 已带 freq ⇒ footer 也只数该档。
+#   · `raw_rows` / `lake_rows` **原样保留**（它们是"REST 拿到了多少 / 旧库有多少"的事实，
+#     判据 F5 还用 `lake_rows`/`raw_rows` 做差额归因算术，动它们等于改别的口径）。
+#   · 不知道为什么不能只改 `day_verdict()`：那会把"台账自相矛盾"这条硬判据放宽成
+#     "实测说了算"，等于**用数据给台账背书**（老板与 lead 都明确不许）。
+# ---------------------------------------------------------------------------
+_GAP_DELTA_KINDS: tuple[str, ...] = ("raw_only", "raw_fuller")
+
+
+def _fact_unit_rows(ds: str, fq: str, day: str, root: Path | None = None) -> int | None:
+    r"""该单元**事实层日档**的行数（全部 period 合计）；文件不存在 ⇒ `None`。
+
+    口径见上面那段注释：统计族与 `metrics_5m` 的多个 period 共用同一个日文件，
+    所以 footer 行数 = "全部 period 合计"；kline 按档分目录，`fact_path()` 已带 freq。
+    """
+    p = fact_path(ds, fq, day, root)
+    if not p.exists():
+        return None
+    return _pq_rows(p)
+
+
+def refresh_conflict_deltas(cdoc: dict, *, root: Path | None = None,
+                            kinds: tuple[str, ...] = _GAP_DELTA_KINDS) -> dict:
+    r"""把差异账本里 `raw_only` / `raw_fuller` 的 `delta` 重算成「事实层 − 旧库」。
+
+    只动这两类：它们是 `加密重建.py::day_verdict()` 里唯一会拿 `delta` 做**严格相等**的
+    kind（`raw_short` 走"行数本应相等"分支、`raw_half_shard` 不看 delta）。
+    `raw_rows`/`lake_rows`/`kind`/`detail` 一律不动；新写 `fact_rows` 与 `delta_basis` 留痕。
+
+    返回 `{checked, changed, skipped_no_fact, by_kind, samples}` —— `changed` 为 0 表示
+    台账已经是新口径（幂等，可反复跑）。
+    """
+    items = cdoc.get("items") or []
+    checked = changed = skipped = 0
+    by_kind: dict[str, int] = {}
+    samples: list[dict] = []
+    for it in items:
+        kind = str(it.get("kind") or "")
+        if kind not in kinds:
+            continue
+        checked += 1
+        ds = str(it.get("dataset") or "")
+        fq = str(it.get("freq") or "")
+        day = str(it.get("day") or "")[:10]
+        fact = _fact_unit_rows(ds, fq, day, root)
+        if fact is None:
+            # 事实层没有这个日档 ⇒ **不猜**（保持原 delta，交判据按原口径判红/判绿）
+            skipped += 1
+            continue
+        lake = it.get("lake_rows")
+        new_delta = int(fact) - int(lake or 0)
+        if it.get("delta") == new_delta and it.get("fact_rows") == int(fact):
+            continue
+        it["delta"] = new_delta
+        it["fact_rows"] = int(fact)
+        it["delta_basis"] = "fact_all_periods"
+        changed += 1
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        if len(samples) < 5:
+            samples.append({"dataset": ds, "freq": fq, "day": day, "kind": kind,
+                            "raw_rows": it.get("raw_rows"), "lake_rows": lake,
+                            "fact_rows": int(fact), "delta": new_delta})
+    return {"checked": checked, "changed": changed, "skipped_no_fact": skipped,
+            "by_kind": by_kind, "samples": samples}
+
+
+# ---------------------------------------------------------------------------
+# 「mark 不许被抹」合并守卫（2026-11-20，lead 派单，防丢数据 / 变严）
+#
+# 事故口径（dev-crypto-history 查 C10 时发现、lead 复核）：事实层窗口内 7,687 行
+# `funding.mark_price` 是 NULL/0，而**湖里同键是好值**（2020~2026 全有，2026 占 6,805）。
+# 根因是合并写「新值覆盖旧值」无差别地覆盖：归档月档解析出的行天生没有 mark（vision
+# `fundingRate` CSV 只有 3 列），`sync_funding_fact` 又拿不到 `markPriceKlines` ⇒ 这批行
+# 带 NaN 进来，把旧文件里本来有效的 mark 覆盖成 NaN；一旦再从事实层重塑湖，好值就永久没了
+# （重建不可逆）。
+#
+# 口径：**同键上，旧值有效（>0）而新值是 NULL/0 时保留旧值**，并记 `_meta.mark_kept_from_existing`。
+# 这不是"填值"：保留下来的每一个数都来自这份事实层自己上一版（有据可查、可逐键复算），
+# 新值有效时仍以新值为准（不让旧值赖着不走）。
+# ---------------------------------------------------------------------------
+_MARK_COL = "mark_price"
+
+
+def _mark_kept_sql(p: Path, keys: list[str]) -> str:
+    """统计「本批 mark 无效但旧值有效」的键数（只读该日档；`WHERE` 与 `read_parquet` 相邻便于 H13 识别）。"""
+    return (f"SELECT count(*) FROM _new n JOIN read_parquet('{p.as_posix()}') o "
+            f"ON {' AND '.join(f'n.{k} = o.{k}' for k in keys)} "
+            f"WHERE (n.{_MARK_COL} IS NULL OR n.{_MARK_COL} <= 0) AND o.{_MARK_COL} > 0")
+
+
+def _merge_sql_keep_mark(cols: list[str], keys: list[str], p: Path) -> str:
+    """旧文件 + 本批按 `key_cols` 归并，**同键 mark 只降级不抹**（新值无效时继承旧值）。
+
+    非 mark 列沿用 `_typed_cols_sql` 的同一套类型规则（只有 `_DOUBLE_COLS` 显式 CAST），
+    否则 `symbol`/`source` 这类字符串列会被误 CAST 成 DOUBLE。
+    """
+    sel = ", ".join(
+        (f"CAST(CASE WHEN {_MARK_COL} IS NULL OR {_MARK_COL} <= 0 THEN _prev_mark "
+         f"ELSE CAST({_MARK_COL} AS DOUBLE) END AS DOUBLE) AS {_MARK_COL}")
+        if c == _MARK_COL else (f"CAST({c} AS DOUBLE) AS {c}" if c in _DOUBLE_COLS else c)
+        for c in cols)
+    return (f"WITH u AS ("
+            f"SELECT {', '.join(cols)}, 0 AS _pri FROM read_parquet('{p.as_posix()}') "
+            f"UNION ALL SELECT {', '.join(cols)}, 1 AS _pri FROM _new), "
+            f"k AS (SELECT {', '.join(cols)}, _pri, "
+            f"max(CASE WHEN _pri = 0 AND {_MARK_COL} > 0 THEN {_MARK_COL} END) "
+            f"OVER (PARTITION BY {', '.join(keys)}) AS _prev_mark FROM u) "
+            f"SELECT {sel} FROM k "
+            f"QUALIFY row_number() OVER (PARTITION BY {', '.join(keys)} "
+            f"ORDER BY _pri DESC) = 1 "
+            f"ORDER BY {', '.join(keys)}")
+
+
+def _replace_sql_keep_mark(cols: list[str], keys: list[str], p: Path) -> str:
+    """**整天重写**语义下也要「不抹 mark」：只输出 `_new` 的行（不复活旧键），
+    但同键 mark 无效时从旧文件继承有效值（`replace` 不许把行数变多 = 不许退化成合并）。"""
+    sel = ", ".join(
+        (f"CAST(CASE WHEN n.{_MARK_COL} IS NULL OR n.{_MARK_COL} <= 0 THEN o.{_MARK_COL} "
+         f"ELSE CAST(n.{_MARK_COL} AS DOUBLE) END AS DOUBLE) AS {_MARK_COL}")
+        if c == _MARK_COL else
+        (f"CAST(n.{c} AS DOUBLE) AS {c}" if c in _DOUBLE_COLS else f"n.{c}")
+        for c in cols)
+    _on = " AND ".join(f"n.{k} = o.{k}" for k in keys)
+    return (f"SELECT {sel} FROM _new n LEFT JOIN read_parquet('{p.as_posix()}') o "
+            f"ON {_on} ORDER BY {', '.join('n.' + k for k in keys)}")
+
+
 def archive_fact_upsert(ds: str, day: str, rows, *, replace: bool = False,
-                        source_detail: str = "", root: Path | None = None) -> dict:
+                        source_detail: str = "", root: Path | None = None,
+                        attest: dict | None = None,
+                        source_kind: str = "raw") -> dict:
     r"""把 `rows`（`DATASETS[ds]["cols"]` 形状）并入事实层该日 parquet + 写 `_meta.json`。
 
     `replace=True` ⇒ 整天用 `rows` 重写；否则与已有文件按 `key_cols` 合并（**新值覆盖旧值**）。
@@ -1336,6 +2006,17 @@ def archive_fact_upsert(ds: str, day: str, rows, *, replace: bool = False,
     🔴 **缩水守卫（fail-closed）**：写出来的行数 **< 已有文件行数** ⇒ **拒绝写**、保留旧文件、
     返回 `shrunk=True`。理由与 `--load-day` 的缩水护栏同源：事实层是"可重建"的凭证，
     允许它变小 = 允许静默丢数据（DEF-20261102-09 的反面：那次正是"事实层比库薄"）。
+
+    `attest`（2026-11-19 加，lead 批）：额外写进 `_meta` 的**数据出处事实**（如
+    `{"empty_cells": {列: 空单元格数}}`），不是判据、不改任何既有字段语义；不传 ⇒ `_meta`
+    与旧形态逐字节同构（历史单元没有这些键）。
+    ⚠️ 其中 `empty_cells` 是**本批**统计（last-write 语义，合并写会覆盖上一批的数）——
+    别拿它核"文件全量逐格 NULL"，详见 `_write_unit_meta` docstring 里的 41,472 vs 10,368 实例。
+
+    `source_kind`（2026-11-20 加）：缺省 `"raw"`（= 既有行为，所有调用点逐字节不变）。
+    只有"**修正既有单元的一列**、不改变它来源"的场景才显式传旧 kind（例：从湖恢复
+    `funding.mark_price` 的 7,687 行，其中若干天本来是 `lake_baseline` —— 若仍写死 `raw`
+    就是**篡改出处**）。允许值：`SOURCE_KINDS`。
     """
     import duckdb
     import pandas as pd
@@ -1353,20 +2034,34 @@ def archive_fact_upsert(ds: str, day: str, rows, *, replace: bool = False,
         con.execute("SET autoload_known_extensions=false")
         con.register("_new", df)
         n_before = 0
+        n_mark_kept = 0
         if p.is_file():
-            n_before = int(con.execute(
-                f"SELECT count(*) FROM read_parquet('{p.as_posix()}')").fetchone()[0])
+            n_before = _pq_rows(p)          # footer 行数（不扫数据；见 `_pq_rows` docstring）
+        if p.is_file() and _MARK_COL in cols:
+            n_mark_kept = int(con.execute(_mark_kept_sql(p, keys)).fetchone()[0])
         if p.is_file() and not replace:
-            src = (f"SELECT {', '.join(cols)} FROM ("
-                   f"SELECT {', '.join(cols)}, 0 AS _pri FROM read_parquet('{p.as_posix()}') "
-                   f"UNION ALL SELECT {', '.join(cols)}, 1 AS _pri FROM _new) "
-                   f"QUALIFY row_number() OVER (PARTITION BY {', '.join(keys)} "
-                   f"ORDER BY _pri DESC) = 1")
+            # 🔴 确定性输出（2026-11-19，lead 批「变严」）：`QUALIFY … row_number()` 之后**必须**
+            #    按 `key_cols` 排序再落盘 —— 否则输出行序随执行计划/线程数变，同一天连跑两次
+            #    `_meta.rows` 与内容逐值一致、**文件字节与 sha256 却变了**（dev-crypto-rebuild 实测
+            #    `long_short`/`taker_ratio`），"same input ⇒ same bytes" 不成立 ⇒ 快照/对拍全不可信。
+            # 2026-11-20：合并 SQL 换成带「mark 只降级不抹」的版本（见 `_merge_sql_keep_mark`）。
+            src = (_merge_sql_keep_mark(cols, keys, p) if _MARK_COL in cols else
+                   (f"SELECT {_typed_cols_sql(cols)} FROM ("
+                    f"SELECT {', '.join(cols)}, 0 AS _pri FROM read_parquet('{p.as_posix()}') "
+                    f"UNION ALL SELECT {', '.join(cols)}, 1 AS _pri FROM _new) "
+                    f"QUALIFY row_number() OVER (PARTITION BY {', '.join(keys)} "
+                    f"ORDER BY _pri DESC) = 1 "
+                    f"ORDER BY {', '.join(keys)}"))
         else:
-            src = f"SELECT {', '.join(cols)} FROM _new"
+            # 整天 `replace` 也按同一键序落盘（同一批 rows ⇒ 与行序无关的稳定字节）；
+            # 有 mark 列时用「LEFT JOIN 只补 mark」的版本：**不复活旧键**（行数仍由本批决定），
+            # 否则 `replace=True` 会静默退化成合并（叠加层"证伪即删行"就失效了）。
+            if _MARK_COL in cols and p.is_file():
+                src = _replace_sql_keep_mark(cols, keys, p)
+            else:
+                src = f"SELECT {_typed_cols_sql(cols)} FROM _new ORDER BY {', '.join(keys)}"
         con.execute(f"COPY ({src}) TO '{tmp.as_posix()}' (FORMAT PARQUET)")
-        n_after = int(con.execute(
-            f"SELECT count(*) FROM read_parquet('{tmp.as_posix()}')").fetchone()[0])
+        n_after = _pq_rows(tmp)             # 写后核对：footer 行数（不重读数据）
         if n_after < n_before:
             try:
                 tmp.unlink()
@@ -1380,12 +2075,19 @@ def archive_fact_upsert(ds: str, day: str, rows, *, replace: bool = False,
         con.close()
     err: list[str] = []
     _p_meta_root = root
+    _att = dict(attest or {})
+    if n_mark_kept:
+        _att["mark_kept_from_existing"] = int(n_mark_kept)
     # `_write_unit_meta` 只用 `FACT_CRYPTO`；自检时把 root 传进去（`path` 用同一个 root）
+    if source_kind not in SOURCE_KINDS:                     # fail-closed：拼错不许静默降级成 raw
+        raise ValueError(f"archive_fact_upsert: source_kind={source_kind!r} 不在 {SOURCE_KINDS}")
     n, sha = _write_unit_meta(ds, "", day,
-                              source_kind="raw",
+                              source_kind=source_kind,
                               source_detail=source_detail or "raw:crypto 归档源（S3 zip）",
-                              rows_expected=None, err=err, root=_p_meta_root)
+                              rows_expected=None, err=err, root=_p_meta_root,
+                              attest=(_att or None))
     return {"rows": int(n), "rows_before": n_before, "sha256": sha,
+            "mark_kept_from_existing": int(n_mark_kept),
             "shrunk": False, "written": 1, "meta_errors": err}
 
 
@@ -1431,8 +2133,7 @@ def archive_fact_merge(ds: str, day: str, rows, *, source_detail: str = "",
         n_before = 0
         prev_kind = ""
         if p.is_file():
-            n_before = int(con.execute(
-                f"SELECT count(*) FROM read_parquet('{p.as_posix()}')").fetchone()[0])
+            n_before = _pq_rows(p)          # footer 行数（不扫数据；见 `_pq_rows` docstring）
             try:
                 prev_kind = str(json.loads(meta_path(ds, "", day, root).read_text(
                     encoding="utf-8")).get("source_kind") or "")
@@ -1440,20 +2141,28 @@ def archive_fact_merge(ds: str, day: str, rows, *, source_detail: str = "",
                 prev_kind = ""
         # 保留的旧行数 = 旧文件里**键不在本批**的行（本批键与之相同则被新值覆盖，不算保留）
         n_keep = 0
+        n_mark_kept = 0
         if p.is_file():
             cond = " AND ".join(f"n.{k} = o.{k}" for k in keys)
             n_keep = int(con.execute(
                 f"SELECT count(*) FROM read_parquet('{p.as_posix()}') o "
                 f"WHERE NOT EXISTS (SELECT 1 FROM _new n WHERE {cond})").fetchone()[0])
-        src = (f"SELECT {', '.join(cols)} FROM ("
-               f"SELECT {', '.join(cols)}, 0 AS _pri FROM read_parquet('{p.as_posix()}') "
-               f"UNION ALL SELECT {', '.join(cols)}, 1 AS _pri FROM _new) "
-               f"QUALIFY row_number() OVER (PARTITION BY {', '.join(keys)} "
-               f"ORDER BY _pri DESC) = 1") if p.is_file() else (
-               f"SELECT {', '.join(cols)} FROM _new")
+            if _MARK_COL in cols:
+                # 2026-11-20：归档月档解析出来的行天生没有 mark ⇒ 必须挡住"把好值抹成 NaN"
+                n_mark_kept = int(con.execute(_mark_kept_sql(p, keys)).fetchone()[0])
+        if p.is_file() and _MARK_COL in cols:
+            src = _merge_sql_keep_mark(cols, keys, p)
+        elif p.is_file():
+            src = (f"SELECT {_typed_cols_sql(cols)} FROM ("
+                   f"SELECT {', '.join(cols)}, 0 AS _pri FROM read_parquet('{p.as_posix()}') "
+                   f"UNION ALL SELECT {', '.join(cols)}, 1 AS _pri FROM _new) "
+                   f"QUALIFY row_number() OVER (PARTITION BY {', '.join(keys)} "
+                   f"ORDER BY _pri DESC) = 1 "
+                   f"ORDER BY {', '.join(keys)}")
+        else:
+            src = f"SELECT {_typed_cols_sql(cols)} FROM _new ORDER BY {', '.join(keys)}"
         con.execute(f"COPY ({src}) TO '{tmp.as_posix()}' (FORMAT PARQUET)")
-        n_after = int(con.execute(
-            f"SELECT count(*) FROM read_parquet('{tmp.as_posix()}')").fetchone()[0])
+        n_after = _pq_rows(tmp)             # 写后核对：footer 行数（不重读数据）
         if n_after < n_before:
             try:
                 tmp.unlink()
@@ -1477,9 +2186,12 @@ def archive_fact_merge(ds: str, day: str, rows, *, source_detail: str = "",
                               source_detail=detail,
                               rows_expected=n_after, err=err, root=root,
                               rows_baseline=(n_keep or None),
-                              rows_added=(n_added if n_keep else None))
+                              rows_added=(n_added if n_keep else None),
+                              attest=({"mark_kept_from_existing": int(n_mark_kept)}
+                                      if n_mark_kept else None))
     return {"rows": int(n), "rows_before": n_before, "rows_added": n_added,
             "rows_baseline": n_keep, "source_kind": kind, "sha256": sha,
+            "mark_kept_from_existing": int(n_mark_kept),
             "shrunk": False, "written": 1, "meta_errors": err}
 
 
@@ -1488,18 +2200,20 @@ def materialize_archive_day(ds: str, day: str, files: list[Path], E) -> dict:
     d = date.fromisoformat(day)
     rows: list[tuple] = []
     failed: list[str] = []
+    st: dict = {}
     for path in files:
         ident = path.name[:-3] if path.name.endswith(".gz") else path.name
         if not ident.endswith(ARCHIVE_IDENT_SUFFIX):
             continue
-        sym = ident[: -len(ARCHIVE_IDENT_SUFFIX)]
+        # ident 里是**落盘 token**（CJK 标的会 percent-encode，2026-11-19 起）⇒ 还原成符号
+        sym = E.symbol_from_token(ident[: -len(ARCHIVE_IDENT_SUFFIX)])
         try:
             payload = RAWLAYER.read("crypto", day, ident)
             if payload is None:
                 failed.append(f"{sym}: 原始层读不到 {ident}")
                 continue
             _name, text = E.read_zip_csv(payload, expect_name=E.metrics_csv_name(sym, d))
-            rs, _dup = E.parse_metrics_csv(text, symbol=sym, day=d)
+            rs, _dup = E.parse_metrics_csv(text, symbol=sym, day=d, stats=st)
         except Exception as ex:                                  # noqa: BLE001
             failed.append(f"{sym}: {type(ex).__name__}: {str(ex)[:120]}")
             continue
@@ -1508,14 +2222,421 @@ def materialize_archive_day(ds: str, day: str, files: list[Path], E) -> dict:
         return {"day": day, "files": len(files), "rows": 0, "symbols": 0,
                 "unit": False, "failed": failed[:5], "n_failed": len(failed)}
     n_ok = len(files) - len(failed)
+    _ec = dict(st.get("empty_cells") or {})
+    _n_ec = sum(int(v) for v in _ec.values())
+    _det = (f"raw:crypto 归档源 S3 zip（{n_ok}/{len(files)} 份 `<SYM>.metrics.gz`；"
+            f"解析复用 `加密归档源`，唯 一份清洗）")
+    if _n_ec:
+        _det += f"｜源侧空值 {_n_ec} 格（列明细见 empty_cells；**不填充**，如实记 NULL）"
     out = archive_fact_upsert(
         ds, day, rows, replace=True,
-        source_detail=(f"raw:crypto 归档源 S3 zip（{n_ok}/{len(files)} 份 `<SYM>.metrics.gz`；"
-                       f"解析复用 `加密归档源`，唯 一份清洗）"))
+        source_detail=_det, attest=({"empty_cells": _ec} if _n_ec else None))
     out.update({"day": day, "files": len(files), "symbols": n_ok,
                 "unit": bool(out.get("written")), "failed": failed[:5],
                 "n_failed": len(failed)})
     return out
+
+
+# ------------------------------------------------ funding 归档叠加层（2026-11-18，P2）
+
+def classify_archive_ident(ident: str) -> str | None:
+    """归档**叠加层** ident → 数据集名；只认 `<SYM>.fundingRate`（其余 `None`）。
+
+    为什么不并进 `classify_ident()`：那个函数的返回值是**REST 单元**识别符，`raw_plan`
+    按它算期望集合与覆盖窗口 —— 把月档塞进去会让同一标的出现两个"单元"（同形坑：
+    `_dedupe_idents()` 里 kline 的 3 种归档形态把 `served/planned` 分母放大 3 倍）。
+    这里只回答"这个原始层 ident 归哪个数据集"，由叠加层入口单独消费。
+    """
+    suf = ARCHIVE_OVERLAY_SUFFIX
+    if not ident.endswith(suf):
+        return None
+    sym = ident[: -len(suf)]
+    if not sym or "." in sym:
+        return None
+    return "funding" if "funding" in ARCHIVE_OVERLAY_DATASETS else None
+
+
+def archive_overlay_months() -> dict[str, dict[str, Path]]:
+    """原始层 `*.fundingRate` → `{month: {ident_prefix: 载荷路径}}`。
+
+    落层日固定为**月首**（`加密事实层` 的调用方 `加密归档源.land_funding_month` →
+    `_raw_write(f"{month:%Y-%m}-01", symbol_ident(sym, "fundingRate"), …)`）
+    ⇒ 目录名前 7 位就是月份，不需要猜。年份块 `*.funding`（REST 深拉）不是归档，天然不匹配。
+
+    ⚠️ 这里的 key 是 **ident 前缀**，CJK 名符号是 percent-encoded 的 token（如
+    `%E5%B8%81…USDT`），ASCII 符号与旧形态逐字节相同；消费方用
+    `加密归档源.symbol_from_token()` 还原成符号（`materialize_funding_overlay_month` 已如此做）。
+    """
+    out: dict[str, dict[str, Path]] = {}
+    for day, ident, path in RAWLAYER.iter_stored("crypto"):
+        if classify_archive_ident(ident) is None:
+            continue
+        out.setdefault(day[:7], {})[ident[: -len(ARCHIVE_OVERLAY_SUFFIX)]] = path
+    return out
+
+
+def _mark(v):
+    """`mark_price` 归一：`None`/NaN → `None`（parquet null）；负值与 0 **原样保留**（不美化旧数据）。"""
+    if v is None:
+        return None
+    f = float(v)
+    return None if f != f else f                                   # NaN → None
+
+
+def funding_overlay_merge(old_rows, arch_rows, covered) -> tuple[list[tuple], dict]:
+    r"""**纯函数**（自检主对象）：按归档权威重写"该月有归档覆盖的符号"，其余原样保留。
+
+    `old_rows`  : 该日事实层既有行 `[(symbol, funding_time, funding_rate, mark_price, source)]`
+    `arch_rows` : 该日归档行 `{(symbol, funding_time): 行}`（行形同 `FUNDING_COLS`）
+    `covered`   : 该月**解析成功**的归档符号集合
+
+    返回 `(rows, stats)`；`rows` 按 `(symbol, funding_time)` 升序（= 事实层 `order_by`）。
+
+    口径（优先级 **归档 > REST > 基线**）：
+      · `symbol ∈ covered` 且该结算点在归档里 ⇒ 费率取归档；`mark_price` **只沿用同一
+        `(symbol, funding_time)` 上既有行的真实观测**（`mark > 0`）。归档没有这个字段 ⇒
+        不外推、不取相邻值、不回填 `0.0`（`0.0` 会被 `funding_row_valid` 判非法，
+        而 NULL 是"源侧没有该字段"的诚实表达）。`source` 记归档出处 `binance-vision`。
+      · `symbol ∈ covered` 但该结算点归档里没有 ⇒ **丢弃**（不可证行）。`stats["dropped"]`。
+        这是 2025/2026 那批"REST 短窗回放 + 旧管线填充"的出口。
+      · `symbol ∉ covered` ⇒ 原行原样保留（该符号该月没有归档，无从证伪）⇒
+        `stats["retained"]`，此时 `_meta.source_kind` 由调用方降级为 `lake_baseline`。
+    """
+    stats = {"retained": 0, "dropped": 0, "added": 0, "rate_from_archive": 0,
+             "rate_changed": 0, "mark_kept": 0, "mark_null": 0}
+    seen: set = set()
+    out: list[tuple] = []
+    for r in old_rows:
+        sym, ts, rate, mark, src = str(r[0]), r[1], float(r[2]), _mark(r[3]), str(r[4])
+        seen.add((sym, ts))
+        if sym not in covered:
+            out.append((sym, ts, rate, mark, src))
+            stats["retained"] += 1
+            continue
+        a = arch_rows.get((sym, ts))
+        if a is None:
+            stats["dropped"] += 1
+            continue
+        keep = mark if (mark is not None and mark > 0) else None
+        stats["mark_kept" if keep is not None else "mark_null"] += 1
+        if abs(float(a[2]) - rate) > 1e-12:
+            stats["rate_changed"] += 1
+        out.append((sym, ts, float(a[2]), keep, str(a[4])))
+        stats["rate_from_archive"] += 1
+    for key, a in arch_rows.items():
+        if key in seen:
+            continue
+        if str(a[0]) not in covered:      # fail-closed：不在 covered 里的归档行一律不写
+            continue                      # （正常调用方不会给出这种行；给了也不许静默落库）
+        out.append((str(a[0]), a[1], float(a[2]), None, str(a[4])))
+        stats["added"] += 1
+        stats["mark_null"] += 1
+    out.sort(key=lambda r: (r[0], r[1]))
+    return out, stats
+
+
+def _funding_canon(rows) -> list[tuple]:
+    """把行集归一成可比较的规范形（排序 + NaN→None + 数值统一），判定"写不写"。"""
+    return sorted(((str(r[0]), r[1], float(r[2]), _mark(r[3]), str(r[4])) for r in rows),
+                  key=lambda x: (x[0], x[1]))
+
+
+def archive_fact_overlay(ds: str, day: str, rows, *, source_detail: str,
+                        retained: int = 0, allow_shrink: bool = False,
+                        root: Path | None = None,
+                        attest: dict | None = None,
+                        stats: dict | None = None) -> dict:
+    """`replace=True` 写一天，但**允许有依据的缩水**（归档权威覆盖后不可证的行被清掉）。
+
+    与 `archive_fact_upsert` 的差别只有两点，都为了同一件事（**不许静默变小、也不许假绿**）：
+      1. `allow_shrink=True` 时缩水**不拒写**，但调用方必须给出理由（`source_detail`）且把
+         缩水行数结构化落进返回的 `rows_dropped`（判据/报告都读得到）；
+      2. `source_kind` 按「保留的非 raw 行有没有」推导（与 `archive_fact_merge` 同源）：
+         `retained > 0` 且旧单元不是 raw ⇒ `lake_baseline`（`rebuildable=false`），否则 `raw`。
+
+    🔴 2026-11-18（P2/P3，老板批的 F5 分支 1.5）：`stats` = 合并器（`funding_overlay_merge`）
+    给出的**精确**分类计数 `{retained, added, dropped}`。传了就用它写 attestation，**不用**
+    "写前写后行数差"冒充丢弃数（那是净值，`added>0` 时会把丢弃行数算少 —— 判据的闭式算术
+    会因此假绿）。四个结构化数一起满足恒等式：
+        `n_before == retained + replaced + dropped`、`n_after == retained + replaced + added`
+    ⇒ 判据只需核 `n_after == n_before − dropped + added` 与 `retained` 自洽。
+    """
+    import duckdb
+    import pandas as pd
+    cols = list(DATASETS[ds]["cols"])
+    keys = DATASETS[ds]["key_cols"]           # 确定性排序用（同 `archive_fact_upsert`）
+    p = fact_path(ds, "", day, root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.parent / (p.name + ".tmp")
+    rows_l = list(rows)
+    df = pd.DataFrame(rows_l, columns=cols)
+    n_before, prev_kind = 0, ""
+    n_null_before = 0
+    has_mark = "mark_price" in cols
+    con = duckdb.connect()
+    try:
+        con.execute("SET threads=2")
+        con.execute("SET memory_limit='1GB'")
+        con.execute("SET autoinstall_known_extensions=false")
+        con.execute("SET autoload_known_extensions=false")
+        con.register("_new", df)
+        if p.is_file():
+            n_before = int(con.execute(
+                f"SELECT count(*) FROM read_parquet('{p.as_posix()}')").fetchone()[0])
+            if has_mark:
+                n_null_before = int(con.execute(
+                    f"SELECT count(*) FROM read_parquet('{p.as_posix()}') "
+                    f"WHERE mark_price IS NULL").fetchone()[0])
+            try:
+                prev_kind = str(json.loads(meta_path(ds, "", day, root).read_text(
+                    encoding="utf-8")).get("source_kind") or "")
+            except Exception:                                    # noqa: BLE001
+                prev_kind = ""
+        # 同上：整天 replace 也按键序落盘（同输入 ⇒ 同字节，见 `archive_fact_upsert` 的注释）
+        con.execute(f"COPY (SELECT {_typed_cols_sql(cols)} FROM _new "
+                    f"ORDER BY {', '.join(keys)}) TO '{tmp.as_posix()}' "
+                    f"(FORMAT PARQUET)")
+        n_after = _pq_rows(tmp)             # 写后核对：footer 行数（不重读数据）
+        if n_after < n_before and not allow_shrink:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            log(f"    ⚠️ {ds}/{day} 拒绝写：物化后 {n_after:,} 行 < 已有 {n_before:,} 行"
+                f"（缩水守卫；保留旧文件）")
+            return {"day": day, "rows": n_before, "rows_new": n_after,
+                    "shrunk": True, "written": 0}
+        os.replace(tmp, p)
+    finally:
+        con.close()
+    kind = "raw" if (prev_kind == "raw" or retained <= 0) else "lake_baseline"
+    err: list[str] = []
+    # 数据出处 attestation（lead 2026-11-18 批）：改前/改后行数、丢弃数、mark 为 NULL 的前后行数。
+    # 调用方另可传 covered_symbols / archive_months_used（见 materialize_funding_overlay_month）。
+    n_null_after = 0
+    if has_mark:
+        mi = cols.index("mark_price")
+        n_null_after = sum(1 for r in rows_l if r[mi] is None)
+    # 精确的分类计数（合并器给的，不是净值）：retained = 未覆盖符号原样保留的行，
+    # added = 归档带来的**新**键，dropped = 覆盖符号里归档没有的旧键（不可证 ⇒ 清掉）。
+    n_dropped_exact = int((stats or {}).get("dropped", max(0, n_before - n_after)))
+    n_added_exact = int((stats or {}).get("added", max(0, n_after - n_before)))
+    att = {"overlay_rows_before": n_before,
+           "overlay_rows_after": int(n_after),
+           "rows_dropped": n_dropped_exact,
+           "overlay_rows_retained": int(retained or 0),
+           "overlay_rows_added": n_added_exact,
+           "mark_price_null_before": n_null_before,
+           "mark_price_null_after": n_null_after}
+    for k, v in (attest or {}).items():
+        if v is not None:
+            att[str(k)] = v
+    # `rows_baseline` + `rows_added` 的语义 = 「保留旧行 + 本批新增」= 写后行数（与
+    # `archive_fact_merge` 同源，`加密事实层质检.f5_expected_rows` 的 ① 分支读这两个键）。
+    n, sha = _write_unit_meta(ds, "", day, source_kind=kind, source_detail=source_detail,
+                              rows_expected=None, err=err, root=root,
+                              rows_baseline=(retained or None),
+                              rows_added=((n_after - retained) if retained else None),
+                              attest=att)
+    return {"day": day, "rows": int(n), "rows_before": n_before, "rows_new": n_after,
+            "rows_dropped": n_dropped_exact, "rows_added": n_added_exact,
+            "retained": retained,
+            "mark_price_null_before": n_null_before, "mark_price_null_after": n_null_after,
+            "source_kind": kind, "sha256": sha, "written": 1, "shrunk": False}
+
+
+def materialize_funding_overlay_month(month: str, files: dict[str, Path], E, *,
+                                      want_days: set[str] | None = None,
+                                      force: bool = False) -> dict:
+    """把一个月的 funding 归档月档叠加进事实层（逐日按 `funding_overlay_merge` 重写）。
+
+    解析**一次**（同一 (符号,月) 一份载荷），按结算点所属 UTC 日分组再逐日落盘 —— 这样
+    2,626 个日档只解析 16k 份小载荷，不会"每天重解一遍全月"。
+    """
+    import duckdb
+    ds = "funding"
+    d0 = date.fromisoformat(f"{month}-01")
+    arch_by_day: dict[str, dict[tuple, tuple]] = {}
+    covered: set[str] = set()
+    failed: list[str] = []
+    for tok in sorted(files):
+        # `files` 的 key = ident 前缀（CJK 名符号是 percent-encoded token）⇒ 还原成符号再去解析
+        sym = E.symbol_from_token(tok) if hasattr(E, "symbol_from_token") else tok
+        ident = f"{tok}{ARCHIVE_OVERLAY_SUFFIX}"
+        try:
+            payload = RAWLAYER.read("crypto", f"{month}-01", ident)
+            if payload is None:
+                failed.append(f"{sym}: 原始层读不到 {ident}")
+                continue
+            _name, text = E.read_zip_csv(payload, expect_name=E.funding_csv_name(sym, d0))
+            rows, _dup, _ivs = E.parse_funding_csv(text, symbol=sym, month=d0)
+        except Exception as ex:                                  # noqa: BLE001
+            failed.append(f"{sym}: {type(ex).__name__}: {str(ex)[:120]}")
+            continue
+        covered.add(sym)
+        for r in rows:
+            arch_by_day.setdefault(r[1].date().isoformat(), {})[(str(r[0]), r[1])] = r
+    mdir = fact_path(ds, "", f"{month}-01").parent
+    old_by_day: dict[str, list[tuple]] = {p.stem: [] for p in sorted(mdir.glob("*.parquet"))} \
+        if mdir.is_dir() else {}
+    if old_by_day:
+        con = duckdb.connect()
+        try:
+            con.execute("SET threads=2")
+            con.execute("SET memory_limit='1GB'")
+            con.execute("SET autoinstall_known_extensions=false")
+            con.execute("SET autoload_known_extensions=false")
+            # 🔴 H13（2026-11-19 门禁「内存红线」域判红）：这里原来是无谓词整月读
+            #    （`read_parquet('<月目录>/*.parquet')` 一把 `fetch_df()`），
+            #    被门禁数成"新增的 1 处无界读"（11 > 基线 10）。
+            #    修法 = 加**月份谓词**（`funding_time ∈ [月初, 次月初)`）：语义完全等价
+            #    （月目录里本来只有这个月的日档），但 DuckDB 能走 zonemap 跳过不匹配的
+            #    row group，且读的时候**只取需要的列**（仍流式，不 CAST/不窗口）。
+            _m0, _m1 = month_bounds(month)
+            df = con.execute(
+                "SELECT symbol, funding_time, funding_rate, mark_price, source "
+                f"FROM read_parquet('{(mdir / '*.parquet').as_posix()}') "
+                f"WHERE funding_time >= TIMESTAMP '{_m0}' "
+                f"  AND funding_time < TIMESTAMP '{_m1}'").fetch_df()
+        finally:
+            con.close()
+        for rec in df.itertuples(index=False):
+            ts = rec.funding_time.to_pydatetime() if hasattr(rec.funding_time, "to_pydatetime") \
+                else rec.funding_time
+            old_by_day.setdefault(ts.date().isoformat(), []).append(
+                (str(rec.symbol), ts, float(rec.funding_rate), rec.mark_price, str(rec.source)))
+    stats = {"month": month, "symbols": len(covered), "n_failed": len(failed),
+             "failed": failed[:5], "days": 0, "written": 0, "unchanged": 0,
+             "skipped_done": 0, "would_empty": [], "rows": 0, "rows_before": 0,
+             "rows_dropped": 0, "added": 0, "retained": 0, "rate_changed": 0,
+             "mark_null": 0, "mark_kept": 0, "mark_null_before": 0, "mark_null_after": 0}
+    for day in sorted(set(old_by_day) | set(arch_by_day)):
+        if want_days is not None and day not in want_days:
+            continue
+        old = old_by_day.get(day) or []
+        arch = arch_by_day.get(day) or {}
+        if not old and not arch:
+            continue
+        doc = _meta_doc(ds, "", day) or {}
+        if not force and "归档叠加层" in str(doc.get("source_detail") or ""):
+            stats["skipped_done"] += 1
+            continue
+        rows, st = funding_overlay_merge(old, arch, covered)
+        stats["days"] += 1
+        stats["added"] += st["added"]
+        stats["retained"] += st["retained"]
+        stats["rate_changed"] += st["rate_changed"]
+        stats["mark_null"] += st["mark_null"]
+        stats["mark_kept"] += st["mark_kept"]
+        if not rows:
+            stats["would_empty"].append(day)          # 全被证伪 ⇒ 不落空文件，留给人工复核
+            continue
+        if _funding_canon(rows) == _funding_canon(old):
+            stats["unchanged"] += 1
+            continue
+        detail = (f"raw:crypto 归档叠加层（vision 月档 `{sym}.fundingRate` 类载荷；{month} "
+                  f"覆盖 {len(covered)} 只）｜费率取归档；未覆盖符号原样保留 "
+                  f"{st['retained']:,} 行；归档无 mark_price 字段 ⇒ 无既有观测即 NULL"
+                  f"（本次新增 {st['added']:,} 行、丢弃不可证 {st['dropped']:,} 行"
+                  f"、费率与旧值不同 {st['rate_changed']:,} 行）")
+        out = archive_fact_overlay(ds, day, rows, source_detail=detail,
+                                  retained=st["retained"], allow_shrink=True,
+                                  attest={"covered_symbols": len(covered),
+                                          "archive_months_used": 1},
+                                  stats=st)
+        if out.get("written"):
+            stats["written"] += 1
+            stats["rows"] += out["rows"]
+            stats["rows_before"] += out["rows_before"]
+            stats["rows_dropped"] += out["rows_dropped"]
+            stats["mark_null_before"] += out.get("mark_price_null_before") or 0
+            stats["mark_null_after"] += out.get("mark_price_null_after") or 0
+        elif out.get("shrunk"):
+            stats.setdefault("refused", []).append(day)
+    return stats
+
+
+def overlay_funding_archive(opts: dict, prog: dict, res: dict) -> None:
+    """`--from-raw` 的 **funding 归档叠加层**入口（P2）：把原始层月档当权威重写受影响的日子。
+
+    只在 `--datasets` 命中 `ARCHIVE_OVERLAY_DATASETS` 时跑；`--dry-run` 只打印计划。
+    幂等：`_meta.source_detail` 已带「归档叠加层」的日默认跳过（`--force` / `--date` 重做）。
+    """
+    ds_filter = opts.get("datasets") or DATASET_ORDER
+    if not any(d in ds_filter for d in ARCHIVE_OVERLAY_DATASETS):
+        return
+    months = archive_overlay_months()
+    want = opts.get("days")
+    if want is not None:
+        months = {m: v for m, v in months.items() if any(str(d)[:7] == m for d in want)}
+    if not months:
+        log("  funding 归档叠加层：原始层没有 `*.fundingRate` 月档 ⇒ 跳过（该通道无数据）")
+        return
+    E = _archive_engine()
+    force = bool(opts.get("force")) or want is not None
+    log(f"  ▶ funding 归档叠加层：{len(months)} 个月 / "
+        f"{sum(len(v) for v in months.values()):,} 份符号月档"
+        f"（{min(months)}..{max(months)}）"
+        + (f"，只做 {len(want)} 天" if want else ""))
+    agg = {"months": 0, "days": 0, "written": 0, "rows": 0, "rows_before": 0,
+           "rows_dropped": 0, "unchanged": 0, "skipped_done": 0, "symbols": 0,
+           "n_failed": 0, "would_empty": [], "failed": []}
+    for month in sorted(months):
+        if opts.get("dry_run"):
+            log(f"    [dry-run] {month}：{len(months[month])} 只符号")
+            continue
+        st = materialize_funding_overlay_month(month, months[month], E,
+                                               want_days=set(want) if want else None,
+                                               force=force)
+        agg["months"] += 1
+        for k in ("days", "written", "rows", "rows_before", "rows_dropped",
+                  "unchanged", "skipped_done", "mark_null", "mark_kept", "rate_changed"):
+            agg[k] = agg.get(k, 0) + int(st.get(k) or 0)
+        agg["symbols"] = max(agg["symbols"], int(st.get("symbols") or 0))
+        agg["n_failed"] += int(st.get("n_failed") or 0)
+        agg["would_empty"].extend(st.get("would_empty") or [])
+        agg["failed"].extend(f"{month}/{x}" for x in (st.get("failed") or []))
+        log(f"    {month}：符号 {st['symbols']}｜日 {st['days']}｜写 {st['written']}"
+            f"｜未变 {st['unchanged']}｜已做跳过 {st['skipped_done']}"
+            f"｜行 {st['rows_before']:,}→{st['rows']:,}（丢 {st['rows_dropped']:,}）"
+            f"｜费率改 {st['rate_changed']}｜解析失败 {st['n_failed']}")
+        if st.get("would_empty"):
+            log(f"      ⚠️ {len(st['would_empty'])} 天全被证伪（不落空文件、待人工复核）："
+                f"{st['would_empty'][:5]}")
+        prog.setdefault("overlay", {})[month] = {
+            "days": st["days"], "written": st["written"], "rows": st["rows"], "at": _now()}
+        save_progress(prog)
+    res["overlay"] = agg
+    if not opts.get("dry_run"):
+        res["units"] += agg["written"]
+        res["rows"] += agg["rows"]
+    log(f"  funding 归档叠加层完成：{agg['months']} 月 / {agg['written']} 天写入 / "
+        f"{agg['rows']:,} 行（丢弃不可证 {agg['rows_dropped']:,} 行）")
+
+
+def split_requested_days(want, *, rest_have, rest_requested: bool,
+                         arch_have, arch_requested: bool) -> dict:
+    """把「请求了但这天原始层没东西」按**数据源类型**分桶（2026-11-19，lead 派单）。
+
+    为什么必须分桶（假红 rc 的真因）：批量口 `--dates-file` 的 323 天 metrics 重放**只点归档源
+    数据集**（`metrics_5m`），它走 `_arch` 路径、**不进 REST 链的 `groups`**。旧实现拿
+    「请求集合 − groups 里出现的日期」算 `days_missing_raw` ⇒ 10 天全被记成"缺原始层"
+    ⇒ `ok=False` ⇒ rc=1，而数据其实全写进去了（实测 `2022-08-01.parquet` 284,626 B、`units 10`）。
+    ⇒ `days_missing_raw` 只在**本次真的请求了 REST 链数据集**时才有意义。
+
+    反向控制（不许两头都不管）：请求了归档源数据集、而某天**原始层连归档字节都没有**时，
+    记进新桶 `days_missing_archive_raw`（并由调用方点名进 `failed` ⇒ rc=1）：
+    没有字节就绝对产不出这一天的值，静默跳过等于悄悄降低覆盖率。
+
+    参数都是集合/布尔、无 I/O ⇒ 可直接自检。
+    """
+    if not want:
+        return {"days_missing_raw": [], "days_missing_archive_raw": []}
+    w = set(want)
+    return {
+        "days_missing_raw": sorted(w - set(rest_have)) if rest_requested else [],
+        "days_missing_archive_raw": sorted(w - set(arch_have)) if arch_requested else [],
+    }
 
 
 def from_raw_archive(opts: dict, prog: dict, res: dict) -> None:
@@ -1534,6 +2655,50 @@ def from_raw_archive(opts: dict, prog: dict, res: dict) -> None:
     want = opts.get("days")
     for ds in ds_list:
         days = archive_raw_days(ds, days=want)
+        # 2026-11-19（假红 rc 修复）：请求点名了、但**原始层没有归档字节**的天 ⇒ 新桶 + 点名进 failed。
+        _miss_arch = split_requested_days(
+            want, rest_have=(), rest_requested=False,
+            arch_have=days, arch_requested=True)["days_missing_archive_raw"]
+        if _miss_arch:
+            # 🔴 DEF-20261120-09 + 2026-11-23（C13）：**源侧未发布（404）≠ 真失败**，
+            #    且**源侧已发布、但我们自己的归档相位还没到取数窗口（tail_lag=2）≠ 真失败**
+            #    （后者由 --pending-catchup 用 `--tail-lag 0` 单日补齐）。
+            #    ⇒ 只有"已过窗口仍 200"与"探不通"进 failed（b1 rc 由真失败决定）。
+            _cl = classify_archive_missing(_miss_arch)
+            _pend404 = [d for d, _ in _cl["pending"]]
+            _pend_late = [d for d, _ in _cl.get("late") or []]
+            _pend_real = _cl["real"]
+            if _pend404 or _pend_late:
+                _pend = pending_load()
+                for d in _pend404:
+                    pending_upsert(_pend, d, probe="404", source="b1",
+                                   note=f"{ds} 归档未发布（原始层无字节）")
+                for d in _pend_late:
+                    pending_upsert(
+                        _pend, d, probe="200", source="b1",
+                        note=f"{ds} 源侧已发布，但归档相位（tail_lag={ARCHIVE_DUE_LAG_DAYS}）"
+                             f"还没到取数窗口 ⇒ 由 --pending-catchup 单日补齐")
+                pending_save(_pend)
+                res.setdefault("pending_days", []).extend(_pend404 + _pend_late)
+                res["pending_units"] = (int(res.get("pending_units") or 0)
+                                        + len(_pend404) + len(_pend_late))
+                if _pend404:
+                    log(f"  ⏳ metrics 待补 {len(_pend404)} 天（源侧未发布，**不计关键失败**；"
+                        f"已入台账 {PENDING_LEDGER.name}）：{', '.join(_pend404)}")
+                if _pend_late:
+                    log(f"  ⏳ metrics 待补 {len(_pend_late)} 天（源侧**已发布**，但归档相位 "
+                        f"tail_lag={ARCHIVE_DUE_LAG_DAYS} 还没到取数窗口 ⇒ 由单日补齐链接；"
+                        f"**不计关键失败**；已入台账 {PENDING_LEDGER.name}）：{', '.join(_pend_late)}")
+            if _pend_real:
+                res.setdefault("days_missing_archive_raw", []).extend(
+                    d for d, _ in _pend_real)
+                res["failed"].extend(
+                    f"{ds}/{d}：原始层没有归档字节（探测={_pr}）⇒ 该日无法物化"
+                    for d, _pr in _pend_real)
+                log(f"  ⚠ 归档源 {ds}：请求里 {len(_pend_real)} 天原始层没有归档字节"
+                    f"且源侧不是 404（点名进 failed ⇒ rc=1；其余日照做）：")
+                for d, _pr in _pend_real[:20]:
+                    log(f"    缺归档字节：{d}（探测={_pr}）")
         if not days:
             log(f"  归档源 {ds}：原始层没有可物化的日"
                 + (f"（过滤 {len(want)} 天）" if want else "") + " ⇒ 跳过")
@@ -1582,7 +2747,13 @@ def from_raw(con, opts: dict, prog: dict, hb: Heartbeat | None,
     """
     E = _raw_engine()
     period = E.STATS_PERIOD
-    http = CS.RawReplayClient(domain="crypto", log=log)
+    # 🔴 `forward_days=CS.REPLAY_FORWARD_DAYS`（2026-11-18，DEF-20261118-06）：**显式 opt-in**。
+    #    本层按"数据日"逐日回放，而补跑的宽段分片可能落在**更晚**的日目录（实测数据日
+    #    10-13、落层 10-18）⇒ 不放宽就会报假「分片已用完」（2026-10 实测 470 个 (标的,日)）。
+    #    `_cryptosrc` 的**缺省值是 0**（不放宽）：日更等别的调用方语义一字不变，
+    #    只有本层明确知道自己要吃"落层滞后"的分片。
+    http = CS.RawReplayClient(domain="crypto", log=log,
+                              forward_days=CS.REPLAY_FORWARD_DAYS)
     onboard = _onboard_map(con)
     delivery = _delivery_map(con)          # Lead 批 C：零量裁剪按**退市日**逐日判
     stage_con = connect_stage()          # 暂存表落**自己的**连接（旧库是只读挂载）
@@ -1597,7 +2768,8 @@ def from_raw(con, opts: dict, prog: dict, hb: Heartbeat | None,
     pd = plan_days(plan)
     res = {"units": 0, "rows": 0, "skipped": 0, "failed": [], "raw_only": 0,
            "raw_fuller": 0, "raw_short": 0, "windows": 0, "empty_units": 0,
-           "raw_unservable": {},
+           "raw_unservable": {}, "days_missing_raw": [],
+           "days_missing_archive_raw": [],
            "partial_days": sum(len(v["partial"]) for v in pd.values())}
     conflicts = load_conflicts()
     _purge_stale(conflicts, prog, pd)
@@ -1607,20 +2779,50 @@ def from_raw(con, opts: dict, prog: dict, hb: Heartbeat | None,
               if k[0] in ds_filter and (k[0] != "kline" or k[1] in fq_filter)]
     # 归档源数据集（metrics_5m）**不走 REST 链**（ident = `<SYM>.metrics`）⇒ 单独一条物化路径
     _arch = [d for d in ds_filter if d in ARCHIVE_DATASETS]
-    if not groups and not _arch:
+    # 归档**叠加层**（funding，P2）：REST 链之后按「归档 > REST > 基线」重写 ⇒ 单独一步
+    _ov = [d for d in ds_filter if d in ARCHIVE_OVERLAY_DATASETS]
+    if not groups and not _arch and not _ov:
         log("原始层没有符合筛选条件的可物化单元（REST 链 ident 与归档源数据集都没有）—— 无事可做")
         return res
-    if not groups:
+    if not groups and not _arch:
+        log("原始层没有符合筛选条件的 REST 链 ident（只有归档叠加层要落）")
+    elif not groups:
         log("原始层没有符合筛选条件的 REST 链 ident（只有归档源数据集要物化）")
     n_days = sum(len(v["raw"]) for _k, v in groups)
     log(f"原始层可重建区：{len(groups)} 组 / {n_days} 个 (日×档) 单元"
         f"（另有 partial 日 {res['partial_days']} 个不进期望集合）")
+    # 🔴 2026-11-19（批量口 `--dates-file`）：**某天原始层缺 ⇒ 点名跳过，不许整批失败、也不许静默**。
+    #    为何要点名：批量重放是"跑完没人逐日核对"的场景，静默少做几天=悄悄降低覆盖率；
+    #    为何不整批失败：300 天里缺 1 天就把剩下 299 天全废掉，代价与收益完全不成比例。
+    #    ⚠ 2026-11-19 修正（**假红 rc**）：只有"本次请求里真的有点 REST 链数据集"时才统计
+    #    `days_missing_raw`。只点归档源数据集（`metrics_5m`，走 `_arch`）时 `groups` 为空，
+    #    旧算法把 323 天全记成缺 ⇒ rc=1（而数据已落盘）。归档侧缺字节另走
+    #    `days_missing_archive_raw`（在 `from_raw_archive` 里点名 + 进 failed）。
+    _rest_ds = [d for d in ds_filter
+                if d not in ARCHIVE_DATASETS and d not in ARCHIVE_OVERLAY_DATASETS]
+    if want is not None:
+        _have = {d for _k, v in groups for d in v["raw"]}
+        _sp = split_requested_days(want, rest_have=_have, rest_requested=bool(_rest_ds),
+                                   arch_have=(), arch_requested=False)
+        _miss = _sp["days_missing_raw"]
+        res["days_missing_raw"] = _miss
+        if not _rest_ds:
+            log(f"  本次只请求归档源数据集（{', '.join(_arch) or '-'}）⇒ 不走 REST 链、"
+                f"不统计 days_missing_raw（{len(want)} 天由归档物化结果决定 rc）")
+        elif _miss:
+            log(f"⚠ 请求 {len(want)} 天里有 {len(_miss)} 天原始层没有可物化单元"
+                f"（点名跳过，不整批失败）：")
+            for d in _miss[:20]:
+                log(f"    缺原始层：{d}")
+            if len(_miss) > 20:
+                log(f"    …另有 {len(_miss) - 20} 天（见 --json 的 days_missing_raw）")
     if opts.get("dry_run"):
         for (ds, fq), v in groups:
             days = sorted(v["raw"])
             if days:
                 log(f"  [dry-run] {ds:14s} {fq or '-':4s} {len(days):5d} 天 "
                     f"{days[0]}..{days[-1]}｜idents {v['idents']}｜窗口 {v['windows']}")
+        overlay_funding_archive(opts, prog, res)       # dry-run 只打印计划，不写
         from_raw_archive(opts, prog, res)              # dry-run 只打印计划，不写
         return res
 
@@ -1664,6 +2866,9 @@ def from_raw(con, opts: dict, prog: dict, hb: Heartbeat | None,
     # 归档源数据集（metrics_5m）：REST 链跑完后再物化（两条路互不干扰，失败只影响自己的单元）
     if _arch:
         from_raw_archive(opts, prog, res)
+    # 归档**叠加层**（funding）：必须**最后**跑 —— 它代表"归档权威覆盖"，优先级高于 REST/基线
+    # （顺序错了就等于把归档刚证实的行又让 REST 覆盖回去，DEF-20261118-06 会原地复发）。
+    overlay_funding_archive(opts, prog, res)
     return res
 
 
@@ -1928,7 +3133,9 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                     #    `trim_trailing_zero_bars` 的"尾部"是**取数窗口**的尾部，不是标的生命的
                     #    尾部 ⇒ 存续期中间的零成交日（实测 AERGOUSDT 2025-03-28~04-15 共 19 天
                     #    `volume=0`）在"窗口恰以其结尾"时会被误裁 ⇒ 不落盘 ⇒ C3 报洞。
-                    #    判不出来 ⇒ False（fail-open 到保留：多留一根可查，少留一根不可恢复）。
+                    #    判不出来 ⇒ False（保留：多留一根可查，少留一根不可恢复）。
+                    #    注：`delivery` 本身**取不到就抛错拒写**了（`_delivery_map` 已 fail-closed，
+                    #    2026-11-20）；这里的 `None` 只表示"该标的未登记退市日/仍在存续"。
                     # 逐日判：**只有窗口最后一天 >= 退市日**才许裁（抽象层级在「日」上）
                     _dd = delivery.get(sym)
                     _win_last = datetime.fromisoformat(sorted(sel)[-1]).date()
@@ -1941,7 +3148,9 @@ def _raw_group(con, E, http, ds: str, fq: str, idents: dict, days: set[str],
                             if _wn:
                                 res.setdefault("zero_tail_kept", []).append(
                                     {"ident": ident, "would_trim": _wn,
-                                     "reason": "窗口尾未达退市日（或退市日未知）⇒ fail-open 保留零量尾"})
+                                     "reason": "窗口尾未达退市日（该标的未登记退市日 / 仍在存续）"
+                                               "⇒ 保留零量尾（可查性优先；两个来源都读不到时"
+                                               "已在 _delivery_map 拒写，不走本分支）"})
                                 log(f"    · 零量尾**保留**（窗口尾未达退市日）{ident}：本会裁 {_wn} 根 "
                                     f"⇒ 记 zero_tail_kept")
                         except Exception:                        # noqa: BLE001
@@ -2666,32 +3875,222 @@ def _raw_fetch(E, http, ds: str, fq: str, ident: str, sym: str, s, e,
 
 # ---------------------------------------------------------------- --plan / 期望清单
 
+#: 归档源 `metrics` 载荷的 ident 后缀（`<SYM>.metrics`，gz 内是 zip→csv）
+ARCHIVE_METRICS_SUFFIX = ".metrics"
+
+
+def archive_metrics_days(stamp: str = "") -> set[str]:
+    r"""原始层 `*.metrics` 载荷**实测覆盖**的日集合（口径自证，不读事实层）。
+
+    口径（与 `raw_plan` 的"覆盖窗口"同一把尺子）：
+      · 有 `cover`（`_cover_window` 认得出）⇒ 按 `[start, end]` 逐日展开；
+      · 没有 cover ⇒ 只认它所在的那个日目录（`day` 本身）。
+    🔴 为什么不能"有什么写什么"：本函数**不读事实层**，只读原始层载荷 + sidecar；
+    事实层多出一份没有载荷佐证的日子，仍然会是 F2b 的"清单外单元"。
+
+    `stamp` 给了就按 `原始层窗口清单` 的 stamp 做磁盘缓存（`_state\加密事实层_归档覆盖日.json`）。
+    """
+    cache = STATE_DIR / "加密事实层_归档覆盖日.json"
+    if stamp:
+        try:
+            _d = json.loads(cache.read_text(encoding="utf-8"))
+            if _d.get("schema") == 1 and _d.get("stamp") == stamp and isinstance(_d.get("days"), list):
+                return set(_d["days"])
+        except Exception:                                        # noqa: BLE001
+            pass
+    days: set[str] = set()
+    n_files = n_cover = 0
+    for day, ident, _p in RAWLAYER.iter_stored("crypto"):
+        if not ident.endswith(ARCHIVE_METRICS_SUFFIX):
+            continue
+        n_files += 1
+        meta = RAWLAYER.read_meta("crypto", day, ident) or {}
+        win = _cover_window(meta)
+        if not win:
+            days.add(str(day))
+            continue
+        try:
+            sd, ed = date.fromisoformat(str(win[0])), date.fromisoformat(str(win[1]))
+        except Exception:                                        # noqa: BLE001
+            days.add(str(day))
+            continue
+        if ed < sd:
+            days.add(str(day))
+            continue
+        n_cover += 1
+        _d = sd
+        while _d <= ed:
+            days.add(_d.isoformat())
+            _d += timedelta(days=1)
+    log(f"归档覆盖日：{n_files} 份 `*.metrics` 载荷（其中 {n_cover} 份带 cover 窗口）"
+        f" ⇒ {len(days)} 天")
+    if stamp:
+        atomic_write_json(cache, {"schema": 1, "stamp": stamp, "generated_at": _now(),
+                                  "files": n_files, "days": sorted(days)})
+    return days
+
+
+def _metrics_fact_days(root: Path | None = None) -> set[str]:
+    """事实层 `metrics_5m` 已有的日（`(dataset×freq×day)` 的 day 部分）。"""
+    base = fact_dir("metrics_5m", "", root)
+    out: set[str] = set()
+    if not base.is_dir():
+        return out
+    for p in base.rglob("*.parquet"):
+        out.add(p.stem)
+    return out
+
+
+def _period_fact_days(ds: str, period: str, root: Path | None = None) -> set[str]:
+    """事实层某表**含指定 period 行**的日（只读 parquet 的 `period` 一列）。
+
+    只给 `build_inventory` 判「统计族 5m 派生行的期望日」用：派生行只可能出现在
+    「metrics_5m 有档 ∧ 派生脚本已跑过该日」的日子上；两者缺一都不该有，也不该"要求有"。
+    """
+    import pyarrow.parquet as _pq
+
+    base = fact_dir(ds, "", root)
+    out: set[str] = set()
+    if not base.is_dir():
+        return out
+    for p in base.rglob("*.parquet"):
+        try:
+            col = _pq.read_table(p, columns=["period"]).column("period").to_pylist()
+        except Exception:                                        # noqa: BLE001
+            continue
+        if any(str(v) == period for v in col):
+            out.add(p.stem)
+    return out
+
+
+SOURCE_START = {"metrics_5m": "2020-09-01"}
+
+
+def _derive_start(ds: str, root: Path | None = None) -> str:
+    """统计族 5m 派生行的**实测起点**（= 事实层里该表最早的 5m 日）。
+
+    口径（lead 2026-11-19 定版）：统计族三表的 Source 是「当日 `metrics_5m` 是否存在」，
+    但派生产品 `…/5m` 是 2026-09 才上线的管线 ⇒ **派生没排期到的那段日历不算"缺"**
+    （2020~2025 不该被要求）。起点从事实层现状**实测**（有 5m 行的最早日），
+    派生将来补到更早的日子时，期望集合会自动跟着扩，不需要改代码。
+    """
+    d = _period_fact_days(ds, "5m", root)
+    return min(d) if d else "9999-12-31"          # 没有 5m 行 ⇒ 不产生任何派生期望
+
+
+def archive_previous_inventory(inv_path: Path | None = None, *,
+                              history_dir: Path | None = None,
+                              keep: int = INVENTORY_HISTORY_KEEP) -> dict:
+    r"""把**当前在役**的期望清单另存一份到 `_state\期望清单历史\<version>.json`。
+
+    🔴 为什么有它（lead 2026-11-20 批）：`--plan` 定版会覆盖**唯一一份**清单。2026-11-20 那次
+    旧版没留副本 ⇒ 只能拿"证据列分类 + 计数恒等式"间接证明增量，做不了逐日 diff。
+    从此每次定版前先留旧的，下次谁都能直接比。
+
+    契约（四条，自检 ㉙a~㉙f 逐条守）：
+      ① **只在写新版之前**调用（`build_inventory` 里紧跟写盘之前，静态断言 ㉙f 守顺序）；
+      ② 落的是旧清单的**原始字节**（不重新序列化 ⇒ 以后 `sha256` 能直接对）；
+         写临时文件再 `os.replace`（原子，不半途）；
+      ③ 文件名 = 旧清单自己的 `version`（缺则用文件 mtime）；同名同字节 ⇒ 跳过（幂等）；
+         同名**不同**字节（版本号撞车）⇒ 加 `-<sha8>` 后缀并存，两版都不丢；
+      ④ 只保留最近 `keep` 份，超出按名字升序删最旧并打日志；
+         **旧清单在、但归档失败 ⇒ 抛错**（fail-closed：不许在丢历史的情况下覆盖清单）。
+
+    返回 `{"archived": 名字|None, "skipped": bool, "pruned": [名字…], "kept": n, "reason": str}`。
+    """
+    p = Path(inv_path) if inv_path is not None else INVENTORY_PATH
+    hd = Path(history_dir) if history_dir is not None else INVENTORY_HISTORY_DIR
+    stats: dict = {"archived": None, "skipped": False, "pruned": [], "kept": 0, "reason": ""}
+    if not p.exists():
+        stats["reason"] = "旧清单不存在（首次定版）⇒ 无历史可留"
+        return stats
+    raw = p.read_bytes()
+    try:
+        _doc = json.loads(raw.decode("utf-8"))
+        ver = str(_doc.get("version") or "").strip()
+    except Exception:                                            # noqa: BLE001
+        ver = ""
+    if not ver:
+        ver = datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y%m%d-%H%M%S")
+        stats["reason"] = "旧清单缺 version ⇒ 用 mtime 命名"
+    safe = "".join(ch for ch in ver if ch.isalnum() or ch in "-_.~")[:64] or "unknown"
+    hd.mkdir(parents=True, exist_ok=True)
+    target = hd / f"{safe}.json"
+    if target.exists() and target.read_bytes() == raw:
+        stats.update(skipped=True, reason=(stats["reason"] + "｜同名同字节，已存在").strip("｜"))
+    else:
+        if target.exists():
+            # 版本号撞车但内容不同：两份都要留（宁可多一份，不许悄悄覆盖）
+            _sha8 = hashlib.sha256(raw).hexdigest()[:8]
+            target = hd / f"{safe}-{_sha8}.json"
+            stats["reason"] = (stats["reason"] + f"｜版本号撞车，改存 {target.name}").strip("｜")
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, target)
+        stats["archived"] = target.name
+        log(f"期望清单历史：旧版 {target.name} 已留档（{len(raw):,} B）")
+    names = sorted(x.name for x in hd.glob("*.json"))
+    if keep > 0 and len(names) > keep:
+        for old in names[: len(names) - keep]:
+            try:
+                (hd / old).unlink()
+                stats["pruned"].append(old)
+                log(f"期望清单历史：超出上限 {keep}，删最旧 {old}")
+            except Exception as e:                               # noqa: BLE001
+                log(f"⚠ 期望清单历史：删 {old} 失败（{type(e).__name__}: {e}）")
+    # `kept` = **裁剪之后**实际留在盘上的份数（先算后删会让读数比实际多，2026-11-20 自检 ㉙d 抓到）
+    stats["kept"] = len(list(hd.glob("*.json")))
+    return stats
+
+
 def build_inventory(con, opts: dict) -> dict:
     """P2.0「定版」：把**冻结时刻**的旧库单元清单 + raw 可覆盖日写成期望清单。
+
+    2026-11-19 扩口径（lead 派单，F2b 2,262 单元"清单过期"）：
+    `expected_days` 从「旧库 ∪ REST 链可覆盖」扩到 **再加归档源载荷实测覆盖**：
+      · `metrics_5m`：原始层 `*.metrics` 载荷的 `cover` 窗口（无 cover 用日目录）逐日展开；
+      · `open_interest` / `long_short` / `taker_ratio` 的 `5m` 派生行：只在该日**已有**
+        `metrics_5m` 事实层档时计入（派生是 `加密统计族派生.py` 从 metrics_5m 算的，
+        没有源档的日子"应该没有"）。
+    🔴 这不是"有什么写什么"：三处证据彼此独立 —— 旧库行数（`lake_days`）、REST 链
+    `.meta` 覆盖窗口（`raw_days`）、归档载荷自己带的 `cover`（`archive_days`）。
+    事实层里凭空造一天（无上述任一证据）仍然会被 F2b 判成清单外。
 
     ⚠️ 改这个文件 = 改判据（F2 的期望集合来自它）⇒ 必须走评审，不许为了让判据变绿去动它。
     """
     inv = lake_inventory(con)
     plan = raw_plan(refresh=bool(opts.get("refresh_inventory")))
     pd = plan_days(plan)
+    _arch = archive_metrics_days(str(plan.get("stamp") or ""))
     lake_days: dict[tuple[str, str], set] = {}
     lake_rows: dict[tuple[str, str], int] = {}
     for (ds, fq, day), n in inv.items():
         lake_days.setdefault((ds, fq), set()).add(day)
         lake_rows[(ds, fq)] = lake_rows.get((ds, fq), 0) + n
-    keys = sorted(set(lake_days) | set(pd))
+    _mfact = _metrics_fact_days()
+    keys = sorted(set(lake_days) | set(pd) | {("metrics_5m", "")})
     groups = []
     for key in keys:
         ds, fq = key
         ld = lake_days.get(key, set())
         rv = pd.get(key, {"raw": set(), "partial": set(), "windows": 0, "idents": 0})
+        ad: set = set()
+        if ds == "metrics_5m":
+            ad = {d for d in _arch if d >= SOURCE_START["metrics_5m"]}
+        elif ds in ("open_interest", "long_short", "taker_ratio"):
+            _p5 = _period_fact_days(ds, "5m")
+            _start = _derive_start(ds) if _p5 else "9999-12-31"
+            ad = {d for d in (_arch & _mfact & _p5) if d >= _start}
+        else:
+            ad = set()
         groups.append({
             "dataset": ds, "freq": fq,
             # 逐单元旧库行数：判据 F8（「raw 单元不许比旧库少」）要它，免得判据去连库
             "lake_rows_by_day": {d: int(inv[(ds, fq, d)]) for d in ld},
             "lake_days": sorted(ld), "lake_rows": lake_rows.get(key, 0),
             "raw_days": sorted(rv["raw"]), "partial_days": sorted(rv["partial"]),
-            "expected_days": sorted(ld | rv["raw"]),
+            "archive_days": sorted(ad),
+            "expected_days": sorted(ld | rv["raw"] | ad),
             "raw_overlap": len(ld & rv["raw"]), "raw_only": len(rv["raw"] - ld),
             "lake_only": len(ld - rv["raw"]), "idents": rv["idents"],
             "windows": rv["windows"],
@@ -2699,14 +4098,28 @@ def build_inventory(con, opts: dict) -> dict:
     doc = {
         "schema": 1, "tool": TOOL_VERSION, "generated_at": _now(),
         "version": time.strftime("%Y%m%d-%H%M%S"),
-        "note": ("P2.0 定版快照：旧库 (dataset×freq×day) 清单 + 原始层 REST 链可覆盖日。"
+        "note": ("P2.0 定版快照：旧库 (dataset×freq×day) 清单 + 原始层 REST 链可覆盖日"
+                 " + 归档载荷实测覆盖日（2026-11-19 扩）。"
                  "事实层 F2『天数连续』以本文件 expected_days 为期望集合 —— 改它 = 改判据。"
                  "raw_days 由原始层 .meta 的**覆盖窗口**推导（宽段请求会覆盖远超日目录数的"
-                 "天数），**不是** raw 日目录数；partial_days 不进期望集合（见脚本边界 5）。"),
+                 "天数），**不是** raw 日目录数；partial_days 不进期望集合（见脚本边界 5）。"
+                 "archive_days = 原始层 `*.metrics` 载荷 cover 窗口展开（metrics_5m），"
+                 "统计族 5m 只在「当日有 metrics_5m 档 ∧ 派生管线覆盖到（≥ 该表 5m 行实测最早日）」"
+                 "时计入 —— 派生没排期到的日历（2020~2025）不制造期望，派生源缺失的日子也不放行。"),
         "lake": {"units": len(inv), "rows": sum(inv.values())},
         "rawplan": {"files": plan.get("files"), "stamp": plan.get("stamp")},
+        "archive": {"metrics_days": len(_arch), "metrics_fact_days": len(_mfact),
+                    "source_start": dict(SOURCE_START),
+                    "derive_start": {ds: _derive_start(ds) for ds in
+                                     ("open_interest", "long_short", "taker_ratio")}},
         "groups": groups,
     }
+    # 🔴 写新版**之前**先留旧版（`_state\期望清单历史\`）：定版会覆盖唯一一份清单，
+    #    没有历史就只能靠"计数恒等式"间接证明增量（2026-11-20 实测过这个坑）。
+    #    失败 ⇒ 直接抛（fail-closed：不许在丢历史的情况下覆盖清单）。
+    _h = archive_previous_inventory()
+    log(f"期望清单历史：archived={_h['archived']} skipped={_h['skipped']} "
+        f"kept={_h['kept']} pruned={_h['pruned']}（{_h['reason'] or '-'}）")
     atomic_write_json(INVENTORY_PATH, doc)
     log(f"期望清单 → {INVENTORY_PATH}")
     for g in groups:
@@ -3054,6 +4467,54 @@ def verify(opts: dict) -> dict:
 
 # ---------------------------------------------------------------- 参数 / 自检 / main
 
+def load_dates_file(path: str | Path) -> list:
+    """读"要重放的日清单"文件 → `['YYYY-MM-DD', …]`（去重、升序）。
+
+    为什么要有这条（2026-11-19，lead 派单）：补史/重放动辄 300+ 天，而 `--date` 一次只能给一个
+    ⇒ 300 次日更级启动（每次重扫 66 万份原始层 `.meta`，实测单日 65.6s，合计 ~5.9h）。
+    `--dates-file` 让**一次扫描、逐日处理**成为可能，写盘路径仍是同一套 `_raw_group` / `sync_*`
+    / `_meta`（**不另开辟第二套落盘逻辑**）。
+
+    支持两种格式（按内容判，不看后缀）：
+      · JSON：`["2022-03-01", …]` 或 `{"days": [...]}` 或 `{"refresh": [...], "days": [...]}`
+        （`refresh` 里的日会一并纳入 —— 它们只是"已存在但要重刷 meta"的那批）；
+      · 纯文本：每行一个日期，`#` 开头与空行忽略。
+    非法日期 ⇒ `ValueError`（调用方转 `_bad_args` ⇒ rc=2），**不许静默跳过**：静默跳过等于
+    悄悄少做几天，而这类批量口正是"跑完没人逐日核对"的场景。
+    """
+    p = Path(path)
+    if not p.exists():
+        raise ValueError(f"--dates-file 不存在：{p}")
+    txt = p.read_text(encoding="utf-8-sig")
+    raw: list = []
+    s = txt.strip()
+    if s.startswith("[") or s.startswith("{"):
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            for k in ("days", "refresh"):
+                v = obj.get(k)
+                if isinstance(v, list):
+                    raw.extend(str(x) for x in v)
+        elif isinstance(obj, list):
+            raw.extend(str(x) for x in obj)
+        else:  # pragma: no cover - 只有坏文件会到这里
+            raise ValueError("--dates-file 的 JSON 必须是数组或 {'days': […]} 对象")
+    else:
+        for ln in txt.splitlines():
+            ln = ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            raw.append(ln.split()[0].split(",")[0])
+    out: list = []
+    for d in raw:
+        ds = str(d).strip()
+        if not ds:
+            continue
+        date.fromisoformat(ds)          # 非法即抛（fail-closed）
+        out.append(ds)
+    return sorted(set(out))
+
+
 def _bad_args(msg: str) -> None:
     """用法错误统一出口：**rc=2**（CLI 接口规范：bad_args→2，数据/自洽失败→1）。"""
     print(f"bad_args: {msg}（--help 看用法）", file=sys.stderr, flush=True)
@@ -3066,10 +4527,17 @@ def parse_args(argv: list) -> dict:
                  "--dry-run", "--resume", "--json", "--full", "--against-lake",
                  "--raw-wins-always", "--skip-mem-guard", "--keep-stage",
                  "--refresh-inventory", "--rebuild-progress", "--emit-day-source",
-                 "--emit-raw-fuller", "--quiet", "--merge-vision", "--check-daysource"):
+                 "--emit-raw-fuller", "--quiet", "--merge-vision", "--check-daysource",
+                 "--attest-ledger-gap", "--pending-catchup", "--pending-status"):
         p.add_argument(flag, action="store_true",
                        dest=flag.lstrip("-").replace("-", "_"))
+    # 🔴 DEF-20261120-09：待补台账的补齐预算/单轮上限（默认只补 1 天、300s，别把 b1 拖爆）。
+    p.add_argument("--pending-max", dest="pending_max", type=int, default=1)
+    p.add_argument("--pending-budget", dest="pending_budget", type=float, default=300.0)
     p.add_argument("--date", action="append", default=[])
+    # 🔴 2026-11-19（lead 派单）：批量日清单 —— 补史 300+ 天时避免 300 次日更级启动。
+    #    与 `--date`/`--start`/`--end` **取并集**（三者可混用）；每天仍走同一套写盘路径。
+    p.add_argument("--dates-file", dest="dates_file")
     p.add_argument("--start")
     p.add_argument("--end")
     p.add_argument("--datasets")
@@ -3091,6 +4559,13 @@ def parse_args(argv: list) -> dict:
         for d in a["date"]:
             date.fromisoformat(d)
         days = set(a["date"])
+    if a.get("dates_file"):
+        try:
+            _fd = set(load_dates_file(a["dates_file"]))
+        except ValueError as e:
+            _bad_args(str(e))
+        log(f"--dates-file：{len(_fd)} 天（{min(_fd) if _fd else '-'}..{max(_fd) if _fd else '-'}）")
+        days = _fd if days is None else (days | _fd)
     if a.get("start") or a.get("end"):
         lo = a.get("start") or (min(days) if days else None)
         hi = a.get("end") or (max(days) if days else None)
@@ -3130,9 +4605,11 @@ def parse_args(argv: list) -> dict:
             log("    切片模式 ⇒ 自动按 raw 为准（`--raw-wins-always`；差异**照旧记账本**，不静默）")
     else:
         a["symbol_filter"] = None
-    # `--date D` 的语义 = **单日重做**（方案 §5 P2.D）⇒ 显式点名即强制重写；
+    # `--date D` / `--dates-file F` 的语义 = **点名重做**（方案 §5 P2.D）⇒ 显式点名即强制重写；
     # `--start/--end` 只是**筛选**（不强制），免得"缩范围看一眼"变成大批重跑。
-    a["force"] = bool(a.get("date"))
+    # ⚠️ 2026-11-19：`--dates-file` 必须与 `--date` 同语义 —— 补史清单里既有"事实层没有的日"
+    #    也有"存在但要重刷 meta 的日"（`refresh` 键），后者不强制就永远刷不动。
+    a["force"] = bool(a.get("date") or a.get("dates_file"))
     if a.get("datasets"):
         ds = [s.strip() for s in str(a["datasets"]).split(",") if s.strip()]
         unknown = [s for s in ds if s not in DATASETS]
@@ -3149,12 +4626,13 @@ def parse_args(argv: list) -> dict:
     # （DEF-20261111-17）；不给它实现、也不让它落进下面的泛化"未知动作"分支。
     acts = [k for k in ("plan", "from_lake", "from_raw", "merge_vision", "verify", "self_test",
                         "rebuild_progress", "emit_day_source", "emit_raw_fuller",
-                        "check_daysource")
+                        "check_daysource", "attest_ledger_gap", "pending_status")
             if a.get(k)]
     if len(acts) != 1:
         _bad_args("必须且只能给一个动作：--plan / --from-lake / --from-raw / "
                   "--verify / --self-test / --rebuild-progress / "
-                  "--emit-day-source / --emit-raw-fuller / --check-daysource")
+                  "--emit-day-source / --emit-raw-fuller / --check-daysource / "
+                  "--attest-ledger-gap / --pending-status")
     return a
 
 
@@ -3225,6 +4703,389 @@ def self_test() -> int:
         got = classify_ident(ident)
         g = (got[0], got[1]) if got else None
         chk(f"ident {ident}", g == want, f"got={g} want={want}")
+
+    # ⑰ funding 归档叠加层（DEF-20261118-06 P2，2026-11-18）—— 五条口径 + 一条覆盖门。
+    #    这些断言能变红：把 `funding_overlay_merge` 的 `keep` 改成 `mark or 0.0`、
+    #    把 `a is None` 分支改成 `out.append(...)`、把 `sym not in covered` 判断删掉，都会红。
+    _idc = {
+        "BTCUSDT.fundingRate": "funding",
+        "ETHUSDT.fundingRate": "funding",
+        "BTCUSDT.fundingRate.csv": None,          # 归档 CSV 通道仍不认（边界 2）
+        "BTCUSDT.funding": None,                  # REST 单元识别符不是归档叠加层
+        "BTCUSDT.fundingRateX": None,
+        ".fundingRate": None,
+        "A.B.fundingRate": None,
+    }
+    for ident, want in _idc.items():
+        chk(f"归档 ident {ident}", classify_archive_ident(ident) == want,
+            f"got={classify_archive_ident(ident)} want={want}")
+
+    _t0 = datetime(2026, 5, 1, 0, 0)
+    _t1 = datetime(2026, 5, 1, 8, 0)
+    _t2 = datetime(2026, 5, 1, 16, 0)
+    _old = [
+        ("AAAUSDT", _t0, 0.0001, 50000.0, "binance"),     # 归档有 ⇒ 费率换归档，mark 沿用真观测
+        ("AAAUSDT", _t1, 0.00005, 0.0, "baseline"),        # 归档有 ⇒ 费率换归档，mark=0 不许留下
+        ("BBBUSDT", _t0, 0.00005, 60000.0, "baseline"),    # covered 但归档无该结算点 ⇒ 丢弃
+        ("CCCUSDT", _t0, 0.0003, None, "binance"),         # 未 covered ⇒ 原样保留
+    ]
+    _arch = {
+        ("AAAUSDT", _t0): ("AAAUSDT", _t0, 0.0002, None, "binance-vision"),
+        ("AAAUSDT", _t1): ("AAAUSDT", _t1, 0.00005, None, "binance-vision"),
+        ("AAAUSDT", _t2): ("AAAUSDT", _t2, 0.0009, None, "binance-vision"),   # 归档新增键
+        ("BBBUSDT", _t2): ("BBBUSDT", _t2, 0.0007, None, "binance-vision"),
+    }
+    _out, _st = funding_overlay_merge(_old, _arch, {"AAAUSDT", "BBBUSDT"})
+    _by = {(r[0], r[1]): r for r in _out}
+    chk("⑰a 归档费率为准（0.0001 → 0.0002，source=binance-vision）",
+        _by[("AAAUSDT", _t0)][2] == 0.0002 and _by[("AAAUSDT", _t0)][4] == "binance-vision",
+        f"{_by.get(('AAAUSDT', _t0))}")
+    chk("⑰b 同键既有 mark>0 观测保留（不因归档没有该字段就丢掉真标记价）",
+        _by[("AAAUSDT", _t0)][3] == 50000.0, f"{_by.get(('AAAUSDT', _t0))}")
+    chk("⑰c covered 但归档无该结算点 ⇒ 丢弃（这是 2025/2026 填充行的出口）",
+        ("BBBUSDT", _t0) not in _by and _st["dropped"] == 1, f"stats={_st}")
+    chk("⑰d 未 covered 的符号原样保留（无归档无从证伪，不许误删）",
+        _by[("CCCUSDT", _t0)] == ("CCCUSDT", _t0, 0.0003, None, "binance"),
+        f"{_by.get(('CCCUSDT', _t0))}")
+    chk("⑰e 归档没有 mark 字段 ⇒ 无既有观测即 NULL，**不许补 0.0 / 不许外推**",
+        _by[("AAAUSDT", _t2)][3] is None and _by[("AAAUSDT", _t1)][3] is None,
+        f"new={_by.get(('AAAUSDT', _t2))} mark0={_by.get(('AAAUSDT', _t1))}")
+    chk("⑰f stats 账目自洽（保留 1 / 丢弃 1 / 新增 2 / 费率改 1 / mark 保留 1 / NULL 3）",
+        (_st["retained"], _st["dropped"], _st["added"], _st["rate_changed"],
+         _st["mark_kept"], _st["mark_null"]) == (1, 1, 2, 1, 1, 3), f"{_st}")
+    chk("⑰g 输出按 (symbol, funding_time) 升序（= 事实层 order_by）",
+        [(r[0], r[1]) for r in _out] == sorted((r[0], r[1]) for r in _out),
+        f"{[(r[0], r[1].isoformat()) for r in _out]}")
+    chk("⑰h 覆盖门真的在门：covered 换成无关符号 ⇒ 一行都不许动（全 retained）",
+        funding_overlay_merge(_old, _arch, {"ZZZUSDT"})[1]["retained"] == len(_old)
+        and funding_overlay_merge(_old, _arch, {"ZZZUSDT"})[1]["added"] == 0,
+        f"{funding_overlay_merge(_old, _arch, {'ZZZUSDT'})[1]}")
+    chk("⑰i `_funding_canon` 把 mark NaN 归一成 None（否则每天都被判成'有变化'）",
+        _funding_canon([("X", _t0, 0.0, float("nan"), "s")])
+        == _funding_canon([("X", _t0, 0.0, None, "s")]),
+        f"{_funding_canon([('X', _t0, 0.0, float('nan'), 's')])}")
+
+    # ⑰j 写盘列类型（F1b 契约）：整列 `None` 的 mark_price 必须仍落成 `double`。
+    #     2026-11-19 实测踩到：`funding/2020-09-19` 153 行全 None ⇒ `pd.DataFrame` 推断成
+    #     object ⇒ parquet `mark_price INTEGER` ⇒ 门禁「加密事实层」F1b 判红（1/200 不符）。
+    #     红例化身：把 `_typed_cols_sql` 的 CAST 去掉（或让 `archive_fact_overlay` 不走它）⇒ 变红。
+    import tempfile as _tf2
+    import duckdb as _dd2
+    with _tf2.TemporaryDirectory() as _td2:
+        _root2 = Path(_td2)
+        _rows_none = [("AAAUSDT", _t0, 0.0001, None, "binance-vision"),
+                      ("BBBUSDT", _t1, -0.0002, None, "binance-vision")]
+        archive_fact_overlay("funding", "2026-05-01", _rows_none,
+                             source_detail="自检：整列 None 的 mark", root=_root2)
+        # 🔴 只读 schema（arrow 元数据），不 `SELECT`/`DESCRIBE` 扫数据 —— H13 记的"无界读"要留着给真问题
+        import pyarrow.parquet as _pq2
+        _sch = _pq2.ParquetFile(fact_path('funding', '', '2026-05-01', _root2)).schema_arrow
+        _got_types = [str(_sch.field(i).type) for i in range(len(_sch))]
+        chk("⑰j 写盘列类型守契约（整列 None 的 mark_price 仍是 double，不是 INTEGER）",
+            _got_types == ["string", "timestamp[us]", "double", "double", "string"],
+            f"got={_got_types}")
+
+    # ⑱ 批量日清单（`--dates-file`，2026-11-19 lead 派单）：一次扫描、逐日处理，
+    #    补史 300+ 天不必启动 300 次。红例化身：把 `load_dates_file` 的 `date.fromisoformat`
+    #    去掉（非法日期不再抛）⇒ ⑱-c/⑱-d 变红；把 `refresh` 键漏读 ⇒ ⑱-b 变红。
+    with _tf2.TemporaryDirectory() as _td3:
+        _d3 = Path(_td3)
+        (_d3 / "days.json").write_text('{"days": ["2022-03-02", "2022-03-01"],'
+                                       ' "refresh": ["2022-03-03"]}', encoding="utf-8")
+        _l1 = load_dates_file(_d3 / "days.json")
+        chk("⑱a JSON 清单（days + refresh 并集、去重升序）",
+            _l1 == ["2022-03-01", "2022-03-02", "2022-03-03"], f"{_l1}")
+
+        (_d3 / "days.txt").write_text("# 注释行忽略\n2023-11-11\n\n2023-06-06  # 行尾注释\n"
+                                      "2023-06-06\n", encoding="utf-8")
+        _l2 = load_dates_file(_d3 / "days.txt")
+        chk("⑱b 纯文本清单（注释/空行/重复都吃掉）", _l2 == ["2023-06-06", "2023-11-11"], f"{_l2}")
+
+        (_d3 / "bad.txt").write_text("2022-13-40\n", encoding="utf-8")
+        try:
+            load_dates_file(_d3 / "bad.txt")
+            _bad3 = False
+        except ValueError:
+            _bad3 = True
+        chk("⑱c 非法日期 ⇒ ValueError（fail-closed，不许静默跳过一天）", _bad3, "未抛")
+
+        try:
+            load_dates_file(_d3 / "nope.json")
+            _bad4 = False
+        except ValueError:
+            _bad4 = True
+        chk("⑱d 文件不存在 ⇒ ValueError（不是当 0 天跑完）", _bad4, "未抛")
+
+        # ── ⑲ 分桶（2026-11-19 假红 rc 修复）：`days_missing_raw` 只在真请求 REST 数据集时才有意义 ─
+        #    真实事故：323 天 metrics 重放只点归档源数据集（走 `_arch`、不进 `groups`）⇒
+        #    旧算法把整批记成"缺原始层" ⇒ ok=false / rc=1，而数据全写进去了。
+        _want19 = {"2022-08-01", "2022-08-02", "2022-08-03"}
+        # ⑲a 只点归档源数据集（rest_requested=False）⇒ days_missing_raw 必须空
+        _s19a = split_requested_days(_want19, rest_have=(), rest_requested=False,
+                                    arch_have=_want19, arch_requested=True)
+        chk("⑲a 只点归档源数据集 ⇒ `days_missing_raw==[]`（不再假红 rc=1）",
+            (_s19a["days_missing_raw"], _s19a["days_missing_archive_raw"]) == ([], []),
+            f"{_s19a}")
+        # ⑲b 真点了 REST 数据集且原层缺 2 天 ⇒ 必须点名（这条是"别把真缺也吞掉"的反向控制）
+        _s19b = split_requested_days(_want19, rest_have={"2022-08-01"}, rest_requested=True,
+                                    arch_have=(), arch_requested=False)
+        chk("⑲b 点 REST 数据集且原层缺 2 天 ⇒ `days_missing_raw` 逐日点名",
+            _s19b["days_missing_raw"] == ["2022-08-02", "2022-08-03"], f"{_s19b}")
+        # ⑲c 只点归档源、但某天连归档字节都没有 ⇒ 进新桶（调用方另把它点名进 failed ⇒ rc=1）
+        _s19c = split_requested_days(_want19, rest_have=(), rest_requested=False,
+                                    arch_have={"2022-08-01"}, arch_requested=True)
+        chk("⑲c 点归档源但缺字节的那天 ⇒ 进 `days_missing_archive_raw`（点名，不静默）",
+            (_s19c["days_missing_raw"], _s19c["days_missing_archive_raw"])
+            == ([], ["2022-08-02", "2022-08-03"]), f"{_s19c}")
+
+    # ⑳ 统计族 `key_cols` 必须含 `period`（2026-11-19 lead 判真缺陷）：`open_interest` /
+    #    `long_short` / `taker_ratio` 三张表同时装 `1h`（REST）与 `5m`（metrics 派生），
+    #    而 1h 的时间戳必然落在 5m 网格整点上 ⇒ 键里没有 `period` 就会「不同粒度互相吞」
+    #    （实测 2026-09-03 有 456 行同 `(symbol,ts)`；合并后 28,512 而不是 28,992）。
+    #    红例化身：把这三张表的 `period` 从 key_cols 删掉 ⇒ 本条两处同时变红
+    #    （① 键里查不到 period ② 同键不同粒度合并后只剩 1 行）。
+    with _tf2.TemporaryDirectory() as _td4:
+        _root4 = Path(_td4)
+        _d20 = "2026-09-03"
+        _ts20 = _t0
+        archive_fact_upsert("open_interest", _d20,
+                            [("AAAUSDT", "1h", _ts20, 111.0, 222.0, "binance")],
+                            root=_root4, source_detail="自检：先落 1h")
+        archive_fact_upsert("open_interest", _d20,
+                            [("AAAUSDT", "5m", _ts20, 333.0, 444.0, "binance")],
+                            root=_root4, source_detail="自检：再并 5m（同 symbol+ts）")
+        _p20 = fact_path("open_interest", "", _d20, _root4)
+        _rows20 = _dd2.connect().execute(
+            f"SELECT period, sum_open_interest FROM read_parquet('{_p20.as_posix()}') "
+            f"WHERE period IN ('1h', '5m') ORDER BY period").fetchall()
+        _keys20 = {t: tuple(DATASETS[t]["key_cols"]) for t in
+                   ("open_interest", "long_short", "taker_ratio")}
+        chk("⑳a 统计族 key_cols 含 period（open_interest/long_short/taker_ratio）",
+            all("period" in _k for _k in _keys20.values()), f"{_keys20}")
+        chk("⑳b 同 (symbol,ts) 的 1h 与 5m 两行并存（不同粒度不许互相吞）",
+            _rows20 == [("1h", 111.0), ("5m", 333.0)], f"{_rows20}")
+        # ⑳c 再覆盖一次 5m（改值）⇒ 仍 2 行、且只改 5m，1h 原值不动
+        archive_fact_upsert("open_interest", _d20,
+                            [("AAAUSDT", "5m", _ts20, 555.0, 666.0, "binance")],
+                            root=_root4, source_detail="自检：5m 改值")
+        _rows20c = _dd2.connect().execute(
+            f"SELECT period, sum_open_interest FROM read_parquet('{_p20.as_posix()}') "
+            f"WHERE period IN ('1h', '5m') ORDER BY period").fetchall()
+        chk("⑳c 5m 改值只覆盖 5m 行、1h 行原值不动且仍 2 行",
+            _rows20c == [("1h", 111.0), ("5m", 555.0)], f"{_rows20c}")
+
+    # ⑳d 确定性输出（2026-11-19，lead 批「变严」）：`QUALIFY … row_number()` 之后**必须**
+    #     按 `key_cols` 排序再落盘，否则输出行序随执行计划/线程数变 ⇒ 同一天连跑两次
+    #     `_meta.rows` 与内容逐值一致、**文件字节与 sha256 却变了**（dev-crypto-rebuild 实测
+    #     `long_short`/`taker_ratio`）。红例化身：把两处 COPY 的 `ORDER BY {keys}` 删掉 ⇒
+    #     「SQL 带 ORDER BY」那条子判据立刻红（行为面在大夹具上才可能抖，故用静态断言兜底）。
+    with _tf2.TemporaryDirectory() as _td22:
+        _dt22 = __import__("datetime").datetime           # 同样别用 `_dt`（后文有同名局部导入）
+        _root22 = Path(_td22)
+        _d22 = "2026-09-04"
+        _rows22: list[tuple] = []
+        for i in range(300):                                   # 300 只 × 2 粒度 = 600 行
+            for _fq in ("1h", "5m"):
+                _rows22.append((f"S{i:03d}USDT", "global_account", _fq,
+                                _dt22(2026, 9, 4, i // 60, (i * 5) % 60),
+                                0.6, 0.4, 1.5, "binance"))
+        _ups22 = archive_fact_upsert("long_short", _d22, _rows22, root=_root22,
+                                     source_detail="自检 ⑳d：第一次")
+        _sha1 = _ups22.get("sha256")
+        _ups22b = archive_fact_upsert("long_short", _d22, _rows22, root=_root22,
+                                      source_detail="自检 ⑳d：第二次（同输入）")
+        _sha2 = _ups22b.get("sha256")
+        chk("⑳d-1 同输入连写两次 ⇒ sha256 相同（可复现）",
+            bool(_sha1) and _sha1 == _sha2, f"{str(_sha1)[:16]}… vs {str(_sha2)[:16]}…")
+        import inspect as _insp22
+        _src22 = _insp22.getsource(archive_fact_upsert) + _insp22.getsource(archive_fact_merge)
+        _n_ord22 = _src22.count("ORDER BY {', '.join(keys)}")
+        chk("⑳d-2 三条写盘路径的 COPY 都带 ORDER BY key_cols（删掉即红）",
+            _n_ord22 >= 4, f"命中 {_n_ord22} 处（要求 ≥4：upsert 合并/replace、merge 合并/replace）")
+
+
+    # ㉑ `_meta` 写盘不许吞别的写方的 attestation 键（2026-11-19 lead m04174 判真缺陷）：
+    #    同一单元多写方共存（funding 叠加层 / metrics 补史 / 统计族派生 / mark 补史），
+    #    旧实现每次从零构造 `meta` 直接落盘 ⇒ 后写方抹掉先写方的审计键（实测 119 个日档
+    #    丢了 `mark_filled_from` / `mark_filled_rows`）。口径：**规范键以本次写为准**，
+    #    非规范键（别人的证据）从旧 `_meta` 继承。
+    with _tf2.TemporaryDirectory() as _td21:
+        _dt21 = __import__("datetime").datetime       # 别用 `_dt`：本函数后文有同名局部导入 ⇒ 遮蔽
+        _root21 = Path(_td21)
+        _d21 = "2026-01-05"
+        archive_fact_upsert("funding", _d21,
+                            [("AAAUSDT", _dt21(2026, 1, 5, 0, 0), 1e-4, 100.0, "binance")],
+                            root=_root21, source_detail="自检 ㉑：第一写方")
+        _mp21 = meta_path("funding", "", _d21, _root21)
+        _doc21 = json.loads(_mp21.read_text(encoding="utf-8"))
+        # 冒充"另一个写方"往 `_meta` 塞两把外来键（一把非规范、一把规范键不得被继承）
+        _doc21["foreign_attest"] = 123
+        _doc21["mark_filled_from"] = "rest-mark"
+        _doc21["source_kind"] = "lake_baseline"          # 规范键：本次写必须覆盖它
+        _mp21.write_text(json.dumps(_doc21, ensure_ascii=False), encoding="utf-8")
+        archive_fact_upsert("funding", _d21,
+                            [("BBBUSDT", _dt21(2026, 1, 5, 8, 0), 2e-4, 101.0, "binance")],
+                            root=_root21, source_detail="自检 ㉑：第二写方")
+        _doc21b = json.loads(_mp21.read_text(encoding="utf-8"))
+        chk("㉑a 外来 attestation 键被保留（foreign_attest / mark_filled_from）",
+            _doc21b.get("foreign_attest") == 123 and _doc21b.get("mark_filled_from") == "rest-mark",
+            f"{sorted(_doc21b)}")
+        chk("㉑b 规范键以本次写为准（source_kind 不许被旧值顶回 lake_baseline）",
+            _doc21b.get("source_kind") == "raw", f"{_doc21b.get('source_kind')!r}")
+        chk("㉑c 本次写自己的字段照常生效（source_detail 是第二写方的）",
+            "第二写方" in str(_doc21b.get("source_detail")), f"{_doc21b.get('source_detail')!r}")
+        # 反向控制：把"继承旧键"那两行逻辑关掉（模拟旧实现）⇒ 外来键必须消失
+        _saved = META_CANONICAL_KEYS
+        try:
+            globals()["META_CANONICAL_KEYS"] = tuple(_saved) + ("foreign_attest", "mark_filled_from")
+            archive_fact_upsert("funding", _d21,
+                                [("CCCUSDT", _dt21(2026, 1, 5, 16, 0), 3e-4, 102.0, "binance")],
+                                root=_root21, source_detail="自检 ㉑：反向控制")
+            _doc21c = json.loads(_mp21.read_text(encoding="utf-8"))
+        finally:
+            globals()["META_CANONICAL_KEYS"] = _saved
+        chk("㉑d 反向控制：把外来键当规范键 ⇒ 被覆盖消失（证明 ㉑a 真在测继承逻辑）",
+            "foreign_attest" not in _doc21c, f"{sorted(_doc21c)}")
+
+    # ㉒ 退市日来源 **fail-closed**（2026-11-20，WAIT-20261117-09）：删掉那道闸 ⇒ ㉒c/㉒c' 立刻红。
+    #    实测背景：基线库 `symbol_meta` 没有 status/delivery_date（BinderException，属预期），
+    #    旧代码把它当"退市日未知 ⇒ 保留零量尾（fail-open）"⇒ v2 库也挂了也照写。
+    import duckdb as _dd22
+    _c22a = _dd22.connect(":memory:")
+    _c22a.execute("CREATE TABLE symbol_meta(symbol VARCHAR, delivery_date VARCHAR)")
+    _c22a.execute("INSERT INTO symbol_meta VALUES ('AAAUSDT', '2026-06-30'), ('BBBUSDT', NULL)")
+    _m22a = _delivery_map(_c22a, _v2_reader=lambda: [("CCCUSDT", None)])
+    chk("㉒a 基线可读 ⇒ 直接用基线（含 NULL 退市日 = 未退市），v2 只补缺，不覆盖非空",
+        (len(_m22a), str(_m22a.get("AAAUSDT")), _m22a.get("BBBUSDT"), _m22a.get("CCCUSDT")),
+        (3, "2026-06-30 00:00:00", None, None))
+    _c22b = _dd22.connect(":memory:")
+    _c22b.execute("CREATE TABLE symbol_meta(symbol VARCHAR)")     # 无 delivery_date 列 = 基线库现状
+    _c22b.execute("INSERT INTO symbol_meta VALUES ('AAAUSDT')")
+    _m22b = _delivery_map(_c22b, _v2_reader=lambda: [("AAAUSDT", "2026-01-02")])
+    chk("㉒b 基线无该列（BinderException）⇒ 用 v2 兜住，map 取到退市日（不报错、不清空）",
+        (len(_m22b), str(_m22b.get("AAAUSDT"))), (1, "2026-01-02 00:00:00"))
+    _err22 = ""
+    try:
+        _delivery_map(_c22b, _v2_reader=lambda: (_ for _ in ()).throw(RuntimeError("v2 挂")))
+    except CS.CryptoSourceError as ex:
+        _err22 = str(ex)
+    chk("㉒c 两个来源都读不到 ⇒ **抛 CryptoSourceError 拒写**（旧行为 return {} 立刻红）",
+        "拒写" in _err22, f"ex={_err22[:60]}")
+    _err22b = ""
+    try:
+        _delivery_map(_c22b, _v2_reader=lambda: [])               # v2 读到了但空表
+    except CS.CryptoSourceError as ex:
+        _err22b = str(ex)
+    chk("㉒c' 来源「读到但 0 行」也不算取到（空表不许当已知）⇒ 同样拒写",
+        "拒写" in _err22b, f"ex={_err22b[:60]}")
+    _err22c = ""
+    try:
+        _delivery_map(_c22b, _v2_reader=lambda: [("AAAUSDT", None)])
+    except CS.CryptoSourceError as ex:
+        _err22c = str(ex)
+    chk("㉒d 来源可读 + 该标的退市日 NULL（未退市）⇒ **不抛**，map 记 None（照旧不裁）",
+        _err22c == "" and "AAAUSDT" in _delivery_map(
+            _c22b, _v2_reader=lambda: [("AAAUSDT", None)]), f"ex={_err22c[:60]}")
+    _c22a.close()
+    _c22b.close()
+
+    # ㉓ 「mark 不许被抹」合并守卫（2026-11-20，lead 派单 A：防丢数据 / 变严）：
+    #    实测事故 7,687 行「湖里 mark 好、事实层 NULL/0」，根因就是合并写无差别覆盖，
+    #    归档月档解析出的行天生无 mark（vision `fundingRate` CSV 只有 3 列）。
+    #    口径：同键上「旧值 >0 且 新值 NULL/0」⇒ 保留旧值并计 `mark_kept_from_existing`；
+    #    新值有效时仍以新值为准（旧值不许赖着不走）。㉓g 是反向控制（守卫失效就该被抹）。
+    with _tf2.TemporaryDirectory() as _td23:
+        import pyarrow.parquet as _pq23
+        _dt23 = __import__("datetime").datetime
+        _root23 = Path(_td23)
+        _d23 = "2026-03-05"
+        _p23 = fact_path("funding", "", _d23, _root23)
+
+        def _marks23() -> dict:
+            _t = _pq23.read_table(_p23)
+            return dict(zip(_t.column("symbol").to_pylist(),
+                            _t.column("mark_price").to_pylist()))
+
+        def _rates23() -> dict:
+            _t = _pq23.read_table(_p23)
+            return dict(zip(_t.column("symbol").to_pylist(),
+                            _t.column("funding_rate").to_pylist()))
+
+        archive_fact_upsert("funding", _d23,
+                            [("AAAUSDT", _dt23(2026, 3, 5, 0, 0), 1e-4, 123.4, "binance"),
+                             ("BBBUSDT", _dt23(2026, 3, 5, 8, 0), 2e-4, 55.5, "binance")],
+                            root=_root23, source_detail="自检 ㉓：旧版（mark 有效）")
+        _r23 = archive_fact_upsert("funding", _d23,
+                                   [("AAAUSDT", _dt23(2026, 3, 5, 0, 0), 3e-4, None, "binance-vision"),
+                                    ("CCCUSDT", _dt23(2026, 3, 5, 16, 0), 4e-4, None, "binance-vision")],
+                                   root=_root23, source_detail="自检 ㉓：归档批（无 mark）")
+        _mk23, _rt23 = _marks23(), _rates23()
+        _md23 = json.loads(meta_path("funding", "", _d23, _root23).read_text(encoding="utf-8"))
+        chk("㉓a 旧 mark 有效 + 新批 NULL ⇒ **保留旧值**（AAAUSDT 123.4，不被抹成 NULL）",
+            _mk23.get("AAAUSDT") == 123.4, f"{_mk23.get('AAAUSDT')!r}")
+        chk("㉓b 未受影响的旧行原样（BBBUSDT 55.5）／全新键仍是 NULL（CCCUSDT，不伪造）",
+            (_mk23.get("BBBUSDT"), _mk23.get("CCCUSDT")), (55.5, None))
+        chk("㉓c 守卫只管 mark：费率仍以新批为准（3e-4）",
+            abs(float(_rt23["AAAUSDT"]) - 3e-4) < 1e-12, f"{_rt23['AAAUSDT']!r}")
+        chk("㉓d `_meta` 记 `mark_kept_from_existing` = 1",
+            int(_md23.get("mark_kept_from_existing", -1)), 1)
+        chk("㉓e 返回值同计数（供调用方汇总，不必回读 `_meta`）",
+            int(_r23.get("mark_kept_from_existing", -1)), 1)
+        archive_fact_upsert("funding", _d23,
+                            [("AAAUSDT", _dt23(2026, 3, 5, 0, 0), 5e-4, 999.9, "binance")],
+                            root=_root23, source_detail="自检 ㉓：新值有效")
+        chk("㉓f 新批 mark 有效 ⇒ 覆盖旧值（999.9，不是 123.4）",
+            _marks23().get("AAAUSDT"), 999.9)
+        _r23m = archive_fact_merge("funding", _d23,
+                                   [("AAAUSDT", _dt23(2026, 3, 5, 0, 0), 6e-4, None, "binance-vision")],
+                                   root=_root23, source_detail="自检 ㉓：merge 路径同守卫")
+        chk("㉓g `archive_fact_merge` 走同一条守卫（mark 仍 999.9、计数 1、费率 6e-4）",
+            (_marks23().get("AAAUSDT"), int(_r23m.get("mark_kept_from_existing", -1)),
+             abs(float(_rates23()["AAAUSDT"]) - 6e-4) < 1e-12), (999.9, 1, True))
+        _saved_mc = globals()["_MARK_COL"]
+        try:
+            globals()["_MARK_COL"] = "mark_price__disabled"      # 等价于"把守卫删掉"
+            archive_fact_upsert("funding", _d23,
+                                [("AAAUSDT", _dt23(2026, 3, 5, 0, 0), 7e-4, None, "binance-vision")],
+                                root=_root23, source_detail="自检 ㉓：反向控制（守卫失效）")
+            _mk23x = _marks23()
+        finally:
+            globals()["_MARK_COL"] = _saved_mc
+        chk("㉓h 反向控制：守卫失效 ⇒ 旧 mark 被抹成 NULL（证明 ㉓a/㉓g 真在测守卫）",
+            _mk23x.get("AAAUSDT") is None, f"{_mk23x.get('AAAUSDT')!r}")
+        # ㉓i `replace=True` 的守卫必须**只补 mark、不复活旧键**（否则叠加层"证伪即删行"失效）
+        _d23r = "2026-03-06"
+        archive_fact_upsert("funding", _d23r,
+                            [("BBBUSDT", _dt23(2026, 3, 6, 0, 0), 1e-4, 77.0, "binance"),
+                             ("CCCUSDT", _dt23(2026, 3, 6, 8, 0), 2e-4, None, "binance-vision")],
+                            root=_root23, source_detail="自检 ㉓i：旧版两行")
+        _r23i = archive_fact_upsert("funding", _d23r,
+                                    [("AAAUSDT", _dt23(2026, 3, 6, 16, 0), 3e-4, None, "binance-vision"),
+                                     ("BBBUSDT", _dt23(2026, 3, 6, 0, 0), 4e-4, None, "binance-vision")],
+                                    root=_root23, replace=True,
+                                    source_detail="自检 ㉓i：replace 只留本批")
+        _t23i = _pq23.read_table(fact_path("funding", "", _d23r, _root23))
+        _sym23i = sorted(_t23i.column("symbol").to_pylist())
+        _mk23i = dict(zip(_t23i.column("symbol").to_pylist(),
+                          _t23i.column("mark_price").to_pylist()))
+        chk("㉓i replace 只写本批行（CCC 不被复活）、同键 BBB 的 mark 由守卫继承 77.0",
+            (_r23i["rows"], _sym23i, _mk23i.get("BBBUSDT"), _mk23i.get("AAAUSDT")),
+            (2, ["AAAUSDT", "BBBUSDT"], 77.0, None))
+        # ㉓j `source_kind` 参数：显式传 lake_baseline 必须原样保留（修正一列 ≠ 改出处）；
+        #     拼错的值必须**抛错**（不许静默降级成 raw）
+        _r23j = archive_fact_upsert("funding", _d23r,
+                                   [("BBBUSDT", _dt23(2026, 3, 6, 0, 0), 4e-4, 77.0, "binance")],
+                                   root=_root23, replace=True, source_kind="lake_baseline",
+                                   source_detail="自检 ㉓j：保持基线出处")
+        _k23j = json.loads(meta_path("funding", "", _d23r, _root23).read_text(encoding="utf-8"))
+        _bad23j = ""
+        try:
+            archive_fact_upsert("funding", _d23r, [], root=_root23, source_kind="rawish")
+        except ValueError as _ex23j:
+            _bad23j = str(_ex23j)
+        chk("㉓j 显式 `source_kind='lake_baseline'` 原样保留（不写死 raw）／非法值抛 ValueError",
+            (_k23j.get("source_kind"), _k23j.get("rebuildable"), "rawish" in _bad23j),
+            ("lake_baseline", False, True))
 
     def _meta_bad(doc: dict) -> list[str]:
         bad = []
@@ -3423,11 +5284,495 @@ def self_test() -> int:
     finally:
         _wipe(tmp_root)
 
+    # ㉕ 归因判定（纯函数）的**适用范围**：kline/1d 的"两通道并集"等式**不许外溢**到 funding。
+    #    起因：2026-11-20 实测 11 条 kline/1d 满足 `gap == raw_rows`；同为 `raw_rows` 字段，
+    #    funding/统计族的语义是"单通道行数"而不是"额外通道" ⇒ 套用就是发明口径。
+    try:
+        chk("㉕a `raw_half_shard`+`1d` 且 gap==raw_rows ⇒ 归因 single_channel_partial",
+            ledger_gap_reason(kind="raw_half_shard", freq="1d", raw_rows=70, lake_rows=192,
+                              gap=70) == "single_channel_partial",
+            f"实得 {ledger_gap_reason(kind='raw_half_shard', freq='1d', raw_rows=70, lake_rows=192, gap=70)!r}")
+        chk("㉕b 同一等式套到 funding `raw_fuller` ⇒ **不归因**（防口径外溢）",
+            ledger_gap_reason(kind="raw_fuller", freq="", raw_rows=2868, lake_rows=1319,
+                              gap=2868) is None,
+            f"实得 {ledger_gap_reason(kind='raw_fuller', freq='', raw_rows=2868, lake_rows=1319, gap=2868)!r}")
+        chk("㉕c `raw_half_shard` 但 freq=1h（非 1d）⇒ 同样不归因",
+            ledger_gap_reason(kind="raw_half_shard", freq="1h", raw_rows=70, lake_rows=192,
+                              gap=70) is None,
+            f"实得 {ledger_gap_reason(kind='raw_half_shard', freq='1h', raw_rows=70, lake_rows=192, gap=70)!r}")
+        chk("㉕d `source_window_expired` 优先于一切（funding 360 条走这条）",
+            ledger_gap_reason(kind="raw_short", freq="", raw_rows=2427, lake_rows=2430,
+                              gap=405, day_source_kind="source_window_expired")
+            == "source_window_expired",
+            f"实得 {ledger_gap_reason(kind='raw_short', freq='', raw_rows=2427, lake_rows=2430, gap=405, day_source_kind='source_window_expired')!r}")
+        chk("㉕e 三条都不命中 ⇒ 不归因（111 条那批必须留在红里）",
+            ledger_gap_reason(kind="raw_fuller", freq="", raw_rows=2868, lake_rows=1319,
+                              gap=9) is None,
+            f"实得 {ledger_gap_reason(kind='raw_fuller', freq='', raw_rows=2868, lake_rows=1319, gap=9)!r}")
+    except Exception as e:                                       # noqa: BLE001
+        fail += 1
+        print(f"  ✗ 归因范围自检异常：{type(e).__name__}: {e}")
+
+    # ㉗ 差异账本 `delta` 口径（DEF-20261120-10）：必须 = 事实层**全部 period 合计** − 旧库。
+    #    正例用缺陷单里的真实磁量（1h 12,528 + 派生 5m 150,336 ⇒ 162,864）；
+    #    反向例把 5m 段删掉 ⇒ 必须退回 12,528（若实现只读 `raw_rows`，正例当场红）。
+    try:
+        import tempfile as _tf27
+        import duckdb as _dd27
+        with _tf27.TemporaryDirectory() as _t27:
+            _root27 = Path(_t27)
+            _p27 = fact_path("open_interest", "", "2026-11-02", _root27)
+            _p27.parent.mkdir(parents=True, exist_ok=True)
+            _c27 = _dd27.connect(":memory:")
+
+            def _mk27(n_1h: int, n_5m: int) -> None:
+                if _p27.exists():
+                    _p27.unlink()
+                _c27.execute(
+                    f"COPY (SELECT 'AAAUSDT' AS symbol, TIMESTAMP '2026-11-02 00:00:00' AS ts, "
+                    f"'1h' AS period, 1.0 AS open_interest FROM range({int(n_1h)}) "
+                    f"UNION ALL SELECT 'AAAUSDT', TIMESTAMP '2026-11-02 00:00:00', '5m', 1.0 "
+                    f"FROM range({int(n_5m)})) TO '{_p27.as_posix()}' (FORMAT PARQUET)")
+
+            def _doc27() -> dict:
+                return {"items": [
+                    {"dataset": "open_interest", "freq": "", "day": "2026-11-02",
+                     "kind": "raw_only", "raw_rows": 12528, "lake_rows": 0, "delta": 12528},
+                    {"dataset": "funding", "freq": "", "day": "2026-11-02",
+                     "kind": "raw_short", "raw_rows": 2427, "lake_rows": 2430, "delta": -3},
+                ]}
+
+            _mk27(12528, 150336)
+            _d27 = _doc27()
+            _r27 = refresh_conflict_deltas(_d27, root=_root27)
+            _it27 = _d27["items"][0]
+            chk("㉗a 派生 5m 计入 delta：1h 12,528 + 5m 150,336 ⇒ delta 162,864",
+                _r27["changed"] == 1 and _it27.get("delta") == 162864
+                and _it27.get("fact_rows") == 162864
+                and _it27.get("delta_basis") == "fact_all_periods",
+                f"实得 changed={_r27['changed']} / delta={_it27.get('delta')} / "
+                f"fact_rows={_it27.get('fact_rows')} / basis={_it27.get('delta_basis')}")
+            chk("㉗b `raw_short` 条目不动（它走「行数本应相等」分支，不看 delta）",
+                _d27["items"][1].get("delta") == -3 and "fact_rows" not in _d27["items"][1],
+                f"实得 {_d27['items'][1]}")
+            _r27b = refresh_conflict_deltas(_d27, root=_root27)
+            chk("㉗c 幂等：同一份台账再跑一次 ⇒ changed=0", _r27b["changed"] == 0,
+                f"实得 changed={_r27b['changed']}")
+            _mk27(12528, 0)
+            _d27b = _doc27()
+            refresh_conflict_deltas(_d27b, root=_root27)
+            chk("㉗d 反向：去掉 5m 段 ⇒ delta 退回 12,528（证明不是照抄 raw_rows 而是真按 period 合计）",
+                _d27b["items"][0].get("delta") == 12528,
+                f"实得 delta={_d27b['items'][0].get('delta')}")
+            _p27.unlink()
+            _d27c = _doc27()
+            _r27c = refresh_conflict_deltas(_d27c, root=_root27)
+            chk("㉗e 事实层没有该日档 ⇒ 跳过不猜（delta 原样、计入 skipped_no_fact）",
+                _r27c["skipped_no_fact"] == 1 and _d27c["items"][0].get("delta") == 12528,
+                f"实得 skipped={_r27c['skipped_no_fact']} / delta={_d27c['items'][0].get('delta')}")
+            _c27.close()
+    except Exception as e:                                       # noqa: BLE001
+        fail += 1
+        print(f"  ✗ 台账 delta 口径自检异常：{type(e).__name__}: {e}")
+
+    # ㉙ 期望清单**历史留存**（lead 2026-11-20 批）：定版覆盖唯一一份清单 ⇒ 写新版前先留旧版。
+    #    这些断言能变红：把 os.replace 改成先删后写（㉙a/c 字节对不上）、把同名同字节判断删掉（㉙b 红）、
+    #    把 keep 裁剪删掉（㉙d 红）、把 mkdir 失败吞掉（㉙e 红）、把留档调用挪到写盘之后（㉙f 红）。
+    try:
+        import tempfile as _tf29
+        import inspect as _insp29
+        with _tf29.TemporaryDirectory() as _t29:
+            _t29 = Path(_t29)
+            _hd29 = _t29 / "hist"
+            _inv29 = _t29 / "inv.json"
+
+            def _seed29(ver: str, payload: dict | None = None) -> bytes:
+                _b = json.dumps({"version": ver, **(payload or {})},
+                                ensure_ascii=False).encode("utf-8")
+                _inv29.write_bytes(_b)
+                return _b
+
+            def _names29() -> list[str]:
+                return sorted(x.name for x in _hd29.glob("*.json"))
+
+            _b1 = _seed29("20260101-000001", {"n": 1})
+            _r1 = archive_previous_inventory(_inv29, history_dir=_hd29, keep=10)
+            _f1 = _hd29 / "20260101-000001.json"
+            chk("㉙a 首次定版前留档：历史多一份、内容 == 旧清单**原始字节**",
+                _f1.exists() and _f1.read_bytes() == _b1
+                and _r1["archived"] == "20260101-000001.json",
+                f"实得 {_r1} / 存在={_f1.exists()}")
+            _r1b = archive_previous_inventory(_inv29, history_dir=_hd29, keep=10)
+            chk("㉙b 同名同字节 ⇒ 跳过（幂等，不重复落）",
+                _r1b["skipped"] is True and _names29() == ["20260101-000001.json"],
+                f"实得 skipped={_r1b['skipped']} names={_names29()}")
+            _b2 = _seed29("20260102-000002", {"n": 2})
+            _r2 = archive_previous_inventory(_inv29, history_dir=_hd29, keep=10)
+            chk("㉙c 连跑两次定版 ⇒ 历史两份，各自字节 == 对应那次的旧版",
+                _names29() == ["20260101-000001.json", "20260102-000002.json"]
+                and (_hd29 / "20260102-000002.json").read_bytes() == _b2
+                and (_hd29 / "20260101-000001.json").read_bytes() == _b1
+                and _r2["archived"] == "20260102-000002.json",
+                f"实得 {_r2} names={_names29()}")
+            _seed29("20260103-000003", {"n": 3})
+            archive_previous_inventory(_inv29, history_dir=_hd29, keep=10)
+            _seed29("20260104-000004", {"n": 4})
+            _r4 = archive_previous_inventory(_inv29, history_dir=_hd29, keep=2)
+            chk("㉙d 上限 keep=2 ⇒ 只剩最新两份，删的是最旧两份且逐个记进 pruned",
+                _names29() == ["20260103-000003.json", "20260104-000004.json"]
+                and _r4["pruned"] == ["20260101-000001.json", "20260102-000002.json"]
+                and _r4["kept"] == 2,
+                f"实得 {_r4} names={_names29()}")
+            _bad29 = _t29 / "hist_is_a_file"
+            _bad29.write_text("x", encoding="utf-8")
+            try:
+                archive_previous_inventory(_inv29, history_dir=_bad29, keep=10)
+                _raised29 = False
+            except Exception:                                    # noqa: BLE001
+                _raised29 = True
+            chk("㉙e 历史目录建不出来 ⇒ 抛错（fail-closed：不许在丢历史的情况下覆盖清单）",
+                _raised29, "未抛")
+            _b5 = _seed29("20260101-000001", {"n": 99})           # 版本号撞车但内容不同
+            _r5 = archive_previous_inventory(_inv29, history_dir=_hd29, keep=10)
+            chk("㉙f 版本号撞车但字节不同 ⇒ 加 -<sha8> 后缀并存（两版都不丢）",
+                _r5["archived"] is not None and "-" in (_r5["archived"] or "")
+                and (_hd29 / str(_r5["archived"])).read_bytes() == _b5,
+                f"实得 {_r5}")
+        _src29 = _insp29.getsource(build_inventory)
+        _i_arch = _src29.find("archive_previous_inventory()")
+        _i_wr = _src29.find("atomic_write_json(INVENTORY_PATH")
+        chk("㉙g `build_inventory` 里**留档调用在写清单之前**（挪后/删掉即红）",
+            0 <= _i_arch < _i_wr, f"arch@{_i_arch} write@{_i_wr}")
+    except Exception as e:                                       # noqa: BLE001
+        fail += 1
+        print(f"  ✗ 期望清单历史留存自检异常：{type(e).__name__}: {e}")
+
+    # 🔴 DEF-20261120-09（metrics 归档「D+1 未发布」与真失败分家）：台账 / 分流 / 补齐三段自检。
+    #    负例化身：① `_p == "404"` 改成 `in ("404","error")` ⇒ ㉚c 红（error 被洗成待补）；
+    #              ② upsert 里把 `first_seen` 也每次刷新 ⇒ ㉚a 红（超期判据随之外移）；
+    #              ③ 补齐链 rc≠0 也置 filled ⇒ ㉚e 红（把失败当成功）；
+    #              ④ from_raw_archive 回到"缺字节一律进 failed" ⇒ ㉚f 红。
+    try:
+        import inspect as _insp30
+        _d30 = Path(tempfile.mkdtemp(prefix="fact_pending30_"))
+        try:
+            _lp = _d30 / "metrics_待补.json"
+            _doc30 = pending_load(_lp)
+            chk("㉚a0 台账缺失 ⇒ 空骨架（不抛、schema=1）",
+                _doc30["schema"] == PENDING_SCHEMA and _doc30["units"] == [], f"实得 {_doc30}")
+            pending_upsert(_doc30, "2026-11-19", probe="404", source="b1", note="n1")
+            _fs30 = _doc30["units"][0]["first_seen"]
+            time.sleep(0.01)
+            pending_upsert(_doc30, "2026-11-19", probe="404", source="b1", note="n2")
+            chk("㉚a 同一日重复登记 ⇒ first_seen **只写一次**、last_probe 刷新、只 1 条",
+                len(_doc30["units"]) == 1
+                and _doc30["units"][0]["first_seen"] == _fs30
+                and _doc30["units"][0]["last_probe"] != _fs30
+                and _doc30["units"][0]["note"] == "n2",
+                f"实得 {_doc30['units']}")
+            pending_save(_doc30, _lp)
+            _back30 = pending_load(_lp)
+            chk("㉚a2 写后读回：原子写 + 行数一致（fail-closed）",
+                len(_back30["units"]) == 1 and _back30["units"][0]["day"] == "2026-11-19",
+                f"实得 {_back30}")
+            _old30 = (date.today() - timedelta(days=5)).isoformat()
+            _doc30["units"].append({"dataset": PENDING_DATASET, "day": "2026-11-15",
+                                    "state": "pending", "first_seen": _old30 + "T00:00:00+00:00",
+                                    "last_probe": _old30, "probe": "404", "from": "b1", "note": ""})
+            _n30 = len(_doc30["units"])
+            _exp30 = pending_expire(_doc30)
+            chk("㉚b 超期 3 天仍未发布 ⇒ state=expired 且**不删**（条目数不变）",
+                _exp30 == ["2026-11-15"] and len(_doc30["units"]) == _n30
+                and [u["state"] for u in _doc30["units"] if u["day"] == "2026-11-15"] == ["expired"],
+                f"实得 expired={_exp30} units={_doc30['units']}")
+            _sum30 = pending_summary(_doc30)
+            chk("㉚b2 汇总口径：pending/expired 分开点名",
+                _sum30["pending_days"] == ["2026-11-19"] and _sum30["expired_days"] == ["2026-11-15"],
+                f"实得 {_sum30}")
+            _cl30 = classify_archive_missing(
+                ["2026-11-19", "2026-11-18", "2026-11-17"],
+                probe=lambda d: {"2026-11-19": "404", "2026-11-18": "200",
+                                 "2026-11-17": "error"}[d])
+            chk("㉚c 分流：404 ⇒ pending（不计失败）；200/error ⇒ real（仍判失败，error 不洗白）",
+                [d for d, _ in _cl30["pending"]] == ["2026-11-19"]
+                and [d for d, _ in _cl30["real"]] == ["2026-11-17", "2026-11-18"],
+                f"实得 {_cl30}")
+            _cl30b = classify_archive_missing(
+                ["2026-11-17", "2026-11-20", "2026-11-21"],
+                probe=lambda d: "200", today=date(2026, 11, 22), due_lag=2)
+            chk("㉚c2 200 但在归档相位窗口外（day > today−2）⇒ late/pending、**不计关键失败**"
+                "（2026-11-23 C13：旧口径算 real ⇒ b1 rc=1 ⇒ b2~b7 全 skipped ⇒ 链不推进）",
+                [d for d, _ in _cl30b["late"]] == ["2026-11-21"]
+                and [d for d, _ in _cl30b["pending"]] == ["2026-11-21"]
+                and [d for d, _ in _cl30b["real"]] == ["2026-11-17", "2026-11-20"],
+                f"实得 {_cl30b}")
+            chk("㉚c3 探针 error 即使在窗口内也判 real（抖动不许把缺口洗成待补）",
+                [d for d, _ in classify_archive_missing(
+                    ["2026-11-21"], probe=lambda d: "error",
+                    today=date(2026, 11, 22))["real"]] == ["2026-11-21"])
+            chk("㉚c4 窗口边界：today−2 算\"已过窗口\"（200 ⇒ real），today−1 ⇒ late",
+                [d for d, _ in classify_archive_missing(
+                    ["2026-11-20"], probe=lambda d: "200",
+                    today=date(2026, 11, 22))["real"]] == ["2026-11-20"]
+                and [d for d, _ in classify_archive_missing(
+                    ["2026-11-21"], probe=lambda d: "200",
+                    today=date(2026, 11, 22))["late"]] == ["2026-11-21"])
+            chk("㉚c5 `ARCHIVE_DUE_LAG_DAYS` 与 `加密归档源.TAIL_LAG_DAYS` 必须同值（漂移即红）",
+                int(ARCHIVE_DUE_LAG_DAYS) == int(_archive_engine().TAIL_LAG_DAYS),
+                f"本层 {ARCHIVE_DUE_LAG_DAYS} vs 归档源 {_archive_engine().TAIL_LAG_DAYS}")
+            chk("㉚c6 半天守卫：有 deferred / 0 份 ⇒ 不物化；拉齐才物化（回退即红）",
+                archive_day_complete({"deferred": 290}, 232) is False
+                and archive_day_complete({"deferred": 0}, 522) is True
+                and archive_day_complete({}, 0) is False
+                and archive_day_complete({}, 3) is True)
+            chk("㉚c7 补齐链 argv 必须带 `--tail-lag 0`（否则 D+1 的待补日计划为空、链永远空转）",
+                '"--tail-lag", "0"' in _insp30.getsource(_pending_chain))
+            chk("㉚c8 归档源 JSON 进度解析：取 data.datasets.metrics.deferred",
+                archive_run_progress(
+                    'log line\n{"schema":1,"ok":true,"command":"cryptoarchive",'
+                    '"data":{"datasets":{"metrics":{"files":232,"deferred":290}}}}'
+                ).get("deferred") == 290
+                and archive_run_progress("no json here") == {}
+                and archive_run_progress("") == {})
+            _doc30 = pending_load(_lp)
+            _doc30["units"] = [u for u in _doc30["units"] if u["day"] == "2026-11-19"]
+            _doc30["units"][0]["state"] = "pending"
+            pending_save(_doc30, _lp)
+            _ok30 = pending_catchup(probe=lambda d: "200", chain=lambda d, **_k: 0,
+                                    path=_lp, max_days=1)
+            _after30 = pending_load(_lp)
+            chk("㉚d 探针 200 + 补齐链 rc=0 ⇒ state=filled（记录保留，不删）",
+                _ok30["filled"] == ["2026-11-19"]
+                and [u["state"] for u in _after30["units"]] == ["filled"],
+                f"实得 {_ok30} / {_after30['units']}")
+            pending_mark(_after30, "2026-11-19", "pending")
+            pending_save(_after30, _lp)
+            _bad30 = pending_catchup(probe=lambda d: "200", chain=lambda d, **_k: 7,
+                                     path=_lp, max_days=1)
+            _after30b = pending_load(_lp)
+            chk("㉚e 探针 200 但补齐链 rc=7 ⇒ **保持 pending**（note 记 rc，不许当成功）",
+                _bad30["filled"] == []
+                and [u["state"] for u in _after30b["units"]] == ["pending"]
+                and "rc=7" in str(_after30b["units"][0].get("note")),
+                f"实得 {_bad30} / {_after30b['units']}")
+            _skip30 = pending_catchup(probe=lambda d: "404", chain=lambda d, **_k: 0,
+                                      path=_lp, max_days=1)
+            chk("㉚e2 探针仍 404 ⇒ 不调补齐链、只刷新 last_probe（仍 pending）",
+                _skip30["filled"] == [] and [u["state"] for u in pending_load(_lp)["units"]] == ["pending"]
+                and _skip30["skipped"] and _skip30["skipped"][0]["probe"] == "404",
+                f"实得 {_skip30}")
+        finally:
+            shutil.rmtree(_d30, ignore_errors=True)
+        _fra_src30 = _insp30.getsource(from_raw_archive)
+        chk("㉚f 接线：`from_raw_archive` 走 `classify_archive_missing(` + 写 `pending_days`，"
+            "且旧的『缺字节一律进 failed』文案已消失（回退即红）",
+            "classify_archive_missing(" in _fra_src30
+            and "pending_days" in _fra_src30
+            and "原始层没有归档字节（本次点名请求）" not in _fra_src30,
+            "缺 classify/pending_days 或旧文案仍在")
+    except Exception as e:                                       # noqa: BLE001
+        fail += 1
+        print(f"  ✗ metrics 待补台账自检异常：{type(e).__name__}: {e}")
     print(f"自检：{ok} 通过 / {fail} 失败")
     return 0 if fail == 0 else 1
 
 
 DAY_SOURCE_PATH: Path = FACT_CRYPTO / "_state" / "day_source.parquet"
+
+#: **F5 分支 3**（2026-11-20 老板签字「事实层 ⊇ 账本」）的封闭归因枚举。
+#: 只许这三个值 —— 越界即红（判据侧 `加密事实层质检.f5_ledger_gap_evidence` 硬编码同一份元组）。
+LEDGER_GAP_REASONS: tuple[str, ...] = ("source_window_expired", "single_channel_partial",
+                                       "archive_overlay_rows")
+#: 差异账本里「账本侧行数」该取哪一列（与 F5 现口径逐字一致，别在两处各写一份判断）。
+_LEDGER_GAP_ROWS_COL: dict[str, str] = {
+    "raw_short": "lake_rows", "raw_half_shard": "lake_rows",
+    "raw_fuller": "raw_rows", "raw_only": "raw_rows",
+}
+
+
+def ledger_gap_reason(*, kind: str, freq: str, raw_rows: int, lake_rows: int, gap: int,
+                      day_source_kind: str = "", source_detail: str = "") -> str | None:
+    """「事实层 > 账本」的**归因判定**（纯函数，供工具与自检共用；返回 `None` = 不归因）。
+
+    规则（lead 2026-11-20 批，**顺序敏感、先命中先得**）：
+      ① `day_source.conflict_kind == "source_window_expired"` ⇒ `source_window_expired`
+      ② **仅限 `kind=="raw_half_shard"` 且 `freq=="1d"`**：`gap == raw_rows`
+         （`fact == lake_rows + raw_rows`，两通道并集；例 2024-03-01 262 = 192 + 70）⇒
+         `single_channel_partial`
+      ③ 同一限定内：`raw_rows < lake_rows` 且 `lake_rows - raw_rows == gap` ⇒ 同上
+      ④ `source_detail` 含「叠加层」 ⇒ `archive_overlay_rows`
+      ⑤ 其余 ⇒ `None`（**不归因、保持红**；111 条属此列，见证据 `证据_F5_未归因_111条.md`）
+
+    ⚠️ ②③ 的**适用范围必须钉死在 kline/1d**：`funding` / 统计族的 `raw_fuller`/`raw_only`
+       账本字段语义不同（`raw_rows` 是单通道行数，不是"额外通道"），套用就是发明口径
+       ⇒ 自检 `㉕a~㉕c` 专门钉这条边界（funding 套用必 **不归因**）。
+    """
+    if day_source_kind == "source_window_expired":
+        return "source_window_expired"
+    if kind == "raw_half_shard" and freq == "1d":
+        if raw_rows > 0 and raw_rows < lake_rows and gap == raw_rows:
+            return "single_channel_partial"
+        if raw_rows < lake_rows and (lake_rows - raw_rows) == gap:
+            return "single_channel_partial"
+    if "叠加层" in str(source_detail or ""):
+        return "archive_overlay_rows"
+    return None
+
+
+def _conflict_ledger_index(path: Path | None = None) -> dict:
+    """读差异账本 ⇒ `{(dataset, freq, day): item}`（F5 用的账本侧行数就从这里来）。
+
+    ⚠️ **账本是快照**：条目缺 `lake_rows`/`raw_rows` 的单元**不进索引**（调用方按"未归因"处理），
+    绝不拿 0 顶替 —— 那会把"账本没记"伪装成"账本 0 行"。
+    """
+    p = Path(path) if path is not None else CONFLICT_PATH
+    if not p.is_file():
+        return {}
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:                                            # noqa: BLE001
+        return {}
+    out: dict = {}
+    for it in (doc.get("items") or []):
+        if not isinstance(it, dict):
+            continue
+        ds_, fq_, day_ = (str(it.get("dataset") or ""), str(it.get("freq") or ""),
+                          str(it.get("day") or ""))
+        # 🔴 `freq` 对非 kline 表**本来就是空串**（契约如此）⇒ 不能用 `all()` 判"键齐全"，
+        #    否则 funding/open_interest/… 会被整片丢掉（2026-11-20 实测：只剩 kline 的 5,899 条）。
+        if ds_ and day_:
+            out[(ds_, fq_, day_)] = it
+    return out
+
+
+def _daysource_kind_index(path: Path | None = None) -> dict:
+    """读 `day_source.parquet` ⇒ `{(dataset, freq, day): conflict_kind}`（**只读**）。"""
+    p = Path(path) if path is not None else DAY_SOURCE_PATH
+    if not p.is_file():
+        return {}
+    try:
+        import duckdb as _dd
+        con = _dd.connect()
+        rows = con.execute(
+            f"SELECT dataset, coalesce(freq, ''), CAST(day AS VARCHAR), "
+            f"coalesce(conflict_kind, '') FROM read_parquet('{p.as_posix()}')").fetchall()
+        con.close()
+    except Exception:                                            # noqa: BLE001
+        return {}
+    return {(str(a), str(b), str(c)): str(d) for a, b, c, d in rows}
+
+
+def attest_ledger_gap(*, dry_run: bool = True, datasets: tuple | list | None = None,
+                      limit: int = 0, root: Path | None = None,
+                      conflict_path: Path | None = None,
+                      daysource_path: Path | None = None) -> dict:
+    """**F5 分支 3 的 attestation 工具**：给「事实层 > 账本」的单元补 `_meta.ledger_gap_attested`。
+
+    规则（**老板 2026-11-20 签字口径**，全部写死在函数里以便复核）：
+      · 只处理 `fact_rows > ledger_rows` 的差异单元（等于/小于不碰，交原严格等式判红）；
+      · `reason` 判定顺序（**先命中先得**，都不命中 ⇒ **不写**、计入 `unattributed`）：
+          ① `day_source.conflict_kind == "source_window_expired"` ⇒ `source_window_expired`
+          ② `raw_rows < lake_rows` 且 `lake_rows - raw_rows == gap` ⇒ `single_channel_partial`
+          ③ `_meta.source_detail` 含「叠加层」 ⇒ `archive_overlay_rows`
+      · **只写 `_meta`**（`ledger_gap_attested = {gap, reason, at, by}`），**不动 parquet、不改行数**；
+      · 写完**读回校验**：重算 gap 必须等于写入值、`_meta.rows` 必须等于文件行数，否则 rc≠0。
+
+    为什么必须"现场重算 + 封闭枚举"：`gap` 若从 attestation 里读，补一行假行就能蒙过；
+    `reason` 若自由文本，"因为我说了"就能让任何差额变绿 —— 这两条是这一支唯一的牙。
+    """
+    root = Path(root) if root is not None else FACT_CRYPTO
+    ds_filter = tuple(datasets) if datasets else None
+    conf = _conflict_ledger_index(conflict_path)
+    dskind = _daysource_kind_index(daysource_path)
+    plan: list[dict] = []
+    unattributed: list[dict] = []
+    scanned = 0
+    candidates = 0
+    for (ds, fq, day), it in sorted(conf.items()):
+        if ds_filter and ds not in ds_filter:
+            continue
+        col = _LEDGER_GAP_ROWS_COL.get(str(it.get("kind") or ""))
+        if not col:
+            continue
+        ledger = it.get(col)
+        if ledger is None:
+            continue
+        scanned += 1
+        p = fact_path(ds, fq, day, root)
+        if not p.is_file():
+            continue
+        try:
+            import pyarrow.parquet as _pq
+            fact = int(_pq.ParquetFile(p).metadata.num_rows)
+        except Exception as ex:                                  # noqa: BLE001
+            unattributed.append({"dataset": ds, "freq": fq, "day": day,
+                                 "why": f"读 footer 失败：{ex}"})
+            continue
+        gap = fact - int(ledger)
+        if gap <= 0:
+            continue
+        candidates += 1
+        md = _meta_doc(ds, fq, day, root) or {}
+        detail = str(md.get("source_detail") or "")
+        ck = dskind.get((ds, fq, day), "")
+        try:
+            _raw, _lake = int(it.get("raw_rows") or 0), int(it.get("lake_rows") or 0)
+        except Exception:                                        # noqa: BLE001
+            _raw = _lake = 0
+        if ck == "source_window_expired":
+            reason = "source_window_expired"
+        else:
+            reason = ledger_gap_reason(kind=str(it.get("kind") or ""), freq=fq,
+                                      raw_rows=_raw, lake_rows=_lake, gap=gap,
+                                      day_source_kind=ck, source_detail=detail)
+        if reason is None:
+            unattributed.append({"dataset": ds, "freq": fq, "day": day, "fact": fact,
+                                 "ledger": int(ledger), "gap": gap,
+                                 "day_source_kind": ck,
+                                 "why": "三条归因规则都不命中"})
+            continue
+        plan.append({"dataset": ds, "freq": fq, "day": day, "fact": fact,
+                     "ledger": int(ledger), "gap": gap, "reason": reason,
+                     "meta": str(meta_path(ds, fq, day, root)), "path": str(p)})
+        if limit and len(plan) >= int(limit):
+            break
+    out: dict = {"dry_run": bool(dry_run), "scanned": scanned, "candidates": candidates,
+                 "would_write": len(plan), "unattributed": len(unattributed),
+                 "unattributed_samples": unattributed[:10],
+                 "by_reason": {}, "written": 0, "verified": 0, "failed": []}
+    for r in plan:
+        out["by_reason"][r["reason"]] = out["by_reason"].get(r["reason"], 0) + 1
+    out["plan_samples"] = [{k: r[k] for k in ("dataset", "freq", "day", "fact", "ledger",
+                                             "gap", "reason")} for r in plan[:10]]
+    if dry_run:
+        return out
+    at = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for r in plan:
+        mp = Path(r["meta"])
+        try:
+            doc = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception as ex:                                  # noqa: BLE001
+            out["failed"].append(f"{r['dataset']}/{r['freq'] or '-'}/{r['day']}: 读 _meta 失败 {ex}")
+            continue
+        doc["ledger_gap_attested"] = {"gap": r["gap"], "reason": r["reason"],
+                                      "at": at, "by": "attest-ledger-gap"}
+        atomic_write_json(mp, doc)
+        # 读回校验：gap 与现场重算相等、`_meta.rows` 与文件一致、parquet 未动（footer 仍 fact）
+        try:
+            import pyarrow.parquet as _pq2
+            _fact2 = int(_pq2.ParquetFile(Path(r["path"])).metadata.num_rows)
+            _back = json.loads(mp.read_text(encoding="utf-8")).get("ledger_gap_attested") or {}
+            if _fact2 != r["fact"]:
+                out["failed"].append(f"{r['day']}: parquet 行数变了（{r['fact']}→{_fact2}）")
+                continue
+            if int(_back.get("gap", -1)) != _fact2 - r["ledger"]:
+                out["failed"].append(f"{r['day']}: 读回 gap 与重算不符")
+                continue
+            out["verified"] += 1
+            out["written"] += 1
+        except Exception as ex:                                  # noqa: BLE001
+            out["failed"].append(f"{r['day']}: 读回失败 {ex}")
+    return out
 
 
 def _daysource_stale_problem(ds_emitted_at, conflicts_generated_at) -> str | None:
@@ -3491,6 +5836,26 @@ def emit_day_source() -> dict:
         citems = []
     ckind = {(it.get("dataset"), it.get("freq") or "", it.get("day")): str(it.get("kind") or "")
              for it in citems}
+    # 🔴 DEF-20261120-10：台账 `delta` 先按「事实层（全部 period）− 旧库」刷新一次。
+    #   必须在写 `day_source`（`emitted_at`）**之前**做：`加密事实层质检.py` 的陈旧判据要求
+    #   `day_source.emitted_at >= source_conflicts.generated_at`，反了就会红。
+    #   只改 `raw_only`/`raw_fuller` 的 `delta`（+ 留痕 `fact_rows`/`delta_basis`），
+    #   `raw_rows`/`lake_rows`/`kind` 不动 —— 口径见 `refresh_conflict_deltas()` 上方长注释。
+    if citems:
+        _dr = refresh_conflict_deltas(cdoc)
+        if _dr.get("changed"):
+            cdoc["generated_at"] = _now()
+            atomic_write_json(CONFLICT_PATH, cdoc)
+            print(f"  ℹ 差异账本 delta 改口径（含派生 period）：改 {_dr['changed']} 条"
+                  f" / 核对 {_dr['checked']} 条"
+                  f"（{_dr['by_kind']}；无事实层跳过 {_dr['skipped_no_fact']} 条）⇒ "
+                  f"{CONFLICT_PATH.name} 已重写")
+            for _s in _dr.get("samples") or []:
+                print(f"      · {_s['dataset']}/{_s['freq'] or '-'}/{_s['day']} "
+                      f"{_s['kind']}：raw {_s['raw_rows']} / lake {_s['lake_rows']} / "
+                      f"事实层 {_s['fact_rows']:,} ⇒ delta {_s['delta']:+,}")
+        else:
+            print(f"  ℹ 差异账本 delta 已是新口径（核对 {_dr['checked']} 条 / 无改动）")
     # 「原始层覆盖到的 (ds,fq,day)」—— 从**原始层窗口缓存**（`--plan` 写的）取，
     # 只用来区分 `source_skipped`（当天根本没分片）与 `raw_short`（有分片但不够）。
     _raw_covered: set[tuple[str, str, str]] = set()
@@ -3975,6 +6340,20 @@ def main(argv: list) -> int:
                               "problem": _prob},
               code="" if _prob is None else "daysource_stale")
         return 0 if _prob is None else 1
+    if opts.get("attest_ledger_gap"):
+        # **F5 分支 3** 的 attestation 工具（2026-11-20 老板签字）：只写 `_meta`，不动 parquet。
+        _ds_f = tuple(opts["datasets"]) if opts.get("datasets") else None
+        _d = attest_ledger_gap(dry_run=bool(opts.get("dry_run")), datasets=_ds_f,
+                               limit=int(opts.get("limit") or 0))
+        log(f"attest-ledger-gap：扫描 {_d['scanned']} 单元｜差额为正 {_d['candidates']} 个｜"
+            f"{'将写' if _d['dry_run'] else '已写'} {_d['would_write']} 条｜"
+            f"未归因 {_d['unattributed']} 条｜按归因 {_d['by_reason']}")
+        if _d["failed"]:
+            for _m in _d["failed"][:5]:
+                log(f"  ✗ {_m}")
+        _emit(not _d["failed"], {"attest_ledger_gap": _d},
+              code="" if not _d["failed"] else "attest_verify_failed")
+        return 0 if not _d["failed"] else 1
     if opts.get("emit_raw_fuller"):
         d = emit_raw_fuller()
         _emit(True, {"raw_fuller_units": d})
@@ -3993,6 +6372,16 @@ def main(argv: list) -> int:
         _emit(rc == 0, {"self_test": {"ok": rc == 0}},
                   code="" if rc == 0 else "self_test_failed")
         return rc
+    if opts.get("pending_status"):
+        # 只读视图（给证据/门禁/人看）：不探针、不补齐、不碰原始层与湖。
+        _doc = pending_load()
+        _exp = pending_expire(_doc)
+        if _exp:
+            pending_save(_doc)
+        log(f"待补台账 {PENDING_LEDGER}：{pending_summary(_doc)}")
+        _emit(True, {"pending": pending_summary(_doc), "ledger": str(PENDING_LEDGER),
+                     "expired_now": _exp, "units": _doc.get("units") or []})
+        return 0
     act = [k for k in ("plan", "from_lake", "from_raw", "merge_vision", "verify",
                        "rebuild_progress", "emit_day_source", "emit_raw_fuller")
            if opts.get(k)][0]
@@ -4054,10 +6443,27 @@ def main(argv: list) -> int:
     if hb is not None:
         hb.beat(0)
     try:
+        # 🔴 DEF-20261120-09：`--pending-catchup`（b1 开头调用）—— 先探一次台账里的待补日，
+        #    归档已发布（200）就把那天的原始层 + 事实层补齐。**失败只留痕，不改本轮 rc**
+        #    （否则"源侧抖动"又会把 b1 打成红的，等于没修）。
+        _pcup = None
+        if act == "from_raw" and opts.get("pending_catchup"):
+            _pcup = pending_catchup(
+                budget_s=float(opts.get("pending_budget") or 300.0),
+                max_days=int(opts.get("pending_max") or 1))
         if act == "from_lake":
             res = from_lake(con, opts, prog, hb, inv, raw_cov)
         else:
             res = from_raw(con, opts, prog, hb, inv)
+        if _pcup is not None:
+            res["pending_catchup"] = _pcup
+    except CS.CryptoSourceError as ex:
+        # 🔴 2026-11-20（WAIT-20261117-09）：退市日来源读不到 ⇒ **拒写**（fail-closed）。
+        #    旧行为是打一行"fail-open 保留零量尾"然后照写 —— 那等于让"裁剪判据失效"静默通过。
+        log(f"  ✗ 拒写（fail-closed）：{ex}")
+        _emit(False, {"delivery_unresolved": str(ex)},
+              code="delivery_unresolved", msg=str(ex))
+        return 1
     finally:
         if hb is not None:
             hb.close()

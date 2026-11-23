@@ -655,12 +655,6 @@ def stats(domain: str | None = None) -> dict:
 _log_sink = None
 
 
-def bind_log(sink) -> None:
-    """可选：绑定统一日志的 `_LOG`（`sink.info(msg)`）。不绑则只 print。"""
-    global _log_sink
-    _log_sink = sink
-
-
 def _note(msg: str) -> None:
     print("  " + msg, flush=True)
     if _log_sink is not None:

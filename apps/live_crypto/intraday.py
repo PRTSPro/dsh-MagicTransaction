@@ -79,7 +79,9 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 #: 老板批准实盘支持研究前沿所在的 4h/1d；两处各写一份迟早会漂移）。
 BAR_MS = dict(bars_cache.INTERVAL_MS)
 
-DEFAULT_STRATEGY_REL = "apps/strategy/examples/crypto/crypto_panic_rev_5m_2layer.py"
+# 2026-11-22 该策略按 review 归档；保留它作 intraday 引擎的回归基准（路径指向 _retired，行为不变；
+# 真实部署走活跃指针 `active.py`，指针缺省才会落到这里）
+DEFAULT_STRATEGY_REL = "apps/strategy/examples/crypto/_retired/crypto_panic_rev_5m_2layer.py"
 
 
 # ───────────────────── 引擎能力面：这台引擎能承载策略的哪几条腿 ─────────────────────

@@ -17,7 +17,7 @@ r"""组合策略「装载窗口内行号年龄门槛」必须声明绝对起算�
 
 ## 判据（五组，全部能变红）
 
-1. 🔴 **全员声明扫描（主判据）**：扫 `apps/strategy/examples/crypto/crypto_magic_*.py` 全部组合文件。
+1. 🔴 **全员声明扫描（主判据）**：扫 `apps/strategy/examples/crypto/magic/crypto_magic_*.py` 全部组合文件（家族目录，2026-11-22 布局）。
    「装载窗口内行号年龄门槛」的机械定义（两条同时成立）：
    ① 存在别名 `<a>` 由 `row_number() OVER (PARTITION BY <标的> ORDER BY time) AS <a>` 定义
       —— 它数的是**本次装载窗口内**的 bar 序号（`ctx.sql_signal` 把物化 parquet 建成 `bars` 视图）；
@@ -32,7 +32,7 @@ r"""组合策略「装载窗口内行号年龄门槛」必须声明绝对起算�
 4. **端到端变红**：在**临时目录**造 3 个样例文件，跑**同一套扫描代码**，断言三态齐备
    （`FAIL` 在役缺 / `SKIP` 留档缺 / `PASS` 已声明）且 FAIL 点名正确文件。
    ⇒ 这就是"新派生组合漏了会被抓"的实证。
-5. **覆盖面自证**：扫描文件数 == glob 数；命中门槛的集合必须**包含** `crypto_magic_r4b.py` 与
+5. **覆盖面自证**：扫描文件数 == rglob 数（家族目录递归）；命中门槛的集合必须**包含** `crypto_magic_r4b.py` 与
    `crypto_magic_r5.py`（防"glob 断了 / 正则失效 ⇒ 空扫假绿"）；命中数 > 0。
 
 ## 不判什么（分工，别混）
@@ -209,13 +209,13 @@ def current_leg_shas() -> dict:
     """当前腿文件 sha256[:16]（= compose 写进生成元数据的那种指纹）。"""
     import hashlib
     return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()[:16]
-            for p in sorted(CRYPTO.glob("*.py"))}
+            for p in sorted(CRYPTO.rglob("*.py")) if "_retired" not in p.parts}
 
 
 def scan_dir(d: Path, leg_shas: dict) -> list[dict]:
     """扫一个目录下的 `crypto_magic_*.py` → 每文件一行 {name, verdict, detail, gates}。"""
     rows: list[dict] = []
-    for f in sorted(d.glob(GLOB)):
+    for f in sorted(d.rglob(GLOB)):
         row = {"name": f.name}
         try:
             sql, cfg, doc = load_composite(f)
@@ -237,6 +237,30 @@ def scan_dir(d: Path, leg_shas: dict) -> list[dict]:
         rows.append({**row, "verdict": verdict, "detail": f"{detail}｜{why}",
                      "gates": detect_age_gates(sql)[1]})
     return rows
+
+
+def active_composites(leg_shas: dict) -> list[Path]:
+    """真目录里「**在役**（生成元数据腿 sha 全当前）+ 含可删 `bars_start` 行」的生成组合。
+
+    为什么需要它（2026-11-17）：负例原先**写死** `crypto_magic_r4b.py`。一旦该文件的腿 sha 过期
+    （= compose 已无法复现 ⇒ 判据按「历史留档」判 SKIP），负例就永远等不到 FAIL —— 实测正是这样
+    静默退化成 SKIP（2026-11-17 live 块 +13 行把 r4b 的腿 sha 顶过期）。⇒ 负例必须**从元数据挑在役
+    组合**；一个都挑不到时由调用处**明确判红**，不许拿 SKIP 冒充绿。
+    """
+    out: list[Path] = []
+    for f in sorted(CRYPTO.rglob(GLOB)):
+        try:
+            _sql, _cfg, doc = load_composite(f)
+        except Exception:  # noqa: BLE001
+            continue  # 解析不了的由 scan_dir 判红，负例素材不重复计
+        legs = meta_legs(doc)
+        if legs is None:
+            continue  # 手写文件没有"腿 sha 过期"这回事；本负例要的是"可复现的在役生成物"
+        if any(leg_shas.get(str(l.get("file"))) != l.get("sha256") for l in legs):
+            continue  # 历史留档
+        if re.search(r'\n[ \t]*"bars_start":[ \t]*"[^"]*",', f.read_text(encoding="utf-8")):
+            out.append(f)
+    return out
 
 
 # ─────────────────────────── 合成源码（自证用） ───────────────────────────
@@ -350,21 +374,31 @@ def main() -> int:  # noqa: PLR0915
         ok("FAIL 计数 == 2（= bad_current + handwritten_bad），不是\"扫了个寂寞\"",
            n_fail == 2, n_fail)
 
-        # 2b. **真实在役文件的副本**：把 r4b 的 `bars_start` 那行删掉 ⇒ 必须 FAIL。
-        #     为什么用副本：`crypto_magic_r4b.py` / `r5.py` 不在本单写权内（禁止改）；
+        # 2b. **真实在役文件的副本**：把它的 `bars_start` 那行删掉 ⇒ 必须 FAIL。
+        #     为什么用副本：装备文件不在本单写权内（禁止改）；
         #     而"删掉就红"才是这条判据的真值表 —— 副本走的是**同一个** scan_dir。
-        real_src = (CRYPTO / "crypto_magic_r4b.py").read_text(encoding="utf-8")
-        stripped = re.sub(r'\n[ \t]*"bars_start":[ \t]*"[^"]*",', "", real_src, count=1)
-        ok("夹具：从 r4b 副本里确实删掉了 CONFIG 的 bars_start 行",
-           stripped != real_src
-           and not re.search(r'\n[ \t]*"bars_start":[ \t]*"[^"]*",', stripped),
-           "正则没命中 ⇒ 下面的红不自证")
-        (tmp2 := tmp / "mut").mkdir(exist_ok=True)
-        (tmp2 / "crypto_magic_zz_r4b_no_bars_start.py").write_text(stripped, encoding="utf-8")
-        mrows = {r["name"]: r for r in scan_dir(tmp2, leg_shas)}
-        m = mrows.get("crypto_magic_zz_r4b_no_bars_start.py", {})
-        ok("真实在役组合的『删掉 bars_start』副本 ⇒ **FAIL**（r5 当时就是这个状态）",
-           m.get("verdict") == "FAIL", m.get("detail"))
+        #     🔴 2026-11-17：**不再写死 r4b** —— 从生成元数据里挑在役组合；挑不到就判红（fail-closed），
+        #     因为此时负例什么也没证明（旧写法在 r4b 腿 sha 过期后静默退化成 SKIP，2026-11-17 实测）。
+        act = active_composites(leg_shas)
+        ok("负例素材：真目录里挑得到「在役 + 含 bars_start」的生成组合（挑不到 ⇒ 负例失效 = 判红）",
+           bool(act),
+           "在役生成组合 0 个：先把某条组合重生成到与腿文件一致，否则「删 bars_start ⇒ FAIL」证明不了任何事")
+        if act:
+            src_f = act[0]
+            print(f"  负例素材：{src_f.name}（在役生成组合 {len(act)} 个：{', '.join(p.name for p in act)}）")
+            real_src = src_f.read_text(encoding="utf-8")
+            stripped = re.sub(r'\n[ \t]*"bars_start":[ \t]*"[^"]*",', "", real_src, count=1)
+            ok(f"夹具：从 {src_f.name} 副本里确实删掉了 CONFIG 的 bars_start 行",
+               stripped != real_src
+               and not re.search(r'\n[ \t]*"bars_start":[ \t]*"[^"]*",', stripped),
+               "正则没命中 ⇒ 下面的红不自证")
+            (tmp2 := tmp / "mut").mkdir(exist_ok=True)
+            dst = tmp2 / f"crypto_magic_zz_{src_f.stem}_no_bars_start.py"
+            dst.write_text(stripped, encoding="utf-8")
+            mrows = {r["name"]: r for r in scan_dir(tmp2, leg_shas)}
+            m = mrows.get(dst.name, {})
+            ok(f"真实在役组合 {src_f.name} 的『删掉 bars_start』副本 ⇒ **FAIL**（r5 当时就是这个状态）",
+               m.get("verdict") == "FAIL", m.get("detail"))
     finally:
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)
@@ -372,8 +406,8 @@ def main() -> int:  # noqa: PLR0915
     # ── 组 3：真目录全员扫描 ──
     print(f"== 3. 真目录扫描：{CRYPTO.name}\\{GLOB} ==")
     rows = scan_dir(CRYPTO, leg_shas)
-    n_glob = len(list(CRYPTO.glob(GLOB)))
-    ok(f"扫描文件数 == glob 数（{len(rows)} == {n_glob}）", len(rows) == n_glob,
+    n_glob = len(list(CRYPTO.rglob(GLOB)))
+    ok(f"扫描文件数 == rglob 数（家族目录递归）（{len(rows)} == {n_glob}）", len(rows) == n_glob,
        f"rows={len(rows)} glob={n_glob}")
     hits = [r for r in rows if r["gates"]]
     print(f"  {'文件':34s}{'门槛':28s}判读")

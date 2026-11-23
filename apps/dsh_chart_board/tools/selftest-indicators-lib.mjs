@@ -3,10 +3,11 @@
  * selftest-indicators-lib.mjs —— 指标库自检（可证伪，rc=1 即红）。
  *
  * 覆盖：
- *   A. 生成的 chunk 能执行，meta 齐全（13 变体 / 11 族 / 每变体有参数与描述）；
+ *   A. 生成的 chunk 能执行，meta 齐全（14 变体 / 12 族 / 每变体有参数与描述）；
  *   B. chunk 的 sourceHash 与**当前源码**重算的 hash 一致（防"改了库没重建"）；
- *   C. 5 个 cb 指标与**独立的朴素实现**逐点对拍（≤1e-9），含前导 null 与等长断言；
- *   D. `er` 与 `er_signed` 绝对值恒等（口径交叉校验）。
+ *   C. 7 个 cb 指标与**独立的朴素实现**逐点对拍（≤1e-9），含前导 null 与等长断言；
+ *   D. `er` 与 `er_signed` 绝对值恒等（口径交叉校验）；
+ *   E. VWAP 三线：各自窗口 / 互不串线 / turnover 缺失回退 / 坏根跳过 / 前导 null。
  */
 import { readFileSync } from 'node:fs'
 import { join, dirname, resolve } from 'node:path'
@@ -26,6 +27,17 @@ const report = (name, got, want, eps = 1e-9) => {
   let bad = 0, first = -1
   for (let i = 0; i < Math.min(got.length, want.length); i++) {
     if (!near(got[i], want[i], eps)) { bad++; if (first < 0) first = i }
+  }
+  ok(bad === 0, `${name}: ${bad} 点不一致（首处 i=${first} got=${first >= 0 ? got[first] : '-'} want=${first >= 0 ? want[first] : '-'}）`)
+}
+/** 相对容差对拍（VWAP 前缀和相减有 ~1e-15 相对误差，绝对 1e-9 在价格量级上过严）。 */
+const reportRel = (name, got, want, rel = 1e-9) => {
+  ok(got.length === want.length, `${name}: 长度 ${got.length} != ${want.length}`)
+  let bad = 0, first = -1
+  for (let i = 0; i < Math.min(got.length, want.length); i++) {
+    const a = got[i], b = want[i]
+    const pass = (a === null || b === null) ? a === b : Math.abs(a - b) <= rel * Math.max(1, Math.abs(b))
+    if (!pass) { bad++; if (first < 0) first = i }
   }
   ok(bad === 0, `${name}: ${bad} 点不一致（首处 i=${first} got=${first >= 0 ? got[first] : '-'} want=${first >= 0 ? want[first] : '-'}）`)
 }
@@ -62,7 +74,7 @@ for (const mk of Object.values(meta.markets)) {
 ok(variants.length > 0, '指标库没有任何变体')
 const cbIds = variants.filter((v) => v.engine === 'cb').map((v) => v.id)
 ok(Object.keys(calc).length === cbIds.length, `cb calc 数 ${Object.keys(calc).length} != meta 里的 cb 变体数 ${cbIds.length}`)
-for (const id of ['cmo', 'vhf', 'er', 'er_signed', 'price_corr', 'new2']) ok(typeof calc[id] === 'function', `${id}: 缺 calc`)
+for (const id of ['cmo', 'vhf', 'er', 'er_signed', 'price_corr', 'new2', 'vwap']) ok(typeof calc[id] === 'function', `${id}: 缺 calc`)
 
 // ---------- 4. 合成 bars ----------
 const N = 240
@@ -73,7 +85,7 @@ for (let i = 0; i < N; i++) {
   const o = price * (1 + 0.0005 * Math.sin(i))
   const h = Math.max(o, price) * 1.001
   const l = Math.min(o, price) * 0.999
-  bars.push({ timestamp: 1700000000000 + i * 300000, open: o, high: h, low: l, close: price, volume: 100 + i })
+  bars.push({ timestamp: 1700000000000 + i * 300000, open: o, high: h, low: l, close: price, volume: 100 + i, turnover: (100 + i) * (o + h + l + price) / 4 })
 }
 const C = bars.map((b) => b.close)
 const prefix = (() => { const p = new Array(N).fill(0); for (let i = 1; i < N; i++) p[i] = p[i - 1] + Math.abs(C[i] - C[i - 1]); return p })()
@@ -165,6 +177,26 @@ function naiveNEW2(s, l, net, er, scale) {
   }
   return out
 }
+/** bar 的成交额：有 turnover 且合法就用它，否则典型价 × 成交量（与口径文档一致）。 */
+function pvOf(b) {
+  const v = Number(b.volume)
+  let pv = Number(b.turnover)
+  if (!Number.isFinite(pv) || pv < 0) pv = ((Number(b.high) + Number(b.low) + Number(b.close)) / 3) * v
+  return { v, pv, valid: Number.isFinite(v) && v > 0 && Number.isFinite(pv) }
+}
+/** 朴素滚动 VWAP：窗口逐点重算（O(N·n)），与实现的前缀和是两条路径。 */
+function naiveVWAPRoll(src, n) {
+  const out = new Array(src.length).fill(null)
+  for (let i = n - 1; i < src.length; i++) {
+    let cumPV = 0, cumV = 0
+    for (let k = i - n + 1; k <= i; k++) {
+      const { v, pv, valid } = pvOf(src[k])
+      if (valid) { cumPV += pv; cumV += v }
+    }
+    out[i] = cumV > 0 ? cumPV / cumV : null
+  }
+  return out
+}
 
 // ---------- 6. 对拍 ----------
 report('cmo(7,1)', calc.cmo(bars, { n: 7, m: 1 }).cmo, naiveCMO(7, 1))
@@ -188,6 +220,58 @@ ok(calc.price_corr(bars, { n: 7 }).corr.slice(0, 6).every((v) => v === null), 'p
 ok(calc.vhf(bars, { n: 20, a: 1, p: 1 }).vhf.slice(0, 20).every((v) => v === null), 'vhf 前 20 根不是 null')
 ok(calc.new2(bars, { short: 4, long: 16, net: 21, er: 42, scale: 100 }).new2.slice(0, 42).every((v) => v === null), 'new2 前 42 根不是 null')
 ok(calc.cmo(bars, { n: 7, m: 1 }).cmo.length === N, 'cmo 长度 != bars')
+
+// ---------- 7. VWAP 三线专项 ----------
+const vw = calc.vwap(bars, { p1: 20, p2: 60, p3: 120 })
+reportRel('vwap1(20)', vw.vwap1, naiveVWAPRoll(bars, 20))
+reportRel('vwap2(60)', vw.vwap2, naiveVWAPRoll(bars, 60))
+reportRel('vwap3(120)', vw.vwap3, naiveVWAPRoll(bars, 120))
+ok(vw.vwap1.slice(0, 19).every((v) => v === null), 'VWAP1(20) 前 19 根不是 null')
+ok(vw.vwap1[19] !== null, 'VWAP1(20) 第 20 根本该有值')
+ok(vw.vwap2.slice(0, 59).every((v) => v === null), 'VWAP2(60) 前 59 根不是 null')
+ok(vw.vwap2[59] !== null, 'VWAP2(60) 第 60 根本该有值')
+ok(vw.vwap3.slice(0, 119).every((v) => v === null), 'VWAP3(120) 前 119 根不是 null')
+ok(vw.vwap3[119] !== null, 'VWAP3(120) 第 120 根本该有值')
+
+// 三线必须真的不同（防实现只算一条再复制）；参数顺序不得改变对应关系
+const firstDiff = (a, b) => a.findIndex((v, i) => v !== null && b[i] !== null && Math.abs(v - b[i]) > 1e-12)
+ok(firstDiff(vw.vwap1, vw.vwap2) >= 0, 'VWAP1 与 VWAP2 完全相同，疑似共用同一窗口')
+ok(firstDiff(vw.vwap1, vw.vwap3) >= 0, 'VWAP1 与 VWAP3 完全相同，疑似共用同一窗口')
+const vwRev = calc.vwap(bars, { p1: 60, p2: 20, p3: 2 })
+reportRel('vwap1(乱序 60)', vwRev.vwap1, naiveVWAPRoll(bars, 60))
+reportRel('vwap2(乱序 20)', vwRev.vwap2, naiveVWAPRoll(bars, 20))
+reportRel('vwap3(乱序 2)', vwRev.vwap3, naiveVWAPRoll(bars, 2))
+
+// 缺省参数必须落到 20/60/120（看板不传参时走默认）
+const vwDef = calc.vwap(bars, {})
+reportRel('vwap1(默认)', vwDef.vwap1, naiveVWAPRoll(bars, 20))
+reportRel('vwap2(默认)', vwDef.vwap2, naiveVWAPRoll(bars, 60))
+reportRel('vwap3(默认)', vwDef.vwap3, naiveVWAPRoll(bars, 120))
+
+// 首根有值必等于窗口内 PV/V（窗口边界不能偏一根）
+ok(near(vw.vwap1[19], (() => {
+  let pv = 0, v = 0
+  for (let i = 0; i < 20; i++) { const q = pvOf(bars[i]); if (q.valid) { pv += q.pv; v += q.v } }
+  return pv / v
+})(), 1e-12), 'VWAP1 第 20 根 != 前 20 根 PV/V')
+
+// turnover 缺失 → 典型价回退；零成交量坏根跳过（手算 4 根小样本，三档 2/3/4 一起验）
+//   VWAP1: [null, 40/3, 24, 25]；VWAP2: [null, null, 20, 24]；VWAP3: [null, null, null, 20]
+const fb = [
+  { timestamp: 0, open: 10, high: 12, low: 8, close: 10, volume: 2 },
+  { timestamp: 300000, open: 20, high: 24, low: 16, close: 20, volume: 1 },
+  { timestamp: 600000, open: 20, high: 24, low: 16, close: 20, volume: 4, turnover: 100 },
+  { timestamp: 900000, open: 20, high: 24, low: 16, close: 20, volume: 0, turnover: 0 },
+]
+const fbV = calc.vwap(fb, { p1: 2, p2: 3, p3: 4 })
+const fbWant = {
+  vwap1: [null, 40 / 3, 24, 25],
+  vwap2: [null, null, 20, 24],
+  vwap3: [null, null, null, 20],
+}
+for (const [key, want] of Object.entries(fbWant)) {
+  want.forEach((w, i) => ok(near(fbV[key][i], w, 1e-12), `VWAP 回退手算 ${key} @${i}: got=${fbV[key][i]} want=${w}`))
+}
 
 if (failed > 0) {
   console.error(`selftest-indicators-lib: FAIL（${failed} 项）`)

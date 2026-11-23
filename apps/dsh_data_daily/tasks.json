@@ -10,7 +10,8 @@
     "  review ingest 老板已明确取消 ⇒ 不建。两条都走 `--phase crypto`（闸关 = 0 步 rc=0，不写库）。",
     "口径：加密只保留每日一整日（cryptobatch 08:30；2026-11-12 从 08:15 错峰 15 分钟，避 rawbackfill 最坏 08:26 收工），小时更新作废；快照改一天一次（backup-auto 23:30）；",
     "  会话回看归档（review ingest）关掉不建；业务层派生两个触发点拆成 derive-0130 / derive-1830。",
-    "已知限制（老板已接受）：DSH 网络守护是 Interactive（需登录），未登录时插件不触发 —— 见 README。"
+    "已知限制（老板已接受）：DSH 网络守护是 Interactive（需登录），未登录时插件不触发 —— 见 README。",
+    "★ 2026-11-19（DEF-20261118-07，老板/Lead 批）：catchUp=once 的任务**显式**写 memoryRetryMinutes=15 / memoryRetryMax=4 —— 被内存守卫拒跑（skipped_memory）时按此延后重试，缺省值藏在代码里不可审计。"
   ],
   "tasks": [
     {
@@ -39,6 +40,8 @@
       "retryDelaySec": 60,
       "catchUp": "once",
       "maxCatchUpMinutes": 240,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
       "dependsOn": [],
       "alertOn": [
         "fail"
@@ -72,6 +75,8 @@
       "retryDelaySec": 60,
       "catchUp": "once",
       "maxCatchUpMinutes": 240,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
       "dependsOn": [],
       "alertOn": [
         "fail"
@@ -105,6 +110,8 @@
       "retryDelaySec": 60,
       "catchUp": "once",
       "maxCatchUpMinutes": 240,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
       "dependsOn": [],
       "alertOn": [
         "fail"
@@ -138,6 +145,8 @@
       "retryDelaySec": 60,
       "catchUp": "once",
       "maxCatchUpMinutes": 360,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
       "dependsOn": [],
       "alertOn": [
         "fail"
@@ -171,6 +180,8 @@
       "retryDelaySec": 60,
       "catchUp": "once",
       "maxCatchUpMinutes": 360,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
       "dependsOn": [],
       "alertOn": [
         "fail"
@@ -204,6 +215,8 @@
       "retryDelaySec": 60,
       "catchUp": "once",
       "maxCatchUpMinutes": 240,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
       "dependsOn": [],
       "alertOn": [
         "fail"
@@ -237,6 +250,8 @@
       "retryDelaySec": 60,
       "catchUp": "once",
       "maxCatchUpMinutes": 240,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
       "dependsOn": [],
       "alertOn": [
         "fail"
@@ -270,12 +285,52 @@
       "retryDelaySec": 60,
       "catchUp": "once",
       "maxCatchUpMinutes": 360,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
       "dependsOn": [],
       "alertOn": [
         "fail"
       ],
       "stdoutTailKiB": 512,
       "doc": "🔴 新建：Windows 上原本不存在；老板 2026-11-02/11-03 定「加密统一每日一整日」、小时更新作废"
+    },
+    {
+      "id": "crypto-archive-1400",
+      "title": "加密归档补跑（每天 14:00：b5/b5b/b6）",
+      "createdAt": "2026-11-19T11:38:07+08:00",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 14 * * *"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\日更机械.py",
+          "--phase",
+          "cryptoarchive",
+          "--wait-writers",
+          "300"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 9000,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "skip",
+      "maxCatchUpMinutes": 360,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 512,
+      "doc": "🔴 2026-11-19（老板拍板 A，DEF-20261119-03 施工）：把 b5（归档源 metrics）/ b5b（funding+mark_price）/ b6（覆盖自愈）从 08:30 的 crypto-batch 里拆出来单独跑 14:00。依据 = 整轮 p95 8,933.3s / 任务 timeoutSec 9,000s = 99.3% 无余量，b0 一门 p95 6,436.3s（63%）⇒ 到 b5 只剩 201.57s（台账 budget_s=201.57 capped=true）、b5b/b6 直接 0s ⇒ 结构性装不下。拆的是**时间窗**不是覆盖率：扫窗口/预算/limit 逐字不变（判据 ⑬y-1~⑬y-4）。catchUp=skip（2026-11-19 起，与字段 catchUp 一致）：14:00 槽错过**不**补 —— 避免 archive 长跑饿死 15:15 同域槽（实测 2026-11-19 15:15 crypto-retry-1515 被挡 261.3s > 240s 预算 ⇒ rc=3）；需要补时用 POST /data-daily/api/action 的 action=run 手动跑一次，或等次日 14:00（b6 的 7 天扫窗口仍能覆盖，只是当日坑位不补）。"
     },
     {
       "id": "crypto-retry-1115",
@@ -290,7 +345,9 @@
         "args": [
           "E:\\A-data\\scripts\\v2\\日更机械.py",
           "--phase",
-          "crypto"
+          "crypto",
+          "--priority",
+          "50"
         ],
         "cwd": "E:\\A-data"
       },
@@ -323,7 +380,9 @@
         "args": [
           "E:\\A-data\\scripts\\v2\\日更机械.py",
           "--phase",
-          "crypto"
+          "crypto",
+          "--priority",
+          "50"
         ],
         "cwd": "E:\\A-data"
       },
@@ -370,6 +429,8 @@
       "retryDelaySec": 60,
       "catchUp": "once",
       "maxCatchUpMinutes": 720,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
       "dependsOn": [],
       "alertOn": [
         "fail"
@@ -404,6 +465,8 @@
       "retryDelaySec": 60,
       "catchUp": "once",
       "maxCatchUpMinutes": 720,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
       "dependsOn": [],
       "alertOn": [
         "fail"
@@ -475,6 +538,43 @@
       ],
       "stdoutTailKiB": 128,
       "doc": "DEF-20261110-90：`质检\\加密元数据新鲜度.py`（mmr_tiers_binance / symbol_filters / leverage_brackets 的年龄与 tiers_env）原先只登记在 CLI注册表、**零载体**（判据写了没人跑）。回测每次自动消费这三份真值（apps/strategy/pipeline.py:1743），过期无重生成 ⇒ 挂周度：每周日 04:10 跑一次 --json（只读、秒级；≥90 天 WARN / ≥180 天 FAIL ⇒ rc=1 告警）。catchUp=skip（周任务不跨周补跑）"
+    },
+    {
+      "id": "review-ingest",
+      "title": "回看台账 ingest（每 30 分钟：DSH 会话归档 + 操作入账）",
+      "createdAt": "2026-11-19T12:38:06+08:00",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "*/30 * * * *"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\回看.py",
+          "ingest",
+          "--source",
+          "all"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 600,
+      "retries": 0,
+      "retryDelaySec": 60,
+      "catchUp": "skip",
+      "maxCatchUpMinutes": 240,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 128,
+      "doc": "🔴 2026-11-19（Lead 派单，插件迁移后断线）：`回看.py ingest` 原来的载体是 Windows 计划任务「A-data review ingest」（`schtasks` 里 Disabled、next=N/A，last_run 2026/11/3 15:57）⇒ 插件 `tasks.json` 15 个任务里**没有任何 review-ingest 载体**，台账 16 天没更新、`日志质检.py` 的 O1「台账滞后 11h」是真的（不是抖动）。挂插件侧每 30 分钟 `ingest --source all`：catchUp=skip（ingest 自身按 since 增量扫，补跑无意义）；timeoutSec=600（历史手工跑秒级~十秒级）。`A-data *` 的 Windows 任务保持 Disabled，**不重建**（双跑会互相覆盖台账）。"
     }
   ]
 }

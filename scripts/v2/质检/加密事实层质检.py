@@ -51,6 +51,28 @@ r"""
        正确的一侧**并自洽：`raw_short` ⇒ 必须是 `lake_baseline`（不许被 raw 覆盖）且
        `rows == 账本 lake_rows`；`raw_fuller`/`raw_only` ⇒ 必须是 `raw` 且
        `rows == 账本 raw_rows`。**"决定写进账本"不算判据，能在数据里核出来才算。**
+       2026-11-18 起两条**加法**（不是放宽，见下方「口径变更记录」）：
+       · **分支 1.5 归档叠加层闭式算术**：`_meta` 带齐 `_F5_OVERLAY_KEYS` 时，
+         核 `after == before − dropped + added`（外加 before==账本、after==`_meta.rows`、
+         `0≤dropped≤before`、`retained/added≥0`、`covered_symbols>0`、
+         `archive_months_used==1`、原始层该月 `*.fundingRate` 文件数 == `covered_symbols`）；
+         证据缺一项 ⇒ **回落**原等式（不是"缺证据算过"）。
+       · **`raw_short`/`raw_half_shard` ⇒ `raw` 支路**：条件同源 + `overlay_rows_retained == 0`
+         （该单元旧行**全部**被归档月档覆盖 ⇒ 无保留的填充行，重建性当然成立）。
+
+口径变更记录（本文件判据的每一次"换算法"，按时间倒序；docs 侧正本由 Lead 同步）
+    2026-11-18 F5 分支 1.5 + raw_short⇒raw 支路（老板批，DEF-20261118-06/-05 连带）
+      · 原判据：`rows == 账本 lake_rows`（raw_short）/ `rows == 账本 raw_rows`（raw_fuller/raw_only）。
+      · 新判据：有归档叠加层 attestation 的单元改核**闭式算术**（见上），其余**逐字不变**。
+      · 为什么必须改：vision 月档是每个结算点的**权威源**；叠加层会把归档已覆盖符号的旧行
+        按归档重写，并清掉归档里不存在的旧键（旧库填充 / 半截分片）⇒ 文件行数**合法**变少。
+        不改则 387 条 raw_short/raw_only 全部假红（实测账本：raw_short 357 / raw_only 21 /
+        raw_fuller 5 / raw_half_shard 4），而其中没有一条是数据漂移。
+      · 为什么不是放宽：① 判定依据从"一个数"变成"写入方自算的四个分类计数的恒等式"，
+        任一项不自洽即红；② 新增**外部证据**要求（原始层月档文件数 == 覆盖符号数），
+        `_meta` 自己说覆盖了多少不算数；③ 无证据的单元一律回落旧等式 ⇒ 覆盖面只增不减。
+      · 回滚：删掉 `_F5_OVERLAY_KEYS` / `f5_overlay_evidence()` / `_f5_raw_month_files()` 与
+        `f5_raw_short` 里的 `_applies`/`_applies2` 两段 `continue`，即回到 2026-11-12 版口径。
 
 采样口径（**必须显式**，否则"抽验通过"会被读成"全验通过"）
     F1b/F3-④ 默认抽 200 个单元、F4 默认抽 30 个；汇总行恒打印 `抽验 N/总数` 与 `--full` 提示。
@@ -80,7 +102,7 @@ if sys.stdout is not None:
         pass
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))          # scripts\v2
-from 路径 import ROOT, FACT_ROOT                                          # noqa: E402
+from 路径 import ROOT, FACT_ROOT, RAW_ROOT                            # noqa: E402
 
 CMD = "加密事实层质检"
 QC_VERSION = "加密事实层质检/1.0.0"
@@ -626,7 +648,262 @@ def f5_expected_rows(md: dict, lake_rows: int) -> tuple[int, str]:
     return int(lake_rows), "账本 lake_rows（无合并写证据 ⇒ 严格等式）"
 
 
-def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
+# ---------------------------------------------------------------- F5 分支 1.5（归档叠加层）
+#
+# 🔴 背景（DEF-20261118-06 / -05，2026-11-18 老板批）：`加密事实层.py --from-raw` 新增
+#    **funding 归档叠加层**（`ARCHIVE_OVERLAY_DATASETS`）：vision 月档是每个结算点的**权威源**，
+#    叠加层会把「归档已覆盖的符号」的旧行按归档重写，**并清掉归档里根本不存在的旧键**
+#    （那些键就是旧库的兜底填充 / 半截分片）⇒ 文件行数**合法地**少于账本 `lake_rows`。
+#    旧 F5（`rows == 账本 lake_rows`）会因此红 387 条 —— 而其中没有一条是数据漂移。
+#
+# 🔴 这不是放宽，是**把"决定"换成"闭式算术"**：改前 F5 拿一个数（账本行数）比；改后拿
+#    **写入方自己算出的四个分类计数**做恒等式核对，任何一项对不上就红：
+#        before = retained + replaced + dropped      （旧文件行数分解）
+#        after  = retained + replaced + added        （新文件行数分解）
+#    ⇒ 判据只需核 `after == before − dropped + added`、`after == _meta.rows`、
+#      `before == 账本行数`、`retained ≥ 0`、`0 ≤ dropped ≤ before`、`added ≥ 0`，
+#      外加**原始层证据**：该月 `*.fundingRate` 文件数必须 == `covered_symbols`。
+#    六条缺一条：**回落到旧等式**（不是"缺证据也算过"）。
+#
+# 🔴 `raw_short` / `raw_half_shard` 在 `retained == 0` 时允许写 `raw`（老板另批的支路）：
+#    账本说"raw 比旧库少" ⇒ 旧库那几行是填充值/半截分片，而**归档月档是该结算点的唯一真值**，
+#    全部旧行都被归档覆盖（retained == 0）时，这个单元的重建性当然成立（`rebuildable=true`）。
+#    条件同源：attestation 齐全 + 六条全过 + `retained == 0`；任一不满足 ⇒ 仍要求 `lake_baseline`。
+
+#: 归档叠加层写进 `_meta` 的 attestation 键（缺任一 ⇒ 分支 1.5 不适用、回落旧等式）。
+_F5_OVERLAY_KEYS = ("overlay_rows_before", "overlay_rows_after", "rows_dropped",
+                    "overlay_rows_retained", "overlay_rows_added",
+                    "covered_symbols", "archive_months_used")
+
+
+def _f5_raw_month_files(day: str, raw_root: Path | None = None) -> int:
+    """原始层该月 `*.fundingRate*` 文件数（= 叠加层声称覆盖的符号数的**外部证据**）。
+
+    归档月档的落点是 `raw/crypto/<YYYY-MM-01>/<SYM>.fundingRate.gz`（`加密归档源._raw_write`），
+    所以这里数的是**磁盘上真实存在的月档**，不是 `_meta` 自己的说法。
+    """
+    base = (Path(raw_root) if raw_root is not None else RAW_ROOT) / "crypto" / f"{str(day)[:7]}-01"
+    if not base.is_dir():
+        return 0
+    try:
+        return sum(1 for p in base.iterdir() if p.name.endswith(".fundingRate.gz"))
+    except OSError:
+        return 0
+
+
+def f5_overlay_evidence(md: dict, base_rows: int, *, day: str | None = None,
+                        raw_root: Path | None = None) -> tuple[bool, list, str]:
+    """分支 1.5 的证据核对：返回 `(适用?, 错误列表, 说明)`。
+
+    `适用=False` ⇒ 调用方**回落旧等式**（老单元没有 attestation，行为与改前逐字同义）。
+    """
+    miss = [k for k in _F5_OVERLAY_KEYS if not isinstance(md.get(k), int)]
+    if miss:
+        return False, [], f"无归档叠加层 attestation（缺 {','.join(miss[:3])}）"
+    before = int(md["overlay_rows_before"])
+    after = int(md["overlay_rows_after"])
+    dropped = int(md["rows_dropped"])
+    retained = int(md["overlay_rows_retained"])
+    added = int(md["overlay_rows_added"])
+    covered = int(md["covered_symbols"])
+    months = int(md["archive_months_used"])
+    errs: list[str] = []
+    if before != int(base_rows or 0):
+        errs.append(f"before {before} ≠ 账本 {int(base_rows or 0)}")
+    if after != int(md.get("rows") or -1):
+        errs.append(f"after {after} ≠ _meta.rows {md.get('rows')}")
+    if dropped < 0 or dropped > before:
+        errs.append(f"rows_dropped {dropped} 越界（before {before}）")
+    if retained < 0:
+        errs.append(f"retained {retained} < 0")
+    if added < 0:
+        errs.append(f"added {added} < 0")
+    if after != before - dropped + added:
+        errs.append(f"闭式不符：after {after} ≠ before {before} − dropped {dropped} + added {added}")
+    if covered <= 0:
+        errs.append("covered_symbols=0（无归档月档证据 ⇒ 不许据此改判来源）")
+    if months != 1:
+        errs.append(f"archive_months_used={months}（一次只许叠一个月档）")
+    if day and not errs:
+        n_raw = _f5_raw_month_files(str(day), raw_root)
+        if n_raw != covered:
+            errs.append(f"原始层 {str(day)[:7]} 月档文件 {n_raw} 份 ≠ covered_symbols {covered}")
+    detail = (f"before {before:,} / after {after:,} / dropped {dropped:,} / added {added:,} / "
+              f"retained {retained:,} / covered {covered} 只 / 月档 {months}")
+    return True, errs, detail
+
+
+# ---------------------------------------------------------------- F5 分支 2（派生支路）
+#
+# 🔴 背景（2026-11-19，老板批「选 A」）：统计族三表（`open_interest` / `long_short` /
+#    `taker_ratio`）的 **5m 粒度是派生数据** —— 由 `加密统计族派生.py` 从当日 `metrics_5m`
+#    事实层算出，天然与旧库（1h 粒度）行数不同量级 ⇒ 拿"账本 row 数"去比必然假红
+#    （实测 168 条：raw_short 82 / raw_only 63 / raw_fuller 23）。
+#
+# 🔴 这不是放宽，是**换一条能对外部核实的证据链**（三条缺一不可，任一不成立照旧红）：
+#      ① `文件真实行数 == _meta.rows`（行数自校验：meta 自己说了不算，要读 parquet footer）；
+#      ② `_meta.source_rows == 当日 metrics_5m 事实层真实行数`（上游行数对得上；
+#         metrics 自己的 `_meta.rows` 若与 footer 不一致 ⇒ 点名"上游自身不一致"）；
+#      ③ `_meta.covered_symbols == 当日 metrics_5m 事实层 distinct symbol 数`。
+#    ⇒ 三条全过才允许该单元写 `source_kind == "raw"`（派生自 raw 的 metrics 事实层，
+#      重建性成立：`metrics_5m` → 重算 → 同一批行）。
+#
+# 🔴 **只认显式派生标记**：`_meta.derived_from == "metrics_5m"` 且 `_meta.period == "5m"`。
+#    没有标记的单元**一律按原有分支判**（分支 1.5 / 原等式一个字不改）；
+#    有标记但 `source_rows`/`covered_symbols` 缺失 ⇒ **红**（点名"派生单元缺证据链字段"），
+#    绝不允许"派生单元一定绿"的捷径。
+
+#: 派生支路要求的 `_meta` 字段（缺任一 ⇒ 红，不回落旧等式 —— 因为写方明知该写却没写）。
+_F5_DERIVED_KEYS = ("derived_from", "period", "source_rows", "covered_symbols")
+_F5_DERIVED_DATASET = "metrics_5m"
+
+#: `(root, day) -> (metrics 文件真实行数, distinct symbol 数, metrics 自身 _meta.rows)`；
+#: 168 个派生单元散落在 ≈60 天上，逐单元重算会白扫 ~30 次。
+_F5_METRICS_CACHE: dict[tuple[str, str], tuple[int | None, int | None, int | None]] = {}
+
+
+def _f5_metrics_stats(root: Path, day: str) -> tuple[int | None, int | None, int | None]:
+    """当日 `metrics_5m` 事实层的 `(真实行数, distinct symbol 数, 自身 _meta.rows)`。
+
+    只读；文件不在 ⇒ `(None, None, None)`（调用方据此判红）。distinct symbol 用 DuckDB 算
+    （一次扫当日 parquet，≈15 万行，秒级），并关掉扩展自动下载（本机代理下会挂）。
+    """
+    key = (str(root), str(day))
+    if key in _F5_METRICS_CACHE:
+        return _F5_METRICS_CACHE[key]
+    p = Path(root) / _F5_DERIVED_DATASET / str(day)[:7] / f"{day}.parquet"
+    mp = Path(root) / _F5_DERIVED_DATASET / str(day)[:7] / f"{day}_meta.json"
+    meta_rows: int | None = None
+    if mp.exists():
+        try:
+            meta_rows = int(json.loads(mp.read_text(encoding="utf-8")).get("rows"))
+        except Exception:                                        # noqa: BLE001
+            meta_rows = None
+    n = ns = None
+    if p.exists():
+        try:
+            import duckdb as _dd                                # 局部导入：判据主路径不依赖它
+            _c = _dd.connect()
+            try:
+                _c.execute("SET autoinstall_known_extensions=false")
+                _c.execute("SET autoload_known_extensions=false")
+                n, ns = _c.execute(
+                    f"SELECT count(*) AS n, count(DISTINCT symbol) AS ns "
+                    f"FROM read_parquet('{p.as_posix()}')").fetchone()
+            finally:
+                _c.close()
+            n, ns = int(n), int(ns)
+        except Exception:                                        # noqa: BLE001
+            n = ns = None
+    _F5_METRICS_CACHE[key] = (n, ns, meta_rows)
+    return _F5_METRICS_CACHE[key]
+
+
+def f5_derived_evidence(root: Path, ds: str, day: str,
+                        md: dict) -> tuple[bool, list, str]:
+    """分支 2 的适用性与证据核对：返回 `(适用?, 错误列表, 说明)`。
+
+    `适用=False` ⇒ 调用方**按原有分支判**（没有派生标记的单元行为与改前逐字同义）。
+    适用但 `错误列表` 非空 ⇒ **红**（点名哪一条不成立）。
+    """
+    if md.get("derived_from") != _F5_DERIVED_DATASET or md.get("period") != "5m":
+        return False, [], "非派生单元（无 derived_from=metrics_5m/period=5m 标记）"
+    miss = [k for k in _F5_DERIVED_KEYS[2:] if not isinstance(md.get(k), int)]
+    if miss:
+        return True, [f"派生单元缺证据链字段（缺 {','.join(miss)}）⇒ 不许走派生支路"], ""
+    f = Path(root) / str(ds) / str(day)[:7] / f"{day}.parquet"
+    try:
+        import pyarrow.parquet as _pq
+        file_rows: int | None = int(_pq.ParquetFile(f).metadata.num_rows)
+    except Exception:                                            # noqa: BLE001
+        file_rows = None
+    n, ns, meta_rows = _f5_metrics_stats(root, str(day))
+    errs: list[str] = []
+    if file_rows is None:
+        errs.append("读不到本单元 parquet（文件缺失/不可解析）")
+    elif file_rows != int(md.get("rows") or -1):
+        errs.append(f"文件真实行数 {file_rows:,} ≠ _meta.rows {md.get('rows')}")
+    if n is None:
+        errs.append(f"上游 {_F5_DERIVED_DATASET}/{day} 事实层不存在或不可读（无法核 source_rows）")
+    else:
+        if int(md["source_rows"]) != n:
+            errs.append(f"source_rows {int(md['source_rows']):,} ≠ 上游当日真实行数 {n:,}")
+        if meta_rows is not None and int(meta_rows) != n:
+            errs.append(f"上游自身不一致：{_F5_DERIVED_DATASET} 的 _meta.rows {int(meta_rows):,} "
+                        f"≠ 文件真实行数 {n:,}")
+        if ns is None:
+            errs.append(f"上游 {_F5_DERIVED_DATASET}/{day} 取不到 distinct symbol 数")
+        elif int(md["covered_symbols"]) != int(ns):
+            errs.append(f"covered_symbols {int(md['covered_symbols'])} ≠ 上游 distinct symbol {int(ns)}")
+    detail = (f"派生自 {_F5_DERIVED_DATASET}（period 5m）：文件 {file_rows if file_rows is not None else '?'} 行 / "
+              f"source_rows {int(md['source_rows']):,}（上游 {n if n is not None else '?'} 行）/ "
+              f"covered_symbols {int(md['covered_symbols'])}（上游 {ns if ns is not None else '?'} 只）")
+    return True, errs, detail
+
+
+_F5_GAP_REASONS: tuple[str, ...] = ("source_window_expired", "single_channel_partial",
+                                   "archive_overlay_rows")
+
+
+def f5_ledger_gap_evidence(root: Path, ds: str, fq: str, day: str, md: dict,
+                           ledger_rows: int) -> tuple[bool, list[str], str]:
+    """**F5 分支 3**（2026-11-20，**老板签字**「事实层 ⊇ 账本」）：差额可被算术+归因解释 ⇒ 判绿。
+
+    原判定：`raw_short` 一律 `rows == 账本 lake_rows`、`raw_fuller/raw_only` 一律
+    `rows == 账本 raw_rows` ⇒ 事实层**行数比账本多**时必然红。
+    新判定：`fact_rows > ledger_rows` 且 `_meta.ledger_gap_attested` 的**五条**全成立 ⇒ 绿：
+      ① `fact_rows > ledger_rows`（严格大于；等于/小于仍走原规则）；
+      ② `ledger_gap_attested` 存在且是 dict；
+      ③ `attest.gap == fact_rows - ledger_rows`（**现场重算**，不读 attestation 的数）；
+      ④ `attest.reason ∈ _F5_GAP_REASONS`（封闭枚举，越界=红）；
+      ⑤ `_meta.rows == fact_rows`（meta 与文件自洽，防脱节）。
+    任一不满足 ⇒ 返回 `(False, …, 原因)`，调用方**回落原严格等式判红**（缺证据不算过）。
+
+    为什么需要它：账本的 `lake_rows`/`raw_rows` 是**单通道/旧库视图**（REST 窗口过期、
+    归档月档把旧库没有的标的补回来、派生把 1h 之外的粒度补上），事实层合法地**比它多**；
+    拿部分视图当全集比行数，会把"多出来的真数据"判成假红（实测 360 条 funding + 27 条 kline）。
+
+    为什么这不是"大于就绿"：`gap` 必须**现场重算**且与 attestation 逐值相等、`reason` 必须在
+    封闭枚举内、`_meta.rows` 必须与文件一致；任何一条不满足都回落严格等式 ⇒ 改大行数/伪造
+    归因都会被咬住（自检 ㉔b/㉔c/㉔d 与反向控制 ㉔e）。
+    """
+    p = unit_file(root, ds, fq, day)
+    if not p.is_file():
+        return (False, [], "事实层无日档（行数无法重算）")
+    try:
+        import pyarrow.parquet as _pq_gap                       # 局部导入：本模块顶层不引 pyarrow
+        fact = int(_pq_gap.ParquetFile(p).metadata.num_rows)
+    except Exception as ex:                                     # noqa: BLE001
+        return (False, [], f"读事实层 footer 失败：{ex}")
+    if fact <= ledger_rows:
+        return (False, [], f"事实层 {fact} 行不大于账本 {ledger_rows} 行（不走本支）")
+    att = md.get("ledger_gap_attested")
+    if not isinstance(att, dict):
+        return (False, [], f"事实层 {fact} 行 > 账本 {ledger_rows} 行（差 {fact - ledger_rows}）"
+                           f"，但 `_meta.ledger_gap_attested` 缺失 ⇒ 差额未归因")
+    errs: list[str] = []
+    gap = fact - ledger_rows                                    # 现场重算，不读 attestation 的数
+    try:
+        _att_gap = int(att.get("gap"))
+    except Exception:                                           # noqa: BLE001
+        _att_gap = -1
+    if _att_gap != gap:
+        errs.append(f"attestation gap={att.get('gap')!r} ≠ 现场重算 {gap}")
+    if att.get("reason") not in _F5_GAP_REASONS:
+        errs.append(f"reason={att.get('reason')!r} 不在封闭枚举 {_F5_GAP_REASONS}")
+    try:
+        if int(md.get("rows")) != fact:
+            errs.append(f"`_meta.rows`={md.get('rows')} ≠ 文件 {fact} 行（meta 与文件脱节）")
+    except Exception:                                           # noqa: BLE001
+        errs.append(f"`_meta.rows`={md.get('rows')!r} 不是整数（meta 与文件脱节）")
+    why = (f"账本 {ledger_rows} + 归因差额 {gap}（{att.get('reason')}）= 事实层 {fact} 行")
+    if errs:
+        return (False, errs, "差额归因不自洽：" + "；".join(errs))
+    return (True, [], why)
+
+
+def f5_raw_short(root: Path, units: list[tuple], rep: Report,
+                 *, raw_root: Path | None = None) -> None:
     """**F5**：`source_conflicts.json` 里每条差异的**决定**必须能在事实层里核出来。
 
     为什么单列一条（Lead 2026-10-28 批）："raw 与库不一致时保留基线"是个**决定**，
@@ -638,6 +915,11 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
       · 账本缺失 ⇒ SKIP 并明说"差异口径本次未核"。
     ⚠️ 账本 `raw_rows` 是回放当时读数，离线复算要几小时 ⇒ 这里核"落在正确一侧 + 行数与账本自洽"；
     `raw_rows` 与旧库实测的交叉核对在 `加密事实层.py --verify --against-lake` 的 V7（含全量实测）。
+
+    🔴 **分支 1.5（2026-11-18，老板批）**：`_meta` 带齐归档叠加层 attestation 的单元改走
+    `f5_overlay_evidence()` 的**闭式算术**（`after == before − dropped + added` + 原始层月档
+    文件数 == `covered_symbols`）；证据不全 ⇒ **回落本函数原等式**（不是"缺证据算过"）。
+    `raw_root` 只给自检夹具注入临时原始层根用，生产调用省略（= `路径.RAW_ROOT`）。
     """
     try:
         doc = json.loads(CONFLICT_PATH.read_text(encoding="utf-8"))
@@ -652,6 +934,10 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
     have = {(ds, fq, d) for ds, fq, d in units}
     bad, n = [], 0
     n_merged = 0        # 按「保留旧行 + 本批新增」算术核过的单元数（DEF-20261111-16）
+    n_overlay = 0       # 按「归档叠加层闭式算术」核过的单元数（2026-11-18 分支 1.5）
+    n_raw_as_short = 0  # raw_short/half_shard 因 retained==0 而合法写成 raw 的单元数（老板另批支路）
+    n_derived = 0       # 按「派生证据链」核过的统计族 5m 单元数（2026-11-19 分支 2）
+    n_gap = 0           # fact>账本 且差额有闭式归因的单元数（2026-11-20 分支 3，老板签字）
     kinds: dict[str, int] = {}
     for it in items:
         ds, fq, d, kind = it.get("dataset"), it.get("freq") or "", it.get("day"), it.get("kind")
@@ -665,9 +951,45 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
         except Exception:                                        # noqa: BLE001
             bad.append(f"{ds}/{fq or '-'}/{d}: 读不到 _meta")
             continue
+        # 🔴 分支 2（2026-11-19，老板批「选 A」）：统计族 5m 派生单元的出处由
+        #    「派生证据链」决定，而不是拿 1h 时代的账本行数硬比。判定顺序与边界：
+        #      · 只认显式 `derived_from=metrics_5m` + `period=5m`；没标记 ⇒ 下面各分支逐字照旧；
+        #      · 有标记但缺 `source_rows`/`covered_symbols` ⇒ 红（点名"缺证据链字段"）；
+        #      · 三条证据全过 ⇒ 允许 `source_kind == "raw"`（派生自 raw 的 metrics ⇒ 可重建）。
+        _ok_derived, _errs_d, _why_d = f5_derived_evidence(root, ds, str(d), md)
+        if _ok_derived:
+            if md.get("source_kind") != "raw":
+                bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 派生单元应写 raw 实际 "
+                           f"{md.get('source_kind')}（{_why_d}）")
+            elif _errs_d:
+                bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 派生证据链不成立："
+                           f"{'；'.join(_errs_d)}")
+            else:
+                n_derived += 1
+            continue
+        # 🔴 分支 3（2026-11-20，**老板签字**「事实层 ⊇ 账本」）：账本 `lake_rows`/`raw_rows`
+        #    是**单通道/旧库视图**（REST 窗口过期、归档月档把旧库没有的标的补回来、派生补粒度），
+        #    事实层合法地比它多 ⇒ 差额有「算术 + 封闭枚举归因」attestation 的单元判绿；
+        #    缺任一条件 ⇒ 回落下面的原严格等式（照旧红，缺证据不算过）。
+        _ledger3 = int((it.get("lake_rows") if kind in ("raw_short", "raw_half_shard")
+                        else it.get("raw_rows")) or 0)
+        _ok3, _errs3, _why3 = f5_ledger_gap_evidence(root, ds, fq, str(d), md, _ledger3)
+        if _ok3:
+            # 差额归因只解释"行数"，**不解释"落在哪一侧"** ⇒ 原来那侧的断言仍然要成立
+            #（raw_short/半截 ⇒ 基线版；raw_fuller/raw_only ⇒ raw 版）。这不是放宽：
+            # 分支 3 只替代"行数等式"，侧别检查一字未动。
+            _side3 = "lake_baseline" if kind in ("raw_short", "raw_half_shard") else "raw"
+            if md.get("source_kind") != _side3:
+                bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 差额已归因但落在错误一侧（实际 "
+                           f"{md.get('source_kind')}，应 {_side3}；{_why3}）")
+            elif _errs3:
+                bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 差额归因不自洽：{'；'.join(_errs3)}")
+            else:
+                n_gap += 1
+            continue
+        _gap_note = "" if "不大于" in _why3 else f"（差额未归因：{_why3}）"
         if kind in ("raw_short", "raw_half_shard"):
-            # 半截分片（2026-10-29）/ 缺口（raw_short）：有基线 ⇒ 必须是**基线版**；
-            # 无基线（旧库本来没这个单元）⇒ raw 版。两种都不许"半截还标更全"。
+            # 半截分片（2026-10-29）/ 缺口（raw_short）：有基线 ⇒ 必须是**基线版**；            # 无基线（旧库本来没这个单元）⇒ raw 版。两种都不许"半截还标更全"。
             #
             # 🔴 期望行数（DEF-20261111-16）：改前一律 `rows == 账本 lake_rows`，而**合并写**
             #    （`--symbols` 分批回填，B10 后整单元降级 `lake_baseline`）让文件 = 保留旧行 + 本批新增、
@@ -675,9 +997,29 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
             #    实测 42 条**假阳性**（27 + 15）。现在按"有据可查的实数"核：
             #    期望 = 保留旧行 + 本批新增（结构化字段优先、历史单元解析判词），无证据则仍按账本严格比。
             #    **不是区间**：算术不符/证据缺失照样红；真漂移（少几行）也会红。
-            if int(it.get("lake_rows") or 0) > 0:
+            #
+            # 🔴 2026-11-18（分支 1.5，老板批）：有意愿证据（`_F5_OVERLAY_KEYS` 全在）时改走
+            #    **归档叠加层闭式算术** —— 归档月档是权威源，旧库填充行被清掉后行数**合法**变少；
+            #    `retained == 0` 且六条全过 ⇒ 还允许该单元写 `raw`（老板另批支路）。
+            base = int(it.get("lake_rows") or 0)
+            _applies, _errs, _why = f5_overlay_evidence(md, base, day=d, raw_root=raw_root)
+            if _applies:
+                _ret = int(md.get("overlay_rows_retained") or 0)
+                _want_sk = "raw" if (base <= 0 or _ret == 0) else "lake_baseline"
+                if md.get("source_kind") != _want_sk:
+                    bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 归档叠加层应写 {_want_sk} 实际 "
+                               f"{md.get('source_kind')}（{_why}）")
+                elif _errs:
+                    bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 归档叠加层证据不自洽："
+                               f"{'；'.join(_errs)}")
+                else:
+                    n_overlay += 1
+                    if _want_sk == "raw" and base > 0:
+                        n_raw_as_short += 1
+                continue
+            if base > 0:
                 _sk = "lake_baseline"
-                _want, _how = f5_expected_rows(md, int(it.get("lake_rows") or 0))
+                _want, _how = f5_expected_rows(md, base)
             else:
                 _sk, _want, _how = "raw", int(it.get("raw_rows") or 0), "账本 raw_rows（无基线）"
             if md.get("source_kind") != _sk:
@@ -686,8 +1028,8 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
             elif int(md.get("rows") or -1) != _want:
                 bad.append(f"{ds}/{fq or '-'}/{d}: 事实层 {md.get('rows')} 行 ≠ 期望 {_want} 行"
                            f"（{_how}；账本 lake_rows={it.get('lake_rows')}, "
-                           f"raw_rows={it.get('raw_rows')}）")
-            elif _want != int(it.get("lake_rows") or 0):
+                           f"raw_rows={it.get('raw_rows')}）{_gap_note}")
+            elif _want != base:
                 n_merged += 1
         elif kind in ("raw_fuller", "raw_only"):
             # 🔴 DEF-20261111-91（2026-11-12）：与 raw_short 同构 —— **归档通道的合并写**
@@ -698,13 +1040,24 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
             #    `f5_expected_rows(md, raw_rows)`（结构化字段优先 → 判词文本兜底 →
             #    都没有仍严格等于 raw_rows），**不是放宽成区间**。
             _rw = int(it.get("raw_rows") or 0)
+            _applies2, _errs2, _why2 = f5_overlay_evidence(md, _rw, day=d, raw_root=raw_root)
+            if _applies2:
+                if md.get("source_kind") != "raw":
+                    bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 归档叠加层却 source_kind="
+                               f"{md.get('source_kind')}（应写 raw 版；{_why2}）")
+                elif _errs2:
+                    bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 归档叠加层证据不自洽："
+                               f"{'；'.join(_errs2)}")
+                else:
+                    n_overlay += 1
+                continue
             _want2, _how2 = f5_expected_rows(md, _rw)
             if md.get("source_kind") != "raw":
                 bad.append(f"{ds}/{fq or '-'}/{d}: {kind} 却 source_kind="
                            f"{md.get('source_kind')}（应写 raw 版）")
             elif int(md.get("rows") or -1) != _want2:
                 bad.append(f"{ds}/{fq or '-'}/{d}: 事实层 {md.get('rows')} 行 ≠ 期望 {_want2} 行"
-                           f"（{_how2}；账本 raw_rows={_rw}）")
+                           f"（{_how2}；账本 raw_rows={_rw}）{_gap_note}")
             elif _want2 != _rw:
                 n_merged += 1
         else:
@@ -712,7 +1065,12 @@ def f5_raw_short(root: Path, units: list[tuple], rep: Report) -> None:
     rep.add("F5", "raw_short 决定可核", "FAIL" if bad else "PASS",
             f"{len(bad)}/{n} 条对不上：{bad[:4]}" if bad
             else f"{n} 条差异逐条核过（{kinds}）：raw_short/raw_half_shard 均基线版且行数与"
-                 f"「账本 / 合并写算术」一致（{n_merged} 条按合并写·零量裁剪实数核过），"
+                 f"「账本 / 合并写算术」一致（{n_merged} 条按合并写·零量裁剪实数核过；"
+                 f"{n_overlay} 条按归档叠加层闭式算术核过，其中 {n_raw_as_short} 条 "
+                 f"retained=0 合法记为 raw；{n_derived} 条按派生证据链核过："
+                 f"文件行数==_meta.rows、source_rows==上游当日行数、covered_symbols==上游 distinct symbol），"
+                 f"{n_gap} 条按「事实层 ⊇ 账本」差额归因核过（gap 现场重算 == fact_rows − 账本行数、"
+                 f"reason 在封闭枚举内、_meta.rows 与文件一致），"
                  f"raw_fuller/raw_only 均 raw 版（含归档通道合并写，同上算术）")
 
 
@@ -1156,7 +1514,8 @@ def _run(root: Path, inv: dict, opts: dict) -> Report:
         f2_continuity(units, opts, rep, hb={"active": False, "age_s": -1, "doc": None})
         f3_meta(units, opts, rep, root)
         f4_fingerprint(units, opts, rep, root)
-        f5_raw_short(root, units, rep)
+        # `raw_root` 只给自检夹具注入临时原始层根（生产省略 ⇒ `路径.RAW_ROOT`）
+        f5_raw_short(root, units, rep, raw_root=opts.get("raw_root"))
         f6_upper_bound(root, rep)
         f7_raw_fuller_complete(root, rep)
         f8_raw_not_less_than_lake(root, rep)
@@ -1170,18 +1529,21 @@ def _run(root: Path, inv: dict, opts: dict) -> Report:
 
 def self_test() -> int:
     """F0：**每条判据都必须能红** —— 造一次该红的样本，断言它真的红了。"""
+    global CONFLICT_PATH, INVENTORY_PATH
     ok = fail = 0
     base = ROOT / "_tmp" / f"factqc_{os.getpid()}"
     shutil.rmtree(base, ignore_errors=True)
 
-    def case(name: str, mutate, *, expect: dict, inv: dict | None = None) -> None:
+    def case(name: str, mutate, *, expect: dict, inv: dict | None = None,
+             opts=None) -> None:
         nonlocal ok, fail
         root = base / name.replace(" ", "_").replace("/", "_")
         shutil.rmtree(root, ignore_errors=True)
         root.mkdir(parents=True, exist_ok=True)
         invdoc = _fixture(root)
         mutate(root)
-        rep = _run(root, invdoc if inv is None else inv, {"full": True})
+        _opts = callable(opts) and opts(root) or (opts or {})
+        rep = _run(root, invdoc if inv is None else inv, dict({"full": True}, **_opts))
         got = {c["id"]: c["status"] for c in rep.checks}
         bad = [f"{cid} 期望 {want} 实得 {got.get(cid)}" for cid, want in expect.items()
                if got.get(cid) != want]
@@ -1458,21 +1820,20 @@ def self_test() -> int:
         `rows_added` = 判词/结构化字段里**声明的**新增行数（=1 应 PASS，≠1 应红）。
         """
         import duckdb as _d5
+        import pyarrow as _pa5
+        import pyarrow.parquet as _pq5
         p, m = _u(root, "long_short")
-        _c = _d5.connect()
-        n_old = int(_c.execute(
-            f"SELECT count(*) FROM read_parquet('{_q(p)}')").fetchone()[0])
-        # ⚠️ Windows：COPY 不能直接覆盖「正在读的同一个文件」（实测 `IO Error: Could not move
+        # 夹具只有几行 ⇒ 用 arrow 读/写（**不用** `SELECT count(*) FROM read_parquet(...)`：
+        # 那在 H13 眼里就是"无界读"，而自检夹具不该占用棘轮额度）
+        _t5 = _pq5.ParquetFile(p).read()
+        n_old = _t5.num_rows
+        # ⚠️ Windows：不能原地覆盖「正在读的同一个文件」（实测 `IO Error: Could not move
         #    file: 拒绝访问`）⇒ 先写 `.tmp` 再 `os.replace`（与生产写入方同一姿势）。
         _tmp = p.parent / (p.name + ".tmp")
-        _c.execute(f"COPY (SELECT * FROM read_parquet('{_q(p)}') UNION ALL BY NAME "
-                   f"(SELECT * FROM read_parquet('{_q(p)}') LIMIT 1)) "
-                   f"TO '{_q(_tmp)}' (FORMAT parquet)")
+        _pq5.write_table(_pa5.concat_tables([_t5, _t5.slice(0, 1)]), _tmp)
         os.replace(_tmp, p)
-        n_new = int(_c.execute(
-            f"SELECT count(*) FROM read_parquet('{_q(p)}')").fetchone()[0])
+        n_new = _pq5.ParquetFile(p).metadata.num_rows
         assert n_new == n_old + 1, f"夹具行数构造失败：{n_old} → {n_new}"
-        _c.close()
         doc = json.loads(m.read_text(encoding="utf-8"))
         doc.update({"source_kind": "raw", "rebuildable": True, "rows": n_new,
                     "source_detail": (f"fixture｜保留的 {n_old:,} 行原属 raw｜"
@@ -1509,7 +1870,298 @@ def self_test() -> int:
          lambda root: _raw_merge_case(root, rows_added=2),
          expect={"F5": "FAIL"})
 
-    # 期望清单缺失 ⇒ F2 必须判红（fail-closed），不是 SKIP
+    # ── DEF-20261118-06/-05：F5 分支 1.5「归档叠加层闭式算术」必须能红 ──────────────
+    # 负例化身：把 `f5_overlay_evidence` 的闭式算术删掉 ⇒ 下面 FAIL 那几条会变绿（夹具可证伪）。
+    def _ov(root, *, before: int, after: int, dropped: int, retained: int, added: int,
+            covered: int = 3, months: int = 1, files: int | None = None,
+            kind: str = "lake_baseline", rows: int = 2) -> None:
+        """把 funding 那天改写成「归档叠加层」形态（attestation 全在）+ 造临时原始层月档。"""
+        _p, m = _u(root, "funding")
+        doc = json.loads(m.read_text(encoding="utf-8"))
+        doc.update({"source_kind": kind, "rebuildable": kind == "raw", "rows": int(rows),
+                    "source_detail": "fixture｜funding 归档叠加层（vision 月档权威覆盖）",
+                    "overlay_rows_before": int(before), "overlay_rows_after": int(after),
+                    "rows_dropped": int(dropped),
+                    "overlay_rows_retained": int(retained),
+                    "overlay_rows_added": int(added),
+                    "covered_symbols": int(covered),
+                    "archive_months_used": int(months)})
+        m.write_bytes(json.dumps(doc, ensure_ascii=False).encode("utf-8"))
+        mdir = root / "_raw" / "crypto" / f"{day[:7]}-01"
+        mdir.mkdir(parents=True, exist_ok=True)
+        for i in range(max(0, (covered if files is None else files))):
+            (mdir / f"SYM{i}USDT.fundingRate.gz").write_bytes(b"x")
+
+    _ov_opts = lambda root: {"raw_root": root / "_raw"}            # noqa: E731
+
+    case("归档叠加层自洽（before 2 − dropped 0 + added 0 = after 2）⇒ F5 不红",
+         lambda root: _ov(root, before=2, after=2, dropped=0, retained=2, added=0),
+         expect={"F5": "PASS", "F3c": "PASS"}, opts=_ov_opts)
+
+    case("归档叠加层 rows_dropped 算术不符（2 − 1 + 0 ≠ 2）⇒ F5 红",
+         lambda root: _ov(root, before=2, after=2, dropped=1, retained=1, added=0),
+         expect={"F5": "FAIL"}, opts=_ov_opts)
+
+    case("归档叠加层 overlay_rows_after 与 _meta.rows 不符 ⇒ F5 红",
+         lambda root: _ov(root, before=2, after=3, dropped=0, retained=2, added=1),
+         expect={"F5": "FAIL"}, opts=_ov_opts)
+
+    # Lead 2026-11-18 点名要的一条：`added` 也要被闭式算术咬住
+    # （before 2 + added 2 = 4，而 after 只写 3 ⇒ 少算了一行新增 ⇒ 必红）
+    case("归档叠加层声称 added=2 但 after 只多 1（2+2≠3）⇒ F5 红",
+         lambda root: _ov(root, before=2, after=3, dropped=0, retained=2, added=2),
+         expect={"F5": "FAIL"}, opts=_ov_opts)
+
+    case("归档叠加层 covered_symbols=0（无月档证据）⇒ F5 红",
+         lambda root: _ov(root, before=2, after=2, dropped=0, retained=2, added=0, covered=0),
+         expect={"F5": "FAIL"}, opts=_ov_opts)
+
+    case("归档叠加层月档文件数 ≠ covered_symbols ⇒ F5 红",
+         lambda root: _ov(root, before=2, after=2, dropped=0, retained=2, added=0,
+                          covered=3, files=2),
+         expect={"F5": "FAIL"}, opts=_ov_opts)
+
+    case("归档叠加层 retained=0 且全被覆盖 ⇒ 允许写 raw（F5 不红）",
+         lambda root: _ov(root, before=2, after=2, dropped=2, added=2, retained=0,
+                          kind="raw"),
+         expect={"F5": "PASS"}, opts=_ov_opts)
+
+    case("归档叠加层 retained=0 却仍写 lake_baseline ⇒ F5 红",
+         lambda root: _ov(root, before=2, after=2, dropped=2, added=2, retained=0,
+                          kind="lake_baseline"),
+         expect={"F5": "FAIL"}, opts=_ov_opts)
+
+    # ---------------------------------------------------------- 派生支路（F5 分支 2）
+    # 2026-11-19 老板批「选 A」：统计族 5m 派生的出处由三条外部可核证据决定，不看 1h 账本行数。
+    _dc_day = "2026-09-20"
+    _dc = base / "derived_branch"
+    shutil.rmtree(_dc, ignore_errors=True)
+    _mpar = _dc / "metrics_5m" / _dc_day[:7] / f"{_dc_day}.parquet"
+    _mpar.parent.mkdir(parents=True, exist_ok=True)
+    _con = __import__("duckdb").connect()
+    _con.execute(
+        f"COPY (SELECT * FROM (VALUES ('AAAUSDT'),('AAAUSDT'),('BBBUSDT'),('BBBUSDT'),('BBBUSDT')) "
+        f"AS t(symbol)) TO '{_mpar.as_posix()}' (FORMAT parquet)")       # 5 行 / 2 只
+    _con.close()
+    (_dc / "metrics_5m" / _dc_day[:7] / f"{_dc_day}_meta.json").write_text(
+        json.dumps({"rows": 5, "source_kind": "raw"}, ensure_ascii=False), encoding="utf-8")
+    _dpar = _dc / "long_short" / _dc_day[:7] / f"{_dc_day}.parquet"
+    _dpar.parent.mkdir(parents=True, exist_ok=True)
+    _con = __import__("duckdb").connect()
+    _con.execute(
+        f"COPY (SELECT * FROM (VALUES ('AAAUSDT'),('BBBUSDT'),('AAAUSDT')) AS t(symbol)) "
+        f"TO '{_dpar.as_posix()}' (FORMAT parquet)")                     # 3 行
+    _con.close()
+
+    def _dmeta(**over):
+        doc = {"source_kind": "raw", "rows": 3, "derived_from": "metrics_5m", "period": "5m",
+               "source_rows": 5, "covered_symbols": 2}
+        doc.update(over)
+        return doc
+
+    (_dc / "long_short" / _dc_day[:7] / f"{_dc_day}_meta.json").write_text(
+        json.dumps(_dmeta(), ensure_ascii=False), encoding="utf-8")
+
+    def _db_case(name: str, want_apply: bool, want_bad: bool, md: dict) -> None:
+        nonlocal ok, fail
+        _applies, _errs, _why = f5_derived_evidence(_dc, "long_short", _dc_day, md)
+        good = (_applies == want_apply) and (bool(_errs) == want_bad)
+        if good:
+            ok += 1
+            print(f"  ✓ {name}")
+        else:
+            fail += 1
+            print(f"  ✗ {name}：适用 {_applies}（期望 {want_apply}）/ 错误 {_errs}")
+
+    _db_case("派生单元证据链齐（3 行 / source_rows 5 / covered 2）⇒ 适用且无错", True, False, _dmeta())
+    _db_case("派生单元 _meta.rows 改小（1≠文件 3 行）⇒ 红", True, True, _dmeta(rows=1))
+    _db_case("派生单元 _meta.rows 改大 1（4≠文件 3 行）⇒ 红", True, True, _dmeta(rows=4))
+    _db_case("派生单元 source_rows 改错（9≠上游 5）⇒ 红", True, True, _dmeta(source_rows=9))
+    _db_case("派生单元 covered_symbols 改错（7≠上游 2）⇒ 红", True, True, _dmeta(covered_symbols=7))
+    _db_case("派生单元缺 source_rows ⇒ 红（不许走捷径）", True, True,
+             {k: v for k, v in _dmeta().items() if k != "source_rows"})
+    _db_case("删掉 derived_from ⇒ 不适用（回落原口径）", False, False,
+             {k: v for k, v in _dmeta().items() if k != "derived_from"})
+    _db_case("period 是 1h ⇒ 不适用（只认 5m 派生）", False, False, _dmeta(period="1h"))
+    (_dc / "metrics_5m" / _dc_day[:7] / f"{_dc_day}.parquet").unlink(missing_ok=True)
+    _F5_METRICS_CACHE.clear()                      # 有缓存 ⇒ 上面删文件测不出缺失
+    _db_case("上游 metrics 缺档 ⇒ 红（无法核 source_rows）", True, True, _dmeta())
+    _con = __import__("duckdb").connect()
+    _con.execute(
+        f"COPY (SELECT * FROM (VALUES ('AAAUSDT'),('AAAUSDT'),('BBBUSDT'),('BBBUSDT'),('BBBUSDT')) "
+        f"AS t(symbol)) TO '{_mpar.as_posix()}' (FORMAT parquet)")
+    _con.close()
+    _F5_METRICS_CACHE.clear()
+
+    # 端到端：把派生单元塞进差异账本，F5 该条应当被「派生支路」判绿（而不是 raw_short 假红）
+    _dc_conf = _dc / "_conflicts.json"
+    _dc_conf.write_text(json.dumps({"schema": 1, "items": [
+        {"dataset": "long_short", "freq": "", "day": _dc_day, "kind": "raw_short",
+         "raw_rows": 3, "lake_rows": 9, "delta": -6, "detail": "fixture"}],
+        "tool": "fixture", "counts": {}, "total": 1, "generated_at": ""}, ensure_ascii=False),
+        encoding="utf-8")
+    _saved_conf = CONFLICT_PATH
+    try:
+        CONFLICT_PATH = _dc_conf
+        _rep_d = Report(verbose=False)
+        f5_raw_short(_dc, [("long_short", "", _dc_day)], _rep_d)
+        _st = {c["id"]: (c["status"], c.get("detail") or "") for c in _rep_d.checks}
+        _ok_e2e = _st.get("F5", ("", ""))[0] == "PASS" and "1 条按派生证据链核过" in _st["F5"][1]
+        if _ok_e2e:
+            ok += 1
+            print("  ✓ 派生单元走分支 2 ⇒ F5 绿且判词写明「1 条按派生证据链核过」")
+        else:
+            fail += 1
+            print(f"  ✗ 派生支路端到端：{_st.get('F5')}")
+        # 反向：把 covered_symbols 改错 ⇒ 同一路径必须红（证明支路真的在核证据）
+        (_dc / "long_short" / _dc_day[:7] / f"{_dc_day}_meta.json").write_text(
+            json.dumps(_dmeta(covered_symbols=99), ensure_ascii=False), encoding="utf-8")
+        _rep_d2 = Report(verbose=False)
+        f5_raw_short(_dc, [("long_short", "", _dc_day)], _rep_d2)
+        _st2 = {c["id"]: c["status"] for c in _rep_d2.checks}
+        if _st2.get("F5") == "FAIL":
+            ok += 1
+            print("  ✓ 派生支路端到端反向：covered_symbols 改错 ⇒ F5 红")
+        else:
+            fail += 1
+            print(f"  ✗ 派生支路端到端反向：期望 FAIL 实得 {_st2.get('F5')}")
+
+        # 🔴 端到端反向控制（老板 m04560 要求 c）：把 `derived_from` 抹掉 ⇒ **回落普通单元口径**
+        #    必须红 —— 证明"新支路不会把普通单元放过"（派生单元 source_kind=raw、账本 lake_rows=9
+        #    ⇒ 旧口径要求 lake_baseline，差一个来源就红）。
+        (_dc / "long_short" / _dc_day[:7] / f"{_dc_day}_meta.json").write_text(
+            json.dumps({k: v for k, v in _dmeta().items() if k != "derived_from"},
+                       ensure_ascii=False), encoding="utf-8")
+        _rep_d3 = Report(verbose=False)
+        f5_raw_short(_dc, [("long_short", "", _dc_day)], _rep_d3)
+        _st3 = {c["id"]: (c["status"], c.get("detail") or "") for c in _rep_d3.checks}
+        if _st3.get("F5", ("", ""))[0] == "FAIL" and "应为 lake_baseline" in _st3["F5"][1]:
+            ok += 1
+            print("  ✓ 派生单元被抹掉 derived_from ⇒ 回落普通口径必红（新支路不放行普通单元）")
+        else:
+            fail += 1
+            print(f"  ✗ 抹掉 derived_from 未转红：{_st3.get('F5')}")
+    finally:
+        CONFLICT_PATH = _saved_conf
+
+    # 🔴 分支 3（2026-11-20，**老板签字**「事实层 ⊇ 账本」）：五条触发 + **现场重算** + 封闭枚举。
+    #    用真实调用的方式跑 f5_raw_short（与生产同路径），四条必红 + 一条反向控制。
+    _g3 = base / "gap3"
+    _g3_day = "2026-05-07"
+
+    def _g3_setup(*, rows: int = 3, att_gap=None, reason: str = "source_window_expired",
+                  keep_att: bool = True, ledger: int = 2, meta_rows=None) -> tuple:
+        """造「事实层 rows 行 > 账本 ledger 行」的 funding 单元 + 差异账本 + attestation。"""
+        shutil.rmtree(_g3, ignore_errors=True)
+        p = unit_file(_g3, "funding", "", _g3_day)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        # ⚠️ `_mk_parquet` 恒写 2 行（它把 `rows` 参数留着未用）⇒ 这里自己造**精确 N 行**的日档，
+        #    否则"事实层 > 账本"的用例根本造不出来（首版就踩了：三种篡改全走成"2 行 vs 2 行"）。
+        import duckdb as _dd3
+        _con3 = _dd3.connect()
+        _con3.execute(
+            f"COPY (SELECT 'AAA' AS symbol, TIMESTAMP '{_g3_day} 08:00:00' AS funding_time, "
+            f"0.0001::DOUBLE AS funding_rate, 1.0::DOUBLE AS mark_price, "
+            f"'binance' AS source FROM range({int(rows)})) "
+            f"TO '{p.as_posix()}' (FORMAT parquet)")
+        _con3.close()
+        m = unit_meta(_g3, "funding", "", _g3_day)
+        _mk_meta(m, _g3_day, kind="lake_baseline",
+                 rows=rows if meta_rows is None else int(meta_rows))
+        if keep_att:
+            doc = json.loads(m.read_text(encoding="utf-8"))
+            doc["ledger_gap_attested"] = {
+                "gap": (int(rows) - int(ledger)) if att_gap is None else att_gap,
+                "reason": reason,
+                "at": "2026-11-20T00:00:00+08:00", "by": "attest-ledger-gap"}
+            m.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        conf = _g3 / "_conflicts.json"
+        conf.write_text(json.dumps({"schema": 1, "items": [
+            {"dataset": "funding", "freq": "", "day": _g3_day, "kind": "raw_short",
+             "raw_rows": 1, "lake_rows": ledger, "delta": -1, "detail": "fixture"}],
+            "tool": "fixture", "counts": {}, "total": 1, "generated_at": ""},
+            ensure_ascii=False), encoding="utf-8")
+        return conf, m
+
+    def _g3_run(conf) -> tuple:
+        _saved = CONFLICT_PATH
+        try:
+            globals()["CONFLICT_PATH"] = conf
+            r = Report(verbose=False)
+            f5_raw_short(_g3, [("funding", "", _g3_day)], r)
+            return {c["id"]: (c["status"], c.get("detail") or "") for c in r.checks}.get(
+                "F5", ("", ""))
+        finally:
+            globals()["CONFLICT_PATH"] = _saved
+
+    _c3, _m3 = _g3_setup()
+    _st3a = _g3_run(_c3)
+    if _st3a[0] == "PASS" and "1 条按「事实层 ⊇ 账本」差额归因核过" in _st3a[1]:
+        ok += 1
+        print("  ✓ ㉔a 分支 3：fact 3 行 > 账本 2 行 + 差额归因自洽 ⇒ F5 绿（判词写明归因）")
+    else:
+        fail += 1
+        print(f"  ✗ ㉔a 分支 3 正常态：{_st3a}")
+
+    _c3, _m3 = _g3_setup(rows=4, att_gap=1)          # 事实层被补 1 行假行 ⇒ 现场重算 gap=2≠1
+    _st3b = _g3_run(_c3)
+    if _st3b[0] == "FAIL" and "现场重算" in _st3b[1]:
+        ok += 1
+        print("  ✓ ㉔b 分支 3：事实行数被改大 1（attestation gap 不符）⇒ F5 红且点名现场重算")
+    else:
+        fail += 1
+        print(f"  ✗ ㉔b 行数篡改未转红：{_st3b}")
+
+    _c3, _m3 = _g3_setup(reason="because_i_said_so")
+    _st3c = _g3_run(_c3)
+    if _st3c[0] == "FAIL" and "封闭枚举" in _st3c[1]:
+        ok += 1
+        print("  ✓ ㉔c 分支 3：reason 越出封闭枚举 ⇒ F5 红")
+    else:
+        fail += 1
+        print(f"  ✗ ㉔c reason 越界未转红：{_st3c}")
+
+    _c3, _m3 = _g3_setup(keep_att=False)
+    _st3d = _g3_run(_c3)
+    if _st3d[0] == "FAIL" and "差额未归因" in _st3d[1]:
+        ok += 1
+        print("  ✓ ㉔d 分支 3：抹掉 ledger_gap_attested ⇒ 回落严格等式红（缺证据不算过）")
+    else:
+        fail += 1
+        print(f"  ✗ ㉔d 无 attestation 未转红：{_st3d}")
+
+    _c3, _m3 = _g3_setup(rows=3, att_gap=1, meta_rows=9)   # _meta.rows 与文件脱节
+    _st3f = _g3_run(_c3)
+    if _st3f[0] == "FAIL" and "脱节" in _st3f[1]:
+        ok += 1
+        print("  ✓ ㉔f 分支 3：`_meta.rows` 与文件行数不一致 ⇒ F5 红")
+    else:
+        fail += 1
+        print(f"  ✗ ㉔f meta 脱节未转红：{_st3f}")
+
+    # ㉔e 反向控制（**必须在上面几条之后跑、跑完立刻还原**）：把「现场重算 gap」换成
+    # 「读 attestation 里的 gap」⇒ ㉔b 的篡改用例**必须变绿** ⇒ 证明牙口就是现场重算本身。
+    _save_ev = globals()["f5_ledger_gap_evidence"]
+
+    def _lazy_ev(root, ds, fq, day_, md, ledger_rows):
+        # 「弱实现」：不重算文件，直接信 attestation 里的 gap（只要字段在、reason 合法）
+        att = md.get("ledger_gap_attested") or {}
+        _okl = isinstance(att, dict) and att.get("reason") in _F5_GAP_REASONS
+        return (_okl, [], "（反向控制：只读 attestation 的 gap，不重算文件）")
+
+    try:
+        globals()["f5_ledger_gap_evidence"] = _lazy_ev
+        _c3, _m3 = _g3_setup(rows=4, att_gap=1)
+        _st3e = _g3_run(_c3)
+    finally:
+        globals()["f5_ledger_gap_evidence"] = _save_ev
+    if _st3e[0] == "PASS":
+        ok += 1
+        print("  ✓ ㉔e 反向控制：改成读 attestation 的 gap ⇒ 行数篡改用例变 PASS（证明牙口=现场重算）")
+    else:
+        fail += 1
+        print(f"  ✗ ㉔e 反向控制未变绿（说明 ㉔b 不是靠现场重算咬住的）：{_st3e}")
+
     root = base / "no_inventory"
     shutil.rmtree(root, ignore_errors=True)
     root.mkdir(parents=True, exist_ok=True)

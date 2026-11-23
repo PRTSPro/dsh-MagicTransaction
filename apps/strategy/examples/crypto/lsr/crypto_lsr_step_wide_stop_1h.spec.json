@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_lsr_step_wide_stop_1h",
+    "status": "registered",
+    "date": "2026-11-20",
+    "code_sha256": "ac357de3b9938eb61537e7137bb14f6dffec150d3a7c21a8f8f77caaed793942",
+    "note": "LSR 阶梯反转族的宽止损+停手期风控变体，与主推版 crypto_lsr_step_reversal_1h 同进场骨架、只换风控参数；不是替代版，别与主推版同时上线 [2026-11-22 策略 review 首轮曾归档；当日 12:20 老板令拉回保留] 详见 `lsr/crypto_lsr_step_wide_stop_1h.REVIEW.md`。 2026-11-22 第二次处置：老板当日决定拉回策略库保留（「这几个我准备后续改造迭代」）⇒ status 恢复 registered。待改造点：① 运行期不自包含（信号来自外部 `_state/LSR信号/signal_*.parquet`）② 逻辑参数全在 `_export_signals.py`、引擎侧不可调参 ③ 无 NOTES、零同版 run。改造完成后按方法论 §9.5 重新出三线读数。"
+  },
+  "logic": "与主推版相同的拥挤度均值回复进场（账户数多空比的一年滚动分位极值反向开仓），差别只在风控：止损放宽到 6 × ATR14，且止损后进入 lockout 停手期、不在同一波行情里立刻反手再进。经济机制是把「被噪声打掉」与「被打掉后立刻再被打掉」两种损耗压掉——牺牲单笔亏损容忍度换取更少的摩擦性出场；代价是单笔亏损更深、年化低约 5.3pp。它代表「同一 alpha、另一套风控参数」的证据档，用于说明窄止损不是收益来源。",
+  "entry": [
+    "信号不由本文件计算：`signals()` 只读外部预计算表 `read_parquet('{signal_path}')` 的 `ts_code/time/signal` 三列（由 `工作区/研究工场_多币赛道_20261119/_export_signals.py` 离线生成）",
+    "信号发生器规则：账户数多空比 `$lsr_pct`（720 根 1h 滚动分位）≥ 0.90 ⇒ 开空、信号 −0.75；≤ 0.10 ⇒ 开多、信号 +0.75",
+    "锁定窗口解除后才允许下一次进场：信号脚本对每个标的一旦触发过止损，则在 lockout 期内不再发新信号（信号值恒 0）",
+    "引擎只认边沿：`sig <> 0 AND (prev IS NULL OR prev = 0 OR sign(sig) <> sign(prev))`，`prev = lag(sig)` 按 `ts_code` 分区、`time` 排序",
+    "标的固定 10 币（CONFIG.universe），等权 `weight`（默认 0.075）；每标的在 `min(time)` 发一行 0 仓初始化"
+  ],
+  "exit": [
+    "信号侧平仓：分位回归（空头 ≤0.55 / 多头 ≥0.45）且持仓满 6 根 1h ⇒ 信号归 0",
+    "止损：6.0 × ATR14 逆向（对照主推版的 3.5 × ATR14，阈值在信号生成脚本内）",
+    "止损后 lockout：止损触发即进入停手期，期内该标的信号恒 0（不再反手/不回补）",
+    "硬性时间上限：单笔最长持有 72 根 1h，超时强制平仓",
+    "引擎侧出场边沿：`sig = 0 AND prev <> 0` ⇒ 发 0 仓；方向互换（sign 变化）⇒ 由边沿规则一次性先平后开"
+  ],
+  "params": {
+    "weight": {
+      "type": "float",
+      "default": 0.075,
+      "desc": "单标的仓位权重（占权益比例），真实名义 = weight × leverage。0.075 与主推版一致，便于两支在同一仓位口径下对比风控；放大它等比例放大收益与回撤、不改变夏普"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "交易所杠杆倍数（币安语义，必须为正整数）。只放大盈亏、不产 alpha，并同比放大资金费与手续费、压缩强平距离；宽止损（6 × ATR14）下杠杆上调会让单笔亏损更快吃掉保证金，须先按最坏单笔亏损反算"
+    },
+    "signal_path": {
+      "type": "str",
+      "default": "",
+      "desc": "外部预计算信号表（parquet）路径，默认空串 ⇒ `signals()` 直接 `raise ValueError('bad_args: params.signal_path 未提供')`（fail-closed）。默认研究口径指向 `E:/A-data/_state/LSR信号/signal_lsr_step_wide_stop_lockout.parquet`，须用 `--params '{\"signal_path\": \"<路径>\"}'` 注入。🔴 换信号文件 = 换策略输入（宽止损倍数与 lockout 长度都在生成脚本里），必须与 signals 同源生成；用主推版 parquet（窄止损）会得到完全不同的风控行为"
+    }
+  },
+  "data": [
+    "信号来源（硬依赖）：`E:/A-data/_state/LSR信号/signal_lsr_step_wide_stop_lockout.parquet` —— 外部预计算文件，列 `ts_code/time/signal`；删掉或改名即无法运行（signal_path 未提供 ⇒ bad_args）",
+    "底层因子数据：`ducklake_crypto_v2` 的 `long_short`（账户数多空比 720 根 1h 滚动分位）与 K 线（ATR14）；本文件不直接查库，只读 parquet",
+    "K 线时间轴与撮合：`bars: \"crypto:1h\"`（60min，UTC naive），`warmup_bars: 0`",
+    "资金费：`funding: \"live\"`（真实资金费入账）",
+    "标的集：CONFIG.universe 10 币显式清单",
+    "窗口：`period: [\"20220101\", \"20261118\"]`"
+  ],
+  "risk": {
+    "止损": "6.0 × ATR14 逆向（在信号生成脚本内实现；本文件 `manage()` 不参与）",
+    "杠杆": "leverage 默认 1.0，必须正整数；宽止损下杠杆上调风险非线性",
+    "资金费": "`funding: \"live\"` 按真实资金费入账",
+    "已知脆弱点": "外部 parquet 是唯一输入；lockout 长度与宽止损倍数均不可在本文件调参（改要改生成脚本并重新导出信号）"
+  },
+  "monitor": {
+    "预期持有": "与主推版接近（6~72 根 1h），但止损窗口更宽 ⇒ 尾部单笔亏损更深",
+    "预期成交": "研究层 n=5,084 笔（略少于主推版，因 lockout 抑制了重复进场）",
+    "关键告警": "① `signal_path` 未提供或文件缺失 ⇒ bad_args；② 与主推版同时上线会造成同向叠加（同一 alpha 两倍仓位）；③ 年化比主推版低 5.3pp 属已知，不是故障"
+  },
+  "notes": "研究层：总收益 36.36% / MDD −15.86% / 夏普 1.51 / n=5,084。与主推版同进场、只换风控：宽止损 + lockout 并没有换来更好的风险调整收益（年化低约 5.3pp）⇒ 保留为代表另一套风控参数的证据档，不与主推版同上线。"
+}

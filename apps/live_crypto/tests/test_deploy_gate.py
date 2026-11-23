@@ -33,8 +33,8 @@ from apps.live_crypto import admission as adm                        # noqa: E40
 from apps.live_crypto import deploy as dep                           # noqa: E402
 
 PASS = FAIL = 0
-STRAT = _REPO / "apps/strategy/examples/crypto/crypto_boll_ub_4h.py"
-MAGIC = _REPO / "apps/strategy/examples/crypto/crypto_magic_r1_b.py"
+STRAT = _REPO / "apps/strategy/examples/crypto/_retired/crypto_boll_ub_4h.py"
+MAGIC = _REPO / "apps/strategy/examples/crypto/magic/crypto_magic_r1_b.py"
 
 
 def _check(name: str, cond: bool, detail: str = "") -> None:

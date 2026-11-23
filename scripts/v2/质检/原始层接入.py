@@ -58,8 +58,11 @@ LAND = ROOT / "scripts" / "v2" / "落地"
 REG = ROOT / "scripts" / "v2" / "质检" / "fixtures" / "原始层未接登记.json"
 
 NET_IMPORT = re.compile(
-    r"^\s*(?:import|from)\s+(requests|tushare|mootdx|tdxpy|akshare|urllib|http|aiohttp|websocket|"
+    r"^\s*(?:import|from)\s+(requests|tushare|mootdx|tdxpy|akshare|urllib\.request|urllib3|http|aiohttp|websocket|"
     r"_cryptosrc|_futsrc|_annsrc|_repsrc|_emsrc)\b", re.M)
+#: ⚠️ 2026-11-19：`urllib` 拆成 `urllib.request|urllib3` —— `from urllib.parse import unquote`
+#: 只是**解码**（`加密重建.py:2985` 解 `--allow-shrink` 的 URL 参数），不是取源；
+#: 裸 `urllib` 会把它判成 `is_source=True has_raw=False` ⇒ 假红（同 2026-10-18 `has_raw` 收严那一类）。
 NET_USE = re.compile(r"requests\.(?:get|post|Session)|Session\(\)|urlopen\(|https?://|"
                      r"\.fapi/|push2|fqkline|mkline|/api/")
 #: 🔴 2026-10-18 收严（数据层审查包 C 实测）：原口径是**裸词** `原始层|原始层规则|write_raw|raw_write`，
@@ -82,7 +85,12 @@ RAW_USE = re.compile(
 
 
 def _code_only(src: str) -> str:
-    """剥掉行注释与三引号块，避免「注释里提了原始层」被当成真用了（2026-10-18 收严配套）。"""
+    """剥掉行注释与三引号块，避免「注释里提了原始层/URL」被当成真用了（2026-10-18 收严配套）。
+
+    🔴 2026-11-19 补漏：**单行** docstring（`\"\"\"口径说明…\"\"\"` 同一行开合）此前只处理了
+    `count(_q) == 1` 的跨行形态 ⇒ 单行块整段留在"代码"里，`has_raw`/`NET_USE` 都会被它骗到
+    （自检新增第 5 例就是抓这个：docstring 里写 URL ⇒ 假红）。现在单行块也整段剥掉。
+    """
     out, in_doc, q = [], False, ""
     for line in src.split("\n"):
         s = line
@@ -100,6 +108,8 @@ def _code_only(src: str) -> str:
                 in_doc, q = True, _q
                 s = ""
                 break
+            if s.count(_q) >= 2:                       # 同一行开合的单行块：整段剥掉
+                s = s.replace(_q + s.split(_q, 1)[1].split(_q, 1)[0] + _q, "")
         if not s:
             continue
         out.append(s.split("#", 1)[0])
@@ -124,17 +134,35 @@ def _evid(src: str) -> list:
     return out
 
 
+def _classify(src: str) -> tuple[bool, bool, int]:
+    """把一段源码判成 `(is_source, has_raw, hits)` —— `scan()` 与 `self_test()` 的**唯一**口径。
+
+    🔴 只认**代码形态**（`_code_only()` 剥注释与三引号块）：本轮三次假红都出自"把文档里的字
+    当成行为"（`has_raw` 2026-10-18 一次、`hits`/`NET_IMPORT` 2026-11-19 两次）。
+    """
+    code = _code_only(src)
+    hits = len(NET_USE.findall(code))
+    return (bool(NET_IMPORT.search(code)) or hits >= 3, bool(RAW_USE.search(code)), hits)
+
+
 def scan(land: Path) -> list:
-    """返回 [{name, is_source, has_raw, hits, evidence}]。"""
+    """返回 [{name, is_source, has_raw, hits, evidence}]。
+
+    🔴 2026-11-19（误报修正）：`hits`/`NET_IMPORT` 原先在**原文**上跑 ⇒ 只要 docstring 里
+    提到 `https://…` / `.fapi/` / `/api/` 就算"取源"（实测 `加密重建.py`：它一句网络请求都没有，
+    只因口径说明里写了 `.fapi` 与几个 URL 就被判 `is_source=True has_raw=False` ⇒ 假红）。
+    现改为与 `RAW_USE` 同口径 —— **都只看代码形态**（`_code_only()` 剥注释与三引号块），
+    并且与 `self_test()` 共用 `_classify()`。`evidence` 仍从原文取，便于人读定位。
+    判据强度不变：真在代码里取源的脚本照旧命中（自检第 6 例钉住这一点）。
+    """
     rows = []
     for p in sorted(land.glob("*.py")):
         if p.name.startswith("_"):
             continue
         src = _read(p)
-        hits = len(NET_USE.findall(src))
-        is_source = bool(NET_IMPORT.search(src)) or hits >= 3
+        is_source, has_raw, hits = _classify(src)
         rows.append({"name": p.name, "is_source": is_source,
-                     "has_raw": bool(RAW_USE.search(_code_only(src))), "hits": hits,
+                     "has_raw": has_raw, "hits": hits,
                      "evidence": _evid(src) if is_source else []})
     return rows
 
@@ -160,17 +188,29 @@ def judge(rows: list, reg: dict) -> tuple:
 
 
 def self_test() -> int:
-    """判据自证：构造三份样本（取源未落 / 取源已落 / 派生未落），判据必须只红第一个。"""
+    """判据自证：六份样本，只有"真取源且没落原始层"才该红。
+
+    🔴 2026-11-19：自检与 `scan()` **共用同一个分类器**（此前自检自己抄了一份判定，
+    与生产实现各写一遍 ⇒ 改了生产实现自检照样绿，属"判据自检与实现不一致"那一类）。
+    新增两例正是本轮修掉的假红形状：
+      · `from urllib.parse import unquote`（只解码，不取源）；
+      · docstring 里写 URL/`.fapi/`/`/api/`（只认代码形态）。
+    """
     cases = [
         ("取源且未落原始层 ⇒ 必须红", "import requests\nrequests.get('https://x')\n", True),
         ("取源且已落原始层 ⇒ 不红", "import requests\nimport 原始层\nrequests.get('https://x')\n", False),
         ("派生（无网络）⇒ 不红", "import pandas as pd\npd.read_parquet('x.parquet')\n", False),
+        ("只解码不取源（urllib.parse）⇒ 不红",
+         "from urllib.parse import unquote\nprint(unquote('a%20b'))\n", False),
+        ("docstring 里提 URL/接口 ⇒ 不红（只认代码形态）",
+         '"""口径说明：数据见 https://x.y/z 与 .fapi/v1 和 /api/ 三处；取源另走他处。"""\n'
+         "import pandas as pd\n", False),
+        ("真取源但只在注释里提原始层 ⇒ 仍红",
+         "import requests\n# 以后会 import 原始层\nrequests.get('https://x')\n", True),
     ]
     ok_all = True
     for label, src, want_bad in cases:
-        hits = len(NET_USE.findall(src))
-        is_source = bool(NET_IMPORT.search(src)) or hits >= 3
-        has_raw = bool(RAW_USE.search(_code_only(src)))
+        is_source, has_raw, _hits = _classify(src)
         got_bad = is_source and not has_raw
         ok = (got_bad == want_bad)
         ok_all = ok_all and ok

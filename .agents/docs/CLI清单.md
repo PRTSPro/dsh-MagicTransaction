@@ -49,6 +49,7 @@
 | data | 稳定 | `scripts/v2/缺陷单.py` | `%PY% scripts\v2\缺陷单.py` | literal | — | — | ✓ | ✓ | 缺陷单.py —— 缺陷单库（`工作区\缺陷单\<YYYYMMDD>-NN\`）的列单/出单/关 |
 | data | 稳定 | `scripts/v2/补拉原始层.py` | `%PY% scripts\v2\补拉原始层.py` | guard | — | ✓ | ✓ | ✓ | 原始层补拉 —— 凌晨无人值守任务的正本（"lake 有、原始层缺"的日子逐域回填）。 |
 | data | 稳定 | `scripts/v2/路径.py` | `%PY% scripts\v2\路径.py` | guard | — | — | ✓ | ✓ | 三层架构路径 **单一来源**（2026-10-17 老板令：原始层 / 事实层迁 D 盘）。 |
+| qc | 稳定 | `scripts/v2/进程树.py` | `%PY% scripts\v2\进程树.py` | guard | — | — | ✓ | ✓ | 进程树.py —— **Windows 进程树收尾的唯一实现**：父进程怎么死的，整棵子树都跟着 |
 | app | 实验 | `scripts/v2/远端实盘.py` | `%PY% scripts\v2\远端实盘.py` | argparse | — | ✓ | ✓ | ✓ | 远端实盘.py —— **控制面**：本机操控服务器上的实盘容器（唯一入口）。 |
 | app | 实验 | `scripts/v2/远端部署.py` | `%PY% scripts\v2\远端部署.py` | argparse | — | — | ✓ | ✓ | 远端部署.py —— 实盘服务器的**首次部署 / 灾难恢复 / 凭据核验**工具。 |
 | land | 工作台 | `scripts/v2/落地/ETF公司行为.py` | `%PY% scripts\v2\落地\ETF公司行为.py` | argparse | — | ✓ | ✓ | ✓ | ETF 公司行为（分红 / 份额折算）事件表落地 —— 2026-10-11 |
@@ -63,13 +64,16 @@
 | land | 工作台 | `scripts/v2/落地/分钟单位修正_688.py` | `%PY% scripts\v2\落地\分钟单位修正_688.py` | argparse | — | — | ✓ | ✓ | 分钟事实层『科创板成交量×100』回修（2026-10-12） |
 | land | 工作台 | `scripts/v2/落地/分钟备用通道.py` | `%PY% scripts\v2\落地\分钟备用通道.py` | guard | — | — | — | — | T1d · 分钟备用通道(保底爬虫) |
 | land | 稳定 | `scripts/v2/落地/分钟腾讯日更.py` | `%PY% scripts\v2\落地\分钟腾讯日更.py` | argparse | — | ✓ | ✓ | ✓ | T1c · 落地_分钟腾讯日更(免费源) |
+| land | 工作台 | `scripts/v2/落地/加密mark补史.py` | `%PY% scripts\v2\落地\加密mark补史.py` | argparse | W | ✓ | ✓ | ✓ | `加密mark补史.py` —— 把资金费表 `funding.mark_price` 的历史空 |
+| land | 工作台 | `scripts/v2/落地/加密metrics补史.py` | `%PY% scripts\v2\落地\加密metrics补史.py` | argparse | W | ✓ | — | — | 加密 `metrics_5m` **全史回补**（原始层 → 事实层；**不写业务层**）。 |
 | land | 工作台 | `scripts/v2/落地/加密事实层.py` | `%PY% scripts\v2\落地\加密事实层.py` | argparse | W | ✓ | ✓ | ✓ | 加密事实层（`fact\crypto`）—— 落地 / 校验 / 断点续跑（2026-10-28 |
 | land | 稳定 | `scripts/v2/落地/加密归档源.py` | `%PY% scripts\v2\落地\加密归档源.py` | guard | W | ✓ | ✓ | ✓ | 加密归档源落地（Binance 官方公共数据归档 data.binance.vision → d |
 | land | 稳定 | `scripts/v2/落地/加密日更.py` | `%PY% scripts\v2\落地\加密日更.py` | guard | W | ✓ | ✓ | ✓ | 加密日更落地（Binance 免费公共源 → ducklake_crypto_v2；2026-1 |
 | land | 工作台 | `scripts/v2/落地/加密杠杆与下单规则.py` | `%PY% scripts\v2\落地\加密杠杆与下单规则.py` | argparse | — | ✓ | — | — | 加密杠杆与下单规则.py —— 生成**逐标的杠杆档位**与**逐标的下单过滤器**（P0-2  |
+| land | 工作台 | `scripts/v2/落地/加密统计族派生.py` | `%PY% scripts\v2\落地\加密统计族派生.py` | argparse | W | ✓ | ✓ | ✓ | `加密统计族派生.py` —— 从 `metrics_5m` 事实层派生出统计族三表的事实层日档 |
 | land | 工作台 | `scripts/v2/落地/加密维持保证金档位.py` | `%PY% scripts\v2\落地\加密维持保证金档位.py` | argparse | — | ✓ | ✓ | ✓ | 加密维持保证金档位.py —— 生成**逐符号**维持保证金档位 + 强平清算费率 |
 | land | 工作台 | `scripts/v2/落地/加密重建.py` | `%PY% scripts\v2\落地\加密重建.py` | argparse | W | ✓ | ✓ | ✓ | 加密业务层 v2 批量重建器（P3）—— 事实层 → `ducklake_crypto_v2`， |
-| land | 稳定 | `scripts/v2/落地/加密静态站补数.py` | `%PY% scripts\v2\落地\加密静态站补数.py` | guard | W | — | — | — | 用 vision 静态站把 kline 原始层补齐（**只落原始层，不写库**；B 方案）。 |
+| land | 稳定 | `scripts/v2/落地/加密静态站补数.py` | `%PY% scripts\v2\落地\加密静态站补数.py` | guard | W | ✓ | — | — | 用 vision 静态站把 kline 原始层补齐（**只落原始层，不写库**；B 方案）。 |
 | land | 稳定 | `scripts/v2/落地/复权因子xdxr.py` | `%PY% scripts\v2\落地\复权因子xdxr.py` | argparse | — | — | — | — | T3b · 落地_复权因子xdxr(免费源自算) |
 | land | 一次性 | `scripts/v2/落地/复权因子落地.py` | `%PY% scripts\v2\落地\复权因子落地.py` | guard | — | — | ✓ | ✓ | T3 · 落地_复权因子 |
 | land | 工作台 | `scripts/v2/落地/实时快照.py` | `%PY% scripts\v2\落地\实时快照.py` | guard | — | — | ✓ | ✓ | 实时快照通道 —— A 股**当日快照**（协议正本；apps\live 只调用、不重写协议）。 |
@@ -87,6 +91,7 @@
 | land | 工作台 | `scripts/v2/落地/筹码分布.py` | `%PY% scripts\v2\落地\筹码分布.py` | argparse | — | — | ✓ | ✓ | 筹码分布（CYQ）—— 移动成本分布 + 集中度/获利盘/穿透率，落 `D:/A-data/fa |
 | land | 工作台 | `scripts/v2/落地/行业分类.py` | `%PY% scripts\v2\落地\行业分类.py` | argparse | — | — | ✓ | ✓ | 行业分类维表 —— 从东财每日估值表构建**带时点**的行业维表 biz.dim_industr |
 | land | 工作台 | `scripts/v2/落地/补落调样公告.py` | `%PY% scripts\v2\落地\补落调样公告.py` | guard | — | ✓ | — | — | 把"中证调样公告链"的**源数据**落进原始层（域 `pool`）—— 7 个 csi 池的重建 |
+| land | 工作台 | `scripts/v2/落地/财务东财补期.py` | `%PY% scripts\v2\落地\财务东财补期.py` | guard | W | — | ✓ | ✓ | 财务 gpcw **缺期 / 空壳期** 的东财补源（2026-11-19，配套 T2 判据收严 |
 | land | 稳定 | `scripts/v2/落地/财务免费源日更.py` | `%PY% scripts\v2\落地\财务免费源日更.py` | guard | W | ✓ | ✓ | ✓ | ⑨ 落地_财务免费源日更(通达信 gpcw 期文件 → ducklake_fin) |
 | land | 一次性 | `scripts/v2/落地/财务公告流.py` | `%PY% scripts\v2\落地\财务公告流.py` | guard | W | — | ✓ | ✓ | ⑪ 落地_财务公告流【已退役 2026-10-05】 |
 | land | 稳定 | `scripts/v2/落地/财务指标工厂.py` | `%PY% scripts\v2\落地\财务指标工厂.py` | guard | W | ✓ | ✓ | ✓ | ⑩ 财务指标工厂:gpcw 三大报表 → fina_indicator 派生指标(ind_cal |
@@ -120,9 +125,10 @@
 | qc | 稳定 | `scripts/v2/质检/公告质检.py` | `%PY% scripts\v2\质检\公告质检.py` | guard | — | — | ✓ | ✓ | 公告域质检（ducklake_ann，2026-10-05 新增） |
 | qc | 稳定 | `scripts/v2/质检/共享层边界.py` | `%PY% scripts\v2\质检\共享层边界.py` | argparse | — | — | ✓ | ✓ | 共享层边界 —— 门禁域「共享层边界」/「共享层边界（自检）」 |
 | qc | 稳定 | `scripts/v2/质检/内容指纹.py` | `%PY% scripts\v2\质检\内容指纹.py` | argparse | — | — | ✓ | ✓ | 内容指纹（Q5/Q10 落地，2026-10-04） |
+| qc | 稳定 | `scripts/v2/质检/分层体检.py` | `%PY% scripts\v2\质检\分层体检.py` | argparse | — | — | ✓ | ✓ | 分层体检 —— 「结构类」判据的棘轮集合（一次扫描，七项检查）。 |
 | qc | 稳定 | `scripts/v2/质检/判据自检.py` | `%PY% scripts\v2\质检\判据自检.py` | argparse | — | — | ✓ | ✓ | 判据自检（汇总）：把「判据脚本自带的自检」真正跑起来，一个域收口（2026-10-22 新增）。 |
 | qc | 稳定 | `scripts/v2/质检/制品新鲜度.py` | `%PY% scripts\v2\质检\制品新鲜度.py` | argparse | — | — | ✓ | ✓ | 制品新鲜度门禁：release 二进制必须比它依赖的源码新。 |
-| qc | 稳定 | `scripts/v2/质检/加密事实层自愈.py` | `%PY% scripts\v2\质检\加密事实层自愈.py` | guard | W | — | ✓ | ✓ | 加密「事实层落后」自愈 —— 把 C3 归因出的 `fact_stale` 自动重做并重载。 |
+| qc | 稳定 | `scripts/v2/质检/加密事实层自愈.py` | `%PY% scripts\v2\质检\加密事实层自愈.py` | guard | W | ✓ | ✓ | ✓ | 加密「事实层落后」自愈 —— 把 C3 归因出的 `fact_stale` 自动重做并重载。 |
 | qc | 稳定 | `scripts/v2/质检/加密事实层质检.py` | `%PY% scripts\v2\质检\加密事实层质检.py` | argparse | — | — | ✓ | ✓ | 加密事实层质检（`fact\crypto`，2026-10-28，门禁域「加密事实层」） |
 | qc | 工作台 | `scripts/v2/质检/加密元数据新鲜度.py` | `%PY% scripts\v2\质检\加密元数据新鲜度.py` | argparse | — | — | ✓ | ✓ | 加密元数据新鲜度 —— 仓内**交易所真值快照**的过期判据（B6 · PLAN §4-B6，2 |
 | qc | 稳定 | `scripts/v2/质检/加密取数回归.py` | `%PY% scripts\v2\质检\加密取数回归.py` | guard | — | — | ✓ | ✓ | 加密取数回归 —— 2026-10-20「脚本升级」三条验收判据的机械版（**离线、可判红**） |
@@ -134,6 +140,7 @@
 | qc | 稳定 | `scripts/v2/质检/加密账本新鲜度.py` | `%PY% scripts\v2\质检\加密账本新鲜度.py` | literal | — | — | ✓ | ✓ | 加密账本新鲜度 —— **`day_source` 是不是比 `source_conflicts |
 | qc | 稳定 | `scripts/v2/质检/加密质检.py` | `%PY% scripts\v2\质检\加密质检.py` | guard | — | — | ✓ | ✓ | 加密域质检（ducklake_crypto_v2，2026-10-02 新增；2026-10-2 |
 | qc | 稳定 | `scripts/v2/质检/加密重建对拍.py` | `%PY% scripts\v2\质检\加密重建对拍.py` | literal | — | — | ✓ | ✓ | 门禁「加密重建对拍」域的载体（2026-10-28，第 93 个域，lead 点名）。 |
+| qc | 工作台 | `scripts/v2/质检/原始层对拍.py` | `%PY% scripts\v2\质检\原始层对拍.py` | argparse | — | — | ✓ | ✓ | 原始层↔事实层逐值对拍（A 股 1min）—— 非自指判据，替代「vol/amount 自洽」。 |
 | qc | 稳定 | `scripts/v2/质检/原始层开关一致性.py` | `%PY% scripts\v2\质检\原始层开关一致性.py` | argparse | W | — | ✓ | ✓ | 原始层开关一致性（`ADATA_RAW_LAYER`）—— **只问谓词，不落盘**。 |
 | qc | 稳定 | `scripts/v2/质检/原始层接入.py` | `%PY% scripts\v2\质检\原始层接入.py` | argparse | W | — | ✓ | ✓ | 原始层**接入覆盖**判据：取源的落地脚本必须落原始层（AGENTS 3b「任何数据第一步只能落 |
 | qc | 稳定 | `scripts/v2/质检/原始层质检.py` | `%PY% scripts\v2\质检\原始层质检.py` | guard | — | — | ✓ | ✓ | 原始层质检 —— 「lake 有数据 ⇒ 原始层必须有源原样字节」的机械判据。 |
@@ -179,10 +186,13 @@
 | qc | 稳定 | `scripts/v2/质检/池库体检.py` | `%PY% scripts\v2\质检\池库体检.py` | argparse | — | — | ✓ | ✓ | 池库体检 —— 池资产台账 + pit 真伪 + 区间守恒审计（人机双接口） |
 | qc | 稳定 | `scripts/v2/质检/注册表同构判据.py` | `%PY% scripts\v2\质检\注册表同构判据.py` | argparse | — | — | ✓ | ✓ | lake 注册表同构判据 —— 门禁域「注册表同构」/「注册表同构（自检）」 |
 | qc | 一次性 | `scripts/v2/质检/生成T9金标.py` | `%PY% scripts\v2\质检\生成T9金标.py` | guard | — | ✓ | — | — | T9 金标（golden fixture）重生成器 —— E 盘 lake 版（2026-10- |
+| qc | 稳定 | `scripts/v2/质检/看板指标库.py` | `%PY% scripts\v2\质检\看板指标库.py` | argparse | — | — | ✓ | ✓ | 看板指标库 —— 门禁域载体：仪表台 K 线看板的加密指标库（v1.2.0）必须"源码=构建=可 |
 | qc | 稳定 | `scripts/v2/质检/知识库检索验收.py` | `%PY% scripts\v2\质检\知识库检索验收.py` | guard | — | — | — | — | 知识库检索验收（B5，2026-10-06）—— 30 题金题集上的机械判据。 |
 | qc | 稳定 | `scripts/v2/质检/知识库质检.py` | `%PY% scripts\v2\质检\知识库质检.py` | guard | — | — | ✓ | ✓ | 知识库域质检（E:\投资知识库，2026-10-06 新增 —— 门禁第 16 域） |
 | qc | 稳定 | `scripts/v2/质检/研报质检.py` | `%PY% scripts\v2\质检\研报质检.py` | argparse | — | — | ✓ | ✓ | 研报域质检（ducklake_rep）—— R1~R10，已挂 门禁.py「研报域质检」。 |
+| qc | 稳定 | `scripts/v2/质检/研究工场体检.py` | `%PY% scripts\v2\质检\研究工场体检.py` | argparse | — | — | ✓ | ✓ | 研究工场域 · 资产体检（判据 F1~F8）—— 门禁「研究工场域」。 |
 | qc | 稳定 | `scripts/v2/质检/磁盘水位.py` | `%PY% scripts\v2\质检\磁盘水位.py` | argparse | — | — | ✓ | ✓ | 磁盘水位：工作区 / 回测中间件 / 缓存 / 盘可用空间的**秒级**水位判据（2026-10 |
+| qc | 稳定 | `scripts/v2/质检/策略库布局.py` | `%PY% scripts\v2\质检\策略库布局.py` | argparse | — | — | ✓ | ✓ | 策略库布局域 · 正式/迭代分离 + 正式版声明（判据 L1~L5）—— 门禁「策略库布局」。 |
 | qc | 稳定 | `scripts/v2/质检/策略死参数.py` | `%PY% scripts\v2\质检\策略死参数.py` | argparse | — | — | ✓ | ✓ | 门禁判据：**策略死参数**（DEF-20261027-09）。 |
 | qc | 工作台 | `scripts/v2/质检/缺口归因.py` | `%PY% scripts\v2\质检\缺口归因.py` | guard | — | — | ✓ | ✓ | 差额精确归因(动态):事实层 1min 行数 − 业务层 minute_1_adj 行数 的逐项 |
 | qc | 工作台 | `scripts/v2/质检/缺口账本导出.py` | `%PY% scripts\v2\质检\缺口账本导出.py` | argparse | — | — | ✓ | ✓ | 缺口账本导出.py —— 把缺口账本**正本**导出成容器可读的**扁平副本**（2026-11 |
@@ -231,7 +241,7 @@
 | `sim_train` | 稳定 | （未声明） | `%PY% -m sim_train --help` |
 | `strategy` | 一次性 | `paper` | `%PY% -m strategy paper --help` |
 
-## 3. 库豁免（8 个，非 CLI 面）
+## 3. 库豁免（9 个，非 CLI 面）
 
 | 模块 | 理由 |
 |:--|:--|
@@ -243,6 +253,7 @@
 | `scripts/v2/宽度.py` | 中文显示宽度唯一实现（disp_width/trunc/pad + 金标表），被 15 个模块 import；无 argv、无 CLI 入口（对拍在 质检/宽度对拍.py） |
 | `scripts/v2/期货规则.py` | 期货域规则表（被落地/质检/apps.live 3 处 import），无 argv |
 | `scripts/v2/落地/财务库DDL.py` | 财务库（ducklake_fin）DDL 正本：表/视图 DDL + 不可重建清单；无 argv（`__main__` 只跑自检），被 业务层重建.py 动态加载 |
+| `scripts/v2/财务规则.py` | 财务九表清单正本（`TABLES` / `is_fin_table`），被 3 处 import，无 argv、无 CLI 入口 |
 
 ## 3b. 数据流 JSON（`--json` 输出数据本身，不套 envelope — 已登记 + **绑活 DEF 锚**）
 
@@ -254,7 +265,7 @@
 
 ## 3c. 写数据层命令 × `--dry-run`（机械生成；判据 = W11）
 
-写数据层命令 **27** 个：已有 `--dry-run` **17** · 登记豁免 **6** · **待补 4**。
+写数据层命令 **31** 个：已有 `--dry-run` **22** · 登记豁免 **6** · **待补 3**。
 
 口径：`--dry-run` 必须**短路在第一次写入之前**（只读挂载算计划 → 打印 → rc=0），**不写 lake / 不写原始层 / 不落文件**。已验证方式见 `.agents\docs\CLI接口规范.md` §6.4。
 
@@ -265,10 +276,14 @@
 | ✅ 有 | `scripts/v2/落地/公告PDF归档.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/公告事件派生.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/公告日更.py` | `--dry-run` 只出计划、不写库 |
+| ✅ 有 | `scripts/v2/落地/加密mark补史.py` | `--dry-run` 只出计划、不写库 |
+| ✅ 有 | `scripts/v2/落地/加密metrics补史.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/加密事实层.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/加密归档源.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/加密日更.py` | `--dry-run` 只出计划、不写库 |
+| ✅ 有 | `scripts/v2/落地/加密统计族派生.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/加密重建.py` | `--dry-run` 只出计划、不写库 |
+| ✅ 有 | `scripts/v2/落地/加密静态站补数.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/期货日更.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/研报日更.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/研报汇总.py` | `--dry-run` 只出计划、不写库 |
@@ -276,6 +291,7 @@
 | ✅ 有 | `scripts/v2/落地/财务指标工厂.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/财务时点事件落地.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/落地/财务视图重铸.py` | `--dry-run` 只出计划、不写库 |
+| ✅ 有 | `scripts/v2/质检/加密事实层自愈.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/质检/加密覆盖自愈.py` | `--dry-run` 只出计划、不写库 |
 | ⬜ 豁免 | `scripts/v2/落地/指数成分月度落地.py` | 已退役（2026-10-19 缺陷单 DEF-20261019-04：tushare 死通道 + 直接写 pools lake 却零原始层 + 不在任何执行链），默认 rc=2 拒跑 ⇒ 不补 dry-run |
 | ⬜ 豁免 | `scripts/v2/落地/财务公告流.py` | 已退役（默认 rc=2 拒跑），不补 dry-run |
@@ -284,8 +300,7 @@
 | ⬜ 豁免 | `scripts/v2/质检/原始层接入.py` | 只读核对（SQL 里含 CREATE 字样触发误判） |
 | ⬜ 豁免 | `scripts/v2/质检/跨域写登记.py` | 只读登记表核对（同上） |
 | 🔴 待补 | `scripts/v2/实盘数据面.py` | W11 告警中 |
-| 🔴 待补 | `scripts/v2/落地/加密静态站补数.py` | W11 告警中 |
-| 🔴 待补 | `scripts/v2/质检/加密事实层自愈.py` | W11 告警中 |
+| 🔴 待补 | `scripts/v2/落地/财务东财补期.py` | W11 告警中 |
 | 🔴 待补 | `scripts/v2/质检/陷阱台账.py` | W11 告警中 |
 
 ## 4. 已知边界

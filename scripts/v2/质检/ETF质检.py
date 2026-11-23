@@ -264,12 +264,17 @@ def source_health_days(runs, *, min_frac: float = E8_MIN_FRAC, days_needed: int 
     """**纯函数**（`--self-test` 覆盖）：按自然日聚合**源侧**健康度 ⇒ 连续低成功率链。
 
     `runs` = `etf_source_health.json` 的 `runs[]`（逐轮追加，同一自然日可能多轮）。
-    口径（改口径必先改 `--self-test` 的 E8 五例）：
+    口径（改口径必先改 `--self-test` 的 E8 十例）：
       · 同日取**最后一轮** —— 成功率是**当日累计**语义，早轮次的部分成功不算数；
       · 成功率优先级：`cum_frac`（2026-11-11 起落盘，= 本轮 ∪ 事实层已有的跨轮累计）
         → `pulled/denom`（老轮次）→ **`None`（不可判定）**；最后一种**只报不判**，
         绝不假造 0 或 1（`FACT_ROOT` 里 2026-11-11 之前的轮次没有这两个字段）；
       · `low` = `frac < min_frac`；`aborted=True` **不许**当豁免 —— 熔断轮次本来就是"没取够"。
+      · 🔴 2026-11-19 补的真洞：熔断 / 零产出收口此前写的是默认 `denom=0 / cum_frac=1.0`
+        ⇒ 熔断日落入 **unknown** ⇒ "连续两天 tx 熔断"判不出红 —— 本条对它本该抓的失效
+        模式恰好失明（DEF-20261104-01 ③）。现在落地方 `gate_snapshot` 在**所有收口**
+        都写可判读数（仍 rc=1、不写盘）⇒ 熔断日就是低成功率日（E8⑨ 钉住）。
+        负例化身：删掉落地方熔断收口前的 `_gate.update(gate_snapshot(...))` ⇒ E8⑨ FAIL。
 
     返回 `{"per_day": [(day, frac|None, src, n_runs)], "low_days": [...],
           "max_run": n, "trailing": n, "unknown_days": [...], "verdict": "OK|WARN|FAIL",
@@ -316,6 +321,20 @@ def source_health_days(runs, *, min_frac: float = E8_MIN_FRAC, days_needed: int 
     return {"per_day": per_day, "low_days": low, "max_run": max_run, "trailing": trail,
             "unknown_days": unknown, "verdict": verdict,
             "last_day": per_day[-1][0] if per_day else None}
+
+
+def last_auto_fallback(runs) -> dict | None:
+    """取**最近一条**带 `auto_fallback` 的轮次记录（落地侧 phase 1c 熔断自动兜底）。
+
+    只报不判：它回答"tx 熔断后到底有没有自动换批次通道"，不参与 rc。
+    负例化身：把 `reversed` 去掉 ⇒ 拿到最老的一条（自检 E8⑩ 会红）；
+    把 `isinstance(..., dict)` 去掉 ⇒ 老轮次的 `None` 会被当成兜底记录（自检 E8⑩ 会红）。
+    """
+    for r in reversed(list(runs or [])):
+        v = r.get("auto_fallback") if isinstance(r, dict) else None
+        if isinstance(v, dict):
+            return v
+    return None
 
 
 def probe(sample: int = 20) -> dict:
@@ -422,11 +441,16 @@ def probe(sample: int = 20) -> dict:
         else:
             _hd = json.loads(HEALTH.read_text(encoding="utf-8"))
             _sh = source_health_days(_hd.get("runs") or [])
+            # 2026-11-19：熔断自动兜底（落地侧 phase 1c）的**可观测性** —— 只报不判：
+            #   取最近一条带 `auto_fallback` 的轮次，让"tx 熔断 ⇒ 已用批次通道补当日 bar"的
+            #   生产首秀在质检输出里一眼可见（首秀前该值为 None）。
+            _af = last_auto_fallback(_hd.get("runs"))
             out["e8"] = {"verdict": _sh["verdict"], "max_run": _sh["max_run"],
                          "trailing": _sh["trailing"], "low_days": _sh["low_days"],
                          "unknown_days": _sh["unknown_days"], "last_day": _sh["last_day"],
                          "per_day": [{"day": d, "frac": (None if f is None else round(f, 4)),
                                       "src": s, "runs": n} for d, f, s, n in _sh["per_day"]],
+                         "last_auto_fallback": _af,
                          "generated_at": _hd.get("generated_at")}
             _tail = [x for x in _sh["per_day"] if x[1] is not None][-8:]
             det = ("近 8 个可判定日：" + ("、".join(f"{d[5:]}({f:.1%})" for d, f, _s, _n in _tail)
@@ -442,6 +466,10 @@ def probe(sample: int = 20) -> dict:
                 det += ("；成因见 DEF-20261103-02/04-01（源侧按量预算 + 单轮打满即熔断）⇒ "
                         "先看该日 `challenge_hosts`/`challenge_status`；"
                         "东财备用通道与 `--no-fallback` 见 落地侧 `--day-source`/`--fallback-max`")
+            if _af:
+                det += (f"；**最近一次熔断自动兜底**：{_af.get('reason') or '?'} ⇒ "
+                        f"{_af.get('to') or 'batch'} 补 {_af.get('pulled', '?')} 只"
+                        f"（{_af.get('fallback_s', '?')}s，血缘 srcs=batch）")
             chk("E8 源侧健康度（连续 2 个交易日当日累计成功率 <90%）",
                 _sh["verdict"] != "FAIL", det, warn=(_sh["verdict"] == "WARN"))
     except Exception as e:                                       # noqa: BLE001
@@ -746,9 +774,43 @@ def main(argv=None) -> int:
         if E8_MIN_FRAC > 0.9 or E8_DAYS > 2:
             bad.append(("E8⑥ 阈值被放宽（min_frac 必须 ≤0.9、连续天数必须 ≤2）",
                         (E8_MIN_FRAC, E8_DAYS), (0.9, 2)))
+        # ⑦ 老板 2026-11-19 派的正面用例：连续两天 **80%** ⇒ 必须 FAIL
+        #    （85.9%/88% 这种"差一点"的日子也算低；阈值是 90%，不是"塌方才算"）
+        _h7 = source_health_days([_run("2026-11-17", 0.80), _run("2026-11-18", 0.80)])
+        if _h7["verdict"] != "FAIL" or _h7["max_run"] != 2:
+            bad.append(("E8⑦ 连续 2 天 80% ⇒ 必须 FAIL", _h7["verdict"], "FAIL"))
+        # ⑧ 一天 80% + 下一天 97% ⇒ **不红**（单日不足但次晨已补齐 = 正常恢复路径，
+        #    仍由 E6/E1b 判数据；本条只判"连续未取够"）
+        _h8 = source_health_days([_run("2026-11-17", 0.80), _run("2026-11-18", 0.97)])
+        if _h8["verdict"] != "OK" or _h8["max_run"] != 1:
+            bad.append(("E8⑧ 80% 后 97%（已恢复）⇒ 不红", _h8["verdict"], "OK"))
+        # ⑨ 🔴 熔断轮**不许当豁免**：`aborted=True` 且带真读数（denom=1980 / cum_frac=0.4，
+        #    2026-11-18 17:00 现场形状）连两天 ⇒ FAIL。落地方 2026-11-19 起在熔断收口也写
+        #    这份读数（`gate_snapshot`）；此前写 `denom=0` ⇒ 落进 unknown ⇒ 本条判不出红。
+        _h9 = source_health_days([_run("2026-11-17", 0.40, denom=1980, pulled=789, aborted=True, rc=1),
+                                  _run("2026-11-18", 0.40, denom=1980, pulled=789, aborted=True, rc=1)])
+        if _h9["verdict"] != "FAIL" or _h9["unknown_days"]:
+            bad.append(("E8⑨ 熔断两天（aborted=True，带真 denom/cum_frac 0.40）⇒ FAIL，不许当豁免",
+                        (_h9["verdict"], _h9["unknown_days"]), ("FAIL", [])))
+
+        # ⑩ 熔断自动兜底的**可观测性**（2026-11-19 加，只报不判）：取**最近一条**带
+        #    `auto_fallback` 的轮次；老轮次的 `None` 不算记录；全无 ⇒ None。
+        #    负例化身：去掉 `reversed` ⇒ 拿到最老一条；去掉 `isinstance(v, dict)` ⇒ None 被当记录。
+        _af_runs = [_run("2026-11-17", 0.95),
+                    _run("2026-11-18", 0.98, auto_fallback={"reason": "all_cooling",
+                                                           "to": "batch", "pulled": 1934,
+                                                           "fallback_s": 6.7}),
+                    _run("2026-11-19", 0.97)]
+        _af10 = last_auto_fallback(_af_runs)
+        if not (_af10 and _af10.get("reason") == "all_cooling"
+                and _af10.get("pulled") == 1934):
+            bad.append(("E8⑩ 只报不判：取最近一条带 auto_fallback 的轮次", _af10, _af_runs[1]))
+        if last_auto_fallback([_run("2026-11-17", 0.95), {"at": "2026-11-04 17:34"}]):
+            bad.append(("E8⑩ 老轮次/无该字段 ⇒ 必须是 None（不许把 None 当兜底记录）",
+                        last_auto_fallback([{"at": "2026-11-04 17:34"}]), None))
 
         print("判据自检：%s" % ("通过（原 6 档 + E1b 阈值 6 档 + 交易日口径 6 例 + 三态可分 1 例"
-                              " + E6 五例（含早段塌方 1 例）+ E8 六例（源侧健康度）"
+                              " + E6 五例（含早段塌方 1 例）+ E8 十例（源侧健康度）"
                               " + 接线级 WARN 四例 + 现场复现 1 例 + E7 七例"
                               "（含 512220 折算闭环 3 例））"
                               if not bad else f"不通过 {bad}"))

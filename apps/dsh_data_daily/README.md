@@ -56,19 +56,33 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
   $t = Get-Content "$HOME\.dsh\storages\data-daily\control.token"
   # 读状态
   curl -s -H "x-data-daily-token: $t" http://127.0.0.1:3080/data-daily/api/state
-  # 动作：run | pause | resume | reload
+  # 动作：run | pause | resume | reload；人工补跑过期槽位：catchup（2026-11-16 加，见下）
   curl -s -H "x-data-daily-token: $t" -X POST -d "action=run&task=poc-tick" http://127.0.0.1:3080/data-daily/api/action
+  # 人工补跑：for = 被补槽位的毫秒时间戳（该任务的 cron 真命中时刻，且必须在过去）
+  curl -s -H "x-data-daily-token: $t" -X POST -d "action=catchup&task=derive-1830&for=1794652200000" http://127.0.0.1:3080/data-daily/api/action
   ```
+
+- 🔴 **人工补跑（`action=catchup`，2026-11-16 加）**：`maybeCatchUp` 只补 `maxCatchUpMinutes`
+  窗口内的**最近一次**漏跑；历史槽位（引擎停机跨过窗口，现场 = 2026-11-14 18:30 的
+  `derive-1830`）永远出窗，`日更自动化体检.py` ⑫ 会一直判"未触发"。缺陷单
+  **DEF-20261115-01 ⑥4** 给定的唯一合规出口就是这里：**人显式指定被补的槽位**，引擎按
+  `trigger=catchup` + `catchUpFor=<槽位>` 记账（`runs.jsonl` / `runs_started.jsonl` /
+  `scheduler.log` 三处留痕），⑫ 出口②才能把它认成 `recovered`。
+  **它是受控入口，不是第二个调度器**：只接受 cron 任务 + `catchUp=once`，
+  槽位必须是该任务 cron **真实命中**的那一分钟且**在过去**，否则 400 式拒绝
+  （校验见 `engine.js::validateManualCatchUp`，回归 `test/manual-catchup.test.mjs` 6 例）。
+  ⚠️ 它**故意不受** `maxCatchUpMinutes` 限制（否则补不了历史槽位）——所以调用它要
+  写明**为什么这个槽位该补**（丢在哪、为什么自动补跑够不到），别拿它当"改绿"按钮。
 
 - **落盘证据**（都在 `$DSH_HOME\storages\data-daily\`，Windows 上 = `C:\Users/<user>\.dsh\storages\data-daily\`）：
 
   | 文件 | 内容 |
   |:--|:--|
-  | `state.json` | 每任务：paused / lastScheduledAt / 最近一次 run / 计数器 / **inFlight（在飞）** / **interrupted（最近一次中断）**；顶层另有 `engine{id,pid,startedAt,codeVersion}`（原子写） |
-  | `runs.jsonl` | **终态**审计流水：一次 runTask 结束（成功/失败/超时/spawn_error/`interrupted`）一行，带 `runId/trigger/rc/耗时/当日 catchUpFor/日志路径/输出尾`。**只在收尾时写** —— "起跑了但没跑完"在这里**没有**记录（见下一行） |
+  | `state.json` | 每任务：paused / lastScheduledAt / 最近一次 run / 计数器 / **inFlight（在飞）** / **interrupted（最近一次中断）** / **deferred（内存守卫延后的补跑，2026-11-19 加）**；顶层另有 `engine{id,pid,startedAt,codeVersion}`（原子写） |
+  | `runs.jsonl` | **终态**审计流水：一次 runTask 结束（成功/失败/超时/spawn_error/`interrupted`/`skipped_memory`）一行，带 `runId/trigger/rc/耗时/当日 catchUpFor/日志路径/输出尾/**reason**`。**只在收尾时写** —— "起跑了但没跑完"在这里**没有**记录（见下一行）。🔴 非 success 行**必须**有 `reason{code,msg}`，code 是封闭枚举 `spawn_error/timeout/exit_nonzero/memory_guard/interrupted`（DEF-20261118-07） |
   | `runs_started.jsonl` | **启动态**账本（2026-11-11 加）：一次 attempt 起跑即一行 `kind:'start'`（`runId/task/trigger/startedAt/engineId/enginePid/catchUpFor/logPath`）。用来证明"槽位确实起跑过"；**有 start ≠ 跑完** |
-  | `alerts.jsonl` | 失败告警流水（`alertOn: ["fail"]`） |
-  | `runs\<ts>-<task>-<runId>.log` | 单次运行的完整输出（argv / cwd / stdout / stderr / spawnError） |
+  | `alerts.jsonl` | 失败告警流水（`alertOn: ["fail"]`），带 `status/reason/exitCode/timedOut/logPath/stderrTail`；`skipped_memory` **首末各一条**（中间静默，runs.jsonl 照落账） |
+  | `runs\<ts>-<task>-<runId>.log` | 单次运行的完整输出（argv / cwd / **status+reason 头** / stdout / stderr / spawnError） |
   | `scheduler.log` | 调度器自身日志（装载、补跑判定、跳跑、失败、**重启对账**、代码版本） |
   | `control.token` | 本机同用户令牌（60 秒内可轮换：删掉它 → 重启插件即重生成） |
 
@@ -100,6 +114,8 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
       "retryDelaySec": 60,              // 重试间隔
       "catchUp": "once",                // 漏跑/中断策略：once=补一次 / skip=不补（默认）
       "maxCatchUpMinutes": 180,         // 补跑窗口：超出窗口只记 skipped/interrupted，不补
+      "memoryRetryMinutes": 15,         // 可选（缺省 15）：被内存守卫拒绝后隔多久再试
+      "memoryRetryMax": 4,              // 可选（缺省 4）：最多试几次（仍受 maxCatchUpMinutes 拦）
       "dependsOn": ["poc-tick"],        // 上游最近一次必须 success，否则本次记 blocked
       "alertOn": ["fail"],              // 失败写 alerts.jsonl（后续可接通知）
       "stdoutTailKiB": 64               // 输出进内存的尾部上限（全文另有 spill 文件）
@@ -121,13 +137,21 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
                              ▲            ├─► failed  ──► retry（retries）──► alerts.jsonl
                              │            ├─► timeout ──► alerts.jsonl
      running 中又来一次 ⇒ skipped（不排队、不并发）        ├─► spawn_error（exe 解析/spawn 抛错）
-                             │            └─► interrupted（引擎重启对账：有 start 无 finish）
+                             │            ├─► interrupted（引擎重启对账：有 start 无 finish）
+                             │            └─► skipped_memory（被内存守卫拒绝：不消费 catchUp=once、
+                             │                                  不耗 retries、内存回落后自动重试；
+                             │                                  超窗/试满 ⇒ 放弃 + 缺口人工处理）
+                             │                        │
+                             └──── 回落后重试（memoryRetryMinutes）◄──┘
               dependsOn 上游最近一次非 success ⇒ blocked
               插件停用/卸载 ⇒ 在跑的子进程整树 terminate
 ```
 
 - **防重入**：内存 `running` 标志 + 先推进 `nextFire` 再执行 ⇒ 上一轮没跑完时，本次只记 `skipped`，不排队、不并发。
-- **漏跑**：激活时用 `state.lastScheduledAt` 与当前时间算错过次数；`catchUp=once` 且未超 `maxCatchUpMinutes` ⇒ 立即补跑一次（trigger=`catchup`），否则只记 `skipped`。
+- **漏跑**：激活时用 `state.lastScheduledAt` 与当前时间算错过次数；`catchUp=once` 且**最近一个已错过的槽位**
+  距现在未超 `maxCatchUpMinutes` ⇒ 立即补跑一次（trigger=`catchup`，带 `catchUpFor=<该槽位 ms>`），
+  否则只记 `skipped`。窗口外的漏跑**照旧不补**（2026-11-15 修：旧写法拿"上次落账时刻"当窗口基准，
+  引擎停机一旦超过窗口就**连刚错过的那次也一起丢**；现场 derive-1830 11-14 18:30 槽距重启仅 55 分钟仍被判超窗）。
 - **在飞与中断（2026-11-11 加，核心）**：每次 attempt 拿到子进程后立刻写
   `runs_started.jsonl`（`kind:start`）+ `state.inFlight`，收尾时清 `inFlight` 并写 `runs.jsonl` 终态。
   引擎重启时（`start()` 里 `reconcileInflight()`）把**上一引擎实例**留下的「有 start 无 finish」
@@ -140,8 +164,50 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
   > types.d.ts 实测），所以"进程已不在"用 **`engineId`（每次 `start()` 随机生成）不同** 来判：
   > 旧引擎实例已 dispose ⇒ 它托管的 Windows Job 整树终止。插件「停用→启用」会换 engineId
   > 但 DSH 进程 pid 不变 ⇒ 不能用 pid 判。
+- **被内存守卫拒绝 ≠ 业务失败（2026-11-19 加，DEF-20261118-07，核心）**：`日更机械.py` 起手会跑
+  内存守卫（`scripts\v2\内存守卫.py`，红线 85%），超线就 **rc=1 且什么都不做**。旧引擎把这个 rc
+  塌成 `status:'failed'`、**不带任何 reason**、且 `catchUpFor` 在起跑前就被清掉 ⇒ 2026-11-18 08:45 那轮
+  3,565 ms 的 catchup 记了 failed、没人知道为什么、该槽位再没人补。现在：
+  - 终态多一个 `skipped_memory`（与 `reason:{code:'memory_guard',memPct,availGb}` 一起落 `runs.jsonl`），
+    计入 `counters.skipped` 而**不是** `fail` —— 机器状态问题不是业务失败；
+  - **不消费 `catchUp=once`、不耗 `retries`**：`catchUpFor` 原样挂回，`memoryRetryMinutes`（缺省 15）后重试；
+  - 最多试 `memoryRetryMax`（缺省 4）次，且每次仍须落在 `maxCatchUpMinutes` 窗口内 —— 超窗/试满就写
+    `st.lastRun.note`"放弃自动补跑，数据缺口需人工处理"，**不再假装没事**（也不放宽窗口）；
+  - `state.deferred` 落盘 ⇒ **DSH 重启后接着等**（`start()` 里 `resumeDeferred()` 重挂旗标）；手滑
+    `resume` 也不会丢这条延后；
+  - 判定优先认生产者机器标记 `ADATA_SKIP code=memory_guard mem=94.8 limit=85 avail_gb=1.6`，没有该行
+    时退回文案匹配，最后才 `exit_nonzero`（stderr 尾行）。
+    🔴 **兜底文案必须钉住 `✗`**（2026-11-19 P0，踩过）：`内存守卫.check_or_die` 的
+    `内存自检：占用 X% / 红线 Y%（可用 Z GB）` **通过时也会打**（尾标 ` ✓`）。
+    旧正则没钉尾标 ⇒ 任何 rc≠0 的 run 只要 stdout 路过这行就被判成 `skipped_memory`，
+    真失败被洗成"良性跳过"：盘上 **14/14** 条 `reason.code=memory_guard` 全是这么来的
+    （`daily-ingest` / `futures` / `derive-1830` / `crypto-archive-1400` / `crypto-retry-1515`，
+    reason 里写着"52.5% > 85%"这种反逻辑文案）。现在两道闸：
+    ① `MEM_GUARD_RE` 要求行尾有 `✗`；② **自洽闸** —— 解析出的数字若 `memPct <= limitPct`
+    一律按 `failed + reason.contradiction=true` 记（宁可偶发假红，不许把真失败洗成良性跳过）。
+    体检侧对应 **⑭b**：`reason.code=memory_guard` 但 `memPct <= limitPct` ⇒ 判红
+    （**窗口 = `max(2026-11-19 00:00, now-7天)`**：当天真红，历史账靠 7 天滚动自愈 ——
+    2026-11-19 那 17 条旧引擎的假绿记录会在 **2026-11-26 00:00** 起不再计入，
+    所以看到"17 条历史红"是**预期存量、不是新引入的红**；要判复发就看窗口内有没有新增，
+    或直接比 `memory_consistency.records` 的涨落）。
+    另：`exit_nonzero` 的 `msg` 不再取"最后一条非空行"（生产者收尾常是一片 `====` 装饰，
+    等于没说），而是**从下往上找最像原因的一行**（`结论/FAIL/失败/错误/超时/Traceback/Error/rc=`），
+    一条都不命中才退回最后非空行 —— 不编造。
+  - 回归：`node --test apps\dsh_data_daily\test\memory-skip.test.mjs`（**11 例**，**拔掉任一条性质就红** ——
+    变异实测：去掉 `skipped_memory` 的 break ⇒ ⑤ 红；`resumeDeferred()` 短路 ⇒ ⑥ 红；文案兜底关掉 ⇒ ② 红；
+    `record.reason` 写回删掉 ⇒ ① 红；**把 `MEM_GUARD_RE` 的 `✗` 去掉 ⇒ ⑧ 红**；
+    **把自洽闸短路 ⇒ ⑫ 红**）；
+  - 体检侧两条判据（`scripts\v2\质检\日更自动化体检.py`，2026-11-19 加）：
+    **⑬** 跑 `node --test apps/dsh_data_daily/test/*.test.mjs`，要求**全绿且 ≥ 24 例**（用例被改名/删掉也算红）；
+    **⑭** 引擎升版后（`state.engine.codeVersion` 含 `catchup-window/3`）凡非 success 终态**必须**带
+    `reason{code,msg}`，缺一条即红（生效前的存量记录豁免，否则判据修完了还永远红）。
+    ⚠️ **⑭ 现在是 SKIP 不代表它永远 SKIP**：引擎（本文件所在的插件代码）只在 DSH 启动时装载，
+    所以 `/3` 生效前它读到的是旧版本串、按设计记 SKIP；**DSH 重启装载 `/3` 之后 ⑭ 自动开判**，
+    第一次跑就可能红（历史记录已豁免，红只可能来自新引擎自己漏写 reason）。
+  - ⑫ 出口① 把 `skipped_memory` 排除在"已触发"之外：被守卫拒掉的槽位**一直红到真跑成 success**；
+    `state.deferred.forSlot` 指回该槽位时算"在飞"（延后重试在等），不判红。
 - **重启恢复**：调度状态全在 `state.json`；DSH 重启后插件重新激活，按"加载定义 → 读状态 →
-  **在飞对账** → 算下次 → 补跑判定"恢复。
+  **在飞对账 → 续补延后** → 算下次 → 补跑判定"恢复。
 - **单实例**：状态目录是单一真源，两个 DSH 实例同时挂同一 profile 会互相覆盖 `state.json`（见"已知限制"）。
 
 ## 6. 安全边界
@@ -194,3 +260,14 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
 这不是调度缺陷（宁可这轮不跑、也不并发写坏数据），是**手动起活没查在跑写方**。
 
 **推论**：迁移期/补数据期，手动触发要**串行**——一次只起一条 `日更机械`，跑完再看下一条。
+
+**🔴 `rc=4` 的读法（2026-11-19 Lead 拍板）**：`rc=4` = **"这轮没跑完（下轮续）"**，不是数据失败
+（例：`cryptoarchive` 打出 `ok=['b5']`、`b5b/b6` 留待下一轮，台账 `verdict=PARTIAL`、`exit_code=4`）。
+引擎只认 `rc===0`，所以它会记 `status=failed` + `reason.code=exit_nonzero`，**这是设计如此、不表示数据失败**；
+`reason.msg` 会带上生产者原话（如"未跑完（下轮续，非失败；rc=4 与真失败 rc=1 分开）：b5b, b6"），
+台账里另有 `exit_code` 可核。
+**为什么不单独加 `unfinished` 状态**（本次决定的理由，避免以后重复讨论）：① 把"没跑完"从 `failed` 挪走，
+等于让 ⑫ 不再把它当真失败 —— 那是**放宽判据**，而它掩盖的正是"14:00 那跳没做完 b5b/b6"这个事实；
+② 信息没丢，只是状态位没细分（`reason.code` + `msg` + 台账 `exit_code` 已能区分 rc=4 与 rc=1）；
+③ 真要做需同时动状态机 + ⑫/看板/台账三处口径，属改生产约束，**必须老板拍板**（已列"待老板拍板"清单，
+　可选方案 = `unfinished` 状态 + ⑫ 仍判红但文案改"未跑完"）。

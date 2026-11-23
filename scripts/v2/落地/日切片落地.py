@@ -3,7 +3,9 @@
 T1 · 落地_日切片
 =================
 日更拉取:检测事实层缺失的交易日 → 按标的拉取区间 → 按日聚合 →
-写入事实层日切片(parquet_v2/1min/<YYYY-MM>/<YYYY-MM-DD>.parquet,全市场单日)
+写入事实层日切片(`fact/1min/<YYYY-MM>/<YYYY-MM-DD>.parquet`,全市场单日;
+旧名 `parquet_v2/1min/<YYYY-MM>/<YYYY-MM-DD>.parquet` = 2026-10-17 三层迁移前的写法,
+该目录已删,现役落点由 `scripts/v2/路径.py::FACT_ROOT` 决定)
 
 与旧拉取器的差异:输出从「按标的全历史文件」改为「按日切片」,
 判断缺失也从 footer 上限改为「日文件存在性 + 月文件覆盖」。

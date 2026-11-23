@@ -203,6 +203,10 @@ window.__ModuleLoader__.load({
 .adc-btn{border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));background:transparent;
   color:inherit;border-radius:6px;padding:3px 9px;font-size:12px;cursor:pointer;line-height:1.5}
 .adc-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12))}
+/* 2026-11-17：disabled 必须**看得出来**。事故现场（老板「怎么切都还是 R4b」）里「启动监测」在
+   监测在跑时是 disabled 的，但没有 :disabled 样式 ⇒ 外观与可点按钮一模一样，点下去静默无反应。 */
+.adc-btn:disabled{opacity:.42;cursor:not-allowed}
+.adc-btn:disabled:hover{background:transparent}
 .adc-btn[aria-pressed="true"]{border-color:var(--dsw-alias-brand-primary,#3b82f6);
   color:var(--dsw-alias-brand-primary,#3b82f6)}
 .adc-chip{display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:1px 8px;
@@ -1356,17 +1360,74 @@ window.__ModuleLoader__.load({
     }
 
     /** 实盘：只读台账/持仓/操作单。🔴 信号=建议 · 持仓=事实 · 不自动下单 —— 页面上没有下单/改台账入口。 */
+    /* 监测策略的"上次选择"记忆（按市场分开；localStorage 不可用时静默降级为仅本次会话）。
+       存在理由见下方换市场 effect 的注释：选择必须活过重挂载，否则页面显示会退回默认值。 */
+    const strategyStoreKey = (market) => 'adc.monitor.strategy.' + String(market)
+    function readStoredStrategy(market) {
+      try {
+        return String(window.localStorage.getItem(strategyStoreKey(market)) ?? '')
+      } catch {
+        return ''
+      }
+    }
+    function storeStrategy(market, name) {
+      try {
+        if (name === '') window.localStorage.removeItem(strategyStoreKey(market))
+        else window.localStorage.setItem(strategyStoreKey(market), name)
+      } catch {
+        /* 隐私模式/配额满：不影响主流程 */
+      }
+    }
+
+    /* 操作单的"折算本金"（USDT）—— 老板 2026-11-17 要求「最近信号要同步显示怎么买/怎么卖」。
+       记录里只存**每 1 份本金**的原始量（敞口 / 参考价 / 交易所杠杆），本金是页面的显示参数：
+       改了本金只等比缩放名义/数量/保证金，**不回写 jsonl、不影响策略**。
+       ⚠️ 不复用 `adc.monitor.strategy.*` 的命名空间，免得清选择时误删本金。 */
+    const NOTIONAL_DEFAULT = 1000
+    const notionalStoreKey = 'adc.monitor.notional'
+    function readStoredNotional() {
+      try {
+        const v = Number(window.localStorage.getItem(notionalStoreKey) ?? '')
+        return Number.isFinite(v) && v > 0 ? v : NOTIONAL_DEFAULT
+      } catch {
+        return NOTIONAL_DEFAULT
+      }
+    }
+    function storeNotional(v) {
+      try {
+        window.localStorage.setItem(notionalStoreKey, String(v))
+      } catch {
+        /* 同上：localStorage 不可用时仅本次会话有效 */
+      }
+    }
+
     /**
      * 实盘 = **本机信号监测**（老板 2026-11-06 改方向：「不是一个账本台账，而是实盘信号监测」）。
      *
      * 三个界面：**加密（默认，完整版）/ A 股（骨架）/ 期货（占位）**。
      * 🔴 只产出信号：EXEC 恒 off、不读账户（本机无 key）、不下单、不写事实表；
-     *    隔离根 `_state\console_monitor\<market>`（独立锁 / 独立 bars_cache / 独立 jsonl），与生产 state 零共享。
+     *    隔离根 `_state\console_monitor\<market>\<slug>`（每策略独立锁 / 独立 bars_cache / 独立 jsonl），与生产 state 零共享。
+     * 🔴 2026-11-18 多策略：**同一市场可同时跑多只策略**，每只一个 slug 目录、一个子进程；
+     *    「正在跑谁」只认 Host 报的运行态（`runs[].running`），下拉框只是"要新起谁"。
+     *    同一策略只允许一份（双份取数会互相抢限频、读数还各自不同）；总数上限 ADATA_MONITOR_MAX_RUNS（默认 4）。
+     * 🔴 2026-11-18 持仓锚点：目标持仓必须能回答「这仓从哪来、拿了多久、还剩多久」——
+     *    开仓 bar / 开仓价 / 已持有根数 / 剩余根数 / 到期 bar 来自 `monitor.py::_anchor_block`（decisions + bars 缓存反推）。
      */
-    function LiveMonitorSection({ t }) {
+    /* 🔴 测试钩子（2026-11-20，DEF-20261103-19 真实出场点）：把「实盘」分区组件本身也登记出去。
+   为什么：`renderOrders / anchorCell / orderTable` 定义在 LiveMonitorSection 体内，只有在它
+   挂载时才登记；而 ConsoleView 默认停在「策略」分区，离线脚本挂 ConsoleView 走不到这里。
+   生产环境没有 `globalThis.__ADATA_CONSOLE_TEST_HOOKS__` ⇒ 这行什么也不做。 */
+if (typeof globalThis !== 'undefined' && globalThis.__ADATA_CONSOLE_TEST_HOOKS__) {
+  globalThis.__ADATA_CONSOLE_TEST_HOOKS__.LiveMonitorSection = LiveMonitorSection
+}
+
+function LiveMonitorSection({ t }) {
       const [market, setMarket] = useState('crypto')
-      const [status, setStatus] = useState(null)
+      const [runs, setRuns] = useState(null)
+      const [detail, setDetail] = useState(null)
       const [strategies, setStrategies] = useState(null)
+      /* null = 自动选中（唯一在跑 → 第一个实例）；字符串 = 明确选中的实例 slug（'' = 旧单策略根） */
+      const [pick, setPick] = useState(null)
       const [strategy, setStrategy] = useState('')
       const [engine, setEngine] = useState('magic')
       const [intervalSec, setIntervalSec] = useState(300)
@@ -1374,11 +1435,16 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(null)
       const [pickedRound, setPickedRound] = useState(null)
       const [notice, setNotice] = useState(null)
+      const [onlyAction, setOnlyAction] = useState(false)
+      /* 删除实例要二次确认：第一次点只「上膛」，第二次点才真删（删的是整个实例目录，不能误触） */
+      const [removeArmed, setRemoveArmed] = useState(null)
+      /* 折算本金（只影响本页显示，不影响策略）：默认 1000 USDT，改过就记在 localStorage */
+      const [notional, setNotional] = useState(readStoredNotional)
 
-      const refresh = useCallback(() => {
+      const refreshRuns = useCallback(() => {
         let alive = true
-        apiGet('/monitor/status?market=' + market + '&limit=60')
-          .then((data) => { if (alive) { setStatus(data); setError(null) } })
+        apiGet('/monitor/runs?market=' + market)
+          .then((data) => { if (alive) { setRuns(data); setError(null) } })
           .catch((err) => { if (alive) setError(String(err.message || err)) })
         apiGet('/monitor/strategies?market=' + market)
           .then((data) => { if (alive) setStrategies(data) })
@@ -1386,52 +1452,156 @@ window.__ModuleLoader__.load({
         return () => { alive = false }
       }, [market])
 
-      useEffect(() => { const stop = refresh(); const id = setInterval(refresh, 10000); return () => { clearInterval(id); stop() } }, [refresh])
+      useEffect(() => { const stop = refreshRuns(); const id = setInterval(refreshRuns, 10000); return () => { clearInterval(id); stop() } }, [refreshRuns])
 
-      /* 换市场：清掉上一市场的选择/错误（策略名在两个市场不通用） */
+      /* 换市场：清掉上一市场的选择/错误（策略名在两个市场不通用），并把该市场上次的选择捡回来。
+         🔴 2026-11-17：这份选择必须**活过重挂载/刷新** —— 事故现场（老板「怎么切都还是 R4b」）
+         里 React 卸载重挂（切分区/切 tab 再回来）把 `strategy` 打回空串，下拉框按默认值显示成
+         mtime 最新的那只（= R4b），于是"页面显示的"和"真在跑的"彻底两码事。 */
       useEffect(() => {
-        setStrategy('')
+        setStrategy(readStoredStrategy(market))
+        setPick(null)
         setPickedRound(null)
         setError(null)
         setNotice(null)
+        setRemoveArmed(null)
         setEngine(market === 'ashare' ? 'live-signals' : 'magic')
       }, [market])
 
       const list = strategies?.strategies ?? []
+      const runList = runs?.runs ?? []
+      const runningRuns = runList.filter((run) => run.running === true)
+      /* 全局运行态（给状态栏 chip 用）：只有 1 个在跑才报具体策略名，多个就报个数 —— 不拿"第一个"冒充全局。 */
+      const runningStrategy = runningRuns.length === 1 ? String(runningRuns[0].strategy ?? '') : ''
+      /* 自动选中：优先唯一在跑的实例 → 否则第一个实例；用户点过就以用户为准（若它还在）。 */
+      const autoRun = runningRuns.length > 0 ? runningRuns[0] : (runList.length > 0 ? runList[0] : null)
+      const selectedRun = pick === null ? autoRun : (runList.find((run) => run.slug === pick) ?? autoRun)
+      const slug = selectedRun === null ? null : selectedRun.slug
       const first = list.length > 0 ? list[0].name : ''
-      const effectiveStrategy = strategy !== '' ? strategy : first
+      const chosenStrategy = strategy !== '' ? strategy : (selectedRun?.strategy || first)
+      const duplicateRun = chosenStrategy === ''
+        ? null
+        : runningRuns.find((run) => run.strategy === chosenStrategy) ?? null
+      const pickStrategy = (name) => {
+        setStrategy(name)
+        storeStrategy(market, name)
+      }
 
-      const act = (kind) => {
-        setBusy(kind)
+      /* 选中实例的逐轮明细：只在 slug/市场变了时重建轮询，避免 10s 内重复建定时器 */
+      useEffect(() => {
+        if (slug === null) { setDetail(null); return undefined }
+        let alive = true
+        const load = () => {
+          apiGet('/monitor/status?market=' + market + '&slug=' + encodeURIComponent(slug) + '&limit=80')
+            .then((data) => { if (alive) setDetail(data) })
+            .catch((err) => { if (alive) setError(String(err.message || err)) })
+        }
+        load()
+        const id = setInterval(load, 10000)
+        return () => { alive = false; clearInterval(id) }
+      }, [market, slug])
+
+      const act = async (kind, opts) => {
+        const target = opts ?? {}
+        setBusy(kind + ':' + String(target.slug ?? target.strategy ?? ''))
         setNotice(null)
-        const body = { market, strategy: effectiveStrategy, engine, interval: intervalSec }
-        const path = kind === 'once' ? '/monitor/once' : (kind === 'start' ? '/monitor/start' : '/monitor/stop')
-        const payload = kind === 'stop' ? { market } : body
-        fetch(API + path, {
+        const post = (path, payload) => fetch(API + path, {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(payload),
         }).then((r) => r.json().then((json) => ({ ok: r.ok, json })))
-          .then(({ ok, json }) => {
-            if (json.ok === true) {
-              setNotice(kind === 'once'
-                ? '跑完一轮：' + (json.record ? (json.record.bar + ' · 目标 ' + Object.keys(json.record.targets ?? {}).length + ' 只 · ' + json.record.ms + 'ms') : '')
-                : (kind === 'start' ? '已启动监测（pid ' + json.pid + '，每 ' + json.interval + 's）' : '已停止（pid ' + json.pid + '，残留进程=' + String(json.aliveAfter) + '）'))
-              setError(null)
-            } else {
-              setError(String(json.message || json.error || ('HTTP ' + String(ok))))
+        const fail = (prefix, json, ok) => new Error(prefix + String(json?.message || json?.error || ('HTTP ' + String(ok))))
+        try {
+          if (kind === 'start') {
+            const res = await post('/monitor/start', {
+              market,
+              strategy: target.strategy ?? chosenStrategy,
+              engine: target.engine ?? engine,
+              interval: target.interval ?? intervalSec,
+            })
+            if (res.json?.ok !== true) throw fail('启动失败：', res.json, res.ok)
+            setNotice('已启动 ' + String(res.json.strategy) + '（pid ' + String(res.json.pid)
+              + '，每 ' + String(res.json.interval) + 's，目录 ' + String(res.json.slug) + '）')
+            setPick(res.json.slug)
+            setError(null)
+          } else if (kind === 'resume') {
+            /* 继续一个已停止的实例：沿用**同一个 slug/目录**，轮次从 rounds_base 接着算，不是新建。 */
+            const res = await post('/monitor/start', {
+              market,
+              strategy: target.strategy ?? chosenStrategy,
+              engine: target.engine ?? engine,
+              interval: Number(target.interval) || intervalSec,
+              slug: target.slug,
+            })
+            if (res.json?.ok !== true) throw fail('继续失败：', res.json, res.ok)
+            setNotice('已继续实例 ' + String(res.json.slug) + '（pid ' + String(res.json.pid)
+              + '，沿用上次目录与轮次）')
+            setPick(res.json.slug)
+            setError(null)
+          } else if (kind === 'restart') {
+            /* 同一策略已在跑：先停该实例，再按同一策略/引擎/节奏起回来（多实例下只动这一个 slug）。 */
+            const stopped = await post('/monitor/stop', { market, slug: target.slug })
+            if (stopped.json?.ok !== true && stopped.json?.stopped !== true) throw fail('重启失败（停止阶段）：', stopped.json, stopped.ok)
+            const res = await post('/monitor/start', {
+              market,
+              strategy: target.strategy ?? chosenStrategy,
+              engine: target.engine ?? engine,
+              interval: target.interval ?? intervalSec,
+            })
+            if (res.json?.ok !== true) throw fail('重启失败（启动阶段）：', res.json, res.ok)
+            setNotice('已重启 ' + String(res.json.strategy) + '（pid ' + String(res.json.pid) + '，实例 ' + String(res.json.slug) + '）')
+            setPick(res.json.slug)
+            setError(null)
+          } else if (kind === 'stop') {
+            const res = await post('/monitor/stop', { market, slug: target.slug ?? slug })
+            if (res.json?.ok !== true && res.json?.stopped !== true) throw fail('停止失败：', res.json, res.ok)
+            setNotice(res.json?.stopped === false
+              ? '没有在跑的实例'
+              : ('已停止 ' + String(res.json.slug ?? '') + '（pid ' + String(res.json.pid) + '，残留进程=' + String(res.json.aliveAfter) + '）'))
+            setError(null)
+          } else if (kind === 'remove') {
+            /* 删已停止的实例：连实例目录（缓存/日志/账本）一起删，Host 端会再核一次「没在跑」。 */
+            const res = await post('/monitor/remove', { market, slug: target.slug })
+            if (res.json?.ok !== true) throw fail('删除失败：', res.json, res.ok)
+            const mb = (Number(res.json.bytes ?? 0) / (1024 * 1024)).toFixed(1)
+            setNotice(res.json.removed === false
+              ? ('实例 ' + String(target.slug) + ' 已经不在（目录不存在）')
+              : ('已删除实例 ' + String(res.json.slug) + '（' + String(res.json.files ?? 0) + ' 个文件 / ' + mb + ' MB）'))
+            setRemoveArmed(null)
+            if (pick === target.slug) setPick(null)
+            setError(null)
+          } else if (kind === 'once') {
+            const body = {
+              market,
+              strategy: target.strategy ?? chosenStrategy,
+              engine: target.engine ?? engine,
             }
-            refresh()
-          })
-          .catch((err) => setError(String(err.message || err)))
-          .finally(() => setBusy(null))
+            if (target.slug !== undefined) body.slug = target.slug
+            else if (slug !== null) body.slug = slug
+            const res = await post('/monitor/once', body)
+            if (res.json?.ok !== true) throw fail('跑一轮失败：', res.json, res.ok)
+            const rec = res.json.record
+            setNotice('跑完一轮：' + (rec
+              ? (String(rec.bar) + ' · 目标 ' + String(Object.keys(rec.targets ?? {}).length) + ' 只 · ' + String(rec.ms) + 'ms')
+              : ''))
+            if (rec) setPickedRound(rec)
+            setError(null)
+          }
+        } catch (err) {
+          setError(String(err.message || err))
+        } finally {
+          setBusy(null)
+          refreshRuns()
+        }
       }
 
-      const last = status?.lastRound ?? null
-      const rounds = status?.rounds ?? []
+      const d = detail !== null && detail.slug === slug ? detail : null
+      const last = d?.lastRound ?? null
+      const rounds = d?.rounds ?? []
       const why = last?.why ?? null
       const targets = last?.targets ?? {}
+      const health = d?.health ?? selectedRun?.health ?? null
       /* 目标列表：**只保留真正有目标的标的**（|w|>1e-12）——老板 2026-11-06：
          「这个应该就是展现有目标的标的，一列一长串不方便查看」。全 0 时给明确空态，不铺一屏 0。 */
       const targetRows = Object.keys(targets)
@@ -1439,6 +1609,342 @@ window.__ModuleLoader__.load({
         .filter((row) => Number.isFinite(row.w) && Math.abs(row.w) > 1e-12)
         .sort((a, b) => Math.abs(b.w) - Math.abs(a.w))
       const blocked = last?.blocked ?? []
+
+      /* ── 本轮操作单：**怎么买 / 怎么卖**（老板 2026-11-17 15:15 要求）────────────────────
+         🔴 数据源 = 该轮 JSONL 记录的 `orders` 字段（`monitor.py::orders_block` 生成，与 `targets` 同源）。
+            页面**只做等比缩放 + 排版**，方向/数量/杠杆/止损一律照抄记录，绝不自己推算 ——
+            "买还是卖"是按**交易所真实下单方向**分的：做空开仓在交易所就是 SELL。
+         🔴 记录里的名义/数量/保证金是**按它自己的 `notional_base`** 算的（后端缺省 1000 USDT）；
+            页面本金不同就等比缩放（数量∝本金、保证金∝本金），不重算策略口径。
+         旧记录没有 `orders`（2026-11-17 之前落的行）⇒ 明说"旧格式"，**不假装有操作单**。 */
+      const ordersOf = (rec) => (rec !== null && rec !== undefined && rec.orders && typeof rec.orders === 'object')
+        ? rec.orders
+        : null
+      const baseOf = (o) => {
+        const b = Number(o?.notional_base)
+        return Number.isFinite(b) && b > 0 ? b : NOTIONAL_DEFAULT
+      }
+      const scaleOf = (o) => {
+        const n = Number(notional)
+        return (Number.isFinite(n) && n > 0 ? n : NOTIONAL_DEFAULT) / baseOf(o)
+      }
+      const numTxt = (v, digits) => (v === null || v === undefined || !Number.isFinite(Number(v)))
+        ? '—'
+        : Number(v).toLocaleString('zh-CN', { maximumFractionDigits: digits === undefined ? 2 : digits })
+      const pxTxt = (v) => (v === null || v === undefined || !Number.isFinite(Number(v))) ? '—' : String(v)
+      const levTxt = (v) => (v === null || v === undefined || !Number.isFinite(Number(v))) ? '—' : (String(v) + 'x')
+      const stopTxt = (r) => (r.stop_px === null || r.stop_px === undefined)
+        ? '—'
+        : (pxTxt(r.stop_px) + (r.stop_pct === null || r.stop_pct === undefined ? '' : '（' + String(r.stop_pct) + '%）'))
+      const shortTime = (v) => {
+        const s = String(v ?? '')
+        return s.length >= 16 ? s.slice(5, 16).replace('T', ' ') : s
+      }
+      /* 2026-11-19（老板质疑锚点「11-13 下午 4 点」）：bar 时间来自 pandas，是 **UTC naive**，
+         后端/日志/决策表也一律 UTC。页面原来直接截字符串 ⇒ 北京时间读者差 8 小时。
+         这里统一转北京时间显示，并在表头/说明里标注「北京」。 */
+      const BEIJING_OFFSET_MS = 8 * 3600 * 1000
+      const bjTime = (v) => {
+        const s = String(v ?? '')
+        if (s === '') return '—'
+        const iso = s.includes('T') ? s : s.replace(' ', 'T')
+        const t = Date.parse(/([zZ]|[+-]\d\d:?\d\d)$/.test(iso) ? iso : (iso + 'Z'))
+        if (!Number.isFinite(t)) return s
+        const d = new Date(t + BEIJING_OFFSET_MS)
+        const p = (n) => String(n).padStart(2, '0')
+        return p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate()) + ' '
+          + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes())
+      }
+      /* 持仓锚点单元格：回答「这仓从哪来、拿了多久、**真实出场点在哪**」（老板 2026-11-18 要求）。
+         数据全部来自后端：`a` = decisions 的 signal 连续段 + bars 开盘价反推的锚点；
+         `xs` = 策略 `exit_state()` 钩子在同一份 span/cover CTE 上算出的真实出场状态。
+         页面只排版，绝不自己推算价位/根数。
+         🔴 2026-11-20（DEF-20261103-19，老板原话「当然要给出的是真实出场点啊」）：
+           ① **平仓触发价 `trigger_px` 放第一行**（做空：下一根收盘 ≤ 该价 ⇒ 次根开盘平仓）；存活段数、兜底到期紧跟着；
+           ② 「到期」改叫「**兜底到期**」= 覆盖最新 bar 的存活 span 最远终点（不触发止盈才会走到），**不是持仓上限**；
+           ③ `exit_state.ok` 不为 true ⇒ 明说「真实出场点未计算出：<原因>」，**绝不回落**成「最长持有 N 根」那种假上限
+              —— 对连续触发的策略（span 取并集）那句话是错的，宁可留白也不撒谎。
+         旧记录/无钩子策略（`xs` 为空且没声明 span_union）走原来的三行文案，一字不改。 */
+      const anchorCell = (a, xs, side) => {
+        if (a === null || a === undefined || a.available === false) return '—'
+        if (a.state === 'pending_entry') {
+          return h('div', { style: { lineHeight: '1.35', fontSize: '11px' } }, [
+            h('div', { key: 'a' }, '待进场（次根开盘）'),
+            h('div', { key: 'b', className: 'adc-note' }, '信号 ' + bjTime(a.signal_bar)),
+          ])
+        }
+        const spanUnion = a.hold_limit_scope === 'per_segment'
+        /* 🔴 2026-11-22（老板拍板「magic 不做单一全平触发价」）：多腿合一（`per_leg`）的
+           「没有单一触发价」是**设计**，不是算失败 ⇒ 这里渲染中性说明行，**不许**打 ⚠️。
+           只有真正的失败（加载失败/抛异常/缺列/缺 bars）才继续用「真实出场点未计算出」。 */
+        const perLeg = a.hold_limit_scope === 'per_leg'
+        const xok = xs !== null && xs !== undefined && xs.ok === true
+        const xerr = (xs === null || xs === undefined) ? '' : String(xs.error ?? '')
+        const isShort = side === 'short'
+        const lines = []
+        if (perLeg) {
+          const legs = a.leg_hold_bars ?? null
+          const legTxt = (legs !== null && typeof legs === 'object')
+            ? Object.keys(legs).sort().map((k) => k + ' ' + (legs[k] === null || legs[k] === undefined
+              ? '不设上限' : String(legs[k]) + ' 根')).join(' / ')
+            : ''
+          lines.push(h('div', {
+            key: 'x1',
+            'data-anchor-exit-state': 'per_leg',
+            title: '多腿合一：每条腿各自止盈/止损/持有上限，合并仓位没有单一平仓触发价'
+              + '（这是设计，不是算不出来）',
+          }, '多腿合一 · 无单一平仓触发价'))
+          lines.push(h('div', {
+            key: 'x2',
+            className: 'adc-note',
+            'data-anchor-per-leg-legs': legTxt,
+          }, '各腿上限 ' + (legTxt === '' ? '未提供' : legTxt)))
+          lines.push(h('div', {
+            key: 'x3',
+            className: 'adc-note',
+            'data-anchor-cover-end': 'unknown',
+          }, '各腿兜底不可知（每腿各走各的，没有单一到期时间）'))
+        } else if (xok) {
+          /* 真实出场点：先说「什么价走」，再说「什么时候兜底走」 */
+          lines.push(h('div', {
+            key: 'x1',
+            'data-anchor-trigger-px': String(xs.trigger_px ?? ''),
+            title: (isShort ? '做空：' : '做多：') + '下一根收盘 ' + (isShort ? '≤' : '≥') + ' 该价时该段离场；'
+              + '所有存活段都离场 ⇒ signal 翻 0 ⇒ 次根开盘平仓。'
+              + ((xs.first_breach_px === null || xs.first_breach_px === undefined)
+                ? ''
+                : '（最先被跌破的是 ' + pxTxt(xs.first_breach_px) + '，只平掉部分存活段）'),
+          }, '平仓触发价 ' + pxTxt(xs.trigger_px)))
+          lines.push(h('div', {
+            key: 'x2',
+            className: 'adc-note',
+            'data-anchor-alive-spans': String(xs.alive_spans ?? ''),
+            'data-anchor-cover-end': String(xs.cover_end_bar ?? ''),
+          }, '存活 ' + String(xs.alive_spans ?? '—') + ' 段 · 兜底到期 ' + bjTime(xs.cover_end_bar)
+            + '（北京；距兜底 ' + String(xs.remaining_bars ?? '—') + ' 根）'))
+        } else if (spanUnion) {
+          lines.push(h('div', {
+            key: 'x1',
+            className: 'adc-neg',
+            'data-anchor-exit-state': 'missing',
+          }, '⚠️ 真实出场点未计算出' + (xerr === '' ? '' : '：' + xerr)))
+        }
+        lines.push(h('div', { key: 'a' }, '开仓 ' + bjTime(a.entry_bar) + ' @ ' + pxTxt(a.entry_px)))
+        if (perLeg) {
+          /* 多腿合并仓位没有单一持仓上限 ⇒ 不给 "held/上限" 那种除法，也不给「剩 N 根」 */
+          lines.push(h('div', { key: 'b', className: 'adc-note' },
+            '持有 ' + String(a.held_bars ?? '—') + ' 根（合并仓位，无单一持仓上限）'))
+          lines.push(h('div', { key: 'c', className: 'adc-note' }, '到期 不可知（各腿各自兜底）'))
+        } else if (spanUnion) {
+          /* 单段上限只是"每段到点就走"，连续触发会叠加 ⇒ 不给 "held/上限" 那种除法，也不给「剩 N 根」 */
+          lines.push(h('div', { key: 'b', className: 'adc-note' },
+            '持有 ' + String(a.held_bars ?? '—') + ' 根（单段上限 ' + String(a.hold_bars ?? '—') + ' 根，非持仓上限）'))
+          if (!xok) lines.push(h('div', { key: 'c', className: 'adc-note' }, '到期 不可知（真实出场点未计算出）'))
+        } else {
+          lines.push(h('div', { key: 'b', className: 'adc-note' },
+            '持有 ' + String(a.held_bars ?? '—') + '/' + String(a.hold_bars ?? '—') + ' 根 · 剩 '
+            + String(a.remaining_bars ?? '—') + ' 根'))
+          lines.push(h('div', { key: 'c', className: 'adc-note' }, '到期 ' + bjTime(a.expiry_bar)))
+        }
+        if (a.pnl_pct !== null && a.pnl_pct !== undefined && Number.isFinite(Number(a.pnl_pct))) {
+          /* 2026-11-19：浮盈按**每轮现价**算（老板要求「按频率」），取不到现价才退回 bar 收盘。 */
+          const pnlSrc = a.pnl_src === 'ticker'
+            ? ('现价 ' + (a.pnl_ts ? bjTime(a.pnl_ts).slice(-5) : '—'))
+            : 'bar 收盘'
+          lines.push(h('div', {
+            key: 'd',
+            className: Number(a.pnl_pct) >= 0 ? 'adc-pos' : 'adc-neg',
+            title: a.pnl_px !== null && a.pnl_px !== undefined ? ('按 ' + String(a.pnl_px) + ' 计算') : undefined,
+          }, '浮动 ' + (Number(a.pnl_pct) >= 0 ? '+' : '') + Number(a.pnl_pct).toFixed(2) + '%（' + pnlSrc + '）'))
+        }
+        return h('div', { style: { lineHeight: '1.35', fontSize: '11px' } }, lines)
+      }
+
+      const ORDER_COLS = ['标的', '动作', '敞口', '杠杆', '参考价', '名义 USDT', '数量', '保证金 USDT', '止损价', '备注']
+      const POSITION_COLS = ['标的', '动作', '敞口', '杠杆', '参考价', '持有锚点（北京）', '名义 USDT', '数量', '保证金 USDT', '止损价', '备注']
+      /* opts.withSide=false 用于「目标持仓」表：那里列出的是**已经该持有**的仓位，
+         「（SELL）」会被误读成"现在就卖"，所以方向只放 tooltip + 备注里的"平仓要 X"。 */
+      const orderTable = (rows, sc, tag, opts) => {
+        const withSide = !(opts && opts.withSide === false)
+        const withAnchor = !!(opts && opts.withAnchor === true)
+        const sideTitle = (opts && opts.sideTitle) ? opts.sideTitle : '真实下单方向'
+        const cols = withAnchor ? POSITION_COLS : ORDER_COLS
+        return h('div', { className: 'adc-tablewrap', key: tag, 'data-table-wrap': tag },
+        h('table', { className: 'adc-cmp-table', key: 'tb', 'data-table': tag }, [
+          h('thead', { key: 'th' }, h('tr', { key: 'r' }, cols.map((c, i) => h('th', { key: 'h' + String(i) }, c)))),
+          h('tbody', { key: 'b' }, rows.map((r, i) => h('tr', {
+            key: String(r.symbol ?? i) + ':' + String(i),
+            'data-monitor-order-row': String(r.symbol ?? ''),
+            'data-order-side': String(r.order_side ?? ''),
+            'data-order-intent': String(r.intent ?? ''),
+          }, [
+            h('td', { key: 's' }, String(r.symbol ?? '—')),
+            h('td', {
+              key: 'i',
+              className: r.order_side === 'BUY' ? 'adc-signal-yes' : '',
+              title: sideTitle + '：' + String(r.order_side ?? '—'),
+            }, String(r.intent_zh ?? r.intent ?? '—') + (withSide ? '（' + String(r.order_side ?? '—') + '）' : '')),
+            h('td', { key: 'e' }, r.exposure_pct === undefined ? '—' : String(r.exposure_pct) + '%'),
+            h('td', { key: 'l' }, levTxt(r.leverage)),
+            h('td', { key: 'p' }, pxTxt(r.ref_px)),
+            withAnchor
+              ? h('td', { key: 'an', 'data-monitor-anchor': String(r.symbol ?? '') }, anchorCell(r.anchor, r.exit_state, r.side))
+              : null,
+            h('td', { key: 'n' }, numTxt(r.notional_usdt === null || r.notional_usdt === undefined ? null : Number(r.notional_usdt) * sc, 2)),
+            h('td', { key: 'q' }, numTxt(r.qty === null || r.qty === undefined ? null : Number(r.qty) * sc, 6)),
+            h('td', { key: 'm' }, numTxt(r.margin_usdt === null || r.margin_usdt === undefined ? null : Number(r.margin_usdt) * sc, 2)),
+            h('td', { key: 'st' }, stopTxt(r)),
+            h('td', { key: 'nt', className: 'adc-note' }, String(r.note ?? '')),
+          ]))),
+          ]))
+      }
+
+      const renderOrders = (rec, key) => {
+        const o = ordersOf(rec)
+        const head = h('div', { className: 'adc-livecathead', key: 'h' }, [
+          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '怎么买 / 怎么卖'),
+          h('span', { className: 'adc-note', key: 'n' }, o === null ? '该轮无操作单' : String(o.summary ?? '')),
+        ])
+        if (o === null) {
+          return h('div', { className: 'adc-livecat', key, 'data-monitor-orders': 'missing' }, [
+            head,
+            h('div', { className: 'adc-banner info', key: 'b' },
+              '该轮记录是**旧格式**（没有 orders 字段）⇒ 只有目标权重，不编操作单；下一轮起自动带上。'),
+          ])
+        }
+        const sc = scaleOf(o)
+        const positions = o.positions ?? []
+        const buys = o.buy ?? []
+        const sells = o.sell ?? []
+        const skips = o.skip ?? []
+        const exit = o.exit ?? null
+        const anchor = o.anchor ?? null
+        /* 「③ 到期」那句话 2026-11-20 分档、2026-11-22 补 per-leg（DEF-20261103-19）：
+           cover-end = 至少一仓拿到了真实兜底到期（钩子 ok）⇒ 就指「兜底到期」；
+           per-leg   = 多腿合一（magic 六族）⇒ **没有单一到期时间**，明说"各腿各走各的"（设计，不是故障）；
+           unknown   = 策略声明了单段语义但真实出场点算不出 ⇒ 明说算不出，别退回"最长持有根数"；
+           legacy    = 旧记录/无钩子策略 ⇒ 原文案一字不改。 */
+        const exitHowKind = positions.some((p) => p !== null && p !== undefined
+          && p.exit_state !== null && p.exit_state !== undefined && p.exit_state.ok === true)
+          ? 'cover-end'
+          : (positions.some((p) => p !== null && p !== undefined
+            && p.anchor !== null && p.anchor !== undefined && p.anchor.hold_limit_scope === 'per_leg')
+            ? 'per-leg'
+            : (positions.some((p) => p !== null && p !== undefined
+              && p.anchor !== null && p.anchor !== undefined && p.anchor.hold_limit_scope === 'per_segment')
+              ? 'unknown'
+              : 'legacy'))
+        const notionalInput = h('label', {
+          className: 'adc-note', key: 'nb', 'data-monitor-notional-box': 'true',
+          style: { display: 'inline-flex', alignItems: 'center', gap: '4px' },
+        }, [
+          h('span', { key: 'l' }, '折算本金'),
+          h('input', {
+            key: 'i',
+            type: 'number',
+            min: '1',
+            step: '100',
+            value: String(notional),
+            'data-monitor-notional': 'true',
+            style: { width: '92px', padding: '1px 4px' },
+            onChange: (ev) => {
+              const v = Number(ev.target.value)
+              if (Number.isFinite(v) && v > 0) { setNotional(v); storeNotional(v) }
+            },
+          }),
+          h('span', { key: 'u' }, 'USDT'),
+        ])
+        return h('div', { className: 'adc-livecat', key, 'data-monitor-orders': String(o.schema ?? 1) }, [
+          head,
+          h('div', { className: 'adc-livecathead', key: 'h2' }, [
+            notionalInput,
+            h('span', { className: 'adc-spacer', key: 'sp' }),
+            h('span', { className: 'adc-chip ' + (buys.length + sells.length > 0 ? 'ok' : 'unknown'), key: 'c1', 'data-monitor-order-count': 'buy' },
+              'BUY ' + String(buys.length) + ' 笔'),
+            h('span', { className: 'adc-chip ' + (buys.length + sells.length > 0 ? 'ok' : 'unknown'), key: 'c2', 'data-monitor-order-count': 'sell' },
+              'SELL ' + String(sells.length) + ' 笔'),
+            h('span', { className: 'adc-chip unknown', key: 'c3', 'data-monitor-order-count': 'hold' },
+              '不动 ' + String(o.hold_n ?? 0) + ' 只'),
+          ]),
+          positions.length > 0
+            ? h('div', { key: 'pos' }, [
+              h('div', { className: 'adc-note', key: 't', 'data-monitor-positions-title': 'true' },
+                '目标持仓（策略要求持有这么多；名义/数量/保证金按上面本金折算）'),
+              anchor !== null && anchor.available === false
+                ? h('div', { className: 'adc-banner warn', key: 'aw', 'data-monitor-anchor-unavailable': 'true' },
+                  '⚠️ 持仓锚点读不到：' + String(anchor.why ?? '原因未给') + '（目标敞口仍有效，只是不知道这仓从哪来/还剩多久）')
+                : null,
+              orderTable(positions.map((p) => ({
+                symbol: p.symbol,
+                side: p.side,
+                order_side: p.side === 'short' ? 'SELL' : 'BUY',
+                intent: p.action_now,
+                intent_zh: (String(p.side_zh ?? '') + '·' + String(p.action_now_zh ?? '')),
+                exposure_pct: p.exposure_pct,
+                leverage: p.leverage,
+                ref_px: p.ref_px,
+                anchor: p.anchor,
+                exit_state: p.exit_state,
+                notional_usdt: p.notional_usdt,
+                qty: p.qty,
+                margin_usdt: p.margin_usdt,
+                stop_px: p.stop_px,
+                stop_pct: p.stop_pct,
+                note: p.blocked ? ('被挡 ' + String(p.blocked) + (p.blocked_why ? '：' + String(p.blocked_why).slice(0, 40) : ''))
+                  : ((p.price_time ? '参考价时间 ' + bjTime(p.price_time) + '（北京）' : '')
+                    + (p.side === 'short' ? ' · 平仓要 BUY' : ' · 平仓要 SELL')),
+              })), sc, 'monitor-positions', { withSide: false, withAnchor: true, sideTitle: '开这笔仓要用的下单方向' }),
+            ])
+            : h('div', { className: 'adc-empty', key: 'pos0', 'data-monitor-positions-empty': 'true' }, '本轮没有要持有的标的（策略目标全 0 = 应空仓）'),
+          h('div', { className: 'adc-note', key: 'dlt', 'data-monitor-delta-title': 'true' },
+            '本轮要下的单（与上一轮目标比的增量；没有增量就不用动，持仓见上表）'),
+          (buys.length + sells.length) === 0
+            ? h('div', { className: 'adc-note', key: 'no', 'data-monitor-no-orders': 'true' },
+              '本轮无需下单：目标与上一轮一致 ⇒ 不用再开新单（已持有的照上表拿住，出场看下面的规则）')
+            : h('div', { key: 'tabs' }, [
+              sells.length > 0 ? orderTable(sells, sc, 'monitor-orders-sell') : null,
+              buys.length > 0 ? orderTable(buys, sc, 'monitor-orders-buy') : null,
+            ]),
+          skips.length > 0
+            ? h('div', { className: 'adc-note', key: 'sk', 'data-monitor-order-skip': String(skips.length) },
+              '跳过 ' + String(skips.length) + ' 只：' + skips.slice(0, 8).map((s) => String(s.symbol) + '(' + String(s.code ?? '—') + ')').join(' · ')
+              + (skips.length > 8 ? ' …' : ''))
+            : null,
+          exit !== null && exit !== undefined && exit.text
+            ? h('div', { className: 'adc-note', key: 'ex', 'data-monitor-order-exit': 'true' },
+              '怎么卖（出场规则，策略参数原样）：' + String(exit.text))
+            : null,
+          h('div', {
+            className: 'adc-note',
+            key: 'how',
+            'data-monitor-order-exit-how': 'true',
+            'data-monitor-exit-how-kind': exitHowKind,
+          },
+          '怎么卖：① 触发止盈/止损（幅度见上；具体价位取决于你的实际入场价，本机无账户 ⇒ 不代算价位）；'
+            + '② 策略目标归零或反向信号 ⇒ 平仓（见「本轮要下的单」）；'
+            + (exitHowKind === 'cover-end'
+              ? '③ 兜底到期（覆盖最新 bar 的存活段最远终点）同样按 ② 处理 —— 真实平仓价看「平仓触发价」那一行；'
+                + '单段 hold_bars 只是每段兜底、连续触发会叠加，**不是持仓上限**。'
+              : (exitHowKind === 'per-leg'
+                ? '③ 各腿各走各的：每腿有自己的止盈/止损/持有上限，**没有单一到期时间**（各腿兜底不可知）；'
+                  + '仓位还在不在看上面的目标持仓表 —— 单腿 hold_bars 是**该腿**上限，不是合并持仓上限。'
+                : (exitHowKind === 'unknown'
+                  ? '③ 真实出场点未计算出（见持仓表）—— 单段 hold_bars 只是每段兜底、连续触发会叠加，**不是持仓上限**。'
+                  : '③ 到期（最长持有根数）同样按 ② 处理。')))),
+          h('div', { className: 'adc-note', key: 'bs', 'data-monitor-order-basis': 'true' }, String(o.basis ?? '')),
+          h('div', { className: 'adc-banner info', key: 'warn' },
+            '🔴 这是**建议**，本页不会下单：监测会话恒 dry（EXEC=off）、本机无 key、不读账户；'
+            + '平/减仓数量按上轮目标反推（记录标 est_from_prev）。'),
+        ])
+      }
+
+      /* 🔴 测试钩子（2026-11-20，DEF-20261103-19 真实出场点）：这三个渲染函数只在组件体内可见，
+         Node 侧的离线渲染脚本（`tools\verify-monitor-ui.mjs --offline`）要调**真实**的它们来验文案与字段，
+         而不是另抄一份 —— 抄一份就等于以后随时能漂移。
+         生产环境没有 `globalThis.__ADATA_CONSOLE_TEST_HOOKS__` ⇒ 这几行什么也不做。 */
+      if (typeof globalThis !== 'undefined' && globalThis.__ADATA_CONSOLE_TEST_HOOKS__) {
+        Object.assign(globalThis.__ADATA_CONSOLE_TEST_HOOKS__, { anchorCell, orderTable, renderOrders })
+      }
 
       const marketTabs = h('div', { className: 'adc-tabs', key: 'mt', 'data-live-market-tabs': 'true' },
         [['crypto', '加密'], ['ashare', 'A 股'], ['fut', '期货']].map(([id, label]) => h('button', {
@@ -1453,7 +1959,7 @@ window.__ModuleLoader__.load({
       const rule = h('div', { className: 'adc-banner warn', key: 'rule', 'data-role': 'live-rule' }, [
         h('div', { key: 'a' }, '🔴 本机信号监测：只产出信号 · 不读账户 · 不下单 · 不写事实表'),
         h('div', { className: 'adc-note', key: 'b' },
-          'EXEC 恒 off；隔离根与生产 state（容器 /srv/adata、本机 apps\\live\\data）零共享。台账/持仓仍是事实，但不在本页改动。'),
+          'EXEC 恒 off；每策略独立隔离根（_state\\console_monitor\\<market>\\<slug>），与生产 state（容器 /srv/adata、本机 apps\\live\\data）零共享。台账/持仓仍是事实，但不在本页改动。'),
       ])
 
       if (market === 'fut') {
@@ -1465,17 +1971,59 @@ window.__ModuleLoader__.load({
         ])
       }
 
-      const selector = h('div', { className: 'adc-livecat', key: 'sel', 'data-monitor-selector': market }, [
+      const busyStart = busy !== null && (busy.indexOf('start:') === 0 || busy.indexOf('restart:') === 0)
+      const busyStop = busy !== null && busy.indexOf('stop:') === 0
+      const busyOnce = busy !== null && busy.indexOf('once:') === 0
+      /* 主按钮语义（多实例版，2026-11-18）：同一策略已在跑 ⇒ 重启；别的实例在跑 ⇒ 启动新实例（不切换）；都没有 ⇒ 启动。 */
+      const chosenRunning = chosenStrategy === ''
+        ? null
+        : (runningRuns.find((run) => String(run.strategy ?? '') === chosenStrategy) ?? null)
+      /* 该策略有一个已停止的实例 ⇒ 主按钮是「继续该实例」（沿用同一 slug/目录），不是新建。 */
+      const chosenStopped = (chosenStrategy === '' || chosenRunning !== null)
+        ? null
+        : (runList.find((run) => String(run.strategy ?? '') === chosenStrategy && run.running !== true) ?? null)
+      const primaryKind = chosenRunning !== null ? 'restart' : (chosenStopped !== null ? 'resume' : 'start')
+      const primaryLabel = busyStart
+        ? '启动中…'
+        : (chosenRunning !== null
+          ? '重启监测'
+          : (chosenStopped !== null ? '继续该实例' : (runningRuns.length > 0 ? '启动新实例' : '启动监测')))
+      const switchHint = chosenStrategy === ''
+        ? { kind: 'idle', text: '先选一个策略' }
+        : (chosenRunning !== null
+          ? { kind: 'same', text: '该策略已在实例 ' + (chosenRunning.slug || '旧单策略根') + ' 里运行 —— 再点就是「重启」（先停再起）' }
+          : (chosenStopped !== null
+            ? { kind: 'same', text: '该策略有一个已停止的实例 ' + (chosenStopped.slug || '旧单策略根') + ' —— 点「继续该实例」接着上次的轮次跑（沿用同一目录，不是新建）' }
+            : (runningRuns.length > 0
+              ? { kind: 'differs', text: '当前有 ' + String(runningRuns.length) + ' 个实例在跑；点「启动新实例」会新增一个，不会停掉已运行的（多策略并行）' }
+              : { kind: 'idle', text: '未运行 —— 启动后按节奏轮询（同一策略只允许一份）' })))
+      const healthChip = (hlt) => {
+        const level = String(hlt?.level ?? 'unknown')
+        const cls = level === 'ok' ? 'ok' : (level === 'bad' ? 'bad' : 'unknown')
+        const text = level === 'ok'
+          ? '正常'
+          : (level === 'bad' ? '异常' : (level === 'warn' ? '注意' : (level === 'idle' ? '已停止' : '未知')))
+        return h('span', {
+          className: 'adc-chip ' + cls,
+          'data-monitor-health': level,
+          title: String(hlt?.summary ?? ''),
+        }, text)
+      }
+
+      /* ── 新建监测实例：策略 / 引擎 / 节奏 ─────────────────────────────────── */
+      const newBar = h('div', { className: 'adc-livecat', key: 'new', 'data-monitor-new': market }, [
         h('div', { className: 'adc-livecathead', key: 'h' }, [
-          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '选择要监测的策略'),
-          h('span', { className: 'adc-note', key: 'n' }, '策略 ' + String(list.length) + ' 个 · 引擎 ' + ((status?.engines ?? []).join(' / ') || '—')),
+          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '新建监测实例'),
+          h('span', { className: 'adc-note', key: 'n' },
+            '策略 ' + String(list.length) + ' 个 · 引擎 ' + ((runs?.engines ?? []).join(' / ') || '—')
+            + ' · 同一策略只允许一份 · 最多 ' + String(runs?.maxRuns ?? 4) + ' 份'),
         ]),
         h('div', { className: 'adc-tools', key: 'row' }, [
           h('select', {
-            key: 's', className: 'adc-input', style: { maxWidth: '320px' },
+            key: 's', className: 'adc-input', style: { maxWidth: '340px' },
             'data-monitor-strategy': 'true',
-            value: effectiveStrategy,
-            onChange: (event) => setStrategy(event.target.value),
+            value: chosenStrategy,
+            onChange: (event) => pickStrategy(event.target.value),
           }, list.slice(0, 200).map((item) => h('option', { key: item.name, value: item.name }, item.name))),
           market === 'crypto'
             ? h('select', {
@@ -1492,48 +2040,168 @@ window.__ModuleLoader__.load({
             onChange: (event) => setIntervalSec(Number(event.target.value)),
           }, [60, 300, 900, 1800].map((sec) => h('option', { key: sec, value: String(sec) }, sec + 's'))),
           h('button', {
-            type: 'button', className: 'adc-btn', key: 'start', 'data-monitor-start': 'true',
-            disabled: busy !== null || status?.running === true,
-            onClick: () => act('start'),
-          }, busy === 'start' ? '启动中…' : '启动监测'),
+            type: 'button', className: 'adc-btn', key: 'start',
+            'data-monitor-primary': 'true',
+            'data-monitor-start': primaryKind,
+            disabled: busy !== null || chosenStrategy === '',
+            onClick: () => (chosenRunning !== null
+              ? act('restart', { slug: chosenRunning.slug })
+              : (chosenStopped !== null ? act('resume', chosenStopped) : act('start'))),
+          }, primaryLabel),
           h('button', {
-            type: 'button', className: 'adc-btn', key: 'stop', 'data-monitor-stop': 'true',
-            disabled: busy !== null || status?.running !== true,
-            onClick: () => act('stop'),
-          }, busy === 'stop' ? '停止中…' : '停止'),
-          h('button', {
-            type: 'button', className: 'adc-btn', key: 'once', 'data-monitor-once': 'true',
-            disabled: busy !== null,
-            onClick: () => act('once'),
-          }, busy === 'once' ? '跑一轮中…（约 10~60s）' : '跑一轮'),
+            type: 'button', className: 'adc-btn', key: 'once',
+            'data-monitor-once': 'new',
+            disabled: busy !== null || chosenStrategy === '',
+            onClick: () => act('once', { slug: undefined }),
+          }, busyOnce ? '跑一轮中…（约 10~60s）' : '试跑一轮'),
         ]),
+        duplicateRun !== null && chosenRunning === null
+          ? h('div', { className: 'adc-note', key: 'dup', 'data-monitor-duplicate': duplicateRun.slug },
+            '⚠ 策略 ' + chosenStrategy + ' 已在运行（实例 ' + (duplicateRun.slug || '旧单策略根') + '）——点下面那一行查看，不用再起一份。')
+          : null,
+        h('div', {
+          className: 'adc-note', key: 'hint',
+          'data-monitor-switch-hint': switchHint.kind,
+        }, switchHint.text),
         error !== null ? h('div', { className: 'adc-banner bad', key: 'err' }, error) : null,
         notice !== null ? h('div', { className: 'adc-note', key: 'ok', 'data-monitor-notice': 'true' }, notice) : null,
       ])
 
-      const statusBar = h('div', { className: 'adc-livecat', key: 'st', 'data-monitor-status': market, 'data-running': status?.running === true ? 'true' : 'false' }, [
+      /* ── 实例总览：多策略同时监测的入口 ─────────────────────────────────── */
+      const runRows = runList.map((run) => {
+        const active = selectedRun !== null && run.slug === selectedRun.slug
+        return h('tr', {
+          key: 'run:' + run.slug,
+          'data-monitor-run': run.slug,
+          'data-monitor-run-status': run.running ? 'running' : 'stopped',
+          className: active ? 'changed' : '',
+          style: { cursor: 'pointer' },
+          onClick: () => { setPick(run.slug); setPickedRound(null) },
+        }, [
+          h('td', { key: 's' }, (run.running ? '● ' : '○ ') + String(run.strategy ?? '—')),
+          h('td', { key: 'e' }, String(run.engine ?? '—')),
+          h('td', { key: 'i' }, String(run.interval ?? '—') + 's'),
+          h('td', { key: 'r', className: run.running ? 'adc-signal-yes' : 'adc-signal-none' },
+            run.running ? ('在跑 pid ' + String(run.pid ?? '—')) : '已停止'),
+          h('td', { key: 'h' }, healthChip(run.health)),
+          h('td', { key: 'b' }, bjTime(run.lastBar)),
+          h('td', { key: 't' }, shortTime(run.lastTs)),
+          h('td', { key: 'n' }, String(run.rounds ?? 0)),
+          h('td', { key: 'a' }, h('span', { style: { display: 'inline-flex', gap: '4px' } }, [
+            run.running
+              ? h('button', {
+                type: 'button', className: 'adc-btn', key: 'st', 'data-monitor-stop': run.slug,
+                disabled: busy !== null,
+                onClick: (ev) => { ev.stopPropagation(); act('stop', { slug: run.slug }) },
+              }, busyStop ? '停止中…' : '停止')
+              : h('button', {
+                type: 'button', className: 'adc-btn', key: 'rs', 'data-monitor-resume': run.slug,
+                title: '继续这个实例：沿用同一个目录，轮次接着上次（不是新建）',
+                disabled: busy !== null,
+                onClick: (ev) => { ev.stopPropagation(); act('resume', run) },
+              }, busy === ('resume:' + String(run.slug)) ? '启动中…' : '继续'),
+            run.running
+              ? null
+              : (removeArmed === run.slug
+                ? h('button', {
+                  type: 'button', className: 'adc-btn', key: 'rm2', 'data-monitor-remove-confirm': run.slug,
+                  title: '再点一次：删除实例目录（缓存/日志/账本），不可恢复',
+                  disabled: busy !== null,
+                  onClick: (ev) => { ev.stopPropagation(); act('remove', { slug: run.slug }) },
+                }, busy === ('remove:' + String(run.slug)) ? '删除中…' : '确认删除')
+                : h('button', {
+                  type: 'button', className: 'adc-btn', key: 'rm', 'data-monitor-remove': run.slug,
+                  title: '删除这个实例（含缓存与日志）——需要点两次确认',
+                  disabled: busy !== null,
+                  onClick: (ev) => {
+                    ev.stopPropagation()
+                    setRemoveArmed(run.slug)
+                    setNotice('再点一次「确认删除」就会删掉实例 ' + String(run.slug) + '（含缓存与日志，不能恢复）')
+                  },
+                }, '删除')),
+            h('button', {
+              type: 'button', className: 'adc-btn', key: 'on', 'data-monitor-once': run.slug,
+              disabled: busy !== null,
+              onClick: (ev) => { ev.stopPropagation(); act('once', { strategy: run.strategy, engine: run.engine, slug: run.slug }) },
+            }, '跑一轮'),
+          ])),
+        ])
+      })
+
+      const runsBlock = h('div', { className: 'adc-livecat', key: 'runs', 'data-monitor-runs': market }, [
         h('div', { className: 'adc-livecathead', key: 'h' }, [
-          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '监测状态'),
-          h('span', { className: 'adc-chip ' + (status?.running === true ? 'ok' : 'unknown'), key: 'r', 'data-monitor-running': 'true' },
-            status?.running === true ? '在跑（pid ' + String(status.pid) + '）' : '未运行'),
+          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '监测实例'),
+          h('span', { className: 'adc-chip ' + (runningRuns.length > 0 ? 'ok' : 'unknown'), key: 'c' },
+            '运行中 ' + String(runningRuns.length) + ' / ' + String(runList.length)),
+          h('span', { className: 'adc-spacer', key: 'sp' }),
+          h('span', { className: 'adc-note', key: 'n' }, '点一行看该实例的轮次与操作单 · 已停止的点「继续」接着上次跑，不想要的可直接删除'),
+        ]),
+        runList.length === 0
+          ? h('div', { className: 'adc-empty', key: 'e', 'data-monitor-runs-empty': 'true' },
+            '还没有监测实例 —— 在上面选好策略点「启动监测」')
+          : h('div', { className: 'adc-tablewrap', key: 'tw' },
+            h('table', { className: 'adc-cmp-table', key: 'tb', 'data-table': 'monitor-runs' }, [
+              h('thead', { key: 'th' }, h('tr', { key: 'r' }, [
+                h('th', { key: 's' }, '策略'), h('th', { key: 'e' }, '引擎'), h('th', { key: 'i' }, '节奏'),
+                h('th', { key: 'r' }, '状态'), h('th', { key: 'h' }, '健康'),
+                h('th', { key: 'b' }, '上次 bar（北京）'), h('th', { key: 't' }, '上次轮次'),
+                h('th', { key: 'n' }, '轮数'), h('th', { key: 'a' }, '操作'),
+              ])),
+              h('tbody', { key: 'b' }, runRows),
+            ])),
+      ])
+
+      /* ── 选中实例的详情 ─────────────────────────────────────────────────── */
+      const selectedTitle = selectedRun === null
+        ? '未选择实例'
+        : (String(selectedRun.strategy ?? '—') + (selectedRun.slug === '' ? '（旧单策略根）' : ''))
+      const statusBar = h('div', {
+        className: 'adc-livecat', key: 'st', 'data-monitor-status': market,
+        'data-running': selectedRun?.running === true ? 'true' : 'false',
+        'data-monitor-slug': slug === null ? '' : slug,
+      }, [
+        h('div', { className: 'adc-livecathead', key: 'h' }, [
+          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '实例状态：' + selectedTitle),
+          /* 2026-11-18：全局运行态 chip（旧版 `data-monitor-running-strategy` 的契约保留 ——
+             verify-monitor-ui.mjs 的 A1 拿它跟 Host 对；多个实例时不拿"第一个"冒充全局）。 */
+          h('span', {
+            className: 'adc-chip ' + (runningRuns.length === 0 ? 'unknown' : 'ok'),
+            key: 'rs', 'data-monitor-running-strategy': runningStrategy,
+          }, runningRuns.length === 0
+            ? '策略未运行'
+            : (runningStrategy !== '' ? runningStrategy : ('运行中 ' + String(runningRuns.length) + ' 个实例'))),
+          h('span', { className: 'adc-chip ' + (selectedRun?.running === true ? 'ok' : 'unknown'), key: 'r', 'data-monitor-running': 'true' },
+            selectedRun?.running === true ? '在跑（pid ' + String(selectedRun.pid) + '）' : '未运行'),
+          healthChip(health),
           h('span', { className: 'adc-note', key: 'n' },
-            '引擎 ' + String(last?.engine ?? (market === 'ashare' ? 'live-signals' : 'magic'))
-            + ' · 节奏 ' + String(status?.status?.interval ?? '—') + 's'
-            + ' · 上次 bar ' + String(last?.bar ?? '—')
+            '引擎 ' + String(last?.engine ?? selectedRun?.engine ?? '—')
+            + ' · 节奏 ' + String(d?.status?.interval ?? selectedRun?.interval ?? '—') + 's'
+            + ' · 上次 bar ' + bjTime(last?.bar) + '（北京）'
             + ' · ' + (last === null ? '尚无轮次'
               : (last.computed === true || (last.computed === undefined && last.ok === true
                 && (last.code === null || last.code === undefined))
                 ? '已计算' : '未计算（' + String(last.code ?? 'NOT_COMPUTED') + '）'))
             + ' · rc ' + String(last?.rc ?? '—') + ' / ' + String(last?.ms ?? '—') + 'ms'),
         ]),
+        health !== null && health.level !== 'ok'
+          ? h('div', { className: 'adc-banner ' + (health.level === 'bad' ? 'bad' : 'warn'), key: 'hb', 'data-monitor-health-banner': health.level },
+            '⚠️ ' + String(health.summary ?? ''))
+          : null,
+        last?.gap !== null && last?.gap !== undefined && Number(last.gap.missed_bars ?? 0) > 0
+          ? h('div', { className: 'adc-banner warn', key: 'gb', 'data-monitor-gap': String(last.gap.missed_bars) },
+            '⏭ 上一轮到本轮跨了 ' + String(last.gap.missed_bars) + ' 根 bar（监测可能停机过）：'
+            + (Number(last.gap.missed_entries?.length ?? 0) > 0
+              ? ('其中 ' + String(last.gap.missed_entries.length) + ' 个开仓信号没被当时的监测捕获，已列在下面信号流点开的详情里')
+              : '这段时间没有开仓信号（持仓延续不受影响）'))
+          : null,
         h('div', { className: 'adc-kv', key: 'kv' }, [
-          h('span', { key: 'l1' }, '隔离目录'), h('b', { key: 'v1', style: { fontFamily: 'ui-monospace, monospace', fontSize: '11px' } }, String(status?.paths?.root ?? '—')),
-          h('span', { key: 'l2' }, 'state'), h('b', { key: 'v2', style: { fontFamily: 'ui-monospace, monospace', fontSize: '11px' } }, String(status?.paths?.stateDir ?? '—')),
-          h('span', { key: 'l3' }, '落盘'), h('b', { key: 'v3' }, String(status?.roundsTotal ?? 0) + ' 轮 · monitor.jsonl ' + String(status?.jsonlBytes ?? 0) + ' B'),
+          h('span', { key: 'l1' }, '隔离目录'), h('b', { key: 'v1', style: { fontFamily: 'ui-monospace, monospace', fontSize: '11px' } }, String(d?.paths?.root ?? selectedRun?.root ?? '—')),
+          h('span', { key: 'l2' }, 'state'), h('b', { key: 'v2', style: { fontFamily: 'ui-monospace, monospace', fontSize: '11px' } }, String(d?.paths?.stateDir ?? '—')),
+          h('span', { key: 'l3' }, '落盘'), h('b', { key: 'v3' }, String(d?.roundsTotal ?? selectedRun?.rounds ?? 0) + ' 轮 · monitor.jsonl ' + String(d?.jsonlBytes ?? 0) + ' B'),
         ]),
-        (status?.files ?? []).length > 0
+        (d?.files ?? []).length > 0
           ? h('div', { className: 'adc-note', key: 'files', 'data-monitor-files': 'true' },
-            '目录内容：' + status.files.map((f) => f.name + (f.dir ? '/' : ' (' + f.size + 'B)')).join(' · '))
+            '目录内容：' + d.files.map((f) => f.name + (f.dir ? '/' : ' (' + f.size + 'B)')).join(' · '))
           : null,
       ])
 
@@ -1546,11 +2214,14 @@ window.__ModuleLoader__.load({
           ? h('div', { className: 'adc-note', key: 'c', 'data-monitor-why-closest': 'none' }, String(why.closest_why ?? '该策略未暴露触发距离'))
           : h('table', { className: 'adc-cmp-table', key: 'c', 'data-monitor-why-closest': 'table' }, [
             h('thead', { key: 'th' }, h('tr', { key: 'r' }, [
-              h('th', { key: 'a' }, '标的'), h('th', { key: 'b' }, 'prio'), h('th', { key: 'c' }, 'weight'), h('th', { key: 'd' }, 'signal'),
+              h('th', { key: 'a' }, '标的'), h('th', { key: 'b' }, 'prio'),
+              /* 尺寸列名按 decisions 真实列名显示（weight 或 frac）——frac 口径不许冒充 weight */
+              h('th', { key: 'c' }, '尺寸(' + String(why.closest[0]?.size_col ?? 'weight') + ')'),
+              h('th', { key: 'd' }, 'signal'),
             ])),
             h('tbody', { key: 'tb' }, why.closest.map((row) => h('tr', { key: row.symbol }, [
               h('td', { key: 'a' }, row.symbol), h('td', { key: 'b' }, String(row.prio)),
-              h('td', { key: 'c' }, String(row.weight)), h('td', { key: 'd' }, String(row.signal)),
+              h('td', { key: 'c' }, String(row.size ?? row.weight ?? '—')), h('td', { key: 'd' }, String(row.signal)),
             ]))),
           ]),
         why.basis !== null && why.basis !== undefined
@@ -1562,32 +2233,54 @@ window.__ModuleLoader__.load({
           : null,
       ])
 
+      /* 信号流：默认全部轮次；勾上「只看有动作/异常」后只留 有单 / 未计算 / 漏 bar 的轮次。
+         老板 2026-11-18 要求「多策略同时监测 + UI 优化」——60 轮里绝大多数是"不动"，要能一眼筛出来。 */
+      const shownRounds = (onlyAction ? rounds.filter((row) => {
+        const o = row.orders && typeof row.orders === 'object' ? row.orders : null
+        const n = (Array.isArray(o?.buy) ? o.buy.length : 0) + (Array.isArray(o?.sell) ? o.sell.length : 0)
+        const computed = row.computed === true
+          || (row.computed === undefined && row.ok === true && (row.code === null || row.code === undefined))
+        return n > 0 || !computed || Number(row.gap?.missed_bars ?? 0) > 0
+      }) : rounds)
+
       const flow = h('div', { className: 'adc-livecat', key: 'flow', 'data-monitor-flow': market }, [
         h('div', { className: 'adc-livecathead', key: 'h' }, [
           h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '信号流'),
           h('span', { className: 'adc-note', key: 'n' },
-            '最近 ' + String(rounds.length) + ' 轮（点一行看该轮完整 JSON）'),
+            '最近 ' + String(rounds.length) + ' 轮' + (onlyAction ? '（筛后 ' + String(shownRounds.length) + '）' : '') + '（点一行看该轮完整操作单）'),
           h('span', { className: 'adc-spacer', key: 'sp' }),
+          h('label', { className: 'adc-note', key: 'f', 'data-monitor-flow-filter': 'true', style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } }, [
+            h('input', {
+              key: 'i', type: 'checkbox', checked: onlyAction,
+              onChange: (event) => setOnlyAction(event.target.checked),
+            }),
+            h('span', { key: 'l' }, '只看有动作/异常'),
+          ]),
           h('span', { className: 'adc-chip ok', key: 'c1', 'data-monitor-count': 'computed' },
-            '已计算 ' + String(status?.counts?.computed ?? 0) + ' 轮'),
+            '已计算 ' + String(d?.counts?.computed ?? 0) + ' 轮'),
           h('span', {
-            className: 'adc-chip ' + ((status?.counts?.notComputed ?? 0) > 0 ? 'bad' : 'unknown'),
+            className: 'adc-chip ' + ((d?.counts?.notComputed ?? 0) > 0 ? 'bad' : 'unknown'),
             key: 'c2', 'data-monitor-count': 'not-computed',
-          }, '未计算 ' + String(status?.counts?.notComputed ?? 0) + ' 轮'),
+          }, '未计算 ' + String(d?.counts?.notComputed ?? 0) + ' 轮'),
         ]),
         rounds.length === 0
           ? h('div', { className: 'adc-empty', key: 'e' }, '还没有轮次 —— 点「跑一轮」或「启动监测」')
           : h('div', { className: 'adc-tablewrap', key: 'tw', 'data-table-wrap': 'monitor-rounds' },
             h('table', { className: 'adc-cmp-table', key: 'tb', 'data-table': 'monitor-rounds' }, [
             h('thead', { key: 'th' }, h('tr', { key: 'r' }, [
-              h('th', { key: 'a' }, '时间'), h('th', { key: 'b' }, 'bar'), h('th', { key: 'e' }, '引擎'),
+              h('th', { key: 'a' }, '时间'), h('th', { key: 'b' }, 'bar（北京）'), h('th', { key: 'e' }, '引擎'),
+              /* 🔴 2026-11-17：每轮都标出跑的是哪只策略 —— 这一列是"到底在跑谁"的逐轮证据，
+                 事故现场就是因为页面上任何地方都看不到它，老板只能靠下拉框猜。 */
+              h('th', { key: 'st', title: '该轮实际使用的策略文件名（来自 monitor.jsonl 原始记录）' }, '策略'),
               /* 「参与」= 参与计算的标的数（57）；老板曾把它误读成"信号数" ⇒ 改名 + 旁边单列「信号」 */
               h('th', { key: 'c', title: '参与本轮计算的标的数（不是信号数）' }, '参与'),
               h('th', { key: 's', title: '本轮真正有目标（非零权重）的标的数' }, '信号'),
               h('th', { key: 'g' }, '是否已计算'),
+              /* 2026-11-17：这一列让老板一眼看出"该轮要不要动手"（点行看怎么买/怎么卖的明细） */
+              h('th', { key: 'o', title: '该轮要下的单：B=BUY 笔数 / S=SELL 笔数；「不动」= 目标与上一轮一致' }, '单'),
               h('th', { key: 'd' }, '原因码'), h('th', { key: 'f' }, '耗时'),
             ])),
-            h('tbody', { key: 'b' }, rounds.slice().reverse().map((row, i) => {
+            h('tbody', { key: 'b' }, shownRounds.slice().reverse().map((row, i) => {
               /* 🔴 「算了但没信号」vs「根本没算」必须长得不一样（老板 2026-11-06 要求） */
               const rowComputed = row.computed === true
                 || (row.computed === undefined && row.ok === true && (row.code === null || row.code === undefined))
@@ -1603,6 +2296,11 @@ window.__ModuleLoader__.load({
                 return Number.isFinite(v) && v > acc ? v : acc
               }, 0)
               const hasSignal = rowComputed && nNonzero > 0
+              /* 该轮的操作单笔数（老记录没有 orders ⇒ '—'，不冒充"不动"） */
+              const rowOrders = row.orders && typeof row.orders === 'object' ? row.orders : null
+              const nBuy = Array.isArray(rowOrders?.buy) ? rowOrders.buy.length : 0
+              const nSell = Array.isArray(rowOrders?.sell) ? rowOrders.sell.length : 0
+              const missed = Number(row.gap?.missed_bars ?? 0)
               return h('tr', {
                 key: String(row.ts_ms ?? i) + i,
                 'data-monitor-round': String(row.ts_ms ?? i),
@@ -1612,15 +2310,26 @@ window.__ModuleLoader__.load({
                 'data-round-signal': hasSignal ? 'true' : 'false',
                 'data-round-nonzero': String(rowComputed ? nNonzero : ''),
                 'data-round-participating': String(rowComputed ? nPart : ''),
+                'data-round-missed-bars': String(missed),
                 onClick: () => setPickedRound(row),
                 style: { cursor: 'pointer' },
                 className: (pickedRound !== null && pickedRound.ts_ms === row.ts_ms ? 'changed ' : '')
                   + (hasSignal ? 'adc-has-signal ' : '')
                   + (rowComputed ? '' : 'adc-neg'),
               }, [
-                h('td', { key: 'a' }, String(row.ts ?? '—')),
-                h('td', { key: 'b' }, String(row.bar ?? '—')),
+                h('td', { key: 'a' }, [
+                  h('span', { key: 't' }, String(row.ts ?? '—')),
+                  missed > 0
+                    ? h('span', { className: 'adc-chip bad', key: 'g', title: '上一轮到本轮之间跳过的 bar 数（监测可能停机过）' }, ' ⏭' + String(missed))
+                    : null,
+                ]),
+                h('td', { key: 'b' }, bjTime(row.bar)),
                 h('td', { key: 'e' }, String(row.engine ?? '—')),
+                h('td', {
+                  key: 'st',
+                  'data-round-strategy': String(row.strategy ?? ''),
+                  className: (selectedRun !== null && row.strategy === selectedRun.strategy) ? 'adc-signal-yes' : '',
+                }, String(row.strategy ?? '—')),
                 h('td', { key: 'c', 'data-round-participating-cell': rowComputed ? 'true' : 'false' },
                   rowComputed ? String(nPart) : '—'),
                 h('td', {
@@ -1637,6 +2346,11 @@ window.__ModuleLoader__.load({
                   rowComputed
                     ? '✓ 已计算'
                     : '✗ 未计算（' + String(row.reason ?? code ?? '原因未给').slice(0, 40) + '）'),
+                h('td', {
+                  key: 'o',
+                  'data-round-orders': rowOrders === null ? '' : (nBuy + nSell > 0 ? 'B' + String(nBuy) + '/S' + String(nSell) : 'none'),
+                  className: (nBuy + nSell > 0) ? 'adc-signal-yes' : 'adc-note',
+                }, rowOrders === null ? '—' : (nBuy + nSell > 0 ? 'B' + String(nBuy) + '/S' + String(nSell) : '不动')),
                 h('td', { key: 'd' }, code === null ? '—' : String(code)),
                 h('td', { key: 'f' }, String(row.ms ?? '—') + 'ms'),
               ])
@@ -1644,8 +2358,12 @@ window.__ModuleLoader__.load({
             ])),
         pickedRound === null
           ? null
-          : h('div', { className: 'adc-note', key: 'json', 'data-monitor-round-json': String(pickedRound.ts_ms ?? '') },
-            JSON.stringify(pickedRound, null, 1).slice(0, 4000)),
+          : h('div', { key: 'picked' }, [
+            /* 点开某轮 = 看这一轮**当时**该怎么买/怎么卖（不是最近一轮的口径） */
+            renderOrders(pickedRound, 'picked-orders'),
+            h('div', { className: 'adc-note', key: 'json', 'data-monitor-round-json': String(pickedRound.ts_ms ?? '') },
+              JSON.stringify(pickedRound, null, 1).slice(0, 4000)),
+          ]),
       ])
 
       const lastComputed = last !== null && (last.computed === true
@@ -1696,16 +2414,19 @@ window.__ModuleLoader__.load({
                 ]))))),
       ])
 
-      /* 页面顺序（老板 2026-11-06 排版意见）：
-         状态 → **最近一轮目标（主位）** → 信号流（历史）→ 为什么没触发（沉底）。 */
+      /* 页面顺序（老板 2026-06 排版意见 + 2026-11-17 新增操作单 + 2026-11-18 多实例）：
+         实例总览 → 状态 → **怎么买/怎么卖（操作单，主位）** → 最近一轮目标 → 信号流 → 为什么没触发（沉底）。
+         操作单提到目标前面：老板要的是"我该做什么"，目标权重是它背后的证据。 */
       return h('div', { className: 'adc-section', 'data-section': 'live', 'data-live-market': market }, [
         rule,
         marketTabs,
-        selector,
-        statusBar,
-        targetBlock,
-        flow,
-        whyBlock,
+        newBar,
+        runsBlock,
+        selectedRun === null ? null : statusBar,
+        selectedRun !== null && lastComputed ? renderOrders(last, 'orders-last') : null,
+        selectedRun === null ? null : targetBlock,
+        selectedRun === null ? null : flow,
+        selectedRun === null ? null : whyBlock,
       ])
     }
 

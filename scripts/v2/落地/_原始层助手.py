@@ -577,8 +577,3 @@ def raw_scope(http: Any, *, domain: str, day: str, ident: str,
                 except Exception:                            # noqa: BLE001
                     pass
 
-
-def read_back(domain: str, day: str, ident: str) -> bytes | None:
-    """读回源原样字节（薄封装，便于对拍脚本少 import 一次）。"""
-    import 原始层 as _R
-    return _R.read(domain, day, ident)

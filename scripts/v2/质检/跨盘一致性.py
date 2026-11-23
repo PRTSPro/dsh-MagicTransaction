@@ -290,7 +290,7 @@ LITERAL_BASELINE = {
         "apps/strategy/examples/crypto/_retired/crypto_scalp_dual_lev_1m.py": 1,
         "apps/strategy/examples/crypto/_retired/crypto_scalp_dual_lev_5m.py": 1,
         "apps/strategy/examples/crypto/_retired/crypto_short_vol15m.py": 1,
-        "apps/strategy/examples/crypto/crypto_panic_rev_5m.py": 2,
+        "apps/strategy/examples/crypto/panic_rev/crypto_panic_rev_5m.py": 2,
         "apps/strategy/pipeline.py": 1,
         "apps/strategy/reports.py": 3,
         "apps/strategy/snapshot.py": 1,

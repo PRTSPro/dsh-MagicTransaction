@@ -37,6 +37,11 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import sys as _sys_w
+
+_sys_w.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from 宽度 import ljust as _wljust, rjust as _wrjust  # noqa: E402  中文列按显示宽度补位（DEF-20261110-78）
+
 for _s in (sys.stdout, sys.stderr):
     try:
         _s.reconfigure(encoding="utf-8", errors="replace")
@@ -232,7 +237,7 @@ def main(argv=None) -> int:
         return 0 if res["verdict"] in ("PASS", "WARN") else 1
 
     print(f"[{COMMAND}] {res['n_lakes']} 个在役 lake（只读 catalog）")
-    print(f"  {'lake':8s} {'wal':4s} {'快照':>7s} {'数据文件':>9s} {'表':>4s} {'列':>6s}  data_path")
+    print(f"  {'lake':8s} {'wal':4s} {_wrjust('快照', 7)} {_wrjust('数据文件', 9)} {_wrjust('表', 4)} {_wrjust('列', 6)}  data_path")
     for r in facts["lakes"]:
         if r.get("retired"):
             print(f"  {r['key']:8s} —     （已退役{'，目录不存在' if not r['exists'] else '，⚠️ 目录竟存在'}）")

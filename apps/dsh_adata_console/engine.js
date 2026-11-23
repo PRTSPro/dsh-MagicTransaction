@@ -28,8 +28,10 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
@@ -1471,13 +1473,31 @@ export async function start(ctx, config = {}) {
     fut: { label: '期货', module: null, engines: [], strategiesDir: null, placeholder: '暂无期货实盘（占位）' },
   }
 
-  /** 本进程启动的子进程（market → child）；停止时优先杀它，其次按 status.json 的 pid 杀。 */
+  /** 本进程启动的子进程（`market:slug` → child）；停止时优先杀它，其次按 status.json 的 pid 杀。 */
   const monitorProcs = new Map()
 
-  const monitorPaths = (market) => {
-    const root = path.join(monitorRoot, market)
+  const runKey = (market, slug) => `${market}:${slug}`
+
+  /** 策略名 → 隔离根目录名。🔴 一个策略一个根：独立锁 / 独立 bars_cache / 独立 dec_magic.parquet，
+   *  两个策略共用一个 state 会互相覆盖决策表（2026-11-18 多策略改造）。 */
+  const slugOf = (strategy) => String(strategy ?? '').trim()
+    .replace(/\.py$/i, '')
+    .replace(/[^A-Za-z0-9_.-]+/g, '_')
+    .replace(/^[._]+|[._]+$/g, '')
+    .slice(0, 80)
+
+  const monitorBase = (market) => path.join(monitorRoot, market)
+
+  /**
+   * `slug === ''` = 2026-11-18 之前的单策略根（旧布局，**只读兼容 + 可停**）；
+   * 新启动一律落在 `<market>/<slug>/`。
+   */
+  const monitorPaths = (market, slug = '') => {
+    const base = monitorBase(market)
+    const root = slug === '' ? base : path.join(base, slug)
     return {
       root,
+      slug,
       stateDir: path.join(root, 'state'),
       jsonl: path.join(root, 'monitor.jsonl'),
       status: path.join(root, 'monitor_status.json'),
@@ -1498,16 +1518,60 @@ export async function start(ctx, config = {}) {
     }
   }
 
-  /** 读 monitor.jsonl 的**尾部** N 行（单行坏掉只跳过那一行，不改写）。 */
-  const readMonitorRounds = (market, limit) => {
-    const { jsonl } = monitorPaths(market)
-    let text = ''
+  /**
+   * 读文件**尾部**最多 maxBytes 字节。
+   * 🔴 为什么不能 `readFileSync` 整份：monitor.jsonl 已 6MB 且**无轮转**，页面每 10 秒轮询一次，
+   * 整文件读 + split 会随日志增长线性变慢（2026-11-18 实测 1294 轮 / 6.1MB）。
+   */
+  const readTail = (file, maxBytes) => {
+    let fd
     try {
-      text = readFileSync(jsonl, 'utf8')
+      const st = statSync(file)
+      if (!(st.size > 0)) return { text: '', truncated: false, bytes: 0 }
+      const start = Math.max(0, st.size - maxBytes)
+      const len = st.size - start
+      const buf = Buffer.alloc(len)
+      fd = openSync(file, 'r')
+      readSync(fd, buf, 0, len, start)
+      return { text: buf.toString('utf8'), truncated: start > 0, bytes: st.size }
     } catch {
-      return { rounds: [], total: 0, bytes: 0 }
+      return null
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd) } catch { /* ignore */ }
+      }
     }
-    const lines = text.split(/\r?\n/).filter((line) => line.trim() !== '')
+  }
+
+  /** 读 monitor.jsonl 的**尾部** N 行（单行坏掉只跳过那一行，不改写）。 */
+  /** 统计目录占用（删除实例前报给用户看；读不动就跳过，不因统计失败阻断删除）。 */
+  const dirUsage = (dir) => {
+    let files = 0
+    let bytes = 0
+    const walk = (d) => {
+      let entries = []
+      try { entries = readdirSync(d, { withFileTypes: true }) } catch { return }
+      for (const entry of entries) {
+        const p = path.join(d, entry.name)
+        if (entry.isDirectory()) {
+          walk(p)
+        } else {
+          files += 1
+          try { bytes += statSync(p).size } catch { /* 被占用/已删就跳过 */ }
+        }
+      }
+    }
+    walk(dir)
+    return { files, bytes }
+  }
+
+  const readMonitorRounds = (market, slug, limit) => {
+    const { jsonl } = monitorPaths(market, slug)
+    const tail = readTail(jsonl, Math.max(256 * 1024, limit * 2048))
+    if (tail === null) return { rounds: [], total: 0, bytes: 0, truncated: false }
+    let lines = tail.text.split(/\r?\n/).filter((line) => line.trim() !== '')
+    /* 从中间截断时首行可能是半截 JSON ⇒ 丢掉它（否则整行解析失败被跳过，等价但更明确） */
+    if (tail.truncated && lines.length > 0) lines = lines.slice(1)
     const rounds = []
     for (const line of lines.slice(-limit)) {
       try {
@@ -1516,7 +1580,7 @@ export async function start(ctx, config = {}) {
         /* 坏行跳过 */
       }
     }
-    return { rounds, total: lines.length, bytes: Buffer.byteLength(text, 'utf8') }
+    return { rounds, total: lines.length, bytes: tail.bytes, truncated: tail.truncated }
   }
 
   const pidAlive = (pid) => {
@@ -1536,17 +1600,160 @@ export async function start(ctx, config = {}) {
     return { ok: true, rc: r.rc, stdout: r.stdout.trim(), stderr: r.stderr.trim() }
   }
 
-  const monitorStatus = (market, limit) => {
-    const meta = MONITOR_MARKETS[market]
-    const paths = monitorPaths(market)
+  /**
+   * 健康度：**停机 / 卡死 / 连续失败 / 漏 bar** 必须一眼看见，而不是"页面上还写着 running"。
+   * 判据全部来自落盘（status.json + 最后一轮记录），不猜。
+   */
+  const monitorHealth = (status, last, running) => {
+    const interval = Number(status?.interval ?? last?.interval ?? 0) || 300
+    const tsMs = Number(last?.ts_ms ?? 0) || (last?.ts ? Date.parse(String(last.ts)) : NaN)
+    const ageSec = Number.isFinite(tsMs) && tsMs > 0 ? Math.max(0, Math.round((Date.now() - tsMs) / 1000)) : null
+    const staleAfterSec = Math.max(interval * 2 + 120, 600)
+    const stale = running && ageSec !== null && ageSec > staleAfterSec
+    const failures = Number(status?.consecutive_failures ?? 0)
+    const missedBars = Number(status?.last_gap_missed_bars ?? 0)
+    const lastComputed = last?.computed === true
+      || (last?.computed === undefined && last?.ok === true && (last?.code === null || last?.code === undefined))
+    // 已停止的实例不能报「正常」：那会让页面把历史实例误读成在跑的实例（2026-11-18 修）
+    const level = !running
+      ? 'idle'
+      : ((stale || failures >= 3) ? 'bad'
+        : ((failures > 0 || missedBars > 0 || (last !== null && !lastComputed)) ? 'warn' : 'ok'))
+    const summary = !running
+      ? (ageSec === null ? '已停止（无轮次记录）' : `已停止（最后 ${ageSec}s 前）`)
+      : (stale
+        ? `已 ${ageSec}s 没有新轮次（阈值 ${staleAfterSec}s）⇒ 监测可能卡死`
+        : (failures > 0
+            ? `连续失败 ${failures} 轮`
+            : (missedBars > 0 ? `上一轮跳过了 ${missedBars} 根 bar` : '正常')))
+    return {
+      interval,
+      lastRoundAgeSec: ageSec,
+      staleAfterSec,
+      stale,
+      consecutiveFailures: failures,
+      missedBars,
+      lastComputed,
+      level,
+      summary,
+    }
+  }
+
+  const readRunSummary = (market, slug, limit) => {
+    const paths = monitorPaths(market, slug)
     const status = readJsonFile(paths.status)
-    const { rounds, total, bytes } = readMonitorRounds(market, limit)
-    const child = monitorProcs.get(market)
+    const { rounds, total, bytes, truncated } = readMonitorRounds(market, slug, limit)
+    const last = rounds.length > 0 ? rounds[rounds.length - 1] : null
+    const child = monitorProcs.get(runKey(market, slug))
     const statusPid = Number(status?.pid ?? 0)
-    const pid = Number.isInteger(child?.pid) && child.pid > 0 ? child.pid : statusPid
+    const pid = (Number.isInteger(child?.pid) && child.pid > 0) ? child.pid : statusPid
     const running = (child !== undefined && child.exitCode === null)
       || (status?.running === true && pidAlive(statusPid))
-    const last = rounds.length > 0 ? rounds[rounds.length - 1] : null
+    return { paths, status, rounds, last, total, bytes, truncated, child, pid, running }
+  }
+
+  /** 一个监测实例的**摘要**（多策略总览表用；不含整轮记录，避免 N 个策略 × 60 轮）。 */
+  const monitorRunSummary = (market, slug) => {
+    const s = readRunSummary(market, slug, 1)
+    return {
+      slug,
+      strategy: String(s.status?.strategy ?? (s.last?.strategy ?? '')),
+      engine: String(s.status?.engine ?? (s.last?.engine ?? '')),
+      interval: Number(s.status?.interval ?? 0) || null,
+      running: s.running,
+      pid: s.pid > 0 ? s.pid : null,
+      lastBar: s.last?.bar ?? null,
+      lastTs: s.last?.ts ?? s.status?.last_round_ts ?? null,
+      lastOk: s.status?.last_ok ?? s.last?.ok ?? null,
+      lastCode: s.status?.last_code ?? s.last?.code ?? null,
+      rounds: Number(s.status?.rounds ?? s.total ?? 0),
+      root: s.paths.root,
+      health: monitorHealth(s.status, s.last, s.running),
+    }
+  }
+
+  /** 列出该市场所有监测实例：旧单策略根（slug=''）+ 每个子目录（slug=目录名）。 */
+  const listMonitorRuns = (market) => {
+    const base = monitorBase(market)
+    const runs = []
+    const push = (slug) => {
+      const paths = monitorPaths(market, slug)
+      if (!existsSync(paths.status) && !existsSync(paths.jsonl)) return
+      runs.push(monitorRunSummary(market, slug))
+    }
+    push('')
+    let names = []
+    try {
+      names = readdirSync(base)
+    } catch {
+      names = []
+    }
+    for (const name of names) {
+      if (name === 'state' || name.startsWith('_') || name.startsWith('.')) continue
+      let isDir = false
+      try {
+        isDir = statSync(path.join(base, name)).isDirectory()
+      } catch {
+        isDir = false
+      }
+      if (isDir) push(name)
+    }
+    runs.sort((a, b) => String(b.lastTs ?? '').localeCompare(String(a.lastTs ?? '')))
+    return { market, base, runs }
+  }
+
+  /**
+   * 宿主重启后自动接上「上次在跑」的监测实例（2026-11-19）。
+   * 为什么需要：monitor 是宿主 node 进程的子进程，宿主重启（升级/重开窗口）会把它一起带走，
+   * 以前只能人工点启动，页面看起来像「策略自己停了」。
+   * 判据：`status.running === true` 且记录的 pid 已经不在 ⇒ 视为「被宿主带走」，按原
+   * strategy/engine/interval 拉起同一个 slug；用户主动停止过的实例 `status.running === false`，不会被拉起。
+   * `ADATA_MONITOR_AUTO_RESUME=0` 可关（演练/排查时）。
+   */
+  const autoResumeMonitors = () => {
+    if (String(process.env.ADATA_MONITOR_AUTO_RESUME ?? '1') === '0') return
+    for (const market of Object.keys(MONITOR_MARKETS)) {
+      if (MONITOR_MARKETS[market].module === null) continue
+      let names = []
+      const base = monitorBase(market)
+      try {
+        names = readdirSync(base)
+      } catch {
+        names = []
+      }
+      for (const slug of names) {
+        if (slug === 'state' || slug.startsWith('_') || slug.startsWith('.')) continue
+        const paths = monitorPaths(market, slug)
+        let isDir = false
+        try {
+          isDir = statSync(paths.root).isDirectory()
+        } catch {
+          isDir = false
+        }
+        if (!isDir) continue
+        const status = readJsonFile(paths.status)
+        if (!status || status.running !== true) continue
+        const pid = Number(status.pid) || 0
+        if (pid > 0 && pidAlive(pid)) continue
+        const strategy = String(status.strategy ?? '').trim()
+        if (strategy === '') continue
+        log('info', `自动接上监测实例 ${market}/${slug}（宿主重启前在跑，pid=${pid || '?'} 已不在）`)
+        void startMonitor(market, {
+          strategy,
+          slug,
+          engine: String(status.engine ?? 'magic'),
+          interval: Number(status.interval) || 300,
+        }).then((r) => {
+          if (!r.ok) log('warn', `自动接上失败 ${market}/${slug}：${r.message ?? r.error}`)
+        }).catch((e) => log('warn', `自动接上异常 ${market}/${slug}：${e?.message ?? e}`))
+      }
+    }
+  }
+
+  const monitorStatus = (market, slug = '', limit = 60) => {
+    const meta = MONITOR_MARKETS[market]
+    const s = readRunSummary(market, slug, limit)
+    const { status, rounds, last, total, bytes, truncated, child, pid, running, paths } = s
     /* 🔴 老板 2026-11-06：「ok 不许只看子进程 rc」——
        `computed=true` 才叫"算过"（引擎内层 code 非空 = 没算，如 BARS_UNAVAILABLE / SEEDING）。
        老记录没有 computed 字段时按「ok 且无 code」视为算过（只为向后兼容旧 jsonl 行）。 */
@@ -1567,22 +1774,30 @@ export async function start(ctx, config = {}) {
     return {
       market,
       label: meta.label,
+      slug,
       placeholder: meta.placeholder ?? null,
       engines: meta.engines,
       running,
       pid: pid > 0 ? pid : null,
       ownedByThisProcess: child !== undefined,
+      /* 🔴 2026-11-17 事故（老板：「怎么切都还是 R4b」）：前端原来只能从下拉框（= 本地 state）
+         看出当前策略，Host 也没单独给"在跑的是哪只"，于是页面显示与真实运行态脱钩。
+         这里显式给出运行态策略名（唯一真相 = monitor_status.json 的 strategy），
+         不跑就返回空串 —— 前端据此判断"下拉选的和在跑的不是同一只"并提示切换。 */
+      runningStrategy: running ? String(status?.strategy ?? '') : '',
       status,
       lastRound: last,
       rounds,
-      roundsTotal: total,
+      roundsTotal: Number(status?.rounds ?? 0) || total,
       counts: {
         rounds: rounds.length,
         computed: computedRounds,
         notComputed: rounds.length - computedRounds,
       },
       lastComputed: isComputed(last),
+      health: monitorHealth(status, last, running),
       jsonlBytes: bytes,
+      jsonlTruncated: truncated,
       paths: { root: paths.root, stateDir: paths.stateDir, jsonl: paths.jsonl, status: paths.status, log: paths.log },
       files,
       note: '只产出信号：EXEC 恒 off、不读账户（本机无 key）、不写事实表、不下单；隔离根与生产 state 零共享',
@@ -1607,7 +1822,13 @@ export async function start(ctx, config = {}) {
         mtime = null
       }
       return { name: name.replace(/\.py$/, ''), path: full, mtime }
-    }).sort((a, b) => String(b.mtime ?? '').localeCompare(String(a.mtime ?? '')))
+      /* 排序 = mtime 降序（新的在前），同 mtime 再按名字升序 ——
+         ⚠️ 2026-11-17 事故里 `crypto_magic_r4b` 与 `crypto_bear_rally_fade_4h` 的 mtime 只差 1ms，
+         只按 mtime 排会让"默认选中谁"取决于写盘顺序（同一秒内并列时不稳定）；加二次键才是确定性的。 */
+    }).sort((a, b) => {
+      const byMtime = String(b.mtime ?? '').localeCompare(String(a.mtime ?? ''))
+      return byMtime !== 0 ? byMtime : a.name.localeCompare(b.name)
+    })
     return { market, dir: meta.strategiesDir, strategies }
   }
 
@@ -1616,12 +1837,10 @@ export async function start(ctx, config = {}) {
     if (meta.module === null) {
       return { ok: false, error: 'bad_args', message: `${meta.label}还没有实盘策略（占位，不启动监测）` }
     }
-    const current = monitorStatus(market, 1)
-    if (current.running) {
-      return { ok: false, error: 'busy', message: `已有监测会话在跑（pid=${current.pid}）——先停止再启动` }
-    }
     const strategy = String(body?.strategy ?? '').trim()
     if (strategy === '') return { ok: false, error: 'bad_args', message: 'monitor/start 需要 strategy' }
+    const slug = String(body?.slug ?? '').trim() || slugOf(strategy)
+    if (slug === '') return { ok: false, error: 'bad_args', message: '策略名无法转成目录名（slug 为空）' }
     const engine = String(body?.engine ?? meta.engines[0]).trim()
     if (!meta.engines.includes(engine)) {
       return { ok: false, error: 'bad_args', message: `engine 必须是 ${meta.engines.join(' | ')}` }
@@ -1630,7 +1849,26 @@ export async function start(ctx, config = {}) {
     if (!Number.isFinite(interval) || interval < 30) {
       return { ok: false, error: 'bad_args', message: 'interval 必须 ≥ 30 秒' }
     }
-    const paths = monitorPaths(market)
+    const paths = monitorPaths(market, slug)
+    const current = monitorStatus(market, slug, 1)
+    if (current.running) {
+      return { ok: false, error: 'busy', message: `该监测实例已在跑（pid=${current.pid}）——先停止再启动` }
+    }
+    /* 多实例护栏：同一策略不许开两份（双份取数只会互相抢限频，读数还各自不同）；
+       总实例数封顶，防止把本机内存/限频打爆。 */
+    const runningRuns = listMonitorRuns(market).runs.filter((run) => run.running)
+    const stem = slugOf(strategy)
+    /* 同一策略（按 stem 比，slug 可能被自定义）不许开两份。 */
+    if (runningRuns.some((run) => run.slug === stem || String(run.strategy ?? '') === stem)) {
+      return { ok: false, error: 'busy', message: `策略 ${stem} 已在另一个监测实例里运行——先停掉旧的` }
+    }
+    const maxRuns = Math.max(1, Number(process.env.ADATA_MONITOR_MAX_RUNS || 4) || 4)
+    if (runningRuns.length >= maxRuns) {
+      return {
+        ok: false, error: 'busy',
+        message: `已同时运行 ${runningRuns.length} 个监测实例（上限 ${maxRuns}，ADATA_MONITOR_MAX_RUNS 可调）——先停掉不用的`,
+      }
+    }
     mkdirSync(paths.root, { recursive: true })
     const args = ['-m', meta.module, '--strategy', strategy, '--interval', String(Math.round(interval)),
       '--root', paths.root]
@@ -1649,23 +1887,38 @@ export async function start(ctx, config = {}) {
       return { ok: false, error: 'spawn_failed', message: String(error) }
     }
     closeSync(out)
-    monitorProcs.set(market, child)
-    child.on('exit', () => { monitorProcs.delete(market) })
-    log('info', `监测启动 ${market} pid=${child.pid} ${strategy} ${engine} ${Math.round(interval)}s`)
+    monitorProcs.set(runKey(market, slug), child)
+    child.on('exit', () => { monitorProcs.delete(runKey(market, slug)) })
+    log('info', `监测启动 ${market}/${slug} pid=${child.pid} ${strategy} ${engine} ${Math.round(interval)}s`)
     return {
-      ok: true, started: true, pid: child.pid, market, strategy, engine,
+      ok: true, started: true, pid: child.pid, market, slug, strategy, engine,
       interval: Math.round(interval), root: paths.root,
     }
   }
 
-  const stopMonitor = async (market) => {
-    const paths = monitorPaths(market)
-    const child = monitorProcs.get(market)
+  const stopMonitor = async (market, body) => {
+    const hasSlug = body !== null && typeof body === 'object'
+      && Object.prototype.hasOwnProperty.call(body, 'slug')
+    let slug = hasSlug ? String(body.slug ?? '').trim() : null
+    if (slug === null) {
+      /* 兼容旧调用（只传 market）：只有在唯一实例在跑时才允许不指定 slug。 */
+      const running = listMonitorRuns(market).runs.filter((run) => run.running)
+      if (running.length === 0) return { ok: true, stopped: false, reason: '没有在跑的监测会话' }
+      if (running.length > 1) {
+        return {
+          ok: false, error: 'bad_args',
+          message: `有 ${running.length} 个监测实例在跑，请指定 slug：${running.map((r) => r.slug || '(旧单策略根)').join(' / ')}`,
+        }
+      }
+      slug = running[0].slug
+    }
+    const paths = monitorPaths(market, slug)
+    const child = monitorProcs.get(runKey(market, slug))
     const status = readJsonFile(paths.status) ?? {}
     const targetPid = Number.isInteger(child?.pid) && child.pid > 0 ? child.pid : Number(status.pid ?? 0)
     if (!(targetPid > 0)) return { ok: true, stopped: false, reason: '没有在跑的监测会话' }
     const killed = await killTree(targetPid)
-    monitorProcs.delete(market)
+    monitorProcs.delete(runKey(market, slug))
     /* 复核：整树杀完 pid 必须消失（M6「停止后不留孤儿」） */
     let aliveAfter = pidAlive(targetPid)
     for (let i = 0; i < 10 && aliveAfter; i += 1) {
@@ -1682,8 +1935,49 @@ export async function start(ctx, config = {}) {
         /* 状态文件写不动不阻断"已停"这个事实 */
       }
     }
-    log('info', `监测停止 ${market} pid=${targetPid} killed=${killed.ok} aliveAfter=${aliveAfter}`)
-    return { ok: !aliveAfter, stopped: true, pid: targetPid, killed, aliveAfter }
+    log('info', `监测停止 ${market}/${slug || '(旧)'} pid=${targetPid} killed=${killed.ok} aliveAfter=${aliveAfter}`)
+    return { ok: !aliveAfter, stopped: true, slug, pid: targetPid, killed, aliveAfter }
+  }
+
+  /**
+   * 删除一个「不想要了」的监测实例：只允许删已停止的，连实例目录（缓存/日志/账本）一起删。
+   * 在跑的不删——它正在写 jsonl 与缓存，删目录等于删正在写的文件。
+   */
+  const removeMonitor = (market, body) => {
+    const meta = MONITOR_MARKETS[market]
+    if (meta.module === null) {
+      return { ok: false, error: 'bad_args', message: `${meta.label}还没有实盘策略（占位）` }
+    }
+    const hasSlug = body !== null && typeof body === 'object'
+      && Object.prototype.hasOwnProperty.call(body, 'slug')
+    const slug = hasSlug ? String(body.slug ?? '').trim() : ''
+    if (slug === '') {
+      return { ok: false, error: 'bad_args', message: '删除实例需要 slug（旧单策略根不是实例，不能删）' }
+    }
+    if (!/^[A-Za-z0-9._-]{1,80}$/.test(slug) || slug === '.' || slug === '..') {
+      return { ok: false, error: 'bad_args', message: `slug 不合法：${slug}` }
+    }
+    const base = path.resolve(monitorBase(market))
+    const root = path.resolve(base, slug)
+    if (!root.startsWith(base + path.sep)) {
+      return { ok: false, error: 'bad_args', message: '路径越界，拒绝删除' }
+    }
+    if (!existsSync(root)) return { ok: true, removed: false, slug, reason: '实例目录不存在（可能已删）' }
+    const paths = monitorPaths(market, slug)
+    const current = monitorStatus(market, slug, 1)
+    const statusPid = Number(readJsonFile(paths.status)?.pid ?? 0)
+    if (current.running || (statusPid > 0 && pidAlive(statusPid))) {
+      return { ok: false, error: 'busy', message: `实例还在跑（pid=${current.pid || statusPid}）——先停止再删除` }
+    }
+    const usage = dirUsage(root)
+    try {
+      rmSync(root, { recursive: true, force: true })
+    } catch (error) {
+      return { ok: false, error: 'remove_failed', message: String(error) }
+    }
+    monitorProcs.delete(runKey(market, slug))
+    log('info', `监测实例删除 ${market}/${slug} files=${usage.files} bytes=${usage.bytes}`)
+    return { ok: true, removed: true, slug, files: usage.files, bytes: usage.bytes, root }
   }
 
   /** 跑一轮（同步等结果，最多 300s；落盘由 monitor.py 自己写 jsonl，这里只回传那一轮 record）。 */
@@ -1694,11 +1988,12 @@ export async function start(ctx, config = {}) {
     }
     const strategy = String(body?.strategy ?? '').trim()
     if (strategy === '') return { ok: false, error: 'bad_args', message: 'monitor/once 需要 strategy' }
+    const slug = String(body?.slug ?? '').trim() || slugOf(strategy)
     const engine = String(body?.engine ?? meta.engines[0]).trim()
     if (!meta.engines.includes(engine)) {
       return { ok: false, error: 'bad_args', message: `engine 必须是 ${meta.engines.join(' | ')}` }
     }
-    const paths = monitorPaths(market)
+    const paths = monitorPaths(market, slug)
     mkdirSync(paths.root, { recursive: true })
     const args = ['-m', meta.module, '--strategy', strategy, '--once', '--json', '--root', paths.root]
     if (market === 'crypto') args.push('--engine', engine)
@@ -1709,6 +2004,7 @@ export async function start(ctx, config = {}) {
       rc: r.rc,
       ms: r.ms,
       timedOut: r.timedOut,
+      slug,
       record: env?.record ?? null,
       stderrTail: r.stderr.trim().split(/\r?\n/).slice(-4).join('\n'),
       paths: { root: paths.root, jsonl: paths.jsonl },
@@ -2085,7 +2381,17 @@ export async function start(ctx, config = {}) {
           })
         }
         const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 50) || 50))
-        return sendJson(res, 200, { schema: 1, ok: true, ...monitorStatus(market, limit) })
+        const slug = String(url.searchParams.get('slug') ?? '').trim()
+        return sendJson(res, 200, { schema: 1, ok: true, ...monitorStatus(market, slug, limit) })
+      }
+
+      /* 多策略总览：一次拿全部实例的摘要（不含整轮记录），页面 10s 轮询只调这一个 */
+      if (action === 'monitor/runs') {
+        const market = normalizeMarket(url.searchParams.get('market') ?? 'crypto')
+        if (market === null) {
+          return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'market 必须是 crypto | ashare | fut' })
+        }
+        return sendJson(res, 200, { schema: 1, ok: true, ...listMonitorRuns(market) })
       }
 
       if (action === 'monitor/strategies') {
@@ -2111,7 +2417,7 @@ export async function start(ctx, config = {}) {
         const body = await readJsonBody(req)
         const market = normalizeMarket(body?.market ?? 'crypto')
         if (market === null) return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'market 必须是 crypto | ashare | fut' })
-        const result = await stopMonitor(market)
+        const result = await stopMonitor(market, body)
         return sendJson(res, 200, { schema: 1, ...result })
       }
 
@@ -2123,6 +2429,17 @@ export async function start(ctx, config = {}) {
         if (market === null) return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'market 必须是 crypto | ashare | fut' })
         const result = await monitorOnce(market, body)
         return sendJson(res, result.ok ? 200 : (result.error === 'bad_args' ? 400 : 200), { schema: 1, ...result })
+      }
+
+      /* 删除已停止的实例（不想要了 → 连目录一起删，别一直挂在列表里） */
+      if (action === 'monitor/remove') {
+        if (req.method !== 'POST') return sendJson(res, 405, { schema: 1, ok: false, error: 'method_not_allowed', message: 'monitor/remove 只接受 POST' })
+        const body = await readJsonBody(req)
+        if (body === null) return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_body', message: 'body 必须是 JSON' })
+        const market = normalizeMarket(body.market ?? 'crypto')
+        if (market === null) return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'market 必须是 crypto | ashare | fut' })
+        const result = removeMonitor(market, body)
+        return sendJson(res, result.ok ? 200 : (result.error === 'busy' ? 409 : 400), { schema: 1, ...result })
       }
 
       if (action === 'reindex') {
@@ -2225,6 +2542,9 @@ ${body}
   ctx.effect(() => () => {
     log('info', '仪表台 Host 半卸载')
   }, 'dsh-adata-console: dispose')
+
+  /* 宿主重启把监测子进程一起带走 ⇒ 启动时按 status 自动接回（用户主动停的不会被接回） */
+  autoResumeMonitors()
 
   log('info', `仪表台 Host 半启动：root=${reportRoot} canvas=${canvasRoot} state=${stateDir}`)
 

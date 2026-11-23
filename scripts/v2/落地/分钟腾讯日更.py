@@ -2,7 +2,9 @@
 """
 T1c · 落地_分钟腾讯日更(免费源)
 ================================
-代理到期后的分钟行情增量链路:腾讯 m1(免费 HTTP)→ parquet_v2/1min/<日>.parquet
+代理到期后的分钟行情增量链路:腾讯 m1(免费 HTTP)→ 事实层 `fact/1min/<YYYY-MM>/<YYYY-MM-DD>.parquet`
+(旧名 `parquet_v2/1min/<日>.parquet` = 2026-10-17 三层迁移前的写法,该目录已删;现役落点由
+ `scripts/v2/路径.py::FACT_ROOT` 决定,见本文件 `OUT_DIR = FACT_ROOT / "1min"`)
 镜像日切片落地.py 的 schema(ts_code, trade_time, open, high, low, close, vol, amount)。
 
 实测依据(工作区\分钟免费源探测_20260920,600519 9-16 对账 241/241 close 100%):

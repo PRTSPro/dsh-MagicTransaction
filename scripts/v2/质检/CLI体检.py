@@ -94,7 +94,9 @@ from __future__ import annotations
 import argparse
 import ast
 import concurrent.futures as cf
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -156,6 +158,10 @@ LIBRARY_REGISTRY = {
     "scripts/v2/公告规则.py": "公告域规则表（被落地/派生/质检 3 处 import），无 argv、无 CLI 入口",
     "scripts/v2/原始层规则.py": "原始层域规则表（被 _cryptosrc/补拉/质检 3 处 import），无 argv",
     "scripts/v2/期货规则.py": "期货域规则表（被落地/质检/apps.live 3 处 import），无 argv",
+    # 2026-11-18（DEF-20261110-40 收尾）：财务九表清单的**唯一正本**（纯常量 + 一个判定函数）。
+    #   无 argparse / 无守卫 / 无 `__main__`，被 `落地/财务视图重铸.py`、`落地/财务数据落地.py`
+    #   静态 import；`质检/财务可重建性.py` 也 import 它做"PAIRS 必须覆盖 TABLES"断言。
+    "scripts/v2/财务规则.py": "财务九表清单正本（`TABLES` / `is_fin_table`），被 3 处 import，无 argv、无 CLI 入口",
     # 2026-11-11（DEF-20261110-64 收尾）：新建的 DDL 正本**没有参数面** —— 无 argparse/无守卫，
     #   `__main__` 只跑 5 例自检（`python 财务库DDL.py` 无旗标）；被 `业务层重建.py` 用
     #   `importlib.spec_from_file_location` **动态加载**（静态 import 扫描看不到）⇒ 不登记会被
@@ -757,6 +763,17 @@ def _looks_like_argv(node: ast.AST) -> bool:
     return False
 
 
+def _is_spawn_call(node: ast.Call) -> bool:
+    """这个 `Call` 是"起进程"吗（`subprocess.run/Popen/check_call/check_output` 等）？
+
+    只用于 `collect_called_flags` 的调用点判定：**argv 只有在被喂给起进程函数时才算命令**。
+    覆盖三种本仓写法：`subprocess.run(...)` / `sp.run(...)`（别名）/ 裸 `run(...)`（`_cli` 风格的助手）。
+    """
+    f = node.func
+    name = f.attr if isinstance(f, ast.Attribute) else (f.id if isinstance(f, ast.Name) else "")
+    return name in {"run", "Popen", "call", "check_call", "check_output", "spawn", "execv", "system"}
+
+
 def collect_called_flags(root: Path, scripts: dict[str, str]) -> tuple[dict[str, list[str]],
                                                                       dict[str, list[str]]]:
     """扫调用方，收集"某个脚本被传了哪些旗标"，以及**判不出旗标的调用点**。
@@ -811,11 +828,34 @@ def collect_called_flags(root: Path, scripts: dict[str, str]) -> tuple[dict[str,
                 tree = _parse_quiet(txt)
             except SyntaxError:
                 continue
+            # 🔴 2026-11-18（DEF-20261111-02 现场）：**只有真正被喂给"起进程"的 argv 才算调用点**。
+            #    起因：`scripts/v2/质检/研究工场体检.py::check_memory_gate()` 里有一张"源码必须含这些
+            #    字面量"的清单 `need = ["_memory_gate", "内存守卫.py", "PROD_WINDOWS", "--ignore-memory"]`
+            #    —— 旧实现按"任意 List 里出现脚本名就收旗标"，把它判成 `内存守卫.py` 的调用点，
+            #    于是「CLI 契约」域 F7 报「调用点传了未声明旗标 --ignore-memory」（假红：那是断言清单，
+            #    不是命令）。判据口径本来就写着"**不跨表达式**"（见 docstring），这里把口径落实：
+            #    候选节点必须有祖先 `ast.Call`，且该调用是 subprocess.run/Popen/chECK_* 之类的起进程调用。
+            #    ⚠️ 这不是放宽：真调用点（inline 传给起进程函数）照旧全收；被排除的是"存起来的字符串表"。
+            parents: dict[int, ast.AST] = {}
+            for _par in ast.walk(tree):
+                for _ch in ast.iter_child_nodes(_par):
+                    parents[id(_ch)] = _par
+
+            def _spawn_ancestor(_n: ast.AST) -> bool:
+                _cur = parents.get(id(_n))
+                while _cur is not None:
+                    if isinstance(_cur, ast.Call) and _is_spawn_call(_cur):
+                        return True
+                    _cur = parents.get(id(_cur))
+                return False
+
             for node in ast.walk(tree):
                 if not isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.BinOp, ast.Call)):
                     continue
                 names = _script_names_in(node, targets)
                 if not names:
+                    continue
+                if not _spawn_ancestor(node):
                     continue
                 flags = _flags_direct(node)
                 if not flags and isinstance(node, ast.BinOp):
@@ -2674,6 +2714,66 @@ if __name__ == "__main__":
 ''',
     }, set(), {"W8"}),
 
+    ("f7_fixture_list_not_callsite", {
+        # 2026-11-18：**断言清单一律不是调用点**（`研究工场体检.py::check_memory_gate` 的假红来源）。
+        # 反例守：把 `need = ["…callee…", "--bogus"]` 这种"源码必须含这些字面量"的清单
+        # 当成 argv ⇒ F7 会对被点名的脚本报「传了未声明旗标」。清单没被喂给起进程函数 ⇒ 不算。
+        "scripts/v2/_cli.py": FIX_CLI,
+        "scripts/v2/fx_callee2.py": '''# -*- coding: utf-8 -*-
+"""被调用方：白名单只有 --json。用法：fx_callee2.py [--json]"""
+import json, sys
+from _cli import guard_argv
+_KNOWN_FLAGS = ("--json",)
+if __name__ == "__main__":
+    guard_argv(_KNOWN_FLAGS, __doc__, command="fx_callee2")
+    print(json.dumps({"schema": 1}))
+    sys.exit(0)
+''',
+        "scripts/v2/fx_fixture_list.py": '''# -*- coding: utf-8 -*-
+"""体检类判据：只用**字符串清单**断言源码里有这些要素。用法：fx_fixture_list.py [--json]"""
+import json, sys
+from _cli import guard_argv
+
+NEED = ["fx_callee2.py", "--bogus", "guard_argv"]
+
+
+def check(src: str) -> list:
+    """缺哪些要素（纯字符串断言，**不起进程**）。"""
+    return [n for n in NEED if n not in src]
+
+
+if __name__ == "__main__":
+    guard_argv(("--json",), __doc__, command="fx_fixture_list")
+    print(json.dumps({"schema": 1, "ok": True, "command": "fx_fixture_list",
+                      "data": {"missing": check(__doc__ or "")}}))
+    sys.exit(0)
+''',
+    }, set(), set()),
+
+    ("f7_real_call_still_red", {
+        # 同一次改动的不变式：**真调用点照样判**（把上一例的清单真喂给 subprocess ⇒ 必须 F7 红）。
+        "scripts/v2/_cli.py": FIX_CLI,
+        "scripts/v2/fx_callee3.py": '''# -*- coding: utf-8 -*-
+"""被调用方：白名单只有 --json。用法：fx_callee3.py [--json]"""
+import json, sys
+from _cli import guard_argv
+_KNOWN_FLAGS = ("--json",)
+if __name__ == "__main__":
+    guard_argv(_KNOWN_FLAGS, __doc__, command="fx_callee3")
+    print(json.dumps({"schema": 1}))
+    sys.exit(0)
+''',
+        "scripts/v2/fx_real_caller.py": '''# -*- coding: utf-8 -*-
+"""调用方：真起进程并传了未声明旗标。用法：fx_real_caller.py [--json]"""
+import json, subprocess, sys
+from _cli import guard_argv
+if __name__ == "__main__":
+    guard_argv(("--json",), __doc__, command="fx_real_caller")
+    print(json.dumps({"schema": 1}))
+    subprocess.run([sys.executable, "fx_callee3.py", "--bogus"], check=False)
+''',
+    }, {"F7"}, set()),
+
     ("md_multiarm", {
         # G8：`"alpha" | "zoo" =>` 的 zoo 既不在 arms 也不在登记表
         "scripts/md_tools/src/main.rs": '''const SUBCOMMANDS: &[(&str, &str)] = &[
@@ -3122,6 +3222,8 @@ def self_test(timeout: float = 4.0) -> int:
     否则真单一关单，自检就跟着变红）。
     **4 例是 DEF-20261023-05 的 A/B/C/C'**（F16 帮助走 stdout / F17 `--json` 静音 /
     F18 值域错 rc=2 / F19 子命令 help 作用域），正例 `route_all_ok` 证明这几条探针在本机真能跑绿。
+    末尾另有 2 段 `_doc_json_selftest`（2026-11-23 判据假绿）：门禁命令 `--check --check-doc --json`
+    必须真跑 doc 比对 —— 删掉 `main()` 里那段修复即变红（文档过期时 rc/`doc_ok` 不对）。
     """
     bad = 0
     n = 0
@@ -3162,6 +3264,9 @@ def self_test(timeout: float = 4.0) -> int:
     if bad == 0 and not _anchor_selftest():
         bad += 1
         print("  FAIL anchor_states        ← F12 的锚存活判据（活/已关单/不存在/未绑）有一例不符")
+    if bad == 0 and not _doc_json_selftest():
+        bad += 1
+        print("  FAIL doc_json_gate        ← 门禁命令（--check --check-doc --json）没把 doc 结论带进 JSON/rc")
     return 0 if bad == 0 else 1
 
 
@@ -3188,6 +3293,55 @@ def _anchor_selftest() -> bool:
             _DEF_LIVE = saved
         for name, ok in cases:
             print(f"  {'PASS' if ok else 'FAIL'} anchor:{name}")
+        return all(ok for _n, ok in cases)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _doc_json_selftest() -> bool:
+    """doc 假绿回归（2026-11-23）：门禁命令是 `--check --check-doc --json`。
+
+    修前 `main()` 的 `if a.json:` 分支在 doc 比对**之前**早退 ⇒ `--check-doc` 事实上从不执行：
+    实测文档缺 1 行时该命令仍 rc=0、JSON 里根本没有 `doc_ok`（门禁「CLI 契约」域因此长期假绿）。
+
+    两段实证（**删掉修复即变红**，用 `reg_ok` 最小夹具 + `--static-only`，只写临时 doc，不碰真仓文档）：
+      ① 文档过期 ⇒ rc=1、`ok=false`、`data.doc_ok=false`、`data.doc_path` 指向临时文件；
+      ② `--write-doc` 重写后 ⇒ rc=0、`ok=true`、`data.doc_ok=true`。
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="cli_check_docjson_"))
+    docp = tmp / "CLI清单.md"
+    try:
+        # 复用 `reg_ok` 夹具（a.py/b.py + 最小注册表 ⇒ F11 也过），补 `_APPS=[]` 让 §2b 渲染稳定。
+        fx = dict(next(files for name, files, _f, _w in CASES if name == "reg_ok"))
+        fx["scripts/v2/CLI注册表.py"] = fx["scripts/v2/CLI注册表.py"] + "_APPS = []\n"
+        _verdict_of(tmp, fx, 4.0)                      # 落夹具（其判据结论另有 reg_ok 用例负责）
+        docp.write_bytes("# 过期清单（自检夹具）\n".encode("utf-8"))
+
+        def _run_check() -> tuple[int, dict]:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                rc = main(["--check", "--static-only", "--check-doc", "--json",
+                           "--root", str(tmp), "--doc", str(docp), "--jobs", "1"])
+            line = [x for x in buf.getvalue().splitlines() if x.startswith("{")][-1]
+            return rc, json.loads(line)
+
+        rc1, j1 = _run_check()
+        d1 = j1.get("data") or {}
+        ok1 = (rc1 == 1 and j1.get("ok") is False and d1.get("doc_ok") is False
+               and d1.get("doc_path") == str(docp.resolve()))
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_w = main(["--write-doc", "--root", str(tmp), "--doc", str(docp)])
+        rc2, j2 = _run_check()
+        d2 = j2.get("data") or {}
+        ok2 = (rc_w == 0 and rc2 == 0 and j2.get("ok") is True and d2.get("doc_ok") is True)
+
+        cases = [
+            (f"文档过期 ⇒ rc=1/doc_ok=false（实测 rc={rc1} doc_ok={d1.get('doc_ok')}）", ok1),
+            (f"--write-doc 后 ⇒ rc=0/doc_ok=true（实测 rc={rc2} doc_ok={d2.get('doc_ok')}）", ok2),
+        ]
+        for name, ok in cases:
+            print(f"  {'PASS' if ok else 'FAIL'} doc_json:{name}")
         return all(ok for _n, ok in cases)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -3302,8 +3456,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     if a.json:
-        print(json.dumps({"schema": SCHEMA, "ok": ok, "command": COMMAND, "data": j}, ensure_ascii=False))
-        return 0 if ok else 1
+        # 🔴 2026-11-23 判据假绿修复：**先算 doc、再出 JSON**。
+        # 修前本分支在 `--check-doc` 比对（is_doc_ok 那段）之前就 `return`，而门禁「CLI 契约」域的命令
+        # 恰是 `--check --jobs 8 --check-doc --json`（门禁.py:1000）⇒ `--check-doc` **事实上从不执行**：
+        # 实测文档缺 1 行（doc_lines=313 / cur_lines=312）时本命令仍 rc=0、JSON 里也没有 doc 字段。
+        # 现在：带 `--check-doc` 时 data 里给全 doc_* 字段，rc = 判据结论 AND 文档新鲜度（任一不过即红）。
+        # 回归 = `self_test()` 的 `_doc_json_selftest()`（删掉判据的变异实证见 2026-11-23 验收报告）。
+        data = dict(j)
+        _all_ok = ok
+        if a.check_doc:
+            data.update({
+                "doc_path": str(doc_path.resolve()),
+                "doc_ok": doc_ok,
+                "doc_lines": len(doc.splitlines()),
+                "cur_lines": len(cur.splitlines()),
+                "proxy": True,
+                "proxy_reason": "同源生成：只保证文档==渲染，不保证渲染所述与真实 CLI 行为一致",
+            })
+            _all_ok = ok and doc_ok
+        print(json.dumps({"schema": SCHEMA, "ok": _all_ok, "command": COMMAND, "data": data},
+                         ensure_ascii=False))
+        return 0 if _all_ok else 1
 
     total, nlib, ncli, nprobe = j["n_entries"], j["n_library"], j["n_cli"], j["n_probed"]
     if a.check:

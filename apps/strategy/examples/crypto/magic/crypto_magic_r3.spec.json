@@ -1,0 +1,345 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_magic_r3",
+    "status": "registered",
+    "date": "2026-10-31",
+    "code_sha256": "5dde8f86bc66eea17337dc009e4d0e55b47e737ecac4ddb6cab958f3150be7ad",
+    "note": "老板 2026-10-31 拍板五条：腿集 = R1 三腿（信号一字不改）+ 做空腿、总名义 ≤1.0×权益、分腿独立槽位（总闸 14 + 做空 4 槽 ⇒ 多头保底 10 槽）、做空池收在 40 只、验收 = 夏普最大化。"
+  },
+  "logic": "在 R1 三腿（下轨/上轨/恐慌，信号逻辑一字不改）之上加第四条「熊市反弹衰竭做空」腿，四条腿共享一个账户、一个 5m 栅格，用**分腿独立槽位 + 优先级**替代各腿各自为战：总名义压到 ≤1.0×权益（对齐实盘 `max_gross_ratio=1.0`，否则回测会跑出实盘被拒单的假收益），`max_positions=14` 总闸 + 做空腿自己的 `sh_cap=4` ⇒ 做空满仓时多头仍有 10 个槽。经济机制 = 三个均值回归腿赚震荡（超卖回归、超买回落、急跌反抽）+ 做空腿赚熊市反弹的衰竭；验收标准是夏普最大化（允许总收益低于 R1B）。",
+  "entry": [
+    "下轨（做多）：4h 桶收盘 `(MA20 − 2σ)/close ≥ lb_thr`（1.05）；并发受 `lb_cap`(99)/总闸约束",
+    "上轨（做多）：4h 桶收盘 `(MA20 + 2σ)/close ≤ ub_thr`（0.95）**且**桶成交额 ≥ `volx`×前 60 桶均额 **且** 市场宽度 ≥ `br_thr`（0.2），只在上升沿入场",
+    "恐慌（做多）：单根 5m 跌幅 ≤ −`majors_drop_thr`(0.015)/`alts_drop_thr`(0.02) **且**收盘 ≤ 120 根 MA − 2σ；分层并发 `majors_cap`(1)/`alts_cap`(2)",
+    "做空腿：4h 桶同时满足 `close/lag(close, sh_rally_win=30) − 1 ≥ sh_rally_ret`(0.15)、`close < MA(sh_trend_ma=300)`、`日均成交额 ≥ sh_min_qv`(1e8)、`age_bars ≥ sh_min_age_bars`(115200 根 5m) ⇒ 下一桶开盘入场；事件级并发 `sh_cap`(4)",
+    "4h→5m 投影：只有完整桶末根可用本桶信号，桶内其它 bar 用上一桶状态（`sh_cov_prev` 与本桶 `sh_cov` 两张表，避免前视）"
+  ],
+  "exit": [
+    "做空腿：收盘 ≤ 入场价×(1−`sh_tp` 0.05) 止盈；收盘 ≥ 入场价×(1+`sh_sl` 0.20) 止损；或持有 ≥ `sh_hold_bars`(120) 个 4h 桶",
+    "恐慌腿：止损（主流 3% / 山寨 2%）/ 追踪止盈（arm 2% + trail 1.5%）/ `hold_bars`(12 根 5m) 到期，先到先平",
+    "上轨腿：收盘回 MA20 下方（`ub_exit_ma20=1`）或持有 ≥ `ub_hold`(4) 桶",
+    "下轨腿：收盘回 MA20 上方即平（游程状态机）；兜底 `lb_max_bars`(240 根 5m) 强制平仓",
+    "调度层：同一 bar 多腿抢同一标的按 `prio` 只留一条（做空 `sh_prio`=−100 最优先）；该 bar 无腿想法则输出兜底平仓行"
+  ],
+  "params": {
+    "rebalance_tol": {
+      "type": "float",
+      "default": 0.005,
+      "desc": "目标权重死区：目标权重变化小于本值时不产生调仓决策。`weight_rebalance=True` 时**必须**给死区，否则每根 bar 都在微调、成交成本吃掉收益。"
+    },
+    "trade_start": {
+      "type": "str",
+      "default": "2024-02-01",
+      "desc": "信号生效起点（`YYYY-MM-DD`，`_lit` 也接受 8 位数字）。早于此日期的 bar 一律不出信号，用于跳过预热段；调晚会缩短样本、减少交易次数。"
+    },
+    "bars_warmup_bars": {
+      "type": "int",
+      "default": 20000,
+      "desc": "入场前预热 K 根数（5m 根）。引擎装配层从 `CONFIG.params` 读它决定 bars 装载起点（本键不进 SQL）；调大=更保守，太小会让 120 根布林之类长窗口在样本前段为空。"
+    },
+    "max_positions": {
+      "type": "int",
+      "default": 14,
+      "desc": "同时持仓标的上限（引擎装配层读 `CONFIG.params`，不进 SQL）。这是总闸，与各腿自己的事件级 cap 叠加生效。"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "引擎全局杠杆兜底值（每笔决策自带 `leverage` 列时以列为准）。交易所杠杆必须是正整数，出现小数会被引擎 bad_args 拒跑。"
+    },
+    "band_w": {
+      "type": "int",
+      "default": 20,
+      "desc": "布林带窗口（4h 桶根数），上轨/下轨两条腿共用。调大=更平滑、触发更少。"
+    },
+    "band_k": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "布林带标准差倍数（上轨/下轨共用）。调大=要求更极端的偏离才触发。"
+    },
+    "ub_thr": {
+      "type": "float",
+      "default": 0.95,
+      "desc": "上轨 σ 归一触发阈值：`(MA + k·SD)/close ≤ ub_thr`，即收盘高出上轨约 (ub_thr−1)/5% 个 σ。调大=更容易触发（更激进）。"
+    },
+    "ub_hold": {
+      "type": "int",
+      "default": 4,
+      "desc": "上轨腿最长持有（4h 桶数），到期无条件平仓。"
+    },
+    "ub_exit_ma20": {
+      "type": "int",
+      "default": 1,
+      "desc": "上轨腿是否以「收盘回落到 MA 下方」作为出场（1=是）。0 则只按 `ub_hold` 到期出场。"
+    },
+    "ub_w": {
+      "type": "float",
+      "default": 0.081,
+      "desc": "上轨腿每笔目标名义倍数（`weight` 口径：名义 = 权益 × 本值；实际保证金 = 本值 ÷ 该笔杠杆）。"
+    },
+    "ub_cap": {
+      "type": "int",
+      "default": 99,
+      "desc": "上轨腿并发上限（99 = 不限，靠总闸 `max_positions`）。⚠️ 调小会改到 `leg4` 的持有条件（多挂 `st_t IS NOT NULL`），即改到 R1 的持有逻辑（当前非绑定）。"
+    },
+    "volx": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "上轨腿放量门槛：4h 桶成交额 ≥ `volx` × 前 60 个 4h 桶均额。调大=只做放量突破。"
+    },
+    "br_thr": {
+      "type": "float",
+      "default": 0.2,
+      "desc": "上轨腿市场宽度门槛：全市场「收盘 > MA50」标的占比 ≥ `br_thr` 才允许入场（过滤普跌行情里的假突破）。"
+    },
+    "lb_thr": {
+      "type": "float",
+      "default": 1.05,
+      "desc": "下轨 σ 归一触发阈值：`(MA − k·SD)/close ≥ lb_thr`，即收盘跌破下轨约 (lb_thr−1)/5% 个 σ。调大=更容易触发。"
+    },
+    "lb_w": {
+      "type": "float",
+      "default": 0.062,
+      "desc": "下轨腿每笔目标名义倍数（`weight` 口径；保证金 = 本值 ÷ 该笔杠杆）。"
+    },
+    "lb_cap": {
+      "type": "int",
+      "default": 99,
+      "desc": "下轨腿并发上限（99 = 不限，靠总闸）。与 `ub_cap` 同一机制、同一风险：调小 = 改行为。"
+    },
+    "lb_max_bars": {
+      "type": "int",
+      "default": 240,
+      "desc": "下轨腿兜底持有上限（5m 根数）：触发后迟迟不回 MA20 则超过本值强制平仓（`触发时刻 + lb_max_bars×5min`）。"
+    },
+    "majors": {
+      "type": "str",
+      "default": "BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,BCHUSDT",
+      "desc": "「主流层」标的清单（逗号分隔）。在清单内的标的使用 `majors_*` 一整套参数（单根跌得更少就触发、止损更宽、权重更高、并发只 1 槽），其余标的走 `alts_*` 一整套。"
+    },
+    "majors_drop_thr": {
+      "type": "float",
+      "default": 0.015,
+      "desc": "主流层单根 5m 跌幅门槛：`close/前一根 close − 1 ≤ −本值`。调大=更容易触发。"
+    },
+    "majors_bb_w": {
+      "type": "int",
+      "default": 120,
+      "desc": "主流层布林窗口（5m 根数）。必须**同时**满足「收盘 ≤ MA − k·SD」才触发 —— 只看跌幅会把普通回调当恐慌。"
+    },
+    "majors_bb_k": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "主流层布林 σ 倍数门槛（与 `majors_bb_w` 配对）。"
+    },
+    "majors_hold_bars": {
+      "type": "int",
+      "default": 12,
+      "desc": "主流层最长持有（5m 根数）；到期按 `触发时刻 + hold_bars×5min` 无条件平仓。"
+    },
+    "majors_sl": {
+      "type": "float",
+      "default": 0.03,
+      "desc": "主流层硬止损幅度：入场后首根 5m 的 low ≤ 入场价×(1−本值) 即平。"
+    },
+    "majors_arm": {
+      "type": "float",
+      "default": 0.02,
+      "desc": "主流层追踪止盈的启动门槛：浮盈先达到本值才进入追踪状态。"
+    },
+    "majors_trail": {
+      "type": "float",
+      "default": 0.015,
+      "desc": "主流层追踪止盈回撤幅度：进入追踪后，收盘跌破「持仓期最高价×(1−本值)」即平。"
+    },
+    "majors_lev": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "主流层该腿杠杆（写进每笔决策的 `leverage` 列，须正整数）。"
+    },
+    "majors_weight": {
+      "type": "float",
+      "default": 0.122,
+      "desc": "主流层每笔目标名义倍数（`weight` 口径）。"
+    },
+    "majors_cap": {
+      "type": "int",
+      "default": 1,
+      "desc": "主流层事件级并发上限（递归状态机只依赖已发生的出场，不看未来）。1 = 同一时刻只允许一笔主流层持仓。"
+    },
+    "alts_drop_thr": {
+      "type": "float",
+      "default": 0.02,
+      "desc": "山寨层单根 5m 跌幅门槛。比主流层更大——山寨波动更大，门槛放同值会天天触发。调大=更少触发。"
+    },
+    "alts_bb_w": {
+      "type": "int",
+      "default": 120,
+      "desc": "山寨层布林窗口（5m 根数）。"
+    },
+    "alts_bb_k": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "山寨层布林 σ 倍数门槛。"
+    },
+    "alts_hold_bars": {
+      "type": "int",
+      "default": 12,
+      "desc": "山寨层最长持有（5m 根数）。"
+    },
+    "alts_sl": {
+      "type": "float",
+      "default": 0.02,
+      "desc": "山寨层硬止损幅度（首根 low ≤ 入场价×(1−本值)）。"
+    },
+    "alts_arm": {
+      "type": "float",
+      "default": 0.02,
+      "desc": "山寨层追踪止盈启动门槛。"
+    },
+    "alts_trail": {
+      "type": "float",
+      "default": 0.015,
+      "desc": "山寨层追踪止盈回撤幅度。"
+    },
+    "alts_lev": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "山寨层该腿杠杆（须正整数）。"
+    },
+    "alts_weight": {
+      "type": "float",
+      "default": 0.122,
+      "desc": "山寨层每笔目标名义倍数（`weight` 口径）。"
+    },
+    "alts_cap": {
+      "type": "int",
+      "default": 2,
+      "desc": "山寨层事件级并发上限（2 = 最多同时两笔山寨层持仓）。"
+    },
+    "panic_en": {
+      "type": "int",
+      "default": 1,
+      "desc": "恐慌腿总开关（0 = 该腿不出信号，整段删除）。"
+    },
+    "ub_en": {
+      "type": "int",
+      "default": 1,
+      "desc": "上轨腿总开关（0 = 该腿不出信号）。"
+    },
+    "lb_en": {
+      "type": "int",
+      "default": 1,
+      "desc": "下轨腿总开关（0 = 该腿不出信号）。"
+    },
+    "sh_en": {
+      "type": "int",
+      "default": 1,
+      "desc": "做空腿总开关（0 = 不做空）。"
+    },
+    "sh_rally_win": {
+      "type": "int",
+      "default": 30,
+      "desc": "做空腿「已反弹」的观察窗口（4h 桶数）：比较 `close / lag(close, 本值) − 1`。"
+    },
+    "sh_rally_ret": {
+      "type": "float",
+      "default": 0.15,
+      "desc": "做空腿反弹幅度门槛：过去 `sh_rally_win` 个 4h 桶累计涨幅 ≥ 本值才启动判定（熊市反弹衰竭的前提）。"
+    },
+    "sh_trend_ma": {
+      "type": "int",
+      "default": 300,
+      "desc": "做空腿趋势均线窗口（4h 桶数）：只有收盘仍在 MA 之下才做空（不逆势做空上涨趋势）。"
+    },
+    "sh_hold_bars": {
+      "type": "int",
+      "default": 120,
+      "desc": "做空腿最长持有（4h 桶数）。"
+    },
+    "sh_tp": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "做空腿止盈：收盘 ≤ 入场价×(1−本值) 平仓。"
+    },
+    "sh_sl": {
+      "type": "float",
+      "default": 0.2,
+      "desc": "做空腿止损：收盘 ≥ 入场价×(1+本值) 平仓（做空方向的亏损侧）。"
+    },
+    "sh_min_qv": {
+      "type": "float",
+      "default": 100000000.0,
+      "desc": "做空腿流动性门槛：20 个 4h 桶均额折算成日均成交额 ≥ 本值（USDT）。调高=只做流动性好的标的。"
+    },
+    "sh_min_age_bars": {
+      "type": "int",
+      "default": 115200,
+      "desc": "做空腿上市时长门槛（5m 根数，读 `age_bars` 列）：≥ 本值才允许做空（避开新币的极端行情）。"
+    },
+    "sh_w": {
+      "type": "float",
+      "default": 0.062,
+      "desc": "做空腿每笔目标名义倍数（`weight` 口径）。"
+    },
+    "sh_cap": {
+      "type": "int",
+      "default": 4,
+      "desc": "做空腿事件级并发上限（独立于总闸）：保证多头保底槽位 = `max_positions − sh_cap`。"
+    },
+    "sh_lev": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "做空腿默认杠杆（须正整数）。"
+    },
+    "sh_lev_hi": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "做空腿高标准杠杆：入场时 20 桶均额 ≥ `sh_lev_hi_qv` 时用本值。"
+    },
+    "sh_lev_hi_qv": {
+      "type": "float",
+      "default": 200000000.0,
+      "desc": "做空腿高标准杠杆的流动性门槛（USDT）。"
+    },
+    "sh_prio": {
+      "type": "float",
+      "default": -100.0,
+      "desc": "做空腿调度优先级偏移（越小越优先；−100 = 与任一多头腿在同一 bar 抢同一标的时，先做空）。"
+    },
+    "exit_semantics": {
+      "type": "str",
+      "default": "per_leg",
+      "desc": "声明类：出场语义标记（`per_leg`）。引擎不读、不进 SQL ⇒ 不影响回测读数。"
+    },
+    "exit_semantics_ref": {
+      "type": "str",
+      "default": "DEF-20261103-19",
+      "desc": "声明类：上述语义的裁定依据编号。引擎不读、不影响读数。"
+    },
+    "exit_semantics_text": {
+      "type": "str",
+      "default": "多腿合一：每腿各自持有上限（majors/alts 12 根 5m、ub 4 根 4h、lb 240 根 5m、sh 120 根 4h）；sh 腿连续触发按 span 并集叠加 ⇒ 合并仓位无单一持仓上限、也无单一平仓触发价",
+      "desc": "声明类：多腿合一后「合并仓位既无单一持仓上限、也无单一平仓触发价」的人话说明。引擎不读。"
+    }
+  },
+  "data": [
+    "`crypto:5m`（`freq=5min`），4h 桶由 5m 精确重采样（投影偏移 235 分钟）",
+    "做空池 = 40 只（全池 528 只 × 5m × 2.7 年 ≈ 1.1 亿行，超 bars 行阀 1500 万 + 内存红线）；`crypto_columns=[\"age_bars\"]` 提供上市时长",
+    "资金费 `funding=live`；回测窗 `20240201–20261030`；`trade_start=2024-02-01`；预热 `bars_warmup_bars=20000` 根 5m（≈69 天，性能改写后由绝对日期换成根数，179.8s→9.1s）"
+  ],
+  "risk": {
+    "止损": "做空腿 20%（做空方向）、恐慌腿 3%/2%、布林腿无硬止损（走下轨兜底 `lb_max_bars` 与回中轨）",
+    "杠杆": "`leverage=2.0` 兜底；做空腿分档 `sh_lev`(1.0)/`sh_lev_hi`(2.0，入场 20 桶均额 ≥ `sh_lev_hi_qv` 2e8 时)",
+    "资金费": "`funding=live`；做空腿持仓期收资金费方向相反，需单独盯",
+    "并发": "`max_positions=14` 总闸 + 做空 `sh_cap=4` ⇒ 多头保底 10 槽；`ub_cap`/`lb_cap`=99 非绑定",
+    "预算": "名义 ≤1.0×权益是经验值不是结构保证：入场最坏组合 1.095（含空头）/1.197（无空头），实盘 `max_gross=1.0` 在极端日仍可能拒单（2026-10-31 实测 288,864 个 5m 时点无一超 1.0，但只剩 0.5% 余量）"
+  },
+  "monitor": {
+    "预期持有": "做空腿 ≤120 个 4h 桶（多数远短于上限，5% 止盈先触发）；恐慌 ≤1 小时；上轨 ≤4 桶；下轨 ≤240 根 5m 兜底",
+    "预期成交": "桶末 5m 收盘成立、下一根 5m 开盘成交",
+    "关键告警": "①做空腿状态必须用上一桶投影（前视会显著虚高）；②总名义逼近 1.0，实盘 R_GROSS 余量仅 0.5%；③头注预算表（`max_positions` 16、0.069/0.052/0.052/0.10）与代码实际值不一致，以 `CONFIG.params` 为准"
+  },
+  "notes": "头注「预算表」是 10-31 定稿时的快照，后续按名义 ≤1.0 重标定过，与 `CONFIG.params` 有 4 处差异（已在缺陷回传中登记）。"
+}

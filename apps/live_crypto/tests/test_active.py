@@ -31,8 +31,8 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 from apps.live_crypto import active                                   # noqa: E402
 
 PASS = FAIL = 0
-MAGIC = _REPO / "apps/strategy/examples/crypto/crypto_magic_r1_b.py"
-PANIC = _REPO / "apps/strategy/examples/crypto/crypto_panic_rev_5m_2layer.py"
+MAGIC = _REPO / "apps/strategy/examples/crypto/magic/crypto_magic_r1_b.py"
+PANIC = _REPO / "apps/strategy/examples/crypto/_retired/crypto_panic_rev_5m_2layer.py"
 
 
 def _check(name: str, cond: bool, detail: str = "") -> None:

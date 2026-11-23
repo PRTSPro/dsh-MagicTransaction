@@ -93,6 +93,7 @@ sys.path.insert(0, r"E:\A-data\scripts\v2")
 sys.path.insert(0, r"E:\A-data\scripts\v2\落地")     # `_原始层助手` 与落地脚本同目录
 from _原始层助手 import raw_scope, set_raw, raw_state            # noqa: E402
 from _cli import _w as _disp_w          # 显示宽度（东亚宽字符算 2；硬性约定三），与 _cli 同源
+from 宽度 import ljust as _wljust, rjust as _wrjust  # noqa: E402  中文列按显示宽度补位（DEF-20261110-78）
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
 API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
@@ -1045,10 +1046,13 @@ def show_status(as_json: bool = False) -> int:
             print(json.dumps({"schema": 1, "ok": True, "command": "status", "data": out},
                              ensure_ascii=False))
         else:
-            print(f"{'数据集':<10}{'批次':<26}{'状态':<7}{'账本行数':>9}{'接口声明':>9}{'表实存':>8}  时刻")
+            print(f"{_wljust('数据集', 10)}{_wljust('批次', 26)}{_wljust('状态', 7)}"
+                  f"{_wrjust('账本行数', 9)}{_wrjust('接口声明', 9)}{_wrjust('表实存', 8)}  时刻")
             for r in out:
-                print(f"{r['dataset']:<10}{r['batch']:<26}{r['status']:<7}{r['ledger_rows']:>9}"
-                      f"{r['api_count']:>9}{(r['table_rows'] if r['table_rows'] is not None else -1):>8}"
+                print(f"{_wljust(r['dataset'], 10)}{_wljust(r['batch'], 26)}"
+                      f"{_wljust(r['status'], 7)}{_wrjust(str(r['ledger_rows']), 9)}"
+                      f"{_wrjust(str(r['api_count']), 9)}"
+                      f"{_wrjust(str(r['table_rows'] if r['table_rows'] is not None else -1), 8)}"
                       f"  {r['fetched_at']}")
         return 0
     finally:

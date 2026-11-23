@@ -1,0 +1,23 @@
+{
+  "id": "vwap",
+  "family": "vwap",
+  "familyLabel": "VWAP 成交量加权均价",
+  "label": "VWAP 20/60/120",
+  "market": "crypto",
+  "kind": "overlay",
+  "engine": "cb",
+  "order": 40,
+  "precision": 4,
+  "description": "三根不同周期的滚动成交量加权均价：窗口内 Σ成交额 / Σ成交量（p1/p2/p3 根，含当前根），叠加主图；常作机构持仓成本与趋势强弱基准。",
+  "params": [
+    { "key": "p1", "label": "VWAP1", "type": "int", "default": 20, "min": 2, "max": 5000, "step": 1 },
+    { "key": "p2", "label": "VWAP2", "type": "int", "default": 60, "min": 2, "max": 5000, "step": 1 },
+    { "key": "p3", "label": "VWAP3", "type": "int", "default": 120, "min": 2, "max": 5000, "step": 1 }
+  ],
+  "figures": [
+    { "key": "vwap1", "title": "VWAP1: ", "type": "line", "color": "#f6c85f" },
+    { "key": "vwap2", "title": "VWAP2: ", "type": "line", "color": "#4fc3f7" },
+    { "key": "vwap3", "title": "VWAP3: ", "type": "line", "color": "#ff8a65" }
+  ],
+  "calc": "vwap.calc.mjs"
+}

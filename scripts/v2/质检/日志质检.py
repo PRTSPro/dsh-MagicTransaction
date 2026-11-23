@@ -566,16 +566,185 @@ def ops_freshness(root: Path) -> list:
                 res.append({"id": "O1", "verdict": "PASS",
                             "notes": ["O1 台账新鲜：源最新 %s，水位滞后 %.1f 小时，观测 %d 个会话"
                                       % (src_txt, lag_h, len(files))]})
+    st = _ops_hook_state()
+    verdict_o2, notes_o2 = judge_ops_hook(st)
+    res.append({"id": "O2", "verdict": verdict_o2, "notes": notes_o2})
+    return res
+
+
+#: O2 的"新鲜"窗口：与 O1 的 WARN 线同口径（3 小时）。
+O2_MAX_AGE_S = 3 * 3600
+#: 插件侧载体（2026-11-19 起 review-ingest 的真正载体；Windows 任务已 Disabled）
+PLUGIN_TASKS_JSON = r"C:\Users/<user>\.dsh\profiles\web\node_modules\@local\dsh-data-daily\tasks.json"
+#: 引擎的**终态**流水（每行一次 run 的终态；路径见 engine.js 头注释 `$DSH_HOME/storages/data-daily/`）
+PLUGIN_RUNS_JSONL = r"C:\Users/<user>\.dsh\storages\data-daily\runs.jsonl"
+
+
+def judge_ops_hook(st: dict, *, now: float = None, max_age_s: float = O2_MAX_AGE_S):
+    r"""O2 判定（**纯函数**，可复算 ⇒ 能变红）：被动采集是不是**真的还在跑**。
+
+    🔴 2026-11-19 修（假绿）：旧实现只问 `schtasks /Query` 的 **rc==0**（= 任务还在不在），
+    不看 Enabled / next_run / last_run。实测：`\A-data review ingest` 自 2026-11-03 起
+    **Disabled + next_run=N/A**、16 天没跑过，而 O2 一直 PASS —— 只有 O1 叫。
+    （DEF：迁移到 DSH 插件时这条链掉了；现在载体 = 插件 `tasks.json` 的 `review-ingest`。）
+
+    判定（任一不满足 ⇒ WARN 并点名是哪条，不合并成一句"在挂着"）：
+      A. 载体存在：插件侧 `review-ingest` 在案 **或** 计划任务已注册；
+      B. 载体**启着**：插件侧 `enabled!=false` **且** Windows 任务非 Disabled；
+      C. 有**下次运行**：插件侧 `nextFireLocal` 非空 **或** `next_run` 不是 N/A；
+      D. 最近一次**真跑过**：插件侧 `runs.jsonl` 最近 success 在 `max_age_s` 内
+         **或** `last_run` 在窗口内。
+    """
+    now = time.time() if now is None else float(now)
+    bad = []
+    if not st.get("plugin_task") and not st.get("registered"):
+        return "WARN", ["O2 被动采集**载体不存在**：插件 `review-ingest` 与计划任务「%s」都不在 ⇒ "
+                        "台账只能手动 ingest：回看.py hook install" % OPS_HOOK]
+    if st.get("plugin_task") and st.get("plugin_enabled") is False:
+        bad.append("插件任务 `review-ingest` 是 enabled=false")
+    if st.get("registered") and st.get("windows_state") == "Disabled" and not st.get("plugin_task"):
+        bad.append("计划任务「%s」状态 Disabled（且没有插件载体接棒）" % OPS_HOOK)
+    if not st.get("next_run") and not (st.get("plugin_task") and st.get("plugin_cron")):
+        bad.append("没有下次运行时间（next_run=N/A 且插件任务无 cron）")
+    last = st.get("last_success_ts")
+    if last is None:
+        bad.append("没有任何成功记录（%s / runs.jsonl 均无 success）"
+                   % ("计划任务" if st.get("registered") else "计划任务未注册"))
+    elif (now - float(last)) > max_age_s:
+        bad.append("最近一次成功在 %.1f 小时前（>%.0f 小时）"
+                   % ((now - float(last)) / 3600.0, max_age_s / 3600.0))
+    if bad:
+        return "WARN", ["O2 被动采集**看着在挂、其实没在跑**：" + "；".join(bad) +
+                        "（载体 = 插件 `review-ingest`；Windows 任务保持 Disabled 是预期）"]
+    return "PASS", ["O2 被动采集在跑：载体=%s，cron/下次 %s，最近成功 %s"
+                    % ("插件 review-ingest" if st.get("plugin_task") else "计划任务「%s」" % OPS_HOOK,
+                       st.get("plugin_cron") or st.get("next_run") or "-",
+                       datetime.fromtimestamp(float(last), LOGMOD.CST).strftime("%m-%d %H:%M"))]
+
+
+def _run_record_name(rec: dict) -> str:
+    """`runs.jsonl` 一行属于哪个任务 —— **字段名是 `task`**（2026-11-19 实测；`taskId`/`id` 只在旧形态/别处出现）。
+
+    单独抽出来是为了让「只认 taskId」这种回退**能被自检直接判红**（回归 c）。
+    """
+    return str(rec.get("task") or rec.get("taskId") or rec.get("id") or "")
+
+
+def _run_record_ok(rec: dict) -> bool:
+    """`runs.jsonl` 的一行是不是「成功」。
+
+    🔴 2026-11-19 实测的真实形状（引擎 `apps/dsh_data_daily`）：
+        `{"runId","task","trigger","startedAt":<epoch ms>,"endedAt":<epoch ms>,
+          "exitCode":0,"signal":null,"timedOut":false,"spawnError":null,"durationMs",…}`
+       —— **任务名字段叫 `task`**（不是 `taskId`），也**可能没有 `status`**。
+       旧实现按 `taskId` + `status=='success'` 判 ⇒ 13:00 review-ingest 真成功却被判成
+       「没有任何成功记录」（O2 假红）。因此这里两种形态都要认：
+         · 有 `status` ⇒ 只认 `success`；
+         · 没有 `status` ⇒ `exitCode == 0` 且未超时、无 spawn 错、无信号。
+    """
+    st = rec.get("status")
+    if st is not None:
+        return str(st) == "success"
+    return (rec.get("exitCode") == 0
+            and not rec.get("timedOut")
+            and not rec.get("spawnError")
+            and rec.get("signal") in (None, "", 0))
+
+
+def _run_record_ts(rec: dict):
+    """取一行的结束/开始时刻（epoch 秒，float）；取不到 ⇒ None（**不抛**）。"""
+    for k in ("endedAt", "finishedAt", "startedAt", "at"):
+        if rec.get(k) is not None:
+            try:
+                return _parse_iso_ts(rec.get(k))
+            except Exception:                                    # noqa: BLE001
+                continue
+    return None
+
+
+def _ops_hook_state() -> dict:
+    """收集 O2 需要的四类事实（**只读**，任何一路取不到就给 None，绝不抛）。"""
+    st = {"registered": False, "windows_state": None, "next_run": None,
+          "last_run": None, "last_success_ts": None,
+          "plugin_task": False, "plugin_enabled": None, "plugin_cron": None}
     try:
         p = subprocess.run(["schtasks", "/Query", "/TN", OPS_HOOK, "/FO", "LIST"],
                            capture_output=True, timeout=30)
-        reg = p.returncode == 0
+        st["registered"] = p.returncode == 0
+        txt = (p.stdout or b"").decode("utf-8", "replace")
+        for ln in txt.splitlines():
+            k, _, v = ln.partition(":")
+            k, v = k.strip(), v.strip()
+            if k in ("Status", "状态"):
+                st["windows_state"] = v
+            elif k in ("Next Run Time", "下次运行时间"):
+                st["next_run"] = None if v.upper().startswith("N/A") else v
+            elif k in ("Last Run Time", "上次运行时间"):
+                st["last_run"] = v
     except Exception:                                                # noqa: BLE001
-        reg = False
-    res.append({"id": "O2", "verdict": "PASS" if reg else "WARN",
-                "notes": (["O2 被动采集计划任务「%s」在挂着（每 30 分钟 ingest）" % OPS_HOOK] if reg
-                          else ["O2 计划任务「%s」未注册 ⇒ 台账只能手动 ingest：回看.py hook install" % OPS_HOOK])})
-    return res
+        pass
+    # 插件侧（真正载体）：tasks.json 里有没有 review-ingest + runs.jsonl 最近一次 success
+    try:
+        doc = json.loads(open(PLUGIN_TASKS_JSON, encoding="utf-8").read())
+        for t in doc.get("tasks") or []:
+            if str(t.get("id")) == "review-ingest":
+                st["plugin_task"] = True
+                st["plugin_enabled"] = t.get("enabled") is not False
+                st["plugin_cron"] = (t.get("schedule") or {}).get("expr") or t.get("cron")  # 引擎由 cron 算下次运行时刻
+                break
+    except Exception:                                                # noqa: BLE001
+        pass
+    try:
+        newest_success = None
+        with open(PLUGIN_RUNS_JSONL, encoding="utf-8") as f:          # 逐行读，只看 review-ingest
+            for ln in f:
+                ln = ln.strip()
+                if not ln or "review-ingest" not in ln:
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except Exception:                                    # noqa: BLE001
+                    continue
+                name = _run_record_name(rec)
+                if name != "review-ingest":
+                    continue
+                if _run_record_ok(rec):
+                    ts = _run_record_ts(rec)
+                    if ts is None:
+                        continue
+                    newest_success = max(newest_success or 0, ts)
+        st["last_success_ts"] = newest_success
+    except Exception:                                                # noqa: BLE001
+        pass
+    if st["last_success_ts"] is None and st.get("last_run"):
+        try:
+            st["last_success_ts"] = _parse_iso_ts(st["last_run"])
+        except Exception:                                            # noqa: BLE001
+            st["last_success_ts"] = None
+    return st
+
+
+def _parse_iso_ts(v) -> float:
+    """把 `2026/11/3 15:57:01` / ISO8601（含 +08:00 / Z）/ **epoch 秒或毫秒** 解成 epoch 秒；解不出就抛。
+
+    🔴 引擎 `runs.jsonl` 的时间是 **epoch 毫秒整数**（2026-11-19 实测 `startedAt:1795064400692`），
+       按 ISO 解会抛 ⇒ 整个"最近成功"判据静默失效（O2 据此误报过）。数值分支必须在这里。
+    """
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        n = float(v)
+        return n / 1000.0 if n > 1e11 else n                      # >1e11 必是毫秒
+    s = str(v).strip()
+    if s.isdigit():                                               # 字符串形态的 epoch
+        n = float(s)
+        return n / 1000.0 if n > 1e11 else n
+    for fmt in ("%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z"):
+        try:
+            return datetime.strptime(s, fmt).timestamp()
+        except Exception:                                    # noqa: BLE001
+            continue
+    s2 = s.replace("Z", "+00:00")
+    return datetime.fromisoformat(s2).timestamp()
 
 
 # ---------------------------------------------------------------- L7 未收尾
@@ -1527,6 +1696,49 @@ def self_test() -> int:
         check("正例 O1 水位跟得上应 PASS", verdict(run_checks(o1root, adopted=[], with_runtime=False), "O1") == "PASS")
         check("O2 计划任务判据不该崩（在挂 PASS / 没挂 WARN）",
               verdict(run_checks(o1root, adopted=[], with_runtime=False), "O2") in ("PASS", "WARN"))
+        # 🔴 O2 假绿回归（2026-11-19）：载体"在"不等于"在跑"。
+        _now = 1_760_000_000.0
+        _ok_st = {"plugin_task": True, "plugin_enabled": True, "plugin_cron": "*/30 * * * *",
+                  "registered": True, "windows_state": "Ready", "next_run": "2026-11-19 13:00:00",
+                  "last_success_ts": _now - 600}
+        check("O2 正例：载体在 + 启着 + 有下次 + 刚跑过 ⇒ PASS", judge_ops_hook(_ok_st, now=_now)[0] == "PASS")
+        _dis = dict(_ok_st, plugin_enabled=False, windows_state="Disabled", next_run=None)
+        check("🔴 O2 负例 1：插件任务 enabled=false 且无下次运行 ⇒ 不许 PASS（16 天没跑却判绿就是这条）",
+              judge_ops_hook(_dis, now=_now)[0] == "WARN"
+              and "enabled=false" in "".join(judge_ops_hook(_dis, now=_now)[1]))
+        _winOnly = {"plugin_task": False, "registered": True, "windows_state": "Disabled",
+                    "next_run": None, "last_success_ts": _now - 600}
+        check("🔴 O2 负例 1b：只有 Windows 任务且 Disabled ⇒ WARN 点名 Disabled",
+              judge_ops_hook(_winOnly, now=_now)[0] == "WARN"
+              and "Disabled" in "".join(judge_ops_hook(_winOnly, now=_now)[1]))
+        _stale = dict(_ok_st, last_success_ts=_now - 16 * 86400)
+        check("🔴 O2 负例 2：最近一次成功在 16 天前 ⇒ WARN 并点名小时数",
+              judge_ops_hook(_stale, now=_now)[0] == "WARN"
+              and "384.0 小时前" in "".join(judge_ops_hook(_stale, now=_now)[1]))
+        _none = {"plugin_task": False, "registered": False}
+        check("O2 负例 3：载体完全不存在 ⇒ WARN 且给 install 指引",
+              judge_ops_hook(_none, now=_now)[0] == "WARN"
+              and "hook install" in "".join(judge_ops_hook(_none, now=_now)[1]))
+        # 🔴 O2 假红回归（2026-11-19 13:00 实测）：runs.jsonl 的真实形状是
+        #    {"task": "review-ingest", "startedAt": <epoch ms>, "exitCode": 0, …}，**没有 status**。
+        #    旧实现按 taskId + status=='success' 判 ⇒ 明明跑成功也报「没有任何成功记录」。
+        _rec_real = {"runId": "mwn2zw37-b5bf2f", "task": "review-ingest", "trigger": "schedule",
+                     "startedAt": 1795064400692, "endedAt": 1795064403693, "exitCode": 0,
+                     "signal": None, "timedOut": False, "spawnError": None, "durationMs": 3001}
+        check("🔴 O2 回归 a：真形状（task + epoch 毫秒 + 无 status）必须认成成功",
+              _run_record_ok(_rec_real) is True
+              and abs((_run_record_ts(_rec_real) or 0) - 1795064403.693) < 1e-3)
+        check("🔴 O2 回归 b：判据吃真记录 ⇒ 最近成功时间必须非空（taskId 版才是 bug 形状）",
+              judge_ops_hook(dict(_ok_st, last_success_ts=_run_record_ts(_rec_real)),
+                             now=1795064404.0)[0] == "PASS")
+        check("🔴 O2 回归 c1：真记录的任务名必须取得到（旧实现只认 taskId ⇒ 恒空 ⇒ 永远匹配不上）",
+              _run_record_name(_rec_real) == "review-ingest")
+        check("🔴 O2 回归 c2：既无 task 也无 exitCode 的假记录 ⇒ 不算成功（防回退）",
+              not _run_record_ok({"taskId": "review-ingest", "status": None, "startedAt": None}))
+        check("🔴 O2 回归 d：exitCode≠0 或超时/spawn 错 ⇒ 不算成功（不许只看 status 缺省）",
+              not _run_record_ok(dict(_rec_real, exitCode=1))
+              and not _run_record_ok(dict(_rec_real, timedOut=True))
+              and not _run_record_ok(dict(_rec_real, spawnError="EPERM")))
         os.environ.pop("ADATA_DSH_SESSIONS", None)
 
         # L8 仪器量程（2026-10-17 新增，缺陷单 DEF-20261017-01）：判据 + CLI 端到端**都要能红**

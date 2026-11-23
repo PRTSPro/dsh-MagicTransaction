@@ -98,7 +98,7 @@ import requests                                                 # noqa: E402
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # `_原始层助手` 与落地脚本同目录
 from lakedb import lake_attach, notify_backup                    # noqa: E402
-from _写后核对 import WriteVerifyError                           # noqa: E402
+from _写后核对 import WriteVerifyError, commit_verified, replace_verified   # noqa: E402
 from _原始层助手 import WriterRegistry                           # noqa: E402
 
 ROOT = Path(r"E:\A-data")
@@ -760,6 +760,66 @@ def _fetch_plate(day: str, plate: str, t_day: float, acc: dict) -> None:
         acc["gaps"].append(f"{plate}#slice_mismatch")
 
 
+def _repass_needed(n_unique: int, n_dropped: int, src_total: int) -> bool:
+    """**纯函数**：单流日是否值得再取一轮（用的是 `judge_status` 的同一个容差）。
+
+    🔴 这不是放宽判据：最终仍由 `judge_status` 按原容差判 ok/partial；本函数只决定
+    "要不要为了取全再花一轮请求"。取不满就照旧 partial。
+    """
+    tol = max(TOL_MIN, int(TOL_RATIO * max(src_total, 0)))
+    return (n_unique + n_dropped) < src_total - tol
+
+
+def _fetch_single_stream(day: str, t_day: float, total0: int) -> tuple:
+    """单流日取数：一轮不够就再取一轮，按 ann_id 求并集（**不放宽完整性门**）。
+
+    现场（2026-11-17 17:00，证据 = 快照里那轮的原始层）：53 页 / 1616 条记录 /
+    唯一 **1513**，源声明 **1586**；重复 id 103 个 = 探针页 30 + **页边界重排 73**，
+    而 73 条唯一项从未被任何一页返回。机制：源侧当天列表在傍晚仍在补录，且大量公告
+    共用同一个 `announcementTime`（00:00:00）⇒ 页码翻页时条目会被新插入/同时间戳重排
+    "挤过"页边界，单轮既重复又漏。次日 03:42 列表稳定后重取 57 页拿到 1702/1702。
+
+    处理：覆盖不足时**再整轮重取并按 `ann_id` 求并集**，最多 `MAX_FETCH_PASSES` 轮；
+    每轮都走 `_fetch_pages`，最终仍交 `judge_status` 的**原容差**判 ok/partial。
+    取不满/预算不够/源仍在变 ⇒ 如实判 partial（fail-closed，绝不把没取到的当取到）。
+    """
+    rows, _st, sizes, dropped, gaps, short_mid = _fetch_pages(day, "", t_day)
+    src_total = max(_st, total0)
+    n_pages = len(sizes)
+    drop_keys = {(d.get("reason"), d.get("code"), d.get("title")) for d in dropped}
+    for _pass in range(2, MAX_FETCH_PASSES + 1):
+        if not _repass_needed(len(rows), len(drop_keys), src_total):
+            break
+        est = max(1, n_pages) * (THROTTLE_PAGE + 2.0)
+        if time.time() - t_day + est > REPASS_BUDGET:
+            log(f"  {day} 覆盖不足但重取预算将尽（已用 {time.time() - t_day:.0f}s，"
+                f"预计再需 {est:.0f}s）⇒ 不再重取，按实际覆盖判")
+            break
+        log(f"  {day} 第 {_pass} 轮重取（源声明 {src_total:,}，已唯一 {len(rows):,}；"
+            f"源侧列表仍在增长/同时间戳重排 ⇒ 按 ann_id 求并集）")
+        rows2, st2, sizes2, dropped2, gaps2, short2 = _fetch_pages(day, "", t_day)
+        before = len(rows)
+        seen = {r["ann_id"] for r in rows}
+        for r in rows2:
+            if r["ann_id"] not in seen:
+                seen.add(r["ann_id"])
+                rows.append(r)
+        for d in dropped2:
+            k = (d.get("reason"), d.get("code"), d.get("title"))
+            if k not in drop_keys:
+                drop_keys.add(k)
+                dropped.append(d)
+        src_total = max(src_total, st2)
+        n_pages = max(n_pages, len(sizes2))
+        # 最终判据用**最后一轮**的页大小/缺页/短页：前一轮的缺页可能已被本轮补齐；
+        # 反过来，本轮真有缺页就照旧判 partial —— 只保守，不放松。
+        sizes, gaps, short_mid = sizes2, gaps2, short2
+        if len(rows) == before:
+            log(f"  {day} 重取未获得新 ann_id ⇒ 提前停止（源侧可能仍在变/已到上限）")
+            break
+    return rows, src_total, n_pages, dropped, sizes, gaps, short_mid
+
+
 def _fetch_day(day: str) -> tuple:
     """拉一整天 → (rows, src_total, n_pages, dropped, page_sizes, gaps, short_mid)。
 
@@ -786,8 +846,8 @@ def _fetch_day(day: str) -> tuple:
     _, total0, _ = fetch_page(day, 1)                    # 先拿"全量声明"当 src_total 的基准
     _raw_mark_probe(day, _probe_at)
     if total0 <= PLATE_SPLIT_MIN:
-        rows, _st, sizes, dropped, gaps, short_mid = _fetch_pages(day, "", t_day)
-        src_total = max(_st, total0)
+        rows, src_total, n_pages, dropped, sizes, gaps, short_mid = _fetch_single_stream(
+            day, t_day, total0)
     else:
         acc = {"rows": [], "sizes": [], "dropped": [], "gaps": [], "short_mid": [], "parts": []}
         for plate in ("sz", "sh", "bj"):
@@ -795,6 +855,7 @@ def _fetch_day(day: str) -> tuple:
         rows, sizes, dropped = acc["rows"], acc["sizes"], acc["dropped"]
         gaps, short_mid = acc["gaps"], acc["short_mid"]
         src_total = total0
+        n_pages = len(sizes)
         log(f"  {day} 声明 {total0:,} 条 > {PLATE_SPLIT_MIN} ⇒ 按 plate 分流"
             f"（{' / '.join(acc['parts'])}）；单查询上限 {SLICE_MAX_ITEMS} 条，"
             f"超限分区已按 子板块→证券分批→时间片 逐级分解，残余缺口由完整性门记录")
@@ -804,7 +865,7 @@ def _fetch_day(day: str) -> tuple:
             continue
         seen.add(r["ann_id"])
         out.append(r)
-    return out, src_total, len(sizes), dropped, sizes, gaps, short_mid
+    return out, src_total, n_pages, dropped, sizes, gaps, short_mid
 
 
 def _fetch_pages(day: str, plate: str, t_day: float, gap_base: int = 0) -> tuple:
@@ -922,6 +983,14 @@ SLICE_TARGET_ITEMS = 2000
 #: 切分递归的深度安全阀（每层 ÷2；6 ⇒ 最多 64 片）。原 4（16 片）在峰值日不够。
 SLICE_MAX_DEPTH = 6
 PLATE_SPLIT_MIN = 2700              # 声明量超过它 ⇒ 按 plate 分流（单查询 100 页/3000 条上限）
+#: 单流日（声明 ≤ PLATE_SPLIT_MIN）**最多取几轮**。源侧当天的列表在傍晚仍在补录，
+#: 且大量公告共用同一个 `announcementTime`（00:00:00）⇒ 页码翻页会同时出现"重复 id"
+#: 和"从未出现的 id"（2026-11-17 17:00：53 页 / 唯一 1513 / 声明 1586 / 重复 103 =
+#: 探针 30 + 页边界重排 73）。再取一轮并按 ann_id 求并集可以补齐；**判据/容差一个字不改**。
+MAX_FETCH_PASSES = 3
+#: 单流日重取的总耗时上限（秒）：8c 步在日更机械里的超时是 2400s，这里留 600s 余量
+#: 给落盘/质检；超过就不再重取，按实际覆盖判 partial（fail-closed）。
+REPASS_BUDGET = 1800
 TOL_RATIO = 0.002                   # 完整性门容差：仅容忍"取数期间源列表抖动"（撤回/更正）
 MIN_BODY_CHARS = 50                 # 正文少于这么多字符 ⇒ 判"无文本层"（扫描件），不记 ok（见 do_markdown）
 TOL_MIN = 2                         # 🔴 2026-10-05 修正：此前把"源声明 > 入库"当成**源侧口径差**并放宽到 1%，
@@ -1005,15 +1074,31 @@ def write_day(con, day: str, rows: list, src_total: int, n_pages: int,
         df = pd.DataFrame(rows)[MASTER_COLS]
         con.register("ann_df", df)
         con.execute("BEGIN")
-        con.execute("DELETE FROM ann_master WHERE ann_date = ?", [day])
-        con.execute(f"INSERT INTO ann_master ({', '.join(MASTER_COLS)}) "
-                    f"SELECT {', '.join(MASTER_COLS)} FROM ann_df")
-        con.execute("COMMIT")
-        con.unregister("ann_df")
-    n_back = con.execute("SELECT COUNT(*) FROM ann_master WHERE ann_date = ?", [day]).fetchone()[0]
-    # 写后读回核对（项目纪律：写库路径不能只信返回值）
-    if rows and n_back != len(rows):
-        raise RuntimeError(f"{day} 写后核对不符：应存 {len(rows)}、实存 {n_back}")
+        try:
+            # 🔴 写后读回（DEF-20261110-92 E-023）：**提交前**就核对 —— `replace_verified` 先
+            #    DELETE、读回必须 0（旧行没删干净即抛），再 INSERT，再读回比对 `expect=len(rows)`；
+            #    任何一步不符 ⇒ 抛 ⇒ 下面 except 回滚（半截状态绝不留在库里）。
+            #    期望口径 = 本轮取数去重后的行数（窗口语义：一个 ann_date 的行整日由本轮重写）。
+            replace_verified(
+                con, "ann_master", where="ann_date = ?", where_params=[day],
+                insert_sql=(f"INSERT INTO ann_master ({', '.join(MASTER_COLS)}) "
+                            f"SELECT {', '.join(MASTER_COLS)} FROM ann_df"),
+                expect=len(rows), label=f"公告日更 ann_master {day}")
+            con.execute("COMMIT")
+        except Exception:
+            with contextlib.suppress(Exception):
+                con.execute("ROLLBACK")
+            raise
+        finally:
+            con.unregister("ann_df")
+        # 提交后再读一次：这是**后到的读者**看到的行数，也是唯一允许写进台账的数；
+        # 它与 `len(rows)`（入参）不符即抛 —— 不许拿入参行数冒充实存（本单的病根）。
+        n_back = commit_verified(con, "ann_master", where="ann_date = ?", where_params=[day],
+                                 expect=len(rows), label=f"公告日更 ann_master 提交后读回 {day}")
+    else:
+        # `rows=[]`（源当日无公告）：**保持原语义** —— 不 DELETE、不校验，只按现存行数记账
+        n_back = con.execute("SELECT COUNT(*) FROM ann_master WHERE ann_date = ?",
+                             [day]).fetchone()[0]
     # 判据一：中间页被截断（比"只看总数"更强的信号）；判据二：头计数容差
     # `short_mid` 由取数层给（它知道分区边界）；缺省时按旧的平铺口径算，兼容旧调用/测试。
     status, note = judge_status(src_total, n_back, dropped, gaps, short_mid, page_sizes,
@@ -1607,6 +1692,57 @@ def _self_test() -> int:
             for k, v in _orig.items():
                 globals()[k] = v
 
+    class _GrowStub:
+        """复刻 2026-11-17 17:00 的源侧形态：**翻页期间列表继续增长**，新公告插到最前，
+        且所有条目共用同一个 `announcementTime`（00:00:00）⇒ 页码翻页会同时产生
+        "跨页重复 id"和"从未出现的 id"。增长在 `grow_calls` 次请求后停止（列表稳定）。
+        """
+
+        def __init__(self, base=400, grow=10, grow_calls=20):
+            self.calls, self.grow, self.grow_calls = 0, grow, grow_calls
+            self.recs, self.n = [], 0
+            self._prepend(base)
+            self.total = len(self.recs)
+
+        def _prepend(self, k):
+            new = []
+            for _ in range(k):
+                self.n += 1
+                new.append({
+                    "announcementId": f"{self.n:08d}",
+                    "secCode": f"{900000 + (self.n % 120):06d}",
+                    "secName": f"增长桩{self.n}",
+                    "announcementTitle": f"增长桩公告 {self.n}",
+                    "announcementTime": 1787875200000,   # 同一时间戳：同时间戳重排的温床
+                    "_grp": "szmb",
+                })
+            self.recs = new + self.recs
+
+        def fetch_page(self, day, page, retries=3, plate=""):
+            self.calls += 1
+            if self.calls <= self.grow_calls:
+                self._prepend(self.grow)
+            self.total = len(self.recs)
+            rows = self.recs
+            total = len(rows)
+            page_rows = rows[(page - 1) * PAGE_SIZE: page * PAGE_SIZE]
+            return [dict(r) for r in page_rows], total, (-(-total // PAGE_SIZE)) if total else 0
+
+    def _run_grow_stub(stub, full=True):
+        globals()["fetch_page"] = stub.fetch_page
+        globals()["_raw_land"] = lambda *a, **k: None
+        globals()["_raw_mark_probe"] = lambda *a, **k: None
+        globals()["_raw_writer"] = lambda day: _NoRaw()
+        try:
+            if full:
+                return _fetch_day("20260828")
+            # 改前对照：与 `_fetch_day` 一样先打首页探针，然后**只跑一轮** `_fetch_pages`
+            stub.fetch_page("20260828", 1)
+            return _fetch_pages("20260828", "", time.time())
+        finally:
+            for k, v in _orig.items():
+                globals()[k] = v
+
     _REAL = {"szmb": 1811, "szcy": 2252, "sh": 2236, "bj": 238}
 
     # ⑤ 正例（子板块轴）：必须把整日 6,537 条**全部**取回，且完整性门判 ok
@@ -1643,6 +1779,29 @@ def _self_test() -> int:
     _bad_stat = judge_status(6337, 3000, [], [], [])[0]
     ck("⑦c 头计数判据：入库 3,000 / 声明 6,337 ⇒ partial；入库 == 声明 ⇒ ok",
        _bad_stat == "partial" and _ok_stat == "ok", f"{_bad_stat} / {_ok_stat}")
+
+    # ⑦d~⑦f 翻页竞态（2026-11-17 现场，2026-11-18 修）：
+    #   源侧列表在翻页期间继续增长（新条目插到最前）+ 大量条目共用 00:00:00
+    #   ⇒ 单轮页码翻页会同时出现跨页重复和漏项（真实现场：53 页 / 唯一 1513 /
+    #   声明 1586 / 重复 103 = 探针 30 + 页边界重排 73）。负例化身：把
+    #   `_fetch_single_stream` 的重取循环删掉 ⇒ ⑦e 立刻 FAIL（回到单轮 1513 形态）。
+    st4 = _GrowStub()
+    single4 = _run_grow_stub(st4, full=False)       # 同一桩源重置后的“改前单轮”对照
+    _single_rows, _single_total = single4[0], single4[1]
+    ck(f"⑦d 翻页期间列表增长 ⇒ **单轮**会漏（唯一 {len(_single_rows)} / 最终 {st4.total}；"
+       f"差 > 容差）", st4.total - len(_single_rows) > 3,
+       f"单轮唯一 {len(_single_rows)} / 源最终 {st4.total} / 单轮声明 {_single_total}")
+
+    st5 = _GrowStub()
+    rows5, src5, np5, dr5, sz5, gp5, sm5 = _run_grow_stub(st5, full=True)
+    stat5, note5 = judge_status(src5, len(rows5), dr5, gp5, sm5, sz5, has_rows=bool(rows5))
+    ck(f"⑦e 同一形态下 `_fetch_day` **重取并集** ⇒ 入库 == 源声明、判 ok"
+       f"（入库 {len(rows5)} / 声明 {src5} / {stat5}）",
+       len(rows5) == st5.total and src5 == st5.total and stat5 == "ok",
+       f"{len(rows5)}/{st5.total}，{stat5}，请求 {st5.calls} 次，页 {np5}")
+    ck("⑦f 重取仍有界：请求数不超过 3 轮（不许把源侧当无限重试）",
+       st5.calls <= MAX_FETCH_PASSES * (st5.total // PAGE_SIZE + 3),
+       f"请求 {st5.calls} 次 / 上限 {MAX_FETCH_PASSES * (st5.total // PAGE_SIZE + 3)}")
 
     bad = [c for c in checks if not c[1]]
     print(f"【公告日更 切分自检】{len(checks)} 项")

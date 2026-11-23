@@ -65,6 +65,8 @@ stats(cache_path) -> {
     # ── 诊断扩展键（2026-10-28 P2.5 加；C9 不依赖，但部署/排障要看）──
     "criterion": str,            # 本次用的判据（"完整 4h 桶 ≥ 60" / "bar 数 ≥ N"）
     "need_bars": int, "bars_min": int, "interval": str, "need_source": str,
+    # 仅传入 symbols 白名单时（DEF-20261116-04）：
+    "symbols_requested": int, "n_symbols_absent": int, "symbols_absent": list[str],
 }
 ```
 
@@ -147,7 +149,7 @@ CACHE_COLUMNS = ("ts_code", "time", "open", "high", "low", "close", "vol", "amou
 PAGE_LIMIT_MAX = 1500                # 币安 klines 单次上限（与 intraday.fetch_bars 同口径）
 KLINE_WEIGHT = 2                     # klines `limit > 100` 的 IP weight（同 intraday 注释口径）
 DEFAULT_SEED_TIME_LIMIT_S = 45.0     # 轮内自愈种子的时间上限（不拖垮本轮 300s 预算）
-DEFAULT_MAGIC_STRATEGY_REL = "apps/strategy/examples/crypto/crypto_magic_r1_b.py"   # CLI seed 缺省读写哪只池子
+DEFAULT_MAGIC_STRATEGY_REL = "apps/strategy/examples/crypto/magic/crypto_magic_r1_b.py"   # CLI seed 缺省读写哪只池子
 CONTRACT_KEYS = ("ok", "symbols", "buckets_4h_median", "buckets_4h_min", "lag_bars", "detail")
 
 try:                                  # GBK 控制台下不炸（项目铁律 14）
@@ -234,6 +236,29 @@ def _need_from(need: dict | None, *, interval: str, bar_ms: int | None,
     if min_bars is not None:                             # 老参数 `min_buckets` 的等价换算由调用方负责
         out["min_bars"] = int(min_bars)
     return out
+
+
+def warmup_with_hold(warmup_bars: int | None, params: dict | None) -> int:
+    """把策略自报的 `live.warmup_bars` 补上**持仓可见余量**，返回实盘应取的最小根数。
+
+    🔴 2026-11-19 实测（AKEUSDT）：策略里的 `rn >= min_bars` 是**窗口相对**判据。窗口只给
+    `min_bars` 根时，最新一根的 rn 才刚等于 min_bars；下一根到来、最老一根被挤掉后，
+    事件 bar 的 rn 就掉到 min_bars 以下 ⇒ 整段 span 从决策表消失 ⇒ 已开仓位被"凭空平掉"
+    （实测 11-18 08:00 开空、11-18 20:00 目标变 0）。窗口多留 `hold_bars + 2` 根后，
+    事件从出生到满 hold 都留在 `rn >= min_bars` 区间内。
+
+    只对声明了 `min_bars` 的策略生效（其它策略的窗口语义由 `warmup_bars` 自己决定）。
+    """
+    base = int(warmup_bars or 0)
+    prm = params or {}
+    try:
+        min_bars = int(prm.get("min_bars") or 0)
+        hold = int(prm.get("hold_bars") or 0)
+    except (TypeError, ValueError):
+        return base
+    if min_bars <= 0:
+        return base
+    return max(base, min_bars + hold + 2)
 
 
 def need_for_live(interval: str = "5m", *, warmup_bars: int | None = None,
@@ -626,12 +651,17 @@ def verify(df: Any, symbols: Sequence[str] | None = None, *,
             "criterion": str(nd["criterion"]), "need_info": nd}
 
 
-def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None) -> dict:
+def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None,
+              symbols: Sequence[str] | None = None) -> dict:
     """统计字典（`merge` 的返回值 / `stats()` 的内核）。无数据 ⇒ 也返回完整形状。
 
     `ok` = 覆盖达标（判据见 `window_need()`）**且** 水位落后 ≤ `MAX_LAG_BARS`。
     `buckets_4h_*` 在**非桶判据**下恒为 0 —— 它字面意思就是"5m 聚合出的完整 4h 桶"，
     4h 原生序列本来就没有这种桶；此时看 `bars_min` / `need_bars` / `criterion`。
+
+    `symbols`（DEF-20261116-04）：**可选白名单**。None = 旧语义（缓存里有什么就判什么）；
+    给了 ⇒ 只判这些标的，且请求里**缺失**的标的会让 `ok=False`（`n_symbols_absent` /
+    `symbols_absent` 留痕），不再被旧缓存残留的标的拖成永久不达标。
     """
     bms = int(need["bar_ms"])
     res: dict[str, Any] = {"ok": False, "symbols": 0, "rows": int(len(df) if df is not None else 0),
@@ -648,8 +678,20 @@ def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None) -> dict:
         tag = read_source(path)
         if tag.get("source"):
             res["source"] = str(tag["source"])
+    # DEF-20261116-04：白名单模式下先把「请求了什么」写进形状，空缓存/坏缓存也能看出
+    # 是"一只都没补到"还是"缓存里根本没有这些标的"。
+    _syms = [str(s) for s in dict.fromkeys(symbols)] if symbols is not None else None
+    if _syms is not None:
+        res["symbols_requested"] = len(_syms)
+        res["n_symbols_absent"] = 0
+        res["symbols_absent"] = []
     if df is None or len(df) == 0:
-        res["detail"] = "缓存为空（无任何 bar）"
+        if _syms is not None:
+            res["n_symbols_absent"] = len(_syms)
+            res["symbols_absent"] = _syms[:10]
+            res["detail"] = f"请求的 {len(_syms)} 只标的都不在缓存里"
+        else:
+            res["detail"] = "缓存为空（无任何 bar）"
         return res
 
     cnt = _coverage(df, need)
@@ -676,10 +718,16 @@ def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None) -> dict:
     short = sorted(str(s) for s in cnt[cnt < need_n].index)
     res["stale_symbols"] = stale[:10]
     res["short_symbols"] = short[:10]
+    if _syms is not None:
+        _present = {str(s) for s in bars.index}
+        _absent = [s for s in _syms if s not in _present]
+        res["n_symbols_absent"] = len(_absent)
+        res["symbols_absent"] = _absent[:10]
 
     ok_b = bool(len(cnt)) and int(cnt.min()) >= need_n
     ok_l = 0 <= int(res["lag_bars"]) <= MAX_LAG_BARS
-    res["ok"] = bool(ok_b and ok_l)
+    ok_a = not (int(res.get("n_symbols_absent") or 0) > 0)
+    res["ok"] = bool(ok_b and ok_l and ok_a)
     bits: list[str] = []
     if not len(cnt):
         bits.append(f"覆盖为空（判据：{res['criterion']}）")
@@ -689,6 +737,9 @@ def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None) -> dict:
     if not ok_l:
         bits.append(f"水位落后 {res['lag_bars']} 根 > {MAX_LAG_BARS}"
                     f"（{len(stale)} 只，如 {stale[:3]}）")
+    if not ok_a:
+        bits.append(f"请求标的缺 {res['n_symbols_absent']} 只"
+                    f"（如 {res['symbols_absent'][:3]}）")
     cover = (f"完整 4h 桶 min {int(cnt.min())}/中位 {res['buckets_4h_median']:g}"
              if need.get("bucket_4h") else
              f"bar 根数 min {int(cnt.min())}/{need_n}（{bms // 1000}s 周期）")
@@ -700,12 +751,17 @@ def _stats_of(df: Any, *, now_ms: int, need: dict, path: Any = None) -> dict:
 def stats(path: Any = None, *, state_dir: Any = None, now_ms: int | None = None,
           min_buckets: int | None = None, interval: str = "5m",
           bar_ms: int | None = None, need: dict | None = None,
-          warmup_bars: int | None = None, bucket_4h: bool | None = None) -> dict:
+          warmup_bars: int | None = None, bucket_4h: bool | None = None,
+          symbols: Sequence[str] | None = None) -> dict:
     """**观测接口**（`selfcheck` C9）—— 形状见模块头 §3，**永不抛**。
 
     `ok` = 当前判据达标 **且** `lag_bars ≤ 2`；坏缓存/缺文件 ⇒ `ok=False` + `detail`。
     返回里**包含**契约 6 键（`CONTRACT_KEYS`）**外加**诊断键（`criterion` / `need_bars` /
     `bars_min` / `interval`）—— 只加不改，C9 只读它需要的那些。
+
+    `symbols`（DEF-20261116-04）：可选白名单。None = 旧语义（判缓存里全部标的）；
+    传了 ⇒ 先按白名单过滤再判，请求里缺失的标的会让 `ok=False`（`symbols_absent` 留痕）。
+    实盘 seed 只补 `spec` 内标的，旧缓存残留的标的必须被排除，否则 `ok` 永远 False。
     """
     nd = _need_from(need, interval=interval, bar_ms=bar_ms, warmup_bars=warmup_bars,
                     bucket_4h=bucket_4h)
@@ -716,20 +772,25 @@ def stats(path: Any = None, *, state_dir: Any = None, now_ms: int | None = None,
                            else nd["criterion"])
     p = Path(path) if path else cache_path(state_dir, nd["interval"])
     now = int(now_ms if now_ms is not None else time.time() * 1000)
+    _syms = [str(s) for s in dict.fromkeys(symbols)] if symbols is not None else None
+    _sym_keys = ({"symbols_requested": len(_syms), "n_symbols_absent": len(_syms),
+                  "symbols_absent": _syms[:10]} if _syms is not None else {})
     try:
         df = load(p, bar_ms=int(nd["bar_ms"]))
     except BarsCacheError as e:
         out = {"ok": False, "symbols": 0, "buckets_4h_median": 0.0, "buckets_4h_min": 0.0,
                "lag_bars": MAX_LAG_BARS + 1, "detail": str(e)[:400]}
         return {**out, "criterion": nd["criterion"], "need_bars": int(nd["min_bars"]),
-                "bars_min": 0, "interval": nd["interval"]}
+                "bars_min": 0, "interval": nd["interval"], **_sym_keys}
     except Exception as e:                               # noqa: BLE001  观测接口不许崩
         out = {"ok": False, "symbols": 0, "buckets_4h_median": 0.0, "buckets_4h_min": 0.0,
                "lag_bars": MAX_LAG_BARS + 1,
                "detail": f"统计失败：{type(e).__name__}: {str(e)[:300]}"}
         return {**out, "criterion": nd["criterion"], "need_bars": int(nd["min_bars"]),
-                "bars_min": 0, "interval": nd["interval"]}
-    return _stats_of(df, now_ms=now, need=nd, path=p)
+                "bars_min": 0, "interval": nd["interval"], **_sym_keys}
+    if _syms is not None:
+        df = df[df["ts_code"].astype(str).isin(_syms)]
+    return _stats_of(df, now_ms=now, need=nd, path=p, symbols=_syms)
 
 
 def read_window(path: Any = None, *, state_dir: Any = None,

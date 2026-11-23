@@ -23,7 +23,9 @@ _KNOWN_FLAGS = ('--json', '--报表', '--dry-run')   # CLI 参数白名单（202
 import os, sys, time, json
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # 同目录（`_写后核对`）
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+from _写后核对 import write_verified                                    # noqa: E402
 
 # 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
 # 旧 financial.duckdb 保留作回滚（ADATA_DB_MODE=legacy 可一键切回）
@@ -222,6 +224,30 @@ def dry_run(as_json: bool = False) -> int:
     return 0
 
 
+def materialize(con, fields) -> int:
+    r"""按注册表**整表重建** `ind_calc`，并做**写后读回**（DEF-20261110-92 E-021）。
+
+    `expect` 口径（唯一可信的独立期望）= `SELECT count(*) FROM v_ind_base`：
+    下面的 `CREATE OR REPLACE TABLE ... AS SELECT <逐字段表达式> FROM v_ind_base` 是
+    **逐行 1:1 投影**（不聚合、不去重、不按条件过滤），所以"写进去的行数"必须**逐行等于**
+    源视图行数。反过来，"先写再数自己"（原写法只 `SELECT COUNT(*) FROM ind_calc` 打日志）
+    没有任何独立性 —— 少写一截也自洽，这正是本单要修的病。
+
+    返回**回读值**（写完那一刻 `ind_calc` 的行数）：调用方的日志与 envelope 一律用它。
+    写入语句被改窄（加了 WHERE/DISTINCT 之类）、批量落库只落了一部分 ⇒ 抛
+    `WriteVerifyError` ⇒ rc≠0，不再"日志照打、账本照绿"。
+    """
+    cols = ",\n       ".join(f"{FIELD_SQL[f]} AS {f}" for f in fields)
+    expect = int(con.execute("SELECT count(*) FROM v_ind_base").fetchone()[0])
+    return write_verified(con, f"""
+        CREATE OR REPLACE TABLE ind_calc AS
+        SELECT code, ts_code, period, report_date,
+       {cols}
+        FROM v_ind_base""",
+                          table="ind_calc", expect=expect,
+                          label="财务指标工厂 ind_calc")
+
+
 def main() -> int:
     import duckdb
     as_json = "--json" in sys.argv
@@ -251,15 +277,10 @@ def main() -> int:
         log(f"注册表中有字段缺 SQL 实现: {missing}")
         emit(False, code="missing_sql", msg=f"注册表中有字段缺 SQL 实现: {missing}")
         return 1
-    cols = ",\n       ".join(f"{FIELD_SQL[f]} AS {f}" for f in reg["field"])
     t0 = time.time()
-    con.execute(f"""
-        CREATE OR REPLACE TABLE ind_calc AS
-        SELECT code, ts_code, period, report_date,
-       {cols}
-        FROM v_ind_base""")
-    n, c = con.execute("SELECT COUNT(*), COUNT(DISTINCT period) FROM ind_calc").fetchone()
-    log(f"ind_calc 物化:{n:,} 行 × {len(reg)} 指标 / {c} 期,{time.time()-t0:.0f}s")
+    n = materialize(con, list(reg["field"]))
+    c = int(con.execute("SELECT COUNT(DISTINCT period) FROM ind_calc").fetchone()[0])
+    log(f"ind_calc 物化并写后读回:{n:,} 行 × {len(reg)} 指标 / {c} 期,{time.time()-t0:.0f}s")
     log(f"质量:精确 {int((reg['tier']=='精确').sum())} 个 / 可用 {int((reg['tier']=='可用').sum())} 个"
         f"(明细见 dic_ind_formula)")
     if "--报表" in sys.argv:

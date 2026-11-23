@@ -103,6 +103,15 @@ OVERSIZE_REGISTRY: dict[tuple[str, str], str] = {
         "全量扫描档（各频率存在性/记账对账/滞后 + day_adj 全表窗口）：4GB OOM，实测 6GB 峰值 4,535MB",
 }
 SKIP_DIRS = {"__pycache__", ".git", "target", "node_modules", "fixtures", ".venv", ".mypy_cache"}
+#: H13 棘轮基线（旁置 JSON，**逐文件计数**）：存量豁免、新增即红、只许减。
+#: 2026-11-18（DEF-20261110-70）：原口径是「--strict-reads 才判红、否则只报」⇒ 262 处存量
+#: 永远不会变绿也永远不会变红（"只报"= 没有牙齿）。现改为**棘轮**：
+#:   · 某文件的 H13 计数 **> 基线** ⇒ 判红（新增/扩张的无界读）
+#:   · 计数 **< 基线** ⇒ 只 WARN「可收紧」，提示 `--dump-h13-baseline` 重铸（只许减）
+#:   · 基线文件缺失/坏 JSON ⇒ 判红（fail-closed：没有基线就无从判"新增"）
+#:   · `--strict-reads` 语义不变（任何一处都红），供"清零冲刺"用
+#: 判据口径本身（`read_parquet(` 后 8 行内无 `WHERE`）**没动**，只把结论从"只报"升级成"棘轮判红"。
+H13_BASELINE_FILE = Path(__file__).with_name("内存守卫基线.json")
 # H79 的**跨文件**补充信息（不改判据口径，只把"事实"标出来）：这些文件自己没写 temp_directory，
 # 但连的是**公共连接工厂**（temp 由被调方设置）⇒ 静态看同文件必然看不见。
 # 判据照旧按「同文件字面量」数（不缩窄、不加豁免），只在读数里区分两类。
@@ -162,7 +171,79 @@ def _docstring_lines(text: str) -> set[int]:
     return out
 
 
-def static_scan(root: Path, max_gb: float = MAX_GB_DEFAULT) -> dict:
+def _h13_counts(rows: list[dict]) -> dict[str, int]:
+    """把 H13 命中行按文件聚成 `{仓内相对路径: 处数}`（棘轮比较的单位）。"""
+    out: dict[str, int] = {}
+    for x in rows:
+        out[x["file"]] = out.get(x["file"], 0) + 1
+    return out
+
+
+def load_h13_baseline(p: "Path | None" = None) -> "dict[str, int] | None":
+    """读 H13 棘轮基线；文件缺失/坏 JSON/结构不对 ⇒ `None`（调用方按 fail-closed 判红）。"""
+    path = Path(p) if p else H13_BASELINE_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    got = data.get("h13_unbounded_reads") if isinstance(data, dict) else None
+    if not isinstance(got, dict):
+        return None
+    out: dict[str, int] = {}
+    for k, v in got.items():
+        if isinstance(v, int) and v > 0:
+            out[str(k)] = int(v)
+    return out
+
+
+def judge_h13(rows: list[dict], baseline: "dict[str, int] | None") -> dict:
+    """H13 棘轮判定（只算，不打印）。
+
+    返回：`n_now` / `n_base` / `counts` / `new_files`（基线里没有的文件）/
+    `excess`（计数超基线）/ `fixed`（计数低于基线或已归零 = 可收紧）/
+    `baseline_missing` / `bad`（新增或基线缺失 ⇒ True）。
+    """
+    counts = _h13_counts(rows)
+    if baseline is None:
+        return {"n_now": len(rows), "n_base": 0, "counts": counts,
+                "new_files": [], "excess": [], "fixed": [], "baseline_missing": True,
+                "bad": True}
+    new_files = [(k, v) for k, v in sorted(counts.items()) if k not in baseline]
+    excess = [(k, v, baseline[k]) for k, v in sorted(counts.items())
+              if k in baseline and v > baseline[k]]
+    fixed = [(k, baseline[k], counts.get(k, 0)) for k in sorted(baseline)
+             if counts.get(k, 0) < baseline[k]]
+    return {"n_now": len(rows), "n_base": sum(baseline.values()), "counts": counts,
+            "new_files": new_files, "excess": excess, "fixed": fixed,
+            "baseline_missing": False, "bad": bool(new_files or excess)}
+
+
+def dump_h13_baseline(rows: list[dict], p: "Path | None" = None) -> "Path":
+    """重铸 H13 棘轮基线（`{仓内相对路径: 处数}`，只写能扫到的键）。
+
+    ⚠️ 重铸 ≠ 批准：打印到 stderr 提示"请在 JSON 的 `_comment` 里补理由/责任人"，
+    并把与旧基线的差值一并打出来，避免"一跑就绿"的静默收敛。
+    """
+    path = Path(p) if p else H13_BASELINE_FILE
+    old = load_h13_baseline(path) or {}
+    counts = _h13_counts(rows)
+    doc = {
+        "_comment": ("H13 棘轮基线（DEF-20261110-70）：逐文件计数；> 基线判红，< 基线只 WARN。"
+                     "重铸命令 `内存守卫.py --dump-h13-baseline`；重铸前请先确认每一处新增都有理由。"),
+        "_generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "h13_unbounded_reads": dict(sorted(counts.items())),
+    }
+    path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    grew = [(k, counts[k], old.get(k, 0)) for k in sorted(counts) if counts[k] > old.get(k, 0)]
+    for k, now, was in grew:
+        print(f"  [重铸] {k}: {was} → {now}（登记前请确认是存量还是新增）", file=sys.stderr)
+    print(f"  [重铸] 写入 {path}：{len(counts)} 个文件 / {sum(counts.values())} 处",
+          file=sys.stderr)
+    return path
+
+
+def static_scan(root: Path, max_gb: float = MAX_GB_DEFAULT,
+                baseline: "dict[str, int] | None" = None) -> dict:
     """扫 `scripts/` + `apps/` 的 `.py`：H12 超限档 / H13 无界读 / H79 缺溢写目录。
 
     纯静态、不连库、不读事实层（毫秒级；可在门禁里跑）。
@@ -212,13 +293,19 @@ def static_scan(root: Path, max_gb: float = MAX_GB_DEFAULT) -> dict:
                     unbounded.append({"file": rel, "line": i + 1, "text": s[:120]})
     return {"root": str(root), "n_files": n_files, "max_gb": max_gb,
             "oversize": oversize, "oversize_registered": registered,
-            "unbounded_reads": unbounded, "no_tempdir": no_tempdir}
+            "unbounded_reads": unbounded, "no_tempdir": no_tempdir,
+            "h13_ratchet": judge_h13(unbounded, baseline)}
 
 
 def static_verdict(r: dict, strict_reads: bool) -> tuple[bool, bool, bool]:
-    """静态结论三件套 `(ok, h12_bad, h13_bad)`（判定正本；`static_report` 与组合模式共用）。"""
+    """静态结论三件套 `(ok, h12_bad, h13_bad)`（判定正本；`static_report` 与组合模式共用）。
+
+    H13 判红的两条路：① `--strict-reads` 且有任何一处（清零冲刺用）；
+    ② **棘轮**：某文件计数超基线 / 基线缺失（2026-11-18 起，DEF-20261110-70）。
+    """
     h12_bad = bool(r["oversize"])
-    h13_bad = strict_reads and bool(r["unbounded_reads"])
+    rat = r.get("h13_ratchet") or {"bad": True}
+    h13_bad = (strict_reads and bool(r["unbounded_reads"])) or bool(rat.get("bad"))
     return (not h12_bad and not h13_bad), h12_bad, h13_bad
 
 
@@ -243,14 +330,44 @@ def print_static(r: dict, strict_reads: bool) -> None:
         print(f"    · {x['file']}" + ("  [工厂]" if x["via_factory"] else ""))
     if len(r["no_tempdir"]) > 8:
         print(f"    … 其余 {len(r['no_tempdir']) - 8} 个见 --json")
-    print(f"  H13 read_parquet 附近无 WHERE：{len(r['unbounded_reads'])} 处"
-          f"（{'判红（--strict-reads）' if strict_reads else '只报，--strict-reads 才判红'}）")
-    if not ok:
-        print("  判定：✗ " + ("H12 有未登记的超限档位" if h12_bad else "H13 无界读（strict）"))
-        print("  处置：① 降到 4GB 级（`SET memory_limit='4GB'`）② 同时配 `temp_directory` 溢写"
-              "③ 确需 >4GB 的写进 `OVERSIZE_REGISTRY` 并注明实测依据")
+    rat = r.get("h13_ratchet") or {}
+    if strict_reads:
+        print(f"  H13 read_parquet 附近无 WHERE：{len(r['unbounded_reads'])} 处"
+              "（判红（--strict-reads））")
+    elif rat.get("baseline_missing"):
+        print(f"  H13 read_parquet 附近无 WHERE：{len(r['unbounded_reads'])} 处"
+              f"，但**棘轮基线读不到**（{H13_BASELINE_FILE.name} 缺失/坏 JSON）⇒ 判红（fail-closed）")
+        print("      处置：`内存守卫.py --dump-h13-baseline` 重铸基线（重铸前先确认没有新增）")
     else:
-        print("  判定：✓ H12 全绿" + ("／H13 全绿" if strict_reads else "（H13 只报）"))
+        print(f"  H13 read_parquet 附近无 WHERE：{rat.get('n_now', len(r['unbounded_reads']))} 处"
+              f" / 棘轮基线 {rat.get('n_base', 0)} 处（存量豁免、新增即红）")
+        for k, v in (rat.get("new_files") or [])[:8]:
+            print(f"      ✗ 新增文件 {k}：{v} 处（基线里没有这个文件）")
+        if len(rat.get("new_files") or []) > 8:
+            print(f"      … 其余 {len(rat['new_files']) - 8} 个见 --json")
+        for k, v, b in (rat.get("excess") or [])[:8]:
+            print(f"      ✗ 超基线 {k}：{v} 处 > 基线 {b} 处")
+        if len(rat.get("excess") or []) > 8:
+            print(f"      … 其余 {len(rat['excess']) - 8} 个见 --json")
+        if rat.get("fixed"):
+            fx = rat["fixed"]
+            print(f"      ○ 可收紧 {len(fx)} 个文件已低于基线（只 WARN）："
+                  + "、".join(f"{k}({now}<{was})" for k, was, now in fx[:4])
+                  + ("…" if len(fx) > 4 else "")
+                  + " ⇒ 修完跑 `--dump-h13-baseline` 重铸")
+    if not ok:
+        if h12_bad:
+            print("  判定：✗ H12 有未登记的超限档位")
+        elif strict_reads:
+            print("  判定：✗ H13 无界读（strict）")
+        else:
+            print("  判定：✗ H13 无界读超出棘轮基线（新增/扩张）")
+        print("  处置：① 降到 4GB 级（`SET memory_limit='4GB'`）② 同时配 `temp_directory` 溢写"
+              "③ 确需 >4GB 的写进 `OVERSIZE_REGISTRY` 并注明实测依据"
+              "④ 无界读加日期/键谓词（走 zonemap）或换成有界聚合")
+    else:
+        tail = "／H13 全绿" if strict_reads else "／H13 棘轮内（只许减）"
+        print("  判定：✓ H12 全绿" + tail)
 
 
 def static_report(r: dict, as_json: bool, strict_reads: bool) -> int:
@@ -261,6 +378,7 @@ def static_report(r: dict, as_json: bool, strict_reads: bool) -> int:
             "h12_oversize": r["oversize"],
             "h12_registered": r["oversize_registered"],
             "h13_unbounded_reads": r["unbounded_reads"],
+            "h13_ratchet": r.get("h13_ratchet") or {},
             "h79_no_tempdir": r["no_tempdir"],
             "strict_reads": strict_reads})
         return 0 if ok else 1
@@ -288,6 +406,7 @@ def combined_report(m: dict, run_ok: bool, why: list[str], r: dict, as_json: boo
                        "h12_oversize": r["oversize"],
                        "h12_registered": r["oversize_registered"],
                        "h13_unbounded_reads": r["unbounded_reads"],
+                       "h13_ratchet": r.get("h13_ratchet") or {},
                        "h79_no_tempdir": r["no_tempdir"],
                        "strict_reads": strict_reads}})
         return 0 if ok else 1
@@ -335,13 +454,20 @@ def judge(m: dict, limit: float, require_gb: float) -> tuple[bool, list[str]]:
     return (not why), why
 
 
-def check_or_die(limit: float = LIMIT_PCT, require_gb: float = 0.0, quiet: bool = False) -> tuple[bool, str]:
+def check_or_die(limit: float = LIMIT_PCT, require_gb: float = 0.0, quiet: bool = False,
+                 stats: dict | None = None) -> tuple[bool, str]:
     """给**编排器/长任务**用的一行式前置自检（单一正本：红线只在本文件定义一次）。
 
     返回 `(ok, 一行摘要)`。调用方决定"超限了要不要中止"（编排器中止并 rc=1；只读动作可只告警）。
     2026-10-14：`日更机械.py` 与 `门禁.py` 第 37 域都走这里，避免 85% 这个数在多处各写一份。
+
+    `stats`（2026-11-19，P2 生产者侧契约）：可选**出参**，传一个 dict 进来就填
+    `{"used_pct": …, "avail_gb": …, "limit": …}` —— 给调用方打机器标记用。
+    ⚠️ 要数就**从这里拿**，别在外面再调一次 `mem()`：两次采样会漂，两套口径必分裂。
     """
     m = mem()
+    if stats is not None:                    # 出参：与下面判据**同一份**采样
+        stats.update(used_pct=m["used_pct"], avail_gb=m["avail_gb"], limit=limit)
     ok, why = judge(m, limit, require_gb)
     msg = (f"内存自检：占用 {m['used_pct']:.1f}% / 红线 {limit:.0f}%"
            f"（可用 {m['avail_gb']:.1f} GB）{' ✓' if ok else ' ✗'}")
@@ -375,6 +501,67 @@ def report(m: dict, ok: bool, why: list[str], as_json: bool, limit: float) -> in
     return 0 if ok else 1
 
 
+def self_test() -> int:
+    """H13 棘轮判定的自检（6 例，含"能红"的负例与"棘轮内不误伤"的正例）。"""
+    import tempfile
+
+    ok_n = 0
+    fails: list[str] = []
+
+    def chk(name: str, cond: bool) -> None:
+        nonlocal ok_n
+        if cond:
+            ok_n += 1
+            print(f"  ✓ {name}")
+        else:
+            fails.append(name)
+            print(f"  ✗ {name}")
+
+    # 夹具：一个无谓词（2 处）+ 一个有谓词（0 处）
+    # ⚠️ 字面量拆成两段拼（`read_" + "parquet(`）：本文件自己也在扫描范围内，
+    #    写成一整串会让 H13 把"自检夹具"记成真实无界读（与 OVERSIZE_REGISTRY 同一手法）。
+    _RP = "read_" + "parquet("
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "scripts").mkdir()
+        (root / "apps").mkdir()
+        (root / "scripts" / "x.py").write_text(
+            "import duckdb\n"
+            f"a = duckdb.sql(\"SELECT * FROM {_RP}'p/*.parquet')\")\n"
+            f"b = duckdb.sql(\"SELECT count(*) FROM {_RP}'p/*.parquet')\")\n",
+            encoding="utf-8")
+        (root / "apps" / "y.py").write_text(
+            "import duckdb\n"
+            f"c = duckdb.sql(\"SELECT * FROM {_RP}'p/*.parquet') WHERE d >= DATE '2026-01-01'\")\n",
+            encoding="utf-8")
+        rows = static_scan(root, baseline={})["unbounded_reads"]
+        chk("① 扫描口径：无谓词 2 处被记、带 WHERE 的不记", len(rows) == 2
+            and {x["file"] for x in rows} == {"scripts/x.py"})
+        r_ok = judge_h13(rows, {"scripts/x.py": 2})
+        chk("② 计数=基线 ⇒ 棘轮内（不判红）", r_ok["bad"] is False and r_ok["n_base"] == 2)
+        r_excess = judge_h13(rows, {"scripts/x.py": 1})
+        chk("③ 同文件计数 > 基线 ⇒ 判红（excess）",
+            r_excess["bad"] is True and r_excess["excess"] == [("scripts/x.py", 2, 1)])
+        r_new = judge_h13(rows, {"scripts/other.py": 5})
+        chk("④ 基线里没有该文件 ⇒ 判红（new_files）",
+            r_new["bad"] is True and r_new["new_files"] == [("scripts/x.py", 2)])
+        r_fix = judge_h13(rows, {"scripts/x.py": 2, "scripts/gone.py": 3})
+        chk("⑤ 计数 < 基线 / 已归零 ⇒ 只记 fixed（不判红）",
+            r_fix["bad"] is False and ("scripts/gone.py", 3, 0) in r_fix["fixed"])
+        r_miss = judge_h13(rows, None)
+        chk("⑥ 基线缺失 ⇒ fail-closed 判红", r_miss["bad"] is True and r_miss["baseline_missing"])
+        # strict 通道不受棘轮影响（清零冲刺用）：棘轮内但 strict ⇒ 红
+        r_scan = static_scan(root, baseline={"scripts/x.py": 2})
+        chk("⑦ --strict-reads 仍任何一处都红（与棘轮并存）",
+            static_verdict(r_scan, False)[0] is True and static_verdict(r_scan, True)[2] is True)
+    real = load_h13_baseline()
+    chk(f"⑧ 真实基线可读（{H13_BASELINE_FILE.name}）", real is not None)
+
+    print(f"[内存守卫] 自检 {ok_n}/{ok_n + len(fails)} PASS"
+          + ("" if not fails else "；失败：" + "；".join(fails)))
+    return 0 if not fails else 1
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="内存守卫（顶层约束：任何操作不得让内存超过 85%）")
     ap.add_argument("--check", action="store_true", help="检查当前占用（超限 rc=1）")
@@ -385,23 +572,38 @@ def main(argv=None) -> int:
     ap.add_argument("--max-gb", type=float, default=MAX_GB_DEFAULT,
                     help=f"H12 上限 GB（缺省 {MAX_GB_DEFAULT:.1f}）")
     ap.add_argument("--strict-reads", action="store_true",
-                    help="H13 无界读也判红（缺省只报）")
+                    help="H13 无界读也判红（任何一处都红；缺省走棘轮：超基线才红）")
+    ap.add_argument("--baseline", default=None,
+                    help=f"H13 棘轮基线 JSON 路径（缺省 {H13_BASELINE_FILE.name}；沙箱/夹具用）")
+    ap.add_argument("--dump-h13-baseline", action="store_true",
+                    help="按当前扫描结果重铸 H13 棘轮基线（只许减；重铸前先确认没有新增）")
+    ap.add_argument("--self-test", action="store_true", help="自检：H13 棘轮判定 6 例")
     ap.add_argument("--limit", type=float, default=LIMIT_PCT, help=f"占用红线百分比（缺省 {LIMIT_PCT:.0f}）")
     ap.add_argument("--require", type=float, default=0.0, metavar="GB", help="额外要求的最小可用内存")
     ap.add_argument("--wait", type=int, default=0, metavar="SEC", help="最多等 N 秒，等降到阈值内")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    want_static = bool(a.static)
+    if a.self_test:
+        return self_test()
+    want_static = bool(a.static or a.dump_h13_baseline)
     want_run = bool(a.check or a.wait)
     if not want_static and not want_run:
-        ap.error("至少给一个动作：--check / --static / --wait")
+        ap.error("至少给一个动作：--check / --static / --wait / --dump-h13-baseline / --self-test")
     root = None
     if want_static:
         root = Path(a.root) if a.root else ROOT
         if not root.is_dir():
             ap.error(f"--root 不是目录：{root}")
+    baseline = load_h13_baseline(Path(a.baseline) if a.baseline else None)
+    if a.dump_h13_baseline:
+        res = static_scan(root, a.max_gb, baseline=baseline)
+        dump_h13_baseline(res["unbounded_reads"], Path(a.baseline) if a.baseline else None)
+        old = len(res.get("h13_ratchet", {}).get("fixed") or [])
+        if old:
+            print(f"  [重铸] {old} 个文件已降到基线以下（本次收紧）", file=sys.stderr)
+        return 0
     if want_static and not want_run:
-        return static_report(static_scan(root, a.max_gb), a.json, a.strict_reads)
+        return static_report(static_scan(root, a.max_gb, baseline=baseline), a.json, a.strict_reads)
 
     # 运行期占用（--wait 时等它降回阈值内）
     deadline = time.time() + max(0, a.wait)
@@ -414,7 +616,8 @@ def main(argv=None) -> int:
     if not want_static:
         return report(m, ok, why, a.json, a.limit)
     # 组合模式（门禁「内存红线」域用）：一次调用同时给占用与写法两条结论，rc 取较差
-    return combined_report(m, ok, why, static_scan(root, a.max_gb), a.json, a.limit, a.strict_reads)
+    return combined_report(m, ok, why, static_scan(root, a.max_gb, baseline=baseline),
+                           a.json, a.limit, a.strict_reads)
 
 
 if __name__ == "__main__":

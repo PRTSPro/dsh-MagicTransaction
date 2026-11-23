@@ -203,7 +203,7 @@ def cmd_status(a) -> int:
                 import hashlib
                 from pathlib import Path as _P
 
-                _local = _P(__file__).resolve().parents[2] / "apps" / "strategy" / "examples"                     / "crypto" / "crypto_magic_r1_b.py"
+                _local = _P(__file__).resolve().parents[2] / "apps" / "strategy" / "examples"                     / "crypto" / "magic" / "crypto_magic_r1_b.py"
                 r["strategy_sha_local"] = (
                     hashlib.sha256(_local.read_bytes()).hexdigest()[:8] if _local.exists() else "")
                 _rj = json.loads(r["preflight"].splitlines()[-1])
@@ -985,7 +985,7 @@ def cmd_deploy_strategy(a) -> int:
             ["docker", "run", "--rm", "--entrypoint", "python",
              "-e", "ADATA_ROOT=/opt/adata",
              "-e", "ADATA_STATE_DIR=/tmp/smoke", "-e",
-             "ADATA_CRYPTO_STRATEGY_FILE=apps/strategy/examples/crypto/crypto_magic_r1_b.py",
+             "ADATA_CRYPTO_STRATEGY_FILE=apps/strategy/examples/crypto/magic/crypto_magic_r1_b.py",
              img, "-m", "live_crypto.active", "engine", "--json"],
             cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace")
         steps.append({"step": "smoke", **_srun(smoke)})

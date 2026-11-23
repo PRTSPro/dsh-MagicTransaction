@@ -59,11 +59,9 @@ _sys_cli.path.insert(0, _os_cli.path.dirname(_os_cli.path.dirname(_os_cli.path.a
 from _cli import guard_argv                                             # noqa: E402
 from lakedb import lake_attach                                          # noqa: E402
 from 路径 import FACT_ROOT                                               # noqa: E402
-
-#: 九张财务事实表（与 `财务数据落地.py::FIELDS` 同源；这里写死是为了**不 import 那个脚本**
-#: —— 它在模块级就 import tushare，凭据已死，import 会连带失败）
-TABLES = ("income", "balancesheet", "cashflow", "forecast", "express",
-          "fina_indicator", "fina_mainbz", "fina_audit", "disclosure_date")
+#: 九张财务事实表清单的**唯一正本**在 `scripts\v2\财务规则.py`（DEF-20261110-40）。
+#: 原先这里与 `财务质检.py` 各写死一份 ⇒ 加表只改一处、另两处静默漏；现在只 import。
+from 财务规则 import TABLES                                             # noqa: E402
 
 
 def view_sql(api: str, fact_root=None) -> str:

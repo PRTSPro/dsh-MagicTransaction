@@ -26,6 +26,9 @@
 刷新页面可从上次那根继续，支持 `1/2/3/空格` 快捷键。
 **v1.3.0（2026-11-16）= 价格相关系数**：新增 `corr/price_corr`（CTI，N 根收盘价与时间序号的 Pearson
 相关，−1..+1），指标库 11 族 / 13 变体；窗口含当前根、前 N−1 根为空，与 ER/VHF 互补。
+**v1.4.0（2026-11-17）= VWAP 成交量加权均价**：新增 `vwap/vwap` —— **一个指标、三根不同周期**
+的滚动 VWAP（参数 `p1/p2/p3`，默认 20/60/120，三条线各自可调）；PV 优先用 `turnover`
+（= 报价币成交额 `quote_volume`），缺失时回退 `(H+L+C)/3×V`；指标库 12 族 / 14 变体、7 个自研 cb 指标。
 
 - 定位：**看行情 + 验证信号**（不做自由画线工具、不做多标的对比、不做多窗口）。
 - 范围：**加密域已通**（`ducklake_crypto_v2.kline`，时间轴 **UTC naive**）；
@@ -46,7 +49,7 @@ apps/dsh_chart_board/                 Host 半（Node ESM，ctx.webServer 路由
   tools/build-vendor-chunk.mjs        第三方 UMD → 包内 chunk（带外壳；可复跑）
   tools/build-indicator-chunk.mjs     **指标库 → ui\\client.indicators.js**（schema/README 覆盖/sourceHash；`--check` 给门禁）
   tools/lib/library-hash.mjs          指标库指纹（Host `/api/indicators` 与构建器共用，只此一份）
-  tools/selftest-indicators-lib.mjs   指标库自检：chunk 可执行 + meta 齐全 + 5 个 cb 指标逐点对拍
+  tools/selftest-indicators-lib.mjs   指标库自检：chunk 可执行 + meta 齐全 + 7 个 cb 指标逐点对拍
   tools/verify-chunk.mjs              chunk/模块加载回归（复刻 dsh-client-modules 语义）
   tools/check-client-plugin-shape.mjs 判据 0a（静态）：每个 dsh.client 包的 factory 返回值必须是 Cordis 插件
   tools/verify-plugin-load.mjs       判据 0b（动态）：按真实 boot graph 逐包 import 一次，形态不符即红
@@ -58,7 +61,7 @@ apps/dsh_chart_board/                 Host 半（Node ESM，ctx.webServer 路由
   tools/selftest-indicators.py        判据 3 下半：独立实现对拍（≤1e-6）
   indicators/                         **指标库源码（按市场分目录；一族一文件夹，变体同放）**
     README.md                         契约：JSON 字段表 / 参数 schema / 新增 4 步 / 为什么构建
-    crypto/README.md                  市场清单（当前 11 族）
+    crypto/README.md                  市场清单（当前 12 族）
     crypto/<family>/README.md         族说明（口径 + 参数语义 + 变体差异）
     crypto/<family>/<id>.json         变体声明（参数范围/默认值/图形/默认边界线）
     crypto/<family>/<id>.calc.mjs     自研算法（仅 engine:"cb"；纯函数、零 import）
@@ -228,6 +231,11 @@ ui/client.indicators.js        {meta:{markets:{crypto:{families:[…]}}}, calc:{
 3. 若是新族，在 `crypto/README.md` 加一行（**构建器同样检查**）；
 4. `node tools/build-indicator-chunk.mjs` → 停用/启用 UI 包（或用页面红条提示的命令重建）。
 
+**搬到币安网页端自定义指标**（把库里的口径贴成币安图表公式）：币安用**自有语法**，不是 Pine Script ——
+函数签名、参数、示例见 `.agents\docs\币安自定义指标语法.md`（取历史是 `prev(x,n)`，求幂是 `**`，没有 `ref()`；
+原文自带 16 处笔误已列在 §14）。换算时先过三条口径坑：`stdev` 是**总体**分母（与本库若用样本口径差 `sqrt(n/(n-1))`）、
+指标值**没有上下界**（别拿 1 当阈值）、窗口不满时前导为 `na`（要连续值用 `nz()` / `fixnan()`）。
+
 ## 图表布局与设置键（v1.2.0 UX，2026-11-14）
 
 - **弹窗**：指标库、回测 run 选择都是**居中遮罩弹窗**（`.cb-mask` + `.cb-modal`），内容用卡片流
@@ -331,7 +339,7 @@ node apps\dsh_chart_board\tools\verify-chunk.mjs
 node apps\dsh_chart_board\tools\selftest-host.mjs
 # 指标库：schema/README 覆盖/chunk 是否过期（--check 不写盘）
 node apps\dsh_chart_board\tools\build-indicator-chunk.mjs --check
-# 指标库自检：chunk 可执行 + meta 齐全 + 5 个自研指标与朴素 oracle 逐点对拍（≤1e-9）
+# 指标库自检：chunk 可执行 + meta 齐全 + 7 个自研指标与朴素 oracle 逐点对拍（≤1e-9）
 node apps\dsh_chart_board\tools\selftest-indicators-lib.mjs
 # 判据 2：bar 与 lake 逐位对拍（先跑 selftest-host 生成 _evidence\bars_dump.json）
 E:\A-data\.venv\Scripts\python.exe apps\dsh_chart_board\tools\selftest-data.py
@@ -353,7 +361,7 @@ Python 工具从**自己文件位置**推仓根，不写盘符字面量（门禁
 它用 headless Chrome 进**真实 3080 仪表台**（token 见「已知限制」最后一条）→ 打开会话 → 「仪表台」→
 「K 线看板」，然后做交互压测（逐根 hover / 滚轮缩放 / 拖动翻页 / 快切 8 个周期 / 切标的 / 改窗口尺寸 /
 容器压到 0 尺寸再恢复 / 分区离开再切回），**并在末尾跑 v1.2.0~v1.2.6 的功能断言**：
-① 指标库弹窗可开（13 张卡片）、加自研 ER 后副图真建出、加 CORR 后 `CB_PRICE_CORR` 挂载并新建副图；② 副图 ⚙ 能开设置、改参数后 `CB_ER.calcParams` 真变（override 不重建）；
+① 指标库弹窗可开（卡片数 ≥10，当前 15 张）、加自研 ER 后副图真建出、加 CORR 后 `CB_PRICE_CORR` 挂载并新建副图；② 副图 ⚙ 能开设置、改参数后 `CB_ER.calcParams` 真变（override 不重建）；
 ③ 边界线加一条 `cbHLine` 出现、删掉消失；④ 成交点能列出回测 run、导入后 `legs>0`、`CB_TRADES` 挂上主图，
 **且 `tradeMarks>0`（数值价）+ `tradeDraw=true`（自绘）**；⑤ 选 run 后自动跳时段；⑥ 一键清除成交点 + 回到最新；
 ⑦ 年度选 2025 ⇒ 日线 365 根、窗口右端 2026-01-01；⑧ 选「全部」⇒ 恢复原周期/根数并回到最新；

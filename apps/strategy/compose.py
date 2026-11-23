@@ -85,9 +85,23 @@ class _Capture:
         return sql
 
 
+def _leg_path(fn: str) -> Path:
+    """腿文件名 → 路径。2026-11-22 起策略库按家族分目录 ⇒ **递归**找（`_retired` 不参与）。
+
+    只拼 `CRYPTO / fn` 会在布局重构后 `FileNotFoundError`（静默把"腿都不在"读成"没腿"）。
+    """
+    hits = [p for p in CRYPTO.rglob(fn) if "_retired" not in p.parts]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        raise SystemExit(f"[compose] 腿文件不存在：{fn}（在 {CRYPTO} 下递归查找）")
+    raise SystemExit(f"[compose] 腿文件名重名：{fn} 命中 {len(hits)} 个 —— "
+                     + "、".join(str(h.relative_to(CRYPTO)) for h in hits))
+
+
 def load_leg(fn: str, param_over: dict | None) -> tuple[str, dict, str]:
     """执行腿文件（与 loader 同款受限方式，但不带引擎），返回 (sql, CONFIG, sha256)。"""
-    path = CRYPTO / fn
+    path = _leg_path(fn)
     raw = path.read_bytes()
     sha = hashlib.sha256(raw).hexdigest()
     ns: dict = {"__builtins__": {"abs": abs, "min": min, "max": max, "len": len, "range": range,
@@ -731,7 +745,7 @@ def _self_test() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=str(CRYPTO / "crypto_magic_r4.py"))
+    ap.add_argument("--out", default=str(CRYPTO / "magic" / "versions" / "crypto_magic_r4.py"))
     ap.add_argument("--vol-target", type=float, default=0.0, help="波动率目标（0=关）：高波动时按 target/vol 缩仓，下限 0.35")
     ap.add_argument("--max-positions", type=int, default=10)
     ap.add_argument("--budget-scale", type=float, default=0.85, help="调度层预算缩放（把峰值名义压到 ≤1.0）")
@@ -763,7 +777,7 @@ def main() -> int:
                          "（腿参数最优值可能随定仓口径变；缺省=用腿文件自己的值）")
     ap.add_argument("--leverage", type=int, default=None,
                     help="统一交易所杠杆（整数旋钮）：名义 = 权益×frac×杠杆")
-    ap.add_argument("--target", default=str(CRYPTO / "crypto_magic_r4.py"))
+    ap.add_argument("--target", default=str(CRYPTO / "magic" / "versions" / "crypto_magic_r4.py"))
     a = ap.parse_args()
 
     if a.self_test:
@@ -829,7 +843,7 @@ def main() -> int:
         import hashlib as _h
         drift = []
         for r in meta["legs"]:
-            f = CRYPTO / r["file"]
+            f = _leg_path(r["file"])
             cur = _h.sha256(f.read_bytes()).hexdigest()[:16] if f.exists() else "（文件缺失）"
             if cur != r["sha256"]:
                 drift.append(f"{r['leg']}={r['file']} 登记 {r['sha256']} → 当前 {cur}")

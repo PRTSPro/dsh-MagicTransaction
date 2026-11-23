@@ -44,10 +44,10 @@ from live_crypto.risk import RiskLimits                              # noqa: E40
 
 PASS = FAIL = 0
 CRYPTO = _REPO / "apps" / "strategy" / "examples" / "crypto"
-PANIC2 = CRYPTO / "crypto_panic_rev_5m_2layer.py"      # 恐慌两腿（本引擎该跑的）
-MAGIC_B = CRYPTO / "crypto_magic_r1_b.py"              # 恐慌 + 布林上轨 + 布林下轨（三腿）
-MAGIC_R2 = CRYPTO / "crypto_magic_r2.py"               # 再加一条 tr 腿
-MAGIC_R3 = CRYPTO / "crypto_magic_r3.py"               # 再加 sh / lb_cap 等
+PANIC2 = CRYPTO / "_retired" / "crypto_panic_rev_5m_2layer.py"      # 恐慌两腿（本引擎该跑的）
+MAGIC_B = CRYPTO / "magic" / "crypto_magic_r1_b.py"              # 恐慌 + 布林上轨 + 布林下轨（三腿）
+MAGIC_R2 = CRYPTO / "magic" / "versions" / "crypto_magic_r2.py"               # 再加一条 tr 腿
+MAGIC_R3 = CRYPTO / "magic" / "crypto_magic_r3.py"               # 再加 sh / lb_cap 等
 
 
 def _check(name: str, cond: bool, detail: str = "") -> None:

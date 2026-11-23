@@ -532,7 +532,7 @@ FIN_LAKE_NOTE = {
 }
 #: 对拍主键（D4 用）：src_gpcw / v_gpcw_core 逐股逐期，账本逐期
 FIN_PK = {"src_gpcw": ("period", "code"), "v_gpcw_core": ("period", "code"),
-          "fin_import_log": ("period",)}
+          "fin_import_log": ("period", "source")}
 #: 对拍时**不比**的列（重建只能给"现在"，同 idx `import_log.imported_at` 先例）
 FIN_EXCLUDED_COLS = {"fin_import_log": ["imported_at"]}
 QUOTE = chr(34)
@@ -677,12 +677,25 @@ def rebuild_fin(out: Path, res: dict, mutate=None, fact_root=None) -> None:
                 md = json.loads(mp.read_bytes().decode("utf-8"))
             except Exception:                                    # noqa: BLE001
                 continue
-            vals.append("('%s','%s','%s','%s',%d,now(),'ok')" % (
-                "gpcw", str(md.get("filename", ""))[:80], str(md.get("period", "")),
-                str(md.get("source_md5", ""))[:40], int(md.get("rows") or 0)))
+            per = str(md.get("period", ""))
+            # **同期多来源**（2026-11-19）：`财务东财补期.py` 合并 TDX + 东财后，事实层 meta 带
+            # `ledger=[{source,filename,md5,rows,status}]`（逐来源的台账凭证）⇒ 逐条复现。
+            # 旧 meta（单来源，只有 filename/source_md5/rows）照旧只出 1 条 `gpcw` 行。
+            led = md.get("ledger")
+            if isinstance(led, list) and led:
+                for e in led:
+                    if not isinstance(e, dict):
+                        continue
+                    vals.append("('%s','%s','%s','%s',%d,now(),'ok')" % (
+                        str(e.get("source") or "gpcw")[:20], str(e.get("filename", ""))[:80],
+                        per, str(e.get("md5", ""))[:40], int(e.get("rows") or 0)))
+            elif md.get("filename") or md.get("source_md5"):
+                vals.append("('%s','%s','%s','%s',%d,now(),'ok')" % (
+                    "gpcw", str(md.get("filename", ""))[:80], per,
+                    str(md.get("source_md5", ""))[:40], int(md.get("rows") or 0)))
         if vals:
             con.execute("INSERT INTO fin_import_log VALUES " + ",".join(vals))
-        res["steps"].append(f"fin_import_log ← 事实层 _meta.json：{len(vals)} 期")
+        res["steps"].append(f"fin_import_log ← 事实层 _meta.json（逐来源 ledger）：{len(vals)} 行")
         con.execute(GW.core_view_ddl(con))
         res["steps"].append("v_gpcw_core ← 生产 DDL 同款视图（字典表为空 ⇒ 只剩 4 个键列）")
 
@@ -728,10 +741,12 @@ def rebuild_fin(out: Path, res: dict, mutate=None, fact_root=None) -> None:
             if t == "fin_import_log":
                 # 账本是**追加式**：每期每跑一次导入写一行（实测 148 期 / 6,172 行，每期 2~72 行，
                 # 含 empty/unavailable 的失败重试）。"跑过几次""何时跑的"取决于当时运维，**不可重建**。
-                # ⇒ 只核**每期最新一次成功导入**的内容（source/filename/period/md5/rows/status）。
+                # ⇒ 只核**每期每来源最新一次成功导入**的内容（source/filename/period/rows/status）。
+                # 2026-11-19：`period` 改为 `period + source` —— 同期多来源（TDX `gpcw` + 东财
+                # `gpcw-em`）时，单按 period 取"最新一条"会把补充来源误当权威来源，正例必红。
                 con.execute("CREATE OR REPLACE TEMP TABLE _fin_ledger AS "
                             "SELECT * EXCLUDE (rn) FROM ("
-                            "  SELECT *, row_number() OVER (PARTITION BY period "
+                            "  SELECT *, row_number() OVER (PARTITION BY period, source "
                             "                             ORDER BY imported_at DESC) AS rn "
                             f"  FROM fin.fin_import_log WHERE status = 'ok' AND period IN {ph}"
                             ") WHERE rn = 1")
@@ -752,19 +767,27 @@ def rebuild_fin(out: Path, res: dict, mutate=None, fact_root=None) -> None:
             d["watermark_rebuild"] = [str(x) for x in wr]
             d["watermark_equal"] = (wl == wr)
             if t == "fin_import_log":
-                # md5 改判**归属**：原始层那份字节的 md5 必须出现在该期的 ok 历史里
+                # md5 改判**归属**：原始层那份字节的 md5 必须出现在**同来源**该期的 ok 历史里
                 # （证明"我们留的字节确实被导入过"），不要求等于最新一次 ok 行。
+                # `md5` 为空的凭证（旧 meta 已被覆盖、来源 hash 不可证）不参与归属判定，
+                # 但它在 `source_md5_verified` 里被显式标 False ⇒ 不是"通过"，见 compare_rule。
                 n_hist = con.execute(
-                    "SELECT COUNT(*) FROM rb.fin_import_log r WHERE EXISTS ("
+                    "SELECT COUNT(*) FROM rb.fin_import_log r WHERE r.md5 <> '' AND EXISTS ("
                     "  SELECT 1 FROM fin.fin_import_log h WHERE h.period = r.period"
+                    "    AND h.source = r.source"
                     "    AND h.md5 = r.md5 AND h.status = 'ok')").fetchone()[0]
+                n_blank = con.execute(
+                    "SELECT COUNT(*) FROM rb.fin_import_log WHERE md5 = ''").fetchone()[0]
                 d["md5_in_history"] = n_hist
-                d["md5_not_in_history"] = int(d["rows_rebuild"]) - n_hist
+                d["md5_blank_provenance"] = n_blank
+                d["md5_not_in_history"] = int(d["rows_rebuild"]) - n_hist - n_blank
                 d["md5_compared"] = False
                 d["compare_rule"] = (
-                    "账本追加式 ⇒ 只比每期最新一次 status='ok' 行的 source/filename/period/rows/status；"
-                    "历史尝试次数与 imported_at 不可重建（不比）。`md5` 不逐值比（同一内容重打包 md5 会变，"
-                    "实测最新行 md5 全≠原始层那份）⇒ 改判归属：原始层字节的 md5 必须在该期 ok 历史里")
+                    "账本追加式 ⇒ 只比**每期每来源**最新一次 status='ok' 行的 "
+                    "source/filename/period/rows/status；历史尝试次数与 imported_at 不可重建（不比）。"
+                    "`md5` 不逐值比（同一内容重打包 md5 会变，实测最新行 md5 全≠原始层那份）"
+                    "⇒ 改判归属：该来源该期的 md5 必须在其 ok 历史里；md5 为空的凭证"
+                    "（事实层 meta 已被合并覆盖、来源侧 hash 不可证）单列 `md5_blank_provenance`")
             if t == "v_gpcw_core" and d.get("cols_only_in_lake"):
                 # 视图的命名科目列来自 `dic_gpcw_item` 里 verified 的条目 —— 那是**人工锚定**的
                 # 标注知识（豁免项：DDL 模块把它列进 NON_REBUILDABLE）。重建侧字典为空 ⇒ 少这些列。
@@ -1125,7 +1148,13 @@ def self_test() -> int:
     两例：① 干净重建 ⇒ 五项判据全过；② 对拍前删掉重建侧 1 行 ⇒ **必须**有判据变 ✗。
     例数动态报（写死数字会在加用例后变成假陈述）。
     """
-    out = ROOT / "工作区" / "_业务层重建自检"
+    # 落点必须是**真临时目录**（2026-11-20 改）：原来写 `工作区\_业务层重建自检`，
+    # 而 `自检覆盖.py::WRITE_BASELINE_WHY` 里那条豁免的理由却写「`out` 由 `mkdtemp()` 派生」
+    # ⇒ 理由与代码不符（豁免理由造假）。改到 mkdtemp 后该豁免已删除，并把"改回 ROOT 必红"
+    # 做成 `自检覆盖.py` 的回归（那一域的 C5 棘轮会当场点名）。
+    import tempfile as _tf                                     # noqa: PLC0415
+
+    out = Path(_tf.mkdtemp(prefix="biz_rebuild_selftest_"))
     chk = ("D1_tables_equal", "D2_rows_equal", "D3_watermark_equal",
            "D4_pk_unique", "D5_no_value_diff", "D6_ledger_md5_in_history")
 
@@ -1213,11 +1242,19 @@ def self_test() -> int:
                       "TO '" + dst.as_posix() + "' (FORMAT PARQUET)")
             n = c.execute("SELECT COUNT(*) FROM fin.src_gpcw WHERE period = '"
                           + per + "'").fetchone()[0]
-            mr = c.execute("SELECT md5 FROM fin.fin_import_log WHERE period = '" + per
-                           + "' AND status = 'ok' ORDER BY imported_at DESC LIMIT 1").fetchone()
+            # 夹具要**忠实复现**在役侧的凭证形态（含 2026-11-19 起同期多来源）：
+            # 逐来源取该期最新一条 ok 台账行，写进 meta 的 `ledger`（正是生产写方的产物）。
+            led = [{"source": str(s), "filename": str(fn or ""), "md5": str(mm or ""),
+                    "rows": int(nn or 0), "status": "ok"}
+                   for s, fn, mm, nn in c.execute(
+                       "SELECT source, filename, md5, rows FROM ("
+                       "  SELECT *, row_number() OVER (PARTITION BY period, source "
+                       "                             ORDER BY imported_at DESC) AS rn "
+                       "  FROM fin.fin_import_log WHERE status = 'ok' AND period = '" + per
+                       + "') WHERE rn = 1 ORDER BY source").fetchall()]
             (root / "gpcw_src" / (per + "_meta.json")).write_text(json.dumps(
-                {"dataset": "gpcw_src", "period": per, "filename": "gpcw" + per + ".zip",
-                 "rows": n, "source_md5": (mr[0] if mr else ""), "rebuildable": True}),
+                {"dataset": "gpcw_src", "period": per, "rows": n, "rebuildable": True,
+                 "sources": {e["source"]: e["rows"] for e in led}, "ledger": led}),
                 encoding="utf-8")
             return per
         finally:
@@ -1266,14 +1303,24 @@ def self_test() -> int:
                   _t / "fact_fin", _t / "rb_fin",
                   lambda cc: cc.execute("UPDATE rb.src_gpcw SET report_date = report_date + 1 "
                                         "WHERE report_date IS NOT NULL"), False, "期 " + _fin_per)
-        # 可证伪：把事实层 meta 里的 md5 换成"没被导入过"的假值 ⇒ 账本归属判据必须判红。
+        # 可证伪：把事实层 meta 里**补充来源**（`gpcw-em`）那条凭证的 md5 换成"没被导入过"的假值
+        # ⇒ 账本归属判据必须判红（证明多来源认得出来、且确实还在核 md5，不是绕过）。
         _bad = _t / "fact_fin_badmd5"
         shutil.copytree(_t / "fact_fin", _bad)
         _mp = _bad / "gpcw_src" / (_fin_per + "_meta.json")
         _mj = json.loads(_mp.read_text(encoding="utf-8"))
-        _mj["source_md5"] = "0" * 32
+        _hit = 0
+        for _e in _mj.get("ledger") or []:
+            if _e.get("source") == "gpcw-em":
+                _e["md5"] = "0" * 32
+                _hit += 1
+        if not _hit:
+            for _e in _mj.get("ledger") or []:
+                _e["md5"] = "0" * 32
+                _hit += 1
+                break
         _mp.write_text(json.dumps(_mj), encoding="utf-8")
-        _run_case("fin 账本 md5 不在该期 ok 历史 ⇒ 必须判红", rebuild_fin,
+        _run_case("fin 补充来源账本 md5 不在该来源 ok 历史 ⇒ 必须判红", rebuild_fin,
                   _bad, _t / "rb_fin_bad", None, False, "期 " + _fin_per)
 
     _fut_day = _mk_fut_fact(_t / "fact_fut")

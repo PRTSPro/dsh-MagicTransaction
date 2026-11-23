@@ -241,9 +241,10 @@ def attach_legacy(con, key: str, alias: str | None = None, ro: bool = True,
     return lake_attach(con, key, alias=alias, ro=ro, use=use, mode="legacy")
 
 
-def lake_root(key: str) -> Path:
-    """新 lake 的目录（catalog 的父目录），回填/运维脚本用。"""
-    return LAKES[key].catalog.parent
+# 2026-11-18 DEF-20261110-31：原 `lake_root(key)` 已删（全仓 0 调用点，实测 .py 侧只剩定义；
+# 7 处同形命中都在 `质检/注册表同构判据.py` 指 Rust 的 `paths::lake_root()`，不是本函数）。
+# 要取某个 lake 的目录（catalog 的父目录）用现成写法：`LAKES[key].catalog.parent`
+# —— 全仓 10+ 处（`财务公告流.py:43`、`指数日线腾讯.py:68`、`实盘数据面.py:85` …）都是这么写的。
 
 
 # ---------------------------------------------------------------- 旧名兼容

@@ -48,7 +48,7 @@ EDGE_DOMAINS = ("ashare", "etf")          # 买卖边沿域
 
 # ────────────── decisions 决策列白名单（DEF-20261026-20，2026-10-26）──────────────
 # 🔴 起因：策略可以在 `signals(ctx)` 的 SQL 里多输出一列（实测
-#   `apps/strategy/examples/crypto/crypto_boll_ub_4h.py` 的 `{sl} AS stop_loss`），
+#   `apps/strategy/examples/crypto/boll/crypto_boll_ub_4h.py` 的 `{sl} AS stop_loss`），
 #   而 **全链路无人读它**（Rust 三引擎 grep 全 0、runner/pipeline 无处理）⇒
 #   "我设了 15% 止损" 实际不存在，**不报错、不告警、产物里还留着该字段**。
 #   决定性证据（出单时实测）：`sl=0.15 / 0.01 / 0.0` 三次回测**逐位相同**。

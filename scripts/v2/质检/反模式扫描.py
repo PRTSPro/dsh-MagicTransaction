@@ -180,8 +180,12 @@ ALLOW: list[dict] = [
      "reason": "自检用 mock 连接 `_mc`（内存库），非产线写路径"},
     # 2026-11-01：同内容 `_c.executemany("INSERT INTO funding VALUES (?,?)")` 现在 **2 处**
     # （L3928 的 C4b 四周期夹具 + L4007 的 8h→4h 切换夹具，都是 c4b 本轮为 DEF-20261029-06 补的用例）。
-    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "ebb64b415cbb", "kind": "executemany", "n": 2,
-     "reason": "自检/夹具用 in-memory 连接 `_c`，非产线写路径（funding 2 列；**2 处同内容**）"},
+    # 2026-11-17 第 3 处（DEF-20261116-01）：`_mk_funding_times()` —— C4b「日中切换日」夹具要显式指定
+    # **逐点的小时**（4h→1h 的 15 点不是均匀网格，`_mk_funding` 的 `24//cnt` 造不出来），仍是
+    # `duckdb.connect()` 内存库 + 每标的 ≤24 行级，非产线写路径；夹具代码与另外两处同文同指纹。
+    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "ebb64b415cbb", "kind": "executemany", "n": 3,
+     "reason": "自检/夹具用 in-memory 连接 `_c`，非产线写路径（funding 2 列；**3 处同内容**："
+               "C4b 四周期夹具 / 8h→4h 夹具 / 2026-11-17 的日中切换显式时刻夹具 `_mk_funding_times`）"},
     {"rel": "scripts/v2/质检/加密质检.py", "sha12": "4ca898c57ba0", "kind": "executemany",
      "reason": "自检/夹具用 in-memory 连接 `_c`，非产线写路径（kline 3 列）"},
     {"rel": "scripts/v2/质检/加密质检.py", "sha12": "dadaf6f0c100", "kind": "executemany",
@@ -218,6 +222,15 @@ ALLOW: list[dict] = [
      "reason": "C14 自检夹具：内存库造 kline(symbol,freq,ts) 造短存场景，非产线写路径"},
     {"rel": "scripts/v2/质检/加密质检.py", "sha12": "8f2761d2d292", "kind": "executemany",
      "reason": "C14 自检夹具：内存库灌 kline（整日全缺用例），非产线写路径"},
+    # 2026-11-19（C20b funding 出处判据的自证夹具，DEF-20261118-08 期间新增）：
+    # `_selftest_c20b_cases()::_mk()` 里的 `c` 是 `duckdb.connect(":memory:")`，
+    # 且每用例只灌 2~102 行级 ⇒ DuckLake 的两个风险（157s 级慢、静默不落库）都不适用。
+    # 为什么不能改批量 `INSERT … SELECT`：夹具要造"某天 100 行 src 置空"这种**逐行不同**的场景，
+    # 用 VALUES 列表最直白；改成 SELECT 反而要把字面量先落临时表，纯增复杂度、不降风险。
+    # `executemany(..., [])` 还会抛 `InvalidInputException`（2026-11-19 实测）⇒ 代码里已有 `if rows:` 守卫。
+    {"rel": "scripts/v2/质检/加密质检.py", "sha12": "3ea9cb9dd780", "kind": "executemany",
+     "reason": "C20b 自证夹具：`_mk()` 用 `duckdb.connect(\":memory:\")` 内存库灌 6 列 funding，"
+               "每用例 ≤102 行；非产线写路径（不碰 DuckLake，也不写任何文件）"},
 ]
 
 

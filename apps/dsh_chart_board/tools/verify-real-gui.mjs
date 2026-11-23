@@ -377,6 +377,31 @@ async function features(cdp, log) {
   out.corrPane = afterCorr !== null && afterCorr.panes.length === basePaneCount + 1 &&
     afterCorr.panes.some((p) => String(p.id).startsWith('cbp_'))
 
+  // ①c VWAP（overlay 型、三线）：能从指标库加入、挂主图、且不新建副图
+  out.reopenPicker3 = await clickText(cdp, '指标库…', 12)
+  out.pickerOpen3 = await waitFor(async () => (await ev(cdp, `!!document.querySelector('[data-cb-picker="open"]')`)), 8000, '指标库弹窗(第三次)').catch(() => false)
+  out.addVwap = out.pickerOpen3 ? await ev(cdp, `(() => {
+    const b = document.querySelector('[data-variant="vwap"]');
+    if (!b) return 'MISS';
+    b.scrollIntoView({ block: 'center' });
+    b.click();
+    return 'OK';
+  })()`) : 'SKIP'
+  const panesBeforeVwap = afterCorr === null ? basePaneCount + 1 : afterCorr.panes.length
+  const afterVwap = await waitFor(async () => {
+    const d = await debugState(cdp)
+    return d !== null && d.instances.some((x) => x.id === 'vwap') ? d : null
+  }, 8000, 'VWAP 实例').catch(() => null)
+  out.vwapMounted = afterVwap !== null && afterVwap.indicators.some((i) => i.name === 'CB_VWAP')
+  out.vwapOverlay = afterVwap !== null && afterVwap.panes.length === panesBeforeVwap
+  // 三条线都要真的算出来（resultKeys = 3），不能只挂一条
+  out.vwapFigures = afterVwap === null ? -1 : (() => {
+    const ind = afterVwap.indicators.find((i) => i.name === 'CB_VWAP')
+    return ind && Array.isArray(ind.resultKeys) ? ind.resultKeys.length : -1
+  })()
+  // 留一张「VWAP 三线已挂主图」的实拍（指标库弹窗已关，图上应能看到金/蓝/橙三条线）
+  await shoot(cdp, path.join(OUT, `${TAG}_vwap.png`)).catch(() => {})
+
   // ② 副图 ⚙：调参必须走 overrideIndicator（不 dispose 重建，缩放不丢）
   out.gearOpen = erIid === null ? 'SKIP' : await ev(cdp, `(() => {
     const b = document.querySelector('[data-cb-gear="${erIid}"]') || [...document.querySelectorAll('.cb-pane-rail button')].find((x) => /ER/i.test(x.innerText || ''));
@@ -732,6 +757,8 @@ try {
         `picker=${f.pickerOpen} cards=${f.pickerCards} mounted=${f.erMounted} pane=${f.erPane} after=${JSON.stringify(f.afterAdd)}`)
       ok(`r${round} 新指标 CORR：能从指标库加入并建出副图`, f.pickerOpen2 === true && f.addCorr === 'OK' && f.corrMounted === true && f.corrPane === true,
         `reopen=${f.reopenPicker} picker2=${f.pickerOpen2} add=${f.addCorr} mounted=${f.corrMounted} pane=${f.corrPane}`)
+      ok(`r${round} 新指标 VWAP（overlay，三线）：能从指标库加入、挂主图、不新建副图且三条线都算出`, f.pickerOpen3 === true && f.addVwap === 'OK' && f.vwapMounted === true && f.vwapOverlay === true && f.vwapFigures === 3,
+        `reopen3=${f.reopenPicker3} picker3=${f.pickerOpen3} add=${f.addVwap} mounted=${f.vwapMounted} overlay=${f.vwapOverlay} lines=${f.vwapFigures}`)
       ok(`r${round} 副图 ⚙：能开设置并调参生效（override 不重建）`, f.drawerPane === true && f.paramApplied === true,
         `gear=${f.gearOpen} drawer=${f.drawerPane} set=${f.paramSet} applied=${f.paramApplied}`)
       ok(`r${round} 参数输入是纯文本框（无 number 滚轮）、边界线支持三位小数`,

@@ -1,0 +1,176 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_bear_rally_fade_4h_d1_2x",
+    "status": "retired",
+    "date": "2026-11-17",
+    "code_sha256": "5d7f5820ba2f91d99e605752ab93e199229c5c2baf8cb5dcbfe708403124b170",
+    "note": "熊市反弹做空族的 2x 定档变体，在父骨架（crypto_bear_rally_fade_4h）之上加「市场广度闸」与更短持有/更高止盈；来源 = 工作区/crypto_bear_rally_fade_迭代4_参数标定_20261105/crypto_bear_rally_fade_4h_d1_cal.py 的 2x 档。1x 基准仍是 crypto_bear_rally_fade_4h（hold 120 / tp 0.09）。 [2026-11-22 策略 review 归档] 详见 `_retired/crypto_bear_rally_fade_4h_d1_2x.ARCHIVE.md`"
+  },
+  "logic": "同一事件逻辑——熊市急涨反弹是杠杆多头回补而非新趋势，做空赚反弹衰竭与二次清算——但用「广度」把机会集从「单币急涨」收紧到「全市场普遍处于均线下方时的急涨反抽」。机制上：当池内多数标的都在 300 根 4h 均线下方（bear_breadth ≥0.55）时，反弹更可能是个别币的挤空而非行情级别反转，做空的胜率更高；配合更短的持有窗（40 根）与更高的止盈（12%），把单笔做成「快进快出、赚反弹的第一段回落」。代价是 2x 杠杆把单笔波动放大一倍，2024 这种震荡年夏普只有 0.665（不过 1.00 线）。失效环境：熊市结束/单边强上行（广度闸会把信号全关或反向选错），以及反弹直接演变为趋势反转。",
+  "entry": [
+    "反弹事件：`ret5 = close / lag(close, rally_win) - 1 >= rally_ret` —— 默认 `rally_win=30`（5 日）、`rally_ret=0.15`",
+    "趋势过滤：`close < ma_t`，`ma_t = avg(close) ROWS trend_ma-1 PRECEDING..CURRENT` —— 默认 `trend_ma=300`（50 日线）",
+    "🔴 市场广度闸（本变体特有）：先算 `mkt.bear_breadth = avg(CASE WHEN ma_t IS NOT NULL AND close < ma_t THEN 1.0 ELSE 0.0 END) GROUP BY time`（同一时刻处于 300 根均线下方的标的比例），再 `JOIN mkt ON m.time = g.time WHERE g.trig = 1 AND m.bear_breadth >= breadth_min` —— 默认 `breadth_min=0.55`",
+    "流动性过滤：`qv20 = avg(amount) ROWS qv_win-1 PRECEDING..CURRENT * bars_per_day >= min_qv` —— 默认 `qv_win=120`、`bars_per_day=6.0`、`min_qv=1e8`",
+    "上市年龄过滤：`rn >= min_bars` —— 默认 `min_bars=2400`（400 日）；⚠️ 行号是装载窗口相对量（DEF-20261103-20）",
+    "每日并发限额：`day_rank <= max_per_day`（默认 0=不限）",
+    "入场价 = 事件次根 `rn+1` 的 `open`；开空 `signal=-1`，仅 `time >= trade_start`（默认 `2022-02-01`）；`prio = -ev_ret5`；并发由 `max_positions`（默认 10）限制",
+    "标的集：回测 `crypto:ALL` − `exclude_symbols`；实盘走 `CONFIG[\"live\"].symbols` 44 只快照（同骨架变体不继承父文件的 live 块，必须自带）"
+  ],
+  "exit": [
+    "止盈：`tp > 0 AND close <= entry_px * (1 - tp)` —— 默认 `tp=0.12`（2x 档更短持有 + 更高止盈，与 1x 的 0.09/120 根成对）",
+    "止损（价格档）：`sl_atr <= 0 AND sl > 0 AND close >= entry_px * (1 + sl)` —— 默认 `sl=0.20`",
+    "止损（ATR 档）：`sl_atr > 0 AND close >= entry_px * (1 + sl_atr * entry_atr)` —— 默认 `sl_atr=0.0`（关）",
+    "时间兜底：单段 `rn ∈ [ev_rn+1, ev_rn + hold_bars]` —— 默认 `hold_bars=40`（40 根 4h ≈ 6.7 天）；实测 2x 回合分布（382 笔）：≤40 根 45.5%、41 根 6.5%、42–60 根 35.3%、61–120 根 10.7%、>120 根 1.8%，中位 41、均值 52.2、最长 1701",
+    "🔴 声明边界（DEF-20261103-19，与父文件同源）：出场只在单段 span 内成立；连续触发时止损线被抬高（永不触发）、`signal` 恒 −1（0 条出场边沿）、`end_rn` 重置使时间兜底失效 ⇒ 实际持仓可远超 40 根，**单笔最坏亏损不可上界**；2x 下这一点更要紧（单笔亏损占保证金比例翻倍）",
+    "`exit_semantics` / `exit_semantics_ref` / `exit_semantics_text` 三参数即为此声明（引擎不消费）"
+  ],
+  "params": {
+    "rally_win": {
+      "type": "int",
+      "default": 30,
+      "desc": "反弹窗口（根数；4h ⇒ 5 日）。与 `bars_per_day` 成对换算；调小把噪声当事件"
+    },
+    "rally_ret": {
+      "type": "float",
+      "default": 0.15,
+      "desc": "反弹幅度门槛（窗口内涨幅）。0.15 = 5 日涨 15%；调低事件变多质量降、调高样本骤减"
+    },
+    "trend_ma": {
+      "type": "int",
+      "default": 300,
+      "desc": "中期均线长度（根数；4h ⇒ 50 日线）。同时是广度闸的分母口径（`bear_breadth` 用同一条 ma_t 判定），改它会同时改事件过滤与广度读数"
+    },
+    "hold_bars": {
+      "type": "int",
+      "default": 40,
+      "desc": "单段持有上限（根数；40 根 4h ≈ 6.7 天）。2x 档比 1x 基准（120）短得多：快进快出降低 2x 下的持仓期风险；⚠️ 单段上限不是持仓上限（DEF-20261103-19）"
+    },
+    "tp": {
+      "type": "float",
+      "default": 0.12,
+      "desc": "止盈幅度。2x 档 12%（配 40 根短持有）：短窗里要求更大的单笔回落；调高提高回吐风险、调低会与短持有窗抢着平仓"
+    },
+    "sl": {
+      "type": "float",
+      "default": 0.2,
+      "desc": "止损幅度（价格档）。20% 与 1x 基准一致；2x 下同等价格波动对应双倍权益损失，且收盘触发挡不住跳空"
+    },
+    "breadth_min": {
+      "type": "float",
+      "default": 0.55,
+      "desc": "市场广度闸阈值（同一时刻处于 300 根均线下方标的的比例，0~1）。0.55 = 半数以上标的在 50 日线下才允许做空；调高更「只在真熊市做」（样本骤减）、调低接近关闭闸门（回到父骨架机会集）；实盘只按 42 只（testnet 可交易）聚合，与回测全池读数有差异"
+    },
+    "min_qv": {
+      "type": "float",
+      "default": 100000000.0,
+      "desc": "流动性门槛（20 日均额，USDT；`qv_win × bars_per_day` 折算）。调低引入薄盘标的、调高事件减少；默认 1 亿 U"
+    },
+    "min_bars": {
+      "type": "int",
+      "default": 2400,
+      "desc": "上市年龄门槛（行号；2400 根 4h = 400 日）。⚠️ 装载窗口相对量 ⇒ 组合侧需钉 `bars_start`（DEF-20261103-20）"
+    },
+    "frac": {
+      "type": "float",
+      "default": 0.1,
+      "desc": "单笔名义仓位（占可用权益比例，引擎再乘 leverage ⇒ 本档实际单笔名义 20%）。2x 档配 10% 意味着单笔即吃 20% 名义；调大直接抬高强平概率，且回撤近似线性放大"
+    },
+    "lev": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "基础杠杆（交易所整数倍）。本变体定档 2x（与 1x 基准的区别之一）；⚠️ 与实盘风控档的接口：10 只满配时目标总敞口 = `frac 0.10 × lev 2.0` 聚合 2.0 —— `apps/live_crypto/risk.py` 的**保守档**（`RiskLimits()` 缺省：`max_gross_ratio=1.0` + `gross_cap_enforced=True:114`）会以 `GROSS_EXCEEDED` 拒（`risk.py:741`），而**在役 intraday 档**（`intraday_testnet():187`：`max_gross_ratio=10.0` 但 `gross_cap_enforced=False`，且 testnet-only）不拦 ⇒ 本档能否满配取决于跑哪个档，不是恒定被拒"
+    },
+    "max_positions": {
+      "type": "int",
+      "default": 10,
+      "desc": "最大并发持仓数（pipeline 读 params、CLI `--max-positions` 覆盖）。与 `frac × lev` 相乘决定目标总敞口（10 × 0.10 × 2 = 2.0）"
+    },
+    "sl_atr": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "ATR 止损档倍数（>0 接管 `sl`，止损宽度随波动自适应）。默认 0 关闭"
+    },
+    "lev_hi": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "高流动性标的杠杆档（配合 `lev_hi_qv`；>1.0 生效）。本变体基础就是 2x，故该档与 `lev` 相同、实际不产生额外分档效果；保留以与父骨架参数面一致"
+    },
+    "lev_hi_qv": {
+      "type": "float",
+      "default": 200000000.0,
+      "desc": "杠杆分档阈值（20 日均额，USDT）。2 亿是单点最优、非单调；本变体因 `lev_hi==lev` 暂不影响执行，改 `lev` 时才会体现"
+    },
+    "vol_scale": {
+      "type": "int",
+      "default": 0,
+      "desc": "波动率缩放开关（0=关）。开启后 `frac *= clip(atr_base/atr20, vol_clip, vol_cap)`；2x 下开启可作减仓保险，但收益贡献未定档"
+    },
+    "vol_clip": {
+      "type": "float",
+      "default": 0.6,
+      "desc": "波动缩放下限（`greatest(atr_base/atr20, vol_clip)`），仅 `vol_scale=1` 生效"
+    },
+    "max_per_day": {
+      "type": "int",
+      "default": 0,
+      "desc": "每日最多开仓数（0=不限）。抑制同日多币同时反抽的集中开仓；与广度闸功能部分重叠（广度闸管「什么时候」，它管「一天几只」）"
+    },
+    "qv_win": {
+      "type": "int",
+      "default": 120,
+      "desc": "流动性均值窗口（根数；120 根 4h = 20 日）。影响 `qv20` 与 `lev_hi` 分档判定"
+    },
+    "atr_base_win": {
+      "type": "int",
+      "default": 720,
+      "desc": "ATR 基准窗口（根数；720 根 4h = 120 日），仅服务 `vol_scale`"
+    },
+    "bars_per_day": {
+      "type": "float",
+      "default": 6.0,
+      "desc": "每日 bar 数换算乘数（4h ⇒ 6.0）。换频率必须同步改，否则流动性门槛差 6 倍"
+    },
+    "trade_start": {
+      "type": "str",
+      "default": "2022-02-01",
+      "desc": "信号生效起始日（TIMESTAMP）。之前的事件不发信号；改它改首段样本"
+    },
+    "exit_semantics": {
+      "type": "str",
+      "default": "span_union",
+      "desc": "出场语义标签（声明用，引擎不消费）：`span_union` = 连续触发时各段 span 并集、signal 恒 −1"
+    },
+    "exit_semantics_ref": {
+      "type": "str",
+      "default": "DEF-20261103-19",
+      "desc": "语义对应缺陷单号（声明用）。回归 `apps/strategy/tests/test_bear_rally_fade_consecutive.py` 机械核对头注释一致性"
+    },
+    "exit_semantics_text": {
+      "type": "str",
+      "default": "hold_bars 是单段持有上限，不是持仓上限；连续触发时各段 span 取并集（signal 恒 -1）⇒ 实际持仓可能远更久、单笔最坏亏损不可上界",
+      "desc": "语义文案（声明用，监控读取，不含业务计算）；与腿文件头注释必须一致"
+    }
+  },
+  "data": [
+    "行情：`bars: \"crypto:4h\"`（`ducklake_crypto_v2.kline` 聚合 4h，UTC naive），`bars_warmup_bars: 60`；组合侧需钉 `bars_start`（校准常量 `--bars-start 20230920`）才能让 `rn>=2400` 年龄门槛与窗口无关（DEF-20261103-20）",
+    "广度闸的数据需求：同一时刻全池的 `close` 与 300 根 4h 均线 ⇒ 实际依赖「池内所有标的同一时间轴对齐」，池内缺失标的不计入分母（`ma_t IS NOT NULL` 才参与）",
+    "标的集：回测 `crypto:ALL` − `exclude_symbols`；实盘 `CONFIG[\"live\"].symbols` 44 只快照（广度闸实盘只按 42 只 testnet 可交易标的聚合，与回测全池口径有已知偏差）",
+    "资金费：`funding: \"live\"` 真实资金费入账（2x ⇒ 资金费按名义额同比放大）",
+    "窗口：`period: [\"20220101\", \"20261030\"]`；`REQUIRES: {fields: [], warmup_bars: 320}`",
+    "实盘映射缺口：`crypto:ALL` 无实盘等价符号集（须靠 `CONFIG.live.symbols` 的 44 只快照，且变体不继承父文件 live 块）；2x 满配目标总敞口 2.0 在**保守档**（`max_gross_ratio=1.0` + 闸生效）下会被 `GROSS_EXCEEDED` 拒、在役 intraday 档（闸已显式关闭、testnet-only）不拦"
+  ],
+  "risk": {
+    "止损": "价格档 20%（收盘触发 ⇒ 跳空无效；连续触发段止损线抬高而永不触发，DEF-20261103-19）",
+    "杠杆": "`lev=2.0`（2x 定档）。🔴 单笔最坏亏损不可上界（DEF-20261103-19），2x 只是把同一敞口路径放大一倍。实盘档位接口：保守档 `max_gross_ratio=1.0`/`max_leverage=2.0`（`risk.py:110/:135`，闸生效 :114）⇒ 满配 2.0 被 `GROSS_EXCEEDED` 拒；在役 intraday 档 `max_gross_ratio=10.0`/`gross_cap_enforced=False`/`max_leverage=5.0`（`risk.py:187-192`，testnet-only）⇒ 不拦",
+    "资金费": "`funding: \"live\"`；2x 名义 ⇒ 资金费放大一倍",
+    "回撤": "分年：2024 +22.69%/夏普 0.665/MDD 37.64%（夏普不过线）；2025 +298.12%/2.312/18.52%；2026 +90.29%/2.815/9.24%"
+  },
+  "monitor": {
+    "预期持有": "40 根 4h（≈6.7 天）为设计值；实测中位 41 根、均值 52.2、最长 1701 根（连续触发段）",
+    "预期成交": "382 笔（2x 档实测回合分布）；单笔名义 = frac × lev = 20% 权益",
+    "关键告警": "① 同一标的 `signal` 连续恒 −1 ⇒ DEF-20261103-19（2x 下杀伤翻倍）；② 广度闸实盘只按 42 只（testnet 可交易）聚合 ⇒ 与回测全池读数不可直接对照；③ 敞口闸与档位：保守档（`max_gross_ratio=1.0` 且闸生效）会在 20% 名义/笔的第 5 笔触及 `GROSS_EXCEEDED`；在役 intraday 档闸已显式关闭（`gross_cap_enforced=False`）⇒ 不拦也就等于**没有 gross 兜底**，须靠 frac/lev 自律；④ 2024 年夏普 0.665 不过线，属已知"
+  },
+  "notes": "2x 定档（2026-11-17 正式注册）三段读数：2024 +22.69%/夏普 0.665/MDD 37.64%、2025 +298.12%/2.312/18.52%、2026 +90.29%/2.815/9.24%。回合分布（382）：≤40 根 45.5%、41 根 6.5%、42–60 根 35.3%、61–120 根 10.7%、>120 根 1.8%。⚠️ 实盘档位接口：目标总敞口 2.0 在保守档（cap 1.0 且闸生效）被 `GROSS_EXCEEDED` 拒、在役 intraday 档（cap 10 但 `gross_cap_enforced=False`，testnet-only）不拦；广度闸实盘按 42 只聚合；回测 `crypto:ALL` 无实盘等价集。"
+}

@@ -115,15 +115,76 @@ def _warn_prod_window() -> None:
                   f"{h1:02d}:{m1:02d}~{h2:02d}:{m2:02d}（不阻断）")
 
 
-def _call_agent(prompt: str, run: Path, r: int, model: str) -> tuple[int, float, Path, Path]:
+def _kill_tree(pid: int | None) -> None:
+    """尽力杀掉进程树（含 opencode 派生的孙进程），避免超时/失败留孤儿。
+
+    🔴 2026-11-23 缺陷（对齐横截面 native_driver.py:109）：单轮超时/失败必须
+    清理子进程树，否则 opencode 派生进程变孤儿继续抢免费后端。
+    """
+    if not pid:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        except Exception:                               # noqa: BLE001
+            pass
+    else:
+        import signal as _signal
+        try:
+            os.killpg(pid, _signal.SIGKILL)
+        except Exception:                               # noqa: BLE001
+            pass
+
+
+def _call_agent(prompt: str, run: Path, r: int, model: str,
+                timeout: int = 1200) -> dict:
+    """跑一轮 agent。单轮超时/失败不抛出，返回结构化状态供主循环跳过容错。
+
+    🔴 2026-11-23 缺陷修复（对齐横截面 native_driver.py:127 缺陷3）：
+    原先 subprocess.run(timeout=1200) 抛 TimeoutExpired 未捕获，一次 R1 超时
+    即整批 rc=1、driver_log 只有 `--- ROUND 1 start ---`、R2~R5 零产出
+    （2026-11-23 时序 5 轮真跑实测踩到）。现在失败只标记本轮、继续下一轮。
+    """
     events = run / "events"
     events.mkdir(exist_ok=True)
     out, err = events / f"r{r}_stdout.jsonl", events / f"r{r}_stderr.txt"
     t0 = time.time()
+    status, error, rc, proc = "completed", None, -1, None
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
     with out.open("wb") as fo, err.open("wb") as fe:
-        p = subprocess.run([OPENCODE, "run", "-m", model, "--format", "json", prompt],
-                           cwd=run, stdout=fo, stderr=fe, timeout=1200)
-    return p.returncode, time.time() - t0, out, err
+        try:
+            proc = subprocess.Popen([OPENCODE, "run", "-m", model, "--format", "json", prompt],
+                                    cwd=run, stdout=fo, stderr=fe, creationflags=flags)
+            rc = proc.wait(timeout=timeout)
+            if rc != 0:
+                status, error = "failed", f"agent rc={rc}"
+        except subprocess.TimeoutExpired:
+            status, error, rc = "timeout", f"agent timeout after {timeout}s", 124
+            _kill_tree(proc.pid if proc else None)
+            if proc is not None:
+                try:
+                    proc.wait(timeout=10)
+                except Exception:                       # noqa: BLE001
+                    pass
+        except Exception as e:                          # noqa: BLE001
+            status, error = "error", f"{type(e).__name__}: {e}"
+            _kill_tree(proc.pid if proc else None)
+    return {"status": status, "exit_code": rc, "elapsed": time.time() - t0,
+            "out": out, "err": err, "error": error,
+            "pid": proc.pid if proc else None}
+
+
+def _round_outcome(info: dict, factor_file: Path) -> tuple[bool, str]:
+    """单轮是否产出合法因子（纯函数，供主循环跳过 + self-test 变红回归）。
+
+    🔴 超时/失败轮必须被识别为 not ok ⇒ 主循环跳过它继续下一轮，绝不毁整批。
+    """
+    if info["status"] != "completed":
+        return False, info.get("error") or f"status={info['status']}"
+    if not factor_file.exists():
+        return False, f"no {factor_file.name} produced"
+    return True, ""
 
 
 def _summarize_events(path: Path) -> dict:
@@ -257,6 +318,35 @@ def _self_test(panel_path: Path) -> int:
     print(f"  {'PASS' if c5 else 'FAIL'}  缺陷9 key 校验：横截面 METRICS 被拒 / TS_* 通过")
     ok &= c5
 
+    # 🔴 超时容错回归（2026-11-23）：_call_agent 必须捕获 TimeoutExpired 不抛出，
+    #    _round_outcome 必须把 timeout 判为不可产出 ⇒ 主循环跳过、不毁整批。
+    # 用 monkeypatch 让 Popen().wait() 抛 TimeoutExpired，验 _call_agent 返回 timeout 状态。
+    def _fake_timeout(*_a, **_kw):
+        raise subprocess.TimeoutExpired(cmd="opencode", timeout=1)
+    with _mock.patch.object(subprocess, "Popen") as _pop:
+        _pop.return_value.wait.side_effect = _fake_timeout
+        _pop.return_value.pid = 12345
+        with _mock.patch.object(sys.modules[__name__], "_kill_tree"):
+            info = _call_agent("prompt", HERE, 99, "fake-model", timeout=1)
+        c6 = (info["status"] == "timeout" and info["exit_code"] == 124)
+    print(f"  {'PASS' if c6 else 'FAIL'}  超时容错·_call_agent 捕获 TimeoutExpired 不抛栈 "
+          f"（status={info['status']}）")
+    ok &= c6
+
+    # _round_outcome 对 timeout / 失败 / 缺因子 判 False，对 completed+有因子判 True（能变红）
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        _ff = Path(_td) / "factor_r1.py"
+        c7 = (
+            not _round_outcome({"status": "timeout", "error": "agent timeout"}, _ff)[0]
+            and not _round_outcome({"status": "failed", "error": "rc=1"}, _ff)[0]
+            and not _round_outcome({"status": "completed"}, _ff)[0]
+        )
+        _ff.write_text("# fake factor\n", encoding="utf-8")
+        c7 = c7 and _round_outcome({"status": "completed"}, _ff)[0]
+    print(f"  {'PASS' if c7 else 'FAIL'}  超时容错·_round_outcome 失败轮判跳过/成功轮判产出")
+    ok &= c7
+
     print(f"SELFTEST: {'ALL PASS' if ok else 'FAILED'}")
     return 0 if ok else 1
 
@@ -267,6 +357,8 @@ def main(argv=None) -> int:
     ap.add_argument("--panel", required=True, help="全窗口面板 parquet（dev+held-out）")
     ap.add_argument("--ignore-memory", action="store_true")
     ap.add_argument("--model", default=MODEL)
+    ap.add_argument("--timeout", type=int, default=1200,
+                    help="单轮 agent 超时秒数（超时只跳本轮，不毁整批）")
     ap.add_argument("--self-test", action="store_true", help="本地自检，不烧 OpenCode")
     a = ap.parse_args(argv)
 
@@ -296,32 +388,62 @@ def main(argv=None) -> int:
     log = run / "driver_log.txt"
     ledger = run / "llm_calls.jsonl"
     rounds_f = run / "rounds.jsonl"
+    status_f = run / "round_status.jsonl"       # 缺陷修复：逐轮状态账（含失败轮）
 
-    _emit(log, f"=== ts native driver start rounds={a.rounds} model={a.model} ===")
+    _emit(log, f"=== ts native driver start rounds={a.rounds} model={a.model} timeout={a.timeout}s ===")
     _emit(log, f"run={run} panel={panel} full={full.shape} dev={dev.shape} "
                f"dev_end={dev.index.get_level_values(1).max()} PERM_N={T.PERM_N}")
     feedback = "（首轮，无上轮反馈）"
+    ok_rounds = 0
     for r in range(1, a.rounds + 1):
         _emit(log, f"--- ROUND {r} start ---")
         prompt = _fill_tmpl(r, cols_str, len(full.columns), feedback)
-        rc_a, elapsed, out, err = _call_agent(prompt, run, r, a.model)
-        usage = _summarize_events(out)
-        _emit(log, f"R{r} agent rc={rc_a} elapsed={elapsed:.1f}s usage={json.dumps(usage, ensure_ascii=False)}")
+        info = _call_agent(prompt, run, r, a.model, timeout=a.timeout)
+        usage = _summarize_events(info["out"])
+        _emit(log, f"R{r} agent status={info['status']} rc={info['exit_code']} "
+                   f"pid={info['pid']} elapsed={info['elapsed']:.1f}s "
+                   f"usage={json.dumps(usage, ensure_ascii=False)}")
         with ledger.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"round": r, "model": a.model, "elapsed_s": round(elapsed, 1),
-                                 "rc": rc_a, **usage}, ensure_ascii=False) + "\n")
-        metrics = _oracle_verify(f"factor_r{r}.py", run)
+            fh.write(json.dumps({"round": r, "model": a.model, "elapsed_s": round(info["elapsed"], 1),
+                                 "status": info["status"], "exit_code": info["exit_code"],
+                                 "pid": info["pid"], **usage}, ensure_ascii=False) + "\n")
+        # 🔴 缺陷修复：单轮超时/失败只标记、跳过，不毁整批（R1–R3 成果照常收口）
+        factor_file = run / f"factor_r{r}.py"
+        ok, reason = _round_outcome(info, factor_file)
+        if not ok:
+            with status_f.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"round": r, "status": info["status"], "ok": False,
+                                     "error": reason, "pid": info["pid"],
+                                     "elapsed_s": round(info["elapsed"], 1)}, ensure_ascii=False) + "\n")
+            _emit(log, f"R{r} SKIP（{info['status']}: {reason}）→ 继续下一轮，不毁整批")
+            feedback = f"上轮(r{r})失败（{reason}），本轮先保证可执行、index 对齐。"
+            continue
+        metrics = _oracle_verify(factor_file.name, run)
         _emit(log, f"R{r} oracle_dev={json.dumps(metrics, ensure_ascii=False)}")
+        with status_f.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"round": r, "status": "completed", "ok": True,
+                                 "has_metrics": bool(metrics),
+                                 "elapsed_s": round(info["elapsed"], 1)}, ensure_ascii=False) + "\n")
         with rounds_f.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"round": r, "dev_metrics": metrics, "rc": rc_a,
-                                 "elapsed_s": round(elapsed, 1)}, ensure_ascii=False) + "\n")
+            fh.write(json.dumps({"round": r, "dev_metrics": metrics,
+                                 "status": info["status"], "exit_code": info["exit_code"],
+                                 "elapsed_s": round(info["elapsed"], 1)}, ensure_ascii=False) + "\n")
         if metrics:
             feedback = (f"上轮(r{r}) dev 读数: {json.dumps(metrics, ensure_ascii=False)}。"
                         f"本轮改进：若 TS_ann>0 且过段≥1，尝试提升 TS_score/DD改善、"
                         f"降低 MAE95/换手；若不过，诊断原因换方向。别照抄上轮。")
         else:
-            feedback = f"上轮(r{r})未产出合法因子（无 METRICS），本轮先保证可执行、index 对齐。"
+            feedback = f"上轮(r{r})未产出合法读数（无 METRICS），本轮先保证可执行、index 对齐。"
+        ok_rounds += 1
         _emit(log, f"--- ROUND {r} done ---")
+
+    _emit(log, f"=== 各轮完成 {ok_rounds}/{a.rounds}；进入终验 ===")
+
+    # 🔴 缺陷修复：全轮失败（一个因子都没产出）才 rc=1；部分失败照常终验收口。
+    if ok_rounds == 0:
+        _emit(log, "✗ 全部轮次失败（无合法因子产出）⇒ 无需终验，rc=1")
+        print(f"\nrun={run}\n✗ 全部 {a.rounds} 轮均失败，无因子可验（失败轮见 {status_f}）")
+        return 1
 
     _emit(log, "=== 终验：全窗口 + OOS 四门守门（agent 看不到）===")
     v = subprocess.run([PY, str(HERE / "ts_verify.py"), str(run), "--panel", str(panel)],

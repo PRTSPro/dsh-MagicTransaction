@@ -29,7 +29,8 @@
  * alerts.jsonl / control.token / runs/*.log）。任务定义入仓、运行状态不进仓。
  * 🔴 两个账本的分工（别混读）：
  *   · `runs_started.jsonl` = **启动态**：一次 attempt 一行 `{kind:'start', runId, task, trigger,
- *     startedAt, engineId, enginePid, catchUpFor, logPath}`。**不代表跑完**。
+ *     startedAt, engineId, enginePid, catchUpFor, logPath, codeVersion}`。**不代表跑完**。
+ *     `codeVersion` = 写这条记录的引擎代码版本（2026-11-20 起；**旧记录没有它 ⇒ 读侧 fail-open**）。
  *   · `runs.jsonl` = **终态**：一次 runTask 结束（或重启对账判为 `interrupted`）后一行，
  *     带 status / exitCode / endedAt / durationMs。⑫ 的「触发」口径以它为准。
  */
@@ -70,8 +71,49 @@ const KEEP_RUN_LOG_FILES = 200
 /** 启动态账本文件名（每 attempt 一行 start；终态仍写 runs.jsonl）。 */
 const STARTS_LEDGER_NAME = 'runs_started.jsonl'
 
-/** 引擎代码版本 —— 启动日志里打出来，热重载后据此确认**新代码真的生效**（不是"以为生效"）。 */
-const ENGINE_CODE_VERSION = 'inflight-ledger/1 (2026-11-11)'
+/** 引擎代码版本 —— 启动日志里打出来，热重载后据此确认**新代码真的生效**（不是"以为生效"）。
+ *  ⚠️ 前缀 `catchup-window/3` 被 `日更自动化体检.py` 的 ⑭ 当"能力已上线"的判据（子串匹配），
+ *     只许**追加**说明，不许改名；2026-11-19 P0 追加 `+ reject-only`（内存兜底文案只认 ✗）。 */
+const ENGINE_CODE_VERSION = 'catchup-window/3 + skip-memory + reject-only + forslot-startedAt (2026-11-19)'
+
+/**
+ * 终态 reason 的**封闭枚举**（DEF-20261118-07）。
+ *
+ * 为什么要有：旧引擎的终态 record 里根本没有 `reason` 键 ⇒
+ * `runs.jsonl` 336 行里 `reason` 出现 0 次 ⇒ 判据 `reason==null` **恒真**（假绿）。
+ * 现在每个非 success 终态都必须带 `reason.code`，取值只能是下面这几个；
+ * 生产者声明了枚举外的码（`ADATA_SKIP code=xxx`）⇒ 记 `unknown:<原文前 80 字>` 且**按 failed 记**
+ * （fail-closed：不认识的码不许静默变绿）。
+ */
+const REASON_CODES = Object.freeze(['spawn_error', 'timeout', 'exit_nonzero', 'memory_guard', 'interrupted'])
+
+/** 被内存守卫拒绝后：隔多久再试（分钟）/ 最多试几次。任务可用 `memoryRetryMinutes`/`memoryRetryMax` 覆盖。 */
+const DEFAULT_MEMORY_RETRY_MINUTES = 15
+const DEFAULT_MEMORY_RETRY_MAX = 4
+
+/**
+ * 生产者契约（P2，由 `日更机械.py` 侧实现；未实现时走下方文案兜底）：
+ *
+ *     ADATA_SKIP code=memory_guard mem=94.8 limit=85 avail_gb=1.6
+ *
+ * 独占一行、纯 ASCII、无颜色码。引擎**优先**认这一行；认到枚举外的 code ⇒ failed + `unknown:<原文>`。
+ */
+const SKIP_MARK_RE = /^ADATA_SKIP\s+(.+)$/m
+
+/**
+ * 兜底文案（两处都认）。
+ *
+ * 🔴 2026-11-19 P0：`内存守卫.check_or_die` 的这行**通过时也会打**（尾标 ` ✓`），
+ *    原正则只钉 `内存自检：占用 X% / 红线 Y%` ⇒ 任何 rc≠0 的 run 只要 stdout 里路过这一行
+ *    就被判成 `skipped_memory`，把真失败写成"良性跳过"。实测 `runs.jsonl` 里
+ *    **14/14** 条 `reason.code=memory_guard` 全是这种假绿（自检行尾标都是 ✓，
+ *    且都没有 `ADATA_SKIP` 也没有 `内存已超红线`）。
+ *    ⇒ 本正则**必须钉住 `✗`**（只有拒绝行才有；`内存守卫.py:472-473` 是 `' ✓' if ok else ' ✗'`）。
+ *    ⇒ 另加一道自洽闸：解析出的数字若 `memPct <= limitPct`，一律**不许**判"良性跳过"（见 classifyOutcome）。
+ */
+const MEM_GUARD_RE = /内存自检：占用\s*([\d.]+)%\s*\/\s*红线\s*([\d.]+)%[^\n]*✗/
+const MEM_GUARD_HINT_RE = /内存已超红线/
+const MEM_AVAIL_RE = /可用(?:仅)?\s*([\d.]+)\s*GB/
 
 /* -------------------------------------------------------------- 小工具 */
 
@@ -238,6 +280,50 @@ export function nextCronAfter(cron, fromMs) {
   return undefined
 }
 
+/**
+ * 校验「人工补跑」的槽位参数（2026-11-16）。
+ *
+ * 为什么需要：`maybeCatchUp` 只补 `maxCatchUpMinutes` 窗口内**最近一次**漏跑。
+ * 历史槽位（现场：2026-11-14 18:30 的 `derive-1830`，引擎停机跨过了 240 分钟窗口）
+ * 永远出窗 ⇒ `日更自动化体检.py` ⑫ 恒红；缺陷单 DEF-20261115-01 ⑥4 给的唯一合规
+ * 出口是「人工补跑」：由人**显式指定**被补的槽位，引擎按 `trigger=catchup` +
+ * `catchUpFor=<槽位>` 记账，⑫ 才能把它认成 recovered（出口②口径）。
+ *
+ * 这是**受控入口**，不是第二个调度器 —— 三条 fail-closed 校验（不猜、不兜底）：
+ *   ① 只接受 cron 任务且 `catchUp=once`（every 任务没有"槽位"概念）；
+ *   ② 槽位必须是该任务 cron **真实命中**的那一分钟（不是任意时刻）；
+ *   ③ 槽位必须在过去（未来槽位 = 还没发生的事，不能补）。
+ * 通过后仍受 `runTask` 的「上一轮未结束则跳过」约束。
+ *
+ * @param task - 归一化后的任务定义（需含 `schedule.cron` / `catchUp`）
+ * @param rawValue - 请求参数原文（毫秒时间戳）
+ * @param now - 判定用的当前时刻（毫秒；测试注入）
+ * @returns `{ ok: true, catchUpFor }` 或 `{ ok: false, error }`
+ */
+export function validateManualCatchUp(task, rawValue, now = nowMs()) {
+  if (!task || task.schedule?.kind !== 'cron') {
+    return { ok: false, error: '只有 cron 任务有槽位，every 任务不支持人工补跑' }
+  }
+  if (task.catchUp !== 'once') {
+    return { ok: false, error: '该任务 catchUp 不是 once，不做槽位补跑记账' }
+  }
+  const text = String(rawValue ?? '').trim()
+  if (text === '') return { ok: false, error: '缺少槽位参数 for=<毫秒时间戳>' }
+  const catchUpFor = Number(text)
+  if (!Number.isInteger(catchUpFor) || catchUpFor <= 0) {
+    return { ok: false, error: '槽位必须是正整数毫秒时间戳: ' + text }
+  }
+  if (catchUpFor > now) {
+    return { ok: false, error: '槽位不在过去（' + isoLocal(catchUpFor) + '），拒绝补跑未发生的槽位' }
+  }
+  const slot = new Date(catchUpFor)
+  slot.setSeconds(0, 0)
+  if (!task.schedule.cron.match(slot)) {
+    return { ok: false, error: '不是该任务的 cron 槽位: ' + isoLocal(catchUpFor) }
+  }
+  return { ok: true, catchUpFor }
+}
+
 /* -------------------------------------------------------------- 任务定义 */
 
 /** 校验并归一化一条任务定义；非法即抛错（装载时就红，不允许静默空转）。 */
@@ -282,6 +368,14 @@ function normalizeTask(raw, index) {
     retryDelaySec: Math.max(0, Number(raw.retryDelaySec ?? 30)),
     catchUp: raw.catchUp === 'once' ? 'once' : 'skip',
     maxCatchUpMinutes: Number(raw.maxCatchUpMinutes ?? 180),
+    // 被内存守卫拒绝后的重试节奏（DEF-20261118-07）。0 分钟合法（排障/测试用），缺省 15。
+    // ⚠️ 这两个键必须在这里登记：normalizeTask 是白名单，不写就等于 tasks.json 里写了也不生效。
+    memoryRetryMinutes: Number.isFinite(Number(raw.memoryRetryMinutes)) && Number(raw.memoryRetryMinutes) >= 0
+      ? Number(raw.memoryRetryMinutes)
+      : DEFAULT_MEMORY_RETRY_MINUTES,
+    memoryRetryMax: Number.isFinite(Number(raw.memoryRetryMax)) && Number(raw.memoryRetryMax) >= 1
+      ? Math.floor(Number(raw.memoryRetryMax))
+      : DEFAULT_MEMORY_RETRY_MAX,
     dependsOn: Array.isArray(raw.dependsOn) ? raw.dependsOn.map(String) : [],
     alertOn: Array.isArray(raw.alertOn) ? raw.alertOn.map(String) : ['fail'],
     stdoutTailKiB: Number(raw.stdoutTailKiB ?? 64),
@@ -408,30 +502,69 @@ export async function start(ctx, config = {}) {
     return nextCronAfter(task.schedule.cron, fromMs) ?? null
   }
 
-  /** 漏跑补跑：算上次基线到现在错过的次数，按策略决定是否补一次。 */
+  /**
+   * 漏跑补跑：算上次基线到现在错过的次数，按策略决定是否补一次。
+   *
+   * 🔴 窗口基准 = **最近一个已错过的槽位**，不是 `lastScheduledAt`（2026-11-15 修）：
+   *    · 旧写法用 `now - lastScheduledAt <= maxCatchUpMinutes` 判窗口。基线是"上次落账
+   *      的时刻"，不是"错过的槽位" ⇒ 引擎停机一旦超过窗口，基线就落在窗口外，
+   *      **连刚刚错过的那一次也一起丢掉**。现场：2026-11-14 18:30 的 `derive-1830`
+   *      （窗口 240 分钟），引擎 19:25 才重启，距该槽位仅 55 分钟，但基线停在 11-13
+   *      18:30（约 25 小时前）⇒ 判"超窗不补"，`日更自动化体检.py` ⑫ 判红。
+   *    · 补跑策略的本意是"只补窗口内**最近一次**"（`catchUp=once` + `maxCatchUpMinutes`）：
+   *      该量的是"错过的槽位离现在多久"，不是"上次落账离现在多久"。
+   *    · 窗口外的漏跑**仍然不补**（`lastMissed` 照旧计数、`skipped` 留痕）——
+   *      这不是"永远补"，只是把窗口的基准改对了。
+   *
+   * 计数口径**保持不变**（别顺手改触发频率）：
+   *   · cron = `(lastScheduledAt, now]` 内匹配的分钟数（从基线后一分钟起逐分探测）；
+   *   · every = `floor((now-from)/interval) - 1`（旧实现）。
+   * `lastMissedAt`（窗口判据用）与计数同源：
+   *   · cron = 探测循环里**最后一个**匹配分钟；
+   *   · every = `from + k * interval`（`k = floor((now-from)/interval)` = 区间内最后一个
+   *     槽位；`missed=0` 时不会被用到）。
+   */
   const maybeCatchUp = (task, rt, st) => {
     if (task.catchUp !== 'once') return
     const from = st.lastScheduledAt
     if (!from || !Number.isFinite(from)) return
+    const now = nowMs()
     let missed = 0
+    let lastMissedAt = null
     if (task.schedule.kind === 'every') {
-      missed = Math.floor((nowMs() - from) / (task.schedule.seconds * 1000)) - 1
+      const intervalMs = task.schedule.seconds * 1000
+      const k = Math.floor((now - from) / intervalMs)
+      missed = k - 1
+      if (k >= 1) lastMissedAt = from + k * intervalMs
     } else {
       const probe = new Date(from)
       probe.setSeconds(0, 0)
       for (let i = 0; i < 5000; i += 1) {
         probe.setMinutes(probe.getMinutes() + 1)
-        if (probe.getTime() > nowMs()) break
-        if (task.schedule.cron.match(probe)) missed += 1
+        if (probe.getTime() > now) break
+        if (task.schedule.cron.match(probe)) {
+          missed += 1
+          lastMissedAt = probe.getTime()
+        }
       }
     }
     rt.lastMissed = Math.max(0, missed)
     const windowMs = task.maxCatchUpMinutes * 60_000
-    if (rt.lastMissed > 0 && nowMs() - from <= windowMs) {
+    const inWindow = rt.lastMissed > 0 && lastMissedAt !== null && now - lastMissedAt <= windowMs
+    if (inWindow) {
       rt.pendingCatchUp = true
-      log('info', `${task.id}: 检测到漏跑 ${rt.lastMissed} 次，按 catchUp=once 补跑一次`)
+      // 补跑记录必须挂回**被补的那个槽位**：`日更自动化体检.py` ⑫ 只认 `catchUpFor`
+      // 关联的补跑成功（容差 ±180 分）。窗口 240/360 分钟 > 容差 ⇒ 不挂 `catchUpFor`
+      // 的话，补跑明明成功了 ⑫ 仍会判"槽位未触发"（假红）。
+      rt.catchUpFor = lastMissedAt
+      log('info', `${task.id}: 检测到漏跑 ${rt.lastMissed} 次，最近一次 ${isoLocal(lastMissedAt)}`
+        + `（距现在 ${humanMs(now - lastMissedAt)}，补跑窗口 ${task.maxCatchUpMinutes} 分钟）`
+        + '，按 catchUp=once 补跑一次')
     } else if (rt.lastMissed > 0) {
-      log('warn', `${task.id}: 漏跑 ${rt.lastMissed} 次已超出补跑窗口（${task.maxCatchUpMinutes} 分钟），不补`)
+      const detail = lastMissedAt === null
+        ? ''
+        : `，最近一次 ${isoLocal(lastMissedAt)}（距现在 ${humanMs(now - lastMissedAt)}）`
+      log('warn', `${task.id}: 漏跑 ${rt.lastMissed} 次${detail} 已超出补跑窗口（${task.maxCatchUpMinutes} 分钟），不补`)
       st.lastRun = { ...(st.lastRun ?? {}), status: 'skipped', note: '漏跑 ' + rt.lastMissed + ' 次超窗未补', at: nowMs() }
     }
   }
@@ -462,14 +595,29 @@ export async function start(ctx, config = {}) {
       if (st.paused === null || st.paused === undefined) st.paused = task.startPaused === true
       let rt = runtime.get(task.id)
       if (!rt) {
-        rt = { id: task.id, nextFire: null, running: false, pendingCatchUp: false, catchUpFor: null, lastMissed: 0, currentRun: null }
+        rt = {
+      id: task.id,
+      nextFire: null,
+      running: false,
+      pendingCatchUp: false,
+      catchUpFor: null,
+      /** 延后补跑的时间点（ms）：被内存守卫拒绝后设上，未到点 fireIfDue 直接 return。 */
+      catchUpAt: null,
+      /** 本轮延后补跑已经试了几次（不落 state 的那份计数在 st.deferred.tries）。 */
+      deferredTries: 0,
+      lastMissed: 0,
+      currentRun: null,
+    }
         runtime.set(task.id, rt)
       }
       rt.nextFire = computeNext(task, nowMs())
       if (st.lastScheduledAt === null || st.lastScheduledAt === undefined) {
         // 首次见到：以当下为基线，不回补历史
         st.lastScheduledAt = nowMs()
-      } else {
+      } else if (!st.inFlight) {
+        // 有在飞记录（上次引擎留下的 start 无 finish）⇒ **交给 reconcileInflight() 判**：
+        // 它按"被中断的那个槽位"决定补不补。这里先不判，否则 every 类任务会把中断之后的
+        // 槽位也数成"漏跑"，让一次超窗的中断被"另一次补跑"绕过（既有回归用例④钉着）。
         maybeCatchUp(task, rt, st)
       }
     }
@@ -515,6 +663,156 @@ export async function start(ctx, config = {}) {
       return buf.toString('utf8')
     } catch {
       return ''
+    }
+  }
+
+  /** 输出尾的最后一条非空行（reason.msg 的人读部分）。 */
+  const lastNonEmptyLine = (text, max = 300) => {
+    const lines = String(text ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    const line = lines.length > 0 ? lines[lines.length - 1] : ''
+    return line.length > max ? line.slice(0, max) + '…' : line
+  }
+
+  /**
+   * 输出尾里"最像失败原因"的一行（fallback 用）。
+   *
+   * 为什么不直接取最后一条非空行：日更机械这类生产者的收尾是一片 `====` 分隔线和汇总表，
+   * 最后一行常常是装饰 ⇒ `reason.msg` 变成 `=====`，⑫/告警里等于没说。
+   * 从下往上找命中关键词的行；一条都不命中才退回最后一条非空行（不编造）。
+   */
+  const lastMeaningfulLine = (text, max = 300) => {
+    const lines = String(text ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    const re = /(结论|FAIL|失败|错误|异常|超时|Traceback|Error|errno|rc=|不启动)/
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i]
+      if (re.test(line)) return line.length > max ? line.slice(0, max) + '…' : line
+    }
+    return lastNonEmptyLine(text, max)
+  }
+
+  /**
+   * 终态判定 + 理由归类（DEF-20261118-07）。
+   *
+   * 判定顺序**不许乱**：
+   *   1. spawnError / timedOut —— 引擎自己知道的原因，最优先（此时进程可能根本没起来）；
+   *   2. rc===0 ⇒ success（**不带 reason**，成功不需要理由）；
+   *   3. 机器标记 `ADATA_SKIP code=…`（生产者契约）：`memory_guard` ⇒ `skipped_memory`；枚举外 ⇒ failed；
+   *   4. 兜底文案 `内存自检：占用 X% / 红线 Y%`、`内存已超红线` ⇒ `skipped_memory`；
+   *   5. 其余 ⇒ `exit_nonzero`，msg 取 stderr 尾行（空则 stdout 尾行）。
+   *
+   * 🔴 `skipped_memory` 与 `failed` 的区别是**语义**，不是宽松：被内存守卫拒绝说明这次根本没跑，
+   *    数据没动、业务没失败 ⇒ 不该记 fail、不该消费 `catchUp=once`、也不该耗尽 retries。
+   */
+  const classifyOutcome = (record) => {
+    if (record.spawnError) {
+      return { status: 'spawn_error', reason: { code: 'spawn_error', msg: String(record.spawnError).slice(0, 300) } }
+    }
+    if (record.timedOut) {
+      return {
+        status: 'timeout',
+        reason: {
+          code: 'timeout',
+          msg: `超时被杀（timeoutSec 到点，整棵进程树终止；rc=${record.exitCode ?? 'null'}）`,
+        },
+      }
+    }
+    if (record.exitCode === 0) return { status: 'success', reason: null }
+    const stdout = String(record.stdoutTail ?? '')
+    const stderr = String(record.stderrTail ?? '')
+    const mark = SKIP_MARK_RE.exec(stdout) ?? SKIP_MARK_RE.exec(stderr)
+    if (mark) {
+      const kv = {}
+      for (const token of mark[1].trim().split(/\s+/)) {
+        const eq = token.indexOf('=')
+        if (eq > 0) kv[token.slice(0, eq)] = token.slice(eq + 1)
+      }
+      const code = String(kv.code ?? '').trim()
+      const num = (value) => {
+        const parsed = Number(value)
+        return Number.isFinite(parsed) ? parsed : null
+      }
+      if (!REASON_CODES.includes(code)) {
+        return {
+          status: 'failed',
+          reason: {
+            code: 'unknown:' + mark[0].trim().slice(0, 80),
+            msg: '生产者声明了引擎不认识的跳过码（引擎枚举=' + REASON_CODES.join('/') + '）：'
+              + mark[1].trim().slice(0, 160),
+          },
+        }
+      }
+      if (code === 'memory_guard') {
+        const memPct = num(kv.mem)
+        const limitPct = num(kv.limit)
+        const availGb = num(kv.avail_gb)
+        return {
+          status: 'skipped_memory',
+          reason: {
+            code: 'memory_guard',
+            msg: `memory_guard: ${memPct ?? '?'}% > ${limitPct ?? '?'}%（可用 ${availGb ?? '?'} GB）`,
+            memPct,
+            limitPct,
+            availGb,
+          },
+        }
+      }
+      // 其它已知码（目前只有 interrupted 由对账路径产生，不会来自生产者）：照抄码但按 failed 记
+      return {
+        status: 'failed',
+        reason: { code, msg: lastNonEmptyLine(stderr) || lastNonEmptyLine(stdout) || `rc=${record.exitCode}` },
+      }
+    }
+    const guard = MEM_GUARD_RE.exec(stdout) ?? MEM_GUARD_RE.exec(stderr)
+    const hinted = MEM_GUARD_HINT_RE.test(stdout) || MEM_GUARD_HINT_RE.test(stderr)
+    if (guard || hinted) {
+      const memPct = guard ? Number(guard[1]) : null
+      const limitPct = guard ? Number(guard[2]) : null
+      const avail = MEM_AVAIL_RE.exec(stdout)
+      const availGb = avail ? Number(avail[1]) : null
+      // 自洽闸（fail-closed，2026-11-19 P0）：兜底文案是**不可信文本**，数字自相矛盾
+      // （占用 ≤ 红线）就绝不可能是"被守卫拒绝" ⇒ 不许降级成良性跳过，按真实失败记。
+      // 宁可偶发一次假红，也不许把真失败洗成 skipped_memory（那会连带骗过 ⑫/⑭）。
+      const contradictory = Number.isFinite(memPct) && Number.isFinite(limitPct) && memPct <= limitPct
+      if (contradictory) {
+        return {
+          status: 'failed',
+          reason: {
+            code: 'exit_nonzero',
+            msg: '判据自相矛盾：兜底文案里的数字是占用 ' + String(memPct) + '% ≤ 红线 '
+              + String(limitPct) + '%，不可能是"被内存守卫拒绝" ⇒ 按真实失败记（rc='
+              + String(record.exitCode) + '）；尾行：'
+              + (lastNonEmptyLine(stderr) || lastNonEmptyLine(stdout) || '—'),
+            exitCode: record.exitCode,
+            signal: record.signal ?? null,
+            contradiction: true,
+          },
+        }
+      }
+      return {
+        status: 'skipped_memory',
+        reason: {
+          code: 'memory_guard',
+          msg: `memory_guard: ${memPct ?? '?'}% > ${limitPct ?? '?'}%（可用 ${availGb ?? '?'} GB）`,
+          memPct,
+          limitPct,
+          availGb,
+        },
+      }
+    }
+    return {
+      status: 'failed',
+      reason: {
+        code: 'exit_nonzero',
+        msg: lastMeaningfulLine(stderr) || lastMeaningfulLine(stdout) || `rc=${record.exitCode}`,
+        exitCode: record.exitCode,
+        signal: record.signal ?? null,
+      },
     }
   }
 
@@ -583,6 +881,13 @@ export async function start(ctx, config = {}) {
           enginePid: process.pid,
           catchUpFor: catchUpFor ?? null,
           logPath,
+          // 🔴 2026-11-20（Lead m00819 批，**只加证据、不参与任何判定**）：
+          //    引擎代码版本随启动态一起落盘。用途 = 事后能问"这条记录是**哪版引擎**
+          //    写的"（例：`reject-only` 之前的 MEN_GUARD 记账口径与现在不同，
+          //    `日更自动化体检.py` ⑭b 若按"当前引擎版本"收窄窗口需要这个字段）。
+          //    ⚠️ 兼容：**旧记录没有这个字段** ⇒ 读侧一律 fail-open（缺字段=纳入全量，
+          //    绝不因为"读不到版本"而把记录排除掉）。`runs.jsonl` 终态暂无此字段。
+          codeVersion: ENGINE_CODE_VERSION,
         }
         try {
           appendFileSync(startsLedger, JSON.stringify(startRecord) + '\n', 'utf8')
@@ -623,6 +928,13 @@ export async function start(ctx, config = {}) {
       if (out?.spillPath) record.spillStdout = out.spillPath
       if (err?.spillPath) record.spillStderr = err.spillPath
     }
+    // 🔴 终态 + 理由**先算出来**再写 run 日志：人读日志里也要能看到 status/reason
+    //    （否则出了问题只能去 runs.jsonl 里翻，而 runs.jsonl 是机器格式）。
+    const verdict = classifyOutcome(record)
+    record.status = verdict.status
+    record.reason = verdict.reason
+    record.endedAt = nowMs()
+    record.durationMs = record.endedAt - startedAt
     try {
       writeFileSync(
         logPath,
@@ -631,6 +943,9 @@ export async function start(ctx, config = {}) {
           '# argv=' + JSON.stringify([executable, ...task.command.args]),
           '# cwd=' + task.command.cwd + ' startedAt=' + isoLocal(startedAt),
           '# spawnError=' + (record.spawnError ?? ''),
+          '# exitCode=' + (record.exitCode ?? 'null') + ' timedOut=' + record.timedOut
+            + ' status=' + record.status,
+          '# reason=' + JSON.stringify(record.reason),
           '# ---- stdout ----',
           record.stdoutTail,
           '# ---- stderr ----',
@@ -642,15 +957,6 @@ export async function start(ctx, config = {}) {
     } catch (error) {
       log('error', `${task.id}(${runId}) run 日志写失败: ` + String(error))
     }
-    record.endedAt = nowMs()
-    record.durationMs = record.endedAt - startedAt
-    record.status = record.spawnError
-      ? 'spawn_error'
-      : record.timedOut
-        ? 'timeout'
-        : record.exitCode === 0
-          ? 'success'
-          : 'failed'
     return record
   }
 
@@ -673,12 +979,21 @@ export async function start(ctx, config = {}) {
           await new Promise((resolve) => setTimeout(resolve, task.retryDelaySec * 1000))
         }
         record = await attempt(task, runId + (i > 0 ? '.' + i : ''), trigger, catchUpFor)
-        if (record.status === 'success') break
+        // 被内存守卫拒绝 ⇒ 这次**根本没跑**（机器状态问题）⇒ 不吃重试配额：
+        // 重试留给"内存回落后的下一轮"（见下面的 deferred 逻辑），否则 retries=2 会在
+        // 同一个内存高压窗口里把 3 次重试全烧光，且每次都写一条 failed。
+        if (record.status === 'success' || record.status === 'skipped_memory') break
       }
       rt.currentRun = record
       st.lastRun = record
-      if (record.status === 'success') st.counters.success += 1
-      else if (record.status === 'timeout') st.counters.timeout += 1
+      if (record.status === 'success') {
+        st.counters.success += 1
+        // 真跑成 ⇒ 延后的补跑目标已达成：清 deferred、重试计数归零
+        if (st.deferred) st.deferred = null
+        rt.deferredTries = 0
+        rt.catchUpAt = null
+      } else if (record.status === 'timeout') st.counters.timeout += 1
+      else if (record.status === 'skipped_memory') st.counters.skipped += 1   // 机器状态问题，不算业务失败
       else st.counters.fail += 1
       try {
         appendFileSync(runsLedger, JSON.stringify(record) + '\n', 'utf8')
@@ -689,7 +1004,53 @@ export async function start(ctx, config = {}) {
       if (st.inFlight && baseRunId(st.inFlight.runId) === baseRunId(record.runId)) {
         st.inFlight = null
       }
-      if (record.status !== 'success' && task.alertOn.includes('fail')) {
+      // 🔴 被内存守卫拒绝 ≠ 业务失败（DEF-20261118-07）：**不消费 catchUp=once、不耗 retries**，
+      //    内存回落后自动再试一次；`st.deferred` 落 state.json ⇒ 重启也能续补（见 resumeDeferred）。
+      //    ⚠️ 回挂后仍然受 maxCatchUpMinutes 窗口约束（窗口是策略，不放宽）。
+      let alertThis = record.status !== 'success'
+      if (record.status === 'skipped_memory') {
+        // 0 分钟 = 下一个 tick 就重试（测试与"人工喊一嗓子"用；生产默认 15 分钟）
+        const retryMinutes = Math.max(0, Number(task.memoryRetryMinutes ?? DEFAULT_MEMORY_RETRY_MINUTES))
+        const retryMax = Math.max(1, Number(task.memoryRetryMax ?? DEFAULT_MEMORY_RETRY_MAX))
+        const tries = Number(rt.deferredTries ?? 0) + 1
+        rt.deferredTries = tries
+        // 归位口径（2026-11-19 Lead 批）：延后重试**属于它原来那一轮尝试的那个槽位**。
+        // 调度轮的 `catchUpFor` 本来就是 null，若这里再回退到 null ⇒ `deferred.forSlot` 失去意义、
+        // ⑫ 的 `recovered`（靠 catchUpFor 归位）恒假 ⇒ 补跑成功也认不出来（假红）。
+        // ⇒ 最后一级回退到 `record.startedAt`（本次尝试的真实起点），不再回 null。
+        const forSlot = catchUpFor ?? record.catchUpFor ?? record.startedAt
+        const windowMs = Math.max(1, Number(task.maxCatchUpMinutes ?? 0)) * 60_000
+        const slotOk = forSlot === null || (nowMs() + retryMinutes * 60_000 - forSlot) <= windowMs
+        if (task.catchUp === 'once' && tries <= retryMax && slotOk) {
+          rt.pendingCatchUp = true
+          rt.catchUpFor = forSlot
+          rt.catchUpAt = nowMs() + retryMinutes * 60_000
+          st.deferred = {
+            code: 'memory_guard',
+            forSlot,
+            at: rt.catchUpAt,
+            tries,
+            memPct: record.reason?.memPct ?? null,
+            availGb: record.reason?.availGb ?? null,
+            retryMinutes,
+          }
+          alertThis = tries === 1                 // 首条告警，中间静默（runs.jsonl 每轮照落账）
+          log('warn', `${task.id}: 被内存守卫拒绝（${record.reason?.msg ?? '—'}）`
+            + ` ⇒ 不消费 catchUp=once，${retryMinutes} 分钟后重试（第 ${tries}/${retryMax} 次，`
+            + `原槽位 ${forSlot === null ? '—' : isoLocal(forSlot)}）`)
+        } else {
+          rt.pendingCatchUp = false
+          rt.catchUpFor = null
+          rt.catchUpAt = null
+          st.deferred = null
+          const giveUp = `内存守卫连续拒绝 ${tries} 次${slotOk ? '' : '，且已超出补跑窗口'}`
+            + ' ⇒ 放弃自动补跑，数据缺口需人工处理'
+          st.lastRun = { ...record, note: giveUp }
+          alertThis = true                        // 放弃时再告警一次（末条）
+          log('warn', `${task.id}: ${giveUp}`)
+        }
+      }
+      if (alertThis && task.alertOn.includes('fail')) {
         try {
           appendFileSync(
             alertsLedger,
@@ -699,6 +1060,7 @@ export async function start(ctx, config = {}) {
               task: task.id,
               runId: record.runId,
               status: record.status,
+              reason: record.reason ?? null,
               exitCode: record.exitCode,
               timedOut: record.timedOut,
               logPath: record.logPath,
@@ -772,6 +1134,8 @@ export async function start(ctx, config = {}) {
         stdoutTail: '',
         stderrTail: '',
         status: 'interrupted',
+        /** 顶层 reason（DEF-20261118-07 统一口径）：与下面 interrupted 对象并存，账本每行都能一眼看出原因。 */
+        reason: { code: 'interrupted', msg: 'start_without_finish' },
         interrupted: {
           reason: 'start_without_finish',
           source,
@@ -857,7 +1221,11 @@ export async function start(ctx, config = {}) {
     const st = taskState(task.id)
     if (!rt || !task.enabled || st.paused === true) return
     if (rt.pendingCatchUp && !rt.running) {
+      // 被内存守卫拒绝后的**延后补跑**：时间未到就什么都不动（不推进 nextFire、不清旗标、
+      // 不消耗 catchUpFor），否则 once 又被吃掉了 —— 这正是 DEF-20261118-07 的病灶。
+      if (rt.catchUpAt !== null && rt.catchUpAt !== undefined && nowMs() < rt.catchUpAt) return
       rt.pendingCatchUp = false
+      rt.catchUpAt = null
       const catchUpFor = rt.catchUpFor ?? null
       rt.catchUpFor = null
       rt.nextFire = computeNext(task, nowMs())
@@ -897,6 +1265,42 @@ export async function start(ctx, config = {}) {
         log('error', `${task.id}: 调度判定抛错: ` + String(error))
       }
     }
+  }
+
+  /**
+   * 重启续补（DEF-20261118-07）：上一实例因内存守卫被拒、把延后补跑记在 `state.deferred` 的任务，
+   * 起来后接着等。没有这一步，"重启能续补"就只是句口号 —— 内存回落往往就跨一次 DSH 重启。
+   */
+  const resumeDeferred = () => {
+    let armed = 0
+    for (const task of tasks) {
+      const st = taskState(task.id)
+      const rt = runtime.get(task.id)
+      const def = st.deferred
+      if (!def || !rt) continue
+      if (task.catchUp !== 'once') {
+        st.deferred = null
+        continue
+      }
+      const at = Number(def.at)
+      const forSlot = def.forSlot ?? null
+      const windowMs = Math.max(1, Number(task.maxCatchUpMinutes ?? 0)) * 60_000
+      const expired = forSlot !== null && Number.isFinite(at) && at - forSlot > windowMs
+      if (!Number.isFinite(at) || expired) {
+        st.deferred = null
+        log('warn', `${task.id}: 延后的补跑已失效（${Number.isFinite(at) ? '超出补跑窗口' : 'at 字段坏了'}）⇒ 丢弃`)
+        continue
+      }
+      rt.pendingCatchUp = true
+      rt.catchUpFor = forSlot
+      rt.catchUpAt = at
+      rt.deferredTries = Number(def.tries) || 0
+      armed += 1
+      log('info', `${task.id}: 续补内存守卫延后的补跑（原槽位 ${forSlot === null ? '—' : isoLocal(forSlot)}，`
+        + `${isoLocal(at)} 后再试，已试 ${rt.deferredTries} 次）`)
+    }
+    persist()
+    return armed
   }
 
   /* ------------------------------------------------------------ 路由 */
@@ -1082,7 +1486,7 @@ export async function start(ctx, config = {}) {
       rows || '<tr><td colspan="6">没有任务</td></tr>',
       '</tbody></table>',
       '<p class="meta">CLI 入口（本机同用户令牌，不再多开监听端口）：<code>curl -H "x-data-daily-token: $TOKEN" http://127.0.0.1:3080/data-daily/api/state</code>；',
-      '令牌在 <code>' + esc(tokenFile) + '</code>。动作：<code>run|pause|resume|reload</code>。</p>',
+      '令牌在 <code>' + esc(tokenFile) + '</code>。动作：<code>run|pause|resume|reload</code>；人工补跑过期槽位：<code>catchup&amp;for=&lt;槽位毫秒&gt;</code>（受控：cron 真命中 + 在过去）。</p>',
       '</body></html>',
     ].join('\n')
   }
@@ -1109,12 +1513,43 @@ export async function start(ctx, config = {}) {
       const rt = runtime.get(taskId)
       if (rt) {
         rt.nextFire = computeNext(task, nowMs())
-        rt.pendingCatchUp = false
-        rt.catchUpFor = null
+        const def = st.deferred
+        if (def) {
+          // 🔴 恢复时**不丢**内存守卫的延后补跑（否则手滑 resume 一次就把缺口一起丢了）
+          rt.pendingCatchUp = true
+          rt.catchUpFor = def.forSlot ?? null
+          rt.catchUpAt = Number(def.at) || nowMs()
+          rt.deferredTries = Number(def.tries) || 0
+        } else {
+          rt.pendingCatchUp = false
+          rt.catchUpFor = null
+          rt.catchUpAt = null
+          rt.deferredTries = 0
+        }
       }
       persist()
       log('info', `${taskId}: 已恢复（手动）`)
       return { ok: true, action, task: taskId, paused: false }
+    }
+    if (action === 'catchup') {
+      // 人工补跑（缺陷单 DEF-20261115-01 ⑥4 授权的唯一出口）：显式指定被补槽位。
+      // 与 action=run 的区别只有两点：trigger 记 catchup、账本挂 catchUpFor=槽位。
+      // 槽位校验见 validateManualCatchUp（cron 真命中 + 在过去 + catchUp=once）。
+      const verdict = validateManualCatchUp(task, params.get('for'), nowMs())
+      if (!verdict.ok) return { ok: false, action, task: taskId, error: verdict.error }
+      if (st.paused === true) return { ok: false, action, task: taskId, error: '任务已暂停，先 resume' }
+      log('warn', `${taskId}: 人工补跑槽位 ${isoLocal(verdict.catchUpFor)}`
+        + `（不受 ${task.maxCatchUpMinutes} 分钟自动补跑窗口限制；trigger=catchup，账本 catchUpFor=该槽位）`)
+      void runTask(task, 'catchup', verdict.catchUpFor)
+      return {
+        ok: true,
+        action,
+        task: taskId,
+        trigger: 'catchup',
+        catchUpFor: verdict.catchUpFor,
+        catchUpForLocal: isoLocal(verdict.catchUpFor),
+        note: '已排入（异步执行，几秒后可见结果）',
+      }
     }
     if (action === 'run') {
       void runTask(task, 'manual')
@@ -1216,6 +1651,13 @@ export async function start(ctx, config = {}) {
     reconcileInflight()
   } catch (error) {
     log('error', '重启对账失败（调度继续启动；未对账的 start 记录由 ⑫ 判红）: ' + String(error))
+  }
+  // 对账之后再续补一次：内存守卫把补跑延后的任务要在这里接上（同样不许拦住调度）
+  try {
+    const armed = resumeDeferred()
+    if (armed > 0) log('warn', `续补延后：${armed} 条任务因内存守卫被拒后仍在等重试`)
+  } catch (error) {
+    log('error', '续补延后失败（调度继续启动）: ' + String(error))
   }
 
   ctx.effect(() => ctx.webServer.register({

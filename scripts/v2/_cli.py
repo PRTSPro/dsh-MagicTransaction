@@ -251,7 +251,8 @@ def emit_subcommands_json(command: str, subcommands) -> None:
 
 
 def emit_envelope(command: str, ok: bool, data=None, code: str = "", msg: str = "",
-                  indent: int | None = None, extra: "dict | None" = None) -> None:
+                  indent: int | None = None, extra: "dict | None" = None,
+                  ensure_ascii: bool = False) -> None:
     r"""**Python 侧 JSON envelope 的唯一共享实现**（`契约冻结清单` §1 的 `schema=1` 形态）。
 
     格式（**逐字节冻结**，与 `落地\加密事实层.py` / `加密日更.py` 历史上的私有副本一致）::
@@ -259,6 +260,10 @@ def emit_envelope(command: str, ok: bool, data=None, code: str = "", msg: str = 
         {"schema": 1, "ok": <bool>, "command": "<CMD>"[, "data": …][, "code": …][, "msg": …]}
 
     （`extra=` 把键原样并进顶层、排在 data/code/msg 之后；不传 ⇒ 输出逐字节不变 —— 2026-11-13）
+
+    `ensure_ascii`（2026-11-20 加，**缺省 False = 原有行为**）：给"历史形态是 `\\uXXXX` 转义"的
+    调用方用（`落地\加密归档源.py` 的 stdout 一直是 `ensure_ascii=True`、有下游按行 grep）；
+    它只是把同一份 doc 的序列化开关透出来，**不新增实现** —— D3「JSON envelope」仍只有这一份。
 
     为什么放到这里（2026-10-29，会话接手轮）：门禁「跨域写登记」D3 把「JSON envelope」
     列为**只许一份实现**的职责；`加密事实层.py` 是基线外的新副本 ⇒ 判红。而不是两条都不好的修法：
@@ -282,7 +287,7 @@ def emit_envelope(command: str, ok: bool, data=None, code: str = "", msg: str = 
         # 那几处把读数平铺在 envelope 顶层（`root`/`n_files`/`h12_oversize`…），
         # 直接搬进 `data` 会**改契约形态** ⇒ 用这个口子原样保留键名与顺序（不传 = 逐字节不变）。
         doc.update(extra)
-    print(_json.dumps(doc, ensure_ascii=False, default=str, indent=indent), flush=True)
+    print(_json.dumps(doc, ensure_ascii=ensure_ascii, default=str, indent=indent), flush=True)
 
 
 # ────────────────────────────────────────────────── 自检（`python _cli.py --self-test`）

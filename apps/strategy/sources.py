@@ -2042,15 +2042,17 @@ _ETF_DAY = FACT_ROOT / "etf" / "etf_day"
 
 
 def is_etf_spec(spec) -> bool:
-    r"""bars="etf"：本仓 **ETF 事实层**（parquet_v2/etf/etf_day）双视图装配。
+    r"""bars="etf"：本仓 **ETF 事实层**（`fact/etf/etf_day`；**旧名** `parquet_v2/etf/etf_day`
+    = 2026-10-17 三层迁移前的 E 盘路径，目录已删，现役根目录 = `路径.FACT_ROOT`）双视图装配。
 
     与 bars="lake" 的差别只在**数据源**：ETF 不在业务层 day_adj（那是 A 股个股/指数域），
-    而是独立事实层 parquet_v2/etf —— CHESHI ETF 库迁移 + 腾讯日更，
+    而是独立事实层 `fact/etf`（旧名 `parquet_v2/etf`）—— CHESHI ETF 库迁移 + 腾讯日更，
     口径与缺陷见 .agents/docs/ETF域迁移与池子系统.md。**列契约与 lake2 逐列相同**，
     故引擎/ctx/manage 侧零改动即可复用。
     ⚠️ 2026-10-11 更正：ETF **有**公司行为（份额折算/分红）—— 除权除息会计层**适用**，
-    事件表 = `parquet_v2/etf/etf_ca.parquet`（`scripts\v2\落地\ETF公司行为.py` 派生；
-    列契约与 A 股 `parquet_v2\xdxr` 同构），由 `pipeline.py` 在 `bars="etf"` 时**缺省挂载**。
+    事件表 = `fact/etf/etf_ca.parquet`（旧名 `parquet_v2/etf/etf_ca.parquet`；
+    `scripts\v2\落地\ETF公司行为.py` 派生；
+    列契约与 A 股 `fact/xdxr`（旧名 `parquet_v2\xdxr`）同构），由 `pipeline.py` 在 `bars="etf"` 时**缺省挂载**。
     未挂时实测 8 只 ETF 组合 10.7 年**少算约 130pct**（588200.SH 2026-07-21 原始价一天 −61.9%）。
     """
     return isinstance(spec, str) and spec.strip().lower() in ("etf", "etf:day")
@@ -2157,7 +2159,7 @@ def materialize_bars_etf(strat, out_dir: Path, *,
             "signal": "open/high/low/close = 后复权（raw x adj_factor）",
             "execution": "raw_* = 市场原始价（撮合/涨跌停/手数/资金）",
         },
-        "note": "ETF 事实层 parquet_v2/etf（CHESHI 迁移 + 腾讯日更）；公司行为事件表 = parquet_v2/etf/etf_ca.parquet（2026-10-11 起 pipeline 缺省挂载）",
+        "note": "ETF 事实层 fact/etf（旧名 parquet_v2/etf；CHESHI 迁移 + 腾讯日更）；公司行为事件表 = fact/etf/etf_ca.parquet（旧名 parquet_v2/etf/etf_ca.parquet；2026-10-11 起 pipeline 缺省挂载）",
         "universe_mode": universe_mode,
         **({"universe_intervals": len(intervals)} if universe_mode == "daily" else {}),
     }
@@ -2260,8 +2262,9 @@ class DomainSpec:
     #: 正本 = pipeline 两处 `not pl.get("ind") and strat.manage is not None and market == "ashare"`
     #: （显式 parquet 源路径下也不内建 —— 那两处只在 lake/etf 分支里）。
     ind_snapshot: bool = True
-    #: 公司行为事件表的**缺省路径**（`--xdxr`）。ETF = `parquet_v2/etf/etf_ca.parquet`
-    #: （2026-10-11 起缺省挂载；不挂时 8 只 ETF 组合 10.7 年少算约 130pct）。
+    #: 公司行为事件表的**缺省路径**（`--xdxr`）。ETF = `fact/etf/etf_ca.parquet`
+    #: （**旧名** `parquet_v2/etf/etf_ca.parquet`，2026-10-17 迁移前；2026-10-11 起缺省挂载；
+    #:  不挂时 8 只 ETF 组合 10.7 年少算约 130pct）。
     #: None = 不注入 ⇒ 引擎用自己缺省（A 股引擎缺省目录 `fact\xdxr`；加密/期货无此概念）。
     ca_events: Path | None = None
     # ↑ 🔴 **ETF 公司行为事件表的唯一真值就在这个字段**（2026-11-11，DEF-20261110-84）：
@@ -2477,8 +2480,8 @@ DOMAINS: dict[str, DomainSpec] = {
         supports_weight_rebalance=False,
         supports_account_loop=True,
         manage_ref="managed:run_manage",
-        lake=None,                            # ETF 走事实层 parquet（D:\A-datafact\etf），无 lake 可探
-        note="parquet_v2/etf 双视图（CHESHI 迁移 + 腾讯日更）；仅支持 freq=day；逐日成分 in_universe",
+        lake=None,                            # ETF 走事实层 parquet（D:\A-data\fact\etf，旧名 parquet_v2/etf），无 lake 可探
+        note="ETF 事实层 fact/etf（旧名 parquet_v2/etf）双视图（CHESHI 迁移 + 腾讯日更）；仅支持 freq=day；逐日成分 in_universe",
     ),
     # ---------------- kline（**已退役的域**：判定保留、入口 fail-fast） ----------------
     "kline": DomainSpec(

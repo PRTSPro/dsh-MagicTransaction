@@ -159,7 +159,7 @@ def case_cli_range() -> None:
     from strategy.cli import main as cli_main
 
     #: 用一个**真实存在**的策略文件：否则先撞"策略文件不存在"，测不到本参数（第一版就踩了这个）
-    real = "E:\\A-data\\apps\\strategy\\examples\\crypto\\crypto_trend_daily.py"
+    real = "E:\\A-data\\apps\\strategy\\examples\\crypto\\trend_daily\\crypto_trend_daily.py"
     if not os.path.exists(real):
         global SKIP
         SKIP += 1

@@ -84,19 +84,6 @@ def is_regular_report(title: str) -> bool:
     return any(k in (title or "") for k in REGULAR_KEYS)
 
 
-def regular_report_row(title: str):
-    """定期报告标题 → (end_date, report_type)；不满足「披露日 > 报告期」的不变量时返回 None。
-
-    🔴 不变量：ann_date > end_date —— 定期报告不可能在报告期结束前披露。
-    实测库内曾有 32 条违反（发行保荐书/中期报告被错标成「年报 20261231」），
-    接替 tsh_disclosure_date 就是 PIT 前视 ⇒ 一律丢弃（宁缺勿错）。
-    """
-    end, name = parse_period(title)
-    if not end:
-        return None
-    return end, name
-
-
 # ---------------------------------------------------------------- 正文 markdown 范围
 #: 默认（scope='key'）要抽正文的：定期报告 + 事件类公告 —— AI 真正会读的东西。
 #: `all` = 全量（高峰日 1,463 份定期报告 × 数 MB PDF，抓取成本按小时计）；

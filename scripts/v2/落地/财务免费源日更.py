@@ -131,6 +131,20 @@ def _rc_of(fail_total: int, unavailable_total: int = 0) -> int:
     return 1 if fail_total else 0
 
 
+def _view_rc_of(res) -> int:
+    """把 `财务视图重铸.apply()` 的返回值压成 rc（**纯函数**，`--self-test` 钉死）。
+
+    🔴 2026-11-19 实测（DEF-20261119 系列 / 8a2 天天 rc=1）：`财务视图重铸.apply()`
+    的签名是 `-> tuple[int, dict]`，而调用点写的是 `_fv_rc = _fv.apply()` +
+    `return 0 if _fv_rc == 0 else 1` ⇒ **元组永远 != 0** ⇒ 视图全建出来了、复核也通过，
+    这一串行仍报 rc=1（daily-ingest 今天 4 轮全部红在 8a2，视图本身是好的）。
+    ⇒ 在这里把「元组/裸 int」两种形态统一压成 rc，别让返回值形态进判据。
+    """
+    if isinstance(res, tuple):
+        return int(res[0]) if res else 0
+    return int(res)
+
+
 def _record_period(con, filename: str, period: str, filehash: str, status: str) -> None:
     con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
                 ("gpcw", filename, period, filehash or "", 0, status))
@@ -162,6 +176,18 @@ def _self_test() -> int:
     ck("**不吞源能给的早年期**：19901231", not _is_source_unavailable("19901231"))
     ck("rc 语义：真 fail ⇒ 1", _rc_of(1, 27) == 1)
     ck("rc 语义：只有 unavailable ⇒ 0", _rc_of(0, 27) == 0)
+    # 🔴 2026-11-19（8a2 天天 rc=1 的真因）：`财务视图重铸.apply()` 返回 `(rc, info)` 元组。
+    #    负例化身：①调用点写回 `_fv_rc = _fv.apply()`（不压元组）⇒ 「成功元组 ⇒ 0」这条立刻红，
+    #    而 daily-ingest 的形态就是"视图全 ✓、这串行仍 rc=1"；②把 `_view_rc_of` 改成恒 0 ⇒
+    #    「失败元组 ⇒ 1」这条立刻红（所以不能拿"反正视图看着都好"当理由吞掉 rc）。
+    ck("视图 rc：成功元组 (0, {…}) ⇒ 0（不压元组 = 恒判红，8a2 的病灶）",
+       _view_rc_of((0, {"applied": 9})) == 0)
+    ck("视图 rc：失败元组 (1, {…}) ⇒ 1（真失败仍红）", _view_rc_of((1, {"failed": {"income": "x"}})) == 1)
+    ck("视图 rc：裸 int 0/1 也照旧（兼容 `apply()` 未来改签名）",
+       _view_rc_of(0) == 0 and _view_rc_of(1) == 1)
+    import inspect as _insp_fv
+    ck("接线钉：`main()` 里必须经 `_view_rc_of(` 压 rc（改回直接赋值 ⇒ 本条红）",
+       "_view_rc_of(" in _insp_fv.getsource(main))
     ck("登记表形状：26 个 8 位期号", len(UNAVAILABLE_PERIODS) == 26
        and all(len(p) == 8 and p.isdigit() for p in UNAVAILABLE_PERIODS))
     try:                                   # 账本一致性（只读；库不可用则显式跳过，不假绿）
@@ -412,6 +438,23 @@ def import_period(con, filename, filehash, force=False):
     if df is None or os.path.getsize(zp) < 1024:   # 预建空壳期文件(未到披露季)
         con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
                     ("gpcw", filename, period, filehash or "", 0, "empty"))
+        return 0
+    # 🔴 空壳不覆盖（2026-11-19，DEF-20261119-01 配套）：源侧 `gpcw20260930.zip` 只有 **4 家**
+    # （通达信自己发的空壳，zip 内 dat 9,408 B、头 max_count=4 —— 解析没错），而库里该期已是
+    # 东财补过的 5,605 行（`落地\财务东财补期.py`）。这里若照旧 `DELETE+INSERT`，会把补好的
+    # 全量换成 4 行，而台账写 `ok`、旧判据只判"期号存在" ⇒ **静默回退**、谁也发现不了。
+    # 判据：源侧行数不到库内该期行数的一半，且库内 ≥ 1000 行 ⇒ 不写，台账记 `stub-kept`
+    # （不算 `ok`：`status='ok'` 是回填/重建的权威口径，见 546/651/736 行的消费方式）。
+    try:
+        n_have = int(con.execute("SELECT COUNT(*) FROM src_gpcw WHERE period=?",
+                                 [period]).fetchone()[0])
+    except Exception:                              # noqa: BLE001
+        n_have = 0
+    if n_have >= 1000 and len(df) * 2 < n_have:
+        log(f"  {filename}: 源侧只有 {len(df):,} 行（库内 {n_have:,} 行）"
+            f" ⇒ **空壳不覆盖**，跳过写（补数走 落地\\财务东财补期.py）")
+        con.execute("INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)",
+                    ("gpcw", filename, period, filehash or "", len(df), "stub-kept"))
         return 0
     con.register("df_new", df)
     # 期文件新增科目列 → 自动扩表(原始层永丢不数据,字典层负责映射)
@@ -912,6 +955,7 @@ def main() -> int:
         # tushare 凭据双死 ⇒ 视图年列表冻结、新一年文件永远读不到、无人能重铸。
         # 现在挂到**在役链**（本脚本的 --重建视图）上，且视图改**目录扫描**（新文件自动可见）。
         _fv_rc = 0
+        _fv_info: dict = {}
         try:
             import importlib.util as _ilu
             from pathlib import Path as _P
@@ -919,13 +963,17 @@ def main() -> int:
             _sp = _ilu.spec_from_file_location("_fv_chain", _p)
             _fv = _ilu.module_from_spec(_sp)
             _sp.loader.exec_module(_fv)
-            _fv_rc = _fv.apply()
+            # 🔴 `apply()` 返回 `(rc, info)` 元组 ⇒ 必须先压成 rc（见 `_view_rc_of` 的病灶段）
+            _fv_out = _fv.apply()
+            _fv_rc = _view_rc_of(_fv_out)
+            _fv_info = (_fv_out[1] if isinstance(_fv_out, tuple) and len(_fv_out) > 1 else {})
         except Exception as _e:                                     # noqa: BLE001
             log(f"[视图] 九表目录扫描视图重铸失败：{type(_e).__name__}: {str(_e)[:160]}")
             _fv_rc = 1
         # 数据写方钩子：让 backup auto 判断要不要打快照（锚点变了才打）
         notify_backup()
-        emit(_fv_rc == 0, {"mode": "rebuild_view", "fact_views_rc": _fv_rc})
+        emit(_fv_rc == 0, {"mode": "rebuild_view", "fact_views_rc": _fv_rc,
+                           "fact_views": _fv_info})
         return 0 if _fv_rc == 0 else 1
 
     from mootdx.affair import Affair

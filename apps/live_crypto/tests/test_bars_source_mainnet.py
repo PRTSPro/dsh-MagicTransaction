@@ -485,7 +485,7 @@ def main() -> int:                                              # noqa: PLR0915
     # 「在役正本」= r5 家族（`crypto_magic_r5*.py`）：4h bar 行号年龄门槛的唯一使用者。
     #   r1/r2/r3 的 `rn` 是**事件序号**、r3 走装配层 `age_bars` —— 扫它们会误判，故不含。
     #   ⚠️ 部署切到新家族（r6 等）时，**先**把这里的 glob 跟上，否则本判据看不见新正本。
-    strat_files = sorted((REPO / "apps" / "strategy" / "examples" / "crypto").glob("crypto_magic_r5*.py"))
+    strat_files = sorted((REPO / "apps" / "strategy" / "examples" / "crypto").rglob("crypto_magic_r5*.py"))
     ok("S6a 找到在役策略正本（r5 家族，且含注册正本 crypto_magic_r5.py）",
        len(strat_files) >= 1 and any(p.name == "crypto_magic_r5.py" for p in strat_files),
        [p.name for p in strat_files])

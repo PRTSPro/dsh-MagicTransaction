@@ -70,7 +70,7 @@ python -m live doctor --strategy X          # 上线前自检
 
 ```bash
 %PY% scripts\v2\远端实盘.py status          # 两容器 + 版本 + 健康，一次看全
-%PY% scripts\v2\远端实盘.py deploy-strategy --file apps\strategy\examples\crypto\crypto_magic_r1_b.py  # 换策略（缺省=计划模式）
+%PY% scripts\v2\远端实盘.py deploy-strategy --file apps\strategy\examples\crypto\magic\crypto_magic_r1_b.py  # 换策略（缺省=计划模式）
 %PY% scripts\v2\远端实盘.py deploy-strategy --file ... --apply   # 真部署（不过自动回滚指针）
 %PY% scripts\v2\远端部署.py ssh -- 'docker logs --tail 20 adata-crypto'
 %PY% scripts\v2\远端部署.py put _img.tar.gz --remote-dir /srv/adata

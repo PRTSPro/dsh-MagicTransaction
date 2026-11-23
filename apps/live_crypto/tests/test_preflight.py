@@ -195,7 +195,7 @@ def test_strategy_source():
         # ⚠️ `parents[2]` 是 `apps/`；仓库根是 `parents[3]`（2026-10-28 写错过一次）
         os.environ["ADATA_CRYPTO_STRATEGY_FILE"] = str(
             Path(__file__).resolve().parents[3] / "apps" / "strategy" / "examples"
-            / "crypto" / "crypto_magic_r1_b.py")
+            / "crypto" / "magic" / "crypto_magic_r1_b.py")
         try:
             c = P.check_strategy()
         finally:
@@ -210,7 +210,7 @@ def test_strategy_vs_limits():
     import os
 
     magic = str(Path(__file__).resolve().parents[3] / "apps" / "strategy" / "examples"
-                / "crypto" / "crypto_magic_r1_b.py")
+                / "crypto" / "magic" / "crypto_magic_r1_b.py")
     old_s = os.environ.get("ADATA_CRYPTO_STRATEGY_FILE")
     old_p = os.environ.get("ADATA_RISK_PROFILE")
     try:
@@ -248,7 +248,7 @@ def test_p7_green_with_boss_numbers():
     import os
 
     magic = str(Path(__file__).resolve().parents[3] / "apps" / "strategy" / "examples"
-                / "crypto" / "crypto_magic_r1_b.py")
+                / "crypto" / "magic" / "crypto_magic_r1_b.py")
     keys = ("ADATA_CRYPTO_STRATEGY_FILE", "ADATA_RISK_PROFILE", "ADATA_RISK_EQUITY_CAP",
             "ADATA_RISK_MAX_NOTIONAL", "ADATA_RISK_MAX_LEVERAGE")
     old = {k: os.environ.get(k) for k in keys}

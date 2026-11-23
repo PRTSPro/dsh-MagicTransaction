@@ -92,7 +92,10 @@ _PY: list[dict] = [
     dict(domain="land", verb="加密事实层", kind="py", entry="scripts/v2/落地/加密事实层.py", stability="工作台", writes=True, machine=True, dry=True, doc="加密事实层落地（原始层 → `fact\\crypto` 天×档一文件；P1 规范 + P2 填充 + 断点续跑）"),
     dict(domain="land", verb="加密重建", kind="py", entry="scripts/v2/落地/加密重建.py", stability="工作台", writes=True, machine=True, dry=True, doc="加密业务层 v2 批量重建器（事实层 → ducklake_crypto_v2，月×档 一个事务）"),
     dict(domain="land", verb="加密日更", kind="py", entry="scripts/v2/落地/加密日更.py", stability="稳定", writes=True, machine=True, dry=True, doc="加密日更落地（Binance 免费公共源 → ducklake_crypto_v2）"),
+    dict(domain="land", verb="加密mark补史", kind="py", entry="scripts/v2/落地/加密mark补史.py", stability="工作台", writes=True, machine=True, dry=True, doc="把 `crypto.funding.mark_price` 的历史空洞用 Binance Vision `markPriceKlines(1h)` 月档（缺则日档兜底）补齐：**只写原始层 + 事实层**，只补坏行（NULL/≤0/NaN/inf），已有有效值一行不改；`_meta` 额外写 `mark_filled_from/mark_filled_rows/mark_unfilled_rows` 三个 attestation 键；`source_kind=lake_baseline` 的日默认跳过（不许谎报 raw）。子命令 `--plan/--apply/--verify/--self-test`，另有 `--dry-run` 真只读与 `--until/--pause-window` 时间闸；`--json` 走 envelope schema=1；**不写业务层**（装载归 `加密重建.py --load-day`）。"),
+    dict(domain="land", verb="加密metrics补史", kind="py", entry="scripts/v2/落地/加密metrics补史.py", stability="工作台", writes=True, machine=False, dry=True, doc="加密 metrics_5m **历史补史**（REST `/futures/data/*` 只有 30 天滚动窗 ⇒ 全史只能取 Binance Vision 日档）：原始层 → 事实层，JSONL checkpoint 断点续跑 + 幂等；子命令 `plan/run/verify/neg-test/selftest-dry/selftest-window`，覆盖表与失败分桶落 `工作区\\加密历史维度补全_<日期>\\`；`run` 支持 `--dry-run`（只读预演）与两个时间闸 `--until HH:MM`（到点优雅收工、rc=0）/`--pause-window 起-止,...`（窗口内不派新单，避开 08:30/11:15/15:15 日更写窗）；**不写业务层**（装载归 `加密重建.py`）。"),
     dict(domain="land", verb="加密维持保证金档位", kind="py", entry="scripts/v2/落地/加密维持保证金档位.py", stability="工作台", writes=False, machine=True, dry=True, doc="加密维持保证金档位.py —— 生成**逐符号**维持保证金档位 + 强平清算费率"),
+    dict(domain="land", verb="加密统计族派生", kind="py", entry="scripts/v2/落地/加密统计族派生.py", stability="工作台", writes=True, machine=True, dry=True, doc="加密统计族派生（metrics_5m 事实层 → 统计族三表 `open_interest`/`long_short`/`taker_ratio` 事实层，`period='5m'` 与既有 `1h` 并存）：只写事实层、原始层不动、业务层由 `加密重建.py --load` 带过去；逐格 NULL（禁 0 填充/禁前值），`taker_ratio.buy_vol/sell_vol` 按源缺列全 NULL；落盘走官方写口 `加密事实层.archive_fact_upsert`（合并 + 缩水守卫 + `_meta.rows` 自校验），`attest` 记 `derived_from/period/source_rows/covered_symbols`；子命令 `plan/apply/verify` + `--dry-run` + `--self-test`（9 例）；判据 = 落地回归 CRYPTOSTATS-01a/b/c。"),
     dict(domain="land", verb="加密杠杆与下单规则", kind="py", entry="scripts/v2/落地/加密杠杆与下单规则.py", stability="工作台", writes=False, machine=True, dry=True, doc="加密杠杆与下单规则.py —— 生成**逐标的杠杆档位**（P0-2）与**下单过滤器**（step/tick/minNotional，P1-2）"),
     dict(domain="land", verb="复权因子xdxr", kind="py", entry="scripts/v2/落地/复权因子xdxr.py", stability="稳定", writes=False, machine=True, dry=False, doc="T3b · 落地_复权因子xdxr(免费源自算)"),
     dict(domain="land", verb="复权因子落地", kind="py", entry="scripts/v2/落地/复权因子落地.py", stability="一次性", writes=False, machine=True, dry=False, retired=True, doc="T3 · 落地_复权因子【已退役 2026-10-19】"),
@@ -112,6 +115,9 @@ _PY: list[dict] = [
     dict(domain="land", verb="行业分类", kind="py", entry="scripts/v2/落地/行业分类.py", stability="工作台", writes=False, machine=True, dry=False, doc="手工专用：行业分类维表 —— 从东财每日估值表构建**带时点**的行业维表 biz.dim_industry。"),
     dict(domain="land", verb="补落调样公告", kind="py", entry="scripts/v2/落地/补落调样公告.py", stability="工作台", writes=False, machine=False, dry=True, doc="把\"中证调样公告链\"的**源数据**落进原始层（域 `pool`）—— 7 个 csi 池的重建输入。"),
     dict(domain="land", verb="财务免费源日更", kind="py", entry="scripts/v2/落地/财务免费源日更.py", stability="稳定", writes=True, machine=True, dry=True, doc="财务免费源日更（`--fact-backfill`/`--fact-force`/`--fact-from-lake`/`--fact-coverage`）—— 通达信 gpcw 期文件 → ducklake_fin（DEF-20261110-62）"),
+    # 2026-11-19 补登记（F11 未登记判红）：东财补 gpcw 空壳期；**只有 `--plan` 没有 `--dry-run`**
+    # ⇒ `dry=False` 是实测真话（`--plan` 只读但不叫这名，F20 只认字面 `--dry-run`）。
+    dict(domain="land", verb="财务东财补期", kind="py", entry="scripts/v2/落地/财务东财补期.py", stability="工作台", writes=True, machine=True, dry=False, doc="东财 F10/DMSK 补 gpcw **空壳期**（`--plan` 只读 / `--apply` 写 / `--verify` 三方核对 / `--self-test`）—— 原始层 raw/gpcw + 事实层 gpcw_src（合并 TDX 优先）+ fin.src_gpcw 逐期 DELETE+INSERT（写后读回 fail-closed）+ 台账 `gpcw-em` 一行；配套 8a「空壳不覆盖」守卫（DEF-20261119-01）"),
     dict(domain="land", verb="财务公告流", kind="py", entry="scripts/v2/落地/财务公告流.py", stability="一次性", writes=True, machine=True, dry=False, retired=True, doc="⑪ 落地_财务公告流【已退役 2026-10-05】"),
     dict(domain="land", verb="财务指标工厂", kind="py", entry="scripts/v2/落地/财务指标工厂.py", stability="稳定", writes=True, machine=True, dry=True, doc="⑩ 财务指标工厂:gpcw 三大报表 → fina_indicator 派生指标(ind_calc 表)"),
     dict(domain="land", verb="财务数据落地", kind="py", entry="scripts/v2/落地/财务数据落地.py", stability="一次性", writes=False, machine=False, dry=True, retired=True, doc="T6 · 落地_财务数据【已退役 2026-10-19】"),
@@ -125,7 +131,9 @@ _PY: list[dict] = [
     dict(domain="qc", verb="A股制度与流动性实测", kind="py", entry="scripts/v2/质检/A股制度与流动性实测.py", stability="工作台", writes=False, machine=True, dry=False, doc="A股制度与流动性实测：用本机全量分钟数据实证交易制度约束与容量锚。"),
     dict(domain="qc", verb="缺口账本导出", kind="py", entry="scripts/v2/质检/缺口账本导出.py", stability="工作台", writes=False, machine=True, dry=False, doc="缺口账本导出：把正本 `_state\\缺口账本\\<域>.json` 导成容器可读的扁平副本 `accepted_gaps.json`（C3/P4/H5 的唯一输入），`--check` 判正本↔副本是否同步；已挂 `远端实盘.py deploy`（up 之前自动同步）。"),
     dict(domain="qc", verb="CLI体检", kind="py", entry="scripts/v2/质检/CLI体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」"),
+    dict(domain="qc", verb="研究工场体检", kind="py", entry="scripts/v2/质检/研究工场体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="研究工场域 · 资产体检（F1~F8，只做静态/秒级检查）—— 门禁域「研究工场域」；`--self-test` 用变异实证 F2/F3/F5 真能红。"),
     dict(domain="qc", verb="孤儿进程", kind="py", entry="scripts/v2/质检/孤儿进程.py", stability="稳定", writes=False, machine=True, dry=False, doc="孤儿进程体检（门禁「孤儿进程」域）：年龄 ≥6h + 工作区空闲 ≥2h ⇒ 卡死嫌疑；父进程已死 ⇒ 孤儿；只报不杀。"),
+    dict(domain="qc", verb="进程树", kind="py", entry="scripts/v2/进程树.py", stability="稳定", writes=False, machine=True, dry=False, doc="进程树收尾（2026-11-19 原始层质检孤儿事故的修复本体，属**预防**；与上一条「孤儿进程」= **探测**互补）：Job Object(`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) 让后代活不过父进程；`kill_tree` / `run(timeout=)` 收整棵树并轮询复核；`alive()` 只读查询（不杀）。**不改判据**：只决定「进程怎么死」，不决定「数据合不合格」。`--self-test` 24 例真起「父→子→孙」；`ADATA_NO_PROC_JOB=1` 是排障开关与自检对照组。"),
     dict(domain="qc", verb="工作区归档体检", kind="py", entry="scripts/v2/质检/工作区归档体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="工作区归档台账 ↔ E 盘 junction 一致性判据（门禁「工作区归档域」W1~W5，含 8 例自检）。"),
     dict(domain="qc", verb="ETF质检", kind="py", entry="scripts/v2/质检/ETF质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="ETF 域质检 —— 事实层 + **公司行为事件表**的可跑判据（2026-10-11 新增，已挂门禁）；2026-11-12 增 E8 源侧健康度（etf_source_health.json，连续 2 个交易日 <90% 判红）"),
     dict(domain="qc", verb="lake视图路径", kind="py", entry="scripts/v2/质检/lake视图路径.py", stability="稳定", writes=False, machine=True, dry=False, doc="lake 视图路径门禁：在役 lake 的视图定义 / 数据文件路径必须只引用本仓（E:\\A-data）。"),
@@ -187,9 +195,10 @@ _PY: list[dict] = [
          stability="稳定", writes=True, machine=True, dry=True,
          doc="加密逐日逐档覆盖缺口自愈（找缺口 → vision 静态站补 kline / REST 补统计族；**只补原始层**）"),
     dict(domain="land", verb="加密静态站补数", kind="py", entry="scripts/v2/落地/加密静态站补数.py",
-         stability="稳定", writes=True, machine=True, dry=False,
+         stability="稳定", writes=True, machine=True, dry=True,
          doc="用 data.binance.vision 静态站补 kline 原始层（**只落原始层、不写库**；不占 API weight、无保留期）"
-             "—— 2026-10-30 从工作区转正（原 `_vision补原始层.py`，被日更 n2b 每天调用）"),
+             "—— 2026-10-30 从工作区转正（原 `_vision补原始层.py`，被日更 n2b 每天调用）；"
+             "2026-11-19 补 `--dry-run`（真只读：只打计划、不下载不落盘；自检比对原始层 mtime/sha256 前后一致）"),
     dict(domain="qc", verb="加密生产就绪验收", kind="py", entry="scripts/v2/质检/加密生产就绪验收.py",
          stability="稳定", writes=False, machine=True, dry=False,
          doc="加密域生产就绪验收（C16 覆盖率 / C15+V1~V8 / --audit 三月 / 运维自动化 四组判据，任一组红即 rc=1）"),
@@ -201,11 +210,13 @@ _PY: list[dict] = [
     #   （C3 的 `fact_stale` → 重做事实层 + 重载业务层），2026-10-30 新增时**漏登记** ⇒ 门禁
     #   「CLI 注册表」F11（未登记）与「CLI 契约」F6 同时红。它经子进程写 fact + lake ⇒ writes=True。
     dict(domain="qc", verb="加密事实层自愈", kind="py", entry="scripts/v2/质检/加密事实层自愈.py",
-         stability="稳定", writes=True, machine=True, dry=False,
-         doc="加密「事实层落后」自愈（C3 fact_stale → 重做 + 重载，带安全判据；挂 cryptonight 的 n2c）"),
+         stability="稳定", writes=True, machine=True, dry=True,
+         doc="加密「事实层落后」自愈（C3 fact_stale → 重做 + 重载，带安全判据；挂 cryptonight 的 n2c）"
+             "；2026-11-19 补 `--dry-run` 字面旗标（本就默认干跑；两者同给时 `--dry-run` **优先**，自检 ⑥⑦ 钉死）"),
     dict(domain="qc", verb="原始层开关一致性", kind="py", entry="scripts/v2/质检/原始层开关一致性.py", stability="稳定", writes=True, machine=True, dry=False, doc="原始层开关一致性（`ADATA_RAW_LAYER`）—— **只问谓词，不落盘**。"),
     dict(domain="qc", verb="原始层接入", kind="py", entry="scripts/v2/质检/原始层接入.py", stability="稳定", writes=True, machine=True, dry=False, doc="原始层**接入覆盖**判据：取源的落地脚本必须落原始层（AGENTS 3b「任何数据第一步只能落原始层」）。"),
     dict(domain="qc", verb="原始层质检", kind="py", entry="scripts/v2/质检/原始层质检.py", stability="稳定", writes=False, machine=True, dry=False, doc="原始层质检 —— 「lake 有数据 ⇒ 原始层必须有源原样字节」的机械判据。"),
+    dict(domain="qc", verb="原始层对拍", kind="py", entry="scripts/v2/质检/原始层对拍.py", stability="工作台", writes=False, machine=True, dry=False, doc="原始层↔事实层**逐值对拍**（A 股 1min，R0~R6）：价格全等 / 分钟集合全等 / 逐分钟成交量 ≤100 股 / 合计 Σvol ≤5e-4，`qt` 快照=当日时再判 Σamount 相对差 ≤3% —— 替代 `amount≈vol*close` 的恒等式自证（2026-11-17 接替 `每日质检_0210` ③-1 周一题）。"),
     dict(domain="qc", verb="发现回归", kind="py", entry="scripts/v2/质检/发现回归.py", stability="工作台", writes=False, machine=True, dry=False, doc="发现回归 —— 机械核验「历史审查发现」的现状：仍在 / 已改 / 符号消失 / 文件消失。"),
     dict(domain="qc", verb="台账体检", kind="py", entry="scripts/v2/质检/台账体检.py", stability="工作台", writes=False, machine=True, dry=False, doc="台账体检 —— 防「台账自己漂移」（只读）。"),
     dict(domain="qc", verb="因子对拍", kind="py", entry="scripts/v2/质检/因子对拍.py", stability="稳定", writes=False, machine=True, dry=False, doc="因子对拍.py —— 因子(alpha)子系统的**跨实现对拍**正本（门禁「因子域」，2026-10-08 新增）。"),
@@ -237,6 +248,7 @@ _PY: list[dict] = [
     dict(domain="qc", verb="模块级引用顺序检查", kind="py", entry="scripts/v2/质检/模块级引用顺序检查.py", stability="稳定", writes=False, machine=True, dry=False, doc="模块级引用顺序检查（2026-10-18 新增；事故来源见下）。"),
     dict(domain="qc", verb="池库体检", kind="py", entry="scripts/v2/质检/池库体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="池库体检 —— 池资产台账 + pit 真伪 + 区间守恒审计（人机双接口）"),
     dict(domain="qc", verb="宽度对拍", kind="py", entry="scripts/v2/质检/宽度对拍.py", stability="稳定", writes=False, machine=True, dry=False, doc="显示宽度对拍（硬性约定 3）—— 24 条固定探针跑 Python 与 Rust 两份实现，要求逐字节相等且等于金标；判据自检 target"),
+    dict(domain="qc", verb="分层体检", kind="py", entry="scripts/v2/质检/分层体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="分层体检（2026-11-18，DEF-20261111-02/40/37/78）—— 结构棘轮四合一：A 新增 py 必须登记（根不收新 py，A2 新增 py 带 groupby/np.* 计算特征即红）+ B 九表清单只许一处正本 + C 私有 envelope 新增即红 + D 中文宽度写法逐文件只减不增；基线 `质检/分层体检基线.json`，`--dump-baseline` 重铸，`--self-test` 18 例。"),
     dict(domain="qc", verb="注册表同构判据", kind="py", entry="scripts/v2/质检/注册表同构判据.py", stability="稳定", writes=False, machine=True, dry=False, doc="lake 注册表同构判据 —— 门禁域「注册表同构」/「注册表同构（自检）」"),
     dict(domain="qc", verb="生成T9金标", kind="py", entry="scripts/v2/质检/生成T9金标.py", stability="一次性", writes=False, machine=False, dry=True, doc="T9 金标（golden fixture）重生成器 —— E 盘 lake 版（2026-10-13 深度审查资产化）。"),
     dict(domain="qc", verb="知识库检索验收", kind="py", entry="scripts/v2/质检/知识库检索验收.py", stability="稳定", writes=False, machine=False, dry=False, doc="知识库检索验收（B5，2026-10-06）—— 30 题金题集上的机械判据。"),
@@ -256,6 +268,7 @@ _PY: list[dict] = [
     dict(domain="qc", verb="量级合理性", kind="py", entry="scripts/v2/质检/量级合理性.py", stability="稳定", writes=False, machine=True, dry=False, doc="量级合理性判据（数据层）"),
     dict(domain="qc", verb="门禁", kind="py", entry="scripts/v2/质检/门禁.py", stability="稳定", writes=False, machine=True, dry=True, doc="全项目统一门禁（2026-10-01 review #28 新增）—— **单例锁**：同一时刻只允许一个实例，被占时本轮不执行、返回 rc=4（非失败）；不写数据层（只写 _state/门禁.lock 与 logs/）。"),
     dict(domain="qc", verb="门禁可信度", kind="py", entry="scripts/v2/质检/门禁可信度.py", stability="稳定", writes=False, machine=True, dry=False, doc="门禁可信度（元判据）—— 回答「**门禁自己可不可信**」，而不是「数据对不对」。"),
+    dict(domain="qc", verb="看板指标库", kind="py", entry="scripts/v2/质检/看板指标库.py", stability="稳定", writes=False, machine=True, dry=False, doc="看板指标库 —— 门禁「看板指标库」域载体：仪表台 K 线看板的加密指标库（v1.2.0）必须「源码 = 构建 = 可算」（2026-11-14，第 83 域）。"),
     dict(domain="qc", verb="影响面", kind="py", entry="scripts/v2/质检/影响面.py", stability="实验", writes=False, machine=True, dry=False, doc="影响面：改动路径 → 该跑哪些门禁域（门禁 `--affect` 的推导器，B1 2026-10-30）；共享层/载体/inputs 三条规则，**未登记路径 fail-closed rc=4**（不猜、不静默退化）。"),
     dict(domain="qc", verb="门禁域清单生成", kind="py", entry="scripts/v2/质检/门禁域清单生成.py", stability="工作台", writes=False, machine=False, dry=False, doc="生成 `.agents/docs/门禁域清单与演进.md` 的「当前域清单」（机械生成，**别手改那张表**）"),
     dict(domain="qc", verb="预设体检", kind="py", entry="scripts/v2/质检/预设体检.py", stability="稳定", writes=False, machine=True, dry=False, doc="预设体检 —— DSH 双模式预设（dev 开发模式 / prod 生产模式）的机械判据。"),
@@ -264,6 +277,11 @@ _PY: list[dict] = [
     dict(domain="qc", verb="数据水位", kind="py", entry="scripts/v2/质检/数据水位.py", stability="稳定", writes=False, machine=True, dry=False, doc="九域数据水位直判（实测 vs 应有：交易日 / UTC 日 / 报告期 / 池覆盖）—— 门禁「数据水位（九域）」域；只查库、不读代理指标；`--stub 域=日期` 只能把水位改旧、改新 rc=2（不许刷绿）；`--self-test` 16 例。"),
     dict(domain="qc", verb="产能账", kind="py", entry="scripts/v2/质检/产能账.py", stability="稳定", writes=False, machine=True, dry=False, doc="每域产能账（需求 p50/p90/max vs 预算 = min(Σ步超时, tasks.json timeoutSec)，比值按 p90、被杀轮计入超预算）—— 日更前置一行摘要 + `capacity.degraded` 台账；对拍 `机械_*.json` 实测 ≤20%；`--self-test` 11 例。"),
     dict(domain="app", verb="交付图表", kind="py", entry="scripts/v2/交付图表.py", stability="工作台", writes=False, machine=True, dry=False, doc="交付图表（2026-11-06）—— 老板「总收益多少 + 月度收益热力图」的固定出口：读 run 九件套出三联热力图 PNG + 打印总收益（金额+%），`--append-md` 把交付块幂等写进交付读数 md。"),
+    # 🔴 2026-11-23（10:00 晨检轮修 F11）：**策略库布局** = 门禁第 86 域（2026-11-22 新增）的判据载体，
+    #    11-22 建域时漏登记本表 ⇒ 门禁「CLI 注册表」F11 与「CLI 契约」同时红（`adata help` 看不到它）。
+    #    `stability="稳定"` 的依据 = 注册表口径「被 `门禁.py` 引用」；纯静态（扫目录 + 读 spec + 校验 sha，
+    #    不连 lake、不跑回测）⇒ `writes=False`；有 `--json`（envelope schema=1）、无 `--dry-run`。
+    dict(domain="qc", verb="策略库布局", kind="py", entry="scripts/v2/质检/策略库布局.py", stability="稳定", writes=False, machine=True, dry=False, doc="策略库布局域 · 正式/迭代分离 + 正式版声明（判据 L1~L5，门禁第 86 域）：家族根 = 正式注册版（须有同名 .spec.json，且 registration.code_sha256 绑定当前 .py）/ `versions\\` = 迭代版 / `_retired\\` 不扫；扁平 `examples\\<域>\\*.py` = 遗留（crypto 红 / ashare·fut WARN）；`--self-test` 变异实证 L2/L3/L4/L5 能红。"),
 ]
 
 # ─────────────────────────────────────────────────────────── Rust 侧（md_tools 子命令，12 个）

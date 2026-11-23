@@ -41,7 +41,9 @@ from apps.live_crypto import bars_cache as bc                            # noqa:
 from apps.live_crypto import monitor                                    # noqa: E402
 from apps.live_crypto.intraday import UnsupportedUniverse, load_spec     # noqa: E402
 
-V3 = _REPO / "apps" / "strategy" / "examples" / "crypto" / "crypto_trend_daily_v3.py"
+V3 = _REPO / "apps" / "strategy" / "examples" / "crypto" / "_retired" / "crypto_trend_daily_v3.py"
+#: 2026-11-22：v3 已归档 —— 本条测的是 monitor 的「种子/窗口」逻辑，用哪份策略文件不重要，
+#: 仍读归档副本（保证不改判据、不改被测实现）。
 PASS = FAIL = 0
 
 

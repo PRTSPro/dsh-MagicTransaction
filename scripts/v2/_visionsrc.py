@@ -127,16 +127,6 @@ def daily_available_until(today: date | None = None) -> date:
     return t - timedelta(days=max(0, int(DAILY_LAG_DAYS)))
 
 
-def parse_month_flag(s: str) -> date:
-    """`--start 2023-01` / `2023-01-01` / `2023-01-15` → 该日（月粒度时取月首）。"""
-    s = str(s or "").strip().replace("/", "-")
-    if len(s) == 7:
-        return month_start(int(s[:4]), int(s[5:7]))
-    if len(s) == 10:
-        return datetime.strptime(s, "%Y-%m-%d").date()
-    raise VisionError(f"日期写法不认识：{s!r}（要 2023-01 / 2023-01-01）")
-
-
 # ---------------------------------------------------------------- 任务规划
 
 def plan_jobs(symbols, freqs, lo: date, hi: date, *, today: date | None = None) -> dict:

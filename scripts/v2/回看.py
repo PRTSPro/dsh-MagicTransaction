@@ -31,10 +31,11 @@ r"""回看与自我优化 —— 一个模块管两件资产：① **DSH 会话�
                      # 采集：会话归档（对话/轨迹/状态）+ 操作台账 + PS 历史 + 重建索引
     回看.py list     [--days N] [--source X] [--tool T] [--errors] [--limit N] [--json]   # 操作流水
     回看.py stats    [--days N] [--json]                        # 操作汇总（按来源/工具/天）
-    回看.py sessions [--days N] [--limit N] [--json]            # 会话清单（归档资产）
+    回看.py sessions [--days N] [--limit N] [--json]            # 会话清单（窗口=活动区间，不是创建日）
     回看.py show SID [--head N]                                 # 看某段会话：路径 + 首问 + 摘要
     回看.py 分析     [--json]                                   # 四维度复盘（自动化/backlog/效率/洞察）
     回看.py 索引     [--json]                                   # 只重建 索引.md / 索引.json
+    回看.py audit-index [--reindex] [--json]                    # 索引/状态/归档文件一致性审计 + 窗口口径对照
     回看.py run -- <命令...>                                    # 兜底：包一层，rc/输出尾/产物全记
     回看.py hook     install|status|uninstall [--every MIN=30] [--json]   # 被动触发（计划任务）
     回看.py --self-test
@@ -265,6 +266,38 @@ def _sessions_sorted(arc: dict) -> list:
     return ss
 
 
+def _last_active(m: dict) -> int:
+    r"""会话的**最后活动时刻**（epoch ms）= `max(tmax, createdAt, tmin)`。
+
+    🔴 2026-11-15 加（DEF-20261115-02 根因）：DSH 会话是**可恢复续用**的 —— 同一段会话能跨
+    好几天反复续聊，`createdAt` 只记"第一次开"，`tmax` 才记"最后一次动"。窗口查询若按
+    `createdAt` 截断，那么"创建于 11-12、一直干到 11-14"的长会话在 `--days 2/3` 下**整段消失**：
+    实测 `session-6ebdfe8f-…`（创建 11-12 20:06、最后活动 11-14 21:14、50 用户轮）就是被这样漏掉的，
+    下游 `复盘.py::write_dialog_index` 的"区间重叠"口径再对也救不回来（输入已被砍掉）。
+    """
+    vals = []
+    for k in ("tmax", "createdAt", "tmin"):
+        try:
+            v = int(m.get(k) or 0)
+        except Exception:                                             # noqa: BLE001
+            v = 0
+        if v:
+            vals.append(v)
+    return max(vals) if vals else 0
+
+
+def _ms_of(m: dict, *keys: str) -> int:
+    """按给定顺序取第一个非零毫秒值（缺/坏 ⇒ 0）。窗口与审计共用的取时刻口径。"""
+    for k in keys:
+        try:
+            v = int(m.get(k) or 0)
+        except Exception:                                             # noqa: BLE001
+            v = 0
+        if v:
+            return v
+    return 0
+
+
 def build_index(arc: dict | None = None) -> dict:
     """从 状态.json 重建 索引.md / 索引.json（人读 + 机器接口）。
 
@@ -374,11 +407,30 @@ def _preset_label(m: dict) -> str:
 
 
 def cmd_sessions(a) -> int:
+    r"""会话清单。`--days N` 的口径 = **活动区间与最近 N 天有重叠**（不是"创建于最近 N 天"）。
+
+    🔴 2026-11-15 修（DEF-20261115-02）：旧实现只按 `createdAt` 截断 ⇒ 被恢复续用的长会话
+    （如 `session-6ebdfe8f-…`：创建 11-12 20:06、干到 11-14 21:14、50 用户轮）在 `--days 2/3`
+    下**整段消失**；`复盘.py::write_dialog_index` 自己在第二级按区间重叠筛（口径正确）也救不回来
+    —— 输入已被砍掉 ⇒ 2026-11-14 的 `对话索引.md` 里老板 6 轮真人指令整段缺席。
+    现口径与本仓 `scan_sessions` / `复盘.py` 一致：`tmax`（缺则 tmin/createdAt）≥ cutoff。
+    """
     arc = _load_archive()
     ss = _sessions_sorted(arc)
+    n_created = n_resumed = 0
     if getattr(a, "days", 0):
         cutoff = (datetime.now(CST) - timedelta(days=a.days)).timestamp() * 1000
-        ss = [m for m in ss if (m.get("createdAt") or m.get("tmin") or 0) >= cutoff]
+        keep = []
+        for m in ss:
+            if _ms_of(m, "createdAt", "tmin") >= cutoff:              # 创建于窗口内
+                keep.append(m)
+                n_created += 1
+            elif _last_active(m) >= cutoff:                           # 创建更早，但窗口内动过
+                keep.append(m)
+                n_resumed += 1
+        ss = keep
+        # 窗口视图按**最后活动**倒序：最近动过的才是首要线索（创建时刻仍单列在表里）
+        ss.sort(key=lambda m: (_last_active(m), _ms_of(m, "createdAt", "tmin")), reverse=True)
     want = (getattr(a, "preset", "") or "").strip()
     if want:
         ss = [m for m in ss if (m.get("preset") or "") == want]
@@ -387,11 +439,15 @@ def cmd_sessions(a) -> int:
         ss = ss[: a.limit]
     if not a.json:
         print("会话归档：%s    命中 %d 段（显示 %d）" % (ARCHIVE, total, len(ss)))
-        rows = [[str(i), _ms2txt(m.get("createdAt") or m.get("tmin")), _short_sid(m.get("id")),
-                 _preset_label(m), str(m.get("title") or "")[:30], m.get("n_user"), m.get("n_ptc")]
+        if getattr(a, "days", 0):
+            print("  窗口口径：最近 %d 天**有活动**（按最后活动倒序）⇒ 窗口内新建 %d 段 ｜ "
+                  "窗口内续用 %d 段（创建更早、窗口内仍动过）" % (a.days, n_created, n_resumed))
+        rows = [[str(i), _ms2txt(_ms_of(m, "createdAt", "tmin")), _ms2txt(_last_active(m)),
+                 _short_sid(m.get("id")), _preset_label(m), str(m.get("title") or "")[:30],
+                 m.get("n_user"), m.get("n_ptc")]
                 for i, m in enumerate(ss, 1)]
-        print(LOG._table([("#", True), ("时间", False), ("会话", False), ("模式", False),
-                          ("标题", False), ("用户轮", True), ("底层调用", True)], rows))
+        print(LOG._table([("#", True), ("创建", False), ("最后活动", False), ("会话", False),
+                          ("模式", False), ("标题", False), ("用户轮", True), ("底层调用", True)], rows))
         all_ = _sessions_sorted(arc)
         n_sel = sum(1 for m in all_ if m.get("preset_source") == "selected")
         n_ses = sum(1 for m in all_ if m.get("preset") and m.get("preset_source") != "selected")
@@ -401,8 +457,171 @@ def cmd_sessions(a) -> int:
         print("  图例：开发/生产 = 本仓预设 ｜ 创造/PTC/标准/极简 = DSH 原生 ｜ "
               "* = 值来自会话创建快照（未经 selected 确认）")
     if a.json:
-        _env("sessions", True, {"n": total, "shown": len(ss), "archive": str(ARCHIVE), "sessions": ss})
+        out = []
+        for m in ss:
+            d = dict(m)                        # 浅拷贝：别把 last_active_ms 写进状态里的原件
+            d["last_active_ms"] = _last_active(m)
+            out.append(d)
+        _env("sessions", True, {"n": total, "shown": len(ss), "archive": str(ARCHIVE),
+                                "window_days": getattr(a, "days", 0),
+                                "n_created": n_created, "n_resumed": n_resumed,
+                                "sessions": out})
     return 0
+
+
+#: `audit-index` 的窗口对照天数：给出「按 createdAt 截断」vs「按活动区间截断」的差额读数
+#: （DEF-20261115-02 要求 days=2/3 各给差额；口径变更前后各跑一次即可对比）。
+AUDIT_WINDOW_DAYS = (2, 3)
+
+
+def _window_diff(ss: list, days: int, now_ms: int | None = None) -> dict:
+    """窗口对照（只读）：`days` 天内两种截断口径各命中多少段、差在哪几段。
+
+    · 旧口径 `n_created` = `createdAt`（缺则 tmin）≥ cutoff；
+    · 新口径 `n_interval` = `_last_active` ≥ cutoff（= 活动区间与"最近 N 天"有重叠）；
+    · `n_lost` = 旧口径漏掉、新口径才收进来的段（"被恢复续用的老会话"）。
+    """
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    cutoff = now_ms - days * 86400 * 1000
+    created = [m for m in ss if _ms_of(m, "createdAt", "tmin") >= cutoff]
+    active = [m for m in ss if _last_active(m) >= cutoff]
+    cids = {str(m.get("id") or "") for m in created}
+    lost = [m for m in active if str(m.get("id") or "") not in cids]
+    return {"days": days, "n_created": len(created), "n_interval": len(active),
+            "n_lost": len(lost),
+            "lost": [{"id": str(m.get("id") or ""),
+                      "created": _ms2txt(_ms_of(m, "createdAt", "tmin")),
+                      "last_active": _ms2txt(_last_active(m)),
+                      "n_user": m.get("n_user")}
+                     for m in sorted(lost, key=_last_active, reverse=True)]}
+
+
+def audit_index_doc(state: dict | None = None, index: dict | None = None) -> dict:
+    r"""索引/状态/归档文件 **一致性审计**（纯读；`--self-test` ⑱ 与 `audit-index` 共用本实现）。
+
+    判据（任一不满足 ⇒ `ok=False`，`n_diffs` 给项数）：
+      ① `索引.json` 的 sid 集合 == `状态.json` 的 sid 集合（双向差集都为空）；
+      ② 每个 sid：`索引.tmax` **不早于** `状态.tmax`（索引行必须跟着状态行走）；
+      ③ `对话\<sid>.md` / `轨迹\<sid>.jsonl` 的集合 == `状态.json` 的 sid 集合。
+    附带读数（**不参与判定**）：`windows` = 各窗口天数下两种截断口径的差额（见 `_window_diff`）、
+    `processed_at_lag`（索引处理时刻落后状态，只影响"索引有多新"，不改内容）。
+
+    ⚠️ 本函数**不修**任何东西；要修 = `audit-index --reindex`（先 `build_index()` 再审计，幂等）。
+    2026-11-15 背景：复盘轮怀疑"索引陈旧"导致漏段，逐字段实测**推翻**（961 段全一致）——
+    真根因是 `cmd_sessions` 的窗口口径。本判据留下来当**防回归**：索引/状态一旦真的漂移，当场红。
+    """
+    st = state if state is not None else _load_archive()
+    ip = ARCHIVE / "索引.json"
+    index_missing = not ip.is_file()
+    index_corrupt = ""
+    if index is not None:
+        idx = index
+    elif index_missing:
+        idx = {"sessions": []}
+    else:
+        try:
+            idx = json.loads(ip.read_text(encoding="utf-8"))
+        except Exception as e:                                        # noqa: BLE001
+            idx, index_corrupt = {"sessions": []}, str(e)[:120]
+    S = {str(k): (v or {}) for k, v in (st.get("sessions") or {}).items()}
+    I, blank_ids = {}, []
+    for m in (idx.get("sessions") or []):
+        m = m or {}
+        sid = str(m.get("id") or "")
+        if not sid:
+            blank_ids.append(m)
+            continue
+        I[sid] = m
+    missing_in_index = sorted(set(S) - set(I))
+    missing_in_state = sorted(set(I) - set(S))
+    tmax_lag, pt_lag = [], []
+    for sid in sorted(set(S) & set(I)):
+        a_t, b_t = _ms_of(S[sid], "tmax"), _ms_of(I[sid], "tmax")
+        if b_t < a_t:
+            tmax_lag.append({"id": sid, "state_tmax": a_t, "index_tmax": b_t,
+                             "lag_s": int((a_t - b_t) / 1000)})
+        pa, pb = str(S[sid].get("processed_at") or ""), str(I[sid].get("processed_at") or "")
+        if pa and pb and pa > pb:
+            pt_lag.append({"id": sid, "state": pa, "index": pb})
+    d_dir, t_dir = ARCHIVE / "对话", ARCHIVE / "轨迹"
+    md = {p.stem for p in d_dir.glob("*.md")} if d_dir.is_dir() else set()
+    tr = {p.stem for p in t_dir.glob("*.jsonl")} if t_dir.is_dir() else set()
+    md_only, md_missing = sorted(md - set(S)), sorted(set(S) - md)
+    tr_only, tr_missing = sorted(tr - set(S)), sorted(set(S) - tr)
+    n_diffs = (len(missing_in_index) + len(missing_in_state) + len(tmax_lag) + len(blank_ids)
+               + len(md_only) + len(md_missing) + len(tr_only) + len(tr_missing)
+               + (1 if index_missing else 0) + (1 if index_corrupt else 0))
+    ss = list(S.values())
+    return {"ok": n_diffs == 0, "n_diffs": n_diffs,
+            "n_state": len(S), "n_index": len(I),
+            "index_missing": index_missing, "index_corrupt": index_corrupt,
+            "missing_in_index": missing_in_index, "missing_in_state": missing_in_state,
+            "tmax_lag": tmax_lag, "processed_at_lag": pt_lag,
+            "md_only": md_only, "md_missing": md_missing,
+            "trace_only": tr_only, "trace_missing": tr_missing,
+            "index_blank_id": len(blank_ids),
+            "windows": [_window_diff(ss, d) for d in AUDIT_WINDOW_DAYS]}
+
+
+def cmd_audit_index(a) -> int:
+    r"""`audit-index`：全量审计 索引/状态/归档文件 + 窗口口径对照读数。
+
+    `--reindex` = 先 `build_index()` 再审计（**幂等**：索引本就一致时重建不改变内容，只会刷新
+    `generated` 时刻）⇒ 这是"用代码修、不手改 索引.json"的唯一入口。
+    退出码：0 = 一致；1 = 有差（明细在输出里，`--json` 时 envelope `ok=false` 且**仍带 data**）。
+    """
+    info = None
+    if getattr(a, "reindex", False):
+        info = build_index()
+    res = audit_index_doc()
+    if info is not None:
+        res["reindexed"] = info.get("count")
+    ok = bool(res.get("ok"))
+    if not a.json:
+        print("索引审计：%s" % ARCHIVE)
+        print("  状态 %d 段 ｜ 索引 %d 段 ｜ 差 %d 项%s%s"
+              % (res["n_state"], res["n_index"], res["n_diffs"],
+                 "（索引文件缺失）" if res.get("index_missing") else "",
+                 "（索引解析失败：%s）" % res["index_corrupt"] if res.get("index_corrupt") else ""))
+        if info is not None:
+            print("  已重建索引（%s 段）后再审计 —— --reindex 幂等" % res.get("reindexed"))
+        for title, key in (("索引缺行（状态有 / 索引无）", "missing_in_index"),
+                           ("索引多行（索引有 / 状态无）", "missing_in_state"),
+                           ("tmax 落后（索引行没跟上状态行）", "tmax_lag"),
+                           ("对话 md 多出（无对应状态）", "md_only"),
+                           ("对话 md 缺失（状态有 / 文件无）", "md_missing"),
+                           ("轨迹 jsonl 多出", "trace_only"),
+                           ("轨迹 jsonl 缺失", "trace_missing")):
+            lst = res.get(key) or []
+            if not lst:
+                continue
+            print("  ✗ %s：%d 条" % (title, len(lst)))
+            for x in lst[:20]:
+                if isinstance(x, dict):
+                    print("      %s · 状态 tmax=%s / 索引 tmax=%s（落后 %s 秒）"
+                          % (x.get("id"), x.get("state_tmax"), x.get("index_tmax"), x.get("lag_s")))
+                else:
+                    print("      %s" % x)
+        if res.get("index_blank_id"):
+            print("  ✗ 索引里有 %d 行没有 id（无法与状态对账）" % res["index_blank_id"])
+        if res.get("processed_at_lag"):
+            print("  ⚠ processed_at 落后 %d 条（不改内容，只说明索引没重建过；仅供判读）"
+                  % len(res["processed_at_lag"]))
+        print("  · 窗口口径对照（旧：createdAt ≥ cutoff ／ 新：活动区间 ≥ cutoff）")
+        for w in res.get("windows") or []:
+            print("      --days %d：旧 %d 段 ／ 新 %d 段 ／ 旧口径漏 %d 段"
+                  % (w["days"], w["n_created"], w["n_interval"], w["n_lost"]))
+            for x in w["lost"][:8]:
+                print("        - %-44s 创建 %s ｜ 最后活动 %s ｜ 用户轮 %s"
+                      % (x["id"][:44], x["created"], x["last_active"], x["n_user"]))
+        print("  ==> %s" % ("索引/状态/归档文件一致 ✓" if ok
+                            else "索引与状态不一致 ✗（修法：audit-index --reindex 幂等重建）"))
+    if a.json:
+        from _cli import emit_envelope                               # noqa: PLC0415
+        emit_envelope("回看 audit-index", ok, data=res,
+                      code="" if ok else "stale_index",
+                      msg="" if ok else "索引/状态/归档文件不一致：%d 项" % res["n_diffs"])
+    return 0 if ok else 1
 
 
 def _pick_session(sessions: dict, sid: str):
@@ -1049,6 +1268,74 @@ def self_test() -> int:
         finally:
             sys.stdout = old
         check("⑬ 会话清单能出人读表", rc_s == 0 and "示例会话" in buf.getvalue(), buf.getvalue()[:140])
+        # ⑱（2026-11-15 加，DEF-20261115-02）：索引/状态/归档文件一致性审计。
+        #   为什么有这条：复盘轮曾把"对话索引漏段"误判成"`索引.json` 陈旧"（逐字段实测推翻：
+        #   961 段全一致）。索引本身没错，但**没有任何判据在看它** —— 真漂移时只能靠人肉对账。
+        #   正例 = 索引刚由 build_index() 重建；负例 = 索引 tmax 落后 / 索引缺行（必须判红）。
+        _ok0 = audit_index_doc()
+        check("⑱ 正例：索引.json ↔ 状态.json ↔ 对话/轨迹 三集合一致 ⇒ ok、差 0 项",
+              _ok0["ok"] and _ok0["n_diffs"] == 0,
+              "n_diffs=%s missing=%s" % (_ok0["n_diffs"], _ok0["missing_in_index"]))
+        _st_doc = _load_archive()
+        _idx_doc = json.loads((ARCHIVE / "索引.json").read_text(encoding="utf-8"))
+        _bad = json.loads(json.dumps(_idx_doc))
+        _bad["sessions"][0]["tmax"] = int(_bad["sessions"][0].get("tmax") or 0) - 7200 * 1000
+        _r1 = audit_index_doc(_st_doc, _bad)
+        check("⑱-2 负例：索引行 tmax 比状态早 2h ⇒ 判红 + 点出落后秒数",
+              (not _r1["ok"]) and bool(_r1["tmax_lag"]) and _r1["tmax_lag"][0]["lag_s"] == 7200,
+              str(_r1["tmax_lag"])[:160])
+        _bad2 = json.loads(json.dumps(_idx_doc))
+        _bad2["sessions"] = [m for m in _bad2["sessions"] if m.get("id") != "s1"]
+        _r2 = audit_index_doc(_st_doc, _bad2)
+        check("⑱-3 负例：索引缺一行（sid 集合不等）⇒ 判红 + 点名缺的 sid",
+              (not _r2["ok"]) and _r2["missing_in_index"] == ["s1"],
+              str(_r2["missing_in_index"]))
+
+        # ⑰（2026-11-15 加，DEF-20261115-02 主判据）：`sessions --days N` 的截断口径必须是
+        #   **活动区间**，不是 createdAt。现场样本 `session-6ebdfe8f-…`：创建 2026-11-12 20:06、
+        #   被恢复续用到 11-14 21:14（50 用户轮 / 842 助手轮）⇒ 旧口径 `--days 2` 里 0 次，
+        #   下游 `复盘.py::write_dialog_index` 的"区间重叠"筛选拿到的已是残缺输入 ⇒ 漏段。
+        #   正例：老创建 + 窗口内有活动 ⇒ **必须入选**；负例：老创建 + 老活动 ⇒ **必须排除**
+        #   （防"全放行/直接把 days 忽略掉"式假绿 —— 那会让负例也入选）。
+        _now_ms = int(time.time() * 1000)
+        _D = 86400 * 1000
+        (ARCHIVE / "状态.json").write_text(json.dumps(
+            {"last_run": "2026-11-15T00:00:00", "sessions": {
+                "s_old_active": {"id": "s_old_active", "title": "被恢复续用的老会话",
+                                 "createdAt": _now_ms - 10 * _D, "tmin": _now_ms - 10 * _D,
+                                 "tmax": _now_ms - 600 * 1000, "n_user": 50, "n_asst": 842,
+                                 "n_ptc": 889, "ptc_tools": {}, "topcall_tools": {}},
+                "s_new": {"id": "s_new", "title": "窗口内新建",
+                          "createdAt": _now_ms - 1 * _D, "tmin": _now_ms - 1 * _D,
+                          "tmax": _now_ms - 1 * _D, "n_user": 1, "n_asst": 2, "n_ptc": 3,
+                          "ptc_tools": {}, "topcall_tools": {}},
+                "s_old_idle": {"id": "s_old_idle", "title": "老且停更",
+                               "createdAt": _now_ms - 10 * _D, "tmin": _now_ms - 10 * _D,
+                               "tmax": _now_ms - 9 * _D, "n_user": 1, "n_asst": 1, "n_ptc": 0,
+                               "ptc_tools": {}, "topcall_tools": {}}}},
+            ensure_ascii=False), encoding="utf-8")
+        build_index()
+
+        class _S2:
+            days, limit, preset, json = 2, 0, "", True
+        buf, old = io.StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            rc_w = cmd_sessions(_S2())
+        finally:
+            sys.stdout = old
+        try:
+            _envd = json.loads(buf.getvalue().strip().splitlines()[-1]).get("data") or {}
+        except Exception:                                             # noqa: BLE001
+            _envd = {}
+        _ids = {str(m.get("id")) for m in (_envd.get("sessions") or [])}
+        check("⑰ sessions --days N 按活动区间截断：老创建 + 窗口内续用 ⇒ 必须入选",
+              rc_w == 0 and "s_old_active" in _ids, "ids=%s" % sorted(_ids))
+        check("⑰-2 负例：老创建 + 老活动 ⇒ 必须排除（防全放行式假绿）",
+              "s_old_idle" not in _ids, "ids=%s" % sorted(_ids))
+        check("⑰-3 读数：n_created/n_resumed 分摊正确（新建 1 ＋ 续用 1）",
+              _envd.get("n_created") == 1 and _envd.get("n_resumed") == 1,
+              "n_created=%s n_resumed=%s" % (_envd.get("n_created"), _envd.get("n_resumed")))
         ARCHIVE = keep_arc
 
         # ⑭ 增量：**同一会话继续产生新调用**时只入账新操作（按指纹判新，不看时间戳）
@@ -1147,16 +1434,17 @@ def self_test() -> int:
 
 
 # ---------------------------------------------------------------- CLI
-#: 子命令单一来源（`help --json` 与门禁 F13 判据都读它；与下面 `add_parser` 的九个子解析器一一对应）
+#: 子命令单一来源（`help --json` 与门禁 F13 判据都读它；与下面 `add_parser` 的十个解析器一一对应）
 SUBCOMMANDS = (
     ("ingest", "采集（DSH 轨迹 / PS 历史；--source/--since/--full/--dry-run）"),
     ("list", "列出操作（--days/--source/--tool/--errors/--limit）"),
     ("stats", "汇总（--days）"),
     ("run", "包装任意命令并记账"),
-    ("sessions", "会话清单（归档资产；--days/--limit/--preset）"),
+    ("sessions", "会话清单（归档资产；--days/--limit/--preset；口径=活动区间）"),
     ("show", "看某段会话（归档；<sid> --head N）"),
     ("分析", "四维度复盘（自我优化）"),
     ("索引", "只重建索引"),
+    ("audit-index", "索引/状态/归档文件一致性审计 + 窗口口径对照（--reindex 幂等重建）"),
     ("hook", "计划任务（install|status|uninstall|remove；--every）"),
 )
 
@@ -1201,8 +1489,9 @@ def main() -> int:
     p.add_argument("cmd", nargs=argparse.REMAINDER)
     p.add_argument("--json", action="store_true")
 
-    p = sub.add_parser("sessions", help="会话清单（归档资产）")
-    p.add_argument("--days", type=int, default=0)
+    p = sub.add_parser("sessions", help="会话清单（归档资产；--days=最近 N 天有活动）")
+    p.add_argument("--days", type=int, default=0,
+                   help="窗口：最近 N 天**有活动**（活动区间重叠，不是创建日；0=不限）")
     p.add_argument("--limit", type=int, default=40)
     p.add_argument("--preset", default="", help="按模式过滤：dev / prod（只认 agent-preset/selected 记录）")
     p.add_argument("--json", action="store_true")
@@ -1216,6 +1505,10 @@ def main() -> int:
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("索引", help="只重建索引")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("audit-index", help="索引/状态/归档文件一致性审计（--reindex 幂等重建）")
+    p.add_argument("--reindex", action="store_true", help="先 build_index() 再审计（幂等）")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("hook", help="计划任务（被动触发）")
@@ -1276,6 +1569,8 @@ def main() -> int:
         rc = cmd_hook(a)
     elif a.sub == "sessions":
         rc = cmd_sessions(a)
+    elif a.sub == "audit-index":
+        rc = cmd_audit_index(a)
     elif a.sub == "show":
         rc = cmd_show(a)
     elif a.sub == "分析":

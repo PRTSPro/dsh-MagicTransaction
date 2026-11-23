@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-chart-board",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "description": "A-data K 线看板 Host 半：/chart-board/api/{kline,indicators,runs,trades} —— K 线取数 + 指标库指纹 + 回测成交点（LRU 缓存 + fail-closed + 令牌/同源栅栏）",

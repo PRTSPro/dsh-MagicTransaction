@@ -23,6 +23,7 @@ import shutil
 import sys
 import tempfile
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -382,6 +383,24 @@ def _cli_run(argv):
     return rc, buf.getvalue()
 
 
+def _cli_run_se(argv):
+    """跑 CLI，同时**把 stderr 收进返回值**（故意打出来的 traceback 不该污染域输出）。
+
+    为什么（2026-11-16 实测）：`t_stale_guard` / `t_frozen_no_pollution` 故意让
+    `feeds.materialize` 抛错来验证 fail-closed，CLI 顶层的 `traceback.print_exc()` 会把
+    50 行 traceback 打到 stderr。门禁 `scan_conclusion()` 只读**合并输出的最后 60 行**
+    ⇒ 这些行把 stdout 末尾的 `==> PASS 37 / FAIL 0` 顶出窗口，
+    **判读列印的是 `RuntimeError: materialize reached`**（域是绿的，但读数误导后续排查）。
+    收进返回值后既能让用例断言"traceback 真的打出来了"（失败可见性），又保住结论行。
+    """
+    import contextlib
+    import io
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        rc, out = _cli_run(argv)
+    return rc, out, err.getvalue()
+
+
 def _drop_books(*names: str) -> None:
     """从**测试台账**里删掉若干账户（只用于测试隔离；不碰真实台账 —— 本模块开头已把
     `LIVE_DATA` 指到临时目录）。
@@ -398,6 +417,61 @@ def _drop_books(*names: str) -> None:
             con.execute("DELETE FROM accounts WHERE strategy = ?", [n])
     finally:
         con.close()
+
+
+@contextmanager
+def _isolated_ledger():
+    """上下文：把台账路径整体切到一个**全新临时库**（用例自足，不依赖同批用例建的账户）。
+
+    为什么需要（2026-11-16 实测）：`_run_all` 遍历**台账里的全部账户**，而本文件多个用例
+    故意建了「不是策略名」的账户（`t_ud` / `t_ud2` / `sf` / `t1` / `bk1` …，见各处
+    `store.ensure_account`）。在**共享**临时台账上跑 `_run_all` ⇒ 这些账户逐个在
+    `apps\\live\\cli.py:892` → `config.resolve_strategy` 抛
+    `FileNotFoundError: 策略不存在：t_ud2`；`_run_all` 虽已按 C3 逐账本吞掉异常
+    （不中断整轮），但后果有毒：
+      ① stderr 被 164 行 traceback 灌满（真正的失败读数被埋）；
+      ② 门禁 `scan_conclusion()` 只看**合并输出的最后 60 行**，stdout 末尾的
+         `==> PASS 36 / FAIL 1` 早被顶出窗口 ⇒ **域红摘要指向一条无害的噪音**
+         （2026-11-16 03:30 门禁现场红文本 = `FileNotFoundError: 策略不存在：t_ud2`，
+         而真正的红是另一条用例的断言失败 —— 实测复现见
+         `工作区\\实盘测试自足_20261116\\`）。
+
+    做法：只改 `config` 的**路径常量**（`store.connect()` / `config.load_registry()` 都在
+    调用时读它们，无缓存），退出时原样还原并删目录。**不碰真实台账**（进程级 `LIVE_DATA`
+    本来已指向临时根，这里只是再切一层，连"同批其它用例的账户"都不共享）。
+    """
+    d = Path(tempfile.mkdtemp(prefix="live_test_ledger_", dir=_safe_tmp_root()))
+    keys = ("DATA_DIR", "DB_PATH", "REGISTRY", "REPORT_DIR", "WORK_DIR", "STATE_DIR")
+    saved = {k: getattr(config, k) for k in keys}
+    try:
+        config.DATA_DIR = d
+        config.DB_PATH = d / "live.duckdb"
+        config.REGISTRY = d / "registry.json"
+        config.REPORT_DIR = d / "reports"
+        config.WORK_DIR = d / "work"
+        config.STATE_DIR = d / "state"
+        yield d
+    finally:
+        for k, v in saved.items():
+            setattr(config, k, v)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _window_days(*dates8: str) -> int:
+    """信号回看窗口 `--days`：按**本次夹具里最早的信号日**算，别吃缺省 90 天。
+
+    为什么（2026-11-16 实测红线）：`store.all_signals()` 的 `days` 锚在
+    `datetime.date.today()`（SQL: `date >= today - days`），而本文件的夹具日期是**写死**的
+    （2026-08-17 / 2026-08-28 …）⇒ 随墙钟推进，夹具会被推出 90 天窗口、用例在某天之后
+    **无故变红**：
+      · 实测 2026-11-16：`t_signals_freshness` 红（2026-08-17 距今天恰好 91 天，
+        `n_total=2` 少了 603766.SH），11-15 还是绿的；
+      · `t_calendar_anchored_freshness` 的 2026-08-28 会在 2026-11-26 之后同样掉出窗口。
+    本函数把窗口按**最老夹具日**算（≥ 缺省 90 天）⇒ 用例只随夹具变，不随"今天"变。
+    """
+    import datetime as _dt
+    oldest = min(_dt.date(int(d[:4]), int(d[4:6]), int(d[6:8])) for d in dates8)
+    return max(90, (_dt.date.today() - oldest).days + 7)
 
 
 @case
@@ -842,13 +916,16 @@ def t_signals_freshness():
             return rc, buf.getvalue()
 
         _spec = ["--strategy", str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"), "--account", "sf"]
-        rc, out = _run(["signals"] + _spec)
+        # 🔴 回看窗口显式给（2026-11-16）：缺省 90 天锚在"今天"，夹具 2026-08-17 会被推出
+        #   ⇒ 用例随日期变红（详见 `_window_days`）。窗口大小不是本用例的判据，时效才是。
+        _win = ["--days", str(_window_days("20260817", "20260908", "20261012"))]
+        rc, out = _run(["signals"] + _spec + _win)
         assert rc == 0, rc
         assert "600026.SH" in out and "有效信号" in out, out
         assert "000723.SZ" not in out and "603766.SH" not in out, \
             f"缺省输出里出现了历史信号（会把老板带到旧信号上）：{out}"
         assert "不可作为下单依据" in out, out
-        rc2, js_out = _run(["signals"] + _spec + ["--all", "--json"])
+        rc2, js_out = _run(["signals"] + _spec + _win + ["--all", "--json"])
         assert rc2 == 0, rc2
         data = json.loads(js_out.strip().splitlines()[-1])["data"]
         assert data["n_valid"] == 1 and data["n_stale"] == 2, data
@@ -897,14 +974,17 @@ def t_backfill_eval():
     strat = load(str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"))
     store.ensure_account("t5", 100000.0, strategy_file=str(config.STRATEGY_EXAMPLES / "b2_lowvol.py"),
                          universe=strat.config.get("universe"))
-    info = live_cli._backfill_signals("t5", strat, 30)
+    # 窗口按夹具日（20260908）算，别写死 30：2026-11-16 实测 --full 在此红 ——
+    # 30 个交易日只回到 2026-10-20，夹具日 09-08 早已落在窗口外（同一个时间炸弹，见 `_window_days`）。
+    info = live_cli._backfill_signals("t5", strat, _window_days("20260908"))
     assert info["logged"] >= 1, info
     assert "20260908" in info["signal_days"], info
     got = store.signals_on("t5", "20260908")
     assert got and got[0]["kind"] == "buy_candidate" and got[0]["ts_code"] == "000723.SZ", got
     res = review.evaluate("t5", info["bars"], 20)
-    row = res["rows"][0]
-    assert abs(row["entry"] - 3.85) < 1e-6, row          # 次一交易日开盘（09-09）
+    # 窗口放宽后有多个信号日 ⇒ 按（代码, 次开价）定位那条，别假定它是 rows[0]（旧窗口只有一条才成立）
+    row = next(r for r in res["rows"]
+               if r["ts_code"] == "000723.SZ" and abs(r["entry"] - 3.85) < 1e-6)
     assert row["d1"] is not None and row["mae"] is not None, row
 
 
@@ -1358,15 +1438,18 @@ def t_calendar_anchored_freshness():
                                             "payload": {"suggest_shares": 100}}])
     real = feeds.latest_trade_day
     feeds.latest_trade_day = lambda: "20260828"          # 日更停住的形状（水位冻结）
+    # 夹具日写死 20260828；缺省窗口 90 天锚在"今天" ⇒ 2026-11-26 之后本用例会随日期变红
+    # （与 `t_signals_freshness` 同一个时间炸弹，见 `_window_days`）。
+    _win = ["--days", str(_window_days("20260828"))]
     try:
-        rc, out = _cli_run(["signals", "--strategy", src, "--account", "t_c4", "--json", "--all"])
+        rc, out = _cli_run(["signals", "--strategy", src, "--account", "t_c4", "--json", "--all"] + _win)
         assert rc == 0, rc
         data = json.loads(out.strip().splitlines()[-1])["data"]
         assert data["n_valid"] == 0, f"水位冻结时旧信号仍被判『有效』：{data['valid']}"
         assert data["stale"][0]["stale_days"] >= 20, data["stale"]
         assert data["waterline_lag_days"] >= 20, data
         assert data["waterline_ok"] is False, data
-        rc2, out2 = _cli_run(["signals", "--strategy", src, "--account", "t_c4"])
+        rc2, out2 = _cli_run(["signals", "--strategy", src, "--account", "t_c4"] + _win)
         assert "🔴" in out2 and "落后应到日" in out2, out2
     finally:
         feeds.latest_trade_day = real
@@ -1427,15 +1510,16 @@ def t_run_stale_guard():
                                                         "ind_latest": "20200101", "notes": []}
     feeds.materialize = _boom
     try:
-        rc, out = _cli_run(["run", "--strategy", src, "--account", "t_c1", "--json"])
+        rc, out, se = _cli_run_se(["run", "--strategy", src, "--account", "t_c1", "--json"])
         assert rc == 1, f"run 没有 stale 守卫（修前 rt=rc0）：rc={rc} / 物化被调用 {reached['n']} 次"
         assert reached["n"] == 0, "守卫必须在物化之前拦下（不许先算一遍再拒）"
         assert "日更尚未完成" in out, out
-        rc2, _o2 = _cli_run(["run", "--strategy", src, "--account", "t_c1", "--json", "--force"])
+        rc2, _o2, se2 = _cli_run_se(["run", "--strategy", src, "--account", "t_c1", "--json", "--force"])
         assert rc2 == 3 and reached["n"] == 1, f"--force 应越过守卫（撞到物化桩）rc={rc2}"
+        assert "materialize reached（说明守卫放行了）" in se2 and "Traceback" in se2, se2[-600:]
         reached["n"] = 0
-        rc3, _o3 = _cli_run(["run", "--strategy", src, "--account", "t_c1", "--json",
-                             "--date", "20200101"])
+        rc3, _o3, _se3 = _cli_run_se(["run", "--strategy", src, "--account", "t_c1", "--json",
+                                      "--date", "20200101"])
         assert rc3 == 3 and reached["n"] == 1, f"--date 显式回看不该被守卫拦 rc={rc3}"
     finally:
         feeds.latest_trade_day, feeds.gate, feeds.materialize = real_latest, real_gate, real_mat
@@ -1484,8 +1568,9 @@ def t_frozen_no_pollution():
     feeds.gate = lambda target, strat=None, spec=None: {"target": target, "ok": True, "notes": []}
     feeds.materialize = _boom
     try:
-        rc, _out = _cli_run(["run", "--strategy", src, "--account", "t_c2", "--json", "--frozen"])
+        rc, _out, se = _cli_run_se(["run", "--strategy", src, "--account", "t_c2", "--json", "--frozen"])
         assert rc == 3, rc                            # 撞到物化桩 ⇒ 加载/台账/报告口径都走过了
+        assert "materialize reached" in se and "Traceback" in se, se[-600:]
         assert config.load_registry().get("b2_lowvol") == reg0.get("b2_lowvol"), \
             f"--frozen 把 registry 写成了副本（修前行为）：{config.load_registry()}"
         assert store.get_account("t_c2")["strategy_file"] == src, \
@@ -1494,7 +1579,7 @@ def t_frozen_no_pollution():
         bad = dict(config.load_registry()); bad["b2_lowvol"] = copy
         config.save_registry(bad)
         assert config.resolve_strategy("b2_lowvol") == copy, "没复现出『registry 指向副本』的形态"
-        rc2, _o2 = _cli_run(["run", "--strategy", "b2_lowvol", "--account", "t_c2", "--json"])
+        rc2, _o2, _se2 = _cli_run_se(["run", "--strategy", "b2_lowvol", "--account", "t_c2", "--json"])
         assert rc2 == 3, rc2
         assert store.get_account("t_c2")["strategy_file"] == src, \
             f"裸名 → 副本 时把台账写成了副本（修前）：{store.get_account('t_c2')['strategy_file']}"
@@ -1533,11 +1618,20 @@ def t_freeze_unpin():
 
 @case
 def t_run_all_isolation():
-    """**C3**：`run --all` 任一账本抛错**不得中断整轮**；相对路径必须解析成绝对路径。"""
+    """**C3**：`run --all` 任一账本抛错**不得中断整轮**；相对路径必须解析成绝对路径。
+
+    2026-11-16 自足化：在**独立临时台账**里跑（`_isolated_ledger`），并断言 stderr 真的
+    打出了那条 traceback。修前本用例在**共享**临时台账上遍历同批用例留下的十几个账户
+    （`t_ud`/`t_ud2`/`sf`/`t1`/`bk1`… 都不是策略名）⇒ 每个都抛
+    `FileNotFoundError: 策略不存在：t_ud2`，164 行 traceback 灌满 stderr；
+    而门禁只读**合并输出的最后 60 行** ⇒ 红摘要被噪音劫持（详见 `_isolated_ledger`）。
+    """
+    import contextlib
+    import io
+
     from live import cli as live_cli
+
     src = str(config.STRATEGY_EXAMPLES / "b2_lowvol.py")
-    for b in ("t_iso_a", "t_iso_b", "t_iso_c"):
-        store.ensure_account(b, 100000.0, strategy_file=src)
     real = live_cli._run_book
 
     def fake(opts, name, path, as_json, emit=True):
@@ -1548,14 +1642,28 @@ def t_run_all_isolation():
 
     live_cli._run_book = fake
     try:
-        rc, out = live_cli._run_all({"--all": True, "--date": "20261020"}, True)
+        with _isolated_ledger():
+            # 建库+建表后先确认是空台账（只读打开不存在的库会报错，所以先 connect 一次）
+            store.connect().close()
+            assert store.list_accounts() == [], "独立台账不是空的（隔离失效）"
+            for b in ("t_iso_a", "t_iso_b", "t_iso_c"):
+                store.ensure_account(b, 100000.0, strategy_file=src)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc, out = live_cli._run_all({"--all": True, "--date": "20261020"}, True)
     finally:
         live_cli._run_book = real
     d = {r["book"]: r for r in out}
     assert rc == 1, rc
+    # 隔离判据：输出里只该有本用例的三个账本（修前这里是 15+ 个）
+    assert set(d) == {"t_iso_a", "t_iso_b", "t_iso_c"}, \
+        f"独立台账里混进了别的账本（用例互相污染）：{sorted(d)}"
     assert d["t_iso_b"]["ok"] is False and "exploded" in d["t_iso_b"]["error"], d["t_iso_b"]
     assert d["t_iso_a"]["ok"] and d["t_iso_c"]["ok"], \
         f"修前：t_iso_b 抛错后整轮中断 ⇒ 后面的账本直接消失：{sorted(d)}"
+    # C3 的可读证据：异常要打到 stderr（否则真故障会被静默吞掉）
+    se = err.getvalue()
+    assert "ledger t_iso_b exploded" in se and "Traceback" in se, se[-800:]
     human = live_cli._all_human(out)
     assert "失败的账本" in human and "t_iso_b" in human, human[-500:]
     # 相对路径（现网 `fut_trend_ma` 的形态）必须按 (库根, apps) 解析成可用的绝对路径
@@ -1749,7 +1857,14 @@ def main(argv: list[str]) -> int:
               f"未来成交隔离/边沿回填/doctor/池当日成分/注入对拍×3（含 ETF 跨策略）/指标对拍）")
     n_ok = sum(1 for _, ok, _ in RESULTS if ok)
     n_bad = len(RESULTS) - n_ok
-    print(f"==> PASS {n_ok} / FAIL {n_bad}")
+    verdict = f"==> PASS {n_ok} / FAIL {n_bad}"
+    print(verdict)
+    # 🔴 同一行**再写一次 stderr**（2026-11-16）：门禁把 stdout/stderr **拼接**后取末尾做读数
+    #   （`门禁.py:1653`：rc=0 时「结论」列印**末行**、rc≠0 时走 `scan_conclusion` 的
+    #   「最后 60 行」窗口）⇒ 只要有用例往 stderr 留探针（`t_output_hardened` 就是故意的），
+    #   域结论列就会被探针劫持（实测 2026-11-16：结论列 = `hardened-check: ⇒ ⚠ ≥ ≤`）。
+    #   把裁决行压到最末 ⇒ 两条读数路径都落在**读数**上，不落在噪音上。
+    print(verdict, file=sys.stderr, flush=True)
     shutil.rmtree(_TMP, ignore_errors=True)
     return 0 if n_bad == 0 else 1
 

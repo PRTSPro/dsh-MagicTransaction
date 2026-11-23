@@ -46,6 +46,11 @@ import os
 import sys
 from pathlib import Path
 
+import sys as _sys_w
+
+_sys_w.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from 宽度 import ljust as _wljust, rjust as _wrjust  # noqa: E402  中文列按显示宽度补位（DEF-20261110-78）
+
 for _s in (sys.stdout, sys.stderr):
     try:
         _s.reconfigure(encoding="utf-8", errors="replace")
@@ -67,6 +72,25 @@ PAIRS: list[tuple[str, str, list[str]]] = [
     ("tsh_fina_mainbz", "fina_mainbz", ["ts_code", "end_date"]),
     ("tsh_disclosure_date", "disclosure_date", ["ts_code", "end_date"]),
 ]
+
+# 2026-11-18（DEF-20261110-40）：九张财务表的**清单正本** = `scripts/v2/财务规则.py::TABLES`
+#   （此前本文件 PAIRS、`落地/财务视图重铸.py::TABLES`、`落地/财务数据落地.py::FIELDS` 各写一份，
+#   加一张表要改三处）。下面这条断言把"三处必须同步"变成**模块加载即炸**：
+#   `PAIRS` 的事实层目录集合必须与 `TABLES` **完全相等** ——
+#   少一个 = 那张财务表没有可重建性对照（静默少判），多一个 = TABLES 漏登记。
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from 财务规则 import TABLES as _FIN_TABLES                          # noqa: E402
+
+_PAIRS_FACTS = {_fact for _tsh, _fact, _keys in PAIRS}
+if set(_FIN_TABLES) != _PAIRS_FACTS:
+    raise SystemExit(
+        "财务可重建性：PAIRS 与 财务规则.py::TABLES 不一致（fail-closed）\n"
+        f"  财务规则.py::TABLES = {list(_FIN_TABLES)}\n"
+        f"  本文件 PAIRS 的事实层目录 = {sorted(_PAIRS_FACTS)}\n"
+        f"  只在 TABLES：{sorted(set(_FIN_TABLES) - _PAIRS_FACTS)}\n"
+        f"  只在 PAIRS：{sorted(_PAIRS_FACTS - set(_FIN_TABLES))}\n"
+        "→ 加/删财务表请改 财务规则.py，并同步这里的 PAIRS（否则这张表没有可重建性对照）"
+    )
 
 
 def _con():
@@ -192,7 +216,7 @@ def main(argv=None) -> int:
         return 0 if res["verdict"] in ("PASS", "WARN") else 1
 
     print(f"[{COMMAND}] 事实层 {facts['fact_root']}（{res['n_tables']} 张 tsh_* 表）")
-    print(f"  {'表':22s} {'lake 行':>9s} {'fact 行':>9s}  {'lake 独有键':>10s}  判定")
+    print(f"  {_wljust('表', 22)} {_wrjust('lake 行', 9)} {_wrjust('fact 行', 9)}  {_wrjust('lake 独有键', 10)}  判定")
     for r in facts["rows"]:
         if r.get("err"):
             print(f"  {r['tsh']:22s} {'—':>9s} {'—':>9s}  {'—':>10s}  ✗ {r['err'][:40]}")

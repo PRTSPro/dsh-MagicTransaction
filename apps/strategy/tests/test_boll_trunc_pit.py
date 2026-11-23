@@ -81,8 +81,10 @@ WORKERS = 4
 #: 两条"锚点同源"判断用的 boll 参数键（两策略这几个参数相同 ⇒ 逐桶 held_* 相同 ⇒ 抽样可复用）
 BOLL_KEYS = ("band_w", "band_k", "ub_thr", "ub_en", "lb_thr", "lb_en", "volx", "br_thr")
 #: 被测策略（同一投影的两个在役文件；`_b` 是注册版、`magic_r1` 是定稿版）
-STRATS = (HERE.parent / "examples" / "crypto" / "crypto_magic_r1_b.py",
-          HERE.parent / "examples" / "crypto" / "crypto_magic_r1.py")
+STRATS = (HERE.parent / "examples" / "crypto" / "magic" / "crypto_magic_r1_b.py",
+          HERE.parent / "examples" / "crypto" / "_retired" / "crypto_magic_r1.py")
+#: 2026-11-22：r1 已归档（`_retired/`）—— 本条测的是「4h 布林桶末投影」写法，
+#: 归档后仍要钉住这份实现（r1_b 是同一投影的另一份文件）。
 
 PASS = FAIL = SKIP = 0
 _TMPDIR = None

@@ -230,4 +230,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # 2026-11-18（DEF-20261113-17）：本用例在 `_state\tmp` 里 mkdtemp 却从不清理 ⇒ 每跑一次
+    # 留一个 `_adata_anchor_fc_*` 目录（受限会话下这些目录还会被沙箱 ACL 锁死、事后删不掉，
+    # 实测攒到 306 个、`磁盘水位`/门禁的 `acl_denied` 因此长期非 0）。`ignore_errors=True`
+    # 是有意的：删不掉（ACL 拒读）时不掩盖测试结论，只保证"能删的当场删掉"。
+    try:
+        sys.exit(main())
+    finally:
+        import shutil
+        shutil.rmtree(TMP, ignore_errors=True)

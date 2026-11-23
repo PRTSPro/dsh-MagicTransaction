@@ -41,6 +41,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+import sys as _sys_w
+
+_sys_w.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from 宽度 import ljust as _wljust, rjust as _wrjust  # noqa: E402  中文列按显示宽度补位（DEF-20261110-78）
+
 ROOT = Path(r"E:\A-data")
 PRESET_DIR = ROOT / "apps" / "dsh_modes_preset"
 PATCH = PRESET_DIR / "cordis.patch.yml"
@@ -917,10 +922,10 @@ def self_test() -> int:
         mark = "PASS" if (red == expect_red(label)) else "FAIL"
         print(f"  {mark}  {label:26s} 期望{expect} 实际{'红' if red else '不红'}"
               + (f"  例：{sample[0][:80]}" if sample else ""))
-    print(f"  {'PASS' if rp_bad else 'FAIL'}  {'真渲染:事故原文':26s} 期望红 实际"
+    print(f"  {'PASS' if rp_bad else 'FAIL'}  {_wljust('真渲染:事故原文', 26)} 期望红 实际"
           f"{'红' if rp_bad else '不红'}  {note_bad}"
           + (f"  例：{rp_bad[0][:90]}" if rp_bad else ""))
-    print(f"  {'PASS' if not rp_good else 'FAIL'}  {'真渲染:修复后文本':26s} 期望不红 实际"
+    print(f"  {'PASS' if not rp_good else 'FAIL'}  {_wljust('真渲染:修复后文本', 26)} 期望不红 实际"
           f"{'红' if rp_good else '不红'}  {note_good}"
           + (f"  例：{rp_good[0][:90]}" if rp_good else ""))
     ok = ok and bool(rp_bad) and not rp_good
@@ -1123,9 +1128,15 @@ def mark_new_session_verified() -> int:
 #: 为它触发 profile 级重装 + 开新会话核验，成本远大于收益 ⇒ **成对回滚**：
 #: `cordis.patch.yml` 的域数文案回到 48/28/77（本行同步回滚），真实域数仍是 **79**
 #: （判据载体 = `.agents\docs\门禁域清单与演进.md` 末尾的 `TODO(预设重装)`）。
-DEFAULT_PERSONA_EXPECT = ["48 域", "28 域", "77 域", "一处三模式"]
+#: 🔴 **2026-11-19 更新（dev lead）**：2026-11-10 的"回滚"理由是"域数只是提示文案、不值得为它重装"；
+#: 但现在 yml 里的域数文案早已被改到 53/29/84（**改了却没登记**），门禁「预设域」因此常红两条。
+#: 既然本轮已经为别的改动做过 `set_bundle false→true`，就按**实测域数**一次对齐并重新登记：
+#: 全量 **86** / `--dev` **55** / `--sec` **31**（`门禁.py --dry-run --full|--dev|--sec` 实查，2026-11-22 10:30，
+#: 新增第 86 域「策略库布局」后；2026-11-19 的 85/54/30 已过期）。
+DEFAULT_PERSONA_EXPECT = ["55 域", "31 域", "86 域", "一处三模式"]
 #: 旧值 —— 新会话里出现任一 = 没重载（人工核 persona 时用；不参与门禁判红）
-DEFAULT_STALE_MARKERS = ["47 域", "27 域", "76 域", "一处两模式"]
+DEFAULT_STALE_MARKERS = ["54 域", "30 域", "85 域", "53 域", "29 域", "84 域", "50 域", "83 域",
+                         "48 域", "28 域", "77 域", "47 域", "27 域", "76 域", "一处两模式"]
 
 
 def main() -> int:

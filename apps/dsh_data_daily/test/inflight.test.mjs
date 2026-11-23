@@ -314,6 +314,8 @@ test('超出 maxCatchUpMinutes ⇒ 记 interrupted 但不补跑（窗口是策�
 
     const log = readFileSync(path.join(fx.stateDir, 'scheduler.log'), 'utf8')
     assert.match(log, /已超出补跑窗口（240 分钟/, '超窗必须留下可读原因（不是静默）')
-    assert.match(log, /引擎代码版本: inflight-ledger\/1/, '启动日志必须能证明新代码生效')
+    // 版本号随引擎能力推进（2026-11-19 DEF-20261118-07：/2 → /3 + skip-memory）——
+    // 这里钉的是"启动日志里能看到当前代码版本"，不是某个具体编号，所以升版时同步改。
+    assert.match(log, /引擎代码版本: catchup-window\/3/, '启动日志必须能证明新代码生效')
   })
 })

@@ -54,6 +54,23 @@ def _load(name: str, path: Path):
     return mod
 
 
+def _selftest_ratchet(text: str, minimum: int) -> tuple[bool, str]:
+    """解析 `--self-test` 末尾的 `N/N 例通过`，要求 **N ≥ minimum**（只增不减的棘轮）。
+
+    🔴 2026-11-19（`DEF-20261118-14` 收尾时踩到）：CRYPTO-07 原先把 **`"10/10 例通过" in t`**
+    写死 —— 我给 `加密杠杆与下单规则.py` 加了 8 条断言（10 → 18 例）后，**判据自己变红**，
+    而脚本本体是绿的。硬编码例数 = 把"加断言"误判成"回归"，方向恰好反了。
+    现在改成下限棘轮：**加断言永远绿、删断言立刻红**（删一条 ⇒ N < minimum ⇒ 红）。
+    """
+    import re as _re
+    m = _re.search(r"(\d+)/\1 例通过", text or "")
+    if not m:
+        return False, "没打出 `N/N 例通过`"
+    n = int(m.group(1))
+    return n >= minimum, f"{n} 例（下限 {minimum}）"
+
+
+
 #: `内容指纹.process()` 的返回契约 —— **按字段名**取用，禁止位置解包。
 #:
 #: 🔴 2026-11-10（b4 门禁「落地回归」164/167 的根因）：`process()` 由 **5 元变 6 元**
@@ -66,7 +83,16 @@ def _load(name: str, path: Path):
 #: 现口径：显式字段名 + **元数不符时点名报错**（报错直接说"上游返回几元 / 本处按几个字段取用"）。
 #: ⚠️ 上游再动返回契约 ⇒ 这里必红（一条可读的 AssertionError），**不许**用 `*_` 或切片糊过去：
 #:    那会把"契约变了"重新变成静默。
-_FP_FIELDS = ("cur", "verify_bad", "dup", "n_skip", "n_under", "under_detail")
+#:
+#: 🔴 2026-11-18（DEF-20261113-16，同一位作者改的上游）：`process()` 由 **6 元变 8 元** ——
+#:    末尾追加 `n_zero`（本次被判定为「零行日」而**跳过不进基线**的条数）与
+#:    `zero_detail`（这些零行日的具名清单 `[{'key':…, 'date':'YYYY-MM-DD'}, …]`，上限 `_UNDER_KEEP`）。
+#:    语义要点：零行日 **既不建档也不计 new**（旧实现把 0 行也写进基线，导致"删了又长回来"）；
+#:    它与 `n_under`/`under_detail`（未定稿 = 有数但没长齐）是**两类不同的跳过**，必须分开计数。
+#:    前 6 个字段的**顺序与语义未变**（只追加在末尾）⇒ FP02/FP05/FP07 的旧断言原样有效，
+#:    另由 `case_FP08_zero_day_not_baselined` 显式钉住新增语义（含"退回旧实现必红"的形态）。
+_FP_FIELDS = ("cur", "verify_bad", "dup", "n_skip", "n_under", "under_detail",
+              "n_zero", "zero_detail")
 _FPResult = namedtuple("_FPResult", _FP_FIELDS)
 
 
@@ -677,7 +703,8 @@ def case_WV01_write_verified() -> list:
         return checks
     p = subprocess.run([sys.executable, str(wv)], capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=120)
-    checks.append(("WV-01b 模块自检 rc=0（7 例含 4 条负例：只写一半/少插/入参冒充实存/删不干净）",
+    checks.append(("WV-01b 模块自检 rc=0（12 例，含负例：只写一半/少插/入参冒充实存/删不干净/"
+                   "parquet 少写·缺列·文件不存在）",
                    p.returncode == 0, f"rc={p.returncode} {(p.stdout or '')[-200:]}"))
     # 接线级：每条只认**调用点**，光 import 不算
     sites = [
@@ -693,6 +720,455 @@ def case_WV01_write_verified() -> list:
         hit = needle in txt
         checks.append((f"WV-01c {fn} 已接线（`{needle[:36]}…`）", hit,
                        "已接线" if hit else ("文件缺失" if not txt else "**未命中：只建模块没接线**")))
+    return checks
+
+
+# ------------------------------------------------------- WV-02~05（DEF-20261110-92）
+#: 「事实层/账本落盘后不读回」—— 4 条写路径各自的可变红回归。
+#:
+#: 共同病灶：`to_parquet`/`INSERT` 返回了、账本也写了，**却没人回头数库里真有几分** ——
+#: 于是"少写"与"写全"在日志里长得一模一样，`--验证`/T1~T10 结构性看不见。
+#:
+#: 每条用例都是两半（缺一不可）：
+#:   ① **正向控制**：正常写入 ⇒ **不抛**，且返回值/账本 = **回读值**（不是入参）；
+#:   ② **负例**：注入"少写一行" ⇒ **必须抛** 且事务回滚、库里不留半截。
+#: 修前红法：把新加的护栏删掉（换回裸 `con.execute`/`to_parquet`）或把 `expect` 换回入参
+#: ⇒ 负例不再抛 ⇒ 本项立刻红。
+#: 全部内存 DuckDB + 临时目录：不联网、不碰生产库、秒级。
+
+
+def _wv_raised_ok(raised: str) -> bool:
+    """负例抛的必须是 `_写后核对.WriteVerifyError`。
+
+    按**类名**断言而不是 `import` 那个类：类名就是本族护栏的对外契约，
+    换个写法 `from … import WriteVerifyError` 会让"被测脚本搬走/改名"变成静默通过。
+    """
+    return raised.startswith("WriteVerifyError")
+
+
+def _wv_mem_db():
+    import duckdb
+    return duckdb.connect()
+
+
+def case_WV02_fin_materialize_readback() -> list:
+    """WV-02 财务指标工厂（E-021）：`ind_calc` 整表物化后必须与**源视图行数**对齐。
+
+    病：旧写法 `CREATE OR REPLACE TABLE ind_calc AS SELECT … FROM v_ind_base` 之后
+    只 `SELECT COUNT(*) FROM ind_calc` **打一行日志** —— 那是"数自己"，写窄了照样自洽。
+    修后 `materialize()` 拿 `count(*) FROM v_ind_base` 当独立期望（逐行 1:1 投影 ⇒ 必须相等），
+    走 `write_verified`；返回的是回读值，日志/信封都用它。
+    负例化身：写入语句被改窄（多一个 `WHERE`/`DISTINCT`）⇒ 必抛。
+    """
+    checks: list = []
+    f = LANDING / "财务指标工厂.py"
+    checks.append(("WV-02a 落地\\财务指标工厂.py 存在", f.exists(), str(f)))
+    if not f.exists():
+        return checks
+    mod = _load("wv02_fin_factory", f)
+    con = _wv_mem_db()
+    try:
+        # 夹具：v_ind_base = 3 行视图（code/ts_code/period/report_date + 一个指标字段 f1）
+        con.execute("CREATE TABLE _base(code VARCHAR, ts_code VARCHAR, period VARCHAR, "
+                    "report_date DATE, f1 DOUBLE)")
+        con.execute("INSERT INTO _base VALUES "
+                    "('A','000001.SZ','20250630',DATE '2025-08-30',1.0),"
+                    "('B','000002.SZ','20250630',DATE '2025-08-30',2.0),"
+                    "('C','600000.SH','20250630',DATE '2025-08-30',3.0)")
+        con.execute("CREATE VIEW v_ind_base AS SELECT * FROM _base")
+        mod.FIELD_SQL["f1"] = "f1"      # 只测"逐行投影"这条口径，字段公式在崩溃面外
+
+        n = mod.materialize(con, ["f1"])
+        got = int(con.execute("SELECT count(*) FROM ind_calc").fetchone()[0])
+        checks.append((f"WV-02b 正向控制：正常物化 3 行 ⇒ 不抛且返回回读值（返回 {n} / 库内 {got}）",
+                       n == 3 and got == 3, f"返回 {n} / 库内 {got}"))
+
+        # 负例：写语句被改窄成 2 行（模拟"有人顺手加了 WHERE"）⇒ 必须抛
+        orig = mod.write_verified
+
+        def _narrow(c, sql, **kw):
+            return orig(c, sql.replace("FROM v_ind_base",
+                                       "FROM v_ind_base WHERE code <> 'C'"), **kw)
+
+        mod.write_verified = _narrow
+        try:
+            raised = ""
+            try:
+                mod.materialize(con, ["f1"])
+            except BaseException as e:          # noqa: BLE001 —— 断言要看清抛的是哪一类
+                raised = f"{type(e).__name__}: {e}"
+        finally:
+            mod.write_verified = orig
+        checks.append(("WV-02c 🔴 负例：写入语句被改窄（应存 3 / 实存 2）⇒ 必须抛 WriteVerifyError",
+                       _wv_raised_ok(raised), raised[:160] or "**没抛：护栏没接上**"))
+    finally:
+        con.close()
+    return checks
+
+
+def case_WV03_xdxr_parquet_readback() -> list:
+    """WV-03 复权因子xdxr（E-022）：事实层 parquet 原子替换后读 footer 行数。
+
+    病：`to_parquet(tmp)` → `os.replace` 之后**从不读回**，`per_year` 记的是入参 `len(g)`；
+    而事件表是"纯并集写（只多不错）"—— 少写不会产生空洞，只能靠计数暴露。
+    修后 `_write_events` 内 `parquet_replace_verified(out, expect=len(g), columns=EV_COLUMNS)`
+    （校验 footer `num_rows` + 列齐备），返回值进 `per_year`；`mode_extend` 的因子分片同样校验。
+    负例化身：注入"落盘行数比期望少 1" ⇒ 必抛。
+    """
+    import contextlib
+    import io
+    import shutil
+    import tempfile
+
+    checks: list = []
+    f = LANDING / "复权因子xdxr.py"
+    checks.append(("WV-03a 落地\\复权因子xdxr.py 存在", f.exists(), str(f)))
+    if not f.exists():
+        return checks
+    mod = _load("wv03_xdxr", f)
+    src = f.read_text(encoding="utf-8", errors="replace")
+    n_hit = src.count("parquet_replace_verified(")
+    checks.append((f"WV-03b 接线：`parquet_replace_verified(` 被调用 ≥2 处（因子分片 + 事件表），实测 {n_hit}",
+                   n_hit >= 2, f"命中 {n_hit} 处（只 import 不算接线）"))
+
+    d = Path(tempfile.mkdtemp(prefix="_wv03_"))
+    try:
+        cols = list(mod.EV_COLUMNS)
+
+        def _ev(i: int, ts: str) -> dict:
+            r = dict.fromkeys(cols, 0)
+            r.update({"ts_code": ts, "ex_date": f"2026010{i}", "category": 1,
+                      "div_per_share": 0.1})
+            return r
+
+        import pyarrow.parquet as _pq
+        with contextlib.redirect_stdout(io.StringIO()):
+            info = mod._write_events([_ev(5, "A.SH"), _ev(6, "B.SH")], out_dir=d)
+        back = int(_pq.ParquetFile(d / "2026.parquet").metadata.num_rows)
+        per = info["per_year"]
+        checks.append((f"WV-03c 正向控制：2 行写盘 ⇒ per_year 记**回读值** {per.get('2026')}（footer {back}）",
+                       per.get("2026") == 2 and back == 2, f"per_year={per} footer={back}"))
+
+        # 负例：期望 +1（实存 3 行、代码期望 4 行）⇒ 必抛。注入点选护栏边界而不动 os.replace
+        #       （后者是进程级全局，patch 它会污染同进程其他用例）。
+        orig = mod.parquet_replace_verified
+        mod.parquet_replace_verified = (
+            lambda p, **kw: orig(p, **{**kw, "expect": int(kw["expect"]) + 1}))
+        try:
+            raised = ""
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    mod._write_events([_ev(7, "C.SH")], out_dir=d)
+            except BaseException as e:          # noqa: BLE001
+                raised = f"{type(e).__name__}: {e}"
+        finally:
+            mod.parquet_replace_verified = orig
+        checks.append(("WV-03d 🔴 负例：落盘行数比期望少 1 ⇒ 必须抛 WriteVerifyError",
+                       _wv_raised_ok(raised), raised[:160] or "**没抛：护栏没接上**"))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return checks
+
+
+def case_WV04_ann_master_readback() -> list:
+    """WV-04 公告日更（E-023）：`ann_master` 当日替换必须"删干净 + 写全"，少写即回滚。
+
+    病：旧写法 DELETE 后**不读回**（删没删干净不知道），INSERT 后那次 count+raise 是
+    写路径自建的旁路 —— 不共享护栏、没有 ROLLBACK、`rows=[]` 时静默跳过。
+    修后：事务内 `replace_verified`（DELETE 后必须 0、INSERT 后 = `len(rows)`），
+    提交后再 `commit_verified` 拿"后到的读者看到的行数"进 `ann_import_log`。
+    负例化身：代理连接把 `INSERT … FROM ann_df` 末尾加 `LIMIT count-1`（少写一行）⇒
+    必须抛，且 ROLLBACK 后该日**原有 5 行原样还在**、账本一行都不写。
+    """
+    import contextlib
+    import io
+
+    checks: list = []
+    f = LANDING / "公告日更.py"
+    checks.append(("WV-04a 落地\\公告日更.py 存在", f.exists(), str(f)))
+    if not f.exists():
+        return checks
+    mod = _load("wv04_ann", f)
+    src = f.read_text(encoding="utf-8", errors="replace")
+    # 接线级：只认**调用点的标签串**（光 import 不算；标签是这两次核对的唯一身份）
+    _hit_r = 'label=f"公告日更 ann_master {day}"' in src
+    _hit_c = "公告日更 ann_master 提交后读回" in src
+    checks.append(("WV-04b 接线：提交前 `replace_verified` + 提交后 `commit_verified` 两处都在",
+                   _hit_r and _hit_c,
+                   f"replace={'在' if _hit_r else '**缺**'} / commit={'在' if _hit_c else '**缺**'}"))
+
+    con = _wv_mem_db()
+    try:
+        for t, ddl in mod.DDL.items():                 # 生产建表同款（main 里就是这么建的）
+            con.execute(f"CREATE TABLE IF NOT EXISTS {t} {ddl}")
+        COLS = list(mod.MASTER_COLS)
+        DAY1, DAY2 = "20260106", "20260107"
+
+        def _row(day: str, ann_id: str) -> dict:
+            v = dict.fromkeys(COLS, "")
+            v.update({"ann_id": ann_id, "ts_code": "000001.SZ", "sec_code": "000001",
+                      "sec_name": "平安银行", "ann_date": day, "ann_time": "090000",
+                      "pub_date": day, "ann_ts_ms": 1700000000000,
+                      "title": f"标题{ann_id}", "pdf_size": 0, "src": "regression",
+                      "fetched_at": "2026-11-18 20:00:00"})
+            return v
+
+        def _seed(day: str, ids: list) -> None:
+            ph = ", ".join(["?"] * len(COLS))
+            for i in ids:
+                r = _row(day, i)
+                con.execute(f"INSERT INTO ann_master ({', '.join(COLS)}) VALUES ({ph})",
+                            [r[c] for c in COLS])
+
+        rows1 = [_row(DAY1, f"id{i}") for i in range(6)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = mod.write_day(con, DAY1, rows1, src_total=6, n_pages=1)
+        n_db = int(con.execute("SELECT count(*) FROM ann_master WHERE ann_date = ?",
+                               [DAY1]).fetchone()[0])
+        led = con.execute("SELECT n_rows, status FROM ann_import_log WHERE ann_date = ?",
+                          [DAY1]).fetchone()
+        checks.append((f"WV-04c 正向控制：6 行入库、账本 n_rows=回读值 {n_db}、status={led[1] if led else '无'}",
+                       res["n_rows"] == 6 and n_db == 6 and led and int(led[0]) == 6,
+                       f"返回 {res['n_rows']} / 库内 {n_db} / 账本 {led[0] if led else '无'}"))
+
+        # 负例：该日先有 5 行（上一次跑的结果），这次 6 行却只写进 5 行 ⇒ 必须抛 + 回滚
+        _seed(DAY2, [f"old{i}" for i in range(5)])
+
+        class _ShortCon:
+            """代理连接：把 `INSERT INTO ann_master … FROM ann_df` 少写一行。
+
+            只改 SQL 不改逻辑 —— 复现的正是"写路径静默少写"（DuckDB `executemany`/批量
+            INSERT 都可能这样），而不是伪造一个假异常。
+            """
+            def __init__(self, c, drop: int = 1):
+                self._c, self._drop = c, drop
+
+            def execute(self, sql, params=None):
+                if sql.startswith("INSERT INTO ann_master") and "FROM ann_df" in sql:
+                    have = int(self._c.execute("SELECT count(*) FROM ann_df").fetchone()[0])
+                    sql = f"{sql} LIMIT {have - self._drop}"
+                return (self._c.execute(sql) if params is None
+                        else self._c.execute(sql, params))
+
+            def __getattr__(self, k):
+                return getattr(self._c, k)
+
+        raised = ""
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                mod.write_day(_ShortCon(con), DAY2, [_row(DAY2, f"new{i}") for i in range(6)],
+                              src_total=6, n_pages=1)
+        except BaseException as e:              # noqa: BLE001
+            raised = f"{type(e).__name__}: {e}"
+        n_old = int(con.execute("SELECT count(*) FROM ann_master WHERE ann_date = ?",
+                                [DAY2]).fetchone()[0])
+        n_led = int(con.execute("SELECT count(*) FROM ann_import_log WHERE ann_date = ?",
+                                [DAY2]).fetchone()[0])
+        checks.append((f"WV-04d 🔴 负例：少写一行 ⇒ 必须抛且回滚（{DAY2} 原有 5 行仍在、账本 0 行）",
+                       _wv_raised_ok(raised) and n_old == 5 and n_led == 0,
+                       f"{raised[:120] or '**没抛：护栏没接上**'} | 库内={n_old} 账本={n_led}"))
+    finally:
+        con.close()
+    return checks
+
+
+def case_WV05_idx_landing_readback() -> list:
+    """WV-05 指数日线腾讯（E-027）：`idx_day` 当日替换 + `import_log` 账本必须回读。
+
+    病：旧 `load_days` 先 DELETE、再按**入参 `len(rows)`** 写账本，从不读回 ⇒
+    "少写一行 + 账本写满"这种组合在 `--验证` 与下游都看不出来。
+    修后 `replace_verified`（`expect = len(rows)`，与 Arrow 表**不同源**，构表丢行也判红）+
+    `write_verified`（import_log 当日恰好 1 行、rows = 回读值）；事实层年文件走 footer 校验。
+    负例化身：`_idx_day_arrow` 少映射一行 ⇒ 必须抛，且该日两表一起回滚成 0。
+    """
+    import contextlib
+    import io
+    import shutil
+    import tempfile
+    from datetime import date
+
+    checks: list = []
+    f = LANDING / "指数日线腾讯.py"
+    checks.append(("WV-05a 落地\\指数日线腾讯.py 存在", f.exists(), str(f)))
+    if not f.exists():
+        return checks
+    mod = _load("wv05_idx", f)
+    d = Path(tempfile.mkdtemp(prefix="_wv05_"))
+    orig_out = mod.OUT_DIR
+    mod.OUT_DIR = d                       # 事实层年文件写进临时目录，不碰 D 盘
+    con = _wv_mem_db()
+    try:
+        mod.ensure_db(con)
+
+        def _rows(dd: date) -> list:
+            # 列序 = COLS/建表列序（ts_code, trade_date, o, h, l, c, vol, amount）
+            return [("000001.SH", dd, 3.0, 3.1, 2.9, 3.05, 1000, 3050.0),
+                    ("000300.SH", dd, 4.0, 4.1, 3.9, 4.05, 2000, 8100.0),
+                    ("000905.SH", dd, 5.0, 5.1, 4.9, 5.05, 3000, 15150.0)]
+
+        D1, D2 = "20260106", "20260107"
+        with contextlib.redirect_stdout(io.StringIO()):
+            n_days, _bad = mod.load_days(con, [D1], {D1: _rows(date(2026, 1, 6))})
+        n_db = int(con.execute("SELECT count(*) FROM idx_day WHERE trade_date = ?",
+                               [date(2026, 1, 6)]).fetchone()[0])
+        led = con.execute("SELECT rows FROM import_log WHERE freq = 'day' AND trade_date = ?",
+                          [date(2026, 1, 6)]).fetchone()
+        checks.append((f"WV-05b 正向控制：3 行入库、账本 rows=回读值 {led[0] if led else '无'}",
+                       n_days == 1 and n_db == 3 and led and int(led[0]) == 3,
+                       f"n_days={n_days} 库内={n_db} 账本={led[0] if led else '无'}"))
+
+        # 负例：构表时少映射一行（= 少写一行，而期望仍是取数行数 3）⇒ 必须抛
+        orig_arrow = mod._idx_day_arrow
+        mod._idx_day_arrow = lambda rows: orig_arrow(rows[:-1])
+        try:
+            raised = ""
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    mod.load_days(con, [D2], {D2: _rows(date(2026, 1, 7))})
+            except BaseException as e:          # noqa: BLE001
+                raised = f"{type(e).__name__}: {e}"
+        finally:
+            mod._idx_day_arrow = orig_arrow
+        c2 = int(con.execute("SELECT count(*) FROM idx_day WHERE trade_date = ?",
+                             [date(2026, 1, 7)]).fetchone()[0])
+        l2 = int(con.execute("SELECT count(*) FROM import_log WHERE freq = 'day' AND trade_date = ?",
+                             [date(2026, 1, 7)]).fetchone()[0])
+        checks.append((f"WV-05c 🔴 负例：少写一行 ⇒ 必须抛且该日整体回滚（库内 {c2} 行、账本 {l2} 行）",
+                       _wv_raised_ok(raised) and c2 == 0 and l2 == 0,
+                       f"{raised[:120] or '**没抛：护栏没接上**'} | idx_day={c2} import_log={l2}"))
+
+        # force + 空 rows：正好是 expect=0 那条路 —— 清空一天不许误报
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.load_days(con, [D1], {}, force=True)
+        c1 = int(con.execute("SELECT count(*) FROM idx_day WHERE trade_date = ?",
+                             [date(2026, 1, 6)]).fetchone()[0])
+        l1 = con.execute("SELECT rows FROM import_log WHERE freq = 'day' AND trade_date = ?",
+                         [date(2026, 1, 6)]).fetchone()
+        checks.append((f"WV-05d force+空 rows ⇒ expect=0 通过（不误报）：库内清空、账本 rows={l1[0] if l1 else '无'}",
+                       c1 == 0 and l1 and int(l1[0]) == 0,
+                       f"库内={c1} 账本={l1[0] if l1 else '无'}"))
+
+        # 事实层年文件：footer 读回（正向 + 负例）
+        import pyarrow.parquet as _pq
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.write_year(_rows(date(2026, 1, 6)))
+        p26 = d / "2026.parquet"
+        nf = int(_pq.ParquetFile(p26).metadata.num_rows) if p26.exists() else -1
+        checks.append((f"WV-05e 正向控制：事实层年文件写后读回 {nf} 行（= 3）", nf == 3, f"footer={nf}"))
+
+        orig_v = mod.parquet_replace_verified
+        mod.parquet_replace_verified = (
+            lambda p, **kw: orig_v(p, **{**kw, "expect": int(kw["expect"]) + 1}))
+        try:
+            raised2 = ""
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    mod.write_year(_rows(date(2026, 1, 6)))
+            except BaseException as e:          # noqa: BLE001
+                raised2 = f"{type(e).__name__}: {e}"
+        finally:
+            mod.parquet_replace_verified = orig_v
+        checks.append(("WV-05f 🔴 负例：年文件落盘行数比期望少 1 ⇒ 必须抛 WriteVerifyError",
+                       _wv_raised_ok(raised2), raised2[:160] or "**没抛：护栏没接上**"))
+    finally:
+        con.close()
+        mod.OUT_DIR = orig_out
+        shutil.rmtree(d, ignore_errors=True)
+    return checks
+
+
+# --------------------------------------------------------- WV-06（DEF-20261119 D5）
+#: 审计 `财务东财补期.py` 时发现的同类病灶：**台账行在事务外裸 `INSERT`、写完不读回**
+#: ⇒ 「台账写丢了也记 ok」。修法 = `write_verified(..., expect=写前条数 + 1)`。
+#:
+#: 🔴 期望口径为什么是「写前 +1」而不是「表里总行数」：`fin_import_log` 是**追加式账本**
+#: （同一期会有多行：`gpcw` 的多条 empty/stub-kept/ok + `gpcw-em` 每次一行），
+#: 拿总行数当期望会在重跑时假红、拿 0 当期望会永远假绿。
+#: 负例化身：把 `INSERT` 换成"静默丢行"（DuckLake 上 `executemany`/半写就是这个形态）
+#: ⇒ `write_verified` 必须抛；且**抛完库里不受影响**（不能留半截账本）。
+
+
+class _wvDropInsertCon:
+    """代理连接：**吞掉**台账 INSERT（模拟静默丢行），其余 SQL 原样透传。
+
+    只包一层 `execute`：被测代码走 `write_verified(con, INSERT …)` ⇒ 护栏拿到的是"写了、其实没写"。
+    """
+
+    def __init__(self, real):
+        self._real = real
+        self.dropped = 0
+
+    def execute(self, sql, params=None):
+        if sql.lstrip().upper().startswith("INSERT INTO FIN_IMPORT_LOG"):
+            self.dropped += 1
+            return self
+        return self._real.execute(sql) if params is None else self._real.execute(sql, params)
+
+
+def case_WV06_fin_em_ledger_readback() -> list:
+    """WV-06 财务东财补期台账行写后读回（DEF-20261119 D5）：接线 + 正向控制 + 静默丢行必红。
+
+    前半是**生产源码接线**（三处：import / `expect=n_log_before + 1` / 写前计数 + 固定 label），
+    后半是**行为**（内存 duckdb + 代理连接）：正常写 ⇒ 返回回读值；吞掉 INSERT ⇒ 必须抛
+    `WriteVerifyError` 且库里仍是写前条数。
+    """
+    checks: list = []
+    f = LANDING / "财务东财补期.py"
+    checks.append(("WV-06a 落地\\财务东财补期.py 存在", f.exists(), str(f)))
+    if not f.exists():
+        return checks
+    src = f.read_text(encoding="utf-8", errors="replace")
+    checks.append(("WV-06b 接线①：`from _写后核对 import commit_verified, write_verified`",
+                   "from _写后核对 import commit_verified, write_verified" in src,
+                   "裸 INSERT 换成共享护栏"))
+    checks.append(("WV-06c 接线②：`expect=n_log_before + 1`（追加式账本 ⇒ 写前 +1，不是总行数）",
+                   "expect=n_log_before + 1" in src, "期望口径"))
+    checks.append(("WV-06d 接线③：写前先数一遍 + label 点名期次",
+                   ("SELECT COUNT(*) FROM fin2.fin_import_log WHERE source='gpcw-em'" in src)
+                   and ("label=f\"财务东财补期 fin_import_log {period}\"" in src),
+                   "n_log_before 来源 + 日志/异常能指到具体期"))
+
+    sys.path.insert(0, str(LANDING))
+    sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+    try:
+        from _写后核对 import write_verified as _wv     # noqa: PLC0415
+    except Exception as e:                              # noqa: BLE001
+        checks.append(("WV-06e 公共护栏可导入", False, f"{type(e).__name__}: {e}"))
+        return checks
+    ddl = ("CREATE TABLE fin_import_log (source VARCHAR, filename VARCHAR, period VARCHAR,"
+           " md5 VARCHAR, rows BIGINT, imported_at TIMESTAMP, status VARCHAR)")
+    ins = "INSERT INTO fin_import_log VALUES (?,?,?,?,?,now(),?)"
+    row = ["gpcw-em", "gpcw20260930.em", "20260930", "fh", 5605, "ok"]
+    where = "source='gpcw-em' AND period=?"
+    con = _wv_mem_db()
+    try:
+        con.execute(ddl)
+        for i in range(2):                              # 同期的 2 条旧台账（模拟重跑现场）
+            con.execute(ins, ["gpcw-em", "old", "20260930", f"md5old{i}", 10, "ok"])
+        before = int(con.execute(f"SELECT COUNT(*) FROM fin_import_log WHERE {where}",
+                                 ["20260930"]).fetchone()[0])
+
+        n = _wv(con, ins, params=row, table="fin_import_log", where=where,
+                where_params=["20260930"], expect=before + 1, label="WV-06 台账")
+        checks.append((f"WV-06f 正向控制：正常写 ⇒ 不抛且返回**回读值** {n}（写前 {before} + 1）",
+                       n == before + 1, f"返回 {n}"))
+
+        proxy = _wvDropInsertCon(con)
+        raised = ""
+        try:
+            _wv(proxy, ins, params=row, table="fin_import_log", where=where,
+                where_params=["20260930"], expect=before + 2, label="WV-06 负例")
+        except BaseException as e:                      # noqa: BLE001
+            raised = f"{type(e).__name__}: {e}"
+        checks.append(("WV-06g 🔴 负例：INSERT 被静默吞掉（写了一行、读回少一行）⇒ 必须抛 WriteVerifyError",
+                       _wv_raised_ok(raised), raised[:160] or "**没抛：护栏没接上**"))
+        after = int(con.execute(f"SELECT COUNT(*) FROM fin_import_log WHERE {where}",
+                                ["20260930"]).fetchone()[0])
+        checks.append((f"WV-06h 负例副作用：抛错后库里**不受影响**（仍 {after} 行 = 写前 +1 的正例那行）",
+                       after == before + 1 and proxy.dropped == 1,
+                       f"库内={after}（写前 {before}）| 被吞 {proxy.dropped} 次"))
+    finally:
+        con.close()
     return checks
 
 
@@ -1030,6 +1506,29 @@ def case_FGW03_force_period() -> list:
     return res
 
 
+# ---------------------------------------------------------------- F-GW-04
+def case_FGW04_em_backfill_selftest() -> list:
+    """F-GW-04：`财务东财补期.py`（通达信 gpcw 空壳期用东财补数）的自检进回归网。
+
+    为何要单列（2026-11-19）：20260930 通达信源文件本身只有 **4 家**（zip 内 dat 头
+    `max_count=4`、9408 B 自洽），而东财同报告期有 5,584~5,809 家 ⇒ 不补数时
+    `v_gpcw_core` 该期比上一期 -99.9%，而旧 T2 只判「期号存在」照样全绿。
+    该脚本的核心可证伪点全在纯函数里（值键 5 位有效数字、四变体映射、TDX 优先合并且填空、
+    三方对账少一行即红），但**原先不在任何回归网内**（TE-01 覆盖守门当场判红）。
+    本用例离线跑 `--self-test`（不连库不联网）并断言 rc=0 + 「通过（11 例）」。
+    """
+    import subprocess
+    mod = LANDING / "财务东财补期.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    return [
+        ("F-GW-04 财务东财补期 --self-test 全过（值键精度/映射变体/TDX 优先合并/三方核对 11 例）",
+         r.returncode == 0 and "通过（11 例）" in txt,
+         (txt.splitlines()[-1][:120] if txt else "")),
+    ]
+
+
 # ---------------------------------------------------------------- F-IDX-04
 def case_FIDX04_json_alive() -> list:
     """F-IDX-04：`--json` 是死开关（main() 里 `JSON_MODE = args.json` 漏 global）
@@ -1325,6 +1824,170 @@ def case_AP01_calendar_horizon() -> list:
     ]
 
 
+# ---------------------------------------------------------------- CAL-EOL-01
+def case_CALEOL01_calendar_writer_eol() -> list:
+    """CAL-EOL-01（2026-11-17 事故）：`交易日历刷新.py::write_atomic` 只许改内容、不许改行尾族。
+
+    事故：2026-11-17 03:26:25 夜轮的 `--from-csv` 刷新把 `元数据\\交易日历.csv` 整篇
+    6,575 行 CRLF 写成 LF（原实现 `text = "\\n".join(lines) + "\\n"` 硬写 LF）；`git diff --stat`
+    虚报「6,940 插入/6,575 删除」，被 `质检\\文档守卫.py` 判「行尾族种类变了 CRLF → LF（整篇重写风险）」。
+    根因在**写入方**：`元数据\\*.csv` 全仓惯例是 CRLF（同目录另 3 个 CSV 全 CRLF），判据没错。
+
+    判据：
+      ① CRLF 文件 → 写后**仍 CRLF** 且内容逐行不变；
+      ② LF 文件 → 写后仍 LF（不许反向把 LF 家族改成 CRLF）；
+      ③ 🔴 红样：把 `_eol_of` 打回「恒 LF」（= 复盘"实现被改错"）⇒ 必须 raise
+         「行尾族不一致」，且**原文件字节不变、无残余 `.tmp`**（fail-closed：不是先写坏再报错）；
+      ④ 新文件（不存在）→ 写出即 CRLF；
+      ⑤ `load_rows` 读回保真：pandas 把「数字 + 空值」列推成 float ⇒ 不许写出 `20271230.0`、
+         空值不许写成 `nan`（生产链没暴露是因为 `_fix_pretrade` 在 `_merge` 里重算了全表）。
+      ⑥ 混合族（多数 CRLF / 多数 LF 两向）⇒ `_eol_of` 按**多数**归一化，不是恒 CRLF/LF。
+
+    变异自证（2026-11-17 实测，跑单条用例、每向跑完立即逐字节还原，三向各自打不同行）：
+      · `_eol_of` 恒 LF ⇒ **① 红**（写入抛「期望沿用 CRLF，实际 LF」）+ **⑥-多数CRLF 红**（kind=LF）；
+      · `_eol_of` 恒 CRLF ⇒ **② 红**（反向改族）+ **⑥-多数LF 红**（kind=CRLF）；
+      · 删掉 `got != expect` 门 ⇒ **③ 红**（不抛错 + 原文件被覆盖，2 行）。
+      · ④ 走 `_eol_of` 的「文件不存在 ⇒ 默认 CRLF」分支，不受①②两类变异影响，故单列。
+      ⚠️ ⑥ 的两行**不靠 fail-closed 门**咬人（混合族下 `expect` 与 `eol` 同源，门不会响），
+         靠的是「写出来的族 ≠ 多数族」这条结果断言 —— 这正是不用 `_eol_of` 返回值自证的价值。
+    """
+    import tempfile
+
+    import pandas as pd
+
+    mod = _load('cal_refresh_eol', LANDING / "交易日历刷新.py")
+    tmp = Path(tempfile.gettempdir()) / '_caleol01'
+    tmp.mkdir(parents=True, exist_ok=True)
+    # 备份目录钉进临时目录：否则本用例会往 `元数据\_备份\` 灌 `交易日历_<时间戳>.csv`
+    mod.BACKUP_DIR = tmp / '_bak'
+    res = []
+
+    def _rows(n=3):
+        return [{'exchange': 'SSE', 'cal_date': '202712%02d' % (31 - i), 'is_open': 1,
+                 'pretrade_date': '202712%02d' % (30 - i)} for i in range(n)]
+
+    def _body(rows, eol):
+        lines = [','.join(mod.COLS)]
+        lines += [','.join([r['exchange'], r['cal_date'], str(r['is_open']),
+                            r['pretrade_date']]) for r in rows]
+        return eol.join(ln.encode('utf-8') for ln in lines) + eol
+
+    def _kind(p):
+        b = p.read_bytes()
+        crlf = b.count(b'\r\n')
+        lf = b.count(b'\n') - crlf
+        if crlf and not lf:
+            return 'CRLF'
+        if lf and not crlf:
+            return 'LF'
+        return '混合' if (crlf and lf) else '无'
+
+    def _try_write(rows, path):
+        """写盘异常收敛成一行 detail —— 让"实现被改错"表现为**具体某行红**，而不是整条用例崩。"""
+        try:
+            mod.write_atomic(rows, path, dry_run=False)
+            return ''
+        except Exception as e:                                   # noqa: BLE001
+            return '写入抛错 %s: %s' % (type(e).__name__, str(e)[:80])
+
+    # ① CRLF 文件：只改内容、不改族（变异自证：把 `_eol_of` 打回恒 LF ⇒ 本行必红）
+    p1, rows1 = tmp / 'crlf.csv', _rows()
+    p1.write_bytes(_body(rows1, b'\r\n'))
+    before1 = p1.read_bytes()
+    err1 = _try_write(rows1, p1)
+    after1 = p1.read_bytes()
+    res.append(('CAL-EOL-01 ① CRLF 文件写后仍 CRLF（事故现场：原实现整篇改 LF，守卫判整篇重写）',
+                not err1 and _kind(p1) == 'CRLF', err1 or 'kind=%s' % _kind(p1)))
+    res.append(('CAL-EOL-01 ① 内容逐行不变（写盘只该改内容）',
+                before1.replace(b'\r\n', b'\n') == after1.replace(b'\r\n', b'\n'),
+                'rows=%d bytes=%d→%d' % (len(rows1), len(before1), len(after1))))
+
+    # ② LF 文件：不许反向改族（变异自证：把 `_eol_of` 打回恒 CRLF ⇒ 本行必红）
+    p2, rows2 = tmp / 'lf.csv', _rows()
+    p2.write_bytes(_body(rows2, b'\n'))
+    before2 = p2.read_bytes()
+    err2 = _try_write(rows2, p2)
+    res.append(('CAL-EOL-01 ② LF 文件写后仍 LF 且字节不变（不许反向改族）',
+                not err2 and _kind(p2) == 'LF' and p2.read_bytes() == before2,
+                err2 or 'kind=%s same=%s' % (_kind(p2), p2.read_bytes() == before2)))
+
+    # ③ 红样：实现被改错时必须当场红（fail-closed，不是先写坏再报错）
+    p3, rows3 = tmp / 'red.csv', _rows()
+    p3.write_bytes(_body(rows3, b'\r\n'))
+    before3 = p3.read_bytes()
+    _orig_eol_of = mod._eol_of
+    mod._eol_of = lambda _p: b'\n'
+    try:
+        try:
+            mod.write_atomic(rows3, p3, dry_run=False)
+            raised, msg = False, '没有抛错（该红不红）'
+        except OSError as e:
+            raised, msg = '行尾族不一致' in str(e), str(e)[:90]
+        res.append(('CAL-EOL-01 ③ 红样：`_eol_of` 被打回恒 LF ⇒ 必须 raise「行尾族不一致」',
+                    raised, msg))
+        res.append(('CAL-EOL-01 ③ 红样：原文件字节未被覆盖',
+                    p3.read_bytes() == before3, 'bytes=%d' % len(p3.read_bytes())))
+        left = sorted(q.name for q in tmp.glob('red.csv.tmp'))
+        res.append(('CAL-EOL-01 ③ 红样：无残余 .tmp（不留半成品）', not left,
+                    'left=%s' % (left or '无')))
+    finally:
+        mod._eol_of = _orig_eol_of
+
+    # ④ 新文件：写出即 CRLF（`元数据\*.csv` 惯例）
+    p4 = tmp / 'new.csv'
+    if p4.exists():
+        p4.unlink()
+    err4 = _try_write(_rows(2), p4)
+    res.append(('CAL-EOL-01 ④ 新文件（不存在）写出即 CRLF', not err4 and _kind(p4) == 'CRLF',
+                err4 or 'kind=%s' % _kind(p4)))
+
+    # ⑤ 读回保真：pandas 把「数字 + 空值」列推成 float ⇒ `20271230.0` / `nan` 都不许写出去
+    p5 = tmp / 'pretrade.csv'
+    p5.write_bytes(('exchange,cal_date,is_open,pretrade_date\r\n'
+                    'SSE,20271231,1,20271230\r\n'
+                    'SSE,20090101,0,\r\n').encode('utf-8'))
+    raw = {str(r['cal_date']): r['pretrade_date']
+           for _, r in pd.read_csv(p5, dtype={'cal_date': str}).iterrows()}
+    res.append(('CAL-EOL-01 ⑤ 前提自证：pandas 确实把该列推成 float/nan（否则本用例失去意义）',
+                str(raw['20271231']) == '20271230.0' and str(raw['20090101']).lower() == 'nan',
+                'raw=%r/%r' % (raw['20271231'], raw['20090101'])))
+    got5 = {r['cal_date']: r for r in mod.load_rows(p5)}
+    res.append(('CAL-EOL-01 ⑤ 读回保真：20271230 不许写成 20271230.0',
+                got5['20271231']['pretrade_date'] == '20271230',
+                repr(got5['20271231']['pretrade_date'])))
+    res.append(('CAL-EOL-01 ⑤ 读回保真：空 pretrade 不许写成 nan',
+                got5['20090101']['pretrade_date'] == '',
+                repr(got5['20090101']['pretrade_date'])))
+
+    # ⑥ 混合族：按**多数**归一化（不是恒 CRLF/LF）—— 两个方向各验一次
+    def _mixed(path, rows, nl_first):
+        """把前 `nl_first` 个行尾改成 LF，其余 CRLF（造混合族）。"""
+        b = _body(rows, b'\r\n')
+        return b.replace(b'\r\n', b'\n', nl_first)
+
+    def _content(p):
+        return p.read_bytes().replace(b'\r\n', b'\n')
+
+    p6, rows6 = tmp / 'mixed_major_crlf.csv', _rows(6)      # 7 行 ⇒ 2 LF / 5 CRLF ⇒ 多数 CRLF
+    p6.write_bytes(_mixed(p6, rows6, 2))
+    before6 = _content(p6)
+    err6 = _try_write(rows6, p6)
+    res.append(('CAL-EOL-01 ⑥ 混合族（多数 CRLF）⇒ 写后归一成纯 CRLF（按多数，不是恒 CRLF）',
+                not err6 and _kind(p6) == 'CRLF', err6 or 'kind=%s' % _kind(p6)))
+    res.append(('CAL-EOL-01 ⑥ 混合族归一化后内容不变', _content(p6) == before6,
+                'rows=%d' % len(rows6)))
+
+    p7, rows7 = tmp / 'mixed_major_lf.csv', _rows(6)        # 7 行 ⇒ 5 LF / 2 CRLF ⇒ 多数 LF
+    p7.write_bytes(_mixed(p7, rows7, 5))
+    before7 = _content(p7)
+    err7 = _try_write(rows7, p7)
+    res.append(('CAL-EOL-01 ⑥ 混合族（多数 LF）⇒ 写后归一成纯 LF（反证不是恒 CRLF）',
+                not err7 and _kind(p7) == 'LF', err7 or 'kind=%s' % _kind(p7)))
+    res.append(('CAL-EOL-01 ⑥ 混合族（多数 LF）归一化后内容不变', _content(p7) == before7,
+                'rows=%d' % len(rows7)))
+    return res
+
+
 # ---------------------------------------------------------------- GATE-NEW-02
 def case_FP02_changed_not_washed() -> list:
     """GATE-NEW-02（2026-10-05 review）：内容指纹不能在报警的同一次运行里洗白基线。
@@ -1423,6 +2086,8 @@ def case_FP05_settled_only() -> list:
         ('FP-05 取每 symbol 最新一条（旧 partial 被后来的 ok 覆盖 ⇒ 算定稿）',
          got.get(d4) == 'new', got),
         ('FP-05 跳过条数被显式报出（防静默过度排除）', nsk == 1, 'skipped=%s' % nsk),
+        ('FP-05 partial 跳过**不混算**零行日（两类跳过分开计）', r.n_zero == 0,
+         'n_zero=%s（本夹具无零行日）' % r.n_zero),
         ('FP-05 账本只落定稿的 3 天', n_ledger == 3, 'ledger=%s' % n_ledger),
     ]
 
@@ -1477,6 +2142,78 @@ def case_FP07_grown_not_a_rewrite() -> list:
     ]
 
 
+def case_FP08_zero_day_not_baselined() -> list:
+    """GATE-NEW-08（2026-11-18，DEF-20261113-16）：**零行日不进基线，且跳过必须可见**。
+
+    修前症状（实测）：`metrics_5m` 的 `2026-11-12` 在库里**一行都没有**，而基线里却有一行
+    `n_rows=0`（digest `b05a149c26081a9c`，`computed_at 2026-11-13 13:29:31`）。后果有两层：
+
+    1. **删除不可持久**：那一行被人工删掉后，下一次写模式运行又把它建回来（因为"建基线"
+       只判"账本里没有这条"，不判"这天到底有没有数据"）⇒ 同一件脏数据反复复活；
+    2. **能力被静默关掉**：一条 `n_rows=0` 的基线等于给这一天盖上"已经比过了"的章 ——
+       等数据补齐到 149,072 行时，它会先被当成 `grown`（补齐，默认不判红）而不是 `new`，
+       于是"这天到底该不该有数据"再也不会有判据去看。
+
+    现口径（`内容指纹.py::process` 的护栏）：当日该 key 现算 **0 行** ⇒ 跳过、不建档、不算 `new`，
+    并计入 `n_zero` / `zero_detail`（具名，前 `_UNDER_KEEP` 条）。本用例钉三件事：
+
+    · **不建档**：账本里这一天的行数前后都是 0（且**永远**不会出现 `n_rows=0` 的行）；
+    · **可见**：`n_zero == 1` 且 `zero_detail` 点名该日 —— 不许静默跳过（静默跳过等于把
+      "这天没数据"变成没人知道的事）；
+    · **幂等**：再跑一次仍然不长回来（否则"删了又复活"照旧发生）。
+
+    ⚠️ **能变红的形态**（本用例的红不是靠改夹具，而是靠回退实现）：把 `process()` 里那段
+    `if n == 0: … continue` 护栏删掉 ⇒ 本用例第 2/3 条断言立刻红（`n_zero` 变 0、
+    账本多出一行 `n_rows=0`）；删护栏后的实证见 `工作区\\原始层与公告_20261118\\
+    证据_负例_fp_零行护栏.txt`（内容指纹自检 17→16 例，恰好只红「零行日」那一例）。
+    另：`_fp_result` 的元数守卫本身就是"上游又加/删字段"的保险丝，见 `_FP_FIELDS` 注释。
+    """
+    import duckdb
+    from datetime import date
+    q = chr(39)
+    mod = _load('fp_b8', ROOT / 'scripts' / 'v2' / '质检' / '内容指纹.py')
+    con = duckdb.connect(':memory:')
+    con.execute('CREATE TABLE t (d DATE, v BIGINT)')
+    con.execute('CREATE TABLE fingerprint_log (freq VARCHAR, trade_date DATE, n_rows BIGINT, '
+                'digest VARCHAR, computed_at TIMESTAMP)')
+    # D1 = 有数据（5 行）；D2 = 一条都没有（零行日）
+    con.execute("INSERT INTO t SELECT DATE '2026-10-01', 1 FROM range(5)")
+    d1, d2 = date(2026, 10, 1), date(2026, 10, 2)
+    dom = {'specs': {'k': 'SELECT count(*), coalesce(sum(v),0), 0, 0, 0.0, 0.0 FROM t '
+                          'WHERE d = DATE ' + q + '{d}' + q}}
+
+    def run():
+        return _fp_result(mod.process(con, dom, [d1, d2], ['k'], 'fingerprint_log', False))
+
+    def ledger():
+        return con.execute('SELECT trade_date, n_rows FROM fingerprint_log ORDER BY trade_date').fetchall()
+
+    r1 = run()
+    led1 = ledger()
+    states1 = {str(x['date']): x['state'] for x in r1.cur}
+    r2 = run()                       # 幂等：再跑一次，零行日仍不许补上
+    led2 = ledger()
+    zero_rows = con.execute('SELECT count(*) FROM fingerprint_log WHERE n_rows = 0').fetchone()[0]
+    # 契约保险丝：上游若退回 6 元（新增字段被删），`_fp_result` 必须当场炸，而不是静默错位
+    try:
+        _fp_result((0,) * 6)
+        legacy_guard = False
+    except AssertionError:
+        legacy_guard = True
+    return [
+        ('FP-08 有数据的日仍正常建档 = new', states1.get(str(d1)) == 'new', states1),
+        ('FP-08 零行日**不建档**（不出现在结果里）', str(d2) not in states1, states1),
+        ('FP-08 零行日被显式计数 n_zero == 1', r1.n_zero == 1, 'n_zero=%s' % r1.n_zero),
+        ('FP-08 零行日被具名报出（防静默跳过）',
+         [str(x.get('date')) for x in r1.zero_detail] == [str(d2)], r1.zero_detail),
+        ('FP-08 账本里只有有数据的那天（1 行）', led1 == [(d1, 5)], led1),
+        ('FP-08 账本里**永远**没有 n_rows=0 的行', zero_rows == 0, 'n_rows=0 行数=%s' % zero_rows),
+        ('FP-08 幂等：再跑一次零行日也不长回来', led2 == led1, 'run1=%s run2=%s' % (led1, led2)),
+        ('FP-08 契约保险丝：上游退回 6 元 ⇒ _fp_result 当场报错（不许静默错位）',
+         legacy_guard is True, legacy_guard),
+    ]
+
+
 def case_ETF_CA_events() -> list:
     """ETF-CA-01：ETF 公司行为事件表 —— 份额折算/分红必须从复权因子阶跃派生且价值连续。
 
@@ -1523,25 +2260,114 @@ def case_ETF_CA_events() -> list:
     res.append(("ETF-CA-01 产物已落盘且行数一致（D:/A-data/fact/etf/etf_ca.parquet）", ok3, det3))
     return res
 
+
+def case_ETF_PULL_01() -> list:
+    """ETF-PULL-01：**ETF 日更**的离线回归（2026-11-19 从 `KNOWN_UNCOVERED` 摘出时补上）。
+
+    为什么需要它：`ETF日更.py` 此前挂在 KNOWN_UNCOVERED 里 —— 它自己的 `--self-test`
+    有 99 条，但**没有任何门禁域会跑它**（`grep` 全 `质检\\*.py` 实测），等于"判据在、
+    永不执行"。本用例把它的**离线纯函数**接进回归网（不联网、不写盘）：
+
+      ① 默认源常量 / parser 缺省仍是 `tx`（"把默认源改成 batch"是最容易被当成修法的绕过）；
+      ② 熔断自动兜底的**四条闸**（历史日 / `--no-fallback` / 非默认源 / 无待补 全不兜底）；
+      ③ 执行器只补空洞、血缘逐只 `batch`、已有 tx 行不覆盖、停牌不进空返回三桶；
+      ④ 兜底补进来的标的**不进 `older` 区间回补**（否则 tx 冷却期二度熔断，2026-11-18 自查发现）；
+      ⑤ `gate_snapshot`：熔断/零产出收口也写可判读数（旧版写 `denom=0` ⇒ ETF质检 E8 对
+         "连续两天熔断"失明，DEF-20261104-01 ③）。
+    """
+    mod = _load("etf_daily", LANDING / "ETF日更.py")
+    res = []
+    res.append(("ETF-PULL-01 默认日线源仍是 tx（常量 + parser 缺省）",
+                mod.DAY_SOURCE_DEFAULT == "tx"
+                and mod.build_parser().parse_args([]).day_source == "tx",
+                f"const={mod.DAY_SOURCE_DEFAULT} / parser="
+                f"{mod.build_parser().parse_args([]).day_source}"))
+    serve = "2026-11-18"
+    p = mod.auto_fallback_plan("all_cooling", "tx", False, serve, 1906, serve_day=serve)
+    res.append(("ETF-PULL-01 熔断 + 默认源 + 当日 ⇒ 兜底计划（from/to/reason/day/todo 齐全）",
+                bool(p) and p.get("from") == "tx" and p.get("to") == "batch"
+                and p.get("reason") == "all_cooling" and p.get("day") == serve
+                and p.get("todo") == 1906, f"{p}"))
+    res.append(("ETF-PULL-01 四条闸逐一（历史日 / --no-fallback / 非默认源 / 无待补 ⇒ 都不兜底）",
+                mod.auto_fallback_plan("all_cooling", "tx", False, "2026-10-20", 5,
+                                       serve_day=serve) is None
+                and mod.auto_fallback_plan("all_cooling", "tx", True, serve, 5,
+                                           serve_day=serve) is None
+                and mod.auto_fallback_plan("all_cooling", "batch", False, serve, 5,
+                                           serve_day=serve) is None
+                and mod.auto_fallback_plan("all_cooling", "tx", False, serve, 0,
+                                           serve_day=serve) is None,
+                "四闸全部 None"))
+    pulled = {"510300.SH": [["2026-11-18", 1.0, 9.9, 1.0, 1.0, 1]]}
+    srcs = {"510300.SH": "tx"}
+    halted, empties, fails = set(), [], []
+
+    def _fake(chunk, day):
+        bars, st = {}, {"rows": 0, "skipped_date": 0, "skipped_open": 0,
+                        "halted": 0, "bad": 0, "halted_codes": []}
+        for c in chunk:
+            if c == "159915.SZ":                      # 停牌：源侧明说当日无成交
+                st["halted"] += 1
+                st["halted_codes"].append(c)
+            elif c == "512880.SH":                    # 无该日行情：真缺（进空返回三桶）
+                pass
+            else:
+                bars[c] = [[day, 1.0, 1.1, 1.2, 0.9, 100]]
+                st["rows"] += 1
+        return bars, st
+
+    st = mod.drain_batch_fallback(["510300.SH", "512880.SH", "159915.SZ", "588000.SH"],
+                                  serve, pulled, srcs, halted, empties, fails,
+                                  fetch=_fake, log=lambda *_a, **_k: None)
+    res.append(("ETF-PULL-01 兜底只补空洞、血缘逐只 batch、已有 tx 行不覆盖",
+                st["rows"] == 1 and st["parsed"] == 2 and srcs.get("588000.SH") == "batch"
+                and srcs.get("510300.SH") == "tx" and pulled["510300.SH"][0][2] == 9.9,
+                f"rows={st['rows']} parsed={st['parsed']} srcs={srcs}"))
+    res.append(("ETF-PULL-01 停牌不产 bar、不进空返回三桶（不计缺、不污染 rc）",
+                halted == {"159915.SZ"} and [x[0] for x in empties] == ["512880.SH"]
+                and not fails,
+                f"halted={sorted(halted)} empties={[x[0] for x in empties]} fails={fails}"))
+    pull2 = {"T1.SH": [["2026-11-18", 1, 1, 1, 1, 1]],
+             "T2.SH": [["2026-11-18", 1, 1, 1, 1, 1]],
+             "T3.SH": [["2026-10-19", 1, 1, 1, 1, 1]]}
+    src2 = {"T1.SH": "tx", "T2.SH": "batch", "T3.SH": "tx"}
+    res.append(("ETF-PULL-01 批次兜底的标的不进 older 区间回补（tx-only + 排除 batch）",
+                mod.older_range_codes(pull2, "2026-10-19", "tx", src2) == ["T1.SH"]
+                and mod.older_range_codes(pull2, "2026-10-19", "batch", src2) == [],
+                f"tx={mod.older_range_codes(pull2, '2026-10-19', 'tx', src2)}"))
+    snap = mod.gate_snapshot({"A": [["2026-11-18", 1, 1, 1, 1, 1]]}, ["A", "B"], set(),
+                             1980, "2026-11-18")
+    res.append(("ETF-PULL-01 熔断/零产出收口也写可判读数（frac 是真值，不是默认 1.0）",
+                snap["denom"] == 1980 and snap["cum"] == 1
+                and snap["frac"] == round(1 / 1980, 4) and snap["blocked"] is True,
+                f"{snap}"))
+    return res
+
 #: 🔴 TE-01（2026-10-11 全项目深度review，high）：回归网**覆盖清单** ——
 #: `落地\*.py` 共 23 个，用例实际加载的只有 5 个（公告事件派生/公告日更/加密日更/
 #: 指数日线腾讯/财务免费源日更），**新增/改造脚本默认不在回归网内**。本清单 =
-#: 人工登记的「已知未覆盖」存量（18 个）：任何**名单外**的未覆盖脚本（= 新增脚本
+#: 人工登记的「已知未覆盖」存量（15 个；2026-11-17 摘除 `交易日历刷新.py` ——
+#: 已由 `CAL-EOL-01` 补上离线用例；2026-11-18 摘除 `复权因子xdxr.py` / `财务指标工厂.py` ——
+#: 已由 `WV-03` / `WV-02`（DEF-20261110-92 写后读回）补上离线用例。按"清掉一个就从名单摘一个"销账）：任何**名单外**的未覆盖脚本（= 新增脚本
 #: 没补用例也没登记）⇒ 覆盖守门用例 FAIL，把"静默盲区"变成"必须显式登记"。
 #: 逐脚本离线用例仍是待补缺口（见审查报告 §3 TE-01），清掉一个就从名单摘一个。
-#: ⚠️ 名单里**允许出现"库模块"**（无 CLI、无 main）—— 它们被上面那些已覆盖脚本 import，
-#: 不能单独跑用例；登记在此是"显式声明它的行为由谁验"，不是"没人管"。
+#: ⚠️ 2026-11-19（TE-01 rc=1 修）：**下划线前缀且无 `__main__` 的辅助模块不再入册** ——
+#: 它们不是落地脚本（`日更机械` 跑的是有 `__main__` 的入口），行为由 import 它的脚本用例覆盖。
+#: 这条豁免由 `_te01_partition` **结构性判定**、不是白名单：`_foo.py` 只要带 `__main__`
+#: （= 可被机械/人工直接跑）就照旧必须被覆盖或登记；负例见 `case_TE01_coverage_inventory` 第 3 项。
 KNOWN_UNCOVERED = frozenset({
-    "ETF日更.py", "中证成分区间重建.py", "中证调样公告落地.py", "交易日历刷新.py",
-    "公告PDF归档.py", "分钟备用通道.py", "复权因子xdxr.py",
+    "中证成分区间重建.py", "中证调样公告落地.py",
+    "公告PDF归档.py", "分钟备用通道.py",
     "复权因子落地.py", "指数成分月度落地.py", "日切片落地.py", "派生频率落地.py",
-    "知识库元数据增强.py", "知识库入库.py", "财务公告流.py", "财务指标工厂.py",
+    "知识库元数据增强.py", "知识库入库.py", "财务公告流.py",
     "财务数据落地.py", "财务时点事件落地.py",
     # 2026-10-13 原始层接入新增的**库模块**（无 CLI）：分页缓冲 → 退出时合并落盘的半边。
     # 它的行为由 import 它的落地脚本用例覆盖（EM-05 东财 `--self-test`；
     # F-GW-03 财务免费源日更 `--no-raw`/envelope 里已含 raw 计数），
     # 另有工作区一次性对拍 `工作区\原始层_20261013\_验证开关.py`（开关 + 逐字节读回）。
-    "_原始层助手.py",
+    # 2026-11-19 起它不必再占一个名额：「下划线 + 无 __main__」已由 `_te01_partition` 结构性豁免
+    # （同一规则也收掉了加密域 `_crypto_lock.py`），故从名单摘除。
+
     # 2026-10-18 新增：中证调样公告链的**存量补落**脚本（幂等）。没给独立用例的理由：
     # 它是"把 元数据\中证调样公告 里已有文件落进原始层"，行为已由两条判据覆盖 ——
     # ①`池库体检.csi_rebuild_inputs_check`（本地有几份、原始层至少得有那么多）
@@ -1550,20 +2376,393 @@ KNOWN_UNCOVERED = frozenset({
 })
 
 
+def _te01_partition(entries, known=KNOWN_UNCOVERED):
+    """纯函数：把「落地脚本普查结果」算成 (扫描到的落地脚本, 名单外未覆盖, 名单过期项)。
+
+    `entries` = `[(文件名, 是否已有用例加载, 是否辅助模块)]` —— 把判定从"扫盘"里拆出来，
+    用例就能拿合成夹具验规则本身（负例），不必真往 `scripts\\v2\\落地\\` 丢文件。
+
+    辅助模块判据（2026-11-19）：**下划线前缀 且 无 `__main__`** —— 两个条件缺一不可：
+    带 `__main__` 就能被机械/人工直接跑，那是落地脚本（照旧要覆盖或登记）。
+    """
+    scanned, unknown = [], []
+    for name, covered, is_helper in entries:
+        if is_helper:
+            continue
+        scanned.append(name)
+        if not covered and name not in known:
+            unknown.append(name)
+    return sorted(scanned), sorted(unknown), sorted(set(known) - set(scanned))
+
+
 def case_TE01_coverage_inventory():
-    """覆盖守门：落地/*.py 里「未被任何用例加载 且 不在已知名单」的脚本 = FAIL。"""
+    """覆盖守门：落地/*.py 里「未被任何用例加载 且 不在已知名单 且 不是辅助模块」的脚本 = FAIL。
+
+    2026-11-19（TE-01 rc=1，加密域队友 11-18 晚新增两支脚本）走的是两条不同的合法路径：
+      · `_crypto_lock.py` = 写锁闸**辅助模块**（无 `__main__`、无 CLI；`加密重建.py` import 它，
+        锁行为由 `加密重建.py --self-test` 的锁用例覆盖）⇒ 由规则**结构性**排除。**不登记**
+        —— 登记等于把"临时豁免"变成永久白名单，下一个人还得再想一次；
+      · `加密metrics补史.py` = 真落地脚本（有 `__main__`/argparse）⇒ **补用例**（CRYPTOMETRICS-01）。
+    负例（防"靠命名糊过去"）：`_带入口的辅助.py`（下划线但带 `__main__`）与普通名新脚本在
+    夹具里必须**同时判红**；谁把豁免扩成"整目录/整前缀白名单"，第 3 项当场变红。
+    """
     src = Path(__file__).read_text(encoding="utf-8")
-    actual = sorted(
-        p.name for p in LANDING.glob("*.py")
-        if p.name != "__init__.py" and f'LANDING / "{p.name}"' not in src)
-    unknown = [n for n in actual if n not in KNOWN_UNCOVERED]
-    stale = sorted(KNOWN_UNCOVERED - set(actual))          # 名单膨胀（脚本已删/已被覆盖）
+    entries = []
+    for p in sorted(LANDING.glob("*.py")):
+        if p.name == "__init__.py":
+            continue
+        covered = f'LANDING / "{p.name}"' in src
+        text = p.read_text(encoding="utf-8", errors="replace")
+        entries.append((p.name, covered, p.name.startswith("_") and "__main__" not in text))
+    scanned, unknown, stale = _te01_partition(entries)      # 名单过期（脚本已删/已被覆盖/已转辅助模块）
+    _, neg_unknown, _ = _te01_partition([
+        ("_crypto_lock.py", False, True),          # 辅助模块 ⇒ 豁免
+        ("_带入口的辅助.py", False, False),          # 下划线但带 __main__ ⇒ 仍是落地脚本
+        ("普通新落地脚本.py", False, False),          # 普通名未覆盖 ⇒ 必须红
+        ("已有用例的脚本.py", True, False),           # 有覆盖 ⇒ 绿
+    ])
+    want_neg = ["_带入口的辅助.py", "普通新落地脚本.py"]
+    helpers = [n for n, _c, h in entries if h]
     return [
         ("TE-01 覆盖守门：无「名单外」未覆盖脚本", not unknown,
-         f"名单外（须补用例或登记）={unknown or '无'}"),
+         f"名单外（须补用例或登记）={unknown or '无'}｜辅助模块结构性豁免={helpers or '无'}｜普查 {len(scanned)} 个"),
         ("TE-01 已知名单与实际一致（只许缩小不许膨胀）", not stale,
-         f"名单过期项（脚本已覆盖/已删，请摘除）={stale or '无'}"),
+         f"名单过期项（脚本已覆盖/已删/已转辅助模块，请摘除）={stale or '无'}"),
+        ("TE-01 豁免只认「下划线 + 无 __main__」：带入口的下划线脚本 / 普通新脚本仍判红",
+         neg_unknown == want_neg, f"夹具判定={neg_unknown}（应={want_neg}）"),
     ]
+
+
+def case_CRYPTOMETRICS01_backfill_plan_and_ckpt() -> list:
+    """CRYPTOMETRICS-01：`加密metrics补史.py` 的计划/断点语义离线回归（不联网、不写库、不写盘面）。
+
+    背景：该脚本 2026-11-18 晚为「加密历史维度补全」加急落地（原始层 → 事实层全史回补），
+    没补用例 ⇒ 落地回归 TE-01 判红。它自带 `selftest-dry`，但那条要读业务层 + 工作区证据 JSON
+    （`工作区\\加密历史维度补全_20261118\\top20_*.json`，**会被归档/清理**）⇒ 塞进门禁等于把红
+    绑在数据状态上，还拖慢域耗时。本用例只钉**纯函数契约**：
+      ① 原始层 ident 口径 = `<符号>.metrics`，**与日更链写方（`加密归档源.py:1657`）逐字节相同**
+         （CJK 原名保留；不许 percent 转义 —— 否则同一 (标的,日) 在原始层出现两个文件）；
+      ② 待办日**降序**（新的先补）+ 含两端 + 空窗口返回 []；
+      ③ build_tasks：上市日下界 / 已完成跳过 / 源侧 404(quoted/shift) 跳过 / `--recheck` 覆盖 / raw↔fetch；
+      ④ load_ckpt：**`ok` 但原始层无文件 ⇒ 不算 done**（"不信单一账本"）；`fail` 不进任何集合，
+         但保留为 `last`（续跑报告要看最后一条）；ok_short 的 short>0 要记账；
+      ⑤ 未知子命令 rc=2（argparse choices，不许静默跑默认动作）。
+    全部用 `types.SimpleNamespace(has=...)` 桩替换 `mod.RAW`，finally 还原（不污染 sys.modules 里的
+    共享 `原始层` 模块，也不让后面的用例看到桩）。
+    变异自证（本轮实跑）：OK_STATES 加 `"fail"` ⇒ ④ 红；删 `day < ob: continue` ⇒ ③ 里 BBB 从 2 天变 3 天、红；
+    `mode` 恒 "fetch" ⇒ ③ 红；`ident_of` 改回 `symbol_ident`（percent 转义）⇒ ① 红。
+    """
+    import json as _json
+    import subprocess as _sp
+    import tempfile
+    import types
+    from datetime import date
+
+    mod = _load("metrics_backfill", LANDING / "加密metrics补史.py")
+    real_raw = mod.RAW
+    no_raw = types.SimpleNamespace(has=lambda *a: False, RAW_ROOT=real_raw.RAW_ROOT)
+    has_raw = types.SimpleNamespace(has=lambda *a: True, RAW_ROOT=real_raw.RAW_ROOT)
+    res = []
+    try:
+        # ① 原始层 ident **必须与日更链写方同形态**（2026-11-19 修正）：
+        #    写方 `加密归档源.py:1657` 是 `_raw_write(day, f"{sym}.metrics", …)`（裸符号名，
+        #    CJK 原名保留 —— 实测 raw\crypto\2026-11-10 起每天都有 5 个中文名 .gz）。
+        #    补史脚本若另用 `symbol_token`（percent 转义）⇒ 同一 (标的,日) 两文件：
+        #    重复下载 + 索引两行 + 覆盖统计双计。本判据钉住「与写方逐字节相同」+「不许转义」。
+        _A = _load("crypto_archive_src_for_ident", LANDING / "加密归档源.py")
+        cjk_sym = "币安人生USDT"
+        cjk = mod.ident_of(cjk_sym)
+        writer_form = f"{_A.norm_symbol(cjk_sym)}.metrics"
+        res.append(("CRYPTOMETRICS-01a 原始层 ident = 写方同形态 `<符号>.metrics`（CJK 原名保留，"
+                    "不许 percent 转义 ⇒ 否则同一 (标的,日) 两个文件）",
+                    mod.ident_of("BTCUSDT") == "BTCUSDT.metrics"
+                    and mod.ident_of("btcusdt") == "BTCUSDT.metrics"
+                    and cjk == writer_form and "%" not in cjk and cjk.endswith(".metrics"),
+                    f"BTCUSDT={mod.ident_of('BTCUSDT')}｜CJK={cjk}｜写方={writer_form}"))
+
+        d = [str(x) for x in mod.days_desc(date(2024, 1, 1), date(2024, 1, 3))]
+        res.append(("CRYPTOMETRICS-01b 待办日**降序**（新的先补）且含两端，空窗口返回 []",
+                    d == ["2024-01-03", "2024-01-02", "2024-01-01"]
+                    and mod.days_desc(date(2024, 1, 3), date(2024, 1, 1)) == [],
+                    f"{d}｜空窗口={mod.days_desc(date(2024, 1, 3), date(2024, 1, 1))}"))
+
+        mod.RAW = no_raw                                     # 桩：盘面一律没有原始层文件
+        ob = {"BBBUSDT": date(2024, 1, 2)}
+        done_in, miss_in = {("AAAUSDT", "2024-01-03")}, {("AAAUSDT", "2024-01-02")}
+        tasks, n_skip, n_miss, _before = mod.build_tasks(
+            ["AAAUSDT", "BBBUSDT"], ob, date(2024, 1, 1), date(2024, 1, 3),
+            done_in, miss_in, recheck=False, recheck_missing=False)
+        n_bbb = len([t for t in tasks if t[0] == "BBBUSDT"])
+        res.append(("CRYPTOMETRICS-01c build_tasks：上市日下界 / 已完成跳过 / 源侧404跳过（窗口 01-01~01-03）",
+                    len(tasks) == 3 and n_bbb == 2 and n_skip == 1 and n_miss == 1
+                    and tasks[0][1] == "2024-01-03" and all(t[2] == "fetch" for t in tasks),
+                    f"待办={len(tasks)} BBB={n_bbb} 跳过={n_skip} 404跳过={n_miss} 首条={tasks[0] if tasks else None}"))
+
+        t2, s2, m2, _b2 = mod.build_tasks(
+            ["AAAUSDT", "BBBUSDT"], ob, date(2024, 1, 1), date(2024, 1, 3),
+            done_in, miss_in, recheck=True, recheck_missing=True)
+        mod.RAW = has_raw                                    # 桩：盘面有原始层 ⇒ 应走回放而不是重取
+        t3, _s3, _m3, _b3 = mod.build_tasks(
+            ["AAAUSDT"], {}, date(2024, 1, 1), date(2024, 1, 2), set(), set(),
+            recheck=False, recheck_missing=False)
+        res.append(("CRYPTOMETRICS-01d `--recheck` 覆盖跳过集 / raw↔fetch 分流（有原始层则不重取）",
+                    len(t2) == 5 and s2 == 0 and m2 == 0
+                    and len(t3) == 2 and {x[2] for x in t3} == {"raw"},
+                    f"recheck 待办={len(t2)}（跳过 {s2}/{m2}）｜有原始层 ⇒ mode={sorted({x[2] for x in t3})}"))
+
+        tmp = Path(tempfile.mkdtemp(prefix="te01_metrics_"))
+        ck = tmp / "checkpoint.jsonl"
+        recs = [
+            {"sym": "AAAUSDT", "day": "2024-01-05", "status": "ok", "short": 0},
+            {"sym": "AAAUSDT", "day": "2024-01-04", "status": "missing"},
+            {"sym": "BBBUSDT", "day": "2024-01-05", "status": "ok_shift"},
+            {"sym": "BBBUSDT", "day": "2024-01-04", "status": "src_quoted_empty"},
+            {"sym": "DDDUSDT", "day": "2024-01-05", "status": "ok_short", "short": 5},
+            # 推断跳过（已证伪的 --infer-archive-start 遗物）必须与真 404 分集合：
+            # 同一个 status=missing，但 evidence 不同 ⇒ 必须落到 before0 而不是 miss0。
+            {"sym": "EEEUSDT", "day": "2024-01-05", "status": "missing",
+             "evidence": "before_archive_start"},
+            {"sym": "CCCUSDT", "day": "2024-01-05", "status": "fail", "err": "x"},
+        ]
+        ck.write_text("\n".join(_json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+        mod.RAW = no_raw                                     # 账本说 ok，但原始层没文件
+        done0, miss0, short0, last0, shift0, quoted0, before0 = mod.load_ckpt(ck)
+        mod.RAW = has_raw                                    # 同一份账本、原始层有文件
+        done1, _m1, short1, _l1, _s1, _q1, _b1 = mod.load_ckpt(ck)
+        res.append(("CRYPTOMETRICS-01e checkpoint：`ok` 但原始层无文件 ⇒ 不算 done（不信单一账本）",
+                    done0 == set() and short0 == {}
+                    and done1 == {("AAAUSDT", "2024-01-05"), ("DDDUSDT", "2024-01-05")},
+                    f"无文件 done={sorted(done0)}｜有文件 done={sorted(done1)}"))
+        res.append(("CRYPTOMETRICS-01f checkpoint 分类：missing/ok_shift/src_quoted_empty 各入集、fail 不进任何集合只做 last；"
+                    "`evidence=before_archive_start` 必须与真 404 分集合（不许混成同一个 missing）",
+                    miss0 == {("AAAUSDT", "2024-01-04")} and shift0 == {("BBBUSDT", "2024-01-05")}
+                    and quoted0 == {("BBBUSDT", "2024-01-04")} and short1 == {("DDDUSDT", "2024-01-05"): 5}
+                    and last0.get("status") == "fail" and ("CCCUSDT", "2024-01-05") not in done0
+                    and before0 == {("EEEUSDT", "2024-01-05")} and ("EEEUSDT", "2024-01-05") not in miss0,
+                    f"missing={sorted(miss0)}｜shift={sorted(shift0)}｜quoted={sorted(quoted0)}"
+                    f"｜before={sorted(before0)}｜short={short1}｜last={last0.get('status')}"))
+
+        r = _sp.run([sys.executable, str(LANDING / "加密metrics补史.py"), "not-a-cmd"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        tail = [ln for ln in ((r.stderr or "") + (r.stdout or "")).strip().splitlines() if ln.strip()]
+        res.append(("CRYPTOMETRICS-01g 未知子命令 ⇒ rc=2（argparse choices，不许静默跑默认动作）",
+                    r.returncode == 2, f"rc={r.returncode}｜{tail[-1][:100] if tail else '无输出'}"))
+
+        # ── 01h 口径 (a)：下界必须取「S3 清单首档」，不许拿我们自己的 kline 覆盖边界当上市日 ──
+        # 事故形态（2026-11-20 实测）：78 只标的的 `crypto.kline` 首日被湖内历史边界钉在
+        # `2024-02-01`，而 Vision 清单显示它们 2021-12 起就有档 ⇒ 旧口径把 33,054 个
+        # **源侧真有档**的标的日当"上市前"静默跳过（覆盖率因此卡在 93.9%）。
+        # 本用例的杀手锏是「反向对照」：同一份清单、同一个窗口，旧下界必须**一个待办都不出**
+        # ⇒ 谁把 `onboard_from_inventory` 改回恒等（或删掉 --lo-from-archive 的接线），这条立刻红。
+        _ob = {"AAAUSDT": date(2024, 2, 1)}                      # 湖内 kline 首日（边界）
+        _al = {"AAAUSDT": {"2022-01-05", "2024-03-01"},          # 清单：2022 就有档
+               "BBBUSDT": {"2022-01-05"}}
+        _ob2 = mod.onboard_from_inventory(_ob, _al)
+        _t_new, _ns_new, _nm_new, _bf_new = mod.build_tasks(
+            ["AAAUSDT"], _ob2, date(2022, 1, 4), date(2022, 1, 6), set(), set(),
+            recheck=False, recheck_missing=False, allowed=_al)
+        _t_old, _ns_old, _nm_old, _bf_old = mod.build_tasks(
+            ["AAAUSDT"], _ob, date(2022, 1, 4), date(2022, 1, 6), set(), set(),
+            recheck=False, recheck_missing=False, allowed=_al)
+        _has = [t for t in _t_new if t[0] == "AAAUSDT" and t[1] == "2022-01-05"]
+        res.append(("CRYPTOMETRICS-01h 口径(a)：下界取「清单首档」而非 kline 首日 —— 清单有档的"
+                    "2022-01-05 必须进待办；同一窗口用旧下界必须**一个待办都不出**（反向对照，改回即红）",
+                    _ob2.get("AAAUSDT") == date(2022, 1, 5) and bool(_has) and _t_old == [],
+                    f"新下界={_ob2.get('AAAUSDT')}｜新待办={_t_new}｜旧下界={_ob.get('AAAUSDT')}"
+                    f"｜旧待办={_t_old}（必须为空）｜清单外记账={sorted(_bf_new)}"))
+        # 01i 同一条口径的边界：清单说**没有**的日子只能记 probed_404 出处，不许当待办；
+        # 且「清单说有档」的单元必须从 `missing` 集合里摘出来（否则会被永久跳过 = 假完成）。
+        _miss_in = {("AAAUSDT", "2022-01-05"), ("AAAUSDT", "2022-01-06")}
+        _miss_out = mod.missing_present(_miss_in, _al)
+        _t_al, _s_al, _m_al, _b_al = mod.build_tasks(
+            ["AAAUSDT"], _ob2, date(2022, 1, 4), date(2022, 1, 6), set(), _miss_out,
+            recheck=False, recheck_missing=False, allowed=_al)
+        res.append(("CRYPTOMETRICS-01i 清单有档的单元必须从 missing 里摘出（否则永久跳过=假完成）；"
+                    "清单没有的日子只记账不派单",
+                    _miss_out == {("AAAUSDT", "2022-01-06")}
+                    and [t for t in _t_al if t[1] == "2022-01-05"] and not [t for t in _t_al if t[1] == "2022-01-06"]
+                    and ("AAAUSDT", "2022-01-06") in set(_b_al),
+                    f"missing 摘后={sorted(_miss_out)}｜待办={_t_al}｜记 probed_404={sorted(_b_al)}"))
+        # 01j 既有事实优先：已被分类成 `ok_shift` / `src_quoted_empty` 的格子，**不许**再被
+        # 「清单无此日 / 起点之前」补一条 missing 记录盖掉（否则真实分类被改写成"源侧没有"）。
+        # 事故形态（2026-11-20 实测）：ICPUSDT 的 2022-09-03/04/11/13/14 先判 ok_shift，随后被一批
+        # `--infer-archive-start` 记录盖成 `missing + evidence=before_archive_start`，
+        # 覆盖率里变成了"源侧没有"。反向对照：把守卫去掉（只看 done）⇒ 这 5 条会重新出现。
+        _shift_in = {("AAAUSDT", "2022-01-05")}
+        _q_in = {("BBBUSDT", "2022-01-05")}
+        _t_sh, _ns_sh, _nm_sh, _b_sh = mod.build_tasks(
+            ["AAAUSDT", "BBBUSDT"], _ob2, date(2022, 1, 4), date(2022, 1, 6), set(), set(),
+            recheck=False, recheck_missing=False, allowed={"AAAUSDT": set(), "BBBUSDT": set()},
+            shift=_shift_in, quoted=_q_in)
+        res.append(("CRYPTOMETRICS-01j 既有事实优先：已判 ok_shift / src_quoted_empty 的格子，"
+                    "不许被「清单无此日」补记 missing 盖掉（反向对照：去掉守卫即红）",
+                    not [x for x in _b_sh if x in _shift_in or x in _q_in]
+                    and len(_b_sh) == 2,
+                    f"记账={sorted(_b_sh)}（不该含 {sorted(_shift_in | _q_in)}；应正好 2 条 = 两只标的的 01-06）"))
+    finally:
+        mod.RAW = real_raw
+    return res
+
+
+def case_MARKBACKFILL01_fill_contract() -> list:
+    """MARKBACKFILL-01：`加密mark补史.py` 的补值契约离线回归（不联网、不碰真事实层/真 lake）。
+
+    为什么要有它：该脚本 2026-11-19 为「mark_price 事实层缺口」新增（plan 6,688 单元 /
+    630,657 坏行），没补用例 ⇒ 落地回归 TE-01 覆盖守门判红（名单外）。它自带 `--self-test`，
+    但那条要读**真实原始层月档**才跑得起来 ⇒ 塞进门禁等于把红绑在数据状态上。
+    本用例只钉**纯契约**（全部在 `tempfile` 里造假事实层，零 IO 到生产路径）：
+      ① 原始层 ident：月档 `<符号>.markPriceKlines.1h` / 日档 `<符号>.markPriceKlines.1h.daily`
+         —— **两者必须不同名**（日档若与月档同名会把月档覆盖掉）；
+      ② 坏值判据（"坏"= NULL / ≤0 / NaN / inf）：这是**只补坏行、已有有效值一行不改**的前提；
+      ③ `parse_windows` / `in_pause_window`：左闭右开、跨零点、起止相同=全天停（写窗口让行语义）；
+      ④ `scan_pending` 按 (标的,月) 聚合、坏行计数、`_meta.source_kind` 归类；
+      ⑤ `fill_day`（raw 日）：**只提交被补的行** ⇒ 好行值不变、行数不变、补不上的坏行原样留着；
+         且 `_meta` 必须写上 `mark_filled_from='markPriceKlines-1h'` / `mark_filled_rows` /
+         `mark_unfilled_rows`（出处不许含糊）；sidecar 记账与"真写进去的"逐条对齐；
+      ⑥ 幂等：同一天再跑一遍 ⇒ filled 不再增加、行数不变（键级并入不会重复插行）；
+      ⑦ `lake_baseline` 日未 `--allow-baseline` ⇒ 跳过、文件一个字节不动（不许把可重建性谎报成 raw）；
+      ⑧ `--plan` **真只读**：跑前跑后事实层文件 `(size, mtime_ns)` 完全不变。
+    变异自证（本轮实跑）：把 `fill_day` 的 `patched` 改成"整日全量行" ⇒ ⑤ 行数变、红；
+    把 `attest` 去掉 ⇒ ⑤ 的 `_meta` 断言红；`is_bad_mp` 去掉 `<=0` ⇒ ② 红（2019 的 0 值会被当有效）。
+    """
+    import json as _json
+    import subprocess as _sp
+    import tempfile
+
+    mod = _load("mark_backfill", LANDING / "加密mark补史.py")
+    res: list = []
+
+    # ①②③ 纯函数契约
+    res.append(("MARKBACKFILL-01a 原始层 ident：月档/日档**必须不同名**（日档要带 .daily，否则覆盖月档）",
+                mod.raw_ident_month("btcusdt") == "BTCUSDT.markPriceKlines.1h"
+                and mod.raw_ident_day("btcusdt") == "BTCUSDT.markPriceKlines.1h.daily"
+                and mod.raw_ident_month("AAAUSDT") != mod.raw_ident_day("AAAUSDT"),
+                f"月档={mod.raw_ident_month('btcusdt')}｜日档={mod.raw_ident_day('btcusdt')}"))
+    bad_cases = {"None": None, "0": 0.0, "-1": -1.0, "nan": float("nan"), "inf": float("inf")}
+    good_cases = {"1.0": 1.0, "0.5": 0.5, "93157.634": 93157.634}
+    res.append(("MARKBACKFILL-01b 坏值判据 = NULL/≤0/NaN/inf（「只补坏行」的前提；0 值也算坏）",
+                all(mod.is_bad_mp(v) for v in bad_cases.values())
+                and not any(mod.is_bad_mp(v) for v in good_cases.values()),
+                f"坏={sorted(bad_cases)}｜好={sorted(good_cases)}"))
+    w = mod.parse_windows("08:25-11:00,11:10-11:40")
+    res.append(("MARKBACKFILL-01c 写窗口左闭右开 / 端点判定（08:25 停、11:00 不停、11:05 走、11:10 停）",
+                mod.in_pause_window("08:25-11:00,11:10-11:40",
+                                    __import__("datetime").datetime(2026, 11, 19, 8, 25)) is True
+                and mod.in_pause_window("08:25-11:00,11:10-11:40",
+                                        __import__("datetime").datetime(2026, 11, 19, 11, 0)) is False
+                and mod.in_pause_window("08:25-11:00,11:10-11:40",
+                                        __import__("datetime").datetime(2026, 11, 19, 11, 5)) is False
+                and mod.in_pause_window("08:25-11:00,11:10-11:40",
+                                        __import__("datetime").datetime(2026, 11, 19, 11, 10)) is True
+                and mod.in_pause_window("22:00-22:00",
+                                        __import__("datetime").datetime(2026, 11, 19, 3, 0)) is True,
+                f"windows={w}"))
+
+    # ④~⑧ 造一份假事实层（funding 5 列 + `_meta`），全程在临时目录里
+    with tempfile.TemporaryDirectory(prefix="mark_bf_") as td:
+        root = Path(td) / "fact"
+        con = mod._conn()
+
+        def _mk(day: str, rows: list, kind: str) -> None:
+            p = mod.fact_day_path(day, root)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            vals = ",".join(
+                "('{s}', TIMESTAMP '{ts}', {fr}, {mp}, '{src}')".format(
+                    s=s, ts=ts, fr=("NULL" if fr is None else repr(float(fr))),
+                    mp=("NULL" if mp is None else repr(float(mp))), src=src)
+                for s, ts, fr, mp, src in rows)
+            con.execute(
+                "COPY (SELECT * FROM (VALUES " + vals + ") "
+                "t(symbol, funding_time, funding_rate, mark_price, source)) "
+                f"TO '{p.as_posix()}' (FORMAT PARQUET)")
+            mod.meta_day_path(day, root).write_text(_json.dumps(
+                {"source_kind": kind, "source_detail": "landing-regression",
+                 "rows": len(rows), "rebuildable": True}, ensure_ascii=False), encoding="utf-8")
+
+        _mk("2024-06-15", [
+            ("BTCUSDT", "2024-06-15 00:00:00", 0.0001, 100.0, "raw"),
+            ("BTCUSDT", "2024-06-15 08:00:00", 0.0001, None, "raw"),
+            ("BTCUSDT", "2024-06-15 16:00:00", 0.0001, 0.0, "raw"),
+            ("NOSRCUSDT", "2024-06-15 08:00:00", 0.0002, None, "raw"),
+        ], "raw")
+        _mk("2024-06-16", [
+            ("BASEUSDT", "2024-06-16 00:00:00", 0.0001, None, "lake_baseline"),
+        ], "lake_baseline")
+
+        pl = mod.scan_pending(root)
+        res.append(("MARKBACKFILL-01d scan_pending 按 (标的,月) 聚合：3 个单元 / 坏行 4，"
+                    "raw 与 lake_baseline 分开计（baseline 不许混进「可补」那桶）",
+                    pl["tot"]["units"] == 3 and pl["tot"]["rows"] == 4
+                    and pl["days"]["2024-06-15"]["bad"] == 3
+                    and pl["tot"]["kinds"] == {"raw": 2, "lake_baseline": 1},
+                    f"units={pl['tot']['units']}｜rows={pl['tot']['rows']}｜kinds={pl['tot']['kinds']}"))
+
+        marks = {"BTCUSDT": {("BTCUSDT", __import__("datetime").datetime(2024, 6, 15, 8, 0)): 99.5,
+                             ("BTCUSDT", __import__("datetime").datetime(2024, 6, 15, 16, 0)): 101.25}}
+        filled_dir = Path(td) / "filled"
+        o1 = mod.fill_day("2024-06-15", marks, root=root, filled_dir=filled_dir)
+        # 夹具只有这 2 个 symbol（各 2 个结算点）；读时显式给出，不让口径缺省（H13：read_parquet 附近必须有 WHERE）
+        _fx = "symbol IN ('BTCUSDT','NOSRCUSDT')"
+        n_rows = con.execute(
+            f"SELECT count(*) FROM read_parquet('{mod.fact_day_path('2024-06-15', root).as_posix()}') "
+            f"WHERE {_fx}"
+        ).fetchone()[0]
+        vals = dict(((s, str(t)), mp) for s, t, mp in con.execute(
+            f"SELECT symbol, funding_time, mark_price FROM read_parquet("
+            f"'{mod.fact_day_path('2024-06-15', root).as_posix()}') "
+            f"WHERE {_fx}").fetchall())
+        meta1 = mod.read_meta("2024-06-15", root)
+        side = (filled_dir / "2024-06-15.jsonl")
+        side_rows = [ _json.loads(x) for x in side.read_text(encoding="utf-8").splitlines() ] if side.is_file() else []
+        res.append(("MARKBACKFILL-01e fill_day 只提交被补的行：行数不变(4)、好行值不变(100.0)、补不上的坏行原样(NULL)"
+                    "｜written 是 0/1 的「写过没有」标志、不是行数",
+                    o1["filled"] == 2 and o1["written"] == 1 and o1["unfilled"] == 1
+                    and n_rows == 4
+                    and vals[("BTCUSDT", "2024-06-15 00:00:00")] == 100.0
+                    and vals[("BTCUSDT", "2024-06-15 08:00:00")] == 99.5
+                    and vals[("BTCUSDT", "2024-06-15 16:00:00")] == 101.25
+                    and vals[("NOSRCUSDT", "2024-06-15 08:00:00")] is None,
+                    f"filled={o1['filled']}｜written={o1['written']}｜unfilled={o1['unfilled']}"
+                    f"｜rows={n_rows}｜NOSRC={vals[('NOSRCUSDT','2024-06-15 08:00:00')]}"))
+        res.append(("MARKBACKFILL-01f `_meta` 出处必须写死：mark_filled_from / filled_rows / unfilled_rows",
+                    meta1.get("mark_filled_from") == "markPriceKlines-1h"
+                    and meta1.get("mark_filled_rows") == 2
+                    and meta1.get("mark_unfilled_rows") == 1,
+                    f"meta={ {k: meta1.get(k) for k in ('mark_filled_from','mark_filled_rows','mark_unfilled_rows')} }"))
+        res.append(("MARKBACKFILL-01g sidecar 只记**真写进去的**行（2 条，与 filled 对齐）",
+                    len(side_rows) == 2 and {r[1] for r in side_rows}
+                    == {"2024-06-15 08:00:00", "2024-06-15 16:00:00"},
+                    f"sidecar={len(side_rows)} 条 {sorted(r[1] for r in side_rows)}"))
+
+        o2 = mod.fill_day("2024-06-15", marks, root=root, filled_dir=filled_dir)
+        n_rows2 = con.execute(
+            f"SELECT count(*) FROM read_parquet('{mod.fact_day_path('2024-06-15', root).as_posix()}') "
+            f"WHERE {_fx}"
+        ).fetchone()[0]
+        res.append(("MARKBACKFILL-01h 幂等：同一天再补 ⇒ 不再写（filled=0/written=0）、行数仍 4",
+                    o2["filled"] == 0 and o2["written"] == 0 and n_rows2 == 4,
+                    f"第二遍 filled={o2['filled']} written={o2['written']} rows={n_rows2}"))
+
+        p16 = mod.fact_day_path("2024-06-16", root)
+        fp_before = (p16.stat().st_size, p16.stat().st_mtime_ns)
+        o3 = mod.fill_day("2024-06-16", {"BTCUSDT": {("BTCUSDT", __import__("datetime").datetime(2024, 6, 16, 0, 0)): 7.0}},
+                          root=root, filled_dir=filled_dir)
+        fp_after = (p16.stat().st_size, p16.stat().st_mtime_ns)
+        res.append(("MARKBACKFILL-01i lake_baseline 日未 --allow-baseline ⇒ 跳过且文件一字节不动（不许谎报 raw）",
+                    o3["skipped_kind"] == "lake_baseline" and o3["written"] == 0
+                    and fp_before == fp_after,
+                    f"skipped={o3['skipped_kind']}｜written={o3['written']}｜指纹{'不变' if fp_before == fp_after else '变了'}"))
+
+        fps = mod._fingerprint(sorted((Path(td) / "fact").rglob("*")))
+        r = _sp.run([sys.executable, str(LANDING / "加密mark补史.py"), "--plan", "--root", str(root)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+        fps2 = mod._fingerprint(sorted((Path(td) / "fact").rglob("*")))
+        res.append(("MARKBACKFILL-01j `--plan` 真只读：rc=0 且事实层 `(size, mtime_ns)` 全不变",
+                    r.returncode == 0 and fps == fps2,
+                    f"rc={r.returncode}｜文件 {len(fps)} 个｜"
+                    f"{'指纹不变' if fps == fps2 else f'变了 {set(fps2) - set(fps)}'}"))
+        con.close()
+    return res
 
 
 def case_KB_SRC01_archive_guards() -> list:
@@ -2533,10 +3732,12 @@ def case_CRYPTO07_leverage_rules_selftest() -> list:
     r = subprocess.run([sys.executable, str(mod), "--self-test"],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     t = ((r.stdout or "") + (r.stderr or "")).strip()
+    _ok, _why = _selftest_ratchet(t, 10)
     return [
-        ("CRYPTO-07 加密杠杆与下单规则 --self-test 全过（10 例：标的集只认 U 本位永续/档位单调性"
-         "正反例/cap 重复必报错/过滤器两种 MIN_NOTIONAL 字段名/缺口点名/mmr 缺失不炸）",
-         r.returncode == 0 and "10/10 例通过" in t,
+        ("CRYPTO-07 加密杠杆与下单规则 --self-test 全过（≥10 例，只增不减：标的集只认 U 本位永续/"
+         "档位单调性正反例/cap 重复必报错/过滤器两种 MIN_NOTIONAL 字段名/缺口点名/mmr 缺失不炸/"
+         "覆盖收缩附证据 judge_shrink 五分支）",
+         r.returncode == 0 and _ok,
          (t.splitlines()[-1][:140] if t else "")),
     ]
 
@@ -2618,6 +3819,90 @@ def case_CRYPTOFACT01_fact_layer_selftest() -> list:
     return rows
 
 
+def case_ARCHIVE_SMOKE_dryrun() -> list:
+    """ARCHIVE-SMOKE（2026-11-19，直播事故收口）：`加密归档源.py` 的 **b5/b5b 调用路径**必须活着。
+
+    事故：我为 `--recompute-units` 分支在 `main()` 里写了 `_t0 = time.monotonic()`，Python 据此把
+    `_t0` 判成 `main()` 的**局部变量**，遮蔽模块级 `_t0`（文件头 `_t0 = time.time()`）⇒ 凡是不走
+    该分支的调用（b5 metrics / b5b funding+mark_price / 日更链 / 闸门探测）都会在
+    `summary["elapsed_s"] = round(time.time() - _t0, 1)` 抛
+    `UnboundLocalError: cannot access local variable '_t0' where it is not associated with a value`。
+    13:04 由日更链的 b5 探测撞见（fail-open 放行、未当场炸整轮），14:00 的 `crypto-archive-1400`
+    会两个都 rc=1 ⇒ 这是**会静默掐断数据链**的一类缺陷，光靠"人工跑一次"抓不住。
+
+    本用例两层：
+      ① **smoke**：真跑 `--datasets metrics,funding,mark_price --dry-run --json`，断言 rc=0、
+         stdout 末行是合法 envelope（`schema=1`、`ok=true`）、`data.elapsed_s` 存在。
+      ② **静态作用域断言**：`ast` 解析该文件，若 `main()` 的局部赋值集合里出现**任何与模块级
+         名字同名的赋值**（`global` 声明的不算）⇒ 判红。这一条才是钉住作用域遮蔽的：
+         smoke 只在"当前调用路径"上生效，静态断言对**任何新加分支**都生效。
+    """
+    import ast
+    import json
+    import subprocess
+    mod = LANDING / "加密归档源.py"
+    rows = []
+
+    r = subprocess.run([sys.executable, str(mod), "--datasets", "metrics,funding,mark_price",
+                        "--dry-run", "--json"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=600)
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    rows.append(("ARCHIVE-SMOKE-01 b5/b5b 同形调用 `--datasets metrics,funding,mark_price --dry-run --json` ⇒ rc=0",
+                 r.returncode == 0,
+                 (txt.splitlines()[-1][:140] if txt else "无输出")))
+    env = None
+    for line in reversed((r.stdout or "").strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                env = json.loads(line)
+                break
+            except ValueError:
+                continue
+    rows.append(("ARCHIVE-SMOKE-02 stdout 末行是合法 envelope（schema=1 / ok=true）—— "
+                 "UnboundLocalError 时会是裸 traceback、没有 envelope",
+                 bool(env) and env.get("schema") == 1 and env.get("ok") is True,
+                 (json.dumps(env, ensure_ascii=False)[:140] if env else "末行不是 JSON")))
+    rows.append(("ARCHIVE-SMOKE-03 `data.elapsed_s` 存在（这正是被遮蔽那颗变量的消费点）",
+                 bool(env) and isinstance(env.get("data"), dict)
+                 and env["data"].get("elapsed_s") is not None,
+                 (f"elapsed_s={env['data'].get('elapsed_s')}"
+                  if env and isinstance(env.get("data"), dict) else "无 data")))
+
+    # ② 静态：main() 局部赋值 ∩ 模块级名字（`global` 声明豁免）
+    tree = ast.parse(mod.read_text(encoding="utf-8"))
+    mod_names = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor,
+                             ast.With, ast.AsyncWith, ast.Try, ast.If, ast.While)):
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    mod_names.add(sub.id)
+    main_fn = next((n for n in tree.body
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "main"),
+                   None)
+    hits: list = []
+    if main_fn is not None:
+        decl_global = set()
+        for sub in ast.walk(main_fn):
+            if isinstance(sub, (ast.Global, ast.Nonlocal)):
+                decl_global |= set(sub.names)
+        local = set()
+        for sub in ast.walk(main_fn):
+            if isinstance(sub, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor,
+                                ast.With, ast.AsyncWith, ast.Try)):
+                for t in ast.walk(sub):
+                    if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store):
+                        local.add(t.id)
+        hits = sorted((local & mod_names) - decl_global)
+    rows.append(("ARCHIVE-SMOKE-04 `main()` 里不得有与模块级同名的赋值（作用域遮蔽 ⇒ "
+                 "其它分支 UB；`global` 声明除外）",
+                 main_fn is not None and not hits,
+                 (f"遮蔽：{hits}" if hits else "0 命中")))
+    return rows
+
+
 def case_CRYPTORE01_rebuild_ddl_and_guards() -> list:
     """CRYPTORE-01：加密 v2 重建器的 **DDL 契约** 与 **参数守卫**（离线，秒级；Lead 2026-10-29 转办 TE-01）。
 
@@ -2670,9 +3955,69 @@ def case_CRYPTORE01_rebuild_ddl_and_guards() -> list:
     return rows
 
 
+def case_CRYPTOSTATS01_derive_plan_contract() -> list:
+    """CRYPTOSTATS-01：`加密统计族派生.py` 的 **plan 契约** 与 **no_source 跳过语义**（离线，~2s）。
+
+    为什么钉这三条（Lead 2026-11-19 转办 TE-01）：
+      ① `plan` 是**只读**入口，`--months` 必须真的把范围收窄（否则运营按"一个月"跑成全年）；
+      ② 缺源日必须进"跳过桶"（`days_missing_src`），**不许造行**——造行等于编数据；
+      ③ 派生口径的硬约束（`taker_ratio.buy_vol/sell_vol` 全 NULL、`period='5m'`、逐格 NULL 不填 0）
+         由脚本自带 `--self-test` 9 例覆盖，这里挂一条 rc=0 的入口断言，保证那 9 例**真的在跑**。
+    """
+    import json
+    import subprocess
+    rows = []
+    path = LANDING / "加密统计族派生.py"
+
+    def _plan(months: str) -> tuple[int, dict, str]:
+        r = subprocess.run([sys.executable, str(path), "plan", "--months", months, "--json"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        env = {}
+        for line in (r.stdout or "").splitlines():
+            line = line.strip()
+            if line.startswith("{") and '"schema"' in line:
+                try:
+                    env = json.loads(line)
+                except Exception:                              # noqa: BLE001
+                    pass
+        return r.returncode, env, (r.stderr or "")[-200:]
+
+    # ① 满源月：2020-09（30 天全有源；这月只有 1 只标的 ⇒ 秒级）
+    rc, env, err = _plan("2020-09")
+    d = env.get("data") or {}
+    ok1 = (rc == 0 and env.get("ok") is True and d.get("days_total") == 30
+           and d.get("days_with_src") == 30 and d.get("days_missing_src") == 0
+           and d.get("period") == "5m"
+           and set((d.get("rows") or {})) == {"open_interest", "long_short", "taker_ratio"}
+           and int((d.get("rows") or {}).get("open_interest") or 0) > 0)
+    rows.append(("CRYPTOSTATS-01a 满源月 plan：30 天全有源 / 三表行数>0 / period=5m",
+                 ok1, f"rc={rc} days={d.get('days_total')}/{d.get('days_with_src')}"
+                      f"/{d.get('days_missing_src')} rows={d.get('rows')} err={err}"))
+
+    # ② 缺源月：2026-12（事实层还没这天）⇒ 31 天全进 days_missing_src、三表 0 行（不造数）
+    rc, env, err = _plan("2026-12")
+    d = env.get("data") or {}
+    ok2 = (rc == 0 and env.get("ok") is True and d.get("days_total") == 31
+           and d.get("days_with_src") == 0 and d.get("days_missing_src") == 31
+           and all(int(v or 0) == 0 for v in (d.get("rows") or {}).values()))
+    rows.append(("CRYPTOSTATS-01b 缺源月 plan：31 天全进跳过桶、三表 0 行（不造数据）",
+                 ok2, f"rc={rc} days_with_src={d.get('days_with_src')} "
+                      f"missing={d.get('days_missing_src')} rows={d.get('rows')}"))
+
+    # ③ 口径自检入口：9 例必须真跑且全过
+    r = subprocess.run([sys.executable, str(path), "--self-test"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    last = ((r.stdout or "").strip().splitlines() or ["无输出"])[-1]
+    rows.append(("CRYPTOSTATS-01c `--self-test` 9 例全过（逐格 NULL / 禁 0 填充 / 幂等 / 缺列点名）",
+                 r.returncode == 0 and '"passed": true' in (r.stdout or ""), last[:160]))
+    return rows
+
+
 CASES = {
     "CRYPTORE-01 加密 v2 重建器（11 表 DDL 契约 / 质量标记 4 列 / 参数守卫）":
         case_CRYPTORE01_rebuild_ddl_and_guards,
+    "CRYPTOSTATS-01 加密统计族派生（plan 契约 / no_source 跳过桶 / 口径自检入口）":
+        case_CRYPTOSTATS01_derive_plan_contract,
     "CRYPTO-07 加密杠杆与下单规则（杠杆档位/下单过滤器生成器，自检）": case_CRYPTO07_leverage_rules_selftest,
     # 🔴 2026-11-11（DEF-20261110-30）：这个用例 **2026-10-30 就写好了、却漏登记** ⇒
     #    从写下那天起一次都没跑过（"甲绿"：定义在、用例永不执行）。
@@ -2684,6 +4029,16 @@ CASES = {
     "RT-SNAP-01 实时快照通道（单位/停牌/前缀/failover）": case_RT_SNAP01_snapshot_channel,
     "C-1 财务公告流四关键词共写": case_C1_ann_disclosure_multi_keyword,    "C-1b 写后读回核对判据自证": case_C1_merge_readback_guard,
     "WV-01 写后读回护栏（公共模块自检 + 五调用点接线，DEF-20261026-32）": case_WV01_write_verified,
+    "WV-02 财务指标工厂 ind_calc 写后读回（源视图行数对齐，DEF-20261110-92 E-021）":
+        case_WV02_fin_materialize_readback,
+    "WV-03 复权因子xdxr 事实层 parquet footer 读回（因子分片 + 事件表，E-022）":
+        case_WV03_xdxr_parquet_readback,
+    "WV-04 公告日更 ann_master 当日替换读回 + 少写回滚（E-023）":
+        case_WV04_ann_master_readback,
+    "WV-05 指数日线 idx_day/账本写后读回 + 少写整体回滚（E-027）":
+        case_WV05_idx_landing_readback,
+    "WV-06 财务东财补期台账行写后读回 + 静默丢行必红（DEF-20261119 D5）":
+        case_WV06_fin_em_ledger_readback,
     "FV-01 财务九视图重铸（目录扫描 / 年集合 ⊇ 事实层，DEF-20261026-39）": case_FV01_finance_views,
     "C-1c 公告翻页不看 totalpages（修前每日丢尾部）": case_C1c_ann_pagination,
     "C-1d 投影补「公司名：」前缀（下游无形契约）": case_C1d_projection_title_prefix,
@@ -2698,6 +4053,7 @@ CASES = {
     "C-1m 抽取引擎契约（pdfium 首选 / CRLF 归一 / 回落留痕）": case_C1m_engine_selection,
     "QC-02 T2 归档月覆盖口径": case_QC02_archive_month_tail,
     "F-GW-03 财务 --期 强制重导": case_FGW03_force_period,
+    "F-GW-04 财务东财补期自检（值键精度/映射变体/合并/三方核对）": case_FGW04_em_backfill_selftest,
     "F-IDX-04 指数 --json 活开关": case_FIDX04_json_alive,
     "B1-residual 加密账本「该日已闭合」守门": case_B1residual_closed_day,
     "CRYPTO-03 加密日更预算闸 fail-fast（自检）": case_CRYPTO03_budget_failfast_selftest,
@@ -2706,12 +4062,17 @@ CASES = {
     "CRYPTO-06 加密域质检自身（C3/C4/C4b/C7/C9/C10 离线自证，含标记价可用率）": case_CRYPTO06_crypto_qc_selftest,
     "CD-CR-04 加密逐标的覆盖判据": case_CDCR04_symbol_coverage,
     "AP-01 交易日历水平线 fail-closed": case_AP01_calendar_horizon,
+    "CAL-EOL-01 交易日历写方只改内容不改行尾族（CRLF/LF 保持·红样 fail-closed·读回保真）":
+        case_CALEOL01_calendar_writer_eol,
     "GATE-NEW-02 指纹报警不洗白基线": case_FP02_changed_not_washed,
     "GATE-NEW-05 指纹只收定稿日（partial 不进基线）": case_FP05_settled_only,
     "GATE-NEW-07 补齐（行数增加）≠ 源改历史": case_FP07_grown_not_a_rewrite,
+    "GATE-NEW-08 零行日不进基线（删了不复活 / 跳过可见）": case_FP08_zero_day_not_baselined,
     "TE-01 回归网覆盖守门（名单外未覆盖脚本=FAIL）": case_TE01_coverage_inventory,
     "KB-SRC-01 知识库信源存档守门（md 显式排除 / 不可达需重试 / 样板清洗）": case_KB_SRC01_archive_guards,
     "ETF-CA-01 公司行为事件表（折算/分红派生 + 金标 + 价值连续）": case_ETF_CA_events,
+    "ETF-PULL-01 ETF 日更（熔断兜底四闸 / 只补空洞 / older 排除 / 收口读数可判）":
+        case_ETF_PULL_01,
     "EM-01 东财六族落地（列名/单位/主键策略/缺键拒/自检/三向对账）": case_EM01_eastmoney_lander,
     "FUT-01 期货日更口径（夜盘归属/不可能值/结算价/逐合约保证金例外）": case_FUT01_fut_landing_selftest,
     "FUT-02 期货质检自检（F1~F7 负例，此前从不被自动化执行）": case_FUT02_fut_qa_selftest,
@@ -2723,6 +4084,13 @@ CASES = {
     "EM-06 东财质检 A6 新鲜度（数交易日 ≠ 数行；自检进回归网）": case_EM06_eastmoney_qc_freshness,
     "CRYPTOFACT-01 加密事实层两个脚本的自检进回归网（P6 收尾）":
         case_CRYPTOFACT01_fact_layer_selftest,
+    "CRYPTOMETRICS-01 加密metrics补史（计划降序/上市日下界/断点不信单一账本/子命令守卫）":
+        case_CRYPTOMETRICS01_backfill_plan_and_ckpt,
+    "MARKBACKFILL-01 加密mark补史（只补坏行/出处写死/幂等/baseline 跳过/--plan 只读）":
+        case_MARKBACKFILL01_fill_contract,
+    # 🔴 2026-11-19：`_t0` 作用域遮蔽把 b5/b5b 掐断（13:04 探测撞见、14:00 会两轮 rc=1）
+    "ARCHIVE-SMOKE 加密归档源 b5/b5b 调用路径（dry-run envelope + main 不许遮蔽模块级名字）":
+        case_ARCHIVE_SMOKE_dryrun,
 }
 
 

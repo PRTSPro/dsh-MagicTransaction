@@ -1,0 +1,203 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_trend_daily_v3",
+    "status": "retired",
+    "date": "2026-10-31",
+    "code_sha256": "96c34aea305eff0cb86173df176ffaf16859ec6623de3e551596ee5d3c7e4bbd",
+    "note": "日线趋势跟踪族的 v3 定稿版（weight 仓位口径 + target_portfolio 满仓重定）；父骨架 = crypto_trend_daily（v1，frac 口径），空头独立窗口变体 = crypto_sw_prio1。v2 在 versions/crypto_trend_daily_v2.py [2026-11-22 策略 review 归档] 原 status=registered ⇒ retired；详见 `crypto_trend_daily_v3.ARCHIVE.md`"
+  },
+  "logic": "同一趋势延续机制（多窗口动量投票 + 波动率目标 + BTC 均线闸门），v3 换的是「仓位怎么落地」：`weight` 口径把每标的写成目标权重（`weight_i = Wg_i / max(ΣWg, 1)`，Σweight ≤ 1 恒成立），配合 `target_portfolio` 的日频目标组合再平衡与死区 `rebalance_tol`，让实际持仓向设计权重收敛、不再被现金按字母序先到先得地截断。经济上的意义：把「信号 alpha」与「资金分配噪声」分开——敞口大小由分配资金决定（研究期 1x 评 alpha），收益来自趋势右侧复利与空头腿的危机对冲。失效环境：震荡横盘（动量翻向频繁）；收益高度集中在单一年份（分年 2024 +13.7%、2025 +22.8%、2026 +182.8% ⇒ 2026 一段贡献大部分收益，按策略研发方法论第 2 级判红）；MDD −50.1% 已贴新风险线。",
+  "entry": [
+    "选池：`reb_phase = datediff('day', DATE '2019-09-08', CAST(time AS DATE)) % 30`，`reb_phase=0` 时按 20 日均额排名取前 `pool_n`（0 = 跟随 `top_n`），其余日子 `in_pool` 沿用最近一次重排；`pool_n > top_n` 时插 `rk2 = row_number() OVER (PARTITION BY time ORDER BY abs(score) DESC, ts_code)` 再取前 `top_n`（宽进严选）；`pool_n < top_n` 直接 ValueError",
+    "参与排名门槛：`age_bars >= min_age_bars`（默认 90）且 `amt20 > 0`",
+    "打分：`m<L> = close/lag(close,L)-1`（L ∈ `windows`，默认 `15,20,25,30,35`）⇒ `score_raw = Σ sign(m_L)/n`；`mom_mode=\"ir\"` 时改为 `score = Σ sign(m_L) * least(|m_L|/sigm, 3.0)/n`（`sigm = stddev_samp(close, {mom_sig_win-1}) / avg(close)`）；`score_smooth>1` 时 `score = avg(score_raw) ROWS score_smooth-1 PRECEDING..CURRENT`",
+    "可选过滤：`long_only=True` ⇒ 空头侧清零；`min_abs_score>0` ⇒ `|score| < min_abs_score` 的标的不参与（两者都同时改分子与分母 FILTER，否则等于变相降杠杆）",
+    "可选回撤闸：`dd_soft>0` 时算 `dd_hi = close/max(close,dd_win)-1`、`dd_lo = close/min(close,dd_win)-1` ⇒ 多头 `dd_hi ≤ -dd_hard` 清零 / `≤ -dd_soft` 减半；空头 `dd_lo ≥ dd_hard` 清零 / `≥ dd_soft` 减半",
+    "可选 regime 闸：`regime_gate=1` 时算 BTC 效率比 `er = |close - lag(close,er_n)| / ad_n`（`ad_n = Σ|close-lag(close)| ROWS er_n-1 PRECEDING..CURRENT`），`er < er_lo` ⇒ 权重清零",
+    "波动率目标：`scale = clip(vol_target / (已实现波动 × sqrt(365)), ≤ vol_cap)`（不含当日）；默认 `vol_target=0.60`（2026-10-31 老板令「默认把分配资金打满」，敞口 26.4%→98.7%），`vol_win=30`，`vol_cap=3.0`",
+    "BTC 市场闸门：`bull = close > avg(close) ROWS gate_ma-1 PRECEDING..CURRENT`（仅 BTCUSDT，缺失视为 TRUE），多头在 `bull=FALSE` 时乘 `gate_cut`（默认 `gate_ma=100`、`gate_cut=0.5`）",
+    "目标权重：`wg = |score|/Σ|score| × scale`（`weight_mode=\"risk_parity\"` 时分子分母都除 `greatest(该标的波动 sig, 0.0001)`）；输出 `signal = sign(score)`（`in_pool=1 且 score≠0` 否则 0）+ `weight = wg / greatest(gross, 1.0)` + `leverage = lev`；`sizing_mode=\"frac\"` 时退回旧口径输出 `frac = least(w*gf/denom_expr/lev, 1.0)`",
+    "标的集：`universe: [\"crypto:ALL\"]` 减 `exclude_symbols`（默认 JUPUSDT）；实盘另有 `CONFIG[\"live\"].symbols` 498 只快照（引擎不读，供 apps/live_crypto）"
+  ],
+  "exit": [
+    "唯一出场机制 = 信号翻转：`score` 变号 ⇒ `signal` 由 ±1 变 ∓1；`score` 归 0、或 `|score| < min_abs_score`、或跌出池 ⇒ `signal=0` 清仓",
+    "`manage()` 返回 None ⇒ 无个股止损、无止盈、无时间止损（个股止损实测无益或有害）",
+    "目标组合再平衡即被动出场：`target_portfolio=True` + `weight_rebalance=True` + `rebalance_tol`（默认 0.10）⇒ 目标与现有市值偏离超过 `tol × 权益` 才动手，减仓由「目标权重下降」自然触发",
+    "池变更（30 日重排）与闸门触发（回撤闸 / regime 闸）也把权重清零 ⇒ 下一次信号为 0",
+    "可选回撤闸的同时也构成逐标的减仓路径（减半而非清仓）"
+  ],
+  "params": {
+    "top_n": {
+      "type": "int",
+      "default": 20,
+      "desc": "最终持仓标的数上限（池内按 |score| 排序取前 N）。实测 top 20 夏普 1.380 vs 15 只 1.056 vs 12 只 0.772 vs 10 只 0.816 ⇒ 能过三线的极限约 15 只；调小集中度上升（MDD 恶化）、调大摊薄 alpha"
+    },
+    "pool_n": {
+      "type": "int",
+      "default": 0,
+      "desc": "候选池宽（0 = 跟随 `top_n`）。>top_n 时启用「宽进严选」（先按流动性进池、再按 |score| 取前 top_n）；<top_n 直接 ValueError。⚠️ 历史上曾写死 20，导致 top_n=10 时静默变成宽进严选（夏普 0.816→0.15）⇒ 默认必须保持 0"
+    },
+    "weight_mode": {
+      "type": "str",
+      "default": "score",
+      "desc": "权重分配方式：`score`（按 |score| 比例，缺省）/ `risk_parity`（按 1/波动 归一，分子分母都除 `greatest(sig,0.0001)`）；非法值 ValueError。risk_parity 会改变持仓集中度但不改变方向信号"
+    },
+    "long_only": {
+      "type": "bool",
+      "default": false,
+      "desc": "只做多开关。True ⇒ 空头侧清零，等于放弃空头腿的危机保护（父骨架实测关掉空头夏普 −1.15、MDD 翻倍）；它同时改分子与分母 FILTER，故不会变相降杠杆"
+    },
+    "min_abs_score": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "最低信号强度门槛（|score| 低于此值不参与）。0 = 不筛；调高只留「多窗口一致」的强信号、样本减少；与 `long_only` 一样同时改分子分母"
+    },
+    "mom_mode": {
+      "type": "str",
+      "default": "sign",
+      "desc": "动量打分方式：`sign`（多窗口投票，缺省）/ `ir`（按波动归一后的加权投票，抑制高波动标的）。⚠️ `ir` 分支会读 `mom_sig_win`（默认 20），该键**不在本 params 声明里**（幽灵旋钮），只能用 `--params` 注入"
+    },
+    "score_smooth": {
+      "type": "int",
+      "default": 1,
+      "desc": "分数平滑窗口（1 = 不平滑；>1 时取 `avg(score_raw) ROWS score_smooth-1 PRECEDING..CURRENT`）。调大可压换手与锯齿，代价是信号滞后"
+    },
+    "dd_soft": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "软回撤闸阈值（标的自身 `dd_win` 窗口回撤超过它 ⇒ 权重减半）。0 = 关闭；调小（如 0.15）更早减仓，实测类闸门多是「最坏时候减仓、反弹时缺席」⇒ 默认关"
+    },
+    "dd_hard": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "硬回撤闸阈值（回撤超过它 ⇒ 权重清零）。0 = 关闭；必须 ≥ `dd_soft`（否则软闸被硬闸遮住），开启后与 `dd_soft` 配对使用"
+    },
+    "dd_win": {
+      "type": "int",
+      "default": 20,
+      "desc": "回撤闸的回看窗口（日线根数）。仅 `dd_soft>0` 时生效；窗口越短越快触发"
+    },
+    "regime_gate": {
+      "type": "int",
+      "default": 0,
+      "desc": "趋势效率（ER）regime 闸开关（0=关，1=开）。开启后 `er < er_lo` 的时段权重清零；父骨架实测日频 ER 闸全线损害（夏普 1.5697→1.03~1.47）⇒ 默认关"
+    },
+    "er_n": {
+      "type": "int",
+      "default": 20,
+      "desc": "ER 计算窗口（日线根数）。仅 `regime_gate=1` 生效；`er = |close-lag(close,er_n)| / Σ|close-lag(close)|`"
+    },
+    "er_lo": {
+      "type": "float",
+      "default": 0.1,
+      "desc": "ER 闸阈值（低于它就清仓）。仅 `regime_gate=1` 生效；调高更保守（更多时段空仓）"
+    },
+    "min_age_bars": {
+      "type": "int",
+      "default": 90,
+      "desc": "入选池的最小上市年龄（日线根数）。调低引入新币、调高错过新趋势品种"
+    },
+    "windows": {
+      "type": "str",
+      "default": "15,20,25,30,35",
+      "desc": "动量窗口列表（逗号分隔）。多窗口投票是「锯齿→平台」的关键（单窗口夏普 0.414~0.808）；改列表长度会改 score 分辨率"
+    },
+    "vol_target": {
+      "type": "float",
+      "default": 0.6,
+      "desc": "年化波动率目标。🔴 2026-10-31 老板令「默认把分配资金打满」⇒ 0.12→0.60（敞口 26.4%→98.7%，lev=1 时保证金=名义）：全窗夏普 1.206/MDD −50.1%/+294.7%、年化 65.9%；旧口径复现 `--params '{\"vol_target\": 0.12}'`（夏普 0.991/敞口 26.0%/MDD 22.1%）。调低压回撤但收益腰斩"
+    },
+    "vol_win": {
+      "type": "int",
+      "default": 30,
+      "desc": "波动率估计窗口（日数）。越短反应越快（换手高）、越长越平滑但滞后"
+    },
+    "vol_cap": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "缩放上限（最多放大到 3 倍设计权重），防低波动期仓位失控；在 `target_portfolio` 下真实敞口仍被 Σweight ≤ 1 归一化约束"
+    },
+    "gate_ma": {
+      "type": "int",
+      "default": 100,
+      "desc": "BTC 市场闸门均线长度（日线，100 为实测优于 200 的定档值）"
+    },
+    "gate_cut": {
+      "type": "float",
+      "default": 0.5,
+      "desc": "BTC 在均线下方时多头权重缩放系数（0.5 = 减半；0.0 = 信号型清零）。两种形式在引擎里的可表达性不同，别混用"
+    },
+    "sizing_mode": {
+      "type": "str",
+      "default": "weight",
+      "desc": "仓位输出口径：`weight`（缺省，输出目标权重 + `leverage`，需要 `target_portfolio`/`weight_rebalance` 落地）/ `frac`（旧口径，输出 `frac`）；非法值 ValueError。两者读数不可比（旧 frac 口径 +126.18%/夏普 1.425 不能当基准，因 runsum 分母把后续仓位放大 20 倍再被现金拒单截断）"
+    },
+    "weight_rebalance": {
+      "type": "bool",
+      "default": true,
+      "desc": "是否按目标权重做再平衡（要求 SQL 必须有 `weight` 列，`runner.py:334-339`）。关掉 ⇒ 只按边沿换仓、不做权重校准（实测 tol=1%/不做再平衡 ⇒ 夏普 0.959/+75.19%，远低于开着的 1.38）"
+    },
+    "target_portfolio": {
+      "type": "bool",
+      "default": true,
+      "desc": "目标组合模式（只支持加密域，`pipeline.py:105-117` check_target_portfolio_domain，否则 BadArgs）。🔴 必须开：关着时兑现率掉到 0.121、status=unusable（DEF-20261023-03）"
+    },
+    "rebalance_tol": {
+      "type": "float",
+      "default": 0.1,
+      "desc": "再平衡死区（目标与现有市值偏离 ≤ tol × 权益就不动手）。定档 0.10：tol 0.01 + vt 0.16 ⇒ 夏普 1.2443/MDD 16.71%；tol 0.10 + vt 0.12 ⇒ 1.380/18.32%/+160.0%/alpha +40.9%。调小更贴目标但换手与成本上升"
+    },
+    "lev": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "杠杆倍数（写进输出 `leverage` 列，引擎按保证金/名义折算计）。加密永续取正整数；研究期 1x（`--notional-lev` 已于 2026-11-02 移除，本策略恒 1.0 ⇒ 删键零变化）"
+    },
+    "frac_mode": {
+      "type": "str",
+      "default": "runsum",
+      "desc": "仅在 `sizing_mode=\"frac\"` 时生效的旧分母口径（runsum / amplified / one）。weight 口径下不影响计算，保留是为可回退对比"
+    },
+    "size_fraction": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "兜底单笔仓位（仅当 SQL 没有 `frac`/`weight` 列时引擎才用；本策略两列都可能有 ⇒ 基本不生效），保留以与管线契约一致"
+    },
+    "max_positions": {
+      "type": "int",
+      "default": 50,
+      "desc": "最大并发持仓数（pipeline 读 params、CLI `--max-positions` 覆盖）。必须 ≥ `top_n`，否则目标组合里的标的被截断、与实际权重不一致"
+    },
+    "bars_warmup_bars": {
+      "type": "int",
+      "default": 260,
+      "desc": "K 线预热根数（日线 ⇒ 260 日）。⚠️ 优先级：调用侧 > CONFIG 顶层 > params（`sources.py:1050-1058`），CONFIG 写 0/空视为未声明 ⇒ `--params '{\"bars_warmup_bars\": 400}'` 可覆盖；必须覆盖最长动量窗 + vol_win"
+    },
+    "exclude_symbols": {
+      "type": "list",
+      "default": [
+        "JUPUSDT"
+      ],
+      "desc": "从池中剔除的标的（`sources.py:1079-1082`，同优先级：调用侧 > CONFIG 顶层 > params）。JUPUSDT 因覆盖问题剔除；清空会让它重回候选，整池被清空则 BadArgs 报红"
+    }
+  },
+  "data": [
+    "行情：`bars: \"crypto:1d\"`（`ducklake_crypto_v2.kline` 日线，UTC naive）；`REQUIRES: {fields: [], warmup_bars: 210}`，另由 `bars_warmup_bars`（默认 260）决定装载预热",
+    "标的集：`universe: [\"crypto:ALL\"]` 减 `exclude_symbols`；实盘快照 `CONFIG[\"live\"].symbols` = 2026-11-12 老板拍板的 498 只显式清单（口径 daily_universe(2026-10-31,is_tradable) ∩ kline(1d) 全历史 ≥210 根 ∩ Binance 主网 TRADING − exclude_symbols；生成脚本 `工作区\\仪表台_实盘启动_20261112\\_gen_live_symbols.py`；`live.warmup_bars=210`），快照不自动跟随上下架",
+    "资金费：`funding: \"live\"` 真实资金费入账；`target_portfolio` 的日频再平衡会按持仓期实际天数摊资金费",
+    "窗口：`period: [\"20190912\", \"20261015\"]`；选池相位锚点 `DATE '2019-09-08'` 写死在 SQL",
+    "口径依赖：`target_portfolio` 只支持加密域（`check_target_portfolio_domain`）；`weight_rebalance` 要求 SQL 有 `weight` 列"
+  ],
+  "risk": {
+    "止损": "无个股止损/止盈/时间止损（`manage()` 返回 None）；保护来自 BTC 均线闸、可选回撤闸（`dd_soft`/`dd_hard`，默认关）与可选 regime 闸（默认关）",
+    "杠杆": "`lev=1.0` 且 `sizing_mode=weight`（Σweight ≤ 1）；研究期 1x 评 alpha，杠杆只属于上线后的资金管理",
+    "资金费": "`funding: \"live\"` 按真实资金费入账",
+    "回撤": "满仓重定档（vt 0.60）：全窗夏普 1.206 / MDD −50.1% / 年化 65.9%；IS（2024-02~2025-10）夏普 0.217 / MDD −50.1% / 收益 −6.1%；第二轮定稿候选（tol 0.10 + vt 0.12）夏普 1.3798 / MDD 18.32% / alpha +40.9%"
+  },
+  "monitor": {
+    "预期持有": "无固定持有期：跟动量翻向；逐笔统计（8538 笔 FIFO）持有 ≤7 天的占 62% 且合计 −78,749（短命仓位是噪音），≥14 天合计 +187,514",
+    "预期成交": "日频再平衡 + `rebalance_tol=0.10` 死区 ⇒ 只在偏离超阈值时动手；`target_portfolio=True` 是兑现率 0.6574/status=ok 的前提",
+    "关键告警": "① `target_portfolio=False` ⇒ 兑现率 0.121 / status=unusable（DEF-20261023-03）；② `weight_rebalance=False` 或 tol 过小 ⇒ 偏离设计权重、读数从 1.38 掉到 0.96；③ 收益高度集中在 2026 一段 ⇒ 勿按全窗年化做上线预期；④ MDD −50.1% 贴新线（超 0.1pp）；⑤ `pool_n` 若被写死 ≥top_n ⇒ 静默变成宽进严选（曾使 top10 夏普 0.816→0.15）"
+  },
+  "notes": "2026-10-31 正式注册（满仓重定）：vol_target 0.12→0.60，全窗 990 天 夏普 1.206 / MDD −50.1% / +294.7% / 年化 65.9% / alpha +70.5% / beta −0.17；IS 0.217 / −50.1% / −6.1%；OOS（352 天）3.321 / −15.2% / +320.5%；分年 2024 +13.7%/0.53、2025 +22.8%、2026 +182.8%/2.93。第二轮定稿候选（tol 0.10 + vt 0.12）：夏普 1.3798 / MDD 18.32% / +160.0% / alpha +40.9% / beta −0.05 / 12M 滚动夏普 min 0.50；与 crypto_magic_r1 相关 −0.122。失效条件：滚动 12M 夏普 <0.5 / 滚动 12M MDD >20.41% / 基准滚动 12M 跑赢 / 兑现率 <0.5 或 status≠ok / 与 crypto_magic_r1 相关 >0.3。"
+}

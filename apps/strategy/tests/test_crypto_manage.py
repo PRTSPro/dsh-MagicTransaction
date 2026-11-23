@@ -666,7 +666,7 @@ if not CRYPTO_CATALOG.exists():
        f"缺失 {CRYPTO_CATALOG} —— 先跑加密日更（`md_tools crypto …` / "
        f"`scripts\\v2\\落地\\加密日更.py`）；这是**判据未执行**，不是通过")
 else:
-    ex = Path(r"E:\A-data\apps\strategy\examples\crypto\crypto_manage_demo.py")
+    ex = Path(r"E:\A-data\apps\strategy\examples\crypto\demo\versions\crypto_manage_demo.py")
     if not ex.exists():
         ok("加密 manage 示例策略存在（⑥ 端到端的前提）", False,
            f"缺失 {ex} —— 从备份/版本库恢复该示例；这是**判据未执行**，不是通过")

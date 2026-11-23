@@ -139,10 +139,14 @@ def main() -> int:
     findings = scan(srcs)
     ok("① `examples/**/*.py` 的 CONFIG.params 里**没有**已移除的键", not findings, findings)
 
-    # 4 个曾被卡住的加密策略必须在扫面里（防止"目录改名 ⇒ 扫了个寂寞"）
-    for f in ("crypto/crypto_panic_rev_1m_2layer.py", "crypto/crypto_panic_rev_5m.py",
-              "crypto/crypto_panic_rev_5m_2layer.py", "crypto/crypto_trend_daily_v3.py"):
-        ok(f"① 扫面覆盖 {f}", f in srcs)
+    # 4 个曾被卡住的加密策略必须在扫面里（防止"目录改名 ⇒ 扫了个寂寞"）。
+    # 2026-11-22：策略库改成家族目录（`crypto/<家族>/<name>.py`），所以按**文件名**匹配 ——
+    # 别再写死 `crypto/<name>.py`：那样一迁目录就假红（迁移当天实测 4 条 FAIL），
+    # 而且下次再分目录还会红。判据要的是"这个策略确实被扫到了"，不是"它躺在哪一层"。
+    for stem in ("crypto_panic_rev_1m_2layer", "crypto_panic_rev_5m",
+                 "crypto_panic_rev_5m_2layer", "crypto_trend_daily_v3"):
+        hit = [k for k in srcs if k.rsplit("/", 1)[-1] == f"{stem}.py"]
+        ok(f"① 扫面覆盖 {stem}（按文件名匹配，家族目录迁移不失效）", len(hit) == 1, hit)
 
     # ── ② 反证①：写回该键必须被点名（不自证 = 判据可能已失灵）──────────────
     bad_src = ('CONFIG = {\n    "name": "x",\n    "params": {\n'

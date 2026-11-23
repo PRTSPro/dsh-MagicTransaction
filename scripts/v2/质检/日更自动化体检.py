@@ -62,6 +62,23 @@ r"""日更自动化体检 —— 定时任务"还在不在 + 还跑不跑得动"
     为什么要有它：`原始层质检` RW-1 的 `want_days` 来自湖内已有日子、`--补漏` 只挑账本 partial/fail
     ⇒ **"某天整天没跑"这类事故此前三处判据同时看不见**（2026-11-07 实测）。
 
+  ⑬ **引擎单测（node --test）**（2026-11-19 加，DEF-20261118-07，Lead 批）：`apps\dsh_data_daily`
+     是日更的**载体**（`tasks.json` 驱动 crypto-batch / rawbackfill / derive-* 等 14 条任务），
+     但它自己的 `test\*.test.mjs` 此前**不在任何判据里**（全库 grep 无 `node --test` 调用）⇒
+     引擎改坏（漏槽 / catchUp=once 被吃 / 状态机回退）只能靠人肉撞见。判据 = 用例**全绿**
+     且**总数 ≥ `NODE_TESTS_MIN`**（防"文件被改名 ⇒ 零用例也算过"的后门）；`node` 不在 PATH /
+     目录缺失 / rc≠0 ⇒ 判红（fail-closed）。⚠️ 本项 ≈ 20 s（2026-11-19 实测 19.7 s / 20 例），
+     是「日更载体」域里最贵的一条 —— 耗时实测值与"域加前/加后"对比见工作区证据。
+
+  ㉛ **任务定义 ↔ 引擎内存一致（reload 检查）**（2026-11-19 加，Lead 批；判据**变严**）：
+     引擎**不 watch** `tasks.json`（只在启动时 `engine.js:559 loadTasks()`，装载成功打 `:615`
+     「任务定义装载完成：N 条」）⇒ 改了文件（新增任务 / 改 cron / 改 argv）而没 reload，内存里
+     还是旧定义，**到点静默不跑**（2026-11-19 `crypto-archive-1400` 实测：文件 15 条 / 内存 14 条）。
+     判据 = 取 `scheduler.log` **最后一条**装载记录：取不到 ⇒ 红（fail-closed）；条数不符 ⇒ 红；
+     `tasks.json` mtime 晚于装载时刻 ⇒ 红（点名"改过任务定义但没 reload"）。正解见
+     `.agents\docs\已知陷阱.md` 同名条目（`POST /data-daily/api/action` + `x-data-daily-token`
+     + `action=reload`，只重读定义、不打断在飞运行）。自检 ㉛a~㉛f。
+
 跑法：%PY% E:\A-data\scripts\v2\质检\日更自动化体检.py [--json] [--self-test]
 退出码：0 全过 / 1 有不过（每项 FAIL 都给出修法）。
 """
@@ -71,6 +88,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import time          # 2026-10-15：`_win_tasks()` 的重试用 `time.sleep` —— fb487ce 加了重试却没 import，
@@ -84,6 +102,20 @@ SCHED = pathlib.Path(os.environ.get("USERPROFILE", "")) / ".dsh" / "storages" / 
 #    载体 = `~/.dsh/task-board/ledger-v2.json`；定时卡在 `tasks[].schedule{cron,enabled,nextRunAt}`。
 #    与 `SCHED` **两个来源都核**（原因见 ④ 段注释：只核一边会假红/假绿）。
 BOARD = pathlib.Path(os.environ.get("USERPROFILE", "")) / ".dsh" / "task-board" / "ledger-v2.json"
+
+#: ⑬ `node --test` 的**用例下限**（2026-11-19）：低于它判红，防"文件被改名/删掉 ⇒ 零用例也算绿"。
+#: 当前实有 24 例（catchup 3 + inflight 10 + memory-skip 11）——
+#: 加用例时把它一起上调（**只许上调**，下调要写明为什么少了用例）。
+NODE_TESTS_MIN = 24
+#: ⑬ 跑 node 用例的目录（`*.test.mjs`）
+NODE_TEST_DIR = ROOT / "apps" / "dsh_data_daily" / "test"
+#: ⑭ 的**生效时点**（2026-11-19 00:00 本地，块内构造以免拖慢模块导入）：此后的 runs.jsonl 记录由
+#: 「catchup-window/3 + skip-memory」引擎产生，非 success 终态**必须**带 `reason{code,msg}`；
+#: 之前的存量记录是旧引擎写的（ticket 现场 2026-11-18 08:45 那轮 catchup 3,565 ms failed 无 reason），
+#: 一律豁免 —— 否则判据修完了还永远红。
+REASON_SINCE_STR = "2026-11-19 00:00:00"
+#: 引擎版本串里出现它才算「新代码已生效」；没生效时 ⑭ 记 SKIP 而不是红（否则是假红：跑的还是旧代码）。
+REASON_ENGINE_TAG = "catchup-window/3"
 
 #: **夜间/无人值守卡**（按 title 前缀认）—— ④c「夜间不阻塞」判据的作用域（老板 2026-10-26 令）。
 #: 这两张卡都在半夜跑（02:10 / 03:00），**不许**用 `ask_user_question` 等人回话。
@@ -171,6 +203,14 @@ REPORT_DIR = ROOT / "工作区" / "日更自动化_20261009"
 #: 新栏目验收报告的**必含五段**（口径正本 = `工作区\数据运维\README.md`）
 REPORT_SECTIONS_NEW = ("结论", "判据数字", "派了什么", "未验证", "下一步")
 
+#: 五段的**同义写法**（2026-11-16 修：⑩c 把 `## 二、判据与数字（全部本轮实测）` 判成缺段）。
+#: 正本段名不变（仍是「判据数字」），但节标题里的连接词（与/和）不改变语义 ⇒ 认作同一段。
+#: 🔴 只放宽"**同一段名的连接词变体**"，**不认**别的段名、不动字数/节数下限、不动其余四段：
+#:   真删该段 ⇒ 所有写法都不在 ⇒ 仍判红（负例 = `--self-test` ⑩c-12/⑩c-13/⑩c-14）。
+REPORT_SECTION_ALIASES = {
+    "判据数字": ("判据数字", "判据与数字", "判据和数字"),
+}
+
 #: 🔴 2026-11-08（判据缺口：幕僚化改造 2026-11-04 的遗留）：**两栏固定归档 = 幕僚轮唯一的可验收产物**，
 #: 而 ⑩ 只判「日期最大的那一份」⇒ **中间缺日不可见**；且同一天两轮共用 `<D>` 目录（02:10 写
 #: `验收报告.md` / 10:00 写 `验收报告_早晨.md`）⇒ 早晨轮会把 02:10 轮的缺位**洗白**。
@@ -199,6 +239,22 @@ STAFF_DUE_HOUR = 5
 #: 验收报告的 `## ` 节下限（五段各占一节 ⇒ 5 是"真的分节写了"，不是把五段挤在一段里）
 STAFF_MIN_SECTIONS = 5
 
+#: 🔴 2026-11-22（DEF 派单：⑩c「时序未到」与「真漏交付」混成一种红）——**判红界线**（不是 `late` 口
+#: 径，`late` 仍按 `D` 当天 `STAFF_DUE_HOUR`）：
+#: `工作区\系统复盘\<D>\验收报告.md` 的**写方可能晚一天** —— 实测 2026-11-22 03:16:32 的 03:00 轮把
+#: `系统复盘\20261121\验收报告.md` 写了出来（该轮内部 `D` = 被复盘日 11-21，而不是跑批日 11-22）。
+#: 若仍按 `D` 当天 05:00 判红：01:30 的 derive 前置体检会先判红、2 小时后文件自己出现 ⇒ **假红**，
+#: 而"假红训练人忽略告警"正是本项目 G4 的老坑（见 `STAFF_START_DAY` 那段）。故该槽位给 1 天宽限：
+#: **宽限期内的缺件 = `pending`（可见、不红）；过了宽限仍缺 = `missing`（照旧红）** —— 只推迟一天的判决
+#: 时点，**不放宽"缺了要红"本身**（实测 `工作区\数据运维\20261121\` 真缺，过了宽限仍然红）。
+#: 02:10 运维轮 / 判断篇两个槽位**无宽限**（写方 = 当天 02:10 / 当天 03:00 那一轮，没有次日补位）。
+STAFF_ROUND_GRACE_DAYS = {"02:10 数据运维轮": 0, "03:00 系统复盘轮": 1, "判断篇（复盘本体，D-1）": 0}
+
+#: ⑭b 引擎修复生效时刻（2026-11-19 P0 二次重载确认，见 `工作区\P0_内存假绿_20261119\证据_P0.md` §⑩）。
+#: 这之前写入的 `memory_guard` 记录是**旧引擎**的存量（实测 17 条全部 ≤ 2026-11-19 19:21:30，修复后至今
+#: 0 新增）⇒ 存量走 WARN + 窗口自愈，**修复之后再出现同样的形状才是红**（回归探测器）。
+MEM_GUARD_ENGINE_FIX_AT = "2026-11-20 01:15:00"
+
 
 def judge_staff_rounds(root, now=None, days: int = 3, start_day: str = STAFF_START_DAY) -> tuple:
     r"""⑩c 幕僚轮产物**逐日**存在性 → `(fails, pending, info)`。
@@ -210,6 +266,15 @@ def judge_staff_rounds(root, now=None, days: int = 3, start_day: str = STAFF_STA
       ③ `报告\复盘\<D-1>\复盘.md`              （判断篇；**只在证据包存在时判** —— 见下）
          ⚠️ ③ 的目录名是 **`YYYY-MM-DD`（带横线）**，与 ①② 的 `\工作区\...\<D>\`（`YYYYMMDD`）**不同格式**。
     合格 = 存在 + 五段齐（结论/判据数字/派了什么/未验证/下一步）+ ≥600 字 + ≥5 个 `## ` 节。
+    🆕 2026-11-19（Lead 批）：每行还挂 `mtime` 与 `late`（交付时刻 > `D` 的 `STAFF_DUE_HOUR`）——
+    **只报不判**：人读层标「（补交 …）」，`fails` 不受影响。理由 = 只靠形状判据分不出
+    「当晚交付」与「事后补交」（实测 `工作区\数据运维\20261118\验收报告.md` 11-19 11:31 补交、形状全过），
+    而把诚实补交判红等于逼人不敢交。负例 = `--self-test` ⑩c-16/⑩c-17/⑩c-18。
+    🆕 2026-11-22（DEF ⑩c 时序误判）：**判红时点 = `red_after`，不等于 `late` 用的 `due`** ——
+    `系统复盘\<D>\验收报告.md` 的写方可能晚一天（实测 11-22 03:16 写出 `20261121`），故该槽位
+    `red_after = D+1 05:00`（宽限 1 天，表 = `STAFF_ROUND_GRACE_DAYS`）；其余两槽位无宽限。
+    宽限期内缺件 ⇒ `pending`（可见、不红）；**过了宽限仍缺 ⇒ `missing` 判红**（真漏交付照旧红，
+    负例 = `--self-test` ⑩c-20/⑩c-21）。
     ③ 只判**存在性**（形状/会话阅读节归门禁「复盘域」`复盘.py 体检`，不重复造尺子）；
       且只在 `报告\复盘\<D-1>\` 里**已有证据包**（`证据.json`/`会话收尾.json`）时才判 ——
        有证据包 = 03:00 那轮跑过了 ⇒ 判断篇必须产出；连证据包都没有 = 那轮没跑，
@@ -237,10 +302,35 @@ def judge_staff_rounds(root, now=None, days: int = 3, start_day: str = STAFF_STA
             continue
         due = _dt.combine(day, _dtime(hour=STAFF_DUE_HOUR))
         for label, parts in STAFF_ROUNDS:
+            # 🆕 2026-11-22：**判红界线**（`red_after`）与 `due` 分开 —— `due` 只喂 `late` 标记（口径不变），
+            #   `red_after` 决定 pending / missing。宽限 = `STAFF_ROUND_GRACE_DAYS`（只有「系统复盘」槽位 = 1 天，
+            #   理由见常量上方那段注释）；宽限期内缺件 ⇒ pending（可见、不红），过了才判红 ⇒ 真漏交付照旧红。
+            _grace = int(STAFF_ROUND_GRACE_DAYS.get(label, 0))
+            red_after = _dt.combine(day + _td(days=_grace), _dtime(hour=STAFF_DUE_HOUR))
             p = root.joinpath(*[x.format(D=ds, DPREV=dprev) for x in parts])
             rel = str(p.relative_to(root)) if str(p).startswith(str(root)) else str(p)
             row = {"date": ds, "round": label, "path": rel, "exist": p.is_file(),
-                   "missing": [], "state": ""}
+                   "missing": [], "state": "",
+                   "red_after": red_after.strftime("%Y-%m-%d %H:%M"), "grace_days": _grace}
+            # 🔴 2026-11-19（Lead 批，DEF-20261118-07 附带）：**补交旁证（只报不判）** ——
+            #   交付时刻晚于当轮出片时点（`D` 的 `STAFF_DUE_HOUR`)⇒ 行上挂 `late=True` + mtime，
+            #   人读层加「（补交 …）」。**不进 verdict**：诚实补交不该判红（判红会逼人不交），
+            #   但"当晚交付"与"事后补交"必须在读数上分得开 —— 实测现场 = `工作区\数据运维\20261118\
+            #   验收报告.md` 11-19 11:31 才补上，形状全过 ⇒ 只靠形状判据看不出来。
+            _mt = None
+            if row["exist"]:
+                try:
+                    _mt = _dt.fromtimestamp(p.stat().st_mtime)
+                except OSError:                                  # noqa: BLE001
+                    _mt = None
+            if _mt is not None:
+                row["mtime"] = _mt.strftime("%Y-%m-%d %H:%M")
+                row["late"] = _mt > due
+                # 再细分**只影响措辞**（判决不变）：跨日才叫"补交"，当日只是"晚于 05:00 落盘"。
+                # 依据 = 实测：02:10 运维轮的正常落盘 ≈ 05:34~05:52（11-17 / 11-19 两天都是），
+                # 把它一律标成"补交"是假信号；真补交（11-18 的 11:31 / 11:37 那两件）是跨日的。
+                if row["late"]:
+                    row["late_kind"] = ("backfill" if _mt.date() > day else "same_day_late")
             if label.startswith("判断篇"):
                 _ev = root / "报告" / "复盘" / dprev
                 if not p.is_file() and not any((_ev / n).is_file()
@@ -250,18 +340,20 @@ def judge_staff_rounds(root, now=None, days: int = 3, start_day: str = STAFF_STA
                     rows.append(row)
                     continue
             if not p.is_file():
-                if now < due:
+                if now < red_after:
                     row["state"] = "pending"
-                    pending.append("%s：`%s` 未到出片时点（%02d:00 后判）⇒ 本轮不判红"
-                                   % (label, rel, STAFF_DUE_HOUR))
+                    row["due_state"] = "未到判红时点"
+                    pending.append("%s：`%s` 未到判红时点（%s 后判%s）⇒ 本轮不判红"
+                                   % (label, rel, red_after.strftime("%m-%d %H:%M"),
+                                      "" if not _grace else "，含 %d 天写方宽限" % _grace))
                 else:
                     row["state"] = "missing"
                     near = ""
                     if p.parent.is_dir():
                         _sib = sorted(x.name for x in p.parent.iterdir() if x.is_file())[:6]
                         near = "（该目录实际有：%s）" % ("、".join(_sib) if _sib else "空")
-                    fails.append("⑩c 缺幕僚轮产物：`%s` —— %s 那轮没交付%s"
-                                 % (rel, label, near))
+                    fails.append("⑩c 缺幕僚轮产物：`%s` —— %s 那轮没交付%s（已过判红时点 %s）"
+                                 % (rel, label, near, red_after.strftime("%m-%d %H:%M")))
                 rows.append(row)
                 continue
             if label.startswith("判断篇"):
@@ -284,6 +376,8 @@ def judge_staff_rounds(root, now=None, days: int = 3, start_day: str = STAFF_STA
     info = {"days": int(days), "start_day": start_day, "rows": rows,
             "n_checked": sum(1 for r in rows if r.get("state") not in ("skip",)),
             "n_missing": sum(1 for r in rows if r.get("state") == "missing"),
+            "n_late": sum(1 for r in rows if r.get("late")),
+            "grace_days": dict(STAFF_ROUND_GRACE_DAYS),
             "n_pending": len(pending)}
     return fails, pending, info
 
@@ -324,6 +418,20 @@ def latest_report() -> tuple:
     return best, txt, kind
 
 
+def report_section_missing(txt: str) -> list:
+    r"""五段（`REPORT_SECTIONS_NEW`）缺哪些 → 列表（空 = 齐）。纯函数，判据与自检共用同一口径。
+
+    段名匹配 = **任一登记写法**（`REPORT_SECTION_ALIASES`）出现在正文即可 —— 例：
+    `## 二、判据与数字（全部本轮实测）` 认作「判据数字」段（2026-11-15 报告的真实写法）。
+    """
+    t = txt or ""
+    miss: list = []
+    for sec in REPORT_SECTIONS_NEW:
+        if not any(alias in t for alias in REPORT_SECTION_ALIASES.get(sec, (sec,))):
+            miss.append("缺「%s」段" % sec)
+    return miss
+
+
 def judge_report_shape(txt: str, kind: str = "old") -> list:
     r"""质检报告的**交付下限**：→ 缺什么（空列表 = 合格）。纯函数，`--self-test` 覆盖。
 
@@ -338,6 +446,8 @@ def judge_report_shape(txt: str, kind: str = "old") -> list:
     🔴 2026-11-04：**按载体分两套下限** ——
       · `kind="new"`（`工作区\数据运维\<D>\验收报告.md`，老板要的固定归档）⇒ 卡**五段**
         （结论 / 判据数字 / 派了什么 / 未验证 / 下一步，正本 = `工作区\数据运维\README.md`）+ ≥600 字；
+        段名匹配认同义写法（`REPORT_SECTION_ALIASES`：`判据数字` ⊇ `判据与数字`/`判据和数字`），
+        其余口径（字数、节数）不变 —— 见 `report_section_missing()` 的注释。
       · `kind="old"`（历史 `报告_每日质检_*.md`）⇒ 保持原口径（主动筛查段 ≥800 字 + 加密段）。
     两套都不许"写几个字交差"；换载体不改强度（新的五段是**更贴近老板**的等价约束，不是放宽）。
     """
@@ -346,9 +456,7 @@ def judge_report_shape(txt: str, kind: str = "old") -> list:
     if kind == "new":
         if len(t) < 600:
             miss.append("验收报告过短（%d 字 < 600）" % len(t))
-        for sec in REPORT_SECTIONS_NEW:
-            if sec not in t:
-                miss.append("缺「%s」段" % sec)
+        miss.extend(report_section_missing(t))
         return miss
     if len(t) < 1500:
         miss.append("报告过短（%d 字 < 1500）" % len(t))
@@ -832,8 +940,24 @@ def _win_tasks() -> tuple[dict[str, str], list[str], dict[str, str]]:
     return out, qfail, states
 
 
-def _run(cmd: list[str]) -> tuple[int, str]:
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+def _run(cmd: list[str], timeout: float | None = None) -> tuple[int, str]:
+    """跑一个子进程取 (rc, 文本)。
+
+    `timeout` 只给 ⑬（node 用例，≈20 s）用：超时**不许挂死体检**，按 rc=124 返回
+    （与 PowerShell/门禁的"超时"口径一致，调用方按红处理）。
+    """
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        _txt = ""
+        for _k in ("stdout", "stderr"):
+            _v = getattr(e, _k, None)
+            if isinstance(_v, bytes):
+                _txt += _v.decode("utf-8", "replace")
+            elif isinstance(_v, str):
+                _txt += _v
+        return 124, _txt + ("\n[超时] 命令 %s 超过 %s 秒" % (cmd[0], timeout))
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
 
@@ -1645,7 +1769,11 @@ def classify_due_slot(slot, records, state_row=None, opened=None, now=None) -> t
     for r in rows:
         if r.get("catchUpFor") is not None:
             continue
-        if r.get("status") != "interrupted" and _near(r.get("startedAt"), slot, tol):
+        # 2026-11-19（DEF-20261118-07）：`skipped_memory` = 被内存守卫拒掉、**根本没跑**
+        # ⇒ 不算"触发过"（否则该槽位永远假绿）。它走 ④b 单独归因。
+        if r.get("status") in ("interrupted", "skipped_memory"):
+            continue
+        if _near(r.get("startedAt"), slot, tol):
             return "fired", ""
     # ② 补跑成功（显式 catchUpFor 关联）⇒ 数据已被补上，转绿但留证据
     for r in rows:
@@ -1664,6 +1792,22 @@ def classify_due_slot(slot, records, state_row=None, opened=None, now=None) -> t
                 _near(r.get("startedAt"), slot, tol) or _near(r.get("catchUpFor"), slot, tol)):
             reason = (r.get("interrupted") or {}).get("reason") or "无原因"
             return "interrupted", "终态 interrupted（%s，runId=%s）" % (reason, r.get("runId"))
+    # ④b 被内存守卫拒绝（`skipped_memory`）：不是业务失败，**但数据同样没出来**。三种走向：
+    #    · 延后重试已挂（`state.deferred.forSlot` 指回本槽位）⇒ 还在等，算在飞（不判红）；
+    #    · 补跑已成功 ⇒ ② 已 `recovered`，到不了这里；
+    #    · 既没在等也没有成功轮次 ⇒ 按"未收尾"判红 —— 语义等同 interrupted（同一条自愈出口），
+    #      但 detail 必须写清"是内存守卫拒的"，别让复盘误判成进程被杀。
+    _skip_rows = [r for r in rows if r.get("status") == "skipped_memory"
+                  and _near(r.get("startedAt"), slot, tol)]
+    if _skip_rows:
+        _d = st.get("deferred") or {}
+        if _d and _near(_ms_to_dt(_d.get("forSlot")), slot, tol):
+            return "catchup_inflight", "被内存守卫拒绝，延后重试中（第 %s 次 / %s 分钟后）" % (
+                _d.get("tries"), _d.get("retryMinutes"))
+        _rs = (_skip_rows[0].get("reason") or {})
+        return "interrupted", "被内存守卫拒绝（%s）且没有后续成功轮次 —— 数据缺口要人工补" % (
+            _rs.get("msg") or _rs.get("code") or "memory_guard")
+
     # ⑤ 在飞证据：启动态 / state.inFlight / lastScheduledAt —— 宽限内算"可能还在跑"
     evidence = []
     for s in (opened or []):
@@ -1828,6 +1972,62 @@ def mech_rounds(phase: str | None, mech_dir=None, since=None,
                     "day": str(j.get("day")) if j.get("day") else None,
                     "exit_code": j.get("exit_code"), "verdict": j.get("verdict"),
                     "windows": wins, "catchup": "补漏" in txt})
+    return out
+
+
+def ledger_verdict_brief(doc: dict) -> str:
+    """把一份编排器台账渲染成**人读口径**的结论串（纯函数，只拼展示文案；判据不看它）。
+
+    判定不在这里：`verdict` 原样取台账（`日更机械.py::summarize()` 的产物），本函数只按
+    `failed` / `failed_critical` 把失败步拆成「关键 N / 可选 M」—— 与
+    `日更机械.py::verdict_display()` 同口径（两边都改才叫一致）。
+
+    背景（2026-11-20 夜链任务 B，Lead 批「方案 2」）：可选步（`critical=False`）rc≠0 也计入
+    `failed` ⇒ `verdict=FAIL`，这是 2026-10-14 事故之后**刻意**的（不许放宽）；缺的只是人读层
+    能不能一眼看出"红的是可选步"（11-20 derive：`FAIL` + `failed=['0']` + `failed_critical=[]`）。
+
+    判据 = `--self-test` ⑫av（把关键/可选合并回一个数、或让非 FAIL 也带括号 ⇒ 红）。
+    """
+    if not isinstance(doc, dict):
+        return "—"
+    v = str(doc.get("verdict") or "?")
+    if v != "FAIL":
+        return v
+    failed = [str(x) for x in (doc.get("failed") or [])]
+    crit = {str(x) for x in (doc.get("failed_critical") or [])}
+    n_crit = len([i for i in failed if i in crit])
+    return "FAIL（关键 %d / 可选 %d）" % (n_crit, len(failed) - n_crit)
+
+
+def mech_latest_brief(mech_dir=None) -> list:
+    """每个 phase 的**最近一轮**编排器台账 → `[(phase, started, brief)]`（只读、只展示）。
+
+    ⚠️ 只给 ⑫ 的**人读脚注**用：不参与任何判据（不判红、不判绿），读坏了就返回空列表。
+    """
+    from datetime import datetime as _dt                       # noqa: PLC0415
+    d = pathlib.Path(mech_dir or MECH_LEDGER_DIR)
+    if not d.exists():
+        return []
+    best: dict = {}
+    for p in d.iterdir():
+        m = _MECH_NAME_RE.match(p.name)
+        if not m or not p.is_file():
+            continue
+        try:
+            stamp = _dt.strptime(m.group("stamp"), "%Y%m%d-%H%M%S")
+        except ValueError:
+            continue
+        ph = m.group("phase")
+        if ph not in best or stamp > best[ph][0]:
+            best[ph] = (stamp, p)
+    out: list = []
+    for ph in sorted(best):
+        stamp, p = best[ph]
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        out.append((ph, stamp, ledger_verdict_brief(doc)))
     return out
 
 
@@ -2018,6 +2218,78 @@ def _parse_iso_local(s: str):
         d = d.astimezone()                                           # 转本机时区（与会话/调度器同口径）
         d = d.replace(tzinfo=None)
     return d
+
+
+# ────────────── ㉛ 任务定义 ↔ 引擎内存一致（reload 检查，2026-11-19 加）──────────────
+# 现象（2026-11-19 实测）：给 `apps\dsh_data_daily\tasks.json` 新增任务 `crypto-archive-1400`
+#   （`cron 0 14 * * *`），`日更机械 --phase-carriers` 绿、⑪d/⑫ 也绿，**到点不跑**；
+#   `/data-daily/api/state` 里 `scheduler.tasks` 仍是 14 条、新任务没有 `nextFireAt`。
+# 根因：引擎**不 watch** 任务定义，只在启动时 `loadTasks()`（`apps\dsh_data_daily\engine.js:559`），
+#   装载成功打 `:615`「任务定义装载完成：N 条（<tasksFile>）」⇒ 文件改了、内存没改。
+# 判据（**变严**，只判"能看得见"，不放宽任何既有口径）：取 `scheduler.log` 里**最后一条**
+#   装载记录 `(t_load, n_load)`：
+#     · 取不到装载记录 ⇒ 红（fail-closed：没有输入不许算过）；
+#     · `n_load != tasks.json` 当前任务数 ⇒ 红（条数不符）；
+#     · `tasks.json` 的 mtime > `t_load` ⇒ 红（**改过任务定义但没 reload**）；
+#     · 否则绿。
+# 反向控制（自检）：reload 之后（装载时间晚于 mtime 且条数相等）必须绿 —— 自检 ㉛a/㉛d。
+# 负例化身（自检）：把 `mt > t_load` 写成 `mt < t_load` ⇒ ㉛a 立刻红、㉛b 转绿；
+#   拿**第一条**装载记录而不是最后一条 ⇒ ㉛e 立刻红。
+# 正解（本机，需 64 字节令牌）：`POST /data-daily/api/action`、header `x-data-daily-token`、
+#   body `action=reload`；`reload` 只重读定义，**不打断在飞运行**。溯源 → `.agents\docs\已知陷阱.md`
+#   同名条目（"改 tasks.json 不 reload ⇒ 新任务/新 cron 永不生效"）。
+_TASK_LOAD_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) [+-]\d{2}:\d{2} \[info\] "
+    r"任务定义装载完成：(\d+) 条")
+
+
+def last_task_load(sched_log_text: str):
+    """`scheduler.log` 文本 → **最后一条**「任务定义装载完成：N 条」的 (本地 naive dt, N)；没有 ⇒ None。"""
+    from datetime import datetime as _dt                              # noqa: PLC0415
+    last = None
+    for ln in (sched_log_text or "").splitlines():
+        m = _TASK_LOAD_RE.match(ln.strip())
+        if not m:
+            continue
+        try:
+            last = (_dt.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"), int(m.group(2)))
+        except Exception:                                            # noqa: BLE001
+            continue
+    return last
+
+
+def judge_tasks_reload(tasks_mtime, n_tasks_file: int, sched_log_text: str) -> tuple[bool, str, dict]:
+    """㉛ 的判据本体（**纯函数**：只吃 mtime / 条数 / 日志文本，不读盘）。返回 (ok, why, detail)。"""
+    from datetime import datetime as _dt                              # noqa: PLC0415
+    if tasks_mtime is None:
+        return False, ("取不到 `tasks.json` 的 mtime —— 判据输入坏了（fail-closed）"), {}
+    mt = tasks_mtime if isinstance(tasks_mtime, _dt) else _dt.fromtimestamp(float(tasks_mtime))
+    detail = {"tasks_mtime": mt.strftime("%Y-%m-%d %H:%M:%S"),
+              "n_tasks_file": int(n_tasks_file), "last_load_at": None, "last_load_n": None}
+    got = last_task_load(sched_log_text)
+    if got is None:
+        detail["why"] = "no_load_record"
+        return (False,
+                "`scheduler.log` 里**没有**「任务定义装载完成：N 条」记录 —— 判据没有输入就不能算过"
+                "（fail-closed；日志被轮转/删了也要先修它）", detail)
+    t_load, n_load = got
+    detail["last_load_at"] = t_load.strftime("%Y-%m-%d %H:%M:%S")
+    detail["last_load_n"] = n_load
+    if n_load != int(n_tasks_file):
+        detail["why"] = "count_mismatch"
+        return (False,
+                "引擎内存里是 **%d** 条任务，`tasks.json` 现在是 **%d** 条 —— **改过任务定义但没 reload**"
+                "（正解：`POST /data-daily/api/action` + `x-data-daily-token` + `action=reload`；"
+                "最后一次装载 %s）" % (n_load, int(n_tasks_file), detail["last_load_at"]), detail)
+    if mt > t_load:
+        detail["why"] = "mtime_after_load"
+        return (False,
+                "`tasks.json` 的 mtime **%s** 晚于引擎最后一次装载 **%s** —— **改过任务定义但没 reload**"
+                "（新增任务 / 改 cron / 改 argv 后引擎不会自动重读；正解见已知陷阱同名条目）"
+                % (detail["tasks_mtime"], detail["last_load_at"]), detail)
+    detail["why"] = "ok"
+    return True, ("定义与内存一致（装载 %s / %d 条，晚于 mtime %s）"
+                  % (detail["last_load_at"], n_load, detail["tasks_mtime"])), detail
 
 
 def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
@@ -2311,6 +2583,173 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
     return fails, info
 
 
+def sched_engine_ids(path=None) -> tuple[dict, str | None]:
+    """读 `runs_started.jsonl`（**启动态**）→ ({runId: engineId}, 错误信息)。
+
+    ⑭「这台引擎有没有漏写 reason」只能靠它定归属：**`runs.jsonl` 的终态记录里没有 engineId**，
+    归属只落在启动态那份账本上（一次 attempt 一行 `kind=start`）。
+
+    返回 `({}, None)` = 读到但没有可用条目；`({}, "…: …")` = 读不了（缺失/权限/坏文件）。
+    调用方对**任何拿不到映射的情形都必须 fail-closed**（照旧纳入 ⑭，不许因缺映射静默放过）。
+    """
+    p = pathlib.Path(path or SCHED_STARTS_JSONL)
+    out: dict = {}
+    try:
+        with p.open(encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    row = json.loads(ln)
+                except Exception:                                    # noqa: BLE001
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                rid, eid = row.get("runId"), row.get("engineId")
+                if rid and eid:
+                    out[str(rid)] = str(eid)
+        return out, None
+    except OSError as e:
+        return {}, "%s: %s" % (type(e).__name__, e)
+
+
+def judge_reason_coverage(records: dict, engine: dict, *, started_map=None,
+                          started_error=None, since=None, limit: int = 5) -> dict:
+    """⑭ 的判据本体：**这台引擎**装载后，凡 `status != 'success'` 就必须有 `reason`。
+
+    归属判据（2026-11-19 Lead 拍板 (c)，取代"按时间切窗"）：
+      · 记录 runId 在 `runs_started.jsonl` 里能查到 engineId ⇒ **只认 `engineId == state.engine.id`**；
+        对不上的记进 `out_of_scope`（上一台引擎的账，不拿今天的判据去追）；
+      · 🔴 **fail-closed**：`started_error`（映射读不了）或 runId **查不到** ⇒ **照旧纳入**，
+        绝不因"缺映射"静默跳过（否则删一行启动态账本就能把红刷绿）；
+      · `state.engine.id` 缺失 ⇒ 退化为"全部纳入"（`scope = "fallback:no_engine_id"`）。
+    `since` 只作**下限**（挡住更早的存量），主判据是 engineId。
+
+    返回 dict（进 `info["reason_coverage"]`）：含 `engine_id` / `since` / `since_role` / `scope` /
+    `records`（= `in_scope`）/ `missing` / `offenders` / `out_of_scope{_n}` / `join_missing_n`。
+    """
+    ver = str((engine or {}).get("codeVersion") or "")
+    eid = str((engine or {}).get("id") or "")
+    smap = dict(started_map or {})
+    rq: dict = {
+        "engine_code_version": ver or None,
+        "engine_id": eid or None,
+        "since": REASON_SINCE_STR,
+        "since_role": "仅作下限；主判据 = runs_started.jsonl 的 engineId == state.engine.id",
+        "scope": "engine_id" if eid else "fallback:no_engine_id",
+        "records": 0, "in_scope": 0, "missing": 0, "offenders": [],
+        "out_of_scope_n": 0, "out_of_scope": [], "join_missing_n": 0,
+    }
+    if started_error:
+        rq["scope"] = "fallback:started_unavailable"
+        rq["started_error"] = started_error
+    for task, rows in (records or {}).items():
+        for r in (rows or []):
+            st = r.get("startedAt")
+            if st is None or (since is not None and st < since):
+                continue
+            if r.get("status") == "success":
+                continue
+            rid = r.get("runId")
+            rid = str(rid) if rid is not None else ""
+            owner = smap.get(rid) if (rid and not started_error) else None
+            if started_error:
+                in_scope = True                       # fail-closed：映射读不了 ⇒ 全部纳入
+            elif owner is None:
+                in_scope = True                       # fail-closed：查不到归属 ⇒ 纳入
+                rq["join_missing_n"] += 1
+            else:
+                in_scope = (owner == eid) if eid else True
+            if not in_scope:
+                rq["out_of_scope_n"] += 1
+                if len(rq["out_of_scope"]) < limit:
+                    rq["out_of_scope"].append({
+                        "task": task, "runId": rid or None, "engineId": owner,
+                        "status": r.get("status"),
+                        "startedAt": st.strftime("%Y-%m-%d %H:%M:%S")})
+                continue
+            rq["records"] += 1
+            if r.get("reason"):
+                continue
+            rq["missing"] += 1
+            if len(rq["offenders"]) < limit:
+                rq["offenders"].append("%s %s status=%s %.0f ms runId=%s" % (
+                    st.strftime("%Y-%m-%d %H:%M:%S"), task, r.get("status"),
+                    float(r.get("durationMs") or 0), rid or "—"))
+    rq["in_scope"] = rq["records"]
+    return rq
+
+
+def judge_memory_consistency(records: dict, *, since=None, limit: int = 5,
+                             fix_at=None) -> dict:
+    """⑭b 的判据本体：`reason.code == 'memory_guard'` 却 `memPct <= limitPct` ⇒ **自相矛盾**。
+
+    为什么这是"自洽性"而不是阈值：内存守卫按占用拒绝时，占用必然**高于**红线。
+    "占用 52.5% ≤ 红线 85%" 同时被判成"被守卫拒绝"，只可能是判据把**通过行**当成了拒绝行
+    （2026-11-19 P0：兜底正则没钉 `✗`，盘上 17 条 `memory_guard` 全是这么来的）。
+
+    2026-11-22 两处修正（DEF 派单：⑭b「数字自相矛盾」）：
+      ① **修复时刻分档**（`MEM_GUARD_ENGINE_FIX_AT`）：引擎修复（二次重载确认）**之前**写入的记录是
+         **存量**、不是"今天还在犯" ⇒ 进 `legacy`（人读层 WARN + 7 天窗口自愈，不进 verdict）；
+         **之后**再出现同样的形状才是 `contradictions`（回归探测器，判红）。理由 = 记录是历史事实、
+         订正不了也别手改（P0 证据 §⑩），而"永久红"会把长期红训练成噪声（G4 老坑）。
+         边界的保守性已实测：`runs.jsonl` 里 17 条 `memory_guard` **全部** ≤ 2026-11-19 19:21:30，
+         修复时刻之后到今 **0 条** ⇒ 无论取 19:37:46 还是 01:15，分档结果相同，不会遮住任何回归。
+      ② **守卫有第二种拒绝形状**（`内存守卫.judge()` 的 `require_gb`：可用 GB < 本次要求）：
+         带 `requireGb` 且 `availGb < requireGb` 的记录**形状自洽**，不是矛盾（旧 docstring 断言"只有一种
+         形状" ⇒ 真·require 拒绝会被误判成矛盾 = 潜在假红）。历史 17 条都不带 `requireGb`，不受影响。
+      ③ 两个数字缺失（老文案只给 `内存已超红线` 提示、没有自检行）⇒ **不算矛盾**（没数字谈不上自洽）。
+
+    - `since` 由调用方给（main 里 = `max(REASON_SINCE_STR, now - SLOT_WINDOW_DAYS)`）：
+      存量靠窗口滚出去自愈，不做永久红。
+    返回 dict（进 `info["memory_consistency"]`）：`checked_since` / `fix_at` / `records`（窗口内带数字的
+    条数）/ `contradictions`（**修复后**回归条数，判红）/ `legacy`（修复前存量条数，WARN）/
+    `require_shortfall` / `offenders` / `legacy_offenders` / `skipped_no_number`。
+    """
+    mc: dict = {"checked_since": REASON_SINCE_STR, "fix_at": "", "records": 0,
+                "contradictions": 0, "legacy": 0, "require_shortfall": 0,
+                "offenders": [], "legacy_offenders": [], "skipped_no_number": 0}
+    try:
+        from datetime import datetime as _dt_mc2                       # noqa: PLC0415
+        _cut = fix_at if isinstance(fix_at, _dt_mc2) else _dt_mc2.strptime(
+            str(fix_at or MEM_GUARD_ENGINE_FIX_AT), "%Y-%m-%d %H:%M:%S")
+        mc["fix_at"] = _cut.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:                                                  # noqa: BLE001
+        _cut = None
+    for task, rows in (records or {}).items():
+        for r in (rows or []):
+            rsn = r.get("reason")
+            if not isinstance(rsn, dict) or rsn.get("code") != "memory_guard":
+                continue
+            st = r.get("startedAt")
+            if since is not None and st is not None and st < since:
+                continue
+            mp, lp = rsn.get("memPct"), rsn.get("limitPct")
+            if not isinstance(mp, (int, float)) or not isinstance(lp, (int, float)):
+                mc["skipped_no_number"] += 1
+                continue
+            mc["records"] += 1
+            _req, _avg = rsn.get("requireGb"), rsn.get("availGb")
+            if (isinstance(_req, (int, float)) and isinstance(_avg, (int, float))
+                    and float(_avg) < float(_req)):
+                mc["require_shortfall"] += 1        # 形状自洽：可用不足本次要求（不是"超红线被拒"）
+                continue
+            if float(mp) <= float(lp):
+                _line = ("%s %s（占用 %s%% ≤ 红线 %s%%，rc=%s）" % (
+                    st.strftime("%Y-%m-%d %H:%M:%S") if st is not None else "?",
+                    task, mp, lp, r.get("exitCode")))
+                if _cut is not None and st is not None and st < _cut:
+                    mc["legacy"] += 1
+                    if len(mc["legacy_offenders"]) < limit:
+                        mc["legacy_offenders"].append(_line)
+                else:
+                    mc["contradictions"] += 1
+                    if len(mc["offenders"]) < limit:
+                        mc["offenders"].append(_line)
+    return mc
+
+
 def self_test() -> int:
     """`judge_restartproof` / `judge_task_enabled` / `judge_xml_enabled` 的负例自检（纯函数，不碰 schtasks、不联网）。
 
@@ -2545,8 +2984,8 @@ def self_test() -> int:
     #   负例的化身就是本轮实测的那个假绿现场：⑩ 只看"日期最大的那一份" ⇒
     #     ① `工作区\系统复盘\20261107\` **整目录不存在**（03:00 那轮没交付）
     #     ② `工作区\数据运维\20261107\` 只有 10:15 的 `验收报告_早晨.md`（02:10 那轮没交付）
-    #   两处真缺在 `--json` 里是 `ok=true failures=0`。下列 12 例逐形态钉死（路径口径/缺/被早晨轮
-    #   洗白/缺段/过短/不成节/未到出片时点/判断篇缺/判断篇那轮没跑/起判日/旧 8 位命名）。
+    #   两处真缺在 `--json` 里是 `ok=true failures=0`。下列 16 例逐形态钉死（路径口径/缺/被早晨轮
+    #   洗白/缺段/过短/不成节/未到出片时点/判断篇缺/判断篇那轮没跑/起判日/旧 8 位命名/段名同义写法）。
     import tempfile as _tf_sc
     from datetime import datetime as _dt_sc
     _SC_OK = ("# 验收报告\n\n## 结论\n绿（0 个红）\n## 判据数字\nopen: 3 → 2（−1）\n"
@@ -2627,11 +3066,23 @@ def self_test() -> int:
        and _j1[0].get("exist") is True and (d1 / (_j1[0].get("path") or "")).is_file())
 
     # ② 缺 `工作区\系统复盘\<D>\验收报告.md` ⇒ 红且点名路径
+    #   🆕 2026-11-22（DEF ⑩c 时序误判）：该槽位**宽限 1 天**（写方可能晚一天，见 `STAFF_ROUND_GRACE_DAYS`）
+    #   ⇒ ①同一轮内缺件 = `pending` 不红（⑩c-20）②过了宽限仍缺 = 照旧红（⑩c-2，真漏交付不许被宽限洗绿）。
     d2 = _sc_fixture("nosys")
     _sc_put(d2, "运维", _SC_OK)
-    _f, _, _ = judge_staff_rounds(d2, _NOW, days=1)
-    ck("⑩c-2 缺「系统复盘轮」产物 ⇒ 判红且路径可见（复刻 2026-11-07 现场①）",
-       len(_f) == 1 and "工作区\\系统复盘\\20261110\\验收报告.md" in _f[0])
+    _f_g, _p_g, _i_g = judge_staff_rounds(d2, _NOW, days=1)                  # D 当天 06:00 = 宽限期内
+    _f, _p2, _i2 = judge_staff_rounds(d2, _dt_sc(2026, 11, 11, 6, 0), days=2)  # 次日 06:00 = 已过宽限
+    _r_g = [r for r in (_i_g.get("rows") or []) if (r.get("round") or "").startswith("03:00")]
+    ck("⑩c-20 缺「系统复盘轮」产物但**在 1 天宽限期内**（D 当天 06:00）⇒ `state=pending`、"
+       "**不进 fails**（时序未到 ≠ 真漏交付；复刻 2026-11-22 01:30 现场：11-21 那份 03:16 才落盘）"
+       "｜state=%s grace=%s pending=%d fails=%d"
+       % (_r_g[0].get("state") if _r_g else "—",
+          _r_g[0].get("grace_days") if _r_g else "—", len(_p_g), len(_f_g)),
+       not _f_g and len(_r_g) == 1 and _r_g[0].get("state") == "pending"
+       and _r_g[0].get("grace_days") == 1 and "系统复盘" in " ".join(_p_g))
+    ck("⑩c-2 缺「系统复盘轮」产物、**已过 1 天宽限**（次日 05:00 后）⇒ **仍判红**且路径可见"
+       "（复刻 2026-11-07 现场①；宽限只推迟判决时点，不放宽「缺了要红」）",
+       any("工作区\\系统复盘\\20261110\\验收报告.md" in x for x in _f))
 
     # ③ **早晨轮洗白**（本轮修掉的核心假绿）：同日只有 `验收报告_早晨.md` ⇒ 02:10 轮仍判红
     d3 = _sc_fixture("morning")
@@ -2730,6 +3181,82 @@ def self_test() -> int:
     ck("⑩c-11 **旧 8 位命名 `报告\\复盘\\20261109\\` 不再被认**（本单病灶形态防回退）："
        "判断篇落 `skip` 而非 `ok`，且不因此判红",
        not _f11 and len(_j11) == 1 and _j11[0].get("state") == "skip")
+
+    # ⑩c 续：段名**同义写法**（2026-11-16 加；现场 = `工作区\数据运维\20261115\验收报告.md` 写
+    #    `## 二、判据与数字（全部本轮实测）`，被原字节级匹配判成「缺「判据数字」段」）。
+    #    证伪必须成对：① 同义写法 ⇒ 绿（且文本里**没有**字面「判据数字」，证明命中的是别名）；
+    #                  ② 把那一节整段删掉 ⇒ 红（别名不是免检牌）。只做①=放水。
+    _alias_sec = "## 二、判据与数字（全部本轮实测）\nopen: 3 → 2（−1）\n"
+    _SC_ALIAS = _SC_OK.replace("## 判据数字\nopen: 3 → 2（−1）\n", _alias_sec)
+    ck("⑩c-12 节标题写「判据与数字」（同义写法）⇒ **不判红**；该文本**不含**字面「判据数字」"
+       "（证明命中别名，不是别处巧合）",
+       "判据数字" not in _SC_ALIAS and len(_SC_ALIAS) >= 600
+       and report_section_missing(_SC_ALIAS) == [])
+    ck("⑩c-13 同义写法那一节**整段删掉** ⇒ 判红并点名「判据数字」（负例：别名不是免检牌）",
+       "判据数字" in " ".join(report_section_missing(_SC_ALIAS.replace(_alias_sec, ""))))
+    ck("⑩c-14 正本写法 `## 判据数字` 整段删掉 ⇒ 仍判红（原有强度没被别名改动）",
+       "判据数字" in " ".join(
+           report_section_missing(_SC_OK.replace("## 判据数字\nopen: 3 → 2（−1）\n", ""))))
+    d15 = _sc_fixture("alias")
+    _sc_put(d15, "运维", _SC_ALIAS)
+    _sc_put(d15, "复盘", _SC_OK)
+    _f15, _, _ = judge_staff_rounds(d15, _NOW, days=1)
+    ck("⑩c-15 端到端：`验收报告.md` 用「判据与数字」⇒ ⑩c 不红（11-15 夜现场复刻，全链）",
+       not _f15)
+
+    # ⑩c 续：**补交旁证**（2026-11-19 Lead 批，只报不判）────────────────────────────
+    #   靶子 = 实测现场 `工作区\数据运维\20261118\验收报告.md`：11-19 11:31 才补交，
+    #   形状全过 ⇒ 只靠形状判据**看不出是不是当晚交的**。证伪必须成对 + 一条反向控制：
+    #     ① 当晚交（mtime ≤ D 05:00）⇒ 不带 late（否则人人被误标"补交"）；
+    #     ② 事后补交（mtime > D 05:00）⇒ late=True 且 **state 仍 ok、不判红**（诚实补交不该判红）；
+    #     ③ 反向控制：补交件形状不达标 ⇒ 照旧判红（late 标记**没有**替代形状判据）。
+    #   ⚠️ 判据只拿 mtime 与 `due`（D 05:00）比，不跟"当前时刻"比 ⇒ 夹具可以把 mtime 设成
+    #      跨日（11-11 11:31）复刻真实现场，不必真的等到第二天。
+    _d16 = _sc_fixture("ontime")
+    _p16 = _sc_put(_d16, "运维", _SC_OK)
+    _sc_put(_d16, "复盘", _SC_OK)
+    _t16 = _dt_sc(2026, 11, 10, 3, 20).timestamp()
+    os.utime(_p16, (_t16, _t16))
+    _f16, _, _i16 = judge_staff_rounds(_d16, _NOW, days=1)
+    _r16 = [r for r in (_i16.get("rows") or []) if (r.get("round") or "").startswith("02:10")]
+    ck("⑩c-16 当晚交付（mtime = D 03:20 ≤ 05:00）⇒ **不带 late**（不得把正常轮次误标「补交」）",
+       not _f16 and bool(_r16) and _r16[0].get("late") is False
+       and (_r16[0].get("mtime") or "").startswith("2026-11-10"))
+
+    _d17 = _sc_fixture("backfill")
+    _p17 = _sc_put(_d17, "运维", _SC_OK)
+    _sc_put(_d17, "复盘", _SC_OK)
+    _t17 = _dt_sc(2026, 11, 11, 11, 31).timestamp()
+    os.utime(_p17, (_t17, _t17))
+    _f17, _, _i17 = judge_staff_rounds(_d17, _NOW, days=1)
+    _r17 = [r for r in (_i17.get("rows") or []) if (r.get("round") or "").startswith("02:10")]
+    ck("⑩c-17 事后补交（mtime = 次日 11:31 > 05:00）⇒ `late=True` + mtime 可见，但 **state 仍 ok、"
+       "fails 为空**（只报不判：把诚实补交判红 = 逼人不交）",
+       not _f17 and bool(_r17) and _r17[0].get("late") is True
+       and _r17[0].get("state") == "ok" and (_r17[0].get("mtime") or "").startswith("2026-11-11")
+       and int(_i17.get("n_late") or 0) >= 1)
+
+    _sc_put(_d17, "运维", _SC_OK.replace("## 未验证", "## 其他"))     # ③ 反向控制：补交件形状坏
+    _p17b = _sc_paths(_d17)["运维"]
+    os.utime(_p17b, (_t17, _t17))
+    _f17b, _, _ = judge_staff_rounds(_d17, _NOW, days=1)
+    ck("⑩c-18 补交件**形状仍要过**（缺「未验证」段 ⇒ 照旧判红）：late 标记没有替代形状判据",
+       len(_f17b) == 1 and "未验证" in _f17b[0])
+
+    # ⑩c-19：**当日晚到 ≠ 补交**（措辞区分，判决不变）。靶子 = 实测 02:10 轮日常落盘 05:34~05:52，
+    #   一律标「补交」是假信号 ⇒ 跨日才叫补交，当日只标"晚于 05:00 落盘"。
+    _d19 = _sc_fixture("sameday_late")
+    _p19 = _sc_put(_d19, "运维", _SC_OK)
+    _sc_put(_d19, "复盘", _SC_OK)
+    _t19 = _dt_sc(2026, 11, 10, 5, 52).timestamp()          # D 当天 05:52（晚于 05:00，但仍当天）
+    os.utime(_p19, (_t19, _t19))
+    _f19, _, _i19 = judge_staff_rounds(_d19, _NOW, days=1)
+    _r19 = [r for r in (_i19.get("rows") or []) if (r.get("round") or "").startswith("02:10")]
+    ck("⑩c-19 当日 05:52 落盘 ⇒ `late=True` 但 `late_kind='same_day_late'`（不标「补交」）；"
+       "跨日那件（⑩c-17）才是 `backfill` —— 措辞区分，判决都不变",
+       not _f19 and bool(_r19) and _r19[0].get("late") is True
+       and _r19[0].get("late_kind") == "same_day_late"
+       and bool(_r17) and _r17[0].get("late_kind") == "backfill")
 
     # ── ⑫ **槽位新鲜度**（2026-11-08 加，DEF-20261108-06 建议动作 5b）────────────────────
     #    这组负例的存在理由：判据本身**极易误报**（原型第一版 10/12 任务误报），
@@ -2887,6 +3414,137 @@ def self_test() -> int:
     ck("⑫u 启动态有 start、但槽位只过了 10 分钟 ⇒ **in-flight 宽限内不判红**"
        "（防止 2026-11-08 的 derive 自指误报复发）",
        _f25 == [] and _i25["rows"][0]["in_flight"] == ["2026-11-10 22:40"])
+    # ── ⑫mem1~⑫mem4 被内存守卫拒绝（`skipped_memory`，2026-11-19 加，DEF-20261118-07）──────────
+    #    事故原貌：2026-11-18 08:30 那轮 crypto-batch 被内存守卫拒跑（94.8% > 85%），引擎记
+    #    `failed` 无 reason / 3,565 ms，该槽位再没人补。判据必须能区分「跑过」「没跑成但会重试」
+    #    「根本没跑也没人补」—— 否则"被守卫拒掉"会一直伪装成"已触发"（假绿）。
+    _skip_rec = {"startedAt": _slot, "endedAt": _after, "status": "skipped_memory",
+                 "runId": "mem-skip-1", "durationMs": 3565,
+                 "reason": {"code": "memory_guard",
+                            "msg": "memory_guard: 94.8% > 85%（可用 1.6 GB）"}}
+    _kind_ac, _det_ac = classify_due_slot(_slot, [_skip_rec], {"lastScheduledAt": _slot}, [], _after)
+    ck("⑫mem1 `skipped_memory` 不算「已触发」（否则被守卫拒掉的槽位永远假绿），"
+       "且 detail 必须点名**内存守卫**（别让复盘误判成进程被杀）",
+       _kind_ac == "interrupted" and "内存守卫" in _det_ac and "94.8" in _det_ac)
+    _kind_ad, _det_ad = classify_due_slot(
+        _slot, [_skip_rec],
+        {"lastScheduledAt": _slot,
+         "deferred": {"code": "memory_guard", "forSlot": int(_slot.timestamp() * 1000),
+                      "tries": 1, "retryMinutes": 15}}, [], _after)
+    ck("⑫mem2 `state.deferred.forSlot` 指回本槽位 ⇒ 算在飞（内存回落后会自己再跑，不判红）",
+       _kind_ad == "catchup_inflight" and "延后重试" in _det_ad)
+    _fail_rec = {"startedAt": _slot, "endedAt": _after, "status": "failed",
+                 "runId": "real-fail-1", "durationMs": 90000,
+                 "reason": {"code": "exit_nonzero", "msg": "rc=1"}}
+    ck("⑫mem3 反向控制：普通 `failed` 带 reason ⇒ 仍算「已触发」（这次真跑了，只是没跑成）",
+       classify_due_slot(_slot, [_fail_rec], {"lastScheduledAt": _slot}, [], _after)[0] == "fired")
+    ck("⑫mem4 反向控制：守卫拒掉后补跑成功且 `catchUpFor` 指回原槽位 ⇒ recovered（真补上了才转绿）",
+       classify_due_slot(
+           _slot,
+           [_skip_rec, {"startedAt": _dt11(2026, 11, 11, 0, 30), "endedAt": _after,
+                        "status": "success", "runId": "catchup-9", "trigger": "catchup",
+                        "catchUpFor": _slot}],
+           {"lastScheduledAt": _slot}, [], _after)[0] == "recovered")
+    # ── ⑫mem5/⑫mem6 延后重试的**归位**（调度轮 catchUpFor=null，2026-11-19 Lead 批改）──────
+    #    事故原貌：`derive-1830` / `futures` 的延后重试记账 `trigger=catchup` 但 `catchUpFor=null`
+    #    （原轮是 schedule，catchUpFor 本来就是 null；引擎旧代码回退到 null）⇒ `recovered` 恒假
+    #    ⇒ **补跑成功也判红**（假红）。引擎侧已修为回退 `record.startedAt`（回归 `memory-skip.test.mjs` ⑬）；
+    #    判据侧这两例钉住"归位之后 ⑫ 认得出"与"归位之后仍不许把失败洗绿"。
+    _sched_skip = dict(_skip_rec, trigger="schedule", catchUpFor=None,
+                       runId="sched-skip-1")
+    _retry_start = _dt11(2026, 11, 10, 22, 50)
+    ck("⑫mem5 调度轮被拒（catchUpFor=null）后延后重试成功、且其 `catchUpFor` = 被拒那轮的 startedAt"
+       "（引擎归位的产物）⇒ recovered（修 forSlot 之前这里永远是假红）",
+       classify_due_slot(
+           _slot,
+           [_sched_skip, {"startedAt": _retry_start, "endedAt": _after, "status": "success",
+                          "runId": "retry-ok-1", "trigger": "catchup",
+                          "catchUpFor": _sched_skip["startedAt"]}],
+           {"lastScheduledAt": _slot}, [], _after)[0] == "recovered")
+    _kind_m6, _det_m6 = classify_due_slot(
+        _slot,
+        [_sched_skip, {"startedAt": _retry_start, "endedAt": _after, "status": "failed",
+                       "runId": "retry-fail-1", "trigger": "catchup",
+                       "catchUpFor": _sched_skip["startedAt"],
+                       "reason": {"code": "exit_nonzero", "msg": "rc=1"}}],
+        {"lastScheduledAt": _slot}, [], _after)
+    ck("⑫mem6 反向控制：同一条链里延后重试**再次失败** ⇒ 仍判红（`catchUpFor` 归位只让『成功』可被认出，"
+       "不许把失败洗成 recovered）",
+       _kind_m6 == "interrupted" and "内存守卫" in _det_m6)
+
+
+    # ── ⑭rev1~⑭rev4 失败必带原因的**引擎归属**（2026-11-19 Lead 拍板 (c)）──────────────
+    #    背景：⑭ 原先按 `since`（当天 00:00）切窗 ⇒ 引擎 12:30 重启后，当天早些时候由**上一台引擎**
+    #    写的 4 条 `failed` 无 reason 记录会把判据压红一整天；而"按时间切"本身是隐性豁免
+    #    （明天任何上一台引擎的漏 reason 也会被同样切掉）。改成按 **engineId 归属**判，
+    #    并保留 fail-closed：查不到归属就照旧纳入。
+    _E3 = "73e4a851c828ba31"
+    _E2 = "3ab6d69ae8b4fc14"
+    _eng3 = {"id": _E3, "codeVersion": "catchup-window/3 + skip-memory (2026-11-19)"}
+    _since14 = _dt11(2026, 11, 19, 0, 0)
+    _rec_new = {"startedAt": _dt11(2026, 11, 19, 13, 0), "status": "failed",
+                "runId": "r-new", "durationMs": 1000}
+    _rq1 = judge_reason_coverage({"t": [_rec_new]}, _eng3,
+                                 started_map={"r-new": _E3}, since=_since14)
+    ck("⑭rev1 🔴 本引擎（engineId 匹配）写的 `failed` 缺 reason ⇒ **判红**（missing=1 / in_scope=1）",
+       _rq1["missing"] == 1 and _rq1["in_scope"] == 1 and _rq1["out_of_scope_n"] == 0)
+    _rec_old = dict(_rec_new, runId="r-old")
+    _rq2 = judge_reason_coverage({"t": [_rec_old]}, _eng3,
+                                 started_map={"r-old": _E2}, since=_since14)
+    ck("⑭rev2 上一台引擎（engineId 不匹配）的漏 reason ⇒ **不因此判红**，但要进 out_of_scope 留痕",
+       _rq2["missing"] == 0 and _rq2["in_scope"] == 0
+       and _rq2["out_of_scope_n"] == 1
+       and _rq2["out_of_scope"][0]["engineId"] == _E2)
+    _rq3 = judge_reason_coverage({"t": [_rec_new]}, _eng3, started_map={}, since=_since14)
+    ck("⑭rev3 🔴 fail-closed：runId 在启动态账本里**查不到** ⇒ 照旧纳入并判红"
+       "（否则删一行 runs_started.jsonl 就能把红刷绿）",
+       _rq3["missing"] == 1 and _rq3["join_missing_n"] == 1)
+    _rq4 = judge_reason_coverage({"t": [_rec_new]}, _eng3, started_map={},
+                                 started_error="FileNotFoundError: runs_started.jsonl", since=_since14)
+    ck("⑭rev4 🔴 fail-closed：映射文件读不了 ⇒ 退化为「全部纳入」，照旧判红",
+       _rq4["missing"] == 1 and _rq4["scope"] == "fallback:started_unavailable")
+
+    # ── ⑭b 内存判据自洽（2026-11-19 P0；2026-11-22 加分档）──────────────────────────
+    #    病灶化身：`内存自检：占用 52.5% / 红线 85%（可用 14.9 GB） ✓` 是**通过行**，
+    #    旧正则照样命中 ⇒ 真失败被记成 `skipped_memory`、reason 里写着"52.5% > 85%"。
+    #    五条：修复后复发 ⇒ 抓到 / 修复前存量 ⇒ 只记 legacy 不判红 / 真拒绝（94.8 > 85）⇒ 不报 /
+    #    只有提示没数字 ⇒ 不算矛盾 / `require_gb` 形状（可用 GB < 本次要求）⇒ 自洽、不算矛盾。
+    _mc_fix_at = _dt11(2026, 11, 20, 1, 15)          # 与 `MEM_GUARD_ENGINE_FIX_AT` 同值
+    _rec_contra = {"startedAt": _dt11(2026, 11, 20, 12, 0), "status": "skipped_memory",
+                   "reason": {"code": "memory_guard", "memPct": 52.5, "limitPct": 85,
+                              "availGb": 14.9}, "exitCode": 1}
+    _mc1 = judge_memory_consistency({"daily-ingest": [_rec_contra]}, since=_since14)
+    ck("⑭b-1 🔴 占用 52.5% ≤ 红线 85% 却记 memory_guard **且发生在引擎修复后** ⇒ **判自相矛盾**"
+       "（真失败被洗成良性跳过 = 回归）",
+       _mc1["contradictions"] == 1 and _mc1["records"] == 1 and _mc1["legacy"] == 0
+       and "52.5" in (_mc1["offenders"][0] if _mc1["offenders"] else ""))
+    _rec_legacy = dict(_rec_contra, startedAt=_dt11(2026, 11, 19, 13, 0))
+    _mc1b = judge_memory_consistency({"daily-ingest": [_rec_legacy]}, since=_since14)
+    ck("⑭b-1b 同一形状但在**引擎修复前**（存量历史账，改不了也别改）⇒ 记 `legacy` 走 WARN、"
+       "**不判红**（否则 ⑭b 永久红 ⇒ 人训练成忽略它）：legacy=%d contradictions=%d"
+       % (_mc1b["legacy"], _mc1b["contradictions"]),
+       _mc1b["contradictions"] == 0 and _mc1b["legacy"] == 1 and _mc1b["records"] == 1
+       and "52.5" in (_mc1b["legacy_offenders"][0] if _mc1b["legacy_offenders"] else ""))
+    _rec_realdeny = dict(_rec_contra, reason={"code": "memory_guard", "memPct": 94.8,
+                                              "limitPct": 85, "availGb": 1.6})
+    _mc2 = judge_memory_consistency({"crypto-batch": [_rec_realdeny]}, since=_since14)
+    ck("⑭b-2 真拒绝（94.8% > 85%）⇒ **不报矛盾**（别把正常形态也判红）",
+       _mc2["contradictions"] == 0 and _mc2["records"] == 1)
+    _rec_hint = dict(_rec_contra, reason={"code": "memory_guard", "memPct": None, "limitPct": None})
+    _mc3 = judge_memory_consistency({"legacy": [_rec_hint]}, since=_since14)
+    ck("⑭b-3 只有 `内存已超红线` 提示、没有数字 ⇒ 不算矛盾（记 skipped_no_number）",
+       _mc3["contradictions"] == 0 and _mc3["records"] == 0 and _mc3["skipped_no_number"] == 1)
+    # ⑭b-4：守卫的**第二种拒绝形状**（`内存守卫.judge()` 的 `require_gb`：可用 GB < 本次要求）。
+    #   旧 docstring 断言"拒绝只有一种形状" ⇒ 真·require 拒绝（占用远低于红线）会被误判成矛盾 = 假红。
+    _rec_req = dict(_rec_contra, reason={"code": "memory_guard", "memPct": 41.0, "limitPct": 85,
+                                         "availGb": 0.1, "requireGb": 0.2})
+    _mc4 = judge_memory_consistency({"加密重建": [_rec_req]}, since=_since14)
+    ck("⑭b-4 `require_gb` 形状（占用 41% ≤ 85% 但可用 0.1 GB < 本次要求 0.2 GB）⇒ **形状自洽**、"
+       "不算矛盾（记 require_shortfall；不把守卫的第二种拒绝形状误判成 bug）",
+       _mc4["contradictions"] == 0 and _mc4["require_shortfall"] == 1
+       and _mc4["legacy"] == 0)
+
+
     ck("⑫v **变异闸**：`classify_due_slot` 对该夹具必须返回 interrupted"
        "（把中断改判成 fired/绿 ⇒ 本断言与 ⑫p 同时红）",
        classify_due_slot(_slot, [], _st_claimed["research"], [], _after)[0] == "interrupted")
@@ -3034,6 +3692,32 @@ def self_test() -> int:
        and ledger_interrupt_evidence(_slot, _heal_sameday["research"],
                                      HEAL_DECL["research"])[0] is False)
 
+    # ── ⑫av 人读口径「关键 / 可选」拆分（2026-11-20 夜链任务 B，Lead 批方案 2）────────────
+    #    背景：可选步 rc≠0 也计入 failed ⇒ verdict=FAIL 是**刻意**的（2026-10-14 起不许放宽），
+    #    但人读只看到 FAIL 会读成"关键步挂了"（11-20 derive：failed=['0']、failed_critical=[]）。
+    #    负例化身：①把关键/可选合并成一个数 ⇒ ⑫av 红；②让 PASS/PARTIAL 也带括号 ⇒ ⑫av-2 红。
+    ck("⑫av 台账结论按「关键 / 可选」拆分（可选步红 ≠ 关键步红，但仍是 FAIL）",
+       ledger_verdict_brief({"verdict": "FAIL", "failed": ["0"],
+                             "failed_critical": []}) == "FAIL（关键 0 / 可选 1）"
+       and ledger_verdict_brief({"verdict": "FAIL", "failed": ["6c", "8c"],
+                                 "failed_critical": ["6c", "8c"]}) == "FAIL（关键 2 / 可选 0）"
+       and ledger_verdict_brief({"verdict": "FAIL", "failed": ["0", "6c", "9"],
+                                 "failed_critical": ["6c"]}) == "FAIL（关键 1 / 可选 2）")
+    ck("⑫av-2 非 FAIL 原样透传（PASS/PARTIAL/SKIP(busy)/缺字段），不凭人读口径改判定",
+       (ledger_verdict_brief({"verdict": "PASS"}) == "PASS"
+        and ledger_verdict_brief({"verdict": "PARTIAL", "pending": ["b1"]}) == "PARTIAL"
+        and ledger_verdict_brief({"verdict": "SKIP(busy)"}) == "SKIP(busy)"
+        and ledger_verdict_brief({}) == "?"
+        and ledger_verdict_brief(None) == "—"))
+    _lb_dir_exists = pathlib.Path(MECH_LEDGER_DIR).exists()
+    _lb_phases = sorted({m.group("phase")
+                         for m in (_MECH_NAME_RE.match(p.name)
+                                   for p in pathlib.Path(MECH_LEDGER_DIR).glob("机械_*.json"))
+                         if m})
+    ck("⑫av-3 `mech_latest_brief()` 只读最新一轮、按 phase 分组（读不到就空表，不抛）",
+       mech_latest_brief("<不存在的目录>") == []
+       and (not _lb_dir_exists or [x[0] for x in mech_latest_brief()] == _lb_phases))
+
     # ── ④c **投递模式**读哪层（2026-11-11，DEF-20261111-08；旧判据读 `execution` 恒 None）────
     _t_new = {"title": "x", "_target": {"kind": "new", "create": {"cwd": "E:\\A-data"}}}
     ck("④c-1 新 schema `target.kind=new` ⇒ 判 `new_session`（绿），why 带 cwd 证据",
@@ -3171,8 +3855,343 @@ def self_test() -> int:
        == _dt11(2026, 11, 10, 16, 0, 0)
        and task_created_at("t4", tasks={"t4": {}}) is None)
 
+    # ── ㉛ 任务定义 ↔ 引擎内存一致（reload 检查，2026-11-19 加）────────────────────────
+    #    病灶：`tasks.json` 改了但引擎没 reload ⇒ 内存里还是旧定义 ⇒ 到点静默不跑
+    #    （2026-11-19 `crypto-archive-1400`：文件 15 条 / 内存 14 条）。
+    _rlog = ("2026-11-19 11:53:17 +08:00 [info] 任务定义装载完成：15 条（E:\\A-data\\apps\\dsh_data_daily\\tasks.json）\n"
+             "2026-11-19 12:00:00 +08:00 [info] crypto-archive-1400: 完成（status=success rc=0）\n")
+    _mt_ok = _dt11(2026, 11, 19, 11, 38, 7)          # mtime 早于装载 ⇒ 已 reload
+    _mt_bad = _dt11(2026, 11, 19, 11, 58, 0)         # mtime 晚于装载 ⇒ 改过没 reload
+    _ok31a, _why31a, _det31a = judge_tasks_reload(_mt_ok, 15, _rlog)
+    ck("㉛a reload 之后（装载 11:53:17 / 15 条，mtime 11:38:07）⇒ **绿**（反向控制：判据不是恒红）",
+       _ok31a is True and _det31a.get("last_load_n") == 15
+       and _det31a.get("last_load_at") == "2026-11-19 11:53:17")
+    _ok31b, _why31b, _det31b = judge_tasks_reload(_mt_bad, 15, _rlog)
+    ck("㉛b 文件 mtime(11:58) **晚于**装载(11:53) ⇒ 判红且点明「没 reload」"
+       "（负例化身：把 `mt > t_load` 写成 `mt < t_load` ⇒ 本项与 ㉛a 同时红）",
+       _ok31b is False and "没 reload" in _why31b and _det31b.get("why") == "mtime_after_load")
+    _ok31c, _why31c, _det31c = judge_tasks_reload(_mt_ok, 16, _rlog)
+    ck("㉛c 条数不符（内存 15 / 文件 16）⇒ 判红并同时点出两个条数",
+       _ok31c is False and "15" in _why31c and "16" in _why31c
+       and _det31c.get("why") == "count_mismatch")
+    _ok31d, _why31d, _det31d = judge_tasks_reload(_mt_ok, 15, "2026-11-19 09:00:00 +08:00 [info] pools: 完成（rc=0）\n")
+    ck("㉛d 日志里**没有**装载记录 ⇒ 判红（fail-closed；不许「没记录就算过」）",
+       _ok31d is False and _det31d.get("why") == "no_load_record")
+    _rlog2 = ("2026-11-19 09:00:00 +08:00 [info] 任务定义装载完成：14 条（x）\n"
+              "2026-11-19 11:53:17 +08:00 [info] 任务定义装载完成：15 条（x）\n")
+    _ok31e, _why31e, _det31e = judge_tasks_reload(_mt_ok, 15, _rlog2)
+    ck("㉛e 取**最后一条**装载记录（旧 14 条 09:00 / 新 15 条 11:53）⇒ 绿"
+       "（负例化身：改成取第一条 ⇒ 本项与 ㉛c 同时红）",
+       _ok31e is True and _det31e.get("last_load_n") == 15
+       and _det31e.get("last_load_at") == "2026-11-19 11:53:17")
+    ck("㉛f mtime 取不到（`tasks.json` 不存在）⇒ 判红（fail-closed）",
+       judge_tasks_reload(None, 15, _rlog)[0] is False)
+    # ㉜ 探测失败留痕（只报 WARN、绝不 FAIL）—— 负例化身：①把 `alerts` 里的 kind 改回别的名字
+    #    ⇒ ㉜a 红（探不出来）；②把 `judge_probe_failed` 的 `ok` 改成 `not hits` ⇒ ㉜c 红
+    #    （那就变成 FAIL 语义，会把一次侦测抖动卡成整条链红 —— 正是 Lead 明确不许的）。
+    import tempfile as _tf32                                          # noqa: PLC0415
+    import datetime as _dt32                                          # noqa: PLC0415
+    with _tf32.TemporaryDirectory() as _td32:
+        _d32 = pathlib.Path(_td32)
+        (_d32 / "机械_crypto_20261119-130400.json").write_text(json.dumps(
+            {"schema": 1, "verdict": "FAIL", "alerts": [{
+                "kind": "probe_failed", "phase": "crypto", "code": "UnboundLocalError", "rc": 1,
+                "cmd": "加密归档源.py --datasets metrics,funding,mark_price --dry-run --json",
+                "stderr_last": "UnboundLocalError: cannot access local variable '_t0'",
+                "detail": "探测失败（rc=1，stdout 无 envelope；stderr 末行=UnboundLocalError…）",
+                "ts": "2026-11-19T13:04:00"}]}, ensure_ascii=False), encoding="utf-8")
+        _pf32 = judge_probe_failed(_d32, hours=24 * 365 * 5)
+        _pf32b = judge_probe_failed(_d32, hours=0, now=_dt32.datetime(2099, 1, 1))
+        (_d32 / "机械_crypto_20261119-140400.json").write_text(json.dumps(
+            {"schema": 1, "verdict": "PASS", "alerts": []}, ensure_ascii=False), encoding="utf-8")
+        _pf32c = judge_probe_failed(_d32, hours=24 * 365 * 5)
+    ck("㉜a 台账 `alerts[kind=probe_failed]` ⇒ 探得出来（带 code/rc/cmd/stderr 末行）",
+        len(_pf32["hits"]) == 1 and _pf32["hits"][0].get("code") == "UnboundLocalError"
+        and _pf32["hits"][0].get("rc") == 1 and "_t0" in _pf32["hits"][0].get("stderr_last", ""))
+    ck("㉜b 窗口外 ⇒ 不算；新台账 alerts 为空 ⇒ 不额外多报（只认有 probe_failed 的那份）",
+        _pf32b["hits"] == [] and len(_pf32c["hits"]) == 1
+        and _pf32c["hits"][0].get("ledger") == "机械_crypto_20261119-130400.json")
+    ck("㉜c 只报警不判红（`ok` 恒真 —— 探测失败是 fail-open 后的 WARN，不是 FAIL）",
+        _pf32["ok"] is True and _pf32["checked"] >= 1)
+
+    # ㉝ 同域相位饿死（2026-11-19 Lead 派）：㉝a 静态槽位契约 + ㉝b 运行期 starvation。
+    #    负例化身：①槽位挪 15:00 ⇒ ㉝a③红；②catchUp 回 once ⇒ ㉝a①红；③删 --wait-writers ⇒ ㉝a②红；
+    #              ④同域 busy 台账 ⇒ ㉝b 命中；⑤blocker 改 futures（跨域）⇒ 不命中；⑥started 早于 SINCE ⇒ 不计。
+    #    ⚠️ 落盘一律**在调用点**用 `(沙箱目录 / 名).write_text(...)`：`自检覆盖` 判据只沿"直接赋值"
+    #       传播 mkdtemp 沙箱变量，**跟不到参数传入**（参数传 path 会被判成"会写生产状态文件"）。
+    def _mk_tasks(cron: str, catchup: str, ww) -> dict:              # 只造 dict，不写盘
+        return {"schema": 1, "tasks": [
+            {"id": "crypto-batch", "schedule": {"kind": "cron", "expr": "30 8 * * *"},
+             "command": {"exe": "x", "args": ["m.py", "--phase", "cryptobatch"]}},
+            {"id": "crypto-retry-1515", "schedule": {"kind": "cron", "expr": "15 15 * * *"},
+             "command": {"exe": "x", "args": ["m.py", "--phase", "crypto"]}},
+            {"id": "crypto-archive-1400", "schedule": {"kind": "cron", "expr": cron},
+             "catchUp": catchup,
+             "command": {"exe": "x", "args": ["m.py", "--phase", "cryptoarchive"]
+                         + (["--wait-writers", str(ww)] if ww is not None else [])}}]}
+
+    import tempfile as _tf33                                             # noqa: PLC0415
+    _d33 = pathlib.Path(_tf33.mkdtemp(prefix="dt33_"))
+    (_d33 / "good.json").write_text(json.dumps(_mk_tasks("0 13 * * *", "skip", 300),
+                                               ensure_ascii=False), encoding="utf-8")
+    _ok33, _why33, _det33 = judge_archive_slot(_d33 / "good.json")
+    ck("㉝a 真形态（13:00 / catchUp=skip / --wait-writers 300）⇒ 绿（最坏 62 分钟 < 135 分钟）",
+       _ok33 and (_det33.get("worst_min") or 0) < (_det33.get("gap_min") or 0))
+    (_d33 / "c14.json").write_text(json.dumps(_mk_tasks("0 14 * * *", "skip", 300),
+                                              ensure_ascii=False), encoding="utf-8")
+    _c14 = judge_archive_slot(_d33 / "c14.json")
+    ck("㉝a 14:00 + skip + 300 ⇒ **仍绿**（最坏 62min < 75min；判据按最坏墙钟算，不拍死 60 分钟）",
+       _c14[0] and (_c14[2].get("gap_min") or 0) == 75)
+    (_d33 / "c15.json").write_text(json.dumps(_mk_tasks("0 15 * * *", "skip", 300),
+                                              ensure_ascii=False), encoding="utf-8")
+    _c15 = judge_archive_slot(_d33 / "c15.json")
+    ck("㉝a 槽位挪到 15:00（距 15:15 只 15 分钟）⇒ 红（最坏 62min ≥ 15min，会撞）",
+       (not _c15[0]) and "最坏墙钟" in _c15[1])
+    (_d33 / "once.json").write_text(json.dumps(_mk_tasks("0 13 * * *", "once", 300),
+                                               ensure_ascii=False), encoding="utf-8")
+    _bad33b = judge_archive_slot(_d33 / "once.json")
+    ck("㉝a `catchUp=once` ⇒ 红（非 0 退出会被重跑整天，实测当天重跑 5 次）",
+       (not _bad33b[0]) and "catchUp" in _bad33b[1])
+    (_d33 / "noww.json").write_text(json.dumps(_mk_tasks("0 13 * * *", "skip", None),
+                                               ensure_ascii=False), encoding="utf-8")
+    _bad33c = judge_archive_slot(_d33 / "noww.json")
+    ck("㉝a 缺 `--wait-writers` ⇒ 红（拿不到锁会一直等进别人的槽）",
+       (not _bad33c[0]) and "wait-writers" in _bad33c[1])
+    (_d33 / "ww900.json").write_text(json.dumps(_mk_tasks("0 13 * * *", "skip", 900),
+                                                ensure_ascii=False), encoding="utf-8")
+    _bad33d = judge_archive_slot(_d33 / "ww900.json")
+    ck("㉝a `--wait-writers 900` > 600 ⇒ 红", (not _bad33d[0]) and "600" in _bad33d[1])
+
+    for _nm, _st, _ph, _bl in (
+            ("机械_crypto_20261119-200000_busy.json", "2026-11-19T20:00:00",
+             "crypto", "写锁[global]：cryptoarchive(pid=1)"),
+            ("机械_crypto_20261119-200100_busy.json", "2026-11-19T20:01:00",
+             "crypto", "写锁[global]：futures(pid=2)"),
+            ("机械_crypto_20261119-120000_busy.json", "2026-11-19T12:00:00",
+             "crypto", "写锁[global]：cryptoarchive(pid=3)")):
+        (_d33 / _nm).write_text(json.dumps(
+            {"schema": 2, "verdict": "SKIP(busy)", "started": _st, "phase": _ph,
+             "elapsed_s": 261.3, "why": f"外部写方：{_bl}",
+             "starved": {"phase": _ph, "kind": "busy_timeout", "waited_s": 261.3,
+                         "yielded_s": 0.0, "wait_budget_s": 240, "blocker_pid": 28528,
+                         "blocker_phase": _bl, "pending": ["b5", "b5b"]}},
+            ensure_ascii=False), encoding="utf-8")
+    _ss33 = judge_same_domain_starvation(_d33)
+    ck("㉝b 同域饥饿（crypto 被 cryptoarchive 挡、且晚于 SINCE）⇒ 命中 1 条",
+       len(_ss33["hits"]) == 1 and _ss33["hits"][0]["phase"] == "crypto"
+       and "cryptoarchive" in _ss33["hits"][0]["blocker"])
+    ck("㉝b 跨域（被 futures 挡）不算、SINCE 之前的老账不算 ⇒ 不额外多报",
+       all("futures" not in h["blocker"] for h in _ss33["hits"])
+       and all(h["ts"] >= "2026-11-19T19:30" for h in _ss33["hits"]))
+    _ss33_all = judge_same_domain_starvation(_d33, since="2000-01-01 00:00")
+    ck("㉝b `since` 放到 2000 年 ⇒ 老账也照报（证明 SINCE 是唯一的分界，不是硬编码过滤）",
+       len(_ss33_all["hits"]) == 2)
+    import shutil as _sh33                                               # noqa: PLC0415
+    _sh33.rmtree(_d33, ignore_errors=True)
+
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1
+
+
+#: 2026-11-19 时间表整改（archive 14:00 → 13:00、catchUp=skip、`--wait-writers 300`）之前的历史饥饿不计。
+STARVATION_SINCE = "2026-11-19 19:30"
+
+#: 相位 → 写锁域（同一域的两个相位争**同一把** crypto/ashare 写锁 ⇒ 才有"互相饿死"这回事）。
+_PHASE_DOMAIN = {
+    "crypto": "crypto", "cryptobatch": "crypto", "cryptoarchive": "crypto", "cryptonight": "crypto",
+    "ingest": "ashare", "derive": "ashare", "main": "ashare", "pools": "ashare",
+    "futures": "fut", "research": "rep", "rawbackfill": "raw",
+}
+
+
+def _phase_of_args(args) -> str:
+    """从 argv 里取 `--phase <p>`（取不到 ⇒ 空串）。"""
+    a = [str(x) for x in (args or [])]
+    for i, x in enumerate(a):
+        if x == "--phase" and i + 1 < len(a):
+            return a[i + 1]
+    return ""
+
+
+def _domain(phase_or_label: str) -> str:
+    """`crypto` / `写锁[global]：cryptoarchive` 两种写法都要归到同一域。"""
+    s = str(phase_or_label or "")
+    for p in sorted(_PHASE_DOMAIN, key=len, reverse=True):
+        if p in s:
+            return _PHASE_DOMAIN[p]
+    return ""
+
+
+def _cron_hm(expr: str):
+    """`0 13 * * *` → `(13, 0)`；非「分 时 * * *」形状 ⇒ None（静态判据只认整点分钟槽）。"""
+    parts = str(expr or "").split()
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[1]), int(parts[0])
+    except ValueError:
+        return None
+
+
+def judge_archive_slot(tasks_file=None, *, step_sum_s: int = 3300,
+                       margin_s: int = 120):
+    """㉝a **静态**：`cryptoarchive` 的最坏墙钟必须**完全落在**下一个同域槽位之前，且不许自动重跑。
+
+    病灶（2026-11-19）：archive 14:00 起、`catchUp=once` 又因非 0 退出被重跑 5 次
+    （14:00/14:27/15:07/15:50/16:18），15:07 那轮跑到 15:19:33 ⇒ `crypto-retry-1515` 15:15
+    等锁 261.3s > 预算 240s ⇒ **rc=3、一步没跑**（`机械_crypto_20261119-151929_busy.json`）。
+
+    判据（三条都要）：
+      ① `catchUp == "skip"` —— 非 0 退出别自动重跑整天（今天就是这样重跑 5 次）；
+      ② argv 带 `--wait-writers` 且 ≤ 600 —— 拿不到锁要及时退，别挂着等进别人的槽；
+      ③ **最坏墙钟** = `--wait-writers` + 该相位步超时之和（缺省 3,300s = b5 1,900 + b5b 700
+         + b6 700，与 `_crypto_archive_steps()` 同源）+ 余量 `margin_s`，必须 **< 到下一个同域
+         cron 槽位的间隔**。算得出来才算"错开"，不算就 fail-closed 判红。
+    负例化身：`catchUp` 改回 `once` ⇒ ① 红；删 `--wait-writers` ⇒ ② 红；槽位挪到 15:00
+    （距 15:15 只有 15 分钟）⇒ ③ 红。**14:00 + skip + 300 其实是安全的**（60min < 75min），
+    所以"槽位回 14:00"不该判红 —— 判据按最坏墙钟算，不拍脑袋定死 60 分钟。
+    """
+    p = pathlib.Path(tasks_file or SCHED_TASKS_JSON)
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:                                            # noqa: BLE001
+        return False, f"读不到 tasks.json（{type(e).__name__}: {e}）⇒ fail-closed", {}
+    tasks = doc.get("tasks") if isinstance(doc, dict) else doc
+    tasks = list(tasks or [])
+    arc = None
+    for t in tasks:
+        if _phase_of_args((t.get("command") or {}).get("args")) == "cryptoarchive":
+            arc = t
+            break
+    if arc is None:
+        return False, "tasks.json 里没有 `--phase cryptoarchive` 的任务（拆相位被撤？）", {}
+    args = [str(x) for x in ((arc.get("command") or {}).get("args") or [])]
+    cu = str(arc.get("catchUp") or "")
+    ww = None
+    for i, x in enumerate(args):
+        if x == "--wait-writers" and i + 1 < len(args):
+            try:
+                ww = int(args[i + 1])
+            except ValueError:
+                ww = None
+    hm = _cron_hm((arc.get("schedule") or {}).get("expr") or "")
+    detail = {"task": arc.get("id"), "catchUp": cu, "wait_writers": ww,
+              "cron": (arc.get("schedule") or {}).get("expr"), "gap_min": None,
+              "next_slot": None, "worst_min": None}
+    if hm is None:
+        return False, f"archive 的 cron 不是「分 时 * * *」形状（{detail['cron']}）⇒ 判不了槽位", detail
+    if cu != "skip":
+        return False, f"archive `catchUp={cu!r}` —— 必须是 `skip`（非 0 退出不许自动重跑整天）", detail
+    if ww is None or ww > 600:
+        return False, (f"archive `--wait-writers` = {ww} —— 必须 ≤ 600s"
+                       "（拿不到锁要及时退，别挂着等进别人的槽）"), detail
+    start = hm[0] * 60 + hm[1]
+    best = None
+    for t in tasks:
+        ph = _phase_of_args((t.get("command") or {}).get("args"))
+        if _domain(ph) != "crypto" or t is arc:
+            continue
+        h2 = _cron_hm((t.get("schedule") or {}).get("expr") or "")
+        if h2 is None:
+            continue
+        gap = (h2[0] * 60 + h2[1] - start) % 1440
+        if gap == 0:
+            continue
+        if best is None or gap < best[0]:
+            best = (gap, t.get("id"), (t.get("schedule") or {}).get("expr"))
+    if best is None:
+        return False, "找不到同域（crypto）其它 cron 任务 ⇒ 判不了撞槽风险（fail-closed）", detail
+    need_s = int(ww) + int(step_sum_s) + int(margin_s)
+    detail.update(gap_min=best[0], next_slot=best[1], worst_min=round(need_s / 60.0, 1))
+    if need_s >= best[0] * 60:
+        return False, (f"archive 槽位 {hm[0]:02d}:{hm[1]:02d} 的**最坏墙钟** {need_s / 60.0:.0f} 分钟"
+                       f"（等锁 {ww}s + 步超时和 {step_sum_s}s + 余量 {margin_s}s）≥ 到下一个同域槽位 "
+                       f"`{best[1]}`（{best[2]}）的间隔 {best[0]} 分钟 —— 最坏情况会撞上，"
+                       "届时低优先级相位会被饿死（实测 2026-11-19 rc=3）"), detail
+    return True, (f"archive {hm[0]:02d}:{hm[1]:02d}｜catchUp=skip｜--wait-writers {ww}s｜"
+                  f"最坏 {need_s / 60.0:.0f} 分钟 < 到 `{best[1]}` 的 {best[0]} 分钟"), detail
+
+
+def judge_same_domain_starvation(ledger_dir=None, *, since: str = STARVATION_SINCE,
+                                 scan: int = 400) -> dict:
+    """㉝b **运行期**：近 `scan` 份台账里被**同域**相位饿死（rc=3/busy）的轮次 ⇒ 调用方判红。
+
+    读 `机械_*_busy.json` / `机械_*_yield.json` 的 `starved`（`phase` + `blocker_phase` +
+    `wait_budget_s` + `waited_s`）；域分类见 `_PHASE_DOMAIN`。`since` 之前的历史饥饿不计
+    （那是 2026-11-19 时间表整改前的已修病灶）。返回 `{"hits": [...], "checked": n, "since": ...}`。
+    """
+    import datetime as _dtm                                          # noqa: PLC0415
+    d = pathlib.Path(ledger_dir or MECH_LEDGER_DIR)
+    try:
+        cut = _dtm.datetime.fromisoformat(str(since))
+    except ValueError:
+        cut = _dtm.datetime(2000, 1, 1)
+    hits: list[dict] = []
+    checked = 0
+    if d.exists():
+        files = sorted(list(d.glob("机械_*_busy.json")) + list(d.glob("机械_*_yield.json")),
+                       reverse=True)[:max(1, int(scan))]
+        for p in files:
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            except Exception:                                        # noqa: BLE001
+                continue
+            checked += 1
+            st = doc.get("starved") or {}
+            if not st:
+                continue
+            try:
+                ts = _dtm.datetime.fromisoformat(str(doc.get("started") or ""))
+            except ValueError:
+                ts = _dtm.datetime.fromtimestamp(p.stat().st_mtime)
+            if ts < cut:
+                continue
+            ph = str(st.get("phase") or doc.get("phase") or "")
+            bl = str(st.get("blocker_phase") or "")
+            if ph and bl and _domain(ph) and _domain(ph) == _domain(bl):
+                hits.append({"ledger": p.name, "ts": ts.isoformat(timespec="seconds"),
+                             "phase": ph, "blocker": bl,
+                             "waited_s": st.get("waited_s"), "budget_s": st.get("wait_budget_s"),
+                             "pending": (st.get("pending") or [])[:6]})
+    hits.sort(key=lambda h: h["ts"])
+    return {"hits": hits, "checked": checked, "since": since}
+
+
+def judge_probe_failed(ledger_dir=None, *, hours: int = 24, scan: int = 40,
+                       now=None) -> dict:
+    """㉜ 的取数本体：读最近 `scan` 份编排器台账的 `alerts`，找回 `hours` 内的 `probe_failed`。
+
+    **只报 WARN、绝不 FAIL**（2026-11-19，Lead 拍）：探测失败已被 fail-open 兜住、链条照跑；
+    判 FAIL 会让"一次侦测抖动"卡死整条日更。但必须看得见 —— 2026-11-19 `加密归档源.py` 被打坏
+    一整天，闸门只打一行「探测失败 ⇒ 按 fail-open 照跑」，当天 b5/b5b 全崩、无人报警。
+    返回 `{"ok": True, "checked": <读到的台账份数>, "hours": N, "hits": [...]}`（`ok` 恒真：只报警不判红）。
+    """
+    import datetime as _dtm                                          # noqa: PLC0415
+    d = pathlib.Path(ledger_dir or MECH_LEDGER_DIR)
+    cut = (now or _dtm.datetime.now()) - _dtm.timedelta(hours=int(hours))
+    hits: list[dict] = []
+    files = 0
+    if d.exists():
+        for p in sorted(d.glob("机械_*.json"), reverse=True)[:max(1, int(scan))]:
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            except Exception:                                        # noqa: BLE001
+                continue
+            files += 1
+            for a in (doc.get("alerts") or []):
+                if str((a or {}).get("kind") or "") != "probe_failed":
+                    continue
+                try:
+                    ts = _dtm.datetime.fromisoformat(str(a.get("ts") or ""))
+                except Exception:                                    # noqa: BLE001
+                    ts = _dtm.datetime.fromtimestamp(p.stat().st_mtime)
+                if ts >= cut:
+                    hits.append({"ledger": p.name, "ts": ts.isoformat(timespec="seconds"),
+                                 "code": a.get("code") or "", "rc": a.get("rc"),
+                                 "cmd": a.get("cmd") or "",
+                                 "stderr_last": a.get("stderr_last") or "",
+                                 "detail": a.get("detail") or ""})
+    return {"ok": True, "checked": files, "hours": int(hours), "hits": hits}
 
 
 def main() -> int:
@@ -3180,6 +4199,7 @@ def main() -> int:
         return self_test()
     as_json = "--json" in sys.argv
     fails: list[str] = []
+    warns: list[str] = []
     info: dict = {}
 
     # ① 脚本/文档
@@ -3848,14 +4868,217 @@ def main() -> int:
     _sf_info["engine"] = _sf_state.get("engine") if isinstance(_sf_state, dict) else None
     info["slot_freshness"] = _sf_info
 
+    # ㉛ 任务定义 ↔ 引擎内存一致（reload 检查，2026-11-19 加；判据**变严**）
+    #    病灶：`tasks.json` 改了（新增任务/改 cron/改 argv），引擎不 watch ⇒ 内存里还是旧定义
+    #    ⇒ **到点静默不跑**（2026-11-19 `crypto-archive-1400` 就是这么一次：14 条 vs 15 条）。
+    #    判据本体见 `judge_tasks_reload`（纯函数，自检 ㉛a~㉛e）。
+    try:
+        _tr_txt = ""
+        if SCHED_LOG.is_file():
+            _tr_txt = SCHED_LOG.read_text(encoding="utf-8", errors="replace")[-262144:]
+        _tr_mt = SCHED_TASKS_JSON.stat().st_mtime if SCHED_TASKS_JSON.is_file() else None
+        _tr_n = len(sched_tasks() or {})
+        _tr_ok, _tr_why, _tr_det = judge_tasks_reload(_tr_mt, _tr_n, _tr_txt)
+    except Exception as _e:                                    # noqa: BLE001
+        _tr_ok, _tr_why, _tr_det = False, ("㉛ 任务定义↔引擎内存**无法计算**（%s: %s）—— 判据没跑就不能算通过"
+                                           % (type(_e).__name__, str(_e)[:160])), {}
+    if not _tr_ok:
+        fails.append("㉛ %s" % _tr_why)
+    _tr_det["summary"] = _tr_why
+    _tr_det["ok"] = bool(_tr_ok)
+    info["tasks_reload"] = _tr_det
+
+    # ⑬ 引擎单测（node --test）—— 2026-11-19 加（DEF-20261118-07，Lead 批）
+    #    `apps\dsh_data_daily` 是日更**载体**（tasks.json 驱动 crypto-batch / rawbackfill / derive-* / ...），
+    #    但它的 node 用例此前**不在任何判据里**（全库 grep 无 `node --test` 调用）⇒
+    #    引擎改坏（漏槽 / catchUp=once 被吃 / 状态机回退）只能靠人肉发现。
+    #    判据：rc=0 **且** 用例总数 ≥ NODE_TESTS_MIN（防"文件改名 ⇒ 零用例也算绿"的后门）。
+    #    ⚠️ 代价 ≈ 20 s；这是「日更载体」域里最贵的一条（域耗时实测量见工作区证据）。
+    node_info: dict = {}
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        node_info["error"] = "node not in PATH"
+        fails.append("⑬ 找不到 `node`（PATH 里没有）—— apps\\dsh_data_daily 的单测跑不了（fail-closed）")
+    elif not NODE_TEST_DIR.is_dir():
+        node_info["error"] = "test dir missing"
+        fails.append("⑬ 单测目录缺失：%s" % NODE_TEST_DIR)
+    else:
+        _t0_n = time.time()
+        node_rc, node_out = _run(
+            [node_bin, "--test", (NODE_TEST_DIR / "*.test.mjs").as_posix()], timeout=300)
+        node_info["rc"] = node_rc
+        node_info["seconds"] = round(time.time() - _t0_n, 1)
+        for _key, _pas in (("tests", r"tests (\d+)"), ("pass", r"pass (\d+)"), ("fail", r"fail (\d+)")):
+            _m = re.search(r"^\u2139 " + _pas + r"$", node_out, re.M)
+            node_info[_key] = int(_m.group(1)) if _m else None
+        if node_rc != 0:
+            _bad = [ln.strip() for ln in node_out.splitlines() if ln.strip().startswith("\u2716")][:5]
+            fails.append("⑬ `node --test` 有红（rc=%s，fail=%s 例）：%s —— 引擎改了就得修到全绿"
+                         "（现场：`node --test apps/dsh_data_daily/test/*.test.mjs`）"
+                         % (node_rc, node_info.get("fail"), "; ".join(_bad) or "见输出"))
+        elif node_info.get("tests") is None or node_info["tests"] < NODE_TESTS_MIN:
+            fails.append("⑬ `node --test` 只跑出 %s 例（期望 ≥ %d）—— 用例文件被改名/删掉？"
+                         % (node_info.get("tests"), NODE_TESTS_MIN))
+    info["node_tests"] = node_info
+
+    # ⑭ 失败必须带原因（DEF-20261118-07 的**判据本体**）—— 2026-11-19 加
+    #    事故原貌：2026-11-18 08:30 那轮 crypto-batch 被内存守卫拒跑（94.8% > 85%），引擎把它记成
+    #    `status=failed` / **无 reason** / 3,565 ms，判据侧只看到"失败了"，没人知道为什么、也没人补。
+    #    判据：**新引擎生效后**（`state.engine.codeVersion` 含 `catchup-window/3`）产生的记录，
+    #    凡 `status != 'success'` 就必须有 `reason{code,msg}`；缺失即红 —— 这比业务"跑没跑成"更基本：
+    #    连失败原因都不落账，任何复盘/补跑都无从谈起。
+    #    ⚠️ 归属口径（2026-11-19 Lead 拍板 (c)）：只看**这台引擎**写的记录 —— 用
+    #    `runs_started.jsonl` 的 `runId → engineId` 定归属（终态账本里没有 engineId），
+    #    `engineId != state.engine.id` 的记 `out_of_scope`（上一台引擎的账，不拿今天的判据去追）。
+    #    🔴 **fail-closed**：映射读不了、或某条 runId 查不到 ⇒ **照旧纳入**（照旧判红），
+    #    否则"删一行启动态账本"就能把红刷成绿。
+    #    ⚠️ 另一处刻意的宽松：引擎还没重启（版本串仍是 /2）时记 **SKIP** 而不是红 —— 判据必须等新代码真的跑起来。
+    try:
+        _recs = sched_run_records()
+        _engine = (sched_state().get("engine") or {})
+        _smap, _serr = sched_engine_ids()
+    except Exception as _e_rq:                                          # noqa: BLE001
+        # state.json 坏了 ⇒ 判据输入坏了就必须红（与 ⑫ 同口径），**不许静默当"没有记录"**。
+        _recs, _engine, _smap, _serr = None, None, {}, None
+        info["reason_coverage"] = {"error": "%s: %s" % (type(_e_rq).__name__, _e_rq)}
+        fails.append("⑭ 读不到调度器账本（%s）—— 判据输入坏了就是红，先修 state.json/runs.jsonl"
+                     % info["reason_coverage"]["error"])
+    _ver = str(((_engine or {}).get("codeVersion") or ""))
+    _since = None
+    try:
+        from datetime import datetime as _dt_r                          # noqa: PLC0415
+        _since = _dt_r.strptime(REASON_SINCE_STR, "%Y-%m-%d %H:%M:%S")
+    except Exception:                                                   # noqa: BLE001
+        _since = None
+    if not (info.get("reason_coverage") or {}).get("error"):
+        _rq = judge_reason_coverage(_recs, _engine or {}, started_map=_smap,
+                                    started_error=_serr, since=_since)
+        if REASON_ENGINE_TAG not in _ver:
+            _rq["skipped"] = "引擎仍是 %s（新代码未生效）—— 判据等 DSH 重启装载 %s 后自动生效" % (
+                _ver or "未知版本", REASON_ENGINE_TAG)
+        elif _rq["missing"]:
+            fails.append(
+                "⑭ %d 条非 success 终态**没有 reason**（本引擎 %s 写的；`since` %s 只是下限）：%s "
+                "—— 先把 `classifyOutcome()` 的原因写回补齐，再谈补跑/复盘"
+                % (_rq["missing"], _rq.get("engine_id") or "?", REASON_SINCE_STR,
+                   "; ".join(_rq["offenders"])))
+        info["reason_coverage"] = _rq
+
+    # ⑭b 内存判据**自洽性**（2026-11-19 P0，Lead 点名要的第三条）──────────────
+    #    病灶：引擎的兜底正则没钉尾标 ⇒ 把 `内存守卫` 的**通过行**
+    #    （`内存自检：占用 52.5% / 红线 85%（可用 14.9 GB） ✓`）认成"被拒绝"，
+    #    于是真失败被洗成 `skipped_memory`，⑫ 还会跟着报 `52.5% > 85%` 这种反逻辑文案。
+    #    判据：`reason.code == 'memory_guard'` 而 `memPct <= limitPct` ⇒ **红**。
+    #    这是**自洽性**检查（占用不可能小于等于红线还叫"超红线被拒"），不是阈值判断，也不放宽任何东西；
+    #    两个数缺失（老文案只给 `内存已超红线` 提示、没数字）**不算矛盾**，放过。
+    #    ⚠️ 走 `since` 窗口（与 ⑭ 同一号，2026-11-19 00:00）：这是"新出现的形状"，
+    #    不为历史账无限期背红；窗口滚过去、新记录不再犯，它自己就绿。
+    # ⑭b 内存判据**自洽性**（2026-11-19 P0，Lead 点名要的第三条）──────────────
+    #    病灶：引擎的兜底正则没钉尾标 ⇒ 把 `内存守卫` 的**通过行**
+    #    （`内存自检：占用 52.5% / 红线 85%（可用 14.9 GB） ✓`）认成"被拒绝"，
+    #    于是真失败被洗成 `skipped_memory`，⑫ 还会跟着报 `52.5% > 85%` 这种反逻辑文案。
+    #    判据本体见 `judge_memory_consistency()`。
+    #    窗口 = `max(REASON_SINCE_STR, now - SLOT_WINDOW_DAYS)`：
+    #      · 今天这类形状**当场红**（Lead：必须能被抓出来）；
+    #      · 但**不许变成永久红** —— 记录是历史事实、订正不了，靠窗口滚出去自愈（与 ⑫ 同一个 7 天，
+    #        11-19 的账到 2026-11-26 自动退出窗口）。永久红只会把人训练成"看见 ⑭b 红就当没事"。
+    try:
+        from datetime import datetime as _dt_mc, timedelta as _td_mc            # noqa: PLC0415
+        _win_mc = _dt_mc.now() - _td_mc(days=SLOT_WINDOW_DAYS)
+        _since_mc = _win_mc if (_since is None or _win_mc > _since) else _since
+    except Exception:                                                          # noqa: BLE001
+        _since_mc = _since
+    _mc = judge_memory_consistency(_recs if isinstance(_recs, dict) else {}, since=_since_mc)
+    _mc["checked_since"] = (_since_mc.strftime("%Y-%m-%d %H:%M:%S")
+                            if _since_mc is not None else REASON_SINCE_STR)
+    _mc["window_days"] = SLOT_WINDOW_DAYS
+    info["memory_consistency"] = _mc
+    # 🔴 2026-11-22（DEF 派单）：分档 —— **修复前的存量**走 WARN（附数字、订正口径、自愈日期），
+    #   **修复后复发**才判红。存量 = 旧引擎（2026-11-19 19:37:46 前）把守卫通过行当拒绝写下的历史事实，
+    #   改它等于造假，且 P0 证据已登记"预期红 + 窗口自愈"；把它当永久红只会训练人忽略 ⑭b（G4）。
+    if _mc.get("legacy"):
+        warns.append(
+            "⑭b %d 条 `reason.code=memory_guard` 是**存量**（早于引擎修复 %s：旧引擎把守卫"
+            "`内存自检 … ✓` 的通过行当成拒绝行）⇒ 不判红、按 %d 天窗口自愈（数字本身自洽：占用低于"
+            "红线是真读数，「被拒绝」才是错的）：%s —— 复现与订正口径见 `工作区\\P0_内存假绿_20261119\\`"
+            % (_mc["legacy"], _mc.get("fix_at") or MEM_GUARD_ENGINE_FIX_AT, SLOT_WINDOW_DAYS,
+               "; ".join(_mc["legacy_offenders"][:3])))
+    if _mc["contradictions"]:
+        fails.append(
+            "⑭b %d 条 `reason.code=memory_guard` 的**数字自相矛盾**（占用 ≤ 红线却判"
+            "\"被内存守卫拒绝\"）且发生在引擎修复（%s）**之后** ⇒ 回归：把自检**通过行**当成拒绝了，"
+            "真失败被洗成良性跳过：%s —— 修 `engine.js` 的 `MEM_GUARD_RE`（必须钉 `✗`）后重跑；"
+            "历史账别手改，复现与订正口径见 `工作区\\P0_内存假绿_20261119\\`"
+            % (_mc["contradictions"], _mc.get("fix_at") or MEM_GUARD_ENGINE_FIX_AT,
+               "; ".join(_mc["offenders"][:5])))
+
+    # ㉜ 探测/闸门失败留痕（`kind=probe_failed`）—— **只报 WARN、绝不 FAIL**（2026-11-19，Lead 批）。
+    #    病灶：2026-11-19 `加密归档源.py` 被打坏一整天，闸门只打一行「探测失败 ⇒ fail-open 照跑」，
+    #    当天 b5/b5b 全崩无人报警 ⇒ 兜底照旧 + 显式告警 + 判据可见（见 `日更机械.probe_fail_alert`）。
+    _pf = judge_probe_failed()
+    info["probe_failed"] = _pf
+    if _pf["hits"]:
+        warns.append(
+            "㉜ %d 轮出现**闸门/探测失败**（fail-open 照跑，链条未断）：%s —— 探测失败不是没事："
+            "先看 `stderr_last` 是不是脚本真崩了（`日更机械 --alarms` 可查；台账 `alerts` 同源）"
+            % (len(_pf["hits"]),
+               "；".join("%s %s(%s)" % (h.get("ledger"), h.get("code") or "?",
+                                        (h.get("stderr_last") or "")[:60]) for h in _pf["hits"][:3])))
+
+    # ㉝ 同域相位饿死（2026-11-19 Lead 派：15:15 retry 被 15:07 起的 archive 饿死 rc=3）——
+    #    ㉝a 静态：archive 槽位/`catchUp`/`--wait-writers` 三条不满足 ⇒ **FAIL**（能变红）；
+    #    ㉝b 运行期：`STARVATION_SINCE` 之后仍有"被同域相位饿死"的轮次 ⇒ **FAIL**（能变红）。
+    #    负例化身：①cron 改回 14:00 ⇒ ㉝a 红；②`catchUp` 改回 `once` ⇒ ㉝a 红；③删 `--wait-writers` ⇒ ㉝a 红；
+    #              ④造一份 `机械_*_busy.json`（`starved.phase=crypto` + `blocker_phase=写锁[global]：cryptoarchive`
+    #                且 `started` ≥ `STARVATION_SINCE`）⇒ ㉝b 红；⑤同一份改 blocker 为 `futures` ⇒ ㉝b 不红（跨域不算）。
+    _as_ok, _as_why, _as_detail = judge_archive_slot()
+    info["archive_slot"] = {"ok": _as_ok, "why": _as_why, "detail": _as_detail}
+    if not _as_ok:
+        fails.append("㉝a 归档相位槽位契约：" + _as_why)
+    _ss = judge_same_domain_starvation()
+    info["starved_same_domain"] = _ss
+    if _ss["hits"]:
+        fails.append(
+            "㉝b 同域相位互相饿死 %d 次（自 %s 起）：%s —— 低优先级相位等锁超预算 ⇒ rc=3、一步没跑；"
+            "先把时间表错开（见 ㉝a），别抬 `--wait-writers` 预算"
+            % (len(_ss["hits"]), _ss["since"],
+               "；".join("%s %s 被 %s 挡（等 %.0fs > %.0fs）"
+                        % (h["ts"], h["phase"], h["blocker"].split("：")[-1],
+                           float(h["waited_s"] or 0), float(h["budget_s"] or 0))
+                        for h in _ss["hits"][:3])))
+
     if as_json:
-        print(json.dumps({"ok": not fails, "schema": 1, "data": info, "failures": fails},
-                         ensure_ascii=False, indent=1))
+        print(json.dumps({"ok": not fails, "schema": 1, "data": info, "failures": fails,
+                          "warnings": warns}, ensure_ascii=False, indent=1))
     else:
         print("日更自动化体检（DSH 定时任务 + 十步脚本面）")
         print("  ① 脚本/文档 %d 项：%s" % (info["n_scripts_checked"], "全在" if not miss else "缺 %d" % len(miss)))
         print("  ② md_tools 六子命令：%s" % ("可用" if not bad else "异常"))
         print("  ③ run_all --only/--no-archive：%s" % ("支持" if not any("run_all" in f for f in fails) else "缺失"))
+        _rq = info.get("reason_coverage") or {}
+        _scope_tail = ("（引擎归属：本引擎 %d 条 / 上引擎 %d 条不计%s）"
+                       % (_rq.get("in_scope") or 0, _rq.get("out_of_scope_n") or 0,
+                          "，%d 条查不到归属按 fail-closed 纳入" % _rq["join_missing_n"]
+                          if _rq.get("join_missing_n") else "")) if _rq.get("engine_id") else ""
+        print("  ⑭ 失败必带原因：%s%s" % (
+            "SKIP（%s）" % _rq.get("skipped") if _rq.get("skipped") else
+            ("绿（%d 条非 success 全带 reason）" % _rq.get("in_scope", _rq.get("records", 0))
+             if not _rq.get("missing") else
+             "红（%d / %d 条缺 reason）" % (_rq.get("missing"),
+                                          _rq.get("in_scope", _rq.get("records")))),
+            _scope_tail))
+        _mci = info.get("memory_consistency") or {}
+        print("  ⑭b 内存判据自洽：%s" % (
+            "红（%d 条占用 ≤ 红线却记 memory_guard）" % _mci.get("contradictions")
+            if _mci.get("contradictions") else
+            "绿（%d 条带数字的 memory_guard 全 > 红线；%d 条只有提示没数字）"
+            % (_mci.get("records") or 0, _mci.get("skipped_no_number") or 0)))
+        _nt = info.get("node_tests") or {}
+        print("  ⑬ 引擎单测 node --test：%s" % (
+            ("绿（%s 例 / %.1f s）" % (_nt.get("tests"), _nt.get("seconds") or 0.0))
+            if _nt.get("rc") == 0 else
+            ("红（rc=%s / fail=%s）" % (_nt.get("rc"), _nt.get("fail")) if _nt.get("rc") is not None
+             else "未跑（%s）" % _nt.get("error", "?"))))
         print("  ④ DSH 任务 %d 个：" % len(tasks))
         for t in info["dsh_tasks"]:
             print("     - %s｜%s｜%s｜下次 %s"
@@ -3973,6 +5196,12 @@ def main() -> int:
             _mark = {"ok": "✓", "missing": "✗", "bad_shape": "✗", "pending": "⋯", "skip": "—"}.get(_st, "?")
             _tail = ("缺：" + "；".join(_r.get("missing") or [])) if _st == "bad_shape" else (
                 (_r.get("why") or "") if _st == "skip" else "")
+            # 补交旁证（只报不判，2026-11-19 Lead 批）：晚于当轮出片时点 ⇒ 显式标出来；
+            # 跨日 = 「补交」，当日 = 「晚于 05:00 落盘」（措辞不同、判决相同）。
+            if _r.get("late"):
+                _mk = (("补交 %s" % _r.get("mtime")) if _r.get("late_kind") == "backfill"
+                       else ("晚于 %02d:00 落盘 %s" % (STAFF_DUE_HOUR, _r.get("mtime"))))
+                _tail = (_tail + "；" if _tail else "") + "（%s）" % _mk
             print("     %s %s %s｜`%s`%s"
                   % (_mark, _r.get("date"), _r.get("round"), _r.get("path"),
                      ("｜" + _tail) if _tail else ""))
@@ -4012,6 +5241,15 @@ def main() -> int:
                 _sum += "；另有 %d 个任务窗口内**无到期槽位**（不适用「从未运行」）" % len(_na_rows)
             print("  ⑫ 槽位新鲜度（近 %s 天，起判 %s，容差 ±%d 分）：%s"
                   % (_sf.get("days"), _sf.get("since"), SLOT_TOLERANCE_MIN, _sum))
+            # 🆕 2026-11-20（夜链任务 B，Lead 批方案 2）：**人读脚注** —— 每个 phase 最近一轮台账的
+            #    「关键 / 可选」拆分。动机：可选步红也判 FAIL（刻意，不许放宽），但只看 `FAIL` 会
+            #    读成"关键步挂了"（11-20 derive = FAIL + failed=['0'] + failed_critical=[]）。
+            #    ⚠️ 纯展示：不参与任何判据、不改任何 thresholds（判据本体见 `ledger_verdict_brief`）。
+            _lb = mech_latest_brief()
+            if _lb:
+                print("     机械台账最近一轮（人读口径，判据不看此行）："
+                      + "；".join("%s **%s** @%s" % (ph, br, st.strftime("%m-%d %H:%M"))
+                                 for ph, st, br in _lb))
             _eng = _sf.get("engine") or {}
             if _eng:
                 _eng_at = _ms_to_dt(_eng.get("startedAt"))
@@ -4065,8 +5303,14 @@ def main() -> int:
                           % (_fl, SLOT_INFLIGHT_GRACE_MIN))
             for _n in (_sf.get("notes") or []):
                 print("     · " + _n)
+        _tr = info.get("tasks_reload") or {}
+        if _tr:
+            print("  ㉛ 任务定义 ↔ 引擎内存：%s %s"
+                  % ("✓" if _tr.get("ok") else "✗", _tr.get("summary") or "—"))
         print("判读：%s%s" % ("PASS" if not fails else "FAIL",
                             "" if not fails else "（%d 项，见下）" % len(fails)))
+        for _w in warns:
+            print("  ⚠ " + _w)
         for f in fails:
             print("  ✗ " + f)
         if fails:

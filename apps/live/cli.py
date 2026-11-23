@@ -1660,7 +1660,7 @@ def cmd_doctor(opts: dict, as_json: bool) -> int:
         import duckdb as _dd
         xdir = config.FACT_ROOT / "xdxr"
         files = sorted(xdir.glob("*.parquet"))
-        add("除权事件表 parquet_v2/xdxr", bool(files),
+        add("除权事件表 fact/xdxr（旧名 parquet_v2/xdxr）", bool(files),
             f"{len(files)} 个年文件：{[f.name for f in files[-3:]]}")
         if files:
             mx = _dd.connect().execute(

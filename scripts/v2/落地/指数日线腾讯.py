@@ -50,7 +50,10 @@ ROOT = Path(r"E:\A-data")
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))     # scripts\v2
+sys.path.insert(0, str(Path(__file__).resolve().parent))            # 同目录（`_写后核对`）
 from lakedb import LAKES, lake_attach, notify_backup                              # noqa: E402
+from _写后核对 import (WriteVerifyError, commit_verified, parquet_replace_verified,   # noqa: E402
+                       replace_verified, write_verified)
 from 交易日历 import load_calendar_or_exit               # noqa: E402
 try:                                                     # 原始层（P0-1，2026-10-18）
     from 原始层 import write as _RAW_WRITE, DOMAINS as _RAW_DOMAINS
@@ -306,6 +309,12 @@ def write_year(rows):
         df.sort_values(["ts_code", "trade_date"]).to_parquet(
             str(out) + ".tmp", index=False, compression="snappy")
         os.replace(str(out) + ".tmp", out)
+        # 🔴 写后读回（DEF-20261110-92 E-022）：`os.replace` 成功 ≠ parquet 里真有这么多行。
+        #    期望口径 = 上面 merge 后的 `len(df)`（旧年文件 ∪ 本次，按 ts_code+trade_date 去重
+        #    keep=last）；只读 footer（`num_rows`），不把年文件读进内存。不符即抛 ⇒ rc≠0。
+        n_back = parquet_replace_verified(
+            out, expect=len(df), columns=COLS, label=f"指数日线事实层 {out.name}")
+        log(f"  事实层 {out.name}: 写后读回 {n_back:,} 行（= 期望）")
 
 
 def ensure_db(con):
@@ -345,6 +354,26 @@ def refresh_universe(con):
         GROUP BY i.tx, i.ts, i.nm, i.mkt""")
 
 
+def _idx_day_arrow(rows):
+    r"""`rows`（按 `idx_day` 建表列序的位置元组）→ Arrow 表（注册给 `INSERT … SELECT`）。
+
+    单独抽出来是为了**可验证性**：`load_days` 既要用它注册临时表，也要用它的行数当
+    "应当写进库的期望"（`replace_verified(expect=…)`）；两者必须是同一个来源，
+    否则"期望"又会退化成入参自证（正是 DEF-20261110-92 的病根）。
+    """
+    import pyarrow as pa                                        # noqa: PLC0415
+    return pa.table({
+        "ts_code": pa.array([r[0] for r in rows], pa.string()),
+        "trade_date": pa.array([r[1] for r in rows], pa.date32()),
+        "open": pa.array([r[2] for r in rows], pa.float64()),
+        "high": pa.array([r[3] for r in rows], pa.float64()),
+        "low": pa.array([r[4] for r in rows], pa.float64()),
+        "close": pa.array([r[5] for r in rows], pa.float64()),
+        "vol": pa.array([r[6] for r in rows], pa.int64()),
+        "amount": pa.array([r[7] for r in rows], pa.float64()),
+    })
+
+
 def _insert_idx_day(con, rows) -> None:
     r"""把 `rows` 批量写进 `idx_day`（**不用 `executemany`**）。
 
@@ -361,18 +390,7 @@ def _insert_idx_day(con, rows) -> None:
     """
     if not rows:
         return
-    import pyarrow as pa                                        # noqa: PLC0415
-    tbl = pa.table({
-        "ts_code": pa.array([r[0] for r in rows], pa.string()),
-        "trade_date": pa.array([r[1] for r in rows], pa.date32()),
-        "open": pa.array([r[2] for r in rows], pa.float64()),
-        "high": pa.array([r[3] for r in rows], pa.float64()),
-        "low": pa.array([r[4] for r in rows], pa.float64()),
-        "close": pa.array([r[5] for r in rows], pa.float64()),
-        "vol": pa.array([r[6] for r in rows], pa.int64()),
-        "amount": pa.array([r[7] for r in rows], pa.float64()),
-    })
-    con.register("_idx_day_batch", tbl)
+    con.register("_idx_day_batch", _idx_day_arrow(rows))
     try:
         con.execute("INSERT INTO idx_day SELECT * FROM _idx_day_batch")
     finally:
@@ -380,7 +398,17 @@ def _insert_idx_day(con, rows) -> None:
 
 
 def load_days(con, days, rows_by_date, force=False):
-    """入库 + import_log 记账(同事务,断电零残账);返回 (落库日数, sanity违例行)"""
+    """入库 + import_log 记账(同事务,断电零残账);返回 (落库日数, sanity违例行)
+
+    🔴 写后读回（DEF-20261110-92 E-027）：
+      · `idx_day` 走 `replace_verified`（DELETE 后读回必须 0、INSERT 后读回必须
+        = **本次取数行数 `len(rows)`**）——`force` 且 `rows=[]` 时 `expect=0`，
+        正好覆盖"清空某日"这条路；旧写法先 DELETE 再按 `len(rows)` 记账，**从不读回**。
+        ⚠️ `expect` 取 `len(rows)` 而**不是** Arrow 表的 `num_rows`：两者刻意不同源，
+        这样"构表时静默丢行"（`_idx_day_arrow` 少映射一行）也会被判红。
+      · `import_log.rows` 一律写**回读值**（不是入参 `len(rows)`）：账本是下游判"缺哪一天/
+        这天几行"的唯一依据，入参自证等于没核。
+    """
     bad = 0
     n_days = 0
     now = datetime.now()
@@ -390,14 +418,25 @@ def load_days(con, days, rows_by_date, force=False):
             continue
         bad += sanity_bad(rows)
         dd = date(int(d[:4]), int(d[4:6]), int(d[6:]))
+        tbl = _idx_day_arrow(rows) if rows else None
+        n_expect = len(rows)
         con.execute("BEGIN TRANSACTION")
         try:
-            con.execute("DELETE FROM idx_day WHERE trade_date = ?", [dd])
             if rows:
-                _insert_idx_day(con, rows)
+                con.register("_idx_day_batch", tbl)
+            try:
+                n_back = replace_verified(
+                    con, "idx_day", where="trade_date = ?", where_params=[dd],
+                    insert_sql="INSERT INTO idx_day SELECT * FROM _idx_day_batch" if rows else None,
+                    expect=n_expect, label=f"指数日线 idx_day {d}")
+            finally:
+                if rows:
+                    con.unregister("_idx_day_batch")
             con.execute("DELETE FROM import_log WHERE freq='day' AND trade_date = ?", [dd])
-            con.execute("INSERT INTO import_log VALUES ('day', ?, ?, ?)",
-                        [dd, len(rows), now])
+            write_verified(con, "INSERT INTO import_log VALUES ('day', ?, ?, ?)",
+                           table="import_log", where="freq='day' AND trade_date = ?",
+                           where_params=[dd], expect=1, params=[dd, n_back, now],
+                           label=f"指数日线 import_log {d}")
             con.execute("COMMIT")
         except Exception:
             con.execute("ROLLBACK")
@@ -481,9 +520,17 @@ def run_backfill(args):
     con.execute("BEGIN TRANSACTION")
     try:
         _insert_idx_day(con, all_rows)
+        # 🔴 写后读回（DEF-20261110-92 E-027）：回补是"一次批写 + 一年账本"，
+        #    最怕批量 INSERT 静默少写而账本照记。`expect` = 内存里准备写的总行数
+        #    （进入本段时 idx_day 必为空：上面已挡掉"库非空且没 --force"）。
+        n_db = commit_verified(con, "idx_day", expect=len(all_rows),
+                               label="指数日线回补 idx_day")
         now = datetime.now()
-        _log_rows = [(date(int(d[:4]), int(d[4:6]), int(d[6:])),
-                      len(rows_by_date[d]), now) for d in days]
+        # 账本 rows 一律取**回读值**（`SELECT count(*) … GROUP BY trade_date`），不用入参
+        _want = {r[0]: int(r[1]) for r in con.execute(
+            "SELECT trade_date, count(*) FROM idx_day GROUP BY trade_date").fetchall()}
+        _log_rows = [((dd := date(int(d[:4]), int(d[4:6]), int(d[6:]))), _want[dd], now)
+                     for d in days]
         if _log_rows:
             import pyarrow as _pa
             con.register("_idx_log_batch", _pa.table({
@@ -497,13 +544,23 @@ def run_backfill(args):
                             "FROM _idx_log_batch")
             finally:
                 con.unregister("_idx_log_batch")
+        # 账本 ↔ 数据逐日对账（提交前）：`import_log.rows` 必须**逐个交易日**等于
+        # `idx_day` 里真实行数。这是"账本会不会骗人"的唯一判据 —— 少写一行这里就红。
+        _got = {r[0]: int(r[1]) for r in con.execute(
+            "SELECT trade_date, rows FROM import_log WHERE freq='day'").fetchall()}
+        _diff = {k: (_got.get(k), _want.get(k))
+                 for k in set(_got) | set(_want) if _got.get(k) != _want.get(k)}
+        if _diff:
+            raise WriteVerifyError(
+                "指数日线回补 import_log 写后核对不符（账本 rows ≠ idx_day 真实行数）："
+                f"{len(_diff)} 日不一致，前 3 例 {list(_diff.items())[:3]}")
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")
         raise
     refresh_universe(con)
     total_bad = sum(s[5] for s in stat)
-    log(f"回补完成:{len(stat)} 只 / {len(all_rows):,} 行 / {len(days):,} 个交易日 / "
+    log(f"回补完成:{len(stat)} 只 / {n_db:,} 行（写后读回）/ {len(days):,} 个交易日 / "
         f"sanity 违例 {total_bad}(2015 前源毛刺)/ 耗时 {time.time()-t0:.0f}s")
     jemit({"event": "backfill", "indexes": len(stat), "rows": len(all_rows),
            "days": len(days), "sanity_bad": total_bad,

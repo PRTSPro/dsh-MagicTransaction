@@ -105,6 +105,20 @@ CMD = "加密维持保证金档位"
 REPO = Path(__file__).resolve().parents[3]                              # E:\A-data
 OUT_DEFAULT = REPO / "报告" / "元数据" / "crypto" / "mmr_tiers.json"
 CACHE_DEFAULT = REPO / "_state" / "mmr_tiers"
+#: TTL 内二次跑的耗时上限（秒）。超了就判红：命中缓存还慢说明 TTL 没生效，
+#: 而"每天重新拉 200 只 × ~1.5s"会把这步按死在步超时里（2026-11-19 b0d 实测 300.3s）。
+CACHE_HIT_BUDGET_S = 30.0
+
+
+def cache_hit_too_slow(fetched: int, hits: int, elapsed_s: float,
+                       budget_s: float = CACHE_HIT_BUDGET_S) -> bool:
+    """本轮算不算「TTL 内二次跑却超时」——纯函数，`--self-test` 直接驱动。
+
+    只有**一次真取数都没做**（`fetched == 0`）、且确有缓存命中（`hits > 0`）才算；
+    首轮（fetched > 0）本来就慢，不归这条管。
+    """
+    return fetched == 0 and hits > 0 and elapsed_s > budget_s
+
 
 OKX = "https://www.okx.com"
 BINANCE = "https://fapi.binance.com"
@@ -768,6 +782,19 @@ def main(argv: list) -> int:
                "n_structural": len(res["structural"]), "out": str(out),
                "cache_hits": cache.hits, "fetched": cache.fetched, "elapsed_s": round(dt, 1)}
 
+    # 🔴 判据（DEF-20261118-14）：**TTL 内二次跑必须快** —— 否则每天白付一次"首轮 200 只 × ~1.5s"。
+    #    2026-11-19 b0d 首跑 300.3s 被步超时（当时 180s）砍掉，就是因为首轮成本按天重复付。
+    #    口径：本轮 **一次真取数都没做**（`fetched == 0` 且 `hits > 0`）才算"TTL 内二次跑"；
+    #    此时耗时仍超 `CACHE_HIT_BUDGET_S` ⇒ 判红（rc=1），且**干跑也照样判**（不然发现不了）。
+    if cache_hit_too_slow(cache.fetched, cache.hits, dt):
+        print(f"❌ TTL 内二次跑仍用了 {dt:.1f}s（> {CACHE_HIT_BUDGET_S:.0f}s）："
+              f"缓存命中 {cache.hits} 次、真取数 {cache.fetched} 次 —— "
+              f"命中缓存却还这么慢，说明 TTL/缓存形同虚设（要么 --refresh、要么缓存没被用上）")
+        if a.json:
+            emit_json(False, summary, code="cache_hit_too_slow",
+                      msg=f"TTL 内二次跑 {dt:.1f}s > {CACHE_HIT_BUDGET_S:.0f}s")
+        return 1
+
     if a.dry_run:
         print("（--dry-run：不写盘）")
         if a.json:
@@ -831,6 +858,13 @@ def self_test() -> int:
     ck("① 1MBABYDOGEUSDT→BABYDOGE-USDT", sym_to_family("1MBABYDOGEUSDT", idx) == "BABYDOGE-USDT")
     ck("① 未知符号→None", sym_to_family("FOOUSDT", idx) is None)
     ck("① 非 USDT→None", sym_to_family("BTCUSDC", idx) is None)
+
+    # ⑨ TTL 内二次跑判据（DEF-20261118-14）：命中缓存却慢 ⇒ 必须判红
+    ck("⑨ 首轮慢（有真取数）不算红", cache_hit_too_slow(fetched=200, hits=0, elapsed_s=300.0) is False)
+    ck("⑨ TTL 命中且 <30s ⇒ 不算红", cache_hit_too_slow(fetched=0, hits=200, elapsed_s=12.0) is False)
+    ck("⑨ TTL 命中但 45s>30s ⇒ 判红", cache_hit_too_slow(fetched=0, hits=200, elapsed_s=45.0) is True)
+    ck("⑨ 没有任何缓存命中（也没取数）不算红",
+       cache_hit_too_slow(fetched=0, hits=0, elapsed_s=99.0) is False)
 
     # ② 档位换算：notional = maxSz × ctVal × ctMult × px；末档补到 1e12
     rows = [{"tier": "1", "maxSz": "1000", "mmr": "0.004"},

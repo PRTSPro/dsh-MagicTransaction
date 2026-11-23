@@ -49,6 +49,7 @@ sys.path.insert(0, r"E:\A-data\scripts\v2")
 sys.path.insert(0, r"E:\A-data\scripts\v2\质检")
 
 from 因子统计 import _spearman, newey_west          # noqa: E402  （同一 oracle 的统计量，单一来源）
+from 宽度 import ljust as _wljust, rjust as _wrjust  # noqa: E402  中文列按显示宽度补位（DEF-20261110-78）
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -408,7 +409,8 @@ def run_panel(start: str, end: str, as_json: bool = False) -> int:
               f"{bt['breadth_ratio']:.1f}  新高/新低 {bt['nh']}/{bt['nl']}  "
               f"MA20/50/200 上方占比 {bt['pct_above_ma20']:.0%}/{bt['pct_above_ma50']:.0%}/"
               f"{bt['pct_above_ma200']:.0%}  状态 {bt['state']}")
-    print(f"  {'因子(持有)':<12}{'全样本IC':>10}{'依赖度':>8}{'符号翻转':>9}   分状态 IC（NW-t，天数）")
+    print(f"  {_wljust('因子(持有)', 12)}{_wrjust('全样本IC', 10)}"
+          f"{_wrjust('依赖度', 8)}{_wrjust('符号翻转', 9)}   分状态 IC（NW-t，天数）")
     for key, v in out["factors"].items():
         parts = []
         for st, gv in v["groups"].items():
@@ -416,8 +418,10 @@ def run_panel(start: str, end: str, as_json: bool = False) -> int:
                 parts.append(f"{st}=样本不足({gv['n_days']})")
             else:
                 parts.append(f"{st}={gv['mean_ic']:+.4f}(t{gv['t']:+.1f},n{gv['n_days']})")
-        print(f"  {key:<12}{(v['mean_ic_all'] or 0):>10.4f}"
-              f"{(v['regime_dependence'] or 0):>8.2f}{str(v['sign_flip']):>9}   " + " ".join(parts))
+        mean_all = v["mean_ic_all"] or 0
+        dep = v["regime_dependence"] or 0
+        print(f"  {_wljust(key, 12)}{_wrjust(f'{mean_all:.4f}', 10)}"
+              f"{_wrjust(f'{dep:.2f}', 8)}{_wrjust(str(v['sign_flip']), 9)}   " + " ".join(parts))
     return 0
 
 

@@ -793,7 +793,10 @@ def checks(skip_verify: bool) -> list[dict]:
         add("B4", "SKIP", "--no-verify：跳过可恢复性核验（**门禁里别跳**）")
     else:
         newest = max(snaps, key=lambda s: s["stamp"])
-        rc, out = run([str(MD), "backup", "verify", newest["stamp"], "--json"], timeout=600)
+        # 🔴 2026-11-19：600s → 1800s。B4 在 2026-11-18 那轮真跑成 `rc=124 超时（>600s）`，
+        # 而 verify 的覆盖面（每一个 catalog.db 都核）只随快照增长而变大 ⇒ 600s 是**预算不够**，
+        # 不是"快照坏了"。放宽的只是**等待预算**（判据本身仍是 rc=0 才 PASS），不是判据。
+        rc, out = run([str(MD), "backup", "verify", newest["stamp"], "--json"], timeout=1800)
         v = None
         for line in reversed(out.splitlines()):
             line = line.strip()

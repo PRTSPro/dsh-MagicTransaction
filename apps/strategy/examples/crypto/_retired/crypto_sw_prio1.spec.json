@@ -1,0 +1,147 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_sw_prio1",
+    "status": "retired",
+    "date": "2026-10-22",
+    "code_sha256": "af3b3f40af155b5bbf494145df8f0f9980580b40c4dc00c0aff461a6e67d35b8",
+    "note": "日线趋势跟踪族的「空头独立信号窗口 + 空头优先」变体（父骨架 = crypto_trend_daily），来源 = 2026-10-22 空头独立窗口实验（`工作区\\加密多空_20261022\\crypto_trend_daily_sw.py`，11 个 run）。缺省 short_windows 为空时逐位复现父骨架基线 [2026-11-22 策略 review 归档] 原 status=registered ⇒ retired；详见 `crypto_sw_prio1.ARCHIVE.md`"
+  },
+  "logic": "父骨架的多窗口投票对多空用同一组窗口（15~35 日），但加密的空头与多头节奏不同：下跌更快、反弹更急。本变体给空头一套更短的独立窗口（默认 5/10/15 日），并让空头判据优先于多头（同一标的既满足多头又满足空头时取空头），把空头腿变成更快的危机腿。超额来自「下跌段的响应速度」，不是更强 alpha：实测两窗口三项（夏普/MDD/收益）首次全过线，但代价是总收益腰斩（+395.58%→+191.62%）、换手 +46%、alpha 大幅下降 ⇒ 本质是「用收益换合规」。失效环境：牛市样本（最大失效条件，短窗空头会在反弹里被反复止损）、以及震荡市双边被磨。",
+  "entry": [
+    "选池：与父骨架相同——`reb_phase = datediff('day', DATE '2019-09-08', CAST(time AS DATE)) % 30`，`reb_phase=0` 时按 `liq_rk`（20 日均额排名）取前 `top_n`，其余日子 `in_pool` 沿用最近一次重排",
+    "参与排名门槛：`age_bars >= min_age_bars`（默认 90）且 `amt20 > 0`",
+    "多头打分：`score_long = Σ sign(m_L) / n`，`m<L> = close/lag(close,L)-1`，L ∈ `windows`（默认 `15,20,25,30,35`）",
+    "🔴 空头独立打分：`score_short = Σ sign(s_L) / n_short`，`s<L>` 用 `short_windows`（默认 `5,10,15`）——空头用更短的动量窗，反应更快",
+    "方向裁决：`short_priority=1` ⇒ `dir = CASE WHEN score_short < 0 THEN -1 WHEN score_long > 0 THEN 1 ELSE 0 END`（空头优先）；`short_priority=0` ⇒ 多头优先 `CASE WHEN score_long > 0 THEN 1 WHEN score_short < 0 THEN -1 ELSE 0 END`",
+    "权重所用分数：`sc_used = CASE WHEN dir=1 THEN score_long WHEN dir=-1 THEN score_short END`（谁决定方向就用谁的分辨率）",
+    "BTC 市场闸门：`gf = (score>0 且 bull=FALSE ⇒ gate_cut 否则 1.0) × 长/空性缩放`，`bull` 仍是 BTC 对 `gate_ma`（默认 100）的均线判定；`short_scale`/`long_scale` 为 1.0 时占位符直接替换为 `1.0`（零开销），否则按 `dir` 施加",
+    "输出：`signal = dir`（+1/0/−1），`frac = least(w * gf / denom_expr / lev, 1.0)`，`denom = Σ|sc_used| FILTER (WHERE in_pool=1 AND dir<>0)` ⇒ 总敞口仍由波动率目标 `scale` 决定、不因分方向而放大",
+    "标的集：`universe: [\"crypto:ALL\"]` 减 `exclude_symbols`（默认 `[\"JUPUSDT\"]`）"
+  ],
+  "exit": [
+    "唯一出场机制 = 方向翻转：`dir` 变号 ⇒ `signal` 由 ±1 变 ∓1；`dir` 归 0 或跌出池（`in_pool=0`）⇒ `signal=0` 清仓",
+    "`manage()` 返回 None ⇒ 无个股止损、无止盈、无时间止损（与父骨架一致；个股止损实测无益或有害）",
+    "空头腿的被动出场：短窗（5/10/15）翻正 ⇒ `score_short >= 0` ⇒ 空头方向消失；若此时多头条件成立则直接反手做多（一套代码里完成先平后开）",
+    "池变更（30 日重排）⇒ 跌出前 `top_n` 的标的下一次信号即为 0",
+    "日频再平衡：每日重算目标 `frac`，引擎按目标与现有持仓差换仓"
+  ],
+  "params": {
+    "top_n": {
+      "type": "int",
+      "default": 20,
+      "desc": "池内标的数（每 30 日按 20 日均额取前 N）。与父骨架一致的定档值；调小集中度上升、调大摊薄 alpha"
+    },
+    "min_age_bars": {
+      "type": "int",
+      "default": 90,
+      "desc": "入选池的最小上市年龄（日线根数）。调低引入新币（插针/数据质量差）、调高错过新趋势品种"
+    },
+    "windows": {
+      "type": "str",
+      "default": "15,20,25,30,35",
+      "desc": "多头动量窗口列表（逗号分隔）。与父骨架一致；注意它只决定多头方向与多头侧权重分辨率，空头另用 `short_windows`"
+    },
+    "vol_target": {
+      "type": "float",
+      "default": 0.3,
+      "desc": "年化波动率目标（30%）。敞口缩放旋钮：调高提收益提回撤、调低压波动；它是等比缩放，对夏普与 MDD 的相对优劣不构成改进"
+    },
+    "vol_win": {
+      "type": "int",
+      "default": 30,
+      "desc": "波动率估计窗口（日数）。越短反应越快（换手高）、越长越平滑但滞后"
+    },
+    "vol_cap": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "缩放上限（最多放大到 3 倍设计仓位），防低波动期仓位失控"
+    },
+    "gate_ma": {
+      "type": "int",
+      "default": 100,
+      "desc": "BTC 市场闸门均线长度（日线，100 是实测优于 200 的定档值）"
+    },
+    "gate_cut": {
+      "type": "float",
+      "default": 0.5,
+      "desc": "BTC 在均线下方时多头权重缩放系数（0.5 = 减半；0.0 = 信号型清零，引擎口径与仓位型不同别混用）"
+    },
+    "short_windows": {
+      "type": "str",
+      "default": "5,10,15",
+      "desc": "空头独立动量窗口列表（逗号分隔的日线根数）。0.22 实验实测：5/10/15 + 空头优先是唯一让两窗口三项全过的组合（W1 夏普 1.3531/MDD −19.78%，W2 1.0970/−19.78%）；20/30/40 与 40/50/60 都更差（后者 MDD −50.37%）；留空 ⇒ 逐位复现父骨架基线"
+    },
+    "short_priority": {
+      "type": "int",
+      "default": 1,
+      "desc": "方向裁决优先级：1 = 空头优先（本文件缺省，两窗口全过的档位）/ 0 = 多头优先（= 父骨架基线口径）。它只改「同时满足两侧时听谁的」，不改打分本身；改 0 会退回到基线读数"
+    },
+    "short_scale": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "空头权重缩放系数（只在 dir<0 时乘到 `gf` 上）。1.0 = 不缩放（定档值）；调小等于给空头腿降仓，会同时压低收益与回撤"
+    },
+    "long_scale": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "多头权重缩放系数（只在 dir>0 时乘到 `gf` 上）。1.0 = 不缩放（定档值）；调小等于给多头腿降仓"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "杠杆倍数（引擎按 `frac × leverage` 折算真实仓位；加密永续取正整数）。研究期一率 1x"
+    },
+    "bars_warmup_bars": {
+      "type": "int",
+      "default": 260,
+      "desc": "K 线预热根数（日线 ⇒ 260 日 ≈ 一年）。⚠️ 优先级：调用侧 > CONFIG 顶层 > params（`sources.py:1050-1058`），CONFIG 写 0/空视为未声明 ⇒ `--params '{\"bars_warmup_bars\": 400}'` 可覆盖；必须 ≥ 最长动量窗 + `vol_win`，否则早期窗口不足会出现空权重"
+    },
+    "exclude_symbols": {
+      "type": "list",
+      "default": [
+        "JUPUSDT"
+      ],
+      "desc": "从池中剔除的标的（`sources.py:1079-1082`，同优先级：调用侧 > CONFIG 顶层 > params）。JUPUSDT 因数据/资金费覆盖问题剔除；把它清空会让该标的重回候选，且若整池被清空会 BadArgs 报红"
+    },
+    "frac_mode": {
+      "type": "str",
+      "default": "runsum",
+      "desc": "仓位分母口径：`runsum`（缺省，按剩余现金逐步分配）/ `amplified`（按上一期总敞口反向放大）/ `one`（无现金约束）。三者是敞口缩放的不同近似，实测敞口差 1.56 倍而夏普差 0.0004"
+    },
+    "lev": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "杠杆倍数（作用在 `frac` 分母上，与 `leverage` 同时存在是历史遗留：`lev` 进 SQL 分母、`leverage` 走引擎折算）。两者都 1.0 时口径一致；改其中一个都会改实际敞口，务必成对改"
+    },
+    "size_fraction": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "兜底单笔仓位（仅当策略没有 `frac`/`weight` 列时引擎才用；本策略输出 `frac` ⇒ 实际不生效），保留以与管线契约一致"
+    },
+    "max_positions": {
+      "type": "int",
+      "default": 50,
+      "desc": "最大并发持仓数（pipeline 读 params、CLI `--max-positions` 覆盖）。必须 ≥ `top_n`，否则池内标的被截断、分母与实际持仓不一致"
+    }
+  },
+  "data": [
+    "行情：`bars: \"crypto:1d\"`（`ducklake_crypto_v2.kline` 日线，UTC naive）；`REQUIRES: {fields: [], warmup_bars: 210}`，另由 `bars_warmup_bars`（默认 260）决定装载预热",
+    "标的集：`universe: [\"crypto:ALL\"]` 减 `exclude_symbols`（默认 JUPUSDT）",
+    "资金费：`funding: \"live\"` 真实资金费入账（空头腿可收）",
+    "窗口：`period: [\"20190912\", \"20261015\"]`；选池相位锚点 `DATE '2019-09-08'` 写死在 SQL",
+    "研究正本：`工作区\\加密多空_20261022\\`（变体文件 `crypto_trend_daily_sw.py`、报告 `空头独立窗口报告_20261022.md`、11 个 run）—— 本文件是该实验的定档产物"
+  ],
+  "risk": {
+    "止损": "无个股止损/止盈/时间止损（`manage()` 返回 None）；保护来自 BTC 均线闸门与波动率目标",
+    "杠杆": "`leverage=1.0` 与 `lev=1.0`（两处成对，历史遗留双键）；加密永续取正整数",
+    "资金费": "`funding: \"live\"` 按真实资金费入账",
+    "回撤": "缺省档（5/10/15 + 空头优先）W1 夏普 1.3531 / MDD −19.78% / 收益 +63.94%；W2 1.0970 / −19.78% / +43.32%（两窗口三项全过）；基线口径 W1 1.5697/−22.64%"
+  },
+  "monitor": {
+    "预期持有": "无固定持有期：多头跟 15~35 日动量、空头跟 5~15 日短动量 ⇒ 空头腿换手明显更快",
+    "预期成交": "换手比父骨架高约 46%（短窗空头 + 方向互换增多）；收益 +395.58%→+191.62%（同窗口对照）",
+    "关键告警": "① `short_windows` 被置空 ⇒ 静默退回父骨架基线（不是故障，但读数全变）；② `short_priority` 被改 0 ⇒ 回到多头优先口径；③ 牛市样本为空 ⇒ 短窗空头在强上行里会被反复止损，这是最大失效条件；④ 是否变相降敞口未归因（未做逐方向敞口分解）"
+  },
+  "notes": "来源 = 2026-10-22「空头独立信号窗口」实验（11 run）。缺省（short_windows=5,10,15、short_priority=1）实测：W1 2024-02-01~2026-10-18 夏普 1.3531 / MDD −19.78% / 收益 +63.94%；W2 2025-01-01~2026-10-15 夏普 1.0970 / MDD −19.78% / +43.32% ⇒ 历史上第一次两窗口三项全过。代价：总收益腰斩（+395.58%→+191.62%）、换手 +46%、alpha 大幅下降 ⇒ 「用收益换合规」。未验证：空头优先是否变相降敞口（未做逐方向归因）、牛市样本为空、短窗未扫完整曲线。⚠️ 本文件头注与 crypto_trend_daily.py 逐字相同（未说明自身差异），阅读时以 CONFIG.params 与 SQL 为准。"
+}

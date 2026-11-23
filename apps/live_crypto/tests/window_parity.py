@@ -45,7 +45,7 @@ BAR = 300_000
 #: 策略 `amt60b` 需要 60 个 4h 桶 ⇒ 前 2880 根整段是预热，不可比
 WARM = 60 * 48
 #: 生产策略文件（与 `magic.DEFAULT_*` 同源口径：显式写死，避免依赖环境变量）
-MAGIC_REL = "apps/strategy/examples/crypto/crypto_magic_r1_b.py"
+MAGIC_REL = "apps/strategy/examples/crypto/magic/crypto_magic_r1_b.py"
 
 
 def _magic_path() -> Path:

@@ -99,6 +99,11 @@ ALLOW_ROOTS = {
     #   「注册表同构判据」当成"未登记副本"判红（见 `backup.rs::EXCLUDE_PREFIXES` 同族注释）。
     #   预计 2026-11-28 删除，届时把本行一并摘掉。
     "_old_ducklake_crypto_20261028",
+    # —— 回测索引磁盘缓存（2026-11-18 登记，dev 轮发现 R3 未登记）——
+    #   来源 = `apps\strategy\runs_lifecycle.py:163` 的 `<仓根>/_cache/runs_index.json`（增量索引缓存），
+    #   `_cache\mat\` 是它物化的中间件。**可删可重建**：删掉只会让下次 `strategy runs` 慢一点，
+    #   回测产物/台账不受影响 ⇒ 属"合法但可弃"的缓存，不是临时垃圾。
+    "_cache",
 }
 
 

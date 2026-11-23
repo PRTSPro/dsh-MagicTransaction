@@ -844,7 +844,7 @@ def _idle_point_ms(grid_hours, bar_ms: int) -> tuple[int, str]:
     🔴 **2026-11-10 口径更正**（原实现写成"1 点 = 1 根执行 bar"，把 4h 栅格策略永久打成红）。
     证据（两处独立、可复核）：
 
-    1. 策略文件 `apps\\strategy\\examples\\crypto\\crypto_magic_r5e.py` §⑤ 原文：
+    1. 策略文件 `apps\\strategy\\examples\\crypto\\magic\\crypto_magic_r5e.py` §⑤ 原文：
        「**信号栅格 = 4h**：`crypto:15m` bar 精确重采样成 4h（`b4`，OHLCV 逐位相同），
        信号时间戳对齐到 4h 桶末；`bars="crypto:15m"` 只是**执行/盯市栅格**（强平在 15m 极值上判）」；
        `CONFIG.params.grid_hours = 4`。

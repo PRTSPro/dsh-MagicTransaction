@@ -1,0 +1,134 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_boll_ub_4h_v2",
+    "status": "registered",
+    "date": "2026-10-26",
+    "code_sha256": "39f1a586006834e18c906d29b063db3d238e67720fbd6c48cd9f9a32dc067e5f",
+    "note": "4h 布林上轨突破 v2（2026-10-26 定稿）：由同目录 v1 当日优化而来 —— 出场换成『回 MA20 + 追踪 + 时间上限』三重、加池宽度闸与量能过滤；v1 保留在族根作对照，二者 hold_bars 语义相反"
+  },
+  "logic": "同样是 4h 上轨突破追动量，但把出场从『固定时间窗』改成『结构走坏才走（收盘回到 MA20 之下）』—— 这一步才是 alpha 来源：赢的时候让利润跑到趋势结束，输的时候只亏到结构破坏。另加两道环境闸：池宽度（多数标的同步站上自身 MA50 才接）滤掉孤立假突破，量能（成交额放大到近期均量的 volx 倍）确认真有资金接盘。超额来自突破后的惯性延续；失效环境是宽幅震荡（反复假突破被 MA20 出场连续小幅止损）。",
+  "entry": [
+    "`trig = 1`：`(MA_band_w + band_k·SD_band_w) / close ≤ ratio_thr`（默认 band_w=20、band_k=2.0、ratio_thr=0.95 ⇒ 收盘高出上轨约 5.3%）",
+    "边沿触发：`lag(trig) = 0` —— 只接新出现的第一根，连续多根贴在上轨外不重复接",
+    "池宽度闸：`br_thr > 0`（默认 0.2）时要求 `breadth ≥ br_thr`；breadth = 同一根 bar 上『close > 自身 MA50』的标的占比（按 time 分区统计，不跨标的）",
+    "量能过滤：`volx > 0`（默认 3.0）时要求 `amount ≥ volx × 过去 vol_lb(60) 根 amount 均值`；预热不足（均值为 NULL）时放行，不 fail-closed",
+    "`time ≥ trade_start`（默认 2024-02-01）；`bars_warmup_bars`(60) 控制 bars 预热根数"
+  ],
+  "exit": [
+    "① `exit_ma20=1`（默认开）且 `close < MA_band_w` ⇒ 平（结构走坏；这是本策略的主要出场，也是 alpha 所在）",
+    "② `exit_trail=1` 且 `close ≤ 近 trail_n(30) 根最高收盘 ×(1 − trail 0.08)` ⇒ 平（追踪止盈；默认关 —— 实测有害）",
+    "③ `exit_hold=1` 且自进场那根起 ≥ `hold_bars`(4) 根 ⇒ 平（时间上限；v2 的 hold **不被**新触发刷新，与 v1 相反）",
+    "④ `sl > 0` 且 `close ≤ entry_px ×(1 − sl)` ⇒ 平（默认 sl=0 关闭）",
+    "四条只在『当前 bar 序号 > 进场 bar 序号 + min_hold(1) − 1』之后才生效（min_hold 保证至少持 1 根）",
+    "持仓净额用 last_entry / last_exit 游程判定：signal=1 当且仅当最后一次入场晚于最后一次出场"
+  ],
+  "params": {
+    "band_w": {
+      "type": "int",
+      "default": 20,
+      "desc": "布林通道窗口（4h 根数）；MA/SD 都按它算。改它会同时动上轨位置与 MA_below（出场基准），不是纯入场参数"
+    },
+    "band_k": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "通道宽度（标准差倍数）；越大上轨越高（越难触发），同时出场基准 MA 不变"
+    },
+    "ratio_thr": {
+      "type": "float",
+      "default": 0.95,
+      "desc": "突破阈值：上轨/close 的上限。0.95 = 收盘高出上轨 5.3%；调小=要求冲出更远"
+    },
+    "exit_ma20": {
+      "type": "int",
+      "default": 1,
+      "desc": "是否启用『收盘回 MA_band_w 之下就平』（1=开）。关掉它等于退回固定持有，实测收益大幅下降"
+    },
+    "exit_trail": {
+      "type": "int",
+      "default": 0,
+      "desc": "是否启用追踪止盈（0=关）。默认关：与 MA20 出场叠加时实测更差（提前砍掉仍在走的趋势）"
+    },
+    "trail": {
+      "type": "float",
+      "default": 0.08,
+      "desc": "追踪回撤比例（仅 exit_trail=1 生效）；从近 trail_n 根最高收盘回落 8% 才平"
+    },
+    "trail_n": {
+      "type": "int",
+      "default": 30,
+      "desc": "追踪参照窗口（根数，仅 exit_trail=1 生效）；越大参照点越久远、越晚平"
+    },
+    "exit_hold": {
+      "type": "int",
+      "default": 1,
+      "desc": "是否启用时间上限出场（1=开）。关掉后持仓只能靠 MA20/追踪/止损结束"
+    },
+    "hold_bars": {
+      "type": "int",
+      "default": 4,
+      "desc": "时间上限（自进场那根起的 4h 根数）。⚠️ 与 v1 同名参数语义相反：v2 从进场那根数满就走，不被新触发刷新"
+    },
+    "min_hold": {
+      "type": "int",
+      "default": 1,
+      "desc": "最少持有根数：出场条件要等『当前序号 > 进场序号 + min_hold − 1』才生效；1 = 进场当根不平"
+    },
+    "sl": {
+      "type": "float",
+      "default": 0.0,
+      "desc": "收盘止损比例（0=关；>0 时 close ≤ entry×(1−sl) 平）。⚠️ 这是 SQL 里的收盘价止损、不是引擎止损列 —— 引擎不读 stop_loss（DEF-20261026-20），且盘中跳空/插针不能指望它"
+    },
+    "volx": {
+      "type": "float",
+      "default": 3.0,
+      "desc": "量能过滤倍数：amount ≥ volx × 过去 vol_lb 根均值才接（0=关）"
+    },
+    "vol_lb": {
+      "type": "int",
+      "default": 60,
+      "desc": "量能均值回看根数（仅 volx>0 生效）；60 根 4h ≈ 10 天"
+    },
+    "br_thr": {
+      "type": "float",
+      "default": 0.2,
+      "desc": "池宽度闸门槛：站上自身 MA50 的标的占比下限（0=关）。0.2 意味着至少两成标的同步走强才接突破"
+    },
+    "weight": {
+      "type": "float",
+      "default": 0.1,
+      "desc": "每槽保证金占可用现金比。0.10/0.12/0.15 三档实测 MDD −11.87/−14.09/−17.33%，0.15 起风险调整优势消失"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 2.0,
+      "desc": "交易所杠杆（整数档语义）；名义 = 保证金 × 杠杆"
+    },
+    "trade_start": {
+      "type": "str",
+      "default": "2024-02-01",
+      "desc": "成交起算日（ISO）；此前 bar 只算指标/持仓状态，不产生成交"
+    },
+    "bars_warmup_bars": {
+      "type": "int",
+      "default": 60,
+      "desc": "bars 装载预热根数（要覆盖 MA50/breadth/vol_lb=60 的最大窗口）；调小会让开窗初期指标为 NULL 而漏信号"
+    }
+  },
+  "data": [
+    "crypto.kline（4h，后复权信号 / raw_* 撮合）",
+    "crypto.funding（live：逐标的真实资金费结算）",
+    "breadth（策略内跨标的聚合：每根 bar 上『close > 自身 MA50』的标的占比，同一份 bars 面内算，不读外部文件）"
+  ],
+  "risk": {
+    "止损": "无引擎级止损；sl 默认 0，>0 也只是收盘价止损。真风控 = 回 MA20 出场 + 时间上限",
+    "杠杆": "2x，weight 0.10。⚠️ v2 没有 cap 参数（v1 的 cap 本就未接线，v2 直接取消）⇒ 并发敞口没有参数化上限",
+    "资金费": "funding=live；全窗 −12,357（约手续费的 6 倍）",
+    "失效判据": "滚动 6 个月夏普 < 0.3 或滚动 12 个月超额 < 0 ⇒ weight 降档到 0.05 或下线（NOTES §5）；2026-01~10 段夏普已掉到 0.340，处于观察档"
+  },
+  "monitor": {
+    "预期持有": "1~4 根 4h（4~16h），多数由『回 MA20』提前结束",
+    "预期成交": "低：全窗 197 笔（≈0.2 笔/日），胜率 50.3%",
+    "关键告警": "① 2026 段夏普骤降（0.340）→ 触发失效判据；② 与 v1 读数混比（两者 hold 语义不同）；③ 原始超额为负（−24.05pp vs 同池等权），不许拿总收益当合格依据"
+  }
+}

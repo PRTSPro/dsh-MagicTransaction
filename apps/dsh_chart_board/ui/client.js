@@ -582,6 +582,74 @@ window.__ModuleLoader__.load({
       return (variant.params || []).map((meta) => Number(p[meta.key]))
     }
 
+    /**
+     * 「从上一根的同一序列值画到本根」的竖柱 —— 通达信 `STICKLINE(REF(v,1), v, 宽度, 0)` 语义。
+     *
+     * klinecharts 的 indicator figure 支持 `attrs(…)` 覆盖几何：内置 bar 几何算完后会用
+     * `Object.assign(内置, attrs 返回值)`，所以这里给出的 `y` / `height` 会生效；
+     * `width` 不返回 ⇒ 沿用内置的整根宽度（相邻柱首尾相接，才连成「砖墙」）。
+     *
+     * 前导 null（窗口不足）时返回 undefined，退回内置几何 —— 宁可画不出来，也不画假柱。
+     */
+    function makeStickAttrs(key) {
+      return ({ data, yAxis, barSpace }) => {
+        const cur = data && data.current ? data.current[key] : null
+        const prv = data && data.prev ? data.prev[key] : null
+        if (!Number.isFinite(cur) || !Number.isFinite(prv)) return undefined
+        const yc = yAxis.convertToPixel(cur)
+        const yp = yAxis.convertToPixel(prv)
+        if (!Number.isFinite(yc) || !Number.isFinite(yp)) return undefined
+        const out = { y: Math.min(yc, yp), height: Math.max(1, Math.abs(yc - yp)) }
+        // 宽度取满整格（barSpace）：内置 `2*halfGapBar` 会留缝，缝隙让「砖」看起来是一截截虚线；
+        // 占满整格后相邻柱首尾相接，才连成通达信那种实心砖墙。
+        if (Number.isFinite(barSpace) && barSpace > 0) out.width = Math.max(1, Math.ceil(barSpace))
+        return out
+      }
+    }
+
+    /**
+     * figure 的 `styles`：klinecharts 会**逐根**回调，参数带
+     * `{data:{prev,current,next}, indicator, barSpace, defaultStyles}`（见 vendor 里的 `Lt`）。
+     * 所以 `colorBy: "prev"` 可以按「本根 vs 上一根」换色 —— 红升绿降，通达信砖型图的惯常画法。
+     *
+     * 比较用的是 `stickKey || key` 这一路原始序列（不是柱高），因为柱子画的是
+     * 「上一根→本根」的差值方向，方向本身来自同一序列的两根值。
+     *
+     * 灰化（`dimKey` / `colorDim`）：另一个 0/1 序列给定「环境侧」，方向与环境不一致时涂灰。
+     * 砖型图的用法是环境侧 = VWAP 与布林中轨孰高孰低：上方只认红砖、下方只认绿砖。
+     * 环境侧为 null（预热段）时不灰化，保留原色 —— 宁可先按方向画，也不凭空判它错。
+     */
+    function makeFigureStyles(f) {
+      return ({ data } = {}) => {
+        const styles = {}
+        if (f.color !== undefined) styles.color = f.color
+        if (f.size !== undefined) styles.size = f.size
+        if (f.colorBy === 'prev') {
+          const key = f.stickKey || f.key
+          const cur = data && data.current ? data.current[key] : null
+          const prv = data && data.prev ? data.prev[key] : null
+          if (Number.isFinite(cur) && Number.isFinite(prv) && cur !== prv) {
+            const up = cur > prv
+            const c = up ? f.colorUp : f.colorDown
+            if (c !== undefined) styles.color = c
+            if (f.dimKey !== undefined) {
+              const side = data && data.current ? data.current[f.dimKey] : null
+              // side=1 环境偏多 ⇒ 只认升（红），降砖改 colorDownAlt；side=0 偏空 ⇒ 只认降（绿），升砖改 colorUpAlt。
+              if (Number.isFinite(side)) {
+                const agree = side > 0.5 ? up : !up
+                if (!agree) {
+                  const alt = up ? f.colorUpAlt : f.colorDownAlt
+                  if (alt !== undefined) styles.color = alt
+                  else if (f.colorDim !== undefined) styles.color = f.colorDim
+                }
+              }
+            }
+          }
+        }
+        return styles
+      }
+    }
+
     /** 把指标库变体注册进 KLineChart（cb 引擎要包一层 calc 适配；内置的什么都不做）。 */
     function registerVariant(kc, variant, calcFns, registered) {
       if (variant.engine !== 'cb') return
@@ -594,10 +662,11 @@ window.__ModuleLoader__.load({
         title: f.title || (f.key + ': '),
         type: f.type || 'line',
         ...(f.baseValue === undefined ? {} : { baseValue: f.baseValue }),
-        styles: () => ({
-          ...(f.color === undefined ? {} : { color: f.color }),
-          ...(f.size === undefined ? {} : { size: f.size }),
-        }),
+        // `stick: "prev"` = 从上一根同 key 的值画到本根（STICKLINE）。只在 bar/rect 上有意义。
+        ...(f.stick === 'prev' ? { attrs: makeStickAttrs(f.stickKey || f.key) } : {}),
+        // 逐根换色：colorBy="prev" 时按本根 vs 上一根决定 colorUp / colorDown，
+        // 再用 dimKey 给的那一路 0/1 序列决定是否涂灰（colorDim）。
+        styles: makeFigureStyles(f),
       }))
       kc.registerIndicator({
         name,
@@ -628,6 +697,12 @@ window.__ModuleLoader__.load({
               const arr = raw[f.key]
               const v = arr !== undefined && arr !== null && typeof arr.length === 'number' ? arr[i] : null
               row[f.key] = typeof v === 'number' && Number.isFinite(v) ? v : null
+            }
+            // `aux` = 只给 styles/attrs 读、不画的辅助序列（如砖型图的 vwap_side）。
+            for (const k of variant.aux || []) {
+              const arr = raw[k]
+              const v = arr !== undefined && arr !== null && typeof arr.length === 'number' ? arr[i] : null
+              row[k] = typeof v === 'number' && Number.isFinite(v) ? v : null
             }
             rows[i] = row
           }
@@ -1894,7 +1969,7 @@ window.__ModuleLoader__.load({
               return { id: p.getId(), top: b === null ? null : b.top, height: b === null ? null : b.height }
             }), [])
           return {
-            version: '1.3.0',
+            version: '1.4.0',
             phase,
             libLoaded: lib !== null,
             instances: (instances || []).map((x) => ({ iid: x.iid, id: x.id, params: x.params })),
@@ -1905,7 +1980,14 @@ window.__ModuleLoader__.load({
             tradeSummary: tradeData === null ? null : tradeData.summary,
             tradeMarks,
             tradeDraw: tradeInd !== null && typeof tradeInd.draw === 'function',
-            indicators: inds.map((i) => ({ id: i.id, name: i.name, paneId: i.paneId, calcParams: i.calcParams })),
+            indicators: inds.map((i) => ({
+              id: i.id,
+              name: i.name,
+              paneId: i.paneId,
+              calcParams: i.calcParams,
+              figures: Array.isArray(i.figures) ? i.figures.map((f) => f.key) : [],
+              resultKeys: Array.isArray(i.result) ? Object.keys(i.result.find((r) => r && typeof r === 'object') || {}) : [],
+            })),
             overlays: ovs.map((o) => ({ id: o.id, name: o.name, paneId: o.paneId })),
             panes,
             gears,
@@ -3373,7 +3455,7 @@ window.__ModuleLoader__.load({
       ChartBoardPanel: ChartBoardErrorBoundary,
       ChartBoardInner: ChartBoardPanel,
       ChartBoardErrorBoundary,
-      version: '1.3.0',
+      version: '1.4.0',
       vendor: 'klinecharts@10.1.0 (Apache-2.0)',
       loadVendor,
       loadLibrary,

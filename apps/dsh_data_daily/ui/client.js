@@ -216,7 +216,8 @@ window.__ModuleLoader__.load({
       const status = lastRun && lastRun.status
       if (status === 'success') return 'ok'
       if (status === 'failed' || status === 'timeout' || status === 'spawn_error') return 'bad'
-      if (status === 'skipped' || status === 'blocked') return 'warn'
+      // skipped_memory（DEF-20261118-07）：被内存守卫拒绝 ≠ 业务失败 ⇒ 黄，不是红
+      if (status === 'skipped' || status === 'blocked' || status === 'skipped_memory') return 'warn'
       return 'idle'
     }
 

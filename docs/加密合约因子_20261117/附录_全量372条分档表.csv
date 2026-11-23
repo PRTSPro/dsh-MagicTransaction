@@ -1,0 +1,373 @@
+﻿tier,theme,category,id,name,note
+A,动量/反转,momentum,52-week-high,52周最高价逼近度,"close / rolling_max(close, 365d)；加密新高突破效应强"
+A,动量/反转,tech,acceleration-momentum,二阶动量加速度因子,1d/4h 收益率一阶差分的再差分；无需横截面
+A,动量/反转,tech,aroon-index,阿隆指标,Aroon up/down：创新高/新低距今期数
+A,动量/反转,tech,chande-momentum-oscillator,钱德动量振荡器,CMO：涨跌幅合计之比，−100~100
+A,动量/反转,tech,coppock-indicator,科波克曲线,长周期 ROC 加权和；需 ≥ 60 期历史
+A,动量/反转,tech,information-dispersion,收益动量一致性因子,过去 N 期累计收益符号与逐期涨跌方向的一致率
+A,动量/反转,emotion,long-term-reversal,中期反转因子 (Medium-Term Reversal Factor),t-59~t-12 月中期累计收益（做反转）；加密样本较短，建议 6~12 月
+A,动量/反转,tech,max-yield,最大日收益率（Max Daily Return）,过去 K 日最好单日收益；彩票偏好代理
+A,动量/反转,momentum,minimum-yield,最小收益率 (MinReturn),过去 K 日最差单日收益取负；下行风险代理
+A,动量/反转,momentum,momentum,过去K个月累计收益率动量因子,K 期累计收益（K=7/14/30/60 日），加密波动大，建议按 ATR 或波动率标准化
+A,动量/反转,momentum,momentum-acceleration,动量加速度因子,近 6 月累计收益 − 前 6 月累计收益；加密可用 20/60 日两段
+A,动量/反转,tech,momentum-factor,多周期标准化移动平均动量因子,多周期 MA / close 标准化动量
+A,动量/反转,tech,momentum-or-reversal,20日区间收益率动量/反转因子,20 日区间收益率；符号决定动量或反转口径，需回测定方向
+A,动量/反转,tech,moving-average-convergence-divergence,移动平均汇聚背离指标,"MACD(12,26,9)；加密 4h/1d 上常用"
+A,动量/反转,tech,price-auto-correlation,双向价格差分自相关性标准化因子,价格一阶差分正负自相关标准化；反转特征
+A,动量/反转,tech,rate-of-change,价格变动速率因子,ROC：close/close[-n]-1
+A,动量/反转,tech,region-index,区域强度指数,区间强度指数（RSI 变体），仅需 OHLC
+A,动量/反转,tech,relative-strength-index,相对强弱指标 (RSI),RSI(6/14/28)
+A,动量/反转,tech,rsi,相对强弱指标 (Relative Strength Index),RSI 标准式
+A,动量/反转,momentum,short-term-reversal,短期反转收益因子,1~5 日反转；加密永续短期反转显著，是最稳的一类候选
+A,动量/反转,momentum,time-series-momentum,时间序列动量 (TSMOM),TSMOM：sign(过去 12 期均值收益)×当期收益/波动；单标的时序，无需横截面，是加密最经典一类
+A,动量/反转,tech,time-weighted-average-stock-relative-price-position,时间加权平均相对价格位置,区间内 (close-low)/(high-low) 的时间加权均值
+A,动量/反转,tech,trend-factor,多时域移动平均动量因子,多时域 MA 动量回归系数
+A,动量/反转,tech,triple-exponential-moving-average,三重指数移动平均 (TEMA),TEMA 降滞后均线
+A,趋势强度,tech,long-void-index,"多空意愿指标 (Bull-Bear Index, BBI)",BBI：多周期 SMA 均值
+A,趋势强度,tech,mass-index,梅斯指数,高低幅度 EMA 之比的和，识别幅度收缩/扩张
+A,趋势强度,tech,vertical-horizontal-filter,"垂直水平滤波指标 (Vertical Horizontal Filter, VHF)",VHF：趋势性 vs 震荡的判别，可作其他因子的状态闸门
+A,波动率与风险,tech,average-true-volatility,"平均真实波幅 (Average True Range, ATR)",ATR(14)/(close)；可直接作为仓位缩放分母
+A,波动率与风险,volatility,conditional-value-at-risk,条件风险价值 (CVaR),CVaR(5%)：日收益左尾均值，尾部风险最稳的候选之一
+A,波动率与风险,tech,cvi,蔡金波动率指标 (Chaikin Volatility Index),Chaikin 波动率：EMA(high-low) 的变化率
+A,波动率与风险,tech,jiaqing-discrete-index,佳庆波动率离散指标,佳庆离散：波动率加速/衰减
+A,波动率与风险,tech,relative-volatility-index,相对波动性指标,RVI：收益标准差的 EMA 与价格方向结合
+A,波动率与风险,volatility,total-volatility,历史波动率（Total Volatility）,滚动已实现波动率 σ；低波动异象在加密同样存在待验
+A,波动率与风险,volatility,up-down-volatility-ratio,下行/上行波动率比率,上下行波动比取对数；暴跌风险
+A,波动率与风险,volatility,value-at-risk,风险价值 (Value at Risk - VaR),VaR(95%/99%) 历史模拟法
+A,分布与尾部形态,emotion,abnormal-tail-probability,异常尾部不对称度,核密度估计的尾部不对称度；实现成本高但数据零额外依赖
+A,分布与尾部形态,emotion,negative-skewness-coefficient,负收益偏度系数,NCSKEW 负收益偏度，暴跌风险因子
+A,分布与尾部形态,tech,skewness,滚动收益率偏度因子,滚动日收益偏度（K=20/60）
+A,分布与尾部形态,emotion,tail-probability-,尾部非对称概率差,P(r≥k)−P(r≤−k)，k 取 ±(2~3)σ
+A,成交量与流动性,liquidity,amihud-illiquidity,Amihud 非流动性指标,|r|/quote_volume 的月度均值；加密成交额口径用 quote_volume（USDT）
+A,成交量与流动性,liquidity,conditional-liquidity-shock,条件流动性冲击因子,Amihud 的 AR(1) 残差：实际非流动性 − 由历史信息预测的非流动性；只用 |r|/quote_volume 时序，数据齐
+A,成交量与流动性,volatility,ideal-amplitude-factor,价格分位差振幅因子,按收盘价分位分组后比较 (high/low−1) 的高低位振幅差
+A,成交量与流动性,liquidity,illiquidity,高频波动率路径长度加权非流动性因子,高频路径长度加权非流动性：需 1m/5m bars（本仓有 1m 全史）；Shortcut=2(high-low)-|close-open|
+A,成交量与流动性,volatility,illiquidity-coefficient-of-variation,非流动性变异系数,CVILLIQ：|r|/amount 的变异系数
+A,成交量与流动性,emotion,liquidity-shock,Amihud非流动性冲击因子,当期 Amihud − 过去 12 月均值，取负
+A,成交量与流动性,emotion,negative-return-illiquidity,负收益成交额加权非流动性因子,只在负收益日取 |r|/quote_volume 的均值（下跌时的流动性）
+A,成交量与流动性,liquidity,trading-volume,平均月度成交额,平均日成交额（quote_volume），可直接做流动性闸门
+A,成交量与流动性,volatility,trading-volume-fluctuation,成交额波动率,日成交额标准差
+A,成交量与流动性,volatility,volatility-coefficient-of-turnover,成交额变异系数,成交额均值/标准差（稳定度）
+A,价量微观结构,tech,accumulated-oscillation-index,累计振荡指标,ASI/摆动指数累积
+A,价量微观结构,tech,accumulative-distribution-line,"资金流量累积指标 (Accumulation/Distribution Line, A/D)",A/D 线：(2c-h-l)/(h-l)×volume 累积
+A,价量微观结构,tech,amplitude-cutting-momentum,振幅切割动量累积因子,先筛低振幅日再累加其收益（低波动日的动量）
+A,价量微观结构,tech,ar-indicator,相对强弱人气指标,AR：以当日开盘价为基准的高低幅度比
+A,价量微观结构,tech,bias,价格偏离移动均线百分比 (Price Deviation from Moving Average Percentage),BIAS：close/MA−1
+A,价量微观结构,tech,br-indicator,布林买卖意愿比率,BR：以昨收为基准的高低幅度比
+A,价量微观结构,tech,caijin-currency-flow-indicator,蔡金资金流向指标,CMF：(2c-h-l)/(h-l)×volume 的滚动和
+A,价量微观结构,tech,commodity-channel-index,商品通道指数,CCI：典型价格相对均值的标准化偏离
+A,价量微观结构,tech,consistent-buy-transaction,实体K线一致性买入强度因子,5m 实体阳线（一致买入）的成交量占比
+A,价量微观结构,tech,consistent-sell-trade,一致性下跌成交量比率因子,5m 一致下跌 K 线的成交量占比
+A,价量微观结构,tech,consistent-trading,实体K线一致性交易强度因子,5m 一致性交易量占比（买卖不分）
+A,价量微观结构,tech,deviation-rate,异同离差乖离率振荡器,DBCD：乖离率离差
+A,价量微观结构,tech,directional-standard-deviation,方向性动量离散指标 (Directional Momentum Dispersion Index),DDI：上下动量离散度
+A,价量微观结构,tech,dynamic-buy-sell-indicator,动态趋向指标,DTMI：开盘相对前日开盘的上下波动比；加密 1d bar 的 open 与昨收几乎相同 ⇒ 需确认退化程度
+A,价量微观结构,tech,easy-movement-value,"简易波动指标 (Easy of Movement Value, EMV)",EMV：价格移动难易度
+A,价量微观结构,tech,energy-metrics,成交量能量潮指标 (On-Balance Volume),OBV 累积
+A,价量微观结构,tech,high-frequency-skewness,日内收益偏度,日内收益偏度（1m/5m 收益的偏度）
+A,价量微观结构,tech,high-frequency-up-volatility-ratio,高频上行已实现波动占比,上行已实现波动 / 总波动
+A,价量微观结构,tech,intraday-momentum,"日内强度指标 (Intraday Momentum Index, IMI)",IMI：(close-open) 的正负累积比
+A,价量微观结构,tech,jiaqing-indicator,蔡金资金流量震荡指标,Chaikin 振荡器：AD 线长短 EMA 差
+A,价量微观结构,tech,klinger-volume-oscillator,克林格成交量震荡指标,KVO：量能力度×趋势方向
+A,价量微观结构,tech,kvo-indicator,成交量动量摆动指标,KVO 摆动版
+A,价量微观结构,emotion,main-force-trading-sentiment,主力成交额-价格相关性因子,分钟成交额与价格的秩相关（成交额集中在高位还是低位）
+A,价量微观结构,tech,money-flow-index,资金流量指标,MFI：典型价格×成交量加权的资金流
+A,价量微观结构,tech,price-impact-bias,非对称价格冲击偏度,5m 加权最小二乘价格冲击偏度；实现较重但数据够
+A,价量微观结构,tech,price-volume-correlation-trend,高频价量相关性趋势因子,5m close 与 volume 相关系数的滚动变化趋势
+A,价量微观结构,tech,price-volume-divergence,成交量价背离度,价格方向与成交量方向不一致度
+A,价量微观结构,tech,price-volume-trend,价格成交量趋势指标,PVT 累积
+A,价量微观结构,tech,psy-line,心理线,PSY：上涨天数占比
+A,价量微观结构,tech,stochastic-indicator,随机摆动指标,KD/随机摆动
+A,价量微观结构,tech,stochastic-momentum-indicator,随机动量指标 (SMI),SMI：区间内收盘位置的双平滑
+A,价量微观结构,tech,volume-moving-average-convergence-divergence,成交量异同移动平均线 (VMACD),VMACD：成交量 EMA 差
+A,价量微观结构,tech,volume-ratio-indicator,成交量相对强度指标,VR：涨日量/跌日量
+A,价量微观结构,tech,volume-relative-strength,成交量相对强度指标,VRSI：量能相对强弱
+B,分布与尾部形态,emotion,extreme-downside-risk,尾部风险厚度因子,GEV 尾部厚度：残差用 CAPM 版；需 ≥2 年月度极值样本
+B,成交量与流动性,emotion,capital-surplus,已实现资本盈余比率,RCGO 参考价：用 volume/qv_20d 近似换手率衰减权重
+B,成交量与流动性,liquidity,liquidity-adjusted-volume,流动性调整成交量零值天数比率,零成交日比率 + 平均换手率；加密几乎无零成交日 ⇒ 该项退化，仅保留换手率项
+B,成交量与流动性,emotion,monthly-abnormal-turnover,月度相对换手率溢出,近 20 日成交额均值 / 近 250 日均值（换手率→相对成交额）
+B,成交量与流动性,liquidity,monthly-turnover-rate,月均换手率因子,同上，日均口径
+B,成交量与流动性,liquidity,stock-turnover-rate,股票换手率 (Turnover Rate),换手率 = 成交额/流通市值；加密无流通量 ⇒ 用 quote_volume / qv_20d 相对化
+B,成交量与流动性,tech,turnover-rate,日均换手率,日均换手率：无流通股本 ⇒ 用 quote_volume/qv_20d 的滚动均值替代
+B,成交量与流动性,volatility,turnover-rate-variation,换手率波动率系数,换手率波动系数 → 相对成交额的变异系数
+B,成交量与流动性,volatility,turnover-volatility,换手率波动率,换手率波动率 → 相对成交额波动率
+B,价量微观结构,tech,active-trading-factor,主动成交额净额比率,大中小单主动成交净额：只有 taker_buy_volume，无大小单拆分 ⇒ 只能做整体主动净买
+B,价量微观结构,emotion,average-single-transaction-outflow-ratio,日均负向成交额占比相对强度,单笔负向成交额占比：用 taker 卖量+单笔均额近似
+B,价量微观结构,emotion,buy-order-illiquidity,主动买入冲击因子,买方冲击成本：同上，taker 买量
+B,价量微观结构,emotion,herd-effect,散户同步性因子,"散户同步性 RankCorr(R, S)：无散户标记 ⇒ 用 taker 净买额与下一期收益的秩相关"
+B,价量微观结构,tech,ideal-reversal-factor,成交额分位数反转强度因子,逐笔成交额分位数：无逐笔数据，用 1m bar 的 quote_volume/trades 分位近似
+B,价量微观结构,tech,large-order-momentum,大单成交量价动量,大单 K 线动量：用单笔均额（qv/trades）高的 5m/1m bar 子集累乘
+B,价量微观结构,emotion,large-order-net-buy-ratio,开盘时段大单净额占比,大单净额占比：无分档成交，用 quote_volume/trades 作单笔均额近似
+B,价量微观结构,tech,large-order-net-buying-strength,开盘时段大单净买入强度标准化均值,开盘时段大单净买入：无大单分档且无开盘制度 ⇒ 降级为「固定 UTC 时段 taker 净买 + 单笔均额筛选」
+B,价量微观结构,emotion,large-small-order-correlation,超大单-小单资金流同步秩相关性,超大单/小单同步性：无大小单拆分 ⇒ 不可直接算，只能用分钟成交额与 taker 占比替代
+B,价量微观结构,tech,main-force-trading-strength,主力成交同步性因子,单笔均额与总成交额的相关性；单笔均额 = quote_volume/trades
+B,价量微观结构,emotion,net-buy-ratio,开盘时段主动净买额占比,主动净买额占比：(taker_buy - taker_sell)/volume；开盘 30 分钟改为固定 UTC 时段或全 24h
+B,价量微观结构,tech,net-buyer-intensity-after-opening,开盘后主动买入强度标准化均值,同上，加标准化与滚动均值
+B,价量微观结构,tech,opening-buy-intention,开盘时段主动买入强度,开盘主动买入意愿：taker_buy_volume 版，需重定义时段
+B,价量微观结构,tech,residual-fund-flow-intensity,残差资金流强度,大单/小单资金流残差：需大小单拆分 ⇒ 近似为「主动净买额残差」
+B,价量微观结构,tech,residual-reversal-factor,成交量加权残差反转因子,成交量加权资金流残差反转；同上近似
+B,价量微观结构,emotion,retail-imbalance,散户净买入比率,散户净买入 (B−S)/(B+S)：加密只能用 taker 买卖失衡，语义需改写为「主动买卖失衡」
+B,价量微观结构,emotion,sell-order-illiquidity,卖方冲击成本因子,卖方冲击成本：需逐笔主动卖量，用 taker 卖量对收益的回归近似
+B,价量微观结构,emotion,single-transaction-amount-quantile,单笔成交金额分位偏离度,单笔成交金额分位偏离：用 1m bar 单笔均额分位近似
+B,价量微观结构,emotion,small-order-misalignment,小单错位自相关性,小单自相关：无小单数据 ⇒ 用 taker 净买额的滞后自相关替代
+B,价量微观结构,tech,smart-money-factor,机构活跃度因子,机构活跃度：无法识别订单规模分布，只能用单笔均额+价格冲击近似，信息量下降明显
+B,横截面与相对强弱,momentum,industry-momentum,行业日内隔夜动量因子,加密无行业：改「板块/赛道」（L1/L2/Meme/DeFi）或全池分组；隔夜分量在 24h 连续市场退化
+B,横截面与相对强弱,emotion,industry-momentum-factor,行业领头羊动量溢价因子,领头羊/跟随者按成交额分档；加密改为池内按 qv_20d 分档
+B,横截面与相对强弱,momentum,momentum-based-on-ranking,排序动量因子,横截面 rank 标准化动量；加密横截面 = daily_universe 可交易池（注意池前视）
+B,横截面与相对强弱,tech,price-spread-deviation,相对组合对数价差偏离度,与特征最相似的 N 只币的对数价差偏离；需横截面特征（市值/波动/成交额）
+B,市场基准类,tech,covariance-skewness1,市场收益率协偏度因子,市场协偏度 E[r_i r_m^2]/σ_iσ_m
+B,市场基准类,emotion,covariance-skewness2,系统偏度风险溢价因子,系统偏度（残差版）
+B,市场基准类,tech,dimson-beta,Dimson调整贝塔,Dimson β 需市场基准：用 BTCUSDT 1d 或全池等权；滞后项在 24h 连续市场可保留 1 阶
+B,市场基准类,tech,downside-beta,下行风险贝塔,下行 β：仅取市场为负的日子回归；基准同上
+B,市场基准类,volatility,frazzini-pedersen-beta,Frazzini-Pedersen 调整贝塔,FP 调整 β = ρ(σ_i/σ_m)；基准同上
+B,市场基准类,tech,idiosyncratic-skewness,残差偏度因子,残差偏度（CAPM 可；FF3 因子在加密无对应）
+B,市场基准类,volatility,idiosyncratic-volatility,个股特质波动率,特质波动率（CAPM 单因子版；FF3 版不可）
+B,市场基准类,volatility,market-beta,系统性风险暴露 (Market Beta),"β = cov(r_i,r_m)/var(r_m)，r_m 取 BTC 或全池等权"
+B,市场基准类,volatility,monthly-idiosyncratic-volatility,月度加权特质波动率,指数衰减加权残差平方；CAPM 版
+B,市场基准类,tech,price-delay,市场反应滞后因子,个股对市场信息的滞后反应；R² 差分解
+B,市场基准类,tech,residual-momentum-capm,CAPM残差动量因子,CAPM 残差动量：以 BTC 作市场组合
+B,市场基准类,emotion,specificity,特异性收益波动因子,1−R²：改为 CAPM 单因子回归的 R²
+B,市场基准类,tech,tail-beta,下尾风险贝塔,下尾 β：市场收益跌破 VaR 时的敏感度
+B,市场基准类,emotion,tail-risk,系统性尾部风险暴露,对市场尾部风险的时变暴露
+B,时段与季节,tech,apm-factor,日内信息不对称强度因子,上午/下午信息不对称：加密改 UTC 时段（美盘/亚盘）对比，逻辑需重新论证
+B,时段与季节,momentum,seasonal-return-reversal,月度超额收益季节性反转因子,月度季节性反转；同上
+B,时段与季节,emotion,seasonal-returns,月度收益季节性动量因子,月度季节性动量：需 ≥5 年月度数据，加密 2019 起 1d 可满足但样本短
+B,时段与季节,emotion,tail-volume-ratio,尾盘成交量比率因子,尾盘成交量占比：A 股 14:30-15:00，加密改 UTC 22:00-24:00（美股时段）或最后一小时
+B,时段与季节,tech,turnover-uniformity,日内换手率分布离散度,日内换手率分布离散度：换成 24 个 UTC 小时的成交额分布均匀度
+B,其他,basic-surface,enterprise-age,企业上市时长因子,上市时长 → symbol_meta.onboard_date / daily_universe.age_bars，可直接算，用于剔除新币
+C,价量微观结构,tech,net-bid-increase-ratio,日内开盘净委买增额成交额比率,同上，需委托簿
+C,价量微观结构,emotion,opening-intention-ratio,开盘时段主动买入意愿强度,净委买增额需 L2 委托簿；本仓无订单簿数据（见 .agents/docs/加密订单流数据方案.md 未实施）
+C,市场基准类,tech,residual-momentum-ff3,Fama-French三因子模型残差动量,FF3 需 SMB/HML：加密无市值/账面因子对应物，只能退化 CAPM
+C,估值与规模,scale,free-float-market-cap,自由流通市值,流通市值 = price × circulating supply，需外部 supply
+C,估值与规模,scale,log-market-cap,对数市值规模,log(price × total supply)，需外部 supply
+C,估值与规模,value,market-cap,流通市值对数因子,流通市值需流通量：symbol_meta 无 supply 字段，需外部数据源（CoinGecko 等）
+C,估值与规模,liquidity,market-cap-adjusted-turnover,市值中性化换手率残差,换手率对市值中性化：既要 supply 又需横截面
+C,估值与规模,value,non-linear-market-value,市值非线性偏离因子,市值三次项残差；同样卡在 supply
+C,估值与规模,scale,scale-log-market-cap,对数自由流通市值,log(price × supply)，需外部 supply
+C,情绪与外部,emotion,net-inflow-strength,陆股通净流入强度比率,陆股通：加密可对应「稳定币流入/交易所净流入」，但需外部链上数据
+C,情绪与外部,emotion,sentiment-beta,情绪敏感度因子,需要市场情绪指数（CSMS）；加密无对应序列，可用 funding/OI 合成，属研究课题
+C,其他,basic-surface,consumer-index-change,月度消费指数同比变动率,宏观消费指数：本项目未接宏观数据源
+D,不适用,basic-surface,1q-operating-margin-yoy-growth,单季度营业利润率同比变动率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,1q-operating-profit-yoy-growth-rate,单季度营业利润同比增速,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,abnormal-advance-payment,预收款项偏离度（季度环比）,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,abnormal-capital-investment,资本支出异常增长率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,abnormal-financial-factor,标准化异常财务变动率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,growth,abnormal-gross-profit,季度异常毛利润率,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,basic-surface,accounts-payable-turnover,应付账款周转率(TTM),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,accounts-payable-turnover-days,应付账款周转天数 (Days Sales Outstanding in Accounts Payable),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,accounts-receivable-turnover,应收账款周转率（年化）,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,accounts-receivable-turnover-days,"应收账款周转天数 (Days Sales Outstanding, DSO)",财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,accruals,修正琼斯模型操纵性应计盈余,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,accruals-ratio,应计盈余比率 (Accruals Ratio),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,tech,adjust-expected-yield,分析师目标价调整动量因子,分析师目标价：加密无卖方覆盖体系
+D,不适用,emotion,analyst-coverage,分析师覆盖度,分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,emotion,analyst-coverage-anomaly,分析师覆盖度残差因子,分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,emotion,analyst-coverage-momentum,分析师共识覆盖加权动量,分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,emotion,analyst-factor,分析师一致预期偏差度,分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,emotion,analyst-profit-forecast-revision-probability,分析师盈利预测修订动量,分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,basic-surface,asset-growth-single-quarter,季度总资产环比增长率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,asset-liability-ratio,杠杆比率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,average-number-of-months-of-life,近五年平均专利寿命月数,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,basic-surface-cash-flow-to-market-value,企业自由现金流/经营性净资产市值比率 (去杠杆),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,basic-surface-debt-to-equity-ratio,债务权益比率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,basic-surface-retained-earnings-per-share,每股留存收益,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,basic-surface-return-on-invested-capital,单季度投入资本回报率 (QoQ ROIC),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,basic-surface-total-accrued-surplus,应计盈余资产比率 (Accruals-to-Assets Ratio),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,book-leverage,权益乘数 (Book Equity Multiplier),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,value,book-to-market-ratio,账面市值比 (Book-to-Market Ratio),价值类因子分母是账面价值/股息/现金流等会计量，加密无对应
+D,不适用,basic-surface,book-value-growth-rate-single-quarter,单季度账面价值增长率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,book-value-ratio-after-deleveraging,去杠杆化账面价值/市值比,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,capital-expenditure-growth-rate,资本支出增长率-N年（CAGR-N）,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,capital-fixation-ratio,固定资产占用权益比率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,cash-conversion-cycle,"现金转换周期 (Cash Conversion Cycle, CCC)",财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,cash-flow-coverage,经营现金流利息保障倍数,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,cash-flow-to-market-value,经营性现金流市值比,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,cash-ratio,流动性缓冲比率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,cash-to-total-assets,现金资产占比因子,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,change-in-return-on-diluted-net-assets-for-a-single-quarter,单季度摊薄净资产收益率同比变动,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,growth,changes-in-the-net-profit-margin-of-total-assets-in-a-single-quarter,单季度总资产净利率同比变动,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,basic-surface,claim-terms-mean,近五年新公开专利平均权利要求项数,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,common-stock-return,普通股股东权益回报率(TTM),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,company-governance-factor,综合公司治理质量评分,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,comprehensive-debt-issuance,年度总负债对数增长率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,comprehensive-equity-offering-annual,年度股权发行调整市值增长率,股权发行：加密无增发/回购制度（代币解锁属另一类事件，需另建数据）
+D,不适用,basic-surface,consensus-roe,分析师一致预期净资产收益率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,consistent-eps,分析师一致预期市盈率倒数,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,consistent-expectations-bp,一致预期账面市值比,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,consistent-expected-return-rate,一致预期收益率 (Consensus Target Price Return),分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,growth,consistent-peg,一致预期PEG比率,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,basic-surface,corporate-governance-index,股东权利指数,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,cost-profit-margin,运营成本利润率 (Operating Cost Profit Margin),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,current-asset-turnover,流动性经营资产变动率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,current-asset-turnover-ratio,流动资产周转率 (Current Asset Turnover Ratio),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,current-debt-ratio,短期偿债压力比率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,current-ratio,流动比率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,custom-stock-ratio,投资者关注度占比因子,自选股池：无券商 App 自选数据
+D,不适用,emotion,customer-momentum,基于中心性加权的客户动量因子,供应链客户关系：加密无供应链披露
+D,不适用,emotion,customer-momentum-factor-based-on-multi-layered-customer-relationships,多层客户关系加权动量因子,多层供应链关系：无对应数据
+D,不适用,basic-surface,debt-growth-rate,年度负债同比增速,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,debt-to-equity-ratio,杠杆比率(Debt-to-Equity Ratio),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,debt-to-market-ratio,债务市值比率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,growth,diluted-eps-yoy-growth-rate,稀释每股收益同比增长率 (TTM),成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,value,dividend-rate,股息收益率,价值类因子分母是账面价值/股息/现金流等会计量，加密无对应
+D,不适用,basic-surface,earning-surprise,标准化盈利超预期因子,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,earning-yield,盈利率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,earnings-announcement-return,盈余公告超额收益率,盈余公告事件：加密无定期财报
+D,不适用,emotion,earnings-announcement-stock-jump,盈余公告日次日开盘跳空幅度,盈余公告跳空：加密无财报事件，且 24h 连续交易无「次日开盘」
+D,不适用,basic-surface,earnings-growth-rate,TTM基本每股收益同比增长率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,earnings-per-share,摊薄每股收益 (Diluted EPS),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,earnings-per-share1,每股营业收入(TTM),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,earnings-persistence,盈余持续性系数,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,earnings-predictability,盈余波动率因子 (Earnings Volatility Factor),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,ebit-enterprise-value,息税前利润/企业价值 (EBIT/EV),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,emotion-volume-ratio,集合竞价成交量占比因子,集合竞价制度：加密无集合竞价
+D,不适用,growth,employee-growth-rate,年度员工总数增长率,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,emotion,employee-turnover-rate,净员工流失率,员工数据（LinkedIn）：加密项目无可靠雇佣数据
+D,不适用,basic-surface,enterprise-value,企业价值 (Enterprise Value),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,enterprise-value-multiple,企业价值/息税折旧摊销前利润比率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,eps,扣除非经常损益的摊薄每股收益(TTM),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,eps-revision-ratio,分析师一致预期EPS修正比率,分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,basic-surface,equity-concentration,Top3FreeFloatShareRatio,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,equity-concentration-circulation,流通股股权集中度 (Top3),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,equity-multiplier,财务杠杆系数,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,equity-ratio,权益乘数倒数 (Equity-to-Asset Ratio),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,equity-turnover-ratio,权益周转率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,expected-eps-adjustment,分析师预期EPS调整幅度,分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,basic-surface,financial-expense-rate,融资成本营收占比,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,financial-liability-change,标准化金融负债变动率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,financial-momentum,财务相似度加权收益动量,财务相似度网络：需财报科目
+D,不适用,basic-surface,financial-quality-factor,综合财务质量因子,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,fixed-asset-ratio,固定资产比率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,fixed-asset-turnover-ratio,固定资产周转率(TTM),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,focus-correction-expected-yield,关注度校正预期收益率,分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,tech,foreign-broker-network-factor,外资券商关联网络牵引强度因子,外资券商持仓网络：无对应披露
+D,不适用,basic-surface,free-cash-flow-per-share,每股自由现金流（FCF Per Share）,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,tech,fund-network-factor,基金持仓网络牵引强度因子,公募基金持仓网络：加密无基金持仓披露
+D,不适用,basic-surface,fundamentals-implied-benefits,基本面趋势预期收益率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,gross-margin-growth-minus-sales-revenue-growth,毛利增长率差,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,gross-margin-on-total-assets,总资产毛利率 (TTM),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,gross-profit-to-net-profit-ratio,毛利净利比,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,growth-rate-of-net-cash-flow,单季度经营活动净现金流同比增速,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,growth-rate-of-number-of-shares-issued,发行股本增长率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,growth-rate-of-shareholders-equity-attributable-to-the-parent-company,母公司股东权益环比增长率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,income-tax-expense-rate,有效所得税率 (Effective Tax Rate),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,independent-claim-count,五年滚动平均独立权利要求项数,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,growth,innovation-capacity-factor,创新研发强度及产出综合因子,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,emotion,institutional-holdings-ratio,机构投资者持股比例,机构持股：加密无披露制度（13F 亦不覆盖代币）
+D,不适用,basic-surface,intangible-asset-intensity,"无形资产占比（Internal Intangible Asset Ratio, IIAR）",财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,intangible-assets,内生无形资产累积因子,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,interest-coverage-ratio,利息覆盖倍数 (Interest Coverage Ratio),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,inventory-changes,标准化存货变动率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,inventory-growth-rate,存货同比增速,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,inventory-turnover-ratio,存货周转率 (Inventory Turnover Ratio),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,labor-productivity,人均营收增长率（TTM）,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,linear-purified-net-profit,线性回归残差净利润,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,long-term-debt-ratio,长期债务资本比率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,market-capitalization-ratio-of-total-assets,资产市值比,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,market-leverage,资产负债市值比率 (Asset-to-Market Cap Ratio),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,market-value-ratio-of-sales-revenue-after-deleveraging,去杠杆化企业价值/销售收入比,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,momentum,momentum-customer-momentum,客户加权动量因子,供应链客户加权：加密无供应链数据
+D,不适用,basic-surface,monetary-funds-per-share,每股货币资金,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,net-asset-per-share,每股净资产,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,net-asset-yield,滚动市净率收益率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,net-operating-asset-profit-margin,净运营资产收益率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,net-operating-asset-turnover-ratio,净经营资产周转率 (Net Operating Asset Turnover Ratio),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,net-operating-assets-change,净经营资产变动率 (Net Operating Assets Change Rate),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,tech,net-profit-growth-rate,归母净利润同比增长率,财报科目：加密无归母净利润
+D,不适用,tech,news-co-occurrence,新闻共现注意力溢出因子,新闻文本与共现网络：本仓无加密新闻语料与 NLP 管线
+D,不适用,emotion,news-momentum,新闻事件驱动动量因子,新闻事件：本仓无加密新闻语料
+D,不适用,emotion,news-stock-industry-co-occurrence,行业共现变动因子,新闻共现：无加密新闻语料
+D,不适用,emotion,news-volume,历史新闻提及量因子,新闻提及量：无加密新闻语料
+D,不适用,basic-surface,non-current-operating-assets-change,非流动性经营资产变动率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,non-manipulative-accruals,非操纵性应计利润比率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,non-net-asset-return,滚动扣非净资产收益率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,northbound-holdings,北向资金持股比例因子,北向持股：A 股独有制度
+D,不适用,emotion,northbound-trading-factors,北向资金交易行为量化因子,北向资金：A 股独有制度
+D,不适用,emotion,number-of-position-holding-agencies,机构持仓家数,机构持仓家数：同上
+D,不适用,basic-surface,operating-capacity-improvement,经营效率变动因子 (Operating Efficiency Change Factor),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,operating-cash-flow-per-share,"每股经营性现金流 (Operating Cash Flow per Share, OCFPS)",财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,operating-cash-flow-ratio,经营现金流流动负债覆盖率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,operating-expense-ratio,销售费用率 (Sales Expense Ratio),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,operating-profit-ratio,经营利润率（TTM）,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,overnight-news-sentiment,隔夜新闻情感偏向因子,新闻情感：无加密新闻语料与情感词典
+D,不适用,growth,p-e-growth,市盈率相对盈利增长率,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,basic-surface,patent-review-period,近五年发明专利平均审查周期,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,growth,pe-adjustment,预期市盈率调整幅度,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,growth,pe-growth-rate-dividend-yield,市盈率增长率-股息收益率比率 (PEG-DY Ratio),成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,basic-surface,per-capita-shareholding-ratio,股东户均持股比例,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,per-share-capital-reserve,每股资本公积金,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,percentage-of-current-assets,流动资产占比,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,performance-trend,归母净利润加速增长动量因子,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,production-capacity-utilization,运营成本-固定资产残差因子,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,profit-cash-ratio,经营活动现金流净额与净利润比率(TTM),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,profit-margin,销售净利率 (Net Profit Margin),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,growth,profit-market-cap-ratio-60d,60日盈利市值比率变动,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,basic-surface,profit-market-capitalization-ratio-after-deleveraging,去杠杆经营性资产盈利收益率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,proportion-of-net-cash-flow-from-operations,经营性现金流净额/现金及现金等价物净增加额比率 (TTM),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,proportion-of-news-clicks,相对新闻点击量因子,新闻点击量：无终端/门户流量数据
+D,不适用,quality,quality-debt-to-equity-ratio,杠杆比率 - 负债权益比,质量类因子建立在财报与股本口径上（ROIC/应计/留存收益/负债权益），加密无对应
+D,不适用,basic-surface,quality-factor,综合质量因子,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,growth,quality-growth,质量增长动量因子,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,quality,quality-retained-earnings-per-share,"每股留存收益(Retained Earnings per Share, REPS)",质量类因子建立在财报与股本口径上（ROIC/应计/留存收益/负债权益），加密无对应
+D,不适用,quality,quality-return-on-invested-capital,投入资本回报率环比变动,质量类因子建立在财报与股本口径上（ROIC/应计/留存收益/负债权益），加密无对应
+D,不适用,quality,quality-total-accrued-surplus,应计盈余比率（总额）,质量类因子建立在财报与股本口径上（ROIC/应计/留存收益/负债权益），加密无对应
+D,不适用,growth,quarter-over-quarter-sales-revenue-growth,季度同比销售收入增长率,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,basic-surface,quick-ratio,流动比率（剔除存货）,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,receivable-turnover-rate,应收账款周转率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,research-expenditure-to-market-cap,研发强度市值比,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,growth,research-expense-ratio,研发强度比率,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,basic-surface,return-on-invested-capital,投入资本回报率(ROIC),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,return-on-operating-assets,经营性资产回报率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,growth,return-on-tangible-capital-rotc-mom-growth-rate,有形资本回报率环比增长率 (TTM),成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,basic-surface,roe-adjustment,规模调整后净资产收益率残差,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,roe-diluted-non-recurring,摊薄扣非净资产收益率（TTM）,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,roe-factor,期末摊薄净资产收益率 (Trailing Twelve Months ROE - TTM ROE),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,roe-mom-growth-net-asset-yoy-growth,权益报酬环比动量-净资产同比增速差,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,sale-enterprise-value,销售收入/企业价值比率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,sales-cash-ratio,经营活动现金收入比率(TTM),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,sales-revenue-growth-minus-inventory-growth,营收增长率-存货增长率差,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,sales-to-market-cap,销售收入市值比率 (Sales-to-Market Capitalization Ratio),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,quality,shareholder-earnings-to-market-cap,股东盈余市值比率,质量类因子建立在财报与股本口径上（ROIC/应计/留存收益/负债权益），加密无对应
+D,不适用,emotion,shareholder-number,流通股东户数因子,股东户数：加密持币地址数属链上数据，本仓未接
+D,不适用,basic-surface,single-quarter-asset-return-rate,单季度总资产报酬率同比变动,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,single-quarter-cost-growth-rate,单季度销售成本率同比变动率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,single-quarter-cost-rate,单季度营业成本率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,single-quarter-gross-profit-margin-yoy,单季度毛利率同比变化率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,growth,single-quarter-net-profit-yoy,单季度净利润同比增速,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报
+D,不适用,basic-surface,single-quarter-revenue-cost-growth-rate,单季度营业总成本同比增速,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,quality,single-return-on-invested-capital,季度投入资本回报率 (Quarterly ROIC),质量类因子建立在财报与股本口径上（ROIC/应计/留存收益/负债权益），加密无对应
+D,不适用,basic-surface,single-season-net-profit-growth-rate,单季度净利润率同比增速,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,specific-market-capitalization,残差市值偏离度,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,standardized-adjusted-operating-profit,标准化调整营业利润（TTM）,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,standardized-operating-profit,标准化营业利润(TTM),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,standardized-unexpected-earnings,标准化意外盈余,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,standardized-unexpected-revenue,标准化季度营收意外,营收意外：加密无财报与一致预期
+D,不适用,emotion,stock-click-ratio,个股相对点击量因子,个股点击量：无终端流量数据
+D,不适用,basic-surface,stock-issuance,Annual_Share_Issuance_Growth_Rate,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,supply-chain-position,供应链议价能力及资金占用因子,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,surplus-quality,应计质量,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,surplus-reserve-per-share,每股盈余公积金,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,tangible-capital-return-rate,有形资本回报率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,tangible-net-debt-ratio,有形净值负债率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,target-price-implied-return,分析师目标价隐含收益率,分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,tech,technology-momentum,科技关联加权动量因子,专利相似度：加密项目无专利数据
+D,不适用,emotion,top-10-shareholder-dispersion,十大股东持股分散度标准差,十大股东集中度：无对应披露（可近似为持币地址集中度，需链上数据）
+D,不适用,basic-surface,total-accrued-surplus,应计盈余比率（经标准化）,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,emotion,total-analyst-coverage,分析师覆盖率,分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,basic-surface,total-asset-net-profit-margin,总资产报酬率 (ROA),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,total-asset-operating-profit,总资产报酬率（TTM）,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,total-asset-return-rate,总资产回报率 (ROA),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,total-asset-turnover,总资产周转率(TTM),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,total-assets-cash-recovery-rate,资产现金回报率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,total-operating-expense-ratio,滚动总营业费用率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,unallocated-profit-per-share,每股未分配利润 (Retained Earnings Per Share),财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,unexpected-tax-expense,季度税费意外变动率,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,tech,valuation-deviation,估值偏离度(误差修正模型),估值偏离度需估值分母（P/B 等），加密无会计估值基准
+D,不适用,value,value-cash-flow-to-market-value,去杠杆化经营现金流/经营性净资产市值,价值类因子分母是账面价值/股息/现金流等会计量，加密无对应
+D,不适用,value,value-retained-earnings-per-share,每股留存收益,价值类因子分母是账面价值/股息/现金流等会计量，加密无对应
+D,不适用,tech,volume-ratio,集合竞价成交量占比复合因子,集合竞价制度：加密 7x24 连续交易，无开盘/收盘集合竞价，该口径不存在
+D,不适用,emotion,weighted-earnings-adjustment,分析师预测加权盈余修正幅度,分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,emotion,weighted-target-return,分析师预期收益率加权平均因子,分析师一致预期：加密无卖方覆盖与目标价体系
+D,不适用,basic-surface,year-over-year-growth-in-single-quarter-cost-expense-margins,单季度成本费用利润率同比增速,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,basic-surface,yoy-growth-in-working-capital,营运资本同比增速（YoY Working Capital Growth Rate）,财报科目类：加密永续无资产负债表/利润表/现金流量表
+D,不适用,growth,yoy-growth-rate-of-net-assets-per-share,每股净资产同比增速,成长类因子全部建立在财报科目上（营收/净利/EPS/研发/毛利），加密标的没有财报

@@ -341,10 +341,6 @@ def index_path(archive: Path) -> Path:
     return archive / INDEX_NAME
 
 
-def index_has_url(idx: Path, url: str) -> bool:
-    return index_find_row(idx, url)[2]
-
-
 def index_find_row(idx: Path, url: str) -> tuple[int | None, str | None, bool]:
     """找该 URL 的索引行：返回 (行号, 本地文件名, 是否已存档)。
 

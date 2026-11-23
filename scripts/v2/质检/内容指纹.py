@@ -32,8 +32,26 @@ r"""内容指纹（Q5/Q10 落地，2026-10-04）
   · ⚠️ **只排 partial，不排 fail**：fail 多为「上市日之前」的结构性不可愈失败
     （实测 funding 348 条/天），一并排除会让这些 key **永远进不了基线** ——
     那是**静默关掉检测能力**，比假报更糟。
+  · 🔴 **零行日不进基线**（2026-11-18 加，DEF-20261113-16）：当日该 key 现算 **0 行** ⇒
+    那不是「这一天的内容」，而是「这一天还没有数据」；把它记成一行 `n_rows=0` 的基线，
+    等于给一个**根本不存在的状态**发身份证 —— 补数那天就会以 `grown` 报出来，而 `grown`
+    默认不写回 ⇒ **那行 0 永远留在账本里**（实测：crypto `metrics_5m` 2026-11-12 的
+    `n_rows=0` 基线，就是 2026-11-13 13:29 一次写模式运行重建出来的；该日当时确实还没数，
+    11-18 已长到 149,072 行）。现口径 = **写模式直接不落这一行**，并在输出里计数
+    （`零行=N` / JSON `zero`），具名清单与「未定稿」同款（`zero_detail`）。
+    ⚠️ 与「未定稿」的区别：未定稿 = 有数但没长齐（< 源声明）；零行 = 一条都没有。
   · 跳过条数在输出里**显式报出**（`未定稿=N` / JSON `skipped`）——
     防止守卫过度排除而不自知。
+
+🔴 **2026-11-20 修订（基线水位判据，**变严**）**：上面几道守卫抓的是「本窗口里一条都没比过」——
+那时检测能力**已经**是空的。缺一道**提前**报警：门禁窗口是最近 **5 个交易日**（`--days 5`），
+而「该派 dev 跑写模式」的升级线写在提示词里是「基线超 **7 个自然日**」；跨周末时 5 个交易日
+≈ 7 个自然日 ⇒ **判红抢在派单之前**（11-20 实测：biz 五 key 各 4,342 行、止于 11-19，
+窗口 11-13/16/17/18/19 全无基线，而那次夜检基线年龄只有 6.7 天，没到派单线）。
+现口径 = **基线水位**：账本 `max(trade_date)` 落后数据侧最新交易日 **>1 个交易日 ⇒ WARN、
+>3 个 ⇒ FAIL**（`WM_WARN_GT` / `WM_FAIL_GT`，只给被派的 `biz` 接线）。为什么按**交易日**而不是
+自然日：用自然日每个周一都会 WARN（周五→周一 = 3 天），天天响就等于没响。
+这类「水位」判据与「窗口比对」判据是**两层**：水位管「正在被甩开」，比对管「已经甩开」。
 
 **分块**：按 --chunk 天一块「算 → 比 → 写」，因此 ① 有进度 ② 可中断续跑 ③ 单块失败不丢全部计算。
 
@@ -192,7 +210,13 @@ _CRYPTO_BATCH_PARTS = _CRYPTO_STATS_BATCH + (_CRYPTO_FUNDING_BATCH,)
 DOMAINS = {
     "biz": {"lake": "biz", "table": "fingerprint_log", "specs": _biz_specs(),
             "days_sql": "SELECT trade_date FROM import_log WHERE freq='1min' ORDER BY trade_date DESC",
-            "days_note": "import_log 1min"},
+            "days_note": "import_log 1min",
+            # 🔴 2026-11-20 加：**基线水位判据**（见 watermark_verdict）。起因 = 11-20 门禁报
+            #    「biz 的 1min/5min/15min/30min/1day 五 key 在本窗口一条都没比过」：基线历史
+            #    一直在（五 key 各 4,342 行、止于 2026-11-19），缺的是最近 5 个交易日的建档；
+            #    而「该派 dev 跑写模式」的升级线是 7 个自然日 ⇒ 判红抢在派单之前。
+            #    ⚠️ 只给 biz 接线：crypto 的基线由日更链每天写，没有这道缝（有也另有判据管）。
+            "watermark": True},
     "crypto": {"lake": "crypto", "table": "fingerprint_log", "specs": _crypto_specs(),
                "days_sql": "SELECT DISTINCT CAST(ts AS DATE) AS d FROM kline WHERE freq='1d' ORDER BY d DESC",
                "days_note": "kline 1d 的 UTC 日",
@@ -236,6 +260,12 @@ FP_VER = 1   # 指纹公式版本（**只作文档标记，不进哈希** ——
              #    改它不影响任何已有指纹的可比性 ⇒ **不 bump FP_VER**。只有改 `digest_of`
              #    或 `_crypto_specs/_biz_specs` 的聚合式才需要 bump 并 `--rebaseline`。
 
+#: 🔴 2026-11-20 加：**基线水位**判据的阈值 —— 账本 `max(trade_date)` 落后**数据侧最新
+#: 交易日**多少个**交易日**（不是自然日）。为什么按交易日：用自然日的话每个周一都会
+#: WARN（周五→周一 = 3 天），告警天天响就等于没有告警（本项目反复踩过的坑）。
+WM_WARN_GT = 1   # 落后 > 1 个交易日 ⇒ WARN（落后 1 天是正常的：当天数据可能还没定稿）
+WM_FAIL_GT = 3   # 落后 > 3 个交易日 ⇒ FAIL（门禁窗口只有 5 个交易日，再拖窗口就被掏空）
+
 
 def digest_of(key, day, n, v, ao, co, lo, hi):
     s = "%s|%s|%d|%d|%d|%d|%.6f|%.6f" % (
@@ -261,6 +291,83 @@ def classify(old, new_digest, new_rows):
     return "shrunk"         # 行数减少 ⇒ 同样可疑（删除/重算变少）
 
 
+def watermark_verdict(ledger_max, trade_days, warn_gt=WM_WARN_GT, fail_gt=WM_FAIL_GT):
+    """基线水位：账本最新日 vs **数据侧最新交易日** → `(state, behind, latest)`。
+
+    🔴 2026-11-20 加（起因是当天门禁的真红）。判据链本来是：
+      · 门禁窗口 = 最近 **5 个交易日**（`--days 5`，门禁.py:689）；
+      · 「该派 dev 跑写模式」的升级线 = 提示词里的「基线超 **7 个自然日**没更新」；
+    这两个数在**跨周末**时必然撞车：11-13(周四) 11:58 建档 → 11-20 02:40 夜检时基线年龄
+    **6.7 天 < 7 天**（还没到派单线），可窗口里 11-13/16/17/18/19 已**全部没有基线**
+    ⇒ 判红抢在派单之前（实测读数：biz 五 key 各 4,342 行、止于 11-19，缺的正是那 5 天）。
+    本判据把「窗口里一条都没比过」的滞后信号**提前**成「账本水位落后 N 个交易日」——
+    在窗口被掏空**之前**就红，而不是等它空了才红。
+
+    `trade_days` = 该域**已有数据**的交易日列表（`DOMAINS[...]["days_sql"]` 的结果，升序）。
+    用它而不是系统日历做尺子：数据层自己停更时另有判据（B2/数据水位/RW-3…）负责，
+    本判据只认「数据往前走了、基线没跟上」这一种病灶，避免两头停更时双重报警。
+
+    state：`ok` / `warn` / `fail` / `nobase`（账本空 ⇒ 无从判断；这种情况一定同时被
+    `zero_checked_keys` 判红，故这里不重复判红，只把读数报出来）。
+    """
+    latest = max(trade_days) if trade_days else None
+    if ledger_max is None:
+        return "nobase", None, latest
+    behind = sum(1 for d in trade_days if d > ledger_max)
+    if behind > fail_gt:
+        return "fail", behind, latest
+    if behind > warn_gt:
+        return "warn", behind, latest
+    return "ok", behind, latest
+
+
+def watermark_gate(entries):
+    """把各域的基线水位读数汇总成门禁结论 → `(ok, fails, warns)`。
+
+    抽成纯函数是为了**能被自检验牙**：把 `fail` 降级成 `warn`（或整条判据删掉）⇒
+    `_selftest_watermark` 必红。「改完判据没长牙」必须能被抓到 —— 本项目已踩过一次
+    （2026-10-29：自检 5/5 过、真跑写模式当场 NameError）。
+    """
+    fails = [x for x in entries if x.get("state") == "fail"]
+    warns = [x for x in entries if x.get("state") == "warn"]
+    return (not fails), fails, warns
+
+
+def _selftest_watermark():
+    """🔴 2026-11-20 加：**基线水位判据的验牙**（纯函数，不连库、不写盘）。
+
+    要钉住四件事：① 落后 4 个交易日必须 FAIL；② 落后 2 个必须 WARN；③ 落后 0/1 必须
+    **不报警**（天天误报的判据等于没有判据）；④ 阈值与接线没被顺手放宽 / 摘掉。
+    返回 `None` = 通过；返回字符串 = 失败原因。
+    """
+    try:
+        _days = [date(2026, 11, 2), date(2026, 11, 3), date(2026, 11, 4),
+                 date(2026, 11, 5), date(2026, 11, 6)]          # 5 个交易日，最新 11-06
+        cases = [
+            ("落后 4 个交易日 ⇒ fail（账本止于 11-02、数据已到 11-06）",
+             watermark_verdict(date(2026, 11, 2), _days)[0] == "fail"),
+            ("落后 2 个交易日 ⇒ warn",
+             watermark_verdict(date(2026, 11, 4), _days)[0] == "warn"),
+            ("落后 1 个交易日 ⇒ ok（当日数据可能还没定稿，不能天天报警）",
+             watermark_verdict(date(2026, 11, 5), _days)[0] == "ok"),
+            ("零落后 ⇒ ok", watermark_verdict(date(2026, 11, 6), _days)[0] == "ok"),
+            ("账本为空 ⇒ nobase（不重复判红，交由逐 key 守卫）",
+             watermark_verdict(None, _days)[0] == "nobase"),
+            ("汇总：有 fail ⇒ ok=False（把判据降级成 warn ⇒ 本条必红）",
+             watermark_gate([{"domain": "biz", "state": "fail", "behind": 4}])[0] is False),
+            ("汇总：只有 warn ⇒ ok=True（WARN 不拦交付）",
+             watermark_gate([{"domain": "biz", "state": "warn", "behind": 2}])[0] is True),
+            ("阈值没被放宽（WARN>%d / FAIL>%d）且 biz 已接线"
+             % (WM_WARN_GT, WM_FAIL_GT),
+             WM_WARN_GT == 1 and WM_FAIL_GT == 3
+             and DOMAINS["biz"].get("watermark") is True),
+        ]
+        bad = [n for n, okk in cases if not okk]
+        return None if not bad else "基线水位自检不过：" + "；".join(bad)
+    except Exception as e:                                       # noqa: BLE001
+        return "基线水位自检: %s: %s" % (type(e).__name__, e)
+
+
 def _selftest_write_path(dom_days=(date(2026, 1, 5),)):
     """🔴 2026-10-29 加：**写路径冒烟** —— 自检原先只测纯函数 `classify/digest`，
     而 `process(..., no_write=False)` 里的 `DOMAINS[domain]`（未定义名）**整天没被发现**
@@ -283,8 +390,8 @@ def _selftest_write_path(dom_days=(date(2026, 1, 5),)):
             "specs": {"k1": "SELECT 1, 1, 0, 0, 0, 0"},
             "days_sql": "SELECT DATE '2026-01-05'",
         }
-        cur, vb, dup, _sk, _un, _ud = process(con, dom, list(dom_days), ["k1"],
-                                              "fingerprint_log", no_write=False)
+        cur, vb, dup, _sk, _un, _ud, _z, _zd = process(con, dom, list(dom_days), ["k1"],
+                                                       "fingerprint_log", no_write=False)
         if len(cur) != len(dom_days):
             return "写路径冒烟: 条数不符 %d != %d" % (len(cur), len(dom_days))
         if vb or dup:
@@ -345,6 +452,55 @@ def _selftest_gap_heal():
         return "缺口补扫冒烟: %s: %s" % (type(e).__name__, e)
     finally:
         DOMAINS.pop("_gap_smoke", None)
+        con.close()
+
+
+def _selftest_zero_day():
+    """🔴 2026-11-18 加（DEF-20261113-16）：**零行日不建档的真跑路径冒烟**（内存库，不连 lake）。
+
+    构造：两天的夹具 —— D1 有 5 行、D2 **一行都没有**；跑**写模式** `process(...)`。
+    期望：账本只落 D1 那一行（`n_rows=5`），**D2 不得出现**（退回旧实现 ⇒ 账本 2 行、
+    其中一行 `n_rows=0` ⇒ 本条红）；`zero=1` 且 `zero_detail` 点名 D2（跳过必须可见）。
+
+    为什么值得一条回归：那行 0 一旦落库，**补数那天只会被判成 `grown`，而 grown 默认不写回**
+    ⇒ 假基线**永久留在账本里**，且没有任何判据会报它（实测 crypto `metrics_5m` 2026-11-12）。
+    返回 `None` = 通过；返回字符串 = 失败原因（与 `_selftest_write_path` 同口径）。
+    """
+    import duckdb as _dd
+    q = chr(39)
+    con = _dd.connect()
+    d1, d2 = date(2026, 1, 5), date(2026, 1, 6)
+    try:
+        con.execute("CREATE TABLE fingerprint_log (freq VARCHAR, trade_date DATE, "
+                    "n_rows BIGINT, digest VARCHAR, computed_at TIMESTAMP)")
+        con.execute("CREATE TABLE k (d DATE, n BIGINT)")
+        con.execute("INSERT INTO k SELECT DATE %s%s%s, 1 FROM range(5)" % (q, d1, q))
+        dom = {
+            "specs": {"k1": "SELECT count(*), sum(n), sum(n), sum(n), 0.0, 0.0 "
+                            "FROM k WHERE d = DATE '{d}'"},
+        }
+        cur, vb, dup, _sk, _un, _ud, nz, nzd = process(con, dom, [d1, d2], ["k1"],
+                                                       "fingerprint_log", no_write=False)
+        if vb or dup:
+            return "零行日冒烟: verify_bad=%s dup=%s" % (vb, dup)
+        if nz != 1:
+            return "零行日冒烟: zero=%d（应 1 —— 空日没被计进「零行」，跳过不可见）" % nz
+        if [str(x.get("date")) for x in nzd] != [str(d2)]:
+            return "零行日冒烟: zero_detail=%s（应点名 %s）" % (nzd, d2)
+        rows = con.execute("SELECT trade_date, n_rows FROM fingerprint_log "
+                           "ORDER BY trade_date").fetchall()
+        if len(rows) != 1 or str(rows[0][0]) != str(d1) or int(rows[0][1]) != 5:
+            return ("零行日冒烟: 账本 %s（应只有 %s / 5 行 —— 多出的那一行就是"
+                    "「把没有数据记成内容 0 行」的假基线）" % (rows, d1))
+        # 再跑一遍：零行日仍不许补上（幂等；否则「删了又长回来」照样会发生）
+        process(con, dom, [d1, d2], ["k1"], "fingerprint_log", no_write=False)
+        n0 = con.execute("SELECT count(*) FROM fingerprint_log WHERE n_rows = 0").fetchone()[0]
+        if n0:
+            return "零行日冒烟: 二次运行后账本出现 %d 行 n_rows=0（零行日被重建）" % n0
+        return None
+    except Exception as e:                                       # noqa: BLE001
+        return "零行日冒烟: %s: %s" % (type(e).__name__, e)
+    finally:
         con.close()
 
 
@@ -538,10 +694,12 @@ def _fixture_dom(dataset, freq):
 
 
 def self_test(verbose=False):
-    """判据自检（**给判据验牙**）：10 个场景必须全过，否则 rc=1。"""
+    """判据自检（**给判据验牙**）：全部场景必须全过，否则 rc=1。"""
     _wp = _selftest_write_path()
     _gh = _selftest_gap_heal()
     _gd = _selftest_declared_unit_no_double()
+    _zday = _selftest_zero_day()
+    _wm = _selftest_watermark()
     _hg = _heal_gap_days([date(2026, 11, 3), date(2026, 11, 4), date(2026, 11, 5),
                           date(2026, 11, 6), date(2026, 11, 9)],
                          date(2026, 11, 3), [date(2026, 11, 9)])
@@ -560,10 +718,17 @@ def self_test(verbose=False):
          _heal_gap_days([date(2026, 11, 9)], None, [date(2026, 11, 9)]) == ([date(2026, 11, 9)], [])),
         # 🔴 写路径冒烟（2026-10-29 加）：这是**唯一能抓到 `process` 里 NameError 的那条**
         ("写路径能真跑通（process(no_write=False) 不抛异常且落库）", _wp is None),
+        # 🔴 2026-11-18 加（DEF-20261113-16）：**零行日不建档** —— 退回旧实现（0 行也写进基线）
+        #    ⇒ 这条必红；它同时钉住「跳过要可见」（zero / zero_detail 点名）。
+        ("零行日（当天一条数据都没有）不落基线，且跳过可见；二次运行也不长回来",
+         _zday is None),
         ("缺口补扫真跑路径（run_domain 补写中间日 + 打印补扫说明）", _gh is None),
         # 🔴 2026-11-10 加：**账本两粒度不重复计数** + **分域假绿守卫点名**
         #    （crypto `checked=0 / underfilled=30` 却整轮判绿的根因回归；退回旧实现此条必红）。
         ("账本两粒度：unit 汇总行不许当明细再累加一次（否则全域 checked=0 假绿）", _gd is None),
+        # 🔴 2026-11-20 加：**基线水位**（水位落后 4 个交易日必须 FAIL、2 个必须 WARN、
+        #    0/1 个必须不报警）。删掉判据或把它降级成 WARN ⇒ 这条必红。
+        ("基线水位判据（%s）" % (_wm or "落后 4 日⇒FAIL / 2 日⇒WARN / ≤1 日⇒不报警"), _wm is None),
     ]
     # 🔴 2026-11-10（覆盖面 6/13 → 13）：批量化不许改 digest + 逐 key 覆盖守卫 + key_src 齐备。
     _bq = _selftest_batch_equivalence()
@@ -766,6 +931,11 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False,
     # 🔴 2026-11-10：「未定稿」原先只报个数 ⇒ 三十条全被跳过也只看到 `underfilled=30`。
     # 具名清单让它**指向具体 (key, 日) 与差多少**（"跳过的东西"必须能被看见）。
     under_detail: list = []
+    # 🔴 2026-11-18（DEF-20261113-16）：**零行日**（该 key 当天一条数据都没有）单独计数并具名
+    #    —— 它既不是「未定稿」（有数但没长齐），也不是「这一天的内容」，**不进基线**
+    #    （口径与起因见 docstring 同名条目）。
+    n_zero = 0
+    zero_detail: list = []
     # 批量档（2026-11-10）：一个"组"一天一条查询；取不到就直接回落逐 key 单查（结果等价，只是慢）。
     # 任何异常 ⇒ 整批放弃（`batch_by_day=None`）—— 优化失败不许影响判据本身。
     batch_by_day = None
@@ -793,6 +963,14 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False,
                     under_detail.append({"key": key, "date": str(d), "rows": n,
                                          "declared": int(_dec)})
                 continue   # 未定稿（行数未达源声明），跳过
+            # 🔴 2026-11-18（DEF-20261113-16）：**零行日不建档**（写模式尤其）——
+            #    0 行 = "这一天还没有数据"，不是"这一天的内容是 0 行"；记进基线后补数那天
+            #    只会以 grown 报出，而 grown 默认不写回 ⇒ 那行 0 **永久留在账本里**。
+            if n == 0:
+                n_zero += 1
+                if len(zero_detail) < _UNDER_KEEP:
+                    zero_detail.append({"key": key, "date": str(d)})
+                continue
             dg = digest_of(key, d, n, v, ao, co, lo, hi)
             old = stored.get((key, d))
             # 🔴 2026-10-08 L7-02：**行数增加（补齐）≠ 源改历史** —— 三类分开报，
@@ -809,7 +987,7 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False,
         # 现口径：唯一性是**只读判据**，no-write 下照样算（实测两库当前均无重复）。
         _dup = con.execute("SELECT count(*)-count(DISTINCT (freq, trade_date)) FROM %s"
                             % table).fetchone()[0]
-        return cur, [], _dup, len(skip), n_under, under_detail
+        return cur, [], _dup, len(skip), n_under, under_detail, n_zero, zero_detail
 
     import pandas as pd
     # 🔴 2026-10-05 review GATE-NEW-02：**changed 的键不写回** —— 旧 digest 留在账本里，
@@ -894,7 +1072,7 @@ def process(con, dom, days, keys, table, no_write, accept_grown=False,
     # 注：rows 只含**本次真的写进去**的键（changed/grown/shrunk 不在内）⇒ 写后核对不会把保留的旧 digest 判成错
     dup = con.execute("SELECT count(*)-count(DISTINCT (freq, trade_date)) FROM %s"
                       % table).fetchone()[0]
-    return cur, verify_bad, dup, len(skip), n_under, under_detail
+    return cur, verify_bad, dup, len(skip), n_under, under_detail, n_zero, zero_detail
 
 
 def _heal_gap_days(all_days, ledger_max, requested):
@@ -990,15 +1168,21 @@ def run_domain(con, name, a, quiet=False):
     slabs = [days[i:i + a.chunk] for i in range(0, len(days), a.chunk)]
     allcur, vb_all, dup, skipped, under = [], [], 0, 0, 0
     under_detail: list = []
+    zero, zero_detail = 0, []
     for si, slab in enumerate(slabs, 1):
-        cur, vb, d, nsk, nu, nud = process(con, dom, slab, keys, table, a.no_write,
-                                           accept_grown=bool(getattr(a, "accept_grown", False)),
-                                           accept_changed=bool(getattr(a, "accept_changed", False)))
+        cur, vb, d, nsk, nu, nud, nz, nzd = process(
+            con, dom, slab, keys, table, a.no_write,
+            accept_grown=bool(getattr(a, "accept_grown", False)),
+            accept_changed=bool(getattr(a, "accept_changed", False)))
         skipped += nsk
         under += nu
+        zero += nz
         for x in nud:
             if len(under_detail) < _UNDER_KEEP:
                 under_detail.append(x)
+        for x in nzd:
+            if len(zero_detail) < _UNDER_KEEP:
+                zero_detail.append(x)
         allcur += cur
         vb_all += vb
         dup = max(dup, d)
@@ -1008,11 +1192,35 @@ def run_domain(con, name, a, quiet=False):
    # ⚠️ 标签**刻意不用「跳过」二字**：门禁 scan_verdict 的 _SKIP_PAT
    # 是 (?:SKIP|未验|跳过)，会把这个健康域标成 +SKIP，每天顶一个噪声。
    # 实测 2026-10-07：写「未定稿跳过=7」⇒ 门禁出现 内容指纹 ✓0 +SKIP。
-            print("  [%s %d/%d] %s ~ %s  条=%d  改写=%d  补齐=%d  未定稿=%d+%d%s"
+            print("  [%s %d/%d] %s ~ %s  条=%d  改写=%d  补齐=%d  未定稿=%d+%d%s%s"
                   % (name, si, len(slabs), slab[0], slab[-1], len(cur), ch, gr, nsk, nu,
+                     "  零行=%d" % nz if nz else "",
                      "  !! 写后核对不过 %d" % len(vb) if vb else ""), flush=True)
+    # 🔴 2026-11-20 加：**基线水位**（判据与起因见 `watermark_verdict`）——
+    #    「数据往前走、基线没跟上」必须在窗口被掏空**之前**报警；本域没接线就跳过。
+    wm = None
+    if dom.get("watermark"):
+        try:
+            _r = con.execute("SELECT max(trade_date) FROM %s" % table).fetchone()
+            _led_max = _r[0] if _r else None
+        except Exception:                                        # noqa: BLE001
+            _led_max = None        # 账本不存在/读不到 ⇒ 当无基线（逐 key 守卫会判红）
+        if isinstance(_led_max, datetime):
+            _led_max = _led_max.date()      # 列类型若是 TIMESTAMP ⇒ 统一成 date 再比
+        _state, _behind, _latest = watermark_verdict(_led_max, all_days)
+        wm = {"state": _state, "behind": _behind,
+              "ledger_max": str(_led_max) if _led_max else None,
+              "latest": str(_latest) if _latest else None}
+        if not quiet:
+            print("  [%s] 基线水位：账本止于 %s，数据侧最新交易日 %s ⇒ 落后 %s 个交易日（%s）"
+                  % (name, wm["ledger_max"] or "-", wm["latest"] or "-",
+                     "-" if _behind is None else _behind, _state.upper()), flush=True)
     return {"domain": name, "days": len(days), "keys": keys, "chunks": len(slabs),
+            "watermark": wm,
             "skipped": skipped, "underfilled": under, "under_detail": under_detail,
+            # 🔴 2026-11-18（DEF-20261113-16）：零行日（当天一条数据都没有）—— **不进基线**，
+            #    但必须能被看见（与「未定稿」同款的具名清单；计数不受清单上限约束）。
+            "zero": zero, "zero_detail": zero_detail,
             # 🔴 2026-11-10（覆盖面 6→13 的**配套守卫**）：哪些 key 本窗口里**真的比过基线**。
             #    "声明的 key" ≠ "有牙的 key" —— 新加的 key 若没有基线（或整窗被跳过），
             #    它就一条都没比 ⇒ `checked` 总数照样 > 0，但那个 key 的检测能力等于**没开**。
@@ -1139,6 +1347,29 @@ def main() -> int:
               "      处置：`" + "%PY% scripts\\v2\\质检\\内容指纹.py --domain " + _dom0
               + " --days " + str(_days0) + "`（**写模式**建档）后重跑。")
         ok = False
+    # 🔴 2026-11-20 加（**变严**）：**基线水位** —— 账本落后数据侧最新交易日 >1 个 ⇒ WARN、
+    #    >3 个 ⇒ FAIL（判据与起因见 `watermark_verdict`）。与上面两道守卫的关系：
+    #    逐 key / 分域守卫是「窗口里已经比对不到」→ 那时检测能力**已经**是空的；
+    #    水位判据是「账本正在被甩开」→ 在窗口被掏空**之前**就红。2026-11-20 实测：
+    #    升级线写「7 个自然日」而窗口是「5 个交易日」，跨周末必然撞车 ⇒ 判红抢在派单之前。
+    wm_all = [dict(r["watermark"], domain=r["domain"]) for r in results if r.get("watermark")]
+    wm_ok, wm_fail, wm_warn = watermark_gate(wm_all)
+    _wm_txt = lambda xs: "；".join(                      # noqa: E731
+        "%s 账本止于 %s，数据侧最新交易日 %s ⇒ 落后 %s 个交易日"
+        % (x["domain"], x["ledger_max"] or "-", x["latest"] or "-", x["behind"]) for x in xs)
+    if not wm_ok:
+        # ⚠️ 这段**不许出现 `%` 格式化**：正文里有字面量 `%PY%`，一旦整串走 `%`
+        #    就得转义成 `%%PY%%`，2026-11-20 实测漏转义 ⇒ 直接在 FAIL 分支上 TypeError 崩掉
+        #    （`not all arguments converted`）—— 绿态永远走不到这里，所以只在红态暴露。
+        print("FAIL：基线水位落后 —— " + _wm_txt(wm_fail) + "\n"
+              "      —— 水位判据（>" + str(WM_FAIL_GT) + " 个交易日即 FAIL）："
+              "数据往前走而基线没跟上 = 检测能力在缩水，等窗口里出现「没比过」就已经晚了。\n"
+              "      处置：`%PY% scripts\\v2\\质检\\内容指纹.py --domain " + wm_fail[0]["domain"]
+              + " --days 5`（**写模式**建档）后重跑。")
+        ok = False
+    elif wm_warn:
+        print("WARN：基线水位落后 —— " + _wm_txt(wm_warn)
+              + "（>%d 个交易日即 FAIL；>%d 个即 WARN）" % (WM_FAIL_GT, WM_WARN_GT))
     # 真·源改历史 = 行数不变而内容变 / 行数变少；「补齐」（行数增加）不判红（见 docstring）。
     rewrite = changed + shrunk
 
@@ -1151,15 +1382,27 @@ def main() -> int:
                                                 "underfilled": r.get("underfilled", 0),
                                                 # 具名清单（截断在 _UNDER_KEEP 条，计数不受限）
                                                 "underfilled_detail": r.get("under_detail", []),
+                                                # 🔴 2026-11-18（DEF-20261113-16）：零行日
+                                                # —— 当天一条数据都没有 ⇒ **不进基线**
+                                                "zero": r.get("zero", 0),
+                                                "zero_detail": r.get("zero_detail", []),
                                                 "verify_failed": len(r["verify_bad"]),
                                                 # 2026-11-10：本窗口**真比过基线**的 key（逐 key 覆盖的证据）
                                                 "keys_compared": r.get("keys_compared", []),
+                                                # 🔴 2026-11-20：基线水位（账本 vs 数据侧最新交易日）
+                                                "watermark": r.get("watermark"),
                                                 "dup_rows": r["dup"]} for r in results],
                                    # 分域假绿守卫的点名结果（空 = 每个域都真比过）
                                    "checked_zero_domains": zero_doms,
                                    # 逐 key 覆盖守卫的点名结果（空 = 13 个 key 每个都至少比了一条）
                                    "checked_zero_keys": [{"domain": d, "key": k}
                                                          for d, k in zero_keys],
+                                   # 🔴 2026-11-20：基线水位（空 = 该域没接线）
+                                   "watermark": wm_all,
+                                   "watermark_fail": [x["domain"] for x in wm_fail],
+                                   "watermark_warn": [x["domain"] for x in wm_warn],
+                                   "watermark_thresholds": {"warn_gt": WM_WARN_GT,
+                                                            "fail_gt": WM_FAIL_GT},
                                    "checked": checked, "new": new,
                                    "changed": len(changed), "shrunk": len(shrunk),
                                    "grown": len(grown),
@@ -1170,9 +1413,20 @@ def main() -> int:
         return 0 if (ok and not rewrite and checked > 0) else 1
 
     print("内容指纹（%s）" % " + ".join(r["domain"] for r in results))
-    print("  合计 %d 条（新增 %d）/ **检出历史改写 %d**（另：补齐 %d、缩水 %d、未定稿 %d）"
+    print("  合计 %d 条（新增 %d）/ **检出历史改写 %d**（另：补齐 %d、缩水 %d、未定稿 %d、零行 %d）"
           % (checked, new, len(rewrite), len(grown), len(shrunk),
-             sum(r.get("underfilled", 0) for r in results)))
+             sum(r.get("underfilled", 0) for r in results),
+             sum(r.get("zero", 0) for r in results)))
+    # 🔴 2026-11-18（DEF-20261113-16）：零行日**具名**（同「未定稿」口径）——
+    #    "不建档"这件事必须能被看见，否则"没检查"与"没有数据"无从区分。
+    _zero_all = [dict(x, domain=r["domain"]) for r in results for x in r.get("zero_detail", [])]
+    if _zero_all:
+        print("  「零行日」明细（当天一条数据都没有 ⇒ **不落基线**；补数后照常建档，"
+              "前 %d 条）：" % min(len(_zero_all), 12))
+        for x in _zero_all[:12]:
+            print("    [%s] %-10s %s" % (x["domain"], x["key"], x["date"]))
+        if len(_zero_all) > 12:
+            print("    ...（共 %d 条）" % len(_zero_all))
     # 🔴 2026-11-10：未定稿**具名**（原先只有个数）—— "被跳过的东西"必须能被看见，
     #    否则「跳过」与「不检查」无从区分（本次假绿正是 30 条全被跳过而不自知）。
     _under_all = [dict(x, domain=r["domain"]) for r in results for x in r.get("under_detail", [])]

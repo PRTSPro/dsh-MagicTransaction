@@ -1,16 +1,8 @@
 # AGENTS.md — A-data 分钟库 AI 协作指引
 >
-> **渐进式披露（2026-09-23 重构；2026-10-18 瘦身）**：本文件 = **必驻层**，只保留
-> **偏好 / 铁律 / 边界 / 指针**；任何"历史演进、实测数字、逐条案例、子命令细节"都不在这里
-> —— 命中下方索引场景时，再读 `.agents/docs/` 对应文档。
->
-> **新鲜度约定**：项目结构、关键参数实测值、迁移进度一有变化 —— **先改本文件与对应 docs 再交付**；
-> 每轮任务收尾自检：本轮是否改变了结构 / 参数 / 进度？
->
-> 🔴 **必驻层预算（2026-10-18 定）**：本文件 **≤ 420 行 / ≤ 52 KB**（当前值见体检输出，别在本行写死读数）。
-> 判据 = `%PY% scripts\v2\质检\必驻层体检.py`（门禁「必驻层」域）——**超预算判红**。
-> 要加内容先问一句：**"不读这句会不会做错事？"** 不会 ⇒ 写进 docs 并在此加一行指针。
-> 历史上本文件涨到 **836 行 / 122 KB**。
+> **渐进式披露**：本文件 = **必驻层**，只留 **偏好 / 铁律 / 边界 / 指针**；「历史演进、实测数字、逐条案例、子命令细节」一律进 `.agents/docs/`（按下方索引按需读）。
+> **新鲜度约定**：结构 / 关键参数 / 迁移进度一有变化 ⇒ **先改本文件与对应 docs 再交付**（每轮收尾自检：本轮有没有改变结构 / 参数 / 进度？）。
+> 🔴 **预算 ≤ 420 行 / ≤ 52 KB**（当值见体检输出）；判据 = `%PY% scripts\v2\质检\必驻层体检.py`（门禁「必驻层」域，超预算判红）。**要加内容先问：「不读这句会不会做错事？」不会 ⇒ 写 docs + 在此加一行指针。**
 
 ## ★ 投资偏好（**老板 2026-10-16 定，最高优先级**）
 
@@ -52,17 +44,15 @@
 
 | 场景 | 详情文档 |
 |:--|:--|
-| 产品愿景 / TUI 三形态 / 运维形态 / 推进顺序 | `.agents/docs/投资系统总纲.md`（§附：产品方向与推进） |
-| Rust 四环工作流 / workspace / 冷编清单 | `.agents/docs/md_tools子命令速查.md`（2026-10-20 起并入） |
-| **md_tools 每个子命令（用法 + 踩坑台账）** | `.agents/docs/md_tools子命令速查.md` |
-| 关键路径 / 数据规格速查 | `.agents/docs/投资系统总纲.md`（§附：关键路径与数据规格） |
+| 产品愿景 / TUI 三形态 / 运维形态 / 推进顺序 · **关键路径 / 数据规格速查** | `.agents/docs/投资系统总纲.md`（两节都在 `§附`） |
+| Rust 四环工作流 / workspace / 冷编清单 / **md_tools 每个子命令（用法 + 踩坑台账）** | `.agents/docs/md_tools子命令速查.md` |
 | v2 管线配方（日更十步 / 质检 / 财务） | `.agents/docs/高频任务配方.md` |
 | **日更编排 / 补数据怎么跑**（机械编排器 = **唯一入口**；实况 `%PY% scripts\v2\日更机械.py --plan`，分族 `--phase ingest|derive`） | `.agents/docs/日更编排.md` + 技能 `data-cli` `references\日更十步.md` |
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | `.agents/docs/CLI接口规范.md`（§6 = 帮助与参数守卫现状） |
 | **★ CLI 清单（有哪些 CLI、怎么调、有没有 `--help`/`--json`）** | `.agents/docs/CLI清单.md`（机械生成：`质检\CLI体检.py --write-doc`；判据 = 门禁「CLI 契约」域）。**统一入口 = `%PY% scripts\v2\adata.py <域> <动词>`**（`adata help` 列出全部；域/命令唯一真相 = `scripts\v2\CLI注册表.py`，判据 = 门禁「CLI 注册表」域） |
 | **契约冻结清单**（envelope / 挂载层 / 语义契约，**只许加不许改**；判据门禁「契约兼容性」域） | `.agents/docs/契约冻结清单.md` |
 | **已知陷阱全集**（动手前命中场景先查） | `.agents/docs/已知陷阱.md` |
-| **★ 全项目门禁 / 交付前自检**（**分档**：默认 `--affect P`；全量=`--full --yes`（无旗标/单独 `--fast`/非 tty 无 `--yes` ⇒ rc=2 拒绝）；域数/耗时见 `--dry-run --full`；任一域硬失败即 rc=1） | `%PY% scripts\v2\质检\门禁.py --affect P\|--sec\|--dev\|--only 名\|--full --yes`；域清单 → `.agents/docs/门禁域清单与演进.md` |
+| **★ 全项目门禁 / 交付前自检**（**分档**：默认 `--affect P`；全量=`--full --yes`（无旗标/单独 `--fast`/非 tty 无 `--yes` ⇒ rc=2 拒绝）；域数/耗时见 `--dry-run --full`；任一域硬失败即 rc=1）🔴 **全量不是"保险"，见 5b** | `%PY% scripts\v2\质检\门禁.py --affect P\|--sec\|--dev\|--only 名\|--full --yes`；域清单 → `.agents/docs/门禁域清单与演进.md` |
 | **门禁域清单**（每域叫什么 / 判据 / 抓什么 / 演进）· **B0~B4 结案** | `.agents/docs/门禁域清单与演进.md` + `.agents/docs/门禁重构_B0-B4_结案.md` |
 | **域演进与审查记录**（各域历次审查 / 修复批次 / 策略结论数字 / 源侧坑 / 性能基线） | `.agents/docs/域演进与审查记录.md` |
 | 工作区目录 / 命名 / 存放边界细则 | `.agents/docs/投资系统总纲.md`（§附：文件与工作区约定） |
@@ -78,6 +68,7 @@
 | **技能体系**（frontmatter 铁律 / 技能不存在怎么查 / 体检与镜像 / 子代理资产化） | `.agents/docs/技能体系.md` |
 | **DSH 升级与版本适配** | `.agents/docs/DSH升级与适配.md` |
 | **因子(alpha)研究系统**（DSL / 注册表 / 严格门 / 组合层 §10~§18 / note §19）· **因子→策略六道闸**（池先行→全库筛选→诊断→组合→口径对齐→验证→上线）· **策略研发方法论**（信号族路径：四问立项 / 三资产矩阵 / 五层归因 / 参数vs逻辑 / 口径前置 / 验证阶梯 / 上线判据与下线条件） | `.agents/docs/因子系统.md` §18；知识库 METHOD-005；`.agents/docs/策略研发方法论.md` |
+| **★ 研究工场**（假说产能：面板→假说/因子→自家口径评价→报告；后端自报读数不进结论） | `.agents/docs/研究工场.md` + `apps/research_lab/cli.py` |
 | **加密域**（数据源协议 / 完整性 / 逐符号缺口 / 维持保证金 / §8 §11 §15）· **历次审查与迁移记录** | `.agents/docs/加密域数据源与完整性.md`；`.agents/docs/域演进与审查记录.md`（§附：加密域审查与迁移记录） |
 | **加密订单流数据方案**（可行性 · 体量 · 链路改造 · **未实施**） | `.agents/docs/加密订单流数据方案.md` |
 | **ETF 域**（迁移口径 / 单位归一 / 池族 / 池调参 / 已知缺陷） | `.agents/docs/ETF域迁移与池子系统.md` |
@@ -101,15 +92,14 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 （不是我们没取）。J3 实测覆盖率：`ann` **7.52%**、`crypto.kline` **19.79%**；`idx` / `fut` / `rep` 可。
 老板口径：**诚实登记、不假造数据、不为此破「业务层不参与备份」的原口径**。
 **J3 逐域卡点（2026-10-18 查清，别重复调研；完整表 → `%PY% scripts\v2\质检\业务层重建.py` docstring）**：
-已实现 **`idx`**（门禁内 PASS）与 **`pools`**（31 池逐值 0/0）；`fin` 三步链（建库 DDL **无脚本、历史手工建**）
-只通 ②③ ⇒ **仍不可从零重建**；`ind` 端到端未验证；`biz` 只能抽样日；`fut` 需原始层回放；`etf`/`news` 不适用。
+已实现 **`idx`**（门禁内 PASS）与 **`pools`**（31 池逐值 0/0）；`fin`/`ind`/`biz`/`fut` **仍不可从零重建**
+（逐域卡点正本 = `scripts\v2\质检\业务层重建.py` docstring；`etf`/`news` 不适用）。
 `lakedb.lake_attach(catalog_override=…, data_override=…)` 可挂到别处目录（省略时行为不变；细节见其 docstring）。
 
 **在役 9 个 lake**（`ducklake*\`，各自 `catalog.db` + `data\*.parquet`，MVCC 读写并发）：
 `biz`（业务层 A 股）/ `fin`（财务）/ `idx`（指数）/ `pools`（股票池）/ `ind`（指标）/
 `crypto` / `ann`（公告）/ `rep`（研报）/ `fut`（期货）。`bt`（冻结库）**已退役删除**（注册项暂留、挂载即失败）。
-统一挂载层 = `scripts\v2\lakedb.py`（Python）/ `main.rs::LakeSpec`（Rust）；`ADATA_DB_MODE=legacy` 仅为
-"从快照恢复出旧单体库"时的形态开关（旧库 2026-09-29 已删）。
+统一挂载层 = `scripts\v2\lakedb.py`（Python）/ `main.rs::LakeSpec`（Rust）；`ADATA_DB_MODE=legacy` 只为"从快照恢复出旧单体库"的形态开关（旧库 2026-09-29 已删）。
 
 - **业务层 biz**：事实层 parquet（D 盘 `fact\1min\`）→ 复权入库（`build-biz`）→ 5/15/30min 物化 + 日K + 视图。
 - **指数 `ducklake_idx`**：**19 只 = 9 宽基 + 10 中证行业**，腾讯免费源日更；`md_tools status` 的 `index_db` 行。
@@ -117,13 +107,10 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
   `long_short` / `taker_ratio` / `symbol_meta` / `import_log` / `fingerprint_log` / `metrics_5m` / **`daily_universe`** / **`funding_effective`**；**6 张事实表（kline + 5）各带 `src`/`rebuildable`/`is_gap`/`src_diff`**（口径 = 台账，见 docs）；
   落地 = `scripts\v2\落地\加密日更.py`（原始层）+ `加密事实层.py`（事实层 + 台账）+ `加密重建.py`（业务层 v2）—— **七步入库顺序见技能 `crypto-cli`，漏 ②`--plan`/④`--emit-day-source` 会被拒写**；
   查询 = `md_tools crypto status|query|overview`（**水位按逐标的覆盖率分位报**：`新鲜/总` + `中位落后(h)` + `p90`，不用全库 `max(ts)`；并打印**当前指向哪个库**）；质检 = `加密质检.py`（**C0~C19，35 个 ID**：C15b = 事实层↔业务层内容一致 / C16 = 逐日逐档标的覆盖率 / C17 = magic 目标↔持仓；C15b 仅 `--full`）；`md_tools status` 的 `crypto` 行（**只报不判**）。
-  🔴 **节奏（2026-10-31 老板令，**覆盖** 2026-10-20 的"每小时只落原始层"）：加密日更 = **每天一次、集中批处理** —— `--phase cryptobatch` 十步（十步清单 → 技能 `crypto-cli`）；
+  🔴 **节奏（2026-10-31 老板令，**覆盖** 2026-10-20 的"每小时只落原始层"）：加密日更 = **每天一次、集中批处理** —— `--phase cryptobatch` **十一步**（b0b 注册表刷新 + b0c/b0d 真值元数据；b5/b5b/b6 已拆到 14:00 `cryptoarchive`；清单 → 技能 `crypto-cli`）；
   🔴 **载体（2026-11-03 改造，`REQ-20261103-07` 已 closed；**取代** 11-02「Windows 任务」口径）**：数据日更 = **DSH 原生插件** `apps\dsh_data_daily\`（独立调度器+仪表盘）；唯一真相 = 其 `tasks.json`：`crypto-batch`（cron `30 8 * * *`、enabled、`catchUp=once`）跑 `--phase cryptobatch` + `crypto-retry-1115`/`crypto-retry-1515`（11:15/15:15 带闸重试）+ `crypto-online-c8`（周日 03:00）。🔴 **`A-data *` Windows 任务全 Disabled 是预期状态、不许重建**（会与插件双跑抢 crypto 写锁）。判据 = `--self-test` ⑬b'。
-  旧口径（每小时 c1 只取 2 档）**已废**（覆盖率靠运气）。旧 `--phase cryptonight`（n0~n4）保留作**手动补跑/夜间兜底**；判据 = `--self-test` ⑬b/⑬i（批处理十步齐备 + 日=UTC 昨天）。
-  🟢 **2026-10-29 重建收官、写链已解闸**（重刷单元数/物理文件读数 → 技能 `crypto-cli` `references\变更与口径.md`）：V1~V8 全绿；**C3 = 13,055 存量缺口已 accepted**（架构限制：c1 每小时 2 档追不上新上架，**判据不放宽**）⇒ 目标 ⑤ 改判「连续 3 天：覆盖率 ≥95% + C7/C12a/C12b 全绿 + **C3 净变化 ≤ 0**」。
-  三层落点（**动加密任何一层前先读**）：原始层 `D:\A-data\raw\crypto\` · 事实层 `D:\A-data\fact\crypto\<dataset>\[<freq>]\<YYYY-MM>\<YYYY-MM-DD>.parquet` · 台账 `D:\A-data\fact\crypto\_state\day_source.parquet`（**22,961 单元**，`src/rebuildable/is_gap` 唯一真源；⚠️ **不在仓根 `_state\`**）· 期望清单 `E:\A-data\_state\加密事实层_期望清单.json`。
-  🆕 **2026-10-29 生产就绪轮**（补数行数/各频率水位读数 → 同上 references）：新增 **C16**/**n2b**/**⑬h**。🔴 **四坑**（`--symbols` 切片只覆盖 2 只 / 1m 单天 19.4GB 要分批 ≤130 只 / 切片被 raw_short 压掉 / 补完原始层必重做事实层）→ 正本 `工作区\加密生产就绪_20261029\` · docs **§37.7**。
-  > 重建正本 = `工作区\加密业务层重建_20261028\`（方案_20261028 / 会话收尾_20261030 / 技术债结账）；演进（预算/水位/C3 两桶/逐标的水位缺口/增量窗口，2026-10-14~17）→ `.agents/docs/加密域数据源与完整性.md` §8 §15 §20。
+  旧口径（每小时 c1 只取 2 档）**已废**（覆盖率靠运气）。旧 `--phase cryptonight`（n0~n4）保留作**手动补跑/夜间兜底**；判据 = `--self-test` ⑬b/⑬i/⑬i'（步齐备 + 日=UTC 昨天）。
+  🟢 **2026-10-29 重建收官、写链已解闸**：V1~V8 全绿；**C3 = 13,055 存量缺口已 accepted**（架构限制，**判据不放宽**）⇒ 目标 ⑤ = 连续 3 天「覆盖率 ≥95% + C7/C12a/C12b 全绿 + **C3 净变化 ≤0**」；C16/n2b/⑬h 与**四坑**（符号切片 / 1m 分批 ≤130 只 / raw_short 压切片 / 补完原始层必重做事实层）→ 技能 `crypto-cli` `references\变更与口径.md` · docs §37.7；重建正本与演进史 → `工作区\加密生产就绪_20261029\`、`工作区\加密业务层重建_20261028\`、`.agents/docs/加密域数据源与完整性.md` §8 §15 §20。
 - **公告 `ducklake_ann`**：3 张表 = `ann_master`（唯一键 `ann_id`）/ `ann_import_log`（逐日账本 + 完整性门）/
   `ann_md_index`；落地 = `scripts\v2\落地\公告日更.py`（**日更 ⑧c 步**）+ `公告事件派生.py`（→ 投影
   `ducklake_fin.ann_forecast/ann_express/ann_disclosure`）；正文存档 = `ann_md\<YYYY>\<YYYY-MM-DD>\<ann_id>.md`；
@@ -156,21 +143,16 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 > **应用层 apps（10：live / live_core / live_crypto / strategy / strategy_rs / sim_train_rs / dsh_adata_console / dsh_data_daily / dsh_modes_preset / dsh_chart_board）→ `apps/README.md`**。
 
 **配套整仓快照备份** `G:\A-data_snapshots\`（`md_tools backup snapshot|list|prune|verify|restore|anchor|auto|hook`）：
-硬链接去重 + 时间桶保留 + 空间守卫；🔴 **业务层 9 个 `ducklake*` 不进任何档**（2026-10-17 老板令，
-`backup.rs::EXCLUDE_PREFIXES`；旧口径"9 个 lake 全在 light 档 / 双档内容等同"**已作废**）—— **恢复 = 回拷 + 重建业务层**；
-挂日更序列第 ⑨ 步（走 `auto` 节流，不再直接 `snapshot`）；自动备份 = 写方挂钩 `notify_backup()` 为主 + 计划任务兜底（每 120 分钟醒一次）；
-**节奏 🔴 1440 分钟 = 一天一份（老板 2026-10-20 令；旧 480 分钟/≤3 份/天已作废）·
-`cmd_auto` 有**策略下限**（`--min-interval` 只能更保守、`ADATA_BACKUP_MIN_INTERVAL_FLOOR=0` 可关）·
-手动"立刻打一份"用 `backup snapshot`（不受节流）· 删除改成周末夜间一次性窗口**；
-代价 = **RPO 从 8h 变 24h**（老板已知并拍板）；改 1440 的实测依据与残骸清理过程 → `.agents/docs/备份体系.md`。
-判据 = 门禁「备份域」`scripts\v2\质检\备份体检.py`（**B1~B8 + B10 + B11，无 B9**；61 例自检）。口径正本 → `.agents/docs/备份体系.md`。
-⚠️ 恢复演练 PASS 过（读数 → `.agents\docs\域演进与审查记录.md`），但**尚未按"在役 9 lake"形态重跑**（现行形态 = 业务层 EXCLUDE + 恢复走「回拷 + 重建」；见 备份体系 §9.1）。
+硬链接去重 + 时间桶保留 + 空间守卫；🔴 **业务层 9 个 `ducklake*` 不进任何档**（`backup.rs::EXCLUDE_PREFIXES`）—— **恢复 = 回拷 + 重建业务层**；
+挂日更第 ⑨ 步（走 `auto` 节流）；自动备份 = 写方挂钩 `notify_backup()` 为主 + 计划任务兜底。
+**节奏 🔴 1440 分钟 = 一天一份（老板 2026-10-20 令；旧 480 分钟/≤3 份/天作废）· `cmd_auto` 有策略下限（`--min-interval` 只能更保守、`ADATA_BACKUP_MIN_INTERVAL_FLOOR=0` 可关）· 手动立刻打一份用 `backup snapshot`（不受节流）· 删除走周末夜间窗口**；代价 = **RPO 8h→24h**（老板拍板）。
+判据 = 门禁「备份域」`%PY% scripts\v2\质检\备份体检.py`（**B1~B8 + B10 + B11，无 B9**；61 例自检）；正本 → `.agents/docs/备份体系.md`（§9.1 = 「恢复演练尚未按在役 9 lake 形态重跑」）。
 
-> **v1 冻结层已于 2026-09-22 退役删除**；现行只有 v2 一层，下文路径与配方均为 v2（旧 v1 路径引用已失效）。
+> **v1 冻结层已于 2026-09-22 退役删除**；现行只有 v2 一层。
 
 ## 硬性约定（新功能一律照此设计，验收必查）
 
-> 原「三条」（人机双接口 / 非交互可降级 / 可读性达标）+ 第 4 条（不确定就查）+ 第 5 条（职责与授权）。编号对代码引用无影响（源码里「硬性约定一/二/三」仍指前三条）；案例 → `.agents/docs/域演进与审查记录.md`。
+> 前三条 = 人机双接口 / 非交互可降级 / 可读性达标（源码里仍叫「硬性约定一/二/三」）；案例 → `.agents/docs/域演进与审查记录.md`。
 
 1. **人机双接口**：同一功能同时给出
    - **机器接口**：结构化子命令 + `--json`（或 NDJSON）输出 —— 稳定 schema、退出码有语义、可解析；
@@ -205,7 +187,7 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
      （去掉守门 / fail-closed 改静默降级 / 放宽写入范围 / prod 预设能力面）—— "安全边界不许由被约束者自己松绑"不变，
      夜间轮次按上一条由授权覆盖（留痕 + 可回滚）。
    - **方向：越来越自动化、越来越自跑** —— 凡"每天都要人判断一次"的环节，要么**做成判据**、要么**grill 一次问清后自跑**；**自动化承诺必须带判据**，否则静默腐烂。
-   正本（随预设注入每个新会话）见 `apps\dsh_modes_preset\cordis.patch.yml` 的 dev persona。
+5b. 🔴 **门禁按改动面跑，全量不是"保险"**（老板 2026-11-17 批）：默认 `--affect`；跨 `scripts\v2` 公共层 / 日更链 / 门禁本体才 `--full --yes`。细则 → `.agents\docs\门禁域清单与演进.md` §门禁范围。
 
 ## 硬约束（违反会出错或损坏数据）
 
@@ -356,31 +338,24 @@ A 股分钟级行情库：**后复权 1min（35.4 亿行 × 4313 交易日，202
 - 代理环境变量 `HTTP_PROXY/HTTPS_PROXY` 本机不可用 → 脚本已内置清空；requests 还会读注册表代理，
   故 https 请求必须 `Session().trust_env = False`（见 SKILL.md 铁律 1）
 - 全部脚本使用 `E:\A-data` 内的**绝对路径**，可在任意工作目录运行
-- ⚠️ **PowerShell（2026-10-19 复测）**：`pwsh`（**7.6.7**）本机**可用**（bash 与 DSH `pwsh` 工具都跑得通）；
-  **10 条 A-data 计划任务**（2026-11-07 实测，**全部 Disabled = 预期态**，见上条载体）**全部直接调 `python.exe`/`md_tools.exe`，一条都不经 PowerShell**。
-  历史/将来：若用 `powershell.exe`（5.1）跑含中文的 `.ps1`，它读**无 BOM** 的 UTF-8 会按 GBK 解析
-  ⇒ 那种脚本仍须存成 **UTF-8 with BOM**（旧文案「本机没有 PowerShell 7」已作废）。
-  🔴 **这条不只对 .ps1 成立**：`(Get-Content f) -replace ... | Set-Content f` 这种往返会**把任何无 BOM 的
-  UTF-8 文件里的中文整片变成乱码**（实测 `crates\sim_core\src\lib.rs`）。**改仓库里的任何文本文件
-  （含 .rs/.py/.md/.json）一律用 `edit`/`write` 工具或 Python 二进制模式**，**不要**用
-  `Get-Content|Set-Content` / `Out-File` / `Add-Content` 往返。
-  **收尾自检**：改动过的文本文件里 grep 乱码特征字 `锛|鈥|鍙|鏄|浠`，命中即还原重做。
+- ⚠️ **PowerShell**：`pwsh`（7.6.7）本机可用；**10 条 A-data 计划任务全部 Disabled = 预期态**（见上条载体），且全部直接调 `python.exe`/`md_tools.exe`（不经 PowerShell）。
+  ⚠️ `powershell.exe`（5.1）读**无 BOM** 的 UTF-8 会按 GBK 解析 ⇒ 含中文的 `.ps1` 须存成 **UTF-8 with BOM**。
+- 🔴 **改仓库里的任何文本文件（含 .rs/.py/.md/.json）一律用 `edit`/`write` 或 Python 二进制模式**：`(Get-Content f) -replace … | Set-Content f` 这种往返会**把无 BOM UTF-8 里的中文整片变成乱码**（实测 `crates\sim_core\src\lib.rs`）；收尾自检 = 在改动过的文件里 grep 乱码特征字 `锛|鈥|鍙|鏄|浠`。
 - **★ 长任务分前后台（老板 2026-10-19 定，所有会话都要照做）**：**预计 >5min 的一律后台跑**，
   5min 以内前台直接跑。后台 = `pwsh run_in_background`（拿 job id，`job_output` 收）/ `workflow run_in_background` /
   `subagent`·`spawn_teammate`（异步，完成会通知）；⚠️ `ops_bash` **无后台能力**，长活别用它硬扛。
   **≥5min 的典型活**：冷编 / `build.py build` 全量 / `test --release` 全 target（~484 例）/ 亿级行扫描 /
   `门禁.py --full --yes` / 日更全序列 / 深度审查；**估不准就按后台走**。后台作业必须
   **记 job id + 交付前全部 `job_output` 收完**（**禁止 sleep 轮询**、禁止"起了就不管"），前台只留给秒级~分钟级命令。
-- 历史存档（只作历史解释）：建设过程 `G:\CHESHI\工作区\分钟库建设\`（只读；D 盘同名目录 2026-10-30 实测已不存在）；v1 退役备份 `E:\A-data_backup\v1_退役_20260922\`（**2026-10-30 实测整棵删除**）
+- 历史存档：`G:\CHESHI\工作区\分钟库建设\`（只读）
 
 ## 已知陷阱速查（**全集 + 复现细节 → `.agents/docs/已知陷阱.md`**，命中场景先查它）
 
 > 下面每条都"踩过、且不读就会再踩"。**只要一句话结论，细节去全集。**
 
 1. **cargo 碰 dev profile = DuckDB C++ 冷编黑洞**（10~30 分钟 + 7.4 GB/份）→ 一切构建走 `build.py`（已硬性防呆）。
-2. **交易日历到期 ⇒ 日更脚本静默空转**（**守卫现覆盖 5 个**：`分钟腾讯日更`/`复权因子xdxr`/`指数日线腾讯`/`日切片落地` 走 `load_calendar_or_exit`、
-   `期货日更` 走 `load_calendar()` 同一断言 —— 以 `grep -l load_calendar scripts\v2\落地` 实测为准）（超过文件末日 `missing=[]` ⇒ 打印"无缺失交易日 ✓" rc=0，三处判据同源自指 ⇒ 全绿）。
-   守卫 `scripts\v2\交易日历.py`（断言**领先今天 ≥45 天**；上述 5 个脚本日历过期即 rejected rc=1）+ `落地\交易日历刷新.py`。
+2. **交易日历到期 ⇒ 日更脚本静默空转**（守卫现覆盖 5 个：`分钟腾讯日更`/`复权因子xdxr`/`指数日线腾讯`/`日切片落地` 走 `load_calendar_or_exit`、`期货日更` 走 `load_calendar()`；清单以 `grep -l load_calendar scripts\v2\落地` 实测为准）。⚠️ 超过日历末日 ⇒ `missing=[]` ⇒ 打印"无缺失交易日 ✓" rc=0（判据同源自指 ⇒ 全绿）。
+   守卫 = `scripts\v2\交易日历.py`（断言**领先今天 ≥45 天**；过期即 rejected rc=1）+ `落地\交易日历刷新.py`。
 3. **管道 `| tail` 会吞退出码**（`build.py fmt -- --check | tail` 恒 rc=0）→ 每环单独跑看退出码，或用 `PIPESTATUS`。
 4. **DuckLake 硬限制**：① catalog.db 必须 **WAL 模式**（新迁库默认 delete ⇒ 建库后必查 `PRAGMA journal_mode`）；
    ② **不支持 PRIMARY KEY / UNIQUE / CHECK / SEQUENCE**，约束一律上移应用层（`NOT EXISTS` 守卫、序号 `MAX+1`）；

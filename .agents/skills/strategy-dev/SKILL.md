@@ -101,6 +101,7 @@ description: 'A-data 策略开发手册(E:\A-data，对策略文件本身负责�
 | 审阅门语义/回测步口径/卡住处置 | references\策略开发循环.md §1 |
 | 策略性能与刀锋纪律 / **六道闸上线体检**（`… app strategy gates --strategy F`，缺闸/空实测/机械判据都红） | 性能 → references\策略开发循环.md §5；**闸 0~6 判据与台账格式 → `apps\strategy\gates.py` 头部 + `.agents\docs\因子系统.md` §18** |
 | **研究方法流程**（立项四问 / 资产适配矩阵 / 研究设计 / 五层归因 / 参数 vs 逻辑 / 口径前置 / 验证阶梯 / 上线与下线判据） | `.agents\docs\策略研发方法论.md` |
+| **策略库布局 / 正式版声明**（家族目录：根=正式、`versions\`=迭代；`.spec.json` 写逻辑·入场·出场·参数；升降级怎么挪） | `.agents\docs\策略研发方法论.md` §9 + `apps\strategy\layout.py` 头部；判据 = 门禁「策略库布局」 |
 | **结果不好、想再调一轮**（先归因到"哪一层"，再决定调参还是改逻辑；禁止拿实现层失败当方向证伪） | `.agents\docs\策略研发方法论.md` §4.4 + §5 |
 | **仓位表达**（`weight` 目标权重 / `qty` / `frac` 三者怎么选 + 目标仓位原语） | references\契约速查.md §8 |
 | **模拟盘**（逐日推进 + 真实账户；`… app strategy paper --dir <账户目录>`） | references\契约速查.md §8.0 |
@@ -112,4 +113,4 @@ description: 'A-data 策略开发手册(E:\A-data，对策略文件本身负责�
 
 - 退出码映射 `BadArgs→2 / StrategyError→1 / 兜底→3`,envelope 照抄 `apps\strategy\cli.py` 的 `_ok()/_err()` 不改 schema;**口径变更(费用/舍入/撮合规则)必须走 `crates\sim_core`**(sim_train_rs 与 strategy_rs 共用,防口径分裂),两侧 golden 互验后才能动引擎;改完四环必过。
 - 任何策略层代码改动后跑 `apps\strategy\tests\run_all.py`(总入口;**套件数以实跑为准**,2026-10-30 自报 **48 套**——`--only __none__` 会打印可选套件全表;退出码 0/1 可直接作门禁)。⚠️ 2026-10-01 起才有总入口 —— 此前只跑 `run_tests.py`,另几个文件长期无人跑,`test_manage.py` 曾有 1 个 FAIL 未被发现。改了管线**必做重放对拍**(同一 decisions + 同引擎参数重放必须**逐位复现** perf;比较决策用 `verify repro`)。
-- `apps\strategy` 是**独立本地仓**(主仓 ignore、永不推送);提交带 `git -c safe.directory=...`(exFAT 不记录所有权)。
+- `apps\strategy` **已于 2026-11-11 并入主仓**（subtree，270 提交全保留、原 `.git` 已归档）；仓内现在**只剩 `apps/sim_train/` 一个独立本地仓**（主仓 ignore、永不推送，提交带 `git -c safe.directory=...`）。⚠️ 2026-11-22 之前本行写"apps\strategy 是独立本地仓"= **文档漂移**，已按仓库事实改正。

@@ -441,6 +441,13 @@ SUITES = [
     # 本套件 = 那条缺失的静态扫面（examples 全员 + 反证 / 负对照 / 守卫仍在 / 白名单不再撒谎）。
     ("removed_params", "test_removed_params.py",
      "已移除定仓键（REQ-20261105-24：examples 扫面 / 反证能红 / 合法键负对照 / 守卫与白名单仍一致）"),
+    # ================= 2026-11-22：策略库布局 + 正式版声明（老板当日令）=================
+    # 病灶：39 个策略平铺在 `examples\crypto\`，谁正式谁研究只写在 README（且缺 15 行）⇒
+    # 部署/监控/准入各自解析路径，2026-11-17 因"复制父文件漏 live 块"出过事故。
+    # 本套件钉 `layout.py` 这条单一真相：位置⇔身份 / 重名 fail-closed / 声明与 CONFIG.params
+    # 一一对应（含默认值与 sha 绑定）/ SQL 裸数字只列不判；另含真实策略库的形态点数。
+    ("layout", "test_layout.py",
+     "策略库布局 + 正式版声明（位置⇔身份 / find fail-closed / 声明↔CONFIG.params / sha 绑定 / SQL 裸数字）"),
 ]
 
 

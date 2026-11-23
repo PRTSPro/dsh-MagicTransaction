@@ -1,4 +1,6 @@
-# `_retired/` —— 归档的加密策略（2026-10-20 建立，11 个；2026-10-22 曾恢复 1 个、同日再次归档 ⇒ 仍 11 个）
+# `_retired/` —— 归档的加密策略（2026-10-20 建立 11 个；2026-10-22 曾恢复 1 个、同日再次归档 ⇒ 11 个；
+2026-11-22 策略 review 再归档 10 个 ⇒ **共 21 个**，新增的每支带 `<name>.ARCHIVE.md`；
+当日 3 支 LSR 先归档后按老板令拉回 `lsr/`，故 11-22 段净归档仍为 10 支）
 
 老板 2026-10-20 指示「把跑不通的删掉」。这里保留的是**归档副本**（不是硬删），
 目的有二：① 可追溯（git 历史 + 文件都在）；② 符合「不自动删、保留作反面证据」的既定口径。
@@ -46,3 +48,26 @@ git -c safe.directory="E:/A-data/apps/strategy" mv examples/crypto/_retired/<名
 
 - **不要**拿它们的历史 `NOTES.md` 读数当"统一口径结果"——它们**连一次统一窗口的回测都没跑过**；
 - **不要**为了让它们能跑就放宽引擎的 fail-closed（内存上限 / funding 覆盖检查都是防"静默错"的）。
+
+## 2026-11-22 策略 review 归档（净 10 支：首轮 10 → 拉回 LSR 3 → 补归档 3）
+
+老板 2026-11-22 令：「对策略的实际绩效和代码实现进行核查，有问题的策略直接归档，归档要附带详细的问题描述」。
+判据 = `工作区\策略review_20261122\_criteria.md`。**每支同目录有 `<name>.ARCHIVE.md`（详细问题描述）**，
+同名 `.spec.json` 一起移入且 `registration.status` 已改 `retired`。
+
+| 策略 | 根因（详见 ARCHIVE.md） | 原位置 |
+|:--|:--|:--|
+| `crypto_magic_r1.py` | MDD 21.94% 破线、无同版 run、被 r1_b 覆盖 | `magic/` |
+| `crypto_magic_r5c.py` | 正式目录零 run、读数出自旧引擎/工作区、自认过拟合 | `magic/` |
+| `crypto_magic_r5f.py` | 零 run、docstring 抄成 r5e、头注「只差 name」不成立 | `magic/` |
+| `crypto_b2_reversal.py` | 三线全破 + 出场机制洞（仓位永不平） | `b2/` |
+| `crypto_trend_daily_v3.py` | 注册 sha 零命中、MDD 42.76%、隐藏旋钮 | `trend_daily/` |
+| `crypto_sw_prio1.py` | 全窗 MDD 30.95%、双同义键、无 NOTES | `trend_daily/` |
+| `crypto_bear_rally_fade_d1.py` | MDD 42.25% + 声明止损实测不触发 + 声明默认无 run | `bear_rally_fade/` |
+| `crypto_panic_rev_5m_2layer.py` | MDD 32.98%（超线 12.57pp）+ 声明保证金 100% vs 实测 128.9% | `panic_rev/` |
+| `crypto_bear_rally_fade_4h_d1_2x.py` | MDD 41.53%（线 2.03 倍）+ 保证金峰值 142.5% + 杠杆双同义键 | `bear_rally_fade/` |
+| `crypto_boll_ub_4h.py` | BTC 中性 alpha 12.33%（差 0.24pp，t=1.57）+ 无 NOTES + `cap` 死参数 | `boll/` |
+
+> **拉回例外**：`crypto_lsr_step_reversal_1h.py` / `crypto_lsr_step_wide_stop_1h.py` / `crypto_lsr_hyst_pnl_exit_1h.py`
+> 曾于本轮归档，**老板 2026-11-22 12:20 令拉回策略库保留（准备后续改造迭代）** ⇒ 现位于 `apps/strategy/examples/crypto/lsr/`、
+> spec `status=registered`、review 记录改为 `lsr/<名>.REVIEW.md`。

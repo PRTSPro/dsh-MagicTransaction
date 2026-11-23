@@ -79,7 +79,7 @@ from strategy.sources import materialize_bars_crypto  # noqa: E402
 
 PASS = FAIL = 0
 
-GEN = ROOT / "apps" / "strategy" / "examples" / "crypto" / "crypto_magic_r4b.py"
+GEN = ROOT / "apps" / "strategy" / "examples" / "crypto" / "magic" / "crypto_magic_r4b.py"
 SYM = "SYNTHUSDT"
 FREQ = "4h"
 BARS_PER_DAY = 6
