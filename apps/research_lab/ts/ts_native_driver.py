@@ -1,0 +1,346 @@
+# -*- coding: utf-8 -*-
+"""时序多空栈 · 原生多轮 driver（OpenCode 驱动，与横截面栈完全隔离）。
+
+四层（对齐 apps/research_lab/native_driver.py，但评测/守门全走时序栈自身）：
+  认知层 = OpenCode agent（每轮一次，轮间传 dev-only feedback）
+  执行层 = agent 自写 factor_rN.py（单标的时序多空因子）
+  评价层 = ts_oracle.py（agent 自验 dev-only）+ ts_verify.py（driver 终验全窗口 + ts_gate 四门）
+  记账层 = llm_calls.jsonl + rounds.jsonl + verdicts.jsonl
+
+🔴 信息隔离：agent 工作目录 = run 目录，只放 dev_panel.parquet（2023-01-01~2025-06-30）；
+   held-out（oos_h2 2025H2 + y2026）由 driver 从全窗口 --panel 独占，agent 看不到。
+🔴 口径一致：自验/终验都用 ts_core_eval.evaluate_factor（同函数、同 cost、同持有逻辑）；
+   不存在横截面栈的 h 分层分歧（自验 dev 的 TS_ann == 终验全窗口 is_all 段 TS_ann，见 --self-test）。
+
+用法：
+  python ts_native_driver.py --self-test --panel <全窗口面板.parquet>   # 本地自检，不烧钱
+  python ts_native_driver.py --rounds 6 --panel <全窗口面板.parquet>    # >5min，后台跑
+
+PERM_N 全量 = 30（ts_core_eval 默认，置换检验强度与历史正本一致）。
+不写生产台账、不改 apps/、不 import 横截面 eval。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+HERE = Path(__file__).resolve().parent
+
+
+def _find_repo_root() -> Path:
+    """向上找含 scripts/v2/内存守卫.py 的祖先目录（不依赖固定 parents[N]）。
+
+    本工作区在 E:\\A-data\\工作区\\研究工场_时序栈_20261123\\，仓库根是 E:\\A-data。
+    用存在性探测代替写死层级数，目录挪位也不会把守卫路径拼成 E:\\scripts\\…。
+    """
+    for p in (HERE, *HERE.parents):
+        if (p / "scripts" / "v2" / "内存守卫.py").exists():
+            return p
+    # 找不到就 fail-closed：让内存守卫那步拒绝启动，而不是静默跳过红线。
+    return HERE.parents[1] if len(HERE.parents) > 1 else HERE
+
+
+ROOT = _find_repo_root()
+# 🔴 归位 apps 后必须把 run 产物落到工作区（临时产物不许留系统本体）。
+# 代码在 apps\research_lab\ts\，运行产物在 工作区\研究工场_时序栈\；HERE 只用于找 oracle/模板。
+WORK = Path(os.environ.get("ADATA_TS_WORK", str(ROOT / "工作区" / "研究工场_时序栈")))
+RUNS = WORK / "runs"
+OPENCODE = os.environ.get("ADATA_OPENCODE_CMD",
+                          r"C:\Users/<user>\AppData\Roaming\npm\opencode.cmd")
+MODEL = os.environ.get("ADATA_TS_MODEL", "opencode-go/hy4-flash-free")
+PY = sys.executable
+PROD_WINDOWS = ((8, 25, 8, 55), (11, 10, 11, 25), (15, 10, 15, 25))
+# dev 段 = SCORE_SEGMENTS is_all 上界；held-out 2025-07-01 起，agent 看不到
+DEV_START, DEV_END = "2023-01-01", "2025-06-30"
+
+TASK_TMPL = ""
+
+# 🔴 缺陷9 同源加固（2026-11-23）：时序栈自验 METRICS 必含 key。
+# 缺这些 key ⇒ 多半被 research-lab skill 带偏、跨目录跑了横截面 _oracle.py
+# （输出 IC/net_ann/days 系列，无 TS_*），必须判该轮自验无效，不能静默当成功。
+TS_ORACLE_KEYS = {"TS_score", "TS_ann", "TS_pass_seg"}
+
+sys.path.insert(0, str(HERE))
+import ts_core_eval as T  # noqa: E402
+
+T.PERM_N = 30  # 置换检验全量（自检可临时下调）
+
+
+def _load_tmpl() -> str:
+    return (HERE / "TASK_TMPL_TS").read_text(encoding="utf-8")
+
+
+def _fill_tmpl(r: int, cols_str: str, n_cols: int, feedback: str) -> str:
+    s = _load_tmpl()
+    repl = {"@@R@@": str(r), "@@PY@@": PY, "@@HERE@@": str(HERE),
+            "@@NCOLS@@": str(n_cols), "@@COLS@@": cols_str,
+            "@@BARLABEL@@": "1h", "@@FEEDBACK@@": feedback}
+    for k, v in repl.items():
+        s = s.replace(k, v)
+    return s
+
+
+def _memory_gate(ignore: bool) -> int:
+    if ignore or os.environ.get("ADATA_TS_IGNORE_MEMORY") == "1":
+        print("⚠️ 已跳过内存红线自检（留痕用，别当默认）")
+        return 0
+    guard = ROOT / "scripts" / "v2" / "内存守卫.py"
+    cp = subprocess.run([PY, str(guard), "--check"], capture_output=True, text=True,
+                        encoding="utf-8", errors="replace")
+    tail = (cp.stdout or cp.stderr or "").strip().splitlines()[-1:] or [""]
+    if cp.returncode != 0:
+        print(f"✗ 内存红线：占用已超 85%（{tail[0]}）⇒ 不启动时序研究轮次")
+        return 3
+    print(f"✓ 内存自检：{tail[0]}")
+    return 0
+
+
+def _warn_prod_window() -> None:
+    now = datetime.now()
+    for h1, m1, h2, m2 in PROD_WINDOWS:
+        if (h1, m1) <= (now.hour, now.minute) <= (h2, m2):
+            print(f"⚠️ 当前 {now:%H:%M} 落在生产加密日更窗口 "
+                  f"{h1:02d}:{m1:02d}~{h2:02d}:{m2:02d}（不阻断）")
+
+
+def _call_agent(prompt: str, run: Path, r: int, model: str) -> tuple[int, float, Path, Path]:
+    events = run / "events"
+    events.mkdir(exist_ok=True)
+    out, err = events / f"r{r}_stdout.jsonl", events / f"r{r}_stderr.txt"
+    t0 = time.time()
+    with out.open("wb") as fo, err.open("wb") as fe:
+        p = subprocess.run([OPENCODE, "run", "-m", model, "--format", "json", prompt],
+                           cwd=run, stdout=fo, stderr=fe, timeout=1200)
+    return p.returncode, time.time() - t0, out, err
+
+
+def _summarize_events(path: Path) -> dict:
+    tot = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cost": 0.0}
+    nsteps = ntools = rate = 0
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            ev = json.loads(line)
+        except Exception:                                   # noqa: BLE001
+            continue
+        t, part = ev.get("type"), ev.get("part", {})
+        if t == "step_finish":
+            nsteps += 1
+            tk = part.get("tokens", {}) or {}
+            tot["input"] += tk.get("input", 0) or 0
+            tot["output"] += tk.get("output", 0) or 0
+            tot["reasoning"] += tk.get("reasoning", 0) or 0
+            tot["cache_read"] += (tk.get("cache", {}) or {}).get("read", 0) or 0
+            tot["cost"] += part.get("cost", 0) or 0
+        elif t == "tool_use":
+            ntools += 1
+        if '"status":"error"' in line.lower() and "rate" in line.lower():
+            rate += 1
+    tot.update(steps=nsteps, tools=ntools, rate=rate)
+    return tot
+
+
+def _oracle_verify(factor: str, run: Path) -> dict | None:
+    # 🔴 oracle 按本栈绝对路径注入（HERE = apps/research_lab/ts），不靠 cwd 找，
+    #    杜绝被 research-lab skill 带偏跨栈跑横截面 _oracle.py。
+    cp = subprocess.run([PY, str(HERE / "ts_oracle.py"), factor], cwd=run,
+                        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    m = re.search(r"METRICS=(\{.*?\})", cp.stdout)
+    if not m:
+        return None
+    try:
+        met = json.loads(m.group(1))
+    except json.JSONDecodeError:
+        return None
+    # 🔴 缺陷9：key 集不匹配（如误跑横截面 oracle 的 IC/days 系列）⇒ 自验无效。
+    if not isinstance(met, dict) or not TS_ORACLE_KEYS.issubset(met.keys()):
+        return None
+    return met
+
+
+def _emit(log: Path, msg: str) -> None:
+    print(msg, flush=True)
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write(msg + "\n")
+
+
+def _self_test(panel_path: Path) -> int:
+    """本地自检（不烧 OpenCode）：dev 切分 / 模板占位符 / 自验终验口径一致。"""
+    print("=== ts driver self-test（不起 OpenCode）===")
+    ok = True
+    full = T.load_panel(str(panel_path))
+    dev = full.loc[(slice(None), slice(DEV_START, DEV_END)), :]
+    dev_end = dev.index.get_level_values(1).max()
+    full_end = full.index.get_level_values(1).max()
+    print(f"full={full.shape} end={full_end}  dev={dev.shape} end={dev_end}")
+    c1 = not dev.empty and dev_end < full_end
+    print(f"  {'PASS' if c1 else 'FAIL'}  dev 段严格早于 full 末尾（信息隔离）")
+    ok &= c1
+
+    # 回归：内存守卫路径探测必须指向含 scripts/v2/内存守卫.py 的仓库根
+    # （2026-11-23 踩过：parents[2] 在此工作区层级=E:\，守卫拼成 E:\scripts\v2\… fail-closed）
+    c0 = (ROOT / "scripts" / "v2" / "内存守卫.py").exists()
+    print(f"  {'PASS' if c0 else 'FAIL'}  内存守卫路径探测（ROOT={ROOT}）")
+    ok &= c0
+
+    tmpl = _fill_tmpl(1, " ".join(str(c) for c in full.columns), len(full.columns), "test")
+    leftover = re.findall(r"@@[A-Z]+@@", tmpl)
+    c2 = not leftover
+    print(f"  {'PASS' if c2 else 'FAIL'}  模板占位符全部填充（残留={leftover}）")
+    ok &= c2
+
+    # 口径一致性：小面板上，同一因子在 dev（oracle 段）与 full（终验 is_all 段）TS_ann 逐位一致
+    old_perm = T.PERM_N
+    T.PERM_N = 3  # 自检求快；TS_ann 与 perm 无关
+    syms = list(full.index.get_level_values(0).unique())[:5]
+    small = full[full.index.get_level_values(0).isin(syms)].copy()
+    dsmall = small.loc[(slice(None), slice(DEV_START, DEV_END)), :]
+    # 简单动量因子（无前视：shift(1) 起）
+    c = T.to_wide(dsmall, "$close")
+    mom = (c / c.shift(24) - 1.0)
+    e = np.clip(mom, -1, 1)
+    s = mom.abs()
+    df = pd.DataFrame({"exposure": e.stack(), "score": s.stack()})
+    df.index.names = ["datetime", "instrument"]
+    df = df.swaplevel().sort_index().reindex(dsmall.index)
+    m_dev, _ = T.evaluate_factor(df, dsmall)
+    # 全窗口同因子
+    cf = T.to_wide(small, "$close")
+    momf = (cf / cf.shift(24) - 1.0)
+    ef = np.clip(momf, -1, 1)
+    sf = momf.abs()
+    dff = pd.DataFrame({"exposure": ef.stack(), "score": sf.stack()})
+    dff.index.names = ["datetime", "instrument"]
+    dff = dff.swaplevel().sort_index().reindex(small.index)
+    m_full, _ = T.evaluate_factor(dff, small)
+    diff = abs(float(m_dev["TS_ann"]) - float(m_full["TS_ann"]))
+    c3 = diff < 1e-9 and np.isfinite(diff)
+    print(f"  {'PASS' if c3 else 'FAIL'}  自验dev TS_ann == 终验full(is_all) TS_ann "
+          f"（diff={diff:.2e}; dev={m_dev['TS_ann']:+.6f} full={m_full['TS_ann']:+.6f}）")
+    ok &= c3
+    T.PERM_N = old_perm
+
+    # ts_oracle / ts_verify 可 import
+    try:
+        import ts_oracle  # noqa: F401
+        import ts_verify  # noqa: F401
+        import ts_gate  # noqa: F401
+        c4 = True
+    except Exception as e:  # noqa: BLE001
+        print(f"  import 失败: {e}")
+        c4 = False
+    print(f"  {'PASS' if c4 else 'FAIL'}  ts_oracle/ts_verify/ts_gate 可 import")
+    ok &= c4
+
+    # 缺陷9 回归：TS_ORACLE_KEYS 校验器必须能判红「横截面 oracle 的 METRICS」。
+    # 用 monkeypatch subprocess.run 注入一份 IC/days 系列的假 METRICS，确认被拒。
+    import unittest.mock as _mock
+    _fake_wrong = _mock.Mock(returncode=0,
+                             stdout='METRICS={"IC":0.1,"net_ann":0.2,"days":100}')
+    with _mock.patch.object(subprocess, "run", return_value=_fake_wrong):
+        c5 = _oracle_verify("factor_fake.py",HERE) is None
+    # 再验一份 key 齐全的真序列应通过（TS_* 三键）
+    _fake_right = _mock.Mock(returncode=0, stdout='METRICS={"TS_score":1.0,"TS_ann":0.1,"TS_pass_seg":2}')
+    with _mock.patch.object(subprocess, "run", return_value=_fake_right):
+        c5 = c5 and (_oracle_verify("factor_fake.py", HERE) is not None)
+    print(f"  {'PASS' if c5 else 'FAIL'}  缺陷9 key 校验：横截面 METRICS 被拒 / TS_* 通过")
+    ok &= c5
+
+    print(f"SELFTEST: {'ALL PASS' if ok else 'FAILED'}")
+    return 0 if ok else 1
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="时序多空栈 · 原生多轮 driver")
+    ap.add_argument("--rounds", type=int, default=6)
+    ap.add_argument("--panel", required=True, help="全窗口面板 parquet（dev+held-out）")
+    ap.add_argument("--ignore-memory", action="store_true")
+    ap.add_argument("--model", default=MODEL)
+    ap.add_argument("--self-test", action="store_true", help="本地自检，不烧 OpenCode")
+    a = ap.parse_args(argv)
+
+    panel = Path(a.panel)
+    if not panel.exists():
+        print(f"缺全窗口面板：{panel}")
+        return 2
+    if a.self_test:
+        return _self_test(panel)
+
+    rc = _memory_gate(a.ignore_memory)
+    if rc != 0:
+        return rc
+    _warn_prod_window()
+
+    full = T.load_panel(str(panel))
+    dev = full.loc[(slice(None), slice(DEV_START, DEV_END)), :]
+    if dev.empty:
+        print("全窗口面板无 dev 段数据")
+        return 2
+
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    run = RUNS / ("ts-" + ts)
+    run.mkdir(parents=True, exist_ok=True)
+    dev.to_parquet(run / "dev_panel.parquet")
+    cols_str = " ".join(str(c) for c in full.columns)
+    log = run / "driver_log.txt"
+    ledger = run / "llm_calls.jsonl"
+    rounds_f = run / "rounds.jsonl"
+
+    _emit(log, f"=== ts native driver start rounds={a.rounds} model={a.model} ===")
+    _emit(log, f"run={run} panel={panel} full={full.shape} dev={dev.shape} "
+               f"dev_end={dev.index.get_level_values(1).max()} PERM_N={T.PERM_N}")
+    feedback = "（首轮，无上轮反馈）"
+    for r in range(1, a.rounds + 1):
+        _emit(log, f"--- ROUND {r} start ---")
+        prompt = _fill_tmpl(r, cols_str, len(full.columns), feedback)
+        rc_a, elapsed, out, err = _call_agent(prompt, run, r, a.model)
+        usage = _summarize_events(out)
+        _emit(log, f"R{r} agent rc={rc_a} elapsed={elapsed:.1f}s usage={json.dumps(usage, ensure_ascii=False)}")
+        with ledger.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"round": r, "model": a.model, "elapsed_s": round(elapsed, 1),
+                                 "rc": rc_a, **usage}, ensure_ascii=False) + "\n")
+        metrics = _oracle_verify(f"factor_r{r}.py", run)
+        _emit(log, f"R{r} oracle_dev={json.dumps(metrics, ensure_ascii=False)}")
+        with rounds_f.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"round": r, "dev_metrics": metrics, "rc": rc_a,
+                                 "elapsed_s": round(elapsed, 1)}, ensure_ascii=False) + "\n")
+        if metrics:
+            feedback = (f"上轮(r{r}) dev 读数: {json.dumps(metrics, ensure_ascii=False)}。"
+                        f"本轮改进：若 TS_ann>0 且过段≥1，尝试提升 TS_score/DD改善、"
+                        f"降低 MAE95/换手；若不过，诊断原因换方向。别照抄上轮。")
+        else:
+            feedback = f"上轮(r{r})未产出合法因子（无 METRICS），本轮先保证可执行、index 对齐。"
+        _emit(log, f"--- ROUND {r} done ---")
+
+    _emit(log, "=== 终验：全窗口 + OOS 四门守门（agent 看不到）===")
+    v = subprocess.run([PY, str(HERE / "ts_verify.py"), str(run), "--panel", str(panel)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    _emit(log, v.stdout[-4000:])
+    verdicts = run / "verdicts.jsonl"
+    # fail-closed：终验失败或 verdicts 空 ⇒ 绝不报成功
+    if v.returncode != 0:
+        _emit(log, f"✗ 终验 rc={v.returncode}: {v.stderr[-500:]}")
+        print(f"\nrun={run}\n✗ 终验失败 rc={v.returncode}，OOS 守门未产出，禁止当成功交付")
+        return v.returncode if v.returncode > 0 else 1
+    if not verdicts.exists() or verdicts.stat().st_size == 0:
+        _emit(log, "✗ 终验 rc=0 但 verdicts.jsonl 缺失/空 ⇒ fail-closed")
+        print(f"\nrun={run}\n✗ verdicts.jsonl 缺失/空，禁止当成功交付")
+        return 1
+    _emit(log, "=== ts native driver done ===")
+    print(f"\nrun={run}\n判档见 {verdicts}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

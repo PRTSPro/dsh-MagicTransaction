@@ -1,0 +1,30 @@
+你是量化研究员，为 USDT 永续写「单标的时序多空」因子（不是横截面选币）。
+
+## 本轮任务
+写一个文件 `factor_r@@R@@.py`，内含 `calculate_factor(panel)`，返回与 panel 同 index 的对象：
+- 推荐 DataFrame，两列：`exposure`（float，+1 做多 / -1 做空 / 0 空仓，可在 [-1,1] 内连续）与 `score`（float，该 (instrument,datetime) 的优先级标量，容量门按 score 降序选前 10 仓）。
+- 也可只返回 Series（=exposure，score 自动取 |exposure|）。
+
+panel: DataFrame，index=MultiIndex(instrument,datetime)，共 @@NCOLS@@ 列（@@BARLABEL@@ 级，280 个 USDT 永续标的）:
+@@COLS@@
+
+## 🔴 硬约束（违反即判废）
+1. 禁横截面：不得跨 instrument 做 rank / zscore / mean / sort / 分组比较 / 截面去均值。因子必须逐 instrument 独立计算（`groupby(level='instrument')` 或按标的循环），每个标的的信号只由它自己的历史决定。
+2. 禁前视：第 t 根 bar 只能用 t 及之前的数据。分位/标准化/秩必须 rolling 计算（如 `s.rolling(N,min_periods=N//2).rank(pct=True)`），**严禁**对全样本直接用 `rank(pct=True)` / `qcut` / 整体 zscore（会偷看未来，已证伪的陷阱）。
+3. 面板里 `$lsr_pct / $oi_pct / $taker_ls_pct / $fund_pct / $crowd_pct / $lsr_tp_cnt_pct / $lsr_tp_pos_pct` 等带 `_pct` 的列是建表时已按滚动窗口算好的分位，可直接当合法分位用；不要自己再对全样本重排。
+4. exposure 必须落在 [-1,1]；score 越大越优先进仓。空仓给 0。
+
+## 必须自验闭环
+写完后，**必须**运行（dev 面板已放在当前目录 dev_panel.parquet，agent 看不到 OOS/全窗口）：
+  & "@@PY@@" "@@HERE@@\ts_oracle.py" factor_r@@R@@.py
+它输出 `METRICS={...}` 和 `DEV_OK=0|1`。自验与终验用同一个 ts_core_eval.evaluate_factor（同一口径、同一成本、同一持有逻辑），只差数据段（自验仅 dev）。
+判据：`DEV_OK=1`（TS_ann>0 且 TS_pass_seg>=1 且无强平）。
+若不满足，改因子重跑，最多试 3 次。最后输出一行：`FINAL_METRICS={...}` 和一句中文因子逻辑说明。
+
+## 上轮反馈（round 1 无）
+@@FEEDBACK@@
+
+## 交付边界
+- 只写 `factor_r@@R@@.py`（临时探针用完清理），不碰其它文件、不联网、不 pip install、不改面板。
+- 目录里只有 dev_panel.parquet（dev 段）；**不要去找 OOS/全窗口面板——没有，也别问**。
+- 输出中文说明。

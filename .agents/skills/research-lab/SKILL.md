@@ -1,0 +1,126 @@
+---
+name: research-lab
+description: 'A-data 研究工场（假说产能流水线）驱动手册(E:\A-data)：加密面板 → agent 提假说与因子实现 → 自家口径评价 → OOS 守门 + 三判定淘汰 → 报告；默认原生栈（OpenCode 免费模型直驱，去 Docker/LiteLLM，OOS 守门堵过拟合），Docker/RD-Agent 为回退栈；后端自报读数不进结论。Use when 用户说"跑一轮研究工场/生成新因子假说/让 AI 想因子/接力跑几轮/看候选因子/研究工场报告/对拍账本/RD-Agent 怎么接/研究工场报错/OOS 守门/原生栈"，或提到 apps\research_lab\cli.py、研究工场、llm_calls.jsonl、crypto_runner、eval_core、oos_gate、native_driver、adata-rdagent 镜像、两条赛道/oracle 绑定/时序多空/ts_oracle 时使用。⚠️ 加密行情日更走 crypto-cli；回测 verdict 走 backtest-cli；因子库走 alpha-cli。'
+---
+
+# 研究工场（research-lab）
+
+> 正本 `.agents\docs\研究工场.md`；代码 `E:\A-data\apps\research_lab\`（用法其 `README.md`）；
+> 过程数据落 `工作区\研究工场\`（`_panel\` / `_panel_h5\` / `runs\<YYYYMMDD-HHMMSS>\`），**仓库本体只放代码**。
+> 一句话定位：**这是「假说产能」，不是「alpha 机器」** —— 它负责更快地想出可检验的想法并把它们跑出来，
+> **合格与否由自家判据判定**，不由后端自报。
+
+## 1. 四条铁律
+
+1. **后端自报读数不进结论**。RD-Agent 的 qlib 回测读数一律**丢弃**；唯一有效读数 =
+   `apps\research_lab\crypto_runner.py::evaluate_factor()` 算出来的那些键。
+2. **不得自签结论/上线**。报告只给「淘汰 / 观察 / 候选」三档；候选仍须走
+   `策略研发方法论.md` §7 六级阶梯 + §8.1 上线六条，且**人显式确认**（Agent 不得自签上线）。
+3. **不写生产台账、不改策略库、不进候选池**。研究工场只产出 `工作区\研究工场\runs\` 下的文件。
+4. **成本只认自家账本** `llm_calls.jsonl`（litellm 无该模型价目表，`Cost calculation failed` 是常态）。
+
+## 2. 命令（宿主 `E:\A-data\.venv\Scripts\python.exe`；`%PY%`）
+
+| 命令 | 做什么 | 判据 / 说明 |
+|:--|:--|:--|
+| `%PY% apps\research_lab\cli.py doctor` | 查镜像 `adata-rdagent:1.0.0` + 密钥文件 + 面板 | 缺镜像 ⇒ 提示 `docker build`；缺密钥 ⇒ 指 `C:\Users/<user>\.dsh\storages\research-lab\opencode.env` |
+| `… cli.py panel [--start --end --top]` | 从 `ducklake_crypto_v2` 造面板（parquet） | 三条断言：每日 ≤ top / close 非空 / close>0；默认 `2020-01-01..2026-10-31`、top 60 |
+| `… cli.py h5` | parquet → 容器内 `daily_pv.h5` | 断言 MultiIndex 层级 `[instrument, datetime]`、写后读回行数/列名一致 |
+| `… cli.py selftest` | 评价器自检（四条可红判据） | 方向 / 随机 / 5 键+`name="0"` / **对齐不变性 ≤1e-9** |
+| `… cli.py run --loops N [--ignore-memory]` | 端到端一轮（内存闸 → 起 shim → selftest → `rdagent fin_factor` → 收账本 → parity） | **>5min，必须后台跑**；日志 `工作区\研究工场\_asset_run.log` |
+| `… cli.py report [--run D]` | 由账本生成 `报告.md`（三判定 + 淘汰理由 + 源码） | 只读三份事实，不重算 |
+| `… cli.py parity [--run D]` | **对拍**：用 `result.h5` 重算，比账本 6 个键 | `--tol 1e-9`；`checked==0` 也判失败 |
+
+- 退出码按 CLI 规范：0 成功 / 1 业务失败 / 2 参数错 / 3 环境缺失（**内存超红线也返回 3，fail-closed**）。
+- **顺序**：`panel` → `h5` → `selftest` → `run` → `report` + `parity`。缺任一步下游会判红。
+- 🔴 **`run` 起手有内存闸**：先跑 `scripts\v2\内存守卫.py --check`，占用超 85% 直接拒绝启动
+  （`--ignore-memory` 或 `ADATA_RESEARCH_LAB_IGNORE_MEMORY=1` 才硬跑，留痕用别当默认）；
+  落在生产日更窗口（`PROD_WINDOWS` = 08:25~08:55 / 11:10~11:25 / 15:10~15:25）只 WARN。
+  理由 = 2026-11-18 实测事故：研究容器把内存顶到 **94.8%**，生产 `crypto-batch` 被自己的内存守卫
+  拒启动、11:15 重试被饿死（rc=3）。**研究侧容器和日更抢同一台机器，闸必须由研究侧自己设。**
+
+## 3. 契约（改任何一环前先读）
+
+| 契约 | 内容 | 违反后果 |
+|:--|:--|:--|
+| 面板 h5 | `daily_pv.h5` / `daily_pv_debug.h5` 两名字**都要指全量**，`MultiIndex(instrument, datetime)`，列 `$open/$high/$low/$close/$volume/$amount/$factor/$trades/$taker_buy_ratio/$funding_sum/$funding_n` | debug 面板若是子集 ⇒ dev 窗口整段 NaN（2026-11-18 踩过） |
+| `exp.result` | 必须是 `pd.Series(..., name="0")`，且含 5 键：`IC` / `1day.excess_return_with_cost.annualized_return` / `...max_drawdown` / `1day.excess_return_without_cost.annualized_return` / `...max_drawdown` | 缺 `name` ⇒ `KeyError: 'Current Result'`；缺 without_cost ⇒ `UndefinedError` |
+| IC 算法 | **标签对齐**：`concat(join="inner").dropna()` → `rank().corr()` | 用 `np.corrcoef` 按位置对齐会**静默给出假 IC**（实测 0.0452 → −0.0009） |
+| embedding | `OCGoAPIBackend.hash_embed`（512 维哈希向量，**非语义**，已知降级） | OpenCode Go 无 `/v1/embeddings`；不覆盖就 400 |
+| 网关 | `llm_shim.py` 必带 `User-Agent` + `x-opencode-session` | 裸打 400 `missing x-opencode-session`；**不带 UA 上游会劣化输出** |
+
+## 4. 判据（报告三判定，`report.py`）
+
+- 常量：`IC_MIN=0.02`、`IC_T_MIN=3.0`、`MIN_DAYS=250`、`MIN_COV=0.9`、`OOS_IC_MIN=0.015`。
+- **淘汰**：|IC|<0.02 或 IC_t<3 或 days<250 或 cov<0.9。
+- **观察**：过门槛但 OOS 翻号，或 h5 净年化 ≤ 0。
+- **候选**：过门槛 + OOS 同号（|IC|≥0.015）+ **h5 净年化>0**。
+- ⚠️ **h1（每日换手）几乎必被成本吃掉**：5bp taker ⇒ 每日换手 ≈18%/年成本；给读数时**必须同时给 h1/h5 与毛/净**。
+- 停手：**连续 3 轮 0 产出即停**（判据 J5），不许无限刷成本。
+
+## 5. 成本与耗时（实测基线，2026-11-18）
+
+- 一轮 ≈ **11 分钟**（Loop0: 假设→编码 7~8min → running ~1min → feedback）；`--loops 2` ≈ 22 分钟。
+- 一次 `--loops 2`：50 次调用 / prompt 153,025 / completion 70,481（reasoning 56,823）/ allowance 0.0596 / **list_cost $0.0993**。
+- 模型 `openai/deepseek-v4.1-flash`（OpenCode Go 订阅，非 pay-as-you-go）；**不用 DeepSeek 官方 key**。
+
+## 6. 排障
+
+| 症状 | 原因 / 处置 |
+|:--|:--|
+| `Missing x-opencode-session` | shim 没起或端口不通（`doctor` 查 8791） |
+| `Model gpt-4-turbo isn't included in OpenCode Go` | 缺 `CHAT_MODEL`/`EMBEDDING_MODEL` 环境变量 |
+| `KeyError: 'Current Result'` / `'SOTA Result'` | `evaluate_factor()`/`baseline_metrics()` 返回的 Series 没 `name="0"` |
+| `UndefinedError ... .loc[[...]]` | 缺 `without_cost` 两键 |
+| `dev days=0 / IC=nan` | debug 面板不是全量（见 §3 第一条） |
+| `dev 有数但 IC 全 ≈0` | 有人把 `_stats` 改回 `np.corrcoef`（跑 `selftest` 的对齐用例即红） |
+| `pandarallel ... ExpandingGroupby` | 镜像里 pandas 被升到 3.x（钉 `pandas==2.2.3`） |
+| `timeout: failed to run command 'python'` | 容器里 `/usr/bin/python` 没链上（Dockerfile 已处理） |
+| `No such option: --step_n` | rdagent 是 Typer，下划线自动转连字符 ⇒ `--step-n` |
+
+## 7. 与既有体系的关系
+
+- **面板来源** = `ducklake_crypto_v2`（`kline` 1d / `daily_universe` / `funding`）⇒ 行情口径走 `crypto-cli`。
+- **候选因子** 若要进因子库：按 `因子系统.md` §7 抄成 DSL 追加 `alpha\zoo\<zoo>.jsonl` → `alpha check --smoke` → golden → `alpha bench --strict`（**加密域当前不受 alpha 引擎支持**，`alpha.rs:1236`）。
+- **候选策略** 走 `strategy-dev` + `backtest-cli`（`strategy backtest --market crypto` + `verdict`）。
+- **RD-Agent 可替换**：`QLIB_FACTOR_SCEN / RUNNER / SUMMARIZER` 三个环境变量即换后端；换后端**不需要改面板与判据**。
+
+## 8. 🔴 原生栈（2026-11-23 起，默认推荐；上文 §2~§7 为 Docker 回退栈）
+
+- **一句话**：认知层换成 OpenCode 免费模型（agent 自循环写因子），去掉 Docker + LiteLLM + shim；
+  评价口径逐字不变（`eval_core.py` 复刻 `crypto_runner`），事件流 step_finish 直接记账。**默认后端 = 原生栈。**
+- **新增 5 子命令**（旧 7 个保留回退）：
+  | 命令 | 做什么 | 判据 |
+  |:--|:--|:--|
+  | `cli.py native-doctor` | 只读依赖体检（不花钱） | 本机无需 pytables/rdagent/容器 |
+  | `cli.py native-parity` | 评价口径逐位对拍（可证伪） | evaluate_factor 全 22 键 + `_stats` 三窗口 max_abs_diff=0 |
+  | `cli.py native-run --loops N --out D` | 原生多轮（>5min 后台跑） | agent 只看 dev 面板，OOS 由 driver 独占 |
+  | `cli.py native-verify --run D --panel P` | 全窗口终验（含 OOS 守门） | 落 `verdicts.jsonl` |
+  | `cli.py gate --run D` | OOS 守门判档汇总 | 全过=候选，G4(OOS 净年化>0)不过=淘汰 |
+- **OOS 守门（`oos_gate.py::judge`，本次判据变严点）**：四门 G1 dev 统计 / G2 OOS 有样本 / G3 OOS IC 同号 /
+  **G4 OOS 扣成本净年化>0（不过直接淘汰）**；阈值 `IC_MIN=0.02 / IC_T_MIN=3.0 / MIN_COV=0.9 / OOS_NET_ANN_MIN=0.0`。
+  根因 = L1 实测 agent 拿 dev 当测试集反复挑权重 ⇒ dev 漂亮但 OOS 净年化 −50%/−44%（过拟合铁证）。
+- **信息隔离**：driver 只把 dev 面板（2021-2024）写进 agent 目录，全窗口面板由 driver 独占供终验，agent 看不到 OOS。
+- **关键约束**：`eval_core` 输出 key 必须与 `oos_gate.judge` 读取 key 逐字一致
+  （`IC_t(dev)/cov(dev)/cov(oos)/IC(oos)/LS_net_ann(oos,h5)`），否则守门静默全弃权；门禁 F9 守此对齐。
+- 正本 §12.5 记真跑暴露的 NameError/fail-open 两类 bug 与 fail-closed 加固；§12.6 列未验证项（Go 端点质量对照 / serve 长程 / 多种子稳健性）。
+- 正本 §13 = 2026-11-23 原生栈实跑九缺陷升级（超时不毁整批 / 候选去重 / 盲评 / 三腿自证 / oracle key 校验等）。
+
+## 9. 🔴 两条赛道不要混 oracle（2026-11-23 血泪，触发本 skill 必读）
+
+> §1~§8 描述的都是**横截面 1h 栈**。研究工场另有一条**时序多空栈**，两套评价口径 / 面板 / oracle / 判据**完全正交，绝不互用**。
+
+| | 横截面 1h（本 skill 默认） | 时序多空 |
+|:--|:--|:--|
+| 代码 | `apps\research_lab\`（正式资产，主目录） | `apps\research_lab\ts\`（正式资产，独立子目录；2026-11-23 老板拍板扶正归位，零耦合） |
+| oracle | `_oracle.py` | `ts\ts_oracle.py` |
+| METRICS key | `IC/ICIR/net_ann/mdd/days/coverage` | `TS_*`（57 键） |
+| 面板 | `_panel\daily_pv.parquet` | 工作区 `_panel2\daily_pv.parquet`（1h / 280 标的） |
+| 产物 | `工作区\研究工场\runs\` | `工作区\研究工场_时序栈\runs\`（**都不进 apps**） |
+| 评价 / 守门 | `eval_core`+`oos_gate`（IC 四门） | `ts_core_eval`+`ts_gate`（净年化 / MAE / 费用 / 回撤改善四门） |
+| cli | `native-run` / `native-verify` / `gate` | `ts-native-run` / `ts-native-verify` / `ts-gate` / `ts-native-doctor` / `ts-native-selftest` |
+
+- 🔴 **踩过**：时序任务模板明明要求 `ts_oracle.py`，agent 加载本 skill 后被横截面语境带偏，**跨目录去跑横截面 `_oracle.py`**；而 driver 只查 `METRICS` 能否解析、不校验 key 集，于是跑错还当成功。
+- **铁律**：跑哪个赛道，就用那个赛道**自己目录里的 oracle**（按任务模板给的**绝对路径**），不许跨栈调用。
+- **driver 必须校验 METRICS key 集与赛道匹配**：横截面必含 `IC/days`（`native_driver.py::ORACLE_KEYS`），时序必含 `TS_score`（`ts\ts_native_driver.py::TS_ORACLE_KEYS` = `{TS_score,TS_ann,TS_pass_seg}`，两侧均已实现）。缺键 / 跑错 ⇒ 判该轮自验无效。
+- 两赛道均只对拍/单元级验证，**真实 OpenCode 多轮未起**（花钱且耗时 >5min，交生产模式错开起轮）。归位自检：`cli.py ts-native-doctor` / `ts-native-selftest`。
