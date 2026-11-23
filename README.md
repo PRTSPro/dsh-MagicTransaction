@@ -95,11 +95,15 @@ con.execute("SELECT * FROM kline WHERE symbol='BTCUSDT' AND freq='1m' ORDER BY t
 
 ## 3. 日常运维
 
-> 完整顺序与参数见 `.agents\docs\高频任务配方.md`。**自动化已挂 DSH 会话定时任务**（2026-09-30 创建，非 Windows 计划任务）：
-> **工作日 17:30 日更主任务**（十步 + 常态化维护：月归档 / 季度 PDF 清理 / 池体检）+ **22:00 夜间复核补跑**（未闭环才补跑，源未就绪则待次日）。
-> 🔴 **2026-10-04 实测修正**：~/.dsh/storages/schedule.json 的 tasks 为空、task-board 账本 tasks 也为空 ⇒ **当前并没有挂载中的 DSH 定时任务**（此前「未持续生效」的老问题重现）。重建必须在**工作区切到 E 之后**做 —— 切之前重建会绑在旧工作区上。
-> 查/改：会话内 `schedule_list`；人工按序执行仍是兜底。
-> ⚠️ 此前「工作日 17:00 定时任务（2026-09-28 首跑全绿）」的说法未获实测支持：2026-09-30 实测 DSH 任务存储中无该任务，且 09-29（周二交易日）数据未落地。
+> 完整顺序与参数见 `.agents\docs\高频任务配方.md`。**自动化载体（2026-11-03 起，取代早期「DSH 会话定时任务」口径）**：
+> ① **数据日更 = DSH 原生插件 `apps\dsh_data_daily\`**（独立调度器 + 仪表盘），**唯一真相 = 它的 `tasks.json`**：
+> **16 个任务（2026-11-23 实测）**：`daily-ingest` 17:00 周一到五 · `derive-0130` / `derive-1830`（业务层重算）·
+> `crypto-batch` 08:30（加密唯一入口）· `crypto-retry-1115` / `crypto-retry-1515`（带闸重试）· `crypto-archive-1400`（14:00 b5/b5b/b6）·
+> `futures` 17:40 · `research` 22:40 · `rawbackfill` 03:30 · `pools` 09:00 · `backup-auto` 23:30 · `backup-raw` 周日 05:30 ·
+> `crypto-online-c8` 周日 03:00 · `crypto-meta-fresh` 周日 04:10 · `review-ingest` 每 30 分钟（会话归档 + 操作入账）；
+> ② **质检式更新 = DSH 定时任务**（02:10 每日质检 · 03:00 每日复盘，按 dev/prod 两模式复盘刚过去的一天）。
+> 🔴 **`A-data *` 命名的 Windows 计划任务全部 Disabled 是预期状态、不许重建**（会与插件双跑抢写锁）。
+> 实况查询：`%PY% scripts\v2\日更机械.py --plan`（编排器视角）/ 插件仪表盘（载体视角）；判据 = `日更自动化体检.py` ⑦/⑬b'。
 
 十步串行：`分钟腾讯日更` → `通道巡检` → 因子（`复权因子xdxr.py` 延续模式，2026-09-29 起免费主链）
 → `build-biz --date` → `派生频率落地` → `指数日线腾讯` → **`加密日更`（⑥b，独立域）** → `build-ind day/30min` → 财务域四步 → `财务时点事件落地`
@@ -145,7 +149,7 @@ E:\A-data\scripts\md_tools\target\release\md_tools.exe lake-maintain      # ⑨b
 
 - 质检：`run_all.py`（T1~T10，~3 分钟，T8 缺口归因 + T9 口径回归 + T10 统计异常写质量台账）→ 结果写 `_state\质检\`；`健康检查.py`（3 秒）→ `_state\v2_health.json`；`财务质检.py` → `_state\财务\质检.json`
 - 故障自检：`质检\缺口归因.py`（事实层 − 业务层差额是否对平）
-- ⚠️ **重拉已入库日**（腾讯补拉/回溯）后业务层不会自动跟上，修复配方见 `AGENTS.md` 已知陷阱
+- ⚠️ **重拉已入库日**（腾讯补拉/回溯）后业务层不会自动跟上，修复配方见 `.agents\docs\已知陷阱.md`（§5 写库/下游重算）
 
 ## 3b. 日志（统一日志系统，2026-10-12 起）
 
@@ -156,7 +160,7 @@ E:\A-data\scripts\md_tools\target\release\md_tools.exe lake-maintain      # ⑨b
 > 日志**进 G 盘快照**（`backup.rs::always_copy` 已钉成实拷：追加写文件与旧快照共享 inode 会污染快照）。
 > **回看模块**（2026-10-12 合并）：`scripts\v2\回看.py` = DSH **会话归档**（资产 `dsh_sessions\`）
 > + **操作台账**（脚本之外的操作用它兜）+ **四维度复盘**（自动化机会/backlog/效率/踩坑）—— 用于回看操作、找缺陷、自我优化；
-> 🔴 **只收 E:\A-data 这一个工作区**的 DSH 记录；计划任务「A-data review ingest」每 30 分钟被动采集。
+> 🔴 **只收 E:\A-data 这一个工作区**的 DSH 记录；采集有两个载体（2026-11-23 实测）：编排器 `derive` 族 **⓪d** 步 + 插件任务 `review-ingest`（每 30 分钟，2026-11-19 加、catchUp=skip）；两者都跑 `回看.py ingest --source all`，按 `since` 增量、重复跑无害但**双载体会各扫一遍**（待收敛，见 `工作区\文档重构_20261123\交付报告_20261123.md` 存疑项）。
 
 ```bash
 set PY=E:\A-data\.venv\Scripts\python.exe

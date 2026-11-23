@@ -7,7 +7,7 @@ description: 'A-data 整仓快照备份与灾备手册(E:\A-data 仓 + D 盘 raw
 
 > 实现正本 `scripts\md_tools\src\backup.rs`(约 2,200 行 + 内嵌测试);
 > 方案正本 `工作区\数据库审计与备份_20260927\快照备份方案_20260927.md`;
-> 演练正本 `docs\质检\恢复演练_20260927.md`;envelope/退出码契约 `.agents\docs\CLI接口规范.md`。
+> 演练正本 `.agents/docs/history/legacy-docs\质检\恢复演练_20260927.md`;envelope/退出码契约 `.agents\docs\CLI接口规范.md`。
 > **本文件 = 铁律 + 路由**;细节按 §4 读 `references\`。
 
 ## 0. 铁律(违反必判错或必翻车)

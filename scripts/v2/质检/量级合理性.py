@@ -402,6 +402,12 @@ def _self_test() -> int:
 
     print("量级合理性 自检：")
     # L6-02：已登记例外不得吞掉同判据的**新**异常（行级例外）
+    # 🔴 2026-11-23 修自检脆性（文档重构轮发现）：下面三条断言检的是 `_apply_known` 的**机制**，
+    #    不能挂在产线例外表的真实复核日上 —— `M3:2026-09-21` 的复核日 2026-11-22 到期后，
+    #    这三条会天天红（自检用例沿用产线状态 = 假红/假绿同源，见已知陷阱 §6「自检用例沿用脏现场」）。
+    #    这里显式给远期复核日；「到期必须重新变红」由下面第 417 行起的专项用例单独覆盖。
+    _saved_rv0 = dict(KNOWN_REVIEW)
+    KNOWN_REVIEW["M3:2026-09-21"] = "2099-01-01"
     _jk = _apply_known([{"id": "M3", "level": "FAIL", "hit_keys": ["2026-09-21"],
                         "examples": [], "why": ""}])
     chk("已登记例外单独命中 ⇒ 降 WARN", _jk[0]["level"] == "WARN", _jk[0]["level"])
@@ -414,6 +420,7 @@ def _self_test() -> int:
                         "examples": [], "why": ""}])
     chk("只有新异常（无登记）⇒ FAIL 且不标 known",
         _jn[0]["level"] == "FAIL" and "known" not in _jn[0], _jn[0].get("known"))
+    KNOWN_REVIEW.clear(); KNOWN_REVIEW.update(_saved_rv0)
     # 🔴 DEF-20261026-27：例外**必须带复核日**，到期重新变红（"永久豁免、永不报警"是病）
     _saved_rv = dict(KNOWN_REVIEW)
     try:

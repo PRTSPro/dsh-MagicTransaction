@@ -259,7 +259,7 @@ class Tolerances:
     position_qty_abs: Decimal = Decimal("0")
     position_price_abs: Decimal = Decimal("0")
     #: 权益容差（`total_wallet_balance` / `total_margin_balance`）。
-    #: 🔴 **2026-11-04 老板批 A：0.01 → 0.20**（依据见 `.agents/docs/域演进与审查记录.md`
+    #: 🔴 **2026-11-04 老板批 A：0.01 → 0.20**（依据见 `.agents/docs/history/域演进与审查记录.md`
     #: 「实盘对账容差」条）：本地推导与交易所的**已知残差**是 **+0.16246**（= 本地 `fills` 的
     #: realized/手续费 与交易所 `income` 的小差），0.01 会把它当异常、每条权益都恒红。
     #: 0.20 抓得住的真实错误：实测"漏一笔成交"（CRVUSDT 那笔 32.35 USDT）⇒ delta ≈ 32 ⇒ 判红。

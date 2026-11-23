@@ -83,7 +83,7 @@ IDLE_RED_POINTS = float(os.environ.get("ADATA_SELFCHECK_IDLE_RED") or 73.0)
 NOFILL_STREAK_N = int(os.environ.get("ADATA_SELFCHECK_NOFILL_STREAK") or 3)
 #: C11 读多少轮明细（`magic_rounds.jsonl` 自身滚动保留 500 条 ≈ 5.2 天@15m 执行轮；
 #: 读满即可）。⚠️ **实测上限**：500 轮 ≈ 125h ≈ **31 个 4h 栅格点** ⇒ 4h 栅格策略的
-#: 红线（73 点 = 292h ≈ 12 天）**在这份留存里够不到**（见 `域演进与审查记录.md` 2026-11-10 节
+#: 红线（73 点 = 292h ≈ 12 天）**在这份留存里够不到**（见 `.agents/docs/history/域演进与审查记录.md` 2026-11-10 节
 #: "已知限制"）。🟢 2026-11-12（REQ-20261112-04）**已补齐**：窗口外的起点由
 #: 「业务动作水位 `<state>/magic_last_action.json`」（**单调只增**，`magic.py` 每轮真动作时推进）
 #: 与「台账 `orders.max(intent_ts)`（**下界**：只含真下单尝试）」兜底 —— 见 `_idle_ext_last_ms`；
