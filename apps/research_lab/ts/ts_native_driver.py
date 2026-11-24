@@ -60,6 +60,9 @@ RUNS = WORK / "runs"
 OPENCODE = os.environ.get("ADATA_OPENCODE_CMD",
                           r"C:\Users/<user>\AppData\Roaming\npm\opencode.cmd")
 MODEL = os.environ.get("ADATA_TS_MODEL", "opencode-go/hy4-flash-free")
+# 🔴 2026-11-24 驱动形态切换（对齐横截面）：serve（默认）= 常驻 serve 多轮复用；
+#   legacy = 旧每轮冷启（供可证伪对拍/回滚）。签名与返回结构两路径一致，判据零改。
+DRIVER = os.environ.get("ADATA_TS_DRIVER", "serve").strip().lower()
 PY = sys.executable
 PROD_WINDOWS = ((8, 25, 8, 55), (11, 10, 11, 25), (15, 10, 15, 25))
 # dev 段 = SCORE_SEGMENTS is_all 上界；held-out 2025-07-01 起，agent 看不到
@@ -145,7 +148,16 @@ def _call_agent(prompt: str, run: Path, r: int, model: str,
     原先 subprocess.run(timeout=1200) 抛 TimeoutExpired 未捕获，一次 R1 超时
     即整批 rc=1、driver_log 只有 `--- ROUND 1 start ---`、R2~R5 零产出
     （2026-11-23 时序 5 轮真跑实测踩到）。现在失败只标记本轮、继续下一轮。
+
+    🔴 2026-11-24 驱动形态分派：serve（默认）= 常驻 serve 多轮复用；legacy = 旧每轮冷启。
+    两条路径都返回 {status,exit_code,elapsed,out,err,error,pid}，主循环/判据零改。
     """
+    if DRIVER == "serve":
+        sys.path.insert(0, str(HERE.parent))         # serve_bridge.py 在上级 research_lab/
+        from serve_bridge import serve_round
+        return serve_round(prompt, run, r, model, timeout, OPENCODE)
+    if DRIVER != "legacy":
+        raise ValueError(f"ADATA_TS_DRIVER 只接受 serve|legacy，收到 {DRIVER!r}")
     events = run / "events"
     events.mkdir(exist_ok=True)
     out, err = events / f"r{r}_stdout.jsonl", events / f"r{r}_stderr.txt"
@@ -323,12 +335,19 @@ def _self_test(panel_path: Path) -> int:
     # 用 monkeypatch 让 Popen().wait() 抛 TimeoutExpired，验 _call_agent 返回 timeout 状态。
     def _fake_timeout(*_a, **_kw):
         raise subprocess.TimeoutExpired(cmd="opencode", timeout=1)
-    with _mock.patch.object(subprocess, "Popen") as _pop:
-        _pop.return_value.wait.side_effect = _fake_timeout
-        _pop.return_value.pid = 12345
-        with _mock.patch.object(sys.modules[__name__], "_kill_tree"):
-            info = _call_agent("prompt", HERE, 99, "fake-model", timeout=1)
-        c6 = (info["status"] == "timeout" and info["exit_code"] == 124)
+    # 🔴 2026-11-24：超时容错回归针对 legacy 冷启路径（serve 路径走 serve_round，
+    #   其超时由 serve_bridge 自己保证；此处只验旧路径未被破坏，可回滚对拍）。
+    _drv_old = DRIVER
+    globals()["DRIVER"] = "legacy"
+    try:
+        with _mock.patch.object(subprocess, "Popen") as _pop:
+            _pop.return_value.wait.side_effect = _fake_timeout
+            _pop.return_value.pid = 12345
+            with _mock.patch.object(sys.modules[__name__], "_kill_tree"):
+                info = _call_agent("prompt", HERE, 99, "fake-model", timeout=1)
+            c6 = (info["status"] == "timeout" and info["exit_code"] == 124)
+    finally:
+        globals()["DRIVER"] = _drv_old
     print(f"  {'PASS' if c6 else 'FAIL'}  超时容错·_call_agent 捕获 TimeoutExpired 不抛栈 "
           f"（status={info['status']}）")
     ok &= c6
@@ -461,6 +480,10 @@ def main(argv=None) -> int:
         return 1
     _emit(log, "=== ts native driver done ===")
     print(f"\nrun={run}\n判档见 {verdicts}")
+    if DRIVER == "serve":
+        sys.path.insert(0, str(HERE.parent))
+        from serve_bridge import close_server
+        close_server()
     return 0
 
 

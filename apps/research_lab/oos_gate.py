@@ -52,19 +52,34 @@ def _f(x) -> float:
     return v
 
 
-def judge(met: dict) -> dict:
+def judge(met: dict, mode: str | None = None) -> dict:
     """给定 evaluate_factor 的读数 dict，返回守门判定。
 
     返回 {verdict: 淘汰|观察|候选, gates: {G1..G4: bool}, reasons: [...]}
+
+    mode 缺省时读 met["mode"]（evaluate_factor 自 2026-11-24 起写入），再退回 "ls"。
+    mode="long"（老板 2026-11-24 令：纯做多）时 G4 判 **LONG_net_ann(oos,h5) > 0**，
+        即「多头组相对同池等权的超额、扣满仓换手成本后的 OOS 净年化」；
+        🔴 这是**超额口径**（已去 beta），不是绝对收益 —— 否则牛市里 long-only 天然为正。
+    mode="ls" 时判 LS_net_ann(oos,h5)，逐位不变。
     """
+    if mode is None:
+        mode = str(met.get("mode") or "ls")
+    if mode not in ("ls", "long"):
+        raise ValueError(f"mode 只支持 ls/long，收到 {mode!r}")
     ic_dev = _f(met.get("IC"))
     ic_t = _f(met.get("IC_t(dev)"))
     cov_dev = _f(met.get("cov(dev)"))
     cov_oos = _f(met.get("cov(oos)"))
     ic_oos = _f(met.get("IC(oos)"))
-    net_oos_h5 = _f(met.get("LS_net_ann(oos,h5)"))
+    if mode == "long":
+        net_oos_h5 = _f(met.get("LONG_net_ann(oos,h5)"))
+        net_label = "纯多超额净年化(h5)"
+    else:
+        net_oos_h5 = _f(met.get("LS_net_ann(oos,h5)"))
+        net_label = "净年化(h5)"
 
-    g1 = (abs(ic_dev) >= IC_MIN and ic_t >= IC_T_MIN and cov_dev >= MIN_COV)
+    g1 = (abs(ic_dev) >= IC_MIN and abs(ic_t) >= IC_T_MIN and cov_dev >= MIN_COV)
     g2 = (cov_oos >= MIN_COV)
     # IC 同号：两者都必须有限；0 或 nan 视为不同号
     g3 = (math.isfinite(ic_dev) and math.isfinite(ic_oos)
@@ -81,7 +96,7 @@ def judge(met: dict) -> dict:
     if not g3:
         reasons.append(f"OOS IC 未同号（dev={ic_dev:.4f} oos={ic_oos:.4f}）")
     if not g4:
-        reasons.append(f"OOS 净年化(h5)={net_oos_h5:.4f} <= 0 ⇒ 过拟合/扣成本亏，淘汰")
+        reasons.append(f"OOS {net_label}={net_oos_h5:.4f} <= 0 ⇒ 过拟合/扣成本亏，淘汰")
 
     if not g1:
         verdict = "淘汰"                       # dev 本身不合格
@@ -93,7 +108,7 @@ def judge(met: dict) -> dict:
         verdict = "观察"                       # OOS IC 翻号 ⇒ 方向不稳
     else:
         verdict = "候选"
-    return {"verdict": verdict, "gates": gates, "reasons": reasons}
+    return {"verdict": verdict, "gates": gates, "reasons": reasons, "mode": mode}
 
 
 def self_test() -> int:
@@ -123,6 +138,34 @@ def self_test() -> int:
     run("OOS无样本→G2红/观察", {"cov(oos)": 0.0}, "观察", ("G2", False))
     # 反例 4：dev 不达标 ⇒ 淘汰
     run("dev不达标→淘汰", {"IC": 0.01, "IC_t(dev)": 1.0}, "淘汰", ("G1", False))
+    # 反例 5（2026-11-23 方向 bug 回归）：负 IC 但强度大 ⇒ G1 **必须绿**
+    #   原实现写成 `ic_t >= 3.0`，ICIR 带符号 ⇒ 负 IC 的 t 也是负的 ⇒ 强反向因子被误杀
+    #   （实测 R1：IC=-0.0226 / IC_t=-27.77 / mono=0.98 被判 G1 红）。
+    #   这条用例保证 `abs(ic_t)` 的写法回不去。
+    run("负IC强因子→G1绿", {"IC": -0.031, "IC_t(dev)": -15.0, "IC(oos)": -0.028},
+        "候选", ("G1", True))
+
+    # ── 纯做多口径（2026-11-24 老板令）三条回归，保证 G4 读的是 LONG 键而非 LS 键 ──
+    def run_long(tag, mut, expect_verdict, expect_gate=None):
+        m = dict(base)
+        m["mode"] = "long"
+        m.pop("LS_net_ann(oos,h5)", None)
+        m["LONG_net_ann(oos,h5)"] = 0.12
+        m.update(mut)
+        got = judge(m)                       # mode 由 met["mode"] 自动取到 long
+        ok = got["verdict"] == expect_verdict and got.get("mode") == "long"
+        if expect_gate is not None:
+            ok = ok and (got["gates"][expect_gate[0]] is expect_gate[1])
+        cases.append((tag, ok, got["verdict"], got["gates"]))
+
+    # 正例：纯多超额为正 ⇒ 候选（即便 LS 键缺失/为负也不许误判）
+    run_long("纯多超额为正→候选", {"LONG_net_ann(oos,h5)": 0.12, "LS_net_ann(oos,h5)": -0.50}, "候选")
+    # 🔴 关键反例：LS 净年化是正的、但纯多超额是负的 ⇒ 必须 G4 红。
+    #   若把 G4 写成读 LS 键，这条会变「候选」⇒ 判据失效（能变红）。
+    run_long("LS正但纯多超额为负→G4红", {"LS_net_ann(oos,h5)": 0.30,
+                                          "LONG_net_ann(oos,h5)": -0.05}, "淘汰", ("G4", False))
+    # long 模式下缺 LONG 键（例如误用 ls 口径跑出来的 met）⇒ nan ⇒ G4 红，不静默放行
+    run_long("缺LONG键→G4红", {"LONG_net_ann(oos,h5)": None}, "淘汰", ("G4", False))
 
     allok = all(c[1] for c in cases)
     for tag, ok, verdict, gates in cases:

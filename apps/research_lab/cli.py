@@ -117,9 +117,12 @@ def cmd_panel(a: argparse.Namespace) -> int:
     sys.path.insert(0, str(APP))
     from panel_crypto import export  # noqa: PLC0415
 
-    PANEL_DIR.mkdir(parents=True, exist_ok=True)
+    # 2026-11-23 扩频：1h 面板落到 _panel_1h（日频仍落 _panel，行为逐位不变）
+    out_dir = PANEL_DIR if a.freq == "1d" else (WORK / "_panel_1h")
+    out_dir.mkdir(parents=True, exist_ok=True)
     # 全量与 debug 面板写同一个目录（debug 面板默认 = 全窗口，见 panel_crypto.export 的注释）
-    return export(PANEL_DIR, PANEL_DIR, a.start, a.end, a.top, a.debug_start)
+    return export(out_dir, out_dir, a.start, a.end, a.top, a.debug_start,
+                  freq=a.freq, with_metrics=getattr(a, "with_metrics", False))
 
 
 def cmd_h5(_: argparse.Namespace) -> int:
@@ -299,6 +302,10 @@ def cmd_native_run(a: argparse.Namespace) -> int:
         cmd.append("--ignore-memory")
     if getattr(a, "timeout", None):
         cmd.extend(["--timeout", str(a.timeout)])
+    if getattr(a, "seed_file", ""):
+        cmd.extend(["--seed-file", str(a.seed_file)])
+    if getattr(a, "mode", "ls") != "ls":
+        cmd.extend(["--mode", str(a.mode)])
     return _sh(cmd, cwd=str(ROOT))
 
 
@@ -312,7 +319,10 @@ def cmd_native_verify(a: argparse.Namespace) -> int:
     if not panel.exists():
         print(f"缺全窗口面板：{panel}（先 cli.py panel 或 --panel 指定）")
         return 2
-    return _sh([str(PY), str(APP / "native_verify.py"), str(run), "--panel", str(panel)], cwd=str(ROOT))
+    cmd = [str(PY), str(APP / "native_verify.py"), str(run), "--panel", str(panel)]
+    if getattr(a, "mode", "ls") != "ls":
+        cmd.extend(["--mode", str(a.mode)])
+    return _sh(cmd, cwd=str(ROOT))
 
 
 def cmd_gate(a: argparse.Namespace) -> int:
@@ -486,14 +496,21 @@ def main() -> int:
     p = sub.add_parser("native-run", help="原生多轮（OpenCode agent，>5min 必须后台跑）")
     p.add_argument("--rounds", type=int, default=2)
     p.add_argument("--panel", default="", help="全窗口面板 parquet；默认 _panel/daily_pv.parquet（日频）")
-    p.add_argument("--timeout", type=int, default=1200,
-                   help="单轮 agent 超时秒（默认 1200；超时只跳过本轮，不毁整批）")
+    p.add_argument("--timeout", type=int, default=2400,
+                   help="单轮 agent 超时秒（默认 2400=40min —— 老板 2026-11-24 令"
+                        "「因子挖掘本身就是一个长时间任务」；超时只跳过本轮，不毁整批）")
+    p.add_argument("--seed-file", default="",
+                   help="种子文件（已探索机制排除 + 建议方向），首轮即注入；缺省=完全盲评")
+    p.add_argument("--mode", choices=("ls", "long"), default="ls",
+                   help="评价口径：ls=多空组合（历史默认）/ long=纯做多超额（2026-11-24 老板令）")
     p.add_argument("--ignore-memory", action="store_true",
                    help="跳过内存红线自检（默认 fail-closed；硬跑留痕用，别当默认）")
     p.set_defaults(fn=cmd_native_run)
     p = sub.add_parser("native-verify", help="对 run 重跑全口径终验（含 OOS 守门）")
     p.add_argument("--run", default="latest")
     p.add_argument("--panel", default="", help="全窗口面板 parquet；默认 _panel/daily_pv.parquet（日频）")
+    p.add_argument("--mode", choices=("ls", "long"), default="ls",
+                   help="评价口径（须与跑挖掘时一致）：ls=多空 / long=纯做多超额")
     p.set_defaults(fn=cmd_native_verify)
     p = sub.add_parser("gate", help="OOS 守门判档汇总（读 verdicts.jsonl）")
     p.add_argument("--run", default="latest")
@@ -505,8 +522,8 @@ def main() -> int:
     p.add_argument("--rounds", type=int, default=6)
     p.add_argument("--panel", default="", help="1h 全窗口面板 parquet；默认多币赛道 _panel2")
     p.add_argument("--model", default="", help="OpenCode 模型（默认用 driver 内 ADATA_TS_MODEL）")
-    p.add_argument("--timeout", type=int, default=1200,
-                   help="单轮 agent 超时秒（默认 1200；超时只跳过本轮，不毁整批）")
+    p.add_argument("--timeout", type=int, default=2400,
+                   help="单轮 agent 超时秒（默认 2400=40min —— 老板 2026-11-24 令；超时只跳过本轮）")
     p.add_argument("--ignore-memory", action="store_true", help="跳过内存红线自检（留痕用，别当默认）")
     p.set_defaults(fn=cmd_ts_native_run)
     p = sub.add_parser("ts-native-verify", help="时序栈终验：全窗口 + ts_gate 四门")
@@ -531,10 +548,14 @@ def main() -> int:
 
     # ---- Docker 回退栈（原位保留作证据/回退；判据 F1/F6/F8 依赖，勿删）----
     sub.add_parser("doctor", help="[回退] 体检").set_defaults(fn=cmd_doctor)
-    p = sub.add_parser("panel", help="导加密日频面板（宿主）")
+    p = sub.add_parser("panel", help="导加密面板（宿主；--freq 1d|1h）")
     p.add_argument("--start", default="2020-01-01")
     p.add_argument("--end", default="2026-10-31")
-    p.add_argument("--top", type=int, default=60)
+    p.add_argument("--top", type=int, default=60, help="每日 universe 宽度（按当日 qv_20d 排名截断）")
+    p.add_argument("--freq", default="1d", choices=["1d", "1h"],
+                   help="1d=日频（默认，逐位不变）；1h=小时频（宇宙仍按日广播到日内 bar）")
+    p.add_argument("--with-metrics", action="store_true",
+                   help="追加 $oi/$lsr/$taker_ls（metrics_5m；缺覆盖的标的为 NaN，较慢）")
     p.add_argument("--debug-start", default="", help="默认 = --start（debug 面板也全窗口）")
     p.set_defaults(fn=cmd_panel)
     sub.add_parser("h5", help="parquet → h5（容器）").set_defaults(fn=cmd_h5)

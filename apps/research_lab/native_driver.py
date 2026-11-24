@@ -37,6 +37,11 @@ RUNS = WORK / "runs"
 OPENCODE = os.environ.get("ADATA_OPENCODE_CMD",
                           r"C:\Users/<user>\AppData\Roaming\npm\opencode.cmd")
 MODEL = os.environ.get("ADATA_RESEARCH_MODEL", "opencode-go/hy4-flash-free")
+# 🔴 2026-11-24 驱动形态切换（老板令：常驻 serve 多轮复用，去每轮冷启）：
+#   ADATA_RESEARCH_DRIVER=serve（默认）→ 常驻一个 opencode serve，每轮新建 session；
+#   =legacy → 旧 `opencode run` 每轮冷启子进程（完整保留，供可证伪对拍/回滚）。
+# 两条路径的返回结构与判据完全一致（serve_bridge.self_test 已逐位对拍）。
+DRIVER = os.environ.get("ADATA_RESEARCH_DRIVER", "serve").strip().lower()
 PY = sys.executable
 # 生产日更窗口（沿用旧栈 cli.py 的口径，研究轮次撞上只 WARN 不阻断）
 PROD_WINDOWS = ((8, 25, 8, 55), (11, 10, 11, 25), (15, 10, 15, 25))
@@ -129,7 +134,15 @@ def _call_agent(prompt: str, run: Path, r: int, timeout: int = 1200) -> dict:
 
     🔴 2026-11-23 缺陷3：原先 subprocess.run(timeout=1200) 抛 TimeoutExpired 未捕获，
     一次 R4 超时即整批 rc=1、R1–R3 成果不收口。现在失败只标记本轮、继续下一轮。
+
+    🔴 2026-11-24 驱动形态分派：serve（默认）= 常驻 serve 多轮复用；legacy = 旧每轮冷启。
+    两条路径都返回 {status,exit_code,elapsed,out,err,error,pid}，主循环/判据零改。
     """
+    if DRIVER == "serve":
+        from serve_bridge import serve_round
+        return serve_round(prompt, run, r, MODEL, timeout, OPENCODE)
+    if DRIVER != "legacy":
+        raise ValueError(f"ADATA_RESEARCH_DRIVER 只接受 serve|legacy，收到 {DRIVER!r}")
     events = run / "events"
     events.mkdir(exist_ok=True)
     out = events / f"r{r}_stdout.jsonl"
@@ -185,8 +198,8 @@ def _summarize_events(path: Path) -> dict:
     return tot
 
 
-def _oracle_verify(factor: str, run: Path) -> dict | None:
-    cp = subprocess.run([PY, str(APP / "_oracle.py"), factor], cwd=run,
+def _oracle_verify(factor: str, run: Path, mode: str = "ls") -> dict | None:
+    cp = subprocess.run([PY, str(APP / "_oracle.py"), factor, "--mode", mode], cwd=run,
                         capture_output=True, text=True, encoding="utf-8", errors="replace")
     import re
     m = re.search(r"METRICS=(\{.*?\})", cp.stdout)
@@ -248,14 +261,31 @@ def main(argv=None) -> int:
     ap.add_argument("--panel", required=True, help="全窗口面板 parquet（dev+OOS）")
     ap.add_argument("--ignore-memory", action="store_true")
     ap.add_argument("--model", default=MODEL)
-    ap.add_argument("--timeout", type=int, default=1200,
-                    help="单轮 agent 超时秒数（默认 1200；超时只标记本轮失败，不毁整批）")
+    ap.add_argument("--seed-file", default="",
+                    help="种子文件（已探索机制排除清单 + 建议方向），首轮即注入；"
+                         "缺省 = 完全盲评（旧行为）。文件会复制进 run 目录留痕")
+    ap.add_argument("--timeout", type=int, default=2400,
+                    help="单轮 agent 超时秒数（默认 2400s=40min —— 老板 2026-11-24 令"
+                         "「因子挖掘本身就是一个长时间任务」；超时只标记本轮失败，不毁整批）")
+    ap.add_argument("--mode", choices=("ls", "long"), default="ls",
+                    help="评价口径：ls=多空组合（历史默认） / long=纯做多超额"
+                         "（2026-11-24 老板令「切换方向，纯做多」）")
     a = ap.parse_args(argv)
 
     panel = Path(a.panel)
     if not panel.exists():
         print(f"缺全窗口面板：{panel}")
         return 2
+    seed_text = ""
+    seed_path = Path(a.seed_file) if a.seed_file else None
+    if seed_path is not None:
+        if not seed_path.exists():
+            print(f"缺种子文件：{seed_path}")
+            return 2
+        seed_text = seed_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not seed_text:
+            print(f"种子文件为空：{seed_path}")
+            return 2
     rc = _memory_gate(a.ignore_memory)
     if rc != 0:
         return rc
@@ -263,6 +293,10 @@ def main(argv=None) -> int:
 
     import pandas as pd
     sys.path.insert(0, str(APP))
+    # 🔴 频率自适应：必须在 import eval_core 之前（BARS_YEAR/H/H5 在导入时求值）。
+    # 1h 面板不设 ⇒ 年化按 365 根/年算、放大 24 倍（2026-11-23 前靠人手 export，无判据守）。
+    import freq_adapt
+    freq_adapt.apply_env(panel)
     import eval_core
     full = eval_core.load_panel(panel)
     # 切 dev 段（agent 只看这段）
@@ -285,13 +319,20 @@ def main(argv=None) -> int:
     progress_f = run / "driver_progress.jsonl"  # 缺陷2：父会话/守候 job 可追踪的进度台账
     sig_f = run / "discovered_signatures.json"  # 缺陷5：机制签名（盲评反馈源）
 
-    _emit(log, f"=== native driver start rounds={a.rounds} model={a.model} timeout={a.timeout}s ===")
+    _emit(log, f"=== native driver start rounds={a.rounds} model={a.model} timeout={a.timeout}s "
+               f"mode={a.mode} ===")
     _emit(log, f"run={run} panel={panel} full={full.shape} dev={dev.shape}")
+    if seed_text:
+        (run / "seed.md").write_text(seed_text + "\n", encoding="utf-8")
+        _emit(log, f"种子：{seed_path}（{len(seed_text)} 字符，已复制为 {run / 'seed.md'}）")
     signatures: list[dict] = []
     ok_rounds = 0
     for r in range(1, a.rounds + 1):
         _emit(log, f"--- ROUND {r} start ---")
         feedback = _feedback_from_signatures(signatures)
+        if seed_text:
+            # 种子常驻（不因轮次退出反馈）；已探索清单追加在后
+            feedback = (seed_text + "\n\n" + feedback) if signatures else seed_text
         prompt = TASK_TMPL.format(r=r, py=PY, app=APP, min_days=MIN_DEV_DAYS,
                                   freq_label=freq_label, bar_label=bar_label,
                                   n_cols=len(full.columns), cols=cols_str,
@@ -312,8 +353,13 @@ def main(argv=None) -> int:
                                  "status": info["status"], "exit_code": info["exit_code"],
                                  "pid": info["pid"], **usage}, ensure_ascii=False) + "\n")
         # 🔴 缺陷3：单轮失败只标记、跳过，不毁整批（R1–R3 成果照常收口）
+        # 🔴 2026-11-24 修：原条件是 `status != "completed" or not factor_file.exists()` ⇒ **超时轮
+        #   即使 agent 已把 factor_rN.py 写完也整轮 SKIP**（实测 R1 09:52 交文件、10:00 超时被丢）。
+        #   而终验 `native_verify.eval_all` 是扫目录里所有 factor_r*.py 的 ⇒ 两处口径打架：
+        #   预验跳过、终验又评，feedback 也没进下一轮。现在改成：**只要文件在，就照评**，
+        #   仅"没交文件"才 SKIP；超时轮标 partial 留痕。
         factor_file = run / f"factor_r{r}.py"
-        if info["status"] != "completed" or not factor_file.exists():
+        if not factor_file.exists():
             reason = info.get("error") or f"no factor_r{r}.py produced"
             with status_f.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"round": r, "status": info["status"], "ok": False,
@@ -321,7 +367,11 @@ def main(argv=None) -> int:
                                      "elapsed_s": round(info["elapsed"], 1)}, ensure_ascii=False) + "\n")
             _emit(log, f"R{r} SKIP（{info['status']}: {reason}）→ 继续下一轮，不毁整批")
             continue
-        metrics = _oracle_verify(factor_file.name, run)
+        partial = info["status"] != "completed"
+        if partial:
+            _emit(log, f"⚠️ R{r} agent {info['status']}（{info.get('error') or ''}）"
+                       f"但已交出 {factor_file.name} ⇒ 照评（标 partial）")
+        metrics = _oracle_verify(factor_file.name, run, a.mode)
         _emit(log, f"R{r} oracle_dev_verify={json.dumps(metrics, ensure_ascii=False)}")
         if metrics is None:
             # 缺陷9：自验 METRICS 缺失或 key 集不符（疑似跑错 oracle/输出异常）。
@@ -331,8 +381,9 @@ def main(argv=None) -> int:
         sig = _factor_signature(factor_file)
         signatures.append(sig)
         with status_f.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"round": r, "status": "completed", "ok": True,
-                                 "has_metrics": bool(metrics), "signature": sig,
+            fh.write(json.dumps({"round": r, "status": "partial" if partial else "completed",
+                                 "ok": True, "has_metrics": bool(metrics), "signature": sig,
+                                 "agent_status": info["status"],
                                  "elapsed_s": round(info["elapsed"], 1)}, ensure_ascii=False) + "\n")
         with rounds_f.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"round": r, "dev_metrics": metrics,
@@ -350,7 +401,8 @@ def main(argv=None) -> int:
         print(f"\nrun={run}\n✗ 全部 {a.rounds} 轮均失败，无因子可验（失败轮见 {status_f}）")
         return 1
     _emit(log, "=== 终验：全窗口 OOS 守门（agent 看不到这一步）===")
-    rc_verify = subprocess.run([PY, str(APP / "native_verify.py"), str(run), "--panel", str(panel)],
+    rc_verify = subprocess.run([PY, str(APP / "native_verify.py"), str(run), "--panel", str(panel),
+                                "--mode", a.mode],
                                capture_output=True, text=True, encoding="utf-8", errors="replace")
     _emit(log, rc_verify.stdout[-4000:])
     verdicts = run / "verdicts.jsonl"
@@ -376,6 +428,9 @@ def main(argv=None) -> int:
         print(f"⚠️ {note}（失败轮见 {status_f}）")
     _emit(log, "=== native driver done ===")
     print(f"\nrun={run}\n完成 {ok_rounds}/{a.rounds} 轮；判档见 {verdicts}")
+    if DRIVER == "serve":
+        from serve_bridge import close_server
+        close_server()
     return 0
 
 

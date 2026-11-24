@@ -65,12 +65,28 @@ _HOLDOUT_LEDGER = os.environ.get("HOLDOUT_LEDGER", "")
 
 
 # ---------------------------------------------------------------- 数据工具（内联 M2）
-def load_panel(path: str | None = None) -> pd.DataFrame:
-    """读面板 parquet。pd.read_parquet 自动还原 MultiIndex(instrument, datetime)。"""
+def load_panel(path: str | None = None, columns=None) -> pd.DataFrame:
+    """读面板 parquet（自动还原 MultiIndex(instrument, datetime)）。
+
+    ⚠️ **默认全列**：`ts_native_driver` 把 `full.columns` 原样交给 agent（`cols_str`），
+    自写时序因子可以引用任意列 ⇒ 不许按"评价核心只用到 $close/$high/$low"裁剪。
+    只读评价的场景（oracle / parity / verify）传窄 `columns=` 才真省内存。
+
+    🔴 内存红线（2026-11-24）：改走 pyarrow 显式读（`columns=None` ⇒ 全列，等价于
+    `pd.read_parquet`）。**这一改本身不降低峰值内存**（默认面板 1.05GB / 7M 行 × 16 列，
+    全列读取是设计需求），真降内存靠调用方传 `columns=`。
+    """
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
     p = Path(path) if path else Path(DEFAULT_PANEL)
     if not p.exists():
         raise FileNotFoundError(f"找不到时序面板: {p}")
-    df = pd.read_parquet(p)
+    names = pq.read_schema(str(p)).names
+    use = None
+    if columns:
+        idx = [c for c in ("instrument", "datetime") if c in names]  # 索引列必须一起投影
+        use = sorted({str(c) for c in columns} | set(idx), key=names.index)
+    df = pq.read_table(str(p), columns=use).to_pandas()
     if not isinstance(df.index, pd.MultiIndex):
         cols = [c for c in ("instrument", "datetime") if c in df.columns]
         if len(cols) == 2:
