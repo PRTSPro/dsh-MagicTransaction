@@ -1147,6 +1147,10 @@ impl BookSeries {
 /// ⇒ "目标 10 只只成交 3 只" 直接读成 0.3；而"目标已满足、不需要下单"的重复决策**不进分母**
 /// （否则会被重复计目标 ⇒ 假告警）。
 ///
+/// 🔴 **死区吞掉的增仓意图也不进分母**（2026-11-26，`DEF-20261125-01` 配套）：`Δ>0` 但
+/// `Δ/权益 ≤ rebalance_tol` 时引擎根本不下单 ⇒ 那不是一次"开仓意图"。详见
+/// [`ExposureObs::note_target`]（不修则横截面策略的 `realization` 会被灌到 0.15/unusable）。
+///
 /// 🔴 **分母只收"能开仓"的决策**（2026-11-03 修的真缺陷）：`reduce_only=true` 且带 `weight`
 /// 的行 = **平仓标记**（引擎对它开仓是一律拒单）⇒ 它的"目标增量"结构上不可能被兑现，
 /// 只走 [`ExposureObs::note_close_marker`]，**不进分母**。否则一个用 `frac` 开仓、
@@ -1176,13 +1180,24 @@ pub struct ExposureObs {
     pub n_filled_opens: usize,
     /// 其中带 `weight` 但 **`reduce_only=true`** 的条数 —— 「**平仓标记行**」（见 [`Self::note_close_marker`]）
     pub n_weight_close_markers: usize,
+    /// 其中被 `rebalance_tol` **死区吞掉的增仓意图**条数（**不进分母**，见 [`Self::note_target`]）
+    pub n_deadband_intents: usize,
     /// 每个标的**最近一次声明的目标权重绝对值** —— 末态敞口用
     last_target_abs: BTreeMap<String, f64>,
 }
 
 impl ExposureObs {
     /// 记一条决策声明的目标，以及它**要不要下单**（`delta = 目标市值 − 当前同向市值`）
-    fn note_target(&mut self, code: &str, w: f64, eq: f64, cur: f64) {
+    ///
+    /// 🔴 **死区吞掉的增仓意图不进分母**（2026-11-26，`DEF-20261125-01` 修完暴露的配套口径错误）：
+    /// `delta > 0` 但 `delta/权益 ≤ deadband`（`rebalance_tol`）时，引擎**根本不会下单**
+    /// （`open_by_weight` 里 `return Ok(None)`）⇒ 它既不可能成交、也不该被算作「一次开仓意图」。
+    /// 否则「价格一路跌、持仓市值永远比目标低一点点」的横截面策略会**每根 bar 每个标的**
+    /// 记一次不可能兑现的意图 ⇒ 实测把 `realization` 从 0.91 灌到 **0.15 / unusable**（假告警）。
+    ///
+    /// 与 [`Self::note_close_marker`] 同一条原则：**分母只收「引擎会真的尝试下单」的决策**。
+    /// 死的只是"什么算一次意图"的口径错误 —— 阈值 `EXPOSURE_RATIO_LOW/UNUSABLE` 一个字没动。
+    fn note_target(&mut self, code: &str, w: f64, eq: f64, cur: f64, deadband: f64) {
         if !w.is_finite() {
             return;
         }
@@ -1196,6 +1211,11 @@ impl ExposureObs {
         if eq.is_finite() && eq > 0.0 {
             let delta = eq * abs - cur.max(0.0);
             if delta > 0.0 {
+                // 与 `open_by_weight` 的增仓分支同一条死区判据（`force_target=false` 的 weight 路径）
+                if delta / eq <= deadband {
+                    self.n_deadband_intents += 1;
+                    return;
+                }
                 self.sum_intent_notional += delta;
                 self.n_intent_orders += 1;
             }
@@ -1280,6 +1300,8 @@ pub struct ExposureStats {
     pub n_filled_opens: usize,
     /// 带 `weight` 但 `reduce_only=true` 的**平仓标记**条数（不进分母，见 [`ExposureObs::note_close_marker`]）
     pub n_weight_close_markers: usize,
+    /// 被 `rebalance_tol` 死区吞掉的**增仓意图**条数（不进分母，见 [`ExposureObs::note_target`]）
+    pub n_deadband_intents: usize,
     /// 末态持仓标的数（与 `open_positions` 同源，便于交叉核对）
     pub n_positions: usize,
 }
@@ -1306,6 +1328,7 @@ impl ExposureStats {
             n_intent_orders: obs.n_intent_orders,
             n_filled_opens: obs.n_filled_opens,
             n_weight_close_markers: obs.n_weight_close_markers,
+            n_deadband_intents: obs.n_deadband_intents,
             n_positions,
         };
         if obs.n_intent_orders == 0 || obs.sum_intent_notional <= 0.0 {
@@ -3655,7 +3678,9 @@ impl BarExec<'_> {
                     .filter(|p| (p.direction > 0) == want_long)
                     .map(|p| p.size * dbar.exec_close())
                     .unwrap_or(0.0);
-                self.ctr.exposure.note_target(&d.ts_code, w, eq, cur);
+                self.ctr
+                    .exposure
+                    .note_target(&d.ts_code, w, eq, cur, cfg.rebalance_tol);
             }
         }
         if self.blocked.contains(&d.ts_code) {
@@ -5193,6 +5218,28 @@ fn open_by_weight(
     let target = eq * w;
     let delta = target - cur;
     if delta > 0.0 {
+        // 🔴 **DEF-20261125-01：增仓侧也走死区**（与下方 Δ<0 分支的
+        //    `if (-delta) / eq <= cfg.rebalance_tol` 完全对称）。
+        //
+        //    原实现只在**减仓**侧判容差 ⇒ 只补不减：权益漂移与权重微差被逐 bar 追着补，
+        //    产出 3~18 美元级的微调单（实测 increase:reduce = **240:1**，23,894 笔），
+        //    其中一半被交易所 `minNotional` 拒掉（31,345 笔），并把
+        //    `crypto.exposure.realization` 从 ~0.99 拉低到 ~0.91。
+        //    引擎在 `target_portfolio` 段的注释里写明设计意图是"权益漂移引起的小差不动手
+        //    （no-op，**不进 rejects**）"—— 增仓这一侧是**漏实现**，不是有意为之。
+        //
+        //    🔴 **位置不能挪到 `if delta > 0.0` 之外**：Δ≤0 时 `delta/eq` 是负数，
+        //    对任何 `rebalance_tol >= 0` 都成立 ⇒ 会把**全部减仓**静默吞成 no-op
+        //    （回归用例 `increase_deadband_must_not_eat_reductions` 就是钉这一条）。
+        //
+        //    `force_target=true`（frac 路径）**不加死区**：那条路径的 `w` 是"必须达到的
+        //    等效权重"，少补一点就是仓位不足，与 `weight_rebalance` 的"贴目标"不是一回事。
+        //    `rebalance_tol` 缺省 **0.0** ⇒ 对 `delta == 0.0` 之外无影响，
+        //    未开 `weight_rebalance` / `target_portfolio` 的既有 run 逐位不变。
+        let deadband = if force_target { 0.0 } else { cfg.rebalance_tol };
+        if delta / eq <= deadband {
+            return Ok(None);
+        }
         // 名义额 → 数量：必须用**滑点后**成交价反解（与 frac 分支同源口径 —— 见 `execute`
         // 里"保证金 → 数量"的注释：用未滑点价会让名义额与账本实收不同源）。
         // 契约 v10：`class == Maker`（限价被动成交）时账本不吃滑点 ⇒ 反解也用 `price`。
@@ -5836,6 +5883,68 @@ mod tests {
         );
         assert_eq!(s.exposure.status, "unusable", "{:?}", s.exposure);
         assert!(s.exposure.warning, "目标只兑现 1/10 ⇒ 必须告警");
+    }
+
+    /// 🔴 **死区吞掉的增仓意图不进「兑现率」分母**（2026-11-26，`DEF-20261125-01` 的配套口径）。
+    ///
+    /// 1 只标的、`rebalance_tol=0.05`：bar0 按 `weight=0.5` 建仓（成交），此后每根 bar 价格跌 1%
+    /// 并重新声明 `weight=0.5` ⇒ `Δ > 0` 但 `Δ/权益 ≈ 0.25% ≤ 5%` ⇒ **全是 no-op**（引擎不下单）。
+    ///
+    /// 判据：分母只留 bar0 那一次真意图 ⇒ `realization > 0.99`；被吞的记在 `n_deadband_intents`。
+    /// 不修的话这 20 条不可能兑现的意图会稀释兑现率（≈0.5/(0.5+0.05)）——
+    /// 实盘全样本上正是这条把 `realization` 从 0.91 灌成 **0.15 / unusable**（假告警）。
+    ///
+    /// **能变红**：把 `note_target` 里 `if delta / eq <= deadband { … return; }` 删掉 ⇒
+    /// `n_deadband_intents == 0` 且 `realization` 掉到 0.95 以下 ⇒ 两条断言同时红。
+    #[test]
+    fn deadband_intents_do_not_dilute_realization() {
+        let n = 22usize;
+        let mut bars: Vec<String> = Vec::new();
+        let mut dec: Vec<String> = Vec::new();
+        for i in 0..n {
+            let px = 100.0 * 0.99_f64.powi(i as i32);
+            bars.push(format!(
+                "'DBSYMUSDT','2026-10-01 00:{i:02}:00',{px},{px},{px},{px},0,0"
+            ));
+        }
+        for i in 0..(n - 1) {
+            dec.push(format!("'DBSYMUSDT','2026-10-01 00:{i:02}:00','buy',0.5"));
+        }
+        let br: Vec<&str> = bars.iter().map(|s| s.as_str()).collect();
+        let dr: Vec<&str> = dec.iter().map(|s| s.as_str()).collect();
+        let (b, d) = fixture_dec_cols(&br, "ts_code, time, action, weight", &dr);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.rebalance_tol = 0.05;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(
+            s.trades.len(),
+            1,
+            "只有首根建仓该成交（其余全是死区 no-op）：{:?}",
+            s.trades
+        );
+        assert!(
+            s.exposure.n_deadband_intents >= 15,
+            "被死区吞掉的增仓意图必须计数（实得 {}）：{:?}",
+            s.exposure.n_deadband_intents,
+            s.exposure
+        );
+        assert!(
+            s.exposure.realization > 0.99,
+            "死区 no-op 不许进兑现率分母（实得 realization={}）：{:?}",
+            s.exposure.realization,
+            s.exposure
+        );
+        assert_eq!(
+            s.exposure.n_intent_orders, 1,
+            "分母里只该有首根那一次真意图：{:?}",
+            s.exposure
+        );
+        assert!(
+            !s.exposure.warning,
+            "死区 no-op 不是「目标没兑现」⇒ 不得告警：{:?}",
+            s.exposure
+        );
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -6991,6 +7100,87 @@ mod tests {
         );
         assert_eq!(s.trades[1].action, "reduce");
         assert_eq!(s.rebalance_noop_n, 1, "死区跳过应计 no-op");
+    }
+
+    /// ③b **死区对增仓侧同样生效**（DEF-20261125-01 的核心判据）。
+    ///
+    /// 原实现只判减仓侧 ⇒ `target_portfolio` 逐 bar 贴目标时，权益漂移/权重微差被
+    /// **单向追着补**（实测 increase:reduce = 240:1，23,894 笔 3~18 美元级微调单，
+    /// 一半被 `minNotional` 拒掉）。
+    ///
+    /// 判据：tol=5% 时 40%→42%（Δ=+2%）**不动手**、40%→50%（Δ=+10%）**加仓**。
+    /// 变红条件：把 `open_by_weight` 增仓侧的 `delta / eq <= deadband` 判断删掉 ⇒
+    /// 00:01 那根也成交（trades=3、noop=0）。
+    #[test]
+    fn increase_deadband_suppresses_micro_topup() {
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.4",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',0.42", // Δ = 2% 权益 < tol 5% ⇒ 不动
+            "'BTCUSDT','2026-10-01 00:02:00','buy',0.5",  // Δ = 10% ⇒ 加仓
+        ];
+        let (b, d) = weight_rebalance_fixture(&dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.slippage = 0.0;
+        c.weight_rebalance = true;
+        c.rebalance_tol = 0.05;
+        let s = run(&store, &c).expect("run");
+        assert!(s.rejects.is_empty(), "死区内不该拒单：{:?}", s.rejects);
+        assert_eq!(
+            s.trades.len(),
+            2,
+            "应只有建仓 + 一次加仓（42% 那次落在死区）：{:?}",
+            s.trades
+                .iter()
+                .map(|t| (&t.action, t.size))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(s.trades[1].action, "increase", "Δ 超死区必须**加仓**");
+        assert!(
+            (s.trades[1].size - 100.0).abs() < 1e-9,
+            "加仓量应 = 目标差额 10000 ÷ 100 = 100 张，实际 {}",
+            s.trades[1].size
+        );
+        assert_eq!(s.rebalance_noop_n, 1, "增仓侧的死区跳过也要计 no-op");
+    }
+
+    /// ③c **死区不能写在 `if delta > 0.0` 之外**（位置陷阱的钉子测试）。
+    ///
+    /// Δ≤0 时 `delta / eq` 是负数，对任何 `rebalance_tol >= 0` 都成立 ⇒ 放在外面会把
+    /// **全部减仓静默吞成 no-op**（2026-11-25 实际写错过一次，靠这条抓）。
+    ///
+    /// 判据：tol=5%、40%→20%（Δ=−20%）必须**减仓**；变红条件 = 死区判断挪到
+    /// `if delta > 0.0` 之前（那样 trades 只剩建仓那笔、noop 记 1）。
+    #[test]
+    fn increase_deadband_must_not_eat_reductions() {
+        let dec = [
+            "'BTCUSDT','2026-10-01 00:00:00','buy',0.4",
+            "'BTCUSDT','2026-10-01 00:01:00','buy',0.2",
+        ];
+        let (b, d) = weight_rebalance_fixture(&dec);
+        let store = Store::open_ex(&b, &d, None).expect("open");
+        let mut c = cfg();
+        c.capital = 100_000.0;
+        c.taker_rate = 0.0;
+        c.maker_rate = 0.0;
+        c.slippage = 0.0;
+        c.weight_rebalance = true;
+        c.rebalance_tol = 0.05;
+        let s = run(&store, &c).expect("run");
+        assert_eq!(
+            s.trades.len(),
+            2,
+            "Δ=−20% 远超死区，必须减仓：{:?}",
+            s.trades
+                .iter()
+                .map(|t| (&t.action, t.size))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(s.trades[1].action, "reduce");
+        assert_eq!(s.rebalance_noop_n, 0, "减仓不该被记成 no-op");
     }
 
     /// 空头方向的减仓（`direction=-1` 走同一条路；`pf.close` 按持仓方向平）。

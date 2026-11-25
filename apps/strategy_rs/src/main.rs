@@ -3188,6 +3188,11 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 //    引擎对它开仓一律拒单 ⇒ 它的"目标增量"**不进分母**（否则兑现率被稀释成 0）。
                 //    非 0 而 `applicable=false` 说明本策略的 `weight` 只作平仓标记、开仓走 `frac`。
                 "n_weight_close_markers": s.exposure.n_weight_close_markers as u64,
+                // 🔴 **被 `rebalance_tol` 死区吞掉的增仓意图**（2026-11-26，`DEF-20261125-01` 配套）：
+                //    `Δ>0` 但 `Δ/权益 ≤ tol` ⇒ 引擎不下单（`open_by_weight` 的 no-op）⇒ 也**不进分母**。
+                //    不计这一条时，横截面策略每根 bar 每个标的都记一次不可能兑现的意图 ⇒
+                //    实测把 `realization` 从 0.91 灌到 0.15/unusable（假告警）。
+                "n_deadband_intents": s.exposure.n_deadband_intents as u64,
                 "n_positions": s.exposure.n_positions as u64,
                 "note": if !s.exposure.applicable {
                     if s.exposure.n_weight_close_markers > 0 {
