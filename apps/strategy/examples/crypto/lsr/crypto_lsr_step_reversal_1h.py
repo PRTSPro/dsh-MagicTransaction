@@ -103,6 +103,11 @@ def signals(ctx):
     WITH s AS (
       SELECT ts_code, time, CAST(signal AS INTEGER) AS sig
       FROM read_parquet('{fp}')
+      -- 🔴 键完整性守卫（2026-11-24）：ts_code / time 正是下一段 PARTITION BY / ORDER BY
+      --    的键，出现 NULL 会把行划进 NULL 组 ⇒ 边沿信号静默错位。信号表 427,920 行 ×
+      --    3 列（1.2MB）本身无内存风险，这条只拦脏数据；实测该表 0 行被过滤，
+      --    edges 输出与不加谓词逐行相同（工作区/_devmem_20261124/_parity_lsr_sql.py）。
+      WHERE ts_code IS NOT NULL AND time IS NOT NULL
     ), seq AS (
       SELECT ts_code, time, sig,
              lag(sig) OVER (PARTITION BY ts_code ORDER BY time) AS prev

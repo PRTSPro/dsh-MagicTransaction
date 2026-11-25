@@ -4,8 +4,8 @@
     "strategy": "crypto_lsr_step_wide_stop_1h",
     "status": "registered",
     "date": "2026-11-20",
-    "code_sha256": "ac357de3b9938eb61537e7137bb14f6dffec150d3a7c21a8f8f77caaed793942",
-    "note": "LSR 阶梯反转族的宽止损+停手期风控变体，与主推版 crypto_lsr_step_reversal_1h 同进场骨架、只换风控参数；不是替代版，别与主推版同时上线 [2026-11-22 策略 review 首轮曾归档；当日 12:20 老板令拉回保留] 详见 `lsr/crypto_lsr_step_wide_stop_1h.REVIEW.md`。 2026-11-22 第二次处置：老板当日决定拉回策略库保留（「这几个我准备后续改造迭代」）⇒ status 恢复 registered。待改造点：① 运行期不自包含（信号来自外部 `_state/LSR信号/signal_*.parquet`）② 逻辑参数全在 `_export_signals.py`、引擎侧不可调参 ③ 无 NOTES、零同版 run。改造完成后按方法论 §9.5 重新出三线读数。"
+    "code_sha256": "fdd95902ac41fbfb50cec752113ef9330bbbc9b7a6308b7ce53cdbe9966fb64b",
+    "note": "LSR 阶梯反转族的宽止损+停手期风控变体，与主推版 crypto_lsr_step_reversal_1h 同进场骨架、只换风控参数；不是替代版，别与主推版同时上线 [2026-11-22 策略 review 首轮曾归档；当日 12:20 老板令拉回保留] 详见 `lsr/crypto_lsr_step_wide_stop_1h.REVIEW.md`。 2026-11-22 第二次处置：老板当日决定拉回策略库保留（「这几个我准备后续改造迭代」）⇒ status 恢复 registered。待改造点：① 运行期不自包含（信号来自外部 `_state/LSR信号/signal_*.parquet`）② 逻辑参数全在 `_export_signals.py`、引擎侧不可调参 ③ 无 NOTES、零同版 run。改造完成后按方法论 §9.5 重新出三线读数。 2026-11-24 键完整性守卫重签：`signals()` 的 `s` CTE 加 `WHERE ts_code IS NOT NULL AND time IS NOT NULL`（NULL 键会进 PARTITION BY/ORDER BY 的 NULL 组 ⇒ 边沿信号静默错位）；实测信号表 427,920 行 0 个 NULL 键、过滤 0 行，edges 10,151 行 加谓词前后逐行相同（对拍 = 工作区/数据运维/20261124/_parity_lsr_state.py，输入 = 本策略默认 signal_path）⇒ 按规范重签 code_sha256。"
   },
   "logic": "与主推版相同的拥挤度均值回复进场（账户数多空比的一年滚动分位极值反向开仓），差别只在风控：止损放宽到 6 × ATR14，且止损后进入 lockout 停手期、不在同一波行情里立刻反手再进。经济机制是把「被噪声打掉」与「被打掉后立刻再被打掉」两种损耗压掉——牺牲单笔亏损容忍度换取更少的摩擦性出场；代价是单笔亏损更深、年化低约 5.3pp。它代表「同一 alpha、另一套风控参数」的证据档，用于说明窄止损不是收益来源。",
   "entry": [

@@ -288,7 +288,12 @@ def _derived_cols() -> None:
     expect_bad("funding_999d → 报错", lambda: crypto_opt_cols("funding_99d"), "1~")
     expect_bad("funding_n 缺窗口声明 → 报错（不给隐式默认）",
                lambda: crypto_opt_cols(["funding_n"]), "同时声明")
-    ok("固定列名清单不为空（防「改了名字测试还绿」）", len(CRYPTO_OPT_COLS) == 4, CRYPTO_OPT_COLS)
+    # 钉死名单本身（不是只钉长度）：改名/删项/悄悄加项都必须在这里显形。
+    # 2026-11-25 追加 `n_trades` / `taker_buy_ratio`（成交结构族，R4.2 策略要用）；
+    # 加项时**必须**同改本行 + 下游 `test_decision_cols` 之类契约测试，不许静默扩充。
+    ok("固定列名清单与预期逐项一致（防「改了名字测试还绿」）",
+       tuple(CRYPTO_OPT_COLS) == ("funding_last", "funding_n", "age_bars", "qv_pct",
+                                  "n_trades", "taker_buy_ratio"), CRYPTO_OPT_COLS)
 
     # ---- 5c.2 开列装配（真库）----
     SYMS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT", "DOGEUSDT",

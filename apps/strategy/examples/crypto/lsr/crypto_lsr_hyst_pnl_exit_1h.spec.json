@@ -4,8 +4,8 @@
     "strategy": "crypto_lsr_hyst_pnl_exit_1h",
     "status": "registered",
     "date": "2026-11-20",
-    "code_sha256": "63e355f2685151fb4f3cec2124903e2ad9d8443ba98051a3388a5f91fcd88a1b",
-    "note": "LSR 族的多空非对称 + 盈亏切换出场变体（多头长期在场、空头靠 LSR 与 OI 双条件触发）；与主推版 crypto_lsr_step_reversal_1h 不是同一风险形态 [2026-11-22 策略 review 首轮曾归档；当日 12:20 老板令拉回保留] 详见 `lsr/crypto_lsr_hyst_pnl_exit_1h.REVIEW.md`。 2026-11-22 第二次处置：老板当日决定拉回策略库保留（「这几个我准备后续改造迭代」）⇒ status 恢复 registered。待改造点：① 运行期不自包含（信号来自外部 `_state/LSR信号/signal_*.parquet`）② 逻辑参数全在 `_export_signals.py`、引擎侧不可调参 ③ 无 NOTES、零同版 run。改造完成后按方法论 §9.5 重新出三线读数。"
+    "code_sha256": "d6447a1792cc49124deab357a839db7886d8292321bc9a011253b45fe4c86cc0",
+    "note": "LSR 族的多空非对称 + 盈亏切换出场变体（多头长期在场、空头靠 LSR 与 OI 双条件触发）；与主推版 crypto_lsr_step_reversal_1h 不是同一风险形态 [2026-11-22 策略 review 首轮曾归档；当日 12:20 老板令拉回保留] 详见 `lsr/crypto_lsr_hyst_pnl_exit_1h.REVIEW.md`。 2026-11-22 第二次处置：老板当日决定拉回策略库保留（「这几个我准备后续改造迭代」）⇒ status 恢复 registered。待改造点：① 运行期不自包含（信号来自外部 `_state/LSR信号/signal_*.parquet`）② 逻辑参数全在 `_export_signals.py`、引擎侧不可调参 ③ 无 NOTES、零同版 run。改造完成后按方法论 §9.5 重新出三线读数。 2026-11-24 键完整性守卫重签：`signals()` 的 `s` CTE 加 `WHERE ts_code IS NOT NULL AND time IS NOT NULL`（NULL 键会进 PARTITION BY/ORDER BY 的 NULL 组 ⇒ 边沿信号静默错位）；实测信号表 427,920 行 0 个 NULL 键、过滤 0 行，edges 7,711 行 加谓词前后逐行相同（对拍 = 工作区/数据运维/20261124/_parity_lsr_state.py，输入 = 本策略默认 signal_path）⇒ 按规范重签 code_sha256。"
   },
   "logic": "同族拥挤度机制，但把仓位结构改成多空非对称：多头用较宽松的分位条件几乎长期在场，吃永续合约的长期正漂移；空头只在「杠杆多头拥挤（账户数多空比高）+ 持仓量也到高位」两个条件同时成立时才开——此时多头杠杆最脆弱、一次清算瀑布就能带来快速下跌，是危机时段的对冲腿。出场按盈亏状态切换：浮盈时期待更深回撤（阈值收紧、让利润跑），浮亏时更快认输（阈值放宽、先减损），本质是用状态依赖的出场线替代固定止损，把「赢家拿住、输家快跑」写进规则。失效环境：震荡市中多头腿持续被磨（胜率只有 21.7%），以及 OI 数据缺席时（库内 OI 仅 75 天）空头腿根本无法开仓。",
   "entry": [

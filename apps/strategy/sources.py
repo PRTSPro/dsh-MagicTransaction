@@ -363,8 +363,16 @@ def crypto_freq(spec: Any) -> str:
 # ③ **不开开关时既有加密 run 逐位不变**（走下面的原 SQL 分支，字节级不变）。
 # ---------------------------------------------------------------------------
 
+# 2026-11-25：加 `n_trades` / `taker_buy_ratio`（研究工场 R4.2「压缩首破」策略化缺的腿）。
+# - `n_trades`         = 该 bar 成交笔数（源 `kline.trades`，BIGINT）。命名带 `n_` 前缀是
+#   为了跟 Rust 侧 `CryptoTrade`（成交**记录**）区分开 —— 同名会被读成"成交列表"。
+# - `taker_buy_ratio`  = `taker_buy_quote_volume / quote_volume`（主动买占比，0~1）；
+#   分母 0 ⇒ NULL。现算不落库，口径唯一。
+# 两个都只进**可选列**：策略在 `CONFIG.crypto_columns` 里声明才装，不声明时 SQL 里根本不出现
+# ⇒ 既有 run 的 bars 快照与 bars_sha 逐字节不变。
 #: 加密源**固定名派生列**（`funding_<N>d` 由正则另行匹配）
-CRYPTO_OPT_COLS = ("funding_last", "funding_n", "age_bars", "qv_pct")
+CRYPTO_OPT_COLS = ("funding_last", "funding_n", "age_bars", "qv_pct",
+                    "n_trades", "taker_buy_ratio")
 #: 各周期一个 bar 的跨度（分钟）—— `cut = ts + 跨度`（派生资金费列）、
 #: `CONFIG.freq` 名、以及"哪个周期被放行"的**唯一正本**。
 #: 🔴 键集必须与 `CRYPTO_FREQS` 逐键相等（判据同下）；值与源侧 `_cryptosrc.INTERVAL_MS`
@@ -605,11 +613,17 @@ def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: s
     need_fund = bool(f_nd) or "funding_last" in cols or "funding_n" in cols
     need_qv = "qv_pct" in cols
     need_age = "age_bars" in cols
+    need_ntr = "n_trades" in cols
+    need_tbr = "taker_buy_ratio" in cols
     # qv 预热：窗口要 20 根，故扫描区间在 t0 之前多要 19 根（按月 min 数换算，别按"天"）
     warm_min = (CRYPTO_QV_WINDOW - 1) * span
 
     # ① k：原始列 +（资金费用的）cut / cut_lo；qv 预热把扫描区间前伸 19 根 bar
     k_expr = ["symbol", "ts", "open", "high", "low", "close", "volume", "quote_volume"]
+    if need_ntr:
+        k_expr.append("trades")
+    if need_tbr:
+        k_expr.append("taker_buy_quote_volume")
     if need_fund:
         k_expr.append(f"ts + INTERVAL '{span} minutes' AS cut")
         if f_nd:
@@ -739,6 +753,14 @@ def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: s
     if need_qv:
         sel.append("CASE WHEN o2.qv20 IS NULL THEN NULL "
                    "ELSE o2.qv_rk::DOUBLE / o2.qv_nk END AS qv_pct")
+    if need_ntr:
+        # 成交笔数：源是 BIGINT，这里**保持 BIGINT**（不要 cast 成 DOUBLE —— 笔数是计数，
+        # 转浮点后在下游做 median/分位时会因 ulp 抖动，判据点对拍会飘）
+        sel.append("o2.trades AS n_trades")
+    if need_tbr:
+        # 主动买占比：分母 0（极少，零量 bar）⇒ NULL，不填 0（填 0 = "全是主动卖"，是假事实）
+        sel.append("CASE WHEN o2.quote_volume > 0 "
+                   "THEN o2.taker_buy_quote_volume / o2.quote_volume END AS taker_buy_ratio")
 
     return (f"""COPY (
         WITH {', '.join(ctes)}

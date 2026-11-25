@@ -4,8 +4,8 @@
     "strategy": "crypto_lsr_step_reversal_1h",
     "status": "registered",
     "date": "2026-11-20",
-    "code_sha256": "176003c77bc7462606ea52a0ebac7978788620e460c801a66bd9e471f31ca437",
-    "note": "LSR 阶梯反转族正式注册版（1h）；同族 crypto_lsr_step_wide_stop_1h 是宽止损+停手期变体、crypto_lsr_hyst_pnl_exit_1h 是多空非对称+盈亏切换出场变体 [2026-11-22 策略 review 首轮曾归档；当日 12:20 老板令拉回保留] 详见 `lsr/crypto_lsr_step_reversal_1h.REVIEW.md`。 2026-11-22 第二次处置：老板当日决定拉回策略库保留（「这几个我准备后续改造迭代」）⇒ status 恢复 registered。待改造点：① 运行期不自包含（信号来自外部 `_state/LSR信号/signal_*.parquet`）② 逻辑参数全在 `_export_signals.py`、引擎侧不可调参 ③ 无 NOTES、零同版 run。改造完成后按方法论 §9.5 重新出三线读数。"
+    "code_sha256": "5cecab33a3af8281182f5e8d41227273e12ba855b9fb44a1b44c13f1a275cb4b",
+    "note": "LSR 阶梯反转族正式注册版（1h）；同族 crypto_lsr_step_wide_stop_1h 是宽止损+停手期变体、crypto_lsr_hyst_pnl_exit_1h 是多空非对称+盈亏切换出场变体 [2026-11-22 策略 review 首轮曾归档；当日 12:20 老板令拉回保留] 详见 `lsr/crypto_lsr_step_reversal_1h.REVIEW.md`。 2026-11-22 第二次处置：老板当日决定拉回策略库保留（「这几个我准备后续改造迭代」）⇒ status 恢复 registered。待改造点：① 运行期不自包含（信号来自外部 `_state/LSR信号/signal_*.parquet`）② 逻辑参数全在 `_export_signals.py`、引擎侧不可调参 ③ 无 NOTES、零同版 run。改造完成后按方法论 §9.5 重新出三线读数。 2026-11-24 键完整性守卫重签：`signals()` 的 `s` CTE 加 `WHERE ts_code IS NOT NULL AND time IS NOT NULL`（NULL 键会进 PARTITION BY/ORDER BY 的 NULL 组 ⇒ 边沿信号静默错位）；实测信号表 427,920 行 0 个 NULL 键、过滤 0 行，edges 11,480 行 加谓词前后逐行相同（对拍 = 工作区/数据运维/20261124/_parity_lsr_state.py，输入 = 本策略默认 signal_path）⇒ 按规范重签 code_sha256。"
   },
   "logic": "杠杆拥挤度的均值回复：永续账户数多空比处在一年的极高/极低滚动分位时，说明一侧杠杆资金已挤到极限——多头极端拥挤时，后续的强制减仓与多杀多会把价格打回去，故在分位 ≥0.90 做空、≤0.10 做多，赚的是杠杆清算与踩踏的回归，不是趋势延续。超额来自「拥挤一侧被迫平仓」的机械抛压，因此它在急涨急跌后的震荡修复里最强；在单边趋势市（人群持续挤在同一侧、分位长期停在高位）会反复被止损，2025-26 牛市窗口的单变量 alpha 已退化（t≈1.81 未过 95%）。",
   "entry": [
