@@ -60,7 +60,7 @@
 | sim_train 迁移进度 / 契约映射（Python→Rust） | `.agents/docs/history/域演进与审查记录.md`（§附：sim_train 迁 Rust 契约映射） |
 | 回测产物规范（策略层，参照 CHESHI 规则）· **★ 交付读数 `strategy verdict`**（一条命令算完 窗口绩效 / 超额 / β 中性 alpha / 反方证据 / 三条合格线） | `.agents/docs/回测产物规范.md` |
 | **交易复盘（逐轮盘内）/ MFE-MAE / 八类形态**（`strategy review` · 头也不回 · 先涨后跌） | 技能 `trade-review` + `.agents/docs/交易复盘口径.md` |
-| **策略层契约 + 风控**（OrderIntent/Fill/AccountSnapshot 三凭证 · 限额与急停 · P0/P1/P2 已交付，P3/P4/P6 地基已交付） | `.agents/docs/策略层契约.md` + `scripts\v2\策略契约\`（`契约校验.py --self-test` **51 例**（含 decisions 列白名单：`stop_loss` 这类引擎不读的列必红），判据 = 门禁「策略契约」域） |
+| **策略层契约 + 风控**（OrderIntent/Fill/AccountSnapshot 三凭证 · 限额与急停 · P0/P1/P2 已交付，P3/P4/P6 地基已交付） | `.agents/docs/策略层契约.md` + `scripts\v2\策略契约\`（`契约校验.py --self-test` **55 例**（含 decisions 列白名单：`stop_loss` 这类引擎不读的列必红；**契约 v10 = 20 列**，含订单四列 `order_type`/`limit_px`/`trigger_px`/`tif`，语义正本 §13），判据 = 门禁「策略契约」域） |
 | **★ 交易口径统一（唯一术语正本）**（杠杆整数只管保证金 / 敞口=Σ名义÷净值 / 保证金占用=Σ保证金÷净值） | `.agents/docs/交易口径统一.md` |
 | **对拍验收**（改动配可证伪的对拍 / 四种形式判据 / 留痕与例外登记） | `.agents/docs/对拍规范.md` |
 | 备份 / 灾备 / 快照 / 恢复演练 / 保留与删除窗口 | `.agents/docs/备份体系.md` |

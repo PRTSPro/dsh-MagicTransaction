@@ -3078,6 +3078,28 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             //      `close`（**乐观**）：用该 bar 收盘价触发与成交。
             //    另给 `extreme_fill_gap_vs_liqprice_bp`：极值价与理论爆仓价的相对差（bp）——
             //    它就是 `extreme` 相对 `liqprice` 的**成交价悲观度**（实测可达数千 bp，见 docs）。
+            // 🔴 **订单类型与成交价建模**（契约 v10，2026-11-25）：
+            //    限价单 / 条件单（STOP_MARKET / TAKE_PROFIT_MARKET / STOP / TAKE_PROFIT）
+            //    的成交价不再一律等于"开盘价或收盘价"—— 语义正本 `sim_core::order`。
+            //    决策里没有订单列 ⇒ 全 0（结构稳定，历史读数不变）。
+            "orders": {
+                "model": "binance_usdm_aligned",
+                "columns": ["order_type", "limit_px", "trigger_px", "tif"],
+                "default_when_absent": "market（成交价 = fill_mode 的开盘/收盘，费率 = taker + 滑点）",
+                "placed_n": s.orders.placed_n,
+                "filled_n": s.orders.filled_n,
+                "cancelled_n": s.orders.cancelled_n,
+                "cancel_by_reason": s.orders.cancel_by_reason.clone(),
+                "leftover_n": s.orders.leftover.len(),
+                "leftover": s.orders.leftover.clone(),
+                "not_modeled": [
+                    "TRAILING_STOP_MARKET（需下单后极值状态机）",
+                    "GTD（需墙钟到期日；K 线没有决策时刻的挂单到期语义）",
+                    "部分成交 / 排队位置（⇒ IOC 与 FOK 同解）",
+                    "workingType=MARK_PRICE（K 线无标记价；实盘保护单用标记价 ⇒ 已知差异）",
+                ],
+                "note": "placed = 激活根没成交而进簿的单；filled = 其中后续成交的；leftover = 跑到末仍挂着的（不是拒单）",
+            },
             "liquidation_trigger": {
                 // 🔴 **bar 内 4 腿路径**（B5，2026-11-10；老板拍板 A）
                 //    缺省 off ⇒ 单点成交（与引入前逐字节相同）。

@@ -327,6 +327,9 @@ impl PfCrypto {
     ///
     /// 反手（持多开空）**不允许**：必须显式先 `close` 再 `open` —— 否则一笔调用里
     /// 混了两种方向的会计，费用与保证金都会被算错（宁可报错也不要静默做错）。
+    ///
+    /// 本函数 = **吃单**口径（吃滑点 + taker 费率），与引入契约 v10 前逐位一致；
+    /// 需要挂单（maker）口径时用 [`PfCrypto::open_at`]。
     pub fn open(
         &mut self,
         code: &str,
@@ -335,6 +338,37 @@ impl PfCrypto {
         size: f64,
         time: &str,
         leverage: Option<f64>,
+    ) -> Result<Value, String> {
+        self.open_at(
+            code,
+            direction,
+            price,
+            size,
+            time,
+            leverage,
+            crate::order::FillClass::Taker,
+        )
+    }
+
+    /// 按**成交类别**开仓（契约 v10，2026-11-25 —— 限价单/条件单成交价建模的账本侧）。
+    ///
+    /// | 类别 | 成交价 | 费率 |
+    /// |:--|:--|:--|
+    /// | [`FillClass::Taker`] | 吃滑点（`price×(1+direction×slippage)`，与旧行为逐位相同） | taker |
+    /// | [`FillClass::Maker`] | **就是 `price` 本身**（挂单成交拿到的是自己的价） | maker |
+    ///
+    /// 🔴 为什么 maker 不吃滑点：滑点建模的是"市价吃单时对手价与报价的差"；
+    /// 挂单是被动成交，成交价由**自己的限价**决定（跳空穿过时也一样）。
+    #[allow(clippy::too_many_arguments)] // 账本原语：symbol/direction/price/size/time/leverage/class 各是一维语义，拆结构体反而更难读（同 crypto.rs:984 的先例）
+    pub fn open_at(
+        &mut self,
+        code: &str,
+        direction: i32,
+        price: f64,
+        size: f64,
+        time: &str,
+        leverage: Option<f64>,
+        class: crate::order::FillClass,
     ) -> Result<Value, String> {
         if direction != 1 && direction != -1 {
             return Err(format!(
@@ -362,10 +396,21 @@ impl PfCrypto {
         if !is_positive_finite(lev) {
             return Err(format!("ValueError: 杠杆须为正，实际 {lev}"));
         }
-        let eff = crypto::apply_slippage(price, direction, self.slippage);
+        let eff = if class.is_taker() {
+            crypto::apply_slippage(price, direction, self.slippage)
+        } else {
+            price
+        };
         let notional = size * eff;
         let margin = crypto::margin(size, eff, lev);
-        let fee = crypto::commission(size, eff, true, self.taker_rate, self.maker_rate);
+        // 费率类跟着成交类别走：taker ⇒ taker 费率；maker ⇒ maker 费率（契约 v10）
+        let fee = crypto::commission(
+            size,
+            eff,
+            class.is_taker(),
+            self.taker_rate,
+            self.maker_rate,
+        );
         let need = margin + fee;
         if need > self.cash + 1e-9 {
             return Err(format!(
@@ -432,12 +477,34 @@ impl PfCrypto {
     ///
     /// 平仓按 **maker** 费率（挂单成交的简化假设）；严格模式的数据侧若要一律 taker，
     /// 调用方把 `maker_rate = taker_rate` 传进来即可，不在本函数里再分叉。
+    ///
+    /// 本函数用账本的全局 [`PfCrypto::exit_fill`]（既有行为，逐位不变）；
+    /// 需要**逐笔**指定成交类别（限价/条件单）时用 [`PfCrypto::close_with`]。
     pub fn close(
         &mut self,
         code: &str,
         price: f64,
         size: Option<f64>,
         time: &str,
+    ) -> Result<Value, String> {
+        let fill = self.exit_fill;
+        self.close_with(code, price, size, time, fill)
+    }
+
+    /// 按**指定成交类别**平仓（契约 v10，2026-11-25）。
+    ///
+    /// `fill` 的语义与 [`crypto::ExitFill`] 完全一致，只是从"全局缺省"变成"逐笔显式"：
+    /// * 决策是**市价单** ⇒ 调用方传 `self.exit_fill`（= 旧行为）；
+    /// * 决策是**限价/条件单**且本笔按 maker 成交 ⇒ 传 [`crypto::ExitFill::MakerNoSlip`]
+    ///   （挂单成交不吃滑点 + maker 费率）；
+    /// * 本笔是触发后的**市价吃单** ⇒ 传 [`crypto::ExitFill::Taker`]。
+    pub fn close_with(
+        &mut self,
+        code: &str,
+        price: f64,
+        size: Option<f64>,
+        time: &str,
+        fill: crypto::ExitFill,
     ) -> Result<Value, String> {
         let Some(p) = self.positions.get(code).cloned() else {
             return Err(format!("ValueError: {code} 无持仓，无法平仓"));
@@ -463,13 +530,13 @@ impl PfCrypto {
         //   · `Maker`（缺省，= 参考实现）：照吃滑点 + maker 费率
         //   · `MakerNoSlip`：挂单成交拿到的是自己的价 ⇒ **不吃滑点**，仍 maker 费率
         //   · `Taker`：市价平仓 ⇒ 吃滑点 + **taker 费率**（`commission_strict` 的语义）
-        let eff = if self.exit_fill.charges_slippage() {
+        let eff = if fill.charges_slippage() {
             crypto::apply_slippage(price, -p.direction, self.slippage)
         } else {
             price
         };
         let gross = qty * eff;
-        let fee = if self.exit_fill.is_taker() {
+        let fee = if fill.is_taker() {
             crypto::commission_strict(qty, eff, self.taker_rate)
         } else {
             crypto::commission(qty, eff, false, self.taker_rate, self.maker_rate)
@@ -830,6 +897,117 @@ mod tests {
         assert!(
             (pf.positions["ETHUSDT"].entry_price - 2_997.0).abs() < 1e-9,
             "卖出压价"
+        );
+    }
+
+    // ---------------- 契约 v10：maker / taker 逐笔成交口径 ----------------
+
+    #[test]
+    fn maker_open_has_no_slippage_and_maker_fee() {
+        let mut pf = PfCrypto::new(100_000.0);
+        pf.slippage = 0.001;
+        pf.taker_rate = 0.0005;
+        pf.maker_rate = 0.0002;
+        pf.open_at(
+            "BTCUSDT",
+            1,
+            60_000.0,
+            1.0,
+            "t0",
+            Some(10.0),
+            crate::order::FillClass::Maker,
+        )
+        .unwrap();
+        // 挂单成交 = 自己的限价（不吃滑点）
+        assert!(
+            (pf.positions["BTCUSDT"].entry_price - 60_000.0).abs() < 1e-9,
+            "maker 成交价必须等于限价，实际 {}",
+            pf.positions["BTCUSDT"].entry_price
+        );
+        // maker 费率 0.0002 ⇒ 12
+        assert!(
+            (pf.total_fees - 12.0).abs() < 1e-9,
+            "maker 费 {}",
+            pf.total_fees
+        );
+        // 保证金按未滑点价：60000/10 = 6000
+        assert!((pf.positions["BTCUSDT"].margin - 6_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn taker_open_at_is_bit_identical_to_open() {
+        let mut a = PfCrypto::new(100_000.0);
+        let mut b = PfCrypto::new(100_000.0);
+        for pf in [&mut a, &mut b] {
+            pf.slippage = 0.0013;
+            pf.taker_rate = 0.00045;
+            pf.maker_rate = 0.00018;
+        }
+        a.open("BTCUSDT", 1, 61_234.5, 0.37, "t0", Some(7.0))
+            .unwrap();
+        b.open_at(
+            "BTCUSDT",
+            1,
+            61_234.5,
+            0.37,
+            "t0",
+            Some(7.0),
+            crate::order::FillClass::Taker,
+        )
+        .unwrap();
+        assert_eq!(a.cash.to_bits(), b.cash.to_bits());
+        assert_eq!(a.total_fees.to_bits(), b.total_fees.to_bits());
+        assert_eq!(
+            a.positions["BTCUSDT"].entry_price.to_bits(),
+            b.positions["BTCUSDT"].entry_price.to_bits()
+        );
+        assert_eq!(a.trades, b.trades);
+    }
+
+    #[test]
+    fn close_with_maker_no_slip_vs_taker() {
+        let mk = |fill: crypto::ExitFill| {
+            let mut pf = PfCrypto::new(100_000.0);
+            pf.slippage = 0.002;
+            pf.taker_rate = 0.0005;
+            pf.maker_rate = 0.0002;
+            pf.open_at(
+                "BTCUSDT",
+                1,
+                60_000.0,
+                1.0,
+                "t0",
+                Some(10.0),
+                crate::order::FillClass::Maker,
+            )
+            .unwrap();
+            pf.close_with("BTCUSDT", 70_000.0, None, "t1", fill)
+                .unwrap();
+            pf
+        };
+        // maker 挂单成交：不吃滑点、maker 费率 ⇒ pnl = 10000、费 = 70000×0.0002 = 14
+        let m = mk(crypto::ExitFill::MakerNoSlip);
+        assert!(
+            (m.realized_pnl - 10_000.0).abs() < 1e-9,
+            "{}",
+            m.realized_pnl
+        );
+        assert!(
+            (m.total_fees - (12.0 + 14.0)).abs() < 1e-9,
+            "{}",
+            m.total_fees
+        );
+        // 触发后市价吃单：吃滑点（70000×(1−0.002)=69860）、taker 费率
+        let t = mk(crypto::ExitFill::Taker);
+        assert!(
+            (t.realized_pnl - (69_860.0 - 60_000.0)).abs() < 1e-6,
+            "{}",
+            t.realized_pnl
+        );
+        assert!(
+            (t.total_fees - (12.0 + 69_860.0 * 0.0005)).abs() < 1e-6,
+            "{}",
+            t.total_fees
         );
     }
 

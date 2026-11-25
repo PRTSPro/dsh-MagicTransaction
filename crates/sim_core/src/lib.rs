@@ -16,6 +16,7 @@
 pub mod crypto;
 pub mod fmt;
 pub mod fut;
+pub mod order;
 pub mod perf;
 pub mod pf_crypto;
 pub mod pf_fut;

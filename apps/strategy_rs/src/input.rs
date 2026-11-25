@@ -31,10 +31,8 @@ pub struct Bar {
     /// **绝对量路径**（撮合价/涨跌停/成交金额/持仓市值）一律经 `exec_*()` 取 = raw 优先、回退信号价。
     pub raw_open: Option<f64>,
     /// 原始最高价（当前无消费方：撮合只用 open/close；读入以备后续高低点撮合/滑点模型）
-    #[allow(dead_code)]
     pub raw_high: Option<f64>,
     /// 原始最低价（同上）
-    #[allow(dead_code)]
     pub raw_low: Option<f64>,
     pub raw_close: Option<f64>,
     pub vol: Option<f64>, // NULL/0 = 停牌（对齐 rules）
@@ -50,6 +48,16 @@ impl Bar {
     /// 撮合视图收盘价（绝对量路径：成交价/涨跌停判定/持仓市值）—— 同上
     pub fn exec_close(&self) -> f64 {
         self.raw_close.unwrap_or(self.close)
+    }
+
+    /// 撮合视图最高价（**契约 v10** 起被限价单/条件单触价判定使用）—— 同上
+    pub fn exec_high(&self) -> f64 {
+        self.raw_high.unwrap_or(self.high)
+    }
+
+    /// 撮合视图最低价（**契约 v10** 起被限价单/条件单触价判定使用）—— 同上
+    pub fn exec_low(&self) -> f64 {
+        self.raw_low.unwrap_or(self.low)
     }
 }
 
@@ -173,6 +181,36 @@ pub struct Decision {
     ///
     /// 缺列 / NULL ⇒ 无此行为（同 `stop_px` 的零回归承诺）。
     pub tp_px: Option<f64>,
+    /// **订单类型**（契约 v10，2026-11-25）：可选列 `order_type`，取值对齐币安
+    /// `MARKET / LIMIT / STOP_MARKET / TAKE_PROFIT_MARKET / STOP / TAKE_PROFIT`
+    /// （`TRAILING_STOP_MARKET` 未建模 ⇒ 显式拒）。
+    ///
+    /// 缺列 / NULL ⇒ **市价单**（= 引擎现有行为：成交价按 `fill_mode` 取 `exec_open`/`exec_close`）
+    /// ⇒ 旧决策文件**逐字节不变**。语义正本 = `sim_core::order`（模块文档有完整语义表与
+    /// 币安链接），成交价规则一句话：
+    ///
+    /// * `LIMIT`：挂进簿；开盘已越价 ⇒ 吃单 @开盘价，否则簿内触及 ⇒ **maker** @`limit_px`；
+    /// * `STOP_MARKET`/`TAKE_PROFIT_MARKET`：触发后**市价**成交（跳空感知：
+    ///   开盘已穿触发价 ⇒ 成交在开盘价，可能远差于触发价）；
+    /// * `STOP`/`TAKE_PROFIT`：触发后转**限价腿**（触发价≠限价，限价不利就挂着不成交）。
+    ///
+    /// 🔴 与 `stop_px`/`tp_px` 的分工：那两个是**仓位挂着的**保护性价位（等价
+    /// `closePosition=true` 的交易所侧条件单）；本列是**决策行自带**的订单
+    /// （等价 `New Order` / `New Algo Order`）。两者可同时出现（先按订单成交、再给仓位挂价位）。
+    pub order_type: Option<String>,
+    /// **限价**（契约 v10）：`LIMIT`/`STOP`/`TAKE_PROFIT` 必填，其余类型**给了就拒**
+    /// （币安 `MARKET`/`*_MARKET` 没有 `price` 参数 ⇒ 拒绝静默忽略）。
+    pub limit_px: Option<f64>,
+    /// **触发价**（契约 v10）：条件单必填，非条件单**给了就拒**。
+    ///
+    /// 触发方向（对齐币安）：`STOP*` ⇒ 买 `≥`/卖 `≤` 触发；`TAKE_PROFIT*` ⇒ 镜像。
+    /// ⚠️ 只支持 `CONTRACT_PRICE`（K 线即成交价口径）；`workingType=MARK_PRICE` 未建模。
+    pub trigger_px: Option<f64>,
+    /// **`timeInForce`**（契约 v10）：`GTC`（缺省）/ `IOC` / `FOK` / `GTX`（`GTD` 未建模）。
+    ///
+    /// 只作用于**限价腿**：`IOC`/`FOK` 未立即成交即撤（本引擎无部分成交 ⇒ 两者同效），
+    /// `GTX` = 只做 maker（会成交就撤）。对市价单无效果（币安同样）。
+    pub tif: Option<String>,
 }
 
 pub struct Store {
@@ -204,6 +242,13 @@ pub struct Store {
     /// 缺列 ⇒ 恒 None ⇒ 引擎不挂价位（行为与本列引入前**逐字节不变**）
     dec_has_stop_px: bool,
     dec_has_tp_px: bool,
+    /// 契约 v10（2026-11-25）：决策带 `order_type` / `limit_px` / `trigger_px` / `tif`
+    /// （订单类型与成交价建模）。缺列 ⇒ 恒 None ⇒ 全部按**市价单**跑
+    /// （行为与本组列引入前**逐字节不变**）
+    dec_has_order_type: bool,
+    dec_has_limit_px: bool,
+    dec_has_trigger_px: bool,
+    dec_has_tif: bool,
     /// decisions 的**完整列清单**（`DESCRIBE decisions` 的原样顺序）—— 列白名单校验用
     /// （[`check_decision_contract_columns`]，DEF-20261026-20）。为什么不复用上面那组
     /// `dec_has_*`：那些是"能力列在不在"，回答不了"有没有**契约外**的列"（开放集合）。
@@ -482,6 +527,38 @@ pub const DECISION_FIELD_SPECS: &[DecisionFieldSpec] = &[
         hint: "价格触发止盈只在加密引擎消费，且必须同时给 `--bar-path h_first|l_first`；\
                A 股/期货请在信号状态机里表达止盈",
     },
+    // 契约 v10（2026-11-25）：订单类型与成交价建模（限价单 / 条件单）。
+    // 只有加密引擎消费（A 股无杠杆、无 T+0、无逐笔挂单模型；期货本轮未实现）⇒
+    // 出现即 `bad_args`（**不静默忽略**：读进来却不影响成交价正是 DEF-20261026-20 的病灶形态）。
+    DecisionFieldSpec {
+        column: "order_type",
+        ashare: false,
+        crypto: true,
+        fut: false,
+        hint: "订单类型只在加密引擎消费（MARKET/LIMIT/STOP_MARKET/TAKE_PROFIT_MARKET/STOP/TAKE_PROFIT）；\
+               A 股/期货的入场价口径固定为下一根开盘（`--fill-mode`）",
+    },
+    DecisionFieldSpec {
+        column: "limit_px",
+        ashare: false,
+        crypto: true,
+        fut: false,
+        hint: "限价只在加密引擎消费，且必须配 `order_type=limit|stop|take_profit`",
+    },
+    DecisionFieldSpec {
+        column: "trigger_px",
+        ashare: false,
+        crypto: true,
+        fut: false,
+        hint: "触发价只在加密引擎消费，且必须配条件单类型（`stop_market|take_profit_market|stop|take_profit`）",
+    },
+    DecisionFieldSpec {
+        column: "tif",
+        ashare: false,
+        crypto: true,
+        fut: false,
+        hint: "timeInForce 只在加密引擎消费（GTC/IOC/FOK/GTX；只作用于限价腿）",
+    },
 ];
 
 // ⚠️ **`prio` 故意不在本矩阵里**（2026-10-26 查证后决定，别"顺手补上"）：//   ① 它是**排序提示**、不是仓位/方向能力列（不改变任何成交口径）；
@@ -561,7 +638,7 @@ pub fn check_decision_columns(domain: DecisionDomain, present: &[&str]) -> Resul
 // 白名单与 Python 侧 `scripts\v2\策略契约\契约校验.py::DECISION_COLUMNS` **必须一致**
 // （判据：`input::tests::decision_allowlist_matches_python_contract` 直接读那份 py 源码对拍）。
 
-/// decisions 的**契约列**（14 列；与 Python 契约校验同一份口径）
+/// decisions 的**契约列**（20 列；与 Python 契约校验同一份口径）
 pub const DECISION_CONTRACT_COLUMNS: &[&str] = &[
     "ts_code",
     "time",
@@ -586,6 +663,14 @@ pub const DECISION_CONTRACT_COLUMNS: &[&str] = &[
     // 缺列 ⇒ `NULL::DOUBLE` ⇒ 不挂价位 ⇒ 读数逐字节不变（判据见 `Decision::stop_px` 的 doc）。
     "stop_px",
     "tp_px",
+    // 契约 v10（2026-11-25）：**订单类型与成交价建模**（限价单 / 条件单）。
+    // 只有加密引擎消费；缺列 ⇒ 全部按市价单跑 ⇒ 读数逐字节不变（判据
+    // `engine_crypto::tests::order_*` + `input::tests::decision_allowlist_matches_python_contract`）。
+    // 🔴 语义正本 = `sim_core::order`（含币安链接与"触发方向/跳空/挂单"三张规则表）。
+    "order_type",
+    "limit_px",
+    "trigger_px",
+    "tif",
 ];
 
 /// **诊断列**前缀规则：`c<三位数字>_*`（如 `c000_hold_days`）。
@@ -619,8 +704,9 @@ pub fn check_decision_contract_columns(present: &[String]) -> Result<(), String>
     Err(format!(
         "bad_args: decisions 带 {} 列，但**它们不是契约列**（引擎不读 ⇒ 写了等于失效，\
          拒绝静默忽略）：契约列 = {DECISION_CONTRACT_COLUMNS:?}。\
-         ⚠️ 止损/止盈**没有**引擎列 —— 必须在策略 `manage()` 或信号 SQL 里自己实现\
-         （bar 内触及 → 次根开盘平仓）；想留策略自用诊断列请用 `c<三位数字>_` 前缀\
+         ⚠️ 引擎只认契约里的订单列（`order_type`/`limit_px`/`trigger_px`/`tif`）与\
+         仓位保护价位列（`stop_px`/`tp_px`，加密域）—— 起别名（如 `stop_loss`/`price`）\
+         等于没写；想留策略自用诊断列请用 `c<三位数字>_` 前缀\
          （例：`c000_myvar`，引擎不读它、也不会当成风控字段）。",
         unknown
             .iter()
@@ -726,6 +812,11 @@ impl Store {
         let mut dec_has_leg = false;
         let mut dec_has_stop_px = false;
         let mut dec_has_tp_px = false;
+        // 契约 v10（2026-11-25）：订单类型与成交价建模（缺列 ⇒ 恒 NULL ⇒ 市价单）
+        let mut dec_has_order_type = false;
+        let mut dec_has_limit_px = false;
+        let mut dec_has_trigger_px = false;
+        let mut dec_has_tif = false;
         let mut bars_has_raw = false;
         // decisions 的**完整列清单**（列白名单校验用，DEF-20261026-20）
         let mut dec_all_cols: Vec<String> = Vec::new();
@@ -782,6 +873,11 @@ impl Store {
                 // 契约 v9（2026-11-10 / B5）：价格触发型出场价位（缺列 ⇒ 恒 NULL）
                 dec_has_stop_px = n.split(',').any(|x| x == "stop_px");
                 dec_has_tp_px = n.split(',').any(|x| x == "tp_px");
+                // 契约 v10（2026-11-25）：订单类型 / 限价 / 触发价 / timeInForce
+                dec_has_order_type = n.split(',').any(|x| x == "order_type");
+                dec_has_limit_px = n.split(',').any(|x| x == "limit_px");
+                dec_has_trigger_px = n.split(',').any(|x| x == "trigger_px");
+                dec_has_tif = n.split(',').any(|x| x == "tif");
             }
         }
 
@@ -927,6 +1023,10 @@ impl Store {
             dec_has_leg,
             dec_has_stop_px,
             dec_has_tp_px,
+            dec_has_order_type,
+            dec_has_limit_px,
+            dec_has_trigger_px,
+            dec_has_tif,
             dec_all_cols,
             has_intraday,
         })
@@ -963,6 +1063,26 @@ impl Store {
         }
         if self.dec_has_leg {
             v.push("leg");
+        }
+        if self.dec_has_stop_px {
+            v.push("stop_px");
+        }
+        if self.dec_has_tp_px {
+            v.push("tp_px");
+        }
+        // 契约 v10（2026-11-25）：订单类型与成交价建模 —— 同样进消费矩阵
+        // （非加密域出现即 bad_args，避免"读进来却不影响成交价"的装饰列）
+        if self.dec_has_order_type {
+            v.push("order_type");
+        }
+        if self.dec_has_limit_px {
+            v.push("limit_px");
+        }
+        if self.dec_has_trigger_px {
+            v.push("trigger_px");
+        }
+        if self.dec_has_tif {
+            v.push("tif");
         }
         // ⚠️ `prio` **不返回**：它是排序提示、不是仓位能力列；`engine_fut` 从不读它，
         //    而存量期货 decisions 都带该列 ⇒ 纳入校验会误伤 24 份历史 run
@@ -1068,6 +1188,28 @@ impl Store {
         } else {
             "NULL::DOUBLE AS tp_px"
         };
+        // 契约 v10（2026-11-25）：订单类型 / 限价 / 触发价 / timeInForce；缺列 ⇒ 恒 NULL
+        //（既有决策文件逐字节不变 —— 引擎据此判定"全部按市价单跑"）
+        let ot_expr = if self.dec_has_order_type {
+            "order_type"
+        } else {
+            "NULL::VARCHAR AS order_type"
+        };
+        let lp_expr = if self.dec_has_limit_px {
+            "limit_px"
+        } else {
+            "NULL::DOUBLE AS limit_px"
+        };
+        let trg_expr = if self.dec_has_trigger_px {
+            "trigger_px"
+        } else {
+            "NULL::DOUBLE AS trigger_px"
+        };
+        let tif_expr = if self.dec_has_tif {
+            "tif"
+        } else {
+            "NULL::VARCHAR AS tif"
+        };
         // ---------- 全序的并列键（见上面「为什么必须有全序」）----------
         // 只列**文件里真的有**的列：缺列时它恒为常量，进 ORDER BY 只会让 SQL 变噪声，
         // 而"有没有这一列"绝不允许改变执行次序（那正是本 bug 的形态）。
@@ -1094,7 +1236,8 @@ impl Store {
             .prepare(&format!(
                 "SELECT ts_code, CAST(time AS VARCHAR), action, {qty_expr}, {frac_expr}, \
                  {weight_expr}, {prio_expr}, {ro_expr}, {lev_expr}, {cf_expr}, {leg_expr}, \
-                 {stop_expr}, {tp_expr} \
+                 {stop_expr}, {tp_expr}, \
+                 {ot_expr}, {lp_expr}, {trg_expr}, {tif_expr} \
                  FROM decisions \
                  WHERE action IN ('buy','sell') \
                  ORDER BY time, ts_code, action DESC{tie}"
@@ -1116,6 +1259,10 @@ impl Store {
                     leg: r.get(10)?,
                     stop_px: r.get(11)?,
                     tp_px: r.get(12)?,
+                    order_type: r.get(13)?,
+                    limit_px: r.get(14)?,
+                    trigger_px: r.get(15)?,
+                    tif: r.get(16)?,
                     orig_time: None,
                 })
             })
@@ -1793,12 +1940,12 @@ mod tests {
             .collect();
         assert_eq!(
             all.len(),
-            16,
-            "契约列数变了（Python 侧也是 16），同步改两边"
+            20,
+            "契约列数变了（Python 侧 契约校验.py::DECISION_COLUMNS 也是 20），同步改两边"
         );
         assert!(
             check_decision_contract_columns(&all).is_ok(),
-            "14 列全集必须放行"
+            "20 列全集必须放行"
         );
 
         // 诊断列家族放行（存量 sweep 产物就带这种列）
@@ -1823,8 +1970,8 @@ mod tests {
             assert!(e.starts_with("bad_args:"), "{e}");
             assert!(e.contains(bad), "{bad}: 文案必须点名该列：{e}");
             assert!(
-                e.contains("manage") || e.contains("信号 SQL"),
-                "{bad}: 文案必须说清止损该写在哪：{e}"
+                e.contains("stop_px") && e.contains("order_type"),
+                "{bad}: 文案必须说清止损该写在哪（契约价位列/订单列）：{e}"
             );
             assert!(
                 e.contains("c<三位数字>_"),

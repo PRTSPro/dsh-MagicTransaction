@@ -1,5 +1,5 @@
 {
- "seeded_at": "2026-11-23",
+ "seeded_at": "2026-11-25",
  "entries": {
   "1ec8ab8df82f": {
    "title": "1 内存与资源（最高优先级）",
@@ -1081,9 +1081,19 @@
    "review_due": "2027-03-23",
    "note": "2026-11-23 规则化重写：事故经过/复现细节见 .agents/docs/history/域演进与审查记录.md"
   },
+  "659ab0a8fea2": {
+   "title": "**静态判据只认字面量 ⇒ 换个 API 就变绿，是「判据看不见」不是「判据认可」**（2026-11-24 内存红线 H13 实测）：",
+   "line": 126,
+   "kind": "entry",
+   "status": "KNOW",
+   "carrier": ".agents/docs/已知陷阱.md",
+   "judge": null,
+   "review_due": "2027-03-23",
+   "note": "2026-11-24 规则化登记（内存红线 H13 实测）：判据=「read_parquet( 行起 8 行内有 where」；pyarrow 列投影/filters 会让计数归零但不必然降峰值。要求：附收窄读数与逐值对拍；设计必须全列的读取登记为判据盲区并在注释写明。"
+  },
   "37d8180cbfdb": {
    "title": "先量准再下结论：五条同族问法",
-   "line": 127,
+   "line": 133,
    "kind": "header",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1093,7 +1103,7 @@
   },
   "2a5ae1e81fc8": {
    "title": "**问①：慢是常态还是首次开销？** 先分「常态成本」与「首次开销」再报数（曾把 1.06 小时报成 4.5 小时）。",
-   "line": 129,
+   "line": 135,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1103,7 +1113,7 @@
   },
   "f08ec706f2f9": {
    "title": "**问②：「修好了」是判据口径的数还是感觉？** 按判据自己的口径核一次计数。",
-   "line": 130,
+   "line": 136,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1113,7 +1123,7 @@
   },
   "a4c403c7698f": {
    "title": "**问③：「这是缺口」源侧真没有吗？** 去源侧抽验，别只信我们自己的覆盖表。",
-   "line": 131,
+   "line": 137,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1123,7 +1133,7 @@
   },
   "12a09de4aa3a": {
    "title": "**问④：「账本说 X」是谁写的、什么语义？** 默认值 ≠ 事实；同名账本可能被别的写方覆盖。",
-   "line": 132,
+   "line": 138,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1133,7 +1143,7 @@
   },
   "93bc923df8f3": {
    "title": "**问⑤：「修了没用」样本覆盖病灶没？** 先核验证样本是否落在病灶区间。",
-   "line": 133,
+   "line": 139,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1143,7 +1153,7 @@
   },
   "4033c0454487": {
    "title": "7 编排、调度与自动化",
-   "line": 135,
+   "line": 141,
    "kind": "header",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1153,7 +1163,7 @@
   },
   "902be2d63f1a": {
    "title": "**日更唯一入口 = `scripts\\v2\\日更机械.py`**（实况 `--plan`，分族 `--phase ingest|derive`）；`A-data *` Windows 计划任务全 Disabled 是*",
-   "line": 137,
+   "line": 143,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1163,7 +1173,7 @@
   },
   "cbec22e50adf": {
    "title": "**数据日更载体 = DSH 原生插件 `apps\\dsh_data_daily\\`**（唯一真相 = 其 `tasks.json`）；改完必须 reload，否则新任务 / 新 cron 永不生效。",
-   "line": 138,
+   "line": 144,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1173,7 +1183,7 @@
   },
   "5a13170093a5": {
    "title": "**DSH 定时任务只能用工具 / GUI 改**：手改 `~/.dsh/storages/schedule.json` 不生效（主进程用启动时的内存副本）；核挂载用 `日更自动化体检.py` 的 ④（它直读文件），别依",
-   "line": 139,
+   "line": 145,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1183,7 +1193,7 @@
   },
   "9e9d2a309b7c": {
    "title": "**`schedule_create --daily` 落库的 `expression` 是 `None`**：判任务挂载别只认 `expression`，先把 `daily HH:MM:SS` 归一成 cron 再比。",
-   "line": 140,
+   "line": 146,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1193,7 +1203,7 @@
   },
   "f643aac0fcfe": {
    "title": "**`critical` 只决定「下游跳不跳」，不决定「算不算失败」**：rc≠0 一律记 fail 并计入失败集；任何降级（warn 档）都要能回答\"它会不会让整轮报成功\"。",
-   "line": 141,
+   "line": 147,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1203,7 +1213,7 @@
   },
   "03fadb5c90de": {
    "title": "**软依赖只给 `0` 步**；数据步之间仍是硬依赖（源全挂时下游照旧跳过）。",
-   "line": 142,
+   "line": 148,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1213,7 +1223,7 @@
   },
   "8139c38f12f7": {
    "title": "**编排器对不匹配的 `--only` 必须 fail-fast**：`rc=2` 并列可用步 id，禁静默空跑报 PASS。",
-   "line": 143,
+   "line": 149,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1223,7 +1233,7 @@
   },
   "6c794422b533": {
    "title": "**长任务必带进展心跳与零进展看门狗**：超时落 `.aborted` 并 `exit(3)`；每条长时间阻塞调用也要喂计数（\"有计数器\"和\"每步都喂它\"是两件事）。",
-   "line": 144,
+   "line": 150,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1233,7 +1243,7 @@
   },
   "e31165bfc9e1": {
    "title": "**工作队列 worker 不许「做完一个就 return」**：`workers=1` 时每轮只推进 1 个单元；队首零进展单元要跳过而不是重排，否则整条队列饿死。",
-   "line": 145,
+   "line": 151,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1243,7 +1253,7 @@
   },
   "5a5cfa9d0da6": {
    "title": "**把活挪进更窄时间窗前先算产能**：稳态删除 ≈14 份/周 vs 周末产能 ≈16 份 ⇒ 余量薄就明说积压风险。",
-   "line": 146,
+   "line": 152,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1253,7 +1263,7 @@
   },
   "3dcc0880f093": {
    "title": "**重 IO 操作要让路**：删除 / 快照 / 补拉不要同盘并行（会互相拖死），删除走周末夜间窗口。",
-   "line": 147,
+   "line": 153,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1263,7 +1273,7 @@
   },
   "51829cdf0e90": {
    "title": "**一次性任务必须有判据**：\"存量在 且 有下一次排程\"，缺排程即判红。",
-   "line": 148,
+   "line": 154,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1273,7 +1283,7 @@
   },
   "0547721cf338": {
    "title": "**闸门 / 探测失败被 fail-open 兜住时，\"必崩\"会显示成\"探测失败\"**：任何 fail-open 兜底都要能被单独判红（曾坏一整天无人报警）。",
-   "line": 149,
+   "line": 155,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1283,7 +1293,7 @@
   },
   "7803340b0eb5": {
    "title": "**`last_success` 只会前进**：回填期漏掉的日子日更永远不回头补 ⇒ 收尾必跑补漏（按账本 partial/fail 重拉）。",
-   "line": 150,
+   "line": 156,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1293,7 +1303,7 @@
   },
   "fd4cf3d52032": {
    "title": "8 加密域",
-   "line": 152,
+   "line": 158,
    "kind": "header",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1303,7 +1313,7 @@
   },
   "ad5db96e67dc": {
    "title": "**加密数据源必须走代理**：只认 `ADATA_CRYPTO_PROXY`（`direct` = 强制直连）；直连 Binance / OKX / CoinGecko 全部超时且 DNS 被污染 —— **与其他源相反",
-   "line": 154,
+   "line": 160,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1313,7 +1323,7 @@
   },
   "12cc61ac879a": {
    "title": "**加密是 UTC naive 的独立域**：与 A 股 Asia/Shanghai 交易日正交，两边日期与口径不可互算。",
-   "line": 155,
+   "line": 161,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1323,7 +1333,7 @@
   },
   "e93b64745d18": {
    "title": "**日更 = 每天一次 `--phase cryptobatch` 十一步**；`cryptonight` 仅作手动补跑 / 夜间兜底；\"每小时只落原始层\"的旧口径已废（覆盖率靠运气）。",
-   "line": 156,
+   "line": 162,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1333,7 +1343,7 @@
   },
   "9142bdee0e07": {
    "title": "**七步入库顺序漏 ②`--plan` / ④`--emit-day-source` 会被拒写**；补完原始层**必须重做事实层**（否则账本与业务层脱钩）。",
-   "line": 157,
+   "line": 163,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1343,7 +1353,7 @@
   },
   "9ff9539fb232": {
    "title": "**1m 分批 ≤130 只、符号切片、raw_short 压切片**：一次拉全量会被源端掐断。",
-   "line": 158,
+   "line": 164,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1353,7 +1363,7 @@
   },
   "2db6b403e086": {
    "title": "**水位按逐标的覆盖率分位报**（新鲜/总 + 中位落后 h + p90），不要用全库 `max(ts)`；`C16/n2b` 的分母口径必须与 `status='TRADING'` 同源（曾 689 vs 522 漂移",
-   "line": 159,
+   "line": 165,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1363,7 +1373,7 @@
   },
   "1064849dbbc3": {
    "title": "**C15 / C15b 全绿只证明行数与内容摘要一致，不证明分类正确**：别拿它当\"质检过了\"。",
-   "line": 160,
+   "line": 166,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1373,7 +1383,7 @@
   },
   "bee6e53ae59d": {
    "title": "**C3 存量缺口 13,055 已 accepted**（架构限制，判据不放宽）：目标 = 连续 3 天「覆盖率 ≥95% + C7/C12a/C12b 全绿 + **C3 净变化 ≤0**」。",
-   "line": 161,
+   "line": 167,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1383,7 +1393,7 @@
   },
   "59614ae892d1": {
    "title": "**15m / 30m 历史不连续**（回填只做过局部）：用它做研究 / 回测前先查该标的该周期有多少天，别当\"丢数\"或缺陷去补。",
-   "line": 162,
+   "line": 168,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1393,7 +1403,7 @@
   },
   "470ad4126b2a": {
    "title": "**源侧根数一律 `count(DISTINCT create_time)`**：Vision `metrics` 日档早期整行重复，按文件行数会得到假缺口；比值列写成 CSV 引号空值 `\"\"` 时单独分桶 `src_",
-   "line": 163,
+   "line": 169,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1403,7 +1413,7 @@
   },
   "98e759e3a2dd": {
    "title": "**`--start/--end` 必须 `YYYY-MM-DD`**：照归档的\"月\"格式传参直接 `ValueError`。",
-   "line": 164,
+   "line": 170,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1413,7 +1423,7 @@
   },
   "7cdb6802d02a": {
    "title": "**月档归档的 K 线 payload 是 CSV**，而覆盖探针只认 JSON ⇒ 覆盖证据只能到 `.metrics`；**覆盖边界不能当上市日**（曾静默跳过 33,054 个标的日）。",
-   "line": 165,
+   "line": 171,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1423,7 +1433,7 @@
   },
   "4104ebd9052a": {
    "title": "**原始层\"周期目录\"的目录名是区间起点**，不是\"那天的目录\"；`原始层.stats()` 是全树 stat（≈190s），别在热路径调它判开关。",
-   "line": 166,
+   "line": 172,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1433,7 +1443,7 @@
   },
   "da293ecea187": {
    "title": "**同一原始层 ident 只许一套实现**：写方裸名、读方 percent-token 曾各写一份 ⇒ 同一 (标的,日) 落两份 `.gz`。",
-   "line": 167,
+   "line": 173,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1443,7 +1453,7 @@
   },
   "9a2b403a5dd8": {
    "title": "**`runs.jsonl` / `runs_started.jsonl` 的 `startedAt` 是 epoch 毫秒**：按字符串比时间恒得\"0 条\"。",
-   "line": 168,
+   "line": 174,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1453,7 +1463,7 @@
   },
   "fc888f94a998": {
    "title": "**`加密重建.py --load` 有进度文件**：重跑会跳过，按事实层重算必须 `--redo`。",
-   "line": 169,
+   "line": 175,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1463,7 +1473,7 @@
   },
   "40367df42369": {
    "title": "**跑过 `加密事实层.py --from-raw` 会让「加密账本新鲜度」域变红**（`source_conflicts` 新了但 `day_source` 还是旧的）：按域要求补齐两份账。",
-   "line": 170,
+   "line": 176,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1473,7 +1483,7 @@
   },
   "0e1938756b8c": {
    "title": "**资金费 / 费率档位缺失必须显式上报**：部分覆盖要列未覆盖名单并保留 `unmodeled`，禁冒充全覆盖。",
-   "line": 171,
+   "line": 177,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1483,7 +1493,7 @@
   },
   "75fae60e8fdd": {
    "title": "**同一 token 的拉取任务永不并行**（限频，失败成片）；拉取运行时禁止另开并发测速。",
-   "line": 172,
+   "line": 178,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1493,7 +1503,7 @@
   },
   "486769ace4a8": {
    "title": "9 回测与策略",
-   "line": 174,
+   "line": 180,
    "kind": "header",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1503,7 +1513,7 @@
   },
   "0b41272ae851": {
    "title": "**汇报只用真实交易口径**：敞口倍数（Σ名义 ÷ 净值）、交易所杠杆（整数字段）、保证金占用、强平价、逐仓 / 全仓；不许拿内部字段名或自造中间量代称。",
-   "line": 176,
+   "line": 182,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1513,7 +1523,7 @@
   },
   "c36b451443ef": {
    "title": "**合格线 = (b) 夏普 ≥1.00 且 MDD 不差于 −20.41% + (c) beta 中性年化 ≥ +12.57%**：同池、同窗口、同成本、同漏斗；必须给 numeric 超额数并写明对 BTC 还是对同",
-   "line": 177,
+   "line": 183,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1523,7 +1533,7 @@
   },
   "2800ddf22f4c": {
    "title": "**研究期一律 1× 敞口评 alpha**；杠杆只属于上线后的资金管理（按滚动多窗口最差 MDD ≤ 预算最大化几何年化，并给 Kelly / 半 Kelly / 每档强平亏损）。",
-   "line": 178,
+   "line": 184,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1533,7 +1543,7 @@
   },
   "506ae98d3e6a": {
    "title": "**双视图**：信号用后复权、撮合用原始价；`manage(ctx)` 的锚点价与 `bars.close` 尺度不同，比较前换算；快照用后复权价会破坏 lot / 资金语义。",
-   "line": 179,
+   "line": 185,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1543,7 +1553,7 @@
   },
   "cd5c0c2f0807": {
    "title": "**「同一策略跑两次比 decisions sha256」在并行 FP 求和下恒红**，活数据上更不可比：改比语义键或允许容差。",
-   "line": 180,
+   "line": 186,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1553,7 +1563,7 @@
   },
   "05964fb4538e": {
    "title": "**策略指针坏了不许回落环境变量**（`ADATA_CRYPTO_STRATEGY_FILE` 会把活跃指针架空，已修但别再引入回落）。",
-   "line": 181,
+   "line": 187,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1563,7 +1573,7 @@
   },
   "b6ce83966be2": {
    "title": "**新增能力列 / 开关要四道闸齐**：声明 → 透传 → 合并（`frac` 曾在 merge 层被丢掉）→ 产物可见；负对照 = **不声明**该列的策略 `decisions_final` sha256 逐字节相同",
-   "line": 182,
+   "line": 188,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1573,7 +1583,7 @@
   },
   "f4c3eb607ebc": {
    "title": "**新增成交路径必须问「它改的账本集合与正常成交 / 强平是同一套吗」**：资金费、强平费、`stop_px` 各一套账，缺一套就静默失真。",
-   "line": 183,
+   "line": 189,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1583,7 +1593,7 @@
   },
   "add4fed4e009": {
    "title": "**回合配对分组键必须含方向**（`(symbol, direction)`）：\"pnl 对得上\"证明不了配对对；`trades.json.pnl` 是毛利、`fee` 不含强平费差额 ⇒ 净额要三段对账；带 `weig",
-   "line": 184,
+   "line": 190,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1593,7 +1603,7 @@
   },
   "d9cfbd1f47a5": {
    "title": "**用 `trades.json` 回放账本必须认 `increase` / `reduce`**（只认 open/close 会失真 10 倍）；复算加密资金费不能用开仓价当名义额（差 6~30 倍）。",
-   "line": 185,
+   "line": 191,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1603,7 +1613,7 @@
   },
   "2d8e60e4e6b6": {
    "title": "**加密引擎逐 bar 次序**：强平抢在「当根开盘撮合」之前（按定义如此，别\"修正\"回去）。",
-   "line": 186,
+   "line": 192,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1611,9 +1621,19 @@
    "review_due": "2027-03-23",
    "note": "2026-11-23 规则化重写：事故经过/复现细节见 .agents/docs/history/域演进与审查记录.md"
   },
+  "8e7ee15a4941": {
+   "title": "**限价单不是\"一律 maker\"、条件单成交价不是触发价**（2026-11-25，契约 v10）：限价单价格优于盘口时**立刻吃单** ⇒ 参考价成交 + taker；只有挂进簿里等才 maker。市价型条件单触发后",
+   "line": 193,
+   "kind": "entry",
+   "status": "FIXED",
+   "carrier": ".agents/docs/已知陷阱.md",
+   "judge": "apps/strategy_rs/src/engine_crypto.rs::conditional_waits_for_trigger_then_fires",
+   "review_due": "2027-05-25",
+   "note": "契约 v10（2026-11-25）：同目录另有 limit_fills_at_limit_as_maker_when_price_comes_to_it / stop_market_trigger_fills_at_worse_of_open_and_trigger 等 10 例；语义正本 .agents/docs/策略层契约.md §13"
+  },
   "3f080d8882f2": {
    "title": "**交易日历到期 ⇒ 日更脚本静默空转**：守卫 `load_calendar_or_exit`（断言领先今天 ≥45 天），过期 rejected rc=1；`missing=[]` + \"无缺失交易日 ✓\" 是同源自",
-   "line": 187,
+   "line": 194,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1623,7 +1643,7 @@
   },
   "13b4d5688b5d": {
    "title": "**策略文件在受限命名空间里执行、不能 `import`**：用注入的 `np.*` / `ctx.*`；需要外部库就在管线外算好落 parquet 再 `ctx.field()` 读。",
-   "line": 188,
+   "line": 195,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1633,7 +1653,7 @@
   },
   "affce12ca122": {
    "title": "**时间序列里 `rank(pct=True)` / `qcut` 直接用 = 前视**：必须 `.rolling(N).rank(pct=True)`，并加循环移位置换检验。",
-   "line": 189,
+   "line": 196,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1643,7 +1663,7 @@
   },
   "3172aa192363": {
    "title": "**回测产物 CSV 要在 `#` 注释后补真表头**（`comment='#'` 会把首数据行当表头）。",
-   "line": 190,
+   "line": 197,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1653,7 +1673,7 @@
   },
   "2b3d4ebd375e": {
    "title": "**测试断言先 `round_n(price, 4)` 再比**；新测试先在 HEAD 跑一遍确认基线绿；带横线与 8 位日期串不能直接比，统一 `strftime` 出 8 位串再比较。",
-   "line": 191,
+   "line": 198,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1663,7 +1683,7 @@
   },
   "74c3db7546ee": {
    "title": "**自建分钟快照的前复权 k 系数从日线 qfq 反推**（`day_qfq.close / day_adj.close`），禁用 `adj_factor` 的 `f_end`。",
-   "line": 192,
+   "line": 199,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1673,7 +1693,7 @@
   },
   "ecfd5948cf4b": {
    "title": "**`np.corrcoef(x, y)` 按位置配对**：两份标签顺序不同的等价 Series 会给出差 0.046 的 IC —— 比较前必须 `align`。",
-   "line": 193,
+   "line": 200,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1683,7 +1703,7 @@
   },
   "dd001035100a": {
    "title": "10 实盘与实盘容器",
-   "line": 195,
+   "line": 202,
    "kind": "header",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1693,7 +1713,7 @@
   },
   "56cb88e41479": {
    "title": "**信号 = 建议、持仓 = 事实、不自动下单**；台账 `apps\\live\\data\\live.duckdb` 的成交 / 信号 / 持仓是事实，Agent 一律不改（要更正 → 出命令交老板在生产模式执行）。",
-   "line": 197,
+   "line": 204,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1703,7 +1723,7 @@
   },
   "b5ebdcc0a0a9": {
    "title": "**实盘信号必须带时效**：历史信号不许与今日并列（曾差点照旧信号下单）。",
-   "line": 198,
+   "line": 205,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1713,7 +1733,7 @@
   },
   "0f2a0e2027ed": {
    "title": "**账号级风险与 sizing 口径必须分开算**：日亏急停 = 真实权益 vs 真实日初权益；`equity_cap` 只用于仓位规模与敞口；**不要两侧都截断**（`equity_cap` 一调低就造出恒定假急停）。",
-   "line": 199,
+   "line": 206,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1723,7 +1743,7 @@
   },
   "0cd4cdee42d9": {
    "title": "**父子抢同一把锁**：调度器持锁再拉起会自抢锁的子进程 ⇒ 每轮 0.2s rc=1，而容器看起来完全正常。",
-   "line": 200,
+   "line": 207,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1733,7 +1753,7 @@
   },
   "a5acd82236c5": {
    "title": "**周期（interval）贯通漏一处** ⇒ 15m 策略被灌 5m 数据，永久 fail-closed 且 rc=0。",
-   "line": 201,
+   "line": 208,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1743,7 +1763,7 @@
   },
   "b293932e9aea": {
    "title": "**币安 Algo 端点成功回 `{\"code\": \"200\"}`（字符串）**：按错误码判成败前先确认类型，否则\"撤单失败\"会自我掩盖成重复撤单 / 重复挂单。",
-   "line": 202,
+   "line": 209,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1753,7 +1773,7 @@
   },
   "2063273c9869": {
    "title": "**实盘监测的锚点价与信号价口径不同**：页面必须自己换算成\"该买什么 / 该怎么卖\"；UI 不许让用户靠猜判断状态（禁用按钮要有样式、运行态要可见）。",
-   "line": 203,
+   "line": 210,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1763,7 +1783,7 @@
   },
   "c15f3f0e7acd": {
    "title": "**`pd.read_parquet(columns=[...])` 硬写列名** ⇒ 一次 schema 演进就永久瞎掉：改用可选列集合或先 `DESCRIBE`。",
-   "line": 204,
+   "line": 211,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1773,7 +1793,7 @@
   },
   "eff234c69bdd": {
    "title": "11 公告 / 研报 / ETF / 期货域",
-   "line": 206,
+   "line": 213,
    "kind": "header",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1783,7 +1803,7 @@
   },
   "ea4891093d7d": {
    "title": "**公告 PDF 抽文本用 pypdfium2**（不是 PyMuPDF / pypdf），输出 `\\r\\n` 必须归一；空抽取记 `status='empty'`，不算成功，判据要区分成功 / 无内容 / 失败三态。",
-   "line": 208,
+   "line": 215,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1793,7 +1813,7 @@
   },
   "e9f3a1d6b0e9": {
    "title": "**巨潮：`pageSize` 硬固定 30/页；`totalpages` 不可信**（按\"本页是否满 30\"停）；单查询上限 100 页 / 3000 条 ⇒ 大日子按 plate 三分区查，残余如实记 partial",
-   "line": 209,
+   "line": 216,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1803,7 +1823,7 @@
   },
   "6b1378161c39": {
    "title": "**`ann_date` 取请求日，上传时间戳单存 `pub_date`**；`category=` 只有定期报告四类有效，预告 / 快报类改走标题正则。",
-   "line": 210,
+   "line": 217,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1813,7 +1833,7 @@
   },
   "e3f5b72b3800": {
    "title": "**限流会\"接受连接但不回一个字节\"**：硬超时看门狗 + 会话重建 + 单日预算；拉取期间别开并发探针。",
-   "line": 211,
+   "line": 218,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1823,7 +1843,7 @@
   },
   "2a2a20a002de": {
    "title": "**`Expecting value: line 1 column 1` = 源返回 HTTP 504 的 HTML 页**：页级容错 + 调大间隔，别频繁重试。",
-   "line": 212,
+   "line": 219,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1833,7 +1853,7 @@
   },
   "53ba001efc6c": {
    "title": "**翻页终止条件别引用随迭代变化的量**：用\"不满页 / 整页重复 / 首页上限+2\"三判。",
-   "line": 213,
+   "line": 220,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1843,7 +1863,7 @@
   },
   "f77c7db8cb0f": {
    "title": "**公告正文别走 Crawl4AI**（HTTP API 解析不了 PDF，且只绑回环）；用 venv 的 pypdfium2。",
-   "line": 214,
+   "line": 221,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1853,7 +1873,7 @@
   },
   "2bfa817e9d43": {
    "title": "**研报 / 公告 / ETF 的窗口制补拉必须显式给窗口与通道**：缺省参数会撞 WAF 并熔断。",
-   "line": 215,
+   "line": 222,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1863,7 +1883,7 @@
   },
   "9eaf5dfeda8f": {
    "title": "**ETF 免费源的「预算」按量累计、不按窗口重置**：别假设\"新窗口满血\"。",
-   "line": 216,
+   "line": 223,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1873,7 +1893,7 @@
   },
   "cbea36f89ac9": {
    "title": "**盘中落进原始层的是「分时快照」不是终值**：会静默固化，补完要复核终值。",
-   "line": 217,
+   "line": 224,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1883,7 +1903,7 @@
   },
   "6faec2dda495": {
    "title": "**`import_log` 两粒度（symbol / unit）**：任何\"声明行数\"聚合必须按 `(dataset, freq, day, symbol)` 取 symbol 粒度。",
-   "line": 218,
+   "line": 225,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1893,7 +1913,7 @@
   },
   "2631b881fee6": {
    "title": "**期货 `ts` 是 Asia/Shanghai naive 且标签 = 该分钟的结束时刻；夜盘归下一交易日**：消费方一律按 `trading_day` 聚合；日级 RW-1 遇预置 T+1 要加标签豁免，否则每天必",
-   "line": 219,
+   "line": 226,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1903,7 +1923,7 @@
   },
   "4a5ecade361e": {
    "title": "**源能力结论要区分「从没覆盖」与「覆盖过又断」**：北交所分钟数据曾自 2026-09-21 断更，而文档写成\"腾讯不覆盖\"（已知缺口）⇒ 差一个域停更半个月。",
-   "line": 220,
+   "line": 227,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1913,7 +1933,7 @@
   },
   "4de9e7dbe95e": {
    "title": "**财务行数按「同报告期同值重复公告行」计 1 条**；`fin` 湖不进备份档。",
-   "line": 221,
+   "line": 228,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1923,7 +1943,7 @@
   },
   "5a3abd45f031": {
    "title": "12 git 与多 Agent 协作",
-   "line": 223,
+   "line": 230,
    "kind": "header",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1933,7 +1953,7 @@
   },
   "1172dbdb78ea": {
    "title": "**不碰别人未提交的改动**：`git add -A` / `commit -a` / `commit --amend` 会把队友的改动卷走（实测）；提交前逐文件确认归属。",
-   "line": 225,
+   "line": 232,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1943,7 +1963,7 @@
   },
   "e238ac5a1d5c": {
    "title": "**提交前看 `git status --porcelain` 并分类**：本单新增脏文件 vs 开工前已脏；报告里写清数量变化，别把别人的改动算成自己的。",
-   "line": 226,
+   "line": 233,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1953,7 +1973,7 @@
   },
   "9d7cde6dffa2": {
    "title": "**工作树独立**：`git worktree add` 后所有改动在工作树内完成，未 commit / merge / push；共用 `CARGO_TARGET_DIR` 必须隔离。",
-   "line": 227,
+   "line": 234,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1963,7 +1983,7 @@
   },
   "09a95d6d5fc6": {
    "title": "**`apps/sim_train` 是独立本地仓**（remotes 为空、永不 remote add、每条命令带 `-c safe.directory=`）；新增独立仓必须登记 `scripts\\v2\\复盘.py::",
-   "line": 228,
+   "line": 235,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1973,7 +1993,7 @@
   },
   "4ee11c661d8e": {
    "title": "**远端只有 SSH `origin`**：gh token 失效、https 被挡；别用临时 `GIT_CONFIG_GLOBAL` 顶掉全局代理配置（会误判 token 失效）。",
-   "line": 229,
+   "line": 236,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1983,7 +2003,7 @@
   },
   "f4e921231da1": {
    "title": "**`工作区\\` 与 `报告\\` 在 gitignore 内**：过程产物天然不入库，别为\"留痕\"把它们 add 进去。",
-   "line": 230,
+   "line": 237,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -1993,7 +2013,7 @@
   },
   "884ae1882e17": {
    "title": "**拉队友前先切写权**：同一文件只给一个人；系统本体只归 dev；队友产物落 `工作区\\<任务>_<YYYYMMDD>\\`；合并 / 制品重建 / 门禁由 Lead 收口。",
-   "line": 231,
+   "line": 238,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -2003,7 +2023,7 @@
   },
   "a1e64a9790d8": {
    "title": "**批量改引用的脚本必须白名单目录**（2026-11-23 实测）：裸文件名正则 + 黑名单排除会扫到 `dsh_sessions\\对话\\*.md` 会话归档（2,218 文件 / 580MB、仅 1 个受 git 跟",
-   "line": 232,
+   "line": 239,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -2013,7 +2033,7 @@
   },
   "0175fd1e8018": {
    "title": "**改预设按固定协议**：改 `apps\\dsh_modes_preset\\cordis.patch.yml`（一处三模式）→ 跑 `预设体检.py` → `plugin_manager install_bundle` ",
-   "line": 233,
+   "line": 240,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -2023,7 +2043,7 @@
   },
   "107aff95f7e1": {
    "title": "13 UI / 交互 / 插件",
-   "line": 235,
+   "line": 242,
    "kind": "header",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -2033,7 +2053,7 @@
   },
   "93be15a67c85": {
    "title": "**TUI 在非 tty / `--no-tui` / `NO_COLOR` 下必须退化为纯文本**，否则 Agent 一驱动就被阻塞；TUI 内不许藏业务逻辑（否则 Agent 走不到那条路径）。",
-   "line": 237,
+   "line": 244,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -2043,7 +2063,7 @@
   },
   "82854a96fc6d": {
    "title": "**中文按显示宽度对齐**（不能用 `len()` 补位）；数值带符号 / 单位 / 千分位；每个界面人眼过一遍再交付。",
-   "line": 238,
+   "line": 245,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -2053,7 +2073,7 @@
   },
   "a833bedbc1d3": {
    "title": "**本机终端不适合全屏重绘型 TUI**（滚动后花屏）：用行式输出或静态面板。",
-   "line": 239,
+   "line": 246,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -2063,7 +2083,7 @@
   },
   "3489d0b9958e": {
    "title": "**ConPTY 会用 `ESC[K` / `ESC[nX` / `ESC[nC` 省略空格**：从终端转录回读要按光标语义还原。",
-   "line": 240,
+   "line": 247,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -2073,7 +2093,7 @@
   },
   "b41b27e5aab6": {
    "title": "**DSH 侧边栏内嵌浏览器默认封禁本机地址**（插件 `browserAllowedLoopback`）；`sidebar_open` 传 URL 曾丢地址栏（插件缺陷，标签建出来但地址空白）。",
-   "line": 241,
+   "line": 248,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -2083,7 +2103,7 @@
   },
   "7e1d03fea9e0": {
    "title": "**终端每会话上限 3**（UI 与 Agent 共用同一个 pty 池）：批量任务别霸占终端。",
-   "line": 242,
+   "line": 249,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",
@@ -2093,7 +2113,7 @@
   },
   "3604f3b10b68": {
    "title": "**`verify-*.mjs` 里的 `READ_STATE` 是模板字符串**：注释里写反引号会把脚本截断。",
-   "line": 243,
+   "line": 250,
    "kind": "entry",
    "status": "KNOW",
    "carrier": ".agents/docs/已知陷阱.md",

@@ -74,6 +74,8 @@ use serde_json::Value;
 use sim_core::crypto as rules;
 use sim_core::crypto::MaintenanceTier;
 use sim_core::fmt::group_fixed;
+use sim_core::order::{FillClass, Match, OrderSpec, OrderType, TimeInForce, WorkingState};
+use sim_core::order::{match_activation, match_working};
 use sim_core::pf_crypto::{LiqOutcome, PfCrypto};
 
 use crate::engine::FillMode;
@@ -1474,6 +1476,9 @@ pub struct CryptoReject {
 pub struct CryptoSummary {
     /// **价位账本回执**（B5）：stop_hit_n / tp_hit_n / armed_n（off 时全 0）
     pub levels: LevelBook,
+    /// **订单模型回执**（契约 v10，2026-11-25）：挂单数 / 续成交数 / 撤单数 / 撤单原因 /
+    /// 末态仍在簿上的单。决策里没有任何订单列时**全 0、明细为空** ⇒ 产物逐字节不变。
+    pub orders: OrderStats,
     pub trades: Vec<CryptoTrade>,
     pub rejects: Vec<CryptoReject>,
     /// UTC 日级 [(date, 现金, 权益)]
@@ -2016,12 +2021,202 @@ struct Plan {
     giveup: Option<String>,
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// 契约 v10（2026-11-25）：**订单类型与成交价建模**（限价单 / 条件单）
+// ══════════════════════════════════════════════════════════════════════════════
+//
+// 语义正本 = `sim_core::order`（模块文档里有币安官方链接、三张规则表、"不建模什么"）。
+// 这里只做**引擎侧的接线**：决策列 → `OrderSpec`（预检一次）→ 成交 bar 上撮合 →
+// 没成交就进 [`RestingBook`]，后续每根 bar 复查；成交时把「成交价 + 费率类」交给账本。
+//
+// 🔴 零回归承诺：决策里**四列全空** ⇒ `specs[di] = None` ⇒ 走 `execute(..., fill=None)` ⇒
+// 成交价仍是 `fill_mode` 的 `exec_open`/`exec_close`、费率仍是账本原口径
+// （判据 `order_columns_absent_keeps_behavior_identical`）。
+
+/// 一笔**显式成交**：成交价 + 费率类（限价单/条件单/挂单成交时由订单模型给出）。
+///
+/// `class` 决定账本口径：`Taker` ⇒ 吃滑点 + taker 费率（= 市价单口径）；
+/// `Maker` ⇒ **就是 `px`**（挂单不吃滑点）+ maker 费率。
+#[derive(Clone, Copy, Debug)]
+struct FillPx {
+    px: f64,
+    class: FillClass,
+}
+
+/// 把决策的订单列解析成 [`OrderSpec`]（**一次性预检**，下标与 `decisions` 对齐）。
+///
+/// 结构错误（`limit` 缺 `limit_px`、市价单带 `limit_px`、`GTD`/`TRAILING_STOP_MARKET` 等
+/// 未建模取值）在这里就 `bad_args` **整跑停**，不留给逐 bar 的 `rejects`：
+/// 那种错误是"决策文件写错了"，不是"这条策略这条决策被拒"——混进 rejects 会被淹掉。
+fn parse_order_specs(decisions: &[Decision]) -> Result<Vec<Option<OrderSpec>>, String> {
+    let mut out: Vec<Option<OrderSpec>> = Vec::with_capacity(decisions.len());
+    for d in decisions {
+        let has_any = d.order_type.is_some()
+            || d.limit_px.is_some()
+            || d.trigger_px.is_some()
+            || d.tif.is_some();
+        if !has_any {
+            out.push(None); // 缺列/NULL ⇒ 市价单（旧行为逐位不变）
+            continue;
+        }
+        let ty = match d.order_type.as_deref() {
+            // 只给了 `limit_px` 却没给 `order_type`：猜"限价"会让 `trigger_px` 也一起被猜，
+            // 猜错就是"看着是条件单、实际按限价成交" ⇒ 一律拒，要求写全
+            None => {
+                return Err(format!(
+                    "bad_args: 决策 {} @ {} 带了订单价格列但没给 `order_type` —— \
+                     拒绝猜类型（限价？止损？止盈？猜错会静默改变成交价）；\
+                     要么补 `order_type`，要么把这几列留空走市价单",
+                    d.ts_code, d.time
+                ));
+            }
+            Some(s) if s.trim().is_empty() => {
+                return Err(format!(
+                    "bad_args: 决策 {} @ {} 的 `order_type` 是空串 —— 留空请用 NULL",
+                    d.ts_code, d.time
+                ));
+            }
+            Some(s) => OrderType::parse(s.trim()).map_err(|e| {
+                format!(
+                    "bad_args: 决策 {} @ {} 的 order_type 非法: {e}",
+                    d.ts_code, d.time
+                )
+            })?,
+        };
+        let tif = match d.tif.as_deref() {
+            None => TimeInForce::Gtc, // 币安缺省
+            Some(s) if s.trim().is_empty() => TimeInForce::Gtc,
+            Some(s) => TimeInForce::parse(s.trim()).map_err(|e| {
+                format!("bad_args: 决策 {} @ {} 的 tif 非法: {e}", d.ts_code, d.time)
+            })?,
+        };
+        let spec = OrderSpec::new(ty, d.limit_px, d.trigger_px, tif)
+            .map_err(|e| format!("bad_args: 决策 {} @ {}: {e}", d.ts_code, d.time))?;
+        out.push(Some(spec));
+    }
+    Ok(out)
+}
+
+/// 一张**挂着的**订单（激活根没成交，留在簿上等后续 bar）。
+struct RestingOrder {
+    /// 决策下标（原样保留定仓/止损列 —— 挂单成交时用的是**同一条决策**）
+    di: usize,
+    spec: OrderSpec,
+    state: WorkingState,
+    is_buy: bool,
+    /// 入簿的那根 bar 时刻：同一根 bar 不再复查（激活根已判过，重复判会重复成交）
+    armed_t: String,
+}
+
+/// **挂单簿**（契约 v10）：按标的存续的未成交订单 + 本 run 的订单统计。
+///
+/// 只装"没成交"的单：成交的当场落账本、撤单的当场计数 —— 簿里剩下的都是**待续**的。
+struct RestingBook {
+    by_code: BTreeMap<String, Vec<RestingOrder>>,
+    /// 挂出去过（激活根没成交）的单数
+    placed_n: u64,
+    /// 挂单后续成交的单数
+    filled_n: u64,
+    /// 撤单数（含 GTX 会成交 / IOC·FOK 未立即成交）
+    cancelled_n: u64,
+    /// 撤单原因明细（`CancelReason::as_str` → 次数）
+    cancel_by_reason: BTreeMap<String, u64>,
+    /// 跑完仍在簿上（未成交、未撤）—— 明细进产物，便于对账"为什么这笔没做"
+    leftover: Vec<Value>,
+}
+
+impl RestingBook {
+    fn new() -> Self {
+        RestingBook {
+            by_code: BTreeMap::new(),
+            placed_n: 0,
+            filled_n: 0,
+            cancelled_n: 0,
+            cancel_by_reason: BTreeMap::new(),
+            leftover: Vec::new(),
+        }
+    }
+
+    fn has(&self, code: &str) -> bool {
+        self.by_code.get(code).is_some_and(|v| !v.is_empty())
+    }
+
+    fn place(&mut self, code: &str, ro: RestingOrder) {
+        self.placed_n += 1;
+        self.by_code.entry(code.to_string()).or_default().push(ro);
+    }
+
+    /// 取出该标的的全部挂单（按入簿顺序），处理完仍存续的要 `put_back` 回去。
+    fn take(&mut self, code: &str) -> Vec<RestingOrder> {
+        self.by_code.remove(code).unwrap_or_default()
+    }
+
+    fn put_back(&mut self, code: &str, ro: RestingOrder) {
+        self.by_code.entry(code.to_string()).or_default().push(ro);
+    }
+
+    fn note_cancel(&mut self, reason: &str) {
+        self.cancelled_n += 1;
+        *self.cancel_by_reason.entry(reason.to_string()).or_insert(0) += 1;
+    }
+
+    /// 收尾：把还在簿上的单转成产物明细（**不静默吞**：策略要能回答"为什么没成交"）。
+    fn finish(&mut self, decisions: &[Decision]) {
+        for (code, list) in &self.by_code {
+            for ro in list {
+                let d = &decisions[ro.di];
+                self.leftover.push(serde_json::json!({
+                    "symbol": code,
+                    "decision_time": d.time,
+                    "action": d.action,
+                    "order_type": ro.spec.ty.as_str(),
+                    "limit_px": ro.spec.limit_px,
+                    "trigger_px": ro.spec.trigger_px,
+                    "tif": ro.spec.tif.as_str(),
+                    "state": ro.state.as_str(),
+                    "armed_t": ro.armed_t,
+                    "note": "跑到区间末仍未成交（挂单存续中；不是拒单）",
+                }));
+            }
+        }
+        self.by_code.clear();
+    }
+
+    /// 搬成产物结构的 [`OrderStats`]（`finish` 之后调用，`leftover` 已填好）。
+    fn into_stats(self) -> OrderStats {
+        OrderStats {
+            placed_n: self.placed_n,
+            filled_n: self.filled_n,
+            cancelled_n: self.cancelled_n,
+            cancel_by_reason: self.cancel_by_reason,
+            leftover: self.leftover,
+        }
+    }
+}
+
+/// **订单模型回执**（契约 v10）：产物里回答「限价/条件单到底发生了什么事」。
+///
+/// 决策里没有任何订单列（全空 / 缺列）⇒ 每个计数都是 0、明细为空 ——
+/// JSON 里这几个键**照常出现**（结构稳定），但数值为 0，不影响任何历史读数。
+#[derive(Debug, Default, Clone)]
+pub struct OrderStats {
+    /// 挂出去过（激活根没成交）的单数
+    pub placed_n: u64,
+    /// 挂单**后续成交**的单数（激活根当场成交的不计，那些直接进 `trades`）
+    pub filled_n: u64,
+    /// 撤单数（GTX 会立即成交 ⇒ 撤；IOC/FOK 未立即成交 ⇒ 撤）
+    pub cancelled_n: u64,
+    /// 撤单原因明细（`would_cross_post_only` / `not_immediately_filled`）
+    pub cancel_by_reason: BTreeMap<String, u64>,
+    /// 跑完仍在簿上的单（区间末未成交）—— 明细，不是错误
+    pub leftover: Vec<Value>,
+}
+
 /// 一字不差的时间序比较（ISO 串；`2026-10-02 08:00:00` 与 `2026-10-02` 混排时
 /// 短串排在长串之前 —— 与 A 股 `engine.rs` 的排序口径一致）
 fn key_of(b: &Bar) -> &str {
     &b.time
 }
-
 fn date_of(b: &Bar) -> &str {
     &b.date
 }
@@ -2236,6 +2431,14 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     let mut legs = LegBook::new(legs_enabled);
     // 🔴 **价位账本**（B5，2026-11-10）：`--bar-path off` 时恒空 ⇒ 整段腿内判定被跳过。
     let mut levels = LevelBook::default();
+    // ===== 契约 v10（2026-11-25）：限价单 / 条件单 =====
+    //
+    // `specs` 与 `decisions` **同下标**：`None` = 没给订单列 ⇒ 市价单（旧行为逐位不变）。
+    // 结构性错误（限价缺 `limit_px`、GTD/TRAILING_STOP_MARKET 等未建模取值）在这里就
+    // `bad_args` 整跑停 —— 那是决策文件写错，不是"某条策略被拒单"，混进 rejects 会被淹掉。
+    let specs = parse_order_specs(&decisions)?;
+    // 挂单簿：激活根没成交的限价/条件单存续到这里，后续每根 bar 复查（新 ③e）
+    let mut resting = RestingBook::new();
     // 🔴 **fail-closed**（B5）：决策带 stop_px/tp_px 但 --bar-path off ⇒ 拒跑。
     // 为什么拒而不是忽略：忽略 = 读进来却不影响任何成交价 = DEF-20261026-20 要防的**装饰列**
     // （策略以为挂了止损、读数里根本没有）。宁可 bad_args 点名，也不许静默。
@@ -2711,6 +2914,8 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                     ctr: &mut ctr,
                     legs: &mut legs,
                     levels: &mut levels,
+                    specs: &specs,
+                    resting: &mut resting,
                     legs_enabled,
                 }
                 // `recheck=false`：紧接着的 ② 就用同一根 bar 的 high/low 判一次，
@@ -2805,6 +3010,8 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                     ctr: &mut ctr,
                     legs: &mut legs,
                     levels: &mut levels,
+                    specs: &specs,
+                    resting: &mut resting,
                     legs_enabled,
                 }
                 .run(pi, t, true)?;
@@ -2856,6 +3063,33 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                     }
                 }
             }
+        }
+
+        // ③e **挂单续成交**（契约 v10，2026-11-25）：限价单/条件单在激活根没成交时存续在
+        //     [`RestingBook`] 里，此后**每根 bar**（该标的）复查一次：簿内触及 ⇒ 按自己的
+        //     限价成交（maker），跳空穿过也按限价（这是挂单本来的语义 —— 价格从你头上跳过去，
+        //     成交价仍是你的限价）。放在 ③d 之后：同一根 bar 内先判"仓位上挂的价位"，
+        //     再判"簿上挂的单"，两条互不影响（挂单成交价恒为自己的限价）。
+        if resting.has(code) {
+            let mut be = BarExec {
+                decisions: &decisions,
+                plans: &plans,
+                bars_mem: &bars_mem,
+                cfg,
+                pf: &mut pf,
+                marks: &mut marks,
+                rules: &mut rules,
+                trades: &mut trades,
+                rejects: &mut rejects,
+                blocked: &mut blocked,
+                ctr: &mut ctr,
+                legs: &mut legs,
+                levels: &mut levels,
+                specs: &specs,
+                resting: &mut resting,
+                legs_enabled,
+            };
+            be.resting_step(code, bar, t)?;
         }
 
         // ④ UTC 日切 → 记一条权益
@@ -2988,6 +3222,10 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     // 这里只把「偏差」与「是否在判据带内」显式算出来，供消费侧一眼判读。
     // ⚠️ 必须在 `CryptoSummary` 字面量**之前**算（`ctr.fill_slip` 会被字面量移走）。
     let target_pf_stats = TargetPortfolioStats::build(cfg, &ctr, actual_exposure);
+    // **订单模型回执**（契约 v10）：把还在簿上的单转成明细（**不静默吞** ——
+    // "为什么这笔没成交"必须能在产物里查到），再搬进 [`OrderStats`]。
+    resting.finish(&decisions);
+    let resting_stats = resting.into_stats();
     if exposure_stats.warning {
         // 显式播报（管线会转发引擎的 `WARN:` 行）：这条 run 的目标敞口没兑现，
         // 任何"合格/不合格"的读数都不可用。**不改任何成交**，只是别让人拿它下结论。
@@ -3004,6 +3242,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
 
     Ok(CryptoSummary {
         levels,
+        orders: resting_stats,
         trades,
         rejects,
         equity,
@@ -3316,6 +3555,13 @@ struct BarExec<'a> {
     legs: &'a mut LegBook,
     /// **价位账本**（B5，2026-11-10）：`stop_px`/`tp_px` 挂在哪；`--bar-path off` 时恒空
     levels: &'a mut LevelBook,
+    /// **订单规格**（契约 v10，2026-11-25）：与 `decisions` 同下标；`None` = 市价单。
+    ///
+    /// 预检一次（`parse_order_specs`）后逐 bar 复用 —— 订单类型/参数的**结构性错误**
+    /// 在开跑前就 `bad_args`，不混进 `rejects`。
+    specs: &'a [Option<OrderSpec>],
+    /// **挂单簿**（契约 v10）：激活根没成交的限价单/条件单存续到这里，后续每根 bar 复查
+    resting: &'a mut RestingBook,
     /// 本 run 是否启用腿账本 = **决策里真的出现过 `leg`**（不是"文件有这一列"）。
     ///
     /// 为什么按"出现过"而不是"列存在"：全 NULL 的 `leg` 列不应改变任何产物
@@ -3456,6 +3702,31 @@ impl BarExec<'_> {
                 return Ok(());
             }
         }
+        // ---------- 契约 v10：订单类型（限价单 / 条件单）----------
+        //
+        // 市价单（缺列/NULL/`order_type=MARKET`）直接走下面的缺省路径（旧行为逐位不变）；
+        // 其余类型先进订单模型：激活根内能不能成交、成交价多少、算 maker 还是 taker。
+        if let Some(spec) = self.specs[plans[pi].di]
+            && !spec.ty.is_market()
+        {
+            return self.submit_order(d, dbar, spec, t, recheck, plans[pi].di);
+        }
+        self.fill_at(d, dbar, cfg, t, recheck, None)
+    }
+
+    /// 一条决策的**成交或拒单**（`fill = None` ⇒ 市价缺省路径，成交价与费率类与旧口径一致）。
+    ///
+    /// 拆成独立方法是为了让「订单模型判出成交价」与「成交后记账」这两段能各自复用：
+    /// 激活根成交（`submit_order`）与**挂单续成交**（`resting_step`）走的是同一段记账。
+    fn fill_at(
+        &mut self,
+        d: &Decision,
+        dbar: &Bar,
+        cfg: &CryptoCfg,
+        t: &str,
+        recheck: bool,
+        fill: Option<FillPx>,
+    ) -> Result<(), String> {
         match execute(
             &mut *self.pf,
             d,
@@ -3464,94 +3735,12 @@ impl BarExec<'_> {
             &mut *self.marks,
             &mut *self.rules,
             &mut *self.legs,
+            fill,
         ) {
             // `Ok(None)`（DEF-20261022-18）：目标权重双向模式下"死区/已满足"的
             // **不动手** —— 不是拒单（日频再平衡天天会遇到），计数即可。
             Ok(None) => self.ctr.rebalance_noop_n += 1,
-            Ok(Some(tr)) => {
-                // 🔴 **价位账本**（B5）：开/加仓按决策的 `stop_px`/`tp_px` 挂上，平/减/强平摘掉。
-                //    `--bar-path off` 时入口已拒掉"带价位列"的决策 ⇒ 这里恒 no-op
-                //    （`d.stop_px` 为 None ⇒ `note` 什么都不做）。
-                self.levels.note(&d.ts_code, &tr.action, d.stop_px, d.tp_px);
-                if d.weight.is_some()
-                    && cfg.weight_rebalance
-                    && tr.action != "open"
-                    && tr.action != "increase"
-                {
-                    // 目标权重**减仓**支产生的成交（`reduce`/`close`）—— 产物可见
-                    self.ctr.rebalance_reduce_n += 1;
-                }
-                // 🔴 **兑现率的分子**（DEF-20261023-03 兜底观测）：这条 weight 决策真的开/加了仓
-                // ⇒ 把它成交的名义额累加进去。`reduce`/`close` 不计（那是减仓，不是"兑现目标"）。
-                if d.weight.is_some() && (tr.action == "open" || tr.action == "increase") {
-                    self.ctr.exposure.note_fill(tr.size * tr.price);
-                }
-                // 目标组合模式的两个方向计数（DEF-20261023-03 主体）：判据要回答
-                // "账本真的被调向目标了吗" —— 补了多少笔、减了多少笔都是证据。
-                if cfg.target_portfolio && d.weight.is_some() {
-                    match tr.action.as_str() {
-                        "open" | "increase" => self.ctr.target_increase_n += 1,
-                        "reduce" | "close" => self.ctr.target_reduce_n += 1,
-                        _ => {}
-                    }
-                }
-                // **未建模滑点暴露度**（老板 2026-10-24）：只在"平/减仓成交"上统计
-                // （开/加仓的滑点不是这条口径的产物；强平单另有 `--liq-trigger` 口径）。
-                // `at_open` = 该 run 的成交价确实取开盘价（`next_open`）—— 只有这种成交
-                // 会被"开盘单 vs 强平"的次序影响。
-                if tr.action == "close" || tr.action == "reduce" {
-                    let op = dbar.exec_open();
-                    let amp = if op.is_finite() && op > 0.0 {
-                        (dbar.high - dbar.low) / op
-                    } else {
-                        0.0
-                    };
-                    self.ctr
-                        .fill_slip
-                        .record_close(amp, matches!(cfg.fill_mode, FillMode::NextOpen));
-                }
-                self.trades.push(tr);
-                // ③b 成交后**立即复查强平**（对齐参考实现 `after_rebalance_bar`）：
-                // 开仓当根就出现不利插针时，只在成交前检查会漏掉 —— 那正是
-                // 高杠杆最容易被扫的形态（用例 `liquidation_fires_..._within_a_bar`）。
-                if recheck
-                    && cfg.liquidation_enabled
-                    && self.pf.positions.contains_key(&d.ts_code)
-                    && let Some(fill) = decide_liquidation(
-                        &*self.pf,
-                        &LiqBarObs {
-                            code: &d.ts_code,
-                            high: dbar.high,
-                            low: dbar.low,
-                            close: dbar.close,
-                            tick: tick_size_of(self.rules, &d.ts_code),
-                        },
-                        cfg,
-                        &mut self.ctr.liq_trig,
-                    )?
-                    && let Some(ltr) = liq_now(
-                        &mut *self.pf,
-                        &d.ts_code,
-                        fill,
-                        t,
-                        cfg,
-                        &mut self.ctr.liq_stats,
-                    )?
-                {
-                    self.blocked.insert(d.ts_code.clone());
-                    // ③c 成交后复查强平：由**刚执行的那条决策**的成交引发 → 带上它
-                    self.trades.push(liq_trade(
-                        self.pf,
-                        self.legs,
-                        self.legs_enabled,
-                        &ltr,
-                        &dbar.date,
-                        &dbar.time,
-                        &d.time,
-                    )?);
-                    self.ctr.liq_count += 1;
-                }
-            }
+            Ok(Some(tr)) => self.apply_fill(d, dbar, cfg, tr, t, recheck)?,
             // 🔴 **内部一致性错误是硬错误，不是"策略被拒单"**（DEF-20261108-03）：
             //    腿账本与净持仓对不上 ⇒ 后面所有"只减这条腿"的分母都不可信，
             //    整跑必须停（吞进 rejects 会让产物看起来正常、结果全错）。
@@ -3562,6 +3751,195 @@ impl BarExec<'_> {
                 side: d.action.clone(),
                 reason,
             }),
+        }
+        Ok(())
+    }
+
+    /// **成交落地**（账本已改过）：价位账本 / 各类计数 / 滑点暴露 / 流水 / 成交后复查强平。
+    fn apply_fill(
+        &mut self,
+        d: &Decision,
+        dbar: &Bar,
+        cfg: &CryptoCfg,
+        tr: CryptoTrade,
+        t: &str,
+        recheck: bool,
+    ) -> Result<(), String> {
+        // 🔴 **价位账本**（B5）：开/加仓按决策的 `stop_px`/`tp_px` 挂上，平/减/强平摘掉。
+        //    `--bar-path off` 时入口已拒掉"带价位列"的决策 ⇒ 这里恒 no-op
+        //    （`d.stop_px` 为 None ⇒ `note` 什么都不做）。
+        self.levels.note(&d.ts_code, &tr.action, d.stop_px, d.tp_px);
+        if d.weight.is_some()
+            && cfg.weight_rebalance
+            && tr.action != "open"
+            && tr.action != "increase"
+        {
+            // 目标权重**减仓**支产生的成交（`reduce`/`close`）—— 产物可见
+            self.ctr.rebalance_reduce_n += 1;
+        }
+        // 🔴 **兑现率的分子**（DEF-20261023-03 兜底观测）：这条 weight 决策真的开/加了仓
+        // ⇒ 把它成交的名义额累加进去。`reduce`/`close` 不计（那是减仓，不是"兑现目标"）。
+        if d.weight.is_some() && (tr.action == "open" || tr.action == "increase") {
+            self.ctr.exposure.note_fill(tr.size * tr.price);
+        }
+        // 目标组合模式的两个方向计数（DEF-20261023-03 主体）：判据要回答
+        // "账本真的被调向目标了吗" —— 补了多少笔、减了多少笔都是证据。
+        if cfg.target_portfolio && d.weight.is_some() {
+            match tr.action.as_str() {
+                "open" | "increase" => self.ctr.target_increase_n += 1,
+                "reduce" | "close" => self.ctr.target_reduce_n += 1,
+                _ => {}
+            }
+        }
+        // **未建模滑点暴露度**（老板 2026-10-24）：只在"平/减仓成交"上统计
+        // （开/加仓的滑点不是这条口径的产物；强平单另有 `--liq-trigger` 口径）。
+        // `at_open` = 该 run 的成交价确实取开盘价（`next_open`）—— 只有这种成交
+        // 会被"开盘单 vs 强平"的次序影响。
+        if tr.action == "close" || tr.action == "reduce" {
+            let op = dbar.exec_open();
+            let amp = if op.is_finite() && op > 0.0 {
+                (dbar.high - dbar.low) / op
+            } else {
+                0.0
+            };
+            self.ctr
+                .fill_slip
+                .record_close(amp, matches!(cfg.fill_mode, FillMode::NextOpen));
+        }
+        self.trades.push(tr);
+        // ③b 成交后**立即复查强平**（对齐参考实现 `after_rebalance_bar`）：
+        // 开仓当根就出现不利插针时，只在成交前检查会漏掉 —— 那正是
+        // 高杠杆最容易被扫的形态（用例 `liquidation_fires_..._within_a_bar`）。
+        if recheck
+            && cfg.liquidation_enabled
+            && self.pf.positions.contains_key(&d.ts_code)
+            && let Some(fill) = decide_liquidation(
+                &*self.pf,
+                &LiqBarObs {
+                    code: &d.ts_code,
+                    high: dbar.high,
+                    low: dbar.low,
+                    close: dbar.close,
+                    tick: tick_size_of(self.rules, &d.ts_code),
+                },
+                cfg,
+                &mut self.ctr.liq_trig,
+            )?
+            && let Some(ltr) = liq_now(
+                &mut *self.pf,
+                &d.ts_code,
+                fill,
+                t,
+                cfg,
+                &mut self.ctr.liq_stats,
+            )?
+        {
+            self.blocked.insert(d.ts_code.clone());
+            // ③c 成交后复查强平：由**刚执行的那条决策**的成交引发 → 带上它
+            self.trades.push(liq_trade(
+                self.pf,
+                self.legs,
+                self.legs_enabled,
+                &ltr,
+                &dbar.date,
+                &dbar.time,
+                &d.time,
+            )?);
+            self.ctr.liq_count += 1;
+        }
+        Ok(())
+    }
+
+    /// **下单**（契约 v10）：用激活根的 `open/high/low` 判"这条限价/条件单怎么成交"。
+    ///
+    /// | 判定结果 | 处理 |
+    /// |:--|:--|
+    /// | `Filled{px,class}` | 当场成交（账本按 `class` 记 maker/taker 口径） |
+    /// | `Working(state)` | 进挂单簿，后续每根 bar 由 [`Self::resting_step`] 复查 |
+    /// | `Cancelled(reason)` | 撤单计数（GTX 会成交 / IOC·FOK 未立即成交） |
+    ///
+    /// 🔴 **`Close` 模式把 `close` 同时当参考价与高低点**：决策就产生在这根 bar 的收盘上，
+    ///    用 `high/low` 会把"本根之内更优的价"算成可得，而那个价可能出现在决策**之前**
+    ///    ⇒ 前视。`NextOpen`（默认）没有这个问题：成交 bar 严格晚于决策 bar。
+    fn submit_order(
+        &mut self,
+        d: &Decision,
+        dbar: &Bar,
+        spec: OrderSpec,
+        t: &str,
+        recheck: bool,
+        di: usize,
+    ) -> Result<(), String> {
+        let cfg = self.cfg;
+        let is_buy = d.action == "buy";
+        let (o, h, l) = match cfg.fill_mode {
+            FillMode::Close | FillMode::NextClose => {
+                (dbar.exec_close(), dbar.exec_close(), dbar.exec_close())
+            }
+            FillMode::NextOpen => (dbar.exec_open(), dbar.exec_high(), dbar.exec_low()),
+        };
+        match match_activation(&spec, is_buy, o, h, l) {
+            Match::Filled { px, class } => {
+                self.fill_at(d, dbar, cfg, t, recheck, Some(FillPx { px, class }))
+            }
+            Match::Working(state) => {
+                self.resting.place(
+                    &d.ts_code,
+                    RestingOrder {
+                        di,
+                        spec,
+                        state,
+                        is_buy,
+                        armed_t: t.to_string(),
+                    },
+                );
+                Ok(())
+            }
+            Match::Cancelled(reason) => {
+                self.resting.note_cancel(reason.code());
+                Ok(())
+            }
+        }
+    }
+
+    /// **挂单续成交**（③e，契约 v10）：该标的每根 bar 复查簿上未成交的单。
+    ///
+    /// 为什么放在 ③d（价位腿）之后：同一根 bar 内，先按「开盘 → 高 → 低 → 收盘」判价位腿，
+    /// 再判挂单 —— 挂单成交价恒为自己的限价（`match_working` 的口径），两条腿互不影响。
+    fn resting_step(&mut self, code: &str, bar: &Bar, t: &str) -> Result<(), String> {
+        let cfg = self.cfg;
+        // 共享引用先拷出来：`d` 与 `self` 的借用解耦，下面才能既持有它又改 `self.pf` 等
+        let decisions = self.decisions;
+        let mut list = self.resting.take(code);
+        if list.is_empty() {
+            return Ok(());
+        }
+        for ro in list.drain(..) {
+            // 入簿那根 bar 已判过（`match_activation`），同一根再判会**重复成交**
+            if ro.armed_t == t {
+                self.resting.put_back(code, ro);
+                continue;
+            }
+            let d = &decisions[ro.di];
+            match match_working(
+                &ro.spec,
+                ro.state,
+                ro.is_buy,
+                bar.exec_open(),
+                bar.exec_high(),
+                bar.exec_low(),
+            ) {
+                Match::Filled { px, class } => {
+                    self.resting.filled_n += 1;
+                    self.fill_at(d, bar, cfg, t, true, Some(FillPx { px, class }))?;
+                }
+                Match::Working(state) => {
+                    let mut ro = ro;
+                    ro.state = state;
+                    self.resting.put_back(code, ro);
+                }
+                Match::Cancelled(reason) => self.resting.note_cancel(reason.code()),
+            }
         }
         Ok(())
     }
@@ -4279,6 +4657,10 @@ fn apply_leg_trade(
 }
 
 /// 单条决策的执行（目标方向协议）
+///
+/// `fill = Some(..)` 表示成交价与费率类由**订单模型**给出（契约 v10：限价单/条件单/挂单成交）；
+/// `None` = 市价单缺省路径（成交价按 `fill_mode` 取 `exec_open`/`exec_close`，
+/// 费率走账本原口径）—— 与引入契约 v10 之前**逐位相同**。
 #[allow(clippy::too_many_arguments)]
 fn execute(
     pf: &mut PfCrypto,
@@ -4288,6 +4670,7 @@ fn execute(
     marks: &mut BTreeMap<String, f64>,
     rules: &mut RulesCtx,
     legs: &mut LegBook,
+    fill: Option<FillPx>,
 ) -> Result<Option<CryptoTrade>, String> {
     let code = d.ts_code.as_str();
     // 撮合视图价（`exec_*` = 有 raw 列用 raw，否则回退信号价）—— 加密无复权，
@@ -4298,9 +4681,17 @@ fn execute(
     // 信号语义），决策时刻也标在该 bar 上 ⇒ **拿收盘信息去成交开盘价 = 一根 bar 的前视**。
     // 对照 A 股 `engine.rs:342`：`FillMode::Close => bar.exec_close()`。
     // 实测影响（同策略 2 年）：缺省 close 下 +2749%（夏普 6.83），改 next_open 后 −38%（−0.80）。
-    let price = match cfg.fill_mode {
-        FillMode::Close | FillMode::NextClose => bar.exec_close(),
-        FillMode::NextOpen => bar.exec_open(),
+    //
+    // 契约 v10：订单模型给了显式成交价时**以它为准**（并带上费率类），否则走 `fill_mode`。
+    let (price, class) = match fill {
+        Some(f) => (f.px, f.class),
+        None => (
+            match cfg.fill_mode {
+                FillMode::Close | FillMode::NextClose => bar.exec_close(),
+                FillMode::NextOpen => bar.exec_open(),
+            },
+            FillClass::Taker, // 市价单 = 吃单（与旧口径一致：吃滑点 + taker 费率）
+        ),
     };
     marks.insert(code.to_string(), bar.close);
     let want_long = d.action == "buy";
@@ -4405,7 +4796,23 @@ fn execute(
                 if qty >= p.size { None } else { Some(qty) }
             }
         };
-        let tr = pf.close(code, price, part, &bar.time)?;
+        // 契约 v10：订单模型给了显式成交（限价/条件单/挂单）⇒ 按**那一笔的费率类**平仓
+        //（`Taker` = 吃滑点 + taker 费率；`Maker` = 不吃滑点 + maker 费率）；
+        // 市价单（`fill=None`）仍走账本全局 `exit_fill` ⇒ 旧行为逐位不变。
+        let tr = match fill {
+            None => pf.close(code, price, part, &bar.time)?,
+            Some(f) => pf.close_with(
+                code,
+                price,
+                part,
+                &bar.time,
+                if f.class.is_taker() {
+                    sim_core::crypto::ExitFill::Taker
+                } else {
+                    sim_core::crypto::ExitFill::MakerNoSlip
+                },
+            )?,
+        };
         // 成交落腿账本 + **立即对净持仓对账**（不一致 ⇒ 内部错误上抛，不静默）
         apply_leg_trade(pf, legs, &tr, leg)?;
         return Ok(Some(trade_from_value(
@@ -4514,6 +4921,7 @@ fn execute(
                 true,
                 legs,
                 d.leg.as_deref(),
+                class,
             );
         }
         (None, None, None) => {
@@ -4538,6 +4946,7 @@ fn execute(
                 true,
                 legs,
                 d.leg.as_deref(),
+                class,
             );
         }
     };
@@ -4561,7 +4970,7 @@ fn execute(
         // 账户级闸（P3）：单笔路径也要过（否则直接给数量的单绕过总敞口/保证金上限）
         let notional2 = n2 * px2;
         check_book_caps(pf, marks, cfg, notional2, notional2 / lev)?;
-        let tr = pf.open(code, direction, px2, n2, &bar.time, Some(lev))?;
+        let tr = pf.open_at(code, direction, px2, n2, &bar.time, Some(lev), class)?;
         // 契约 v8：开/加仓也要落腿账本（否则"这条腿现在有多少"永远算不出来）
         apply_leg_trade(pf, legs, &tr, d.leg.as_deref())?;
         return Ok(Some(trade_from_value(
@@ -4590,6 +4999,7 @@ fn execute(
             false,
             legs,
             d.leg.as_deref(),
+            class,
         );
     }
     // 保证金 → 数量：size = margin × leverage / **成交价**
@@ -4601,7 +5011,14 @@ fn execute(
     //   · 空头开仓滑点压价 ⇒ 实收保证金 < 预算 ⇒ `frac=1.0` 时**成交**。
     // 实测（Lane 1）：同一 `frac=1.0` 多单被拒、空单成交 —— 一个"满仓"参数在
     // 两个方向上表现不同，且没有任何提示。用成交价反解后两向对称、保证金恰等于预算。
-    let fill_ref = rules::apply_slippage(price, direction, cfg.slippage);
+    //
+    // 契约 v10：`class == Maker`（限价被动成交/挂单成交）时**不吃滑点** ⇒ 反解必须用 `price`，
+    // 否则预算与账本实收不一致（同上一条的坑，只是触发条件从"方向"变成"费率类"）。
+    let fill_ref = if class.is_taker() {
+        rules::apply_slippage(price, direction, cfg.slippage)
+    } else {
+        price
+    };
     let size = if fill_ref > 0.0 {
         margin_budget * lev / fill_ref
     } else {
@@ -4619,7 +5036,7 @@ fn execute(
         let (size2, px2) = apply_order_rules(code, direction, lev, size, price, rules)?;
         let notional2 = size2 * px2;
         check_book_caps(pf, marks, cfg, notional2, notional2 / lev)?;
-        pf.open(code, direction, px2, size2, &bar.time, Some(lev))?
+        pf.open_at(code, direction, px2, size2, &bar.time, Some(lev), class)?
     };
     apply_leg_trade(pf, legs, &tr, d.leg.as_deref())?;
     Ok(Some(trade_from_value(
@@ -4745,6 +5162,7 @@ fn open_by_weight(
     force_target: bool,
     legs: &mut LegBook,
     leg: Option<&str>,
+    class: FillClass,
 ) -> Result<Option<CryptoTrade>, String> {
     // `force_target = true`（frac 路径）：`w` 是**等效权重** `frac × 杠杆`，**允许 > 1**
     // （每仓名义 > 权益正是杠杆的定义）；weight 路径仍只许 [0,1]。
@@ -4777,7 +5195,12 @@ fn open_by_weight(
     if delta > 0.0 {
         // 名义额 → 数量：必须用**滑点后**成交价反解（与 frac 分支同源口径 —— 见 `execute`
         // 里"保证金 → 数量"的注释：用未滑点价会让名义额与账本实收不同源）。
-        let fill_ref = rules::apply_slippage(price, direction, cfg.slippage);
+        // 契约 v10：`class == Maker`（限价被动成交）时账本不吃滑点 ⇒ 反解也用 `price`。
+        let fill_ref = if class.is_taker() {
+            rules::apply_slippage(price, direction, cfg.slippage)
+        } else {
+            price
+        };
         let size = if fill_ref > 0.0 {
             rules::round_size(delta / fill_ref)
         } else {
@@ -4793,7 +5216,7 @@ fn open_by_weight(
         // 账户级闸（P3）：组合总敞口 / 保证金占用（与实盘 `max_gross_ratio` 同轴）
         let notional2 = size2 * fill_ref;
         check_book_caps(pf, marks, cfg, notional2, notional2 / lev)?;
-        let tr = pf.open(code, direction, px2, size2, &bar.time, Some(lev))?;
+        let tr = pf.open_at(code, direction, px2, size2, &bar.time, Some(lev), class)?;
         // P0-3 回显：**实际**名义 / 保证金 / 等效杠杆（口径 = 账本同款：滑点后价 × 量）
         let notional = size2 * fill_ref;
         rules
@@ -4844,7 +5267,23 @@ fn open_by_weight(
     //    的平仓决策（`execute` 的反向分支）。
     let _ = leg; // 归属声明在本分支不改变执行（记账由 apply_leg_trade(declared=None) 摊）
     let part = if qty >= p.size { None } else { Some(qty) };
-    let tr = pf.close(code, price, part, &bar.time)?;
+    // 契约 v10：减仓也按本次成交的费率类记（Maker ⇒ 不吃滑点 + maker 费率）
+    let tr = match class {
+        FillClass::Taker => pf.close_with(
+            code,
+            price,
+            part,
+            &bar.time,
+            sim_core::crypto::ExitFill::Taker,
+        )?,
+        FillClass::Maker => pf.close_with(
+            code,
+            price,
+            part,
+            &bar.time,
+            sim_core::crypto::ExitFill::MakerNoSlip,
+        )?,
+    };
     apply_leg_trade(pf, legs, &tr, None)?;
     Ok(Some(trade_from_value(
         &tr,
@@ -5074,9 +5513,12 @@ mod tests {
         let e = run(&store, &cfg()).expect_err("契约外列必须拒跑");
         assert!(e.starts_with("bad_args:"), "{e}");
         assert!(e.contains("stop_loss"), "文案必须点名该列：{e}");
+        // 契约 v10（2026-11-25）改了文案：止损的正确写法从"manage()/信号 SQL"
+        // 变成**契约价位列 `stop_px`/`tp_px`**（加密域，需 `--bar-path` 开启腿账本）；
+        // 判据仍然要求"文案必须告诉调用侧止损该写在哪"，只是落点改名。
         assert!(
-            e.contains("manage") || e.contains("信号 SQL"),
-            "文案必须告诉调用侧止损该写在哪：{e}"
+            e.contains("stop_px") && e.contains("order_type"),
+            "文案必须告诉调用侧止损该写在哪（契约价位列/订单列）：{e}"
         );
 
         // ② 契约列（`weight`）⇒ 照常成交
@@ -9990,5 +10432,356 @@ mod tests {
             s.rejects
         );
         assert_eq!(s.margin_short_n, 0);
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // 契约 v10（2026-11-25）：**订单类型与成交价建模**（限价单 / 条件单）
+    // ══════════════════════════════════════════════════════════════════════════
+    //
+    // 每条用例都对应 `.agents\docs\策略层契约.md` §13 的一条判据；
+    // 语义正本 = `sim_core::order`（币安 USDⓈ-M 口径，链接在模块文档里）。
+
+    /// 稀疏事件序列：`(time, open, high, low, close)` ⇒ 单标的 bar 行。
+    fn ohlc(rows: &[(&str, f64, f64, f64, f64)]) -> Vec<String> {
+        rows.iter()
+            .map(|(t, o, h, l, c)| format!("'BTCUSDT','{t}',{o},{h},{l},{c},0,0"))
+            .collect()
+    }
+
+    const ORDER_COLS: &str =
+        "ts_code, time, action, qty, reduce_only, order_type, limit_px, trigger_px, tif";
+
+    /// **判据①（零回归）：订单四列全 NULL ⇒ 与"根本没有这四列"逐位相同。**
+    ///
+    /// 这是所有其它用例的前提：历史 decisions（4210 份）没有这四列，跑出来的成交价/费用/
+    /// 权益必须一位不差。**能变红**：把 `parse_order_specs` 的"四列全空 ⇒ None"删掉、
+    /// 或让 `execute(fill=None)` 走 maker 费率 ⇒ 下面的费用/价格断言当场红。
+    #[test]
+    fn order_columns_absent_keeps_behavior_identical() {
+        let b = ohlc(&[
+            ("2026-10-01 00:00:00", 100.0, 101.0, 99.0, 100.5),
+            ("2026-10-01 00:01:00", 100.5, 102.0, 100.0, 101.5),
+            ("2026-10-01 00:02:00", 101.5, 103.0, 101.0, 102.5),
+        ]);
+        let bars: Vec<&str> = b.iter().map(String::as_str).collect();
+        let (p_old, q_old) = fixture_dec_cols(
+            &bars,
+            "ts_code, time, action, qty",
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',1.0"],
+        );
+        let (p_new, q_new) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,NULL,NULL,NULL,NULL"],
+        );
+        let s_old = run(&Store::open_ex(&p_old, &q_old, None).expect("open"), &cfg()).expect("run");
+        let s_new = run(&Store::open_ex(&p_new, &q_new, None).expect("open"), &cfg()).expect("run");
+
+        assert_eq!(s_old.trades.len(), 1);
+        assert_eq!(s_new.trades.len(), 1);
+        // 逐位比较：成交价 / 数量 / 费用 / 权益曲线（f64 用 ==：要求一位不差）
+        assert_eq!(
+            s_old.trades[0].price, s_new.trades[0].price,
+            "成交价逐位不变"
+        );
+        assert_eq!(s_old.trades[0].size, s_new.trades[0].size);
+        assert_eq!(s_old.trades[0].fee, s_new.trades[0].fee, "费用逐位不变");
+        assert_eq!(s_old.fees_total, s_new.fees_total);
+        assert_eq!(s_old.equity, s_new.equity, "权益曲线逐位不变");
+        // 订单回执全 0（结构存在、数值不影响读数）
+        assert_eq!(s_new.orders.placed_n, 0);
+        assert_eq!(s_new.orders.filled_n, 0);
+        assert_eq!(s_new.orders.cancelled_n, 0);
+        assert!(s_new.orders.leftover.is_empty());
+    }
+
+    /// **判据②：显式 `order_type='MARKET'` 与"四列全空"同解。**
+    ///
+    /// 币安市价单是**真实存在的**类型（不是"没填"），策略可能显式写 MARKET；
+    /// 它必须与历史缺省路径同价同费（吃滑点 + taker）。
+    #[test]
+    fn explicit_market_type_matches_absent_columns() {
+        let b = ohlc(&[
+            ("2026-10-01 00:00:00", 100.0, 101.0, 99.0, 100.5),
+            ("2026-10-01 00:01:00", 100.5, 102.0, 100.0, 101.5),
+        ]);
+        let bars: Vec<&str> = b.iter().map(String::as_str).collect();
+        let (p1, q1) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,NULL,NULL,NULL,NULL"],
+        );
+        let (p2, q2) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,'MARKET',NULL,NULL,NULL"],
+        );
+        let mut c = cfg();
+        c.slippage = 0.001; // 让"吃不吃滑点"可观测
+        let a = run(&Store::open_ex(&p1, &q1, None).expect("open"), &c).expect("run");
+        let b2 = run(&Store::open_ex(&p2, &q2, None).expect("open"), &c).expect("run");
+        assert_eq!(a.trades[0].price, b2.trades[0].price, "MARKET 与缺省同价");
+        assert_eq!(a.trades[0].fee, b2.trades[0].fee, "MARKET 与缺省同费");
+    }
+
+    /// **判据③：限价单 —— 当根可成交 ⇒ 吃单价（reference）taker；簿内触及 ⇒ 自己的限价 maker。**
+    ///
+    /// bar 序列（决策在 t0，缺省 `next_open` ⇒ 成交 bar = t1）：
+    /// * t1 `o=100 h=101 l=99`：买限价 **99.5** ⇒ 参考价 100 > 99.5（吃不到），但 `low=99 ≤ 99.5`
+    ///   ⇒ 簿内触及 ⇒ **@99.5 maker**。
+    /// * 同一根 bar 买限价 **101** ⇒ 参考价 100 ≤ 101 ⇒ 立即成交 **@100 taker**（吃单）。
+    #[test]
+    fn limit_fills_at_limit_as_maker_when_price_comes_to_it() {
+        let b = ohlc(&[
+            ("2026-10-01 00:00:00", 100.0, 100.0, 100.0, 100.0),
+            ("2026-10-01 00:01:00", 100.0, 101.0, 99.0, 100.0),
+        ]);
+        let bars: Vec<&str> = b.iter().map(String::as_str).collect();
+        let (p, q) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,'LIMIT',99.5,NULL,NULL"],
+        );
+        let mut c = cfg();
+        c.slippage = 0.01; // maker 不该吃滑点：价格必须恰好 99.5
+        let s = run(&Store::open_ex(&p, &q, None).expect("open"), &c).expect("run");
+        assert!(s.rejects.is_empty(), "不该拒单：{:?}", s.rejects);
+        assert_eq!(s.trades.len(), 1);
+        assert_eq!(
+            s.trades[0].price, 99.5,
+            "簿内触及 ⇒ 成交价 = 自己的限价（不吃滑点）"
+        );
+        // maker 费率 0.0002 × 99.5 × 1.0；taker 会是 0.0005
+        assert!(
+            (s.trades[0].fee - 99.5 * 0.0002).abs() < 1e-9,
+            "maker 费率（实测 {}）",
+            s.trades[0].fee
+        );
+        assert_eq!(s.orders.placed_n, 0, "当根就成交的单不进簿");
+    }
+
+    /// **判据④：市价可成交的限价单 = 吃单（@参考价 taker），不是 maker。**
+    ///
+    /// 币安语义：限价单价格优于盘口时**立刻按市价撮合**（吃单），只有挂进簿里等
+    /// 才享受 maker 费率。这条防止"限价单一律 maker"的常见误建模。
+    #[test]
+    fn marketable_limit_crosses_as_taker_at_reference_price() {
+        let b = ohlc(&[
+            ("2026-10-01 00:00:00", 100.0, 100.0, 100.0, 100.0),
+            ("2026-10-01 00:01:00", 100.0, 101.0, 99.0, 100.0),
+        ]);
+        let bars: Vec<&str> = b.iter().map(String::as_str).collect();
+        let (p, q) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,'LIMIT',101.0,NULL,NULL"],
+        );
+        let s = run(&Store::open_ex(&p, &q, None).expect("open"), &cfg()).expect("run");
+        assert_eq!(s.trades.len(), 1);
+        assert_eq!(
+            s.trades[0].price, 100.0,
+            "可成交 ⇒ 参考价（开盘）成交，不是限价 101"
+        );
+        assert!(
+            (s.trades[0].fee - 100.0 * 0.0005).abs() < 1e-9,
+            "吃单 ⇒ taker 费率（实测 {}）",
+            s.trades[0].fee
+        );
+    }
+
+    /// **判据⑤：条件单 STOP_MARKET —— 触发后按"更差者"成交（跳空感知），taker 费率。**
+    ///
+    /// 平掉已有 1 个多仓：`STOP_MARKET` 触发价 95、方向 sell。
+    /// 成交 bar `o=90 h=92 l=89` ⇒ 触发（`low=89 ≤ 95`）且**跳空低开** ⇒ 成交价 = `min(90, 95) = 90`
+    /// （= 开盘价，比触发价更差）。**能变红**：把 `trigger_market_px` 改成恒定返回触发价 ⇒ 这里变 95。
+    #[test]
+    fn stop_market_trigger_fills_at_worse_of_open_and_trigger() {
+        let b = ohlc(&[
+            ("2026-10-01 00:00:00", 100.0, 100.0, 100.0, 100.0),
+            ("2026-10-01 00:01:00", 100.0, 100.0, 100.0, 100.0),
+            ("2026-10-01 00:02:00", 90.0, 92.0, 89.0, 91.0),
+        ]);
+        let bars: Vec<&str> = b.iter().map(String::as_str).collect();
+        let (p, q) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &[
+                // t0 买入 1 个（成交在 t1 开盘 100）
+                "'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,NULL,NULL,NULL,NULL",
+                // t1 挂止损市价单（成交 bar = t2）：触发 95
+                "'BTCUSDT','2026-10-01 00:01:00','sell',1.0,true,'STOP_MARKET',NULL,95.0,NULL",
+            ],
+        );
+        let s = run(&Store::open_ex(&p, &q, None).expect("open"), &cfg()).expect("run");
+        assert!(s.rejects.is_empty(), "不该拒单：{:?}", s.rejects);
+        assert_eq!(s.trades.len(), 2, "开仓 + 止损平仓：{:?}", s.trades);
+        let exit = &s.trades[1];
+        assert_eq!(exit.action, "close");
+        assert_eq!(
+            exit.price, 90.0,
+            "跳空低开 90 < 触发 95 ⇒ 按开盘价成交（比触发价更差；恒定用触发价会得 95）"
+        );
+        assert!(
+            (exit.fee - 90.0 * 0.0005).abs() < 1e-9,
+            "条件单触发后是市价成交 ⇒ taker（实测 {}）",
+            exit.fee
+        );
+        assert_eq!(s.open_positions, 0);
+    }
+
+    /// **判据⑥：限价单当根不成交 ⇒ 进簿；后续 bar 触及 ⇒ 仍按**自己的限价**成交（跨 bar 续挂）。**
+    ///
+    /// 这条是"挂单"的核心：t1 挂单没成（`low=99 > 98`），t2 才触及（`low=96.5 ≤ 98`）。
+    /// **能变红**：删掉 ③e（`resting_step`）⇒ 永远不成交，trades 只剩 0 笔。
+    #[test]
+    fn resting_limit_fills_on_later_bar_at_own_limit() {
+        let b = ohlc(&[
+            ("2026-10-01 00:00:00", 100.0, 100.0, 100.0, 100.0),
+            ("2026-10-01 00:01:00", 100.0, 101.0, 99.0, 100.0), // 限价 98 够不到 ⇒ 挂单
+            ("2026-10-01 00:02:00", 97.0, 98.5, 96.5, 97.5),    // low 96.5 ≤ 98 ⇒ 成交
+        ]);
+        let bars: Vec<&str> = b.iter().map(String::as_str).collect();
+        let (p, q) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,'LIMIT',98.0,NULL,NULL"],
+        );
+        let mut c = cfg();
+        c.slippage = 0.01;
+        let s = run(&Store::open_ex(&p, &q, None).expect("open"), &c).expect("run");
+        assert_eq!(s.orders.placed_n, 1, "当根没成交 ⇒ 进簿一次");
+        assert_eq!(s.orders.filled_n, 1, "后续 bar 成交一次");
+        assert_eq!(s.trades.len(), 1, "{:?}", s.trades);
+        assert_eq!(s.trades[0].price, 98.0, "跨 bar 成交仍按自己的限价");
+        assert_eq!(
+            s.trades[0].time, "2026-10-01 00:02:00",
+            "成交在触及的那根 bar"
+        );
+        assert!(s.orders.leftover.is_empty(), "已成的不该留在簿上");
+    }
+
+    /// **判据⑦：IOC 未立即成交 ⇒ 撤单（不挂单）；GTX 会成交 ⇒ 撤单（post-only）。**
+    ///
+    /// 两条都在同一根 bar 上判，都不产生成交 —— 但必须**可见**（撤单计数 + 原因）。
+    /// **能变红**：把 `tif` 一律当 GTC ⇒ 两条都变成"挂单"，`cancelled_n` 归 0。
+    #[test]
+    fn ioc_and_gtx_are_cancelled_visibly() {
+        let b = ohlc(&[
+            ("2026-10-01 00:00:00", 100.0, 100.0, 100.0, 100.0),
+            ("2026-10-01 00:01:00", 100.0, 101.0, 99.0, 100.0),
+        ]);
+        let bars: Vec<&str> = b.iter().map(String::as_str).collect();
+        // IOC：限价 98 在 t1 够不到（low=99）⇒ 立即撤
+        let (p1, q1) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,'LIMIT',98.0,NULL,'IOC'"],
+        );
+        let s1 = run(&Store::open_ex(&p1, &q1, None).expect("open"), &cfg()).expect("run");
+        assert!(s1.trades.is_empty(), "IOC 不成交：{:?}", s1.trades);
+        assert_eq!(s1.orders.cancelled_n, 1);
+        assert_eq!(
+            s1.orders.cancel_by_reason.get("not_immediately_filled"),
+            Some(&1),
+            "撤单原因：{:?}",
+            s1.orders.cancel_by_reason
+        );
+        assert_eq!(s1.orders.placed_n, 0, "IOC 不挂单");
+
+        // GTX：限价 101 在 t1 会成交（open 100 ≤ 101）⇒ post-only 撤单
+        let (p2, q2) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,'LIMIT',101.0,NULL,'GTX'"],
+        );
+        let s2 = run(&Store::open_ex(&p2, &q2, None).expect("open"), &cfg()).expect("run");
+        assert!(s2.trades.is_empty(), "GTX 不许吃单：{:?}", s2.trades);
+        assert_eq!(
+            s2.orders.cancel_by_reason.get("would_cross_post_only"),
+            Some(&1),
+            "撤单原因：{:?}",
+            s2.orders.cancel_by_reason
+        );
+    }
+
+    /// **判据⑧：条件单未触发 ⇒ 挂着等（不是撤单、不是死掉）；后续 bar 触发 ⇒ 成交。**
+    ///
+    /// ⚠️ **语义细节（实测得来，别按直觉写用例）**：引擎把"下单"看作发生在**成交 bar**
+    /// （`next_open` ⇒ 决策次一根）的**开盘**，激活判定用的是那根 bar 自身的 `o/h/l`
+    /// —— 与 `execute` 用 `dbar` 而非决策 bar 同源（不许用决策时刻之后的行情去回溯）。
+    /// ⇒ 要让"等待"可观测，必须让**成交 bar 不触发、再后一根才触发**。
+    ///
+    /// bar 序列（决策都在 t0/t1，`next_open` ⇒ 卖单成交 bar = t2）：
+    /// * t2 `o=98 h=99 l=96`：触发价 95 ⇒ `low 96 > 95` **未触发** ⇒ 挂单等待（placed_n=1）
+    /// * t3 `o=96 h=97 l=94`：`low 94 ≤ 95` ⇒ 触发 ⇒ `min(open 96, trigger 95) = 95` 成交
+    #[test]
+    fn conditional_waits_for_trigger_then_fires() {
+        let b = ohlc(&[
+            ("2026-10-01 00:00:00", 100.0, 100.0, 100.0, 100.0),
+            ("2026-10-01 00:01:00", 100.0, 100.0, 100.0, 100.0),
+            ("2026-10-01 00:02:00", 98.0, 99.0, 96.0, 97.0),
+            ("2026-10-01 00:03:00", 96.0, 97.0, 94.0, 95.0),
+        ]);
+        let bars: Vec<&str> = b.iter().map(String::as_str).collect();
+        let (p, q) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &[
+                "'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,NULL,NULL,NULL,NULL",
+                "'BTCUSDT','2026-10-01 00:01:00','sell',1.0,true,'STOP_MARKET',NULL,95.0,NULL",
+            ],
+        );
+        let s = run(&Store::open_ex(&p, &q, None).expect("open"), &cfg()).expect("run");
+        assert_eq!(s.orders.placed_n, 1, "成交 bar 未触发 ⇒ 挂单等待一次");
+        assert_eq!(s.orders.filled_n, 1, "后续 bar 触发成交");
+        assert_eq!(s.trades.len(), 2);
+        assert_eq!(s.trades[1].price, 95.0, "无跳空 ⇒ 触发价成交");
+        assert_eq!(
+            s.trades[1].time, "2026-10-01 00:03:00",
+            "成交在真正触发的那根 bar：{:?}",
+            s.trades[1]
+        );
+        assert!(s.orders.leftover.is_empty(), "已成的不该留在簿上");
+    }
+
+    /// **判据⑨（fail-closed）：只给 `limit_px` 不给 `order_type` ⇒ 整跑 `bad_args`。**
+    ///
+    /// 猜类型会让"看着是条件单、实际按限价成交"，静默改变成交价 —— 必须拒。
+    #[test]
+    fn price_columns_without_order_type_are_rejected_loudly() {
+        let b = ohlc(&[
+            ("2026-10-01 00:00:00", 100.0, 100.0, 100.0, 100.0),
+            ("2026-10-01 00:01:00", 100.0, 101.0, 99.0, 100.0),
+        ]);
+        let bars: Vec<&str> = b.iter().map(String::as_str).collect();
+        let (p, q) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,NULL,98.0,NULL,NULL"],
+        );
+        let store = Store::open_ex(&p, &q, None).expect("open");
+        let err = run(&store, &cfg()).expect_err("必须拒跑");
+        assert!(
+            err.contains("拒绝猜类型") && err.starts_with("bad_args:"),
+            "错误文案必须点名原因：{err}"
+        );
+    }
+
+    /// **判据⑩（fail-closed）：限价单缺 `limit_px` ⇒ 整跑 `bad_args`（不按市价兜底）。**
+    #[test]
+    fn limit_without_price_is_rejected_loudly() {
+        let b = ohlc(&[
+            ("2026-10-01 00:00:00", 100.0, 100.0, 100.0, 100.0),
+            ("2026-10-01 00:01:00", 100.0, 101.0, 99.0, 100.0),
+        ]);
+        let bars: Vec<&str> = b.iter().map(String::as_str).collect();
+        let (p, q) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &["'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,'LIMIT',NULL,NULL,NULL"],
+        );
+        let store = Store::open_ex(&p, &q, None).expect("open");
+        let err = run(&store, &cfg()).expect_err("必须拒跑");
+        assert!(err.contains("limit_px"), "要点名缺哪一列：{err}");
     }
 }

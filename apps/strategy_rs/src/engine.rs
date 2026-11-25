@@ -440,6 +440,13 @@ pub fn run(
                     // 由入口的消费矩阵（`input::DECISION_FIELD_SPECS`）负责拒单。
                     stop_px: None,
                     tp_px: None,
+                    // 契约 v10（2026-11-25）：订单类型/限价/触发价/tif 只在**加密**引擎消费；
+                    // A 股挂单里即便带也原样丢弃，由入口的消费矩阵
+                    // （`input::DECISION_FIELD_SPECS`）负责拒单。
+                    order_type: None,
+                    limit_px: None,
+                    trigger_px: None,
+                    tif: None,
                     // 成交回报要继续用**原始**决策时间（见 Decision::orig_time）
                     orig_time: v
                         .get("orig_time")
@@ -3948,9 +3955,11 @@ mod tests {
         let e = run(&store, None, &F).expect_err("契约外列必须拒跑");
         assert!(e.starts_with("bad_args:"), "{e}");
         assert!(e.contains("stop_loss"), "文案必须点名该列：{e}");
+        // 契约 v10（2026-11-25）改了文案：止损落点从"manage()/信号 SQL"变成
+        // **契约价位列 `stop_px`/`tp_px`**（加密域）与订单列；A 股引擎共用同一句文案。
         assert!(
-            e.contains("manage") || e.contains("信号 SQL"),
-            "文案必须告诉调用侧止损该写在哪：{e}"
+            e.contains("stop_px") && e.contains("order_type"),
+            "文案必须告诉调用侧止损该写在哪（契约价位列/订单列）：{e}"
         );
 
         // ② 契约列集合 ⇒ 照常成交（反向用例）

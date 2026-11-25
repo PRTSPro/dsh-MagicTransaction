@@ -57,6 +57,12 @@ DECISION_COLUMNS: tuple[str, ...] = (
     # （`tests\test_decision_cols.py` 的契约漂移钉子盯这里）；`SIGNAL_SQL_COLS` 也要同步，
     # 否则策略写了却被 runner 拦掉 = 换一种形态的"装饰列"。
     "stop_px", "tp_px",
+    # 契约 v10（2026-11-25 老板需求）：**订单类型与成交价建模**（仅加密引擎消费）。
+    # 缺列/全 NULL ⇒ 市价单（旧行为逐位不变）；带价格列却不带 `order_type` ⇒ 引擎 bad_args。
+    # 🔴 与 `scripts\v2\策略契约\契约校验.py::DECISION_COLUMNS` 这四项**必须同项**
+    # （`tests\test_decision_cols.py` 的漂移钉子盯这里）；`SIGNAL_SQL_COLS` 也要同步，
+    # 否则策略写了却被 runner 拦掉 = 换一种形态的"装饰列"。
+    "order_type", "limit_px", "trigger_px", "tif",
 )
 
 #: **信号 SQL 真正能生效的输出列**（`runner.run_to_parquet` 的透传清单 + 三个键列）。
@@ -65,6 +71,7 @@ SIGNAL_SQL_COLS: frozenset[str] = frozenset({
     "ts_code", "time", "signal",
     "qty", "prio", "frac", "weight", "leverage", "close_frac", "leg",
     "stop_px", "tp_px",
+    "order_type", "limit_px", "trigger_px", "tif",
 })
 
 #: 诊断列家族（策略自用的中间量；**不得**冒充风控字段 —— 同契约校验器的口径）

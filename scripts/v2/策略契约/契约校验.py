@@ -74,11 +74,17 @@ EDGE_DOMAINS = ("ashare", "etf")          # 买卖边沿域
 #     🔴 元组里**只许放字符串字面量**：Rust 侧
 #     `input::tests::decision_allowlist_matches_python_contract` 按逗号切分本元组逐项对拍，
 #     "不以逗号结尾的行内注释"会把紧随其后的元素一起吞掉（本次就踩过：`"leg"` 被吃掉）。
+#   ⚠️ 2026-11-25 追加第 17~20 列 `order_type` / `limit_px` / `trigger_px` / `tif`（契约 v10）：
+#     **订单类型与成交价建模**（限价单 / 条件单，对齐币安 USDⓈ-M 口径），只有加密引擎消费，
+#     且**由引擎真的改成交价与费率类**（maker/taker）—— 不是装饰列；缺列/NULL 全落回市价单，
+#     存量决策文件逐位不变（判据 `order_columns_absent_keeps_behavior_identical`）。
+#     带 `limit_px`/`trigger_px`/`tif` 却不带 `order_type` ⇒ 引擎 `bad_args`（拒绝猜类型）。
 DECISION_COLUMNS: tuple[str, ...] = (
     "ts_code", "time", "action", "qty", "prio", "frac", "weight", "leverage",
     "close_frac", "reduce_only", "note", "signal", "step",
     "leg",
     "stop_px", "tp_px",
+    "order_type", "limit_px", "trigger_px", "tif",
 )
 #: 诊断列家族（策略自用的中间量，引擎不读、也**不得**冒充风控字段）
 DIAG_COL_RE = re.compile(r"^c\d{3}_")
@@ -465,9 +471,18 @@ SELF_TEST_CASES: list[tuple[str, str, dict[str, Any], bool]] = [
 #: 🔴 负例里 `stop_loss` 那条**就是 DEF-20261026-20 的钉子**：它必须被点名判错；
 #:    把白名单改成"不过滤未知列"，这条会立刻从"失败"变"通过" ⇒ 自检红。
 DECISION_COL_CASES: list[tuple[str, tuple[str, ...], tuple[str, ...], bool]] = [
-    ("正例·契约全集（14 列，含 v8 `leg`）", DECISION_COLUMNS, (), True),
+    ("正例·契约全集（20 列，含 v8 `leg` / v9 价位 / v10 订单）", DECISION_COLUMNS, (), True),
     # 契约 v8（2026-11-08）：`leg` 必须**单独**也放行（不是"只有全列才放行"）
     ("正例·带 `leg` 的 4 列", ("action", "leg", "time", "ts_code"), (), True),
+    # 契约 v10（2026-11-25）：订单四列各自单独也要放行
+    ("正例·带 `order_type` 的 5 列",
+     ("action", "order_type", "qty", "time", "ts_code"), (), True),
+    ("正例·带 `tif` 的 5 列", ("action", "qty", "tif", "time", "ts_code"), (), True),
+    # 订单列**拼错**（`orderType` 驼峰 / `limit_price`）仍必红：白名单不猜别名
+    ("负例·`orderType` 驼峰写法（引擎只认蛇形契约列）",
+     ("action", "orderType", "qty", "time", "ts_code"), (), False),
+    ("负例·`limit_price`（真名是 `limit_px`）",
+     ("action", "limit_price", "order_type", "qty", "time", "ts_code"), (), False),
     ("正例·实测最常见组合（7 列）",
      ("action", "frac", "note", "prio", "qty", "time", "ts_code"), (), True),
     # 决定性负例：策略以为自己设了止损（crypto_boll_ub_4h.py 的 `{sl} AS stop_loss`）
