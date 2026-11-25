@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""研究工场域 · 资产体检（判据 F1~F9）—— 门禁「研究工场域」。
+"""研究工场域 · 资产体检（判据 F1~F10）—— 门禁「研究工场域」。
 
 治的病：`apps\\research_lab\\` 是**会长期复用的假说生产资产**，但它最容易坏的三处
 **都不会自己报错**：
@@ -50,6 +50,12 @@ REQUIRED = [
     # 原生栈（B 方向 2026-11-23；只增不减，旧栈保留作回退）
     "eval_core.py", "oos_gate.py", "native_verify.py",
     "native_driver.py", "native_parity.py", "_oracle.py",
+    # 2026-11-23/24 新增（只增不减）：频率自适应 + 常驻 serve 复用 + 进程内存硬闸
+    "freq_adapt.py", "serve_bridge.py", "mem_guard.py",
+    # 2026-11-24 新增：端点模型自动选择（免费优先，否则最低倍率）
+    "model_picker.py",
+    # 2026-11-25 新增：可交易池唯一真相（研究层与策略共用 universe）+ 窄循环转正
+    "universe.py", "narrow_loop.py",
 ]
 # F2：feedback 契约的 5 个必键（少一个，第 2 轮假设生成就 UndefinedError）
 CONTRACT_KEYS = [
@@ -279,6 +285,55 @@ def check_native_stack() -> tuple[bool, str]:
     return True, "原生栈 5 子命令 + OOS 四门 + key 对齐 + 文档同步 齐备"
 
 
+MEM_HARDGATE_MARKERS = {
+    # (文件名, 必备要素) —— 任一缺失即判红（防止有人删了闸却静默降级）
+    "mem_guard.py": ["JOB_OBJECT_LIMIT_PROCESS_MEMORY", "JOB_OBJECT_LIMIT_JOB_MEMORY",
+                     "def commit_snapshot", "def runtime_ok", "def self_test"],
+    "serve_bridge.py": ["JobGuard", ".attach(", "memkill", "MEM_PER_PROCESS_MB"],
+    "native_driver.py": ["_round_gate", "_commit_gate", "内存纪律"],
+}
+
+
+def check_mem_hardgate() -> tuple[bool, str]:
+    """F10：**进程内存硬闸**在位（2026-11-24 整机崩溃事故后加，判据变严）。
+
+    治的病 = 2026-11-24 11:16 那次：agent 自写脚本请求 **9.22 GiB** 宽表，把系统 commit
+    打满 99.9%（上限 87.87 GiB），dwm/sshd 全挂、只能按电源键。**旧 F8 拦不住** —— 它只查
+    「cli.py 里有 `_memory_gate` 这个字符串」，而真实事故里物理内存才 69.2% 就被放行了
+    （`内存守卫.py` 只看 `ullTotalPhys`，不看 commit/页文件）。
+
+    F10 查三件事，任一缺 ⇒ 红：
+      (a) `mem_guard.py` 在位且含 Job Object 两个 limit flag + commit 快照 + 运行时判据 + self_test；
+      (b) `serve_bridge.py` 真把 JobGuard 套上 serve、且 `memkill` 分支在（软闸止损失效即红）；
+      (c) `native_driver.py` 有 `_round_gate`/`_commit_gate` 与任务提示里的「内存纪律」段。
+
+    最后**真跑** `mem_guard.py --self-test`（子进程小规模验证：限 256 MB 申请 512 MB 必须
+    MemoryError）—— 只查字符串是假绿，必须看到它真能拦住。
+    """
+    bad = []
+    for fn, marks in MEM_HARDGATE_MARKERS.items():
+        p = APP / fn
+        if not p.exists():
+            bad.append(f"缺 {fn}")
+            continue
+        src = _t(p)
+        miss = [m for m in marks if m not in src]
+        if miss:
+            bad.append(f"{fn} 缺 {', '.join(miss)}")
+    if bad:
+        return False, "；".join(bad)
+    try:
+        r = subprocess.run([str(PY), str(APP / "mem_guard.py"), "--self-test"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=240)
+    except Exception as e:                              # noqa: BLE001
+        return False, f"mem_guard --self-test 跑不起来：{type(e).__name__}: {e}"
+    if r.returncode != 0:
+        tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-3:]
+        return False, f"mem_guard --self-test rc={r.returncode}：" + " / ".join(tail)
+    return True, "硬闸三件套齐（Job Object 进程/job 上限 + commit 软闸 + 轮前预检），self-test rc=0"
+
+
 CHECKS = [
     ("F1 资产文件齐备", check_files),
     ("F2 Runner 契约回归", check_runner),
@@ -289,6 +344,7 @@ CHECKS = [
     ("F7 成本基线落文档", check_cost_doc),
     ("F8 内存红线闸", check_memory_gate),
     ("F9 原生栈+OOS守门", check_native_stack),
+    ("F10 进程内存硬闸", check_mem_hardgate),
 ]
 
 
@@ -383,6 +439,19 @@ def main(argv=None) -> int:
         cases.append(("F9 变异（删 PY 常量⇒NameError）⇒ 应红", _probe(check_native_stack, m6) is False))
         cases.append(("F9 变异（删 argparse import⇒终验崩）⇒ 应红", _probe(check_native_stack, m7) is False))
         cases.append(("F9 变异（终验失败改回 fail-open）⇒ 应红", _probe(check_native_stack, m8) is False))
+
+        def m9(p):
+            # F10 变异：删掉整个硬闸模块（= 2026-11-24 事故防线不存在）⇒ 应红
+            (p / "mem_guard.py").unlink()
+
+        def m10(p):
+            # F10 变异：serve 不再套 Job Object 上限（删掉上限常量）⇒ 应红。
+            # 注意：只改阈值（4096→999999）不会红，因为子串还在 —— 用例必须真破坏被检属性。
+            f = p / "serve_bridge.py"
+            f.write_text(_t(f).replace("MEM_PER_PROCESS_MB", "NO_LIMIT_ANYMORE"), encoding="utf-8")
+
+        cases.append(("F10 变异（删硬闸模块）⇒ 应红", _probe(check_mem_hardgate, m9) is False))
+        cases.append(("F10 变异（serve 不套上限）⇒ 应红", _probe(check_mem_hardgate, m10) is False))
         allok = all(c[1] for c in cases)
         for nm, ok in cases:
             print(("✓ " if ok else "✗ ") + nm)

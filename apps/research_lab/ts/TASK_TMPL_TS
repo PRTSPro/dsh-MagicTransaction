@@ -28,3 +28,15 @@ panel: DataFrame，index=MultiIndex(instrument,datetime)，共 @@NCOLS@@ 列（@
 - 只写 `factor_r@@R@@.py`（临时探针用完清理），不碰其它文件、不联网、不 pip install、不改面板。
 - 目录里只有 dev_panel.parquet（dev 段）；**不要去找 OOS/全窗口面板——没有，也别问**。
 - 输出中文说明。
+
+## 🔴 内存纪律（硬要求，违反会拖垮整台机器）
+2026-11-24 有一次整机崩溃就是研究脚本申请了 **9.22 GiB** 的宽表、把系统「提交内存」打满
+99.9%（dwm/sshd 被杀、只能按电源键）。面板是**百万行级**，一列 float64 就几十 MB，务必：
+1. **单脚本提交内存必须 < 4096 MB**（外层已给 agent 进程树套了硬上限，超了直接 MemoryError）。
+2. **一次只算一个候选因子**：禁止把 N 个候选的整列 Series 全放进 list/dict 里驻留
+   （事故脚本就是一次算 17 个候选全驻留）。要比多个变体就**算完一个、记下数字、`del` 掉**。
+3. **禁止 `groupby(level='instrument')[col].transform(lambda x: x.rolling(w).mean())`** ——
+   几百组 × 百万行会炸出巨量中间副本。改用宽表：`df[col].unstack('instrument').rolling(w).mean().stack()`。
+4. 算完立刻 `del` + `gc.collect()`；大中间表用完就删；能按列取就别整表 copy。
+5. 不确定内存够不够就先跑**小样本**（50 个标的 / 前 5000 根 bar）估体量，再上全量。
+

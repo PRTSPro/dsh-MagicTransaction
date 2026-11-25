@@ -64,6 +64,18 @@ panel: DataFrame, index=MultiIndex(instrument,datetime)，列名如下（{n_cols
 - 请用你的领域知识提出有经济逻辑的机制，关注信号在不同时间段的稳健性，而不是把单一指标做高。
 - 若发现自己只是在给同一个已知机制换参数/换皮，请换一个完全不同的机制再试。
 
+## 🔴 内存纪律（硬要求，违反会拖垮整台机器）
+面板有 **{n_rows} 行 × {n_cols} 列**（dev 段），一列 float64 就占 {mb_per_col:.0f} MB。
+2026-11-24 两次事故都是探索脚本吃掉 9~12 GB 提交内存、把整机 commit 打穿导致死机：
+- **单脚本提交内存必须 < {mem_cap_mb} MB**。超了会被进程级硬闸拦成 MemoryError（不影响机器，但你这轮白干）。
+- **一次只算一个候选因子**。禁止把 N 个候选因子全部算出来存进 list/dict 再比（事故脚本就是这么爆的：
+  17 个候选全驻留）。
+- **禁止 `groupby(level='instrument')[col].transform(lambda x: x.rolling(w).mean())`** ——
+  groupby.transform 配 lambda 在 500 多个标的上产生巨量中间副本。改用**宽表**：
+  `close.unstack('instrument').rolling(w).mean().stack()`（或先 `unstack()` 再整表 rolling）。
+- 算完立刻 `del` 大对象、必要时 `gc.collect()`；不要保留中间宽表。
+- 分块扫描（按 instrument 或按时间切片）而不是一次把全表拉成宽表。
+
 ## 自验闭环
 写完后，**必须**运行（dev 面板已放在当前目录 dev_panel.parquet）:
   & "{py}" "{app}\\_oracle.py" factor_r{r}.py
@@ -90,6 +102,11 @@ def _freq_labels(bars_year: int) -> tuple[str, str]:
 
 
 def _memory_gate(ignore: bool) -> int:
+    """启动前自检：物理 85% 红线（原有）+ **commit/页文件红线**（2026-11-24 崩溃事故后加）。
+
+    🔴 为什么加第二道：2026-11-24 11:16 那轮物理内存自检 **69.2% 就放行**了，90 秒后整机
+    commit 打满 99.9%、dwm/sshd 全挂、只能按电源键。物理占用看不到 commit 天花板，必须分开判。
+    """
     if ignore or os.environ.get("ADATA_RESEARCH_LAB_IGNORE_MEMORY") == "1":
         print("⚠️ 已跳过内存红线自检（留痕用，别当默认）")
         return 0
@@ -101,7 +118,26 @@ def _memory_gate(ignore: bool) -> int:
         print(f"✗ 内存红线：占用已超 85%（{tail[0]}）⇒ 不启动研究轮次")
         return 3
     print(f"✓ 内存自检：{tail[0]}")
+    ok, msg = _commit_gate()
+    print(("✓ " if ok else "✗ ") + msg)
+    if not ok:
+        print("✗ commit 红线 ⇒ 不启动研究轮次（先等内存回落，或加页文件）")
+        return 3
     return 0
+
+
+def _commit_gate() -> tuple[bool, str]:
+    """commit（页文件）红线：剩余可提交 < 4 GB 或使用率 > 85% ⇒ 不安全。"""
+    if str(APP) not in sys.path:
+        sys.path.insert(0, str(APP))
+    try:
+        import mem_guard as _mg
+        snap = _mg.commit_snapshot()
+        ok, why = _mg.runtime_ok(snap)
+        return ok, _mg.describe(snap) + ("" if ok else f" ⇒ {why}")
+    except Exception as e:                                 # noqa: BLE001
+        # 采样本身失败不能当"安全"，但也不能因此永久卡死：明确 WARN 并放行（留痕）
+        return True, f"commit 自检不可用（{type(e).__name__}: {e}）⇒ 仅凭物理红线放行"
 
 
 def _warn_prod_window() -> None:
@@ -255,6 +291,31 @@ def _emit(log: Path, msg: str) -> None:
         fh.write(msg + "\n")
 
 
+def _mem_cap_mb() -> int:
+    """agent 单脚本的提交内存上限（与 serve_bridge 的硬闸同源，只读不回写）。"""
+    return int(os.environ.get("ADATA_RESEARCH_MEM_PER_PROC_MB", "4096"))
+
+
+def _round_gate(r: int, log: Path) -> bool:
+    """每轮开工前查一次 commit；越界就等（最多 5 次 × 60s），仍越界则跳过本轮。
+
+    不在危险状态下继续加压 —— 这是 2026-11-24 事故的直接教训（当时无人值守地继续跑，
+    物理 69.2% 放行、commit 已逼近上限，90 秒后整机死）。
+    """
+    for attempt in range(6):
+        ok, msg = _commit_gate()
+        if ok:
+            if attempt:
+                _emit(log, f"R{r} 内存已回落（等了 {attempt * 60}s）：{msg}")
+            return True
+        if attempt == 5:
+            _emit(log, f"✗ R{r} 跳过：commit 仍越界（等满 300s）：{msg}")
+            return False
+        _emit(log, f"⚠️ R{r} commit 越界，等 60s 再查：{msg}")
+        time.sleep(60)
+    return False
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="研究工场 · 原生多轮 driver")
     ap.add_argument("--rounds", type=int, default=2)
@@ -329,6 +390,12 @@ def main(argv=None) -> int:
     ok_rounds = 0
     for r in range(1, a.rounds + 1):
         _emit(log, f"--- ROUND {r} start ---")
+        if not _round_gate(r, log):
+            with status_f.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"round": r, "status": "mem_blocked", "ok": False,
+                                     "error": "commit 越界，等 300s 仍不安全 ⇒ 跳过本轮"},
+                                    ensure_ascii=False) + "\n")
+            continue
         feedback = _feedback_from_signatures(signatures)
         if seed_text:
             # 种子常驻（不因轮次退出反馈）；已探索清单追加在后
@@ -336,6 +403,9 @@ def main(argv=None) -> int:
         prompt = TASK_TMPL.format(r=r, py=PY, app=APP, min_days=MIN_DEV_DAYS,
                                   freq_label=freq_label, bar_label=bar_label,
                                   n_cols=len(full.columns), cols=cols_str,
+                                  n_rows=len(dev),
+                                  mb_per_col=len(dev) * 8 / 2**20,
+                                  mem_cap_mb=_mem_cap_mb(),
                                   feedback=feedback)
         info = _call_agent(prompt, run, r, timeout=a.timeout)
         usage = _summarize_events(info["out"])

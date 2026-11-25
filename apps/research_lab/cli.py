@@ -40,6 +40,14 @@ WORK = Path(os.environ.get("ADATA_RESEARCH_WORK", str(ROOT / "工作区" / "研�
 PANEL_DIR = WORK / "_panel"
 H5_DIR = WORK / "_panel_h5"
 RUNS_DIR = WORK / "runs"
+#: 横截面 1h 的**默认面板 = 可交易池裁出来的那份**（92 只，`universe.py` 的唯一真相）。
+#: 2026-11-25 老板令：研究层必须与策略同池 —— 否则 `rank()/count()` 的分母不同，
+#: 同一因子研究层 +34% / 引擎 −77%（`.agents/docs/研究工场.md` §20.1）。
+PANEL_1H_FULL = WORK / "_panel_1h" / "daily_pv.parquet"
+PANEL_1H_DEFAULT = WORK / "_panel_1h_92" / "daily_pv.parquet"
+#: 2026-11-25 老板令「降到 4h」⇒ 窄循环 / 终验的默认面板换成 4h 可交易池（92 只）。
+#: 1h 的默认值保留（显式 `--panel` 仍可用它做对照）。
+PANEL_4H_DEFAULT = WORK / "_panel_4h_92" / "daily_pv.parquet"
 # 时序多空栈（第二赛道）：代码在 apps/research_lab/ts\，产物落独立工作区目录（两赛道零耦合）
 TS_APP = APP / "ts"
 TS_WORK = Path(os.environ.get("ADATA_TS_WORK", str(ROOT / "工作区" / "研究工场_时序栈")))
@@ -118,11 +126,45 @@ def cmd_panel(a: argparse.Namespace) -> int:
     from panel_crypto import export  # noqa: PLC0415
 
     # 2026-11-23 扩频：1h 面板落到 _panel_1h（日频仍落 _panel，行为逐位不变）
-    out_dir = PANEL_DIR if a.freq == "1d" else (WORK / "_panel_1h")
+    # 2026-11-25 老板令「降到 4h」：4h 面板落 _panel_4h（kline 原生有 freq='4h'）
+    _tag = "" if a.freq == "1d" else f"_{a.freq}"
+    out_dir = PANEL_DIR if a.freq == "1d" else (WORK / f"_panel{_tag}")
     out_dir.mkdir(parents=True, exist_ok=True)
     # 全量与 debug 面板写同一个目录（debug 面板默认 = 全窗口，见 panel_crypto.export 的注释）
-    return export(out_dir, out_dir, a.start, a.end, a.top, a.debug_start,
-                  freq=a.freq, with_metrics=getattr(a, "with_metrics", False))
+    rc = export(out_dir, out_dir, a.start, a.end, a.top, a.debug_start,
+                freq=a.freq, with_metrics=getattr(a, "with_metrics", False))
+    if rc != 0 or not getattr(a, "tradable", False):
+        return rc
+    # 🔴 2026-11-25：`--tradable` = 造完全池**立刻裁成可交易池**（研究层与策略共用一份 universe）。
+    # 为什么必须裁面板而不是评价时传 tradable：因子用 `rank()/count()` 算横截面分位，
+    # 分母是面板里的标的数 —— 面板还是全池就等于「研究层 512 只排名 / 引擎 92 只排名」，
+    # 那正是 77pp 偏差的第一来源（`.agents/docs/研究工场.md` §20.1）。
+    import json  # noqa: PLC0415
+
+    import pandas as pd  # noqa: PLC0415
+
+    import universe  # noqa: PLC0415
+
+    # 🔴 2026-11-25 修 bug：可交易池的判据窗口是 `universe.DEFAULT_START/DEFAULT_END`
+    # （2022-01-01~2026-10-31，「2022 起能交易」），**不是面板窗口**。
+    # 早先传 `a.start`（面板从 2021-01-01 起）⇒ 只判出 58 只（要求 2021 年就有数据），
+    # 与策略文件的 92 只 universe 不一致，等于研究层与引擎用了两个池。
+    umeta = universe.dump()
+    uni = set(json.loads(umeta.read_text(encoding="utf-8"))["symbols"])
+    src = out_dir / "daily_pv.parquet"
+    dst_dir = WORK / f"_panel{_tag}_92"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    df = pd.read_parquet(src)
+    sub = df[df.index.get_level_values(0).isin(uni)]
+    missing = sorted(uni - set(sub.index.get_level_values(0)))
+    if missing:
+        print(f"✗ 可交易池里有 {len(missing)} 只不在面板：{missing[:8]}")
+        return 1
+    dst = dst_dir / "daily_pv.parquet"
+    sub.to_parquet(dst, compression="zstd")
+    print(f"⊙ 可交易面板 {sub.shape[0]:,} 行 × {sub.shape[1]} 列 / {len(uni)} 只"
+          f" ⇒ {dst}（{dst.stat().st_size / 2**20:.2f} MB）")
+    return 0
 
 
 def cmd_h5(_: argparse.Namespace) -> int:
@@ -287,15 +329,37 @@ def cmd_native_parity(_: argparse.Namespace) -> int:
 
 
 def cmd_native_run(a: argparse.Namespace) -> int:
-    """原生多轮 driver（>5min，必须后台跑）；内存闸 fail-closed。"""
+    """挖掘多轮（>5min，必须后台跑）；内存闸 fail-closed。
+
+    🔴 **默认后端 = 窄循环**（`narrow_loop.py`，2026-11-25 老板令转正为默认模式）。
+    实测 343.6s/轮 vs 原生 serve 1858s/轮（快 5.4 倍），且**每轮有分数反馈**。
+    `--engine serve|legacy` 才走旧的 OpenCode agent 多轮（`native_driver.py`）。
+    """
     rc_mem = _memory_gate(getattr(a, "ignore_memory", False))
     if rc_mem != 0:
         return rc_mem
     _warn_prod_window()
-    panel = Path(a.panel) if getattr(a, "panel", None) else PANEL_DIR / "daily_pv.parquet"
-    if not panel.exists():
-        print(f"缺全窗口面板：{panel}（先 cli.py panel 或 --panel 指定）")
+    engine = (getattr(a, "engine", "narrow") or "narrow").strip().lower()
+    if engine not in ("narrow", "serve", "legacy"):
+        print(f"✗ --engine 只接受 narrow|serve|legacy，收到 {engine!r}")
         return 2
+    panel = Path(a.panel) if getattr(a, "panel", None) else PANEL_4H_DEFAULT
+    if not panel.exists():
+        print(f"缺全窗口面板：{panel}"
+              f"（先 `cli.py panel --freq 4h --with-metrics --tradable` 或 --panel 指定）")
+        return 2
+
+    if engine == "narrow":
+        cmd = [str(PY), str(APP / "narrow_loop.py"),
+               "--rounds", str(a.rounds), "--panel", str(panel)]
+        if getattr(a, "seed_file", ""):
+            cmd.extend(["--seed", str(a.seed_file)])
+        if getattr(a, "model", ""):
+            cmd.extend(["--model", str(a.model)])
+        if getattr(a, "dry_run", False):
+            cmd.append("--dry-run")
+        return _sh(cmd, cwd=str(ROOT))
+
     cmd = [str(PY), str(APP / "native_driver.py"),
            "--rounds", str(a.rounds), "--panel", str(panel)]
     if getattr(a, "ignore_memory", False):
@@ -315,9 +379,10 @@ def cmd_native_verify(a: argparse.Namespace) -> int:
     if run is None:
         print("缺 --run（或 run 目录都在工作区里，用最新一份：--run latest）")
         return 2
-    panel = Path(a.panel) if getattr(a, "panel", None) else PANEL_DIR / "daily_pv.parquet"
+    panel = Path(a.panel) if getattr(a, "panel", None) else PANEL_4H_DEFAULT
     if not panel.exists():
-        print(f"缺全窗口面板：{panel}（先 cli.py panel 或 --panel 指定）")
+        print(f"缺全窗口面板：{panel}"
+              f"（先 `cli.py panel --freq 4h --with-metrics --tradable` 或 --panel 指定）")
         return 2
     cmd = [str(PY), str(APP / "native_verify.py"), str(run), "--panel", str(panel)]
     if getattr(a, "mode", "ls") != "ls":
@@ -479,11 +544,24 @@ def _resolve_ts_run(spec: str | None) -> Path | None:
 
 
 def _resolve_run(spec: str | None) -> Path | None:
+    """把 `--run` 解析成 run 目录：支持 latest / 绝对路径 / ROOT 相对路径 / **裸 run 名**。
+
+    🔴 2026-11-24 修：原来只有 `ROOT / p if (ROOT / p).exists() else p` ⇒ 传裸时间戳
+    （如 `20261124-091948`，这是 driver 打印与 run 目录的真实名字）时，`ROOT/<名>` 不存在、
+    函数原样返回相对路径，而下游 `_sh(cwd=ROOT)` 再拼一次 ⇒ 指向 `E:\\A-data\\20261124-091948`
+    （不存在）⇒ `native_verify` 报“run 目录无 factor_r*.py”，**文件明明就在 runs 目录里**，
+    整批 5 个因子白跑。现在补 `RUNS_DIR / p` 这一档。
+    """
     if not spec or spec == "latest":
         cands = sorted(p for p in RUNS_DIR.glob("*") if p.is_dir()) if RUNS_DIR.exists() else []
         return cands[-1] if cands else None
     p = Path(spec)
-    return p if p.is_absolute() else (ROOT / p if (ROOT / p).exists() else p)
+    if p.is_absolute():
+        return p
+    for cand in (ROOT / p, RUNS_DIR / p):
+        if cand.is_dir():
+            return cand
+    return p
 
 
 def main() -> int:
@@ -493,18 +571,25 @@ def main() -> int:
     # ---- 原生栈（推荐；OpenCode 运行时，无 Docker/LiteLLM/rdagent）----
     sub.add_parser("native-doctor", help="新栈依赖体检（只读，不花钱）").set_defaults(fn=cmd_native_doctor)
     sub.add_parser("native-parity", help="评价口径逐位对拍（可证伪）").set_defaults(fn=cmd_native_parity)
-    p = sub.add_parser("native-run", help="原生多轮（OpenCode agent，>5min 必须后台跑）")
+    p = sub.add_parser("native-run", help="挖掘多轮（**默认后端=窄循环**，>5min 必须后台跑）")
     p.add_argument("--rounds", type=int, default=2)
     p.add_argument("--panel", default="", help="全窗口面板 parquet；默认 _panel/daily_pv.parquet（日频）")
+    p.add_argument("--engine", choices=("narrow", "serve", "legacy"), default="narrow",
+                   help="挖掘后端：narrow=窄循环五步窄任务（**默认**，343.6s/轮，带分数反馈）"
+                        " / serve=常驻 opencode serve（1858s/轮）/ legacy=冷启 opencode run")
+    p.add_argument("--model", default="",
+                   help="仅在 --engine narrow 下生效；留空=model_picker 自动选（免费优先、配额满降级）")
     p.add_argument("--timeout", type=int, default=2400,
-                   help="单轮 agent 超时秒（默认 2400=40min —— 老板 2026-11-24 令"
+                   help="单轮 agent 超时秒（仅 serve/legacy 用；默认 2400=40min —— 老板 2026-11-24 令"
                         "「因子挖掘本身就是一个长时间任务」；超时只跳过本轮，不毁整批）")
     p.add_argument("--seed-file", default="",
                    help="种子文件（已探索机制排除 + 建议方向），首轮即注入；缺省=完全盲评")
     p.add_argument("--mode", choices=("ls", "long"), default="ls",
-                   help="评价口径：ls=多空组合（历史默认）/ long=纯做多超额（2026-11-24 老板令）")
+                   help="评价口径（仅 serve/legacy 用）：ls=多空组合 / long=纯做多超额")
     p.add_argument("--ignore-memory", action="store_true",
                    help="跳过内存红线自检（默认 fail-closed；硬跑留痕用，别当默认）")
+    p.add_argument("--dry-run", action="store_true",
+                   help="仅 --engine narrow：只生成假设与代码、不评价（验 LLM 链路，不加载面板）")
     p.set_defaults(fn=cmd_native_run)
     p = sub.add_parser("native-verify", help="对 run 重跑全口径终验（含 OOS 守门）")
     p.add_argument("--run", default="latest")
@@ -517,8 +602,10 @@ def main() -> int:
     p.set_defaults(fn=cmd_gate)
 
     # ---- 时序多空栈（第二赛道；代码 apps/research_lab/ts\，产物落工作区）----
-    sub.add_parser("ts-native-doctor", help="时序栈依赖体检（只读，不花钱）").set_defaults(fn=cmd_ts_native_doctor)
-    p = sub.add_parser("ts-native-run", help="时序栈原生多轮（OpenCode，>5min 必须后台跑）")
+    # ⏸ **2026-11-25 老板令：时序栈暂时沉默，不要管，后面再改造。**
+    #    子命令全部保留（不删代码、不动判据），但**不主动跑**；下次改造前不投入产能。
+    sub.add_parser("ts-native-doctor", help="⏸冻结｜时序栈依赖体检（只读，不花钱）").set_defaults(fn=cmd_ts_native_doctor)
+    p = sub.add_parser("ts-native-run", help="⏸冻结｜时序栈原生多轮（OpenCode，>5min 必须后台跑）")
     p.add_argument("--rounds", type=int, default=6)
     p.add_argument("--panel", default="", help="1h 全窗口面板 parquet；默认多币赛道 _panel2")
     p.add_argument("--model", default="", help="OpenCode 模型（默认用 driver 内 ADATA_TS_MODEL）")
@@ -526,36 +613,39 @@ def main() -> int:
                    help="单轮 agent 超时秒（默认 2400=40min —— 老板 2026-11-24 令；超时只跳过本轮）")
     p.add_argument("--ignore-memory", action="store_true", help="跳过内存红线自检（留痕用，别当默认）")
     p.set_defaults(fn=cmd_ts_native_run)
-    p = sub.add_parser("ts-native-verify", help="时序栈终验：全窗口 + ts_gate 四门")
+    p = sub.add_parser("ts-native-verify", help="⏸冻结｜时序栈终验：全窗口 + ts_gate 四门")
     p.add_argument("--run", default="latest")
     p.add_argument("--panel", default="", help="1h 全窗口面板 parquet")
     p.set_defaults(fn=cmd_ts_native_verify)
-    p = sub.add_parser("ts-native-selftest", help="时序栈四控+driver 自检（不烧 OpenCode）")
+    p = sub.add_parser("ts-native-selftest", help="⏸冻结｜时序栈四控+driver 自检（不烧 OpenCode）")
     p.add_argument("--panel", default="", help="1h 全窗口面板 parquet")
     p.set_defaults(fn=cmd_ts_native_selftest)
-    p = sub.add_parser("ts-gate", help="时序栈四门判档汇总（读 verdicts.jsonl）")
+    p = sub.add_parser("ts-gate", help="⏸冻结｜时序栈四门判档汇总（读 verdicts.jsonl）")
     p.add_argument("--run", default="latest")
     p.set_defaults(fn=cmd_ts_gate)
-    p = sub.add_parser("ts-parity", help="时序栈 heldout↔侧账本逐位对拍（可证伪）")
+    p = sub.add_parser("ts-parity", help="⏸冻结｜时序栈 heldout↔侧账本逐位对拍（可证伪）")
     p.add_argument("--panel", default="", help="1h 全窗口面板 parquet")
     p.add_argument("--syms", type=int, default=None, help="只取前 N 标的（快速烟测）")
     p.add_argument("--self-test", action="store_true", help="判据自检（含能变红例，不读面板）")
     p.set_defaults(fn=cmd_ts_parity)
-    p = sub.add_parser("ts-perf", help="时序栈 evaluate_factor 分段计时基线（诊断）")
+    p = sub.add_parser("ts-perf", help="⏸冻结｜时序栈 evaluate_factor 分段计时基线（诊断）")
     p.add_argument("--panel", default="", help="1h 全窗口面板 parquet")
     p.add_argument("--syms", type=int, default=None, help="只取前 N 标的（快速烟测）")
     p.set_defaults(fn=cmd_ts_perf)
 
     # ---- Docker 回退栈（原位保留作证据/回退；判据 F1/F6/F8 依赖，勿删）----
     sub.add_parser("doctor", help="[回退] 体检").set_defaults(fn=cmd_doctor)
-    p = sub.add_parser("panel", help="导加密面板（宿主；--freq 1d|1h）")
+    p = sub.add_parser("panel", help="导加密面板（宿主；--freq 1d|1h|4h）")
     p.add_argument("--start", default="2020-01-01")
     p.add_argument("--end", default="2026-10-31")
     p.add_argument("--top", type=int, default=60, help="每日 universe 宽度（按当日 qv_20d 排名截断）")
-    p.add_argument("--freq", default="1d", choices=["1d", "1h"],
-                   help="1d=日频（默认，逐位不变）；1h=小时频（宇宙仍按日广播到日内 bar）")
+    p.add_argument("--freq", default="1d", choices=["1d", "1h", "4h"],
+                   help="1d=日频（默认，逐位不变）；1h=小时频；4h=四小时频"
+                        "（宇宙仍按日广播到 bar；funding/metrics 用同一 4h 桶对齐）")
     p.add_argument("--with-metrics", action="store_true",
                    help="追加 $oi/$lsr/$taker_ls（metrics_5m；缺覆盖的标的为 NaN，较慢）")
+    p.add_argument("--tradable", action="store_true",
+                   help="造完全池后立刻裁成可交易池（92 只，落 _panel_<freq>_92；研究层与策略共用）")
     p.add_argument("--debug-start", default="", help="默认 = --start（debug 面板也全窗口）")
     p.set_defaults(fn=cmd_panel)
     sub.add_parser("h5", help="parquet → h5（容器）").set_defaults(fn=cmd_h5)

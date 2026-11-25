@@ -73,8 +73,27 @@ def judge(met: dict, mode: str | None = None) -> dict:
     cov_oos = _f(met.get("cov(oos)"))
     ic_oos = _f(met.get("IC(oos)"))
     if mode == "long":
-        net_oos_h5 = _f(met.get("LONG_net_ann(oos,h5)"))
-        net_label = "纯多超额净年化(h5)"
+        # 🔴 2026-11-25 老板令：G4 改读**可交易口径净超额**。
+        # 旧口径 `LONG_net_ann(oos,h5)` = 分位组 + 成本按 `2×5bp/h` 均摊，实测把 r3 变体
+        # 报成 +34.04% 而引擎真跑 −77.17%（`.agents/docs/研究工场.md` §20.1/§20.4）——
+        # 差 77pp 的口径不能再当合格判据。
+        # 新口径 = `simulate_strategy`（92 只可交易池 + 滞回带进20出30 + 逐 bar 真实换手成本）。
+        #
+        # 🔴 2026-11-25 修一处**键读错**：这里原来读 `SIM_net_ann(oos)`（**净年化**）却把
+        # label 写成「可交易净超额」—— 净年化含 beta，老板要的判据是**超额**。
+        # 实测差多少：首批 5 轮的 R5 `SIM_net_ann(oos)=−57.95%` 而 `SIM_excess_ann(oos)=−15.85%`
+        # （差 42pp）；R1 −57.25% vs −17.81%（差 39pp）。符号这批恰好一致所以结论没翻，
+        # 但**换成 OOS 下跌年份就能翻**（策略可能跑赢等权却净年化为负）。现在读超额。
+        if math.isfinite(_f(met.get("SIM_excess_ann(oos)"))):
+            net_oos_h5 = _f(met.get("SIM_excess_ann(oos)"))
+            net_label = "可交易净超额(oos)"
+        elif math.isfinite(_f(met.get("SIM_net_ann(oos)"))):
+            # 兼容只有净年化的旧台账：仍用它判，但**必须留痕**说明不是超额口径。
+            net_oos_h5 = _f(met.get("SIM_net_ann(oos)"))
+            net_label = "可交易净年化(oos)【非超额，旧台账】"
+        else:
+            net_oos_h5 = _f(met.get("LONG_net_ann(oos,h5)"))
+            net_label = "纯多超额净年化(h5)"
     else:
         net_oos_h5 = _f(met.get("LS_net_ann(oos,h5)"))
         net_label = "净年化(h5)"
@@ -97,6 +116,9 @@ def judge(met: dict, mode: str | None = None) -> dict:
         reasons.append(f"OOS IC 未同号（dev={ic_dev:.4f} oos={ic_oos:.4f}）")
     if not g4:
         reasons.append(f"OOS {net_label}={net_oos_h5:.4f} <= 0 ⇒ 过拟合/扣成本亏，淘汰")
+    if mode == "long" and net_label != "可交易净超额(oos)":
+        reasons.append(f"⚠️ G4 用的是「{net_label}」而不是「可交易净超额(oos)」"
+                       f"（缺 SIM_excess_ann(oos)）—— 终验须用 simulate_strategy 重算超额")
 
     if not g1:
         verdict = "淘汰"                       # dev 本身不合格
@@ -166,6 +188,35 @@ def self_test() -> int:
                                           "LONG_net_ann(oos,h5)": -0.05}, "淘汰", ("G4", False))
     # long 模式下缺 LONG 键（例如误用 ls 口径跑出来的 met）⇒ nan ⇒ G4 红，不静默放行
     run_long("缺LONG键→G4红", {"LONG_net_ann(oos,h5)": None}, "淘汰", ("G4", False))
+
+    # ── 纯做多可交易口径（2026-11-25 老板令）两条回归，保证 G4 读的是**超额**不是净年化 ──
+    # 🔴 背景：G4 原来读 `SIM_net_ann(oos)`（净年化）却把 label 写成「可交易净超额」。
+    #   实测首批 5 轮 R5：net_oos=−57.95% 而 excess_oos=−15.85%（差 42pp）。
+    #   这批符号恰好一致所以结论没翻，但 OOS 下跌年份策略跑赢等权时**就会翻**。
+    def run_sim(tag, mut, expect_verdict, expect_gate=None):
+        m = dict(base)
+        m["mode"] = "long"
+        m.pop("LS_net_ann(oos,h5)", None)
+        m.pop("LONG_net_ann(oos,h5)", None)
+        m["SIM_excess_ann(oos)"] = 0.08
+        m["SIM_net_ann(oos)"] = 0.05
+        m.update(mut)
+        got = judge(m)
+        ok = got["verdict"] == expect_verdict and got.get("mode") == "long"
+        if expect_gate is not None:
+            ok = ok and (got["gates"][expect_gate[0]] is expect_gate[1])
+        cases.append((tag, ok, got["verdict"], got["gates"]))
+
+    # 正例：超额为正 ⇒ 候选
+    run_sim("SIM超额为正→候选", {"SIM_excess_ann(oos)": 0.08, "SIM_net_ann(oos)": 0.05}, "候选")
+    # 🔴 关键反例：净年化为正（+30%）但超额为负（−10%）⇒ 必须 G4 红。
+    #   若把 G4 写成读 `SIM_net_ann`，这条会变「候选」⇒ 判据失效（能变红）。
+    run_sim("净年化正但超额负→G4红",
+            {"SIM_net_ann(oos)": 0.30, "SIM_excess_ann(oos)": -0.10}, "淘汰", ("G4", False))
+    # 关键反例 2：OOS 大跌年份策略跑赢等权（净年化 −40%、超额 +5%）⇒ 必须**候选**。
+    #   这条防的是「用净年化判 G4 会把熊市里真正有超额的好因子杀掉」。
+    run_sim("净年化负但超额正→候选",
+            {"SIM_net_ann(oos)": -0.40, "SIM_excess_ann(oos)": 0.05}, "候选", ("G4", True))
 
     allok = all(c[1] for c in cases)
     for tag, ok, verdict, gates in cases:

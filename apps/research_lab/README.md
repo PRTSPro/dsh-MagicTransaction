@@ -56,6 +56,16 @@ $py = "E:\A-data\.venv\Scripts\python.exe"
 & $py apps\research_lab\cli.py gate --run latest  # ④ OOS 守门判档：全过=候选，★去重后独立候选才是"发现几个"
 ```
 
+**🔴 进程内存硬闸（2026-11-24 整机崩溃事故后加，缺省生效）**：2026-11-24 11:16 agent 自写脚本请求
+**9.22 GiB** 宽表，把系统 commit 打满 99.9%（上限 87.87 GiB）⇒ dwm/sshd 全挂、只能按电源键重启。
+三道闸：① `serve_bridge` 给 `opencode serve` 套 Windows **Job Object** 提交内存上限（单进程 4096 MB /
+整 job 8192 MB，**子孙进程继承**，超限即 `MemoryError` 让脚本失败而不是拖垮整机）；② 每 5 秒采样 commit，
+连续 3 次越界就 `interrupt` 该轮（**不杀 serve**，记 `memkill` 落 `run\mem_guard.jsonl`）；③ `TASK_TMPL`
+写死内存纪律（一次只算一个候选、禁 `groupby.transform(lambda)`、算完 `del`+`gc.collect()`）。
+验证命令（都不花钱）：`serve_bridge.py --probe-guard`（硬闸真套上了吗）/ `mem_guard.py --show`（commit 快照）
+/ `mem_guard.py --self-test`（限 256 MB 申请 512 MB 必须 MemoryError）。参数环境变量
+`ADATA_RESEARCH_MEM_PER_PROC_MB` / `ADATA_RESEARCH_MEM_JOB_MB`。细节 → `.agents\docs\研究工场.md` §18。
+
 **OOS 守门（新增判据变严点）**：agent 只看 dev 面板（2021-2024）自循环，OOS 段（2025-2026）由 driver 独占；
 四门 G1 dev 统计 / G2 OOS 有样本 / G3 OOS IC 同号 / **G4 OOS 扣成本净年化>0（不过直接淘汰）**。
 根因 = L1 实测 agent 拿 dev 当测试集反复挑权重 ⇒ dev 漂亮但 OOS 净年化 −50%/−44%（过拟合铁证）。

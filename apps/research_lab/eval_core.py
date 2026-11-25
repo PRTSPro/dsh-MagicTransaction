@@ -379,6 +379,534 @@ def cost_sensitivity(factor: pd.Series, panel: pd.DataFrame,
     }
 
 
+# ---------------------------------------------------------------- 可交易口径模拟
+#: 下单滑点，与引擎 `crates/sim_core/src/crypto.rs:71` 的 `SLIPPAGE = 0.0005` 同值。
+#: 放在这里而不是从 Rust 读，是为了让研究层能独立复现引擎成本口径（不需要编译）。
+SLIPPAGE = 0.0005
+
+#: 短样本门槛（天）：低于它时复合年化会指数外推，读数必须带 short_sample 标记。
+SHORT_SAMPLE_DAYS = 60
+
+_SIM_KEYS = (
+    "net_ann", "gross_ann", "excess_ann", "mdd", "sharpe",
+    "price_leg_ann", "funding_leg_ann", "cost_leg_ann",
+    "turnover_per_bar", "turnover_per_day", "n_bars", "n_days",
+    "n_buy", "n_sell", "n_names_med", "cost_rate",
+    "short_sample", "ann_simple",
+    # 分年贡献（2026-11-25 老板令：单年贡献 >70% 判「单期依赖」降档，
+    # 防 agent 写一个只赚 2021 一年的因子）
+    "year_contrib", "year_contrib_max",
+)
+
+
+def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20,
+                      exit_rank: int | None = None, taker_rate: float | None = None,
+                      slippage: float | None = None, tradable=None,
+                      start: str = DEV_START, end: str = DEV_END,
+                      min_names: int = MIN_CS,
+                      bottom_n: int = 0, exit_rank_short: int | None = None,
+                      weight_mode: str = "equal") -> dict:
+    """**可交易口径**模拟：滞回带持仓 + 真实换手成本（2026-11-25 研究层对齐策略）。
+
+    ## 为什么要它
+
+    `_stats` 的口径是「每 h bar 重排分位、假设全量换仓、成本按 `2×5bp/h` 均摊」。
+    实测这条口径把 r3 变体报成 **+34.04%**，而引擎真实跑出 **−77.17%** —— 差 77pp。
+    偏差三源：池（512 全池 vs 92 可交易）、换手（全量 vs 滞回带）、执行（minNotional 拒单）。
+
+    本函数拿下前两项（minNotional 只能进引擎验）：
+      · **池**：`tradable` 只给引擎买得到的标的（有 K 线 + funding 覆盖）
+      · **换手**：滞回带（进前 `top_n`、出前 `exit_rank`）+ 只在本 bar 目标变化时成交
+      · **时点**：bar t 用 close[t] 算 score，在 t+1 的收益收割（与引擎 next-bar 成交一致）
+
+    ## 与 `_stats` 的三点不同（都是"更接近引擎"，不是放宽）
+
+    1. 成本 = **实际换手 × (taker + slippage)**，逐 bar 计；不再按 h 均摊
+    2. 持仓只在**越带**时变（不是每 h bar 全换）
+    3. 口径是**绝对收益 + 同池等权超额**，不是分位组收益
+
+    ## 参数
+
+    - `top_n`：进场名额（= 满仓时持仓数，单只权重固定 `1/top_n`，与引擎 `size_fraction` 同构）
+    - `exit_rank`：出场阈值，**必须 ≥ top_n**（给出滞回带宽）；缺省 = `top_n`（无滞回带）
+    - `tradable`：可交易标的集合（None = 全池）
+    - **`bottom_n`**（2026-11-25 新增）：做空只数；`>0` ⇒ 多空组合，`=0` ⇒ 纯多
+    - **`exit_rank_short`**：空头侧出场阈值（缺省 = `bottom_n`）
+    - **`weight_mode`**：`"equal"`（等权）/ `"tiered"`（每侧前 3 名各拿该侧 30%，其余 70% 均分）
+    - 返回 `_SIM_KEYS` 全键，无样本时值为 `None`
+    """
+    if bottom_n > 0 or weight_mode != "equal":
+        # 多空 / 分层：走独立实现（纯多等权路径一字不动，保证历史读数逐位不变）
+        return _simulate_multi(
+            factor, panel, top_n=top_n, bottom_n=bottom_n, exit_rank=exit_rank,
+            exit_rank_short=exit_rank_short, weight_mode=weight_mode,
+            taker_rate=taker_rate, slippage=slippage, tradable=tradable,
+            start=start, end=end, min_names=min_names)
+    taker = TAKER_RATE if taker_rate is None else float(taker_rate)
+    slip = SLIPPAGE if slippage is None else float(slippage)
+    k = max(1, int(top_n))
+    xr = k if exit_rank is None else max(int(exit_rank), k)
+    empty = {kk: (0 if kk in ("n_bars", "n_days") else None) for kk in _SIM_KEYS}
+
+    close = _wide(panel, "$close").loc[start:end]
+    if close.empty:
+        return empty
+    idx = close.index
+    f = _factor_wide(factor).reindex(index=idx, columns=close.columns)
+    if tradable is not None:
+        keep_cols = [c for c in close.columns if c in set(tradable)]
+        if not keep_cols:
+            return empty
+        close, f = close[keep_cols], f[keep_cols]
+    has_fund = "$funding_sum" in set(panel.columns)
+    fund = (_wide(panel, "$funding_sum").loc[start:end].reindex(columns=close.columns)
+            if has_fund else None)
+
+    ret_next = close.shift(-1) / close - 1.0          # t → t+1，与引擎 next-bar 成交一致
+    fund_next = fund.shift(-1) if fund is not None else None
+
+    held: list[str] = []
+    prev: set[str] = set()
+    rows: list[str] = []
+    gross_l, net_l, price_l, fund_l, cost_l, turn_l, mkt_l, nname_l = [], [], [], [], [], [], [], []
+    n_buy = n_sell = 0
+    for d in idx:
+        s, px = f.loc[d], close.loc[d]
+        ok = s.notna() & px.notna()
+        s_ok = s[ok]
+        if len(s_ok) < min_names:
+            continue                                   # 样本不足：空仓，不记 bar（不伪造收益）
+        r = s_ok.rank(ascending=False, method="average")
+        keep = [c for c in held if c in r.index and r[c] <= xr]
+        cand = [c for c in r[r <= k].index if c not in keep]
+        new_held = keep + cand[:max(k - len(keep), 0)]
+        buys = [c for c in new_held if c not in prev]
+        sells = [c for c in prev if c not in new_held]
+        n_buy += len(buys)
+        n_sell += len(sells)
+        turn = (len(buys) + len(sells)) / k            # 每 bar 换手（满仓=1）
+        mkt = float(ret_next.loc[d].reindex(s_ok.index).fillna(0.0).mean())
+        if new_held:
+            w = 1.0 / k
+            rn = ret_next.loc[d].reindex(new_held).fillna(0.0)
+            gross = float((rn * w).sum())
+            fin = 0.0
+            if fund_next is not None:
+                fin = float((fund_next.loc[d].reindex(new_held).fillna(0.0) * w).sum())
+            cost = turn * (taker + slip)
+            net = gross - fin - cost
+            price_l.append(gross)
+            fund_l.append(-fin)                        # 纯多只付不收
+            cost_l.append(cost)
+            nname_l.append(len(new_held))
+        else:
+            gross = net = 0.0
+            price_l.append(0.0)
+            fund_l.append(0.0)
+            cost_l.append(0.0)
+            nname_l.append(0)
+        rows.append(d)
+        gross_l.append(gross)
+        net_l.append(net)
+        turn_l.append(turn)
+        mkt_l.append(mkt)
+        held, prev = new_held, set(new_held)
+
+    if not rows:
+        return empty
+    didx = pd.DatetimeIndex(rows)
+    day = didx.normalize()
+    net_b = pd.Series(net_l, index=didx)
+    gross_b = pd.Series(gross_l, index=didx)
+    px_b = pd.Series(price_l, index=didx)
+    fu_b = pd.Series(fund_l, index=didx)
+    co_b = pd.Series(cost_l, index=didx)
+    mk_b = pd.Series(mkt_l, index=didx)
+    tr_b = pd.Series(turn_l, index=didx)
+
+    def _daily(s: pd.Series) -> pd.Series:
+        # bar 收益按日复合（加密 1h ⇒ 24 bar/日；用 groupby(day) 而不是 resample，免时区麻烦）
+        return (1.0 + s).groupby(day).prod() - 1.0
+
+    dn, dg, dp, df_, dc, dm = (_daily(net_b), _daily(gross_b), _daily(px_b),
+                               _daily(fu_b), _daily(co_b), _daily(mk_b))
+    n_days = int(len(dn))
+    if n_days == 0:
+        return empty
+    # ⚠️ 复合年化对**短样本**会指数爆炸（30 根 bar 的完美择时能算出 1e10）：
+    # 不是 bug，是外推的数学性质。短样本必须标注，避免把天文数字当读数引用。
+    short_sample = n_days < SHORT_SAMPLE_DAYS
+    ann = lambda d: float((1.0 + d).prod() ** (365.0 / max(len(d), 1)) - 1.0)
+    eq = (1.0 + dn).cumprod()
+    mdd = float((eq / eq.cummax() - 1.0).min())
+    sd = float(dn.std(ddof=1)) if n_days > 1 else float("nan")
+    sharpe = float(dn.mean() / sd * (365 ** 0.5)) if sd and sd > 0 else float("nan")
+    # 分年贡献：正的年份里最大一年占多少 ⇒ 判断收益是否只靠某一年（单期依赖）
+    _by_year = dn.groupby(dn.index.year).sum()
+    _pos = _by_year[_by_year > 0]
+    _pos_sum = float(_pos.sum()) if len(_pos) else 0.0
+    return {
+        "net_ann": ann(dn), "gross_ann": ann(dg), "excess_ann": ann(dn - dm),
+        "mdd": mdd, "sharpe": sharpe,
+        "price_leg_ann": ann(dp), "funding_leg_ann": ann(df_), "cost_leg_ann": ann(dc),
+        "turnover_per_bar": float(tr_b.mean()),
+        "turnover_per_day": float(tr_b.groupby(day).sum().mean()),
+        "n_bars": int(len(rows)), "n_days": n_days,
+        "n_buy": int(n_buy), "n_sell": int(n_sell),
+        "n_names_med": float(pd.Series(nname_l).median()),
+        "cost_rate": float(taker + slip),
+        "short_sample": bool(short_sample),
+        "ann_simple": float(dn.mean() * 365.0),
+        "year_contrib": {int(k): float(v) for k, v in _by_year.items()},
+        "year_contrib_max": (float(_pos.max()) / _pos_sum if _pos_sum > 0 else None),
+    }
+
+
+def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
+                    bottom_n: int, exit_rank: int | None = None,
+                    exit_rank_short: int | None = None, weight_mode: str = "equal",
+                    taker_rate: float | None = None, slippage: float | None = None,
+                    tradable=None, start: str = DEV_START, end: str = DEV_END,
+                    min_names: int = MIN_CS) -> dict:
+    """**多空 / 分层加权**版可交易模拟（2026-11-25 老板令：「下一步做成多空组合」）。
+
+    ## 与 `simulate_strategy` 的关系
+
+    `simulate_strategy` 是**纯多**：只做多前 `top_n` 名，权重各 `1/k`，总敞口 1.0。
+    本函数加两个维度（纯多路径完全不受影响，因为 `simulate_strategy` 一字未改）：
+
+      · **做空**（`bottom_n > 0`）：同时做空排名**最差**的 `bottom_n` 只
+      · **分层加权**（`weight_mode="tiered"`）：每侧前 3 名各拿该侧的 30%，其余 70% 均分
+
+    ## 三条口径约定（都要写进报告）
+
+    1. **总敞口恒为 1.0**：多头合计 +0.5、空头合计 −0.5（`size_fraction = 0.5/top_n`
+       与引擎对齐）。这样做多空**风险预算与纯多可比**，不会因为"多了一倍仓"而虚增收益。
+    2. **多空组合 beta≈0** ⇒ `excess_ann = net_ann`（不再减同池等权）。
+       纯多的超额要减基准（因为它是 beta 搬运工），多空本身就是 alpha，减基准会凭空引入暴露。
+       🔴 **但「beta≈0」只是假设，必须实测**：R4.2 在 OOS（2025-01~2026-10）同池等权
+       −23.71%/年、多空 +72.03%/年 ⇒ 它带着明显**负 beta**（做空腿在熊市里放大收益）。
+       所以本函数**同时**给出 `beta_vs_pool`（对同池等权的日度 beta）与 `alpha_ann`
+       （beta 中性化后的年化）—— 报告里两个都要写，只报 `net_ann` 会高估 alpha。
+    3. **资金费按持仓符号**：`pnl_funding = −Σ(pos_i × funding_i)`。
+       多头 pos>0、funding>0 ⇒ 付费；空头 pos<0、funding>0 ⇒ **收费**（这是多空的天然优势）。
+    """
+    taker = TAKER_RATE if taker_rate is None else float(taker_rate)
+    slip = SLIPPAGE if slippage is None else float(slippage)
+    k = max(1, int(top_n))
+    m = max(0, int(bottom_n))          # m=0 ⇒ 纯多 + 分层加权（老板令「10 只改分层」）
+    xr = k if exit_rank is None else max(int(exit_rank), k)
+    xrs = m if exit_rank_short is None else max(int(exit_rank_short), m)
+    keys = tuple(_SIM_KEYS) + ("mode", "n_short_med",
+                               "beta_vs_pool", "alpha_ann", "bench_ann")
+    empty = {kk: (0 if kk in ("n_bars", "n_days") else None) for kk in keys}
+    empty["mode"] = "ls"
+
+    close = _wide(panel, "$close").loc[start:end]
+    if close.empty:
+        return empty
+    idx = close.index
+    f = _factor_wide(factor).reindex(index=idx, columns=close.columns)
+    if tradable is not None:
+        keep_cols = [c for c in close.columns if c in set(tradable)]
+        if not keep_cols:
+            return empty
+        close, f = close[keep_cols], f[keep_cols]
+    has_fund = "$funding_sum" in set(panel.columns)
+    fund = (_wide(panel, "$funding_sum").loc[start:end].reindex(columns=close.columns)
+            if has_fund else None)
+    ret_next = close.shift(-1) / close - 1.0
+    fund_next = fund.shift(-1) if fund is not None else None
+
+    def _weights(n_side: int) -> list[float]:
+        """单侧权重。**总敞口恒为 1.0**：多空 ⇒ 每侧 0.5；纯多 ⇒ 全侧 1.0。
+
+        tiered：该侧前 3 名合计拿 30%，其余 70% 均分（`exit_rank` 与 `top_n` 的
+        关系决定了这能真正产生集中度，而不是均分换皮）。
+        """
+        side = 0.5 if m > 0 else 1.0
+        if n_side <= 0:
+            return []
+        if weight_mode != "tiered" or n_side <= 3:
+            return [side / n_side] * n_side
+        w_hi = side * 0.30 / 3.0
+        w_lo = side * 0.70 / (n_side - 3)
+        return [w_hi] * 3 + [w_lo] * (n_side - 3)
+
+    held_l: list[str] = []
+    held_s: list[str] = []
+    prev_l: set[str] = set()
+    prev_s: set[str] = set()
+    rows: list = []
+    gross_l, net_l, price_l, fund_l, cost_l, turn_l, mkt_l = [], [], [], [], [], [], []
+    nlong_l, nshort_l = [], []
+    n_buy = n_sell = 0
+    for d in idx:
+        s, px = f.loc[d], close.loc[d]
+        ok = s.notna() & px.notna()
+        s_ok = s[ok]
+        if len(s_ok) < min_names:
+            continue
+        n_av = len(s_ok)
+        r = s_ok.rank(ascending=False, method="average")
+        # 多头侧：进 k、出 xr（滞回带）
+        keep_l = [c for c in held_l if c in r.index and r[c] <= xr]
+        cand_l = [c for c in r[r <= k].index if c not in keep_l]
+        new_l = keep_l + cand_l[:max(k - len(keep_l), 0)]
+        # 空头侧：进最差 m、出 xrs 外（对称滞回带）
+        keep_s = [c for c in held_s if c in r.index and r[c] > n_av - xrs]
+        cand_s = [c for c in r[r > n_av - m].index if c not in keep_s]
+        new_s = keep_s + cand_s[:max(m - len(keep_s), 0)]
+        # 不相交保护：分数并列时同一只可能同时落两端，多头优先
+        new_s = [c for c in new_s if c not in set(new_l)]
+
+        buys = [c for c in new_l if c not in prev_l]
+        sells = [c for c in prev_l if c not in new_l]
+        s_buys = [c for c in new_s if c not in prev_s]
+        s_sells = [c for c in prev_s if c not in new_s]
+        n_buy += len(buys) + len(s_buys)
+        n_sell += len(sells) + len(s_sells)
+        denom = max(k + m, 1)
+        turn = (len(buys) + len(sells) + len(s_buys) + len(s_sells)) / denom
+        mkt = float(ret_next.loc[d].reindex(s_ok.index).fillna(0.0).mean())
+
+        pos: dict[str, float] = {}
+        for c, w in zip(new_l, _weights(len(new_l))):
+            pos[c] = pos.get(c, 0.0) + w
+        for c, w in zip(new_s, _weights(len(new_s))):
+            pos[c] = pos.get(c, 0.0) - w
+        if pos:
+            codes = list(pos)
+            wv = np.array([pos[c] for c in codes], dtype=float)
+            rn = ret_next.loc[d].reindex(codes).fillna(0.0).to_numpy(dtype=float)
+            gross = float((wv * rn).sum())
+            fin = 0.0
+            if fund_next is not None:
+                fv = fund_next.loc[d].reindex(codes).fillna(0.0).to_numpy(dtype=float)
+                fin = float((wv * fv).sum())
+        else:
+            gross = fin = 0.0
+        cost = turn * (taker + slip)
+        net = gross - fin - cost
+        rows.append(d)
+        gross_l.append(gross)
+        net_l.append(net)
+        price_l.append(gross)
+        fund_l.append(-fin)
+        cost_l.append(cost)
+        turn_l.append(turn)
+        mkt_l.append(mkt)
+        nlong_l.append(len(new_l))
+        nshort_l.append(len(new_s))
+        held_l, prev_l = new_l, set(new_l)
+        held_s, prev_s = new_s, set(new_s)
+
+    if not rows:
+        return empty
+    didx = pd.DatetimeIndex(rows)
+    day = didx.normalize()
+    net_b = pd.Series(net_l, index=didx)
+    gross_b = pd.Series(gross_l, index=didx)
+    px_b = pd.Series(price_l, index=didx)
+    fu_b = pd.Series(fund_l, index=didx)
+    co_b = pd.Series(cost_l, index=didx)
+    mk_b = pd.Series(mkt_l, index=didx)
+    tr_b = pd.Series(turn_l, index=didx)
+
+    def _daily(s: pd.Series) -> pd.Series:
+        return (1.0 + s).groupby(day).prod() - 1.0
+
+    dn, dg, dp, df_, dc, dm = (_daily(net_b), _daily(gross_b), _daily(px_b),
+                               _daily(fu_b), _daily(co_b), _daily(mk_b))
+    n_days = int(len(dn))
+    if n_days == 0:
+        return empty
+    short_sample = n_days < SHORT_SAMPLE_DAYS
+    ann = lambda d: float((1.0 + d).prod() ** (365.0 / max(len(d), 1)) - 1.0)
+    eq = (1.0 + dn).cumprod()
+    mdd = float((eq / eq.cummax() - 1.0).min())
+    sd = float(dn.std(ddof=1)) if n_days > 1 else float("nan")
+    sharpe = float(dn.mean() / sd * (365 ** 0.5)) if sd and sd > 0 else float("nan")
+    _by_year = dn.groupby(dn.index.year).sum()
+    _pos = _by_year[_by_year > 0]
+    _pos_sum = float(_pos.sum()) if len(_pos) else 0.0
+    # beta 与 beta 中性 alpha（2026-11-25 加）：
+    # 「多空 beta≈0」是假设不是事实 —— 实测 R4.2 在 OOS 同池等权 −23.71%/年、
+    # 多空 +72.03%/年 ⇒ 明显负 beta（做空腿熊市放大）。只报 net_ann 会把 beta 当 alpha。
+    _db = dm  # 日度同池等权收益
+    beta_vs_pool = alpha_ann = bench_ann = None
+    if len(_db) > 2 and float(_db.var(ddof=1)) > 0:
+        _cov = float(pd.concat([dn, _db], axis=1).cov().iloc[0, 1])
+        _var = float(_db.var(ddof=1))
+        beta_vs_pool = _cov / _var
+        bench_ann = ann(_db)
+        alpha_ann = ann(dn) - beta_vs_pool * bench_ann
+    out = {
+        "net_ann": ann(dn), "gross_ann": ann(dg),
+        # 多空 beta≈0 ⇒ 超额就是自身净收益（不减基准）
+        "excess_ann": ann(dn),
+        "mdd": mdd, "sharpe": sharpe,
+        "price_leg_ann": ann(dp), "funding_leg_ann": ann(df_), "cost_leg_ann": ann(dc),
+        "turnover_per_bar": float(tr_b.mean()),
+        "turnover_per_day": float(tr_b.groupby(day).sum().mean()),
+        "n_bars": int(len(rows)), "n_days": n_days,
+        "n_buy": int(n_buy), "n_sell": int(n_sell),
+        "n_names_med": float(pd.Series(nlong_l).median()),
+        "cost_rate": float(taker + slip),
+        "short_sample": bool(short_sample),
+        "ann_simple": float(dn.mean() * 365.0),
+        "year_contrib": {int(k2): float(v) for k2, v in _by_year.items()},
+        "year_contrib_max": (float(_pos.max()) / _pos_sum if _pos_sum > 0 else None),
+        "mode": "ls",
+        "n_short_med": float(pd.Series(nshort_l).median()),
+        "beta_vs_pool": beta_vs_pool,
+        "alpha_ann": alpha_ann,
+        "bench_ann": bench_ann,
+    }
+    return out
+
+
+def _mk_panel(close_w: pd.DataFrame, fund_w: pd.DataFrame | None = None) -> pd.DataFrame:
+    """合成面板（自检用）：宽表 → (instrument, datetime) MultiIndex 的 panel。"""
+    parts = [close_w.stack().rename("$close")]
+    if fund_w is not None:
+        parts.append(fund_w.stack().rename("$funding_sum"))
+    df = pd.concat(parts, axis=1)
+    df.index.names = ["datetime", "instrument"]
+    return df.swaplevel().sort_index()
+
+
+def _to_factor(score_w: pd.DataFrame) -> pd.Series:
+    s = score_w.stack().rename("factor")
+    s.index.names = ["datetime", "instrument"]
+    return s.swaplevel().sort_index()
+
+
+def _sim_self_test() -> list[str]:
+    """`simulate_strategy` 数学自检（每条判据都能变红）。
+
+    造 4 标的 × 30 根 bar 的合成面板：close 恒定（无价格收益）、funding 恒 0，
+    这样**任何收益都只能来自因子选择或成本**，期望值可以手算。
+    """
+    import numpy as np
+
+    fails: list[str] = []
+    n_bar, n_sym = 30, 4
+    t = pd.date_range("2021-01-01", periods=n_bar, freq="h")
+    syms = [f"S{i}" for i in range(n_sym)]
+    flat = pd.DataFrame(1.0, index=t, columns=syms)
+    zero_f = pd.DataFrame(0.0, index=t, columns=syms)
+    panel = _mk_panel(flat, zero_f)
+
+    def run(score_w, **kw):
+        return simulate_strategy(_to_factor(score_w), panel,
+                                 start="2021-01-01", end="2021-01-31",
+                                 min_names=2, **kw)
+
+    # ① 恒定因子 ⇒ 第一根建仓后零换手、零成本（只有首 bar 的建仓成本）
+    const = pd.DataFrame({s: float(i) for i, s in enumerate(syms)}, index=t)
+    m = run(const, top_n=2, exit_rank=2)
+    if m["n_buy"] != 2 or m["n_sell"] != 0:
+        fails.append(f"① 恒定因子应 n_buy=2/n_sell=0，实得 {m['n_buy']}/{m['n_sell']}")
+    if m["net_ann"] is None or abs(m["net_ann"]) < 1e-12:
+        fails.append(f"① close 恒定 ⇒ 净收益应恰为负成本，实得 {m['net_ann']}")
+    if m["turnover_per_bar"] is None or abs(m["turnover_per_bar"] - 2 / 2 / n_bar) > 1e-9:
+        fails.append(f"① 总换手应只有首 bar 的 2/2，均摊后 "
+                     f"{2 / 2 / n_bar:.6f}，实得 {m['turnover_per_bar']}")
+
+    # ② 因子每根 bar 完全反转 ⇒ 每 bar 全换（买 2 卖 2）
+    flip = pd.DataFrame(
+        {s: np.where(np.arange(n_bar) % 2 == 0, float(i), -float(i))
+         for i, s in enumerate(syms)}, index=t)
+    m2 = run(flip, top_n=2, exit_rank=2)
+    if m2["n_buy"] < 2 * (n_bar // 2) or m2["n_sell"] < 2 * (n_bar // 2):
+        fails.append(f"② 翻转因子买卖次数应≥{2 * (n_bar // 2)}，实得 {m2['n_buy']}/{m2['n_sell']}")
+
+    # ③ 滞回带必须降换手（exit_rank 加大 ⇒ 换手不增）
+    m3 = run(flip, top_n=2, exit_rank=4)
+    if m3["n_sell"] > m2["n_sell"]:
+        fails.append(f"③ 滞回带应降换手：exit_rank=4 卖出 {m3['n_sell']} "
+                     f"> 无滞回带 {m2['n_sell']}")
+
+    # ④ 成本腿必须为正，且**费率归零时恰为 0**（证明成本确实由费率驱动，不是编出来的数）
+    if not (m2["cost_leg_ann"] is not None and m2["cost_leg_ann"] > 0):
+        fails.append(f"④ 成本腿应为正（成本额），实得 {m2['cost_leg_ann']}")
+    m2f = run(flip, top_n=2, exit_rank=2, taker_rate=0.0, slippage=0.0)
+    if m2f["cost_leg_ann"] is None or abs(m2f["cost_leg_ann"]) > 1e-9:
+        fails.append(f"④ 费率归零时成本腿应恰为 0，实得 {m2f['cost_leg_ann']}")
+    if m2f["net_ann"] is None or abs(m2f["net_ann"]) > 1e-9:
+        fails.append(f"④ 费率归零 + close 恒定 ⇒ 净收益应为 0，实得 {m2f['net_ann']}")
+
+    # ⑤ 完美因子（score = 下一根 bar 收益的排名）⇒ 毛收益为正；反向 ⇒ 为负
+    rng = np.random.default_rng(7)
+    px = pd.DataFrame(1.0 + np.cumsum(rng.normal(0, 0.01, (n_bar, n_sym)), axis=0),
+                      index=t, columns=syms)
+    panel_px = _mk_panel(px, zero_f)
+    nxt = (px.shift(-1) / px - 1.0)
+    m5 = simulate_strategy(_to_factor(nxt), panel_px, start="2021-01-01",
+                           end="2021-01-31", min_names=2, top_n=2, exit_rank=2)
+    m6 = simulate_strategy(_to_factor(-nxt), panel_px, start="2021-01-01",
+                           end="2021-01-31", min_names=2, top_n=2, exit_rank=2)
+    if not (m5["gross_ann"] is not None and m6["gross_ann"] is not None):
+        fails.append("⑤ 完美因子/反向因子毛收益读数缺失")
+    elif not (m5["gross_ann"] > 0 > m6["gross_ann"]):
+        fails.append(f"⑤ 完美因子毛应>0、反向应<0，实得 {m5['gross_ann']:.4f}/{m6['gross_ann']:.4f}")
+
+    # ⑥ exit_rank < top_n 必须被纠正（不许静默产生"反滞回带"）
+    m7 = run(const, top_n=2, exit_rank=1)
+    if m7["n_buy"] != 2:
+        fails.append(f"⑥ exit_rank<top_n 应被抬到 top_n，实得 n_buy={m7['n_buy']}")
+
+    # ===== 多空 / 分层（2026-11-25 老板令「下一步做成多空组合」「10 只改分层加权」） =====
+    # ⑦ 多空首 bar 必须同时建多 k 只与空 m 只（总敞口 1.0 的设计能被执行）
+    m8 = run(const, top_n=2, bottom_n=2, exit_rank=2, exit_rank_short=2)
+    if m8.get("n_buy") != 4:
+        fails.append(f"⑦ 多空首 bar 应建 4 笔（2 多 + 2 空），实得 {m8.get('n_buy')}")
+    if m8.get("n_short_med") != 2.0:
+        fails.append(f"⑦ 空头持仓数应为 2，实得 {m8.get('n_short_med')}")
+    if m8.get("mode") != "ls":
+        fails.append(f"⑦ mode 应标 ls，实得 {m8.get('mode')!r}")
+    # close 恒定 ⇒ 毛收益恰为 0（多空两侧互相抵消，不会凭空造收益）
+    if m8.get("gross_ann") is None or abs(m8["gross_ann"]) > 1e-9:
+        fails.append(f"⑦ close 恒定 ⇒ 多空毛收益应恰为 0，实得 {m8.get('gross_ann')}")
+
+    # ⑧ 资金费符号：做多低费率、做空高费率 ⇒ 多空应**净收**资金费
+    #    （这条能变红：把 `-fin` 写成 `+fin` 就会变负）
+    f_w = pd.DataFrame({"S0": 0.0001, "S1": 0.0001, "S2": 0.001, "S3": 0.001}, index=t)
+    panel_f8 = _mk_panel(flat, f_w)
+    rank_f = pd.DataFrame({s: float(n_sym - i) for i, s in enumerate(syms)}, index=t)
+    m9 = simulate_strategy(_to_factor(rank_f), panel_f8, start="2021-01-01",
+                           end="2021-01-31", min_names=2, top_n=2, bottom_n=2,
+                           exit_rank=2, exit_rank_short=2)
+    if not (m9.get("funding_leg_ann") is not None and m9["funding_leg_ann"] > 0):
+        fails.append(f"⑧ 做多低费率+做空高费率应净收资金费（funding 腿>0），"
+                     f"实得 {m9.get('funding_leg_ann')}")
+    # 纯多对照：同样面板下纯多必须**付费**（funding 腿 < 0）——两条路径符号一致性
+    m9b = simulate_strategy(_to_factor(rank_f), panel_f8, start="2021-01-01",
+                            end="2021-01-31", min_names=2, top_n=2, exit_rank=2)
+    if not (m9b.get("funding_leg_ann") is not None and m9b["funding_leg_ann"] < 0):
+        fails.append(f"⑧ 纯多同面板应付费（funding 腿<0），实得 {m9b.get('funding_leg_ann')}")
+
+    # ⑨ 分层加权：top_n=5（>3 才触发分层）、让「排名第 4、5 名」上涨
+    #    ⇒ tiered 给它俩各 0.35（5 只里后 2 名分 70%），equal 只给 0.2 ⇒ 应高约 1.75×
+    px9 = pd.DataFrame(1.0, index=t, columns=syms)
+    px9["S3"] = (1.0 + 0.0001) ** np.arange(n_bar)     # 第 4 名涨
+    px9["S4"] = (1.0 + 0.0001) ** np.arange(n_bar)     # 第 5 名涨
+    panel9 = _mk_panel(px9, zero_f)
+    rank9 = pd.DataFrame({s: float(5 - i) for i, s in enumerate(syms)}, index=t)
+    f9 = _to_factor(rank9)
+    eq9 = simulate_strategy(f9, panel9, start="2021-01-01", end="2021-01-31",
+                            min_names=2, top_n=5, exit_rank=5, weight_mode="equal")
+    ti9 = simulate_strategy(f9, panel9, start="2021-01-01", end="2021-01-31",
+                            min_names=2, top_n=5, exit_rank=5, weight_mode="tiered")
+    if not (eq9.get("gross_ann") is not None and ti9.get("gross_ann") is not None):
+        fails.append("⑨ 分层/等权毛收益读数缺失")
+    elif not (ti9["gross_ann"] > eq9["gross_ann"] * 1.2):
+        fails.append(f"⑨ 前 3 名涨时 tiered 应显著高于 equal（>1.2×），"
+                     f"实得 tiered={ti9['gross_ann']:.6f} equal={eq9['gross_ann']:.6f}")
+    return fails
+
+
 def self_test() -> int:
     """缺陷6 回归锁：持有期 h 必须单一注入（H_MAIN/H_ALT），不得有第二处写死。
 
@@ -417,6 +945,9 @@ def self_test() -> int:
         block = self_src.split(f"def {fn}", 1)[-1]
         if "h = H_MAIN if h is None else h" not in block[:400]:
             fails.append(f"{fn} 的 h 默认未回退到 H_MAIN")
+
+    # ④ simulate_strategy（可交易口径）的数学自检
+    fails.extend(_sim_self_test())
 
     if fails:
         print("❌ eval self_test FAIL:")

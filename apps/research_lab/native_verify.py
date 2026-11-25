@@ -49,6 +49,28 @@ import oos_gate  # noqa: E402
 import dedup  # noqa: E402
 
 
+def _metrics_of(met) -> dict:
+    """`met` → JSON 安全 dict。
+
+    🔴 2026-11-24：`met` 里**不全是数字** —— `mode` 是字符串（"ls"/"long"）、`direction` 是 int。
+    早先这里无脑 `float(v)` ⇒ `ValueError: could not convert string to float: 'long'`，
+    5 轮挖掘跑完（4.5 小时）在终验这一步整批 ABORT、OOS 守门一个字没出。
+    凡在 `eval_core` 里「加输出键」，都要回来核这里 —— 判据 = `--self-test` 的「字符串键」两例。
+    """
+    out: dict = {}
+    for k, v in met.items():
+        if isinstance(v, str):
+            out[k] = v
+        elif isinstance(v, bool):
+            out[k] = bool(v)
+        else:
+            try:
+                out[k] = None if pd.isna(v) else float(v)
+            except (TypeError, ValueError):
+                out[k] = None
+    return out
+
+
 def eval_factor_file(factor_path: str | Path, panel: pd.DataFrame,
                      return_values: bool = False, mode: str = "ls"):
     """加载单个 factor.py、算全口径读数、跑 OOS 守门。无效返回 None。
@@ -69,9 +91,28 @@ def eval_factor_file(factor_path: str | Path, panel: pd.DataFrame,
         print(f"  {factor_path.name}: INVALID（返回值非同 index 的 Series）")
         return None
     met, stdout = eval_core.evaluate_factor(s, panel, mode=mode)
-    verdict = oos_gate.judge(met.to_dict(), mode=mode)
+    metd = met.to_dict() if hasattr(met, "to_dict") else dict(met)
+    # 🔴 2026-11-25 老板令：G4 改读**可交易口径**净超额 ⇒ 终验必须真算出 `SIM_net_ann(oos)`。
+    # 口径 = 滞回带（进20出30）+ 逐 bar 真实换手成本 + 面板池（调用方传 92 只面板），
+    # 与引擎同规则；旧口径 `LONG_net_ann(oos,h5)` 实测偏 77pp（docs §20.1/§20.4）。
+    if mode == "long":
+        for tag, s0, s1 in (("dev", eval_core.DEV_START, eval_core.DEV_END),
+                            ("oos", eval_core.OOS_START, eval_core.OOS_END)):
+            sm = eval_core.simulate_strategy(s, panel, top_n=20, exit_rank=30,
+                                             start=s0, end=s1)
+            metd[f"SIM_net_ann({tag})"] = sm.get("net_ann")
+            metd[f"SIM_excess_ann({tag})"] = sm.get("excess_ann")
+            metd[f"SIM_mdd({tag})"] = sm.get("mdd")
+            metd[f"SIM_n_sell({tag})"] = sm.get("n_sell")
+            metd[f"SIM_turnover_day({tag})"] = sm.get("turnover_per_day")
+            metd[f"SIM_year_max({tag})"] = sm.get("year_contrib_max")
+        metd["口径"] = "可交易(进20出30,真实换手成本)"
+    verdict = oos_gate.judge(metd, mode=mode)
+    # 🔴 2026-11-24 修：`met` 里不全是数字 —— `mode` 是字符串（"ls"/"long"），
+    # 早先这里无脑 `float(v)` ⇒ `ValueError: could not convert string to float: 'long'`，
+    # 5 轮挖掘跑完（4.5 小时）在终验这一步整批 ABORT。凡是「加输出键」都要回来核这里。
     rec = {"factor": factor_path.name,
-           "metrics": {k: (None if pd.isna(v) else float(v)) for k, v in met.items()},
+           "metrics": _metrics_of(metd),
            "verdict": verdict}
     return (rec, stdout, s) if return_values else (rec, stdout)
 
@@ -94,7 +135,12 @@ def eval_all(run_dir: str | Path, panel_path: str | Path,
           f"BARS_YEAR={info['bars_year']} H_MAIN={info['h']} H_ALT={info['h5']} mode={mode}")
     factors = sorted(run_dir.glob("factor_r*.py"))
     if not factors:
-        print(f"run 目录无 factor_r*.py：{run_dir}")
+        # 报清楚「查的是哪个绝对目录、里面有什么」—— 2026-11-24 就因为只打印相对路径，
+        # 5 个已交因子被误判成「无文件」，排查时看不出是路径没解析上。
+        near = [p.name for p in sorted(run_dir.glob("*.py"))][:8] if run_dir.is_dir() else []
+        print(f"run 目录无 factor_r*.py：{run_dir.resolve() if run_dir.exists() else run_dir}"
+              f"（目录{'存在' if run_dir.is_dir() else '不存在'}"
+              f"；该目录下的 .py：{', '.join(near) or '无'}）")
         return 1
     # 缓冲：先全评价完，再做候选去重（马甲标注 dup_of/is_representative），最后一次性落盘。
     records: list[dict] = []
@@ -146,15 +192,54 @@ def eval_all(run_dir: str | Path, panel_path: str | Path,
     return 0 if len(records) > 0 else 1
 
 
+def _self_test() -> int:
+    """终验口径的能变红的回归（重点：2026-11-24 那个「终验整批 ABORT」）。"""
+    print("=== 1. _metrics_of：字符串键不能被当数字 ===")
+    cases = []
+    got = _metrics_of({"mode": "long", "IC": 0.03, "ICIR": float("nan"), "direction": 1})
+    cases.append(("mode 原样保留", got.get("mode") == "long"))
+    cases.append(("IC 转 float", got.get("IC") == 0.03))
+    cases.append(("NaN → None", got.get("ICIR") is None))
+    cases.append(("direction 转 float", got.get("direction") == 1.0))
+    # 反例：把 mode 当数字转必炸 —— 这条判据存在的理由就是它
+    try:
+        float("long")  # noqa: F841
+        cases.append(("float('long') 应当报错", False))
+    except ValueError:
+        cases.append(("float('long') 应当报错", True))
+    # 混入不可转的怪值也不许抛
+    got2 = _metrics_of({"x": object()})
+    cases.append(("怪值 → None 不抛", got2.get("x") is None))
+
+    print("=== 2. 频率守门（面板推断 vs eval_core 实际）===")
+    cases.append(("BARS_YEAR 已按面板设过", eval_core.BARS_YEAR >= 365))
+    cases.append(("H_MAIN 与 BARS_YEAR 同量级",
+                  eval_core.H_MAIN == max(1, round(24 * eval_core.BARS_YEAR / 8760))
+                  or eval_core.BARS_YEAR == 365))
+
+    bad = [n for n, ok in cases if not ok]
+    for n, ok in cases:
+        print(("  ✓ " if ok else "  ✗ ") + n)
+    print(f"\n{len(cases) - len(bad)}/{len(cases)} 通过"
+          + ("" if not bad else f"；失败：{bad}"))
+    print("SELFTEST " + ("OK" if not bad else "FAIL"))
+    return 0 if not bad else 1
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="研究工场 · 原生批量评价 + OOS 守门 + 候选去重")
-    ap.add_argument("run_dir", help="含 factor_r*.py 的 run 目录")
-    ap.add_argument("--panel", required=True, help="全窗口面板 parquet（含 OOS）")
+    ap.add_argument("run_dir", nargs="?", help="含 factor_r*.py 的 run 目录")
+    ap.add_argument("--panel", help="全窗口面板 parquet（含 OOS）")
     ap.add_argument("--dedup-mode", choices=("cross_section", "timeseries"),
                     default="cross_section", help="候选相关性口径（默认逐 bar 横截面）")
     ap.add_argument("--mode", choices=("ls", "long"), default="ls",
                     help="评价口径：ls=多空组合（历史默认） / long=纯做多超额（2026-11-24 老板令）")
+    ap.add_argument("--self-test", action="store_true", help="跑本文件口径的自检（不需要 run 目录）")
     a = ap.parse_args(argv)
+    if a.self_test:
+        return _self_test()
+    if not a.run_dir or not a.panel:
+        ap.error("需要 run_dir 与 --panel（或用 --self-test）")
     return eval_all(a.run_dir, a.panel, a.dedup_mode, a.mode)
 
 

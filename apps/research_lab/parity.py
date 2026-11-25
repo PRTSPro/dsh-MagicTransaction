@@ -79,8 +79,10 @@ def main() -> int:
         worst = max(diffs.items(), key=lambda kv: kv[1])
         checked += 1
         flag = "OK " if worst[1] <= args.tol else "DIFF"
+        # ⚠️ 这里打印的是**差值 Δ**，不是读数本身。2026-11-24 我把它误读成「读数是 0」
+        # ⇒ 误判成「比对的是默认 0 值 = 假绿」。`ΔIC=0.00e+00` 恰恰是「完全一致」的意思。
         print(f"[{flag}] {key:<22} {name[:12]} " +
-              " ".join(f"{k}={diffs[k]:.2e}" for k in CHECK_KEYS))
+              " ".join(f"Δ{k}={diffs[k]:.2e}" for k in CHECK_KEYS))
         if worst[1] > args.tol:
             bad.append((key, worst[0], worst[1]))
 

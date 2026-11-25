@@ -13,6 +13,14 @@
   - 两个 driver 的 `_summarize_events` 一字不改即可读出同样的 usage（self_test 用
     真实探测值做逐位对拍，分别喂给两栈的 summarizer）。
 
+🔴 内存硬闸（2026-11-24 整机崩溃事故后加，见 mem_guard.py docstring）：
+   serve 进程一起来就套 Windows Job Object 提交内存上限（默认单进程 4 GB / 整个 job 8 GB），
+   **agent 派生的所有脚本自动继承** ⇒ 谁再写个 12 GB 的探索脚本，是脚本自己 MemoryError，
+   机器活着。另在 `wait()` 里每 5 秒采样 commit（页文件）使用率，连续 3 次越界就 interrupt
+   该轮、返回 `memkill` 状态（不杀 serve、不毁整批）。
+   实测对照：2026-11-24 11:16 的 `_fast_r5.py` 要 9.22 GiB、15:46 的 `_explore.py` 吃到
+   提交 21.7 GB —— 两次都超出物理内存，若当时有这道闸，脚本会被拦住而不会拖垮整机。
+
 🔴 兼容铁律：
   1. 每行用**紧凑 JSON**（separators=(",", ":")）—— `_summarize_events` 用
      `'"status":"error"' in line.lower()` 字面匹配计 rate，带空格会漏判。
@@ -51,6 +59,13 @@ DEFAULT_EXE = r"C:\Users/<user>\AppData\Roaming\npm\opencode.cmd"
 DONE_TYPES = ("session.execution.succeeded", "session.execution.failed",
               "session.execution.interrupted")
 _SRV = None                                                # 模块级常驻单例
+
+# ---------------------------------------------------------------- 内存硬闸参数
+# 2026-11-24 整机崩溃事故（commit 耗尽）后加的防线，口径见 mem_guard.py。
+MEM_PER_PROCESS_MB = int(os.environ.get("ADATA_RESEARCH_MEM_PER_PROC_MB", "4096"))
+MEM_JOB_MB = int(os.environ.get("ADATA_RESEARCH_MEM_JOB_MB", "8192"))
+MEM_PROBE_SEC = float(os.environ.get("ADATA_RESEARCH_MEM_PROBE_SEC", "5"))
+MEM_KILL_STREAK = int(os.environ.get("ADATA_RESEARCH_MEM_KILL_STREAK", "3"))
 
 
 def _resolve_exe(exe: str) -> list[str]:
@@ -91,6 +106,9 @@ class ServeServer:
         self.http = requests.Session()
         self.http.trust_env = False                       # 本机代理环境变量不可用
         self.events: list[dict] = []
+        self.mem_log: list[dict] = []                     # 内存软闸采样历史（归因用）
+        self.mem_guard: object | None = None
+        self.mem_guard_info = ""
         self._lock = threading.Lock()
         self._sse_stop = threading.Event()
         self._sse_err: str | None = None
@@ -102,6 +120,23 @@ class ServeServer:
             args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         self.pid = self.proc.pid
+        # 🔴 内存硬闸：serve 一落地就套 Job Object（子孙继承），赶在 agent 干活之前。
+        self.mem_guard: object | None = None
+        self.mem_guard_info = ""
+        try:
+            import mem_guard as _mg
+            g = _mg.JobGuard(per_process_mb=MEM_PER_PROCESS_MB, job_mb=MEM_JOB_MB,
+                             name=f"adata_research_serve_{self.pid}")
+            attached, why = g.attach(self.pid)
+            if attached:
+                self.mem_guard = g
+                self.mem_guard_info = why
+            else:
+                g.close()
+                self.mem_guard_info = f"⚠️ 硬闸未生效：{why}"
+        except Exception as e:                             # noqa: BLE001
+            self.mem_guard_info = f"⚠️ 硬闸未生效：{type(e).__name__}: {e}"
+        print(f"[serve_bridge] {self.mem_guard_info}", flush=True)
         deadline = time.time() + startup_timeout
         while time.time() < deadline:
             line = self.proc.stdout.readline().decode("utf-8", "replace").strip()
@@ -184,8 +219,16 @@ class ServeServer:
             return len(self.events)
 
     def wait(self, sid: str, start: int, timeout: int) -> tuple[str | None, list[dict]]:
-        """等本 session 的 execution 完成事件；超时返回 (None, 已收集片段)。"""
+        """等本 session 的 execution 完成事件；超时返回 (None, 已收集片段)。
+
+        🔴 内存软闸（2026-11-24 崩溃事故后加）：每 `MEM_PROBE_SEC` 秒采样一次 commit
+        （页文件）使用率，连续 `MEM_KILL_STREAK` 次越界 ⇒ interrupt 该轮并返回
+        `memkill:<原因>`。只 interrupt session、**不杀 serve**（保住复用），也不毁整批
+        —— 已交的 factor_rN.py 仍由主循环照评。采样历史留在 `self.mem_log` 供事后归因。
+        """
         deadline = time.time() + timeout
+        next_probe = time.time() + MEM_PROBE_SEC
+        streak = 0
         while time.time() < deadline:
             with self._lock:
                 seg = self.events[start:]
@@ -195,6 +238,27 @@ class ServeServer:
                     return ev["type"], seg
             if self._sse_err:
                 return "sse_error:" + self._sse_err, seg
+            now = time.time()
+            if now >= next_probe:
+                next_probe = now + MEM_PROBE_SEC
+                ok, why, snap = True, "", {}
+                try:
+                    import mem_guard as _mg
+                    snap = _mg.commit_snapshot()
+                    ok, why = _mg.runtime_ok(snap)
+                except Exception as e:                     # noqa: BLE001
+                    why = f"采样失败 {type(e).__name__}: {e}"
+                self.mem_log.append({"ts": round(now, 1), "ok": ok, "why": why,
+                                     **{k: round(v, 2) for k, v in snap.items()}})
+                if not ok and snap:
+                    streak += 1
+                    if streak >= MEM_KILL_STREAK:
+                        print(f"[serve_bridge] ⚠️ 内存软闸触发（连续 {streak} 次）：{why}"
+                              f" ⇒ interrupt 该轮（不杀 serve）", flush=True)
+                        self.interrupt(sid)
+                        return f"memkill:{why}", seg
+                elif ok:
+                    streak = 0
             time.sleep(0.2)
         return None, self.events[start:]
 
@@ -273,6 +337,9 @@ def serve_round(prompt: str, run: Path, r: int, model: str,
         if done is None:
             status, error, rc = "timeout", f"agent timeout after {timeout}s", 124
             srv.interrupt(sid)
+        elif done.startswith("memkill:"):
+            # 内存软闸：机器快被撑爆 ⇒ 停这一轮（不杀 serve）。已交的 factor 仍会被照评。
+            status, error, rc = "memkill", f"内存软闸中断：{done[len('memkill:'):]}", 137
         elif done != "session.execution.succeeded":
             status, error, rc = "failed", f"serve event: {done}", 1
     except Exception as e:                                 # noqa: BLE001
@@ -287,6 +354,17 @@ def serve_round(prompt: str, run: Path, r: int, model: str,
         for row in rows:
             fh.write(_compact(row) + "\n")
     err.write_text(error or "", encoding="utf-8")
+    # 内存账：硬闸配置 + 本轮采样历史，落 run 目录供事后归因（崩溃复盘就靠这个）。
+    try:
+        rec = {"round": r, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+               "hard_guard": srv.mem_guard_info if srv else "",
+               "hard_guard_active": bool(srv and srv.mem_guard),
+               "per_process_mb": MEM_PER_PROCESS_MB, "job_mb": MEM_JOB_MB,
+               "samples": (srv.mem_log if srv else [])}
+        with (run / "mem_guard.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:                                      # noqa: BLE001
+        pass
     return {"status": status, "exit_code": rc, "elapsed": time.time() - t0,
             "out": out, "err": err, "error": error,
             "pid": srv.pid if srv else None}
@@ -360,12 +438,52 @@ def self_test() -> int:
     # 4) 成功完成事件不产生伪 error 行
     assert _to_legacy({"type": "session.execution.succeeded",
                        "data": {"sessionID": "s1"}}) == []
-    print("SELFTEST OK: serve→legacy 协议对拍全绿（两栈判据零改、读数逐位一致）")
+
+    # 5) 内存软闸判据（注入假快照，能变红）：剩余 commit / 使用率越界必须判 False
+    import mem_guard as _mg
+    cases = [
+        ("commit 快用完（剩余 1 GB）", {"commit_avail_gb": 1.0, "commit_used_pct": 97.0,
+                                        "commit_limit_gb": 34.9}, False),
+        ("commit 使用率超 85%", {"commit_avail_gb": 8.0, "commit_used_pct": 86.0,
+                                 "commit_limit_gb": 34.9}, False),
+        ("健康（剩余 16 GB / 52%）", {"commit_avail_gb": 16.0, "commit_used_pct": 52.0,
+                                      "commit_limit_gb": 34.9}, True),
+        ("恰好等于阈值 4.0 GB / 85%", {"commit_avail_gb": 4.0, "commit_used_pct": 85.0,
+                                       "commit_limit_gb": 34.9}, True),
+    ]
+    for label, snap, want in cases:
+        got, why = _mg.runtime_ok(snap)
+        assert got == want, f"内存软闸[{label}] 判成 {got}（应 {want}，原因 {why or '无'}）"
+        print(f"  [mem] {label} ⇒ {'放行' if got else '拦下 ✓'}")
+    print("SELFTEST OK: serve→legacy 协议对拍 + 内存软闸判据全绿"
+          "（两栈判据零改、读数逐位一致）")
     return 0
+
+
+def probe_guard() -> int:
+    """起一次真 serve，验证 Job Object 硬闸**真的套上了**（不调 LLM、不花钱）。
+
+    这是唯一能证明硬限生效的判据：`mem_guard_info` 必须含「已套提交内存上限」且
+    `mem_guard` 非空。若报「硬闸未生效」（多半是当前进程已在别人的 job 里、系统不支持
+    嵌套），必须当场看见 —— 不能等到出事才发现闸没关。
+    """
+    srv = get_server()
+    try:
+        active = bool(srv.mem_guard)
+        print(f"serve pid={srv.pid}")
+        print(f"硬闸：{'✓ 生效' if active else '✗ 未生效'} — {srv.mem_guard_info}")
+        if not active:
+            print("   处置：① 确认本机 Windows 8+（嵌套 job 支持）② 或把 driver 直接跑在"
+                  "非 job 环境（计划任务/裸 cmd）③ 软闸与 TASK_TMPL 纪律仍在，但不是硬限")
+        return 0 if active else 1
+    finally:
+        close_server()
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="OpenCode 常驻 serve 桥接自检")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--probe-guard", action="store_true",
+                    help="起一次真 serve 验证 Job Object 硬闸真套上了（不调 LLM、不花钱）")
     a = ap.parse_args()
-    sys.exit(self_test() if a.self_test else self_test())
+    sys.exit(probe_guard() if a.probe_guard else self_test())

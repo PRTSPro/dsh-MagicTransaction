@@ -56,8 +56,8 @@ def build_panel(start: str, end: str, top: int, freq: str = "1d",
                日频取当日末值，1h 取该小时末值（`arg_max(col, ts)`，不用 last 以免依赖扫描顺序）。
                ⚠️ metrics 只覆盖部分标的（2026-11 实测 669 只），缺的标的这三列为 NaN。
     """
-    if freq not in ("1d", "1h"):
-        raise ValueError(f"freq 只支持 1d/1h，收到 {freq!r}")
+    if freq not in ("1d", "1h", "4h"):
+        raise ValueError(f"freq 只支持 1d/1h/4h，收到 {freq!r}")
     con = duckdb.connect()
     # 内存与溢写（AGENTS.md 内存红线：任何操作不得超 85%）。metrics_5m 有 1.6 亿行，
     # 不加 temp_directory 时内存连接 OOM 而非溢写 ⇒ 必须显式给溢写盘。
@@ -126,13 +126,22 @@ def build_panel(start: str, end: str, top: int, freq: str = "1d",
         WHERE u.is_tradable AND u.qv_rank <= {top}
         ORDER BY k.symbol, k.d
         """
-    else:  # 1h
+    else:  # 1h / 4h
+        # 2026-11-25 老板令「降到 4h」：kline 原生就有 `freq='4h'`（3,047,615 行 / 529 标的 /
+        # 2020-01-01~2026-11-24），桶边界 UTC 00/04/08/12/16/20，**不需要从 1h 聚合**。
+        # funding / metrics_5m 用同一个 4h 桶对齐（`floor(epoch/14400)*14400`，等价 time_bucket）。
+        _bar_sec = 3600 if freq == "1h" else 14400
+        _ts_end = "23:00:00" if freq == "1h" else "20:00:00"
+        _bucket = (
+            "date_trunc('hour', {c})" if freq == "1h"
+            else f"to_timestamp(floor(epoch({{c}}) / {_bar_sec}) * {_bar_sec})"
+        )
         metric_cols = (",\n               mt.oi, mt.lsr, mt.taker_ls" if with_metrics else "")
         metric_join = ("\n        LEFT JOIN mt ON mt.symbol = k.symbol AND mt.d = k.d"
                        if with_metrics else "")
         metric_cte = (f"""
         , mt AS (
-            SELECT m.symbol, date_trunc('hour', m.ts) AS d,
+            SELECT m.symbol, {_bucket.format(c="m.ts")} AS d,
                    arg_max(m.sum_open_interest, m.ts) AS oi,
                    arg_max(m.count_long_short_ratio, m.ts) AS lsr,
                    avg(m.sum_taker_long_short_vol_ratio) AS taker_ls
@@ -146,8 +155,8 @@ def build_panel(start: str, end: str, top: int, freq: str = "1d",
                    trades, taker_buy_volume,
                    CASE WHEN volume > 0 THEN taker_buy_volume / volume ELSE NULL END AS taker_buy_ratio
             FROM kline
-            WHERE freq = '1h' AND ts >= TIMESTAMP '{start} 00:00:00'
-              AND ts <= TIMESTAMP '{end} 23:00:00'
+            WHERE freq = '{freq}' AND ts >= TIMESTAMP '{start} 00:00:00'
+              AND ts <= TIMESTAMP '{end} {_ts_end}'
         ),
         u AS (
             SELECT symbol, trade_date AS d, qv_20d, is_tradable,
@@ -156,7 +165,7 @@ def build_panel(start: str, end: str, top: int, freq: str = "1d",
             WHERE trade_date >= DATE '{start}' AND trade_date <= DATE '{end}'
         ),
         f AS (
-            SELECT symbol, date_trunc('hour', funding_time) AS d,
+            SELECT symbol, {_bucket.format(c="funding_time")} AS d,
                    sum(funding_rate) AS funding_sum,
                    avg(funding_rate) AS funding_mean,
                    count(*) AS funding_n
