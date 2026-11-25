@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,9 @@ import pandas as pd
 from .errors import BadArgs
 
 BAR_COLUMNS = ("ts_code", "time", "open", "high", "low", "close", "vol", "amount")
+
+#: `stage()` 的表名白名单（合法标识符；`bars`/`ind` 另在 `stage()` 里显式拒绝）
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 # 🔴 策略执行连接的资源三项（2026-10-15 修 D7 · DuckDB 溢写堆积）——
 # 证据：`工作区\加密做空策略_20261015\D7_溢写证据.md`
@@ -234,6 +238,48 @@ class StrategyContext:
             return self._con.execute(query).df()
         except duckdb.Error as e:
             raise BadArgs(f"ctx.sql 执行失败：{e}") from e
+
+    def stage(self, name: str, data: pd.DataFrame) -> str:
+        """把 DataFrame 注册成连接内**临时表**，供 `sql_signal()` 的 SQL 引用（返回表名）。
+
+        ## 为什么需要（2026-11-26 · 滞回带持仓）
+
+        引擎的 `target_portfolio` 只吃"每根 bar 的目标权重"，**不吃持仓状态**；而研究层
+        的选股规则是**路径依赖**的（进前 k、掉出前 xr 才卖）—— 这种规则写不进一条纯
+        `SELECT`（要逐 bar 递归）。策略侧的正当分工是：
+
+        1. 重活照旧交给 `ctx.sql()`（窗口函数在 DuckDB 里跑，零 pandas 中转）；
+        2. **只剩状态机那一步**（O(bar × 持仓数)，研究层同款）在策略里做；
+        3. 结果用 `stage()` 暂存成临时表，`sql_signal()` 一条 SELECT 读出去。
+
+        这不绕开 SQL：决策仍由**一条 SQL** 产生（临时表只是它的输入之一）。
+        `run_to_parquet` 的 `DESCRIBE`/`COPY` 复用 `ctx._duck()`（`runner.py`），
+        与 `bars`/`ind` 视图**同一个连接**，语义完全一致。
+
+        ## 约束（都 fail-closed，不静默降级）
+
+        * 仅 **bars=parquet 快照路径** 模式可用 —— 与 `sql_signal()` 同一条理由
+          （决策 SQL 只在快照链路上执行；DataFrame 模式下没有 `sql_signal` 可用）；
+        * `name` 必须是合法标识符，且**不得撞**内置视图 `bars`/`ind`
+          （撞了 DuckDB 会静默取到旧视图，是最难查的一类错）；
+        * `data` 非空、列名唯一 —— 空表 = "一条决策都没有"，那种策略应当报错而不是
+          静默空跑；列名重复会让 DuckDB 自动改名，消费侧拿到意料之外的列。
+        """
+        if self._path is None:
+            raise BadArgs("stage() 仅在 bars=parquet 快照路径模式下可用（与 sql_signal 同一条理由）")
+        if not isinstance(name, str) or _IDENT_RE.fullmatch(name) is None:
+            raise BadArgs(f"stage() 表名须为合法标识符 [A-Za-z_][A-Za-z0-9_]*，得到 {name!r}")
+        if name in ("bars", "ind"):
+            raise BadArgs(f"stage() 表名 {name!r} 与内置视图冲突（换个名字）")
+        if not isinstance(data, pd.DataFrame):
+            raise BadArgs(f"stage() 只接受 DataFrame，得到 {type(data).__name__}")
+        if data.empty:
+            raise BadArgs("stage() 拒绝空表：空表 = 一条决策都没有（要表达'无持仓'请给一行哨兵）")
+        if data.columns.duplicated().any():
+            dup = sorted({str(c) for c in data.columns[data.columns.duplicated()]})
+            raise BadArgs(f"stage() 列名重复：{dup}")
+        self._duck().register(name, data)
+        return name
 
     def sql_signal(self, query: str) -> "SqlSignal":
         """声明全量 SQL 信号（返回 SqlSignal 哨兵）：供 run_to_parquet 零中转执行。
