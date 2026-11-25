@@ -47,6 +47,7 @@ import numpy as np
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 sys.path.insert(0, r"E:\A-data\scripts\v2\质检")
+from 路径 import ROOT  # noqa: E402  三层根唯一来源（H79 溢写目录派生，不写盘符字面量）
 
 from 因子统计 import _spearman, newey_west          # noqa: E402  （同一 oracle 的统计量，单一来源）
 from 宽度 import ljust as _wljust, rjust as _wrjust  # noqa: E402  中文列按显示宽度补位（DEF-20261110-78）
@@ -335,6 +336,7 @@ def run_panel(start: str, end: str, as_json: bool = False) -> int:
 
     con = duckdb.connect()
     con.execute("SET memory_limit='4GB'")
+    con.execute(f"SET temp_directory='{(ROOT / '_tmp' / 'duck_spill').as_posix()}'")  # H79：内存超限时溢写到盘（防 OOM，AGENTS 硬约束 8）
     lake_attach(con, "biz", ro=True, use=True)
     s = f"{start[:4]}-{start[4:6]}-{start[6:8]}"
     e = f"{end[:4]}-{end[4:6]}-{end[6:8]}"
@@ -453,6 +455,7 @@ def main(argv=None) -> int:
         from lakedb import lake_attach
         con = duckdb.connect()
         con.execute("SET memory_limit='4GB'")
+        con.execute(f"SET temp_directory='{(ROOT / '_tmp' / 'duck_spill').as_posix()}'")  # H79：内存超限时溢写到盘（防 OOM，AGENTS 硬约束 8）
         lake_attach(con, "biz", ro=True, use=True)
         b = market_breadth(con, args.start, args.end)
         con.close()

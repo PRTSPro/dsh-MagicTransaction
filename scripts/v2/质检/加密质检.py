@@ -3987,18 +3987,44 @@ C13_NON_DATA_STEPS = frozenset({"b8", "b9"})
 def c1_progress(rounds: int = C13_ROUNDS, root=None) -> dict:
     """从日更台账取最近 `rounds` 轮 ⇒ `{"rounds":[{…}], "dir":str}`（另留旧键 `rows`）。
 
+    🔴 **必须读两类台账**（2026-11-24 修 C13 假红，本单）：台账文件名前缀 = `日更机械.py`
+    写盘时的 **phase 名**（`机械_{a.phase}_{stamp}.json`，见 `日更机械.py` 里那行
+    `(STATE / f"机械_{a.phase}_{stamp}.json").write_text(…)`）⇒ 同一套 step 结构散在：
+      · `机械_crypto_*.json`      —— `--phase crypto`：**带闸小时轮**（闸开才会跑整步集）；
+      · `机械_cryptobatch_*.json` —— `--phase cryptobatch`：**每日集中批处理**（步集的正常载体；
+        08:30 主跑 + 中断后的 catchup 都落这一类）。
+    漏读第二类 ⇒ 最近一次**真推进轮**根本不在窗口里 ⇒ C13 只能锚在上一个 `--phase crypto`
+    的全量轮上 ⇒ 判「链没在推进」（2026-11-24 现场：11-23T09:21 的 cryptobatch 轮 b0~b7/b9
+    全 rc=0、库内 11-22 已齐 522 只，但 C13 仍报 11-21T15:15 没推进）。
+    ⚠️ 两类**按台账时间戳混排**，不许按文件名排序：`机械_crypto_` 的 `_`(0x5F) <
+    `机械_cryptobatch_` 的 `b`(0x62) ⇒ 直接 `sorted()` 会把整类 cryptobatch 排到另一侧，
+    `files[-rounds:]` 取错窗口（窗口一错，形态判定就跟着错）。
+
     每轮的字段（**取不到就给 None，不编数**）：
       `ts`（started）· `rows`（`rows=`）· `files`（`原始层 N 份文件`）·
       `deferred`（`未跑(预算) N`）· `failed`（`失败 N`）· `elapsed_s`（**整轮**墙钟）·
       `has_c1`（这一轮到底跑没跑 c1 —— `SKIP(busy)`/让路失败的台账没有 c1 步）·
-      `verdict`（台账结论）。
+      `verdict`（台账结论）· `phase`（台账 phase 名）·
+      `manual`（这轮是**人工只跑部分步**：任一 step `state == "skipped(人工)"` ——
+        `--only`/`--skip` 的产物；它的"没 ok 的步"是**人没让跑**，不是失败，见 `c13_shape`）。
     读不到台账目录（路径变了）⇒ 空表，调用侧记 SKIP 并说明 —— **不当通过**。
     """
     import glob                                                    # noqa: PLC0415
     import re                                                      # noqa: PLC0415
     from pathlib import Path as _P                                 # noqa: PLC0415
     base = root or (_P(__file__).resolve().parents[3] / "_state" / "日更")
-    files = sorted(glob.glob(str(_P(base) / "机械_crypto_*.json")))
+    # 台账类 = phase 名；新增 phase 若也承载批处理步集，必须加进这里（否则又是一类看不见的轮）
+    _pats = ("机械_crypto_*.json", "机械_cryptobatch_*.json")
+    # 时间戳 = 台账文件名里的 `YYYYMMDD-HHMMSS`（真台账用 `-`；自检写盘沿用 `T` 分隔，两种都认）
+    pat_stamp = re.compile(r"机械_crypto(?:batch)?_(\d{8})[T-](\d{6})")
+
+    def _sort_key(pth: str):
+        m = pat_stamp.search(_P(pth).name)
+        # 时间戳优先；认不出时间戳的文件（理论上没有）退回文件名，且排在同类最前
+        return ((f"{m.group(1)}{m.group(2)}" if m else ""), _P(pth).name)
+
+    files = sorted({p for pat in _pats for p in glob.glob(str(_P(base) / pat))},
+                   key=_sort_key)
     pat_rows = re.compile(r"rows=(\d+)")
     pat_files = re.compile(r"原始层\s*(\d+)\s*份文件")
     pat_defer = re.compile(r"未跑\(预算\)\s*(\d+)")
@@ -4010,7 +4036,8 @@ def c1_progress(rounds: int = C13_ROUNDS, root=None) -> dict:
             d = json.loads(_P(f).read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
             continue
-        step = next((s for s in (d.get("steps") or []) if s.get("id") == "c1"), None)
+        steps_all = d.get("steps") or []
+        step = next((s for s in steps_all if s.get("id") == "c1"), None)
         tail = " ".join((step or {}).get("tail") or [])
         m_rows, m_files = pat_rows.search(tail), pat_files.search(tail)
         m_def, m_fail = pat_defer.search(tail), pat_fail.search(tail)
@@ -4020,6 +4047,13 @@ def c1_progress(rounds: int = C13_ROUNDS, root=None) -> dict:
             el = None
         got.append({"ts": str(d.get("started") or "")[:19],
                     "verdict": str(d.get("verdict") or ""),
+                    # 🆕 2026-11-24：台账 phase 名（crypto / cryptobatch）—— 墙钟判据按类作用域
+                    #    （批处理轮的正常墙钟 1396~9130s，见 `c13_c1_progress` ②）
+                    "phase": str(d.get("phase") or ""),
+                    # 🆕 2026-11-24：**人工只跑部分步**（`--only`/`--skip` ⇒ `skipped(人工)`）——
+                    #    这类轮既不是推进证据（步没让跑完）、也不是停滞证据（不是失败）
+                    "manual": any(str(x.get("state") or "") == "skipped(人工)"
+                                  for x in steps_all),
                     "has_c1": step is not None,
                     # 🆕 2026-11-01：这一轮**一共跑了几步** —— 0 步 = 批处理闸关（新架构的正常形态）
                     "steps_n": len(d.get("steps") or []),
@@ -4163,15 +4197,30 @@ def c13_shape(rounds_in: list, *, stall: int = C13_STALL,
     库那天早上刚补齐 ⇒ **PASS（假绿）**。⇒ 这里先挑出**实质轮**（`steps_n>0`），再在**整个
     深扫窗口**（`C13_SCAN` 份）里找最近的批处理形态轮 —— 它之后的 0 步轮 / 让路轮 / b5 通道轮
     **一律不能洗白**它。
+
+    🔴 2026-11-24（本单，**C13 假红**）：台账有**两类**（phase 名进文件名，见 `c1_progress`）——
+    批处理步集的正常载体是 `机械_cryptobatch_*.json`。只读 `机械_crypto_*` ⇒ 最近的真推进轮
+    不进窗口 ⇒ 冤枉判红。同时新出现的第三类"无证据轮"：**人工只跑部分步**
+    （`--only`/`--skip` ⇒ `skipped(人工)`，2026-11-13/11-17/11-18/11-19 各有实测）——
+    它**不占位**（否则锚点落在它身上 ⇒ 假红），也**不洗白**（整轮排除 ⇒ 更早的真 FAIL 仍是锚点）。
     """
     ch = set(b5_channel or ())
     allr = list(rounds_in or [])
-    subs = [r for r in allr if (r.get("steps_n") or 0) > 0]        # 实质轮：0 步不占位
+    # 🆕 2026-11-24：**人工只跑部分步**的轮（`--only`/`--skip` ⇒ `skipped(人工)`）**不占位** ——
+    #   它的"没 ok 的步"是**人没让跑**（`skipped(人工)` 的步连 `critical` 键都没有），
+    #   既不是推进证据、也不是停滞证据。若让它占位：锚点会落在它身上 ⇒ 冤枉判红"链没在推进"；
+    #   若把它当 0 步轮：又会让更早的真 FAIL 被挤掉 ⇒ 也不行 ⇒ 只能**整轮排除**（不占位、不洗白）。
+    mann = [r for r in allr if r.get("manual")]
+    subs = [r for r in allr
+            if (r.get("steps_n") or 0) > 0 and not r.get("manual")]  # 实质轮：0 步/人工轮不占位
     if not subs:
+        _why = ("全是 0 步：闸关/让路" if not mann else
+                f"全是 0 步或人工只跑部分步的轮（后者 {len(mann)} 份，`skipped(人工)` 不计证据）")
+        _win = ([r for r in allr if not r.get("manual")] or allr)[-stall:]
         return {"kind": "idle",
-                "detail": f"深扫 {len(allr)} 份台账里**一个实质轮都没有**（全是 0 步：闸关/让路）",
+                "detail": f"深扫 {len(allr)} 份台账里**一个实质轮都没有**（{_why}）",
                 # win 仍给尾 `stall` 份（都是 0 步轮）—— 调用侧要用它数"让路 N 轮"进 detail
-                "anchor": None, "win": allr[-stall:], "bad": []}
+                "anchor": None, "win": _win, "bad": []}
     batch = [r for r in subs if not r.get("has_c1") and not _round_benign_b5(r, ch)]
     c1s = [r for r in subs if r.get("has_c1")]
     # 老架构（c1）与批处理架构取**较近**的那一类：c1 已于 2026-10-31 停用，两代不同窗；
@@ -4211,6 +4260,10 @@ def c13_shape(rounds_in: list, *, stall: int = C13_STALL,
     _bits = []
     if idle_after:
         _bits.append(f"{len(idle_after)} 个 0 步轮（闸关/让路）")
+    if mann:
+        _man_after = [r for r in mann if str(r.get("ts") or "") > _ats]
+        if _man_after:
+            _bits.append(f"{len(_man_after)} 个人工只跑部分步的轮（`--only`/`--skip`）")
     if after:
         _bits.append(f"{len(after)} 个实质轮（"
                      + "、".join(f"{str(r.get('ts'))[5:16]}"
@@ -4306,7 +4359,8 @@ def c13_c1_progress(rep: Report, *, rounds: int = C13_ROUNDS, stall: int = C13_S
                     max_round_s: float = C13_ROUND_MAX_S, since: str = C13_ROUND_MAX_SINCE,
                     root=None, gate_state: dict | None = None) -> None:
     """C13：①新架构下判「批处理闸关时库内该日齐不齐」/ 老架构下判「下轮续必须真前进」；
-    ②单轮墙钟 ≤ `max_round_s`。
+    ②单轮墙钟 ≤ `max_round_s`（**作用域 = 小时链轮** `机械_crypto_*`；批处理轮另有步预算，
+    见 ② 那段注释 —— 2026-11-24）。
 
     🔴 **2026-11-01 口径对齐（口径不符 ⇒ 改判据，不是放宽）**：老板 2026-10-31 令把加密日更
     从"每小时只落原始层（c1 滚动取数）"改成"**每天一次集中批处理**"，`--phase crypto` 退化为
@@ -4328,6 +4382,13 @@ def c13_c1_progress(rep: Report, *, rounds: int = C13_ROUNDS, stall: int = C13_S
       · `ok` ⇒ 继续判墙钟。
     另：批处理轮"推进没推进"按**数据步**判（`bad_steps` 减 `C13_NON_DATA_STEPS`），
     **不用整轮 `verdict`** —— verdict 含 b8（离线质检 = 本文件）⇒ 自指永久红。
+
+    🔴 **2026-11-24（本单，C13 假红）**：台账按 **phase 名**分文件（`机械_crypto_*` /
+    `机械_cryptobatch_*`），而每日集中批处理落的是**后者**。只读前者 ⇒ 08:30 主跑与 catchup
+    的批处理轮**整类不可见** ⇒ "最近一次推进轮"只能是上一个 `--phase crypto` 全量轮 ⇒
+    误报「链没在推进」。⇒ `c1_progress` 现在按**台账时间戳混排**读两类（不用文件名排序，
+    因为 `机械_crypto_` 的 `_` < `机械_cryptobatch_` 的 `b`）；人工 `--only`/`--skip` 的轮
+    （`skipped(人工)`）不占位、也不洗白（见 `c13_shape`）。
     """
     prog = c1_progress(rounds=rounds, root=root)
     allr = prog["rounds"]
@@ -4415,10 +4476,17 @@ def c13_c1_progress(rep: Report, *, rounds: int = C13_ROUNDS, stall: int = C13_S
                 f"{shape['detail']}{_src}｜{det}｜{_hint}")
         return
     # ② 单轮墙钟（存量/增量分界见 `C13_ROUND_MAX_SINCE`）
-    over_new = [r for r in allr
+    #    🔴 2026-11-24（本单）：**只看小时链轮**（`机械_crypto_*` = `--phase crypto`）。
+    #    `C13_ROUND_MAX_S=1800` 写的是「**小时链**单轮墙钟上限」，而批处理轮（`--phase cryptobatch`）
+    #    实测墙钟 **1396~9130s（24 轮，中位 ≈8000s）** —— 光 b0 一步就 `--budget 7320`（见
+    #    `日更机械.py` 的 b0 argv）。拿小时链上限去量批处理轮 ⇒ **每个批处理日必红** ⇒ 会被无视的判据。
+    #    ⚠️ 本轮**不改阈值**：这条判据自 2026-10-27 落地起，窗口里就只有 `机械_crypto_*`
+    #    （批处理台账当时根本不进窗口）⇒ 这里只是**保住原来就有的作用域**，不是放宽。
+    _wall = [r for r in allr if (r.get("phase") or "") != "cryptobatch"]
+    over_new = [r for r in _wall
                 if r.get("elapsed_s") is not None and r["elapsed_s"] > max_round_s
                 and r["ts"] >= since]
-    over_old = [r for r in allr
+    over_old = [r for r in _wall
                 if r.get("elapsed_s") is not None and r["elapsed_s"] > max_round_s
                 and r["ts"] < since]
     if over_new:
@@ -7338,8 +7406,12 @@ def _selftest_c13_cases() -> list:
     #     · 把形态窗口换回 `allr[-stall:]`（"最近 N 轮"口径）⇒ ⑰⑲㉑ 变绿；
     #     · 拿整轮 `verdict` 判批处理轮成败（= 把 b8 移出 `C13_NON_DATA_STEPS`）⇒ ⑱ 变红（自指永久红）；
     #     · 让 0 步轮当"最新形态"覆盖前面的批处理结论 ⇒ ⑲⑳ 判反。
-    def _ledger_batch(root, stamp, states, *, elapsed=1375.6, verdict="FAIL"):
-        """批处理轮台账：**逐步指定 state**（照真实现场：`skipped(...)` 的步**不给** `critical` 键）。"""
+    def _ledger_batch(root, stamp, states, *, elapsed=1375.6, verdict="FAIL", phase="crypto"):
+        """批处理轮台账：**逐步指定 state**（照真实现场：`skipped(...)` 的步**不给** `critical` 键）。
+
+        `phase` 决定文件名前缀 —— 真台账的文件名前缀 = `日更机械.py` 写盘时的 **phase 名**
+        （`机械_crypto_*` / `机械_cryptobatch_*`），两类**都要能被 `c1_progress` 读到**。
+        """
         steps = []
         for sid, stt in states:
             d = {"id": sid, "name": f"批处理步 {sid}",
@@ -7348,9 +7420,9 @@ def _selftest_c13_cases() -> list:
             if not str(stt).startswith("skipped"):
                 d["critical"] = sid not in ("b0b", "b0c", "b0d", "b8")
             steps.append(d)
-        doc = {"schema": 1, "started": stamp, "phase": "crypto", "verdict": verdict,
+        doc = {"schema": 1, "started": stamp, "phase": phase, "verdict": verdict,
                "elapsed_s": elapsed, "steps": steps}
-        (_P13(root) / f"机械_crypto_{stamp.replace(':', '').replace('-', '')}.json"
+        (_P13(root) / f"机械_{phase}_{stamp.replace(':', '').replace('-', '')}.json"
          ).write_text(_json.dumps(doc, ensure_ascii=False), encoding="utf-8")
 
     _B11 = ("b0", "b0b", "b0c", "b0d", "b1", "b2", "b3", "b4", "b7", "b8", "b9")
@@ -7400,6 +7472,80 @@ def _selftest_c13_cases() -> list:
     cases.append(("C13㉒ 形态窗口没被放宽（深扫窗口 ≥ 240 份 > 浅窗 6 份；stall 仍 ≤ 3）",
                   C13_SCAN >= 240 and C13_SCAN > C13_ROUNDS and C13_STALL <= 3,
                   f"scan={C13_SCAN} rounds={C13_ROUNDS} stall={C13_STALL}"))
+
+    # ㉓~㉖ 2026-11-24（**C13 假红** · 台账分两类）：批处理步集的**正常载体**是
+    #   `机械_cryptobatch_*.json`（文件名前缀 = `日更机械.py` 写盘时的 phase 名；08:30 主跑与
+    #   中断后的 catchup 都落这一类），`机械_crypto_*` 只有"闸开的全量小时轮"才是批处理形态。
+    #   现场（11-24 02:4x 离线全档）：11-23T09:21 的 cryptobatch 轮 b0~b7/b9 全 rc=0、库内 11-22
+    #   已齐 522 只，但 C13 因**整类不可见**而锚在 11-21T15:15 ⇒ 报「链没在推进」。
+    #   负例化身（任一条回退 ⇒ 本组必红）：
+    #     · glob 改回只 `机械_crypto_*.json` ⇒ ㉓ 红（假红）、㉕ 绿（假绿）；
+    #     · 混排改回 `sorted()` 文件名 ⇒ ㉔ 红（窗口取错）；
+    #     · 去掉 `manual` 排除 ⇒ ㉖ 红（锚点落到人工轮上）；
+    #     · 把批处理轮也塞进 1800s 墙钟 ⇒ ㉓ 红（该轮实测 4314s）。
+    _ST_OK8 = [(i, ("fail" if i == "b8" else "ok")) for i in _B11]   # 真实 09:21 形态：只 b8 红
+
+    def _mk_merge():
+        """`[11-21T15:15 --phase crypto 全量轮 FAIL] + 3 个 0 步轮 + [11-23T09:21 cryptobatch 轮 数据步全 ok]`。"""
+        def b(root):
+            _ledger_batch(root, "2026-11-21T15:15:03", _ST_FAIL)
+            for k in range(3):
+                _ledger0(root, f"2026-11-22T{k:02d}:37:03", verdict="SKIP(busy)")
+            _ledger_batch(root, "2026-11-23T09:21:50", _ST_OK8, phase="cryptobatch",
+                          elapsed=4314.1)          # 真实现场墙钟（> 1800s）
+        return b
+
+    s23, d23 = _run(_mk_merge(), gate_state=_GATE_OK)
+    cases.append(("C13㉓ **本单病灶**：最近一次真推进轮在 `机械_cryptobatch_*`（11-23T09:21，数据步全 ok）"
+                  " ⇒ **PASS**（改前该类整类不可见 ⇒ 锚在 11-21 的全量轮 ⇒ 假红 FAIL）；"
+                  "该轮墙钟 4314s **不触发**小时链的 1800s 判据",
+                  s23 == "PASS" and "最近一次批处理轮 11-23T09:21" in d23, f"{s23}｜{d23[:240]}"))
+
+    def _mk_order():
+        """5 份台账**两类交错**（crypto 与 cryptobatch 交替），用于验"按时间戳混排"取窗口。"""
+        def b(root):
+            _ledger_batch(root, "2026-11-22T11:00:03", _ST_OK)
+            _ledger_batch(root, "2026-11-22T15:15:03", _ST_OK, phase="cryptobatch")
+            _ledger_batch(root, "2026-11-23T09:21:50", _ST_OK, phase="cryptobatch")
+            _ledger_batch(root, "2026-11-23T11:15:03", _ST_OK)
+            _ledger_batch(root, "2026-11-23T15:15:03", _ST_OK)
+        return b
+
+    with _tf.TemporaryDirectory() as _dord:
+        _mk_order()(_dord)
+        _got3 = [r["ts"][5:16] for r in c1_progress(rounds=3, root=_dord)["rounds"]]
+    cases.append(("C13㉔ 两类台账**按时间戳混排**取窗口（`rounds=3` ⇒ 末 3 轮 = 11-23T09:21/11:15/15:15）。"
+                  "按文件名 `sorted()` 会把 `机械_crypto_` 整类排在前面（`_`0x5F < `b`0x62）"
+                  "⇒ 取到 11-22T11:00 并漏掉 11-23T09:21",
+                  _got3 == ["11-23T09:21", "11-23T11:15", "11-23T15:15"], f"{_got3}"))
+
+    def _mk_cb_fail():
+        """深扫里**只有** `机械_cryptobatch_*` 且该轮数据步失败（b1 fail / b2b3b4b7 skipped）。"""
+        def b(root):
+            _ledger0(root, "2026-11-22T15:15:03", verdict="SKIP(busy)")
+            _ledger_batch(root, "2026-11-23T09:21:50", _ST_FAIL, phase="cryptobatch",
+                          elapsed=4314.1)
+        return b
+
+    s25, d25 = _run(_mk_cb_fail(), gate_state=_GATE_OK)
+    cases.append(("C13㉕ **反证不是洗白**：唯一一类可见轮是 `机械_cryptobatch_*` 且它**数据步失败**"
+                  " + 库内该日已齐 ⇒ **FAIL**（改前：该类不可见 ⇒ idle ⇒ 改问库内 ⇒ 假绿 PASS）",
+                  s25 == "FAIL" and "没有推进" in d25, f"{s25}｜{d25[:240]}"))
+
+    _ST_MANUAL = [(i, ("ok" if i == "b0" else "skipped(人工)")) for i in _B11]
+
+    def _mk_manual_after():
+        """11-21 FAIL 全量轮 + 其后一轮**人工 `--only`**（`skipped(人工)`，2026-11-13/17/18/19 有实测）。"""
+        def b(root):
+            _ledger_batch(root, "2026-11-21T15:15:03", _ST_FAIL)
+            _ledger_batch(root, "2026-11-23T03:16:48", _ST_MANUAL, phase="cryptobatch",
+                          elapsed=1197.9)
+        return b
+
+    s26, d26 = _run(_mk_manual_after(), gate_state=_GATE_OK)
+    cases.append(("C13㉖ 人工 `--only` 轮（`skipped(人工)`）**不占位、也不洗白**：锚点仍是 11-21 的真 FAIL "
+                  "⇒ **FAIL**（去掉 `manual` 排除 ⇒ 锚点落到人工轮上、`skipped(人工)` 步被当成失败）",
+                  s26 == "FAIL" and "批处理形态轮** 11-21T15:15" in d26, f"{s26}｜{d26[:240]}"))
     return cases
 
 

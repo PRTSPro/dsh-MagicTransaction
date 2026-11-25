@@ -40,6 +40,7 @@ from datetime import datetime
 import numpy as np
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
+from 路径 import ROOT  # noqa: E402  三层根唯一来源（H79 溢写目录派生，不写盘符字面量）
 
 NW_LAG_RULE = "int(4*(n/100)**(2/9))"          # 原版口径（Newey-West 建议式）
 _rebalance_rules = ((1, 3, 1), (3, 10, 5), (10, 30, 10))   # [lo, hi) → 推荐周期
@@ -571,6 +572,7 @@ def run_panel(start: str, end: str, limit: int, as_json: bool = False) -> int:
 
     con = duckdb.connect()
     con.execute("SET memory_limit='4GB'")
+    con.execute(f"SET temp_directory='{(ROOT / '_tmp' / 'duck_spill').as_posix()}'")  # H79：内存超限时溢写到盘（防 OOM，AGENTS 硬约束 8）
     lake_attach(con, "biz", ro=True, use=True)
     s = f"{start[:4]}-{start[4:6]}-{start[6:8]}"
     e = f"{end[:4]}-{end[4:6]}-{end[6:8]}"

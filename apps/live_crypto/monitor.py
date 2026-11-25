@@ -236,10 +236,19 @@ def _drop_symbols(path: Path, syms: list[str]) -> dict[str, Any]:
         # 缓存不存在 = 本来就没有行可删。修复 ② 后"空缓存"会让 short=全部请求标的，
         # 这里若不挡住，`pd.read_parquet(path)` 会 FileNotFoundError（旧实现 short 恒空，踩不到）。
         return {"dropped": 0, "rows": 0}
-    import pandas as pd                                    # noqa: PLC0415
-    df = pd.read_parquet(path)
-    keep = df[~df["ts_code"].isin(syms)]
-    dropped_rows = int(len(df) - len(keep))
+    import pyarrow.parquet as pq                           # noqa: PLC0415
+    # 🔴 内存红线（2026-11-24）：原实现 `pd.read_parquet(path)` 把**整表**读进来再筛掉要删的
+    #    标的（bars_cache 是全历史多标的表，实测 15m 缓存 60.7MB / 218.9 万行）。改成把筛选
+    #    下推给 pyarrow 行级 filter：被删标的的行从不进内存 ⇒ 峰值与"留下的行数"成正比。
+    #    实测（`工作区/_devmem_20261124/_parity_drop_symbols.py`，删 3 只、源 60.7MB/218.9 万行）：
+    #    结果表逐值相同，峰值 RSS 607MB → 553MB；删得越多省得越多（本函数正是删大面积空洞标的）。
+    #    ⚠️ `not in` 对 NULL ts_code 的行为与 `~isin` 不同（NULL 行被滤掉）：这种行本来就是垃圾，
+    #    滤掉后该标的变成"无记录" ⇒ 下一轮 seed 整段重拉，自愈；实测现役缓存 NULL ts_code = 0 行。
+    n_in = int(pq.ParquetFile(str(path)).metadata.num_rows)   # 只读页脚，不读数据
+    keep = pq.read_table(
+        str(path), filters=[("ts_code", "not in", [str(s) for s in syms])]).to_pandas()
+    keep = keep[~keep["ts_code"].isin(syms)]               # 双保险：filter 已删，这里幂等兜底
+    dropped_rows = n_in - len(keep)
     bak = path.with_suffix(path.suffix + ".bak")
     if not bak.exists():                                   # 只留第一次的原始备份（回滚点）
         try:

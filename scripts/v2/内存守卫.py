@@ -83,6 +83,13 @@ def _repo_root() -> Path:
 
 ROOT = _repo_root()
 LIMIT_PCT = 85.0          # 老板 2026-10-14 定的红线
+# ── 提交内存（commit）红线（2026-11-24 整机崩溃事故后新增；判据变严，不放宽任何旧阈值）──
+# 为什么必须单独一条：那次崩溃时**物理才 69~78%**，85% 红线照常放行，真正被打满的是
+# commit（99.9% / 87.87 GiB）⇒ dwm 0xc000012d、sshd error:1455，SSH 连得上起不了 shell。
+# 阈值取 95%（比物理 85% 宽）的理由：commit 天然包含页文件、正常重活会短时冲高，
+# 而事故形态是「打到 99.9% 且无法回收」；95% 已在崩溃边缘，拦它有价值、又不会天天误红。
+COMMIT_LIMIT_PCT = 95.0   # commit 使用率红线
+COMMIT_MIN_GB = 4.0       # 剩余可提交下限（GB）
 
 # ── 静态体检（2026-11-11 · DEF-20261110-69 / DEF-20261111-01）──────────────────
 MAX_GB_DEFAULT = 4.0      # 新脚本一律 4GB 级起步（AGENTS.md 硬约束 8）
@@ -433,7 +440,14 @@ class MEMORYSTATUSEX(ctypes.Structure):
 
 
 def mem() -> dict:
-    """物理内存快照。用 Win32 GlobalMemoryStatusEx（不用 wmic/PS，避免再起进程吃内存）。"""
+    """内存快照（物理 + **提交内存 commit**）。用 Win32 GlobalMemoryStatusEx（不起子进程）。
+
+    🔴 2026-11-24 整机崩溃事故后补 `commit_*` 四字段：那次把系统打死的**不是物理内存**
+    （崩溃前物理才 69~78%），而是**提交内存打满 99.9%**（上限 87.87 GiB / 已提交 94,226,112,512 B）
+    ⇒ dwm `0xc000012d`(STATUS_COMMITMENT_LIMIT)、sshd `CreateProcessW failed error:1455`
+    (ERROR_COMMITMENT_LIMIT) ⇒ SSH 连得上起不了 shell、只能按电源键。
+    `ullTotalPageFile` = 当前 commit 上限（物理+页文件），`ullAvailPageFile` = 还能提交多少。
+    """
     st = MEMORYSTATUSEX()
     st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
@@ -441,16 +455,40 @@ def mem() -> dict:
     total = st.ullTotalPhys
     avail = st.ullAvailPhys
     used = total - avail
+    c_total = st.ullTotalPageFile or 1          # 0 理论上不会出现，防 ZeroDivisionError
+    c_avail = st.ullAvailPageFile
+    c_used = max(0, c_total - c_avail)
     return {"total_gb": total / 2**30, "avail_gb": avail / 2**30, "used_gb": used / 2**30,
-            "used_pct": 100.0 * used / total, "load_pct": float(st.dwMemoryLoad)}
+            "used_pct": 100.0 * used / total, "load_pct": float(st.dwMemoryLoad),
+            "commit_total_gb": c_total / 2**30, "commit_avail_gb": c_avail / 2**30,
+            "commit_used_gb": c_used / 2**30, "commit_used_pct": 100.0 * c_used / c_total}
 
 
-def judge(m: dict, limit: float, require_gb: float) -> tuple[bool, list[str]]:
+def judge(m: dict, limit: float, require_gb: float,
+          commit_limit: float | None = None,
+          commit_min_gb: float | None = None) -> tuple[bool, list[str]]:
+    """判红线：物理（原有）+ **提交内存**（2026-11-24 新增，判据变严）。
+
+    `commit_limit` / `commit_min_gb` 传 `None` ⇒ 取模块常量（`COMMIT_LIMIT_PCT` / `COMMIT_MIN_GB`）；
+    传 `0` 或负数 ⇒ **关闭该条**（调用方明确要跑一个已知吃 commit 的活时用，须留痕）。
+    `ADATA_COMMIT_GUARD=0` 环境钩子可整体关闭 commit 判据（留痕用途，例如门禁 12 域并发时）。
+    """
     why = []
     if m["used_pct"] > limit:
         why.append(f"内存占用 {m['used_pct']:.1f}% > 红线 {limit:.0f}%（可用仅 {m['avail_gb']:.1f} GB）")
     if require_gb and m["avail_gb"] < require_gb:
         why.append(f"可用 {m['avail_gb']:.1f} GB < 本次要求 {require_gb:.1f} GB")
+    if os.environ.get("ADATA_COMMIT_GUARD", "1").strip() != "0":
+        c_lim = COMMIT_LIMIT_PCT if commit_limit is None else commit_limit
+        c_min = COMMIT_MIN_GB if commit_min_gb is None else commit_min_gb
+        c_used_pct = m.get("commit_used_pct")
+        c_avail = m.get("commit_avail_gb")
+        if c_lim and c_used_pct is not None and c_used_pct > c_lim:
+            why.append(f"提交内存 {c_used_pct:.1f}% > 红线 {c_lim:.0f}%"
+                       f"（剩余可提交仅 {c_avail:.1f} GB / 上限 {m.get('commit_total_gb', 0):.1f} GB）"
+                       f" ⇒ 继续会重演 2026-11-24 整机饿死（dwm/sshd 被杀）")
+        if c_min and c_avail is not None and c_avail < c_min:
+            why.append(f"剩余可提交 {c_avail:.1f} GB < 本次要求 {c_min:.1f} GB")
     return (not why), why
 
 
@@ -467,7 +505,9 @@ def check_or_die(limit: float = LIMIT_PCT, require_gb: float = 0.0, quiet: bool 
     """
     m = mem()
     if stats is not None:                    # 出参：与下面判据**同一份**采样
-        stats.update(used_pct=m["used_pct"], avail_gb=m["avail_gb"], limit=limit)
+        stats.update(used_pct=m["used_pct"], avail_gb=m["avail_gb"], limit=limit,
+                     commit_used_pct=m["commit_used_pct"],
+                     commit_avail_gb=m["commit_avail_gb"])
     ok, why = judge(m, limit, require_gb)
     msg = (f"内存自检：占用 {m['used_pct']:.1f}% / 红线 {limit:.0f}%"
            f"（可用 {m['avail_gb']:.1f} GB）{' ✓' if ok else ' ✗'}")
@@ -475,6 +515,12 @@ def check_or_die(limit: float = LIMIT_PCT, require_gb: float = 0.0, quiet: bool 
         print(msg)
         for w in why:
             print("     -", w)
+        # commit 只在接近红线时才多打一行（日常 60~70% 不打 ⇒ 既有输出逐位不变，
+        # `日更机械.py` ⑬x-2/⑬x-3 的两条正则与 `ADATA_SKIP` 计数判据不受影响）
+        if m["commit_used_pct"] >= 80.0:
+            print(f"     · 提交内存 {m['commit_used_pct']:.1f}%（剩余可提交 "
+                  f"{m['commit_avail_gb']:.1f} GB / 上限 {m['commit_total_gb']:.1f} GB，"
+                  f"红线 {COMMIT_LIMIT_PCT:.0f}%）")
     return ok, msg
 
 
@@ -483,11 +529,16 @@ def report_head(m: dict, ok: bool, why: list[str], limit: float) -> None:
     mark = "✓" if ok else "✗"
     print(f"{mark} 内存守卫：占用 {m['used_pct']:.1f}% / 红线 {limit:.0f}%"
           f"（用 {m['used_gb']:.1f} GB / 共 {m['total_gb']:.1f} GB，可用 {m['avail_gb']:.1f} GB）")
+    if "commit_used_pct" in m:
+        print(f"   提交内存：{m['commit_used_pct']:.1f}% / 红线 {COMMIT_LIMIT_PCT:.0f}%"
+              f"（已提交 {m['commit_used_gb']:.1f} GB / 上限 {m['commit_total_gb']:.1f} GB，"
+              f"剩余可提交 {m['commit_avail_gb']:.1f} GB）")
     for w in why:
         print("   -", w)
     if not ok:
         print("   处置：① 等占用降下来（`--wait N`）② 减少并发（别同时开多个重任务/子代理）"
-              "③ 把无界扫描改成有界（分页/`Select-Object -First N`/先按目录缩范围）")
+              "③ 把无界扫描改成有界（分页/`Select-Object -First N`/先按目录缩范围）"
+              "④ commit 红就查谁在申请大对象（研究工场/回测宽表/并行子代理）")
 
 
 def report(m: dict, ok: bool, why: list[str], as_json: bool, limit: float) -> int:
@@ -495,6 +546,10 @@ def report(m: dict, ok: bool, why: list[str], as_json: bool, limit: float) -> in
         _emit("内存守卫.check", ok, {
             "limit_pct": limit, "used_pct": round(m["used_pct"], 2),
             "avail_gb": round(m["avail_gb"], 2), "total_gb": round(m["total_gb"], 2),
+            "commit_limit_pct": COMMIT_LIMIT_PCT,
+            "commit_used_pct": round(m.get("commit_used_pct", -1.0), 2),
+            "commit_avail_gb": round(m.get("commit_avail_gb", -1.0), 2),
+            "commit_total_gb": round(m.get("commit_total_gb", -1.0), 2),
             "why": why})
     else:
         report_head(m, ok, why, limit)
@@ -556,6 +611,38 @@ def self_test() -> int:
             static_verdict(r_scan, False)[0] is True and static_verdict(r_scan, True)[2] is True)
     real = load_h13_baseline()
     chk(f"⑧ 真实基线可读（{H13_BASELINE_FILE.name}）", real is not None)
+
+    # ⑨~⑫ 提交内存（commit）判据 —— 2026-11-24 整机崩溃事故后新增，**必须能变红**
+    #     夹具用假快照（纯函数，不真吃内存）：`judge()` 只看字典里的数。
+    _base = {"used_pct": 50.0, "avail_gb": 16.0, "total_gb": 32.0, "used_gb": 16.0,
+             "commit_used_pct": 60.0, "commit_avail_gb": 14.0,
+             "commit_total_gb": 35.0, "commit_used_gb": 21.0}
+    _ok, _why = judge(dict(_base), 85.0, 0.0)
+    chk("⑨ 物理 50% + commit 60% ⇒ 放行（日常不误红）", _ok is True and not _why)
+    # 事故复现：物理才 69%（85% 红线照旧放行）+ commit 99.9% ⇒ 必须判红
+    _ok, _why = judge(dict(_base, used_pct=69.2, commit_used_pct=99.9, commit_avail_gb=0.1),
+                      85.0, 0.0)
+    chk("⑩ **事故形态**：物理 69.2%（不红）+ commit 99.9% ⇒ 判红（旧判据在这里放行）",
+        _ok is False and any("提交内存" in w for w in _why)
+        and not any("内存占用" in w for w in _why))
+    _ok, _why = judge(dict(_base, commit_used_pct=96.0), 85.0, 0.0)
+    chk("⑪ commit 96% > 红线 95% ⇒ 判红", _ok is False and any("提交内存" in w for w in _why))
+    _ok, _why = judge(dict(_base, commit_avail_gb=2.0), 85.0, 0.0)
+    chk(f"⑫ 剩余可提交 2 GB < 下限 {COMMIT_MIN_GB:.0f} GB ⇒ 判红",
+        _ok is False and any("剩余可提交" in w for w in _why))
+    # ⑬ 环境钩子能关（留痕用途）；关掉后同一份事故快照不再红 —— 证明红**确实来自**这条判据
+    _osave = os.environ.get("ADATA_COMMIT_GUARD")
+    os.environ["ADATA_COMMIT_GUARD"] = "0"
+    try:
+        _ok, _why = judge(dict(_base, used_pct=69.2, commit_used_pct=99.9, commit_avail_gb=0.1),
+                          85.0, 0.0)
+    finally:
+        if _osave is None:
+            os.environ.pop("ADATA_COMMIT_GUARD", None)
+        else:
+            os.environ["ADATA_COMMIT_GUARD"] = _osave
+    chk("⑬ `ADATA_COMMIT_GUARD=0` 能关该条（关闭后同一事故快照不再红 ⇒ 红确实来自它）",
+        _ok is True)
 
     print(f"[内存守卫] 自检 {ok_n}/{ok_n + len(fails)} PASS"
           + ("" if not fails else "；失败：" + "；".join(fails)))

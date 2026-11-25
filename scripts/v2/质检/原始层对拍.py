@@ -45,11 +45,27 @@
 - `*.gz.meta` 里有 `landed_at` / `payload_sha256`，R5 用它判断同版性。
 - 排除 `*_bak_*.gz`（备用通道备份副本，不在事实层里）。
 
+## `--day` 只接受交易日（2026-11-24 加，修「非交易日 ⇒ 假红」）
+
+入口先查交易日历（同源 `scripts\\v2\\交易日历.py`，不新增日历来源）。此前 `--day 2026-11-21`
+（周六）会一路走到「事实层文件不存在」⇒ `rc=1`，把**选错日期**判成**事实层缺日**的假红
+（2026-11-23 03:07 实测复现）。
+
+| 情形 | `code` | rc | 含义 |
+|:--|:--|:--|:--|
+| 开市日 | —（空） | 0 / 1 | 照旧跑 R0~R6（**判据本身一字未改**） |
+| 非开市日 | `not_trading_day` | 2 | 用法错误：不判红、不判绿、**不进任何缺口账本** |
+| 晚于日历最后开市日 | `day_beyond_calendar` | 2 | 日历覆盖不到 ⇒ 不猜是交易日，先刷日历 |
+| 日历读不到 / 无开市日 | `calendar_unavailable` | 3 | fail-closed（内部错误），不猜 |
+
+负例对拍（`--fact-file` / `--raw-dir`）同样要求 `--day` 是交易日 ⇒ 夹具请用真实交易日（如 2026-11-13）。
+
 用法：
-  %PY% scripts\\v2\\质检\\原始层对拍.py --day 2026-11-13            # 人读
+  %PY% scripts\\v2\\质检\\原始层对拍.py --day 2026-11-13            # 人读（只接受交易日）
   %PY% scripts\\v2\\质检\\原始层对拍.py --day 2026-11-13 --json     # 机器读
   ... --fact-file <被篡改的副本.parquet>                            # 负例（判红验证）
   ... --limit 200                                                  # 抽样快跑（R0 覆盖结论不成立）
+  ... --self-test                                                  # 交易日守卫自检（7 例，不需 --day）
 
 ## 实测基线（2026-11-17，全市场，本机 4GB 级内存、单跑 ~56~59 秒）
 
@@ -142,9 +158,73 @@ def _qt_amount(node: dict) -> tuple[str | None, float | None, float | None]:
     return None, None, None
 
 
+def _classify_day(day: str, days: list[str]) -> tuple[str, str]:
+    """纯函数：给定「开市日列表」（YYYYMMDD 升序）判定 `day` 可否对拍。
+
+    返回 `(code, msg)`；`code == ""` 表示是交易日（继续跑 R0~R6）。
+    """
+    if not days:
+        return "calendar_unavailable", "交易日历没有任何开市日 ⇒ 无法判定是否为交易日"
+    if day in days:
+        return "", ""
+    if day > days[-1]:
+        return ("day_beyond_calendar",
+                f"{day} 晚于交易日历最后开市日 {days[-1]} ⇒ 交易日不可判定"
+                f"（先刷新：scripts\\v2\\落地\\交易日历刷新.py）")
+    return ("not_trading_day",
+            f"{day} 不是交易日（交易日历 is_open=0）⇒ --day 只接受交易日；"
+            f"请换成当日最近的一个交易日重跑")
+
+
+def _trading_day_guard(day: str) -> tuple[str, str]:
+    """入口守卫：用 `scripts\\v2\\交易日历.py`（**唯一日历来源**）判 `day`。
+
+    · 局部 import：`--help` / `--self-test` 不必把 pandas 拉起来；
+    · 日历读不到 ⇒ `calendar_unavailable`（fail-closed，**不猜**）。
+    """
+    try:
+        from 交易日历 import open_days, read_calendar      # noqa: E402 —— scripts\v2 已在 sys.path
+        return _classify_day(day, open_days(read_calendar()))
+    except Exception as e:                                    # noqa: BLE001 —— 读不到只报不猜
+        return ("calendar_unavailable",
+                f"交易日历不可用，无法判定 {day} 是否为交易日：{type(e).__name__}: {e}")
+
+
+def _self_test() -> int:
+    """交易日守卫自检（7 例）：分类逻辑 + 真实日历两侧各打一遍（改坏就红）。"""
+    cases: list[tuple[str, bool]] = []
+
+    def chk(name: str, cond: bool) -> None:
+        cases.append((name, bool(cond)))
+
+    fake = ["20261119", "20261120", "20261123", "20261124"]   # 覆盖 19~24：含中间那个周末
+    chk("开市日放行（code 空）", _classify_day("20261120", fake)[0] == "")
+    chk("区间内休市 ⇒ not_trading_day", _classify_day("20261121", fake)[0] == "not_trading_day")
+    chk("晚于日历末开市日 ⇒ day_beyond_calendar",
+        _classify_day("20261201", fake)[0] == "day_beyond_calendar")
+    chk("空日历 ⇒ calendar_unavailable（fail-closed）",
+        _classify_day("20261120", [])[0] == "calendar_unavailable")
+    chk("真实日历：2026-11-20（周五）放行", _trading_day_guard("20261120")[0] == "")
+    chk("真实日历：2026-11-21（周六）⇒ not_trading_day",
+        _trading_day_guard("20261121")[0] == "not_trading_day")
+    chk("真实日历：2026-11-22（周日）⇒ not_trading_day",
+        _trading_day_guard("20261122")[0] == "not_trading_day")
+
+    bad = [n for n, ok in cases if not ok]
+    for n, ok in cases:
+        print(f"  {'PASS' if ok else 'FAIL'} {n}")
+    print(f"原始层对拍 --self-test：{len(cases) - len(bad)}/{len(cases)} 例通过")
+    return 0 if not bad else 1
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="原始层↔事实层逐值对拍（A 股 1min）")
-    ap.add_argument("--day", required=True, help="交易日 YYYY-MM-DD")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--self-test" in argv:                                  # 自检不需要 --day
+        return _self_test()
+    ap = argparse.ArgumentParser(description="原始层↔事实层逐值对拍（A 股 1min；--day 只接受交易日）")
+    ap.add_argument("--day", required=True, help="交易日 YYYY-MM-DD（只接受交易日）")
+    ap.add_argument("--self-test", action="store_true",
+                    help="只跑交易日守卫自检（7 例，不需 --day）")
     ap.add_argument("--json", action="store_true", help="机器可读 envelope(schema=1)")
     ap.add_argument("--limit", type=int, default=0, help="只查前 N 个标的（抽样快跑）")
     ap.add_argument("--fact-file", default="", help="覆盖事实层文件（负例对拍用）")
@@ -156,6 +236,21 @@ def main(argv=None) -> int:
         _emit_envelope("原始层对拍", False, code="bad_args",
                        msg=f"--day 非法：{a.day}")
         return 2
+
+    # —— 交易日守卫（2026-11-24 加）：先把「选错日期」挡在门口，再谈事实层——
+    # 否则 `--day <非交易日>` 会一路走到「事实层文件不存在」⇒ rc=1，
+    # 把**用法错误**判成**事实层缺日**（2026-11-23 03:07 实测假红）。
+    # 只加前置分类：R0~R6 的判据、容忍度、口径**一字未改**。
+    code, why = _trading_day_guard(day)
+    if code:
+        rc = 3 if code == "calendar_unavailable" else 2      # 3=fail-closed（日历读不到），2=bad_args
+        if a.json:
+            _emit_envelope("原始层对拍", False, code=code, msg=why)
+        else:
+            print("原始层↔事实层逐值对拍（A 股 1min）")
+            print(f"  ✗ {why}")
+            print(f"  code={code} · rc={rc} · 不判红、不判绿、不进任何缺口账本（--day 只接受交易日）")
+        return rc
 
     fact_file = Path(a.fact_file) if a.fact_file else _fact_path(day)
     raw_dir = Path(a.raw_dir) if a.raw_dir else _raw_dir(day)

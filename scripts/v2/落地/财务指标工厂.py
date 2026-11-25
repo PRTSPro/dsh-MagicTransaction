@@ -25,6 +25,7 @@ import os, sys, time, json
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # 同目录（`_写后核对`）
 from lakedb import LAKES, lake_attach, notify_backup                    # noqa: E402
+from 路径 import ROOT                                                   # noqa: E402
 from _写后核对 import write_verified                                    # noqa: E402
 
 # 2026-09-29 DuckLake 化：财务库 = ducklake_fin（catalog.db + parquet 数据）；
@@ -172,6 +173,8 @@ def dry_run(as_json: bool = False) -> int:
     con = duckdb.connect()
     con.execute("SET threads=2")
     con.execute("SET memory_limit='4GB'")
+    # H79：内存超限时溢写到盘（防 OOM，AGENTS 硬约束 8）；根目录从 路径.ROOT 派生（不写盘符字面量）
+    con.execute(f"SET temp_directory='{(ROOT / '_tmp' / 'duck_spill').as_posix()}'")
     lake_attach(con, "fin", alias="fin2", ro=True)             # 🔴 只读：计划期不许有写挂载
     try:
         reg = con.execute("""
@@ -267,6 +270,8 @@ def main() -> int:
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
+    # H79：内存超限时溢写到盘（防 OOM，AGENTS 硬约束 8）；根目录从 路径.ROOT 派生（不写盘符字面量）
+    con.execute(f"SET temp_directory='{(ROOT / '_tmp' / 'duck_spill').as_posix()}'")
     lake_attach(con, "fin", alias="fin2", ro=False)      # 写方：自动 USE fin2
     con.execute(VIEW_SQL)
     reg = con.execute("""

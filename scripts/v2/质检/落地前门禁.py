@@ -107,7 +107,7 @@ from typing import Any
 import sys as _sys_p
 import pathlib as _pl_p
 _sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[3] / "scripts" / "v2"))
-from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
+from 路径 import ROOT, RAW_ROOT, FACT_ROOT  # noqa: E402
 
 sys.path.insert(0, r"E:\A-data\scripts\v2")
 
@@ -381,6 +381,7 @@ def fake_jumps(con=None, *, min_factor_step: float = 0.05) -> list[dict]:
         from lakedb import lake_attach
         con = duckdb.connect()
         con.execute("SET memory_limit='4GB'")
+        con.execute(f"SET temp_directory='{(ROOT / '_tmp' / 'duck_spill').as_posix()}'")  # H79：内存超限时溢写到盘（防 OOM，AGENTS 硬约束 8）
         lake_attach(con, "biz", ro=True, use=True)
     con.execute(f"""CREATE OR REPLACE TEMP VIEW ev AS
                    SELECT ts_code, ex_date FROM read_parquet('{FACT_ROOT.as_posix()}/xdxr/*.parquet')""")
@@ -527,6 +528,7 @@ def xdxr_reconcile(*, days: int = RECONCILE_DAYS, min_step: float = RECONCILE_MI
         from lakedb import lake_attach
         con = duckdb.connect()
         con.execute("SET memory_limit='4GB'")
+        con.execute(f"SET temp_directory='{(ROOT / '_tmp' / 'duck_spill').as_posix()}'")  # H79：内存超限时溢写到盘（防 OOM，AGENTS 硬约束 8）
         lake_attach(con, "biz", ro=True, use=True)
     con.execute(f"""CREATE OR REPLACE TEMP VIEW ev AS
         SELECT ts_code, ex_date, div_per_share, send_per_share, pei_per_share

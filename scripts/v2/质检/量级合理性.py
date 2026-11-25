@@ -49,7 +49,7 @@ JUDGES = ("M1 成交额市值比上界", "M2 日比阶跃", "M3 横向覆盖", "
 #    与仓根 `tmp6meah2a0`(10-21 04:11) / `tmpl_ja0noh`(10-22 04:20) 的 mtime 一一对上
 #    = 门禁「仓根洁净度」R1 的那两项。`also_env=True` 让子进程也继承临时根。
 sys.path.insert(0, r"E:\A-data\scripts\v2")
-from 路径 import harden_tempfile as _harden_tmp                        # noqa: E402
+from 路径 import ROOT, harden_tempfile as _harden_tmp                        # noqa: E402
 _TMP_ROOT = _harden_tmp(also_env=True)                                 # noqa: E402
 
 def j_m1_amt_over_mcap(rows, cap: float = 1.0, top: int = 5) -> dict:
@@ -186,6 +186,7 @@ def collect(days: int = 90):
     from lakedb import lake_attach
     con = duckdb.connect()
     con.execute("SET memory_limit='4GB'")
+    con.execute(f"SET temp_directory='{(ROOT / '_tmp' / 'duck_spill').as_posix()}'")  # H79：内存超限时溢写到盘（防 OOM，AGENTS 硬约束 8）
     lake_attach(con, "biz", ro=True, use=True)
     maxd = con.execute("SELECT MAX(trade_date) FROM day_adj").fetchone()[0]
     lo = con.execute("SELECT MIN(trade_date) FROM (SELECT DISTINCT trade_date FROM day_adj "

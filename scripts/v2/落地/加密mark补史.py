@@ -287,6 +287,8 @@ def _conn():
     con = duckdb.connect()
     con.execute("SET threads=2")
     con.execute("SET memory_limit='2GB'")
+    # H79：内存超限时溢写到盘（防 OOM，AGENTS 硬约束 8）；根目录从 路径.ROOT 派生（本文件不写盘符）
+    con.execute(f"SET temp_directory='{(ROOT / '_tmp' / 'duck_spill').as_posix()}'")
     con.execute("SET autoinstall_known_extensions=false")
     con.execute("SET autoload_known_extensions=false")
     return con

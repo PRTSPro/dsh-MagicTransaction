@@ -2440,9 +2440,14 @@ def fact_day_taker(day: _date, root=None) -> dict:
             return {}
         con = _dd.connect()
         try:
+            # 🔴 内存红线（2026-11-24）：加 `WHERE … IS NOT NULL` 把过滤下推到扫描（下面 Python
+            #    侧本来就 `if v is not None` 丢掉这些行）⇒ 输出逐行等价，只是不再把空值行读进来。
+            #    对拍 = 工作区/_devmem_20261124/_parity_taker.py（多日样本 dict 逐键逐值相同）。
             rs = con.execute(
                 "SELECT symbol, CAST(ts AS VARCHAR), sum_taker_long_short_vol_ratio "
-                "FROM read_parquet(?)", [str(p)]).fetchall()
+                "FROM read_parquet(?) "
+                "WHERE sum_taker_long_short_vol_ratio IS NOT NULL",
+                [str(p)]).fetchall()
         finally:
             con.close()
     except Exception as e:                                            # noqa: BLE001

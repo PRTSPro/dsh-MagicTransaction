@@ -78,7 +78,7 @@ from lakedb import notify_backup                                            # no
 import sys as _sys_p
 import pathlib as _pl_p
 _sys_p.path.insert(0, str(_pl_p.Path(__file__).resolve().parents[3] / "scripts" / "v2"))
-from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402
+from 路径 import RAW_ROOT, FACT_ROOT, ROOT  # noqa: E402
 
 # ── 原始层接线（A-02，2026-10-18）────────────────────────────────────────────
 # 见文件头「原始层」段。**自足** import（本文件被 import 时不炸，`--self-test` 也不联网）。
@@ -1672,6 +1672,8 @@ def main() -> int:
         return 2
     con = duckdb.connect()
     con.execute("SET memory_limit='4GB'; SET threads=4")
+    # H79：内存超限时溢写到盘（防 OOM，AGENTS 硬约束 8）；根目录从 路径.ROOT 派生（不写盘符字面量）
+    con.execute(f"SET temp_directory='{(ROOT / '_tmp' / 'duck_spill').as_posix()}'")
     if a.codes_file:
         _cf = pathlib.Path(a.codes_file)
         if not _cf.exists():
