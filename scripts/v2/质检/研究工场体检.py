@@ -56,6 +56,11 @@ REQUIRED = [
     "model_picker.py",
     # 2026-11-25 新增：可交易池唯一真相（研究层与策略共用 universe）+ 窄循环转正
     "universe.py", "narrow_loop.py",
+    # 2026-11-26 新增：**空头腿独立分数**（`short_factor`）的能变红回归 ——
+    # 多空种子早就要求「空头腿要独立经济含义」，但 `_simulate_multi` 只有一个分数，
+    # 唯一那次多空挖掘 15/15 轮全是镜像空头。本用例钉 T1 老行为逐位不变 / T2 真按新分数排名 /
+    # T3 纯多配 short_factor 必须 fail-closed（变异实测 T2/T2b 会红）。
+    "tests/test_ls_short_factor.py",
 ]
 # F2：feedback 契约的 5 个必键（少一个，第 2 轮假设生成就 UndefinedError）
 CONTRACT_KEYS = [
@@ -182,9 +187,34 @@ def check_cli() -> tuple[bool, str]:
     return True, f"7 个子命令齐，`--help` rc=0"
 
 
+def check_ls_short_factor() -> tuple[bool, str]:
+    """F11：**空头腿独立分数**回归（2026-11-26 加，判据变严）。
+
+    为什么进门禁：多空种子 `seeds/crypto_xs_4h_ls_v1.md:73-74` 早就要求空头腿有独立经济含义，
+    而 `_simulate_multi` 只有一个分数 ⇒ 唯一那次多空挖掘（`runs/narrow-20261125-210602`，15 轮）
+    **空头腿 100% 是镜像**，做空侧机制从没被检验。现在 `short_factor` 参数在，
+    但「有参数」不等于「接线对」：本检查真跑 `tests/test_ls_short_factor.py`
+    （T1 老行为逐位不变 / T2 真按新分数排名 / T3 纯多配它必须 fail-closed），
+    实测把接线摘掉 ⇒ T2/T2b 变红（`工作区/接续会话_20261125/_mutate_short.py`）。
+    """
+    test = APP / "tests" / "test_ls_short_factor.py"
+    if not test.exists():
+        return False, "缺 tests/test_ls_short_factor.py（空头腿独立分数的回归找不到）"
+    try:
+        r = subprocess.run([str(PY), str(test)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=300,
+                           cwd=str(ROOT))
+    except Exception as e:                      # noqa: BLE001
+        return False, f"回归跑不起来：{e}"
+    if r.returncode != 0:
+        tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+        bad = [ln for ln in tail if ln.startswith("[FAIL]")]
+        return False, ("回归 rc=" + str(r.returncode) + "：" + "；".join(bad[:3] or tail[-1:]))
+    return True, "空头腿独立分数：老行为逐位不变 / 新分数真生效 / 纯多配它 fail-closed"
+
+
 def check_cost_doc() -> tuple[bool, str]:
     """F7：成本基线必须写死在文档里（否则下次又拿估计值当结论）。
-
     判的是**实测读数本身**（两个数），不是英文单词 `allowance` —— 文档用的是中文表头
     「Go 额度」，拿英文词当判据等于逼文档改措辞，不是判事实。
     """
@@ -345,6 +375,7 @@ CHECKS = [
     ("F8 内存红线闸", check_memory_gate),
     ("F9 原生栈+OOS守门", check_native_stack),
     ("F10 进程内存硬闸", check_mem_hardgate),
+    ("F11 空头腿独立分数回归", check_ls_short_factor),
 ]
 
 

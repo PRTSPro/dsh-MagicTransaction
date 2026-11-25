@@ -405,7 +405,8 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
                       start: str = DEV_START, end: str = DEV_END,
                       min_names: int = MIN_CS,
                       bottom_n: int = 0, exit_rank_short: int | None = None,
-                      weight_mode: str = "equal") -> dict:
+                      weight_mode: str = "equal",
+                      short_factor: pd.Series | None = None) -> dict:
     """**可交易口径**模拟：滞回带持仓 + 真实换手成本（2026-11-25 研究层对齐策略）。
 
     ## 为什么要它
@@ -433,15 +434,20 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
     - **`bottom_n`**（2026-11-25 新增）：做空只数；`>0` ⇒ 多空组合，`=0` ⇒ 纯多
     - **`exit_rank_short`**：空头侧出场阈值（缺省 = `bottom_n`）
     - **`weight_mode`**：`"equal"`（等权）/ `"tiered"`（每侧前 3 名各拿该侧 30%，其余 70% 均分）
+    - **`short_factor`**（2026-11-26 新增）：空头腿的独立分数（高=该做空）；缺省 `None` = 老行为
+      （空头腿用同一分数的最差 `bottom_n` 名）。只有 `bottom_n>0` 时才生效。
     - 返回 `_SIM_KEYS` 全键，无样本时值为 `None`
     """
+    if short_factor is not None and bottom_n <= 0:
+        raise ValueError("short_factor 只在多空模式（bottom_n > 0）下有意义："
+                         "纯多路径没有空头腿，传它说明调用方口径写错了")
     if bottom_n > 0 or weight_mode != "equal":
         # 多空 / 分层：走独立实现（纯多等权路径一字不动，保证历史读数逐位不变）
         return _simulate_multi(
             factor, panel, top_n=top_n, bottom_n=bottom_n, exit_rank=exit_rank,
             exit_rank_short=exit_rank_short, weight_mode=weight_mode,
             taker_rate=taker_rate, slippage=slippage, tradable=tradable,
-            start=start, end=end, min_names=min_names)
+            start=start, end=end, min_names=min_names, short_factor=short_factor)
     taker = TAKER_RATE if taker_rate is None else float(taker_rate)
     slip = SLIPPAGE if slippage is None else float(slippage)
     k = max(1, int(top_n))
@@ -567,7 +573,7 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
                     exit_rank_short: int | None = None, weight_mode: str = "equal",
                     taker_rate: float | None = None, slippage: float | None = None,
                     tradable=None, start: str = DEV_START, end: str = DEV_END,
-                    min_names: int = MIN_CS) -> dict:
+                    min_names: int = MIN_CS, short_factor: pd.Series | None = None) -> dict:
     """**多空 / 分层加权**版可交易模拟（2026-11-25 老板令：「下一步做成多空组合」）。
 
     ## 与 `simulate_strategy` 的关系
@@ -590,6 +596,14 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
        （beta 中性化后的年化）—— 报告里两个都要写，只报 `net_ann` 会高估 alpha。
     3. **资金费按持仓符号**：`pnl_funding = −Σ(pos_i × funding_i)`。
        多头 pos>0、funding>0 ⇒ 付费；空头 pos<0、funding>0 ⇒ **收费**（这是多空的天然优势）。
+
+    ## `short_factor`：空头腿的**独立分数**（2026-11-26 加）
+
+    缺省 `None` = 老行为（空头腿 = 同一分数的最差 `bottom_n` 名），**逐位不变**。
+    传入 `short_factor`（与 `factor` 同索引的 Series）时，**空头腿改用它排名**：
+    分数**越大越该做空**（与多头相反，高=差）。这样多空两侧可以各有独立的经济含义，
+    不必再靠「把多头分数取负」—— 多空种子 `seeds/crypto_xs_4h_ls_v1.md:73-74` 明令禁止那种写法。
+    多头侧的 `min_names` 门槛只作用于多头分数（空头侧用自己的有效标的数）。
     """
     taker = TAKER_RATE if taker_rate is None else float(taker_rate)
     slip = SLIPPAGE if slippage is None else float(slippage)
@@ -607,11 +621,15 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
         return empty
     idx = close.index
     f = _factor_wide(factor).reindex(index=idx, columns=close.columns)
+    fs = (_factor_wide(short_factor).reindex(index=idx, columns=close.columns)
+          if short_factor is not None else None)
     if tradable is not None:
         keep_cols = [c for c in close.columns if c in set(tradable)]
         if not keep_cols:
             return empty
         close, f = close[keep_cols], f[keep_cols]
+        if fs is not None:
+            fs = fs[keep_cols]
     has_fund = "$funding_sum" in set(panel.columns)
     fund = (_wide(panel, "$funding_sum").loc[start:end].reindex(columns=close.columns)
             if has_fund else None)
@@ -653,9 +671,19 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
         keep_l = [c for c in held_l if c in r.index and r[c] <= xr]
         cand_l = [c for c in r[r <= k].index if c not in keep_l]
         new_l = keep_l + cand_l[:max(k - len(keep_l), 0)]
+        # 空头侧：分数**越大越该做空**。独立分数时用它自己的排名与截面宽度，
+        # 否则退回老行为（同一分数的最差 m 名，`r_s is r`）。
+        if fs is not None:
+            s_sh = fs.loc[d]
+            ok_sh = s_sh.notna() & px.notna()
+            s_sh_ok = s_sh[ok_sh]
+            r_s, n_av_s = (s_sh_ok.rank(ascending=False, method="average"),
+                           len(s_sh_ok))
+        else:
+            r_s, n_av_s = r, n_av
         # 空头侧：进最差 m、出 xrs 外（对称滞回带）
-        keep_s = [c for c in held_s if c in r.index and r[c] > n_av - xrs]
-        cand_s = [c for c in r[r > n_av - m].index if c not in keep_s]
+        keep_s = [c for c in held_s if c in r_s.index and r_s[c] > n_av_s - xrs]
+        cand_s = [c for c in r_s[r_s > n_av_s - m].index if c not in keep_s]
         new_s = keep_s + cand_s[:max(m - len(keep_s), 0)]
         # 不相交保护：分数并列时同一只可能同时落两端，多头优先
         new_s = [c for c in new_s if c not in set(new_l)]
