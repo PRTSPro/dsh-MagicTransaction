@@ -101,6 +101,11 @@ class _StratShim:
         self.params: dict = {}
 
 
+def _d8(x) -> str:
+    """`2022-01-01` / `20220101` / `2022-01-01 00:00` ⇒ `20220101`（8 位日期，sources 侧口径）。"""
+    return str(x).replace("-", "").replace(":", "").replace(" ", "")[:8]
+
+
 def _period_tag(period: tuple[str, str]) -> str:
     """窗口标签（进文件名）。`("2022-01-01","2024-12-31")` → `20220101-20241231`。"""
     def one(x: str) -> str:
@@ -143,8 +148,12 @@ def ensure_bars(panel: pd.DataFrame, *, period: tuple[str, str] = ("2019-09-01",
     codes = sorted({str(c) for c in panel.index.get_level_values("instrument").unique()})
     if not codes:
         raise EngineEvalError("面板里没有任何标的：拒绝装配空 bars")
-    shim = _StratShim(codes, period, freq)
-    bars, meta = materialize_bars_crypto(shim, out.parent, period=period, freq=freq, codes=codes)
+    # 🔴 2026-11-26 修：`sources.materialize_bars_crypto` 只吃 8 位日期（`period.start 须为 8 位日期`），
+    # 而本模块对外一直用 ISO（`2022-01-01`）⇒ 不归一就会在**第一次没有显式 bars 缓存**时炸
+    # （此前 `_cmp_engine_vs_research.py` 一直手传 `bars=`，把这个坑挡住了）。归一后再传，别改调用方口径。
+    per8 = (_d8(period[0]), _d8(period[1]))
+    shim = _StratShim(codes, per8, freq)
+    bars, meta = materialize_bars_crypto(shim, out.parent, period=per8, freq=freq, codes=codes)
     src = Path(bars)
     if src.resolve() != out.resolve():
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -311,6 +320,12 @@ def run_engine(bars: Path, decisions: Path, *, capital: float = 100_000.0,
     资金费**三选一**（与引擎侧一致，优先级：真实费率表 > 固定费率 > 关闭）：
     `funding=<parquet 路径>` ⇒ `--funding`；`funding_rate=0.0x` ⇒ `--funding-rate`；
     `no_funding=True` ⇒ `--no-funding`。三者互斥，冲突当场报错（不静默挑一个）。
+
+    ⚠️ 低兑现率（1h 一年 0.394 / 限价 0.208）**不是**缺 `--weight-rebalance` 造成的：
+    2026-11-26 实测加上该旗标后成交/费用/兑现率逐位不变（`--target-portfolio` 已开时它是 no-op，
+    引擎侧 `open_by_weight` 的 `!force_target && !cfg.weight_rebalance && !cfg.target_portfolio`
+    那条分支根本走不到）。真因是**保证金与逐笔补仓**：目标增量名义 2,427 万、实际开仓 956 万，
+    拒单 1,297 笔 —— 与 DEF-20261023-03 同源，读数要按"目标敞口没兑现"打折看。
     """
     exe_p = Path(exe or STRATEGY_EXE)
     if not exe_p.is_file():

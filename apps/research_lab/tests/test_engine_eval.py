@@ -257,6 +257,36 @@ def main() -> int:
                f"{EE.BARS_CACHE.stem}.{EE._period_tag(('2022-01-01', '2024-12-31'))}"
                f"{EE.BARS_CACHE.suffix}").name)
 
+    # ---------------- T13 ISO→8 位日期归一（2026-11-26 实测炸点）
+    # 实况：`sources.materialize_bars_crypto` 的 `period.start` **只吃 8 位日期**，
+    # 而本模块对外一直传 ISO（`2022-01-01`）；此前所有调用都手传 `bars=` 缓存，把这个坑挡住了，
+    # 一旦第一次没有缓存就 `BadArgs: period.start 须为 8 位日期，得到 '2022-01-01'`。
+    # 判据：交给 sources 的 period 必须是 8 位；归一后产物仍落在调用方给的缓存路径。
+    import strategy.sources as _src
+    captured: dict = {}
+
+    def _fake_mat(shim, out_dir, *, period, freq, codes, **kw):  # noqa: ANN001, ARG001
+        captured["period"] = tuple(period)
+        captured["codes"] = len(codes)
+        p = Path(out_dir) / "fake_bars.parquet"
+        pd.DataFrame({"ts_code": ["AAAUSDT"], "time": [pd.Timestamp("2022-01-01")],
+                      "open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0]}
+                     ).to_parquet(p, index=False)
+        return p, {"rows": 1}
+
+    _orig_mat = _src.materialize_bars_crypto
+    _src.materialize_bars_crypto = _fake_mat
+    try:
+        with tempfile.TemporaryDirectory() as td2:
+            iso_out = Path(td2) / "iso.parquet"
+            got13 = EE.ensure_bars(panel, period=("2022-01-01", "2022-12-31"), cache=iso_out)
+            ok("T13 ensure_bars 把 ISO 日期归一成 8 位再交给 sources（此前直接 BadArgs 崩）",
+               captured.get("period") == ("20220101", "20221231"), str(captured.get("period")))
+            ok("T13b 归一后装配产物仍落在调用方给的缓存路径",
+               got13 == iso_out and got13.is_file(), str(got13))
+    finally:
+        _src.materialize_bars_crypto = _orig_mat
+
     # ---------------- T9 缺省口径必须是纯多（bottom_n=0），且纯多决策里没有开空行
     import inspect
     sig = inspect.signature(EE.evaluate_engine)
