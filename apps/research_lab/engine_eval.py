@@ -101,6 +101,13 @@ class _StratShim:
         self.params: dict = {}
 
 
+def _period_tag(period: tuple[str, str]) -> str:
+    """窗口标签（进文件名）。`("2022-01-01","2024-12-31")` → `20220101-20241231`。"""
+    def one(x: str) -> str:
+        return str(x).replace("-", "").replace(":", "").replace(" ", "")[:8]
+    return f"{one(period[0])}-{one(period[1])}"
+
+
 def ensure_bars(panel: pd.DataFrame, *, period: tuple[str, str] = ("2019-09-01", "2099-12-31"),
                 freq: str = "4h", cache: Path | None = None,
                 rebuild: bool = False) -> Path:
@@ -108,10 +115,29 @@ def ensure_bars(panel: pd.DataFrame, *, period: tuple[str, str] = ("2019-09-01",
 
     标的集 = 面板里出现过的全部标的（**这本身就是"诚实宇宙"**：引擎有什么就用什么）。
     返回 bars parquet 的绝对路径。
+
+    🔴 **缓存必须按窗口命名 + 校验覆盖**（2026-11-26 踩过，是四次静默坑之一）：
+    缓存文件若只含 dev 窗口，拿它跑 OOS 会得到 `bars 在 [2025-01-01, 2026-10-31] 内没有任何行`
+    （`_trim_bars` 抛错），或者更糟——若窗口部分重叠就会**静默只算一半年份**。
+    现在：默认缓存名带窗口标签 `bars.crypto.4h.<start>-<end>.parquet`，且复用前先读时间列
+    校验覆盖区间；调用方显式给的 `cache` 覆盖不足 ⇒ 直接 `EngineEvalError`（不偷换文件）。
     """
-    out = Path(cache or BARS_CACHE)
+    out = (Path(cache) if cache is not None
+           else BARS_CACHE.with_name(f"{BARS_CACHE.stem}.{_period_tag(period)}{BARS_CACHE.suffix}"))
+    lo = pd.Timestamp(period[0])
+    hi = pd.Timestamp(period[1]) + pd.Timedelta(days=1)
     if out.is_file() and not rebuild:
-        return out
+        try:
+            t = pd.read_parquet(out, columns=["time"])["time"]
+            tmin, tmax = pd.Timestamp(t.min()), pd.Timestamp(t.max())
+        except Exception as e:  # noqa: BLE001
+            raise EngineEvalError(f"bars 缓存读不出时间列：{out}（{type(e).__name__}: {e}）") from e
+        if tmin <= lo and tmax + pd.Timedelta(days=1) >= hi:
+            return out
+        if cache is not None:
+            raise EngineEvalError(
+                f"bars 缓存不覆盖窗口：{out} 覆盖 {tmin}~{tmax}，"
+                f"请求 {period[0]}~{period[1]}（缓存按窗口命名，别拿别的窗口的缓存来跑）")
     from strategy.sources import materialize_bars_crypto  # noqa: PLC0415 — strategy 侧依赖较重
 
     codes = sorted({str(c) for c in panel.index.get_level_values("instrument").unique()})
@@ -357,7 +383,7 @@ class EngineEval:
 
 
 def evaluate_engine(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 5,
-                    exit_rank: int = 10, bottom_n: int = 5, exit_rank_short: int = 10,
+                    exit_rank: int = 10, bottom_n: int = 0, exit_rank_short: int = 10,
                     weight_mode: str = "tiered", min_names: int = 20,
                     short_factor: pd.Series | None = None, tradable=None,
                     start: str = EC.DEV_START, end: str = EC.DEV_END,
@@ -451,6 +477,9 @@ if __name__ == "__main__":
                          weight_mode=args.weight_mode, start=args.start, end=args.end,
                          limit_bp=args.limit_bp, gross_target=args.gross_target,
                          leverage=args.leverage, tag=args.tag)
+    print(f"口径 进{args.top_n}/出{args.exit_rank} "
+          f"{'纯多（bottom_n=0）' if args.bottom_n <= 0 else f'多空（空头 {args.bottom_n} 只、出 {args.exit_rank_short}）'} "
+          f"权重 {args.weight_mode} 窗口 {args.start}~{args.end} 限价 {args.limit_bp:g}bp")
     print(_fmt_side("研究层", ev.research))
     print(_fmt_side("引擎", ev.engine))
     print(f"拒单 {ev.engine['rejects']}  强平 {ev.engine['liquidations']}  "

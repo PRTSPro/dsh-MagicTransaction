@@ -235,6 +235,38 @@ def main() -> int:
         raised = "不存在" in str(e)
     ok("T7 引擎二进制不存在 ⇒ EngineEvalError（不静默返回空读数）", raised)
 
+    # ---------------- T8 bars 缓存必须校验窗口覆盖（2026-11-26 踩过：拿 dev 缓存跑 OOS）
+    # 实况：dev 跑完缓存只含 2022-2024，OOS 请求 2025-2026 ⇒ _trim_bars 报"没有任何行"（exit 1）；
+    # 更危险的是窗口部分重叠时静默只算一部分年份。判据：显式 cache 覆盖不足必须报错。
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        idx = pd.date_range("2022-01-01", periods=10, freq="4h")
+        pd.DataFrame({"ts_code": "AAAUSDT", "time": idx, "open": 1.0, "high": 1.0,
+                      "low": 1.0, "close": 1.0}).to_parquet(tdp / "c.parquet", index=False)
+        raised = False
+        try:
+            EE.ensure_bars(panel, period=("2025-01-01", "2026-10-31"), cache=tdp / "c.parquet")
+        except EE.EngineEvalError as e:
+            raised = "不覆盖窗口" in str(e)
+        ok("T8 缓存不覆盖请求窗口 ⇒ EngineEvalError（不静默算一半年份）", raised)
+        ok("T8b 覆盖窗口时直接复用（不重复装配）",
+           EE.ensure_bars(panel, period=("2022-01-01", "2022-01-02"),
+                          cache=tdp / "c.parquet") == tdp / "c.parquet")
+        ok("T8c 默认缓存名带窗口标签（dev/OOS 各存一份，不会互相顶掉）",
+           "20220101-20241231" in EE.BARS_CACHE.with_name(
+               f"{EE.BARS_CACHE.stem}.{EE._period_tag(('2022-01-01', '2024-12-31'))}"
+               f"{EE.BARS_CACHE.suffix}").name)
+
+    # ---------------- T9 缺省口径必须是纯多（bottom_n=0），且纯多决策里没有开空行
+    import inspect
+    sig = inspect.signature(EE.evaluate_engine)
+    ok("T9 evaluate_engine 缺省 bottom_n=0（纯多；写成 5 会静默变多空、读数对不上）",
+       sig.parameters["bottom_n"].default == 0, f"got {sig.parameters['bottom_n'].default}")
+    long_dec = EE.targets_to_decisions(targets, close, only_changes=False)
+    shorts = long_dec[(~long_dec.reduce_only) & (long_dec.action == "sell")]
+    ok("T9b 纯多决策里没有『开空』行（sell 只可能是退出行）", shorts.empty,
+       f"n_short={len(shorts)}")
+
     print(f"\nPASS={PASS} FAIL={FAIL}")
     return 0 if FAIL == 0 else 1
 

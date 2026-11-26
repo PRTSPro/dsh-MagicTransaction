@@ -314,10 +314,22 @@ def main() -> int:
 
     # ---------------- T10 场景段必须随口径变（提示词 bug 也是 bug）
     sc_long, sc_short = RL.scenario("long"), RL.scenario("short")
-    ok('T10 纯多场景不说「多空模式」（2026-11-26 冒烟踩过）',
-       "纯做多" in sc_long and "多空模式" not in sc_long and "空头腿" not in sc_long, "")
     ok("T10 做法 B 场景写明固定多头 + 增量=独立−镜像",
        "固定" in sc_short and "独立 − 镜像" in sc_short, "")
+
+    # ---------------- T11 场景段必须与实际评价口径一致（2026-11-26 第二次踩同型）
+    # 实况：`NL.evaluate()` 固定传 bottom_n=NL.BOTTOM_N（=5>0）⇒ 评的是**多空镜像**，
+    # 而场景段写的是"纯做多" ⇒ 模型按纯多推理、读数却是多空（10 轮真跑就是这么跑的）。
+    # 判据：写多空 ⟺ BOTTOM_N>0；多空场景里不许出现"纯做多"。
+    if NL.BOTTOM_N > 0:
+        ok("T11 BOTTOM_N>0 ⇒ 场景写多空镜像（不是纯做多）",
+           "多空镜像" in sc_long and "纯做多" not in sc_long, f"BOTTOM_N={NL.BOTTOM_N}")
+        ok("T11b 多空场景写明做空腿是「同一份分数的最低分」（防止模型以为空头另有因子）",
+           "最低分" in sc_long, "")
+        ok("T11c 多空场景目标 = 净年化（不是同池超额）",
+           "净年化" in sc_long and "同池等权基准" not in sc_long, "")
+    else:
+        ok("T11 BOTTOM_N=0 ⇒ 场景写纯做多", "纯做多" in sc_long, "")
 
     print(f"\n=== PASS={PASS} FAIL={FAIL} ===")
     return 0 if FAIL == 0 else 1

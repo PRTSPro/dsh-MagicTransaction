@@ -120,7 +120,7 @@ class Experiment:
     metrics: dict = field(default_factory=dict)
     legs: dict = field(default_factory=dict)
     gates: dict = field(default_factory=dict)
-    metric: float | None = None           # 排序指标：long=同池超额，short=空头腿增量
+    metric: float | None = None           # 排序指标：long=超额(同池,dev)（多空镜像时 = 净年化），short=空头腿增量
     composite: dict | None = None         # 与因子库合成后的读数（RD-Agent 的组合口径）
     scores: object = None                 # pd.Series 缓存，不发 JSON
 
@@ -228,10 +228,16 @@ class Trace:
 
 # ------------------------------------------------------------------ 提示词
 def scenario(side: str = "long") -> str:
-    """场景段按 side 参数化 —— 纯多与做法 B（固定多头 + 挖空头）的持仓与判据不同。
+    """场景段按 side 参数化 —— 与**实际评价口径**保持一致（这是本文件最容易出的静默 bug）。
 
-    ⚠️ 2026-11-26 冒烟踩过：整段写死"多空模式"，模型在纯多 run 里也按多空口径推理，
-    判词开始讨论"空头腿增量 n/a"。场景与实跑口径不一致 = 静默的提示词 bug。
+    ⚠️ 2026-11-26 踩过两次：
+    1. 整段写死"多空模式"，纯多 run 里模型也按多空推理，判词开始讨论"空头腿增量 n/a"；
+    2. `side="long"` 写成"**纯做多**"，但真正评它的 `NL.evaluate()` 固定传
+       `bottom_n=NL.BOTTOM_N`，而 `BOTTOM_N=5>0` ⇒ 实际评的是**多空镜像**
+       （做多前 5 + 做空后 5，各 0.5 敞口）。10 轮真跑（`rd-20261126-160332`）就是这么跑的：
+       模型按纯多推理、读数却是多空。
+    现在场景段由 `NL.BOTTOM_N` 决定，`tests/test_rd_loop.py` **T11** 钉住
+    「写多空 ⟺ BOTTOM_N>0」，改任何一边都会红。
     """
     if side == "short":
         book = ("持仓：多头腿**固定为已验证的压缩首破因子**（不归你选，每期最高分 5 只）；"
@@ -239,6 +245,13 @@ def scenario(side: str = "long") -> str:
                 "总持仓锁 10 只。\n"
                 "tiered 权重：每侧前 3 名合计 30%、其余 70% 均分。\n"
                 "目标 = 多空组合的同池超额**高于「空头腿用多头分数镜像」**（增量 = 独立 − 镜像）。")
+    elif NL.BOTTOM_N > 0:
+        book = (f"持仓：**多空镜像** —— 做多分数最高 {NL.TOP_N} 只、做空分数最低 {NL.BOTTOM_N} 只"
+                "（空头腿就是同一份分数的最低分，不是你另给的因子）；\n"
+                f"每侧滞回带 进 {NL.TOP_N} 出 {NL.EXIT_RANK}（空头出 {NL.EXIT_RANK_SHORT}），"
+                "总持仓锁 10 只、多空各 0.5 敞口。\n"
+                "权重：tiered —— 每侧前 3 名合计拿该侧 30%、其余 70% 均分。\n"
+                "目标 = **净年化**（多空 beta≈0，超额即净年化，不再减同池等权）。")
     else:
         book = ("持仓：**纯做多**，每期按分数取最高分 5 只，滞回带 进 5 出 10。\n"
                 "权重：tiered —— 前 3 名合计 30%、其余 70% 均分。\n"
@@ -567,6 +580,10 @@ class RdLoop:
                   f"stall={rec.get('stall')} 用时={time.time() - t0:.0f}s", flush=True)
         sota = self.trace.sota
         summary = {"mode": f"rd-{self.side}", "loops": n, "side": self.side,
+                   # 口径自述（2026-11-26 踩过：旧 summary 只写 side，读不出实际是多空镜像）
+                   "book": "ls-mirror" if (self.side == "long" and NL.BOTTOM_N > 0)
+                           else ("ls-fixed-long" if self.side == "short" else "long-only"),
+                   "bottom_n": NL.BOTTOM_N if self.side == "long" else 0,
                    # qualified = 七条反向闸全过；SOTA 只是"本 run 内最好"，不等于合格
                    "sota": ({"mechanism": sota.hypothesis.mechanism,
                              "metric": sota.metric,
