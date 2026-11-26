@@ -673,11 +673,19 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
         new_l = keep_l + cand_l[:max(k - len(keep_l), 0)]
         # 空头侧：分数**越大越该做空**。独立分数时用它自己的排名与截面宽度，
         # 否则退回老行为（同一分数的最差 m 名，`r_s is r`）。
+        #
+        # 🔴 独立分数必须用 `ascending=True`（2026-11-26 修）：
+        # 下面两条判据都是「排名**接近 n**」（`r_s[c] > n_av_s - m` / `> n_av_s - xrs`）。
+        # `ascending=True` 时 rank 1 = 分数最低、rank n = 分数最高 ⇒「排名接近 n」= 分数最高的 m 只。
+        # 写成 `ascending=False` 时这两条选中的是**分数最低**的 m 只 —— 与契约「越大越该做空」
+        # 正相反：模型按契约写「分数高 = 该空」，回测却空在最不该空的名单上。
+        # 实例：narrow-20261126-085947 前 16 条候选增量中位 −34%，多数是这条方向错误吃掉的。
+        # `fs is None` 的老路径（镜像）一字未动。
         if fs is not None:
             s_sh = fs.loc[d]
             ok_sh = s_sh.notna() & px.notna()
             s_sh_ok = s_sh[ok_sh]
-            r_s, n_av_s = (s_sh_ok.rank(ascending=False, method="average"),
+            r_s, n_av_s = (s_sh_ok.rank(ascending=True, method="average"),
                            len(s_sh_ok))
         else:
             r_s, n_av_s = r, n_av

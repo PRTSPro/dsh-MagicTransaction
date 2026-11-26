@@ -95,17 +95,22 @@ def main() -> int:
        base["n_short_med"] == 5 and base["n_names_med"] == 5,
        f"names={base['n_names_med']} short={base['n_short_med']}")
 
-    # ---------------- T1 老行为逐位不变
-    same = EC.simulate_strategy(score, panel, short_factor=score, **kw)
+    # ---------------- T1 老行为逐位不变（镜像等价 = 取负的分数，不是同一分数）
+    # 🔴 2026-11-26 修：契约是「空头分数**越大越该做空**」⇒ 与镜像等价的是 `-score`
+    # （`-score` 的最高分 = `score` 的最低分 = 镜像挑的那批）。本用例原来写的是
+    # `short_factor=score`，那正好把「方向写反」当成了正确行为 —— 方向一改，它就红。
+    same = EC.simulate_strategy(score, panel, short_factor=-score, **kw)
     diff = {k: (base.get(k), same.get(k)) for k in NUM_KEYS if base.get(k) != same.get(k)}
-    ok("T1 short_factor=同一分数 ⇒ 与镜像口径逐位相同", not diff, str(diff)[:200])
+    ok("T1 short_factor=−同一分数 ⇒ 与镜像口径逐位相同（钉方向）", not diff, str(diff)[:200])
 
-    # ---------------- T2 空头腿按 short_factor 排名（能变红）
-    flipped = EC.simulate_strategy(score, panel, short_factor=-score, **kw)
-    ok("T2 short_factor=-分数 ⇒ 空头腿改挑多头最好的那批",
+    # ---------------- T2 空头腿按 short_factor 排名，且方向是「分数高的被做空」
+    flipped = EC.simulate_strategy(score, panel, short_factor=score, **kw)
+    # 同向 ⇒ 空头想去空「多头刚买的那批」，撞上不相交保护（多头优先）⇒ 持仓显著缩水
+    # （实测 5 → 3：多头滞回带允许它持到 rank≤10，所以不是 100% 重叠）。
+    ok("T2 short_factor=分数 ⇒ 空头腿去空「多头刚买的那批」⇒ 被不相交保护压缩",
        flipped["n_short_med"] is not None and flipped["n_short_med"] < base["n_short_med"],
-       f"镜像 short 中位 {base['n_short_med']} → 翻转后 {flipped['n_short_med']}")
-    ok("T2b 翻转后绩效读数确实变了（不是静默无效）",
+       f"镜像 short 中位 {base['n_short_med']} → 同向 {flipped['n_short_med']}")
+    ok("T2b 同向时绩效读数确实变了（不是静默无效）",
        flipped["net_ann"] != base["net_ann"],
        f"net {base['net_ann']:+.4f} vs {flipped['net_ann']:+.4f}")
 

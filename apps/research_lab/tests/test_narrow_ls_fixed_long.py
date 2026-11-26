@@ -83,7 +83,11 @@ def make_panel(n_names: int = 30, n_bars: int = 90, seed: int = 11):
         return s.swaplevel().sort_index()
 
     long_score = _ser(-wide.rank(axis=1, pct=True))                 # 越便宜越买
-    short_score = _ser(wide.rank(axis=1, pct=True))                 # 越贵越空（独立含义）
+    # 独立空头分数：用**动量**（与价格水平无关）当「越高越该空」，避免与多头分数量纲重复，
+    # 也避免退化成镜像（=+rank(close)）。2026-11-26 修方向时一并改。
+    mom = wide.pct_change(6)
+    _mom0 = mom.mean(axis=1)                                        # 横截面同一时刻的均值
+    short_score = _ser(mom.sub(_mom0, axis=0).rank(axis=1, pct=True))
     return panel, long_score, short_score
 
 
@@ -172,9 +176,13 @@ def main() -> int:
        m.get("组合超额(dev)") != got,
        f"组合={m.get('组合超额(dev)')} 增量={got}")
 
-    # ---------------- T3 常数换回镜像 ⇒ 增量 0、第 ⑥ 条闸红（能变红）
-    res_same = NL.evaluate_ls(f_long, panel, long_s=long_score)
-    ok("T3 空头因子=多头因子 ⇒ 增量 0（与镜像等价）",
+    # ---------------- T3 取负的多头分数 = 镜像等价 ⇒ 增量 0、第 ⑥ 条闸红（能变红）
+    # 🔴 2026-11-26 修：契约是「空头分数越大越该做空」⇒ 与镜像等价的是 `−long_score`
+    # （= 越贵越空）。本用例原来传的是 `long_score` 本身（同向），那在**方向写反**时
+    # 恰好退化成镜像、看起来「增量 0 合理」—— 于是把 bug 钉成了正确行为。
+    f_mirror = write_factor(tmp, "mirror", -long_score)
+    res_same = NL.evaluate_ls(f_mirror, panel, long_s=long_score)
+    ok("T3 空头因子=−多头分数（镜像等价）⇒ 增量 0",
        res_same.get("ok") and res_same["metrics"]["空头腿超额(dev)"] is not None
        and abs(res_same["metrics"]["空头腿超额(dev)"]) < 1e-9,
        str(res_same["metrics"].get("空头腿超额(dev)")))
@@ -184,6 +192,14 @@ def main() -> int:
     ok("T3c 判红要给出理由（不能静默降档）",
        any("空头腿" in r for r in (res_same.get("reasons") or [])),
        str(res_same.get("reasons") or [])[:200])
+    # T3d 方向钉：传**同一**多头分数 ⇒ 空头想去空多头那批 ⇒ 被不相交保护压缩
+    res_sameway = NL.evaluate_ls(f_long, panel, long_s=long_score)
+    ok("T3d 空头因子=多头分数（同向）⇒ 空头持仓被多头让位压缩",
+       res_sameway.get("ok")
+       and res_sameway["ls"]["independent"]["n_short_med"]
+       < res_sameway["ls"]["mirror"]["n_short_med"],
+       f"独立 {res_sameway['ls']['independent']['n_short_med']} vs "
+       f"镜像 {res_sameway['ls']['mirror']['n_short_med']}")
 
     # ---------------- T4 fail-closed
     ok("T4 long_s=None ⇒ ok=False（多头没加载不许静默跑）",
