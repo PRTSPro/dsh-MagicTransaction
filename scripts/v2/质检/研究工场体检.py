@@ -66,6 +66,14 @@ REQUIRED = [
     # 本用例钉 T1 三组与 eval_core 逐键对拍 / T2 增量=独立−镜像 / T3 常数换回镜像必须判红 /
     # T4 没多头或全 NaN 必须 fail-closed（变异实测 T1/T2/T3 会红）。
     "tests/test_narrow_ls_fixed_long.py",
+    # 2026-11-26 新增：**研究层 → 引擎**（`engine_eval`）的能变红回归 ——
+    # 老板 2026-11-26 令「研究层面就直接接近引擎」；引擎已支持限价单（契约 v10）。
+    # 这层最容易静默走偏的三处：退出靠缺席（引擎不会自动平）、逐 bar 重申目标（多付一个
+    # 数量级的费用）、限价挂反方向（追价）；另有 bars 不裁窗口 ⇒ perf 覆盖整份 bars 的年份。
+    # 本用例钉 T1 目标/退出逐 bar 集合相等 / T2 only_changes / T3 限价方向 / T4~T7 fail-closed
+    # （变异实测 T2/T3b/T5b 会红）。
+    "tests/test_engine_eval.py",
+    "engine_eval.py",
 ]
 # F2：feedback 契约的 5 个必键（少一个，第 2 轮假设生成就 UndefinedError）
 CONTRACT_KEYS = [
@@ -245,6 +253,35 @@ def check_narrow_ls_fixed_long() -> tuple[bool, str]:
     return True, "做法 B：三组对照与 eval_core 逐键一致 / 增量=独立−镜像 / 常数换回镜像判红 / fail-closed"
 
 
+def check_engine_eval() -> tuple[bool, str]:
+    """F13：**研究层 → 引擎**（`engine_eval`）接线回归（2026-11-26 加，判据变严）。
+
+    为什么进门禁：老板 2026-11-26 令「你要不在研究层面就直接接近引擎吧」——
+    研究层是纸面组合（面板删行、无保证金/强平、再平衡不收费），引擎是唯一裁判。
+    中间那层「目标组合 → 引擎决策」一旦写错，读数会**静默**偏向研究层：
+    ①退出靠缺席（引擎只处理有决策的标的 ⇒ 旧持仓永不卖）；②每根 bar 重申目标
+    （引擎逐根补/减仓，2022 一年 3,515 买 vs 研究层 164）；③限价挂反方向（变追价）；
+    ④bars 不裁窗口（2022 的窗口给出 1,799 个日点、一直算到 2026）。
+    本检查真跑 `tests/test_engine_eval.py`（24 例），实测变异 T2/T3b/T5b 都会红
+    （`工作区/接续会话_20261125/_mutate_engine_eval.py`）。
+    """
+    test = APP / "tests" / "test_engine_eval.py"
+    if not test.exists():
+        return False, "缺 tests/test_engine_eval.py（研究层→引擎的接线回归找不到）"
+    try:
+        r = subprocess.run([str(PY), str(test)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=600,
+                           cwd=str(ROOT))
+    except Exception as e:                      # noqa: BLE001
+        return False, f"回归跑不起来：{e}"
+    if r.returncode != 0:
+        tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+        bad = [ln for ln in tail if ln.startswith("[FAIL]")]
+        return False, ("回归 rc=" + str(r.returncode) + "：" + "；".join(bad[:3] or tail[-1:]))
+    return True, ("研究层→引擎：目标/退出逐 bar 相等 / 事件驱动 / 限价方向 / "
+                  "bars 裁窗口 / fail-closed 全绿")
+
+
 def check_cost_doc() -> tuple[bool, str]:
     """F7：成本基线必须写死在文档里（否则下次又拿估计值当结论）。
     判的是**实测读数本身**（两个数），不是英文单词 `allowance` —— 文档用的是中文表头
@@ -409,6 +446,7 @@ CHECKS = [
     ("F10 进程内存硬闸", check_mem_hardgate),
     ("F11 空头腿独立分数回归", check_ls_short_factor),
     ("F12 做法B三组对照接线", check_narrow_ls_fixed_long),
+    ("F13 研究层→引擎接线", check_engine_eval),
 ]
 
 

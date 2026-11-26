@@ -406,7 +406,8 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
                       min_names: int = MIN_CS,
                       bottom_n: int = 0, exit_rank_short: int | None = None,
                       weight_mode: str = "equal",
-                      short_factor: pd.Series | None = None) -> dict:
+                      short_factor: pd.Series | None = None,
+                      collect_targets: bool = False) -> dict:
     """**可交易口径**模拟：滞回带持仓 + 真实换手成本（2026-11-25 研究层对齐策略）。
 
     ## 为什么要它
@@ -436,6 +437,11 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
     - **`weight_mode`**：`"equal"`（等权）/ `"tiered"`（每侧前 3 名各拿该侧 30%，其余 70% 均分）
     - **`short_factor`**（2026-11-26 新增）：空头腿的独立分数（高=该做空）；缺省 `None` = 老行为
       （空头腿用同一分数的最差 `bottom_n` 名）。只有 `bottom_n>0` 时才生效。
+    - **`collect_targets`**（2026-11-26 新增）：为 `True` 时在返回里多给一个 `targets` 键
+      （`[(bar, {code: weight}), …]`，多空同表、正=多负=空）。它是**引擎侧评价**
+      （`engine_eval.evaluate_engine`）的唯一来源 —— 目标组合由这里产出、执行交给引擎，
+      这样"研究层"和"引擎"只在**执行层**上不同，不再有两套选股逻辑。
+      缺省 `False` ⇒ 返回键集合逐字不变（既有读数/对拍一个字都不动）。
     - 返回 `_SIM_KEYS` 全键，无样本时值为 `None`
     """
     if short_factor is not None and bottom_n <= 0:
@@ -447,7 +453,8 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
             factor, panel, top_n=top_n, bottom_n=bottom_n, exit_rank=exit_rank,
             exit_rank_short=exit_rank_short, weight_mode=weight_mode,
             taker_rate=taker_rate, slippage=slippage, tradable=tradable,
-            start=start, end=end, min_names=min_names, short_factor=short_factor)
+            start=start, end=end, min_names=min_names, short_factor=short_factor,
+            collect_targets=collect_targets)
     taker = TAKER_RATE if taker_rate is None else float(taker_rate)
     slip = SLIPPAGE if slippage is None else float(slippage)
     k = max(1, int(top_n))
@@ -573,7 +580,8 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
                     exit_rank_short: int | None = None, weight_mode: str = "equal",
                     taker_rate: float | None = None, slippage: float | None = None,
                     tradable=None, start: str = DEV_START, end: str = DEV_END,
-                    min_names: int = MIN_CS, short_factor: pd.Series | None = None) -> dict:
+                    min_names: int = MIN_CS, short_factor: pd.Series | None = None,
+                    collect_targets: bool = False) -> dict:
     """**多空 / 分层加权**版可交易模拟（2026-11-25 老板令：「下一步做成多空组合」）。
 
     ## 与 `simulate_strategy` 的关系
@@ -615,6 +623,8 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
                                "beta_vs_pool", "alpha_ann", "bench_ann")
     empty = {kk: (0 if kk in ("n_bars", "n_days") else None) for kk in keys}
     empty["mode"] = "ls"
+    if collect_targets:
+        empty["targets"] = []
 
     close = _wide(panel, "$close").loc[start:end]
     if close.empty:
@@ -656,6 +666,9 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
     prev_l: set[str] = set()
     prev_s: set[str] = set()
     rows: list = []
+    #: `collect_targets=True` 时的目标组合流水：`[(bar, {code: weight})]`，
+    #: 正=多、负=空、缺省=不在目标里（= 要平）。引擎侧评价拿它造决策（见 engine_eval）。
+    targets: list = []
     gross_l, net_l, price_l, fund_l, cost_l, turn_l, mkt_l = [], [], [], [], [], [], []
     nlong_l, nshort_l = [], []
     n_buy = n_sell = 0
@@ -725,6 +738,8 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
         cost = turn * (taker + slip)
         net = gross - fin - cost
         rows.append(d)
+        if collect_targets:
+            targets.append((d, dict(pos)))
         gross_l.append(gross)
         net_l.append(net)
         price_l.append(gross)
@@ -799,6 +814,9 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
         "alpha_ann": alpha_ann,
         "bench_ann": bench_ann,
     }
+    if collect_targets:
+        # 键只在开启时出现 ⇒ 缺省路径的返回键集合逐字不变（既有读数/对拍不动）。
+        out["targets"] = targets
     return out
 
 
