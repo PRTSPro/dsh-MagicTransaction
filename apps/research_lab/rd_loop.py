@@ -51,6 +51,25 @@ r"""RD-Agent 骨架复刻（2026-11-26 老板令）—— 研究工场**迭代�
    429/timeout/5xx 做 2 次指数退避；文件名加机制 slug（`factor_r{n}_h{i}_{slug}.py`），
    同 `--out-dir` 重跑不再互覆盖。
 
+## 2026-11-26 第三轮升级（P1~P4，按 `RD升级_20261126.md` 的差距账单补齐）
+
+前三项是"骨架完整性"，第四项是"记账"；每项都有能变红的回归（`tests/test_rd_loop.py` T22~T30）：
+
+1. **P1 面板指纹 + 预算闸**：`state.json` 增 `panel` 块（文件字节 sha256 / rows / freq /
+   bars_year）；`--resume` 时当前面板指纹与它对不上就 **rc=3 拒绝续跑**（不许拿另一个面板
+   续跑老 trace —— 那样 SOTA/换皮/OOS 全是假的）。`--max-seconds N` 是墙钟预算：
+   每轮开始前查，超了就以 `stopped_by="budget"` 正常收尾（写 summary+state，不抛异常）。
+2. **P2 谱系**：`Hypothesis.parents` 记「这一轮参考了哪几轮」（`hist` 下标），
+   `rounds.jsonl` 每轮带 `parents`；`--lineage multi` 额外把「另一条成功分支」的代码喂进
+   `propose()`（RD-Agent `proposal.py` 的 hypothesis DAG：两条分支可以交叉，不是单链）。
+   缺省 `--lineage sota` ⇒ **prompt 与升级前逐字一致**（T25b 用 sha256 钉住）。
+3. **P3 软失败 vs 硬失败**：`probe_exec` 的"能跑但差"（覆盖率 <0.30 / 每 bar 不同值太少）
+   不再当实现失败丢掉 —— 那份代码留成 `Experiment.variants`，再给 1 次改进机会
+   （只给 `parent in {sota,last}` 的候选）；第二次仍软失败就**照样评**（`ok=True` +
+   `soft_issues` 留痕）。硬失败（跑不起来）仍走 `CODE_TRIES` 自愈 + 失败账本。
+4. **P4 计量**：`_ask()` 累加 `cost["tokens_in"/"tokens_out"]`；单价查不到就写
+   `cost["usd"]=None`（`model_picker` 只给 credit 倍率，**反推美元就是编数**）。
+
 ## 与本项目的兼容层（一个都没动）
 
 - 面板：`_panel_4h_92\daily_pv.parquet`（92 只、逐日宇宙过滤，见 docs §25/§26）；
@@ -68,6 +87,8 @@ r"""RD-Agent 骨架复刻（2026-11-26 老板令）—— 研究工场**迭代�
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import json
 import re
 import sys
@@ -185,6 +206,168 @@ def _err_hint(sig: str) -> str:
     return "（没认出这类错误，按报错原文改）"
 
 
+# --------------------------------------------------- 面板指纹 / 预算闸（P1，2026-11-26）
+#: 预算闸用的单调时钟。抽成模块级可替换项 ⇒ 回归直接替换它，不必全局 monkeypatch `time`。
+_now = time.monotonic
+
+#: 面板文件 sha256 缓存（键 = (绝对路径, size, mtime_ns)）。一 run 只算一次，
+#: 面板 50~130MB 时 sha256 约 0.2~0.6s —— 每轮重算不值，但"只哈希 (size,mtime)"又挡不住
+#: 换内容同大小的场景 ⇒ 取「算一次真 sha + 用 size/mtime 判失效」。
+_PANEL_FP_CACHE: dict = {}
+
+
+def _sha256_file(p: Path) -> str:
+    """文件字节 sha256（分块读：面板 50~130MB，整读会白吃一份内存 —— 内存红线 85%）。"""
+    h = hashlib.sha256()
+    with Path(p).open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _sha256_panel(panel) -> str:
+    """内存面板的确定性指纹（只在**没有面板文件**时用：回归测试 / 内联 DataFrame）。
+
+    为什么必须有这条分支：`--resume` 的护栏不能因为"面板不是从文件加载的"就静默失效。
+    逐列 `pd.util.hash_pandas_object`（带 index）+ 列名 + index 层名 ⇒ 同一份面板重算同值。
+    """
+    h = hashlib.sha256()
+    h.update(repr(list(panel.index.names)).encode("utf-8"))
+    for c in list(panel.columns):
+        h.update(("\x1f" + str(c)).encode("utf-8"))
+        h.update(pd.util.hash_pandas_object(panel[c], index=True).values.tobytes())
+    return h.hexdigest()
+
+
+def _panel_freq_label() -> str:
+    """面板频率标签（由 `eval_core.BARS_YEAR` 反推；4h 面板 ⇒ "4h"）。"""
+    by = float(getattr(eval_core, "BARS_YEAR", 0) or 0)
+    if by <= 0:
+        return ""
+    return f"{365 * 24 / by:g}h"
+
+
+def panel_fingerprint(panel, path=None) -> dict:
+    """面板指纹（P1）：`{"path","sha256","rows","freq","bars_year","source"}`。
+
+    - 有面板文件 ⇒ **文件字节** sha256（缓存见 `_PANEL_FP_CACHE`）；
+    - 只有内存面板（回归测试）⇒ `_sha256_panel()`，`source="memory"`；
+    - `panel is None`（`--dry-run`）⇒ `sha256=""` / `rows=None`
+      —— **没有面板就不假装校验过**，`load_state()` 见状态里有指纹而当前没有会直接拒跑。
+    """
+    p = Path(path).resolve() if path else None
+    fp = {"path": str(p) if p is not None else "", "sha256": "", "rows": None,
+          "freq": _panel_freq_label(),
+          "bars_year": int(getattr(eval_core, "BARS_YEAR", 0) or 0),
+          "source": "none"}
+    if panel is None:
+        return fp
+    fp["rows"] = int(len(panel))
+    fp["source"] = "memory"
+    if p is not None and p.is_file():
+        st = p.stat()
+        key = (str(p), int(st.st_size), int(st.st_mtime_ns))
+        sha = _PANEL_FP_CACHE.get(key)
+        if not sha:
+            sha = _sha256_file(p)
+            _PANEL_FP_CACHE[key] = sha
+        fp.update({"sha256": sha, "source": "file", "bytes": int(st.st_size)})
+        return fp
+    fp["sha256"] = _sha256_panel(panel)
+    return fp
+
+
+class PanelMismatch(RuntimeError):
+    """`--resume` 的面板指纹与 `state.json` 不一致（P1，fail-closed ⇒ rc=3）。"""
+
+    def __init__(self, saved: dict, cur: dict | None) -> None:
+        self.saved = dict(saved or {})
+        self.cur = dict(cur or {})
+        super().__init__("panel fingerprint mismatch")
+
+    def message(self) -> str:
+        s, c = self.saved, self.cur
+        sha_s = (s.get("sha256") or "")[:8] or "—"
+        sha_c = (c.get("sha256") or "")[:8] or "—"
+        tail = "" if c.get("sha256") else "（当前没加载面板 ⇒ 无法校验）"
+        return (f"✗ --resume 的面板指纹不是同一个（state={sha_s}… rows={s.get('rows')}, "
+                f"当前={sha_c}… rows={c.get('rows')}）{tail}")
+
+
+# --------------------------------------------------- 软失败 vs 硬失败（P3，2026-11-26）
+#: 软失败后再给几次"改进机会"（RD-Agent `coder_max_loop=10` 是同一思路；这里只给 1 次，
+#: 因为每次都要烧一遍面板评价，而上限 1 次已能吃掉"覆盖率/区分度"这两类可修短板）
+CODE_EVOLVE = 1
+
+
+def _soft_issues(err: str) -> list[str]:
+    """把 `probe_exec` 的错误文本分成「能跑但差」（软失败）；返回空 ⇒ 硬失败。
+
+    `narrow_loop.probe_exec` 里只有两条是"输出合法但质量不够"：`cov < 0.30`（太稀疏/覆盖率）
+    与「逐 bar 不同值 <3 的 bar 占比 >50%」（不同值/区分度）。其余（SyntaxError / NameError /
+    返回值类型 / index 不一致 / 全 NaN）都是**跑不起来**，必须走 `CODE_TRIES` 自愈。
+    换皮（ρ≥0.90）只能在评价之后判，由 `run()` 记进 `exp.soft_issues`（见 `_dup_check`）。
+    """
+    e = str(err or "")
+    out: list[str] = []
+    first = next((ln for ln in e.splitlines() if ln.strip()), "")[:200]
+    if "太稀疏" in e or "覆盖率" in e:
+        out.append("覆盖率偏低（cov<0.30）：" + first)
+    if "不同值" in e:
+        out.append("区分度不足（每 bar 不同值太少）：" + first)
+    return out
+
+
+def _load_factor(path: Path, panel):
+    """按 `probe_exec` 同一契约加载因子，但**不做它的质量门**。
+
+    软失败因子的输出是合法的（类型对、index 对），只是覆盖率/区分度不够 ⇒ 评价阶段仍要拿 Series。
+    """
+    spec = importlib.util.spec_from_file_location(f"_soft_{Path(path).stem}", path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m.calculate_factor(panel)
+
+
+#: 软失败评价的串行锁（`_soft_call` 会临时替换 `NL.probe_exec`，不许两个线程同时换）
+_SOFT_LOCK = threading.Lock()
+
+
+# --------------------------------------------------- LLM 计量（P4，2026-11-26）
+#: 单价表（USD / 1M tokens，(输入, 输出)）。**空 = 查不到单价** ⇒ `cost["usd"]=None`。
+#: `model_picker` 只解析端点的 `[xN.NN credit]` **倍率**，并明确注释「`usage.credit` 是本次扣费、
+#: 不是单价」⇒ 拿它反推美元就是编数。哪天端点/老板给了真单价，往这里加一条即可。
+PRICE_USD_PER_MTOK: dict[str, tuple[float, float]] = {}
+
+
+def _usage_tokens(obj) -> tuple[int, int]:
+    """从 LLM 返回里取 (输入, 输出) token：认 `usage` / `usage_metadata`，两种字段命名都见过。"""
+    if not isinstance(obj, dict):
+        return 0, 0
+    u = obj.get("usage") or obj.get("usage_metadata") or {}
+    if not isinstance(u, dict):
+        return 0, 0
+
+    def pick(*names: str) -> int:
+        for n in names:
+            v = u.get(n)
+            if isinstance(v, bool):
+                continue
+            if isinstance(v, (int, float)):
+                return int(v)
+        return 0
+
+    return pick("prompt_tokens", "input_tokens"), pick("completion_tokens", "output_tokens")
+
+
+def _split_llm(x) -> tuple[str, int, int]:
+    """LLM 返回可能是 str（测试桩）或 dict（`narrow_loop._call` 原样返回，含 usage）。"""
+    if isinstance(x, dict):
+        tin, tout = _usage_tokens(x)
+        return str(x.get("text") or ""), tin, tout
+    return str(x or ""), 0, 0
+
+
 # ------------------------------------------------------------------ 数据结构
 @dataclass
 class Hypothesis:
@@ -195,6 +378,11 @@ class Hypothesis:
     parent: str = "new"          # sota | last | new（兼容层：让我们知道它是"改进"还是"新开题"）
     mutation: str = ""           # 改了哪一处、预期改善什么
     side: str = "long"
+    #: ★P2 谱系（2026-11-26）：这一轮**参考了哪几轮**（= `Trace.hist` 下标）。
+    #: 为什么不是单链：RD-Agent `proposal.py:141-318` 的假设是 DAG（两条成功分支可以交叉），
+    #: 我们过去只有 `parent="sota"/"last"` 一个字符串 ⇒ 谱系只能回退出一条线。
+    #: 向后兼容：老 `state.json` 没有该字段 ⇒ 读成 `[]`（不是"参考了第 0 轮"）。
+    parents: list[int] = field(default_factory=list)
 
     def key(self) -> str:
         return NAME_RE.sub("", self.mechanism or self.hypothesis)[:24]
@@ -234,6 +422,11 @@ class Experiment:
     # ★1 在线换皮闸（2026-11-26）：与 SOTA / 因子库的横截面相关 ≥ `dedup.CORR_DUP` 时标注
     dup_of: str = ""                      # 与谁换皮（机制名）；空 = 不是换皮
     dup_corr: float | None = None         # 最高的那个相关系数
+    # ★P3 软失败（2026-11-26）：`probe_exec` 的"能跑但差"不再当实现失败丢掉 ——
+    # 那份代码留成 variant 并再给一次改进机会；最终那份的短板记进 `soft_issues`
+    # （非空 = 能跑但质量不够，**仍然照常评价**；硬失败的 err 在 `err` 里）。
+    variants: list[dict] = field(default_factory=list)   # [{path, issues, metric}]
+    soft_issues: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -261,6 +454,8 @@ def _exp_text(e: Experiment, *, with_code: bool = False, code_limit: int = 2500)
                                    for k, v in (e.metrics or {}).items()}, ensure_ascii=False)]
     if e.metric is not None:
         rows.append(f"排序指标：{e.metric:+.6f}")
+    if e.soft_issues:
+        rows.append("软失败（能跑但差，仍然评了）：" + "；".join(e.soft_issues)[:400])
     if e.group:
         rows.append("本轮全部因子（一轮出多个，只有最好的那条决定 SOTA）：")
         rows += [f"  - {x.hypothesis.mechanism or x.tasks[0].name if x.tasks else '?'}"
@@ -313,6 +508,42 @@ class Trace:
         while len(self.err_kb) > ERR_KB_MAX:      # 只留最近的（dict 有序）
             self.err_kb.pop(next(iter(self.err_kb)))
         return sig
+
+    # -- ★P2 谱系（2026-11-26）------------------------------------------
+    def idx_of(self, exp: Experiment | None) -> int | None:
+        """实验对象在 `hist` 里的下标（谱系用；找不到返回 None）。"""
+        if exp is None:
+            return None
+        for i, (_h, e, _f) in enumerate(self.hist):
+            if e is exp:
+                return i
+        return None
+
+    def parents_of(self, idx: int) -> list[int]:
+        """第 `idx` 轮参考了哪些历史轮次（老 state 没有该字段 ⇒ `[]`，不是"第 0 轮"）。"""
+        try:
+            return [int(x) for x in list(self.hist[idx][0].parents)]
+        except (IndexError, TypeError, ValueError):
+            return []
+
+    def other_branch(self) -> tuple[int, Experiment] | None:
+        """「另一条成功分支」：机制名与 SOTA 不同、指标最高且 ok 的那条（P2）。
+
+        RD-Agent `proposal.py` 允许在**两条成功分支上交叉**；我们过去只有 `parent="sota"`
+        这一条线 ⇒ 一次换方向就再也回不去。没有 SOTA 或没有别的成功机制时返回 None
+        （调用方整段省略，不许拿 SOTA 自己冒充"另一条分支"）。
+        """
+        sota_idx = self.idx_of(self.sota)
+        sota_mech = (self.sota.hypothesis.mechanism if self.sota is not None else "")
+        best: tuple[int, Experiment] | None = None
+        for i, (h, e, _f) in enumerate(self.hist):
+            if i == sota_idx or not e.ok or e.metric is None or e.dup_of:
+                continue
+            if (h.mechanism or "") == sota_mech:
+                continue
+            if best is None or float(e.metric) > float(best[1].metric):
+                best = (i, e)
+        return best
 
     def fail_text(self, n: int = 5) -> str:
         if not self.failures:
@@ -471,8 +702,11 @@ class RdLoop:
                  llm=None, evolving_n: int = EVOLVING_N, dry_run: bool = False,
                  side_label: str = "", tasks_per_round: int = TASKS_PER_ROUND,
                  concurrency: int = 1, objective: str = "mix",
-                 rank_score: bool = False) -> None:
+                 rank_score: bool = False, lineage: str = "sota",
+                 panel_path: Path | str | None = None) -> None:
         self.panel = panel
+        #: ★P1 面板文件路径（指纹用**文件字节**；不给就只能哈希内存对象 —— 回归测试那条路）
+        self.panel_path = Path(panel_path) if panel_path else None
         self.out = Path(out)
         self.sel = sel
         self.side = side
@@ -493,18 +727,35 @@ class RdLoop:
             raise ValueError(f"objective 只能是 mix 或 price，得到 {objective!r}")
         #: 是否用加权评分（`eval_core.score_of`）排序；缺省 False ⇒ 与老 run 逐位可比
         self.rank_score = bool(rank_score)
+        #: ★P2 谱系口径：`sota`（缺省）= 老行为逐字不变；`multi` = 额外喂「另一条成功分支」
+        self.lineage = (lineage or "sota").strip().lower()
+        if self.lineage not in ("sota", "multi"):
+            raise ValueError(f"lineage 只能是 sota 或 multi，得到 {lineage!r}")
         self.trace = Trace()
         self.loop_no = 0
-        # retries = 429/超时退避次数（★5）
-        self.cost = {"calls": 0, "elapsed": 0.0, "retries": 0}
+        # retries = 429/超时退避次数（★5）；tokens_in/out/usd = ★P4 计量
+        self.cost = {"calls": 0, "elapsed": 0.0, "retries": 0,
+                     "tokens_in": 0, "tokens_out": 0, "usd": None}
+        # ★P3：每轮 code() 暂存的「保留实现」与「软失败短板」（键 = 因子文件路径）
+        self._variants: dict[str, list[dict]] = {}
+        self._soft_by_path: dict[str, list[str]] = {}
         # 并发写代码时保护 cost / 错误知识库（★5）
         self._lock = threading.Lock()
         self.out.mkdir(parents=True, exist_ok=True)
 
     # -- LLM ---------------------------------------------------------
-    def _default_llm(self, messages: list[dict], *, max_tokens: int) -> str:
-        r = NL._call(messages, sel=self.sel, max_tokens=max_tokens)
-        return r.get("text") or ""
+    def _default_llm(self, messages: list[dict], *, max_tokens: int):
+        # ★P4：把 `_call` 的**整个 dict** 返回（含 `usage`）⇒ `_ask` 才能记 token；
+        # 老版本只回 `text`，token 记账就永久是 0（静默丢账）。
+        return NL._call(messages, sel=self.sel, max_tokens=max_tokens)
+
+    def _usd_of(self) -> float | None:
+        """按 `PRICE_USD_PER_MTOK` 换算美元；**表里没有该模型 ⇒ None**（不许编数）。"""
+        price = PRICE_USD_PER_MTOK.get(str((self.sel or {}).get("model") or ""))
+        if not price:
+            return None
+        return (float(self.cost["tokens_in"]) * float(price[0])
+                + float(self.cost["tokens_out"]) * float(price[1])) / 1e6
 
     def _ask(self, prompt: str, *, max_tokens: int) -> tuple[str, float]:
         """一次 LLM 调用；429 / 超时 / 5xx 做两次指数退避（★5，原版 loop 自带重试）。"""
@@ -525,11 +776,15 @@ class RdLoop:
                 time.sleep(2 ** attempt)
         if txt is None:                        # pragma: no cover - 上面要么 break 要么 raise
             raise last or RuntimeError("LLM 调用失败")
+        text, tin, tout = _split_llm(txt)      # ★P4：str（测试桩）或 dict（含 usage）
         dt = time.time() - t0
         with self._lock:
             self.cost["calls"] += 1
             self.cost["elapsed"] += dt
-        return txt, dt
+            self.cost["tokens_in"] += int(tin)
+            self.cost["tokens_out"] += int(tout)
+            self.cost["usd"] = self._usd_of()  # 表里没单价 ⇒ None（诚实留空，不编数）
+        return text, dt
 
     # -- ① propose ---------------------------------------------------
     def propose(self) -> Hypothesis:
@@ -550,8 +805,26 @@ class RdLoop:
         parts += [f"# 面板字段\n{NL.FIELDS}\n",
                   f"# 历史实验（全量 trace）\n{self.trace.render_all(self.evolving_n)}\n",
                   f"# 上一轮（重点参考）\n{self.trace.render_last()}\n",
-                  f"# SOTA（当前最优，重点参考；可以在这上面改）\n{self.trace.render_sota()}\n",
-                  f"# 因子库（已超过历史 SOTA 的因子；新因子会与它们**等权合成**后再比）\n"
+                  f"# SOTA（当前最优，重点参考；可以在这上面改）\n{self.trace.render_sota()}\n"]
+        # ★P2 谱系（2026-11-26）：`multi` 才加「另一条成功分支」——`sota` 模式下这段**一个字都不出现**
+        # ⇒ 老 run 的 prompt 逐字不变（T25b 用 sha256 钉住）。
+        parents: list[int] = []
+        sota_idx = self.trace.idx_of(self.trace.sota)
+        if sota_idx is not None:
+            parents.append(sota_idx)
+        if self.lineage == "multi":
+            ob = self.trace.other_branch()
+            if ob is not None:
+                ob_idx, ob_exp = ob
+                parts.append(
+                    f"# 另一条成功分支（可与 SOTA 交叉）\n"
+                    f"第 {ob_idx} 轮 · 机制 {ob_exp.hypothesis.mechanism}：{_exp_text(ob_exp)}\n"
+                    f"## Code Implementation\n```python\n{(ob_exp.code or '')[:2000]}\n```\n"
+                    f"两条分支**机制不同但都成功** —— 本轮可以只改一条，也可以把两者的信息交叉"
+                    f"（此时 `mutation` 写清交叉的是哪两处；`parent` 仍填 sota/last/new）。\n")
+                if ob_idx not in parents:
+                    parents.append(ob_idx)
+        parts += [f"# 因子库（已超过历史 SOTA 的因子；新因子会与它们**等权合成**后再比）\n"
                   f"{self.trace.library_text()}\n",
                   f"# 本轮策略\n{stall}\n{rag}\n"]
         if self.seed_text:
@@ -565,7 +838,7 @@ class RdLoop:
                          formula=str(d.get("formula") or ""),
                          parent=str(d.get("parent") or "new").strip().lower(),
                          mutation=str(d.get("mutation") or ""),
-                         side=self.side)
+                         side=self.side, parents=list(parents))
         if not hyp.hypothesis or not hyp.mechanism:
             raise ValueError(f"假设缺字段（hypothesis/mechanism）：{txt[:300]}")
         return hyp
@@ -636,9 +909,14 @@ class RdLoop:
         # 文件名带机制 slug（★5）：同 `--out-dir` 重跑时不同机制不再互覆盖
         # （队友对拍挑出的缺陷：旧名只有 轮号+序号，第二次跑会把第一次的因子文件覆盖掉）
         slug = re.sub(r"[^A-Za-z0-9]+", "", task.name or "")[:24].lower() or f"f{idx}"
-        name = f"factor_r{self.loop_no}_h{idx}_{slug}.py"
-        path = self.out / name
+        base = f"factor_r{self.loop_no}_h{idx}_{slug}"
+        path = self.out / f"{base}.py"
         err_hist = []
+        # ★P3（2026-11-26）：软失败（覆盖率/区分度不够）**不再当实现失败丢掉** ——
+        # 那份代码留成 variant，再给 `CODE_EVOLVE` 次改进机会；第二次仍软失败就照样拿去评价。
+        kept: list[dict] = []          # 保留的实现 [{path, issues, metric}]
+        soft_issues: list[str] = []
+        evolve_left = CODE_EVOLVE if hyp.parent in ("sota", "last") else 0
         for attempt in range(1, CODE_TRIES + 1):
             parts = [f"# 任务\n把下面这个**因子实现**写成代码（本轮共 {self.tasks_per_round} 个因子，"
                      f"这是第 {idx} 个：{task.name}）。\n",
@@ -650,6 +928,11 @@ class RdLoop:
                 parts.append(parent_code)
             if self.trace.err_kb:                       # ★3：跨轮错误知识库
                 parts.append(f"# 以前踩过的坑（同类错误别再犯）\n{self.trace.kb_text()}\n")
+            if soft_issues:                             # ★P3：软失败的改进指令（不是硬错）
+                parts.append("# 上一版**能跑但不合格**（软失败：输出合法、质量不够）\n"
+                             + "\n".join(soft_issues[-2:]) + "\n"
+                             "只改这几处短板（放宽预热窗口 / 换更稠密的字段 / 给出连续可比的打分），"
+                             "**别换机制、别重写整个式子**。\n")
             if err_hist:
                 parts.append("# 上一次的错误（原样给你，改掉它）\n" + "\n".join(err_hist[-2:]) + "\n")
             parts.append(f"# 代码契约\n{contract}")
@@ -659,14 +942,37 @@ class RdLoop:
             except ValueError as e:
                 err_hist.append(f"第 {attempt} 次：{e}")
                 continue
-            path.write_text(code, encoding="utf-8")
+            # 硬失败重试覆盖同一个文件名（老行为，T7/T12 依赖）；软失败留下的改进版才有 `_v{n}`
+            vpath = path if not kept else self.out / f"{base}_v{len(kept) + 1}.py"
+            vpath.write_text(code, encoding="utf-8")
             if self.dry_run:
-                return code, "", path
-            _s, err = NL.probe_exec(path, self.panel)
+                kept.append({"path": str(vpath), "issues": [], "metric": None})
+                self._variants[str(vpath)] = kept
+                self._soft_by_path[str(vpath)] = []
+                return code, "", vpath
+            _s, err = NL.probe_exec(vpath, self.panel)
             if _s is not None:
-                return code, "", path
-            err_hist.append(f"第 {attempt} 次运行失败：{err[-1200:]}")
-        return "", "\n".join(err_hist[-3:]), path
+                kept.append({"path": str(vpath), "issues": [], "metric": None})
+                self._variants[str(vpath)] = kept
+                self._soft_by_path[str(vpath)] = []
+                return code, "", vpath
+            issues = _soft_issues(err)
+            if not issues:                              # 硬失败 ⇒ 继续自愈（老行为）
+                err_hist.append(f"第 {attempt} 次运行失败：{err[-1200:]}")
+                continue
+            kept.append({"path": str(vpath), "issues": issues, "metric": None})
+            soft_issues = issues
+            if evolve_left > 0:
+                evolve_left -= 1
+                err_hist.append(f"第 {attempt} 次能跑但差（软失败）：{issues[0]}")
+                continue
+            # 软失败且不再改进 ⇒ 把这份交给 run()：照样评价，短板记进 exp.soft_issues
+            self._variants[str(vpath)] = kept
+            self._soft_by_path[str(vpath)] = list(issues)
+            return code, "", vpath
+        self._variants[str(path)] = kept
+        self._soft_by_path[str(path)] = []
+        return "", "\n".join(err_hist[-3:]), (Path(kept[-1]["path"]) if kept else path)
 
     # -- ④ run（评价 + 组合口径）-------------------------------------
     def _dup_check(self, s: pd.Series) -> tuple[str, float | None]:
@@ -717,26 +1023,68 @@ class RdLoop:
         out.index = out.index.set_names(["datetime", "instrument"])
         return out.swaplevel("instrument", "datetime").sort_index()
 
+    # -- ③P3 软失败的"放行加载"：临时让 `probe_exec` 不计质量门 -------------
+    def _soft_call(self, path: Path, fn):
+        """在「目标因子能被加载」的 `probe_exec` 下执行 `fn()`；其它文件仍走原实现。
+
+        为什么不改 `narrow_loop.py`：本轮写权限边界（只动 rd_loop/测试/报告），而且那条覆盖率门
+        对**正常评价**是必须的（它挡的是"看起来成功、其实算不出 IC"的假成功）。软失败是
+        "自己知道不达标、但仍要看一眼读数"的窄场景，只在这里临时放宽、退出即还原。
+        """
+        orig = NL.probe_exec
+        target = str(Path(path).resolve())
+
+        def _probe(p, pnl):
+            try:
+                if str(Path(p).resolve()) == target:
+                    return _load_factor(Path(p), pnl), ""
+            except Exception as e:  # noqa: BLE001 - 加载失败照旧当错误报给上层
+                return None, f"{type(e).__name__}: {e}"
+            return orig(p, pnl)
+
+        NL.probe_exec = _probe
+        try:
+            return fn()
+        finally:
+            NL.probe_exec = orig
+
+    def _soft_probe(self, path: Path):
+        with _SOFT_LOCK:
+            return self._soft_call(path, lambda: NL.probe_exec(path, self.panel))
+
+    def _soft_evaluate(self, path: Path, fn):
+        with _SOFT_LOCK:
+            return self._soft_call(path, fn)
+
     def run(self, hyp: Hypothesis, task: Task, code: str, idx: int, path: Path) -> Experiment:
-        exp = Experiment(hypothesis=hyp, tasks=[task], code=code, path=str(path), task_idx=idx)
+        # ★P3：软失败短板由 `code()` 按「因子文件路径」暂存（不改 run() 的签名，
+        # 老调用方/T15 那种打桩 run 的回归都还在用 5 参数版本）
+        soft = list(self._soft_by_path.pop(str(path), []) or [])
+        exp = Experiment(hypothesis=hyp, tasks=[task], code=code, path=str(path), task_idx=idx,
+                         soft_issues=soft)
         if self.dry_run:
             exp.ok, exp.err = True, ""
             return exp
         if not code or not path.is_file():
             exp.ok, exp.err = False, "没有可用代码（自愈用尽）"
             return exp
-        s, err = NL.probe_exec(path, self.panel)
+        if exp.soft_issues:                    # ★P3：软失败因子照样拿值（跳过覆盖率/区分度门）
+            s, err = self._soft_probe(path)
+        else:
+            s, err = NL.probe_exec(path, self.panel)
         if s is None:
             exp.ok, exp.err = False, err
             return exp
         exp.scores = s
         if self.side == "short":
-            ev = NL.evaluate_ls(path, self.panel, long_s=self.long_s)
+            ev = (self._soft_evaluate(path, lambda: NL.evaluate_ls(path, self.panel, long_s=self.long_s))
+                  if exp.soft_issues else NL.evaluate_ls(path, self.panel, long_s=self.long_s))
             metric_key = "空头腿超额(dev)"
             if self.objective == "price":
                 metric_key = "纯价格腿增量(dev)"
         else:
-            ev = NL.evaluate(path, self.panel)
+            ev = (self._soft_evaluate(path, lambda: NL.evaluate(path, self.panel))
+                  if exp.soft_issues else NL.evaluate(path, self.panel))
             metric_key = "超额(同池,dev)"
             if self.objective == "price":
                 # 2026-11-26 老板令：新挖掘要求**纯价格腿**（剔除资金费）的收益
@@ -760,6 +1108,10 @@ class RdLoop:
         exp.metric = float(m) if isinstance(m, (int, float)) else None
         # ★1 在线换皮闸：与 SOTA / 因子库横截面相关 ≥ 阈值 ⇒ 标注（不进 SOTA 候选）
         exp.dup_of, exp.dup_corr = self._dup_check(s)
+        if exp.dup_of:
+            # ★P3：换皮是"能跑但不算新发现"——与覆盖率/区分度同属软失败（不重挖，只留痕）
+            exp.soft_issues = list(exp.soft_issues) + [
+                f"与 {exp.dup_of} 换皮（ρ={exp.dup_corr} ≥ {dedup.CORR_DUP}）⇒ 不算新发现"]
         # RD-Agent 的组合口径：新因子与因子库等权合成后再比（只对纯多有意义）
         comp_s = self._composite_scores(s) if self.side == "long" else None
         if comp_s is not None:
@@ -769,6 +1121,10 @@ class RdLoop:
             sim = eval_core.simulate_strategy(comp_s, self.panel, **kw)
             exp.composite = {k: sim.get(k) for k in
                              ("net_ann", "excess_ann", "mdd", "sharpe", "turnover_per_day")}
+        # ★P3：只给最终那份填读数（前面的软失败版没被评过 ⇒ metric 保持 None，别伪造）
+        for v in self._variants.get(str(path), []):
+            if str(v.get("path")) == str(path):
+                v["metric"] = exp.metric
         return exp
 
     # -- ⑤ feedback（5 字段 + 客观 decision；一轮多个因子时按"最好那条"判）----
@@ -841,6 +1197,8 @@ class RdLoop:
             return rec
         rec["hyp"] = {"mechanism": hyp.mechanism, "formula": hyp.formula,
                       "parent": hyp.parent, "mutation": hyp.mutation}
+        # ★P2 谱系：这一轮参考了哪几轮（`hist` 下标；缺省 sota 模式 = 只参考 SOTA）
+        rec["parents"] = [int(i) for i in hyp.parents]
         try:
             tasks = self.plan(hyp)
         except Exception as e:  # noqa: BLE001
@@ -872,6 +1230,9 @@ class RdLoop:
                                  "ok": e.ok, "err": e.err[:200], "metric": e.metric,
                                  "metrics": e.metrics, "gates": e.gates,
                                  "dup_of": e.dup_of, "dup_corr": e.dup_corr,
+                                 # ★P3：软失败与保留的实现都留痕（能跑但差 ≠ 跑不起来）
+                                 "soft_issues": list(e.soft_issues),
+                                 "variants": [dict(v) for v in e.variants],
                                  "path": e.path} for e in exps],
                     "n_dup": sum(1 for e in exps if e.dup_of),
                     "n_failed": sum(1 for e in exps if not e.ok),
@@ -893,6 +1254,8 @@ class RdLoop:
         def one(i: int, t: Task) -> Experiment:
             code, err, path = self.code(hyp, t, i)
             exp = self.run(hyp, t, code, i, path)
+            # ★P3：code() 把「保留的几份实现」按返回路径暂存；硬失败（三份都跑不起来）⇒ 空
+            exp.variants = list(self._variants.pop(str(path), []) or [])
             if not exp.ok and err:
                 exp.err = err
             return exp
@@ -936,20 +1299,28 @@ class RdLoop:
                     "path": e.path, "ok": e.ok, "err": e.err, "metric": e.metric,
                     "metrics": e.metrics, "legs": e.legs, "gates": e.gates,
                     "composite": e.composite, "dup_of": e.dup_of, "dup_corr": e.dup_corr,
+                    # ★P3：软失败短板与保留的实现也要落盘（否则续跑后"为什么 ok 但有短板"查不到）
+                    "soft_issues": list(e.soft_issues),
+                    "variants": [dict(v) for v in e.variants],
                     "task_idx": e.task_idx}
 
         keys = {id(e): i for i, (_h, e, _f) in enumerate(self.trace.hist)}
         state = {"version": 2, "loop_no": self.loop_no, "side": self.side,
                  "tasks_per_round": self.tasks_per_round, "cost": self.cost,
+                 # ★P1：面板指纹（`--resume` 时对不上就拒跑，rc=3 —— 见 `load_state`）
+                 "panel": panel_fingerprint(self.panel, self.panel_path),
+                 # ★P2：谱系口径自述（读 summary/state 就知道这次是不是多分支）
+                 "lineage": self.lineage,
                  "stall": self.trace.stall, "seen": sorted(self.trace.seen),
                  "fail_counts": self.trace.fail_counts, "failures": self.trace.failures,
                  "err_kb": self.trace.err_kb,
                  "hist": [{"exp": exp_dict(e),
+                           "parents": [int(i) for i in h.parents],
                            "fb": {"observations": f.observations,
                                   "hypothesis_evaluation": f.hypothesis_evaluation,
                                   "new_hypothesis": f.new_hypothesis, "reason": f.reason,
                                   "decision": f.decision, "mode": f.mode}}
-                          for (_h, e, f) in self.trace.hist],
+                          for (h, e, f) in self.trace.hist],
                  "sota_idx": keys.get(id(self.trace.sota)),
                  "sota_metric": self.trace.sota_metric,
                  "library_idx": [keys[id(e)] for e in self.trace.library if id(e) in keys]}
@@ -963,16 +1334,38 @@ class RdLoop:
         return target
 
     def load_state(self, path: Path | str | None = None) -> bool:
-        """从 `state.json` 恢复（`self.panel` 可用时重算 SOTA/因子库分数）。返回是否恢复成功。"""
+        """从 `state.json` 恢复（`self.panel` 可用时重算 SOTA/因子库分数）。返回是否恢复成功。
+
+        🔴 ★P1（2026-11-26）：**面板指纹对不上就抛 `PanelMismatch`**（main 里 rc=3），
+        绝不静默续跑 —— 拿另一个面板续跑老 trace 会让 SOTA / 换皮 ρ / OOS 全部变成假读数，
+        而这正是"看得见的数字在没有对应证据的情况下被信"的老病根。
+        """
         p = Path(path) if path else (self.out / "state.json")
         if p.is_dir():
             p = p / "state.json"
         if not p.is_file():
             return False
         st = json.loads(p.read_text(encoding="utf-8"))
+        saved = st.get("panel") or {}
+        cur = panel_fingerprint(self.panel, self.panel_path)
+        if saved.get("sha256"):
+            same = (saved.get("sha256") == cur.get("sha256")
+                    and saved.get("rows") == cur.get("rows"))
+            if not same:
+                raise PanelMismatch(saved, cur)
+        elif cur.get("sha256"):
+            # 老 state（升级前写的）没有面板块：无法校验 ⇒ 明确告警，不许假装校验过
+            print("⚠ state.json 里没有面板指纹（升级前的 run）⇒ 无法校验面板一致性；"
+                  "续跑后写回的 state 会补上指纹", flush=True)
         self.loop_no = int(st.get("loop_no") or 0)
         self.tasks_per_round = max(1, int(st.get("tasks_per_round") or self.tasks_per_round))
-        self.cost = dict(st.get("cost") or {"calls": 0, "elapsed": 0.0, "retries": 0})
+        # ★P4：老 state 的 cost 只有 calls/elapsed/retries ⇒ 补齐 token 键（别把 None 当 0 用）
+        base_cost = {"calls": 0, "elapsed": 0.0, "retries": 0,
+                     "tokens_in": 0, "tokens_out": 0, "usd": None}
+        base_cost.update({k: v for k, v in (st.get("cost") or {}).items() if k in base_cost})
+        self.cost = base_cost
+        if st.get("lineage") in ("sota", "multi"):
+            self.lineage = str(st["lineage"])
         tr = Trace()
         tr.stall = int(st.get("stall") or 0)
         tr.seen = set(st.get("seen") or [])
@@ -989,7 +1382,10 @@ class RdLoop:
                              formula=str(hd.get("formula") or ""),
                              parent=str(hd.get("parent") or "new"),
                              mutation=str(hd.get("mutation") or ""),
-                             side=str(hd.get("side") or self.side))
+                             side=str(hd.get("side") or self.side),
+                             parents=[int(x) for x in
+                                      (row.get("parents") or hd.get("parents") or [])
+                                      if isinstance(x, int)])
             tasks = [Task(name=str(t.get("name") or ""), description=str(t.get("description") or ""),
                           formulation=str(t.get("formulation") or ""),
                           variables=str(t.get("variables") or ""),
@@ -1000,7 +1396,9 @@ class RdLoop:
                              metrics=dict(ed.get("metrics") or {}), legs=dict(ed.get("legs") or {}),
                              gates=dict(ed.get("gates") or {}), metric=ed.get("metric"),
                              composite=ed.get("composite"), dup_of=str(ed.get("dup_of") or ""),
-                             dup_corr=ed.get("dup_corr"), task_idx=int(ed.get("task_idx") or 1))
+                             dup_corr=ed.get("dup_corr"), task_idx=int(ed.get("task_idx") or 1),
+                             soft_issues=[str(x) for x in (ed.get("soft_issues") or [])],
+                             variants=[dict(v) for v in (ed.get("variants") or [])])
             pp = Path(exp.path) if exp.path else None
             exp.code = pp.read_text(encoding="utf-8") if pp is not None and pp.is_file() else ""
             fd = row.get("fb") or {}
@@ -1039,10 +1437,28 @@ class RdLoop:
         return {k: sim.get(k) for k in
                 ("net_ann", "excess_ann", "mdd", "sharpe", "turnover_per_day", "n_days")}
 
-    def run_loops(self, n: int) -> dict:
+    def run_loops(self, n: int, max_seconds: float = 0.0) -> dict:
+        """跑 `n` 轮；`max_seconds>0` 时是**墙钟预算闸**（★P1）。
+
+        每轮开始前查一次 `_now()`（单调钟），超预算 ⇒ `stopped_by="budget"` 正常收尾
+        （照写 summary + state，**不抛异常**：预算不是"失败"，是老板/外部编排器主动喊停）。
+        第一个 `_now()` 只做基线 ⇒ 预算再小也保证**至少跑 1 轮**（否则 `--max-seconds 1`
+        会变成"一轮不跑、什么都不产出"，等于把工具用坏）。
+        """
+        t_start = _now()
+        done = 0
+        stopped_by = ""
         for i in range(1, n + 1):
+            if i > 1 and max_seconds and max_seconds > 0:
+                used = _now() - t_start
+                if used >= float(max_seconds):
+                    stopped_by = "budget"
+                    print(f"⏱ 预算闸：已用 {used:.0f}s ≥ --max-seconds {float(max_seconds):g}s ⇒ "
+                          f"停在第 {done} 轮（还差 {n - done} 轮），normal exit", flush=True)
+                    break
             t0 = time.time()
             rec = self.step()
+            done = i
             g = rec.get("gates") or {}
             ok7 = bool(g) and all(g.values())
             best = rec.get("best") or {}
@@ -1053,8 +1469,12 @@ class RdLoop:
                   f"SOTA={rec.get('decision')} "
                   f"stall={rec.get('stall')} 用时={time.time() - t0:.0f}s", flush=True)
         sota = self.trace.sota
-        summary = {"mode": f"rd-{self.side}", "loops": n, "side": self.side,
+        summary = {"mode": f"rd-{self.side}", "loops": n, "loops_done": done,
+                   # ★P1：预算闸口径自述（"为什么只跑了 1 轮"必须能从产物里读出来）
+                   "max_seconds": float(max_seconds or 0), "stopped_by": stopped_by,
+                   "side": self.side,
                    "tasks_per_round": self.tasks_per_round,
+                   "lineage": self.lineage,
                    # 口径自述（2026-11-26 踩过：旧 summary 只写 side，读不出实际是多空镜像）
                    "book": "ls-mirror" if (self.side == "long" and NL.BOTTOM_N > 0)
                            else ("ls-fixed-long" if self.side == "short" else "long-only"),
@@ -1105,6 +1525,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--concurrency", type=int, default=1,
                     help="并发写代码的线程数（★5；默认 1=串行。评价始终串行）")
     ap.add_argument("--resume", default="", help="★2 断点续跑：指向已有 run 目录（或 state.json）")
+    ap.add_argument("--max-seconds", type=float, default=0.0,
+                    help="★P1 墙钟预算（秒）：每轮前查，超了就以 stopped_by=budget 正常收尾；0=不限")
+    ap.add_argument("--lineage", default="sota", choices=("sota", "multi"),
+                    help="★P2 谱系口径：sota=老行为（只参考 SOTA）；multi=额外喂「另一条成功分支」")
     ap.add_argument("--dry-run", action="store_true", help="只跑假设+代码，不评价")
     a = ap.parse_args(argv)
 
@@ -1138,13 +1562,13 @@ def main(argv: list[str] | None = None) -> int:
            if a.model else model_picker.choose(need_tools=False))
     seed_text = Path(a.seed).read_text(encoding="utf-8") if Path(a.seed).exists() else ""
     print(f"=== RD 骨架 rounds={a.rounds} 每轮因子={a.tasks_per_round} side={side} "
-          f"model={sel['model']} out={out} ===", flush=True)
+          f"lineage={a.lineage} model={sel['model']} out={out} ===", flush=True)
     if a.payoff_min is not None:
         NL.PAYOFF_MIN = float(a.payoff_min)
     if a.win_rate_min is not None:
         NL.WIN_RATE_MIN = float(a.win_rate_min)
     loop = RdLoop(panel, out, sel=sel, side=side, long_s=long_s, seed_text=seed_text,
-                  objective=a.objective,
+                  objective=a.objective, lineage=a.lineage, panel_path=panel_path,
                   evolving_n=a.evolving_n, dry_run=a.dry_run,
                   tasks_per_round=a.tasks_per_round, concurrency=a.concurrency)
     if a.resume:
@@ -1152,13 +1576,18 @@ def main(argv: list[str] | None = None) -> int:
         if rp.is_dir():
             loop.out = rp
             loop.out.mkdir(parents=True, exist_ok=True)
-        if not loop.load_state(rp):
+        try:
+            restored = loop.load_state(rp)
+        except PanelMismatch as e:                 # ★P1：面板换了就拒跑（rc=3，不许静默继续）
+            print(e.message())
+            return 3
+        if not restored:
             print(f"✗ --resume 找不到 state.json：{rp}")
             return 2
         _s = loop.trace.sota.hypothesis.mechanism if loop.trace.sota else "—"
         print(f"=== 续跑：已恢复 {loop.loop_no} 轮、SOTA={_s}、"
               f"失败账本 {len(loop.trace.failures)} 条 ===", flush=True)
-    summary = loop.run_loops(a.rounds)
+    summary = loop.run_loops(a.rounds, max_seconds=a.max_seconds)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

@@ -27,6 +27,23 @@
 - **T19/T20 ★5 计量与并发**：summary 必须自述拉黑口径与失败规模；`--concurrency` 只并发写代码。
 - **T21 429 退避**：可重试错误（429/timeout/5xx）退避后重试，不可重试的错误直接抛（不许吞）。
 
+## 2026-11-26 第三轮（P1~P4：对齐 RD-Agent 的谱系 / 代码演进 / 预算闸 / 成本记账）
+
+- **T22 / T22b / T24 面板指纹**：`--resume` 不许跨面板续跑。换面板（换库、换频率、补数后重算）
+  续跑会让 SOTA 分数、去重、组合、OOS 全部静默换口径 —— 这种错口径比崩溃更贵。
+  `state.json` 记**文件字节** sha256 + rows；sha 或 rows 任一不同 ⇒ `PanelMismatch` / rc=3。
+- **T23 预算闸**：`--max-seconds`（对齐 `rdagent/utils/workflow/loop.py:173-193` 的 timer）——
+  超预算要**正常收尾**（写 summary + state、`stopped_by="budget"`），不许抛异常半途而废
+  （半途而废会让 state.json 与 rounds.jsonl 停在两处不一致的位置）。
+- **T25 / T25b / T25c 谱系（DAG）**：`--lineage multi` 额外喂「另一条成功分支」（机制名与 SOTA
+  不同、指标最高的成功实验）的**代码**，并把参考轮次下标写进 `rounds.jsonl` 的 `parents`；
+  缺省 `sota` 必须**逐字**等于改前 prompt（金标 sha256 卡住 —— 这批升级不许顺手改口径）。
+- **T27 / T28 / T29 软失败 ≠ 硬失败**：覆盖率低 / 每 bar 不同值太少 = "能跑但差" ⇒ 这份代码留成
+  variant、再给一次改进机会；两次都差也**照样拿去评价**（ok=True + `soft_issues` 留痕）。
+  只有跑不起来（异常 / 全 NaN / index 不对）才走 `CODE_TRIES` 自愈 + 失败账本。
+- **T30 token/费用记账**：LLM 回的 `usage`（两种字段命名）累加进 `cost["tokens_in"/"tokens_out"]`；
+  没单价表就 `usd=None`（端点只给 `[xN.NN credit]` 倍率，反推美元就是编数）。
+
 ## 跑法
 
     E:\\A-data\\.venv\\Scripts\\python.exe apps\\research_lab\\tests\\test_rd_loop.py
@@ -35,6 +52,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -49,9 +67,13 @@ import pandas as pd
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
 
+import rd_loop as RL  # noqa: E402
 import eval_core as EC  # noqa: E402
 import narrow_loop as NL  # noqa: E402
-import rd_loop as RL  # noqa: E402
+# 顺序有讲究（2026-11-26 第三轮实测）：`rd_loop` 导入时按默认面板调 `freq_adapt.apply_env()`
+# 写 `ADATA_RESEARCH_*` 环境变量，**必须早于 `eval_core` 求值**。旧序（先 EC 再 RL）会让
+# `eval_core.BARS_YEAR/BARS_H` 停在日频 365，而 fixture 面板是 4h ⇒ 整套回归在"4h 面板 + 日频窗口"
+# 的假口径下跑（`freq_adapt.apply_env` docstring 明写"必须在 import eval_core 之前调用"）。
 
 PASS = 0
 FAIL = 0
@@ -87,19 +109,31 @@ class FakeLLM:
 
     def __init__(self, *, replace_best: str = "no", code: str = GOOD_CODE,
                  hyp_seq: list[str] | None = None, plan_mechs: list[list[str]] | None = None,
-                 plan_count: int | None = None) -> None:
+                 plan_count: int | None = None, code_seq: list[str] | None = None,
+                 usage: dict | None = None) -> None:
         self.replace_best = replace_best
         self.code = code
+        #: ★P3：第 n 次「代码契约」用第 n 条（越界用最后一条）—— 验「软失败后再改一版」
+        self.code_seq = list(code_seq or [])
+        #: ★P4：给了就按 `narrow_loop._call` 的真实形状回 `{"text": …, "usage": …}`
+        self.usage = dict(usage) if usage else None
         self.hyp_seq = list(hyp_seq or [])
         self.plan_mechs = plan_mechs
         self.plan_count = int(plan_count if plan_count is not None else RL.TASKS_PER_ROUND)
         self.n_hyp = 0
         self.n_plan = 0
+        self.n_code = 0
         self.prompts: list[str] = []
 
-    def __call__(self, messages: list[dict], *, max_tokens: int) -> str:
+    def __call__(self, messages: list[dict], *, max_tokens: int):
         prompt = messages[-1]["content"]
         self.prompts.append(prompt)
+        text = self._compose(prompt)
+        if self.usage is not None:          # ★P4：模拟真实后端把 usage 一起回来
+            return {"text": text, "usage": dict(self.usage), "model": "fake"}
+        return text
+
+    def _compose(self, prompt: str) -> str:
         if "Observations" in prompt and "Replace Best Result" in prompt:
             return json.dumps({
                 "Observations": "本轮排序指标见上表。",
@@ -109,7 +143,12 @@ class FakeLLM:
                 "Replace Best Result": self.replace_best,
             }, ensure_ascii=False)
         if "# 代码契约" in prompt:
-            return "```python\n" + self.code + "```"
+            if self.code_seq:
+                code = self.code_seq[min(self.n_code, len(self.code_seq) - 1)]
+            else:
+                code = self.code
+            self.n_code += 1
+            return "```python\n" + code + "```"
         if "互相独立" in prompt and "因子名" in prompt:      # plan：一个假设 → N 个因子
             if self.plan_mechs is not None and self.n_plan < len(self.plan_mechs):
                 mechs = list(self.plan_mechs[self.n_plan])
@@ -162,6 +201,61 @@ def fake_exp(mech: str, metric: float | None, *, code: str = "x", ok: bool = Tru
     return RL.Experiment(hypothesis=hyp, tasks=[RL.Task(name=mech)], code=code,
                          path=f"mem://{mech}", ok=ok, metrics={"超额(同池,dev)": metric},
                          metric=metric, composite=composite)
+
+
+# ------------------------------------------------- P1~P4 回归用的脚手架（第三轮）
+#: 与 `narrow_loop.probe_exec` 逐字同款的**软失败**文本（覆盖率门那条：跑得起来、质量不够）
+SOFT_ERR = ("因子非 NaN 只有 12.0%（144/1200 行）—— 太稀疏，覆盖率门 MIN_COV=0.9 必红；"
+            "先用 min_periods 放宽预热，或换更稳的字段")
+#: `--lineage sota`（缺省）的 propose prompt 金标：改前改后必须**逐字**一致。
+#: 出处：改前版（`git show HEAD:apps/research_lab/rd_loop.py`）与现版对同一 fixture 各跑一次
+#: propose，sha256 相同。**只在"明确决定改 prompt 口径"时才更新它，并写明原因。**
+GOLD_PROMPT_SHA = "24a8ea145753ac0114e70da0ae2e2b458248a863988bda7b5f5feb9d54d22c6f"
+
+
+def _good_series(panel: pd.DataFrame) -> pd.Series:
+    """`GOOD_CODE` 的等价 Series（给打桩的 `probe_exec` 用，省一次 exec）。"""
+    close = panel["$close"].unstack("instrument").sort_index()
+    return (-close.rank(axis=1, pct=True)).stack().swaplevel().sort_index()
+
+
+def _lineage_trace(n_branches: int = 2) -> RL.Trace:
+    """两条成功分支的 fixture（甲 0.30 在前 = SOTA、乙 0.25 在后 = 另一条分支）。"""
+    tr = RL.Trace()
+    exps = []
+    for mech, metric, mark in (("机制甲", 0.30, "分支-A"), ("机制乙", 0.25, "分支-B"))[:n_branches]:
+        e = fake_exp(mech, metric, code=GOOD_CODE + f"\n# {mark} 标记\n")
+        tr.hist.append((e.hypothesis, e, RL.Feedback()))
+        exps.append(e)
+    tr.sota, tr.sota_metric, tr.library = exps[0], 0.30, [exps[0]]
+    tr.stall = 1
+    return tr
+
+
+def _propose_prompt(tr: RL.Trace, **kw) -> tuple[str, list[int]]:
+    """在给定 trace 上跑一次 `propose()`，回 (prompt, parents)。"""
+    loop = RL.RdLoop(None, Path(tempfile.mkdtemp()), sel={}, llm=FakeLLM(), dry_run=True, **kw)
+    loop.trace = tr
+    hyp = loop.propose()
+    return loop.llm.prompts[-1], list(hyp.parents)
+
+
+def _stub_evaluate(metric_by_marker: dict[str, float]):
+    """按因子文件里的标记给指标（不跑真引擎：这批回归验的是骨架，不是绩效）。"""
+
+    def _ev(path, pnl=None, **kw):
+        p = Path(path)
+        txt = p.read_text(encoding="utf-8") if p.is_file() else ""
+        m = next((v for k, v in metric_by_marker.items() if k in txt), 0.0)
+        return {"ok": True, "metrics": {"超额(同池,dev)": m, "换手/天": 0.05},
+                "legs": {}, "gates": {"净年化>0": True}}
+
+    return _ev
+
+
+def _rounds(out: Path) -> list[dict]:
+    p = Path(out) / "rounds.jsonl"
+    return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()]
 
 
 def main() -> int:
@@ -575,6 +669,311 @@ def main() -> int:
     except ValueError as e:
         ok("T21 不可重试错误直接抛（不吞、不计重试）",
            "bad schema" in str(e) and loop21b.cost["retries"] == 0, str(e))
+
+    # ==================== P1 ★面板指纹（缺 #4）+ 预算闸（缺 #5）====================
+    panel_file = Path(tempfile.mkdtemp()) / "panel.parquet"
+    panel.to_parquet(panel_file)
+    file_sha = RL._sha256_file(panel_file)
+    orig_eval22 = NL.evaluate
+    try:
+        NL.evaluate = _stub_evaluate({})
+        out22 = Path(tempfile.mkdtemp())
+        loop22 = RL.RdLoop(panel, out22, sel={}, llm=FakeLLM(hyp_seq=["指纹甲"]),
+                           tasks_per_round=1, panel_path=panel_file)
+        loop22.run_loops(1)
+        st22 = json.loads((out22 / "state.json").read_text(encoding="utf-8"))
+        fp22 = st22.get("panel") or {}
+        ok("T22 state.json 记面板指纹（文件字节 sha256 长 64 + rows + freq + bars_year）",
+           len(str(fp22.get("sha256") or "")) == 64 and fp22.get("sha256") == file_sha
+           and fp22.get("source") == "file" and int(fp22.get("rows") or 0) == len(panel)
+           and fp22.get("freq") == "4h" and int(fp22.get("bars_year") or 0) == 2190,
+           f"sha={str(fp22.get('sha256'))[:8]}… rows={fp22.get('rows')} "
+           f"freq={fp22.get('freq')} src={fp22.get('source')}")
+        ok("T22 指纹带面板绝对路径（换库/补数后能核对到底是哪份面板）",
+           Path(str(fp22.get("path") or "")).is_absolute()
+           and Path(str(fp22.get("path"))).is_file(), str(fp22.get("path")))
+
+        # ① sha 改一个字符 ⇒ 拒跑（load_state 抛 + CLI rc=3）
+        bad = ("0" if str(fp22["sha256"])[:1] != "0" else "1") + str(fp22["sha256"])[1:]
+        (out22 / "state.json").write_text(
+            json.dumps(dict(st22, panel=dict(fp22, sha256=bad)), ensure_ascii=False),
+            encoding="utf-8")
+        l22b = RL.RdLoop(panel, out22, sel={}, llm=FakeLLM(), tasks_per_round=1,
+                         panel_path=panel_file)
+        raised22, msg22 = False, ""
+        try:
+            l22b.load_state(out22)
+        except RL.PanelMismatch as e:
+            raised22, msg22 = True, e.message()
+        ok("T22b 面板 sha 改一个字符 ⇒ load_state 拒绝（PanelMismatch，不许静默续跑）",
+           raised22 and "✗ --resume 的面板指纹不是同一个" in msg22, msg22)
+        rc22 = RL.main(["--model", "test", "--dry-run", "--resume", str(out22),
+                        "--out-dir", str(out22),
+                        "--panel", str(Path(tempfile.mkdtemp()) / "nope.parquet")])
+        ok("T22b --resume 面板不一致 ⇒ rc=3（不是 0、也不是 2）", rc22 == 3, f"rc={rc22}")
+
+        # ② rows 不同、sha 相同，也算不一致
+        (out22 / "state.json").write_text(
+            json.dumps(dict(st22, panel=dict(fp22, rows=int(fp22.get("rows") or 0) + 1)),
+                       ensure_ascii=False), encoding="utf-8")
+        l22c = RL.RdLoop(panel, out22, sel={}, llm=FakeLLM(), tasks_per_round=1,
+                         panel_path=panel_file)
+        raised_rows = False
+        try:
+            l22c.load_state(out22)
+        except RL.PanelMismatch:
+            raised_rows = True
+        ok("T22b rows 不同（sha 相同）也算不一致（行数变了就是另一份面板）",
+           raised_rows, f"rows={int(fp22.get('rows') or 0) + 1}")
+
+        # ③ 真换一份面板文件
+        (out22 / "state.json").write_text(json.dumps(st22, ensure_ascii=False), encoding="utf-8")
+        other_file = Path(tempfile.mkdtemp()) / "panel.parquet"
+        other_panel = make_panel(n_names=18, seed=99)
+        other_panel.to_parquet(other_file)
+        l22d = RL.RdLoop(other_panel, out22, sel={}, llm=FakeLLM(), tasks_per_round=1,
+                         panel_path=other_file)
+        raised_other = False
+        try:
+            l22d.load_state(out22)
+        except RL.PanelMismatch:
+            raised_other = True
+        ok("T22b 换一份面板续跑 ⇒ 也拒绝（指纹按字节，不按路径）", raised_other,
+           f"{file_sha[:8]}… → {RL._sha256_file(other_file)[:8]}…")
+
+        # ④ 升级前的老 state（没有 panel 块）：允许续跑（向后兼容），但必须显式警告
+        legacy = {k: v for k, v in st22.items() if k != "panel"}
+        legacy["lineage"] = ""
+        for row in legacy.get("hist") or []:
+            row.pop("parents", None)
+        (out22 / "state.json").write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+        l22e = RL.RdLoop(panel, out22, sel={}, llm=FakeLLM(hyp_seq=["老状态"]),
+                         tasks_per_round=1, panel_path=panel_file)
+        ok("T22c 升级前的老 state（无 panel 块 / 无 parents）仍能续跑（向后兼容）",
+           l22e.load_state(out22) is True and l22e.loop_no == 1
+           and l22e.trace.hist[0][0].parents == [], f"loop_no={l22e.loop_no}")
+    finally:
+        NL.evaluate = orig_eval22
+
+    # ---------------- T23 预算闸：超预算正常收尾（stopped_by=budget），不抛异常
+    orig_now = RL._now
+    ticks = {"n": 0}
+
+    def _tick() -> float:
+        ticks["n"] += 1
+        return 0.0 if ticks["n"] == 1 else 1e4
+
+    try:
+        RL._now = _tick
+        out23 = Path(tempfile.mkdtemp())
+        loop23 = RL.RdLoop(None, out23, sel={}, dry_run=True, tasks_per_round=1,
+                           llm=FakeLLM(hyp_seq=["预算甲", "预算乙", "预算丙"]))
+        sum23 = loop23.run_loops(3, max_seconds=60)
+    finally:
+        RL._now = orig_now
+    recs23 = _rounds(out23)
+    ok("T23 --max-seconds 超预算 ⇒ 只跑 1 轮、stopped_by=budget（不是异常退出）",
+       len(recs23) == 1 and sum23.get("stopped_by") == "budget"
+       and sum23.get("loops_done") == 1,
+       f"rounds={len(recs23)} stopped_by={sum23.get('stopped_by')!r} "
+       f"loops_done={sum23.get('loops_done')}")
+    sumj23 = json.loads((out23 / "summary.json").read_text(encoding="utf-8"))
+    ok("T23 预算停手仍正常收尾（summary.json 带 stopped_by、state.json 在盘）",
+       sumj23.get("stopped_by") == "budget" and (out23 / "state.json").is_file(), "")
+    out23b = Path(tempfile.mkdtemp())
+    loop23b = RL.RdLoop(None, out23b, sel={}, dry_run=True, tasks_per_round=1,
+                        llm=FakeLLM(hyp_seq=["预算丁"]))
+    sum23b = loop23b.run_loops(1, max_seconds=600)
+    ok("T23b 预算充裕 ⇒ stopped_by 空、轮次跑满（不许误停）",
+       (sum23b.get("stopped_by") or "") == "" and sum23b.get("loops_done") == 1,
+       f"stopped_by={sum23b.get('stopped_by')!r} loops_done={sum23b.get('loops_done')}")
+
+    # ---------------- T24 同面板：指纹确定性 + 续跑放行（护栏不是无差别拒绝）
+    out24 = Path(tempfile.mkdtemp())
+    orig_eval24 = NL.evaluate
+    try:
+        NL.evaluate = _stub_evaluate({})
+        loop24 = RL.RdLoop(panel, out24, sel={}, llm=FakeLLM(hyp_seq=["同面板甲"]),
+                           tasks_per_round=1, panel_path=panel_file)
+        loop24.run_loops(1)
+        sha_a = RL.panel_fingerprint(panel, panel_file)["sha256"]
+        sha_b = RL.panel_fingerprint(panel, panel_file)["sha256"]
+        ok("T24 同一面板重算 sha 一致（指纹确定性；缓存不许给出陈旧值）",
+           sha_a == sha_b == file_sha, f"{sha_a[:8]}… == {sha_b[:8]}…")
+        loop24b = RL.RdLoop(panel, out24, sel={}, llm=FakeLLM(hyp_seq=["续跑乙"]),
+                            tasks_per_round=1, panel_path=panel_file)
+        ok("T24 同面板 --resume 放行（load_state True + SOTA 恢复）",
+           loop24b.load_state(out24) is True and loop24b.loop_no == 1
+           and loop24b.trace.sota is not None, f"loop_no={loop24b.loop_no}")
+        rc24 = RL.main(["--model", "test", "--rounds", "0", "--resume", str(out24),
+                        "--out-dir", str(out24), "--panel", str(panel_file)])
+        ok("T24 同面板走 CLI --resume ⇒ rc=0", rc24 == 0, f"rc={rc24}")
+    finally:
+        NL.evaluate = orig_eval24
+
+    # ==================== P2 ★谱系 DAG（缺 #1）====================
+    orig_eval25 = NL.evaluate
+    try:
+        NL.evaluate = _stub_evaluate({"分支-A": 0.30, "分支-B": 0.25, "分支-C": 0.35})
+        out25 = Path(tempfile.mkdtemp())
+        llm25 = FakeLLM(hyp_seq=["机制甲", "机制乙", "机制丙"],
+                        plan_mechs=[["因子甲"], ["因子乙"], ["因子丙"]],
+                        code_seq=[GOOD_CODE + "\n# 分支-A 标记\n",
+                                  GOOD_CODE + "\n# 分支-B 标记\n",
+                                  GOOD_CODE + "\n# 分支-C 标记\n"])
+        loop25 = RL.RdLoop(panel, out25, sel={}, llm=llm25, tasks_per_round=1,
+                           lineage="multi")
+        loop25._dup_check = lambda s: ("", None)          # 换皮闸另有 T5/T16
+        loop25._composite_scores = lambda s: None         # 组合口径另有 T4
+        sum25 = loop25.run_loops(3)
+    finally:
+        NL.evaluate = orig_eval25
+    recs25 = _rounds(out25)
+    prop25 = [p for p in llm25.prompts if "相对父本改了" in p]     # propose 的 schema 独有串
+    ok("T25 multi 谱系：第 3 轮 prompt 同时含 A、B 两条分支的代码",
+       len(prop25) == 3 and "# 另一条成功分支（可与 SOTA 交叉）" in prop25[2]
+       and "# 分支-A 标记" in prop25[2] and "# 分支-B 标记" in prop25[2],
+       f"propose 次数={len(prop25)}")
+    ok("T25 multi 谱系：第 3 轮 parents 同时指向第 1、2 轮（hist 下标）",
+       sorted(recs25[2].get("parents") or []) == [0, 1], str(recs25[2].get("parents")))
+    ok("T25 sota 模式（缺省）两轮 prompt 都不含「另一条成功分支」段",
+       all("另一条成功分支" not in p for p in prop25[:2]), "")
+    ok("T25 谱系口径进 summary/state（lineage=multi）",
+       sum25.get("lineage") == "multi"
+       and json.loads((out25 / "state.json").read_text(encoding="utf-8")).get("lineage")
+       == "multi", str(sum25.get("lineage")))
+    p25b, par25b = _propose_prompt(_lineage_trace())
+    h25b = hashlib.sha256(p25b.encode("utf-8")).hexdigest()
+    ok("T25b --lineage sota（缺省）的 propose prompt 与改前逐字一致（金标 sha256）",
+       h25b == GOLD_PROMPT_SHA and "另一条成功分支" not in p25b,
+       f"sha={h25b[:12]}… len={len(p25b)}")
+    ok("T25b sota 模式也把 SOTA 下标记进 parents（谱系不断链）", par25b == [0], str(par25b))
+    p25c, par25c = _propose_prompt(_lineage_trace(1), lineage="multi")
+    ok("T25c 只有一条成功分支 ⇒ multi 也不出现「另一条成功分支」段",
+       "另一条成功分支" not in p25c and par25c == [0], str(par25c))
+
+    # ==================== P3 ★软失败 ≠ 硬失败（缺 #2）====================
+    orig_probe27 = NL.probe_exec
+    orig_eval27 = NL.evaluate
+    try:
+        NL.evaluate = _stub_evaluate({})
+        calls27 = {"n": 0}
+
+        def _probe27(path, pnl):
+            calls27["n"] += 1
+            if calls27["n"] == 1:            # 第一次：跑得起来、但覆盖率不够
+                return None, SOFT_ERR
+            return _good_series(pnl), ""
+
+        NL.probe_exec = _probe27
+        out27 = Path(tempfile.mkdtemp())
+        llm27 = FakeLLM(hyp_seq=["软甲"], plan_mechs=[["因子软甲"]],
+                        code_seq=[GOOD_CODE + "\n# 第一版\n", GOOD_CODE + "\n# 第二版\n"])
+        loop27 = RL.RdLoop(panel, out27, sel={}, llm=llm27, tasks_per_round=1)
+        loop27._dup_check = lambda s: ("", None)
+        loop27.run_loops(1)
+        f27 = _rounds(out27)[0]["factors"][0]
+        exp27 = loop27.trace.hist[0][1]
+        files27 = sorted(p.name for p in out27.glob("factor_*.py"))
+        ok("T27 软失败 ⇒ 两份代码都留着（保留 + 再改一版）、最终用第 2 份评价",
+           len(files27) == 2 and files27[0].endswith(".py") and files27[1].endswith("_v2.py")
+           and str(f27.get("path") or "").endswith("_v2.py") and calls27["n"] == 3,
+           f"{files27} probe 次数={calls27['n']}（code 里 2 次 + run 里 1 次）")
+        ok("T27 exp.variants 两条（第 1 条带软失败短板、第 2 条干净）且照样 ok=True",
+           len(exp27.variants) == 2 and exp27.variants[0].get("issues")
+           and exp27.variants[1].get("issues") == [] and exp27.ok is True,
+           f"variants={[len(v.get('issues') or []) for v in exp27.variants]} ok={exp27.ok}")
+        ok("T27 最终那份没有 soft_issues（短板已在第 2 版修掉）⇒ 不进失败账本",
+           exp27.soft_issues == [] and "因子软甲" not in loop27.trace.fail_counts, "")
+    finally:
+        NL.probe_exec = orig_probe27
+        NL.evaluate = orig_eval27
+
+    orig_probe28 = NL.probe_exec
+    orig_eval28 = NL.evaluate
+    try:
+        NL.evaluate = _stub_evaluate({})
+        NL.probe_exec = lambda path, pnl: (None, SOFT_ERR)     # 每次都"能跑但差"
+        out28 = Path(tempfile.mkdtemp())
+        loop28 = RL.RdLoop(panel, out28, sel={}, llm=FakeLLM(hyp_seq=["软乙"],
+                                                             plan_mechs=[["因子软乙"]]),
+                           tasks_per_round=1)
+        loop28._dup_check = lambda s: ("", None)
+        sum28 = loop28.run_loops(1)
+        f28 = _rounds(out28)[0]["factors"][0]
+        exp28 = loop28.trace.hist[0][1]
+        ok("T28 两次都软失败 ⇒ 仍评价（ok=True）、soft_issues 非空、留痕进 rounds.jsonl",
+           f28.get("ok") is True and bool(exp28.soft_issues)
+           and len(exp28.variants) == 2 and bool(f28.get("soft_issues")),
+           str((exp28.soft_issues or [""])[0])[:60])
+        ok("T28 软失败不进失败账本（fail_counts 空、n_failures=0）",
+           sum28.get("n_failures") == 0 and not loop28.trace.fail_counts,
+           f"n_failures={sum28.get('n_failures')}")
+    finally:
+        NL.probe_exec = orig_probe28
+        NL.evaluate = orig_eval28
+
+    orig_probe29 = NL.probe_exec
+    try:
+        NL.probe_exec = lambda path, pnl: (None, "KeyError: '$close'")   # 硬失败
+        out29 = Path(tempfile.mkdtemp())
+        loop29 = RL.RdLoop(panel, out29, sel={}, llm=FakeLLM(hyp_seq=["硬坏"],
+                                                             plan_mechs=[["因子硬坏"]]),
+                           tasks_per_round=1)
+        loop29._dup_check = lambda s: ("", None)
+        sum29 = loop29.run_loops(1)
+        f29 = _rounds(out29)[0]["factors"][0]
+        files29 = sorted(p.name for p in out29.glob("factor_*.py"))
+        ok("T29 硬失败 3 次 ⇒ ok=False、只留 1 个文件（覆盖重试不产 variant）、失败账本记账",
+           f29.get("ok") is False and len(files29) == 1
+           and sum29.get("n_failures") == 1
+           and loop29.trace.fail_counts.get("因子硬坏", 0) >= 1
+           and "KeyError" in str(loop29.trace.failures[0].get("sig") or ""),
+           f"files={files29} n_failures={sum29.get('n_failures')} "
+           f"sig={loop29.trace.failures[0].get('sig')!r}")
+        ok("T29 硬失败不进 variants、soft_issues 空（与软失败严格分开）",
+           len(f29.get("variants") or []) == 0 and f29.get("soft_issues") == [],
+           str(f29.get("variants")))
+    finally:
+        NL.probe_exec = orig_probe29
+
+    # ==================== P4 ★token / 费用记账（缺 #6）====================
+    llm30 = FakeLLM(usage={"prompt_tokens": 100, "completion_tokens": 50})
+    loop30 = RL.RdLoop(None, Path(tempfile.mkdtemp()), sel={}, llm=llm30, dry_run=True)
+    t1, _d1 = loop30._ask("hi", max_tokens=8)
+    ok("T30 第 1 次调用记 token（usage.prompt_tokens/completion_tokens ⇒ 100/50）",
+       loop30.cost.get("tokens_in") == 100 and loop30.cost.get("tokens_out") == 50
+       and isinstance(t1, str),
+       f"in={loop30.cost.get('tokens_in')} out={loop30.cost.get('tokens_out')}")
+    loop30._ask("hi", max_tokens=8)
+    ok("T30 第 2 次调用累加（100→200 / 50→100）",
+       loop30.cost["tokens_in"] == 200 and loop30.cost["tokens_out"] == 100,
+       f"in={loop30.cost['tokens_in']} out={loop30.cost['tokens_out']}")
+    ok("T30 cost 三键齐全、没单价就写 None（不编数：端点只给 credit 倍率）",
+       {"tokens_in", "tokens_out", "usd"} <= set(loop30.cost) and loop30.cost["usd"] is None
+       and not RL.PRICE_USD_PER_MTOK, str(loop30.cost.get("usd")))
+    out30 = Path(tempfile.mkdtemp())
+    loop30b = RL.RdLoop(None, out30, sel={}, dry_run=True, tasks_per_round=1,
+                        llm=FakeLLM(usage={"input_tokens": 7, "output_tokens": 3}))
+    loop30b.run_loops(1)
+    c30 = (json.loads((out30 / "summary.json").read_text(encoding="utf-8")) or {}).get("cost") or {}
+    ok("T30 summary.json 的 cost 带三个键，且认 input_tokens/output_tokens 命名",
+       {"tokens_in", "tokens_out", "usd"} <= set(c30)
+       and c30["tokens_in"] == 7 * loop30b.cost["calls"]
+       and c30["tokens_out"] == 3 * loop30b.cost["calls"], str(c30))
+    saved_price = dict(RL.PRICE_USD_PER_MTOK)
+    try:
+        RL.PRICE_USD_PER_MTOK["fake"] = (1.0, 2.0)     # 假单价只为验算式，不代表任何真实价格
+        loop30c = RL.RdLoop(None, Path(tempfile.mkdtemp()), sel={"model": "fake"},
+                            llm=FakeLLM(usage={"prompt_tokens": 1_000_000,
+                                               "completion_tokens": 500_000}), dry_run=True)
+        loop30c._ask("hi", max_tokens=8)
+        ok("T30b 表里真有单价时才换算 usd（1M 入 + 0.5M 出 @1/2 USD ⇒ 2.0 美元）",
+           abs(float(loop30c.cost.get("usd") or 0.0) - 2.0) < 1e-9,
+           str(loop30c.cost.get("usd")))
+    finally:
+        RL.PRICE_USD_PER_MTOK.clear()
+        RL.PRICE_USD_PER_MTOK.update(saved_price)
 
     print(f"\n=== PASS={PASS} FAIL={FAIL} ===")
     return 0 if FAIL == 0 else 1
