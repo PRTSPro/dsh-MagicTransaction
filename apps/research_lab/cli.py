@@ -356,6 +356,8 @@ def cmd_native_run(a: argparse.Namespace) -> int:
         # 与窄循环**共用**面板/评价/闸/产物结构，只换"怎么问下一题"。
         cmd = [str(PY), str(APP / "rd_loop.py"),
                "--rounds", str(a.rounds), "--panel", str(panel)]
+        if getattr(a, "tasks_per_round", None):
+            cmd.extend(["--tasks-per-round", str(a.tasks_per_round)])
         if getattr(a, "seed_file", ""):
             cmd.extend(["--seed", str(a.seed_file)])
         if getattr(a, "model", ""):
@@ -611,6 +613,9 @@ def main() -> int:
                    help="做法B（仅 --engine narrow）：固定多头因子文件 ⇒ 只挖空头腿，"
                         "每轮按 SHORT_DIRECTIONS 轮转做空侧机制，评价用三组对照"
                         "（独立空头 / 镜像 / 不做空）")
+    p.add_argument("--tasks-per-round", dest="tasks_per_round", type=int, default=None,
+                   help="仅 --engine rd：一轮出几个因子实现（RD-Agent 原版口径 = 1 个假设 → N 个"
+                        "factor task；缺省 rd_loop.TASKS_PER_ROUND=3）")
     p.add_argument("--ignore-memory", action="store_true",
                    help="跳过内存红线自检（默认 fail-closed；硬跑留痕用，别当默认）")
     p.add_argument("--dry-run", action="store_true",

@@ -69,13 +69,22 @@ def ok(name: str, cond: bool, detail: str = "") -> None:
 
 # ------------------------------------------------------------------ 假模型
 class FakeLLM:
-    """按 prompt 内容回不同东西；记录每次调用，便于断言"喂了什么进去"。"""
+    """按 prompt 内容回不同东西；记录每次调用，便于断言"喂了什么进去"。
+
+    2026-11-26 之后 `rd_loop` 是 RD-Agent 原版口径：**1 个假设 → N 个 factor task**，
+    所以这里要能同时回答三种 prompt：①提假设 ②把假设拆成 N 个因子（`plan`）③写代码/判词。
+    """
 
     def __init__(self, *, replace_best: str = "no", code: str = GOOD_CODE,
-                 mechanism_seq: list[str] | None = None) -> None:
+                 hyp_seq: list[str] | None = None, plan_mechs: list[list[str]] | None = None,
+                 plan_count: int | None = None) -> None:
         self.replace_best = replace_best
         self.code = code
-        self.mechanism_seq = list(mechanism_seq or [])
+        self.hyp_seq = list(hyp_seq or [])
+        self.plan_mechs = plan_mechs
+        self.plan_count = int(plan_count if plan_count is not None else RL.TASKS_PER_ROUND)
+        self.n_hyp = 0
+        self.n_plan = 0
         self.prompts: list[str] = []
 
     def __call__(self, messages: list[dict], *, max_tokens: int) -> str:
@@ -91,7 +100,18 @@ class FakeLLM:
             }, ensure_ascii=False)
         if "# 代码契约" in prompt:
             return "```python\n" + self.code + "```"
-        mech = self.mechanism_seq.pop(0) if self.mechanism_seq else "测试机制"
+        if "互相独立" in prompt and "因子名" in prompt:      # plan：一个假设 → N 个因子
+            if self.plan_mechs is not None and self.n_plan < len(self.plan_mechs):
+                mechs = list(self.plan_mechs[self.n_plan])
+            else:
+                mechs = [f"机制{self.n_plan + 1}-{i}" for i in range(1, self.plan_count + 1)]
+            self.n_plan += 1
+            return json.dumps({f"Factor{i}": {"mechanism": m, "description": f"{m} 描述",
+                                              "formulation": "score = -rank(close)",
+                                              "variables": {"close": "收盘价"}}
+                               for i, m in enumerate(mechs, 1)}, ensure_ascii=False)
+        mech = self.hyp_seq[self.n_hyp] if self.n_hyp < len(self.hyp_seq) else "测试机制"
+        self.n_hyp += 1
         return json.dumps({
             "hypothesis": f"测试假设：{mech} 应当有效。",
             "reason": "因为上一轮读数显示该方向有空间。",
@@ -164,18 +184,18 @@ def main() -> int:
     # ---------------- T2 判据客观：指标真变好 ⇒ decision=True（与模型说的无关）
     loop = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=FakeLLM())
     loop.trace.sota_metric = 0.10
-    fb = loop.feedback(RL.Hypothesis(hypothesis="x", mechanism="改进"), fake_exp("改进", 0.100001))
+    fb = loop.feedback(RL.Hypothesis(hypothesis="x", mechanism="改进"), [fake_exp("改进", 0.100001)])
     ok("T2 指标超过 SOTA ⇒ decision=True", fb.decision is True, f"mode={fb.mode}")
-    fb2 = loop.feedback(RL.Hypothesis(hypothesis="y", mechanism="退步"), fake_exp("退步", 0.099999))
+    fb2 = loop.feedback(RL.Hypothesis(hypothesis="y", mechanism="退步"), [fake_exp("退步", 0.099999)])
     ok("T2 指标没超过 SOTA ⇒ decision=False", fb2.decision is False, f"mode={fb2.mode}")
-    fb3 = loop.feedback(RL.Hypothesis(hypothesis="z", mechanism="持平"), fake_exp("持平", 0.10))
+    fb3 = loop.feedback(RL.Hypothesis(hypothesis="z", mechanism="持平"), [fake_exp("持平", 0.10)])
     ok("T2 恰好等于 SOTA ⇒ 不算刷新（1e-12 容差）", fb3.decision is False, "")
 
     # ---------------- T3 模型说 no 也算数：判据不被模型牵着走
     fake_no = FakeLLM(replace_best="no")
     loop3 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=fake_no)
     loop3.trace.sota_metric = 0.05
-    fb4 = loop3.feedback(RL.Hypothesis(hypothesis="w", mechanism="强改进"), fake_exp("强改进", 0.20))
+    fb4 = loop3.feedback(RL.Hypothesis(hypothesis="w", mechanism="强改进"), [fake_exp("强改进", 0.20)])
     ok("T3 模型回 Replace=no 但指标更好 ⇒ 仍 decision=True", fb4.decision is True, "")
     ok("T3 模型的五字段仍被记录（兼容骨架）",
        fb4.observations != "" and fb4.hypothesis_evaluation != "" and fb4.mode == "model", "")
@@ -209,15 +229,22 @@ def main() -> int:
        and float(np.abs(comp2 - want).max()) < 1e-12,
        f"max_diff={float(np.abs(comp2 - want).max()):.2e} mean={float(comp2.mean()):.4f}")
 
-    # ---------------- T5 名字去重
-    loop5 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=FakeLLM())
-    loop5.trace.hist.append((RL.Hypothesis(hypothesis="h", mechanism="重复机制"), fake_exp("重复机制", 0.1),
-                             RL.Feedback()))
+    # ---------------- T5 名字去重（RD-Agent 的 `unique_tasks`：与历史 + 同轮内都去重）
+    # 2026-11-26 改：`plan()` 现在是"一个假设拆 N 个因子"的 LLM 调用，去重点从"假设名"变成"因子机制名"。
+    loop5 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={},
+                      llm=FakeLLM(plan_mechs=[["重复机制"]]))
+    loop5.trace.seen.add("重复机制")
     try:
         loop5.plan(RL.Hypothesis(hypothesis="h2", mechanism="重复机制"))
-        ok("T5 重名机制必须报错", False, "没有报错")
+        ok("T5 与历史重名的机制必须报错（全被去重 ⇒ fail-closed）", False, "没有报错")
     except ValueError as e:
-        ok("T5 重名机制必须报错", "重复" in str(e), str(e)[:60])
+        ok("T5 与历史重名的机制必须报错（全被去重 ⇒ fail-closed）", "去重" in str(e), str(e)[:60])
+    # 同轮内两个因子撞名 ⇒ 只留一个（不报错），并记下被丢的
+    loop5b = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={},
+                       llm=FakeLLM(plan_mechs=[["同轮甲", "同轮甲", "同轮乙"]]))
+    t5b = loop5b.plan(RL.Hypothesis(hypothesis="h3", mechanism="同轮"))
+    ok("T5b 同轮内重名只留一个", len(t5b) == 2 and [t.mechanism for t in t5b] == ["同轮甲", "同轮乙"],
+       f"留下={[t.mechanism for t in t5b]} dropped={getattr(loop5b, '_last_dropped', [])}")
 
     # ---------------- T6 反馈失败退回客观判读（不许打断循环）
     bad = FakeLLM()
@@ -226,10 +253,10 @@ def main() -> int:
         raise RuntimeError("模型挂了")
 
     loop6 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=_boom)
-    fb6 = loop6.feedback(RL.Hypothesis(hypothesis="q", mechanism="q"), fake_exp("q", 0.5))
+    fb6 = loop6.feedback(RL.Hypothesis(hypothesis="q", mechanism="q"), [fake_exp("q", 0.5)])
     ok("T6 模型挂了也要给判词", fb6.mode == "heuristic" and fb6.observations != "", "")
     fb7 = loop6.feedback(RL.Hypothesis(hypothesis="q", mechanism="q"),
-                         fake_exp("q", None, ok=False))
+                         [fake_exp("q", None, ok=False)])
     ok("T6 评价失败 ⇒ decision=False 且说清原因",
        fb7.decision is False and "没能评价" in fb7.observations, "")
 
@@ -246,9 +273,9 @@ def main() -> int:
     try:
         NL.probe_exec = _probe
         loop7 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={},
-                          llm=FakeLLM(mechanism_seq=["自愈机制"]))
+                          llm=FakeLLM(hyp_seq=["自愈机制"]))
         hyp7 = RL.Hypothesis(hypothesis="h", mechanism="自愈机制", parent="new")
-        code7, err7 = loop7.code(hyp7, [RL.Task(name="自愈机制")])
+        code7, err7, _p7 = loop7.code(hyp7, RL.Task(name="自愈机制", mechanism="自愈机制"), 1)
         ok("T7 报错喂回后第 2 次成功", bool(code7) and err7 == "" and calls["n"] == 2,
            f"calls={calls['n']}")
         calls["n"] = -99
@@ -259,8 +286,8 @@ def main() -> int:
 
         NL.probe_exec = _probe_always_fail
         loop7b = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=FakeLLM())
-        code8, err8 = loop7b.code(RL.Hypothesis(hypothesis="h", mechanism="坏机制"),
-                                  [RL.Task(name="坏机制")])
+        code8, err8, _p8 = loop7b.code(RL.Hypothesis(hypothesis="h", mechanism="坏机制"),
+                                  RL.Task(name="坏机制", mechanism="坏机制"), 1)
         ok("T7 三次都失败 ⇒ 空代码 + 带错误", code8 == "" and "一直坏" in err8,
            f"tries={calls['n']}")
     finally:
@@ -268,7 +295,7 @@ def main() -> int:
 
     # ---------------- T8 端到端 dry-run：写出 rounds.jsonl / summary.json 且结构对
     out8 = Path(tempfile.mkdtemp())
-    loop8 = RL.RdLoop(None, out8, sel={}, llm=FakeLLM(mechanism_seq=["甲机制", "乙机制"]),
+    loop8 = RL.RdLoop(None, out8, sel={}, llm=FakeLLM(hyp_seq=["甲机制", "乙机制"]),
                       dry_run=True)
     summary = loop8.run_loops(2)
     rounds = [json.loads(x) for x in (out8 / "rounds.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -290,7 +317,7 @@ def main() -> int:
             NL.evaluate = lambda *a, **k: {"ok": True, "metrics": {"超额(同池,dev)": 0.2},
                                            "legs": {}, "gates": dict(gates8)}
             loop8b = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={},
-                               llm=FakeLLM(mechanism_seq=["闸测机制"]))
+                               llm=FakeLLM(hyp_seq=["闸测机制"]))
             sum8 = loop8b.run_loops(1)
             ok(f"T8b 七闸{'全过' if gates_ok else '有未过'} ⇒ sota.qualified={want}",
                sum8["sota"]["qualified"] is want, str(sum8["sota"]["gates"]))
@@ -299,14 +326,14 @@ def main() -> int:
         NL.evaluate = orig_eval8
 
     # ---------------- T9 dry-run 冒烟：prompt 里真的喂了 SOTA 代码与五字段要求
-    loop9 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=FakeLLM(mechanism_seq=["丙机制"]))
+    loop9 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=FakeLLM(hyp_seq=["丙机制"]))
     hyp9 = loop9.propose()
     p9 = loop9.llm.prompts[-1]
     ok("T9 假设 prompt 含场景/字段/trace/SOTA/输出契约",
        all(k in p9 for k in ("# 场景", "# 面板字段", "# 历史实验", "# SOTA", "# 输出")), "")
     ok("T9 假设 prompt 含 RAG 档位与停滞开关",
        ("最简单" in p9) and ("允许换新方向" in p9 or "SOTA 或上一轮" in p9), "")
-    fb9 = loop9.feedback(hyp9, fake_exp("丙机制", 0.2))
+    fb9 = loop9.feedback(hyp9, [fake_exp("丙机制", 0.2)])
     p9b = loop9.llm.prompts[-1]
     ok("T9 判词 prompt 含五字段与「任何小改进」口径",
        all(k in p9b for k in ("Observations", "Feedback for Hypothesis", "New Hypothesis",
@@ -330,6 +357,56 @@ def main() -> int:
            "净年化" in sc_long and "同池等权基准" not in sc_long, "")
     else:
         ok("T11 BOTTOM_N=0 ⇒ 场景写纯做多", "纯做多" in sc_long, "")
+
+    # ---------------- T12 一轮多个因子（RD-Agent 原版口径：1 假设 → N 个 factor task）
+    # 实况（2026-11-26 老板问"rdagent 是 3 个吧"）：我第一版把 `plan()` 写成"假设即因子"，
+    # 一轮只出 1 个文件、只评 1 个；原版 `convert_response` 是 `for factor_name in response_dict` 建 N 个。
+    out12 = Path(tempfile.mkdtemp())
+    loop12 = RL.RdLoop(None, out12, sel={}, llm=FakeLLM(hyp_seq=["多因子机制"], plan_count=3),
+                       dry_run=True, tasks_per_round=3)
+    sum12 = loop12.run_loops(1)
+    rec12 = [json.loads(x) for x in (out12 / "rounds.jsonl").read_text(encoding="utf-8").splitlines()][0]
+    files12 = sorted(p.name for p in out12.glob("factor_r1_h*.py"))
+    ok("T12 一轮写 3 个因子文件", files12 == ["factor_r1_h1.py", "factor_r1_h2.py", "factor_r1_h3.py"],
+       str(files12))
+    ok("T12 一轮记录 3 个因子（tasks/factors 都齐全）",
+       len(rec12.get("tasks") or []) == 3 and len(rec12.get("factors") or []) == 3, "")
+    ok("T12 summary 自述每轮因子数", sum12.get("tasks_per_round") == 3, str(sum12.get("tasks_per_round")))
+    ok("T12 三个因子的机制名互不相同（不是同一公式换参数）",
+       len({f["mechanism"] for f in rec12["factors"]}) == 3, "")
+
+    # ---------------- T13 一轮多因子：SOTA 只认"最好的那条"，整轮记录把三个都留下
+    orig_eval13 = NL.evaluate
+    try:
+        def _eval13(path, pnl, **kw):
+            mult = {"h2": 0.30}.get(Path(str(path)).stem.split("_")[-1], 0.10)
+            return {"ok": True, "metrics": {"超额(同池,dev)": mult}, "legs": {},
+                    "gates": {"净年化>0": True, "超额>0": True}}
+
+        NL.evaluate = _eval13
+        out13 = Path(tempfile.mkdtemp())
+        loop13 = RL.RdLoop(panel, out13, sel={}, llm=FakeLLM(hyp_seq=["择优机制"], plan_count=3),
+                           tasks_per_round=3)
+        sum13 = loop13.run_loops(1)
+        rec13 = [json.loads(x) for x in (out13 / "rounds.jsonl").read_text(encoding="utf-8").splitlines()][0]
+        ok("T13 本轮指标取三条里最大的那一条（不是最后一条）",
+           abs(float(rec13["metric"]) - 0.30) < 1e-12 and rec13["best"]["factor"] == "Factor2",
+           f"metric={rec13['metric']} best={rec13['best']}")
+        ok("T13 三个因子的读数都留在账上（可追溯，不是只留赢家）",
+           [f["metric"] for f in rec13["factors"]] == [0.10, 0.30, 0.10],
+           str([f["metric"] for f in rec13["factors"]]))
+        ok("T13 SOTA 记的是赢家那条", sum13["sota"]["path"].endswith("factor_r1_h2.py"),
+           str(sum13["sota"]["path"]))
+    finally:
+        NL.evaluate = orig_eval13
+
+    # ---------------- T14 tasks_per_round=1 仍可用（与窄循环"一轮一个"兼容）
+    out14 = Path(tempfile.mkdtemp())
+    loop14 = RL.RdLoop(None, out14, sel={}, llm=FakeLLM(hyp_seq=["单因子机制"], plan_count=3),
+                       dry_run=True, tasks_per_round=1)
+    loop14.run_loops(1)
+    ok("T14 --tasks-per-round=1 ⇒ 只写 1 个文件", len(list(out14.glob("factor_r1_h*.py"))) == 1,
+       str([p.name for p in out14.glob("factor_r1_h*.py")]))
 
     print(f"\n=== PASS={PASS} FAIL={FAIL} ===")
     return 0 if FAIL == 0 else 1
