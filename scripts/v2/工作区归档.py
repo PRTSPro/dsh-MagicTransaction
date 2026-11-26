@@ -168,6 +168,11 @@ def plan(
                             "newest": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")})
             continue
         st = walk_stats(ent)
+        if st["files"] == 0:
+            # 2026-11-26 事故：空目录 newest_mtime=0 ⇒ 被当成 1970 年的冷却条目，
+            # 把正被写入的任务目录（工作区\磁盘清理_20261126）搬去 G，robocopy /MOVE 删源时
+            # 撞上被占用的日志文件 ⇒ src_not_cleaned 半移动。无文件的目录没有可归档内容，一律跳过。
+            continue
         newest = datetime.fromtimestamp(st["newest_mtime"]) if st["newest_mtime"] else datetime(1970, 1, 1)
         if newest >= cooled_before:
             continue
@@ -401,8 +406,11 @@ def write_notes(archive_root: Path, batch: str, applied: list[dict]) -> Path:
 def self_test() -> int:
     """小夹具全流程回归：plan → apply → verify → restore，逐条断言（能变红）。"""
     fails: list[str] = []
+    n_chk = 0
 
     def chk(label: str, cond: bool, extra: str = "") -> None:
+        nonlocal n_chk
+        n_chk += 1
         print(f"  {'[PASS]' if cond else '[FAIL]'} {label}" + (f"  {extra}" if not cond and extra else ""))
         if not cond:
             fails.append(label)
@@ -418,6 +426,7 @@ def self_test() -> int:
         (WS / "已冷却_20260101" / "sub" / "b.bin").write_bytes(b"x" * 1024)
         (WS / "活的_20260101").mkdir()
         (WS / "活的_20260101" / "now.txt").write_text("now", encoding="utf-8")
+        (WS / "空的_20260101").mkdir()          # 回归夹具：空目录不得进候选（2026-11-26 事故）
         (WS / "缺陷单").mkdir()
         os.utime(WS / "已冷却_20260101" / "a.txt", (1_700_000_000, 1_700_000_000))
         os.utime(WS / "已冷却_20260101" / "sub" / "b.bin", (1_700_000_000, 1_700_000_000))
@@ -427,6 +436,8 @@ def self_test() -> int:
         chk("① 冷却目录进候选", "已冷却_20260101" in names, str(names))
         chk("② 活目录不进候选（冷却判据真在工作）", "活的_20260101" not in names, str(names))
         chk("③ 缺陷单永不归档", "缺陷单" not in names, str(names))
+        chk("③b 空目录不进候选（2026-11-26 把活目录搬走的事故）",
+            "空的_20260101" not in names, str(names))
         chk("④ 候选计数正确（2 文件 / 1KB+5B）",
             next(c for c in cands if c["name"] == "已冷却_20260101")["files"] == 2,
             str(cands))
@@ -478,7 +489,7 @@ def self_test() -> int:
         WS, ARCHIVE_ROOT_DEFAULT = old_ws, old_root
         shutil.rmtree(tmp, ignore_errors=True)
 
-    print(f"\n== 工作区归档自检：{len(fails)} 失败 / 19 例 ==")
+    print(f"\n== 工作区归档自检：{len(fails)} 失败 / {n_chk} 例 ==")
     return 0 if not fails else 1
 
 
