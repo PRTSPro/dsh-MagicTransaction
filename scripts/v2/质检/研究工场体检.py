@@ -56,6 +56,11 @@ REQUIRED = [
     "model_picker.py",
     # 2026-11-25 新增：可交易池唯一真相（研究层与策略共用 universe）+ 窄循环转正
     "universe.py", "narrow_loop.py",
+    # 2026-11-26 新增：**RD-Agent 骨架**（`rd_loop.py`，老板令）+ 它的能变红回归。
+    # 旧窄循环每轮重新开题（全量 trace 没有、SOTA 只有数字没代码、判词只有 next），
+    # 回归钉 T1 SOTA 代码进 prompt / T2-T3 判据客观（模型说 no 也算数）/ T4 因子库秩均值合成 /
+    # T5 名字去重 / T7 代码自愈（变异 A/B/C 均实测变红）。
+    "rd_loop.py", "tests/test_rd_loop.py",
     # 2026-11-26 新增：**空头腿独立分数**（`short_factor`）的能变红回归 ——
     # 多空种子早就要求「空头腿要独立经济含义」，但 `_simulate_multi` 只有一个分数，
     # 唯一那次多空挖掘 15/15 轮全是镜像空头。本用例钉 T1 老行为逐位不变 / T2 真按新分数排名 /
@@ -282,6 +287,36 @@ def check_engine_eval() -> tuple[bool, str]:
                   "bars 裁窗口 / fail-closed 全绿")
 
 
+def check_rd_loop() -> tuple[bool, str]:
+    """F14：**RD-Agent 骨架**（`rd_loop.py`）回归（2026-11-26 加，判据变严）。
+
+    为什么进门禁：老板 2026-11-26 令「把这个 Agent 的循环的机制，做成原本 RD Agent 的骨架，
+    同时保留与我们这份项目的兼容」。实测旧窄循环的病根是**每轮重新开题**：全量 trace 没有、
+    SOTA 只有数字没有代码、判词只有一句 `next` 且 `verdict` 空、跨 run 零记忆
+    （`_fb_audit.py`：跨 run 重复机制名 10/161；`_fb_corr.py`：分数不重复 max ρ=0.84 ⇒ 不是换皮）。
+
+    骨架最容易静默退化的四处，本检查真跑 `tests/test_rd_loop.py`（28 例）逐个钉：
+    ①SOTA 代码没进 prompt（模型只能盲改）；②`decision` 采信模型自报（放弃客观判据）；
+    ③组合口径写成"先加再排"；④代码自愈失败静默当成"没信号"。
+    变异实证（`工作区/接续会话_20261125/_mutate_rd_loop.py`）：A/B/C 三处均变红。
+    """
+    test = APP / "tests" / "test_rd_loop.py"
+    if not test.exists():
+        return False, "缺 tests/test_rd_loop.py（RD-Agent 骨架回归找不到）"
+    try:
+        r = subprocess.run([str(PY), str(test)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=600,
+                           cwd=str(ROOT))
+    except Exception as e:                      # noqa: BLE001
+        return False, f"回归跑不起来：{e}"
+    if r.returncode != 0:
+        tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+        bad = [ln for ln in tail if ln.startswith("[FAIL]")]
+        return False, ("回归 rc=" + str(r.returncode) + "：" + "；".join(bad[:3] or tail[-1:]))
+    return True, ("RD 骨架：全量 trace（最近 N 轮全文+SOTA 代码）/ 判据客观 / "
+                  "因子库秩均值合成 / 名字去重 / 自愈 / fail-closed 全绿")
+
+
 def check_cost_doc() -> tuple[bool, str]:
     """F7：成本基线必须写死在文档里（否则下次又拿估计值当结论）。
     判的是**实测读数本身**（两个数），不是英文单词 `allowance` —— 文档用的是中文表头
@@ -447,6 +482,7 @@ CHECKS = [
     ("F11 空头腿独立分数回归", check_ls_short_factor),
     ("F12 做法B三组对照接线", check_narrow_ls_fixed_long),
     ("F13 研究层→引擎接线", check_engine_eval),
+    ("F14 RD-Agent 骨架", check_rd_loop),
 ]
 
 

@@ -1,0 +1,326 @@
+# -*- coding: utf-8 -*-
+"""RD-Agent 骨架（`rd_loop.py`）回归 —— 2026-11-26 老板令「做成原本 RD Agent 的骨架」。
+
+## 为什么需要这条回归
+
+`rd_loop.py` 是把研究工场从「每轮重新开题」改成 RD-Agent 那套「全量 trace + SOTA 演进 +
+因子库组合 + 5 字段判词」的迭代器。这套骨架最容易静默走偏的地方（每一条都能变红）：
+
+- **T1 全量 trace 的渲染是骨架的核心价值**：`render_all` 必须给「最近 N 轮全文 + 更早轮摘要」，
+  且 `render_sota` 必须带 **SOTA 的代码**。若 SOTA 代码没进 prompt，模型就只能盲改 —— 这正是
+  旧窄循环的病根（`best` 只有数字、没有代码）。
+- **T2/T3 判据不许采信模型自报**：`Replace Best Result` 是模型说的，我们只把它当参考；
+  `decision` 必须由**客观指标**（排序指标 / 组合指标 vs SOTA）算。T3 用「模型一律说 no、
+  指标确实变好」证明我们的判据没被模型牵着走。
+- **T4 组合口径**：超过 SOTA 的因子要进因子库，新候选与库**等权合成**后再比（RD-Agent 的
+  `SOTA factor library` 口径）。`_composite_scores` 写成「先比大小再相加」就会算错。
+- **T5 名字去重**：RD-Agent 按 `factor_name` 去重；我们不重复挖同一个机制。
+- **T6 反馈失败不许打断循环**：模型没回、跑挂了 ⇒ 判词退回客观判读（`mode="heuristic"`）。
+- **T7 代码自愈**：把报错原样喂回、最多 3 次；用尽则 `ok=False`（不许静默当成「没信号」）。
+
+## 跑法
+
+    E:\\A-data\\.venv\\Scripts\\python.exe apps\\research_lab\\tests\\test_rd_loop.py
+
+退出码 0 = 全绿，1 = 有 FAIL。判据 = 门禁「研究工场域」F14。
+"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+import numpy as np
+import pandas as pd
+
+APP = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(APP))
+
+import eval_core as EC  # noqa: E402
+import narrow_loop as NL  # noqa: E402
+import rd_loop as RL  # noqa: E402
+
+PASS = 0
+FAIL = 0
+
+GOOD_CODE = '''"""测试用因子（rd_loop 回归）。"""
+import numpy as np
+import pandas as pd
+
+
+def calculate_factor(panel: pd.DataFrame) -> pd.Series:
+    close = panel["$close"].unstack("instrument").sort_index()
+    return (-close.rank(axis=1, pct=True)).stack().swaplevel().sort_index()
+'''
+
+
+def ok(name: str, cond: bool, detail: str = "") -> None:
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"[PASS] {name}" + (f"  {detail}" if detail else ""))
+    else:
+        FAIL += 1
+        print(f"[FAIL] {name}  {detail}")
+
+
+# ------------------------------------------------------------------ 假模型
+class FakeLLM:
+    """按 prompt 内容回不同东西；记录每次调用，便于断言"喂了什么进去"。"""
+
+    def __init__(self, *, replace_best: str = "no", code: str = GOOD_CODE,
+                 mechanism_seq: list[str] | None = None) -> None:
+        self.replace_best = replace_best
+        self.code = code
+        self.mechanism_seq = list(mechanism_seq or [])
+        self.prompts: list[str] = []
+
+    def __call__(self, messages: list[dict], *, max_tokens: int) -> str:
+        prompt = messages[-1]["content"]
+        self.prompts.append(prompt)
+        if "Observations" in prompt and "Replace Best Result" in prompt:
+            return json.dumps({
+                "Observations": "本轮排序指标见上表。",
+                "Feedback for Hypothesis": "证据不足以支持该假设。",
+                "New Hypothesis": "下一轮试试更简单的因子。",
+                "Reasoning": "因为换手太高、成本吃光信号。",
+                "Replace Best Result": self.replace_best,
+            }, ensure_ascii=False)
+        if "# 代码契约" in prompt:
+            return "```python\n" + self.code + "```"
+        mech = self.mechanism_seq.pop(0) if self.mechanism_seq else "测试机制"
+        return json.dumps({
+            "hypothesis": f"测试假设：{mech} 应当有效。",
+            "reason": "因为上一轮读数显示该方向有空间。",
+            "mechanism": mech,
+            "formula": "score = -rank(close)",
+            "parent": "sota",
+            "mutation": "把平滑窗口从 6 改成 12",
+        }, ensure_ascii=False)
+
+
+def make_panel(n_names: int = 20, n_bars: int = 60, seed: int = 7) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    idx = pd.date_range("2022-01-01", periods=n_bars, freq="4h")
+    names = [f"S{i:02d}USDT" for i in range(n_names)]
+    rets = rng.normal(0.0, 0.01, (n_bars, n_names))
+    close = 100.0 * np.exp(np.cumsum(rets, axis=0))
+    wide = pd.DataFrame(close, index=idx, columns=names)
+    frames = []
+    for col, w in (("$open", wide.shift(1).fillna(wide.iloc[0])), ("$high", wide * 1.005),
+                   ("$low", wide * 0.995), ("$close", wide)):
+        s = w.stack()
+        s.index = s.index.set_names(["datetime", "instrument"])
+        frames.append(s.swaplevel().sort_index().rename(col))
+    panel = pd.concat(frames, axis=1)
+    panel["$funding_sum"] = 0.0
+    panel["$funding_n"] = 0.0
+    panel["$amount"] = 1e6
+    panel["$volume"] = 1e3
+    panel["$trades"] = 1e3
+    panel["$taker_buy_ratio"] = 0.5
+    panel["$factor"] = 1.0
+    return panel
+
+
+def fake_exp(mech: str, metric: float | None, *, code: str = "x", ok: bool = True,
+             composite: dict | None = None) -> RL.Experiment:
+    hyp = RL.Hypothesis(hypothesis=f"{mech} 假设", mechanism=mech, formula="score = -rank(close)")
+    return RL.Experiment(hypothesis=hyp, tasks=[RL.Task(name=mech)], code=code,
+                         path=f"mem://{mech}", ok=ok, metrics={"超额(同池,dev)": metric},
+                         metric=metric, composite=composite)
+
+
+def main() -> int:
+    panel = make_panel()
+
+    # ---------------- T1 全量 trace 渲染：最近 N 轮全文 + 更早摘要 + SOTA 带代码
+    tr = RL.Trace()
+    for i, mech in enumerate(["机制一", "机制二", "机制三"], start=1):
+        h = RL.Hypothesis(hypothesis=f"{mech} 假设", mechanism=mech)
+        e = fake_exp(mech, 0.01 * i, code=f"# code-{mech}")
+        f = RL.Feedback(observations=f"obs-{i}", decision=(i == 3))
+        tr.hist.append((h, e, f))
+        if i == 3:
+            tr.sota, tr.sota_metric = e, e.metric
+    txt = tr.render_all(evolving_n=1)
+    ok("T1 render_all 给足 Trial 编号（最近轮全文 + 更早轮一行）",
+       "# Trial 3：" in txt and "- Trial 1:" in txt and "- Trial 2:" in txt, "")
+    ok("T1 render_all 更早轮只留一行摘要、最近轮给全文（不含代码，代码只在 SOTA 段）",
+       "更早 2 轮" in txt and "# code-机制" not in txt
+       and txt.count("## Result") == 1 and "obs-3" in txt and "obs-1" not in txt,
+       f"Result 块数={txt.count('## Result')}")
+    ok("T1 render_all 不泄露 SOTA 代码段", "## Code Implementation" not in txt, "")
+    sota = tr.render_sota()
+    ok("T1 render_sota 带 SOTA 代码（旧窄循环的病根）",
+       "## Code Implementation" in sota and "# code-机制三" in sota, "")
+    ok("T1 render_sota 带读数", "排序指标" in sota, "")
+    ok("T1 空 trace 的措辞", "first round" in RL.Trace().render_all(), "")
+    ok("T1 空 trace 的 SOTA 措辞", "还没有 SOTA" in RL.Trace().render_sota(), "")
+
+    # ---------------- T2 判据客观：指标真变好 ⇒ decision=True（与模型说的无关）
+    loop = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=FakeLLM())
+    loop.trace.sota_metric = 0.10
+    fb = loop.feedback(RL.Hypothesis(hypothesis="x", mechanism="改进"), fake_exp("改进", 0.100001))
+    ok("T2 指标超过 SOTA ⇒ decision=True", fb.decision is True, f"mode={fb.mode}")
+    fb2 = loop.feedback(RL.Hypothesis(hypothesis="y", mechanism="退步"), fake_exp("退步", 0.099999))
+    ok("T2 指标没超过 SOTA ⇒ decision=False", fb2.decision is False, f"mode={fb2.mode}")
+    fb3 = loop.feedback(RL.Hypothesis(hypothesis="z", mechanism="持平"), fake_exp("持平", 0.10))
+    ok("T2 恰好等于 SOTA ⇒ 不算刷新（1e-12 容差）", fb3.decision is False, "")
+
+    # ---------------- T3 模型说 no 也算数：判据不被模型牵着走
+    fake_no = FakeLLM(replace_best="no")
+    loop3 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=fake_no)
+    loop3.trace.sota_metric = 0.05
+    fb4 = loop3.feedback(RL.Hypothesis(hypothesis="w", mechanism="强改进"), fake_exp("强改进", 0.20))
+    ok("T3 模型回 Replace=no 但指标更好 ⇒ 仍 decision=True", fb4.decision is True, "")
+    ok("T3 模型的五字段仍被记录（兼容骨架）",
+       fb4.observations != "" and fb4.hypothesis_evaluation != "" and fb4.mode == "model", "")
+
+    # ---------------- T4 组合口径：与因子库等权合成
+    w = panel["$close"].unstack("instrument").sort_index()
+    s = (-w.rank(axis=1, pct=True)).stack()
+    s.index = s.index.set_names(["datetime", "instrument"])
+    s = s.swaplevel().sort_index()
+    r = RL.RdLoop._ranks(s)
+    per_bar_max = r.groupby(level=1).max()
+    per_bar_min = r.groupby(level=1).min()
+    ok("T4 _ranks 是逐 bar 百分位（0,1]", bool((per_bar_max <= 1.0 + 1e-12).all()
+                                                and (per_bar_max > 0.99).all()
+                                                and (per_bar_min >= 1.0 / 20 - 1e-9).all()), "")
+    loop4 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=FakeLLM())
+    ok("T4 因子库为空 ⇒ 不做合成", loop4._composite_scores(s) is None, "")
+    lib = fake_exp("库因子", 0.30)
+    lib.scores = s
+    loop4.trace.library.append(lib)
+    comp = loop4._composite_scores(s)
+    ok("T4 合成 = 候选与库的秩均值", comp is not None
+       and float(np.abs(comp - RL.RdLoop._ranks(s)).max()) < 1e-12, "")
+    lib2 = fake_exp("库因子2", 0.40)
+    lib2.scores = s * -1.0
+    loop4.trace.library.append(lib2)
+    comp2 = loop4._composite_scores(s)
+    # 真口径 = **先各自逐 bar 取百分位、再等权平均**（不是"先加起来再排序"）
+    want = (RL.RdLoop._ranks(s) + RL.RdLoop._ranks(s) + RL.RdLoop._ranks(s * -1.0)) / 3.0
+    ok("T4 两个库因子 ⇒ 逐 bar 秩均值（不是先加再排）", comp2 is not None
+       and float(np.abs(comp2 - want).max()) < 1e-12,
+       f"max_diff={float(np.abs(comp2 - want).max()):.2e} mean={float(comp2.mean()):.4f}")
+
+    # ---------------- T5 名字去重
+    loop5 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=FakeLLM())
+    loop5.trace.hist.append((RL.Hypothesis(hypothesis="h", mechanism="重复机制"), fake_exp("重复机制", 0.1),
+                             RL.Feedback()))
+    try:
+        loop5.plan(RL.Hypothesis(hypothesis="h2", mechanism="重复机制"))
+        ok("T5 重名机制必须报错", False, "没有报错")
+    except ValueError as e:
+        ok("T5 重名机制必须报错", "重复" in str(e), str(e)[:60])
+
+    # ---------------- T6 反馈失败退回客观判读（不许打断循环）
+    bad = FakeLLM()
+
+    def _boom(messages, *, max_tokens):
+        raise RuntimeError("模型挂了")
+
+    loop6 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=_boom)
+    fb6 = loop6.feedback(RL.Hypothesis(hypothesis="q", mechanism="q"), fake_exp("q", 0.5))
+    ok("T6 模型挂了也要给判词", fb6.mode == "heuristic" and fb6.observations != "", "")
+    fb7 = loop6.feedback(RL.Hypothesis(hypothesis="q", mechanism="q"),
+                         fake_exp("q", None, ok=False))
+    ok("T6 评价失败 ⇒ decision=False 且说清原因",
+       fb7.decision is False and "没能评价" in fb7.observations, "")
+
+    # ---------------- T7 代码自愈：第一次失败、第二次成功
+    orig_probe = NL.probe_exec
+    calls = {"n": 0}
+
+    def _probe(path, pnl):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None, "NameError: name 'score' is not defined"
+        return s, ""
+
+    try:
+        NL.probe_exec = _probe
+        loop7 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={},
+                          llm=FakeLLM(mechanism_seq=["自愈机制"]))
+        hyp7 = RL.Hypothesis(hypothesis="h", mechanism="自愈机制", parent="new")
+        code7, err7 = loop7.code(hyp7, [RL.Task(name="自愈机制")])
+        ok("T7 报错喂回后第 2 次成功", bool(code7) and err7 == "" and calls["n"] == 2,
+           f"calls={calls['n']}")
+        calls["n"] = -99
+
+        def _probe_always_fail(path, pnl):
+            calls["n"] += 1
+            return None, "SyntaxError: 一直坏"
+
+        NL.probe_exec = _probe_always_fail
+        loop7b = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=FakeLLM())
+        code8, err8 = loop7b.code(RL.Hypothesis(hypothesis="h", mechanism="坏机制"),
+                                  [RL.Task(name="坏机制")])
+        ok("T7 三次都失败 ⇒ 空代码 + 带错误", code8 == "" and "一直坏" in err8,
+           f"tries={calls['n']}")
+    finally:
+        NL.probe_exec = orig_probe
+
+    # ---------------- T8 端到端 dry-run：写出 rounds.jsonl / summary.json 且结构对
+    out8 = Path(tempfile.mkdtemp())
+    loop8 = RL.RdLoop(None, out8, sel={}, llm=FakeLLM(mechanism_seq=["甲机制", "乙机制"]),
+                      dry_run=True)
+    summary = loop8.run_loops(2)
+    rounds = [json.loads(x) for x in (out8 / "rounds.jsonl").read_text(encoding="utf-8").splitlines()]
+    ok("T8 dry-run 两轮都落账", len(rounds) == 2 and all(r["status"] == "ok" for r in rounds), "")
+    ok("T8 假设里带 parent/mutation（可追演化链）",
+       rounds[0]["hyp"]["parent"] == "sota" and rounds[0]["hyp"]["mutation"] != "", "")
+    ok("T8 summary 结构齐全（sota/library/cost/oos）",
+       {"sota", "library", "cost", "oos"} <= set(summary), "")
+    ok("T8 dry-run 不刷 SOTA（没有读数就没有决策）", summary["n_sota_refresh"] == 0, "")
+
+    # ---------------- T8b summary.sota / library 必须标 qualified（= 七条反向闸全过）
+    # 为什么要这条：SOTA 只是"本 run 内最好"，3 轮真跑时 SOTA 的超额是 −32.54%（七闸没一条过），
+    # 报告里若只看到 sota 就会误读成"选出赢了"。qualified 必须由 gates 客观算，且能变红。
+    orig_eval8 = NL.evaluate
+    try:
+        for gates_ok, want in ((True, True), (False, False)):
+            gates8 = {"净年化>0": True, "超额>0": True, "换手≤0.5/天": gates_ok,
+                      "换手≥0.05/天": True, "单年占比≤70%": True, "覆盖≥0.9": True}
+            NL.evaluate = lambda *a, **k: {"ok": True, "metrics": {"超额(同池,dev)": 0.2},
+                                           "legs": {}, "gates": dict(gates8)}
+            loop8b = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={},
+                               llm=FakeLLM(mechanism_seq=["闸测机制"]))
+            sum8 = loop8b.run_loops(1)
+            ok(f"T8b 七闸{'全过' if gates_ok else '有未过'} ⇒ sota.qualified={want}",
+               sum8["sota"]["qualified"] is want, str(sum8["sota"]["gates"]))
+            ok(f"T8b 因子库条目带 qualified={want}", sum8["library"][0]["qualified"] is want, "")
+    finally:
+        NL.evaluate = orig_eval8
+
+    # ---------------- T9 dry-run 冒烟：prompt 里真的喂了 SOTA 代码与五字段要求
+    loop9 = RL.RdLoop(panel, Path(tempfile.mkdtemp()), sel={}, llm=FakeLLM(mechanism_seq=["丙机制"]))
+    hyp9 = loop9.propose()
+    p9 = loop9.llm.prompts[-1]
+    ok("T9 假设 prompt 含场景/字段/trace/SOTA/输出契约",
+       all(k in p9 for k in ("# 场景", "# 面板字段", "# 历史实验", "# SOTA", "# 输出")), "")
+    ok("T9 假设 prompt 含 RAG 档位与停滞开关",
+       ("最简单" in p9) and ("允许换新方向" in p9 or "SOTA 或上一轮" in p9), "")
+    fb9 = loop9.feedback(hyp9, fake_exp("丙机制", 0.2))
+    p9b = loop9.llm.prompts[-1]
+    ok("T9 判词 prompt 含五字段与「任何小改进」口径",
+       all(k in p9b for k in ("Observations", "Feedback for Hypothesis", "New Hypothesis",
+                              "Reasoning", "Replace Best Result")) and "小改进" in p9b, "")
+
+    # ---------------- T10 场景段必须随口径变（提示词 bug 也是 bug）
+    sc_long, sc_short = RL.scenario("long"), RL.scenario("short")
+    ok('T10 纯多场景不说「多空模式」（2026-11-26 冒烟踩过）',
+       "纯做多" in sc_long and "多空模式" not in sc_long and "空头腿" not in sc_long, "")
+    ok("T10 做法 B 场景写明固定多头 + 增量=独立−镜像",
+       "固定" in sc_short and "独立 − 镜像" in sc_short, "")
+
+    print(f"\n=== PASS={PASS} FAIL={FAIL} ===")
+    return 0 if FAIL == 0 else 1
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -333,6 +333,8 @@ def cmd_native_run(a: argparse.Namespace) -> int:
 
     🔴 **默认后端 = 窄循环**（`narrow_loop.py`，2026-11-25 老板令转正为默认模式）。
     实测 343.6s/轮 vs 原生 serve 1858s/轮（快 5.4 倍），且**每轮有分数反馈**。
+    `--engine rd` = RD-Agent 骨架（`rd_loop.py`，2026-11-26 老板令）：全量 trace + SOTA 演进
+    + 因子库组合 + 5 字段判词，其余（面板/评价/闸/产物）与本函数完全共用。
     `--engine serve|legacy` 才走旧的 OpenCode agent 多轮（`native_driver.py`）。
     """
     rc_mem = _memory_gate(getattr(a, "ignore_memory", False))
@@ -340,14 +342,29 @@ def cmd_native_run(a: argparse.Namespace) -> int:
         return rc_mem
     _warn_prod_window()
     engine = (getattr(a, "engine", "narrow") or "narrow").strip().lower()
-    if engine not in ("narrow", "serve", "legacy"):
-        print(f"✗ --engine 只接受 narrow|serve|legacy，收到 {engine!r}")
+    if engine not in ("narrow", "rd", "serve", "legacy"):
+        print(f"✗ --engine 只接受 narrow|rd|serve|legacy，收到 {engine!r}")
         return 2
     panel = Path(a.panel) if getattr(a, "panel", None) else PANEL_4H_DEFAULT
     if not panel.exists():
         print(f"缺全窗口面板：{panel}"
               f"（先 `cli.py panel --freq 4h --with-metrics --tradable` 或 --panel 指定）")
         return 2
+
+    if engine == "rd":
+        # RD-Agent 骨架（2026-11-26 老板令）：全量 trace + SOTA 演进 + 因子库组合 + 5 字段判词。
+        # 与窄循环**共用**面板/评价/闸/产物结构，只换"怎么问下一题"。
+        cmd = [str(PY), str(APP / "rd_loop.py"),
+               "--rounds", str(a.rounds), "--panel", str(panel)]
+        if getattr(a, "seed_file", ""):
+            cmd.extend(["--seed", str(a.seed_file)])
+        if getattr(a, "model", ""):
+            cmd.extend(["--model", str(a.model)])
+        if getattr(a, "long_factor", ""):
+            cmd.extend(["--long-factor", str(a.long_factor)])
+        if getattr(a, "dry_run", False):
+            cmd.append("--dry-run")
+        return _sh(cmd, cwd=str(ROOT))
 
     if engine == "narrow":
         cmd = [str(PY), str(APP / "narrow_loop.py"),
@@ -576,8 +593,10 @@ def main() -> int:
     p = sub.add_parser("native-run", help="挖掘多轮（**默认后端=窄循环**，>5min 必须后台跑）")
     p.add_argument("--rounds", type=int, default=2)
     p.add_argument("--panel", default="", help="全窗口面板 parquet；默认 _panel/daily_pv.parquet（日频）")
-    p.add_argument("--engine", choices=("narrow", "serve", "legacy"), default="narrow",
-                   help="挖掘后端：narrow=窄循环五步窄任务（**默认**，343.6s/轮，带分数反馈）"
+    p.add_argument("--engine", choices=("narrow", "rd", "serve", "legacy"), default="narrow",
+                   help="挖掘后端：narrow=窄循环五步窄任务（343.6s/轮，带分数反馈）"
+                        " / **rd=RD-Agent 骨架**（全量 trace + SOTA 演进 + 因子库组合 + 5 字段判词；"
+                        "老板 2026-11-26 令 `rd_loop.py`）"
                         " / serve=常驻 opencode serve（1858s/轮）/ legacy=冷启 opencode run")
     p.add_argument("--model", default="",
                    help="仅在 --engine narrow 下生效；留空=model_picker 自动选（免费优先、配额满降级）")
@@ -595,7 +614,7 @@ def main() -> int:
     p.add_argument("--ignore-memory", action="store_true",
                    help="跳过内存红线自检（默认 fail-closed；硬跑留痕用，别当默认）")
     p.add_argument("--dry-run", action="store_true",
-                   help="仅 --engine narrow：只生成假设与代码、不评价（验 LLM 链路，不加载面板）")
+                   help="仅 --engine narrow|rd：只生成假设与代码、不评价（验 LLM 链路，不加载面板）")
     p.set_defaults(fn=cmd_native_run)
     p = sub.add_parser("native-verify", help="对 run 重跑全口径终验（含 OOS 守门）")
     p.add_argument("--run", default="latest")
