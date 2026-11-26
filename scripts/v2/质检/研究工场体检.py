@@ -61,6 +61,11 @@ REQUIRED = [
     # 唯一那次多空挖掘 15/15 轮全是镜像空头。本用例钉 T1 老行为逐位不变 / T2 真按新分数排名 /
     # T3 纯多配 short_factor 必须 fail-closed（变异实测 T2/T2b 会红）。
     "tests/test_ls_short_factor.py",
+    # 2026-11-26 新增：**做法 B（固定多头 + 只挖空头）三组对照**的能变红回归 ——
+    # 老板 2026-11-26 令「走 B」；增量定义写成「组合 − 不做空」会把多头功劳算给空头腿。
+    # 本用例钉 T1 三组与 eval_core 逐键对拍 / T2 增量=独立−镜像 / T3 常数换回镜像必须判红 /
+    # T4 没多头或全 NaN 必须 fail-closed（变异实测 T1/T2/T3 会红）。
+    "tests/test_narrow_ls_fixed_long.py",
 ]
 # F2：feedback 契约的 5 个必键（少一个，第 2 轮假设生成就 UndefinedError）
 CONTRACT_KEYS = [
@@ -211,6 +216,33 @@ def check_ls_short_factor() -> tuple[bool, str]:
         bad = [ln for ln in tail if ln.startswith("[FAIL]")]
         return False, ("回归 rc=" + str(r.returncode) + "：" + "；".join(bad[:3] or tail[-1:]))
     return True, "空头腿独立分数：老行为逐位不变 / 新分数真生效 / 纯多配它 fail-closed"
+
+
+def check_narrow_ls_fixed_long() -> tuple[bool, str]:
+    """F12：**做法 B（固定多头 + 只挖空头）三组对照接线**回归（2026-11-26 加，判据变严）。
+
+    为什么进门禁：老板 2026-11-26 令「走 B」——多头腿固定、只挖空头腿，
+    并用「独立空头 / 镜像空头 / 不做空」三组同口径对照量空头腿增量。
+    这条最容易静默走偏的是**增量的定义**：写成「组合 − 不做空」就会把多头腿的功劳
+    算到空头腿上（报告直接自欺）。本检查真跑 `tests/test_narrow_ls_fixed_long.py`
+    （T1 三组与 eval_core 逐键对拍 / T2 增量=独立−镜像 / T3 常数换回镜像必须判红 /
+    T4 没多头或全 NaN 必须 fail-closed），实测把 `short_factor=s_sh` 摘成 `None`、
+    或把 delta 改成 `− noshort` ⇒ 回归变红（`工作区/接续会话_20261125/_mutate_ls_fixed_long.py`）。
+    """
+    test = APP / "tests" / "test_narrow_ls_fixed_long.py"
+    if not test.exists():
+        return False, "缺 tests/test_narrow_ls_fixed_long.py（做法 B 的接线回归找不到）"
+    try:
+        r = subprocess.run([str(PY), str(test)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=600,
+                           cwd=str(ROOT))
+    except Exception as e:                      # noqa: BLE001
+        return False, f"回归跑不起来：{e}"
+    if r.returncode != 0:
+        tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+        bad = [ln for ln in tail if ln.startswith("[FAIL]")]
+        return False, ("回归 rc=" + str(r.returncode) + "：" + "；".join(bad[:3] or tail[-1:]))
+    return True, "做法 B：三组对照与 eval_core 逐键一致 / 增量=独立−镜像 / 常数换回镜像判红 / fail-closed"
 
 
 def check_cost_doc() -> tuple[bool, str]:
@@ -376,6 +408,7 @@ CHECKS = [
     ("F9 原生栈+OOS守门", check_native_stack),
     ("F10 进程内存硬闸", check_mem_hardgate),
     ("F11 空头腿独立分数回归", check_ls_short_factor),
+    ("F12 做法B三组对照接线", check_narrow_ls_fixed_long),
 ]
 
 

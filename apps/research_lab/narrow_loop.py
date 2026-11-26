@@ -113,6 +113,34 @@ DIRECTIONS: tuple[tuple[str, str], ...] = (
           "放量突破（成交额/笔数放大）、突破新鲜度（刚突破 vs 突破已久）、"
           "用 high/low 判真假突破（收盘站稳 vs 长上影回落）。"),
 )
+#: 做法 B（2026-11-26 老板令）：**固定多头 + 只挖空头** —— 空头腿的独立机制清单。
+#:
+#: 为什么要它：`DIRECTIONS` 只有 A/B 两条做多方向，而 `_simulate_multi` 老口径的空头腿
+#: = 多头分数的镜像（分最低的 N 只）。唯一那次多空挖掘（`runs/narrow-20261125-210602`，15 轮）
+#: 15/15 轮 direction 全是 A 或 B ⇒ 种子 `seeds/crypto_xs_4h_ls_v1.md:69-74` 的 C 方向
+#: **一轮都没被分配过**，做空侧机制从来没被检验。
+#:
+#: 口径约束（写进 prompt，不许漂）：
+#: - 分数**越大越该做空**；下游按排名取前 `BOTTOM_N` 只做空。
+#: - **资金费单独排序已证伪**（种子 §1.1 = carry 马甲）：只能当辅助项，不能当排序主腿。
+#: - 空头腿与多头腿**各自独立排名**；同一根 bar 上多头优先，重复名归多头（见 eval_core §short_factor）。
+SHORT_DIRECTIONS: tuple[tuple[str, str], ...] = (
+    ("C1", "涨幅透支（相对强度见顶）：短期涨幅分位高、连续阳线后动能衰减、"
+           "距自身区间高点很近但继续上攻的幅度/速度在下降。度量方向：收益分位 − 新高推进速度、"
+           "涨幅/ATR 的 z 分数、连阳后的实体缩小。"),
+    ("C2", "上影密集（每次冲高都被打回）：长上影线反复出现、收盘总远离当日高点、"
+           "冲高后的次日多数走弱。度量方向：上影占振幅比例的滚动均值、收盘在高点下方的距离、"
+           "冲高回落后的跟随跌幅。"),
+    ("C3", "高位滞涨（价格在高位但原地踏步）：区间分位高（接近自身半年高点）而近 N 根收益≈0、"
+           "量能没有放大。度量方向：区间分位高 × 收益低 × 量能不足的合成。"),
+    ("C4", "放量滞涨（量增价不增 = 派发）：成交额/笔数显著放大而价格几乎不动、"
+           "主动买占比高但价格不涨（买盘被吃掉）。度量方向：量能 z 分数 − |收益|、"
+           "高主动买占比 × 低收益。"),
+    ("C5", "破位反抽无力：跌破近期关键支撑后的反抽幅度小、反抽遇均线压制。"
+           "度量方向：跌破 N 根低点后的最大反抽幅度、反抽到均线附近即滞涨、"
+           "破位当根的收盘位置（收在下沿）。"),
+)
+
 sys.path.insert(0, str(APP))
 
 import freq_adapt  # noqa: E402
@@ -157,6 +185,22 @@ CONTRACT = """\
   * 不要 `Series.append` / `DataFrame.append`（已移除）
   * 不要 `fillna(method=...)`，改用 `ffill()` / `bfill()`
 - 直接输出代码，不要解释、不要 markdown 围栏"""
+
+#: 空头侧代码契约（做法 B 用）：与 `CONTRACT` 只差「方向」那两处，其余硬要求逐字相同。
+#: 不用 f-string 重写整段 —— 复制一份文本迟早会漂，替换+断言更稳（命中失败当场炸，不静默）。
+CONTRACT_SHORT = CONTRACT.replace(
+    "🔴 **必须返回连续打分**（越大越该买），",
+    "🔴 **必须返回连续打分**（**越大越该做空** —— 下游取分数最高的 N 只去做空），",
+).replace(
+    "不要自己算\"取前 N 只/前 25%\" —— 选哪几只由下游按排名做，不归你。",
+    "不要自己算\"取前 N 只/前 25%\" —— 选哪几只由下游按排名做，不归你；"
+    "**方向也由下游决定（多/空），你只负责给「该做空的程度」排出连续可比的名次**。",
+)
+if "越大越该做空" not in CONTRACT_SHORT or CONTRACT_SHORT == CONTRACT:
+    raise RuntimeError(
+        "CONTRACT_SHORT 构造失败：`CONTRACT` 原文被改过、替换没命中 —— "
+        "要么同步修这里的锚点，要么改回 f-string，**不许**让空头侧拿到「越大越该买」的契约")
+
 
 HYP_SCHEMA = """回一个 JSON（不要别的话）：
 {"mechanism": "机制短名（中文，10字内）",
@@ -261,15 +305,36 @@ def theme_census(explored: list[str]) -> str:
 
 def gen_hypothesis(*, seed_text: str, explored: list[str], best: dict | None,
                    last: dict | None, sel: dict,
-                   direction: tuple[str, str] | None = None) -> dict:
-    parts = [f"# 任务\n在加密 1h 横截面面板上，提**一条**能做多的选币因子假设。\n口径：纯做多、"
-             f"每期按因子横截面排序选前 N 只做多，目标 = 扣完成本与资金费后**跑赢同池等权**（不是要赚钱，是要有超额）。\n"]
+                   direction: tuple[str, str] | None = None,
+                   side: str = "long") -> dict:
+    """生成一条假设。
+
+    `side="long"`（缺省）= 老口径，逐字不变；`side="short"` = 做法 B 的空头腿候选
+    （分数越大越该做空，多头腿由 `--long-factor` 固定，不由模型决定）。
+    """
+    if side == "short":
+        task = (f"# 任务\n在加密 4h 横截面面板上，提**一条做空腿**的选币因子假设。\n"
+                f"口径：多空组合的**空头腿**——每期按该因子横截面排序，分数**最高**的 N 只做空；"
+                f"多头腿已由固定的多头因子决定，**不归你选**。\n"
+                f"目标 = 让多空组合整体的**同池超额**比「空头腿用多头分数镜像」更高（不是要绝对赚钱，"
+                f"是要这条空头腿真的带来增量）。\n")
+    else:
+        task = (f"# 任务\n在加密 4h 横截面面板上，提**一条能做多的选币因子假设**。\n口径：纯做多、"
+                f"每期按因子横截面排序选前 N 只做多，目标 = 扣完成本与资金费后**跑赢同池等权**"
+                f"（不是要赚钱，是要有超额）。\n")
+    parts = [task]
     if direction:
         # 🔴 2026-11-25 老板令：方向按轮次强制交替。实测教训 —— 种子 v2 里写了方向 B，
         # 但 5 轮里 agent 全选了方向 A，方向清单形同摆设。
         parts.append(f"# 🔴 本轮必须走的方向（老板指定，不许换）\n"
                      f"方向 {direction[0]}：{direction[1]}\n"
                      f"**这一轮只许用这个方向**，别拿另一个方向的思路交差。\n")
+    if side == "short":
+        parts.append("# 🔴 空头腿的三条硬口径\n"
+                     "1. 分数**越大越该做空**（不是越小）—— 下游取最高分的 N 只做空。\n"
+                     "2. **资金费单独排序已证伪**（种子 §1.1，carry 马甲）：只能当辅助项，"
+                     "不许当排序主腿。\n"
+                     "3. **不许把多头分数取负号**（种子 :73-74）：空头腿要有独立的经济含义。\n")
     parts.append(f"# 面板字段\n{FIELDS}\n")
     parts.append(f"# 已探索/已证伪的机制（别重做、别换皮）\n"
                  + ("\n".join(f"- {x}" for x in explored) if explored else "（无）") + "\n")
@@ -287,13 +352,13 @@ def gen_hypothesis(*, seed_text: str, explored: list[str], best: dict | None,
     return {"hyp": _json_of(r["text"]), "elapsed": r["elapsed"], "model": r["model"]}
 
 
-def gen_code(*, hyp: dict, explored_ops: list[str], sel: dict) -> dict:
+def gen_code(*, hyp: dict, explored_ops: list[str], sel: dict, side: str = "long") -> dict:
     parts = [f"# 任务\n把这条假设实现成因子代码。\n",
              f"# 假设\n{json.dumps(hyp, ensure_ascii=False)}\n",
              f"# 面板字段\n{FIELDS}\n"]
     if explored_ops:
         parts.append(f"# 已被用过的算子（可复用，别只换系数）\n{', '.join(explored_ops[:40])}\n")
-    parts.append(f"# 代码契约\n{CONTRACT}")
+    parts.append(f"# 代码契约\n{CONTRACT_SHORT if side == 'short' else CONTRACT}")
     r = _call([{"role": "user", "content": "\n".join(parts)}], sel=sel, max_tokens=16000)
     return {"code": _code_of(r["text"]), "elapsed": r["elapsed"], "model": r["model"]}
 
@@ -380,14 +445,77 @@ def probe_exec(path: Path, panel: pd.DataFrame) -> tuple[object, str]:
     return s, ""
 
 
-def fix_code(*, code: str, err: str, sel: dict) -> dict:
+def fix_code(*, code: str, err: str, sel: dict, side: str = "long") -> dict:
     """把报错喂回去让它改代码（RD-Agent 没有这一步；窄调用便宜，加得起）。"""
     body = [f"# 任务\n下面这段因子代码跑不通，按报错改好它。**机制不许换**，只修实现。\n",
             f"# 报错\n```\n{err[:1500]}\n```\n",
             f"# 现有代码\n```python\n{code}\n```\n",
-            f"# 代码契约\n{CONTRACT}"]
+            f"# 代码契约\n{CONTRACT_SHORT if side == 'short' else CONTRACT}"]
     r = _call([{"role": "user", "content": "\n".join(body)}], sel=sel, max_tokens=16000)
     return {"code": _code_of(r["text"]), "elapsed": r["elapsed"], "model": r["model"]}
+
+
+def _gates_from_sim(sim: dict, *, cov: float | None, n_sell: int,
+                    extra: list[tuple[str, bool, str]] | None = None,
+                    ) -> tuple[dict[str, bool], list[str]]:
+    """把「一次评价的 sim 结果」变成反向闸（**唯一实现**，纯多与做法 B 共用）。
+
+    2026-11-26 抽出来：做法 B（固定多头 + 只挖空头）要复用同一套闸，再追加一条
+    「空头腿超额 > 镜像」。如果两处各写一遍，键名/文案迟早漂 —— 那会让 30 轮老读数
+    与新一轮读数不可比。抽取前后用 `工作区/接续会话_20261125/_eval_baseline.py` 钉住
+    `evaluate()` 的读数逐位不变。
+
+    `extra` = 追加闸 [(键名, 是否通过, 不通过时的理由)]，追加在最后（键序稳定，便于读 rounds.jsonl）。
+    """
+    gates: dict[str, bool] = {}
+    reasons: list[str] = []
+    # 第 ① 条：可交易口径净年化必须为正。这条最基础 —— 亏钱的因子不管其它指标多好看都不算数。
+    # （2026-11-25 补：首版只有「样本够不够 / 单期依赖 / 覆盖」三条，
+    #  实测 R2 净年化 −97.68% 却 qualified=True ⇒ 反向闸漏掉了「是不是在亏钱」这一层。）
+    _net = sim.get("net_ann")
+    gates["净年化>0"] = isinstance(_net, float) and _net > 0
+    if not gates["净年化>0"]:
+        reasons.append(f"可交易净年化 {_net if _net is None else f'{_net:+.2%}'} ≤ 0："
+                       f"扣完真实换手成本与资金费之后不赚钱")
+    gates[f"交易次数≥{MIN_SELL}"] = n_sell >= MIN_SELL
+    if not gates[f"交易次数≥{MIN_SELL}"]:
+        reasons.append(f"只卖出 {n_sell} 次 < {MIN_SELL}：样本太少，任何指标都不可信")
+    # 第 ② 条：**超额必须为正**（老板 2026-11-25 口径：只赚 beta 直接毙）。
+    # 2026-11-25 实测依据：首批 5 轮里 R1 净 +14.32% 但超额 −22.36%、R5 净 +3.96% 但超额 −33.84%
+    # ⇒ 两个「净正」的其实都跑输同池等权，赚的只是大盘 beta。
+    _exc = sim.get("excess_ann")
+    gates["超额>0"] = isinstance(_exc, float) and _exc > 0
+    if not gates["超额>0"]:
+        reasons.append(
+            f"同池超额 {_exc if _exc is None else f'{_exc:+.2%}'} ≤ 0："
+            f"跑输「闭眼等权买同池全部标的」⇒ 只有 beta 没有 alpha（老板口径直接毙）")
+    # 第 ③ 条：换手太高 ⇒ 成本不可持续。
+    _turn = sim.get("turnover_per_day")
+    gates[f"换手≤{MAX_TURNOVER:g}/天"] = (not isinstance(_turn, float)) or _turn <= MAX_TURNOVER
+    if not gates[f"换手≤{MAX_TURNOVER:g}/天"]:
+        reasons.append(
+            f"换手 {float(_turn):.2f}/天 > {MAX_TURNOVER:g}/天："
+            f"按 5bp+5bp 计约 {float(_turn) * 0.001 * 365:.1%}/年成本，超额撑不住")
+    # 第 ④ 条（2026-11-25 老板令「不准出现退化成买入持有的策略」）：换手太低 ⇒ 判退化。
+    # 依据：20 轮里 dev 最好的 R18 换手 **0.002/天**、卖出仅 15 次，dev 净 +37.2%
+    # ≈ 92 只买入持有 +38.56% —— 它不是 alpha，是「选 10 只 ≈ 买 92 只」的抽样结果。
+    gates[f"换手≥{MIN_TURNOVER:g}/天"] = (not isinstance(_turn, float)) or _turn >= MIN_TURNOVER
+    if not gates[f"换手≥{MIN_TURNOVER:g}/天"]:
+        reasons.append(
+            f"换手 {float(_turn):.3f}/天 < {MIN_TURNOVER:g}/天：几乎不交易 ⇒ 退化成「买入持有」，"
+            f"读数即使为正也只是抽样/择时运气，不是可复制的 alpha")
+    ymax = sim.get("year_contrib_max")
+    gates[f"单年占比≤{MAX_YEAR_SHARE:.0%}"] = (ymax is None) or (float(ymax) <= MAX_YEAR_SHARE)
+    if not gates[f"单年占比≤{MAX_YEAR_SHARE:.0%}"]:
+        reasons.append(f"正面贡献最大的年份占 {float(ymax):.0%} > {MAX_YEAR_SHARE:.0%}：单期依赖")
+    gates["覆盖≥0.9"] = (cov is not None) and (float(cov) >= 0.9)
+    if not gates["覆盖≥0.9"]:
+        reasons.append(f"覆盖 {cov} < 0.9：大量 bar 算不出因子")
+    for key, ok, why in (extra or []):
+        gates[key] = bool(ok)
+        if not ok:
+            reasons.append(why)
+    return gates, reasons
 
 
 def evaluate(path: Path, panel: pd.DataFrame) -> dict:
@@ -445,51 +573,9 @@ def evaluate(path: Path, panel: pd.DataFrame) -> dict:
     cov = st.get("coverage")
 
     # -------------------------------------------------- 反向闸（能变红）
-    gates: dict[str, bool] = {}
-    reasons: list[str] = []
-    # 第 ① 条：可交易口径净年化必须为正。这条最基础 —— 亏钱的因子不管其它指标多好看都不算数。
-    # （2026-11-25 补：首版只有「样本够不够 / 单期依赖 / 覆盖」三条，
-    #  实测 R2 净年化 −97.68% 却 qualified=True ⇒ 反向闸漏掉了「是不是在亏钱」这一层。）
-    _net = sim.get("net_ann")
-    gates["净年化>0"] = isinstance(_net, float) and _net > 0
-    if not gates["净年化>0"]:
-        reasons.append(f"可交易净年化 {_net if _net is None else f'{_net:+.2%}'} ≤ 0："
-                       f"扣完真实换手成本与资金费之后不赚钱")
     n_sell = int(sim.get("n_sell") or 0)
-    gates[f"交易次数≥{MIN_SELL}"] = n_sell >= MIN_SELL
-    if not gates[f"交易次数≥{MIN_SELL}"]:
-        reasons.append(f"只卖出 {n_sell} 次 < {MIN_SELL}：样本太少，任何指标都不可信")
-    # 第 ② 条：**超额必须为正**（老板 2026-11-25 口径：只赚 beta 直接毙）。
-    # 2026-11-25 实测依据：首批 5 轮里 R1 净 +14.32% 但超额 −22.36%、R5 净 +3.96% 但超额 −33.84%
-    # ⇒ 两个「净正」的其实都跑输同池等权，赚的只是大盘 beta。
-    _exc = sim.get("excess_ann")
-    gates["超额>0"] = isinstance(_exc, float) and _exc > 0
-    if not gates["超额>0"]:
-        reasons.append(
-            f"同池超额 {_exc if _exc is None else f'{_exc:+.2%}'} ≤ 0："
-            f"跑输「闭眼等权买同池全部标的」⇒ 只有 beta 没有 alpha（老板口径直接毙）")
-    # 第 ③ 条：换手太高 ⇒ 成本不可持续。
-    _turn = sim.get("turnover_per_day")
-    gates[f"换手≤{MAX_TURNOVER:g}/天"] = (not isinstance(_turn, float)) or _turn <= MAX_TURNOVER
-    if not gates[f"换手≤{MAX_TURNOVER:g}/天"]:
-        reasons.append(
-            f"换手 {float(_turn):.2f}/天 > {MAX_TURNOVER:g}/天："
-            f"按 5bp+5bp 计约 {float(_turn) * 0.001 * 365:.1%}/年成本，超额撑不住")
-    # 第 ④ 条（2026-11-25 老板令「不准出现退化成买入持有的策略」）：换手太低 ⇒ 判退化。
-    # 依据：20 轮里 dev 最好的 R18 换手 **0.002/天**、卖出仅 15 次，dev 净 +37.2%
-    # ≈ 92 只买入持有 +38.56% —— 它不是 alpha，是「选 10 只 ≈ 买 92 只」的抽样结果。
-    gates[f"换手≥{MIN_TURNOVER:g}/天"] = (not isinstance(_turn, float)) or _turn >= MIN_TURNOVER
-    if not gates[f"换手≥{MIN_TURNOVER:g}/天"]:
-        reasons.append(
-            f"换手 {float(_turn):.3f}/天 < {MIN_TURNOVER:g}/天：几乎不交易 ⇒ 退化成「买入持有」，"
-            f"读数即使为正也只是抽样/择时运气，不是可复制的 alpha")
+    gates, reasons = _gates_from_sim(sim, cov=cov, n_sell=n_sell)
     ymax = sim.get("year_contrib_max")
-    gates[f"单年占比≤{MAX_YEAR_SHARE:.0%}"] = (ymax is None) or (float(ymax) <= MAX_YEAR_SHARE)
-    if not gates[f"单年占比≤{MAX_YEAR_SHARE:.0%}"]:
-        reasons.append(f"正面贡献最大的年份占 {float(ymax):.0%} > {MAX_YEAR_SHARE:.0%}：单期依赖")
-    gates["覆盖≥0.9"] = (cov is not None) and (float(cov) >= 0.9)
-    if not gates["覆盖≥0.9"]:
-        reasons.append(f"覆盖 {cov} < 0.9：大量 bar 算不出因子")
     qualified = all(gates.values())
 
     legs = {
@@ -526,7 +612,108 @@ def evaluate(path: Path, panel: pd.DataFrame) -> dict:
             "short_sample": bool(sim.get("short_sample"))}
 
 
-# ------------------------------------------------------------------ 主循环
+# -------------------------------------------------------------- 做法 B：固定多头 + 只挖空头
+def _ls_group(sim: dict) -> dict:
+    """把一次 `simulate_strategy` 的读数裁成对照表要用的那几列（rounds.jsonl 用它留痕）。"""
+    keys = ("excess_ann", "net_ann", "gross_ann", "mdd", "sharpe", "turnover_per_day",
+            "n_sell", "n_buy", "year_contrib_max", "n_names_med", "n_short_med")
+    out: dict = {}
+    for k in keys:
+        v = sim.get(k)
+        out[k] = (round(float(v), 6) if isinstance(v, (int, float)) else v)
+    return out
+
+
+def evaluate_ls(short_path: Path, panel: pd.DataFrame, *, long_s,
+                start: str | None = None, end: str | None = None) -> dict:
+    """做法 B 的评价：**固定多头 + 候选空头**，三组同口径对照。
+
+    2026-11-26 老板令（「走 B」）—— 目的不是再挖一条多头，而是回答
+    **「独立的空头腿到底有没有增量」**。所以每评一个候选都要同时算出三组：
+
+    | 组 | 多头 | 空头 | 含义 |
+    |:--|:--|:--|:--|
+    | `independent` | 固定多头因子 | **候选空头因子**（独立排名） | 要评的对象 |
+    | `mirror` | 固定多头因子 | 多头分数镜像（分最低的 N 只） | 老口径基线 |
+    | `no_short` | 固定多头因子 | 不做空 | 空头腿整体的基线 |
+
+    主判据 = `indep.excess_ann − mirror.excess_ann`（**空头腿增量**），
+    并要求它 > 0（追加成第 ⑥ 条反向闸）。**只看 indep 的绝对超额会自欺**：
+    多头腿本身就能把数字撑起来，那与空头因子无关。
+
+    `start/end` 缺省 = dev 段；OOS 只在循环结束后对最终候选算一次（不许进反馈循环）。
+    """
+    if long_s is None:
+        return {"ok": False, "err": "固定多头因子没加载成功（long_s=None），拒绝评价"}
+    s_sh, err = probe_exec(short_path, panel)
+    if s_sh is None:
+        return {"ok": False, "err": err, "side": "short"}
+    rng = dict(start=start or eval_core.DEV_START, end=end or eval_core.DEV_END)
+    kw = dict(top_n=TOP_N, exit_rank=EXIT_RANK, exit_rank_short=EXIT_RANK_SHORT,
+              weight_mode=WEIGHT_MODE, **rng)
+    indep = eval_core.simulate_strategy(long_s, panel, bottom_n=BOTTOM_N,
+                                        short_factor=s_sh, **kw)
+    if not indep.get("n_days"):
+        return {"ok": False,
+                "err": (f"可交易口径 days={indep.get('n_days')} —— 没有任何 bar 进入统计"
+                        f"（每根 bar 有效标的数须 ≥ MIN_CS={eval_core.MIN_CS}；"
+                        f"空头腿 n_short_med={indep.get('n_short_med')}）"),
+                "side": "short"}
+    mirror = eval_core.simulate_strategy(long_s, panel, bottom_n=BOTTOM_N, **kw)
+    noshort = eval_core.simulate_strategy(long_s, panel, bottom_n=0, **kw)
+
+    exc_i, exc_m, exc_n = (indep.get("excess_ann"), mirror.get("excess_ann"),
+                           noshort.get("excess_ann"))
+    delta = (float(exc_i) - float(exc_m)) if isinstance(exc_i, float) and isinstance(exc_m, float) else None
+    # 空头因子的 IC：`_stats(mode="long")` 是「分数越高收益越高」的方向，
+    # 空头腿要的正好相反 ⇒ 取负号，正数 = 这个空头因子方向对。
+    st = eval_core._stats(s_sh, panel, rng["start"], rng["end"], h=eval_core.H_ALT, mode="long")
+    ic_raw, cov = st.get("IC"), st.get("coverage")
+    ic = (-float(ic_raw)) if isinstance(ic_raw, (int, float)) else None
+    n_sell = int(indep.get("n_sell") or 0)
+    gates, reasons = _gates_from_sim(
+        indep, cov=cov, n_sell=n_sell,
+        extra=[("空头腿超额>镜像", bool(delta is not None and delta > 0),
+                f"空头腿增量 {delta if delta is None else f'{delta:+.2%}'} ≤ 0："
+                f"独立空头分数没有跑赢「用多头分数镜像做空」⇒ 这条机制不构成增量")])
+
+    legs = {
+        "净年化": indep.get("net_ann"), "超额(同池)": indep.get("excess_ann"),
+        "价格腿": indep.get("price_leg_ann"), "funding腿": indep.get("funding_leg_ann"),
+        "成本腿": indep.get("cost_leg_ann"), "换手/天": indep.get("turnover_per_day"),
+        "镜像超额": exc_m, "无空头超额": exc_n, "空头腿增量": delta,
+        "h": eval_core.H_ALT,
+    }
+    legs = {k: (round(float(v), 6) if isinstance(v, (int, float)) else v) for k, v in legs.items()}
+    met = {
+        # 第一条永远是这次要回答的问题：空头腿有没有增量。
+        "空头腿超额(dev)": delta,
+        "组合超额(dev)": exc_i,
+        "镜像超额(dev)": exc_m,
+        "无空头超额(dev)": exc_n,
+        "组合净年化(dev)": indep.get("net_ann"),
+        "镜像净年化(dev)": mirror.get("net_ann"),
+        "MDD(可交易,dev)": indep.get("mdd"),
+        "夏普(可交易,dev)": indep.get("sharpe"),
+        "换手/天": indep.get("turnover_per_day"),
+        "卖出次数": n_sell,
+        "单年最大占比": indep.get("year_contrib_max"),
+        "IC(空头,已取负)": ic, "ICIR": st.get("ICIR"),
+        "IC_t": st.get("IC_t"), "coverage": cov,
+        "口径": (f"做法B(固定多头+候选空头,池={len(panel.index.get_level_values(0).unique())}只,"
+                 f"进{TOP_N}出{EXIT_RANK}/空{TOP_N}出{EXIT_RANK_SHORT},"
+                 f"成本{indep.get('cost_rate'):.4f})"),
+        "scope": "dev-only", "h": eval_core.H_ALT,
+        "qualified": all(gates.values()),
+    }
+    return {"ok": True, "metrics": met, "legs": legs, "gates": gates,
+            "qualified": all(gates.values()), "reasons": reasons, "side": "short",
+            "short_sample": bool(indep.get("short_sample")),
+            "ls": {"independent": _ls_group(indep), "mirror": _ls_group(mirror),
+                   "no_short": _ls_group(noshort)}}
+
+
+
 def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(
@@ -538,6 +725,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="只生成假设与代码，不评价")
     ap.add_argument("--panel", default=str(PANEL), help=f"面板 parquet（默认 {PANEL}）")
     ap.add_argument("--seed", default=str(SEED), help=f"种子文件（默认 {SEED}）")
+    ap.add_argument("--long-factor", default="",
+                    help="做法B：固定多头因子文件（给了它 ⇒ 只挖空头腿，"
+                         "每轮方向取自 SHORT_DIRECTIONS，评价用 evaluate_ls 三组对照）")
     a = ap.parse_args(argv)
 
     panel_path = Path(a.panel)
@@ -576,10 +766,28 @@ def main(argv: list[str] | None = None) -> int:
         print(f"⚠️ 种子文件不存在或为空：{seed_path}（继续，但 agent 没有排除表）")
     # dry-run 只测 LLM 链路，不加载 700 万行面板（省 1.5 GB 内存、省 20s）
     panel = None if a.dry_run else eval_core.load_panel(panel_path)
+    # 做法 B：固定多头因子（一次性加载，后续每轮复用同一个 Series）
+    ls_mode = bool(a.long_factor)
+    long_s = None
+    if ls_mode:
+        long_path = Path(a.long_factor)
+        if not long_path.is_file():
+            print(f"✗ --long-factor 不存在：{long_path}")
+            return 2
+        if panel is None:
+            print(f"LONG={long_path.name}（dry-run 不加载分数）")
+        else:
+            long_s, lerr = probe_exec(long_path, panel)
+            if long_s is None:
+                # fail-closed：多头腿都加载不了，后面每一轮的空头读数都无从谈起
+                print(f"✗ 固定多头因子跑不起来：\n{lerr}")
+                return 2
+            print(f"⊙ 做法B：固定多头 = {long_path.name}（{int(long_s.notna().sum())} 个非 NaN 分数）")
+    _mode = "ls-fixed-long" if ls_mode else "long"
     if panel is None:
-        print(f"PANEL=skip（dry-run）mode=long BARS_YEAR={eval_core.BARS_YEAR}")
+        print(f"PANEL=skip（dry-run）mode={_mode} BARS_YEAR={eval_core.BARS_YEAR}")
     else:
-        print(f"PANEL={panel.shape} mode=long BARS_YEAR={eval_core.BARS_YEAR} "
+        print(f"PANEL={panel.shape} mode={_mode} BARS_YEAR={eval_core.BARS_YEAR} "
               f"H_MAIN={eval_core.H_MAIN} H_ALT={eval_core.H_ALT}")
 
     #: 2026-11-25 老板令「每次提三种假设」：一轮里串行试 N 个不同假设，
@@ -593,22 +801,31 @@ def main(argv: list[str] | None = None) -> int:
     last: dict | None = None
 
     for r in range(1, a.rounds + 1):
-        # 方向按轮次强制交替（老板 2026-11-25 令：超跌反弹 + 突破形成趋势两个方向都要试）
-        _dtag, _ddesc = DIRECTIONS[(r - 1) % len(DIRECTIONS)]
-        print(f"\n=== ROUND {r}（强制方向 {_dtag}，{N_HYP} 个假设）===")
+        if ls_mode:
+            # 做法 B：方向清单换成 C（做空侧），按轮次轮转 5 条子机制
+            _dtag, _ddesc = SHORT_DIRECTIONS[(r - 1) % len(SHORT_DIRECTIONS)]
+            _side = "short"
+            print(f"\n=== ROUND {r}（空头腿方向 {_dtag}，{N_HYP} 个假设）===")
+        else:
+            # 方向按轮次强制交替（老板 2026-11-25 令：超跌反弹 + 突破形成趋势两个方向都要试）
+            _dtag, _ddesc = DIRECTIONS[(r - 1) % len(DIRECTIONS)]
+            _side = "long"
+            print(f"\n=== ROUND {r}（强制方向 {_dtag}，{N_HYP} 个假设）===")
         for k in range(1, N_HYP + 1):
             print(f"\n--- R{r}.{k} ---")
             t_round = time.time()
-            rec: dict = {"round": r, "hyp_idx": k, "model": sel["model"], "direction": _dtag}
+            rec: dict = {"round": r, "hyp_idx": k, "model": sel["model"],
+                         "direction": _dtag, "side": _side}
             try:
                 h = gen_hypothesis(seed_text=seed_text, explored=explored, best=best,
-                                   last=last, sel=sel, direction=(_dtag, _ddesc))
+                                   last=last, sel=sel, direction=(_dtag, _ddesc),
+                                   side=_side)
                 hyp = h["hyp"]
                 rec["hyp"] = hyp
                 rec["t_hyp"] = {"elapsed": h["elapsed"], "model": h["model"]}
                 print(f"[假设 {h['elapsed']}s] {hyp.get('mechanism')} — {hyp.get('formula', '')[:80]}")
 
-                c = gen_code(hyp=hyp, explored_ops=ops, sel=sel)
+                c = gen_code(hyp=hyp, explored_ops=ops, sel=sel, side=_side)
                 rec["t_code"] = {"elapsed": c["elapsed"], "model": c["model"]}
                 f = out / f"factor_r{r}_h{k}.py"
                 f.write_text(c["code"], encoding="utf-8")
@@ -618,7 +835,10 @@ def main(argv: list[str] | None = None) -> int:
                     rec["status"] = "dry_run"
                 else:
                     t0 = time.time()
-                    ev = evaluate(f, panel)
+                    if ls_mode:
+                        ev = evaluate_ls(f, panel, long_s=long_s)
+                    else:
+                        ev = evaluate(f, panel)
                     # 🔴 代码自愈：跑不通就把报错喂回去改（最多 2 次）。机制不许换、只修实现。
                     # 2026-11-24 实测：agent 第一版就踩了 `dropna(how=...)`（本机 pandas 会报错），
                     # 没有这步的话 5 轮里会白扔好几轮。
@@ -631,12 +851,13 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"  ↻ 自愈 {attempt + 1}/2：把报错喂回去改代码")
                         try:
                             fx = fix_code(code=f.read_text(encoding="utf-8"),
-                                          err=str(ev.get("err") or ""), sel=sel)
+                                          err=str(ev.get("err") or ""), sel=sel, side=_side)
                             f.write_text(fx["code"], encoding="utf-8")
                             fixes.append({"elapsed": fx["elapsed"], "model": fx["model"],
                                           "err_before": str(ev.get("err") or "")[:300]})
                             print(f"  ↻ 改好了 {len(fx['code'])} 字符（{fx['elapsed']}s）")
-                            ev = evaluate(f, panel)
+                            ev = (evaluate_ls(f, panel, long_s=long_s) if ls_mode
+                                  else evaluate(f, panel))
                         except Exception as e2:  # noqa: BLE001
                             print(f"  ↻ 自愈失败：{type(e2).__name__}: {e2}")
                             break
@@ -646,9 +867,15 @@ def main(argv: list[str] | None = None) -> int:
                     rec.update(ev)
                     if ev.get("ok"):
                         m = ev["metrics"]
-                        net = m.get("净年化(可交易,dev)")
-                        exc = m.get("超额(同池,dev)")
-                        ic = m.get("IC")
+                        # 做法 B 的「排序指标」= 空头腿增量（相对镜像）；纯多 = 同池超额。
+                        # 两个口径的键名不同，这里显式分开，别指望同一个 key 通用。
+                        _k_rank = "空头腿超额(dev)" if ls_mode else "超额(同池,dev)"
+                        _k_net = "组合净年化(dev)" if ls_mode else "净年化(可交易,dev)"
+                        _k_ic = "IC(空头,已取负)" if ls_mode else "IC"
+                        exc = m.get(_k_rank)                      # 排序指标（ls = 增量）
+                        exc_abs = (m.get("组合超额(dev)") if ls_mode else exc)  # 组合绝对超额
+                        net = m.get(_k_net)
+                        ic = m.get(_k_ic)
                         _mdd = m.get("MDD(可交易,dev)")
                         _turn = m.get("换手/天")
                         # 🔴 别把三元表达式套在 f-string 外层：`f"{m['IC']:.4f}" if cond else ...`
@@ -656,10 +883,11 @@ def main(argv: list[str] | None = None) -> int:
                         # `TypeError: unsupported format string passed to NoneType.__format__`
                         # （2026-11-24 e2e4 就这么崩的，而评价其实已经成功）。
                         if isinstance(net, float) or isinstance(exc, float):
-                            # 超额排第一（目标），净年化第二
                             parts = []
                             if isinstance(exc, float):
-                                parts.append(f"超额={exc:+.2%}")
+                                parts.append(("空头腿增量=" if ls_mode else "超额=") + f"{exc:+.2%}")
+                            if ls_mode and isinstance(exc_abs, float):
+                                parts.append(f"组合超额={exc_abs:+.2%}")
                             if isinstance(net, float):
                                 parts.append(f"净年化={net:+.2%}")
                             if isinstance(ic, float):
@@ -679,7 +907,7 @@ def main(argv: list[str] | None = None) -> int:
                         for _rs in (ev.get("reasons") or []):
                             print(f"  ⚠️ {_rs}")
                         # 副指标：横截面门槛（IC 显著不等于能赚钱，只作辅助）
-                        _ic = m.get("IC") or 0.0
+                        _ic = m.get(_k_ic) or 0.0
                         _t = m.get("IC_t") or 0.0
                         _cov = m.get("coverage") or 0.0
                         print(f"  副指标：|IC|={abs(_ic):.4f}"
@@ -691,18 +919,25 @@ def main(argv: list[str] | None = None) -> int:
                         rec["t_fb"] = {"elapsed": fb["elapsed"], "model": fb["model"]}
                         print(f"[反馈 {fb['elapsed']}s] {fb['feedback'].get('next', '')[:100]}")
                         # 同样别把三元套在 f-string 外面（net/exc 可能是 None）
-                        note = (f" ⇒ 超额 {exc:+.2%}" if isinstance(exc, float) else " ⇒ 超额 n/a")
+                        if ls_mode:
+                            note = (f" ⇒ 空头腿增量 {exc:+.2%}" if isinstance(exc, float)
+                                    else " ⇒ 空头腿增量 n/a")
+                            note += (f" / 组合超额 {exc_abs:+.2%}" if isinstance(exc_abs, float) else "")
+                        else:
+                            note = (f" ⇒ 超额 {exc:+.2%}" if isinstance(exc, float) else " ⇒ 超额 n/a")
                         note += (f" / 净 {net:+.2%}" if isinstance(net, float) else "")
                         if ev.get("qualified") is False:
                             note += "（未过反向闸）"
                         explored.append(f"{hyp.get('mechanism')}（{hyp.get('formula', '')[:40]}）{note}")
-                        # 🔴 「最好」按**超额**排，不按净年化（2026-11-25 老板口径：
-                        # 净年化会被 beta 骗，超额才是目标）。净年化保留在 best 里供对照。
+                        # 🔴 「最好」按**排序指标**排：纯多 = 超额，做法 B = 空头腿增量
+                        # （2026-11-25 老板口径：净年化会被 beta 骗；做法 B 的绝对值会被多头腿骗）。
                         if isinstance(exc, float) and (
                                 best is None or exc > float(best.get("exc") or -9e9)):
                             best = {"mechanism": hyp.get("mechanism"), "formula": hyp.get("formula"),
-                                    "exc": exc, "net": net, "IC": ic, "mdd": _mdd,
-                                    "qualified": ev.get("qualified")}
+                                    "exc": exc, "exc_abs": exc_abs, "net": net, "IC": ic,
+                                    "mdd": _mdd, "qualified": ev.get("qualified"),
+                                    "factor": f"factor_r{r}_h{k}.py",
+                                    "direction": _dtag}
                         last = {"mechanism": hyp.get("mechanism"), "net": net,
                                 "feedback": fb["feedback"]}
                     else:
@@ -739,14 +974,44 @@ def main(argv: list[str] | None = None) -> int:
           + (f"（dry-run {len(good)} 轮链路已验）" if not ok and good else ""))
     if best:
         _be, _bn = best.get("exc"), best.get("net")
-        print("最好（按超额排）：" + str(best.get("mechanism"))
-              + (f" 超额 {_be:+.2%}" if isinstance(_be, float) else " 超额 n/a")
+        _label = "最好（按空头腿增量排）" if ls_mode else "最好（按超额排）"
+        _mname = "空头腿增量" if ls_mode else "超额"
+        print(_label + "：" + str(best.get("mechanism"))
+              + (f" {_mname} {_be:+.2%}" if isinstance(_be, float) else f" {_mname} n/a")
               + (f" 净 {_bn:+.2%}" if isinstance(_bn, float) else "")
               + f" IC {best.get('IC')} 过闸={best.get('qualified')}")
+
+    # ---------------------------------------------------------------- OOS 复核（只在循环结束后）
+    # 🔴 OOS 绝不进反馈循环（见模块 docstring 口径纪律）：这里只对**最终选出的那一个**候选
+    # 算一次全窗口 OOS，写进 summary.json 供验收；不回头影响已跑完的轮次、也不进 prompt。
+    oos: dict | None = None
+    if ls_mode and best and best.get("factor") and panel is not None and not a.dry_run:
+        bpath = out / str(best["factor"])
+        if bpath.is_file():
+            print(f"\n=== OOS 复核（{bpath.name}，固定多头 + 该空头腿）===")
+            ev_oos = evaluate_ls(bpath, panel, long_s=long_s,
+                                 start=eval_core.OOS_START, end=eval_core.OOS_END)
+            if ev_oos.get("ok"):
+                _m = ev_oos["metrics"]
+                oos = {"factor": bpath.name, "ls": ev_oos.get("ls"),
+                       "metrics": {k: _m.get(k) for k in (
+                           "空头腿超额(dev)", "组合超额(dev)", "镜像超额(dev)", "无空头超额(dev)",
+                           "组合净年化(dev)", "镜像净年化(dev)", "MDD(可交易,dev)",
+                           "夏普(可交易,dev)", "换手/天", "qualified")},
+                       "gates": ev_oos.get("gates")}
+                print("  OOS：" + " ".join(
+                    f"{k}={v:+.2%}" if isinstance(v, float) and k.endswith(("(dev)",))
+                    else f"{k}={v}" for k, v in oos["metrics"].items() if v is not None))
+            else:
+                oos = {"factor": bpath.name, "err": ev_oos.get("err")}
+                print(f"  OOS 复核失败：{ev_oos.get('err')}")
+
     (out / "summary.json").write_text(
         json.dumps({"model": sel["model"], "reason": sel["reason"], "rounds": len(rounds),
+                    "mode": _mode, "long_factor": (a.long_factor or None),
+                    "n_hyp_per_round": N_HYP,
                     "total_s": round(total, 1), "llm_s": round(llm, 1),
-                    "eval_s": round(ev_sum, 1), "best": best,
+                    "eval_s": round(ev_sum, 1), "best": best, "oos": oos,
                     "n_ok": len(ok), "n_dry_run": len(good) - len(ok),
                     "per_round_s": [r["elapsed"] for r in rounds]},
                    ensure_ascii=False, indent=2), encoding="utf-8")

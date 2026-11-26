@@ -356,6 +356,8 @@ def cmd_native_run(a: argparse.Namespace) -> int:
             cmd.extend(["--seed", str(a.seed_file)])
         if getattr(a, "model", ""):
             cmd.extend(["--model", str(a.model)])
+        if getattr(a, "long_factor", ""):
+            cmd.extend(["--long-factor", str(a.long_factor)])
         if getattr(a, "dry_run", False):
             cmd.append("--dry-run")
         return _sh(cmd, cwd=str(ROOT))
@@ -586,6 +588,10 @@ def main() -> int:
                    help="种子文件（已探索机制排除 + 建议方向），首轮即注入；缺省=完全盲评")
     p.add_argument("--mode", choices=("ls", "long"), default="ls",
                    help="评价口径（仅 serve/legacy 用）：ls=多空组合 / long=纯做多超额")
+    p.add_argument("--long-factor", default="",
+                   help="做法B（仅 --engine narrow）：固定多头因子文件 ⇒ 只挖空头腿，"
+                        "每轮按 SHORT_DIRECTIONS 轮转做空侧机制，评价用三组对照"
+                        "（独立空头 / 镜像 / 不做空）")
     p.add_argument("--ignore-memory", action="store_true",
                    help="跳过内存红线自检（默认 fail-closed；硬跑留痕用，别当默认）")
     p.add_argument("--dry-run", action="store_true",
