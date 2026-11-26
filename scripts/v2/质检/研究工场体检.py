@@ -62,6 +62,8 @@ REQUIRED = [
     # T5 名字去重 / T7 代码自愈（变异 A/B/C 均实测变红）。
     "rd_loop.py", "tests/test_rd_loop.py",
     "tests/test_price_leg.py",
+    "factor_index.py",
+    "tests/test_factor_index.py",
     "seeds/crypto_xs_1h_ls_price_v1.md",
     # 2026-11-26 新增：**空头腿独立分数**（`short_factor`）的能变红回归 ——
     # 多空种子早就要求「空头腿要独立经济含义」，但 `_simulate_multi` 只有一个分数，
@@ -498,6 +500,38 @@ def check_mem_hardgate() -> tuple[bool, str]:
     return True, "硬闸三件套齐（Job Object 进程/job 上限 + commit 软闸 + 轮前预检），self-test rc=0"
 
 
+def check_factor_index() -> tuple[bool, str]:
+    """F16：**因子台账**回归（2026-11-26 老板问「过往因子怎么找」）。
+
+    在那之前唯一的找法是遍历 `工作区/研究工场/runs/<run>/factor_r*.py`：33 个 run、260 个因子文件，
+    没有跨 run 索引，于是同一族机制被反复重挖（`_fb_audit.py` 量到跨 run 重复机制名 10/161）。
+    `factor_index.py` 把各 run 的 `rounds.jsonl` + 因子文件合成一份可查台账。
+
+    为什么必须进门禁：这件事全靠**格式兼容 + 读数不重算**两条，
+      - 旧窄循环是「一轮只记最好一条、没有 path」，新 RD 骨架是「一轮 3 条、带 path」；
+        只认一种 ⇒ 一半历史查不到，而台账看起来"有数据"。T2 钉这条。
+      - 台账若在读取时重算读数，等于用新面板改写历史结论；T1i/T2 钉"只搬运、不改写"。
+      - 因子文件被手改（换皮/调参）而台账不知道 ⇒ T7 用 sha256 钉。
+    ⇒ 真跑 `tests/test_factor_index.py`。
+    """
+    t = APP / "tests" / "test_factor_index.py"
+    if not t.exists():
+        return False, "缺 tests/test_factor_index.py"
+    if not (APP / "factor_index.py").exists():
+        return False, "缺 factor_index.py"
+    try:
+        r = subprocess.run([str(PY), str(t)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", cwd=str(ROOT), timeout=600)
+    except subprocess.TimeoutExpired:
+        return False, "test_factor_index.py 超时 600s"
+    tail = (r.stdout or "").strip().splitlines()
+    bad = [ln for ln in tail if ln.startswith("[FAIL]")]
+    summary = tail[-1] if tail else f"rc={r.returncode}"
+    if r.returncode != 0 or bad:
+        return False, f"{summary}；{bad[0] if bad else (r.stderr or '')[:160]}"
+    return True, summary
+
+
 CHECKS = [
     ("F1 资产文件齐备", check_files),
     ("F2 Runner 契约回归", check_runner),
@@ -514,6 +548,7 @@ CHECKS = [
     ("F13 研究层→引擎接线", check_engine_eval),
     ("F14 RD-Agent 骨架", check_rd_loop),
     ("F15 纯价格腿口径", check_price_leg),
+    ("F16 因子台账", check_factor_index),
 ]
 
 
