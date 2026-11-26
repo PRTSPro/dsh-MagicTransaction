@@ -8,6 +8,13 @@ description: 'DSH 三模式预设（dev 开发模式 / prod 生产模式 / staff
 > 权威口径：`AGENTS.md`（技能资产化/新鲜度约定）、`.agents\docs\投资系统总纲.md` §6（三模式设计正本）、
 > `.agents\docs\技能体系.md`（frontmatter 铁律/体检与镜像）。
 > 本文件 = 铁律 + 装配流程 + 判据；排障见 §5。
+>
+> **2026-11-26 变更**：三张夜间自动化卡（02:40 / 03:00 / 10:00）由「幕僚轮」改为「开发轮」，
+> 正本 `每日质检_0210.md` / `每日复盘_0300.md` / `每日运维_1000.md` 已改 dev 直跑；persona 的
+> 「Agent team 协作」段改为「先测能力，缺提供方则 fail-closed」；staff 明确「无 `spawn_teammate`
+> 不假装派单」。⚠️ **卡必须显式绑 `target.create.agentPreset="dev"`**（本机 profile 的
+> `selectedDefault` 仍是 `staff`；只写 `target.kind=new` 会继承 staff 只读而停轮）。判据 =
+> `日更自动化体检.py` 的 `④c-2`；改完仍按 §2 重载 + **新会话**验证。
 
 ## 0. 铁律（违反本轮作废）
 

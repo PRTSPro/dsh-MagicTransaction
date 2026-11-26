@@ -50,8 +50,10 @@ description: 'A-data 数据层(E:\A-data)CLI 驱动手册——覆盖跑日更/�
   `A-data 加密机械`(`--phase crypto`，**每日 11:15 / 15:15 两次带闸重试**，当天已齐 ⇒ 0 步 0.1s；🔴 2026-11-02 起**没有每小时链**) ·
   `A-data 期货机械`(futures，17:40) · `A-data 研报机械`(research，22:40) · `A-data 原始层补拉`(rawbackfill，03:30，
   含 b4 全项目门禁) · `A-data 月度池刷新`(pools，09:00 探测) · `backup auto`/`backup raw`/`review ingest`。
-- **DSH 只剩 2 条判断类**：`A-data 每日数据库质检与运维`（cron **02:10**，门禁全量）/`A-data 每日复盘`（**03:00**）；
-  时点以 `scripts\v2\质检\日更自动化体检.py::EXPECT_TASKS` 与 `--plan` 实况为准（标题里的旧时点不随改动更新）。
+- **DSH 判断类 = 三张「开发轮」**：`数据层夜间运维检查（开发轮）`（**02:40**，门禁全量）/
+  `系统复盘（开发轮）`（**03:00**）/ `数据层早晨批次检查（开发轮）`（**10:00**）；三份正本在
+  `.agents\prompts\`，2026-11-26 起均为 **dev 直跑**（不依赖 `spawn_teammate`）；
+  时点以 `scripts\v2\质检\日更自动化体检.py::EXPECT_TASKS` 与 `--plan` 实况为准。
 - 实况/排障：`日更机械.py --plan`（总表）· `--phase <族> --dry-run`（逐步）· `--status N`（执行台账）· `--pause-status`。
 - **暂停机制**：写 `_state\日更\暂停_<phase>.json`（必填 `reason`/`approved_by`/`until`，到期自动失效）⇒ 该 phase
   `SKIP(paused)` + rc=0 并单列台账；**暂停 ≠ 故障**但**绝不静默**（每轮打印 + 体检 ⑨ 可见）。口径 `.agents\docs\日更编排.md` §3.0。

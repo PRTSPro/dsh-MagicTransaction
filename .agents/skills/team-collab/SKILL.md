@@ -1,6 +1,6 @@
 ---
 name: team-collab
-description: 'A-data 三模式「Agent team 协作」协议正本(E:\A-data)：**幕僚模式（staff）作为老板唯一接口把任务派给开发/生产模式队友**，以及 dev/prod **互相拉人干活**的操作规程 —— 什么时候拉队友、`spawn_teammate` 的 `mode`（dev/prod/staff、未知 id fail-closed、不可嵌套建团）、写权怎么切（不重叠、系统本体只归 dev、staff 只写台账）、缺陷单的固定格式与清理流程（缺陷单=输入、清理=输出）、拉 prod 做只读验收的边界与项目-验收分离纪律、任务板用不用、全过程留痕与报告口径。本技能应在 Agent 要「拉一个队友/建个团/让生产模式现场验收/让开发模式清缺陷单/跨模式协作」，或需要判断"这活儿该 Lead 干还是队友干、谁有写权、怎么收尾"时使用。⚠️子代理被运行时切断时不发结算通知（inactive≠做完）⇒§2.5 静默三闸。⚠️ 预设装配与漂移判据走 mode-preset；三个岗位手册走 dev-mode / prod-mode / staff-mode。'
+description: 'A-data 三模式「Agent team 协作」协议正本(E:\A-data)：幕僚模式（staff）作为老板对外接口把任务派给开发/生产模式队友，以及 dev/prod 互相拉人干活的操作规程 —— 什么时候拉队友、`spawn_teammate` 的 `mode`（显式、未知 id fail-closed、不可嵌套建团）、team 提供方缺失时 fail-closed（不假装派单）、写权怎么切（不重叠、系统本体只归 dev、staff 只写台账）、缺陷单格式与清理流程、拉 prod 做只读验收的边界与项目-验收分离、任务板与留痕口径。本技能应在 Agent 要「拉一个队友/建个团/让生产模式现场验收/让开发模式清缺陷单/跨模式协作」，或判断"这活儿该 Lead 干还是队友干、谁有写权、怎么收尾"时使用。⚠️子代理被切断不发结算通知（inactive≠做完）⇒§2.5 静默三闸。⚠️ 预设装配走 mode-preset；岗位手册走 dev-mode / prod-mode / staff-mode。'
 ---
 
 # Agent team 协作协议（team-collab）
@@ -10,14 +10,20 @@ description: 'A-data 三模式「Agent team 协作」协议正本(E:\A-data)：*
 > 本文件 = **跨模式协作的契约**；命令口径一律走各域技能，不在这里重述。
 > 立档：2026-10-16（老板拍板四项设计：缺陷单**单独开目录** `工作区\缺陷单\<YYYYMMDD>-NN\` · 协议写本技能 ·
 > 纳入共享任务板 · 嵌套建团记录为约束不改 harness；同日晚追加 A/B/C 三项：验收例行化 · 缺陷单流水线 · 观察通道核查）。
-> **2026-11-02 扩为三模式**：新增 `staff` 幕僚模式 = 老板唯一接口/默认 Lead，只做沟通/派单/验收/汇报；
+> **2026-11-02 扩为三模式**：新增 `staff` 幕僚模式 = 老板对外接口/默认 Lead，只做沟通/派单/验收/汇报；
 > 它**没有 delegation**（不能拉子代理），只能 `spawn_teammate(mode:'dev'|'prod')`。
+>
+> 🔴 **2026-11-26 能力现实（先读再拉人）**：本机 web profile 缺 `@deepseek-ai/dsh-experimental-agent-team-profile`，
+> 只剩修饰插件 `@local/dsh-agent-team-mode` ⇒ **`spawn_teammate` 不可用**。协议不删，但**执行前必须先测**：
+> 没有工具/报宿主态错误 ⇒ **fail-closed，不重试、不空转、不虚报"已派单"**；dev/prod 自己做并写缺陷单，
+> staff 把**自足任务书全文**贴给老板、请他新开 dev/prod 会话；仍可只读核对与汇报，不得自称已验收。
+> 三张夜间自动化卡（02:40 / 03:00 / 10:00）已改为 **dev 直跑**，不再依赖幕僚转派。
 
 ## 0. 铁律（违反任意一条都算事故）
 
 1. **Lead 是唯一责任人与唯一对外接口**：队友是**手不是决策者**。拉人**不转移责任** ——
-   最终由 Lead 验收并汇总报告。**默认口径：老板只跟幕僚模式（staff）说话**；老板直接开 dev/prod 会话时，
-   那个会话的 Lead 就是它自己（逃生口）。
+   最终由 Lead 验收并汇总报告。**设计口径：老板通常经幕僚模式（staff）**；但 2026-11-26 起 team 工具不可用，
+   老板可直接开 dev/prod 会话 —— 那个会话的 Lead 就是它自己（逃生口），不要求它再找幕僚转派。
 2. **每个队友 `mode` 必须显式**：`mode` 省略或写 `"inherit"` = 继承 Lead 模式，**别靠默认值**。
    未知 id 会被拒并列出可用 id（fail-closed，实测：`mode:"nosuchmode"` ⇒
    `unknown agent preset … available presets: standard, ptc, minimal, cordis, dev, prod, staff`）。

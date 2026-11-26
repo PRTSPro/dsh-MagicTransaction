@@ -120,36 +120,44 @@ REASON_ENGINE_TAG = "catchup-window/3"
 #: **夜间/无人值守卡**（按 title 前缀认）—— ④c「夜间不阻塞」判据的作用域（老板 2026-10-26 令）。
 #: 这两张卡都在半夜跑（02:10 / 03:00），**不许**用 `ask_user_question` 等人回话。
 #:
-#: 🔴 2026-11-04（老板令：02:10 轮改幕僚版，卡由 Lead 重建并**改名**）：
-#: 旧前缀 `A-data 每日数据库质检` 随旧卡一起退役 ⇒ 新卡 `数据层夜间运维检查（幕僚轮）`。
+#: 🔴 2026-11-26（老板令：自动化改开发模式直跑，卡由 Lead 重建并**改名**）：
+#: DSH 升级后 Agent team 提供方 `@deepseek-ai/dsh-experimental-agent-team-profile` 未装，
+#: `spawn_teammate` 不可用 ⇒ 旧「staff 只读 + 派 dev」路径整条断掉。两张夜间卡改成 **dev 直跑**：
+#: 正本自己看、自己修、自己落盘，**不再依赖任何子智能体**。
+#: 旧标题 `…（幕僚轮）` 随旧卡一起退役 ⇒ 新标题 `…（开发轮）`。
 #: **不改会怎样（实测过的盲区）**：④c/④d/④d-2/④e 全按 title 前缀圈作用域，
 #: 名字对不上 ⇒ **新卡与它的任务书一条判据都不覆盖**（新卡就算丢了「禁止 ask_user_question」也没人发现）。
 #: 锚点按老板要求**精确到整词**（不做模糊匹配，防以后又被新名字绕过）。
-#: ⚠️ 10:00 早晨卡（`数据层早晨批次检查（幕僚轮）`）**暂不纳入**：它的 prompt 写的是「待拍板」
-#: 而非「待拍板清单」，纳入会误红；等 prompt 措辞统一后再加（老板 2026-11-04 定）。
-NIGHT_CARDS = ("数据层夜间运维检查（幕僚轮）", "系统复盘（幕僚轮）")
+#: ⚠️ 10:00 早晨卡（`数据层早晨批次检查（开发轮）`）**暂不纳入 NIGHT_CARDS**：它的 prompt 写的是「待拍板」
+#: 而非「待拍板清单」，纳入会误红；它的正本由 ④f 单独核（`MORNING_DOC_WORDS`）。
+NIGHT_CARDS = ("数据层夜间运维检查（开发轮）", "系统复盘（开发轮）")
+
+#: 三张自动化卡都必须**显式绑定** `target.create.agentPreset="dev"`（2026-11-26 实测加）。
+#: 为什么：profile 的 `agent-preset-registry.selectedDefault` 仍是 `staff`；卡若只写
+#: `target.kind=new` + `cwd`，就会**继承默认预设** = 只读 staff ⇒ 开工自检直接停，
+#: 整条自动化静默失效（2026-11-26 本轮现场发现）。`schedule_edit target=new` 会捕获
+#: 当前 dev 会话的预设，写出 `agentPreset=dev`；本判据防止以后重建卡时又丢掉它。
+DEV_BOUND_CARDS = NIGHT_CARDS + ("数据层早晨批次检查（开发轮）",)
 
 #: 夜间任务的**任务书正本**（2026-10-30 起：DSH schedule 的 prompt 只放骨架 + 指向这里）。
 #: 判据 ④d 核它们存在且含关键段 —— 改口径只改这些文件（看板卡的 prompt 已冻结，
 #: schedule 的 prompt 也不必因口径变化而改），这是"搬回 schedule"的主要收益。
 NIGHT_DOCS = {
-    "数据层夜间运维检查（幕僚轮）": ROOT / ".agents" / "prompts" / "每日质检_0210.md",
-    "系统复盘（幕僚轮）": ROOT / ".agents" / "prompts" / "每日复盘_0300.md",
+    "数据层夜间运维检查（开发轮）": ROOT / ".agents" / "prompts" / "每日质检_0210.md",
+    "系统复盘（开发轮）": ROOT / ".agents" / "prompts" / "每日复盘_0300.md",
 }
 
-#: 🔴 ④d **每份正本的必含词**（2026-11-03 幕僚化改造：判据口径随岗位变，**不是放宽**）。
+#: 🔴 ④d **每份正本的必含词**（2026-11-26 随岗位改回 dev：判据口径随载体变，**不是放宽**）。
 #:
-#: 变更理由（老板 2026-11-03 令）：02:10 质检轮的**负责人从 dev 换成幕僚（staff）** ——
-#: 幕僚只读 + 派单 + 台账，**不自走三类红线**（原 dev 版「夜间自主授权」含红线自走，对幕僚是**反的**）。
-#: 若继续要求「夜间自主授权」⇒ 要么逼着任务书写一条它不该有的授权（**安全边界自我松绑**），
-#: 要么判据永远红。⇒ 改为按岗位分别核：
-#:   · 质检（staff）：「待拍板清单」+「幕僚」+「派单」 —— 少任何一个，就退回"自己动手"或"静默自走"；
-#:   · 复盘（dev，**未改**）：「夜间自主授权」+「待拍板清单」 —— dev 夜间轮次的授权仍在，判据不变。
-#: 语义等价性：原来那条判的是"半夜不许阻塞 + 有处置授权"；现在对 staff 判的是"半夜不许阻塞 + **只能派单**"，
-#: 是**更严**（多了"派单"这一条，且不许自走红线）。删掉任一词 ⇒ 判红（见自检 ㉘/㉘-4）。
+#: 变更理由（老板 2026-11-26 令）：Agent team 提供方缺失 ⇒ 夜间卡不再经过幕僚派单，改 **dev 直跑**。
+#: 必须同时钉住三件事，少一个就退回旧病：
+#:   · `开发模式` —— 载体自检：错的预设（staff/prod）不许硬跑；
+#:   · `待拍板清单` —— 半夜禁问，分叉必须写下来（光禁问会就地静默）；
+#:   · `夜间自主授权` —— 非红线按推荐项自走，不许"等批复"空转；**红线仍只记录不动手**（正本更严口径）。
+#: 删掉任一词 ⇒ 判红（见自检 ㉘/㉘-4）。语义比 staff 版**更严**：多了"载体必须是 dev"这一条。
 NIGHT_DOCS_WORDS = {
-    "数据层夜间运维检查（幕僚轮）": ("待拍板清单", "幕僚", "派单"),
-    "系统复盘（幕僚轮）": ("幕僚", "派单", "待拍板清单"),
+    "数据层夜间运维检查（开发轮）": ("夜间自主授权", "待拍板清单", "开发模式"),
+    "系统复盘（开发轮）": ("夜间自主授权", "待拍板清单", "开发模式"),
 }
 
 #: ④d-2 **任务书正本逐份必含词**（2026-11-03 加，判据变严）。
@@ -167,15 +175,16 @@ NIGHT_DOCS_WORDS = {
 #: DSH 插件 12 条）⇒ 补两个锚词：`runs.jsonl`（插件运行账本）与 `报告_每日质检`（报告落盘口径）。
 #: 删掉 ⓪ 段 ⇒ 判据红（迁移后最该看的东西又没人看了）。
 NIGHT_DOCS_REQUIRED = {
-    "系统复盘（幕僚轮）": ("报告_每日质检", "并发写者"),
-    "数据层夜间运维检查（幕僚轮）": ("runs.jsonl", "报告_每日质检"),
+    "系统复盘（开发轮）": ("报告_每日质检", "并发写者"),
+    "数据层夜间运维检查（开发轮）": ("runs.jsonl", "报告_每日质检"),
 }
 
-#: ④f **早晨运维正本**（2026-11-03 晚新增，老板令：数据层负责人 = 幕僚，早晨也要看一次）。
+#: ④f **早晨运维正本**（2026-11-03 晚新增；2026-11-26 随自动化改 dev 直跑而更新）。
 #: 与 ④d 的区别：它**不依赖** schedule 里有没有对应卡片 —— 正本先立，卡由 Lead 建；
 #: 卡建好之前，正本存在且合格即可（否则"卡还没建"会连带把判据判红，逼人删正本）。
+#: 必含词：`开发模式`（载体自检）+ 两条账本/三条长任务锚点；少任一词 ⇒ 判红（自检 ㉘-8）。
 MORNING_DOC = ROOT / ".agents" / "prompts" / "每日运维_1000.md"
-MORNING_DOC_WORDS = ("幕僚", "派单", "runs.jsonl", "rawbackfill", "crypto-batch", "pools")
+MORNING_DOC_WORDS = ("开发模式", "runs.jsonl", "rawbackfill", "crypto-batch", "pools")
 
 
 def night_doc_missing(text: str, name: str) -> list:
@@ -352,7 +361,7 @@ def judge_staff_rounds(root, now=None, days: int = 3, start_day: str = STAFF_STA
                     if p.parent.is_dir():
                         _sib = sorted(x.name for x in p.parent.iterdir() if x.is_file())[:6]
                         near = "（该目录实际有：%s）" % ("、".join(_sib) if _sib else "空")
-                    fails.append("⑩c 缺幕僚轮产物：`%s` —— %s 那轮没交付%s（已过判红时点 %s）"
+                    fails.append("⑩c 缺夜间轮产物：`%s` —— %s 那轮没交付%s（已过判红时点 %s）"
                                  % (rel, label, near, red_after.strftime("%m-%d %H:%M")))
                 rows.append(row)
                 continue
@@ -368,7 +377,7 @@ def judge_staff_rounds(root, now=None, days: int = 3, start_day: str = STAFF_STA
             row.update({"missing": miss, "chars": len(txt), "n_h2": n_h2})
             if miss:
                 row["state"] = "bad_shape"
-                fails.append("⑩c 幕僚轮产物不合格：`%s`（%s）⇒ %s"
+                fails.append("⑩c 夜间轮产物不合格：`%s`（%s）⇒ %s"
                              % (rel, label, "；".join(miss)))
             else:
                 row["state"] = "ok"
@@ -559,7 +568,7 @@ EXPECT_TASKS = [
     #    `judge_night_schedule()` 判：实际排期必须等于 `EXPECT_TASK_SCHEDULE` 的登记值、
     #    且落在 `NIGHT_SCHEDULE_WINDOW`（01:00~05:00）。
     #    🔴 **以后改夜间排期必须同步改 `EXPECT_TASK_SCHEDULE`**（唯一登记值，见该表注释）。
-    ("数据层夜间运维检查（幕僚轮）", None),
+    ("数据层夜间运维检查（开发轮）", None),
     # ⚠️ 2026-10-19 改名（老板令：**挪到任务看板 + 提示词要写进 Agent 的判断**）：
     #    旧名 `A-data 每日质检 23:00（机械层覆盖 → T1~T10/健康/门禁全量 → 主动筛查）`
     #    → 新名 `A-data 每日数据库质检与运维（23:00）`（看板卡，`mode=dev` + `goalRun`）。
@@ -571,7 +580,7 @@ EXPECT_TASKS = [
     #    `报告\复盘\`，补拉写原始层/lake ⇒ 不冲突；但**大型日**的会话若要在里面跑
     #    `门禁 --fast`，先看 `内存守卫.py --check`，别与补拉抢内存）。
     #    它与 23:00 质检**不是重复**：质检判"数据/系统对不对"，复盘判"这一天干了什么、缺什么"。
-    ("系统复盘（幕僚轮）", "0 3 * * *"),
+    ("系统复盘（开发轮）", "0 3 * * *"),
 ]
 
 #: 🔴 **夜间任务排期登记表** —— 判据 ④g 的**唯一登记值**（2026-11-14 加；REQ-20261113-06 复盘）。
@@ -590,14 +599,14 @@ EXPECT_TASKS = [
 #:   ③ 改完跑 `%PY% scripts\v2\质检\日更自动化体检.py`（rc=0）与 `--self-test`（④g-1~④g-7、④-归一）。
 #:   只改 ① 不改 ②③ ⇒ 判据绿了但任务书/台账又说另一个时点 —— 那是另一种脱钩。
 EXPECT_TASK_SCHEDULE: dict[str, dict[str, object]] = {
-    "数据层夜间运维检查（幕僚轮）": {
+    "数据层夜间运维检查（开发轮）": {
         "minute": 2 * 60 + 40,          # = 02:40
         "text": "02:40（`DTSTART;TZID=Asia/Shanghai:20261114T024000` + `RRULE:FREQ=DAILY`）",
         "source": ("REQ-20261113-06：2026-11-13 11:48 夜间轮 02:10→02:40 **错峰**"
                    "（schedule-f0de9b97-2063-4c11-8098-b77e1047db77；prompt/title/target 未动）。"
                    "**旧值/回滚值 = 02:10 = cron `10 2 * * *`**（回滚要老板拍板，见 REQ 备注）。"),
     },
-    "系统复盘（幕僚轮）": {
+    "系统复盘（开发轮）": {
         "minute": 3 * 60,               # = 03:00
         "text": "03:00（cron `0 3 * * *`）",
         "source": ("老板 2026-10-14 23:2x 令：复盘从 01:00 改到 **03:00** —— 要等 23:00 质检"
@@ -745,7 +754,7 @@ TASK_REQUIRED: dict[str, list[str]] = {
     #     （老板 2026-10-17 的核心要求：读会话原文、结合子代理回复与缺陷单做当日收尾）；
     #   · `会话阅读` = 判断篇的必填节（老板原话「你不读有个屁用啊」⇒ 判据 `check_reading`）。
     #   删掉任一即 ④ 判红 —— 防"提示词被改瘦 ⇒ 链路退化成只跑数据"。
-    "系统复盘（幕僚轮）": ["scripts\\v2\\复盘.py", "报告\\复盘", "会话收尾", "会话阅读"],
+    "系统复盘（开发轮）": ["scripts\\v2\\复盘.py", "报告\\复盘", "会话收尾", "会话阅读"],
 }
 
 
@@ -1373,6 +1382,25 @@ def delivery_mode(task: dict) -> tuple[str, str]:
             return "new_session", "旧 schema execution=new_session"
         return "session", "旧 schema execution=%s" % ex
     return "unknown", "`record.target` 与 `execution` **都不存在**（DSH schema 变更？）"
+
+
+def card_dev_preset(task: dict) -> tuple[bool, str]:
+    r"""卡是否**显式**绑定了 `agentPreset="dev"`（纯函数，`--self-test` 覆盖）。
+
+    2026-11-26 现场：profile 的 `agent-preset-registry.selectedDefault` 仍是 `staff`，
+    三张卡原来只写 `target.kind=new` + `cwd` ⇒ 到点继承 staff（只读）⇒ 开工自检停轮。
+    只在 `schedule_edit target=new`（从当前 dev 会话发出）后，`target.create.agentPreset`
+    才会写成 `dev`。判据要求这个字段存在且值精确为 `dev`；缺失/别的值一律判红，
+    **不许**拿"默认大概是 dev"当通过。
+    """
+    tg = task.get("_target")
+    if not isinstance(tg, dict) or str(tg.get("kind") or "") != "new":
+        return False, "target.kind 不是 new"
+    cr = tg.get("create") if isinstance(tg.get("create"), dict) else {}
+    preset = str(cr.get("agentPreset") or "")
+    if preset == "dev":
+        return True, "target.create.agentPreset=dev"
+    return False, "target.create.agentPreset=%r（空 = 继承默认预设，当前默认是 staff）" % (preset or None)
 
 
 def deprecated_cmds_in_prompt(text: str) -> list[str]:
@@ -2933,27 +2961,27 @@ def self_test() -> int:
     #   现场：两轮夜间自动化互不读对方产物（IMP-20261102-16），且本轮 03:00 开工时 02:10 轮
     #   还在跑。两词被删 ⇒ 口径回到"各干各的"，判据必须能红。
     ck("㉘ 复盘正本缺「报告_每日质检」⇒ 判红（交接上轮没有载体）",
-       night_doc_missing("并发写者", "系统复盘（幕僚轮）") == ["报告_每日质检"])
+       night_doc_missing("并发写者", "系统复盘（开发轮）") == ["报告_每日质检"])
     ck("㉘-2 缺「并发写者」⇒ 判红",
-       night_doc_missing("报告_每日质检", "系统复盘（幕僚轮）") == ["并发写者"])
+       night_doc_missing("报告_每日质检", "系统复盘（开发轮）") == ["并发写者"])
     ck("㉘-3 两词齐 ⇒ 合格",
-       night_doc_missing("报告_每日质检 并发写者", "系统复盘（幕僚轮）") == [])
-    # 🔴 2026-11-03 晚（幕僚化）：质检正本从 dev 版换成 staff 版 ⇒ ④d 的必含词随之换成岗位词，
-    #   ④d-2 新增两个锚词（`runs.jsonl` = 插件运行账本；`报告_每日质检` = 报告落盘口径）。
-    #   负例必须能红：删掉「幕僚」/「派单」/`runs.jsonl` 任一 ⇒ 判据要报出来（不是放宽，是换口径 + 变严）。
-    ck("㉘-4 质检正本缺「幕僚」「派单」⇒ 判红（幕僚版被退回 dev 口径 / 又要自己动手）",
-       night_doc_words_missing("待拍板清单", "数据层夜间运维检查（幕僚轮）") == ["幕僚", "派单"])
+       night_doc_missing("报告_每日质检 并发写者", "系统复盘（开发轮）") == [])
+    # 🔴 2026-11-26（自动化改 dev 直跑）：④d 的必含词换成 dev 口径（`开发模式` + 夜间自主授权 + 待拍板清单），
+    #   ④d-2 的两个锚词（`runs.jsonl` = 插件运行账本；`报告_每日质检` = 报告落盘口径）不变。
+    #   负例必须能红：删掉「开发模式」/「夜间自主授权」/`runs.jsonl` 任一 ⇒ 判据要报出来（换口径 + 变严）。
+    ck("㉘-4 质检正本缺「夜间自主授权」「开发模式」⇒ 判红（被退回 staff 只读口径 / 预设错了还硬跑）",
+       night_doc_words_missing("待拍板清单", "数据层夜间运维检查（开发轮）") == ["夜间自主授权", "开发模式"])
     ck("㉘-5 质检正本缺 ⓪ 插件调度段（`runs.jsonl`）⇒ 判红（迁移后最该看的没人看）",
-       night_doc_missing("报告_每日质检", "数据层夜间运维检查（幕僚轮）") == ["runs.jsonl"])
-    ck("㉘-6 质检正本三词齐 ⇒ 合格；复盘（**2026-11-04 起也改幕僚版**）同样要「幕僚」「派单」",
-       night_doc_words_missing("待拍板清单 幕僚 派单", "数据层夜间运维检查（幕僚轮）") == []
-       and night_doc_words_missing("待拍板清单", "系统复盘（幕僚轮）") == ["幕僚", "派单"])
-    # ㉘-7（2026-11-03 晚）：④f 早晨运维正本 —— 缺任一条任务名 ⇒ 判红（早晨那轮会漏看某条）。
-    ck("㉘-7 早晨正本缺 `crypto-batch` / `pools` ⇒ 判红（漏看任务 = 早晨这轮白开）",
-       morning_doc_missing("幕僚 派单 runs.jsonl rawbackfill") == ["crypto-batch", "pools"])
-    ck("㉘-8 早晨正本六词齐 ⇒ 合格（不因多写内容误伤）",
+       night_doc_missing("报告_每日质检", "数据层夜间运维检查（开发轮）") == ["runs.jsonl"])
+    ck("㉘-6 质检正本三词齐 ⇒ 合格；复盘（**2026-11-26 起同改开发版**）同样要三词",
+       night_doc_words_missing("待拍板清单 夜间自主授权 开发模式", "数据层夜间运维检查（开发轮）") == []
+       and night_doc_words_missing("待拍板清单", "系统复盘（开发轮）") == ["夜间自主授权", "开发模式"])
+    # ㉘-7（2026-11-03 晚；2026-11-26 改 dev 词）：④f 早晨运维正本 —— 缺任一条任务名/载体词 ⇒ 判红。
+    ck("㉘-7 早晨正本缺 `开发模式` / `crypto-batch` / `pools` ⇒ 判红（漏看任务 = 早晨这轮白开）",
+       morning_doc_missing("runs.jsonl rawbackfill") == ["开发模式", "crypto-batch", "pools"])
+    ck("㉘-8 早晨正本五词齐 ⇒ 合格（不因多写内容误伤）",
        morning_doc_missing(
-           "幕僚 派单 runs.jsonl rawbackfill crypto-batch pools 其余正文") == [])
+           "开发模式 runs.jsonl rawbackfill crypto-batch pools 其余正文") == [])
 
     # ── ⑳~㉔（2026-10-28 加）：**phase 暂停开关**的判读（加密业务层重建 P-1 硬闸的可见性判据）──
     #   负例是"闸失效而无人看见"的两种形态：该停说成没停（③）、停着没人管（④）。
@@ -3740,6 +3768,12 @@ def self_test() -> int:
        "（cwd 只作证据：DSH 默认值未查证，不拿它当判据）",
        delivery_mode(_t_nocwd)[0] == "new_session"
        and "cwd 未指定" in delivery_mode(_t_nocwd)[1])
+    _t_dev = {"title": "x", "_target": {"kind": "new",
+             "create": {"cwd": "E:\\A-data", "agentPreset": "dev"}}}
+    ck("④c-8 `target.create.agentPreset=dev` ⇒ 显式绑 dev（绿）",
+       card_dev_preset(_t_dev)[0] and "dev" in card_dev_preset(_t_dev)[1])
+    ck("④c-9 `target.create` 无 agentPreset ⇒ 判红（默认预设是 staff 时会静默停轮）",
+       not card_dev_preset(_t_nocwd)[0])
 
     # ── ④g **夜间排期 ↔ 登记值**（2026-11-14 加；REQ-20261113-06 复盘）──────────────────
     # 现场（2026-11-13 11:48 起）：02:40 用 `schedule_edit --rrule` 落成 `kind=rrule` +
@@ -3747,7 +3781,7 @@ def self_test() -> int:
     # **无 `expression`/`time`** ⇒ 旧 ④ 按 cron 精确匹配恒空 ⇒ 每晚假红「未挂载」，连带把
     # derive/ingest 的步 0 判成每轮 FAIL。
     # 三个方向都钉死：缺任务要红 / 不一致要红 / 一致要绿；另加「白天」「读不出」两个负例。
-    _g_name = "数据层夜间运维检查（幕僚轮）"
+    _g_name = "数据层夜间运维检查（开发轮）"
     _g_rrule = {"title": _g_name, "kind": "rrule", "source": "dsh-schedule",
                 "rrule": "DTSTART;TZID=Asia/Shanghai:20261114T024000\nRRULE:FREQ=DAILY"}
     _g_missing = judge_night_schedule([], _g_name, 2 * 60 + 40)
@@ -4377,6 +4411,22 @@ def main() -> int:
                              "【红线也自走】[night-auth] 留痕；【硬边界不自走】"
                              % t.get("title"))
 
+        # ④c-2 **三张卡必须显式绑 dev**（2026-11-26 实测加）
+        #    现场：profile `selectedDefault` 仍是 staff；卡只写 target.kind=new + cwd ⇒
+        #    到点继承 staff（只读）⇒ 开工自检停轮。`schedule_edit target=new` 从 dev 会话
+        #    发出后会写出 `target.create.agentPreset=dev`；判据防止重建卡时丢掉它。
+        for t in tasks:
+            if str(t.get("title") or "") not in DEV_BOUND_CARDS:
+                continue
+            if t.get("_source") != "dsh-schedule":
+                continue
+            _pok, _pwhy = card_dev_preset(t)
+            if not _pok:
+                fails.append("④c-2 「%s」未显式绑定 agentPreset=dev（%s）—— 默认预设仍是 staff，"
+                              "到点会跑成只读并自停，整条自动化静默失效；"
+                              "用 `schedule_edit <id> --target new` 从 dev 会话重建绑定"
+                              % (t.get("title"), _pwhy))
+
         # ④d **任务书正本必须真存在且带夜间授权段**（2026-10-30 加）
         #    起因：卡片 prompt 首次执行即冻结（`task has already been executed`）⇒ 夜间细则只能
         #    落到 `.agents\prompts\*.md` 由 schedule 的 prompt 引用。若这些文件被删/被改空，
@@ -4772,7 +4822,7 @@ def main() -> int:
             fails.append("⑩ 最新验收报告 %s（载体=%s）缺交付下限：%s" % (_rd, _rkind, "；".join(_rmiss)))
     info["latest_report"] = _rpt_info
 
-    # ⑩c **幕僚轮产物逐日存在性**（2026-11-08 加）—— ⑩ 的镜像缺口：⑩ 只看"最新一份"，
+    # ⑩c **夜间轮产物逐日存在性**（2026-11-08 加）—— ⑩ 的镜像缺口：⑩ 只看"最新一份"，
     # 缺的是"某一天整轮没交付"。实测现场见 `STAFF_ROUNDS` 上方那段注释（11-07 两处真缺，
     # 而 ⑩ 报 ok=true）。判据放在这里是因为**02:10 轮跑的就是 `门禁 --full --yes`**
     # （`.agents\prompts\每日质检_0210.md:108`）⇒ 加进来后每天早上必被跑一次，不用改任何任务书。
@@ -5182,11 +5232,11 @@ def main() -> int:
             if not _r.get("paused") and _r.get("kind") == "expired":
                 print("     ⏰ %s：暂停已于 %s 到期（**已自动解冻 = 不算暂停**，但仍建议删文件）"
                       % (_r.get("phase"), _r.get("until")))
-        # ⑩c 幕僚轮产物逐日存在性（2026-11-08 加）：**必须可见** —— 同 ⑦/⑩ 的理由，
+        # ⑩c 夜间轮产物逐日存在性（2026-11-08 加）：**必须可见** —— 同 ⑦/⑩ 的理由，
         # 否则又变成"判据只活在源码里"，而它的失效形态正是"某一整轮没交付却全绿"。
         _sc = info.get("staff_rounds") or {}
         _scb = [r for r in (_sc.get("rows") or []) if r.get("state") in ("missing", "bad_shape")]
-        print("  ⑩c 幕僚轮产物逐日存在性（近 %s 天，起判 %s）：%s"
+        print("  ⑩c 夜间轮产物逐日存在性（近 %s 天，起判 %s）：%s"
               % (_sc.get("days"), _sc.get("start_day"),
                  "齐" if not _scb else "有 %d 件不合格" % len(_scb)))
         for _r in (_sc.get("rows") or []):

@@ -31,8 +31,8 @@
 | mode-preset | [skills/mode-preset/SKILL.md](skills/mode-preset/SKILL.md) | 三模式（dev/prod/staff）预设装配（bundle→install_bundle→Loader 行→新会话验证）：一处三模式、漂移判据 `预设体检.py`、改动四步协议 |
 | dev-mode | [skills/dev-mode/SKILL.md](skills/dev-mode/SKILL.md) | 开发模式岗位：对**系统本体**负责（脚本/链路/池/因子/回测/文档/门禁 + 三个预设本身）；落盘判据与"这活儿归谁"边界 |
 | prod-mode | [skills/prod-mode/SKILL.md](skills/prod-mode/SKILL.md) | 生产模式岗位：投资全能员工·生产（研发策略/回测/投顾/操作单/复盘/知识沉淀）；**只读系统、只写产出**；缺陷三段处置 |
-| staff-mode | [skills/staff-mode/SKILL.md](skills/staff-mode/SKILL.md) | 幕僚模式岗位（`staff`，2026-11-02 新增）：老板的**唯一对外接口** —— 问清需求 / 把任务派给 dev·prod 队友 / 验收证据 / 用老板语言汇报；**自身不做具体开发与生产**（tool-fs 只读、无子代理/编排/装插件工具） |
-| team-collab | [skills/team-collab/SKILL.md](skills/team-collab/SKILL.md) | Agent team 跨模式协作：`spawn_teammate` 的 mode 语义与 fail-closed、**不可嵌套建团**、写权不重叠、缺陷单六段格式、拉 prod 做只读验收 |
+| staff-mode | [skills/staff-mode/SKILL.md](skills/staff-mode/SKILL.md) | 幕僚模式岗位（`staff`，2026-11-02 新增）：老板的**对外接口** —— 问清需求 / 有 team 时把任务派给 dev·prod 队友 / 验收证据 / 用老板语言汇报；**无 team 提供方时不假装派单**（贴任务书请老板新开会话）；自身不做具体开发与生产（tool-fs 只读、无子代理/编排/装插件工具） |
+| team-collab | [skills/team-collab/SKILL.md](skills/team-collab/SKILL.md) | Agent team 跨模式协作：`spawn_teammate` 的 mode 语义与 fail-closed、**提供方缺失时不假装派单**、**不可嵌套建团**、写权不重叠、缺陷单六段格式、拉 prod 做只读验收 |
 
 ## 常驻文档（`.agents/docs\`，AGENTS.md 索引按需读）
 
