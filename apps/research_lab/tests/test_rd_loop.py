@@ -17,6 +17,15 @@
 - **T5 名字去重**：RD-Agent 按 `factor_name` 去重；我们不重复挖同一个机制。
 - **T6 反馈失败不许打断循环**：模型没回、跑挂了 ⇒ 判词退回客观判读（`mode="heuristic"`）。
 - **T7 代码自愈**：把报错原样喂回、最多 3 次；用尽则 `ok=False`（不许静默当成「没信号」）。
+- **T15/T18 ★4+★3 失败不再是黑名单**：旧实现 `seen.add()` 写在 `if not exp.ok` 之外 ⇒ 一次
+  实现 bug 就把机制永久拉黑、理由为空。现在失败只记账（`RETRY_BUDGET` 次才拉黑），并把
+  「错误签名 → 修法提示」喂进下一轮的代码 prompt（`err_kb.json`）。
+- **T16 ★1 在线换皮闸**：与 SOTA/因子库横截面相关 ≥ `dedup.CORR_DUP`（0.90）的因子只算「又一次
+  测量」，不许刷新 SOTA —— 旧实现只在终验里查，换皮因子会一路进库。
+- **T17 ★2 断点续跑**：每步落 `state.json`（原子写），`load_state` 恢复轮号/trace/seen/失败账本，
+  并用 `probe_exec` 重算 SOTA 分数（否则续跑后 dedup/组合/OOS 会静默换口径）。
+- **T19/T20 ★5 计量与并发**：summary 必须自述拉黑口径与失败规模；`--concurrency` 只并发写代码。
+- **T21 429 退避**：可重试错误（429/timeout/5xx）退避后重试，不可重试的错误直接抛（不许吞）。
 
 ## 跑法
 
@@ -27,6 +36,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -367,7 +377,8 @@ def main() -> int:
     sum12 = loop12.run_loops(1)
     rec12 = [json.loads(x) for x in (out12 / "rounds.jsonl").read_text(encoding="utf-8").splitlines()][0]
     files12 = sorted(p.name for p in out12.glob("factor_r1_h*.py"))
-    ok("T12 一轮写 3 个因子文件", files12 == ["factor_r1_h1.py", "factor_r1_h2.py", "factor_r1_h3.py"],
+    ok("T12 一轮写 3 个因子文件（文件名 = factor_r{n}_h{i}_{机制 slug}.py，防重跑互覆盖）",
+       files12 == [f"factor_r1_h{i}_factor{i}.py" for i in (1, 2, 3)],
        str(files12))
     ok("T12 一轮记录 3 个因子（tasks/factors 都齐全）",
        len(rec12.get("tasks") or []) == 3 and len(rec12.get("factors") or []) == 3, "")
@@ -379,7 +390,8 @@ def main() -> int:
     orig_eval13 = NL.evaluate
     try:
         def _eval13(path, pnl, **kw):
-            mult = {"h2": 0.30}.get(Path(str(path)).stem.split("_")[-1], 0.10)
+            m13 = re.search(r"_h(\d+)_", Path(str(path)).name)
+            mult = {"2": 0.30}.get(m13.group(1) if m13 else "", 0.10)
             return {"ok": True, "metrics": {"超额(同池,dev)": mult}, "legs": {},
                     "gates": {"净年化>0": True, "超额>0": True}}
 
@@ -395,7 +407,7 @@ def main() -> int:
         ok("T13 三个因子的读数都留在账上（可追溯，不是只留赢家）",
            [f["metric"] for f in rec13["factors"]] == [0.10, 0.30, 0.10],
            str([f["metric"] for f in rec13["factors"]]))
-        ok("T13 SOTA 记的是赢家那条", sum13["sota"]["path"].endswith("factor_r1_h2.py"),
+        ok("T13 SOTA 记的是赢家那条", "_h2_" in Path(sum13["sota"]["path"]).name,
            str(sum13["sota"]["path"]))
     finally:
         NL.evaluate = orig_eval13
@@ -407,6 +419,162 @@ def main() -> int:
     loop14.run_loops(1)
     ok("T14 --tasks-per-round=1 ⇒ 只写 1 个文件", len(list(out14.glob("factor_r1_h*.py"))) == 1,
        str([p.name for p in out14.glob("factor_r1_h*.py")]))
+
+    # ---------------- T15 ★4 失败账本：成功才拉黑；连续 RETRY_BUDGET 次才拉黑
+    out15 = Path(tempfile.mkdtemp())
+    loop15 = RL.RdLoop(None, out15, sel={}, llm=FakeLLM(), dry_run=True)
+    hyp15 = RL.Hypothesis(hypothesis="h", mechanism="失败机制")
+    t15 = RL.Task(name="失败机制", mechanism="失败机制")
+    loop15.code = lambda h, t, i: ("", "NameError: name 'np' is not defined", out15 / "x.py")
+    loop15.run = lambda h, t, code, i, path: RL.Experiment(
+        hypothesis=h, tasks=[t], code=code, path=str(path), ok=False,
+        err="NameError: name 'np' is not defined")
+    loop15._code_and_run(hyp15, [t15])
+    ok("T15 一次失败不拉黑（旧代码在 if not ok 之外 seen.add ⇒ 永久拉黑）",
+       "失败机制" not in loop15.trace.seen and "失败机制" not in loop15.trace.blocked(),
+       f"counts={loop15.trace.fail_counts}")
+    ok("T15 失败进账本（签名 + 次数 + 时间）",
+       loop15.trace.fail_counts.get("失败机制") == 1 and len(loop15.trace.failures) == 1
+       and loop15.trace.failures[0]["sig"].startswith("NameError")
+       and bool(loop15.trace.failures[0]["ts"]), str(loop15.trace.failures[:1])[:110])
+    loop15._code_and_run(hyp15, [t15])
+    ok("T15 连续 RETRY_BUDGET 次失败才拉黑", "失败机制" in loop15.trace.blocked()
+       and loop15.trace.fail_counts.get("失败机制") == RL.RETRY_BUDGET,
+       f"budget={RL.RETRY_BUDGET} counts={loop15.trace.fail_counts}")
+    loop15.run = lambda h, t, code, i, path: RL.Experiment(
+        hypothesis=h, tasks=[t], code=code, path=str(path), ok=True, metric=0.1)
+    loop15._code_and_run(hyp15, [RL.Task(name="成功机制", mechanism="成功机制")])
+    ok("T15 成功一次就拉黑（同一机制不再重复挖）", "成功机制" in loop15.trace.seen, "")
+
+    # ---------------- T16 ★1 在线换皮闸：与 SOTA/库相关 ≥0.90 ⇒ 不算新发现
+    out16 = Path(tempfile.mkdtemp())
+    loop16 = RL.RdLoop(panel, out16, sel={}, llm=FakeLLM())
+    lib16 = fake_exp("库因子", 0.30)
+    lib16.scores = s
+    loop16.trace.library.append(lib16)
+    loop16.trace.sota, loop16.trace.sota_metric = lib16, 0.30
+    name16, corr16 = loop16._dup_check(s)
+    ok("T16 与因子库分数相同 ⇒ 判换皮（ρ≥CORR_DUP）",
+       name16 == "库因子" and corr16 is not None and corr16 >= RL.dedup.CORR_DUP,
+       f"{name16} ρ={corr16}")
+    name16b, corr16b = loop16._dup_check(RL.RdLoop._ranks(s * -1.0))
+    ok("T16 反向因子不算换皮", name16b == "", f"ρ={corr16b}")
+    dup16 = fake_exp("换皮机制", 0.99)
+    dup16.dup_of, dup16.dup_corr = name16, corr16
+    fb16 = loop16.feedback(RL.Hypothesis(hypothesis="d", mechanism="换皮机制"), [dup16])
+    ok("T16 换皮因子指标再高也不能刷新 SOTA", fb16.decision is False,
+       f"metric=0.99 sota=0.30 decision={fb16.decision}")
+    ok("T16 判词 prompt 点出换皮对象与相关系数",
+       "换皮" in loop16.llm.prompts[-1] and "ρ=" in loop16.llm.prompts[-1], "")
+
+    # ---------------- T17 ★2 断点续跑：state.json 每步落盘、load_state 恢复、SOTA 分数重算
+    out17 = Path(tempfile.mkdtemp())
+    loop17 = RL.RdLoop(None, out17, sel={}, llm=FakeLLM(hyp_seq=["续跑甲", "续跑乙"]), dry_run=True)
+    loop17.run_loops(2)
+    st17 = out17 / "state.json"
+    ok("T17 每步落 state.json（断点续跑的前提）", st17.is_file(), str(st17))
+    stj = json.loads(st17.read_text(encoding="utf-8"))
+    ok("T17 state 含版本/轮号/去重集合/失败账本/错误知识库",
+       stj.get("version") == 2 and stj.get("loop_no") == 2
+       and set(stj.get("seen") or []) == loop17.trace.seen
+       and "failures" in stj and (out17 / "err_kb.json").is_file(),
+       f"loop_no={stj.get('loop_no')} seen={len(stj.get('seen') or [])}")
+    loop17b = RL.RdLoop(None, out17, sel={}, llm=FakeLLM(hyp_seq=["续跑丙"]), dry_run=True)
+    ok("T17 load_state 恢复轮号/trace/seen",
+       loop17b.load_state() is True and loop17b.loop_no == 2
+       and len(loop17b.trace.hist) == 2 and loop17b.trace.seen == loop17.trace.seen, "")
+    loop17b.run_loops(1)
+    ok("T17 续跑 1 轮 ⇒ 轮号接着走（不是从 1 重来）", loop17b.loop_no == 3
+       and len((out17 / "rounds.jsonl").read_text(encoding="utf-8").splitlines()) == 3,
+       f"loop_no={loop17b.loop_no}")
+    orig_eval17 = NL.evaluate
+    try:
+        NL.evaluate = lambda *a, **k: {"ok": True, "metrics": {"超额(同池,dev)": 0.25},
+                                       "legs": {}, "gates": {"净年化>0": True}}
+        out17c = Path(tempfile.mkdtemp())
+        l17c = RL.RdLoop(panel, out17c, sel={}, llm=FakeLLM(hyp_seq=["有面板续跑"]),
+                         tasks_per_round=1)
+        l17c.run_loops(1)
+        l17d = RL.RdLoop(panel, out17c, sel={}, llm=FakeLLM(hyp_seq=["下一轮"]), tasks_per_round=1)
+        ok("T17b 续跑后 SOTA 还在", l17d.load_state() and l17d.trace.sota is not None, "")
+        ok("T17b 续跑后 SOTA 分数用 probe_exec 重算（dedup/组合/OOS 才不换口径）",
+           l17d.trace.sota is not None and l17d.trace.sota.scores is not None
+           and len(l17d.trace.sota.scores) > 0, "")
+        ok("T17b 续跑后 SOTA 指标不变",
+           l17d.trace.sota_metric is not None and abs(float(l17d.trace.sota_metric) - 0.25) < 1e-12,
+           str(l17d.trace.sota_metric))
+    finally:
+        NL.evaluate = orig_eval17
+
+    # ---------------- T18 ★3 错误知识库：失败 ⇒ 下一次代码 prompt 带「以前踩过的坑」
+    orig_probe18 = NL.probe_exec
+    try:
+        NL.probe_exec = lambda path, pnl: (None, "NameError: name 'np' is not defined")
+        out18 = Path(tempfile.mkdtemp())
+        loop18 = RL.RdLoop(panel, out18, sel={}, llm=FakeLLM(hyp_seq=["坏机制"]),
+                           tasks_per_round=1)
+        loop18.run_loops(1)
+        ok("T18 失败写进错误知识库（带修法提示）",
+           bool(loop18.trace.err_kb)
+           and any((v or {}).get("hint") for v in loop18.trace.err_kb.values()),
+           str(list(loop18.trace.err_kb.keys()))[:90])
+        loop18.plan(RL.Hypothesis(hypothesis="h", mechanism="下一个"))
+        p18 = loop18.llm.prompts[-1]
+        ok("T18 下一次 prompt 带「以前踩过的坑」且含错误签名",
+           "以前踩过的坑" in p18 and "NameError" in p18, "")
+    finally:
+        NL.probe_exec = orig_probe18
+
+    # ---------------- T19 计量：summary 自述拉黑口径、每轮记录带换皮/失败数
+    out19 = Path(tempfile.mkdtemp())
+    loop19 = RL.RdLoop(None, out19, sel={}, llm=FakeLLM(hyp_seq=["账本机制"]), dry_run=True,
+                       tasks_per_round=2)
+    sum19 = loop19.run_loops(1)
+    rec19 = [json.loads(x) for x in (out19 / "rounds.jsonl").read_text(encoding="utf-8").splitlines()][0]
+    ok("T19 summary 自述拉黑口径（retry_budget/n_seen/n_failures/n_err_kb/concurrency）",
+       {"retry_budget", "n_seen", "n_failures", "n_err_kb", "concurrency"} <= set(sum19),
+       str(sorted(set(sum19)))[:140])
+    ok("T19 每轮记录带换皮列与失败数",
+       {"n_dup", "n_failed"} <= set(rec19) and all("dup_of" in f for f in rec19["factors"]), "")
+
+    # ---------------- T20 ★5 并发只并发"写代码"，产出仍是 3 个
+    out20 = Path(tempfile.mkdtemp())
+    loop20 = RL.RdLoop(None, out20, sel={}, llm=FakeLLM(hyp_seq=["并发机制"]),
+                       dry_run=True, tasks_per_round=3, concurrency=2)
+    sum20 = loop20.run_loops(1)
+    ok("T20 --concurrency=2 仍写 3 个因子（评价始终串行）",
+       len(list(out20.glob("factor_r1_h*.py"))) == 3 and sum20.get("concurrency") == 2,
+       f"files={len(list(out20.glob('factor_r1_h*.py')))}")
+
+    # ---------------- T21 429/超时退避；不可重试的错误必须直接抛（不许吞）
+    class FlakyLLM:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def __call__(self, messages, *, max_tokens):
+            self.n += 1
+            if self.n == 1:
+                raise RuntimeError("HTTP 429 rate limit exceeded")
+            return '{"ok": 1}'
+
+    fl = FlakyLLM()
+    loop21 = RL.RdLoop(None, Path(tempfile.mkdtemp()), sel={}, llm=fl, dry_run=True)
+    txt21, _dt21 = loop21._ask("hi", max_tokens=16)
+    ok("T21 429 ⇒ 退避重试一次后成功", fl.n == 2 and txt21 == '{"ok": 1}'
+       and loop21.cost["retries"] == 1,
+       f"n={fl.n} retries={loop21.cost['retries']}")
+
+    class BoomLLM:
+        def __call__(self, messages, *, max_tokens):
+            raise ValueError("bad schema")
+
+    loop21b = RL.RdLoop(None, Path(tempfile.mkdtemp()), sel={}, llm=BoomLLM(), dry_run=True)
+    try:
+        loop21b._ask("hi", max_tokens=16)
+        ok("T21 不可重试错误直接抛（不吞、不计重试）", False, "没有抛")
+    except ValueError as e:
+        ok("T21 不可重试错误直接抛（不吞、不计重试）",
+           "bad schema" in str(e) and loop21b.cost["retries"] == 0, str(e))
 
     print(f"\n=== PASS={PASS} FAIL={FAIL} ===")
     return 0 if FAIL == 0 else 1

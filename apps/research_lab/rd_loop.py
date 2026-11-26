@@ -34,6 +34,23 @@ r"""RD-Agent 骨架复刻（2026-11-26 老板令）—— 研究工场**迭代�
 不是一个假设就一个因子；旧的 `narrow_loop` 反而是「每轮 3 个假设各一个因子」—— 两个都不该混。
 现在 `rd_loop` 走原版口径：1 假设 + `TASKS_PER_ROUND` 个因子。
 
+## 2026-11-26 第二轮升级（老板 m03360「把基于 rdagent 的升级完成」）
+
+对照队友的 `RD-Agent对比_20261126.md`，补了原版有、我们没有的五处（每条都有能变红的回归）：
+
+1. **★4 失败原因账本**：`seen` 只在**成功**时拉黑；失败只计数（`Trace.fail_counts`），
+   连续 `RETRY_BUDGET` 次才拉黑，且失败签名进 `Trace.failures` 并喂给 `propose()/plan()`
+   （旧实现一次实现 bug 就永久拉黑、理由为空、改名可绕闸）。
+2. **★1 在线换皮闸**：每轮评价后与 `SOTA` / 因子库做 `dedup.cross_section_corr`（阈值 0.90），
+   ≥阈值 ⇒ `Experiment.dup_of/dup_corr` 标注、**不进 SOTA 候选**（原版 `factor_runner.py` 每轮跑）。
+3. **★2 断点续跑**：每步写 `state.json`（原子替换），`--resume <run_dir>` 从断点续跑；
+   `Trace`/SOTA/库/stall/seen/失败账本/错误知识库全部落盘。
+4. **★3 错误知识库**：`err_kb.json` 存「错误签名 → 一句修法」，`code()` 的 prompt 里回灌最近几条
+   （原版 `core/knowledge_management.py` 的 `err_sig → 根因 → 修法` 跨轮复用）。
+5. **★5 并发 + 429 退避**：`--concurrency N` 并发写代码（默认 1 = 关闭），`_ask()` 对
+   429/timeout/5xx 做 2 次指数退避；文件名加机制 slug（`factor_r{n}_h{i}_{slug}.py`），
+   同 `--out-dir` 重跑不再互覆盖。
+
 ## 与本项目的兼容层（一个都没动）
 
 - 面板：`_panel_4h_92\daily_pv.parquet`（92 只、逐日宇宙过滤，见 docs §25/§26）；
@@ -54,6 +71,7 @@ import argparse
 import json
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -79,6 +97,7 @@ freq_adapt.apply_env(PANEL)
 
 import eval_core  # noqa: E402
 import model_picker  # noqa: E402
+import dedup  # noqa: E402
 import narrow_loop as NL  # noqa: E402
 
 #: 与旧栈 `QLIB_FACTOR_EVOLVING_N=2` 对齐：最近 N 轮在 trace 里给全文，更早只给一行摘要。
@@ -100,7 +119,51 @@ CODE_TRIES = 3
 #: 所以 3 是这个项目的惯用值，也是老板 2026-11-25「每次三种假设」的落地口径。
 TASKS_PER_ROUND = 3
 
+#: 同名机制连续失败几次后才真正拉黑（★4，2026-11-26 加）。
+#: 旧实现把 `seen.add()` 放在 `if not exp.ok` **之外** ⇒ 一次实现 bug 就把机制永久拉黑、
+#: 失败理由为空（模型看不到为什么）、改个名字就能绕闸。现在：失败只计数、不拉黑；
+#: 连续 `RETRY_BUDGET` 次失败才拉黑，且每条失败都带"错误签名"进账本喂给下一轮。
+RETRY_BUDGET = 2
+
+#: 错误签名知识库最多保留多少条（★3）
+ERR_KB_MAX = 12
+
 NAME_RE = re.compile(r"[^\w\u4e00-\u9fa5]+")
+_NUM_RE = re.compile(r"\d+")
+_HEX_RE = re.compile(r"0x[0-9a-fA-F]+")
+_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s'\"]+|/[^\s'\"]+")
+_RETRYABLE = ("429", "rate limit", "ratelimit", "too many requests", "timeout",
+              "timed out", "temporarily", "overloaded", "503", "502")
+
+
+def _err_sig(err: str) -> str:
+    """把报错压成"签名"（去掉行号 / 路径 / 数字）—— 错误知识库的键。"""
+    s = _PATH_RE.sub("<path>", str(err or ""))
+    s = _HEX_RE.sub("<hex>", s)
+    s = _NUM_RE.sub("N", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:160]
+
+
+def _err_hint(sig: str) -> str:
+    """把签名翻成一句"下次怎么避免"。认不出来就老实说认不出来。"""
+    low = sig.lower()
+    table = (
+        ("nameerror", "用到了没定义的变量/函数：先赋值再引用；`np`/`pd` 已注入，别自己 import。"),
+        ("importerror", "受限命名空间不许 import：直接用注入的 `np`/`pd`。"),
+        ("modulenotfound", "受限命名空间不许 import：直接用注入的 `np`/`pd`。"),
+        ("keyerror", "列名写错或字段不存在：只用 `# 面板字段` 里列出的字段（带 `$` 前缀）。"),
+        ("syntaxerror", "语法错：检查括号 / 缩进 / 中文标点。"),
+        ("indexerror", "下标越界：rolling/shift 之后要 dropna 或 fillna。"),
+        ("valueerror", "取值非法：常见是 `dropna` 参数、rolling 窗口为 0、或空表。"),
+        ("typeerror", "类型不匹配：Series/DataFrame 混用，先 `unstack('instrument')` 再算。"),
+        ("attributeerror", "对象没这个属性：确认拿到的是 Series 还是 DataFrame。"),
+        ("nan", "输出全是 NaN：检查窗口长度与 `min_periods`，以及 `$` 字段是否真的存在。"),
+    )
+    for k, v in table:
+        if k in low:
+            return v
+    return "（没认出这类错误，按报错原文改）"
 
 
 # ------------------------------------------------------------------ 数据结构
@@ -149,6 +212,9 @@ class Experiment:
     # 这样 `trace.hist` 仍是 (假设, 实验, 判词) 三元组，不改既有渲染/回归契约。
     group: list["Experiment"] = field(default_factory=list)
     task_idx: int = 1
+    # ★1 在线换皮闸（2026-11-26）：与 SOTA / 因子库的横截面相关 ≥ `dedup.CORR_DUP` 时标注
+    dup_of: str = ""                      # 与谁换皮（机制名）；空 = 不是换皮
+    dup_corr: float | None = None         # 最高的那个相关系数
 
 
 @dataclass
@@ -192,7 +258,7 @@ def _exp_text(e: Experiment, *, with_code: bool = False, code_limit: int = 2500)
 
 
 class Trace:
-    """RD-Agent 的 `Trace`：全量历史 + SOTA + 因子库。"""
+    """RD-Agent 的 `Trace`：全量历史 + SOTA + 因子库（+ 失败账本 / 错误知识库）。"""
 
     def __init__(self) -> None:
         self.hist: list[tuple[Hypothesis, Experiment, Feedback]] = []
@@ -201,7 +267,46 @@ class Trace:
         self.library: list[Experiment] = []
         self.stall = 0
         # 跨轮去重的键集合（机制短名；RD-Agent 也按 factor_name 去重）
+        # 2026-11-26 改：**只在实验成功时**才进来（★4）
         self.seen: set[str] = set()
+        # ★4：失败账本 —— 失败只计数不拉黑，`RETRY_BUDGET` 次才拉黑
+        self.failures: list[dict] = []
+        self.fail_counts: dict[str, int] = {}
+        # ★3：错误签名知识库 {signature: {"hint": str, "count": int, "example": str}}
+        self.err_kb: dict[str, dict] = {}
+
+    # -- ★4 拉黑判定 ---------------------------------------------------
+    def blocked(self) -> set[str]:
+        """真正不许再出现的机制名 = 成功过的 ∪ 连续失败达标的。"""
+        return set(self.seen) | {k for k, n in self.fail_counts.items() if n >= RETRY_BUDGET}
+
+    def record_failure(self, key: str, error: str) -> str:
+        """记一条失败（含错误签名 + 修法提示），返回签名。"""
+        sig = _err_sig(error)
+        n = self.fail_counts.get(key, 0) + 1
+        self.fail_counts[key] = n
+        self.failures.append({"mechanism": key, "sig": sig, "n": n,
+                              "err": str(error or "")[:400], "ts": time.strftime("%F %T")})
+        row = self.err_kb.setdefault(sig, {"hint": _err_hint(sig), "count": 0, "example": ""})
+        row["count"] = int(row.get("count") or 0) + 1
+        if not row.get("example"):
+            row["example"] = str(error or "")[:400]
+        while len(self.err_kb) > ERR_KB_MAX:      # 只留最近的（dict 有序）
+            self.err_kb.pop(next(iter(self.err_kb)))
+        return sig
+
+    def fail_text(self, n: int = 5) -> str:
+        if not self.failures:
+            return "（还没有失败记录）"
+        rows = self.failures[-n:]
+        return "\n".join(f"- {r['mechanism']}（第 {r['n']} 次失败）：{r['sig']}" for r in rows)
+
+    def kb_text(self, n: int = 4) -> str:
+        if not self.err_kb:
+            return "（还没有踩过的坑）"
+        rows = sorted(self.err_kb.items(), key=lambda kv: -int((kv[1] or {}).get("count") or 0))[:n]
+        return "\n".join(f"- `{sig[:90]}` ⇒ {int((v or {}).get('count') or 0)} 次；{(v or {}).get('hint', '')}"
+                         for sig, v in rows)
 
     # -- 渲染（对应 prompts.yaml 的 hypothesis_and_feedback / last_ / sota_）
     def render_all(self, evolving_n: int = EVOLVING_N) -> str:
@@ -331,7 +436,8 @@ class RdLoop:
     def __init__(self, panel: pd.DataFrame | None, out: Path, *, sel: dict,
                  side: str = "long", long_s=None, seed_text: str = "",
                  llm=None, evolving_n: int = EVOLVING_N, dry_run: bool = False,
-                 side_label: str = "", tasks_per_round: int = TASKS_PER_ROUND) -> None:
+                 side_label: str = "", tasks_per_round: int = TASKS_PER_ROUND,
+                 concurrency: int = 1) -> None:
         self.panel = panel
         self.out = Path(out)
         self.sel = sel
@@ -343,9 +449,13 @@ class RdLoop:
         self.dry_run = dry_run
         self.side_label = side_label
         self.tasks_per_round = max(1, int(tasks_per_round))
+        self.concurrency = max(1, int(concurrency))
         self.trace = Trace()
         self.loop_no = 0
-        self.cost = {"calls": 0, "elapsed": 0.0}
+        # retries = 429/超时退避次数（★5）
+        self.cost = {"calls": 0, "elapsed": 0.0, "retries": 0}
+        # 并发写代码时保护 cost / 错误知识库（★5）
+        self._lock = threading.Lock()
         self.out.mkdir(parents=True, exist_ok=True)
 
     # -- LLM ---------------------------------------------------------
@@ -354,11 +464,28 @@ class RdLoop:
         return r.get("text") or ""
 
     def _ask(self, prompt: str, *, max_tokens: int) -> tuple[str, float]:
+        """一次 LLM 调用；429 / 超时 / 5xx 做两次指数退避（★5，原版 loop 自带重试）。"""
         t0 = time.time()
-        txt = self.llm([{"role": "user", "content": prompt}], max_tokens=max_tokens)
+        last: Exception | None = None
+        txt = None
+        for attempt in range(3):
+            try:
+                txt = self.llm([{"role": "user", "content": prompt}], max_tokens=max_tokens)
+                break
+            except Exception as e:  # noqa: BLE001 - 只有"可重试"的才退避，其余原样抛
+                last = e
+                msg = f"{type(e).__name__}: {e}".lower()
+                if attempt >= 2 or not any(k in msg for k in _RETRYABLE):
+                    raise
+                with self._lock:
+                    self.cost["retries"] += 1
+                time.sleep(2 ** attempt)
+        if txt is None:                        # pragma: no cover - 上面要么 break 要么 raise
+            raise last or RuntimeError("LLM 调用失败")
         dt = time.time() - t0
-        self.cost["calls"] += 1
-        self.cost["elapsed"] += dt
+        with self._lock:
+            self.cost["calls"] += 1
+            self.cost["elapsed"] += dt
         return txt, dt
 
     # -- ① propose ---------------------------------------------------
@@ -412,13 +539,17 @@ class RdLoop:
           —— 老板 2026-11-26 问的就是这件事（"rdagent 是 3 个吧"）。
         去重：与 `trace` 里出现过的机制名（`Task.key()`）比，同轮内也去重；全被去重掉就 fail-closed。
         """
-        seen = set(self.trace.seen)
+        seen = set(self.trace.blocked())
+        retry_left = max(RETRY_BUDGET - 1, 0)
         parts = [f"# 任务\n把下面这条**假设**拆成 {self.tasks_per_round} 个**互相独立**的因子实现"
                  f"（每个因子一个文件、各自算分；不是同一公式换参数）。\n",
                  f"# 假设\n{_hyp_text(hyp)}\n",
                  f"# 面板字段\n{NL.FIELDS}\n",
                  f"# 已经试过的机制（名字不要再撞）\n"
-                 + ("、".join(sorted(seen)) if seen else "（还没有）") + "\n"]
+                 + ("、".join(sorted(seen)) if seen else "（还没有）") + "\n",
+                 f"# 失败记录（跑不起来 / 被闸挡掉的；同名机制还能重试 {retry_left} 次）\n"
+                 f"{self.trace.fail_text()}\n",
+                 f"# 以前踩过的坑（同类错误别再犯）\n{self.trace.kb_text()}\n"]
         if self.seed_text:
             parts.append(f"# 方向参考（种子，不是必须照做）\n{self.seed_text[:1500]}\n")
         parts.append(f"# 输出\n{PLAN_SCHEMA.replace('{n}', str(self.tasks_per_round))}")
@@ -459,7 +590,10 @@ class RdLoop:
             if src is not None and src.code:
                 parent_code = (f"# 父本代码（{hyp.parent}；`mutation` 只改这一处，其余不要动）\n"
                                f"```python\n{src.code[:4000]}\n```\n")
-        name = f"factor_r{self.loop_no}_h{idx}.py"
+        # 文件名带机制 slug（★5）：同 `--out-dir` 重跑时不同机制不再互覆盖
+        # （队友对拍挑出的缺陷：旧名只有 轮号+序号，第二次跑会把第一次的因子文件覆盖掉）
+        slug = re.sub(r"[^A-Za-z0-9]+", "", task.name or "")[:24].lower() or f"f{idx}"
+        name = f"factor_r{self.loop_no}_h{idx}_{slug}.py"
         path = self.out / name
         err_hist = []
         for attempt in range(1, CODE_TRIES + 1):
@@ -471,6 +605,8 @@ class RdLoop:
                      f"# 面板字段\n{NL.FIELDS}\n"]
             if parent_code:
                 parts.append(parent_code)
+            if self.trace.err_kb:                       # ★3：跨轮错误知识库
+                parts.append(f"# 以前踩过的坑（同类错误别再犯）\n{self.trace.kb_text()}\n")
             if err_hist:
                 parts.append("# 上一次的错误（原样给你，改掉它）\n" + "\n".join(err_hist[-2:]) + "\n")
             parts.append(f"# 代码契约\n{contract}")
@@ -490,6 +626,35 @@ class RdLoop:
         return "", "\n".join(err_hist[-3:]), path
 
     # -- ④ run（评价 + 组合口径）-------------------------------------
+    def _dup_check(self, s: pd.Series) -> tuple[str, float | None]:
+        """与 SOTA / 因子库比横截面相关（`dedup.cross_section_corr` = 逐 bar rank 相关的均值）。
+
+        为什么要在**循环里**做：原版 `factor_runner.py:46-61` 每轮都跑去重；我们过去只在
+        终验 `native_verify` 里跑 ⇒ 换皮因子照样刷新 SOTA、进因子库（`RD-Agent对比` ★1）。
+        阈值 `dedup.CORR_DUP = 0.90`（马甲的正确刻度是横截面，不是时序池化）。
+        """
+        refs: list[tuple[str, pd.Series]] = []
+        if self.trace.sota is not None and self.trace.sota.scores is not None:
+            refs.append((self.trace.sota.hypothesis.mechanism or "SOTA", self.trace.sota.scores))
+        for e in self.trace.library:
+            if e.scores is not None:
+                refs.append((e.hypothesis.mechanism or (e.tasks[0].name if e.tasks else "库因子"),
+                             e.scores))
+        best_r: float | None = None
+        best_name = ""
+        for name, ref in refs:
+            try:
+                r = dedup.cross_section_corr(s, ref)
+            except Exception:  # noqa: BLE001 - 相关算不出来不许打断评价
+                continue
+            if r is None or (isinstance(r, float) and np.isnan(r)):
+                continue
+            if best_r is None or float(r) > best_r:
+                best_r, best_name = float(r), name
+        if best_r is not None and best_r >= dedup.CORR_DUP:
+            return best_name, round(best_r, 4)
+        return "", (round(best_r, 4) if best_r is not None else None)
+
     def _composite_scores(self, s: pd.Series) -> pd.Series | None:
         libs = [e.scores for e in self.trace.library if e.scores is not None]
         if not libs:
@@ -537,6 +702,8 @@ class RdLoop:
         exp.gates = ev.get("gates") or {}
         m = exp.metrics.get(metric_key)
         exp.metric = float(m) if isinstance(m, (int, float)) else None
+        # ★1 在线换皮闸：与 SOTA / 因子库横截面相关 ≥ 阈值 ⇒ 标注（不进 SOTA 候选）
+        exp.dup_of, exp.dup_corr = self._dup_check(s)
         # RD-Agent 的组合口径：新因子与因子库等权合成后再比（只对纯多有意义）
         comp_s = self._composite_scores(s) if self.side == "long" else None
         if comp_s is not None:
@@ -552,13 +719,16 @@ class RdLoop:
     def feedback(self, hyp: Hypothesis, exps: list[Experiment]) -> Feedback:
         sota_m = self.trace.sota_metric
         ok_exps = [e for e in exps if e.ok and e.metric is not None]
+        # ★1：换皮的因子不许刷新 SOTA —— 它只是"SOTA 的又一次测量"，不是新发现
+        cands = [e for e in ok_exps if not e.dup_of]
+        dups = [e for e in ok_exps if e.dup_of]
         decision = False
-        if ok_exps:
-            best = max([e.metric for e in ok_exps]
-                       + [e.composite["excess_ann"] for e in ok_exps
+        if cands:
+            best = max([e.metric for e in cands]
+                       + [e.composite["excess_ann"] for e in cands
                           if e.composite and e.composite.get("excess_ann") is not None])
             decision = bool(sota_m is None or best > sota_m + 1e-12)
-            for e in ok_exps:                     # 单因子排序指标与合成读数取最大，作为该条的"指标"
+            for e in cands:                       # 单因子排序指标与合成读数取最大，作为该条的"指标"
                 e.metric = float(max([e.metric] + ([e.composite["excess_ann"]]
                                                    if e.composite and e.composite.get("excess_ann") is not None
                                                    else [])))
@@ -569,10 +739,12 @@ class RdLoop:
             fb.hypothesis_evaluation = "假设没有被检验（代码没跑起来），不算推翻也不算支持。"
             fb.reason = "先把编译/运行跑通再谈经济逻辑。"
             return fb
-        best_exp = max(ok_exps, key=lambda e: e.metric)
-        table = ("| 因子 | 机制 | 排序指标 | 换手/天 | ok |\n|:--|:--|--:|--:|:--|\n"
+        best_exp = max(cands or ok_exps, key=lambda e: e.metric)
+        table = ("| 因子 | 机制 | 排序指标 | 换手/天 | ok | 换皮 |\n|:--|:--|--:|--:|:--|:--|\n"
                  + "\n".join(f"| {e.tasks[0].name} | {e.tasks[0].mechanism} | {_num(e.metric)} | "
-                             f"{_num((e.metrics or {}).get('换手/天'))} | {e.ok} |" for e in exps)
+                             f"{_num((e.metrics or {}).get('换手/天'))} | {e.ok} | "
+                             f"{(e.dup_of + ' ρ=' + f'{e.dup_corr:.3f}') if e.dup_of else '—'} |"
+                             for e in exps)
                  + f"\n| **SOTA（历史）** | {self.trace.sota.hypothesis.mechanism if self.trace.sota else '—'} "
                    f"| {_num(sota_m)} | — | — |")
         gates = json.dumps(best_exp.gates or {}, ensure_ascii=False)
@@ -584,7 +756,8 @@ class RdLoop:
             "# 判读要求\n"
             "- 先看排序指标：多空/空头腿看「空头腿增量」，纯多看「同池超额」；净年化会被 beta 骗。\n"
             "- 换手 >0.5/天 = 成本撑不住，要在判词里点名；<0.05/天 = 退化成买入持有。\n"
-            "- 「Replace Best Result」：**任何小改进都算 yes**（RD-Agent 口径），但要引用数字。\n",
+            "- 「Replace Best Result」：**任何小改进都算 yes**（RD-Agent 口径），但要引用数字。\n"
+            "- 「换皮」列非空 = 与 SOTA/因子库横截面相关 ≥0.90 ⇒ 它**不算新发现**、不能刷新 SOTA。\n",
             f"# 输出\n{FB_SCHEMA_5}"])
         try:
             txt, _ = self._ask(prompt, max_tokens=6000)
@@ -623,14 +796,7 @@ class RdLoop:
         dropped = getattr(self, "_last_dropped", [])
         if dropped:
             rec["tasks_dropped"] = dropped
-        exps: list[Experiment] = []
-        for i, t in enumerate(tasks, 1):
-            code, err, path = self.code(hyp, t, i)
-            exp = self.run(hyp, t, code, i, path)
-            if not exp.ok and err:
-                exp.err = err
-            exps.append(exp)
-            self.trace.seen.add(t.key())
+        exps = self._code_and_run(hyp, tasks)
         fb = self.feedback(hyp, exps)
         ok_exps = [e for e in exps if e.ok and e.metric is not None]
         best = max(ok_exps, key=lambda e: e.metric) if ok_exps else exps[0]
@@ -649,7 +815,10 @@ class RdLoop:
                     "factors": [{"factor": e.tasks[0].name, "mechanism": e.tasks[0].mechanism,
                                  "ok": e.ok, "err": e.err[:200], "metric": e.metric,
                                  "metrics": e.metrics, "gates": e.gates,
-                                 "composite": e.composite, "path": e.path} for e in exps],
+                                 "dup_of": e.dup_of, "dup_corr": e.dup_corr,
+                                 "path": e.path} for e in exps],
+                    "n_dup": sum(1 for e in exps if e.dup_of),
+                    "n_failed": sum(1 for e in exps if not e.ok),
                     "metrics": best.metrics, "metric": best.metric,
                     "composite": best.composite, "gates": best.gates,
                     "decision": fb.decision, "stall": self.trace.stall,
@@ -658,12 +827,149 @@ class RdLoop:
                                  "new_hypothesis": fb.new_hypothesis,
                                  "reason": fb.reason, "mode": fb.mode}})
         self._append(rec)
+        self.save_state()          # ★2 每步落盘（断点续跑）
         return rec
+
+    # -- ③+④ 一轮内把 N 个因子写出来并评价（★5 并发只并发"写代码"）------
+    def _code_and_run(self, hyp: Hypothesis, tasks: list[Task]) -> list[Experiment]:
+        """逐因子 code+run；`concurrency>1` 时并发调模型，评价仍串行（共用同一 panel）。"""
+
+        def one(i: int, t: Task) -> Experiment:
+            code, err, path = self.code(hyp, t, i)
+            exp = self.run(hyp, t, code, i, path)
+            if not exp.ok and err:
+                exp.err = err
+            return exp
+
+        if self.concurrency > 1 and len(tasks) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(self.concurrency, len(tasks))) as pool:
+                exps = list(pool.map(lambda it: one(it[0], it[1]), list(enumerate(tasks, 1))))
+        else:
+            exps = [one(i, t) for i, t in enumerate(tasks, 1)]
+        # ★4 失败原因账本：**成功才拉黑**；失败只计数 + 记签名，连续 RETRY_BUDGET 次才拉黑
+        for t, e in zip(tasks, exps):
+            if e.ok:
+                self.trace.seen.add(t.key())
+            else:
+                sig = self.trace.record_failure(t.key(), e.err or "评价失败（无错误文本）")
+                setattr(e, "err_sig", sig)
+        return exps
 
     def _append(self, rec: dict) -> None:
         p = self.out / "rounds.jsonl"
         with p.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    # -- ★2 断点续跑：每步把 Trace/SOTA/库/stall/失败账本/错误知识库写进 state.json ----
+    def save_state(self) -> Path:
+        """把可续跑的状态写成 `state.json`（原子替换；不含 numpy/pandas 对象）。
+
+        scores 不入盘（体积大且可重算）—— `load_state()` 会用 `probe_exec` 从 `path`
+        重新算出来，所以续跑后的 dedup / 组合 / OOS 与不中断时**同口径**。
+        """
+        def hyp_dict(h: Hypothesis) -> dict:
+            return {"hypothesis": h.hypothesis, "reason": h.reason, "mechanism": h.mechanism,
+                    "formula": h.formula, "parent": h.parent, "mutation": h.mutation, "side": h.side}
+
+        def exp_dict(e: Experiment) -> dict:
+            return {"hyp": hyp_dict(e.hypothesis),
+                    "tasks": [{"name": t.name, "description": t.description,
+                               "formulation": t.formulation, "variables": t.variables,
+                               "mechanism": t.mechanism} for t in e.tasks],
+                    "path": e.path, "ok": e.ok, "err": e.err, "metric": e.metric,
+                    "metrics": e.metrics, "legs": e.legs, "gates": e.gates,
+                    "composite": e.composite, "dup_of": e.dup_of, "dup_corr": e.dup_corr,
+                    "task_idx": e.task_idx}
+
+        keys = {id(e): i for i, (_h, e, _f) in enumerate(self.trace.hist)}
+        state = {"version": 2, "loop_no": self.loop_no, "side": self.side,
+                 "tasks_per_round": self.tasks_per_round, "cost": self.cost,
+                 "stall": self.trace.stall, "seen": sorted(self.trace.seen),
+                 "fail_counts": self.trace.fail_counts, "failures": self.trace.failures,
+                 "err_kb": self.trace.err_kb,
+                 "hist": [{"exp": exp_dict(e),
+                           "fb": {"observations": f.observations,
+                                  "hypothesis_evaluation": f.hypothesis_evaluation,
+                                  "new_hypothesis": f.new_hypothesis, "reason": f.reason,
+                                  "decision": f.decision, "mode": f.mode}}
+                          for (_h, e, f) in self.trace.hist],
+                 "sota_idx": keys.get(id(self.trace.sota)),
+                 "sota_metric": self.trace.sota_metric,
+                 "library_idx": [keys[id(e)] for e in self.trace.library if id(e) in keys]}
+        tmp = self.out / "state.json.tmp"
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+        target = self.out / "state.json"
+        target.unlink(missing_ok=True)
+        tmp.replace(target)
+        (self.out / "err_kb.json").write_text(
+            json.dumps(self.trace.err_kb, ensure_ascii=False, indent=1), encoding="utf-8")
+        return target
+
+    def load_state(self, path: Path | str | None = None) -> bool:
+        """从 `state.json` 恢复（`self.panel` 可用时重算 SOTA/因子库分数）。返回是否恢复成功。"""
+        p = Path(path) if path else (self.out / "state.json")
+        if p.is_dir():
+            p = p / "state.json"
+        if not p.is_file():
+            return False
+        st = json.loads(p.read_text(encoding="utf-8"))
+        self.loop_no = int(st.get("loop_no") or 0)
+        self.tasks_per_round = max(1, int(st.get("tasks_per_round") or self.tasks_per_round))
+        self.cost = dict(st.get("cost") or {"calls": 0, "elapsed": 0.0, "retries": 0})
+        tr = Trace()
+        tr.stall = int(st.get("stall") or 0)
+        tr.seen = set(st.get("seen") or [])
+        tr.fail_counts = dict(st.get("fail_counts") or {})
+        tr.failures = list(st.get("failures") or [])
+        tr.err_kb = dict(st.get("err_kb") or {})
+        exps: list[Experiment] = []
+        for row in st.get("hist") or []:
+            ed = row.get("exp") or {}
+            hd = ed.get("hyp") or {}
+            hyp = Hypothesis(hypothesis=str(hd.get("hypothesis") or ""),
+                             reason=str(hd.get("reason") or ""),
+                             mechanism=str(hd.get("mechanism") or ""),
+                             formula=str(hd.get("formula") or ""),
+                             parent=str(hd.get("parent") or "new"),
+                             mutation=str(hd.get("mutation") or ""),
+                             side=str(hd.get("side") or self.side))
+            tasks = [Task(name=str(t.get("name") or ""), description=str(t.get("description") or ""),
+                          formulation=str(t.get("formulation") or ""),
+                          variables=str(t.get("variables") or ""),
+                          mechanism=str(t.get("mechanism") or ""))
+                     for t in (ed.get("tasks") or [])]
+            exp = Experiment(hypothesis=hyp, tasks=tasks, code="", path=str(ed.get("path") or ""),
+                             ok=bool(ed.get("ok")), err=str(ed.get("err") or ""),
+                             metrics=dict(ed.get("metrics") or {}), legs=dict(ed.get("legs") or {}),
+                             gates=dict(ed.get("gates") or {}), metric=ed.get("metric"),
+                             composite=ed.get("composite"), dup_of=str(ed.get("dup_of") or ""),
+                             dup_corr=ed.get("dup_corr"), task_idx=int(ed.get("task_idx") or 1))
+            pp = Path(exp.path) if exp.path else None
+            exp.code = pp.read_text(encoding="utf-8") if pp is not None and pp.is_file() else ""
+            fd = row.get("fb") or {}
+            fb = Feedback(observations=str(fd.get("observations") or ""),
+                          hypothesis_evaluation=str(fd.get("hypothesis_evaluation") or ""),
+                          new_hypothesis=str(fd.get("new_hypothesis") or ""),
+                          reason=str(fd.get("reason") or ""), decision=bool(fd.get("decision")),
+                          mode=str(fd.get("mode") or "model"))
+            tr.hist.append((hyp, exp, fb))
+            exps.append(exp)
+        tr.sota_metric = st.get("sota_metric")
+        if self.panel is not None:                  # 分数重算：dedup / 组合 / OOS 才能接着跑
+            for exp in exps:
+                pp = Path(exp.path) if exp.path else None
+                if pp is not None and pp.is_file():
+                    s, _err = NL.probe_exec(pp, self.panel)
+                    if s is not None:
+                        exp.scores = s
+        idx = st.get("sota_idx")
+        if isinstance(idx, int) and 0 <= idx < len(exps):
+            tr.sota = exps[idx]
+        tr.library = [exps[i] for i in (st.get("library_idx") or [])
+                      if isinstance(i, int) and 0 <= i < len(exps)]
+        self.trace = tr
+        return True
 
     def oos(self) -> dict:
         """循环结束后只对 SOTA 跑一次 OOS（绝不进反馈）。"""
@@ -707,9 +1013,14 @@ class RdLoop:
                                 "qualified": bool(e.gates) and all(e.gates.values()),
                                 "path": e.path} for e in self.trace.library],
                    "n_sota_refresh": len(self.trace.library),
+                   # ★4/★3/★5：拉黑口径与失败/知识库规模必须写清（否则读不出"为什么这个机制不再出现"）
+                   "retry_budget": RETRY_BUDGET, "n_seen": len(self.trace.seen),
+                   "n_failures": len(self.trace.failures), "n_err_kb": len(self.trace.err_kb),
+                   "concurrency": self.concurrency,
                    "cost": self.cost, "oos": self.oos()}
         (self.out / "summary.json").write_text(
             json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.save_state()
         return summary
 
 
@@ -727,6 +1038,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--evolving-n", type=int, default=EVOLVING_N)
     ap.add_argument("--tasks-per-round", type=int, default=TASKS_PER_ROUND,
                     help=f"一轮出几个因子实现（RD-Agent 原版口径：1 个假设 → N 个 factor task；默认 {TASKS_PER_ROUND}）")
+    ap.add_argument("--concurrency", type=int, default=1,
+                    help="并发写代码的线程数（★5；默认 1=串行。评价始终串行）")
+    ap.add_argument("--resume", default="", help="★2 断点续跑：指向已有 run 目录（或 state.json）")
     ap.add_argument("--dry-run", action="store_true", help="只跑假设+代码，不评价")
     a = ap.parse_args(argv)
 
@@ -763,7 +1077,18 @@ def main(argv: list[str] | None = None) -> int:
           f"model={sel['model']} out={out} ===", flush=True)
     loop = RdLoop(panel, out, sel=sel, side=side, long_s=long_s, seed_text=seed_text,
                   evolving_n=a.evolving_n, dry_run=a.dry_run,
-                  tasks_per_round=a.tasks_per_round)
+                  tasks_per_round=a.tasks_per_round, concurrency=a.concurrency)
+    if a.resume:
+        rp = Path(a.resume)
+        if rp.is_dir():
+            loop.out = rp
+            loop.out.mkdir(parents=True, exist_ok=True)
+        if not loop.load_state(rp):
+            print(f"✗ --resume 找不到 state.json：{rp}")
+            return 2
+        _s = loop.trace.sota.hypothesis.mechanism if loop.trace.sota else "—"
+        print(f"=== 续跑：已恢复 {loop.loop_no} 轮、SOTA={_s}、"
+              f"失败账本 {len(loop.trace.failures)} 条 ===", flush=True)
     summary = loop.run_loops(a.rounds)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
