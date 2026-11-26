@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_carry_dwell_4h",
+    "status": "registered",
+    "date": "2026-11-26",
+    "code_sha256": "ad7ba9e95358b3256dae9a2ee36ccec8ec630c74d0030a129f45e2434a32ee09",
+    "note": "研究工场 RD 骨架 R10 SOTA 的正式注册版（老板 2026-11-26 令：注册成正式策略后放到一边，只作留档与对照）。⚠️ 收益主要来自资金费 carry 腿、不是价格预测 alpha：研究层三腿分解 OOS 价格腿扣成本 ≈ +0.9%/年、资金费腿 +58.83%/年；与已退役 `_retired/crypto_funding_carry_1h.py` 同族（横截面 ρ 0.8885，贴 0.90 换皮线）。禁止当作价格腿 alpha 的证据引用。登记时同日已按老板令启动『纯价格腿』新一轮挖掘，本策略只作对照基准。"
+  },
+  "logic": "资金费租 + 驻留闸的多空横截面：永续合约的资金费是多方付给空方的『持仓租金』，同一时刻不同标的的租金差可达年化数十个百分点，而租金有明显自相关（拥挤会延续若干根 bar）。策略做多『租金最便宜』的 5 只、做空『租金最贵』的 5 只，赚的是多空两端租金差 + 拥挤方的被动平仓；『驻留闸』（近 4 根 bar 反复进榜的标的额外加分）压低换手，避免在租金榜上来回抖动。风险点：租金是阶跃信号（每 4/8 小时结算才更新一次），价格腿本身没有 alpha，行情单边急涨时做空腿会被租金上涨与价格同时打击。",
+  "entry": [
+    "打分：`rent = funding_last`（最近一笔已结算费率，阶跃函数）⇒ `p12 = ewm(rent, alpha=2/(main_span+1)=2/13, min_periods=main_min_periods=12)`；可用标的数 < `min_valid_coins(3)` 的 bar 整根跳过",
+    "租金分位：`s_main = N+1 − rank_asc(p12)`（租金越便宜分越高）⇒ `q = pct_rank(s_main)`",
+    "驻留闸：`r = rank_desc(q)`；`i_l5 = r ≤ 5`、`i_l10 = r ≤ 10`、`i_s5 = r ≥ N−4`、`i_s10 = r ≥ N−9`；`gate4 = (ewm(i_l5) − ewm(i_s5)) + 0.5·(ewm(i_l10) − ewm(i_s10))`（`ewm` 的 `alpha = 2/(dwell_span+1) = 0.4`、`min_periods = dwell_min_periods = 4`）",
+    "最终分数：`score = q + dwell_weight(0.08)·gate4`；多头取分数最高 `top_n(5)` 只，空头取分数最低 `bottom_n(5)` 只；`weight_mode=tiered` ⇒ 每侧前 3 名各 30%、其余 70% 均分",
+    "滞回带：进前 `top_n(5)`、掉出前 `exit_rank(10)` 才卖（空头对称 `exit_rank_short(10)`）；多空不相交且多头优先",
+    "仓位：每侧 0.5 × `gross_target(0.95)`，逐 bar 贴目标权重（`target_portfolio + weight_rebalance`，死区 `rebalance_tol(0.001)`）；`leverage(1.0)` 只决定保证金占用、不放大敞口",
+    "资金费口径：`funding = live`（真实结算表）；引擎缺省是恒定 1bp/8h 的假设费率，会让本策略的收益腿消失"
+  ],
+  "exit": [
+    "排名出场：多头分数掉出前 `exit_rank(10)` ⇒ 该标的出榜，策略显式发 `signal=0, weight=0, reduce_only=true` 的平仓行",
+    "空头对称：分数升进前 `exit_rank_short(10)`（即租金变便宜）⇒ 平掉空头",
+    "多空翻转：同一标的同时出现在两侧时多头优先（空头被移出），由引擎按『先平后开』两步执行",
+    "无固定止损/止盈：出场只由排名滞回带驱动；风险由多空对冲（净敞口 ≈ 0）与 `gross_target` 控制",
+    "资金费结算：持仓期间按真实结算时刻逐笔计入（引擎 `funding_mode=real`）"
+  ],
+  "params": {
+    "top_n": {"type": "int", "default": 5, "desc": "多头腿持仓数（分数最高 N 只）；老板口径要求持仓数不再增（10 只是上限，多空各 5）"},
+    "bottom_n": {"type": "int", "default": 5, "desc": "空头腿持仓数（分数最低 N 只）；0 = 纯多路径"},
+    "exit_rank": {"type": "int", "default": 10, "desc": "多头滞回带：现有持仓只要仍在前 XR 名就不卖（必须 ≥ top_n）"},
+    "exit_rank_short": {"type": "int", "default": 10, "desc": "空头滞回带：现有空头只要仍在后 XRS 名就不平（必须 ≥ bottom_n）"},
+    "weight_mode": {"type": "str", "default": "tiered", "desc": "每侧权重分配：tiered = 前 3 名各 30%/其余 70% 均分（按排名分层）；equal = 等权"},
+    "min_names": {"type": "int", "default": 20, "desc": "横截面最少可用标的数；不足则该 bar 不产生决策（状态不变），避免小样本分位失真"},
+    "main_span": {"type": "int", "default": 12, "desc": "租金主信号的 EWM 跨度（bar 数）；12 根 4h ≈ 2 天"},
+    "main_min_periods": {"type": "int", "default": 12, "desc": "EWM 最少观测数；不足则 p12 为空（该标的当根不参与打分）"},
+    "dwell_span": {"type": "int", "default": 4, "desc": "驻留闸的 EWM 跨度（bar 数）；4 根 4h = 16h"},
+    "dwell_min_periods": {"type": "int", "default": 4, "desc": "驻留闸 EWM 最少观测数"},
+    "dwell_weight": {"type": "float", "default": 0.08, "desc": "驻留闸在最终分数里的权重（q 与 gate4 同量纲）"},
+    "min_valid_coins": {"type": "int", "default": 3, "desc": "每根 bar 至少多少只有 p12 才做横截面分位（否则跳过该 bar）"},
+    "rent_mode": {"type": "str", "default": "last", "desc": "租金口径：last = 最近一笔已结算费率（默认，最接近研究层逐 bar 口径）；avg4 = 4 天窗口和/笔数（对照，全窗只有 +19.18% 总收益）"},
+    "sizing_mode": {"type": "str", "default": "weight", "desc": "定仓口径；本策略只支持 weight（目标权重协议），其余值 signals() 直接报错"},
+    "target_portfolio": {"type": "bool", "default": true, "desc": "目标组合模式：每根 bar 把持仓贴到目标权重（引擎按先减后增执行）"},
+    "weight_rebalance": {"type": "bool", "default": true, "desc": "权重再平衡：允许对已有仓位下发同向加减（否则只开新仓、不调旧仓）"},
+    "rebalance_tol": {"type": "float", "default": 0.001, "desc": "再平衡死区（|Δ|/权益 小于该值不动）；0.001 = 千分之一权益，抑制微调单与拒单"},
+    "leverage": {"type": "float", "default": 1.0, "desc": "交易所杠杆（必须正整数，币安只收整数）；只决定保证金占用 = 名义/lev，不放大敞口；1.0 配 gross_target 留现金付手续费"},
+    "gross_target": {"type": "float", "default": 0.95, "desc": "总敞口目标（多空两侧合计）；0.95 留 5% 现金付手续费与再平衡滑点，避免『保证金不足』成片拒单"}
+  },
+  "data": [
+    "crypto.kline（4h；close 用于价格与排名，raw_* 撮合）",
+    "crypto.funding（真实结算表；`funding_last` = 最近一笔已结算费率、`funding_4d`/`funding_n` = 4 天窗口和/笔数，`funding=live`）"
+  ],
+  "risk": {
+    "book": "多空各 5 只、gross_target=0.95、逐仓、lever 1.0（单标的强平线 −100%）",
+    "max_positions_observed": 10,
+    "known_drag": "再平衡费用：全窗 48,288 笔成交 / 费用 99,134.77 ≈ 初始权益的 99%；换手驱动的成本是这条策略最大的可控损耗",
+    "funding_dependency": "收益主腿是资金费；若资金费结构反转（全市场长期负费率），做空腿的租金收入消失"
+  },
+  "monitor": {
+    "engine_backtest_full": {
+      "run": "报告/回测/crypto_carry_dwell_4h/20261126_191652_20220101-20261031_full",
+      "window": "20220101-20261031（4h 全窗，funding=live）",
+      "total_return": 1.4353,
+      "annualized_365": 0.2408,
+      "max_drawdown": -0.2988,
+      "sharpe": 0.6906,
+      "trades": 48288,
+      "rejects": 2923,
+      "fees": 99134.77,
+      "funding_paid": -309093.9,
+      "funding_annualized": -0.3818,
+      "realization": 0.7779,
+      "gross_mean": 0.9192,
+      "dev_2022_2024": {"total_return": 0.6466, "annualized": 0.1808, "max_drawdown": -0.2708},
+      "oos_2025_2026": {"total_return": 0.4575, "annualized": 0.2286, "max_drawdown": -0.2988}
+    },
+    "research_layer_reference": {
+      "note": "研究层 `_simulate_multi` 同口径（92 只 4h、进 5 出 10、tiered、10bp/边）",
+      "dev_2022_2024": {"net_ann": 0.6192, "mdd": -0.1972, "sharpe": 1.49},
+      "oos_2025_2026": {"net_ann": 0.6219, "mdd": -0.1972, "sharpe": 1.51},
+      "gap_reason": "研究层用逐 bar 的 `rent=(funding_sum/funding_n)·min(n,2)/2`；本文件用 `funding_last` 近似 ⇒ 非逐位复刻，且引擎逐 bar 贴目标的再平衡收费高于研究层假设"
+    }
+  },
+  "notes": "已知偏离：①研究层逐 bar 的 funding_sum/funding_n × activity 用 funding_last 近似（引擎无『当根 bar 结算之和』派生列；rent_mode=avg4 作对照）；②研究层成本 10bp/边且『权重漂移不收费』，引擎逐 bar 贴目标 + 死区 0.001 仍有再平衡收费；③预热 200 根但 funding 列需窗口前结算历史，脚本会警告『预热不足的列』，影响仅限开头几根。登记目的 = 留档与对照（老板 2026-11-26 令），不得作为价格腿 alpha 证据，也不再迭代。"
+}

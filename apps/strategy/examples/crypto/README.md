@@ -4,7 +4,7 @@
 > **`versions\` = 迭代版本**，`_retired\` = 退役（反面证据）。
 > 正式版必须带**机器可读声明** `<name>.spec.json`（逻辑 / 入场 / 出场 / 参数）。
 >
-> 当前规模：**11 家族 / 39 支**（正式 **26** · 迭代 **13**）+ `_retired\` 11 支。
+> 当前规模：**12 家族 / 40 支**（正式 **27** · 迭代 **13**）+ `_retired\` 11 支。
 > 口径正本：`.agents\docs\策略研发方法论.md` §9 + `apps\strategy\layout.py` 头部。
 
 ## 0. 目录约定（位置即身份 · 单一真相 = `apps\strategy\layout.py`）
@@ -134,6 +134,15 @@
 | `rev\versions\crypto_rev_sig_5m.py` | 🔬 研究变体 | 反转纯信号驱动版（无 manage） | 见 `报告_空头研究_20261007.md` | — |
 | `demo\versions\crypto_manage_demo.py` | 📖 框架示例 | manage 两遍路径 + 双向止损（活文档） | 3 个月 3 标的：converged=True / manage_rejects 0 | — |
 | `demo\versions\crypto_momentum.py` | 📖 框架示例 | 两域语义差异的活文档（加密目标方向协议） | — | — |
+
+### 3.8 `funding_carry\` —— 资金费 carry 多空（1 正式 · 2026-11-26 注册后**搁置**）
+
+| 文件 | 结论 | 一句话逻辑 | 关键实测（摘） | 声明 |
+|:--|:--|:--|:--|:--|
+| `crypto_carry_dwell_4h.py` | 🟡 注册留档（老板 2026-11-26 令「注册成正式策略然后放到一边」） | 做多资金费最便宜 5 只、做空最贵 5 只；租金 `rent=funding_last` → `ewm(span12)` → 反向分位 + 驻留闸（近 4 根反复进榜加分）；进 5 出 10、tiered、逐 bar 贴目标 | 4h 全窗（funding=live）：**+143.53%** / 年化 +24.08% / MDD −29.88% / 夏普 0.6906；dev +64.66%（年化 +18.08%）/ OOS +45.75%（年化 +22.86%）；费用 99,134.77、兑现率 0.7779、资金费净收 **−309,094**（funding_annualized −38.2%）⇒ **收益主腿是资金费，不是价格 alpha** | ✅ `crypto_carry_dwell_4h.spec.json` |
+
+> ⚠️ **不许当价格腿 alpha 用**：研究层三腿分解 OOS 价格腿扣成本 ≈ +0.9%/年、资金费腿 +58.83%/年；
+> 与 `_retired\crypto_funding_carry_1h.py` 同族（横截面 ρ 0.8885，贴 0.90 换皮线）。登记目的是留档与对照。
 
 ## 4. 三条全局硬结论（选策略前先读）
 
