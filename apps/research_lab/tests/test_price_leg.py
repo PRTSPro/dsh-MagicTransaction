@@ -182,6 +182,28 @@ def main() -> int:
     except ValueError:
         ck("T5c 非法 objective 必须报错", True)
 
+    # ---- T6 加权评分公式（老板 m03853「需要有一个评分公式」）---------------
+    good = {"price_net_ann": 0.20, "sharpe": 2.0, "payoff_price": 2.0, "win_rate_price": 0.70,
+            "mdd": -0.10, "turnover_per_day": 0.2, "funding_leg_ann": 0.50}
+    s1 = EC.score_of(good)
+    ck("T6 达标读数 ⇒ 评分接近满分（≥0.85）", s1["score"] is not None and s1["score"] >= 0.85,
+       f"{s1['score']}")
+    worse = dict(good, price_net_ann=0.05)
+    ck("T6b 纯价格腿年化下降 ⇒ 分数必须降低",
+       EC.score_of(worse)["score"] < s1["score"],
+       f"{EC.score_of(worse)['score']} < {s1['score']}")
+    ck("T6c 资金费腿不进公式（只改资金费 ⇒ 分数不动）",
+       abs(EC.score_of(dict(good, funding_leg_ann=-9.9))["score"] - s1["score"]) < 1e-12)
+    ck("T6d 任一硬闸不过 ⇒ 分数直接 0（不给部分分）",
+       EC.score_of(good, gates={"净年化>0": False})["score"] == 0.0)
+    ck("T6e 读数缺失 ⇒ score=None（不编数）",
+       EC.score_of({"price_net_ann": 0.1})["score"] is None)
+    ck("T6f 分项可追溯（收益/夏普/盈亏比/胜率/回撤/换手都在 parts 里）",
+       all(k in s1["parts"] for k in ("收益", "夏普", "盈亏比", "胜率", "回撤", "换手")))
+    ck("T6g 高换手要扣分（换手 1.0/天 ⇒ 换手项 0）",
+       EC.score_of(dict(good, turnover_per_day=1.0))["parts"]["换手"] == 0.0
+       and EC.score_of(dict(good, turnover_per_day=1.0))["score"] < s1["score"])
+
     print(f"\nPASS={PASS} FAIL={FAIL}")
     return 0 if FAIL == 0 else 1
 

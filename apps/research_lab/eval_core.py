@@ -575,6 +575,64 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
     }
 
 
+def score_of(sim: dict, *, target_ann: float = 0.20, mdd_budget: float = 0.25,
+             gates: dict | None = None) -> dict:
+    """把一条因子的读数压成**一个可排序的标量分**（2026-11-26 老板 m03853）。
+
+    ## 为什么需要
+
+    老板原话：「你这个因子有评分体系吗，我记得 rdagent 是会对因子进行评分的，需要有一个评分公式」。
+    在此之前我们只有「单一排序指标（超额 / `price_net_ann`）+ 一堆布尔闸 + 因子库秩均值合成」：
+      · 单一指标会把「盈亏比 2.0 但年化略低」和「年化略高但盈亏比 0.9」排成一个顺序；
+      · 闸只回答"过没过"，不回答"过得多好"，`stall` 与 SOTA 演进因此缺少梯度。
+    RD-Agent 原版也不是单标量：它取 8 维指标（IC/ICIR/RankIC/RankICIR/ARR/IR/MDD/Sharpe）
+    喂 **Linear Thompson bandit** 做探索（`rdagent/scenarios/qlib/proposal/bandit.py:36-49`），
+    SOTA 由 LLM 在反馈里写 `Decision`。我们这边没有 bandit 预算，改用一个**显式、可复算、
+    可回滚**的加权公式更合适（也便于报告里解释某个因子为什么排第一）。
+
+    ## 公式（满分为 1，所有分项先 clip 到 [-1, 1] 再加权）
+
+        base = 0.40·clip(price_net_ann / target_ann, -2, 1)      # 主项：纯价格腿年化
+             + 0.20·clip((sharpe - 0.5) / 1.5, -1, 1)            # 风险调整
+             + 0.10·clip((payoff_price - 1.0) / 1.0, -1, 1)      # 盈亏比（老板要 >1.5）
+             + 0.10·clip((win_rate_price - 0.5) / 0.2, -1, 1)    # 胜率（老板要 ≥60%）
+             + 0.12·clip((mdd_budget - |mdd|) / mdd_budget, -1, 1)  # 回撤预算内
+             + 0.08·clip(1.0 - turnover_per_day / 1.0, 0, 1)     # 换手越省越好（上限 1/天）
+
+    硬闸：`gates` 里**任何一条为 False** ⇒ 分数**直接 0**（fail-closed，不给"接近合格"的部分分）。
+    资金费腿**不进公式**（老板要求只对非资金费收益作要求），只在 `parts` 里报出来备查。
+
+    返回 `{"score": float|None, "parts": {...}, "blocked": [闸名…]}`；读数缺失 ⇒ score=None。
+    """
+    def _f(key: str):
+        v = sim.get(key)
+        return float(v) if isinstance(v, (int, float)) else None
+
+    pna, sh, po, wr = _f("price_net_ann"), _f("sharpe"), _f("payoff_price"), _f("win_rate_price")
+    mdd, to = _f("mdd"), _f("turnover_per_day")
+    parts: dict[str, float | None] = {
+        "price_net_ann": pna, "sharpe": sh, "payoff_price": po, "win_rate_price": wr,
+        "mdd": mdd, "turnover_per_day": to, "funding_leg_ann": _f("funding_leg_ann"),
+    }
+    blocked = [k for k, v in (gates or {}).items() if v is False]
+    if blocked:
+        return {"score": 0.0, "parts": parts, "blocked": blocked}
+    if None in (pna, sh, po, wr, mdd, to):
+        return {"score": None, "parts": parts, "blocked": []}
+
+    clip = lambda x, lo, hi: max(lo, min(hi, x))  # noqa: E731
+    terms = {
+        "收益": 0.40 * clip(pna / target_ann if target_ann else 0.0, -2.0, 1.0),
+        "夏普": 0.20 * clip((sh - 0.5) / 1.5, -1.0, 1.0),
+        "盈亏比": 0.10 * clip((po - 1.0) / 1.0, -1.0, 1.0),
+        "胜率": 0.10 * clip((wr - 0.5) / 0.2, -1.0, 1.0),
+        "回撤": 0.12 * clip((mdd_budget - abs(mdd)) / mdd_budget, -1.0, 1.0),
+        "换手": 0.08 * clip(1.0 - to / 1.0, 0.0, 1.0),
+    }
+    parts.update(terms)
+    return {"score": round(sum(terms.values()), 6), "parts": parts, "blocked": []}
+
+
 def _rt_stats(rts: list, open_n: int = 0) -> dict:
     """逐回合（round-trip）统计：胜率 / 盈亏比 / 均盈亏（2026-11-26 加）。
 

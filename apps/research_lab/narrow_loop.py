@@ -683,6 +683,8 @@ def evaluate(path: Path, panel: pd.DataFrame) -> dict:
         "毛年化(可交易,dev)": sim.get("gross_ann"),
         # —— 纯价格腿（2026-11-26 加）：剔除资金费后的净年化，老板新挖掘的**排序指标**
         "纯价格腿年化(dev)": sim.get("price_net_ann"),
+        # 2026-11-26 老板 m03853：显式加权评分（满 1；任一硬闸不过 ⇒ 0）
+        "评分(score)": eval_core.score_of(sim, gates=gates)["score"],
         "MDD(可交易,dev)": sim.get("mdd"),
         "夏普(可交易,dev)": sim.get("sharpe"),
         "换手/天": sim.get("turnover_per_day"),
@@ -799,6 +801,7 @@ def evaluate_ls(short_path: Path, panel: pd.DataFrame, *, long_s,
         "单年最大占比": indep.get("year_contrib_max"),
         # 纯价格腿 + 逐回合（2026-11-26 老板口径）
         "纯价格腿年化(dev)": indep.get("price_net_ann"),
+        "评分(score)": eval_core.score_of(indep, gates=gates)["score"],
         "纯价格腿增量(dev)": (
             (float(indep.get("price_net_ann")) - float(mirror.get("price_net_ann")))
             if isinstance(indep.get("price_net_ann"), float)

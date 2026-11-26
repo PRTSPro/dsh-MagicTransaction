@@ -470,7 +470,8 @@ class RdLoop:
                  side: str = "long", long_s=None, seed_text: str = "",
                  llm=None, evolving_n: int = EVOLVING_N, dry_run: bool = False,
                  side_label: str = "", tasks_per_round: int = TASKS_PER_ROUND,
-                 concurrency: int = 1, objective: str = "mix") -> None:
+                 concurrency: int = 1, objective: str = "mix",
+                 rank_score: bool = False) -> None:
         self.panel = panel
         self.out = Path(out)
         self.sel = sel
@@ -490,6 +491,8 @@ class RdLoop:
         self.objective = (objective or "mix").strip().lower()
         if self.objective not in ("mix", "price"):
             raise ValueError(f"objective 只能是 mix 或 price，得到 {objective!r}")
+        #: 是否用加权评分（`eval_core.score_of`）排序；缺省 False ⇒ 与老 run 逐位可比
+        self.rank_score = bool(rank_score)
         self.trace = Trace()
         self.loop_no = 0
         # retries = 429/超时退避次数（★5）
@@ -745,7 +748,15 @@ class RdLoop:
         exp.metrics = ev.get("metrics") or {}
         exp.legs = ev.get("legs") or {}
         exp.gates = ev.get("gates") or {}
-        m = exp.metrics.get(metric_key)
+        if self.rank_score:
+            # 老板 m03853「需要有一个评分公式」：显式加权分（硬闸不过 ⇒ 0）
+            sc = eval_core.score_of(exp.metrics, gates=exp.gates)
+            exp.score_parts = sc.get("parts") or {}
+            metric_key = "评分(score)"
+            m = sc.get("score")
+            exp.metric = float(m) if isinstance(m, (int, float)) else None
+        else:
+            m = exp.metrics.get(metric_key)
         exp.metric = float(m) if isinstance(m, (int, float)) else None
         # ★1 在线换皮闸：与 SOTA / 因子库横截面相关 ≥ 阈值 ⇒ 标注（不进 SOTA 候选）
         exp.dup_of, exp.dup_corr = self._dup_check(s)
@@ -1083,6 +1094,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--evolving-n", type=int, default=EVOLVING_N)
     ap.add_argument("--tasks-per-round", type=int, default=TASKS_PER_ROUND,
                     help=f"一轮出几个因子实现（RD-Agent 原版口径：1 个假设 → N 个 factor task；默认 {TASKS_PER_ROUND}）")
+    ap.add_argument("--rank-score", action="store_true",
+                    help="用 eval_core.score_of 的加权评分排序（缺省仍用单一排序指标）")
     ap.add_argument("--payoff-min", type=float, default=None,
                     help="盈亏比闸（逐回合、纯价格腿口径）；缺省沿用 narrow_loop.PAYOFF_MIN")
     ap.add_argument("--win-rate-min", type=float, default=None,
