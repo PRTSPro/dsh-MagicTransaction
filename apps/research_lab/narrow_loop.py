@@ -214,6 +214,15 @@ FB_SCHEMA = """回一个 JSON（不要别的话）：
  "next": "下一条假设该往哪走：换机制 / 换尺度 / 加条件 / 换维度（≤100字）",
  "avoid": "这个发现说明哪些方向别再试了"}"""
 
+#: 做法 B 专用：这里唯一的目标是「空头腿增量」，不是绝对收益。
+#: 2026-11-26 实测踩过：用通用版 schema 时，模型把「组合超额为负」读成「该换成做多」，
+#: 于是下一轮交回一条多头因子 —— 空头腿挖掘当场失效。
+FB_SCHEMA_SHORT = """回一个 JSON（不要别的话）：
+{"supports": "支持还是推翻这条**做空**假设？引用上面的数字说明（**先看空头腿增量，再看组合超额**）",
+ "why": "为什么这条做空腿赚/亏（≤100字：赚的是谁的钱、谁在高位接货；净为负要分清是空头腿还是成本/换手）",
+ "next": "下一轮该换哪条**做空**机制：换机制 / 换尺度 / 加条件 / 换维度（≤100字；**不要建议转做多**）",
+ "avoid": "这个发现说明哪些**做空**方向别再试了"}"""
+
 
 # ------------------------------------------------------------------ 窄调用
 def _call(messages: list[dict], *, sel: dict, max_tokens: int = 8000,
@@ -363,33 +372,80 @@ def gen_code(*, hyp: dict, explored_ops: list[str], sel: dict, side: str = "long
     return {"code": _code_of(r["text"]), "elapsed": r["elapsed"], "model": r["model"]}
 
 
-def gen_feedback(*, hyp: dict, met: dict, legs: dict | None, sel: dict) -> dict:
+#: 反馈里给 agent 看的读数键（**按 side 分开**，键名必须与对应评价函数的 `metrics` 同名）。
+#:
+#: 🔴 2026-11-26 实测踩过：做法 B 沿用纯多的键（`超额(同池,dev)` / `净年化(可交易,dev)`），
+#: 而 `evaluate_ls` 的键是 `空头腿超额(dev)` / `组合超额(dev)` / `组合净年化(dev)`
+#: ⇒ `met.get()` 全 None ⇒ 反馈里只剩 IC ⇒ agent 第二轮就把建议写成「换机制到…做多」。
+#: 判据 = `tests/test_narrow_ls_fixed_long.py` 的 T6（键集必须能看见增量与组合超额）。
+FB_KEYS: dict[str, tuple[str, ...]] = {
+    "long": ("超额(同池,dev)", "净年化(可交易,dev)", "MDD(可交易,dev)", "夏普(可交易,dev)",
+             "换手/天", "卖出次数", "单年最大占比", "IC", "ICIR", "IC_t", "coverage",
+             "qualified"),
+    "short": ("空头腿超额(dev)", "组合超额(dev)", "镜像超额(dev)", "无空头超额(dev)",
+              "组合净年化(dev)", "MDD(可交易,dev)", "夏普(可交易,dev)", "换手/天",
+              "卖出次数", "单年最大占比", "IC(空头,已取负)", "ICIR", "IC_t", "coverage",
+              "qualified"),
+}
+
+
+def _feedback_keys(met: dict, side: str = "long") -> dict:
+    """取反馈要展示的读数（None 的键丢掉，免得 agent 对着空值猜）。"""
+    keys = FB_KEYS.get(side) or FB_KEYS["long"]
+    return {k: met.get(k) for k in keys if met.get(k) is not None}
+
+
+def gen_feedback(*, hyp: dict, met: dict, legs: dict | None, sel: dict,
+                 side: str = "long") -> dict:
     # 🔴 2026-11-25 修一个让反馈循环残废的 bug：
     # 这里原来取的是**旧口径键**（`LONG_net_ann(dev,h1)` / `LONG_net_mdd(dev,h1)` /
     # `LONG_net_sharpe(dev,h1)` / `LONG_net_ann(dev,h5)`）—— `evaluate` 换成
     # `simulate_strategy` 之后 `met` 里已经没有这些键，`if met.get(k) is not None`
     # 把取不到的全过滤掉 ⇒ 反馈里只剩 IC/ICIR/IC_t/coverage，agent **看不到净年化与超额**。
     # 改取新键，并把「超额」放第一位（老板口径：超额才是目标，净年化会被 beta 骗）。
-    keep = {k: met.get(k) for k in (
-        "超额(同池,dev)", "净年化(可交易,dev)", "MDD(可交易,dev)", "夏普(可交易,dev)",
-        "换手/天", "卖出次数", "单年最大占比", "IC", "ICIR", "IC_t", "coverage",
-        "qualified") if met.get(k) is not None}
+    #
+    # 🔴 2026-11-26 **同一个坑第二次**（做法 B）：`evaluate_ls` 的键名是
+    # `空头腿超额(dev)` / `组合超额(dev)` / `组合净年化(dev)`，与纯多的
+    # `超额(同池,dev)` / `净年化(可交易,dev)` **不同名**。原样沿用 ⇒ `keep` 里又只剩 IC，
+    # agent 看不到「空头腿增量」，实测第二轮就把反馈写成「换机制到…做多」（日志 08:56 实证）。
+    # 现在按 side 分键，并在空头模式下 fail-closed：拿不到增量键就当场报错，不许静默降级。
+    keep = _feedback_keys(met, side)
+    if side == "short" and "空头腿超额(dev)" not in keep:
+        raise RuntimeError(
+            "做法B 的反馈里没有「空头腿超额(dev)」键 —— metrics 口径与 FB_KEYS 脱节，"
+            "agent 会看不到增量并自动转回做多（2026-11-26 实测）。"
+            f"实际键：{sorted(met)}")
     # 判读提示：同一个坑每轮都提醒，不指望 agent 自己想起来。
     verdict = ""
-    _exc, _net2 = met.get("超额(同池,dev)"), met.get("净年化(可交易,dev)")
-    if isinstance(_exc, float):
-        if _exc <= 0 and isinstance(_net2, float) and _net2 > 0:
-            verdict = ("\n🔴 判读：净年化为正但**超额为负** ⇒ 你选出的组合比「闭眼等权买同池全部标的」"
-                       "还差。这**不是 alpha、只是 beta**（跟着大盘涨）。下一轮必须换机制，不是调系数。\n")
-        elif _exc > 0:
-            verdict = ("\n✓ 判读：超额为正 ⇒ 真的选出了比同池平均更好的标的。"
-                       "下一步说清「为什么这个超额能持续」，并检查是不是只靠某一年。\n")
+    if side == "short":
+        _d, _ci = met.get("空头腿超额(dev)"), met.get("组合超额(dev)")
+        if isinstance(_d, float):
+            if _d <= 0:
+                verdict = ("\n🔴 判读：空头腿增量 ≤ 0 ⇒ 这条做空机制**没有跑赢「用多头分数镜像做空」**，"
+                           "不构成增量。下一轮换一条做空机制（C 方向的经济含义），"
+                           "**不要转回做多** —— 多头腿已固定、不由你选；也不许把多头分数取负号。\n")
+            else:
+                verdict = ("\n✓ 判读：空头腿增量 > 0 ⇒ 这条做空机制确实带来了增量。"
+                           "说清它赚的是谁的钱（谁在高位接了你的货）、为什么能持续、什么市况会失效。\n")
+        if isinstance(_ci, float) and _ci <= 0 and not verdict:
+            verdict = "\n（组合超额 ≤ 0：多头腿本身也在这段不赚钱，别把账算到空头腿上。）\n"
+    else:
+        _exc, _net2 = met.get("超额(同池,dev)"), met.get("净年化(可交易,dev)")
+        if isinstance(_exc, float):
+            if _exc <= 0 and isinstance(_net2, float) and _net2 > 0:
+                verdict = ("\n🔴 判读：净年化为正但**超额为负** ⇒ 你选出的组合比「闭眼等权买同池全部标的」"
+                           "还差。这**不是 alpha、只是 beta**（跟着大盘涨）。下一轮必须换机制，不是调系数。\n")
+            elif _exc > 0:
+                verdict = ("\n✓ 判读：超额为正 ⇒ 真的选出了比同池平均更好的标的。"
+                           "下一步说清「为什么这个超额能持续」，并检查是不是只靠某一年。\n")
     body = [f"# 你的假设\n{json.dumps(hyp, ensure_ascii=False)}\n",
-            f"# 实测读数（dev 段 = 2021-01-01~2024-12-31，可交易口径）\n"
-            f"{json.dumps(keep, ensure_ascii=False)}\n{verdict}"]
+            (f"# 实测读数（dev 段 = 2021-01-01~2024-12-31，做法B：固定多头 + 你这只空头腿）\n"
+             if side == "short" else
+             f"# 实测读数（dev 段 = 2021-01-01~2024-12-31，可交易口径）\n")
+            + f"{json.dumps(keep, ensure_ascii=False)}\n{verdict}"]
     if legs:
         body.append(f"# 三腿拆解（净 = 价格腿 + funding 腿 + 成本腿）\n{json.dumps(legs, ensure_ascii=False)}\n")
-    body.append(f"# 输出\n{FB_SCHEMA}")
+    body.append(f"# 输出\n{FB_SCHEMA_SHORT if side == 'short' else FB_SCHEMA}")
     r = _call([{"role": "user", "content": "\n".join(body)}], sel=sel, max_tokens=6000)
     try:
         fb = _json_of(r["text"])
@@ -914,7 +970,8 @@ def main(argv: list[str] | None = None) -> int:
                               f"{'✓' if abs(_ic) >= 0.02 else '✗'} "
                               f"|t|={abs(_t):.2f}{'✓' if abs(_t) >= 3 else '✗'} "
                               f"cov={_cov:.3f}{'✓' if _cov >= 0.9 else '✗'}")
-                        fb = gen_feedback(hyp=hyp, met=m, legs=ev.get("legs"), sel=sel)
+                        fb = gen_feedback(hyp=hyp, met=m, legs=ev.get("legs"), sel=sel,
+                                          side=_side)
                         rec["feedback"] = fb["feedback"]
                         rec["t_fb"] = {"elapsed": fb["elapsed"], "model": fb["model"]}
                         print(f"[反馈 {fb['elapsed']}s] {fb['feedback'].get('next', '')[:100]}")

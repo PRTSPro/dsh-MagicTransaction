@@ -109,6 +109,22 @@ NUM_KEYS = ("net_ann", "gross_ann", "mdd", "sharpe", "turnover_per_day",
             "n_buy", "n_sell", "n_names_med", "n_short_med")
 
 
+def _raises_feedback(met: dict) -> bool:
+    """把「空头腿超额(dev)」摘掉后调 `gen_feedback`，必须**在调 LLM 之前**就报错。
+
+    报错点在 `_call()` 之前，所以这条用例不联网（否则测试会挂在网络上）。
+    """
+    bad = dict(met)
+    bad.pop("空头腿超额(dev)", None)
+    try:
+        NL.gen_feedback(hyp={}, met=bad, legs=None, sel={"model": "unused"}, side="short")
+    except RuntimeError as e:
+        return "空头腿超额" in str(e)
+    except Exception:                      # noqa: BLE001
+        return False
+    return False
+
+
 def main() -> int:
     panel, long_score, short_score = make_panel()
     tmp = Path(tempfile.mkdtemp(prefix="ls_fixed_long_"))
@@ -183,6 +199,24 @@ def main() -> int:
     ok("T5b 方向清单是 5 条做空机制（C1~C5）",
        len(NL.SHORT_DIRECTIONS) == 5
        and [t for t, _ in NL.SHORT_DIRECTIONS] == ["C1", "C2", "C3", "C4", "C5"])
+
+    # ---------------- T6 反馈回路必须能看见「空头腿增量」（2026-11-26 实测踩过）
+    # 现场：做法 B 沿用纯多的反馈键（`超额(同池,dev)` / `净年化(可交易,dev)`），
+    # 而 `evaluate_ls` 的键叫 `空头腿超额(dev)` / `组合超额(dev)` ⇒ `keep` 里只剩 IC，
+    # agent 第二轮就把建议写成「换机制到…做多」，空头腿挖掘当场失效。
+    keep = NL._feedback_keys(res["metrics"], "short")
+    ok("T6 空头模式的反馈键里必须有「空头腿增量」与「组合超额」",
+       "空头腿超额(dev)" in keep and "组合超额(dev)" in keep,
+       f"实际键：{sorted(keep)}")
+    ok("T6b 空头模式拿不到增量键 ⇒ 当场报错（不许静默降级）",
+       _raises_feedback(res["metrics"]), "gen_feedback 没报错")
+    ok("T6c 空头模式用的是专用 schema（不许建议转做多）",
+       "不要建议转做多" in NL.FB_SCHEMA_SHORT and NL.FB_SCHEMA_SHORT != NL.FB_SCHEMA)
+    long_keep = NL._feedback_keys(
+        {k: 0.0 for k in ("超额(同池,dev)", "净年化(可交易,dev)", "IC", "coverage")}, "long")
+    ok("T6d 纯多模式的反馈键逐字沿用老口径（不被做法B带跑）",
+       set(long_keep) == {"超额(同池,dev)", "净年化(可交易,dev)", "IC", "coverage"},
+       str(sorted(long_keep)))
 
     print(f"\nPASS={PASS} FAIL={FAIL}")
     return 0 if FAIL == 0 else 1
