@@ -93,8 +93,15 @@ MIN_SELL = int(os.environ.get("ADATA_NARROW_MIN_SELL", "30"))
 MAX_YEAR_SHARE = float(os.environ.get("ADATA_NARROW_MAX_YEAR_SHARE", "0.70"))
 #: 反向闸③：换手 > 此值 ⇒ 判「成本不可持续」降档。
 #: 2026-11-25 实测依据：R2 换手 11.70/天 ⇒ 净 −97.68%；R5 换手 0.61/天 ⇒ 净 +3.96%。
-#: 5bp+5bp 成本下换手 1 次/天 = 7.3%/年。4h 频率下这个上限相当于「每 12 根 bar 全换一次」。
-MAX_TURNOVER = float(os.environ.get("ADATA_NARROW_MAX_TURNOVER", "0.5"))
+#: 5bp+5bp 成本下换手 1 次/天 = 7.3%/年。**2026-11-26 老板令：换手放宽到「一次/天」**
+#: （原 0.5/天 = 每 12 根 4h bar 全换一次；1h 频率下 1.0/天 才允许日内轮动）。
+MAX_TURNOVER = float(os.environ.get("ADATA_NARROW_MAX_TURNOVER", "1.0"))
+#: 反向闸⑦⑧（2026-11-26 老板口径）：「盈亏比最好 > 1.5」「基础胜率 ≥ 60%」。
+#: **缺省 0 = 不判**（老 run 的 qualified 与读数逐位不变）；跑新口径时用环境变量打开：
+#: `ADATA_NARROW_PAYOFF_MIN=1.5 ADATA_NARROW_WIN_RATE_MIN=0.6`。
+#: 口径 = `eval_core._rt_stats` 的**纯价格腿**（不含资金费）那组。
+PAYOFF_MIN = float(os.environ.get("ADATA_NARROW_PAYOFF_MIN", "0"))
+WIN_RATE_MIN = float(os.environ.get("ADATA_NARROW_WIN_RATE_MIN", "0"))
 #: 反向闸④（2026-11-25 老板令「不准出现退化成买入持有的策略」）：
 #: 换手 < 此值 ⇒ 判「退化成被动持有」降档。
 #: 依据：20 轮里 dev 最好的 R18 换手 **0.002/天**（一年换 0.7 次）、卖出仅 15 次，
@@ -145,7 +152,11 @@ sys.path.insert(0, str(APP))
 
 import freq_adapt  # noqa: E402
 
-freq_adapt.apply_env(PANEL)
+if "eval_core" not in sys.modules:
+    # 只有在**没别人先导入 eval_core** 时才按本模块默认面板设频率。
+    # 2026-11-26 实测：被 `rd_loop` 以 1h 面板导入时，本行会把环境变量从 8760 改回 2190，
+    # 而 eval_core 已按 8760 求值 ⇒ 场景段写「4h」、实际按 1h 跑（静默口径错位）。
+    freq_adapt.apply_env(PANEL)
 
 import pandas as pd  # noqa: E402
 
@@ -567,6 +578,24 @@ def _gates_from_sim(sim: dict, *, cov: float | None, n_sell: int,
     gates["覆盖≥0.9"] = (cov is not None) and (float(cov) >= 0.9)
     if not gates["覆盖≥0.9"]:
         reasons.append(f"覆盖 {cov} < 0.9：大量 bar 算不出因子")
+    # 第 ⑦⑧ 条（2026-11-26 老板口径）：「盈亏比最好 > 1.5」「基础胜率 ≥ 60%」。
+    # 默认阈值读环境变量，缺省 0 = **不判**（老 run 的读数与 qualified 逐位不变）。
+    # 逐回合口径见 `eval_core._rt_stats`：这里用 **纯价格腿**（不含资金费）那组，
+    # 因为老板要的是「非资金费收益」的盈亏比/胜率。
+    _pay = sim.get("payoff_price")
+    if PAYOFF_MIN > 0:
+        gates[f"盈亏比≥{PAYOFF_MIN:g}"] = isinstance(_pay, float) and _pay >= PAYOFF_MIN
+        if not gates[f"盈亏比≥{PAYOFF_MIN:g}"]:
+            reasons.append(
+                f"纯价格腿盈亏比 {_pay if _pay is None else f'{_pay:.2f}'} < {PAYOFF_MIN:g}："
+                f"赚的钱靠少数大赢单，胜率/稳定性不够（老板口径：最好 > 1.5）")
+    _win = sim.get("win_rate_price")
+    if WIN_RATE_MIN > 0:
+        gates[f"胜率≥{WIN_RATE_MIN:.0%}"] = isinstance(_win, float) and _win >= WIN_RATE_MIN
+        if not gates[f"胜率≥{WIN_RATE_MIN:.0%}"]:
+            reasons.append(
+                f"纯价格腿胜率 {_win if _win is None else f'{_win:.1%}'} < {WIN_RATE_MIN:.0%}："
+                f"基础胜率不足（老板口径 ≥ 60%），期望全靠盈亏比撑")
     for key, ok, why in (extra or []):
         gates[key] = bool(ok)
         if not ok:
@@ -640,6 +669,8 @@ def evaluate(path: Path, panel: pd.DataFrame) -> dict:
         "价格腿": sim.get("price_leg_ann"),
         "funding腿": sim.get("funding_leg_ann"),
         "成本腿": sim.get("cost_leg_ann"),
+        # 纯价格腿（扣成本、剔除资金费）：2026-11-26 老板口径的排序/判据口径
+        "纯价格腿": sim.get("price_net_ann"),
         "换手/天": sim.get("turnover_per_day"),
         "h": eval_core.H_ALT,
     }
@@ -650,11 +681,21 @@ def evaluate(path: Path, panel: pd.DataFrame) -> dict:
         "超额(同池,dev)": sim.get("excess_ann"),
         "净年化(可交易,dev)": sim.get("net_ann"),
         "毛年化(可交易,dev)": sim.get("gross_ann"),
+        # —— 纯价格腿（2026-11-26 加）：剔除资金费后的净年化，老板新挖掘的**排序指标**
+        "纯价格腿年化(dev)": sim.get("price_net_ann"),
         "MDD(可交易,dev)": sim.get("mdd"),
         "夏普(可交易,dev)": sim.get("sharpe"),
         "换手/天": sim.get("turnover_per_day"),
         "卖出次数": n_sell,
         "单年最大占比": ymax,
+        # —— 逐回合（round-trip）统计：老板要的盈亏比/胜率，两套口径都给
+        "回合数": sim.get("rt_n"),
+        "回合(多/空)": f"{sim.get('rt_n_long')}/{sim.get('rt_n_short')}",
+        "胜率(纯价格腿)": sim.get("win_rate_price"),
+        "盈亏比(纯价格腿)": sim.get("payoff_price"),
+        "胜率(全成本)": sim.get("win_rate"),
+        "盈亏比(全成本)": sim.get("payoff"),
+        "均盈/均亏(纯价格腿)": f"{sim.get('avg_win_price')}/{sim.get('avg_loss_price')}",
         # —— 副指标
         "IC": ic, "ICIR": st.get("ICIR"), "IC_t": ic_t, "coverage": cov,
         # —— 口径标记：这些读数**只对 dev 有效**，不能当 OOS 结论
@@ -672,7 +713,9 @@ def evaluate(path: Path, panel: pd.DataFrame) -> dict:
 def _ls_group(sim: dict) -> dict:
     """把一次 `simulate_strategy` 的读数裁成对照表要用的那几列（rounds.jsonl 用它留痕）。"""
     keys = ("excess_ann", "net_ann", "gross_ann", "mdd", "sharpe", "turnover_per_day",
-            "n_sell", "n_buy", "year_contrib_max", "n_names_med", "n_short_med")
+            "n_sell", "n_buy", "year_contrib_max", "n_names_med", "n_short_med",
+            # 2026-11-26 加：纯价格腿 + 逐回合（老板口径的盈亏比/胜率）
+            "price_net_ann", "win_rate_price", "payoff_price", "rt_n")
     out: dict = {}
     for k in keys:
         v = sim.get(k)
@@ -754,6 +797,16 @@ def evaluate_ls(short_path: Path, panel: pd.DataFrame, *, long_s,
         "换手/天": indep.get("turnover_per_day"),
         "卖出次数": n_sell,
         "单年最大占比": indep.get("year_contrib_max"),
+        # 纯价格腿 + 逐回合（2026-11-26 老板口径）
+        "纯价格腿年化(dev)": indep.get("price_net_ann"),
+        "纯价格腿增量(dev)": (
+            (float(indep.get("price_net_ann")) - float(mirror.get("price_net_ann")))
+            if isinstance(indep.get("price_net_ann"), float)
+            and isinstance(mirror.get("price_net_ann"), float) else None),
+        "胜率(纯价格腿)": indep.get("win_rate_price"),
+        "盈亏比(纯价格腿)": indep.get("payoff_price"),
+        "回合数": indep.get("rt_n"),
+        "回合(多/空)": f"{indep.get('rt_n_long')}/{indep.get('rt_n_short')}",
         "IC(空头,已取负)": ic, "ICIR": st.get("ICIR"),
         "IC_t": st.get("IC_t"), "coverage": cov,
         "口径": (f"做法B(固定多头+候选空头,池={len(panel.index.get_level_values(0).unique())}只,"

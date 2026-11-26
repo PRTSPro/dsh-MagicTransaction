@@ -575,6 +575,46 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
     }
 
 
+def _rt_stats(rts: list, open_n: int = 0) -> dict:
+    """逐回合（round-trip）统计：胜率 / 盈亏比 / 均盈亏（2026-11-26 加）。
+
+    为什么需要：老板 2026-11-26 口径要求「盈亏比 > 1.5、基础胜率 ≥ 60%」，而原来的返回键只有
+    逐 bar 组合收益，**算不出单笔胜负**。账本在 `_simulate_multi` 里按「单标的持仓区间」累计：
+    持仓期每根 bar 累加该标的价格贡献 / 资金费贡献 / 成本分摊，出榜时结算一条。
+
+    两套口径都给（报告必须分开写）：
+      · **全成本**：`pnl = px + fd + cs`（价格腿 + 资金费 − 成本）
+      · **纯价格腿**：`px + cs`（不含资金费）—— 老板要的「非资金费收益要求」用这组判。
+    盈亏比 = 平均盈利 / |平均亏损|；某一侧没有样本 ⇒ `None`（**不编数**）。
+    窗口末仍在场的持仓**不计入**（`rt_open` 单独报），避免把浮盈当已实现。
+    """
+    n = len(rts)
+    if n == 0:
+        return {"rt_n": 0, "rt_n_long": 0, "rt_n_short": 0, "rt_open": int(open_n),
+                "win_rate": None, "payoff": None, "avg_win": None, "avg_loss": None,
+                "win_rate_price": None, "payoff_price": None,
+                "avg_win_price": None, "avg_loss_price": None}
+    full = np.array([r["px"] + r["fd"] + r["cs"] for r in rts], dtype=float)
+    pxo = np.array([r["px"] + r["cs"] for r in rts], dtype=float)
+
+    def _one(x: "np.ndarray") -> dict:
+        w, l = x[x > 0], x[x < 0]
+        aw = float(w.mean()) if len(w) else None
+        al = float(l.mean()) if len(l) else None
+        pay = (aw / abs(al)) if (aw is not None and al not in (None, 0.0)) else None
+        return {"win_rate": float(len(w) / len(x)), "avg_win": aw, "avg_loss": al, "payoff": pay}
+
+    a, b = _one(full), _one(pxo)
+    return {"rt_n": n,
+            "rt_n_long": int(sum(1 for r in rts if r["side"] == "L")),
+            "rt_n_short": int(sum(1 for r in rts if r["side"] == "S")),
+            "rt_open": int(open_n),
+            "win_rate": a["win_rate"], "payoff": a["payoff"],
+            "avg_win": a["avg_win"], "avg_loss": a["avg_loss"],
+            "win_rate_price": b["win_rate"], "payoff_price": b["payoff"],
+            "avg_win_price": b["avg_win"], "avg_loss_price": b["avg_loss"]}
+
+
 def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
                     bottom_n: int, exit_rank: int | None = None,
                     exit_rank_short: int | None = None, weight_mode: str = "equal",
@@ -669,6 +709,14 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
     #: `collect_targets=True` 时的目标组合流水：`[(bar, {code: weight})]`，
     #: 正=多、负=空、缺省=不在目标里（= 要平）。引擎侧评价拿它造决策（见 engine_eval）。
     targets: list = []
+    #: 逐回合（round-trip）账本：`("L"|"S", code) -> {entry, w, px, fd, cs}`（2026-11-26 加）。
+    #: 老板 2026-11-26 口径要求「盈亏比 > 1.5、基础胜率 ≥ 60%」⇒ 必须有逐回合 PnL，
+    #: 而原来只有逐 bar 组合收益（算不出单笔胜负）。这里按「单标的持仓区间」计：
+    #:   持仓期每根 bar 把该标的的价格贡献 / 资金费贡献 / 成本分摊累加到账本，
+    #:   出榜（平仓）时结算成一条 round-trip。`px+cs` = 价格腿扣成本（不含资金费），
+    #:   `px+fd+cs` = 该笔全成本净盈亏（资金费按持仓符号计入）。
+    eps: dict = {}
+    rts: list = []
     gross_l, net_l, price_l, fund_l, cost_l, turn_l, mkt_l = [], [], [], [], [], [], []
     nlong_l, nshort_l = [], []
     n_buy = n_sell = 0
@@ -737,6 +785,39 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
             gross = fin = 0.0
         cost = turn * (taker + slip)
         net = gross - fin - cost
+
+        # —— 逐回合账本（2026-11-26）——
+        # 新进榜 ⇒ 开一笔；本 bar 逐个标的累加三条腿；出榜 ⇒ 结算。
+        for c in new_l:
+            if ("L", c) not in eps:
+                eps[("L", c)] = {"entry": d, "w": float(pos.get(c, 0.0)),
+                                 "px": 0.0, "fd": 0.0, "cs": 0.0}
+        for c in new_s:
+            if ("S", c) not in eps:
+                eps[("S", c)] = {"entry": d, "w": float(pos.get(c, 0.0)),
+                                 "px": 0.0, "fd": 0.0, "cs": 0.0}
+        if pos:
+            _wsum = float(np.abs(wv).sum())
+            _cshare = (np.abs(wv) / _wsum) * cost if _wsum > 0 else np.zeros_like(wv)
+            for _i, _c in enumerate(codes):
+                _px_i = float(wv[_i] * rn[_i])
+                _fd_i = float(-(wv[_i] * fv[_i])) if fund_next is not None else 0.0
+                _cs_i = float(-_cshare[_i])
+                for _side in ("L", "S"):
+                    _e = eps.get((_side, _c))
+                    if _e is not None:
+                        _e["px"] += _px_i
+                        _e["fd"] += _fd_i
+                        _e["cs"] += _cs_i
+        for _c in sells:
+            _e = eps.pop(("L", _c), None)
+            if _e is not None:
+                rts.append({**_e, "side": "L", "code": _c, "exit": d})
+        for _c in s_sells:
+            _e = eps.pop(("S", _c), None)
+            if _e is not None:
+                rts.append({**_e, "side": "S", "code": _c, "exit": d})
+
         rows.append(d)
         if collect_targets:
             targets.append((d, dict(pos)))
@@ -798,6 +879,10 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
         "excess_ann": ann(dn),
         "mdd": mdd, "sharpe": sharpe,
         "price_leg_ann": ann(dp), "funding_leg_ann": ann(df_), "cost_leg_ann": ann(dc),
+        # 纯价格腿（扣成本、**剔除资金费**）：老板 2026-11-26 的新挖掘要求按这条排/判，
+        # 因为资金费 carry 已被证成独立的一族（`funding_carry`），不能拿它冒充价格 alpha。
+        "price_net_ann": ann(dp - dc),
+        **_rt_stats(rts, len(eps)),
         "turnover_per_bar": float(tr_b.mean()),
         "turnover_per_day": float(tr_b.groupby(day).sum().mean()),
         "n_bars": int(len(rows)), "n_days": n_days,

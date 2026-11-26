@@ -93,7 +93,26 @@ SEED = APP / "seeds" / "crypto_xs_4h_ls_v1.md"
 # 同款顺序见 `narrow_loop.py:146-152`。
 import freq_adapt  # noqa: E402
 
-freq_adapt.apply_env(PANEL)
+
+def _argv_panel():
+    """从 sys.argv 预读 `--panel`（也认 `--panel=PATH`），默认回退到 4h 面板。
+
+    为什么必须在 import eval_core **之前**读：`eval_core` 的三个频率常量
+    （BARS_YEAR/H/H5）在**模块导入时**用 `freq_adapt.apply_env()` 写进环境变量后才求值。
+    而 CLI 的 `--panel` 只有 argparse 之后才知道 ⇒ 那时 eval_core 已按 4h 值导入，
+    用 1h 面板跑会命中守门（2026-11-26 实测 `面板 8760/24/120 vs eval_core 2190/6/30`）。
+    提前预读，让「换面板 = 换频率」在导入期就成立。
+    """
+    argv = sys.argv[1:]
+    for i, a in enumerate(argv):
+        if a == "--panel" and i + 1 < len(argv):
+            return Path(argv[i + 1])
+        if a.startswith("--panel="):
+            return Path(a.split("=", 1)[1])
+    return PANEL
+
+
+freq_adapt.apply_env(_argv_panel())
 
 import eval_core  # noqa: E402
 import model_picker  # noqa: E402
@@ -364,7 +383,7 @@ class Trace:
 
 
 # ------------------------------------------------------------------ 提示词
-def scenario(side: str = "long") -> str:
+def scenario(side: str = "long", objective: str = "mix") -> str:
     """场景段按 side 参数化 —— 与**实际评价口径**保持一致（这是本文件最容易出的静默 bug）。
 
     ⚠️ 2026-11-26 踩过两次：
@@ -393,13 +412,27 @@ def scenario(side: str = "long") -> str:
         book = ("持仓：**纯做多**，每期按分数取最高分 5 只，滞回带 进 5 出 10。\n"
                 "权重：tiered —— 前 3 名合计 30%、其余 70% 均分。\n"
                 "目标 = 扣成本后的**同池超额**（= 净年化 − 同池等权基准年化），不是绝对收益。")
+    # 2026-11-26 晚老板令：「这次的挖掘明确是多空组合，但是要对非资金费的、也就是纯价格腿的
+    # 收益进行要求」⇒ objective="price" 时改写目标、禁用资金费列、点名盈亏比与胜率口径。
+    # 用 eval_core 的常量（`narrow_loop` 不导出 BARS_YEAR；写 getattr(NL,…) 会静默回退 2190=4h）
+    bar_h = 365.0 * 24.0 / float(getattr(eval_core, "BARS_YEAR", 2190) or 2190)
+    if objective == "price":
+        book += ("\n🔴 本轮只认**纯价格腿**：排序指标 = `price_net_ann`（价格腿年化 − 成本腿年化，"
+                 "**已剔除资金费**）。资金费腿只报告、不进排序、不进合格判据。\n"
+                 "🔴 **禁止**在因子里读取资金费列（`$funding_sum` / `$funding_n`）——"
+                 "资金费 carry 已单独注册成正式策略，本轮找的是**价格腿**上的 alpha。\n"
+                 f"🔴 老板口径：换手放宽到 ≤{NL.MAX_TURNOVER:g} 次/天；"
+                 f"盈亏比最好 >{NL.PAYOFF_MIN or 1.5:g}、基础胜率 ≥{(NL.WIN_RATE_MIN or 0.60):.0%}"
+                 "（逐回合统计、纯价格腿口径）。")
     return f"""\
 # 场景（固定，不可改）
-加密 USDT 永续，4h 横截面面板：92 只标的、2022-01-01 起，逐日宇宙过滤（当日可交易且 qv_rank≤92）。
+加密 USDT 永续，{bar_h:g}h 横截面面板：92 只标的、2022-01-01 起，逐日宇宙过滤（当日可交易且 qv_rank≤92）。
 {book}
 成本：taker 5bp/边 + 滑点 5bp/边（= 研究层口径）；资金费按持仓符号真实结算（多头付费、空头收费）。
 评价段：dev = 2021-01-01~2024-12-31（OOS 绝不进反馈，只在最后对 SOTA 跑一次）。
-七条反向闸（全过才算合格）：净年化>0 · 超额>0 · 卖出≥30 次 · 单年贡献≤70% · 0.05≤换手/天≤0.5 · 覆盖≥0.9。
+反向闸（全过才算合格）：净年化>0 · 超额>0 · 卖出≥30 次 · 单年贡献≤70% ·
+{NL.MIN_TURNOVER:g}≤换手/天≤{NL.MAX_TURNOVER:g} · 覆盖≥0.9
+{f"· 盈亏比≥{NL.PAYOFF_MIN:g} · 胜率≥{NL.WIN_RATE_MIN:.0%}（纯价格腿逐回合）" if (NL.PAYOFF_MIN > 0 or NL.WIN_RATE_MIN > 0) else ""}。
 """
 
 
@@ -437,7 +470,7 @@ class RdLoop:
                  side: str = "long", long_s=None, seed_text: str = "",
                  llm=None, evolving_n: int = EVOLVING_N, dry_run: bool = False,
                  side_label: str = "", tasks_per_round: int = TASKS_PER_ROUND,
-                 concurrency: int = 1) -> None:
+                 concurrency: int = 1, objective: str = "mix") -> None:
         self.panel = panel
         self.out = Path(out)
         self.sel = sel
@@ -450,6 +483,13 @@ class RdLoop:
         self.side_label = side_label
         self.tasks_per_round = max(1, int(tasks_per_round))
         self.concurrency = max(1, int(concurrency))
+        #: 排序/判据口径（2026-11-26 老板令加）：
+        #:   `mix`（缺省）= 老口径（多空超额 / 空头腿增量），读数与老 run 可比；
+        #:   `price` = **纯价格腿**（`price_net_ann`，扣成本、剔除资金费）——
+        #:   老板要的「对非资金费收益作要求」用这条，资金费只报告不作判据。
+        self.objective = (objective or "mix").strip().lower()
+        if self.objective not in ("mix", "price"):
+            raise ValueError(f"objective 只能是 mix 或 price，得到 {objective!r}")
         self.trace = Trace()
         self.loop_no = 0
         # retries = 429/超时退避次数（★5）
@@ -498,7 +538,7 @@ class RdLoop:
                  f"（可以回到简单因子，别再在同一个机制上微调）。"
                  if self.trace.stall >= STALL_ROUNDS else
                  "优先在 **SOTA 或上一轮** 上做**一处改动**（新开题也可以，但要说明为什么不沿着 SOTA 改）。")
-        parts = [scenario(self.side)]
+        parts = [scenario(self.side, self.objective)]
         if self.side == "short":
             parts.append("# 🔴 本轮是「空头腿」候选（做法 B）\n"
                          "多头腿已固定、不归你选；你的分数**越大越该做空**（下游取最高分做空）。\n"
@@ -690,9 +730,14 @@ class RdLoop:
         if self.side == "short":
             ev = NL.evaluate_ls(path, self.panel, long_s=self.long_s)
             metric_key = "空头腿超额(dev)"
+            if self.objective == "price":
+                metric_key = "纯价格腿增量(dev)"
         else:
             ev = NL.evaluate(path, self.panel)
             metric_key = "超额(同池,dev)"
+            if self.objective == "price":
+                # 2026-11-26 老板令：新挖掘要求**纯价格腿**（剔除资金费）的收益
+                metric_key = "纯价格腿年化(dev)"
         if not ev.get("ok"):
             exp.ok, exp.err = False, str(ev.get("err") or "评价失败")
             return exp
@@ -749,7 +794,7 @@ class RdLoop:
                    f"| {_num(sota_m)} | — | — |")
         gates = json.dumps(best_exp.gates or {}, ensure_ascii=False)
         prompt = "\n".join([
-            scenario(self.side),
+            scenario(self.side, self.objective),
             f"# 本轮假设\n{_hyp_text(hyp)}\n",
             f"# 本轮读数（{len(exps)} 个因子，当前 vs SOTA）\n{table}\n",
             f"# 最好的那条的反向闸\n{gates}\n",
@@ -1038,6 +1083,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--evolving-n", type=int, default=EVOLVING_N)
     ap.add_argument("--tasks-per-round", type=int, default=TASKS_PER_ROUND,
                     help=f"一轮出几个因子实现（RD-Agent 原版口径：1 个假设 → N 个 factor task；默认 {TASKS_PER_ROUND}）")
+    ap.add_argument("--payoff-min", type=float, default=None,
+                    help="盈亏比闸（逐回合、纯价格腿口径）；缺省沿用 narrow_loop.PAYOFF_MIN")
+    ap.add_argument("--win-rate-min", type=float, default=None,
+                    help="胜率闸（逐回合、纯价格腿口径）；缺省沿用 narrow_loop.WIN_RATE_MIN")
+    ap.add_argument("--objective", default="mix", choices=("mix", "price"),
+                    help="排序/判据口径：mix=老口径（多空超额）；price=纯价格腿（扣成本、剔除资金费）")
     ap.add_argument("--concurrency", type=int, default=1,
                     help="并发写代码的线程数（★5；默认 1=串行。评价始终串行）")
     ap.add_argument("--resume", default="", help="★2 断点续跑：指向已有 run 目录（或 state.json）")
@@ -1075,7 +1126,12 @@ def main(argv: list[str] | None = None) -> int:
     seed_text = Path(a.seed).read_text(encoding="utf-8") if Path(a.seed).exists() else ""
     print(f"=== RD 骨架 rounds={a.rounds} 每轮因子={a.tasks_per_round} side={side} "
           f"model={sel['model']} out={out} ===", flush=True)
+    if a.payoff_min is not None:
+        NL.PAYOFF_MIN = float(a.payoff_min)
+    if a.win_rate_min is not None:
+        NL.WIN_RATE_MIN = float(a.win_rate_min)
     loop = RdLoop(panel, out, sel=sel, side=side, long_s=long_s, seed_text=seed_text,
+                  objective=a.objective,
                   evolving_n=a.evolving_n, dry_run=a.dry_run,
                   tasks_per_round=a.tasks_per_round, concurrency=a.concurrency)
     if a.resume:

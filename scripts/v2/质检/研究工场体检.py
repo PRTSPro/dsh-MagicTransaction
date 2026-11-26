@@ -61,6 +61,8 @@ REQUIRED = [
     # 回归钉 T1 SOTA 代码进 prompt / T2-T3 判据客观（模型说 no 也算数）/ T4 因子库秩均值合成 /
     # T5 名字去重 / T7 代码自愈（变异 A/B/C 均实测变红）。
     "rd_loop.py", "tests/test_rd_loop.py",
+    "tests/test_price_leg.py",
+    "seeds/crypto_xs_1h_ls_price_v1.md",
     # 2026-11-26 新增：**空头腿独立分数**（`short_factor`）的能变红回归 ——
     # 多空种子早就要求「空头腿要独立经济含义」，但 `_simulate_multi` 只有一个分数，
     # 唯一那次多空挖掘 15/15 轮全是镜像空头。本用例钉 T1 老行为逐位不变 / T2 真按新分数排名 /
@@ -317,6 +319,34 @@ def check_rd_loop() -> tuple[bool, str]:
                   "因子库秩均值合成 / 名字去重 / 自愈 / fail-closed 全绿")
 
 
+def check_price_leg() -> tuple[bool, str]:
+    """F15：**纯价格腿 / 逐回合口径**回归（2026-11-26 老板 m03541 口径，判据变严）。
+
+    老板原话：「这次的挖掘明确是多空组合，但是要对非资金费的，也就是纯价格腿的收益进行
+    要求……对策略的盈亏比有明确要求，盈亏比最好它要能大于 1.5 以上，基础胜率在 60% 以上。」
+
+    为什么必须进门禁：这三件事全是**静默型**——
+      ① `price_net_ann` 若混进资金费腿，读数看起来"正常"，但等于又把 carry 当 alpha；
+      ② 闸⑦⑧ 若因为阈值常量写错而不生效，候选会带着 1.0 的盈亏比被判"合格"；
+      ③ `objective="price"` 的场景段若与评价口径脱钩，模型会按"资本费也算"推理（11-26 已踩过一次）。
+    ⇒ 真跑 `tests/test_price_leg.py`（T1/T3/T5 三条正好钉这三件事）。
+    """
+    t = APP / "tests" / "test_price_leg.py"
+    if not t.exists():
+        return False, "缺 tests/test_price_leg.py"
+    try:
+        r = subprocess.run([str(PY), str(t)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", cwd=str(ROOT), timeout=600)
+    except subprocess.TimeoutExpired:
+        return False, "test_price_leg.py 超时 600s"
+    tail = (r.stdout or "").strip().splitlines()
+    bad = [ln for ln in tail if ln.startswith("[FAIL]")]
+    summary = tail[-1] if tail else f"rc={r.returncode}"
+    if r.returncode != 0 or bad:
+        return False, f"{summary}；{bad[0] if bad else (r.stderr or '')[:160]}"
+    return True, summary
+
+
 def check_cost_doc() -> tuple[bool, str]:
     """F7：成本基线必须写死在文档里（否则下次又拿估计值当结论）。
     判的是**实测读数本身**（两个数），不是英文单词 `allowance` —— 文档用的是中文表头
@@ -483,6 +513,7 @@ CHECKS = [
     ("F12 做法B三组对照接线", check_narrow_ls_fixed_long),
     ("F13 研究层→引擎接线", check_engine_eval),
     ("F14 RD-Agent 骨架", check_rd_loop),
+    ("F15 纯价格腿口径", check_price_leg),
 ]
 
 
