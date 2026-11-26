@@ -156,6 +156,55 @@ def ensure_bars(panel: pd.DataFrame, *, period: tuple[str, str] = ("2019-09-01",
     return out
 
 
+# ---------------------------------------------------------------- 资金费表（真实费率）
+
+FUNDING_CACHE = ROOT / "工作区" / "研究工场" / "_funding" / "funding.crypto.4h.parquet"
+
+
+def ensure_funding(codes: list[str], *, cache: Path | None = None,
+                   rebuild: bool = False, freq: str = "4h") -> Path:
+    """把库内**真实资金费**导出成引擎契约的 parquet（`symbol/funding_time/funding_rate/mark_price`）。
+
+    🔴 为什么必须有这一步（2026-11-26 实测）：引擎**不传 `--funding`** 时落回缺省
+    `--funding-rate 0.0001`（= 每个标的每 8h 恒定 1bp，年化约 **10.95%**，且**无任何提示**）。
+    对"吃资金费"的因子（carry / 结算租金 / 费率拥挤）来说，这等于把策略的收益腿换成常数 ——
+    实测 `factor_r10_h1`（RD 骨架 SOTA）研究层 funding 腿 **+58.83%/年**，而缺省口径的引擎
+    `funding_paid = −108.7`（约 0.06%/年）⇒ 研究层 +62%/年 vs 引擎 +11%/年，差的 51pp 全在这一条。
+
+    口径与 `strategy.pipeline` 的 `CONFIG["funding"]="live"` 完全一致（同一个
+    `materialize_funding_crypto`）：只导 `codes` 里的标的、非法行丢弃计数、
+    `mark_price` 缺失用同标的上一条 bar 的 open 兜底。
+    """
+    out = Path(cache or FUNDING_CACHE)
+    if out.is_file() and not rebuild:
+        try:
+            syms = set(pd.read_parquet(out, columns=["symbol"])["symbol"].astype(str).unique())
+        except Exception as e:  # noqa: BLE001
+            raise EngineEvalError(f"资金费缓存读不出 symbol 列：{out}（{type(e).__name__}: {e}）") from e
+        missing = sorted(set(map(str, codes)) - syms)
+        if missing:
+            if cache is not None:
+                raise EngineEvalError(
+                    f"资金费缓存缺 {len(missing)} 个标的（如 {missing[:5]}）：{out}"
+                    "（缓存按标的集生成，别拿别的标的集的缓存来跑）")
+            rebuild = True
+        else:
+            return out
+    from strategy.sources import materialize_funding_crypto  # noqa: PLC0415 — 与 pipeline 同一实现
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    path, meta = materialize_funding_crypto(out.parent, list(codes), freq=freq)
+    src = Path(path)
+    if src.resolve() != out.resolve():
+        if out.exists():
+            out.unlink()
+        src.replace(out)
+    rows = int((meta or {}).get("rows") or 0)
+    if not out.is_file() or out.stat().st_size == 0 or rows <= 0:
+        raise EngineEvalError(f"资金费表为空/未落盘：{out}（meta={meta}）—— 没有真实费率就没法评价 carry 类因子")
+    return out
+
+
 # ---------------------------------------------------------------- 目标 → 决策
 
 def targets_to_decisions(targets: list, close: pd.DataFrame, *,
@@ -253,12 +302,24 @@ def run_engine(bars: Path, decisions: Path, *, capital: float = 100_000.0,
                leverage: float = 1.0, taker_rate: float = 0.0005,
                slippage: float = 0.0005, rebalance_tol: float = 0.001,
                fill_mode: str = "next_open", no_liquidation: bool = False,
-               no_funding: bool = False, max_positions: int | None = None,
+               no_funding: bool = False, funding: Path | str | None = None,
+               funding_rate: float | None = None,
+               max_positions: int | None = None,
                exe: Path | None = None) -> dict:
-    """直接调 `strategy.exe backtest`（不经过 strategy 文件/pipeline），返回 envelope `data`。"""
+    """直接调 `strategy.exe backtest`（不经过 strategy 文件/pipeline），返回 envelope `data`。
+
+    资金费**三选一**（与引擎侧一致，优先级：真实费率表 > 固定费率 > 关闭）：
+    `funding=<parquet 路径>` ⇒ `--funding`；`funding_rate=0.0x` ⇒ `--funding-rate`；
+    `no_funding=True` ⇒ `--no-funding`。三者互斥，冲突当场报错（不静默挑一个）。
+    """
     exe_p = Path(exe or STRATEGY_EXE)
     if not exe_p.is_file():
         raise EngineEvalError(f"引擎二进制不存在：{exe_p}（先跑 build.py build --release）")
+    n_modes = int(bool(funding)) + int(funding_rate is not None) + int(bool(no_funding))
+    if n_modes > 1:
+        raise EngineEvalError(
+            "资金费三选一冲突：funding / funding_rate / no_funding 只能给一个"
+            f"（funding={funding!r} funding_rate={funding_rate!r} no_funding={no_funding!r}）")
     cmd = [str(exe_p), "backtest", "--bars", str(bars), "--decisions", str(decisions),
            "--market", "crypto", "--fill-mode", fill_mode,
            "--capital", str(float(capital)), "--leverage", str(float(leverage)),
@@ -268,7 +329,11 @@ def run_engine(bars: Path, decisions: Path, *, capital: float = 100_000.0,
         cmd += ["--max-positions", str(int(max_positions))]
     if no_liquidation:
         cmd.append("--no-liquidation")
-    if no_funding:
+    if funding:
+        cmd += ["--funding", str(funding)]
+    elif funding_rate is not None:
+        cmd += ["--funding-rate", str(float(funding_rate))]
+    elif no_funding:
         cmd.append("--no-funding")
     cmd.append("--json")
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
@@ -365,6 +430,7 @@ def _normalize(data: dict, capital: float) -> dict:
         "gross_mean": book.get("gross_mean"),
         "margin_mean": book.get("margin_mean"),
         "funding_paid": crypto.get("funding_paid"),
+        "funding_mode": crypto.get("funding_mode"),
         "resting_filled": orders.get("filled_n"),
         "resting_cancelled": orders.get("cancelled_n"),
         "engine_raw": data,
@@ -391,7 +457,9 @@ def evaluate_engine(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 5,
                     capital: float = 100_000.0, leverage: float = 1.0,
                     taker_rate: float = 0.0005, slippage: float = 0.0005,
                     rebalance_tol: float = 0.001, no_liquidation: bool = True,
-                    no_funding: bool = False, max_positions: int | None = None,
+                    no_funding: bool = False, funding: str | Path | None = "live",
+                    funding_rate: float | None = None,
+                    max_positions: int | None = None,
                     bars: Path | None = None, rebuild_bars: bool = False,
                     out_dir: Path | None = None, tag: str = "eval",
                     keep: bool = True) -> EngineEval:
@@ -399,6 +467,10 @@ def evaluate_engine(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 5,
 
     与研究层的唯一差别就是"谁执行"：选股、滞回带、权重、`short_factor` 全部走
     `eval_core.simulate_strategy(..., collect_targets=True)`，逐位同源。
+
+    `funding`（缺省 `"live"` = 库内真实费率表，与 `pipeline` 的 `CONFIG["funding"]="live"`
+    同一实现）——见 `ensure_funding` 的说明：不给真实表时引擎按恒定 1bp/8h 结，
+    吃资金费的因子会被判死（实测差 51pp/年）。`"none"` 明确要缺省口径（会打 WARN）。
     """
     if not (0.0 < gross_target <= 1.0):
         raise EngineEvalError(f"gross_target 必须在 (0, 1]，得到 {gross_target}")
@@ -423,10 +495,31 @@ def evaluate_engine(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 5,
     bars_p = ensure_bars(panel, period=(str(start), str(end)), rebuild=rebuild_bars,
                          cache=bars)
     bars_win = _trim_bars(bars_p, out, str(start), str(end))
+    # 资金费三选一：真实费率表（缺省）/ 固定费率 / 关闭
+    codes = sorted({str(c) for c in panel.index.get_level_values("instrument").unique()})
+    fund_path: Path | None = None
+    f_rate: float | None = None
+    if no_funding:
+        pass
+    elif funding_rate is not None:
+        f_rate = float(funding_rate)
+    else:
+        mode = str(funding if funding is not None else "live").strip().lower()
+        if mode in ("live", "library"):
+            fund_path = ensure_funding(codes)
+        elif mode in ("none", "off", "default"):
+            print("WARN: funding=none ⇒ 引擎落回缺省 --funding-rate 0.0001"
+                  "（每标的每 8h 恒定 1bp，≈10.95%/年）—— 吃资金费的因子不能用这个口径",
+                  file=sys.stderr)
+        else:
+            fund_path = Path(str(funding))
+            if not fund_path.is_file():
+                raise EngineEvalError(f"资金费表不存在：{fund_path}")
     data = run_engine(bars_win, dec_p, capital=capital, leverage=leverage,
                       taker_rate=taker_rate, slippage=slippage,
                       rebalance_tol=rebalance_tol, no_liquidation=no_liquidation,
-                      no_funding=no_funding, max_positions=max_positions)
+                      no_funding=no_funding, funding=fund_path, funding_rate=f_rate,
+                      max_positions=max_positions)
     eng = _normalize(data, capital)
     if keep:
         (out / "engine.json").write_text(
@@ -462,6 +555,12 @@ if __name__ == "__main__":
     ap.add_argument("--limit-bp", type=float, default=0.0)
     ap.add_argument("--gross-target", type=float, default=1.0)
     ap.add_argument("--leverage", type=float, default=1.0)
+    ap.add_argument("--funding", default="live",
+                    help="资金费口径：live=库内真实费率表（缺省，carry 类因子必须）/ "
+                         "none=引擎缺省固定 1bp 每 8h（会打 WARN）/ 或直接给 parquet 路径")
+    ap.add_argument("--funding-rate", type=float, default=None,
+                    help="固定费率（每 8h），与 --funding 互斥；用于敏感性测试")
+    ap.add_argument("--no-funding", action="store_true", help="完全不计资金费")
     ap.add_argument("--tag", default="cli")
     args = ap.parse_args()
 
@@ -476,10 +575,13 @@ if __name__ == "__main__":
                          bottom_n=args.bottom_n, exit_rank_short=args.exit_rank_short,
                          weight_mode=args.weight_mode, start=args.start, end=args.end,
                          limit_bp=args.limit_bp, gross_target=args.gross_target,
-                         leverage=args.leverage, tag=args.tag)
+                         leverage=args.leverage, funding=args.funding,
+                         funding_rate=args.funding_rate, no_funding=args.no_funding,
+                         tag=args.tag)
     print(f"口径 进{args.top_n}/出{args.exit_rank} "
           f"{'纯多（bottom_n=0）' if args.bottom_n <= 0 else f'多空（空头 {args.bottom_n} 只、出 {args.exit_rank_short}）'} "
-          f"权重 {args.weight_mode} 窗口 {args.start}~{args.end} 限价 {args.limit_bp:g}bp")
+          f"权重 {args.weight_mode} 窗口 {args.start}~{args.end} 限价 {args.limit_bp:g}bp "
+          f"资金费 {ev.engine.get('funding_mode') or args.funding}")
     print(_fmt_side("研究层", ev.research))
     print(_fmt_side("引擎", ev.engine))
     print(f"拒单 {ev.engine['rejects']}  强平 {ev.engine['liquidations']}  "

@@ -267,6 +267,152 @@ def main() -> int:
     ok("T9b 纯多决策里没有『开空』行（sell 只可能是退出行）", shorts.empty,
        f"n_short={len(shorts)}")
 
+    # ---------------- T10 资金费三选一：argv 拼装 + 冲突 fail-closed
+    # 实况（2026-11-26）：引擎**不给 --funding** 时落回恒定 1bp/8h（≈10.95%/年、无提示），
+    # carry 类因子的收益腿就这样被抹掉（R10 SOTA：研究层 funding 腿 +58.83%/年 vs 引擎 0.06%）。
+    # 判据：三种口径各自拼对旗标；两个口径同时给 ⇒ 当场报错（不静默挑一个）。
+    import json as _json
+    import types as _types
+
+    class _FakeRun:
+        def __init__(self) -> None:
+            self.cmds: list[list[str]] = []
+
+        def __call__(self, cmd, **kw):  # noqa: ANN001, ANN003
+            self.cmds.append(list(cmd))
+            body = {"ok": True, "data": {"stats": {}, "perf": {}, "equity": []}}
+            return _types.SimpleNamespace(returncode=0, stdout=_json.dumps(body), stderr="")
+
+    fake = _FakeRun()
+    old_run = EE.subprocess.run
+    EE.subprocess.run = fake  # type: ignore[assignment]
+    try:
+        me = Path(__file__)
+        EE.run_engine(Path("b.parquet"), Path("d.parquet"), funding=Path("F.parquet"), exe=me)
+        c0 = fake.cmds[-1]
+        ok("T10 funding=<parquet> ⇒ 传 --funding（真实费率表）",
+           "--funding" in c0 and c0[c0.index("--funding") + 1].endswith("F.parquet")
+           and "--funding-rate" not in c0 and "--no-funding" not in c0,
+           " ".join(c0[-6:]))
+        EE.run_engine(Path("b.parquet"), Path("d.parquet"), funding_rate=0.0003, exe=me)
+        c1 = fake.cmds[-1]
+        ok("T10b funding_rate ⇒ 传 --funding-rate（敏感性测试用）",
+           "--funding-rate" in c1 and abs(float(c1[c1.index("--funding-rate") + 1]) - 0.0003) < 1e-12
+           and "--funding" not in c1 and "--no-funding" not in c1)
+        EE.run_engine(Path("b.parquet"), Path("d.parquet"), no_funding=True, exe=me)
+        c2 = fake.cmds[-1]
+        ok("T10c no_funding ⇒ 传 --no-funding", c2[-2] == "--no-funding" or "--no-funding" in c2,
+           f"tail={c2[-3:]}")
+        raised = ""
+        try:
+            EE.run_engine(Path("b.parquet"), Path("d.parquet"), funding=Path("F.parquet"),
+                          no_funding=True, exe=me)
+        except EE.EngineEvalError as e:
+            raised = str(e)
+        ok("T10d 同时给两种资金费口径 ⇒ EngineEvalError（不静默挑一个）",
+           "三选一" in raised, raised[:80])
+    finally:
+        EE.subprocess.run = old_run  # type: ignore[assignment]
+
+    # ---------------- T11 ensure_funding fail-closed（缓存口径）
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        pd.DataFrame({"symbol": ["ZZZUSDT"], "funding_time": pd.to_datetime(["2022-01-01"]),
+                      "funding_rate": [0.0001], "mark_price": [1.0]}).to_parquet(
+            tdp / "f_part.parquet", index=False)
+        raised = ""
+        try:
+            EE.ensure_funding(["AAAUSDT"], cache=tdp / "f_part.parquet")
+        except EE.EngineEvalError as e:
+            raised = str(e)
+        ok("T11 显式缓存缺标的 ⇒ EngineEvalError（别拿别的标的集的费率表来跑）",
+           "缺" in raised, raised[:80])
+        (tdp / "f_bad.parquet").write_bytes(b"not a parquet")
+        raised = ""
+        try:
+            EE.ensure_funding(["AAAUSDT"], cache=tdp / "f_bad.parquet")
+        except EE.EngineEvalError as e:
+            raised = str(e)
+        ok("T11b 缓存读不出 symbol 列 ⇒ EngineEvalError（不静默当空表）",
+           "读不出" in raised, raised[:80])
+
+        # 导出 0 行 ⇒ 必须报错（没有真实费率就别假装能评价 carry 类因子）
+        import sys as _sys
+        fake_pkg = _types.ModuleType("strategy")
+        fake_pkg.__path__ = []  # type: ignore[attr-defined]
+        fake_src = _types.ModuleType("strategy.sources")
+
+        def _fake_mat(out_dir, codes, freq="4h"):  # noqa: ANN001, ANN202
+            p = Path(out_dir) / "funding_raw.parquet"
+            pd.DataFrame({"symbol": [], "funding_time": pd.to_datetime([]),
+                          "funding_rate": [], "mark_price": []}).to_parquet(p, index=False)
+            return p, {"rows": 0}
+
+        fake_src.materialize_funding_crypto = _fake_mat  # type: ignore[attr-defined]
+        saved = {k: _sys.modules.get(k) for k in ("strategy", "strategy.sources")}
+        _sys.modules["strategy"] = fake_pkg
+        _sys.modules["strategy.sources"] = fake_src
+        try:
+            raised = ""
+            try:
+                EE.ensure_funding(["AAAUSDT"], cache=tdp / "never.parquet")
+            except EE.EngineEvalError as e:
+                raised = str(e)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    _sys.modules.pop(k, None)
+                else:
+                    _sys.modules[k] = v
+        ok("T11c 导出 0 行 ⇒ EngineEvalError（没有真实费率不假装跑过）",
+           "为空" in raised, raised[:80])
+
+    # ---------------- T12 evaluate_engine 的资金费口径真的传下去（live / none）
+    import contextlib
+    import io
+
+    captured: dict = {}
+
+    def _fake_bars(panel, *, period, cache=None, rebuild=False):  # noqa: ANN001, ANN202
+        return Path("bars.parquet")
+
+    def _fake_trim(bars, out, start, end):  # noqa: ANN001, ANN202
+        return Path(bars)
+
+    def _fake_fund(codes, **kw):  # noqa: ANN001, ANN202
+        captured["fund_codes"] = list(codes)
+        return Path("FUND.parquet")
+
+    def _fake_run(bars, dec, **kw):  # noqa: ANN001, ANN202
+        captured["run"] = dict(kw)
+        return {"stats": {"total_fees": 1.0, "trades": 2, "closes": 1},
+                "perf": {"total_return": 0.01, "annualized": 0.02, "max_drawdown": 0.03,
+                         "sharpe": 0.5, "obs": 3},
+                "crypto": {"funding_mode": kw.get("funding") and "real" or None},
+                "equity": [["2022-01-01", 100_000.0], ["2022-01-02", 101_000.0]]}
+
+    keep = (EE.ensure_bars, EE._trim_bars, EE.ensure_funding, EE.run_engine)
+    EE.ensure_bars, EE._trim_bars = _fake_bars, _fake_trim  # type: ignore[assignment]
+    EE.ensure_funding, EE.run_engine = _fake_fund, _fake_run  # type: ignore[assignment]
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            EE.evaluate_engine(score, panel, out_dir=Path(td), funding="live", keep=False, **kw)
+        r0 = captured["run"]
+        ok("T12 缺省 funding='live' ⇒ 真的导出费率表并传 --funding（不是静默落缺省）",
+           r0.get("funding") == Path("FUND.parquet") and r0.get("no_funding") is False
+           and r0.get("funding_rate") is None)
+        ok("T12b 传给 ensure_funding 的标的集 = 面板全部标的（缺一个就没有真实费率）",
+           set(captured.get("fund_codes") or []) == set(panel.index.get_level_values("instrument").unique()))
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stderr(buf):
+            EE.evaluate_engine(score, panel, out_dir=Path(td), funding="none", keep=False, **kw)
+        r1 = captured["run"]
+        ok("T12c funding='none' ⇒ 打 WARN 且不传任何费率旗标（明确要缺省口径）",
+           r1.get("funding") is None and r1.get("funding_rate") is None and "WARN" in buf.getvalue(),
+           buf.getvalue().strip()[:70])
+    finally:
+        (EE.ensure_bars, EE._trim_bars, EE.ensure_funding, EE.run_engine) = keep  # type: ignore[assignment]
+
     print(f"\nPASS={PASS} FAIL={FAIL}")
     return 0 if FAIL == 0 else 1
 
