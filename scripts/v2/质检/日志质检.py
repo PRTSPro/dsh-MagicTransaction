@@ -1214,22 +1214,37 @@ def l9_segments(root: Path, days: int = 3, st: dict = None) -> list:
                       % "，".join("%s=封口%d/非段%d/run%d"
                                   % (k, per_day[k]["sealed"], per_day[k]["nonseg"], runs_of.get(k, 0))
                                   for k in sorted(in_scope)[:7] or sorted(per_day)[:7]))
-    # 合并中转站的残留也要点名（合并 claim 过来但又没并成 = 卡在那里；>6h 才算孤儿）
+    # 孤儿 `.tmp`：**扫全树**（2026-11-28 修 WAIT-20261126-01）。
+    # 旧实现只扫 `_merge\` 中转站 ⇒ 实测全树 110 个、门禁只看见 2 个：写进程崩在 fsync 前时，
+    # 段留在**日目录**里、永远不进中转站 ⇒ 判据面窄于真实 ⇒ 判绿也是假绿。
+    # 判法：`logs\**\*.tmp` 里 mtime 老于 `ORPHAN_AGE`（6h，与 `日志.py` 同源常量）⇒ 点名。
+    # >6h 才算孤儿（在写段由单写者进程持有，正常不会跨 6 小时还没封口）。
+    orphans: list = []
     try:
-        stage_root = root / LOGMOD.MERGE_DIRNAME
-        if stage_root.is_dir():
-            now9 = time.time()
-            for sp in sorted(stage_root.rglob("*")):
-                if sp.is_file() and (now9 - sp.stat().st_mtime) > LOGMOD.ORPHAN_AGE:
-                    st.setdefault("orphan_tmp", []).append(
-                        "%s/%s（%.1f 小时停在合并中转站）" % (sp.parent.name, sp.name,
-                                                              (now9 - sp.stat().st_mtime) / 3600.0))
+        now9 = time.time()
+        if root.is_dir():
+            for sp in root.rglob("*" + SEGMOD.SEG_TMP_SUFFIX):
+                try:
+                    if not sp.is_file():
+                        continue
+                    age = now9 - sp.stat().st_mtime
+                except Exception:                                # noqa: BLE001
+                    continue
+                if age <= LOGMOD.ORPHAN_AGE:
+                    continue
+                _rel = str(sp.relative_to(root)).replace("\\", "/")
+                _where = ("停在合并中转站" if LOGMOD.MERGE_DIRNAME in _rel.split("/")[1:-1]
+                          else "留在日目录未封口")
+                orphans.append("%s（%.1f 小时 %s）" % (_rel, age / 3600.0, _where))
     except Exception:                                            # noqa: BLE001
         pass
-    if st.get("orphan_tmp"):
+    st["orphan_tmp"] = orphans
+    if orphans:
         v = "WARN" if v == "PASS" else v
-        ln.append("L9 ! 孤儿 .tmp %d 个（没人写也没封口 ⇒ 跑 `日志.py seal` 收尾；**不许静默丢**）：%s"
-                  % (len(st["orphan_tmp"]), "、".join(st["orphan_tmp"][:4])))
+        ln.append("L9 ! 孤儿 .tmp %d 个（扫全树 `logs\\**\\%s`，>%.0fh；跑 `日志.py seal --days 30` "
+                  "收尾；**不许静默丢**）：%s"
+                  % (len(orphans), SEGMOD.SEG_TMP_SUFFIX, LOGMOD.ORPHAN_AGE / 3600.0,
+                     "、".join(orphans[:4])))
     return [{"id": "L9", "verdict": v, "notes": ln}]
 
 
@@ -1833,6 +1848,29 @@ def self_test() -> int:
             encoding="utf-8")
         check("正例 L9 扫描器：全段的一天（3 个文件）应 PASS",
               verdict(run_checks(segroot, days=1, adopted=[], with_runtime=False), "L9") == "PASS")
+        # 🔴 2026-11-28（WAIT-20261126-01）：孤儿 `.tmp` 判据**必须扫全树**。
+        #    旧实现只扫 `_merge\` 中转站 ⇒ 实测全树 110 个、门禁只看见 2 个 = 假绿（写进程崩在
+        #    fsync 前时段留在日目录、永远进不了中转站）。两条互为反向变异：
+        #      ① 日目录里 12h 未封口 ⇒ 必须点名（回退成"只扫中转站"这条立刻红）；
+        #      ② 刚写的在写段（<6h）⇒ 不许算孤儿（把并发写方报成孤儿 = 每晚假红）。
+        orproot = tmp / "orphans"
+        _oday = orproot / (datetime.now()).date().isoformat()
+        _oday.mkdir(parents=True, exist_ok=True)
+        _old9 = _oday / ("seg-misc-%04d%s" % (1, SEGMOD.SEG_TMP_SUFFIX))
+        _old9.write_text("{}\n", encoding="utf-8")
+        _t9 = time.time() - 12 * 3600
+        os.utime(str(_old9), (_t9, _t9))
+        _n_orph9 = [n for n in l9_segments(orproot, days=1)[0]["notes"] if "孤儿 .tmp" in n]
+        check("负例 L9 孤儿：日目录里 12h 未封口的 `.tmp` 必须被点名"
+              "（退回『只扫 _merge\\』⇒ 本行立刻红 = 假绿防线）",
+              bool(_n_orph9) and "孤儿 .tmp 1 个" in _n_orph9[0] and _old9.name in _n_orph9[0],
+              f"notes={_n_orph9[:1]}")
+        _new9 = _oday / ("seg-misc-%04d%s" % (2, SEGMOD.SEG_TMP_SUFFIX))
+        _new9.write_text("{}\n", encoding="utf-8")
+        _n_orph9b = [n for n in l9_segments(orproot, days=1)[0]["notes"] if "孤儿 .tmp" in n]
+        check("正例 L9 孤儿：刚写的在写段（<6h）不许算孤儿（否则每晚把并发写方报成孤儿 = 假红）",
+              bool(_n_orph9b) and "孤儿 .tmp 1 个" in _n_orph9b[0] and _new9.name not in _n_orph9b[0],
+              f"notes={_n_orph9b[:1]}")
         # 🔴 2026-10-19（老板拍板 A；DEF-20261018-01）：**比例口径**必须能红也能绿。
         #    负例化身：① 把 `non_seg` 换成 `runs`（= 一 run 一文件）⇒ 必须 FAIL；
         #              ② 把已封口段设计成 runs×0.3（比 run 还密）⇒ 必须 FAIL；

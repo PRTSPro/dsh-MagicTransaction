@@ -1238,6 +1238,21 @@ def _purge_stale(conflicts: dict, prog: dict, pd: dict) -> tuple[int, int]:
     return n_c, n_p
 
 
+def _reuse_ok(dir_now, dir_prev, rec) -> bool:
+    """这条 `.meta` 的记录能不能直接复用上一份清单里的（纯函数，`--self-test` ㉛ 直接测）。
+
+    三条同时成立才复用：① 上一份清单里有这条记录；② 本次日目录 mtime 读到了（不是 None）；
+    ③ 与上一份清单记的 mtime **逐值相等**。方向是 fail-closed：读不到 / 变了 ⇒ 一律重读。
+    """
+    return rec is not None and dir_now is not None and dir_prev == dir_now
+
+
+def _rec_from_prev(rec: dict) -> dict:
+    """把上一份清单里的记录**归一成当前形状**（键与类型都对齐，别把旧多写的键带进来）。"""
+    return {"dir": rec.get("dir"), "s": rec.get("s"), "e": rec.get("e"),
+            "partial": bool(rec.get("partial")), "src": str(rec.get("src") or "")}
+
+
 def raw_plan(*, refresh: bool = False, datasets=None, freqs=None) -> dict:
     """原始层 REST 链清单（**逐 ident 逐文件的覆盖窗口**）：`{"stamp","groups","files"}`。
 
@@ -1266,6 +1281,23 @@ def raw_plan(*, refresh: bool = False, datasets=None, freqs=None) -> dict:
     🔴 **缓存改成按组记 stamp（`schema 2`）**：每组的指纹 = `文件数|最大 day`（枚举时**免费**
     得到）。某组没变就复用该组，不再因"原始层任意一处增删"而全量重算 —— 旧 `schema 1` 的
     全局 `stamp` 正是那个"牵一发动全身"的设计（实测回滚删 2 个分片 ⇒ 全量重算 354s）。
+
+    🔴 **`schema 3`：日目录 mtime 做第三级指纹（2026-11-28 加；b2 rc=124 的根因修）**：
+    `--refresh-inventory` 的语义是"按**现在的盘**重算"，所以它**故意不复用组缓存**；而组缓存
+    按 `文件数|最大 day` 记 ⇒ 一份 `.meta` 被**就地刷新**（`DEF-20261027-08`：字节未变但
+    `cover`/`partial` 改了）它看不见 ⇒ 只能每天全量重读 655,639 份 `.meta`（实测 480~690s；
+    2026-11-27 起三轮 b2 全部贴着 900s 步超时被砍成 `rc=124`，b3/b4 连带 skipped）。
+    ⇒ 加一级**文件级**复用：`dirs[day] = <该日目录的 mtime_ns>`，**只对 `--refresh-inventory`
+    生效**（组缓存的语义一个字没动）。
+    不变量 = **原始层所有写入都走 `_atomic_write`（temp + `os.replace`）**（`原始层.write()`
+    第 410 / 419 行；连"字节未变、只刷新 `.meta` 描述"那条路径也是）⇒ 任何增/删/改都会动
+    **父目录的 mtime** ⇒ 日目录 mtime 不变 ⇒ 该日全部 `.meta` 的覆盖窗口必然没变，可直接复用
+    上一份清单里的记录。
+    **故意**不做两件看起来更"精确"的事：① 逐 `.meta` 取 `mtime+size`（655,639 次 stat 比
+    600 次目录 stat 贵一个量级，而收益是 0）；② 用 `.gz` 的 mtime 当指纹（`.meta` 单独刷新时
+    `.gz` **不动** ⇒ 会漏掉 cover/partial 的更正，正是 `DEF-20261027-08` 那个形态）。
+    失效方向是**安全的**：目录 mtime 变了就整日重读（多读，绝不漏读）；目录 stat 失败 ⇒
+    不复用（fail-closed）。判据 = `--self-test` ㉛a~㉛f（谓词语义 + 接线 + schema）。
     """
     # ① 枚举（唯一必须走盘的部分；523k 文件 ≈ 57s）—— 顺手按组归集，`classify_ident` 不命中即丢
     by_group: dict[str, list] = {}
@@ -1278,11 +1310,23 @@ def raw_plan(*, refresh: bool = False, datasets=None, freqs=None) -> dict:
         key = classify_ident(ident)
         if key is None:
             continue
-        by_group.setdefault(f"{key[0]}|{key[1] or '-'}", []).append((day, ident))
+        by_group.setdefault(f"{key[0]}|{key[1] or '-'}", []).append((day, ident, _p))
     stamp = f"{files}|{newest}"
 
     # ② 每组的变更指纹（免费）：文件数 + 该组最大 day
-    gstamp = {gk: f"{len(v)}|{(max(d for d, _ in v) if v else '')}" for gk, v in by_group.items()}
+    gstamp = {gk: f"{len(v)}|{(max(t[0] for t in v) if v else '')}" for gk, v in by_group.items()}
+
+    # ②b 每个**日目录**的 mtime（`schema 3` 的第三级指纹；同日目录只 stat 一次 ≈ 600 次 ≈ 0.1s）
+    _dirs_now: dict = {}
+    _seen_dir: dict = {}
+    for _v in by_group.values():
+        for _d, _i, _p in _v:
+            _seen_dir.setdefault(_d, _p.parent)
+    for _d, _pd in _seen_dir.items():
+        try:
+            _dirs_now[_d] = _pd.stat().st_mtime_ns
+        except OSError:                       # 目录刚被删/无权限 ⇒ 不复用（fail-closed）
+            _dirs_now[_d] = None
 
     want_ds = set(datasets) if datasets else None
     want_fq = set(freqs) if freqs else None
@@ -1298,18 +1342,27 @@ def raw_plan(*, refresh: bool = False, datasets=None, freqs=None) -> dict:
             return False
         return True
 
-    # ③ 读缓存（只认 schema 2；旧 schema 1 当 miss，重算一次就升上来）
+    # ③ 读缓存（组缓存认 schema 2/3；旧 schema 1 当 miss，重算一次就升上来）
+    #    文件级复用表（`_prev`）与 `refresh` **无关** —— refresh 只否掉"组没变就整组跳过"，
+    #    不许否掉"**盘上根本没动**"这个事实（见 docstring `schema 3`）。
     cached: dict = {}
-    if not refresh:
-        try:
-            _d0 = json.loads(RAWPLAN_PATH.read_text(encoding="utf-8"))
-            if _d0.get("schema") == 2 and isinstance(_d0.get("groups"), dict):
-                cached = _d0["groups"]
-        except Exception:                                        # noqa: BLE001
-            pass
+    _prev: dict = {}
+    try:
+        _d0 = json.loads(RAWPLAN_PATH.read_text(encoding="utf-8"))
+    except Exception:                                            # noqa: BLE001
+        _d0 = {}
+    if isinstance(_d0, dict) and isinstance(_d0.get("groups"), dict):
+        if _d0.get("schema") in (2, 3) and not refresh:
+            cached = _d0["groups"]
+        for _g in _d0["groups"].values():
+            for _ident, _lst in ((_g or {}).get("idents") or {}).items():
+                for _r in (_lst or []):
+                    if isinstance(_r, dict) and _r.get("dir"):
+                        _prev[(_r["dir"], _ident)] = _r
+    _prev_dirs: dict = _d0.get("dirs") if isinstance(_d0.get("dirs"), dict) else {}
 
     groups: dict = {}
-    n_meta = n_noproof = n_reuse = 0
+    n_meta = n_noproof = n_reuse = n_skip = 0
     for gk, items in by_group.items():
         _c = cached.get(gk)
         _hit = bool(_c) and _c.get("stamp") == gstamp[gk] and isinstance(_c.get("idents"), dict)
@@ -1324,7 +1377,12 @@ def raw_plan(*, refresh: bool = False, datasets=None, freqs=None) -> dict:
         ds, _, fq = gk.partition("|")
         fq = "" if fq == "-" else fq
         idents: dict = {}
-        for day, ident in items:
+        for day, ident, _p in items:
+            _rec = _prev.get((day, ident))
+            if _reuse_ok(_dirs_now.get(day), _prev_dirs.get(day), _rec):
+                n_skip += 1
+                idents.setdefault(ident, []).append(_rec_from_prev(_rec))
+                continue
             meta = RAWLAYER.read_meta("crypto", day, ident) or {}
             n_meta += 1
             win = _cover_window(meta)
@@ -1336,11 +1394,15 @@ def raw_plan(*, refresh: bool = False, datasets=None, freqs=None) -> dict:
                  "src": str((meta.get("cover") or {}).get("src") or "")})
         groups[gk] = {"dataset": ds, "freq": fq, "idents": idents, "stamp": gstamp[gk]}
 
-    doc = {"schema": 2, "stamp": stamp, "files": files, "metas": n_meta,
-           "reused": n_reuse, "no_proof": n_noproof, "tool": TOOL_VERSION,
-           "generated_at": _now(), "groups": groups}
+    _all_dirs = {d: v for d, v in _prev_dirs.items() if d in _seen_dir}
+    _all_dirs.update(_dirs_now)
+    doc = {"schema": 3, "stamp": stamp, "files": files, "metas": n_meta,
+           "skipped_meta": n_skip, "reused": n_reuse, "no_proof": n_noproof,
+           "tool": TOOL_VERSION, "generated_at": _now(), "dirs": _all_dirs,
+           "groups": groups}
     atomic_write_json(RAWPLAN_PATH, doc)
-    log(f"原始层窗口清单：{files} 份文件 / 读 .meta {n_meta} 份 / 复用缓存 {n_reuse} 组 "
+    log(f"原始层窗口清单：{files} 份文件 / 读 .meta {n_meta} 份 / 目录未变免读 {n_skip} 份 / "
+        f"复用缓存 {n_reuse} 组 "
         f"→ {len(groups)} 组（收窄 datasets={sorted(want_ds) if want_ds else '全部'}"
         f" freqs={sorted(want_fq) if want_fq else '全部'}；其中 {n_noproof} 份"
         f"**载荷里扫不出覆盖**⇒ 不认作可重建，交基线兜）")
@@ -5573,6 +5635,31 @@ def self_test() -> int:
     except Exception as e:                                       # noqa: BLE001
         fail += 1
         print(f"  ✗ metrics 待补台账自检异常：{type(e).__name__}: {e}")
+    # ㉛ `raw_plan` 第三级指纹（日目录 mtime）—— 2026-11-28 b2 连续 rc=124 的根因修
+    try:
+        _rec31 = {"dir": "2026-11-27", "s": "2026-11-27", "e": "2026-11-27",
+                  "partial": False, "src": "params", "old_extra": "x"}
+        chk("㉛a 目录 mtime 不变 + 有旧记录 ⇒ 复用（省掉这次 `.meta` 读）",
+            _reuse_ok(111, 111, _rec31) is True)
+        chk("㉛b 目录 mtime 变了 ⇒ **必须重读**（只多读、绝不漏读）",
+            _reuse_ok(222, 111, _rec31) is False)
+        chk("㉛c 旧清单里没有这条记录（新落的文件）⇒ 重读", _reuse_ok(111, 111, None) is False)
+        chk("㉛d 目录 stat 失败（None）⇒ 一律重读（fail-closed：不许把'读不到'当'没变'）",
+            _reuse_ok(None, None, _rec31) is False)
+        _r31 = _rec_from_prev(_rec31)
+        chk("㉛e 记录归一：只留五键、partial 归 bool、src 归 str（旧多余键不许带进新清单）",
+            set(_r31) == {"dir", "s", "e", "partial", "src"}
+            and _r31["partial"] is False and isinstance(_r31["src"], str)
+            and _rec_from_prev({"dir": "d", "s": None, "e": None}).get("src") == "",
+            f"{_r31}")
+        _src31 = _insp30.getsource(raw_plan)
+        chk("㉛f 接线：`raw_plan` 的免读分支走 `_reuse_ok(`、清单写 `schema: 3` 并存 `dirs`"
+            "（删掉任一 ⇒ 回到每天全量读 655,639 份 `.meta` ⇒ b2 又被 900s 砍成 124）",
+            "_reuse_ok(" in _src31 and '"schema": 3' in _src31
+            and '"dirs": _all_dirs' in _src31 and "_dirs_now" in _src31)
+    except Exception as e:                                       # noqa: BLE001
+        fail += 1
+        print(f"  ✗ 原始层窗口清单三级指纹自检异常：{type(e).__name__}: {e}")
     print(f"自检：{ok} 通过 / {fail} 失败")
     return 0 if fail == 0 else 1
 
