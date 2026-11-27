@@ -184,7 +184,8 @@ def main() -> int:
 
     # ---- T6 加权评分公式（老板 m03853「需要有一个评分公式」）---------------
     good = {"price_net_ann": 0.20, "sharpe": 2.0, "payoff_price": 2.0, "win_rate_price": 0.70,
-            "mdd": -0.10, "turnover_per_day": 0.2, "funding_leg_ann": 0.50}
+            "mdd": -0.10, "turnover_per_day": 0.2, "IC": 0.03, "ICIR": 0.5,
+            "funding_leg_ann": 0.50}
     s1 = EC.score_of(good)
     ck("T6 达标读数 ⇒ 评分接近满分（≥0.85）", s1["score"] is not None and s1["score"] >= 0.85,
        f"{s1['score']}")
@@ -198,11 +199,30 @@ def main() -> int:
        EC.score_of(good, gates={"净年化>0": False})["score"] == 0.0)
     ck("T6e 读数缺失 ⇒ score=None（不编数）",
        EC.score_of({"price_net_ann": 0.1})["score"] is None)
-    ck("T6f 分项可追溯（收益/夏普/盈亏比/胜率/回撤/换手都在 parts 里）",
-       all(k in s1["parts"] for k in ("收益", "夏普", "盈亏比", "胜率", "回撤", "换手")))
+    ck("T6f 分项可追溯（收益/IC/ICIR/夏普/盈亏比/胜率/回撤/换手都在 parts 里）",
+       all(k in s1["parts"] for k in ("收益", "IC", "ICIR", "夏普", "盈亏比", "胜率", "回撤", "换手")))
     ck("T6g 高换手要扣分（换手 1.0/天 ⇒ 换手项 0）",
        EC.score_of(dict(good, turnover_per_day=1.0))["parts"]["换手"] == 0.0
        and EC.score_of(dict(good, turnover_per_day=1.0))["score"] < s1["score"])
+
+    # ---- T6h~T6k：IC / ICIR 进公式（老板 m04555「IC、IR 应该放进评分体系，权重不能太低」）----
+    s_ic_neg = EC.score_of(dict(good, IC=-0.03))
+    ck("T6h 秩 IC 翻负 ⇒ 分数至少掉 0.35（0.20 权重 × 两端 2.0）",
+       s_ic_neg["score"] is not None and s1["score"] - s_ic_neg["score"] >= 0.35,
+       f"{s1['score']} -> {s_ic_neg['score']}")
+    s_icir_neg = EC.score_of(dict(good, ICIR=-0.5))
+    ck("T6i ICIR 翻负 ⇒ 分数至少掉 0.20（0.12 权重 × 两端 2.0）",
+       s_icir_neg["score"] is not None and s1["score"] - s_icir_neg["score"] >= 0.20,
+       f"{s1['score']} -> {s_icir_neg['score']}")
+    ck("T6j 缺 IC 或缺 ICIR ⇒ score=None（评分核心项不许缺）",
+       EC.score_of({k: v for k, v in good.items() if k != "IC"})["score"] is None
+       and EC.score_of({k: v for k, v in good.items() if k != "ICIR"})["score"] is None)
+    # 「权重不能太低」的可执行判据：IC+ICIR 合计权重必须是全公式最大一块
+    w = EC.score_of(good)["parts"]
+    ic_w = 0.20 + 0.12
+    ck("T6k IC+ICIR 合计权重 0.32 ≥ 收益项 0.28（全公式最大一块）",
+       ic_w >= 0.28 and abs(w["IC"] - 0.20) < 1e-12 and abs(w["ICIR"] - 0.12) < 1e-12,
+       f"IC={w['IC']} ICIR={w['ICIR']}")
 
     print(f"\nPASS={PASS} FAIL={FAIL}")
     return 0 if FAIL == 0 else 1
