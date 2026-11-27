@@ -210,7 +210,16 @@ SOFT_ERR = ("因子非 NaN 只有 12.0%（144/1200 行）—— 太稀疏，覆�
 #: `--lineage sota`（缺省）的 propose prompt 金标：改前改后必须**逐字**一致。
 #: 出处：改前版（`git show HEAD:apps/research_lab/rd_loop.py`）与现版对同一 fixture 各跑一次
 #: propose，sha256 相同。**只在"明确决定改 prompt 口径"时才更新它，并写明原因。**
-GOLD_PROMPT_SHA = "24a8ea145753ac0114e70da0ae2e2b458248a863988bda7b5f5feb9d54d22c6f"
+#:
+#: 2026-11-27 更新（唯一一次主动改口径，理由是老板令）：
+#:   ① 反向闸行补「头腰差>0bp」（老板 m05029「判为不合格」⇒ 头腰差闸已是第 ⑨ 条真闸）；
+#:   ② 场景 dev 段从写死 `2021-01-01` 改为 `{eval_core.DEV_START}~{eval_core.DEV_END}`
+#:      （老板 m05029「都统一到 2022 年起」）；
+#:   ③ 赔率优先（m05328）：胜率闸关掉时文案写「只报告、不判闸」，不再是写死 60%；
+#:      且「盈亏比≥… / 胜率≥…（纯价格腿逐回合）」这一行**只在开了对应闸时才出现**
+#:      （mix 场景不许出现纯价格腿口径 ⇒ 由 test_price_leg 的 T5b 钉住）。
+#: 这三条都是**口径变更**，不是顺手改文案 —— 因此金标重签。
+GOLD_PROMPT_SHA = "0adaaca80caa914dc4c94e7a062e3990d930258877217e3d3a24fc875f9eca16"
 
 
 def _good_series(panel: pd.DataFrame) -> pd.Series:
@@ -846,7 +855,7 @@ def main() -> int:
     h25b = hashlib.sha256(p25b.encode("utf-8")).hexdigest()
     ok("T25b --lineage sota（缺省）的 propose prompt 与改前逐字一致（金标 sha256）",
        h25b == GOLD_PROMPT_SHA and "另一条成功分支" not in p25b,
-       f"sha={h25b[:12]}… len={len(p25b)}")
+       f"sha={h25b} len={len(p25b)}")
     ok("T25b sota 模式也把 SOTA 下标记进 parents（谱系不断链）", par25b == [0], str(par25b))
     p25c, par25c = _propose_prompt(_lineage_trace(1), lineage="multi")
     ok("T25c 只有一条成功分支 ⇒ multi 也不出现「另一条成功分支」段",
@@ -1228,6 +1237,32 @@ def main() -> int:
             EC.simulate_strategy = orig_sim35
     finally:
         EC.simulate_strategy = orig_sim35
+
+    # ---------------- T36 场景文案必须跟着闸开关走（2026-11-27 m05328「赔率优先」）
+    _old_pay36, _old_win36 = NL.PAYOFF_MIN, NL.WIN_RATE_MIN
+    try:
+        NL.PAYOFF_MIN, NL.WIN_RATE_MIN = 1.5, 0.0
+        t_off = RL.scenario("long", "price")
+        ok("T36 胜率闸关掉 ⇒ 场景写明「只报告、不判闸」且不出现「胜率 ≥」",
+           "只报告、不判闸" in t_off and "胜率 ≥" not in t_off and "胜率≥" not in t_off,
+           [ln for ln in t_off.splitlines() if "胜率" in ln][:1])
+        NL.WIN_RATE_MIN = 0.6
+        t_on = RL.scenario("long", "price")
+        ok("T36b 胜率闸开着 ⇒ 场景出现「基础胜率 ≥60%」（防把开关写死）",
+           "基础胜率 ≥60%" in t_on, "WIN_RATE_MIN=0.6")
+        ok("T36c 盈亏比闸开着 ⇒ 场景出现「盈亏比 >1.5」",
+           "盈亏比 >1.5" in t_on, "PAYOFF_MIN=1.5")
+        NL.PAYOFF_MIN, NL.WIN_RATE_MIN = 0.0, 0.0
+        t_none = RL.scenario("long", "price")
+        ok("T36d 闸全关 ⇒ 场景不出现盈亏比/胜率判闸行（只剩口径说明）",
+           "盈亏比 >" not in t_none and "胜率 ≥" not in t_none, "PAYOFF_MIN=0/WIN_RATE_MIN=0")
+    finally:
+        NL.PAYOFF_MIN, NL.WIN_RATE_MIN = _old_pay36, _old_win36
+    # ---------------- T37 场景里的 dev 窗口必须跟着 eval_core.DEV_START（2026-11-27 统一 2022）
+    ok("T37 场景 dev 段 = eval_core.DEV_START~DEV_END（不许写死 2021）",
+       f"dev = {EC.DEV_START}~{EC.DEV_END}" in RL.scenario("long", "price")
+       and "2021-01-01" not in RL.scenario("long", "price"),
+       f"{EC.DEV_START}~{EC.DEV_END}")
 
     print(f"\n=== PASS={PASS} FAIL={FAIL} ===")
     return 0 if FAIL == 0 else 1

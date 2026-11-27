@@ -170,10 +170,16 @@ def _maxdiff(a: dict, b: dict, label: str) -> str:
     return f"max|Δ|={worst:.3e}@{wkey or '-'} ({label})"
 
 
+#: T1 的基线版本：**改造前**的 `eval_core.py`。
+#: ⚠️ 不能用 `HEAD`：改造一旦提交，HEAD 就变成"新版本"，基线跟会着漂 ⇒ 判据自废（2026-11-27 实测：
+#: 提交 `00d36b87` 之后 5 条 T1x 全红，报"新增键=[]"）。这里钉死改造前的那个提交。
+BASE_REV = "114fc7d6"
+
+
 def load_head_module():
-    """把 `git show HEAD:apps/research_lab/eval_core.py` 装成独立模块（T1 的基线）。"""
+    """把 `git show <BASE_REV>:apps/research_lab/eval_core.py` 装成独立模块（T1 的基线）。"""
     src = subprocess.run(
-        ["git", "-C", str(REPO), "show", "HEAD:apps/research_lab/eval_core.py"],
+        ["git", "-C", str(REPO), "show", f"{BASE_REV}:apps/research_lab/eval_core.py"],
         capture_output=True, check=True).stdout
     d = Path(tempfile.mkdtemp(prefix="eval_head_"))
     p = d / "eval_core_head.py"

@@ -651,22 +651,36 @@ def scenario(side: str = "long", objective: str = "mix") -> str:
     # 用 eval_core 的常量（`narrow_loop` 不导出 BARS_YEAR；写 getattr(NL,…) 会静默回退 2190=4h）
     bar_h = 365.0 * 24.0 / float(getattr(eval_core, "BARS_YEAR", 2190) or 2190)
     if objective == "price":
+        # 2026-11-27 12:34 老板 m05328「赔率优先」：**只有盈亏比是硬闸**，胜率只报告不判
+        # ⇒ 文案必须跟着开关注明，否则会被读成「胜率仍要 ≥60%」（11-27 实测踩过：
+        # `NL.WIN_RATE_MIN or 0.60` 在闸关掉时仍印 60%）。
+        _gates_txt = []
+        if NL.PAYOFF_MIN > 0:
+            _gates_txt.append(f"盈亏比 >{NL.PAYOFF_MIN:g}")
+        if NL.WIN_RATE_MIN > 0:
+            _gates_txt.append(f"基础胜率 ≥{NL.WIN_RATE_MIN:.0%}")
+        else:
+            _gates_txt.append("胜率**只报告、不判闸**（赔率优先）")
         book += ("\n🔴 本轮只认**纯价格腿**：排序指标 = `price_net_ann`（价格腿年化 − 成本腿年化，"
                  "**已剔除资金费**）。资金费腿只报告、不进排序、不进合格判据。\n"
                  "🔴 **禁止**在因子里读取资金费列（`$funding_sum` / `$funding_n`）——"
                  "资金费 carry 已单独注册成正式策略，本轮找的是**价格腿**上的 alpha。\n"
                  f"🔴 老板口径：换手放宽到 ≤{NL.MAX_TURNOVER:g} 次/天；"
-                 f"盈亏比最好 >{NL.PAYOFF_MIN or 1.5:g}、基础胜率 ≥{(NL.WIN_RATE_MIN or 0.60):.0%}"
-                 "（逐回合统计、纯价格腿口径）。")
+                 + "；".join(_gates_txt) + "（逐回合统计、纯价格腿口径）。")
+    _gate_line = ""
+    if NL.PAYOFF_MIN > 0 or NL.WIN_RATE_MIN > 0:
+        _gate_line = (f"· 盈亏比≥{NL.PAYOFF_MIN:g}" if NL.PAYOFF_MIN > 0 else "") + \
+                     (f" · 胜率≥{NL.WIN_RATE_MIN:.0%}" if NL.WIN_RATE_MIN > 0 else "") + \
+                     "\n（逐回合统计、纯价格腿口径）。"
     return f"""\
 # 场景（固定，不可改）
 加密 USDT 永续，{bar_h:g}h 横截面面板：92 只标的、2022-01-01 起，逐日宇宙过滤（当日可交易且 qv_rank≤92）。
 {book}
 成本：taker 5bp/边 + 滑点 5bp/边（= 研究层口径）；资金费按持仓符号真实结算（多头付费、空头收费）。
-评价段：dev = 2021-01-01~2024-12-31（OOS 绝不进反馈，只在最后对 SOTA 跑一次）。
+评价段：dev = {eval_core.DEV_START}~{eval_core.DEV_END}（OOS 绝不进反馈，只在最后对 SOTA 跑一次）。
 反向闸（全过才算合格）：净年化>0 · 超额>0 · 卖出≥30 次 · 单年贡献≤70% ·
-{NL.MIN_TURNOVER:g}≤换手/天≤{NL.MAX_TURNOVER:g} · 覆盖≥0.9
-{f"· 盈亏比≥{NL.PAYOFF_MIN:g} · 胜率≥{NL.WIN_RATE_MIN:.0%}（纯价格腿逐回合）" if (NL.PAYOFF_MIN > 0 or NL.WIN_RATE_MIN > 0) else ""}。
+{NL.MIN_TURNOVER:g}≤换手/天≤{NL.MAX_TURNOVER:g} · 覆盖≥0.9 · 头腰差>0bp
+{_gate_line}
 """
 
 
