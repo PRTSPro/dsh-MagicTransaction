@@ -1268,8 +1268,9 @@ def raw_plan(*, refresh: bool = False, datasets=None, freqs=None) -> dict:
     🔴 **2026-11-10（层次一 · 按组收窄；老板批的"源头优化"第一步）**：
     `datasets` / `freqs` 给了就**只读命中组的 `.meta`**。`classify_ident()` 是**纯字符串解析、
     零 I/O** ⇒ 过滤本身免费，而且**语义精确**（命中组仍然读它的**全部**文件 ⇒ `plan_days` 的
-    `raw`/`partial`/`windows`/`idents` 四个键与全量**逐值相同**；判据 =
-    `工作区/加密域重构_W5/_probe_plan_equiv.py --check`）。
+    `raw`/`partial`/`windows`/`idents` 四个键与全量**逐值相同**；判据 = `--self-test` ㉛g
+    （原判据 `工作区/加密域重构_W5/_probe_plan_equiv.py --check` 已在 2026-11 工作区清理中丢失 ——
+    指向不存在的文件 = 假绿；2026-11-28 改成常驻自检，伪造原始层比对全量 vs 收窄）。
     实测（2026-11-10，523,177 份文件）：全量读 484,652 份 `.meta` = **354s**；
     只做 `kline|1d`（B10 回填的口径）时 ~31k 份 ≈ **23s（~15×）**。
 
@@ -5657,6 +5658,68 @@ def self_test() -> int:
             "（删掉任一 ⇒ 回到每天全量读 655,639 份 `.meta` ⇒ b2 又被 900s 砍成 124）",
             "_reuse_ok(" in _src31 and '"schema": 3' in _src31
             and '"dirs": _all_dirs' in _src31 and "_dirs_now" in _src31)
+        # ㉛g `raw_plan` **按组收窄的等价性**：原判据 `工作区/加密域重构_W5/_probe_plan_equiv.py`
+        #     已在 2026-11 工作区清理中丢失（docstring 曾指向一个不存在的文件 = 假绿）
+        #     ⇒ 改成常驻自检：伪造原始层，全量跑一次、只收窄 `kline|1d` 跑一次，
+        #       该组的 `idents`/`plan_days` 四键必须**逐值相同**（收窄不许改变命中组的语义）。
+        import tempfile as _tf31
+        # ⚠️ 一律改 `globals()[...]`（不写裸赋值）：本函数里一旦出现 `classify_ident = …`
+        #    就会把它变成 self_test 的**局部变量** ⇒ 前面 ㉒ 那几处调用当场 UnboundLocalError。
+        _real31 = (RAWLAYER.iter_stored, RAWLAYER.read_meta, globals()["classify_ident"],
+                   globals().get("RAWPLAN_PATH"))
+        try:
+            with _tf31.TemporaryDirectory() as _td31:
+                _dd31 = Path(_td31)
+                _metas31 = {
+                    ("2026-11-01", "BTCUSDT.klines.1d"): {"cover": {"src": "payload",
+                                                                   "start": "2025-01-01",
+                                                                   "end": "2026-11-01"}},
+                    ("2026-11-02", "BTCUSDT.klines.1d"): {"cover": {"src": "payload",
+                                                                   "start": "2025-01-01",
+                                                                   "end": "2026-11-02"}},
+                    ("2026-11-03", "ETHUSDT.funding"):   {"cover": {"src": "payload",
+                                                                   "start": "2024-01-01",
+                                                                   "end": "2026-11-03"}},
+                }
+
+                def _it31(_dom):
+                    for _d, _i in _metas31:
+                        yield _d, _i, (_dd31 / _d / (_i + ".gz"))
+
+                # ⚠️ 日目录必须**真建出来**：`_dirs_now[day]` 取自 `p.parent.stat()`，
+                #    目录不存在 ⇒ OSError ⇒ None ⇒ 文件级复用永远不生效（fixture 假红，
+                #    2026-11-28 第一版就栽在这：skipped=0 / metas=2）。
+                for _d in {d for d, _i in _metas31}:
+                    (_dd31 / _d).mkdir(parents=True, exist_ok=True)
+
+                RAWLAYER.iter_stored = _it31                        # type: ignore[assignment]
+                RAWLAYER.read_meta = lambda _dom, d, i: dict(_metas31.get((d, i)) or {})
+                globals()["classify_ident"] = (
+                    lambda _i: ("kline", "1d") if _i.endswith(".klines.1d")
+                    else ("funding", "") if ".funding" in _i else None)
+                globals()["RAWPLAN_PATH"] = _dd31 / "plan.json"
+                _full31 = raw_plan(refresh=True)
+                _narrow31 = raw_plan(datasets=("kline",), freqs=("1d",), refresh=True)
+            _pd31 = plan_days(_full31).get(("kline", "1d"))
+            _pn31 = plan_days(_narrow31).get(("kline", "1d"))
+            chk("㉛g 按组收窄等价：`kline|1d` 的 `plan_days` 四键与 `idents` 逐值不变，"
+                "且未命中的 `funding` 组不进结果（收窄只筛组、不动命中组语义）",
+                _pd31 is not None and _pn31 is not None and _pd31 == _pn31
+                and _full31["groups"]["kline|1d"]["idents"]
+                == _narrow31["groups"]["kline|1d"]["idents"]
+                and ("funding|-" in _full31["groups"])
+                and not any(_g.startswith("funding|") for _g in _narrow31["groups"]),
+                f"full={sorted(_full31['groups'])} narrow={sorted(_narrow31['groups'])}"
+                f" eq={_pd31 == _pn31}")
+            chk("㉛g2 收窄时**文件级复用照旧生效**（`_prev` 与 `refresh` 无关 ⇒ "
+                "收窄跑也要免读，否则换组重跑又要全量读一遍）",
+                _narrow31["skipped_meta"] >= 2 and _narrow31["files"] == 3
+                and _narrow31["metas"] == 0,
+                f"skipped={_narrow31['skipped_meta']} metas={_narrow31['metas']}")
+        finally:
+            RAWLAYER.iter_stored, RAWLAYER.read_meta = _real31[0], _real31[1]
+            globals()["classify_ident"] = _real31[2]
+            globals()["RAWPLAN_PATH"] = _real31[3]
     except Exception as e:                                       # noqa: BLE001
         fail += 1
         print(f"  ✗ 原始层窗口清单三级指纹自检异常：{type(e).__name__}: {e}")
