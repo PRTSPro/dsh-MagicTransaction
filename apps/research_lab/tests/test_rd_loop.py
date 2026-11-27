@@ -1299,6 +1299,41 @@ def main() -> int:
        fb38d.decision is True and loop38b.feedback_blocked is False,
        f"decision={fb38d.decision} blocked={loop38b.feedback_blocked}")
 
+    # ---------------- T39 换仓口径真的接到挖掘主链（2026-11-27 老板 m05694
+    # 「为什么现在是每根都换？它半衰期 12 根…不是说按照半衰期来的吗？」）
+    # 背景：`--rank-l1` 上线时只把 hl 接到 `l2_report()`（report-only），主链 `NL.evaluate()`
+    # 仍走 eval_core 缺省（滞回带 + 逐 bar 重排）⇒ 换手 1.38/天、九条闸全在"没人打算用的模板"下判。
+    # 本用例让 NL.evaluate 回显实参：rank_l1 开 ⇒ 必须 hl_rebalance=True + hold_band=False；
+    # rank_l1 关 ⇒ 三个新参一个都不许出现（老 run 逐位可比）。
+    _saw39: list[dict] = []
+    _orig_eval39 = NL.evaluate
+    try:
+        def _ev39(path, pnl=None, **kw):
+            _saw39.append(dict(kw))
+            return {"ok": True, "metrics": {"L1分": 0.3, "纯价格腿年化(dev)": 0.1},
+                    "legs": {}, "gates": {"净年化>0": True}}
+
+        NL.probe_exec = lambda path, pnl: (_good_series(pnl), "")
+        NL.evaluate = _ev39
+        out39 = Path(tempfile.mkdtemp())
+        l39 = RL.RdLoop(panel, out39, sel={}, llm=FakeLLM(hyp_seq=["换仓口径机制"], plan_count=1),
+                        tasks_per_round=1, rank_l1=True)
+        l39.run_loops(1)
+        ok("T39 rank_l1 主链必须按半衰期换仓（hl_rebalance=True + hold_band=False）",
+           bool(_saw39) and _saw39[0].get("hl_rebalance") is True
+           and _saw39[0].get("hold_band") is False,
+           f"实参={sorted(_saw39[0]) if _saw39 else '—'} hl={_saw39[0].get('hl_rebalance') if _saw39 else '—'}")
+        _saw39.clear()
+        out39b = Path(tempfile.mkdtemp())
+        l39b = RL.RdLoop(panel, out39b, sel={}, llm=FakeLLM(hyp_seq=["老口径机制"], plan_count=1),
+                         tasks_per_round=1)          # ← 不传 rank_l1
+        l39b.run_loops(1)
+        ok("T39b 非 rank_l1（老口径）⇒ 三个换仓新参一个都不传（历史 run 逐位可比）",
+           bool(_saw39) and "hl_rebalance" not in _saw39[0] and "hold_band" not in _saw39[0],
+           f"实参={sorted(_saw39[0]) if _saw39 else '—'}")
+    finally:
+        NL.evaluate = _orig_eval39
+
     print(f"\n=== PASS={PASS} FAIL={FAIL} ===")
     return 0 if FAIL == 0 else 1
 

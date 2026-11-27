@@ -347,6 +347,63 @@ def main() -> int:
        f"{ev_pos_off['metrics']['净年化(可交易,dev)']:.4f} vs "
        f"{ev_pos_on['metrics']['净年化(可交易,dev)']:.4f}")
 
+    # T9 换仓口径（2026-11-27 老板 m05694「为什么现在是每根都换？它半衰期 12 根」）：
+    #   ① 缺省（三个新参都不传）⇒ 传给 sim 的 kw 里**不许出现** hold_band / rebalance_bars
+    #      （老读数逐位不变的硬保证）②`hl_rebalance=True` ⇒ 必须显式传 hold_band=False +
+    #      正整数 rebalance_bars，并在 metrics 里留痕 ③显式 rebalance_bars 优先于半衰期。
+    _orig_sim = EC.simulate_strategy
+    _seen: list[dict] = []
+
+    def _spy(*a, **k):
+        _seen.append(dict(k))
+        return _orig_sim(*a, **k)
+
+    def _grab(n=1):
+        try:
+            z = _seen.pop()
+        except IndexError:
+            return None
+        return z
+
+    EC.simulate_strategy = _spy
+    try:
+        _seen.clear()
+        NL.evaluate(tmp8b, p8, auto_flip=False)
+        kw0 = _grab()
+        ck("T9 缺省不传换仓参数 ⇒ sim kw 无 hold_band / rebalance_bars（老读数逐位不变的保证）",
+           kw0 is not None and "hold_band" not in kw0 and "rebalance_bars" not in kw0,
+           f"kw 里多出 = {sorted(set(kw0 or {}) & {'hold_band', 'rebalance_bars'})}")
+        _seen.clear()
+        ev_hl = NL.evaluate(tmp8b, p8, auto_flip=False, hl_rebalance=True)
+        kw1 = _grab()
+        ck("T9b hl_rebalance=True ⇒ hold_band=False + 正整数 rebalance_bars（半衰期换仓真接进 sim）",
+           kw1 is not None and kw1.get("hold_band") is False
+           and isinstance(kw1.get("rebalance_bars"), int) and kw1["rebalance_bars"] >= 1,
+           f"hold_band={None if kw1 is None else kw1.get('hold_band')} "
+           f"rebalance_bars={None if kw1 is None else kw1.get('rebalance_bars')}")
+        ck("T9c hl_rebalance ⇒ metrics 留痕写清口径（否则读者分不清是半衰期还是滞回带）",
+           ev_hl.get("ok") and isinstance(ev_hl["metrics"].get("换仓口径"), str)
+           and "半衰期" in ev_hl["metrics"]["换仓口径"]
+           and ev_hl["metrics"].get("半衰期(根)") == kw1.get("rebalance_bars"),
+           f"口径={ev_hl.get('metrics', {}).get('换仓口径')} "
+           f"半衰期={ev_hl.get('metrics', {}).get('半衰期(根)')}")
+        _seen.clear()
+        NL.evaluate(tmp8b, p8, auto_flip=False, hl_rebalance=True, rebalance_bars=48)
+        kw2 = _grab()
+        ck("T9d 显式 rebalance_bars 优先（可做敏感性扫描）",
+           kw2 is not None and kw2.get("rebalance_bars") == 48 and kw2.get("hold_band") is False,
+           f"rebalance_bars={None if kw2 is None else kw2.get('rebalance_bars')}")
+        # 口径切换必须真的改变读数（用真实 4h 面板跑，别只验证参数字符串）
+        _seen.clear()
+        _hl_turn = ev_hl["metrics"].get("换手/天")
+        ck("T9e 半衰期口径下换手显著低于逐 bar 重排（不是只换了标签）",
+           isinstance(_hl_turn, (int, float))
+           and isinstance(ev_pos_off["metrics"].get("换手/天"), (int, float))
+           and _hl_turn < ev_pos_off["metrics"]["换手/天"],
+           f"半衰期 {_hl_turn} vs 滞回带 {ev_pos_off['metrics'].get('换手/天')}")
+    finally:
+        EC.simulate_strategy = _orig_sim
+
     print(f"\nPASS={PASS} FAIL={FAIL}")
     return 0 if FAIL == 0 else 1
 

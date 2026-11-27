@@ -122,6 +122,10 @@ TOPNEXT_MIN = float(os.environ.get("ADATA_NARROW_TOPNEXT_MIN", "0"))
 #: dev 净 +37.2% ≈ 92 只买入持有 +38.56% ⇒ 它不是 alpha，是「选 10 只 ≈ 买 92 只」。
 #: 0.05/天 = 平均持仓约 20 天，一年仍有 18 次换手 —— 低于此视为没有主动管理。
 MIN_TURNOVER = float(os.environ.get("ADATA_NARROW_MIN_TURNOVER", "0.05"))
+#: 半衰期算不出时的兜底换仓间隔（根）。12 根 = 4h 下 2 天 / 1h 下半天，
+#: 与 `rd_loop.L2_HL_FALLBACK` 同值（两处都是"拿不到半衰期就用这个"）。
+#: 2026-11-27 老板 m05694 要求主口径按半衰期换仓，这条兜底保证"算不出也不会退回逐 bar"。
+HL_FALLBACK = int(os.environ.get("ADATA_NARROW_HL_FALLBACK", "12"))
 #: 轮次方向编排（老板 2026-11-25 令「超跌反弹 + 突破形成趋势两个方向」）。
 #: 🔴 实测教训：种子 v2 里写了方向 B，但 5 轮里 agent 全选了方向 A（超跌反弹），
 #: 方向清单形同摆设。改成按轮次**强制交替**，并在 prompt 里点名「本轮只许走 X」。
@@ -710,7 +714,30 @@ def _l1_headline(s, panel: pd.DataFrame, *, start: str, end: str,
         return (None, {"err": f"{type(exc).__name__}: {exc}"})
 
 
-def evaluate(path: Path, panel: pd.DataFrame, *, auto_flip: bool = False) -> dict:
+def _half_life(s, panel: pd.DataFrame, start: str, end: str) -> int | None:
+    """该因子自己的 IC 半衰期（根），算不出返回 None（**不编数**）。
+
+    2026-11-27 老板 m05694：「为什么现在是每根都换？它半衰期 12 根…不是说按照半衰期来的吗？」
+    ⇒ 换仓节奏必须由**信息半衰期**决定，不能沿用滞回带的「逐 bar 重排」。
+    半衰期只依赖 IC 的衰减形状（与方向无关），所以这里直接吃 `factor_metrics` 的口径；
+    延迟 0.9s（实测 r4_h2），可以每因子都算。
+    """
+    try:
+        import factor_metrics as FM  # 延迟导入：避免 narrow_loop 顶层的循环/启动成本
+        d = FM.l1_metrics(s, panel, start=start, end=end)
+    except Exception:  # noqa: BLE001 - 算不出半衰期是"退化"，退回到显式常量
+        return None
+    hl = d.get("half_life_bars") if isinstance(d, dict) else None
+    try:
+        hl = int(hl) if hl is not None else None
+    except (TypeError, ValueError):
+        return None
+    return hl if (hl is not None and hl >= 1) else None
+
+
+def evaluate(path: Path, panel: pd.DataFrame, *, auto_flip: bool = False,
+             hold_band: bool | None = None, rebalance_bars: int | None = None,
+             hl_rebalance: bool = False) -> dict:
     """评 **dev 段**（2021-01-01~2024-12-31），OOS 绝不进反馈循环。
 
     ## 2026-11-25 老板令：主评分改「可交易口径」
@@ -744,6 +771,13 @@ def evaluate(path: Path, panel: pd.DataFrame, *, auto_flip: bool = False) -> dic
 
     反向闸不通过时 `ok=True` 但 `qualified=False` 并把理由写进 `gates` ——
     让 agent 看到「你分数高但不算数」，而不是被静默丢掉。
+
+    ## 换仓口径（2026-11-27 老板 m05694）
+
+    缺省（三个新参都不传）= **滞回带 + 逐 bar 重排**（历史口径，逐位可比）。
+    `hl_rebalance=True` = **按该因子的 IC 半衰期换仓**（`hold_band=False`、
+    `rebalance_bars=半衰期`），这才是老板要的口径：中间 H 根不动，到点才重排一次。
+    换手/赔率/胜率/价腿/九条闸全部在这个口径下算，所以读数与"真打算怎么交易"一致。
     """
     s, err = probe_exec(path, panel)
     if s is None:
@@ -758,10 +792,25 @@ def evaluate(path: Path, panel: pd.DataFrame, *, auto_flip: bool = False) -> dic
     if auto_flip and isinstance(rank_ic, float) and rank_ic < 0:
         s = -s
         flip = True
+    # 换仓口径（2026-11-27 老板 m05694）：只有显式要求/传参时才改，缺省一键不加 ⇒ 老读数逐位不变。
+    sim_kw: dict = {}
+    hl_used: int | None = None
+    if hl_rebalance:
+        if hold_band is None:
+            hold_band = False          # 半衰期换仓：中间不动，没有"掉出前 10 才卖"的带
+        if rebalance_bars is None:
+            hl_used = _half_life(s, panel, eval_core.DEV_START, eval_core.DEV_END)
+            rebalance_bars = int(hl_used) if hl_used else HL_FALLBACK
+    if hold_band is not None:
+        sim_kw["hold_band"] = bool(hold_band)
+    if rebalance_bars is not None:
+        sim_kw["rebalance_bars"] = max(1, int(rebalance_bars))
+        if hl_used is None and hl_rebalance:
+            hl_used = sim_kw["rebalance_bars"]
     sim = eval_core.simulate_strategy(
         s, panel, top_n=TOP_N, exit_rank=EXIT_RANK,
         bottom_n=BOTTOM_N, exit_rank_short=EXIT_RANK_SHORT, weight_mode=WEIGHT_MODE,
-        start=eval_core.DEV_START, end=eval_core.DEV_END)
+        start=eval_core.DEV_START, end=eval_core.DEV_END, **sim_kw)
     if not sim.get("n_days"):
         return {"ok": False,
                 "err": (f"可交易口径 days(dev)=0 —— 没有任何 bar 进入统计"
@@ -832,6 +881,12 @@ def evaluate(path: Path, panel: pd.DataFrame, *, auto_flip: bool = False) -> dic
         # 按 IC 定向的留痕：`翻向=True` ⇒ 上面的所有读数都是**取负之后**的（= 反向族正面立项）
         "翻向(auto_flip)": flip,
         "RankIC(dev,正向)": rank_ic,
+        # 换仓口径留痕（2026-11-27 老板 m05694）：不写清楚，读者分不清这份读数是
+        # 「按半衰期换仓」还是「滞回带逐 bar 重排」—— 同一因子两者可以差几十个百分点。
+        "换仓口径": (f"半衰期 {hl_used} 根" if hl_used
+                    else ("指定 {0} 根".format(sim_kw["rebalance_bars"]) if "rebalance_bars" in sim_kw
+                          else "滞回带(每根重排)")),
+        "半衰期(根)": hl_used,
         # —— 口径标记：这些读数**只对 dev 有效**，不能当 OOS 结论
         "口径": f"可交易(池={len(panel.index.get_level_values(0).unique())}只,"
                 f"进{TOP_N}出{EXIT_RANK},成本{sim.get('cost_rate'):.4f})",
@@ -858,7 +913,9 @@ def _ls_group(sim: dict) -> dict:
 
 
 def evaluate_ls(short_path: Path, panel: pd.DataFrame, *, long_s,
-                start: str | None = None, end: str | None = None) -> dict:
+                start: str | None = None, end: str | None = None,
+                hold_band: bool | None = None, rebalance_bars: int | None = None,
+                hl_rebalance: bool = False) -> dict:
     """做法 B 的评价：**固定多头 + 候选空头**，三组同口径对照。
 
     2026-11-26 老板令（「走 B」）—— 目的不是再挖一条多头，而是回答
@@ -875,6 +932,9 @@ def evaluate_ls(short_path: Path, panel: pd.DataFrame, *, long_s,
     多头腿本身就能把数字撑起来，那与空头因子无关。
 
     `start/end` 缺省 = dev 段；OOS 只在循环结束后对最终候选算一次（不许进反馈循环）。
+
+    换仓口径（2026-11-27 老板 m05694）：同 `evaluate()` —— 缺省滞回带逐 bar 重排；
+    `hl_rebalance=True` 时按**空头因子自己的** IC 半衰期换仓（`hold_band=False`）。
     """
     if long_s is None:
         return {"ok": False, "err": "固定多头因子没加载成功（long_s=None），拒绝评价"}
@@ -882,8 +942,19 @@ def evaluate_ls(short_path: Path, panel: pd.DataFrame, *, long_s,
     if s_sh is None:
         return {"ok": False, "err": err, "side": "short"}
     rng = dict(start=start or eval_core.DEV_START, end=end or eval_core.DEV_END)
+    # 换仓口径：缺省一键不加（老读数逐位不变）；`hl_rebalance` 时按空头因子半衰期换仓。
+    if hl_rebalance:
+        if hold_band is None:
+            hold_band = False
+        if rebalance_bars is None:
+            _hl = _half_life(s_sh, panel, rng["start"], rng["end"])
+            rebalance_bars = int(_hl) if _hl else HL_FALLBACK
     kw = dict(top_n=TOP_N, exit_rank=EXIT_RANK, exit_rank_short=EXIT_RANK_SHORT,
               weight_mode=WEIGHT_MODE, **rng)
+    if hold_band is not None:
+        kw["hold_band"] = bool(hold_band)
+    if rebalance_bars is not None:
+        kw["rebalance_bars"] = max(1, int(rebalance_bars))
     indep = eval_core.simulate_strategy(long_s, panel, bottom_n=BOTTOM_N,
                                         short_factor=s_sh, **kw)
     if not indep.get("n_days"):
@@ -960,6 +1031,12 @@ def evaluate_ls(short_path: Path, panel: pd.DataFrame, *, long_s,
         "口径": (f"做法B(固定多头+候选空头,池={len(panel.index.get_level_values(0).unique())}只,"
                  f"进{TOP_N}出{EXIT_RANK}/空{TOP_N}出{EXIT_RANK_SHORT},"
                  f"成本{indep.get('cost_rate'):.4f})"),
+        # 换仓口径留痕（2026-11-27 老板 m05694）：与 `evaluate()` 同名同义。
+        "换仓口径": (f"半衰期 {kw['rebalance_bars']} 根" if hl_rebalance
+                    else ("指定 {0} 根".format(kw["rebalance_bars"]) if "rebalance_bars" in kw
+                          else "滞回带(每根重排)")),
+        "半衰期(根)": (int(kw["rebalance_bars"])
+                      if (hl_rebalance and "rebalance_bars" in kw) else None),
         "scope": "dev-only", "h": eval_core.H_ALT,
         "qualified": all(gates.values()),
     }

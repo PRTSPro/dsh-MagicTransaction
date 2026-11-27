@@ -1204,16 +1204,26 @@ class RdLoop:
             return exp
         exp.scores = s
         if self.side == "short":
-            ev = (self._soft_evaluate(path, lambda: NL.evaluate_ls(path, self.panel, long_s=self.long_s))
-                  if exp.soft_issues else NL.evaluate_ls(path, self.panel, long_s=self.long_s))
+            _hkw_sh = dict(hl_rebalance=True, hold_band=False) if self.rank_l1 else {}
+            ev = (self._soft_evaluate(path, lambda: NL.evaluate_ls(
+                      path, self.panel, long_s=self.long_s, **_hkw_sh))
+                  if exp.soft_issues else NL.evaluate_ls(
+                      path, self.panel, long_s=self.long_s, **_hkw_sh))
             metric_key = "空头腿超额(dev)"
             if self.objective == "price":
                 metric_key = "纯价格腿增量(dev)"
         else:
             # 2026-11-27 老板 m05029「反向族正面立项…根据 IC 的用法决定怎么用」：
             # 新口径（`--rank-l1`）下按 **dev 段** IC 符号自动定向；老口径缺省不翻（逐位可比）。
-            ev = (self._soft_evaluate(path, lambda: NL.evaluate(path, self.panel, auto_flip=self.rank_l1))
-                  if exp.soft_issues else NL.evaluate(path, self.panel, auto_flip=self.rank_l1))
+            # 🔴 2026-11-27 老板 m05694「为什么现在是每根都换？它半衰期 12 根」：
+            # 新口径同时把换仓改成**半衰期**（`hl_rebalance=True` ⇒ `hold_band=False`、
+            # `rebalance_bars=该因子 IC 半衰期`），否则换手/赔率/价腿/九条闸评的都是
+            # "滞回带 + 逐 bar 重排"这个没人打算用的模板。
+            _hkw = dict(hl_rebalance=True, hold_band=False) if self.rank_l1 else {}
+            ev = (self._soft_evaluate(path, lambda: NL.evaluate(
+                      path, self.panel, auto_flip=self.rank_l1, **_hkw))
+                  if exp.soft_issues else NL.evaluate(
+                      path, self.panel, auto_flip=self.rank_l1, **_hkw))
             metric_key = "超额(同池,dev)"
             if self.objective == "price":
                 # 2026-11-26 老板令：新挖掘要求**纯价格腿**（剔除资金费）的收益
