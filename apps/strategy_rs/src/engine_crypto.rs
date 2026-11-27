@@ -3727,6 +3727,17 @@ impl BarExec<'_> {
                 return Ok(());
             }
         }
+        // ---------- 契约 v10：新决策撤旧挂单（cancel-replace，2026-11-27）----------
+        //
+        // 同一标的来了新决策 ⇒ 簿上旧挂单表达的是**已被推翻的意图**，必须撤掉再谈新单。
+        // 🔴 不撤的后果（2026-11-26 实测）：1h 网格策略每根 bar 都挂一次限价单、GTC 从不撤，
+        //    簿上越攒越多、价格一触及就逐个成交 ⇒ 敞口被堆到目标敞口的 2.6 倍
+        //    （`gross_mean 2.63` vs 目标 0.95；`resting_cancelled` 恒 0），
+        //    限价模式的绩效读数**全部作废** —— 那不是"限价省成本"，是偷偷加了杠杆。
+        // 放在订单类型分派**之前**：市价决策同样要撤（意图变了就别留幽灵单）。
+        if self.resting.has(&d.ts_code) {
+            self.cancel_resting(&d.ts_code, "replaced");
+        }
         // ---------- 契约 v10：订单类型（限价单 / 条件单）----------
         //
         // 市价单（缺列/NULL/`order_type=MARKET`）直接走下面的缺省路径（旧行为逐位不变）；
@@ -3925,6 +3936,21 @@ impl BarExec<'_> {
                 Ok(())
             }
         }
+    }
+
+    /// **撤掉某标的在簿的全部挂单**（cancel-replace），逐笔计入 `cancelled_n`（理由 `replaced`）。
+    ///
+    /// 为什么需要它：GTC 限价单会一直留在簿上等成交，而策略每根 bar 都可能推翻自己上一根
+    /// 的意图。没有撤单手段时，旧单与新单会在同一根 bar 里叠加成交（实测敞口涨到目标 2.6 倍）。
+    /// 语义故意"全撤"：同一标的同一时刻只认**最新一条决策**的目标，不做多单并存。
+    ///
+    /// 返回撤掉的笔数；`0` = 本来就没挂单（最常见的路径，不动任何计数）。
+    fn cancel_resting(&mut self, code: &str, reason: &str) -> usize {
+        let n = self.resting.take(code).len();
+        for _ in 0..n {
+            self.resting.note_cancel(reason);
+        }
+        n
     }
 
     /// **挂单续成交**（③e，契约 v10）：该标的每根 bar 复查簿上未成交的单。
@@ -10848,6 +10874,77 @@ mod tests {
             "成交在触及的那根 bar"
         );
         assert!(s.orders.leftover.is_empty(), "已成的不该留在簿上");
+    }
+
+    /// **判据⑧：同一标的来了新决策 ⇒ 旧挂单必须被撤（cancel-replace）。**
+    ///
+    /// t0 挂 LIMIT 98（t1 的 low=99 够不到 ⇒ 进簿）；t1 又挂 LIMIT 97（新决策）⇒ t0 那张应被撤。
+    /// t2 的 `low=96.5` 同时够得到 97 与 98 —— 只有**后来那张**能成交。
+    /// **能变红**：删掉 `execute` 里的 `cancel_resting` ⇒ 两张单都在簿上、`filled_n=2`、成交额翻倍。
+    #[test]
+    fn new_decision_replaces_working_limit_order() {
+        let b = ohlc(&[
+            ("2026-10-01 00:00:00", 100.0, 100.0, 100.0, 100.0),
+            ("2026-10-01 00:01:00", 100.0, 101.0, 99.0, 100.0), // 98 够不到 ⇒ 挂单
+            ("2026-10-01 00:02:00", 97.0, 98.5, 96.5, 97.5),    // 同时够得到 97 与 98
+        ]);
+        let bars: Vec<&str> = b.iter().map(String::as_str).collect();
+        let (p, q) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &[
+                "'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,'LIMIT',98.0,NULL,'GTC'",
+                "'BTCUSDT','2026-10-01 00:01:00','buy',1.0,false,'LIMIT',97.0,NULL,'GTC'",
+            ],
+        );
+        let s = run(&Store::open_ex(&p, &q, None).expect("open"), &cfg()).expect("run");
+        assert_eq!(
+            s.orders.cancelled_n, 1,
+            "旧挂单必须被撤一次（实测 {:?}）",
+            s.orders.cancel_by_reason
+        );
+        assert!(
+            s.orders.cancel_by_reason.contains_key("replaced"),
+            "撤单理由要能回答『为什么没成交』：{:?}",
+            s.orders.cancel_by_reason
+        );
+        // 新决策那张在激活根就成交（参考价 97 == 限价 97）⇒ 直接进 `trades`，
+        // **不计** `filled_n`（`OrderStats::filled_n` 的口径 = 挂单后续成交）。
+        assert_eq!(
+            s.orders.filled_n, 0,
+            "激活根当场成交不计挂单成交数：{:?}",
+            s.orders
+        );
+        assert_eq!(s.trades.len(), 1, "{:?}", s.trades);
+        assert_eq!(s.trades[0].price, 97.0, "成交的是新限价 97，不是旧 98");
+    }
+
+    /// **判据⑨：市价决策同样要撤掉同标的的在簿挂单**（意图被推翻，别留幽灵单）。
+    ///
+    /// t0 挂 LIMIT 98 进簿；t1 改主意发市价买 ⇒ 旧单被撤、市价在 t2 开盘 100 成交；
+    /// 若幽灵单还在，t3（`low=96`）会再以 98 成交一笔 ⇒ `trades.len()` 变 2。
+    #[test]
+    fn market_decision_cancels_working_limit_order() {
+        let b = ohlc(&[
+            ("2026-10-01 00:00:00", 100.0, 100.0, 100.0, 100.0),
+            ("2026-10-01 00:01:00", 100.0, 101.0, 99.0, 100.0),
+            ("2026-10-01 00:02:00", 100.0, 100.5, 99.5, 100.0),
+            ("2026-10-01 00:03:00", 100.0, 100.0, 96.0, 97.0),
+        ]);
+        let bars: Vec<&str> = b.iter().map(String::as_str).collect();
+        let (p, q) = fixture_dec_cols(
+            &bars,
+            ORDER_COLS,
+            &[
+                "'BTCUSDT','2026-10-01 00:00:00','buy',1.0,false,'LIMIT',98.0,NULL,'GTC'",
+                "'BTCUSDT','2026-10-01 00:01:00','buy',1.0,false,NULL,NULL,NULL,NULL",
+            ],
+        );
+        let s = run(&Store::open_ex(&p, &q, None).expect("open"), &cfg()).expect("run");
+        assert_eq!(s.orders.cancelled_n, 1, "市价决策也要撤旧挂单");
+        assert_eq!(s.trades.len(), 1, "不该有幽灵单补成交：{:?}", s.trades);
+        assert_eq!(s.trades[0].price, 100.0, "市价按 t2 开盘成交");
+        assert!(s.orders.leftover.is_empty(), "簿上不该留单");
     }
 
     /// **判据⑦：IOC 未立即成交 ⇒ 撤单（不挂单）；GTX 会成交 ⇒ 撤单（post-only）。**
