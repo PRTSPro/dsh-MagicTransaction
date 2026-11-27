@@ -1264,6 +1264,41 @@ def main() -> int:
        and "2021-01-01" not in RL.scenario("long", "price"),
        f"{EC.DEV_START}~{EC.DEV_END}")
 
+    # ---------------- T38 `--rank-l1` 下 SOTA 只从**过闸池**里选（2026-11-27 赔率优先）
+    def _mk(mech, metric, gate_ok, task_idx=1):
+        e = fake_exp(mech, metric, code="x")
+        e.task_idx = task_idx
+        e.gates = {"净年化>0": gate_ok, "换手≤0.35/天": gate_ok, "盈亏比≥1.5": gate_ok}
+        return e
+
+    out38 = Path(tempfile.mkdtemp())
+    llm38 = FakeLLM()
+    loop38 = RL.RdLoop(None, out38, sel=[], llm=llm38, dry_run=True, rank_l1=True)
+    hyp38 = RL.Hypothesis(hypothesis="赔率优先", mechanism="赔率优先")
+    bad = [_mk("全不过闸", 0.90, False, 1), _mk("也不过闸", 0.80, False, 2)]
+    fb38 = loop38.feedback(hyp38, bad)
+    ok("T38 rank_l1：都不过闸 ⇒ decision=False 且打上 blocked（不许把不可交易的因子当 SOTA）",
+       fb38.decision is False and loop38.feedback_blocked is True,
+       f"decision={fb38.decision} blocked={loop38.feedback_blocked}")
+    ok("T38b 卡闸提示进了判词 prompt（模型才知道先压换手/做赔率）",
+       bool(llm38.prompts) and "本轮没有任何一条过闸" in llm38.prompts[-1],
+       f"prompt 末段={llm38.prompts[-1][-160:] if llm38.prompts else '—'}")
+    good = [_mk("过闸低分", 0.50, True, 1), _mk("过闸高分", 0.70, True, 2)]
+    fb38c = loop38.feedback(hyp38, good)
+    ok("T38c rank_l1：有过闸候选 ⇒ decision=True，赢家取**过闸池**里分数最高那条（不是全场最高）",
+       fb38c.decision is True and getattr(loop38, "_last_winner", None) is good[1],
+       f"decision={fb38c.decision} winner_metric={getattr(getattr(loop38, '_last_winner', None), 'metric', None)}")
+    mix = [_mk("全场最高但不过闸", 0.99, False, 1), _mk("过闸低分", 0.40, True, 2)]
+    fb38e = loop38.feedback(hyp38, mix)
+    ok("T38e 全场最高那条不过闸 ⇒ 赢家必须让位给过闸那条（0.99 让位给 0.40）",
+       getattr(loop38, "_last_winner", None) is mix[1],
+       f"winner_metric={getattr(getattr(loop38, '_last_winner', None), 'metric', None)}")
+    loop38b = RL.RdLoop(None, Path(tempfile.mkdtemp()), sel=[], llm=FakeLLM(), dry_run=True, rank_l1=False)
+    fb38d = loop38b.feedback(hyp38, bad)
+    ok("T38d 非 rank_l1（老口径）⇒ 不过闸也能刷 SOTA（历史 run 逐位可比，不许顺手改）",
+       fb38d.decision is True and loop38b.feedback_blocked is False,
+       f"decision={fb38d.decision} blocked={loop38b.feedback_blocked}")
+
     print(f"\n=== PASS={PASS} FAIL={FAIL} ===")
     return 0 if FAIL == 0 else 1
 

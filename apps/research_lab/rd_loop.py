@@ -828,6 +828,9 @@ class RdLoop:
         # retries = 429/超时退避次数（★5）；tokens_in/out/usd = ★P4 计量
         self.cost = {"calls": 0, "elapsed": 0.0, "retries": 0,
                      "tokens_in": 0, "tokens_out": 0, "usd": None}
+        # 2026-11-27：`--rank-l1` 下「本轮有没有过闸候选」与「本轮赢家」（SOTA 只从过闸池里选）
+        self.feedback_blocked = False
+        self._last_winner: Experiment | None = None
         # ★P3：每轮 code() 暂存的「保留实现」与「软失败短板」（键 = 因子文件路径）
         self._variants: dict[str, list[dict]] = {}
         self._soft_by_path: dict[str, list[str]] = {}
@@ -1285,12 +1288,27 @@ class RdLoop:
             return e.composite.get("excess_ann")
 
         if cands:
-            best = max([e.metric for e in cands]
-                       + [v for v in (_comp(e) for e in cands) if v is not None])
-            decision = bool(sota_m is None or best > sota_m + 1e-12)
+            # 🔴 2026-11-27（老板「赔率优先」+ 4h 第一轮实测）：`--rank-l1` 下 **SOTA 必须是过闸的因子**。
+            # 实测教训：L1 只认 IC ⇒ 模型刷出「半衰期 2 根、换手 9.5/天、纯价腿 −95%」的因子，
+            # IC t=22 很漂亮但成本吃光（12 条无一过闸），而旧逻辑照样让它当 SOTA ⇒ 搜索被带偏。
+            # 所以：L1 分继续做**演化梯度**（反馈里照样看分数），但"最佳因子"只在**可交易且过闸**的集合里产生；
+            # 一条都不过闸 ⇒ SOTA 不更新，并在反馈里明说「先把换手压回上限、把赔率做上去」。
+            pool = cands
+            if self.rank_l1:
+                pool = [e for e in cands if e.gates and all(e.gates.values())]
+                if not pool:
+                    self.feedback_blocked = True
+            else:
+                self.feedback_blocked = False
+            if pool:
+                best = max([e.metric for e in pool]
+                           + [v for v in (_comp(e) for e in pool) if v is not None])
+                decision = bool(sota_m is None or best > sota_m + 1e-12)
             for e in cands:                       # 单因子排序指标与合成读数取最大，作为该条的"指标"
                 _c = _comp(e)
                 e.metric = float(max([e.metric] + ([_c] if _c is not None else [])))
+            if pool:
+                self._last_winner = max(pool, key=lambda e: e.metric)
         fb = Feedback(decision=decision, mode="heuristic")
         if not ok_exps:
             why = "；".join(f"{e.tasks[0].name}: {e.err[:80]}" for e in exps) if exps else "没有因子"
@@ -1298,7 +1316,7 @@ class RdLoop:
             fb.hypothesis_evaluation = "假设没有被检验（代码没跑起来），不算推翻也不算支持。"
             fb.reason = "先把编译/运行跑通再谈经济逻辑。"
             return fb
-        best_exp = max(cands or ok_exps, key=lambda e: e.metric)
+        best_exp = self._last_winner or max(cands or ok_exps, key=lambda e: e.metric)
         table = ("| 因子 | 机制 | 排序指标 | 换手/天 | ok | 换皮 |\n|:--|:--|--:|--:|:--|:--|\n"
                  + "\n".join(f"| {e.tasks[0].name} | {e.tasks[0].mechanism} | {_num(e.metric)} | "
                              f"{_num((e.metrics or {}).get('换手/天'))} | {e.ok} | "
@@ -1316,7 +1334,10 @@ class RdLoop:
             "- 先看排序指标：多空/空头腿看「空头腿增量」，纯多看「同池超额」；净年化会被 beta 骗。\n"
             "- 换手 >0.5/天 = 成本撑不住，要在判词里点名；<0.05/天 = 退化成买入持有。\n"
             "- 「Replace Best Result」：**任何小改进都算 yes**（RD-Agent 口径），但要引用数字。\n"
-            "- 「换皮」列非空 = 与 SOTA/因子库横截面相关 ≥0.90 ⇒ 它**不算新发现**、不能刷新 SOTA。\n",
+            "- 「换皮」列非空 = 与 SOTA/因子库横截面相关 ≥0.90 ⇒ 它**不算新发现**、不能刷新 SOTA。\n"
+            + ("- 🔴 **本轮没有任何一条过闸** ⇒ SOTA 不更新（这是老板 2026-11-27「赔率优先」的口径）。"
+               "判词必须点名「卡在哪条闸」（换手超上限 / 盈亏比 <1.5 / 净年化为负），"
+               "下一条假设要先把那条闸做绿，再谈把分数抬高。\n" if self.feedback_blocked else ""),
             f"# 输出\n{FB_SCHEMA_5}"])
         try:
             txt, _ = self._ask(prompt, max_tokens=6000)
@@ -1382,11 +1403,12 @@ class RdLoop:
         ok_exps = [e for e in exps if e.ok and e.metric is not None]
         best = max(ok_exps, key=lambda e: e.metric) if ok_exps else exps[0]
         self.trace.hist.append((hyp, best, fb))
-        # SOTA / 因子库 / 停滞计数（只看本轮最好的那条）
+        # SOTA / 因子库 / 停滞计数（只看本轮最好的那条；`--rank-l1` 下 = 过闸池里的赢家）
         if fb.decision and best.ok:
-            self.trace.sota = best
-            self.trace.sota_metric = best.metric
-            self.trace.library.append(best)
+            winner = self._last_winner or best
+            self.trace.sota = winner
+            self.trace.sota_metric = winner.metric
+            self.trace.library.append(winner)
             self.trace.stall = 0
         else:
             self.trace.stall += 1
