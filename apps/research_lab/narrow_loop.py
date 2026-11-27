@@ -102,6 +102,20 @@ MAX_TURNOVER = float(os.environ.get("ADATA_NARROW_MAX_TURNOVER", "1.0"))
 #: 口径 = `eval_core._rt_stats` 的**纯价格腿**（不含资金费）那组。
 PAYOFF_MIN = float(os.environ.get("ADATA_NARROW_PAYOFF_MIN", "0"))
 WIN_RATE_MIN = float(os.environ.get("ADATA_NARROW_WIN_RATE_MIN", "0"))
+#: 反向闸⑨「头腰差 > 0」（老板 2026-11-27 m05029：「判为不合格」）。
+#:
+#: 头腰差 = `top5 等权 − 紧接其后 5 名等权`（每根 bar 的前瞻收益，bp），口径来自因子层
+#: `apps/research_lab/factor_metrics.py::l1_metrics` 的 `top_minus_next_bp`。
+#: 为什么要有它：2026-11-27 实测 `factor_r9_h1` 的 RankIC 有信息（+0.0280，t=14.18），
+#: 但「第 1 名 +0.0bp、6~10 名 +1.4bp、11~20 名 +1.4bp」—— **钱全在腰部**，
+#: 取前 5 只是把最贵的那几只买进来；这种因子排序方向对、但"选前几名"这件事本身无效，
+#: 必须判不合格，否则它会靠腰部收益混进 SOTA。
+#:
+#: 缺省**开**（老板口径就是判据，不是可选项）；复算老 run 时用 `ADATA_NARROW_TOPNEXT_GATE=0` 关掉，
+#: 阈值用 `ADATA_NARROW_TOPNEXT_MIN`（单位 bp，缺省 0 ⇒ 只要求 > 0）。
+TOPNEXT_GATE = os.environ.get("ADATA_NARROW_TOPNEXT_GATE", "1").strip().lower() not in (
+    "0", "false", "no", "off")
+TOPNEXT_MIN = float(os.environ.get("ADATA_NARROW_TOPNEXT_MIN", "0"))
 #: 反向闸④（2026-11-25 老板令「不准出现退化成买入持有的策略」）：
 #: 换手 < 此值 ⇒ 判「退化成被动持有」降档。
 #: 依据：20 轮里 dev 最好的 R18 换手 **0.002/天**（一年换 0.7 次）、卖出仅 15 次，
@@ -524,6 +538,8 @@ def fix_code(*, code: str, err: str, sel: dict, side: str = "long") -> dict:
 
 def _gates_from_sim(sim: dict, *, cov: float | None, n_sell: int,
                     extra: list[tuple[str, bool, str]] | None = None,
+                    topnext_bp: float | None = None,
+                    topnext_label: str | None = None,
                     ) -> tuple[dict[str, bool], list[str]]:
     """把「一次评价的 sim 结果」变成反向闸（**唯一实现**，纯多与做法 B 共用）。
 
@@ -596,6 +612,19 @@ def _gates_from_sim(sim: dict, *, cov: float | None, n_sell: int,
             reasons.append(
                 f"纯价格腿胜率 {_win if _win is None else f'{_win:.1%}'} < {WIN_RATE_MIN:.0%}："
                 f"基础胜率不足（老板口径 ≥ 60%），期望全靠盈亏比撑")
+    # 第 ⑨ 条（2026-11-27 老板 m05029：「判为不合格」）：头腰差必须 > TOPNEXT_MIN。
+    # 为什么放在最后：它是**因子层**的性质（排序在顶部有没有信息），不是策略层读数，
+    # 所以它排在 ①~⑧ 那些"策略赚不赚钱"的闸之后 —— 但一旦不过，一律不合格。
+    if TOPNEXT_GATE:
+        _lbl = topnext_label or f"头腰差>{TOPNEXT_MIN:g}bp"
+        _ok = isinstance(topnext_bp, float) and topnext_bp > TOPNEXT_MIN
+        gates[_lbl] = _ok
+        if not _ok:
+            reasons.append(
+                f"头腰差（top5 等权 − 紧接其后 5 名等权）= "
+                f"{'算不出' if topnext_bp is None else f'{float(topnext_bp):+.2f}bp'} ≤ {TOPNEXT_MIN:g}bp："
+                f"排序在顶部不带信息（实测形态：第 1 名 0bp、6~20 名 +1.4bp，钱全在腰部），"
+                f"「取前几名」这件事本身无效 ⇒ 按老板 2026-11-27 口径判不合格")
     for key, ok, why in (extra or []):
         gates[key] = bool(ok)
         if not ok:
@@ -603,7 +632,85 @@ def _gates_from_sim(sim: dict, *, cov: float | None, n_sell: int,
     return gates, reasons
 
 
-def evaluate(path: Path, panel: pd.DataFrame) -> dict:
+def _rank_ic_fast(s, panel: pd.DataFrame, *, start: str, end: str,
+                  min_cs: int | None = None) -> float | None:
+    """窗口内逐 bar 的 **RankIC 均值**（向量化版；口径与 `eval_core._rank_ic_mean` 一致）。
+
+    为什么要自己写：`eval_core._rank_ic_mean` 是逐 bar `concat + rank + corr` 的循环，
+    在 4h 面板（10.6k 根）上要 ~15s；而「按 IC 定向」（老板 2026-11-27 m05029
+    「根据 IC 的用法来决定怎么使用这个因子」）每次评价都要跑一遍 ⇒ 必须走矩阵版。
+
+    口径（与 `eval_core._rank_ic_mean` / `factor_metrics.l1_metrics` 同源）：
+      · 预测 = bar t 的分数；目标 = `close[t+1]/close[t] - 1`（先 `shift(-1)` 再切窗口）
+      · 逐 bar 只取两者都非 NaN 的截面，成员数 ≥ `min_cs` 才参与
+      · bar 内对分数与目标各取**平均秩**后算 Pearson（= Spearman RankIC）
+      · 返回参与 bar 的算术均值；一根算不出 ⇒ `None`
+    """
+    mc = int(eval_core.MIN_CS if min_cs is None else min_cs)
+    try:
+        w = s.unstack("instrument").sort_index()
+        px = eval_core._wide(panel, "$close").reindex(index=w.index, columns=w.columns)
+        fwd = px.shift(-1) / px - 1.0          # 先 shift，保证窗口末根用窗口外的下一根
+        w, fwd = w.loc[start:end], fwd.loc[start:end]
+        if w.empty:
+            return None
+        valid = w.notna() & fwd.notna()
+        n = valid.sum(axis=1)
+        a = w.where(valid).rank(axis=1, method="average").mask(n < mc)
+        b = fwd.where(valid).rank(axis=1, method="average").mask(n < mc)
+        am = a.sub(a.mean(axis=1), axis=0)
+        bm = b.sub(b.mean(axis=1), axis=0)
+        num = (am * bm).sum(axis=1, min_count=1)
+        den = a.std(axis=1, ddof=0) * b.std(axis=1, ddof=0) * n
+        r = (num / den).replace([float("inf"), float("-inf")], float("nan")).dropna()
+        return float(r.mean()) if len(r) else None
+    except Exception:  # noqa: BLE001 —— 算不出 ⇒ 调用方按"不翻向"处理（fail-closed 在闸那边）
+        return None
+
+
+def _l1_headline(s, panel: pd.DataFrame, *, start: str, end: str,
+                 k: int = 5) -> tuple[float | None, dict]:
+    """算「头腰差」（top-k 等权 − 紧接着 k 名等权，单位 bp）+ t 值。
+
+    2026-11-27 老板 m05029 把「头腰差（top5 − 次5）≤ 0」定为**不合格** ⇒ 这条读数进了反向闸。
+
+    口径与 `apps/research_lab/factor_metrics.py::l1_metrics` 的 `top_minus_next_bp` **一致**
+    （同一面板、同一根前瞻收益、`rank(method="first")` 降序）；实测两端互证：
+    `r9_h1` 本函数 −1.596bp vs 因子层 −1.59bp。
+
+    为什么不直接调 `factor_metrics.l1_metrics`：它还要算 7 档 IC 衰减与分桶，
+    在 4h 面板上**单次 41.4s**，而 `evaluate()` 每轮要被调用 3 次（3 个因子）⇒
+    多花 2 分钟/轮。这里只算"每根 bar 两行的均值差"，实测 ~1s，够用且不改变判据。
+    半衰期（需要多档 lag）在 `rd_loop` 里按需算，不在热路径上。
+
+    失败**不抛异常**：因子本身可能退化/全 NaN，闸那边会以 None 判红并写明「算不出」。
+    """
+    try:
+        w = s.unstack("instrument").sort_index().loc[start:end]
+        if w.empty:
+            return (None, {"err": "空窗口"})
+        px = eval_core._wide(panel, "$close").reindex(index=w.index, columns=w.columns)
+        fwd = px.shift(-1) / px - 1.0
+        valid = w.notna() & fwd.notna()
+        rk = w.where(valid).rank(axis=1, ascending=False, method="first")
+        n = valid.sum(axis=1)
+        top = fwd.where(rk <= float(k)).mean(axis=1)
+        nxt = fwd.where((rk > float(k)) & (rk <= float(2 * k))).mean(axis=1)
+        keep = (n >= int(eval_core.MIN_CS)) & top.notna() & nxt.notna()
+        d = (top - nxt)[keep]
+        if d.empty:
+            return (None, {"err": f"没有一根 bar 有效（需每 bar ≥ MIN_CS={eval_core.MIN_CS} 只）"})
+        mean_bp = float(d.mean()) * 1e4
+        sd = float(d.std(ddof=1)) if len(d) > 1 else 0.0
+        t = (float(d.mean()) / sd * (len(d) ** 0.5)) if sd > 0 else None
+        return (mean_bp, {"top_minus_next_bp": round(mean_bp, 6),
+                          "top_minus_next_t": (round(t, 4) if t is not None else None),
+                          "n_bars": int(len(d)), "k": int(k)})
+    except Exception as exc:  # noqa: BLE001  —— 评价不能因为"配角指标算不出"整条炸掉
+        return (None, {"err": f"{type(exc).__name__}: {exc}"})
+
+
+def evaluate(path: Path, panel: pd.DataFrame, *, auto_flip: bool = False) -> dict:
     """评 **dev 段**（2021-01-01~2024-12-31），OOS 绝不进反馈循环。
 
     ## 2026-11-25 老板令：主评分改「可交易口径」
@@ -641,6 +748,16 @@ def evaluate(path: Path, panel: pd.DataFrame) -> dict:
     s, err = probe_exec(path, panel)
     if s is None:
         return {"ok": False, "err": err}
+    # 按 IC 定向（老板 2026-11-27 m05029「反向族正面立项…根据 IC 的用法来决定怎么使用这个因子」）：
+    # 只用 **dev 段** RankIC 的符号决定用正向还是反向；OOS 绝不参与（那是未来数据）。
+    # 缺省 `auto_flip=False` ⇒ 与老读数逐位可比（历史 run 全部是正向口径）。
+    flip = False
+    # 无论翻不翻都算一遍 RankIC：①翻向判据要用它 ②审阅时必须能看到「这条因子本来是正向还是反向」。
+    # 成本 0.38s（`_rank_ic_fast` 实测，vs `eval_core._rank_ic_mean` 的 ~15s），可以每轮都算。
+    rank_ic = _rank_ic_fast(s, panel, start=eval_core.DEV_START, end=eval_core.DEV_END)
+    if auto_flip and isinstance(rank_ic, float) and rank_ic < 0:
+        s = -s
+        flip = True
     sim = eval_core.simulate_strategy(
         s, panel, top_n=TOP_N, exit_rank=EXIT_RANK,
         bottom_n=BOTTOM_N, exit_rank_short=EXIT_RANK_SHORT, weight_mode=WEIGHT_MODE,
@@ -659,7 +776,9 @@ def evaluate(path: Path, panel: pd.DataFrame) -> dict:
 
     # -------------------------------------------------- 反向闸（能变红）
     n_sell = int(sim.get("n_sell") or 0)
-    gates, reasons = _gates_from_sim(sim, cov=cov, n_sell=n_sell)
+    # 头腰差（老板 2026-11-27 m05029）：因子层的「取前几名到底有没有用」，进第 ⑨ 条闸。
+    tnext, l1 = _l1_headline(s, panel, start=eval_core.DEV_START, end=eval_core.DEV_END)
+    gates, reasons = _gates_from_sim(sim, cov=cov, n_sell=n_sell, topnext_bp=tnext)
     ymax = sim.get("year_contrib_max")
     qualified = all(gates.values())
 
@@ -707,6 +826,12 @@ def evaluate(path: Path, panel: pd.DataFrame) -> dict:
         "均盈/均亏(纯价格腿)": f"{sim.get('avg_win_price')}/{sim.get('avg_loss_price')}",
         # —— 副指标
         "IC": ic, "ICIR": st.get("ICIR"), "IC_t": ic_t, "coverage": cov,
+        # —— 因子层 L1（2026-11-27 老板 m05029）：头腰差进闸，t 只作报告
+        "头腰差(bp)": tnext,
+        "头腰差t": l1.get("top_minus_next_t"),
+        # 按 IC 定向的留痕：`翻向=True` ⇒ 上面的所有读数都是**取负之后**的（= 反向族正面立项）
+        "翻向(auto_flip)": flip,
+        "RankIC(dev,正向)": rank_ic,
         # —— 口径标记：这些读数**只对 dev 有效**，不能当 OOS 结论
         "口径": f"可交易(池={len(panel.index.get_level_values(0).unique())}只,"
                 f"进{TOP_N}出{EXIT_RANK},成本{sim.get('cost_rate'):.4f})",
@@ -779,8 +904,13 @@ def evaluate_ls(short_path: Path, panel: pd.DataFrame, *, long_s,
     ic_raw, cov = st.get("IC"), st.get("coverage")
     ic = (-float(ic_raw)) if isinstance(ic_raw, (int, float)) else None
     n_sell = int(indep.get("n_sell") or 0)
+    # 头腰差（2026-11-27 老板 m05029）：空头因子「分数越高越该做空」⇒ 有信息时
+    # 「头5名」的前瞻收益应当是**负的**，所以取负号后再与阈值比（正数=方向对）。
+    _tnext_sh, _l1_sh = _l1_headline(s_sh, panel, start=rng["start"], end=rng["end"])
+    tnext_bp = (-float(_tnext_sh)) if isinstance(_tnext_sh, float) else None
     gates, reasons = _gates_from_sim(
-        indep, cov=cov, n_sell=n_sell,
+        indep, cov=cov, n_sell=n_sell, topnext_bp=tnext_bp,
+        topnext_label=f"空头头腰差>{TOPNEXT_MIN:g}bp",
         extra=[("空头腿超额>镜像", bool(delta is not None and delta > 0),
                 f"空头腿增量 {delta if delta is None else f'{delta:+.2%}'} ≤ 0："
                 f"独立空头分数没有跑赢「用多头分数镜像做空」⇒ 这条机制不构成增量")])
@@ -821,6 +951,12 @@ def evaluate_ls(short_path: Path, panel: pd.DataFrame, *, long_s,
         "回合(多/空)": f"{indep.get('rt_n_long')}/{indep.get('rt_n_short')}",
         "IC(空头,已取负)": ic, "ICIR": st.get("ICIR"),
         "IC_t": st.get("IC_t"), "coverage": cov,
+        # —— 空头因子的 L1（2026-11-27 老板 m05029）：头腰差取负号（分数高=该做空=未来跌）
+        "空头头腰差(bp)": tnext_bp,
+        "空头头腰差t": _l1_sh.get("top_minus_next_t"),
+        "空头RankIC(已取负)": (
+            -float(_l1_sh["rank_ic_mean"]) if isinstance(_l1_sh.get("rank_ic_mean"), (int, float))
+            else None),
         "口径": (f"做法B(固定多头+候选空头,池={len(panel.index.get_level_values(0).unique())}只,"
                  f"进{TOP_N}出{EXIT_RANK}/空{TOP_N}出{EXIT_RANK_SHORT},"
                  f"成本{indep.get('cost_rate'):.4f})"),

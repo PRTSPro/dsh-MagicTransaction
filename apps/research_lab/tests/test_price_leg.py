@@ -157,6 +157,41 @@ def main() -> int:
     finally:
         NL.PAYOFF_MIN, NL.WIN_RATE_MIN = old_p, old_w
 
+    # ---- T3e~T3h 闸⑨「头腰差>0」（老板 2026-11-27 m05029「判为不合格」）------
+    old_g, old_m = NL.TOPNEXT_GATE, NL.TOPNEXT_MIN
+    try:
+        NL.TOPNEXT_GATE, NL.TOPNEXT_MIN = False, 0.0
+        g_off, _ = NL._gates_from_sim(sim, cov=0.99, n_sell=200, topnext_bp=-9.9)
+        ck("T3e 开关关掉 ⇒ 头腰差闸不出现（复算老 run 用）",
+           not any("头腰差" in k for k in g_off), f"{sorted(g_off)}")
+
+        NL.TOPNEXT_GATE, NL.TOPNEXT_MIN = True, 0.0
+        g_ok, _ = NL._gates_from_sim(sim, cov=0.99, n_sell=200, topnext_bp=2.0)
+        k_ok = [k for k in g_ok if k.startswith("头腰差>")]
+        ck("T3f 头腰差 +2.0bp ⇒ 闸出现且判绿", len(k_ok) == 1 and g_ok[k_ok[0]] is True,
+           f"{sorted(g_ok)}")
+
+        # 实测反例：r9_h1 的 −1.59bp（RankIC 有信息但钱在腰部）
+        g_bad, r_bad = NL._gates_from_sim(sim, cov=0.99, n_sell=200, topnext_bp=-1.59)
+        k_bad = [k for k in g_bad if k.startswith("头腰差>")]
+        ck("T3g 头腰差 −1.59bp ⇒ 判红并给「钱全在腰部」理由",
+           len(k_bad) == 1 and g_bad[k_bad[0]] is False
+           and any("腰部" in r for r in r_bad), f"{g_bad.get(k_bad[0])} 理由 {len(r_bad)} 条")
+
+        g_na, r_na = NL._gates_from_sim(sim, cov=0.99, n_sell=200, topnext_bp=None)
+        k_na = [k for k in g_na if k.startswith("头腰差>")]
+        ck("T3h 算不出（None）⇒ 判红且理由写明「算不出」（不许静默跳过）",
+           len(k_na) == 1 and g_na[k_na[0]] is False and any("算不出" in r for r in r_na),
+           f"{g_na.get(k_na[0])}")
+
+        g_sh, _ = NL._gates_from_sim(sim, cov=0.99, n_sell=200, topnext_bp=1.2,
+                                     topnext_label="空头头腰差>0bp")
+        ck("T3i 空头口径用独立键名（不与多头混）",
+           g_sh.get("空头头腰差>0bp") is True and not any(k.startswith("头腰差>") for k in g_sh),
+           f"{sorted(g_sh)}")
+    finally:
+        NL.TOPNEXT_GATE, NL.TOPNEXT_MIN = old_g, old_m
+
     # ---- T4 narrow_loop 不许把已求值的频率改回 4h -------------------------
     # 这里 eval_core 早已导入（模块顶部），narrow_loop 也已导入；直接检查当前值没被改写。
     env_by = os.environ.get("ADATA_RESEARCH_BARS_YEAR")
@@ -223,6 +258,94 @@ def main() -> int:
     ck("T6k IC+ICIR 合计权重 0.32 ≥ 收益项 0.28（全公式最大一块）",
        ic_w >= 0.28 and abs(w["IC"] - 0.20) < 1e-12 and abs(w["ICIR"] - 0.12) < 1e-12,
        f"IC={w['IC']} ICIR={w['ICIR']}")
+
+    # ---- T7/T8 按 IC 定向（老板 2026-11-27 m05029「反向族正面立项…根据 IC 的用法」）----
+    # 为什么钉这两条：定向错了就等于"把反向因子当正向用"，历史上这类错静默存在过
+    # （2026-11-26 空头腿方向写反，30 轮读数全废）。
+    import tempfile
+
+    # T7 向量化 RankIC 与 eval_core 逐 bar 版必须逐位一致（否则"翻不翻"会随实现漂移）
+    p7 = make_panel(n_inst=30, n_bar=200, seed=21)
+    close7 = p7["$close"].unstack("instrument").sort_index()
+    ret7 = close7.pct_change()
+    s7 = ret7.stack().swaplevel().reindex(p7.index)
+    f7 = NL._rank_ic_fast(s7, p7, start=str(p7.index.get_level_values(1).min())[:10],
+                          end=str(p7.index.get_level_values(1).max())[:10])
+    s7_slow = EC._rank_ic_mean(s7, p7, str(p7.index.get_level_values(1).min())[:10],
+                               str(p7.index.get_level_values(1).max())[:10])
+    ck("T7 _rank_ic_fast 与 eval_core._rank_ic_mean 逐位一致（容差 1e-12）",
+       isinstance(f7, float) and abs(f7 - s7_slow) < 1e-12, f"{f7} vs {s7_slow}")
+
+    # T8 反向因子（收益 AR(-0.5) ⇒ 本根收益与下一根负相关）在 auto_flip 下必须翻向且转正
+    def _ar_panel(n_inst: int = 30, n_bar: int = 300, seed: int = 3) -> pd.DataFrame:
+        """收益 AR(-0.5) 的合成 4h 面板 ⇒「本根收益」天然是**反向**因子。
+
+        ⚠️ 列名必须带 `$` 前缀（`$close`/`$open`/…），与 `panel_crypto` 的真实面板一致；
+        2026-11-27 实测：写成 `close` 会让因子文件里 `panel['$close']` 直接 KeyError。
+        """
+        rng = np.random.default_rng(seed)
+        rows = []
+        for i in range(n_inst):
+            code = f"A{i:02d}USDT"
+            r = np.zeros(n_bar)
+            eps = rng.normal(0, 0.01, n_bar)
+            for t in range(1, n_bar):
+                r[t] = -0.5 * r[t - 1] + eps[t]     # 负自相关：上一根涨 ⇒ 下一根倾向跌
+            close = 100.0 * np.exp(np.cumsum(r))
+            dates = pd.date_range("2022-01-01", periods=n_bar, freq="4h")
+            rows.append(pd.DataFrame({"instrument": code, "datetime": dates, "$close": close}))
+        df = pd.concat(rows)
+        df["$open"] = df.groupby("instrument")["$close"].shift(1).fillna(df["$close"])
+        df["$high"] = df[["$close", "$open"]].max(axis=1) * 1.001
+        df["$low"] = df[["$close", "$open"]].min(axis=1) * 0.999
+        df["$volume"] = 1.0
+        df["$amount"] = df["$close"]
+        df["$factor"] = 1.0
+        df["$funding_sum"] = 0.0
+        df["$funding_n"] = 0.0
+        df["$trades"] = 1.0
+        df["$taker_buy_ratio"] = 0.5
+        return df.set_index(["instrument", "datetime"]).sort_index()
+
+    p8 = _ar_panel()
+    code8 = (
+        "def calculate_factor(panel):\n"
+        "    close = panel['$close'].unstack('instrument').sort_index()\n"
+        "    ret = close / close.shift(1) - 1.0\n"
+        "    return ret.stack().swaplevel().reindex(panel.index)\n")
+    tmp8 = Path(tempfile.mkdtemp()) / "factor_neg.py"
+    tmp8.write_text(code8, encoding="utf-8")
+    ev_off = NL.evaluate(tmp8, p8, auto_flip=False)
+    ev_on = NL.evaluate(tmp8, p8, auto_flip=True)
+    ck("T8 auto_flip=False ⇒ 不翻向且 RankIC 为负（真的是反向因子）",
+       ev_off.get("ok") and ev_off["metrics"]["翻向(auto_flip)"] is False
+       and isinstance(ev_off["metrics"]["RankIC(dev,正向)"], float)
+       and ev_off["metrics"]["RankIC(dev,正向)"] < 0,
+       f"翻向={ev_off.get('metrics', {}).get('翻向(auto_flip)')} "
+       f"RankIC={ev_off.get('metrics', {}).get('RankIC(dev,正向)')}")
+    ck("T8b auto_flip=True ⇒ 翻向=True，且净年化由负转正（反向族正面立项）",
+       ev_on.get("ok") and ev_on["metrics"]["翻向(auto_flip)"] is True
+       and (ev_on["metrics"]["净年化(可交易,dev)"] or -1) > 0
+       > (ev_off["metrics"]["净年化(可交易,dev)"] or 0),
+       f"净年化 {ev_off['metrics']['净年化(可交易,dev)']:.3f} -> "
+       f"{ev_on['metrics']['净年化(可交易,dev)']:.3f}")
+    # T8c 正向因子在 auto_flip 下必须**不翻**、且读数逐位不变（翻向不许误伤正因子）
+    code8b = (
+        "def calculate_factor(panel):\n"
+        "    close = panel['$close'].unstack('instrument').sort_index()\n"
+        "    ret = close / close.shift(1) - 1.0\n"
+        "    return (-ret).stack().swaplevel().reindex(panel.index)\n")
+    tmp8b = Path(tempfile.mkdtemp()) / "factor_pos.py"
+    tmp8b.write_text(code8b, encoding="utf-8")
+    ev_pos_off = NL.evaluate(tmp8b, p8, auto_flip=False)
+    ev_pos_on = NL.evaluate(tmp8b, p8, auto_flip=True)
+    ck("T8c 正向因子 ⇒ auto_flip 不翻，两跑净年化逐位相同（不误伤）",
+       ev_pos_on.get("ok") and ev_pos_on["metrics"]["翻向(auto_flip)"] is False
+       and abs((ev_pos_on["metrics"]["净年化(可交易,dev)"] or 0)
+               - (ev_pos_off["metrics"]["净年化(可交易,dev)"] or 0)) < 1e-12,
+       f"翻向={ev_pos_on.get('metrics', {}).get('翻向(auto_flip)')} "
+       f"{ev_pos_off['metrics']['净年化(可交易,dev)']:.4f} vs "
+       f"{ev_pos_on['metrics']['净年化(可交易,dev)']:.4f}")
 
     print(f"\nPASS={PASS} FAIL={FAIL}")
     return 0 if FAIL == 0 else 1

@@ -707,40 +707,59 @@ FB_SCHEMA_5 = """回一个 JSON（不要别的话，字段名照抄）：
 # 只作报告**，`--rank-l1` 打开时也**绝不参与** metric / decision / SOTA。
 
 #: L1/L2 的缺省评估窗口 = **老板标准评估窗口**（2022-01-01~2024-12-31）。
-#: ⚠️ 别和 `eval_core.DEV_START`（2021-01-01）混用：老口径读数 `超额(同池,dev)` 是 2021 起，
-#: L1/L2 是 2022 起。两边都必须**显式**给窗口（CLI 有 `--l1-start/--l1-end`），不靠默认值隐式决定。
+#: 2026-11-27 老板令「都统一到 2022 年起」后 `eval_core.DEV_START` 也已是 `2022-01-01`
+#: （env `ADATA_EVAL_DEV_START` 可覆盖）；这里仍**显式**写死，不让窗口跟着 eval_core 的环境变量漂。
+#: ⚠️ 2026-11-27 之前的历史读数（`超额(同池,dev)` 等）里有一部分是 2021 起算的，不可直接与 L1/L2 比。
 L1_START, L1_END = "2022-01-01", "2024-12-31"
 
-#: L2（策略层）固定模板：`exit_rank` = 滞回带下沿（老仓排名仍 ≤ exit_rank 就留着）
-#: ⇒ 5 快 / 10 中 / 22 慢。**只用来回答"这个因子换三档持有期分别值多少"，不用来排序。**
-L2_TEMPLATES: dict[str, dict] = {"fast": dict(exit_rank=5),
-                                 "mid": dict(exit_rank=10),
-                                 "slow": dict(exit_rank=22)}
+#: L2（策略层）固定模板（2026-11-27 老板 m05029：「取消滞回带，改为半衰期换仓」）。
+#:
+#: **一律 `hold_band=False`** —— 到点就换成当下的前 N 名，不留 keep 带（不再"排名 ≤ exit_rank 就留着"）。
+#: 唯一变化的一维是**换仓间隔**（`rebalance_bars`，单位 = bar）：
+#:   * `hl`   = 该因子自己的 IC 半衰期（`factor_metrics.l1_metrics()["half_life_bars"]`；
+#:              算不出时退回 `L2_HL_FALLBACK`），这才是老板要的"半衰期换仓"；
+#:   * `fast` = 6 根（4h ⇒ 1 天；1h ⇒ 6 小时）；
+#:   * `slow` = 24 根（4h ⇒ 4 天；1h ⇒ 1 天）。
+#: ⚠️ 三档**只用来回答"这个因子换三种换仓节奏分别值多少"，不用来排序**
+#: （排序只看 L1）：同因子换节奏就翻面，正说明那是模板差异、不是因子信息。
+L2_HL_FALLBACK = 12
+L2_TEMPLATES: dict[str, dict] = {"hl": dict(rebalance_bars=None),
+                                 "fast": dict(rebalance_bars=6),
+                                 "slow": dict(rebalance_bars=24)}
 #: L2 每个模板留的读数（键名直接用 `eval_core` 的 sim 输出，不改名 —— 免得两边对不上）
 L2_KEYS = ("net_ann", "price_net_ann", "cost_leg_ann", "turnover_per_day",
            "win_rate_price", "payoff_price", "rt_n")
 
 
-def l2_report(s, panel: pd.DataFrame, *, start: str = L1_START, end: str = L1_END) -> dict:
-    """策略层（L2）固定模板报告：**同一个因子，三档持有期各跑一遍**。
+def l2_report(s, panel: pd.DataFrame, *, start: str = L1_START, end: str = L1_END,
+              half_life: int | None = None, auto_flip: bool = True) -> dict:
+    """策略层（L2）固定模板报告：**同一个因子，三种换仓节奏各跑一遍（无滞回带）**。
 
     模板参数（`top_n/bottom_n/exit_rank_short/weight_mode`）**只读** `narrow_loop` 的模块常量，
-    不改它；唯一变化的维度是 `exit_rank`（见 `L2_TEMPLATES`）。
+    不改它；唯一变化的维度是 `rebalance_bars`（见 `L2_TEMPLATES`）。
+    `auto_flip=True`（缺省）⇒ 每档都按 **dev 段 IC 符号**定向后再跑（老板「反向族正面立项」），
+    实际有没有翻写进每档的 `flip_applied`，**方向只由 dev 决定**。
+
     🔴 本函数的输出**只进报告**（`exp.metrics["L2模板"]` / `rounds.jsonl` 的 `l2` 块），
     **不许**被排序 / decision / SOTA 读到 —— 那会让"因子好坏"又变回"模板好坏"。
     单个模板跑挂（样本不足/引擎异常）只把该模板记成 None/err，不影响其它模板，也绝不抛出。
     """
     kw = dict(top_n=NL.TOP_N, bottom_n=NL.BOTTOM_N, exit_rank_short=NL.EXIT_RANK_SHORT,
-              weight_mode=NL.WEIGHT_MODE, start=start, end=end)
+              weight_mode=NL.WEIGHT_MODE, start=start, end=end,
+              hold_band=False, auto_flip=bool(auto_flip))
+    hl = int(half_life) if isinstance(half_life, int) and half_life > 0 else L2_HL_FALLBACK
     out: dict[str, dict] = {}
     for name, params in L2_TEMPLATES.items():
+        rb = params.get("rebalance_bars")
+        rb = hl if rb is None else int(rb)          # `hl` 档用该因子自己的半衰期
         try:
-            sim = eval_core.simulate_strategy(s, panel, exit_rank=params["exit_rank"], **kw)
-            # `exit_rank` 一并记下：一条读数必须能自证"是哪个模板跑出来的"
-            out[name] = {"exit_rank": params["exit_rank"],
+            sim = eval_core.simulate_strategy(s, panel, rebalance_bars=rb, **kw)
+            # `rebalance_bars` 一并记下：一条读数必须能自证"是哪个模板跑出来的"
+            out[name] = {"rebalance_bars": rb, "hold_band": False,
+                         "flip_applied": sim.get("flip_applied"),
                          **{k: sim.get(k) for k in L2_KEYS}}
         except Exception as e:  # noqa: BLE001 - L2 是报告，挂一个模板不许打断挖掘
-            out[name] = {"exit_rank": params["exit_rank"],
+            out[name] = {"rebalance_bars": rb, "hold_band": False,
                          **{k: None for k in L2_KEYS},
                          "err": f"{type(e).__name__}: {e}"}
     return out
@@ -1123,7 +1142,12 @@ class RdLoop:
         不会被当成 0 分混进排名）。L2 挂了同理只留痕，绝不打断挖掘。
         """
         try:
-            detail = FM.l1_metrics(s, self.panel, start=self.l1_start, end=self.l1_end)
+            # 按 IC 定向（老板 2026-11-27 m05029）：`NL.evaluate(auto_flip=True)` 已按 **dev 段**
+            # RankIC 符号决定用正向还是反向，这里必须**跟着同一个方向**算 L1，
+            # 否则会出现「策略层是反向跑的、因子层按正向打分」的口径错位。
+            flip = bool(exp.metrics.get("翻向(auto_flip)"))
+            s_use = (-s) if flip else s
+            detail = FM.l1_metrics(s_use, self.panel, start=self.l1_start, end=self.l1_end)
         except Exception as e:  # noqa: BLE001 - 评不出来是"不可排序"，不是循环崩
             reason = f"{type(e).__name__}: {e}"
             exp.metrics["L1分"] = None
@@ -1133,7 +1157,12 @@ class RdLoop:
             exp.metrics["L1明细"] = detail
             exp.metrics["L1分"] = FM.l1_score(detail)
         try:
-            exp.metrics["L2模板"] = l2_report(s, self.panel, start=self.l1_start, end=self.l1_end)
+            hl = None
+            _d = exp.metrics.get("L1明细")
+            if isinstance(_d, dict):
+                hl = _d.get("half_life_bars")
+            exp.metrics["L2模板"] = l2_report(s, self.panel, start=self.l1_start,
+                                              end=self.l1_end, half_life=hl)
         except Exception as e:  # noqa: BLE001 - 同上：L2 是报告，挂了只留痕
             exp.metrics["L2模板"] = {"err": f"{type(e).__name__}: {e}"}
 
@@ -1164,8 +1193,10 @@ class RdLoop:
             if self.objective == "price":
                 metric_key = "纯价格腿增量(dev)"
         else:
-            ev = (self._soft_evaluate(path, lambda: NL.evaluate(path, self.panel))
-                  if exp.soft_issues else NL.evaluate(path, self.panel))
+            # 2026-11-27 老板 m05029「反向族正面立项…根据 IC 的用法决定怎么用」：
+            # 新口径（`--rank-l1`）下按 **dev 段** IC 符号自动定向；老口径缺省不翻（逐位可比）。
+            ev = (self._soft_evaluate(path, lambda: NL.evaluate(path, self.panel, auto_flip=self.rank_l1))
+                  if exp.soft_issues else NL.evaluate(path, self.panel, auto_flip=self.rank_l1))
             metric_key = "超额(同池,dev)"
             if self.objective == "price":
                 # 2026-11-26 老板令：新挖掘要求**纯价格腿**（剔除资金费）的收益

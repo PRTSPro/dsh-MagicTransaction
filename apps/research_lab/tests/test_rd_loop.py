@@ -1145,14 +1145,17 @@ def main() -> int:
            == ["b11_20", "b1_1", "b1_3", "b1_5", "b21_40", "b6_10", "bottom"],
            str(sorted((l1.get("buckets") or {}).keys())))
         l2 = f35.get("l2") or {}
-        ok("T35 l2 块三档齐（fast/mid/slow）且每档 7 个读数键齐",
-           sorted(l2.keys()) == ["fast", "mid", "slow"]
+        ok("T35 l2 块三档齐（hl/fast/slow）且每档 7 个读数键齐",
+           sorted(l2.keys()) == ["fast", "hl", "slow"]
            and all(isinstance(v, dict) and all(k in v for k in RL.L2_KEYS)
                    for v in l2.values()),
            f"tpl={sorted(l2.keys())} keys={[sorted(v.keys()) for v in l2.values()][:1]}")
-        ok("T35 三档各自记下自己的 exit_rank 标签（5/10/22；『参数是不是真传下去了』由 T35b 验）",
-           [v.get("exit_rank") for v in l2.values() if isinstance(v, dict)] == [5, 10, 22],
-           str([v.get("exit_rank") for v in l2.values()]))
+        ok("T35 三档各自记下自己的换仓间隔（hl=该因子半衰期、fast=6、slow=24）"
+           "且一律 hold_band=False（老板 m05029 取消滞回带）",
+           [v.get("rebalance_bars") for v in l2.values() if isinstance(v, dict)][1:] == [6, 24]
+           and isinstance(l2.get("hl", {}).get("rebalance_bars"), int)
+           and all(v.get("hold_band") is False for v in l2.values() if isinstance(v, dict)),
+           str([(k, v.get("rebalance_bars"), v.get("hold_band")) for k, v in l2.items()]))
         ok("T35 metric 就是 metrics['L1分']（真算：连续因子应能给出一个可排序的数）",
            f35["metric"] is not None and f35["metric"] == rec35["metrics"].get("L1分"),
            f"metric={f35['metric']} L1分={rec35['metrics'].get('L1分')}")
@@ -1163,37 +1166,66 @@ def main() -> int:
     finally:
         NL.evaluate = orig_eval35
 
-    # ---------------- T35b ★L2 三档真的把 exit_rank 传进引擎（打桩记录实参，防"只改标签不改参数"）
-    # 由来：T35 只验了 `l2` 里记下的 `exit_rank` 标签，把 `l2_report` 改成"三档都传 10"它照样绿
+    # ---------------- T35b ★L2 三档真的把换仓间隔传进引擎（打桩记录实参，防"只改标签不改参数"）
+    # 由来：T35 只验了 `l2` 里记下的标签，把 `l2_report` 改成"三档都传同一个数"它照样绿
     # （M5 变异实测）—— 那就是假绿。这里让引擎回显实参，标签与读数必须逐档对上。
     calls35: list[dict] = []
     orig_sim35 = EC.simulate_strategy
     try:
         def _rec35(s, pnl, **kw):
             calls35.append({k: kw.get(k) for k in
-                            ("exit_rank", "top_n", "bottom_n", "exit_rank_short",
-                             "weight_mode", "start", "end")})
-            r = {"net_ann": kw["exit_rank"], "price_net_ann": kw["exit_rank"],
+                            ("rebalance_bars", "hold_band", "auto_flip", "top_n", "bottom_n",
+                             "exit_rank_short", "weight_mode", "start", "end")})
+            r = {"net_ann": kw["rebalance_bars"], "price_net_ann": kw["rebalance_bars"],
                  "cost_leg_ann": 0.0, "turnover_per_day": 0.0, "win_rate_price": None,
-                 "payoff_price": None, "rt_n": 0}
+                 "payoff_price": None, "rt_n": 0, "flip_applied": kw.get("auto_flip")}
             return r
 
         EC.simulate_strategy = _rec35
-        rep35 = RL.l2_report(_good_series(panel), panel)
-        ok("T35b l2_report 按 fast/mid/slow 真传 exit_rank=5/10/22（读数是参数回声，不是标签）",
-           [c["exit_rank"] for c in calls35] == [5, 10, 22]
-           and [rep35[k]["net_ann"] for k in ("fast", "mid", "slow")] == [5, 10, 22],
-           f"calls={[c['exit_rank'] for c in calls35]} rep={[rep35[k]['net_ann'] for k in rep35]}")
+        rep35 = RL.l2_report(_good_series(panel), panel, half_life=17)
+        ok("T35b l2_report 三档真传换仓间隔（hl=半衰期 17 / fast=6 / slow=24；读数是参数回声）",
+           [c["rebalance_bars"] for c in calls35] == [17, 6, 24]
+           and [rep35[k]["net_ann"] for k in ("hl", "fast", "slow")] == [17, 6, 24],
+           f"calls={[c['rebalance_bars'] for c in calls35]} rep={[rep35[k]['net_ann'] for k in rep35]}")
+        ok("T35b 三档一律 hold_band=False + auto_flip=True（老板 m05029 取消滞回带 / 按 IC 定向）",
+           len(calls35) == 3 and all(c["hold_band"] is False and c["auto_flip"] is True
+                                     for c in calls35),
+           str([(c["hold_band"], c["auto_flip"]) for c in calls35]))
         ok("T35b 其余模板参数一律只读 narrow_loop 常量（TOP_N/BOTTOM_N/EXIT_RANK_SHORT/WEIGHT_MODE）",
            len(calls35) == 3 and all(
                c["top_n"] == NL.TOP_N and c["bottom_n"] == NL.BOTTOM_N
                and c["exit_rank_short"] == NL.EXIT_RANK_SHORT
                and c["weight_mode"] == NL.WEIGHT_MODE for c in calls35),
            str(calls35[:1]))
-        ok("T35b L1/L2 窗口取 rd_loop.L1_START/L1_END（不是 eval_core.DEV_START 的 2021-01-01）",
-           all(c["start"] == RL.L1_START == "2022-01-01" and c["end"] == RL.L1_END == "2024-12-31"
-               for c in calls35) and RL.L1_START != EC.DEV_START,
-           f"{[(c['start'], c['end']) for c in calls35][:1]} vs DEV_START={EC.DEV_START}")
+        # 半衰期算不出（None）⇒ hl 档必须退回 L2_HL_FALLBACK，不许把 None 传下去（会 ValueError）
+        calls35.clear()
+        RL.l2_report(_good_series(panel), panel, half_life=None)
+        ok("T35b 半衰期缺失 ⇒ hl 档退回 L2_HL_FALLBACK（fail-closed 边界）",
+           calls35 and calls35[0]["rebalance_bars"] == RL.L2_HL_FALLBACK,
+           str([c["rebalance_bars"] for c in calls35]))
+        # 2026-11-27：`eval_core.DEV_START` 已被老板令改到 2022-01-01（原 2021-01-01），
+        # 所以"L1_START != DEV_START"这条旧断言不再能证明"不跟随"。改成**把 DEV_START 改掉**
+        # 再看 L1 窗口是否纹丝不动 —— 这才是能变红的判据（L1 是独立常量，若读 DEV_START 必红）。
+        _old_dev35 = EC.DEV_START
+        calls35b: list[dict] = []
+        try:
+            def _rec35b(_s, _pnl, **kw):
+                calls35b.append({k: kw.get(k) for k in ("start", "end", "exit_rank")})
+                return {"net_ann": 0.1, "price_net_ann": 0.1, "cost_leg_ann": 0.0,
+                        "turnover_per_day": 0.0, "win_rate_price": None,
+                        "payoff_price": None, "rt_n": 0}
+
+            EC.DEV_START = "2019-01-01"
+            EC.simulate_strategy = _rec35b
+            RL.l2_report(_good_series(panel), panel)
+            ok("T35b L1/L2 窗口取 rd_loop.L1_START/L1_END（只看独立常量，不跟随 eval_core.DEV_START）",
+               len(calls35b) == 3 and all(
+                   c["start"] == RL.L1_START == "2022-01-01"
+                   and c["end"] == RL.L1_END == "2024-12-31" for c in calls35b),
+               f"{[(c['start'], c['end']) for c in calls35b][:1]} vs 被改成 {EC.DEV_START}")
+        finally:
+            EC.DEV_START = _old_dev35
+            EC.simulate_strategy = orig_sim35
     finally:
         EC.simulate_strategy = orig_sim35
 

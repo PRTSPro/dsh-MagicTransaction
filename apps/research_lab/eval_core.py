@@ -22,7 +22,12 @@ TAKER_RATE = 0.0005
 BARS_YEAR = int(os.environ.get("ADATA_RESEARCH_BARS_YEAR", "365"))
 H_MAIN = int(os.environ.get("ADATA_RESEARCH_H", "1"))
 H_ALT = int(os.environ.get("ADATA_RESEARCH_H5", "5"))
-DEV_START, DEV_END = "2021-01-01", "2024-12-31"
+#: dev 窗口起点 = **2022-01-01**（2026-11-27 老板令「都统一到 2022 年起」）。
+#: 🔴 老读数（2021 起）与新读数**不可直接比**：同一份因子换个起点，年化/超额/IC 都会变；
+#: 报告里必须写明用的是哪个起点。`ADATA_EVAL_DEV_START` 只用于回看历史读数（如设 2021-01-01），
+#: 不是调参旋钮 —— 同一批候选必须同一起点才可排序。
+DEV_START = os.environ.get("ADATA_EVAL_DEV_START", "2022-01-01")
+DEV_END = "2024-12-31"
 OOS_START, OOS_END = "2025-01-01", "2026-10-31"
 MIN_CS = 20
 
@@ -399,6 +404,44 @@ _SIM_KEYS = (
 )
 
 
+def _rank_ic_mean(factor: pd.Series, panel: pd.DataFrame, start: str, end: str,
+                  min_cs: int = MIN_CS) -> float:
+    """窗口内**逐 bar RankIC 均值**（`auto_flip` 的定向判据，2026-11-27 老板令）。
+
+    口径与 `factor_metrics.l1_metrics(..., horizon=1)["rank_ic_mean"]` **一致**
+    （这里内联而不是 import：`l1_metrics` 顺带算 7 条 IC 衰减 + 6 个分桶 + 半衰期，
+    为了取一个数跑全量不值当；对拍判据见 `tests/test_rebalance_hold.py` 的 T5c）：
+      · 预测 = bar t 的分数，目标 = `close[t+1]/close[t] - 1`
+        （**先 `shift(-1)` 再切窗口**，保证窗口最后一根 bar 用的是窗口外的下一根）
+      · 逐 bar 取「分数与目标都非 NaN」的截面，成员数 ≥ `min_cs` 才参与
+      · bar 内对分数与目标各取平均秩后算 Pearson（= Spearman RankIC），
+        相关系数非有限（如全并列）则丢弃该 bar
+      · 返回参与 bar 的**算术均值**；一根都算不出 ⇒ `NaN`（调用方按「算不出 ⇒ 不翻」处理）
+
+    🔴 **只看传进来的窗口**：`simulate_strategy` 传的是 `start`/`end`（dev 段）。
+    方向绝不能由 OOS 决定 —— 那等于用未来数据选方向（回归 `T6`：把 OOS 段价格整体乘 3，
+    dev 段的 IC 与翻向标志必须逐位不变）。
+    """
+    close = _wide(panel, "$close")
+    if close.empty:
+        return float("nan")
+    idx = close.loc[start:end].index
+    if len(idx) == 0:
+        return float("nan")
+    fwd = close.shift(-1) / close - 1.0
+    f = _factor_wide(factor).reindex(index=close.index, columns=close.columns)
+    ics: list[float] = []
+    for d in idx:
+        pair = pd.concat([f.loc[d].rename("f"), fwd.loc[d].rename("y")],
+                         axis=1, join="inner").dropna()
+        if len(pair) < int(min_cs):
+            continue
+        v = float(pair["f"].rank().corr(pair["y"].rank()))
+        if v == v:                                  # 非 NaN（全并列 ⇒ NaN）
+            ics.append(v)
+    return float(np.mean(ics)) if ics else float("nan")
+
+
 def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20,
                       exit_rank: int | None = None, taker_rate: float | None = None,
                       slippage: float | None = None, tradable=None,
@@ -407,7 +450,10 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
                       bottom_n: int = 0, exit_rank_short: int | None = None,
                       weight_mode: str = "equal",
                       short_factor: pd.Series | None = None,
-                      collect_targets: bool = False) -> dict:
+                      collect_targets: bool = False,
+                      auto_flip: bool = False,
+                      hold_band: bool = True,
+                      rebalance_bars: int | None = None) -> dict:
     """**可交易口径**模拟：滞回带持仓 + 真实换手成本（2026-11-25 研究层对齐策略）。
 
     ## 为什么要它
@@ -442,11 +488,63 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
       （`engine_eval.evaluate_engine`）的唯一来源 —— 目标组合由这里产出、执行交给引擎，
       这样"研究层"和"引擎"只在**执行层**上不同，不再有两套选股逻辑。
       缺省 `False` ⇒ 返回键集合逐字不变（既有读数/对拍一个字都不动）。
+    - **`auto_flip`**（2026-11-27 新增）：`True` ⇒ 先用**本函数的 `start`/`end` 窗口**
+      （= dev 段）算「分数 vs 下一根 bar 收益」的逐 bar RankIC 均值
+      （口径见 `_rank_ic_mean`，与 `factor_metrics.l1_metrics` 的 `rank_ic_mean` 一致）：
+        · 均值 **< 0** ⇒ 分数整体取负（「反向族正面立项」：把反向因子当正向用），
+          返回 `flip_applied=True`
+        · 均值 ≥ 0、或窗口内算不出来（NaN / 样本不足）⇒ **不动**，`flip_applied=False`
+      🔴 **方向只由 dev 决定，绝不看 OOS**；`short_factor` 的自有方向不受影响
+      （契约「越大越该做空」由调用方负责，本参数只翻 `factor` 一个）。
     - 返回 `_SIM_KEYS` 全键，无样本时值为 `None`
+    - 返回键**只增不减**：另含 `rebalance_bars` / `hold_band` / `n_rebalances` /
+      `flip_applied`（2026-11-27 新增，老键一个不变，便于报告里核对"这组读数是什么口径"）
+
+    ## 三种持仓口径（`hold_band` × `rebalance_bars`，2026-11-27 老板令）
+
+    老板原话：「取消滞回带吧，改为半衰期换仓」+「都统一到 2022 年起」。
+
+    | `hold_band` | `rebalance_bars` | 行为 |
+    |:--|:--|:--|
+    | `True`（缺省） | `None`（缺省） | **老口径**：每根 bar 重排一次目标，滞回带 `top_n→exit_rank` 内不动。**读数逐位不变**（回归 T1） |
+    | `False` | `None` | 每根 bar 重排，但**不留 keep 带**：目标 = 恰好当前前 `top_n` 名 / 后 `bottom_n` 名（排名掉到 `top_n+1` 立刻换出） |
+    | `True`/`False` | `H ≥ 1` | **换仓节奏**：只在 `bar 序号 % H == 0` 重排，之间**股数不动** —— 权重随价格漂移（涨多的自动变大），**不是**每 bar 拉回目标权重；换手/成本只在重排 bar 计 |
+
+    `rebalance_bars=H` 的典型用法：`H` 由因子的 IC 半衰期给
+    （`factor_metrics.l1_metrics()["half_life_bars"]`），而不是拍一个数。
+    `rebalance_bars ≤ 0` ⇒ `ValueError`（0 会退化成"永不重排"，是口径错误）；
+    传 `None` 的 `hold_band` 按缺省 `True` 处理（老调用方从 JSON 透传 `None` 时不会翻转口径）。
+    ⚠️ `hold_band=False` / `rebalance_bars=H` **只在多空/分层实现 `_simulate_multi` 里支持**；
+    纯多等权内联路径（`bottom_n=0` 且 `weight_mode="equal"`）收到这两个参数会 `ValueError`
+    （那条路径的 `excess_ann` 语义不同，静默路由会改口径）。
     """
     if short_factor is not None and bottom_n <= 0:
         raise ValueError("short_factor 只在多空模式（bottom_n > 0）下有意义："
                          "纯多路径没有空头腿，传它说明调用方口径写错了")
+    # —— 换仓节奏参数（2026-11-27）：先校验，fail-closed 在任何计算之前 ——
+    if hold_band is None:
+        hold_band = True                     # 老调用方从 JSON 透传 None ⇒ 按缺省走
+    if rebalance_bars is not None:
+        _rb = int(rebalance_bars)
+        if _rb <= 0:
+            raise ValueError(
+                f"rebalance_bars 必须 ≥1（收到 {rebalance_bars}）：0/负数会退化成"
+                "「永不重排」，是口径错误而不是可选项")
+        rebalance_bars = _rb
+    if (rebalance_bars is not None or not hold_band) and bottom_n <= 0 \
+            and weight_mode == "equal":
+        raise ValueError(
+            "hold_band/rebalance_bars 只在多空或分层路径（bottom_n>0 或 "
+            "weight_mode='tiered'）支持：纯多等权内联路径的 excess_ann 口径不同"
+            "（减同池等权 vs 不减），静默路由会改读数")
+    # —— 方向自适应（2026-11-27 老板令：反向族正面立项，按 IC 用法决定怎么用）——
+    # 🔴 只由 start/end（dev 段）决定；OOS 绝不参与（回归 T6）。
+    flip_applied = False
+    if auto_flip:
+        _ric = _rank_ic_mean(factor, panel, start, end)
+        if np.isfinite(_ric) and float(_ric) < 0.0:
+            factor = -factor
+            flip_applied = True
     if bottom_n > 0 or weight_mode != "equal":
         # 多空 / 分层：走独立实现（纯多等权路径一字不动，保证历史读数逐位不变）
         return _simulate_multi(
@@ -454,12 +552,15 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
             exit_rank_short=exit_rank_short, weight_mode=weight_mode,
             taker_rate=taker_rate, slippage=slippage, tradable=tradable,
             start=start, end=end, min_names=min_names, short_factor=short_factor,
-            collect_targets=collect_targets)
+            collect_targets=collect_targets, hold_band=hold_band,
+            rebalance_bars=rebalance_bars, flip_applied=flip_applied)
     taker = TAKER_RATE if taker_rate is None else float(taker_rate)
     slip = SLIPPAGE if slippage is None else float(slippage)
     k = max(1, int(top_n))
     xr = k if exit_rank is None else max(int(exit_rank), k)
     empty = {kk: (0 if kk in ("n_bars", "n_days") else None) for kk in _SIM_KEYS}
+    empty.update({"rebalance_bars": None, "hold_band": bool(hold_band),
+                  "n_rebalances": 0, "flip_applied": bool(flip_applied)})
 
     close = _wide(panel, "$close").loc[start:end]
     if close.empty:
@@ -572,6 +673,10 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
         "ann_simple": float(dn.mean() * 365.0),
         "year_contrib": {int(k): float(v) for k, v in _by_year.items()},
         "year_contrib_max": (float(_pos.max()) / _pos_sum if _pos_sum > 0 else None),
+        # 2026-11-27 新增（只增不减）：本路径不吃换仓节奏参数，如实回报缺省值，
+        # 这样报告里「这组读数是什么口径」不用猜。
+        "rebalance_bars": None, "hold_band": True,
+        "n_rebalances": int(len(rows)), "flip_applied": bool(flip_applied),
     }
 
 
@@ -698,7 +803,9 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
                     taker_rate: float | None = None, slippage: float | None = None,
                     tradable=None, start: str = DEV_START, end: str = DEV_END,
                     min_names: int = MIN_CS, short_factor: pd.Series | None = None,
-                    collect_targets: bool = False) -> dict:
+                    collect_targets: bool = False, hold_band: bool = True,
+                    rebalance_bars: int | None = None,
+                    flip_applied: bool = False) -> dict:
     """**多空 / 分层加权**版可交易模拟（2026-11-25 老板令：「下一步做成多空组合」）。
 
     ## 与 `simulate_strategy` 的关系
@@ -729,6 +836,18 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
     分数**越大越该做空**（与多头相反，高=差）。这样多空两侧可以各有独立的经济含义，
     不必再靠「把多头分数取负」—— 多空种子 `seeds/crypto_xs_4h_ls_v1.md:73-74` 明令禁止那种写法。
     多头侧的 `min_names` 门槛只作用于多头分数（空头侧用自己的有效标的数）。
+
+    ## 换仓节奏（2026-11-27 老板令，参数语义正本 = `simulate_strategy` docstring 的表）
+
+    - `hold_band=True`（缺省）+ `rebalance_bars=None`（缺省）⇒ **老口径逐位不变**
+      （每 bar 重排 + 滞回带 `top_n→exit_rank`）。
+    - `hold_band=False` ⇒ 重排 bar 上目标 = 恰好前 `top_n` 名 / 后 `bottom_n` 名，无 keep 带。
+    - `rebalance_bars=H` ⇒ 只在 `bar 序号 % H == 0` 重排；之间**股数不动**，权重随价格漂移
+      （`w_i ← w_i·(1+r_i)/(1+net)`），换手/成本只在重排 bar 计；
+      非重排 bar 的 `targets` 给出的是**漂移后的实际权重**（不是上次的重排目标）。
+    - `rebalance_bars ≤ 0` ⇒ `ValueError`；`hold_band=None` ⇒ 按 `True`。
+    - `flip_applied`：仅用于把 `simulate_strategy(auto_flip=True)` 的翻向标志回填进返回
+      （直接调本函数时永远是 `False`；**本函数自己不做方向判定**）。
     """
     taker = TAKER_RATE if taker_rate is None else float(taker_rate)
     slip = SLIPPAGE if slippage is None else float(slippage)
@@ -736,10 +855,26 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
     m = max(0, int(bottom_n))          # m=0 ⇒ 纯多 + 分层加权（老板令「10 只改分层」）
     xr = k if exit_rank is None else max(int(exit_rank), k)
     xrs = m if exit_rank_short is None else max(int(exit_rank_short), m)
+    # —— 换仓节奏（2026-11-27）：直接调本函数也要 fail-closed ——
+    if hold_band is None:
+        hold_band = True
+    if rebalance_bars is not None:
+        _rb = int(rebalance_bars)
+        if _rb <= 0:
+            raise ValueError(
+                f"rebalance_bars 必须 ≥1（收到 {rebalance_bars}）：0/负数会退化成"
+                "「永不重排」，是口径错误而不是可选项")
+        rebalance_bars = _rb
     keys = tuple(_SIM_KEYS) + ("mode", "n_short_med",
-                               "beta_vs_pool", "alpha_ann", "bench_ann")
+                               "beta_vs_pool", "alpha_ann", "bench_ann",
+                               "rebalance_bars", "hold_band", "n_rebalances",
+                               "flip_applied")
     empty = {kk: (0 if kk in ("n_bars", "n_days") else None) for kk in keys}
     empty["mode"] = "ls"
+    empty["rebalance_bars"] = rebalance_bars
+    empty["hold_band"] = bool(hold_band)
+    empty["n_rebalances"] = 0
+    empty["flip_applied"] = bool(flip_applied)
     if collect_targets:
         empty["targets"] = []
 
@@ -797,58 +932,86 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
     gross_l, net_l, price_l, fund_l, cost_l, turn_l, mkt_l = [], [], [], [], [], [], []
     nlong_l, nshort_l = [], []
     n_buy = n_sell = 0
-    for d in idx:
+    #: 换仓节奏（2026-11-27 老板令「取消滞回带，改半衰期换仓」）：
+    #: `rebalance_bars=None` ⇒ 每根 bar 重排（**老口径，逐位不变**）；
+    #: `=H` ⇒ 只在 `i_bar % H == 0` 重排，之间**股数不动**（权重随价格漂移，不拉回目标）。
+    drift = rebalance_bars is not None
+    #: 当前持仓权重（**含漂移**）：只有 drift 模式维护；老口径每 bar 从名字重算，不读它。
+    cur_w: dict[str, float] = {}
+    n_reb = 0
+    for i_bar, d in enumerate(idx):
         s, px = f.loc[d], close.loc[d]
         ok = s.notna() & px.notna()
         s_ok = s[ok]
-        if len(s_ok) < min_names:
-            continue
-        n_av = len(s_ok)
-        r = s_ok.rank(ascending=False, method="average")
-        # 多头侧：进 k、出 xr（滞回带）
-        keep_l = [c for c in held_l if c in r.index and r[c] <= xr]
-        cand_l = [c for c in r[r <= k].index if c not in keep_l]
-        new_l = keep_l + cand_l[:max(k - len(keep_l), 0)]
-        # 空头侧：分数**越大越该做空**。独立分数时用它自己的排名与截面宽度，
-        # 否则退回老行为（同一分数的最差 m 名，`r_s is r`）。
-        #
-        # 🔴 独立分数必须用 `ascending=True`（2026-11-26 修）：
-        # 下面两条判据都是「排名**接近 n**」（`r_s[c] > n_av_s - m` / `> n_av_s - xrs`）。
-        # `ascending=True` 时 rank 1 = 分数最低、rank n = 分数最高 ⇒「排名接近 n」= 分数最高的 m 只。
-        # 写成 `ascending=False` 时这两条选中的是**分数最低**的 m 只 —— 与契约「越大越该做空」
-        # 正相反：模型按契约写「分数高 = 该空」，回测却空在最不该空的名单上。
-        # 实例：narrow-20261126-085947 前 16 条候选增量中位 −34%，多数是这条方向错误吃掉的。
-        # `fs is None` 的老路径（镜像）一字未动。
-        if fs is not None:
-            s_sh = fs.loc[d]
-            ok_sh = s_sh.notna() & px.notna()
-            s_sh_ok = s_sh[ok_sh]
-            r_s, n_av_s = (s_sh_ok.rank(ascending=True, method="average"),
-                           len(s_sh_ok))
-        else:
-            r_s, n_av_s = r, n_av
-        # 空头侧：进最差 m、出 xrs 外（对称滞回带）
-        keep_s = [c for c in held_s if c in r_s.index and r_s[c] > n_av_s - xrs]
-        cand_s = [c for c in r_s[r_s > n_av_s - m].index if c not in keep_s]
-        new_s = keep_s + cand_s[:max(m - len(keep_s), 0)]
-        # 不相交保护：分数并列时同一只可能同时落两端，多头优先
-        new_s = [c for c in new_s if c not in set(new_l)]
+        enough = len(s_ok) >= min_names
+        if not enough and not cur_w:
+            continue                    # 老口径原样：样本不足 ⇒ 空仓、不记 bar
+        # 重排时点：老口径每 bar；新口径每 H 根 bar。样本不足时无从重排 ⇒ 只能持有盯市
+        # （**不能**像老口径那样整根跳过：持股不会因为因子缺值而消失，跳过会把 MDD 算轻）。
+        decision = enough and (not drift or i_bar % rebalance_bars == 0)
+        # ---- 决策 bar：重排目标（老口径的每一根 bar 都走这里，逐字不变）----
+        if decision:
+            n_reb += 1
+            n_av = len(s_ok)
+            r = s_ok.rank(ascending=False, method="average")
+            # 多头侧：进 k、出 xr（滞回带）
+            keep_l = ([] if not hold_band else
+                      [c for c in held_l if c in r.index and r[c] <= xr])
+            cand_l = [c for c in r[r <= k].index if c not in keep_l]
+            new_l = keep_l + cand_l[:max(k - len(keep_l), 0)]
+            # 空头侧：分数**越大越该做空**。独立分数时用它自己的排名与截面宽度，
+            # 否则退回老行为（同一分数的最差 m 名，`r_s is r`）。
+            #
+            # 🔴 独立分数必须用 `ascending=True`（2026-11-26 修）：
+            # 下面两条判据都是「排名**接近 n**」（`r_s[c] > n_av_s - m` / `> n_av_s - xrs`）。
+            # `ascending=True` 时 rank 1 = 分数最低、rank n = 分数最高 ⇒「排名接近 n」= 分数最高的 m 只。
+            # 写成 `ascending=False` 时这两条选中的是**分数最低**的 m 只 —— 与契约「越大越该做空」
+            # 正相反：模型按契约写「分数高 = 该空」，回测却空在最不该空的名单上。
+            # 实例：narrow-20261126-085947 前 16 条候选增量中位 −34%，多数是这条方向错误吃掉的。
+            # `fs is None` 的老路径（镜像）一字未动。
+            if fs is not None:
+                s_sh = fs.loc[d]
+                ok_sh = s_sh.notna() & px.notna()
+                s_sh_ok = s_sh[ok_sh]
+                r_s, n_av_s = (s_sh_ok.rank(ascending=True, method="average"),
+                               len(s_sh_ok))
+            else:
+                r_s, n_av_s = r, n_av
+            # 空头侧：进最差 m、出 xrs 外（对称滞回带）。`hold_band=False` ⇒ 无 keep 带。
+            keep_s = ([] if not hold_band else
+                      [c for c in held_s if c in r_s.index and r_s[c] > n_av_s - xrs])
+            cand_s = [c for c in r_s[r_s > n_av_s - m].index if c not in keep_s]
+            new_s = keep_s + cand_s[:max(m - len(keep_s), 0)]
+            # 不相交保护：分数并列时同一只可能同时落两端，多头优先
+            new_s = [c for c in new_s if c not in set(new_l)]
 
-        buys = [c for c in new_l if c not in prev_l]
-        sells = [c for c in prev_l if c not in new_l]
-        s_buys = [c for c in new_s if c not in prev_s]
-        s_sells = [c for c in prev_s if c not in new_s]
-        n_buy += len(buys) + len(s_buys)
-        n_sell += len(sells) + len(s_sells)
-        denom = max(k + m, 1)
-        turn = (len(buys) + len(sells) + len(s_buys) + len(s_sells)) / denom
-        mkt = float(ret_next.loc[d].reindex(s_ok.index).fillna(0.0).mean())
+            buys = [c for c in new_l if c not in prev_l]
+            sells = [c for c in prev_l if c not in new_l]
+            s_buys = [c for c in new_s if c not in prev_s]
+            s_sells = [c for c in prev_s if c not in new_s]
+            n_buy += len(buys) + len(s_buys)
+            n_sell += len(sells) + len(s_sells)
+            denom = max(k + m, 1)
+            turn = (len(buys) + len(sells) + len(s_buys) + len(s_sells)) / denom
+        else:
+            # ---- 非重排 bar：**持有不动** ----
+            # 目标 = 上一 bar 漂移后的实际权重（股数不变），无买卖、无换手、无成本。
+            new_l, new_s = list(held_l), list(held_s)
+            buys, sells, s_buys, s_sells = [], [], [], []
+            turn = 0.0
+        mkt = (float(ret_next.loc[d].reindex(s_ok.index).fillna(0.0).mean())
+               if len(s_ok) else 0.0)
 
         pos: dict[str, float] = {}
-        for c, w in zip(new_l, _weights(len(new_l))):
-            pos[c] = pos.get(c, 0.0) + w
-        for c, w in zip(new_s, _weights(len(new_s))):
-            pos[c] = pos.get(c, 0.0) - w
+        if decision:
+            for c, w in zip(new_l, _weights(len(new_l))):
+                pos[c] = pos.get(c, 0.0) + w
+            for c, w in zip(new_s, _weights(len(new_s))):
+                pos[c] = pos.get(c, 0.0) - w
+            if drift:
+                cur_w = dict(pos)      # 重排 bar：持仓拉回目标权重（成交只发生在这里）
+        else:
+            pos = dict(cur_w)          # 非重排 bar：股数不动 ⇒ 直接用漂移后的权重
         if pos:
             codes = list(pos)
             wv = np.array([pos[c] for c in codes], dtype=float)
@@ -862,6 +1025,14 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
             gross = fin = 0.0
         cost = turn * (taker + slip)
         net = gross - fin - cost
+        # —— **股数不变** ⇒ 权重漂移（新口径；老口径 cur_w 恒空、不进这里）——
+        # 下一根 bar 的持仓权重 `w ← w·(1+r)/(1+net)`：涨多的自动变大、跌多的自动变小，
+        # 分母 (1+net) 是净值变化（含成本与资金费）⇒ 权重和不会被凭空放大。
+        if drift and cur_w:
+            _den = 1.0 + net
+            if _den > 0.0:
+                for _i, _c in enumerate(codes):
+                    cur_w[_c] = cur_w[_c] * (1.0 + float(rn[_i])) / _den
 
         # —— 逐回合账本（2026-11-26）——
         # 新进榜 ⇒ 开一笔；本 bar 逐个标的累加三条腿；出榜 ⇒ 结算。
@@ -975,6 +1146,11 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
         "beta_vs_pool": beta_vs_pool,
         "alpha_ann": alpha_ann,
         "bench_ann": bench_ann,
+        # 2026-11-27 新增（只增不减）：把口径本身回报出来，报告不用猜这组读数怎么来的。
+        "rebalance_bars": (None if rebalance_bars is None else int(rebalance_bars)),
+        "hold_band": bool(hold_band),
+        "n_rebalances": int(n_reb),
+        "flip_applied": bool(flip_applied),
     }
     if collect_targets:
         # 键只在开启时出现 ⇒ 缺省路径的返回键集合逐字不变（既有读数/对拍不动）。

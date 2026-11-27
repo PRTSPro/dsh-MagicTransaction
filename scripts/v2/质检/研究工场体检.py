@@ -74,7 +74,7 @@ REQUIRED = [
     # 因子层只吃分数与价格（IC/RankIC/ICIR/RankICIR/分桶/半衰期），策略层三档固定模板只报告。
     # 实测动因：同日 30 个 4h 候选里，运行期 SOTA 的 RankIC 只有 t=0.64，而 IC t=14 的那条
     # 在策略层三个模板全亏 —— 混层会互相掩盖。
-    "factor_metrics.py", "tests/test_factor_metrics.py",
+    "factor_metrics.py", "tests/test_factor_metrics.py", "tests/test_rebalance_hold.py",
     # 2026-11-26 新增：**空头腿独立分数**（`short_factor`）的能变红回归 ——
     # 多空种子早就要求「空头腿要独立经济含义」，但 `_simulate_multi` 只有一个分数，
     # 唯一那次多空挖掘 15/15 轮全是镜像空头。本用例钉 T1 老行为逐位不变 / T2 真按新分数排名 /
@@ -390,6 +390,34 @@ def check_l1_l2() -> tuple[bool, str]:
     return True, "；".join(out)
 
 
+def check_rebalance_hold() -> tuple[bool, str]:
+    """F18：**换仓口径**（取消滞回带 / 每 H 根换仓 / 按 IC 定向 / 窗口 2022）回归（2026-11-27 老板 m05029 令）。
+
+    老板原话：「取消制回吧，改为半衰期换仓。都统一到2022年起。」「反向族正面立项……根据 IC 的用法来决定怎么使用这个因子。」
+
+    为什么必须进门禁（三条都是**静默改读数**）：
+      ① `hold_band` 缺省若被改成 False，全部历史 run 的超额/换手/成本腿一起变，没人会发现；
+      ② `rebalance_bars=H` 若在非重排 bar 偷偷重设目标，就等于没做「股数不变」，
+         换手会虚高、成本腿翻倍（11-27 实测 0.315→0.608 次/天、成本 12.19%→24.87%）；
+      ③ `auto_flip` 若偷看 OOS，就是未来数据泄漏 —— 这条只能靠「换掉 OOS 数据、dev 读数逐位不变」钉住。
+    真跑 `tests/test_rebalance_hold.py`（39 例，含上述三条 + `DEV_START` 与 env）。
+    """
+    path = APP / "tests" / "test_rebalance_hold.py"
+    if not path.exists():
+        return False, "缺 tests/test_rebalance_hold.py"
+    try:
+        r = subprocess.run([str(PY), str(path)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", cwd=str(ROOT), timeout=900)
+    except subprocess.TimeoutExpired:
+        return False, "test_rebalance_hold.py 超时 900s"
+    tail = (r.stdout or "").strip().splitlines()
+    bad = [ln for ln in tail if ln.startswith("[FAIL]")]
+    summary = tail[-1] if tail else f"rc={r.returncode}"
+    if r.returncode != 0 or bad:
+        return False, f"{summary}；{bad[0] if bad else (r.stderr or '')[:160]}"
+    return True, summary
+
+
 def check_cost_doc() -> tuple[bool, str]:
     """F7：成本基线必须写死在文档里（否则下次又拿估计值当结论）。
     判的是**实测读数本身**（两个数），不是英文单词 `allowance` —— 文档用的是中文表头
@@ -591,6 +619,7 @@ CHECKS = [
     ("F15 纯价格腿口径", check_price_leg),
     ("F16 因子台账", check_factor_index),
     ("F17 L1/L2 分层", check_l1_l2),
+    ("F18 换仓口径", check_rebalance_hold),
 ]
 
 
