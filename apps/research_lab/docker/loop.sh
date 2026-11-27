@@ -72,12 +72,20 @@ export RUNNER_LEDGER="${RUN_DIR}/runner_metrics.jsonl"
 export QLIB_FACTOR_EVOLVING_N="${QLIB_FACTOR_EVOLVING_N:-2}"
 
 # 窗口：dev 供迭代，test 段 = OOS（不参与拟合；口径见 docs §4）
-export QLIB_FACTOR_TRAIN_START="2021-01-01"
-export QLIB_FACTOR_TRAIN_END="2023-12-31"
-export QLIB_FACTOR_VALID_START="2024-01-01"
-export QLIB_FACTOR_VALID_END="2024-12-31"
-export QLIB_FACTOR_TEST_START="2025-01-01"
-export QLIB_FACTOR_TEST_END="2026-10-31"
+# 🔴 2026-11-27：老版本这里**无条件 export** ⇒ `--env-file` 传进来的窗口被静默覆盖，
+#    我在外面设的 2022 起根本没生效（实测：容器里始终是 2021-01-01）。
+#    改成 `${VAR:-默认}`，让 `--env-file` 真能改；不传时保持原默认（老 run 可比）。
+export QLIB_FACTOR_TRAIN_START="${QLIB_FACTOR_TRAIN_START:-2021-01-01}"
+export QLIB_FACTOR_TRAIN_END="${QLIB_FACTOR_TRAIN_END:-2023-12-31}"
+export QLIB_FACTOR_VALID_START="${QLIB_FACTOR_VALID_START:-2024-01-01}"
+export QLIB_FACTOR_VALID_END="${QLIB_FACTOR_VALID_END:-2024-12-31}"
+export QLIB_FACTOR_TEST_START="${QLIB_FACTOR_TEST_START:-2025-01-01}"
+export QLIB_FACTOR_TEST_END="${QLIB_FACTOR_TEST_END:-2026-10-31}"
+
+# 背景口径与种子（2026-11-27 加；不传时 crypto_scen.py 用我们面板的真实缺省）
+echo "-- 背景口径：bars=${ADATA_RDAGENT_BARS:-4-hour} 池=${ADATA_RDAGENT_UNIVERSE_N:-92} 成本=${ADATA_RDAGENT_COST_BP:-10}bp"
+echo "-- 种子：${ADATA_RDAGENT_SEED:-<仓库缺省 seeds/crypto_xs_4h_ls_price_v1.md>}"
+echo "-- 窗口：train ${QLIB_FACTOR_TRAIN_START}~${QLIB_FACTOR_TRAIN_END} / valid ${QLIB_FACTOR_VALID_START}~${QLIB_FACTOR_VALID_END} / test ${QLIB_FACTOR_TEST_START}~${QLIB_FACTOR_TEST_END}"
 
 echo "-- 先跑契约自检（不花钱，红了就不要往下跑）"
 python /workspace/selftest.py

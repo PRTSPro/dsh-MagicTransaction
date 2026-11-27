@@ -93,6 +93,10 @@ REQUIRED = [
     # （变异实测 T2/T3b/T5b 会红）。
     "tests/test_engine_eval.py",
     "engine_eval.py",
+    # 2026-11-27 新增：**RD-Agent 背景必须与我们面板/种子一致**（老板 m05892「重新起 RD Agent
+    # 原版跑 10 轮…基于我们给的种子和面板」）——原版背景写死「Daily bars / top-60 / taker 5bp」，
+    # 而喂进去的是 4h × 92 只 × 10bp/边 ⇒ 模型按另一个世界设计因子（实测第一轮就这样）。
+    "tests/test_crypto_scen_seed.py",
 ]
 # F2：feedback 契约的 5 个必键（少一个，第 2 轮假设生成就 UndefinedError）
 CONTRACT_KEYS = [
@@ -418,6 +422,37 @@ def check_rebalance_hold() -> tuple[bool, str]:
     return True, summary
 
 
+def check_crypto_scen_seed() -> tuple[bool, str]:
+    """F19：**RD-Agent 背景/种子一致性**回归（2026-11-27 老板 m05892 令，判据变严）。
+
+    老板原话：「你重新起一下RD Agent原版，让它跑10轮进行挖掘。这是基于我们给的种子和面板，
+    让它进行多空组合因子的挖掘。」
+
+    为什么进门禁（三处都是**静默让对照失效**）：
+      ① `crypto_scen.py` 的 `_background` 一旦退回写死「Daily bars / top-60 / 5bp」，模型就会
+         按日频 top-60 设计因子，而我们喂的是 4h × 92 只 × 10bp/边 —— 读数与自研线不可比；
+      ② 种子只"传了路径"却没渲染进 prompt（哨兵实测老代码就是这样：路径进了 env、正文没进
+         prompt），等于没给种子，跑 10 轮也不会往我们的方向走；
+      ③ 关掉种子时必须**逐字等于**纯模板，否则 A/B 对照（有种子 vs 没种子）基线不可复现。
+    真跑 `tests/test_crypto_scen_seed.py`（17 例，含上述三条 + 容器路径 `/workspace/...` +
+    超长种子截断）。
+    """
+    path = APP / "tests" / "test_crypto_scen_seed.py"
+    if not path.exists():
+        return False, "缺 tests/test_crypto_scen_seed.py"
+    try:
+        r = subprocess.run([str(PY), str(path)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", cwd=str(ROOT), timeout=600)
+    except subprocess.TimeoutExpired:
+        return False, "test_crypto_scen_seed.py 超时 600s"
+    tail = (r.stdout or "").strip().splitlines()
+    bad = [ln for ln in tail if ln.startswith("[FAIL]")]
+    summary = tail[-1] if tail else f"rc={r.returncode}"
+    if r.returncode != 0 or bad:
+        return False, f"{summary}；{bad[0] if bad else (r.stderr or '')[:160]}"
+    return True, summary
+
+
 def check_cost_doc() -> tuple[bool, str]:
     """F7：成本基线必须写死在文档里（否则下次又拿估计值当结论）。
     判的是**实测读数本身**（两个数），不是英文单词 `allowance` —— 文档用的是中文表头
@@ -620,6 +655,7 @@ CHECKS = [
     ("F16 因子台账", check_factor_index),
     ("F17 L1/L2 分层", check_l1_l2),
     ("F18 换仓口径", check_rebalance_hold),
+    ("F19 RD-Agent 背景/种子", check_crypto_scen_seed),
 ]
 
 
