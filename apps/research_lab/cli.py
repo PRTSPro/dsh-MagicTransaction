@@ -375,6 +375,9 @@ def cmd_native_run(a: argparse.Namespace) -> int:
         # 全量 trace + SOTA 演进 + 因子库组合 + 5 字段判词。
         # 与窄循环**共用**面板/评价/闸/产物结构，只换"怎么问下一题"。
         # 🔴 2026-11-27：rd 的**全部**旗标都要透传（此前只转 6 个 ⇒ 双入口能力面分叉）。
+        if getattr(a, "no_seed", False) and getattr(a, "seed_file", ""):
+            print("✗ --no-seed 与 --seed-file 互斥（要么完全不用种子，要么指定一个）")
+            return 2
         cmd = [str(PY), str(APP / "rd_loop.py"),
                "--rounds", str(a.rounds), "--panel", str(panel)]
         _opt_map = (
@@ -394,11 +397,15 @@ def cmd_native_run(a: argparse.Namespace) -> int:
             ("evolving_n", "--evolving-n", str),
             ("out_dir", "--out-dir", str),
             ("template", "--template", str),
+            ("direction", "--direction", str),
         )
         for _attr, _flag, _cast in _opt_map:
             _v = getattr(a, _attr, None)
             if _v not in (None, "", 0, 0.0):
                 cmd.extend([_flag, _cast(_v)])
+        # 2026-11-28 老板令：`--no-seed` = 显式关掉 rd_loop 的缺省种子文件（传空串，两边语义合流）
+        if getattr(a, "no_seed", False):
+            cmd.extend(["--seed", ""])
         if getattr(a, "legacy_gates", False):
             cmd.append("--legacy-gates")
         if getattr(a, "rank_l1", False):
@@ -669,6 +676,10 @@ def main() -> int:
                         "factor task；缺省 rd_loop.TASKS_PER_ROUND=3）")
     # ---- rd 专属旗标（2026-11-27 老板令：缺省入口=rd，这些必须能从 cli 透传）----
     # 缺省 None/False ⇒ **不转发**，老调用（narrow/serve/legacy）的实参逐位不变。
+    p.add_argument("--direction", default=None,
+                   help="仅 rd：初始探索方向（自由文本，只进提假设的 prompt；与 --seed-file 独立）")
+    p.add_argument("--no-seed", action="store_true",
+                   help="仅 rd：不用任何种子文件（= 给 rd_loop 传空的 --seed）；2026-11-28 老板令")
     p.add_argument("--template", default=None, choices=("long", "short", "ls"),
                    help="仅 rd：回测模板（缺省 ls=多空；long/short 为单向模板，持仓仍按 10%/5%）")
     p.add_argument("--legacy-gates", action="store_true",

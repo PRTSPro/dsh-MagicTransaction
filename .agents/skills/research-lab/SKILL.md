@@ -100,7 +100,10 @@ description: 'A-data 研究工场（假说产能流水线）驱动手册(E:\A-da
   缺省面板 = `_panel_4h_liq20`（流动性闸门 `is_tradable AND qv_20d>20M`，逐日 49~193 只、19 数据列）；
   训练窗 T = 2023-01-01~2026-10-31（**取消验证段**，P 段 2022 只作压测；O 与 T 重叠、只作报告）。
   **旧九闸一字未删**，走 `--legacy-gates` 回退（老 run 逐位可比）；`--long-factor`（做法 B）只在该模式下合法。
-  判据 = `tests/test_scorecard.py`（39）+ `tests/test_rd_scorecard_wiring.py`（32）+ 门禁 **F22**。
+  判据 = `tests/test_scorecard.py`（39）+ `tests/test_rd_scorecard_wiring.py`（36，含 W10 方向口）+ 门禁 **F22**。
+- **起手方向 / 种子（2026-11-28 老板令）**：`--direction "恐慌反转类：…"`（自由文本，只进「提假设」prompt，不排除机制、不读文件）
+  与 `--no-seed`（= 给 rd_loop 传空的 `--seed`，**关掉缺省种子文件**；与 `--seed-file` 互斥）。空串 seed 走「跳过读文件」分支
+  （`Path("")` 会解析成当前目录）。判据 = `test_rd_scorecard_wiring.py` 的 W10 四条（变异：`if self.direction:` → `if False:` 必红）。
 - **新增 5 子命令**（旧 7 个保留回退）：
   | 命令 | 做什么 | 判据 |
   |:--|:--|:--|

@@ -879,6 +879,7 @@ class RdLoop:
 
     def __init__(self, panel: pd.DataFrame | None, out: Path, *, sel: dict,
                  side: str = "long", long_s=None, seed_text: str = "",
+                 direction: str = "",
                  llm=None, evolving_n: int = EVOLVING_N, dry_run: bool = False,
                  side_label: str = "", tasks_per_round: int = TASKS_PER_ROUND,
                  concurrency: int = 1, objective: str = "mix",
@@ -894,6 +895,9 @@ class RdLoop:
         self.side = side
         self.long_s = long_s
         self.seed_text = seed_text or ""
+        #: 初始探索方向（2026-11-28 老板令）：自由文本，**只进提假设的 prompt**，不读种子文件。
+        #: 与 `seed_text` 的区别 = 不排除任何机制、只给起手落点（老板要「不用种子、指定恐慌反转类起手」）。
+        self.direction = (direction or "").strip()
         self.llm = llm or self._default_llm
         self.evolving_n = evolving_n
         self.dry_run = dry_run
@@ -1046,6 +1050,12 @@ class RdLoop:
                   f"# 本轮策略\n{stall}\n{rag}\n"]
         if self.seed_text:
             parts.append(f"# 方向参考（种子，不是必须照做）\n{self.seed_text[:2500]}\n")
+        if self.direction:
+            parts.append("# 初始探索方向（老板指定）\n"
+                         f"{self.direction[:1200]}\n"
+                         "本轮的假设要**从这个方向里取一个具体机制**（可以细化、拆分、加条件），"
+                         "并在 `reason` 里写清它相对这个方向里的既有做法改了什么；"
+                         "不要把方向原文当结论抄回来。\n")
         parts.append(f"# 输出\n{HYP_SCHEMA}")
         txt, _ = self._ask("\n".join(parts), max_tokens=8000)
         d = NL._json_of(txt)
@@ -2037,7 +2047,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--model", default="", help="留空=自动选（免费优先）")
     ap.add_argument("--panel", default=str(PANEL))
-    ap.add_argument("--seed", default=str(SEED), help="种子文件（只做方向参考）")
+    ap.add_argument("--seed", default=str(SEED),
+                    help="种子文件（只做方向参考）；传空串 = 不用种子（2026-11-28 老板令）")
+    ap.add_argument("--direction", default="",
+                    help="初始探索方向（自由文本，只进提假设的 prompt；与 --seed 独立，可单独用）")
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--long-factor", default="", help="做法 B：固定多头因子（之后只挖空头腿）")
     ap.add_argument("--evolving-n", type=int, default=EVOLVING_N)
@@ -2099,7 +2112,10 @@ def main(argv: list[str] | None = None) -> int:
     out = Path(a.out_dir) if a.out_dir else WORK / "runs" / f"rd-{time.strftime('%Y%m%d-%H%M%S')}"
     sel = ({"model": a.model, "credit": None, "reason": "手动指定", "chain": [a.model], "quota": None}
            if a.model else model_picker.choose(need_tools=False))
-    seed_text = Path(a.seed).read_text(encoding="utf-8") if Path(a.seed).exists() else ""
+    # 2026-11-28：`--seed ""` 是合法入参（老板要「不用种子、只给方向」）⇒ 空串必须跳过读文件，
+    # 否则 `Path("")` 解析成当前目录、`exists()` 为真、`read_text` 抛 IsADirectoryError。
+    seed_text = (Path(a.seed).read_text(encoding="utf-8")
+                 if (a.seed and Path(a.seed).exists()) else "")
     if a.long_factor and not a.legacy_gates:
         print("✗ --long-factor（做法 B）与评分卡模板互斥：要跑做法 B 请加 --legacy-gates")
         return 2
@@ -2116,6 +2132,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.win_rate_min is not None:
         NL.WIN_RATE_MIN = float(a.win_rate_min)
     loop = RdLoop(panel, out, sel=sel, side=side, long_s=long_s, seed_text=seed_text,
+                  direction=a.direction,
                   objective=a.objective, lineage=a.lineage, panel_path=panel_path,
                   evolving_n=a.evolving_n, dry_run=a.dry_run,
                   rank_l1=a.rank_l1, l1_start=a.l1_start, l1_end=a.l1_end,

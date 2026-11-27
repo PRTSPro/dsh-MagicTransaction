@@ -165,7 +165,8 @@ def fake_card(*, all_pass: bool, score: float, template: str = "ls",
 
 def run_once(tmp: Path, *, panel, replay: list[dict], llm: FakeLLM | None = None,
              template: str = "ls", legacy: bool = False, rounds: int = 1,
-             l1: tuple[str, str] = ("2022-01-01", "2022-01-10")) -> tuple[RL.RdLoop, dict]:
+             l1: tuple[str, str] = ("2022-01-01", "2022-01-10"),
+             direction: str = "") -> tuple[RL.RdLoop, dict]:
     """跑 `rounds` 轮，`SC.evaluate` 按 `replay` 顺序回放假卡；返回 (loop, summary)。"""
     orig = SC.evaluate
     calls: list[dict] = []
@@ -179,7 +180,7 @@ def run_once(tmp: Path, *, panel, replay: list[dict], llm: FakeLLM | None = None
     try:
         loop = RL.RdLoop(panel, tmp, sel={}, llm=llm or FakeLLM(hyp_seq=["甲机制"]),
                          tasks_per_round=1, template=template, legacy_gates=legacy,
-                         l1_start=l1[0], l1_end=l1[1])
+                         l1_start=l1[0], l1_end=l1[1], direction=direction)
         summ = loop.run_loops(rounds)
     finally:
         SC.evaluate = orig
@@ -371,6 +372,28 @@ def main() -> int:
        "四闸" in RL.scenario_card("ls") and "5%" in RL.scenario_card("ls")
        and "10%" in RL.scenario_card("long") and "2023-01-01" in RL.scenario_card("ls"),
        RL.scenario_card("ls")[:120])
+
+    # ---------------- W10 不用种子 + 指定初始方向（2026-11-28 老板令）
+    _llm10 = FakeLLM(hyp_seq=["乙机制"])
+    run_once(Path(tempfile.mkdtemp()), panel=panel, llm=_llm10,
+             replay=[fake_card(all_pass=False, score=0.4)],
+             direction="恐慌反转类：先找急跌之后的短窗反转")
+    _p10 = [p for p in _llm10.prompts if "# 输出" in p and "hypothesis" in p]
+    ck("W10 --direction 进「提假设」prompt，且要求从方向里取一个具体机制",
+       bool(_p10) and "初始探索方向" in _p10[0] and "恐慌反转类" in _p10[0]
+       and "具体机制" in _p10[0], str(_p10[:1])[:200])
+    ck("W10 不传 direction ⇒ prompt 里没有这一段（老 run 的 prompt 逐字不变）",
+       not any("初始探索方向" in p for p in _llm9.prompts), "")
+    ck("W10 rd_loop 有 --direction（缺省空串）+ 空 seed 跳过读文件（否则 Path('') 会当目录）",
+       'ap.add_argument("--direction", default=""' in src
+       and "a.seed and Path(a.seed).exists()" in src, "")
+    cli_src = (Path(RL.__file__).parent / "cli.py").read_text(encoding="utf-8")
+    ck("W10 cli 侧 --direction/--no-seed 都在，且 --no-seed 与 --seed-file 互斥、"
+       "--no-seed 真的把空串传给 rd_loop",
+       'p.add_argument("--direction", default=None' in cli_src
+       and 'p.add_argument("--no-seed", action="store_true"' in cli_src
+       and "no_seed" in cli_src and 'cmd.extend(["--seed", ""])' in cli_src
+       and "互斥" in cli_src, "")
 
     print(f"\n=== PASS={PASS} FAIL={FAIL} ===")
     return 0 if FAIL == 0 else 1
