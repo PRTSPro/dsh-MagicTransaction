@@ -90,6 +90,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import re
 import sys
 import threading
@@ -105,7 +106,10 @@ ROOT = APP.parents[1]
 sys.path.insert(0, str(APP))
 
 WORK = ROOT / "工作区" / "研究工场"
-PANEL = WORK / "_panel_4h_92" / "daily_pv.parquet"
+#: 🔴 2026-11-28（老板点2 决定）：缺省面板 = **流动性闸门**口径（`is_tradable AND qv_20d>20e6`，
+#: 21 列含 5 个衍生列），不再是固定 top-92。旧面板 `_panel_4h_92` 保留作换池对照。
+PANEL = WORK / "_panel_4h_liq20" / "daily_pv.parquet"
+PANEL_TOP92 = WORK / "_panel_4h_92" / "daily_pv.parquet"
 SEED = APP / "seeds" / "crypto_xs_4h_ls_v1.md"
 
 # 🔴 频率自适应必须在 `import eval_core` **之前**（`eval_core.BARS_YEAR/H_MAIN/H_ALT` 在模块导入时
@@ -140,6 +144,7 @@ import model_picker  # noqa: E402
 import dedup  # noqa: E402
 import narrow_loop as NL  # noqa: E402
 import factor_metrics as FM  # noqa: E402
+import scorecard as SC  # noqa: E402
 
 #: 与旧栈 `QLIB_FACTOR_EVOLVING_N=2` 对齐：最近 N 轮在 trace 里给全文，更早只给一行摘要。
 EVOLVING_N = 2
@@ -440,6 +445,12 @@ class Feedback:
     reason: str = ""
     decision: bool = False
     mode: str = "model"                   # model | heuristic（模型没回就退回客观判读）
+    # 🔴 2026-11-28 老板点3 四条反馈契约（`--legacy-gates` 之外的新口径才填）：
+    attribution: str = ""                 # ② 归因：逻辑漏洞 / 数据问题 / 过拟合迹象（择一并写依据）
+    notes: str = ""                       # ② 实验笔记（这次跑了什么、数字怎么走）
+    vs_sota: str = ""                     # ③ 与 SOTA 的量化对比（逐指标差值）
+    verdict: str = ""                     # ④ 假设评估：通过 / 未通过 + 下一轮方向建议
+    model_decision: str = ""              # 模型自己写的 yes/no（**只留痕**，decision 由代码判）
 
 
 def _num(x) -> str:
@@ -686,6 +697,40 @@ def scenario(side: str = "long", objective: str = "mix") -> str:
 
 SCENARIO = scenario("long")  # 兼容既有引用（默认纯多口径）
 
+#: 评分卡口径的字段表：老 16 列 + 点2 新接的 5 列（面板 21 列）
+FIELDS_CARD = NL.FIELDS + """
+$oi_value 持仓量名义(USDT，另口径)   $top_lsr 大户账户多空比   $top_cnt 大户账户数
+$funding_ann 当前生效资金费年化      $funding_period_h 结算周期(小时)
+（$top_lsr/$top_cnt 在 2022 年缺 86% ⇒ P 段不能拿来排序；T/O 段齐）"""
+
+
+def scenario_card(template: str = SC.DEFAULT_TEMPLATE,
+                  window: tuple[str, str] = (SC.TRAIN_START, SC.TRAIN_END)) -> str:
+    """评分卡口径的场景段（老板 m00374 / m00415 / m00232）。
+
+    ⚠️ 与 `scenario()` 分开写、不共用一份的原因：老口径那段写死了「92 只 / dev=2022~2024 /
+    九条反向闸」，而新口径是「流动性闸门池 / 训练段 2023-01~2026-10 / 四闸 / 10% 持仓」。
+    把两套混进一段就又是 2026-11-26 那种"模型按 A 推理、读数按 B 评"的静默错位。
+    """
+    lf = SC.LEG_FRAC[template]
+    bar_h = 24.0 / max(float(getattr(eval_core, "BARS_YEAR", 2190) or 2190) / 365.0, 1e-9)
+    return f"""\
+# 场景（固定，不可改）
+加密 USDT 永续，{bar_h:g}h 横截面面板（**21 列**：老 16 列 + $oi_value/$top_lsr/$top_cnt/$funding_ann/$funding_period_h）。
+标的池：**流动性闸门** —— 当日 `is_tradable` 且 20 日成交额 `qv_20d > 20M USDT`（不再固定 92 只；
+池宽逐日 49~193 只，2022 段更窄 ⇒ P 段只作压测，不参与选择）。
+持仓规则：{SC.legs_rule_text(template)}；本模板 = **{template}**。
+方向：由**训练段 RankIC 符号**定（IC<0 就反向用；多空两腿互为反向）。
+换仓：按该因子 **IC 半衰期**逐 bar 重排（无滞回带）；半衰期算不出才退回 {SC.HL_FALLBACK} 根。
+成本：taker 5bp/边 + 滑点 5bp/边；资金费按持仓符号真实结算（多头付费、空头收费）。
+评价窗口：{window[0]}~{window[1]}（训练段 T；独立验证段已取消，2025-01~2026-10 与 T 重叠、只作报告）。
+四闸（**全过**才算合格，其余一律不作判据）：RankIC >{SC.GATE_RANK_IC} · ICIR(逐bar) >{SC.GATE_ICIR} ·
+模板夏普 >{SC.GATE_SHARPE} · 半衰期 >{SC.GATE_HL} 根。
+评分（0~3 clip 后加权）：RankIC {SC.W_SCORE['rank_ic']:.2f} + ICIR {SC.W_SCORE['icir']:.2f} +
+夏普 {SC.W_SCORE['sharpe']:.2f} + 年化 {SC.W_SCORE['ann']:.2f}（年化门槛 {SC.REF['ann']:.4f}）。
+回撤、胜率、盈亏比、超额**全部不作判据**（只报告）——别为了它们扭曲因子设计。
+"""
+
 HYP_SCHEMA = """回一个 JSON（不要别的话）：
 {"hypothesis": "精确可检验的假设（2~3 句，说清具体做法与预期改善）",
  "reason": "为什么提它（≤2 句，必须引用上面的 trace/SOTA 读数）",
@@ -709,6 +754,18 @@ FB_SCHEMA_5 = """回一个 JSON（不要别的话，字段名照抄）：
  "Reasoning": "为什么由上面的观察推出这个新假设",
  "Replace Best Result": "yes 或 no"}"""
 
+#: 🔴 2026-11-28 老板点3：新四闸口径下的反馈契约（六字段，替代 `FB_SCHEMA_5`）。
+#: 老板原话四条 ⇒ ① 明确决策 ② 归因（逻辑漏洞/数据问题/过拟合迹象）+ 实验笔记
+#: ③ 与 SOTA 的量化对比 ④ 假设评估 + **下一轮方向建议**（不是直接提新假设）。
+FB_SCHEMA_CARD = """回一个 JSON（不要别的话，字段名照抄）：
+{"Decision": "yes 或 no —— 本轮最好的因子是否刷新 SOTA（分数严格更高才 yes）",
+ "Attribution": "归因：**只选一个主因** —— 逻辑漏洞 / 数据问题 / 过拟合迹象；后面写 1~2 句证据（引用数字或字段名）",
+ "Experiment Notes": "实验笔记：这轮假设→实现→读数走了什么、哪里异常、下次要注意什么（2~4 句）",
+ "Quant vs SOTA": "与 SOTA 的量化对比：逐项写差值（RankIC / ICIR / 夏普 / 年化 / 半衰期 / 换手），SOTA 为空就说没有参照",
+ "Hypothesis Verdict": "假设评估：通过 / 未通过 + 一句依据（看的是四闸与分数，不是感觉）",
+ "Next Direction": "下一轮**方向建议**（不要直接给具体新假设）：先补哪条闸、往哪个机制族走",
+ "Reasoning": "为什么由上面的证据推出这个方向"}"""
+
 
 # ------------------------------------------------------------------ 主循环
 # ---------------------------------------------------------------- L1 / L2 分工
@@ -720,11 +777,11 @@ FB_SCHEMA_5 = """回一个 JSON（不要别的话，字段名照抄）：
 # ⇒ **L1（因子层，`factor_metrics`）= 唯一排序口径**；**L2（策略层，下面的 `l2_report`）
 # 只作报告**，`--rank-l1` 打开时也**绝不参与** metric / decision / SOTA。
 
-#: L1/L2 的缺省评估窗口 = **老板标准评估窗口**（2022-01-01~2024-12-31）。
-#: 2026-11-27 老板令「都统一到 2022 年起」后 `eval_core.DEV_START` 也已是 `2022-01-01`
-#: （env `ADATA_EVAL_DEV_START` 可覆盖）；这里仍**显式**写死，不让窗口跟着 eval_core 的环境变量漂。
-#: ⚠️ 2026-11-27 之前的历史读数（`超额(同池,dev)` 等）里有一部分是 2021 起算的，不可直接与 L1/L2 比。
-L1_START, L1_END = "2022-01-01", "2024-12-31"
+#: L1/L2 的缺省评估窗口 = **训练段 T（老板 2026-11-28 点2 决定：取消验证段、拉长训练段）**。
+#: 分段正本见 `panel_crypto.PANEL_SEGMENTS`：P=2022 全年（压测、不参与选择）/ T=2023-01-01~2026-10-31 /
+#: O=2025-01-01~2026-10-31（**与 T 重叠**：老板取消了独立验证段，O 只作报告，不再当样本外）。
+#: ⚠️ 2026-11-28 之前的读数都是 2022-01-01~2024-12-31（旧 dev）⇒ 与今天起的读数**不可比**。
+L1_START, L1_END = "2023-01-01", "2026-10-31"
 
 #: L2（策略层）固定模板（2026-11-27 老板 m05029：「取消滞回带，改为半衰期换仓」）。
 #:
@@ -743,6 +800,44 @@ L2_TEMPLATES: dict[str, dict] = {"hl": dict(rebalance_bars=None),
 #: L2 每个模板留的读数（键名直接用 `eval_core` 的 sim 输出，不改名 —— 免得两边对不上）
 L2_KEYS = ("net_ann", "price_net_ann", "cost_leg_ann", "turnover_per_day",
            "win_rate_price", "payoff_price", "rt_n")
+
+
+def _gates_all(g: dict | None) -> bool:
+    """判「一批闸全过」。评分卡口径的 `gates` 里有 `all`/`n_fail` 两个非闸键，
+    直接 `all(g.values())` 会被 `n_fail=0`（falsy）判成不过 ⇒ 一律走这个函数。"""
+    if not g:
+        return False
+    if "all" in g:
+        return bool(g.get("all"))
+    return all(bool(v) for v in g.values())
+
+
+def _card_metrics(card: dict) -> dict:
+    """把 `scorecard.evaluate()` 的结果摊成**中文报表键**（供 trace / rounds / 反馈引用）。
+
+    为什么摊开而不是直接挂 `card` 一个键：反馈 prompt 与 trace 渲染都是按中文键取数的，
+    摊平后 `_exp_text`/`feedback` 不用改就能引用；原样的完整评分卡另存在 `评分卡` 键里备查。
+    """
+    l1 = card.get("l1") or {}
+    sim = card.get("sim") or {}
+    hl = card.get("half_life_bars")
+    rb = card.get("rebalance_bars")
+    icir = l1.get("rank_icir")
+    icir_ann = (float(icir) * math.sqrt(max(float(eval_core.BARS_YEAR), 1.0))
+                if isinstance(icir, (int, float)) else None)
+    rule = (f"半衰期 {int(hl)} 根" if hl and not card.get("hl_fallback")
+            else f"半衰期算不出 ⇒ 退回 {rb} 根")
+    return {
+        "模板": card.get("template"), "持仓规则": card.get("legs_rule"),
+        "换仓口径": f"{rule}（rebalance_bars={rb}）",
+        "RankIC": l1.get("rank_ic_mean"), "ICIR(逐bar)": icir,
+        "ICIR(年化)": icir_ann, "半衰期(根)": hl,
+        "模板夏普": sim.get("sharpe"), "模板年化(净)": sim.get("net_ann"),
+        "模板超额(同池)": sim.get("excess_ann"), "换手/天": sim.get("turnover_per_day"),
+        "评分": card.get("score"), "评分分项": card.get("score_parts"),
+        "L1分": card.get("score"), "L1明细": l1,
+        "四闸": card.get("gates"), "评分卡": card,
+    }
 
 
 def l2_report(s, panel: pd.DataFrame, *, start: str = L1_START, end: str = L1_END,
@@ -789,7 +884,8 @@ class RdLoop:
                  concurrency: int = 1, objective: str = "mix",
                  rank_score: bool = False, lineage: str = "sota",
                  rank_l1: bool = False, l1_start: str = L1_START, l1_end: str = L1_END,
-                 panel_path: Path | str | None = None) -> None:
+                 panel_path: Path | str | None = None,
+                 template: str = SC.DEFAULT_TEMPLATE, legacy_gates: bool = False) -> None:
         self.panel = panel
         #: ★P1 面板文件路径（指纹用**文件字节**；不给就只能哈希内存对象 —— 回归测试那条路）
         self.panel_path = Path(panel_path) if panel_path else None
@@ -819,6 +915,21 @@ class RdLoop:
         self.rank_l1 = bool(rank_l1)
         self.l1_start = str(l1_start)
         self.l1_end = str(l1_end)
+        #: 🔴 2026-11-28 老板点3：**评分卡口径**（四闸 + 三模板 + 10% 动态持仓 + 四项加权分）。
+        #: 缺省生效（`template=ls`）；`--legacy-gates` 打开 ⇒ 退回旧九闸 + 单指标排序（逐位可比）。
+        self.template = (template or SC.DEFAULT_TEMPLATE).strip().lower()
+        if self.template not in SC.TEMPLATES:
+            raise ValueError(f"template 只能是 {SC.TEMPLATES}，得到 {template!r}")
+        self.legacy_gates = bool(legacy_gates)
+        if not self.legacy_gates and side == "short":
+            # 做法 B（固定多头 + 只挖空头腿）走的是 `NL.evaluate_ls` 的老口径；
+            # 评分卡是"一个因子 × 一个模板"，两套口径混在一轮里会把 book 与 gates 搅在一起。
+            raise ValueError("--long-factor（做法 B）与评分卡模板互斥：要跑做法 B 请加 --legacy-gates")
+        #: 本轮/历史评分卡（每因子一份；summary 与反馈都从这里取）
+        self.cards: list[dict] = []
+        #: SOTA 的评分卡（不带 panel 对象的纯 dict，可入 state）
+        self.sota_card: dict | None = None
+        self.near_card: dict | None = None
         #: ★P2 谱系口径：`sota`（缺省）= 老行为逐字不变；`multi` = 额外喂「另一条成功分支」
         self.lineage = (lineage or "sota").strip().lower()
         if self.lineage not in ("sota", "multi"):
@@ -837,6 +948,16 @@ class RdLoop:
         # 并发写代码时保护 cost / 错误知识库（★5）
         self._lock = threading.Lock()
         self.out.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def fields_text(self) -> str:
+        """当前口径的面板字段表：评分卡 = 21 列（含点2 新接的 5 列），老口径 = 16 列。
+
+        判据 = `tests/test_rd_scorecard_wiring.py` W9 —— 新列必须出现在**拆因子 / 写代码**
+        的 prompt 里，否则模型以为面板只有 16 列、那 5 个新维度永远没人用（点2 白接）。
+        """
+        return NL.FIELDS if self.legacy_gates else FIELDS_CARD
+
 
     # -- LLM ---------------------------------------------------------
     def _default_llm(self, messages: list[dict], *, max_tokens: int):
@@ -891,13 +1012,14 @@ class RdLoop:
                  f"（可以回到简单因子，别再在同一个机制上微调）。"
                  if self.trace.stall >= STALL_ROUNDS else
                  "优先在 **SOTA 或上一轮** 上做**一处改动**（新开题也可以，但要说明为什么不沿着 SOTA 改）。")
-        parts = [scenario(self.side, self.objective)]
+        parts = ([scenario_card(self.template, (self.l1_start, self.l1_end))
+                  if not self.legacy_gates else scenario(self.side, self.objective)])
         if self.side == "short":
             parts.append("# 🔴 本轮是「空头腿」候选（做法 B）\n"
                          "多头腿已固定、不归你选；你的分数**越大越该做空**（下游取最高分做空）。\n"
                          "不许把多头分数取负号；资金费单独排序已证伪，只能当辅助项。\n"
                          "目标是让「多空组合的同池超额」高于「空头腿用多头分数镜像」。\n")
-        parts += [f"# 面板字段\n{NL.FIELDS}\n",
+        parts += [f"# 面板字段\n{FIELDS_CARD if not self.legacy_gates else NL.FIELDS}\n",
                   f"# 历史实验（全量 trace）\n{self.trace.render_all(self.evolving_n)}\n",
                   f"# 上一轮（重点参考）\n{self.trace.render_last()}\n",
                   f"# SOTA（当前最优，重点参考；可以在这上面改）\n{self.trace.render_sota()}\n"]
@@ -955,7 +1077,7 @@ class RdLoop:
         parts = [f"# 任务\n把下面这条**假设**拆成 {self.tasks_per_round} 个**互相独立**的因子实现"
                  f"（每个因子一个文件、各自算分；不是同一公式换参数）。\n",
                  f"# 假设\n{_hyp_text(hyp)}\n",
-                 f"# 面板字段\n{NL.FIELDS}\n",
+                 f"# 面板字段\n{self.fields_text}\n",
                  f"# 已经试过的机制（名字不要再撞）\n"
                  + ("、".join(sorted(seen)) if seen else "（还没有）") + "\n",
                  f"# 失败记录（跑不起来 / 被闸挡掉的；同名机制还能重试 {retry_left} 次）\n"
@@ -1018,7 +1140,7 @@ class RdLoop:
                      f"# 因子规格\n名称 {task.name}\n机制 {task.mechanism}\n"
                      f"怎么算 {task.formulation or task.description}\n变量 {task.variables}\n",
                      f"# 所属假设（方向）\n{_hyp_text(hyp)}\n",
-                     f"# 面板字段\n{NL.FIELDS}\n"]
+                     f"# 面板字段\n{self.fields_text}\n"]
             if parent_code:
                 parts.append(parent_code)
             if self.trace.err_kb:                       # ★3：跨轮错误知识库
@@ -1203,7 +1325,26 @@ class RdLoop:
             exp.ok, exp.err = False, err
             return exp
         exp.scores = s
-        if self.side == "short":
+        if not self.legacy_gates:
+            # ── 🔴 评分卡主路（老板 2026-11-28 点3 口径）──────────────────────────
+            # 一个因子 × 一个模板：L1 指标 → IC 符号定方向 → 半衰期定换仓 → 模板回测
+            # → 四闸（RankIC>0.03 / 逐bar ICIR>0.2 / 夏普>1 / 半衰期>6）→ 四项加权分。
+            # `ev` 用哨兵 dict 让下面的老口径后处理原样跑（换皮/组合/variants 仍然要做）。
+            try:
+                card = SC.evaluate(s, self.panel, template=self.template,
+                                   start=self.l1_start, end=self.l1_end)
+            except Exception as e:  # noqa: BLE001 - 评不出来是"这条不可评"，不是循环崩
+                exp.ok, exp.err = False, f"评分卡失败：{type(e).__name__}: {e}"
+                return exp
+            self.cards.append(card)
+            exp.ok = True
+            exp.metrics = _card_metrics(card)
+            exp.gates = dict(card.get("gates") or {})
+            exp.metric = card.get("score")
+            exp.score_parts = dict(card.get("score_parts") or {})
+            ev = {"ok": True, "metrics": exp.metrics, "legs": {}, "gates": exp.gates,
+                  "_card": card}
+        elif self.side == "short":
             _hkw_sh = dict(hl_rebalance=True, hold_band=False) if self.rank_l1 else {}
             ev = (self._soft_evaluate(path, lambda: NL.evaluate_ls(
                       path, self.panel, long_s=self.long_s, **_hkw_sh))
@@ -1235,7 +1376,10 @@ class RdLoop:
         exp.metrics = ev.get("metrics") or {}
         exp.legs = ev.get("legs") or {}
         exp.gates = ev.get("gates") or {}
-        if self.rank_l1:
+        if ev.get("_card") is not None:
+            # 评分卡主路：metric/metrics/gates 已在上面填好，不再按老口径重算
+            m = exp.metric
+        elif self.rank_l1:
             # 🔴 2026-11-27：排序口径换成 L1（因子层）。L2（策略层三档模板）同时挂上，
             # 但它**只进报告** —— 下面 metric 只读 `L1分`，绝不读 L2 的任何键。
             self._l1_fill(exp, s)
@@ -1280,6 +1424,8 @@ class RdLoop:
 
     # -- ⑤ feedback（5 字段 + 客观 decision；一轮多个因子时按"最好那条"判）----
     def feedback(self, hyp: Hypothesis, exps: list[Experiment]) -> Feedback:
+        if not self.legacy_gates:
+            return self._feedback_card(hyp, exps)
         sota_m = self.trace.sota_metric
         ok_exps = [e for e in exps if e.ok and e.metric is not None]
         # ★1：换皮的因子不许刷新 SOTA —— 它只是"SOTA 的又一次测量"，不是新发现
@@ -1305,7 +1451,7 @@ class RdLoop:
             # 一条都不过闸 ⇒ SOTA 不更新，并在反馈里明说「先把换手压回上限、把赔率做上去」。
             pool = cands
             if self.rank_l1:
-                pool = [e for e in cands if e.gates and all(e.gates.values())]
+                pool = [e for e in cands if _gates_all(e.gates)]
                 if not pool:
                     self.feedback_blocked = True
             else:
@@ -1363,10 +1509,117 @@ class RdLoop:
         best_exp.group = exps
         return fb
 
+    def _feedback_card(self, hyp: Hypothesis, exps: list[Experiment]) -> Feedback:
+        """评分卡口径的反馈（老板 2026-11-28 点3 四条契约）。
+
+        客观部分由**代码**定（decision / 闸 / 与 SOTA 差值 / 卡点 / 换手引导），模型只负责
+        归因与方向建议 —— 模型不回或回坏，客观判读照样完整（`mode="heuristic"`）。
+        """
+        rows: list[dict] = []
+        by_name: dict[str, Experiment] = {}
+        for e in exps:
+            c = (e.metrics or {}).get("评分卡")
+            if not e.ok or not isinstance(c, dict):
+                continue
+            r = dict(c)
+            r["factor"] = e.tasks[0].name
+            r["dup_of"] = e.dup_of
+            rows.append(r)
+            by_name[e.tasks[0].name] = e
+        sota = self.sota_card
+        cand = [r for r in rows if not r.get("dup_of")]
+        passed = [r for r in cand if (r.get("gates") or {}).get("all")]
+        self.feedback_blocked = bool(rows) and not passed
+        winner = max(passed, key=lambda r: (r.get("score") if r.get("score") is not None else -9e9),
+                     default=None)
+        best = winner or max(rows, key=lambda r: (r.get("score") if r.get("score") is not None else -9e9),
+                             default=None)
+        decision = False
+        if winner is not None:
+            sm = (sota or {}).get("score")
+            decision = bool(sm is None or (winner.get("score") or -9e9) > float(sm) + 1e-12)
+        self.near_card = SC.pick_near_miss(rows)
+        if decision:
+            self.sota_card = winner
+            self._last_winner = by_name.get(winner.get("factor") or "")
+        else:
+            self._last_winner = None
+        fb = Feedback(decision=decision)
+        if not rows:
+            why = "；".join(f"{e.tasks[0].name}: {e.err[:80]}" for e in exps) or "没有因子"
+            fb.observations = f"本轮没有可评因子：{why[:280]}"
+            fb.verdict = "假设未被检验（实现或评价没过），不算支持也不算推翻。"
+            fb.attribution = "不可归因：没有可评因子（先查实现/数据，再谈经济逻辑）"
+            fb.notes = fb.observations
+            fb.vs_sota = "没有可比的读数（本轮无因子进入评分卡）"
+            fb.reason = "先把实现/数据跑通，再谈经济逻辑。"
+            return fb
+        # ---- 客观读数表 ----------------------------------------------------
+        head = ("| 因子 | 分数 | RankIC | ICIR/bar | 夏普 | 年化(净) | 半衰期 | 换手/天 | 闸(过/总) | 卡点 |\n"
+                "|:--|--:|--:|--:|--:|--:|--:|--:|:--|:--|\n")
+        lines = []
+        for r in rows:
+            l1 = r.get("l1") or {}
+            sim = r.get("sim") or {}
+            g = r.get("gates") or {}
+            miss = "、".join(x["gate"] for x in (r.get("gaps") or []) if not x.get("ok")) or "—"
+            lines.append(
+                f"| {r.get('factor')} | {_num(r.get('score'))} | {_num(l1.get('rank_ic_mean'))} "
+                f"| {_num(l1.get('rank_icir'))} | {_num(sim.get('sharpe'))} "
+                f"| {_num(sim.get('net_ann'))} | {_num(r.get('half_life_bars'))} "
+                f"| {_num(sim.get('turnover_per_day'))} | {len(g) - int(g.get('n_fail') or 0)}/4 | {miss} |")
+        table = head + "\n".join(lines)
+        if sota:
+            table += (f"\n\nSOTA：{sota.get('factor') or '—'}（分数 {_num(sota.get('score'))}，"
+                      f"RankIC {_num((sota.get('l1') or {}).get('rank_ic_mean'))}，"
+                      f"夏普 {_num((sota.get('sim') or {}).get('sharpe'))}）")
+        else:
+            table += "\n\nSOTA：**还没有**（至今没有任何因子过四闸）⇒ 本轮以 near-miss 作参照。"
+        contract = SC.feedback_contract(best or {}, sota, self.near_card)
+        prompt = "\n".join([
+            scenario(self.side, self.objective),
+            f"# 本轮假设\n{_hyp_text(hyp)}\n",
+            f"# 本轮评分卡（模板 {self.template}；{SC.legs_rule_text(self.template)}）\n{table}\n",
+            f"# 反馈契约（老板四条，逐条写）\n{contract}\n",
+            f"# 输出\n{FB_SCHEMA_CARD}"])
+        try:
+            txt, _ = self._ask(prompt, max_tokens=6000)
+            d = NL._json_of(txt)
+            fb.attribution = str(d.get("Attribution") or "")[:800]
+            fb.notes = str(d.get("Experiment Notes") or "")[:1200]
+            fb.vs_sota = str(d.get("Quant vs SOTA") or "")[:1200]
+            fb.verdict = str(d.get("Hypothesis Verdict") or "")[:800]
+            fb.new_hypothesis = str(d.get("Next Direction") or "")[:1200]
+            fb.reason = str(d.get("Reasoning") or "")[:1200]
+            fb.observations = fb.notes
+            fb.hypothesis_evaluation = fb.verdict
+            fb.mode = "model"
+            fb.model_decision = str(d.get("Decision") or "")[:40]
+        except Exception as e:  # noqa: BLE001 - 模型不回不打断循环
+            fb.observations = f"（模型判词解析失败：{type(e).__name__}: {e}；用客观判读兜底）"
+            fb.verdict = ("通过（有因子过四闸且分数超过 SOTA）" if decision
+                          else ("未通过：本轮没有因子过四闸" if self.feedback_blocked
+                                else "未通过：没有超过 SOTA 的过闸因子"))
+            # 老板四条里「归因 / 笔记 / 对 SOTA 量化对比」**不许因为模型挂了就空着** ⇒ 用客观读数兜底
+            miss = [x for x in ((best or {}).get("gaps") or []) if not x.get("ok")]
+            fb.attribution = (
+                "不可归因（模型不可用）：本轮没有可评因子，先查实现/数据"
+                if not rows else
+                ("客观卡点：" + "、".join(
+                    f"{x['gate']} {_num(x.get('now'))}（需 >{_num(x.get('need'))}）"
+                    for x in miss) if miss else "四闸全过（归因留给模型，本轮欠）"))
+            fb.notes = fb.observations
+            fb.vs_sota = (f"SOTA 分数 {_num(sota.get('score'))} vs 本轮最好 {_num((best or {}).get('score'))}"
+                          if sota else "还没有 SOTA（至今没有因子过四闸）⇒ 以 near-miss 作参照")
+        if best is not None:
+            by_name.get(best.get("factor") or "", exps[0]).group = exps
+        return fb
+
     def _factor_rec(self, e: Experiment) -> dict:
         """`rounds.jsonl` 的逐因子账。`--rank-l1` 时多两块：`l1`（因子层明细）/`l2`（策略层三档）。
 
         缺省（不开 `--rank-l1`）返回的键**与旧账逐字一致**（顺序也一致）⇒ 老 run 可逐位对拍。
+        评分卡口径下额外挂 `card`（分数/四闸/卡点/持仓规则/换仓口径），老口径不挂。
         """
         d = {"factor": e.tasks[0].name, "mechanism": e.tasks[0].mechanism,
              "ok": e.ok, "err": e.err[:200], "metric": e.metric,
@@ -1381,6 +1634,14 @@ class RdLoop:
         if self.rank_l1:
             d["l1"] = (e.metrics or {}).get("L1明细")
             d["l2"] = (e.metrics or {}).get("L2模板")
+        if not self.legacy_gates:
+            card = (e.metrics or {}).get("评分卡") or {}
+            d["card"] = {"template": card.get("template"), "score": card.get("score"),
+                         "gates": card.get("gates"), "gaps": card.get("gaps"),
+                         "half_life_bars": card.get("half_life_bars"),
+                         "rebalance_bars": card.get("rebalance_bars"),
+                         "hl_fallback": card.get("hl_fallback"),
+                         "legs_rule": card.get("legs_rule")}
         return d
 
     # -- step / loop -------------------------------------------------
@@ -1434,7 +1695,19 @@ class RdLoop:
                     "feedback": {"observations": fb.observations,
                                  "evaluation": fb.hypothesis_evaluation,
                                  "new_hypothesis": fb.new_hypothesis,
-                                 "reason": fb.reason, "mode": fb.mode}})
+                                 "reason": fb.reason, "mode": fb.mode,
+                                 # 🔴 老板点3 四条契约：归因 / 实验笔记 / 对 SOTA 差值 / 假设评估
+                                 "attribution": fb.attribution, "notes": fb.notes,
+                                 "vs_sota": fb.vs_sota, "verdict": fb.verdict,
+                                 "model_decision": fb.model_decision}})
+        if not self.legacy_gates:
+            # 口径自述 + 本轮评分卡（SOTA / near-miss 一并入账，回看时能读出"当时跟谁比"）
+            rec["scorecard"] = {"template": self.template,
+                                "legs_rule": SC.legs_rule_text(self.template),
+                                "window": f"{self.l1_start}~{self.l1_end}",
+                                # decision 只在评分卡口径入账（老 run 的 feedback 键集逐字不变）
+                                "decision": fb.decision,
+                                "sota": self.sota_card, "near_miss": self.near_card}
         self._append(rec)
         self.save_state()          # ★2 每步落盘（断点续跑）
         return rec
@@ -1497,7 +1770,21 @@ class RdLoop:
                     "task_idx": e.task_idx}
 
         keys = {id(e): i for i, (_h, e, _f) in enumerate(self.trace.hist)}
-        state = {"version": 2, "loop_no": self.loop_no, "side": self.side,
+        state = {"version": 3, "loop_no": self.loop_no, "side": self.side,
+                 # 🔴 2026-11-28 记账补齐：**这次到底怎么跑的**必须能从产物里读出来
+                 # （老 state 只记 loop_no/cost，出了"用的哪个模型/哪个模板/哪个面板"查不到）
+                 "argv": list(sys.argv[1:]),
+                 "model": self.sel.get("model"),
+                 "model_reason": self.sel.get("reason"),
+                 "panel_path": str(self.panel_path) if self.panel_path else None,
+                 "scorecard": {"enabled": not self.legacy_gates, "template": self.template,
+                               "legs_rule": SC.legs_rule_text(self.template),
+                               "window": f"{self.l1_start}~{self.l1_end}",
+                               "gates": {"rank_ic": SC.GATE_RANK_IC, "icir": SC.GATE_ICIR,
+                                          "sharpe": SC.GATE_SHARPE, "hl": SC.GATE_HL},
+                               "weights": dict(SC.W_SCORE)},
+                 "cards": len(self.cards),
+                 "sota_card": self.sota_card, "near_card": self.near_card,
                  "tasks_per_round": self.tasks_per_round, "cost": self.cost,
                  # ★P1：面板指纹（`--resume` 时对不上就拒跑，rc=3 —— 见 `load_state`）
                  "panel": panel_fingerprint(self.panel, self.panel_path),
@@ -1598,9 +1885,17 @@ class RdLoop:
                           hypothesis_evaluation=str(fd.get("hypothesis_evaluation") or ""),
                           new_hypothesis=str(fd.get("new_hypothesis") or ""),
                           reason=str(fd.get("reason") or ""), decision=bool(fd.get("decision")),
-                          mode=str(fd.get("mode") or "model"))
+                          mode=str(fd.get("mode") or "model"),
+                          attribution=str(fd.get("attribution") or ""),
+                          notes=str(fd.get("notes") or ""),
+                          vs_sota=str(fd.get("vs_sota") or ""),
+                          verdict=str(fd.get("verdict") or ""),
+                          model_decision=str(fd.get("model_decision") or ""))
             tr.hist.append((hyp, exp, fb))
             exps.append(exp)
+        # 2026-11-28：评分卡口径的 SOTA / near-miss 也随 state 恢复（否则续跑后反馈退化成"没有参照"）
+        self.sota_card = st.get("sota_card")
+        self.near_card = st.get("near_card")
         tr.sota_metric = st.get("sota_metric")
         if self.panel is not None:                  # 分数重算：dedup / 组合 / OOS 才能接着跑
             for exp in exps:
@@ -1622,6 +1917,22 @@ class RdLoop:
         sota = self.trace.sota
         if sota is None or sota.scores is None or self.panel is None:
             return {}
+        if not self.legacy_gates:
+            # 评分卡口径：同模板、同 10% 持仓、同半衰期换仓，换到 O 窗口再跑一遍。
+            # 🔴 老板 2026-11-28 取消独立验证段 ⇒ O（2025-01~2026-10）与 T 重叠，
+            # 这组数**不再是样本外**，只作"换个窗户读数是否一致"的报告。
+            try:
+                c = SC.evaluate(sota.scores, self.panel, template=self.template,
+                                start=eval_core.OOS_START, end=eval_core.OOS_END)
+            except Exception as e:  # noqa: BLE001 - OOS 只报告，评不出就留痕
+                return {"err": f"{type(e).__name__}: {e}"}
+            sim = c.get("sim") or {}
+            return {"window": f"{eval_core.OOS_START}~{eval_core.OOS_END}",
+                    "template": self.template, "overlap_with_T": True,
+                    "note": "取消独立验证段 ⇒ O 与 T 重叠，只作报告、不当样本外",
+                    "score": c.get("score"), "gates": c.get("gates"),
+                    **{k: sim.get(k) for k in
+                       ("net_ann", "excess_ann", "mdd", "sharpe", "turnover_per_day", "n_days")}}
         kw = dict(top_n=NL.TOP_N, exit_rank=NL.EXIT_RANK, bottom_n=NL.BOTTOM_N,
                   exit_rank_short=NL.EXIT_RANK_SHORT, weight_mode=NL.WEIGHT_MODE,
                   start=eval_core.OOS_START, end=eval_core.OOS_END)
@@ -1652,7 +1963,7 @@ class RdLoop:
             rec = self.step()
             done = i
             g = rec.get("gates") or {}
-            ok7 = bool(g) and all(g.values())
+            ok7 = _gates_all(g)
             best = rec.get("best") or {}
             nf = len(rec.get("factors") or [])
             print(f"[{i}/{n}] {rec.get('status')} 假设={rec.get('hyp', {}).get('mechanism')} "
@@ -1674,11 +1985,11 @@ class RdLoop:
                    # qualified = 七条反向闸全过；SOTA 只是"本 run 内最好"，不等于合格
                    "sota": ({"mechanism": sota.hypothesis.mechanism,
                              "metric": sota.metric,
-                             "qualified": bool(sota.gates) and all(sota.gates.values()),
+                             "qualified": _gates_all(sota.gates),
                              "path": sota.path,
                              "gates": sota.gates} if sota else None),
                    "library": [{"mechanism": e.hypothesis.mechanism, "metric": e.metric,
-                                "qualified": bool(e.gates) and all(e.gates.values()),
+                                "qualified": _gates_all(e.gates),
                                 "path": e.path} for e in self.trace.library],
                    "n_sota_refresh": len(self.trace.library),
                    # ★4/★3/★5：拉黑口径与失败/知识库规模必须写清（否则读不出"为什么这个机制不再出现"）
@@ -1691,6 +2002,27 @@ class RdLoop:
             # 否则过几天回看会把它当成老口径 run。缺省关 ⇒ summary 与老 run 逐字一致。
             summary["rank_l1"] = {"window": f"{self.l1_start}~{self.l1_end}",
                                   "l2_templates": sorted(L2_TEMPLATES)}
+        if not self.legacy_gates:
+            # 🔴 2026-11-28 记账补齐：模板/持仓规则/四闸阈值/评分权重/参照物全写进 summary
+            # （否则过一周读这轮产物，只能看到"分数 0.4"，读不出怎么算的、跟谁比的）
+            summary["scorecard"] = {
+                "template": self.template,
+                "legs_rule": SC.legs_rule_text(self.template),
+                "window": f"{self.l1_start}~{self.l1_end}",
+                "gates": {"rank_ic": SC.GATE_RANK_IC, "icir": SC.GATE_ICIR,
+                          "sharpe": SC.GATE_SHARPE, "hl": SC.GATE_HL},
+                "weights": dict(SC.W_SCORE),
+                "ref": dict(SC.REF),
+                # SOTA 卡片 + 资格位（qualified = 四闸全过；别让读 summary 的人自己再推一遍）
+                "sota": ({**self.sota_card,
+                          "qualified": _gates_all((self.sota_card or {}).get("gates"))}
+                         if self.sota_card else None),
+                "near_miss": self.near_card,
+                "n_cards": len(self.cards),
+                "model": self.sel.get("model"),
+                "argv": list(sys.argv[1:]),
+                "panel": str(self.panel_path) if self.panel_path else None,
+            }
         (self.out / "summary.json").write_text(
             json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         self.save_state()
@@ -1731,6 +2063,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="★P1 墙钟预算（秒）：每轮前查，超了就以 stopped_by=budget 正常收尾；0=不限")
     ap.add_argument("--lineage", default="sota", choices=("sota", "multi"),
                     help="★P2 谱系口径：sota=老行为（只参考 SOTA）；multi=额外喂「另一条成功分支」")
+    ap.add_argument("--template", default=SC.DEFAULT_TEMPLATE, choices=SC.TEMPLATES,
+                    help=f"🔴 2026-11-28 老板点3：模板（缺省 {SC.DEFAULT_TEMPLATE}="
+                         "多空组合；long=纯做多 / short=纯做空）。持仓 = 可交易标的×10%/侧")
+    ap.add_argument("--legacy-gates", action="store_true",
+                    help="退回旧口径：九条反向闸 + 单指标排序（与 2026-11-27 及更早的 run 逐位可比）")
     ap.add_argument("--dry-run", action="store_true", help="只跑假设+代码，不评价")
     a = ap.parse_args(argv)
 
@@ -1763,8 +2100,17 @@ def main(argv: list[str] | None = None) -> int:
     sel = ({"model": a.model, "credit": None, "reason": "手动指定", "chain": [a.model], "quota": None}
            if a.model else model_picker.choose(need_tools=False))
     seed_text = Path(a.seed).read_text(encoding="utf-8") if Path(a.seed).exists() else ""
+    if a.long_factor and not a.legacy_gates:
+        print("✗ --long-factor（做法 B）与评分卡模板互斥：要跑做法 B 请加 --legacy-gates")
+        return 2
     print(f"=== RD 骨架 rounds={a.rounds} 每轮因子={a.tasks_per_round} side={side} "
-          f"lineage={a.lineage} model={sel['model']} out={out} ===", flush=True)
+          f"模板={a.template if not a.legacy_gates else 'legacy'} "
+          f"lineage={a.lineage} model={sel['model']} panel={panel_path.name} out={out} ===",
+          flush=True)
+    if not a.legacy_gates:
+        print(f"    持仓规则：{SC.legs_rule_text(a.template)}；窗口 {a.l1_start}~{a.l1_end}；"
+              f"四闸 RankIC>{SC.GATE_RANK_IC} / ICIR(逐bar)>{SC.GATE_ICIR} / "
+              f"夏普>{SC.GATE_SHARPE} / 半衰期>{SC.GATE_HL} 根", flush=True)
     if a.payoff_min is not None:
         NL.PAYOFF_MIN = float(a.payoff_min)
     if a.win_rate_min is not None:
@@ -1773,7 +2119,8 @@ def main(argv: list[str] | None = None) -> int:
                   objective=a.objective, lineage=a.lineage, panel_path=panel_path,
                   evolving_n=a.evolving_n, dry_run=a.dry_run,
                   rank_l1=a.rank_l1, l1_start=a.l1_start, l1_end=a.l1_end,
-                  tasks_per_round=a.tasks_per_round, concurrency=a.concurrency)
+                  tasks_per_round=a.tasks_per_round, concurrency=a.concurrency,
+                  template=a.template, legacy_gates=a.legacy_gates)
     if a.resume:
         rp = Path(a.resume)
         if rp.is_dir():

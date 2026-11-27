@@ -453,7 +453,9 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
                       collect_targets: bool = False,
                       auto_flip: bool = False,
                       hold_band: bool = True,
-                      rebalance_bars: int | None = None) -> dict:
+                      rebalance_bars: int | None = None,
+                      leg_frac: float | None = None,
+                      leg_min: int = 3) -> dict:
     """**可交易口径**模拟：滞回带持仓 + 真实换手成本（2026-11-25 研究层对齐策略）。
 
     ## 为什么要它
@@ -497,8 +499,16 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
       🔴 **方向只由 dev 决定，绝不看 OOS**；`short_factor` 的自有方向不受影响
       （契约「越大越该做空」由调用方负责，本参数只翻 `factor` 一个）。
     - 返回 `_SIM_KEYS` 全键，无样本时值为 `None`
+    - **`leg_frac` / `leg_min`**（2026-11-28 老板 m00374「持仓数量不能是五个，应该根据总可交易
+      标的的 10% 来分配…多空就多头 5 个、空头 5 个」）：每侧只数**逐 bar**按当时截面宽度算
+      `k_t = max(leg_min, round(leg_frac × n_av))`（空头侧用自己的截面宽度），不再用固定
+      `top_n`/`bottom_n`。`leg_frac=0.10` ⇒ 单腿模板（纯多/纯空）每侧 10%；`0.05` ⇒ 多空每腿 5%。
+      🔴 传了 `leg_frac` ⇒ 一律走 `_simulate_multi`（含纯多）：那条路径 `excess_ann` 恒等于
+      `net_ann`（不减同池等权），基准另见 `bench_ann` —— **别把它当纯多内联路径的超额读**。
+      `top_n=0` + `leg_frac` ⇒ 只做空腿（纯空模板），总敞口仍 1.0。
     - 返回键**只增不减**：另含 `rebalance_bars` / `hold_band` / `n_rebalances` /
-      `flip_applied`（2026-11-27 新增，老键一个不变，便于报告里核对"这组读数是什么口径"）
+      `flip_applied`（2026-11-27 新增，老键一个不变，便于报告里核对"这组读数是什么口径"）；
+      `leg_frac` / `n_leg_med` **只在传了 `leg_frac` 时**出现（老调用方键集合逐字不变）。
 
     ## 三种持仓口径（`hold_band` × `rebalance_bars`，2026-11-27 老板令）
 
@@ -518,6 +528,10 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
     纯多等权内联路径（`bottom_n=0` 且 `weight_mode="equal"`）收到这两个参数会 `ValueError`
     （那条路径的 `excess_ann` 语义不同，静默路由会改口径）。
     """
+    if int(top_n) <= 0 and int(bottom_n) <= 0:
+        raise ValueError(
+            "top_n 与 bottom_n 不能同时 ≤0：两侧都没位就没有持仓，"
+            "纯多路径会静默退化成「只买 1 只」，是口径错误（2026-11-28 判据 L4c）")
     if short_factor is not None and bottom_n <= 0:
         raise ValueError("short_factor 只在多空模式（bottom_n > 0）下有意义："
                          "纯多路径没有空头腿，传它说明调用方口径写错了")
@@ -532,11 +546,20 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
                 "「永不重排」，是口径错误而不是可选项")
         rebalance_bars = _rb
     if (rebalance_bars is not None or not hold_band) and bottom_n <= 0 \
-            and weight_mode == "equal":
+            and weight_mode == "equal" and leg_frac is None:
         raise ValueError(
             "hold_band/rebalance_bars 只在多空或分层路径（bottom_n>0 或 "
             "weight_mode='tiered'）支持：纯多等权内联路径的 excess_ann 口径不同"
             "（减同池等权 vs 不减），静默路由会改读数")
+    # —— 10% 规则（2026-11-28 老板 m00374）：动态只数同理，只走 _simulate_multi ——
+    if leg_frac is not None:
+        _lf = float(leg_frac)
+        if not (0.0 < _lf <= 1.0):
+            raise ValueError(f"leg_frac 必须 (0,1]（收到 {leg_frac}）：按可交易标的的比例取整，"
+                             "0 会变成永远不持仓，是口径错误")
+        if bottom_n <= 0 and top_n <= 0:
+            raise ValueError("leg_frac 需要至少一侧有位（top_n 或 bottom_n > 0）")
+        leg_frac, leg_min = _lf, max(1, int(leg_min))
     # —— 方向自适应（2026-11-27 老板令：反向族正面立项，按 IC 用法决定怎么用）——
     # 🔴 只由 start/end（dev 段）决定；OOS 绝不参与（回归 T6）。
     flip_applied = False
@@ -545,15 +568,16 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
         if np.isfinite(_ric) and float(_ric) < 0.0:
             factor = -factor
             flip_applied = True
-    if bottom_n > 0 or weight_mode != "equal":
-        # 多空 / 分层：走独立实现（纯多等权路径一字不动，保证历史读数逐位不变）
+    if bottom_n > 0 or weight_mode != "equal" or leg_frac is not None:
+        # 多空 / 分层 / 动态只数：走独立实现（纯多等权路径一字不动，保证历史读数逐位不变）
         return _simulate_multi(
             factor, panel, top_n=top_n, bottom_n=bottom_n, exit_rank=exit_rank,
             exit_rank_short=exit_rank_short, weight_mode=weight_mode,
             taker_rate=taker_rate, slippage=slippage, tradable=tradable,
             start=start, end=end, min_names=min_names, short_factor=short_factor,
             collect_targets=collect_targets, hold_band=hold_band,
-            rebalance_bars=rebalance_bars, flip_applied=flip_applied)
+            rebalance_bars=rebalance_bars, flip_applied=flip_applied,
+            leg_frac=leg_frac, leg_min=leg_min)
     taker = TAKER_RATE if taker_rate is None else float(taker_rate)
     slip = SLIPPAGE if slippage is None else float(slippage)
     k = max(1, int(top_n))
@@ -805,7 +829,9 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
                     min_names: int = MIN_CS, short_factor: pd.Series | None = None,
                     collect_targets: bool = False, hold_band: bool = True,
                     rebalance_bars: int | None = None,
-                    flip_applied: bool = False) -> dict:
+                    flip_applied: bool = False,
+                    leg_frac: float | None = None,
+                    leg_min: int = 3) -> dict:
     """**多空 / 分层加权**版可交易模拟（2026-11-25 老板令：「下一步做成多空组合」）。
 
     ## 与 `simulate_strategy` 的关系
@@ -851,10 +877,18 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
     """
     taker = TAKER_RATE if taker_rate is None else float(taker_rate)
     slip = SLIPPAGE if slippage is None else float(slippage)
-    k = max(1, int(top_n))
+    k = max(0, int(top_n))             # 0 = 不做多头（纯空模板，2026-11-28 加）
     m = max(0, int(bottom_n))          # m=0 ⇒ 纯多 + 分层加权（老板令「10 只改分层」）
-    xr = k if exit_rank is None else max(int(exit_rank), k)
-    xrs = m if exit_rank_short is None else max(int(exit_rank_short), m)
+    if k == 0 and m == 0:
+        raise ValueError("top_n 与 bottom_n 不能同时为 0：两侧都没位就没有持仓")
+    xr = (k if exit_rank is None else max(int(exit_rank), k)) if k else 0
+    xrs = (m if exit_rank_short is None else max(int(exit_rank_short), m)) if m else 0
+    # —— 10% 规则（2026-11-28 老板 m00374）：动态只数的校验，先于任何计算 fail-closed ——
+    if leg_frac is not None:
+        _lf = float(leg_frac)
+        if not (0.0 < _lf <= 1.0):
+            raise ValueError(f"leg_frac 必须 (0,1]（收到 {leg_frac}）")
+        leg_frac, leg_min = _lf, max(1, int(leg_min))
     # —— 换仓节奏（2026-11-27）：直接调本函数也要 fail-closed ——
     if hold_band is None:
         hold_band = True
@@ -875,9 +909,12 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
     empty["hold_band"] = bool(hold_band)
     empty["n_rebalances"] = 0
     empty["flip_applied"] = bool(flip_applied)
+    if leg_frac is not None:
+        empty["leg_frac"] = float(leg_frac)
+        empty["leg_min"] = int(leg_min)
+        empty["n_leg_med"] = None
     if collect_targets:
         empty["targets"] = []
-
     close = _wide(panel, "$close").loc[start:end]
     if close.empty:
         return empty
@@ -898,13 +935,13 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
     ret_next = close.shift(-1) / close - 1.0
     fund_next = fund.shift(-1) if fund is not None else None
 
-    def _weights(n_side: int) -> list[float]:
-        """单侧权重。**总敞口恒为 1.0**：多空 ⇒ 每侧 0.5；纯多 ⇒ 全侧 1.0。
+    def _weights(n_side: int, side: float) -> list[float]:
+        """单侧权重。**总敞口恒为 1.0**：多空（两侧都持仓）⇒ 每侧 0.5；单腿 ⇒ 全侧 1.0。
 
         tiered：该侧前 3 名合计拿 30%，其余 70% 均分（`exit_rank` 与 `top_n` 的
         关系决定了这能真正产生集中度，而不是均分换皮）。
+        2026-11-28：`side` 由调用方按「本 bar 两侧是否都有位」算（纯空模板 k=0 ⇒ 空头侧 1.0）。
         """
-        side = 0.5 if m > 0 else 1.0
         if n_side <= 0:
             return []
         if weight_mode != "tiered" or n_side <= 3:
@@ -954,11 +991,19 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
             n_reb += 1
             n_av = len(s_ok)
             r = s_ok.rank(ascending=False, method="average")
+            # —— 10% 规则（2026-11-28 老板 m00374）：每侧只数按**本 bar 截面宽度**取整 ——
+            # 传 leg_frac 时 k_u/m_u 逐 bar 变；不传时与老口径逐位相同（k_u=k 等）。
+            if leg_frac is None:
+                k_u, xr_u = k, xr
+            else:
+                k_u = (max(int(leg_min), int(round(leg_frac * n_av))) if k > 0 else 0)
+                # 滞回带按原比例缩放（老口径 xr=2k 时仍是 2 倍带宽）
+                xr_u = (max(k_u, int(round(xr * k_u / max(k, 1)))) if k_u else 0)
             # 多头侧：进 k、出 xr（滞回带）
             keep_l = ([] if not hold_band else
-                      [c for c in held_l if c in r.index and r[c] <= xr])
-            cand_l = [c for c in r[r <= k].index if c not in keep_l]
-            new_l = keep_l + cand_l[:max(k - len(keep_l), 0)]
+                      [c for c in held_l if c in r.index and r[c] <= xr_u])
+            cand_l = [c for c in r[r <= k_u].index if c not in keep_l]
+            new_l = keep_l + cand_l[:max(k_u - len(keep_l), 0)]
             # 空头侧：分数**越大越该做空**。独立分数时用它自己的排名与截面宽度，
             # 否则退回老行为（同一分数的最差 m 名，`r_s is r`）。
             #
@@ -978,10 +1023,15 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
             else:
                 r_s, n_av_s = r, n_av
             # 空头侧：进最差 m、出 xrs 外（对称滞回带）。`hold_band=False` ⇒ 无 keep 带。
+            if leg_frac is None:
+                m_u, xrs_u = m, xrs
+            else:
+                m_u = (max(int(leg_min), int(round(leg_frac * n_av_s))) if m > 0 else 0)
+                xrs_u = (max(m_u, int(round(xrs * m_u / max(m, 1)))) if m_u else 0)
             keep_s = ([] if not hold_band else
-                      [c for c in held_s if c in r_s.index and r_s[c] > n_av_s - xrs])
-            cand_s = [c for c in r_s[r_s > n_av_s - m].index if c not in keep_s]
-            new_s = keep_s + cand_s[:max(m - len(keep_s), 0)]
+                      [c for c in held_s if c in r_s.index and r_s[c] > n_av_s - xrs_u])
+            cand_s = [c for c in r_s[r_s > n_av_s - m_u].index if c not in keep_s]
+            new_s = keep_s + cand_s[:max(m_u - len(keep_s), 0)]
             # 不相交保护：分数并列时同一只可能同时落两端，多头优先
             new_s = [c for c in new_s if c not in set(new_l)]
 
@@ -991,7 +1041,7 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
             s_sells = [c for c in prev_s if c not in new_s]
             n_buy += len(buys) + len(s_buys)
             n_sell += len(sells) + len(s_sells)
-            denom = max(k + m, 1)
+            denom = max(k_u + m_u, 1)
             turn = (len(buys) + len(sells) + len(s_buys) + len(s_sells)) / denom
         else:
             # ---- 非重排 bar：**持有不动** ----
@@ -1004,9 +1054,15 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
 
         pos: dict[str, float] = {}
         if decision:
-            for c, w in zip(new_l, _weights(len(new_l))):
+            if leg_frac is None:
+                # 老口径（逐位不变，判据 T1e）：静态看 bottom_n 是否 >0，不看本 bar 实际有没有空头
+                _side = 0.5 if m > 0 else 1.0
+            else:
+                # 10% 规则：两侧本 bar 都有位 ⇒ 各 0.5；单腿（含纯空模板 k=0）⇒ 1.0
+                _side = 0.5 if (bool(new_l) and bool(new_s)) else 1.0
+            for c, w in zip(new_l, _weights(len(new_l), _side)):
                 pos[c] = pos.get(c, 0.0) + w
-            for c, w in zip(new_s, _weights(len(new_s))):
+            for c, w in zip(new_s, _weights(len(new_s), _side)):
                 pos[c] = pos.get(c, 0.0) - w
             if drift:
                 cur_w = dict(pos)      # 重排 bar：持仓拉回目标权重（成交只发生在这里）
@@ -1155,6 +1211,12 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
     if collect_targets:
         # 键只在开启时出现 ⇒ 缺省路径的返回键集合逐字不变（既有读数/对拍不动）。
         out["targets"] = targets
+    if leg_frac is not None:
+        # 10% 规则的口径自证（2026-11-28）：报告里要能看出"这批读数每侧几只"。
+        _legs = [n for n in (list(nlong_l) + list(nshort_l)) if n > 0]
+        out["leg_frac"] = float(leg_frac)
+        out["leg_min"] = int(leg_min)
+        out["n_leg_med"] = float(pd.Series(_legs).median()) if _legs else None
     return out
 
 

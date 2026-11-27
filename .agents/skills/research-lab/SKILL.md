@@ -89,6 +89,18 @@ description: 'A-data 研究工场（假说产能流水线）驱动手册(E:\A-da
 
 - **一句话**：认知层换成 OpenCode 免费模型（agent 自循环写因子），去掉 Docker + LiteLLM + shim；
   评价口径逐字不变（`eval_core.py` 复刻 `crypto_runner`），事件流 step_finish 直接记账。**默认后端 = 原生栈。**
+- 🔴 **原生栈内部：缺省入口 = `rd_loop.py`（RD-Agent 骨架，`--engine rd`，2026-11-27 老板令）**；
+  `narrow_loop.py`（`--engine narrow`）**降为库/次级入口**（`rd_loop` 仍调它的 `_call`/`evaluate`/闸），
+  `serve|legacy`（`native_driver.py`）为**非默认入口·遗留**，`ts\`（时序栈）**冻结**。
+  判据 = `tests/test_rd_default_entry.py`（11 例，E6 = cli 缺省面板按引擎取 liq20）+ 门禁「研究工场域」**F20**；若 `--engine` 缺省被改回 narrow、或 cli 把 rd 的缺省面板覆盖成 `_panel_4h_92`，F20 立刻变红。
+- 🔴 **评分口径（2026-11-28 老板点3，取代旧九闸）= `scorecard.py` 四闸 + 三模板 + 10% 持仓**：
+  `--template {long,short,ls}`（**缺省 `ls`**）/ 方向由训练段 RankIC 符号定 / 每腿 `max(3, round(5%×当日可交易只数))`（纯多纯空 10%）/
+  按 IC 半衰期换仓（无滞回带，算不出退 12 根）/ 四闸 `RankIC>0.03 · ICIR(逐bar)>0.2 · 模板夏普>1 · 半衰期>6 根`；
+  **回撤/胜率/盈亏比/超额一律不作判据**（老板明令取消）。SOTA 只收全过闸者，反馈按 near-miss 量化对比。
+  缺省面板 = `_panel_4h_liq20`（流动性闸门 `is_tradable AND qv_20d>20M`，逐日 49~193 只、19 数据列）；
+  训练窗 T = 2023-01-01~2026-10-31（**取消验证段**，P 段 2022 只作压测；O 与 T 重叠、只作报告）。
+  **旧九闸一字未删**，走 `--legacy-gates` 回退（老 run 逐位可比）；`--long-factor`（做法 B）只在该模式下合法。
+  判据 = `tests/test_scorecard.py`（39）+ `tests/test_rd_scorecard_wiring.py`（32）+ 门禁 **F22**。
 - **新增 5 子命令**（旧 7 个保留回退）：
   | 命令 | 做什么 | 判据 |
   |:--|:--|:--|

@@ -236,6 +236,11 @@ def l1_metrics(factor, panel: pd.DataFrame, *, start: str, end: str, horizon: in
     只是拿噪声比噪声 ⇒ 读数没有意义，此时应看 `ic_by_lag[1]` 的量级而不是半衰期。
     `distinct_med`（每 bar 不同值个数的中位数）；`degenerate`（`distinct_med < 3`）。
 
+    🔴 **窗口边界**（2026-11-28 收紧）：前瞻收益**只在窗口内**算 ⇒ 窗口末 `horizon` 根 bar
+    没有标签（不进 IC/分桶统计）；**绝不用窗口之外的未来数据**。滞后因子（`ic_by_lag`）
+    读的是窗口之前的**历史**，属于允许方向。生产窗口（T/O 段）末 = 面板末 ⇒ 读数不变；
+    但**中段窗口**（如旧 dev 2022-01-01~2024-12-31）会比旧实现少最后一根 bar 的标签。
+
     fail-closed：因子空 / 全 NaN / 窗口内没有一根 bar 凑够 `MIN_CS` 个标的 ⇒ `ValueError`
     （消息里点名病因；**绝不返回 0 分**）。
     """
@@ -252,11 +257,14 @@ def l1_metrics(factor, panel: pd.DataFrame, *, start: str, end: str, horizon: in
             f"因子 {fw.shape[0]} 行 × {fw.shape[1]} 列；面板 {close.shape[0]} × {close.shape[1]}）")
 
     h = max(1, int(horizon))
-    # 先 shift 再切片：保证窗口第一根 bar 用的是**窗口外**的历史，不被白吃掉
-    y_all = close.shift(-h) / close - 1.0
+    # 🔴 边界口径（2026-11-28 收紧）：**前瞻收益只在窗口内算** —— 先切片再 shift，
+    # 窗口末 h 根没有标签（NaN）⇒ **绝不读窗口之后的未来**。
+    # 旧实现是「先 shift 再切片」，窗口最后 h 根用的是窗口外的收益 ⇒ 窗口读数被窗后数据
+    # 污染（判据 S5 抓到：把 dev 窗口之后的数据全部置乱，dev 的 RankIC 会跟着变）。
+    # 提醒：**滞后因子用全历史**（`f_all.shift(L)`）是**有意**的 —— 那只读过去，不是泄漏。
     c = close.loc[start:end]
     f = f_all.loc[start:end]
-    y = y_all.loc[start:end]
+    y = c.shift(-h) / c - 1.0
     if c.empty:
         raise ValueError(f"窗口 {start}~{end} 内面板没有任何 bar")
 

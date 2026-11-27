@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""研究工场域 · 资产体检（判据 F1~F10）—— 门禁「研究工场域」。
+"""研究工场域 · 资产体检（判据 F1~F22）—— 门禁「研究工场域」。
 
 治的病：`apps\\research_lab\\` 是**会长期复用的假说生产资产**，但它最容易坏的三处
 **都不会自己报错**：
@@ -97,6 +97,18 @@ REQUIRED = [
     # 原版跑 10 轮…基于我们给的种子和面板」）——原版背景写死「Daily bars / top-60 / taker 5bp」，
     # 而喂进去的是 4h × 92 只 × 10bp/边 ⇒ 模型按另一个世界设计因子（实测第一轮就这样）。
     "tests/test_crypto_scen_seed.py",
+    # 2026-11-27 新增：**默认入口判据**（老板 m00166/m00198「默认入口=rdagent 骨架，其他资产保留、
+    # 优先级降低并要有明确注释」）。三处会静默反转默认入口：`cli.py` 的 `--engine` 缺省、
+    # `cmd_native_run` 的兜底缺省、以及 rd 旗标只转 6 个导致的双入口能力面分叉。
+    "tests/test_rd_default_entry.py",
+    # 2026-11-28 新增：**面板 21 列 / liq 池 / P·T·O 切分**回归（老板 m00232「只加库里有的 / 取消验证 /
+    # 流动性闸门」）。列集合、池口径、切分边界三处都能静默换语义而读数照样绿 ⇒ 必须进门禁。
+    "tests/test_panel_contract.py",
+    # 2026-11-28 新增：**点3 评分卡**（老板 m00374/m00415：四闸 / 三模板 / 10% 动态持仓 /
+    # 四项加权分 / SOTA+near-miss / 四段反馈）。这层的静默风险是「读数按旧九闸、模型按新口径
+    # 推理」和「10% 规则没真进逐 bar 只数」——两者都能算出一份看起来正常的成绩单。
+    "scorecard.py", "tests/test_scorecard.py",
+    "tests/test_leg_frac.py", "tests/test_rd_scorecard_wiring.py",
 ]
 # F2：feedback 契约的 5 个必键（少一个，第 2 轮假设生成就 UndefinedError）
 CONTRACT_KEYS = [
@@ -453,6 +465,118 @@ def check_crypto_scen_seed() -> tuple[bool, str]:
     return True, summary
 
 
+def check_rd_default_entry() -> tuple[bool, str]:
+    """F20：**默认入口 = rd（RD-Agent 骨架）**回归（2026-11-27 老板 m00166/m00198 令，判据变严）。
+
+    老板原话：「因子挖掘的默认入口设定为窄循环那一块…」→ 澄清为「我指的是那个 rdagent 骨架」
+    「其他的资产保留，但优先级降低并要有明确注释」。
+
+    为什么进门禁（三处都是**静默跑错后端、读数照样绿**）：
+      ① `cli.py --engine` 的 argparse 缺省一旦回到 `narrow`，所有 `native-run` 都走窄循环；
+      ② `cmd_native_run` 的兜底 `getattr(a, "engine", …)` 是第二道口子；
+      ③ rd 分支此前只转发 6 个旗标（`--rank-l1/--objective/--payoff-min/…` 全不转），
+         双入口能力面分叉 ⇒ 赔率口径只能直调 `rd_loop.py` 才用得上。
+    真跑 `tests/test_rd_default_entry.py`（7 例；实测把缺省改回 narrow ⇒ E1/E2 变红）。
+    """
+    path = APP / "tests" / "test_rd_default_entry.py"
+    if not path.exists():
+        return False, "缺 tests/test_rd_default_entry.py（默认入口判据找不到）"
+    try:
+        r = subprocess.run([str(PY), str(path)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", cwd=str(ROOT), timeout=300)
+    except subprocess.TimeoutExpired:
+        return False, "test_rd_default_entry.py 超时 300s"
+    tail = (r.stdout or "").strip().splitlines()
+    bad = [ln for ln in tail if ln.startswith("[FAIL]")]
+    summary = tail[-1] if tail else f"rc={r.returncode}"
+    if r.returncode != 0 or bad:
+        return False, f"{summary}；{bad[0] if bad else (r.stderr or '')[:160]}"
+    return True, summary
+
+
+def check_panel_contract() -> tuple[bool, str]:
+    """F21：**面板 21 列 / liq 池 / P·T·O 切分**回归（2026-11-28 点2，老板 m00232/m00282 令）。
+
+    老板口径：「目前只加数据库里有的，不需要额外抓取的」「可以拉长训练段，取消验证」
+    「关于可以交易标的池，要不以流动性为闸门筛选？」⇒ 面板 16→21 列、池改 `qv_20d > $20M`、
+    切分改 P 压测 / T 训练 2023-01~2026-10 / O 终验（V 段取消）。
+
+    为什么进门禁（三处都是**静默换语义、因子读数照样算得出来**）：
+      ① 列集合少一列不报错 —— 因子只是拿不到那个字段；
+      ② `--pool liq` 与 `--tradable`（裁 92 只）混用 ⇒ 「流动性池的名字 + 旧池的内容」混口径面板；
+      ③ P/T/O 边界漂 1 天就与历史读数对不上（闸与评分的分母）。
+    真跑 `tests/test_panel_contract.py`（25 例；删列/改索引名/加列、ffill 跨标的都实测能变红）。
+    """
+    path = APP / "tests" / "test_panel_contract.py"
+    if not path.exists():
+        return False, "缺 tests/test_panel_contract.py（面板契约判据找不到）"
+    try:
+        r = subprocess.run([str(PY), str(path)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", cwd=str(ROOT), timeout=300)
+    except subprocess.TimeoutExpired:
+        return False, "test_panel_contract.py 超时 300s"
+    tail = (r.stdout or "").strip().splitlines()
+    bad = [ln for ln in tail if ln.startswith("[FAIL]")]
+    summary = tail[-1] if tail else f"rc={r.returncode}"
+    if r.returncode != 0 or bad:
+        return False, f"{summary}；{bad[0] if bad else (r.stderr or '')[:160]}"
+    return True, summary
+
+
+def check_scorecard() -> tuple[bool, str]:
+    """F22：**点3 评分卡**（四闸 / 三模板 / 10% 动态持仓 / 四项加权分）回归。
+
+    老板 m00374 口述 + m00415 补四条：「取消其他全部标准（包括回撤等），只设置四个判断标准」
+    （RankIC>0.03 / ICIR>0.5 / 夏普>1 / 半衰期>6 根）；持仓 = 可交易标的 10%（多空各 5%）；
+    评分由 RankIC/ICIR/夏普/年化加权；只有过闸的才进 SOTA；反馈四段（决策/归因/量化对比/假设评估）。
+
+    为什么进门禁（三处**都会静默**给出"看起来正常"的成绩单）：
+      ① 阈值被谁改回老值 ⇒ 30 条全过的样子，没人会发现口径换了；
+      ② 10% 规则只在文档里、没进 `_simulate_multi` 的逐 bar 只数 ⇒ 还是固定 5 只；
+      ③ `rd_loop` 缺省退回老九闸 ⇒ prompt 按新口径写、读数按旧口径判。
+    真跑两个测试文件（`test_scorecard.py` 37 例 + `test_rd_scorecard_wiring.py` 32 例）
+    + 直接 import 校四个闸值/持仓规则/权重和，不依赖测试文件自述。
+    """
+    import importlib
+    import inspect
+    import sys as _sys
+    if str(APP) not in _sys.path:
+        _sys.path.insert(0, str(APP))
+    try:
+        sc = importlib.import_module("scorecard")
+        ec = importlib.import_module("eval_core")
+    except Exception as e:                     # noqa: BLE001
+        return False, f"import scorecard/eval_core 失败：{type(e).__name__}: {e}"
+    got = (sc.GATE_RANK_IC, sc.GATE_ICIR, sc.GATE_SHARPE, sc.GATE_HL)
+    want = (0.03, 0.20, 1.0, 6)
+    if tuple(float(x) for x in got) != want:
+        return False, f"四闸阈值被改：{got}（老板口径 {want}）"
+    if sc.LEG_FRAC != {"long": 0.10, "short": 0.10, "ls": 0.05}:
+        return False, f"持仓规则被改：{sc.LEG_FRAC}"
+    if abs(sum(sc.W_SCORE.values()) - 1.0) > 1e-9:
+        return False, f"评分权重和 ≠ 1：{sc.W_SCORE}"
+    if "leg_frac" not in inspect.signature(ec.simulate_strategy).parameters:
+        return False, "eval_core.simulate_strategy 缺 leg_frac（10% 动态持仓没接线）"
+    src = _t(APP / "rd_loop.py")
+    if "--template" not in src or "legacy_gates" not in src:
+        return False, "rd_loop.py 缺 --template / legacy_gates（点3 未接线或回退口被删）"
+    bad: list[str] = []
+    for name in ("test_scorecard.py", "test_rd_scorecard_wiring.py"):
+        path = APP / "tests" / name
+        try:
+            r = subprocess.run([str(PY), str(path)], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", cwd=str(ROOT), timeout=300)
+        except subprocess.TimeoutExpired:
+            return False, f"{name} 超时 300s"
+        lines = (r.stdout or "").strip().splitlines()
+        fails = [ln for ln in lines if ln.startswith("[FAIL]")]
+        if r.returncode != 0 or fails:
+            bad.append(f"{name}: {fails[0] if fails else (lines[-1] if lines else r.returncode)}")
+    if bad:
+        return False, "；".join(bad)
+    return True, f"四闸 {want} · 持仓 {sc.LEG_FRAC} · 两个测试文件全绿"
+
+
 def check_cost_doc() -> tuple[bool, str]:
     """F7：成本基线必须写死在文档里（否则下次又拿估计值当结论）。
     判的是**实测读数本身**（两个数），不是英文单词 `allowance` —— 文档用的是中文表头
@@ -656,6 +780,9 @@ CHECKS = [
     ("F17 L1/L2 分层", check_l1_l2),
     ("F18 换仓口径", check_rebalance_hold),
     ("F19 RD-Agent 背景/种子", check_crypto_scen_seed),
+    ("F20 默认入口=rd", check_rd_default_entry),
+ ("F21 面板契约/P·T·O 切分", check_panel_contract),
+    ("F22 评分卡/四闸/10%持仓", check_scorecard),
 ]
 
 

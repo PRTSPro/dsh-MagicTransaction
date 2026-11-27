@@ -147,6 +147,53 @@ def fix_bom(path: Path, head_bytes: bytes) -> bool:
     return True
 
 
+# ------------------------------------------------------- ①b 控制符守卫（2026-11-28 新增）
+#: 允许出现在文本文件里的 C0 控制符：TAB / LF / CR。其余（0x00~0x08、0x0B、0x0C、0x0E~0x1F）
+#: 一律判红 —— 它们只会来自一个来源：**有人用 Python 普通字符串写文档**，把 `\a` `\t` `\n`
+#: 当转义序列用掉了。实测 2026-11-28：`.agents\docs\研究工场.md` §28.22 里 `apps\research_lab`
+#: 变成 BEL+`pps/research_lab`、`tests/...` 变成 TAB+`ests/...`、`narrow_loop.py` 变成
+#: 换行+`arrow_loop.py`（一次 append 吃掉 7 个字符，判据全绿 —— 因为没人读得出"少了个字母"）。
+#: 结论：写文档只用 `write`/`edit` 工具或 `open(..., "wb")`；本节保证同类事故**再次发生就红**。
+CTRL_ALLOWED = {0x09, 0x0A, 0x0D}
+TEXT_EXT = {".md", ".py", ".json", ".jsonl", ".yml", ".yaml", ".toml", ".txt", ".rs",
+            ".js", ".ts", ".ps1", ".sql", ".cfg", ".ini", ".html", ".css", ".csv"}
+
+
+def ctrl_hits(data: bytes) -> list[tuple[int, int]]:
+    """返回 [(字节偏移, 码点)]：文本里不该出现的 C0 控制符。"""
+    return [(i, b) for i, b in enumerate(data) if b < 0x20 and b not in CTRL_ALLOWED]
+
+
+def ctrl_scan(paths: list[str]) -> tuple[list[str], list[str]]:
+    """扫控制符。返回 (硬问题, 软提示)：硬 = C0 非 TAB/LF/CR；软 = md 里的 TAB（可能是复制粘贴）。"""
+    hard, soft = [], []
+    for rel in paths:
+        p = ROOT / rel
+        if not p.is_file() or p.suffix.lower() not in TEXT_EXT:
+            continue
+        try:
+            data = p.read_bytes()
+        except OSError as e:  # pragma: no cover - 权限/占用
+            soft.append(f"{rel}: 读不出（{e.__class__.__name__}），未扫控制符")
+            continue
+        hits = ctrl_hits(data)
+        if hits:
+            shown = ", ".join(f"0x{b:02X}@L{data.count(0x0A, 0, i) + 1}" for i, b in hits[:6])
+            hard.append(f"{rel}: {len(hits)} 个非法控制符 [{shown}]（疑 Python 普通字符串吃掉反斜杠）")
+        if p.suffix.lower() == ".md" and data.count(0x09):
+            soft.append(f"{rel}: {data.count(0x09)} 个 TAB（Markdown 里罕见；若是路径被 \\t 吃字符，"
+                        f"看邻近行有没有少字母/多空行）")
+    return hard, soft
+
+
+def untracked_files() -> list[str]:
+    """未入库但未被忽略的文件（新写的 test/doc 也要扫，否则第一次提交前一直是盲区）。"""
+    rc, o = git("ls-files", "--others", "--exclude-standard", "-z")
+    if rc != 0:
+        return []
+    return [f for f in o.decode("utf-8", "replace").split("\0") if f.strip()]
+
+
 def guard(fix: bool, strict_trailing: bool) -> int:
     problems, fixed, checked = [], [], 0
     for rel in changed_files():
@@ -190,7 +237,14 @@ def guard(fix: bool, strict_trailing: bool) -> int:
     soft = [x for x in problems if "尾随空格" in x]
     if soft and not strict_trailing:
         print(f"   ⚠️ {len(soft)} 条尾随空格（默认不判失败；--strict-trailing 才算）")
-    return 1 if (hard or (soft and strict_trailing)) else 0
+    # ①b 控制符（改动面 + 未入库新文件；判据见 CTRL_ALLOWED 的说明）
+    ctrl_hard, ctrl_soft = ctrl_scan(list(dict.fromkeys(changed_files() + untracked_files())))
+    print(f"①b 控制符守卫：硬 {len(ctrl_hard)} / 软 {len(ctrl_soft)}")
+    for x in ctrl_hard:
+        print("   ✗", x)
+    for x in ctrl_soft:
+        print("   ⚠️", x)
+    return 1 if (hard or (soft and strict_trailing) or ctrl_hard) else 0
 
 
 # --------------------------------------------------------------------- ② 过期串 / 事实扫描
@@ -416,7 +470,7 @@ def scan_claims(claims: list[dict], as_json: bool, root: Path | None = None) -> 
 
 
 def self_test() -> int:
-    """夹具负例：逐条自证能红（6 例）。全部在临时目录里跑，不碰真仓。"""
+    """夹具负例：逐条自证能红（10 例；含 4 例控制符负例）。全部在临时目录里跑，不碰真仓。"""
     import tempfile
     cases: list[tuple[str, bool, bool]] = []   # (名, 实测有违规, 期望有违规)
 
@@ -471,6 +525,29 @@ def self_test() -> int:
         cases.append(("known_legit 原文片段 ⇒ 不判红",
                       run([{"fact": "在役lake数", "file": "F.md",
                             "pattern": r"[0-9]+\s*个?\s*lake", "want": 9, "spec": spec}], root), False))
+
+    # ①b 控制符负例（2026-11-28）：BEL 必须判红、纯 TAB 只算软提示 —— 这条是真事故的回放
+    with tempfile.TemporaryDirectory() as td:
+        root = td
+        good = Path(root) / "good.md"
+        good.write_bytes("- 作库被 rd_loop 调用\n- tests/test_rd_default_entry.py\n".encode("utf-8"))
+        bad = Path(root) / "bad.md"
+        # 模拟 "apps\research_lab" 被普通字符串吃掉 \a 的后果
+        bad.write_bytes(("- " + chr(7) + "pps/research_lab/cli.py\n").encode("utf-8"))
+        tabby = Path(root) / "tab.md"
+        tabby.write_bytes(("- " + chr(9) + "ests/test_x.py\n").encode("utf-8"))
+        old_root = globals()["ROOT"]
+        try:
+            globals()["ROOT"] = Path(root)
+            cases.append(("控制符：干净文件不判红", bool(ctrl_scan(["good.md"])[0]), False))
+            cases.append(("控制符：BEL 判红（路径被 \\a 吃掉）",
+                          bool(ctrl_scan(["bad.md"])[0]), True))
+            h, s = ctrl_scan(["tab.md"])
+            cases.append(("控制符：MD 里的 TAB 只算软提示", bool(h) or not bool(s), False))
+            cases.append(("控制符：软提示不判失败",
+                          bool(ctrl_scan(["good.md"])[0]), False))
+        finally:
+            globals()["ROOT"] = old_root
 
     bad = [n for n, got, want in cases if got != want]
     print(f"自检：{len(cases) - len(bad)}/{len(cases)} 例通过")

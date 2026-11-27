@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 """研究工场 · 原生多轮 driver（B 方向：OpenCode 运行时驱动，无需 Docker/LiteLLM/rdagent）。
 
+> ⚠️ **非默认入口·遗留通道**（2026-11-27 老板令）：P0 默认入口 = `rd_loop.py`（RD-Agent 骨架）。
+> 本文件只在 `cli.py native-run --engine serve|legacy` 时被显式调用，用于保留 OpenCode 通道；
+> 它的 LLM 走 OpenCode 命名空间（`native_driver.py:39` 缺省 `opencode-go/hy4-flash-free`），
+> 与 rd 主链的本地 API（`model_picker.BASE`）**不是同一条**。
+
 四层架构：
   认知层 = OpenCode agent（本 driver 每轮调一次，轮间传 dev-only feedback）
   执行层 = agent 自写的 factor_rN.py

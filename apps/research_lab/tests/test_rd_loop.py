@@ -75,6 +75,22 @@ import narrow_loop as NL  # noqa: E402
 # `eval_core.BARS_YEAR/BARS_H` 停在日频 365，而 fixture 面板是 4h ⇒ 整套回归在"4h 面板 + 日频窗口"
 # 的假口径下跑（`freq_adapt.apply_env` docstring 明写"必须在 import eval_core 之前调用"）。
 
+# 🔴 2026-11-28（老板点3）：缺省口径已从「旧九闸 + 单指标」换成「评分卡四闸 + 三模板」。
+# 本文件全部 133 例钉的是**旧口径的逐位行为**（老口径没删，仍可用 `--legacy-gates` 跑到），
+# 所以这里把构造器统一切回老口径；新口径的接线由 `tests/test_rd_scorecard_wiring.py` 钉。
+_RdLoopRaw = RL.RdLoop
+
+
+class _LegacyRdLoop(_RdLoopRaw):
+    """老口径构造器：`legacy_gates=True`（继承而非包装，保住 `_ranks` 这类类级方法）。"""
+
+    def __init__(self, *a, **kw):
+        kw.setdefault("legacy_gates", True)
+        super().__init__(*a, **kw)
+
+
+RL.RdLoop = _LegacyRdLoop
+
 PASS = 0
 FAIL = 0
 
@@ -578,7 +594,7 @@ def main() -> int:
     ok("T17 每步落 state.json（断点续跑的前提）", st17.is_file(), str(st17))
     stj = json.loads(st17.read_text(encoding="utf-8"))
     ok("T17 state 含版本/轮号/去重集合/失败账本/错误知识库",
-       stj.get("version") == 2 and stj.get("loop_no") == 2
+       stj.get("version") == 3 and stj.get("loop_no") == 2
        and set(stj.get("seen") or []) == loop17.trace.seen
        and "failures" in stj and (out17 / "err_kb.json").is_file(),
        f"loop_no={stj.get('loop_no')} seen={len(stj.get('seen') or [])}")
@@ -1137,7 +1153,11 @@ def main() -> int:
         NL.evaluate = _stub_evaluate({"calculate_factor": 0.10})
         out35 = Path(tempfile.mkdtemp())
         loop35 = RL.RdLoop(panel, out35, sel={}, llm=FakeLLM(hyp_seq=["真算L1L2机制"], plan_count=1),
-                           tasks_per_round=1, rank_l1=True)
+                           tasks_per_round=1, rank_l1=True,
+                           # 2026-11-28：缺省 L1 窗口已改到训练段 T（2023-01-01~2026-10-31），
+                           # 而 fixture 面板只有 2022-01-01 起 60 根 4h（10 天）⇒ 这里显式给窗口，
+                           # 本用例只钉「l1/l2 块结构」，不钉缺省窗口（缺省窗口由 F22/评分卡接线用例钉）。
+                           l1_start="2022-01-01", l1_end="2022-01-10")
         loop35.run_loops(1)
         rec35 = _rounds(out35)[0]
         f35 = rec35["factors"][0]
@@ -1170,7 +1190,7 @@ def main() -> int:
            f"metric={f35['metric']} L1分={rec35['metrics'].get('L1分')}")
         ok("T35 summary.json 写明 L1 窗口与 L2 模板清单（回看时不至于把新口径当老口径）",
            (json.loads((out35 / "summary.json").read_text(encoding="utf-8"))
-            .get("rank_l1") or {}).get("window") == f"{RL.L1_START}~{RL.L1_END}",
+            .get("rank_l1") or {}).get("window") == "2022-01-01~2022-01-10",
            str(json.loads((out35 / "summary.json").read_text(encoding="utf-8")).get("rank_l1")))
     finally:
         NL.evaluate = orig_eval35
@@ -1229,8 +1249,8 @@ def main() -> int:
             RL.l2_report(_good_series(panel), panel)
             ok("T35b L1/L2 窗口取 rd_loop.L1_START/L1_END（只看独立常量，不跟随 eval_core.DEV_START）",
                len(calls35b) == 3 and all(
-                   c["start"] == RL.L1_START == "2022-01-01"
-                   and c["end"] == RL.L1_END == "2024-12-31" for c in calls35b),
+                   c["start"] == RL.L1_START == "2023-01-01"
+                   and c["end"] == RL.L1_END == "2026-10-31" for c in calls35b),
                f"{[(c['start'], c['end']) for c in calls35b][:1]} vs 被改成 {EC.DEV_START}")
         finally:
             EC.DEV_START = _old_dev35

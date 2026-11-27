@@ -48,6 +48,9 @@ PANEL_1H_DEFAULT = WORK / "_panel_1h_92" / "daily_pv.parquet"
 #: 2026-11-25 老板令「降到 4h」⇒ 窄循环 / 终验的默认面板换成 4h 可交易池（92 只）。
 #: 1h 的默认值保留（显式 `--panel` 仍可用它做对照）。
 PANEL_4H_DEFAULT = WORK / "_panel_4h_92" / "daily_pv.parquet"
+#: 🔴 2026-11-28 点3：rd（评分卡口径）**缺省面板 = 流动性闸门池**；旧 92 只面板留给
+#: narrow/serve/legacy 与「换池对照」——两套面板的样本集合不同，读数不可互相比较。
+PANEL_LIQ20 = WORK / "_panel_4h_liq20" / "daily_pv.parquet"
 # 时序多空栈（第二赛道）：代码在 apps/research_lab/ts\，产物落独立工作区目录（两赛道零耦合）
 TS_APP = APP / "ts"
 TS_WORK = Path(os.environ.get("ADATA_TS_WORK", str(ROOT / "工作区" / "研究工场_时序栈")))
@@ -127,12 +130,24 @@ def cmd_panel(a: argparse.Namespace) -> int:
 
     # 2026-11-23 扩频：1h 面板落到 _panel_1h（日频仍落 _panel，行为逐位不变）
     # 2026-11-25 老板令「降到 4h」：4h 面板落 _panel_4h（kline 原生有 freq='4h'）
+    # 2026-11-28 点2：`--pool liq` ⇒ 流动性闸门池，落 _panel_4h_liq20（旧 _panel_4h_92 保留做换池对照）
     _tag = "" if a.freq == "1d" else f"_{a.freq}"
-    out_dir = PANEL_DIR if a.freq == "1d" else (WORK / f"_panel{_tag}")
+    pool = getattr(a, "pool", "top")
+    liq_min = None
+    if pool == "liq":
+        liq_min = float(getattr(a, "liq_min", None) or 20e6)
+        if getattr(a, "tradable", False):
+            # liq 池本身就是产品口径（随行情伸缩），再裁 92 只等于换回旧口径 ⇒ 直接拒，别产出混口径面板
+            print("✗ `--pool liq` 与 `--tradable` 互斥：liq 池不裁 92 只")
+            return 2
+        from panel_crypto import panel_dir_label  # noqa: PLC0415
+        out_dir = WORK / panel_dir_label(a.freq, liq_min)
+    else:
+        out_dir = PANEL_DIR if a.freq == "1d" else (WORK / f"_panel{_tag}")
     out_dir.mkdir(parents=True, exist_ok=True)
     # 全量与 debug 面板写同一个目录（debug 面板默认 = 全窗口，见 panel_crypto.export 的注释）
     rc = export(out_dir, out_dir, a.start, a.end, a.top, a.debug_start,
-                freq=a.freq, with_metrics=getattr(a, "with_metrics", False))
+                freq=a.freq, with_metrics=getattr(a, "with_metrics", False), liq_min=liq_min)
     if rc != 0 or not getattr(a, "tradable", False):
         return rc
     # 🔴 2026-11-25：`--tradable` = 造完全池**立刻裁成可交易池**（研究层与策略共用一份 universe）。
@@ -331,39 +346,65 @@ def cmd_native_parity(_: argparse.Namespace) -> int:
 def cmd_native_run(a: argparse.Namespace) -> int:
     """挖掘多轮（>5min，必须后台跑）；内存闸 fail-closed。
 
-    🔴 **默认后端 = 窄循环**（`narrow_loop.py`，2026-11-25 老板令转正为默认模式）。
-    实测 343.6s/轮 vs 原生 serve 1858s/轮（快 5.4 倍），且**每轮有分数反馈**。
-    `--engine rd` = RD-Agent 骨架（`rd_loop.py`，2026-11-26 老板令）：全量 trace + SOTA 演进
-    + 因子库组合 + 5 字段判词，其余（面板/评价/闸/产物）与本函数完全共用。
-    `--engine serve|legacy` 才走旧的 OpenCode agent 多轮（`native_driver.py`）。
+    🔴 **P0 默认后端 = `rd`（`rd_loop.py`，RD-Agent 骨架）** —— 老板 2026-11-27 定：
+    「默认入口设定为 rdagent 骨架那一块，其他的资产保留，但优先级降低并要有明确注释」。
+    `narrow`（`narrow_loop.py`）**降级为库/次级入口**（`rd_loop` 仍 import 它的 `_call`/`evaluate`），
+    实测 343.6s/轮、带分数反馈，想省时间可显式指定。
+    `serve|legacy` = 旧的 OpenCode agent 多轮（`native_driver.py`，**非默认入口·遗留**）。
+    缺省面板/评价/闸/产物结构三者共用，只换"怎么问下一题"。
     """
     rc_mem = _memory_gate(getattr(a, "ignore_memory", False))
     if rc_mem != 0:
         return rc_mem
     _warn_prod_window()
-    engine = (getattr(a, "engine", "narrow") or "narrow").strip().lower()
+    engine = (getattr(a, "engine", "rd") or "rd").strip().lower()
     if engine not in ("narrow", "rd", "serve", "legacy"):
         print(f"✗ --engine 只接受 narrow|rd|serve|legacy，收到 {engine!r}")
         return 2
-    panel = Path(a.panel) if getattr(a, "panel", None) else PANEL_4H_DEFAULT
+    # 🔴 缺省面板随引擎走：rd = 评分卡口径的流动性闸门池；其余后端保持旧 92 只面板逐位不变。
+    _def_panel = PANEL_LIQ20 if engine == "rd" else PANEL_4H_DEFAULT
+    panel = Path(a.panel) if getattr(a, "panel", None) else _def_panel
     if not panel.exists():
         print(f"缺全窗口面板：{panel}"
-              f"（先 `cli.py panel --freq 4h --with-metrics --tradable` 或 --panel 指定）")
+              f"（rd 用 `cli.py panel --freq 4h --with-metrics --pool liq`；"
+              f"其余后端用 --tradable；也可 --panel 指定）")
         return 2
 
     if engine == "rd":
-        # RD-Agent 骨架（2026-11-26 老板令）：全量 trace + SOTA 演进 + 因子库组合 + 5 字段判词。
+        # RD-Agent 骨架（2026-11-26 老板令；2026-11-27 定为 P0 默认入口）：
+        # 全量 trace + SOTA 演进 + 因子库组合 + 5 字段判词。
         # 与窄循环**共用**面板/评价/闸/产物结构，只换"怎么问下一题"。
+        # 🔴 2026-11-27：rd 的**全部**旗标都要透传（此前只转 6 个 ⇒ 双入口能力面分叉）。
         cmd = [str(PY), str(APP / "rd_loop.py"),
                "--rounds", str(a.rounds), "--panel", str(panel)]
-        if getattr(a, "tasks_per_round", None):
-            cmd.extend(["--tasks-per-round", str(a.tasks_per_round)])
-        if getattr(a, "seed_file", ""):
-            cmd.extend(["--seed", str(a.seed_file)])
-        if getattr(a, "model", ""):
-            cmd.extend(["--model", str(a.model)])
-        if getattr(a, "long_factor", ""):
-            cmd.extend(["--long-factor", str(a.long_factor)])
+        _opt_map = (
+            ("tasks_per_round", "--tasks-per-round", str),
+            ("seed_file", "--seed", str),
+            ("model", "--model", str),
+            ("long_factor", "--long-factor", str),
+            ("l1_start", "--l1-start", str),
+            ("l1_end", "--l1-end", str),
+            ("payoff_min", "--payoff-min", str),
+            ("win_rate_min", "--win-rate-min", str),
+            ("objective", "--objective", str),
+            ("concurrency", "--concurrency", str),
+            ("lineage", "--lineage", str),
+            ("resume", "--resume", str),
+            ("max_seconds", "--max-seconds", str),
+            ("evolving_n", "--evolving-n", str),
+            ("out_dir", "--out-dir", str),
+            ("template", "--template", str),
+        )
+        for _attr, _flag, _cast in _opt_map:
+            _v = getattr(a, _attr, None)
+            if _v not in (None, "", 0, 0.0):
+                cmd.extend([_flag, _cast(_v)])
+        if getattr(a, "legacy_gates", False):
+            cmd.append("--legacy-gates")
+        if getattr(a, "rank_l1", False):
+            cmd.append("--rank-l1")
+        if getattr(a, "rank_score", False):
+            cmd.append("--rank-score")
         if getattr(a, "dry_run", False):
             cmd.append("--dry-run")
         return _sh(cmd, cwd=str(ROOT))
@@ -400,10 +441,18 @@ def cmd_native_verify(a: argparse.Namespace) -> int:
     if run is None:
         print("缺 --run（或 run 目录都在工作区里，用最新一份：--run latest）")
         return 2
-    panel = Path(a.panel) if getattr(a, "panel", None) else PANEL_4H_DEFAULT
+    # 终验必须用**跑这一轮时的那个面板**（rd=liq20 / narrow=旧 92 只，样本集合不同 ⇒ 换错面板
+    # 会把"面板不匹配"读成"策略退化"）。缺记录才退回旧缺省。
+    _rec = None
+    try:
+        _st = json.loads((run / "state.json").read_text(encoding="utf-8"))
+        _rec = _st.get("panel_path") or (_st.get("scorecard") or {}).get("panel")
+    except Exception:                                # noqa: BLE001
+        _rec = None
+    panel = Path(a.panel) if getattr(a, "panel", None) else (Path(_rec) if _rec else PANEL_4H_DEFAULT)
     if not panel.exists():
         print(f"缺全窗口面板：{panel}"
-              f"（先 `cli.py panel --freq 4h --with-metrics --tradable` 或 --panel 指定）")
+              f"（先 `cli.py panel --freq 4h --with-metrics` 或 --panel 指定）")
         return 2
     cmd = [str(PY), str(APP / "native_verify.py"), str(run), "--panel", str(panel)]
     if getattr(a, "mode", "ls") != "ls":
@@ -592,21 +641,23 @@ def main() -> int:
     # ---- 原生栈（推荐；OpenCode 运行时，无 Docker/LiteLLM/rdagent）----
     sub.add_parser("native-doctor", help="新栈依赖体检（只读，不花钱）").set_defaults(fn=cmd_native_doctor)
     sub.add_parser("native-parity", help="评价口径逐位对拍（可证伪）").set_defaults(fn=cmd_native_parity)
-    p = sub.add_parser("native-run", help="挖掘多轮（**默认后端=窄循环**，>5min 必须后台跑）")
+    p = sub.add_parser("native-run", help="挖掘多轮（**默认后端=rd（RD-Agent 骨架）**，>5min 必须后台跑）")
     p.add_argument("--rounds", type=int, default=2)
     p.add_argument("--panel", default="", help="全窗口面板 parquet；默认 _panel/daily_pv.parquet（日频）")
-    p.add_argument("--engine", choices=("narrow", "rd", "serve", "legacy"), default="narrow",
-                   help="挖掘后端：narrow=窄循环五步窄任务（343.6s/轮，带分数反馈）"
-                        " / **rd=RD-Agent 骨架**（全量 trace + SOTA 演进 + 因子库组合 + 5 字段判词；"
-                        "老板 2026-11-26 令 `rd_loop.py`）"
-                        " / serve=常驻 opencode serve（1858s/轮）/ legacy=冷启 opencode run")
+    p.add_argument("--engine", choices=("narrow", "rd", "serve", "legacy"), default="rd",
+                   help="挖掘后端：**rd=RD-Agent 骨架（P0 默认）**（全量 trace + SOTA 演进 + 因子库组合"
+                        " + 5 字段判词；老板 2026-11-26 令 `rd_loop.py`，2026-11-27 定为唯一默认入口）"
+                        " / narrow=窄循环五步窄任务（343.6s/轮；**非默认入口**，仍可作库调用）"
+                        " / serve=常驻 opencode serve（1858s/轮，**非默认入口·遗留**）"
+                        " / legacy=冷启 opencode run（**非默认入口·遗留**）")
     p.add_argument("--model", default="",
                    help="仅在 --engine narrow 下生效；留空=model_picker 自动选（免费优先、配额满降级）")
     p.add_argument("--timeout", type=int, default=2400,
                    help="单轮 agent 超时秒（仅 serve/legacy 用；默认 2400=40min —— 老板 2026-11-24 令"
                         "「因子挖掘本身就是一个长时间任务」；超时只跳过本轮，不毁整批）")
-    p.add_argument("--seed-file", default="",
-                   help="种子文件（已探索机制排除 + 建议方向），首轮即注入；缺省=完全盲评")
+    p.add_argument("--seed-file", "--seed", dest="seed_file", default="",
+                   help="种子文件（已探索机制排除 + 建议方向），首轮即注入；缺省=完全盲评"
+                        "（`--seed` 是 rd_loop.py 的同义旗标，2026-11-27 起 cli 也接受）")
     p.add_argument("--mode", choices=("ls", "long"), default="ls",
                    help="评价口径（仅 serve/legacy 用）：ls=多空组合 / long=纯做多超额")
     p.add_argument("--long-factor", default="",
@@ -616,6 +667,34 @@ def main() -> int:
     p.add_argument("--tasks-per-round", dest="tasks_per_round", type=int, default=None,
                    help="仅 --engine rd：一轮出几个因子实现（RD-Agent 原版口径 = 1 个假设 → N 个"
                         "factor task；缺省 rd_loop.TASKS_PER_ROUND=3）")
+    # ---- rd 专属旗标（2026-11-27 老板令：缺省入口=rd，这些必须能从 cli 透传）----
+    # 缺省 None/False ⇒ **不转发**，老调用（narrow/serve/legacy）的实参逐位不变。
+    p.add_argument("--template", default=None, choices=("long", "short", "ls"),
+                   help="仅 rd：回测模板（缺省 ls=多空；long/short 为单向模板，持仓仍按 10%/5%）")
+    p.add_argument("--legacy-gates", action="store_true",
+                   help="仅 rd：退回旧九闸 + 单指标排序（老 run 逐位比对用；缺省走点3 评分卡四闸）")
+    p.add_argument("--rank-l1", action="store_true",
+                   help="仅 rd：排序/判据用 L1 因子分（factor_metrics），并把 metric 切到「L1分」")
+    p.add_argument("--l1-start", default=None, help="仅 rd+--rank-l1：L1/L2 评估窗口起")
+    p.add_argument("--l1-end", default=None, help="仅 rd+--rank-l1：L1/L2 评估窗口止")
+    p.add_argument("--payoff-min", type=float, default=None,
+                   help="仅 rd：盈亏比硬闸下限（缺省 0=不判；2026-11-27 赔率口径实跑传 1.5）")
+    p.add_argument("--win-rate-min", type=float, default=None,
+                   help="仅 rd：胜率硬闸下限（缺省 0=只报告不判）")
+    p.add_argument("--objective", choices=("mix", "price"), default=None,
+                   help="仅 rd：评价目标；price=纯价格腿（剔资金费）")
+    p.add_argument("--concurrency", type=int, default=None, help="仅 rd：同轮因子实现并发数（缺省 1）")
+    p.add_argument("--lineage", choices=("sota", "multi"), default=None,
+                   help="仅 rd：谱系口径；multi=多分支谱系")
+    p.add_argument("--resume", default=None, help="仅 rd：★2 断点续跑，指向已有 run 目录/state.json")
+    p.add_argument("--max-seconds", type=float, default=None,
+                   help="仅 rd：整批墙钟上限（0=不限）；到点收尾并写 stopped_by")
+    p.add_argument("--evolving-n", dest="evolving_n", type=int, default=None,
+                   help="仅 rd：演进对照的轮数（缺省 rd_loop.EVOLVING_N）")
+    p.add_argument("--rank-score", action="store_true",
+                   help="仅 rd：按排序指标（而非组合指标）挑 SOTA")
+    p.add_argument("--out-dir", dest="out_dir", default=None,
+                   help="仅 rd：产物目录（缺省 工作区\\研究工场\\runs\\rd-<时间戳>）")
     p.add_argument("--ignore-memory", action="store_true",
                    help="跳过内存红线自检（默认 fail-closed；硬跑留痕用，别当默认）")
     p.add_argument("--dry-run", action="store_true",
@@ -673,7 +752,13 @@ def main() -> int:
                    help="1d=日频（默认，逐位不变）；1h=小时频；4h=四小时频"
                         "（宇宙仍按日广播到 bar；funding/metrics 用同一 4h 桶对齐）")
     p.add_argument("--with-metrics", action="store_true",
-                   help="追加 $oi/$lsr/$taker_ls（metrics_5m；缺覆盖的标的为 NaN，较慢）")
+                   help="追加 8 个衍生列（$oi/$lsr/$taker_ls/$oi_value/$top_lsr/$top_cnt 来自 metrics_5m；"
+                        "$funding_ann/$funding_period_h 来自 funding_effective；缺覆盖的标的为 NaN，较慢）")
+    p.add_argument("--pool", default="top", choices=["top", "liq"],
+                   help="选池口径：top=qv_20d 前 --top（默认，旧口径逐位不变）；"
+                        "liq=流动性闸门 qv_20d > --liq-min（落 _panel_<freq>_liq<N>）")
+    p.add_argument("--liq-min", type=float, default=None,
+                   help="流动性闸门阈值（美元；缺省 20e6）。仅 --pool liq 时生效")
     p.add_argument("--tradable", action="store_true",
                    help="造完全池后立刻裁成可交易池（92 只，落 _panel_<freq>_92；研究层与策略共用）")
     p.add_argument("--debug-start", default="", help="默认 = --start（debug 面板也全窗口）")
