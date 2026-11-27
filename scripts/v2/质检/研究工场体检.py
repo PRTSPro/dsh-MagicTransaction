@@ -70,6 +70,11 @@ REQUIRED = [
     # 4h 上唯一验过「排序含信息」的是 R4.2（秩 IC +0.023 / t +11）；种子把成本、换手、
     # 盈亏比/胜率的实测前沿与已证伪族都写进去，避免模型重挖资金费马甲与砖型。
     "seeds/crypto_xs_4h_ls_price_v1.md",
+    # 2026-11-27 新增：**L1 因子层 / L2 策略层分离**（老板 m04861「因子筛选和策略回测要分开」）——
+    # 因子层只吃分数与价格（IC/RankIC/ICIR/RankICIR/分桶/半衰期），策略层三档固定模板只报告。
+    # 实测动因：同日 30 个 4h 候选里，运行期 SOTA 的 RankIC 只有 t=0.64，而 IC t=14 的那条
+    # 在策略层三个模板全亏 —— 混层会互相掩盖。
+    "factor_metrics.py", "tests/test_factor_metrics.py",
     # 2026-11-26 新增：**空头腿独立分数**（`short_factor`）的能变红回归 ——
     # 多空种子早就要求「空头腿要独立经济含义」，但 `_simulate_multi` 只有一个分数，
     # 唯一那次多空挖掘 15/15 轮全是镜像空头。本用例钉 T1 老行为逐位不变 / T2 真按新分数排名 /
@@ -354,6 +359,37 @@ def check_price_leg() -> tuple[bool, str]:
     return True, summary
 
 
+def check_l1_l2() -> tuple[bool, str]:
+    """F17：**L1 因子层 / L2 策略层分离**回归（2026-11-27 老板 m04861 令，判据变严）。
+
+    老板原话：「因子筛选和策略回测应该分开」。
+
+    为什么必须进门禁：这是**静默混层**——
+      ① 排序若偷读 L2 的策略层数字（`net_ann`/`excess_ann`），一条 IC 0.0008 的因子
+         会因为某个模板恰好赚钱排到第一（11-27 实测：运行期 SOTA 的 RankIC t=0.64）；
+      ② `l2_report` 若在 `--rank-l1` 下还把合成读数写回 `metric`，等于分层白做；
+      ③ `--rank-l1` 关闭时若行为变了，老 run 就不能逐位对拍。
+    ⇒ 真跑 `tests/test_factor_metrics.py` 与 `tests/test_rd_loop.py`（T32/T33/T34 正好钉三件事）。
+    """
+    out = []
+    for name, path in (("test_factor_metrics.py", APP / "tests" / "test_factor_metrics.py"),
+                       ("test_rd_loop.py", APP / "tests" / "test_rd_loop.py")):
+        if not path.exists():
+            return False, f"缺 tests/{name}"
+        try:
+            r = subprocess.run([str(PY), str(path)], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", cwd=str(ROOT), timeout=900)
+        except subprocess.TimeoutExpired:
+            return False, f"{name} 超时 900s"
+        tail = (r.stdout or "").strip().splitlines()
+        bad = [ln for ln in tail if ln.startswith("[FAIL]")]
+        summary = tail[-1] if tail else f"rc={r.returncode}"
+        if r.returncode != 0 or bad:
+            return False, f"{name}: {summary}；{bad[0] if bad else (r.stderr or '')[:160]}"
+        out.append(f"{name} {summary}")
+    return True, "；".join(out)
+
+
 def check_cost_doc() -> tuple[bool, str]:
     """F7：成本基线必须写死在文档里（否则下次又拿估计值当结论）。
     判的是**实测读数本身**（两个数），不是英文单词 `allowance` —— 文档用的是中文表头
@@ -554,6 +590,7 @@ CHECKS = [
     ("F14 RD-Agent 骨架", check_rd_loop),
     ("F15 纯价格腿口径", check_price_leg),
     ("F16 因子台账", check_factor_index),
+    ("F17 L1/L2 分层", check_l1_l2),
 ]
 
 

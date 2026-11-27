@@ -1007,6 +1007,196 @@ def main() -> int:
     finally:
         NL.evaluate = orig_eval31
 
+    # ---------------- T32 ★--rank-l1：排序口径换成 L1（因子层），不再被策略层数字带走
+    # 背景（老板 2026-11-27 令：因子筛选与策略回测必须分开）：老口径拿 `price_net_ann` 这类
+    # **策略层**读数当排序依据 ⇒ 测的是「模板×因子」。本用例钉三件事：
+    #   ① `metric` 只来自 `factor_metrics.l1_score`，与 `NL.evaluate()` 的读数无关
+    #   ② L1 明细原样进账（`metrics['L1明细']` 与 `factors[].l1` 同源）
+    #   ③ 策略层的合成读数（`exp.composite`）不再用 max() 顶掉排序指标
+    orig_l1m, orig_l1s, orig_l2 = RL.FM.l1_metrics, RL.FM.l1_score, RL.l2_report
+    orig_eval32 = NL.evaluate
+    SENTINEL = {"rank_ic_mean": 0.05, "n_bars": 400, "degenerate": False}
+
+    def _eval32(path, pnl=None, **kw):
+        """策略层给一个很"漂亮"的诱饵：谁若还按策略层排序，metric 就会是 0.99 / 0.88。"""
+        return {"ok": True,
+                "metrics": {"超额(同池,dev)": 0.99, "探索分(score,不看闸)": 0.88,
+                            "换手/天": 0.05},
+                "legs": {}, "gates": {"净年化>0": True}}
+
+    def _run32(out_root: Path) -> dict:
+        loop = RL.RdLoop(panel, out_root, sel={}, llm=FakeLLM(hyp_seq=["L1排序机制"], plan_count=1),
+                         tasks_per_round=1, rank_l1=True)
+        # 因子库预置一条 ⇒ `_composite_scores` 真能算出合成读数（老口径会拿它 max() 顶掉排序指标）。
+        # ⚠️ 它的 scores 必须与新因子**不相关**（这里用固定种子随机数）：若拿 `_good_series`，
+        # 新因子会被判定换皮（ρ=1 ≥ 0.90）而踢出 cands，metric 覆盖那条路就走不到 ⇒ 用例假绿。
+        seed = fake_exp("老因子", 0.50)
+        seed.scores = pd.Series(np.random.default_rng(0).random(len(panel)), index=panel.index)
+        loop.trace.library.append(seed)
+        loop.run_loops(1)
+        return _rounds(out_root)[0]
+
+    orig_sim32 = EC.simulate_strategy
+    try:
+        RL.FM.l1_metrics = lambda *a, **k: SENTINEL   # 已知明细
+        RL.FM.l1_score = lambda m: 0.37               # 已知分（既不同于 0.99 也不同于 0.88）
+        RL.l2_report = lambda *a, **k: {}             # L2 给垃圾（这轮先不验它）
+        NL.evaluate = _eval32
+        # 合成读数（策略层，走 eval_core.simulate_strategy）故意给 0.95：它比 L1分 0.37 大得多，
+        # 谁若还让"合成读数"参与排序，metric 立刻变 0.95 ⇒ 下面两条断言同时红。
+        EC.simulate_strategy = lambda *a, **k: {
+            "excess_ann": 0.95, "net_ann": 0.95, "price_net_ann": 0.95,
+            "mdd": -0.10, "sharpe": 3.0, "turnover_per_day": 0.5}
+        out32 = Path(tempfile.mkdtemp())
+        rec32 = _run32(out32)
+        f32 = rec32["factors"][0]
+        ok("T32 --rank-l1 的排序指标 == L1分(0.37)，不是策略层的 0.99 / 探索分 0.88",
+           f32["metric"] is not None and abs(float(f32["metric"]) - 0.37) < 1e-12
+           and abs(float(rec32["metric"]) - 0.37) < 1e-12,
+           f"factor.metric={f32['metric']} rec.metric={rec32['metric']}")
+        ok("T32 L1 明细原样入账（metrics['L1明细'] 与 factors[].l1 同源同值）",
+           rec32["metrics"].get("L1明细") == SENTINEL and f32.get("l1") == SENTINEL,
+           str(f32.get("l1"))[:80])
+        ok("T32 --rank-l1 下 composite（策略层合成读数 0.95）不再顶掉排序指标",
+           (rec32.get("composite") or {}).get("excess_ann") == 0.95
+           and abs(float(f32["metric"]) - 0.37) < 1e-12,
+           f"composite={rec32.get('composite')} metric={f32['metric']}")
+
+        # ---------------- T33 ★L2 只报告不排序：把它打成"抛异常"或"垃圾"，metric/decision 逐位不变
+        RL.l2_report = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("L2 故意炸"))
+        out33a = Path(tempfile.mkdtemp())
+        rec33a = _run32(out33a)
+        RL.l2_report = lambda *a, **k: {"fast": {"garbage": 1}, "mid": None, "slow": "x"}
+        out33b = Path(tempfile.mkdtemp())
+        rec33b = _run32(out33b)
+        key33 = ("metric", "decision", "status")
+        ok("T33 L2 抛异常 vs L2 返回垃圾 ⇒ metric/decision/status 逐位相同（L2 不参与排序）",
+           all(rec33a.get(k) == rec33b.get(k) for k in key33)
+           and abs(float(rec33a["metric"]) - 0.37) < 1e-12,
+           f"{[rec33a.get(k) for k in key33]} vs {[rec33b.get(k) for k in key33]}")
+        ok("T33 L2 抛异常只留痕（factors[].l2 记 err，整轮仍 status=ok）",
+           isinstance(rec33a["factors"][0].get("l2"), dict)
+           and "err" in rec33a["factors"][0]["l2"]
+           and rec33a["status"] == "ok",
+           f"l2={str(rec33a['factors'][0].get('l2'))[:70]} status={rec33a['status']}")
+    finally:
+        RL.FM.l1_metrics, RL.FM.l1_score, RL.l2_report = orig_l1m, orig_l1s, orig_l2
+        EC.simulate_strategy = orig_sim32
+        NL.evaluate = orig_eval32
+
+    # ---------------- T34 ★--rank-l1 缺省关 ⇒ 与老行为逐位相同（L1/L2 一个都不算）
+    hits34: list[str] = []
+
+    def _spy34(tag):
+        def _f(*a, **k):
+            hits34.append(tag)
+            return dict(SENTINEL)
+        return _f
+
+    orig_eval34 = NL.evaluate
+    try:
+        RL.FM.l1_metrics, RL.FM.l1_score = _spy34("l1_metrics"), _spy34("l1_score")
+        RL.l2_report = _spy34("l2_report")
+        NL.evaluate = _stub_evaluate({"calculate_factor": 0.10})
+        out34 = Path(tempfile.mkdtemp())
+        loop34 = RL.RdLoop(panel, out34, sel={}, llm=FakeLLM(hyp_seq=["老口径机制"], plan_count=1),
+                           tasks_per_round=1)          # ← 不传 rank_l1（缺省 False）
+        loop34.run_loops(1)
+        rec34 = _rounds(out34)[0]
+        f34 = rec34["factors"][0]
+        ok("T34 缺省（不开 --rank-l1）完全不碰 L1/L2（三个函数一个都没被调）",
+           hits34 == [], f"hits={hits34}")
+        old_keys = ["factor", "mechanism", "ok", "err", "metric", "metrics", "gates",
+                    "dup_of", "dup_corr", "soft_issues", "variants", "score_parts", "path"]
+        ok("T34 缺省口径的 factors[] 仍是 13 键老结构（没有 l1/l2 块）",
+           list(f34.keys()) == old_keys, f"keys={list(f34.keys())}")
+        comp34 = (rec34.get("composite") or {}).get("excess_ann")
+        want34 = max([0.10] + ([comp34] if comp34 is not None else []))
+        ok("T34 缺省口径仍旧按 max(单因子, 合成读数) 取指标（老行为一字不改）",
+           abs(float(rec34["metric"]) - float(want34)) < 1e-12,
+           f"metric={rec34['metric']} want={want34} composite={comp34}")
+        ok("T34 缺省口径的 summary.json 不写 rank_l1 段",
+           "rank_l1" not in json.loads((out34 / "summary.json").read_text(encoding="utf-8")),
+           "")
+    finally:
+        RL.FM.l1_metrics, RL.FM.l1_score, RL.l2_report = orig_l1m, orig_l1s, orig_l2
+        NL.evaluate = orig_eval34
+
+    # ---------------- T35 ★rounds.jsonl 里 l1/l2 块键齐（真算 L1 与 L2，不打桩）
+    orig_eval35 = NL.evaluate
+    try:
+        NL.evaluate = _stub_evaluate({"calculate_factor": 0.10})
+        out35 = Path(tempfile.mkdtemp())
+        loop35 = RL.RdLoop(panel, out35, sel={}, llm=FakeLLM(hyp_seq=["真算L1L2机制"], plan_count=1),
+                           tasks_per_round=1, rank_l1=True)
+        loop35.run_loops(1)
+        rec35 = _rounds(out35)[0]
+        f35 = rec35["factors"][0]
+        l1 = f35.get("l1") or {}
+        need_l1 = ["n_bars", "coverage", "ic_mean", "ic_std", "icir", "ic_t", "rank_ic_mean",
+                   "rank_ic_std", "rank_icir", "rank_ic_t", "ic_pos_share", "buckets",
+                   "top_minus_next_bp", "top_minus_next_t", "top_minus_bottom_bp",
+                   "top_minus_bottom_t", "ic_by_lag", "half_life_bars", "distinct_med",
+                   "degenerate"]
+        ok("T35 l1 块键齐（L1 明细 20 键，含 buckets/ic_by_lag/half_life_bars）",
+           all(k in l1 for k in need_l1), f"缺={[k for k in need_l1 if k not in l1]}")
+        ok("T35 l1 的 7 个桶键齐（b1_1/b1_3/b1_5/b6_10/b11_20/b21_40/bottom）",
+           sorted((l1.get("buckets") or {}).keys())
+           == ["b11_20", "b1_1", "b1_3", "b1_5", "b21_40", "b6_10", "bottom"],
+           str(sorted((l1.get("buckets") or {}).keys())))
+        l2 = f35.get("l2") or {}
+        ok("T35 l2 块三档齐（fast/mid/slow）且每档 7 个读数键齐",
+           sorted(l2.keys()) == ["fast", "mid", "slow"]
+           and all(isinstance(v, dict) and all(k in v for k in RL.L2_KEYS)
+                   for v in l2.values()),
+           f"tpl={sorted(l2.keys())} keys={[sorted(v.keys()) for v in l2.values()][:1]}")
+        ok("T35 三档各自记下自己的 exit_rank 标签（5/10/22；『参数是不是真传下去了』由 T35b 验）",
+           [v.get("exit_rank") for v in l2.values() if isinstance(v, dict)] == [5, 10, 22],
+           str([v.get("exit_rank") for v in l2.values()]))
+        ok("T35 metric 就是 metrics['L1分']（真算：连续因子应能给出一个可排序的数）",
+           f35["metric"] is not None and f35["metric"] == rec35["metrics"].get("L1分"),
+           f"metric={f35['metric']} L1分={rec35['metrics'].get('L1分')}")
+        ok("T35 summary.json 写明 L1 窗口与 L2 模板清单（回看时不至于把新口径当老口径）",
+           (json.loads((out35 / "summary.json").read_text(encoding="utf-8"))
+            .get("rank_l1") or {}).get("window") == f"{RL.L1_START}~{RL.L1_END}",
+           str(json.loads((out35 / "summary.json").read_text(encoding="utf-8")).get("rank_l1")))
+    finally:
+        NL.evaluate = orig_eval35
+
+    # ---------------- T35b ★L2 三档真的把 exit_rank 传进引擎（打桩记录实参，防"只改标签不改参数"）
+    # 由来：T35 只验了 `l2` 里记下的 `exit_rank` 标签，把 `l2_report` 改成"三档都传 10"它照样绿
+    # （M5 变异实测）—— 那就是假绿。这里让引擎回显实参，标签与读数必须逐档对上。
+    calls35: list[dict] = []
+    orig_sim35 = EC.simulate_strategy
+    try:
+        def _rec35(s, pnl, **kw):
+            calls35.append({k: kw.get(k) for k in
+                            ("exit_rank", "top_n", "bottom_n", "exit_rank_short",
+                             "weight_mode", "start", "end")})
+            r = {"net_ann": kw["exit_rank"], "price_net_ann": kw["exit_rank"],
+                 "cost_leg_ann": 0.0, "turnover_per_day": 0.0, "win_rate_price": None,
+                 "payoff_price": None, "rt_n": 0}
+            return r
+
+        EC.simulate_strategy = _rec35
+        rep35 = RL.l2_report(_good_series(panel), panel)
+        ok("T35b l2_report 按 fast/mid/slow 真传 exit_rank=5/10/22（读数是参数回声，不是标签）",
+           [c["exit_rank"] for c in calls35] == [5, 10, 22]
+           and [rep35[k]["net_ann"] for k in ("fast", "mid", "slow")] == [5, 10, 22],
+           f"calls={[c['exit_rank'] for c in calls35]} rep={[rep35[k]['net_ann'] for k in rep35]}")
+        ok("T35b 其余模板参数一律只读 narrow_loop 常量（TOP_N/BOTTOM_N/EXIT_RANK_SHORT/WEIGHT_MODE）",
+           len(calls35) == 3 and all(
+               c["top_n"] == NL.TOP_N and c["bottom_n"] == NL.BOTTOM_N
+               and c["exit_rank_short"] == NL.EXIT_RANK_SHORT
+               and c["weight_mode"] == NL.WEIGHT_MODE for c in calls35),
+           str(calls35[:1]))
+        ok("T35b L1/L2 窗口取 rd_loop.L1_START/L1_END（不是 eval_core.DEV_START 的 2021-01-01）",
+           all(c["start"] == RL.L1_START == "2022-01-01" and c["end"] == RL.L1_END == "2024-12-31"
+               for c in calls35) and RL.L1_START != EC.DEV_START,
+           f"{[(c['start'], c['end']) for c in calls35][:1]} vs DEV_START={EC.DEV_START}")
+    finally:
+        EC.simulate_strategy = orig_sim35
+
     print(f"\n=== PASS={PASS} FAIL={FAIL} ===")
     return 0 if FAIL == 0 else 1
 

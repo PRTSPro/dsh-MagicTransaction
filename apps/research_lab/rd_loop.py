@@ -139,6 +139,7 @@ import eval_core  # noqa: E402
 import model_picker  # noqa: E402
 import dedup  # noqa: E402
 import narrow_loop as NL  # noqa: E402
+import factor_metrics as FM  # noqa: E402
 
 #: 与旧栈 `QLIB_FACTOR_EVOLVING_N=2` 对齐：最近 N 轮在 trace 里给全文，更早只给一行摘要。
 EVOLVING_N = 2
@@ -696,6 +697,55 @@ FB_SCHEMA_5 = """回一个 JSON（不要别的话，字段名照抄）：
 
 
 # ------------------------------------------------------------------ 主循环
+# ---------------------------------------------------------------- L1 / L2 分工
+# 🔴 2026-11-27 老板令：「因子筛选」与「策略回测」必须分开。此前用策略层数字
+# （`price_net_ann` 之类，某个固定模板跑出来的扣费净年化）当**因子排序依据** ⇒ 测的是
+# 「模板 × 因子」：同日实测 `DirectionalPersistence` H=1 净 −95.6% / H=48 净 +32.0%、
+# `MergeCooldownBreak` IC 0.0025 却 OOS 净 +18.7%、`CloseCushionScore` IC −0.030 却组合毛 +1.6%
+# —— 同一个因子换个持有期就翻面，说明排序被模板决定，不是因子本身。
+# ⇒ **L1（因子层，`factor_metrics`）= 唯一排序口径**；**L2（策略层，下面的 `l2_report`）
+# 只作报告**，`--rank-l1` 打开时也**绝不参与** metric / decision / SOTA。
+
+#: L1/L2 的缺省评估窗口 = **老板标准评估窗口**（2022-01-01~2024-12-31）。
+#: ⚠️ 别和 `eval_core.DEV_START`（2021-01-01）混用：老口径读数 `超额(同池,dev)` 是 2021 起，
+#: L1/L2 是 2022 起。两边都必须**显式**给窗口（CLI 有 `--l1-start/--l1-end`），不靠默认值隐式决定。
+L1_START, L1_END = "2022-01-01", "2024-12-31"
+
+#: L2（策略层）固定模板：`exit_rank` = 滞回带下沿（老仓排名仍 ≤ exit_rank 就留着）
+#: ⇒ 5 快 / 10 中 / 22 慢。**只用来回答"这个因子换三档持有期分别值多少"，不用来排序。**
+L2_TEMPLATES: dict[str, dict] = {"fast": dict(exit_rank=5),
+                                 "mid": dict(exit_rank=10),
+                                 "slow": dict(exit_rank=22)}
+#: L2 每个模板留的读数（键名直接用 `eval_core` 的 sim 输出，不改名 —— 免得两边对不上）
+L2_KEYS = ("net_ann", "price_net_ann", "cost_leg_ann", "turnover_per_day",
+           "win_rate_price", "payoff_price", "rt_n")
+
+
+def l2_report(s, panel: pd.DataFrame, *, start: str = L1_START, end: str = L1_END) -> dict:
+    """策略层（L2）固定模板报告：**同一个因子，三档持有期各跑一遍**。
+
+    模板参数（`top_n/bottom_n/exit_rank_short/weight_mode`）**只读** `narrow_loop` 的模块常量，
+    不改它；唯一变化的维度是 `exit_rank`（见 `L2_TEMPLATES`）。
+    🔴 本函数的输出**只进报告**（`exp.metrics["L2模板"]` / `rounds.jsonl` 的 `l2` 块），
+    **不许**被排序 / decision / SOTA 读到 —— 那会让"因子好坏"又变回"模板好坏"。
+    单个模板跑挂（样本不足/引擎异常）只把该模板记成 None/err，不影响其它模板，也绝不抛出。
+    """
+    kw = dict(top_n=NL.TOP_N, bottom_n=NL.BOTTOM_N, exit_rank_short=NL.EXIT_RANK_SHORT,
+              weight_mode=NL.WEIGHT_MODE, start=start, end=end)
+    out: dict[str, dict] = {}
+    for name, params in L2_TEMPLATES.items():
+        try:
+            sim = eval_core.simulate_strategy(s, panel, exit_rank=params["exit_rank"], **kw)
+            # `exit_rank` 一并记下：一条读数必须能自证"是哪个模板跑出来的"
+            out[name] = {"exit_rank": params["exit_rank"],
+                         **{k: sim.get(k) for k in L2_KEYS}}
+        except Exception as e:  # noqa: BLE001 - L2 是报告，挂一个模板不许打断挖掘
+            out[name] = {"exit_rank": params["exit_rank"],
+                         **{k: None for k in L2_KEYS},
+                         "err": f"{type(e).__name__}: {e}"}
+    return out
+
+
 class RdLoop:
     """RD-Agent 骨架的本地实现（LLM 可注入，便于回归测试不联网）。"""
 
@@ -705,6 +755,7 @@ class RdLoop:
                  side_label: str = "", tasks_per_round: int = TASKS_PER_ROUND,
                  concurrency: int = 1, objective: str = "mix",
                  rank_score: bool = False, lineage: str = "sota",
+                 rank_l1: bool = False, l1_start: str = L1_START, l1_end: str = L1_END,
                  panel_path: Path | str | None = None) -> None:
         self.panel = panel
         #: ★P1 面板文件路径（指纹用**文件字节**；不给就只能哈希内存对象 —— 回归测试那条路）
@@ -729,6 +780,12 @@ class RdLoop:
             raise ValueError(f"objective 只能是 mix 或 price，得到 {objective!r}")
         #: 是否用加权评分（`eval_core.score_of`）排序；缺省 False ⇒ 与老 run 逐位可比
         self.rank_score = bool(rank_score)
+        #: 🔴 2026-11-27 老板令：排序改用 **L1（因子层）** 分（`factor_metrics.l1_score`），
+        #: 缺省 False ⇒ 老行为逐字不变。打开后 L2（策略层三档模板）只报告、不进排序。
+        #: 优先级：`rank_l1` > `rank_score`（两者同时开时 L1 胜，见 `run()` 的分支顺序）。
+        self.rank_l1 = bool(rank_l1)
+        self.l1_start = str(l1_start)
+        self.l1_end = str(l1_end)
         #: ★P2 谱系口径：`sota`（缺省）= 老行为逐字不变；`multi` = 额外喂「另一条成功分支」
         self.lineage = (lineage or "sota").strip().lower()
         if self.lineage not in ("sota", "multi"):
@@ -1058,6 +1115,28 @@ class RdLoop:
         with _SOFT_LOCK:
             return self._soft_call(path, fn)
 
+    def _l1_fill(self, exp: Experiment, s) -> None:
+        """挂上 L1（因子层，唯一排序口径）明细/分数 + L2（策略层，只报告）三档模板读数。
+
+        L1 算不出来（因子退化 / 窗口内不够样本 / 因子与面板对不齐）⇒ `L1分=None` 并把病因写进
+        `L1明细["err"]` 与 `soft_issues`：**不是崩溃，是"这个因子不可排序"**（fail-closed：
+        不会被当成 0 分混进排名）。L2 挂了同理只留痕，绝不打断挖掘。
+        """
+        try:
+            detail = FM.l1_metrics(s, self.panel, start=self.l1_start, end=self.l1_end)
+        except Exception as e:  # noqa: BLE001 - 评不出来是"不可排序"，不是循环崩
+            reason = f"{type(e).__name__}: {e}"
+            exp.metrics["L1分"] = None
+            exp.metrics["L1明细"] = {"err": reason}
+            exp.soft_issues = list(exp.soft_issues) + [f"L1 无法评分：{reason[:200]}"]
+        else:
+            exp.metrics["L1明细"] = detail
+            exp.metrics["L1分"] = FM.l1_score(detail)
+        try:
+            exp.metrics["L2模板"] = l2_report(s, self.panel, start=self.l1_start, end=self.l1_end)
+        except Exception as e:  # noqa: BLE001 - 同上：L2 是报告，挂了只留痕
+            exp.metrics["L2模板"] = {"err": f"{type(e).__name__}: {e}"}
+
     def run(self, hyp: Hypothesis, task: Task, code: str, idx: int, path: Path) -> Experiment:
         # ★P3：软失败短板由 `code()` 按「因子文件路径」暂存（不改 run() 的签名，
         # 老调用方/T15 那种打桩 run 的回归都还在用 5 参数版本）
@@ -1098,7 +1177,13 @@ class RdLoop:
         exp.metrics = ev.get("metrics") or {}
         exp.legs = ev.get("legs") or {}
         exp.gates = ev.get("gates") or {}
-        if self.rank_score:
+        if self.rank_l1:
+            # 🔴 2026-11-27：排序口径换成 L1（因子层）。L2（策略层三档模板）同时挂上，
+            # 但它**只进报告** —— 下面 metric 只读 `L1分`，绝不读 L2 的任何键。
+            self._l1_fill(exp, s)
+            metric_key = "L1分"
+            m = exp.metrics.get(metric_key)   # ← 与上面同一常量，别再写字面量（否则改键不复位）
+        elif self.rank_score:
             # 老板 m03853「需要有一个评分公式」：显式加权分。
             # 🔴 2026-11-27 修 bug：这里原来把 `exp.metrics`（中文键）直接喂给 `score_of`，
             # 它要的是 sim 的英文键（price_net_ann / IC / …）⇒ 全 None ⇒ 分数恒 None，
@@ -1143,15 +1228,24 @@ class RdLoop:
         cands = [e for e in ok_exps if not e.dup_of]
         dups = [e for e in ok_exps if e.dup_of]
         decision = False
+
+        def _comp(e: Experiment):
+            """合成读数（因子库等权合成后跑 sim 的 `excess_ann`）—— 它也是**策略层**数字。
+
+            🔴 `--rank-l1` 下**不进**排序/decision（只留在 `exp.composite` 报告里）：
+            否则"因子好坏"又被模板糊住，等于白拆。
+            """
+            if self.rank_l1 or not e.composite:
+                return None
+            return e.composite.get("excess_ann")
+
         if cands:
             best = max([e.metric for e in cands]
-                       + [e.composite["excess_ann"] for e in cands
-                          if e.composite and e.composite.get("excess_ann") is not None])
+                       + [v for v in (_comp(e) for e in cands) if v is not None])
             decision = bool(sota_m is None or best > sota_m + 1e-12)
             for e in cands:                       # 单因子排序指标与合成读数取最大，作为该条的"指标"
-                e.metric = float(max([e.metric] + ([e.composite["excess_ann"]]
-                                                   if e.composite and e.composite.get("excess_ann") is not None
-                                                   else [])))
+                _c = _comp(e)
+                e.metric = float(max([e.metric] + ([_c] if _c is not None else [])))
         fb = Feedback(decision=decision, mode="heuristic")
         if not ok_exps:
             why = "；".join(f"{e.tasks[0].name}: {e.err[:80]}" for e in exps) if exps else "没有因子"
@@ -1192,6 +1286,26 @@ class RdLoop:
             fb.hypothesis_evaluation = ("刷新了 SOTA" if decision else "没超过 SOTA")
         best_exp.group = exps
         return fb
+
+    def _factor_rec(self, e: Experiment) -> dict:
+        """`rounds.jsonl` 的逐因子账。`--rank-l1` 时多两块：`l1`（因子层明细）/`l2`（策略层三档）。
+
+        缺省（不开 `--rank-l1`）返回的键**与旧账逐字一致**（顺序也一致）⇒ 老 run 可逐位对拍。
+        """
+        d = {"factor": e.tasks[0].name, "mechanism": e.tasks[0].mechanism,
+             "ok": e.ok, "err": e.err[:200], "metric": e.metric,
+             "metrics": e.metrics, "gates": e.gates,
+             "dup_of": e.dup_of, "dup_corr": e.dup_corr,
+             # ★P3：软失败与保留的实现都留痕（能跑但差 ≠ 跑不起来）
+             "soft_issues": list(e.soft_issues),
+             "variants": [dict(v) for v in e.variants],
+             # 2026-11-27：评分分项（探索分 / 合格分）也入账，可追溯"为什么排这个序"
+             "score_parts": dict(e.score_parts),
+             "path": e.path}
+        if self.rank_l1:
+            d["l1"] = (e.metrics or {}).get("L1明细")
+            d["l2"] = (e.metrics or {}).get("L2模板")
+        return d
 
     # -- step / loop -------------------------------------------------
     def step(self) -> dict:
@@ -1234,16 +1348,7 @@ class RdLoop:
         rec.update({"status": "ok" if (ok_exps or self.dry_run) else "eval_fail",
                     "best": {"factor": best.tasks[0].name, "mechanism": best.tasks[0].mechanism,
                              "metric": best.metric, "path": best.path},
-                    "factors": [{"factor": e.tasks[0].name, "mechanism": e.tasks[0].mechanism,
-                                 "ok": e.ok, "err": e.err[:200], "metric": e.metric,
-                                 "metrics": e.metrics, "gates": e.gates,
-                                 "dup_of": e.dup_of, "dup_corr": e.dup_corr,
-                                 # ★P3：软失败与保留的实现都留痕（能跑但差 ≠ 跑不起来）
-                                 "soft_issues": list(e.soft_issues),
-                                 "variants": [dict(v) for v in e.variants],
-                                 # 2026-11-27：评分分项（探索分 / 合格分）也入账，可追溯"为什么排这个序"
-                                 "score_parts": dict(e.score_parts),
-                                 "path": e.path} for e in exps],
+                    "factors": [self._factor_rec(e) for e in exps],
                     "n_dup": sum(1 for e in exps if e.dup_of),
                     "n_failed": sum(1 for e in exps if not e.ok),
                     "metrics": best.metrics, "metric": best.metric,
@@ -1504,6 +1609,11 @@ class RdLoop:
                    "n_failures": len(self.trace.failures), "n_err_kb": len(self.trace.err_kb),
                    "concurrency": self.concurrency,
                    "cost": self.cost, "oos": self.oos()}
+        if self.rank_l1:
+            # 口径自述（只在这一档加键）：读 summary 时必须能看出"排序用的是 L1、窗口是哪段"，
+            # 否则过几天回看会把它当成老口径 run。缺省关 ⇒ summary 与老 run 逐字一致。
+            summary["rank_l1"] = {"window": f"{self.l1_start}~{self.l1_end}",
+                                  "l2_templates": sorted(L2_TEMPLATES)}
         (self.out / "summary.json").write_text(
             json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         self.save_state()
@@ -1526,6 +1636,11 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"一轮出几个因子实现（RD-Agent 原版口径：1 个假设 → N 个 factor task；默认 {TASKS_PER_ROUND}）")
     ap.add_argument("--rank-score", action="store_true",
                     help="用 eval_core.score_of 的加权评分排序（缺省仍用单一排序指标）")
+    ap.add_argument("--rank-l1", action="store_true",
+                    help="🔴 2026-11-27 老板令：排序改用 L1（因子层 factor_metrics）分；"
+                         "同时把 L2（策略层三档模板）写进报告但**不参与**排序/decision/SOTA")
+    ap.add_argument("--l1-start", default=L1_START, help=f"L1/L2 评估窗口起（缺省 {L1_START}）")
+    ap.add_argument("--l1-end", default=L1_END, help=f"L1/L2 评估窗口止（缺省 {L1_END}）")
     ap.add_argument("--payoff-min", type=float, default=None,
                     help="盈亏比闸（逐回合、纯价格腿口径）；缺省沿用 narrow_loop.PAYOFF_MIN")
     ap.add_argument("--win-rate-min", type=float, default=None,
@@ -1580,6 +1695,7 @@ def main(argv: list[str] | None = None) -> int:
     loop = RdLoop(panel, out, sel=sel, side=side, long_s=long_s, seed_text=seed_text,
                   objective=a.objective, lineage=a.lineage, panel_path=panel_path,
                   evolving_n=a.evolving_n, dry_run=a.dry_run,
+                  rank_l1=a.rank_l1, l1_start=a.l1_start, l1_end=a.l1_end,
                   tasks_per_round=a.tasks_per_round, concurrency=a.concurrency)
     if a.resume:
         rp = Path(a.resume)
