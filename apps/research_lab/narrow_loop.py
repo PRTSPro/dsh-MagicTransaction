@@ -685,6 +685,13 @@ def evaluate(path: Path, panel: pd.DataFrame) -> dict:
         "纯价格腿年化(dev)": sim.get("price_net_ann"),
         # 2026-11-26 老板 m03853：显式加权评分（满 1；任一硬闸不过 ⇒ 0）
         "评分(score)": eval_core.score_of(sim, gates=gates)["score"],
+        # 2026-11-27 加：**不看闸的探索分**。为什么需要两条 —— 硬闸是合格判据，
+        # 「单年占比 ≤70%」这类闸一次就能把整批因子打成 0 分（实测 R4.2 在 4h 上 79% ⇒
+        # 评分 0.0），SOTA 演进于是失去梯度、模型看不到"谁更好一点"。所以：
+        #   评分(score)          = 合格分，进闸、fail-closed，报告里判 qualified 用
+        #   探索分(score,不看闸) = 只按分项加权排梯度，供挖掘循环排序 / SOTA 演进用
+        # 两者都不含资金费腿，口径一致；差别只在"要不要被闸清零"。
+        "探索分(score,不看闸)": eval_core.score_of(sim, gates=None)["score"],
         "MDD(可交易,dev)": sim.get("mdd"),
         "夏普(可交易,dev)": sim.get("sharpe"),
         "换手/天": sim.get("turnover_per_day"),
@@ -802,6 +809,8 @@ def evaluate_ls(short_path: Path, panel: pd.DataFrame, *, long_s,
         # 纯价格腿 + 逐回合（2026-11-26 老板口径）
         "纯价格腿年化(dev)": indep.get("price_net_ann"),
         "评分(score)": eval_core.score_of(indep, gates=gates)["score"],
+        # 不看闸的探索分（同 evaluate()：硬闸清零会让整批因子同分、SOTA 没梯度）
+        "探索分(score,不看闸)": eval_core.score_of(indep, gates=None)["score"],
         "纯价格腿增量(dev)": (
             (float(indep.get("price_net_ann")) - float(mirror.get("price_net_ann")))
             if isinstance(indep.get("price_net_ann"), float)

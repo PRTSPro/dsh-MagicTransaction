@@ -975,6 +975,38 @@ def main() -> int:
         RL.PRICE_USD_PER_MTOK.clear()
         RL.PRICE_USD_PER_MTOK.update(saved_price)
 
+    # ---------------- T31 ★rank_score 真的用「探索分」排序（2026-11-27 修 bug 的判据）
+    # 背景：`--rank-score` 原来把 metrics（中文键）喂给 `score_of`，它要英文键 ⇒ 分数恒 None，
+    # 一开就等于"所有因子同分"，而当时没有任何用例覆盖这个开关。本用例钉两件事：
+    #   ① 排序读的是 `NL.evaluate()` 预算好的「探索分(score,不看闸)」
+    #   ② 被硬闸清零的「评分(score)=0.0」不会把整轮打成 0 分（那样 SOTA 就没梯度了）
+    orig_eval31 = NL.evaluate
+    try:
+        def _eval31(path, pnl=None, **kw):
+            return {"ok": True,
+                    "metrics": {"超额(同池,dev)": 0.10,
+                                "评分(score)": 0.0,            # 被闸清零的合格分
+                                "探索分(score,不看闸)": 0.42,   # 排序该用它
+                                "换手/天": 0.05},
+                    "legs": {}, "gates": {"净年化>0": False}}
+
+        NL.evaluate = _eval31
+        out31 = Path(tempfile.mkdtemp())
+        loop31 = RL.RdLoop(panel, out31, sel={}, llm=FakeLLM(hyp_seq=["评分排序机制"], plan_count=1),
+                           tasks_per_round=1, rank_score=True)
+        loop31.run_loops(1)
+        rec31 = [json.loads(x) for x in (out31 / "rounds.jsonl").read_text(encoding="utf-8").splitlines()][0]
+        ok("T31 rank_score 用「探索分(不看闸)」排序（不是被闸清零的 评分）",
+           abs(float(rec31["metric"]) - 0.42) < 1e-12
+           and abs(float(rec31["factors"][0]["metric"]) - 0.42) < 1e-12,
+           f"metric={rec31['metric']} factors={[f['metric'] for f in rec31['factors']]}")
+        ok("T31 rank_score 把两个分都记下来（合格分 0.0 / 探索分 0.42，可追溯）",
+           rec31["factors"][0].get("score_parts", {}).get("评分(score)") == 0.0
+           and abs(float(rec31["factors"][0]["score_parts"]["探索分(score,不看闸)"]) - 0.42) < 1e-12,
+           str(rec31["factors"][0].get("score_parts")))
+    finally:
+        NL.evaluate = orig_eval31
+
     print(f"\n=== PASS={PASS} FAIL={FAIL} ===")
     return 0 if FAIL == 0 else 1
 

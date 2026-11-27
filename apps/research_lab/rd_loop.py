@@ -412,6 +412,8 @@ class Experiment:
     legs: dict = field(default_factory=dict)
     gates: dict = field(default_factory=dict)
     metric: float | None = None           # 排序指标：long=超额(同池,dev)（多空镜像时 = 净年化），short=空头腿增量
+    # 2026-11-27：`--rank-score` 用的两个分（探索分 / 合格分）与分项，落 rounds.jsonl 可追溯
+    score_parts: dict = field(default_factory=dict)
     composite: dict | None = None         # 与因子库合成后的读数（RD-Agent 的组合口径）
     scores: object = None                 # pd.Series 缓存，不发 JSON
     # 一轮可以出多个因子（RD-Agent：1 个假设 → 多个 factor task）。
@@ -1097,12 +1099,18 @@ class RdLoop:
         exp.legs = ev.get("legs") or {}
         exp.gates = ev.get("gates") or {}
         if self.rank_score:
-            # 老板 m03853「需要有一个评分公式」：显式加权分（硬闸不过 ⇒ 0）
-            sc = eval_core.score_of(exp.metrics, gates=exp.gates)
-            exp.score_parts = sc.get("parts") or {}
-            metric_key = "评分(score)"
-            m = sc.get("score")
-            exp.metric = float(m) if isinstance(m, (int, float)) else None
+            # 老板 m03853「需要有一个评分公式」：显式加权分。
+            # 🔴 2026-11-27 修 bug：这里原来把 `exp.metrics`（中文键）直接喂给 `score_of`，
+            # 它要的是 sim 的英文键（price_net_ann / IC / …）⇒ 全 None ⇒ 分数恒 None，
+            # 于是 `--rank-score` 一开就等于"所有因子同分"，从未真正生效过（当时没用例覆盖）。
+            # 现在直接读 `NL.evaluate()` 预先算好的两个分：
+            #   探索分（不看闸）→ 排序 / SOTA 演进用（硬闸清零会让整批同分、没梯度）
+            #   评分（进闸）    → 报告里判 qualified 用
+            rank = exp.metrics.get("探索分(score,不看闸)")
+            qual = exp.metrics.get("评分(score)")
+            exp.score_parts = {"探索分(score,不看闸)": rank, "评分(score)": qual}
+            metric_key = "探索分(score,不看闸)"
+            m = rank
         else:
             m = exp.metrics.get(metric_key)
         exp.metric = float(m) if isinstance(m, (int, float)) else None
@@ -1233,6 +1241,8 @@ class RdLoop:
                                  # ★P3：软失败与保留的实现都留痕（能跑但差 ≠ 跑不起来）
                                  "soft_issues": list(e.soft_issues),
                                  "variants": [dict(v) for v in e.variants],
+                                 # 2026-11-27：评分分项（探索分 / 合格分）也入账，可追溯"为什么排这个序"
+                                 "score_parts": dict(e.score_parts),
                                  "path": e.path} for e in exps],
                     "n_dup": sum(1 for e in exps if e.dup_of),
                     "n_failed": sum(1 for e in exps if not e.ok),
