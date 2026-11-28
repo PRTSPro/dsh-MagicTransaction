@@ -683,7 +683,7 @@ def main() -> int:
     p.add_argument("--template", default=None, choices=("long", "short", "ls"),
                    help="仅 rd：回测模板（缺省 ls=多空；long/short 为单向模板，持仓仍按 10%/5%）")
     p.add_argument("--legacy-gates", action="store_true",
-                   help="仅 rd：退回旧九闸 + 单指标排序（老 run 逐位比对用；缺省走点3 评分卡四闸）")
+                   help="仅 rd：退回旧九闸 + 单指标排序（老 run 逐位比对用；缺省走点3 评分卡三闸）")
     p.add_argument("--rank-l1", action="store_true",
                    help="仅 rd：排序/判据用 L1 因子分（factor_metrics），并把 metric 切到「L1分」")
     p.add_argument("--l1-start", default=None, help="仅 rd+--rank-l1：L1/L2 评估窗口起")

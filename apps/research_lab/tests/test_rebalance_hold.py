@@ -228,7 +228,7 @@ def main() -> int:
         # 只增不减：允许新增的键必须在这里逐字列出（新增一个就得改这里 ⇒ 逼人想清楚）
         same = (_eq({k: r_new[k] for k in r_old}, r_old) and extra == {
             "rebalance_bars", "hold_band", "n_rebalances", "flip_applied",
-            # 2026-11-28 老板令「四闸改成扣资金费」⇒ 判据口径三键（全口径键不变）
+            # 2026-11-28 老板令：m02675 起三闸（RankIC/ICIR/年化>0）⇒ 闸键三键，夏普/半衰期降参考线
             "gate_ann", "gate_sharpe", "gate_funding_credit_ann"})
         ck(name + " 与 HEAD 逐键相同", same,
            _maxdiff(r_new, r_old, name) + f" 新增键={sorted(extra)}")

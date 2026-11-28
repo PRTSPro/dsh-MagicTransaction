@@ -1,13 +1,13 @@
 r"""评分卡 ↔ 主循环「接线」回归 —— 2026-11-28（老板点3）。
 
-`test_scorecard.py` 钉的是**评分卡本身**（四闸/模板/评分是真算的）；
+`test_scorecard.py` 钉的是**评分卡本身**（三闸/模板/评分是真算的）；
 本文件钉的是**主循环有没有真的用它**，以及老口径还能不能退回去：
 
   W1 缺省模板 = ls；`--template` 的 argparse 缺省也走同一常量；非法模板/做法 B 互斥 fail-closed
   W2 缺省走评分卡主路：`SC.evaluate` 被调用（模板/窗口/L1 窗口原样传），
-     `gates` 换成评分卡的四闸（不再是九闸），因子账里挂 `card`
+     `gates` 换成评分卡的三闸（不再是九闸），因子账里挂 `card`
   W3 10% 持仓规则写进账：`legs_rule` 逐字来自 `scorecard`，ls 每腿 5%
-  W4 SOTA 只收四闸全过：全不过 ⇒ sota=None + near-miss 有账；有一轮过了 ⇒ sota 落盘、qualified=True
+  W4 SOTA 只收三闸全过：全不过 ⇒ sota=None + near-miss 有账；有一轮过了 ⇒ sota 落盘、qualified=True
   W5 反馈四段（归因/笔记/对 SOTA 量化对比/假设评价 + 方向）+ 换手引导；decision 由**代码**判，
      模型回 Decision=yes 也不许改判
   W6 记账补齐：state.json version=3 且含 argv/model/panel_path/scorecard；summary 含 scorecard；
@@ -112,7 +112,7 @@ class FakeLLM:
             return json.dumps({
                 "Decision": self.decision,
                 "Attribution": "过拟合迹象：训练段读数好、换手高、成本吃掉大半信号。",
-                "Experiment Notes": "本轮 1 个因子，四闸全不过，卡在夏普。",
+                "Experiment Notes": "本轮 1 个因子，三闸全不过，卡在年化。",
                 "Quant vs SOTA": "还没有 SOTA；相对 near-miss 差 0.12 分。",
                 "Hypothesis Verdict": "未通过：假设方向对但换手不可承受。",
                 "Next Direction": "往降换手方向：加大平滑窗口、改成状态型而非逐 bar 翻转。",
@@ -139,8 +139,9 @@ class FakeLLM:
 def fake_card(*, all_pass: bool, score: float, template: str = "ls",
               turnover: float = 0.8, cost_share: float = 0.9) -> dict:
     """与 `SC.evaluate()` 同形的假评分卡（只喂接线，不评真假）。"""
-    gates = {"rank_ic": all_pass, "icir": all_pass, "sharpe": all_pass,
-             "half_life": all_pass, "n_fail": 0 if all_pass else 4, "all": all_pass}
+    gates = {"rank_ic": all_pass, "icir": all_pass, "ann": all_pass, "ann_basis": "net",
+             "hl_fallback": False, "degenerate": False,
+             "n_fail": 0 if all_pass else 3, "all": all_pass}
     return {
         "template": template, "window": "2023-01-01~2026-10-31", "horizon": 1,
         "leg_frac": SC.LEG_FRAC.get(template), "legs_rule": SC.legs_rule_text(template),
@@ -157,9 +158,8 @@ def fake_card(*, all_pass: bool, score: float, template: str = "ls",
         "verdict": "过闸" if all_pass else "未过闸",
         "gaps": [{"gate": "rank_ic", "now": 0.041, "need": 0.03, "ok": True, "ratio": 0.73},
                  {"gate": "icir", "now": 0.23, "need": 0.20, "ok": True, "ratio": 0.87},
-                 {"gate": "sharpe", "now": 1.4 if all_pass else 0.2, "need": 1.0,
-                  "ok": all_pass, "ratio": 0.71 if all_pass else 5.0},
-                 {"gate": "half_life", "now": 9, "need": 6, "ok": True}],
+                 {"gate": "ann", "now": 0.21 if all_pass else -0.05, "need": 0.0,
+                  "ok": all_pass, "span": 0.1257}],
     }
 
 
@@ -230,10 +230,10 @@ def main() -> int:
        bool(calls2) and calls2[0].get("template") == "ls"
        and calls2[0].get("start") == "2022-01-01" and calls2[0].get("end") == "2022-01-10",
        str(calls2[:1]))
-    ck("W2 因子账挂 card（分数/四闸/卡点/持仓规则/换仓口径）",
+    ck("W2 因子账挂 card（分数/三闸/卡点/持仓规则/换仓口径）",
        isinstance(rec2.get("card"), dict)
        and rec2["card"].get("score") == 0.82
-       and {"rank_ic", "icir", "sharpe", "half_life"} <= set((rec2["card"].get("gates") or {})),
+       and {"rank_ic", "icir", "ann"} <= set((rec2["card"].get("gates") or {})),
        str((rec2.get("card") or {}).get("gates")))
     ck("W2 gates 换成评分卡口径（不再出现九闸的『净年化(dev)』这类键）",
        "净年化(dev)" not in (rec2.get("gates") or {})
@@ -248,7 +248,7 @@ def main() -> int:
     ck("W3 三模板的 leg_frac 常量：long/short 10% · ls 5%",
        SC.LEG_FRAC == {"long": 0.10, "short": 0.10, "ls": 0.05}, str(SC.LEG_FRAC))
 
-    # ---------------- W4 SOTA 只收四闸全过 + near-miss
+    # ---------------- W4 SOTA 只收三闸全过 + near-miss
     tmp4 = Path(tempfile.mkdtemp())
     llm4 = FakeLLM(hyp_seq=["乙机制", "丙机制"], code_seq=[CODE, CODE2])
     loop4, summ4 = run_once(tmp4, panel=panel, rounds=2,
@@ -273,11 +273,11 @@ def main() -> int:
 
     # ---------------- W5 反馈四段 + 换手引导 + decision 由代码判
     tmp5 = Path(tempfile.mkdtemp())
-    llm5 = FakeLLM(hyp_seq=["丁机制"], decision="yes")   # 模型说 yes，但四闸全不过
+    llm5 = FakeLLM(hyp_seq=["丁机制"], decision="yes")   # 模型说 yes，但三闸全不过
     loop5, _ = run_once(tmp5, panel=panel, replay=[fake_card(all_pass=False, score=0.2)],
                         llm=llm5)
     fb5 = rounds_of(tmp5)[0].get("scorecard") or {}
-    ck("W5 decision 由代码判（模型回 Decision=yes 也改不了：四闸不过 ⇒ False）",
+    ck("W5 decision 由代码判（模型回 Decision=yes 也改不了：三闸不过 ⇒ False）",
        fb5.get("decision") is False
        and (rounds_of(tmp5)[0]["feedback"].get("model_decision") == "yes"),
        f"decision={fb5.get('decision')} model={rounds_of(tmp5)[0]['feedback'].get('model_decision')}")
@@ -286,8 +286,8 @@ def main() -> int:
     loop5b, _ = run_once(tmp5b, panel=panel, replay=[fake_card(all_pass=False, score=0.2)],
                         llm=FakeLLM(hyp_seq=["己机制"], boom_card=True))
     fb5b = rounds_of(tmp5b)[0]["feedback"]
-    ck("W5 模型挂了 ⇒ 判词用客观兜底（『没有因子过四闸』）且四段留痕非空",
-       "没有因子过四闸" in str(fb5b.get("verdict")) and bool(fb5b.get("attribution")),
+    ck("W5 模型挂了 ⇒ 判词用客观兜底（『没有因子过三闸』）且四段留痕非空",
+       "没有因子过三闸" in str(fb5b.get("verdict")) and bool(fb5b.get("attribution")),
        str(fb5b.get("verdict"))[:40])
     fb5f = rounds_of(tmp5)[0]["feedback"]
     ck("W5 四段落账：归因/实验笔记/对 SOTA 量化对比/假设评价 都非空",
@@ -307,7 +307,7 @@ def main() -> int:
     ck("W6 state.json 记 SOTA 评分卡（跨轮演进有参照）",
        (st6.get("sota_card") or {}).get("score") == 0.9, str(st6.get("sota_card") and
                                                             st6["sota_card"].get("score")))
-    ck("W6 summary.json 有 scorecard 块（模板/规则/窗口/四闸/权重/参照/n_cards）",
+    ck("W6 summary.json 有 scorecard 块（模板/规则/窗口/三闸/权重/参照/n_cards）",
        all(k in (summ4.get("scorecard") or {}) for k in
            ("template", "legs_rule", "window", "gates", "weights", "ref", "n_cards")),
        str(sorted((summ4.get("scorecard") or {}).keys())))
@@ -368,8 +368,8 @@ def main() -> int:
        NL.FIELDS[-60:])
     ck("W9 新口径 fields_text = 21 列版；legacy ⇒ 16 列版",
        loop9.fields_text == RL.FIELDS_CARD and loop7.fields_text == NL.FIELDS, "")
-    ck("W9 场景段按模板与窗口参数化（四闸/10% 持仓写进去）",
-       "四闸" in RL.scenario_card("ls") and "5%" in RL.scenario_card("ls")
+    ck("W9 场景段按模板与窗口参数化（三闸/10% 持仓写进去）",
+       "三闸" in RL.scenario_card("ls") and "5%" in RL.scenario_card("ls")
        and "10%" in RL.scenario_card("long") and "2023-01-01" in RL.scenario_card("ls"),
        RL.scenario_card("ls")[:120])
 
@@ -394,6 +394,36 @@ def main() -> int:
        and 'p.add_argument("--no-seed", action="store_true"' in cli_src
        and "no_seed" in cli_src and 'cmd.extend(["--seed", ""])' in cli_src
        and "互斥" in cli_src, "")
+    # 2026-11-28 老板拍板 A：方向是「起点不是围墙」—— 停滞 3 轮要换族，否则方向文本压过
+    # 「允许换新方向」（实测 6 轮 parent 全 last，一直在资金费率族里微调）。
+    ck("W10b 方向段写明「起点、不是围墙」+ 连续 3 轮没突破就换机制族",
+       bool(_p10) and "起点，不是围墙" in _p10[0] and "换一个机制族" in _p10[0]
+       and "可以离开本方向" in _p10[0], str(_p10[:1])[:160])
+
+    # ---------------- W11 归因必须进下一轮反馈（2026-11-28 老板 m02675）--
+    # 旧实现只渲染五字段 ⇒ attribution/vs_sota 算出来却从没进过 prompt。
+    _llm11 = FakeLLM(hyp_seq=["丙机制一", "丙机制二"], code_seq=[CODE, CODE2])
+    loop11, _ = run_once(Path(tempfile.mkdtemp()), panel=panel, llm=_llm11,
+                         replay=[fake_card(all_pass=False, score=0.5),
+                                 fake_card(all_pass=False, score=0.6)], rounds=2)
+    _p11 = [p for p in _llm11.prompts if "## Feedback" in p]
+    _joined = "\n".join(_p11)
+    ck("W11 第二轮 prompt 里能看到上一轮的归因（Attribution 三段式）",
+       "Attribution (逻辑漏洞 / 数据问题 / 过拟合迹象)" in _joined
+       and "过拟合迹象" in _joined, f"feedback_prompts={len(_p11)}")
+    ck("W11 也能看到「与 SOTA 的量化对比」与「假设评估」",
+       "Quant vs SOTA (逐指标差值)" in _joined and "Hypothesis verdict" in _joined, "")
+    # 两个渲染函数都要带：只改一处 = 半条链（prompt 里拼的是 render_all + render_last）
+    _r_all, _r_last = loop11.trace.render_all(), loop11.trace.render_last()
+    ck("W11 render_all 与 render_last **各自**都带归因/对比/评估",
+       all(k in _r_all and k in _r_last for k in
+           ("Attribution (逻辑漏洞", "Quant vs SOTA (逐指标差值)", "Hypothesis verdict")),
+       f"all={len(_r_all)}B last={len(_r_last)}B")
+    _llm11b = FakeLLM(hyp_seq=["丁机制一", "丁机制二"], code_seq=[CODE, CODE2])
+    run_once(Path(tempfile.mkdtemp()), panel=panel, llm=_llm11b, legacy=True, rounds=2,
+             replay=[])
+    ck("W11 老口径（legacy）没有这些行 ⇒ 老 run 的 prompt 逐字不变",
+       not any("Attribution (逻辑漏洞" in p for p in _llm11b.prompts), "")
 
     print(f"\n=== PASS={PASS} FAIL={FAIL} ===")
     return 0 if FAIL == 0 else 1

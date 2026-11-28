@@ -109,7 +109,7 @@ REQUIRED = [
     # 推理」和「10% 规则没真进逐 bar 只数」——两者都能算出一份看起来正常的成绩单。
     "scorecard.py", "tests/test_scorecard.py",
     "tests/test_leg_frac.py", "tests/test_rd_scorecard_wiring.py",
-    # 2026-11-28 老板令（m02308）：「四闸改成扣资金费」+「没有半衰期按兜底 12 根」。
+    # 2026-11-28 老板令：m02308「四闸改成扣资金费」+ 半衰期兜底 12 根 ⇒ m02675 改为三闸（年化>0）。
     # 静默风险：判据偷偷退回全口径夏普 ⇒ 靠 carry 撑起来的曲线过闸，看起来一切正常。
     "tests/test_gate_funding.py",
 ]
@@ -527,7 +527,7 @@ def check_panel_contract() -> tuple[bool, str]:
 
 
 def check_scorecard() -> tuple[bool, str]:
-    """F22：**点3 评分卡**（四闸 / 三模板 / 10% 动态持仓 / 四项加权分）回归。
+    """F22：**点3 评分卡**（三闸 / 三模板 / 10% 动态持仓 / 四项加权分）回归。
 
     老板 m00374 口述 + m00415 补四条：「取消其他全部标准（包括回撤等），只设置四个判断标准」
     （RankIC>0.03 / ICIR>0.5 / 夏普>1 / 半衰期>6 根）；持仓 = 可交易标的 10%（多空各 5%）；
@@ -550,10 +550,15 @@ def check_scorecard() -> tuple[bool, str]:
         ec = importlib.import_module("eval_core")
     except Exception as e:                     # noqa: BLE001
         return False, f"import scorecard/eval_core 失败：{type(e).__name__}: {e}"
-    got = (sc.GATE_RANK_IC, sc.GATE_ICIR, sc.GATE_SHARPE, sc.GATE_HL)
-    want = (0.03, 0.20, 1.0, 6)
+    got = (sc.GATE_RANK_IC, sc.GATE_ICIR, sc.GATE_ANN)
+    want = (0.03, 0.20, 0.0)
     if tuple(float(x) for x in got) != want:
-        return False, f"四闸阈值被改：{got}（老板口径 {want}）"
+        return False, f"三闸阈值被改：{got}（老板 m02675 口径 {want}）"
+    if sc.GATE_ANN_BASIS not in ("net", "gate"):
+        return False, f"年化闸口径非法：{sc.GATE_ANN_BASIS}"
+    if abs(float(sc.GATE_SHARPE) - 1.0) > 1e-9 or abs(float(sc.GATE_HL) - 6.0) > 1e-9:
+        return False, (f"参考线被改：夏普 {sc.GATE_SHARPE} / 半衰期 {sc.GATE_HL}"
+                       "（m02675 起不判闸，但报告与评分仍按 1.0 / 6 根对照）")
     if sc.LEG_FRAC != {"long": 0.10, "short": 0.10, "ls": 0.05}:
         return False, f"持仓规则被改：{sc.LEG_FRAC}"
     if abs(sum(sc.W_SCORE.values()) - 1.0) > 1e-9:
@@ -563,15 +568,21 @@ def check_scorecard() -> tuple[bool, str]:
     src = _t(APP / "rd_loop.py")
     if "--template" not in src or "legacy_gates" not in src:
         return False, "rd_loop.py 缺 --template / legacy_gates（点3 未接线或回退口被删）"
-    # 2026-11-28 老板令（m02308）：「四闸改成扣资金费」+「没有半衰期就按兜底 12 根」
+    # 2026-11-28 老板令（m02308 → m02675）：「四闸改成扣资金费」→ 现为「三闸：RankIC / ICIR / 年化>0」，
+    # 夏普与半衰期降为参考线；半衰期算不出仍按兜底 12 根记账（信息位，不判闸）。
     if "_gate_keys" not in _t(APP / "eval_core.py"):
         return False, "eval_core 缺 _gate_keys（资金费只当成本的判据口径没接线）"
-    if "gate_sharpe" not in _t(APP / "scorecard.py"):
-        return False, "scorecard 未读 gate_sharpe（闸还在用全口径夏普）"
+    if "_ann_of" not in _t(APP / "scorecard.py"):
+        return False, "scorecard 缺 _ann_of（年化闸口径没接线）"
     if abs(float(sc.HL_FALLBACK) - 12.0) > 1e-9:
         return False, f"HL_FALLBACK 被改：{sc.HL_FALLBACK}（老板口径 12 根）"
-    if not sc.gates_of({"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.3, "degenerate": False},
-                        "sim": {"gate_sharpe": 1.5}, "half_life_bars": None}).get("hl_fallback"):
+    _g = sc.gates_of({"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.3, "degenerate": False},
+                      "sim": {"net_ann": 0.2, "gate_sharpe": 1.5}, "half_life_bars": None})
+    if sorted(k for k in _g if k in ("rank_ic", "icir", "ann")) != ["ann", "icir", "rank_ic"]:
+        return False, f"闸键集合不对：{sorted(_g)}（应为三闸；夏普/半衰期只作参考线）"
+    if "sharpe" in _g or "half_life" in _g:
+        return False, "夏普/半衰期仍在判闸（m02675 已降为参考线）"
+    if not _g.get("hl_fallback"):
         return False, "半衰期缺失时 gates_of 没记 hl_fallback（看不出是兜底判的）"
     bad: list[str] = []
     for name in ("test_scorecard.py", "test_rd_scorecard_wiring.py", "test_gate_funding.py"):
@@ -587,7 +598,7 @@ def check_scorecard() -> tuple[bool, str]:
             bad.append(f"{name}: {fails[0] if fails else (lines[-1] if lines else r.returncode)}")
     if bad:
         return False, "；".join(bad)
-    return True, (f"四闸 {want} · 持仓 {sc.LEG_FRAC} · 判据=扣资金费+半衰期兜底 12 根 · "
+    return True, (f"三闸 {want} · 持仓 {sc.LEG_FRAC} · 年化闸口径={sc.GATE_ANN_BASIS} · "
                   f"三个测试文件全绿")
 
 
@@ -796,7 +807,7 @@ CHECKS = [
     ("F19 RD-Agent 背景/种子", check_crypto_scen_seed),
     ("F20 默认入口=rd", check_rd_default_entry),
  ("F21 面板契约/P·T·O 切分", check_panel_contract),
-    ("F22 评分卡/四闸/10%持仓", check_scorecard),
+    ("F22 评分卡/三闸/10%持仓", check_scorecard),
 ]
 
 

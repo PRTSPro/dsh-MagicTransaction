@@ -93,13 +93,17 @@ description: 'A-data 研究工场（假说产能流水线）驱动手册(E:\A-da
   `narrow_loop.py`（`--engine narrow`）**降为库/次级入口**（`rd_loop` 仍调它的 `_call`/`evaluate`/闸），
   `serve|legacy`（`native_driver.py`）为**非默认入口·遗留**，`ts\`（时序栈）**冻结**。
   判据 = `tests/test_rd_default_entry.py`（11 例，E6 = cli 缺省面板按引擎取 liq20）+ 门禁「研究工场域」**F20**；若 `--engine` 缺省被改回 narrow、或 cli 把 rd 的缺省面板覆盖成 `_panel_4h_92`，F20 立刻变红。
-- 🔴 **评分口径（2026-11-28 老板点3，取代旧九闸）= `scorecard.py` 四闸 + 三模板 + 10% 持仓**：
+- 🔴 **评分口径（2026-11-28 老板点3，取代旧九闸）= `scorecard.py` 三闸 + 三模板 + 10% 持仓**：
   `--template {long,short,ls}`（**缺省 `ls`**）/ 方向由训练段 RankIC 符号定 / 每腿 `max(3, round(5%×当日可交易只数))`（纯多纯空 10%）/
-  按 IC 半衰期换仓（无滞回带，算不出退 12 根）/ 四闸 `RankIC>0.03 · ICIR(逐bar)>0.2 · 模板夏普>1 · 半衰期>6 根`；
-  🔴 **判据基座（2026-11-28 老板 m02308）**：四闸与评分里的夏普/年化用 `gate_sharpe`/`gate_ann`
-  = **扣资金费（资金费只当成本、不记收入）**，全口径另列作对照；半衰期算不出 ⇒ **按兜底 12 根判过**并记 `hl_fallback`
-  （回滚口 `scorecard.HL_MISSING_PASS=False`）；判据 = `tests/test_gate_funding.py`（16）+ F22。
+  按 IC 半衰期换仓（无滞回带，算不出退 12 根）/ **三闸 `RankIC>0.03 · ICIR(逐bar)>0.2 · 年化>0`**
+  （老板 m02675 去掉夏普/半衰期闸；两者降为**参考线 1.0 / 6 根**，仍进评分与报表、不判闸）；
+  🔴 **年化闸口径 = net（收支都算）**：老板新方向就是挣资金费，用「资金费只当成本」会让该路线结构上过不了闸；
+  报表同时给「判据夏普(扣资金费)」一列作对照 ⇒ 判断是 alpha 还是收租**必须看这一列**。回滚口 `scorecard.GATE_ANN_BASIS="gate"`。
+  半衰期算不出仍记 `hl_fallback`（按兜底 12 根记账，只作信息位）。判据 = `tests/test_gate_funding.py`（17）+ F22。
   **回撤/胜率/盈亏比/超额一律不作判据**（老板明令取消）。SOTA 只收全过闸者，反馈按 near-miss 量化对比。
+  🔴 **归因必须回灌**（m02675）：`Trace.render_all()` 与 `render_last()` 都要渲染
+  `Attribution(逻辑漏洞/数据问题/过拟合迹象) / Experiment notes / Quant vs SOTA / Hypothesis verdict`
+  （条件渲染，legacy prompt 逐字不变）；只改一处 = 半条链 ⇒ `test_rd_scorecard_wiring.py` **W11** 会红。
   缺省面板 = `_panel_4h_liq20`（流动性闸门 `is_tradable AND qv_20d>20M`，逐日 49~193 只、19 数据列）；
   训练窗 T = 2023-01-01~2026-10-31（**取消验证段**，P 段 2022 只作压测；O 与 T 重叠、只作报告）。
   **旧九闸一字未删**，走 `--legacy-gates` 回退（老 run 逐位可比）；`--long-factor`（做法 B）只在该模式下合法。

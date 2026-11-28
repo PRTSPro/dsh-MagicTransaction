@@ -2,12 +2,12 @@
 r"""评分卡（点3 新口径）回归 —— 2026-11-28。
 
 被钉的是老板 m00374/m00415 的口径本身，**不是**某个因子的成绩：
-  S1 常量锁定（四闸 0.03/0.20/1.0/6 · 权重 0.35/0.25/0.25/0.15 · 模板 long/short/ls · 缺省 ls）
+  S1 常量锁定（三闸 0.03/0.20/0（年化）· 权重 0.35/0.25/0.25/0.15 · 模板 long/short/ls · 缺省 ls）
   S2 方向由训练段 RankIC 符号定（正/负各一次；多空两腿互为反向）
-  S3 四闸是**严格大于**、缺值判不过、退化判不过
+  S3 三闸是**严格大于**、缺值判不过、退化判不过（半衰期与夏普已不判闸）
   S4 评分：满分区 clip 到 3、缺项 None（不编 0）、权重和 = 1
   S5 **无前视**：窗口外的数据全部置乱 ⇒ 窗口内评分卡逐位不变
-  S6 near-miss 排序 / SOTA 只收四闸全过 / 换皮不进
+  S6 near-miss 排序 / SOTA 只收三闸全过 / 换皮不进
   S7 三模板真跑：verdict 齐、每侧只数 = 10%（ls 每腿 5%）动态规则
   S8 半衰期算不出来 ⇒ 退回 12 根并记 hl_fallback
   S9 反馈四段齐 + 换手引导两态
@@ -68,8 +68,10 @@ def main() -> int:
     # ---- S1 常量锁定 ------------------------------------------------------
     ck("S1 模板集/缺省 = long,short,ls / ls",
        SC.TEMPLATES == ("long", "short", "ls") and SC.DEFAULT_TEMPLATE == "ls")
-    ck("S1b 四闸 = 0.03 / 0.20 / 1.0 / 6",
-       (SC.GATE_RANK_IC, SC.GATE_ICIR, SC.GATE_SHARPE, SC.GATE_HL) == (0.03, 0.20, 1.0, 6))
+    ck("S1b 三闸 = 0.03 / 0.20 / 0（年化，净口径；夏普与半衰期已不判闸）",
+       (SC.GATE_RANK_IC, SC.GATE_ICIR, SC.GATE_ANN) == (0.03, 0.20, 0.0)
+       and SC.GATE_ANN_BASIS == "net"
+       and (SC.GATE_SHARPE, SC.GATE_HL) == (1.0, 6))
     ck("S1c 权重 = 0.35/0.25/0.25/0.15 且和为 1",
        SC.W_SCORE == {"rank_ic": 0.35, "icir": 0.25, "sharpe": 0.25, "ann": 0.15}
        and abs(sum(SC.W_SCORE.values()) - 1.0) < 1e-12)
@@ -86,21 +88,30 @@ def main() -> int:
     ck("S2c 正 IC 的多空：空头分 = −原因子（越大越该做空的那端）",
        lo2.equals(f) and sh2.equals(-f))
 
-    # ---- S3 四闸边界 ------------------------------------------------------
+    # ---- S3 三闸边界（m02675：IC / ICIR / 年化>0）-------------------------
     edge = {"l1": {"rank_ic_mean": 0.03, "rank_icir": 0.20, "degenerate": False},
-            "sim": {"sharpe": 1.0}, "half_life_bars": 6}
+            "sim": {"net_ann": 0.0}, "half_life_bars": 3}
     ck("S3 卡在阈值上不算过（严格大于）", not SC.gates_of(edge)["all"],
        f"n_fail={SC.gates_of(edge)['n_fail']}")
     over = {"l1": {"rank_ic_mean": 0.031, "rank_icir": 0.201, "degenerate": False},
-            "sim": {"sharpe": 1.001}, "half_life_bars": 7}
-    ck("S3b 刚过阈值 ⇒ 全过", SC.gates_of(over)["all"])
+            "sim": {"net_ann": 0.001}, "half_life_bars": 3}
+    ck("S3b 刚过阈值 ⇒ 全过（半衰期 3 根也不再判闸）", SC.gates_of(over)["all"])
     ck("S3c 负 IC 但绝对值够 ⇒ RankIC 闸算过（方向另管）",
        SC.gates_of(dict(over, l1={"rank_ic_mean": -0.05, "rank_icir": 0.3,
                                   "degenerate": False}))["rank_ic"])
     ck("S3d 缺值判不过（不是 0 分）", not SC.gates_of({"l1": {}, "sim": {}})["all"])
-    ck("S3e degenerate ⇒ 不过（就算四项都够）",
+    ck("S3e degenerate ⇒ 不过（就算三项都够）",
        not SC.gates_of(dict(over, l1={"rank_ic_mean": 0.09, "rank_icir": 0.9,
                                       "degenerate": True}))["all"])
+    # 年化闸读哪条口径：缺省 net（全口径）。同一行 net +5% / 判据 −20% ⇒ 按 net 应过。
+    ck("S3f 年化闸默认读全口径 +5%（判据口径 −20% 不影响）",
+       SC.gates_of({"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.3},
+                    "sim": {"net_ann": 0.05, "gate_ann": -0.20},
+                    "half_life_bars": 2})["all"])
+    ck("S3g 年化 −4% ⇒ 不过（该闸是真判据，不是摆设）",
+       not SC.gates_of({"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.3},
+                        "sim": {"net_ann": -0.04},
+                        "half_life_bars": 24})["ann"])
 
     # ---- S4 评分 ---------------------------------------------------------
     full = {"l1": {"rank_ic_mean": 0.09, "rank_icir": 0.60},
@@ -115,7 +126,7 @@ def main() -> int:
     ck("S4c 恰好卡门槛 ⇒ 评分 = 1.0（四项各 1×权重）",
        s2 is not None and abs(s2 - 1.0) < 1e-9, f"score={s2} parts={p2}")
     # 负夏普/负年化是"定向之后还在亏钱" ⇒ 必须 0 分（2026-11-28 首轮烟测抓到的真 bug：
-    # 原实现对四项一律 abs()，sharpe −0.88、四闸全不过的因子拿到 0.69 分）。
+    # 原实现对四项一律 abs()，sharpe −0.88、闸全不过的因子拿到 0.69 分）。
     neg = {"l1": {"rank_ic_mean": 0.0057, "rank_icir": 0.032},
            "sim": {"sharpe": -0.879, "net_ann": -0.30}}
     _sn, _pn = SC.score_of(neg)
@@ -167,14 +178,16 @@ def main() -> int:
 
     # ---- S6 near-miss / SOTA --------------------------------------------
     r_near1 = {"gates": {"n_fail": 1, "all": False}, "score": 1.0, "dup_of": None,
-               "gaps": [{"gate": "sharpe", "now": 0.8, "need": 1.0, "ok": False}]}
+               "gaps": [{"gate": "ann", "now": 0.03, "need": 0.0, "ok": False,
+                         "span": 0.1257}]}
     r_near2 = {"gates": {"n_fail": 1, "all": False}, "score": 0.5, "dup_of": None,
-               "gaps": [{"gate": "sharpe", "now": 0.2, "need": 1.0, "ok": False}]}
+               "gaps": [{"gate": "ann", "now": -0.30, "need": 0.0, "ok": False,
+                         "span": 0.1257}]}
     r_pass = {"gates": {"n_fail": 0, "all": True}, "score": 0.8, "dup_of": None,
-              "l1": {"rank_ic_mean": 0.04, "rank_icir": 0.3}, "sim": {"sharpe": 1.2}}
+              "l1": {"rank_ic_mean": 0.04, "rank_icir": 0.3}, "sim": {"net_ann": 0.04}}
     ck("S6 near-miss 取「未过条数少、缺口小」的那条",
        SC.pick_near_miss([r_near2, r_near1]) is r_near1)
-    ck("S6b SOTA 只从四闸全过里挑（near-miss 再高分也不进）",
+    ck("S6b SOTA 只从三闸全过里挑（near-miss 再高分也不进）",
        SC.pick_sota([dict(r_near1, score=9.0), r_pass]) is r_pass)
     ck("S6c 全过里取 score 最高",
        SC.pick_sota([dict(r_pass, score=1.5), r_pass])["score"] == 1.5)
@@ -229,19 +242,19 @@ def main() -> int:
 
     # ---- S10 负控：改常量 ⇒ 结论必须跟着变 ------------------------------
     weak = {"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.30, "degenerate": False},
-            "sim": {"sharpe": 0.30, "net_ann": 0.05}, "half_life_bars": 12}
+            "sim": {"net_ann": -0.05}, "half_life_bars": 12}
     base_g = SC.gates_of(weak)
-    old_sh, old_lf = SC.GATE_SHARPE, SC.LEG_FRAC["long"]
+    old_ann, old_lf = SC.GATE_ANN, SC.LEG_FRAC["long"]
     try:
-        SC.GATE_SHARPE = 0.20          # 夏普闸放到 0.20（弱样本 0.30 ⇒ 应当变过）
+        SC.GATE_ANN = -0.30            # 年化闸放到 −30%（弱样本 −5% ⇒ 应当变过）
         loose_g = SC.gates_of(weak)
         SC.LEG_FRAC["long"] = 0.5      # 每侧 50%
         wide = SC.evaluate(f, panel, template="long", **win)
     finally:
-        SC.GATE_SHARPE, SC.LEG_FRAC["long"] = old_sh, old_lf
-    ck("S10 夏普 0.30：闸 1.0 时不过、闸 0.20 时过（判据真读常量）",
-       base_g["sharpe"] is False and loose_g["sharpe"] is True,
-       f"{base_g['sharpe']} → {loose_g['sharpe']}")
+        SC.GATE_ANN, SC.LEG_FRAC["long"] = old_ann, old_lf
+    ck("S10 年化 −5%：闸 0 时不过、闸 −30% 时过（判据真读常量）",
+       base_g["ann"] is False and loose_g["ann"] is True,
+       f"{base_g['ann']} → {loose_g['ann']}")
     ck("S10b leg_frac 0.10 → 0.50 ⇒ 每侧只数 4 → 20（动态规则真生效）",
        wide["sim"].get("n_leg_med") == 20.0, f"{wide['sim'].get('n_leg_med')}")
 

@@ -372,7 +372,13 @@ def crypto_freq(spec: Any) -> str:
 # ⇒ 既有 run 的 bars 快照与 bars_sha 逐字节不变。
 #: 加密源**固定名派生列**（`funding_<N>d` 由正则另行匹配）
 CRYPTO_OPT_COLS = ("funding_last", "funding_n", "age_bars", "qv_pct",
-                    "n_trades", "taker_buy_ratio")
+                    "n_trades", "taker_buy_ratio",
+                    # 2026-11-28：研究工场 R7「费率大户共振」策略化缺的两条腿。
+                    # - `top_lsr_last` = 最近一笔 `metrics_5m.sum_toptrader_long_short_ratio`
+                    #   （大户账户多空比；asof `ts < cut`，**只向后看**）；
+                    # - `qv20` = 20 根滚动均成交额（**绝对值**，USD 计价），用于复刻
+                    #   研究层「`qv_20d > 20e6` 才进池」的绝对闸（`qv_pct` 只是名次）。
+                    "top_lsr_last", "qv20")
 #: 各周期一个 bar 的跨度（分钟）—— `cut = ts + 跨度`（派生资金费列）、
 #: `CONFIG.freq` 名、以及"哪个周期被放行"的**唯一正本**。
 #: 🔴 键集必须与 `CRYPTO_FREQS` 逐键相等（判据同下）；值与源侧 `_cryptosrc.INTERVAL_MS`
@@ -594,6 +600,7 @@ def crypto_opt_cols(spec: Any) -> list[str]:
 def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: str,
                      out: str, cols: list[str],
                      funding_src: str = "crypto.funding",
+                     lsr_src: str = "crypto.metrics_5m",
                      drop_zero_vol: bool = True) -> str:
     """构造**带派生列**的加密装配 SQL（`cols` 非空时用；空时走原 SQL，字节级不变）。
 
@@ -611,20 +618,25 @@ def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: s
     f_nd = next((int(_CRYPTO_FUND_RE.match(c).group(1)) for c in cols
                  if _CRYPTO_FUND_RE.match(c)), 0)
     need_fund = bool(f_nd) or "funding_last" in cols or "funding_n" in cols
-    need_qv = "qv_pct" in cols
+    need_qv = "qv_pct" in cols or "qv20" in cols
+    need_qv20 = "qv20" in cols
     need_age = "age_bars" in cols
     need_ntr = "n_trades" in cols
     need_tbr = "taker_buy_ratio" in cols
+    need_tl = "top_lsr_last" in cols
+    #: `cut` = 信息上界（bar 时刻 + 一个 bar 跨度）：资金费派生列与「最近一笔大户多空比」
+    #: 都靠它做 asof 上界 ⇒ 任一方需要就得在 `k` 里造出来。
+    need_cut = need_fund or need_tl
     # qv 预热：窗口要 20 根，故扫描区间在 t0 之前多要 19 根（按月 min 数换算，别按"天"）
     warm_min = (CRYPTO_QV_WINDOW - 1) * span
 
-    # ① k：原始列 +（资金费用的）cut / cut_lo；qv 预热把扫描区间前伸 19 根 bar
+    # ① k：原始列 +（资金费用/多空比用的）cut / cut_lo；qv 预热把扫描区间前伸 19 根 bar
     k_expr = ["symbol", "ts", "open", "high", "low", "close", "volume", "quote_volume"]
     if need_ntr:
         k_expr.append("trades")
     if need_tbr:
         k_expr.append("taker_buy_quote_volume")
-    if need_fund:
+    if need_cut:
         k_expr.append(f"ts + INTERVAL '{span} minutes' AS cut")
         if f_nd:
             k_expr.append(f"ts + INTERVAL '{span} minutes' - INTERVAL '{f_nd} days' AS cut_lo")
@@ -686,6 +698,17 @@ def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: s
         ctes.append(f"""fm AS (
           SELECT symbol, min(funding_time) AS t_first
           FROM {funding_src} WHERE symbol IN ({sym_lit}) GROUP BY 1
+        )""")
+
+    if need_tl:
+        # 大户账户多空比（5m 采样）——asof 上界同 `cut`（≤ bar 收盘），**无正向 shift**。
+        # 取「最近一条已知值」（与 `funding_last` 同一语义）：某根 bar 里没有采样时，
+        # 沿用上一笔已知读数，而不是造出 NULL（NULL 会被下游当成"数据缺失"整列丢点）。
+        ctes.append(f"""lsr AS (
+          SELECT symbol, ts, sum_toptrader_long_short_ratio AS v
+          FROM {lsr_src}
+          WHERE symbol IN ({sym_lit})
+            AND ts < TIMESTAMP {_q(t1)} + INTERVAL '{span} minutes'
         )""")
 
     if need_age:
@@ -753,6 +776,12 @@ def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: s
     if need_qv:
         sel.append("CASE WHEN o2.qv20 IS NULL THEN NULL "
                    "ELSE o2.qv_rk::DOUBLE / o2.qv_nk END AS qv_pct")
+    if need_tl:
+        sel.append("lt.v AS top_lsr_last")
+        joins.append("ASOF LEFT JOIN lsr lt ON o2.symbol = lt.symbol AND o2.cut > lt.ts")
+    if need_qv20:
+        # 绝对口径的流动性（20 根均成交额）；`qv_pct` 是同一 `qv20` 的名次版本
+        sel.append("o2.qv20 AS qv20")
     if need_ntr:
         # 成交笔数：源是 BIGINT，这里**保持 BIGINT**（不要 cast 成 DOUBLE —— 笔数是计数，
         # 转浮点后在下游做 median/分位时会因 ulp 抖动，判据点对拍会飘）

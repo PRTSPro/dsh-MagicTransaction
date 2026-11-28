@@ -5,7 +5,7 @@
 所以这里钉住三件事：
 1. `eval_core` 同时给全口径（`net_ann`/`sharpe`）与判据口径（`gate_ann`/`gate_sharpe`），
    后者**剔除收到的资金费**、**保留付出的资金费**；
-2. `scorecard` 的四闸与评分都读判据口径（不许「闸按 A 判、分按 B 给」）；
+2. `scorecard` 的年化闸与评分按 `GATE_ANN_BASIS` 取口径（不许「闸按 A 判、分按 B 给」）；
 3. 半衰期算不出 ⇒ 按 `HL_FALLBACK`(12) 判过，但必须记 `hl_fallback=True`（能看出是兜底）。
 
 跑法：`E:\\A-data\\.venv\\Scripts\\python.exe apps\\research_lab\\tests\\test_gate_funding.py`
@@ -109,46 +109,51 @@ def main() -> int:
        abs(float(s_pay["gate_funding_credit_ann"])) < 1e-12,
        f'credit={s_pay["gate_funding_credit_ann"]}')
 
-    # ④ 四闸读判据口径：全口径漂亮、判据口径很差 ⇒ 不许过
+    # ④ 年化闸读哪条口径（m02675 换成「年化>0」之后的**唯一**支撑闸）：
+    #    缺省 net（全口径）—— 这条路线挣的就是资金费，用判据口径会把主收益剔掉。
     base = {"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.30, "degenerate": False},
             "half_life_bars": 12}
-    good_net = {**base, "sim": {"sharpe": 3.0, "net_ann": 0.80, "gate_sharpe": 0.40, "gate_ann": 0.02}}
-    ck("G4 判据口径夏普 0.40 < 1 ⇒ 闸不过（哪怕全口径 3.0）",
-       not SC.gates_of(good_net)["sharpe"], f'{SC.gates_of(good_net)}')
-    good_gate = {**base, "sim": {"sharpe": 0.30, "net_ann": 0.01, "gate_sharpe": 1.60, "gate_ann": 0.30}}
-    ck("G4b 判据口径夏普 1.60 ⇒ 闸过（全口径差不算数）",
-       SC.gates_of(good_gate)["sharpe"], f'{SC.gates_of(good_gate)}')
-
-    # ⑤ 评分同口径：判据夏普 0.4 的分必须低于 1.6 的分
-    sc_bad, _ = SC.score_of(good_net)
-    sc_good, _ = SC.score_of(good_gate)
-    ck("G5 评分读判据口径（0.4 那张卡的分 < 1.6 那张）", sc_bad < sc_good, f'{sc_bad} < {sc_good}')
-    ck("G5b 判据口径夏普 0.4 ⇒ 夏普分项 = 权重×clip(0.4/1.0)（不给满分、也不为负）",
-       abs(SC.score_of(good_net)[1]["sharpe"] - 0.25 * 0.4) < 1e-9, f'{SC.score_of(good_net)[1]}')
-
-    # ⑥ 半衰期兜底：None ⇒ 按 12 根判过 + 记 flag；3 根 ⇒ 真不过
-    g_none = SC.gates_of({"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.30, "degenerate": False},
-                          "sim": {"gate_sharpe": 1.5}, "half_life_bars": None})
-    ck("G6 半衰期 None ⇒ 闸过 + hl_fallback=True",
-       g_none["half_life"] and g_none["hl_fallback"], f'{g_none}')
-    g_short = SC.gates_of({"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.30, "degenerate": False},
-                           "sim": {"gate_sharpe": 1.5}, "half_life_bars": 3})
-    ck("G6b 半衰期 3 根 ⇒ 闸不过 + hl_fallback=False",
-       (not g_short["half_life"]) and (not g_short["hl_fallback"]), f'{g_short}')
-    # G6c 回滚口：HL_MISSING_PASS=False ⇒ 回到「算不出就判不过」
-    old_flag = SC.HL_MISSING_PASS
-    SC.HL_MISSING_PASS = False
+    carry_row = {**base, "sim": {"net_ann": 0.05, "gate_ann": -0.20,
+                                 "gate_sharpe": -0.5, "sharpe": 0.4}}
+    ck("G4 缺省 net 口径：全口径 +5% ⇒ 年化闸过（哪怕判据口径 −20%）",
+       SC.gates_of(carry_row)["ann"], f'{SC.gates_of(carry_row)}')
+    old_basis = SC.GATE_ANN_BASIS
     try:
-        g_off = SC.gates_of({"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.30, "degenerate": False},
-                             "sim": {"gate_sharpe": 1.5}, "half_life_bars": None})
+        SC.GATE_ANN_BASIS = "gate"
+        g_roll = SC.gates_of(carry_row)
     finally:
-        SC.HL_MISSING_PASS = old_flag
-    ck("G6c 回滚口 HL_MISSING_PASS=False ⇒ 半衰期缺失判不过", not g_off["half_life"], f'{g_off}')
+        SC.GATE_ANN_BASIS = old_basis
+    ck("G4b 回滚口 GATE_ANN_BASIS='gate' ⇒ 同一行年化闸不过（口径真的可切）",
+       (g_roll["ann"] is False) and (g_roll["ann_basis"] == "gate"), f'{g_roll}')
+    ck("G4c 年化 −3% ⇒ 净口径下也不过（该闸真判，不是摆设）",
+       not SC.gates_of({**base, "sim": {"net_ann": -0.03}})["ann"])
 
-    # ⑦ 负控：把判据口径还原成全口径 ⇒ G4/G5 必须红
-    as_net = {**base, "sim": {"sharpe": 3.0, "net_ann": 0.80}}
-    ck("G7 负控：缺 gate_* 键时退回全口径（历史 run 仍可读，不抛错）",
-       SC.gates_of(as_net)["sharpe"] is True, f'{SC.gates_of(as_net)}')
+    # ⑤ 评分同口径：年化分项按 GATE_ANN_BASIS 取（缺省 net）
+    sc_lo = SC.score_of({**base, "sim": {"net_ann": 0.0, "gate_sharpe": 0.5}})[1]
+    sc_hi = SC.score_of({**base, "sim": {"net_ann": 0.1257, "gate_sharpe": 0.5}})[1]
+    ck("G5 年化 0 ⇒ 分项 0；年化 = 参考线 ⇒ 分项 = 权重（读的是 net 口径）",
+       abs(sc_lo["ann"]) < 1e-12 and abs(sc_hi["ann"] - 0.15) < 1e-9,
+       f'{sc_lo} / {sc_hi}')
+    ck("G5b 年化为负 ⇒ 年化分项 0（不靠 abs 翻正）",
+       SC.score_of({**base, "sim": {"net_ann": -0.40, "gate_sharpe": 0.5}})[1]["ann"] == 0.0)
+
+    # ⑥ 半衰期**不再判闸**（m02675）：None 与 3 根都不影响结论，flag 只作信息
+    g_none = SC.gates_of({"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.30, "degenerate": False},
+                          "sim": {"net_ann": 0.05}, "half_life_bars": None})
+    ck("G6 半衰期 None ⇒ 三闸全过 + hl_fallback=True（仅信息）",
+       g_none["all"] and g_none["hl_fallback"], f'{g_none}')
+    g_short = SC.gates_of({"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.30, "degenerate": False},
+                           "sim": {"net_ann": 0.05}, "half_life_bars": 2})
+    ck("G6b 半衰期 2 根 ⇒ 仍全过（该闸已取消）+ hl_fallback=False",
+       g_short["all"] and (not g_short["hl_fallback"]), f'{g_short}')
+    ck("G6c 闸的键集合 = rank_ic/icir/ann（夏普与半衰期已不在判据里）",
+       all(k in g_short for k in ("rank_ic", "icir", "ann"))
+       and ("half_life" not in g_short) and ("sharpe" not in g_short), f'{sorted(g_short)}')
+
+    # ⑦ 缺 gate_* 键时退回全口径（历史 run 仍可读、不抛错）
+    as_net = {**base, "sim": {"net_ann": 0.05}}
+    ck("G7 缺 gate_* 键 ⇒ 用 net_ann 判，不抛错",
+       SC.gates_of(as_net)["ann"] is True, f'{SC.gates_of(as_net)}')
 
     print(f"\n结论：PASS={N - len(FAILS)} FAIL={len(FAILS)}" + (f"  红={FAILS}" if FAILS else ""))
     return 1 if FAILS else 0

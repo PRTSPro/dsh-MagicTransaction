@@ -5,10 +5,11 @@ r"""研究工场 · 因子评分卡（点3 新口径，2026-11-28 老板 m00374 
 
 旧口径（11-27 `narrow_loop` 九闸：净年化>0 / 超额>0 / 换手 / 单年占比 / 覆盖 / 盈亏比 /
 胜率 / 头腰差 …）是「策略层」指标拼起来的，结果是 **30 条因子 0 条过闸、SOTA 恒 None、
-演进停摆**。老板 m00374 把口径换成 **因子层四闸**（RankIC / ICIR / 夏普 / 半衰期），
+演进停摆**。老板 m00374 先把口径换成因子层四闸（RankIC / ICIR / 夏普 / 半衰期），
+2026-11-28 m02675 **再换成三闸**（RankIC / ICIR / 年化>0），理由见下。
 并要求「每个因子跑三种模板」+「10% 动态持仓」+「四项加权评分」。
 
-## 四闸（老板 m00374，m00415 定为逐 bar）
+## 三闸（老板 m02675；ICIR 逐 bar 由 m00415 定）
 
 | 闸 | 阈值 | 取数 |
 |:--|:--|:--|
@@ -17,7 +18,7 @@ r"""研究工场 · 因子评分卡（点3 新口径，2026-11-28 老板 m00374 
 | 夏普 | **> 1.0** | 模板回测 `sim['sharpe']`（训练段、扣 10bp/边、含资金费） |
 | 半衰期 | **> 6 根** | `half_life_bars`（4h ⇒ 至少约 1 天） |
 
-**四闸全过才算 pass**；只有 pass（且非换皮、非退化）才可能进 SOTA。
+**三闸全过才算 pass**；只有 pass（且非换皮、非退化）才可能进 SOTA。
 
 ## 三模板（开跑前定，缺省 `ls`）
 
@@ -83,9 +84,21 @@ BIG = 10 ** 6                 # 「不设上限」的占位：真实只数由 le
 TRAIN_START = "2023-01-01"
 TRAIN_END = "2026-10-31"
 
-# —— 四闸（老板 m00374；ICIR 逐 bar 由 m00415 定）——
+# —— 三闸（老板 m02675：去掉夏普闸与半衰期闸，换成年化>0）——
 GATE_RANK_IC = 0.03
 GATE_ICIR = 0.20
+GATE_ANN = 0.0
+
+#: 年化闸用哪条口径（**必须显式记在卡里**，否则又是「按 A 判、读数按 B」）：
+#:   "net"  = 全口径净年化（价格 − 成本 − 资金费，收与支都算）。
+#:   "gate" = 扣资金费口径（m02308 基座：资金费只当成本、不记收入）。
+#: 2026-11-28 老板 m02675 把方向换成「做空高费率 / 做多低或负费率（收租）」——
+#: 这条路线挣的就是资金费，若闸用 "gate" 会把主收益剔掉 ⇒ 结构上永远过不了。
+#: ⇒ 缺省 "net"；改回 "gate" 即回滚到 m02308 的口径（一行常量，登记见
+#:   `.agents\docs\history\域演进与审查记录.md` 2026-11-28 第二条）。
+GATE_ANN_BASIS = "net"
+
+# 以下两条**不再是闸**，只作报告与评分参考线（REF 用；卡里仍列出来做对照）。
 GATE_SHARPE = 1.0
 GATE_HL = 6
 
@@ -115,11 +128,19 @@ def _f(x) -> float | None:
     return v if math.isfinite(v) else None
 
 
+def _ann_of(sim: dict) -> float | None:
+    """按 `GATE_ANN_BASIS` 取年化（缺值退回另一条口径，**不编 0**）。"""
+    first, second = (("gate_ann", "net_ann") if GATE_ANN_BASIS == "gate"
+                     else ("net_ann", "gate_ann"))
+    v = _f(sim.get(first))
+    return v if v is not None else _f(sim.get(second))
+
+
 def ic_sign(factor: pd.Series, panel: pd.DataFrame, start: str, end: str) -> float:
     """训练段 RankIC 符号（+1 / −1）。**唯一口径**：复用 `eval_core._rank_ic_mean`。
 
     老板 m00374：「模板定了多空，方向就是按 IC 符号来定」。算不出来（样本不足 / 无截面
-    信息 / IC 恰为 0）时返回 +1.0 —— 那时四闸几乎必败（`rank_ic=0` 不过 0.03），
+    信息 / IC 恰为 0）时返回 +1.0 —— 那时三闸几乎必败（`rank_ic=0` 不过 0.03），
     不会因此误进 SOTA；`evaluate()` 另置 `sign_undefined=True` 让报告能看出来。
     """
     v = _f(EC._rank_ic_mean(factor, panel, start, end))
@@ -161,7 +182,7 @@ def evaluate(factor: pd.Series, panel: pd.DataFrame, *, template: str = DEFAULT_
              taker_rate: float | None = None, slippage: float | None = None,
              tradable: pd.DataFrame | None = None,
              rebalance_bars: int | None = None) -> dict:
-    """一个因子 × 一个模板的完整评分（L1 指标 + 模板回测 + 四闸 + 评分）。
+    """一个因子 × 一个模板的完整评分（L1 指标 + 模板回测 + 三闸 + 评分）。
 
     `rebalance_bars` 缺省 = 该因子半衰期（`None` ⇒ `HL_FALLBACK`）；显式传入则覆盖
     （便于「同因子不同换仓节奏」的敏感性实验，但**不能**传 0/负数 —— `eval_core` 会拒）。
@@ -204,7 +225,7 @@ def evaluate(factor: pd.Series, panel: pd.DataFrame, *, template: str = DEFAULT_
         kw["slippage"] = float(slippage)
     sim = EC.simulate_strategy(long_score, panel, **kw)
     out["sim"] = sim
-    # ④ 四闸 + 评分
+    # ④ 三闸 + 评分
     g = gates_of(out)
     out["gates"] = g
     out["score"], out["score_parts"] = score_of(out)
@@ -214,32 +235,29 @@ def evaluate(factor: pd.Series, panel: pd.DataFrame, *, template: str = DEFAULT_
 
 
 def gates_of(r: dict) -> dict:
-    """四闸判定（缺值一律算不过，且给 `None` 让报告能看出"没算出"而不是"0 分"）。
+    """三闸判定（缺值一律算不过，且给 `None` 让报告能看出"没算出"而不是"0 分"）。
 
-    判据口径（2026-11-28 老板令，两条）：
-    - **夏普扣资金费**：用 `sim["gate_sharpe"]`（资金费只当成本、不当收益），不是全口径 `sharpe`；
-      全口径读数仍在报告里单列，免得「靠 carry 撑起来的曲线」过闸。
-    - **半衰期算不出 ⇒ 按 `HL_FALLBACK`(12) 根兜底判**（老板明确授权），并记 `hl_fallback=True`；
-      换仓节奏也走 12 根，所以「判的节奏」与「跑的节奏」一致。
+    判据口径（2026-11-28 老板 m02675，**取代** m00374 的四闸）：
+    - `RankIC > 0.03`、`ICIR(逐bar) > 0.2`（口径不变：取绝对值，方向由 IC 符号自动定）；
+    - **`年化 > 0`**（去掉原「夏普>1」与「半衰期>6」两闸）；
+      年化用哪条口径由 `GATE_ANN_BASIS` 决定，并写进 `gates["ann_basis"]`：
+      `"net"` = 全口径净年化、`"gate"` = 扣资金费（m02308 基座）。
     """
     l1 = r.get("l1") or {}
     sim = r.get("sim") or {}
     ic = _f(l1.get("rank_ic_mean"))
     icir = _f(l1.get("rank_icir"))
-    sh = _f(sim.get("gate_sharpe"))
-    if sh is None:
-        sh = _f(sim.get("sharpe"))
     hl = _f(r.get("half_life_bars"))
-    hl_eff = hl if hl is not None else float(HL_FALLBACK)
+    ann = _ann_of(sim)
     g = {
         "rank_ic": (abs(ic) > GATE_RANK_IC) if ic is not None else False,
         "icir": (abs(icir) > GATE_ICIR) if icir is not None else False,
-        "sharpe": (sh > GATE_SHARPE) if sh is not None else False,
-        "half_life": (bool(hl_eff > GATE_HL) if (hl is not None or HL_MISSING_PASS) else False),
-        "hl_fallback": hl is None,
+        "ann": (ann > GATE_ANN) if ann is not None else False,
+        "ann_basis": GATE_ANN_BASIS,
+        "hl_fallback": hl is None,      # 仅信息：半衰期不再判闸
         "degenerate": bool(l1.get("degenerate")),
     }
-    g["n_fail"] = sum(1 for k in ("rank_ic", "icir", "sharpe", "half_life") if not g[k])
+    g["n_fail"] = sum(1 for k in ("rank_ic", "icir", "ann") if not g[k])
     g["all"] = g["n_fail"] == 0 and not g["degenerate"]
     return g
 
@@ -252,16 +270,14 @@ def score_of(r: dict) -> tuple[float | None, dict]:
     """四项加权评分；任一项缺值 ⇒ `(None, {...None})`（**不编 0**）。
 
     夏普/年化取**判据口径**（`gate_sharpe`/`gate_ann` = 扣资金费、不记资金费收入），
-    与四闸同一套数 —— 否则会出现「闸按 A 判、分按 B 给」。
+    与「年化闸」同一套数 —— 否则会出现「闸按 A 判、分按 B 给」。
     """
     l1 = r.get("l1") or {}
     sim = r.get("sim") or {}
     sh = _f(sim.get("gate_sharpe"))
     if sh is None:
         sh = _f(sim.get("sharpe"))
-    an = _f(sim.get("gate_ann"))
-    if an is None:
-        an = _f(sim.get("net_ann"))
+    an = _ann_of(sim)
     vals = {
         "rank_ic": _f(l1.get("rank_ic_mean")),
         "icir": _f(l1.get("rank_icir")),
@@ -284,34 +300,25 @@ def score_of(r: dict) -> tuple[float | None, dict]:
 
 
 def _gaps(r: dict) -> list[dict]:
-    """四闸的**量化缺口**（反馈第 2 段要用它，而不是让 LLM 自己猜）。"""
+    """三闸的**量化缺口**（反馈第 2 段要用它，而不是让 LLM 自己猜）。"""
     l1 = r.get("l1") or {}
     sim = r.get("sim") or {}
-    sh = _f(sim.get("gate_sharpe"))
-    if sh is None:
-        sh = _f(sim.get("sharpe"))
-    hl = _f(r.get("half_life_bars"))
-    hl_eff = hl if hl is not None else float(HL_FALLBACK)
     now = {
         "rank_ic": _f(l1.get("rank_ic_mean")),
         "icir": _f(l1.get("rank_icir")),
-        "sharpe": sh,
-        "half_life": hl_eff,
+        "ann": _ann_of(sim),
     }
-    need = {"rank_ic": GATE_RANK_IC, "icir": GATE_ICIR,
-            "sharpe": GATE_SHARPE, "half_life": GATE_HL}
+    need = {"rank_ic": GATE_RANK_IC, "icir": GATE_ICIR, "ann": GATE_ANN}
     out = []
-    for k in ("rank_ic", "icir", "sharpe", "half_life"):
+    for k in ("rank_ic", "icir", "ann"):
         cur = now[k]
-        ok = (abs(cur) > need[k]) if (cur is not None and k != "sharpe") else \
-            (cur is not None and cur > need[k]) if k == "sharpe" else False
-        if k == "half_life":
-            ok = cur is not None and cur > need[k]
+        ok = (abs(cur) > need[k]) if cur is not None else False
         item = {"gate": k, "now": cur, "need": need[k], "ok": ok}
-        if k == "half_life" and hl is None:
-            item["fallback"] = True
-        if cur is not None and cur != 0:
-            item["ratio"] = round(abs(need[k] / cur), 4) if k != "half_life" else None
+        if k == "ann":
+            # 年化闸的门槛是 0 ⇒ 用评分参考线做归一化尺度，否则缺口大小没有量纲
+            item["span"] = REF["ann"]
+        if cur is not None and cur != 0 and k != "ann":
+            item["ratio"] = round(abs(need[k] / cur), 4)
         out.append(item)
     return out
 
@@ -325,17 +332,19 @@ def near_miss_key(r: dict) -> tuple:
         if it.get("ok"):
             continue
         cur, need = it.get("now"), it.get("need")
-        if it["gate"] == "half_life":
-            short += 1.0 if cur is None else max(0.0, (need - abs(cur)) / need)
+        if it["gate"] == "ann":
+            # 年化闸门槛是 0 ⇒ 用评分参考线归一化；负得越深缺得越多
+            span = float(it.get("span") or REF["ann"])
+            short += 1.0 if cur is None else max(0.0, 1.0 - (cur / span))
         elif cur is None:
             short += 1.0
         else:
             short += max(0.0, 1.0 - abs(cur) / need)
-    return (int(g.get("n_fail", 4)), round(short, 6))
+    return (int(g.get("n_fail", 3)), round(short, 6))
 
 
 def pick_sota(rows: list[dict]) -> dict | None:
-    """SOTA = 四闸全过 + 非换皮 + 非退化的因子里 score 最高者（老板 m00374「只把经过标准的进库」）。
+    """SOTA = 三闸全过 + 非换皮 + 非退化的因子里 score 最高者（老板 m00374「只把经过标准的进库」）。
 
     行里没有 `gates` 时按 `gates_of(row)` 现算（调用方不必先跑一遍 gates）。
     """
@@ -389,12 +398,15 @@ def feedback_contract(row: dict, sota: dict | None = None,
         f"｜调仓 {row.get('rebalance_bars')} 根（半衰期 {row.get('half_life_bars')}"
         f"{'，退回缺省' if row.get('hl_fallback') else ''}）",
         f"- RankIC {_fmt(l1.get('rank_ic_mean'))}（闸 {GATE_RANK_IC}）｜逐 bar ICIR "
-        f"{_fmt(l1.get('rank_icir'))}（闸 {GATE_ICIR}）｜夏普 {_fmt(sim.get('sharpe'))}"
-        f"（闸 {GATE_SHARPE}）｜半衰期 {row.get('half_life_bars')}（闸 > {GATE_HL} 根）",
+        f"{_fmt(l1.get('rank_icir'))}（闸 {GATE_ICIR}）｜年化 {_fmt(_ann_of(sim), pct=True)}"
+        f"（闸 > {GATE_ANN}，口径 {GATE_ANN_BASIS}）",
+        f"- 参考线（**不判闸**）：夏普 {_fmt(sim.get('sharpe'))}｜半衰期 {row.get('half_life_bars')}"
+        f"｜判据夏普(扣资金费) {_fmt(sim.get('gate_sharpe'))}"
+        f"｜判据年化 {_fmt(sim.get('gate_ann'), pct=True)}",
         f"- 净年化 {_fmt(sim.get('net_ann'), pct=True)}｜毛年化 {_fmt(sim.get('gross_ann'), pct=True)}"
         f"｜成本腿 {_fmt(sim.get('cost_leg_ann'), pct=True)}｜换手 {_fmt(sim.get('turnover_per_day'))} 次/天"
         f"｜每侧中位 {_fmt(sim.get('n_leg_med'))} 只",
-        f"- 四闸：{'全过 ✅' if g.get('all') else f"未过 {g.get('n_fail')} 条 ❌"}"
+        f"- 三闸：{'全过 ✅' if g.get('all') else f"未过 {g.get('n_fail')} 条 ❌"}"
         f"｜评分 {_fmt(row.get('score'))}（分项 {row.get('score_parts')}）",
     ]
     gaps = [it for it in (row.get("gaps") or []) if not it.get("ok")]
@@ -417,7 +429,7 @@ def feedback_contract(row: dict, sota: dict | None = None,
         lines.append(hint)
     lines += [
         "## 反馈输出格式（四段，缺一段即视为不合格）",
-        "1. **Decision**：保留 / 放弃 + 是否建议进 SOTA（只能依据上面的四闸结论，不许自定义标准）。",
+        "1. **Decision**：保留 / 放弃 + 是否建议进 SOTA（只能依据上面的三闸结论，不许自定义标准）。",
         "2. **Reason（归因，必须三选一并给定量缺口）**：逻辑漏洞（因子经济学讲不通）/ 数据问题"
         "（覆盖、口径、幸存者偏差）/ 过拟合迹象（dev 好 OOS 差、参数敏感、单年集中）。"
         "写 1~2 条实验笔记，指名是哪一档，**引用上一行的数字**。",
@@ -468,8 +480,12 @@ def _self_test() -> int:
         fails.append(f"模板集/d 缺省不符：{TEMPLATES} / {DEFAULT_TEMPLATE}")
     if LEG_FRAC != {"long": 0.10, "short": 0.10, "ls": 0.05}:
         fails.append(f"leg_frac 不符：{LEG_FRAC}")
-    if (GATE_RANK_IC, GATE_ICIR, GATE_SHARPE, GATE_HL) != (0.03, 0.20, 1.0, 6):
-        fails.append("四闸阈值被改")
+    if (GATE_RANK_IC, GATE_ICIR, GATE_ANN) != (0.03, 0.20, 0.0):
+        fails.append("三闸阈值被改")
+    if GATE_ANN_BASIS not in ("net", "gate"):
+        fails.append(f"年化闸口径非法：{GATE_ANN_BASIS}")
+    if (GATE_SHARPE, GATE_HL) != (1.0, 6):
+        fails.append("参考线（夏普/半衰期）被改")
     if abs(sum(W_SCORE.values()) - 1.0) > 1e-12:
         fails.append(f"评分权重和 != 1：{sum(W_SCORE.values())}")
 
@@ -488,29 +504,29 @@ def _self_test() -> int:
     if s_sh is None or tn3 != 0 or bn3 != BIG:
         fails.append("纯空模板应只有空头腿")
 
-    # ② 四闸判定：造一份「全过」与「全不过」
+    # ② 三闸判定：造一份「全过」与「全不过」
     fake_pass = {"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.35, "degenerate": False},
-                 "sim": {"sharpe": 1.8}, "half_life_bars": 12}
+                 "sim": {"net_ann": 0.08, "gate_sharpe": 1.8}, "half_life_bars": 12}
     g = gates_of(fake_pass)
     if not g["all"] or g["n_fail"] != 0:
         fails.append(f"全过样本应 all=True：{g}")
     fake_fail = {"l1": {"rank_ic_mean": 0.01, "rank_icir": 0.1, "degenerate": False},
-                 "sim": {"sharpe": 0.2}, "half_life_bars": 3}
+                 "sim": {"net_ann": -0.2}, "half_life_bars": 3}
     g2 = gates_of(fake_fail)
-    if g2["all"] or g2["n_fail"] != 4:
-        fails.append(f"全不过样本应 n_fail=4：{g2}")
-    # 2026-11-28 老板令：半衰期算不出 ⇒ 按 HL_FALLBACK(12) 兜底判（12>6 ⇒ 该闸算过，并记 hl_fallback）
+    if g2["all"] or g2["n_fail"] != 3:
+        fails.append(f"全不过样本应 n_fail=3：{g2}")
+    # 2026-11-28 老板 m02675：半衰期**不再判闸** ⇒ 算不出只记 flag，不影响结论
     g3 = gates_of({"l1": {}, "sim": {}, "half_life_bars": None})
-    if g3["all"] or g3["n_fail"] != 3 or not g3["hl_fallback"] or not g3["half_life"]:
-        fails.append(f"缺值样本：IC/ICIR/夏普必须判不过(3)，半衰期按 12 根兜底判过并记 flag：{g3}")
-    # 缺值（IC/ICIR/夏普都没有）不许被当成 0 分通过 —— 只允许半衰期兜底这一条例外
+    if g3["all"] or g3["n_fail"] != 3 or not g3["hl_fallback"] or "half_life" in g3:
+        fails.append(f"缺值样本：三闸全判不过(3)、hl_fallback 标位、且不再有 half_life 闸：{g3}")
+    # 缺值不许被当成 0 分通过
     if gates_of({"l1": {}, "sim": {}, "half_life_bars": None})["all"]:
-        fails.append("缺值样本不能全过（半衰期兜底不等于其他三项兜底）")
+        fails.append("缺值样本不能全过")
     # 阈值是**严格大于**：正好等于阈值算不过
     edge = {"l1": {"rank_ic_mean": 0.03, "rank_icir": 0.20, "degenerate": False},
-            "sim": {"sharpe": 1.0}, "half_life_bars": 6}
+            "sim": {"net_ann": 0.0}, "half_life_bars": 6}
     if gates_of(edge)["all"]:
-        fails.append("四闸是严格大于，等值必须判不过（防「卡在阈值上就算过」）")
+        fails.append("三闸是严格大于，等值必须判不过（防「卡在阈值上就算过」）")
 
     # ③ 评分：满分区 = 3×权重之和 = 3（clip 上限），缺项 = None
     full = {"l1": {"rank_ic_mean": 0.09, "rank_icir": 0.60},
@@ -523,16 +539,16 @@ def _self_test() -> int:
 
     # ④ near-miss 排序：差 1 条 < 差 2 条；同条数比缺口和
     r1 = {"gates": {"n_fail": 1}, "score": 1.0,
-          "gaps": [{"gate": "sharpe", "now": 0.8, "need": 1.0, "ok": False}]}
+          "gaps": [{"gate": "ann", "now": 0.02, "need": 0.0, "ok": False, "span": 0.1257}]}
     r2 = {"gates": {"n_fail": 2}, "score": 1.2,
-          "gaps": [{"gate": "sharpe", "now": 0.2, "need": 1.0, "ok": False},
+          "gaps": [{"gate": "ann", "now": -0.5, "need": 0.0, "ok": False, "span": 0.1257},
                    {"gate": "icir", "now": 0.05, "need": 0.2, "ok": False}]}
     r3 = {"gates": {"n_fail": 1}, "score": 0.5,
           "gaps": [{"gate": "icir", "now": 0.02, "need": 0.2, "ok": False}]}
     if near_miss_key(r1) >= near_miss_key(r2) or not (near_miss_key(r1) < near_miss_key(r3)):
         fails.append(f"near-miss 排序错：{near_miss_key(r1)} {near_miss_key(r2)} {near_miss_key(r3)}")
 
-    # ⑤ SOTA：只收四闸全过；有则取 score 最高
+    # ⑤ SOTA：只收三闸全过；有则取 score 最高
     rows = [dict(fake_pass, score=1.0, dup_of=None), dict(fake_fail, score=9.0, dup_of=None)]
     s = pick_sota(rows)
     if not s or s["score"] != 1.0:
@@ -571,7 +587,8 @@ def _self_test() -> int:
             print(f"[FAIL] {m}")
         print(f"结论：FAIL={len(fails)}")
         return 1
-    print("结论：PASS（四闸=0.03/0.20/1.0/6 · 权重 0.35/0.25/0.25/0.15 · 模板 long/short/ls）")
+    print("结论：PASS（三闸=RankIC 0.03 / ICIR 0.20 / 年化>0（口径 net） · "
+          "权重 0.35/0.25/0.25/0.15 · 模板 long/short/ls）")
     return 0
 
 
