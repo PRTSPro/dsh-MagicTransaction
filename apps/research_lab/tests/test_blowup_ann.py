@@ -260,7 +260,10 @@ def main() -> int:
        f"blowup={empty_sim.get('blowup')} bar={empty_sim.get('blowup_bar')}")
 
     # ------------------------------------------------------------------ B6 历史可读
-    hist = Path(r"E:\A-data\工作区\挖掘系统优化_20261128\runs_daily_ls20\rounds.jsonl")
+    # 路径单一来源：`scripts/v2/路径.py:ROOT`（跨盘一致性 D1 不许在消费点写死盘符）
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts" / "v2"))
+    from 路径 import ROOT                            # noqa: E402
+    hist = ROOT / "工作区" / "挖掘系统优化_20261128" / "runs_daily_ls20" / "rounds.jsonl"
     if not hist.exists():
         ck("B6 旧 rounds.jsonl 含 NaN 的行仍可 json.loads", False, f"缺文件 {hist}")
     else:
