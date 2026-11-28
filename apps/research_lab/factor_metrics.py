@@ -230,10 +230,11 @@ def l1_metrics(factor, panel: pd.DataFrame, *, start: str, end: str, horizon: in
     `_bucket_specs`；`bottom` = 分数最低的 `K_SPREAD`=5 名，与 `top_minus_bottom` 同口径）；
     `top_minus_next_bp/t`（前 5 名等权 − 紧接其后 5 名等权，单位 bp/根）；
     `top_minus_bottom_bp/t`（前 5 名 − 最低 5 名，bp/根）；
-    `ic_by_lag` `{lag: ic_mean}`（**滞后** L 根 bar 的因子 vs 同一前瞻收益 ⇒ 衰减曲线）；
-    `half_life_bars`（首个 `|ic(L)| <= |ic(1)|/2` 的 L，否则 None）。
-    ⚠️ 判读注意：`|ic(lag=1)|` 本身接近 0（因子在 1 根 bar 上就没有延续性）时，这个"减半"判据
-    只是拿噪声比噪声 ⇒ 读数没有意义，此时应看 `ic_by_lag[1]` 的量级而不是半衰期。
+    `ic_by_lag` `{lag: rank_ic_mean}`（**滞后** L 根 bar 的**RankIC** vs 同一前瞻收益 ⇒ 衰减曲线；
+    2026-11-28 起与 `rank_ic_mean` 同口径，原为原始值 Pearson）；
+    `half_life_bars`（首个 `|rank_ic(L)| <= |rank_ic(1)|/2` 的 L，否则 None）。
+    ⚠️ 判读注意：`|rank_ic(lag=1)|` 本身接近 0（因子在 1 根 bar 上就没有延续性）时，这个"减半"判据
+    只是拿噪声比噪声 ⇒ 半衰期 `None`，评分卡按「算不出 ⇒ 不过闸」处理（**不解释成长半衰期**）。
     `distinct_med`（每 bar 不同值个数的中位数）；`degenerate`（`distinct_med < 3`）。
 
     🔴 **窗口边界**（2026-11-28 收紧）：前瞻收益**只在窗口内**算 ⇒ 窗口末 `horizon` 根 bar
@@ -340,7 +341,11 @@ def l1_metrics(factor, panel: pd.DataFrame, *, start: str, end: str, horizon: in
         if not ok_rows.any():
             ic_by_lag[L] = None
             continue
-        r_l = _row_corr(fl.where(vl).to_numpy(dtype=float), y.where(vl).to_numpy(dtype=float))
+        # 与四闸头条指标同口径：**RankIC**（逐行秩后求 Pearson）。
+        # 2026-11-28 修正：原用原始值 Pearson ⇒ 与 `rank_ic_mean` 不是一回事，
+        # 尾部型因子会算出 `ic(1)≈0.001` 而 `rank_ic≈0.037`，半衰期因此退化成 None（判据无从评估）。
+        r_l = _row_corr(_row_ranks(fl.where(vl).to_numpy(dtype=float)),
+                        _row_ranks(y.where(vl).to_numpy(dtype=float)))
         sel = ok_rows & np.isfinite(r_l)
         ic_by_lag[L] = _f(float(np.mean(r_l[sel]))) if sel.any() else None
 

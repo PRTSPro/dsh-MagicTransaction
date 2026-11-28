@@ -109,6 +109,9 @@ REQUIRED = [
     # 推理」和「10% 规则没真进逐 bar 只数」——两者都能算出一份看起来正常的成绩单。
     "scorecard.py", "tests/test_scorecard.py",
     "tests/test_leg_frac.py", "tests/test_rd_scorecard_wiring.py",
+    # 2026-11-28 老板令（m02308）：「四闸改成扣资金费」+「没有半衰期按兜底 12 根」。
+    # 静默风险：判据偷偷退回全口径夏普 ⇒ 靠 carry 撑起来的曲线过闸，看起来一切正常。
+    "tests/test_gate_funding.py",
 ]
 # F2：feedback 契约的 5 个必键（少一个，第 2 轮假设生成就 UndefinedError）
 CONTRACT_KEYS = [
@@ -560,8 +563,18 @@ def check_scorecard() -> tuple[bool, str]:
     src = _t(APP / "rd_loop.py")
     if "--template" not in src or "legacy_gates" not in src:
         return False, "rd_loop.py 缺 --template / legacy_gates（点3 未接线或回退口被删）"
+    # 2026-11-28 老板令（m02308）：「四闸改成扣资金费」+「没有半衰期就按兜底 12 根」
+    if "_gate_keys" not in _t(APP / "eval_core.py"):
+        return False, "eval_core 缺 _gate_keys（资金费只当成本的判据口径没接线）"
+    if "gate_sharpe" not in _t(APP / "scorecard.py"):
+        return False, "scorecard 未读 gate_sharpe（闸还在用全口径夏普）"
+    if abs(float(sc.HL_FALLBACK) - 12.0) > 1e-9:
+        return False, f"HL_FALLBACK 被改：{sc.HL_FALLBACK}（老板口径 12 根）"
+    if not sc.gates_of({"l1": {"rank_ic_mean": 0.05, "rank_icir": 0.3, "degenerate": False},
+                        "sim": {"gate_sharpe": 1.5}, "half_life_bars": None}).get("hl_fallback"):
+        return False, "半衰期缺失时 gates_of 没记 hl_fallback（看不出是兜底判的）"
     bad: list[str] = []
-    for name in ("test_scorecard.py", "test_rd_scorecard_wiring.py"):
+    for name in ("test_scorecard.py", "test_rd_scorecard_wiring.py", "test_gate_funding.py"):
         path = APP / "tests" / name
         try:
             r = subprocess.run([str(PY), str(path)], capture_output=True, text=True,
@@ -574,7 +587,8 @@ def check_scorecard() -> tuple[bool, str]:
             bad.append(f"{name}: {fails[0] if fails else (lines[-1] if lines else r.returncode)}")
     if bad:
         return False, "；".join(bad)
-    return True, f"四闸 {want} · 持仓 {sc.LEG_FRAC} · 两个测试文件全绿"
+    return True, (f"四闸 {want} · 持仓 {sc.LEG_FRAC} · 判据=扣资金费+半衰期兜底 12 根 · "
+                  f"三个测试文件全绿")
 
 
 def check_cost_doc() -> tuple[bool, str]:

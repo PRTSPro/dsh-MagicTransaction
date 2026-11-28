@@ -401,7 +401,30 @@ _SIM_KEYS = (
     # 分年贡献（2026-11-25 老板令：单年贡献 >70% 判「单期依赖」降档，
     # 防 agent 写一个只赚 2021 一年的因子）
     "year_contrib", "year_contrib_max",
+    # 判据基座（2026-11-28 老板令「四闸改成扣资金费」）：
+    # gate_* = 资金费只当成本、不当收益（收到 carry 剔除）；net_* 仍是全口径。
+    "gate_ann", "gate_sharpe", "gate_funding_credit_ann",
 )
+
+
+def _gate_keys(dn: pd.Series, df_: pd.Series) -> dict:
+    """判据基座三键：**资金费只当成本、不当收益**。
+
+    `dn` = 日度净收益（已含资金费与成本），`df_` = 日度资金费腿（正=吃到 carry、负=付出）。
+    剔除「收到的资金费」⇒ 靠 carry 撑起来的曲线不能过闸；付出的资金费仍留在 `dn` 里当成本。
+    报告里 `net_ann`/`sharpe` 是全口径，`gate_ann`/`gate_sharpe` 是判据口径 —— 两套一起给，
+    免得「判据绿了但净值靠 carry」这种糊涂账。
+    """
+    credit = df_.clip(lower=0.0)                     # 只剔收益，不剔成本
+    gate = dn - credit
+    sd = float(gate.std(ddof=1)) if len(gate) > 1 else float("nan")
+    return {
+        "gate_ann": (float((1.0 + gate).prod() ** (365.0 / max(len(gate), 1)) - 1.0)
+                     if len(gate) else float("nan")),
+        "gate_sharpe": (float(gate.mean() / sd * (365 ** 0.5)) if sd and sd > 0 else float("nan")),
+        "gate_funding_credit_ann": (float((1.0 + credit).prod() ** (365.0 / max(len(credit), 1)) - 1.0)
+                                    if len(credit) else float("nan")),
+    }
 
 
 def _rank_ic_mean(factor: pd.Series, panel: pd.DataFrame, start: str, end: str,
@@ -701,6 +724,11 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
         # 这样报告里「这组读数是什么口径」不用猜。
         "rebalance_bars": None, "hold_band": True,
         "n_rebalances": int(len(rows)), "flip_applied": bool(flip_applied),
+        # 判据基座（2026-11-28 老板令「四闸改成扣资金费」）：
+        # **资金费只当成本、不当收益** —— 收到 carry 的部分从净收益里剔除，付出去的部分保留在成本里。
+        # ⇒ 靠资金费 carry 撑起来的曲线过不了闸（这批因子的教训：单腿 funding +50.1% 全部来自 carry）。
+        # 报告仍同时给全口径 `net_ann`/`sharpe`，两套数一起看。
+        **_gate_keys(dn, df_),
     }
 
 
@@ -1186,6 +1214,8 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
         # 纯价格腿（扣成本、**剔除资金费**）：老板 2026-11-26 的新挖掘要求按这条排/判，
         # 因为资金费 carry 已被证成独立的一族（`funding_carry`），不能拿它冒充价格 alpha。
         "price_net_ann": ann(dp - dc),
+        # 判据基座（2026-11-28 老板令「四闸改成扣资金费」）：资金费只当成本、不当收益。
+        **_gate_keys(dn, df_),
         **_rt_stats(rts, len(eps)),
         "turnover_per_bar": float(tr_b.mean()),
         "turnover_per_day": float(tr_b.groupby(day).sum().mean()),

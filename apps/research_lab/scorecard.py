@@ -95,6 +95,9 @@ REF = {"rank_ic": GATE_RANK_IC, "icir": GATE_ICIR, "sharpe": GATE_SHARPE, "ann":
 CLIP_MAX = 3.0
 
 HL_FALLBACK = 12              # 半衰期算不出来时退回的换仓根数（并记 hl_fallback）
+# 半衰期算不出时那一闸按兜底 12 根**判过**还是**判不过**：
+# 老板 2026-11-28（m02308）定「按兜底 12 根」⇒ True。改回 False = 回到「算不出就判不过」。
+HL_MISSING_PASS = True
 
 # —— 换手引导阈值（老板 m00415：成本磨损导致绩效不佳时要引导降换手）——
 COST_SHARE_WARN = 0.50        # 成本腿 / 毛收益 > 50%
@@ -169,7 +172,9 @@ def evaluate(factor: pd.Series, panel: pd.DataFrame, *, template: str = DEFAULT_
     end = end or TRAIN_END
     out: dict = {"template": template, "window": f"{start}~{end}",
                  "horizon": int(horizon), "leg_frac": LEG_FRAC[template],
-                 "legs_rule": legs_rule_text(template)}
+                 "legs_rule": legs_rule_text(template),
+                 # 判据基座写进卡里：读报告的人不用猜「这条夏普含不含资金费」
+                 "gate_basis": "夏普/年化 = 扣资金费（资金费只当成本，不记资金费收入）；全口径 net 另列"}
     # ① 因子层（L1）：只吃「分数 + 价格」，不碰模板/成本
     l1 = FM.l1_metrics(factor, panel, start=start, end=end, horizon=horizon)
     out["l1"] = l1
@@ -209,18 +214,29 @@ def evaluate(factor: pd.Series, panel: pd.DataFrame, *, template: str = DEFAULT_
 
 
 def gates_of(r: dict) -> dict:
-    """四闸判定（缺值一律算不过，且给 `None` 让报告能看出"没算出"而不是"0 分"）。"""
+    """四闸判定（缺值一律算不过，且给 `None` 让报告能看出"没算出"而不是"0 分"）。
+
+    判据口径（2026-11-28 老板令，两条）：
+    - **夏普扣资金费**：用 `sim["gate_sharpe"]`（资金费只当成本、不当收益），不是全口径 `sharpe`；
+      全口径读数仍在报告里单列，免得「靠 carry 撑起来的曲线」过闸。
+    - **半衰期算不出 ⇒ 按 `HL_FALLBACK`(12) 根兜底判**（老板明确授权），并记 `hl_fallback=True`；
+      换仓节奏也走 12 根，所以「判的节奏」与「跑的节奏」一致。
+    """
     l1 = r.get("l1") or {}
     sim = r.get("sim") or {}
     ic = _f(l1.get("rank_ic_mean"))
     icir = _f(l1.get("rank_icir"))
-    sh = _f(sim.get("sharpe"))
+    sh = _f(sim.get("gate_sharpe"))
+    if sh is None:
+        sh = _f(sim.get("sharpe"))
     hl = _f(r.get("half_life_bars"))
+    hl_eff = hl if hl is not None else float(HL_FALLBACK)
     g = {
         "rank_ic": (abs(ic) > GATE_RANK_IC) if ic is not None else False,
         "icir": (abs(icir) > GATE_ICIR) if icir is not None else False,
         "sharpe": (sh > GATE_SHARPE) if sh is not None else False,
-        "half_life": (hl > GATE_HL) if hl is not None else False,
+        "half_life": (bool(hl_eff > GATE_HL) if (hl is not None or HL_MISSING_PASS) else False),
+        "hl_fallback": hl is None,
         "degenerate": bool(l1.get("degenerate")),
     }
     g["n_fail"] = sum(1 for k in ("rank_ic", "icir", "sharpe", "half_life") if not g[k])
@@ -233,14 +249,24 @@ def _clip(x: float) -> float:
 
 
 def score_of(r: dict) -> tuple[float | None, dict]:
-    """四项加权评分；任一项缺值 ⇒ `(None, {...None})`（**不编 0**）。"""
+    """四项加权评分；任一项缺值 ⇒ `(None, {...None})`（**不编 0**）。
+
+    夏普/年化取**判据口径**（`gate_sharpe`/`gate_ann` = 扣资金费、不记资金费收入），
+    与四闸同一套数 —— 否则会出现「闸按 A 判、分按 B 给」。
+    """
     l1 = r.get("l1") or {}
     sim = r.get("sim") or {}
+    sh = _f(sim.get("gate_sharpe"))
+    if sh is None:
+        sh = _f(sim.get("sharpe"))
+    an = _f(sim.get("gate_ann"))
+    if an is None:
+        an = _f(sim.get("net_ann"))
     vals = {
         "rank_ic": _f(l1.get("rank_ic_mean")),
         "icir": _f(l1.get("rank_icir")),
-        "sharpe": _f(sim.get("sharpe")),
-        "ann": _f(sim.get("net_ann")),
+        "sharpe": sh,
+        "ann": an,
     }
     parts: dict = {}
     total = 0.0
@@ -261,11 +287,16 @@ def _gaps(r: dict) -> list[dict]:
     """四闸的**量化缺口**（反馈第 2 段要用它，而不是让 LLM 自己猜）。"""
     l1 = r.get("l1") or {}
     sim = r.get("sim") or {}
+    sh = _f(sim.get("gate_sharpe"))
+    if sh is None:
+        sh = _f(sim.get("sharpe"))
+    hl = _f(r.get("half_life_bars"))
+    hl_eff = hl if hl is not None else float(HL_FALLBACK)
     now = {
         "rank_ic": _f(l1.get("rank_ic_mean")),
         "icir": _f(l1.get("rank_icir")),
-        "sharpe": _f(sim.get("sharpe")),
-        "half_life": _f(r.get("half_life_bars")),
+        "sharpe": sh,
+        "half_life": hl_eff,
     }
     need = {"rank_ic": GATE_RANK_IC, "icir": GATE_ICIR,
             "sharpe": GATE_SHARPE, "half_life": GATE_HL}
@@ -277,6 +308,8 @@ def _gaps(r: dict) -> list[dict]:
         if k == "half_life":
             ok = cur is not None and cur > need[k]
         item = {"gate": k, "now": cur, "need": need[k], "ok": ok}
+        if k == "half_life" and hl is None:
+            item["fallback"] = True
         if cur is not None and cur != 0:
             item["ratio"] = round(abs(need[k] / cur), 4) if k != "half_life" else None
         out.append(item)
@@ -466,9 +499,13 @@ def _self_test() -> int:
     g2 = gates_of(fake_fail)
     if g2["all"] or g2["n_fail"] != 4:
         fails.append(f"全不过样本应 n_fail=4：{g2}")
+    # 2026-11-28 老板令：半衰期算不出 ⇒ 按 HL_FALLBACK(12) 兜底判（12>6 ⇒ 该闸算过，并记 hl_fallback）
     g3 = gates_of({"l1": {}, "sim": {}, "half_life_bars": None})
-    if g3["all"] or g3["n_fail"] != 4:
-        fails.append(f"缺值样本必须判不过（不是 0 分）：{g3}")
+    if g3["all"] or g3["n_fail"] != 3 or not g3["hl_fallback"] or not g3["half_life"]:
+        fails.append(f"缺值样本：IC/ICIR/夏普必须判不过(3)，半衰期按 12 根兜底判过并记 flag：{g3}")
+    # 缺值（IC/ICIR/夏普都没有）不许被当成 0 分通过 —— 只允许半衰期兜底这一条例外
+    if gates_of({"l1": {}, "sim": {}, "half_life_bars": None})["all"]:
+        fails.append("缺值样本不能全过（半衰期兜底不等于其他三项兜底）")
     # 阈值是**严格大于**：正好等于阈值算不过
     edge = {"l1": {"rank_ic_mean": 0.03, "rank_icir": 0.20, "degenerate": False},
             "sim": {"sharpe": 1.0}, "half_life_bars": 6}

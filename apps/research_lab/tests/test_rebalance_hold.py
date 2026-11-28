@@ -225,8 +225,11 @@ def main() -> int:
         r_new = EC.simulate_strategy(s_mom, panel, **kw, **win)
         r_old = old.simulate_strategy(s_mom, panel, **kw, **win)
         extra = set(r_new) - set(r_old)
+        # 只增不减：允许新增的键必须在这里逐字列出（新增一个就得改这里 ⇒ 逼人想清楚）
         same = (_eq({k: r_new[k] for k in r_old}, r_old) and extra == {
-            "rebalance_bars", "hold_band", "n_rebalances", "flip_applied"})
+            "rebalance_bars", "hold_band", "n_rebalances", "flip_applied",
+            # 2026-11-28 老板令「四闸改成扣资金费」⇒ 判据口径三键（全口径键不变）
+            "gate_ann", "gate_sharpe", "gate_funding_credit_ann"})
         ck(name + " 与 HEAD 逐键相同", same,
            _maxdiff(r_new, r_old, name) + f" 新增键={sorted(extra)}")
     # 老键一个都不许丢（只增不减）

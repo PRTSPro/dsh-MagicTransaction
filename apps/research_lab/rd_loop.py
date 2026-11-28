@@ -721,13 +721,15 @@ def scenario_card(template: str = SC.DEFAULT_TEMPLATE,
 池宽逐日 49~193 只，2022 段更窄 ⇒ P 段只作压测，不参与选择）。
 持仓规则：{SC.legs_rule_text(template)}；本模板 = **{template}**。
 方向：由**训练段 RankIC 符号**定（IC<0 就反向用；多空两腿互为反向）。
-换仓：按该因子 **IC 半衰期**逐 bar 重排（无滞回带）；半衰期算不出才退回 {SC.HL_FALLBACK} 根。
+换仓：按该因子 **IC 半衰期**逐 bar 重排（无滞回带）；半衰期算不出 ⇒ 退回 {SC.HL_FALLBACK} 根（兜底，判据也按这 12 根算）。
 成本：taker 5bp/边 + 滑点 5bp/边；资金费按持仓符号真实结算（多头付费、空头收费）。
 评价窗口：{window[0]}~{window[1]}（训练段 T；独立验证段已取消，2025-01~2026-10 与 T 重叠、只作报告）。
 四闸（**全过**才算合格，其余一律不作判据）：RankIC >{SC.GATE_RANK_IC} · ICIR(逐bar) >{SC.GATE_ICIR} ·
-模板夏普 >{SC.GATE_SHARPE} · 半衰期 >{SC.GATE_HL} 根。
+**扣资金费的**模板夏普 >{SC.GATE_SHARPE} · 半衰期 >{SC.GATE_HL} 根。
+资金费口径：**只当成本、不记收入** —— 收到 carry 的收益不计入判据（靠 carry 撑的因子过不了闸），
+付出去的资金费照扣；全口径净值另列在报告里。
 评分（0~3 clip 后加权）：RankIC {SC.W_SCORE['rank_ic']:.2f} + ICIR {SC.W_SCORE['icir']:.2f} +
-夏普 {SC.W_SCORE['sharpe']:.2f} + 年化 {SC.W_SCORE['ann']:.2f}（年化门槛 {SC.REF['ann']:.4f}）。
+夏普(扣资金费) {SC.W_SCORE['sharpe']:.2f} + 年化(扣资金费) {SC.W_SCORE['ann']:.2f}（年化门槛 {SC.REF['ann']:.4f}）。
 回撤、胜率、盈亏比、超额**全部不作判据**（只报告）——别为了它们扭曲因子设计。
 """
 
@@ -826,13 +828,20 @@ def _card_metrics(card: dict) -> dict:
     icir_ann = (float(icir) * math.sqrt(max(float(eval_core.BARS_YEAR), 1.0))
                 if isinstance(icir, (int, float)) else None)
     rule = (f"半衰期 {int(hl)} 根" if hl and not card.get("hl_fallback")
-            else f"半衰期算不出 ⇒ 退回 {rb} 根")
+            else f"半衰期算不出 ⇒ 退回 {rb} 根（兜底，判据也按它算）")
+    sh_g = sim.get("gate_sharpe")
+    an_g = sim.get("gate_ann")
     return {
         "模板": card.get("template"), "持仓规则": card.get("legs_rule"),
         "换仓口径": f"{rule}（rebalance_bars={rb}）",
         "RankIC": l1.get("rank_ic_mean"), "ICIR(逐bar)": icir,
         "ICIR(年化)": icir_ann, "半衰期(根)": hl,
-        "模板夏普": sim.get("sharpe"), "模板年化(净)": sim.get("net_ann"),
+        # 两套数并排：`判据*` = 扣资金费（资金费只当成本），`全口径*` = 含资金费收付
+        "判据夏普(扣资金费)": sh_g if sh_g is not None else sim.get("sharpe"),
+        "判据年化(扣资金费)": an_g if an_g is not None else sim.get("net_ann"),
+        "全口径夏普": sim.get("sharpe"), "全口径年化(净)": sim.get("net_ann"),
+        "被剔除的资金费收入(年化)": sim.get("gate_funding_credit_ann"),
+        "判据基座": card.get("gate_basis"),
         "模板超额(同池)": sim.get("excess_ann"), "换手/天": sim.get("turnover_per_day"),
         "评分": card.get("score"), "评分分项": card.get("score_parts"),
         "L1分": card.get("score"), "L1明细": l1,
