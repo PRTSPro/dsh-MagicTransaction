@@ -854,6 +854,9 @@ def _card_metrics(card: dict) -> dict:
         "判据夏普(扣资金费)": sh_g if sh_g is not None else sim.get("sharpe"),
         "判据年化(扣资金费)": an_g if an_g is not None else sim.get("net_ann"),
         "全口径夏普": sim.get("sharpe"), "全口径年化(净)": sim.get("net_ann"),
+        # 爆仓（2026-11-28 DEF-20261128-03）：权益归零 ⇒ 年化读数是 None 而不是 NaN。
+        # 单列一列，报告/反馈里一眼能分清「爆仓」与「只是没达标 / 缺样本」。
+        "爆仓": bool(sim.get("blowup")),
         "被剔除的资金费收入(年化)": sim.get("gate_funding_credit_ann"),
         "判据基座": card.get("gate_basis"),
         "模板超额(同池)": sim.get("excess_ann"), "换手/天": sim.get("turnover_per_day"),

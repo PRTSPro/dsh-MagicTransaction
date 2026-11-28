@@ -129,7 +129,14 @@ def _f(x) -> float | None:
 
 
 def _ann_of(sim: dict) -> float | None:
-    """按 `GATE_ANN_BASIS` 取年化（缺值退回另一条口径，**不编 0**）。"""
+    """按 `GATE_ANN_BASIS` 取年化（缺值退回另一条口径，**不编 0**）。
+
+    🔴 **爆仓例外**（2026-11-28 DEF-20261128-03）：`sim["blowup"]` 为真时几何年化
+    **口径不成立**（权益已 ≤0）⇒ 一律 `None`，**不许退回另一条口径凑一个数** ——
+    那会把「爆仓」洗成「年化有点差」，闸看起来只是没达标。
+    """
+    if sim.get("blowup"):
+        return None
     first, second = (("gate_ann", "net_ann") if GATE_ANN_BASIS == "gate"
                      else ("net_ann", "gate_ann"))
     v = _f(sim.get(first))
@@ -242,20 +249,26 @@ def gates_of(r: dict) -> dict:
     - **`年化 > 0`**（去掉原「夏普>1」与「半衰期>6」两闸）；
       年化用哪条口径由 `GATE_ANN_BASIS` 决定，并写进 `gates["ann_basis"]`：
       `"net"` = 全口径净年化、`"gate"` = 扣资金费（m02308 基座）。
+
+    爆仓（`sim["blowup"]`，DEF-20261128-03）⇒ `ann` 闸**判不过**（几何年化不可计算），
+    另挂一个**信息键** `blowup` 让报告能看出「是爆仓」而不是「年化略低」；
+    闸键集合不变（`rank_ic`/`icir`/`ann` + `ann_basis`/`hl_fallback`/`degenerate`）。
     """
     l1 = r.get("l1") or {}
     sim = r.get("sim") or {}
     ic = _f(l1.get("rank_ic_mean"))
     icir = _f(l1.get("rank_icir"))
     hl = _f(r.get("half_life_bars"))
+    blowup = bool(sim.get("blowup"))
     ann = _ann_of(sim)
     g = {
         "rank_ic": (abs(ic) > GATE_RANK_IC) if ic is not None else False,
         "icir": (abs(icir) > GATE_ICIR) if icir is not None else False,
-        "ann": (ann > GATE_ANN) if ann is not None else False,
+        "ann": (ann > GATE_ANN) if (ann is not None and not blowup) else False,
         "ann_basis": GATE_ANN_BASIS,
         "hl_fallback": hl is None,      # 仅信息：半衰期不再判闸
         "degenerate": bool(l1.get("degenerate")),
+        "blowup": blowup,               # 仅信息（2026-11-28）：权益归零 ⇒ 年化不可计算
     }
     g["n_fail"] = sum(1 for k in ("rank_ic", "icir", "ann") if not g[k])
     g["all"] = g["n_fail"] == 0 and not g["degenerate"]
@@ -317,6 +330,10 @@ def _gaps(r: dict) -> list[dict]:
         if k == "ann":
             # 年化闸的门槛是 0 ⇒ 用评分参考线做归一化尺度，否则缺口大小没有量纲
             item["span"] = REF["ann"]
+            if bool(sim.get("blowup")):
+                # 爆仓（2026-11-28 DEF-20261128-03）：必须给出**原因**，否则反馈里只有
+                # 一个 now=None，模型分不清「爆仓」与「缺样本 / 算不出」。
+                item["reason"] = "权益归零（爆仓），几何年化不可计算"
         if cur is not None and cur != 0 and k != "ann":
             item["ratio"] = round(abs(need[k] / cur), 4)
         out.append(item)
@@ -411,8 +428,10 @@ def feedback_contract(row: dict, sota: dict | None = None,
     ]
     gaps = [it for it in (row.get("gaps") or []) if not it.get("ok")]
     if gaps:
+        # `reason` 只在「有原因要说」时出现（目前 = 爆仓），老 run 的反馈文本逐字不变。
         lines.append("- 量化缺口：" + "；".join(
-            f"{it['gate']} 现 {_fmt(it.get('now'))} / 需 > {it['need']}" for it in gaps))
+            f"{it['gate']} 现 {_fmt(it.get('now'))} / 需 > {it['need']}"
+            + (f"（{it['reason']}）" if it.get("reason") else "") for it in gaps))
     ref = sota or near
     if ref is not None:
         rl1, rsim = ref.get("l1") or {}, ref.get("sim") or {}

@@ -404,10 +404,46 @@ _SIM_KEYS = (
     # 判据基座（2026-11-28 老板令「四闸改成扣资金费」）：
     # gate_* = 资金费只当成本、不当收益（收到 carry 剔除）；net_* 仍是全口径。
     "gate_ann", "gate_sharpe", "gate_funding_credit_ann",
+    # 爆仓标记（2026-11-28 DEF-20261128-03）：权益归零/转负 ⇒ 几何年化不成立。
+    # `blowup=True` 时 net_ann/gate_ann/excess_ann 一律 None（不是 NaN、不编 0），
+    # `blowup_bar` = 第一个权益 ≤0 的**日度** bar 序号（1-based）；没爆仓 ⇒ False/None。
+    "blowup", "blowup_bar",
 )
 
 
-def _gate_keys(dn: pd.Series, df_: pd.Series) -> dict:
+def _blowup_of(eq: pd.Series) -> tuple[bool, int | None]:
+    """**爆仓检测**：权益曲线是否归零/转负（`eq ≤ 0`）。
+
+    为什么必须显式化：几何年化是 `(1+daily).prod() ** (365/n) - 1`，一旦乘积 ≤0
+    就是「负数开分数次幂」⇒ `NaN`。爆仓时再报年化**不是「很差的收益」，而是口径不成立**：
+    下游（`scorecard` / 反馈 prompt）拿到 NaN 分不清「策略亏钱」与「策略爆仓」，
+    `gates['ann']=False` 也给不出原因。2026-11-28 DEF-20261128-03 实测样例：
+    `TakerLSNetFlowLevel24H` / `TakerLSBreakoutShare` / `OiExpandBuyFadeShort`。
+
+    返回 `(是否爆仓, 第一个爆仓 bar 的 1-based 序号)`；没爆仓 ⇒ `(False, None)`。
+    """
+    if eq is None or len(eq) == 0:
+        return False, None
+    bad = np.flatnonzero((eq <= 0.0).to_numpy())
+    if bad.size == 0:
+        return False, None
+    return True, int(bad[0]) + 1          # 1-based：第几根（日度）bar 归零/转负
+
+
+def _ann_fin(d: pd.Series, *, force_none: bool = False) -> float | None:
+    """几何年化；**算不出就给 `None`**（`NaN`/`inf` 绝不进读数）。
+
+    与旧实现**同一个表达式**（不改公式/成本口径/资金费口径），只多两件事：
+      · `force_none=True`（由 `_blowup_of` 置位）⇒ 直接 None —— 爆仓时口径不成立；
+      · 结果非有限（空样本、乘积 ≤0 等）⇒ None（缺值语义），而不是把 NaN 传下去。
+    """
+    if force_none or len(d) == 0:
+        return None
+    v = float((1.0 + d).prod() ** (365.0 / max(len(d), 1)) - 1.0)
+    return v if np.isfinite(v) else None
+
+
+def _gate_keys(dn: pd.Series, df_: pd.Series, blowup: bool = False) -> dict:
     """判据基座三键：**资金费只当成本、不当收益**。
 
     `dn` = 日度净收益（已含资金费与成本），`df_` = 日度资金费腿（正=吃到 carry、负=付出）。
@@ -419,11 +455,10 @@ def _gate_keys(dn: pd.Series, df_: pd.Series) -> dict:
     gate = dn - credit
     sd = float(gate.std(ddof=1)) if len(gate) > 1 else float("nan")
     return {
-        "gate_ann": (float((1.0 + gate).prod() ** (365.0 / max(len(gate), 1)) - 1.0)
-                     if len(gate) else float("nan")),
+        # 爆仓 ⇒ None（口径不成立，不给 NaN、不编 0）；爆仓判定见 `_blowup_of`
+        "gate_ann": _ann_fin(gate, force_none=blowup),
         "gate_sharpe": (float(gate.mean() / sd * (365 ** 0.5)) if sd and sd > 0 else float("nan")),
-        "gate_funding_credit_ann": (float((1.0 + credit).prod() ** (365.0 / max(len(credit), 1)) - 1.0)
-                                    if len(credit) else float("nan")),
+        "gate_funding_credit_ann": _ann_fin(credit),
     }
 
 
@@ -522,6 +557,12 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
       🔴 **方向只由 dev 决定，绝不看 OOS**；`short_factor` 的自有方向不受影响
       （契约「越大越该做空」由调用方负责，本参数只翻 `factor` 一个）。
     - 返回 `_SIM_KEYS` 全键，无样本时值为 `None`
+    - **`blowup` / `blowup_bar`**（2026-11-28 DEF-20261128-03）：权益曲线
+      `eq = (1+daily_net).cumprod()` 只要有一根 ≤0 就是**爆仓**（几何年化的乘积 ≤0，
+      分数次幂没有实数解）⇒ `blowup=True`、`blowup_bar` = 第一根爆仓的**日度** bar 序号
+      （1-based），且 `net_ann`/`gate_ann`/`excess_ann`（多空还含 `alpha_ann`）一律 `None`
+      —— **不给 NaN、不编 0**；没爆仓 ⇒ `blowup=False` / `blowup_bar=None`。
+      年度化族里算出非有限值的（空样本等）同样折成 `None`。⇒ 无爆仓时既有读数逐位不变。
     - **`leg_frac` / `leg_min`**（2026-11-28 老板 m00374「持仓数量不能是五个，应该根据总可交易
       标的的 10% 来分配…多空就多头 5 个、空头 5 个」）：每侧只数**逐 bar**按当时截面宽度算
       `k_t = max(leg_min, round(leg_frac × n_av))`（空头侧用自己的截面宽度），不再用固定
@@ -607,7 +648,8 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
     xr = k if exit_rank is None else max(int(exit_rank), k)
     empty = {kk: (0 if kk in ("n_bars", "n_days") else None) for kk in _SIM_KEYS}
     empty.update({"rebalance_bars": None, "hold_band": bool(hold_band),
-                  "n_rebalances": 0, "flip_applied": bool(flip_applied)})
+                  "n_rebalances": 0, "flip_applied": bool(flip_applied),
+                  "blowup": False})          # 无样本 ⇒ 没爆仓可判（缺值，不是 False 的读数）
 
     close = _wide(panel, "$close").loc[start:end]
     if close.empty:
@@ -697,8 +739,9 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
     # ⚠️ 复合年化对**短样本**会指数爆炸（30 根 bar 的完美择时能算出 1e10）：
     # 不是 bug，是外推的数学性质。短样本必须标注，避免把天文数字当读数引用。
     short_sample = n_days < SHORT_SAMPLE_DAYS
-    ann = lambda d: float((1.0 + d).prod() ** (365.0 / max(len(d), 1)) - 1.0)
     eq = (1.0 + dn).cumprod()
+    # 爆仓检测（2026-11-28 DEF-20261128-03）：权益 ≤0 ⇒ 几何年化不成立，年化族一律 None。
+    blowup, blowup_bar = _blowup_of(eq)
     mdd = float((eq / eq.cummax() - 1.0).min())
     sd = float(dn.std(ddof=1)) if n_days > 1 else float("nan")
     sharpe = float(dn.mean() / sd * (365 ** 0.5)) if sd and sd > 0 else float("nan")
@@ -707,9 +750,13 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
     _pos = _by_year[_by_year > 0]
     _pos_sum = float(_pos.sum()) if len(_pos) else 0.0
     return {
-        "net_ann": ann(dn), "gross_ann": ann(dg), "excess_ann": ann(dn - dm),
+        # 爆仓（权益 ≤0）⇒ 年化族一律 None：几何年化在那种样本上不成立，给 NaN 会被
+        # 下游当读数（评分退化成 None、闸只报 False 不给原因）。详见 `_blowup_of`。
+        "net_ann": _ann_fin(dn, force_none=blowup), "gross_ann": _ann_fin(dg),
+        "excess_ann": _ann_fin(dn - dm, force_none=blowup),
         "mdd": mdd, "sharpe": sharpe,
-        "price_leg_ann": ann(dp), "funding_leg_ann": ann(df_), "cost_leg_ann": ann(dc),
+        "price_leg_ann": _ann_fin(dp), "funding_leg_ann": _ann_fin(df_),
+        "cost_leg_ann": _ann_fin(dc),
         "turnover_per_bar": float(tr_b.mean()),
         "turnover_per_day": float(tr_b.groupby(day).sum().mean()),
         "n_bars": int(len(rows)), "n_days": n_days,
@@ -728,7 +775,8 @@ def simulate_strategy(factor: pd.Series, panel: pd.DataFrame, *, top_n: int = 20
         # **资金费只当成本、不当收益** —— 收到 carry 的部分从净收益里剔除，付出去的部分保留在成本里。
         # ⇒ 靠资金费 carry 撑起来的曲线过不了闸（这批因子的教训：单腿 funding +50.1% 全部来自 carry）。
         # 报告仍同时给全口径 `net_ann`/`sharpe`，两套数一起看。
-        **_gate_keys(dn, df_),
+        **_gate_keys(dn, df_, blowup=blowup),
+        "blowup": bool(blowup), "blowup_bar": blowup_bar,
     }
 
 
@@ -937,6 +985,7 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
     empty["hold_band"] = bool(hold_band)
     empty["n_rebalances"] = 0
     empty["flip_applied"] = bool(flip_applied)
+    empty["blowup"] = False                 # 无样本 ⇒ 没爆仓可判（缺值，不是 False 的读数）
     if leg_frac is not None:
         empty["leg_frac"] = float(leg_frac)
         empty["leg_min"] = int(leg_min)
@@ -1186,8 +1235,9 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
     if n_days == 0:
         return empty
     short_sample = n_days < SHORT_SAMPLE_DAYS
-    ann = lambda d: float((1.0 + d).prod() ** (365.0 / max(len(d), 1)) - 1.0)
     eq = (1.0 + dn).cumprod()
+    # 爆仓检测（2026-11-28 DEF-20261128-03）：权益 ≤0 ⇒ 几何年化不成立，年化族一律 None。
+    blowup, blowup_bar = _blowup_of(eq)
     mdd = float((eq / eq.cummax() - 1.0).min())
     sd = float(dn.std(ddof=1)) if n_days > 1 else float("nan")
     sharpe = float(dn.mean() / sd * (365 ** 0.5)) if sd and sd > 0 else float("nan")
@@ -1198,24 +1248,27 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
     # 「多空 beta≈0」是假设不是事实 —— 实测 R4.2 在 OOS 同池等权 −23.71%/年、
     # 多空 +72.03%/年 ⇒ 明显负 beta（做空腿熊市放大）。只报 net_ann 会把 beta 当 alpha。
     _db = dm  # 日度同池等权收益
+    _net_ann = _ann_fin(dn, force_none=blowup)   # 爆仓 ⇒ None（口径不成立）
     beta_vs_pool = alpha_ann = bench_ann = None
     if len(_db) > 2 and float(_db.var(ddof=1)) > 0:
         _cov = float(pd.concat([dn, _db], axis=1).cov().iloc[0, 1])
         _var = float(_db.var(ddof=1))
         beta_vs_pool = _cov / _var
-        bench_ann = ann(_db)
-        alpha_ann = ann(dn) - beta_vs_pool * bench_ann
+        bench_ann = _ann_fin(_db)
+        alpha_ann = (None if (_net_ann is None or bench_ann is None)
+                     else _net_ann - beta_vs_pool * bench_ann)
     out = {
-        "net_ann": ann(dn), "gross_ann": ann(dg),
+        "net_ann": _net_ann, "gross_ann": _ann_fin(dg),
         # 多空 beta≈0 ⇒ 超额就是自身净收益（不减基准）
-        "excess_ann": ann(dn),
+        "excess_ann": _net_ann,
         "mdd": mdd, "sharpe": sharpe,
-        "price_leg_ann": ann(dp), "funding_leg_ann": ann(df_), "cost_leg_ann": ann(dc),
+        "price_leg_ann": _ann_fin(dp), "funding_leg_ann": _ann_fin(df_),
+        "cost_leg_ann": _ann_fin(dc),
         # 纯价格腿（扣成本、**剔除资金费**）：老板 2026-11-26 的新挖掘要求按这条排/判，
         # 因为资金费 carry 已被证成独立的一族（`funding_carry`），不能拿它冒充价格 alpha。
-        "price_net_ann": ann(dp - dc),
+        "price_net_ann": _ann_fin(dp - dc),
         # 判据基座（2026-11-28 老板令「四闸改成扣资金费」）：资金费只当成本、不当收益。
-        **_gate_keys(dn, df_),
+        **_gate_keys(dn, df_, blowup=blowup),
         **_rt_stats(rts, len(eps)),
         "turnover_per_bar": float(tr_b.mean()),
         "turnover_per_day": float(tr_b.groupby(day).sum().mean()),
@@ -1237,6 +1290,7 @@ def _simulate_multi(factor: pd.Series, panel: pd.DataFrame, *, top_n: int,
         "hold_band": bool(hold_band),
         "n_rebalances": int(n_reb),
         "flip_applied": bool(flip_applied),
+        "blowup": bool(blowup), "blowup_bar": blowup_bar,
     }
     if collect_targets:
         # 键只在开启时出现 ⇒ 缺省路径的返回键集合逐字不变（既有读数/对拍不动）。

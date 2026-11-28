@@ -229,7 +229,10 @@ def main() -> int:
         same = (_eq({k: r_new[k] for k in r_old}, r_old) and extra == {
             "rebalance_bars", "hold_band", "n_rebalances", "flip_applied",
             # 2026-11-28 老板令：m02675 起三闸（RankIC/ICIR/年化>0）⇒ 闸键三键，夏普/半衰期降参考线
-            "gate_ann", "gate_sharpe", "gate_funding_credit_ann"})
+            "gate_ann", "gate_sharpe", "gate_funding_credit_ann",
+            # 2026-11-28 DEF-20261128-03：爆仓不再报 nan，改报 blowup=True + 年化族 None
+            # ⇒ 新增这两键是**缺陷修复的直接后果**（取值另有 test_blowup_ann.py 20 例钉住）
+            "blowup", "blowup_bar"})
         ck(name + " 与 HEAD 逐键相同", same,
            _maxdiff(r_new, r_old, name) + f" 新增键={sorted(extra)}")
     # 老键一个都不许丢（只增不减）
