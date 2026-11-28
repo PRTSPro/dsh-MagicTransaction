@@ -30,8 +30,10 @@
 - 研究层的 `$funding_ann` 是**年化**费率；引擎只有 `funding_last`（最近一笔**单期**费率）。
   排名是**单调变换不敏感**的，但年化还要除以 `period_h`（多数 8h、少数 1h/4h）⇒ 对 1h 结算的
   标的排序可能与研究层不同（未做 `period_h` 派生列，登记为未验证项）。
-- 研究层池是**逐日流动性闸门**（`daily_universe` + `qv_20d>20M`），引擎只有**固定标的表**；
-  表内仍按 `qv20` 绝对闸过滤，但表外新上市的标的不会被纳入（幸存者偏差，读偏乐观）。
+- 池：引擎这边走**原生规则型滚动 PIT 池** `crypto_roll:100:6M`（6 个月累计成交额前 100、
+  月度重排、成员随日期变化，由 `apps/strategy/crypto_pool.py` 解析并记成员指纹）；研究层是
+  **阈值闸**（`daily_universe` + `qv_20d>20M`，逐日 49~193 只）⇒ **top-N 与阈值不是同一口径**，
+  只作近似对照；表内仍按 `qv20` 绝对闸过滤，表外新上市标的进入与否取决于重排日。
 - 研究层 `$top_lsr` 是 4h 桶内 `arg_max(ts)`；引擎 `top_lsr_last` 是 **asof 最近一笔**
   （无采样时沿用上一笔，不填 NULL）⇒ 个别空桶的取值口径不同。
 
@@ -52,7 +54,9 @@ CONFIG = {
     "funding": "live",
     "crypto_columns": ["funding_last", "qv20", "top_lsr_last"],
     "bars_warmup_bars": 200,
-    "universe": ["crypto:1000SHIBUSDT,1000XECUSDT,1INCHUSDT,AAVEUSDT,ADAUSDT,ALGOUSDT,ALICEUSDT,ANKRUSDT,ARPAUSDT,ARUSDT,ATOMUSDT,AVAXUSDT,AXSUSDT,BANDUSDT,BATUSDT,BCHUSDT,BELUSDT,BNBUSDT,BTCDOMUSDT,BTCUSDT,C98USDT,CELOUSDT,CELRUSDT,CHRUSDT,CHZUSDT,COMPUSDT,COTIUSDT,CRVUSDT,CTKUSDT,CTSIUSDT,CVCUSDT,DASHUSDT,DOGEUSDT,DOTUSDT,DYDXUSDT,EGLDUSDT,ENJUSDT,ENSUSDT,ETCUSDT,ETHUSDT,FILUSDT,GALAUSDT,GRTUSDT,GTCUSDT,HBARUSDT,HOTUSDT,ICPUSDT,IOSTUSDT,IOTAUSDT,IOTXUSDT,KAVAUSDT,KNCUSDT,KSMUSDT,LINKUSDT,LPTUSDT,LTCUSDT,MANAUSDT,MASKUSDT,MTLUSDT,NEARUSDT,NEOUSDT,OGNUSDT,ONEUSDT,ONTUSDT,PEOPLEUSDT,QTUMUSDT,RLCUSDT,ROSEUSDT,RSRUSDT,RUNEUSDT,RVNUSDT,SANDUSDT,SFPUSDT,SKLUSDT,SNXUSDT,SOLUSDT,SUSHIUSDT,THETAUSDT,TLMUSDT,TRBUSDT,TRXUSDT,UNIUSDT,VETUSDT,XLMUSDT,XMRUSDT,XRPUSDT,XTZUSDT,YFIUSDT,ZECUSDT,ZENUSDT,ZILUSDT,ZRXUSDT"],
+    "universe": ["crypto_roll:100:6M"],  # 引擎原生规则型滚动 PIT 池（6 个月 ADV 前 100 / 月度重排；不是固定名单）
+    # 逐日成员：数据源据此物化 bars.in_universe（crypto_roll 的区间 → 当日成员）
+    "universe_mode": "daily",
     "params": {
         # —— 因子口径（与研究层 R7 h2 同值）——
         "lo_q": 0.25,            # 低端分位：费率/多空比双双低于该分位 ⇒ 多头 +1
@@ -78,12 +82,12 @@ CONFIG = {
 }
 
 REQUIRES = {
-    "fields": ["close", "funding_last", "qv20", "top_lsr_last"],
+    "fields": ["close", "funding_last", "qv20", "top_lsr_last", "in_universe"],
     "warmup_bars": 200,
 }
 
 _SQL = """
-SELECT ts_code, time, close, funding_last, qv20, top_lsr_last
+SELECT ts_code, time, close, funding_last, qv20, top_lsr_last, in_universe
 FROM bars
 ORDER BY ts_code, time
 """
@@ -107,7 +111,13 @@ def _score(df, p):
     T = piv("top_lsr_last").where(P.notna())
     Q = piv("qv20").where(P.notna())
 
-    tradable = P.notna() & Q.notna() & (Q > float(p.get("min_qv", 20e6)))
+    # 逐日成员闸：滚动池（crypto_roll）成员随日期变化，引擎**不读** in_universe，
+    # 必须由策略自己剔（否则会把并集全买一遍，引擎直接 bad_args 拒跑）。
+    if "in_universe" in df.columns:
+        MEM = piv("in_universe").fillna(0).astype(bool)
+    else:
+        MEM = P.notna()
+    tradable = P.notna() & Q.notna() & (Q > float(p.get("min_qv", 20e6))) & MEM
     r_f = _pct_rank(F.where(tradable))
     r_t = _pct_rank(T.where(tradable))
 

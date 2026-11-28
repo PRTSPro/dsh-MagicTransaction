@@ -1,0 +1,114 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_funding_toplsr_4h",
+    "status": "registered",
+    "date": "2026-11-28",
+    "code_sha256": "0ff00398a0cfb374230e069a016dfd7b357212511e3a73887db78814a5ecbe64",
+    "note": "来源：研究层 R7 轮 h2 因子 FundingTopLSREndConcordance 的引擎版（老板 2026-11-28 指定策略化）。口径与研究层的四处偏离（资金费年化 vs 单期、阈值池 vs 滚动 top-N、arg_max vs asof、逐日 5% vs 固定只数）已在策略头注释与 .agents/docs 里登记。"
+  },
+  "logic": "拥挤端反转：当某标的「资金费率处于高分位」且「大户账户多空比也处于高分位」时，说明多头拥挤且持仓成本高——多头的边际买盘已经用完，一旦价格不再上涨就要为持仓付费，平仓压力会自我强化；镜像端「双低」（费率与多空比同时低）则是空头拥挤、存在轧空。因子只在这两个极端端点给出 ±1 分，中间三分之二的横截面恒为 0（稀疏合取），因此组合常态只有 3~5 只/腿、换手不高，收益不依赖分散度而依赖端点选得准。",
+  "entry": [
+    "可交易：`close` 有值且 `qv20 > min_qv`（20 根 4h 均成交额，绝对值）",
+    "截面分位：`r_f = (rank(funding_last)−1)/(n−1)`、`r_t` 同式（只在可交易集合内排名）",
+    "多头端：`l_f = clip((lo_q−r_f)/lo_q, 0, 1)`、`l_t` 同 ⇒ `raw = l_f·l_t − s_f·s_t`（`s_*` 是高端对称式）",
+    "分数：`score = raw · dir_flip`；`dir_flip=−1` 时做多「双高」、做空「双低」（复刻研究层实际方向）",
+    "每腿只数：`max(min_leg, round(hold_frac × 当日可评标的数))`，等权，每腿 `0.5 × gross_target`"
+  ],
+  "exit": [
+    "换仓：每 `rebalance_bars` 根重选一次目标集；掉出目标集的标的当根发 `weight=0` 平仓行",
+    "非换仓根沿用上一组目标（不逐 bar 反手）——研究层是事件驱动换仓，逐 bar 贴目标会放大成本",
+    "死区：权重偏离 < `rebalance_tol` 不动（抑制无意义调仓）",
+    "强平：由引擎按维持保证金判定（本策略 gross 0.80 × 1× 杠杆留 20% 现金，本窗口无强平）"
+  ],
+  "params": {
+    "lo_q": {
+      "type": "float",
+      "default": 0.25,
+      "desc": "低端分位（费率与大户多空比同时低于它 ⇒ 双低，做多端）。0.25=四分之一分位；调低更极端、样本更少"
+    },
+    "hi_q": {
+      "type": "float",
+      "default": 0.75,
+      "desc": "高端分位（两者同时高于它 ⇒ 双高，做空端）。与 lo_q 对称，0.75 是研究层 R7 h2 原值"
+    },
+    "min_qv": {
+      "type": "float",
+      "default": 20000000.0,
+      "desc": "流动性闸（20 根 4h 均成交额，USDT）。研究层是 qv_20d>20M 的阈值闸；引擎侧同样按绝对值筛"
+    },
+    "min_names": {
+      "type": "int",
+      "default": 20,
+      "desc": "截面最少可评标的数（不足则本根不排序），与研究层 MIN_CS 同义"
+    },
+    "hold_frac": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "每腿持仓比例（×当日可交易只数）。研究层 leg_frac=0.05 ⇒ 每腿 5%、多空各 5%"
+    },
+    "min_leg": {
+      "type": "int",
+      "default": 3,
+      "desc": "每腿最少只数（四舍五入后仍不足则用这个地板值），研究层 leg_min=3"
+    },
+    "rebalance_bars": {
+      "type": "int",
+      "default": 48,
+      "desc": "换仓周期（根 4h）。研究层该因子 IC 半衰期 48 根 ⇒ 同值"
+    },
+    "dir_flip": {
+      "type": "float",
+      "default": -1.0,
+      "desc": "方向：−1 = 复刻研究层卡片实际方向（ic_sign=−1，做多拥挤端）；+1 = 因子原始意图（做多双低端）"
+    },
+    "sizing_mode": {
+      "type": "str",
+      "default": "weight",
+      "desc": "定仓口径：weight = 直接给目标权重（研究层等权口径的引擎表达）"
+    },
+    "target_portfolio": {
+      "type": "bool",
+      "default": true,
+      "desc": "启用目标组合协议：决策表达的是目标权重、由引擎算差额单"
+    },
+    "weight_rebalance": {
+      "type": "bool",
+      "default": true,
+      "desc": "允许引擎按目标权重做再平衡（关掉则只在换仓根重设）"
+    },
+    "rebalance_tol": {
+      "type": "float",
+      "default": 0.005,
+      "desc": "再平衡死区（权重偏离小于它不动），防逐 bar 反复反手"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 1.0,
+      "desc": "基础杠杆（交易所整数字段的作用对象），研究期一律 1×"
+    },
+    "gross_target": {
+      "type": "float",
+      "default": 0.8,
+      "desc": "两腿合计目标敞口（0.80 = 留 20% 现金）。0.95 实测 3 次强平吃掉 30% 本金"
+    }
+  },
+  "data": [
+    "行情：`bars: \"crypto:4h\"`（UTC naive），`bars_warmup_bars: 200`",
+    "池：`universe: [\"crypto_roll:100:6M\"]` + `universe_mode: \"daily\"`（月度重排的 PIT 池，数据源物化 `bars.in_universe`，策略按它剔非成员）；研究层是 `qv_20d>20M` 阈值闸 ⇒ 近似不同口径",
+    "资金费：`funding: \"live\"`；引擎列是 `funding_last`（单期费率），研究层是年化 `funding_ann`",
+    "窗口：`period: [\"20230101\", \"20261031\"]`；`REQUIRES: {fields: [close, funding_last, qv20, top_lsr_last, in_universe], warmup_bars: 200}`"
+  ],
+  "risk": {
+    "集中度": "稀疏合取 ⇒ 常态 3~5 只/腿（组合 6~10 只），单只权重 ~10%，分散度低",
+    "杠杆": "1×；`gross_target=0.80` 留 20% 现金",
+    "资金费": "`funding: live` 真实入账；研究层该因子在付资金费（空腿付费、多腿收 carry）",
+    "回撤": "滚动 100 只池、2023–2026 全窗 −61.1%（读数来自 2026-11-28 16:41 run）"
+  },
+  "monitor": {
+    "预期持有": "48 根 4h（8 日）换仓一次，非换仓根不动",
+    "预期成交": "全窗 ~1,377 笔、费用 ~1.24 万（本金 10 万）",
+    "关键告警": "① `in_universe` 未使用 ⇒ 引擎 bad_args 拒跑（滚动池必须自己过滤）；② 池的并集里有本周期无 K 线的标的 ⇒ 由 `sources.pit_absent_symbols` 剔除并 WARN；③ console 的「兑现率 0.01 unusable」是 converge 试跑遍，最终读数看 metrics.json 的 exposure.status"
+  },
+  "notes": "2026-11-28 引擎版读数（窗口 2023-01-01~2026-10-31，扣 10bp/边）：总收益 −31.62%、年化 −9.44%、夏普 −0.165、MDD −61.1%、成交 1,377、费用 12,394、exposure realization 0.9971（ok）；同池等权基准 +57.65% ⇒ 显著跑输。对照：固定 92 只表版本 −10.07%（更宽的 PIT 池更差，说明原「好看」来自窄池）。"
+}

@@ -54,8 +54,10 @@ def _load():
     return m
 
 
-def _mk_df(n_sym: int = 100, n_bar: int = 192, qv_low: int = 0) -> pd.DataFrame:
-    """合成长表：n_sym 只 × n_bar 根 4h；`qv_low` 只标的的流动性被压到闸门以下。"""
+def _mk_df(n_sym: int = 100, n_bar: int = 192, qv_low: int = 0,
+           uni_out: int = 0) -> pd.DataFrame:
+    """合成长表：n_sym 只 × n_bar 根 4h；`qv_low` 只标的流动性压到闸门以下；
+    `uni_out` 只标的置为非成员（in_universe=False，模拟滚动池当日不含它）。"""
     times = pd.date_range("2025-01-01", periods=n_bar, freq="4h")
     rows = []
     for i in range(n_sym):
@@ -69,6 +71,7 @@ def _mk_df(n_sym: int = 100, n_bar: int = 192, qv_low: int = 0) -> pd.DataFrame:
                 "funding_last": 1e-4 * (i + 1),
                 "top_lsr": 0.5 + 0.01 * i,
                 "qv20": (1.0e6 if i < qv_low else 5.0e7) + j,
+                "in_universe": i >= uni_out,
             })
     df = pd.DataFrame(rows).rename(columns={"top_lsr": "top_lsr_last"})
     return df
@@ -136,6 +139,18 @@ def main() -> int:
     ok("S6 qv20 < 20M 的标的不进候选（不是只降权）",
        bool(sc_low.iloc[0, :10].isna().all()) and int(sc_low.iloc[0].notna().sum()) == 90,
        f"{int(sc_low.iloc[0].notna().sum())}")
+
+    # ---- S8 逐日成员：非成员即使双低也不进候选 ----
+    df_out = _mk_df(uni_out=100)            # 全部非成员
+    sc_out, dec_out = _decisions(m, df_out)
+    ok("S8a in_universe=False 的标的不进候选（滚动池当日不含它）",
+       bool(sc_out.isna().all().all()) and len(dec_out) == 0,
+       f"score_nonnull={int(sc_out.notna().sum().sum())} decisions={len(dec_out)}")
+    df_mix = _mk_df(uni_out=50)             # 后 50 只是成员、前 50 只不是
+    sc_mix, _ = _decisions(m, df_mix)
+    ok("S8b 混池：只有成员拿分（成员数 = 50）",
+       bool(sc_mix.iloc[0, :50].isna().all()) and int(sc_mix.iloc[0].notna().sum()) == 50,
+       f"members={int(sc_mix.iloc[0].notna().sum())}")
 
     # ---- S7 无前视 ----
     fut = df[df["time"] == df["time"].max()].copy()

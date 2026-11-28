@@ -991,6 +991,21 @@ def funding_periods_crypto(codes: list, period: tuple[str | None, str | None] | 
     return out, meta
 
 
+def pit_absent_symbols(con, syms, freq: str) -> list[str]:
+    """PIT 池装配容差：返回「本周期**全历史**都没有 K 线」的标的（保持传入顺序）。
+
+    为什么需要（2026-11-28 实测）：`crypto_roll:100:6M` 的成员并集 406 只里有 28 只在
+    `crypto.kline freq='4h'` 一行都没有（退市 / 从未落过 4h）⇒ 「声明即必须有 K 线」的
+    fail-closed 会让**规则池在加密域完全用不了**。口径：全历史都没有 ⇒ 剔除并 WARN；
+    有历史但窗口内缺 ⇒ 仍然报错（由调用方的 `missing` 判据负责，不在这里放行）。
+    """
+    if not syms:
+        return []
+    got = {r[0] for r in con.execute(
+        f"SELECT DISTINCT symbol FROM crypto.kline WHERE freq = ?", [str(freq)]).fetchall()}
+    return [s for s in syms if s not in got]
+
+
 def materialize_bars_crypto(strat, out_dir: Path, *,
                             period: tuple[str | None, str | None] | None = None,
                             freq: str = CRYPTO_DEFAULT_FREQ,
@@ -1235,6 +1250,18 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
         # 等值 LEFT JOIN 回 bars），差别只有一处：加密的 `time` 是**bar 起点**（1d 是当日
         # 00:00、5m 是那根 5m 的开端），而成员区间是**按日**的 ⇒ 用 `CAST(time AS DATE)` 连接。
         # 语义：当天在池 ⇒ True（当日全部 bar 一致），掉出池 ⇒ False（策略/引擎据此不交易）。
+        # ---- PIT 池装配容差（2026-11-28）----
+        # `crypto_roll:` 的成员并集会带上该周期**从未落过 K 线**的标的（退市 / 从未有 4h），
+        # 这不是拼写错误。判据：本周期全历史一行都没有 ⇒ 剔除并记账；有历史但窗口内缺 ⇒ 照旧报错。
+        _pit_absent: list[str] = []
+        if universe_mode == "daily":
+            _pit_absent = pit_absent_symbols(con, syms, freq)
+            if _pit_absent:
+                print(
+                    f"[crypto] WARN PIT 池装配：{len(_pit_absent)} 只标的在本周期（freq={freq}）"
+                    f"全历史无 K 线 ⇒ 从装配中剔除（它们本来就不在可交易集合里）："
+                    f"{_pit_absent}", file=sys.stderr)
+
         if universe_mode == "daily":
             if not intervals:
                 raise BadArgs(
@@ -1275,7 +1302,8 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
             f"加密装配为空：{len(syms)} 只 × freq={freq} × [{t0} ~ {t1}] 没有任何 K 线。"
             f"检查 ① 该周期是否已落库（`md_tools crypto status`）；"
             f"② 1m 目前只落了 20 只主流；③ 区间是否落在数据覆盖内。")
-    missing = [s for s in syms if s not in got] if not all_mode else []
+    missing = ([s for s in syms if s not in got and s not in _pit_absent]
+               if not all_mode else [])
     if missing:
         raise BadArgs(
             f"加密装配缺标的：声明 {len(syms)} 只，实得 {len(got)} 只；"
