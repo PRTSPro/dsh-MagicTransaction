@@ -890,6 +890,18 @@ PENDING_MARKERS = (
     #    而台账 re-read 时 tail 只剩末尾几行（回归 ⑦c-6⑥ 钉死这种形态）。
     "内层超时",
     "⏱ 预算用尽",
+    # 🔴 2026-12-01 加（**DEF-20261201-12 ②**，Lead 批：b6「真缺口只补一批」被记成真失败）：
+    #    生产端 = `加密覆盖自愈.py` 收尾行的**真实缺口**分支（唯一；全仓 grep 除本文件注释/夹具外 0 命中）。
+    #    实测形态（`机械_cryptoarchive_20261201-215742.json` 的 b6 tail 逐字）：
+    #      `[加密覆盖自愈] 复检：kline 缺 0｜统计族缺 3（补前 3）⇒ 仍有缺口，下一轮续`
+    #    ⇒ 记 pending（verdict=PARTIAL），不再记 FAIL。**不是放宽**，三条边界写死：
+    #      ① `PENDING_BLOCKERS` 一票否决（子步带 `失败 3` / `failed=1` / `partial_fail` ⇒ 仍 FAIL）；
+    #      ② 步时钟硬砍 `⏱ 超时（>700s）—— 已按失败计`（rc=124）⇒ 仍 FAIL（该行不含本标记）；
+    #      ③ rc=0 永不算 pending（`classify_pending` 第一道闸）；PARTIAL 仍非 0（exit=4）、
+    #         体检 ⑫ 仍非 success。
+    #    ⚠️ **T+1 未发布方向不由本标记兜**：producer 只剩未发布窗口时会自己 rc=0 ⇒ b6 记 PASS；
+    #       本标记只负责"真缺口、已补一批、明天继续"这一族。
+    "仍有缺口，下一轮续",
 )
 
 #: 「脚本自报有失败」——命中即**一律判真失败**（真失败优先于"没跑完"，这是不许放宽的那一条）。
@@ -1843,9 +1855,10 @@ DOMAIN_CARRIER_EXEMPT: dict[str, str] = {
 }
 
 #: **已登记待办缺口**（域 → (缺陷单号, 复查日)）。只许缩小 —— 见上方 ③。
-DOMAIN_CARRIER_TODO: dict[str, tuple[str, str]] = {
-    "news": ("DEF-20261031-01", "2026-12-01"),
-}
+#: 2026-12-02：摘除 `news` 过期待办（`DEF-20261031-01` 已于 2026-11-04 关闭；
+#: 复查日 2026-12-01 到期后按设计判红 ⇒ 属过期登记，不是新缺陷）。
+#: `news` 载体已就位：⑧f 已挂 ingest/main，开关 `_state\日更\启用_news.json` enabled=true（老板 11-01 批，until 12-31）。
+DOMAIN_CARRIER_TODO: dict[str, tuple[str, str]] = {}
 
 #: **"代码就位但默认关"的域**：载体脚本在 argv 里**还不够**，启用开关开着才算有载体。
 #: 为什么必须这样（Lead 2026-11-01 裁决口径的必然推论）：`8f` 步已经写进 ingest，argv 里
@@ -6750,6 +6763,49 @@ def _selftest() -> int:
         classify_pending(_b6_last, 1) is True,
         f"实得 {classify_pending(_b6_last, 1)}（False = 标记带前缀 ⇒ 只匹配逐日行、漏收尾行）")
 
+    # ── ⑦c-7 2026-12-01（**DEF-20261201-12 ②**，Lead 批）：b6「真缺口、已补一批」记 PARTIAL ──────
+    #   真实样例（**逐字**取自 `机械_cryptoarchive_20261201-215742.json` 的 b6 tail；rc=1）：
+    #   该轮子步全被游标跳过、复检只剩统计族缺 3 ⇒ 旧口径 `failed=['b6']`/FAIL（与 IMP-20261021-04 同形）。
+    #   负例化身：①拿掉本标记 ⇒ 正例立刻判红；②同行夹真失败 ⇒ 仍 FAIL；③rc=124 硬砍 ⇒ 仍 FAIL。
+    _b6_tail_real = (
+        "[加密覆盖自愈] 参考基数 522 只（status='TRADING'，与 C16 同口径）"
+        "｜窗口近 7 天｜已查 105 个 (数据集×档,日)\n"
+        "⚠ kline 缺 0 个 (档,日)｜统计族缺 3 个 (数据集,日,period)"
+        "（1h 走 REST、5m 走 metrics_5m 派生链；见 DEF-20261120-05）\n"
+        "本轮处理 1 天（共 1 天待补）：['2026-11-30']\n"
+        "计划：vision 0 组｜REST 1h 0 项｜5m 派生链 1 天｜落地 1 天｜不可补 0 项\n"
+        "⏭ 2026-11-30 metrics_raw：游标命中且证据仍在 ⇒ 跳过（--redo 可强制重跑）\n"
+        "⏭ 2026-11-30 metrics_fact：游标命中且证据仍在 ⇒ 跳过（--redo 可强制重跑）\n"
+        "⏭ 2026-11-30 stats_fact：游标命中且证据仍在 ⇒ 跳过（--redo 可强制重跑）\n"
+        "⏭ 2026-11-30 fact：游标命中且证据仍在 ⇒ 跳过（--redo 可强制重跑）\n"
+        "⏭ 2026-11-30 land：游标命中且证据仍在 ⇒ 跳过（--redo 可强制重跑）\n"
+        "[加密覆盖自愈] 复检：kline 缺 0｜统计族缺 3（补前 3）⇒ 仍有缺口，下一轮续")
+    chk("⑦c-7① 真实 b6 tail（只剩真缺口）rc=1 ⇒ 判 pending"
+        "（DEF-20261201-12 ② 正例；删标记即红）",
+        classify_pending(_b6_tail_real, 1) is True,
+        f"实得 {classify_pending(_b6_tail_real, 1)}（False = 真缺口仍被记 FAIL）")
+    _v7, _f7, _fc7, _p7, _b7 = summarize(
+        [{"id": "b5", "rc": 0, "critical": False, "pending": False, "state": "ok"},
+         {"id": "b6", "rc": 1, "critical": False, "state": "fail",
+          "tail": _b6_tail_real.splitlines()}])
+    chk("⑦c-7② summarize ⇒ PARTIAL / failed=[] / pending=['b6']（**不是 PASS**、步 rc 仍 1）",
+        _v7 == "PARTIAL" and _f7 == [] and _p7 == ["b6"] and _fc7 == [], (_v7, _f7, _p7))
+    chk("⑦c-7③ 同一 tail 混入子步真失败（`失败 3`）⇒ **仍 FAIL**（blocker 一票否决）",
+        classify_pending(_b6_tail_real + "\n  [metrics_raw 2026-11-30] rc=1"
+                         "｜完成：文件 0｜失败 3｜未跑 0", 1) is False,
+        "True = 加标记把真失败一起吞了")
+    chk("⑦c-7④ 步时钟硬砍 `⏱ 超时（>700s）—— 已按失败计` rc=124 ⇒ **仍 FAIL**（超时不许洗白）",
+        classify_pending("⏱ 超时（>700s）—— 已按失败计", 124) is False)
+    chk("⑦c-7⑤ rc=0 永不算 pending（T+1 方向由 producer 的 rc=0 保证 b6 PASS）",
+        (classify_pending(_b6_tail_real, 0) is False
+         and summarize([{"id": "b6", "rc": 0, "critical": False, "pending": False,
+                         "state": "ok", "tail": _b6_tail_real.splitlines()}])[0] == "PASS"))
+    _mk_nomark = tuple(m for m in PENDING_MARKERS if m != "仍有缺口，下一轮续")
+    _cn = (any(m in _b6_tail_real for m in _mk_nomark)
+           or any(re.search(p, _b6_tail_real) for p in PENDING_BLOCKERS))
+    chk("⑦c-7⑥ 反证：拿掉本标记的副本 ⇒ 同一 tail 无任何标记命中（标记载重、不是恒真）",
+        _cn is False, f"实得 {_cn}（True = 别的标记也命中 ⇒ 本用例证明不了载重）")
+
     # ══════════════════════════════════════════════════════════════════════════
     # ㉓ 台账 tail 的可见性（**DEF-20261103-06**，2026-11-03）
     #   实测病灶：`池库体检.py` 的输出顺序是「## 结论(❌ 硬断言) → ## 提示(34 条 ⚠️)」，
@@ -7683,22 +7739,29 @@ def _selftest() -> int:
         #      新增无载体的域 ⇒ 红；news 接上后忘了清待办 ⇒ 红；待办过复查日 ⇒ 红。
         # ══════════════════════════════════════════════════════════════════════
         _dv = domain_carrier_verdict
-        _dnow, _dwhy, _dunc = _dv()
-        chk("⑳f 今天：缺口**恰好等于**已登记待办（news / DEF-20261031-01，复查日 2026-12-01）",
-            _dnow is True and set(_dunc) == set(DOMAIN_CARRIER_TODO), (_dunc, _dwhy))
-        chk("⑳f' 待办必须是真的：news 今天确实在缺口里（不许自说自话地「已覆盖」）",
+        # 自检的 STATE 是隔离临时目录（见上方 `_use_tmp_state`）⇒ 读不到产线开关 ⇒ news 算「开关没开」。
+        # 产线形态 = ⑧f 已挂 ingest/main + `_state\日更\启用_news.json` enabled=true（老板 11-01 批，until 12-31）
+        # ⇒ 用 `gates={"news": True}` 显式给"今天"；负例方向仍用默认（开关关），证明不自我宣称已覆盖。
+        _dneg, _dnegwhy, _dunc = _dv()
+        _dprod, _dprodwhy, _dproduc = _dv(gates={"news": True})
+        chk("⑳f 今天：缺口**恰好等于**已登记待办（news 已摘 —— 载体就位 + 开关已开 ⇒ 两侧皆空）",
+            _dprod is True and _dproduc == [] and set(_dproduc) == set(DOMAIN_CARRIER_TODO),
+            (_dproduc, _dprodwhy, _dnegwhy))
+        chk("⑳f' 开关没开时 news 确实算缺口（不许自说自话地「已覆盖」）",
             "news" in _dunc, _dunc)
         _ds = carrier_scripts()
         _dm, _dmwhy, _dmunc = _dv(domains=_raw_domains() + ("__新域__",), scripts=_ds)
         chk("⑳g **新登记一个域但没人跑 ⇒ 判红**（这正是「声明 ≠ 接线」的入口）",
             _dm is False and "__新域__" in _dmunc, _dmwhy)
-        _dopen = _dv(scripts=_ds | {"快讯日更.py"}, gates={"news": True})
-        chk("⑳h news 补上载体（开关也开）而**待办没清** ⇒ 判红"
+        _dopen = _dv(scripts=_ds | {"快讯日更.py"}, gates={"news": True},
+                     todo={"news": ("DEF-20261031-01", "2099-01-01")})
+        chk("⑳h news 补上载体（开关也开）而**待办没清** ⇒ 判红（夹具：todo 显式传入）"
             "（强制本单闭环：不许接上了还让待办烂在表里）",
-            _dopen[0] is False and "news" in (_dopen[1] or ""), _dopen[1])
-        chk("⑳i 待办**过复查日** ⇒ 判红（不许永久挂着）",
-            _dv(today="20261202")[0] is False and "复查日" in _dv(today="20261202")[1],
-            _dv(today="20261202")[1])
+            _dopen[0] is False and "没清理" in (_dopen[1] or ""), _dopen[1])
+        _dexp = _dv(today="20261202", gates={"news": True},
+                    todo={"news": ("DEF-20261031-01", "2026-12-01")})
+        chk("⑳i 待办**过复查日** ⇒ 判红（不许永久挂着；夹具：todo 显式传入）",
+            _dexp[0] is False and "复查日" in _dexp[1], _dexp[1])
         chk("⑳j 载体来源同时吃 phase argv 与 BACKFILL（否则 `pool` 的调样公告会被误判成没载体）",
             {"快讯日更.py", "中证调样公告落地.py"} <= _ds, sorted(_ds)[:6])
         _i8f = {s[0]: s for s in build_steps("ingest", "20260101", "2026-01-01")}
