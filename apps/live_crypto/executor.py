@@ -143,10 +143,32 @@ def fill_price(client, symbol: str, order: dict) -> tuple[float, str]:
         return 0.0, "unknown"
 
 
-def quantize_qty(qty: Decimal, symbol_info: dict) -> Decimal | None:
-    """把数量量化到 `stepSize`；≤0 或不可量化 ⇒ None（**不许瞎发**）。"""
+def quantize_qty(qty: Decimal, symbol_info: dict, *, is_market: bool = True) -> Decimal | None:
+    """把数量量化到 `stepSize`；≤0 或不可量化 ⇒ None（**不许瞎发**）。
+
+    🔴 DEF-20261115-03（2026-12-01）：**市价单还要受 `MARKET_LOT_SIZE` 约束**。
+    病灶：旧实现只看 `LOT_SIZE`（1000BONKUSDT 的 maxQty = 10,000,000），而市价单真正生效的是
+    `MARKET_LOT_SIZE.maxQty = 100,000` ⇒ 293,493 张本地判"合法"、交易所 `-4005
+    QTY_GREATER_THAN_MAX_QTY` 拒单，轮次只记 failed=1。现在市价单取两者的**交集**（更严）：
+    step 用 `LOT_SIZE` 的（交易所按它校验倍数），min/max 取交集；越界 ⇒ **None（不发）**。
+    """
     filt = _filters(symbol_info)
     lot = filt.get("LOT_SIZE") or filt.get("MARKET_LOT_SIZE") or {}
+    mlot = filt.get("MARKET_LOT_SIZE") or {}
+    if is_market and mlot:
+        # step 仍以 LOT_SIZE 为准（缺失时用 MARKET 的）；min 取大、max 取小 = 交集
+        step = _dec(lot.get("stepSize") or mlot.get("stepSize") or "0.001")
+        mn = max([v for v in (_dec(lot.get("minQty") or "0"),
+                              _dec(mlot.get("minQty") or "0")) if v is not None] or [Decimal(0)])
+        _mx = [v for v in (_dec(lot.get("maxQty") or "0") if lot.get("maxQty") else None,
+                           _dec(mlot.get("maxQty") or "0") if mlot.get("maxQty") else None)
+               if v is not None and v > 0]
+        mx = min(_mx) if _mx else None
+    else:
+        step = _dec(lot.get("stepSize") or filt.get("stepSize") or "0.001")
+        mn = _dec(lot.get("minQty") or "0")
+        mx = _dec(lot.get("maxQty") or "0") if lot.get("maxQty") else None
+        mx = mx if (mx is not None and mx > 0) else None
     step = _dec(lot.get("stepSize") or filt.get("stepSize") or "0.001")
     if not step or step <= 0:
         return None
@@ -155,8 +177,10 @@ def quantize_qty(qty: Decimal, symbol_info: dict) -> Decimal | None:
     except (InvalidOperation, TypeError):
         return None
     out = n * step
-    mn = _dec(lot.get("minQty") or "0")
     if out <= 0 or (mn is not None and out < mn):
+        return None
+    if mx is not None and out > mx:
+        # fail-closed：越过 maxQty（市价单 = MARKET_LOT_SIZE 的那条）**不发**，而不是发出去被 -4005 拒
         return None
     return out
 
