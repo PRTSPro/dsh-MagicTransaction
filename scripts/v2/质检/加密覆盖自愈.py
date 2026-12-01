@@ -111,7 +111,8 @@ DERIVE_5M_STEPS = ("metrics_raw", "metrics_fact", "stats_fact")
 #: 这是 DEF-20261120-06「6 轮零推进」的结构性原因之一（b6 只补原始层，复检读 lake）。
 LAND_STEPS = ("fact", "land")
 #: 进度游标（DEF-20261120-06）：**按天**记住做到哪一步，下轮从断点续，而不是每轮从头扫。
-#: 陈旧保护：raw/fact 类步骤在跨轮沿用前**先看证据**（原始层有没有文件 / 事实层有没有日档）；
+#: 陈旧保护：raw 类步骤先看「原始层有没有文件」；fact 类步骤先看「**覆盖率**是否 ≥90%」
+#:（只看文件存在会被 176/522 的一天骗过去 —— DEF-20261201-12 ① 的事故现场）；
 #: `land` 步骤只在 6 小时内沿用（超过就当"可能没生效"重跑一次），并且 `--redo` 一律忽略游标。
 CURSOR_DIR = ROOT / "_state" / "加密覆盖自愈"
 CURSOR_FILE = CURSOR_DIR / "cursor.json"
@@ -295,25 +296,95 @@ def _raw_has(day: str, needle: str = "") -> bool:
         return False
 
 
-def _fact_has(dataset: str, day: str) -> bool:
-    """事实层有没有该 (dataset, 日) 的日档 parquet。"""
+#: 事实层根覆盖（**只给 `--self-test` 用**：生产恒 None ⇒ 走 `路径.FACT_ROOT`）。
+#: 用临时目录造「真 parquet 夹具」才能证明「文件存在 ≠ 覆盖达标」，而不必往生产事实层写文件。
+_FACT_ROOT_OVERRIDE: Path | None = None
+
+
+def _fact_root() -> Path:
+    if _FACT_ROOT_OVERRIDE is not None:
+        return Path(_FACT_ROOT_OVERRIDE)
+    from 路径 import FACT_ROOT
+    return Path(FACT_ROOT)
+
+
+def _fact_files(dataset: str, day: str) -> list:
+    """该 (dataset, 日) 的全部日档 parquet（没有 ⇒ []）。"""
     try:
-        from 路径 import FACT_ROOT
-        base = Path(FACT_ROOT) / "crypto" / dataset
+        base = _fact_root() / "crypto" / dataset
         if not base.is_dir():
-            return False
-        return any(base.rglob(f"{day}.parquet"))
+            return []
+        return sorted(base.rglob(f"{day}.parquet"))
     except Exception:                                          # noqa: BLE001
+        return []
+
+
+def _fact_has(dataset: str, day: str) -> bool:
+    """事实层有没有该 (dataset, 日) 的日档 parquet。
+
+    ⚠️ **只证存在、不证覆盖**（游标证据从 2026-12-01 起不再用它，见 `fact_covers`）。
+    """
+    return bool(_fact_files(dataset, day))
+
+
+def fact_symbols(dataset: str, day: str) -> int | None:
+    """该 (dataset, 日) 日档里的 **distinct symbol** 数；文件缺失/读不了 ⇒ None。
+
+    🔴 2026-12-01（DEF-20261201-12 ①）：游标证据要回答的是「这一天补够了没有」，
+    不是「文件在不在」。实测事故：11-30 只落 176/522 只，parquet 存在 ⇒ 被记 `done`
+    ⇒ 之后每轮都 `⏭ 跳过`（R11~R16 连续 6 轮 3→3 冻住）。这里读的正是 `gaps_from` 判缺口
+    用的同一个量（`count(DISTINCT symbol)`）；只读 parquet、不连 lake，也不写任何东西。
+    """
+    files = _fact_files(dataset, day)
+    if not files:
+        return None
+    try:
+        import duckdb as _dck
+        con = _dck.connect(":memory:")
+        try:
+            # 占位符按文件数展开（`read_parquet(?)` 直接传 list 在部分 duckdb 版本上不稳）
+            ph = "[" + ", ".join("?" for _ in files) + "]"
+            got = con.execute(f"SELECT count(DISTINCT symbol) FROM read_parquet({ph})",
+                              [str(p) for p in files]).fetchone()
+        finally:
+            con.close()
+        return int(got[0] or 0)
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def fact_covers(dataset: str, day: str, ref) -> bool:
+    """该日档覆盖是否达标：`distinct symbol / ref >= MIN_RATIO`（与 `gaps_from`/C16 **同口径**）。
+
+    `ref` 未知（旧游标没记 / 取不到）⇒ **False**（fail-closed：宁可多跑一轮，不许永久漏补）。
+    """
+    try:
+        ref = int(ref or 0)
+    except (TypeError, ValueError):
         return False
+    if ref <= 0:
+        return False
+    n = fact_symbols(dataset, day)
+    if n is None:
+        return False
+    return (n / ref) >= MIN_RATIO
 
 
-#: 步骤 → 证据检查（None = 只看 TTL）
+#: 步骤 → 证据检查（None = 只看 TTL）。
+#: 🔴 2026-12-01（DEF-20261201-12 ①）：三个**事实层**步骤从「只查文件存在」改成「查**覆盖率**」，
+#: 覆盖口径与 `gaps_from`/C16 逐字相同（`distinct symbol / ref >= MIN_RATIO`；ref = TRADING 标的数）。
+#: 事故现场：11-30 只落 176/522 只、parquet 存在 ⇒ 记 `done` ⇒ 游标永久 `⏭ 跳过`（R11~R16 冻住）。
+#: `ref` 在记步时写进游标（`mark_step(..., ref=ref)`）；**旧游标没有 ref ⇒ fail-closed 不跳过**
+#: （宁可多跑一轮，不许拿旧记录永久漏补）。原始层两步仍只判存在：它们的缺口口径由 `gaps_from` 管，
+#: 且 raw 可能被清理/压缩，不在这里加覆盖判据（避免造出永远补不了的红灯）。
 _CURSOR_EVIDENCE = {
     "vision": lambda d, st: _raw_has(d, ".klines."),
     "metrics_raw": lambda d, st: _raw_has(d, "metric"),
-    "fact": lambda d, st: any(_fact_has(x, d) for x in (st.get("datasets") or ["kline"])),
-    "metrics_fact": lambda d, st: _fact_has("metrics_5m", d),
-    "stats_fact": lambda d, st: all(_fact_has(x, d) for x in (st.get("datasets") or ["open_interest"])),
+    "fact": lambda d, st: all(fact_covers(x, d, st.get("ref"))
+                              for x in (st.get("datasets") or ["kline"])),
+    "metrics_fact": lambda d, st: fact_covers("metrics_5m", d, st.get("ref")),
+    "stats_fact": lambda d, st: all(fact_covers(x, d, st.get("ref"))
+                                    for x in (st.get("datasets") or ["open_interest"])),
 }
 
 
@@ -557,6 +628,54 @@ def _selftest() -> int:
     chk.append(("`--redo` 已进 guard_argv（不写进去 ⇒ 传了就被当未知参数拒）",
                 "--redo" in io.open(__file__, encoding="utf-8").read(), ""))
 
+    # 🔴 2026-12-01（DEF-20261201-12 ①）：**游标证据必须查覆盖率，不能只查文件存在**。
+    #    夹具 = 临时事实层根里一份**真 parquet**：先只写 176 只（文件存在、覆盖 34%），再写满 522 只。
+    #    判据 = 176 ⇒ 不认 done（必须重试）；522 ⇒ 可跳过（正向控制）。
+    #    ⚠️ 负例：把 `_CURSOR_EVIDENCE["metrics_fact"]` 改回 `_fact_has("metrics_5m", d)` ⇒
+    #    第 1 条当场变红（本轮已实测过这次变异，见缺陷单）。
+    import tempfile as _tf
+    import duckdb as _dck2
+    _tmp_fact = Path(_tf.mkdtemp(prefix="cov_evidence_"))
+    _ds, _day = "metrics_5m", "2026-11-30"
+    _pdir = _tmp_fact / "crypto" / _ds
+    _pdir.mkdir(parents=True, exist_ok=True)
+    _pq = _pdir / f"{_day}.parquet"
+
+    def _write_symbols(n: int) -> None:
+        _c = _dck2.connect(":memory:")
+        try:
+            _c.execute("CREATE TABLE t(symbol VARCHAR, ts TIMESTAMP)")
+            _c.executemany("INSERT INTO t VALUES (?, ?)",
+                           [(f"S{i:04d}", f"{_day} 00:00:00") for i in range(n)])
+            if _pq.exists():
+                _pq.unlink()
+            _c.execute(f"COPY t TO '{_pq.as_posix()}' (FORMAT PARQUET)")
+        finally:
+            _c.close()
+
+    _mod = sys.modules[__name__]
+    try:
+        _write_symbols(176)
+        _mod._FACT_ROOT_OVERRIDE = _tmp_fact
+        _curc = {}
+        mark_step(_curc, _day, "metrics_fact", datasets=[_ds], ref=522)
+        chk.append(("事实层只落 176/522 只（文件存在）⇒ **不许**记 done / 必须重试",
+                    cursor_can_skip(_curc, _day, "metrics_fact") is False,
+                    "176/522 = 34% < 90%"))
+        chk.append(("同一份文件：`_fact_has` 为真、`fact_covers` 为假（钉住「存在 ≠ 覆盖」）",
+                    _fact_has(_ds, _day) is True and fact_covers(_ds, _day, 522) is False, ""))
+        chk.append(("旧游标缺 `ref` ⇒ fail-closed 重试（不许拿旧记录永久跳过）",
+                    cursor_can_skip(
+                        {_day: {"metrics_fact": {"at": _now_iso(), "datasets": [_ds]}}},
+                        _day, "metrics_fact") is False, ""))
+        _write_symbols(522)
+        chk.append(("覆盖达标（522/522）⇒ 可跳过（正向控制：不是恒不跳过）",
+                    cursor_can_skip(_curc, _day, "metrics_fact") is True, ""))
+    finally:
+        _mod._FACT_ROOT_OVERRIDE = None
+        import shutil as _sh
+        _sh.rmtree(_tmp_fact, ignore_errors=True)
+
     bad = 0
     print("=" * 78)
     print("加密覆盖自愈 --self-test（离线负例：内层子进程超时）")
@@ -565,7 +684,7 @@ def _selftest() -> int:
         print(f"  {'PASS' if cond else 'FAIL'}  {name}" + ("" if cond else f"  ← {got}"))
         bad += 0 if cond else 1
     print(f"结论：{'全绿' if not bad else f'{bad} 条红'}"
-          f"（DEF-20261118-04 + DEF-20261120-05/-06）")
+          f"（DEF-20261118-04 + DEF-20261120-05/-06 + DEF-20261201-12①）")
     return 0 if not bad else 1
 
 
@@ -736,6 +855,9 @@ def _run(argv: list) -> int:
             got["steps"].append({"day": d, "step": nm, "rc": rc, "elapsed_s": _el})
             if rc == 0:
                 _extra = {"datasets": st["datasets"]} if st.get("datasets") else {}
+                # 覆盖证据用：记下**当时**的参考基数（`_CURSOR_EVIDENCE` 拿它与日档 distinct symbol
+                # 比；旧游标没这个字段 ⇒ fail-closed 重试，见该表上方注释）
+                _extra["ref"] = ref
                 mark_step(cur, d, nm, **_extra)
                 _save_cursor(cur)
 
