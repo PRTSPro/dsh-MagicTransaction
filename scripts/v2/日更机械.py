@@ -4289,7 +4289,12 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
         #    脚本内部 `_day_candidates` 再回退到上一交易日拿 T+1 发布的两融。
         ("6d",  "⑥d 东财数据中心六族",
          P("落地", "东财落地.py") + ["--date", "{day}"], [], False, 1200),
-        ("7",   "⑦指标 day", [MDT, "build-ind", "--freq", "day", "--date", "{day}"], ["5g"], True, 1800),
+        # 🔴 2026-12-01（DEF-20261112-10 ①，重签后）：`5g` 只是**软依赖 `~5g`** —— ⑤门禁 T5 红了，
+        #    ⑦指标仍按自己的前置（⑤派生数据）执行。**清单里仍保留 5g、顺序不变**，不违反 §7 的
+        #    `❌ 7 deps ["5g"]→["5"]` 禁令（那条禁的是把门禁换成数据步 5，不是禁止软化）。
+        #    「不并发」有两条代码级依据：① 相位内执行器**严格串行**（5g 跑完才轮到 7）；
+        #    ② `main/ingest/derive` 同持 `ashare` 锁键（`PHASE_LOCK`）⇒ 跨相位进程也互斥。
+        ("7",   "⑦指标 day", [MDT, "build-ind", "--freq", "day", "--date", "{day}"], ["~5g"], True, 1800),
         ("7b",  "⑦指标 30min", [MDT, "build-ind", "--freq", "30min", "--date", "{day}"], ["7"], True, 1800),
         ("7g",  "⑦门禁 T6", [PY, str(ROOT / "scripts" / "v2" / "质检" / "run_all.py"), "--only", "T6", "--no-archive"], ["7"], True, 600),
         ("8a",  "⑧财务免费源日更", P("落地", "财务免费源日更.py"), [], False, 2400),
@@ -7867,8 +7872,8 @@ def _selftest() -> int:
     #   ⇒ 2026-11-02 / 11-13 那两次「⑤门禁 T5 红 ⇒ ⑦指标整天没跑」只能事后读台账发现。
     #   负例化身：① 把 `is_gate_step` 改成只认 `质检`（丢掉 `门禁`/`run_all.py`）⇒ ㉟a 红；
     #              ② 把 `blocking_data_steps` 里的 `~` 过滤删掉 ⇒ ㉟b 的软依赖那条红；
-    #              ③ 把真实表里的 `7 ← 5g` 悄悄改成软依赖 ⇒ ㉟c 红（**欠账还清也要改这里**，
-    #                 这正是"判据跟着代码走"：改成空集就是结清）；
+    #              ③ 把真实表里的 `7 ← 5g` **改回硬依赖** ⇒ ㉟c/㉟d/㉟e 红（2026-12-01 结清后
+    #                 的形态：真表应为空集，回到硬依赖就是回归）；
     #              ④ 让 `show_plan(as_json=True)` 不打 envelope（或打两份 stdout）⇒ ㉟d 红。
     chk("㉟a 判据步口径：`质检`/`门禁`/`run_all.py` 命中；数据步命令不命中",
         (is_gate_step([PY, str(ROOT / "scripts" / "v2" / "质检" / "加密质检.py")])
@@ -7890,13 +7895,33 @@ def _selftest() -> int:
     _sts = {s[0]: s for s in build_steps("main", "20260101", "2026-01-01")}
     _mblk = blocking_data_steps(list(_sts.values()),
                                 {s[0] for s in _sts.values() if is_gate_step(s[2])})
-    chk("㉟c 真表：唯一欠账 = `7 ← 5g`（⑤门禁 T5 硬依赖 ⑦指标；**新增任何一条即红**；"
-        "12-10 ① 重签后改成空集 = 结清）",
-        _mblk == {"7": ["5g"]}, _mblk)
+    chk("㉟c 真表：`7 ← 5g` 已软化为 `~5g` ⇒ `blocking_data_steps` 为空（12-10 ① 结清；"
+        "**新增任何一条硬依赖即红**）",
+        _mblk == {}, _mblk)
     _allsoft = [("5", "⑤派生", [PY, "x.py"], [], True, 1800), _gp,
                 ("7", "⑦指标", [MDT, "build-ind"], ["~5g"], True, 1800)]
     chk("㉟b' 反向控制：全软依赖时 `blocking_data_steps` 为空（㉟c 不是恒红）",
         blocking_data_steps(_allsoft, {"5g"}) == {}, blocking_data_steps(_allsoft, {"5g"}))
+    # 🔴 2026-12-01（DEF-20261112-10 ① 重签版）：**5g 与 7 不并发 + 5g 红了 7 照跑**。
+    #    判据 = ① `7` 的 deps 里 5g 带 `~`（清单仍保留、顺序在后，main/derive 两相位一致）；
+    #    ② 5g rc=1 时 `unmet_deps` 放行（硬依赖会 skip）；③「不并发」的机制依据：
+    #    `main/ingest/derive` 同持 `ashare` 锁键。负例：摘掉 `~`（回到 12-10 原形态）⇒ ①② 红。
+    _msteps = list(_sts.values())
+    _mids = [s[0] for s in _msteps]
+    _d7 = {s[0]: s[3] for s in _msteps}.get("7", [])
+    _dsteps = list(build_steps("derive", "20260101", "2026-01-01"))
+    _dids = [s[0] for s in _dsteps]
+    _dd7 = {s[0]: s[3] for s in _dsteps}.get("7", [])
+    chk("㉟e 12-10①：`7` 对 `5g` 是软依赖（清单保留 5g、5g 在前；main/derive 两相位一致）",
+        ("~5g" in _d7 and "5g" not in _d7 and "~5g" in _dd7 and "5g" not in _dd7
+         and _mids.index("5g") < _mids.index("7")
+         and _dids.index("5g") < _dids.index("7")), (_d7, _dd7))
+    chk("㉟e' 12-10①：5g rc=1 ⇒ `unmet_deps` 放行 7（摘掉 `~` 立刻红：硬依赖会把 7 记 skipped）",
+        unmet_deps(_d7, {"5g"}) == [] and unmet_deps(["5g"], {"5g"}) == ["5g"],
+        unmet_deps(_d7, {"5g"}))
+    chk("㉟e'' 12-10①：不并发有依据 —— main/ingest/derive 同持 `ashare` 锁键",
+        PHASE_LOCK.get("main") == PHASE_LOCK.get("derive") == PHASE_LOCK.get("ingest") == "ashare",
+        {k: PHASE_LOCK.get(k) for k in ("main", "ingest", "derive")})
     _env_pl = {**os.environ, "PYTHONIOENCODING": "utf-8",
                "ADATA_MECH_STATE": str(Path(tempfile.mkdtemp(prefix="mech_st_plan35_"))),
                "ADATA_LOG_DIR": str(Path(tempfile.mkdtemp(prefix="mech_log_plan35_"))),
@@ -7908,10 +7933,10 @@ def _selftest() -> int:
         _lines = [ln for ln in (_pr_pl.stdout or "").splitlines() if ln.strip()]
         _pj = json.loads(_lines[-1]) if _lines else {}
         _pd = _pj.get("data") or {}
-        chk("㉟d 端到端 `--plan --json`：stdout 只有一份 envelope、rc=1、"
-            "`blocking_data_steps` 与真表同口径",
-            (_pr_pl.returncode == 1 and _pj.get("schema") == 1 and _pj.get("ok") is False
-             and _pd.get("blocking_data_steps") == {"main:7": ["5g"], "derive:7": ["5g"]}
+        chk("㉟d 端到端 `--plan --json`：stdout 只有一份 envelope、rc=0、"
+            "`blocking_data_steps` 与真表同口径（12-10① 结清后为空集）",
+            (_pr_pl.returncode == 0 and _pj.get("schema") == 1 and _pj.get("ok") is True
+             and _pd.get("blocking_data_steps") == {}
              and len(_lines) == 1),
             (f"rc={_pr_pl.returncode}", _pd.get("blocking_data_steps"), len(_lines)))
     finally:
