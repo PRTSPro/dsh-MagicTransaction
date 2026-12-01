@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -726,6 +727,103 @@ def check_margin_mode(state: Path, now_ms: int) -> dict:
     return _ok("P11 保证金模式", f"全部逐仓（{age / 60:.1f} 分钟前回读）｜{shown}")
 
 
+# ─────────────────── P12 `/state` 卷产物白名单（DEF-20261111-21 acceptance ⑥）───────────────────
+#
+# 2026-11-11 事故里 `/srv/adata/state/crypto/` 多出一个手建 `probe/` 目录（探针脚本），同一目录
+# 还躺着 15 个 2026-10-28 的 `_` 前缀遗留文件 —— **当时没有任何判据能发现它们**（只有"能不能写" H2）。
+# 本判据就是那个缺口：**白名单外 ⇒ 判红并点名**。
+#
+# 白名单**来源**（不是凭印象列的）：① 代码里真实落这些名字的地方（`apps/live_crypto` 全量 grep）；
+# ② 2026-12-01 对生产 `/state` 的**只读** `ls -1A` 实测（39 条）。
+STATE_WHITELIST_FILES: frozenset[str] = frozenset({
+    # 引擎状态与台账
+    "ledger.duckdb", "active_strategy.json", "version.json", "version.prev.json",
+    "reconcile.json", "accepted_gaps.json", "selfcheck_alert.json", "heartbeat.json",
+    "margin_mode.json", "liquidity.json", "liquidity_volumes.json",
+    # 轮次/水位戳
+    "magic_rounds.jsonl", "magic_last_bar", "magic_last_action.json", "magic.lock",
+    "intraday_last_bar", "scheduler.lock", "scheduler.log",
+    # 资金费与派生指标缓存（`magic.py`）
+    "funding_cache.parquet", "funding_meta.json", "funding_cursor", "funding_last_date",
+    "funding_sync_ok_at",
+    "metrics_seed.parquet", "metrics_cache.parquet", "metrics_meta.json",
+    # 探针/演练台账（DEF-20261111-21，2026-12-01 新增）
+    "probe_guard.jsonl", "exec_engine_creds.jsonl",
+})
+STATE_WHITELIST_DIRS: frozenset[str] = frozenset({
+    "magic_work",      # bars/decisions 缓存目录（`bars_cache.py`）
+    "strategies",      # 策略外置目录（`active.py` 指针指向）
+    "_archive",        # 约定归档位（改动前备份）
+})
+#: 允许的**形态**（不是名字）：DuckDB 的 wal/shm、原子写的 `.tmp`、指针的日期备份。
+STATE_WHITELIST_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^ledger\.duckdb(-wal|-shm)?$"),
+    re.compile(r"^active_strategy\.json\.bak-\d{8}$"),
+    re.compile(r".*\.tmp$"),
+)
+#: 白名单里**必须有**的条目（缺了真跑不起来）。**只 warn 不 blocked**：判红是
+#: P3（bar 闸）/P4（对账）/P7 那些检查的职责，本判据只保证"缺了不会被判绿"。
+STATE_REQUIRED: tuple[str, ...] = ("ledger.duckdb", "active_strategy.json", "version.json")
+
+
+def _state_name_allowed(name: str, *, is_dir: bool) -> bool:
+    if is_dir:
+        return name in STATE_WHITELIST_DIRS
+    if name in STATE_WHITELIST_FILES:
+        return True
+    return any(p.match(name) for p in STATE_WHITELIST_PATTERNS)
+
+
+def check_state_hygiene(state: Path) -> dict:
+    """P12：`/state` 卷**只许放白名单产物**；白名单外 ⇒ 判红并点名。
+
+    * 白名单外条目 ⇒ `blocked`（点名，最多 20 个）—— 2026-11-11 的 `probe/` 就属于这类；
+    * 白名单内该有的缺失 ⇒ `warn` 并点名（**不是绿**；判红由 P3/P4 等各自负责）；
+    * 白名单内的 **0 字节**文件 ⇒ `warn` 并点名（同上，语义归各自检查）；
+    * 目录不存在/不可读 ⇒ `unknown`（判不了 ≠ 通过）。
+    """
+    st = Path(state)
+    if not st.is_dir():
+        return _unknown("P12 状态卷卫生", f"{st} 不是目录 ⇒ 判不了（缺 state 卷或路径不对）")
+    try:
+        names = sorted(os.listdir(st))
+    except OSError as e:
+        return _unknown("P12 状态卷卫生", f"读不了 {st}：{type(e).__name__}: {e}")
+    unknown: list[str] = []
+    for n in names:
+        p = st / n
+        try:
+            is_dir = p.is_dir()
+        except OSError:
+            is_dir = False
+        if not _state_name_allowed(n, is_dir=is_dir):
+            unknown.append(n)
+    missing = [n for n in STATE_REQUIRED if not (st / n).exists()]
+    empty: list[str] = []
+    for n in names:
+        p = st / n
+        try:
+            if p.is_file() and p.stat().st_size == 0:
+                empty.append(n)
+        except OSError:
+            continue
+    if unknown:
+        head = "、".join(unknown[:20]) + ("…" if len(unknown) > 20 else "")
+        return _bad("P12 状态卷卫生",
+                    f"出现 {len(unknown)} 个**白名单外**条目：{head} ⇒ 生产 state 卷只许放部署产物"
+                    f"（`probe/`、`_diag_*.py` 这类一律不许；2026-11-11 就是它们把对账/健康搞红的）",
+                    n_unknown=len(unknown), unknown=unknown[:20])
+    notes: list[str] = []
+    if missing:
+        notes.append(f"缺 {missing}（判红由各自检查负责，本判据只点名）")
+    if empty:
+        notes.append(f"0 字节文件 {empty[:10]}（同上）")
+    if notes:
+        return _warn("P12 状态卷卫生", "；".join(notes),
+                     missing=missing, empty=empty[:10])
+    return _ok("P12 状态卷卫生", f"白名单内 {len(names)} 个条目，无外来产物")
+
+
 def preflight(*, state: Path | None = None, now_ms: int | None = None,
               strict: bool = False) -> dict:
     """跑全部检查，返回 `{verdict, blockers, checks}`。**纯只读**。"""
@@ -744,6 +842,8 @@ def preflight(*, state: Path | None = None, now_ms: int | None = None,
         check_engine_mode(),
         check_strategy_vs_limits(),
         check_margin_mode(st, now),
+        # DEF-20261111-21 acceptance ⑥：state 卷产物白名单（白名单外 ⇒ blocked 并点名）
+        check_state_hygiene(st),
     ]
     blockers = [c for c in checks if c["state"] == "blocked"]
     unknowns = [c for c in checks if c["state"] == "unknown"]

@@ -332,8 +332,10 @@ def test_warn_does_not_block():
     chk("H1 有 warn 仍可 tradable（其余全过时）", res["verdict"], "tradable")
     chk("H2 warn 既不算 blocker 也不算 unknown",
         (res["blockers"], res["unknown"]), ([], []))
+    # ⚠️ 2026-12-01：新增 P12（state 卷卫生）后，warn 列表里**可能多一条**（夹具卷缺白名单内条目）
+    #    ⇒ 这条只钉"P5 必须还在且不静默"，不再钉「warn 列表恒等于 [P5]」（那样每加一条 warn 判据就红）。
     chk("H3 但 warn 仍然显示在 checks 里（不静默）",
-        [c["id"] for c in res["checks"] if c["state"] == "warn"], ["P5 池数据"])
+        "P5 池数据" in [c["id"] for c in res["checks"] if c["state"] == "warn"], True)
 
 
 def test_rounds():

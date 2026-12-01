@@ -653,7 +653,7 @@ def filter_map(symbol_info: Mapping[str, Any]) -> dict[str, dict]:
 
 def check_order_filters(symbol_info: Mapping[str, Any], *, price: Decimal | None = None,
                         qty: Decimal | None = None, notional: Decimal | None = None,
-                        reduce_only: bool = False) -> list[str]:
+                        reduce_only: bool = False, is_market: bool = False) -> list[str]:
     """下单前**离线**校验 PRICE_FILTER / LOT_SIZE / MIN_NOTIONAL；返回问题清单（空 = 通过）。
 
     这是纯函数（不联网），`selftest.py` 用它证明"精度/最小名义价值这类拒单能被本地先挡掉"。
@@ -664,6 +664,7 @@ def check_order_filters(symbol_info: Mapping[str, Any], *, price: Decimal | None
     problems: list[str] = []
     L = f.get("LOT_SIZE") or {}
     P = f.get("PRICE_FILTER") or {}
+    M = (f.get("MARKET_LOT_SIZE") or {}) if is_market else {}
     if qty is not None:
         step = Decimal(L.get("stepSize") or "0")
         min_q = Decimal(L.get("minQty") or "0")
@@ -676,6 +677,18 @@ def check_order_filters(symbol_info: Mapping[str, Any], *, price: Decimal | None
             problems.append(f"qty={qty} < minQty={min_q}")
         if max_q and qty > max_q:
             problems.append(f"qty={qty} > maxQty={max_q}")
+        # 🔴 DEF-20261115-03：**市价单还要过 `MARKET_LOT_SIZE`**（交易所对市价单按它卡 maxQty）。
+        #    旧实现只看 LOT_SIZE ⇒ 1000BONKUSDT 293,493 张本地"合法"、交易所 -4005 拒。
+        if M:
+            m_max = Decimal(M.get("maxQty") or "0")
+            m_min = Decimal(M.get("minQty") or "0")
+            m_step = Decimal(M.get("stepSize") or "0")
+            if m_max and qty > m_max:
+                problems.append(f"qty={qty} > MARKET_LOT_SIZE.maxQty={m_max}（市价单会被 -4005 拒）")
+            if m_min and qty < m_min:
+                problems.append(f"qty={qty} < MARKET_LOT_SIZE.minQty={m_min}")
+            if m_step > 0 and (qty / m_step) != (qty / m_step).to_integral_value():
+                problems.append(f"qty={qty} 不是 MARKET_LOT_SIZE.stepSize={m_step} 的整数倍")
     if price is not None:
         tick = Decimal(P.get("tickSize") or "0")
         if price <= 0:
@@ -752,6 +765,12 @@ class UmClient(HttpClient):
         self.used_order_1m = 0
         self.call_log: list[dict] = []          # 每次请求的 (method, path, weight, status)
         self.symbols: dict[str, dict] = {}      # exchangeInfo 缓存
+        #: 🔴 探针模式（`DEF-20261111-21`）：由 `probe_guard.probe_client()` 置 True。
+        #: **生产恒 False** ⇒ 下面的 `_refuse_if_probe_on_live()` 是空操作（零行为变化）。
+        #: 置 True 后，任何下单/条件单在**发请求之前**都要过「不许打实盘账户」的硬校验。
+        self.probe_mode = False
+        self.probe_state_dir: str | None = None
+        self.probe_purpose: str = ""
 
     # -- 凭据 / 打码 ---------------------------------------------------------------
     def _redact(self, text: str) -> str:
@@ -771,6 +790,25 @@ class UmClient(HttpClient):
             raise UmConfigError(f"缺少 API key：请设置环境变量 {ENV_KEY}（不许写进文件/命令行）")
         if not self._api_secret:
             raise UmConfigError(f"缺少 API secret：请设置环境变量 {ENV_SECRET}")
+
+    def _refuse_if_probe_on_live(self) -> None:
+        """探针客户端的**下单前硬校验**（`DEF-20261111-21`）。
+
+        * 非探针客户端（生产）⇒ **立即返回，零行为变化**；
+        * 探针客户端 ⇒ 交给 `probe_guard.require_sandbox_account()` 判：目标不是沙箱、
+          或凭据与引擎凭据同指纹 ⇒ 抛 `ProbeRefused`（**在发请求之前**）并留痕。
+
+        为什么放在这里（纵深防御）：`probe_guard.probe_client()` 是唯一入口，但入口之外
+        仍可能有人直接 `UmClient(env="live")` 再手动置 `probe_mode=True` —— 这一层兜住。
+        """
+        if not getattr(self, "probe_mode", False):
+            return
+        from .probe_guard import require_sandbox_account           # noqa: PLC0415
+
+        require_sandbox_account(env=self.env, api_key=self._api_key,
+                                base_url=self.base_url,
+                                purpose=str(getattr(self, "probe_purpose", "") or ""),
+                                state_dir=getattr(self, "probe_state_dir", None))
 
     def __repr__(self) -> str:                  # 凭据永不出现在 repr 里
         return (f"UmClient(env={self.env!r}, key={'***' if self._api_key else None}, "
@@ -1238,6 +1276,8 @@ class UmClient(HttpClient):
             raise UmConfigError(
                 f"new_client_order_id 非法（官方规则 ^[\\.A-Z:/a-z0-9_-]{{1,36}}$）："
                 f"{new_client_order_id!r} —— 必须由调用方给出，本模块不自动生成")
+        # 🔴 探针纵深防御（DEF-20261111-21）：非探针客户端 = 空操作（生产零影响）。
+        self._refuse_if_probe_on_live()
         m = order_type.upper()
         pairs: list[tuple[str, Any]] = [("symbol", symbol), ("side", side.upper()), ("type", m),
                                         ("newClientOrderId", new_client_order_id)]
@@ -1386,6 +1426,8 @@ class UmClient(HttpClient):
         """
         if not valid_client_order_id(client_algo_id):
             raise UmConfigError(f"clientAlgoId 非法：{client_algo_id!r}")
+        # 🔴 探针纵深防御（DEF-20261111-21）：非探针客户端 = 空操作。
+        self._refuse_if_probe_on_live()
         tp = trigger_price if isinstance(trigger_price, Decimal) else Decimal(str(trigger_price))
         pairs: list[tuple[str, Any]] = [
             ("algoType", "CONDITIONAL"), ("symbol", symbol), ("side", side.upper()),
