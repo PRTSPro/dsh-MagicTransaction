@@ -72,6 +72,14 @@ PY = sys.executable or str(ROOT / ".venv" / "Scripts" / "python.exe")
 DEFAULT_JOBS = 6
 MAX_JOBS = 8
 
+#: 提交顺序：只把**已知最长**的目标提到最前（`TARGETS` 的其余条目仍按登记顺序）。
+#: 依据（2026-12-01 实测）：`日更机械 --self-test` **106.5s** 是当前唯一长板，而它登记在第 57 位
+#: ⇒ 6 路并发也要白等 ~50s 才起跑，把本域墙钟抬到 ~156s。**只提前这一个**，不做全量 LPT：
+#: 2026-12-01 实测全量 LPT（6 个重目标同时点火）会让 `业务层重建` 的 DuckDB 夹具偶发 FAIL
+#: （32.4s 假红；单跑 23.9s PASS、5 路负载复跑 39.1s PASS）⇒ 宁可只做最小干预。
+#: ⚠️ 这里只影响**谁先占工作线程**；结果的收集与输出仍按 `TARGETS` 登记顺序。
+PRIORITY = ("日更机械",)
+
 
 def _default_jobs() -> int:
     """`--jobs` 缺省值：env `ADATA_SELFTEST_JOBS` 优先，坏值回落缺省，夹在 [1, MAX_JOBS]。"""
@@ -630,8 +638,7 @@ def _run_all(targets, jobs, timeout, *, runner=None, on_result=None) -> list:
     🔴 这是**调度**改动，判据一条不改（`DEF-20261201-09`）：
       · 每个目标仍是独立子进程 + 自己的 `--timeout`，rc/超时/「脚本不存在」全由 `_run_one` 原样给出；
       · 结果按登记顺序 `futures[i].result()` 依次取 ⇒ 人读行序与 JSON `data.results` 顺序不变；
-      · 提交顺序 = `TARGETS` **登记顺序**（2026-12-01 实测：LPT「慢的先起」会把 6 个重目标
-        同时点火，`业务层重建` 的 DuckDB 夹具在 5 个重目标夹击下出现**偶发 FAIL** ⇒ 不用 LPT）；
+      · 提交顺序 = `PRIORITY` 里的长板先起、其余按登记顺序（只影响谁先占线程；结果仍按登记顺序）；
       · `jobs<=1` 或只有 1 个目标 ⇒ 走**完全串行**（今天的路径原样保留，回归/排障可用）。
 
     为什么用线程而不是进程：`_run_one` 的活是 `Popen().wait()`（在 C 层释放 GIL），线程池足够，
@@ -653,13 +660,13 @@ def _run_all(targets, jobs, timeout, *, runner=None, on_result=None) -> list:
             _finish(i, runner(t))
         return out
     from concurrent.futures import ThreadPoolExecutor
-    #: 提交顺序 = **TARGETS 登记顺序**（不改顺序：2026-12-01 实测 LPT「慢的先起」会把
-    #: 6 个重目标同时点火 —— `业务层重建` 的 DuckDB 夹具在 5 个重目标夹击下出现偶发 FAIL，
-    #: 而按登记顺序它第 5 个起跑、只有轻目标作伴，实测稳定）。宁可慢一点，不许偶发假红。
+    #: 提交顺序 = `PRIORITY` 里的长板先起，其余按 `TARGETS` 登记顺序（最小干预，见 `PRIORITY` 注释）。
+    head = [i for i, t in enumerate(targets) if t[0] in PRIORITY]
+    order = head + [i for i in range(len(targets)) if i not in set(head)]
     with ThreadPoolExecutor(max_workers=n) as ex:
-        futs = [ex.submit(runner, t) for t in targets]
-        for i, f in enumerate(futs):
-            _finish(i, f.result())
+        futs = {i: ex.submit(runner, targets[i]) for i in order}
+        for i in range(len(targets)):
+            _finish(i, futs[i].result())
     return out
 
 
