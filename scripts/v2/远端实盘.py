@@ -256,12 +256,39 @@ def cmd_exec(a) -> int:
     inner = " ".join(shlex.quote(x) for x in a.rest)
     if not inner:
         return _fail("remote exec", "bad_args", "缺 <命令>（例：-- live strategies --json）", a.json, 2)
+    # 🔴 2026-12-01（DEF-20261111-21，老板拍「B + 收紧」）：**缺省剥离引擎凭据**。
+    #    2026-11-11 事故 = 有人用 exec 把探针送进容器，脚本用容器里的引擎 key 直连交易所
+    #    ⇒ 14 笔无 client_order_id 的成交进了 fills。剥离之后，脚本进程里根本没有那把 key，
+    #    "用引擎账户下单"这条路不存在。确需凭据的运维动作走 `--with-engine-creds`（每次留痕）。
+    _pg = _live(["probe_guard"])
+    try:
+        _env_dec = _pg.build_exec_env(
+            with_engine_creds=bool(getattr(a, "with_engine_creds", False)),
+            purpose=str(getattr(a, "purpose", "") or ""),
+            state_dir=ROOT / "_state" / "实盘",
+            aux={"host": cfg["host"], "role": role, "cmd": inner[:300]})
+    except _pg.ProbeRefused as e:
+        _audit("exec-refused", {"host": cfg["host"], "role": role,
+                                "cmd": inner[:300], "why": str(e)[:200]}, 2)
+        return _fail("remote exec", "bad_args", str(e), a.json, 2)
+    if _env_dec["decision"] == "engine_creds":
+        # 显式告警（stderr）+ 审计（`_state/实盘/audit.jsonl`）+ 同族台账（engine_creds 那份）
+        print(f"⚠️ 本次 exec **带引擎凭据**：用途={_env_dec['record'].get('purpose')!r}"
+              f"｜who={_env_dec['record'].get('who')}｜已留痕 {_pg.EXEC_LEDGER_NAME}",
+              file=sys.stderr, flush=True)
+        _audit("exec-with-engine-creds",
+               {"host": cfg["host"], "role": role, "cmd": inner[:300],
+                "purpose": _env_dec["record"].get("purpose")}, 0)
     cmd = (f"docker exec {CONTAINERS[role]} env "
+           f"{_env_dec['flags'] + ' ' if _env_dec['flags'] else ''}"
            f"PYTHONPATH=/opt/adata/apps:/opt/adata/scripts/v2 {inner}")
     p = _ssh(cfg, cmd, timeout=a.timeout)
     rc = p.returncode
-    _audit("exec", {"host": cfg["host"], "role": role, "cmd": inner}, rc)
+    _audit("exec", {"host": cfg["host"], "role": role, "cmd": inner,
+                    "engine_creds": _env_dec["decision"]}, rc)
     _emit("remote exec", {"ok": rc == 0, "rc": rc, "role": role, "cmd": inner,
+                          "engine_creds": _env_dec["decision"],
+                          "stripped_vars": _env_dec["vars"],
                           "stdout": (p.stdout or "")[-8000:],
                           "stderr": (p.stderr or "")[-4000:]}, a.json,
           (p.stdout or "").rstrip())
@@ -860,6 +887,33 @@ def image_parity(root: Path, sha: str, img: str, files: list[str] | None = None)
             "reason": "" if not bad else "；".join(f"{r['file']}={r['status']}" for r in bad)}
 
 
+def _metrics_seed_plan(spec: dict, *, explicit: Any = None) -> dict:
+    """策略声明 `lsr_last`/`oi_last` 时，算出要**随部署上传**的 seed 与它的 sha256。
+
+    🔴 为什么必须在部署链里（`DEF-20261129-02`，2026-12-01 授权接线）：容器**没有 lake**，
+    而这两个派生列的历史段只能来自 `<state>/metrics_seed.parquet`（币安 REST 只留最近 30 天，
+    而 r5e 档窗口是 133 天）。缺它 ⇒ G4b 判 `nodata` ⇒ 拒部署；**传坏了** ⇒ 每轮静默缺输入 ⇒
+    所以上传后必须**逐字节对 sha256**，不一致就拒部署（fail-closed，不切指针）。
+    """
+    cols = spec.get("crypto_columns") or []
+    if isinstance(cols, str):
+        cols = [cols]
+    want = sorted({str(c) for c in cols if str(c) in ("lsr_last", "oi_last")})
+    if not want:
+        return {"needed_by": [], "path": "", "upload": False}
+    dep = _live(["deploy"])
+    p = Path(dep.metrics_seed_default(metrics_seed=explicit))
+    info: dict = {"needed_by": want, "path": str(p), "upload": True}
+    if p.is_file():
+        info["sha256"] = dep.sha256_of(p)
+        info["sha8"] = info["sha256"][:8]
+        info["bytes"] = p.stat().st_size
+    else:
+        info["sha256"] = ""
+        info["why"] = f"seed 不存在：{p}（先生成：python -m live_crypto.metrics_seed export …）"
+    return info
+
+
 def cmd_deploy_strategy(a) -> int:
     """**一条命令换策略**：本地闸门 G1~G4 → 上传 → 写活跃指针 → 容器内验证（不过就回滚指针）。
 
@@ -885,10 +939,21 @@ def cmd_deploy_strategy(a) -> int:
                                               n_bars)
     plan = dep.build_plan(strat, force=bool(a.force), skip_parity=bool(a.skip_parity),
                           bars_df=bars_df, long_bars=a.long_bars,
-                          report_root=Path(a.report_root) if a.report_root else None)
+                          report_root=Path(a.report_root) if a.report_root else None,
+                          metrics_seed=getattr(a, "metrics_seed", None))
     plan["research_bars"] = why
     plan["strategy_file"] = str(strat)
+    # seed（派生指标列的历史数据面）上传计划：**与 G4b 读的是同一份文件**（同一路径解析器）
+    plan["metrics_seed"] = _metrics_seed_plan(spec, explicit=getattr(a, "metrics_seed", None))
     human = dep.render(plan, target=("container" if a.apply else ""))
+    _ms = plan.get("metrics_seed") or {}
+    if _ms.get("needed_by"):
+        if _ms.get("sha256"):
+            human += (f"\n  seed（{', '.join(_ms['needed_by'])} 的历史段）：{_ms['path']}"
+                      f"（sha256 {_ms['sha8']}，{int(_ms.get('bytes') or 0) / 1024:.0f} KB）"
+                      f" → 容器 `<state>/metrics_seed.parquet`")
+        else:
+            human += f"\n  ✗ seed 缺失：{_ms['path']}（G4b 会判 nodata ⇒ 部署会被拒；先生成）"
     if bars_df is not None:
         human += f"\n  研究侧数据：{why}"
 
@@ -1045,6 +1110,34 @@ def cmd_deploy_strategy(a) -> int:
     if remote_sha != local_sha:
         _emit(cmd, {"ok": False, "steps": steps}, a.json, human + "\n✗ 远端 sha 与本地不符（传坏了）")
         return 1
+
+    # ── seed 上传（只在策略声明了 `lsr_last`/`oi_last` 时；随部署走、不入日更）──
+    # 🔴 顺序刻意在**写活跃指针之前**：seed 没传对 ⇒ 拒部署、旧策略继续跑；
+    #    若先切指针再传 seed，新策略会在「缺历史段」的状态下跑第一轮（静默缺输入）。
+    _ms = plan.get("metrics_seed") or {}
+    if _ms.get("needed_by"):
+        seed_p = Path(str(_ms.get("path") or ""))
+        if not _ms.get("sha256") or not seed_p.is_file():
+            _emit(cmd, {"ok": False, "steps": steps, "metrics_seed": _ms}, a.json,
+                  human + f"\n✗ 缺 seed（{seed_p}）⇒ 未切指针"
+                          f"（容器会缺 {', '.join(_ms['needed_by'])} 的历史段）")
+            return 1
+        steps.append({"step": "seed.put", **run_put(seed_p, remote_state)})
+        if steps[-1]["rc"] != 0:
+            _emit(cmd, {"ok": False, "steps": steps, "detail": steps[-1].get("out"),
+                        "metrics_seed": _ms}, a.json,
+                  human + "\n✗ seed 上传失败：" + (steps[-1].get("out") or "")[-300:])
+            return 1
+        rs = _ssh(cfg, f"sha256sum {remote_state}/metrics_seed.parquet | cut -d' ' -f1",
+                  timeout=60)
+        rsha = (rs.stdout or "").strip()
+        steps.append({"step": "seed.sha", "rc": 0 if rsha == _ms["sha256"] else 1,
+                      "local": _ms["sha256"][:16], "remote": rsha[:16]})
+        if rsha != _ms["sha256"]:
+            _emit(cmd, {"ok": False, "steps": steps, "metrics_seed": _ms,
+                        "sha_remote": rsha}, a.json,
+                  human + "\n✗ seed 远端 sha 与本地不符（传坏了）⇒ 拒部署，指针未切")
+            return 1
 
     act = _live(["active"])
     doc = {"name": name, "path": ctr_py, "sha256": local_sha,
@@ -1282,10 +1375,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_status)
 
-    p = sub.add_parser("exec", help="在容器内跑任意 CLI（带审计）")
+    p = sub.add_parser("exec", help="在容器内跑任意 CLI（带审计；**缺省剥离引擎凭据**）")
     p.add_argument("--role", required=True, choices=list(CONTAINERS))
     p.add_argument("--json", action="store_true")
     p.add_argument("--timeout", type=float, default=300.0)
+    p.add_argument("--with-engine-creds", action="store_true",
+                   help="显式把引擎凭据带进容器（**默认剥离**；必须同时给 --purpose，每次留痕）")
+    p.add_argument("--purpose", default="",
+                   help="与 --with-engine-creds 配套的一句话用途（进审计与台账）")
     p.add_argument("rest", nargs=argparse.REMAINDER)
     p.set_defaults(fn=cmd_exec)
 
@@ -1343,6 +1440,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="显式跳过 G4 窗口对拍（结果记 skipped，不伪装成 ok）")
     p.add_argument("--long-bars", type=int, default=None, help="G4 长窗口根数（缺省自动）")
     p.add_argument("--report-root", default=None, help="回测报告根（缺省 报告\回测）")
+    p.add_argument("--metrics-seed", default=None,
+                   help="派生指标列（lsr_last/oi_last）随部署上传的 seed parquet 路径；"
+                        "缺省 <state>/metrics_seed.parquet 或本机 "
+                        "_state/cache/parity_funding/metrics_seed.parquet")
     p.add_argument("--build-commit", default=None,
                    help="用哪个提交构建镜像（缺省 HEAD）；`git rev-parse` 认的写法都行")
     p.add_argument("--build-allow-dirty", action="store_true",
