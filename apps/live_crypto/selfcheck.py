@@ -879,6 +879,9 @@ def _idle_ext_last_ms(state_dir: Path) -> dict:
     * 台账 `orders.max(intent_ts)` —— **下界**：只含"真下单尝试"，全程被风控拒的
       `planned>0`、只改目标没下单的轮次在台账里**看不到** ⇒ 用它当唯一来源时空窗只会
       偏长不会偏短，叙述里必须标出"下界"。
+    * 🔴 2026-12-01（DEF-20261113-12）：台账来源**只认本系统 cid**（`executor.SYSTEM_CID_PATTERN`）。
+      病灶：外部/手工/测试单（`2026-11-13-BTCUSDT-040523A-1` 这种）也进了 `orders`，
+      兜底取全表 `max` ⇒ 6 笔外部 BTC 微单把约 44 个决策点的真实空窗清零（C11 报"0 点"）。
     """
     from . import idle as _idle                             # noqa: PLC0415
 
@@ -900,16 +903,27 @@ def _idle_ext_last_ms(state_dir: Path) -> dict:
         else:
             import duckdb                                    # noqa: PLC0415
 
+            from . import executor as _ex                     # noqa: PLC0415
+
             con = duckdb.connect(str(lp), read_only=True)
             try:
-                row = con.execute("SELECT max(intent_ts) FROM orders").fetchone()
+                cols = {r[0] for r in con.execute("DESCRIBE orders").fetchall()}
+                if "client_order_id" in cols:
+                    row = con.execute(
+                        "SELECT max(intent_ts) FROM orders "
+                        "WHERE regexp_matches(CAST(client_order_id AS VARCHAR), ?)",
+                        [_ex.SYSTEM_CID_PATTERN]).fetchone()
+                else:
+                    # 老台账没有该列 ⇒ **显式降级 + 留痕**（不许静默当成"已过滤"）
+                    notes.append("台账无 client_order_id 列 ⇒ 无法排除外部单（本值只作下界）")
+                    row = con.execute("SELECT max(intent_ts) FROM orders").fetchone()
             finally:
                 con.close()
             m = _ms_of(row[0]) if row and row[0] else None
             if m is None:
-                notes.append("台账无下单记录")
+                notes.append("台账无本系统下单记录")
             elif ts_ms is None or m > int(ts_ms):
-                ts_ms, src = m, "台账 orders.max(intent_ts)（下界：只含真下单尝试）"
+                ts_ms, src = m, "台账 orders.max(intent_ts)（本系统单；下界：只含真下单尝试）"
     except Exception as e:                                   # noqa: BLE001
         # 台账是**兜底**来源：打不开就退回水位，绝不因此判红（判据本身不依赖台账，
         # 与 C1/C4/… 那几条"台账打不开就红"的口径不同 —— 那几条的业务事实只在台账里）。

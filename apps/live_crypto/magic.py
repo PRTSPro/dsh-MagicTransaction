@@ -2402,6 +2402,23 @@ def _codes(out: dict) -> dict:
     return dict(sorted(codes.items(), key=lambda kv: -kv[1]))
 
 
+def _failed_codes(out: dict) -> dict:
+    """本轮**下单失败**的 code 计数（交易所码 `-4005` / 本地执行码 `DUPLICATE_CID` 等）。
+
+    DEF-20261115-03（2026-12-01）：与 `rejected_codes` **分格**，别混。
+    旧明细只有 `failed: 2`，1000BONKUSDT 被 `[-4005 QTY_GREATER_THAN_MAX_QTY]`
+    拒了两次也看不出码 —— 本函数补的就是这一格。
+    """
+    s = (out.get("exec") or {}).get("summary") or {}
+    if isinstance(s.get("failed_codes"), dict) and s["failed_codes"]:
+        return dict(s["failed_codes"])
+    codes: dict[str, int] = {}
+    for r in ((out.get("exec") or {}).get("failed") or []):
+        k = str(r.get("code") or "UNKNOWN")
+        codes[k] = codes.get(k, 0) + 1
+    return dict(sorted(codes.items(), key=lambda kv: -kv[1]))
+
+
 def _stops_summary(out: dict) -> dict | None:
     """把 `out["signal_stops"]` 压成轮明细里的小摘要（C12 读它）。
 
@@ -2508,6 +2525,13 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         "rejected_sample": [{"symbol": r.get("symbol"), "code": r.get("code"),
                              "reason": str(r.get("reason") or "")[:160]}
                             for r in ((out.get("exec") or {}).get("rejected") or [])[:3]],
+        # 🔴 DEF-20261115-03（2026-12-01）：失败码**单独一格**。`rejected` 是下单前被
+        #    风控/过滤器挡住；`failed` 是发出去了但没成功（交易所 `-4005` 这类）。
+        #    11-14 那两轮就是 `failed>0 且 rejected_codes={}`，等于"失败了但不知道为什么"。
+        "failed_codes": _failed_codes(out),
+        "failed_sample": [{"symbol": r.get("symbol"), "code": r.get("code"),
+                           "error": str(r.get("error") or r.get("reason") or "")[:160]}
+                          for r in ((out.get("exec") or {}).get("failed") or [])[:3]],
         "exec_on": bool(exec_on),
         "dry": bool(dry_run or not exec_on),
         # 🔴 2026-11-04（magicr5 15m 上实盘踩到）：**本轮被剔除的不可交易标的**必须留痕。

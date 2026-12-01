@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -80,6 +81,15 @@ class ExecResult:
             codes[k] = codes.get(k, 0) + 1
         if codes:
             d["rejected_codes"] = dict(sorted(codes.items(), key=lambda kv: -kv[1]))
+        # 🔴 失败码**单独一格**（DEF-20261115-03，2026-12-01）：`rejected` = 下单前被
+        #    风控/过滤器挡住（本地判据）；`failed` = 发出去了（或发之前就确定发不出去）
+        #    但没成功（交易所 `-4005` / 异常）—— 两者混一格会让"为什么没成交"又回到靠猜。
+        fcodes: dict[str, int] = {}
+        for r in self.failed:
+            k = str(r.get("code") or "UNKNOWN")
+            fcodes[k] = fcodes.get(k, 0) + 1
+        if fcodes:
+            d["failed_codes"] = dict(sorted(fcodes.items(), key=lambda kv: -kv[1]))
         # 「持有但没有任何目标」的标的数（DEF-20261027-22）：>0 说明本轮**看不清**这些仓位，
         # 是数据/策略异常的信号，**必须能被判据看见**（不是 quietly skip）。
         nt = sum(1 for s in self.skipped if s.get("reason") == "no_target")
@@ -211,6 +221,39 @@ def build_client_order_id(utc_date: str, symbol: str, seq: int,
     if tag:
         return f"{core}-{tag}-{seq}"
     return f"{core}-{seq}"
+
+
+#: 本系统 cid 的形状（= `build_client_order_id` 的**唯一产物形态**，含/不含 tag 两种历史写法）：
+#:   `<YYYYMMDD>-<SYMBOL>[-<HHMMSS>]-<seq>`
+#: 用途：把**外部/手工/测试单**从"本系统业务动作"口径里剔出去（DEF-20261113-12）。
+#: 🔴 不许在消费点另写一套正则 —— 台账兜底（`selfcheck._idle_ext_last_ms`）只认这一份。
+SYSTEM_CID_PATTERN = r"^[0-9]{8}-[A-Z0-9]+(-[0-9]{6})?-[0-9]+$"
+SYSTEM_CID_RE = re.compile(SYSTEM_CID_PATTERN)
+
+
+def is_system_cid(cid: Any) -> bool:
+    """该 `client_order_id` 是不是本系统产出的（`None`/空/外部前缀 ⇒ False）。
+
+    实测反例（2026-11-13 那 6 笔外部手工单）：`2026-11-13-BTCUSDT-040523A-1`
+    —— 第一段只有 4 位数字，永远不匹配本形状；本系统的是 `20261106-STXUSDT-001500-1`。
+    """
+    return bool(cid) and bool(SYSTEM_CID_RE.match(str(cid)))
+
+
+def _exchange_code(e: BaseException) -> str:
+    """异常 → **下单失败原因码**（`-4005` 这种字符串）；取不到返回空串（= 未知）。
+
+    优先用 `binance_um.UmError.code`（结构化字段）；老调用链只抛消息字符串时，
+    从消息里抠 `[-4005 QTY_GREATER_THAN_MAX_QTY]` 这种方括号码兜底。
+    """
+    c = getattr(e, "code", None)
+    if c is not None:
+        try:
+            return str(int(c))
+        except (TypeError, ValueError):
+            return str(c)
+    m = re.search(r"\[(-?\d+)\s+[A-Z0-9_]+\]", str(e))
+    return m.group(1) if m else ""
 
 
 def plan_orders(targets: dict[str, float], *, equity: float,
@@ -619,9 +662,15 @@ def execute(plans: list[dict], *, client, ledger, limits: risk_mod.RiskLimits,
                                "exch_order_id": exch_id, "status": str(status),
                                "price": px_fill or None, "price_source": px_src})
         except Exception as e:                              # noqa: BLE001
+            # 🔴 DEF-20261115-03（2026-12-01）：失败也必须带**原因码**，否则轮明细只有
+            #    `failed: 2`（1000BONKUSDT 被 -4005 拒了两次都看不出来）。
+            _code = _exchange_code(e)
             ledger.record_order_result(cid, None, "ERROR", {"error": f"{type(e).__name__}: {e}"})
-            res.failed.append({"symbol": sym, "cid": cid,
-                               "error": f"{type(e).__name__}: {str(e)[:200]}"})
+            _fail = {"symbol": sym, "cid": cid,
+                     "error": f"{type(e).__name__}: {str(e)[:200]}"}
+            if _code:
+                _fail["code"] = _code
+            res.failed.append(_fail)
 
     res.seconds = time.time() - t0
     if lev_errors:

@@ -386,7 +386,10 @@ def t_c11() -> None:
         con = duckdb.connect(str(d / "ledger.duckdb"))
         con.execute("CREATE TABLE orders (client_order_id VARCHAR, symbol VARCHAR, side VARCHAR,"
                     " qty DOUBLE, status VARCHAR, intent_ts VARCHAR, result_ts VARCHAR)")
-        con.execute("INSERT INTO orders VALUES ('t-1','BTCUSDT','SELL',0.1,'FILLED',?,?)",
+        # 🔴 cid 用**本系统真实形态**（`executor.build_client_order_id` 的产物）：
+        #    DEF-20261113-12 起 C11 台账兜底只认本系统前缀，`t-1` 这种假 cid 会被
+        #    正确当成"外部单"忽略 —— 那是判据的新语义，不是本用例要测的东西。
+        con.execute("INSERT INTO orders VALUES ('20261106-BTCUSDT-001500-1','BTCUSDT','SELL',0.1,'FILLED',?,?)",
                     [intent_ts, intent_ts])
         con.close()
 
