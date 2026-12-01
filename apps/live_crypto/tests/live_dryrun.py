@@ -182,6 +182,16 @@ def run(*, n_symbols: int | None, equity: float = 5000.0,
     try:
         res = magic.run_round(strategy_path=spec_path, limit=magic.DEFAULT_LIMIT,
                               now_ms=now_ms)
+        # 🔴 2026-12-01（本机验证 D）：**首轮可能因"播种+本轮 merge"的窗口竞态 fail-closed**
+        #    —— 实测同一份 8 标的、同一 state 目录：第一次 `BARS_UNAVAILABLE`（24,192 根已落盘，
+        #    但本轮窗口还没补齐），**第二次直接过**（缓存复用 ⇒ 执行层 reached、0 张真单）。
+        #    这里给一次**显式重试**（只重试"缓存窗口不足"这一类，不重试下单/风控失败），
+        #    并把它记进产物 `cache_retried` —— 不许静默重试。
+        _retried = False
+        if str(res.get("code") or "") == "BARS_UNAVAILABLE":
+            _retried = True
+            res = magic.run_round(strategy_path=spec_path, limit=magic.DEFAULT_LIMIT,
+                                  now_ms=now_ms)
     finally:
         B.UmClient, I.load_spec = orig, orig_ls
         if _prev_nar is None:
@@ -197,6 +207,12 @@ def run(*, n_symbols: int | None, equity: float = 5000.0,
     out = {
         "schema": 1, "strategy": res.get("strategy"), "symbols": len(syms),
         "seed_s": round(seed_s, 1), "run_s": round(run_s, 1), "cache": info,
+        # 首轮窗口竞态时的一次性重试（2026-12-01）；不许静默
+        "cache_retried": bool(locals().get("_retried")),
+        # 本测试按老板裁定「dry 不碰签名账户端点」⇒ 这两条路径**不覆盖**（必须如实登记）
+        "covered": {"funding_sync": False, "signal_stops": False},
+        "not_covered_reason": "ADATA_CRYPTO_NO_ACCOUNT_READS=1 ⇒ 不调 /fapi/v1/income 与 "
+                              "/fapi/v1/openAlgoOrders（签名端点）",
         "bars": res.get("bars"), "cur_bar": res.get("cur_bar"),
         "targets": res.get("targets") or {}, "absent": res.get("absent") or [],
         "plans": [{k: p.get(k) for k in ("symbol", "action", "side", "notional",
