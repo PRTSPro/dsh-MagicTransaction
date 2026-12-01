@@ -1415,7 +1415,7 @@ def _stop_trigger(price: float, symbol_info: dict) -> dict:
 
 def sync_signal_stops(client, positions, stops: dict, *, dry_run: bool = False,
                       utc_date: str | None = None, round_tag: str | None = None,
-                      strategy_tag: str = "r5e") -> dict:
+                      strategy_tag: str = "r5e", read_account: bool = True) -> dict:
     """**策略止损单即唯一止损**（2026-11-11 老板令）：把决策里的 `stop_px` 挂成交易所侧
     `STOP_MARKET(closePosition=true)`，并保证"一张不多、一张不少"。
 
@@ -1436,6 +1436,13 @@ def sync_signal_stops(client, positions, stops: dict, *, dry_run: bool = False,
 
     res: dict = {"ok": True, "kept": [], "placed": [], "canceled": [], "refused": [],
                  "not_held": [], "others": [], "n_positions": 0, "dry_run": bool(dry_run)}
+    # 🔴 2026-12-01（本机验证 D/C，老板裁「dry 跳过签名端点」）：
+    #    `/fapi/v1/openAlgoOrders` 是**签名**端点 ⇒ 真 dry 轮不读账户。
+    #    **代价（必须登记）**：dry 轮**不覆盖**"交易所侧止损挂/撤/回读"这条路径。
+    if not read_account:
+        return {**res, "ok": None, "skipped": "dry_run",
+                "note": "dry 不调 /fapi/v1/openAlgoOrders（签名端点）"
+                        "⇒ 本路径不覆盖止损挂/撤/回读"}
     held: dict = {}
     for p in positions or []:
         try:
@@ -1629,7 +1636,12 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
     #    决策文件里可能有"未来戳"的行（策略侧 4h 桶未填满也出行）⇒ 不设 as_of 就会执行未来。
     _asof_ms = None
     try:
-        _cols = set(getattr(bars_df, "columns", []) or [])
+        # 🔴 P0（DEF-20261201-11，2026-12-01）：**不许**写 `getattr(bars_df, "columns", []) or []`
+        #    —— `bars_df` 是 DataFrame，`df.columns` 是 pandas **Index**，`Index or []` 会抛
+        #    `ValueError: The truth value of a Index is ambiguous` ⇒ 整段 try 跳到 except
+        #    ⇒ `_asof_ms` 恒为 None ⇒ 退回全表 `max(time)`（= 17-02 的老病灶重新生效）。
+        #    2026-12-01 本机验证实测：`targets_from_bars` 主路径**每条都**打「as_of 取不到」。
+        _cols = set(bars_df.columns) if bars_df is not None else set()
         if "time" in _cols and len(bars_df) > 0:
             import pandas as _pd_bars                                # noqa: PLC0415
             _asof_ms = int(_pd_bars.Timestamp(bars_df["time"].max()).value // 10 ** 6)
@@ -2055,12 +2067,25 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     #    按游标增量拉（一次 `income` 只取上次右界之后的流水），幂等由 `tran_id` 去重保证。
     # 失败**不打死整轮**：`sync_funding` 自身不抛（错误放 `ok=False`），外面再兜一层；
     #    失败同时写 stderr + 进轮明细 `funding_sync`，由 selfcheck C14 判活。
+    #: 「不碰真账户」的轮次：dry 轮，或 `ADATA_CRYPTO_NO_ACCOUNT_READS=1`
+    #: （后者给"真行情 + 假交易所"的 live_dryrun 用：它要跑真执行路径，但不能碰签名账户端点）
+    _no_account_reads = bool(dry_run) or \
+        (os.environ.get("ADATA_CRYPTO_NO_ACCOUNT_READS") or "").strip() == "1"
     try:
-        out["funding_sync"] = sync_funding(client, led, st, now_ms=now_ms, force=True)
+        # 🔴 2026-12-01（本机验证 D/C，老板裁「dry 跳过签名端点」）：
+        #    `/fapi/v1/income` 是**签名**账户端点 ⇒ 真 dry 轮不碰真账户。
+        #    **代价（必须登记，不许假装覆盖）**：这轮**不覆盖资金费入账**这条路径。
+        if _no_account_reads:
+            out["funding_sync"] = {
+                "ok": None, "skipped": "no_account_reads",
+                "note": "dry/不走账户 ⇒ 不调 /fapi/v1/income（签名端点）"
+                        "⇒ 本路径不覆盖资金费入账"}
+        else:
+            out["funding_sync"] = sync_funding(client, led, st, now_ms=now_ms, force=True)
     except Exception as e:                              # noqa: BLE001
         out["funding_sync"] = {"ok": False,
                                "error": f"{type(e).__name__}: {str(e)[:200]}"}
-    if not out["funding_sync"].get("ok"):
+    if out["funding_sync"].get("ok") is False:
         print(f"[warn] 资金费入账失败（不影响本轮交易）：{out['funding_sync'].get('error')}",
               file=sys.stderr)
 
@@ -2322,6 +2347,10 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         out["signal_stops"] = sync_signal_stops(
             client, positions, _stops,
             dry_run=bool(dry_run or not exec_on),
+            # 🔴 只有**真发单**的那一轮才读账户侧止损单（签名端点）；
+            #    dry / 「不碰账户」的测试轮跳过并在产物里登记"不覆盖"
+            #    （DEF-20261201-11 同批，2026-12-01）。
+            read_account=not _no_account_reads,
             utc_date=_utc_date(now_ms),
             round_tag=(time.strftime("%H%M%S", time.gmtime(cur_bar_ms / 1000))
                        if cur_bar_ms else None))

@@ -172,12 +172,22 @@ def run(*, n_symbols: int | None, equity: float = 5000.0,
     B.UmClient = lambda *a, **k: make(300.0)          # noqa: ARG005
     if n_symbols:
         I.load_spec = lambda _p=None: dict(spec, symbols=syms)   # 子集口径一致
+    # 🔴 2026-12-01（本机验证 D/C，老板裁「dry 跳过签名端点」）：
+    #    本测试是"真行情 + 假交易所"，要跑**真执行路径**（不能传 dry_run=True，否则执行层被跳过），
+    #    但**不能碰签名账户端点**（`/fapi/v1/income`、`/fapi/v1/openAlgoOrders`）。
+    #    用显式开关告诉引擎：这轮不读账户。**代价：本测试不覆盖资金费入账与止损挂/撤/回读。**
+    _prev_nar = os.environ.get("ADATA_CRYPTO_NO_ACCOUNT_READS")
+    os.environ["ADATA_CRYPTO_NO_ACCOUNT_READS"] = "1"
     t1 = time.time()
     try:
         res = magic.run_round(strategy_path=spec_path, limit=magic.DEFAULT_LIMIT,
                               now_ms=now_ms)
     finally:
         B.UmClient, I.load_spec = orig, orig_ls
+        if _prev_nar is None:
+            os.environ.pop("ADATA_CRYPTO_NO_ACCOUNT_READS", None)
+        else:
+            os.environ["ADATA_CRYPTO_NO_ACCOUNT_READS"] = _prev_nar
     run_s = time.time() - t1
 
     info = {"symbols": seed_meta.get("symbols"), "bars": seed_meta.get("bars"),
