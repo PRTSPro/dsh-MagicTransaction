@@ -35,6 +35,7 @@ CLI：
   %PY% scripts\v2\日更机械.py --phase rawbackfill --yield-max 600   # 让路上限（秒/轮）
   %PY% scripts\v2\日更机械.py --with-lock --priority 100 -- <命令…>  # 高优先级写方（如 03:00 复盘会话）
   %PY% scripts\v2\日更机械.py --lock-probe 名字 --priority 5 --hold 3 [--json]   # 写锁诊断/自检
+  %PY% scripts\v2\日更机械.py --phase ingest --skip-proc-guard …   # 只跳过进程表启发式（文件锁照拿；仅隔离 state）
   %PY% scripts\v2\日更机械.py --alarms [--days 7] [--json]   # 放弃轮告警（饿死/让路失败）
 退出码：0 全成功 / 1 有失败或超时 / 2 bad_args / 3 等不到空闲或让路失败（本轮不写库）
 
@@ -969,8 +970,40 @@ def _uniq(seq) -> list:
     return out
 
 
+#: 🆕 2026-12-01（DEF-20261108-05 老板批）：**归档滚动**的机器标记。
+#: 生产端 = `补拉原始层.py::tail_digest()`（pool 域 -9 时 tag 写 `archive_pending cleared=N pending=M`）。
+#: 判据：速览行 rc=-9 且行内含这个标记 ⇒ 进 `archive_pending`，**不进** `unfinished`。
+ARCHIVE_MARK = "archive_pending"
+
+
+def _dedup_archive(items) -> list:
+    """按域去重（同域多行只留最后一条；保持出现顺序）。纯函数，自检 ㉙b 覆盖。"""
+    out, idx = [], {}
+    for it in items:
+        d = it.get("domain")
+        if d in idx:
+            out[idx[d]] = it
+        else:
+            idx[d] = len(out)
+            out.append(it)
+    return out
+
+
+def archive_only(dom) -> bool:
+    """该步的域级明细里**只剩归档滚动**（没有真失败、也没有没跑完）⇒ True。
+
+    用途（2026-12-01，DEF-20261108-05 老板批）：步级 rc 归一 —— pool 的 -9 是
+    "滚动存量没爬完"，不是数据缺口；只剩它时应按 PASS 记（`rc_raw` 留原值，仍可审计）。
+    ⚠️ 纯函数，自检 ㉙f 钉死；混有任何 failed/unfinished 都必须 False（真失败优先）。
+    """
+    if not isinstance(dom, dict):
+        return False
+    return (bool(dom.get("archive_pending"))
+            and not dom.get("failed") and not dom.get("unfinished"))
+
+
 def step_domains(text) -> dict:
-    r"""从**一步的完整输出**里抽「域 → rc」，分成真失败 / 未跑完两族（纯函数）。
+    r"""从**一步的完整输出**里抽「域 → rc」，分成真失败 / 没跑完 / **归档滚动** 三族（纯函数）。
 
     🔴 为什么需要（WAIT-20261119-11，2026-11-23 夜间派单 ②）：
       编排器原先把一步的 rc 当整体报、**不点名是哪个域红的** ⇒ 11-21/11-22 两轮 rawbackfill 的
@@ -981,46 +1014,93 @@ def step_domains(text) -> dict:
 
     规则（从严，与 `classify_pending` 同族）：
       · 门禁分段头 `--- 域 (rc=N) ---`：**N≠0 ⇒ 该域真失败**（N=0 只是"跑过且绿"）；
-      · 补拉原始层速览 `[速览] 域 … rc=N`：**N=-9 ⇒ 没跑完**（预算/超时用尽，设计允许），
-        **其余 N≠0 ⇒ 真失败**；
-      · 两族各自去重保序；**抽不到 = 空 = 未知**（绝不当"没有失败"用）。
+      · 补拉原始层速览 `[速览] 域 … rc=N`：
+          - `N=-9` 且行内含 `archive_pending` 标记 ⇒ **归档滚动**（pool 的滚动存量，不是缺口；
+            带 `cleared=/pending=` 计数，解析不到就记 None —— **不编数字**）；
+          - `N=-9` 其余 ⇒ **没跑完**（预算/超时用尽，设计允许）；
+          - 其余 N≠0 ⇒ **真失败**；
+      · 三族各自去重保序；**抽不到 = 空 = 未知**（绝不当"没有失败"用）。
 
     ⚠️ 只读输出、不改任何子脚本口径；台账/`--json` 新增字段是 additive，不动 `schema=1` 语义。
+    🆕 2026-12-01（DEF-20261108-05）：`archive_pending` 是**第三族**，不是"没跑完"的子集 ——
+      只剩它时步级 rc 归一 0（见 `archive_only` / `run_step`），真失败/没跑完的优先级不变。
     """
     t = str(text or "")
     bad = [m.group(1).strip() for m in _DOMAIN_GATE_RE.finditer(t) if int(m.group(2)) != 0]
-    unf = []
+    unf: list[str] = []
+    arch: list[dict] = []
     for m in _DOMAIN_RAW_RE.finditer(t):
         d, rc = m.group(1).strip(), int(m.group(2))
         if rc == RC_NOT_FINISHED:
-            unf.append(d)
+            _end = t.find("\n", m.start())
+            line = t[m.start():] if _end < 0 else t[m.start():_end]
+            if ARCHIVE_MARK in line:
+                _c = re.search(r"\bcleared=(-?\d+)\b", line)
+                _p = re.search(r"\bpending=(-?\d+)\b", line)
+                arch.append({"domain": d,
+                             "cleared": int(_c.group(1)) if _c else None,
+                             "pending": int(_p.group(1)) if _p else None})
+            else:
+                unf.append(d)
         elif rc != 0:
             bad.append(d)
-    return {"failed": _uniq(bad), "unfinished": _uniq(unf)}
+    return {"failed": _uniq(bad), "unfinished": _uniq(unf),
+            "archive_pending": _dedup_archive(arch)}
+
+
+def normalize_archive_rc(rc, dom, *, critical: bool = False,
+                         locked: bool = False, budget_skip: bool = False) -> dict:
+    """**步级 rc 归一**：只剩 archive_pending 时把 rc 记 0（纯函数，自检 ㉙j 钉死）。
+
+    返回 `{"normalized": bool, "rc": int|None, "raw_rc": int|None}`：
+    `normalized=False` ⇒ rc 原样、`raw_rc=None`（没有"原值"可留）。
+
+    ⚠️ 三个**不归一**的例外（它们各自有更强的语义，不许被归档吞掉）：
+      · `critical=True`（关键步没跑完仍是 FAIL）；
+      · `locked=True`（撞门禁单例锁 = 一个域都没跑，不是"跑过且归档滚动"）；
+      · `budget_skip=True`（尾段预留把步砍了 = 没跑完，不是归档滚动）。
+    """
+    if (rc not in (0, None) and not critical and not locked and not budget_skip
+            and archive_only(dom)):
+        return {"normalized": True, "rc": 0, "raw_rc": rc}
+    return {"normalized": False, "rc": rc, "raw_rc": None}
 
 
 def failed_domains(results) -> dict:
-    """整轮聚合 → `{"failed": [(步, 域)], "unfinished": [(步, 域)], "partial": bool}`（纯函数）。
+    """整轮聚合 → `{"failed":[(步,域)], "unfinished":[(步,域)], "archive_pending":[{…}], "partial":bool}`。
 
     先读运行时已抽好的 `step["domains"]`（真跑路径在 `run_step` 之后立刻算，**输入是完整 out**）；
     老台账/夹具没有该字段 ⇒ 退回从 `_step_tail()` 现抽，并把 `partial=True`
     （台账只留末尾十几行 ⇒ **可能抽不全**，读的人要以该步「完整输出」日志为准）。
     `partial` 只标"可能不全"，**不降低任何判定**：抽不到的域不会因此变成绿。
+
+    🆕 2026-12-01（DEF-20261108-05）：`archive_pending` 是**第三族**（归档滚动，带
+    cleared/pending 计数），与 `unfinished` 分开记；`rc=0` 但带 archive 的步也照聚
+    （pool 只剩归档滚动时步级 rc 归一 0，若按"rc=0 直接跳过"会把 counts 丢掉）。
     """
-    bad, unf, partial = [], [], False
+    bad, unf, arch, partial = [], [], [], False
     for s in results:
-        if s.get("rc") in (0, None):
-            continue
         dd = s.get("domains")
+        _has_arch = isinstance(dd, dict) and bool(dd.get("archive_pending"))
+        if s.get("rc") in (0, None) and not _has_arch:
+            continue
         if not isinstance(dd, dict):
             dd, partial = step_domains(_step_tail(s)), True
         sid = str(s.get("id"))
         bad += [(sid, str(d)) for d in (dd.get("failed") or [])]
         unf += [(sid, str(d)) for d in (dd.get("unfinished") or [])]
-    return {"failed": bad, "unfinished": unf, "partial": partial}
+        for a in (dd.get("archive_pending") or []):
+            if isinstance(a, dict):
+                arch.append({"step": sid, "domain": str(a.get("domain")),
+                             "cleared": a.get("cleared"), "pending": a.get("pending")})
+            else:
+                arch.append({"step": sid, "domain": str(a),
+                             "cleared": None, "pending": None})
+    return {"failed": bad, "unfinished": unf, "archive_pending": arch, "partial": partial}
 
 
-def terminal_summary(verdict, rc, failed_any, pending_any, busy_any, dom) -> str:
+def terminal_summary(verdict, rc, failed_any, pending_any, busy_any, dom,
+                     archive_any=None) -> str:
     r"""stdout 的**最后一条结论行**（纯函数）—— 给调度器 / 插件读的那句。
 
     🔴 为什么单独做成一行（WAIT-20261119-11 现场）：
@@ -1031,8 +1111,11 @@ def terminal_summary(verdict, rc, failed_any, pending_any, busy_any, dom) -> str
       本函数把三类**一次说清**并保证自己排在那句之后：真失败几点名域、未跑完明说"不是失败"、
       撞锁单列，末尾带 `rc=`。
 
+    🆕 2026-12-01（DEF-20261108-05）：多一族 **archive_pending**（归档滚动，pool）——
+    它**不是失败**，单独说清"清了多少/还剩多少"；只剩它时 verdict 是 PASS（步 rc 已归一 0）。
+
     ⚠️ 只影响**人读 / 调度台文案**：verdict 与退出码全由 `summarize()` / `exit_code()` 决定，
-    本函数不参与判定（判据 `--self-test` ㉙c/㉙d）。
+    本函数不参与判定（判据 `--self-test` ㉙c/㉙d/㉙i）。
     """
     bits = ["终态 " + str(verdict)]
     if failed_any:
@@ -1049,7 +1132,16 @@ def terminal_summary(verdict, rc, failed_any, pending_any, busy_any, dom) -> str
                     % (len(pending_any), ",".join(pending_any)))
     if busy_any:
         bits.append("撞锁/让路 %d 步（%s）—— 也**不是失败**" % (len(busy_any), ",".join(busy_any)))
-    if not (failed_any or pending_any or busy_any):
+    if archive_any:
+        _txt = []
+        for a in (archive_any or []):
+            if isinstance(a, dict):
+                _txt.append("%s(清 %s/剩 %s)" % (a.get("domain"),
+                                                "?" if a.get("cleared") is None else a.get("cleared"),
+                                                "?" if a.get("pending") is None else a.get("pending")))
+        bits.append("归档滚动 %d 项（%s）—— **不是失败**，下一晚继续"
+                    % (len(archive_any), "，".join(_txt) or "见台账 archive_pending"))
+    if not (failed_any or pending_any or busy_any or archive_any):
         if str(verdict) == "PASS":
             bits.append("全部成功")
         elif not str(verdict).startswith("YIELD_FAILED"):
@@ -1137,22 +1229,31 @@ def classify_lock_blocked(tail, rc) -> bool:
 
 
 def classify_lock_info(tail, rc) -> dict:
-    """撞门禁单例锁 ⇒ 返回台账用的**结构化明细** `{holder_pid, holder_age, holder_argv, waited_s}`；
-    不是锁 ⇒ `{}`（空 dict = 假值，调用方据此判"正常路径"）。
+    """撞门禁单例锁 ⇒ 返回台账用的**结构化明细**；不是锁 ⇒ `{}`（空 dict = 假值）。
 
+    字段：`holder_pid / holder_run_id / holder_started / holder_age / holder_argv / waited_s`。
     为什么要解析而不是只记一句话：事后要回答**"是谁挡的、挡了多久、我等了多久"** ——
     2026-11-08 那次只留了 `rc=4 / el=0.3s`，要靠人去翻 `门禁.py --status` 才知道
-    "是被 PID 31388 的 `--affect` 挡的、持锁 9 分钟"。解析失败**不影响判定**
-    （`classify_lock_blocked` 只看 rc 与标记），明细缺项就留 None。
+    "是被 PID 31388 的 `--affect` 挡的、持锁 9 分钟"。
+    2026-11-30（DEF-20261112-05）：门禁侧锁内容与阻塞行都补了 `run_id` / `started`
+    ⇒ 这里一并解析；**旧门禁（无这两个字段）仍可解析**，缺项留 None（归因不完整但判定不变）。
+    解析失败**不影响判定**（`classify_lock_blocked` 只看 rc 与标记）。
     """
     if not classify_lock_blocked(tail, rc):
         return {}
     t = str(tail or "")
-    info = {"holder_pid": None, "holder_age": None, "holder_argv": None, "waited_s": None}
+    info = {"holder_pid": None, "holder_run_id": None, "holder_started": None,
+            "holder_age": None, "holder_argv": None, "waited_s": None}
     m = re.search(r"已有门禁在跑：PID\s*(-?\d+)", t)
     if m:
         info["holder_pid"] = int(m.group(1))
-    m = re.search(r"已有门禁在跑：PID\s*-?\d+（([^）]*)）", t)
+    m = re.search(r"run_id=([^\s（]+)", t)
+    if m:
+        info["holder_run_id"] = m.group(1).strip()
+    m = re.search(r"started=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+)", t)
+    if m:
+        info["holder_started"] = m.group(1).strip()
+    m = re.search(r"已有门禁在跑：PID\s*-?\d+(?:\s+run_id=\S+)?(?:\s+started=\S+)?\s*（([^）]*)）", t)
     if m:
         info["holder_age"] = m.group(1).strip()
     m = re.search(r"argv=(.+)", t)
@@ -1165,6 +1266,24 @@ def classify_lock_info(tail, rc) -> dict:
         except ValueError:
             info["waited_s"] = None
     return info
+
+
+#: 撞锁且等满预算仍被占时的**明确处置**（DEF-20261112-05 §6：台账必须能回答"接下来怎么办"）
+LOCK_NEXT_ACTION = ("记 SKIP（本步未执行任何域）⇒ 08:15 批处理前补跑一次 b4："
+                    "`%PY% scripts\\v2\\质检\\门禁.py --full --yes`（或改跑 `--only` 受影响域）")
+
+
+def lock_holder_record(info: dict) -> dict:
+    """从 `classify_lock_info()` 明细里拼出 §6 要求的归因三元组 `lock_holder`。
+
+    键固定为 `run_id / started / argv / pid`（**直接可读**，不再让对方去猜 `holder_*` 前缀）；
+    缺项保留 None —— 宁可显示"None"也不编造。
+    """
+    info = info or {}
+    return {"run_id": info.get("holder_run_id"),
+            "started": info.get("holder_started"),
+            "argv": info.get("holder_argv"),
+            "pid": info.get("holder_pid")}
 
 
 def _step_is_lock_blocked(s) -> bool:
@@ -3329,20 +3448,6 @@ def _crypto_fact_dir(dataset: str, freq: str | None) -> Path:
     return d / freq if freq else d
 
 
-def crypto_fact_units(day: str) -> list[tuple[str, str | None]]:
-    """该日事实层里**实际存在**的 (dataset, freq) 单元（真扫盘，不看账本）。"""
-    out: list[tuple[str, str | None]] = []
-    for ds, freqs in (("kline", ("1m", "5m", "15m", "30m", "1h", "4h", "8h", "1d")),
-                      ("funding", (None,)), ("open_interest", (None,)),
-                      ("long_short", (None,)), ("taker_ratio", (None,)),
-                      ("metrics_5m", (None,))):
-        for fr in freqs:
-            p = _crypto_fact_dir(ds, fr) / day[:7] / f"{day}.parquet"
-            if p.is_file():
-                out.append((ds, fr))
-    return out
-
-
 def _crypto_steps_all() -> list:
     """加密的**整表**（11 步）：`cryptobatch`（08:30 主链）与 `cryptoarchive`（14:00 补跑）各自切片。
 
@@ -3505,8 +3610,12 @@ def _crypto_steps_all() -> list:
         #      那是 `crypto-batch` 任务 9,000s 上限下的**结构上限**，不是本参数没调够 ——
         #      真解是 DEF-20261112-11（按域拆独立流水线），不在本单写权。
         #    ⚠️ `--pause 0.15` 不动：降它 = 抬请求速率，无 429 实测依据；瓶颈在窗口不在 pause。
+        #    🔴 2026-12-01（DEF-20261118-08）：`加密归档源.py` 的业务层写入**缺省关**
+        #       （单里 ① 要求"缺省不 INSERT"，`--land-lake` 才写）⇒ 生产三步 b5/b5b/n2
+        #       **必须显式带旗标**，否则 funding/metrics 当天不再进湖 = 静默降级。
+        #       判据 = `加密归档源.py --self-test` ㉛e（静态扫本文件这 3 处）。
         ("b5", "加密归档源（metrics）",
-         P("落地", "加密归档源.py") + ["--datasets", "metrics",
+         P("落地", "加密归档源.py") + ["--land-lake", "--datasets", "metrics",
                                       "--budget-per-dataset", "1500", "--pause", "0.15", "--limit", "1200"],
          ["b4"], False, 1900),
         # b5b：funding + mark_price 单独一步（2026-11-16，同上）。为什么不在 b5 里一起 --：
@@ -3515,7 +3624,7 @@ def _crypto_steps_all() -> list:
         #   拆开后各自吃完即退，互不吃对方的墙钟。deps 挂在 b4（不挂 b5）：b5 因 deferred rc=1 时
         #   也不要连带跳过 funding/mark_price（它们与 metrics 的队列彼此独立）。
         ("b5b", "加密归档源（funding/mark_price）",
-         P("落地", "加密归档源.py") + ["--datasets", "funding,mark_price",
+         P("落地", "加密归档源.py") + ["--land-lake", "--datasets", "funding,mark_price",
                                       "--budget-per-dataset", "300", "--pause", "0.15", "--limit", "400"],
          ["b4"], False, 700),
         # 🔴 2026-11-11（**DEF-20261111-20**）：`--max-days` 是**单轮天数上限**、**不是**扫描窗口
@@ -3548,7 +3657,9 @@ def _crypto_steps_all() -> list:
         #      **b5 补跑通道**；当时通道里**无 b6** ⇒ 正常日 b6 的欠账顺延到次日 08:30。
         #      ✅ **2026-11-16 已把 b6 挂进通道**（见下面那段与 `CRYPTO_B5_CHANNEL`）⇒ 本条的前提现在成立。
         #    判据 = 自检 ⑬t（budget < 步超时 ⇒ 优雅 rc=1；max_days < 扫窗口 7 天 ⇒ 分批≠缩覆盖；
-        #      并钉死 1 天/300s/700s 三个现值 —— 改回 3/1150/1200 即红）。
+        #      并钉死现值 —— 2026-12-01 起 = **1 天 / 700s / 步超时 1200s**（原文 1/300/700 被
+    #      DEF-20261111-20 ② 的实测推翻：单日 391~446s > 300 ⇒ 每轮必 rc=1、7 天待补推不完）；
+    #      改回 3/1150/1200 那套旧值同样即红）。
         # 🔴 2026-11-16（dev-crypto-backfill-1116）：**b6 进 b5 补跑通道**（`CRYPTO_B5_CHANNEL`）。
         #    实测：08:30 那轮 b6 从不停在"是否有活"上，而是**被 deadline 饿死** ——
         #      pre-b5 已用 6,900~7,152s（b0 中位 5,700 + b1..b4 1,194）⇒ 到 b6 时只剩 142s
@@ -3560,8 +3671,19 @@ def _crypto_steps_all() -> list:
         #    ⚠️ 不改 `--budget 300` / 步超时 700：`max(120,300)=300` 是子进程单次上限 ⇒ 最坏 600s，
         #      700s 才让"到点优雅 rc=1"成为常态（改大到 780 会把最坏值推到 1,560s ⇒ 又被硬砍成 124）。
         #    ⚠️ 08:30 那轮的 b6 仍是"别人吃饱后剩多少给多少"（结构上限，见 ⑬t 末行）。
+        # 🔴 2026-12-01（**DEF-20261111-20 ②**，本单收口轮）：`300s/700s` 的算术不成立 ——
+        #    实测近 6 轮 b6 耗时 **391.3 / 406.2 / 421.8 / 445.8s**（11-27~11-30 归档轮），
+        #    而 `--budget 300` ⇒ 每轮都在 `stats_fact` 前「预算用尽」优雅 rc=1，
+        #    **七天窗口里的待补日永远推不完**（台账原文：「本轮处理 1 天（共 7 天待补）」）。
+        #    按本单 acceptance ② 的算术：`max_days × 单日 p95 + REST 余量 ≤ budget ≤ 步超时`：
+        #      · 单日 p95 ≈ **446s**（取实测最大，保守）⇒ budget 700 = 1.57×
+        #      · 预算检查在"每个 (数据集×日)"之前 ⇒ 在飞子进程会越界（实测最坏 121s，按 300 留余量）
+        #        ⇒ 最坏 700 + 300 = 1000 ⇒ 步超时 **1200** 才保证"到点优雅 rc=1、绝不被硬砍成 124"
+        #      · `cryptoarchive` 步超时之和 1900+700+1200 = **3,800s** ≤ 任务 9,000s（11-19 拆相位后
+        #        这一步不再计入 cryptobatch 的 6h 墙钟断言）⇒ 不挤压 b7/b8/b9、不动 6h 上界。
+        #    ⚠️ 判据一条没放宽：仍 `deferred>0 ⇒ rc=1`、真失败仍 rc=1；`--max-days 1` 与 7 天扫窗口不动。
         ("b6", "加密覆盖缺口自愈（vision/REST 补原始层 · 7 天扫窗口 / 单轮最多 1 天）",
-         Q("加密覆盖自愈.py") + ["--max-days", "1", "--budget", "300"], ["b4"], False, 700),
+         Q("加密覆盖自愈.py") + ["--max-days", "1", "--budget", "700"], ["b4"], False, 1200),
         ("b7", "加密事实层自愈（C3 fact_stale → 重做 + 重载）",
          Q("加密事实层自愈.py") + ["--apply", "--max-days", "3", "--budget", "600"],
          ["b4"], False, 900),
@@ -3807,7 +3929,7 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
             #     预算/超时同步上调：240→330s、步超时 360→460s ⇒ 3600s 节拍内仍有余量
             #     （自检 ⑬ 求和判据：960+1500+300+460 = 3220 ≤ 3600）。
             ("n2", "加密归档源（metrics 5m + 资金费归档 + 标记价补齐，滚动续跑）",
-             P("落地", "加密归档源.py") + ["--datasets", "metrics,funding,mark_price",
+             P("落地", "加密归档源.py") + ["--land-lake", "--datasets", "metrics,funding,mark_price",
                                           "--budget", "330",
                                           "--pause", "0.15", "--limit", "300"],
              [], False, 460),
@@ -3997,7 +4119,14 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
             #    **假绿**（这正是 A-02「ETF 整链不落原始层」长期存活的原因之一）。
             #    已收严为代码形态 + 剥注释 + 覆盖三种落盘机制（直连 / `_原始层助手` / `raw_domain=`）；
             #    静态检查 0.05s，放进补拉族每晚跑一次，防止有人新增取源却不接原始层。
-            ("b3", "原始层接入（代码侧）", Q("原始层接入.py"), ["b2"], False, 300),
+            # 🔴 2026-11-29（10:00 轮）：`b3` 由**硬依赖 b2** 改 **软依赖 `~b2`**。
+            #   现场：`b2` 因 RW-4 的**证据档口径不一致**连续红（`cover-weak` 被算"已修复"，
+            #   而 `--prune-ledger` 按 `PRUNE_MIN_LEVELS` 只摘 `bytes-cover`/`dir-file` ⇒ 谁也摘不掉），
+            #   却连带把 b3 **整段跳过 5 晚**（11-12 / 11-20 / 11-27 / 11-28 / 11-29）。
+            #   b3 是**代码侧静态检查**（取源脚本有没有落原始层），与 b2 的数据判读结果无关：
+            #   b2 红时它照样该跑。改软依赖后整轮 verdict 仍由 b2 的 critical 决定（可见性不变），
+            #   只是不再连累这条检查。⚠️ b2 的判据一个字没动。
+            ("b3", "原始层接入（代码侧）", Q("原始层接入.py"), ["~b2"], False, 300),
             # 🔴 2026-10-19 新增（**"常态化运维"的结构性缺口**）：**全项目门禁进机械链**。
             #
             # 起因：门禁 61 域**只由 DSH 23:00 那次 LLM 会话触发** —— 会话没跑 / 机器没开 /
@@ -4682,11 +4811,285 @@ def _capacity_summary_line() -> str | None:
         return None
 
 
-def show_plan() -> int:
-    """打印编排总表**实况**（读 Windows schtasks + DSH schedule.json，不靠记忆）。
+# ══════════════════════════════════════════════════════════════════════════════
+# **步表机器视图：`--plan --json`**（2026-11-30，DEF-20261112-10 ⑤）
+#
+# 为什么要它（缺陷单原文）：`--plan` 只打人读总表，**"数据步有没有被门禁步挡住"这件事
+#   没有任何机械判据** —— 于是 2026-11-02 / 11-13 那两次「⑤门禁 T5 红 ⇒ ⑦指标整天没跑」
+#   只能靠人事后读台账发现。老板 2026-11-12 的裁决是「只许动时序与锁，**不许改依赖关系**」，
+#   而 acceptance 又要求「5g 红 ⇒ 7 仍执行」—— 两者冲突的地方（单号 12-10 §①）归老板重签；
+#   在那之前，**至少要让"现在谁硬依赖门禁步"变成一条能判红/判绿的读数**。
+#
+# 口径（判红条件，写在这里就是唯一真相）：
+#   · **判据步**：argv 里出现 `质检` / `门禁` / `run_all.py` 任一片段（= 该步在判"数据对不对"，
+#     不是在产数据）。名单不写死 step id —— 新加一个质检步不该要人记得来改这张表；
+#   · **数据步**：同一张表里**不是**判据步的那些步；
+#   · **blocking_data_steps**：数据步的**硬依赖**（`deps` 里不带 `~` 前缀）中命中判据步的那些。
+#     ⇒ **非空即判红**（rc=1）。软依赖 `~X` 是**设计允许**的形态（先例：`~0`/`~r1`/`~p1`/`~b1`/
+#     `~b2`/`~b3`/`~8a`：判据红不该连累数据步），故**不计入** —— 这不是放水，而是它本来就
+#     不阻断下游（`unmet_deps()` 只认硬依赖）。
+#   · 判据**跨相位合并**：`gate_ids` = 全部相位里出现过的判据步 id 并集（`derive` 的 `4` 依赖
+#     `ingest` 的 `3` 这类跨族引用因此也能判到）。
+# ══════════════════════════════════════════════════════════════════════════════
 
-    这是"编排可见"的入口：谁在什么时候跑什么、载体是 Windows 还是 DSH、phase 是哪个。
+#: argv 命中即视为**判据/门禁步**的片段（唯一口径；自检 ㉟ 钉死它不能为弱化而改）。
+GATE_ARGV_HINTS = ("质检", "门禁", "run_all.py")
+
+#: `main` 的**投影相位**（同一批 step id、同一语义 ⇒ 判据集可与 `main` 共享，
+#: 跨族依赖 `derive.4 ← ingest.3` 才判得到）。其余相位**互不交叉**（id 会撞名，见 `plan_payload`）。
+_MAIN_PROJECTIONS = ("ingest", "derive")
+
+
+def is_gate_step(argv) -> bool:
+    """这一步是不是**判据/门禁步**（纯函数：只认 argv 片段，不看 step id）。"""
+    s = " ".join(str(x) for x in (argv or []))
+    return any(h in s for h in GATE_ARGV_HINTS)
+
+
+def blocking_data_steps(steps, gate_ids) -> dict:
+    """**数据步被判据步硬依赖**的清单 → `{数据步id: [判据步id…]}`（空 dict = 判据绿）。
+
+    纯函数（无 IO、不看时钟）⇒ 自检 ㉟b 用夹具直接断言"能红 / 软依赖不算"。
     """
+    out: dict[str, list[str]] = {}
+    for sid, _name, argv, deps, _crit, _tmo in steps:
+        if is_gate_step(argv):                 # 判据步自己依赖判据步不构成"数据链被挡"
+            continue
+        hit = [d for d in (deps or []) if not str(d).startswith("~") and d in gate_ids]
+        if hit:
+            out[str(sid)] = hit
+    return out
+
+
+def _resume_from_of(cur: dict | None, res: dict, sid: str) -> dict | None:
+    """`plan` 里某步的 `resume_from`（游标只读视图；没记录 ⇒ None）。"""
+    rec = ((cur or {}).get("steps") or {}).get(sid) or {}
+    if not rec:
+        return None
+    skip = (res.get("skip") or {}).get(sid) or {}
+    return {"at": rec.get("at"), "rc": rec.get("rc"), "state": rec.get("state"),
+            "verified": bool(skip.get("verified")),
+            "data_check": skip.get("why") if skip else None}
+
+
+def plan_payload(day: str, today: str) -> dict:
+    """`--plan --json` 的 `data` 段：每个相位逐步的 `deps`/`blocking_data_steps` + 汇总。
+
+    ⚠️ `build_steps()` 自己会往 stdout 打提示（如加密闸门那行）⇒ 这里**必须吞掉**，
+    否则 `--json` 的 stdout 就不是合法 JSON（机器接口的前提）。
+
+    🔴 **判据按相位闭合**（2026-11-30 实测踩到，别退回全局并集）：step id **跨相位会撞名**
+    —— `b2`/`b3`/`b4` 在 `rawbackfill` 里是【原始层质检 / 原始层接入 / 全项目门禁】，
+       在 `cryptobatch` 里却是【期望清单 / day_source / 入库】。首版用"全相位 id 并集"判，
+       当场把 cryptobatch 的纯数据步 `b3←b2`、`b4←b3` 误报成"硬依赖门禁步"（假红）。
+       现在：**每个相位只在自己的步表里认判据步**；`ingest`/`derive` 是 `main` 的投影
+       （同一批 id、同一语义）⇒ 它们的判据集 = 自己 ∪ `main`（跨族依赖 `derive.4 ← ingest.3`
+       这类才判得到）。语义不同的相位之间**不交叉**。
+    """
+    import contextlib                                            # noqa: PLC0415
+    import io as _io                                             # noqa: PLC0415
+    built: dict[str, list] = {}
+    build_errors: dict[str, str] = {}
+    for ph in PHASES:
+        buf = _io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                built[ph] = build_steps(ph, day, today)
+        except Exception as e:                                   # noqa: BLE001 —— 单相位失败不拖垮整表
+            built[ph], build_errors[ph] = [], f"{type(e).__name__}: {e}"
+    _main_ids = {s[0] for s in (built.get("main") or [])}
+    phases: dict[str, dict] = {}
+    agg: dict[str, list[str]] = {}
+    for ph, st in built.items():
+        # 判据步集合：本相位 + （投影相位）main 的同语义步
+        _universe = list(st) + (list(built.get("main") or []) if ph in _MAIN_PROJECTIONS else [])
+        gate_ids = {s[0] for s in _universe if is_gate_step(s[2])}
+        blk = blocking_data_steps(st, gate_ids)
+        # 硬依赖指向"本相位根本没有的 id" ⇒ 判不了（跨族引用）。**记录而不判绿**：
+        #   不静默吞掉（"读不到 ≠ 没问题"），但也不假红（投影相位靠晚间顺序+幂等保证）。
+        _univ_ids = {x[0] for x in _universe}
+        unresolved = sorted({d for s in st for d in (s[3] or [])
+                             if not str(d).startswith("~") and d not in _univ_ids})
+        # 🔴 2026-12-01（DEF-20261112-11 S1）：每步带 `resume_from` —— 断点游标的**只读视图**。
+        #    `null` = 游标里没这一步（或不是 ok）；否则给 `{at, rc, state, verified}`，
+        #    `verified=true` 表示该步的数据复核也过了（S1 只有 b0 接了复核）。
+        _cur, _cerr = cursor_load(ph)
+        _res = resume_decision(ph, day, [s[0] for s in st])
+        for sid, hits in blk.items():
+            agg[f"{ph}:{sid}"] = hits
+        phases[ph] = {
+            "steps": [{"id": s[0], "name": s[1], "deps": list(s[3] or []),
+                       "critical": bool(s[4]), "timeout_s": s[5],
+                       "gate": is_gate_step(s[2]),
+                       "blocking_data_steps": blk.get(s[0], []),
+                       "resume_from": _resume_from_of(_cur, _res, s[0]),
+                       "argv": subprocess.list2cmdline(list(s[2] or []))}
+                      for s in st],
+            "blocking_data_steps": blk,
+            "unresolved_hard_deps": unresolved,
+            "resume": {"cursor": _res["cursor"], "note": _res["note"],
+                       "would_skip": sorted(_res["skip"])},
+        }
+    return {"day": day, "today": today,
+            "gate_argv_hints": list(GATE_ARGV_HINTS),
+            "gate_steps_by_phase": {ph: sorted({s[0] for s in (built.get(ph) or [])
+                                                if is_gate_step(s[2])}) for ph in built},
+            "phases": phases,
+            "blocking_data_steps": agg,
+            "blocking_total": len(agg),
+            "order_policy": ("数据步之间可硬依赖；数据步↔判据步之间**只许软依赖 `~X`**"
+                             "（判据红不许把数据链整段跳过）。见 docs\\日更编排.md §优先序"),
+            "build_errors": build_errors}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 断点续跑游标（DEF-20261112-11 S1，2026-12-01）
+#
+# 为什么：cryptobatch 一轮 9,000s 里 b0 就吃 5,200~5,900s，而**任一步失败即整轴重来** ——
+#   11-29 b1 rc=124 打满 1800s ⇒ b2/b3/b4/b7 全 `skipped(上游失败)`，次日仍从 b0 重跑。
+# 设计（只加“跳过已完成步”的能力，**不改任何步内 argv/业务逻辑**）：
+#   · 游标 = `_state\日更\游标\<phase>.json`（每相位一份，原子写 .tmp + os.replace）；
+#   · 每次真跑成功一步就记 `{state,rc,at,elapsed_s}`；
+#   · `--resume` 时：游标**坏 / 缺 / 日期不匹配 ⇒ fail-closed 全跑**（绝不当“都完成”）；
+#     否则只跳过「游标 state=ok **且**（未接复核 或 数据复核通过）」的步；
+#   · **不传 `--resume` ⇒ 执行路径与今天逐字相同**（这一点是硬要求，回滚零成本）。
+#   · S1 只接 b0 的数据复核（原始层该 UTC 日目录非空）；其余步暂以游标为准，plan 里
+#     `resume_from.verified=false` 明示 —— 补各自复核是 S2 的事。
+# ══════════════════════════════════════════════════════════════════════════════
+CURSOR_DIR = ROOT / "_state" / "日更" / "游标"
+CURSOR_SCHEMA = 1
+
+
+def _iso_now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def cursor_file(phase: str, root: Path | None = None) -> Path:
+    """游标文件路径（`--cursor-dir` 可改根；测试/演练必须用它，别碰生产游标）。"""
+    return Path(root or CURSOR_DIR) / f"{phase}.json"
+
+
+def cursor_load(phase: str, root: Path | None = None) -> tuple[dict | None, str | None]:
+    """读游标 → `(doc, error)`。文件不存在 ⇒ `(None, None)`；坏 ⇒ `(None, 原因)`（fail-closed）。"""
+    p = cursor_file(phase, root)
+    if not p.exists():
+        return None, None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:                                       # noqa: BLE001
+        return None, f"{type(e).__name__}: {str(e)[:120]}"
+    if not isinstance(doc, dict) or not isinstance(doc.get("steps"), dict):
+        return None, "结构不对（缺 steps 对象）"
+    try:
+        schema = int(doc.get("schema") or 0)
+    except Exception:                                            # noqa: BLE001
+        schema = -1
+    if schema != CURSOR_SCHEMA:
+        return None, f"schema 不认识：{doc.get('schema')!r}"
+    return doc, None
+
+
+def cursor_write_step(phase: str, day: str, sid: str, *, state: str, rc, elapsed_s,
+                      root: Path | None = None, run_id: str = "") -> None:
+    """记一步的终态（原子写）。`state` 只允许 `ok` / `fail`（skipped 不记 —— 没做就是没做）。"""
+    p = cursor_file(phase, root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    doc, err = cursor_load(phase, root)
+    if err or doc is None or str(doc.get("day")) != str(day):
+        doc = {"schema": CURSOR_SCHEMA, "phase": phase, "day": str(day),
+               "run_id": run_id, "steps": {}, "updated_at": None}
+    doc["steps"][sid] = {"state": state, "rc": rc, "at": _iso_now(),
+                         "elapsed_s": round(float(elapsed_s or 0.0), 1)}
+    doc["phase"] = phase
+    doc["run_id"] = run_id or doc.get("run_id") or ""
+    doc["updated_at"] = _iso_now()
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _resume_data_ok(sid: str, day: str) -> tuple[bool | None, str]:
+    """S1 的数据复核：`True/False` = 复核过；`None` = 本步暂未接复核（以游标为准）。
+
+    ⚠️ 日期有两种形态：plan/main 传 8 位（`20261130`），原始层目录是带横线（`2026-11-30`）
+    ⇒ 两种都试（只影响本函数，不改任何步 argv）。
+    """
+    if sid == "b0":
+        cands = [str(day)]
+        d8 = str(day)
+        if len(d8) == 8 and d8.isdigit():
+            cands.append(f"{d8[:4]}-{d8[4:6]}-{d8[6:]}")
+        for name in cands:
+            p = Path(RAW_ROOT) / "crypto" / name
+            try:
+                if p.is_dir() and any(p.iterdir()):
+                    return True, f"raw {p}"
+            except OSError as e:                                 # noqa: BLE001
+                return False, f"raw {p} 读不到（{e}）"
+        return False, f"raw {Path(RAW_ROOT) / 'crypto' / cands[-1]} 空/不存在"
+    return None, "未接复核"
+
+
+def resume_decision(phase: str, day: str, step_ids: list[str], *,
+                    root: Path | None = None) -> dict:
+    """纯函数（不写盘）：算 `--resume` 该跳过哪些步 → `{skip, run, cursor, note}`。
+
+    规则（DEF-20261112-11 S1）：
+      · 游标坏 / 缺 / 日期不匹配 ⇒ **全跑**（`cursor` 记 bad/missing/stale + note 写原因）；
+      · 否则跳过 `state == ok` 且（未接复核 或 复核通过）的步；失败/未记录的照跑；
+      · 复核不过 ⇒ 重跑并记 note（"游标说做了、数据不在" = 最该抓的假续跑）。
+    """
+    out: dict = {"skip": {}, "run": list(step_ids), "cursor": "missing", "note": ""}
+    doc, err = cursor_load(phase, root)
+    if err:
+        out["cursor"] = "bad"
+        out["note"] = f"游标坏（{err}）⇒ fail-closed 全跑"
+        return out
+    if doc is None:
+        out["note"] = "无游标 ⇒ 全跑"
+        return out
+    if str(doc.get("day")) != str(day):
+        out["cursor"] = "stale"
+        out["note"] = f"游标日期 {doc.get('day')!r} ≠ 本日 {day!r} ⇒ 全跑"
+        return out
+    out["cursor"] = "ok"
+    notes: list[str] = []
+    for sid in step_ids:
+        rec = (doc.get("steps") or {}).get(sid) or {}
+        if rec.get("state") != "ok":
+            continue
+        ok, why = _resume_data_ok(sid, day)
+        if ok is None:
+            out["skip"][sid] = {"at": rec.get("at"), "verified": False, "why": why}
+        elif ok:
+            out["skip"][sid] = {"at": rec.get("at"), "verified": True, "why": why}
+        else:
+            notes.append(f"{sid} 游标 ok 但复核不过（{why}）⇒ 重跑")
+    out["run"] = [s for s in step_ids if s not in out["skip"]]
+    if notes:
+        out["note"] = "；".join(notes)
+    return out
+
+
+def show_plan(as_json: bool = False) -> int:
+    """编排可见性入口：人读总表实况（Windows + DSH 任务）/ `--json` 的步表机器视图。
+
+    2026-11-30（DEF-20261112-10 ⑤）起 `--json` 输出**步表 + 判据**：
+    `data.blocking_data_steps` 非空 ⇒ `ok=false` + **rc=1**（"数据步被门禁步硬依赖"判红）。
+    """
+    if as_json:
+        from _cli import emit_envelope                          # noqa: PLC0415（D3：envelope 只许一份实现）
+        _day = latest_fact_day()
+        _today = datetime.now().strftime("%Y-%m-%d")
+        _pl = plan_payload(_day, _today)
+        _ok = (_pl["blocking_total"] == 0) and not _pl["build_errors"]
+        emit_envelope("日更机械 --plan", _ok, data=_pl,
+                      code=("" if _ok else "blocking_data_steps"),
+                      msg=("" if _ok else
+                           f"{_pl['blocking_total']} 个数据步硬依赖判据步："
+                           + "；".join(f"{k}←{','.join(v)}"
+                                      for k, v in list(_pl["blocking_data_steps"].items())[:5])))
+        return 0 if _ok else 1
     print("=" * 96)
     print("A-data 更新编排总表（实况）")
     print("=" * 96)
@@ -4729,6 +5132,18 @@ def show_plan() -> int:
     print("机械式 phase（本编排器）：" + " / ".join(PHASES))
     print("  用法：%PY% scripts\\v2\\日更机械.py --phase <phase> [--dry-run] [--only id,id]")
     print("  质检类留在 DSH（判断/定性/报告），机械式一律走本编排器 + Windows 计划任务。")
+    # 🆕 2026-11-30（DEF-20261112-10 ⑤）：**数据步有没有被门禁步硬依赖** —— 判据在这里就报一次，
+    #    不等到跑完才发现（`--json` 的同一条口径，能否判红见 `plan_payload` 段注释）。
+    try:
+        _blk = plan_payload(latest_fact_day(), datetime.now().strftime("%Y-%m-%d"))
+        if _blk["blocking_total"]:
+            print("  ⚠️ 数据步硬依赖判据步（判据红 ⇒ 那步整天不跑）：" + "；".join(
+                f"{k} ← {','.join(v)}" for k, v in _blk["blocking_data_steps"].items())
+                + "  ※ 允许的形态是软依赖 `~X`；机器视图：`--plan --json`（非空 ⇒ rc=1）")
+        else:
+            print("  ✓ 数据步没有被判据步硬依赖（`--plan --json` 的 blocking_data_steps 为空）")
+    except Exception as e:                                          # noqa: BLE001
+        print(f"  ⚠️ 步表判据读取失败（{type(e).__name__}: {e}）—— 不代表没有依赖问题")
     # 🆕 2026-11-23（WAIT-20261119-11 ①）：步标签口径在这里也印一遍 ——
     #   `--plan` 是"先看再跑"的入口，误解必须在这里就被拦掉（不是等跑到收尾才发现）。
     print("  ※ " + STEP_TAG_LEGEND)
@@ -5054,6 +5469,30 @@ def _selftest() -> int:
     chk("③d-2 数据步之间仍是硬依赖（②③⑥ 对 ① 不许软化）",
         all("~1" not in (_ideps.get(k) or []) for k in ("2", "3", "6")),
         {k: _ideps.get(k) for k in ("2", "3", "6")})
+    # ③d-3/③d-4/③d-5（2026-12-01，DEF-20261128-01 ①③）：derive 的派生步（7/7b/7g/9）**不许**
+    #   被前置体检 `0` 的失败阻断。机理同 ③d：`critical=False` 不影响 `unmet_deps()` ——
+    #   下游跳过只看"上游在不在 failed 里"。11-27~28 的现场是「体检红（加密历史空洞）⇒
+    #   derive 整相位 FAIL」；验收 ③ 要的是**能变红的回归**，不是一句注释。
+    #   负例化身：把 7 的 deps 改回 ["0"] ⇒ ③d-4 红；③d-5 用同一判定喂"改坏后的表"证明它**会红**
+    #   （否则这条回归就是恒真断言，等于没测）。
+    _dsteps = {s[0]: s for s in build_steps("derive", "20260101", "2026-01-01")}
+    _ddeps = {k: list(v[3]) for k, v in _dsteps.items()}
+    _DERIVED_BY_0 = ("7", "7b", "7g", "9")
+
+    def _derived_blocked_by_step0(deps_by_id: dict) -> list:
+        """假编排：体检 `0` 红、其余全绿 ⇒ 哪些派生步会被跳过（空 = 派生照跑）。"""
+        return [k for k in _DERIVED_BY_0
+                if unmet_deps(deps_by_id.get(k) or [], {"0"})]
+
+    chk("③d-3 派生步 deps 里不许出现 `0`/`~0`（体检红与派生无数据依赖，不该挂它）",
+        not [k for k in _DERIVED_BY_0
+             if "0" in (_ddeps.get(k) or []) or "~0" in (_ddeps.get(k) or [])],
+        {k: _ddeps.get(k) for k in _DERIVED_BY_0})
+    chk("③d-4 假编排（体检 0 红 + A 股事实层就绪）⇒ 7/7b/7g/9 照跑，不被整体跳过",
+        _derived_blocked_by_step0(_ddeps) == [], _derived_blocked_by_step0(_ddeps))
+    chk("③d-5 负例：把 7 的 deps 改回 ['0'] ⇒ ③d-4 必须红（回归不是恒真）",
+        _derived_blocked_by_step0(dict(_ddeps, **{"7": ["0"]})) == ["7"],
+        _derived_blocked_by_step0(dict(_ddeps, **{"7": ["0"]})))
     # ③e 结论行**显式区分「关键 / 非关键」**（2026-11-20 任务 B 方案 2；2026-11-23 改词）——
     #    背景：非关键步 rc≠0 也计入 failed ⇒ verdict=FAIL（2026-10-14 起刻意如此，**不许放宽**），
     #    但人读只看到 FAIL，容易读成"关键步挂了"（11-20 derive 就是 FAIL + failed=['0'] + failed_critical=[]）。
@@ -5106,9 +5545,25 @@ def _selftest() -> int:
     _rt = ("[速览] crypto    1218757→1218763    +6   429.0s  rc=-9  bad_rc（仍缺 0 天）\n"
            "[速览] etf         36811→36811    +0    10.3s   rc=1  bad_rc（按批/期）\n"
            "[速览] ann             355→356    +1   662.2s   rc=0  ok（仍缺 0 天）\n")
-    chk("㉙b `rc=-9`(RC_NOT_FINISHED) 归「未跑完」、其余非 0 归真失败、rc=0 两族都不进",
-        step_domains(_rt) == {"failed": ["etf"], "unfinished": ["crypto"]},
+    chk("㉙b `rc=-9`(RC_NOT_FINISHED) 归「没跑完」、其余非 0 归真失败、rc=0 三族都不进",
+        step_domains(_rt) == {"failed": ["etf"], "unfinished": ["crypto"],
+                              "archive_pending": []},
         step_domains(_rt))
+    _rt_arch = ("[速览] pool        1229→1230    +1   15.1s  rc=-9  archive_pending（按批/期）"
+                " cleared=3 pending=12\n"
+                "[速览] crypto    1289253→1289262    +9   429.0s  rc=-9  bad_rc（仍缺 0 天）\n")
+    _ad = step_domains(_rt_arch)
+    chk("㉙b-2 pool 的 -9 带 archive_pending ⇒ 进第三族（带计数）、不进没跑完；"
+        "crypto 的 -9 仍进没跑完（老板：crypto 维持现状）",
+        (_ad["failed"] == [] and _ad["unfinished"] == ["crypto"]
+         and _ad["archive_pending"] == [{"domain": "pool", "cleared": 3, "pending": 12}]), _ad)
+    chk("㉙b-3 标记缺计数 ⇒ 计数记 None（**不编 0**；未知不许写成清零）",
+        step_domains("[速览] pool 1→1 +0 1s rc=-9 archive_pending（按批/期）\n")
+        ["archive_pending"] == [{"domain": "pool", "cleared": None, "pending": None}])
+    chk("㉙b-4 同域多行 ⇒ 只留最后一条（去重保序；不许两条 pool 计数打架）",
+        len(step_domains("[速览] pool 1→1 +0 1s rc=-9 archive_pending cleared=1 pending=9\n"
+                         "[速览] pool 1→2 +1 1s rc=-9 archive_pending cleared=2 pending=8\n")
+            ["archive_pending"]) == 1)
     _dm = {"failed": [("b4", "备份域"), ("b4", "架构边界")],
            "unfinished": [("b1", "crypto")], "partial": False}
     _ts = terminal_summary("FAIL", 1, ["b4"], ["b1"], [], _dm)
@@ -5130,8 +5585,48 @@ def _selftest() -> int:
          and _own.rindex('print("真失败域：') < _own.rindex("print(terminal_summary(")),
         "见收尾区")
     chk("㉙e 台账新增 `failed_domains`，且域是**运行时**从完整 out 抽（不是事后从截断 tail 猜）",
-        ('doc["failed_domains"]' in _own and '_rec["domains"] = step_domains(out)' in _own),
+        ('doc["failed_domains"]' in _own and '_rec["domains"] = _dom' in _own
+         and 'step_domains(out)' in _own),
         "见主循环 `_rec` 与收尾 `doc`")
+    # ㉙f~㉙i：**归档滚动**第三族（🆕 2026-12-01，DEF-20261108-05 老板批）。
+    #   负例化身：①把 `archive_only` 改成 `return bool(dom)` ⇒ ㉙f 红（混族也归一）；
+    #             ②去掉 run_step 的 `_arch_only` 分支 ⇒ ㉙g 红（step_domains 不再生效）；
+    #             ③终态行不传 archive_any ⇒ ㉙i 红（只剩归档时又写成「全部成功」，读数反话）。
+    chk("㉙f 只有 archive_pending ⇒ archive_only=True；混有 failed/unfinished 一律 False",
+        (archive_only({"failed": [], "unfinished": [],
+                       "archive_pending": [{"domain": "pool"}]})
+         and not archive_only({"failed": [], "unfinished": ["crypto"],
+                               "archive_pending": [{"domain": "pool"}]})
+         and not archive_only({"failed": ["备份域"], "unfinished": [],
+                               "archive_pending": [{"domain": "pool"}]})
+         and not archive_only({"failed": [], "unfinished": [], "archive_pending": []})
+         and not archive_only(None)))
+    chk("㉙g 步级归一接线：run_step 调 `normalize_archive_rc` + 归一为 (0, ok, pending=False) + `rc_raw` 留原值",
+        ('normalize_archive_rc(rc, _dom' in _own
+         and '(0, "ok", False) if _arch_only else (rc, state, _pend)' in _own
+         and '_rec["rc_raw"] = rc' in _own))
+    chk("㉙h 台账 failed_domains 落 `archive_pending`（additive，带 cleared/pending）",
+        '"archive_pending": _dom["archive_pending"]' in _own)
+    _ta = terminal_summary("PASS", 0, [], [], [],
+                           {"failed": [], "unfinished": [], "archive_pending": []},
+                           archive_any=[{"domain": "pool", "cleared": 3, "pending": 12}])
+    chk("㉙i 纯归档滚动 ⇒ 终态行写「归档滚动 1 项（pool(清 3/剩 12)）·不是失败」，"
+        "且**不许**写「全部成功」",
+        ("归档滚动" in _ta and "pool" in _ta and "不是失败" in _ta
+         and "全部成功" not in _ta and _ta.endswith("rc=0")), _ta)
+    _nd = normalize_archive_rc(1, {"failed": [], "unfinished": [],
+                                   "archive_pending": [{"domain": "pool"}]})
+    _nd2 = normalize_archive_rc(1, {"failed": [], "unfinished": ["crypto"],
+                                    "archive_pending": [{"domain": "pool"}]})
+    _nd3 = normalize_archive_rc(1, {"failed": [], "unfinished": [],
+                                    "archive_pending": [{"domain": "pool"}]},
+                                critical=True)
+    _nd4 = normalize_archive_rc(0, {"failed": [], "unfinished": [], "archive_pending": []})
+    chk("㉙j 归一语义：纯归档 ⇒ (0, raw=1)；混 crypto 没跑完 / critical / rc=0 ⇒ **不归一**",
+        (_nd == {"normalized": True, "rc": 0, "raw_rc": 1}
+         and _nd2 == {"normalized": False, "rc": 1, "raw_rc": None}
+         and _nd3 == {"normalized": False, "rc": 1, "raw_rc": None}
+         and _nd4 == {"normalized": False, "rc": 0, "raw_rc": None}), (_nd, _nd2, _nd3))
     # ⑬u 财务九视图重铸必须**真的挂在日更链上**（2026-11-18 加，DEF-20261110-88）。
     #   为什么要有这条：`财务视图重铸.py` 的 docstring 声称"在役入口 = 财务免费源日更.py 的
     #   `--重建视图`、挂日更链"，而 8a 的 argv 里从来没有这个旗标 ⇒ **声明 ≠ 接线**（本项目第四例），
@@ -5995,24 +6490,24 @@ def _selftest() -> int:
         and "--budget" not in _b5b_argv
         and {*_b5_sets.split(","), *_b5b_sets.split(",")} == {"metrics", "funding", "mark_price"},
         f"b5={_b5_sets!r} b5b={_b5b_sets!r} b5b预算={_b5bpd}s；argv={_b5b_argv}")
-    # ⑬t **b6 的每轮天数算术**（同上）：max_days × 实测单日 p95(355s) 必须装进 `--budget`，
+    # ⑬t **b6 的每轮天数算术**（同上）：max_days × 实测单日 p95 必须装进 `--budget`，
     #   而 `--budget` 必须装进步超时（否则又会被硬超时砍成 124 —— 11-11 前的那个状态）。
     #   另钉一条语义：`--max-days` 只是**单轮上限**，必须 < 扫窗口 7 天（`WINDOW_DAYS`，与 C16 同口径）
     #   —— 谁把它当成"窗口"来调小（把 7 天覆盖缩成 3 天）⇒ 这条红。
-    #   🔴 2026-11-13（DEF-20261112-09 §5-B）：三个值都**钉死现值**（1 天 / 300s / 步超时 700s）。
-    #     理由：本次改动的全部意义就是"把 b6 的份额压到 300s"，被谁悄悄改回 3/1150/1200 ⇒
-    #     慢日它又能把尾段之前的时间吃光（A 只保 600s，其余仍归非尾段抢）。负例：改回任一旧值即红。
+    #   🔴 2026-12-01（DEF-20261111-20 ②）：钉死值从 (1,300,700) 改成 **(1,700,1200)**。
+    #     理由：11-27~11-30 实测单日 391~446s > 300 ⇒ 每轮必然「预算用尽 rc=1」、7 天待补推不完；
+    #     700 = 1.57×p95(446)，最坏 700+300(在飞子进程越界) = 1000 ≤ 1200。负例：改回 300/700 即红。
+    #     ⚠️ 仍钉死现值（防被悄悄改回 3/1150/1200 那套"独占 1150s"的旧值）。
     _b6d = {s[0]: s for s in build_steps("cryptoarchive", "20260101", "2026-01-01")}["b6"]
     _b6argv, _b6tmo = _b6d[2], _b6d[5]
     _b6md = int(_b6argv[_b6argv.index("--max-days") + 1])
     _b6bg = float(_b6argv[_b6argv.index("--budget") + 1])
     chk("⑬t b6：`--budget` < 步超时（到点**优雅退出 rc=1**，绝不被硬超时砍成 rc=124）；"
-        "max_days < 扫窗口 7 天（分批≠缩覆盖）；且 = 2026-11-13 定值 1 天/300s/步超时 700s",
-        _b6bg < _b6tmo and _b6md < 7 and (_b6md, int(_b6bg), int(_b6tmo)) == (1, 300, 700),
+        "max_days < 扫窗口 7 天（分批≠缩覆盖）；且 = 2026-12-01 定值 1 天/700s/步超时 1200s",
+        _b6bg < _b6tmo and _b6md < 7 and (_b6md, int(_b6bg), int(_b6tmo)) == (1, 700, 1200),
         f"budget={_b6bg}s < tmo={_b6tmo}s = {_b6bg < _b6tmo}；max_days={_b6md} < 7 = {_b6md < 7}；"
-        f"现值 ({_b6md}, {int(_b6bg)}, {int(_b6tmo)}) 应为 (1, 300, 700)"
-        "｜⚠️ 已知不可解：单日 4 统计族 ≈732s ≫ 300s ⇒ 每轮必 rc=1（预算用尽、只推进一天）"
-        "—— 见 DEF-20261111-20 + DEF-20261112-09 回传（真修法是拆步/提并发/404 缺口出队）")
+        f"现值 ({_b6md}, {int(_b6bg)}, {int(_b6tmo)}) 应为 (1, 700, 1200)"
+        "｜算术：单日实测 391~446s，700 = 1.57×p95；最坏 700+300 ≤ 1200")
     # ⑬f'''' 步内心跳（2026-11-07）：b0 实测 101 分钟无任何输出 ⇒ 值班判不了"在动/卡住"。
     #   判据：①`run_step` 走带心跳的实现 ②间隔 ≤600s（10 分钟内必有采样）③心跳行含"在动/静默"。
     _src = open(__file__, encoding="utf-8").read()
@@ -6404,7 +6899,8 @@ def _selftest() -> int:
     # 真实现场（**原文照抄** `机械_rawbackfill_20261108-033003.json` 的 b4 tail）
     _lk_real = "\n".join([
         "全量档：已确认（--yes）",
-        "⋯ 已有门禁在跑：PID 31388（已跑 9 分钟） argv=--affect scripts/v2/落地/ETF日更.py",
+        "⋯ 已有门禁在跑：PID 31388 run_id=20261112-032935254446-16016-门禁"
+        " started=2026-11-12T03:29:35 （已跑 9 分钟） argv=--affect scripts/v2/落地/ETF日更.py",
         "   —— 本轮**不执行**（rc=4：不是失败，也不是成功）。",
     ])
     _lk_info = classify_lock_info(_lk_real, 4)
@@ -6413,6 +6909,23 @@ def _selftest() -> int:
         and _lk_info.get("holder_pid") == 31388
         and "已跑 9 分钟" in str(_lk_info.get("holder_age")),
         (_lk_info.get("holder_pid"), _lk_info.get("holder_age")))
+    _lk_holder = lock_holder_record(_lk_info)
+    chk("㉗a' §6 归因三元组齐：run_id / started / argv / pid 全解析（缺一项即红）",
+        _lk_holder.get("run_id") == "20261112-032935254446-16016-门禁"
+        and _lk_holder.get("started") == "2026-11-12T03:29:35"
+        and "ETF日更.py" in str(_lk_holder.get("argv"))
+        and _lk_holder.get("pid") == 31388, _lk_holder)
+    chk("㉗a'' §6 处置非空且点名 08:15 补跑（不是「等人来看」）",
+        bool(LOCK_NEXT_ACTION) and "08:15" in LOCK_NEXT_ACTION
+        and "门禁.py" in LOCK_NEXT_ACTION, LOCK_NEXT_ACTION)
+    # 旧门禁（无 run_id / started）仍要能解析 → 归因缺项留 None，**不许因此不判锁**
+    _lk_old = "⋯ 已有门禁在跑：PID 31388（已跑 9 分钟） argv=--affect x.py"
+    _lk_oinfo = classify_lock_info(_lk_old, 4)
+    chk("㉗a''' 旧门禁（无 run_id/started）⇒ 仍判锁、pid 照解析、缺项 None（兼容不是放宽）",
+        classify_lock_blocked(_lk_old, 4) is True
+        and lock_holder_record(_lk_oinfo)["run_id"] is None
+        and lock_holder_record(_lk_oinfo)["pid"] == 31388,
+        lock_holder_record(_lk_oinfo))
     chk("㉗b 负例：**别的脚本**的 rc=4（没有门禁原话）⇒ 不算锁（不许把任何 rc=4 都当锁）",
         classify_lock_blocked("加密日更：未跑完（预算耗尽）", 4) is False
         and classify_lock_info("加密日更：未跑完（预算耗尽）", 4) == {}, "无标记")
@@ -6524,33 +7037,35 @@ def _selftest() -> int:
                 ensure_ascii=False), encoding="utf-8")
             return pr, tn
 
+        # 2026-11-30（DEF-20261113-03）：子进程改带 `--skip-proc-guard`（只关进程表启发式、文件锁照拿）
+        # ⇒ 机器上有外部写方也不再把这个夹具拖过 300s；因此**不再 SKIP**，每次都跑真夹具。
+        # （旧行为：`_foreign` 非空就 SKIP —— 门禁域因此被打上 skip=true，验收要求 skip=false。）
         if _foreign:
-            print(f"  [SKIP] ㉖d 端到端夹具（机器上有 {len(_foreign)} 个外部写方："
-                  f"{_fmt_busy(_foreign)} ⇒ 子进程按相位等待预算会一直排在他们后面、"
-                  f"把自检拖过 300s；判定性那半条由 ㉖d-纯 覆盖）")
-        else:
-            _holder, _ = _hold_lock(14)
-            _t0e = time.time()
-            # ⚠️ `--poll 0.5`：等待预算的**有效分辨率 = `--poll`（缺省 20s）** —— 预算小于 poll 时
-            #    实际按 poll 粒度收场（首版夹具没给 `--poll`，于是"把预算压到 5s"也照样等到锁空出来，
-            #    负例 N3 因此**没变红**）。夹具显式给 0.5s：让"预算"成为唯一变量。
-            # ⚠️ `--wait-writers 60`（2026-11-18 加）：这只是**兜底上限**（持有者 14s 到点就回收，
-            #    正常要等的是 14s）；缺省 14,940s 一旦碰上外部写方就把 timeout=120 那根线也吃光。
-            _pr4 = subprocess.run([PY, __file__, "--phase", "ingest", "--only", "0",
-                                   "--ignore-memory", "--poll", "0.5", "--json",
-                                   "--wait-writers", "60"],
-                                  capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", env=_envx, cwd=str(ROOT), timeout=120)
-            _el4 = time.time() - _t0e
-            _holder.wait(timeout=60)
-            _led4 = sorted(_estate.glob("机械_ingest_*.json"))
-            _d4 = json.loads(_led4[-1].read_text(encoding="utf-8")) if _led4 else {}
-            _o4 = (_pr4.stdout or "") + (_pr4.stderr or "")
-            chk("㉖d **端到端**：主链被 14s 长跑相位挡住时**不放弃**，放锁后**真起跑**"
-                "（不是 steps=0 饿死；rc≠3 且台账有步）",
-                _pr4.returncode != 3 and len(_d4.get("steps") or []) >= 1 and _el4 >= 10,
-                (f"rc={_pr4.returncode}", f"elapsed={_el4:.0f}s",
-                 f"steps={len(_d4.get('steps') or [])}", _o4.strip().splitlines()[:2]))
+            print(f"  [INFO] 机器上有 {len(_foreign)} 个外部写方（{_fmt_busy(_foreign)}）；"
+                  f"㉖d 子进程用 --skip-proc-guard 隔离进程表那半，文件锁仍由 14s 夹具持有")
+        _holder, _ = _hold_lock(14)
+        _t0e = time.time()
+        # ⚠️ `--poll 0.5`：等待预算的**有效分辨率 = `--poll`（缺省 20s）** —— 预算小于 poll 时
+        #    实际按 poll 粒度收场（首版夹具没给 `--poll`，于是"把预算压到 5s"也照样等到锁空出来，
+        #    负例 N3 因此**没变红**）。夹具显式给 0.5s：让"预算"成为唯一变量。
+        # ⚠️ `--wait-writers 60`（2026-11-18 加）：这只是**兜底上限**（持有者 14s 到点就回收，
+        #    正常要等的是 14s）；缺省 14,940s 一旦碰上外部写方就把 timeout=120 那根线也吃光。
+        _pr4 = subprocess.run([PY, __file__, "--phase", "ingest", "--only", "0",
+                               "--ignore-memory", "--poll", "0.5", "--json",
+                               "--skip-proc-guard",
+                               "--wait-writers", "60"],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", env=_envx, cwd=str(ROOT), timeout=120)
+        _el4 = time.time() - _t0e
+        _holder.wait(timeout=60)
+        _led4 = sorted(_estate.glob("机械_ingest_*.json"))
+        _d4 = json.loads(_led4[-1].read_text(encoding="utf-8")) if _led4 else {}
+        _o4 = (_pr4.stdout or "") + (_pr4.stderr or "")
+        chk("㉖d **端到端**：主链被 14s 长跑相位挡住时**不放弃**，放锁后**真起跑**"
+            "（不是 steps=0 饿死；rc≠3 且台账有步）",
+            _pr4.returncode != 3 and len(_d4.get("steps") or []) >= 1 and _el4 >= 10,
+            (f"rc={_pr4.returncode}", f"elapsed={_el4:.0f}s",
+             f"steps={len(_d4.get('steps') or [])}", _o4.strip().splitlines()[:2]))
         # ㉖e 饿死告警：显式把预算压到 2s（夹具持锁 30s）⇒ 必须 rc=3 + 告警台账 HIGH
         for _f in _estate.glob("机械_ingest_*.json"):
             _f.unlink()
@@ -6584,6 +7099,53 @@ def _selftest() -> int:
                 _pr6.returncode == 0 and (_aj.get("data") or {}).get("n_high") == 1
                 and ((_aj.get("data") or {}).get("alarms") or [{}])[0].get("phase") == "ingest",
                 (_pr6.returncode, list(_aj)[:5]))
+
+            # ── ㉖g / ㉖h（2026-11-30 加，DEF-20261113-03 的两条常态化判据）──────────────
+            #   ㉖g：`--skip-proc-guard` **只关进程表那半**，文件锁不可绕过 —— 夹具持锁 30s 时
+            #        子进程仍必须 rc=3 + `starved.main_chain=true` + 告警 HIGH 恰 +1。
+            #   ㉖h：同一旗标在**产线 state**（未设 ADATA_MECH_STATE）必须 rc=2 bad_args，
+            #        且不取锁、不写产线台账（fail-closed；逃生门不许进产线）。
+            _hi_before = len([r for r in read_alarms(days=1, state_dir=_estate)
+                              if r.get("severity") == "HIGH"])
+            for _f in _estate.glob("机械_ingest_*.json"):
+                _f.unlink()
+            _holder3, _ = _hold_lock(30)
+            try:
+                _pr7 = subprocess.run([PY, __file__, "--phase", "ingest", "--only", "0",
+                                       "--ignore-memory", "--poll", "0.5", "--json",
+                                       "--skip-proc-guard", "--wait-writers", "2"],
+                                      capture_output=True, text=True, encoding="utf-8",
+                                      errors="replace", env=_envx, cwd=str(ROOT), timeout=120)
+                _led7 = sorted(_estate.glob("机械_ingest_*_busy.json"))
+                _d7 = (json.loads(_led7[-1].read_text(encoding="utf-8")) if _led7 else {})
+                _hi7 = [r for r in read_alarms(days=1, state_dir=_estate)
+                        if r.get("severity") == "HIGH"]
+                _o7 = (_pr7.stdout or "") + (_pr7.stderr or "")
+                chk("㉖g `--skip-proc-guard` **只关进程表启发式**：夹具持文件锁 30s ⇒ 子进程仍必须"
+                    " rc=3 + `starved.main_chain=true` + 告警 HIGH 恰 +1（文件锁绕不过）",
+                    _pr7.returncode == 3
+                    and (_d7.get("starved") or {}).get("main_chain") is True
+                    and len(_hi7) == _hi_before + 1 and "主链被饿死" in _o7,
+                    (f"rc={_pr7.returncode}", (_d7.get("starved") or {}),
+                     f"high={len(_hi7)}(before={_hi_before})", _o7.strip().splitlines()[-2:]))
+            finally:
+                _holder3.kill()
+                _holder3.wait(timeout=30)
+
+            _prod_before = {p.name for p in STATE.glob("机械_ingest_*.json")}
+            _envh = {k: v for k, v in _envx.items() if k != "ADATA_MECH_STATE"}
+            _pr8 = subprocess.run([PY, __file__, "--phase", "ingest", "--only", "0",
+                                   "--ignore-memory", "--json", "--skip-proc-guard"],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", env=_envh, cwd=str(ROOT), timeout=120)
+            _prod_after = {p.name for p in STATE.glob("机械_ingest_*.json")}
+            _o8 = (_pr8.stdout or "") + (_pr8.stderr or "")
+            chk("㉖h `--skip-proc-guard` **不许进产线**：未设 `ADATA_MECH_STATE` ⇒ rc=2 bad_args、"
+                "不取锁、不写产线台账（fail-closed，逃生门只给隔离 state 的自检用）",
+                _pr8.returncode == 2 and "只在隔离 state" in _o8
+                and _prod_after == _prod_before,
+                (f"rc={_pr8.returncode}", _o8.strip().splitlines()[-1:],
+                 f"prod_ledgers={len(_prod_after - _prod_before)}"))
         finally:
             _holder2.kill()
             _holder2.wait(timeout=30)
@@ -7250,8 +7812,13 @@ def _selftest() -> int:
         _envp = {**os.environ, "PYTHONIOENCODING": "utf-8", "ADATA_MECH_STATE": str(_pausew),
                  "ADATA_LOG_DIR": str(_tmp / "logs"),    # 同 ④-e：自检子进程不许污染产线日志
                  "ADATA_PY": str(_tmp / "no-such-python.exe")}
+        # ⚠️ 2026-12-01 修夹具：这条端到端跑的是**真子进程**（用真实时钟），原来写死
+        #    `until: 2026-11-30` ⇒ 过了那天闸就按"已到期"放行、断言恒红（12-01 00:16 实测
+        #    ⑦h-⑧/⑨ 两条因此 FAIL）。⇒ until 改成"今天 +7 天"，与时钟脱钩；断言一字未改
+        #    （仍要求 rc=0 + SKIP(paused) + 原因文本 + 留痕文件）。
         _pf.write_text(json.dumps({"reason": "自检：端到端暂停", "approved_by": "自检",
-                                   "until": "2026-11-30"}, ensure_ascii=False), encoding="utf-8")
+                                   "until": (datetime.now() + timedelta(days=7)).strftime("%Y-%m-%d")},
+                                  ensure_ascii=False), encoding="utf-8")
         _pr = subprocess.run([PY, __file__, "--phase", "cryptonight", "--ignore-memory",
                               "--json"], capture_output=True, text=True, encoding="utf-8",
                              errors="replace", env=_envp, cwd=str(ROOT), timeout=180)
@@ -7294,6 +7861,99 @@ def _selftest() -> int:
     finally:
         STATE, LOCK, QUEUE = _saved
         shutil.rmtree(_tmp, ignore_errors=True)
+
+    # ㉟ `--plan --json` 的**数据步↔判据步**判据（2026-11-30，DEF-20261112-10 ⑤）—— 四条都能红
+    #   病灶：`--plan` 只打人读总表，"数据步有没有被门禁步硬依赖"没有任何机械判据
+    #   ⇒ 2026-11-02 / 11-13 那两次「⑤门禁 T5 红 ⇒ ⑦指标整天没跑」只能事后读台账发现。
+    #   负例化身：① 把 `is_gate_step` 改成只认 `质检`（丢掉 `门禁`/`run_all.py`）⇒ ㉟a 红；
+    #              ② 把 `blocking_data_steps` 里的 `~` 过滤删掉 ⇒ ㉟b 的软依赖那条红；
+    #              ③ 把真实表里的 `7 ← 5g` 悄悄改成软依赖 ⇒ ㉟c 红（**欠账还清也要改这里**，
+    #                 这正是"判据跟着代码走"：改成空集就是结清）；
+    #              ④ 让 `show_plan(as_json=True)` 不打 envelope（或打两份 stdout）⇒ ㉟d 红。
+    chk("㉟a 判据步口径：`质检`/`门禁`/`run_all.py` 命中；数据步命令不命中",
+        (is_gate_step([PY, str(ROOT / "scripts" / "v2" / "质检" / "加密质检.py")])
+         and is_gate_step([PY, str(ROOT / "scripts" / "v2" / "质检" / "门禁.py"), "--full"])
+         and is_gate_step([PY, str(ROOT / "scripts" / "v2" / "质检" / "run_all.py"), "--only", "T5"])
+         and not is_gate_step([MDT, "build-ind", "--freq", "day"])
+         and not is_gate_step([PY, str(ROOT / "scripts" / "v2" / "落地" / "派生频率落地.py")])),
+        "口径被改弱 ⇒ 本组判据全变假绿")
+    _gp = ("5g", "⑤门禁 T5", [PY, str(ROOT / "scripts" / "v2" / "质检" / "run_all.py")],
+           ["5"], True, 600)
+    _fix = [("5", "⑤派生", [PY, "x.py"], ["4"], True, 1800), _gp,
+            # 硬依赖判据步 ⇒ **必须检出**（这就是要判红的形态）
+            ("7", "⑦指标", [MDT, "build-ind"], ["5g"], True, 1800),
+            # 软依赖判据步 ⇒ **不算**（先例 `~0`/`~r1`/`~b1`：判据红不许连累数据步）
+            ("8", "⑧软依赖", [PY, "y.py"], ["~5g"], False, 600)]
+    _blk_fix = blocking_data_steps(_fix, {"5g"})
+    chk("㉟b 夹具：数据步**硬依赖**判据步 ⇒ 检出；`~5g` 软依赖 ⇒ 不算（删 `~` 过滤即红）",
+        _blk_fix == {"7": ["5g"]}, _blk_fix)
+    _sts = {s[0]: s for s in build_steps("main", "20260101", "2026-01-01")}
+    _mblk = blocking_data_steps(list(_sts.values()),
+                                {s[0] for s in _sts.values() if is_gate_step(s[2])})
+    chk("㉟c 真表：唯一欠账 = `7 ← 5g`（⑤门禁 T5 硬依赖 ⑦指标；**新增任何一条即红**；"
+        "12-10 ① 重签后改成空集 = 结清）",
+        _mblk == {"7": ["5g"]}, _mblk)
+    _allsoft = [("5", "⑤派生", [PY, "x.py"], [], True, 1800), _gp,
+                ("7", "⑦指标", [MDT, "build-ind"], ["~5g"], True, 1800)]
+    chk("㉟b' 反向控制：全软依赖时 `blocking_data_steps` 为空（㉟c 不是恒红）",
+        blocking_data_steps(_allsoft, {"5g"}) == {}, blocking_data_steps(_allsoft, {"5g"}))
+    _env_pl = {**os.environ, "PYTHONIOENCODING": "utf-8",
+               "ADATA_MECH_STATE": str(Path(tempfile.mkdtemp(prefix="mech_st_plan35_"))),
+               "ADATA_LOG_DIR": str(Path(tempfile.mkdtemp(prefix="mech_log_plan35_"))),
+               "ADATA_PY": str(ROOT / ".venv" / "Scripts" / "python.exe")}
+    try:
+        _pr_pl = subprocess.run([PY, __file__, "--plan", "--json"], capture_output=True,
+                                text=True, encoding="utf-8", errors="replace",
+                                env=_env_pl, cwd=str(ROOT), timeout=300)
+        _lines = [ln for ln in (_pr_pl.stdout or "").splitlines() if ln.strip()]
+        _pj = json.loads(_lines[-1]) if _lines else {}
+        _pd = _pj.get("data") or {}
+        chk("㉟d 端到端 `--plan --json`：stdout 只有一份 envelope、rc=1、"
+            "`blocking_data_steps` 与真表同口径",
+            (_pr_pl.returncode == 1 and _pj.get("schema") == 1 and _pj.get("ok") is False
+             and _pd.get("blocking_data_steps") == {"main:7": ["5g"], "derive:7": ["5g"]}
+             and len(_lines) == 1),
+            (f"rc={_pr_pl.returncode}", _pd.get("blocking_data_steps"), len(_lines)))
+    finally:
+        shutil.rmtree(_env_pl["ADATA_MECH_STATE"], ignore_errors=True)
+        shutil.rmtree(_env_pl["ADATA_LOG_DIR"], ignore_errors=True)
+
+    # ⑳r 🔴 2026-12-01（DEF-20261112-11 S1）：断点续跑决策 —— 三条能红 + 域隔离。
+    #    为什么用 cryptoarchive 做夹具：b5/b5b/b6 都**没有**数据复核钩子（S1 只接了 b0），
+    #    决策只由游标决定 ⇒ 用例确定、不依赖当天原始层有没有落盘。
+    _croot = Path(tempfile.mkdtemp(prefix="mech_cursor40_"))
+    try:
+        _cp = cursor_file("cryptoarchive", _croot)
+        _cp.parent.mkdir(parents=True, exist_ok=True)
+
+        def _wcur(doc):
+            _cp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+        _wcur({"schema": CURSOR_SCHEMA, "phase": "cryptoarchive", "day": "2026-11-30",
+               "steps": {"b5": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                         "b5b": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                         "b6": {"state": "fail", "rc": 1, "at": "t1", "elapsed_s": 1}}})
+        _d1 = resume_decision("cryptoarchive", "2026-11-30", ["b5", "b5b", "b6"], root=_croot)
+        chk("⑳r-1 注入 b6 失败 + 游标 b5/b5b ok ⇒ `--resume` 只跑 b6（b5/b5b 不重跑）",
+            _d1["cursor"] == "ok" and sorted(_d1["skip"]) == ["b5", "b5b"]
+            and _d1["run"] == ["b6"], _d1)
+        _d2 = resume_decision("cryptoarchive", "2026-12-01", ["b5", "b5b", "b6"], root=_croot)
+        chk("⑳r-2 游标日期不匹配 ⇒ fail-closed 全跑（不许当“已完成”）",
+            _d2["cursor"] == "stale" and not _d2["skip"]
+            and _d2["run"] == ["b5", "b5b", "b6"], _d2)
+        _cp.write_text("{bad json", encoding="utf-8")
+        _d3 = resume_decision("cryptoarchive", "2026-11-30", ["b5", "b5b", "b6"], root=_croot)
+        chk("⑳r-3 游标坏 ⇒ fail-closed 全跑",
+            _d3["cursor"] == "bad" and _d3["run"] == ["b5", "b5b", "b6"], _d3)
+        _d4 = resume_decision("cryptobatch", "2026-11-30", ["b0", "b1"], root=_croot)
+        chk("⑳r-4 域隔离：cryptobatch 没有游标 ⇒ 全跑，不被 cryptoarchive 的游标影响",
+            _d4["cursor"] == "missing" and not _d4["skip"], _d4)
+        _va = summarize([{"id": "b1", "rc": 1, "state": "fail", "critical": True}])
+        _vb = summarize([{"id": "b1", "rc": 0, "state": "ok", "critical": True}])
+        chk("⑳r-5 域 A 失败不影响域 B：两个域各自 summarize 互不污染（A=FAIL / B=PASS）",
+            _va[0] == "FAIL" and _vb[0] == "PASS", (_va[0], _vb[0]))
+    finally:
+        shutil.rmtree(_croot, ignore_errors=True)
 
     print("  ==> 自检 " + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
@@ -7414,6 +8074,14 @@ def main() -> int:
                          "未登记的相位 ⇒ 红）。只读，不跑步骤；与 `--json` 合用出机器视图")
     ap.add_argument("--only", help="只跑这些步（逗号分隔 id）")
     ap.add_argument("--skip", help="跳过这些步（逗号分隔 id）")
+    # 🔴 2026-12-01（DEF-20261112-11 S1）：断点续跑。**缺省关 = 执行路径与旧版逐字相同**。
+    ap.add_argument("--resume", action="store_true",
+                    help="断点续跑：只跑「未完成 / 上次失败 / 数据复核不过」的步"
+                         "（游标 `_state\\日更\\游标\\<phase>.json`；坏/日期不匹配 ⇒ 全跑）")
+    ap.add_argument("--force-restart", action="store_true",
+                    help="忽略游标全跑（与 --resume 互斥，用来一键放弃断点）")
+    ap.add_argument("--cursor-dir", default=None,
+                    help="游标目录（缺省 `_state\\日更\\游标`；演练/测试必须用它，别碰生产游标）")
     ap.add_argument("--status", type=int, metavar="N", help="打印最近 N 次执行台账后退出")
     ap.add_argument("--pause-status", action="store_true",
                     help="打印各 phase 的**暂停开关**状态后退出（`_state\\日更\\暂停_<phase>.json`；"
@@ -7468,6 +8136,11 @@ def main() -> int:
                     help="（配合 --with-lock）要跑的完整命令行，写在 `--` 之后")
     ap.add_argument("--no-writer-guard", action="store_true",
                     help="关掉并发守卫（**只在确认无并发风险时用**；默认必须开）")
+    ap.add_argument("--skip-proc-guard", action="store_true",
+                    help="（**只用于隔离 state 的自检/夹具**）关掉 `other_writer_running()` 的"
+                         "**进程表启发式**，**文件锁照拿**。未设 `ADATA_MECH_STATE`（= 产线 state）"
+                         "时使用 ⇒ bad_args rc=2、不取锁、不写台账（fail-closed）。"
+                         "来源：DEF-20261113-03（㉖d 端到端夹具曾被产线写方的全局进程表拖过 300s）")
     ap.add_argument("--force", action="store_true",
                     help="忽略月度守卫（`--phase pools` 在非月初交易日也跑）")
     ap.add_argument("--ignore-memory", action="store_true",
@@ -7481,11 +8154,19 @@ def main() -> int:
     except SystemExit as e:
         return 0 if e.code in (0, None) else 2
 
+    # 🔴 2026-11-30（DEF-20261113-03 / ㉖h）：`--skip-proc-guard` 只许在**隔离 state** 下用。
+    #    产线（未设 ADATA_MECH_STATE）传入 ⇒ fail-closed rc=2，**在取锁/写台账之前**返回。
+    #    理由：它是自检夹具的逃生门，不是给产线绕过并发守门的开关。
+    if a.skip_proc_guard and not os.environ.get("ADATA_MECH_STATE"):
+        print("✗ --skip-proc-guard 只在隔离 state 下允许（须设 ADATA_MECH_STATE；"
+              "产线并发守卫不许绕过）⇒ 不取锁、不写台账，rc=2 bad_args", file=sys.stderr)
+        return 2
+
     if a.self_test:
         return _selftest()
 
     if a.plan:
-        return show_plan()
+        return show_plan(as_json=a.json)
 
     if a.pause_status:
         return show_pause_status(as_json=a.json)
@@ -7635,6 +8316,19 @@ def main() -> int:
     only = set((a.only or "").split(",")) - {""}
     skip = set((a.skip or "").split(",")) - {""}
 
+    # 🔴 2026-12-01（DEF-20261112-11 S1）：断点续跑决策（**不传 --resume 时这一步不执行** ⇒
+    #    执行路径与旧版逐字相同）。游标坏/缺/日期不匹配 ⇒ resume_decision 返回全跑。
+    _cursor_root = Path(a.cursor_dir) if a.cursor_dir else None
+    resume_skip: dict = {}
+    if a.force_restart:
+        print("  ↻ --force-restart：忽略断点游标，全跑", flush=True)
+    elif a.resume:
+        _res = resume_decision(a.phase, day, [st[0] for st in steps], root=_cursor_root)
+        resume_skip = dict(_res.get("skip") or {})
+        print(f"  ↺ --resume：游标 {_res['cursor']}｜跳过 {sorted(resume_skip) or '无'}"
+              f"｜待跑 {[st[0] for st in steps if st[0] not in resume_skip]}"
+              + (f"｜{_res['note']}" if _res.get("note") else ""), flush=True)
+
     # 🔴 2026-10-22 修（已知陷阱「编排器对不匹配的 `--only` 不 fail-fast」，那条 10-14 就登记了）：
     # 原行为：`--only zzz-none` 不匹配任何步 ⇒ **每一步都记 skipped(人工)**、一步不跑，
     # 而 `summarize()` 跳过 rc=None 的项 ⇒ 打「结论 PASS：成功 0 / 失败 0」并 **rc=0**。
@@ -7651,7 +8345,8 @@ def main() -> int:
     print("=" * 88)
     for sid, name, argv, deps, crit, tmo in steps:
         tag = step_tag(crit)
-        flag = "（跳过）" if sid in skip else ("（仅此）" if only and sid in only else "")
+        flag = ("（跳过）" if sid in skip else ("（仅此）" if only and sid in only else "")
+                + ("（续跑跳过）" if sid in resume_skip else ""))
         print(f"  {sid:<4} {name:<24} [{tag}] deps={','.join(deps) or '-'} 超时={tmo}s {flag}")
         print(f"        {subprocess.list2cmdline(argv)}")
     # 🆕 2026-11-23（WAIT-20261119-11 ①）：「非关键」**不等于可以失败** —— 这句必须与步表一起出现，
@@ -7711,9 +8406,14 @@ def main() -> int:
                            else f"缺省 DEFAULT_WAIT_S={DEFAULT_WAIT_S}"))
         print(f"  写锁：key={_lk} name={a.lock_name or a.phase} priority={a.priority}"
               f"（等待预算 {_eff_wait}s［{_wait_src}］ / 让路预算 {a.yield_max}s）", flush=True)
+        # 🔴 2026-11-30（DEF-20261113-03）：`--skip-proc-guard` 只关**进程表启发式**那一半；
+        #    `lockfile_holders(k)`（文件锁，权威、fail-closed）照旧进 check_external —— 口子绕不过锁。
         res = acquire_queued(name=a.lock_name or a.phase, phase=a.phase, priority=a.priority,
                              max_wait=_eff_wait, yield_max=a.yield_max, poll=a.poll,
-                             check_external=lambda k=_lk: other_writer_running() + lockfile_holders(k))
+                             check_external=((lambda k=_lk: lockfile_holders(k))
+                                             if a.skip_proc_guard
+                                             else (lambda k=_lk: other_writer_running()
+                                                   + lockfile_holders(k))))
         lock_info = {k: v for k, v in res.items() if k not in ("me",)}
         if not res["ok"]:
             # 让路失败 / 等不到空闲 ⇒ **记清楚"哪些步没跑"**（否则事后只能猜"这轮到底做了没做"）
@@ -7831,11 +8531,14 @@ def main() -> int:
                 #        症状是 `database is locked`，还被 `classify_busy` 记成 `SKIP(busy)`（非失败）
                 #        ⇒ 台账上看不出"锁键没互斥"这个真因。
                 #    自检钉死两处：`--self-test` ⑦d-2 的机制负例（弱回调会拿到锁）+ 调用点源码断言。
+                # 🔴 2026-11-30（DEF-20261113-03）：让路后重取锁同样尊重 `--skip-proc-guard`。
                 res2 = acquire_queued(name=a.lock_name or a.phase, phase=a.phase,
                                       priority=a.priority, max_wait=_eff_wait,
                                       yield_max=max(0.0, a.yield_max - spent), poll=a.poll,
-                                      check_external=lambda k=_lk: other_writer_running()
-                                      + lockfile_holders(k))
+                                      check_external=((lambda k=_lk: lockfile_holders(k))
+                                                      if a.skip_proc_guard
+                                                      else (lambda k=_lk: other_writer_running()
+                                                            + lockfile_holders(k))))
                 yields.append({"at_step": steps[idx - 1][0], "to": nxt.get("name"),
                                "to_pid": nxt.get("pid"), "to_priority": int(nxt.get("priority") or 0),
                                "seconds": round(time.time() - t_y, 1), "ok": bool(res2["ok"])})
@@ -7852,8 +8555,10 @@ def main() -> int:
                     break
                 hb = LockHeartbeat(token=res2.get("token")).start()
                 print(f"  ✓ 让路完成（{yields[-1]['seconds']}s）—— 重新持锁继续本轮", flush=True)
-        if sid in skip or (only and sid not in only):
-            results.append({"id": sid, "name": name, "rc": None, "state": "skipped(人工)",
+        if sid in skip or (only and sid not in only) or sid in resume_skip:
+            _st = ("skipped(人工)" if (sid in skip or (only and sid not in only))
+                   else "skipped(续跑：游标已完成)")
+            results.append({"id": sid, "name": name, "rc": None, "state": _st,
                             "elapsed_s": 0.0, "tail": []})
             continue
         unmet = unmet_deps(deps, failed)
@@ -7931,32 +8636,57 @@ def main() -> int:
         #    pending 分类 ⇒ 关键步没跑完仍是 FAIL。
         _pend = bool(rc) and not bool(crit) and not _lockblk and (
             _budget_skip or classify_pending(out, rc))
-        _rec = {"id": sid, "name": name, "rc": rc, "state": state,
-                "critical": bool(crit), "pending": _pend,
+        # 🆕 2026-11-23（WAIT-20261119-11 ②）：**这一步是哪个域红的** —— 此刻 `out` 是**完整输出**
+        #    （台账 `tail` 只有末尾十几行、门禁的 `--- 域 (rc=N) ---` 分段头多半被截掉），
+        #    所以必须在这里抽好落盘，否则事后读台账点不出"真失败域"。additive 字段，不改判定。
+        _dom = None
+        if rc not in (0, None):
+            _dom = step_domains(out)
+        elif "[速览]" in str(out or ""):
+            # 🆕 2026-12-01（DEF-20261108-05）：rc=0 的**纯归档轮**（补拉原始层只有 pool 滚动时
+            #   整轮 rc=0）也要能看到"清了多少/剩多少" ⇒ 对带速览的输出照抽一次。
+            #   只取 archive_pending（rc≠0 的行才可能进三族），不会凭空造出 failed。
+            _dom = step_domains(out)
+        # 🆕 2026-12-01（DEF-20261108-05 老板批）：**只剩 archive_pending ⇒ 步级按 PASS 记**。
+        #    `rc_raw` 留原值、`domains` 照记 ⇒ 事后仍能看出它原本非 0；真失败/没跑完优先。
+        _norm = normalize_archive_rc(rc, _dom, critical=bool(crit),
+                                     locked=bool(_lockblk), budget_skip=_budget_skip)
+        _arch_only = bool(_norm["normalized"])
+        _rc_eff, _state_eff, _pend_eff = (
+            (0, "ok", False) if _arch_only else (rc, state, _pend))
+        _rec = {"id": sid, "name": name, "rc": _rc_eff, "state": _state_eff,
+                "critical": bool(crit), "pending": _pend_eff,
                 "elapsed_s": el, "tail": tail,
                 "argv": subprocess.list2cmdline(argv)}
-        if rc not in (0, None):
-            # 🆕 2026-11-23（WAIT-20261119-11 ②）：**这一步是哪个域红的** —— 此刻 `out` 是**完整输出**
-            #    （台账 `tail` 只有末尾十几行、门禁的 `--- 域 (rc=N) ---` 分段头多半被截掉），
-            #    所以必须在这里抽好落盘，否则事后读台账点不出"真失败域"。additive 字段，不改判定。
-            _rec["domains"] = step_domains(out)
+        if _arch_only:
+            _rec["rc_raw"] = rc
+            _rec["note"] = ("仅 archive_pending（归档存量滚动）⇒ 本轮按 PASS 记；"
+                            f"子进程 rc={rc}（不是失败，见 DEF-20261108-05）")
+        if _dom is not None:
+            _rec["domains"] = _dom
         if _capped:
             _rec["budget_cap_s"] = round(float(_eff_tmo), 1)
             _rec["budget_orig_s"] = round(float(tmo), 1)
         if _lockblk:
             _rec["lock_blocked"] = _lockblk
+            _rec["lock_holder"] = lock_holder_record(_lockblk)   # §6 归因三元组+pid
+            _rec["next_action"] = LOCK_NEXT_ACTION                # §6 明确处置
+            _hrec = _rec["lock_holder"]
             _rec["note"] = (f"门禁单例锁占用（PID={_lockblk.get('holder_pid')}"
-                            f"{'，' + str(_lockblk.get('holder_age')) if _lockblk.get('holder_age') else ''}）"
+                            f"{'，' + str(_lockblk.get('holder_age')) if _lockblk.get('holder_age') else ''}"
+                            f"{'，run_id=' + str(_hrec['run_id']) if _hrec.get('run_id') else ''}）"
                             f" ⇒ **未执行任何域**"
                             + (f"（已等 {_lockblk.get('waited_s')}s 仍未拿到锁）"
                                if _lockblk.get("waited_s") else "")
-                            + "：不是'跑过且红'，本轮该步**等于没跑**")
+                            + f"：不是'跑过且红'，本轮该步**等于没跑**；处置={LOCK_NEXT_ACTION}")
             print(f"  🔒 {sid} **被门禁单例锁挡下**：PID {_lockblk.get('holder_pid')}"
+                  f"{' run_id=' + str(_hrec['run_id']) if _hrec.get('run_id') else ''}"
                   f"（{_lockblk.get('holder_age') or '已跑 ?'}，argv="
                   f"{str(_lockblk.get('holder_argv') or '')[:120]}）"
                   f" ⇒ **未执行任何域**（等锁 {_lockblk.get('waited_s') or 0}s 后仍被占）")
             print(f"     ⚠️ 这一行**不代表门禁跑过** —— 想真跑：等持锁方结束，或手工 "
                   f"`%PY% scripts\\v2\\质检\\门禁.py --full --yes`", flush=True)
+            print(f"     ↪ 处置（已落台账 next_action）：{LOCK_NEXT_ACTION}", flush=True)
             if LOG:
                 try:
                     LOG.warn(f"{sid} 被门禁单例锁挡下：未执行任何域",
@@ -8012,6 +8742,13 @@ def main() -> int:
                 except Exception:                                   # noqa: BLE001
                     pass
         results.append(_rec)
+        # 🔴 2026-12-01（DEF-20261112-11 S1）：记断点游标（**只记真跑过并拿到终态的步**；
+        #    skipped 不记 —— 没做就是没做）。写失败只告警，不改判据/不阻断本轮。
+        try:
+            cursor_write_step(a.phase, day, sid, state="ok" if rc == 0 else "fail",
+                              rc=rc, elapsed_s=el, root=_cursor_root)
+        except Exception as _ce:                                  # noqa: BLE001
+            print(f"  ⚠ 断点游标写失败（不阻断执行）：{type(_ce).__name__}: {_ce}", flush=True)
         if LOG:
             try:
                 LOG.event("日更机械.step", f"{sid} {name} rc={rc}", rc=rc, seconds=el, tail=tail)
@@ -8052,6 +8789,9 @@ def main() -> int:
     _dom = failed_domains(results)
     doc["failed_domains"] = {"failed": [[s, d] for s, d in _dom["failed"]],
                              "unfinished": [[s, d] for s, d in _dom["unfinished"]],
+                             # 🆕 2026-12-01（DEF-20261108-05）：归档滚动单列（带 cleared/pending）。
+                             #   additive：老台账没有该键 ⇒ 读方按"无归档滚动"处理。
+                             "archive_pending": _dom["archive_pending"],
                              "partial": bool(_dom["partial"]),
                              "note": "域级明细来自子脚本机器可读行（门禁 `--- 域 (rc=N) ---` / "
                                      "补拉原始层 `[速览] 域 … rc=N`）；partial=true ⇒ 只从截断 tail 现抽，可能不全"}
@@ -8173,7 +8913,8 @@ def main() -> int:
         print("真失败域：" + "；".join(f"{k}→{'/'.join(v)}" for k, v in _by.items())
               + ("（⚠️ 只从截断 tail 现抽，可能不全 —— 以该步「完整输出」日志为准）"
                  if _dom["partial"] else ""))
-    print(terminal_summary(doc["verdict"], doc["exit_code"], failed_any, pending_any, busy_any, _dom))
+    print(terminal_summary(doc["verdict"], doc["exit_code"], failed_any, pending_any, busy_any, _dom,
+                           archive_any=_dom.get("archive_pending")))
     print("=" * 88)
     if a.json:
         print(json.dumps({"schema": 1, "ok": not failed_any and not pending_any and not busy_any
