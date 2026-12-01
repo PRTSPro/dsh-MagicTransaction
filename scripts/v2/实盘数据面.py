@@ -42,6 +42,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+from _cli import emit_envelope as _emit_env                     # noqa: E402  2026-12-02（DEF-20261110-37）
 
 SCHEMA = 1
 
@@ -137,7 +138,9 @@ def cmd_inspect(a) -> int:
                 info[t] = {"error": f"{type(e).__name__}: {str(e)[:150]}"}
         out[key] = info
     if a.json:
-        print(json.dumps({"schema": SCHEMA, "ok": True, "plan": out}, ensure_ascii=False))
+        # 2026-12-02（DEF-20261110-37）：走共享层正本；payload 键用 `extra=` 原样保留
+        # （本脚本的输出是 `{schema,ok,plan}` 这种**非标准形状**，`command` 是新增键，已记单）。
+        _emit_env("inspect", True, extra={"plan": out})
     else:
         print("=== 实盘最小数据集盘点（源 = 本机生产 lake）===")
         for key, info in out.items():
@@ -170,8 +173,8 @@ def cmd_init(a) -> int:
             made[f"{key}.{t}"] = len(cols)
         con.execute(f"DETACH src_{key}")
     if a.json:
-        print(json.dumps({"schema": SCHEMA, "ok": True, "dest": str(dest), "tables": made},
-                         ensure_ascii=False))
+        # 2026-12-02（DEF-20261110-37）：payload 键 `dest`/`tables` 用 `extra=` 原样保留（新增 `command`）。
+        _emit_env("init", True, extra={"dest": str(dest), "tables": made})
     else:
         print(f"✓ 已建迷你 lake：{dest}")
         for k, v in made.items():
@@ -269,8 +272,8 @@ def cmd_sync(a) -> int:
         con.execute(f"DETACH src_{key}")
 
     if a.json:
-        print(json.dumps({"schema": SCHEMA, "ok": True, "dest": str(dest), "date": d8,
-                          "stat": stat}, ensure_ascii=False))
+        # 2026-12-02（DEF-20261110-37）：payload 键 `dest`/`date`/`stat` 用 `extra=` 原样保留（新增 `command`）。
+        _emit_env("sync", True, extra={"dest": str(dest), "date": d8, "stat": stat})
     else:
         print(f"✓ 已同步到 {dest} @ {d8}")
         for k, v in stat.items():
@@ -326,8 +329,8 @@ def cmd_verify(a) -> int:
                 fails.append(f"day_adj 水位 {got} 落后于期望 {want}")
     ok = not fails
     if a.json:
-        print(json.dumps({"schema": SCHEMA, "ok": ok, "dest": str(dest), "tables": info,
-                          "fails": fails}, ensure_ascii=False))
+        # 2026-12-02（DEF-20261110-37）：payload 键 `dest`/`tables`/`fails` 用 `extra=` 原样保留（新增 `command`）。
+        _emit_env("verify", ok, extra={"dest": str(dest), "tables": info, "fails": fails})
     else:
         print(f"{'✓' if ok else '✗'} 校验 {dest}")
         for k, v in info.items():
@@ -345,8 +348,9 @@ def duckdb_plain():
 
 def _fail(cmd: str, msg: str, as_json: bool, rc: int) -> int:
     if as_json:
-        print(json.dumps({"schema": SCHEMA, "ok": False, "command": cmd, "error": msg},
-                         ensure_ascii=False))
+        # 2026-12-02（DEF-20261110-37）：走正本。⚠️ 口径变化（已记单）：旧形态 `error` 是**字符串**，
+        # 现在按契约 §1.A 变成 `error{code,message}` + 扁平 `code`/`msg`（仓内无程序化消费方）。
+        _emit_env(cmd, False, code="error", msg=msg)
     else:
         print(f"[{cmd}] {msg}", file=sys.stderr)
     return rc

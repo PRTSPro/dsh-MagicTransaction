@@ -50,6 +50,14 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ROOT = Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
 CFG = ROOT / "_state" / "远端实盘.json"
 
+sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+from _cli import emit_envelope as _emit_env  # noqa: E402
+# 2026-12-02（DEF-20261110-37）：envelope 只许一份实现，本文件 8 处私有 print 全部走共享层正本。
+
+# 当前子命令名：`_fail()` 在子命令内部被调用（拿不到 argv），由 `main()` 解析后写入。
+# 只用于 envelope 的 `command` 字段，不参与任何判定。
+_CUR_CMD = "远端部署"
+
 
 def _cfg() -> dict:
     """读连接配置（文件 > 环境变量），缺关键字段 ⇒ rc=2 并打印模板。"""
@@ -79,8 +87,9 @@ def _cfg() -> dict:
 
 def _fail(code: str, msg: str, as_json: bool, rc: int) -> None:
     if as_json:
-        print(json.dumps({"schema": 1, "ok": False, "error": {"code": code, "message": msg}},
-                         ensure_ascii=False))
+        # 旧形态 = `{schema, ok:false, error:{code,message}}`；`error` 段逐字节保持，
+        # 新增 command/code/msg 三键（additive，登记在 DEF-20261110-37）。
+        _emit_env(_CUR_CMD, False, code=code, msg=msg)
     else:
         print(f"[{code}] {msg}", file=sys.stderr)
     raise SystemExit(rc)
@@ -143,7 +152,7 @@ def cmd_bootstrap(a) -> int:
         cli.close()
     ok = all(s["rc"] == 0 for s in steps)
     if a.json:
-        print(json.dumps({"schema": 1, "ok": ok, "steps": steps}, ensure_ascii=False))
+        _emit_env("bootstrap", ok, extra={"steps": steps})
     else:
         print("=== bootstrap ===")
         for s in steps:
@@ -164,8 +173,7 @@ def cmd_ssh(a) -> int:
     finally:
         cli.close()
     if a.json:
-        print(json.dumps({"schema": 1, "ok": rc == 0, "rc": rc, "out": o},
-                         ensure_ascii=False))
+        _emit_env("ssh", rc == 0, extra={"rc": rc, "out": o})
     else:
         print(o.rstrip())
     return 0 if rc == 0 else 3
@@ -212,8 +220,7 @@ def cmd_put(a) -> int:
     finally:
         cli.close()
     if a.json:
-        print(json.dumps({"schema": 1, "ok": True, "remote_dir": a.remote_dir, "files": done},
-                         ensure_ascii=False))
+        _emit_env("put", True, extra={"remote_dir": a.remote_dir, "files": done})
     return 0
 
 
@@ -225,8 +232,7 @@ def cmd_load(a) -> int:
     finally:
         cli.close()
     if a.json:
-        print(json.dumps({"schema": 1, "ok": rc == 0, "rc": rc, "out": o},
-                         ensure_ascii=False))
+        _emit_env("load", rc == 0, extra={"rc": rc, "out": o})
     else:
         print(o.rstrip())
     return 0 if rc == 0 else 1
@@ -270,8 +276,7 @@ def cmd_key_check(a) -> int:
             out.append({"env": env, "ok": False, "error": f"{type(e).__name__}: {str(e)[:80]}"})
     ok = bool(hits)
     if a.json:
-        print(json.dumps({"schema": 1, "ok": ok, "envs": hits, "detail": out},
-                         ensure_ascii=False))
+        _emit_env("key-check", ok, extra={"envs": hits, "detail": out})
     else:
         print(f"key 指纹 len={len(key)} prefix={key[:4]}***  代理={proxy}")
         for d in out:
@@ -329,8 +334,8 @@ def cmd_proxy_install(a) -> int:
         cli.close()
     ok = "serverTime" in (o2 or "")
     if a.json:
-        print(json.dumps({"schema": 1, "ok": ok, "service": o.strip()[-80:],
-                          "probe": o2.strip()[:120]}, ensure_ascii=False))
+        _emit_env("proxy-install", ok,
+                  extra={"service": o.strip()[-80:], "probe": o2.strip()[:120]})
     else:
         print(f"  mihomo: {o.strip()[-80:]}")
         print(f"  走代理打币安: {o2.strip()[:120]}")
@@ -339,6 +344,7 @@ def cmd_proxy_install(a) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _CUR_CMD
     ap = argparse.ArgumentParser(prog="远端部署",
                                  description="实盘服务器首次部署/灾难恢复/凭据核验（日常运维走 远端实盘.py）")
     ap.add_argument("--json", action="store_true")
@@ -369,15 +375,14 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=cmd_proxy_install)
 
     a = ap.parse_args(argv)
+    _CUR_CMD = f"远端部署 {a.cmd}"          # `_fail()` 的 envelope 用真实子命令名
     try:
         return a.fn(a)
     except SystemExit:
         raise
     except Exception as e:                                        # noqa: BLE001
         if a.json:
-            print(json.dumps({"schema": 1, "ok": False,
-                              "error": {"code": "error", "message": f"{type(e).__name__}: {e}"}},
-                             ensure_ascii=False))
+            _emit_env(_CUR_CMD, False, code="error", msg=f"{type(e).__name__}: {e}")
         else:
             print(f"[error] {type(e).__name__}: {e}", file=sys.stderr)
         return 3

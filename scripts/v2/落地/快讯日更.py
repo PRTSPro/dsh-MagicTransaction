@@ -68,6 +68,7 @@ import pandas as pd
 ROOT = Path(r"E:\A-data")
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
+from _cli import emit_envelope as _emit_env  # noqa: E402  2026-12-02（DEF-20261110-37）
 
 import 原始层 as RAW                                              # noqa: E402
 
@@ -387,10 +388,10 @@ def check_gate(as_json: bool = False) -> bool:
         print(f"[RUN] 快讯日更：{why}")
         return True
     if as_json:
-        print(json.dumps({"schema": 1, "ok": True, "command": "快讯日更 --gate",
-                          "data": {"enabled": False, "why": why,
-                                   "gate_file": str(GATE_FILE), "skipped": True}},
-                         ensure_ascii=False))
+        # 2026-12-02（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`（逐字节等价）。
+        _emit_env("快讯日更 --gate", True,
+                  data={"enabled": False, "why": why,
+                        "gate_file": str(GATE_FILE), "skipped": True})
     else:
         print(f"[SKIP] 快讯日更：{why} ⇒ 本轮不跑"
               f"（打开方式：写 `{GATE_FILE}` = "
@@ -447,10 +448,11 @@ def check_freshness(today: str = "", max_lag: int = FRESH_MAX_LAG_DAYS,
     latest = days[-1] if days else ""
     ok, lag, why = news_freshness(latest, t, max_lag)
     if as_json:
-        print(json.dumps({"schema": 1, "ok": ok, "command": "快讯日更 --check",
-                          "data": {"today": t, "fact_dir": str(FACT_DIR), "files": len(days),
-                                   "latest": latest, "lag_days": lag,
-                                   "max_lag_days": max_lag, "why": why}}, ensure_ascii=False))
+        # 2026-12-02（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`（逐字节等价）。
+        _emit_env("快讯日更 --check", ok,
+                  data={"today": t, "fact_dir": str(FACT_DIR), "files": len(days),
+                        "latest": latest, "lag_days": lag,
+                        "max_lag_days": max_lag, "why": why})
         return 0 if ok else 1
     tag = "[OK]" if ok else "[FAIL]"
     print(f"{tag} 快讯新鲜度：{why}")
@@ -620,11 +622,11 @@ def main() -> int:
     print(f"完成：{ok_n}/{len(want)} 源可用 ｜ 记录 {len(all_recs)} 条 ｜ "
           f"事实层 {finfo.get('before', 0)} → {finfo.get('after', 0)} 行 ｜ {time.time() - t0:.1f}s")
     if a.json:
-        print(json.dumps({"schema": 1, "ok": ok_n == len(want), "command": "快讯日更",
-                          "data": {"day": day, "sources": out, "raw_files": n_raw,
-                                   "records": len(all_recs), "fact": finfo,
-                                   "elapsed_s": round(time.time() - t0, 1)}},
-                         ensure_ascii=False))
+        # 2026-12-02（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`（逐字节等价）。
+        _emit_env("快讯日更", ok_n == len(want),
+                  data={"day": day, "sources": out, "raw_files": n_raw,
+                        "records": len(all_recs), "fact": finfo,
+                        "elapsed_s": round(time.time() - t0, 1)})
     return 0 if ok_n else 1
 
 
