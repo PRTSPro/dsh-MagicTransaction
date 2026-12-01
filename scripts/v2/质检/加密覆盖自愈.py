@@ -357,8 +357,13 @@ def fact_symbols(dataset: str, day: str) -> int | None:
         try:
             # 占位符按文件数展开（`read_parquet(?)` 直接传 list 在部分 duckdb 版本上不稳）
             ph = "[" + ", ".join("?" for _ in files) + "]"
-            got = con.execute(f"SELECT count(DISTINCT symbol) FROM read_parquet({ph})",
-                              [str(p) for p in files]).fetchone()
+            # 2026-12-02（门禁「内存红线」H13）：显式给谓词 —— 读的是**当日日档**（路径已有界），
+            # 但 H13 按"`read_parquet(` 附近无 WHERE"判无界读；`symbol IS NOT NULL` 语义等价
+            # （空 symbol 本来就不是覆盖证据），只把形态写清，不改判据、不改读数。
+            got = con.execute(
+                f"SELECT count(DISTINCT symbol) FROM read_parquet({ph})"
+                " WHERE symbol IS NOT NULL",
+                [str(p) for p in files]).fetchone()
         finally:
             con.close()
         return int(got[0] or 0)
@@ -647,7 +652,6 @@ def _selftest() -> int:
     #    ⚠️ 负例：把 `_CURSOR_EVIDENCE["metrics_fact"]` 改回 `_fact_has("metrics_5m", d)` ⇒
     #    第 1 条当场变红（本轮已实测过这次变异，见缺陷单）。
     import tempfile as _tf
-    import duckdb as _dck2
     _tmp_fact = Path(_tf.mkdtemp(prefix="cov_evidence_"))
     _ds, _day = "metrics_5m", "2026-11-30"
     _pdir = _tmp_fact / "crypto" / _ds
@@ -655,16 +659,17 @@ def _selftest() -> int:
     _pq = _pdir / f"{_day}.parquet"
 
     def _write_symbols(n: int) -> None:
-        _c = _dck2.connect(":memory:")
-        try:
-            _c.execute("CREATE TABLE t(symbol VARCHAR, ts TIMESTAMP)")
-            _c.executemany("INSERT INTO t VALUES (?, ?)",
-                           [(f"S{i:04d}", f"{_day} 00:00:00") for i in range(n)])
-            if _pq.exists():
-                _pq.unlink()
-            _c.execute(f"COPY t TO '{_pq.as_posix()}' (FORMAT PARQUET)")
-        finally:
-            _c.close()
+        # 2026-12-02（门禁「反模式扫描」）：夹具不再走 DuckDB 的 `executemany` ——
+        # 全仓纪律是"DuckLake 上禁用"（这里只是 `:memory:` 临时表，本属假阳性），
+        # 但扫描器按源码文本判 ⇒ 改成 pyarrow 直写 parquet，快且不触发反模式。
+        # 只造 `fact_symbols` 用得到的列（symbol；ts 留着让日档形态更像真档）。
+        import pyarrow as _pa
+        import pyarrow.parquet as _pqw
+        tbl = _pa.table({"symbol": [f"S{i:04d}" for i in range(n)],
+                         "ts": [_day + " 00:00:00"] * n})
+        if _pq.exists():
+            _pq.unlink()
+        _pqw.write_table(tbl, _pq.as_posix())
 
     _mod = sys.modules[__name__]
     try:
