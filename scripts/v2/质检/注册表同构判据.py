@@ -62,7 +62,7 @@ lake 的注册信息（key → catalog / data / alias / legacy）散在**多处*
 
     python scripts\v2\质检\注册表同构判据.py                 # 人读报告（rc=0/1）
     python scripts\v2\质检\注册表同构判据.py --json          # envelope schema=1（ASCII 转义）
-    python scripts\v2\质检\注册表同构判据.py --self-test     # 负例自证：临时目录造副本，真跑（22 例，约 95s）
+    python scripts\v2\质检\注册表同构判据.py --self-test     # 负例自证：临时目录造副本，真跑（22 例，约 32s）
     python scripts\v2\质检\注册表同构判据.py --list-sources  # 打印登记表（源 → 解析方式）
     python scripts\v2\质检\注册表同构判据.py --root DIR      # 覆盖项目根（自证/沙箱用）
 
@@ -84,6 +84,7 @@ import sys
 import tempfile
 import time
 import warnings
+from functools import lru_cache
 from pathlib import Path
 
 SCHEMA = 1
@@ -485,6 +486,12 @@ class Checker:
 
 
 # ================================================================ 解析器
+#: 解析缓存（2026-12-01，`DEF-20261201-09` 提速）：`py_module_literals` / `rs_scan_units` 都是
+#: **只依赖入参文本的纯函数**（调用方只 `.get()`/迭代，从不改返回值）⇒ 按源码文本做键缓存是安全的。
+#: 为什么需要：`--self-test` 22 例各自在临时副本上跑 `run()`，每例 `discover()` 都要把 **138 个
+#: 含 `ducklake` 的文件**重新 AST 解析一遍（实测单次 run 9.7s 里 8.2s 花在这里）；而 22 例之间
+#: 除被改的那 1 个文件外**文本完全相同** ⇒ 缓存后每例只剩 1 次真解析。判据逻辑/用例数一行未改。
+@lru_cache(maxsize=512)
 def py_module_literals(text: str) -> dict[str, list[str]]:
     """模块级常量/函数里的**字符串字面量**（docstring 不算；注释天然不算）。
 
@@ -520,8 +527,12 @@ def py_module_literals(text: str) -> dict[str, list[str]]:
     return out
 
 
+@lru_cache(maxsize=512)
 def rs_scan_units(text: str) -> dict[str, tuple[str, list[str]]]:
-    """Rust 顶层 const/static → {名: (表达式源码, [字符串字面量...])}（注释/字符串里的括号不误判）。"""
+    """Rust 顶层 const/static → {名: (表达式源码, [字符串字面量...])}（注释/字符串里的括号不误判）。
+
+    ⚠️ 纯函数（只依赖 `text`），已按文本缓存；判据语义不变。
+    """
     out: dict[str, tuple[str, list[str]]] = {}
     for m in RE_RS_DECL.finditer(text):
         eq = text.find("=", m.end())

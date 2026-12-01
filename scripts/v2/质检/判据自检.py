@@ -630,6 +630,8 @@ def _run_all(targets, jobs, timeout, *, runner=None, on_result=None) -> list:
     🔴 这是**调度**改动，判据一条不改（`DEF-20261201-09`）：
       · 每个目标仍是独立子进程 + 自己的 `--timeout`，rc/超时/「脚本不存在」全由 `_run_one` 原样给出；
       · 结果按登记顺序 `futures[i].result()` 依次取 ⇒ 人读行序与 JSON `data.results` 顺序不变；
+      · 提交顺序 = `TARGETS` **登记顺序**（2026-12-01 实测：LPT「慢的先起」会把 6 个重目标
+        同时点火，`业务层重建` 的 DuckDB 夹具在 5 个重目标夹击下出现**偶发 FAIL** ⇒ 不用 LPT）；
       · `jobs<=1` 或只有 1 个目标 ⇒ 走**完全串行**（今天的路径原样保留，回归/排障可用）。
 
     为什么用线程而不是进程：`_run_one` 的活是 `Popen().wait()`（在 C 层释放 GIL），线程池足够，
@@ -651,6 +653,9 @@ def _run_all(targets, jobs, timeout, *, runner=None, on_result=None) -> list:
             _finish(i, runner(t))
         return out
     from concurrent.futures import ThreadPoolExecutor
+    #: 提交顺序 = **TARGETS 登记顺序**（不改顺序：2026-12-01 实测 LPT「慢的先起」会把
+    #: 6 个重目标同时点火 —— `业务层重建` 的 DuckDB 夹具在 5 个重目标夹击下出现偶发 FAIL，
+    #: 而按登记顺序它第 5 个起跑、只有轻目标作伴，实测稳定）。宁可慢一点，不许偶发假红。
     with ThreadPoolExecutor(max_workers=n) as ex:
         futs = [ex.submit(runner, t) for t in targets]
         for i, f in enumerate(futs):
