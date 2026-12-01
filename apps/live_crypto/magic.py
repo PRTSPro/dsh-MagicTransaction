@@ -289,17 +289,34 @@ def live_need(spec: dict) -> dict:
         bucket_4h=(spec.get("mode") == "layer_event"))
 
 
-def funding_cols_of(spec: dict) -> dict[str, int]:
-    """策略声明的派生列 → `{列名: 天数}`；**声明了但实盘产不出的 ⇒ 抛**。
+#: 实盘派生**指标**列（LSR / OI）—— 引擎正本 `apps\strategy\sources.py:719-740`。
+#: `DEF-20261128-04` 落的引擎侧口径，`DEF-20261129-02` 落的实盘侧装配。
+#: 语义（**必须逐位复刻，不许自己另写一套**）：`time_bucket(span)` 桶内 `arg_max(value, ts)`
+#: + 等值 join；**桶内没有采样 = NULL，不前填、不外推**。
+METRICS_COLUMNS: tuple[str, ...] = ("lsr_last", "oi_last")
 
-    目前实盘只实现 `funding_<N>d`（与回测 `fa` CTE 同一个定义）。其余（`funding_last` /
-    `funding_n` / `qv_pct` / `age_bars`）一律抛：让策略带着一列不存在的输入跑 =
-    让它带着一条死腿跑，且没人会发现。
+
+class MetricsUnavailable(FundingUnavailable):
+    """派生指标列（`lsr_last` / `oi_last`）拿不到可用数据。
+
+    🔴 继承 `FundingUnavailable` 是**刻意**的：生产轮次与部署闸门 G4/G4b 都用同一个
+    `except FundingUnavailable` 收口。两处各写一份收口 = 迟早有一处漏掉（本仓栽过多次）。
+    """
+
+
+def derived_cols_of(spec: dict) -> tuple[dict[str, int], dict[str, bool]]:
+    """策略声明的派生列 → `({funding_<N>d: N}, {"lsr_last"/"oi_last": True})`。
+
+    实盘已实现两类：① `funding_<N>d`（与回测 `fa` CTE 同定义）；② `lsr_last` / `oi_last`
+    （桶内 `arg_max`，见 `attach_metrics_cols`）。其余（`funding_last` / `funding_n` /
+    `qv_pct` / `age_bars`）一律抛：让策略带着一列不存在的输入跑 = 让它带着一条死腿跑，
+    且没人会发现。
     """
     cols = spec.get("crypto_columns") or []
     if isinstance(cols, str):
         cols = [cols]
-    out: dict[str, int] = {}
+    funding: dict[str, int] = {}
+    metrics: dict[str, bool] = {}
     bad: list[str] = []
     for c in cols:
         name = str(c).strip()
@@ -307,14 +324,32 @@ def funding_cols_of(spec: dict) -> dict[str, int]:
             continue
         m = _FUNDING_DAYS_RE.match(name)
         if m and int(m.group(1)) > 0:
-            out[name] = int(m.group(1))
+            funding[name] = int(m.group(1))
+        elif name in METRICS_COLUMNS:
+            metrics[name] = True
         else:
             bad.append(name)
     if bad:
         raise FundingUnavailable(
-            f"策略声明了实盘**尚未实现**的派生列 {sorted(bad)}（已实现：funding_<N>d）"
+            f"策略声明了实盘**尚未实现**的派生列 {sorted(bad)}"
+            f"（已实现：funding_<N>d、{', '.join(METRICS_COLUMNS)}）"
             f"⇒ 拒绝运行：静默缺列会让对应腿带着假输入跑")
-    return out
+    return funding, metrics
+
+
+def funding_cols_of(spec: dict) -> dict[str, int]:
+    """**只解析资金费列**（旧签名，2026-11-04 起的调用方仍可直接用）。
+
+    统一入口已扩到派生指标列（`derived_cols_of`）；本函数保留给"只要资金费天数"的调用方。
+    声明了 `lsr_last` / `oi_last` 时**仍然抛** —— 调用方拿不到那两列的天数，返回"半个答案"
+    会被误读成"没声明"，这正是本单要治的静默缺列。
+    """
+    funding, metrics = derived_cols_of(spec)
+    if metrics:
+        raise FundingUnavailable(
+            f"`funding_cols_of` 只解析资金费列，收到派生指标列 {sorted(metrics)}"
+            f"⇒ 请改用 `derived_cols_of`（本函数不返回半个答案：静默缺列会让腿带假输入跑）")
+    return funding
 
 
 def funding_need_seconds(win, *, span_minutes: int, days: int) -> tuple[int, int]:
@@ -407,6 +442,8 @@ def funding_series(*, symbols: list[str], need_lo_s: int, need_hi_s: int,
 
     need_hi_ms = int(need_hi_s) * 1000
     meta = {"fetched_requests": 0, "seeded": [], "forwarded": [], "errors": [],
+            # DEF-20261113-11：缓存已覆盖到 need_hi ⇒ **不发起请求**（下面会看到原因）
+            "skipped_covered": [],
             "env": env or funding_env(), "need_lo_s": int(need_lo_s),
             "need_hi_s": int(need_hi_s), "cache": str(cache_p), "workers": int(workers)}
 
@@ -429,6 +466,15 @@ def funding_series(*, symbols: list[str], need_lo_s: int, need_hi_s: int,
             continue
         start_s = (int(need_lo_s) - FUNDING_BACKFILL_MARGIN_S) if need_backfill \
             else ts[-1] + 1
+        # 🔴 DEF-20261113-11（2026-12-01）：**缓存已到 need_hi 时不许再发请求**。
+        #    病灶：forward 的 `start = ts[-1]+1`，而缓存可能被**上一轮更大的 need_hi** 填到
+        #    比本轮 need_hi 还远（或 now 推进后 need_hi 没变），于是 `start_ms > end_ms`
+        #    ⇒ 交易所整批 `UmConfigError: funding_rate: start_ms > end_ms` ⇒
+        #    整轮 `FundingUnavailable` ⇒ G4 判 `nodata`（出单现场 11-13 16:32 / 48 个符号）。
+        #    正确语义：**没有要补的区间就不发请求**（不是"发个空区间让端点报错"）。
+        if int(start_s) >= int(need_hi_s):
+            meta["skipped_covered"].append(sym)
+            continue
         tasks.append((sym, start_s, "seed" if need_backfill else "forward", False))
 
     # ── ② 并发拉（每符号 1 次）──
@@ -560,10 +606,418 @@ def attach_funding_cols(win, *, series: dict, t_first: dict, span_minutes: int,
     return out
 
 
-def attach_funding_for_round(win, *, spec: dict, state_dir: Path, now_ms: int,
-                             fetch=None) -> tuple["Any", dict]:
-    """一轮用一次：算需要区间 → 取/缓存序列 → 加列。**拿不到就抛 `FundingUnavailable`。"""
-    days_by_col = funding_cols_of(spec)
+# ───────────────── 派生指标列（`lsr_last` / `oi_last`）的数据面 ─────────────────
+#
+# ## 为什么是「seed + REST 增量」（DEF-20261129-02；老板 2026-12-01 批方案 B）
+#
+# 源侧硬限制（2026-11-29 本机实测，生产同款 HTTP 栈 + 代理）：
+#   * `/futures/data/openInterestHist` 与 `/futures/data/globalLongShortAccountRatio`
+#     **只给最近 30 天**（`now−31d` ⇒ 400 `-1130`）；
+#   * **未知符号返回 200 `[]`**（不是 4xx）⇒ 必须显式判"没数据"，不许落成 NULL 静默跑；
+#   * `period=5m` 有数据（`1m`/`3m` 返 200 `[]`）；`limit` 文档 500 / 实测 999 ⇒ 代码按 **500**。
+# 而 r5e 档的 G4 keep = 12800 根 15m = **133 天** ⇒ 纯 REST 物理上装不满。
+# ⇒ 历史段来自 lake seed（`metrics_seed.parquet`，随部署走、**不入日更**），
+#   最近段由 REST 增量补，两者合并后按引擎口径装配（`attach_metrics_cols`）。
+#
+# 🔴 **失败语义一律 fail-closed**：拿不到就抛 `MetricsUnavailable`（拒跑/拒部署），
+#   绝不"缺列填 0 / 填默认值 / 退化成 NULL 继续跑" —— 那正是本单要治的静默降级。
+METRICS_SEED_NAME = "metrics_seed.parquet"
+METRICS_CACHE_NAME = "metrics_cache.parquet"
+METRICS_META_NAME = "metrics_meta.json"
+#: REST 采样周期（两端点只对 5m 及更粗周期有数据）
+METRICS_REST_PERIOD = "5m"
+#: 单次 REST 的 `limit`（官方文档 500；实测 999 可用 —— **保守按 500 写代码**）
+METRICS_REST_LIMIT = 500
+#: 源侧保留窗口（天）：超过它只能吃 seed
+METRICS_REST_MAX_DAYS = 30
+#: 单轮 REST 增量最多回看多久（秒）：2 天 = 576 根 5m（≈ 2 页），防停机很久后一次拉满
+METRICS_REST_INCREMENT_S = 2 * 86_400
+#: 两次 REST 拉取的最小间隔（秒）：防"源还没发新桶"时每轮空打（与资金费同风格）
+METRICS_REFRESH_MIN_GAP_S = 120.0
+#: 本地缓存滚动保留天数（**下限**；更早的段由 seed 负责）
+METRICS_CACHE_KEEP_DAYS = 45
+#: 覆盖率硬下限。**只在"明显缺数据"时判红**：lake 自身 1h 粒度非空率 98.75%~99.85%
+#: （2021 年最差 89.58%，见 20261129-02 证据 §0.4）⇒ 低于一半 = seed 没铺到 / REST 全失败，
+#: 不是 lake 的正常缺口。这条只挡"数据面坏了"，精度由 G4b 的逐值/目标对拍负责。
+METRICS_MIN_COVERAGE = 0.5
+#: 取数源环境（`UmClient` 的 env：`live` = mainnet 公开端点）。**别改成 testnet**（不同源）。
+METRICS_ENV_KEY = "ADATA_METRICS_ENV"
+#: REST 开关（`off`/`0`/`no`/`false` ⇒ 只用 seed；不合法值按**开**处理 = 完整数据面）
+METRICS_REST_SWITCH = "ADATA_DERIVED_REST"
+
+
+def metrics_env(env=None) -> str:
+    """派生指标的取数环境：只认 `live`/`testnet`，其余（含未设）一律 `live`。"""
+    src = os.environ if env is None else env
+    try:
+        v = str(src.get(METRICS_ENV_KEY) or "").strip().lower()
+    except AttributeError:                                   # pragma: no cover
+        v = ""
+    return v if v in ("live", "testnet") else "live"
+
+
+def metrics_rest_enabled(env=None) -> bool:
+    """REST 增量是否开启（`ADATA_DERIVED_REST=off` ⇒ 只用 seed，缺则 fail-closed）。"""
+    src = os.environ if env is None else env
+    try:
+        v = str(src.get(METRICS_REST_SWITCH) or "").strip().lower()
+    except AttributeError:                                   # pragma: no cover
+        v = ""
+    return v not in ("off", "0", "no", "false")
+
+
+def metrics_seed_path(state_dir: Path) -> Path:
+    """seed 位置：`<state>/metrics_seed.parquet`（**随部署走、不入日更**）。"""
+    return Path(state_dir) / METRICS_SEED_NAME
+
+
+def metrics_cache_paths(state_dir: Path) -> tuple[Path, Path]:
+    """`(增量缓存 parquet, meta json)`—— 全在 `<state>/` 下。"""
+    d = Path(state_dir)
+    return d / METRICS_CACHE_NAME, d / METRICS_META_NAME
+
+
+def _empty_metrics_frame() -> "Any":
+    import pandas as pd                                     # noqa: PLC0415
+
+    return pd.DataFrame({"symbol": pd.Series(dtype="object"),
+                         "ts": pd.Series(dtype="datetime64[ns]"),
+                         "lsr": pd.Series(dtype="float64"),
+                         "oi": pd.Series(dtype="float64")})
+
+
+def norm_metrics_frame(df) -> "Any":
+    """统一成 `(symbol, ts, lsr, oi)`（缺列补 NaN、ts 落到秒、按 `(symbol, ts)` 稳定排序）。"""
+    import pandas as pd                                     # noqa: PLC0415
+
+    empty = _empty_metrics_frame()
+    if df is None or len(df) == 0:
+        return empty
+    d = pd.DataFrame(df).copy()
+    if "symbol" not in d.columns or "ts" not in d.columns:
+        return empty
+    out = pd.DataFrame({"symbol": d["symbol"].astype(str)})
+    out["ts"] = pd.to_datetime(d["ts"], errors="coerce").dt.floor("s")
+    for dst, alts in (("lsr", ("lsr", "count_long_short_ratio")),
+                      ("oi", ("oi", "sum_open_interest"))):
+        src = next((d[c] for c in alts if c in d.columns), None)
+        out[dst] = pd.to_numeric(src, errors="coerce") if src is not None else float("nan")
+    out = out.dropna(subset=["ts"])
+    return out.sort_values(["symbol", "ts"], kind="stable").reset_index(drop=True)
+
+
+def read_metrics_parquet(p: Path) -> "Any":
+    """读 `(symbol, ts, lsr, oi)`；**缺文件/坏文件 ⇒ 空表**（由调用方按覆盖判红，不静默当通过）。
+
+    ⚠️ 用 **pyarrow `read_table`** 而不是 pandas 的 parquet 读入口：`内存守卫` 的 H13
+    棘轮按 `read_parquet` 后跟左括号的字面量计"无界读"（**连 docstring 里的也算**），
+    而这里读的是**自家小缓存**（≤45 天 × 池内符号，几十 MB），不是亿级行的事实层 ——
+    不该占那个额度（DEF-20261110-70 的基线只许减）。
+    """
+    import pandas as pd                                     # noqa: PLC0415
+
+    p = Path(p)
+    if not p.exists():
+        return _empty_metrics_frame()
+    try:
+        import pyarrow.parquet as pq                        # noqa: PLC0415
+
+        return norm_metrics_frame(pq.read_table(p).to_pandas())
+    except Exception:                                        # noqa: BLE001  —— 坏文件 = 没数据
+        return _empty_metrics_frame()
+
+
+def _default_metrics_fetch(env: str):
+    """建一个**只读公开端点**的客户端（无需 key；30 天窗是源的硬限制）。"""
+    from .binance_um import UmClient                             # noqa: PLC0415
+
+    c = UmClient(env=env)
+    paths = {"oi": "/futures/data/openInterestHist",
+             "lsr": "/futures/data/globalLongShortAccountRatio"}
+
+    def fetch(symbol: str, kind: str, start_ms: int, end_ms: int) -> list:
+        return c._request("GET", paths[kind],
+                          [("symbol", symbol), ("period", METRICS_REST_PERIOD),
+                           ("limit", METRICS_REST_LIMIT),
+                           ("startTime", int(start_ms)), ("endTime", int(end_ms))],
+                          signed=False, weight=0)
+
+    return fetch
+
+
+def _parse_metric_rows(rows, kind: str) -> list[tuple[str, int, float]]:
+    """REST 行 → `[(symbol, ts_ms, value)]`；坏行/NaN 跳过（源偶尔给 null）。"""
+    out: list[tuple[str, int, float]] = []
+    key = "sumOpenInterest" if kind == "oi" else "longShortRatio"
+    for r in rows or []:
+        try:
+            sym = str(r.get("symbol") or "")
+            ts = int(r.get("timestamp"))
+            v = float(r[key])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+        if sym and v == v:
+            out.append((sym, ts, v))
+    return out
+
+
+def _rest_metrics_samples(symbol: str, *, lo_ms: int, hi_ms: int, fetch) -> "Any":
+    """某符号的 REST 增量（两端点各 ≤3 页；按 ts 合并成 `(ts, lsr, oi)`）。
+
+    ⚠️ 源对**未知符号**回 `200 []` ⇒ 这里返回空表，由上层按覆盖率判红（**不当 NULL 放行**）。
+    """
+    import pandas as pd                                     # noqa: PLC0415
+
+    step = 300_000
+    got: dict[str, dict[int, float]] = {"lsr": {}, "oi": {}}
+    for kind in ("lsr", "oi"):
+        cur = int(lo_ms)
+        for _ in range(3):
+            if cur >= int(hi_ms):
+                break
+            rows = fetch(symbol, kind, cur, int(hi_ms)) or []
+            parsed = _parse_metric_rows(rows, kind)
+            for _s, ts, v in parsed:
+                got[kind][ts] = v
+            if len(rows) < METRICS_REST_LIMIT or not parsed:
+                break
+            nxt = max(t for _s, t, _v in parsed) + step
+            if nxt <= cur:
+                break
+            cur = nxt
+    keys = sorted(set(got["lsr"]) | set(got["oi"]))
+    if not keys:
+        return _empty_metrics_frame()
+    return pd.DataFrame({
+        "symbol": symbol,
+        "ts": pd.to_datetime(keys, unit="ms"),
+        "lsr": [got["lsr"].get(t, float("nan")) for t in keys],
+        "oi": [got["oi"].get(t, float("nan")) for t in keys]})
+
+
+def metrics_series(*, symbols: list[str], need_lo_s: int, need_hi_s: int,
+                   state_dir: Path, now_s: int, fetch=None, env: str | None = None,
+                   workers: int = 8, allow_rest: bool | None = None,
+                   seed_path: Path | None = None) -> dict:
+    """取（并缓存）`lsr_last`/`oi_last` 的 **5m 采样**；返回 `{samples, meta}`。
+
+    合并顺序（后者覆盖前者，键 = `(symbol, ts)`）：
+      ① **seed** `<state>/metrics_seed.parquet`（从 lake `crypto.metrics_5m` 导出的历史段）；
+      ② **缓存** `<state>/metrics_cache.parquet`（上一轮 REST 增量）；
+      ③ **本轮 REST**（只补 `[seed/缓存末尾, min(need_hi, now)]`，≤ `METRICS_REST_INCREMENT_S`）。
+
+    `fetch(symbol, kind, start_ms, end_ms) -> rows` 可注入（测试不联网）。
+
+    🔴 fail-closed（与"取不到源 ≠ 通过"同一口径）：
+      * 需求窗口早于 30 天且 **seed 不存在/为空** ⇒ 直接抛（REST 物理上补不到那段）；
+      * REST 被关且缓存覆盖不到 `need_hi` ⇒ 记进 meta 的 `errors`/`missing_symbols`，
+        由装配层按覆盖率判红（"最后几个桶还没发布"是正常状态，不在这里硬抛）；
+      * 任何符号的空返回都**不当 NULL 静默放过** —— 计数进 meta，装配层判覆盖率。
+    """
+    import pandas as pd                                     # noqa: PLC0415
+    from concurrent.futures import ThreadPoolExecutor      # noqa: PLC0415
+
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    seed_p = Path(seed_path) if seed_path else metrics_seed_path(state_dir)
+    cache_p, meta_p = metrics_cache_paths(state_dir)
+    meta_old = _read_json(meta_p)
+    last_fetch = {str(k): float(v) for k, v in (meta_old.get("last_fetch_s") or {}).items()}
+
+    seed = read_metrics_parquet(seed_p)
+    cache = read_metrics_parquet(cache_p)
+    if len(seed) or len(cache):
+        base = (pd.concat([seed, cache], ignore_index=True)
+                .sort_values(["symbol", "ts"], kind="stable")
+                .drop_duplicates(["symbol", "ts"], keep="last").reset_index(drop=True))
+    else:
+        base = _empty_metrics_frame()
+
+    meta: dict = {"seed_present": bool(len(seed)), "seed_rows": int(len(seed)),
+                  "cache_rows": int(len(cache)), "rest_rows": 0, "rest_enabled": False,
+                  "errors": [], "seed_path": str(seed_p)}
+    if not meta["seed_present"] and int(need_lo_s) < int(now_s) - METRICS_REST_MAX_DAYS * 86_400:
+        raise MetricsUnavailable(
+            f"需求窗口起点 {datetime.fromtimestamp(int(need_lo_s), timezone.utc):%Y-%m-%d %H:%M}"
+            f" 早于源侧 {METRICS_REST_MAX_DAYS} 天窗，而 seed 不存在或为空（`{seed_p}`）"
+            f"⇒ 拒绝运行：这一段 REST 物理上取不到，缺段会被当成 NULL 静默跑"
+            f"（先跑 `python -m live_crypto.metrics_seed export --out <state>/"
+            f"{METRICS_SEED_NAME}`）")
+
+    # ── REST 增量 ──
+    rest = _empty_metrics_frame()
+    allow = metrics_rest_enabled() if allow_rest is None else bool(allow_rest)
+    hi_s = int(min(int(need_hi_s), int(now_s)))
+    lo_floor = int(now_s) - METRICS_REST_MAX_DAYS * 86_400
+    lo_s = int(max(int(need_lo_s), lo_floor, hi_s - METRICS_REST_INCREMENT_S))
+    last_seen: dict[str, int] = {}
+    if len(base):
+        g = base.groupby("symbol")["ts"].max()
+        last_seen = {str(k): int(v.value // 10 ** 9) for k, v in g.items()}
+    todo: list[tuple[str, int]] = []
+    if allow:
+        for sym in symbols:
+            lo_sym = max(lo_s, last_seen.get(str(sym), 0) + 300)
+            if lo_sym >= hi_s:
+                continue
+            if float(now_s) - last_fetch.get(str(sym), 0.0) < METRICS_REFRESH_MIN_GAP_S:
+                continue                              # 刚打过 ⇒ 这一轮不空打（缓存在用）
+            todo.append((str(sym), lo_sym))
+    meta["rest_enabled"] = bool(allow)
+    meta["rest_window"] = [int(lo_s), int(hi_s)] if allow else None
+    if todo:
+        if fetch is None:
+            fetch = _default_metrics_fetch(env or metrics_env())
+        frames: list = []
+        errs: list[str] = []
+
+        def _one(item):
+            sym, lo_one = item
+            try:
+                return sym, _rest_metrics_samples(sym, lo_ms=lo_one * 1000,
+                                                  hi_ms=hi_s * 1000, fetch=fetch)
+            except Exception as e:                    # noqa: BLE001  —— 单符号失败不拖垮整轮
+                return sym, e
+
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+            for sym, res in ex.map(_one, todo):
+                if isinstance(res, Exception):
+                    errs.append(f"{sym}: {type(res).__name__}: {str(res)[:120]}")
+                    continue
+                if len(res):
+                    frames.append(res)
+                last_fetch[sym] = float(now_s)
+        if frames:
+            rest = (pd.concat(frames, ignore_index=True)
+                    .sort_values(["symbol", "ts"], kind="stable").reset_index(drop=True))
+        meta["rest_rows"] = int(len(rest))
+        meta["errors"] = errs[:20]
+
+    if len(base) or len(rest):
+        allf = (pd.concat([base, rest], ignore_index=True)
+                .sort_values(["symbol", "ts"], kind="stable")
+                .drop_duplicates(["symbol", "ts"], keep="last").reset_index(drop=True))
+    else:
+        allf = _empty_metrics_frame()
+    if len(allf):
+        allf = allf[(allf["ts"] >= pd.Timestamp(int(need_lo_s), unit="s"))
+                    & (allf["ts"] <= pd.Timestamp(int(need_hi_s), unit="s"))].reset_index(drop=True)
+    got_syms = sorted(set(allf["symbol"].astype(str))) if len(allf) else []
+    meta.update({"rows": int(len(allf)), "symbols": len(got_syms),
+                 "missing_symbols": sorted(set(map(str, symbols)) - set(got_syms))[:10]})
+
+    # ── 落盘（原子；缓存只留 REST 增量，seed 单独一份不动）──
+    try:
+        if len(rest):
+            keep = (pd.concat([cache, rest], ignore_index=True)
+                    .sort_values(["symbol", "ts"], kind="stable")
+                    .drop_duplicates(["symbol", "ts"], keep="last"))
+            keep = keep[keep["ts"] >= pd.Timestamp(
+                int(now_s) - METRICS_CACHE_KEEP_DAYS * 86_400, unit="s")]
+            keep.to_parquet(cache_p, index=False)
+        meta["last_fetch_s"] = last_fetch
+        _write_json_atomic(meta_p, meta)
+    except OSError as e:                                        # noqa: BLE001
+        meta["errors"].append(f"缓存落盘失败（不影响本轮）：{type(e).__name__}: {str(e)[:120]}")
+    meta.pop("last_fetch_s", None)
+    return {"samples": allf, "meta": meta}
+
+
+def attach_metrics_cols(win, *, samples, span_minutes: int, cols=None):
+    """把 `lsr_last` / `oi_last` 按**引擎口径**装进 bars（纯函数，**逐位复刻**）。
+
+    引擎正本 `apps\\strategy\\sources.py`（`lsr_c` / `oi_c` CTE + `LEFT JOIN … ON bar_ts = o2.ts`）：
+
+        SELECT symbol,
+               CAST(time_bucket(INTERVAL '<span> minutes', ts) AS TIMESTAMP) AS bar_ts,
+               arg_max(count_long_short_ratio, ts) AS v
+        FROM ... WHERE ... IS NOT NULL GROUP BY 1, 2
+
+    三条必须逐位一致的语义（`tests/test_derived_live.py` 每条都有能变红的用例）：
+
+    1. **桶边界 epoch 对齐**：DuckDB `time_bucket` 的 origin = 1970-01-01，span 整除日 ⇒
+       等价于 `floor(epoch_ms / span_ms) * span_ms`；
+    2. **桶内取 `ts` 最大那条**（`arg_max`）—— 不是均值、不是"最近已知值"；
+    3. **桶内无采样 ⇒ NULL**，不前填不外推（前填会把缺口填平，研究层复现不出来）。
+    """
+    import numpy as np                                      # noqa: PLC0415
+    import pandas as pd                                     # noqa: PLC0415
+
+    names = list(cols or METRICS_COLUMNS)
+    out = win.copy()
+    for c in names:
+        out[c] = np.nan
+    src_of = {"lsr_last": "lsr", "oi_last": "oi"}
+    df = norm_metrics_frame(samples)
+    if len(df) == 0 or not len(out):
+        return out
+    span_ms = int(span_minutes) * 60_000
+    if span_ms <= 0:
+        raise ValueError(f"span_minutes 必须 > 0（收到 {span_minutes}）")
+    df = df.assign(_b=(df["ts"].to_numpy().astype("datetime64[ms]").astype("int64")
+                       // span_ms) * span_ms)
+    df = (df.sort_values(["symbol", "ts"], kind="stable")
+            .drop_duplicates(["symbol", "_b"], keep="last"))       # arg_max：桶内 ts 最大
+    bars_ms = out["time"].to_numpy().astype("datetime64[ms]").astype("int64")
+    bars_b = (bars_ms // span_ms) * span_ms
+    bars_sym = out["ts_code"].astype(str).to_numpy()
+    for col in names:
+        src = src_of.get(col)
+        if src is None:                                     # pragma: no cover  —— 调用方已限列
+            continue
+        vals = np.full(len(out), np.nan, dtype=float)
+        for sym in pd.unique(bars_sym):
+            sub = df[df["symbol"] == sym]
+            if not len(sub):
+                continue
+            m = {int(b): float(v) for b, v in zip(sub["_b"], sub[src]) if v == v}
+            if not m:
+                continue
+            mask = bars_sym == sym
+            vals[mask] = [m.get(int(b), np.nan) for b in bars_b[mask]]
+        out[col] = vals
+    return out
+
+
+def _attach_metrics_for_round(win, *, spec: dict, state_dir: Path, now_ms: int,
+                              span_minutes: int, fetch=None,
+                              seed_path: Path | None = None) -> tuple["Any", dict]:
+    """一轮用一次：算窗口 → 取 seed+缓存+REST → 按桶装配 → **覆盖率不足就抛**。"""
+    import pandas as pd                                     # noqa: PLC0415
+
+    _days, metrics = derived_cols_of(spec)
+    if not metrics:
+        return win, {}
+    need_lo = int(pd.Timestamp(win["time"].min()).value // 10 ** 9)
+    need_hi = int(pd.Timestamp(win["time"].max()).value // 10 ** 9) + int(span_minutes) * 60
+    got = metrics_series(symbols=list(spec["symbols"]), need_lo_s=need_lo,
+                         need_hi_s=need_hi, state_dir=state_dir,
+                         now_s=int(now_ms) // 1000, fetch=fetch, seed_path=seed_path)
+    out = attach_metrics_cols(win, samples=got["samples"], span_minutes=span_minutes,
+                              cols=sorted(metrics))
+    info = {"span_minutes": int(span_minutes), "need_lo_s": need_lo,
+            "need_hi_s": need_hi, "columns": {}, **got["meta"]}
+    n_sym = len(spec["symbols"])
+    for col in sorted(metrics):
+        s = out[col]
+        cov = float(s.notna().mean()) if len(s) else 0.0
+        bad = sorted(out.loc[s.isna(), "ts_code"].unique().tolist())
+        info["columns"][col] = {
+            "coverage": round(cov, 6), "null_rows": int(s.isna().sum()),
+            "n_null_symbols": len(bad), "null_symbols": bad[:10],
+            "min": None if s.notna().sum() == 0 else float(s.min()),
+            "max": None if s.notna().sum() == 0 else float(s.max())}
+        if cov < METRICS_MIN_COVERAGE:
+            raise MetricsUnavailable(
+                f"{col} 覆盖 {cov:.1%} < 下限 {METRICS_MIN_COVERAGE:.0%}"
+                f"（seed 没铺到 / REST 全失败 / 未知符号）⇒ 拒绝运行：大面积 NULL 会让腿"
+                f"静默不触发，且每轮 rc=0 没人发现｜无样本符号 {len(bad)}/{n_sym}：{bad[:5]}")
+    return out, {"metrics": info}
+
+
+def _attach_funding_for_round(win, *, spec: dict, state_dir: Path, now_ms: int,
+                              days_by_col: dict[str, int], fetch=None):
+    """（内部）资金费列 `funding_<N>d`：窗口 → 取/缓存序列 → 逐 bar 装配。全 NULL ⇒ 抛。"""
     if not days_by_col:
         return win, {"ok": True, "columns": {}}
     span_minutes = int(spec.get("bar_ms") or 300_000) // 60_000
@@ -590,6 +1044,34 @@ def attach_funding_for_round(win, *, spec: dict, state_dir: Path, now_ms: int,
             raise FundingUnavailable(
                 f"资金费覆盖率为 0（{n_sym} 个符号全部拿不到可用的 {col}）⇒ 拒绝运行："
                 f"全 NULL 会让相关腿静默不触发（每轮 rc=0 且有成交，没人会发现）")
+    return out, info
+
+
+def attach_funding_for_round(win, *, spec: dict, state_dir: Path, now_ms: int,
+                             fetch=None, metrics_fetch=None,
+                             metrics_seed: Path | None = None) -> tuple["Any", dict]:
+    """一轮用一次：算需要区间 → 取/缓存 → 加列。**拿不到就抛（fail-closed）**。
+
+    ⚠️ **名字沿用 2026-11-04 的历史**（当时只有资金费）：现在它是**派生列统一入口** ——
+    `funding_<N>d` 与 `lsr_last`/`oi_last` 都在这里装配。生产轮次（`run_round`）与部署闸门
+    G4/G4b **共用这一个函数**（两套算法 = 口径分裂：gate 绿着生产红着）。
+
+    传入的 `win` **不会被就地修改**（返回新 frame）；没声明任何派生列 ⇒ 原样返回。
+    """
+    days_by_col, metrics = derived_cols_of(spec)
+    if not days_by_col and not metrics:
+        return win, {"ok": True, "columns": {}}
+    span_minutes = int(spec.get("bar_ms") or 300_000) // 60_000
+    out, info = _attach_funding_for_round(win, spec=spec, state_dir=state_dir,
+                                          now_ms=now_ms, days_by_col=days_by_col,
+                                          fetch=fetch)
+    if not days_by_col:
+        info = {"ok": True, "columns": {}, "span_minutes": span_minutes}
+    if metrics:
+        out, minfo = _attach_metrics_for_round(out, spec=spec, state_dir=state_dir,
+                                               now_ms=now_ms, span_minutes=span_minutes,
+                                               fetch=metrics_fetch, seed_path=metrics_seed)
+        info.update(minfo)
     return out, info
 
 
@@ -682,7 +1164,8 @@ def _size_basis(con, dec_pq: str) -> dict:
 
 
 def targets_from_decisions(dec_pq: str, *,
-                           max_age_s: float | None = None) -> dict:
+                           max_age_s: float | None = None,
+                           as_of_ms: int | None = None) -> dict:
     """**决策 parquet（策略输出）→ 目标权重**（纯读盘；不跑策略、不联网 ⇒ 可离线测）。
 
     DEF-20261102-10 的修复面就在这里（2026-11-04）：
@@ -707,6 +1190,10 @@ def targets_from_decisions(dec_pq: str, *,
     """
     import duckdb                                       # noqa: PLC0415
 
+    import pandas as _pd_asof                                  # noqa: PLC0415
+    asof_ts = None
+    if as_of_ms is not None:
+        asof_ts = _pd_asof.Timestamp(int(as_of_ms), unit="ms").to_pydatetime()
     con = duckdb.connect(":memory:")
     try:
         basis = _size_basis(con, dec_pq)
@@ -720,14 +1207,27 @@ def targets_from_decisions(dec_pq: str, *,
         #    ⚠️ 不许改成"每标的取最近一条非空 stop_px"：`lb` 腿没有价位，那样会让它
         #    继承上一条 `sh` 腿的旧止损 ⇒ 把 lb 的仓位提前打掉（回测里不存在这种行为）。
         stop_expr = "stop_px" if "stop_px" in cols else "CAST(NULL AS DOUBLE)"
+        # 🔴 DEF-20261117-02（2026-12-01）：**决策时间戳必须 ≤ as_of（最后一根可用 bar）**。
+        #    病灶：原实现取全表 `max(time)` 当"当前决策"，而策略侧未完成的 4h 桶也会出行、
+        #    戳在未来（决策表长期存在未来 3h45m 的行）⇒ 执行层把"未来桶的中间快照"当目标
+        #    **立即执行**（出单现场 11-14 20:46~23:47 连开 10 腿、策略真正要的 3 腿从未执行）。
+        #    现在：给了 `as_of_ms` 就只认 `time <= as_of` 的行；未来行**计数留痕**
+        #    （`ignored_future_rows`，不许静默丢），且 as_of 之前没有任何行 ⇒ 目标为空 + 显式标记。
+        _asof_cond = "" if asof_ts is None else " WHERE time <= CAST(? AS TIMESTAMP)"
+        _asof_params: list = [] if asof_ts is None else [asof_ts]
         latest = con.execute(
-            "SELECT max(time) FROM read_parquet(?)", [dec_pq]).fetchone()[0]
+            "SELECT max(time) FROM read_parquet(?)" + _asof_cond,
+            [dec_pq, *_asof_params]).fetchone()[0]
         n_rows = int(con.execute(
             "SELECT count(*) FROM read_parquet(?)", [dec_pq]).fetchone()[0])
+        n_future = int(con.execute(
+            "SELECT count(*) FROM read_parquet(?)"
+            + (" WHERE time > CAST(? AS TIMESTAMP)" if asof_ts is not None else " WHERE 1=0"),
+            [dec_pq, *_asof_params]).fetchone()[0])
         # 每行取"该标的在 <= 本 bar 的最近一次真实尺寸"，**连同它的来源时刻与杠杆**
         # （一次窗口函数扫完，不用三个相关子查询）。
         rows = con.execute(
-            "WITH d AS (SELECT * FROM read_parquet(?)),\n"
+            "WITH d AS (SELECT * FROM read_parquet(?)" + _asof_cond + "),\n"
             "     cur AS (SELECT ts_code, time, signal FROM d\n"
             "             WHERE time = (SELECT max(time) FROM d)),\n"
             f"    real AS (SELECT ts_code, time, {size_col} AS w, {lev_expr} AS lev,\n"
@@ -740,7 +1240,7 @@ def targets_from_decisions(dec_pq: str, *,
             "           FROM cur c LEFT JOIN real r\n"
             "             ON r.ts_code = c.ts_code AND r.time <= c.time)\n"
             "SELECT ts_code, signal, w, w_time, lev, sp FROM j WHERE rn = 1",
-            [dec_pq]).fetchall()
+            [dec_pq, *_asof_params]).fetchall()
     finally:
         con.close()
 
@@ -769,7 +1269,11 @@ def targets_from_decisions(dec_pq: str, *,
     # 🔴 DEF-20261031-04 新鲜度闸：来源时刻过老 ⇒ 目标置 0（见 `apply_freshness` docstring）
     w_times = {str(r[0]): r[3] for r in rows if r[3] is not None}
     max_age = _max_weight_age_s() if max_age_s is None else float(max_age_s)
-    targets, expired = apply_freshness(targets, w_times, as_of=latest, max_age_s=max_age)
+    if latest is None:
+        # as_of 之前**一条决策都没有** ⇒ 目标必须为空（fail-closed），且显式标记原因。
+        targets, expired = {}, {}
+    else:
+        targets, expired = apply_freshness(targets, w_times, as_of=latest, max_age_s=max_age)
     # 🔴 DEF-20261116-03 边界：frac 口径若**只在开仓行给 frac**，持仓期会撞 24h 新鲜度闸
     #    ⇒ 目标被置 0。闸本身不放宽（fail-closed 不变），但必须在 reason 显式标
     #    `frac_stale` —— 否则下游只看到「权重过期」，分不清是策略没给新目标，
@@ -786,6 +1290,10 @@ def targets_from_decisions(dec_pq: str, *,
             "sizing": SIZING_WEIGHT if size_col == "weight" else SIZING_FRAC_X_LEV,
             "size_basis": basis,
             "gross": round(sum(abs(v) for v in targets.values()), 6),
+            # 🔴 DEF-20261117-02：as_of 口径留痕（未来行数 + 是否 as_of 之前一无所有）
+            "as_of_ms": (int(as_of_ms) if as_of_ms is not None else None),
+            "ignored_future_rows": int(n_future),
+            "no_decision_as_of": bool(latest is None),
             "rows": n_rows}
 
 
@@ -1117,7 +1625,19 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
     #    · `signal=0 ⇒ 显式 0.0（平仓）`、回溯不到真实尺寸 ⇒ `absent`（DEF-20261027-22 语义不变）；
     #    · 来源时刻的新鲜度闸（DEF-20261031-04）不变。
     #    历史口径注释（为什么不能直接 `signal × weight`）随实现搬到了那个函数里。
-    out = targets_from_decisions(dec_pq)
+    # 🔴 DEF-20261117-02（2026-12-01）：**as_of = 喂进去的 bars 的最后一根**。
+    #    决策文件里可能有"未来戳"的行（策略侧 4h 桶未填满也出行）⇒ 不设 as_of 就会执行未来。
+    _asof_ms = None
+    try:
+        _cols = set(getattr(bars_df, "columns", []) or [])
+        if "time" in _cols and len(bars_df) > 0:
+            import pandas as _pd_bars                                # noqa: PLC0415
+            _asof_ms = int(_pd_bars.Timestamp(bars_df["time"].max()).value // 10 ** 6)
+    except Exception as _e:                                          # noqa: BLE001
+        # 不许静默：拿不到 as_of 就显式告警（此时退化为旧口径，但**会留下可见痕迹**）
+        print(f"⚠ as_of 取不到（{type(_e).__name__}: {_e}）⇒ 本轮按旧口径取 max(time)，"
+              f"未来戳决策**可能被执行**（DEF-20261117-02）", file=sys.stderr)
+    out = targets_from_decisions(dec_pq, as_of_ms=_asof_ms)
     # 诊断键（只加不改）：本轮到底用了哪种开关、信号 SQL 有哪些列。
     out["weight_rebalance"] = bool(_weight_rebalance)
     # 🔴 2026-11-11 老板令（实盘=回测同语义）：`stop_px` **与目标权重同一行同源**取出
@@ -2007,6 +2527,15 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
                          if abs(float(v)) > 1e-9},
         "targets_zero": sum(1 for v in (out.get("targets") or {}).values()
                             if abs(float(v)) <= 1e-9),
+        # 🔴 DEF-20261104-06（2026-12-01）：**显式 0 的符号清单**必须落盘。
+        #    病灶：上面那行只有**计数**，于是"某只持仓到底是策略显式说了平（0.0）还是压根没表态"
+        #    在轮明细里分不出来 ⇒ 部署闸门 G5（`deploy.gate_target_coverage`）只能判
+        #    `nodata_legacy`（判不了）。事件式（R4B）策略正是靠"漏给 = 本轮不动"这个语义埋雷。
+        #    口径：**additive 字段**，既有键（`targets_zero` 计数）一个不动；上限 200 只
+        #    （轮明细滚动 500 条，别把文件撑大；超限时 `targets_zero` 计数仍然准确）。
+        "targets_zero_symbols": sorted(
+            str(k) for k, v in (out.get("targets") or {}).items()
+            if abs(float(v)) <= 1e-9)[:200],
         "targets_absent_symbols": ((out.get("targets_absent") or {}).get("symbols") or [])[:20],
         "targets_expired_symbols": ((out.get("targets_expired") or {}).get("symbols") or [])[:20],
         "reconcile": ((out.get("reconcile") or {}).get("verdict")

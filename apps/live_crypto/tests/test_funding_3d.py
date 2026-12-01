@@ -307,6 +307,71 @@ lo, hi = M.funding_need_seconds(_win([("X", "2026-10-30 07:45:00")]),
 chk("⑨d need_hi = ts + span", hi, _ts("2026-10-30 08:00:00"))
 chk("⑨e need_lo = ts + span − 3d", lo, _ts("2026-10-27 08:00:00"))
 
+print("=== ⑩ 缓存已覆盖 need_hi ⇒ 不许发 start>end 的非法请求（DEF-20261113-11）===")
+# 病灶（出单现场 11-13 16:32）：缓存被**上一轮更大的 need_hi** 填到比本轮 need_hi 还远，
+# forward 分支仍按 `start = ts[-1]+1` 发请求 ⇒ `start_ms > end_ms` ⇒ 交易所整批
+# `UmConfigError: funding_rate: start_ms > end_ms`（48/57 个符号）⇒ 整轮 FundingUnavailable
+# ⇒ G4 判 nodata。正确语义 = **没有要补的区间就不发请求**。
+tmp10 = Path(tempfile.mkdtemp(prefix="funding_t10_"))
+calls10: list[tuple] = []
+
+
+def fetch_strict(sym, s, e):
+    """真端点语义：**按区间过滤**，且 `start_ms > end_ms` 直接抛（复刻出单时的现场错误）。"""
+    calls10.append((sym, s, e))
+    if s > e:
+        raise RuntimeError(f"funding_rate: start_ms({s}) > end_ms({e})")
+    t0 = _ts("2026-10-27 00:00:00")
+    return [{"fundingTime": (t0 + k * 8 * H) * 1000, "fundingRate": 1e-4}
+            for k in range(40) if s <= (t0 + k * 8 * H) * 1000 <= e]
+
+
+# 第 1 轮：need_hi = 10-31 08:00 ⇒ 缓存被填到 10-31 08:00
+r10a = M.funding_series(symbols=["X"], need_lo_s=_ts("2026-10-27 08:00:00"),
+                        need_hi_s=_ts("2026-10-31 08:00:00"), state_dir=tmp10,
+                        now_s=_ts("2026-10-31 08:00:00"), fetch=fetch_strict, workers=1)
+n10 = len(calls10)
+chk("⑩a 首轮拉一次并填到 need_hi", n10, 1)
+# 第 2 轮：need_hi 反而更小（10-30 21:00）+ now 前进 ⇒ 旧代码 start(10-31 08:00:01) > end
+_raised = ""
+try:
+    r10b = M.funding_series(symbols=["X"], need_lo_s=_ts("2026-10-27 08:00:00"),
+                            need_hi_s=_ts("2026-10-30 21:00:00"), state_dir=tmp10,
+                            now_s=_ts("2026-10-31 16:00:00"), fetch=fetch_strict, workers=1)
+except Exception as e:                                            # noqa: BLE001
+    _raised = f"{type(e).__name__}: {str(e)[:120]}"
+chk("⑩b 缓存已覆盖 need_hi ⇒ **不抛**（旧代码这里 UmConfigError/RuntimeError）", _raised, "")
+chk("⑩c 且**一次请求都没发**（没有要补的区间就不打端点）", len(calls10), n10)
+chk("⑩d 逐符号记进 skipped_covered（留痕，不静默跳过）",
+    "X" in (r10b["meta"].get("skipped_covered") or []) if not _raised else "raised", True)
+
+# 负对照：窗口**真没覆盖**时照常发**合法**请求（start < end），不许被上面的跳过逻辑误伤
+tmp11 = Path(tempfile.mkdtemp(prefix="funding_t11_"))
+calls11: list[tuple] = []
+
+
+def fetch_strict11(sym, s, e):
+    calls11.append((sym, s, e))
+    if s > e:
+        raise RuntimeError(f"funding_rate: start_ms({s}) > end_ms({e})")
+    t0 = _ts("2026-10-27 00:00:00")
+    return [{"fundingTime": (t0 + k * 8 * H) * 1000, "fundingRate": 1e-4}
+            for k in range(40) if s <= (t0 + k * 8 * H) * 1000 <= e]
+
+
+M.funding_series(symbols=["X"], need_lo_s=_ts("2026-10-27 08:00:00"),
+                 need_hi_s=_ts("2026-10-30 16:00:00"), state_dir=tmp11,
+                 now_s=_ts("2026-10-30 16:00:00"), fetch=fetch_strict11, workers=1)
+_n_before11 = len(calls11)
+r11 = M.funding_series(symbols=["X"], need_lo_s=_ts("2026-10-27 08:00:00"),
+                       need_hi_s=_ts("2026-10-30 21:00:00"), state_dir=tmp11,
+                       now_s=_ts("2026-10-31 08:00:00"), fetch=fetch_strict11, workers=1)
+chk("⑩e 负对照：窗口真没覆盖 ⇒ 仍补拉一次", len(calls11), _n_before11 + 1)
+chk("⑩f 负对照：且请求区间合法（start < end）", calls11[-1][1] < calls11[-1][2], True)
+chk("⑩g 负对照：记进 forwarded（没被 skipped_covered 误记）",
+    ("X" in (r11["meta"].get("forwarded") or []),
+     "X" in (r11["meta"].get("skipped_covered") or [])), (True, False))
+
 print()
 print(f"=== {PASS} PASS / {FAIL} FAIL ===")
 sys.exit(0 if FAIL == 0 else 1)
