@@ -39,6 +39,14 @@
 现在按 `STATS_PERIODS` 逐档判；`5m` 只在 `day >= METRICS5M_SINCE`（= 2020-09-01，`metrics_5m`
 源侧首日）时要求；`funding` 没有 `period` 列 ⇒ key 第三位恒 `""`。
 
+## T+1 未发布窗口（DEF-20261201-12 ②，2026-12-01）
+
+`metrics_5m` 派生链的可请求上界是 `today − TAIL_LAG_DAYS`（**单一真相 = `加密归档源.py`**；
+源侧 T+1 才发布）。**只有 `period='5m'` 的统计族缺口**落在窗口内 ⇒ 不排链、不空转、不 `mark_step`，
+复检时记 `pending_metrics`（`--json` 的 additive 字段）并 rc=0；窗口外的真缺口、以及同一天还有
+`1h` / `funding` 缺口的（走 REST，不受归档 lag 限制）⇒ 仍 rc=1 + 「仍有缺口，下一轮续」。
+`--redo` 只忽略游标、**不越窗**；`kline` 走 vision 自己的 T+2，不套此窗。
+
 ## 进度游标（DEF-20261120-06，2026-11-20）
 
 `--budget` 由 kline / 统计族 / 落地**共享**且原来没有游标 ⇒ 每轮从最老一天的第一档重来，
@@ -64,8 +72,9 @@
 
 退出码：0 = 无需补/已补完 · 1 = 仍有缺口 / 内层超时（补不完，下一轮续） · 2 = bad_args
 
-判据：`--self-test` —— 21 条断言，覆盖 18-04（内层超时）+ 05（period 维度 / 5m 下限）+
-06（按天作业 / 派生链路由 / 落地闭环 / 游标证据与 TTL / `--redo`），每条都写了负例化身。
+判据：`--self-test` —— 32 条断言，覆盖 18-04（内层超时）+ 05（period 维度 / 5m 下限）+
+06（按天作业 / 派生链路由 / 落地闭环 / 游标证据与 TTL / `--redo`）+ 12①②（游标查覆盖率 /
+T+1 窗口只对 5m），每条都写了负例化身。
 """
 from __future__ import annotations
 
@@ -81,6 +90,10 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 V2 = Path(__file__).resolve().parents[1]                    # scripts\v2
 ROOT = V2.parent.parent
 sys.path.insert(0, str(V2))
+#: T+1 未发布窗口的**单一真相** = `加密归档源.py::TAIL_LAG_DAYS`（2026-12-01，DEF-20261201-12 ②）。
+#: 只 import 取值：**不复制常量、不改默认值**（验收 ④）；该脚本有 `if __name__` 主守卫，导入无副作用（实测 0.3s）。
+sys.path.insert(0, str(V2 / "落地"))
+from 加密归档源 import TAIL_LAG_DAYS  # noqa: E402
 
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
 JOIN = str(V2 / "落地" / "加密日更.py")
@@ -676,6 +689,94 @@ def _selftest() -> int:
         import shutil as _sh
         _sh.rmtree(_tmp_fact, ignore_errors=True)
 
+    # 🔴 2026-12-01（DEF-20261201-12 ②）：**只有 5m** 的 T+1 未发布窗口不排链、不空转；只剩它 ⇒ rc=0；
+    #    窗口外的真缺口 / 1h·funding 缺口 / 同日 1h+5m 混合 ⇒ 仍 rc=1（1h 走 REST，不受归档 lag 限制）。
+    #    负例方向（每条都实测能红）：去掉过滤 ⇒ 第 1 条 `spawns` 非零；把 pending 扣过分（窗口外也扣）
+    #    ⇒ 第 2 条 rc=0；把 1h 也过滤 ⇒ 第 4 条 `spawns=0`；混合日整天记 pending ⇒ 第 5 条 rc=0；
+    #    把 kline 也过滤 ⇒ 第 3 条 `spawns=0`。
+    _today2 = datetime.now(timezone.utc).date()
+    _t1_day = (_today2 - timedelta(days=1)).isoformat()      # lag=2 ⇒ 在窗口内（未发布）
+    _old_day = (_today2 - timedelta(days=3)).isoformat()     # 窗口外 ⇒ 真缺口
+    _calls: list = []
+
+    def _rc1_spawn(argv, *, timeout):
+        _calls.append(list(argv))
+
+        class _R:                                            # noqa: N801
+            returncode = 1
+            stdout = ""
+            stderr = ""
+        return _R()
+
+    def _gaps_stats(days):
+        return {"ref": 522, "kline": {},
+                "stats": {("open_interest", d, "5m"): 100 for d in days}, "checked": len(days)}
+
+    def _gaps_rest(days):
+        # 1h（REST）与 funding（无 period 列 ⇒ key 第三位 ""）都不受归档 lag 限制
+        return {"ref": 522, "kline": {},
+                "stats": (({("open_interest", d, "1h"): 100 for d in days})
+                          | {("funding", d, ""): 100 for d in days}), "checked": len(days)}
+
+    def _gaps_mix(days):
+        # 同一天既有 5m（窗口内、源侧未发布）又有 1h（真缺口）⇒ 不许整天记 pending
+        return {"ref": 522, "kline": {},
+                "stats": (({("open_interest", d, "5m"): 100 for d in days})
+                          | {("open_interest", d, "1h"): 100 for d in days}),
+                "checked": len(days)}
+
+    def _run_case(fake_gaps, argv=None):
+        _b = io.StringIO()
+        _calls.clear()
+        try:
+            _mod._spawn, _mod.gaps = _rc1_spawn, fake_gaps
+            with redirect_stdout(_b):
+                _rc = _run(argv or ["--max-days", "1", "--budget", "300"])
+        finally:
+            _mod._spawn, _mod.gaps = _real_spawn, _real_gaps
+        return _rc, _b.getvalue(), list(_calls)
+
+    _rc_t1, _out_t1, _c_t1 = _run_case(
+        lambda **_kw: _gaps_stats([_t1_day]), argv=["--json", "--max-days", "1", "--budget", "300"])
+    chk.append(("12-01-12②：只剩 **5m** 的 T+1 未发布缺口 ⇒ rc=0、点名「metrics T+1」、"
+                "**不排链不空转**（--json 有 pending_metrics）",
+                _rc_t1 == 0
+                and f"全部落在未发布窗口（metrics T+1: {[_t1_day]}）⇒ 记 pending，不算失败" in _out_t1
+                and f'"pending_metrics": ["{_t1_day}"]' in _out_t1
+                and not _c_t1,
+                (f"rc={_rc_t1}", f"spawns={len(_c_t1)}")))
+    _rc_old, _out_old, _c_old = _run_case(lambda **_kw: _gaps_stats([_old_day]))
+    chk.append(("12-01-12②：窗口外的**真缺口**仍 rc=1 + 「仍有缺口，下一轮续」（不许顺手洗成 pending）",
+                _rc_old == 1 and "仍有缺口，下一轮续" in _out_old, f"rc={_rc_old}"))
+    _rc_k, _out_k, _c_k = _run_case(
+        lambda **_kw: {"ref": 522, "kline": {("1m", _t1_day): 100}, "stats": {}, "checked": 1})
+    chk.append(("12-01-12②：只过滤统计族 —— kline 的 T+1 日仍排链（vision 自己 T+2，不许误伤）",
+                bool(_c_k), f"spawns={len(_c_k)}"))
+    _rc_1h, _out_1h, _c_1h = _run_case(
+        lambda **_kw: _gaps_rest([_t1_day]), argv=["--json", "--max-days", "1", "--budget", "300"])
+    chk.append(("12-01-12②：**1h / funding 不套归档 lag 窗口** —— 窗口内的 1h 缺口仍排 REST、"
+                "判真缺口 rc=1（pending_metrics 为空）",
+                _rc_1h == 1 and "仍有缺口，下一轮续" in _out_1h
+                and any(JOIN in " ".join(x) for x in _c_1h)
+                and '"pending_metrics": []' in _out_1h,
+                (f"rc={_rc_1h}", f"spawns={len(_c_1h)}")))
+    _rc_mix, _out_mix, _c_mix = _run_case(
+        lambda **_kw: _gaps_mix([_t1_day]), argv=["--json", "--max-days", "1", "--budget", "300"])
+    chk.append(("12-01-12②：同日 **1h+5m** 混合 ⇒ 5m 的 pending **不许把 1h 真缺口一起藏**"
+                "（rc=1、pending_metrics 为空、仍排 REST）",
+                _rc_mix == 1 and "仍有缺口，下一轮续" in _out_mix
+                and any(JOIN in " ".join(x) for x in _c_mix)
+                and '"pending_metrics": []' in _out_mix,
+                (f"rc={_rc_mix}", f"spawns={len(_c_mix)}")))
+    _rc_redo, _out_redo, _c_redo = _run_case(
+        lambda **_kw: _gaps_stats([_t1_day]),
+        argv=["--redo", "--max-days", "1", "--budget", "300"])
+    chk.append(("12-01-12②：`--redo` 只忽略游标、**不越 lag 窗口**（窗口内 5m 仍不排链）",
+                _rc_redo == 0 and not _c_redo, (f"rc={_rc_redo}", f"spawns={len(_c_redo)}")))
+    import 加密归档源 as _AR
+    chk.append(("12-01-12②：`TAIL_LAG_DAYS` 单一真相 = 加密归档源（没复制常量/没改默认值）",
+                TAIL_LAG_DAYS == _AR.TAIL_LAG_DAYS == 2, f"{TAIL_LAG_DAYS}/{_AR.TAIL_LAG_DAYS}"))
+
     bad = 0
     print("=" * 78)
     print("加密覆盖自愈 --self-test（离线负例：内层子进程超时）")
@@ -684,7 +785,7 @@ def _selftest() -> int:
         print(f"  {'PASS' if cond else 'FAIL'}  {name}" + ("" if cond else f"  ← {got}"))
         bad += 0 if cond else 1
     print(f"结论：{'全绿' if not bad else f'{bad} 条红'}"
-          f"（DEF-20261118-04 + DEF-20261120-05/-06 + DEF-20261201-12①）")
+          f"（DEF-20261118-04 + DEF-20261120-05/-06 + DEF-20261201-12①②）")
     return 0 if not bad else 1
 
 
@@ -727,18 +828,31 @@ def _run(argv: list) -> int:
         log("  ✓ 无缺口（近 7 天逐日逐档都 ≥ "
             f"{MIN_RATIO:.0%}）")
         if as_json:
-            emit(True, {"ref": ref, "kline_gaps": 0, "stats_gaps": 0, "checked": g["checked"]})
+            emit(True, {"ref": ref, "kline_gaps": 0, "stats_gaps": 0, "checked": g["checked"],
+                        "pending_metrics": [], "pending_metrics_days": 0})
         return 0
     log(f"  ⚠ kline 缺 {len(k)} 个 (档,日)｜统计族缺 {len(s)} 个 (数据集,日,period)"
         f"（1h 走 REST、5m 走 metrics_5m 派生链；见 DEF-20261120-05）")
 
     # 选单轮要处理的**日子**（最老的优先 —— 统计族 30 天墙只会越来越紧）
-    all_days = sorted({d for (_, d) in k} | {d for (_, d, _p) in s})
+    # 🔴 2026-12-01（DEF-20261201-12 ②）：**只有 5m 的 T+1 窗口先剔除** —— `metrics_5m` 派生链的可请求
+    #    上界是 `today − TAIL_LAG_DAYS`（源侧 T+1 才发布）；落在它之后的日子排进来也只是空转 rc=0，
+    #    还会被游标记 done（11-30 只落 176 只、之后永不再补的那一类）。
+    #    ⚠️ **只对 `p == "5m"` 套**：`1h`/`funding`（`p == "1h"` 或 `""`）走 REST、源侧当天可取，
+    #    不受归档 lag 限制 —— 一起过滤就是**把真缺口藏进 pending**（Cleaner A 2026-12-01 指出）。
+    #    kline 也不套（vision 自己 T+2）。
+    today = datetime.now(timezone.utc).date()
+    _lag_cut = (today - timedelta(days=int(TAIL_LAG_DAYS))).isoformat()
+    _t1_stats = sorted({d for (_, d, p) in s if p == "5m" and d > _lag_cut})
+    if _t1_stats:
+        log(f"  ⏸ 统计族 **5m** 的 T+1 未发布窗口（>{_lag_cut} = today−{TAIL_LAG_DAYS}）"
+            f"不排链、不空转：{_t1_stats}（1h/funding 走 REST，不套此窗）")
+    _s_run = {key: v for key, v in s.items() if key[2] != "5m" or key[1] <= _lag_cut}
+    all_days = sorted({d for (_, d) in k} | {d for (_, d, _p) in _s_run})
     todo_days = all_days[:max_days]
     log(f"  本轮处理 {len(todo_days)} 天（共 {len(all_days)} 天待补）：{todo_days}")
 
-    today = datetime.now(timezone.utc).date()
-    jobs, plan = build_day_jobs(k, s, todo_days, today=today)
+    jobs, plan = build_day_jobs(k, _s_run, todo_days, today=today)
     if not land:                       # `--no-land`：手动指定"只补原始层/派生层，不入库"
         for _j in jobs:
             _j["steps"] = [x for x in _j["steps"] if x["step"] not in LAND_STEPS]
@@ -750,7 +864,8 @@ def _run(argv: list) -> int:
     if dry:
         log(json.dumps(plan, ensure_ascii=False, indent=1))
         if as_json:
-            emit(True, {"ref": ref, "plan": plan, "dry_run": True})
+            emit(True, {"ref": ref, "plan": plan, "dry_run": True,
+                        "pending_metrics": _t1_stats, "pending_metrics_days": len(_t1_stats)})
         return 0
 
     got = {"vision_ok": 0, "vision_rows": 0, "rest_ok": 0, "rest_fail": 0,
@@ -866,18 +981,36 @@ def _run(argv: list) -> int:
     # 🔴 2026-10-30：**"缺口全落在 vision 未发布日"不算失败**（rc=0）。
     #    实测 10-29：vision 是 T+2 发布，当天必 404；原 `ok = left == 0` ⇒ cryptonight 每晚红。
     #    ⚠️ 不是放宽：只要有一个缺口**不在** pending 名单里，仍判失败。
-    _pending = set(got.get("pending_source") or ())
+    # 🔴 2026-12-01（DEF-20261201-12 ②）：**两套 pending 分开，各扣各的** ——
+    #    · vision（T+2，`pending_source`）只扣 vision 未发布的日子；
+    #    · metrics（T+1，5m 派生链）**只扣「该日剩余统计族缺口全是 5m 且都在归档 lag 窗口内」的日子**。
+    #    某天还有 1h/funding 缺口 ⇒ **不进 metrics pending、仍算真缺口**（1h 走 REST，不受归档 lag 限制；
+    #    把整天记 pending 就是把 1h 的真缺口一起藏 —— Cleaner A 2026-12-01 的要求）。
+    #    窗口外的 5m 真缺口同样不进 pending（仍在 `_still_s` 里 ⇒ rc=1 + 「仍有缺口，下一轮续」）。
+    _pending_vision = set(got.get("pending_source") or ())
+    _stats_periods: dict[str, set[str]] = {}
+    for (_t, _d, _p) in (g2["stats"] or ()):
+        _stats_periods.setdefault(_d, set()).add(_p)
+    _pending_metrics = {d for d, ps in _stats_periods.items()
+                        if d > _lag_cut and ps == {"5m"}}
     # ⚠️ `gaps()` 的 key 是 **(freq, day)**（见其 docstring）⇒ 取 `x[1]` 才是 day。
     #    2026-10-30 实测踩到：写成 `x[0]` 取到的是 freq，与 day 永不相等 ⇒ 判据形同失效。
-    _still_k = {x[1] for x in (g2["kline"] or [])} - _pending
-    _still_s = {x[1] for x in (g2["stats"] or ())}
+    _still_k = {x[1] for x in (g2["kline"] or [])} - _pending_vision
+    _still_s = {x[1] for x in (g2["stats"] or ())} - _pending_vision - _pending_metrics
     left = len(_still_k) + len(_still_s)
     ok = left == 0
+    _pending_parts = []
+    if _pending_vision:
+        _pending_parts.append(f"vision T+2: {sorted(_pending_vision)}")
+    if _pending_metrics:
+        _pending_parts.append(f"metrics T+1: {sorted(_pending_metrics)}")
     log(f"\n[{CMD}] 复检：kline 缺 {len(g2['kline'])}｜统计族缺 {len(g2['stats'])}"
         f"（补前 {len(k) + len(s)}）⇒ "
-        + ("全部补齐" if left == 0 and not _pending
-           else (f"**全部落在 vision 未发布日 {sorted(_pending)} ⇒ 记 pending，不算失败**"
-                 if left == 0 and _pending else "仍有缺口，下一轮续")))
+        + ("全部补齐" if left == 0 and not _pending_parts
+           else (f"**全部落在未发布窗口（{'；'.join(_pending_parts)}）⇒ 记 pending，不算失败**"
+                 if left == 0 else "仍有缺口，下一轮续")))
+    got["pending_metrics"] = sorted(_pending_metrics)
+    got["pending_metrics_days"] = len(_pending_metrics)
     if plan["unrecoverable"]:
         log(f"  ⚠ {len(plan['unrecoverable'])} 项超 30 天墙、永久不可补（需登记缺口账本）：")
         for x in plan["unrecoverable"][:6]:
@@ -893,6 +1026,8 @@ def _run(argv: list) -> int:
     if as_json:
         emit(_pass, {"ref": ref, "before": len(k) + len(s), "after": left,
                      "plan": plan, "result": got,
+                     "pending_metrics": sorted(_pending_metrics),
+                     "pending_metrics_days": len(_pending_metrics),
                      "timeout": got.get("timeout", 0),
                      "elapsed_s": round(time.time() - t0, 1)})
     return 0 if _pass else 1
