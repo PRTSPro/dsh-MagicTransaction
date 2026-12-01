@@ -79,6 +79,41 @@ AUDIT = ROOT / "_state" / "实盘" / "audit.jsonl"
 CONTAINERS = {"ashare": "adata-ashare", "crypto": "adata-crypto"}
 
 
+def judge_drift(deployed_sha: str, repo_sha: str) -> bool | None:
+    """部署件 vs 仓内件：`True`=不一致 / `False`=一致 / `None`=**判不了**（任一为空）。
+
+    🔴 `None` 绝不是"一致"（2026-10-28 假绿教训：远端 sha 取不到时旧写法 `bool(a and b and a!=b)`
+    得 `False` ⇒ 显示"一致"）。三态才能表达"没读到"。
+    """
+    a, b = str(deployed_sha or "").strip().lower(), str(repo_sha or "").strip().lower()
+    if not a or not b:
+        return None
+    return a != b
+
+
+def local_strategy_sha8(name: str) -> str:
+    """**仓内同名策略文件**的 sha8；解析口径 = `strategy.layout.find`（与 monitor / 部署同源）。
+
+    解析不到（名字空 / 0 个 / 多个 / 读不了）⇒ 空串（判不了），**不回落到写死路径**。
+    2026-12-01 前 `cmd_status` 这里写死 `crypto_magic_r1_b.py`，而在产是 `r5e`
+    ⇒ 判的是一支根本没在跑的策略（DEF-20261113-18 判据侧）。
+    """
+    if not name:
+        return ""
+    try:
+        import hashlib                                      # noqa: PLC0415
+
+        apps = ROOT / "apps"
+        if str(apps) not in sys.path:
+            sys.path.insert(0, str(apps))
+        from strategy.layout import find as _find            # noqa: PLC0415
+
+        p = _find(str(name), domain="crypto", root=apps / "strategy" / "examples")
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:8]
+    except Exception:                                        # noqa: BLE001
+        return ""
+
+
 def _load_cfg() -> dict:
     cfg: dict = {}
     if CFG.exists():
@@ -197,41 +232,43 @@ def cmd_status(a) -> int:
             except (ValueError, IndexError, AttributeError):
                 pass
             r["preflight_verdict"] = verdict
-            # 🔴 策略文件漂移：容器里的策略是**打进镜像**的，仓库改了不会自动生效。
-            #    比对两边策略文件的 sha（远端来自 preflight 的 P6，本地直接算）。
+            # 🔴 策略文件漂移（DEF-20261113-18 判据侧，2026-12-01）：
+            #    `deployed_sha` = preflight P6 在**容器内**算的 sha8（P6 走 active 指针解析）；
+            #    `repo_sha`     = 仓内**同名**文件的 sha8（`strategy.layout.find`，不再写死 r1_b）。
+            #    ⚠️ 旧实现写死 `crypto_magic_r1_b.py`，而在产是 `r5e` ⇒ 判的是另一支策略。
             try:
-                import hashlib
-                from pathlib import Path as _P
-
-                _local = _P(__file__).resolve().parents[2] / "apps" / "strategy" / "examples"                     / "crypto" / "magic" / "crypto_magic_r1_b.py"
-                r["strategy_sha_local"] = (
-                    hashlib.sha256(_local.read_bytes()).hexdigest()[:8] if _local.exists() else "")
                 _rj = json.loads(r["preflight"].splitlines()[-1])
-                _sha_remote = ""
+                _strat, _sha_remote = "", ""
                 for _c in (_rj.get("checks") or []):
-                    if _c.get("id", "").startswith("P6"):
+                    if str(_c.get("id", "")).startswith("P6"):
+                        _strat = str(_c.get("strategy") or "")
                         _sha_remote = str(_c.get("strategy_sha") or "")
-                r["strategy_sha_remote"] = _sha_remote
-                # ⚠️ 任一 sha 为空 ⇒ **判不了**（不是"一致"）。原先这里 `bool(remote and local and !=)`
-                #    在 remote 为空时得 False ⇒ 显示"一致" = 假绿（2026-10-28 自查）。
-                if not (_sha_remote and r["strategy_sha_local"]):
-                    r["strategy_drift"] = None
-                else:
-                    r["strategy_drift"] = _sha_remote != r["strategy_sha_local"]
+                r["strategy_name"] = _strat
+                r["deployed_sha"] = _sha_remote
+                r["repo_sha"] = local_strategy_sha8(_strat)
+                r["drift"] = judge_drift(r["deployed_sha"], r["repo_sha"])
+                # 兼容旧键（外部若有读取方）
+                r["strategy_sha_remote"] = r["deployed_sha"]
+                r["strategy_sha_local"] = r["repo_sha"]
+                r["strategy_drift"] = r["drift"]
             except (ValueError, IndexError, AttributeError, OSError):
-                r["strategy_drift"] = None
+                r["strategy_name"] = ""
+                r["deployed_sha"] = ""
+                r["repo_sha"] = ""
+                r["drift"] = None
         out["roles"][role] = r
         extra = (f" 预检={r.get('preflight_verdict')}(rc={r.get('preflight_rc')})"
                  if role == "crypto" else "")
         if role == "crypto":
-            _d = r.get("strategy_drift")
+            _d = r.get("drift")
             if _d is None:
                 extra += " 策略sha=**判不了**（容器或仓库那边算不出)"
             elif _d:
                 extra += (" ⚠️策略文件与仓库**不一致**"
-                          f"（容器 {r.get('strategy_sha_remote')} vs 仓库 {r.get('strategy_sha_local')}）")
+                          f"（部署 {r.get('deployed_sha')} vs 仓库 {r.get('repo_sha')}"
+                          f"｜{r.get('strategy_name') or '?'}）")
             else:
-                extra += f" 策略sha一致({r.get('strategy_sha_local')})"
+                extra += f" 策略sha一致({r.get('repo_sha')}｜{r.get('strategy_name') or '?'})"
         lines.append(f"{role:8s} 版本rc={r['version_rc']} 健康rc={r['health_rc']}{extra}")
     ok = out["ps_rc"] == 0 and all(v["health_rc"] == 0 for v in out["roles"].values())
     # crypto 的 preflight：`blocked` 才算不 ok（`unknown`/`warn` 不拦，但会显示出来）
