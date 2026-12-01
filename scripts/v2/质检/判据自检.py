@@ -33,7 +33,7 @@ r"""判据自检（汇总）：把「判据脚本自带的自检」真正跑起�
 
 ## 用法
 
-    %PY% scripts\v2\质检\判据自检.py [--json] [--only 名字1,名字2] [--timeout 300]
+    %PY% scripts\v2\质检\判据自检.py [--json] [--only 名字1,名字2] [--timeout 300] [--jobs 4]
 
 退出码：0 全过 · 1 有红 · 2 bad_args
 """
@@ -62,9 +62,43 @@ ROOT = Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
 QC = ROOT / "scripts" / "v2" / "质检"
 PY = sys.executable or str(ROOT / ".venv" / "Scripts" / "python.exe")
 
+#: 并发度缺省值（2026-12-01，`DEF-20261201-09`）。目标之间**彼此独立**：每个都是独立子进程，
+#: 夹具各自落到独立 `tempfile`；除只读仓文件外没有共享。串行跑时 CPU 大半在等子进程 ——
+#: 实测串行 **520.7s（历史）/ 563.2s（本轮并发负载下）/ 71 目标**，其中 6 个慢目标
+#: （注册表同构 148s / 日更机械 100s / 加密事实层质检 67~77s / 磁盘水位 70~72s / 加密质检 54~57s /
+#: 进程树收尾 24s）占 ~74%，其余 60+ 个都 ≤3s。
+#: 6 路实测 **171.2s**（4 路 199.3s；长板 `注册表同构判据` 148s 决定下限）；
+#: `--jobs N` / `ADATA_SELFTEST_JOBS` 可覆盖；上限 8（再高只是抢内存/IO，收益递减）。
+DEFAULT_JOBS = 6
+MAX_JOBS = 8
+
+
+def _default_jobs() -> int:
+    """`--jobs` 缺省值：env `ADATA_SELFTEST_JOBS` 优先，坏值回落缺省，夹在 [1, MAX_JOBS]。"""
+    raw = os.environ.get("ADATA_SELFTEST_JOBS")
+    try:
+        n = int(raw) if raw else DEFAULT_JOBS
+    except ValueError:
+        n = DEFAULT_JOBS
+    return max(1, min(MAX_JOBS, n))
+
+
 #: (显示名, 脚本, 额外参数)。**顺序即报告顺序**。
 #: ⚠️ 这里的每一条都是"门禁跑它时**不带** `--self-test`"的判据（`自检覆盖.py` 会核对两边是否一致）。
 TARGETS: list[tuple[str, str, list[str]]] = [
+    # 2026-12-01（DEF-20261113-01）：夜间轮心跳台账。带 `--self-test` 的脚本不登记 ⇒
+    # `自检覆盖.py` 会点名"写了没人跑"（本仓栽过四次）；收进聚合器 = 每次门禁真跑一遍
+    # （6 例：中断判定/收尾过关/反向控制/产物缺失仍告警/同轮只叫一次）。
+    ("夜间轮心跳", "夜间轮心跳.py", ["--self-test"]),
+    # 2026-12-01（DEF-20261120-07）：定时卡**投递级**执行台账（投递 ≠ 执行）。
+    # 带 `--self-test` 不登记 ⇒ `自检覆盖.py` 点名"写了没人跑"；收进聚合器 = 每次门禁真跑一遍
+    # （5 例：零回应判红 / 有回合不误报 / 未到窗口 pending / 关掉检测不报 / 台账幂等）。
+    ("定时卡执行台账", "定时卡执行台账.py", ["--self-test"]),
+    # 2026-12-01（DEF-20261103-01 ③ 防复发）：runs 归档**计划档**（只跑 --plan、记数、判红）。
+    # 夜间 02:20 由 tasks.json 的 runs-archive-plan 跑；带 `--self-test` 不登记 ⇒ `自检覆盖.py`
+    # 点名"写了没人跑"；收进聚合器 = 每次门禁真跑一遍（8 例：空输出/坏 JSON/缺键/rc≠0/ok=false
+    # 全判红 + 0 候选不误判 + 人读在前仍可解析）。
+    ("runs归档计划", "runs归档计划.py", ["--self-test"]),
     ("业务层重建", "业务层重建.py", ["--self-test"]),
     ("元数据一致性", "元数据一致性.py", ["--self-test"]),
     ("原始层开关一致性", "原始层开关一致性.py", ["--self-test"]),
@@ -249,6 +283,14 @@ TARGETS: list[tuple[str, str, list[str]]] = [
     #    那条一旦回退，b6 会重新在 300s 被砍时抛栈崩掉整步而没人知道。
     #    互锁：`自检覆盖.py::_self_test` 钉住"删掉本行 ⇒ 自检覆盖必须红"。
     ("加密覆盖自愈", "加密覆盖自愈.py", ["--self-test"]),
+    # 🔴 2026-12-01（`DEF-20261128-02` ④ 交付漏登记）：**加密结算次数对拍**（funding 单点缺口的新判据）。
+    #    带 `--self-test` 却没登记 ⇒ `自检覆盖.py` 当轮判红「有自检旗标，但门禁/聚合器/豁免三处都没有它
+    #    ⇒ 它的自检从不执行」（与 11-07 `文档守卫.py`、11-18 `加密覆盖自愈.py` 同族事故）。
+    #    为什么必须登记而不是豁免：它钉的正是「**取不到源 ≠ 通过**」（源侧 400/超时记 nodata、退出码 3），
+    #    这条一旦回退，funding 缺口会重新退化成"每天红一次没人看得懂"，或者被当成绿。
+    #    自检 9 例：半开日窗剔次日 00:00 / 库缺判红点名 / 库多只 WARN / 同 ts 费率不同只报 /
+    #    nodata 不判绿 / 幂等。
+    ("加密结算次数对拍", "加密结算次数对拍.py", ["--self-test"]),
 ]
 
 
@@ -376,7 +418,7 @@ def scan_text_encoding_wide(root: Path = ROOT, roots=SCAN_ROOTS) -> dict:
 
 
 def _self_test() -> int:
-    """聚合器自检（**12 例**）：①~③ 证明"子进程 rc 非 0 ⇒ 本域红"没写反；
+    """聚合器自检（**16 例**）：①~③ 证明"子进程 rc 非 0 ⇒ 本域红"没写反；
     ④~⑨ 是 ④d 扩面判据的**正反例**（DEF-20261027-07 的验收判据：partial / 透传各一个夹具，
     判据必须报出来；带 `encoding=` 与 `text=False` 必须不报）；
     ⑩~⑫ 钉「超时必须留下诊断」（2026-11-06 b4 两红归因：旧实现超时只说"超时 >300s"，
@@ -448,6 +490,57 @@ def _self_test() -> int:
         # ⑫ 防"超时反而挂死"：kill 后不许再等管道 EOF（Windows 孙进程持有管道时旧实现会挂）
         checks.append(("⑫ 超时后按时返回（2s 超时 ⇒ ≤15s 墙钟；挂死即红）",
                        _h_wall <= 15.0, f"{_h_wall}s"))
+
+        # ── ⑬~⑯ 并发调度（2026-12-01，DEF-20261201-09）──────────────────────────────
+        # 钉的只有一件事：**并发只改调度、不改判据** —— 顺序/数量/rc 必须与串行版逐字一致，
+        # 且必须真的并行（把 `_run_all` 改回串行 for 循环 ⇒ ⑭ 立刻红）。
+        import threading
+        fake = [(f"T{i}", f"t{i}.py", []) for i in range(4)]
+        st = {"inflight": 0, "peak": 0}
+        _lk = threading.Lock()
+
+        def _fake(t):
+            with _lk:
+                st["inflight"] += 1
+                st["peak"] = max(st["peak"], st["inflight"])
+            try:
+                time.sleep(0.05)
+                bad = t[0] == "T1"
+                return {"name": t[0], "script": t[1], "rc": 1 if bad else 0,
+                        "ok": not bad, "tail": "", "secs": 0.05}
+            finally:
+                with _lk:
+                    st["inflight"] -= 1
+
+        got_p = _run_all(fake, 4, 60, runner=_fake)
+        checks.append(("⑬ 并发调度：结果与登记**同序**、一条不丢（4 条全回）",
+                       [r["name"] for r in got_p] == [t[0] for t in fake],
+                       "".join(r["name"] for r in got_p)))
+        checks.append(("⑭ 并发调度：jobs=4 确实并行（峰值在飞 ≥2；串行实现 ⇒ 红）",
+                       st["peak"] >= 2, f"peak={st['peak']}"))
+
+        st2 = {"inflight": 0, "peak": 0}
+
+        def _fake1(t):
+            with _lk:
+                st2["inflight"] += 1
+                st2["peak"] = max(st2["peak"], st2["inflight"])
+            try:
+                time.sleep(0.02)
+                return {"name": t[0], "script": t[1], "rc": 0, "ok": True,
+                        "tail": "", "secs": 0.02}
+            finally:
+                with _lk:
+                    st2["inflight"] -= 1
+
+        got_s = _run_all(fake, 1, 60, runner=_fake1)
+        checks.append(("⑮ jobs=1 退化串行：峰值在飞 == 1 且顺序不变（不偷偷并发）",
+                       st2["peak"] == 1 and [r["name"] for r in got_s] == [t[0] for t in fake],
+                       f"peak={st2['peak']}"))
+        checks.append(("⑯ 失败穿透：并发不吞红（第 2 条 ok=False 原样返回，其余 ok）",
+                       len(got_p) == 4 and not got_p[1]["ok"]
+                       and all(r["ok"] for i, r in enumerate(got_p) if i != 1),
+                       f"ok={[r['ok'] for r in got_p]}"))
     ok = 0
     print(f"【{COMMAND} 自检】{len(checks)} 例")
     for name, passed, detail in checks:
@@ -525,12 +618,54 @@ def _run_one(name: str, script: str, args: list[str], timeout: int) -> tuple[dic
              "tail": tail[:160], "secs": secs}, time.time() - t0)
 
 
+def _line(r: dict) -> str:
+    """人读行（**单一实现**）：串行与并发两条路径共用，保证输出逐字相同。"""
+    mark = "✓" if r["ok"] else "✗"
+    return f"  {mark} {r['name']:20s} rc={str(r['rc']):4s} {r['secs']:5.1f}s  {r['tail']}"
+
+
+def _run_all(targets, jobs, timeout, *, runner=None, on_result=None) -> list:
+    r"""按 `TARGETS` 的**登记顺序**跑（`jobs` 路并发），返回等长、同序的结果。
+
+    🔴 这是**调度**改动，判据一条不改（`DEF-20261201-09`）：
+      · 每个目标仍是独立子进程 + 自己的 `--timeout`，rc/超时/「脚本不存在」全由 `_run_one` 原样给出；
+      · 结果按登记顺序 `futures[i].result()` 依次取 ⇒ 人读行序与 JSON `data.results` 顺序不变；
+      · `jobs<=1` 或只有 1 个目标 ⇒ 走**完全串行**（今天的路径原样保留，回归/排障可用）。
+
+    为什么用线程而不是进程：`_run_one` 的活是 `Popen().wait()`（在 C 层释放 GIL），线程池足够，
+    且不必把 `TARGETS` / 自检状态序列化到子进程。`runner` / `on_result` 只给自检注入。
+    """
+    if runner is None:
+        def runner(t):
+            return _run_one(t[0], str(_resolve(t[1])), t[2], timeout)[0]
+    out: list = [None] * len(targets)
+    emit = on_result or (lambda _i, _r: None)
+
+    def _finish(i, r):
+        out[i] = r
+        emit(i, r)
+
+    n = max(1, min(int(jobs), len(targets) or 1))
+    if n <= 1:
+        for i, t in enumerate(targets):
+            _finish(i, runner(t))
+        return out
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        futs = [ex.submit(runner, t) for t in targets]
+        for i, f in enumerate(futs):
+            _finish(i, f.result())
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=COMMAND)
     ap.add_argument("--json", action="store_true", help="envelope schema=1")
-    ap.add_argument("--self-test", action="store_true", help="聚合器自检（12 例）")
+    ap.add_argument("--self-test", action="store_true", help="聚合器自检（16 例）")
     ap.add_argument("--only", help="只跑这些目标（逗号分隔显示名）")
     ap.add_argument("--timeout", type=int, default=300, help="单目标超时秒（默认 300）")
+    ap.add_argument("--jobs", type=int, default=_default_jobs(),
+                    help=f"并发目标数（默认 {DEFAULT_JOBS}，上限 {MAX_JOBS}；1 = 串行）")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
@@ -548,12 +683,11 @@ def main(argv=None) -> int:
             return 2
     targets = [t for t in TARGETS if not only or t[0] in only]
 
-    results = []
-    for name, script, args in targets:
-        r, _ = _run_one(name, str(_resolve(script)), args, a.timeout)
-        results.append(r)
-        mark = "✓" if r["ok"] else "✗"
-        print(f"  {mark} {name:20s} rc={str(r['rc']):4s} {r['secs']:5.1f}s  {r['tail']}")
+    jobs = max(1, min(MAX_JOBS, int(a.jobs or 1)))
+    if jobs > 1:
+        print(f"  ⚡ 并发 {jobs} 路（目标仍是独立子进程；`--jobs 1` = 串行）")
+    results = _run_all(targets, jobs, a.timeout,
+                       on_result=lambda _i, r: print(_line(r)))
 
     # ④d **扩面**（DEF-20261027-07）：扫描根与不覆盖清单**先打印**，再报读数 ——
     # 让"④d 绿"有明确含义，而不是"只扫了 scripts\v2 所以绿"。
