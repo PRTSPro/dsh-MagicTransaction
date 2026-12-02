@@ -144,6 +144,35 @@ def _load_gaps_ledger_audit():
 _gaps_ledger_audit = _load_gaps_ledger_audit()
 
 
+def _load_recon_content_judges():
+    """把对账**内容**判据的唯一定义点（`live_core.health`）一次接进来（2026-12-02）。
+
+    五件套：`has_anomalies`（"有没有异常"的唯一判据）/ `reconcile_anomalies_consistent`
+    （明细齐不齐）/ `sort_accepted_gaps`（按 key 比缺口账本）/ `gaps_all_accepted` /
+    `gaps_note`。**真导不到就返回 None，由 C3 判红** —— 判据缺失 ≠ 通过（与上面两个 loader 同款）。
+
+    为什么要收进来：C3 原来**自己复制了一份**缺口账本比对逻辑，而 P4/H5 用的是
+    `live_core.health`。两份语义（`状态` 是否 `lower()`、`复核日` 读不懂怎么算）已经出现
+    细微差异 ⇒ 同一个 state 在不同判据里可能一绿一红。现在只留一份实现。
+    """
+    names = ("has_anomalies", "reconcile_anomalies_consistent", "sort_accepted_gaps",
+             "gaps_all_accepted", "gaps_note")
+    for attempt in (0, 1):
+        try:
+            import live_core.health as H                     # noqa: PLC0415
+            return {n: getattr(H, n) for n in names}
+        except Exception:                                    # noqa: BLE001
+            if attempt:
+                return None
+            apps = Path(__file__).resolve().parents[1]
+            if str(apps) not in sys.path:
+                sys.path.insert(0, str(apps))
+    return None
+
+
+_recon_judges = _load_recon_content_judges()
+
+
 def _state_dir() -> Path:
     return Path(os.environ.get("ADATA_STATE_DIR") or os.environ.get("LIVE_DATA") or ".")
 
@@ -241,44 +270,27 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
     rec_file = sd / "reconcile.json"
     try:
         rec = json.loads(rec_file.read_text(encoding="utf-8"))
-        content_ok = bool(rec.get("zero_anomaly"))
-        # 🔴 2026-11-01（DEF-20261101-07，老板选 C）：**按 key 分拣「已登记缺口」**。
-        #    账本（正本 `_state\缺口账本\实盘对账.json`，容器侧副本 `<state>/accepted_gaps.json`）
-        #    登记的 key 才豁免；**未登记 / 已过复核日 / 状态 open 的照红** ——
-        #    这不是"关掉检查"，是"登记过的已知差异只报数"（与原始层/ETF 缺口账本同一套语义）。
-        #    ⚠️ 容器里不能 import `scripts/v2/...` ⇒ 只读这个扁平 JSON，字段：
-        #    `{"items": [{"键": "...", "状态": "accepted", "复核日": "YYYY-MM-DD"}, ...]}`
-        from datetime import date as _date
-        gaps = {"accepted": set(), "unregistered": [], "expired": [], "open": [], "error": None}
-        anoms = rec.get("anomalies") or []
-        if anoms:
-            try:
-                doc = json.loads((sd / "accepted_gaps.json").read_text(encoding="utf-8"))
-                items = {str(it.get("键")): it for it in (doc.get("items") or [])}
-            except Exception as e:                            # noqa: BLE001
-                gaps["error"] = f"{type(e).__name__}: {str(e)[:80]}"
-                items = {}
-            today = _date.today()
-            for a in anoms:
-                k = str(a.get("key"))
-                it = items.get(k)
-                if it is None:
-                    (gaps["unregistered"]).append(k)
-                    continue
-                if str(it.get("状态", "")).strip() == "open":
-                    (gaps["open"]).append(k)
-                    continue
-                try:
-                    rd = _date.fromisoformat(str(it.get("复核日"))[:10])
-                except Exception:                             # noqa: BLE001
-                    rd = None
-                if rd is not None and rd < today:
-                    (gaps["expired"]).append(k)
-                else:
-                    gaps["accepted"].add(k)
-            # 只有"全部异常都已登记且未过期"才把 content_ok 翻绿
-            content_ok = (not gaps["unregistered"] and not gaps["open"]
-                          and not gaps["expired"])
+        # 🔴 2026-12-02（DEF-20261103-22 方案 B，Leader 走 D6 签字）：内容判据的**入口**
+        #    从聚合字段 `zero_anomaly` 改成**看明细条数**（`has_anomalies`）。
+        #    原因：`zero_anomaly` 已改吃缺口账本 ⇒ 异常"全部已登记且未过复核日"时它是 true，
+        #    而明细里的条目照旧在。此时若还按字段跳过，「已过复核日 / 未登记 key /
+        #    明细被截断」三件事全被跳过 —— 结论（绿）与明细（仍有异常）分离，正是本单要堵的假绿。
+        #    ⚠️ 比对语义仍只留一份：`live_core.health.sort_accepted_gaps()`（与 P4 / H5 共用），
+        #    本处只接线，不再自己复制一份（旧实现复制的那份连 `状态` 的大小写处理都不同）。
+        _J = _recon_judges
+        gaps = {"accepted": [], "unregistered": [], "expired": [], "open": [],
+                "error": None, "n_seen": 0, "n_items": 0}
+        content_ok = _J is not None and not _J["has_anomalies"](rec)
+        if _J is None:
+            gaps["error"] = "判据缺失：live_core.health 导入失败"
+        elif _J["has_anomalies"](rec):
+            # 🔴 先验文件自洽（明细齐不齐），再按 key 比对账本 —— 否则"没有明细"会被蒙混成绿
+            _shape = _J["reconcile_anomalies_consistent"](rec)
+            if _shape:
+                gaps["error"] = f"文件不自洽：{_shape}"
+            else:
+                gaps = _J["sort_accepted_gaps"](rec.get("anomalies") or [], sd)
+                content_ok = bool(_J["gaps_all_accepted"](gaps))
         age = _reconcile_age_s(rec) if _reconcile_age_s is not None else None
         if _reconcile_age_s is None:
             add("C3", "对账", False,
@@ -289,7 +301,7 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
                 f"｜未登记 {len(gaps['unregistered'])} {gaps['unregistered'][:3]}"
                 f"· 过期 {len(gaps['expired'])} {gaps['expired'][:3]}"
                 f"· open {len(gaps['open'])}· 已登记豁免 {len(gaps['accepted'])}"
-                + (f"· 账本不可用({gaps['error']})⇒按未登记处理" if gaps["error"] else ""))
+                + (f"· {gaps['error']}" if gaps["error"] else ""))
         elif age is None:
             add("C3", "对账", False,
                 f"对账文件缺 ts / 读不懂（ts={rec.get('ts')!r}）⇒ 无法判新鲜度，不许当绿")
@@ -302,9 +314,12 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
                 f"对账**不再更新** {age / 60:.1f} 分钟 > {reconcile_stale_s / 60:.0f} 分钟"
                 f"（{iv_note}；文件停在 ts={rec.get('ts')}，内容仍是 zero_anomaly ⇒ 旧值假绿）")
         else:
+            _acc_note = (f"（其中 {len(gaps['accepted'])} 条为已登记缺口、未过复核日）"
+                         if gaps.get("accepted") else "")
             add("C3", "对账", True,
                 f"verdict={rec.get('verdict')} n={rec.get('n_anomalies')} "
-                f"ts={rec.get('ts')}（{age / 60:.1f} 分钟前，上限 {reconcile_stale_s / 60:.0f} 分钟）")
+                f"ts={rec.get('ts')}{_acc_note}"
+                f"（{age / 60:.1f} 分钟前，上限 {reconcile_stale_s / 60:.0f} 分钟）")
     except Exception as e:                                # noqa: BLE001
         add("C3", "对账", False, f"读不到 {rec_file}：{type(e).__name__}: {e}")
 

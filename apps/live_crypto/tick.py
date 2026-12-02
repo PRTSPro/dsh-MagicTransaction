@@ -813,6 +813,15 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
              #    （wallet=本地流水累加、unrealized=本地持仓量×交易所标记价），带 `equity_basis="ledger"`。
              "equity": _local_equity(led, local_positions)}
     report = rec_mod.reconcile(local, truth, env=env)
+    # 🔴 2026-12-02（DEF-20261103-22 方案 B，Leader 走 D6 签字）：**先按缺口账本分拣再取 payload**。
+    #    `zero_anomaly` 改吃 accepted（异常"全部已登记且未过复核日"⇒ 判零异常），而 `anomalies`
+    #    明细与 `anomaly_count` 照旧写进 `reconcile.json` / 台账 —— 由 P4/C3/H5 按**条数**复核，
+    #    所以"结论吃豁免"与"明细仍可见"两件事同时成立（不许把明细也吞掉）。
+    if hasattr(report, "apply_accepted_gaps"):
+        try:
+            report.apply_accepted_gaps(st)
+        except Exception as e:                                 # noqa: BLE001
+            out["reconcile_gaps_error"] = f"{type(e).__name__}: {e}"
     payload = report.to_dict() if hasattr(report, "to_dict") else dict(report)
     zero = bool(payload.get("zero_anomaly"))
     # `n_anomalies` 有的实现按 anomalies 长度、有的不填 ⇒ 统一从这里落一个确定值
@@ -831,12 +840,14 @@ def run_tick(*, env: str = "testnet", dry_run: bool = False, state: Path | None 
               for a in (payload.get("anomalies") or payload.get("items") or [])]
     tmp.write_text(json.dumps({"zero_anomaly": zero, "verdict": payload.get("verdict"),
                                "n_anomalies": int(n_anom),
+                               "accepted_count": payload.get("accepted_count"),
                                "anomalies": _anoms,
                                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                "env": env, "engine": "tick"}, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, rec_file)
     out["reconcile"] = {"zero_anomaly": zero, "verdict": payload.get("verdict"),
                         "n_anomalies": int(n_anom),
+                        "accepted_count": payload.get("accepted_count"),
                         "checked": payload.get("checked")}
 
     # 2.5) **资金费入账**（DEF-20261031-15）：每 UTC 日一次，失败只记录不抛。

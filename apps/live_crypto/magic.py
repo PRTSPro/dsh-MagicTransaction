@@ -89,6 +89,18 @@ def _root() -> Path:
     return Path(env) if env else Path(__file__).resolve().parents[2]
 
 
+def _apps_dir() -> Path:
+    """**代码树**里的 `apps/`（`strategy` 包所在）—— **不是**数据根下的 `apps`。
+
+    🔴 2026-12-02（DEF-20261103-22 排查中实测）：旧实现是 `_root() / "apps"`，而 `_root()`
+    优先取 `ADATA_ROOT`（**数据根**）。双根环境（worktree：代码在 `E:\\A-data-wt\\<车道>`、
+    数据在 `E:\\A-data`）下它把**主仓** apps 插到 `sys.path[0]` ⇒ 本进程之后 `import live_core`
+    拿到主仓那份旧代码（实测：工作树 P4 用主仓 `live_core.health`，新判据直接 ImportError）。
+    代码依赖按本文件所在树解析；数据路径继续走 `_root()`。
+    """
+    return Path(__file__).resolve().parents[1]
+
+
 def _state() -> Path:
     return Path(os.environ.get("ADATA_STATE_DIR") or os.environ.get("LIVE_DATA") or ".")
 
@@ -1600,7 +1612,7 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
     "as_of": "...", "sizing": "weight" | "frac_x_lev", "gross": float,
     "rows": int, "seconds": float, "weight_rebalance": bool}`。
     """
-    apps = _root() / "apps"
+    apps = _apps_dir()
     if str(apps) not in sys.path:
         sys.path.insert(0, str(apps))
     from strategy.loader import load                    # noqa: PLC0415
@@ -1881,7 +1893,7 @@ def _single_flight_magic(fn):
     def wrapper(*a, **kw):
         try:
             # `live_core` 与 `live_crypto` 同级（都在 `<repo>/apps/` 下）⇒ 导入前先把 apps 放进 sys.path
-            _apps = str(_root() / "apps")
+            _apps = str(_apps_dir())
             if _apps not in sys.path:
                 sys.path.insert(0, _apps)
             from live_core.state_lock import LockHeld, single_flight   # noqa: PLC0415

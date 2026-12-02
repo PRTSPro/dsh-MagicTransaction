@@ -333,10 +333,30 @@ class ReconcileReport:
     #: 只有 `ledger` 才算"权益维度真的核对过"。见模块头 §2b.1。
     equity_basis: str = ""
 
+    #: 缺口账本分拣结果（`live_core.health.sort_accepted_gaps()` 的返回值）；`None` = **未分拣**。
+    #: 只有 `apply_accepted_gaps()` 会写它 —— 本类不复制"哪些缺口算已登记/过期"的判据。
+    gaps: dict | None = None
+    #: 异常是否**全部**为"已登记且未过复核日"的既有缺口（`gaps_all_accepted()` 的结果）。
+    accepted_ok: bool = False
+
     # -- 判据 -------------------------------------------------------------------
     @property
     def zero_anomaly(self) -> bool:
-        return not self.anomalies
+        """**零异常** —— 2026-12-02 起**吃缺口账本**（DEF-20261103-22 方案 B）。
+
+        口径 = 「明细里没有异常」**或**「异常全部是已登记且未过复核日的既有缺口」。
+
+        🔴 `gaps is None`（没调 `apply_accepted_gaps`）⇒ 有异常就是红，**fail-closed**：
+        判据没被用上时不许变绿。调用方（`tick` / `intraday` / CLI）负责注入分拣结果；
+        判据缺失（`live_core` 导不进来）同样保持 `accepted_ok=False`。
+
+        ⚠️ 它**不再等价于「明细为空」** —— 消费者要判"有没有异常"请看 `anomaly_count`
+        或 `live_core.health.has_anomalies(rec)`；问这个聚合字段会让整段"按 key 比账本"
+        的比对被跳过（那正是 C3 / P4 / H5 本轮一起改掉的东西）。
+        """
+        if not self.anomalies:
+            return True
+        return bool(self.gaps) and self.accepted_ok
 
     @property
     def vacuous(self) -> bool:
@@ -363,20 +383,76 @@ class ReconcileReport:
         counts = ", ".join(f"{k}={v}" for k, v in c.items())
         basis = f"；权益来源 {self.equity_basis}" if self.equity_basis else ""
         if self.zero_anomaly:
-            return (f"zero-anomaly：六类差异全部未命中（核对 {counts}）{basis}"
-                    f"；容差 {self.tolerances}")
+            n_acc = len((self.gaps or {}).get("accepted") or [])
+            head = ("zero-anomaly：六类差异全部未命中" if not n_acc else
+                    f"zero-anomaly：{len(self.anomalies)} 条异常全部为已登记缺口（未过复核日，"
+                    f"reconcile.json 的明细与 n 照旧保留）")
+            return (f"{head}（核对 {counts}）{basis}；容差 {self.tolerances}")
         breakdown = ", ".join(f"{k}×{n}" for k, n in self.by_kind().items() if n)
         return (f"发现 {len(self.anomalies)} 条差异（{breakdown}）；核对 {counts}{basis}"
                 f"；容差 {self.tolerances}")
 
     def to_dict(self) -> dict:
+        # 🔴 2026-12-02（DEF-20261103-22 方案 B）：`zero_anomaly` 现在可以吃缺口账本 ⇒
+        #    必须同时暴露"其中几条是被豁免的"，否则 `zero_anomaly=true` + `anomaly_count=3`
+        #    在 report / 台账 detail 里读起来像自相矛盾。`gaps` 只在分拣过时出现（None = 未分拣）。
+        n_acc = len((self.gaps or {}).get("accepted") or [])
+        gaps_view = None
+        if self.gaps:
+            gaps_view = {"accepted": list(self.gaps.get("accepted") or []),
+                         "unregistered": list(self.gaps.get("unregistered") or []),
+                         "expired": list(self.gaps.get("expired") or []),
+                         "open": list(self.gaps.get("open") or []),
+                         "error": self.gaps.get("error")}
         return {"verdict": self.verdict, "zero_anomaly": self.zero_anomaly,
                 "anomaly_count": len(self.anomalies), "by_kind": self.by_kind(),
+                "accepted_count": n_acc, "gaps": gaps_view,
                 "checked": dict(self.checked), "tolerances": self.tolerances,
                 "env": self.env, "checked_at": self.checked_at,
                 "equity_basis": self.equity_basis, "vacuous": self.vacuous,
                 "anomalies": [a.to_dict() for a in self.anomalies],
                 "summary": self.summary()}
+
+    # -- 缺口账本（2026-12-02，DEF-20261103-22 方案 B）--------------------------------
+    def apply_accepted_gaps(self, st, *, today=None) -> dict:
+        """按 `<st>/accepted_gaps.json` 分拣异常，决定 `zero_anomaly` 要不要吃它们。
+
+        `st` = 状态目录（`reconcile.json` 的同级；账本文件名固定 `accepted_gaps.json`）。
+        分拣语义**全部**在 `live_core.health.sort_accepted_gaps()`（与 C3 / P4 / H5 同一份实现），
+        本方法只负责接线；结果同时写进 `self.gaps` / `self.accepted_ok` 并返回。
+
+        口径（与 C3 自 2026-11-01 起、P4/H5 自 2026-11-04 起的既有口径逐条一致）：
+        已登记 + 状态不是 open + 复核日未过期 ⇒ 豁免；**已过复核日 / 状态 open / 未登记 key /
+        账本读不到或坏 JSON ⇒ 照红**（fail-closed，绝不当"全接受"）。
+
+        🔴 **判据缺失不变绿**：`live_core` 导不进来时 `self.gaps={"error": ...}`、
+        `accepted_ok=False` ⇒ `zero_anomaly` 仍为 False（与改之前的行为一致）。
+        """
+        if not self.anomalies:
+            self.accepted_ok = True
+            return {}
+        judges = None
+        for attempt in (0, 1):
+            try:
+                from live_core.health import gaps_all_accepted, sort_accepted_gaps
+                judges = (gaps_all_accepted, sort_accepted_gaps)
+                break
+            except Exception:                                # noqa: BLE001
+                if attempt:
+                    break
+                apps = Path(__file__).resolve().parents[1]
+                if str(apps) not in sys.path:
+                    sys.path.insert(0, str(apps))
+        if judges is None:
+            self.gaps = {"accepted": [], "unregistered": [], "expired": [], "open": [],
+                         "error": "判据缺失：live_core.health 导入失败"}
+            self.accepted_ok = False
+            return self.gaps
+        gaps_all_accepted, sort_accepted_gaps = judges
+        self.gaps = sort_accepted_gaps([a.to_dict() for a in self.anomalies],
+                                       Path(st), today=today)
+        self.accepted_ok = bool(gaps_all_accepted(self.gaps))
+        return self.gaps
 
 
 # ---------------------------------------------------------------- 比对核心
@@ -745,6 +821,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--local", required=True, help="本地台账 JSON 文件（orders/trades/positions/equity）")
     p.add_argument("--exchange", help="交易所真值 JSON 快照文件（orders/trades/positions/account）")
     p.add_argument("--env", default="", help="环境标签（仅写进报告）")
+    p.add_argument("--state", default=None,
+                   help="状态目录：给了才按 `<state>/accepted_gaps.json` 判『已登记且未过期的"
+                        "异常不算异常』（2026-12-02，DEF-20261103-22 方案 B）；不给 = 旧行为")
     p.add_argument("--equity-abs", default="0.01", help="权益容差（默认 0.01 USDT）")
     p.add_argument("--qty-abs", default="0", help="数量容差（默认 0，严格相等）")
     p.add_argument("--price-abs", default="0", help="价格容差（默认 0，严格相等）")
@@ -764,10 +843,20 @@ def main(argv: list[str] | None = None) -> int:
     except (json.JSONDecodeError, InvalidOperation) as e:
         print(f"输入解析失败：{e}", file=sys.stderr)
         return 2
+    # 🔴 2026-12-02（DEF-20261103-22 方案 B）：`--state` 给了才吃缺口账本。
+    #    不给 ⇒ 逐位保持旧行为（有异常就是 rc=1），免得脚本化调用在没准备 state 时变绿。
+    if a.state and rep.anomalies:
+        rep.apply_accepted_gaps(a.state)
     if a.json:
         print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(f"[{rep.verdict}] {rep.summary()}")
+        if rep.gaps and rep.gaps.get("accepted"):
+            print(f"  已登记缺口 {len(rep.gaps['accepted'])} 条（未过复核日 ⇒ 不计入 zero_anomaly）："
+                  f"{', '.join(map(str, rep.gaps['accepted'][:6]))}"
+                  + ("…" if len(rep.gaps["accepted"]) > 6 else ""))
+        if rep.gaps and rep.gaps.get("error"):
+            print(f"  ⚠ 缺口账本不可用：{rep.gaps['error']}（按未登记处理 ⇒ 照红）")
         if rep.vacuous:
             print("  ⚠ 判据空转：orders/trades 一条都没比到（本次结论不构成『账对得上』）")
         for an in rep.anomalies:

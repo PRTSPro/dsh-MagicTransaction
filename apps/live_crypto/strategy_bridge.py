@@ -53,7 +53,15 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
 def _apps() -> Path:
-    return Path(os.environ.get("ADATA_ROOT") or r"E:\A-data") / "apps"
+    """**代码树**里的 `apps/`（导入 `strategy` 包的根）—— **不是**数据根下的 `apps`。
+
+    🔴 2026-12-02（DEF-20261103-22 排查中实测抓到）：旧实现 = `ADATA_ROOT / "apps"`，取的是
+    **数据根**。双根环境（worktree：代码在 `E:\\A-data-wt\\<车道>`、数据在 `E:\\A-data`）下
+    它指向**主仓** apps ⇒ 本进程后续 `import strategy` / `import live_core` 一律拿到主仓旧代码
+    （实测：工作树里 P4 用的是主仓 `live_core.health`，新判据 `has_anomalies` 直接 ImportError）。
+    代码依赖必须按**本文件所在树**解析；数据路径仍走 `ADATA_ROOT`（那是另一件事）。
+    """
+    return Path(__file__).resolve().parents[1]
 
 
 def _check_freshness(latest, *, max_age_days: int = 1, today=None) -> None:
