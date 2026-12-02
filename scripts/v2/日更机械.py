@@ -2856,7 +2856,7 @@ CRYPTO_BATCH_WAIT_S = 2300
 #     `⏱ --limit 1200 已用尽 ⇒ 剩余未跑`｜`完成：文件 1200 … 未跑 1 … 1314.6s`｜`窗口=1500s`
 #   ⇒ 额度先用尽、窗口还剩 185s，只差 **1 个单元**没跑；而脚本按设计「未跑>0 ⇒ rc=1」
 #     ⇒ 整步记 fail、整轮 verdict=PARTIAL。**产能没问题（1.2×日增早达标），是上限先后顺序错了**。
-#   判据（自检 ⑬u 逐条钉死）：`--limit × S_PER_FILE_FLOOR ≥ 窗口` ⇒ 额度不许先于窗口用尽。
+#   判据（自检 ⑬t-b5 逐条钉死）：`--limit × S_PER_FILE_FLOOR ≥ 窗口` ⇒ 额度不许先于窗口用尽。
 #   为什么不做"逐日动态算 limit"：需要持久化 s/文件 EMA、且速率变慢时仍会退化成今天这种
 #     "差 1 个单元"的边界；而静态取一个**只作防失控**的大额度更简单、可审计、两侧都安全：
 #     · 正常日：窗口先到 ⇒ 产能由预算决定（额度 2,000×1.33=2,660s ≫ 1,700s）；
@@ -3661,7 +3661,7 @@ def _crypto_steps_all() -> list:
         #   `--budget-per-dataset 1500 → 1700`：窗口要覆盖"队列 1,201 单元 × 1.33s = 1,598s"；
         #     1700 < 步超时 1900 ⇒ 到点仍是**优雅 rc=1**，绝不硬砍成 rc=124；
         #     步超时**不动**（⑬f 的 cryptobatch 墙钟上界因此一字不变）。
-        #   判据 = 自检 ⑬u（额度不许先于窗口用尽 + 窗口 ≥ 1.2×日增 + budget<步超时 + 现定值）。
+        #   判据 = 自检 ⑬t-b5（额度不许先于窗口用尽 + 窗口 ≥ 1.2×日增 + budget<步超时 + 现定值）。
         ("b5", "加密归档源（metrics）",
          P("落地", "加密归档源.py") + ["--land-lake", "--datasets", "metrics",
                                       "--budget-per-dataset", "1700", "--pause", "0.15", "--limit", "2000"],
@@ -6757,26 +6757,26 @@ def _selftest() -> int:
         f"budget={_b6bg}s < tmo={_b6tmo}s = {_b6bg < _b6tmo}；max_days={_b6md} < 7 = {_b6md < 7}；"
         f"现值 ({_b6md}, {int(_b6bg)}, {int(_b6tmo)}) 应为 (1, 700, 1200)"
         "｜算术：单日实测 391~446s，700 = 1.57×p95；最坏 700+300 ≤ 1200")
-    # ⑬u b5 的两个上限：**时间预算主导、`--limit` 只作防失控上限**（**DEF-20261111-20** ②，2026-12-02）
+    # ⑬t-b5 b5 的两个上限：**时间预算主导、`--limit` 只作防失控上限**（**DEF-20261111-20** ②，2026-12-02）
     #   病灶（12-02 14:00 生产）：`--limit 1200` 先于窗口 1500s 用尽 ⇒ 只差 1 个单元、rc=1/整轮 PARTIAL。
-    #   负例：把 `--limit` 改回 1200（窗口 1700）⇒ ⑬u 红（1200×1.33=1,596 < 1,700）；
+    #   负例：把 `--limit` 改回 1200（窗口 1700）⇒ ⑬t-b5 红（1200×1.33=1,596 < 1,700）；
     #        把窗口调回 1500 而额度仍 1200 ⇒ 同样红。
     _b5d = {s[0]: s for s in build_steps("cryptoarchive", "20260101", "2026-01-01")}["b5"]
     _b5argv, _b5tmo = _b5d[2], _b5d[5]
     _b5bg = float(_b5argv[_b5argv.index("--budget-per-dataset") + 1])
     _b5lim = int(_b5argv[_b5argv.index("--limit") + 1])
     _b5cap = _b5bg / CRYPTO_B5_S_PER_FILE_FLOOR
-    chk("⑬u b5：`--limit` **不许先于** `--budget-per-dataset` 用尽"
+    chk("⑬t-b5 b5：`--limit` **不许先于** `--budget-per-dataset` 用尽"
         "（限额度 × 最坏 s/文件 ≥ 窗口；改回 limit 1200 ⇒ 红）",
         _b5lim * CRYPTO_B5_S_PER_FILE_FLOOR >= _b5bg,
         f"limit={_b5lim} × {CRYPTO_B5_S_PER_FILE_FLOOR}s = "
         f"{_b5lim * CRYPTO_B5_S_PER_FILE_FLOOR:.0f}s vs 窗口 {_b5bg:.0f}s"
         f"（至少需 {_b5cap:.0f} 文件额度）")
-    chk("⑬u-2 b5：窗口产能 ≥ 1.2×日增（acceptance ① 口径）且 budget < 步超时（到点优雅 rc=1、不许 124）",
+    chk("⑬t-b5-2 b5：窗口产能 ≥ 1.2×日增（acceptance ① 口径）且 budget < 步超时（到点优雅 rc=1、不许 124）",
         _b5cap >= 1.2 * CRYPTO_METRICS_DAILY and _b5bg < _b5tmo,
         f"窗口可跑 {_b5cap:.0f} 文件 vs 1.2×{CRYPTO_METRICS_DAILY}="
         f"{1.2 * CRYPTO_METRICS_DAILY:.0f}；budget={_b5bg:.0f}s < tmo={_b5tmo}s")
-    chk("⑬u-3 b5 现定值 = 窗口 1700s / 额度 2000 / 步超时 1900s"
+    chk("⑬t-b5-3 b5 现定值 = 窗口 1700s / 额度 2000 / 步超时 1900s"
         "（步超时**不跟着涨** ⇒ ⑬f 的 cryptobatch 墙钟上界一字不变）",
         (int(_b5bg), _b5lim, int(_b5tmo)) == (1700, 2000, 1900),
         f"现值 ({int(_b5bg)}, {_b5lim}, {int(_b5tmo)}) 应为 (1700, 2000, 1900)；"
