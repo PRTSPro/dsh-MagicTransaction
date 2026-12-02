@@ -1675,6 +1675,7 @@ def assert_pools_coverage(today: str | None = None, as_json: bool = False) -> in
     覆盖末端不动，而整轮 verdict 仍可能 PASS 并把「本月已刷新」记进闭锁台账（整月锁死）。
     把断言做成**能变红的步**（rc=1 + 点名依赖）之后，这条静默面才在编排台账上可见。
     """
+    from _cli import emit_envelope as _emit_env   # noqa: PLC0415（D3：envelope 只许一份实现）
     t = today or datetime.now().strftime("%Y%m%d")
     spans = pools_coverage_spans()
     me = _month_end(t)
@@ -1685,21 +1686,19 @@ def assert_pools_coverage(today: str | None = None, as_json: bool = False) -> in
         msg = (f"读不到池库（ducklake_pools）⇒ **无法证明**月度池覆盖已推进到当月末 {me}"
                "（判据不许把「读不到」当「推进了」）")
         if as_json:
-            print(json.dumps({"schema": 1, "ok": False,
-                              "command": "日更机械 --pools-coverage-assert",
-                              "data": {"today": t, "month_end": me, "spans": None,
-                                       "behind": [], "why": msg}}, ensure_ascii=False))
+            _emit_env("日更机械 --pools-coverage-assert", False,
+                      data={"today": t, "month_end": me, "spans": None,
+                            "behind": [], "why": msg})
         else:
             print(f"[FAIL] 月度池覆盖推进断言：{msg}")
         return 1
     behind = pools_coverage_behind(t, spans)
     ok = not behind
     if as_json:
-        print(json.dumps({"schema": 1, "ok": ok,
-                          "command": "日更机械 --pools-coverage-assert",
-                          "data": {"today": t, "month_end": me, "spans": spans,
-                                   "behind": [list(x) for x in behind],
-                                   "why": "" if ok else dep}}, ensure_ascii=False))
+        _emit_env("日更机械 --pools-coverage-assert", ok,
+                  data={"today": t, "month_end": me, "spans": spans,
+                        "behind": [list(x) for x in behind],
+                        "why": "" if ok else dep})
         return 0 if ok else 1
     if ok:
         print(f"[OK] 月度池覆盖推进断言：{len(POOLS_MONTHLY)} 个月度池覆盖末端均 ≥ 当月末 {me}")
@@ -1976,18 +1975,19 @@ def domain_carrier_verdict(today: str | None = None, *, domains=None, scripts=No
 
 def show_domain_carriers(as_json: bool = False) -> int:
     """`--domain-carriers`：原始层域 → 载体 的**人读/机器视图**（只读源码，不跑任何步骤）。"""
+    from _cli import emit_envelope as _emit_env   # noqa: PLC0415（D3：envelope 只许一份实现）
     unc = uncovered_domains()
     ok, why, _ = domain_carrier_verdict()
     have = carrier_scripts()
     if as_json:
-        print(json.dumps({"schema": 1, "ok": ok, "command": "日更机械 --domain-carriers",
-                          "data": {"domains": list(_raw_domains()),
-                                   "carriers": {d: list(DOMAIN_CARRIERS.get(d) or ())
-                                                for d in _raw_domains()},
-                                   "carrier_scripts": sorted(have),
-                                   "exempt": DOMAIN_CARRIER_EXEMPT,
-                                   "todo": {k: list(v) for k, v in DOMAIN_CARRIER_TODO.items()},
-                                   "uncovered": unc, "why": why}}, ensure_ascii=False))
+        _emit_env("日更机械 --domain-carriers", ok,
+                  data={"domains": list(_raw_domains()),
+                        "carriers": {d: list(DOMAIN_CARRIERS.get(d) or ())
+                                     for d in _raw_domains()},
+                        "carrier_scripts": sorted(have),
+                        "exempt": DOMAIN_CARRIER_EXEMPT,
+                        "todo": {k: list(v) for k, v in DOMAIN_CARRIER_TODO.items()},
+                        "uncovered": unc, "why": why})
         return 0 if ok else 1
     print("=" * 84)
     print("原始层域 → 载体（判据：登记在册 ⇒ 必须有载体在跑；缺口必须恰好等于已登记待办）")
@@ -5240,7 +5240,8 @@ def _lock_probe(a) -> int:
     res = acquire_queued(name=a.lock_probe, phase="probe", priority=a.priority,
                          max_wait=phase_wait_budget("probe", a.wait_writers),
                          yield_max=a.yield_max, poll=a.poll)
-    out = {"schema": 1, "ok": bool(res["ok"]), "kind": res["kind"], "why": res["why"],
+    # 纯 payload：`schema`/`ok` 由共享层正本 `_cli.emit_envelope` 生成（本函数不再持有私有 envelope）
+    out = {"ok": bool(res["ok"]), "kind": res["kind"], "why": res["why"],
            "waited_s": res["waited"], "yielded_s": res["yielded"], "priority": a.priority,
            "name": a.lock_probe, "pid": os.getpid(), "lock": str(LOCK)}
     if res["ok"]:
@@ -5251,7 +5252,9 @@ def _lock_probe(a) -> int:
             hbp.stop()
             release_lock(res.get("token"))
     if a.json:
-        print(json.dumps(out, ensure_ascii=False))
+        from _cli import emit_envelope as _emit_env   # noqa: PLC0415（D3：envelope 只许一份实现）
+        _emit_env("日更机械 --lock-probe", out["ok"],
+                  extra={k: v for k, v in out.items() if k != "ok"})
     else:
         print(("✓ 拿到写锁" if out["ok"] else "✗ 没拿到写锁")
               + f"｜{a.lock_probe}(prio={a.priority})｜kind={out['kind']}｜等待 {out['waited_s']}s"
@@ -8053,6 +8056,7 @@ def show_pause_status(as_json: bool = False, now: datetime | None = None) -> int
     ⚠️ 为什么体检不直接读文件：判定口径（过期/fail-closed/剩几天）必须**只有一处实现**，
     否则体检与编排器必然漂移（一边说停、一边照跑，或反之）。
     """
+    from _cli import emit_envelope as _emit_env   # noqa: PLC0415（D3：envelope 只许一份实现）
     rows = scan_phase_pauses(now=now)
     phases = list(PHASES)
     known = {r["phase"] for r in rows}
@@ -8063,14 +8067,15 @@ def show_pause_status(as_json: bool = False, now: datetime | None = None) -> int
     rows.sort(key=lambda r: (not r["paused"], r["phase"]))
     paused = [r for r in rows if r["paused"]]
     if as_json:
-        print(json.dumps({"schema": 1, "command": "日更机械 --pause-status",
-                          "n_paused": len(paused),
-                          "phases": [{k: r.get(k) for k in
-                                      ("phase", "paused", "kind", "reason", "approved_by",
-                                       "until", "days_left", "hours_left", "expiring_soon",
-                                       "problems", "expected_red", "ticket", "note", "path")}
-                                     for r in rows]},
-                         ensure_ascii=False))
+        # 旧形态**没有 `ok` 键**（`{schema, command, n_paused, phases}`）⇒ `ok=True` 是新增键
+        # （additive，已记 DEF-20261110-37；键序随正本变为 schema/ok/command/…）。
+        _emit_env("日更机械 --pause-status", True,
+                  extra={"n_paused": len(paused),
+                         "phases": [{k: r.get(k) for k in
+                                     ("phase", "paused", "kind", "reason", "approved_by",
+                                      "until", "days_left", "hours_left", "expiring_soon",
+                                      "problems", "expected_red", "ticket", "note", "path")}
+                                    for r in rows]})
         return 0
     print("=" * 88)
     print(f"日更机械 phase 暂停开关（{STATE}）—— 暂停中 {len(paused)} / 共 {len(rows)} 个 phase")
@@ -8146,6 +8151,7 @@ def memory_gate(check=None) -> tuple[int, dict]:
 
 def main() -> int:
     _force_utf8()          # 🔴 必须最先：否则 GBK 控制台/管道下打印 ⏳ 会崩（见 _force_utf8 的事故注）
+    from _cli import emit_envelope as _emit_env   # noqa: PLC0415（D3：envelope 只许一份实现）
     if _进程树 is not None:            # 父死则全灭（2026-11-19 孤儿事故）：正常退出由 atexit 摘旗标
         _进程树.self_guard("日更机械")
     ap = argparse.ArgumentParser(description="日更机械编排（确定性步骤；挂 Windows 计划任务）")
@@ -8358,10 +8364,9 @@ def main() -> int:
             except Exception:                           # noqa: BLE001
                 pass
             if a.json:
-                print(json.dumps({"schema": 1, "ok": True, "command": "日更机械",
-                                  "data": {"verdict": "SKIP(paused)", "phase": a.phase,
-                                           "paused": _pause, "ledger": str(p)}},
-                                 ensure_ascii=False))
+                _emit_env("日更机械", True,
+                          data={"verdict": "SKIP(paused)", "phase": a.phase,
+                                "paused": _pause, "ledger": str(p)})
             return 0
     elif _pause["kind"] == "expired":
         # 过期要**响一声**：过期 = 写链已恢复（重建没做完就得延长 until，做完了就删文件）。
@@ -9005,9 +9010,8 @@ def main() -> int:
                            archive_any=_dom.get("archive_pending")))
     print("=" * 88)
     if a.json:
-        print(json.dumps({"schema": 1, "ok": not failed_any and not pending_any and not busy_any
-                          and yield_abort is None,
-                          "command": "日更机械", "data": doc}, ensure_ascii=False))
+        _emit_env("日更机械", not failed_any and not pending_any and not busy_any
+                  and yield_abort is None, data=doc)
     if LOG:
         try:
             # 日志契约：正常收尾（否则每次留 run.abort WARN）。
