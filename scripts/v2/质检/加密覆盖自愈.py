@@ -635,6 +635,24 @@ def _selftest() -> int:
                          "datasets": ["open_interest"]}, budget_left=300)
     chk.append(("5m 派生链调的是**既有资产**（归档源 + 统计族派生）",
                 (ARCHIVE in _a1) and (DERIVE_STATS in _a2) and (JOIN not in _a1), (_a1[:2], _a2[:2])))
+    # 🔴 2026-12-02（DEF-20261120-06 方案 A）：`raw_has` 三向 —— 缺 raw / 有 raw / 兼容旧行为。
+    #    负例化身：把分支写反（缺 raw 仍排 metrics_raw，或有 raw 也排 metrics_raw）⇒ 下面立刻红。
+    _k5 = {("open_interest", "2026-11-18", "5m"): 0}
+    _j_off, _p_off = build_day_jobs(_k5 and {}, _k5, ["2026-11-18"], today=date(2026, 11, 19),
+                                    raw_has=lambda d: False)
+    _s_off = [x["step"] for x in (_j_off[0]["steps"] if _j_off else [])]
+    chk.append(("方案A：原始层**缺** ⇒ 不排 metrics_raw/fact/stats_fact、记 deferred_raw（该日无活可干 ⇒ steps 空）",
+                ("metrics_raw" not in _s_off) and ("metrics_fact" not in _s_off)
+                and len(_p_off.get("deferred_raw") or []) == 1 and _s_off == [],
+                (_s_off, len(_p_off.get("deferred_raw") or []))))
+    _j_on, _p_on = build_day_jobs(_k5 and {}, _k5, ["2026-11-18"], today=date(2026, 11, 19),
+                                  raw_has=lambda d: True)
+    _s_on = [x["step"] for x in (_j_on[0]["steps"] if _j_on else [])]
+    chk.append(("方案A：原始层**有** ⇒ 只排 fact/stats（**不**再下 metrics_raw，b5 已下同一批）",
+                ("metrics_raw" not in _s_on) and _s_on[:2] == ["metrics_fact", "stats_fact"]
+                and not (_p_on.get("deferred_raw") or []), _s_on))
+    chk.append(("方案A：`raw_has=None` ⇒ 逐字保持旧步序（自检/旧调用不受影响）",
+                _steps[:3] == ["metrics_raw", "metrics_fact", "stats_fact"], _steps[:3]))
     # 游标：证据在 ⇒ 认；证据没了 ⇒ 不认（陈旧 done 是这个方案唯一的风险，必须能红）
     _cur = {}
     mark_step(_cur, "2026-11-18", "vision", datasets=["kline"])
