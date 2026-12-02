@@ -2116,6 +2116,47 @@ def month_gap_verdict(months, first: str, last: str, legacy):
     return "FAIL", f"{first}~{last} 有 {len(missing)} 个月无数据：{head}"
 
 
+# ---------------------------------------------------------------- C24 标记价"值"完整性
+# 🔴 2026-12-02（DEF-20261202-05）：RW-1 只判"字节在不在"，**看不见"值没补"** ——
+#    实测 5 只退市标的 2026-11-25~30 的 90 行 `mark_price` 常 NULL 而 RW-1 全绿，就是这条静默。
+#    本项直接判 **lake 里的值**：`source <> 'binance'` 的行里，`mark_price` 不许为空/非有限/<=0。
+#    ⚠️ 窗口 = `@INIT`（2026-10-13）起：更早的存量（2020/2023/2025）是历史缺口，不在本判据范围
+#       （由 C10 的不可愈归因分档），否则本项会永久红、失去动作性。
+C24_SINCE = "2026-10-13"
+
+
+def c24_mark_price_values(con, rep: Report) -> None:
+    """`source <> 'binance'` 的行必须有**有效** `mark_price`（判值，不判字节）。"""
+    bad = q1(con, """
+        SELECT count(*) FROM funding
+        WHERE CAST(funding_time AS DATE) >= ?
+          AND source <> 'binance'
+          AND (mark_price IS NULL OR NOT isfinite(mark_price) OR mark_price <= 0)
+    """, [C24_SINCE])[0]
+    tot = q1(con, """
+        SELECT count(*) FROM funding
+        WHERE CAST(funding_time AS DATE) >= ? AND source <> 'binance'
+    """, [C24_SINCE])[0]
+    if bad:
+        ex = con.execute("""
+            SELECT symbol, CAST(funding_time AS DATE) d, count(*) n FROM funding
+            WHERE CAST(funding_time AS DATE) >= ? AND source <> 'binance'
+              AND (mark_price IS NULL OR NOT isfinite(mark_price) OR mark_price <= 0)
+            GROUP BY 1,2 ORDER BY 1,2 LIMIT 5
+        """, [C24_SINCE]).fetchall()
+        rep.add("C24", "标记价值完整性（非 REST 行的值）", "FAIL",
+                f"**{bad} 行** `mark_price` 为空/无效（非 REST 行共 {tot:,} 行）；"
+                f"例：{[(s, str(d), int(n)) for s, d, n in ex]} ⇒ 字节可能在原始层、"
+                f"**但值没补回来**（RW-1 只判字节，看不见这一类）——"
+                f"修：`加密归档源.py::fill_mark_price_from_raw()`（funding 落库后后置补值）",
+                extra={"bad_rows": int(bad), "total_rows": int(tot), "since": C24_SINCE})
+        return
+    rep.add("C24", "标记价值完整性（非 REST 行的值）", "PASS",
+            f"`source <> 'binance'` 的 {tot:,} 行（@INIT 起）`mark_price` 全部有效"
+            f"（0 行为空/非有限/<=0）",
+            extra={"bad_rows": 0, "total_rows": int(tot), "since": C24_SINCE})
+
+
 def c23_legacy_gap(con, rep: Report) -> None:
     """C23：`long_short` / `taker_ratio` 的月度空档 —— legacy 段 WARN、其它空档 FAIL。
 
@@ -10158,6 +10199,8 @@ def main(argv: list) -> int:
     # C23（2026-11-30，DEF-20261127-01）：**统计族长表月度空档** —— C1 只判"表在非空"、
     #   RECENT_ONLY 只看近端 ⇒ 2024-03~2026-08 整段 30 个月空可以全绿。本项按月度覆盖判：
     #   已声明的 legacy 段 ⇒ WARN（带原因）；任何其它空档 ⇒ FAIL（合成 2025 年缺口的回归）。
+    rep.step("c24_mark_price_values", c24_mark_price_values, con, rep,
+             cid="C24", cname="标记价值完整性（非 REST 行的值）")
     rep.step("c23_legacy_gap", c23_legacy_gap, con, rep,
              cid="C23", cname="统计族长表月度空档（legacy-partial）")
     if online:
