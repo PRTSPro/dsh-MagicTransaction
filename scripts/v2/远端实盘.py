@@ -298,6 +298,28 @@ def cmd_exec(a) -> int:
     #    ⇒ 14 笔无 client_order_id 的成交进了 fills。剥离之后，脚本进程里根本没有那把 key，
     #    "用引擎账户下单"这条路不存在。确需凭据的运维动作走 `--with-engine-creds`（每次留痕）。
     _pg = _live(["probe_guard"])
+    # 🔴 2026-12-02（DEF-20261111-21 A1）：**只读命令白名单**（缺省拒写，fail-closed）。
+    #    凭据剥离堵的是"用引擎 key 下单"，堵不住"往 /state 写非白名单产物"（2026-11-11 的 probe/ 就是这么来的，
+    #    P12 只能事后点名）。这里在**入口**拒：只放只读 CLI；写动作必须 `--allow-any --purpose`（审计 + 台账）。
+    _allow_any = bool(getattr(a, "allow_any", False))
+    _gate = _pg.judge_exec_command(inner, allow_any=_allow_any)
+    if not _gate["allowed"]:
+        _audit("exec-denied", {"host": cfg["host"], "role": role,
+                               "cmd": inner[:300], "why": _gate["reason"][:200]}, 2)
+        return _fail("remote exec", "bad_args", _gate["reason"], a.json, 2)
+    if _gate["decision"] == "allow_any":
+        _purpose0 = str(getattr(a, "purpose", "") or "").strip()
+        if not _purpose0:
+            _audit("exec-allow-any-refused",
+                   {"host": cfg["host"], "role": role, "cmd": inner[:300]}, 2)
+            return _fail("remote exec", "bad_args",
+                         "`--allow-any` **必须**同时给 `--purpose <一句话用途>`："
+                         "放开只读白名单等于允许写容器，每一次都必须可追溯",
+                         a.json, 2)
+        print(f"⚠️ 本次 exec **放开只读白名单**：用途={_purpose0!r}｜cmd={inner[:120]}",
+              file=sys.stderr, flush=True)
+        _audit("exec-allow-any", {"host": cfg["host"], "role": role,
+                                  "cmd": inner[:300], "purpose": _purpose0}, 0)
     try:
         _env_dec = _pg.build_exec_env(
             with_engine_creds=bool(getattr(a, "with_engine_creds", False)),
@@ -1412,14 +1434,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_status)
 
-    p = sub.add_parser("exec", help="在容器内跑任意 CLI（带审计；**缺省剥离引擎凭据**）")
+    p = sub.add_parser("exec", help="在容器内跑任意 CLI（带审计；**缺省剥离引擎凭据**、"
+                                    "**只读命令白名单**）")
     p.add_argument("--role", required=True, choices=list(CONTAINERS))
     p.add_argument("--json", action="store_true")
     p.add_argument("--timeout", type=float, default=300.0)
     p.add_argument("--with-engine-creds", action="store_true",
                    help="显式把引擎凭据带进容器（**默认剥离**；必须同时给 --purpose，每次留痕）")
+    p.add_argument("--allow-any", action="store_true",
+                   help="放开**只读命令白名单**（允许写/串联命令；必须同时给 --purpose，每次留痕）。"
+                        "默认只放 live/live_crypto/strategies/status/doctor/version 前缀且禁写符号")
     p.add_argument("--purpose", default="",
-                   help="与 --with-engine-creds 配套的一句话用途（进审计与台账）")
+                   help="与 --with-engine-creds / --allow-any 配套的一句话用途（进审计与台账）")
     p.add_argument("rest", nargs=argparse.REMAINDER)
     p.set_defaults(fn=cmd_exec)
 

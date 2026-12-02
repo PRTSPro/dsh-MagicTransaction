@@ -148,6 +148,56 @@ def append_ledger(state_dir: str | Path | None, record: dict,
         return None
 
 
+# ─────────────── `exec` 只读命令白名单（A1 / DEF-20261111-21，2026-12-02）───────────────
+#: 允许走 `远端实盘.py exec` 的**只读命令前缀**（白名单，不是黑名单）。
+#:
+#: 为什么要有：2026-11-11 事故的**入口就是 `exec`** —— 有人用它把探针送进容器，还手建了
+#: `/state/crypto/probe/`。P12（`preflight.py` 白名单）只能**事后点名**，挡不住写入；
+#: 2026-12-01 的凭据剥离堵的是"用引擎 key 下单"，**没堵住"往 /state 写非白名单产物"**这一路。
+#: 本白名单补的就是它：只放只读 CLI；写动作必须显式 `--allow-any --purpose`（审计 + 台账留痕）。
+EXEC_READONLY_PREFIXES: tuple[str, ...] = (
+    "live ", "live_crypto ", "strategies", "status", "doctor", "version",
+)
+
+#: 出现任意一个就**直接拒**（写 / 串联 / 重定向 / 内联执行）。
+#: 光有前缀白名单不够 —— `live daily; rm -rf /state` 也"以 live 开头"，必须再有一道 token 闸。
+EXEC_DENY_TOKENS: tuple[str, ...] = (
+    ";", "&&", "||", "|", ">", "<", "`", "$(", "${", "\n", "\r",
+    " sh -c", " bash -c", " python -c", " python3 -c",
+    " rm ", " mv ", " cp ", " mkdir ", " touch ", " chmod ", " chown ",
+    " tee ", " dd ", " truncate", " ln ", " sed -i",
+)
+
+
+def judge_exec_command(cmd: str, *, allow_any: bool = False) -> dict:
+    """`exec` 的**命令闸**：只读白名单 + 危险 token 双闸（fail-closed，纯函数、不落盘）。
+
+    返回 `{"allowed", "decision", "reason"}`，`decision ∈ {"readonly", "allow_any", "denied"}`。
+
+    · 缺省（`allow_any=False`）：必须以 `EXEC_READONLY_PREFIXES` 之一开头**且**不含
+      `EXEC_DENY_TOKENS` 任意一个 ⇒ 才放行（正常只读运维的形态）；
+    · `allow_any=True`：跳过两道检查，但**调用方必须要求 `--purpose` 并留痕**
+      （与 `--with-engine-creds` 同一模式：缺省严、显式放、每次都记账）。
+    """
+    s = str(cmd or "").strip()
+    if not s:
+        return {"allowed": False, "decision": "denied", "reason": "空命令"}
+    if allow_any:
+        return {"allowed": True, "decision": "allow_any", "reason": "--allow-any 显式放开"}
+    low = s.lower()
+    hits = [t for t in EXEC_DENY_TOKENS if t in low]
+    if hits:
+        return {"allowed": False, "decision": "denied",
+                "reason": (f"命令含写/串联/重定向 token {hits[:4]} ⇒ 拒。"
+                           f"确需写操作：`--allow-any --purpose \"<一句话用途>\"`（审计留痕）；"
+                           f"只读运维请走白名单：{list(EXEC_READONLY_PREFIXES)}")}
+    if not any(low.startswith(p) for p in EXEC_READONLY_PREFIXES):
+        return {"allowed": False, "decision": "denied",
+                "reason": (f"命令不在只读白名单（{list(EXEC_READONLY_PREFIXES)}）⇒ 拒。"
+                           f"确需其它命令：`--allow-any --purpose \"<一句话用途>\"`（审计留痕）")}
+    return {"allowed": True, "decision": "readonly", "reason": "只读白名单命中"}
+
+
 def env_strip_flags(vars: tuple[str, ...] | None = None) -> str:
     """`env -u A -u B …` 的开关串（给 `docker exec … env <flags> …` 用）。"""
     return " ".join(f"-u {v}" for v in (vars or ENGINE_ENV_VARS))
