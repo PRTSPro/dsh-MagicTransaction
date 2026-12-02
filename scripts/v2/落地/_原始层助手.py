@@ -349,6 +349,46 @@ def _shard_scope(shards: list) -> str:
     return str(dict(getattr(shards[0], "params", None) or {}).get("batch") or "")
 
 
+def payload_records(payload: bytes) -> int | None:
+    """载荷里的**记录数**（去重后的自然键），算不出 ⇒ `None`。
+
+    为什么要它（DEF-20261130-01，2026-12-02 实测）：公告域的载荷是"逐页响应拼成的 JSON 数组"，
+    **片数 = 页数 × 重试轮次**，不是数据量 —— 11-24 落盘 95 片含 2 轮、11-27 落盘 121 片含 3 轮；
+    而第二天凌晨补拉**只跑 1 轮**（52/47 片）却含**更多记录**（1544/1394 vs 1381/1194）。
+    旧判据按片数比较 ⇒ 把更完整的 1544 条挡在门外、保护了残缺的那份（反向保护）。
+
+    识别形状：`[{..., "announcements": [...]}, ...]` ⇒ 数 `announcementId` 去重；
+    其他形状（加密/研报/期货的载荷、单页 JSON、非 JSON）⇒ `None`（调用方退回片数口径，行为不变）。
+    """
+    try:
+        v = json.loads(payload)
+    except Exception:                                            # noqa: BLE001
+        return None
+    if not isinstance(v, list) or not v or not isinstance(v[0], dict):
+        return None
+    if "announcements" not in v[0]:
+        return None
+    ids = set()
+    for it in v:
+        if not isinstance(it, dict):
+            return None
+        for a in it.get("announcements") or []:
+            if isinstance(a, dict):
+                ids.add(str(a.get("announcementId")))
+    return len(ids)
+
+
+def existing_records(domain: str, day: str, ident: str) -> int | None:
+    """已落盘那份的**记录数**；读不出 / 形状不认识 ⇒ `None`（= 该域不支持记录数口径）。"""
+    try:
+        import 原始层 as _R
+        if not _R.has(domain, day, ident):
+            return None
+        return payload_records(_R.read(domain, day, ident) or b"")
+    except Exception:                                            # noqa: BLE001
+        return None
+
+
 def _payload_chunks(domain: str, day: str, ident: str) -> int:
     """**退路口径**（= C/D 原 `_raw_old_chunks`）：载荷是 JSON 数组 ⇒ 元素个数，否则 1。
 
@@ -399,14 +439,35 @@ def merge_and_write(*, domain: str, day: str, ident: str, shards: list,
         n_old = existing_chunks(domain, day, ident)
         old_scope = existing_scope(domain, day, ident)
         new_scope = _shard_scope(shards)
-        if n_old > n and old_scope == new_scope:
+        # 🔴 2026-12-02（DEF-20261130-01，实测）：**同一作用域内优先比"记录数"**。
+        #   片数 = 页数 × 重试轮次，不是数据量：11-24 落盘 95 片（2 轮）只有 1,381 条，
+        #   次日凌晨补拉 52 片（1 轮）却有 1,544 条。旧口径按片数比 ⇒ 拒掉了更完整的那份，
+        #   保护了残缺件（反向保护）。记录数算得出（`payload_records` 认得的形状）就用记录数，
+        #   算不出（加密/研报/期货等载荷）⇒ 行为与改动前逐位相同。
+        old_rec = existing_records(domain, day, ident) if n_old else None
+        new_rec = payload_records(payload)
+        use_rec = old_rec is not None and new_rec is not None
+        weaker = ""
+        if old_scope == new_scope:
+            if use_rec:
+                if new_rec < old_rec:
+                    weaker = (f"本次 {new_rec:,} 条 < 已落盘 {old_rec:,} 条"
+                              f"（片 {n} vs {n_old}）")
+            elif n_old > n:
+                weaker = f"本次只拿到 {n} 片 < 已落盘 {n_old} 片"
+        if weaker:
             _KEPT.append({"domain": domain, "day": str(day), "ident": ident,
                           "new_chunks": n, "old_chunks": n_old,
+                          "new_records": new_rec, "old_records": old_rec,
                           "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
-            log(f"⚠️ 原始层：本次只拿到 {n} 片 < 已落盘 {n_old} 片（{ident}）"
+            log(f"⚠️ 原始层：{weaker}（{ident}）"
                 f"—— **拒绝覆盖**，保留完整的那份{refuse_hint}")
-            return {"files": 0, "chunks": n, "kept": True, "old_chunks": n_old}
-        if n_old > n:
+            return {"files": 0, "chunks": n, "kept": True, "old_chunks": n_old,
+                    "new_records": new_rec, "old_records": old_rec}
+        if use_rec and n_old > n and new_rec > old_rec:
+            log(f"📈 原始层：本次 {new_rec:,} 条 > 已落盘 {old_rec:,} 条"
+                f"（片数 {n} < {n_old} = 重试轮次差异）⇒ **允许覆盖补全**（{ident}）")
+        elif n_old > n:
             # 跨作用域（2026-10-23，DEF-20261021-05）：片数**不可比**，按新作用域重写。
             # 这一步是"允许覆盖"，所以必须**留痕**（下面这行日志就是留痕）；
             # 不加这句就等于静默丢掉了旧作用域的那份字节。

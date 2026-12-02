@@ -7,8 +7,8 @@ r"""
 事实源唯一化：本脚本写 `ann_master`（全量公告元数据），
 `ducklake_fin.ann_forecast/ann_express/ann_disclosure` 由 **`公告事件派生.py`**
 **从本库投影**得到（下游消费端契约不变）。
-⚠️ 旧的 `财务公告流.py`（关键词流）**已退役**（默认 rc=2 拒跑，仅留 `--force-legacy`）——
-别再照旧文档去跑它。
+⚠️ 旧的 `财务公告流.py`（关键词流）**已退役**（默认 rc=2 拒跑；其残留的旧式绕过开关
+仅供历史对拍，日常勿用）——别再照旧文档去跑它；公告事件请走本脚本 + `公告事件派生.py`。
 
 表:
     ann_master      全量公告元数据(ann_id 唯一键; 1 行 = 1 条公告)
@@ -112,6 +112,9 @@ BASELINE_DATE = "20260101"          # 首次运行（无状态文件）时的默
 URL_QUERY = "http://www.cninfo.com.cn/new/hisAnnouncement/query"
 URL_STATIC = "http://static.cninfo.com.cn/"
 PAGE_SIZE = 30                      # 源硬上限，别改
+#: 翻页上限的**额外余量**（页）：首页声明的 `totalpages` 会少算（索引落后），
+#: 2026-12-02 实测 11-24 少 7 页、11-27 少 8 页 ⇒ 余量 2 会静默丢 164/200 条（DEF-20261130-01）。
+PAGE_MARGIN = 10
 THROTTLE_PAGE = 2.5                 # 实测安全间隔（1.1s 会 504）
 THROTTLE_PDF = 1.5
 BACKOFF = (5, 15, 45)
@@ -903,10 +906,15 @@ def _fetch_pages(day: str, plate: str, t_day: float, gap_base: int = 0) -> tuple
             # 会把真实总量冲成 0。
             src_total = max(src_total, total)
             if max_pages is None:
-                # 上限只由**首页**声明推出（+2 页余量照顾 totalpages 少算的已知问题），
+                # 上限只由**首页**声明推出（+ PAGE_MARGIN 页余量照顾 totalpages 少算的已知问题），
                 # 🔴 旧实现写成 `max(..., page + 1) + 1` —— **上限随页数一起涨、永远触发不了**，
                 # 于是整页重复的越界页被无限翻下去（实测 0821 声明 106 页，白翻 900+ 页）。
-                max_pages = max(int(tpages or 0), -(-int(total) // PAGE_SIZE)) + 2
+                # 🔴 2026-12-02（DEF-20261130-01 实测）：余量 2 页不够 —— 11-24 17:41 首页只声明
+                #   45 页 / 1,377 条，当日实际 52 页 / 1,544 条 ⇒ 停在 47 页，**静默少 164 条**；
+                #   11-27 声明 39 页 / 1,186 条、实际 47 页 / 1,394 条 ⇒ 少 200 条。
+                #   源侧声明是"探测那一刻"的索引，白天本就落后于实际条目。余量放到 10 页
+                #   （=300 条）；翻页终止仍由「本页不满 30 / 整页皆重复」先兜底，不会无限翻。
+                max_pages = max(int(tpages or 0), -(-int(total) // PAGE_SIZE)) + PAGE_MARGIN
         sizes.append(len(anns))
         new_in_page = 0
         for a in anns:
@@ -1840,9 +1848,11 @@ def main() -> int:
 
     def emit(ok, data=None, code="", msg=""):
         if as_json:
-            env = {"schema": 1, "ok": ok, "command": "公告日更"}
-            env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
-            print(json.dumps(env, ensure_ascii=False, default=str), flush=True)
+            # 2026-12-01（DEF-20261110-37）：走共享层正本。成功路径逐字节一致
+            # （`{schema,ok,command,data}`、ensure_ascii=False）；失败路径按契约 §1.A
+            # 多出扁平 `code`/`msg`（旧形态只有 `error{code,message}`）。
+            from _cli import emit_envelope                          # noqa: PLC0415
+            emit_envelope("公告日更", ok, data=data, code=code, msg=msg)
 
     def val(flag, default=None):
         return argv[argv.index(flag) + 1] if flag in argv else default
@@ -1924,6 +1934,7 @@ def main() -> int:
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
+    con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
     lake_attach(con, "ann", ro=False, create=True)      # 写方：建库 + USE ann
     for t, ddl in DDL.items():
         con.execute(f"CREATE TABLE IF NOT EXISTS {t} {ddl}")
