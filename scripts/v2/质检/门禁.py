@@ -2912,6 +2912,19 @@ def _yield_to_writers(wait_s, *, sleep=None, log=None, holders=None) -> 'tuple[f
             return round(time.time() - t0, 1), []
 
 
+def _with_data_yield(data: dict, waited: float, seen: list) -> dict:
+    """把「让路读数」并进 envelope 的 `data` —— **只在真让路过时**加两键（DEF-20261112-10 ④）。
+
+    为什么是 5b（不是无条件加）：门禁 `--json` 有既有消费方（编排器/复盘），
+    **「不传 `--data-wait` ⇒ 输出逐字节不变」**是更硬的契约；没让路时这两键也没有信息量
+    （`0.0`/`[]` 只增噪声）。让路过时消费者能看见「等了多久、最后被谁挡」。
+    """
+    if waited or seen:
+        data["data_waited_s"] = round(float(waited), 1)
+        data["data_seen"] = seen
+    return data
+
+
 def _self_test(verbose: bool = False) -> list:
     """门禁侧判据自证（DEF-20261026-23 ②/①）：rc 四态映射、PARTIAL 不冒充失败、红归因。
 
@@ -3111,6 +3124,15 @@ def _self_test(verbose: bool = False) -> list:
         chk("④p env `ADATA_MECH_PID` = 持锁编排器 ⇒ **不算外部写方**（b4 不被自己爹挡）；"
             "不设 env ⇒ 认成外部写方",
             _s3 and _s3[0]["pid"] == _fake_pid and _s4 == [], (_s3, _s4, _w3, _w4))
+        # ④q（2026-12-02，DEF-20261112-10 ④）：让路读数**只在真让路过时**进 envelope（5b）——
+        #     不传 `--data-wait` 时输出必须逐字节不变；真让路过时要能看见"等了多久、被谁挡"。
+        _d_no = _with_data_yield({"x": 1}, 0.0, [])
+        _d_yes = _with_data_yield({"x": 1}, 2.5, [{"pid": 42, "key": "crypto", "name": "n"}])
+        chk("④q 让路读数 5b：没让路 ⇒ **不加键**（输出逐字节不变）；让路过 ⇒ "
+            "data_waited_s/data_seen 两键齐、原键不动",
+            _d_no == {"x": 1} and _d_yes["data_waited_s"] == 2.5
+            and _d_yes["data_seen"][0]["pid"] == 42 and _d_yes["x"] == 1,
+            (_d_no, _d_yes))
         _lock_release(lock_path=_lp)
     finally:
         import shutil as _sh
@@ -4390,6 +4412,23 @@ def main() -> int:
     _data_waited, _data_seen = (0.0, [])
     if os.environ.get("ADATA_GATE_NO_LOCK") != "1" and getattr(a, "data_wait", 0):
         _data_waited, _data_seen = _yield_to_writers(getattr(a, "data_wait", 0))
+    # 🔴 2026-12-02（DEF-20261112-10 ④）：让路的**结果**必须看得见 —— `_yield_to_writers` 以前
+    #   只在"开始等"时打一行 stderr，等完却没人说（`_data_waited`/`_data_seen` 赋值后**全仓无消费点**）。
+    #   这里补三件：① 人读一行；② 台账事件 `gate.data_yield`；③ 三个能跑到的 envelope 出口加两键。
+    #   ⚠️ 只在**真让路过**时才出声/加键（5b）⇒ 不传 `--data-wait` 时 stdout 与 `--json` 逐字节不变。
+    if _data_waited or _data_seen:
+        _who = "; ".join("PID %s [%s] %s" % (h.get("pid"), h.get("key"), h.get("name"))
+                         for h in _data_seen) or "（已释放）"
+        print(f"⋯ 数据让路完成：等了 {_data_waited:.0f}s / 预算 {getattr(a, 'data_wait', 0)}s"
+              f"｜最后看到的写方：{_who}")
+        try:
+            _LOG.event("gate.data_yield", f"数据让路 {_data_waited:.0f}s", quiet=True,
+                       waited_s=round(_data_waited, 1),
+                       budget_s=getattr(a, "data_wait", 0),
+                       holders=[{k: h.get(k) for k in ("pid", "key", "name", "ts")}
+                                for h in _data_seen])
+        except Exception:                       # noqa: BLE001 —— 台账失败不影响判据
+            pass
     _lock_ok, _holder, _lock_waited = (
         (True, {}, 0.0) if os.environ.get("ADATA_GATE_NO_LOCK") == "1"
         else _lock_acquire_wait(sys.argv[1:], getattr(a, "wait_lock", 0)))
@@ -4424,9 +4463,10 @@ def main() -> int:
             pass
         if a.json:
             _emit_env("全项目门禁", False,
-                       data={"gates": [], "failed": [], "warned": [],
-                             "skipped_marked": [], "lock_holder": _holder,
-                             "lock_waited_s": _lock_waited})
+                      data=_with_data_yield(
+                          {"gates": [], "failed": [], "warned": [],
+                           "skipped_marked": [], "lock_holder": _holder,
+                           "lock_waited_s": _lock_waited}, _data_waited, _data_seen))
         return RC_PARTIAL
     import atexit as _atexit
     _atexit.register(_lock_release)
@@ -4448,9 +4488,11 @@ def main() -> int:
             pass
         if a.json:
             _emit_env("全项目门禁", False,
-                       data={"gates": [], "failed": ["门禁自身完整性"],
-                             "warned": [], "skipped_marked": [],
-                             "integrity": {"fails": _ci_fail, "warns": _ci_warn}})
+                      data=_with_data_yield(
+                          {"gates": [], "failed": ["门禁自身完整性"],
+                           "warned": [], "skipped_marked": [],
+                           "integrity": {"fails": _ci_fail, "warns": _ci_warn}},
+                          _data_waited, _data_seen))
         return 1
     try:
         _LOG.event("gate.integrity", "PASS", rc=0, domains=len(GATES), warns=_ci_warn, quiet=True)
@@ -4754,7 +4796,8 @@ def main() -> int:
         _pdata["summary_path"] = (str(_sp) if _sp else None)
         _pdata["summary_error"] = _serr
         try:
-            _emit_env("全项目门禁", _exit == 0, data=_pdata)
+            _emit_env("全项目门禁", _exit == 0,
+                      data=_with_data_yield(_pdata, _data_waited, _data_seen))
         except OSError as _e:                          # noqa: F841
             _stdout_dead(_e, _sp, _serr)
         return int(_exit)
