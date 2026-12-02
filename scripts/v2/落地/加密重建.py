@@ -265,6 +265,7 @@ A 股 `biz` 46.4 亿行（4.8 倍）却只有 457 个文件 —— 因为它「�
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import os
 import shutil
@@ -710,6 +711,59 @@ def read_json(path: Path) -> dict:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:                                          # noqa: BLE001
         return {}
+
+
+#: faulthandler 写出的文件句柄（必须保活：句柄被回收，崩溃栈就写不进去）
+_CRASH_FILES: list = []
+
+
+def crash_guard(state_path: str) -> tuple[Path, Path, Path]:
+    r"""崩溃可见性（DEF-20261130-07 acceptance ②；2026-12-01 加）。
+
+    为什么要有：2026-11-30 14:24:17 的 `--load --month 2026-11 --redo` 在
+    `kline/1m`（2,180 万行的单条 INSERT，`cmd_load` 内）以 **0xC0000005 访问冲突**崩掉，
+    Python 层的收尾全部没跑 ⇒ 台账只留一条 `run.start`，`state.json` 里**没有"崩在哪个单元"**，
+    只能靠人从会话里回忆。默认 `PYTHONFAULTHANDLER` 未设时连 C++ 栈都拿不到。
+
+    三件事（都只**读/留痕**，不改任何写入语义）：
+    1. `faulthandler.enable(file=…)` ⇒ 栈落 `<state>.crash.log`（不依赖调用方设环境变量）；
+    2. 在飞标记 `<state>.inflight.json`：**进入事务前写**、单元结束删；
+    3. 启动时若发现残留标记 ⇒ 点名"上次崩/中断在哪个单元 + pid + 起于何时"，并指出崩溃栈路径。
+
+    返回 `(inflight, crash_log, ledger)`。退出码口径：数据错仍 `rc=1`；原生崩溃由 OS 给
+    `0xC0000005`（Windows rc=-1073741819），二者在调用方天然可分（崩溃没有 rc 记录，只有残留标记）。
+    """
+    base = Path(state_path)
+    base.parent.mkdir(parents=True, exist_ok=True)
+    inflight = Path(str(base) + ".inflight.json")
+    crash_log = Path(str(base) + ".crash.log")
+    ledger = Path(str(base) + ".units.jsonl")
+    try:
+        fh = open(crash_log, "a", encoding="utf-8", buffering=1)   # noqa: SIM115 —— 句柄要活到进程结束
+        _CRASH_FILES.append(fh)
+        faulthandler.enable(file=fh, all_threads=True)
+    except Exception as exc:                                    # noqa: BLE001
+        hr(f"  ⚠ faulthandler 落盘失败（崩溃栈抓不到）: {type(exc).__name__}: {exc}")
+    if inflight.exists():
+        prev = read_json(inflight)
+        hr(f"  ⚠ 上次运行留下**在飞单元**：{prev.get('label') or prev.get('unit') or '?'}"
+           f"（pid={prev.get('pid')}，起于 {prev.get('ts')}）"
+           f"⇒ 该单元没走完（原生崩溃/被强杀）；崩溃栈见 {crash_log}"
+           f"；本次按进度文件继续（`--redo` 重做该单元）")
+    return inflight, crash_log, ledger
+
+
+def crash_note(ledger: Path, event: str, **fields) -> None:
+    """单元级台账（append + flush + fsync）——崩在事务里时，最后一行就是线索。"""
+    rec = {"ts": datetime.now().isoformat(timespec="seconds"), "pid": os.getpid(), "event": event, **fields}
+    try:
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        with open(ledger, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    except Exception:                                          # noqa: BLE001
+        pass                                                    # 台账写不进去不能挡住装载
 
 
 def mem_pct() -> float:
@@ -1538,6 +1592,11 @@ def cmd_load(con, args, units: list[Unit]) -> int:
     done_units = 0
     peak = 0.0
     t_start = time.time()
+    # 崩溃可见性（DEF-20261130-07 acceptance ②）：faulthandler 落盘 + 在飞标记 + 单元台账。
+    # 不改任何写入语义：只多写 `<--state>.inflight.json` / `.units.jsonl` / `.crash.log` 三个旁证文件。
+    inflight, _crash_log, unit_ledger = crash_guard(args.state)
+    crash_note(unit_ledger, "load.begin", argv=sys.argv[1:], lake_dir=str(args.lake_dir),
+               units=len(units))
     for i, u in enumerate(units, 1):
         prev = state["units"].get(u.key, {})
         if prev.get("status") == "done" and not args.redo:
@@ -1594,6 +1653,12 @@ def cmd_load(con, args, units: list[Unit]) -> int:
             return (_quality_select(spec, files_lst) if spec.name in QUALITY_TABLES
                     else f"SELECT * FROM read_parquet({files_lst})")
         t0 = time.time()
+        # 在飞标记：**进入事务之前**写 ⇒ 原生崩溃时它留在盘上，下一个进程一眼看到崩在哪单元
+        atomic_json(inflight, {"unit": u.key, "label": u.label, "pid": os.getpid(),
+                               "ts": datetime.now().isoformat(timespec="seconds"),
+                               "rows_src": u.rows, "days": len(u.days), "lake_dir": str(args.lake_dir)})
+        crash_note(unit_ledger, "unit.begin", unit=u.key, label=u.label, rows_src=u.rows,
+                   days=len(u.days), chunk_days=int(getattr(args, "chunk_days", 0) or 0))
         try:
             con.execute("BEGIN TRANSACTION")
             con.execute(f"DELETE FROM {V2_ALIAS}.{spec.name} WHERE {where}", params)
@@ -1642,6 +1707,12 @@ def cmd_load(con, args, units: list[Unit]) -> int:
                                      "error": f"{type(_orig).__name__}: {_orig}"[:400],
                                      "failed_at": datetime.now().isoformat(timespec="seconds")}
             atomic_json(Path(args.state), state)
+            crash_note(unit_ledger, "unit.error", unit=u.key, label=u.label,
+                       error=f"{type(_orig).__name__}: {_orig}"[:400])
+            try:
+                inflight.unlink(missing_ok=True)
+            except Exception:                                   # noqa: BLE001
+                pass
             rc = 1
             continue
 
@@ -1666,6 +1737,12 @@ def cmd_load(con, args, units: list[Unit]) -> int:
         state["units"][u.key] = entry
         state["updated_at"] = entry["finished_at"]
         atomic_json(Path(args.state), state)
+        crash_note(unit_ledger, "unit.done", unit=u.key, label=u.label, rows=got,
+                   expect=u.rows, ok=bool(ok), secs=round(secs, 2))
+        try:
+            inflight.unlink(missing_ok=True)
+        except Exception:                                       # noqa: BLE001
+            pass
         tot_rows += got
         done_units += 1
         hr(f"  [{i}/{len(units)}] {'✓' if ok else '✗'} {u.label:28s} "
@@ -1684,6 +1761,13 @@ def cmd_load(con, args, units: list[Unit]) -> int:
 
     hr(f"  小计：{done_units} 个单元 / {fmt_n(tot_rows)} 行 / 峰值内存 {peak:.0f}% / "
        f"墙钟 {fmt_secs(time.time() - t_start)}")
+    # 走完全部单元才清在飞标记；否则它留着就是"上次崩在这里"的证据
+    try:
+        inflight.unlink(missing_ok=True)
+    except Exception:                                           # noqa: BLE001
+        pass
+    crash_note(unit_ledger, "load.end", rc=rc, done=done_units, rows=tot_rows,
+               peak_mem=round(peak, 1), secs=round(time.time() - t_start, 1))
     return rc
 
 
@@ -3755,36 +3839,6 @@ def cmd_build_universe(con, args) -> int:
 #:     → 之后 4h 一跳。⇒ 2h 那一行是"1h 切回 4h"的过渡点，不是把相邻两行误连。
 #:   ⇒ 把 1h/2h 列为**合法取值**；年化按 `24/period_h × 365` 才对（对 1h 符号套 8h 年化会少 8 倍）。
 FUNDING_PERIODS = (1, 2, 4, 8, 12, 24)
-
-
-def funding_row_verdict(rate, mark) -> tuple[bool, str | None]:
-    r"""**与回测引擎同一判定**（`apps/strategy_rs/src/engine_crypto.rs::load_funding`）。
-
-    🔴 **语义（Lead 2026-10-29 复核后定稿，别写错）**：
-    `is_valid=false` 的含义是「**这一行喂给引擎会让整轮回测被拒**」，
-    **不是**「成本会按 0 算」。引擎 `load_funding` 是**整表 fail-closed**：一行非法 ⇒ 整轮 `Err`，
-    没有 per-row 丢行、也没有"丢行后按 0 计费"的代码路径（`apply_funding` 只有
-    `size×mark×rate×dir×settlements`，无二次把关）。
-    ⇒ 本表的用途 = **喂引擎之前先筛掉并计数/点名**，而不是"让引擎自己扛"。
-
-    引擎原文（3 条，缺一不可）：
-    ```rust
-    if !rate.is_finite() || !mark.is_finite() || mark <= 0.0 { return Err("rejected: --funding 含非法值…") }
-    ```
-    引擎读列用 `r.get::<_, f64>()`（**非 Option**）⇒ **NULL 在读取处就 Err**，故 NULL 与 NaN/Inf 同属"引擎读不进来"。
-    ⚠️ `period_unknown` **不进 is_valid**：引擎按表里 `funding_time` 逐笔结，**不关心周期**；
-    把周期未知的行判无效会让业务层否掉引擎能用的行 —— 那才是分裂。周期未知只在 `period_h` 留 NULL，
-    由 `--audit` 单独报条数。这条是规格 §7 必须回答的问题之一。
-    """
-    import math
-    if rate is None or not math.isfinite(float(rate)):
-        return False, "rate_null"
-    if mark is None:
-        return False, "mark_price_null"
-    m = float(mark)
-    if not math.isfinite(m) or m <= 0.0:
-        return False, "mark_price_nonpositive"
-    return True, None
 
 
 def _funding_sql(src_qual: str, t_from: str, t_to: str) -> tuple[str, list]:
@@ -6103,4 +6157,8 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # 🔴 2026-12-02（30-07 验收②）：**不许用 `raise SystemExit(main())`** ——
+    #   `日志.py::_patch_sys_exit()` 只包 `sys.exit(...)`，绕过它就等于不写 `run.finish`
+    #   ⇒ 正常跑完也记 `run.abort / rc 未知`，把真崩溃淹没在噪声里（实测三次干净退出全记 abort）。
+    #   走 `sys.exit` ⇒ 补丁先落 `run.finish rc=<main 返回>`，再真退出；main 抛异常时仍由 atexit 记 abort。
+    sys.exit(main())
