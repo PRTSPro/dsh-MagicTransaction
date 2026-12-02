@@ -4605,6 +4605,169 @@ def gate_progress(since_ts: float, log_root: Path | None = None) -> dict:
             "log_root": str(root), "since": cut.isoformat(timespec="seconds")}
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 日中缝（原始层有分片 / 事实层 0 单元）—— b3 拒绝产出时的逐日点名
+#   2026-12-02（DEF-20261201-10）：b1 只做当日 ⇒ 某天事实层没做成，之后没有任何一步会碰它；
+#   b3 只会报「缺 _meta N 个 + 前 5 个路径」，说不出"补哪一天、用哪条命令"。
+#   实测事故：11-29 孤悬 ⇒ day_source 整表拒产 ⇒ 业务层连冻两晚（C12a 那一格也看不见）。
+#   本块只**增强可执行性**（挂在 b3 输出末尾 ⇒ 进台账 tail），rc / verdict / 判据一个字不动。
+#   ⚠️ 为什么不做 b1 自动补（更根因的那条）：一天 12 单元 ≈ 23 分钟，cryptobatch 步超时表
+#     只剩 ~100s 余量（见该表头「未经 Lead 批准不许再加步或加超时」），且本单 acceptance ③
+#     要求"有 1 天缝 / 没有缝"两种情形的墙钟差 ≤5 分钟 ⇒ 走 acceptance 的另一半：
+#     **b3 点名 + 可执行清单**（自动补另单再议）。
+# ══════════════════════════════════════════════════════════════════════════════
+SEAM_WINDOW_DAYS = 7
+#: 原始层目录**最近 45 分钟还在写** ⇒ 视为 b0 当轮仍在取数、该日未收线（不许当缝给补链建议）。
+SEAM_LIVE_GUARD_S = 45 * 60
+SEAM_JSON_NAME = "加密_日中缝.json"
+_SEAM_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _fact_meta_days(fact_crypto: Path) -> set:
+    """事实层**有 _meta** 的日集合（按 `<day>_meta.json` 文件名；一次有界遍历，约 2.3 万份）。"""
+    out: set = set()
+    for f in fact_crypto.rglob("*_meta.json"):
+        d = f.name[:-len("_meta.json")]
+        if _SEAM_DATE_RE.match(d):
+            out.add(d)
+    return out
+
+
+def crypto_seam_days(*, window: int = SEAM_WINDOW_DAYS, today: str | None = None,
+                     raw_root: Path | None = None,
+                     fact_root: Path | None = None) -> list[dict]:
+    """→ `[{"day", "raw_files"}, …]`（最老优先）：最近 `window` 天里**已收线**且
+    「原始层有 `.gz` 分片 ∧ 事实层一个 `_meta` 都没有」的日子。
+
+    口径：`today` 缺省 = **UTC 今天**（与归档源/事实层日界一致）；`day < today` 才算已收线。
+    另外：原始层目录 **45 分钟内还在写**（b0 当轮仍在取数）⇒ 也不算已收线 —— 否则会把
+    "还没取完的今天"当成缝，给出错误的 `--from-raw` 建议（2026-12-02 实测：12-01 只有 939 份
+    分片、mtime 新鲜，正是当轮 b0 写到一半）。
+    只读目录列举 + 文件名判定；**不读 parquet、不写任何东西**。
+    根目录不存在 ⇒ 抛 `RuntimeError`（"判不了"不许写成"没有缝"，调用方会把它显示成扫描失败）。
+    """
+    raw_c = Path(raw_root if raw_root is not None else RAW_ROOT) / "crypto"
+    fact_c = Path(fact_root if fact_root is not None else FACT_ROOT) / "crypto"
+    if not raw_c.is_dir():
+        raise RuntimeError(f"原始层根不存在：{raw_c}")
+    if not fact_c.is_dir():
+        raise RuntimeError(f"事实层根不存在：{fact_c}")
+    if today:
+        s = str(today)
+        t = (datetime.strptime(s, "%Y%m%d").date() if len(s) == 8 and s.isdigit()
+             else datetime.fromisoformat(s[:10]).date())
+    else:
+        t = datetime.now(timezone.utc).date()
+    have_meta = _fact_meta_days(fact_c)
+    out: list[dict] = []
+    for i in range(1, max(1, int(window)) + 1):
+        day = (t - timedelta(days=i)).isoformat()
+        if day in have_meta:
+            continue
+        d = raw_c / day
+        if not d.is_dir():
+            continue
+        n = 0
+        newest = 0.0
+        for f in d.glob("*.gz"):
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            n += 1
+            if st.st_mtime > newest:
+                newest = st.st_mtime
+        if n <= 0:
+            continue
+        if newest and (time.time() - newest) < SEAM_LIVE_GUARD_S:
+            continue          # 当轮 b0 还在写这一天 ⇒ 未收线，不许当成缝给补链建议
+        out.append({"day": day, "raw_files": n})
+    return out
+
+
+def _seam_commands(day: str) -> list[str]:
+    """该日的补链命令（逐字照在产 argv；可复制执行）。"""
+    py = str(PY)
+    fe = str(ROOT / "scripts" / "v2" / "落地" / "加密事实层.py")
+    rb = str(ROOT / "scripts" / "v2" / "落地" / "加密重建.py")
+    return [f'"{py}" "{fe}" --from-raw --date {day}',
+            f'"{py}" "{fe}" --emit-day-source',
+            f'"{py}" "{rb}" --load-day {day}']
+
+
+def b3_seam_block(*, window: int = SEAM_WINDOW_DAYS, days: list | None = None,
+                  today: str | None = None, raw_root: Path | None = None,
+                  fact_root: Path | None = None, state: Path | None = None,
+                  max_show: int = 2) -> str:
+    """→ 追加到 b3 输出的人读块（逐日点名 + 可复制命令 + 机器清单路径）。
+
+    `days` 只给自检注入；产线缺省现场扫描。只写 `_state` 一份 additive JSON（清单），
+    **不改 rc、不改 verdict、不碰任何数据的写口**。
+    """
+    err = ""
+    seams = days
+    if seams is None:
+        try:
+            seams = crypto_seam_days(window=window, today=today,
+                                     raw_root=raw_root, fact_root=fact_root)
+        except Exception as e:                                     # noqa: BLE001
+            seams, err = [], f"{type(e).__name__}: {e}"
+    if err:
+        return (f"[日中缝] 扫描失败（{err}）⇒ 判不了有没有整日缝；请人工核 "
+                f"RAW_ROOT / FACT_ROOT（本条不改判定）")
+    seams = sorted(seams or [], key=lambda x: str(x.get("day")))
+    if not seams:
+        return (f"[日中缝] 最近 {int(window)} 天未发现「原始层有分片、事实层 0 单元」的整日 —— "
+                f"缺 _meta 不是整日缝；按上面的单元清单逐条核（部分数据集/分片缺失，见 C12a/C16）")
+    p = (Path(state) if state is not None else STATE) / SEAM_JSON_NAME
+    doc = {"schema": 1,
+           "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+           "window_days": int(window),
+           "days": [{**s, "commands": _seam_commands(str(s["day"]))} for s in seams]}
+    try:
+        _atomic_write_json(p, doc)
+        jp = str(p)
+    except Exception:                                              # noqa: BLE001
+        jp = "（清单落盘失败）"
+    lines = [f"[日中缝] 最近 {int(window)} 天：原始层有分片、事实层 0 单元的已收线日 "
+             f"{len(seams)} 天 —— b3 拒绝产出的根因在此（逐日补，补完再跑 b3）："]
+    for s in seams[:max(1, int(max_show))]:
+        d = str(s["day"])
+        lines.append(f'  · {d}（raw {int(s.get("raw_files") or 0):,} 份）：{_seam_commands(d)[0]}')
+    if len(seams) > max_show:
+        lines.append(f"  · …另有 {len(seams) - max_show} 天；完整命令清单 → {jp}")
+    else:
+        lines.append(f"  完整命令清单（含 --emit-day-source / --load-day）→ {jp}")
+    return "\n".join(lines)
+
+
+def append_b3_seam_block(out: str, block: str | None = None) -> str:
+    """把日中缝块挂在 b3 输出末尾（幂等）。`block` 只给自检注入；产线缺省现场扫描。"""
+    o = str(out or "")
+    if block is None:
+        try:
+            block = b3_seam_block()
+        except Exception as e:                                     # noqa: BLE001
+            block = f"[日中缝] 生成清单失败（{type(e).__name__}: {e}）；本条不改判定"
+    if not block:
+        return o
+    first = block.splitlines()[0]
+    if first and first in o:
+        return o
+    return (o.rstrip("\n") + "\n" + block + "\n") if o.strip() else (block + "\n")
+
+
+def maybe_append_b3_seam(out: str, rc, block: str | None = None) -> str:
+    """b3 的「缺 _meta」fail-closed ⇒ 追加日中缝块；其余一律原样返回（可单测）。
+
+    触发面刻意收窄：`rc` 非 0 **且** 输出含 `缺 _meta`（b3 的 fail-closed 原话）。
+    `block` 只给自检注入；产线缺省现场扫描。
+    """
+    if rc not in (0, None) and "缺 _meta" in str(out or ""):
+        return append_b3_seam_block(out, block=block)
+    return str(out or "")
+
+
 def run_step(st: tuple, env: dict):
     sid, name, argv, deps, crit, tmo = st
     # `{day}` = **执行时**才解析的事实层最新交易日（不是构建计划时）。
@@ -4619,6 +4782,10 @@ def run_step(st: tuple, env: dict):
     rc, out = _run_capture_with_heartbeat(argv, sid=sid, tmo=tmo, env=env,
                                           raw_day=_b0_day_of(sid, argv))
     el = time.time() - t0
+    # 🔴 2026-12-02（DEF-20261201-10）：b3 因「缺 _meta」fail-closed 时，把「原始层有分片、
+    #    事实层 0 单元」的整日缝逐日点名 + 可执行补链命令挂到输出末尾 ⇒ 台账 tail 直接可照抄。
+    #    只加可执行性，**不动 rc / verdict / pending / step_domains 的任何判定**。
+    out = maybe_append_b3_seam(out, rc)
     tail = step_tail(out)
     return rc, round(el, 1), tail, out
 
@@ -8045,6 +8212,73 @@ def _selftest() -> int:
             _va[0] == "FAIL" and _vb[0] == "PASS", (_va[0], _vb[0]))
     finally:
         shutil.rmtree(_croot, ignore_errors=True)
+
+    # b3缝 🔴 2026-12-02（DEF-20261201-10）：b3 失败时逐日点名「raw 有分片 / fact 无单元」的整日缝。
+    #   现场：11-29 孤悬 ⇒ day_source 整表拒产 ⇒ 业务层连冻两晚；b3 只说"缺 _meta 12 个"。
+    _stm = Path(tempfile.mkdtemp(prefix="mech_seam17_"))
+    try:
+        _sr, _sf = _stm / "raw", _stm / "fact"
+        (_sr / "crypto" / "2026-11-29").mkdir(parents=True)
+        (_sr / "crypto" / "2026-11-29" / "AAAUSDT.klines.1h.gz").write_bytes(b"x")
+        (_sr / "crypto" / "2026-12-02").mkdir(parents=True)      # 今天：未收线，不算
+        (_sr / "crypto" / "2026-12-02" / "AAAUSDT.klines.1h.gz").write_bytes(b"x")
+        (_sr / "crypto" / "2026-11-28").mkdir(parents=True)      # 空目录：没有分片
+        (_sr / "crypto" / "2026-11-27").mkdir(parents=True)      # mtime 新鲜 ⇒ b0 还在写，不算
+        (_sr / "crypto" / "2026-11-27" / "AAAUSDT.klines.1h.gz").write_bytes(b"x")
+        _fm = _sf / "crypto" / "kline" / "1h" / "2026-11"
+        _fm.mkdir(parents=True)
+        (_fm / "2026-11-30_meta.json").write_text("{}", encoding="utf-8")
+        (_sr / "crypto" / "2026-11-30").mkdir(parents=True)
+        (_sr / "crypto" / "2026-11-30" / "AAAUSDT.klines.1h.gz").write_bytes(b"x")
+        _oldt = time.time() - 3 * 86400
+        for _d0 in ("2026-11-29", "2026-11-30", "2026-12-02"):
+            for _f0 in (_sr / "crypto" / _d0).glob("*.gz"):
+                os.utime(_f0, (_oldt, _oldt))
+        _sd = crypto_seam_days(window=7, today="2026-12-02", raw_root=_sr, fact_root=_sf)
+        chk("b3缝-① 只点名「raw 有分片 ∧ fact 无 _meta」的整日（11-29）；有 _meta 的 11-30、"
+            "空目录 11-28、未收线的 12-02、**还在写的 11-27** 都不算",
+            _sd == [{"day": "2026-11-29", "raw_files": 1}], _sd)
+        _sb = b3_seam_block(days=_sd, window=7, state=_stm)
+        chk("b3缝-② 块里逐日点名 + 可复制 `--from-raw --date 11-29` + 机器清单落盘",
+            "2026-11-29" in _sb and "--from-raw --date 2026-11-29" in _sb
+            and (_stm / SEAM_JSON_NAME).is_file(), _sb)
+        _sjson = json.loads((_stm / SEAM_JSON_NAME).read_text(encoding="utf-8"))
+        chk("b3缝-③ 机器清单含 3 条补链命令（from-raw / emit-day-source / load-day）",
+            _sjson["days"][0]["day"] == "2026-11-29"
+            and len(_sjson["days"][0]["commands"]) == 3, _sjson)
+        _fake_out = ("有 12 个单元缺 _meta（['funding/-/2026-11-29', 'kline/1h/2026-11-29']）"
+                     "⇒ 拒绝产出 day_source")
+        _aug = append_b3_seam_block(_fake_out, block=_sb)
+        _aug_tail = step_tail(_aug)
+        chk("b3缝-④ 追加后：原「缺 _meta」错误行与点名行**同时在 tail 里**（台账可照抄）",
+            any("缺 _meta" in x for x in _aug_tail)
+            and any("2026-11-29" in x and "--from-raw" in x for x in _aug_tail), _aug_tail)
+        chk("b3缝-⑤ 追加块不改判定：step_domains 三族仍空、classify_pending=False",
+            step_domains(_aug) == {"failed": [], "unfinished": [], "archive_pending": []}
+            and classify_pending(_aug, 1) is False, step_domains(_aug))
+        chk("b3缝-⑥ 没有整日缝时明说「未发现」+ 指向单元级核查（不编造日子）",
+            "未发现" in b3_seam_block(days=[], window=7, state=_stm), "")
+        _bad = b3_seam_block(raw_root=_stm / "不存在", fact_root=_sf, state=_stm)
+        chk("b3缝-⑦ 根目录读不到 ⇒ 明说扫描失败（不许把“判不了”写成“没有缝”）",
+            "扫描失败" in _bad, _bad)
+        _dup = append_b3_seam_block(_aug, block=_sb)
+        chk("b3缝-⑧ 幂等：同一块追加两次不重复", _dup.count("[日中缝]") == 1, _dup.count("[日中缝]"))
+        chk("b3缝-⑨ rc=1 且含「缺 _meta」⇒ 接线函数真的追加（block 注入）",
+            "日中缝" in maybe_append_b3_seam(_fake_out, 1, block=_sb), "")
+        chk("b3缝-⑩ rc=0 ⇒ 即使输出里有「缺 _meta」也不追加（PASS 方向不受影响）",
+            maybe_append_b3_seam(_fake_out, 0, block=_sb) == _fake_out, "")
+        chk("b3缝-⑪ rc≠0 但输出不含「缺 _meta」⇒ 不动（别的失败形态不许被点名块污染）",
+            maybe_append_b3_seam("别的真失败 ✗", 1, block=_sb) == "别的真失败 ✗", "")
+        chk("b3缝-⑫ 接线：run_step 真的调用 maybe_append_b3_seam（判据写在函数里不算接线）",
+            "maybe_append_b3_seam(" in inspect.getsource(run_step), "")
+        _f29 = _sr / "crypto" / "2026-11-29" / "AAAUSDT.klines.1h.gz"
+        os.utime(_f29, None)                                     # 变成"45 分钟内还在写"
+        _sd2 = crypto_seam_days(window=7, today="2026-12-02", raw_root=_sr, fact_root=_sf)
+        chk("b3缝-⑬ 同一目录 mtime 变新鲜（45 分钟内）⇒ 立刻不算缝"
+            "（防把当轮 b0 还没写完的日当成缝、给出错误补链命令）",
+            _sd2 == [], _sd2)
+    finally:
+        shutil.rmtree(_stm, ignore_errors=True)
 
     print("  ==> 自检 " + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
