@@ -37,8 +37,14 @@
 >      ⚠️ **只管在册单**：`closed`/`accepted` 的正文属"证据只增不改"，批量改写 200+ 张已关单的
 >      正文既违反纪律、又没有回滚通道（`工作区` 整目录不入 git）⇒ 历史存量由 `sync` 显式处置，
 >      不许拿本判据当"必须全库重写"的理由。
+>   D9 关单落盘（**2026-12-02 立，DEF-20261202-02**）—— 近 7 天 `closed` 的单，正文点名到的
+>      **仓内文件**不许还以 `M`/`??` 留在工作区（一天内撞见 3 例"单已关、实现没落盘"，
+>      一次误清工作区就丢掉已关单的实现）。**只读判据、不做 close 硬阻断**（硬阻断会催生 `--force`）。
+>      路径只取正文**反引号片段**里的仓内真实文件（顶层目录白名单；`工作区\\`/`报告\\`/`_state\\` 不扫），
+>      与**一次** `git status --porcelain -z` 的全集求交集；不是漏的在 `_state\\质检\\关单落盘豁免.json`
+>      写「单号|路径 → 理由」（理由为空不算豁免）。历史单不回溯（只看近 7 天，避免一次红灯刷屏）。
 >
-> 用法：%PY% scripts\\v2\\质检\\缺陷单体检.py [--json] [--self-test] [--stale-days N] [--accept ID ... --by <签字人> --why <理由>]
+> 用法：%PY% scripts\\v2\\质检\\缺陷单体检.py [--json] [--self-test] [--stale-days N] [--landed-days N] [--accept ID ... --by <签字人> --why <理由>]
 >   ⚠️ `--accept` 必须带 `--by/--why`（2026-10-24 起）：签字流水落 `_state\\质检\\缺陷单签字.jsonl`，只增不改。
 >   ⚠️ 排期写法：在 `缺陷单.md` 的 frontmatter 里加一行 `review_by: 2026-11-10`（ASCII 键，值 `YYYY-MM-DD`）。
 > 退出码：0 PASS / 1 FAIL（--self-test 时 0 = 全部用例通过）/ 2 用法错误
@@ -47,8 +53,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from datetime import date, datetime
@@ -333,6 +341,174 @@ def check_status_line(tickets: list[dict]) -> tuple[list[str], int]:
     return fails, checked
 
 
+# ── D9（2026-12-02，DEF-20261202-02）：**关单落盘** ──────────────────────────────────────
+# 病灶：一天内撞见 3 例「单已 closed、实现只留在工作区」（12-01-06 / 11-10-80 / 11-30-09），
+#   全靠偶然 `git status` 才发现；一次误清工作区就把已关单的实现丢掉，而单已 closed 没人再查。
+#   第 4 例就是 10-37 自己的 `门禁.py`/`公告质检.py`（+391/−12 压着三张已关单的实现）。
+# 口径（**只读判据**，老板 2026-12-02 批 A 方案；不做 close 硬阻断 —— 硬阻断会催生 `--force`）：
+#   · 只看近 `LANDED_DAYS` 天 closed 的单（历史单不回溯，避免一次红灯刷屏）；
+#   · 路径只从正文**反引号片段**取，且必须：仓内 + 顶层目录白名单 + **现在真的存在**（解析不到不猜）；
+#   · 与**一次** `git status --porcelain -z` 的全集求交集（不逐单慢扫）；
+#   · `工作区\` / `报告\` / `_state\` 等证据面天然不扫（它们不入 git）；
+#   · 不是漏的（正文只是引用背景文件）登记 `_state\质检\关单落盘豁免.json`「单号|路径 → 理由」。
+LANDED_DAYS = 7
+#: 只认这些顶层目录下的仓内路径（实现面 + 文档面）。
+LANDED_TOPS = ("scripts", "apps", "crates", "tests", "docs", ".agents", ".dsh")
+LANDED_EXEMPT = BASELINE.parent / "关单落盘豁免.json"
+#: **存量登记（棘轮：只许减）**。首次实测（2026-12-02）真库一次 51 单/66 条命中，而主仓当时有
+#: 113 个脏文件 —— 绝大多数是各车道**正在改**的在飞文件，不是"丢了"。直接判红会让缺陷单域长期
+#: 红灯、判据失去信噪比 ⇒ 存量登记（与 D3/分层体检 C 同一语义），**新增的一条都不许登记**。
+LANDED_BASELINE = BASELINE.parent / "关单落盘基线.json"
+_PATH_SPAN_RE = re.compile(r"`([^`\n]{3,200})`")
+_LINE_REF_RE = re.compile(r":\d+(?:-\d+)?$")
+
+
+def _landed_candidates(text: str, root: Path) -> list[str]:
+    """正文 → 「能确定的仓内文件」列表（仓相对、正斜杠）。解析不到的一律不猜。"""
+    out: list[str] = []
+    for raw in _PATH_SPAN_RE.findall(text):
+        s = raw.strip().strip("「」\"'")
+        s = _LINE_REF_RE.sub("", s)                     # `门禁.py:123-130` ⇒ 门禁.py
+        s = s.replace("\\", "/").lstrip("./")
+        if not s or ":" in s or "*" in s or "?" in s or " " in s:
+            continue                                    # 绝对盘符 / glob / 带说明的片段
+        if "/" not in s or s.split("/", 1)[0] not in LANDED_TOPS:
+            continue                                    # 证据面/工作区/裸文件名
+        if not (root / s).is_file():
+            continue                                    # 不存在 ⇒ 不猜（可能只是"计划中的文件名"）
+        if s not in out:
+            out.append(s)
+    return out
+
+
+def git_dirty(root: Path) -> dict[str, str]:
+    """**一次** `git status --porcelain -z` 取脏文件全集 ⇒ {仓相对路径(正斜杠): XY}。
+
+    用 `-z` 绕开 Windows 的路径引号/转义（中文路径不加引号）；`R/C` 记录后面还跟着原路径那一条，
+    要跳过。取不到 git 时返回 `{}` —— fail-soft：这条判据不许把门禁变成 rc=3。
+    """
+    try:
+        p = subprocess.run(["git", "status", "--porcelain", "-z"], cwd=str(root),
+                           capture_output=True, check=False)
+    except Exception:                                   # noqa: BLE001
+        return {}
+    items = p.stdout.split(b"\0")
+    dirty: dict[str, str] = {}
+    i = 0
+    while i < len(items):
+        rec = items[i]
+        i += 1
+        if len(rec) < 4:
+            continue
+        xy = rec[:2].decode("ascii", "replace")
+        path = rec[3:].decode("utf-8", "replace")
+        if xy[:1] in ("R", "C"):                        # 重命名/复制：下一条是原路径
+            i += 1
+        dirty[path.replace("\\", "/")] = xy
+    return dirty
+
+
+def load_landed_exempt(path: Path = LANDED_EXEMPT) -> dict[str, str]:
+    """豁免登记：`{"DEF-...|<仓内路径>": "为什么不是漏"}`（也认裸路径 = 对所有单豁免）。
+
+    **理由为空的条目一律不算豁免** —— 否则这个文件就成了"点一下全绿"的后门。
+    """
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:                                   # noqa: BLE001 —— 没登记文件不算错
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v).strip() for k, v in raw.items() if str(v).strip()}
+
+
+def load_landed_baseline(path: Path = LANDED_BASELINE) -> dict[str, dict]:
+    """存量登记（棘轮）`{"TID|路径": {...}}`；没有登记文件 ⇒ `{}`（= 严格模式，凡命中都判红）。
+
+    🔴 为什么需要它（2026-12-02 首次实测）：真库一次扫出 **51 张单 / 66 条**命中，而主仓当时有
+    **113 个脏文件** —— 绝大多数是各车道**正在改**的在飞文件，不是"丢了"。直接判红会让缺陷单域
+    长期红灯、判据失去信噪比。本仓对同类问题的既有做法 = **存量登记、只减不增**（与 D3 /
+    分层体检 C 同一语义）：存量进 WARN 且明细可见，**新增的一条都不许登记**。
+    """
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:                                   # noqa: BLE001 —— 没有登记文件 = 严格模式
+        return {}
+    ents = raw.get("entries") if isinstance(raw, dict) else None
+    return {str(k): (v if isinstance(v, dict) else {}) for k, v in (ents or {}).items()}
+
+
+def check_landed(tickets: list[dict], dirty: dict[str, str], root: Path,
+                 today: date, days: int = LANDED_DAYS,
+                 exempt: dict[str, str] | None = None,
+                 known: dict[str, dict] | None = None) -> tuple[list[str], int, list[str], list[str]]:
+    """D9 判定：近 N 天 closed 单点到的实现文件仍 `M`/`??` ⇒ 点红或记为存量。
+
+    返回 `(fails, 新命中单据数, 已豁免明细, 存量命中 keys)`：
+      · 登记豁免（带理由）⇒ 进 `exempted`（WARN 可见）；
+      · 在存量基线里 ⇒ 进 `known`（WARN 汇总可见，不判红；**只许减**）；
+      · 其余 ⇒ `FAIL`（新漏）。
+    纯函数（`dirty` 由调用方一次取好）⇒ 自检可喂合成数据。
+    """
+    ex, kn = exempt or {}, known or {}
+    fails: list[str] = []
+    hits: set[str] = set()
+    exempted: list[str] = []
+    known_hits: list[str] = []
+    for tid, closed, rel, st in _landed_hits(tickets, dirty, root, today, days):
+        key = f"{tid}|{rel}"
+        why = str(ex.get(key) or ex.get(rel) or "").strip()
+        if why:
+            exempted.append(f"D9 已豁免 {tid} → {rel}（{why}）")
+            continue
+        if key in kn:
+            known_hits.append(key)
+            continue
+        hits.add(tid)
+        fails.append(f"D9 已关单未落盘：{tid}（closed {closed}）点到的 {rel} 仍是 {st.strip()}"
+                     f" —— 关单前必须 commit；若不属于本单，在 {LANDED_EXEMPT.name} 登记理由")
+    return fails, len(hits), exempted, known_hits
+
+
+def _landed_hits(tickets: list[dict], dirty: dict[str, str], root: Path,
+                 today: date, days: int) -> list[tuple[str, str, str, str]]:
+    """命中明细 `[(单号, closed, 仓内路径, XY)]` —— 判定与基线重铸共用同一份口径。"""
+    out: list[tuple[str, str, str, str]] = []
+    for t in tickets:
+        front = t.get("front") or {}
+        if front.get("status") != "closed":
+            continue
+        closed = str(front.get("closed") or "").strip()
+        try:
+            d = date.fromisoformat(closed)
+        except ValueError:
+            continue
+        age = (today - d).days
+        if age < 0 or age > days:
+            continue
+        tid = str(front.get("id") or t.get("dir") or "?")
+        for rel in _landed_candidates(str(t.get("text") or ""), root):
+            st = dirty.get(rel)
+            if st:
+                out.append((tid, closed, rel, st))
+    return out
+
+
+def recast_landed_baseline(repo: Path, tickets: list[dict], dirty: dict[str, str],
+                           today: date, days: int, why: str,
+                           path: Path = LANDED_BASELINE) -> tuple[Path, int]:
+    """把**当前全部命中**写成存量基线（首次实测 / 收紧用）。`why` 必填并落盘，事后可审。"""
+    rows = _landed_hits(tickets, dirty, repo, today, days)
+    rec = {"schema": 1, "created": today.isoformat(), "why": why,
+           "entries": {f"{tid}|{rel}": {"status": st.strip(), "closed": closed}
+                       for tid, closed, rel, st in rows}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / (path.name + ".tmp")
+    tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+    return path, len(rows)
+
+
 def self_test() -> int:
     """夹具自检：正例必过、负例必红（含"验收判据被改"/"证据被改"这两条要紧的）。"""
     tmp = Path(tempfile.mkdtemp(prefix="defect_check_"))
@@ -480,6 +656,79 @@ def self_test() -> int:
         f16, n16 = check_status_line(t16)
         cases.append(("正例 D8：不在册（closed）⇒ 不查（正文写 open 也不算红，存量交给 sync）",
                       not f16 and n16 == 0, f"n={n16} {f16[:1]}"))
+        # ── D9（DEF-20261202-02）：关单落盘 —— closed 单点到的实现文件不许还 dirty ──────────
+        _real = "scripts/v2/质检/缺陷单体检.py"          # 真实存在的仓内文件（拿它当夹具）
+        _t9 = [{"dir": "20261202-09", "front": {"id": "DEF-20261202-09", "status": "closed",
+                                                "closed": "2026-12-02"},
+                "text": f"改了 `{_real}` 与 `{_real}:120-140`（同一文件写两次只算一条）"}]
+        _d0, _h0, _, _ = check_landed(_t9, {}, ROOT, date(2026, 12, 2))
+        cases.append(("D9 正例：closed 单点到的文件已入库（dirty 空）⇒ 不报",
+                      _d0 == [] and _h0 == 0, str(_d0[:1])))
+        _d1, _h1, _, _ = check_landed(_t9, {_real: " M"}, ROOT, date(2026, 12, 2))
+        cases.append(("D9 负例：closed 单的文件仍 dirty ⇒ 必红，点名 单号+文件+状态（同一文件不重复计数）",
+                      len(_d1) == 1 and "DEF-20261202-09" in _d1[0] and _real in _d1[0]
+                      and "M" in _d1[0] and _h1 == 1, str(_d1[:1])))
+        _d2, _, _e2, _ = check_landed(_t9, {_real: " M"}, ROOT, date(2026, 12, 2),
+                                   exempt={f"DEF-20261202-09|{_real}": "正文只是引用背景文件"})
+        cases.append(("D9 正例：登记豁免（带理由）⇒ 不红，且豁免明细可见（进 WARN 不静默）",
+                      _d2 == [] and len(_e2) == 1, f"{_d2[:1]} {_e2[:1]}"))
+        _d2b, _, _, _ = check_landed(_t9, {_real: " M"}, ROOT, date(2026, 12, 2),
+                                  exempt={f"DEF-20261202-09|{_real}": "   "})
+        cases.append(("D9 负例：豁免**理由为空** ⇒ 不算豁免（不许靠空串开后门）", len(_d2b) == 1,
+                      str(_d2b[:1])))
+        # 棘轮（2026-12-02 首次实测 51 单/66 条存量、主仓 113 个脏文件 ⇒ 存量登记、新增判红）
+        _d2c, _h2c, _, _k2c = check_landed(_t9, {_real: " M"}, ROOT, date(2026, 12, 2),
+                                           known={f"DEF-20261202-09|{_real}": {"status": " M"}})
+        cases.append(("D9 棘轮正例：存量基线里的命中 ⇒ 不判红，但进 known（可见、只许减）",
+                      _d2c == [] and _h2c == 0 and _k2c == [f"DEF-20261202-09|{_real}"],
+                      f"{_d2c[:1]} {_k2c[:1]}"))
+        _d2d, _, _, _k2d = check_landed(_t9, {_real: " M"}, ROOT, date(2026, 12, 2),
+                                        known={"DEF-20261202-08|别的.py": {}})
+        cases.append(("D9 棘轮负例：**没登记**的新命中 ⇒ 必红（棘轮只挡存量、不挡新增）",
+                      len(_d2d) == 1 and _k2d == [], str(_d2d[:1])))
+        _t_open = [{"dir": "20261202-09", "front": {"id": "DEF-20261202-09", "status": "open",
+                                                    "closed": ""}, "text": f"`{_real}`"}]
+        _d3, _, _, _ = check_landed(_t_open, {_real: "??"}, ROOT, date(2026, 12, 2))
+        cases.append(("D9 负例：open/fixing 单不判（只判 closed）", _d3 == [], str(_d3[:1])))
+        _t_old = [{"dir": "20261101-01", "front": {"id": "DEF-20261101-01", "status": "closed",
+                                                   "closed": "2026-11-01"}, "text": f"`{_real}`"}]
+        _d4, _, _, _ = check_landed(_t_old, {_real: " M"}, ROOT, date(2026, 12, 2))
+        cases.append(("D9 负例：超过 7 天的 closed 单不回溯（否则一次红灯刷屏）", _d4 == [],
+                      str(_d4[:1])))
+        _t_ev = [{"dir": "20261202-09", "front": {"id": "DEF-20261202-09", "status": "closed",
+                                                  "closed": "2026-12-02"},
+                  "text": ("证据 `工作区\\缺陷单\\20261202-09\\证据_x.txt`、"
+                           "绝对 `E:\\A-data\\" + _real.replace("/", "\\") + "`、glob `scripts/v2/*.py`、"
+                           "不存在 `scripts/v2/不存在.py`、裸名 `缺陷单.py`")}]
+        _d5, _, _, _ = check_landed(_t_ev, {"工作区/缺陷单/20261202-09/证据_x.txt": "??",
+                                         _real: " M"}, ROOT, date(2026, 12, 2))
+        cases.append(("D9 负例：证据面/绝对路径/glob/不存在/裸文件名 一律不猜（解析不到不当漏）",
+                      _d5 == [], str(_d5[:1])))
+        # 端到端（验收判据 ②）：真 git 仓里 dirty ⇒ 红；`git commit` 后同一夹具 ⇒ 绿。
+        if shutil.which("git"):
+            _repo = tmp / "gitrepo"
+            (_repo / "scripts").mkdir(parents=True)
+            _f9 = _repo / "scripts" / "x.py"
+            _f9.write_text("print(1)\n", encoding="utf-8")
+            for _cmd in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "init"]):
+                subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t",
+                                "-c", "core.autocrlf=false"] + _cmd,
+                               cwd=str(_repo), capture_output=True, check=False)
+            _tk9 = [{"dir": "20261202-09", "front": {"id": "DEF-20261202-09", "status": "closed",
+                                                     "closed": "2026-12-02"},
+                     "text": "实现 `scripts/x.py`"}]
+            _e_clean = check_landed(_tk9, git_dirty(_repo), _repo, date(2026, 12, 2))[0]
+            _f9.write_text("print(2)\n", encoding="utf-8")
+            _e_dirty = check_landed(_tk9, git_dirty(_repo), _repo, date(2026, 12, 2))[0]
+            subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t",
+                            "commit", "-qam", "fix"], cwd=str(_repo),
+                           capture_output=True, check=False)
+            _e_ok = check_landed(_tk9, git_dirty(_repo), _repo, date(2026, 12, 2))[0]
+            cases.append(("D9 端到端：dirty ⇒ 红；`git commit` 后同一夹具 ⇒ 绿（真 `git status -z`）",
+                          _e_clean == [] and len(_e_dirty) == 1 and _e_ok == [],
+                          f"{_e_clean[:1]} {_e_dirty[:1]} {_e_ok[:1]}"))
+        else:
+            print("  [SKIP] D9 端到端：本机无 git（纯函数用例仍覆盖判定；此处显式跳过，不冒充通过）")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("== 缺陷单体检 --self-test ==")
@@ -525,6 +774,7 @@ def main() -> int:
     as_json = "--json" in args
     accept: set[str] = set()
     stale_days = 14
+    landed_days = LANDED_DAYS
     signer = ""
     sign_why = ""
     for i, a in enumerate(args):
@@ -543,6 +793,12 @@ def main() -> int:
             except ValueError:
                 print("--stale-days 需要整数", file=sys.stderr)
                 return 2
+        if a == "--landed-days" and i + 1 < len(args):
+            try:
+                landed_days = int(args[i + 1])
+            except ValueError:
+                print("--landed-days 需要整数", file=sys.stderr)
+                return 2
 
     # 🔴 2026-10-24（老板 grill 选项 A）：`--accept` 是「改什么算合格」的签字通道，
     # 必须留下**谁签的 / 为什么 / 旧指纹→新指纹**。此前只有一句口头授权，
@@ -553,6 +809,16 @@ def main() -> int:
         return 2
 
     tickets, fails = inspect(DEFECT_ROOT)
+    # `--recast-landed-baseline`：把当前 D9 命中写成存量登记（首次实测 / 收紧）。**理由必填**。
+    if "--recast-landed-baseline" in args:
+        if not sign_why:
+            print("bad_args: --recast-landed-baseline 必须带 --why <为什么现在登记这批存量>",
+                  file=sys.stderr)
+            return 2
+        _p, _n = recast_landed_baseline(ROOT, tickets, git_dirty(ROOT), date.today(),
+                                        landed_days, sign_why)
+        print(f"✓ 已登记 D9 存量 {_n} 条 → {_p}")
+        return 0
     base = load_baseline()
     f2, new_state = check_fingerprints(tickets, base, accept)
     fails.extend(f2)
@@ -575,12 +841,32 @@ def main() -> int:
     # D8（2026-11-05）：在册单的正文状态行必须与 frontmatter 一致（`list` vs `show` 不许打架）
     d8_fails, d8_checked = check_status_line(tickets)
     fails.extend(d8_fails)
+    # D9（2026-12-02，DEF-20261202-02）：**关单落盘** —— 近 N 天 closed 单点到的实现文件仍 dirty ⇒ 红。
+    #   `git status` **整库一次**取全集再与每单解析出的路径求交集（不逐单慢扫）。
+    _dirty = git_dirty(ROOT)
+    _known = load_landed_baseline()
+    d9_fails, d9_hits, d9_exempted, d9_known = check_landed(
+        tickets, _dirty, ROOT, date.today(), days=landed_days,
+        exempt=load_landed_exempt(), known=_known)
+    fails.extend(d9_fails)
+    warns.extend(d9_exempted)
+    if d9_known:
+        _n_tk = len({k.split("|", 1)[0] for k in d9_known})
+        warns.append(f"D9 存量未落盘 {_n_tk} 张单 / {len(d9_known)} 条（已登记在 "
+                     f"{LANDED_BASELINE.name}，只许减；明细见 --json facts.d9_known）")
+    _d9_stale = sorted(set(_known) - set(d9_known))
+    if _d9_stale:
+        warns.append(f"D9 基线有 {len(_d9_stale)} 条已不再命中（可 --recast-landed-baseline 收紧）")
     counts = {s: sum(1 for t in tickets if t["front"].get("status") == s) for s in STATUSES}
     facts = {"n": len(tickets), "counts": counts,
              "ids": [t["front"].get("id", "?") for t in tickets],
              "stale_warns": len(warns), "stale_fails": len(stale_fails),
              "stale_scheduled": len(sched), "stale_days": stale_days,
-             "scheduled": sched, "d8_checked": d8_checked, "d8_fails": len(d8_fails)}
+             "scheduled": sched, "d8_checked": d8_checked, "d8_fails": len(d8_fails),
+             # D9（DEF-20261202-02）：关单落盘 —— 一次 git status 的脏文件数 / 新命中 / 存量 / 豁免
+             "d9_dirty_files": len(_dirty), "d9_hits": len(d9_fails),
+             "d9_tickets": d9_hits, "d9_exempted": len(d9_exempted), "d9_days": landed_days,
+             "d9_known": d9_known, "d9_baseline_entries": len(_known), "d9_stale": _d9_stale}
     if as_json:
         print(json.dumps({"schema": 1, "ok": not fails, "problems": fails, "warns": warns,
                           "facts": facts}, ensure_ascii=False))
@@ -601,7 +887,11 @@ def main() -> int:
     # 基线只在**没有 FAIL** 时落盘（否则会把坏状态固化成"合法"）
     BASELINE.parent.mkdir(parents=True, exist_ok=True)
     BASELINE.write_text(json.dumps(new_state, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"\n==> PASS：D1~D8 全过（在册单正文状态行已核 {d8_checked} 张；指纹基线 {BASELINE}）"
+    print(f"  D9 关单落盘：近 {landed_days} 天 closed 单 × 脏文件全集 {len(_dirty)} 个 ⇒ "
+          f"新命中 {len(d9_fails)} 条（{d9_hits} 张单）/ 存量 {len(d9_known)} 条"
+          f"（基线 {len(_known)} 条）"
+          + (f"；已豁免 {len(d9_exempted)} 条（见 WARN）" if d9_exempted else ""))
+    print(f"\n==> PASS：D1~D9 全过（在册单正文状态行已核 {d8_checked} 张；指纹基线 {BASELINE}）"
           + (f"；{len(sched)} 张已排期复核（未过期或已约复核日）" if sched else "")
           + (f"；{len(warns)} 条 WARN" if warns else ""))
     return 0
@@ -611,8 +901,9 @@ if __name__ == "__main__":
     # ── CLI 守卫（.agents\docs\CLI接口规范.md §6；门禁「CLI 契约」域 F2/F6）──────────
     # -h/--help 打用法退 0；未知旗标 bad_args 退 2；取值旗标缺值 bad_args。
     # `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
-    _KNOWN_FLAGS = ('--accept', '--by', '--why', '--json', '--self-test', '--stale-days')
-    _VALUE_FLAGS = ('--accept', '--by', '--why', '--stale-days')
+    _KNOWN_FLAGS = ('--accept', '--by', '--why', '--json', '--self-test', '--stale-days',
+                    '--landed-days', '--recast-landed-baseline')
+    _VALUE_FLAGS = ('--accept', '--by', '--why', '--stale-days', '--landed-days')
     import os as _os_q, sys as _sys_q
     _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
     for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
