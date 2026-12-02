@@ -54,7 +54,7 @@ COMMAND = "影响面"
 #: 三层路径单一来源（`scripts/v2/路径.py`）—— 不许在这里写盘符字面量。
 #: 判据 = 门禁「跨盘一致性」D1 棘轮（2026-10-30 第一版写了 `Path(r"E:\A-data")` 当场判红）。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from 路径 import ROOT, FACT_ROOT, RAW_ROOT  # noqa: E402
+from 路径 import ROOT, CODE_ROOT, FACT_ROOT, RAW_ROOT  # noqa: E402
 RC_UNMATCHED = 4          # 与门禁 `--affect` 的"未登记输入面"同码（CLI接口规范 §2 的 4）
 
 
@@ -66,9 +66,9 @@ def norm_path(p: str) -> str:
         return ""
     ap = Path(raw)
     if not ap.is_absolute():
-        ap = ROOT / raw
+        ap = CODE_ROOT / raw
     try:
-        return str(ap.resolve().relative_to(ROOT)).replace("\\", "/")
+        return str(ap.resolve().relative_to(CODE_ROOT)).replace("\\", "/")
     except (ValueError, OSError):
         return raw.replace("\\", "/")
 
@@ -151,7 +151,7 @@ def git_paths() -> list:
     """
     try:
         r = subprocess.run(["git", "-c", "core.quotePath=false", "status", "--porcelain"],
-                           cwd=str(ROOT), capture_output=True, timeout=60)
+                           cwd=str(CODE_ROOT), capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         return []
     if r.returncode != 0:
@@ -167,8 +167,8 @@ def git_paths() -> list:
     return out
 
 
-def _resolve_node(node, root: str = str(ROOT)) -> str:
-    """把 `GATES` 里的**表达式**还原成字符串（`Constant` / `Name ROOT` / `str(...)` / `a / b` 拼接）。
+def _resolve_node(node, root: str = str(ROOT), code_root: str = str(CODE_ROOT)) -> str:
+    """把 `GATES` 里的**表达式**还原成字符串（`Constant` / `Name ROOT|CODE_ROOT` / `str(...)` / `a / b` 拼接）。
 
     与 `门禁域清单生成.py::_resolve` 同款 —— 那边是这条规则的既有实现，这里只复制最小集，
     **不新增第二套口径**（两处都改时记得同改）。
@@ -178,11 +178,14 @@ def _resolve_node(node, root: str = str(ROOT)) -> str:
     if isinstance(node, ast.Constant):
         return str(node.value)
     if isinstance(node, ast.Name):
+        if node.id == "CODE_ROOT":      # 2026-12-02：GATES 的 argv/cwd 改由代码根派生
+            return code_root
         return root if node.id == "ROOT" else f"<{node.id}>"
     if isinstance(node, ast.Call):
-        return _resolve_node(node.args[0], root) if node.args else ""
+        return _resolve_node(node.args[0], root, code_root) if node.args else ""
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        left, right = _resolve_node(node.left, root), _resolve_node(node.right, root)
+        left = _resolve_node(node.left, root, code_root)
+        right = _resolve_node(node.right, root, code_root)
         if left and right:
             return str(Path(left) / right)
         return right
@@ -203,7 +206,7 @@ def _load_gate_facts():
     """
     import ast
 
-    src = (ROOT / "scripts" / "v2" / "质检" / "门禁.py").read_text(encoding="utf-8")
+    src = (CODE_ROOT / "scripts" / "v2" / "质检" / "门禁.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
 
     def _value_of(name):
@@ -228,7 +231,8 @@ def _load_gate_facts():
 
     #: 入口环境：`ROOT` 用本文件已导入的同一来源（`scripts/v2/路径.py`）；`_FACT_ROOT`/`_RAW_ROOT`
     #: 是 `from 路径 import ... as ...` 的别名（没有赋值节点，只能按 import 表补）。
-    env = {"ROOT": str(ROOT), "FACT_ROOT": FACT_ROOT.as_posix(), "RAW_ROOT": RAW_ROOT.as_posix()}
+    env = {"ROOT": str(ROOT), "CODE_ROOT": str(CODE_ROOT),
+           "FACT_ROOT": FACT_ROOT.as_posix(), "RAW_ROOT": RAW_ROOT.as_posix()}
     for node in tree.body:
         if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("路径"):
             for al in node.names:

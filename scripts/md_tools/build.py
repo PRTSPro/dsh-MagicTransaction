@@ -18,10 +18,11 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 CARGO = "C:/Users/<user>/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe"
 TOOLBIN = "C:/Users/<user>/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin"
-MANIFEST = "E:/A-data/Cargo.toml"  # workspace 根 = 全成员；单成员用 -p <name>
+MANIFEST = str(Path(__file__).resolve().parents[2] / "Cargo.toml")  # workspace 根 = 全成员（从本文件推导：worktree 里跑就编 worktree）；单成员用 -p <name>
 TARGET_DIR = "E:/A-data/scripts/md_tools/target"
 
 # 会触发编译的子命令 → 必须 --release（单 profile 制）

@@ -64,8 +64,27 @@ def _resolve_root() -> Path:
     return _resolve("ADATA_ROOT", str(Path(__file__).resolve().parents[2]))
 
 
-#: 仓库根（代码 / 文档 / 业务层 / 正文存档 / 日志）
+#: 仓库根（**数据/台账根**：代码 / 文档 / 业务层 / 正文存档 / 日志）
 ROOT: Path = _resolve_root()
+
+
+def _resolve_code_root() -> Path:
+    """**代码根**（跑哪一份脚本）：`ADATA_CODE_ROOT` 可覆盖，**缺省 = `ROOT`**（向后兼容）。
+
+    为什么要与 `ADATA_ROOT` 分开（2026-12-02，worktree 并行）：
+    `ROOT` 同时决定「跑哪个脚本」和「台账/`_state`/数据在哪」。设 `ADATA_ROOT=<worktree>`
+    ⇒ 跑的是工作树代码，但台账全空、多数域直接红；不设 ⇒ 跑的是主仓代码，**改的代码没被测到**。
+    拆开后：`ADATA_CODE_ROOT=<worktree>` + `ADATA_ROOT=E:\\A-data`
+    ⇒ 跑工作树代码、读主仓台账/数据、锁仍锚主仓。
+
+    **fail-closed**：设了但不是目录 ⇒ 立刻抛错，**绝不静默退回主仓**
+    （静默退回 = 最危险的失败形态：验了别的代码却报绿）。
+    """
+    return _resolve("ADATA_CODE_ROOT", str(ROOT))
+
+
+#: 代码根（跑哪一份脚本；缺省 = `ROOT`）
+CODE_ROOT: Path = _resolve_code_root()
 
 
 #: 原始层：源原样字节（D 盘）
