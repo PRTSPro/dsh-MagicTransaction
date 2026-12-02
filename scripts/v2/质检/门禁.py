@@ -1728,6 +1728,217 @@ def _stdout_dead(exc: BaseException, path: "Path | None", err: "str | None") -> 
         pass
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 可观测性：stdout 自检 / abort 记录 / 逐域进度文件 / 心跳（DEF-20261113-02 + DEF-20261130-11）
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# 病灶（13-02，2026-11-13）：包装器（pwsh `Tee-Object` 指到不存在的目录）先退出，门禁变成孤儿
+#   继续跑**完整轮全量 61 分钟**，stdout **0 字节**（Windows 管道下块缓冲），外部无法判断它在跑
+#   还是挂了；结尾 flush 若抛 OSError，结论还可能一起丢。
+# 病灶（30-11，2026-11-30）：全量 47min 时日志停在 `[32/86] ▶ 策略层测试` 不再刷新（实际已进入
+#   原始层质检 12min+）⇒ 被判"挂死"终止；且**没有任何分域耗时基线**能回答"该等多久"。
+# 口径（**只加可观测性**，一个字不放宽判据）：
+#   ① stdout 包一层：写失败 ⇒ `_StdoutDead` ⇒ abort 记录 + rc=3（≤ 30s），不再带死管道跑到底；
+#   ② `_state/门禁/<run_id>.progress.json`：每域一行 + 心跳更新时间 —— 外部**看文件就够**；
+#   ③ 心跳：域内每 N 秒打一行「仍在跑 + 已用时」（慢域不再被当成挂死）；
+#   ④ 全量档落 `<...>/域耗时基线.json`（逐域耗时 + 总耗时 + Top5），慢于基线 2× 的域告警。
+# 全部 **fail-soft**：进度/基线写不下去不影响任何 rc（13-02 的教训是"结论必须落盘"，不是"多一个崩点"）。
+
+_PROGRESS_ENV = "ADATA_GATE_PROGRESS"          # "0" ⇒ 关掉逐域进度文件（自检/演练用）
+_HEARTBEAT_ENV = "ADATA_GATE_HEARTBEAT_S"      # 心跳间隔（秒），缺省 30
+_SLOW_MIN_ENV = "ADATA_GATE_SLOW_MIN_S"        # 慢域告警的最小绝对秒数，缺省 20
+_BASELINE_ENV = "ADATA_GATE_BASELINE_FILE"     # 基线文件覆盖（负例用）
+#: 已知慢域（**只用于打标签/心跳提示，不参与任何判据**）—— 来源 = `_state/门禁/域耗时基线.json`
+#: 的实测（2026-11-30 全量：加密重建对拍 908.8s / 业务层重建 621.6s / 加密域质检 472.8s /
+#: 判据自检 413.0s / 原始层质检 352.0s / 数据层质检 321.4s / 策略层测试 260.9s）。
+SLOW_DOMAINS = frozenset({
+    "加密重建对拍", "业务层重建", "加密域质检", "判据自检（汇总）", "原始层质检",
+    "数据层质检 T1~T10", "策略层测试", "落地脚本回归", "财务质检（PIT 事件表）",
+    "数据量级合理性（真跑档）",
+})
+
+
+class _StdoutDead(OSError):
+    """stdout 对端已不可写（断管/句柄失效）—— 必须收口成 abort，不许静默继续。"""
+
+
+class _SafeStdout:
+    """stdout 代理：任何 `write`/`flush` 的 OSError/ValueError 都转成 `_StdoutDead`。
+
+    包这一层而不是在每个 print 前后 try：门禁有 200+ 处打印，漏一处就回到"带死管道跑 61 分钟"。
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def write(self, s):
+        try:
+            return self._inner.write(s)
+        except (OSError, ValueError) as e:
+            raise _StdoutDead(str(e)) from e
+
+    def flush(self):
+        try:
+            return self._inner.flush()
+        except (OSError, ValueError) as e:
+            raise _StdoutDead(str(e)) from e
+
+    def __getattr__(self, name):          # isatty/encoding/fileno/reconfigure… 透传
+        return getattr(self._inner, name)
+
+
+def _write_abort(run_id: str, reason: str, phase: str, detail: str, argv: list) -> "Path | None":
+    """abort 记录（`_state/门禁/<run_id>.abort.json`）—— 13-02 的"留证据再退出"。"""
+    try:
+        d = _summary_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / f"{run_id}.abort.json"
+        rec = {"schema": 1, "run_id": run_id, "pid": os.getpid(),
+               "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "phase": phase,
+               "reason": reason, "detail": str(detail)[:2000], "argv": list(argv)}
+        tmp = p.parent / (p.name + ".tmp")
+        tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, p)
+        return p
+    except Exception:                                     # noqa: BLE001 —— abort 记录本身也不许崩
+        return None
+
+
+def _bootstrap_stdout(run_id: str, argv: list) -> bool:
+    """启动即验 stdout：能写 ⇒ True；不能写 ⇒ 写 abort 记录 + False（调用方 rc=3）。
+
+    ⚠️ 只能覆盖"对端**已关闭**"；"对端不读但管道缓冲还收"（Windows 语义）覆盖不了 ——
+    那条由**逐域进度文件**兜底（外部看文件，不看 stdout）。
+    """
+    try:
+        sys.stdout.reconfigure(line_buffering=True)       # 每行即刷 ⇒ 断管能立刻暴露
+    except Exception:                                     # noqa: BLE001 —— 老/怪 stream 上不支持
+        pass
+    sys.stdout = _SafeStdout(sys.stdout)                  # 之后所有 print 都受保护
+    try:
+        sys.stdout.write("")
+        sys.stdout.flush()
+        return True
+    except _StdoutDead as e:
+        p = _write_abort(run_id, "stdout_dead", "bootstrap", str(e), argv)
+        try:
+            sys.__stderr__.write(
+                f"[门禁] stdout 不可写（启动自检失败：{e}）—— 已写 abort 记录 {p}"
+                f"；本轮不执行任何域，rc=3\n")
+            sys.__stderr__.flush()
+        except Exception:                                 # noqa: BLE001
+            pass
+        return False
+
+
+def _progress_path(run_id: str) -> "Path | None":
+    if os.environ.get(_PROGRESS_ENV) == "0":
+        return None
+    try:
+        d = _summary_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{run_id}.progress.json"
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
+def _progress_write(path, state: dict) -> None:
+    """原子写逐域进度（`.tmp` + `os.replace`）；**fail-soft**（写不下去不动 rc）。"""
+    if path is None:
+        return
+    try:
+        state["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        tmp = path.parent / (path.name + ".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:                                     # noqa: BLE001
+        pass
+
+
+def _heartbeat_start(i: int, n: int, name: str, started: float, path, state: dict):
+    """域内心跳线程：每 N 秒打一行（+刷进度文件）。**只读**；daemon ⇒ 不会拖住进程退出。"""
+    import threading
+
+    try:
+        interval = float(os.environ.get(_HEARTBEAT_ENV) or 30)
+    except ValueError:
+        interval = 30.0
+    interval = max(5.0, interval)
+    stop = threading.Event()
+
+    def _beat():
+        while not stop.wait(interval):
+            el = time.time() - started
+            if state.get("current") is not None:
+                state["current"]["elapsed_s"] = round(el, 1)
+            _progress_write(path, state)
+            try:
+                print(f"⏳ [{i}/{n}] 仍在跑「{name}」：已用时 {el:.0f}s"
+                      f"（慢域会这样持续刷；域内没输出 ≠ 挂死）", flush=True)
+            except _StdoutDead:
+                return                                    # 主线程会先撞上同一个死管道并收口
+
+    t = threading.Thread(target=_beat, name="gate-heartbeat", daemon=True)
+    t.start()
+    return stop
+
+
+def _baseline_path() -> Path:
+    env = os.environ.get(_BASELINE_ENV)
+    return Path(env) if env else (_summary_dir() / "域耗时基线.json")
+
+
+def _load_baseline() -> dict:
+    try:
+        return json.loads(_baseline_path().read_text(encoding="utf-8"))
+    except Exception:                                     # noqa: BLE001 —— 没有基线不是错误
+        return {}
+
+
+def _write_baseline(rows, run_id: str, tier: str, total_s: float) -> "Path | None":
+    """全量档落分域耗时基线（30-11 ①）：逐域 + 总耗时 + Top5。非全量档**不覆盖**。"""
+    if tier != "full" or len(rows) < 80:
+        return None
+    try:
+        p = _baseline_path()
+        rec = {"schema": 1, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+               "run_id": run_id, "tier": tier, "n_domains": len(rows),
+               "total_seconds": round(total_s, 1),
+               "domains": [{"name": n, "seconds": float(s), "rc": rc,
+                            "slow_tagged": n in SLOW_DOMAINS}
+                           for n, rc, s, *_ in rows],
+               "top5_slow": [{"name": n, "seconds": float(s)}
+                             for n, rc, s, *_ in sorted(rows, key=lambda x: -float(x[2]))[:5]]}
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.parent / (p.name + ".tmp")
+        tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, p)
+        return p
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
+def _slow_vs_baseline(rows, base: dict) -> list:
+    """慢于基线 2× 的域（30-11 ④ 的**可判读**形态）—— 纯函数，负例直接喂合成数据。
+
+    只标"本次 ≥2× 历史基线 **且** 绝对秒数 ≥ 阈值"的域：小域噪声（0.5s→1.1s）不算慢。
+    """
+    try:
+        min_s = float(os.environ.get(_SLOW_MIN_ENV) or 20)
+    except ValueError:
+        min_s = 20.0
+    bmap = {d.get("name"): float(d.get("seconds") or 0)
+            for d in (base.get("domains") or []) if d.get("name")}
+    out = []
+    for n, rc, s, *_ in rows:
+        b = bmap.get(n)
+        s = float(s)
+        if b and b > 0 and s >= min_s and s > 2.0 * b:
+            out.append({"name": n, "seconds": round(s, 1), "baseline_s": round(b, 1),
+                        "ratio": round(s / b, 2)})
+    return out
+
+
 def persist_summary(rows, failed, partial, warned, *, tier, argv, exit_code, reuse=None):
     """落盘 + 台账事件；返回 `(path, err)`。**永不抛**（落盘失败不许把结论变成 rc=3）。"""
     rid = _current_run_id()        # 2026-11-19：抽成 `_current_run_id()`，失败域日志与结论共用同一个 id
@@ -1846,8 +2057,12 @@ _LOCK = ROOT / "_state" / "门禁.lock"
 #   让 b4 在"数据/别的门禁还在跑"时**等着**而不是放弃。
 #   ⚠️ 这只是**等待上限**（时间），不是判据：等不到仍 rc=4、绝不返回 0；等待期间仍不持锁、
 #   不跑任何域（单写者语义不变）。谁把 `--wait-lock` 拿去当"跑完"（返回 0）⇒ 自检 ④e~④k 红。
-LOCK_WAIT_PLAN = (60.0, 120.0, 240.0, 480.0, 900.0)
-LOCK_WAIT_MAX_S = 1800.0         # 30 分钟（2026-11-12 由 480 抬高；`lock_wait_plan` 强制截断）
+# 🔴 2026-11-30（DEF-20261112-05 收尾）：上限与 `日更机械.py::GATE_LOCK_WAIT_S` **对齐到 4800s**。
+#   现场：机械侧 b4 自 11-12 起按 4800s 传 `--wait-lock`，但本常量仍是 1800 ⇒
+#   `lock_wait_plan` 把 4800 **静默截断成 1800**，台账外看不出 b4 只等了一半预算（归因字段也对不上）。
+#   计划补 1200/1800 两档（60+120+240+480+900+1200+1800 = 4800），仍是有界等待、不持锁、不跑域。
+LOCK_WAIT_PLAN = (60.0, 120.0, 240.0, 480.0, 900.0, 1200.0, 1800.0)
+LOCK_WAIT_MAX_S = 4800.0         # 80 分钟（2026-11-30 由 1800 抬到 4800，与 b4 预算对齐）
 #: 等待计划的**缩短倍率**（自检/演练用；**只许 < 1**，>1 一律按 1 —— 没人能把门禁挂得更久）
 LOCK_WAIT_SCALE_ENV = "ADATA_GATE_LOCK_WAIT_SCALE"
 
@@ -2097,6 +2312,11 @@ SHARED_FILES = (
 # **不许写盘符字面量**（判据 = 门禁「跨盘一致性」D1 棘轮；2026-10-30 第一版就因此判红）。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from 路径 import FACT_ROOT as _FACT_ROOT, RAW_ROOT as _RAW_ROOT  # noqa: E402
+
+# 🔴 DEF-20261110-37（2026-12-02 收口）：`--json` 出口**只走**共享层 `_cli.emit_envelope` —— 本文件
+#    原有 3 个作用域自拼 envelope（`main()` 9 处 + `_print_status` 1 处 + `_print_plan` 1 处），
+#    D3「JSON envelope」计 3 份；收敛后 0 份（判据一个字没改）。模块级直接引用、不留包装函数。
+from _cli import emit_envelope as _emit_env      # noqa: E402
 try:                                                            # 进程树收尾（2026-11-19 孤儿事故）
     import 进程树 as _进程树                                     # noqa: E402
 except Exception:                                               # noqa: BLE001
@@ -2482,10 +2702,15 @@ def _lock_acquire(argv, lock_path=None) -> 'tuple[bool, dict]':
     """取单例锁 → `(got, holder)`；被挡时 holder = 现有锁内容（给用户看是谁在跑）。
 
     `lock_path` 只给自检注入临时路径用（真实调用一律缺省 = `_LOCK`）。
+
+    🔴 2026-11-30（DEF-20261112-05）：锁里必须写 **run_id** —— 只写 pid/ts/argv 时，
+    被挡方拿到的归因无法与 logs 里的 `run.start`/`run.finish` 对齐（`PID` 会被系统复用），
+    夜间台账只能回答"被哪个 pid 挡的"，回答不了"是哪一轮、跑了多久"。
     """
     path = Path(lock_path) if lock_path else _LOCK
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps({"pid": os.getpid(),
+                          "run_id": _current_run_id(),
                           "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                           "argv": list(argv)}, ensure_ascii=False)
     for _ in range(2):                                   # 最多 2 轮：第 2 轮用于"清陈旧锁后重取"
@@ -2761,6 +2986,9 @@ def _self_test(verbose: bool = False) -> list:
         _ok2, _h2 = _lock_acquire(["probe-2"], lock_path=_lp)
         chk("④b 同进程再取 ⇒ 被挡（活 pid 持有者，单例生效）",
             (not _ok2) and int(_h2.get("pid") or -1) == os.getpid(), _h2)
+        chk("④b' 锁内容带 run_id（DEF-20261112-05：被挡方要能对齐是哪一轮）+ ts/argv 仍在",
+            bool(_h2.get("run_id")) and str(_h2.get("run_id")) == _current_run_id()
+            and bool(_h2.get("ts")) and bool(_h2.get("argv")), _h2)
         _lock_release(lock_path=_lp)
         chk("④c 释放后锁文件消失", not _lp.exists(), _lp.exists())
         # 陈旧锁：写一个**肯定不存在**的 pid，必须能抢占（强杀/断电残留的自愈）
@@ -2781,10 +3009,14 @@ def _self_test(verbose: bool = False) -> list:
         chk("④f 缺省计划 = 60/120/240（`S=420` 恰好 3 次重试、总等待 420s）",
             lock_wait_plan(420) == [60.0, 120.0, 240.0] and sum(lock_wait_plan(420)) <= LOCK_WAIT_MAX_S,
             lock_wait_plan(420))
-        chk(f"④g 计划**有界**：给 3600s 也只到 {LOCK_WAIT_MAX_S:.0f}s 上限（不许无限挂）",
-            sum(lock_wait_plan(3600)) <= LOCK_WAIT_MAX_S + 1e-6
-            and lock_wait_plan(3600) == lock_wait_plan(LOCK_WAIT_MAX_S),
-            (lock_wait_plan(3600), LOCK_WAIT_MAX_S))
+        chk(f"④g 计划**有界**：给 5800s 也只到 {LOCK_WAIT_MAX_S:.0f}s 上限（不许无限挂）",
+            sum(lock_wait_plan(5800)) <= LOCK_WAIT_MAX_S + 1e-6
+            and lock_wait_plan(5800) == lock_wait_plan(LOCK_WAIT_MAX_S),
+            (lock_wait_plan(5800), LOCK_WAIT_MAX_S))
+        chk("④g' 4800s 预算**不被静默截断**（DEF-20261112-05：b4 传 4800 ⇒ 计划必须凑满 4800；"
+            "3600 ⇒ 3600，不是 1800）",
+            sum(lock_wait_plan(4800)) == 4800.0 and sum(lock_wait_plan(3600)) == 3600.0,
+            (sum(lock_wait_plan(4800)), sum(lock_wait_plan(3600))))
         chk("④h 不足一次的预算照给（`S=30` ⇒ [30]；`S=100` ⇒ [60,40]，不是空计划）",
             lock_wait_plan(30) == [30.0] and lock_wait_plan(100) == [60.0, 40.0],
             (lock_wait_plan(30), lock_wait_plan(100)))
@@ -3356,16 +3588,16 @@ def _print_plan(picked, skipped: dict, as_json: bool = False, tier: str = "") ->
         v = by_cls.setdefault(_class_of(g[0]), [0, 0])
         v[0 if g[0] in names_run else 1] += 1
     if as_json:
-        print(json.dumps({"schema": 1, "ok": True, "command": "门禁 --dry-run",
-                          "data": {"tier": tier or None,
-                                   "will_run": len(picked),
-                                   "est_seconds": round(tot, 1),
-                                   "est_minutes": round(tot / 60, 1),
-                                   "cost_unknown": n_unk,
-                                   "cost_window_days": days,
-                                   "by_class": {k: {"run": v[0], "skip": v[1]}
-                                                for k, v in by_cls.items()},
-                                   "skipped": skipped, "domains": rows}}, ensure_ascii=False))
+        _emit_env("门禁 --dry-run", True, data={
+            "tier": tier or None,
+            "will_run": len(picked),
+            "est_seconds": round(tot, 1),
+            "est_minutes": round(tot / 60, 1),
+            "cost_unknown": n_unk,
+            "cost_window_days": days,
+            "by_class": {k: {"run": v[0], "skip": v[1]} for k, v in by_cls.items()},
+            "skipped": skipped, "domains": rows,
+        })
         return 0
     print(f"计划（--dry-run，档位={tier or '（无）'}，**不跑任何域**）：将跑 {len(picked)} 个域，"
           f"按最近 {days} 天 p50 预估约 {tot / 60:.1f} 分钟"
@@ -3557,11 +3789,62 @@ def _iso_epoch(ts: str) -> float:
         return 0.0
 
 
+def _status_print_baseline_and_live() -> None:
+    """`--status` 附两段（30-11 ①③）：分域耗时基线 Top5 + 正在跑的那轮（读进度文件）。
+
+    为什么在这里：`--status` 是**唯一**"不跑域、秒级"的观测面 —— 让它在全量跑着的时候
+    也能回答"跑到第几域、卡多久了"，比让人读 stdout/CPU 猜可靠（13-02 的教训）。
+    """
+    try:
+        base = _load_baseline()
+        if base:
+            print(f"\n【分域耗时基线】上次全量 {base.get('run_id')}："
+                  f"{base.get('n_domains')} 域 / 合计 {base.get('total_seconds')}s"
+                  f"（{base.get('updated_at')}）  Top5 慢域：")
+            for d in (base.get("top5_slow") or []):
+                print(f"   · {d.get('name')}：{d.get('seconds')}s"
+                      + ("（已知慢域）" if d.get("name") in SLOW_DOMAINS else ""))
+        else:
+            print("\n【分域耗时基线】还没有（跑一次 `--full --yes` 后生成 "
+                  "`_state\\门禁\\域耗时基线.json`）")
+    except Exception:                                     # noqa: BLE001 —— status 永不因为附段变红
+        pass
+    try:
+        d = _summary_dir()
+        live = []
+        for p in sorted(d.glob("*.progress.json"), key=lambda x: x.stat().st_mtime,
+                        reverse=True)[:5]:
+            try:
+                st = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:                             # noqa: BLE001
+                continue
+            if st.get("state") != "running":
+                continue
+            age = time.time() - p.stat().st_mtime
+            if age > 6 * 3600:                            # 半天的"running"= 崩溃残留，不追认
+                continue
+            cur = st.get("current") or {}
+            live.append((st, age, cur))
+        if live:
+            st, age, cur = live[0]
+            el = (time.time() - _iso_epoch((cur or {}).get("started_at"))) if cur else 0
+            print(f"\n⏳ 正在跑：run_id={st.get('run_id')} pid={st.get('pid')} "
+                  f"档位={st.get('tier')} 已完成 {st.get('done')}/{st.get('total')}")
+            if cur:
+                print(f"   当前域「{cur.get('name')}」已用时 {el:.0f}s"
+                      f"（进度文件 {age:.0f}s 前更新；域内无 stdout 也不等于挂死）")
+            print(f"   进度文件：{d / (str(st.get('run_id')) + '.progress.json')}")
+    except Exception:                                     # noqa: BLE001
+        pass
+
+
 def _print_status(days: int, as_json: bool) -> int:
     """读 logs 里的 gate.domain / run.start，逐域报「上次真跑 / 上次全量绿 / 距今」。"""
     import datetime as _dt
     now = _dt.datetime.now(_dt.timezone.utc)
     runs = _load_runs(days)
+    if not as_json:
+        _status_print_baseline_and_live()
     # 「全量档」= argv 里没有子集旗标 **且 实际跑到的域数 ≥ 40**。
     # 🔴 第二个条件不可省（2026-10-20 实测踩到）：一个被中途杀掉、只跑了 16 个域且恰好都绿的 run，
     #    argv 是干净的 `[]` ⇒ 单看 argv 会把它判成"全量档全绿"，从而给那 16 个域记上一条**假绿**。
@@ -3695,28 +3978,29 @@ def _print_status(days: int, as_json: bool) -> int:
     n_blocked = sum(int(r["blocked"]) for r in _blk)
     last_blocked_ts = max((r.get("blocked_ts") or "" for r in _blk), default="")
     if as_json:
-        print(json.dumps({"schema": 1, "ok": True, "command": "门禁 --status",
-                          "data": {"window_days": days, "runs": len(runs), "full_runs": len(full_ids),
-                                   "green_full_runs": len(green_full),
-                                   # 2026-10-27（DEF-20261026-23 ②）：**不是全绿但没有真失败**
-                                   # 的全量档数（含 rc=4 PARTIAL）。恒 ≤ full_runs - green_full_runs。
-                                   "partial_full_runs": len(partial_full),
-                                   "domains": rows,
-                                   "last_full": ({"run_id": last_full_id, "n_red": len(reds),
-                                                  "reds": reds} if last_full_id else None),
-                                   # 2026-10-27（DEF-20261026-23 ①）：全绿可达性的量化读数
-                                   "timeline": timeline, "min_reds": min_reds,
-                                   "flap": {n: {"red": sum(v), "green": len(v) - sum(v),
-                                                "n": len(v)} for n, v in sorted(flap.items())},
-                                   "steady_red": {n: {"red": sum(v), "n": len(v)}
-                                                  for n, v in sorted(steady_red.items())},
-                                   # 2026-10-27（DEF-20261026-23 ⑥.1）：本单验收判据的机械读数
-                                   "acceptance_3d": acceptance,
-                                   # 2026-10-30（B0）：单例锁挡下的运行（未执行任何域，rc=4）
-                                   "lock_blocked": {"runs_blocked": len(_blk),
-                                                    "total": n_blocked,
-                                                    "last_ts": last_blocked_ts or None},
-                                   "overdue": n_over}}, ensure_ascii=False))
+        _emit_env("门禁 --status", True, data={
+            "window_days": days, "runs": len(runs), "full_runs": len(full_ids),
+            "green_full_runs": len(green_full),
+            # 2026-10-27（DEF-20261026-23 ②）：**不是全绿但没有真失败**
+            # 的全量档数（含 rc=4 PARTIAL）。恒 ≤ full_runs - green_full_runs。
+            "partial_full_runs": len(partial_full),
+            "domains": rows,
+            "last_full": ({"run_id": last_full_id, "n_red": len(reds),
+                           "reds": reds} if last_full_id else None),
+            # 2026-10-27（DEF-20261026-23 ①）：全绿可达性的量化读数
+            "timeline": timeline, "min_reds": min_reds,
+            "flap": {n: {"red": sum(v), "green": len(v) - sum(v),
+                         "n": len(v)} for n, v in sorted(flap.items())},
+            "steady_red": {n: {"red": sum(v), "n": len(v)}
+                           for n, v in sorted(steady_red.items())},
+            # 2026-10-27（DEF-20261026-23 ⑥.1）：本单验收判据的机械读数
+            "acceptance_3d": acceptance,
+            # 2026-10-30（B0）：单例锁挡下的运行（未执行任何域，rc=4）
+            "lock_blocked": {"runs_blocked": len(_blk),
+                             "total": n_blocked,
+                             "last_ts": last_blocked_ts or None},
+            "overdue": n_over,
+        })
         return 0
     print(f"窗口 {days} 天：门禁 run {len(runs)} 次；全量档 {len(full_ids)} 次（全绿 {len(green_full)} 次"
           + (f"；另有 {len(partial_full)} 次「无真失败但有未跑完」" if partial_full else "") + "）")
@@ -3847,16 +4131,11 @@ def _refuse(reason: str, *, as_json: bool = False) -> int:
     except Exception:                                   # noqa: BLE001 —— 台账失败不影响拒绝
         pass
     if as_json:
-        # ⚠️ 必须走**共享层** `_cli.emit_envelope`，不许在本文件里自造第 4 份 envelope 实现 ——
-        #    门禁「跨域写登记」D3（私有副本棘轮，只减不增）实测会因此判红：基线 3 份 → 4 份。
-        try:
-            sys.path.insert(0, str(ROOT / "scripts" / "v2"))
-            from _cli import emit_envelope as _emit_env     # noqa: PLC0415
-            _emit_env("全项目门禁", False,
-                      data={"gates": [], "failed": [], "warned": [], "skipped_marked": [],
-                            "refused": reason})
-        except Exception as _e:                         # noqa: BLE001 —— 机器出口坏了也要保住人读警告
-            print(f"（--json envelope 不可用：{type(_e).__name__}: {_e}）")
+        # ⚠️ 必须走**共享层** `_cli.emit_envelope`（本文件模块级 `_emit_env`），不许在本文件里
+        #    自造私有 envelope 实现 —— 门禁「跨域写登记」D3（私有副本棘轮，只减不增）会判红。
+        _emit_env("全项目门禁", False,
+                  data={"gates": [], "failed": [], "warned": [], "skipped_marked": [],
+                        "refused": reason})
     return 2
 
 
@@ -3906,6 +4185,14 @@ def _build_parser() -> argparse.ArgumentParser:
                          "且其 start 晚于最后一次 ingest|derive 数据写，则**不再跑全量**："
                          "只重跑「数据水位（九域）」一个域（13s），其余域复用那一轮的 rc/结论。"
                          "缺省关：人手跑不加就不复用（不给「忘了跑」开后门）。" % 40)
+    # ── 慢域档（DEF-20261130-11 ④）：**只做显式选择，不改判据阈值** ──────────────
+    ap.add_argument("--exclude-slow", action="store_true",
+                    help="从本轮移出已知慢域（原始层质检/策略层测试/加密重建对拍…，清单见 "
+                         "`门禁.SLOW_DOMAINS`，来源=域耗时基线）。**本轮不是全量覆盖**，"
+                         "横幅与 JSON 都会出声；慢域请另跑 `--slow-only`。缺省关。")
+    ap.add_argument("--slow-only", action="store_true",
+                    help="只跑已知慢域（与 --exclude-slow 互斥）—— 让慢域有独立的触发档，"
+                         "不必为了它们跑一整轮全量。")
     # ── 分档（B1，2026-10-30；入口收紧 2026-11-03）──────────────────────────────
     ap.add_argument("--sec", action="store_true",
                     help="只跑结构/静态/契约档（%s；改文档/技能/预设/小脚本用它，秒级）"
@@ -3939,14 +4226,18 @@ def main() -> int:
     except SystemExit as e:
         return 0 if e.code in (0, None) else 2
 
+    # 🔴 DEF-20261113-02：**任何输出之前**先验 stdout。写不进去 ⇒ 立刻 abort（rc=3，≤30s），
+    #    绝不带着断掉的管道跑完整轮（现场：孤儿跑 61 分钟、stdout 0 字节）。
+    if not _bootstrap_stdout(_current_run_id(), sys.argv[1:]):
+        return 3
+
     if a.status:                       # 2026-10-20：交付前"看台账"而不是"重跑一遍"
         return _print_status(a.status_days, a.json)
 
     if a.self_test:                    # 2026-10-27（DEF-20261026-23 ②）：判据的判据也要能自证
         _st = _self_test(verbose=not a.json)
         if a.json:
-            print(json.dumps({"schema": 1, "ok": not _st, "command": "门禁 --self-test",
-                              "data": {"fails": _st}}, ensure_ascii=False))
+            _emit_env("门禁 --self-test", not _st, data={"fails": _st})
         return 0 if not _st else 1
 
     # ── 档位解析（2026-11-03 老板令）：**无档位 ⇒ 拒绝**；全量必须 `--full` + 确认 ─────────
@@ -3969,9 +4260,9 @@ def main() -> int:
             print("  处置：传**真实存在**的改动路径（相对仓根或绝对路径均可）；"
                   "已删除的文件请显式 `--only <域名>`。")
             if a.json:
-                print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁 --affect",
-                                  "data": {"failed": [], "warned": [], "skipped_marked": [],
-                                           "invalid_paths": _perrs}}, ensure_ascii=False))
+                _emit_env("全项目门禁 --affect", False,
+                           data={"failed": [], "warned": [], "skipped_marked": [],
+                                 "invalid_paths": _perrs})
             return 2
         try:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -3987,9 +4278,9 @@ def main() -> int:
             print("  处置：① 在 门禁.py::DOMAIN_INPUTS 给相关域登记该输入面；"
                   "② 或显式 `--only <域名>` 指定要跑的域。")
             if a.json:
-                print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁 --affect",
-                                  "data": {"failed": [], "warned": [], "skipped_marked": [],
-                                           "unmatched": _unmatched}}, ensure_ascii=False))
+                _emit_env("全项目门禁 --affect", False,
+                           data={"failed": [], "warned": [], "skipped_marked": [],
+                                 "unmatched": _unmatched})
             return RC_PARTIAL
         if not _hit:                    # 命中 0 域 ⇒ **显式说明**，绝不静默绿
             print(f"✗ --affect 的 {len(_affect_paths)} 条路径**一条都没命中任何域**（rc=4，不当成通过）：")
@@ -3997,9 +4288,9 @@ def main() -> int:
                 print(f"    {_p}")
             print("  处置：确认路径拼对；或用 `--only <域名>` 显式指定要跑的域。")
             if a.json:
-                print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁 --affect",
-                                  "data": {"failed": [], "warned": [], "skipped_marked": [],
-                                           "hit_zero": _affect_paths}}, ensure_ascii=False))
+                _emit_env("全项目门禁 --affect", False,
+                           data={"failed": [], "warned": [], "skipped_marked": [],
+                                 "hit_zero": _affect_paths})
             return RC_PARTIAL
         _affect_names = _hit
         # 逐条列出每条路径各自命中的域 —— 证明**每条都进了影响面**（旧写法重复 --affect 只留最后一组）
@@ -4019,10 +4310,9 @@ def main() -> int:
             except Exception:                       # noqa: BLE001
                 pass
             if a.json:
-                print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁 --full",
-                                  "data": {"failed": [], "warned": [], "skipped_marked": [],
-                                           "refused": f"--full 未确认：{_whyc}"}},
-                                 ensure_ascii=False))
+                _emit_env("全项目门禁 --full", False,
+                           data={"failed": [], "warned": [], "skipped_marked": [],
+                                 "refused": f"--full 未确认：{_whyc}"})
             return 2
         print(f"全量档：已确认（{_whyc}）")
 
@@ -4050,6 +4340,23 @@ def main() -> int:
             _skipped[_why_skip] = _skipped.get(_why_skip, 0) + 1
             continue
         picked.append((name, pick_argv(g, _light_tier, _tier == "full"), cwd, why))
+    # ── 慢域档（DEF-20261130-11 ④）：**默认不动**（全量仍含慢域）；只有显式旗标才移出/单跑。
+    #    为什么不一刀切移出：移出后"全量绿"就名不副实 ⇒ 必须是**显式选择**，且横幅+JSON 都出声，
+    #    慢域另有 `--slow-only` 档可跑（判据阈值一个字不放宽）。
+    _excluded_slow: list = []
+    _all_names = {x[0] for x in picked}
+    if a.exclude_slow and a.slow_only:
+        print("✗ --exclude-slow 与 --slow-only 互斥（一个排除、一个只跑）")
+        return 2
+    if a.exclude_slow:
+        _excluded_slow = sorted(n for n in _all_names if n in SLOW_DOMAINS)
+        picked = [x for x in picked if x[0] not in SLOW_DOMAINS]
+        print(f"⚠️ --exclude-slow：从本轮移出 {len(_excluded_slow)} 个慢域"
+              f"（{'、'.join(_excluded_slow) or '无命中'}）—— **本轮不是全量覆盖**；"
+              f"慢域请另跑 `--slow-only`。")
+    elif a.slow_only:
+        picked = [x for x in picked if x[0] in SLOW_DOMAINS]
+        print(f"⏳ --slow-only：只跑 {len(picked)} 个慢域（其余域不在本轮结论里）")
     if a.dry_run:                      # B1：先看计划与预估，再决定跑不跑（dry-run 不跑域 ⇒ 不用确认）
         return _print_plan(picked, _skipped, as_json=a.json, tier=_tier)
     if not picked:
@@ -4067,9 +4374,9 @@ def main() -> int:
         except Exception:                           # noqa: BLE001
             pass
         if a.json:
-            print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁",
-                              "data": {"failed": [], "warned": [], "skipped_marked": [],
-                                       "refused": "选择等于全量但未确认"}}, ensure_ascii=False))
+            _emit_env("全项目门禁", False,
+                       data={"failed": [], "warned": [], "skipped_marked": [],
+                             "refused": "选择等于全量但未确认"})
         return 2
 
     # ------------------------------------------------------------------ 单例锁（2026-10-30，B0）
@@ -4087,7 +4394,10 @@ def main() -> int:
         (True, {}, 0.0) if os.environ.get("ADATA_GATE_NO_LOCK") == "1"
         else _lock_acquire_wait(sys.argv[1:], getattr(a, "wait_lock", 0)))
     if not _lock_ok:
-        print(f"⋯ 已有门禁在跑：PID {_holder.get('pid')}（{_lock_age_min(_holder)}）"
+        print(f"⋯ 已有门禁在跑：PID {_holder.get('pid')}"
+              + (f" run_id={_holder.get('run_id')}" if _holder.get("run_id") else "")
+              + (f" started={_holder.get('ts')}" if _holder.get("ts") else "")
+              + f" （{_lock_age_min(_holder)}）"
               f" argv={' '.join(_holder.get('argv') or [])}")
         print("   —— 本轮**不执行**（rc=4：不是失败，也不是成功）。")
         if _lock_waited:
@@ -4095,12 +4405,13 @@ def main() -> int:
                   f"{getattr(a, 'wait_lock', 0)}s）仍被占 ⇒ 本轮**未执行任何域**。")
         print("   —— 三个并行会话同时跑门禁会把同一批域算 3 遍"
               "（2026-10-30 实测：3 组 × 91 域，CPU 顶 100%、内存掉到 19GB）。")
-        print("   —— 处置：① 等它结束再跑（无人值守场景给 `--wait-lock S`，最多等 30 分钟）；"
+        print("   —— 处置：① 等它结束再跑（无人值守场景给 `--wait-lock S`，最多等 80 分钟）；"
               "② 先看台账 `--status`（~10s，不跑任何域）；"
               "③ 只跑本次改动影响的域（`--only`）。")
         try:
             _LOG.event("gate.lock_blocked", f"被 {_holder.get('pid')} 挡住", quiet=True,
                        holder_pid=_holder.get("pid"), holder_argv=_holder.get("argv"),
+                       holder_run_id=_holder.get("run_id"),
                        holder_ts=_holder.get("ts"), waited_s=_lock_waited,
                        wait_lock_s=getattr(a, "wait_lock", 0))
             if _lock_waited:
@@ -4112,11 +4423,10 @@ def main() -> int:
         except Exception:                       # noqa: BLE001 —— 台账失败不影响判据
             pass
         if a.json:
-            print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁",
-                              "data": {"gates": [], "failed": [], "warned": [],
-                                       "skipped_marked": [], "lock_holder": _holder,
-                                       "lock_waited_s": _lock_waited}},
-                             ensure_ascii=False))
+            _emit_env("全项目门禁", False,
+                       data={"gates": [], "failed": [], "warned": [],
+                             "skipped_marked": [], "lock_holder": _holder,
+                             "lock_waited_s": _lock_waited})
         return RC_PARTIAL
     import atexit as _atexit
     _atexit.register(_lock_release)
@@ -4137,11 +4447,10 @@ def main() -> int:
         except Exception:                       # noqa: BLE001 —— 台账失败不影响判据
             pass
         if a.json:
-            print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁",
-                              "data": {"gates": [], "failed": ["门禁自身完整性"],
-                                       "warned": [], "skipped_marked": [],
-                                       "integrity": {"fails": _ci_fail, "warns": _ci_warn}}},
-                             ensure_ascii=False))
+            _emit_env("全项目门禁", False,
+                       data={"gates": [], "failed": ["门禁自身完整性"],
+                             "warned": [], "skipped_marked": [],
+                             "integrity": {"fails": _ci_fail, "warns": _ci_warn}})
         return 1
     try:
         _LOG.event("gate.integrity", "PASS", rc=0, domains=len(GATES), warns=_ci_warn, quiet=True)
@@ -4218,13 +4527,31 @@ def main() -> int:
     _FAIL_LOGS.clear()             # 2026-11-19：失败域日志索引按轮清空（视图只反映本轮）
     _REUSED_NO_LOG.clear()         # 同上：复用域的"无日志"标记也按轮清空
     _n_total = len(picked)
+    # ── 逐域进度文件（13-02 ② / 30-11 ③）：外部**看文件**就能回答"跑到第几域、多久没动"，
+    #    不再依赖 stdout（stdout 可能被包装器/管道吞掉）。fail-soft：写不下去不影响任何 rc。
+    _prog_path = _progress_path(_current_run_id())
+    _prog = {"schema": 1, "kind": "gate_progress", "run_id": _current_run_id(),
+             "pid": os.getpid(), "state": "running",
+             "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+             "argv": sys.argv[1:], "tier": _tier, "total": _n_total, "done": 0,
+             "current": None, "domains": []}
+    _progress_write(_prog_path, _prog)
     for _i, (name, argv, cwd, why) in enumerate(picked, 1):
         t0 = time.time()
+        _slow_tag = "（慢域）" if name in SLOW_DOMAINS else ""
+        _prog["current"] = {"i": _i, "name": name, "slow": name in SLOW_DOMAINS,
+                            "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "elapsed_s": 0.0}
+        _prog["domains"].append({"i": _i, "name": name, "state": "running",
+                                 "started_at": _prog["current"]["started_at"],
+                                 "seconds": None, "rc": None})
+        _progress_write(_prog_path, _prog)
+        _hb_stop = _heartbeat_start(_i, _n_total, name, t0, _prog_path, _prog)
         # 🔴 2026-11-08 加：**逐域进度行**（`IMP-20261102-15` / 老板原话「不用跑门禁了十几分钟
         # 都没有结果」）。此前域循环**零输出**，结果表要到全部跑完才打 ⇒ 外部无法区分
         # 「在跑慢域」与「挂死了」（历史事故：12.4 分钟一字不写，实际只是慢）。
         # 只加 stdout 行：**不改任何判据、不改 rc、不改域集**；`flush=True` 是重点（不然被缓冲掉）。
-        print(_progress_line(_i, _n_total, name, "start"), flush=True)
+        print(_progress_line(_i, _n_total, name + _slow_tag, "start"), flush=True)
         # 🔴 2026-10-14 加超时（起因：实测门禁在「Rust 四环 test」卡死 22 分钟、
         # CPU 零增长，而我当时误判成"卡死"并 kill 掉 —— 复盘发现真相是**慢**（策略层套件
         # 120s + 机械任务在并发争 I/O）。但"卡住无输出且无退出"这种形态必须能被区分出来：
@@ -4271,6 +4598,18 @@ def main() -> int:
             out_all += (f"\n⏱ 超时 {a.timeout}s 未退出（rc=124）—— 该域**没跑完**，"
                         f"不是通过；查它是不是卡在子进程/网络等待，或 --timeout 放宽")
         el = time.time() - t0
+        # 域结束：停心跳 + 进度文件记 rc/耗时（13-02 的"文件级可观测"就是这一行行堆出来的）
+        try:
+            _hb_stop.set()
+        except Exception:                                 # noqa: BLE001
+            pass
+        _prog["current"] = None
+        _prog["done"] = _i
+        try:
+            _prog["domains"][-1].update({"state": "done", "seconds": round(el, 1), "rc": rc})
+        except (IndexError, KeyError):
+            pass
+        _progress_write(_prog_path, _prog)
         tail = [ln.strip() for ln in out_all.splitlines() if ln.strip()][-1:] or ["（无输出）"]
         concl = scan_conclusion(out_all)      # 2026-10-20：可归因摘要（结论行优先，见 scan_conclusion）
         has_warn, has_skip = scan_verdict(out_all)
@@ -4353,6 +4692,24 @@ def main() -> int:
         print(f"♻️ 已复用 {len(_reuse_rec['doms']) - 1} 个域（绿 {_reused_ok}）"
               f"｜本轮实跑 1 个域「{WATER_DOMAIN}」")
 
+    # ── 分域耗时基线 + 慢域判读（30-11 ①④；只加读数/提示，**不动任何判据与 rc**）──────
+    _total_s = sum(float(r[2]) for r in rows)
+    _base = _load_baseline()
+    _slow = _slow_vs_baseline(rows, _base)
+    _base_path = _write_baseline(rows, _current_run_id(), _tier, _total_s)
+    _prog["state"] = "done"
+    _prog["total_seconds"] = round(_total_s, 1)
+    _prog["slow_vs_baseline"] = _slow
+    _progress_write(_prog_path, _prog)
+    if _slow:
+        print(f"\n⚠️ {len(_slow)} 个域慢于基线 2×（基线 = 上次全量："
+              f"{(_base.get('run_id') or '无')} / {_base.get('total_seconds')}s）：")
+        for _x in sorted(_slow, key=lambda d: -d["ratio"]):
+            print(f"   · {_x['name']}：本次 {_x['seconds']}s vs 基线 {_x['baseline_s']}s"
+                  f"（{_x['ratio']}×）")
+        print("   —— 判读：先看该域内层输出/进度文件，再决定是数据变大还是真退化；"
+              "**不改判据阈值**。")
+
     # 退出码语义只在**一处**算（2026-10-26 DEF-20261026-23 ②）。
     # 🆕 2026-11-12（DEF-20261112-06）：**先把域级结论落盘，再走人读/JSON 两个视图** ——
     #    `--json` 与表格都是"视图"，视图挂掉不许把结论一起带走（rc=3 只留给 main 自己崩）。
@@ -4361,35 +4718,43 @@ def main() -> int:
                     "finished_at": _reuse_rec.get("finish_ts"),
                     "forced_rerun": WATER_DOMAIN} if _reuse_rec else None)
     if a.json:
-        _payload = {"schema": 1, "ok": (_exit == 0), "command": "全项目门禁",
-                    "data": {"gates": [{"name": n, "rc": rc, "seconds": s, "why": w,
-                                        "tail": t, "conclusion": cd,
-                                        "verdict": verdict_of_rc(rc),
-                                        "warn": hw, "skip": hs}
-                                       for n, rc, s, w, t, hw, hs, cd in rows],
-                             "failed": [n for n, _, _ in failed],
-                             # 2026-11-19（Lead）：失败域的**完整内层 stdout** 落盘路径
-                             # （`_state/门禁/<runId>/<域slug>.log`；未写成 ⇒ log_path 为 None）。
-                             # 只增字段，不动 `failed` 原有形态（下游按名字取用不受影响）。
-                             "failed_domains": [{"name": n, "rc": rc,
-                                                 "log_path": _FAIL_LOGS.get(n)}
-                                                for n, rc, _ in failed],
-                             # 2026-10-27（DEF-20261026-23 ②）：rc=4「未跑完」单列
-                             "partial": [n for n, _, _ in partial],
-                             "warned": warned,
-                             "skipped_marked": [n for n, _, _, _, _, _, hs, _ in rows if hs],
-                             # 2026-11-12（老板拍 C）：复用当日已跑的可机器核对读数
-                             "reused": _reuse_info,
-                             "reuse_note": (_reuse_note or None),
-                             # 2026-11-12（DEF-20261112-06）：落盘路径（stdout 挂了也能找到）
-                             "summary_path": None}}
+        _pdata = {
+            "gates": [{"name": n, "rc": rc, "seconds": s, "why": w,
+                       "tail": t, "conclusion": cd,
+                       "verdict": verdict_of_rc(rc),
+                       "warn": hw, "skip": hs}
+                      for n, rc, s, w, t, hw, hs, cd in rows],
+            "failed": [n for n, _, _ in failed],
+            # 2026-11-19（Lead）：失败域的**完整内层 stdout** 落盘路径
+            # （`_state/门禁/<runId>/<域slug>.log`；未写成 ⇒ log_path 为 None）。
+            # 只增字段，不动 `failed` 原有形态（下游按名字取用不受影响）。
+            "failed_domains": [{"name": n, "rc": rc,
+                                "log_path": _FAIL_LOGS.get(n)}
+                               for n, rc, _ in failed],
+            # 2026-10-27（DEF-20261026-23 ②）：rc=4「未跑完」单列
+            "partial": [n for n, _, _ in partial],
+            "warned": warned,
+            "skipped_marked": [n for n, _, _, _, _, _, hs, _ in rows if hs],
+            # 2026-11-12（老板拍 C）：复用当日已跑的可机器核对读数
+            "reused": _reuse_info,
+            "reuse_note": (_reuse_note or None),
+            # 2026-11-12（DEF-20261112-06）：落盘路径（stdout 挂了也能找到）
+            # 2026-12-01（DEF-20261130-11 ①）：分域耗时基线 + 慢域判读
+            "total_seconds": round(_total_s, 1),
+            "domain_timings": {n: float(s) for n, rc, s, *_ in rows},
+            "slow_vs_baseline": _slow,
+            "excluded_slow": _excluded_slow,
+            "baseline_path": (str(_base_path) if _base_path else None),
+            "progress_path": (str(_prog_path) if _prog_path else None),
+            "summary_path": None,
+        }
         # summary 路径由 emit_summary 写盘后补进 payload（先落盘、后打印）
         _sp, _serr = persist_summary(rows, failed, partial, warned, tier=_tier,
                                      argv=sys.argv, exit_code=_exit, reuse=_reuse_info)
-        _payload["data"]["summary_path"] = (str(_sp) if _sp else None)
-        _payload["data"]["summary_error"] = _serr
+        _pdata["summary_path"] = (str(_sp) if _sp else None)
+        _pdata["summary_error"] = _serr
         try:
-            print(json.dumps(_payload, ensure_ascii=False))
+            _emit_env("全项目门禁", _exit == 0, data=_pdata)
         except OSError as _e:                          # noqa: F841
             _stdout_dead(_e, _sp, _serr)
         return int(_exit)
@@ -4399,6 +4764,18 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    if _IS_PROBE:                     # 探测型：不写 run.start / run.finish（见 _PROBE_TOKENS 注释）
-        sys.exit(main())
-    sys.exit(_LOG.run(main))          # rc 落账（run.finish）；日志见 logs\<日期>\<run_id>.jsonl
+    # 🔴 DEF-20261113-02：运行中 stdout 断管 ⇒ 收口成 abort 记录 + rc=3（**不再带死管道跑到底**）。
+    #    为什么放在最外层：断管可能发生在任意一次 print（域进度、收尾表、JSON 信封）。
+    try:
+        if _IS_PROBE:                     # 探测型：不写 run.start / run.finish（见 _PROBE_TOKENS 注释）
+            sys.exit(main())
+        sys.exit(_LOG.run(main))          # rc 落账（run.finish）；日志见 logs\<日期>\<run_id>.jsonl
+    except _StdoutDead as _e:
+        _ap = _write_abort(_current_run_id(), "stdout_dead", "runtime", str(_e), sys.argv[1:])
+        try:
+            sys.__stderr__.write(f"[门禁] 运行中 stdout 断管（{_e}）—— "
+                                 f"abort 记录 {_ap}；结论/进度见 _state\\门禁；rc=3\n")
+            sys.__stderr__.flush()
+        except Exception:                                 # noqa: BLE001
+            pass
+        sys.exit(3)
