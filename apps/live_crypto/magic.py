@@ -2664,6 +2664,10 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
         #    而轮明细里连"这一轮有没有记资金费"都看不出来。只留小摘要（不要塞整段 rows）。
         "funding_sync": _funding_sync_summary(out),
         "cache": out.get("cache"),
+        # 🔴 2026-12-02：**每轮对时读数**进轮明细（`offset_ms` / `rtt_ms` / `error`）。
+        #    没有它，"这轮 -1021 到底是时钟偏了还是签名错"只能靠人去猜；
+        #    有了它，`offset_ms` 突然变大就是根因证据（本机实测偏 37.4 秒）。
+        "time_sync": out.get("time_sync"),
     }
     path = st / "magic_rounds.jsonl"
     prev_gross: float | None = None
