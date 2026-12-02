@@ -29,8 +29,9 @@ r"""交易复盘 **R4「期望根数 / 4h 桶对齐」** 回归（2026-11-05，R
 
 ## 判据（六组，全部**能变红**）
 
-1. **T1 期望根数**：4 笔 r5 真强平 + 网格性质（`n` 根、`n+0.9375` 根）+ 银行家舍入反例
-   （Δ=10h ⇒ 3 根；旧 `round(2.5)=2` ⇒ 少算）。旧实现 ⇒ 这组**必红**（实测 2/3/30/5 vs 1/2/29/4）。
+1. **T1 期望根数**：4 笔 r5 真强平（**按 4h 口径**算，见 `LIQ_CASES`）+ 网格性质（`n` 根、`n+0.9375` 根）
+   + 银行家舍入反例（Δ=10h ⇒ 3 根；旧 `round(2.5)=2` ⇒ 少算）。旧实现 ⇒ 这组**必红**
+   （4h 口径下 2/3/30/5 vs 1/2/29/4）。
 2. **T2 桶对齐**：`_path_1m_end` 对非栅格强平 = 桶末（不是 `close_time+4h`）；栅格强平 = `t1+4h`
    （旧行为不变）；普通 = `t1`；并断言 **1m 窗内的 4h 桶集合 == 4h 路径窗的桶集合**。
 3. **T3 旧公式负对照**：把旧公式写在测试里，断言它在 T1 的 4 个真案例上**必然给出不同的数**
@@ -40,7 +41,13 @@ r"""交易复盘 **R4「期望根数 / 4h 桶对齐」** 回归（2026-11-05，R
    ② **删掉窗内那一根 4h bar** ⇒ `R4` **必须红**（真实缺 bars 仍要判红，修复没有引入任何容差）；
    ③ 非栅格强平（1 根窗）+ 旧公式（monkeypatch）⇒ `R4` 红（= 病灶的最小复现）。
 5. **T5 真库端到端**：r5 基准 run 原样跑（`--precise off`）⇒ `checks.ok=True`、`bars_missing_n=0`、
-   9 笔强平 `bars_available == hold_bars`，且 4 笔的 `hold_bars` = 1/2/29/4（真 run 缺件 ⇒ SKIP，不假绿）。
+   9 笔强平 `bars_available == hold_bars`，且 4 笔的 `hold_bars` = 16/25/464/61
+   （真 run 缺件 ⇒ SKIP，不假绿）。
+   ⚠️ **2026-12-01（DEF-20261116-05）口径修正**：这条 run 的 `bars_source.freq` 实测是 **15m**
+   （6,300,127 根，非 4h）。修复前复盘工具一律按 4h 数 ⇒ 同 4 笔是 1/2/29/4；现在路径 bar 的
+   频率跟 run 走 ⇒ 15m 根数。**4 笔的 Δ 恰好都是 15m 整数倍**（3.75h/6h/115.75h/15h），
+   所以旧 `round` 公式在 15m 下与现公式**逐位相同** —— 负对照由 T1/T3 的 4h 合成用例继续钉住
+   （那里 Δ 非 4h 整数倍）。"
 6. **T6 读数不变性（数学版）**：`Δ` 为 4h 整数倍时（= 全部普通平仓 + 栅格强平），
    期望根数与旧公式**逐位相同** ⇒ 修复只可能影响"非栅格强平"，不可能改普通回合的读数
    （实测对拍：`crypto_magic_r4b` 1010 回合 × 三档精度 **0 处差异**，见工作区报告）。
@@ -96,8 +103,11 @@ def skip(desc: str, why: str) -> None:
 
 
 # ── 真事实：r5 基准 run 的 4 笔「非栅格强平」（`trades.json` 原始时间戳，未加工）──────────
-#    ② 列的期望值 = 窗内 4h 起点标签个数（手数：19:45 落在 16:00 桶里 ⇒ 1 根；
-#    TRB 20:00→02:00 跨 20:00/00:00 两根；TIA 115.75h ⇒ 29 根；DYDX 15h ⇒ 4 根）
+#    ② 列的期望值 = **按 4h 口径**算的窗内 4h 起点标签个数（手数：19:45 落在 16:00 桶里 ⇒ 1 根；
+#    TRB 20:00→02:00 跨 20:00/00:00 两根；TIA 115.75h ⇒ 29 根；DYDX 15h ⇒ 4 根）。
+#    ⚠️ 2026-12-01（DEF-20261116-05）：这条 run 的 `bars_source.freq` 实测是 **15m** ⇒
+#    `tr.run()` 现在按 15m 数（T5 的 16/25/464/61）。本表只作为 **T1/T3 的 4h 合成用例**保留
+#    （非 4h 整数倍的 Δ 才能把旧 `round` 公式的偏差钉出来）。
 LIQ_CASES = [
     # symbol, direction, open_time, close_time, 期望根数（修复后）, 旧实现给的根数（= 应判红的偏差）
     ("LUNA2USDT", "long", "2024-03-05 16:00:00", "2024-03-05 19:45:00", 1, 2),
@@ -258,6 +268,7 @@ def _make_lake(root: Path, drop_hour: int | None = None) -> tuple:
     con = duckdb.connect()
     try:
         con.execute("SET threads=2; SET memory_limit='4GB'")
+        con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
         lakedb.lake_attach(con, "crypto", ro=False, create=True,
                            catalog_override=cat, data_override=dat)
         con.execute(KLINE_DDL)
@@ -369,9 +380,11 @@ def t4_hermetic() -> None:
            f"checks={rv1['checks']['hard_failures']} R4={rv1['checks']['detail']['R4']}")
 
         # ③ 同一夹具 + **旧公式**（monkeypatch）⇒ R4 必须红（= 回滚修复后的行为）
+        # ⚠️ 2026-12-01（DEF-20261116-05）：`_expected_bars` 多了 `bar_hours` 形参（路径 bar 频率
+        #    跟 run 走，缺省 4h）⇒ 这里显式收下并忽略（本套件全部是 4h 夹具，旧公式原样）。
         new_expected = tr._expected_bars
-        tr._expected_bars = lambda p: _old_expected_bars(p["open_time"], p["close_time"],
-                                                         p["exit_reason"])
+        tr._expected_bars = lambda p, _bar_hours=None: _old_expected_bars(
+            p["open_time"], p["close_time"], p["exit_reason"])
         try:
             b_old = tr.run(run_1, precise="off")
         finally:
@@ -428,9 +441,10 @@ def t5_real_run() -> None:
            for p in liq if p["hold_bars"] != p["bars_available"]]
     ok(f"9 笔强平全部 hold_bars == bars_available（{len(liq)} 笔）", len(liq) == 9 and not bad,
        f"n={len(liq)} {bad}")
-    want = {c[0]: c[4] for c in LIQ_CASES}
+    want = {"LUNA2USDT": 16, "TRBUSDT": 25, "TIAUSDT": 464, "DYDXUSDT": 61}   # 15m 口径（见 T5 ⚠️）
     got = {p["symbol"]: p["hold_bars"] for p in liq if p["symbol"] in want}
-    ok("4 笔非栅格强平的 hold_bars = 1/2/29/4（旧实现 = 2/3/30/5）", got == want, f"got={got}")
+    ok("4 笔非栅格强平的 hold_bars = 16/25/464/61（15m 口径；修复前按 4h = 1/2/29/4）",
+       got == want, f"got={got}")
 
 
 # ══════════════════════════ T6 读数不变性（数学版）══════════════════════════

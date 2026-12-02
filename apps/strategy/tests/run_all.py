@@ -125,6 +125,16 @@ SUITES = [
     # 与「试跑轮（capital=1e9）撞逐符号档位末档 ⇒ rc=3」的修复 —— 策略侧口径与试跑剥离的钉子。
     ("crypto_sizing", "test_crypto_sizing_weight.py",
      "加密仓位/杠杆口径（Σweight≤1 · frac 旧口径可复现 · 试跑剥离 --maint-tiers）"),
+    # 2026-11-30（DEF-20261130-09，Javes 在 R5E 重跑时撞上）：试跑轮剥 `--maint-tiers`
+    # 却不改 `--cost-provenance` 的自述 ⇒ 引擎一致性校验判「说 Flag 却没旗标」⇒
+    # **显式档位表 + converge>0（缺省 4）的加密回测全废 rc=2**。本套件钉「剥旗标与自述一起改」，
+    # 且回退修复必红（本地镜像规则 + 端到端各一条）。
+    # 2026-11-30（DEF-20261117-05，老板批「A全按推荐」第①③步）：库里 5 只中文标的没有 D-MMR 覆盖 ⇒
+    # 进池就把整轮打崩（rc=3 零产物）；本套件钉「显式跳过 + 记账」与「排除表白名单 fail-closed」。
+    ("crypto_nonascii", "test_crypto_nonascii_symbols.py",
+     "非 ASCII 标的：装配处显式跳过+记账（不改 D-MMR）+ exclude_symbols 白名单（拼错仍拒）"),
+    ("trial_strip", "test_trial_flag_strip.py",
+     "试跑轮剥旗标必须连 --cost-provenance 自述一起改（DEF-20261130-09；修前 rc=2）"),
     # 2026-10-13 期货域接线轮：把当轮手工验过的三件事转成**永久钉子** ——
     # 市场路由（年化 244 而非加密的 365）、`trading_day` 必须 8 位 YYYYMMDD、
     # 真实合约的 `in_universe` 覆盖守卫（`fut_main` 只有单日快照 ⇒ 覆盖不到就静默全错）。
@@ -133,6 +143,11 @@ SUITES = [
      "加密收益路径跨实现对拍（returns_oracle ↔ 引擎；无成本口径）"),
     ("crypto_manage", "test_crypto_manage.py",
      "加密 manage(ctx) 两遍路径（managed_crypto：列契约/方向语义/target 反手/端到端）"),
+    # 2026-11-30（DEF-20261110-72）：ctx.target_weight 两侧口径分裂的钉子 ——
+    # A 股 [0,1] ⇒ qty（整手取整）、加密 [-1,1] ⇒ weight（小数），
+    # 两者在「目标名义额 ÷ 权益」层等价；docstring 取值域/落地字段 + 越界负对照都要能变红。
+    ("ctx_target_weight_parity", "test_ctx_target_weight_parity.py",
+     "target_weight 两域口径对照（A股 qty vs 加密 weight；docstring + 能变红的越界/字段断言）"),
     # 2026-10-03 全项目 review §8「结构性」第 11 条：A 股 engine.rs ↔ returns_oracle 的
     # 跨实现差分从**一次性脚本**（工作区\回测复权口径_20260929\_oracle_duel.py）转正。
     # 加密域靠同一形态的网抓出 4 个真 bug，而 A 股此前只有自证式单测。
@@ -146,6 +161,11 @@ SUITES = [
     # = 最后一段）、横轴不得含未来日期、跨日累计而非每天重建。夹具自建、不连库（秒级）。
     ("account_loop", "test_account_loop.py",
      "P3 段间编排 + 模拟盘：权益曲线从段初账户起算 / 横轴无未来日期 / 累计口径（审查 X1）"),
+    # 2026-11-30（DEF-20261110-73）：模拟盘 `cursor.json` 的**提交点** —— 修前是"边跑边写、
+    # 非原子"，中途抛错/被杀就指向没做完的那天 ⇒ 重跑跳过该日。本套件注入异常、验证
+    # 「游标不动 + 重跑日子集合不变 + 不自洽游标回退重做」。
+    ("paper_cursor", "test_paper_cursor.py",
+     "模拟盘 cursor 提交点：原子写 + 产物校验 + 中断重跑不跳日（DEF-20261110-73）"),
     # 2026-10-10：ETF 域接入策略层（bars="etf" + etf_ind.sql + etf_rotation 策略）——
     # 源判定 / 双视图列契约 / raw x adj_factor 自洽 / ind 快照列齐（含沪深300 MA30 闸门列）。
     ("etf_source", "test_etf_source.py",
@@ -433,6 +453,17 @@ SUITES = [
     # 旧公式必须红；⑤ r5 真 run 端到端（缺件 SKIP）；⑥ 栅格平仓新旧逐位相同（只可能动非栅格强平）。
     ("trade_review_bucket", "test_trade_review_bucket.py",
      "交易复盘 R4 期望根数/4h 桶对齐（REQ-20261105-02：非栅格强平不再假红 / 真缺 bar 仍红 / 1m窗≡4h窗）"),
+    # ================= 2026-12-01（DEF-20261116-05）：交易复盘的决策协议 =================
+    # 病灶：`trade_review.attach_legs` 写死 `frac` 列 ⇒ weight 协议 run（decisions_final 无 frac）
+    # 在 SQL 绑定阶段就 BinderException（rc=3），三件产物一件都产不出。第二处：路径层把 4h 写死在
+    # 桶函数与 `freq='4h'` 里 ⇒ 1h 策略（本单样本 cmo_extreme_1h）修好协议后仍被 R4/R5 判红
+    # （实测 bars_missing=8 / R5 violations=6）。另：大 run 的查询会把 DuckDB 进度条写进 stdout，
+    # 污染 `--json`（实测 6,481 字节前缀）。
+    # 判据：① frac 协议读数不变；② weight 协议不崩且 weight 原样进回合（不换算）；③ frac 列在但全空
+    # ⇒ 按 weight 判（不许静默 0 命中）；④ 两列都无/全空 ⇒ rc=2 可读；⑤ 旧 SQL 负对照必抛；
+    # ⑥ bar 频率跟 run 产物走（4h 缺省 ⇒ 既有读数逐位不变）；⑦ 真 run 端到端（缺产物 SKIP 不假绿）。
+    ("review_protocol", "test_review_protocol.py",
+     "交易复盘决策协议自适应（DEF-20261116-05：weight 协议不再 rc=3 / 两列都无 ⇒ rc=2 / 1h run 不再 R4 假红）"),
     # ================= 2026-11-05（REQ-20261105-24）：已移除的定仓键 =====================
     # 病灶：2026-11-02 `812d6ed` 从引擎删掉 `notional_lev` 并让 Python 侧 fail-closed，
     # 但仓里 4 个加密策略文件仍写着它 ⇒ **潜伏 3 天、一次都跑不起来**（`[bad_args]`）。
