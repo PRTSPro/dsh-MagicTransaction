@@ -3931,7 +3931,14 @@ def self_test() -> tuple:
         #    ⇒ 旧口径把「103 次 delegate_work」报成「回传 0」。这里用夹具轨迹钉死：
         #    ① 有 `delegate_work` 的会话必须被单列（段数/次数都对）；
         #    ② 只读工具（没派活）的会话**不许**被算进群聊栏；
-        #    ③ 负例：把那段会话从输入拿掉 ⇒ 计数归 0（证明不是恒真）。
+        #    ③ 负例：把那段会话从输入拿掉 ⇒ 计数归 0（证明不是恒真）；
+        #    ④ md 三行必须真渲染出来（读数对了、正文没接上 = 假绿）。
+        #    🔴 性能（2026-12-02 修，Builder 报 17× 回归）：本段**不许**读真实原始流 ——
+        #       `build_wrap` 默认会起 node 解 `~/.dsh/sessions/--E-A-data--`，按日期 3~60s
+        #       （旧日期 `2026-10-15` 实测 57s/次，两次 = +120s）。夹具传 `with_stream=False`。
+        #       为什么不改成只测纯函数 `group_delegate_sessions()`：本单的病灶恰恰是**接线**
+        #       （函数写对了、主路径没接上才会报 0）；只测纯函数会重演「单测绿、主路径没接」，
+        #       所以这里保留 `build_wrap` 的**真实接线**（by_sid → readings → md），只关掉最贵的那步。
         _GD = "2026-10-15"
         gwrap2 = tmp / "groupwrap"
         (gwrap2 / "报告" / "复盘" / _GD).mkdir(parents=True, exist_ok=True)
@@ -3945,18 +3952,36 @@ def self_test() -> tuple:
         (gtr / "session-soloB.jsonl").write_text(
             json.dumps({"time": _gts, "name": "read", "args": "{}"}) + "\n",
             encoding="utf-8")
-        _gw1 = build_wrap(gwrap2, _GD, external=False, with_audit=False)["readings"]
+        _gw1w = build_wrap(gwrap2, _GD, external=False, with_audit=False, with_stream=False)
+        _gw1 = _gw1w["readings"]
         chk("㉖ 群聊/团队：有 delegate_work 的会话被单列（1 段 / 1 次）",
             _gw1.get("n_group_sessions") == 1 and _gw1.get("n_group_delegate_work") == 1,
             str(_gw1.get("group_sessions"))[:200])
         chk("㉖ 只读会话（没派活）不被算进群聊栏",
             all("soloB" not in (g.get("id") or "") for g in (_gw1.get("group_sessions") or [])),
             str(_gw1.get("group_sessions"))[:200])
+        _gmd1 = _wrap_render_md(_gw1w)
+        chk("㉖ md 三行真渲染：栏 / 派活最多 / 口径说明（读数对但正文没接 = 假绿）",
+            ("群聊/团队会话" in _gmd1) and ("**1 段 / 1 次**" in _gmd1)
+            and ("不是 DSH 子代理" in _gmd1) and ("groupA" in _gmd1),
+            ("命中栏=%s 次数行=%s 口径=%s"
+             % ("群聊/团队会话" in _gmd1, "**1 段 / 1 次**" in _gmd1, "不是 DSH 子代理" in _gmd1)))
         (gtr / "session-groupA.jsonl").unlink()
-        _gw2 = build_wrap(gwrap2, _GD, external=False, with_audit=False)["readings"]
+        _gw2w = build_wrap(gwrap2, _GD, external=False, with_audit=False, with_stream=False)
+        _gw2 = _gw2w["readings"]
         chk("㉖ 负例：拿掉该会话 ⇒ 群聊栏归 0（不是恒真）",
             _gw2.get("n_group_sessions") == 0 and _gw2.get("n_group_delegate_work") == 0,
             str(_gw2.get("group_sessions"))[:160])
+        _gmd2 = _wrap_render_md(_gw2w)
+        chk("㉖ 负例：md 也要写 0 段 / 0 次 + 明说「已扫轨迹、真没有派活」",
+            ("**0 段 / 0 次**" in _gmd2) and ("真没有派活" in _gmd2),
+            ("0段行=%s 已扫行=%s" % ("**0 段 / 0 次**" in _gmd2, "真没有派活" in _gmd2)))
+        # ㉖b（2026-12-02 实修）：无审计证据时 md 那行 `%PY%` 曾被 `%` 格式化吃掉 ⇒
+        #   `ValueError: unsupported format character 'P'`（夹具此前从不渲染 md，所以没暴露；
+        #   生产上 audit 自愈失败时同样会崩）。修法 = 写成 `%%PY%%`。这条钉住它。
+        chk("㉖b 无审计证据时 md 仍能渲染（`%PY%` 不许被 `%` 格式化吃掉）",
+            ("%PY% .agents" in _gmd1) and ("这不是绿灯" in _gmd1),
+            "命中=%s" % ("%PY% .agents" in _gmd1))
 
         # ⑭ 收尾判据（老板 2026-10-15：不想再看到"未实施的工单"）—— 已批项跨天必须红
         from datetime import date as _d
@@ -4847,7 +4872,7 @@ def _wrap_render_md(w: dict) -> str:
     if not w.get("audit_evidence"):
         L.append("⚠️ **会话审计证据包缺失**（`%s`）⇒ 三态/失败按粗因/失败样本**读不到**，本节按台账兜底。"
                  % w["audit_evidence_expected"])
-        L.append("   补：`%PY% .agents\\Agent\\会话审计\\lib\\证据包.py --workspace E:/A-data --day %s`（≈16s）。**这不是绿灯。**" % w["date"])
+        L.append("   补：`%%PY%% .agents\\Agent\\会话审计\\lib\\证据包.py --workspace E:/A-data --day %s`（≈16s）。**这不是绿灯。**" % w["date"])
         sh = w.get("audit_selfheal")
         if sh:
             L.append("   本轮自愈尝试：%s" % ("成功" if sh.get("ok") else "**失败** — %s"
@@ -4947,8 +4972,14 @@ def _wrap_render_md(w: dict) -> str:
     return "\n".join(L)
 
 
-def build_wrap(root: Path, d: str, external: bool = True, with_audit: bool = True) -> dict:
-    """拼「会话收尾清单」（机械层）。只读；不写任何库、不碰生产台账。"""
+def build_wrap(root: Path, d: str, external: bool = True, with_audit: bool = True,
+               with_stream: bool = True) -> dict:
+    """拼「会话收尾清单」（机械层）。只读；不写任何库、不碰生产台账。
+
+    `with_stream=False`（**只给自检夹具用**）：跳过原始会话流解码 —— 那一步起 node 读
+    **真实**的 `~/.dsh/sessions/--E-A-data--`，按日期 3~60s 不等，夹具不该读用户真实会话。
+    跳过时 `stream` 返回与早退分支同形状的空读数（`note` 会写明未读，不是"没有"）。
+    """
     if not DAY_RE.match(d):
         raise ValueError("bad date %r" % d)
     lg = scan_logs(root, d)
@@ -5019,7 +5050,12 @@ def build_wrap(root: Path, d: str, external: bool = True, with_audit: bool = Tru
     # —— **原始会话流**（唯一能拿到未截断 `todo_write` 参数与 `agent/inbox/spliced` 回传的通道）
     #    为什么必须下沉：轨迹 args 被 `arg_summary` 截断到 220 字 ⇒ json 必失败 ⇒ 待办**假 0**
     #    （实测截断率 12/12；真值 10-16=24 / 10-17=7 条）；md 尾启发式只命中 6/39 段。
-    stream = _wrap_stream_scan(root, d)
+    if with_stream:
+        stream = _wrap_stream_scan(root, d)
+    else:
+        # 夹具路径：不碰真实会话存储（形状与 `_wrap_stream_scan` 的早退分支一致）
+        stream = {"todos": [], "msgs": [], "n_msg_total": 0, "n_sessions": 0,
+                  "n_sessions_with_todo": 0, "note": "with_stream=False（夹具路径，未读原始流）"}
     stream_todos = stream.get("todos") or []
     stream_msgs = stream.get("msgs") or []
 
