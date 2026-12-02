@@ -579,8 +579,13 @@ def recast_landed_baseline(repo: Path, tickets: list[dict], dirty: dict[str, str
     **不许靠重铸把它们登记成"存量"**（那正是"点一下全绿"的后门）。首次建档（文件不存在）不设限。
     """
     rows = _landed_hits(tickets, dirty, repo, today, days, last=last, touched=touched)
-    cur = {f"{tid}|{rel}": {"status": st.strip(), "closed": closed}
-           for tid, closed, rel, st in rows}
+    _ex = load_landed_exempt()
+    cur = {}
+    for tid, closed, rel, st in rows:
+        _k = f"{tid}|{rel}"
+        if str(_ex.get(_k) or _ex.get(rel) or "").strip():
+            continue                                    # 已登记豁免的不进存量（与判定同口径）
+        cur[_k] = {"status": st.strip(), "closed": closed}
     old = load_landed_baseline(path)
     added = sorted(set(cur) - set(old)) if old else []
     if added:
