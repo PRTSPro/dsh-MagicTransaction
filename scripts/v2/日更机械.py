@@ -8206,6 +8206,43 @@ def _selftest() -> int:
         _d4 = resume_decision("cryptobatch", "2026-11-30", ["b0", "b1"], root=_croot)
         chk("⑳r-4 域隔离：cryptobatch 没有游标 ⇒ 全跑，不被 cryptoarchive 的游标影响",
             _d4["cursor"] == "missing" and not _d4["skip"], _d4)
+        # ⑳r-6 🔴 2026-12-02（DEF-20261112-11 ②）：acceptance 点名的是「注入 b6 失败后 --phase cryptobatch
+        #   --resume 只执行未完成步、b0~b4 不重跑」，但 b5/b6 已于 2026-10-31 拆到 cryptoarchive（14:00）⇒
+        #   把同一条语义**钉在 cryptobatch 相位本身**：注入 b1 失败，已 ok 的 b0b/b0c/b0d 必须不重跑。
+        #   `b0` 走数据复核（`_resume_data_ok` 查 raw 目录）⇒ 它 skip 与否取决于真实落盘，
+        #   所以断言写成「与复核结论一致」，而不是写死 skip —— 这样用例不依赖某天的 raw 是否还在。
+        _cpb = cursor_file("cryptobatch", _croot)     # cryptobatch 是**另一个**游标文件（按相位分文件）
+        _cpb.parent.mkdir(parents=True, exist_ok=True)
+
+        def _wcur_b(doc):
+            _cpb.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+        _wcur_b({"schema": CURSOR_SCHEMA, "phase": "cryptobatch", "day": "2026-11-30",
+                 "steps": {"b0": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b0b": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b0c": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b0d": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b1": {"state": "fail", "rc": 1, "at": "t1", "elapsed_s": 1}}})
+        _d6 = resume_decision("cryptobatch", "2026-11-30",
+                              ["b0", "b0b", "b0c", "b0d", "b1", "b2"], root=_croot)
+        _ok_b0, _why_b0 = _resume_data_ok("b0", "2026-11-30")
+        _exp_skip = sorted(["b0b", "b0c", "b0d"] + (["b0"] if _ok_b0 else []))
+        _exp_run = (["b1", "b2"] if _ok_b0 else ["b0", "b1", "b2"])
+        chk("⑳r-6（11-12-11 ②）注入 b1 失败 + 游标 b0b/b0c/b0d ok ⇒ `--resume` 只跑 b1 及下游，"
+            "b0b~b0d 不重跑；b0 按数据复核结论（真落盘才跳）",
+            _d6["cursor"] == "ok" and sorted(_d6["skip"]) == _exp_skip
+            and _d6["run"] == _exp_run, (_d6, _why_b0))
+        # 负例（能变红）：把 b1 也记成 ok ⇒ 它会被一起跳过 ⇒ 上面的 run 断言立刻红。
+        _wcur_b({"schema": CURSOR_SCHEMA, "phase": "cryptobatch", "day": "2026-11-30",
+                 "steps": {"b0": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b0b": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b0c": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b0d": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b1": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1}}})
+        _d7 = resume_decision("cryptobatch", "2026-11-30",
+                              ["b0", "b0b", "b0c", "b0d", "b1", "b2"], root=_croot)
+        chk("⑳r-6' 反证：b1 也记 ok ⇒ 它必须进 skip（证明上一条不是恒真）",
+            "b1" in _d7["skip"] and _d7["run"] == ([ "b2"] if _ok_b0 else ["b0", "b2"]), _d7)
         _va = summarize([{"id": "b1", "rc": 1, "state": "fail", "critical": True}])
         _vb = summarize([{"id": "b1", "rc": 0, "state": "ok", "critical": True}])
         chk("⑳r-5 域 A 失败不影响域 B：两个域各自 summarize 互不污染（A=FAIL / B=PASS）",
