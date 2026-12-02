@@ -101,6 +101,28 @@ def _apps_dir() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
+def _ensure_time_sync(client) -> dict:
+    """每轮开头与交易所**对时**（`tick.py` 同口径；`intraday` 会把它记进 `time_sync`）。
+
+    🔴 2026-12-02（档 2 实测抓到，DEF-20261115-03 收尾时一起修）：
+    `UmClient` 的**签名时间 = 本地墙钟 + `time_sync.offset_ms`**，而新进程 `offset_ms=0`。
+    本机实测时钟比 testnet **慢 37.4 秒**（`offset_ms=37428`）⇒ **每轮首个签名请求必吃
+    `-1021 INVALID_TIMESTAMP`**。`tick.py:684` 每轮会 sync、`intraday.py:849` 会记，
+    **只有 magic 漏了** —— 容器是 UTC 对时的所以从没暴露，但本机/边缘机器上会把 magic 轮判红。
+
+    ⚠️ 刻意**不**在 `binance_um` 里做 `-1021` 自动重同步：那会把"时钟偏了"这个根因
+    掩盖成偶发噪声（见该模块 §5）。对时是**调用方的每轮职责**。
+
+    失败**不阻断本轮**（只把原因带出去，由轮明细留痕）—— 与 `tick` 的 best-effort 同口径。
+    """
+    try:
+        t = client.sync_time()
+        d = t.to_dict() if hasattr(t, "to_dict") else {"offset_ms": getattr(t, "offset_ms", None)}
+        return d
+    except Exception as e:                                    # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {str(e)[:160]}"}
+
+
 def _state() -> Path:
     return Path(os.environ.get("ADATA_STATE_DIR") or os.environ.get("LIVE_DATA") or ".")
 
@@ -1996,6 +2018,9 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     # 🔴 **执行/账户客户端 = 引擎 env（生产 testnet）** —— 下单、持仓、强平价只走它。
     client = UmClient(env=env, recv_window_ms=60_000, budget_s=300.0,
                       bucket=make_bucket())
+    # 🔴 2026-12-02：**每轮先对时**（与 `tick.py:684` 同口径）。少了这一行，时钟偏移的主机上
+    #    每轮首个签名请求必吃 `-1021`（本机实测偏 37.4 秒）。读数进轮明细，便于事后判"是不是时钟问题"。
+    out["time_sync"] = _ensure_time_sync(client)
     # 🔴 **取数客户端 = 主网公开端点**（2026-11-05 换源；`ADATA_BARS_ENV` 可退 testnet，只影响行情）。
     #    两者**不许合并**：把下单指到主网 = 打到真钱账户（见 `_bars_client` 上方的解耦说明）。
     bars_src = bars_env()
