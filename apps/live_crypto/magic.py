@@ -89,6 +89,18 @@ def _root() -> Path:
     return Path(env) if env else Path(__file__).resolve().parents[2]
 
 
+def _apps_dir() -> Path:
+    """**代码树**里的 `apps/`（`strategy` 包所在）—— **不是**数据根下的 `apps`。
+
+    🔴 2026-12-02（DEF-20261103-22 排查中实测）：旧实现是 `_root() / "apps"`，而 `_root()`
+    优先取 `ADATA_ROOT`（**数据根**）。双根环境（worktree：代码在 `E:\\A-data-wt\\<车道>`、
+    数据在 `E:\\A-data`）下它把**主仓** apps 插到 `sys.path[0]` ⇒ 本进程之后 `import live_core`
+    拿到主仓那份旧代码（实测：工作树 P4 用主仓 `live_core.health`，新判据直接 ImportError）。
+    代码依赖按本文件所在树解析；数据路径继续走 `_root()`。
+    """
+    return Path(__file__).resolve().parents[1]
+
+
 def _state() -> Path:
     return Path(os.environ.get("ADATA_STATE_DIR") or os.environ.get("LIVE_DATA") or ".")
 
@@ -1600,7 +1612,7 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
     "as_of": "...", "sizing": "weight" | "frac_x_lev", "gross": float,
     "rows": int, "seconds": float, "weight_rebalance": bool}`。
     """
-    apps = _root() / "apps"
+    apps = _apps_dir()
     if str(apps) not in sys.path:
         sys.path.insert(0, str(apps))
     from strategy.loader import load                    # noqa: PLC0415
@@ -1881,7 +1893,7 @@ def _single_flight_magic(fn):
     def wrapper(*a, **kw):
         try:
             # `live_core` 与 `live_crypto` 同级（都在 `<repo>/apps/` 下）⇒ 导入前先把 apps 放进 sys.path
-            _apps = str(_root() / "apps")
+            _apps = str(_apps_dir())
             if _apps not in sys.path:
                 sys.path.insert(0, _apps)
             from live_core.state_lock import LockHeld, single_flight   # noqa: PLC0415
@@ -2284,6 +2296,22 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                              dry=bool(dry_run))
 
     tgts = res["targets"]
+    # 🔴 2026-12-02（C1-b，实盘重构档 1）：**"持仓但策略这一轮完全没提它"必须可见**。
+    #    口径：`targets` 只含策略**表态过**的标的（显式 0 也在内，`map_targets` 保证）；
+    #    `targets_absent` 只含"有行但数据异常/回溯不到尺寸"的标的。两者都不在的持仓 ⇒
+    #    `plan_orders(absent="skip")` 会**静默不动**它，而轮明细里一个字都没有 ⇒
+    #    "这只仓为什么一直不动"只能靠人去翻决策表（真坑：策略改了 universe 之后残仓永存）。
+    #    **只做留痕**：不改任何执行行为（旁证 = `test_exec_parity` P2/P3 钉住"缺席不下单"）。
+    _stated = set(tgts) | set((out.get("targets_absent") or {}).get("symbols") or [])
+    _held = sorted({str(p.get("symbol")) for p in (positions or [])
+                    if p.get("symbol") and abs(_amt(p)) > 0})
+    _unstated = [s for s in _held if s not in _stated]
+    out["targets_unstated_held"] = {
+        "n": len(_unstated), "symbols": _unstated[:20], "held_n": len(_held),
+        "why": "持仓既不在 targets（含显式 0）也不在 targets_absent ⇒ 本轮不动、且原明细里看不见"}
+    if _unstated:
+        print(f"[targets] ⚠ {len(_unstated)} 只**持仓但策略没表态** ⇒ 本轮不动：{_unstated[:8]}"
+              f"（明细字段 targets_unstated_held）", file=sys.stderr)
     if exec_on and equity is None:
         # 双保险：免账户分支永远不许走到下单（没有权益就没有尺寸口径）
         exec_on = False
@@ -2291,8 +2319,13 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
         out.setdefault("warnings", []).append("无权益（免账户分支）⇒ 强制 exec_on=False，不下单")
     if exec_on:
         px = _price_of(client, list(tgts))
+        # 🔴 C1-a（2026-12-02）：`absent` **显式写出**、不靠缺省值。
+        #    语义 = 「缺席（不在 targets）⇒ 本轮不动」，与
+        #    `tick.py` / `strategy_bridge.py` 同一个显式口径（三引擎同一张语义表，见 tick 模块头）。
+        #    🔴 **任何路径都不许改成 `absent="close"`**：那会把"数据抖一下就全平"放回来
+        #    （2026-10-27 实测事故），`test_exec_parity` 的 P2 就是钉这条的。
         plans = ex.plan_orders(tgts, equity=equity, positions=positions,
-                               price_of=px, limits=limits)
+                               price_of=px, limits=limits, absent="skip")
         # 流动性白名单：2026-10-27 老板拍板改口径（DEF-20261027-13）——
         # 绝对下限（倍率 × 单笔最大名义）+ **live 公开端点的真量**，不再用 testnet 假量/跨市场 top_n。
         allowed = liquidity_whitelist(client, limits, state=st)
@@ -2590,6 +2623,10 @@ def _append_round_log(st: Path, out: dict, *, cur_bar_ms: int,
             str(k) for k, v in (out.get("targets") or {}).items()
             if abs(float(v)) <= 1e-9)[:200],
         "targets_absent_symbols": ((out.get("targets_absent") or {}).get("symbols") or [])[:20],
+        # 🔴 C1-b（2026-12-02）：**持仓但策略完全没表态**的标的（既非显式 0、也不在 absent）。
+        #    只留痕、不改行为；没有它，这类残仓在"该平没平"判据里两头都看不见
+        #    （`targets_zero_symbols` 只收显式 0，`targets_absent_symbols` 只收数据异常）。
+        "targets_unstated_held": out.get("targets_unstated_held"),
         "targets_expired_symbols": ((out.get("targets_expired") or {}).get("symbols") or [])[:20],
         "reconcile": ((out.get("reconcile") or {}).get("verdict")
                       if isinstance(out.get("reconcile"), dict) else None),

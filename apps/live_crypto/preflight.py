@@ -234,15 +234,17 @@ def check_reconcile(state: Path) -> dict:
     except (OSError, ValueError) as e:
         return _bad("P4 对账", f"读不懂：{type(e).__name__}: {e}")
     gaps_note_txt = ""
-    if not rec.get("zero_anomaly"):
-        try:
-            from live_core.health import (gaps_all_accepted, gaps_note,
-                                          reconcile_anomalies_consistent,
-                                          sort_accepted_gaps)
-        except Exception:                                    # noqa: BLE001
-            return _bad("P4 对账", f"最近一次对账**有异常**：verdict={rec.get('verdict')!r} "
-                                   f"n={rec.get('n_anomalies')!r}"
-                                   "（且缺口账本判据不可用 —— 判据缺失不许当绿）")
+    try:
+        from live_core.health import (gaps_all_accepted, gaps_note, has_anomalies,
+                                      reconcile_anomalies_consistent, sort_accepted_gaps)
+    except Exception as e:                                   # noqa: BLE001
+        return _bad("P4 对账", "拿不到缺口账本判据（live_core 不可导入）"
+                               f"：{type(e).__name__}: {str(e)[:80]} —— 判据缺失不许当绿")
+    # 🔴 2026-12-02（DEF-20261103-22 方案 B，Leader 走 D6 签字）：P4 的入口判据从聚合字段
+    #    `zero_anomaly` 改成**明细条数**（`has_anomalies`）。原因：`zero_anomaly` 已改吃缺口
+    #    账本 ⇒ 它可以是 true 而明细里仍有已登记异常；若还按它跳过，「已过复核日 / 未登记 key /
+    #    明细被截断」三件事在 P4（**部署闸**）就全被跳过 ⇒ 登记一次永久免检。
+    if has_anomalies(rec):
         # 🔴 先验文件自洽（明细齐不齐），再按 key 比对账本 —— 否则"没有明细"会被蒙混成绿
         _bad_shape = reconcile_anomalies_consistent(rec)
         if _bad_shape:

@@ -38,15 +38,22 @@ SLOW = [("replay_parity.py", []), ("window_parity.py", []),
         ("live_dryrun.py", ["--symbols", "4"]), ("history_replay.py", ["--points", "3"])]
 #: 单文件超时（秒）：快档单文件都在 30s 内；给 180s 是防病态卡死而不是常态
 TIMEOUT_S = 180
+#: 🔴 逐文件超时覆盖（2026-12-02 实测）：`live_dryrun.py` 要**真连主网**播种 4 只 × 21 天 4h 缓存
+#: （实测 86.2s 播种 + 113.3s 一轮 ≈ 200s）⇒ 180s 的通用上限把它判成"超时红"，而同一命令
+#: 单独跑 **rc=0、判据全过**（缓存达标 / 未触碰非只读端点 / 单据参数合法）。
+#: ⇒ 只给这一个文件放宽墙钟到 600s：**判据一条不动**，只是不让耗时充当判据
+#: （否则 `--with-parity` 永远差一格，而那一格与代码无关 ⇒ 判据失去分辨力）。
+TIMEOUT_OVERRIDE_S = {"live_dryrun.py": 600}
 
 
 def _run(name: str, extra: list[str] | None = None) -> tuple[int, float, str]:
     t0 = time.time()
+    timeout = TIMEOUT_OVERRIDE_S.get(name, TIMEOUT_S)
     try:
         p = subprocess.run([sys.executable, str(HERE / name), *(extra or [])], cwd=str(REPO),
-                           capture_output=True, timeout=TIMEOUT_S)
+                           capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return 1, time.time() - t0, f"超时 >{TIMEOUT_S}s"
+        return 1, time.time() - t0, f"超时 >{timeout}s"
     out = (p.stdout + p.stderr).decode("utf-8", "replace")
     tail = [ln for ln in out.strip().splitlines() if ln.strip()][-1:] or [""]
     return p.returncode, time.time() - t0, tail[0][:160]

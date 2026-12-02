@@ -119,6 +119,52 @@ def _check_heartbeat(st: Path, max_age_s: float) -> str | None:
     return None
 
 
+def claimed_anomaly_count(rec: dict) -> int | None:
+    """`reconcile.json` 自称有几条异常（`n_anomalies` / `anomaly_count`）；读不懂给 `None`。
+
+    🔴 2026-12-02（DEF-20261103-22 方案 B，Leader 走 D6 签字）：`zero_anomaly` **改吃缺口账本**
+    之后，它**不再等价于"没有异常"** —— 异常"全部已登记且未过复核日"时它是 `true`，
+    而明细里的条目照旧在。所以"有没有异常"这一问只能问**明细条数**，不能问那个聚合字段：
+    问字段 ⇒ 整段"按 key 比账本"的比对被跳过 ⇒「已过复核日 / 未登记 key」双双免检（假绿）。
+    """
+    if not isinstance(rec, dict):
+        return None
+    for k in ("n_anomalies", "anomaly_count"):
+        v = rec.get(k)
+        if v is None:
+            continue
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            continue
+    anoms = rec.get("anomalies")
+    return len(anoms) if isinstance(anoms, list) else None
+
+
+def has_anomalies(rec: dict) -> bool:
+    """对账文件**有没有**异常 —— **P4 / C3 / H5 的唯一入口判据**（2026-12-02）。
+
+    取**并集**（只增不减，fail-closed），任一成立即"有"：
+
+    * 自称条数 > 0（`n_anomalies` / `anomaly_count`）；
+    * `anomalies` 明细非空；
+    * 聚合字段自称不干净（`zero_anomaly` 不是 `true` 且 `verdict != "ZERO_ANOMALY"`）——
+      这是**老格式文件**（没有条数、没有明细）的兜底：它说"有异常"，就必须进比对分支让
+      `reconcile_anomalies_consistent` 点名"明细缺失"，**不许在入口就被跳过**。
+
+    ⚠️ 三项是并集不是替换：改吃缺口账本只**放行**"已登记且未过期"这一种情形，
+    绝不允许任何一路信号把比对分支整个跳过。
+    """
+    if not isinstance(rec, dict):
+        return True
+    n = claimed_anomaly_count(rec)
+    if n is not None and n > 0:
+        return True
+    if rec.get("anomalies"):
+        return True
+    return not (rec.get("zero_anomaly") is True or rec.get("verdict") == "ZERO_ANOMALY")
+
+
 def reconcile_anomalies_consistent(rec: dict) -> str | None:
     """`reconcile.json` 的 `n_anomalies` 与 `anomalies` 明细是否自洽（**fail-closed 用**）。
 
@@ -127,21 +173,26 @@ def reconcile_anomalies_consistent(rec: dict) -> str | None:
     为什么需要（2026-11-04 实测）：文件被截断/写坏时可能出现
     `zero_anomaly=false, n_anomalies=2` 却**没有** `anomalies` 数组。此时"按 key 比对账本"
     无从下手 —— 若不显式判红，就会因为"没有 key 要豁免"而**蒙混成绿**（fail-open）。
+
+    🔴 2026-12-02（DEF-20261103-22 方案 B）：判断顺序改成**先看自称条数**，
+    `zero_anomaly` 不再能免检。它改吃缺口账本后可以与明细共存；若还让它提前 return，
+    "`zero_anomaly=true` + `n_anomalies=3` + 明细被截断"就会变成新的假绿形态。
     """
     if not isinstance(rec, dict):
         return "reconcile.json 不是对象"
+    anoms = rec.get("anomalies")
+    n = rec.get("n_anomalies", rec.get("anomaly_count"))
+    n_int = claimed_anomaly_count(rec)
+    if n_int is not None and n_int > 0:
+        if not isinstance(anoms, list):
+            return f"有异常但缺 anomalies 明细（n_anomalies={n!r}）"
+        if n_int != len(anoms):
+            return f"明细条数 {len(anoms)} ≠ n_anomalies {n_int}（文件可能被截断）"
+        return None
     if rec.get("zero_anomaly"):
         return None
-    n = rec.get("n_anomalies")
-    anoms = rec.get("anomalies")
     if not isinstance(anoms, list):
         return f"有异常但缺 anomalies 明细（n_anomalies={n!r}）"
-    try:
-        n_int = int(n)
-    except (TypeError, ValueError):
-        return None                     # 没写 n_anomalies 就不拿它判（明细本身会兜）
-    if n_int != len(anoms):
-        return f"明细条数 {len(anoms)} ≠ n_anomalies {n_int}（文件可能被截断）"
     return None
 
 
@@ -420,7 +471,11 @@ def _check_reconcile(st: Path, *, stale_s: float = 0.0) -> str | None:
         return f"H5 对账文件读不懂：{e}"
     # 内容判据（原有口径）+ 🔴 2026-11-04（老板批）：**认缺口账本**，与 C3 / P4 同一份语义。
     #    只豁免"登记过、未过期"的 key；未登记 / 过期 / open / 账本读不到 ⇒ 照红（fail-closed）。
-    if rec.get("zero_anomaly") is not True and rec.get("verdict") != "ZERO_ANOMALY":
+    # 🔴 2026-12-02（DEF-20261103-22 方案 B）：**入口判据从聚合字段改成明细条数**
+    #    （`has_anomalies`）。`zero_anomaly` 已改吃缺口账本 ⇒ 它可以是 `true` 而明细里仍有
+    #    已登记异常；若还按它跳过，「已过复核日 / 未登记 key / 明细被截断」三件事在 H5 就
+    #    全被跳过（容器照报 healthy）。
+    if has_anomalies(rec):
         # 🔴 先验文件自洽（明细齐不齐）—— 否则"n_anomalies>0 但没明细"会被蒙混成绿（fail-open）
         bad_shape = reconcile_anomalies_consistent(rec)
         if bad_shape:

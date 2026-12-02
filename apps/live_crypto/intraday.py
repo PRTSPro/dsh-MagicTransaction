@@ -276,6 +276,18 @@ def _root() -> Path:
     return Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
 
 
+def _apps_dir() -> Path:
+    """**代码树**里的 `apps/`（`strategy` 包所在）—— **不是**数据根下的 `apps`。
+
+    🔴 2026-12-02（DEF-20261103-22 排查中实测）：旧实现是 `_root() / "apps"`，而 `_root()`
+    取 `ADATA_ROOT`（**数据根**）。双根环境（worktree：代码在 `E:\\A-data-wt\\<车道>`、数据在
+    `E:\\A-data`）下它把**主仓** apps 插到 `sys.path[0]` ⇒ 本进程之后 `import live_core`
+    拿到主仓那份旧代码（实测：工作树 P4 用主仓 `live_core.health`，新判据直接 ImportError）。
+    代码依赖按本文件所在树解析；数据路径继续走 `_root()`。
+    """
+    return Path(__file__).resolve().parents[1]
+
+
 def _state() -> Path:
     return Path(os.environ.get("ADATA_STATE_DIR") or "/state")
 
@@ -327,7 +339,7 @@ def load_spec(strategy_path: str | None = None, *,
                                 default=_root() / DEFAULT_STRATEGY_REL)
     if not p.exists():
         raise FileNotFoundError(f"策略文件不存在：{p}（来源 {source}）")
-    apps = str(_root() / "apps")
+    apps = str(_apps_dir())
     if apps not in sys.path:
         sys.path.insert(0, apps)
     from strategy.loader import load                          # noqa: PLC0415
@@ -1199,6 +1211,14 @@ def _reconcile(client: UmClient, led, spec: dict, *, env: str,
              "trades": led.fills_since(since_ts=_win),
              "positions": local_positions, "equity": local_equity(led, local_positions)}
     report = rec_mod.reconcile(local, truth, env=env)
+    # 🔴 2026-12-02（DEF-20261103-22 方案 B，Leader 走 D6 签字）：与 `tick.py` 同形 ——
+    #    先按缺口账本（`<state>/accepted_gaps.json`）分拣，再取 payload。
+    #    `zero_anomaly` 吃豁免，但 `anomalies` / `anomaly_count` 照旧落盘，由 P4/C3/H5 按条数复核。
+    if hasattr(report, "apply_accepted_gaps"):
+        try:
+            report.apply_accepted_gaps(led.path.parent)
+        except Exception as e:                                 # noqa: BLE001
+            sync["reconcile_gaps_error"] = f"{type(e).__name__}: {e}"
     payload = report.to_dict() if hasattr(report, "to_dict") else dict(report)
     zero = bool(payload.get("zero_anomaly"))
     n_anom = payload.get("n_anomalies")
@@ -1218,6 +1238,7 @@ def _reconcile(client: UmClient, led, spec: dict, *, env: str,
                   for a in (payload.get("anomalies") or payload.get("items") or [])]
         tmp.write_text(json.dumps({"zero_anomaly": zero, "verdict": payload.get("verdict"),
                                    "n_anomalies": int(n_anom),
+                                   "accepted_count": payload.get("accepted_count"),
                                    "anomalies": _anoms,
                                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                    "env": env, "engine": str(engine)}, ensure_ascii=False),
@@ -1226,7 +1247,8 @@ def _reconcile(client: UmClient, led, spec: dict, *, env: str,
     except OSError as e:                                        # noqa: BLE001
         sync["reconcile_json_error"] = f"{type(e).__name__}: {e}"
     return {"verdict": payload.get("verdict"), "zero_anomaly": zero,
-            "n_anomalies": int(n_anom), "fills_sync": sync}
+            "n_anomalies": int(n_anom),
+            "accepted_count": payload.get("accepted_count"), "fills_sync": sync}
 
 
 # ───────────────────────── CLI ─────────────────────────

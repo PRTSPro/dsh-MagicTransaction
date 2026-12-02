@@ -230,8 +230,12 @@ def main() -> int:
     YS.ROOT = tmp / "fake_repo"                    # 台账落在临时目录，别污染真 `_state`
 
     def _args(**kw):
-        base = dict(role="crypto", json=True, timeout=5.0, rest=["python", "-c", "print(1)"],
-                    with_engine_creds=False, purpose="")
+        # ⚠️ 2026-12-02（A1）：缺省 `rest` 从 `["python", "-c", ...]` 改成**只读** CLI ——
+        #  `exec` 现在有只读命令白名单，`python -c` 属"内联执行"、缺省会被拦（那正是 A1 要的）。
+        #  这三条 H8/H9/H10 验的是**凭据剥离**，与命令形态无关，用只读命令做载体即可。
+        base = dict(role="crypto", json=True, timeout=5.0,
+                    rest=["live", "strategies", "--json"],
+                    with_engine_creds=False, allow_any=False, purpose="")
         base.update(kw)
         return types.SimpleNamespace(**base)
 
@@ -244,6 +248,29 @@ def main() -> int:
     rc3 = YS.cmd_exec(_args(with_engine_creds=True, purpose=""))
     _ok("H10 接线：带凭据但无用途 ⇒ rc=2 且**根本没发命令**",
         rc3 == 2 and len(seen) == 2, f"rc={rc3} n_calls={len(seen)}")
+
+    # ─────────── A1：只读命令白名单（2026-12-02，DEF-20261111-21）───────────
+    # 判据三态：① 缺省跑写/内联命令 ⇒ rc=2 **且一条命令都不发**；② `--allow-any` 无用途 ⇒ 同样不发；
+    #           ③ `--allow-any --purpose` ⇒ 放行（并把凭据剥离照旧叠加）。
+    _n0 = len(seen)
+    rc4 = YS.cmd_exec(_args(rest=["python", "-c", "print(1)"]))
+    _ok("H11（A1）缺省 exec 跑 `python -c`（内联执行）⇒ rc=2 且**一条命令都不发**",
+        rc4 == 2 and len(seen) == _n0, f"rc={rc4} 新增调用={len(seen) - _n0}")
+    _n1 = len(seen)
+    rc5 = YS.cmd_exec(_args(rest=["sh", "-c", "rm -rf /state/crypto/probe"]))
+    _ok("H11' 缺省 exec 跑 `sh -c rm -rf /state/...`（11-11 事故形态）⇒ rc=2 且不发命令",
+        rc5 == 2 and len(seen) == _n1, f"rc={rc5} 新增调用={len(seen) - _n1}")
+    _n2 = len(seen)
+    rc6 = YS.cmd_exec(_args(rest=["python", "-c", "print(1)"], allow_any=True, purpose=""))
+    _ok("H12 `--allow-any` 但不给 --purpose ⇒ rc=2 且不发命令（放开必须可追溯）",
+        rc6 == 2 and len(seen) == _n2, f"rc={rc6} 新增调用={len(seen) - _n2}")
+    _n3 = len(seen)
+    rc7 = YS.cmd_exec(_args(rest=["python", "-c", "print(1)"], allow_any=True,
+                            purpose="A1 自检：放行路径"))
+    _ok("H12' `--allow-any --purpose` ⇒ 放行（rc=0 且真的发了命令）",
+        rc7 == 0 and len(seen) == _n3 + 1, f"rc={rc7} 新增调用={len(seen) - _n3}")
+    # 负例说明（能变红）：把 `cmd_exec` 里 `judge_exec_command` 那三行删掉（或把 judge 改成恒
+    #   `{"allowed": True}`）⇒ H11/H11'/H12 立刻红（rc 变 0 且 seen 增长）。
 
     print()
     print(f"结果：PASS={PASS} FAIL={FAIL} SKIP=0")
