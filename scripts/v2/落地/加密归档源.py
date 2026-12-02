@@ -133,6 +133,14 @@ r"""加密归档源落地（Binance 官方公共数据归档 data.binance.vision
     %PY% scripts\v2\落地\加密归档源.py --source-check --sample 10  # **D2**：账本 ↔ S3 归档清单对拍（只列举，不下载）
     %PY% scripts\v2\落地\加密归档源.py --json                       # 机器接口（envelope schema=1）
 
+    🔴 `--land-lake`（DEF-20261118-08，2026-12-01）：**缺省不写 crypto 业务层**（只落原始层 +
+       事实层；`--json` 里 `lake_write=false`，日志有一行明示）。业务层的正本写入口是
+       `加密重建.py`（`_quality_select` 契约），归档源只是"补历史"的第二入口 ⇒ 想让它写湖
+       必须显式给旗标。生产链 `日更机械.py` 的 **b5 / b5b / n2 三步都带该旗标**（判据 =
+       `--self-test` ㉛e）；`--no-land-lake` 是缺省值的显式写法（让脚本能写明意图）。
+       ⚠️ 带上旗标时，写入**同一事务**补 `src='raw'/rebuildable/is_gap/src_diff` 四列 + 账本行
+       （`funding_anti_join_insert` / `replace_day_rows` 各一处，判据 ㉛c）。
+
     ⚠️ `--limit N` = **每个数据集各限 N 个文件**（不是全局），否则前一个数据集会把额度吃光、
        后一个**一个都不跑**且看起来正常结束（本仓刚踩过同形的"头部队饿死后队"）。
     ⚠️ `--source-check` 是**独立模式**（不下载、不写库、不写原始层；只读挂库 + 逐符号 S3 列举）：
@@ -246,6 +254,16 @@ _KNOWN_FLAGS = (
     "--sync-units",
     # 2026-11-20（lead 批 (b)）：显式放宽"何时可请求"的取数窗口（缺省 2，合法域 0~7）
     "--tail-lag",
+    # 🔴 2026-12-01（Cleaner A 实测）：`parse_args` 认 `--land-lake` / `--no-land-lake`，
+    #    但白名单漏了它们 ⇒ `_cli.guard_argv` 在解析前先拒（bad_args rc=2），
+    #    生产链 b5/b5b/n2 全部被拒（今天 14:00 归档轮 b5/b5b rc=2 就是这个）。
+    #    DEF-20261118-08 的旗标必须在这里登记；自检 ㉛ 只测 parse_args、测不到守卫。
+    "--land-lake", "--no-land-lake",
+    # 2026-12-02（02:40 dev 轮，自检 ㉛d 抓到）：`--allow-taker-overwrite` 同样是
+    #    `parse_args` 认、白名单漏 ⇒ 守卫先拒（手动补救路径整条不可达，L344/L2539 文档写的
+    #    "确需覆盖必须显式给"实际给不进去）。**不是放宽**：安全语义仍由缺省 False +
+    #    冻结窗 fail-closed 管（自检 ㉜b 覆盖"窗内即使 allow=True 也拒绝"）。
+    "--allow-taker-overwrite",
 )
 
 CMD = "加密归档源"
@@ -335,6 +353,64 @@ TAKER_IDX = METRICS_COLS.index(TAKER_COL)
 TAKER_KEEP_TOL = 1e-6
 #: 全局开关，由 CLI `--allow-taker-overwrite` 置 True（默认 False = 保留旧值）。
 ALLOW_TAKER_OVERWRITE = False
+#: 本路径写入的 metrics 行的**桶语义声明**（2026-12-01，DEF-20261118-09 的 C′ 支路）：
+#: Vision 日档的 taker 列是「截至该时刻的过去 5 分钟」（尾随一桶），REST 是桶开始
+#: ⇒ 归档源写进事实层 `_meta.taker_semantics` 声明成 vision_trailing_1bar，
+#: 质检 C22 用它和**行级 `source` 反推的语义**比对（不一致 ⇒ FAIL）。
+TAKER_SEMANTICS = "vision_trailing_1bar"
+# ── DEF-20261118-09 支路 (b)：**最近 30 天 taker 拒绝覆盖**（2026-12-01）────────────────
+# 为什么是 30 天：REST `/futures/data/takerlongshortRatio` 只保留最近 30 天 —— 这 30 天里
+# 库内的 taker 是**唯一还能拿 REST 同刻值对拍**的那一段，覆盖了就永久不可证。
+# 口径：窗内**无论给不给 `--allow-taker-overwrite`** 都只保留既存值（fail-closed），
+# 每次守卫决策都落一行「覆盖表」（`_state\crypto\taker_overwrite_refusals.jsonl`），
+# 由 `加密质检.py::C22` 读取并核对（冻结日出现 replaced>0 ⇒ FAIL）。
+TAKER_FREEZE_DAYS = 30
+TAKER_REFUSAL_NAME = "taker_overwrite_refusals.jsonl"
+
+
+def taker_frozen(day: _date, *, today: _date | None = None) -> bool:
+    """该日 taker 是否在**拒绝覆盖冻结窗**内（纯函数，`--self-test` 覆盖正反例）。
+
+    窗 = `[today - (TAKER_FREEZE_DAYS-1), today]`（含今天）；负的日子（未来）也按窗内处理
+    —— 「未来数据」更不该被覆盖，宁可多拒。
+    """
+    today = today or _utcnow().date()
+    return (today - day).days < TAKER_FREEZE_DAYS
+
+
+def taker_refusal_path(root=None) -> Path:
+    """覆盖表落点：`<root>/_state/crypto/taker_overwrite_refusals.jsonl`（`root` 只给自检注入）。"""
+    return Path(root or _ROOT) / "_state" / "crypto" / TAKER_REFUSAL_NAME
+
+
+def log_taker_refusal(rec: dict, *, root=None) -> str:
+    """把**一次守卫决策**追加进覆盖表（一行一条 JSONL）。返回落点；失败返回 "" 并告警。
+
+    为什么要"每次都写"而不是"只在拒绝时写"：覆盖表的价值是**可验**——
+    "这一天到底比较了多少行、拒了几行、是不是冻结日"只有每次都记才答得上来；
+    只记拒绝的话，"没有记录"与"没有比较"长得一模一样（CD-04 的老坑）。
+    """
+    p = taker_refusal_path(root)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
+        return str(p)
+    except OSError as e:                                              # noqa: BLE001
+        log(f"  ⚠ 覆盖表写失败（{type(e).__name__}: {e}）⇒ 拒绝覆盖照旧生效，但本批决策**没有留痕**")
+        return ""
+
+# ── DEF-20261118-08（2026-12-01 收口）：**缺省不写 crypto 业务层** ────────────────────
+# 归档源自带"直写业务层"分支（metrics 的 `replace_day_rows`、funding 的 `funding_anti_join_insert`），
+# 它是业务层的**第二个写入口**（正本入口 = `加密重建.py` 的 `_quality_select` 契约）。
+# 单里的 ① 要求：缺省不再对 crypto 业务层 INSERT，或加显式 `--land-lake` 且**缺省关**；
+# 而 ② 又要求"若保留直写 ⇒ 同事务注入四列 + 账本"。两条同时成立的做法 = **保留直写路径，
+# 但把开关缺省关掉**：缺省只落原始层 + 事实层（自检/手动取数不会在业务层留行），
+# 生产链（`日更机械.py` 的 b5 / b5b / n2）**显式传 `--land-lake`** ⇒ 线上行为逐字不变。
+# ⚠️ 为什么不用"缺省开"：手跑一次归档就会往业务层写"没走过重建契约"的行，事后无法分辨；
+#    而线上少写一天 funding 就是静默降级（b5b 依赖它推进湖）⇒ 只能靠**显式旗标 + 静态判据**
+#    把两侧都钉住（自检 ㉛a~㉛e：缺省不 INSERT / 带旗标 INSERT 且带四列 / 日更链 3 步都带旗标）。
+LAND_LAKE = False
 
 #: 账本 dataset 名（**故意与 REST 路径分开**，见模块头「写库纪律」）
 DATASET_METRICS = "metrics_5m"
@@ -2469,16 +2545,39 @@ def guard_taker_semantics(con, day: _date, rows: list, *, allow: bool | None = N
     返回 `(新 rows, stats)`，`stats` 原样带进 `sync_metrics_fact` 的 `_meta` attestation。
     """
     allow = ALLOW_TAKER_OVERWRITE if allow is None else bool(allow)
+    _allow_req = bool(allow)
+    # 🔴 DEF-20261118-09 支路 (b)：**最近 30 天 fail-closed 拒绝覆盖** ——
+    #    窗内的 taker 是唯一还能拿 REST 同刻值对拍的一段，给不给旗标都不许覆盖。
+    _frozen = taker_frozen(day)
+    if _frozen:
+        allow = False
     old: dict = {}
     if con is not None:
         old.update(lake_day_taker(con, day))
     old.update(fact_day_taker(day, root))
     out, st = keep_existing_taker(old, rows, allow=allow)
+    st["frozen"] = _frozen
+    st["allow_requested"] = _allow_req
+    st["allow_applied"] = bool(allow)
+    st["freeze_refused"] = int(st["kept"]) if _frozen else 0
+    if _frozen and _allow_req and st["kept"]:
+        log(f"  ⛔ metrics {day} taker 在 {TAKER_FREEZE_DAYS} 天冻结窗内 ⇒ "
+            f"**拒绝 --allow-taker-overwrite**，保留既存值 {st['kept']} 行（fail-closed）")
     if st["kept"]:
         log(f"  ⚠ metrics {day} taker 桶语义冲突 {st['kept']} 行 ⇒ **保留既存值**"
             f"（不静默覆盖；样例 {st['samples'][:2]}）")
     if st["replaced"]:
         log(f"  ⚠ metrics {day} 显式覆盖 taker {st['replaced']} 行（--allow-taker-overwrite）")
+    # 覆盖表（每次都记：没有记录 ≠ 没有比较）
+    st["refusal_log"] = log_taker_refusal(
+        {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+         "day": f"{day:%Y-%m-%d}", "frozen": _frozen,
+         "compared": int(st["compared"]), "kept": int(st["kept"]),
+         "replaced": int(st["replaced"]), "same": int(st["same"]),
+         "no_old": int(st["no_old"]),
+         "allow_requested": _allow_req, "allow_applied": bool(allow),
+         "samples": list(st["samples"])[:5], "src": "archive"},
+        root=root)
     return out, st
 
 
@@ -2528,6 +2627,9 @@ def sync_metrics_fact(day: _date, rows: list, *, stats: dict | None = None,
                 "taker_same": int(guard.get("same") or 0),
                 "taker_kept_samples": list(guard.get("samples") or [])[:5],
                 "taker_allow_overwrite": bool(guard.get("allow")),
+                # DEF-20261118-09 C′（2026-12-01）：把**本路径写入的桶语义**声明进 `_meta`，
+                # 让消费方/质检不必靠猜（质检 C22 会拿它与行级 `source` 反推值比对）。
+                "taker_semantics": TAKER_SEMANTICS,
             })
             if guard.get("kept"):
                 _det += (f"｜taker 桶语义冲突 {guard['kept']} 行**保留既存值**"
@@ -2642,10 +2744,12 @@ def sync_funding_fact(month: _date, symbols: list | None = None, *,
 
 def land_metrics_day(con, http, day: _date, symbols: list, *,
                      fetch: Callable = fetch_bytes, today: _date | None = None,
-                     write: bool = True) -> tuple[dict, list]:
+                     write: bool = True, lake: bool | None = None) -> tuple[dict, list]:
     """落地**一个 UTC 日**的 metrics（逐符号下载 → 解析 → 批量入库 + 记账）。
 
     `con=None` 或 `write=False` ⇒ **只下载/解析、不写库不记账**（自检与试跑用）。
+    `lake=False`（缺省，见模块级 `LAND_LAKE`）⇒ **不写业务层、不写 `metrics_5m` 账本**，
+    原始层 + 事实层照落（DEF-20261118-08：业务层只允许一个正本写入口 = `加密重建.py`）。
     返回 `(统计, 账本行)`；账本行在调用方（或本函数）按一次事务写。
 
     预算耗尽 ⇒ **立刻停手**（剩余记 `deferred`、不写账本），与 `加密日更.py::_budget_gate`
@@ -2654,6 +2758,7 @@ def land_metrics_day(con, http, day: _date, symbols: list, *,
     stat = _blank_day_stat()
     marks: list = []
     stage: list = []
+    _lake = LAND_LAKE if lake is None else bool(lake)
     today = today or _utcnow().date()
     t0 = time.time()
     for i, sym in enumerate(symbols):
@@ -2717,14 +2822,18 @@ def land_metrics_day(con, http, day: _date, symbols: list, *,
         stage, _g = guard_taker_semantics(con, day, stage)
         stat["taker_kept"] = int(_g.get("kept") or 0)
         stat["taker_replaced"] = int(_g.get("replaced") or 0)
-        replace_day_rows(con, day, stage)
+        if _lake:
+            replace_day_rows(con, day, stage)
+        else:
+            # DEF-20261118-08：缺省不写业务层（只落原始层 + 事实层）。
+            stat["lake_skipped"] = 1
         # 🔴 三层架构第二层（2026-11-04，DEF-20261102-09）：入库成功后**并入事实层该日**。
         #    顺序刻意在业务层之后：业务层失败 ⇒ 事实层也不该留一笔"库里没有"的行。
         _f = sync_metrics_fact(day, stage, guard=_g)
         stat["fact_sync_rows"] = int(_f.get("rows") or 0)
         stat["fact_sync_bad"] = 0 if not _f.get("error") else 1
     elapsed = int((time.time() - t0) * 1000)
-    if write and con is not None:
+    if write and _lake and con is not None:
         # 🔴 2026-11-20（DEF-20261120-13 方案 A）：**整日重建明细**（按事实层每标的真值），
         #    而不是"本轮这批 + 追加差额" —— 后者在多写方下必然与别人的明细叠加、把 unit.rows 撑大。
         #    事实层读不到（如 `sync_metrics_fact` 失败）⇒ 退回旧的 `mark_units`（写本批 + unit 行）。
@@ -2739,16 +2848,18 @@ def land_metrics_day(con, http, day: _date, symbols: list, *,
 
 def land_funding_month(con, http, month: _date, symbols: list, *,
                        fetch: Callable = fetch_bytes, today: _date | None = None,
-                       write: bool = True, lake: bool = True) -> tuple[dict, list]:
+                       write: bool = True, lake: bool | None = None) -> tuple[dict, list]:
     """落地**一个完整月**的 fundingRate（逐符号下载 → 解析 → anti-join 入库 + 记账）。
 
-    `lake=False`（`--no-land-lake`）⇒ **只落原始层 + 事实层，不写业务层、不写 `funding` 账本**
-    （手动"只取数不写湖"用；缺省 True = 生产行为，`日更机械.py` 的 b5b/n2 依赖它把 funding 推进湖）。
+    `lake=False`（缺省 = 模块级 `LAND_LAKE`，也可显式 `--no-land-lake`）⇒ **只落原始层 + 事实层，
+    不写业务层、不写 `funding` 账本**；生产链 `日更机械.py` 的 b5b/n2 **显式传 `--land-lake`**
+    （它们依赖它把 funding 推进湖，缺了就是静默降级 ⇒ 自检 ㉛e 静态钉住这三步）。
     """
     stat = _blank_day_stat()
     marks: list = []
     stage: list = []
     intervals: set = set()
+    _lake = LAND_LAKE if lake is None else bool(lake)
     today = today or _utcnow().date()
     t0 = time.time()
     for i, sym in enumerate(symbols):
@@ -2800,7 +2911,7 @@ def land_funding_month(con, http, month: _date, symbols: list, *,
         # 账本 `rows` 记**归档该月有的行数**（不是"本次新插了几行"）——
         # 否则重跑会写成 0，账本里"0 行的月"与"没有数据的月"长得一模一样（CD-04 的老坑）。
         marks.append((sym, len(rows), "ok"))
-    if write and lake and con is not None and stage:
+    if write and _lake and con is not None and stage:
         res = merge_funding_rows(con, month, stage)
         stat["inserted"] = res["inserted"]
         stat["same"] = res["same"]
@@ -2825,7 +2936,7 @@ def land_funding_month(con, http, month: _date, symbols: list, *,
         log(f"  funding {month:%Y-%m} 归档 funding_interval_hours 取值 = {sorted(intervals)}"
             f"（既有 funding 表**没有**这一列 ⇒ 只在原始层保留；D3 口径修正时从原始层取）")
     elapsed = int((time.time() - t0) * 1000)
-    if write and lake and con is not None:
+    if write and _lake and con is not None:
         mark_units(con, DATASET_FUNDING, "1M", month, marks, elapsed)
     return stat, marks
 
@@ -2950,7 +3061,7 @@ def order_symbols_by_head(con, symbols: list) -> list:
 
 def land_funding_backfill(con, http, symbols: list, *, today: _date | None = None,
                           fetch: Callable = fetch_funding_rest, write: bool = True,
-                          force: bool = False) -> tuple[dict, list]:
+                          force: bool = False, lake: bool | None = None) -> tuple[dict, list]:
     """资金费**全史深拉**：逐符号 × 逐**年块** REST 分页 → anti-join 入库 → 记年账本。
 
     返回 `(统计, 读数)`；`读数 = [(symbol, min_before, rows_before, min_after, rows_after)]` ——
@@ -2977,6 +3088,7 @@ def land_funding_backfill(con, http, symbols: list, *, today: _date | None = Non
     readings: list = []
     if not symbols:
         return stat, readings
+    _lake = LAND_LAKE if lake is None else bool(lake)
     today = today or _utcnow().date()
     years_all = backfill_years(today)
     stat["years"] = [str(y.year) for y in years_all]
@@ -2992,7 +3104,7 @@ def land_funding_backfill(con, http, symbols: list, *, today: _date | None = Non
     def _flush() -> None:
         """把暂存的行/账本一次性落库（**先数据后账本**：账本不许先于数据说"取过了"）。"""
         nonlocal pending_rows, pending_marks
-        if not write or con is None:
+        if not write or not _lake or con is None:
             pending_rows, pending_marks = [], []
             return
         if pending_rows:
@@ -3423,6 +3535,76 @@ def fill_mark_price_rows(con, month: _date, rows: list, *, elapsed_ms: int = 0) 
     except Exception:
         _rollback(con)
         raise
+    return out
+
+
+def fill_mark_price_from_raw(con, lo: _date, hi: _date, symbols: list | None = None, *,
+                             write: bool = True) -> dict:
+    """用**已在原始层**的 markPriceKlines 日档，补既有 `funding` 行的 `mark_price`（**不发网络**）。
+
+    🔴 为什么需要它（2026-12-02，DEF-20261202-05 的根因）：
+    `insert_funding_rows` 是 `INSERT … WHERE NOT EXISTS`（**只插不存在的行**），而
+    `land_mark_price_daily` 的补值只作用于**已存在**的行。实测 12-01 20:06 先跑补值、
+    20:54~21:23 才插 funding 行（来源 `fundingRate` 月档，该 ZIP **没有 markPrice 列**）
+    ⇒ 补值那一步 0 行可补，随后插进来的行 `mark_price` 天生 NULL、**没有既有值可继承**，
+    而 7 天 `partial` 冷却又把它藏到 12-08 ⇒ 90 行静默常 NULL。
+    ⇒ 正确顺序是「**行落地之后**再补」，而字节早就在原始层（daily 档），不需要再联网。
+
+    纪律：
+      · **只补无效值**（`fill_mark_price_rows` 原语：只改无效 `mark_price`、不增删行、不碰有效值）；
+      · 缺日档 / 解析失败 ⇒ 只计数（`no_raw` / `bad`），**不改任何行**（fail-closed：宁可不补）；
+      · 逐日读原始层，日期跨度由调用方给（本函数不扫全库）。
+    """
+    import 原始层 as _R
+    out: dict = {"days": 0, "pairs": 0, "filled": 0, "still_bad": 0,
+                 "no_raw": 0, "bad": 0, "errors": []}
+    if not write or con is None:
+        return out
+    by_month: dict = {}
+    d = lo
+    while d <= hi:
+        day = f"{d:%Y-%m-%d}"
+        q = ["SELECT DISTINCT symbol FROM funding WHERE CAST(funding_time AS DATE) = ?",
+             "AND (mark_price IS NULL OR NOT isfinite(mark_price) OR mark_price <= 0)"]
+        args: list = [d]
+        if symbols:
+            q.append("AND symbol IN (" + ",".join("?" * len(symbols)) + ")")
+            args.extend(symbols)
+        syms = [r[0] for r in con.execute(" ".join(q), args).fetchall()]
+        if syms:
+            out["days"] += 1
+        for sym in syms:
+            out["pairs"] += 1
+            ident = symbol_ident(sym, f"markPriceKlines.{MARK_PRICE_INTERVAL}.daily")
+            try:
+                payload = _R.read(CS.RAW_DOMAIN, day, ident)
+            except Exception:                                        # noqa: BLE001
+                payload = None
+            if payload is None:
+                out["no_raw"] += 1
+                continue
+            try:
+                _n, text = read_zip_csv(payload, expect_name=mark_price_day_csv_name(sym, d))
+                rows, _dup, _bad = parse_mark_price_csv(text, symbol=sym, month=d)
+            except Exception as e:                                   # noqa: BLE001
+                out["bad"] += 1
+                if len(out["errors"]) < 10:
+                    out["errors"].append(f"{sym}@{day}: {type(e).__name__}: {str(e)[:80]}")
+                continue
+            by_month.setdefault(_date(d.year, d.month, 1), []).extend(rows)
+        d = d + timedelta(days=1)
+    for month, rows in by_month.items():
+        if not rows:
+            continue
+        try:
+            res = fill_mark_price_rows(con, month, rows)
+        except Exception as e:                                       # noqa: BLE001
+            if "locked" in str(e).lower():
+                out["errors"].append(f"{month:%Y-%m} 写库被占（database is locked）⇒ 未入库")
+                continue
+            raise
+        out["filled"] += int(res.get("filled") or 0)
+        out["still_bad"] = int(res.get("still_bad") or 0)
     return out
 
 
@@ -5388,7 +5570,7 @@ def self_test() -> int:
         _c.execute("INSERT INTO funding (symbol, funding_time, funding_rate, mark_price, source) "
                    "VALUES ('AAAUSDT', TIMESTAMP '2026-01-01 00:00:00', 0.0005, 99.0, 'binance')")
         _st1, _rd1 = land_funding_backfill(_c, _FakeHttp(), ["AAAUSDT"], today=_td,
-                                           fetch=_fetch_year)
+                                           fetch=_fetch_year, lake=True)
         chk("回补：8 个年块各取 1 次 ⇒ files=8、units=8", (_st1["files"], _st1["units"]), (8, 8))
         chk("回补：源侧行 16、**新增 15**（同键那条不重插）", (_st1["rows"], _st1["inserted"]), (16, 15))
         chk("回补：同键重叠 1 条且**费率不一致**（`same` 只数「键同值也同」，冲突单列）",
@@ -5408,7 +5590,7 @@ def self_test() -> int:
                 "SELECT trade_date, status FROM import_log WHERE dataset=?",
                 [DATASET_FUNDING_BF]).fetchall())[-1], ("2026", "partial"))
         # 第二轮：完整年被账本跳过 ⇒ 只剩当前年 ⇒ **+0 行**
-        _st2, _ = land_funding_backfill(_c, _FakeHttp(), ["AAAUSDT"], today=_td, fetch=_fetch_year)
+        _st2, _ = land_funding_backfill(_c, _FakeHttp(), ["AAAUSDT"], today=_td, fetch=_fetch_year, lake=True)
         chk("🔴 幂等：第二轮 files=1（只重查当前年）、**新增 0 行**",
             (_st2["files"], _st2["inserted"]), (1, 0))
         chk("幂等：表行数不变（16）",
@@ -5431,13 +5613,13 @@ def self_test() -> int:
 
         _c3 = _mk_db()
         _st3, _ = land_funding_backfill(_c3, _FakeHttp(), ["AAAUSDT", "BBBUSDT"], today=_td,
-                                        fetch=_fetch_budget)
+                                        fetch=_fetch_budget, lake=True)
         chk("🔴 预算耗尽 ⇒ 记 pending（deferred=2）、**失败 0**",
             (_st3["deferred"], _st3["failed"]), (2, 0))
         chk("🔴 预算耗尽**不写 fail 账本**（不把'没跑'记成'失败'）",
             _c3.execute("SELECT count(*) FROM import_log WHERE status='fail'").fetchone()[0], 0)
         chk("预算耗尽 ⇒ budget_stop 置位（调用方据此判 rc）", _st3["budget_stop"], True)
-        _st4, _ = land_funding_backfill(_c3, _FakeHttp(), ["AAAUSDT"], today=_td, fetch=_fetch_boom)
+        _st4, _ = land_funding_backfill(_c3, _FakeHttp(), ["AAAUSDT"], today=_td, fetch=_fetch_boom, lake=True)
         chk("真失败仍记 fail（fail-closed，不许当成 pending）",
             (_st4["failed"], _c3.execute(
                 "SELECT count(*) FROM import_log WHERE status='fail'").fetchone()[0]), (1, 1))
@@ -5497,20 +5679,117 @@ def self_test() -> int:
          and _src_land.find("guard_taker_semantics(") < _src_land.find("replace_day_rows(")), True)
     try:
         import duckdb as _dd30
+        import tempfile as _tf30
+        _root30 = _tf30.mkdtemp(prefix="adata_taker30_")   # 覆盖表落临时目录（自检不污染 _state）
         _c30 = _dd30.connect()
         _c30.execute("CREATE TABLE metrics_5m (symbol VARCHAR, period VARCHAR, ts TIMESTAMP, "
                      "sum_taker_long_short_vol_ratio DOUBLE)")
         _c30.execute("INSERT INTO metrics_5m VALUES ('AAAUSDT','5m',TIMESTAMP '2026-11-16 08:05:00',0.3221)")
-        _out_f, _st_f = guard_taker_semantics(_c30, _date(2026, 11, 16), _rows_a)
-        _out_g, _st_g = guard_taker_semantics(_c30, _date(2026, 11, 16), _rows_a, allow=True,
-                                              root=None)
-        chk("㉚f 端到端（读湖内值）：默认 kept=1 且值回退成湖内 0.3221；显式 allow ⇒ replaced=1",
+        _c30.execute("INSERT INTO metrics_5m VALUES ('AAAUSDT','5m',TIMESTAMP '2025-01-01 08:05:00',0.3221)")
+        _out_f, _st_f = guard_taker_semantics(_c30, _date(2026, 11, 16), _rows_a, root=_root30)
+        _out_g, _st_g = guard_taker_semantics(
+            _c30, _date(2025, 1, 1),
+            [_mkrow("AAAUSDT", datetime(2025, 1, 1, 8, 5), 0.9999)],
+            allow=True, root=_root30)
+        chk("㉚f 端到端（读湖内值）：默认 kept=1 且值回退成湖内 0.3221；**窗口外**显式 allow ⇒ replaced=1",
             (_out_f[0][TAKER_IDX], _st_f["kept"], _out_g[0][TAKER_IDX], _st_g["replaced"]),
             (0.3221, 1, 0.9999, 1))
         _c30.close()
     except ImportError:                                                   # noqa: BLE001
         ok = False
         print("  ✗ 无法 import duckdb ⇒ ㉚f taker 守卫**没跑**（不许静默通过）")
+
+    # ㉜ DEF-20261118-09 支路 (b)（2026-12-01）：**最近 30 天 taker fail-closed 拒绝覆盖**。
+    _today32 = _utcnow().date()
+    chk("㉜a 冻结窗纯函数：今天/昨天/第 29 天在窗内；第 30 天起出窗",
+        (taker_frozen(_today32, today=_today32),
+         taker_frozen(_today32 - timedelta(days=1), today=_today32),
+         taker_frozen(_today32 - timedelta(days=TAKER_FREEZE_DAYS - 1), today=_today32),
+         taker_frozen(_today32 - timedelta(days=TAKER_FREEZE_DAYS), today=_today32)),
+        (True, True, True, False))
+    try:
+        import duckdb as _dd32
+        import tempfile as _tf32
+        _root32 = _tf32.mkdtemp(prefix="adata_taker32_")
+        _c32 = _dd32.connect()
+        _c32.execute("CREATE TABLE metrics_5m (symbol VARCHAR, period VARCHAR, ts TIMESTAMP, "
+                     "sum_taker_long_short_vol_ratio DOUBLE)")
+        _d32 = _today32 - timedelta(days=1)          # ⚠️ 相对今天取，避免夹具随日期过期
+        _c32.execute("INSERT INTO metrics_5m VALUES ('AAAUSDT','5m',CAST(? AS TIMESTAMP),0.3221)",
+                     [f"{_d32} 08:05:00"])
+        _o32, _s32 = guard_taker_semantics(
+            _c32, _d32,
+            [_mkrow("AAAUSDT", datetime(_d32.year, _d32.month, _d32.day, 8, 5), 0.9999)],
+            allow=True, root=_root32)
+        _led32 = taker_refusal_path(_root32)
+        _n32 = len(_led32.read_text(encoding="utf-8").splitlines()) if _led32.is_file() else 0
+        chk("㉜b **拒绝覆盖**：冻结窗内即使给 `allow=True` 也不许覆盖（值回退 0.3221 / replaced=0 / "
+            "frozen=True），且覆盖表落了一行（去掉 fail-closed ⇒ 这条立刻红）",
+            (_o32[0][TAKER_IDX], _s32["kept"], _s32["replaced"], _s32["frozen"], _n32),
+            (0.3221, 1, 0, True, 1))
+        _c32.close()
+    except ImportError:                                                   # noqa: BLE001
+        ok = False
+        print("  ✗ 无法 import duckdb ⇒ ㉜b 冻结窗**没跑**（不许静默通过）")
+
+    # ㉛ DEF-20261118-08（2026-12-01 收口）：归档源**缺省不写 crypto 业务层**，`--land-lake` 才写。
+    #    ① 缺省 False（谁把默认翻成 True ⇒ ㉛a 立刻红）；② 显式旗标；③ 真写入口在 lake=False 时
+    #    **一行都不 INSERT、也不写账本**；④ lake=True 时四列齐（去掉注入 ⇒ ㉛c 红，这就是负例）；
+    #    ⑤ 静态钉住生产链 b5/b5b/n2 三步都带旗标（漏一个 = 线上 funding 静默停止前进）。
+    _p31 = parse_args([])
+    _p31b = parse_args(["--land-lake"])
+    _p31c = parse_args(["--land-lake", "--no-land-lake"])
+    chk("㉛a 缺省 `land_lake=False`（缺省不许写业务层）｜`--land-lake` ⇒ True｜后写的覆盖先写的",
+        (_p31["land_lake"], _p31b["land_lake"], _p31c["land_lake"]), (False, True, False))
+    try:
+        import duckdb as _dd31
+        _c31 = _dd31.connect(":memory:")
+        for _stmt31 in (FUNDING_DDL, IMPORT_LOG_DDL):
+            _c31.execute(_stmt31.strip())
+
+        def _f31(http, symbol, y0, y1):
+            return [(datetime(y0.year, 1, 1, 0), 0.0001, 0.0)]
+
+        _st31a, _ = land_funding_backfill(_c31, _FakeHttp(), ["AAAUSDT"], today=_td,
+                                          fetch=_f31, lake=False)
+        _n31a = _c31.execute("SELECT count(*) FROM funding").fetchone()[0]
+        _l31a = _c31.execute("SELECT count(*) FROM import_log").fetchone()[0]
+        chk("㉛b lake=False（缺省）⇒ 业务层 **0 行 INSERT**、账本 **0 行**（只取数不写湖）",
+            (_st31a["inserted"], _n31a, _l31a), (0, 0, 0))
+        _st31b, _ = land_funding_backfill(_c31, _FakeHttp(), ["AAAUSDT"], today=_td,
+                                          fetch=_f31, lake=True)
+        _src31 = _c31.execute(
+            "SELECT src, rebuildable, is_gap, src_diff FROM funding").fetchall()
+        _l31b = _c31.execute("SELECT count(*) FROM import_log").fetchone()[0]
+        chk("㉛c lake=True ⇒ 真插入且**四列齐**（src='raw'/rebuildable/is_gap/src_diff=NULL）+ 账本行"
+            "（负例：去掉四列注入 ⇒ 这里立刻红）",
+            (_st31b["inserted"], len(_src31),
+             all(r == ("raw", True, False, None) for r in _src31), _l31b > 0),
+            (len(_st31b["years"]), len(_st31b["years"]), True, True))
+        _c31.close()
+    except ImportError:                                                   # noqa: BLE001
+        ok = False
+        print("  ✗ 无法 import duckdb ⇒ ㉛b/㉛c 业务层写入开关**没跑**（不许静默通过）")
+    # ㉛d 静态回归（2026-12-02 加）：**parse_args 认的旗标必须都在 `_KNOWN_FLAGS` 里**。
+    #     病灶（2026-12-01 14:00 实测）：㉛a 只测 `parse_args`，测不到 `_cli.guard_argv` 的白名单
+    #     —— `--land-lake` 进了 parse_args 却漏了白名单 ⇒ 守卫在解析前先拒
+    #     （`bad_args: 加密归档源 未知参数 --land-lake`，rc=2），生产链 b5/b5b/n2 全被拒。
+    #     负例：从 `_KNOWN_FLAGS` 摘掉 `"--land-lake"` ⇒ 本项立刻红。
+    _src31 = Path(__file__).read_text(encoding="utf-8")
+    _pa31 = _src31.rsplit("def parse_args(argv: list) -> dict:", 1)[-1].split("\ndef ", 1)[0]
+    _seen31 = sorted({f for f in re.findall(r'"(--[A-Za-z0-9_-]+)"', _pa31)})
+    _miss31 = [f for f in _seen31 if f not in _KNOWN_FLAGS]
+    chk("㉛d 静态：`parse_args` 认的每个旗标都在 `_KNOWN_FLAGS`（漏登记 ⇒ 守卫先拒、线上步骤 rc=2）",
+        (len(_seen31), _miss31), (len(_seen31), []))
+
+    _m31 = Path(__file__).resolve().parents[3] / "scripts" / "v2" / "日更机械.py"
+    try:
+        _txt31 = _m31.read_text(encoding="utf-8")
+    except OSError:
+        _txt31 = ""
+    _blk31 = _txt31.split('P("落地", "加密归档源.py") + [')[1:]
+    chk("㉛e 静态：生产链 3 处（b5/b5b/n2）**都**显式带 `--land-lake`（漏一个 = 线上停更）",
+        (len(_blk31), all('"--land-lake"' in _b[:400] for _b in _blk31)), (3, True))
 
     print(f"\n自检：{checks} 条判据" + ("全部通过" if ok else "**有失败**"))
     return 0 if ok else 1
@@ -5523,7 +5802,9 @@ def parse_args(argv: list) -> dict:
          "source_check": False, "sample": None, "compare_symbols": "",
          "funding_backfill": False, "budget_per_dataset": 0.0,
          "recompute_units": False, "inventory": False, "backfill_details": False,
-         "sync_units": False, "tail_lag": None, "allow_taker_overwrite": False}
+         "sync_units": False, "tail_lag": None, "allow_taker_overwrite": False,
+         # DEF-20261118-08：**缺省 False = 不写 crypto 业务层**（只落原始层 + 事实层）。
+         "land_lake": False}
     i = 0
     while i < len(argv):
         x = argv[i]
@@ -5550,6 +5831,12 @@ def parse_args(argv: list) -> dict:
             # DEF-20261118-09（A 单）：默认**保留**既存 taker（源档桶语义按日漂移）；
             # 本开关 = 明确要求以源档为准覆盖，覆盖行数仍会记进 `_meta.taker_replaced` 并被 QC 点名。
             a["allow_taker_overwrite"] = True
+        elif x == "--land-lake":
+            # DEF-20261118-08：显式开启"写 crypto 业务层"（生产链 b5/b5b/n2 用它）。
+            a["land_lake"] = True
+        elif x == "--no-land-lake":
+            # 显式关掉（= 缺省行为；留着是为了让脚本/文档能写明意图，不靠"没写旗标"表达）。
+            a["land_lake"] = False
         elif x == "--source-check":
             a["source_check"] = True
         elif x == "--funding-backfill":
@@ -5635,11 +5922,13 @@ def _dead_reason(life: dict, sym: str) -> str:
 
 
 def main(argv: list) -> int:
-    global JSON_MODE, VERIFY, ALLOW_TAKER_OVERWRITE
+    global JSON_MODE, VERIFY, ALLOW_TAKER_OVERWRITE, LAND_LAKE
     JSON_MODE = "--json" in argv
     a = parse_args(argv)
     # DEF-20261118-09：默认 False（保留既存 taker）；显式旗标才允许覆盖。
     ALLOW_TAKER_OVERWRITE = bool(a.get("allow_taker_overwrite"))
+    # DEF-20261118-08：缺省 False（不写业务层）；生产链显式 `--land-lake`。
+    LAND_LAKE = bool(a.get("land_lake"))
     if "--self-test" in argv:
         return self_test()
 
@@ -6033,6 +6322,9 @@ def main(argv: list) -> int:
                      # 默认值也要露出来）—— 否则"这轮到底允许请求到哪一天"只能靠翻日志。
                      "tail_lag": tail_lag, "tail_lag_default": TAIL_LAG_DAYS,
                      "mode": ("funding-backfill" if a["funding_backfill"] else "archive"),
+                     # DEF-20261118-08：缺省 False ⇒ 只落原始层 + 事实层，不碰 crypto 业务层。
+                     # 进 JSON 是为了让"这轮到底写没写湖"可机读（别靠看日志有没有那一行）。
+                     "lake_write": bool(LAND_LAKE),
                      "not_run": {}}
     files_left = limit if limit > 0 else None
 
@@ -6211,6 +6503,25 @@ def main(argv: list) -> int:
                 if not todo:
                     continue
                 st, _ = land_funding_month(con, http, m, todo, today=today)
+                # 🔴 2026-12-02（DEF-20261202-05）：**行落地之后**立刻用已在原始层的日档补标记价。
+                #    为什么必须在这里（而不是只靠后面的 mark_price 数据集）：
+                #    `insert_funding_rows` 只插不存在的行，而 `fundingRate` 月档**没有 markPrice 列**
+                #    ⇒ 新插入的行 mark_price 天生 NULL；若 mark_price 数据集在**更早**的轮次已跑过
+                #    （12-01 实测：补值 20:06、插行 20:54），那批行就永远补不上，还会被
+                #    `partial` 7 天冷却藏起来。本步不发网络（只读原始层），幂等、只改无效值。
+                try:
+                    _mp_fix = fill_mark_price_from_raw(
+                        con, m, _date(*month_end(m).timetuple()[:3]), todo)
+                    if _mp_fix.get("filled") or _mp_fix.get("no_raw"):
+                        log(f"  funding {m:%Y-%m} 标记价**后置补值**：补上 {_mp_fix['filled']} 行"
+                            f"（对 {_mp_fix['pairs']} 个(标的,日)、仍无效 {_mp_fix['still_bad']}；"
+                            f"原始层缺档 {_mp_fix['no_raw']}、解析失败 {_mp_fix['bad']}）")
+                    for _k in ("filled", "still_bad", "no_raw", "bad"):
+                        agg2["mp_raw_" + _k] = agg2.get("mp_raw_" + _k, 0) + int(_mp_fix.get(_k) or 0)
+                except Exception as _e:                            # noqa: BLE001
+                    # 后置补值失败**不许**抹掉 funding 已落库的成果（与 daily 兜底同族）
+                    log(f"  ⚠️ funding {m:%Y-%m} 标记价后置补值异常（funding 已落库，不回滚）："
+                        f"{type(_e).__name__}: {str(_e)[:120]}")
                 for k in ("ok", "absent_source", "absent_recent", "failed", "deferred",
                           "rows", "files", "dup_rows", "raw_ok", "raw_bad", "inserted",
                           "same", "conflict"):
@@ -6381,6 +6692,11 @@ def main(argv: list) -> int:
     summary["elapsed_s"] = round(time.time() - _t0, 1)
     if con is not None:
         con.close()
+    if not LAND_LAKE and not a["dry_run"]:
+        # 可见性：缺省关掉业务层写入是**有意的**（DEF-20261118-08），但必须说出来，
+        # 免得有人手跑一轮后以为"库里怎么没变"。生产链 3 步都带 --land-lake（自检 ㉛e）。
+        log("ℹ️ --land-lake 未给（缺省）⇒ 本轮**不写 crypto 业务层**，只落原始层 + 事实层；"
+            "生产链 b5/b5b/n2 显式带该旗标")
     if summary["raw_bad"]:
         log(f"⚠️ 原始层写失败 {summary['raw_bad']} 次（取数未受影响；缺口由门禁「原始层质检」兜）")
     log(f"完成：文件 {summary['files']}｜入库行 {summary['rows']}"
