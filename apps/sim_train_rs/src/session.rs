@@ -16,7 +16,16 @@ use sim_core::rules::{self, LIMIT_TOL};
 pub fn data_dir() -> PathBuf {
     std::env::var("SIM_TRAIN_DATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("E:/A-data/apps/sim_train/data"))
+        .unwrap_or_else(|_| {
+            // 2026-12-02（worktree 并行）：兜底根改读 `ADATA_ROOT`（与 Python 路径层同语义），
+            // 缺省仍是 E:/A-data —— 不设环境变量时行为逐字不变。
+            let base = std::env::var("ADATA_ROOT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| PathBuf::from(v.trim()))
+                .unwrap_or_else(|| PathBuf::from("E:/A-data"));
+            base.join("apps").join("sim_train").join("data")
+        })
 }
 
 /// 对齐 Session.current_name：读 current.txt 并 strip；空/缺失 → None
