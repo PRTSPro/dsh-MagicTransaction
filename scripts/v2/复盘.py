@@ -3926,6 +3926,38 @@ def self_test() -> tuple:
         else:
             chk("⑲ git 不可用 ⇒ 跳过（不误报）", True, "no git")
 
+        # ㉖ **群聊/团队口径**（DEF-20261202-01，2026-12-02）：
+        #    DS Bot 群聊里的队友是**平级独立会话**（无 parentSession、无 spliced 回传）
+        #    ⇒ 旧口径把「103 次 delegate_work」报成「回传 0」。这里用夹具轨迹钉死：
+        #    ① 有 `delegate_work` 的会话必须被单列（段数/次数都对）；
+        #    ② 只读工具（没派活）的会话**不许**被算进群聊栏；
+        #    ③ 负例：把那段会话从输入拿掉 ⇒ 计数归 0（证明不是恒真）。
+        _GD = "2026-10-15"
+        gwrap2 = tmp / "groupwrap"
+        (gwrap2 / "报告" / "复盘" / _GD).mkdir(parents=True, exist_ok=True)
+        gtr = gwrap2 / "dsh_sessions" / "轨迹"
+        gtr.mkdir(parents=True, exist_ok=True)
+        _glo, _ = _day_bounds(_GD)
+        _gts = int(_glo.timestamp() * 1000) + 60_000
+        (gtr / "session-groupA.jsonl").write_text(
+            json.dumps({"time": _gts, "name": "delegate_work", "args": "{}"}) + "\n",
+            encoding="utf-8")
+        (gtr / "session-soloB.jsonl").write_text(
+            json.dumps({"time": _gts, "name": "read", "args": "{}"}) + "\n",
+            encoding="utf-8")
+        _gw1 = build_wrap(gwrap2, _GD, external=False, with_audit=False)["readings"]
+        chk("㉖ 群聊/团队：有 delegate_work 的会话被单列（1 段 / 1 次）",
+            _gw1.get("n_group_sessions") == 1 and _gw1.get("n_group_delegate_work") == 1,
+            str(_gw1.get("group_sessions"))[:200])
+        chk("㉖ 只读会话（没派活）不被算进群聊栏",
+            all("soloB" not in (g.get("id") or "") for g in (_gw1.get("group_sessions") or [])),
+            str(_gw1.get("group_sessions"))[:200])
+        (gtr / "session-groupA.jsonl").unlink()
+        _gw2 = build_wrap(gwrap2, _GD, external=False, with_audit=False)["readings"]
+        chk("㉖ 负例：拿掉该会话 ⇒ 群聊栏归 0（不是恒真）",
+            _gw2.get("n_group_sessions") == 0 and _gw2.get("n_group_delegate_work") == 0,
+            str(_gw2.get("group_sessions"))[:160])
+
         # ⑭ 收尾判据（老板 2026-10-15：不想再看到"未实施的工单"）—— 已批项跨天必须红
         from datetime import date as _d
         T = _d(2026, 10, 15)
@@ -4733,6 +4765,39 @@ def _wrap_sharp(kind: str, tail: str = "") -> str:
     return ""
 
 
+def group_delegate_sessions(by_sid: dict) -> list:
+    """当天**用 `delegate_work` 派过活**的会话（群聊/团队口径；DEF-20261202-01，2026-12-02）。
+
+    ## 为什么要单列（这是本函数存在的唯一理由）
+
+    DS Bot 群聊（如 `MagicOS`）里的队友是**平级独立会话**：预设 `标准*`、**没有 `parentSession`**、
+    也没有 `agent/inbox/spliced` 回传 ⇒ 既不在 `subs`（子代理口径）里，也不在 `_wrap_notes` 的
+    归档命中里。于是 2026-12-01 的 Leader 会话 `6da4e2ea`（当天 103 次 `delegate_work`）在
+    会话收尾里被报成「队友/子代理回传 0 / 0」——**那是口径盲区，不是"没有回传"**。
+
+    ## 口径（别混）
+
+    * 本函数只认**轨迹里的顶层工具计数** `delegate_work`（当天窗口内）；
+    * 它**不改** `n_sessions_sub` / `n_notes_matched` 的旧语义（那两个仍是 DSH 子代理口径）；
+    * 群聊消息不是"子代理回传"⇒ 单独一栏 + 单独字段，不往旧字段里掺。
+
+    返回 `[{id, title, preset, n_delegate_work}]`，按次数降序（同数按 id 稳定排序）。
+    """
+    out: list = []
+    for s in (by_sid or {}).values():
+        try:
+            n = int(((s.get("trace_tools") or {}).get("delegate_work")) or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            out.append({"id": str(s.get("id") or ""),
+                        "title": str(s.get("title") or "")[:60],
+                        "preset": str(s.get("preset") or ""),
+                        "n_delegate_work": n})
+    out.sort(key=lambda x: (-x["n_delegate_work"], x["id"]))
+    return out
+
+
 def _wrap_render_md(w: dict) -> str:
     L = []
     L.append("# 会话收尾清单 · %s" % w["date"])
@@ -4756,6 +4821,17 @@ def _wrap_render_md(w: dict) -> str:
     L.append("| 有活动的会话段（轨迹口径 / 审计口径） | %s / %s |" % (r["n_sessions_active"], r["n_sessions_audit"]))
     L.append("| └ 其中队友/子代理段 | %s |" % r["n_sessions_sub"])
     L.append("| 队友/子代理 **归档命中**（能读到它说了什么） | %s |" % r["n_notes_matched"])
+    # 🔴 群聊/团队口径（DEF-20261202-01）：单列一栏，避免把"平级会话"误读成"没有回传"。
+    L.append("| **群聊/团队会话（当天 `delegate_work` 派活）** | **%s 段 / %s 次** |"
+             % (r.get("n_group_sessions"), r.get("n_group_delegate_work")))
+    if r.get("group_sessions"):
+        L.append("| └ 派活最多的会话 | %s |"
+                 % " ｜ ".join("%s×%s" % ((g.get("id") or "")[:8], g.get("n_delegate_work"))
+                               for g in (r.get("group_sessions") or [])[:5]))
+        L.append("| └ 口径说明 | 这些是**平级独立会话**（群聊/团队），不是 DSH 子代理；"
+                 "**不计入**上面的 `队友/子代理` 两行 |")
+    else:
+        L.append("| └ 群聊/团队 | 已扫轨迹当日 `delegate_work`：**0 次 = 真没有派活**（不是未纳入） |")
     L.append("| 运行账本：rc≠0 / 未收尾 / 日志文件 | %s / %s / %s |" % (r["n_failed"], r["n_unfinished"], r["n_log_files"]))
     if r.get("failed_top"):
         L.append("| └ rc≠0 按命令（top5，**含判据负例自测的预期非零**） | %s |" % r["failed_top"])
@@ -4932,6 +5008,9 @@ def build_wrap(root: Path, d: str, external: bool = True, with_audit: bool = Tru
             by_sid[sid]["source_txt"] = (by_sid[sid].get("source_txt") or "") + "+归档"
     subs = [s for s in by_sid.values()
             if (s.get("origin") not in (None, "", "main")) or s.get("src") == "subagent"]
+    # 群聊/团队口径单列（DEF-20261202-01）：平级独立会话用 delegate_work 派活 ⇒ 不计入 subs。
+    group_sessions = group_delegate_sessions(by_sid)
+    n_group_delegate = sum(g["n_delegate_work"] for g in group_sessions)
 
     n_user_rounds = 0
     for o in lg["ops"]:
@@ -5045,6 +5124,13 @@ def build_wrap(root: Path, d: str, external: bool = True, with_audit: bool = Tru
         "n_todo_write": tc.get("n_todo_write"),
         "n_sessions_audit": (audit or {}).get("n_sessions_active"),
         "n_sessions_sub": len(subs), "n_notes_matched": n_matched,
+        # 🔴 群聊/团队口径（DEF-20261202-01，2026-12-02）：与子代理口径**分开**，不掺旧字段。
+        #    `n_group_sessions` = 当天用 delegate_work 派过活的会话段数（含 Leader 的群聊会话）；
+        #    `n_group_delegate_work` = 这些会话当天的 delegate_work 总次数。
+        "n_group_sessions": len(group_sessions),
+        "n_group_delegate_work": n_group_delegate,
+        "group_sessions": group_sessions[:10],
+        "group_scan": "轨迹 topcall（当日窗口）· 只认 delegate_work",
         "n_failed": lg["n_failed"], "n_unfinished": lg["n_unfinished"], "n_log_files": lg["n_files"],
         "failed_top": " ｜ ".join("%s×%s" % (x[0], x[2]) for x in (lg.get("failed_by") or [])[:5]),
         "tristate_txt": (("总 %s / 成功 %s / 失败 %s / 未知 %s（覆盖 %s%%）"
