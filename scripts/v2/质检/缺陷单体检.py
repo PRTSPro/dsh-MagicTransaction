@@ -59,7 +59,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(r"E:\A-data")
@@ -361,6 +361,60 @@ LANDED_EXEMPT = BASELINE.parent / "关单落盘豁免.json"
 LANDED_BASELINE = BASELINE.parent / "关单落盘基线.json"
 _PATH_SPAN_RE = re.compile(r"`([^`\n]{3,200})`")
 _LINE_REF_RE = re.compile(r":\d+(?:-\d+)?$")
+#: 关闭留痕里点名的 commit（`缺陷单.py close --commit` 会写进正文）—— 有它就能精确判"该单的实现在那次提交里"。
+_COMMIT_RE = re.compile(r"commit\s+([0-9a-f]{7,40})\b")
+
+
+def git_last_commit(repo: Path, since: date) -> dict[str, str]:
+    """`{仓相对路径: 最近一次提交的日期 YYYY-MM-DD}`（**一次** `git log --name-only`）。
+
+    用途：关单之后该文件又被提交过 ⇒ 关单时那份实现已不在工作区（不是"漏落盘"）。
+    没有这条会导致**热文件噪声**：已关单的 `缺陷单体检.py`/`门禁.py` 每被改一次就判红一次
+    （2026-12-02 实测：改 `缺陷单体检.py` 立刻被 `DEF-20261201-06` 点名为"新命中"）。
+    """
+    try:
+        p = subprocess.run(["git", "log", f"--since={since.isoformat()}", "--name-only",
+                            "--format=T:%ct"], cwd=str(repo), capture_output=True, check=False)
+    except Exception:                                   # noqa: BLE001
+        return {}
+    out: dict[str, str] = {}
+    ts = 0
+    for ln in p.stdout.decode("utf-8", "replace").splitlines():
+        if ln.startswith("T:"):
+            try:
+                ts = int(ln[2:].strip())
+            except ValueError:
+                ts = 0
+            continue
+        s = ln.strip()
+        if not s or not ts:
+            continue
+        day = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+        key = s.replace("\\", "/")
+        if day > out.get(key, ""):
+            out[key] = day
+    return out
+
+
+def commits_touch(repo: Path, shas: set[str]) -> dict[str, set[str]]:
+    """`{commit: {它改过的仓相对路径}}`（**一次** `git log --no-walk`）—— 关闭留痕点名 commit 时用。"""
+    if not shas:
+        return {}
+    try:
+        p = subprocess.run(["git", "log", "--no-walk=unsorted", "--format=COMMIT:%H",
+                            "--name-only", *sorted(shas)],
+                           cwd=str(repo), capture_output=True, check=False)
+    except Exception:                                   # noqa: BLE001
+        return {}
+    out: dict[str, set[str]] = {}
+    cur = ""
+    for ln in p.stdout.decode("utf-8", "replace").splitlines():
+        if ln.startswith("COMMIT:"):
+            cur = ln[7:].strip()
+            out.setdefault(cur, set())
+        elif ln.strip() and cur:
+            out[cur].add(ln.strip().replace("\\", "/"))
+    return out
 
 
 def _landed_candidates(text: str, root: Path) -> list[str]:
@@ -441,7 +495,9 @@ def load_landed_baseline(path: Path = LANDED_BASELINE) -> dict[str, dict]:
 def check_landed(tickets: list[dict], dirty: dict[str, str], root: Path,
                  today: date, days: int = LANDED_DAYS,
                  exempt: dict[str, str] | None = None,
-                 known: dict[str, dict] | None = None) -> tuple[list[str], int, list[str], list[str]]:
+                 known: dict[str, dict] | None = None,
+                 last: dict[str, str] | None = None,
+                 touched: dict[str, set[str]] | None = None) -> tuple[list[str], int, list[str], list[str]]:
     """D9 判定：近 N 天 closed 单点到的实现文件仍 `M`/`??` ⇒ 点红或记为存量。
 
     返回 `(fails, 新命中单据数, 已豁免明细, 存量命中 keys)`：
@@ -455,7 +511,8 @@ def check_landed(tickets: list[dict], dirty: dict[str, str], root: Path,
     hits: set[str] = set()
     exempted: list[str] = []
     known_hits: list[str] = []
-    for tid, closed, rel, st in _landed_hits(tickets, dirty, root, today, days):
+    for tid, closed, rel, st in _landed_hits(tickets, dirty, root, today, days,
+                                            last=last, touched=touched):
         key = f"{tid}|{rel}"
         why = str(ex.get(key) or ex.get(rel) or "").strip()
         if why:
@@ -471,8 +528,16 @@ def check_landed(tickets: list[dict], dirty: dict[str, str], root: Path,
 
 
 def _landed_hits(tickets: list[dict], dirty: dict[str, str], root: Path,
-                 today: date, days: int) -> list[tuple[str, str, str, str]]:
-    """命中明细 `[(单号, closed, 仓内路径, XY)]` —— 判定与基线重铸共用同一份口径。"""
+                 today: date, days: int,
+                 last: dict[str, str] | None = None,
+                 touched: dict[str, set[str]] | None = None) -> list[tuple[str, str, str, str]]:
+    """命中明细 `[(单号, closed, 仓内路径, XY)]` —— 判定与基线重铸共用同一份口径。
+
+    **已兑现的两条排除**（否则热文件每改一次就误报一次）：
+      ① 关闭留痕点名的 commit 改过该文件 ⇒ 该单的实现在那次提交里；
+      ② 关单**之后**该文件又被提交过（`last[rel] > closed`）⇒ 关单时那份实现已不在工作区。
+    """
+    lc, tc = last or {}, touched or {}
     out: list[tuple[str, str, str, str]] = []
     for t in tickets:
         front = t.get("front") or {}
@@ -487,26 +552,48 @@ def _landed_hits(tickets: list[dict], dirty: dict[str, str], root: Path,
         if age < 0 or age > days:
             continue
         tid = str(front.get("id") or t.get("dir") or "?")
+        _done: set[str] = set()
+        for _s in _COMMIT_RE.findall(str(t.get("text") or "")):
+            _done |= tc.get(_s) or set()
         for rel in _landed_candidates(str(t.get("text") or ""), root):
             st = dirty.get(rel)
-            if st:
-                out.append((tid, closed, rel, st))
+            if not st:
+                continue
+            if rel in _done:                            # ① 关闭点名的 commit 已包含它
+                continue
+            if lc.get(rel, "") > closed:                # ② 关单后又提交过（严格晚于关单日）
+                continue
+            out.append((tid, closed, rel, st))
     return out
 
 
 def recast_landed_baseline(repo: Path, tickets: list[dict], dirty: dict[str, str],
                            today: date, days: int, why: str,
-                           path: Path = LANDED_BASELINE) -> tuple[Path, int]:
-    """把**当前全部命中**写成存量基线（首次实测 / 收紧用）。`why` 必填并落盘，事后可审。"""
-    rows = _landed_hits(tickets, dirty, repo, today, days)
+                           path: Path = LANDED_BASELINE,
+                           last: dict[str, str] | None = None,
+                           touched: dict[str, set[str]] | None = None) -> tuple[Path, int]:
+    """重铸存量基线（首次建档 / 收紧用）。`why` 必填并落盘，事后可审。
+
+    🔴 **棘轮只许减**（Leader 2026-12-02 拍 a 案）：已有基线时，若当前命中里出现**不在基线里**
+    的 key ⇒ 抛 `ValueError` 拒绝 —— 新命中必须落盘（commit）或在 `关单落盘豁免.json` 写理由，
+    **不许靠重铸把它们登记成"存量"**（那正是"点一下全绿"的后门）。首次建档（文件不存在）不设限。
+    """
+    rows = _landed_hits(tickets, dirty, repo, today, days, last=last, touched=touched)
+    cur = {f"{tid}|{rel}": {"status": st.strip(), "closed": closed}
+           for tid, closed, rel, st in rows}
+    old = load_landed_baseline(path)
+    added = sorted(set(cur) - set(old)) if old else []
+    if added:
+        raise ValueError(
+            f"拒绝重铸：{len(added)} 条**新命中**不在基线里（棘轮只许减）——先落盘或登记豁免："
+            + "；".join(added[:5]) + ("…" if len(added) > 5 else ""))
     rec = {"schema": 1, "created": today.isoformat(), "why": why,
-           "entries": {f"{tid}|{rel}": {"status": st.strip(), "closed": closed}
-                       for tid, closed, rel, st in rows}}
+           "entries": {k: cur[k] for k in sorted(cur)}}
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / (path.name + ".tmp")
     tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(tmp, path)
-    return path, len(rows)
+    return path, len(rec["entries"])
 
 
 def self_test() -> int:
@@ -686,6 +773,25 @@ def self_test() -> int:
                                         known={"DEF-20261202-08|别的.py": {}})
         cases.append(("D9 棘轮负例：**没登记**的新命中 ⇒ 必红（棘轮只挡存量、不挡新增）",
                       len(_d2d) == 1 and _k2d == [], str(_d2d[:1])))
+        # 棘轮只许减（Leader 2026-12-02 拍 a 案）：已有基线时重铸**不许新增条目**
+        _bp = tmp / "landed_base.json"
+        _tk_a = [{"dir": "20261202-09", "front": {"id": "DEF-20261202-09", "status": "closed",
+                                                  "closed": "2026-12-02"}, "text": f"`{_real}`"}]
+        recast_landed_baseline(ROOT, _tk_a, {_real: " M"}, date(2026, 12, 2), 7,
+                               "自检：首次建档", path=_bp)
+        _refused = False
+        try:
+            recast_landed_baseline(
+                ROOT, _tk_a + [{"dir": "20261202-10",
+                                "front": {"id": "DEF-20261202-10", "status": "closed",
+                                          "closed": "2026-12-02"},
+                                "text": "`scripts/v2/缺陷单.py`"}],
+                {_real: " M", "scripts/v2/缺陷单.py": " M"},
+                date(2026, 12, 2), 7, "自检：试图把新命中登记成存量", path=_bp)
+        except ValueError:
+            _refused = True
+        cases.append(("D9 棘轮负例：重铸**不许增**（新命中必须落盘/豁免，不许登记成存量）", _refused,
+                      str(_refused)))
         _t_open = [{"dir": "20261202-09", "front": {"id": "DEF-20261202-09", "status": "open",
                                                     "closed": ""}, "text": f"`{_real}`"}]
         _d3, _, _, _ = check_landed(_t_open, {_real: "??"}, ROOT, date(2026, 12, 2))
@@ -815,9 +921,16 @@ def main() -> int:
             print("bad_args: --recast-landed-baseline 必须带 --why <为什么现在登记这批存量>",
                   file=sys.stderr)
             return 2
-        _p, _n = recast_landed_baseline(ROOT, tickets, git_dirty(ROOT), date.today(),
-                                        landed_days, sign_why)
-        print(f"✓ 已登记 D9 存量 {_n} 条 → {_p}")
+        try:
+            _p, _n = recast_landed_baseline(
+                ROOT, tickets, git_dirty(ROOT), date.today(), landed_days, sign_why,
+                last=git_last_commit(ROOT, date.today() - timedelta(days=landed_days + 7)),
+                touched=commits_touch(ROOT, {s for t in tickets
+                                             for s in _COMMIT_RE.findall(str(t.get("text") or ""))}))
+        except ValueError as _e:                      # 棘轮只许减：新命中不许登记成存量
+            print(f"bad_args: {_e}", file=sys.stderr)
+            return 2
+        print(f"✓ 已收紧 D9 存量 {_n} 条 → {_p}")
         return 0
     base = load_baseline()
     f2, new_state = check_fingerprints(tickets, base, accept)
@@ -845,9 +958,13 @@ def main() -> int:
     #   `git status` **整库一次**取全集再与每单解析出的路径求交集（不逐单慢扫）。
     _dirty = git_dirty(ROOT)
     _known = load_landed_baseline()
+    # 精度两条（见 `_landed_hits` 注释）：关单留痕点名的 commit 改过它 / 关单后又提交过 ⇒ 已兑现。
+    _last = git_last_commit(ROOT, date.today() - timedelta(days=landed_days + 7))
+    _touched = commits_touch(ROOT, {s for t in tickets
+                                    for s in _COMMIT_RE.findall(str(t.get("text") or ""))})
     d9_fails, d9_hits, d9_exempted, d9_known = check_landed(
         tickets, _dirty, ROOT, date.today(), days=landed_days,
-        exempt=load_landed_exempt(), known=_known)
+        exempt=load_landed_exempt(), known=_known, last=_last, touched=_touched)
     fails.extend(d9_fails)
     warns.extend(d9_exempted)
     if d9_known:
