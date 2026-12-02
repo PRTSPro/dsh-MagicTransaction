@@ -156,6 +156,52 @@ def _strip_flag_pairs(extra: list[str], flags: set[str]) -> list[str]:
     return out
 
 
+def _strip_flag_pairs_with_provenance(extra: list[str], flags: set[str]) -> list[str]:
+    """试跑轮：剥掉实盘约束旗标，**同时**把 `--cost-provenance` 里对应的自述降级。
+
+    为什么必须一起改（DEF-20261130-09，2026-11-30 实测）：`--cost-provenance` 是**来源自述**，
+    引擎 `CostProvenance::validate_against` 会核对「说 Flag/Config 就必须真有那个旗标」。
+    此前试跑轮只剥 `--maint-tiers`（幻想本金 1e9 会撞穿档位末档 ⇒ 引擎 fail-closed 整轮 rc=3，
+    见下方 call site 注释）、**不动自述** ⇒ 任何「显式给档位表 + manage 策略」的加密回测，
+    只要 `--converge>0`（缺省就是 4）就必然
+    `bad_args: --cost-provenance 说 maint_tiers 是 Flag（显式给定），但 argv 里没有 --maint-tiers`
+    ⇒ rc=2、一条读数都拿不到（Javes 2026-11-30 只能靠 `ADATA_CRYPTO_META_REPO/WS`
+    改道成 `Table` 来源才跑起来 —— 那不是修，是绕）。
+
+    修法边界：**只改自述，不放宽引擎校验**。试跑轮确实在跑引擎缺省档位 ⇒ 把它标成
+    `EngineDefault` 才是真话；终跑轮照旧带旗标 + `Flag`，两侧各自自洽。
+    只降级「原本会被判矛盾」的两种值（Flag/Config），`Table`/`Auto`/`EngineDefault` 原样保留
+    （`Table` 本就由管线自动装配，引擎不查它）。
+    """
+    out: list[str] = []
+    #: 被剥旗标 → provenance 键名（`--maint-tiers` → `maint_tiers`）；与 `_cost_src` 的键同源
+    _downgrade = {f.lstrip("-").replace("-", "_") for f in flags}
+    i = 0
+    while i < len(extra):
+        tok = extra[i]
+        if tok in flags:
+            i += 2          # 同 `_strip_flag_pairs`：这些旗标都是 `--flag <value>` 形式
+            continue
+        if tok == "--cost-provenance" and i + 1 < len(extra):
+            try:
+                prov = json.loads(extra[i + 1])
+            except (TypeError, ValueError):
+                prov = None           # 坏 JSON 原样透传：让引擎自己报"不是合法 JSON"
+            if isinstance(prov, dict):
+                changed = False
+                for k in _downgrade:
+                    if prov.get(k) in ("Flag", "Config"):
+                        prov[k] = "EngineDefault"
+                        changed = True
+                if changed:
+                    out += [tok, json.dumps(prov, ensure_ascii=False, sort_keys=True)]
+                    i += 2
+                    continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def _bool_flag(v: Any, name: str) -> bool:
     """把开关值解析成 bool —— **不许猜**（false-value trap：`"0"` / `"false"` 曾被当成真）。
 
@@ -482,6 +528,12 @@ def _eff_params(engine_json: dict, fill_mode: str, defer_max: str, sell_fill,
     # 该旗标"的域，缺省清单里出现 `defer_max` 会让人以为"跑了引擎缺省"，可引擎连旗标都没收到。
     _defaults = [x for x in (defaults_applied or [])
                  if not (_no_defer and x == "defer_max")]
+    # 🔴 风控关闭开关的**交付判据**（DEF-20261110-96，2026-11-30）：引擎在 `--json` 顶层给
+    # `risk_switches`（两个开关各自的 `given`/`enabled` + `caliber`/`deliverable`）；A 股/期货
+    # 不返回该键 ⇒ 两个都记 None（"引擎没报" ≠ "风控关着"）。
+    # 为什么放在 `effective_params` 里（而不是另开顶层键）：本块就是"这一轮**实际生效**的口径"，
+    # 而"风控开没开"正是交付读数的前提；让它与 fill_mode/capital 同处一格，读报告的人不会漏看。
+    _sw = (engine_json or {}).get("risk_switches") or {}
     return {
         "fill_mode": fill_mode,
         "sell_fill": sell_fill,
@@ -492,6 +544,11 @@ def _eff_params(engine_json: dict, fill_mode: str, defer_max: str, sell_fill,
         "fees": _cfg.get("fees"),
         "converge_rounds": rounds,
         "defaults_applied": _defaults,
+        # 🔴 DEF-20261110-96：**两个风控开关的 enabled 回显**（缺键 ⇒ None，不臆造 True）
+        "no_margin_check": _sw.get("no_margin_check"),
+        "no_liquidation": _sw.get("no_liquidation"),
+        "risk_caliber": _sw.get("caliber"),
+        "deliverable": _sw.get("deliverable"),
     }
 
 
@@ -1341,6 +1398,46 @@ def _tiers_env_of(used: list[str], repo: Path, ws: Path) -> str:
     return "unknown"
 
 
+def _maint_tiers_env_of(path: str) -> dict[str, Any]:
+    """把「**实际使用的**档位表」的环境/出处搬进产物（DEF-20261130-10，2026-11-30）。
+
+    与 `_tiers_env_of` 的分工：那个只认仓内两份**固定文件名**（B6 自动装配用）；
+    这个读**调用方实际给的那条路径**（`--maint-tiers` 指到哪就读哪），三种来源
+    （Flag / Config / Table）共用 ⇒ "显式指定"不再是无环境记录的盲区。
+
+    取值规则（都从表自己的 `_meta` 来，不猜）：
+    * `env`：`source_env` > `env` > 若 `_meta.sources.bapi.covered>0` 则 `live_bapi` > `unknown`
+      （生成器 2026-11-30 起把 bapi 覆盖数写进 `sources`；旧 testnet 表用 `env=testnet`）
+    * `caveat`：`venue_caveat` > `caveat` —— 生成器把跨所 caveat 写在前者，
+      此前只读 `caveat` ⇒ live 表的 caveat **一个字段都没透传**（同一条 DEF-20261110-81 的残留）
+    * `testnet_unverified`：**只有** env 明确以 `live` 开头才算已核实；testnet / unknown 都算未核实
+      （fail-safe 方向：宁可多标一条"未核实"，也不许让未知来源冒充 live）
+    * `verdict`：机器可判读的三值 `testnet_unverified` / `live` / `unknown`，
+      与 `crypto_meta.tiers_env` 同源（后者直接取它，避免两份记录打架）
+    """
+    p = Path(str(path))
+    meta: dict[str, Any] = {}
+    try:
+        meta = (json.loads(p.read_text(encoding="utf-8")) or {}).get("_meta") or {}
+    except (OSError, ValueError):
+        meta = {}
+    env = str(meta.get("source_env") or meta.get("env") or "").strip().lower()
+    if not env:
+        _bapi = ((meta.get("sources") or {}).get("bapi") or {})
+        env = "live_bapi" if int(_bapi.get("covered") or 0) > 0 else "unknown"
+    return {
+        "path": str(path),
+        "env": env,
+        "source": meta.get("source") or "unknown",
+        "generated_at": meta.get("generated_at"),
+        "caveat": meta.get("venue_caveat") or meta.get("caveat"),
+        "meta_found": bool(meta),
+        "testnet_unverified": not env.startswith("live"),
+        "verdict": ("testnet_unverified" if env == "testnet"
+                    else "live" if env.startswith("live") else "unknown"),
+    }
+
+
 def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     """pl 需含 strategy（策略文件）与 bars（快照）；可选 out_dir/fill_mode/defer_max/exe/
     converge（manage 迭代上限）/max_positions（缺省读策略 params）。"""
@@ -1750,20 +1847,24 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         #    而不是只靠 stderr 告警（告警会被日志淹没）。这是**加字段**（契约只许加不许改）。
         # 🔴 B6（2026-11-10）：查找顺序改为 **`pl` 显式 > 仓内快照 > `报告\元数据\` legacy > 缺省**
         #    —— 仓内快照进版本控制 ⇒ 新 clone / 换目录跑不再"静默退回缺省"（S5）。
-        _mt_found = False
+        # 🔴 DEF-20261130-10（2026-11-30）：**环境块对三种来源都记**，不只自动装配那条。
+        #    此前 `keep["maint_tiers_env"]` 只在"自动找到真值文件"分支里赋值 ⇒ 只要用户
+        #    **显式**给了 `--maint-tiers`（或策略 CONFIG 声明），产物里这一项就是 null ——
+        #    而"显式指定的表是 testnet 还是 live"恰恰是最该被审计的那一种（Javes 3x 重跑实测：
+        #    `costs.maint_tiers.path` 有值、`sources.maint_tiers="Flag"`，但 env 块空）。
+        #    现在三条来源走同一个收口：拼旗标 + 记自述 + 读该文件的 `_meta` 记环境。
+        _mt_path: str | None = None
         if "maint_tiers" in pl:
             if pl.get("maint_tiers"):
-                crypto_extra += ["--maint-tiers", str(pl["maint_tiers"])]
+                _mt_path = str(pl["maint_tiers"])
                 _cost_src["maint_tiers"] = "Flag"
-                _mt_found = True
             else:
                 # 显式传空串 = **显式关闭档位**：没有旗标可传 ⇒ 记 `Auto`（"本轮不适用"），
                 # 不许记 `Flag`（否则引擎的一致性校验会判"说显式却没旗标"= bad_args）。
                 _cost_src["maint_tiers"] = "Auto"
         elif _pick("maint_tiers") is not None:
             # 策略 CONFIG/params 声明的路径（已在 `_pick` 里记成 Config）
-            crypto_extra += ["--maint-tiers", str(_pick("maint_tiers"))]
-            _mt_found = True
+            _mt_path = str(_pick("maint_tiers"))
         else:
             # 🔴 **2026-10-23 修：优先用币安真值**。此前只找 `mmr_tiers.json`，而那份文件的
             #    档位 `source = "okx_public_position_tiers_archived"` —— **档位来自 OKX**、
@@ -1773,28 +1874,8 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             #    口径正确性 > 读数可比性：引擎只对**真实交易规则**负责（老板 2026-10-23 明示）。
             _mt = _meta_find("mmr_tiers_binance.json", "mmr_tiers.json")
             if _mt is not None:
-                crypto_extra += ["--maint-tiers", str(_mt)]
+                _mt_path = str(_mt)
                 _cost_src["maint_tiers"] = "Table"
-                _mt_found = True
-                # 🔴 **档位表的环境与 caveat 必须进产物**（DEF-20261110-81，2026-11-11）：
-                # `mmr_tiers_binance.json._meta` 自己写着 `"source": "binance_fapi(testnet)"`、
-                # `"env": "testnet"`、`"caveat": "testnet 档位是否等于 live **未验证**…"`
-                # —— 而此前**一个字段都没透传** ⇒ 读产物的人会以为档位就是 live 真值。
-                # 现在把 `env / source / generated_at / caveat` 全搬进 `crypto.costs.maint_tiers_env`，
-                # 消费侧 `rg testnet` 就能把「testnet 未验证」的 run 挑出来。
-                try:
-                    _mtm = (json.loads(_mt.read_text(encoding="utf-8")) or {}).get("_meta") or {}
-                except (OSError, ValueError):
-                    _mtm = {}
-                keep["maint_tiers_env"] = {
-                    "path": str(_mt),
-                    "env": _mtm.get("env") or "unknown",
-                    "source": _mtm.get("source") or "unknown",
-                    "generated_at": _mtm.get("generated_at"),
-                    "caveat": _mtm.get("caveat"),
-                    # 机器可判读：testnet ⇒ true（"档位可能≠live，别当已核实真值用"）
-                    "testnet_unverified": str(_mtm.get("env") or "").lower() == "testnet",
-                }
             else:
                 # 🔴 DEF-20261027-12（2026-10-27）：**缺真值表必须出声**（此前是静默跳过）。
                 # 仓内快照与 legacy 都没有 ⇒ 档位静默退回引擎缺省 ⇒ 同一份代码两个环境读数
@@ -1802,6 +1883,14 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
                 print(f"[crypto] ⚠️ 缺维持保证金真值表：{_meta_lookup_desc('mmr_tiers_binance.json')} "
                       f"都不存在 ⇒ 档位退回**引擎缺省**，本 run 的强平/费用读数与其他环境的 run "
                       f"**不可直接比**", file=sys.stderr)
+        if _mt_path is not None:
+            crypto_extra += ["--maint-tiers", _mt_path]
+            # 🔴 **档位表的环境与 caveat 必须进产物**（DEF-20261110-81，2026-11-11 起只覆盖自动装配）：
+            # `mmr_tiers_binance.json._meta` 自己写着 `source=binance_fapi(testnet)` / `env=testnet` /
+            # caveat「testnet 档位是否等于 live **未验证**」—— 一个字段都不透传 ⇒ 读产物的人会以为
+            # 档位就是 live 真值。现在把 env / source / generated_at / caveat 全搬进
+            # `crypto.maint_tiers_env`，消费侧 `rg testnet` 就能把「testnet 未验证」的 run 挑出来。
+            keep["maint_tiers_env"] = _maint_tiers_env_of(_mt_path)
         # 🔴 **杠杆/强平口径加固（2026-10-23，杠杆体系 P0/P1/P2）**：全部 **opt-in**。
         # 优先级与其它加密键一致：`pl`（CLI/API）> `CONFIG` 顶层 > `CONFIG.params`。
         # 缺省一个都不传 ⇒ 引擎行为与引入前逐位一致（零回归）。
@@ -1930,6 +2019,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         else:
             _mstat = "default"
         # `.agents\docs\加密域数据源与完整性.md` §28 / 回测产物规范.md 都按这三个值读
+        # 🔴 DEF-20261130-10：`tiers_env` 与 `maint_tiers_env.verdict` **同源** —— 显式给了表
+        #     就按那条路的 `_meta` 判，别再回头只看仓内两份固定文件名（那会让"显式给 live 表"
+        #     的 run 标成 `unknown`，读起来像"出处不明"，其实引擎已经把 path 记在 `costs.maint_tiers`）。
+        _mte = keep.get("maint_tiers_env") or {}
         keep["crypto_meta"] = {
             "meta_source": _mstat,
             "used": sorted(set(_meta_used)),
@@ -1938,7 +2031,7 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
             # 🔴 **真值环境标记**（B6 · PLAN §4-B6 风险条）：`mmr_tiers_binance.json` 的
             # `_meta.env = "testnet"` ⇒ 档位**是否等于 live 未验证**（U-3）。不许让 testnet 值
             # 冒充 live：用了 testnet 档位就在产物里标 `tiers_env="testnet_unverified"`。
-            "tiers_env": _tiers_env_of(_meta_used, _meta_repo, _meta_ws),
+            "tiers_env": _mte.get("verdict") or _tiers_env_of(_meta_used, _meta_repo, _meta_ws),
             "note": "meta_source=repo ⇒ 仓内真值快照（可复现）；workspace ⇒ 用了 报告\\元数据\\ "
                     "那份（不在版本控制里，读数不可跨环境比）；default ⇒ 两份都没找到、引擎缺省",
         }
@@ -2007,6 +2100,30 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
         _lev = pl.get("leverage") or (strat.params or {}).get("leverage")
         if _lev:
             crypto_extra += ["--leverage", str(float(_lev))]
+        # ── 风控关闭开关：**透传 + 对照口径留痕**（DEF-20261110-96，2026-11-30）──────────
+        # 病灶：`--no-margin-check`（关掉「初始保证金 ≥ 维持保证金」校验）与 `--no-liquidation`
+        # （关掉强平）在引擎侧注册了、产物也回显 `enabled`，但 **pipeline 全文 0 处引用** ⇒
+        # 只能在手搓 `strategy.exe backtest` 时用；而两者产物与交付 run **同形** ⇒
+        # 一份"关掉风控"的漂亮读数事后无法从 run 目录区分 —— 那正是"把已知缺陷登记成豁免"的入口。
+        #
+        # 口径（**只加透传与留痕，不动任何阈值/规则**）：
+        #   · 只在调用方**显式**声明时透传（同名键：`no_margin_check` / `no_liquidation`），
+        #     **不给缺省**（缺省仍然是风控开着 —— 开关只能显式打开）；
+        #   · 任一打开 ⇒ `keep["control_caliber"]` 记 `caliber="control"` + `deliverable=False`
+        #     + 引擎侧 `effective_params`（产物顶层）同口径回显；
+        #   · stderr 出声一次（交付读数前先看它）。
+        _ctl_sw = [k for k in ("no_margin_check", "no_liquidation")
+                   if (pl.get(k) if pl.get(k) is not None else strat.config.get(k))]
+        for _k in _ctl_sw:
+            crypto_extra.append("--" + _k.replace("_", "-"))
+        if _ctl_sw:
+            keep["control_caliber"] = {
+                "switches": _ctl_sw, "caliber": "control", "deliverable": False,
+                "note": ("对照口径：显式关掉了风控校验/强平 ⇒ 读数只用于敏感性/对照，"
+                         "**不得作为交付依据**（交付读数须两个 enabled 均为 true）"),
+            }
+            print(f"[crypto] ⚠️ 对照口径：{','.join(_ctl_sw)} ⇒ 产物 control_caliber=control，"
+                  f"不得作为交付依据", file=sys.stderr)
         # 资金费三选一（真实费率表 > 固定费率 > 关闭）；优先级与引擎侧一致
         _fund = pl.get("funding") or strat.config.get("funding")
         # 🆕 `CONFIG["funding"] = "live"`（2026-10-16，CRYPTO-SRC-FUNDING-01 附带）：
@@ -2609,7 +2726,10 @@ def run_backtest_pipeline(pl: dict[str, Any]) -> dict[str, Any]:
     #    （真实档位校验在**终跑**轮照旧全开，那里才是要出读数的地方）。
     #    ⇒ 试跑轮剥离 `--maint-tiers`（只剥这一个：`--leverage-brackets`/`--symbol-filters`
     #    是"拒单"而非"报错"，留着还能暴露"幻想态下会被拒多少单"）。
-    _trial_crypto_extra = _strip_flag_pairs(crypto_extra, {"--maint-tiers"})
+    # 🔴 DEF-20261130-09（2026-11-30）：剥旗标**必须连 `--cost-provenance` 的自述一起改**
+    #    —— 只剥 argv 不改自述 ⇒ 引擎一致性校验判「说 Flag 却没旗标」⇒ 显式 `--maint-tiers`
+    #    + `--converge>0`（缺省 4）的加密回测**全废 rc=2**。
+    _trial_crypto_extra = _strip_flag_pairs_with_provenance(crypto_extra, {"--maint-tiers"})
     #: 单轮模式的锚点块（进产物 `manage.anchor`；两遍版不写这个键 ⇒ 既有 run 的 key 集不变）
     _once_anchor: dict[str, Any] | None = None
     if _manage_once:

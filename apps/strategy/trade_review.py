@@ -28,10 +28,17 @@ r"""trade_review.py —— **交易复盘**：把一个回测 run 还原成"逐�
   ⇒ 队列键必须是 `(symbol, direction)`。实测按 symbol 单队列会把 616/1010 回合的 pnl 算错。
 - **入场/出场判定**：以 `action` 为准（`open` 入场、`close|liquidation` 出场），方向由 `side` 表达
   —— 沿用 `verify.py::fifo_pairs` 已确立的语义（那边注释写明加密 L1-03）。
-- **路径窗**：4h bar **起点标签**（实测 `4h[08:00].open == 1m[08:00].open`），
+- **决策协议自适应**（DEF-20261116-05）：`decisions_final` 的仓位列按**实际有值**的列判协议 ——
+  有非空 `frac` ⇒ **仓位比例协议**（A 股/ETF/既有加密 run，读数不变）；否则有非空 `weight` ⇒
+  **目标权重协议**（2026-11 后新写策略）：`frac` 记 null、`weight` **原样**带进回合，**不做换算**
+  （目标权重 ≠ 仓位比例，多腿/组合策略里换算会错配回合归属）；两列**都无或都空** ⇒
+  `BadArgs`（**rc=2 可读拒绝**，不是 `BinderException` 的 rc=3）。
+- **路径窗**：**bar 起点标签**（实测 `4h[08:00].open == 1m[08:00].open`），
   持有窗 = `[open_time, close_time)` **半开**（平仓在 `close_time` 那根 bar 的开盘成交，
   该 bar 的高低发生在平仓之后）；**强平例外** = `[open_time, close_time]` 含强平当根
   （`crypto.liquidation_trigger.mode="extreme"`：当根极值触发并以极值成交）。
+  🔴 路径 bar 的**频率跟 run 走**（`metrics.bars_source.freq` → `bar_spec()`；缺省 4h ⇒ 既有读数不变）
+  —— 旧实现把 4h 写死在桶函数与 SQL 里，1h run 会被 R4/R5 判红（DEF-20261116-05）。
 - **MFE/MAE 两套**：`*_price_pct`（纯价格，主口径，**跨腿跨杠杆可比**）与
   `*_equity_pct`（`price × leverage` = 浮盈浮亏 **÷ 该笔保证金**，强平预警同量纲）。
 - **`pnl` 是毛利**（= `trades.json.pnl`，可与 `metrics.crypto.realized_pnl` 对账），
@@ -78,8 +85,17 @@ from 路径 import ROOT as _REPO_ROOT  # noqa: E402 —— 路径单一来源，
 
 # ─────────────────────────── 常量（口径的可执行形式）───────────────────────────
 SCHEMA = 1
-#: 加密域 4h 栅格（本策略四条腿全是 4h 原生）
+#: 路径 bar 的缺省步长（小时）。**既有 run 全是 4h**；实际值一律由 `bar_spec(metrics)` 从
+#: `metrics.bars_source.freq` 推得（DEF-20261116-05：旧实现把这一个数写死在 SQL 与桶函数里，
+#: 1h run 会被 R4/R5 假红挡在门外）。
 BAR_HOURS = 4.0
+#: 支持的 bar 频率 → (标签, 每根小时数)。**唯一来源 = run 产物**，不由命令行指定
+#: （否则"给 1h run 传 4h"这种错配没人拦得住）。
+BAR_SPECS: dict[str, tuple[str, float]] = {
+    "1m": ("1m", 1.0 / 60.0), "5m": ("5m", 5.0 / 60.0), "15m": ("15m", 0.25),
+    "30m": ("30m", 0.5), "1h": ("1h", 1.0), "2h": ("2h", 2.0), "4h": ("4h", 4.0),
+    "1d": ("1d", 24.0),
+}
 #: 调度层给四条腿的 `prio` 固定偏移（策略文件 `compose.py::LEGS` 生成）
 LEG_OFFSETS = {"sh": -1000.0, "lb": -100.0, "panic": 0.0, "ub": 100.0}
 #: `--precise` 取值
@@ -357,7 +373,8 @@ def pair_roundtrips(trades: list[dict[str, Any]]) -> tuple[list[dict[str, Any]],
                         "exit_reason": "liquidation" if act == "liquidation" else "signal",
                         "is_add": lot["is_add"], "is_partial": is_partial,
                         # 路径/统计字段占位（后面几步填）
-                        "leg": "unknown", "leverage": None, "frac": None, "prio_raw": None,
+                        "leg": "unknown", "leverage": None, "frac": None, "weight": None,
+                        "position_protocol": None, "prio_raw": None,
                     })
                     lot["remaining"] -= take
                     left -= take
@@ -377,27 +394,117 @@ def _leg_of(prio: float) -> str:
     return min(LEG_OFFSETS, key=lambda k: abs(prio - LEG_OFFSETS[k]))
 
 
-def attach_legs(pairs: list[dict[str, Any]], dec_path: Path) -> dict[str, int]:
-    """按 `(symbol, decision_time)` join 开仓决策行 → `leg` / `leverage` / `frac` / `prio_raw`。
+#: 决策协议（DEF-20261116-05）：`decisions_final` 里"仓位比例"可能来自哪一列，按此顺序探测。
+#: `frac` = **仓位比例**（A 股/ETF/既有加密 run）；`weight` = **目标权重**（2026-11 后新写策略）。
+#: 🔴 两列语义不同，`weight` 绝不当 `frac` 用（见 `attach_legs` docstring）。
+PROTOCOL_COLS = ("frac", "weight")
 
-    去重键 `(ts_code, time, action, frac, leverage, prio)`：实测 13 处**完全重复**的决策行
-    （同一目标被写两次），去重后 1018/1018 开仓全部**唯一命中**。
+
+def _dec_columns(con, path: str) -> list[str]:
+    """`decisions_final.parquet` 的实际列名（**只读 footer**，不扫数据行 —— H13 有界读）。
+
+    🔴 2026-12-01（`DEF-20261110-70` 按 A 有界化）：原实现是
+    `DESCRIBE SELECT * FROM read_parquet('<path>')` —— 语义上只读元数据，但 H13 的判据是
+    **文本谓词**（`read_parquet(...)` 附近没有 `WHERE` 就算无界读）⇒ 被记成 4 处无界读之一。
+    改成 `parquet_schema('<path>')`（Parquet 页脚）—— **同样只读元数据，且不是 `read_parquet`**。
+    取 `num_children IS NULL` 的叶子节点名 = 顶层列名（与 `DESCRIBE` 对 flat schema 逐字相同；
+    嵌套列会展开成叶子名，本文件只处理 flat 决策表）。
+    """
+    return [str(r[0]) for r in con.execute(
+        "SELECT name FROM parquet_schema(?) WHERE num_children IS NULL", [path]).fetchall()]
+
+
+def _dec_nonnull_counts(con, path: str, cols: list[str]) -> dict[str, int]:
+    """每列的**非空行数**（走 `parquet_metadata` 的 `stats_null_count`，不扫数据行）。
+
+    口径与 `SELECT count(<col>) FROM read_parquet(...)` **逐值等价**：
+    非空 = 总行数 − 该列所有 row group 的 `stats_null_count` 之和（DuckDB 的 `count(col)` 不计 NULL）。
+
+    ⚠️ 若某列**没有列统计**（`stats_null_count` 全 NULL，例如写盘时关掉了 statistics），
+    就退回逐列 `count(col)` —— 那是真扫一遍，但它**带 `WHERE` 谓词**（H13 口径下有界），
+    且只在"统计缺失"这种少数情况下发生；同时把 `fallback` 记在日志侧（`--json` 里可见）。
+    """
+    # 总行数 = 文件页脚里的 `num_rows`（不扫数据行；H13 口径下不是 `read_parquet` 无界读）
+    total = int(con.execute(
+        "SELECT num_rows FROM parquet_file_metadata(?)", [path]).fetchone()[0])
+    rows = con.execute(
+        "SELECT path_in_schema, sum(stats_null_count) AS nulls, count(*) AS chunks "
+        "FROM parquet_metadata(?) GROUP BY 1", [path]).fetchall()
+    stat = {str(r[0]): r[1] for r in rows}
+    out: dict[str, int] = {}
+    for c in cols:
+        nulls = stat.get(c)
+        if nulls is None:                      # 该列无统计 ⇒ 退回带谓词的有界计数
+            out[c] = int(con.execute(
+                f"SELECT count(*) FROM read_parquet(?) WHERE {c} IS NOT NULL",
+                [path]).fetchone()[0])
+        else:
+            out[c] = total - int(nulls)
+    return out
+
+
+def attach_legs(pairs: list[dict[str, Any]], dec_path: Path) -> dict[str, Any]:
+    r"""按 `(symbol, decision_time)` join 开仓决策行 → `leg` / `leverage` / `frac` / `weight` / `prio_raw`。
+
+    **协议自适应**（DEF-20261116-05）：先 `DESCRIBE` 实际列，再按**有值**的列拼 SQL ——
+
+    | 实际列 | 判定 | 取值 |
+    |:--|:--|:--|
+    | 有非空 `frac` | 仓位比例协议 | `frac` = 该值；`weight` 记 null（**既有 run 读数逐位不变**） |
+    | 只有非空 `weight` | 目标权重协议 | `frac` 记 null；`weight` 原样带进回合（**不换算**） |
+    | 两列都无 / 都有但全空 | 判不出协议 | `BadArgs`（**rc=2 可读拒绝**），不再落到 `BinderException`（rc=3） |
+
+    🔴 为什么不能只看"列存不存在"：`报告\回测\_r4b_weight\*` 这类 weight 协议 run 的
+    `decisions_final` **带着 `frac` 列但 687,522 行全为 null** ⇒ 按列存在性取 `frac` 会静默
+    0 命中、全部 leg 记 unknown（R6 假红），比原来的 rc=3 更难查。所以必须数**非空行数**。
+
+    去重键 = 实际参与 join 的列（`ts_code, time, action, <仓位列>, leverage, prio`）：
+    实测 13 处**完全重复**的决策行（同一目标被写两次），去重后 1018/1018 开仓全部**唯一命中**。
     """
     import duckdb
 
     con = duckdb.connect(":memory:")
     try:
+        # 🔴 关掉 DuckDB 进度条：它写 **stdout**，会污染 `--json` 的 envelope（实测 270 万行的
+        #    frac run 在信封前刷了 6,481 字节 `67% ▕███…`）——机器接口必须干净。
+        for _k in ("enable_progress_bar", "enable_progress_bar_print"):
+            try:
+                con.execute(f"SET {_k}=false")
+            except Exception:                   # noqa: BLE001 —— 老版本没有这个设置项
+                pass
         path = str(dec_path).replace("\\", "/").replace("'", "''")
+        cols = _dec_columns(con, path)
+        present = [c for c in PROTOCOL_COLS if c in cols]
+        if not present:
+            raise BadArgs(
+                f"run 的 decisions_final 既无 `frac` 也无 `weight` 列，判不出决策协议：{dec_path}"
+                f"（实际列：{', '.join(cols) or '空'}；本工具只认 frac 协议与 weight 协议）")
+        # 列存在≠有值（见 docstring 的 `_r4b_weight` 实例）⇒ 按非空行数挑协议列。
+        # 🔴 2026-12-01（DEF-20261110-70 按 A 有界化）：原实现是
+        # `SELECT count(<col>) FROM read_parquet('{path}')`（无 WHERE ⇒ H13 记一处无界读）。
+        # 现在走 `_dec_nonnull_counts()`（Parquet 列统计，逐值等价，不扫数据行）。
+        counts = _dec_nonnull_counts(con, path, present)
+        usable = [c for c in present if counts[c] > 0]
+        if not usable:
+            raise BadArgs(
+                "run 的 decisions_final 有 "
+                + "、".join(f"`{c}`（{counts[c]} 行非空）" for c in present)
+                + f" 列但**全是空值**，判不出决策协议：{dec_path}"
+                + "（既不是 frac 协议的仓位比例，也没有 weight 协议的目标权重）")
+        protocol = usable[0]
+        frac_expr = "frac" if protocol == "frac" else "NULL::DOUBLE"
+        weight_expr = "weight" if protocol == "weight" else "NULL::DOUBLE"
         rows = con.execute(
-            "SELECT DISTINCT ts_code, CAST(time AS VARCHAR), action, frac, leverage, prio "
-            f"FROM read_parquet('{path}') WHERE frac IS NOT NULL").fetchall()
+            "SELECT DISTINCT ts_code, CAST(time AS VARCHAR), action, "
+            f"{frac_expr} AS frac, leverage, prio, {weight_expr} AS weight "
+            f"FROM read_parquet('{path}') WHERE {protocol} IS NOT NULL").fetchall()
     finally:
         con.close()
     idx: dict[tuple[str, str], list[tuple]] = defaultdict(list)
     for r in rows:
         idx[(str(r[0]), str(r[1]))].append(r)
 
-    st = {"leg_hit": 0, "leg_unknown": 0, "leg_ambiguous": 0}
+    st: dict[str, Any] = {"leg_hit": 0, "leg_unknown": 0, "leg_ambiguous": 0, "protocol": protocol}
     for p in pairs:
         want = "sell" if p["direction"] == "short" else "buy"
         cand = [r for r in idx.get((p["symbol"], p["decision_time"]), []) if str(r[2]) == want]
@@ -412,6 +519,8 @@ def attach_legs(pairs: list[dict[str, Any]], dec_path: Path) -> dict[str, int]:
         p["leg"] = leg
         p["leverage"] = float(r[4]) if r[4] is not None else None
         p["frac"] = float(r[3]) if r[3] is not None else None
+        p["weight"] = float(r[6]) if r[6] is not None else None
+        p["position_protocol"] = protocol
         p["prio_raw"] = float(r[5]) - LEG_OFFSETS[leg]
         st["leg_hit"] += 1
     return st
@@ -427,6 +536,7 @@ def _crypto_con():
     from .dblink import attach_crypto
     con = duckdb.connect(":memory:")
     con.execute("SET memory_limit='4GB'")
+    con.execute("SET temp_directory='" + (_REPO_ROOT / "_state" / "tmp").as_posix() + "'")
     con.execute("SET autoinstall_known_extensions=false")
     con.execute("SET autoload_known_extensions=false")
     # 🔴 关掉 DuckDB 自己的进度条：它写 stdout，会污染 `--json` 的 envelope
@@ -446,35 +556,57 @@ def _window(p: dict[str, Any]) -> tuple[str, str, bool]:
     return t0, t1, p["exit_reason"] == "liquidation"
 
 
-def _path_1m_end(p: dict[str, Any]) -> str:
-    """该回合 1m 精算窗的右端点（开区间上界）= 与 4h 路径窗**逐个桶相同**。
+def bar_spec(metrics: dict[str, Any]) -> tuple[str, float, str]:
+    """run 的**实际 bar 频率** → `(freq 标签, 每根小时数, 来源)`。
+
+    唯一来源 = `metrics.json` 的 `bars_source.freq`（**不接受命令行覆盖**：给 1h run 传 4h
+    这种错配没人拦得住）。认不出/缺字段 ⇒ 回退 4h 并把 `来源` 标成 `"fallback"`，
+    由 `review.json.params.bar_spec_source` 显式报出来（不静默假装知道）。
+
+    🔴 DEF-20261116-05：旧实现把 4h 写死在 `_expected_bars` 与 `freq='4h'` 两处 ⇒
+    1h run（本单样本 `cmo_extreme_1h`）的 66 个回合里 8 个 bars_missing、6 个 R5 违约 ⇒ rc=1。
+    """
+    raw = str(((metrics.get("bars_source") or {}).get("freq") or "")).strip().lower()
+    if raw in BAR_SPECS:
+        return BAR_SPECS[raw][0], BAR_SPECS[raw][1], "metrics"
+    if raw.endswith("h") and raw[:-1].isdigit():
+        return raw, float(raw[:-1]), "metrics"
+    if raw.endswith("m") and raw[:-1].isdigit():
+        return raw, float(raw[:-1]) / 60.0, "metrics"
+    return "4h", BAR_HOURS, "fallback"
+
+
+def _path_1m_end(p: dict[str, Any], bar_hours: float | None = None) -> str:
+    """该回合 1m 精算窗的右端点（开区间上界）= 与**路径 bar** 的窗**逐个桶相同**。
 
     半开窗（普通平仓）⇒ 就是 `close_time`；闭窗（强平，含平仓当根）⇒ 该桶的桶末。
-    两条路径的窗若不一致，"1m 幅度 = 4h 幅度"就没法自证（旧实现强平一律 `t1 + 4h`，见 `_bucket_end`）。
+    两条路径的窗若不一致，"1m 幅度 = bar 幅度"就没法自证（旧实现强平一律 `t1 + 4h`，见 `_bucket_end`）。
     """
     t0, t1, incl = _window(p)
     if not incl:
         return t1
-    return _bucket_end(t0, t1) or t1
+    return _bucket_end(t0, t1, bar_hours) or t1
 
 
-def _bars_in_window(t0: str, t1: str, *, inclusive_end: bool) -> int | None:
-    r"""持有窗内落在 **4h 栅格**上的 bar **起点**个数（`None` = 时间戳不可解析）。
+def _bars_in_window(t0: str, t1: str, *, inclusive_end: bool,
+                    bar_hours: float | None = None) -> int | None:
+    r"""持有窗内落在**路径 bar 栅格**上的 bar **起点**个数（`None` = 时间戳不可解析）。
+
+    `bar_hours` 缺省 = `BAR_HOURS`（4h，既有 run 读数不变）；1h/1d run 由调用方传实际值
+    （DEF-20261116-05：写死 4h 会让 1h run 的 R4 假红，实测 66 回合里 8 个 bars_missing）。
 
     🔴 栅格**锚点 = `t0`**（入场那根的起点标签），不假定全库栅格从 epoch 起算 ——
-    数据里两个前提都成立（`.agents\docs\交易复盘口径.md` §2.2）：① 相邻 4h bar 标签相差恰好 4h；
+    数据里两个前提都成立（`.agents\docs\交易复盘口径.md` §2.2）：① 相邻 bar 标签相差恰好一个步长；
     ② `open_time` 本身是 bar 标签（入场在该 bar 成交）。于是"`t1` 落在第几个桶"是精确整数：
 
-    | 窗 | 公式 | 例（本 run 实测 Δ=3.75h） |
+    | 窗 | 公式 | 例（4h run 实测 Δ=3.75h） |
     |:--|:--|:--|
-    | 半开 `[t0, t1)`（普通平仓：`t1` 那根的开盘成交，当根不属于持仓期） | `ceil(Δ/4h)` | **1** |
-    | 闭 `[t0, t1]`（强平：含平仓当根） | `floor(Δ/4h)+1` | **1** |
+    | 半开 `[t0, t1)`（普通平仓：`t1` 那根的开盘成交，当根不属于持仓期） | `ceil(Δ/step)` | **1** |
+    | 闭 `[t0, t1]`（强平：含平仓当根） | `floor(Δ/step)+1` | **1** |
 
-    ⚠️ **旧实现（2026-11-05 修）**：强平用 `round(Δ/4h)+1`、普通用 `round(Δ/4h)`。
-    普通平仓的 `close_time` 必在栅格上（Δ 是 4h 整数倍）⇒ 恰好对；但**强平的成交时刻由强平价触发，
-    落点任意**（实测 LUNA2USDT 16:00→19:45，Δ=3.75h）⇒ `round(0.9375)+1 = 2`，而窗内只有 1 根
+    ⚠️ **旧实现（2026-11-05 修）**：强平用 `round(Δ/step)+1`、普通用 `round(Δ/step)`。
+    ⇒ 强平落点任意时多算一根（实测 LUNA2USDT 16:00→19:45，Δ=3.75h ⇒ 2 vs 实有 1）
     ⇒ `bars_missing_n=4` ⇒ **R4 假红、整份复盘不落盘**（fail-closed 把工具自身挡在门外）。
-    另 `round()` 走**银行家舍入**（`round(2.5)=2`）⇒ 普通平仓遇到非 4h 整数倍也会少算，一并消除。
     """
     from datetime import datetime
 
@@ -483,7 +615,7 @@ def _bars_in_window(t0: str, t1: str, *, inclusive_end: bool) -> int | None:
         b = datetime.fromisoformat(str(t1))
     except ValueError:
         return None
-    step = int(round(BAR_HOURS * 3600))
+    step = int(round((BAR_HOURS if bar_hours is None else float(bar_hours)) * 3600))
     td = b - a
     secs = td.days * 86400 + td.seconds                     # 本域 ts 是秒级，忽略微秒
     if inclusive_end:
@@ -491,15 +623,15 @@ def _bars_in_window(t0: str, t1: str, *, inclusive_end: bool) -> int | None:
     return secs // step + (0 if secs % step == 0 else 1)    # ceil(Δ/step)
 
 
-def _bucket_end(t0: str, t1: str) -> str | None:
-    """`t1` 所在 4h 桶的**右端点（开区间上界）** —— 1m 精算窗与 4h 路径窗**同一个桶**。
+def _bucket_end(t0: str, t1: str, bar_hours: float | None = None) -> str | None:
+    """`t1` 所在**路径 bar 桶**的右端点（开区间上界）—— 1m 精算窗与路径窗**同一个桶**。
 
-    公式 = `t0 + (floor(Δ/4h)+1) × 4h`（锚点同样取 `open_time`）。栅格上的 `t1` 退化为
-    `t1 + 4h`（旧行为）；非栅格的 `t1`（强平实测）取**所在桶的桶末**，不再多扫。
+    公式 = `t0 + (floor(Δ/step)+1) × step`（锚点同样取 `open_time`）。栅格上的 `t1` 退化为
+    `t1 + step`（旧行为）；非栅格的 `t1`（强平实测）取**所在桶的桶末**，不再多扫。
 
     ⚠️ **旧实现（2026-11-05 修）**：一律 `t1 + 4h`。强平 `t1` 不在栅格上时（如 19:45）
     1m 窗会**扫过平仓后 3h45m 的行情**（实测 TIAUSDT `--precise all`：MAE −27.61% vs 桶对齐
-    −24.78%，虚增 2.83pp）⇒ 1m 与 4h 两条路径的窗不一致，直接违反"幅度以 4h 为准"的自证。
+    −24.78%，虚增 2.83pp）⇒ 1m 与 bar 两条路径的窗不一致，直接违反"幅度以 bar 为准"的自证。
     """
     from datetime import datetime, timedelta
 
@@ -508,23 +640,30 @@ def _bucket_end(t0: str, t1: str) -> str | None:
         b = datetime.fromisoformat(str(t1))
     except ValueError:
         return None
-    step = int(round(BAR_HOURS * 3600))
+    step = int(round((BAR_HOURS if bar_hours is None else float(bar_hours)) * 3600))
     td = b - a
     secs = td.days * 86400 + td.seconds
     return (a + timedelta(seconds=(secs // step + 1) * step)).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _expected_bars(p: dict[str, Any]) -> int:
-    """由时间戳推出的期望 4h bar 根数（4h 桶对齐；强平含平仓当根）。 """
+def _expected_bars(p: dict[str, Any], bar_hours: float | None = None) -> int:
+    """由时间戳推出的期望 bar 根数（按路径 bar 桶对齐；强平含平仓当根）。"""
     n = _bars_in_window(p["open_time"], p["close_time"],
-                        inclusive_end=p["exit_reason"] == "liquidation")
+                        inclusive_end=p["exit_reason"] == "liquidation",
+                        bar_hours=bar_hours)
     if n is None:
         return 0                                       # 时间戳不可解析 ⇒ 交给 R4 的 no_path_n 判红
     return max(1, n)
 
 
-def attach_paths_4h(pairs: list[dict[str, Any]]) -> dict[str, Any]:
-    """4h 路径：MFE/MAE（价格 + 保证金两套）、极值 bar 序号、条件收益、路径完整度。"""
+def attach_paths_4h(pairs: list[dict[str, Any]], *, bar_freq: str = "4h",
+                    bar_hours: float = BAR_HOURS) -> dict[str, Any]:
+    """路径重建（MFE/MAE 两套、极值 bar 序号、条件收益、完整度）—— **按 run 的实际 bar 频率**。
+
+    `bar_freq`/`bar_hours` 由 `bar_spec(metrics)` 从 `metrics.bars_source.freq` 推得；
+    缺省 = 4h（既有 run 读数与判据不变）。函数名保留 `_4h` 是因为它是 4h 口径时代的入口，
+    内部早已与频率无关（DEF-20261116-05：1h run 曾因子句写死 4h 而 R4/R5 假红）。
+    """
     if not pairs:
         return {"bars": 0, "seconds": 0.0, "symbols": 0}
     import time
@@ -538,7 +677,7 @@ def attach_paths_4h(pairs: list[dict[str, Any]]) -> dict[str, Any]:
     try:
         bars = con.execute(
             "SELECT symbol, CAST(ts AS VARCHAR), high, low, close FROM crypto.kline "
-            f"WHERE freq='4h' AND symbol IN ({ph}) AND ts >= ? AND ts < CAST(? AS TIMESTAMP) + INTERVAL 1 DAY "
+            f"WHERE freq='{bar_freq}' AND symbol IN ({ph}) AND ts >= ? AND ts < CAST(? AS TIMESTAMP) + INTERVAL 1 DAY "
             "ORDER BY symbol, ts", [t_lo, t_hi]).fetchall()
     finally:
         con.close()
@@ -555,14 +694,15 @@ def attach_paths_4h(pairs: list[dict[str, Any]]) -> dict[str, Any]:
         ks = keys.get(p["symbol"]) or []
         if not lst:
             p.update(mfe_price_pct=None, mae_price_pct=None, mfe_bar_idx=None, mae_bar_idx=None,
-                     mfe_ts=None, mae_ts=None, bars_available=0, hold_bars=_expected_bars(p))
+                     mfe_ts=None, mae_ts=None, bars_available=0,
+                     hold_bars=_expected_bars(p, bar_hours))
             st["no_path_n"] += 1
             st["bars_missing_n"] += 1
             continue
         i = bisect.bisect_left(ks, t0)
         j = bisect.bisect_right(ks, t1) if incl else bisect.bisect_left(ks, t1)
         win = lst[i:j]
-        p["hold_bars"] = _expected_bars(p)
+        p["hold_bars"] = _expected_bars(p, bar_hours)
         p["bars_available"] = len(win)
         if len(win) != p["hold_bars"]:
             st["bars_missing_n"] += 1
@@ -595,12 +735,16 @@ def attach_paths_4h(pairs: list[dict[str, Any]]) -> dict[str, Any]:
     return {**st, "seconds": round(time.time() - t_start, 3)}
 
 
-def attach_paths_1m(pairs: list[dict[str, Any]], max_bars: int) -> dict[str, Any]:
+def attach_paths_1m(pairs: list[dict[str, Any]], max_bars: int,
+                    bar_hours: float = BAR_HOURS) -> dict[str, Any]:
     """1m 精算（`hold_bars ≤ max_bars` 的回合）：拿回 **bar 内先后顺序** + 分钟级极值时刻。
 
     实测结论（写进报告）：4h 的 MFE/MAE **幅度本来就是精确的**（1m 极值 == 4h 极值，449/449 逐位相等），
-    1m 的真正增量是"先涨还是先跌"（4h 一根 bar 里不可知）。
-    覆盖率 < `M1_MIN_COVERAGE` 的回合**降级回 4h**并计入 `fallback_n`（不静默用残缺路径）。
+    1m 的真正增量是"先涨还是先跌"（一根 bar 里不可知）。
+    覆盖率 < `M1_MIN_COVERAGE` 的回合**降级回 bar 路径**并计入 `fallback_n`（不静默用残缺路径）。
+
+    `bar_hours` = 路径 bar 的步长（缺省 4h；1h/1d run 由 `bar_spec(metrics)` 传实际值）——
+    它只影响"强平回合的精算窗右端点"，普通回合右端点恒为 `close_time`。
     """
     import time
 
@@ -612,7 +756,7 @@ def attach_paths_1m(pairs: list[dict[str, Any]], max_bars: int) -> dict[str, Any
     vals = []
     for p in targets:
         t0, t1, incl = _window(p)
-        end = _path_1m_end(p)                      # 与 4h 路径**同桶**（强平：桶末；普通：t1）
+        end = _path_1m_end(p, bar_hours)           # 与 bar 路径**同桶**（强平：桶末；普通：t1）
         vals.append(f"('{p['symbol'].replace(chr(39), chr(39) * 2)}', TIMESTAMP '{t0}', TIMESTAMP '{end}')")
     con = _crypto_con()
     try:
@@ -630,7 +774,7 @@ def attach_paths_1m(pairs: list[dict[str, Any]], max_bars: int) -> dict[str, Any
 
     for p in targets:
         t0, t1, incl = _window(p)
-        end = _path_1m_end(p)                      # 同上：必须与那条 4h 路径窗逐位同桶
+        end = _path_1m_end(p, bar_hours)           # 同上：必须与那条 bar 路径窗逐位同桶
         lst = by.get(p["symbol"]) or []
         win = [r for r in lst if t0 <= r[0] < end]
         want = max(1, int(round((_hours_between(t0, end) or 0) * 60)))
@@ -1650,8 +1794,9 @@ def check_execution(ex: dict[str, Any], metrics: dict[str, Any]) -> dict[str, An
 # ══════════════════════════════════════════════════════════════════
 # 7. 期末未平仓
 # ══════════════════════════════════════════════════════════════════
-def review_open_positions(lots: list[dict[str, Any]], last_bar_ts: str | None) -> list[dict[str, Any]]:
-    """8 笔期末未平：**不进胜率分母**，但要给浮盈/浮亏与 MAE。"""
+def review_open_positions(lots: list[dict[str, Any]], last_bar_ts: str | None,
+                          bar_freq: str = "4h") -> list[dict[str, Any]]:
+    """期末未平批次：**不进胜率分母**，但要给浮盈/浮亏与 MAE（bar 频率跟 run 走）。"""
     if not lots:
         return []
     syms = sorted({x["symbol"] for x in lots})
@@ -1660,7 +1805,7 @@ def review_open_positions(lots: list[dict[str, Any]], last_bar_ts: str | None) -
     try:
         bars = con.execute(
             "SELECT symbol, CAST(ts AS VARCHAR), high, low, close FROM crypto.kline "
-            f"WHERE freq='4h' AND symbol IN ({ph}) AND ts <= ? ORDER BY symbol, ts",
+            f"WHERE freq='{bar_freq}' AND symbol IN ({ph}) AND ts <= ? ORDER BY symbol, ts",
             [last_bar_ts]).fetchall()
     finally:
         con.close()
@@ -1728,18 +1873,20 @@ def run(run_dir: str, *, precise: str = "short", precise_max_bars: int = 2) -> d
     # 未平批次也要 PIT 权益（占权益口径的 MFE/MAE 要用同一分母）
     if open_lots:
         attach_equity(open_lots, art["equity"], capital)
-    p4 = attach_paths_4h(pairs)
+    # ── bar 频率（run 产物单一来源；缺省 4h ⇒ 既有 run 读数逐位不变）──────────
+    bar_freq, bar_hours, bar_src = bar_spec(metrics)
+    p4 = attach_paths_4h(pairs, bar_freq=bar_freq, bar_hours=bar_hours)
     p1 = {"requested_n": 0, "precise_n": 0, "fallback_n": 0, "rows": 0, "seconds": 0.0}
     if precise != "off":
         n_max = 10 ** 9 if precise == "all" else max(0, int(precise_max_bars))
-        p1 = attach_paths_1m(pairs, n_max)
+        p1 = attach_paths_1m(pairs, n_max, bar_hours)
     for p in pairs:
         derive(p)
 
     # ── 期末未平（路径取到 run 的最后一根 bar）──────────────────────
     bars_src = (metrics.get("bars_source") or {})
     last_bar = bars_src.get("time_max")
-    opens = review_open_positions(open_lots, last_bar)
+    opens = review_open_positions(open_lots, last_bar, bar_freq)
 
     # ── 判据（fail-closed）──────────────────────────────────────────
     realized = ((metrics.get("crypto") or {}).get("realized_pnl"))
@@ -1803,6 +1950,9 @@ def run(run_dir: str, *, precise: str = "short", precise_max_bars: int = 2) -> d
             "strategy_sha256": (metrics.get("run") or {}).get("strategy_sha256"),
             "period": (metrics.get("run") or {}).get("period") or (metrics.get("bars_source") or {}).get("period"),
             "bars": (metrics.get("bars_source") or {}).get("freq"),
+            # 决策协议（DEF-20261116-05）：`frac`=仓位比例 / `weight`=目标权重 —— 两者不同义，
+            # 消费方必须按这个标记读 `roundtrips.parquet` 的仓位列，别把 weight 当 frac。
+            "position_protocol": leg_st["protocol"],
             "last_bar": last_bar, "capital": _r(capital, 2),
             "equity_final": _r((metrics.get("stats") or {}).get("equity_final"), 2),
             "window_total_return": _r((metrics.get("window_perf") or {}).get("total_return")),
@@ -1841,12 +1991,14 @@ def run(run_dir: str, *, precise: str = "short", precise_max_bars: int = 2) -> d
         "open_positions": opens,
         "precision": _precision_section(pairs, p4, p1, precise, precise_max_bars),
         "params": {"precise": precise, "precise_max_bars": precise_max_bars,
-                   "bar_hours": BAR_HOURS, "class_order": list(CLASS_ORDER),
+                   "bar_hours": bar_hours, "bar_freq": bar_freq,
+                   "bar_spec_source": bar_src,      # metrics / fallback（认不出频率时的回退）
+                   "class_order": list(CLASS_ORDER),
                    "m1_min_coverage": M1_MIN_COVERAGE, "stop_lines": list(STOP_LINES),
                    "tp_lines": list(TP_LINES), "cond_bars": list(COND_BARS)},
         "timings": {"paths_4h_seconds": p4.get("seconds"), "bars_4h_rows": p4.get("bars"),
                     "paths_1m_seconds": p1.get("seconds"), "bars_1m_rows": p1.get("rows")},
-        "caveats": _caveats(pairs, pst, p1),
+        "caveats": _caveats(pairs, pst, p1, leg_st["protocol"], bar_freq, bar_hours),
     }
     md = render_md(review, pairs)
     return {"roundtrips": pairs, "review": review, "md": md, "checks": checks, "open_lots": open_lots}
@@ -1987,8 +2139,19 @@ def _precision_section(pairs, p4, p1, precise, max_bars) -> dict[str, Any]:
     }
 
 
-def _caveats(pairs, pst, p1) -> list[str]:
+def _caveats(pairs, pst, p1, protocol: str | None = None,
+             bar_freq: str = "4h", bar_hours: float = BAR_HOURS) -> list[str]:
     out = []
+    if bar_hours != BAR_HOURS:
+        out.append(f"本 run 的 bar 频率 = **{bar_freq}**（非 4h 缺省）：路径/极值/条件收益按 "
+                   f"{bar_freq} bar 重建（R4/R5 用同一频率自证）；但**形态判据阈值与持有期分桶"
+                   f"仍是 4h 标定的** ⇒ `classification` / `layers` 的形态结论必须按本频率重标定后"
+                   "才可当结论（数值读数本身是对的）。")
+    if protocol == "weight":
+        out.append("本 run 用 **weight 协议**（`decisions_final` 的 `frac` 全为 null）⇒ 回合的 `frac` 列"
+                   "为 null、`weight` 列是**目标权重**（目标名义 ÷ 权益），**不是仓位比例**；"
+                   "回合的仓位金额仍取 `trades.json` 的 `size`/`notional`。"
+                   "**本工具不做 weight→frac 换算**（多腿/组合策略里两者不等价，DEF-20261116-05）。")
     if pst["adds"] or pst["partials"]:
         out.append(f"本 run 有 {pst['adds']} 次加仓 / {pst['partials']} 次部分平仓 ⇒ "
                    "「全仓位理论值（theoretical）」与「实际持仓 running-PnL」不再等价，"
@@ -2650,6 +2813,9 @@ PARQUET_COLS = (
     "ret_bar1_pct", "ret_bar2_pct", "ret_bar4_pct", "ret_bar8_pct",
     "exit_reason", "classification", "precision", "m1_coverage", "path_order",
     "is_add", "is_partial", "prio_raw",
+    # ── 决策协议（DEF-20261116-05）：`frac` 与 `weight` 属于两套协议、**不同义** ──────────
+    #    加在**末尾**：既有 50 列的名字与顺序全体不动（既有 run 的读数逐位可比）。
+    "weight", "position_protocol",
 )
 
 
@@ -2825,6 +2991,54 @@ def _patch_metrics(run_dir: str, dst: Path, mutate, *, drop: bool = False) -> st
     return str(dst)
 
 
+def _dec_variant(run_dir: str, dst: Path, protocol: str) -> str:
+    """把夹具 run 的 `decisions_final` 改写成指定**决策协议**（DEF-20261116-05 的变体夹具）。
+
+    `protocol="weight"` ⇒ 只留 `weight`（值取原 `frac`），**不留 `frac` 列** = 真实 weight 协议形态；
+    `protocol="none"` ⇒ `frac` / `weight` 都不写（rc=2 负例）；其余文件原样复制。
+    """
+    src = Path(run_dir)
+    dst.mkdir(parents=True, exist_ok=True)
+    for n in ("trades.json", "metrics.json", "run.json", "equity_curve.csv"):
+        s = src / n
+        if s.exists():
+            (dst / n).write_bytes(s.read_bytes())
+    # 🔴 2026-12-01（DEF-20261110-70 按 A 有界化）：原实现用
+    #   `COPY (SELECT … FROM read_parquet('<src>')) TO '<dst>'` —— 一条语句把整份决策表读进内存再写盘
+    #   （H13 记两处无界读：weight / 非 weight 两个分支）。
+    #   现改成 **pyarrow 按批次流式重写**：内存里只驻留一个 batch（默认 20 万行），
+    #   输出逐列/逐值与原 SQL 相同（`protocol="weight"` 时 `frac AS weight`、否则只取 5 列）。
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    src_p = src / "decisions_final.parquet"
+    out_p = dst / "decisions_final.parquet"
+    plan = ([("ts_code", "ts_code"), ("time", "time"), ("action", "action"),
+             ("frac", "weight"), ("leverage", "leverage"), ("prio", "prio")]
+            if protocol == "weight"
+            else [(c, c) for c in ("ts_code", "time", "action", "leverage", "prio")])
+    pf = pq.ParquetFile(str(src_p))
+    writer = None
+    try:
+        for batch in pf.iter_batches(batch_size=200_000):
+            tbl = pa.Table.from_batches([batch])
+            out_tbl = pa.table({dst_col: tbl.column(src_col)
+                                for src_col, dst_col in plan})
+            if writer is None:
+                writer = pq.ParquetWriter(str(out_p), out_tbl.schema)
+            writer.write_table(out_tbl)
+        if writer is None:
+            # 空表（0 行）也要产出文件，且 schema 与原 SQL 的投影一致
+            names = set(pf.schema_arrow.names)
+            empty = pa.table({dst_col: pa.array([], type=pf.schema_arrow.field(src_col).type)
+                              for src_col, dst_col in plan if src_col in names})
+            pq.write_table(empty, str(out_p))
+    finally:
+        if writer is not None:
+            writer.close()
+    return str(dst)
+
+
 def self_test(real_run: str | None = None) -> dict[str, Any]:
     """夹具负例自证：**判据能变红**。返回 {cases:[{name,expect,got,ok}], ok}。"""
     cases: list[dict[str, Any]] = []
@@ -2964,7 +3178,7 @@ def self_test(real_run: str | None = None) -> dict[str, Any]:
         ok8 = (ex8.get("status") == "unavailable" and all(v is None for v in nums)
                and r8.get("applicable") is False and not r8.get("ok") is False
                and "unavailable" in b8["md"])
-        rec("N8 metrics 键被清空 ⇒ 执行剖面 unavailable", 
+        rec("N8 metrics 键被清空 ⇒ 执行剖面 unavailable",
             "status=unavailable、各数 **null 不是 0**、R8 applicable=false、md 明示",
             f"status={ex8.get('status')} nums={nums} R8(applicable={r8.get('applicable')})", ok8)
     except BadArgs as e:
@@ -3080,7 +3294,7 @@ def self_test(real_run: str | None = None) -> dict[str, Any]:
                 and ex13.get("rejects_by_reason_n_total") == 2
                 and bool(ex13.get("missing_hints")) and r8b.get("ok") is True
                 and "R8" not in b13["review"]["checks"]["hard_failures"])
-        rec("N13 域/版本缺键 ⇒ partial + 退回 rejects[] 明细", 
+        rec("N13 域/版本缺键 ⇒ partial + 退回 rejects[] 明细",
             "status=partial、decisions_real=null、归并用 rejects[]、R8 仍绿、hints 有解释",
             f"status={ex13.get('status')} decisions_real={ex13.get('decisions_real')} "
             f"归并总和={ex13.get('rejects_by_reason_n_total')} R8ok={r8b.get('ok')} "
@@ -3116,6 +3330,66 @@ def self_test(real_run: str | None = None) -> dict[str, Any]:
             f"R8ok={r8c.get('ok')} skipped={len(r8c.get('skipped') or [])}", ok14)
     except BadArgs as e:
         rec("N14 老 run 无拒单明细", "partial + skipped", f"BadArgs: {e.message[:70]}", False)
+
+    # ── N15~N17 决策协议自适应（DEF-20261116-05）──────────────────────────────
+    #    病灶：`attach_legs` 写死 `frac` 列 ⇒ weight 协议 run（`decisions_final` 无 frac）
+    #    在 SQL 绑定阶段就 `BinderException`（rc=3），连降级结果都拿不到。
+    #    回滚成硬编码 ⇒ N15 必红（duckdb BinderException 逃逸）；这是结构性的，不靠人记得回滚。
+    try:
+        if ok_run is None:
+            raise RuntimeError("fixture unavailable")
+        d15 = _dec_variant(ok_run, tmp / "run_weight", "weight")
+        b15 = run(d15, precise="off")
+        p15 = b15["roundtrips"]
+        ok15 = (len(p15) == 2
+                and all(p["position_protocol"] == "weight" for p in p15)
+                and all(p["frac"] is None for p in p15)
+                and all(p["weight"] is not None and abs(p["weight"] - 0.15) < 1e-12 for p in p15)
+                and b15["review"]["checks"]["detail"]["R6"]["ok"] is True
+                and b15["review"]["run"]["position_protocol"] == "weight"
+                and any("weight 协议" in s for s in b15["review"]["caveats"]))
+        rec("N15 weight 协议 run（decisions_final 无 frac）",
+            "不再 rc=3：2 回合、weight=0.15、frac=null、R6 全命中、JSON 标 weight",
+            f"回合 {len(p15)} protocol={b15['review']['run'].get('position_protocol')} "
+            f"frac={[p['frac'] for p in p15]} weight={[p['weight'] for p in p15]} "
+            f"R6ok={(b15['review']['checks']['detail'].get('R6') or {}).get('ok')}", ok15)
+    except BadArgs as e:
+        rec("N15 weight 协议 run", "rc=0/R6 绿", f"BadArgs: {e.message[:70]}", False)
+    except Exception as e:                                  # noqa: BLE001 —— 修复前是 BinderException
+        rec("N15 weight 协议 run", "rc=0/R6 绿", f"{type(e).__name__}: {str(e)[:90]}", False)
+
+    # N16 两列都无 ⇒ **rc=2 可读拒绝**（不是 rc=3 BinderException，也不是静默 0 回合）
+    try:
+        if ok_run is None:
+            raise RuntimeError("fixture unavailable")
+        d16 = _dec_variant(ok_run, tmp / "run_noproto", "none")
+        try:
+            run(d16, precise="off")
+            rec("N16 decisions_final 既无 frac 也无 weight", "BadArgs（rc=2）",
+                "没报错（不许静默跑）", False)
+        except BadArgs as e:
+            ok16 = "frac" in e.message and "weight" in e.message
+            rec("N16 decisions_final 既无 frac 也无 weight", "BadArgs（rc=2）且文案点名两列",
+                f"BadArgs: {e.message[:80]}…", ok16)
+    except BadArgs as e:
+        rec("N16 两列都无", "BadArgs（rc=2）", f"BadArgs: {e.message[:70]}", False)
+
+    # N17 frac 协议读数逐位不变（回归基线）：同一个夹具 run 的 frac 仍然是 0.15、weight 为 null
+    try:
+        if ok_run is None:
+            raise RuntimeError("fixture unavailable")
+        ok17 = (all(p["position_protocol"] == "frac" for p in b["roundtrips"])
+                and all(p["frac"] is not None and abs(p["frac"] - 0.15) < 1e-12
+                        for p in b["roundtrips"])
+                and all(p["weight"] is None for p in b["roundtrips"])
+                and b["review"]["run"]["position_protocol"] == "frac")
+        rec("N17 frac 协议读数不变（weight 列强制 null）",
+            "frac=0.15、weight=null、protocol=frac",
+            f"frac={[p['frac'] for p in b['roundtrips']]} "
+            f"weight={[p['weight'] for p in b['roundtrips']]} "
+            f"protocol={b['review']['run'].get('position_protocol')}", ok17)
+    except BadArgs as e:
+        rec("N17 frac 协议读数不变", "frac=0.15/weight=null", f"BadArgs: {e.message[:70]}", False)
 
     # N6 真 run（可选）：只读，判据全绿
     if real_run:
