@@ -147,7 +147,9 @@ impl LimitUnknown {
         match self {
             LimitUnknown::NoBoard => "缺板块（stock_universe.market）：不许按代码段猜限幅",
             LimitUnknown::NoStStatus => "缺逐日 ST 状态（PIT 名单）：当前名判历史=前视，不许猜",
-            LimitUnknown::NoListDate => "缺上市日（stock_universe.list_date）：新股无限制窗口判不了",
+            LimitUnknown::NoListDate => {
+                "缺上市日（stock_universe.list_date）：新股无限制窗口判不了"
+            }
             LimitUnknown::BadDate => "日期非法（须 YYYYMMDD，且判定日不得早于上市日）",
             LimitUnknown::AmbiguousListingAge => {
                 "上市日龄落在首 5 个交易日歧义带（自然日 5~19，缺交易日历）：不许猜"
@@ -175,7 +177,7 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
 
 /// `YYYYMMDD` 紧凑日期 → 纪元日；非法（月/日越界、年份不在 1990~2100）⇒ `None`。
 fn ymd_to_days(ymd: i64) -> Option<i64> {
-    if !(1990_01_01..=2100_12_31).contains(&ymd) {
+    if !(19900101..=21001231).contains(&ymd) {
         return None;
     }
     let (y, m, d) = (
@@ -470,29 +472,83 @@ mod tests {
     /// acceptance ③ 字面要求：喂一只 **2024 年 ST** 的票 ⇒ 5%；非 ST ⇒ 主板 10% / 创业板 20%。
     #[test]
     fn limit_pct_pit_st_is_5pct_and_non_st_is_board() {
-        let st = pit_input("600000.SH", Some("主板"), Some(true), Some(19910403), 20240628);
-        assert_eq!(limit_pct_pit(&st), Ok(Some(ST_LIMIT)), "2024 年主板 ST ⇒ 5%");
-        let main = pit_input("600000.SH", Some("主板"), Some(false), Some(19910403), 20240628);
+        let st = pit_input(
+            "600000.SH",
+            Some("主板"),
+            Some(true),
+            Some(19910403),
+            20240628,
+        );
+        assert_eq!(
+            limit_pct_pit(&st),
+            Ok(Some(ST_LIMIT)),
+            "2024 年主板 ST ⇒ 5%"
+        );
+        let main = pit_input(
+            "600000.SH",
+            Some("主板"),
+            Some(false),
+            Some(19910403),
+            20240628,
+        );
         assert_eq!(limit_pct_pit(&main), Ok(Some(0.10)), "非 ST 主板 ⇒ 10%");
-        let gem = pit_input("300001.SZ", Some("创业板"), Some(false), Some(20091030), 20240628);
+        let gem = pit_input(
+            "300001.SZ",
+            Some("创业板"),
+            Some(false),
+            Some(20091030),
+            20240628,
+        );
         assert_eq!(limit_pct_pit(&gem), Ok(Some(0.20)), "非 ST 创业板 ⇒ 20%");
         // 注册制后创业板/科创板 ST **不降档**；北交所 30% 也不降档
-        let gem_st = pit_input("300001.SZ", Some("创业板"), Some(true), Some(20091030), 20240628);
+        let gem_st = pit_input(
+            "300001.SZ",
+            Some("创业板"),
+            Some(true),
+            Some(20091030),
+            20240628,
+        );
         assert_eq!(limit_pct_pit(&gem_st), Ok(Some(0.20)));
-        let bj_st = pit_input("430047.BJ", Some("北交所"), Some(true), Some(20201102), 20240628);
+        let bj_st = pit_input(
+            "430047.BJ",
+            Some("北交所"),
+            Some(true),
+            Some(20201102),
+            20240628,
+        );
         assert_eq!(limit_pct_pit(&bj_st), Ok(Some(0.30)));
     }
 
     /// 缺任一要素 ⇒ `Err`（**回退成按代码段猜 10% 必红** —— 本单的核心判据）。
     #[test]
     fn limit_pct_pit_fails_closed_when_any_input_missing() {
-        let full = pit_input("600000.SH", Some("主板"), Some(true), Some(19910403), 20240628);
-        assert_eq!(limit_pct_pit(&full), Ok(Some(ST_LIMIT)), "要素齐 ⇒ 才给答案");
+        let full = pit_input(
+            "600000.SH",
+            Some("主板"),
+            Some(true),
+            Some(19910403),
+            20240628,
+        );
+        assert_eq!(
+            limit_pct_pit(&full),
+            Ok(Some(ST_LIMIT)),
+            "要素齐 ⇒ 才给答案"
+        );
 
         let no_board = pit_input("600000.SH", None, Some(true), Some(19910403), 20240628);
         assert_eq!(limit_pct_pit(&no_board), Err(LimitUnknown::NoBoard));
-        let bad_board = pit_input("600000.SH", Some("主板X"), Some(true), Some(19910403), 20240628);
-        assert_eq!(limit_pct_pit(&bad_board), Err(LimitUnknown::NoBoard), "板块不认识也不许猜");
+        let bad_board = pit_input(
+            "600000.SH",
+            Some("主板X"),
+            Some(true),
+            Some(19910403),
+            20240628,
+        );
+        assert_eq!(
+            limit_pct_pit(&bad_board),
+            Err(LimitUnknown::NoBoard),
+            "板块不认识也不许猜"
+        );
         let no_st = pit_input("600000.SH", Some("主板"), None, Some(19910403), 20240628);
         assert_eq!(
             limit_pct_pit(&no_st),
@@ -501,10 +557,25 @@ mod tests {
         );
         let no_list = pit_input("600000.SH", Some("主板"), Some(true), None, 20240628);
         assert_eq!(limit_pct_pit(&no_list), Err(LimitUnknown::NoListDate));
-        let bad_date = pit_input("600000.SH", Some("主板"), Some(true), Some(19910403), 20240231);
-        assert_eq!(limit_pct_pit(&bad_date), Err(LimitUnknown::BadDate), "2 月 31 日非法");
-        let before_listing =
-            pit_input("600000.SH", Some("主板"), Some(true), Some(20240110), 20240109);
+        let bad_date = pit_input(
+            "600000.SH",
+            Some("主板"),
+            Some(true),
+            Some(19910403),
+            20240231,
+        );
+        assert_eq!(
+            limit_pct_pit(&bad_date),
+            Err(LimitUnknown::BadDate),
+            "2 月 31 日非法"
+        );
+        let before_listing = pit_input(
+            "600000.SH",
+            Some("主板"),
+            Some(true),
+            Some(20240110),
+            20240109,
+        );
         assert_eq!(limit_pct_pit(&before_listing), Err(LimitUnknown::BadDate));
         for e in [
             LimitUnknown::NoBoard,
@@ -523,7 +594,11 @@ mod tests {
         let d0 = 20240110_i64;
         for age in 0..NEW_LISTING_NO_LIMIT_DAYS as i64 {
             let inp = pit_input("301600.SZ", Some("创业板"), Some(false), Some(d0), d0 + age);
-            assert_eq!(limit_pct_pit(&inp), Ok(None), "上市第 {age} 自然日应无涨跌幅限制");
+            assert_eq!(
+                limit_pct_pit(&inp),
+                Ok(None),
+                "上市第 {age} 自然日应无涨跌幅限制"
+            );
         }
         let amb = pit_input("301600.SZ", Some("创业板"), Some(false), Some(d0), d0 + 7);
         assert_eq!(
@@ -532,7 +607,11 @@ mod tests {
             "歧义带不许猜"
         );
         let past = pit_input("301600.SZ", Some("创业板"), Some(false), Some(d0), 20240219);
-        assert_eq!(limit_pct_pit(&past), Ok(Some(0.20)), "上市 40 自然日后 ⇒ 板块口径");
+        assert_eq!(
+            limit_pct_pit(&past),
+            Ok(Some(0.20)),
+            "上市 40 自然日后 ⇒ 板块口径"
+        );
     }
 
     /// `Err` 时 `bar_flags_pit` **只判停牌**（不拿任何默认限幅判封板），原因交回调用方。
@@ -545,7 +624,13 @@ mod tests {
         let (halted, _) = bar_flags_pit(Some(0), Some(10.51), Some(10.0), &inp, TOL);
         assert_eq!(halted, vec!["停牌"], "停牌照判，不受限幅缺失影响");
         // 要素齐 ⇒ 与 limit_pct_of 口径一致（主板 ST +5% 判涨停）
-        let ok = pit_input("600000.SH", Some("主板"), Some(true), Some(19910403), 20240628);
+        let ok = pit_input(
+            "600000.SH",
+            Some("主板"),
+            Some(true),
+            Some(19910403),
+            20240628,
+        );
         let (st_flags, err) = bar_flags_pit(Some(100), Some(10.50), Some(10.0), &ok, TOL);
         assert_eq!(err, None);
         assert!(st_flags.contains(&"涨停"), "{st_flags:?}");
