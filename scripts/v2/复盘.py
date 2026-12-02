@@ -123,12 +123,14 @@ def _today() -> date:
 
 
 def _env(command: str, ok: bool, data: dict, code: str = "", msg: str = "") -> None:
-    env = {"schema": 1, "ok": bool(ok), "command": command}
+    # 2026-12-01（DEF-20261110-37）：改走共享层正本 `_cli.emit_envelope` ——
+    # 成功态**逐字节一致**；失败态 `error{code,message}` 形态不变，按契约 §1.A 额外补扁平 `code`/`msg`。
+    # 失败时仍**不带 data**（与旧形态一致；要带 data 得单独评估消费方）。
+    from _cli import emit_envelope                                  # noqa: PLC0415
     if ok:
-        env["data"] = data
+        emit_envelope(command, True, data=data)
     else:
-        env["error"] = {"code": code or "error", "message": msg}
-    print(json.dumps(env, ensure_ascii=False))
+        emit_envelope(command, False, code=code or "error", msg=msg)
 
 
 def _fails_msg(fails: list, limit: int = 8, cap: int = 3000) -> str:
@@ -5262,10 +5264,10 @@ def cmd_工作树(root: Path, a) -> int:
     cross = g.get("crossday") or []
     by_repo = g.get("by_repo") or {}
     if getattr(a, "json", False):
-        import json as _json                                         # noqa: PLC0415
-        print(_json.dumps({"schema": 1, "ok": not items, "command": "复盘 工作树",
-                           "data": {"items": items, "crossday": cross,
-                                    "by_repo": by_repo}}, ensure_ascii=False))
+        # 2026-12-01（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`（逐字节等价）。
+        from _cli import emit_envelope                              # noqa: PLC0415
+        emit_envelope("复盘 工作树", not items,
+                      data={"items": items, "crossday": cross, "by_repo": by_repo})
     else:
         head = f"工作树：{len(items)} 项未提交"
         if cross:
@@ -5427,6 +5429,49 @@ def _wait_err(a, act: str, code: str, msg: str, rc: int) -> int:
     return rc
 
 
+#: 已签字账本里「到期要表态」的复核日（IMP-20261130-07 / DEF-20261130-06）：
+#: `已知异常.json` 用 `复查日`、`缺口账本/*.json` 用 `复核日`。到期当天必须在
+#: `复盘.py 待验收 list` 里可见 —— 否则账本"到期自动变红"却没人被提醒（KE-004 红了 8 天）。
+LEDGER_DUE_WINDOW_DAYS = 7
+
+
+def ledger_due_rows(root: Path, until: date, days: int = LEDGER_DUE_WINDOW_DAYS) -> list:
+    """只读：扫已签字账本，返回**7 天内到期 / 已过期**的复核日条目。
+
+    不判定、不改账本 —— 只把"该表态的条目"列出来（到期是否变红由各账本/判据自己管）。
+    """
+    horizon = until + timedelta(days=days)
+    out: list = []
+
+    def _add(src: str, item: dict, key: str) -> None:
+        due = str(item.get(key) or "").strip()
+        if not DAY_RE.match(due):
+            return
+        try:
+            d = date.fromisoformat(due)
+        except ValueError:
+            return
+        if d <= horizon:
+            out.append({"source": src, "id": str(item.get("id") or "?"),
+                        "due": due, "status": str(item.get("状态") or ""),
+                        "why": str(item.get("定性") or item.get("判据")
+                                   or item.get("现象") or "")[:90]})
+
+    doc = _read_json(root / "_state" / "判据" / "已知异常.json") or {}
+    for it in (doc.get("items") or []):
+        if isinstance(it, dict):
+            _add("已知异常", it, "复查日")
+    gap_dir = root / "_state" / "缺口账本"
+    if gap_dir.is_dir():
+        for p in sorted(gap_dir.glob("*.json")):
+            d2 = _read_json(p) or {}
+            for it in (d2.get("items") or []):
+                if isinstance(it, dict):
+                    _add("缺口账本:" + p.stem, it, "复核日")
+    out.sort(key=lambda r: (r["due"], r["source"], r["id"]))
+    return out
+
+
 def cmd_待验收(root: Path, a) -> int:
     act = str(getattr(a, "action", "") or "")
     items, bad_lines = wait_load(root)
@@ -5506,9 +5551,12 @@ def cmd_待验收(root: Path, a) -> int:
         rows.sort(key=lambda t: (str(t.get("due") or ""), str(t.get("id") or "")))
         open_due = [x for x in items
                     if x.get("status") == "open" and str(x.get("due") or "") <= today]
+        # IMP-20261130-07：已签字账本的复核日（7 天内到期 / 已过期）也必须在同一处可见
+        ldue = ledger_due_rows(root, _today())
         if getattr(a, "json", False):
             _env("待验收 list", True, {"scope": scope, "status": st, "n": len(rows),
-                                       "n_open_due_today": len(open_due), "items": rows})
+                                       "n_open_due_today": len(open_due), "items": rows,
+                                       "ledger_due": ldue, "n_ledger_due": len(ldue)})
         else:
             if not rows:
                 print("待验收：0 条（%s / status=%s）" % (scope, st))
@@ -5521,6 +5569,12 @@ def cmd_待验收(root: Path, a) -> int:
                      for x in rows]))
             if open_due:
                 print("⚠️ due≤today 未核 %d 条（按任务书本轮判红）" % len(open_due))
+            if ldue:
+                print("🔵 账本复核日到期/临期 %d 条（7 天内或已过期，需表态：顺延/补数/转 accepted）："
+                      % len(ldue))
+                print(_table(
+                    [("来源", False), ("id", False), ("复核日", False), ("状态", False), ("摘要", False)],
+                    [[x["source"], x["id"], x["due"], x["status"], x["why"]] for x in ldue]))
         return 0
 
     if act == "done":
