@@ -2120,8 +2120,9 @@ def _fingerprint_rows(con, day: str, datasets_done: set[str],
     return out
 
 
-def fp_write_decision(old: "tuple | None", new_digest: str) -> str:
-    """`fingerprint_log` 该 (key,日) 该不该写 → `'insert' | 'same' | 'changed'`（纯函数）。
+def fp_write_decision(old: "tuple | None", new_digest: str,
+                      new_n_rows: "int | None" = None) -> str:
+    """`fingerprint_log` 该 (key,日) 该不该写 → `'insert' | 'same' | 'grown' | 'shrunk' | 'changed'`。
 
     🔴 **2026-11-11（`DEF-20261110-02`）**：`--load-day` 原来是「先 DELETE 再无条件 INSERT
     当前 digest」⇒ 走重建路径时，**「源侧改了历史」的痕迹被静默洗白**（重建把基线写成当前内容，
@@ -2129,14 +2130,45 @@ def fp_write_decision(old: "tuple | None", new_digest: str) -> str:
     现在的口径（**只加拦截，不减判据**）：
       · 本单元**没有**旧行 ⇒ `insert`（新基线）；
       · 旧 digest == 新 digest ⇒ `same`（幂等，不重写）；
-      · 旧 digest != 新 digest ⇒ `changed`：**保留旧 digest、不写**，并显式打点。
-        要把它变成新基线必须走**已经很明确的**接受路径
-        （`内容指纹.py --accept-changed --why …`），不许由重建器顺手覆盖。
-    `--self-test` ⑰ 的三条直接喂构造数据（负例化身 = 把本函数恒返回 `'insert'` ⇒ ⑰c 红）。
+      · 旧 digest != 新 digest ⇒ **保留旧 digest、不写**，并显式打点；具体归三类。
+
+    🔴 **2026-12-02（`DEF-20261201-13`）**：`grown`（行数增加 = 补齐）与 `changed`
+    （行数不变而 digest 变 = 源改历史）**不是一件事**，提示语必须分开引导：
+      · `grown`   ⇒ `内容指纹.py --accept-grown`
+      · `changed` ⇒ `内容指纹.py --accept-changed`
+      · `shrunk`  ⇒ 不自动引导，必须人工核查
+    分类口径与 `内容指纹.py::classify` **同源**（行数增加 ⇒ grown；行数同而 digest 变 ⇒
+    changed；行数减少 ⇒ shrunk），不新造分类。
+    ⚠️ 本函数**只决定“归哪一类”**，不改变拦截行为：`grown` 同样保留旧 digest、不自动洗白。
+    `new_n_rows=None`（旧调用方没传）时退化为 `changed` —— 宁可保守提示，也不猜成 grown。
+    `--self-test` ⑰ 直接喂构造数据（负例化身 = 忽略 `new_n_rows` ⇒ ⑰c2/⑰c4 红）。
     """
     if old is None:
         return "insert"
-    return "same" if str(old[1]) == str(new_digest) else "changed"
+    if str(old[1]) == str(new_digest):
+        return "same"
+    if new_n_rows is not None:
+        _old_n = int(old[0] or 0)
+        if int(new_n_rows) > _old_n:
+            return "grown"
+        if int(new_n_rows) < _old_n:
+            return "shrunk"
+    return "changed"
+
+
+def fp_accept_hint(decision: str) -> str:
+    """拦截后的**处置引导**：按分类给对应旗标（纯函数）。
+
+    自测钉死「grown 只许引导 `--accept-grown`、不许引导 `--accept-changed`」
+    （`DEF-20261201-13` 的负例：改回无条件 `--accept-changed` ⇒ ⑰c4/⑰c5 红）。
+    """
+    if decision == "grown":
+        return "内容指纹.py --accept-grown --why <理由>（补齐：行数增加，不是源改历史）"
+    if decision == "changed":
+        return "内容指纹.py --accept-changed --why <理由>（源改历史：行数不变而内容变）"
+    if decision == "shrunk":
+        return "行数减少 ⇒ 不自动接受，先人工核查（不允许用旗标洗白）"
+    return "内容指纹.py --accept-...（未知分类，先人工核查）"
 
 
 def cmd_load_day(con, args, days: list[str]) -> int:
@@ -2167,7 +2199,7 @@ def cmd_load_day(con, args, days: list[str]) -> int:
                 return 1
 
     rc = 0
-    fp_changed: list[tuple] = []      # 被拦下的指纹变更（DEF-20261110-02）：(key, day, 旧行数, 旧 digest, 新行数, 新 digest)
+    fp_changed: list[tuple] = []      # 被拦下的指纹变更（DEF-20261110-02）：(key, day, 旧行数, 旧 digest, 新行数, 新 digest, 分类)
     for day in days:
         month = day[:7]
         units = []
@@ -2264,14 +2296,14 @@ def cmd_load_day(con, args, days: list[str]) -> int:
                     _old = con.execute(
                         "SELECT n_rows, digest FROM fingerprint_log WHERE freq=? "
                         "AND CAST(trade_date AS DATE)=CAST(? AS DATE)", [row[0], day]).fetchone()
-                    _dec = fp_write_decision(_old, row[3])
-                    if _dec == "changed":
+                    _dec = fp_write_decision(_old, row[3], row[2])
+                    if _dec in ("changed", "grown", "shrunk"):
                         fp_changed.append((row[0], day, int(_old[0] or 0), str(_old[1]),
-                                           int(row[2] or 0), str(row[3] or "")))
-                        hr(f"  ⚠ 指纹变更：{row[0]} {day} 旧 {str(_old[1])[:12]}…/"
+                                           int(row[2] or 0), str(row[3] or ""), _dec))
+                        hr(f"  ⚠ 指纹变更（{_dec}）：{row[0]} {day} 旧 {str(_old[1])[:12]}…/"
                            f"{int(_old[0] or 0)} 行 → 新 {str(row[3])[:12]}…/{int(row[2] or 0)} 行"
                            f" ⇒ **保留旧 digest**（不静默覆盖；确认合法后在 "
-                           f"`内容指纹.py --accept-changed` 接受）")
+                           f"`{fp_accept_hint(_dec)}`）")
                         continue
                     if _dec == "same":
                         continue
@@ -2299,10 +2331,16 @@ def cmd_load_day(con, args, days: list[str]) -> int:
     if fp_changed:
         # 🔴 DEF-20261110-02：不是"警告一下就完" —— 逐条已在上面点名；这里给总数，供
         #    日志/复盘抓到"今天有几个单元的内容与指纹基线不一致"（旧 digest 一律保留）。
+        #    `DEF-20261201-13`：按分类分开报，**grown 不许再被引导成 --accept-changed**。
+        _by_dec: dict[str, list[tuple]] = {}
+        for _c in fp_changed:
+            _by_dec.setdefault(_c[6], []).append((_c[0], _c[1]))
+        _parts = "；".join(
+            f"{_k} {len(_v)} 条 {_v[:5]}{' …' if len(_v) > 5 else ''}"
+            for _k, _v in sorted(_by_dec.items()))
+        _hints = "；".join(dict.fromkeys(fp_accept_hint(_k) for _k in sorted(_by_dec)))
         hr(f"  ⚠ 本日共 {len(fp_changed)} 条 `fingerprint_log` 变更被拦下（旧 digest 保留、未洗白）："
-           f"{[(c[0], c[1]) for c in fp_changed[:5]]}"
-           f"{' …' if len(fp_changed) > 5 else ''} ⇒ 合法修复请跑 "
-           f"`内容指纹.py --accept-changed --why <理由>`")
+           f"{_parts} ⇒ 处置按分类：{_hints}")
     return rc
 
 
@@ -5774,15 +5812,28 @@ def cmd_self_test(args) -> int:
         chk("无该日文件" in hour_delta_hint({23: 5}, None),
             "⑯d 事实层没有该日文件 ⇒ 明说「无该日文件」并列出 v2 行最多的小时")
 
-        # ⑰ 🔴 `DEF-20261110-02`：`--load-day` 重建路径**不许把「源改历史」洗白**。
-        #    判据 = 三条纯函数决定 + 一条**真跑**：改事实层该日 close（行数不变 ⇒ 内容变 =
+        # ⑰ 🔴 `DEF-20261110-02` / `DEF-20261201-13`：`--load-day` 重建路径**不许把变更洗白**，
+        #    且**处置提示必须按分类给旗标**（grown ⇒ --accept-grown；changed ⇒ --accept-changed）。
+        #    判据 = 五条纯函数决定 + 一条**真跑**：改事实层该日 close（行数不变 ⇒ 内容变 =
         #    真正的「源改历史」形态）后跑 `--load-day`，`fingerprint_log` 的**旧 digest 必须还在**。
-        #    负例化身：把「先 SELECT 旧值 + 比较」删掉（改回 DELETE 后无条件 INSERT）⇒ ⑰e 必红；
-        #              把 `fp_write_decision` 恒返回 `'insert'` ⇒ ⑰c 与 ⑰e 一起红。
+        #    负例化身：① 删掉「先 SELECT 旧值 + 比较」（改回 DELETE 后无条件 INSERT）⇒ ⑰e 红；
+        #              ② 把 `fp_write_decision` 恒返回 `'insert'` ⇒ ⑰c 与 ⑰e 一起红；
+        #              ③ 忽略 `new_n_rows`（grown 退化成 changed）⇒ ⑰c2 红；
+        #              ④ `fp_accept_hint` 对 grown 返回 --accept-changed ⇒ ⑰c4 红。
         chk(fp_write_decision(None, "d1") == "insert", "⑰a 无旧行 ⇒ insert（立新基线）")
         chk(fp_write_decision((1, "d1"), "d1") == "same", "⑰b 旧 digest == 新 ⇒ same（幂等，不重写）")
         chk(fp_write_decision((1, "d1"), "d2") == "changed",
-            "⑰c 旧 digest != 新 ⇒ changed（保留旧 digest，等 --accept-changed）")
+            "⑰c 旧 digest != 新且没给行数 ⇒ changed（保守：不猜成 grown）")
+        chk(fp_write_decision((1, "d1"), "d2", 2) == "grown",
+            "⑰c2 行数 1→2 且 digest 变 ⇒ grown（补齐；DEF-20261201-13）")
+        chk(fp_write_decision((2, "d1"), "d2", 1) == "shrunk",
+            "⑰c3 行数 2→1 ⇒ shrunk（行数减少，不许自动洗白）")
+        _hg = fp_accept_hint("grown")
+        chk("--accept-grown" in _hg and "--accept-changed" not in _hg,
+            f"⑰c4 grown 的处置引导只给 --accept-grown（实得：{_hg}）")
+        _hc = fp_accept_hint("changed")
+        chk("--accept-changed" in _hc and "--accept-grown" not in _hc,
+            f"⑰c5 changed 的处置引导只给 --accept-changed（实得：{_hc}）")
         _day = info["days"][0]
         _q = (f"SELECT digest, n_rows FROM {V2_ALIAS}.fingerprint_log WHERE freq='kline:1d' "
               "AND CAST(trade_date AS DATE)=CAST(? AS DATE)")
