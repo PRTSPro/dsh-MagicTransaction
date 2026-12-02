@@ -153,6 +153,10 @@ r"""
     python 加密质检.py --symbols BTCUSDT,ETHUSDT   # 限定标的（缺省：库内全部）
     python 加密质检.py --online --funding-xcheck 5 # 资金费对拍抽样只数（缺省 2）
     python 加密质检.py --no-baseline   # 不读不写"缺口收敛"基线**与 C18e 薄日台账**（纯只读跑一次）
+    python 加密质检.py --only C17 --c17-input _state\\console_monitor\\crypto\\<策略>\\state
+                                       # 人工只跑 C17，并把 magic 台账目录注入给它 —— **C17 本地
+                                       # 真跑（非 SKIP）**；缺省不传这两个旗标时行为与旧版逐字相同
+                                       # （DEF-20261111-05：出单时 C17 在本地恒 SKIP，从未真跑）
     python 加密质检.py --selftest      # 离线判据自证（C3 缺口分档+收敛 / C7 覆盖 / C4 资金费结构 /
                                        #   C4b 点级完整性 / C9 周期契约 / C10 标记价可用率 + **归因三分支**
                                        #   / C11 齐整度 / C18e 滑窗遗忘，不连库）；`--self-test` 是同义写法
@@ -206,7 +210,12 @@ _KNOWN_FLAGS = ("--online", "--json", "--help", "--symbols", "--seed", "--selfte
                 # 2026-10-30（B3b）：**轻档**开关 —— 跳过 C2 唯一键（211s / 占本域 81%）。
                 # 只由门禁的非全量档传；**必须登记在这里**，否则 fail-fast 会把它当未知参数拒掉
                 # （实测：漏登记 ⇒ `bad_args: 未知参数 --no-uniq`，门禁那边表现为"1 秒跑完"）。
-                "--no-uniq")
+                "--no-uniq",
+                # 2026-11-30（DEF-20261111-05）：**人工只跑若干 C 项**（`--only C17,C21`）与
+                # **C17 本地台账注入**（`--c17-input <state 目录>`）—— 出单时 C17 在本地恒 SKIP，
+                # 因为它只读 `ADATA_STATE_DIR` 下的 magic 台账；这两个开关让"本地能真跑 C17"，
+                # 不改任何判据。**门禁不传** ⇒ 生产覆盖与口径不变。
+                "--only", "--c17-input")
 CMD = "加密质检"
 
 #: 交易所只保留最近 30 天的那几张表（其"旧"不是缺陷）
@@ -513,6 +522,9 @@ class Report:
         #: 逐步骤墙钟（毫秒）—— 2026-10-25 加：C1~C10 各自吃多少时间必须可读
         #: （本次灯的病因就是"没人知道哪一项吃了 320s 里的哪一段"）
         self.step_ms: dict = {}
+        #: `--only C17,C21` 的过滤集（2026-11-30，DEF-20261111-05）：空集 = 跑全部。
+        #: 只影响 `step()` 派发的 C 项；**门禁/日更调用方不传** ⇒ 生产覆盖不减。
+        self.only: set[str] = set()
 
     def step(self, label: str, fn, *a, cid: str = "", cname: str = "", **kw):
         """跑一步并记账（`--json` 的 `data.step_ms`）；**这一步炸了 ⇒ 记 FAIL，不让整轮崩**。
@@ -525,6 +537,13 @@ class Report:
         `fail-closed`（跑不完就不是通过），且信封与退出码仍然可用。
         ⚠️ 这只是把"崩溃"翻译成"红"，**没有把任何一项的通过条件放松**。
         """
+        # 🔴 2026-12-02（Cleaner B，实测踩到）：**必须大小写不敏感** —— `--only` 的入参
+        #    在 `main()` 里被 `.upper()` 归一（`C4b` → `C4B`），而本文件的 cid 是**混合大小写**
+        #    （`C4b` / `C18c` / `C20b` / `C15b`）。旧写法 `cid not in self.only` ⇒ 这三类 ID
+        #    **永远匹配不上、静默不跑**，而结论行照样打 `PASS`（`--only C4b` 实测跑了 C1/C9
+        #    却一条 C4b 都没有）= 假绿通道。与 C22 那条"判据存在而看不见"同族。
+        if self.only and cid and cid.upper() not in self.only:
+            return None                 # `--only` 只是"人工只跑这几项"，不是放宽任何判据
         t = time.perf_counter()
         try:
             return fn(*a, **kw)
@@ -565,6 +584,16 @@ class Report:
         if self.failed:
             return "FAIL"
         return "WARN" if self.warned else "PASS"
+
+
+def only_missing(rep) -> list:
+    """`--only` 请求过、却**一条结论都没产出**的 ID（大小写归一后比较）；空集 = 全产出。
+
+    🔴 为什么必须有（2026-12-02，Cleaner B 实测）：`--only C4b` 在修复前跑出的报告里
+    **没有 C4b**，结论却是 `PASS（FAIL 0 / WARN 0 / SKIP 1）` —— 人工只跑一项、那一项没跑，
+    却拿到绿灯，是最典型的假绿。⇒ 缺项一律当 `bad_args`（`rc=2`）处理并在结论行点名。
+    """
+    return sorted(getattr(rep, "only", set()) - {str(c["id"]).upper() for c in rep.checks})
 
 
 def q1(con, sql, params=None):
@@ -1836,6 +1865,149 @@ C22_KEY_KEPT = "taker_kept_existing"
 C22_KEY_REPL = "taker_replaced"
 C22_SAMPLE_MAX = 3
 
+# ── C′ 语义可见化（2026-12-01，DEF-20261118-09；Leader 拍板 C′）────────────────────
+# 背景：实测 2026-11-16/17/18 三天业务层 taker 行 **100% `source='binance-vision'`**，
+#   同刻与 REST 命中率 0.01%、错一桶 24.9% ⇒ 近 30 天该列是 **Vision 语义（尾随一桶）**，
+#   与 REST（桶开始）**不等价**。这件事原来只躺在 `source` 列里，没有任何判据/输出说它。
+# C′ = **只做可见化、不动任何数值**（A′ 前移 / B′ 重写近 30 天都要老板签字，本轮不做）。
+C22_SEM_KEY = "taker_semantics"      # 事实层 `_meta` 里的声明键（归档源写 vision_trailing_1bar）
+C22_SEM_REST = "rest_bar_start"
+C22_SEM_VISION = "vision_trailing_1bar"
+C22_SEM_MIXED = "mixed"
+C22_SEM_DAYS = 30                    # 与 REST 端点保留窗同口径（30 天）
+C22_SEM_SRC_REST = "binance"
+C22_SEM_SRC_VISION = "binance-vision"
+#: 支路 (b)：拒绝覆盖的**覆盖表**（`加密归档源.py::log_taker_refusal` 写、本文件读）。
+C22_REFUSAL_NAME = "taker_overwrite_refusals.jsonl"
+
+
+def c22_refusal_verdict(entries: list, *, today=None, window_days: int = C22_SEM_DAYS) -> dict:
+    """**覆盖表**（拒绝覆盖台账）判定（纯函数，自检注入；支路 (b) 的第二半）。
+
+    `entries` = `[{"day": "YYYY-MM-DD", "frozen": bool, "kept": int, "replaced": int,
+                   "allow_requested": bool, "allow_applied": bool}]`
+    （= `加密归档源.py::log_taker_refusal` 每次守卫决策写的一行）
+
+    判定：
+      · **冻结窗内的日子出现 `replaced>0`（或 `allow_applied=True`）⇒ FAIL** ——
+        这就是"拒绝覆盖被绕过"，也是把 fail-closed 关掉后必然出现的行（负例）；
+      · 窗内有 `kept>0` ⇒ WARN 点名（拒绝生效中，正确行为但必须可见）；
+      · 窗内**没有任何记录** ⇒ SKIP（"没有覆盖表"不等于"没被覆盖"，不许当通过）；
+      · 只有窗口外的老日子有覆盖 ⇒ PASS（窗外的覆盖是设计允许的）。
+    """
+    _d = datetime.now(timezone.utc).date() if today is None else today
+    lo = _d - timedelta(days=window_days)
+    win = []
+    for e in entries or []:
+        try:
+            d = _date.fromisoformat(str(e.get("day")))
+        except (TypeError, ValueError):
+            continue
+        if lo <= d <= _d:
+            win.append(e)
+    if not win:
+        return {"status": "SKIP",
+                "detail": (f"近 {window_days} 天没有 taker 覆盖表记录（{C22_REFUSAL_NAME} 空或缺）"
+                           f"⇒ 本次未核**拒绝覆盖是否生效**（不当通过）"),
+                "extra": {"entries": 0, "window_days": window_days}}
+    bad = [e for e in win if bool(e.get("frozen")) and (int(e.get("replaced") or 0) > 0
+                                                        or bool(e.get("allow_applied")))]
+    kept = [e for e in win if int(e.get("kept") or 0) > 0]
+    n_kept = sum(int(e.get("kept") or 0) for e in kept)
+    if bad:
+        return {"status": "FAIL",
+                "detail": (f"**冻结窗内 taker 被覆盖**：{len(bad)} 条记录（如 "
+                           f"{[e.get('day') for e in bad][:5]}，合计 replaced "
+                           f"{sum(int(e.get('replaced') or 0) for e in bad)} 行）⇒ "
+                           f"最近 {window_days} 天拒绝覆盖是 fail-closed，窗内出现 replaced>0 "
+                           f"说明守卫被绕过或 `--allow-taker-overwrite` 又在窗内生效"
+                           f"（DEF-20261118-09 支路 (b)）"),
+                "extra": {"bypass": bad[:5], "entries": len(win), "window_days": window_days}}
+    if kept:
+        return {"status": "WARN",
+                "detail": (f"近 {window_days} 天 **拒绝覆盖 {n_kept} 行**（{len(kept)} 天："
+                           f"{[e.get('day') for e in kept][:5]}）—— 冻结生效、既存值保留；"
+                           f"台账 {C22_REFUSAL_NAME}"),
+                "extra": {"refused_rows": n_kept, "entries": len(win),
+                          "days_refused": [e.get("day") for e in kept][:10]}}
+    return {"status": "PASS",
+            "detail": (f"近 {window_days} 天 {len(win)} 条守卫决策，"
+                       f"冻结窗内 replaced=0（无覆盖、无越权）"),
+            "extra": {"entries": len(win), "window_days": window_days}}
+
+
+def c22_semantics_verdict(day_rows: list) -> dict:
+    """纯函数：**行级 `source` 反推的桶语义** ↔ `_meta.taker_semantics` 声明的一致性判定。
+
+    `day_rows` = `[{"day": "YYYY-MM-DD", "src_mix": {source: n}, "declared": str|None}]`
+
+    判定（**只在"反推语义唯一"时比对**，混合日不判 —— 一天里 REST 与 Vision 都写过是正常现象）：
+      · 反推 = REST（全 `binance`）但声明 Vision ⇒ **FAIL**（声明与事实不符）；
+      · 反推 = Vision（全 `binance-vision`）但声明 REST ⇒ **FAIL**（"声称与 REST 等价" = 最危险的那种）；
+      · 反推 = Vision 且声明 Vision ⇒ **WARN**（正确声明，但必须让读者看见"不承诺与 REST 等价"）；
+      · 未声明（历史日档没有该键）⇒ 不判红，只报事实；
+      · 反推 = 混合 ⇒ 不判红，只报混合行数。
+    """
+    if not day_rows:
+        return {"status": "SKIP", "detail": "近窗无 metrics_5m 行 ⇒ 语义可见化未核（不当通过）"}
+
+    def _derive(mix: dict) -> str:
+        mix = mix or {}
+        has_r = any(k == C22_SEM_SRC_REST and int(v) > 0 for k, v in mix.items())
+        has_v = any(k == C22_SEM_SRC_VISION and int(v) > 0 for k, v in mix.items())
+        if has_r and has_v:
+            return C22_SEM_MIXED
+        if has_v:
+            return C22_SEM_VISION
+        if has_r:
+            return C22_SEM_REST
+        return "unknown"
+
+    bad, vision_days, rest_days, mixed_days = [], [], [], []
+    for r in day_rows:
+        der = _derive(r.get("src_mix"))
+        dec = r.get("declared")
+        if der == C22_SEM_VISION:
+            vision_days.append(r["day"])
+        elif der == C22_SEM_REST:
+            rest_days.append(r["day"])
+        elif der == C22_SEM_MIXED:
+            mixed_days.append(r["day"])
+        if dec and der in (C22_SEM_REST, C22_SEM_VISION) and dec != der:
+            bad.append({"day": r["day"], "declared": dec, "derived": der})
+    vis_rows = sum(int(v) for r in day_rows for k, v in (r.get("src_mix") or {}).items()
+                   if k == C22_SEM_SRC_VISION)
+    n_rows = sum(int(v) for r in day_rows for v in (r.get("src_mix") or {}).values())
+    if bad:
+        return {"status": "FAIL",
+                "detail": ("`_meta.taker_semantics` 声明与行级 `source` 不符："
+                           + "；".join(f"{b['day']} 声明={b['declared']} 实际={b['derived']}"
+                                       for b in bad[:5])
+                           + "｜声明是消费方判断「能不能拿它跟 REST 比」的唯一依据，写错比不写更危险"
+                             "（DEF-20261118-09 C′）"),
+                "extra": {"mismatch": bad, "vision_rows": vis_rows, "scanned_rows": n_rows}}
+    if not (vision_days or mixed_days):
+        # 全 REST：语义就是"桶开始"，与 REST 端点同口径 ⇒ 没有需要警示的东西。
+        return {"status": "PASS",
+                "detail": (f"近 {C22_SEM_DAYS} 天 taker 全部来自 REST（桶开始语义，"
+                           f"{n_rows:,} 行 / {len(rest_days)} 天）"),
+                "extra": {"vision_rows": 0, "scanned_rows": n_rows}}
+    bits = []
+    if vision_days:
+        bits.append(f"近 {C22_SEM_DAYS} 天有 {len(vision_days)} 天的 taker 来自 Vision 日档"
+                    f"（{vis_rows:,}/{n_rows:,} 行，如 {vision_days[:3]}）⇒ **Vision 语义（尾随一桶），"
+                    f"不承诺与 REST 等价**（REST 端点只保留 30 天，跨源比较前先减一桶或用 "
+                    f"`_meta.taker_semantics` 判）")
+    if rest_days:
+        bits.append(f"另有 {len(rest_days)} 天为 REST 语义（桶开始）")
+    if mixed_days:
+        bits.append(f"{len(mixed_days)} 天为**混合源**（REST 与 Vision 都写过；按行 `source` 分，"
+                    f"不按天判）")
+    return {"status": "WARN", "detail": "｜".join(bits),
+            "extra": {"vision_rows": vis_rows, "scanned_rows": n_rows,
+                      "days_vision": vision_days[:10], "days_rest": rest_days[:10],
+                      "days_mixed": mixed_days[:10]}}
+
 
 def c22_taker_guard_verdict(day_rows: list) -> dict:
     """纯函数：把"逐日 taker 守卫凭证"折成一个判定（便于自检注入）。
@@ -1894,6 +2066,90 @@ def c22_taker_guard_verdict(day_rows: list) -> dict:
             "extra": {"kept_rows": 0, "replaced_rows": 0, "scanned": len(day_rows)}}
 
 
+# ---------------------------------------------------------------- C23 统计族长表空档
+#: 已声明的 legacy-partial 空档（DEF-20261127-01）：源侧 2024-03 起把统计族并进单文件
+#: `SYMBOL.metrics.gz`，只落 `metrics_5m`，`long_short` / `taker_ratio` 两张长表整段没有数据
+#: （同源信息没丢，在 `metrics_5m` 里）。本判据把它**显式声明**成 legacy：
+#: 只有**恰好这段**可以 WARN；任何其它空档一律 FAIL（合成 2025 年缺口的回归必须红）。
+LEGACY_GAP = {
+    "long_short": ("2024-03", "2026-08"),
+    "taker_ratio": ("2024-03", "2026-08"),
+}
+LEGACY_GAP_DOC = ".agents/docs/加密域数据源与完整性.md（§ 统计族长表 legacy-partial）"
+
+
+def _month_range(first: str, last: str) -> list:
+    """闭区间月份序列（'YYYY-MM'），first <= last。"""
+    y0, m0 = (int(x) for x in first.split("-"))
+    y1, m1 = (int(x) for x in last.split("-"))
+    out = []
+    y, m = y0, m0
+    while (y, m) <= (y1, m1):
+        out.append(f"{y:04d}-{m:02d}")
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+    return out
+
+
+def month_gap_verdict(months, first: str, last: str, legacy):
+    """纯函数：月度覆盖 → (status, detail)。**legacy 只豁免声明的那一段，别的空档必红。**
+
+    `months` = 有行的月份集合（'YYYY-MM'）；`first`/`last` = 有数据的首末月（闭区间）。
+    规则（DEF-20261127-01 ③④）：
+      · 无缺月 ⇒ PASS；
+      · 缺月集合 **恰好等于** `legacy` 段 ⇒ WARN + 写明「legacy-partial（已声明）」；
+      · 其它任何缺月 ⇒ FAIL 并点名（合成 2025 年缺口的回归必须落这一支）。
+    """
+    got = set(months)
+    want = _month_range(first, last)
+    missing = [m for m in want if m not in got]
+    if not missing:
+        return "PASS", f"{first}~{last} 共 {len(want)} 个月连续无缺"
+    if legacy:
+        lo, hi = legacy
+        leg = _month_range(lo, hi)
+        if set(missing) == set(leg) and set(leg) <= set(want):
+            return "WARN", (f"legacy-partial（已声明，见 {LEGACY_GAP_DOC}）："
+                            f"{lo}~{hi} 共 {len(leg)} 个月无数据；同源信息在 metrics_5m")
+    head = "、".join(missing[:6]) + ("…" if len(missing) > 6 else "")
+    return "FAIL", f"{first}~{last} 有 {len(missing)} 个月无数据：{head}"
+
+
+def c23_legacy_gap(con, rep: Report) -> None:
+    """C23：`long_short` / `taker_ratio` 的月度空档 —— legacy 段 WARN、其它空档 FAIL。
+
+    为什么要有（DEF-20261127-01）：C1 只判"表在且非空"，`RECENT_ONLY` 只看近端 ⇒
+    2024-03~2026-08 整段 30 个月无数据可以一路全绿（跨段建面板/写因子会静默跨空档）。
+    本项按**月度覆盖**判：空档必须被报出（WARN/SKIP 带原因，不许静默 PASS）。
+    """
+    name = "统计族长表月度空档（legacy-partial 显式声明）"
+    verdicts = []
+    for tab, legacy in LEGACY_GAP.items():
+        try:
+            rows = con.execute(
+                f"SELECT strftime(ts, '%Y-%m') AS ym, count(*) AS n FROM {tab} "
+                "GROUP BY 1 HAVING count(*) > 0 ORDER BY 1").fetchall()
+        except Exception as e:                                   # noqa: BLE001
+            verdicts.append((tab, "FAIL",
+                             f"{tab}：查不到（{type(e).__name__}: {str(e)[:100]}）⇒ fail-closed"))
+            continue
+        if not rows:
+            verdicts.append((tab, "FAIL", f"{tab}：整表无数据（不是 legacy 段，必须红）"))
+            continue
+        got = [r[0] for r in rows]
+        st, det = month_gap_verdict(got, got[0], got[-1], legacy)
+        verdicts.append((tab, st, f"{tab}：{det}"))
+    if any(v[1] == "FAIL" for v in verdicts):
+        st = "FAIL"
+    elif any(v[1] == "WARN" for v in verdicts):
+        st = "WARN"
+    else:
+        st = "PASS"
+    rep.add("C23", name, st, "｜".join(v[2] for v in verdicts),
+            extra={"tables": {v[0]: v[1] for v in verdicts}})
+
+
 def c22_taker_guard(con, rep: Report) -> None:
     """C22：读事实层 `_meta` 的 taker 守卫凭证（只读；不查湖、不重算）。"""
     name = "Vision taker 桶语义守卫留痕（不静默覆盖）"
@@ -1937,7 +2193,73 @@ def c22_taker_guard(con, rep: Report) -> None:
                      "samples": list(md.get("taker_kept_samples") or []),
                      "bad_meta": not isinstance(m, dict)})
     got = c22_taker_guard_verdict(rows)
-    rep.add("C22", name, got["status"], got["detail"], extra=got.get("extra"))
+    # ── C′ 语义可见化（2026-12-01，DEF-20261118-09）──────────────────────────────
+    # 为什么放在 C22 里：守卫只管"以后别覆盖"，管不了"库里现在是什么语义"。
+    # 这里按**行级 `source`**（唯一事实来源）反推近 30 天的桶语义，与 `_meta.taker_semantics`
+    # 声明比对；Vision 语义的日子必须让读者看见"不承诺与 REST 等价"。
+    sem_rows: list = []
+    try:
+        _lo = today - _d22.timedelta(days=C22_SEM_DAYS)
+        _mix: dict = {}
+        for _d, _s, _n in con.execute(
+                "SELECT CAST(ts AS DATE) AS d, source, count(*) AS n FROM metrics_5m "
+                "WHERE ts >= CAST(? AS TIMESTAMP) GROUP BY 1, 2",
+                [f"{_lo:%Y-%m-%d}"]).fetchall():
+            _mix.setdefault(str(_d), {})[str(_s)] = int(_n)
+    except Exception as e:                                        # noqa: BLE001
+        rep.add("C22", name, "FAIL",
+                f"读业务层 metrics_5m 的 `source` 构成失败（{type(e).__name__}: {str(e)[:120]}）"
+                f"⇒ 语义可见化判不了（fail-closed，DEF-20261118-09 C′）")
+        return
+    _declared = {r["day"]: None for r in rows}
+    for p in sorted(root.glob("*/*_meta.json")):
+        _d = p.name[:10]
+        if _d not in _declared:
+            continue
+        try:
+            _m = _js22.loads(p.read_bytes().decode("utf-8"))
+        except Exception:                                         # noqa: BLE001
+            continue
+        if isinstance(_m, dict):
+            _declared[_d] = _m.get(C22_SEM_KEY)
+    for _d in sorted(_mix):
+        sem_rows.append({"day": _d, "src_mix": _mix[_d], "declared": _declared.get(_d)})
+    semgot = c22_semantics_verdict(sem_rows)
+    # ── 支路 (b)：**覆盖表可验**（近 30 天拒绝覆盖台账）──────────────────────────────
+    # 与语义可见化是两件事：语义说"现在是什么"，覆盖表说"我们有没有让源档把它盖掉"。
+    _env_sd = os.environ.get("ADATA_STATE_DIR")
+    _sd = Path(_env_sd) if _env_sd else (Path(__file__).resolve().parents[3] / "_state")
+    _lp = _sd / "crypto" / C22_REFUSAL_NAME
+    _entries: list = []
+    _bad_lines = 0
+    if _lp.is_file():
+        try:
+            for _line in _lp.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not _line.strip():
+                    continue
+                try:
+                    _entries.append(_js22.loads(_line))
+                except Exception:                                 # noqa: BLE001
+                    _bad_lines += 1
+        except OSError as e:                                      # noqa: BLE001
+            rep.add("C22", name, "FAIL",
+                    f"读覆盖表失败（{_lp}：{type(e).__name__}: {e}）⇒ 拒绝覆盖不可验（fail-closed）")
+            return
+    refgot = c22_refusal_verdict(_entries, today=today)
+    if _bad_lines:
+        refgot["detail"] += f"｜⚠ 覆盖表有 {_bad_lines} 行解析失败（已跳过，行数不全）"
+    _rank = {"FAIL": 3, "WARN": 2, "PASS": 1, "SKIP": 0}
+    _st = max((got, semgot, refgot), key=lambda g: _rank[g["status"]])["status"]
+    _parts = [got["detail"]]
+    for _label, _g in (("语义", semgot), ("覆盖表", refgot)):
+        if _g["status"] != "SKIP":
+            _parts.append(f"{_label}：" + _g["detail"])
+    _detail = "｜".join(_parts)
+    _extra = dict(got.get("extra") or {})
+    _extra["semantics"] = semgot.get("extra") or {}
+    _extra["refusals"] = refgot.get("extra") or {}
+    _extra["refusal_log"] = str(_lp)
+    rep.add("C22", name, _st, _detail, extra=_extra)
 
 
 # ---------------------------------------------------------------- C2 唯一键
@@ -3312,6 +3634,40 @@ def mark_price_attribution(bad_rows: list, hours_of, *, floor: _date = MARK_PRIC
             "pending_examples": ex_pend, "unreadable_examples": unreadable}
 
 
+def exclude_incurable_bad(rows: list, absent_by_sym: dict) -> list:
+    """把「**源侧缺（不可愈）**」的行从无效行里扣掉（**纯函数**，DEF-20261120-02）。
+
+    老板 2026-12-02 08:25 批：「批准把 500 行 `source_absent` 登记为不可愈（不补数、不填充）」。
+    口径（写死，别放宽）：
+      · **只扣 `source_absent`**（源侧物理不存在）；`pending` / `undownloaded` / `unknown`
+        是**可愈**的，照旧计入无效行 —— 它们不在 `absent_by_sym` 里，本函数自然碰不到；
+      · 三个阈值（1% / 90% / 30 行）一个字不动 —— 这里只改"喂给阈值的分子"；
+      · 扣掉 ≠ 看不见：调用方必须把 `source_absent` 的原始行数写进 detail。
+    `rows = [(sym, n, bad)]`、`absent_by_sym = {sym: n_absent}` ⇒ 返回新 `[(sym, n, bad_eff)]`。
+    """
+    return [(s, n, max(0, int(b) - int(absent_by_sym.get(str(s), 0))))
+            for s, n, b in rows]
+
+
+def _selftest_c10_incurable_cases() -> list:
+    """C10 不可愈扣除（DEF-20261120-02，老板 2026-12-02 批）的自证 —— 三条都能变红。"""
+    cases = []
+    # ① 逐符号有效率 80% 本该 FAIL；这 200 行全是"源侧缺"⇒ 扣除后 PASS
+    _rows = [("A", 1000, 200)]
+    _abs = {"A": 200}
+    _eff = exclude_incurable_bad(_rows, _abs)
+    cases.append(("C10-不可愈① 200/1000 全为源侧缺 ⇒ 扣除后逐符号 100% ⇒ PASS（扣除真在工作）",
+                  (mark_usable_stats(_eff)["status"], _eff[0][2]),
+                  ("PASS", 0)))
+    # ② 负例：把同一批行**重新计入**（= 退回旧口径）⇒ 必须回到 FAIL
+    cases.append(("C10-不可愈② **负例**：同一批行不扣（退回旧口径）⇒ FAIL（扣错/没扣立刻红）",
+                  mark_usable_stats(_rows)["status"], "FAIL"))
+    # ③ 只扣源侧缺：同样的 200 行若不可愈为 0（= 全是可愈的 pending/undownloaded）⇒ 仍 FAIL
+    cases.append(("C10-不可愈③ 可愈行**不被豁免**（absent_by_sym 为空 ⇒ 仍然 FAIL，不许一起放过）",
+                  mark_usable_stats(exclude_incurable_bad(_rows, {}))["status"], "FAIL"))
+    return cases
+
+
 def _selftest_c10_attrib_cases() -> list:
     """C10 归因列（2026-11-10，数据侧三件套 ①）的自证：**每条分支都要能变红**。
 
@@ -3618,24 +3974,61 @@ def c10_funding_mark_price(con, rep: Report) -> None:
                      "pending_examples": attr["pending_examples"]}
     elif attr:
         _attr_txt = f"｜归因失败（{attr['error']}）—— 判据不受影响，仅缺归因"
+    # 🔴 DEF-20261120-02（老板 2026-12-02 08:25 批）：**源侧缺（不可愈）不计入无效行**。
+    #    判定在 `mark_usable_stats` 里定型、而归因是**汇总不是逐符号** ⇒ 必须先按符号重算一次
+    #    不可愈行数，再用 `exclude_incurable_bad` 扣掉后**重新判一次**；阈值一个字不动。
+    #    只扣 `source_absent`：pending/undownloaded/unknown 不在 `_absent_by_sym` 里 ⇒ 照旧计入。
+    got_eff = got
+    _absent_by_sym: dict = {}
+    if attr and "error" not in attr and int(attr.get("source_absent") or 0) > 0:
+        try:
+            _by_sym: dict = {}
+            for _sym, _ft in bad_rows:
+                _by_sym.setdefault(str(_sym), []).append((_sym, _ft))
+            for _sym, _rs in _by_sym.items():
+                _a = mark_price_attribution(
+                    [tuple(x) for x in _rs],
+                    lambda s, m: _mark_price_archive_hours(s, m, cache=_cache),
+                    listed=_listed)
+                if int(_a.get("source_absent") or 0) > 0:
+                    _absent_by_sym[_sym] = int(_a["source_absent"])
+            if _absent_by_sym:
+                got_eff = mark_usable_stats(exclude_incurable_bad(rows, _absent_by_sym))
+                _attr_txt += (f"｜🔴 口径（老板 2026-12-02 08:25 批）：**源侧缺 "
+                              f"{sum(_absent_by_sym.values()):,} 行按不可愈处理、不计入无效行**"
+                              f"（上面仍可见）；pending/undownloaded/unknown 照旧计入 ⇒ "
+                              f"判读用 {sum(r[2] for r in exclude_incurable_bad(rows, _absent_by_sym)):,} 行"
+                              f"（原 {got['bad']:,}）")
+        except Exception as e:                                    # noqa: BLE001
+            _absent_by_sym = {}
+            _attr_txt += (f"｜⚠ 逐符号不可愈扣除失败（{type(e).__name__}: {str(e)[:80]}）"
+                          f"⇒ 按原口径判（不放宽）")
     fix = ("修：① **未下载**那部分先跑 `%PY% scripts\\v2\\落地\\加密归档源.py "
            "--datasets mark_price --start <月> --end <月>` 把 markPriceKlines 月档下到原始层；"
            "② **待补**那部分同一条命令就会只补无效行；"
            "③ **源侧缺**那部分补不出来（归档起点之前或源侧确无该整点）")
-    if got["status"] == "PASS":
-        rep.add("C10", "资金费标记价可用率", "PASS",
-                f"可回测窗内 {got['rows']:,} 行资金费**引擎全部可用**"
-                f"（mark_price 无效 0 行；判红线 {got['max_bad_ratio']:.0%}）")
+    if got_eff["status"] == "PASS":
+        # 🔴 两条措辞**必须分开**（自检 `C10 全可用 ⇒ PASS 且给出可判读的行数` 钉的是前者）：
+        #    · 无不可愈扣除 ⇒ "引擎**全部**可用 / 无效 0 行"（真·零无效）
+        #    · 有扣除      ⇒ 只能说"引擎可用"，且必须点明扣了多少（否则把"扣出来的 PASS"说成"全都好"）
+        _ptxt = (f"可回测窗内 {got['rows']:,} 行资金费**引擎可用**（mark_price 无效 "
+                 f"{got['bad']:,} 行**全部为源侧缺（不可愈）**、已按老板 2026-12-02 批扣除"
+                 f"；判红线 {got['max_bad_ratio']:.0%} 未动）"
+                 if _absent_by_sym else
+                 f"可回测窗内 {got['rows']:,} 行资金费**引擎全部可用**（mark_price 无效 0 行；"
+                 f"判红线 {got['max_bad_ratio']:.0%} 未动）")
+        rep.add("C10", "资金费标记价可用率", "PASS", _ptxt + _attr_txt,
+                extra=_attr_col or None)
         return
     detail = (f"可回测窗内 {got['rows']:,} 行里 **{got['bad']:,} 行 mark_price 无效**"
               f"（{got['ratio']:.1%}；这些行**喂不进引擎**——引擎整表 fail-closed 会因此拒跑整轮，"
               f"上游导出时须先按 B3 `is_valid` 筛掉）；"
               f"判红线 = 全库 {got['max_bad_ratio']:.0%} / 逐符号有效率 "
               f"{got['sym_min_cover']:.0%}（行数 >= {got['sym_min_rows']}）")
-    if got["worst"]:
-        ex = ", ".join(f"{s}({n - b}/{n}={c:.0%})" for s, n, b, c in got["worst"][:4])
+    if got_eff["worst"]:
+        ex = ", ".join(f"{s}({n - b}/{n}={c:.0%})" for s, n, b, c in got_eff["worst"][:4])
         detail += f"；不达标符号 {len(got['worst'])} 只，例：{ex}"
-    rep.add("C10", "资金费标记价可用率", got["status"], detail + _attr_txt + "；" + fix,
+    rep.add("C10", "资金费标记价可用率", got_eff["status"], detail + _attr_txt + "；" + fix,
             extra=_attr_col or None)
 
 
@@ -3837,6 +4230,20 @@ def raw_lake_gaps(raw_latest: dict, lake_last: dict, *, tol_days: int = C12_TOL_
     #    拿它去判"漏入库"是判据自身的假阳（实测 2026-10-30 白天报 55 只落后，全是这一条）。
     #    ⚠️ 不是放宽：真欠账（原始层 10-28 / 库 10-25，差 3 天）照旧判红。
     _today_utc = _dt.now(_tz.utc).date()
+    # 🔴 DEF-20261201-02（2026-12-01，**变严**）：容差只许覆盖「该档**最新一天**还没入库」。
+    #    旧口径 `(rd - ll).days <= tol_days` 对**任何**落后 1 天都放过 ⇒ 出现"中间整天缺、
+    #    后面那几天又补上了"也被容差吃掉（单里的病灶）。现在先算每档的 raw 最新日，
+    #    `rd < 该档 raw_max`（= 后面已有更新的原始层意味着这天本该入过）且仍有落后 ⇒ 不看容差。
+    _freq_raw_max: dict = {}
+    for (_s0, _f0), _d0 in raw_latest.items():
+        try:
+            _rd0 = _dt.strptime(str(_d0)[:10].replace("-", ""), "%Y%m%d").date()
+        except ValueError:
+            continue
+        if _rd0 >= _today_utc:
+            continue
+        if _f0 not in _freq_raw_max or _rd0 > _freq_raw_max[_f0]:
+            _freq_raw_max[_f0] = _rd0
     per: dict = {}
     for (sym, freq), day in raw_latest.items():
         ll = lake_last.get((sym, freq))
@@ -3850,8 +4257,11 @@ def raw_lake_gaps(raw_latest: dict, lake_last: dict, *, tol_days: int = C12_TOL_
             continue
         if rd >= _today_utc:
             continue                       # 还没到入库时点（23:00 cryptonight）⇒ 不判
-        if ll is not None and (rd - ll).days <= tol_days:
-            continue                       # 库里已在容差内 ⇒ 不算漏
+        # 🔴 DEF-20261201-02（acceptance 负例）：**整天缺日一律判**，不吃日级容差。
+        #    豁免只剩一条 = `rd >= 今天(UTC)`（上面已 continue，入库窗口没到）。
+        #    旧口径 `(rd - ll).days <= tol_days` 会把"raw 有 D、库里 D 整天 0 行"当成容差内放过。
+        if ll is not None and ll >= rd:
+            continue                       # 库已追平该标的的原始层最新日
         st = per.setdefault(freq, {"pairs": 0, "behind": [], "worst": 0})
         st["pairs"] += 1
         dd = (rd - ll).days if ll is not None else 9999
@@ -5203,6 +5613,118 @@ def _c15_side(v) -> str:
     return "无行" if v is None else f"{int(v):,}"
 
 
+C15_INFLIGHT_S = 600.0
+
+
+def _fact_meta_generated() -> dict:
+    """扫事实层 `_meta.json` → {(dataset, freq, day): `generated_at` 原字符串}（C15 报因用）。
+
+    只读元数据、不读 parquet；与 `_fact_meta_rows()` 同一条路径口径（同一份 `_meta.json`）。
+    """
+    out = {}
+    for mp in FACT_CRYPTO.rglob("*_meta.json"):
+        try:
+            j = json.loads(mp.read_text(encoding="utf-8"))
+            g = j.get("generated_at")
+        except Exception:                                     # noqa: BLE001
+            continue
+        if not g:
+            continue
+        day = mp.name[:10]
+        parts = mp.relative_to(FACT_CRYPTO).parts[:-2]
+        ds = parts[0]
+        freq = parts[1] if len(parts) > 1 and ds == "kline" else ""
+        out[(ds, freq, day)] = str(g)
+    return out
+
+
+def _c15_gen_ts(v):
+    """`generated_at` → naive datetime；解析不出 ⇒ None（**不许因此改变判定**）。"""
+    if not v:
+        return None
+    s = str(v).strip().replace("Z", "+00:00")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(s).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def c15_bad_rows(bad_led: list, bad_cnt: list, gen: dict, *, now=None) -> tuple[list, int]:
+    """把两路分叉拼成 `--json.extra.bad` 的**全量**清单 + "回填进行中"计数（DEF-20261110-05）。
+
+    🔴 **只加可读性/可审计性，判定一个字不动**：本函数既不删行、也不改状态；
+       调用方仍按 `bad_led or bad_cnt` 判 FAIL（`C15_INFLIGHT_S` 只影响判词，不影响结论）。
+
+    行字段：`dataset/freq/day/bucket(ledger|business)/fact_rows/ledger_rows/lake_rows/
+    meta_generated_at/inflight`；`inflight` = 该单元事实层 `generated_at` 距 `now` ≤ 600s
+    （= 写方 ② 步刚写、③ 步未完成的典型窗口）。
+    """
+    now = now or datetime.now()
+    rows: list = []
+    inflight = 0
+    for bucket, items, other_key in (("ledger", bad_led, "ledger_rows"),
+                                     ("business", bad_cnt, "lake_rows")):
+        for k, fact, other in (items or []):
+            g = gen.get(tuple(k)) if gen else None
+            ts = _c15_gen_ts(g)
+            _lag = (now - ts).total_seconds() if ts is not None else None
+            _if = _lag is not None and 0 <= _lag <= C15_INFLIGHT_S
+            if _if:
+                inflight += 1
+            row = {"dataset": k[0], "freq": k[1] or "", "day": k[2], "bucket": bucket,
+                   "fact_rows": int(fact), "meta_generated_at": g,
+                   "inflight": bool(_if)}
+            if bucket == "ledger":
+                row["ledger_rows"] = None if other is None else int(other)
+                row["lake_rows"] = None
+            else:
+                row["ledger_rows"] = None
+                row["lake_rows"] = None if other is None else int(other)
+            rows.append(row)
+    return rows, inflight
+
+
+def c15_bad_text(rows: list, inflight: int, *, limit: int = 20) -> str:
+    """人读判词：**全量条数 + 逐单元最多 20 条**（超限明示余量）+ 进行中处置。
+
+    与 `c15_bad_rows()` 共用同一份 rows ⇒ 判词与 `--json.extra.bad` 不可能对不上。
+    """
+    if not rows:
+        return ""
+    def _side(r):
+        if r["bucket"] == "ledger":
+            return f"账本 {_c15_side(r['ledger_rows'])}"
+        return f"业务层真 count(*) {_c15_side(r['lake_rows'])}"
+    segs = []
+    for r in rows[:limit]:
+        segs.append(f"{r['dataset']}/{r['freq'] or '-'}/{r['day']}: 事实层 {r['fact_rows']:,} vs "
+                    f"{_side(r)}" + (f"（meta {r['meta_generated_at']}）"
+                                     if r["meta_generated_at"] else ""))
+    more = f"；…另 {len(rows) - limit} 个单元见 --json.extra.bad" if len(rows) > limit else ""
+    txt = f"全量 {len(rows):,} 个分叉单元（逐条见 --json.extra.bad）：" + "；".join(segs) + more
+    if inflight:
+        txt += (f"；⚠️ **回填/重建进行中**（{inflight} 个单元的事实层 `_meta.generated_at` "
+                f"落在最近 {int(C15_INFLIGHT_S)}s 内 = 写方第③步未完成，事实层已写、账本/业务层未写）"
+                f" —— **等写方完成后再跑，勿手工抢写同一个 catalog**")
+    return txt
+
+
+def c15_fail_payload(bad_led: list, bad_cnt: list, gen: dict | None = None, *,
+                     now=None) -> tuple[str, dict]:
+    """FAIL 分支的**判词 + `--json.extra`**（同一份 rows 派生 ⇒ 两边不可能对不上）。
+
+    判定仍由调用方按 `bad_led or bad_cnt` 决定（本函数不看、也不改状态）。
+    """
+    rows, inflight = c15_bad_rows(bad_led, bad_cnt, gen or {}, now=now)
+    return c15_bad_text(rows, inflight), {"bad": rows, "bad_total": len(rows),
+                                          "inflight": inflight}
+
+
 def _selftest_c15_cases() -> list:
     """C15 归因（2026-11-03，metrics_5m 10-25 账实分叉）的**离线**回归 —— 九例。
 
@@ -5406,6 +5928,44 @@ def _selftest_c15_cases() -> list:
                   "（原 `f\"{l:,}\"` 会 TypeError 把整项判成 FAIL）",
                   _s17a == "无行" and _s17b == "0" and _s17c == "12,345",
                   f"{_s17a!r}/{_s17b!r}/{_s17c!r}"))
+    # ⑱ 2026-11-30（DEF-20261110-05）：并发②→③窗口的**可读/可审计**回归。
+    #    判定仍 FAIL（本单不许放宽）；变的是 extra.bad 全量 + 判词指向真因。
+    _now18 = datetime(2026, 11, 30, 14, 0, 0)
+    _gen18 = {("kline", "1d", "2024-05-01"): "2026-11-30 13:59:30",
+              ("kline", "1d", "2024-05-02"): "2026-10-31 13:00:00"}
+    _rows18, _if18 = c15_bad_rows([(("kline", "1d", "2024-05-01"), 266, 194)],
+                                  [(("kline", "1d", "2024-05-02"), 100, 120)],
+                                  _gen18, now=_now18)
+    _txt18 = c15_bad_text(_rows18, _if18)
+    _txt18p, _ex18 = c15_fail_payload([(("kline", "1d", "2024-05-01"), 266, 194)],
+                                      [], _gen18, now=_now18)
+    cases.append(("C15⑱a 夹具（内存 dict）：事实层 266 / 账本 194 / generated_at=now ⇒ "
+                  "仍**全量**列出（2 条不裁）、判词含「回填/重建进行中」、"
+                  "`--json.extra.bad` 逐条可读且含 meta_generated_at（判定侧不放宽）",
+                  len(_rows18) == 2 and _if18 == 1 and "进行中" in _txt18
+                  and "266" in _txt18 and "194" in _txt18
+                  and all(k in _rows18[0] for k in ("dataset", "freq", "day", "fact_rows",
+                                                    "ledger_rows", "meta_generated_at"))
+                  and _ex18["bad_total"] == 1 and len(_ex18["bad"]) == 1
+                  and _ex18["bad"][0]["meta_generated_at"] == "2026-11-30 13:59:30"
+                  and _ex18["bad"][0]["ledger_rows"] == 194 and "进行中" in _txt18p
+                  and "status" not in _ex18,
+                  f"rows={len(_rows18)} inflight={_if18} extra={_ex18['bad'][0]}"))
+    _gen18b = {("kline", "1d", "2024-05-01"): "2026-10-31 13:00:00"}
+    _rows18b, _if18b = c15_bad_rows([(("kline", "1d", "2024-05-01"), 266, 194)],
+                                    [], _gen18b, now=_now18)
+    _txt18b = c15_bad_text(_rows18b, _if18b)
+    cases.append(("C15⑱b 负例：generated_at 改 30 天前 ⇒ **不含**「进行中」（防把常红洗成噪声），"
+                  "但仍判红（rows 仍 1 条、状态由调用方按 bad 非空决定）",
+                  len(_rows18b) == 1 and _if18b == 0 and "进行中" not in _txt18b,
+                  f"rows={len(_rows18b)} inflight={_if18b}"))
+    _bl18 = [(("funding", "", f"2026-10-{i:02d}"), 10 + i, 11 + i) for i in range(1, 18)]
+    _rows18c, _if18c = c15_bad_rows(_bl18, [], {}, now=_now18)
+    _txt18c = c15_bad_text(_rows18c, _if18c)
+    cases.append(("C15⑱c 全量 ≠ 4 例：17 个账本分叉单元 ⇒ extra.bad 17 条、判词明写「全量 17」，"
+                  "人读档最多 20 条（超限明示余量）",
+                  len(_rows18c) == 17 and "全量 17" in _txt18c and "另" not in _txt18c,
+                  f"rows={len(_rows18c)} txt={_txt18c[:60]}…"))
     return cases
 
 
@@ -5447,6 +6007,10 @@ def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
         _nbase = len({*(k for k, *_ in base_led), *(k for k, *_ in base_cnt)})
         _n5 = sum(1 for k in meta if k[0] in C15_LIGHT_DATASETS)
         if bad_led or bad_cnt:
+            # ★ 2026-11-30（DEF-20261110-05）：全量清单 + 「回填进行中」判词。
+            #   **判定口径一个字不动**（仍 FAIL）；只让 --json 能逐条审计、判词指向真因
+            #   （事实层已写 / 账本+业务层未写的 ②→③ 窗口，别照旧建议去抢写）。
+            _bad_txt, _bad_extra = c15_fail_payload(bad_led, bad_cnt, _fact_meta_generated())
             seg = []
             if bad_led:
                 ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 账本 {l}"
@@ -5475,8 +6039,9 @@ def c15_fact_vs_lake(con, rep: Report, full: bool) -> None:
                 seg.append(f"**{len(bad_cnt):,} 个单元库实分叉**（{len(C15_LIGHT_DATASETS)} 张无档位表"
                            f"业务层真 count(*) ≠ 事实层 _meta.rows；按 {len(_per_ds)} 个数据集点名）："
                            + "；".join(_parts_bad))
+            seg.append(_bad_txt)
             rep.add("C15", "事实层↔业务层逐日对账（**轻档**：账本 + 真 count(*)）", "FAIL",
-                    "；".join(seg) + _sp + _symsp)
+                    "；".join(seg) + _sp + _symsp, extra=_bad_extra)
         elif lossy:
             ex = "; ".join(f"{k[0]}/{k[1] or '-'}/{k[2]}: 事实层 {m:,} vs 账本 {_c15_side(l)}（{w}）"
                            for k, m, l, w in lossy[:3])
@@ -7099,10 +7664,11 @@ def _selftest_c12_cases() -> list:
                   set(_bad) == {"1m", "5m", "15m", "30m", "1h", "4h", "8h"},
                   f"判落后={sorted(_bad)}"))
 
-    # ② 只差 1 天（容差内）⇒ 不许报落后（假红检测）
+    # ②（**2026-12-01 改口径**，DEF-20261201-02）：raw 到 D、库停在 D−1 且 D<今天 ⇒ **判落后**
+    #    （这正是单里的病灶：整日 D 在库里 0 行，旧口径用日级容差把它放过）。
     per2 = raw_lake_gaps({("A", "1h"): "2026-10-26"}, {("A", "1h"): _dt.date(2026, 10, 25)})
-    cases.append(("C12② 「原始层到 D、库停在 D−1」在容差内 ⇒ 不报落后（假红检测）",
-                  len(per2.get("1h", {}).get("behind", [])) == 0, str(per2.get("1h"))))
+    cases.append(("C12②（新口径）raw 到 D、库停在 D−1 且 D<今天 ⇒ **判落后**（整天缺不许被容差吃掉）",
+                  len(per2.get("1h", {}).get("behind", [])) == 1, str(per2.get("1h"))))
 
     # ③ 库里一根都没有 ⇒ 记 "无"（最严重档必须点名）
     per3 = raw_lake_gaps({("B", "4h"): "2026-10-26"}, {})
@@ -7112,7 +7678,8 @@ def _selftest_c12_cases() -> list:
 
     # ④ 占比口径：100 只里只有 1 只落后 ⇒ 不判（零星噪声），但 `pairs` 必须是 100（不是 1）
     raw4 = {(f"S{i:03d}", "1h"): "2026-10-26" for i in range(100)}
-    lake4 = {(f"S{i:03d}", "1h"): _dt.date(2026, 10, 25) for i in range(100)}
+    # 其余 99 只**追平**（2026-12-01 改口径后，差 1 天也算整天缺 ⇒ 不能让它们当噪声）
+    lake4 = {(f"S{i:03d}", "1h"): _dt.date(2026, 10, 26) for i in range(100)}
     lake4[("S000", "1h")] = _dt.date(2026, 10, 20)
     per4 = raw_lake_gaps(raw4, lake4)
     cases.append(("C12④ 100 只里只 1 只落后 ⇒ 不算判红档；且 `pairs`=100（分母是全量，不是只数落后的）",
@@ -7123,6 +7690,23 @@ def _selftest_c12_cases() -> list:
     cases.append(("C12⑤ 阈值没被放宽（容差 ≤1 天 / 逐档占比线 ≤2%）",
                   C12_TOL_DAYS <= 1 and C12_MAX_FRAC <= 0.02,
                   f"tol={C12_TOL_DAYS}d max_frac={C12_MAX_FRAC:.0%}"))
+
+    # 🔴 2026-12-01（DEF-20261201-02，变严）：容差只覆盖「该档最新一天还没入库」。
+    #    ⑧ 中间整天缺（该档已有更新的原始层）⇒ 不看容差，必须判；⑨ 只有最新一天 ⇒ 仍放过（防假红）。
+    _raw8 = {("A", "1h"): "2026-10-26", ("B", "1h"): "2026-10-25", ("C", "1h"): "2026-10-26"}
+    _lake8 = {("A", "1h"): _dt.date(2026, 10, 25),      # 最新一天未入库 ⇒ 容差内，放过
+              ("B", "1h"): _dt.date(2026, 10, 24),      # 中间整天缺（它的 raw 只到 10-25，差 1 天）⇒ 判
+              ("C", "1h"): _dt.date(2026, 10, 26)}      # 齐
+    _per8 = raw_lake_gaps(_raw8, _lake8)
+    _h8 = [x[0] for x in (_per8.get("1h", {}).get("behind") or [])]
+    cases.append(("C12⑧ raw 有整天 D、库里该日 0 行（A 与 B 各缺一天）⇒ **两只都判落后**；"
+                  "追平的 C 不判（acceptance 负例的现场形态）",
+                  _h8 == ["A", "B"], f"behind={_h8}"))
+    _per9 = raw_lake_gaps({("A", "1h"): "2026-10-26"},
+                          {("A", "1h"): _dt.date(2026, 10, 25)})
+    cases.append(("C12⑨ raw 到 D、库停在 D−1（单只、D<今天）⇒ 判落后；"
+                  "而「D==今天」那一档由 ⑥ 证明仍豁免（入库窗口没到）",
+                  len(_per9.get("1h", {}).get("behind") or []) == 1, str(_per9.get("1h"))))
 
     # 🔴 2026-11-01（DEF-20261030-04）：**UTC 当日的原始层不参与判据**。
     #    现场：c1 每小时落原始层、入库只在 23:00 ⇒ 白天库里必然没有今天；
@@ -7751,7 +8335,8 @@ def _selftest_c16_cases() -> list:
              ("long_short", "ts"), ("taker_ratio", "ts"))
     N_SYM, N_DAYS = 500, 7
 
-    def _mk_c16(*, drop=None, stat_drop=None, today_syms=0, empty_meta=False):
+    def _mk_c16(*, drop=None, stat_drop=None, today_syms=0, empty_meta=False,
+                m5_drop=None):
         """造一份"近 N 天 × 8 档 + 4 统计族"的内存库；`drop=(freq, 距今天数, 比例)` 删行。"""
         c = _dd16.connect()
         c.execute("CREATE TABLE symbol_meta (symbol VARCHAR, onboard_date TIMESTAMP)")
@@ -7778,6 +8363,10 @@ def _selftest_c16_cases() -> list:
         # `metrics_5m` 铺满（整天缺的用例在后面按天删）
         c.execute(f"INSERT INTO metrics_5m SELECT s.sym, '5m', CAST(d.d AS TIMESTAMP) "
                   f"FROM (VALUES {st}) s(sym), (VALUES {ds}) d(d)")
+        if m5_drop is not None:
+            # DEF-20261120-12 回归：整张 metrics_5m 某日缺整天（不是少几行 —— 是 0 只）
+            _d5 = today - _d16.timedelta(days=m5_drop)
+            c.execute("DELETE FROM metrics_5m WHERE CAST(ts AS DATE)=CAST(? AS DATE)", [_d5])
         for _freq, _back, _frac in ([drop] if drop else []):
             _d = today - _d16.timedelta(days=_back)
             _n = int(round(N_SYM * _frac))
@@ -7995,6 +8584,34 @@ def _selftest_c16_cases() -> list:
                   "无 status 列" in ok11["detail"] and ok11["status"] in ("PASS", "WARN",
                                                                          "FAIL"),
                   f"{ok11['status']}｜{ok11['detail'][:130]}"))
+    c.close()
+    # ⑫ DEF-20261120-12（2026-11-30 补的能变红回归）：spec 里**必须**含 metrics_5m。
+    #    ① 某日整天 0 只且 >3 天 ⇒ 真缺 FAIL 并点名；
+    #    ② ≤3 天 ⇒ 按 DEF-20261120-09 记 WARN「待补」并点名（不是跳过）；
+    #    ③ 反向控制：把 metrics_5m 从 spec 拿掉 = 同一夹具变 PASS ⇒ 证明红确实来自它。
+    _spec_no_m5 = tuple(x for x in C16_SPEC if x[0] != "metrics_5m")
+    c, today = _mk_c16(m5_drop=5)
+    bad12 = _run16(c, grace_until="2026-01-01")
+    cases.append(("C16⑫a 🔴 `metrics_5m` 某日**整张表 0 只**（>3 天）⇒ C16 必须 FAIL 并点名 "
+                  "metrics_5m（11-19 源侧 404 那天的形态；从 spec 里漏掉它 ⇒ 本条红）",
+                  bad12["status"] == "FAIL" and "metrics_5m" in bad12["detail"]
+                  and "0 只" in bad12["detail"],
+                  f"{bad12['status']}｜{bad12['detail'][:160]}"))
+    c.close()
+    c, today = _mk_c16(m5_drop=2)
+    warn12 = _run16(c, grace_until="2026-01-01")
+    cases.append(("C16⑫b `metrics_5m` 某日整天 0 只但距今 ≤3 天 ⇒ 按 DEF-20261120-09 记 "
+                  "**WARN「待补」并点名**（不许静默跳过/当 PASS）",
+                  warn12["status"] == "WARN" and "metrics_5m" in warn12["detail"]
+                  and "待补" in warn12["detail"],
+                  f"{warn12['status']}｜{warn12['detail'][:160]}"))
+    c.close()
+    c, today = _mk_c16(m5_drop=5)
+    ok12 = _run16(c, grace_until="2026-01-01", spec=_spec_no_m5)
+    cases.append(("C16⑫c 反向控制：同一夹具把 `metrics_5m` 从 spec 拿掉 ⇒ 立刻 PASS"
+                  "（证明 ⑫a 的红是它带来的，不是别的缺口）",
+                  ok12["status"] == "PASS",
+                  f"{ok12['status']}｜{ok12['detail'][:140]}"))
     c.close()
     return cases
 
@@ -8433,6 +9050,68 @@ def _selftest_c20b_cases() -> list:
     return cases
 
 
+def _selftest_c23_cases() -> list:
+    """C23 自证（内存 duckdb，不连生产库）：legacy 段 WARN / 其它空档 FAIL / 无缺 PASS。
+
+    负例即 DEF-20261127-01 验收 ④：合成一张「2025 年缺 long_short」的库 ⇒ 必须报出该空档
+    （不是 PASS）；而**恰好**声明的 2024-03~2026-08 段 ⇒ WARN（带原因，不是静默 PASS）。
+    """
+    cases = []
+    import duckdb as _dd23                                          # noqa: PLC0415
+
+    def _mk(tables):
+        c = _dd23.connect()
+        for t, months in tables.items():
+            c.execute(f"CREATE TABLE {t}(symbol VARCHAR, period VARCHAR, ts TIMESTAMP)")
+            vals = ",".join("('X','5m',TIMESTAMP '%s-01 00:00:00')" % m for m in months)
+            if vals:
+                c.execute(f"INSERT INTO {t} VALUES " + vals)
+        return c
+
+    # ① 纯函数：恰好 legacy 段 ⇒ WARN（带原因）
+    months_leg = [m for m in _month_range("2021-12", "2026-11")
+                  if not ("2024-03" <= m <= "2026-08")]
+    st, det = month_gap_verdict(months_leg, "2021-12", "2026-11", ("2024-03", "2026-08"))
+    cases.append(("C23 纯函数：缺月恰好等于已声明 legacy 段 ⇒ WARN（带原因，不是 PASS）",
+                  st == "WARN" and "legacy-partial" in det, f"{st}｜{det[:100]}"))
+    # ② 纯函数：2025 年缺 1 个月（不在声明段）⇒ FAIL 且点名
+    months_gap = [m for m in _month_range("2024-01", "2026-01") if m != "2025-06"]
+    st2, det2 = month_gap_verdict(months_gap, "2024-01", "2026-01", ("2024-03", "2026-08"))
+    cases.append(("C23 纯函数：2025 年缺 1 个月（不在声明段）⇒ FAIL 且点名 2025-06",
+                  st2 == "FAIL" and "2025-06" in det2, f"{st2}｜{det2[:100]}"))
+    # ③ 纯函数：无缺月 ⇒ PASS
+    months_ok = _month_range("2024-01", "2026-01")
+    st3, det3 = month_gap_verdict(months_ok, "2024-01", "2026-01", ("2024-03", "2026-08"))
+    cases.append(("C23 纯函数：月度连续 ⇒ PASS", st3 == "PASS", f"{st3}｜{det3[:80]}"))
+
+    # ④ 内存库：合成「2025 年缺 long_short」⇒ C23 必须 FAIL（验收 ④ 的负例）
+    gap_months = [m for m in _month_range("2024-01", "2026-01") if m != "2025-06"]
+    c = _mk({"long_short": gap_months, "taker_ratio": _month_range("2024-01", "2026-01")})
+    rep = Report()
+    try:
+        c23_legacy_gap(c, rep)
+    finally:
+        c.close()
+    row = rep.checks[-1]
+    cases.append(("C23 库上负例：合成 2025 年缺 long_short ⇒ FAIL 且点名该空档（不是 PASS）",
+                  row["status"] == "FAIL" and "2025-06" in row["detail"],
+                  f"{row['status']}｜{row['detail'][:120]}"))
+    # ⑤ 内存库：两表都恰好是 legacy 段 ⇒ WARN（不静默 PASS、也不误判红）
+    leg_months = ([m for m in _month_range("2024-01", "2024-02")]
+                  + [m for m in _month_range("2026-09", "2026-10")])
+    c = _mk({"long_short": leg_months, "taker_ratio": leg_months})
+    rep2 = Report()
+    try:
+        c23_legacy_gap(c, rep2)
+    finally:
+        c.close()
+    row2 = rep2.checks[-1]
+    cases.append(("C23 库上正例：两表恰好是已声明 legacy 段 ⇒ WARN（带原因）",
+                  row2["status"] == "WARN" and "legacy-partial" in row2["detail"],
+                  f"{row2['status']}｜{row2['detail'][:120]}"))
+    return cases
+
+
 def _selftest_c21_cases() -> list:
     """C21 自证（内存 duckdb，**不连生产库**）：PASS / 负例 FAIL（partial 与 fail）/ 空表 SKIP。
 
@@ -8501,6 +9180,62 @@ def _selftest_c21_cases() -> list:
     _c.close()
     cases.append(("C21④ 无 unit 行 ⇒ SKIP（不当通过）",
                   _r.checks[0]["status"] == "SKIP", _r.checks[0]["detail"]))
+    return cases
+
+
+def _selftest_c22_cases() -> list:
+    """C22 的 C′ 语义可见化自证（纯函数，不连库）：声明↔行级 source 不一致必须红。
+
+    DEF-20261118-09 的 C′ 交付：**只做可见化、不动数值**。可红性靠这五例钉住 ——
+    ③④ 就是 Leader 要的"造假一份源与声明不符 ⇒ 判红"，①② 是真实数据方向的对照。
+    """
+    cases = []
+
+    def _g(rows):
+        return c22_semantics_verdict(rows)
+
+    g = _g([{"day": "2026-11-30", "src_mix": {C22_SEM_SRC_REST: 10}, "declared": C22_SEM_REST}])
+    cases.append(("C22-C′① 全 REST 且声明 rest ⇒ PASS，且**不**出现『不承诺与 REST 等价』",
+                  g["status"] == "PASS" and "不承诺与 REST 等价" not in g["detail"],
+                  g["detail"][:200]))
+    g = _g([{"day": "2026-11-30", "src_mix": {C22_SEM_SRC_VISION: 10}, "declared": C22_SEM_VISION}])
+    cases.append(("C22-C′② 全 Vision 且声明 vision ⇒ WARN，detail 必须明写『不承诺与 REST 等价』",
+                  g["status"] == "WARN" and "不承诺与 REST 等价" in g["detail"],
+                  g["detail"][:200]))
+    g = _g([{"day": "2026-11-30", "src_mix": {C22_SEM_SRC_REST: 10}, "declared": C22_SEM_VISION}])
+    cases.append(("C22-C′③ **负例**：源是 REST 却声明 Vision ⇒ FAIL（声明与事实不符）",
+                  g["status"] == "FAIL", g["detail"][:200]))
+    g = _g([{"day": "2026-11-30", "src_mix": {C22_SEM_SRC_VISION: 10}, "declared": C22_SEM_REST}])
+    cases.append(("C22-C′④ **负例**：Vision 却声明 REST 等价（最危险的那种）⇒ FAIL",
+                  g["status"] == "FAIL", g["detail"][:200]))
+    g = _g([{"day": "2026-11-30",
+             "src_mix": {C22_SEM_SRC_REST: 5, C22_SEM_SRC_VISION: 5}, "declared": None}])
+    cases.append(("C22-C′⑤ 同日混合源且**未声明** ⇒ 只报事实不判红（混合是正常现象，不按天定罪）",
+                  g["status"] in ("WARN", "PASS") and "混合源" in g["detail"],
+                  g["detail"][:200]))
+    # ── C22-(b)：覆盖表 / 拒绝覆盖（DEF-20261118-09 支路 (b)）──────────────────────
+    _t = _date(2026, 12, 1)
+
+    def _r(entries):
+        return c22_refusal_verdict(entries, today=_t)
+
+    g = _r([{"day": "2026-11-30", "frozen": True, "kept": 3, "replaced": 0,
+             "allow_requested": True, "allow_applied": False}])
+    cases.append(("C22-(b)① 冻结日拒绝覆盖 3 行、replaced=0 ⇒ WARN 且点名拒绝行数（拒绝生效可见）",
+                  g["status"] == "WARN" and "拒绝覆盖 3 行" in g["detail"], g["detail"][:200]))
+    g = _r([{"day": "2026-11-30", "frozen": True, "kept": 0, "replaced": 2,
+             "allow_requested": True, "allow_applied": True}])
+    cases.append(("C22-(b)② **负例**：冻结窗内出现 replaced>0（= fail-closed 被绕过 / 旗标又在窗内生效）"
+                  " ⇒ FAIL", g["status"] == "FAIL", g["detail"][:200]))
+    g = _r([])
+    cases.append(("C22-(b)③ 覆盖表空 ⇒ SKIP（没有记录 ≠ 没被覆盖，不当通过）",
+                  g["status"] == "SKIP", g["detail"][:200]))
+    g = _r([{"day": "2026-10-01", "frozen": False, "kept": 0, "replaced": 5,
+             "allow_requested": True, "allow_applied": True},
+            {"day": "2026-11-29", "frozen": True, "kept": 0, "replaced": 0,
+             "allow_requested": False, "allow_applied": False}])
+    cases.append(("C22-(b)④ 窗口外老日子允许覆盖 + 窗内冻结日 replaced=0 ⇒ PASS（不误伤窗外的显式覆盖）",
+                  g["status"] == "PASS", g["detail"][:200]))
     return cases
 
 
@@ -9009,6 +9744,34 @@ def selftest() -> int:
     ]
     # C10 归因列（2026-11-10，数据侧三件套 ①）：源侧缺 / 待补 / 未知 三分支 + 真读原始层 + 起点同值。
     cases += _selftest_c10_attrib_cases()
+    # C10-不可愈（2026-12-02，DEF-20261120-02，老板 08:25 批）：源侧缺不计入无效行，
+    #   可愈的 pending/undownloaded/unknown 照旧计入 ⇒ 三例（①扣生效 ②不扣回 FAIL ③可愈不豁免）。
+    cases += _selftest_c10_incurable_cases()
+
+    # ── 2026-12-02（Cleaner B，实测事故）：`--only` 的**大小写 + 缺项**两件必红 ────────────
+    #    事故形态：`--only C4b` 跑了 C1/C9、**一条 C4b 都没有**，结论却打 `PASS`
+    #    （入参 `.upper()` 归一 vs cid 混合大小写 `C4b`/`C20b`/`C18c`）。
+    def _only_probe() -> tuple:
+        _r = Report(); _r.only = {"C4B"}
+        _hit = {"n": 0}
+
+        def _fn():
+            _hit["n"] += 1
+        _r.step("probe_b", _fn, cid="C4b", cname="probe")     # 混合大小写 ⇒ 必须跑
+        _r.step("probe_other", _fn, cid="C10", cname="probe")  # 未请求 ⇒ 必须被过滤
+        _m = Report(); _m.only = {"C4B", "C99"}
+        _m.add("C4b", "x", "PASS", "")
+        _ok1 = Report(); _ok1.only = {"C4B"}          # 请求的项**确实产出了** ⇒ 缺项集必须为空
+        _ok1.add("C4b", "x", "PASS", "")
+        return _hit["n"], only_missing(_m), only_missing(_ok1)
+    _n_probe, _miss_probe, _miss_empty = _only_probe()
+    cases += [
+        ("--only🔴 大小写不敏感：请求 `C4B` 时 cid=`C4b` 的项**必须真跑**，未请求的必须被过滤",
+         _n_probe == 1, f"实际被调用 {_n_probe} 次（期望 1：只跑 C4b）"),
+        ("--only🔴 请求了却没产出的 ID ⇒ 必须被点名（不许拿空报告冒充通过）",
+         _miss_probe == ["C99"], f"missing={_miss_probe}（期望 ['C99']）"),
+        ("--only 全部产出 ⇒ 缺项集为空（不误报）", _miss_empty == [], f"missing={_miss_empty}"),
+    ]
 
     # ── 2026-10-21（老板批准的三个口径）各配一条能变红的回归 ─────────────────────────
     import json as _json
@@ -9112,6 +9875,12 @@ def selftest() -> int:
     # C21（2026-11-18，DEF-20261110-03）：账本 unit 行 status 只许 ok —— 四例：全 ok 通过 /
     #   partial、fail 各点名 / status=NULL 也算非 ok（fail-closed）/ 无 unit 行 SKIP。
     cases += _selftest_c21_cases()
+    # C22-C′（2026-12-01，DEF-20261118-09）：taker 桶语义**可见化** —— 声明↔行级 source
+    #   不符必须红（③④ 两向负例），真实数据方向 ①② 对照；混合源不按天定罪（⑤）。
+    cases += _selftest_c22_cases()
+    # C23（2026-11-30，DEF-20261127-01）：统计族长表月度空档 —— legacy 段 WARN、其它空档 FAIL；
+    # 内存库合成「2025 年缺 long_short」必须红（不许静默 PASS）。
+    cases += _selftest_c23_cases()
 
     bad = 0
     out("【离线判据自证（C3 缺口分档+收敛 / C7 覆盖+逐标的水位 / C4 资金费结构 / C9 周期契约）】")
@@ -9144,6 +9913,28 @@ def main(argv: list) -> int:
     #    只由门禁的非全量档（`--sec/--dev/--affect`）传；**全量/交付档不传 ⇒ 覆盖不减**。
     #    跳过时判据记 **SKIP**（不是 PASS）—— "没验"必须与"验过"区分开。
     no_uniq = "--no-uniq" in argv
+    # 🆕 2026-11-30（DEF-20261111-05）：`--only C17,c21` 人工只跑若干项；
+    #    `--c17-input <dir>` 给 C17 注入本地台账目录（等价于临时设 `ADATA_STATE_DIR`）。
+    #    两者都**只影响本进程**：门禁/日更不传 ⇒ 生产覆盖与判据口径不变。
+    only_ids: set[str] = set()
+    c17_input = ""
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--only" and i + 1 < len(argv):
+            only_ids = {x.strip().upper() for x in argv[i + 1].split(",") if x.strip()}
+            i += 2
+            continue
+        if argv[i] == "--c17-input" and i + 1 < len(argv):
+            c17_input = argv[i + 1]
+            i += 2
+            continue
+        i += 1
+    if c17_input:
+        if not Path(c17_input).is_dir():
+            print(f"bad_args: `--c17-input` 不是目录：{c17_input}", flush=True)
+            return 2
+        os.environ["ADATA_STATE_DIR"] = str(Path(c17_input).resolve())
+        print(f"（C17 本地台账注入：ADATA_STATE_DIR={os.environ['ADATA_STATE_DIR']}）", flush=True)
     symbols: list = []
     seed = 20261002
     funding_n = 2                     # C8② 资金费对拍抽样只数（--funding-xcheck 覆盖）
@@ -9166,6 +9957,9 @@ def main(argv: list) -> int:
 
     t0 = time.time()
     rep = Report()
+    rep.only = only_ids
+    if only_ids:
+        print(f"（人工只跑 {','.join(sorted(only_ids))} —— 其余项不跑、不计入本轮结论）", flush=True)
     out("加密域质检（ducklake_crypto，UTC 口径）")
     # 🔴 C9 **先于连接**跑（2026-10-17）：它判的是**代码契约**（产线缺省周期集 ↔ 本文判据集），
     # 与库/网络全无关 ⇒ 库挂不上时也必须给结论（否则"库坏了"会把契约盲区一起藏掉）。
@@ -9266,12 +10060,24 @@ def main(argv: list) -> int:
     #   （少检而非报错）。"unit.rows == 明细合计"的作用域由 C6b 判，本项不重复判。
     rep.step("c21_unit_ledger", c21_unit_ledger, con, rep,
              cid="C21", cname="账本 unit 行状态（只许 ok）")
+    # 🔴 C22 接线（2026-12-01，DEF-20261118-09 收口）：判据本体 `c22_taker_guard` 与
+    #   `c22_taker_guard_verdict` 早就写好了，但**从来没被 `rep.step` 注册过** ⇒ 实测
+    #   `--only C22` 一条 C22 都不打（判据存在而看不见 = 它自己 docstring 里警告的
+    #   "假绿通道"）。DEF-20261118-09 的 B 方案（拒绝覆盖 + 覆盖表可验）**全靠这条**才可证
+    #   ⇒ 补上注册，与 C21/C20b/C23 同档跑。
+    rep.step("c22_taker_guard", c22_taker_guard, con, rep,
+             cid="C22", cname="Vision taker 桶语义守卫留痕（不静默覆盖）")
     # C20b（2026-11-19）：**防假绿伴生判据** —— C20 把"该月有归档"的行算可证；若有行
     # `src`/`source` 都没标（历史上 P1 期间 393,908 行 `src IS NULL`），C20 要么把它算成
     # 不可证（安全侧）、要么在覆盖月份里错当可证（假绿通道）。本项直接钉死"每行都必须有标注"，
     # 变严、无豁免；`--relabel-src` 落完后应为 0。
     rep.step("c20b_funding_provenance", c20b_funding_provenance, con, rep,
              cid="C20b", cname="funding 出处标注完整性（src/source 不许为空）")
+    # C23（2026-11-30，DEF-20261127-01）：**统计族长表月度空档** —— C1 只判"表在非空"、
+    #   RECENT_ONLY 只看近端 ⇒ 2024-03~2026-08 整段 30 个月空可以全绿。本项按月度覆盖判：
+    #   已声明的 legacy 段 ⇒ WARN（带原因）；任何其它空档 ⇒ FAIL（合成 2025 年缺口的回归）。
+    rep.step("c23_legacy_gap", c23_legacy_gap, con, rep,
+             cid="C23", cname="统计族长表月度空档（legacy-partial）")
     if online:
         rep.step("c8_online", c8_online, con, rep, symbols, seed, funding_n,
                  cid="C8", cname="抽样对拍")
@@ -9283,6 +10089,11 @@ def main(argv: list) -> int:
 
 def emit(as_json: bool, rep: Report, t0: float) -> int:
     rc = 1 if rep.failed else 0
+    # 🔴 2026-12-02（Cleaner B）：`--only` 请求了却没产出的 ID ⇒ rc=2（bad_args），
+    #    不许用"其余项没跑"的空报告冒充通过（见 `only_missing` 的说明）。
+    _only_missing = only_missing(rep)
+    if _only_missing:
+        rc = 2
     wall_ms = int(round((time.time() - t0) * 1000))
     rss = peak_rss_mb()
     notes = [f"{c['id']} {c['name']}: {c['detail']}"
@@ -9298,6 +10109,9 @@ def emit(as_json: bool, rep: Report, t0: float) -> int:
     # **在结论行显式报出条数**（'没验/已登记'不许静默）"。
     _led = getattr(rep, "c18e_line", "")
     out(f"结论 {rep.verdict}（FAIL {rep.failed} / WARN {rep.warned} / SKIP {_skip}）"
+        + (f"｜⛔ `--only` 未产出：{','.join(_only_missing)}"
+           f"（ID 拼错、或该项需要前置旗标如 --full/--online）**本轮不算通过**（rc=2）"
+           if _only_missing else "")
         + (f"｜{_led}" if _led else "")
         + f" 耗时 {wall_ms / 1000:.1f}s｜峰值 RSS {rss}MB")
     if rep.step_ms:
@@ -9317,6 +10131,7 @@ def emit(as_json: bool, rep: Report, t0: float) -> int:
                           "data": {"verdict": rep.verdict, "checks": rep.checks,
                                    "failed": rep.failed, "warned": rep.warned,
                                    "notes": notes,
+                                   "only_missing": _only_missing,
                                    "wall_ms": wall_ms, "peak_rss_mb": rss,
                                    "step_ms": dict(sorted(rep.step_ms.items(),
                                                           key=lambda kv: -kv[1]))},
@@ -9326,6 +10141,7 @@ def emit(as_json: bool, rep: Report, t0: float) -> int:
 
 if __name__ == "__main__":
     guard_argv(_KNOWN_FLAGS, __doc__,
-               value_flags=("--symbols", "--seed", "--funding-xcheck"),
+               value_flags=("--symbols", "--seed", "--funding-xcheck",
+                           "--only", "--c17-input"),
                command=CMD, allow_positional=False)
     sys.exit(main(sys.argv[1:]))

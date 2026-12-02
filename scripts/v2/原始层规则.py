@@ -351,6 +351,19 @@ RULES: list[dict] = [
         # 归档形态 ⇒ 算齐。⚠️ 实测现有 799 份 daily **全部早于 @INIT**（2025-10~2026-06），
         # 窗口内不存在 daily 形态 ⇒ 这一行是给将来 daily 兜底留的口径，不是当前读数来源。
         "ident_alts": ["{symbol}.markPriceKlines.1h.daily"],
+        # 🔴 2026-12-02（DEF-20261202-04，Cleaner B 实测）：**期望集合必须按字节收窄**。
+        #    `source <> 'binance'` 只是"落库来源标签"，不等于"标记价只能来自归档"——
+        #    实测该谓词在 @INIT~2026-12-02 的 51 个日目录里圈出 **6,451** 个 (日×标的)，
+        #    逐份解 `.funding.gz` 后只有 **178** 个真的没有 REST markPrice（其余 6,273 个
+        #    的标记价就在 REST `.funding` 载荷里，判它们缺 = 假红；12-02 03:30 那轮报的
+        #    3,132 个绝大多数出自这里）。⇒ 期望集合 = `source <> 'binance'`
+        #    **∩「该日 `<SYM>.funding*.gz` 载荷里没有非空 markPrice」**；
+        #    复核入口 = `原始层质检.py::rest_funding_has_mark_price()`（解压后判，不看文件名）。
+        #    ⚠️ 这不是放宽：REST 自带 markPrice 的行，其字节由 `crypto.funding` 那条规则守；
+        #       而**真离不开归档**的行（退市归档标的没有 REST 分片）仍在集合里 ——
+        #       实测收窄后的 178 个**全部属于 5 只 DELISTED_ARCHIVED**（DEF-20261202-05 的
+        #       30 对 11-25~30 也在其中，两张单不会互相洗白）。
+        "exempt_if_rest_mark_price": True,
         "cover_semantics": True,
         # 月档 = gzip 包 ZIP、ZIP 内是 klines CSV（表头 `open_time`，毫秒）⇒ 按时间列取日集合
         "cover_probe": "vision_zip_csv",
