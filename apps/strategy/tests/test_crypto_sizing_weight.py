@@ -16,17 +16,24 @@ r"""加密策略 · **仓位/杠杆口径**（`crypto_trend_daily_v3` 迁到引�
    （不是策略的错：试跑轮只为拿"若成交"的价格/日期事实）。修法 = 试跑轮剥离
    `--maint-tiers`（终跑轮照旧全开）。
 
-本文件钉住三组判据：
+本文件钉住四组判据：
   A. `_strip_flag_pairs`（试跑轮剥离）—— 3 例：正常剥离 / 无命中原样 / 多个旗标；
   B. 策略 SQL 的 weight 口径 —— **Σweight ≤ 1 恒成立**（因此永远不会因 weight 越界拒单）、
      `leverage` 列 = 1、signal ∈ {-1,0,1}、`sizing_mode="frac"` 仍能出旧列（历史可复现）；
-  C. 源码级：pipeline 的试跑调用**必须**走 `_strip_flag_pairs(crypto_extra, {"--maint-tiers"})`。
+  C. 源码级：pipeline 的试跑调用**必须**走
+     `_strip_flag_pairs_with_provenance(crypto_extra, {"--maint-tiers"})`，
+     且**负对照**证明「只剥旗标、不改自述」会被同款规则判矛盾（DEF-20261130-09 的根因）；
+  D. 端到端：`converge=4` + **显式**档位表必须跑通（修前此处 rc=2：
+     `--cost-provenance 说 maint_tiers 是 Flag…但 argv 里没有 --maint-tiers`）。
+     🔴 [D]（端到端跑通/变红）在 	est_trial_flag_strip.py：回退修复 ⇒ 那里抛
+     BadArgs 变红，本文件 [C] 的源码钉子同时变红。
 
 **不连真库**：合成 bars（3 只 × 60 根 1d）在内存 duckdb 里跑。
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -38,10 +45,13 @@ for _s in (sys.stdout, sys.stderr):
 
 APP = Path(r"E:\A-data\apps")
 sys.path.insert(0, str(APP))
+sys.path.insert(0, str(APP.parent / "scripts" / "v2"))   # lakedb（[D] 合成库用）
 
 import duckdb  # noqa: E402
 
 PASS = FAIL = 0
+#: [D] 合成库的唯一标的（价格恒 100，只考口径）
+SYM = "TPUSDT"
 STRAT = APP / "strategy" / "examples" / "crypto" / "_retired" / "crypto_trend_daily_v3.py"
 #: 2026-11-22 策略 review 后 v3 已归档（`_retired/`）：本条回归测的是「weight/frac 口径」，
 #: 样本文件在哪一层不影响判据 —— 仍读归档副本，保证判据钉住的是同一份实现。
@@ -169,16 +179,61 @@ def test_legacy_frac_sql() -> None:
         check("非法 sizing_mode ⇒ ValueError", True)
 
 
+def _prov_of(argv: list[str]) -> dict:
+    """取 argv 里的 `--cost-provenance` JSON（没有 ⇒ 空字典）。"""
+    if "--cost-provenance" not in argv:
+        return {}
+    i = argv.index("--cost-provenance")
+    return json.loads(argv[i + 1])
+
+
+def _prov_conflicts(argv: list[str]) -> list[str]:
+    """本地镜像引擎 `CostProvenance::validate_against` 的两条规则（只取自查得实的两种）。
+
+    * `Flag` / `Config` ⇒ 对应旗标**必须出现**
+    * `EngineDefault` ⇒ 对应旗标**不许出现**
+
+    镜像而不是调引擎：本判据要能在**跑管线之前**就判"这份 argv 会不会被拒"，
+    并且给 [C] 的负对照一个能变红/变绿的独立读数（引擎侧的真校验由
+    `test_crypto_cost_provenance.py` ⑤ 钉住，两边不重复但同源）。
+    """
+    prov = _prov_of(argv)
+    bad: list[str] = []
+    for k, v in prov.items():
+        flag = "--" + k.replace("_", "-")
+        if v in ("Flag", "Config") and flag not in argv:
+            bad.append(k)
+        elif v == "EngineDefault" and flag in argv:
+            bad.append(k)
+    return sorted(bad)
+
+
 def test_pipeline_trial_strip() -> None:
-    print("[C] 管线：试跑轮必须剥离 --maint-tiers（否则 1e9 本金撞档位末档 ⇒ rc=3）")
+    print("[C] 管线：试跑轮剥 --maint-tiers **且 provenance 跟着改**"
+          "（否则显式档位表 + converge>0 必 rc=2）")
     src = PIPELINE.read_text(encoding="utf-8", errors="replace")
-    check("试跑调用用 _strip_flag_pairs(crypto_extra, {\"--maint-tiers\"})",
-          '_strip_flag_pairs(crypto_extra, {"--maint-tiers"})' in src)
+    check("试跑调用走 _strip_flag_pairs_with_provenance(crypto_extra, {\"--maint-tiers\"})",
+          '_strip_flag_pairs_with_provenance(crypto_extra, {"--maint-tiers"})' in src)
     check("剥离结果真的喂给试跑 _run_exe（_trial_crypto_extra 出现在同一段）",
           "_trial_crypto_extra" in src and "entries_buy" in src)
     # 负对照：终跑轮不得剥离（真实档位校验必须留着）
     check("终跑轮仍用 crypto_extra（未剥离）",
           "run_extra + crypto_extra" in src)
+    # 🔴 DEF-20261130-09 根因钉子：**只剥旗标、不改自述** ⇒ 引擎
+    #    `CostProvenance::validate_against` 判「说 Flag 却没旗标」⇒ rc=2。
+    #    这两条是"判据有牙"的证明：修前形态必须被判矛盾，修后形态必须自洽。
+    pre = ["--maint-tiers", "p.json", "--cost-provenance",
+           json.dumps({"maint_tiers": "Flag"})]
+    from strategy.pipeline import _strip_flag_pairs, _strip_flag_pairs_with_provenance
+
+    pre_fixed = _strip_flag_pairs(pre, {"--maint-tiers"})   # 修前的试跑 argv（只剥旗标）
+    check("负对照：修前形态（剥了旗标仍报 Flag）被同款规则判矛盾",
+          _prov_conflicts(pre_fixed) == ["maint_tiers"], _prov_conflicts(pre_fixed))
+    post = _strip_flag_pairs_with_provenance(pre, {"--maint-tiers"})
+    check("修后形态（该项自述降级为 EngineDefault）自洽",
+          _prov_conflicts(post) == [], f"{post} → {_prov_conflicts(post)}")
+    check("降级只动被剥的那一项（其余自述原样保留）",
+          "--maint-tiers" not in post and _prov_of(post)["maint_tiers"] == "EngineDefault")
 
 
 def main() -> int:

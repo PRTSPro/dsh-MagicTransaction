@@ -62,6 +62,7 @@ r"""原始层质检 —— 「lake 有数据 ⇒ 原始层必须有源原样字�
     %PY% scripts\v2\质检\原始层质检.py --only fut.kline        # 窄化（只核一条规则）
     %PY% scripts\v2\质检\原始层质检.py --prune-ledger         # 🔴 **只出计划**（不碰账本）→ `_state\原始层\_prune_plan.json`
     %PY% scripts\v2\质检\原始层质检.py --prune-ledger --prune-rule crypto.funding   # 按规则分批（断点可续）
+    %PY% scripts\v2\质检\原始层质检.py --prune-ledger --prune-rule crypto.kline --prune-day 2025-10-18  # 窄口径：只核这一条（30s 级）
     %PY% scripts\v2\质检\原始层质检.py --prune-ledger --apply                       # 真摘（默认 dry，必须显式加 --apply）
     %PY% scripts\v2\质检\原始层质检.py --full-ledger          # RW-4 全扫账本（默认只扫最近 30 天 + 变更日）
     %PY% scripts\v2\质检\原始层质检.py --ledger-window 0      # RW-4 窗口置 0（排障/负例：只剩变更日）
@@ -83,6 +84,7 @@ RW-4 为什么默认窗口化（2026-11-19，实测不是估计）：账本 acce
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -621,6 +623,43 @@ def raw_metrics_symbols(domain: str, day: str) -> set:
             if n.endswith(".metrics")}
 
 
+#: 「REST 载荷自带 markPrice」豁免的进程内缓存（2026-12-02，DEF-20261202-04）。
+_REST_MP_CACHE: dict = {}
+
+
+def rest_funding_has_mark_price(domain: str, day: str, sym: str) -> bool:
+    """该日 `<SYM>.funding*.gz` 的**载荷里**是否每一行都有非空 `markPrice`。
+
+    判据（fail-closed）：只有"解压 → JSON → **每一行** markPrice 都非空"才算 True；
+    解压失败 / 解析失败 / 有一行为空 ⇒ False（⇒ 该 (日×标的) 仍留在期望集合里，照旧要归档字节）。
+    为什么要求**每一行**而不是"有一行就算"：本规则的单元是 (日 × 标的)，只要有一行的
+    标记价仍得靠归档补，这一天就该有归档。
+
+    ⚠️ **只在"已被判缺"的候选上调用**（lazy）：调用点是 `check_rw1` 的 `detail_missing` 分支，
+    所以常态成本 = 缺口的条数 × 一次小文件解压；**不影响**通过的那些日子。
+    """
+    key = (str(RAW.RAW_ROOT), domain, day, sym)
+    if key in _REST_MP_CACHE:
+        return _REST_MP_CACHE[key]
+    ok = False
+    for n in sorted(dir_names(domain, day)):
+        # ⚠️ `dir_names()` 返回的是**去掉 `.gz`** 的正式文件名（见其 docstring），
+        #    所以这里按"无后缀名"匹配、读盘时自己补 `.gz`（2026-12-02 实测踩到：
+        #    误写 `n.endswith(".gz")` ⇒ 永远匹配不到 ⇒ 豁免恒不生效、读数一字不变）。
+        if not n.startswith(sym + ".funding"):
+            continue
+        try:
+            payload = gzip.decompress((RAW.RAW_ROOT / domain / day / (n + ".gz")).read_bytes())
+            j = json.loads(payload.decode("utf-8", "replace"))
+            ok = bool(j) and all(str(x.get("markPrice") or "").strip() not in ("", "0", "0.0")
+                                for x in j)
+        except Exception:                                    # noqa: BLE001
+            ok = False                                       # fail-closed：读不懂就不豁免
+        break
+    _REST_MP_CACHE[key] = ok
+    return ok
+
+
 def derived_unit_state(rule: dict, day: str, n_metrics: int) -> dict:
     """该日的事实层单元是不是「派生单元」，且它的 sidecar 能不能自证（fail-closed）。
 
@@ -758,6 +797,74 @@ def probe_binance_json(payload: bytes) -> set | None:
     return days or None
 
 
+def _csv_days_from_text(txt: str) -> set:
+    """Binance 归档 CSV **文本** → 覆盖的 UTC 日集合（ZIP 版与裸 CSV 版共用的**唯一实现**）。
+
+    口径与 `covers_day` 一致：只认时间列（表头 `calc_time`/`open_time`/`fundingTime`/`time`，
+    认不出取首列），毫秒/秒时间戳按 **UTC** 取日期，ISO 日期取前 10 位；
+    无表头时（klines 档）首行也是数据、不能丢；认不出的行跳过（不猜）。
+    """
+    from datetime import datetime as _dt, timezone as _tz
+
+    def _one(v: str) -> str:
+        v = (v or "").strip().strip('"').strip()
+        if not v:
+            return ""
+        if v.isdigit():
+            n = int(v)
+            if 10 ** 12 <= n <= 10 ** 14:                     # 毫秒
+                return _dt.fromtimestamp(n / 1000.0, tz=_tz.utc).strftime("%Y-%m-%d")
+            if 10 ** 9 <= n < 10 ** 11:                       # 秒
+                return _dt.fromtimestamp(float(n), tz=_tz.utc).strftime("%Y-%m-%d")
+            return ""
+        if len(v) >= 10 and v[4:5] == "-" and v[7:8] == "-":
+            return v[:10]                                     # ISO 日期
+        return ""
+
+    days: set = set()
+    lines = (txt or "").splitlines()
+    if not lines:
+        return days
+    hdr = [h.strip().strip('"') for h in lines[0].split(",")]
+    idx = 0
+    body = lines[1:]                                          # 默认首行是表头
+    for want in ("calc_time", "open_time", "fundingTime", "time"):
+        if want in hdr:
+            idx = hdr.index(want)
+            break
+    else:
+        # 无表头（klines 归档就是这样）：首行本身是数据，不能丢
+        if _one(hdr[0] if hdr else ""):
+            body = lines
+    for ln in body:
+        parts = ln.split(",")
+        if len(parts) <= idx:
+            continue
+        d = _one(parts[idx])
+        if d:
+            days.add(d)
+    return days
+
+
+def probe_vision_csv(payload: bytes) -> set | None:
+    r"""**裸 CSV**（`<SYM>.klines.<IV>.csv.gz`，静态站通道）→ 覆盖的 UTC 日集合。
+
+    为什么要它（`DEF-20261201-03` 的 A′，2026-12-01）：`crypto.kline` 的 `ident_alts` 里有
+    `.csv` / `.d.csv`，而规则只点了 `binance_json`（JSON ⊕ **ZIP**-CSV）⇒ **裸 CSV** 永远取证失败，
+    只能退 `.meta.cover` ⇒ 证据档 `cover-weak` ⇒ `--prune-ledger` 判 `held`，RW-4 那条红摘不掉。
+    实测（`2025-10-01/0GUSDT.klines.15m.csv.gz`）：字节里**真有** 2025-10-18 的 96 根
+    ⇒ 这不是"放宽"，是把**本来就在字节里**的证据读出来（`.meta.cover` 只是旁证）。
+    ⚠️ 只解析、不写任何文件；调用方（`_cover_of_file`）仍受 `COVER_PROBE_BUDGET` 限量。
+    """
+    if not payload:
+        return None
+    try:
+        txt = payload.decode("utf-8", "replace")
+    except Exception:                                        # noqa: BLE001
+        return None
+    return _csv_days_from_text(txt) or None
+
+
 def probe_vision_zip_csv(payload: bytes) -> set | None:
     """data.binance.vision 的**归档 ZIP**（内含 CSV）→ 覆盖的 UTC 日集合。
 
@@ -779,22 +886,6 @@ def probe_vision_zip_csv(payload: bytes) -> set | None:
         return None
     import io as _io
     import zipfile as _zip
-    from datetime import datetime as _dt, timezone as _tz
-
-    def _one(v: str) -> str:
-        v = (v or "").strip().strip('"').strip()
-        if not v:
-            return ""
-        if v.isdigit():
-            n = int(v)
-            if 10 ** 12 <= n <= 10 ** 14:                     # 毫秒
-                return _dt.fromtimestamp(n / 1000.0, tz=_tz.utc).strftime("%Y-%m-%d")
-            if 10 ** 9 <= n < 10 ** 11:                       # 秒
-                return _dt.fromtimestamp(float(n), tz=_tz.utc).strftime("%Y-%m-%d")
-            return ""
-        if len(v) >= 10 and v[4:5] == "-" and v[7:8] == "-":
-            return v[:10]                                     # ISO 日期
-        return ""
 
     days: set = set()
     try:
@@ -808,27 +899,7 @@ def probe_vision_zip_csv(payload: bytes) -> set | None:
             txt = zf.read(name).decode("utf-8", "replace")
         except Exception:                                    # noqa: BLE001
             continue
-        lines = txt.splitlines()
-        if len(lines) < 1:
-            continue
-        hdr = [h.strip().strip('"') for h in lines[0].split(",")]
-        idx = 0
-        body = lines[1:]                                      # 默认首行是表头
-        for want in ("calc_time", "open_time", "fundingTime", "time"):
-            if want in hdr:
-                idx = hdr.index(want)
-                break
-        else:
-            # 无表头（klines 归档就是这样）：首行本身是数据，不能丢
-            if _one(hdr[0] if hdr else ""):
-                body = lines
-        for ln in body:
-            parts = ln.split(",")
-            if len(parts) <= idx:
-                continue
-            d = _one(parts[idx])
-            if d:
-                days.add(d)
+        days |= _csv_days_from_text(txt)
     return days or None
 
 
@@ -902,6 +973,9 @@ def probe_tencent_day(payload: bytes) -> set | None:
 _COVER_PROBE = {"binance_json": probe_binance_any,   # JSON ⊕ 月档 ZIP-CSV（2026-11-11 合流）
                 "binance_any": probe_binance_any,
                 "vision_zip_csv": probe_vision_zip_csv,
+                # 裸 CSV（`<SYM>.klines.<IV>.csv.gz`，静态站通道）：`_cover_of_file` 按文件后缀选它
+                # （DEF-20261201-03 A′，2026-12-01）。不改成规则默认值：JSON 那份仍走 binance_json。
+                "vision_csv": probe_vision_csv,
                 "fut_jsonp": probe_fut_jsonp,
                 "tencent_day": probe_tencent_day}
 
@@ -980,13 +1054,17 @@ def _cover_of_file(domain: str, day: str, name: str, probe: str,
     fut 同理（params 里压根没有日期，推不出，显式关掉更清楚）。
     """
     path = RAW.RAW_ROOT / domain / day / (name + ".gz")
-    # ⚠️ 缓存键必须**带上 `allow_meta`**：同一份文件在不同严格档下答案不同
-    #    （自检 ⑩b 实测：两条规则口径不同会互相当成缓存命中 ⇒ 假绿漏进来）。
-    ck = (str(path), bool(allow_meta))
+    # 🔴 按**文件后缀**选探针（`DEF-20261201-03` A′，2026-12-01）：`crypto.kline` 的 `ident_alts`
+    #    有 `.csv`/`.d.csv`，规则点的是 `binance_json`（JSON ⊕ **ZIP**-CSV）⇒ 裸 CSV 永远取证失败，
+    #    只能退 `.meta.cover` ⇒ `cover-weak` ⇒ `--prune-ledger` held。裸 CSV 用 `vision_csv` 读字节。
+    #    ⚠️ 只改"用哪个 prober"，不改任何判定口径（`covers_day` 与预算/缓存照旧）。
+    sel = "vision_csv" if name.lower().endswith(".csv") else (probe or "")
+    # ⚠️ 缓存键必须**带上探针名**：同一份文件在不同探针下答案不同（`allow_meta` 同理）
+    ck = (str(path), bool(allow_meta), sel)
     if ck in _COVER_CACHE:
         return _COVER_CACHE[ck]
     got = None
-    fn = _COVER_PROBE.get(probe or "")
+    fn = _COVER_PROBE.get(sel)
     if fn is not None and _PROBE_STAT["parses"] < COVER_PROBE_BUDGET:
         _PROBE_STAT["parses"] += 1
         try:
@@ -1634,6 +1712,10 @@ def check_rw1(con, ledger: dict) -> dict:
         detail_days: list[str] = []
         n_ids_checked = 0
         alt_hits = 0                  # 靠"另一种归档形态"（ident_alts）命中的条数
+        # 2026-12-02（DEF-20261202-04）：被判缺、但**该日 REST `.funding` 载荷自带 markPrice**
+        # 的条数 —— 不是缺口，必须**可数可见**（静默少报 = 另一种假绿）。
+        n_rest_mp_exempt = 0
+        rest_mp_examples: list = []
         truncated = False
         # ── 派生单元（`derived_evidence="metrics"`，A 方案 2026-11-19）──────────────
         # 只对登记了该字段的规则生效；其余规则 `use_derived=False` ⇒ 下面每个分支都
@@ -1713,6 +1795,18 @@ def check_rw1(con, ledger: dict) -> dict:
                             "why": "派生单元：该标识当日只有 5m 派生行（metrics_5m），"
                                    "而当日原始层没有该标的 metrics 档"})
                         continue
+                    # 🔴 2026-12-02（DEF-20261202-04）：**判缺之前先看 REST 载荷有没有 markPrice**。
+                    #    规则的期望集合锚在 `source <> 'binance'`（落库来源标签），而标记价的
+                    #    字节可能就在同日 `<SYM>.funding*.gz` 里 ⇒ 那种"缺"是假红（12-02 实测
+                    #    3,132 条里绝大多数属此）。这里只做**逐字节豁免**，且计入独立计数
+                    #    （`rest_mark_exempt`），绝不静默 —— 豁免数会打在结论里。
+                    if r.get("exempt_if_rest_mark_price") and ".markPriceKlines." in ident:
+                        _sym = ident.split(".")[0]
+                        if rest_funding_has_mark_price(domain, d, _sym):
+                            n_rest_mp_exempt += 1
+                            if len(rest_mp_examples) < 20:
+                                rest_mp_examples.append({"date": d, "ident": ident})
+                            continue
                     detail_missing.append({"date": d, "ident": ident})
 
         per_rule[name] = {
@@ -1740,6 +1834,10 @@ def check_rw1(con, ledger: dict) -> dict:
             # 靠 `ident_alts`（同一数据事实的另一种归档形态，如静态站 CSV）命中的条数：
             # 它**不是**"缺"，但必须可数可见 —— 否则"判据认不出新通道"会变成静默假红/假绿。
             "detail_alt_hits": alt_hits,
+            # 被"REST 载荷自带 markPrice"豁免的条数（2026-12-02，DEF-20261202-04）：
+            # **不是缺口**，但必须可见 —— 否则"判据认不出新通道"会变成静默假红/假绿。
+            "detail_rest_mark_exempt": n_rest_mp_exempt,
+            "detail_rest_mark_examples": rest_mp_examples,
             # 模板里的**非日派生**占位符（{symbol}/{ts_code}/…）：有它才"必须"逐标识核；
             # `{ann_date}`/`{pub_date}`/`{date}` 是"日"本身的占位符（ann/rep 那种），
             # 日级判据已等价覆盖 ⇒ 不算细判空转（否则那两条规则会天天报假 WARN）。
@@ -2531,7 +2629,8 @@ def ledger_stale(ledger: dict, con=None, *, full: bool = False,
 
 
 def prune_ledger(ledger: dict, con=None, *, dry: bool = True,
-                 rule: str | None = None, plan_path: Path | None = None,
+                 rule: str | None = None, days: list[str] | None = None,
+                 plan_path: Path | None = None,
                  ckpt_path: Path | None = None,
                  ledger_path: Path | None = None,
                  chunk_days: int = PRUNE_CHUNK_DAYS,
@@ -2558,8 +2657,14 @@ def prune_ledger(ledger: dict, con=None, *, dry: bool = True,
       · `deadline`（默认 `03:20`）：wall time 落入 `[03:20, 20:30)` 就**停手**
         （rawbackfill 03:30 要跑；白天会和 cryptobatch/门禁抢 IO），返回
         `stopped="forbidden_window"` 且已核验部分照常落盘，下次接着来。
+      · `days=`（2026-11-29 新增，`--prune-day`）：**只核验这些日子** —— RW-4 每晚只报
+        1~2 条窗口内的陈旧条目，全族扫（`crypto.kline` 约 11 小时）在 40 分钟静默窗口里
+        永远做不完，于是判据报了却没人能修（b2 红 ⇒ b3 被跳过 5 晚）。给一个窄口径，
+        走**同一条** `_repaired_days()` 判定，仍逐条取证、仍受禁跑窗口约束，只是不再
+        重扫全族。**fail-closed**：请求的日子不在账本 `accepted` 里 ⇒ 整单拒绝（防拼错日期
+        被误读成"已清干净"）。
 
-    返回：`dry / rule / removed / removed_n / by_rule / plan(仅 dry) /
+    返回：`dry / rule / days / removed / removed_n / by_rule / plan(仅 dry) /
     plan_path / checkpoint / checked / skipped_done / stopped / finished`。
     """
     if con is None:
@@ -2597,6 +2702,29 @@ def prune_ledger(ledger: dict, con=None, *, dry: bool = True,
                 "checked": 0, "skipped_done": 0, "dry": dry, "rule": rule,
                 "stopped": "", "finished": False}
 
+    # 🔴 2026-11-29：`days=` 的**日期白名单**必须先对着账本核一遍（fail-closed）。
+    #   反例：把 `2025-10-8` 写成 `2025-10-08` ⇒ 全族扫不到 ⇒ removed_n=0 ⇒ 看起来
+    #   "已经清干净了"，而真正那条还在账本里，下一晚 b2 照红。宁可整单拒绝。
+    days_set = {str(x).strip() for x in (days or []) if str(x).strip()}
+    if days_set:
+        _bad_fmt = sorted(d for d in days_set
+                          if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d))
+        if _bad_fmt:
+            return {"error": f"--prune-day 日期格式必须是 YYYY-MM-DD：{_bad_fmt}",
+                    "removed": {}, "removed_n": 0, "by_rule": {},
+                    "checked": 0, "skipped_done": 0, "dry": dry, "rule": rule,
+                    "stopped": "", "finished": False}
+        _acc_all: set = set()
+        for _n in names:
+            _acc_all |= {str(x) for x in ((rules.get(_n) or {}).get("accepted") or []) if x}
+        _miss = sorted(days_set - _acc_all)
+        if _miss:
+            return {"error": f"--prune-day 有日子不在账本 accepted 里：{_miss}"
+                             f"（当前范围 {names}；拼错日期不会静默变成 0 条）",
+                    "removed": {}, "removed_n": 0, "by_rule": {},
+                    "checked": 0, "skipped_done": 0, "dry": dry, "rule": rule,
+                    "stopped": "", "finished": False}
+
     # 断点：只认同一批（同一条规则）的旧 checkpoint，别的批次一律不猜
     # 🔴 2026-11-19：断点必须**按规则分组**（`done_by_rule`）。首版用一个共享 set 记
     #   "已核验的日子"，结果 kline 核完把 3 个日期填进 set ⇒ funding 的同样日期被当
@@ -2630,6 +2758,8 @@ def prune_ledger(ledger: dict, con=None, *, dry: bool = True,
         acc = [str(x) for x in v.get("accepted", []) if x]
         dn = done_map.get(name, set())
         todo = [d for d in acc if d not in dn]
+        if days_set:
+            todo = [d for d in todo if d in days_set]
         if not todo:
             continue
         r = next((x for x in RULES.RULES if x["name"] == name), None)
@@ -2691,6 +2821,7 @@ def prune_ledger(ledger: dict, con=None, *, dry: bool = True,
     if _pb > 0:
         stopped = stopped or "probe_budget"
     out = {"dry": dry, "rule": rule,
+           "days": sorted(days_set),
            "removed": gone, "removed_n": sum(len(x) for x in gone.values()),
            "held": held_map, "held_n": sum(len(x) for x in held_map.values()),
            "min_levels": list(PRUNE_MIN_LEVELS),
@@ -2724,6 +2855,7 @@ def prune_ledger(ledger: dict, con=None, *, dry: bool = True,
         }
     if dry:
         _write_json(plan_path, {"at": when_iso(now_fn()), "dry": True, "rule": rule,
+                                "days": sorted(days_set),
                                 "total": sum(len(x) for x in gone.values()),
                                 "by_rule": out["by_rule"],
                                 "by_evidence": _sum_evidence(plan),
@@ -4222,6 +4354,42 @@ def _self_test() -> int:
                 except Exception as _e22g:                   # noqa: BLE001
                     print(f"    （㉒g 异常：{_e22g}）")
                     _g22g = False
+                # i) 窄口径 `days=`（2026-11-29）：只核点名的那几天，别的 accepted 一条不动；
+                #    拼错/不在账本里的日子必须 **整单拒绝**（否则 removed_n=0 会被误读成已清干净）。
+                _L22i = _mk22([_dA22, _dB22], [_dB22, _dC22])
+                _led22i = _p22 / "led_i.json"
+                _r22i = _me.prune_ledger(_L22i, _FakeCon(), dry=False,
+                                         rule="tst.fundA", days=[_dB22], now_fn=_now22,
+                                         ckpt_path=_p22 / "ck_i.json",
+                                         plan_path=_p22 / "plan_i.json",
+                                         ledger_path=_led22i)
+                _disk22i = json.loads(_led22i.read_text(encoding="utf-8"))
+                _r22j = _me.prune_ledger(_mk22([_dA22], [_dB22]), _FakeCon(), dry=False,
+                                         rule="tst.fundA", days=["2026-01-09"],
+                                         now_fn=_now22, ckpt_path=_p22 / "ck_j.json",
+                                         plan_path=_p22 / "plan_j.json",
+                                         ledger_path=_p22 / "led_j2.json")
+                _r22k = _me.prune_ledger(_mk22([_dA22], [_dB22]), _FakeCon(), dry=True,
+                                         rule="tst.fundA", days=["2026-1-2"],
+                                         now_fn=_now22, ckpt_path=_p22 / "ck_k.json",
+                                         plan_path=_p22 / "plan_k.json",
+                                         ledger_path=_p22 / "led_k.json")
+                _g22i = bool(
+                    _r22i.get("days") == [_dB22]
+                    and _r22i["removed_n"] == 1
+                    and _r22i["removed"].get("tst.fundA") == [_dB22]
+                    and _disk22i["rules"]["tst.fundA"]["accepted"] == [_dA22]   # 未被点名的留着
+                    and _disk22i["rules"]["tst.fundB"]["accepted"] == [_dB22, _dC22]
+                    and "不在账本 accepted 里" in str(_r22j.get("error") or "")
+                    and _r22j["removed_n"] == 0 and not (_p22 / "led_j2.json").exists()
+                    and "日期格式" in str(_r22k.get("error") or ""))
+                _acc_i = ((_disk22i.get("rules") or {}).get("tst.fundA") or {}).get("accepted")
+                print(f"  ㉒i 窄口径 --prune-day：只摘点名日 + 拼错/不在账本整单拒绝：",
+                      "OK" if _g22i else
+                      f"FAIL（days={_r22i.get('days')} removed={_r22i.get('removed')} "
+                      f"file={_acc_i} miss={_r22j.get('error')!r} "
+                      f"fmt={_r22k.get('error')!r}）")
+                ok &= _g22i
                 # h) 整个 ㉒ 段跑完，**生产**账本与**生产**计划文件的 (size, mtime) 都必须
                 #    原样（撤掉任一 `plan_path=`/`ledger_path=` ⇒ 这里当场红）
                 _g22h = (_sigP22 == _prod_sig8())
@@ -4470,13 +4638,26 @@ def main(argv: list[str]) -> int:
 
     ledger = load_ledger()
     con = duckdb.connect()
+    # 🔴 DEF-20261130-11 ② 分段计时：全量门禁里本域是头号慢域（实测 495~900s），
+    #    而"到底 RW-1 遍历贵还是 RW-2 抽样贵"以前只能从源码猜 ⇒ 把每段的墙钟打进产物，
+    #    **可复算**（同一命令重跑读数 ±10%）。只加读数：不改任何判据、不改 rc。
+    _T: dict[str, float] = {}
+    _t_all = time.perf_counter()
+
+    def _tm(key: str, fn):
+        _t0 = time.perf_counter()
+        try:
+            return fn()
+        finally:
+            _T[key] = round(time.perf_counter() - _t0, 1)
+
     rw1_error = ""
     try:
         # 🔴 2026-11-19：--prune-ledger 不用 RW-1/RW-4 的结果（它自己逐条重验），
         #   而它们会把**进程级**的覆盖取证预算吃掉大头（实测 15,105/20,000）⇒
         #   prune 只剩 ~4.9k，需要新解析归档文件的日子被当成「没修复」。
         #   ⇒ prune 模式下直接跳过这两个判据（不改它们任何行为，只是不在这条路上白跑）。
-        rw1 = {} if prune else check_rw1(con, ledger)
+        rw1 = {} if prune else _tm("rw1", lambda: check_rw1(con, ledger))
     except Exception as e:  # noqa: BLE001
         rw1_error = f"{type(e).__name__}: {e}"
         print(f"⚠️ RW-1 执行异常：{rw1_error}")
@@ -4485,32 +4666,34 @@ def main(argv: list[str]) -> int:
     # 🔴 2026-11-19（预算事故同日修）：--prune-ledger 只需要账本 + con，
     #   其余判据在这条路上一律白跑，**而且同样吃覆盖取证预算**
     #   （实测：光 RW-1/RW-4 后 prune 仍不够用 ⇒ 真凶还包括 etf/RW-1d/RW-5）。
-    rw2 = check_rw2() if (not _ONLY_RULE and not prune) else {}
+    rw2 = _tm("rw2", check_rw2) if (not _ONLY_RULE and not prune) else {}
     try:
-        rw3 = check_rw3(con) if (not _ONLY_RULE and not prune) else {}
+        rw3 = _tm("rw3", lambda: check_rw3(con)) if (not _ONLY_RULE and not prune) else {}
     except Exception as e:  # noqa: BLE001
         print(f"⚠️ RW-3 执行异常：{type(e).__name__}: {e}")
         rw3 = {}
     try:
-        gpcw = gpcw_check(con) if (not _ONLY_RULE and not prune) else {}
+        gpcw = _tm("gpcw", lambda: gpcw_check(con)) if (not _ONLY_RULE and not prune) else {}
     except Exception as e:  # noqa: BLE001
         print(f"⚠️ gpcw 期判据执行异常：{type(e).__name__}: {e}")
         gpcw = {"error": f"{type(e).__name__}: {e}"}
     try:
-        etf = etf_check(con) if (not _ONLY_RULE and not prune) else {}
+        etf = _tm("rw1c_etf", lambda: etf_check(con)) if (not _ONLY_RULE and not prune) else {}
     except Exception as e:  # noqa: BLE001
         print(f"⚠️ etf 逐日判据执行异常：{type(e).__name__}: {e}")
         etf = {"error": f"{type(e).__name__}: {e}"}
     # RW-1d 板块**双向**对拍（DEF-20261026-27 ③）：单向口径看不见"整块板块没入库"
     try:
-        bp = board_pair_check(con) if (not _ONLY_RULE and not prune) else {}
+        bp = _tm("rw1d_boards", lambda: board_pair_check(con)) if (not _ONLY_RULE and not prune) else {}
     except Exception as e:  # noqa: BLE001
         print(f"⚠️ RW-1d 板块双向对拍执行异常：{type(e).__name__}: {e}")
         bp = {"error": f"{type(e).__name__}: {e}"}
     # RW-5 重建输入（DEF-20261104-07②，2026-11-05）：与 池库体检 的**同一实现**（不复制口径）
-    rbi = rebuild_inputs_check() if (not _ONLY_RULE and not prune) else {}
+    rbi = _tm("rw5_rebuild_inputs", rebuild_inputs_check) if (not _ONLY_RULE and not prune) else {}
     stale = ({} if prune else
-             ledger_stale(ledger, con, full=full_ledger, window_days=ledger_window))
+             _tm("rw4_ledger_stale",
+                 lambda: ledger_stale(ledger, con, full=full_ledger, window_days=ledger_window)))
+    _T["total"] = round(time.perf_counter() - _t_all, 1)
 
     if prune:
         # 🔴 2026-11-19：默认 **只出计划**（`dry`），`--apply` 才动账本。
@@ -4524,12 +4707,27 @@ def main(argv: list[str]) -> int:
             if not pr_rule:
                 print("✗ --prune-rule 需要规则名（如 crypto.funding）", file=sys.stderr)
                 return 2
-        res = prune_ledger(ledger, con, dry=not apply_, rule=pr_rule)
+        # `--prune-day`（2026-11-29）：窄口径，只核验点名的日子（RW-4 每晚只报 1~2 条，
+        # 全族扫 crypto.kline 约 11h 在 40min 静默窗口里做不完 ⇒ 判据报了没人能修）。
+        # 支持逗号分隔与重复出现；格式/存在性由 prune_ledger 侧 fail-closed 校验。
+        pr_days: list = []
+        for _k, _a in enumerate(argv):
+            if _a != "--prune-day":
+                continue
+            _v = (argv[_k + 1] if _k + 1 < len(argv) else "") or ""
+            if not _v or _v.startswith("--"):
+                print("✗ --prune-day 需要日期（YYYY-MM-DD；逗号分隔可多个）", file=sys.stderr)
+                return 2
+            pr_days.extend(x.strip() for x in _v.split(",") if x.strip())
+        res = prune_ledger(ledger, con, dry=not apply_, rule=pr_rule,
+                           days=pr_days or None)
+        _scope = (f"范围 days={res.get('days')}" if res.get("days")
+                  else "范围 全族")
         if res.get("error"):
             print(f"✗ 拒绝摘账本：{res['error']}")
             return 1
         if res.get("plan"):
-            print(f"📋 计划（**没动账本**）：将摘除 {res['removed_n']} 条"
+            print(f"📋 计划（**没动账本**；{_scope}）：将摘除 {res['removed_n']} 条"
                   f"（按规则 {res['by_rule']}；**证据分档 {res.get('by_evidence')}**）；"
                   f"核验 {res['checked']} 天、"
                   f"跳过已核验 {res['skipped_done']} 天"
@@ -4551,7 +4749,7 @@ def main(argv: list[str]) -> int:
             print("⚠️ 本命令**没有**改账本；确认无误后加 `--apply` 才真摘。")
         else:
             _g = res.get("apply_guard") or {}
-            print(f"已摘除缺口账本的**已修复**条目：{res['removed_n']} 条"
+            print(f"已摘除缺口账本的**已修复**条目（{_scope}）：{res['removed_n']} 条"
                   f"（按规则 {res['by_rule']}；证据分档 {res.get('by_evidence')}）"
                   f"→ {LEDGER}；核验 {res['checked']} 天"
                   + (f"；🔴 撞禁跑窗口已停手（{PRUNE_DEADLINE_HHMM}~{PRUNE_RESUME_HHMM}），"
@@ -4610,7 +4808,11 @@ def main(argv: list[str]) -> int:
                 f"RW-1 {name}：{v['missing_detail_total']} 个 (交易日 × 标识) 在**对应日目录**里"
                 f"没有原始层文件（候选 {v.get('detail_days', 0)} 天"
                 + ("，**已截断**" if v.get("detail_days_truncated") else "") + "）"
-                + f"；例：{v['missing_detail'][:3]}")
+                + f"；例：{v['missing_detail'][:3]}"
+                + (f"｜另 **{v['detail_rest_mark_exempt']} 个**已由同日 REST `.funding` 载荷"
+                   f"**自带 markPrice** 覆盖（字节确实在，不计缺口；见 DEF-20261202-04，"
+                   f"例：{v['detail_rest_mark_examples'][:2]}）"
+                   if v.get("detail_rest_mark_exempt") else ""))
         elif v.get("detail_days_truncated"):
             warns.append(f"RW-1 {name}：细判候选日超过 {DETAIL_DAY_LIMIT} 天已截断"
                          f"（detail_days={v.get('detail_days')}）—— 读数只覆盖最近这批")
@@ -4752,6 +4954,8 @@ def main(argv: list[str]) -> int:
                                    "rw5_rebuild_inputs": rbi, "ledger": str(LEDGER),
                                    "ledger_stale": stale, "cover_probe": cover_stat,
                                    "only_rule": _ONLY_RULE,
+                                   # DEF-20261130-11 ②：分段墙钟（秒），热点归因用
+                                   "timings": _T,
                                    "extra": {"derived_thin": _thin},
                                    "warns": warns},
                           "error": {"code": "raw_gap", "message": "; ".join(fails)}
@@ -4764,6 +4968,8 @@ def main(argv: list[str]) -> int:
         print(f"  窄化：只跑规则 {_ONLY_RULE}；RW-2/RW-3/gpcw/etf/RW-5 跳过（结论只覆盖该规则）")
     print(f"  原始层根：{RAW.RAW_ROOT}（开关 {'on' if RAW.stats()['enabled'] else 'off'}）")
     print(f"  RW-2 抽样校验：{n_checked} 份，不符 {n_bad} 份")
+    print("  分段耗时（DEF-20261130-11）："
+          + " / ".join(f"{k}={v}s" for k, v in _T.items()))
     for name, v in rw1.items():
         if "error" in v:
             print(f"  {_ljust(name, 18)} ⚠️ {v['error'][:80]}")
@@ -4876,6 +5082,14 @@ def main(argv: list[str]) -> int:
                  if cover_stat["budget_hit"] else "")
               + (f"｜字节与 .meta 冲突 {cover_stat['meta_conflict']} 处"
                  if cover_stat["meta_conflict"] else ""))
+    # 2026-12-02（DEF-20261202-04）：被"REST 载荷自带 markPrice"豁免的条数**常显**。
+    # 为什么不能只写在 FAIL 文案里：豁免之后 `missing_detail_total` 变 0 ⇒ 那句永远不会打印，
+    # 于是"判据少报了 3,132 条"变成不可见 —— 少报也得看得见。
+    _n_rest_mp = sum(int((v or {}).get("detail_rest_mark_exempt") or 0) for v in rw1.values())
+    if _n_rest_mp:
+        print(f"  REST 自带 markPrice（**不计缺口**）：{_n_rest_mp:,} 个 (交易日 × 标识)"
+              f"｜口径：`<SYM>.funding*.gz` 载荷每行都有非空 markPrice ⇒ 字节已在 REST 通道，"
+              f"由 `crypto.funding` 守（DEF-20261202-04）")
     print()
     if warns:
         print(f"⚠️ {len(warns)} 条提示：")
@@ -4901,8 +5115,8 @@ if __name__ == "__main__":
     # `_cli` 导入即做 stdout/stderr 编码兜底（GBK 管道下打 ⇒/✓ 不再崩，已知陷阱 14）。
     _KNOWN_FLAGS = ('--apply', '--full-ledger', '--init-ledger', '--json',
                     '--ledger-window', '--only', '--prune-ledger', '--prune-rule',
-                    '--self-test')
-    _VALUE_FLAGS = ('--only', '--ledger-window', '--prune-rule')
+                    '--prune-day', '--self-test')
+    _VALUE_FLAGS = ('--only', '--ledger-window', '--prune-rule', '--prune-day')
     import os as _os_q, sys as _sys_q
     _here_q = _os_q.path.dirname(_os_q.path.abspath(__file__))
     for _d_q in (_here_q, _os_q.path.dirname(_here_q)):

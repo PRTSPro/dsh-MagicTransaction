@@ -425,6 +425,12 @@ def a5_pending_split(fin_days: dict, dv_days: dict, *, today: str, now_hhmm: str
       ④ 该日确实出现在 `a5_daily_diff` 里（两边行数不等）。
 
     返回的 `pending` 只含满足上述四条的日期（升序）；其余差异日照旧进 FAIL 分支。
+
+    🔴 2026-12-02（DEF-20261129-01 顺带发现）：**日期一律按紧凑 `YYYYMMDD` 归一后比较**。
+       生产调用原先传 `date.today().isoformat()`（`2026-12-01`，带横线），而逐日表的键是
+       `20261201`（紧凑）⇒ 条件①「该日 == 今天」**永不成立** ⇒ 本条豁免自 2026-11-18
+       上线起在生产中从未生效（自检用紧凑 today 所以全绿）——12-01 04:06 门禁 A5 假红的根因。
+       `today`/`d` 两侧都做 `replace("-", "")`，两种写法都认（调用点也改传紧凑格式）。
     """
     from datetime import date, datetime, timedelta
 
@@ -442,11 +448,12 @@ def a5_pending_split(fin_days: dict, dv_days: dict, *, today: str, now_hhmm: str
     diffs = a5_daily_diff(fin_days, dv_days)
     if now >= deadline:
         return [], diffs
+    _today_c = str(today).replace("-", "").strip()       # 紧凑口径（逐日表键 = YYYYMMDD）
     pending, rest = [], []
     for d in diffs:
         n_fin = int(fin_days.get(d, 0) or 0)
         n_dv = int(dv_days.get(d, 0) or 0)
-        if str(d) == str(today) and n_fin == 0 and n_dv > 0:
+        if str(d).replace("-", "") == _today_c and n_fin == 0 and n_dv > 0:
             pending.append(str(d))
         else:
             rest.append(str(d))
@@ -529,7 +536,7 @@ def a5_derivation(con, rep: Report, days: int = 3) -> None:
             # 「当日待派生」的日期先摘出去（DEF-20261113-13，2026-11-18 老板批准）：
             # 今天还没到 18:30 派生时点 ⇒ 那天的投影行不算"不一致"，但必须**明写理由与行数**。
             pending, diff_days = a5_pending_split(
-                fd, vd, today=date.today().isoformat(),
+                fd, vd, today=date.today().strftime("%Y%m%d"),
                 now_hhmm=datetime.now().strftime("%H:%M"))
             if diff_days:
                 msgs.append(f"{table}: 逐日不等 {len(diff_days)} 天（{ws}~{we}）"
@@ -853,6 +860,12 @@ def _self_test() -> int:
                                 today="20261113", now_hhmm="17:02")
     ck("⑦f3🔴 A5 当日待派生：**不是今天**的日子 fin 0/投影>0 ⇒ 不许摘（历史缺日是真缺口）",
        _p3 == [] and _r3 == ["20261111"], f"pending={_p3} rest={_r3}")
+    _p5, _r5 = a5_pending_split({"20261201": 0}, {"20261201": 1},
+                                today="2026-12-01", now_hhmm="04:06")
+    ck("⑦f4🔴 A5 当日待派生：**带横线 today**（生产旧口径）也必须认 —— 2026-12-02 修："
+       "date.isoformat() 与逐日表紧凑键永不相等 ⇒ 该豁免自 11-18 起在生产中从未生效"
+       "（12-01 04:06 门禁 A5 假红）；改回严格相等即红",
+       _p5 == ["20261201"] and _r5 == [], f"pending={_p5} rest={_r5}")
     _p4, _r4 = a5_pending_split({"20261113": 2}, {"20261113": 3},
                                 today="20261113", now_hhmm="17:02")
     ck("⑦g🔴 A5 当日待派生：今天 fin 有**部分**行（写一半/漏插）⇒ 不许摘",

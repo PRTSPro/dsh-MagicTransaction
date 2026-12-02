@@ -37,6 +37,13 @@ r"""原始层补拉 —— 凌晨无人值守任务的正本（"lake 有、原�
 🆕 2026-10-17（Stage 0）：`rc=-9` = "这一域这晚没跑完"（本脚本的约定），与真失败**分开**
    在收尾行报出（`判读：没跑完（…下一晚继续）`），编排层据此记 `pending/PARTIAL`；
    两类都仍返回 rc=1 —— **"没跑完"不是成功**。
+🆕 2026-12-01（DEF-20261108-05，老板批）：**归档型域（`pool`）的 -9 单列成
+   `archive_pending`**（带 cleared/pending 计数）—— 它的 -9 是"**滚动存量没爬完**"，
+   不是"数据缺口没补上"：不进 `unfinished`、**只有它一个时整轮 rc=0**（b1 不再因此假失败）；
+   编排层把"只剩 archive_pending"的步按 PASS 记（`rc_raw` 留原值，仍可审计）。
+   `crypto` **维持现状**（它的 -9 仍是"没跑完" ⇒ 整轮仍 rc=1/PARTIAL）。
+   `pool` 落地命令改为**分晚预算**：每晚按剩余存量的一半给时限（`pool_landing_budget`），
+   2~3 晚清空；**单晚上限仍是 300s（不放大）**。
 
 🔴 两种预算模式（2026-11-08 修；病灶见 `NIGHTLY_BUDGET_S` 的注释）
     · **不给 `--budget-total`**（手工跑）：每域用 `原始层规则.LIMITS[域].budget_s`，或被
@@ -98,6 +105,98 @@ ACCEPT_RC = {d: {0, 1} for d in ("crypto", "ann", "rep", "eastmoney", "gpcw", "p
 #: 🔴 2026-10-17（Stage 0，老板批）：此前它只被当成"一种非 0 的 rc"⇒ 每晚都写
 #: `✗ xxx：rc=-9` 并整轮 rc=1，编排层按“真失败”记 FAIL（实测 3/3 晚假失败）。
 RC_NOT_FINISHED = -9
+
+#: 🆕 2026-12-01（DEF-20261108-05，老板批）：**归档型域** —— 它们的 -9 不是"数据缺口
+#: 没补上"，而是"**滚动存量**没爬完"（源侧一直有历史公告，永远爬得完、单晚爬不完）。
+#: 这类域的超时**单列成 `archive_pending`**（带 cleared/pending 计数）：不进 `unfinished`，
+#: 也不让编排层把 b1 记成失败。`crypto` **刻意不在**这里（老板：维持现状）。
+#: 判据边界：只有"没有执行异常"的 -9 才可能进 archive（见 `split_bad`，真失败优先）。
+ARCHIVE_PENDING_DOMAINS = frozenset({"pool"})
+
+#: pool 落地单份耗时的**实测值**（2026-11-08：240s 落地 17~26 份 ⇒ ≈14.3s/份，含附件）。
+#: 只用于**分晚预算**的档位计算，不是判据、也不改任何下载逻辑。
+POOL_ARCHIVE_PER_ITEM_S = 14.3
+#: 「分晚预算」的意图：每晚清掉约**一半**剩余 ⇒ 2~3 晚清空（老板 2026-12-01 批）。
+POOL_ARCHIVE_HALVINGS = 2
+#: 补落（第 2 条命令）的保留时限 —— 分晚预算改落地时限时**不许动它**（见 `原始层规则`）。
+POOL_EMIT_KEEP_S = 90
+#: 落地命令的下限 —— 它内部有"拉清单 + 规则 SQL 快照"的固定开销（冷启动实测可达 60s），
+#: 给 60s 会把"只有 1 份待爬"的夜晚反复砍成 -9（归档滚动⇒每晚重试、永远清不掉）⇒ 取 120s。
+POOL_LANDING_MIN_S = 120
+
+
+def _pool_target_since() -> str | None:
+    """从落地脚本读 `TARGET_SINCE` —— **单一真相**，本文件不重复硬编码。
+
+    读不到（文件没了/格式变了）⇒ `None`，调用方把计数记 `None`（**不编数字**）。
+    """
+    src = ROOT / "scripts" / "v2" / "落地" / "中证调样公告落地.py"
+    try:
+        m = re.search(r'^TARGET_SINCE\s*=\s*"([^"]+)"', src.read_text(encoding="utf-8"), re.M)
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def pool_archive_progress() -> dict | None:
+    """pool 存量进度（**详情口径**，与落地脚本同源）：`target / have / pending`。
+
+    · `target` = `公告清单.json` 里 `publishDate >= TARGET_SINCE` 的条数；
+    · `have`   = `元数据/中证调样公告/详情/<id>.json` 已存在的条数（按 id 比）；
+    · `pending` = target − have（>0 表示还有没爬到的）。
+
+    ⚠️ 读不到清单 / 读不到 `TARGET_SINCE` ⇒ **None**（"未知"不是 0 —— 别把不确定写成清零）。
+    """
+    since = _pool_target_since()
+    meta = ROOT / "元数据" / "中证调样公告"
+    lst = meta / "公告清单.json"
+    detail = meta / "详情"
+    if not since or not lst.is_file():
+        return None
+    try:
+        recs = json.loads(lst.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(recs, list):
+        return None
+    target = [r for r in recs
+              if isinstance(r, dict) and str(r.get("publishDate") or "") >= since]
+    have_ids = {p.stem for p in detail.glob("*.json")} if detail.is_dir() else set()
+    pend = [r for r in target if str(r.get("id")) not in have_ids]
+    return {"since": since, "target": len(target), "have": len(target) - len(pend),
+            "pending": len(pend)}
+
+
+def pool_landing_budget(pending: int | None, cap: int = 300) -> int:
+    """pool 落地命令的**本晚预算**（秒）—— 纯函数，`--self-test` ⑬ 测它。
+
+    分档口径（"分晚预算" = 每晚清一批、2~3 晚清空；**绝不放大上限**）：
+      · `pending` 未知或 ≤0 ⇒ `cap`（不知道就不缩；存量已清空时落地本来就 15s 内返回）；
+      · 否则 = `ceil(pending / POOL_ARCHIVE_HALVINGS)` 份 × 实测单份耗时，夹在
+        `[POOL_LANDING_MIN_S(120), cap]`（120 是"拉清单+规则快照"的固定开销下限）。
+
+    ⚠️ 返回值必须满足 `本值 + POOL_EMIT_KEEP_S ≤ 400`（域预算；cap=300 时天然成立，自检钉死）。
+    """
+    cap = int(cap)
+    if pending is None or pending <= 0:
+        return cap
+    need = -(-int(pending) // POOL_ARCHIVE_HALVINGS) * POOL_ARCHIVE_PER_ITEM_S
+    return int(max(POOL_LANDING_MIN_S, min(cap, need)))
+
+
+def archive_counts(before: dict | None, after: dict | None) -> dict:
+    """把"跑前/跑后"的 pool 进度折成 `{cleared, pending, target, have}`（纯函数）。
+
+    · `cleared` = 前 `pending` − 后 `pending`（夹 0；某一侧未知 ⇒ `None`，**不编 0**）；
+    · 其余取"跑后"的值；跑后未知 ⇒ `None`。
+    """
+    cleared = None
+    if before and after and before.get("pending") is not None and after.get("pending") is not None:
+        cleared = max(0, int(before["pending"]) - int(after["pending"]))
+    return {"cleared": cleared,
+            "pending": (after or {}).get("pending"),
+            "target": (after or {}).get("target"),
+            "have": (after or {}).get("have")}
 
 #: 一域最少值得起的秒数 —— 低于它就**不起了**（记「本轮总预算用尽」而不是给它 5 秒硬跑）。
 MIN_DOMAIN_S = 60
@@ -320,26 +419,36 @@ def crypto_short_days(*, today: date | None = None,
 
 
 
-def split_bad(results: list[dict]) -> tuple[list[dict], list[dict]]:
-    """把"未成功"的域分成 **(没跑完, 真失败)** —— 纯函数，`--self-test` 就测它。
+def split_bad(results: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    """把"未成功"的域分成 **(没跑完, 真失败, 归档滚动)** —— 纯函数，`--self-test` 就测它。
 
     判据（**从严**：宁可判真失败，也不许把真失败说成"没跑完"）：
       · 有 `error` 字段（执行异常）⇒ **真失败**；
-      · `rc == RC_NOT_FINISHED`（-9 = 预算/超时用尽，下一晚继续）⇒ **没跑完**；
+      · `rc == RC_NOT_FINISHED` 且域 ∈ `ARCHIVE_PENDING_DOMAINS` ⇒ **归档滚动**
+        （老板 2026-12-01 批：pool 的存量是滚动爬取，不是数据缺口）；
+      · `rc == RC_NOT_FINISHED`（其余域，如 crypto）⇒ **没跑完**；
       · 其余 ⇒ **真失败**。
 
-    ⚠️ 拆分 ≠ 放宽：调用方对两类都仍返回 **rc=1**，只有收尾的判读行不同；
-    编排层据此把"没跑完"记 `pending`/`PARTIAL`（**不是 PASS**），真失败照旧 FAIL。
+    ⚠️ 拆分 ≠ 放宽：
+      · 真失败/没跑完，调用方仍返回 rc=1（没跑完 = PARTIAL，仍非 0）；
+      · **只有"纯归档滚动"允许整轮 rc=0** —— 它不留数据缺口，进度用 cleared/pending 记账，
+        且真失败永远优先（同一域即使有 archive 字段，rc 非 -9 也照判真失败）。
     """
-    bad = [r for r in results if r.get("verdict") == "bad_rc" or r.get("error")]
+    bad = [r for r in results
+           if r.get("verdict") in ("bad_rc", "archive_pending") or r.get("error")]
     pending: list[dict] = []
     real: list[dict] = []
+    archive: list[dict] = []
     for r in bad:
-        if not r.get("error") and r.get("rc") == RC_NOT_FINISHED:
+        if r.get("error"):
+            real.append(r)
+        elif r.get("rc") == RC_NOT_FINISHED and str(r.get("domain")) in ARCHIVE_PENDING_DOMAINS:
+            archive.append(r)
+        elif r.get("rc") == RC_NOT_FINISHED:
             pending.append(r)
         else:
             real.append(r)
-    return pending, real
+    return pending, real, archive
 
 
 def _log(msg: str) -> None:
@@ -413,6 +522,33 @@ def raw_file_count(domain: str) -> tuple[int, int]:
     return n, b
 
 
+def ann_complete_days(start: date, end: date) -> tuple[list[str], list[str]]:
+    """公告域：窗口内**已完整落盘**（meta `partial=false`）与不完整/缺失的日子（DEF-20261130-01）。
+
+    为什么需要（2026-11-30 实测）：源侧分页语义变了 —— 11-24/27 现在只回 51/46 页，
+    而落盘 meta 是旧分页下的 95/121 片且 `partial=false` ⇒ 每晚重抓必然触发
+    「拒绝覆盖」（落盘那份更全，保护正确），告警永远重复。跳过已完整日 = 只补真不完整的日子。
+    """
+    d = RAW.RAW_ROOT / "ann"
+    complete: list[str] = []
+    incomplete: list[str] = []
+    day = start
+    while day <= end:
+        iso = day.isoformat()
+        meta = d / iso / f"ann_{iso}.gz.meta"
+        gz = d / iso / f"ann_{iso}.gz"
+        ok = False
+        if meta.is_file() and gz.is_file():
+            try:
+                m = json.loads(meta.read_text(encoding="utf-8"))
+                ok = m.get("partial") is False and int(m.get("chunks_n") or 0) > 0
+            except Exception:                                    # noqa: BLE001
+                ok = False
+        (complete if ok else incomplete).append(iso)
+        day += timedelta(days=1)
+    return complete, incomplete
+
+
 def coverage_gap(domain: str, lookback_days: int) -> tuple[list[str], int]:
     """**仅对按日组织的域**有效：最近 N 天里原始层"整日无文件"的日子。
 
@@ -474,12 +610,34 @@ def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
         rec["dry_run"] = True
         return rec
 
+    # 🆕 2026-12-01（DEF-20261108-05 老板批）：归档型域（pool）的"跑前存量"。
+    #   用途：① 分晚预算按剩余量分档；② 收尾算 cleared=前pending−后pending。
+    _arch0 = pool_archive_progress() if domain in ARCHIVE_PENDING_DOMAINS else None
+
     end = date.today().isoformat()
     start = (date.today() - timedelta(days=n)).isoformat()
     # 占位符：{END}/{START} 带横线（ISO），{END8}/{START8} 紧凑 8 位
     # （各脚本参数格式不同：公告 `--起/--止` 要 `YYYYMMDD`，东财 `--date` 要 `YYYY-MM-DD`）
     fmt = dict(PY=PY, DAYS=n, END=end, START=start,
                END8=end.replace("-", ""), START8=start.replace("-", ""))
+    # DEF-20261130-01（2026-12-01）：公告补拉**跳过已完整落盘日** —— 源侧分页语义变了
+    #   （11-24/27 现回 51/46 页，落盘 meta 是旧分页下 95/121 片且 partial=false），
+    #   每晚重抓必然「拒绝覆盖」；跳过已完整日 = 只补真不完整的日子，告警不再重复。
+    _ann_skip_all = False
+    if domain == "ann":
+        _comp, _inc = ann_complete_days(date.fromisoformat(start), date.fromisoformat(end))
+        rec["ann_complete_days"] = len(_comp)
+        if _comp and not _inc:
+            _log(f"    ⏭ 窗口 {len(_comp)} 天均已完整落盘（partial=false）⇒ 跳过重抓"
+                 f"（源侧分页语义变化，落盘更全；DEF-20261130-01）")
+            _ann_skip_all = True
+        elif _comp and _inc:
+            _log(f"    ⏭ 跳过 {len(_comp)} 个已完整落盘日；窗口收窄 "
+                 f"{start}~{end} → {_inc[0]}~{_inc[-1]}")
+            start, end = _inc[0], _inc[-1]
+            fmt.update(END=end, START=start,
+                       END8=end.replace("-", ""), START8=start.replace("-", ""))
+            rec["ann_skipped_complete"] = len(_comp)
     # 加密：用 `--force-days` 强制重拉**份数骤降的那几天** —— 覆盖"**账本缺该标的的行**"这类缺口。
     #
     # 为什么需要强制（2026-10-13 实测）：加密日更按 `import_log` 判定缺口 ——
@@ -519,7 +677,7 @@ def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
     # 一个域可以有多条命令（如东财七数据集 / 加密按数据集拆三条）。
     # ⚠️ 每条命令可以有**独立超时**（`timeout_s`）：否则第一条大命令吃光总预算，
     #    后面的永远轮不到（2026-10-13 实测：kline 吃光 ⇒ 统计类数据集一直没更新）。
-    raw_cmds = cfg.get("cmds") or [cfg.get("cmd") or []]
+    raw_cmds = [] if _ann_skip_all else (cfg.get("cmds") or [cfg.get("cmd") or []])
     cmds: list[list[str]] = []
     per_to: list[int] = []
     for c in raw_cmds:
@@ -535,6 +693,16 @@ def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
             cmd += ["--force-days", ",".join(force_days)]
         cmds.append(cmd)
     rec["cmds"] = [" ".join(c) for c in cmds]
+    # 🆕 2026-12-01（DEF-20261108-05）：pool **分晚预算** —— 每晚按剩余存量的一半给时限，
+    #   2~3 晚清空；只缩不放（`pool_landing_budget` 的上限 = 该命令自己的 timeout_s）。
+    #   `--timeout` 显式调试时不介入（优先级最高，见 `pick_budget` 的注释）。
+    if domain in ARCHIVE_PENDING_DOMAINS and cmds and not timeout_s:
+        _cap0 = int(per_to[0] or 300)
+        _tier = pool_landing_budget((_arch0 or {}).get("pending"), cap=_cap0)
+        if _tier < _cap0:
+            _log(f"    分晚预算：存量 pending={(_arch0 or {}).get('pending', '未知')}"
+                 f" ⇒ 落地上限 {_cap0}s → {_tier}s（补落仍留 {POOL_EMIT_KEEP_S}s）")
+            per_to[0] = _tier
     t0 = time.time()
     rc_last = 0
     timed_out: list[int] = []
@@ -577,6 +745,16 @@ def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
     #    各域脚本 rc=1 = "有失败项、已记 fail、重跑自愈"，把它当失败会让任务每晚假红；
     #    反之 rc=0 但没有新增（源侧本来就没新数据）也不该算失败。
     rec["verdict"] = ("ok" if rec["rc_ok"] else "bad_rc")
+    # 🆕 2026-12-01（DEF-20261108-05 老板批）：归档型域（pool）的 -9 **单列 `archive_pending`**
+    #   —— 它是"滚动存量没爬完"，不是数据缺口。`rc` 仍是 -9（事实不变），只是**不归 unfinished**；
+    #   收尾的 cleared/pending 从"跑前/跑后"两次快照算（未知 ⇒ None，不编 0）。
+    if domain in ARCHIVE_PENDING_DOMAINS:
+        _arch1 = pool_archive_progress()
+        if _arch1 and int(_arch1.get("pending") or 0) > 0:
+            rec["archive_progress"] = _arch1
+        if rec["rc"] == RC_NOT_FINISHED:
+            rec["verdict"] = "archive_pending"
+            rec["archive_pending"] = archive_counts(_arch0, _arch1)
     if domain in DAY_KEYED:
         _log(f"    rc={rec['rc']} {rec['elapsed_s']}s；覆盖 {n_have} → {n_have2} 天，"
              f"仍缺 {len(miss2)} 天；文件 {n_files0} → {n_files1}（+{rec['new_files']}）")
@@ -616,6 +794,13 @@ def tail_digest(results: list[dict], tot_new: int) -> list[str]:
             tag += f"（仍缺 {r['missing_days_after']} 天）"
         elif r.get("day_keyed") is False:
             tag += "（按批/期）"
+        # 🆕 2026-12-01（DEF-20261108-05）：归档滚动带**机器可读**计数，编排层直接解析
+        #   `archive_pending` + `cleared=/pending=`（别在这里改成中文括号 —— 解析口径会断）。
+        _ap = r.get("archive_pending")
+        if _ap:
+            tag += " cleared=%s pending=%s" % (
+                "-" if _ap.get("cleared") is None else _ap.get("cleared"),
+                "-" if _ap.get("pending") is None else _ap.get("pending"))
         rows.append(f"[速览] {str(r.get('domain', '-')):<10}"
                     f"{str(fb) + '→' + str(fa):>13}"
                     f"{('+' + str(nf)) if isinstance(nf, int) else '-':>6}"
@@ -643,21 +828,22 @@ def self_test() -> int:
     def mk(dom: str, rc, **kw) -> dict:
         return {"domain": dom, "rc": rc, **kw}
 
-    p, r = split_bad([mk("ann", RC_NOT_FINISHED, verdict="bad_rc"),
-                      mk("pool", 0, verdict="ok")])
+    p, r, a = split_bad([mk("ann", RC_NOT_FINISHED, verdict="bad_rc"),
+                         mk("pool", 0, verdict="ok")])
     ck("① 只有 -9（预算/超时用尽）⇒ 算「没跑完」、**不算真失败**",
-       [x["domain"] for x in p] == ["ann"] and r == [])
-    p, r = split_bad([mk("ann", RC_NOT_FINISHED, verdict="bad_rc"),
-                      mk("crypto", 3, verdict="bad_rc")])
+       [x["domain"] for x in p] == ["ann"] and r == [] and a == [])
+    p, r, a = split_bad([mk("ann", RC_NOT_FINISHED, verdict="bad_rc"),
+                         mk("crypto", 3, verdict="bad_rc")])
     ck("② -9 与真 rc 混在一起 ⇒ 「真失败」优先，两类都仍被报出",
        [x["domain"] for x in p] == ["ann"] and [x["domain"] for x in r] == ["crypto"])
-    p, r = split_bad([mk("crypto", RC_NOT_FINISHED, verdict="bad_rc",
-                         error="FileNotFoundError: x")])
+    p, r, a = split_bad([mk("crypto", RC_NOT_FINISHED, verdict="bad_rc",
+                            error="FileNotFoundError: x")])
     ck("③ 带 error 的 -9（执行异常）⇒ 判真失败（不许被 -9 吞掉）",
-       p == [] and [x["domain"] for x in r] == ["crypto"])
-    p, r = split_bad([mk("rep", 0, verdict="ok"), mk("eastmoney", 1, verdict="ok")])
-    ck("④ rc=0 与可接受 rc=1 ⇒ 根本不进 bad（verdict 不是 bad_rc）", p == [] and r == [])
-    p, r = split_bad([mk("gpcw", 2, verdict="bad_rc")])
+       p == [] and [x["domain"] for x in r] == ["crypto"] and a == [])
+    p, r, a = split_bad([mk("rep", 0, verdict="ok"), mk("eastmoney", 1, verdict="ok")])
+    ck("④ rc=0 与可接受 rc=1 ⇒ 根本不进 bad（verdict 不是 bad_rc）",
+       p == [] and r == [] and a == [])
+    p, r, a = split_bad([mk("gpcw", 2, verdict="bad_rc")])
     ck("⑤ rc=2（参数错）⇒ 真失败", p == [] and [x["domain"] for x in r] == ["gpcw"])
     # ⚠️ 标记语必须落在**输出尾部**编排层才认得出 —— 这条钉死收尾行的措辞（改名字就红）
     src = Path(__file__).read_text(encoding="utf-8")
@@ -829,6 +1015,38 @@ def self_test() -> int:
        any("判读：没跑完" in ln for ln in _tail_pend)
        and any(ln.startswith("[速览] ann") for ln in _tail_pend))
 
+    # ⑬ 归档型域（pool）单列（🆕 2026-12-01，DEF-20261108-05 老板批）。
+    #    负例化身：把 `ARCHIVE_PENDING_DOMAINS` 清空 ⇒ ⑬a 红（pool 又回 unfinished）；
+    #    把 pool 加进 crypto 的判定（不看域）⇒ ⑬b 红（crypto 被顺带洗白）。
+    p, r, a = split_bad([mk("pool", RC_NOT_FINISHED, verdict="archive_pending")])
+    ck("⑬a pool 的 -9 ⇒ 归「归档滚动」，**不进**没跑完/真失败（b1 不因此失败）",
+       p == [] and r == [] and [x["domain"] for x in a] == ["pool"])
+    p, r, a = split_bad([mk("crypto", RC_NOT_FINISHED, verdict="bad_rc"),
+                         mk("pool", RC_NOT_FINISHED, verdict="bad_rc")])
+    ck("⑬b crypto 的 -9 仍是「没跑完」（老板：crypto 维持现状，不许被 pool 顺带洗白）",
+       [x["domain"] for x in p] == ["crypto"] and [x["domain"] for x in a] == ["pool"])
+    p, r, a = split_bad([mk("pool", 2, verdict="bad_rc")])
+    ck("⑬c pool 的真失败（rc=2）不被 archive 规则吞掉",
+       p == [] and a == [] and [x["domain"] for x in r] == ["pool"])
+    p, r, a = split_bad([mk("pool", RC_NOT_FINISHED, verdict="archive_pending",
+                            error="TimeoutError: boom")])
+    ck("⑬d 带 error 的 pool -9（执行异常）仍判真失败（真失败优先）",
+       a == [] and [x["domain"] for x in r] == ["pool"])
+    ck("⑬e 分晚预算：未知/0 ⇒ 上限 300；1 份 ⇒ 下限 120s；40 份 ⇒ 286s；270 份 ⇒ 300s；且 +90 ≤ 400",
+       (pool_landing_budget(None) == 300 and pool_landing_budget(0) == 300
+        and pool_landing_budget(1) == 120
+        and pool_landing_budget(40) == 286 and pool_landing_budget(270) == 300
+        and all(pool_landing_budget(n) + POOL_EMIT_KEEP_S <= 400
+                for n in (None, 0, 1, 10, 40, 135, 270, 1000))))
+    _ac = archive_counts({"pending": 30}, {"pending": 18, "target": 40, "have": 22})
+    ck("⑬f archive 计数：cleared=前pending−后pending（夹 0）；未知 ⇒ None（不编 0）",
+       (_ac == {"cleared": 12, "pending": 18, "target": 40, "have": 22}
+        and archive_counts({"pending": 5}, {"pending": 9})["cleared"] == 0
+        and archive_counts(None, {"pending": 3})["cleared"] is None
+        and archive_counts({"pending": 3}, None)["pending"] is None))
+    ck("⑬g 速览行带机器可读标记 `archive_pending cleared=… pending=…`（编排层靠它解析）",
+       "archive_pending" in src and " cleared=%s pending=%s" in src)
+
     print(f"\n判据自检 {'全部通过' if ok else '有失败'}（{n} 例）")
     return 0 if ok else 1
 
@@ -895,28 +1113,35 @@ def main(argv: list[str]) -> int:
             _log(f"    ✗ {d} 执行异常：{type(e).__name__}: {e}")
             results.append({"domain": d, "rc": -1, "error": f"{type(e).__name__}: {e}"})
 
-    bad_rc = [r for r in results if r.get("verdict") == "bad_rc" or r.get("error")]
+    bad_rc = [r for r in results
+              if r.get("verdict") in ("bad_rc", "archive_pending") or r.get("error")]
     ok_n = len(results) - len(bad_rc)
-    pending_domains, real_bad = split_bad(results)
+    pending_domains, real_bad, archive_domains = split_bad(results)
 
     if as_json:
         code = ("backfill_failed" if real_bad
                 else ("budget_exhausted" if pending_domains else ""))
         err = None
-        if bad_rc:
+        if real_bad or pending_domains:
             if real_bad:
-                msg = (f"{len(real_bad)} 个域真失败"
-                       + (f"，另有 {len(pending_domains)} 个域没跑完（下一晚继续）"
-                          if pending_domains else ""))
+                msg = f"{len(real_bad)} 个域真失败"
+                if pending_domains:
+                    msg += f"，另有 {len(pending_domains)} 个域没跑完（下一晚继续）"
             else:
                 msg = f"{len(pending_domains)} 个域没跑完（预算/超时用尽，下一晚继续；非失败）"
+            if archive_domains:
+                msg += f"；另有 {len(archive_domains)} 个归档域滚动中（archive_pending，非失败）"
             err = {"code": code, "message": msg}
-        print(json.dumps({"schema": 1, "ok": not bad_rc,
+        print(json.dumps({"schema": 1, "ok": not real_bad and not pending_domains,
                           "data": {"results": results, "dry_run": dry,
                                    "pending_domains": [r["domain"] for r in pending_domains],
-                                   "failed_domains": [r["domain"] for r in real_bad]},
+                                   "failed_domains": [r["domain"] for r in real_bad],
+                                   # 🆕 2026-12-01（DEF-20261108-05）：归档滚动单列，带 counts。
+                                   "archive_pending": [r["domain"] for r in archive_domains],
+                                   "archive_progress": {r["domain"]: r.get("archive_pending")
+                                                        for r in archive_domains}},
                           "error": err}, ensure_ascii=False, default=str))
-        return 1 if bad_rc else 0
+        return 1 if (real_bad or pending_domains) else 0
 
     print()
     print("域            文件(前→后)   新增   耗时      rc  判读")
@@ -943,14 +1168,32 @@ def main(argv: list[str]) -> int:
         for _ln in tail_digest(results, tot_new):
             print(_ln)
 
+    def _emit_archive() -> None:
+        """🆕 2026-12-01（DEF-20261108-05）：归档滚动域单列一行（与"没跑完"分开说）。"""
+        for r in archive_domains:
+            _ap = r.get("archive_pending") or {}
+            print(f"   📦 {r['domain']}：archive_pending（本轮清 {_ap.get('cleared', '-')} / "
+                  f"仍剩 {_ap.get('pending', '-')}；rc={r.get('rc')} = 存量没爬完，不是失败）")
+
+    # 🆕 纯归档滚动 ⇒ **整轮 PASS**（老板 2026-12-01 批）：它不留数据缺口，进度按
+    #   cleared/pending 记账；真失败/没跑完的优先级仍在上面的分支（先判它们）。
+    if not real_bad and not pending_domains and archive_domains:
+        _emit_archive()
+        print(f"判读：PASS（archive 滚动：{len(archive_domains)} 个归档域存量未清空，"
+              f"下一晚继续；不是失败，别按失败排查）")
+        _emit_digest()
+        return 0
+
     if real_bad:
         for r in pending_domains:              # 两类都要报，但不混在一个桶里
             print(f"   ⏱ {r['domain']}：rc={r.get('rc')} 预算/超时用尽（下一晚继续）")
         print(f"判读：FAIL（{len(real_bad)} 个域真失败"
-              + (f"，另有 {len(pending_domains)} 个域没跑完" if pending_domains else "") + "）")
+              + (f"，另有 {len(pending_domains)} 个域没跑完" if pending_domains else "")
+              + (f"，{len(archive_domains)} 个归档域滚动中" if archive_domains else "") + "）")
         for r in real_bad:
             print(f"   ✗ {r['domain']}：rc={r.get('rc')} "
                   f"{r.get('error') or r.get('still_missing_sample')}")
+        _emit_archive()
         _emit_digest()
         return 1
     if pending_domains:
@@ -961,6 +1204,7 @@ def main(argv: list[str]) -> int:
         #    （末 12 行 = 速览 9 + 合计 1 + 判读 1 + 前一行 1）。
         print(f"判读：没跑完（{len(pending_domains)} 个域预算/超时用尽，下一晚继续）"
               f"—— 不是失败，别按失败排查")
+        _emit_archive()
         _emit_digest()
         return 1      # ⚠️ 仍是 1：「没跑完」**不是成功**（编排层记 PARTIAL、rc 仍非 0）
     # ---------------------------------------------------------------- 收尾：补完原料 ⇒ 重算派生

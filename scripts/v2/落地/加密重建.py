@@ -265,6 +265,7 @@ A 股 `biz` 46.4 亿行（4.8 倍）却只有 457 个文件 —— 因为它「�
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import os
 import shutil
@@ -710,6 +711,59 @@ def read_json(path: Path) -> dict:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:                                          # noqa: BLE001
         return {}
+
+
+#: faulthandler 写出的文件句柄（必须保活：句柄被回收，崩溃栈就写不进去）
+_CRASH_FILES: list = []
+
+
+def crash_guard(state_path: str) -> tuple[Path, Path, Path]:
+    r"""崩溃可见性（DEF-20261130-07 acceptance ②；2026-12-01 加）。
+
+    为什么要有：2026-11-30 14:24:17 的 `--load --month 2026-11 --redo` 在
+    `kline/1m`（2,180 万行的单条 INSERT，`cmd_load` 内）以 **0xC0000005 访问冲突**崩掉，
+    Python 层的收尾全部没跑 ⇒ 台账只留一条 `run.start`，`state.json` 里**没有"崩在哪个单元"**，
+    只能靠人从会话里回忆。默认 `PYTHONFAULTHANDLER` 未设时连 C++ 栈都拿不到。
+
+    三件事（都只**读/留痕**，不改任何写入语义）：
+    1. `faulthandler.enable(file=…)` ⇒ 栈落 `<state>.crash.log`（不依赖调用方设环境变量）；
+    2. 在飞标记 `<state>.inflight.json`：**进入事务前写**、单元结束删；
+    3. 启动时若发现残留标记 ⇒ 点名"上次崩/中断在哪个单元 + pid + 起于何时"，并指出崩溃栈路径。
+
+    返回 `(inflight, crash_log, ledger)`。退出码口径：数据错仍 `rc=1`；原生崩溃由 OS 给
+    `0xC0000005`（Windows rc=-1073741819），二者在调用方天然可分（崩溃没有 rc 记录，只有残留标记）。
+    """
+    base = Path(state_path)
+    base.parent.mkdir(parents=True, exist_ok=True)
+    inflight = Path(str(base) + ".inflight.json")
+    crash_log = Path(str(base) + ".crash.log")
+    ledger = Path(str(base) + ".units.jsonl")
+    try:
+        fh = open(crash_log, "a", encoding="utf-8", buffering=1)   # noqa: SIM115 —— 句柄要活到进程结束
+        _CRASH_FILES.append(fh)
+        faulthandler.enable(file=fh, all_threads=True)
+    except Exception as exc:                                    # noqa: BLE001
+        hr(f"  ⚠ faulthandler 落盘失败（崩溃栈抓不到）: {type(exc).__name__}: {exc}")
+    if inflight.exists():
+        prev = read_json(inflight)
+        hr(f"  ⚠ 上次运行留下**在飞单元**：{prev.get('label') or prev.get('unit') or '?'}"
+           f"（pid={prev.get('pid')}，起于 {prev.get('ts')}）"
+           f"⇒ 该单元没走完（原生崩溃/被强杀）；崩溃栈见 {crash_log}"
+           f"；本次按进度文件继续（`--redo` 重做该单元）")
+    return inflight, crash_log, ledger
+
+
+def crash_note(ledger: Path, event: str, **fields) -> None:
+    """单元级台账（append + flush + fsync）——崩在事务里时，最后一行就是线索。"""
+    rec = {"ts": datetime.now().isoformat(timespec="seconds"), "pid": os.getpid(), "event": event, **fields}
+    try:
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        with open(ledger, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    except Exception:                                          # noqa: BLE001
+        pass                                                    # 台账写不进去不能挡住装载
 
 
 def mem_pct() -> float:
@@ -1538,6 +1592,11 @@ def cmd_load(con, args, units: list[Unit]) -> int:
     done_units = 0
     peak = 0.0
     t_start = time.time()
+    # 崩溃可见性（DEF-20261130-07 acceptance ②）：faulthandler 落盘 + 在飞标记 + 单元台账。
+    # 不改任何写入语义：只多写 `<--state>.inflight.json` / `.units.jsonl` / `.crash.log` 三个旁证文件。
+    inflight, _crash_log, unit_ledger = crash_guard(args.state)
+    crash_note(unit_ledger, "load.begin", argv=sys.argv[1:], lake_dir=str(args.lake_dir),
+               units=len(units))
     for i, u in enumerate(units, 1):
         prev = state["units"].get(u.key, {})
         if prev.get("status") == "done" and not args.redo:
@@ -1594,6 +1653,12 @@ def cmd_load(con, args, units: list[Unit]) -> int:
             return (_quality_select(spec, files_lst) if spec.name in QUALITY_TABLES
                     else f"SELECT * FROM read_parquet({files_lst})")
         t0 = time.time()
+        # 在飞标记：**进入事务之前**写 ⇒ 原生崩溃时它留在盘上，下一个进程一眼看到崩在哪单元
+        atomic_json(inflight, {"unit": u.key, "label": u.label, "pid": os.getpid(),
+                               "ts": datetime.now().isoformat(timespec="seconds"),
+                               "rows_src": u.rows, "days": len(u.days), "lake_dir": str(args.lake_dir)})
+        crash_note(unit_ledger, "unit.begin", unit=u.key, label=u.label, rows_src=u.rows,
+                   days=len(u.days), chunk_days=int(getattr(args, "chunk_days", 0) or 0))
         try:
             con.execute("BEGIN TRANSACTION")
             con.execute(f"DELETE FROM {V2_ALIAS}.{spec.name} WHERE {where}", params)
@@ -1642,6 +1707,12 @@ def cmd_load(con, args, units: list[Unit]) -> int:
                                      "error": f"{type(_orig).__name__}: {_orig}"[:400],
                                      "failed_at": datetime.now().isoformat(timespec="seconds")}
             atomic_json(Path(args.state), state)
+            crash_note(unit_ledger, "unit.error", unit=u.key, label=u.label,
+                       error=f"{type(_orig).__name__}: {_orig}"[:400])
+            try:
+                inflight.unlink(missing_ok=True)
+            except Exception:                                   # noqa: BLE001
+                pass
             rc = 1
             continue
 
@@ -1666,6 +1737,12 @@ def cmd_load(con, args, units: list[Unit]) -> int:
         state["units"][u.key] = entry
         state["updated_at"] = entry["finished_at"]
         atomic_json(Path(args.state), state)
+        crash_note(unit_ledger, "unit.done", unit=u.key, label=u.label, rows=got,
+                   expect=u.rows, ok=bool(ok), secs=round(secs, 2))
+        try:
+            inflight.unlink(missing_ok=True)
+        except Exception:                                       # noqa: BLE001
+            pass
         tot_rows += got
         done_units += 1
         hr(f"  [{i}/{len(units)}] {'✓' if ok else '✗'} {u.label:28s} "
@@ -1684,6 +1761,13 @@ def cmd_load(con, args, units: list[Unit]) -> int:
 
     hr(f"  小计：{done_units} 个单元 / {fmt_n(tot_rows)} 行 / 峰值内存 {peak:.0f}% / "
        f"墙钟 {fmt_secs(time.time() - t_start)}")
+    # 走完全部单元才清在飞标记；否则它留着就是"上次崩在这里"的证据
+    try:
+        inflight.unlink(missing_ok=True)
+    except Exception:                                           # noqa: BLE001
+        pass
+    crash_note(unit_ledger, "load.end", rc=rc, done=done_units, rows=tot_rows,
+               peak_mem=round(peak, 1), secs=round(time.time() - t_start, 1))
     return rc
 
 
@@ -2036,8 +2120,9 @@ def _fingerprint_rows(con, day: str, datasets_done: set[str],
     return out
 
 
-def fp_write_decision(old: "tuple | None", new_digest: str) -> str:
-    """`fingerprint_log` 该 (key,日) 该不该写 → `'insert' | 'same' | 'changed'`（纯函数）。
+def fp_write_decision(old: "tuple | None", new_digest: str,
+                      new_n_rows: "int | None" = None) -> str:
+    """`fingerprint_log` 该 (key,日) 该不该写 → `'insert' | 'same' | 'grown' | 'shrunk' | 'changed'`。
 
     🔴 **2026-11-11（`DEF-20261110-02`）**：`--load-day` 原来是「先 DELETE 再无条件 INSERT
     当前 digest」⇒ 走重建路径时，**「源侧改了历史」的痕迹被静默洗白**（重建把基线写成当前内容，
@@ -2045,14 +2130,45 @@ def fp_write_decision(old: "tuple | None", new_digest: str) -> str:
     现在的口径（**只加拦截，不减判据**）：
       · 本单元**没有**旧行 ⇒ `insert`（新基线）；
       · 旧 digest == 新 digest ⇒ `same`（幂等，不重写）；
-      · 旧 digest != 新 digest ⇒ `changed`：**保留旧 digest、不写**，并显式打点。
-        要把它变成新基线必须走**已经很明确的**接受路径
-        （`内容指纹.py --accept-changed --why …`），不许由重建器顺手覆盖。
-    `--self-test` ⑰ 的三条直接喂构造数据（负例化身 = 把本函数恒返回 `'insert'` ⇒ ⑰c 红）。
+      · 旧 digest != 新 digest ⇒ **保留旧 digest、不写**，并显式打点；具体归三类。
+
+    🔴 **2026-12-02（`DEF-20261201-13`）**：`grown`（行数增加 = 补齐）与 `changed`
+    （行数不变而 digest 变 = 源改历史）**不是一件事**，提示语必须分开引导：
+      · `grown`   ⇒ `内容指纹.py --accept-grown`
+      · `changed` ⇒ `内容指纹.py --accept-changed`
+      · `shrunk`  ⇒ 不自动引导，必须人工核查
+    分类口径与 `内容指纹.py::classify` **同源**（行数增加 ⇒ grown；行数同而 digest 变 ⇒
+    changed；行数减少 ⇒ shrunk），不新造分类。
+    ⚠️ 本函数**只决定“归哪一类”**，不改变拦截行为：`grown` 同样保留旧 digest、不自动洗白。
+    `new_n_rows=None`（旧调用方没传）时退化为 `changed` —— 宁可保守提示，也不猜成 grown。
+    `--self-test` ⑰ 直接喂构造数据（负例化身 = 忽略 `new_n_rows` ⇒ ⑰c2/⑰c4 红）。
     """
     if old is None:
         return "insert"
-    return "same" if str(old[1]) == str(new_digest) else "changed"
+    if str(old[1]) == str(new_digest):
+        return "same"
+    if new_n_rows is not None:
+        _old_n = int(old[0] or 0)
+        if int(new_n_rows) > _old_n:
+            return "grown"
+        if int(new_n_rows) < _old_n:
+            return "shrunk"
+    return "changed"
+
+
+def fp_accept_hint(decision: str) -> str:
+    """拦截后的**处置引导**：按分类给对应旗标（纯函数）。
+
+    自测钉死「grown 只许引导 `--accept-grown`、不许引导 `--accept-changed`」
+    （`DEF-20261201-13` 的负例：改回无条件 `--accept-changed` ⇒ ⑰c4/⑰c5 红）。
+    """
+    if decision == "grown":
+        return "内容指纹.py --accept-grown --why <理由>（补齐：行数增加，不是源改历史）"
+    if decision == "changed":
+        return "内容指纹.py --accept-changed --why <理由>（源改历史：行数不变而内容变）"
+    if decision == "shrunk":
+        return "行数减少 ⇒ 不自动接受，先人工核查（不允许用旗标洗白）"
+    return "内容指纹.py --accept-...（未知分类，先人工核查）"
 
 
 def cmd_load_day(con, args, days: list[str]) -> int:
@@ -2083,7 +2199,7 @@ def cmd_load_day(con, args, days: list[str]) -> int:
                 return 1
 
     rc = 0
-    fp_changed: list[tuple] = []      # 被拦下的指纹变更（DEF-20261110-02）：(key, day, 旧行数, 旧 digest, 新行数, 新 digest)
+    fp_changed: list[tuple] = []      # 被拦下的指纹变更（DEF-20261110-02）：(key, day, 旧行数, 旧 digest, 新行数, 新 digest, 分类)
     for day in days:
         month = day[:7]
         units = []
@@ -2180,14 +2296,14 @@ def cmd_load_day(con, args, days: list[str]) -> int:
                     _old = con.execute(
                         "SELECT n_rows, digest FROM fingerprint_log WHERE freq=? "
                         "AND CAST(trade_date AS DATE)=CAST(? AS DATE)", [row[0], day]).fetchone()
-                    _dec = fp_write_decision(_old, row[3])
-                    if _dec == "changed":
+                    _dec = fp_write_decision(_old, row[3], row[2])
+                    if _dec in ("changed", "grown", "shrunk"):
                         fp_changed.append((row[0], day, int(_old[0] or 0), str(_old[1]),
-                                           int(row[2] or 0), str(row[3] or "")))
-                        hr(f"  ⚠ 指纹变更：{row[0]} {day} 旧 {str(_old[1])[:12]}…/"
+                                           int(row[2] or 0), str(row[3] or ""), _dec))
+                        hr(f"  ⚠ 指纹变更（{_dec}）：{row[0]} {day} 旧 {str(_old[1])[:12]}…/"
                            f"{int(_old[0] or 0)} 行 → 新 {str(row[3])[:12]}…/{int(row[2] or 0)} 行"
                            f" ⇒ **保留旧 digest**（不静默覆盖；确认合法后在 "
-                           f"`内容指纹.py --accept-changed` 接受）")
+                           f"`{fp_accept_hint(_dec)}`）")
                         continue
                     if _dec == "same":
                         continue
@@ -2215,10 +2331,16 @@ def cmd_load_day(con, args, days: list[str]) -> int:
     if fp_changed:
         # 🔴 DEF-20261110-02：不是"警告一下就完" —— 逐条已在上面点名；这里给总数，供
         #    日志/复盘抓到"今天有几个单元的内容与指纹基线不一致"（旧 digest 一律保留）。
+        #    `DEF-20261201-13`：按分类分开报，**grown 不许再被引导成 --accept-changed**。
+        _by_dec: dict[str, list[tuple]] = {}
+        for _c in fp_changed:
+            _by_dec.setdefault(_c[6], []).append((_c[0], _c[1]))
+        _parts = "；".join(
+            f"{_k} {len(_v)} 条 {_v[:5]}{' …' if len(_v) > 5 else ''}"
+            for _k, _v in sorted(_by_dec.items()))
+        _hints = "；".join(dict.fromkeys(fp_accept_hint(_k) for _k in sorted(_by_dec)))
         hr(f"  ⚠ 本日共 {len(fp_changed)} 条 `fingerprint_log` 变更被拦下（旧 digest 保留、未洗白）："
-           f"{[(c[0], c[1]) for c in fp_changed[:5]]}"
-           f"{' …' if len(fp_changed) > 5 else ''} ⇒ 合法修复请跑 "
-           f"`内容指纹.py --accept-changed --why <理由>`")
+           f"{_parts} ⇒ 处置按分类：{_hints}")
     return rc
 
 
@@ -3755,36 +3877,6 @@ def cmd_build_universe(con, args) -> int:
 #:     → 之后 4h 一跳。⇒ 2h 那一行是"1h 切回 4h"的过渡点，不是把相邻两行误连。
 #:   ⇒ 把 1h/2h 列为**合法取值**；年化按 `24/period_h × 365` 才对（对 1h 符号套 8h 年化会少 8 倍）。
 FUNDING_PERIODS = (1, 2, 4, 8, 12, 24)
-
-
-def funding_row_verdict(rate, mark) -> tuple[bool, str | None]:
-    r"""**与回测引擎同一判定**（`apps/strategy_rs/src/engine_crypto.rs::load_funding`）。
-
-    🔴 **语义（Lead 2026-10-29 复核后定稿，别写错）**：
-    `is_valid=false` 的含义是「**这一行喂给引擎会让整轮回测被拒**」，
-    **不是**「成本会按 0 算」。引擎 `load_funding` 是**整表 fail-closed**：一行非法 ⇒ 整轮 `Err`，
-    没有 per-row 丢行、也没有"丢行后按 0 计费"的代码路径（`apply_funding` 只有
-    `size×mark×rate×dir×settlements`，无二次把关）。
-    ⇒ 本表的用途 = **喂引擎之前先筛掉并计数/点名**，而不是"让引擎自己扛"。
-
-    引擎原文（3 条，缺一不可）：
-    ```rust
-    if !rate.is_finite() || !mark.is_finite() || mark <= 0.0 { return Err("rejected: --funding 含非法值…") }
-    ```
-    引擎读列用 `r.get::<_, f64>()`（**非 Option**）⇒ **NULL 在读取处就 Err**，故 NULL 与 NaN/Inf 同属"引擎读不进来"。
-    ⚠️ `period_unknown` **不进 is_valid**：引擎按表里 `funding_time` 逐笔结，**不关心周期**；
-    把周期未知的行判无效会让业务层否掉引擎能用的行 —— 那才是分裂。周期未知只在 `period_h` 留 NULL，
-    由 `--audit` 单独报条数。这条是规格 §7 必须回答的问题之一。
-    """
-    import math
-    if rate is None or not math.isfinite(float(rate)):
-        return False, "rate_null"
-    if mark is None:
-        return False, "mark_price_null"
-    m = float(mark)
-    if not math.isfinite(m) or m <= 0.0:
-        return False, "mark_price_nonpositive"
-    return True, None
 
 
 def _funding_sql(src_qual: str, t_from: str, t_to: str) -> tuple[str, list]:
@@ -5720,15 +5812,28 @@ def cmd_self_test(args) -> int:
         chk("无该日文件" in hour_delta_hint({23: 5}, None),
             "⑯d 事实层没有该日文件 ⇒ 明说「无该日文件」并列出 v2 行最多的小时")
 
-        # ⑰ 🔴 `DEF-20261110-02`：`--load-day` 重建路径**不许把「源改历史」洗白**。
-        #    判据 = 三条纯函数决定 + 一条**真跑**：改事实层该日 close（行数不变 ⇒ 内容变 =
+        # ⑰ 🔴 `DEF-20261110-02` / `DEF-20261201-13`：`--load-day` 重建路径**不许把变更洗白**，
+        #    且**处置提示必须按分类给旗标**（grown ⇒ --accept-grown；changed ⇒ --accept-changed）。
+        #    判据 = 五条纯函数决定 + 一条**真跑**：改事实层该日 close（行数不变 ⇒ 内容变 =
         #    真正的「源改历史」形态）后跑 `--load-day`，`fingerprint_log` 的**旧 digest 必须还在**。
-        #    负例化身：把「先 SELECT 旧值 + 比较」删掉（改回 DELETE 后无条件 INSERT）⇒ ⑰e 必红；
-        #              把 `fp_write_decision` 恒返回 `'insert'` ⇒ ⑰c 与 ⑰e 一起红。
+        #    负例化身：① 删掉「先 SELECT 旧值 + 比较」（改回 DELETE 后无条件 INSERT）⇒ ⑰e 红；
+        #              ② 把 `fp_write_decision` 恒返回 `'insert'` ⇒ ⑰c 与 ⑰e 一起红；
+        #              ③ 忽略 `new_n_rows`（grown 退化成 changed）⇒ ⑰c2 红；
+        #              ④ `fp_accept_hint` 对 grown 返回 --accept-changed ⇒ ⑰c4 红。
         chk(fp_write_decision(None, "d1") == "insert", "⑰a 无旧行 ⇒ insert（立新基线）")
         chk(fp_write_decision((1, "d1"), "d1") == "same", "⑰b 旧 digest == 新 ⇒ same（幂等，不重写）")
         chk(fp_write_decision((1, "d1"), "d2") == "changed",
-            "⑰c 旧 digest != 新 ⇒ changed（保留旧 digest，等 --accept-changed）")
+            "⑰c 旧 digest != 新且没给行数 ⇒ changed（保守：不猜成 grown）")
+        chk(fp_write_decision((1, "d1"), "d2", 2) == "grown",
+            "⑰c2 行数 1→2 且 digest 变 ⇒ grown（补齐；DEF-20261201-13）")
+        chk(fp_write_decision((2, "d1"), "d2", 1) == "shrunk",
+            "⑰c3 行数 2→1 ⇒ shrunk（行数减少，不许自动洗白）")
+        _hg = fp_accept_hint("grown")
+        chk("--accept-grown" in _hg and "--accept-changed" not in _hg,
+            f"⑰c4 grown 的处置引导只给 --accept-grown（实得：{_hg}）")
+        _hc = fp_accept_hint("changed")
+        chk("--accept-changed" in _hc and "--accept-grown" not in _hc,
+            f"⑰c5 changed 的处置引导只给 --accept-changed（实得：{_hc}）")
         _day = info["days"][0]
         _q = (f"SELECT digest, n_rows FROM {V2_ALIAS}.fingerprint_log WHERE freq='kline:1d' "
               "AND CAST(trade_date AS DATE)=CAST(? AS DATE)")
@@ -6103,4 +6208,8 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # 🔴 2026-12-02（30-07 验收②）：**不许用 `raise SystemExit(main())`** ——
+    #   `日志.py::_patch_sys_exit()` 只包 `sys.exit(...)`，绕过它就等于不写 `run.finish`
+    #   ⇒ 正常跑完也记 `run.abort / rc 未知`，把真崩溃淹没在噪声里（实测三次干净退出全记 abort）。
+    #   走 `sys.exit` ⇒ 补丁先落 `run.finish rc=<main 返回>`，再真退出；main 抛异常时仍由 atexit 记 abort。
+    sys.exit(main())

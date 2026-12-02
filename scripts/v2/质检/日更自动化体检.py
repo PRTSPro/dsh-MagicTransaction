@@ -398,33 +398,76 @@ def latest_report() -> tuple:
     新栏目：`工作区\数据运维\<YYYYMMDD>\验收报告.md`（02:10）/ `验收报告_早晨.md`（10:00）；
     旧目录：`报告_每日质检_<YYYYMMDD>[_夜].md`（2026-11-03 起的幕僚版命名）+ `报告_每日质检_<YYYYMMDD>.md`（历史 15 份）。
     只认一边都会假红：只认新 ⇒ 搬家当晚会红；只认旧 ⇒ 新口径永远"没交付"。
+
+    🔴 2026-11-29（本轮实测 DEF：**同日早晨轮把 02:10 轮遮蔽**）：原来同一天按 `mtime` 取胜者
+    ⇒ 10:03 写的 `验收报告_早晨.md` 盖掉 04:13 写的 `验收报告.md` ⇒ ⑩ 判的是**早晨轮**的产物，
+    而它按 §1 的契约该判 **02:10 轮**（`REPORT_DIR_NEW` 注释：「02:10 那轮唯一的可验收产物」）。
+    实测现场：`工作区\数据运维\20261128\验收报告.md` 五段齐，`验收报告_早晨.md` 把「未验证」
+    写成「哪些没验证 / 怎么验证」⇒ ⑩ 报「缺『未验证』段」= **假红**，且真红（02:10 件坏了）会被
+    另一轮的晚 mtime 洗白。现改：**同日按轮次定序**（`验收报告.md` = 02:10，prio 0；
+    `验收报告_早晨.md` = 10:00，prio 1），mtime 只在**同一槽位**内做兜底（旧目录 `_夜`/非 `_夜` 两形态）。
+    这不是放宽：02:10 槽位**从"可能不被判"变成"一定被判"**；早晨槽位的形状见 `report_round_sibling()`（只报不判）。
     """
     best, txt, kind, best_mtime = "", "", "", -1.0
+    best_prio = 99
 
-    def _take(day: str, path, kind_name: str) -> None:
-        nonlocal best, txt, kind, best_mtime
+    def _take(day: str, path, kind_name: str, prio: int = 0) -> None:
+        nonlocal best, txt, kind, best_mtime, best_prio
         try:
             mt = path.stat().st_mtime
         except OSError:
             mt = 0.0
-        if day > best or (day == best and mt > best_mtime):
-            best, kind, best_mtime = day, kind_name, mt
+        better = (day > best) or (day == best and (prio < best_prio
+                                                   or (prio == best_prio and mt > best_mtime)))
+        if better:
+            best, kind, best_mtime, best_prio = day, kind_name, mt, prio
             txt = path.read_text(encoding="utf-8", errors="replace")
 
     if REPORT_DIR_NEW.exists():
         for d in REPORT_DIR_NEW.iterdir():
             if not d.is_dir() or not re.fullmatch(r"\d{8}", d.name):
                 continue
-            for name in ("验收报告.md", "验收报告_早晨.md"):
+            for name, prio in (("验收报告.md", 0), ("验收报告_早晨.md", 1)):
                 p = d / name
                 if p.is_file():
-                    _take(d.name, p, "new")
+                    _take(d.name, p, "new", prio)
     if REPORT_DIR.exists():
         for p in REPORT_DIR.glob("报告_每日质检_*.md"):
             m = re.fullmatch(r"报告_每日质检_(\d{8})(?:_夜)?\.md", p.name)
             if m:
                 _take(m.group(1), p, "old")
     return best, txt, kind
+
+
+#: 同一天两个槽位的文件名 → (槽位名, prio)；prio 小者 = ⑩ 的判定对象（`latest_report` 同一口径）。
+REPORT_ROUND_SLOTS = (("验收报告.md", "02:10 数据运维轮", 0),
+                      ("验收报告_早晨.md", "10:00 早晨运维轮", 1))
+
+
+def report_round_sibling(day: str) -> tuple:
+    r"""同一 `<D>` 目录里**另一轮**的报告 → `(文件名, 槽位, 缺段列表)`；没有 ⇒ `("", "", [])`。
+
+    🔴 2026-11-29：⑩ 只判一个槽位（prio 最小者）⇒ 若另一轮的报告形状坏了，**没有任何判据看得见**
+    （⑩c 的 `STAFF_ROUNDS` 也只有 02:10/03:00/判断篇三个槽位，没有 10:00）。实测现场 =
+    `20261128\验收报告_早晨.md` 把「未验证」写成「哪些没验证 / 怎么验证」⇒ 形状不合五段口径却全程无声。
+    本条把**事实**报出来（`info["latest_report"]["sibling"]` + 一行 `·` 提示），**不判红** ——
+    要不要把早晨槽位升成硬判据（= 变严，需与 10:00 正本一起改）留给 03:00/老板，别在夜里单方面加尺子。
+    """
+    import pathlib as _pl
+    d = _pl.Path(REPORT_DIR_NEW) / str(day)
+    if not day or not d.is_dir():
+        return "", "", []
+    have = [(name, label, prio, d / name) for name, label, prio in REPORT_ROUND_SLOTS
+            if (d / name).is_file()]
+    if len(have) < 2:
+        return "", "", []
+    have.sort(key=lambda x: x[2])
+    name, label, _prio, p = have[1]          # 非判定对象那一份
+    try:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return name, label, []
+    return name, label, judge_report_shape(txt, "new")
 
 
 def report_section_missing(txt: str) -> list:
@@ -1904,6 +1947,127 @@ HEAL_DECL: dict = {
 #: 每任务最多回看多少份台账（7 天窗口 × 每日 1~2 份，留足余量；防目录长毛时读爆）。
 HEAL_LEDGER_MAX = 60
 
+# ── DEF-20261130-03（2026-11-30，老板批「A全按推荐」= 判据可多一条**可证**出口）──────────
+# 背景：`crypto-retry-1115` / `crypto-retry-1515` 是 `catchUp=skip`（"重试只对当天有意义"），
+# 引擎重启把在飞任务判 interrupted 后**不补跑** ⇒ ⑫ 从 11-24 / 11-29 一直红到今天，而数据侧
+# 已核实无缺口（`md_tools crypto status` 13 段全 ok）。这是**状态机/判据**缺陷，不是数据缺陷。
+#
+# 出口顺序**固定**（自愈证据优先，人工声明只能是最后一条）：
+#   ① **同业务日后续成功轮**（同一任务、同一天、槽位之后 started 且 status=success）
+#      —— 当天那次"重试"的目的已经被后续一轮达成，不需要人说话；
+#   ② **显式人工声明** `SKIP_HEAL_DECL`：必须写清 **谁 / 哪一轮 / 为什么**（三项缺一即无效）；
+#   ③ 两者都没有 ⇒ **仍判红**（负例 ⑫aw 钉住；不许用"反正没数据缺口"糊过去）。
+#: `catchUp=skip` 的任务清单（与 `apps\dsh_data_daily\tasks.json` 的 `catchUp` 字段对齐）
+SKIP_CATCHUP_TASKS: tuple = ("crypto-retry-1115", "crypto-retry-1515")
+
+#: 人工声明（**最后出口**）：{task: [{"slot": "YYYY-MM-DD HH:MM", "who": ..., "round": ..., "why": ...}]}
+#: `slot` 精确到分钟——声明只对**该槽位**生效，不会连带别的槽位（防止一条声明洗掉一串红）。
+#: ⚠️ 为什么 skip 任务没有别的出口（2026-12-02 核对，DEF-20261130-03）：引擎自动补跑只给
+#:    `catchUp=once`（`engine.js:672` 早退）、人工槽位补跑也拒绝非 once（`engine.js:405`
+#:    「该任务 catchUp 不是 once，不做槽位补跑记账」）⇒ **skip 任务永远拿不到 `catchUpFor`**，
+#:    历史槽位只能走 HEAL_DECL（不是"漏了一个出口"，是结构性限制）。
+SKIP_HEAL_DECL: dict = {
+    # 2026-11-24 15:15（runId `mwud0r1z-e6fbe4`）：引擎重启杀在飞 retry。**当天数据已完整**：
+    # 实测 import_log 2026-11-24 = 6,801 单元 / 242.3 万行 / 7 个数据集，与健康日 11-28 的
+    # 6,801 / 242.3 万**同级** ⇒ 当天 08:30 批已达成，这次 retry 是冗余重试 ⇒ 无遗留缺口。
+    # 2026-12-02：11-29 / 11-30 两条也在此声明（此前压着是因为数据真缺）——数据已由 30-05 的
+    # 12-01 补链补齐三层，证据见各条 `round`；`interrupted` 仍留痕，只清 `unresolved`。
+    "crypto-retry-1115": [
+        {"slot": "2026-11-29 11:15", "who": "Cleaner A(dev)",
+         "round": "2026-12-02 复核：DEF-20261130-05 的 12-01 18:00 补链读数（11-29/11-30 = 522 只 × "
+                  "全 8 档；事实层 13 单元 raw_short=0；--load-day 两日各 13 单元 rc=0；crypto status "
+                  "12 节 ok、水位 11-30 23:59）；本机事实层复核 11-29 = 13 单元 / 1,962,293 行"
+                  "（11-28 对照 1,962,312）",
+         "why": "调度引擎重启（2026-11-29 11:43:53 重启对账）杀在飞 retry（runId mx19ndhd-a9f2da）；"
+                "该业务日数据已由 12-01 补链补齐三层 ⇒ 槽位无遗留缺口"},
+        {"slot": "2026-11-30 11:15", "who": "Cleaner A(dev)",
+         "round": "2026-12-02 复核：DEF-20261130-05 的 12-01 18:00 补链读数（11-30 = 522 只 × 全 8 档；"
+                  "--load-day 2026-11-30 13 单元 rc=0）；本机事实层复核 11-30 = 13 单元 / 1,962,394 行"
+                  "（11-28 对照 1,962,312）",
+         "why": "调度引擎重启（2026-11-30 11:48:32 重启对账）杀在飞 retry（runId mx2p37yz-01983b）；"
+                "该业务日数据已由 12-01 补链补齐三层 ⇒ 槽位无遗留缺口"},
+    ],
+    "crypto-retry-1515": [
+        {"slot": "2026-11-24 15:15", "who": "Magic(dev)",
+         "round": "2026-11-30 复核：crypto.import_log 2026-11-24 = 6801 单元 / 242.3 万行 / 7 数据集",
+         "why": "引擎重启杀在飞 retry；当天数据已由 08:30 批完整落库（与健康日同级）⇒ 该槽位无遗留缺口"},
+    ],
+}
+
+
+def skip_catchup_heal(slot_dt, recs, decls) -> "tuple[bool, dict]":
+    """`catchUp=skip` 任务的中断槽位 → 可证已自愈？（纯函数；自检直接喂夹具）
+
+    返回 `(ok, info)`：`ok=True` ⇒ info 是留痕条目；`False` ⇒ `{"why": ...}`（负例要看得见）。
+    判据顺序**固定**（先自愈、后声明）：
+      ① 同业务日**后续成功轮**：`status=="success"` 且 `startedAt` 日期 == 槽位当天、且晚于槽位；
+      ② 显式声明：`slot` 精确匹配，且 `who`/`round`/`why` 三项**都**非空；
+      ③ 都没有 ⇒ False（保持判红）。
+    """
+    for _r in (recs or []):
+        _st = _r.get("startedAt")
+        if _st is None or _r.get("status") != "success":
+            continue
+        if _st.date() == slot_dt.date() and _st > slot_dt:
+            return True, {
+                "slot": slot_dt.strftime("%Y-%m-%d %H:%M"),
+                "healed_by": "same_day_success",
+                "covered_by": {"runId": _r.get("runId"),
+                               "started": _st.strftime("%Y-%m-%d %H:%M:%S"),
+                               "status": _r.get("status"),
+                               "exitCode": _r.get("exitCode")},
+                "why": "同业务日后续成功轮（槽位之后起跑）",
+            }
+    _want = slot_dt.strftime("%Y-%m-%d %H:%M")
+    for _d in (decls or []):
+        if str(_d.get("slot") or "").strip() != _want:
+            continue
+        _who, _rnd, _why = (str(_d.get(k) or "").strip() for k in ("who", "round", "why"))
+        if not (_who and _rnd and _why):
+            return False, {"why": "HEAL_DECL 无效：who / round / why 三项必须都写（缺一即无效）"}
+        return True, {"slot": _want, "healed_by": "decl",
+                      "decl": {"who": _who, "round": _rnd, "why": _why}}
+    return False, {"why": "catchUp=skip：同业务日无后续成功轮，且该槽位无有效 HEAL_DECL"}
+
+
+#: 声明里的 `round` 必须带**可核的补齐读数**（2026-12-02，DEF-20261202-03 走①保持现状后的**变严**）：
+#: 只写"已补齐/处理了"不算 —— 那种声明只把 ⑫ 洗绿、并不补数（本单红线）。可核形态任选其一：
+#: 行数（`1,962,293 行`）/ 单元或数据集条数（`13 单元`）/ 命令读数（`rc=0`、`PASS=`、`水位 …`）/
+#: `--load-day` 真跑记录。现状两条声明都带行数与 rc=0，通过。
+HEAL_EVIDENCE_RE = re.compile(
+    r"(\d[\d,]{2,}\s*行|\d+\s*单元|rc\s*[=:：]\s*0|PASS=|水位\s*\d|--load-day)")
+
+
+def heal_decl_issues(decls, tasks=SKIP_CATCHUP_TASKS) -> "list[str]":
+    """现网 `SKIP_HEAL_DECL` 的登记质量 → 问题列表（空 = 全部有效；纯函数，自检 ⑫bb 钉死）。
+
+    检查四件：① 任务在 `SKIP_CATCHUP_TASKS` 里；② `slot` 形如 `YYYY-MM-DD HH:MM` 且可解析；
+    ③ `who`/`round`/`why` 三项都非空；④ **`round` 里有可核的补齐读数**（行数/单元/rc=0/水位/
+    `--load-day`）—— 2026-12-02 加（DEF-20261202-03）：只写"已补齐"的声明**只洗绿不补数**，
+    是本单明令禁止的形态。任何一条不合格 ⇒ 该声明在 `skip_catchup_heal` 里**静默不生效**
+    （或根本查不到）⇒ ⑫ 又红一轮却看不出为什么。所以要有一条自检提前抓。
+    """
+    out: "list[str]" = []
+    from datetime import datetime as _dtx          # 模块级没有 _dt（本文件惯例是函数内局部导入）
+    for _task, _items in (decls or {}).items():
+        if _task not in tasks:
+            out.append(f"{_task}: 不在 SKIP_CATCHUP_TASKS")
+        for _d in (_items or []):
+            _slot = str(_d.get("slot") or "").strip()
+            try:
+                _dtx.strptime(_slot, "%Y-%m-%d %H:%M")
+            except ValueError:
+                out.append(f"{_task}: slot 格式非法（{_slot!r}）")
+            for _k in ("who", "round", "why"):
+                if not str(_d.get(_k) or "").strip():
+                    out.append(f"{_task} {_slot}: 缺 {_k}")
+            _rnd = str(_d.get("round") or "")
+            if _rnd.strip() and not HEAL_EVIDENCE_RE.search(_rnd):
+                out.append(f"{_task} {_slot}: round 缺**可核的补齐读数**（写行数/单元数/rc=0/水位/"
+                           f"`--load-day` 之一；只写『已补齐』不算 —— 声明只洗绿不补数是 DEF-20261202-03 红线）")
+    return out
+
+
 #: `机械_<phase>_<YYYYMMDD-HHMMSS>.json`（编排器台账命名，2026-10-14 起）
 _MECH_NAME_RE = re.compile(r"^机械_(?P<phase>[A-Za-z0-9_]+)_(?P<stamp>\d{8}-\d{6})\.json$")
 
@@ -2320,6 +2484,44 @@ def judge_tasks_reload(tasks_mtime, n_tasks_file: int, sched_log_text: str) -> t
                   % (detail["last_load_at"], n_load, detail["tasks_mtime"])), detail
 
 
+#: ⑫「历史空洞」补拉窗口建议的**唯一读数**（DEF-20261128-01 ②）。
+#: 为什么写死 111：crypto-batch 单轮实测 111 分钟（2026-11-24 08:57:02 起跑 → 10:48:11 完成，
+#: `scheduler.log`）。读数变化只改这一个常量；自检 ⑫-refill 钉住"文案里必须出现它"，
+#: 改文案忘记同步会被判红。
+CRYPTO_BATCH_RUN_MIN = 111
+#: 三个已知占用峰（建议里必须点出来，避免"给个时间却没避开就白等"）。
+BUSY_PEAKS = ("03:30 rawbackfill", "08:30 cryptobatch", "14:00 cryptoarchive")
+
+
+def refill_window_advice(task: str, n_slots: int = 1,
+                         oldest_age_h: float | None = None) -> str:
+    """⑫ 的**历史空洞**条目 → 一句**可执行**的补拉窗口建议（纯函数，自检 ⑫-refill 钉死）。
+
+    为什么要它（DEF-20261128-01 ②）：⑫ 原来只说「触发后中断 + 没有后续成功轮次覆盖该业务日」
+    —— 人读到的是"去看日志"，而真正该做的是"排一个独占窗口补那一天"。两类任务的补法不同：
+
+    · `crypto*`（crypto-batch / crypto-retry-*）：crypto-batch **每轮只处理当天业务日**
+      ⇒ 历史业务日的空洞**不会**被后续轮次自然覆盖（这就是 11-29/11-30 那两条一直红的机理），
+      必须一次独占写锁的补拉；单轮实测 111 分钟。
+    · 其它任务：给通用建议（≥2 小时独占窗口 + 用任务自己的补跑/补漏入口重跑该业务日）。
+
+    ⚠️ 只产出**建议文本**，不改任何判定：⑫ 照旧判红，转绿仍只认 `catchUpFor`/HEAL_DECL 两条出口。
+    """
+    age = ""
+    if oldest_age_h is not None and oldest_age_h > 0:
+        age = "；最早一个已欠 %.0f 小时" % oldest_age_h
+    if str(task).startswith("crypto"):
+        return ("补拉窗口建议：该业务日需一次**独占写锁**的补拉 —— crypto 链单轮实测 "
+                "%d 分钟（2026-11-24 实测），请留 ≥2 小时；可行时段 = 03:30 rawbackfill 之后 ~ "
+                "08:30 cryptobatch 之前，或 14:00 cryptoarchive 之后（避开 %s）；"
+                "夜间链**不会自愈**（crypto-batch 每轮只处理当天业务日），补完后本槽位才会"
+                "按 `catchUpFor`/HEAL_DECL 转绿%s"
+                % (CRYPTO_BATCH_RUN_MIN, " / ".join(BUSY_PEAKS), age))
+    return ("补拉窗口建议：留 ≥2 小时独占窗口（避开 %s），用该任务自己的补跑/补漏入口重跑该业务日；"
+            "补完后本槽位才会按 `catchUpFor`/HEAL_DECL 转绿%s"
+            % (" / ".join(BUSY_PEAKS), age))
+
+
 def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
                          mech_dir=None, fire_rcs: dict | None = None,
                          sched_state: dict | None = None, starts: dict | None = None,
@@ -2361,6 +2563,8 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
     rows: list = []
     fails: list[str] = []
     notes: list[str] = []
+    #: ⑫ 的「历史空洞」建议（DEF-20261128-01 ②）：机器可读一份，人读同时拼进红条目。
+    refill_advice: list[dict] = []
     for tid in sorted(tasks or {}):
         t = tasks[tid] or {}
         sch = t.get("schedule") or {}
@@ -2459,8 +2663,26 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
         def _try_heal(dt, detail):
             """中断槽位 → 已自愈？返回 True = 已自愈（不判红，但留下条目）。
 
-            ⚠️ 只对 `HEAL_DECL` **登记过**的任务生效；未登记 / 无覆盖证据 ⇒ False（保持判红）。
+            `catchUp=skip` 任务（DEF-20261130-03）走 `skip_catchup_heal` 的两条可证出口；
+            其余任务只对 `HEAL_DECL` **登记过**的生效；未登记 / 无证据 ⇒ False（保持判红）。
             """
+            if tid in SKIP_CATCHUP_TASKS:
+                _ok, _info = skip_catchup_heal(dt, recs, SKIP_HEAL_DECL.get(tid) or [])
+                if not _ok:
+                    unhealed_why.setdefault(dt, str(_info.get("why") or ""))
+                    return False
+                healed.append(dt)
+                healed_entries.append({
+                    "slot": _info["slot"],
+                    "killed_by": killed_by_hint(dt, st_row, restarts),
+                    "interrupt_evidence": detail,
+                    "covered_by": _info.get("covered_by") or {"decl": _info.get("decl")},
+                    "healed_by": _info.get("healed_by"),
+                    "evidence": [str(p) for p in (SCHED_RUNS_JSONL, SCHED_STARTS_JSONL,
+                                                  SCHED_STATE_JSON, SCHED_LOG)
+                                 if str(p) and pathlib.Path(p).exists()],
+                })
+                return True
             decl = HEAL_DECL.get(tid)
             if not decl or mech_rounds is None:
                 return False
@@ -2569,12 +2791,20 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
                                 ("；**后续成功轮次都不覆盖该业务日**：" + unhealed_why[dt])
                                 if dt in unhealed_why else "；**没有后续成功轮次**")
                 for dt in unresolved[:5])
+            # ⑫ 的「历史空洞」必须**可派工**：不只是"去看日志"，要给出补拉窗口建议
+            # （DEF-20261128-01 ②）。advisory 只拼人读文案 + 落进 info，**不改判红**。
+            _oldest = min(unresolved)
+            _age_h = max(0.0, (now - _oldest).total_seconds() / 3600.0)
+            _advice = refill_window_advice(tid, len(unresolved), _age_h)
+            refill_advice.append({"task": tid, "slots": len(unresolved),
+                                  "oldest": _oldest.strftime("%Y-%m-%d %H:%M"),
+                                  "age_h": round(_age_h, 1), "advice": _advice})
             fails.append("⑫ %s：cron `%s` 有 %d 个槽位**触发后中断**（%s）—— 触发后没有终态"
                          "（进程树被杀/引擎重启，如 2026-11-10 22:42 DSH 自动升级杀掉 research），"
                          "**且没有后续成功轮次覆盖该业务日**（带 `--补漏` 的任务若已被下一轮补上，"
                          "会判成「已自愈（留痕）」而不再判红；这里判红 = 真没补上）；"
-                         "先看 `scheduler.log` 与 `runs.jsonl`/`runs_started.jsonl`"
-                         % (tid, expr, len(unresolved), _why_all))
+                         "先看 `scheduler.log` 与 `runs.jsonl`/`runs_started.jsonl`；%s"
+                         % (tid, expr, len(unresolved), _why_all, _advice))
         if missing:
             fails.append("⑫ %s：cron `%s` 有 %d 个**到期槽位未触发**（%s）—— 调度器没有认领"
                          "这些槽位（引擎没起/cron 没命中/任务缺失），数据不会自己补"
@@ -2607,7 +2837,10 @@ def judge_slot_freshness(tasks: dict, fires: dict, start, end, now,
             "healed": [dict(e, task=r.get("task"))
                        for r in rows for e in (r.get("healed") or [])],
             "unresolved_interrupted": [{"task": r.get("task"), "slots": r.get("unresolved_interrupted")}
-                                       for r in rows if r.get("unresolved_interrupted")]}
+                                       for r in rows if r.get("unresolved_interrupted")],
+            # ⑫ 的「历史空洞」补拉窗口建议（DEF-20261128-01 ②）：派工方直接取这条，
+            # 不必再去日志里自己推"该排多长窗口、避开哪个峰"。
+            "refill_advice": refill_advice}
     return fails, info
 
 
@@ -2966,6 +3199,53 @@ def self_test() -> int:
        night_doc_missing("报告_每日质检", "系统复盘（开发轮）") == ["并发写者"])
     ck("㉘-3 两词齐 ⇒ 合格",
        night_doc_missing("报告_每日质检 并发写者", "系统复盘（开发轮）") == [])
+
+    # ── ㉞（2026-11-29 加）：⑩ 的**同日槽位定序**（02:10 件不许被 10:00 件按 mtime 洗白/遮蔽）──
+    #   现场=D-20261129：`20261128\验收报告.md`（04:13，五段齐）被 `验收报告_早晨.md`（10:03，
+    #   把「未验证」写成「哪些没验证 / 怎么验证」）按 mtime 盖掉 ⇒ ⑩ 判错对象、报假红；
+    #   反过来，若 02:10 件真坏了而早晨件写得漂亮，旧逻辑会**静默变绿**（更危险）。
+    #   负例：把 prio 改回只认 mtime ⇒ ㉞-1/㉞-2 必红。
+    _FIVE = ("# 验收报告 2026-11-28\n\n## 一、结论\n绿（0 红）\n\n## 二、判据数字\nopen 3→2\n\n"
+             "## 三、派了什么\n无\n\n## 四、未验证\n无\n\n## 五、下一步\n无\n\n")
+    _FIVE_OK = _FIVE + "填充" * 300
+    _FIVE_DRIFT = _FIVE.replace("## 四、未验证", "## 四、哪些没验证 / 怎么验证") + "填充" * 300
+    ck("㉞-0 夹具自检：合规件判齐、漂移件恰好缺「未验证」段",
+       judge_report_shape(_FIVE_OK, "new") == []
+       and judge_report_shape(_FIVE_DRIFT, "new") == ["缺「未验证」段"])
+    import tempfile as _tf, pathlib as _pl, os as _os
+    _keep = (globals().get("REPORT_DIR_NEW"), globals().get("REPORT_DIR"))
+    with _tf.TemporaryDirectory() as _td:
+        _tdp = _pl.Path(_td)
+        _nd = _tdp / "工作区" / "数据运维" / "20261128"
+        _nd.mkdir(parents=True)
+        _p02, _p10 = _nd / "验收报告.md", _nd / "验收报告_早晨.md"
+        globals()["REPORT_DIR_NEW"] = _tdp / "工作区" / "数据运维"
+        globals()["REPORT_DIR"] = _tdp / "工作区" / "无此目录"
+
+        def _put(p, txt, mt):
+            p.write_text(txt, encoding="utf-8")
+            _os.utime(p, (mt, mt))
+
+        # 情形①：02:10 件合规、10:00 件漂移且 mtime 更晚 ⇒ 判的必须是 02:10 件（⇒ 齐）
+        _put(_p02, _FIVE_OK, 1_000)
+        _put(_p10, _FIVE_DRIFT, 9_000)
+        _d1, _t1, _k1 = latest_report()
+        ck("㉞-1 同日 10:00 件 mtime 更晚且形状坏 ⇒ ⑩ 仍判 02:10 件（旧逻辑必红：假红 D-20261129）",
+           (_d1, _k1) == ("20261128", "new") and judge_report_shape(_t1, _k1) == [])
+        ck("㉞-3 非判定槽位（早晨轮）的形状事实要被报出来（`report_round_sibling`，只报不判）",
+           report_round_sibling("20261128")[0] == "验收报告_早晨.md"
+           and report_round_sibling("20261128")[2] == ["缺「未验证」段"])
+        # 情形②（反向控制）：02:10 件真坏、早晨件漂亮 ⇒ 不许被洗白
+        _put(_p02, _FIVE_DRIFT, 1_000)
+        _put(_p10, _FIVE_OK, 9_000)
+        _d2, _t2, _k2 = latest_report()
+        ck("㉞-2 02:10 件真缺段、早晨件合规且更晚 ⇒ ⑩ 照样判红（旧逻辑会静默变绿）",
+           (_d2, _k2) == ("20261128", "new") and judge_report_shape(_t2, _k2) == ["缺「未验证」段"])
+        _p10.unlink()
+        ck("㉞-4 只有一轮的产物 ⇒ `report_round_sibling` 返回空（不虚构另一轮）",
+           report_round_sibling("20261128") == ("", "", []))
+    globals()["REPORT_DIR_NEW"], globals()["REPORT_DIR"] = _keep
+
     # 🔴 2026-11-26（自动化改 dev 直跑）：④d 的必含词换成 dev 口径（`开发模式` + 夜间自主授权 + 待拍板清单），
     #   ④d-2 的两个锚词（`runs.jsonl` = 插件运行账本；`报告_每日质检` = 报告落盘口径）不变。
     #   负例必须能红：删掉「开发模式」/「夜间自主授权」/`runs.jsonl` 任一 ⇒ 判据要报出来（换口径 + 变严）。
@@ -3719,6 +3999,86 @@ def self_test() -> int:
                                      HEAL_DECL["research"])[0] is True
        and ledger_interrupt_evidence(_slot, _heal_sameday["research"],
                                      HEAL_DECL["research"])[0] is False)
+    # ⑫-refill（2026-12-01，DEF-20261128-01 ②）：⑫ 的「历史空洞」必须**可派工** ——
+    #   红条目里要带"该排多长窗口、避开哪个峰"，机器侧 `refill_advice` 要能直接取。
+    #   负例化身：把 `refill_window_advice()` 改回空串（或删掉文案里的实测分钟数/
+    #   避让峰/不会自愈）⇒ ⑫-refill-1 红；把非 crypto 分支也抄 crypto 文案 ⇒ ⑫-refill-2 红。
+    _adv_c = refill_window_advice("crypto-batch", 2, 60.0)
+    _adv_g = refill_window_advice("derive-1830", 1, 3.0)
+    ck("⑫-refill-1 crypto 历史空洞的建议含『独占写锁 / 实测 %d 分钟 / 避让三个峰 / 不会自愈 / 已欠 N 小时』"
+       % CRYPTO_BATCH_RUN_MIN,
+       ("补拉窗口建议" in _adv_c and ("%d 分钟" % CRYPTO_BATCH_RUN_MIN) in _adv_c
+        and "独占写锁" in _adv_c and "03:30 rawbackfill" in _adv_c
+        and "14:00 cryptoarchive" in _adv_c and "不会自愈" in _adv_c
+        and "已欠 60 小时" in _adv_c))
+    ck("⑫-refill-2 非 crypto 任务走通用建议（不许抄 crypto 的『每轮只处理当天业务日』机理）",
+       ("补拉窗口建议" in _adv_g and "crypto 链" not in _adv_g
+        and "每轮只处理当天业务日" not in _adv_g and "08:30 cryptobatch" in _adv_g))
+    ck("⑫-refill-3 判定本体把建议挂进 info.refill_advice，且中断红条目里同源可见",
+       ("refill_advice" in _i20 and bool(_i20["refill_advice"])
+        and any("补拉窗口建议" in f for f in _f20)
+        and _i20["refill_advice"][0]["advice"] in [f for f in _f20][0]))
+
+    # ── ⑫aw~⑫ba `catchUp=skip` 任务的可证出口（DEF-20261130-03，2026-11-30 老板批）─────────
+    #    两条出口顺序固定：① 同业务日**后续成功轮**（优先）② 显式 HEAL_DECL（谁/哪一轮/为什么）；
+    #    都没有 ⇒ 仍判红。负例必须能变红，否则这条就是"永久绿"。
+    _skip_slot = _dt11(2026, 11, 29, 11, 15)
+    _skip_late_ok = [{"runId": "ok1", "status": "success",
+                      "startedAt": _dt11(2026, 11, 29, 12, 40), "exitCode": 0}]
+    _skip_nextday = [{"runId": "ok2", "status": "success",
+                      "startedAt": _dt11(2026, 11, 30, 11, 15), "exitCode": 0}]
+    _skip_before = [{"runId": "ok3", "status": "success",
+                     "startedAt": _dt11(2026, 11, 29, 10, 0), "exitCode": 0}]
+    _skip_decl_ok = [{"slot": "2026-11-29 11:15", "who": "Magic(dev)",
+                      "round": "2026-11-29 12:40 手动补跑（runId ok1）",
+                      "why": "引擎重启杀在飞进程；当日数据已由 12:40 轮达成"}]
+    _skip_decl_bad = [{"slot": "2026-11-29 11:15", "who": "", "round": "x", "why": "y"}]
+    ck("⑫aw catchUp=skip 中断且**无后续成功轮、无声明** ⇒ 仍判红（不许借这条出口放宽）",
+       skip_catchup_heal(_skip_slot, [], [])[0] is False
+       and skip_catchup_heal(_skip_slot, [], [])[1].get("why"))
+    ck("⑫ax 同业务日**后续成功轮** ⇒ 可证已自愈（优先于人工声明，留 runId 痕）",
+       skip_catchup_heal(_skip_slot, _skip_late_ok, [])[0] is True
+       and skip_catchup_heal(_skip_slot, _skip_late_ok, [])[1].get("healed_by") == "same_day_success"
+       and (skip_catchup_heal(_skip_slot, _skip_late_ok, [])[1].get("covered_by") or {}).get("runId") == "ok1")
+    ck("⑫ay 次日成功轮 / 同日上午（槽位**之前**）成功轮 ⇒ 都不算（业务日 + 先后语义）",
+       skip_catchup_heal(_skip_slot, _skip_nextday, [])[0] is False
+       and skip_catchup_heal(_skip_slot, _skip_before, [])[0] is False)
+    ck("⑫az 声明缺 `who`（三项缺一）⇒ 无效、仍判红（不许自由文本糊过去）",
+       skip_catchup_heal(_skip_slot, [], _skip_decl_bad)[0] is False)
+    ck("⑫ba 完整声明（谁/哪一轮/为什么）⇒ 已自愈且留痕；**slot 不匹配**的声明不生效",
+       skip_catchup_heal(_skip_slot, [], _skip_decl_ok)[0] is True
+       and skip_catchup_heal(_skip_slot, [], _skip_decl_ok)[1].get("healed_by") == "decl"
+       and skip_catchup_heal(_dt11(2026, 11, 29, 15, 15), [], _skip_decl_ok)[0] is False)
+
+    # ── ⑫bb 现网 SKIP_HEAL_DECL 登记质量（2026-12-02，DEF-20261130-03 收尾）──────────────
+    #    背景：11-29/11-30 两条声明是**本次终于补上的最后出口**；一条 `who` 写残就会静默失效、
+    #    ⑫ 又红一轮却看不出为什么。判据 = 登记项本身可执行，不靠人眼（负例三向都能红）。
+    _decl_issues = heal_decl_issues(SKIP_HEAL_DECL)
+    ck("⑫bb 现网 SKIP_HEAL_DECL 每条都有效（任务在册 + slot 格式 + who/round/why 三项齐全）"
+       + (f"｜{_decl_issues}" if _decl_issues else ""), not _decl_issues)
+    _decl_bad1 = {"crypto-retry-1115": [{"slot": "2026-11-29 11:15", "round": "r", "why": "w"}]}
+    _decl_bad2 = {"crypto-retry-1115": [{"slot": "2026/11/29 11:15", "who": "w",
+                                        "round": "r", "why": "y"}]}
+    _decl_bad3 = {"not-a-skip-task": [{"slot": "2026-11-29 11:15", "who": "w",
+                                       "round": "r", "why": "y"}]}
+    _bad_all = (heal_decl_issues(_decl_bad1), heal_decl_issues(_decl_bad2),
+                heal_decl_issues(_decl_bad3))
+    ck("⑫bb-1 负例：抽掉 who / slot 格式非法 / 任务不在册 ⇒ 三种都点名（防静默失效）"
+       + (f"｜{_bad_all}" if not all(_bad_all) else ""),
+       any("缺 who" in x for x in _bad_all[0])
+       and any("slot 格式非法" in x for x in _bad_all[1])
+       and any("不在 SKIP_CATCHUP_TASKS" in x for x in _bad_all[2]))
+    # ⑫bb-2（2026-12-02，DEF-20261202-03 走①后的**变严**）：`round` 必须有可核的补齐读数。
+    #   理由：只写"已补齐"的声明**只洗绿、不补数**；这条把"声明质量"从三项格式提到"带读数"。
+    _decl_noev = {"crypto-retry-1115": [{"slot": "2026-11-29 11:15", "who": "w",
+                                         "round": "已补齐（没问题）", "why": "y"}]}
+    _decl_ok_ev = {"crypto-retry-1115": [{"slot": "2026-11-29 11:15", "who": "w",
+                                          "round": "补链 rc=0；事实层 1,962,293 行", "why": "y"}]}
+    _ev_pair = (heal_decl_issues(_decl_noev), heal_decl_issues(_decl_ok_ev))
+    ck("⑫bb-2 负例：`round` 只写『已补齐』⇒ 点名（声明必须带行数/单元/rc=0/水位读数；"
+       "只洗绿不补数是 DEF-20261202-03 红线）；带读数的那条必须绿"
+       + (f"｜{_ev_pair}" if not (any("可核的补齐读数" in x for x in _ev_pair[0]) and not _ev_pair[1]) else ""),
+       any("可核的补齐读数" in x for x in _ev_pair[0]) and not _ev_pair[1])
 
     # ── ⑫av 人读口径「关键 / 可选」拆分（2026-11-20 夜链任务 B，Lead 批方案 2）────────────
     #    背景：可选步 rc≠0 也计入 failed ⇒ verdict=FAIL 是**刻意**的（2026-10-14 起不许放宽），
@@ -4816,6 +5176,12 @@ def main() -> int:
             _age = 999
         _rmiss = judge_report_shape(_rt, _rkind)
         _rpt_info = {"date": _rd, "age_days": _age, "shape_missing": _rmiss, "carrier": _rkind}
+        # 同一 `<D>` 目录里**另一轮**的报告形状（只报不判）—— ⑩ 只判一个槽位，另一轮坏了没人看得见。
+        if _rkind == "new":
+            _sib_name, _sib_label, _sib_miss = report_round_sibling(_rd)
+            if _sib_name:
+                _rpt_info["sibling"] = {"name": _sib_name, "round": _sib_label,
+                                        "shape_missing": _sib_miss}
         if _age > 3:
             fails.append("⑩ 最新验收报告 %s 已 %d 天未更新（02:10/10:00 那轮没交付）" % (_rd, _age))
         if _rmiss:
@@ -5228,6 +5594,13 @@ def main() -> int:
             print("  ⑩ 质检报告交付下限（%s，%s 天前）：%s"
                   % (_rpt.get("date"), _rpt.get("age_days"),
                      ("缺 " + "；".join(_rs)) if _rs else "齐"))
+            _sib = _rpt.get("sibling") or {}
+            if _sib.get("name"):
+                _sm = _sib.get("shape_missing") or []
+                print("     · 同日另一轮 %s（%s）：%s（只报不判 —— 它的形状没有硬判据，"
+                      "要不要升成红留给 03:00/老板）"
+                      % (_sib.get("name"), _sib.get("round"),
+                         ("缺 " + "；".join(_sm)) if _sm else "齐"))
         for _r in (_pp.get("rows") or []):
             if not _r.get("paused") and _r.get("kind") == "expired":
                 print("     ⏰ %s：暂停已于 %s 到期（**已自动解冻 = 不算暂停**，但仍建议删文件）"

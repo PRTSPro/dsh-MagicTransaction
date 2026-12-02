@@ -4341,7 +4341,14 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
         #   deps=[]：与本轮 A 股数据零依赖（快讯是 7×24 自然日流，不读交易日历）。
         ("8f",  "⑧f快讯日更（默认关，见 _state\\日更\\启用_news.json）",
          P("落地", "快讯日更.py") + ["--gate"], [], False, 600),
-        ("8d",  "⑧公告事件派生", P("落地", "公告事件派生.py"), ["8c"], False, 900),
+        # 🔴 2026-12-02（DEF-20261129-01）：deps 由硬 `["8c"]` 改**软 `["~8c"]`**。
+        #   实测事故（11-27 周五 17:00）：8c 因「20261127 源 1197 / 入库 1194（差 3，超容差 2）」
+        #   rc=1 ⇒ 8d 被 skip ⇒ fin 三表停在 11-26；周末无 ingest ⇒ 直到 11-29 才人工
+        #   `--full-window` 补上（11-27/28 的 4+2 行）。
+        #   8d 只读 `ann_master`（不读 8c 的返回值）：8c 失败时它仍能投影**已落行**；
+        #   真缺口由 8d 自己的 `coverage_gap`（窗口内任一天无 ann_master 覆盖且非合法空天）
+        #   fail-closed，`ann_master` 侧的数据缺失由 A1~A4 管 ⇒「8c 红、8d 绿」是正确形态。
+        ("8d",  "⑧公告事件派生", P("落地", "公告事件派生.py"), ["~8c"], False, 900),
         # 🔴 2026-11-11 加（DEF-20261110-86 · 走 A 接线，**默认关**）：这是「声明 ≠ 接线」的第三例。
         #   病灶：`公告PDF归档.py` 在仓（`--dry-run`/`--max` 齐全），但 `日更机械.py` 与
         #   `apps\dsh_data_daily\tasks.json` 里 **"公告PDF" 命中 0 次** ⇒ 公告正文 PDF 从未被
@@ -7016,6 +7023,22 @@ def _selftest() -> int:
         _rst["b2"][2] and _rst["b2"][2][-1].endswith("原始层质检.py"), str(_rst["b2"][2]))
 
     # ══════════════════════════════════════════════════════════════════════════
+    # ㉔d ⑧d（公告事件派生）对 ⑧c 必须是**软依赖 `~8c`**（**DEF-20261129-01**，2026-12-02）
+    #   病灶：11-27 8c 差 3 条超容差 rc=1 ⇒ 8d 硬依赖被 skip ⇒ fin 停在 11-26；
+    #   周末无 ingest ⇒ 直到 11-29 人工全窗重投影。8d 只读 ann_master，8c 失败时
+    #   仍能投影已落行；真缺口由 8d 的 coverage_gap 与 A1~A4 管。
+    #   负例：把 `~8c` 改回 `8c` ⇒ 下面第一条立刻红（unmet_deps 会返回 ["8c"]）。
+    # ══════════════════════════════════════════════════════════════════════════
+    _rst8 = {s[0]: s for s in build_steps("ingest", "20260101", "2026-01-01")}
+    chk("㉔d ⑧d 对 ⑧c 是**软依赖 `~8c`**（8c 失败也参考派生；改回 `8c` 即红）",
+        _rst8.get("8d") is not None and "~8c" in _rst8["8d"][3],
+        f"实得 8d 依赖={_rst8.get('8d', (None,) * 5)[3]}")
+    chk("㉔d-2 软依赖语义：8c 失败时 8d **不被挡**（硬依赖则会挡）",
+        unmet_deps(_rst8["8d"][3], {"8c"}) == []
+        and unmet_deps(["8c"], {"8c"}) == ["8c"],
+        (_rst8["8d"][3], unmet_deps(["8c"], {"8c"})))
+
+    # ══════════════════════════════════════════════════════════════════════════
     # ㉕ b4「全项目门禁」步超时必须按**实测整轮 p95** 定（**DEF-20261103-09**，2026-11-05）
     #   病灶：预算 2400s **低于实测整轮 p50（2541.4s）** ⇒ 11-03/11-04 两晚 rc=124、
     #   elapsed 打满 2400.0s；顺序执行 ⇒ 后半程的域**一个都没跑**（"看起来只是 b4 红"）。
@@ -8206,6 +8229,43 @@ def _selftest() -> int:
         _d4 = resume_decision("cryptobatch", "2026-11-30", ["b0", "b1"], root=_croot)
         chk("⑳r-4 域隔离：cryptobatch 没有游标 ⇒ 全跑，不被 cryptoarchive 的游标影响",
             _d4["cursor"] == "missing" and not _d4["skip"], _d4)
+        # ⑳r-6 🔴 2026-12-02（DEF-20261112-11 ②）：acceptance 点名的是「注入 b6 失败后 --phase cryptobatch
+        #   --resume 只执行未完成步、b0~b4 不重跑」，但 b5/b6 已于 2026-10-31 拆到 cryptoarchive（14:00）⇒
+        #   把同一条语义**钉在 cryptobatch 相位本身**：注入 b1 失败，已 ok 的 b0b/b0c/b0d 必须不重跑。
+        #   `b0` 走数据复核（`_resume_data_ok` 查 raw 目录）⇒ 它 skip 与否取决于真实落盘，
+        #   所以断言写成「与复核结论一致」，而不是写死 skip —— 这样用例不依赖某天的 raw 是否还在。
+        _cpb = cursor_file("cryptobatch", _croot)     # cryptobatch 是**另一个**游标文件（按相位分文件）
+        _cpb.parent.mkdir(parents=True, exist_ok=True)
+
+        def _wcur_b(doc):
+            _cpb.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+        _wcur_b({"schema": CURSOR_SCHEMA, "phase": "cryptobatch", "day": "2026-11-30",
+                 "steps": {"b0": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b0b": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b0c": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b0d": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b1": {"state": "fail", "rc": 1, "at": "t1", "elapsed_s": 1}}})
+        _d6 = resume_decision("cryptobatch", "2026-11-30",
+                              ["b0", "b0b", "b0c", "b0d", "b1", "b2"], root=_croot)
+        _ok_b0, _why_b0 = _resume_data_ok("b0", "2026-11-30")
+        _exp_skip = sorted(["b0b", "b0c", "b0d"] + (["b0"] if _ok_b0 else []))
+        _exp_run = (["b1", "b2"] if _ok_b0 else ["b0", "b1", "b2"])
+        chk("⑳r-6（11-12-11 ②）注入 b1 失败 + 游标 b0b/b0c/b0d ok ⇒ `--resume` 只跑 b1 及下游，"
+            "b0b~b0d 不重跑；b0 按数据复核结论（真落盘才跳）",
+            _d6["cursor"] == "ok" and sorted(_d6["skip"]) == _exp_skip
+            and _d6["run"] == _exp_run, (_d6, _why_b0))
+        # 负例（能变红）：把 b1 也记成 ok ⇒ 它会被一起跳过 ⇒ 上面的 run 断言立刻红。
+        _wcur_b({"schema": CURSOR_SCHEMA, "phase": "cryptobatch", "day": "2026-11-30",
+                 "steps": {"b0": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b0b": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b0c": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b0d": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1},
+                           "b1": {"state": "ok", "rc": 0, "at": "t1", "elapsed_s": 1}}})
+        _d7 = resume_decision("cryptobatch", "2026-11-30",
+                              ["b0", "b0b", "b0c", "b0d", "b1", "b2"], root=_croot)
+        chk("⑳r-6' 反证：b1 也记 ok ⇒ 它必须进 skip（证明上一条不是恒真）",
+            "b1" in _d7["skip"] and _d7["run"] == ([ "b2"] if _ok_b0 else ["b0", "b2"]), _d7)
         _va = summarize([{"id": "b1", "rc": 1, "state": "fail", "critical": True}])
         _vb = summarize([{"id": "b1", "rc": 0, "state": "ok", "critical": True}])
         chk("⑳r-5 域 A 失败不影响域 B：两个域各自 summarize 互不污染（A=FAIL / B=PASS）",
