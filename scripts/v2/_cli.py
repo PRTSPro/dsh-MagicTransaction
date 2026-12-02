@@ -154,7 +154,7 @@ def normalize_flags(argv, known=()) -> list[str]:
 
 
 def guard(argv, known=(), usage="", value_flags=(), command="", allow_positional=True,
-          subcommands=(), examples=(), flag_help=None, show_exits=False):
+          subcommands=(), examples=(), flag_help=None, show_exits=False, multi_flags=()):
     """校验命令行参数。命中即 SystemExit(0/2)，否则原样返回 argv。
 
     `subcommands` / `examples` / `flag_help` 是**可选**的结构化帮助（2026-10-20 批 B）：
@@ -212,7 +212,15 @@ def guard(argv, known=(), usage="", value_flags=(), command="", allow_positional
                     print(f"bad_args: {command} {a} 缺少值（--help 看用法）", file=sys.stderr)
                     _done(2)
                     raise SystemExit(2)
+                # 🔴 2026-12-01（DEF-20261201-06）：**多值旗标**（multi_flags）——
+                #    历史行为是"每个取值旗标只吃一个值"，于是 --accept A B 里的 B 掉进位置参数
+                #    被 allow_positional=False 拒（实测：缺陷单签字通道因此"多张同时待签"时死锁）。
+                #    multi_flags 里的旗标会**连续吃**值，直到遇到下一个 - 开头的 token 或用完。
+                #    缺省空 ⇒ 与本参数引入前逐字相同（不影响任何既有 CLI）。
                 i += 2
+                if a in multi_flags:
+                    while i < len(argv) and not argv[i].startswith("-"):
+                        i += 1
                 continue
             i += 1
             continue
@@ -225,7 +233,8 @@ def guard(argv, known=(), usage="", value_flags=(), command="", allow_positional
 
 
 def guard_argv(known=(), usage="", value_flags=(), command="", allow_positional=True,
-               subcommands=(), examples=(), flag_help=None, show_exits=False):
+               subcommands=(), examples=(), flag_help=None, show_exits=False,
+               multi_flags=()):
     """同 guard，但直接取 `sys.argv[1:]`；**归一后的 argv 回写 `sys.argv`**。
 
     回写的原因：一批脚本（`研报日更` / `门禁` 等）在 `guard_argv` 之后用 `argparse.parse_args()`
@@ -233,7 +242,7 @@ def guard_argv(known=(), usage="", value_flags=(), command="", allow_positional=
     """
     raw = list(sys.argv[1:])
     argv = guard(raw, known, usage, value_flags, command, allow_positional,
-                 subcommands, examples, flag_help, show_exits)
+                 subcommands, examples, flag_help, show_exits, multi_flags=multi_flags)
     if argv != raw:
         sys.argv[1:] = argv
     return argv
@@ -257,7 +266,10 @@ def emit_envelope(command: str, ok: bool, data=None, code: str = "", msg: str = 
 
     格式（**逐字节冻结**，与 `落地\加密事实层.py` / `加密日更.py` 历史上的私有副本一致）::
 
-        {"schema": 1, "ok": <bool>, "command": "<CMD>"[, "data": …][, "code": …][, "msg": …]}
+        {"schema": 1, "ok": <bool>, "command": "<CMD>"[, "data": …][, "error": {"code","message"}][, "code": …][, "msg": …]}
+
+    失败形态（`ok=false` 且给了 code/msg）= **嵌套 `error{code,message}`**（`契约冻结清单` §1.A，
+    2026-11-30 DEF-20261110-80 补齐）+ 扁平 `code`/`msg` 兼容至 2027-02-28。
 
     （`extra=` 把键原样并进顶层、排在 data/code/msg 之后；不传 ⇒ 输出逐字节不变 —— 2026-11-13）
 
@@ -278,6 +290,12 @@ def emit_envelope(command: str, ok: bool, data=None, code: str = "", msg: str = 
     doc = {"schema": 1, "ok": bool(ok), "command": command}
     if data is not None:
         doc["data"] = data
+    if code or msg:
+        # 失败形态按 `契约冻结清单` §1.A：`error{code,message}`（2026-11-30，DEF-20261110-80）——
+        # 共享实现此前只给扁平 code/msg，与清单相反；现补嵌套形态。
+        # 扁平 `code`/`msg` **保留作兼容至 2027-02-28**（下游有按 code 等值匹配的消费方），
+        # 到期后只留嵌套（改期须走契约冻结清单「只许加不许改」流程）。
+        doc["error"] = {"code": code, "message": msg}
     if code:
         doc["code"] = code
     if msg:
@@ -331,6 +349,24 @@ def _self_test() -> int:
         chk("guard_argv 回写 sys.argv", got == ["--日期", "x"] and sys.argv[1:] == ["--日期", "x"])
     finally:
         sys.argv[1:] = argv_saved
+
+    # ⑧ 失败 envelope 形态（2026-11-30，DEF-20261110-80）：必须带 `error{code,message}`
+    #    （`契约冻结清单` §1.A），同时保留扁平 `code`/`msg` 作兼容；成功 envelope 不带 error。
+    import contextlib as _ctx
+    import io as _io
+    import json as _json
+    _buf = _io.StringIO()
+    with _ctx.redirect_stdout(_buf):
+        emit_envelope("selftest", False, code="bad", msg="boom")
+    _doc = _json.loads(_buf.getvalue())
+    chk("失败 envelope 带 error{code,message}（并保留 code/msg 兼容）",
+        (_doc.get("error") or {}).get("code") == "bad"
+        and (_doc.get("error") or {}).get("message") == "boom"
+        and _doc.get("code") == "bad" and _doc.get("msg") == "boom")
+    _buf2 = _io.StringIO()
+    with _ctx.redirect_stdout(_buf2):
+        emit_envelope("selftest", True, data={"x": 1})
+    chk("成功 envelope 不带 error", "error" not in _json.loads(_buf2.getvalue()))
 
     bad = [n for n, ok in cases if not ok]
     for n, ok in cases:

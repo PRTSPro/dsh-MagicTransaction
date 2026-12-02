@@ -188,6 +188,50 @@ def load_baseline() -> dict:
     return {}
 
 
+def _tid_of(tickets: list[dict], d: str) -> str:
+    """目录名 → 单据 id（签字时按 id 匹配；目录名是 YYYYMMDD-NN，id 是 DEF-YYYYMMDD-NN）。"""
+    for t in tickets:
+        if t["dir"] == d:
+            return str(t["front"].get("id") or d)
+    return d
+
+
+def merge_signed(new_state: dict, base: dict, tickets: list[dict],
+                 accept: set[str]) -> list[str]:
+    """本次签字**真正覆盖到**的目录（纯函数，--self-test 直连断言）。
+
+    口径：某目录的 acceptance 基线 hash 与当前不同、**且**该单 id 在 accept 里 ⇒ 记为已签。
+    这也是"多张同时待签不再互相死锁"的判据核心：只把**已签**的那些写成新 hash，
+    其余保留基线旧 hash（绝不顺带 bless 未签的改动）。
+    """
+    out: list[str] = []
+    old_acc = base.get("acceptance", {}) or {}
+    for d, sha in (new_state.get("acceptance") or {}).items():
+        prev = old_acc.get(d)
+        if prev is not None and prev != sha and _tid_of(tickets, d) in accept:
+            out.append(d)
+    return out
+
+
+def _apply_signed(new_state: dict, base: dict, tickets: list[dict], accept: set[str],
+                  signer: str, sign_why: str) -> list[str]:
+    """落签字流水 + **按已签目录**更新基线（未签的目录保留旧 hash），返回已签目录。"""
+    signed = merge_signed(new_state, base, tickets, accept)
+    if not signed:
+        return []
+    for d in list(new_state["acceptance"]):
+        if d not in signed:
+            if d in (base.get("acceptance") or {}):
+                new_state["acceptance"][d] = base["acceptance"][d]
+            if d in (base.get("evidence") or {}):
+                new_state["evidence"][d] = base["evidence"][d]
+    _write_signature_log(accept, base, new_state, signer, sign_why)
+    BASELINE.parent.mkdir(parents=True, exist_ok=True)
+    BASELINE.write_text(json.dumps(new_state, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"  基线已按签字更新（{len(signed)} 个目录入基线；未签字的改动不进基线）")
+    return signed
+
+
 def check_fingerprints(tickets: list[dict], base: dict, accept: set[str]) -> tuple[list[str], dict]:
     """D5/D6：证据不可改；验收判据行不可悄悄改（`--accept ID` 是显式签字通道）。"""
     fails: list[str] = []
@@ -317,6 +361,31 @@ def self_test() -> int:
         cases.append(("负例：验收判据被改必须判红", any("验收判据被改动" in x for x in f3), str(f3[:1])))
         f3b, _ = check_fingerprints(t3, base, {"DEF-20261016-01"})
         cases.append(("负例修正：--accept 签字后放行", not any("验收判据被改动" in x for x in f3b), str(f3b[:1])))
+
+        # ── DEF-20261201-06（2026-12-01）：**多张同时待签不再互相死锁** ──────────────────
+        # 病灶：旧实现"只要还有别的 D6 不匹配就不落签字/不写基线"，而多 ID 又被 guard 拒
+        # ⇒ 3 张同时改过 acceptance 时，没有任何一次调用能让它们转绿（实测靠人工回退才解开）。
+        # 新口径：merge_signed() **只把已签目录写成新 hash**，其余保留基线旧 hash
+        # ⇒ 逐张签可累积；未签的仍 FAIL（谁也不能靠签一张拿绿）。
+        _b = {"evidence": {}, "acceptance": {f"2026010{i}-01": "old%d" % i for i in range(1, 4)}}
+        _ns = {"evidence": {}, "acceptance": {f"2026010{i}-01": "new%d" % i for i in range(1, 4)}}
+        _tk = [{"dir": f"2026010{i}-01", "front": {"id": f"DEF-2026010{i}-01"}} for i in range(1, 4)]
+        _one = merge_signed(_ns, _b, _tk, {"DEF-20260101-01"})
+        cases.append(("多张待签：只签一张 ⇒ 只有那一张入基线（其余保留旧 hash，不被顺带 bless）",
+                      _one == ["20260101-01"], str(_one)))
+        _all = merge_signed(_ns, _b, _tk, {f"DEF-2026010{i}-01" for i in range(1, 4)})
+        cases.append(("多张待签：一次签三张 ⇒ 三张都入基线（多 ID 形态）",
+                      sorted(_all) == ["20260101-01", "20260102-01", "20260103-01"], str(sorted(_all))))
+        _none = merge_signed(_ns, _b, _tk, set())
+        cases.append(("负例：不给 accept ⇒ 一个都不入基线（不许白拿）", _none == [], str(_none)))
+        # guard 层：--accept A B 多值必须被放行（旧实现 ⇒ bad_args「多余的位置参数」）
+        from _cli import guard as _g  # noqa: PLC0415
+        _want = ["--accept", "A", "B", "--by", "s", "--why", "w"]
+        _argv = _g(list(_want), ["--accept", "--by", "--why"], "u",
+                   ["--accept", "--by", "--why"], "t", False,
+                   multi_flags=("--accept",))
+        cases.append(("guard 层：--accept A B 多值被放行（旧实现 ⇒ bad_args 多余位置参数）",
+                      _argv == _want, str(_argv)))
 
         # 负例：证据被覆盖
         (good / "证据_x.txt").write_text("被改过的证据\n", encoding="utf-8")
@@ -487,9 +556,20 @@ def main() -> int:
     base = load_baseline()
     f2, new_state = check_fingerprints(tickets, base, accept)
     fails.extend(f2)
-    if accept and not fails:
-        _write_signature_log(accept, base, new_state, signer, sign_why)
-
+    # 🔴 2026-12-01（`DEF-20261201-06`）：**签字通道不再"多张待签即死锁"**。
+    #
+    # 旧实现：`if accept and not fails:` —— 只要库里还有**别的** D6 不匹配，本次签字就既不落流水、
+    # 也不写基线 ⇒ 3 张同时待签时**没有任何一次调用**能让它们转绿（当天实测：只能把其它单临时
+    # 回退成基线文、逐张签；18-01 还出现过"单内写已签、基线仍是旧 hash"）。
+    #
+    # 新口径（**不放宽 D6**，只是把"逐张签字"变成可累积）：
+    #   · **只把本次 `accept` 覆盖到的 dir 写成新 hash**；其余 dir **保留基线旧 hash**
+    #     ⇒ 绝不顺带 bless 未签字的改动（那才是真正的放宽）；
+    #   · 本次覆盖到改动 ⇒ 落签字流水 + 立即写基线 ⇒ 下一轮只需签剩下的；
+    #   · 其它 D6 仍逐条进 `fails`（整体仍 rc=1）⇒ 谁也不能靠"签一张"拿到绿。
+    _signed = merge_signed(new_state, base, tickets, accept)
+    if _signed:
+        _apply_signed(new_state, base, tickets, accept, signer, sign_why)
     stale_fails, warns, sched = check_stale(tickets, stale_days, date.today())
     fails.extend(stale_fails)
     # D8（2026-11-05）：在册单的正文状态行必须与 frontmatter 一致（`list` vs `show` 不许打架）
@@ -540,5 +620,7 @@ if __name__ == "__main__":
             _sys_q.path.insert(0, _d_q)
     from _cli import guard_argv as _guard_q
     _guard_q(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
-              command="缺陷单体检", allow_positional=False)
+              command="缺陷单体检", allow_positional=False,
+              # DEF-20261201-06：签字通道允许多个 ID（check_fingerprints 本来就按集合工作）
+              multi_flags=("--accept",))
     sys.exit(main())
