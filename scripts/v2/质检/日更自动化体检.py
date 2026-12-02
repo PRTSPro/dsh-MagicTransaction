@@ -2030,12 +2030,22 @@ def skip_catchup_heal(slot_dt, recs, decls) -> "tuple[bool, dict]":
     return False, {"why": "catchUp=skip：同业务日无后续成功轮，且该槽位无有效 HEAL_DECL"}
 
 
+#: 声明里的 `round` 必须带**可核的补齐读数**（2026-12-02，DEF-20261202-03 走①保持现状后的**变严**）：
+#: 只写"已补齐/处理了"不算 —— 那种声明只把 ⑫ 洗绿、并不补数（本单红线）。可核形态任选其一：
+#: 行数（`1,962,293 行`）/ 单元或数据集条数（`13 单元`）/ 命令读数（`rc=0`、`PASS=`、`水位 …`）/
+#: `--load-day` 真跑记录。现状两条声明都带行数与 rc=0，通过。
+HEAL_EVIDENCE_RE = re.compile(
+    r"(\d[\d,]{2,}\s*行|\d+\s*单元|rc\s*[=:：]\s*0|PASS=|水位\s*\d|--load-day)")
+
+
 def heal_decl_issues(decls, tasks=SKIP_CATCHUP_TASKS) -> "list[str]":
     """现网 `SKIP_HEAL_DECL` 的登记质量 → 问题列表（空 = 全部有效；纯函数，自检 ⑫bb 钉死）。
 
-    检查三件：① 任务在 `SKIP_CATCHUP_TASKS` 里；② `slot` 形如 `YYYY-MM-DD HH:MM` 且可解析；
-    ③ `who`/`round`/`why` 三项都非空。任何一条不合格 ⇒ 该声明在 `skip_catchup_heal` 里
-    **静默不生效**（或根本查不到）⇒ ⑫ 又红一轮却看不出为什么。所以要有一条自检提前抓。
+    检查四件：① 任务在 `SKIP_CATCHUP_TASKS` 里；② `slot` 形如 `YYYY-MM-DD HH:MM` 且可解析；
+    ③ `who`/`round`/`why` 三项都非空；④ **`round` 里有可核的补齐读数**（行数/单元/rc=0/水位/
+    `--load-day`）—— 2026-12-02 加（DEF-20261202-03）：只写"已补齐"的声明**只洗绿不补数**，
+    是本单明令禁止的形态。任何一条不合格 ⇒ 该声明在 `skip_catchup_heal` 里**静默不生效**
+    （或根本查不到）⇒ ⑫ 又红一轮却看不出为什么。所以要有一条自检提前抓。
     """
     out: "list[str]" = []
     from datetime import datetime as _dtx          # 模块级没有 _dt（本文件惯例是函数内局部导入）
@@ -2051,6 +2061,10 @@ def heal_decl_issues(decls, tasks=SKIP_CATCHUP_TASKS) -> "list[str]":
             for _k in ("who", "round", "why"):
                 if not str(_d.get(_k) or "").strip():
                     out.append(f"{_task} {_slot}: 缺 {_k}")
+            _rnd = str(_d.get("round") or "")
+            if _rnd.strip() and not HEAL_EVIDENCE_RE.search(_rnd):
+                out.append(f"{_task} {_slot}: round 缺**可核的补齐读数**（写行数/单元数/rc=0/水位/"
+                           f"`--load-day` 之一；只写『已补齐』不算 —— 声明只洗绿不补数是 DEF-20261202-03 红线）")
     return out
 
 
@@ -4054,6 +4068,17 @@ def self_test() -> int:
        any("缺 who" in x for x in _bad_all[0])
        and any("slot 格式非法" in x for x in _bad_all[1])
        and any("不在 SKIP_CATCHUP_TASKS" in x for x in _bad_all[2]))
+    # ⑫bb-2（2026-12-02，DEF-20261202-03 走①后的**变严**）：`round` 必须有可核的补齐读数。
+    #   理由：只写"已补齐"的声明**只洗绿、不补数**；这条把"声明质量"从三项格式提到"带读数"。
+    _decl_noev = {"crypto-retry-1115": [{"slot": "2026-11-29 11:15", "who": "w",
+                                         "round": "已补齐（没问题）", "why": "y"}]}
+    _decl_ok_ev = {"crypto-retry-1115": [{"slot": "2026-11-29 11:15", "who": "w",
+                                          "round": "补链 rc=0；事实层 1,962,293 行", "why": "y"}]}
+    _ev_pair = (heal_decl_issues(_decl_noev), heal_decl_issues(_decl_ok_ev))
+    ck("⑫bb-2 负例：`round` 只写『已补齐』⇒ 点名（声明必须带行数/单元/rc=0/水位读数；"
+       "只洗绿不补数是 DEF-20261202-03 红线）；带读数的那条必须绿"
+       + (f"｜{_ev_pair}" if not (any("可核的补齐读数" in x for x in _ev_pair[0]) and not _ev_pair[1]) else ""),
+       any("可核的补齐读数" in x for x in _ev_pair[0]) and not _ev_pair[1])
 
     # ── ⑫av 人读口径「关键 / 可选」拆分（2026-11-20 夜链任务 B，Lead 批方案 2）────────────
     #    背景：可选步 rc≠0 也计入 failed ⇒ verdict=FAIL 是**刻意**的（2026-10-14 起不许放宽），
