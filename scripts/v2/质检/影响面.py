@@ -60,17 +60,30 @@ RC_UNMATCHED = 4          # 与门禁 `--affect` 的"未登记输入面"同码�
 
 def norm_path(p: str) -> str:
     r"""路径归一：相对仓根、`/` 分隔。**仓外路径原样保留**（用它的绝对形式），
-    这样 `D:/A-data/fact/crypto` 这类事实层路径仍能与 `inputs` 做前缀比较。"""
+    这样 `D:/A-data/fact/crypto` 这类事实层路径仍能与 `inputs` 做前缀比较。
+
+    🔴 2026-12-02（worktree 双根缺口）：**同时认 `CODE_ROOT` 与 `ROOT`** ——
+    只认 CODE_ROOT ⇒ 主仓老文件（车道没检出/在后面）被判仓外、原样返回 ⇒ 命中不了输入面；
+    只认 ROOT ⇒ 车道里新加的文件同样命中不了。两个根都试，命中哪个就剥哪个前缀。
+    """
     raw = str(p or "").replace("\\", "/").strip().strip('"').strip("'")
     if not raw:
         return ""
     ap = Path(raw)
+    roots = [CODE_ROOT] if CODE_ROOT == ROOT else [CODE_ROOT, ROOT]
     if not ap.is_absolute():
-        ap = CODE_ROOT / raw
-    try:
-        return str(ap.resolve().relative_to(CODE_ROOT)).replace("\\", "/")
-    except (ValueError, OSError):
-        return raw.replace("\\", "/")
+        for r in roots:
+            if (r / raw).exists():
+                ap = r / raw
+                break
+        else:
+            ap = CODE_ROOT / raw
+    for r in roots:
+        try:
+            return str(ap.resolve().relative_to(r)).replace("\\", "/")
+        except (ValueError, OSError):
+            continue
+    return raw.replace("\\", "/")
 
 
 def _carrier(gate) -> str:
@@ -419,6 +432,23 @@ def _self_test() -> int:
     chk("⑨ **真实仓** `门禁.py::DOMAIN_INPUTS` 必须解析出 >0 条，且 `scripts/v2/CLI注册表.py` 命中"
         "「CLI 契约」+「CLI 注册表」（旧版 literal_eval 整张退化成 inputs=0 ⇒ 本条件必红）",
         _real_ok, _real_detail)
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ⑩ **worktree 双根**（2026-12-02，Magic 实测报单）：`norm_path` 必须同时剥 CODE_ROOT 与 ROOT。
+    #    病灶：绝对路径落在 ROOT（主仓）时，只认 CODE_ROOT ⇒ 原样返回绝对串 ⇒ 命中不了任何输入面
+    #    ⇒ 报「N 条路径没有任何域登记输入面」。负例 = 把 roots 收回单根 ⇒ ⑩ 必红。
+    # ══════════════════════════════════════════════════════════════════════════
+    _orig_cr = globals()["CODE_ROOT"]
+    try:
+        globals()["CODE_ROOT"] = ROOT / "_state" / "__droot_probe__"   # 一个存在但不同的"代码根"
+        _n_abs = norm_path(str(ROOT / "scripts" / "v2" / "质检" / "门禁.py"))
+        _n_rel = norm_path("scripts/v2/质检/门禁.py")
+    finally:
+        globals()["CODE_ROOT"] = _orig_cr
+    chk("⑩ 双根：绝对路径在 ROOT 下、相对路径按 ROOT 兜底 ⇒ 都归一成 `scripts/v2/质检/门禁.py`"
+        "（只认 CODE_ROOT ⇒ 绝对路径原样返回、相对路径按不存在的车道根解 ⇒ 本条件必红）",
+        _n_abs == "scripts/v2/质检/门禁.py" and _n_rel == "scripts/v2/质检/门禁.py",
+        (_n_abs, _n_rel))
 
     ok = sum(1 for _, c, _ in checks if c)
     print(f"【{COMMAND} 自检】{len(checks)} 例")

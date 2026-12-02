@@ -2255,7 +2255,16 @@ def affect_path_errors(paths) -> 'list[str]':
             continue
         ap = Path(s)
         if not ap.is_absolute():
-            ap = CODE_ROOT / s
+            # 🔴 2026-12-02（worktree 双根缺口，Magic 实测报单）：相对路径**同时认**
+            #   `CODE_ROOT`（跑哪份代码）与 `ROOT`（台账/数据在哪）——
+            #   · 车道里**新加**的文件只在 CODE_ROOT；
+            #   · 主仓里**老**的文件只在 ROOT（worktree 可能没检出/在后面）。
+            #   只认其中一个 ⇒ 另一边一律判「不存在」⇒ 那个车道的每一条改动都验不了
+            #   （现场：传相对路径报不存在、传工作树绝对路径报"没有任何域登记输入面"）。
+            cand = [CODE_ROOT / s] + ([ROOT / s] if ROOT != CODE_ROOT else [])
+            if not any(c.exists() for c in cand):
+                errs.append(f"{s}（不存在：CODE_ROOT 与 ROOT 都找不到）")
+            continue
         if not ap.exists():
             errs.append(f"{s}（不存在）")
     return errs
@@ -3487,6 +3496,32 @@ def _self_test(verbose: bool = False) -> list:
         len(_bad) == 3, _bad)
     chk("⑩f `--affect` 真实存在路径 ⇒ 不报错",
         affect_path_errors([str(Path(__file__).resolve())]) == [], "")
+    # ⑩g（2026-12-02，worktree 双根缺口）：相对路径必须**同时认 CODE_ROOT 与 ROOT**。
+    #   病灶：只认 CODE_ROOT ⇒ 主仓老文件在车道里被判「不存在」；只认 ROOT ⇒ 车道新文件验不了。
+    #   负例 = 把候选缩回单个根 ⇒ 对应那条**必红**（下面两个断言各自钉一边）。
+    import tempfile as _tf2
+
+    _td2 = Path(_tf2.mkdtemp(prefix="gate_droot_"))
+    try:
+        (_td2 / "scripts" / "v2" / "质检").mkdir(parents=True)
+        (_td2 / "scripts" / "v2" / "质检" / "_probe_new_in_code_root.py").write_text("x\n", encoding="utf-8")
+        _orig_cr, _orig_root = globals()["CODE_ROOT"], globals()["ROOT"]
+        try:
+            globals()["CODE_ROOT"] = _td2            # 模拟"车道"（只在这里有那个新文件）
+            globals()["ROOT"] = ROOT                 # 数据根仍是主仓
+            _e_new = affect_path_errors(["scripts/v2/质检/_probe_new_in_code_root.py"])
+            _e_main = affect_path_errors(["scripts/v2/质检/门禁.py"])   # 只在主仓有的老文件
+            globals()["CODE_ROOT"] = _orig_root      # 缩回单根 ⇒ 车道新文件必须判不存在
+            _e_red = affect_path_errors(["scripts/v2/质检/_probe_new_in_code_root.py"])
+        finally:
+            globals()["CODE_ROOT"], globals()["ROOT"] = _orig_cr, _orig_root
+            import shutil as _sh2
+            _sh2.rmtree(_td2, ignore_errors=True)
+        chk("⑩g 双根：车道新文件（只在 CODE_ROOT）与主仓老文件（只在 ROOT）**都**能过；"
+            "缩回只认 ROOT ⇒ 车道新文件必须红（负例）",
+            _e_new == [] and _e_main == [] and len(_e_red) == 1, (_e_new, _e_main, _e_red))
+    except Exception as _e2:                        # noqa: BLE001 —— 自检不许因夹具异常崩
+        chk("⑩g 双根：夹具可建（否则上面的断言无效）", False, repr(_e2))
     # ⚠️ 逃生阀 `ADATA_GATE_ALLOW_FULL=1` 会让 `confirm_full` 一律通过 ⇒ 自检期间先摘掉它，
     #    否则"开着逃生阀跑自检"会得到假红（自检不许被环境变量污染）。
     _env_full = os.environ.pop("ADATA_GATE_ALLOW_FULL", None)
