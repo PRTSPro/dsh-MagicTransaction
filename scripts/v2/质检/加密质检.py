@@ -3063,6 +3063,61 @@ def funding_boundary_days(con, lo, hi) -> set:
     return {(s, d) for s, d in rows}
 
 
+def _archive_first_day_reason(con, sym: str, day: str) -> str | None:
+    """「该日是**源侧序列起点**」的豁免理由串（DEF-20261202-06）；不是 ⇒ None。
+
+    🔴 为什么需要它：退市标的（`DELISTED_ARCHIVED`）已从 `exchangeInfo` 消失 ⇒
+    `symbol_meta.onboard_date` 拿不到真值（实测 31 只全 NULL），而 `funding_boundary_days()`
+    的首日豁免要求 `onboard_date` 与首个有数据日相等 ⇒ `ANTUSDT@2026-11-17(1/3)`、
+    `NUUSDT@2026-11-11(1/3)` 永远豁免不了、C4b 天天红，补数也修不好（源侧当天就 1 个点）。
+
+    🔴 为什么不给 `symbol_meta` 填日期：那是**猜出来的真值污染**，比缺着更坏（老板 12-02 硬约束）。
+    本条走 `_src_short_reason` 同族的**源侧字节证据**：读
+    `raw\\crypto\\<YYYY-MM-01>\\<SYM>.fundingRate.gz`（vision 月档 ZIP→CSV），取该符号
+    **首条结算记录** `min(calc_time)`，要求 ① 其 UTC 日 == 被判那天；② 它**逐值等于**库里
+    该符号的首行 `funding_time`。两条都成立才认（只看 ① = 自己说自己是首日 = 自证）。
+    负例：抽掉这份月档 ⇒ 这两条必须重新红。
+    """
+    import gzip as _gz
+    import io as _io
+    import zipfile as _zf
+    from pathlib import Path as _P
+    try:
+        sys.path.insert(0, str(_P(__file__).resolve().parents[1]))
+        from 路径 import RAW_ROOT as _RAW
+    except Exception:                                          # noqa: BLE001
+        return None
+    p = _P(_RAW) / "crypto" / f"{str(day)[:7]}-01" / f"{sym}.fundingRate.gz"
+    if not p.exists():
+        return None
+    try:
+        z = _zf.ZipFile(_io.BytesIO(_gz.decompress(p.read_bytes())))
+        text = z.read(z.namelist()[0]).decode("utf-8", "replace")
+    except Exception:                                          # noqa: BLE001
+        return None
+    times: list = []
+    for ln in text.splitlines()[1:]:
+        if not ln.strip():
+            continue
+        try:
+            times.append(int(float(ln.split(",")[0])))
+        except Exception:                                      # noqa: BLE001
+            continue
+    if not times:
+        return None
+    first = datetime(1970, 1, 1) + timedelta(milliseconds=min(times))
+    if first.date() != _date.fromisoformat(str(day)):
+        return None
+    try:
+        db_first = q1(con, "SELECT min(funding_time) FROM funding WHERE symbol = ?", [sym])[0]
+    except Exception:                                          # noqa: BLE001
+        return None
+    if db_first is None or abs((db_first - first).total_seconds()) > 60:
+        return None
+    return (f"源侧月档首条结算记录 = {first}（与该符号在库首行逐值一致；"
+            f"`onboard_date` 为 NULL ⇒ 用源侧字节、不靠自证）")
+
+
 def _src_short_reason(sym: str, day: str, db_cnt: int,
                        fresh_days: int = 3) -> str | None:
     """`(标的,日)` 点数不足，是不是「**重取后源侧仍只给这些**」⇒ 是则返回理由串，否则 None。
@@ -3313,6 +3368,27 @@ def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None
     _exempt = [t for t in short if (t[0], _date.fromisoformat(t[1])) in _hope]
     short = [t for t in short if (t[0], _date.fromisoformat(t[1])) not in _hope]
 
+    # 🔴 2026-12-02（DEF-20261202-06）：**退市标的的首日** —— `onboard_date` 拿不到真值
+    #    （`DELISTED_ARCHIVED` 已从 exchangeInfo 消失，实测 31 只全 NULL）⇒ 首日豁免连不上。
+    #    改用**源侧月档首条结算记录**作证据（`_archive_first_day_reason`），
+    #    **只读不写**：绝不往 `symbol_meta.onboard_date` 填猜出来的日期。
+    _arch_first: list = []
+    if short:
+        try:
+            _meta_null = {r[0] for r in con.execute(
+                "SELECT symbol FROM symbol_meta WHERE onboard_date IS NULL").fetchall()}
+        except Exception:                                      # noqa: BLE001
+            _meta_null = set()
+        _keep = []
+        for _t in short:
+            _why = (_archive_first_day_reason(con, _t[0], _t[1])
+                    if _t[0] in _meta_null else None)
+            if _why:
+                _arch_first.append((_t, _why))
+            else:
+                _keep.append(_t)
+        short = _keep
+
     # 🔴 2026-11-17（DEF-20261116-01）：**结构自证**豁免 —— 日中切换日 / 整日临时节奏。
     #    只对 short 候选取时刻（前后各 7 天，供"找干净单节奏日"），逐点比对候选时刻表；
     #    **不改 want、不降阈值**：匹配不上任何候选 ⇒ 照旧 FAIL（负例见 selftest）。
@@ -3356,6 +3432,12 @@ def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None
             else:
                 _keep.append(_t)
         short = _keep
+    _af_txt = (f"；**源侧序列起点豁免 {len(_arch_first)} 个**（`onboard_date` 为 NULL 的退市标的，"
+               f"以源侧月档首条结算记录为证）："
+               + ", ".join(f"{t[0]}@{t[1]}({t[2]}/{t[3]}，{why})"
+                           for t, why in _arch_first[:3])
+               + ("…" if len(_arch_first) > 3 else "")
+               if _arch_first else "")
     _ex_txt = (f"；已豁免**首/末日** {len(_exempt)} 个（源侧当天才上市/当天交割，"
                f"库里就是全部：{', '.join(f'{s}@{d}' for s, d, _, _ in _exempt[:3])}）"
                if _exempt else "")
@@ -3376,7 +3458,7 @@ def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None
         rep.add("C4b", "资金费点级完整性", _lvl,
                 f"近 {days} 天无「点数不足」（期望 = 该标的**该日前后各 7 天**日点数的众数；"
                 f"周期切换前的正常日不再误判；**日中切换/整日临时节奏**按逐点结构自证）"
-                + _ex_txt + _sw_txt + _src_txt)
+                + _ex_txt + _af_txt + _sw_txt + _src_txt)
         return
     by_day = Counter(d for _, d, _, _ in short)
     ex = ", ".join(f"{s}@{d}({c}/{w})" for s, d, c, w in short[:4])
@@ -3390,7 +3472,7 @@ def c4b_funding_points(con, rep: Report, *, days: int = C4B_WINDOW_DAYS) -> None
             f"前提是**判据窗 ≥ 补漏窗**（见 `C4B_WINDOW_DAYS` 的注释：错位就会"
             f"「修好没人验、修不好没人报」）；若这些日子**长红不退**，先看加密机械的 funding "
             f"预算是否每轮都被别处吃光（`[funding]` 行的 ok/pending 读数）"
-            + _ex_txt + _sw_txt + _src_txt)
+            + _ex_txt + _af_txt + _sw_txt + _src_txt)
 
 
 # ---------------------------------------------------------------- C10 资金费标记价可用率
