@@ -1842,7 +1842,11 @@ def emit_summary(rows, failed, partial, warned, *, tier, argv, exit_code, reuse=
 #
 # 用 atexit 释放而不是 try/finally 包住整个 main：main 有 6 个 return 出口，包起来要整体缩进
 # （改坏风险高）；atexit 在 return / sys.exit / 未捕获异常下都会执行。
-_LOCK = ROOT / "_state" / "门禁.lock"
+#: 锁根覆盖（**只给自检/演练**，缺省 = 生产路径 —— 不设时行为逐字不变）。
+#: 为什么需要：并发语义要在"生产锁被别人占着"时也能演练；
+#: 与 `ADATA_GATE_SUMMARY_DIR`（结论落盘目录）同款约定。
+_LOCK_DIR = Path(os.environ.get("ADATA_GATE_LOCK_DIR") or (ROOT / "_state"))
+_LOCK = _LOCK_DIR / "门禁.lock"
 
 # ── `--wait-lock S`：被占时最多等 S 秒（2026-11-08，DEF 现场：夜间 b4 被挡 ⇒ 整晚门禁等于没跑）
 # 🔴 **为什么加**（老板 2026-11-08 05:4x 实测）：`rawbackfill` 的 `b4`（全项目门禁）在 03:30 起跑，
@@ -2493,6 +2497,241 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+# ── 并发控制层（2026-12-02，老板批 B 方案）────────────────────────────────────
+# 只改「锁与并发」：**86 个域的判据、阈值、域清单一个字没动**。
+# 口径（老板 2026-12-02 14:17 批）：
+#   · `--full` 仍走**全局单例**（`_LOCK`，夜间 00:00–07:00 窗口不变）；
+#   · 其余档（`--affect` / `--sec` / `--dev` / `--only`）走**域级分片锁**：
+#     不同域可并发、同域互斥（后到者**立即拒绝**，不排队、不静默降级）；
+#   · **6 个重域**（单域 >300s）额外要 `heavy.lock` ⇒ 全局同一时刻只许 1 个重域在跑；
+#   · 并发额度 **N=2**（`--concurrency`，>2 直接 rc=2：老板没批过 N>2）；
+#   · 每轮并发前**必须**过内存闸（`used_pct < 85%` 且 `avail_gb ≥ 4`），
+#     读数/峰值落 `_state\质检\并发读数.jsonl`（连测 3 天后才谈 N=3）。
+# 为什么 N=2：基线 51.5%、单轮 --affect 峰值 67.8%（实测）⇒ N=2 = 84.1%（贴红线可行）、
+#   N=3 = 100.4%（必爆）。数字与推导见 `工作区\缺陷单清理_20261130\worktree并行v2_诊断.md`。
+SHARD_LOCK_DIR = _LOCK_DIR / "质检" / "locks"
+CONC_READINGS = ROOT / "_state" / "质检" / "并发读数.jsonl"
+HEAVY_DOMAINS = ("加密重建对拍", "业务层重建", "原始层质检", "加密域质检", "备份域",
+                 "数据层质检 T1~T10")
+CONC_SLOTS_MAX = 2                 # N=2 起步（老板批准值；>2 需重新评估内存红线）
+MEM_LINE_PCT = 85.0                # 老板 2026-10-14 定的红线，一字不动
+MEM_REQUIRE_GB = 4.0               # 每轮并发前的**可用**内存下限
+
+
+def _mem_snapshot():
+    """内存快照（复用 `内存守卫.mem()`，不起子进程）→ dict | None。
+
+    读不到 ⇒ `None`（调用方 **fail-closed**：没有读数就不放行并发）。
+    """
+    try:
+        for _r in (CODE_ROOT / "scripts" / "v2", ROOT / "scripts" / "v2"):
+            _s = str(_r)
+            if _s not in sys.path:
+                sys.path.insert(0, _s)
+        from 内存守卫 import mem as _mem_fn          # noqa: PLC0415
+        m = _mem_fn()
+        return {"used_pct": float(m["used_pct"]), "avail_gb": float(m["avail_gb"]),
+                "total_gb": float(m["total_gb"])}
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def mem_gate(require_gb: float = MEM_REQUIRE_GB, snap=None) -> 'tuple[bool, str, dict | None]':
+    """内存前置闸 → `(放行?, 原因, 快照)`。**fail-closed**（读不到就不放行）。"""
+    m = snap if snap is not None else _mem_snapshot()
+    if m is None:
+        return False, "读不到内存读数（fail-closed：没有读数就不放行并发）", None
+    if m["used_pct"] >= MEM_LINE_PCT:
+        return False, (f"内存占用 {m['used_pct']:.1f}% ≥ 红线 {MEM_LINE_PCT:.0f}%"
+                       f"（可用 {m['avail_gb']:.1f} GB）"), m
+    if m["avail_gb"] < require_gb:
+        return False, (f"可用 {m['avail_gb']:.1f} GB < 并发轮要求 {require_gb:.1f} GB"), m
+    return True, "", m
+
+
+def _shard_key(name: str) -> str:
+    """域名 → 锁文件名（域名含 `≤`/`~`/空格等，直接做文件名不可靠 ⇒ 取哈希，名字进 payload）。"""
+    import hashlib                                   # noqa: PLC0415
+    return hashlib.sha1(name.encode("utf-8")).hexdigest()[:12]
+
+
+class _ConcBudget:
+    """本轮持有的**全部**并发相关锁 + 峰值采样（`acquire`/`release_all` 对称，atexit 兜底）。"""
+
+    def __init__(self, mode: str, domains: 'list[str]', slots: int):
+        self.mode = mode
+        self.domains = list(domains or [])
+        self.slots = slots
+        self.paths: list = []
+        self.baseline = None
+        self.peak = None
+        self._stop = None
+        self._th = None
+        self.started = time.strftime("%Y-%m-%dT%H:%M:%S")
+
+    # —— 取锁（每个都是独立文件，原子 O_EXCL；陈旧锁复用 `_lock_acquire` 的回收语义）
+    def _take(self, path: Path, tag: str) -> 'tuple[bool, dict]':
+        ok, holder = _lock_acquire(["--conc", tag], lock_path=path)
+        if ok:
+            self.paths.append(Path(path))
+        return ok, holder
+
+    def release_all(self) -> None:
+        self._stop_sampler()
+        for path in reversed(self.paths):
+            try:
+                _lock_release(lock_path=path)
+            except Exception:                            # noqa: BLE001
+                pass
+        self.paths = []
+
+    # —— 峰值采样（2s 一次；并发期间的用户可见读数）
+    def start_sampler(self, interval: float = 2.0) -> None:
+        import threading                             # noqa: PLC0415
+        m = _mem_snapshot()
+        self.baseline = (round(m["used_pct"], 2) if m else None)
+        self.peak = self.baseline
+        self._stop = threading.Event()
+
+        def _loop():
+            while not self._stop.is_set():
+                try:
+                    s = _mem_snapshot()
+                    if s and (self.peak is None or s["used_pct"] > self.peak):
+                        self.peak = round(s["used_pct"], 2)
+                except Exception:                    # noqa: BLE001
+                    pass
+                self._stop.wait(interval)
+
+        self._th = threading.Thread(target=_loop, name="gate-mem", daemon=True)
+        self._th.start()
+
+    def _stop_sampler(self) -> None:
+        if self._stop is not None:
+            self._stop.set()
+        if self._th is not None:
+            try:
+                self._th.join(timeout=1.0)
+            except Exception:                        # noqa: BLE001
+                pass
+        self._th = None
+
+    # —— 落盘并发读数（append jsonl，失败不影响判据）
+    def write_reading(self, rc=None) -> None:
+        try:
+            CONC_READINGS.parent.mkdir(parents=True, exist_ok=True)
+            rec = {"ts": self.started, "end": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                   "pid": os.getpid(), "mode": self.mode,
+                   "domains": self.domains, "n_domains": len(self.domains),
+                   "heavy": [d for d in self.domains if d in HEAVY_DOMAINS],
+                   "slots": self.slots, "locks": [str(x) for x in self.paths],
+                   "baseline_pct": self.baseline, "peak_pct": self.peak,
+                   "mem_line_pct": MEM_LINE_PCT, "rc": rc}
+            with open(CONC_READINGS, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:                                # noqa: BLE001
+            pass
+
+
+def _global_lock_probe(argv) -> 'tuple[bool, dict]':
+    """**只读**探一下全局锁有没有活人 → `(空闲?, holder)`。
+
+    不能"取了再放"：两个分片轮同时探测会互相看到对方的瞬时全局锁 ⇒ 双双误判"全量在跑"。
+    这里只读锁文件 + 判 `_pid_alive`（与 `_lock_acquire` 的陈旧锁语义一致：死 pid 视为空闲）。
+    竞态窗口（探完之后恰好有人取全局锁）由"全量档取锁后再扫分片锁"那一侧兜住。
+    """
+    try:
+        if not _LOCK.is_file():
+            return True, {}
+        holder = json.loads(_LOCK.read_text(encoding="utf-8"))
+    except Exception:                                    # noqa: BLE001 —— 半写/删了：当空闲
+        return True, {}
+    if _pid_alive(int(holder.get("pid") or -1)):
+        return False, holder
+    return True, {}
+
+
+def acquire_conc_locks(argv, a, picked_domains) -> 'tuple[bool, dict, _ConcBudget | None]':
+    """按档位取锁 → `(ok, info, budget)`。
+
+    · `--full`：原样走全局单例（`_lock_acquire_wait`，逐字未改）；**取到后再探一次**
+      分片锁 —— 有分片在跑就不许开全量（否则"全量"与"并发轮"会同时跑）。
+    · 其余档：先探全局锁（全量在跑 ⇒ 拒绝），再过内存闸，再取 slot / heavy / 逐域锁；
+      任一冲突 ⇒ **立即释放已取到的锁并拒绝**（rc=4，不排队）。
+    """
+    if os.environ.get("ADATA_GATE_NO_LOCK") == "1":
+        return True, {"mode": "no-lock"}, None
+
+    mode = "full" if getattr(a, "full", False) else "shard"
+    if mode == "full":
+        ok, holder, waited = _lock_acquire_wait(argv, getattr(a, "wait_lock", 0))
+        if not ok:
+            return False, {"mode": "full", "holder": holder, "waited": waited}, None
+        # 全量独占：分片锁有活人 ⇒ 放弃（刚取到的全局锁由调用方 atexit 释放）
+        busy = []
+        for f in sorted(SHARD_LOCK_DIR.glob("*.lock")) if SHARD_LOCK_DIR.is_dir() else []:
+            try:
+                doc = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:                            # noqa: BLE001
+                continue
+            if _pid_alive(int(doc.get("pid") or -1)):
+                busy.append({"file": f.name, "pid": doc.get("pid"),
+                             "argv": doc.get("argv")})
+        if busy:
+            _lock_release(lock_path=_LOCK)
+            return False, {"mode": "full", "holder": {},
+                           "reason": "有域级分片轮在跑", "busy": busy}, None
+        return True, {"mode": "full", "holder": {}, "waited": waited}, None
+
+    # —— 分片档
+    free, gholder = _global_lock_probe(argv)
+    if not free:
+        return False, {"mode": "shard", "reason": "全量档在跑", "holder": gholder}, None
+
+    ok_mem, why_mem, snap = mem_gate()
+    if not ok_mem:
+        return False, {"mode": "shard", "reason": why_mem, "mem": snap}, None
+
+    budget = _ConcBudget("shard", sorted(set(picked_domains or [])),
+                         int(getattr(a, "concurrency", CONC_SLOTS_MAX) or CONC_SLOTS_MAX))
+    budget.baseline = round(snap["used_pct"], 2) if snap else None
+    budget.peak = budget.baseline
+
+    # ① 并发额度（slot）
+    slots = max(1, min(int(budget.slots), CONC_SLOTS_MAX))
+    got_slot = None
+    for i in range(1, slots + 1):
+        ok, _h = budget._take(SHARD_LOCK_DIR / f"slot-{i}.lock", f"slot-{i}")
+        if ok:
+            got_slot = i
+            break
+    if got_slot is None:
+        budget.release_all()
+        return False, {"mode": "shard",
+                       "reason": f"并发额度已满（N={slots}）：%d 个 slot 都被占" % slots}, None
+
+    # ② 重域全局独占
+    heavy_hit = [d for d in budget.domains if d in HEAVY_DOMAINS]
+    if heavy_hit:
+        ok, holder = budget._take(SHARD_LOCK_DIR / "heavy.lock", "heavy")
+        if not ok:
+            budget.release_all()
+            return False, {"mode": "shard", "reason": "重域已被占（重域全局独占）",
+                           "holder": holder, "heavy_domains": heavy_hit}, None
+
+    # ③ 逐域互斥
+    for name in budget.domains:
+        ok, holder = budget._take(SHARD_LOCK_DIR / (_shard_key(name) + ".lock"), f"domain:{name}")
+        if not ok:
+            busy = holder.get("argv") or []
+            budget.release_all()
+            return False, {"mode": "shard", "reason": f"同域在跑：{name}",
+                           "holder": holder, "domain": name, "busy": busy}, None
+
+    return True, {"mode": "shard", "slot": got_slot, "heavy": heavy_hit,
+                  "domains": budget.domains, "mem": snap}, budget
 
 
 def _lock_acquire(argv, lock_path=None) -> 'tuple[bool, dict]':
@@ -3906,6 +4145,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--timeout", type=int, default=1800, metavar="SEC",
                     help="单个域的超时秒数（缺省 1800；超时判 rc=124，不再无限等）")
     # ── 等锁（2026-11-08）：**只影响"要不要等锁"，不改任何域的判据** ─────────────────
+    ap.add_argument("--concurrency", type=int, default=CONC_SLOTS_MAX, metavar="N",
+                    help="并发额度（缺省 %d；只许 1..%d —— N>2 未获批，见 2026-12-02 老板批 B 方案）"
+                         % (CONC_SLOTS_MAX, CONC_SLOTS_MAX))
     ap.add_argument("--wait-lock", type=float, default=0.0, metavar="S",
                     help="单例锁被占时**最多等 S 秒**（退避 60/120/240/480/900，总等待硬上限 1800s）；"
                          "等不到仍返回 rc=4（未执行、非失败）并打印持有者。缺省 0 = 立即放弃"
@@ -4100,13 +4342,55 @@ def main() -> int:
     _data_waited, _data_seen = (0.0, [])
     if os.environ.get("ADATA_GATE_NO_LOCK") != "1" and getattr(a, "data_wait", 0):
         _data_waited, _data_seen = _yield_to_writers(getattr(a, "data_wait", 0))
-    _lock_ok, _holder, _lock_waited = (
-        (True, {}, 0.0) if os.environ.get("ADATA_GATE_NO_LOCK") == "1"
-        else _lock_acquire_wait(sys.argv[1:], getattr(a, "wait_lock", 0)))
+    # 2026-12-02（老板批 B 方案）：按档位取锁 —— 全量走全局单例，其余走域级分片。
+    _conc_n = int(getattr(a, "concurrency", CONC_SLOTS_MAX) or CONC_SLOTS_MAX)
+    if not (1 <= _conc_n <= CONC_SLOTS_MAX):
+        print(f"✗ --concurrency {_conc_n} 未获批：并发上限 N={CONC_SLOTS_MAX}"
+              f"（老板 2026-12-02 批；N>2 需重新评估内存红线 85%）—— 一个域都没跑。")
+        return 2
+    _lock_ok, _lock_info, _conc = acquire_conc_locks(
+        sys.argv[1:], a, [x[0] for x in picked])
+    _holder = (_lock_info or {}).get("holder") or {}
+    _lock_waited = (_lock_info or {}).get("waited") or 0.0
+    if not _lock_ok and (_lock_info or {}).get("mode") == "shard":
+        _why = (_lock_info or {}).get("reason") or "域级锁冲突"
+        print(f"⋯ 本轮**不执行**（rc=4）：{_why}")
+        if (_lock_info or {}).get("holder"):
+            _h = (_lock_info or {})["holder"]
+            print(f"   持有者：PID {_h.get('pid')}（{_lock_age_min(_h)}）"
+                  f" argv={' '.join(_h.get('argv') or [])}")
+        for _b in ((_lock_info or {}).get("busy") or []):
+            print(f"   占用中的分片锁：{_b}")
+        print("   处置：① 等它结束（并发额度 N=%d，同时只许 %d 轮）；"
+              % (CONC_SLOTS_MAX, CONC_SLOTS_MAX))
+        print("         ② 换一个**不重叠**的域（`--only <别的域>`）；"
+              "③ 或等重域独占窗口空出来（6 个重域全局独占）。")
+        print("   口径：同域/重域冲突**立即拒绝、不排队**（不静默降级成「等锁」）。")
+        try:
+            _LOG.event("gate.conc_blocked", _why, quiet=True,
+                       mode="shard", reason=_why,
+                       holder_pid=((_lock_info or {}).get("holder") or {}).get("pid"))
+        except Exception:                       # noqa: BLE001
+            pass
+        if a.json:
+            print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁",
+                              "data": {"gates": [], "failed": [], "warned": [],
+                                       "skipped_marked": [], "conc": _lock_info}},
+                             ensure_ascii=False))
+        return RC_PARTIAL
     if not _lock_ok:
-        print(f"⋯ 已有门禁在跑：PID {_holder.get('pid')}（{_lock_age_min(_holder)}）"
+        # 2026-12-02（B 方案）：全量档也可能因为**分片轮在跑**被拒 —— 必须说清是哪一种，
+        # 否则会打印成「已有门禁在跑：PID None」（holder 为空），让人以为是锁坏了。
+        if (_lock_info or {}).get("reason"):
+            print(f"⋯ 本轮**不执行**（rc=4）：{(_lock_info or {})['reason']}")
+            for _b in ((_lock_info or {}).get("busy") or []):
+                print(f"   分片锁占用：{_b}")
+            print("   —— 全量档与任何域级分片轮**互斥**（不并存）："
+                  "分片轮跑完再跑全量，或先 `--status` 看谁在跑。")
+        else:
+            print(f"⋯ 已有门禁在跑：PID {_holder.get('pid')}（{_lock_age_min(_holder)}）"
               f" argv={' '.join(_holder.get('argv') or [])}")
-        print("   —— 本轮**不执行**（rc=4：不是失败，也不是成功）。")
+            print("   —— 本轮**不执行**（rc=4：不是失败，也不是成功）。")
         if _lock_waited:
             print(f"   —— **等锁超时**：等了 {_lock_waited:.0f}s（预算 --wait-lock "
                   f"{getattr(a, 'wait_lock', 0)}s）仍被占 ⇒ 本轮**未执行任何域**。")
@@ -4136,7 +4420,12 @@ def main() -> int:
                              ensure_ascii=False))
         return RC_PARTIAL
     import atexit as _atexit
-    _atexit.register(_lock_release)
+    if _conc is not None:
+        _conc.start_sampler()
+        _atexit.register(_conc.release_all)
+        _atexit.register(_conc.write_reading)
+    else:
+        _atexit.register(_lock_release)
 
     # ---------------------------------------------------------------- 门禁自身完整性（2026-10-26，DEF-20261026-34）
     # **在跑任何域之前**：载体的洞（缺文件 / 不在 git 索引）会让后面 10 分钟的结论全部不可信，
