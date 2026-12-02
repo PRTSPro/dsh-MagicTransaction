@@ -15,18 +15,29 @@ const ROOT: &str = "E:/A-data";
 /// 业务层（A 股）lake 目录名 —— 与 `lakedb.LAKES["biz"]` / md_tools `LAKES[biz].dir` 同源。
 const BIZ_LAKE_DIR: &str = "ducklake";
 
-/// 运行时 lake 根：`ADATA_LAKE_ROOT` 优先，缺省 = [`ROOT`]；设了 ⇒ 去尾分隔符。
+/// 缺省仓根：`ADATA_ROOT` 优先（2026-12-02 worktree 并行），缺省 = [`ROOT`]。
+///
+/// 为什么认 `ADATA_ROOT`：与 Python `scripts\\v2\\路径.py::ROOT` 同变量同语义
+/// —— worktree 里跑代码时数据仍在主仓（`ADATA_CODE_ROOT` 只管代码，不管数据）。
+fn default_root() -> String {
+    match std::env::var("ADATA_ROOT") {
+        Ok(v) if !v.trim().is_empty() => v.trim().trim_end_matches(['/', '\\']).to_string(),
+        _ => ROOT.to_string(),
+    }
+}
+
+/// 运行时 lake 根：`ADATA_LAKE_ROOT` 优先，缺省 = [`default_root`]；设了 ⇒ 去尾分隔符。
 fn lake_root() -> String {
     match std::env::var("ADATA_LAKE_ROOT") {
         Ok(v) => {
             let t = v.trim();
             if t.is_empty() {
-                ROOT.to_string()
+                default_root()
             } else {
                 t.trim_end_matches(['/', '\\']).to_string()
             }
         }
-        Err(_) => ROOT.to_string(),
+        Err(_) => default_root(),
     }
 }
 

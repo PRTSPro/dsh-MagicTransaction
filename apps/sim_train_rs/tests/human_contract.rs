@@ -42,7 +42,39 @@ fn normalize_ts(s: &str) -> String {
         i += ch_len;
     }
     let _ = b;
-    out
+    // 2026-12-02（worktree 并行 MVP-2）：把「本仓根 / 数据根」的绝对路径统一成 `<REPO>`。
+    // golden 里内嵌的是**生成机**的路径（`E:\A-data\apps\...`），在 `E:\A-data-wt\<lane>`
+    // 下必红 —— 假红，不是回归。只在测试侧归一，生产输出不动（给人看的仍是真的绝对路径）。
+    let mut out2 = out;
+    for base in [code_root(), data_root()] {
+        if base.is_empty() {
+            continue;
+        }
+        for v in [base.clone(), base.replace('/', "\\")] {
+            if !v.is_empty() {
+                out2 = out2.replace(&v, "<REPO>");
+            }
+        }
+    }
+    out2
+}
+
+/// 代码根（本仓）：`<repo>/apps/sim_train_rs` 往上两级。
+fn code_root() -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// 数据根：`ADATA_ROOT` 优先，缺省 `E:/A-data`（与 Python `scripts\\v2\\路径.py::ROOT` 同语义）。
+fn data_root() -> String {
+    std::env::var("ADATA_ROOT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().trim_end_matches(['/', '\\']).to_string())
+        .unwrap_or_else(|| "E:/A-data".to_string())
 }
 
 fn run_human(args: &[&str], work: Option<&PathBuf>) -> String {

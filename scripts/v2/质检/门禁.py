@@ -65,6 +65,23 @@ PY = r"E:\A-data\.venv\Scripts\python.exe"
 ROOT = Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
 
 
+#: **代码根**（跑哪一份脚本）：`ADATA_CODE_ROOT` 可覆盖，缺省 = `ROOT`（向后兼容）。
+#: 2026-12-02（worktree 并行，老板令）：把「跑哪份代码」与「台账/数据/锁在哪」拆开 ——
+#: `ADATA_CODE_ROOT=E:\A-data-wt\<lane>` + `ADATA_ROOT=E:\A-data`
+#: ⇒ GATES 的 argv/cwd 指向工作树，数据/台账/`_LOCK` 仍在主仓。
+#: fail-closed：设了但不是目录 ⇒ **拒绝启动**，绝不静默退回主仓（否则验的是别的代码却报绿）。
+_CODE_ROOT_ENV = os.environ.get("ADATA_CODE_ROOT")
+if _CODE_ROOT_ENV:
+    CODE_ROOT = Path(_CODE_ROOT_ENV)
+    if not CODE_ROOT.is_dir():
+        raise SystemExit(
+            "ADATA_CODE_ROOT=%r 不是已存在的目录 —— 拒绝启动（fail-closed，见 scripts\\v2\\路径.py）"
+            % _CODE_ROOT_ENV
+        )
+else:
+    CODE_ROOT = ROOT
+
+
 def _safe_tmp_root() -> str:
     """给本进程与**全部域子进程**钉一个可用临时根（2026-10-22）。
 
@@ -318,12 +335,12 @@ GATES = [
     # 为什么进门前判：内存超限时**后续任何域的结果都不可信**（DuckDB 会退化成溢写/被 OOM 杀，
     # 判据可能假绿或假红）—— 所以它必须是**第一个**跑的域，红了就该停在这里查内存，别读后面的结论。
     # ⚠️ 它不是"资源统计"：rc=1 即表示"现在不该跑重活"（fail-fast），处置见脚本自带的三个出路。
-    ("内存红线（占用 ≤85%）", [str(ROOT / "scripts" / "v2" / "内存守卫.py"), "--check", "--static", "--json"],
-     str(ROOT / "scripts" / "v2"), "任何操作不得让系统内存 >85%（老板 2026-10-14 定，全系统适用）；"
+    ("内存红线（占用 ≤85%）", [str(CODE_ROOT / "scripts" / "v2" / "内存守卫.py"), "--check", "--static", "--json"],
+     str(CODE_ROOT / "scripts" / "v2"), "任何操作不得让系统内存 >85%（老板 2026-10-14 定，全系统适用）；"
      "2026-11-11（DEF-20261110-69/-01）起**同域同调再加静态一条**：H12 `memory_limit` >4GB 未登记 ⇒ 红 / "
      "H79 有 limit 无 `temp_directory` ⇒ 只报 / H13 `read_parquet` 无谓词 ⇒ 只报（`--strict-reads` 才红）", True),
-    ("数据层质检 T1~T10", [str(ROOT / "scripts" / "v2" / "质检" / "run_all.py"), "--no-archive"],
-     str(ROOT / "scripts" / "v2" / "质检"), "结构/对账/质量/因子/业务/指标/指数/缺口/口径/统计", False),
+    ("数据层质检 T1~T10", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "run_all.py"), "--no-archive"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"), "结构/对账/质量/因子/业务/指标/指数/缺口/口径/统计", False),
     # 🔴 2026-10-27（DEF-20261026-35）：**待处理日全集**。
     #    起因：`md_tools status` 的中段缺日只扫最近 2 个月（改了全历史 ⇒ 实测 29.5s，
     #    秒级面板背不动），而 `build-biz --auto` 的 P 集合是**全历史** ⇒ 同一件事两个口径
@@ -334,14 +351,14 @@ GATES = [
     #    signals SQL 逐字节相同、回测 perf 逐位相同 ⇒ "旋钮转不动"却看不出来。
     #    判法保守（字面只出现一次 ⇒ 死参数），已排除 5 类误报（引擎读的参数）；
     #    存量策略的死参数属"看见它"，不卡日更 ⇒ 缺省 WARN。
-    ("策略死参数", [str(ROOT / "scripts" / "v2" / "质检" / "策略死参数.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("策略死参数", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "策略死参数.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "CONFIG.params 声明了但文件里没人读的键（缺省 WARN；--strict 判红）", True),
-    ("待处理日全集", [str(ROOT / "scripts" / "v2" / "质检" / "待处理日全集.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("待处理日全集", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "待处理日全集.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "非归档月全历史：事实层日文件 − import_log（与 build-biz --auto 的 P 集合同源）", True),
-    ("池库体检", [str(ROOT / "scripts" / "v2" / "质检" / "池库体检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"), "pit 真伪/区间守恒/顶段断崖断言", True),
+    ("池库体检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "池库体检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"), "pit 真伪/区间守恒/顶段断崖断言", True),
     # 🔴 2026-11-12 新增：**数据水位（九域）**（老板当日原话「所有的数据都更新得正常呀！」）。
     #    为什么必须单列一域：既有判据看的是**代理指标** —— 计划任务跑没跑（`日更载体`）、
     #    台账 rc（`日更机械` 的 json）、文件在不在（`原始层质检`）——这三样可以全绿而
@@ -351,14 +368,14 @@ GATES = [
     #    ⚠️ fin 只认活路径 `src_gpcw`（`tsh_*` 是 tushare 死表，拿它当水位 = 判据读错路径）；
     #    水位到但当期只开闸（当期行数 < 上一期 10%）⇒ WARN，不判红（覆盖归 C14/C16）。
     #    可证伪：`--stub biz=<前一交易日>` 必须红且点名 biz；去掉 stub 必须绿（两条命令见脚本 docstring）。
-    ("数据水位（九域）", [str(ROOT / "scripts" / "v2" / "质检" / "数据水位.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("数据水位（九域）", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "数据水位.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "九域直接查库：实测水位 vs 应有水位（交易日/UTC日/报告期）· 落后即红并点名 · --stub 可证伪", True),
-    ("加密域质检", [str(ROOT / "scripts" / "v2" / "质检" / "加密质检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("加密域质检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "加密质检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "表齐备/唯一键/分钟连续性/资金费结构/内部一致/水位（**离线**；对拍用 --online）", True,
      # 🆕 B3b：轻档跳过 C2 唯一键（211s / 占本域 262s 的 81%，且几乎恒绿）；全量档仍真跑。
-     [str(ROOT / "scripts" / "v2" / "质检" / "加密质检.py"), "--no-uniq", "--json"],
+     [str(CODE_ROOT / "scripts" / "v2" / "质检" / "加密质检.py"), "--no-uniq", "--json"],
      # 🆕 2026-11-10（Lead 拍板④，治 P0-4「判据写了没人跑」）：**全量档追加 `--full`**。
      #    起因：门禁命令行一直没有 `--full` ⇒ **C15 硬档（逐日真 `count(*)`）与 C15b（内容摘要）
      #    在门禁里永不执行**，于是"门禁全绿" ≠ "事实层↔业务层一致"（体检报告 §B.5 实测）。
@@ -380,13 +397,13 @@ GATES = [
     #    判据 = 逐 (数据集,档,月) 比**逐日行数 + 内容指纹**；允许"预期正差"（raw_fuller/raw_only，
     #    差值必须与差异台账逐单元相符），其余不一致一律红。它此前只是手工命令 ⇒ 没人跑就永远绿
     #    （同族病：脚本写了、没人调用）。**快档只抽 6 个月**（近 3 + 历史 3），判词里明写档位。
-    ("加密重建对拍", [str(ROOT / "scripts" / "v2" / "质检" / "加密重建对拍.py"), "--fast"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("加密重建对拍", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "加密重建对拍.py"), "--fast"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "v2 ↔ 旧库 逐 (数据集,档,月) 对拍：**快档抽样 6 个月**（近 3 + 历史 3），"
      "逐日行数 + 内容指纹；不一致 0 / 未解释 0 / 预期正差逐单元对上。"
      "硬证据 = 不带 `--fast` 的全量（86 个月、分钟级）", True),
-    ("加密事实层", [str(ROOT / "scripts" / "v2" / "质检" / "加密事实层质检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("加密事实层", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "加密事实层质检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "F1 目录/列契约（含契约漂移 AST 对拍）· F2 天数连续（期望清单定版 + 心跳区分『填充中/填坏了』）· "
      "F3 `_meta` 齐备 + rebuildable↔source_kind + rows==文件行数 · F4 指纹可复算 · "
      "**F0 判据自检 12 例恒跑**（离线，实测 ≈3s）", True),
@@ -401,8 +418,8 @@ GATES = [
     #    **缺值一律判红**（老文件没有该列 / 冲突账本读不到 ⇒ 无法证明"不陈旧"，fail-closed）。
     # 载体（本域只做包装，**不复制判据**）：`质检\加密账本新鲜度.py` 起子进程跑那一条命令
     #    ⇒ 门禁红就是它红，两边不会分叉；红法 = 换成无 `emitted_at` 列的老快照 ⇒ 必红（自检 A/C/D/E 四例）。
-    ("加密账本新鲜度", [str(ROOT / "scripts" / "v2" / "质检" / "加密账本新鲜度.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("加密账本新鲜度", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "加密账本新鲜度.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "`day_source.emitted_at` ≥ `source_conflicts.generated_at`（账本产出必须晚于它所依据的冲突账本）；"
      "缺值一律红（fail-closed）· 口径唯一实现 = `落地\\加密事实层.py --check-daysource` · "
      "**自证 5 例恒跑**（红/绿/缺列/缺键/缺文件）", True),
@@ -421,8 +438,8 @@ GATES = [
     #    —— 本仓复发 4 次「`--self-test` 写了没人带旗标跑」，所以内建在主路径、不靠旗标。
     # 档位：**code**（实测全量扫描 1,977 份 / 613.4MB / `json.loads` ≈10s ⇒ 不进 `--sec` 秒级档）。
     # ⚠️ **全量不抽样**：抽样正好会漏掉那 3 个 `--liq-trigger close` 变体（2026-11-10 实测 9 种变体）。
-    ("加密口径代数", [str(ROOT / "scripts" / "v2" / "质检" / "加密口径代数.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("加密口径代数", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "加密口径代数.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "口径世代（PLAN §4 B0）：J1 台账 json↔脚本字段表 · J2 世代分区无歧义 · "
      "J3 每个 run 恰好归一个已登记变体（未登记组合/缺字段 ⇒ 红并点名）· J4 NOTES 声明一致 · "
      "J5 权威字段核对；**自证 5 例恒跑**（全量 1,977 run / 613MB / 实测 ≈10s）", True),
@@ -441,8 +458,8 @@ GATES = [
     #    **自证 4 例恒跑**：① proof 指向不存在的符号 ⇒ 红 ② fixed 但 claim_fixed 空 ⇒ 红
     #    ③ **"错句还在 = 红"**（内置必须已消失的原文片段清单，命中即红）④ doc 无文件名 ⇒ 红。
     # 档位：**struct**（纯 grep + 1 次子进程，实测 <0.2s）⇒ `--sec`/`--dev`/全量都跑。
-    ("加密文档断言", [str(ROOT / "scripts" / "v2" / "质检" / "加密文档断言.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("加密文档断言", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "加密文档断言.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "加密域文档断言台账（PLAN §4 B0b）：逐项 proof（grep≥N / 必须已消失 / 命令 rc=0）· "
      "fixed 须带 claim_fixed、partial 另须 claim_remaining · doc 必须含文件名（D-11）· "
      "**错句还在 = 红**（内置须已消失片段清单）；**自证 4 例恒跑**（实测 <0.2s）", True),
@@ -453,30 +470,30 @@ GATES = [
     #    自检 5 项走**真实的 `get_json → _raw_land → _raw_scope → 原始层.write` 链路**（不联网），
     #    把 `raw_key or …` 还原成事故版 ⇒ ①③ 判红（"文件里读不出它自己的字节"）。
     #    没有这条，下个会话很容易又把它改回 `raw_key=""`。
-    ("加密取数回归", [str(ROOT / "scripts" / "v2" / "质检" / "加密取数回归.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("加密取数回归", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "加密取数回归.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "两阶段回放按 cover 切窗（负例：旧路径必红）· weight 令牌桶（4 路桩源零 418 / 不节流必 418）· "
      "两种模式都有 rows= · 静态站 CSV 入库不误删（**离线内存桩**，实测 ≈2s）", True),
     # 2026-10-05 新增：公告域（第 7 个在役 lake）—— 唯一性/逐日账本/markdown 落地/
     # 派生一致性（ann_master 与 fin 三表）四条是"事实源唯一化"的结构判据，
     # 没有它，公告域会重演"状态文件说成功、库内少一截"的老问题。
-    ("公告域质检", [str(ROOT / "scripts" / "v2" / "质检" / "公告质检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("公告域质检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "公告质检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "表齐备/ann_id 唯一/逐日账本/markdown 落地/派生一致（**离线**，秒级）", True),
     # 2026-10-12 新增：研报域（第 8 个在役 lake）—— 权威性与"零漏篇"分开判：
     # R2 账本核"源声明 vs 实存"、R3 全量核 markdown 落地（含日索引链接数 == 磁盘文件数，
     # 公告域曾整片刷空）、R5 把派生表重算逐值比对（抓"落地成功但派生是旧的"）、
     # R7 三处注册表路径级同构（漏 backup.rs 会让数据层锚点看不见研报库）。
-    ("研报域质检", [str(ROOT / "scripts" / "v2" / "质检" / "研报质检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("研报域质检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "研报质检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "表齐备/rep_id 唯一/逐日账本/markdown 全量落地/派生重算一致/注册表同构（**离线**，秒级）", True),
     # 2026-10-13 新增（第 33 域）：**期货域质检** —— 第 9 个在役 lake 独立成域。
     # 本域最容易错、后果最贵的一条是**夜盘归属**（夜盘 bar 属**下一交易日**）：错一天就是
     # 前视一天，而行数/主键这类结构性判据**全绿**（加密域 equity 用错价那条的同类）。
     # 另有：不可能值过滤的回归守卫（源头：新浪主力连续早年日线 OHLC 自洽违反）、
     # 结算价不可用置 NULL、账本与库内行数**逐日**一致。
-    ("期货域质检", [str(ROOT / "scripts" / "v2" / "质检" / "期货质检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("期货域质检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "期货质检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "表齐备/唯一键/**夜盘归属**/量级与OHLC/账本逐日一致/主力自洽/参数口径/原始层"
      "（**离线**秒级，`--self-test` **13 例**负例自证能红 —— 2026-10-14 由 10 例增至 13："
      "加 `prev_symbol 写成自己 ⇒ F6 红`（FUT-20261014-01 回归）与"
@@ -496,14 +513,14 @@ GATES = [
     #       此时判"绿"是假绿 ⇒ L8 明示「仪器当前拒跑」判红。
     # ⚠️ 但那 30 例**原先从不被执行** —— 本域这条命令只带 `--days 3`（不带 `--self-test`），
     #    所以 2026-10-14 该自检真崩过一次而门禁全绿。自检现**单列在第 39 域**（见 GATES 末尾）。
-    ("日志域质检", [str(ROOT / "scripts" / "v2" / "质检" / "日志质检.py"), "--days", "3", "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("日志域质检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "日志质检.py"), "--days", "3", "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "布局/字段 · 完整性(seq/坏行) · 接入覆盖 · 脱敏 · 保留剪枝 · Rust-Python 跨语言同构 · 未收尾 · "
      "**仪器量程 L8**（**判据窗口 = 工具默认 7 天**，与本域命令的 `--days 3` 解耦 —— L1/L2/L4/L7 的覆盖窗口"
      "仍是 3 天，故**本域不因 L8 加时**：默认窗口累计或最大单日 > 上限 ⇒ 判红；cap 非法 ⇒ 「仪器当前拒跑」判红；"
      "默认窗口余量 <20% ⇒ 提前告警 WARN）", True),
-    ("技能体检", [str(ROOT / "scripts" / "v2" / "质检" / "技能体检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"), "frontmatter/引用/行数/镜像/手工副本一致", True),
+    ("技能体检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "技能体检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"), "frontmatter/引用/行数/镜像/手工副本一致", True),
     # 2026-10-12 新增（第 31 域）：**预设域** —— 双模式预设（dev 开发模式 / prod 生产模式）。
     # 为什么需要：预设是"声明即真相"的资产，改错了**不会报错** —— Loader 照样 active、
     # 用户照样能选中它，只是静默地少一个工具/多一个能力（典型：生产模式被顺手打开
@@ -512,8 +529,8 @@ GATES = [
     # + **真渲染 2 例**自证能红（含上述越权负例 + 2026-10-16 加的「协作段单边漂移」两条
     # —— 散文段的漂移不会让工具矩阵变化；**2026-10-18 加 `{{cwd}}` 回归**：DSH 升级后
     # 该变量不再注册 ⇒ 两条预设**会话起不来**，而当时硬编码白名单让本判据**假绿**）。
-    ("预设域", [str(ROOT / "scripts" / "v2" / "质检" / "预设体检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("预设域", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "预设体检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "三模式预设（dev/prod/staff）：结构/逐预设对差异集/值级比对/语义(persona 与能力闸门)/"
      "staff 能力面(tool-fs 只读、无 delegation/planning/goal/plugin-manager)/引用残留/协作段成对"
      "/**persona 真渲染**（**离线**秒级，含 19 例 + 真渲染 2 例自证）", True),
@@ -521,20 +538,20 @@ GATES = [
     # 为什么需要：缺陷单是**输入台账**，缺判据就会静默腐烂 —— 目录名不合规被列单工具静默跳过、
     # 六段没写完、**验收判据被悄悄改写**（= 把"清理"做成"放宽"）、**证据被覆盖**（实测记录失真）。
     # D6 是其中最要紧的一条：`acceptance:` 行有 sha256 指纹，改动必须由人 `--accept` 签字。
-    ("缺陷单域", [str(ROOT / "scripts" / "v2" / "质检" / "缺陷单体检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("缺陷单域", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "缺陷单体检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "缺陷单库：目录/命名/必填frontmatter/六段无占位/关单留痕/证据不可改/验收判据指纹（**离线**秒级，含 10 例自检）", True),
     # 2026-10-24 新增（第 76 域）：**工作区归档域** —— `G:\A-data_archive\归档台账.jsonl` ↔ E 盘 junction。
     # 为什么需要：归档后 E 盘只剩 junction，而**工作区不在任何判据的读数范围** ⇒
     # G 盘掉盘 / 归档目录被手工挪走 / 有人 mklink 绕台账，全是**静默失效**：
     # `.agents/docs` 里"证据在 `工作区\xxx\`"的指针打不开，门禁却全绿。
     # 只做 lstat 级（秒级）；逐文件全量比对走 `工作区归档.py --verify`（跨盘分钟级，不进门禁）。
-    ("工作区归档域", [str(ROOT / "scripts" / "v2" / "质检" / "工作区归档体检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("工作区归档域", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "工作区归档体检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "归档台账 ↔ E 盘 junction 一致（W1 台账可解析 / W2 双向在位 / W3 计数 / W4 无未登记 junction / W5 dst 不越界；"
      "**8 例自检**含 5 条负例）", True),
-    ("数据层健康检查", [str(ROOT / "scripts" / "v2" / "质检" / "健康检查.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"), "磁盘内存/新鲜度/坏文件/挂载层注册表一致", True),
+    ("数据层健康检查", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "健康检查.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"), "磁盘内存/新鲜度/坏文件/挂载层注册表一致", True),
     # 2026-10-09 新增（第 20 域）：**lake 视图路径** —— 迁 E 盘时 catalog 是整目录带过来的，
     # 而**视图 SQL 里的绝对路径不会被迁移改写**：biz 的 raw_adj_factor/raw_1min/财务九表 +
     # idx 的 raw_index_day 共 12 个视图长期仍指 F:/A-data（迁库前冻结副本，止于 09-30）。
@@ -542,38 +559,38 @@ GATES = [
     # ⇒ 因子缺的日子**整日消失** —— 实测 2026-10-08（day_adj 5,205 行）在框架装配里
     # max(d8)=20260930，而 T1~T10 / 健康检查 / 契约兼容性**没有一个域会红**。
     # 判据含自检（能红）：仓外路径 / 不存在的路径 / data_path 与 data_file 绝对路径。
-    ("lake 视图路径", [str(ROOT / "scripts" / "v2" / "质检" / "lake视图路径.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("lake 视图路径", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "lake视图路径.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "在役 lake 视图/数据文件路径只许引用本仓（迁库残留 F: 冻结副本即红，含判据自检）", True),
     # 2026-10-03 全项目 review 新增两个域：
     #  · 财务质检：MINE-02 指出它**不在门禁**（跑了没人管），而 C-3 的「PIT 事件级守恒」
     #    判据就落在它里面 —— 不进门禁等于新判据也没人跑；
     #  · 落地脚本回归：`scripts\v2\落地\` 的拉取/落地脚本此前**零自动化用例**
     #    （T1~T10 查的是"库里的数据对不对"，看不到"库里少了一部分而状态文件说成功"）。
-    ("财务质检（PIT 事件表）", [str(ROOT / "scripts" / "v2" / "质检" / "财务质检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("财务质检（PIT 事件表）", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "财务质检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "财务库水位/指标互验/**PIT 事件级守恒（ly==ttm）**/物化与记账一致", True),
     # 2026-10-11 新增（第 22 域）：**ETF 域质检** —— 事实层 + 公司行为事件表。
     # 事件表由 ETF 日更收尾自动重建，但**重建失败/日更没跑时是静默过期**：
     # 回测继续拿旧表算除权，没有任何告警（同 lake 视图路径那类"少一天"）。判据含自检。
-    ("ETF 域质检", [str(ROOT / "scripts" / "v2" / "质检" / "ETF质检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("ETF 域质检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "ETF质检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "事实层水位/公司行为事件表存在与**新鲜度**（侧车水位 vs 事实层）/列契约/唯一键/值域/抽样一致性", True),
-    ("落地脚本回归", [str(ROOT / "scripts" / "v2" / "质检" / "落地回归.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("落地脚本回归", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "落地回归.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "落地脚本离线回归（离线 mock，秒级）：共写表互删/写后读回核对等", True),
     # 2026-10-09 新增（第 19 域）：**未定义名静态检查** —— 起因是 ③ `复权因子xdxr.py` 在
     # ASHARE-PIPE-02 改口径时留下旧变量名 `new_days`，`NameError` 潜伏 4 天，首次执行即崩链
     # （③ 崩 → ④ build-biz 丢行 100% 被拒 → T5 红）。这类错 `compile()` 查不出（语法合法），
     # T1~T10 也看不到（跑不到那一行），只有真跑到才炸 ⇒ 必须静态拦。
-    ("未定义名检查", [str(ROOT / "scripts" / "v2" / "质检" / "未定义名检查.py"),
+    ("未定义名检查", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "未定义名检查.py"),
                   # 2026-10-21（审查 D7 顺手）：补 `apps\live` —— 此前它只被「模块级引用顺序」覆盖，
                   # 未定义名（`NameError` 潜伏型）在实盘侧是盲区。
                   "--path", r"scripts\v2", "--path", r"apps\strategy", "--path", r"apps\live", "--json"],
-     str(ROOT), "symtable + 模块级绑定集对照（跳过 import */exec；宿主注入 np/pd 按契约放行）", True),
+     str(CODE_ROOT), "symtable + 模块级绑定集对照（跳过 import */exec；宿主注入 np/pd 按契约放行）", True),
     # 2026-10-18 新增：**第 50 域「模块级引用顺序」** —— 上一域的**顺序盲区**。
     # 起因（当天实发事故）：`apps\live\config.py` 的三层迁移插入块把
-    #   `sys.path.insert(0, str(ROOT / "scripts" / "v2"))` 放在 `ROOT = Path(...)` **之前**
+    #   `sys.path.insert(0, str(CODE_ROOT / "scripts" / "v2"))` 放在 `ROOT = Path(...)` **之前**
     #   ⇒ 模块级 `NameError` ⇒ **实盘信号台整体不可导入**（`python -m live --help` 直接崩，
     #   run/signals/report/doctor/freeze/reconcile 与 live 侧 34 个用例全跑不了），
     #   而**门禁 48 域全绿**。两个原因叠加：① 顺序盲区（上一域只判"名字定义过没有"，
@@ -582,11 +599,11 @@ GATES = [
     # 本域同时补两件事：顺序感知（只判**无条件模块级**语句，分支/函数体/推导式一律不看 ⇒
     # 零假红，实测全仓 247 文件 0 违规）+ 覆盖扩到 `apps\live`、`apps\sim_train`。
     # 同族第一次：`复权因子xdxr.py` 的 `new_days` 潜伏 4 天首次执行即崩链（第 19 域的由来）。
-    ("模块级引用顺序（含自检）", [str(ROOT / "scripts" / "v2" / "质检" / "模块级引用顺序检查.py"),
+    ("模块级引用顺序（含自检）", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "模块级引用顺序检查.py"),
                       "--path", r"scripts\v2", "--path", r"apps\live",
                       "--path", r"apps\strategy", "--path", r"apps\sim_train",
                       "--with-self-test", "--json"],
-     str(ROOT), "声明/使用**顺序**：模块级执行语句引用了本模块后面才绑定的名字 ⇒ import 期即 NameError（9 例自证：事故形态必红，分支/函数体/推导式不误报）", True),
+     str(CODE_ROOT), "声明/使用**顺序**：模块级执行语句引用了本模块后面才绑定的名字 ⇒ import 期即 NameError（9 例自证：事故形态必红，分支/函数体/推导式不误报）", True),
     # 🔴 2026-11-12 新增：**客户端插件形态** —— 「导出的东西是不是 Cordis 插件」这一类错的唯一判据。
     #    起因（当天 19:11 事故）：`@local/dsh-chart-board-ui` 的 client.js 工厂返回**普通对象**
     #    （只有 ChartBoardPanel/version/vendor/loadVendor、没有 `apply`），宿主交给 Cordis 时抛
@@ -602,8 +619,8 @@ GATES = [
     #      （"判据没跑成"与"RESULT PASS 0/0"都不许当绿）；非 web 平台由工具打 SKIP、不计失败。
     #    可证伪：故障树 `工作区\K线看板实现_20261112\_evidence\fault-injection` 上本域必红并点名
     #      `@local/broken-ui`（缺 apply）与 `@local/no-client-export-ui`（声明了却没有 ./client 导出）。
-    ("客户端插件形态", [str(ROOT / "scripts" / "v2" / "质检" / "客户端插件形态.py")],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("客户端插件形态", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "客户端插件形态.py")],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "apps 下每个声明 dsh.client 的包：**静态**逐包隔离真跑 bundle + **动态**真实 boot graph"
      "（含跨包 require.async）判 Cordis 插件形态（function 或 object+apply 函数）；红时点名包/文件/"
      "形态/与真实加载器同源的报错语义；**Node 缺失 / 工具缺失 / 0 包扫描面 fail-closed**；"
@@ -619,18 +636,18 @@ GATES = [
     #    fail-closed：Node 缺失 / 工具起不来 / 超时 / 结论行缺失 / 库为空 ⇒ 一律判红；
     #    适配层**每次**在临时副本上自证三种红（删 chunk / 参数越界 / README 漏 id）与一种绿，
     #    否则"绿"只是接线断了之后的假绿。
-    ("看板指标库", [str(ROOT / "scripts" / "v2" / "质检" / "看板指标库.py")],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("看板指标库", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "看板指标库.py")],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "仪表台 K 线看板加密指标库：json schema/参数可调/README 覆盖 + chunk 过期判红"
      " + cb 指标逐点对拍（≤1e-9）；Node/工具/结论缺失与库空 fail-closed；"
      "临时副本自证 3 红 1 绿（删 chunk / 参数越界 / README 漏 id）", True),
     # 2026-10-10 新增（第 21 域）：**因子组合层** —— 组合层能力全是可静默回退的（旗标消失/列丢失/
     # 尾部剔除不生效/中性化没真正交），其它域一个都不会红；本域含正反例（K1~K5）。
-    ("因子组合层", [str(ROOT / "scripts" / "v2" / "质检" / "因子组合层.py")],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("因子组合层", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "因子组合层.py")],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "组合层旗标/10 列齐备/尾部剔除生效/中性化自证/越界 fail-closed（正反例，~30s）", True),
-    ("策略层测试", [str(ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
-     str(ROOT / "apps" / "strategy" / "tests"),
+    ("策略层测试", [str(CODE_ROOT / "apps" / "strategy" / "tests" / "run_all.py")],
+     str(CODE_ROOT / "apps" / "strategy" / "tests"),
      "core/manage/universe/loop/reports/crypto/crypto_xcheck/crypto_manage/ashare_xcheck/backtest", True),
     # 2026-10-21 新增（审查 D1）：**契约的语义判据原先没有任何门禁触发** ——
     # 本文件全文 grep `契约校验|策略契约|schemas.json|OrderIntent` = 0 命中；两个脚本是孤岛，
@@ -644,41 +661,41 @@ GATES = [
     # 自证不能靠"有人记得带旗标"（本仓复发 4 次的老病）。
     # 2026-10-26 同时把「契约自检」从 42 条扩到 **50 条**：+8 条 decisions 列白名单用例
     # （DEF-20261026-20：`stop_loss` 这类**引擎不读**的列必须点名判错，别让策略以为自己设了止损）。
-    ("策略契约", [str(ROOT / "scripts" / "v2" / "策略契约" / "契约门禁.py")],
-     str(ROOT / "scripts" / "v2" / "策略契约"),
+    ("策略契约", [str(CODE_ROOT / "scripts" / "v2" / "策略契约" / "契约门禁.py")],
+     str(CODE_ROOT / "scripts" / "v2" / "策略契约"),
      "契约 **50** 条正负例（值域 D5 / sizing 全空 D6 / 域语义 / 快照恒等式 / **decisions 列白名单**）"
      "+ decisions→OrderIntent 抽样（0 文件按失败）+ **口径单一来源**（converge 缺省跨实现同值，含无条件负例自证）", True),
     # 2026-10-21 新增（审查 D7）：实盘 34 例**没有任何门禁触发器**（门禁对 apps\live 只有静态域），
     # 默认快档跳过的 10 例里还包含**唯一**的 oracle 对拍。本域跑快档（36 例 / 约 7s，
     # `LIVE_DATA` 指向临时目录 ⇒ 不碰生产台账）；`--full`（46 例 / 96s）留给夜间/发布前档。
-    ("实盘测试（快档）", [str(ROOT / "apps" / "live" / "tests" / "run_all.py")],
-     str(ROOT / "apps" / "live" / "tests"),
+    ("实盘测试（快档）", [str(CODE_ROOT / "apps" / "live" / "tests" / "run_all.py")],
+     str(CODE_ROOT / "apps" / "live" / "tests"),
      "实盘 36 例离线用例（钉版不污染/日历口径时效/逐账本隔离/快照复用/现金约束/回填留痕/as-of 超卖），LIVE_DATA=临时目录", True),
     # 2026-10-27 新增（DEF-20261027-19）：加密实盘 11 个测试文件 / 300+ 例，此前**门禁 0 命中**
     # （`grep live_crypto 门禁.py` = 0），镜像构建只手工跑 3 个 ⇒ 其余 9 个（正是 4 次生产事故的
     # 回归用例，含 `test_order_qty`/`test_decision_exec`/`test_bars_cache`）只能靠人记得跑。
     # 本域跑快档（13.5s / 实测）；`replay_parity` 需要对拍制品，留在 `--with-parity` 手工档。
-    ("加密实盘测试（快档）", [str(ROOT / "apps" / "live_crypto" / "tests" / "run_all.py")],
-     str(ROOT / "apps" / "live_crypto" / "tests"),
+    ("加密实盘测试（快档）", [str(CODE_ROOT / "apps" / "live_crypto" / "tests" / "run_all.py")],
+     str(CODE_ROOT / "apps" / "live_crypto" / "tests"),
      "加密实盘 14 个用例文件 + replay_parity 合成 bars 自测（15 例/~36s）：目标语义/轮级闸/cid/对账窗/soak/selfcheck/bars缓存/流动性/数量量化/全链路下单/preflight/发布判断/引擎vs策略SQL，任一红即域红", True),
     # 🔴 2026-10-28 新增：`apps\live_core\tests\` 原有 3 个文件 43 例，**一条门禁都不指向它**（与 DEF-20261027-19 同族）。
     ("加密容器健康（live_core）",
-     [str(ROOT / "apps" / "live_core" / "tests" / "run_all.py")],
-     str(ROOT / "apps" / "live_core" / "tests"),
+     [str(CODE_ROOT / "apps" / "live_core" / "tests" / "run_all.py")],
+     str(CODE_ROOT / "apps" / "live_core" / "tests"),
      "容器健康面 3 个用例文件 43 例（health H1~H6 / 业务面 H6 / 调度器 --once / --once-strict）：健康检查必须 fail-closed、调度器不许自杀、--once-strict 才带本轮结论，任一红即域红", True),
-    ("Rust 四环 test", [str(ROOT / "scripts" / "md_tools" / "build.py"), "test", "--release"],
-     str(ROOT), "md_tools/sim_train_rs/sim_core/strategy_rs 全量单测", True),
-    ("Rust lint 门 clippy", [str(ROOT / "scripts" / "md_tools" / "build.py"), "clippy", "--release"],
-     str(ROOT), "-D warnings（2026-10-01 起告警即错误）", True),
-    ("Rust 格式门 fmt", [str(ROOT / "scripts" / "md_tools" / "build.py"), "fmt", "--", "--check"],
-     str(ROOT), "rustfmt --check", True),
+    ("Rust 四环 test", [str(CODE_ROOT / "scripts" / "md_tools" / "build.py"), "test", "--release"],
+     str(CODE_ROOT), "md_tools/sim_train_rs/sim_core/strategy_rs 全量单测", True),
+    ("Rust lint 门 clippy", [str(CODE_ROOT / "scripts" / "md_tools" / "build.py"), "clippy", "--release"],
+     str(CODE_ROOT), "-D warnings（2026-10-01 起告警即错误）", True),
+    ("Rust 格式门 fmt", [str(CODE_ROOT / "scripts" / "md_tools" / "build.py"), "fmt", "--", "--check"],
+     str(CODE_ROOT), "rustfmt --check", True),
     # 2026-10-02 全项目审查 TE-01 新增：门禁原先**没有交付环 build**，而 `cargo test`
     # 不重建 bin 产物（apps/strategy_rs 无 tests/）⇒ 改完 .rs 跑门禁全绿，
     # 端到端测试与对拍却驱动**磁盘上的旧 exe**（实测在盘制品不含那笔资金费修复）。
     # 这条判据把"源码 vs 制品"的不一致显式化 —— 比无条件 build 更有信息量：
     # 它告诉你**哪个源文件比产物新**，而不是默默重建。
-    ("制品新鲜度", [str(ROOT / "scripts" / "v2" / "质检" / "制品新鲜度.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("制品新鲜度", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "制品新鲜度.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "release 二进制必须 >= 它依赖的最新 .rs（否则 e2e/对拍跑的是旧制品）", True),
     # 2026-10-04 新增（Q3/Q11 契约冻结落地）：把「冻结三样」做成机器判据 ——
     # 迁移复盘的教训是：16 天 242 次提交里 49.6% 动了数据库层，而「接口稳定」一直靠人的记性。
@@ -686,27 +703,27 @@ GATES = [
         # 2026-10-04 新增（Q5/Q10 落地）：内容指纹 —— 免费源**会静默改历史**（复权因子重算 /
     # 财务修正 / K 线重算），而清洗系统只能洗干净「源这次给的数」。本域比对已存指纹，
     # 历史被改写即红灯。用 --no-write：门禁是只读方，落盘由日更步骤负责（写方互斥）。
-    ("内容指纹", [str(ROOT / "scripts" / "v2" / "质检" / "内容指纹.py"), "--days", "5", "--no-write", "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("内容指纹", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "内容指纹.py"), "--days", "5", "--no-write", "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "已入库 (频,日) 的内容指纹比对：源静默改历史 / 派生重算改值 即报警（只读）", True),
-("契约兼容性", [str(ROOT / "scripts" / "v2" / "质检" / "契约兼容性.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+("契约兼容性", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "契约兼容性.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "冻结三样：CLI envelope/退出码 · 挂载层 CONTRACT_VERSION+LAKES · 语义契约列与标记", True),
     # 2026-10-06 新增（知识库 V0.1，设计正本 §7(d) / §8-V2 提前落地）：知识库域 ——
     # vault = E:\投资知识库（与 A 股数据域无关，故自成一域）。它是 §9「Agent 自判自卷」
     # 风险的对策：判据由 vault 之外的脚本判，且**能红**（造一张缺 source.ref 的卡片即 rc=1）。
     # 覆盖：vault 可读 / **卡片三分（纳入·显式排除·解析失败=0）** / 无来源卡片=0 / decide 签字统计 /
     # id 唯一 / **两侧同量纲逐项对账**（kb stats 的 n_cards·n_cards_total·n_excluded·n_parse_failed）。
-    ("知识库域", [str(ROOT / "scripts" / "v2" / "质检" / "知识库质检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("知识库域", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "知识库质检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "vault 可读/卡片三分（解析失败=0）/无来源卡片=0/decide 签字统计/id 唯一/kb stats 四项同量纲对账", True),
     # 2026-10-06 新增（B5b）：**知识库检索域** —— 把「检索到底切不切题」变成机械判据。
     # 为何单独成域而不并进知识库域：知识库域考的是**卡片合法性**，本域考的是**检索质量**；
     # 两者失败原因不同（卡片完全合法也可能搜不到），混在一起会让红项无法定位要修哪边。
     # 判据（30 题金题集，16 题同义改写）：kb find recall@1>=0.80 / kb search recall@3>=0.90
     # / 延迟 p95<1s；三口径（自然语言整句·检索词·组合）**并报**，不许只报最好的那个。
-    ("知识库检索域", [str(ROOT / "scripts" / "v2" / "质检" / "知识库检索验收.py")],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("知识库检索域", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "知识库检索验收.py")],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "30 题金题集：kb find recall@1>=0.80 / kb search recall@3>=0.90 / 延迟 p95<1s（三口径并报）", True),
     # 2026-10-08 新增（因子子系统 S7）：**第 18 域 —— 因子域**。
     # 为何单独成域：因子子系统的失败模式是"**能跑、能出数、报告也好看，但数值是错的**"
@@ -715,8 +732,8 @@ GATES = [
     # 三条判据都要"两侧独立实现 + 可逐值比"：① 静态门正向 23/23 rc=0 **且负向夹具 10/10 rc=1**
     # （负向不红=静态门是摆设）② 面板装配 vs 策略层 sources.py（键集双向 0 差 + 逐列值相等）
     # ③ IC 口径 vs pandas（远期收益/可交易性/universe 遮罩全在链上）。--fast 实测 9s。
-    ("因子域", [str(ROOT / "scripts" / "v2" / "质检" / "因子对拍.py"), "--fast", "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("因子域", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "因子对拍.py"), "--fast", "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "alpha 静态门正/负向 rc 语义 · 面板装配 vs sources.py（键集+逐列值）· IC 口径 vs pandas", True),
     # 2026-10-08 批5（R-15）：**第 19 域 —— 因子域交付档**。
     # 为何单开一域：上一域只跑 `--fast`（小窗口秒级），于是 `--full`（全区间 1140 天 IC 对拍）
@@ -724,9 +741,9 @@ GATES = [
     # 本域查 `--full` 台账（`报告\因子\_对拍\full\最新结果.json`）的新鲜度：
     # 没跑过 / 跑挂了 / 超过 max-age 天未重跑 ⇒ 判红，并把可复制命令写进提示。
     # 代价 ~0s（只读一个 JSON）；`--full` 实测 47.4s，交付前跑一次完全可承受。
-    ("因子域交付档", [str(ROOT / "scripts" / "v2" / "质检" / "因子对拍.py"),
+    ("因子域交付档", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "因子对拍.py"),
                   "--status", "--max-age-days", "14", "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "--full 对拍台账新鲜度（最近一次 PASS 且 ≤14 天）；把「全区间对拍」从可选变成交付要求", True),
     # 2026-10-12 新增：**第 23 域 —— 落地前门禁**。
     # 为何单独成域：CHESHI 的 staging 判据集（complete / 必需列 / 主键 / 行数 / 标的数 / NULL /
@@ -749,16 +766,16 @@ GATES = [
     #    （74 个域逐个查过）；`日更自动化体检` 只跑 `日更机械.py --help`，不跑 `--self-test`。
     #    ⇒ 那 20+ 条自检（⑬b / ⑬h / ⑰ …）**写了但从不执行**，正是注释里反复记过的同类坑。
     #    实测 38s、rc=0=通过（rc≠0 = 自检失败，天然能红）。
-    ("日更编排（自检）", [str(ROOT / "scripts" / "v2" / "日更机械.py"), "--self-test", "--json"],
-     str(ROOT / "scripts" / "v2"),
+    ("日更编排（自检）", [str(CODE_ROOT / "scripts" / "v2" / "日更机械.py"), "--self-test", "--json"],
+     str(CODE_ROOT / "scripts" / "v2"),
      "日更机械自检 20+ 条：phase 依赖图 / 写锁排他 / 写方分类 / ⑬b「crypto phase 不得含写库步」"
      " / ⑬c n1 全档 / ⑬c' 夜间窗口=已收线 UTC 日 / ⑬e 容量模型 / ⑬h cryptonight 预算求和"
      " / ⑰ --only 空匹配 ⇒ bad_args / ⑬f 调用点↔子脚本参数守卫", True),
-    ("日更载体", [str(ROOT / "scripts" / "v2" / "质检" / "日更自动化体检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("日更载体", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "日更自动化体检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "载体真跑：9 个常驻任务在挂/phase 参数对（⑦）+ **重启也不怕形态**（⑦b）+ 写锁接口（⑧）+ DSH 任务", True),
-    ("落地前门禁", [str(ROOT / "scripts" / "v2" / "质检" / "落地前门禁.py"), "--self-test", "--xdxr-reconcile", "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("落地前门禁", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "落地前门禁.py"), "--self-test", "--xdxr-reconcile", "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "批次写入前判据集（complete/列/主键/行数/标的数/NULL/区间/OHLC/板块感知跳变哨兵）+ 28 个正反例"
      " + **xdxr 逐日对账**（因子跳变 × 事件表；阈值 0.05%、窗口 10 交易日、窗口内零容忍、rc 可红；"
      "修前缺 66 起 ⇒ rc=1，回补后缺 0 ⇒ rc=0）", True),
@@ -767,8 +784,8 @@ GATES = [
     # 而"新表没人看"是数据层的典型漏检（表建了、行数也在，但账本/接口声明/实存三者
     # 各说各话也无人发现）。判据只连库**不连网**：三向对账（账本==实存==落地时记的接口声明量）
     # / ts_code 格式 / 总额类非负 / 主键重复（大宗无自然键只报组数）/ 新鲜度（按**交易日**判）。
-    ("东财域质检", [str(ROOT / "scripts" / "v2" / "质检" / "东财质检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("东财域质检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "东财质检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "东财六族：账本==实存==接口声明 / ts_code 格式 / 非负 / 重复键 / 新鲜度（按交易日）", True),
     # 2026-10-13 新增：**原始层质检**（RW-1 覆盖 · RW-2 字节 · RW-3 新鲜度 · RW-4 缺口账本）。
     # 为何单独成域（老板 2026-10-13 定的规则：「进 DuckLake 的数据，必须先落原始层
@@ -781,8 +798,8 @@ GATES = [
     # ⚠️ 该脚本的 `--self-test` 自带负例（缺一天必红 / 篡改必红）—— 但 **`--self-test` 只跑自检、
     # 不跑全量判据**（`main()` 里是 `if "--self-test" in argv: return _self_test()`）⇒ 直接把它加进
     # 本行会**用自检顶掉真判据 = 放宽**，所以单列下一域跑自检。
-    ("原始层质检", [str(ROOT / "scripts" / "v2" / "质检" / "原始层质检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("原始层质检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "原始层质检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "RW-1 覆盖（lake 日子 ⇒ 原始层文件）· RW-2 逐字节 sha256 · RW-3 新鲜度 · RW-4 缺口账本", True),
     # 2026-10-13 接续轮新增：**第 34 域 —— 原始层质检（自检）**。
     # 为何单列一域（同第 27/28 域「量级合理性 自检 / 真跑档」的先例）：该自检**此前从不被执行**
@@ -792,24 +809,24 @@ GATES = [
     # 断言升级为"每条规则缺口恰降 1"），本域负责**让它以后真的会响**。
     # 判据：`--self-test` 五项负例全过（① 缺口检出 ② 逐域补一天后每条规则恰降 1 ③ 账本登记后不判红
     # ④ 篡改后 RW-2 报出 ⑤ 结论 PASS）；rc=0 才算过。跑它不连库、秒级。
-    ("因子统计", [str(ROOT / "scripts" / "v2" / "质检" / "因子统计.py"), "--self-test", "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("因子统计", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "因子统计.py"), "--self-test", "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "C1/C2 统计量：NW 自相关校正/NW 白噪声不虚增/半衰期已知答案/换向检出/调仓周期规则/FM 正反例", True),
     # 2026-10-12 新增：**第 26 域 —— 因子诊断**（C3 regime 分层条件诊断 · C5 分组缩尾）。
     # 为何单独成域：这两个东西的失败模式都是"**判据不判别 = 白写**"——
     # 缩尾若跨组泄漏（用全局分位）等于没分组；条件诊断若夹具不判别，检出状态依赖的能力就是空的
     # （本轮自检前两版就是这么错的，被自己的正反例抓住）。另有 PIT 守门：广度 SQL 不许出现前视算子。
-    ("因子诊断", [str(ROOT / "scripts" / "v2" / "质检" / "因子诊断.py"), "--self-test", "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("因子诊断", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "因子诊断.py"), "--self-test", "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "C3/C5：缩尾镜像 pandas 逐值一致 · 分组缩尾不跨组泄漏 · 状态分档阈值 · 条件诊断检出/不误报 · PIT 无前视算子", True),
     # 2026-10-12 新增：**第 27 域 —— 数据量级合理性**（M1~M4）。
     # 为何要单独成域：26 个域的数据判据**全是结构性的**（行数/主键/NULL/账本/日期边界），
     # 没有一条比对「量级」。2026-09-21 的两条静默损坏（科创板 vol/amount ×100、北交所整块消失）
     # 因此在 T1~T10 / 健康检查 / 内容指纹 / 契约兼容性 / 门禁全绿的情况下存在了 9 个交易日。
     # 判据：M1 成交额/流通市值 ≤100% · M2 单标的成交额日比 >50x · M3 标的总数日降 >3% · M4 量价自洽。
-    ("数据量级合理性（真跑档）", [str(ROOT / "scripts" / "v2" / "质检" / "量级合理性.py"),
+    ("数据量级合理性（真跑档）", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "量级合理性.py"),
                           "--days", "30", "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "M1~M4 真库判据实际执行（非仅自检）：未登记异常即红；已登记例外走 KNOWN 降 WARN", True),
     # 🔴 2026-11-08 新增：**会话异常（零回应）** —— 会话「出口失明」第一次进视野。
     #
@@ -830,8 +847,8 @@ GATES = [
     # 档位：struct（实测 0.7s）⇒ `--sec`/`--dev`/全量都跑（会话异常是"每天都会有"的形态，
     # 只在交付前全量看不够）。自检 8 例（人造零回应必被抓 / 正常人必过 / 反误伤 / 窗口对拍）
     # 走「判据自检（汇总）」的 TARGETS（C2 通道），不塞进本行 —— 理由同上方第 34 域。
-    ("会话异常", [str(ROOT / "scripts" / "v2" / "质检" / "会话异常体检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("会话异常", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "会话异常体检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "零回应会话（用户轮≥1 且 助手轮=0）/ 归档坏 / 对话↔轨迹不同步；"
      "轨迹 0 字节但助手有回复**不判红**（反误伤，19 例实测）；8 例判据自证（实测 0.7s）", True),
     # 2026-10-14 新增：**门禁可信度（元判据）** —— 老板当天定的验收标准 ①②③ 的机械载体：
@@ -845,13 +862,13 @@ GATES = [
     # 判据：G1 覆盖度（**非 --fast 才算真覆盖**；fast=False 的域只在 --fast 档出现即红）
     # · G2 空转档（同一脚本只有自检档）· G3 声明≠登记（原始层域集合差）· G4 连续红
     # · G5 已知异常闭环（每条必须指向一个**存在于 GATES** 的判据，缺则红）。
-    ("门禁可信度", [str(ROOT / "scripts" / "v2" / "质检" / "门禁可信度.py"), "--json"],
-     str(ROOT),
+    ("门禁可信度", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "门禁可信度.py"), "--json"],
+     str(CODE_ROOT),
      "G1 覆盖度（非 --fast 才算真跑）/G2 空转档/G3 声明≠登记/G4 长期红/G5 已知异常必须指向判据", True),
     # 与第 27/28 域同先例：**自检单列一域**，不把 `--self-test` 塞进真跑那行
     # （塞进去 = 用自检顶掉真判据 = 放宽；见上方第 34 域注释）。
-    ("复盘域", [str(ROOT / "scripts" / "v2" / "复盘.py"), "体检", "--days", "3", "--json"],
-     str(ROOT / "scripts" / "v2"),
+    ("复盘域", [str(CODE_ROOT / "scripts" / "v2" / "复盘.py"), "体检", "--days", "3", "--json"],
+     str(CODE_ROOT / "scripts" / "v2"),
      "夹具自检 54 例 · 判断篇新鲜度（最新有活动日必须有 复盘.md，无活动不误报） · 改进台账结构 · **收尾判据**"
      "（kind=approved 且跨天未清 ⇒ 判红 = 「未实施的工单」；blocked 须带理由+触发条件，降 WARN） · "
      "判断篇缺「机制迭代」节 ⇒ WARN", True),
@@ -868,8 +885,8 @@ GATES = [
     # ⚠️ 为什么不并进上面那条：`--self-test` 是"只跑自检、**不跑**全量判据"（脚本自身约定）。
     #    并进去 = 用自检**顶掉**真判据 = **放宽**。所以按第 27/28、34 域先例**单列一域**，两条都留。
     # 判据：自检 35 例全过 ⇒ 域绿；任一负例不再变红（判据漂移）⇒ 域红。
-    ("备份域", [str(ROOT / "scripts" / "v2" / "质检" / "备份体检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("备份域", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "备份体检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "B1 计划任务 Last Result（**在挂 ≠ 成功**）· B2 锚点滞后 · B3 中止标记/残骸/锁残 · "
      "**B4 真跑 verify（最快 4 秒）** · B5 空间水位 · B6 快照节奏 · B7 保留是否执行 · B8 raw 档 · "
      "B10 瞬态跳过 · B11 删除窗口 · **B12 堆积**（`_COMPLETE=False` 份数 / 长命(≥120s)写快照进程 / "
@@ -877,7 +894,7 @@ GATES = [
      # 🆕 B3b（2026-10-30）：**轻档命令**（GATES 元组第 6 项，可选）。非全量档
      #    （`--sec / --dev / --affect`）用它 ⇒ 跳过 B4 真跑 verify（p50 133s 的大头），
      #    B1~B3 / B5~B12 照旧全跑；**全量/交付档仍用上面的完整命令**（覆盖不减）。
-     [str(ROOT / "scripts" / "v2" / "质检" / "备份体检.py"), "--no-verify", "--json"]),
+     [str(CODE_ROOT / "scripts" / "v2" / "质检" / "备份体检.py"), "--no-verify", "--json"]),
     # 2026-10-17 新增（第 45 域）：**业务层可重建** —— 老板当日那条硬要求（业务层不参与备份，
     # 因为它**能**从原始层+事实层重建）的**机械化身**。
     # 为什么需要：那条要求此前只有"现场写脚本跑一次"的证据（J3 验收就是这么做的）——
@@ -892,13 +909,13 @@ GATES = [
     #     第 6 项（轻档 `--sec/--dev/--affect`）= 只 `idx`（**pools 实测 710s**，逐池 prebuilt 太重）。
     #     ⚠️ 这是**变严**（多跑一个域的真实对拍），不是放宽；轻档留 idx 只为控制收尾耗时。
     # 逐域结论不全域覆盖的那部分由 ② `--list-domains` + 自检「在役 lake 逐个有结论」兜住（不许静默漏域）。
-    ("业务层重建", [str(ROOT / "scripts" / "v2" / "质检" / "业务层重建.py"), "--domain", "idx,pools", "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("业务层重建", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "业务层重建.py"), "--domain", "idx,pools", "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "业务层可从原始层+事实层重建（J3）：D1 对象集合 · D2 行数 · D3 水位 · D4 唯一键 · "
      "**D5 逐值双向 EXCEPT=0** · 旧副本未被触碰（**7 例判据自证**：干净必过 / 删 1 行必红 / "
      "在役 lake 逐个有结论 / 漏登记负例 / 结论取值合法 / 未知域 rc=2 / 分隔符等价；"
      "实测 idx 1.4s、pools 710s）", True,
-     [str(ROOT / "scripts" / "v2" / "质检" / "业务层重建.py"), "--domain", "idx", "--json"]),
+     [str(CODE_ROOT / "scripts" / "v2" / "质检" / "业务层重建.py"), "--domain", "idx", "--json"]),
     # 2026-10-18 新增（第 46 域）：**原始层接入** —— 2026-10-18 发现：一批**直接取外部源**的落地脚本
     # **没接原始层**（实测 14 个，其中 `指数日线腾讯.py` 与 `复权因子xdxr.py` 是**事实层的源头**）
     # ⇒ 它们的数据进了业务层，而 D 盘两层里没有来源 ⇒ **那部分不可重建**（也就在备份之外）。
@@ -907,8 +924,8 @@ GATES = [
     # 口径（**抓扩大，不抓存量**）：新违规（取源 + 未落原始层 + 未登记）⇒ **判红**；
     #      存量进 `_state\原始层\未接原始层登记.json`（**只减不增**，每条带 why/prio/fix_by）⇒ 只 WARN。
     #      3 例判据自证（取源未落必红 / 取源已落不红 / 派生不红）。
-    ("原始层接入", [str(ROOT / "scripts" / "v2" / "质检" / "原始层接入.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("原始层接入", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "原始层接入.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "取源的落地脚本必须落原始层（AGENTS 3b）：**新违规判红** / 存量登记（只减不增）→ WARN / "
      "登记表失效项提示摘除（**3 例判据自证**；实测 0.03s）", True),
     # 2026-10-18 新增：**原始层开关一致性**（`ADATA_RAW_LAYER`）—— 落盘骨架收敛的配套判据。
@@ -918,8 +935,8 @@ GATES = [
     #   而根是模块全局常量 ⇒ 一旦某实现提前缓存了根，重定向静默失效、把测试产物写进真原始层
     #   （实测发生过：每跑一次就往 ann/2026-10-13 与 rep/2026-10-12 重写同名文件；
     #   内容相同所以没损坏，但那是运气）⇒ 改成纯谓词比对，物理上不可能写盘。
-    ("原始层开关一致性", [str(ROOT / "scripts" / "v2" / "质检" / "原始层开关一致性.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("原始层开关一致性", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "原始层开关一致性.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "`ADATA_RAW_LAYER` 五处谓词（四份实现 + 存储层）在关/开两档下行为一致；"
      "**只问谓词、不落盘**（2 例判据自证；实测 <1s）", True),
     # 2026-10-18 新增（第 48 域）：**必驻层** —— 回答"AGENTS.md 有没有重新膨胀"。
@@ -933,8 +950,8 @@ GATES = [
     #      A5 门禁域清单覆盖 GATES 全部域名（**新增域忘了登记 ⇒ 红**，靠记性做不到）·
     #      A6 易漂移序号引用 WARN · A7 超长行 WARN。
     # 自检：`--self-test` **14 例**夹具负例（超预算/缺锚点/死链/孤儿/缺域 各自必红）。
-    ("必驻层", [str(ROOT / "scripts" / "v2" / "质检" / "必驻层体检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("必驻层", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "必驻层体检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "AGENTS.md 防膨胀：预算（行/字节）· 铁律锚点在场 · 索引无反死链 · 下沉无孤儿 · "
      "门禁域清单覆盖 GATES（新增域忘了登记 ⇒ 红）；**14 例判据自证**（离线秒级）", True),
     # 2026-10-18 新增（架构审查批次的接线轮）：**五条架构判据 = GATES 第 51~60 行**。
@@ -963,50 +980,50 @@ GATES = [
     #    · 「注册表同构判据.py::BASELINE」里的裸目录字面量被本批的发现器当成"目录清单式注册副本"；
     #    · 该脚本的自证夹具里的盘符 lake 路径字面量被「挂载硬编码收敛」当成"新增硬编码挂载"。
     #    两条都按**判据自己的机制**修（`exempt` 登记 + 夹具改拼串），判据口径一字未改。
-    ("注册表同构", [str(ROOT / "scripts" / "v2" / "质检" / "注册表同构判据.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("注册表同构", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "注册表同构判据.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "lake 注册表的**同构**：58 条登记源（权威 `lakedb.py::LAKES` 1 条 + 副本/常量 57 条，"
      "后者含 exempt 3 条 —— 权威 + Rust `LAKES`/`LAKE_DIRS` + "
      "路径常量 + 目录枚举）逐键+逐字段双向比对，**发现器**防『第 9 处未登记副本』；"
      "判据自身异常（解析不出/符号找不到）一律 FAIL **不降级**；实测 ~1.5s", True),
-    ("挂载硬编码收敛", [str(ROOT / "scripts" / "v2" / "质检" / "挂载硬编码收敛.py"), "--check", "--json"],
-     str(ROOT),
+    ("挂载硬编码收敛", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "挂载硬编码收敛.py"), "--check", "--json"],
+     str(CODE_ROOT),
      "全仓（`scripts\\` + `apps\\`）盘符写死的 lake 路径：**条目级白名单**（相对路径 + "
      "行内容 sha256[:12] + 掩码字面量），**新增即红**（含净 0 / 同文件再抄一遍），"
      "条目消失提示收紧白名单；解析失败/根缺失/白名单非法 ⇒ FAIL；实测 ~4s", True),
-    ("跨盘一致性", [str(ROOT / "scripts" / "v2" / "质检" / "跨盘一致性.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("跨盘一致性", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "跨盘一致性.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "缺省档 C+D+E（**秒级**）：快照 `source` 必须是活库根 · 路径字面量棘轮（除 `路径.py` 外"
      "**新增**硬编码根字面量即红、新文件带字面量即红、减少只提示收紧基线）· 三层就位自检"
      "（直接调 `路径.py::check()`）；`--a`/`--full` 属迁移窗口档（不给就 SKIP 并写明，**不当绿**）", True),
-    ("共享层边界", [str(ROOT / "scripts" / "v2" / "质检" / "共享层边界.py"), "--check", "--json"],
-     str(ROOT),
+    ("共享层边界", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "共享层边界.py"), "--check", "--json"],
+     str(CODE_ROOT),
      "共享层（日志/lakedb/路径/原始层/交易日历/内存守卫/_cli/_common/_原始层助手/分钟备用通道）的"
      "**逐模块允许集**：出边越界即红（含共享层→共享层）；动态 import / 自 import / 重名三类豁免"
      "**各自计数可见**，`sys.modules` 软依赖只报告；实测 ~2s", True),
-    ("跨域写登记", [str(ROOT / "scripts" / "v2" / "质检" / "跨域写登记.py"), "--check", "--json"],
-     str(ROOT),
+    ("跨域写登记", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "跨域写登记.py"), "--check", "--json"],
+     str(CODE_ROOT),
      "**D1** 域脚本不得 import 别的域的域模块；**D2** 跨 lake 写（`lake_attach(..., ro=False)`）"
      "必须登记（存量 4 条带理由，**新增未登记即红**）；**D3** 私有副本**棘轮**（2026-11-01 起"
      "按 **AST 行为**识别：信封 dict 必须真的进输出/被 return 才算 —— 存量 **160 处 / 121 文件**"
      "（JSON envelope 153 处 / raw_scope 骨架 7 处），而旧口径（函数名白名单）只看得见 9 处；"
      "**新增文件或同文件多抄即红**，减少则提示收紧基线；夹具 `_d3_probe.py` **必须被看见**，"
      "看不见 ⇒ 判红）；解析失败判红；实测 ~5.2s", True),
-    ("架构边界", [str(ROOT / "scripts" / "v2" / "质检" / "架构边界.py"), "--check", "--json"],
-     str(ROOT),
+    ("架构边界", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "架构边界.py"), "--check", "--json"],
+     str(CODE_ROOT),
      "**依赖方向**：A1 共享层不得 import 非共享模块 · A2 数据层不得 import apps（对拍白名单"
      "逐条登记理由，陈旧也报）· A3 跨域互引（登记的边只减不增）· A4 高扇入 ≥40 未登记即红；"
      "提示项（登记边已消失）不计硬失败；⚠️ 必须带 `--check` 才 rc=1；实测 ~1s", True),
-    ("CLI 契约", [str(ROOT / "scripts" / "v2" / "质检" / "CLI体检.py"), "--check", "--jobs", "8",
+    ("CLI 契约", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "CLI体检.py"), "--check", "--jobs", "8",
                   "--check-doc", "--json"],
-     str(ROOT),
+     str(CODE_ROOT),
      "CLI 接口规范落地判据：help 路径/编码兜底/未知旗标 fail-fast/`--help` 真跑通/"
      "调用点旗标⊆白名单/md_tools usage 与登记表一致/`help --json`；**动态探测只在静态通过时执行**；"
      "实测 静态 ~28s + 动态 120~200s（受负载影响）", True),
     # 2026-10-20 CLI 升级轮批 A：**命令注册表**是命令面的唯一真相（`adata` 靠它分派、文档靠它生成），
     # 单独一域是为了"改脚本忘了登记"能秒级暴露（0.2s），不用等整轮 CLI 契约（~3min）。
-    ("CLI 注册表", [str(ROOT / "scripts" / "v2" / "质检" / "CLI体检.py"), "--registry-only", "--json"],
-     str(ROOT),
+    ("CLI 注册表", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "CLI体检.py"), "--registry-only", "--json"],
+     str(CODE_ROOT),
      "F11 命令注册表 ↔ 实际入口**双向**一致：新脚本没登记（`adata help` 调不到）红 / "
      "登记了不存在的（死条目）红 / md_tools 子命令与注册表一一对应；实测 ~0.2s", True),
     # 2026-10-26 新增（DEF-20261026-22）：**CLI 统一入口** —— 回答「`adata help` 到底跑不跑得起来」。
@@ -1027,12 +1044,12 @@ GATES = [
     #    而带旗标会让「CLI 契约」F7 多一条"调用点传了未声明旗标"的 WARN（噪音，不是判据）。
     # 回归：把 `STABILITIES` 里的「实验」删掉 ⇒ 本域 rc=1（负例自证
     #    `工作区\缺陷单清理_20261026\gov-gate\_DEF22_负例自证.py` 8/8）。
-    ("CLI 统一入口", [str(ROOT / "scripts" / "v2" / "adata.py"), "help"],
-     str(ROOT / "scripts" / "v2"),
+    ("CLI 统一入口", [str(CODE_ROOT / "scripts" / "v2" / "adata.py"), "help"],
+     str(CODE_ROOT / "scripts" / "v2"),
      "统一入口可发现性：`adata help` rc=0 且条数自洽（n == 分档求和 == 域求和 == 注册表条目）；"
      "注册表 stability 越界 ⇒ 导入期 fail-closed（DEF-20261026-22，含 8 例负例自证）", True),
-    ("仓根洁净度", [str(ROOT / "scripts" / "v2" / "质检" / "仓根洁净度.py"), "--json"],
-     str(ROOT),
+    ("仓根洁净度", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "仓根洁净度.py"), "--json"],
+     str(CODE_ROOT),
      "仓根（+scripts/v2/质检+apps 一层）不得有瞬时产物家族 `tmp*/j1_empty_*/j2_empty_*/"
      "mg_scale_*/verify_live*/_adata_*` 等 ⇒ FAIL · 条目不可读 ⇒ FAIL（ACL 锁死须管理员清）· "
      "未知新条目 ⇒ WARN · `_state\\tmp` 膨胀 ⇒ WARN；6 例自证能红（实测 ~0.2s）", True),
@@ -1043,8 +1060,8 @@ GATES = [
     # （`target\release` 的 `\r`）—— 全部修好；另有 1 个 `\r\r\n` 双 CR 的证据文件一并清干净。
     # 口径：控制字符/非法 UTF-8 一律判红；孤立 CR 对**代码/配置**判红、对**文档**只 WARN
     # （`报告\复盘\` 的证据包含贴入的控制台输出，一刀红会天天假红 ⇒ 铁律：假红与漏报一样伤）。
-    ("文本完整性", [str(ROOT / "scripts" / "v2" / "质检" / "文本完整性.py"), "--json"],
-     str(ROOT),
+    ("文本完整性", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "文本完整性.py"), "--json"],
+     str(CODE_ROOT),
      "控制字符 0x00-0x08/0x0B/0x0C/0x0E-0x1F · 非法 UTF-8 · 代码/配置类孤立 CR ⇒ FAIL；"
      "文档类孤立 CR ⇒ 只 WARN（多为贴入的控制台输出）；棘轮 `ALLOW`（新增即红 / 扫不到提示收紧）；"
      "分母必报（已扫 N / 跳过 >3MB / 非文本）；8 例自证能红（实测 ~3s，4,224 个文本文件）", True),
@@ -1053,8 +1070,8 @@ GATES = [
     # 首跑点名 **9 个**（`t5/t6/t9`、`缺陷单体检`、`预设体检`、`研报质检`、`决策转订单`…），
     # 其中 `预设体检 --self-test` **实测就是红的**（协作段锚点过期 ⇒ AssertionError）——
     # 它恒红至今没人知道，正因为这条命令从没人跑。现全部收进「判据自检（汇总）」域。
-    ("自检覆盖", [str(ROOT / "scripts" / "v2" / "质检" / "自检覆盖.py"), "--json"],
-     str(ROOT),
+    ("自检覆盖", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "自检覆盖.py"), "--json"],
+     str(CODE_ROOT),
      "有自检旗标的判据脚本必须真有人跑：门禁带旗标 / 收进「判据自检（汇总）」的 TARGETS / "
      "显式 EXEMPT（带理由）/ 主路径无条件执行（带行号）；四处都没有 ⇒ FAIL；"
      "豁免指向已消失的脚本 ⇒ WARN（可收紧）；7 例自证（纯函数喂合成事实，~0.1s）", True),
@@ -1062,8 +1079,8 @@ GATES = [
     # 2026-11-11 实测 `TARGETS` 已 59 行：数字别写死，以 `判据自检.py` 的 `len(TARGETS)` 为准）。
     # 为什么是一个汇总域而不是 19 个「（自检）」域：域数会翻倍，而自检本身只要"被执行"。
     # 与「自检覆盖」互锁：那边保证"没有漏网的自检"，这边保证"已登记的自检真的跑绿"。
-    ("判据自检（汇总）", [str(ROOT / "scripts" / "v2" / "质检" / "判据自检.py"), "--json"],
-     str(ROOT),
+    ("判据自检（汇总）", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "判据自检.py"), "--json"],
+     str(CODE_ROOT),
      "**59 个**「门禁不带旗标」的判据自检逐个跑 `--self-test`：任一 rc≠0 / 超时 / 脚本不存在 ⇒ FAIL；"
      "逐个报 rc 与耗时；聚合器自身 3 例自证（rc=0 判过 / rc=1 判红 / 缺脚本判红）；实测 ~8s", True),
     # 2026-10-22 新增：**财务可重建性** —— 把"fin 不可重建"这句**信念**变成一条判据。
@@ -1072,8 +1089,8 @@ GATES = [
     # **100% 被事实层覆盖**（`tsh − fact = 0` 键，fact 行数还更多）⇒ 缺的不是数据，
     # 是 `业务层重建.py` 的 fin ① 步。本域守住"事实层没有哪天丢这几列/几天"：
     # 丢了 ⇒ 下一轮门禁红，而不是等谁想起"不可重建"这句话。
-    ("财务可重建性", [str(ROOT / "scripts" / "v2" / "质检" / "财务可重建性.py"), "--json"],
-     str(ROOT),
+    ("财务可重建性", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "财务可重建性.py"), "--json"],
+     str(CODE_ROOT),
      "9 张 `tsh_*` 表的 DISTINCT 键集必须 ⊆ 事实层同表：缺键 ⇒ FAIL（点名缺多少）· "
      "事实层目录/parquet 缺失 ⇒ FAIL（读不到 ≠ 没丢）· 行数只报数不判档（`tsh_express` 实测少 58 行属正常）；"
      "5 例自证；实测 **2.3s**（2026-10-22 真库读数：九表 `lake 独有键` 全部 = 0）", True),
@@ -1085,8 +1102,8 @@ GATES = [
     #   实测 5 处全假阳性）；F 质检目录索引必须与目录逐一对齐。
     # 实测（2026-11-18）：全扫 200 个 py **0.4s**；实埋负例（新增 py / 新增宽度写法 / 索引漏列）
     # 逐项确认会红；`--self-test` 29 例。棘轮基线 = `scripts/v2/质检/分层体检基线.json`。
-    ("分层体检", [str(ROOT / "scripts" / "v2" / "质检" / "分层体检.py"), "--json"],
-     str(ROOT),
+    ("分层体检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "分层体检.py"), "--json"],
+     str(CODE_ROOT),
      "结构棘轮七项（A 新增 py 必须登记 + A2 新增 py 里的计算特征 / B 财务九表清单唯一正本 / "
      "C·C2 envelope 唯一正本（apps 面另计）/ D1 中文宽度写法逐文件只许减 / E 人读分支另算数据 / "
      "F 质检目录索引与目录一致）⇒ 新增或增长即 FAIL，减少只 WARN；基线 "
@@ -1099,8 +1116,8 @@ GATES = [
     # `LEFT ASOF JOIN` · `FROM (read_parquet(` · `CREATE VIEW … *.parquet`。
     # 只认**代码**：注释与 docstring 先剔除（首跑 29 处命中里 19 处是"说明文字"），
     # 内存库/临时表/单测夹具的 5 处登记进 ALLOW（带理由，扫不到会提示收紧）。
-    ("反模式扫描", [str(ROOT / "scripts" / "v2" / "质检" / "反模式扫描.py"), "--json"],
-     str(ROOT),
+    ("反模式扫描", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "反模式扫描.py"), "--json"],
+     str(CODE_ROOT),
      "7 类禁用写法（executemany / INSERT OR IGNORE·REPLACE·ON CONFLICT / `DATE ?` / "
      "`count(*) rows` / `LEFT ASOF JOIN` / 表函数带括号 / 视图 `*.parquet` glob）⇒ 未登记即 FAIL；"
      "注释与 docstring 剔除后再判；ALLOW 棘轮（新增即红、扫不到提示收紧）；"
@@ -1111,8 +1128,8 @@ GATES = [
     # 不会自动改写 —— 已知陷阱「视图/文件里的绝对路径不会随迁移自动改写」正是这一族，
     # 而老判据 `lake视图路径.py` 只看**视图 SQL**，不看 catalog 自己的 data_path。
     # 另抽 5 个 data_file 落盘核对：catalog 说有、盘上没有 ⇒ 读的时候才炸（最狠的一种）。
-    ("lake 元数据体检", [str(ROOT / "scripts" / "v2" / "质检" / "lake元数据体检.py"), "--json"],
-     str(ROOT),
+    ("lake 元数据体检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "lake元数据体检.py"), "--json"],
+     str(CODE_ROOT),
      "9 个在役 lake：catalog `journal_mode` 必须 wal · `data_path` 必须等于该 lake 的 `data\\` "
      "（迁盘残留即红）· 列注册表不得为空 · 抽样 5 个 data_file 必须在盘上 · "
      "退役 `bt` 目录不存在 ⇒ SKIP 不判红；7 例自证；实测 **0.5s**（2026-10-22 读数：九湖全 wal、"
@@ -1134,8 +1151,8 @@ GATES = [
     #    进快档会变成"天天红的噪音"（而噪音会训练人忽略红灯 —— DEF-20261026-23 的根因），
     #    它该进夜间/复盘档，由专项批次处理（见缺陷单 §5⑤ 的反方考量）。
     # 与「门禁自身完整性 I4」互锁：I4 判**值**（事实台账的门禁域数 == len(GATES)），本域判**结构**。
-    ("台账体检", [str(ROOT / "scripts" / "v2" / "质检" / "台账体检.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("台账体检", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "台账体检.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "事实台账/发现台账的**结构**判据：value↔authority 必须都在 · measured 日期戳 · 声明模式有上下文锚 · "
      "`claims.file` 必须存在（指向已删文档 ⇒ 扫描面为空 = **假归零** ⇒ 红）· 发现台账 id/state/"
      "fingerprint/location 指针（DEF-20261026-26；实测 ~0.1s）", True),
@@ -1146,8 +1163,8 @@ GATES = [
     # 不给文档塞标记 —— 那份文档刚减量 11%，塞标记会重新膨胀且没人记得改）。
     # 棘轮：文档新增条目没登记 ⇒ 红；`FIXED` 必须给**能解析**的判据指针（门禁域名或 `文件::用例`）；
     # 复核日过期 ⇒ WARN（"过期"从此看得见，而不是等下次有人通读）。
-    ("陷阱台账", [str(ROOT / "scripts" / "v2" / "质检" / "陷阱台账.py"), "--json"],
-     str(ROOT),
+    ("陷阱台账", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "陷阱台账.py"), "--json"],
+     str(CODE_ROOT),
      "`已知陷阱.md` 每条必须登记 status/载体/judge/review_due：未登记 ⇒ FAIL · "
      "status 非法 ⇒ FAIL · status=FIXED 的 judge 指针解析不了 ⇒ FAIL · 复核日过期 ⇒ WARN · "
      "索引里多出的行 ⇒ WARN（提示刷新）；7 例自证；实测 ~0.1s（2026-10-22 首播 245 条，"
@@ -1163,19 +1180,19 @@ GATES = [
     # C4/C5/C6 两个运行时镜像存在 + 同样认得参数 + 不早于基础镜像。
     # docker 不可用 ⇒ **SKIP**（不判红，但判读行会写 SKIP = "它没验"）；实测 3.0s。
     # 红线自证：`--base-image adata-rust:2108809-dirty-20261023`（10-23 旧镜像）⇒ C3 FAIL、rc=1。
-    ("实盘容器", [str(ROOT / "scripts" / "v2" / "质检" / "实盘容器体检.py"), "--json"],
-     str(ROOT),
+    ("实盘容器", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "实盘容器体检.py"), "--json"],
+     str(CODE_ROOT),
      "容器制品新鲜度：镜像在 · 镜像内 `strategy backtest --help` 必含当日参数 · 运行时镜像不早于基础镜像 · "
      "docker 不可用 ⇒ SKIP（**能对 10-23 旧镜像判红**；实测 3.0s）", True),
-    ("磁盘水位", [str(ROOT / "scripts" / "v2" / "质检" / "磁盘水位.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("磁盘水位", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "磁盘水位.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "工作区/回测中间件/缓存/盘可用：runs 目录数 · **两个桶**的 run inputs 体积"
      "（已完成 run 用**最大**、未完成 run 用**个数/总量**，DEF-20261027-02）"
      "（`_cache\\mat` 未落地 ⇒ SKIP）· 盘可用 · 工作区误落点名（junction = 已归档不告警）；"
      "**枚举全部 run、只限量体积**（不再抽 20 个算均值 ⇒ 同一现状不再红绿交替）；**只读元数据**，"
      "实测 50 ms；WARN 只标注、FAIL 判红", True),
-    ("孤儿进程", [str(ROOT / "scripts" / "v2" / "质检" / "孤儿进程.py"), "--json"],
-     str(ROOT / "scripts" / "v2" / "质检"),
+    ("孤儿进程", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "孤儿进程.py"), "--json"],
+     str(CODE_ROOT / "scripts" / "v2" / "质检"),
      "跑了很多小时却什么都没在干的本仓进程：年龄 ≥6h + 工作区空闲 ≥2h ⇒ 卡死嫌疑；父进程已死 ⇒ 孤儿；"
      "看不出工作区只记 unknown（防误报服务进程）；**只报不杀**；缺省 WARN / --strict 才 FAIL（毫秒级）",
      True),
@@ -1186,8 +1203,8 @@ GATES = [
     #    重活（selftest/parity/run）留在 `cli.py` 的交付流程里，两者分工写进 docs §5。
     #    `--self-test` 3 例变异实证（F2 改回位置对齐 / F3 背景混入 CSI300 / F1 删文件）
     #    —— 自检本身也抓到过一次"用例写歪了"（变异落在被扫正文之外）。
-    ("研究工场域", [str(ROOT / "scripts" / "v2" / "质检" / "研究工场体检.py"), "--json"],
-     str(ROOT),
+    ("研究工场域", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "研究工场体检.py"), "--json"],
+     str(CODE_ROOT),
      "研究工场资产（apps\\research_lab）契约回归：F1 文件齐备 · **F2 Runner 契约**（禁 np.corrcoef "
      "喂 Series/rank、`rank().corr(`+`join=\"inner\"` 必须在场、name=0×2、feedback 5 必键）· "
      "F3 场景背景无 A 股/qlib 术语且带防前视/成本口径 · F4 正本 docs · F5 技能正本=镜像 · "
@@ -1203,8 +1220,8 @@ GATES = [
     #    L3 声明与 CONFIG.params 一一对应（含默认值）· L4 code_sha256 绑定当前文件 ·
     #    L5 迭代版不许自称 registered。SQL 裸数字只作 WARN 列出（结构窗口已在 sql_literals 剔除）。
     #    `--self-test` 7 例变异实证（删声明/漏参数/默认值错/sha 错/扁平文件/迭代自称正式/绿样本）。
-    ("策略库布局", [str(ROOT / "scripts" / "v2" / "质检" / "策略库布局.py"), "--json"],
-     str(ROOT),
+    ("策略库布局", [str(CODE_ROOT / "scripts" / "v2" / "质检" / "策略库布局.py"), "--json"],
+     str(CODE_ROOT),
      "策略库正式/迭代分离 + 正式版声明：L1 布局（家族根=正式 / versions=迭代 / 扁平遗留判红；"
      "ashare·fut 待迁移 WARN）· L2 spec.json 齐备 · L3 声明与 CONFIG.params 一一对应（含默认值）· "
      "L4 registration.code_sha256 绑定当前 .py · L5 迭代版不许自称 registered；"
@@ -1357,7 +1374,7 @@ def _enclosing_repo(p: Path) -> Path | None:
     while True:
         if (d / ".git").exists():
             return d
-        if d == ROOT or d.parent == d:
+        if d in (ROOT, CODE_ROOT) or d.parent == d:
             return None
         d = d.parent
 
@@ -1398,7 +1415,7 @@ def check_carriers(gates_gates=None) -> 'tuple[list[str], list[str]]':
     for g in gates_gates:
         p = Path(g[1][0])
         try:
-            r = str(p.resolve().relative_to(ROOT)).replace("\\", "/")
+            r = str(p.resolve().relative_to(CODE_ROOT)).replace("\\", "/")
         except ValueError:
             fails.append(f"I1 域载体在仓外：{g[0]} → {p}")
             continue
@@ -1465,7 +1482,7 @@ def _carrier_of(argv: list[str]) -> str:
         return ""
     p = Path(argv[0])
     try:
-        return str(p.resolve().relative_to(ROOT)).replace("\\", "/")
+        return str(p.resolve().relative_to(CODE_ROOT)).replace("\\", "/")
     except (ValueError, OSError):
         return str(argv[0])
 
@@ -2036,7 +2053,11 @@ def emit_summary(rows, failed, partial, warned, *, tier, argv, exit_code, reuse=
 #
 # 用 atexit 释放而不是 try/finally 包住整个 main：main 有 6 个 return 出口，包起来要整体缩进
 # （改坏风险高）；atexit 在 return / sys.exit / 未捕获异常下都会执行。
-_LOCK = ROOT / "_state" / "门禁.lock"
+#: 锁根覆盖（**只给自检/演练**，缺省 = 生产路径 —— 不设时行为逐字不变）。
+#: 为什么需要：并发语义要在"生产锁被别人占着"时也能演练；
+#: 与 `ADATA_GATE_SUMMARY_DIR`（结论落盘目录）同款约定。
+_LOCK_DIR = Path(os.environ.get("ADATA_GATE_LOCK_DIR") or (ROOT / "_state"))
+_LOCK = _LOCK_DIR / "门禁.lock"
 
 # ── `--wait-lock S`：被占时最多等 S 秒（2026-11-08，DEF 现场：夜间 b4 被挡 ⇒ 整晚门禁等于没跑）
 # 🔴 **为什么加**（老板 2026-11-08 05:4x 实测）：`rawbackfill` 的 `b4`（全项目门禁）在 03:30 起跑，
@@ -2234,7 +2255,7 @@ def affect_path_errors(paths) -> 'list[str]':
             continue
         ap = Path(s)
         if not ap.is_absolute():
-            ap = ROOT / s
+            ap = CODE_ROOT / s
         if not ap.exists():
             errs.append(f"{s}（不存在）")
     return errs
@@ -2696,6 +2717,241 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+# ── 并发控制层（2026-12-02，老板批 B 方案）────────────────────────────────────
+# 只改「锁与并发」：**86 个域的判据、阈值、域清单一个字没动**。
+# 口径（老板 2026-12-02 14:17 批）：
+#   · `--full` 仍走**全局单例**（`_LOCK`，夜间 00:00–07:00 窗口不变）；
+#   · 其余档（`--affect` / `--sec` / `--dev` / `--only`）走**域级分片锁**：
+#     不同域可并发、同域互斥（后到者**立即拒绝**，不排队、不静默降级）；
+#   · **6 个重域**（单域 >300s）额外要 `heavy.lock` ⇒ 全局同一时刻只许 1 个重域在跑；
+#   · 并发额度 **N=2**（`--concurrency`，>2 直接 rc=2：老板没批过 N>2）；
+#   · 每轮并发前**必须**过内存闸（`used_pct < 85%` 且 `avail_gb ≥ 4`），
+#     读数/峰值落 `_state\质检\并发读数.jsonl`（连测 3 天后才谈 N=3）。
+# 为什么 N=2：基线 51.5%、单轮 --affect 峰值 67.8%（实测）⇒ N=2 = 84.1%（贴红线可行）、
+#   N=3 = 100.4%（必爆）。数字与推导见 `工作区\缺陷单清理_20261130\worktree并行v2_诊断.md`。
+SHARD_LOCK_DIR = _LOCK_DIR / "质检" / "locks"
+CONC_READINGS = ROOT / "_state" / "质检" / "并发读数.jsonl"
+HEAVY_DOMAINS = ("加密重建对拍", "业务层重建", "原始层质检", "加密域质检", "备份域",
+                 "数据层质检 T1~T10")
+CONC_SLOTS_MAX = 2                 # N=2 起步（老板批准值；>2 需重新评估内存红线）
+MEM_LINE_PCT = 85.0                # 老板 2026-10-14 定的红线，一字不动
+MEM_REQUIRE_GB = 4.0               # 每轮并发前的**可用**内存下限
+
+
+def _mem_snapshot():
+    """内存快照（复用 `内存守卫.mem()`，不起子进程）→ dict | None。
+
+    读不到 ⇒ `None`（调用方 **fail-closed**：没有读数就不放行并发）。
+    """
+    try:
+        for _r in (CODE_ROOT / "scripts" / "v2", ROOT / "scripts" / "v2"):
+            _s = str(_r)
+            if _s not in sys.path:
+                sys.path.insert(0, _s)
+        from 内存守卫 import mem as _mem_fn          # noqa: PLC0415
+        m = _mem_fn()
+        return {"used_pct": float(m["used_pct"]), "avail_gb": float(m["avail_gb"]),
+                "total_gb": float(m["total_gb"])}
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def mem_gate(require_gb: float = MEM_REQUIRE_GB, snap=None) -> 'tuple[bool, str, dict | None]':
+    """内存前置闸 → `(放行?, 原因, 快照)`。**fail-closed**（读不到就不放行）。"""
+    m = snap if snap is not None else _mem_snapshot()
+    if m is None:
+        return False, "读不到内存读数（fail-closed：没有读数就不放行并发）", None
+    if m["used_pct"] >= MEM_LINE_PCT:
+        return False, (f"内存占用 {m['used_pct']:.1f}% ≥ 红线 {MEM_LINE_PCT:.0f}%"
+                       f"（可用 {m['avail_gb']:.1f} GB）"), m
+    if m["avail_gb"] < require_gb:
+        return False, (f"可用 {m['avail_gb']:.1f} GB < 并发轮要求 {require_gb:.1f} GB"), m
+    return True, "", m
+
+
+def _shard_key(name: str) -> str:
+    """域名 → 锁文件名（域名含 `≤`/`~`/空格等，直接做文件名不可靠 ⇒ 取哈希，名字进 payload）。"""
+    import hashlib                                   # noqa: PLC0415
+    return hashlib.sha1(name.encode("utf-8")).hexdigest()[:12]
+
+
+class _ConcBudget:
+    """本轮持有的**全部**并发相关锁 + 峰值采样（`acquire`/`release_all` 对称，atexit 兜底）。"""
+
+    def __init__(self, mode: str, domains: 'list[str]', slots: int):
+        self.mode = mode
+        self.domains = list(domains or [])
+        self.slots = slots
+        self.paths: list = []
+        self.baseline = None
+        self.peak = None
+        self._stop = None
+        self._th = None
+        self.started = time.strftime("%Y-%m-%dT%H:%M:%S")
+
+    # —— 取锁（每个都是独立文件，原子 O_EXCL；陈旧锁复用 `_lock_acquire` 的回收语义）
+    def _take(self, path: Path, tag: str) -> 'tuple[bool, dict]':
+        ok, holder = _lock_acquire(["--conc", tag], lock_path=path)
+        if ok:
+            self.paths.append(Path(path))
+        return ok, holder
+
+    def release_all(self) -> None:
+        self._stop_sampler()
+        for path in reversed(self.paths):
+            try:
+                _lock_release(lock_path=path)
+            except Exception:                            # noqa: BLE001
+                pass
+        self.paths = []
+
+    # —— 峰值采样（2s 一次；并发期间的用户可见读数）
+    def start_sampler(self, interval: float = 2.0) -> None:
+        import threading                             # noqa: PLC0415
+        m = _mem_snapshot()
+        self.baseline = (round(m["used_pct"], 2) if m else None)
+        self.peak = self.baseline
+        self._stop = threading.Event()
+
+        def _loop():
+            while not self._stop.is_set():
+                try:
+                    s = _mem_snapshot()
+                    if s and (self.peak is None or s["used_pct"] > self.peak):
+                        self.peak = round(s["used_pct"], 2)
+                except Exception:                    # noqa: BLE001
+                    pass
+                self._stop.wait(interval)
+
+        self._th = threading.Thread(target=_loop, name="gate-mem", daemon=True)
+        self._th.start()
+
+    def _stop_sampler(self) -> None:
+        if self._stop is not None:
+            self._stop.set()
+        if self._th is not None:
+            try:
+                self._th.join(timeout=1.0)
+            except Exception:                        # noqa: BLE001
+                pass
+        self._th = None
+
+    # —— 落盘并发读数（append jsonl，失败不影响判据）
+    def write_reading(self, rc=None) -> None:
+        try:
+            CONC_READINGS.parent.mkdir(parents=True, exist_ok=True)
+            rec = {"ts": self.started, "end": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                   "pid": os.getpid(), "mode": self.mode,
+                   "domains": self.domains, "n_domains": len(self.domains),
+                   "heavy": [d for d in self.domains if d in HEAVY_DOMAINS],
+                   "slots": self.slots, "locks": [str(x) for x in self.paths],
+                   "baseline_pct": self.baseline, "peak_pct": self.peak,
+                   "mem_line_pct": MEM_LINE_PCT, "rc": rc}
+            with open(CONC_READINGS, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:                                # noqa: BLE001
+            pass
+
+
+def _global_lock_probe(argv) -> 'tuple[bool, dict]':
+    """**只读**探一下全局锁有没有活人 → `(空闲?, holder)`。
+
+    不能"取了再放"：两个分片轮同时探测会互相看到对方的瞬时全局锁 ⇒ 双双误判"全量在跑"。
+    这里只读锁文件 + 判 `_pid_alive`（与 `_lock_acquire` 的陈旧锁语义一致：死 pid 视为空闲）。
+    竞态窗口（探完之后恰好有人取全局锁）由"全量档取锁后再扫分片锁"那一侧兜住。
+    """
+    try:
+        if not _LOCK.is_file():
+            return True, {}
+        holder = json.loads(_LOCK.read_text(encoding="utf-8"))
+    except Exception:                                    # noqa: BLE001 —— 半写/删了：当空闲
+        return True, {}
+    if _pid_alive(int(holder.get("pid") or -1)):
+        return False, holder
+    return True, {}
+
+
+def acquire_conc_locks(argv, a, picked_domains) -> 'tuple[bool, dict, _ConcBudget | None]':
+    """按档位取锁 → `(ok, info, budget)`。
+
+    · `--full`：原样走全局单例（`_lock_acquire_wait`，逐字未改）；**取到后再探一次**
+      分片锁 —— 有分片在跑就不许开全量（否则"全量"与"并发轮"会同时跑）。
+    · 其余档：先探全局锁（全量在跑 ⇒ 拒绝），再过内存闸，再取 slot / heavy / 逐域锁；
+      任一冲突 ⇒ **立即释放已取到的锁并拒绝**（rc=4，不排队）。
+    """
+    if os.environ.get("ADATA_GATE_NO_LOCK") == "1":
+        return True, {"mode": "no-lock"}, None
+
+    mode = "full" if getattr(a, "full", False) else "shard"
+    if mode == "full":
+        ok, holder, waited = _lock_acquire_wait(argv, getattr(a, "wait_lock", 0))
+        if not ok:
+            return False, {"mode": "full", "holder": holder, "waited": waited}, None
+        # 全量独占：分片锁有活人 ⇒ 放弃（刚取到的全局锁由调用方 atexit 释放）
+        busy = []
+        for f in sorted(SHARD_LOCK_DIR.glob("*.lock")) if SHARD_LOCK_DIR.is_dir() else []:
+            try:
+                doc = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:                            # noqa: BLE001
+                continue
+            if _pid_alive(int(doc.get("pid") or -1)):
+                busy.append({"file": f.name, "pid": doc.get("pid"),
+                             "argv": doc.get("argv")})
+        if busy:
+            _lock_release(lock_path=_LOCK)
+            return False, {"mode": "full", "holder": {},
+                           "reason": "有域级分片轮在跑", "busy": busy}, None
+        return True, {"mode": "full", "holder": {}, "waited": waited}, None
+
+    # —— 分片档
+    free, gholder = _global_lock_probe(argv)
+    if not free:
+        return False, {"mode": "shard", "reason": "全量档在跑", "holder": gholder}, None
+
+    ok_mem, why_mem, snap = mem_gate()
+    if not ok_mem:
+        return False, {"mode": "shard", "reason": why_mem, "mem": snap}, None
+
+    budget = _ConcBudget("shard", sorted(set(picked_domains or [])),
+                         int(getattr(a, "concurrency", CONC_SLOTS_MAX) or CONC_SLOTS_MAX))
+    budget.baseline = round(snap["used_pct"], 2) if snap else None
+    budget.peak = budget.baseline
+
+    # ① 并发额度（slot）
+    slots = max(1, min(int(budget.slots), CONC_SLOTS_MAX))
+    got_slot = None
+    for i in range(1, slots + 1):
+        ok, _h = budget._take(SHARD_LOCK_DIR / f"slot-{i}.lock", f"slot-{i}")
+        if ok:
+            got_slot = i
+            break
+    if got_slot is None:
+        budget.release_all()
+        return False, {"mode": "shard",
+                       "reason": f"并发额度已满（N={slots}）：%d 个 slot 都被占" % slots}, None
+
+    # ② 重域全局独占
+    heavy_hit = [d for d in budget.domains if d in HEAVY_DOMAINS]
+    if heavy_hit:
+        ok, holder = budget._take(SHARD_LOCK_DIR / "heavy.lock", "heavy")
+        if not ok:
+            budget.release_all()
+            return False, {"mode": "shard", "reason": "重域已被占（重域全局独占）",
+                           "holder": holder, "heavy_domains": heavy_hit}, None
+
+    # ③ 逐域互斥
+    for name in budget.domains:
+        ok, holder = budget._take(SHARD_LOCK_DIR / (_shard_key(name) + ".lock"), f"domain:{name}")
+        if not ok:
+            busy = holder.get("argv") or []
+            budget.release_all()
+            return False, {"mode": "shard", "reason": f"同域在跑：{name}",
+                           "holder": holder, "domain": name, "busy": busy}, None
+
+    return True, {"mode": "shard", "slot": got_slot, "heavy": heavy_hit,
+                  "domains": budget.domains, "mem": snap}, budget
 
 
 def _lock_acquire(argv, lock_path=None) -> 'tuple[bool, dict]':
@@ -4190,6 +4446,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--timeout", type=int, default=1800, metavar="SEC",
                     help="单个域的超时秒数（缺省 1800；超时判 rc=124，不再无限等）")
     # ── 等锁（2026-11-08）：**只影响"要不要等锁"，不改任何域的判据** ─────────────────
+    ap.add_argument("--concurrency", type=int, default=CONC_SLOTS_MAX, metavar="N",
+                    help="并发额度（缺省 %d；只许 1..%d —— N>2 未获批，见 2026-12-02 老板批 B 方案）"
+                         % (CONC_SLOTS_MAX, CONC_SLOTS_MAX))
     ap.add_argument("--wait-lock", type=float, default=0.0, metavar="S",
                     help="单例锁被占时**最多等 S 秒**（退避 60/120/240/480/900，总等待硬上限 1800s）；"
                          "等不到仍返回 rc=4（未执行、非失败）并打印持有者。缺省 0 = 立即放弃"
@@ -4429,16 +4688,57 @@ def main() -> int:
                                 for h in _data_seen])
         except Exception:                       # noqa: BLE001 —— 台账失败不影响判据
             pass
-    _lock_ok, _holder, _lock_waited = (
-        (True, {}, 0.0) if os.environ.get("ADATA_GATE_NO_LOCK") == "1"
-        else _lock_acquire_wait(sys.argv[1:], getattr(a, "wait_lock", 0)))
+    # 2026-12-02（老板批 B 方案）：按档位取锁 —— 全量走全局单例，其余走域级分片。
+    _conc_n = int(getattr(a, "concurrency", CONC_SLOTS_MAX) or CONC_SLOTS_MAX)
+    if not (1 <= _conc_n <= CONC_SLOTS_MAX):
+        print(f"✗ --concurrency {_conc_n} 未获批：并发上限 N={CONC_SLOTS_MAX}"
+              f"（老板 2026-12-02 批；N>2 需重新评估内存红线 85%）—— 一个域都没跑。")
+        return 2
+    _lock_ok, _lock_info, _conc = acquire_conc_locks(
+        sys.argv[1:], a, [x[0] for x in picked])
+    _holder = (_lock_info or {}).get("holder") or {}
+    _lock_waited = (_lock_info or {}).get("waited") or 0.0
+    if not _lock_ok and (_lock_info or {}).get("mode") == "shard":
+        _why = (_lock_info or {}).get("reason") or "域级锁冲突"
+        print(f"⋯ 本轮**不执行**（rc=4）：{_why}")
+        if (_lock_info or {}).get("holder"):
+            _h = (_lock_info or {})["holder"]
+            print(f"   持有者：PID {_h.get('pid')}（{_lock_age_min(_h)}）"
+                  f" argv={' '.join(_h.get('argv') or [])}")
+        for _b in ((_lock_info or {}).get("busy") or []):
+            print(f"   占用中的分片锁：{_b}")
+        print("   处置：① 等它结束（并发额度 N=%d，同时只许 %d 轮）；"
+              % (CONC_SLOTS_MAX, CONC_SLOTS_MAX))
+        print("         ② 换一个**不重叠**的域（`--only <别的域>`）；"
+              "③ 或等重域独占窗口空出来（6 个重域全局独占）。")
+        print("   口径：同域/重域冲突**立即拒绝、不排队**（不静默降级成「等锁」）。")
+        try:
+            _LOG.event("gate.conc_blocked", _why, quiet=True,
+                       mode="shard", reason=_why,
+                       holder_pid=((_lock_info or {}).get("holder") or {}).get("pid"))
+        except Exception:                       # noqa: BLE001
+            pass
+        if a.json:
+            print(json.dumps({"schema": 1, "ok": False, "command": "全项目门禁",
+                              "data": {"gates": [], "failed": [], "warned": [],
+                                       "skipped_marked": [], "conc": _lock_info}},
+                             ensure_ascii=False))
+        return RC_PARTIAL
     if not _lock_ok:
-        print(f"⋯ 已有门禁在跑：PID {_holder.get('pid')}"
-              + (f" run_id={_holder.get('run_id')}" if _holder.get("run_id") else "")
-              + (f" started={_holder.get('ts')}" if _holder.get("ts") else "")
-              + f" （{_lock_age_min(_holder)}）"
-              f" argv={' '.join(_holder.get('argv') or [])}")
-        print("   —— 本轮**不执行**（rc=4：不是失败，也不是成功）。")
+        # 2026-12-02（B 方案）：全量档也可能因为**分片轮在跑**被拒 —— 必须说清是哪一种，
+        # 否则会打印成「已有门禁在跑：PID None」（holder 为空），让人以为是锁坏了。
+        if (_lock_info or {}).get("reason"):
+            print(f"⋯ 本轮**不执行**（rc=4）：{(_lock_info or {})['reason']}")
+            for _b in ((_lock_info or {}).get("busy") or []):
+                print(f"   分片锁占用：{_b}")
+            print("   —— 全量档与任何域级分片轮**互斥**（不并存）："
+                  "分片轮跑完再跑全量，或先 `--status` 看谁在跑。")
+        else:
+            print(f"⋯ 已有门禁在跑：PID {_holder.get('pid')}"
+                  + (f" run_id={_holder.get('run_id')}" if _holder.get("run_id") else "")
+                  + (f" started={_holder.get('ts')}" if _holder.get("ts") else "")
+                  + f" （{_lock_age_min(_holder)}）"              f" argv={' '.join(_holder.get('argv') or [])}")
+            print("   —— 本轮**不执行**（rc=4：不是失败，也不是成功）。")
         if _lock_waited:
             print(f"   —— **等锁超时**：等了 {_lock_waited:.0f}s（预算 --wait-lock "
                   f"{getattr(a, 'wait_lock', 0)}s）仍被占 ⇒ 本轮**未执行任何域**。")
@@ -4469,7 +4769,12 @@ def main() -> int:
                            "lock_waited_s": _lock_waited}, _data_waited, _data_seen))
         return RC_PARTIAL
     import atexit as _atexit
-    _atexit.register(_lock_release)
+    if _conc is not None:
+        _conc.start_sampler()
+        _atexit.register(_conc.release_all)
+        _atexit.register(_conc.write_reading)
+    else:
+        _atexit.register(_lock_release)
 
     # ---------------------------------------------------------------- 门禁自身完整性（2026-10-26，DEF-20261026-34）
     # **在跑任何域之前**：载体的洞（缺文件 / 不在 git 索引）会让后面 10 分钟的结论全部不可信，
@@ -4508,7 +4813,7 @@ def main() -> int:
     # 这条只做"提示 + 记录"，不判 rc（它不改变任何域的判据；写方是谁、该不该等，仍由人/Agent 判）。
     _busy = []
     try:
-        sys.path.insert(0, str(ROOT / "scripts" / "v2"))
+        sys.path.insert(0, str(CODE_ROOT / "scripts" / "v2"))
         import 日更机械 as _mech            # noqa: PLC0415 —— 只读它的锁接口，不启动任何东西
         for _h in _mech.lockfile_holders(exclude_key=""):
             _busy.append(str(_h))
@@ -4626,7 +4931,9 @@ def main() -> int:
                                    # TMP/TEMP/TMPDIR（2026-10-22）：域脚本的 mkdtemp 不许落仓根
                                    # —— 见 `_safe_tmp_root()` 与「仓根洁净度」域。
                                    env={**os.environ, "PYTHONIOENCODING": "utf-8",
-                                        "TMP": _SAFE_TMP, "TEMP": _SAFE_TMP, "TMPDIR": _SAFE_TMP})
+                                        "TMP": _SAFE_TMP, "TEMP": _SAFE_TMP, "TMPDIR": _SAFE_TMP,
+                                         "ADATA_CODE_ROOT": str(CODE_ROOT),
+                                         "ADATA_ROOT": str(ROOT)})
                 rc = r.returncode
             except subprocess.TimeoutExpired:
                 rc = 124
