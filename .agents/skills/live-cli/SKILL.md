@@ -63,17 +63,28 @@ python -m live doctor --strategy X          # 上线前自检
 （`apps\live_core\scheduler.py`）。🔴 **多腿策略必须用 `magic`**：`intraday.load_spec()` 只认恐慌腿参数，
 拿多腿策略喂它**不报错但只跑一条腿**（静默丢 2/3，2026-10-27 踩过）。
 三条硬口径：**只吃已收盘 bar**（否则前视）· **cid 确定性派生**（重跑幂等）· **`intraday` 风控档 testnet-only**。
+🔴 **执行以策略语义为第一标准（2026-12-03 老板令）**：数据陈旧 ⇒ `ADATA_MAGIC_STALE_POLICY=hold` 只**停新开仓 + 告警、不平仓**；
+缺省 `expire`（非零目标超 24h 置 0）**不受影响**。持仓型策略才开 `hold`，回滚 = 删该 env。
+止损口径随策略：`crypto_lsr_acd_4h` 用 **4h 收盘价**判止损（表内实现，无交易所挂单，最坏延迟一根 4h bar）。
 目标权重优先链：env `ADATA_CRYPTO_TARGETS` > `<state>/targets.json` > 策略文件 > 空（只平仓）。
-细节（模块分工 / 对账三项 / 14 天判据 / 风控档口径）→ `references\加密实盘.md`。
+细节（模块分工 / 对账三项 / 14 天判据 / 风控档口径）→ `references\加密实盘.md`；语义对照表 → `.agents\docs\实盘容器化.md` §0.5。
 
-## 4. 部署与运维（服务器两容器）
+## 4. 部署与运维（🔴 2026-12-03 起：本机一策略一容器 / 服务器只剩 ashare）
+
+> 形态正本 → `.agents/docs/实盘容器化.md` §0。要点：**一个策略一个容器**；PID 1 = 决策进程（60s），
+> 信号表刷新是容器内长驻子进程（900s）；**运行期不依赖 lake**（数据面 = 卷里 `market.duckdb`：
+> 构建期 4.24MB 快照 + 交易所 API 增量，**多空比/持仓量只能回溯 30 天**）。
 
 ```bash
-%PY% scripts\v2\远端实盘.py status          # 两容器 + 版本 + 健康，一次看全
-%PY% scripts\v2\远端实盘.py deploy-strategy --file apps\strategy\examples\crypto\magic\crypto_magic_r1_b.py  # 换策略（缺省=计划模式）
-%PY% scripts\v2\远端实盘.py deploy-strategy --file ... --apply   # 真部署（不过自动回滚指针）
-%PY% scripts\v2\远端部署.py ssh -- 'docker logs --tail 20 adata-crypto'
-%PY% scripts\v2\远端部署.py put _img.tar.gz --remote-dir /srv/adata
+# 本机单容器（实例在 工作区\lsr4h容器_20261203\compose.v3.yml）
+docker compose -f compose.v3.yml up -d          # 起（决策 + 刷新，一个容器）
+docker compose -f compose.v3.yml exec crypto python -m live_crypto.selfcheck   # 14 项自检
+docker exec <容器> python -m live_crypto.refresh_health                        # 刷新侧判据（进程/心跳/mtime）
+docker compose -f compose.v3.yml exec crypto python -m live_crypto.magic --json --dry-run  # 单轮读数
+
+# 服务器（只剩 ashare）
+%PY% scripts\v2\远端实盘.py status          # 状态 + 版本 + 健康
+%PY% scripts\v2\远端实盘.py deploy-strategy --file ... --apply   # 换策略（四道闸门）
 %PY% scripts\v2\远端部署.py key-check --env testnet   # 核验币安 key（只读，绝不下单）
 ```
 
@@ -85,8 +96,10 @@ python -m live doctor --strategy X          # 上线前自检
   细节 → `.agents\docs\实盘容器化.md` §10。
 - 🔴 **凭据全在 User 级环境变量**（`ADATA_REMOTE_*` / `BINANCE_*` / `ADATA_CRYPTO_PROXY`）——
   **不要问用户要密码/IP**；明文台账 `_state\实盘凭据.md`（本地私有、永不进远端）。
-- 🔴 容器三件必记：`ADATA_ROOT=/opt/adata` · `ADATA_LAKE_ROOT=/data/lakes` ·
-  **`LIVE_DATA=/state`**（不设 ⇒ 台账写进**镜像层**，容器重建即丢且不报错）。
+- 🔴 容器必记（2026-12-03 新形态）：`ADATA_ROOT=/opt/adata` · **`ADATA_STATE_DIR=/state`（命名卷）** ·
+  **不挂 lake**（数据面 = `/state/market.duckdb`）· `ADATA_CRYPTO_STRATEGY_PARAMS='{"signal_path":"/state/signal.parquet"}'`
+  （**部署件 = 注册件原字节**，路径只在运行期注入，别再去改策略文件那一行）。
+  ⚠️ 旧形态的 `LIVE_DATA=/state`（A 股台账）与 `ADATA_LAKE_ROOT=/data/lakes` 仍适用于**服务器 ashare 容器**。
 - 部署五步、路径契约表与排障顺序 → `references\容器化与远端.md`
 
 ## 5. 「策略没有信号」决策树（按顺序，别跳）
