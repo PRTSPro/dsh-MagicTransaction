@@ -8,11 +8,70 @@ DSH 侧另有「仪表台·独立」tab 用 iframe 打开同一个端口（原�
 ```powershell
 cd apps\dsh_adata_console\docker
 docker compose -f compose.yml up -d --build
-# 浏览器打开 http://127.0.0.1:8787
+# 本机打开 http://127.0.0.1:8787 ；tailnet 设备打开 http://192.0.2.11:8787
 docker compose -f compose.yml ps          # 等 healthy
 ```
 
 宿主端口被占时用 `ADATA_CONSOLE_HOST_PORT=8788 docker compose -f compose.yml up -d`。
+
+## Tailscale 访问（2026-12-03）
+
+### 绑了哪些地址
+
+`ports` 是**双发布**（不是替换）：
+
+```yaml
+ports:
+  - "127.0.0.1:${ADATA_CONSOLE_HOST_PORT:-8787}:8787"                              # 本机 / DSH iframe
+  - "${ADATA_CONSOLE_TAILSCALE_IP:-192.0.2.11}:${ADATA_CONSOLE_HOST_PORT:-8787}:8787"  # tailnet
+```
+
+- **为什么不能只绑 Tailscale**：DSH 里的「仪表台·独立」tab 是**浏览器从本机 `127.0.0.1` 发起**的 iframe；
+  只绑 `192.0.2.11` 会让浏览器连 `127.0.0.1:8787` 被拒 ⇒ DSH 那个 tab 直接挂。
+- **为什么局域网没暴露**：端口显式绑到两个**具体 IP**，没有 `0.0.0.0`。
+  实测监听只有 `127.0.0.1:8787` 与 `192.0.2.11:8787`；`http://192.168.1.100:8787/` **连接被拒**。
+
+### 查/换 IP
+
+```powershell
+tailscale ip -4          # 例：192.0.2.11
+```
+
+IP 变了（换机、重装、tailnet 重新分配）就改 `compose.yml` 的默认值，或用 env 覆盖后重建：
+
+```powershell
+$env:ADATA_CONSOLE_TAILSCALE_IP='100.x.y.z'
+docker compose -f compose.yml up -d
+docker port adata-console     # 必须能看到 100.x.y.z:8787 与 127.0.0.1:8787 两条
+```
+
+`docker compose config` 会显式打印两行 `host_ip`，改完先校验再 `up`。
+
+### 安全边界（必须知道）
+
+- 绑到 Tailscale 后，**tailnet 内任何设备**（workstation / prst / ubuntu-vm / 手机 …）都能访问本服务，
+  **包括 `POST /api/reindex`、`POST /api/monitor/once`、`POST /api/monitor/start` 这类写/操控接口**。
+- **当前默认无鉴权**（`ADATA_CONSOLE_TOKEN` 为空）：安全完全依赖「tailnet 边界」。
+  要开鉴权只需设环境变量后重建（默认关，避免把本机 DSH iframe 挡在外面）：
+
+  ```powershell
+  $env:ADATA_CONSOLE_TOKEN='<足够长的随机串>'
+  docker compose -f compose.yml up -d
+  ```
+
+  开启后访问方式：首次 `http://<ip>:8787/?token=<串>`（服务端种 `adata_console_token` cookie），
+  或请求头 `x-adata-console-token: <串>`。`/healthz` 永久免鉴权（容器 healthcheck 用，只回存活）。
+- 不要把 `ports` 改成 `0.0.0.0:8787`：那会把服务暴露到局域网，且没有任何额外收益。
+
+### 实测（2026-12-03）
+
+| 访问 | 结果 |
+|:--|:--|
+| `http://127.0.0.1:8787/` | 200 / 3,922 B（DSH iframe 不破） |
+| `http://192.0.2.11:8787/` | 200 / 3,922 B；`/api/status` 200，520 策略 / 4,870 run |
+| `http://192.168.1.100:8787/` | **连接被拒**（预期，未暴露局域网） |
+| `docker port adata-console` | `8787/tcp -> 192.0.2.11:8787` + `8787/tcp -> 127.0.0.1:8787` |
+
 
 ## 设计取舍：代码烘镜像 + 数据只读挂载
 

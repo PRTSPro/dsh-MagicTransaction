@@ -25,6 +25,8 @@ docker compose -f compose.yml up -d --build
   原样跑在普通页面里；React 19 由 `ui/vendor/react-dom-bundle.min.js` 自带（esbuild 打包，见 `ui/vendor/` 的 LICENSE）。
 - **端口/鉴权**：默认只绑 `127.0.0.1:8787`；设 `ADATA_CONSOLE_TOKEN` 后所有请求要带令牌
   （`x-adata-console-token` 头 / `adata_console_token` cookie / 首次 `?token=` 进门，`/healthz` 永远免鉴权）。
+- **tailnet 访问**：compose 双发布 `127.0.0.1:8787` + `192.0.2.11:8787`（不用 `0.0.0.0`，局域网不暴露）；
+  安全边界（tailnet 内默认可写接口）与换 IP 步骤见 `docker/README.md` §Tailscale 访问。
 - **DSH 侧**：`ui/client.js` 多注册一个 `conversation.view`（id `adata-console-standalone`，order 21），
   内容是一个指向 `http://127.0.0.1:8787/` 的 **iframe**；原生「仪表台」tab 保留作回退。
 - **数据**：容器里代码烘进镜像（版本化资产）、数据只读挂载（`报告` / `工作区` / `apps\strategy`），

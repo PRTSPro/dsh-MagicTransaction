@@ -18,7 +18,10 @@ services:
     container_name: adata-console
     restart: unless-stopped
     ports:
+      # 双绑定：127.0.0.1 给本机（DSH 里的 iframe 从这里发请求）；Tailscale IP 给 tailnet 内设备。
+      # 🔴 不用 0.0.0.0（会暴露到局域网 192.168.1.100）。
       - "127.0.0.1:${ADATA_CONSOLE_HOST_PORT:-8787}:8787"
+      - "${ADATA_CONSOLE_TAILSCALE_IP:-192.0.2.11}:${ADATA_CONSOLE_HOST_PORT:-8787}:8787"
     environment:
       ADATA_CONSOLE_HOST: "0.0.0.0"
       ADATA_CONSOLE_PORT: "8787"
