@@ -47,9 +47,9 @@ docker compose -f compose.yml up -d --build
 
 | 栏 | 内容 |
 |:--|:--|
-| 左 | **可折叠家族树**（家族行显示成员数 + run 合计；搜索时自动全展开），虚拟滚动（`VirtualList`，520 条不卡） |
+| 左 | **家族树**：默认**全部收起**（只列家族行：`▸ 名字 [成员数] N run ☆ ★ 最近活跃日`）、虚拟滚动；排序=**家族最新活跃时间**倒序，**置顶家族排最前**（点 ☆ 置顶，键 `adata-console:family-pins` 存 localStorage，刷新不丢）；搜索时自动展开命中家族 |
 | 中 | **关键 6 数**（收益/年化/回撤/夏普/成交/胜率）→ 主图（多线 + 十字光标）→ 回撤三要素 → 月度热力图/收益分布 → 滚动指标 → 报告与产物 |
-| 右 | 版本链（保留原样）+ **Run 表**（列：时间/收益/夏普/回撤/成交，表头可排序、可筛 run） |
+| 右 | 版本链 + **Run 表（默认只有两列：时间 / 收益 + 对比）**，不横向拖动；**悬停浮窗**给全部字段（年化/夏普/回撤/成交/胜率/区间/mode/sha8/最新·最佳），`position:fixed` 跟随鼠标、不被容器裁切 |
 
 **家族分组**：默认**自动聚类** = 去掉市场前缀（`crypto_`/`btc_`/`etf_`/`fut_`/`ashare_`/`idx_`）后按
 **token 对齐的最长公共前缀**聚类，前缀覆盖 ≥2 个成员才算家族，否则算单例
@@ -60,16 +60,30 @@ docker compose -f compose.yml up -d --build
 - 查找顺序：`ADATA_CONSOLE_GROUP_OVERRIDES` → `工作区/策略家族分类_20261203/group_overrides.json` → `<stateDir>/group_overrides.json`；
 - 覆盖值：`策略名 → 家族名` 或 `策略名 → "__single__"`（判为独立）。读不到就 `found:false`，前端用自动聚类。
 
-**交互图**：`ui/client.js` 的 `InteractiveChart`，渲染用 **uPlot 1.6.31**（MIT，随包 vendor、**不走 npm**）：
-`ui/client.vendor-uplot.js` = `vendor/uPlot.iife.min.js` 的逐字节包装（第三方 UMD + `__ModuleLoader__` 外壳，
-与 K 线看板的 `client.vendor-klinecharts.js` 同一形态），由 `require.async('./client.vendor-uplot.js')` 首次画图才加载；
-样式内联进 `client.js` 的 CSS（DSH 侧没有外链 css），独立服务由 `standalone.mjs` 的 `/ui-chunks/*` 供给同一文件。
-**加载失败会退回手写 SVG（`LineChart`）**：十字光标/缩放降级，但绝不白屏。
+**交互图**：`ui/client.js` 的 `InteractiveChart`，渲染用 **uPlot 1.6.31**（MIT，见 `ui/vendor/LICENSE-uplot.txt`），
+**以内联方式**放在 `client.js` 里（`uplotInline()`，源码来自 `vendor/uPlot.iife.min.js`，只多包一层函数作用域），
+样式内联进 CSS。**不再走 `require.async` 的包内 chunk**：DSH 的 client module loader 会把
+`<包名>/client.vendor-uplot.js` 当 bundle 拉下来，但要求它用**包全名 id** 经 `__ModuleLoader__.load` 注册，
+相对 id 注册不进去 ⇒ 运行时报「loaded without registering …」并退回静态曲线（老板 2026-12-03 截图即此）。
+内联后没有第二份文件、没有 id 解析，DSH 与独立服务行为一致。加载失败仍会退回手写 SVG（不白屏）。
 
 - 十字光标：吸附最近 bar，读数行显示「日期 + 每条线数值 + 相对第一条的超额」；
 - 缩放/平移/框选：滚轮以光标为锚点缩放、拖拽框选区间，松手显示该区间「收益 / 区间回撤」并可一键复位；
-- 多线叠加：默认「策略净值 + 第 1 条基准（等权）」，可加其它基准线、**其他策略的最新 run**（按本 run 日期轴前值填充、
-  各自归一到 1）；图例逐条开关。BTC 同时段只在基准里真有 BTC 序列时才能加 —— 没有就明说缺什么，**不造假线**。
+- **图例：👁 = 隐藏（数据还在）／× = 真删除（图例项消失）**；删除可**撤回**（图例里的「撤回删除（Ctrl+Z）」或键盘 Ctrl/⌘+Z，至少最近一次）；策略主线只可隐藏不可删；
+- 多线叠加：默认「策略净值 + 第 1 条基准」，可加其它基准线、**其他策略的最新 run**、**任意标的序列（BTC/ETH/SOL…）**；
+  一律按本 run 的日期轴**前值填充**、各自归一到 1；取不到就明说缺什么，**不造假线**。
+
+**标的序列（BTC 同时段）**：数据源选**预生成 CSV**（一次生成、运行期零依赖、不动 lake）：
+
+```
+报告\仪表台\基准\BTCUSDT_1d.csv / ETHUSDT_1d.csv / SOLUSDT_1d.csv
+生成：md_tools crypto query --symbol BTCUSDT --freq 1d --start 2022-01-01 --end 2026-12-31 \
+      --out 报告\仪表台\基准\BTCUSDT_1d.csv
+```
+
+- 路由 `GET /adata-console/api/benchmarks` 只列目录（文件名/行数/首末日/是否可用），文件内容前端用 `/api/raw` 只读拉；
+- 前端解析 `ts` + `close` 两列，按权益曲线日期前值填充、归一到首个可用值；
+- 实测：`BTCUSDT_1d` 1796 根（2022-01-01 ~ 2026-12-01），与本 run（322 根）重叠 322 根，末值 2026-11-18 = 63036.8。
 
 **绩效衍生指标（全部前端算，不新增后端字段）**：
 
@@ -85,6 +99,15 @@ docker compose -f compose.yml up -d --build
 
 ⚠ `trades.json` 的 `pnl` 有 `null`（未实现）：**不能 `Number(null)`**（= 0，会把未实现盈亏混进平均），
 必须跳过 null —— 这个坑是离线对拍（同一 run 独立 Python 复算）抓到的。
+
+**本轮修的两个真 bug（都是实测抓到的）**
+
+1. **十字光标刚出现就被清掉**：`ConsoleView` 每秒轮询 `/status` 会整树重渲染，`InteractiveChart` 的 effect 依赖
+   `lines/dates` 数组身份 ⇒ **每秒销毁重建 4 张图**（实测累积 72 个实例、DOM 里只剩 4 个），光标状态每次都被重置。
+   修法：effect 只依赖**数据签名**（`点数#每条线 key:长度`），渲染期最新数据放 `viewRef` 给 hooks 读。
+2. **胜率进不了 Run 表**：索引 `run` 记录原先不存 `win_rate`，悬停浮窗只能显示 `—`；已给索引加 `win_rate`
+   （`rec.win_rate` + `runBrief`）。⚠ 索引有复用逻辑，改字段后要**删掉派生缓存 `<stateDir>/index.json` 再重载 Host 插件**
+   才会全量重扫（否则旧记录被原样复用）。
 
 ## 它做什么 / 不做什么
 

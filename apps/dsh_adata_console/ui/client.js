@@ -411,6 +411,7 @@ window.__ModuleLoader__.load({
   font-family:ui-monospace,Consolas,monospace}
 .adc-vmeta{flex:0 0 auto;font-size:11px;color:var(--dsw-alias-label-caption,#9aa7b4);
   font-variant-numeric:tabular-nums}
+.adc-vdate{max-width:86px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .adc-famcount{flex:0 0 auto;font-size:10.5px;border-radius:999px;padding:0 6px;line-height:16px;
   border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));color:var(--dsw-alias-label-caption,#9aa7b4)}
 .adc-indent{width:14px;flex:0 0 14px}
@@ -455,6 +456,33 @@ window.__ModuleLoader__.load({
 .adc-inline-note{font-size:11px;color:var(--dsw-alias-label-caption,#9aa7b4);margin-top:3px}
 .adc-two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 @media (max-width:1320px){.adc-two{grid-template-columns:1fr}}
+/* 家族置顶按钮 + 家族行 */
+.adc-pin{border:0;background:transparent;cursor:pointer;font-size:11px;line-height:1;padding:1px 4px;
+  border-radius:4px;color:var(--dsw-alias-label-caption,#9aa7b4);flex:0 0 auto}
+.adc-pin:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.16));
+  color:var(--dsw-alias-label-primary,#e6edf3)}
+.adc-pin[aria-pressed="true"]{color:#d29922}
+.adc-vrow[data-pinned="true"]{box-shadow:inset 2px 0 0 #d29922}
+/* 图例：眼睛（隐藏）/ ×（删除）；删除可撤回 */
+.adc-eyebtn,.adc-delbtn{border:0;background:transparent;cursor:pointer;font-size:11px;line-height:1;
+  padding:1px 3px;border-radius:4px;color:inherit;opacity:.9}
+.adc-eyebtn:hover,.adc-delbtn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.2))}
+.adc-delbtn{color:#ff7b72;font-size:13px;font-weight:700;opacity:.55}
+.adc-delbtn:hover{opacity:1}
+.adc-undo{display:inline-flex;align-items:center;gap:6px;font-size:11px;padding:1px 6px;border-radius:999px;
+  border:1px dashed rgba(127,127,127,.5);color:var(--dsw-alias-label-secondary,#c9d1d9)}
+/* 右栏 Run 列表：两列（时间 / 收益）+ 悬停浮窗；不再横向滚动 */
+.adc-runtable-2{table-layout:auto;width:100%}
+.adc-runtable-2 th:first-child,.adc-runtable-2 td:first-child{width:56%}
+.adc-runtable-2 th:nth-child(3),.adc-runtable-2 td:nth-child(3){width:56px;text-align:center}
+.adc-hovercard{background:var(--dsw-alias-bg-layer-1,#161b22);
+  border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.45));border-radius:8px;
+  box-shadow:0 8px 24px rgba(0,0,0,.45);padding:8px 10px;min-width:230px;max-width:300px;
+  pointer-events:none;font-size:11.5px}
+.adc-hoverrun{font-family:ui-monospace,Consolas,monospace;font-size:11px;font-weight:600;
+  margin-bottom:4px;word-break:break-all;color:var(--dsw-alias-label-primary,#e6edf3)}
+.adc-hovercard .adc-kv{grid-template-columns:auto 1fr;gap:1px 10px;color:var(--dsw-alias-label-secondary,#c9d1d9)}
+.adc-hovercard .adc-kv b{color:var(--dsw-alias-label-primary,#e6edf3)}
 
 /* uPlot 1.6.31 发行样式内联（DSH 侧没有外链 css；与 uPlot.min.css 等值） */
 .uplot, .uplot *, .uplot *::before, .uplot *::after {box-sizing: border-box;}.uplot {font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";line-height: 1.5;width: min-content;}.u-title {text-align: center;font-size: 18px;font-weight: bold;}.u-wrap {position: relative;user-select: none;}.u-over, .u-under {position: absolute;}.u-under {overflow: hidden;}.uplot canvas {display: block;position: relative;width: 100%;height: 100%;}.u-axis {position: absolute;}.u-legend {font-size: 14px;margin: auto;text-align: center;}.u-inline {display: block;}.u-inline * {display: inline-block;}.u-inline tr {margin-right: 16px;}.u-legend th {font-weight: 600;}.u-legend th > * {vertical-align: middle;display: inline-block;}.u-legend .u-marker {width: 1em;height: 1em;margin-right: 4px;background-clip: padding-box !important;}.u-inline.u-live th::after {content: ":";vertical-align: middle;}.u-inline:not(.u-live) .u-value {display: none;}.u-series > * {padding: 4px;}.u-series th {cursor: pointer;}.u-legend .u-off > * {opacity: 0.3;}.u-select {background: rgba(0,0,0,0.07);position: absolute;pointer-events: none;}.u-cursor-x, .u-cursor-y {position: absolute;left: 0;top: 0;pointer-events: none;will-change: transform;}.u-hz .u-cursor-x, .u-vt .u-cursor-y {height: 100%;border-right: 1px dashed #607D8B;}.u-hz .u-cursor-y, .u-vt .u-cursor-x {width: 100%;border-bottom: 1px dashed #607D8B;}.u-cursor-pt {position: absolute;top: 0;left: 0;border-radius: 50%;border: 0 solid;pointer-events: none;will-change: transform;background-clip: padding-box !important;}.u-axis.u-off, .u-select.u-off, .u-cursor-x.u-off, .u-cursor-y.u-off, .u-cursor-pt.u-off {display: none;}
@@ -801,28 +829,58 @@ window.__ModuleLoader__.load({
 
     const COLORS = ['#3b82f6', '#f59e0b', '#8b5cf6', '#10b981', '#ef4444']
 
-    /* --------------------------------------------- 交互图（uPlot，按需加载） */
+    /**
+     * 解析「标的日线」CSV（engine 的 /api/benchmarks 列出的文件）：取 `ts`/`date` 列与 `close` 列。
+     * 不做插值、不补点：缺的日子交给对齐逻辑用前值填充（与老板口径一致）。
+     */
+    function parseSeriesCsv(text) {
+      const rows = String(text ?? '').split(/\r?\n/).filter((row) => row.trim() !== '')
+      if (rows.length < 2) return []
+      const header = rows[0].split(',').map((cell) => cell.trim().toLowerCase())
+      const iTs = header.findIndex((cell) => cell === 'ts' || cell === 'date' || cell === 'time')
+      const iValue = header.findIndex((cell) => cell === 'close' || cell === 'value' || cell === 'price' || cell === 'equity')
+      if (iTs < 0 || iValue < 0) return []
+      const out = []
+      for (let i = 1; i < rows.length; i += 1) {
+        const cells = rows[i].split(',')
+        const date = String(cells[iTs] ?? '').slice(0, 10)
+        const value = Number(cells[iValue])
+        if (date.length === 10 && Number.isFinite(value)) out.push([date, value])
+      }
+      return out
+    }
 
-    /** uPlot 的包内 chunk（与 K 线看板同样是「UMD + __ModuleLoader__ 外壳」，不走 npm）。 */
-    const UPLOT_CHUNK = './client.vendor-uplot.js'
-    let uplotPromise = null
+    /* --------------------------------------------------- 交互图（uPlot 内联） */
 
-    /** 懒加载 uPlot：首次画图才拉 chunk；失败可重试，且调用方会退回手写 SVG。 */
+    /**
+     * uPlot 1.6.31 直接内联（MIT，见 `ui/vendor/LICENSE-uplot.txt`）。
+     *
+     * 为什么不再走 `require.async('./client.vendor-uplot.js')`：DSH 的 client module loader 会把这个
+     * 文件当 bundle 拉下来，但要求 bundle 用**包全名 id**（`@local/dsh-adata-console-ui/client.vendor-uplot.js`）
+     * 经 `__ModuleLoader__.load` 注册；相对 id 注册不进去 ⇒ 运行时报
+     * 「loaded without registering … via __ModuleLoader__.load」并退回静态曲线（老板 2026-12-03 截图即此）。
+     * 内联后没有第二份文件、没有 id 解析，DSH 与独立服务行为完全一致。
+     */
+    let uplotLib = null
+    function uplotInline() {
+      if (uplotLib !== null) return uplotLib
+      /* ↓↓↓ 以下为 vendor/uPlot.iife.min.js 原样内联（只多包一层函数作用域） ↓↓↓ */
+/*! https://github.com/leeoniya/uPlot (v1.6.31) */
+var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="height",i="top",o="bottom",s="left",r="right",u="#000",a=u+"0",f="mousemove",c="mousedown",h="mouseup",d="mouseenter",p="mouseleave",m="dblclick",g="change",x="dppxchange",w="--",_="undefined"!=typeof window,b=_?document:null,v=_?window:null,k=_?navigator:null;let y,M;function S(e,l){if(null!=l){let t=e.classList;!t.contains(l)&&t.add(l)}}function E(e,l){let t=e.classList;t.contains(l)&&t.remove(l)}function T(e,l,t){e.style[l]=t+"px"}function z(e,l,t,n){let i=b.createElement(e);return null!=l&&S(i,l),null!=t&&t.insertBefore(i,n),i}function D(e,l){return z("div",e,l)}const P=new WeakMap;function A(l,t,n,i,o){let s="translate("+t+"px,"+n+"px)";s!=P.get(l)&&(l.style.transform=s,P.set(l,s),0>t||0>n||t>i||n>o?S(l,e):E(l,e))}const W=new WeakMap;function Y(e,l,t){let n=l+t;n!=W.get(e)&&(W.set(e,n),e.style.background=l,e.style.borderColor=t)}const C=new WeakMap;function F(e,l,t,n){let i=l+""+t;i!=C.get(e)&&(C.set(e,i),e.style.height=t+"px",e.style.width=l+"px",e.style.marginLeft=n?-l/2+"px":0,e.style.marginTop=n?-t/2+"px":0)}const H={passive:!0},R={...H,capture:!0};function G(e,l,t,n){l.addEventListener(e,t,n?R:H)}function I(e,l,t){l.removeEventListener(e,t,H)}function O(e,l,t,n){let i;t=t||0;let o=2147483647>=(n=n||l.length-1);for(;n-t>1;)i=o?t+n>>1:te((t+n)/2),e>l[i]?t=i:n=i;return e-l[t]>l[n]-e?n:t}function L(e,l,t,n){for(let i=1==n?l:t;i>=l&&t>=i;i+=n)if(null!=e[i])return i;return-1}function N(e,l,t,n){let i=ue(e),o=ue(l);e==l&&(-1==i?(e*=t,l/=t):(e/=t,l*=t));let s=10==t?ae:fe,r=1==o?ie:te,u=(1==i?te:ie)(s(le(e))),a=r(s(le(l))),f=re(t,u),c=re(t,a);return 10==t&&(0>u&&(f=Ee(f,-u)),0>a&&(c=Ee(c,-a))),n||2==t?(e=f*i,l=c*o):(e=Se(e,f),l=Me(l,c)),[e,l]}function j(e,l,t,n){let i=N(e,l,t,n);return 0==e&&(i[0]=0),0==l&&(i[1]=0),i}_&&function e(){let l=devicePixelRatio;y!=l&&(y=l,M&&I(g,M,e),M=matchMedia(`(min-resolution: ${y-.001}dppx) and (max-resolution: ${y+.001}dppx)`),G(g,M,e),v.dispatchEvent(new CustomEvent(x)))}();const U=.1,B={mode:3,pad:U},V={pad:0,soft:null,mode:0},$={min:V,max:V};function J(e,l,t,n){return He(t)?K(e,l,t):(V.pad=t,V.soft=n?0:null,V.mode=n?3:0,K(e,l,$))}function q(e,l){return null==e?l:e}function K(e,l,t){let n=t.min,i=t.max,o=q(n.pad,0),s=q(i.pad,0),r=q(n.hard,-he),u=q(i.hard,he),a=q(n.soft,he),f=q(i.soft,-he),c=q(n.mode,0),h=q(i.mode,0),d=l-e,p=ae(d),m=se(le(e),le(l)),g=ae(m),x=le(g-p);(1e-24>d||x>10)&&(d=0,0!=e&&0!=l||(d=1e-24,2==c&&a!=he&&(o=0),2==h&&f!=-he&&(s=0)));let w=d||m||1e3,_=ae(w),b=re(10,te(_)),v=Ee(Se(e-w*(0==d?0==e?.1:1:o),b/10),24),k=a>e||1!=c&&(3!=c||v>a)&&(2!=c||a>v)?he:a,y=se(r,k>v&&e>=k?k:oe(k,v)),M=Ee(Me(l+w*(0==d?0==l?.1:1:s),b/10),24),S=l>f||1!=h&&(3!=h||f>M)&&(2!=h||M>f)?-he:f,E=oe(u,M>S&&S>=l?S:se(S,M));return y==E&&0==y&&(E=100),[y,E]}const X=new Intl.NumberFormat(_?k.language:"en-US"),Z=e=>X.format(e),Q=Math,ee=Q.PI,le=Q.abs,te=Q.floor,ne=Q.round,ie=Q.ceil,oe=Q.min,se=Q.max,re=Q.pow,ue=Q.sign,ae=Q.log10,fe=Q.log2,ce=(e,l=1)=>Q.asinh(e/l),he=1/0;function de(e){return 1+(0|ae((e^e>>31)-(e>>31)))}function pe(e,l,t){return oe(se(e,l),t)}function me(e){return"function"==typeof e?e:()=>e}const ge=e=>e,xe=(e,l)=>l,we=()=>null,_e=()=>!0,be=(e,l)=>e==l,ve=/\.\d*?(?=9{6,}|0{6,})/gm,ke=e=>{if(Ce(e)||Te.has(e))return e;const l=""+e,t=l.match(ve);if(null==t)return e;let n=t[0].length-1;if(-1!=l.indexOf("e-")){let[e,t]=l.split("e");return+`${ke(e)}e${t}`}return Ee(e,n)};function ye(e,l){return ke(Ee(ke(e/l))*l)}function Me(e,l){return ke(ie(ke(e/l))*l)}function Se(e,l){return ke(te(ke(e/l))*l)}function Ee(e,l=0){if(Ce(e))return e;let t=10**l;return ne(e*t*(1+Number.EPSILON))/t}const Te=new Map;function ze(e){return((""+e).split(".")[1]||"").length}function De(e,l,t,n){let i=[],o=n.map(ze);for(let s=l;t>s;s++){let l=le(s),t=Ee(re(e,s),l);for(let r=0;n.length>r;r++){let u=10==e?+`${n[r]}e${s}`:n[r]*t,a=(0>s?l:0)+(o[r]>s?o[r]:0),f=10==e?u:Ee(u,a);i.push(f),Te.set(f,a)}}return i}const Pe={},Ae=[],We=[null,null],Ye=Array.isArray,Ce=Number.isInteger;function Fe(e){return"string"==typeof e}function He(e){let l=!1;if(null!=e){let t=e.constructor;l=null==t||t==Object}return l}function Re(e){return null!=e&&"object"==typeof e}const Ge=Object.getPrototypeOf(Uint8Array),Ie="__proto__";function Oe(e,l=He){let t;if(Ye(e)){let n=e.find((e=>null!=e));if(Ye(n)||l(n)){t=Array(e.length);for(let n=0;e.length>n;n++)t[n]=Oe(e[n],l)}else t=e.slice()}else if(e instanceof Ge)t=e.slice();else if(l(e)){t={};for(let n in e)n!=Ie&&(t[n]=Oe(e[n],l))}else t=e;return t}function Le(e){let l=arguments;for(let t=1;l.length>t;t++){let n=l[t];for(let l in n)l!=Ie&&(He(e[l])?Le(e[l],Oe(n[l])):e[l]=Oe(n[l]))}return e}function Ne(e,l,t){for(let n,i=0,o=-1;l.length>i;i++){let s=l[i];if(s>o){for(n=s-1;n>=0&&null==e[n];)e[n--]=null;for(n=s+1;t>n&&null==e[n];)e[o=n++]=null}}}const je="undefined"==typeof queueMicrotask?e=>Promise.resolve().then(e):queueMicrotask,Ue=["January","February","March","April","May","June","July","August","September","October","November","December"],Be=["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];function Ve(e){return e.slice(0,3)}const $e=Be.map(Ve),Je=Ue.map(Ve),qe={MMMM:Ue,MMM:Je,WWWW:Be,WWW:$e};function Ke(e){return(10>e?"0":"")+e}const Xe={YYYY:e=>e.getFullYear(),YY:e=>(e.getFullYear()+"").slice(2),MMMM:(e,l)=>l.MMMM[e.getMonth()],MMM:(e,l)=>l.MMM[e.getMonth()],MM:e=>Ke(e.getMonth()+1),M:e=>e.getMonth()+1,DD:e=>Ke(e.getDate()),D:e=>e.getDate(),WWWW:(e,l)=>l.WWWW[e.getDay()],WWW:(e,l)=>l.WWW[e.getDay()],HH:e=>Ke(e.getHours()),H:e=>e.getHours(),h:e=>{let l=e.getHours();return 0==l?12:l>12?l-12:l},AA:e=>12>e.getHours()?"AM":"PM",aa:e=>12>e.getHours()?"am":"pm",a:e=>12>e.getHours()?"a":"p",mm:e=>Ke(e.getMinutes()),m:e=>e.getMinutes(),ss:e=>Ke(e.getSeconds()),s:e=>e.getSeconds(),fff:e=>function(e){return(10>e?"00":100>e?"0":"")+e}(e.getMilliseconds())};function Ze(e,l){l=l||qe;let t,n=[],i=/\{([a-z]+)\}|[^{]+/gi;for(;t=i.exec(e);)n.push("{"==t[0][0]?Xe[t[1]]:t[0]);return e=>{let t="";for(let i=0;n.length>i;i++)t+="string"==typeof n[i]?n[i]:n[i](e,l);return t}}const Qe=(new Intl.DateTimeFormat).resolvedOptions().timeZone,el=e=>e%1==0,ll=[1,2,2.5,5],tl=De(10,-32,0,ll),nl=De(10,0,32,ll),il=nl.filter(el),ol=tl.concat(nl),sl="{YYYY}",rl="\n"+sl,ul="{M}/{D}",al="\n"+ul,fl=al+"/{YY}",cl="{aa}",hl="{h}:{mm}"+cl,dl="\n"+hl,pl=":{ss}",ml=null;function gl(e){let l=1e3*e,t=60*l,n=60*t,i=24*n,o=30*i,s=365*i;return[(1==e?De(10,0,3,ll).filter(el):De(10,-3,0,ll)).concat([l,5*l,10*l,15*l,30*l,t,5*t,10*t,15*t,30*t,n,2*n,3*n,4*n,6*n,8*n,12*n,i,2*i,3*i,4*i,5*i,6*i,7*i,8*i,9*i,10*i,15*i,o,2*o,3*o,4*o,6*o,s,2*s,5*s,10*s,25*s,50*s,100*s]),[[s,sl,ml,ml,ml,ml,ml,ml,1],[28*i,"{MMM}",rl,ml,ml,ml,ml,ml,1],[i,ul,rl,ml,ml,ml,ml,ml,1],[n,"{h}"+cl,fl,ml,al,ml,ml,ml,1],[t,hl,fl,ml,al,ml,ml,ml,1],[l,pl,fl+" "+hl,ml,al+" "+hl,ml,dl,ml,1],[e,pl+".{fff}",fl+" "+hl,ml,al+" "+hl,ml,dl,ml,1]],function(l){return(r,u,a,f,c,h)=>{let d=[],p=c>=s,m=c>=o&&s>c,g=l(a),x=Ee(g*e,3),w=Sl(g.getFullYear(),p?0:g.getMonth(),m||p?1:g.getDate()),_=Ee(w*e,3);if(m||p){let t=m?c/o:0,n=p?c/s:0,i=x==_?x:Ee(Sl(w.getFullYear()+n,w.getMonth()+t,1)*e,3),r=new Date(ne(i/e)),u=r.getFullYear(),a=r.getMonth();for(let o=0;f>=i;o++){let s=Sl(u+n*o,a+t*o,1),r=s-l(Ee(s*e,3));i=Ee((+s+r)*e,3),i>f||d.push(i)}}else{let o=i>c?c:i,s=_+(te(a)-te(x))+Me(x-_,o);d.push(s);let p=l(s),m=p.getHours()+p.getMinutes()/t+p.getSeconds()/n,g=c/n,w=h/r.axes[u]._space;for(;s=Ee(s+c,1==e?0:3),f>=s;)if(g>1){let e=te(Ee(m+g,6))%24,t=l(s).getHours()-e;t>1&&(t=-1),s-=t*n,m=(m+g)%24,.7>Ee((s-d[d.length-1])/c,3)*w||d.push(s)}else d.push(s)}return d}}]}const[xl,wl,_l]=gl(1),[bl,vl,kl]=gl(.001);function yl(e,l){return e.map((e=>e.map(((t,n)=>0==n||8==n||null==t?t:l(1==n||0==e[8]?t:e[1]+t)))))}function Ml(e,l){return(t,n,i,o,s)=>{let r,u,a,f,c,h,d=l.find((e=>s>=e[0]))||l[l.length-1];return n.map((l=>{let t=e(l),n=t.getFullYear(),i=t.getMonth(),o=t.getDate(),s=t.getHours(),p=t.getMinutes(),m=t.getSeconds(),g=n!=r&&d[2]||i!=u&&d[3]||o!=a&&d[4]||s!=f&&d[5]||p!=c&&d[6]||m!=h&&d[7]||d[1];return r=n,u=i,a=o,f=s,c=p,h=m,g(t)}))}}function Sl(e,l,t){return new Date(e,l,t)}function El(e,l){return l(e)}function Tl(e,l){return(t,n,i,o)=>null==o?w:l(e(n))}De(2,-53,53,[1]);const zl={show:!0,live:!0,isolate:!1,mount:()=>{},markers:{show:!0,width:2,stroke:function(e,l){let t=e.series[l];return t.width?t.stroke(e,l):t.points.width?t.points.stroke(e,l):null},fill:function(e,l){return e.series[l].fill(e,l)},dash:"solid"},idx:null,idxs:null,values:[]},Dl=[0,0];function Pl(e,l,t,n=!0){return e=>{0==e.button&&(!n||e.target==l)&&t(e)}}function Al(e,l,t,n=!0){return e=>{(!n||e.target==l)&&t(e)}}const Wl={show:!0,x:!0,y:!0,lock:!1,move:function(e,l,t){return Dl[0]=l,Dl[1]=t,Dl},points:{one:!1,show:function(e,l){let i=e.cursor.points,o=D(),s=i.size(e,l);T(o,t,s),T(o,n,s);let r=s/-2;T(o,"marginLeft",r),T(o,"marginTop",r);let u=i.width(e,l,s);return u&&T(o,"borderWidth",u),o},size:function(e,l){return e.series[l].points.size},width:0,stroke:function(e,l){let t=e.series[l].points;return t._stroke||t._fill},fill:function(e,l){let t=e.series[l].points;return t._fill||t._stroke}},bind:{mousedown:Pl,mouseup:Pl,click:Pl,dblclick:Pl,mousemove:Al,mouseleave:Al,mouseenter:Al},drag:{setScale:!0,x:!0,y:!1,dist:0,uni:null,click:(e,l)=>{l.stopPropagation(),l.stopImmediatePropagation()},_x:!1,_y:!1},focus:{dist:(e,l,t,n,i)=>n-i,prox:-1,bias:0},hover:{skip:[void 0],prox:null,bias:0},left:-10,top:-10,idx:null,dataIdx:null,idxs:null,event:null},Yl={show:!0,stroke:"rgba(0,0,0,0.07)",width:2},Cl=Le({},Yl,{filter:xe}),Fl=Le({},Cl,{size:10}),Hl=Le({},Yl,{show:!1}),Rl='12px system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji"',Gl="bold "+Rl,Il={show:!0,scale:"x",stroke:u,space:50,gap:5,size:50,labelGap:0,labelSize:30,labelFont:Gl,side:2,grid:Cl,ticks:Fl,border:Hl,font:Rl,lineGap:1.5,rotate:0},Ol={show:!0,scale:"x",auto:!1,sorted:1,min:he,max:-he,idxs:[]};function Ll(e,l){return l.map((e=>null==e?"":Z(e)))}function Nl(e,l,t,n,i,o,s){let r=[],u=Te.get(i)||0;for(let e=t=s?t:Ee(Me(t,i),u);n>=e;e=Ee(e+i,u))r.push(Object.is(e,-0)?0:e);return r}function jl(e,l,t,n,i){const o=[],s=e.scales[e.axes[l].scale].log,r=te((10==s?ae:fe)(t));i=re(s,r),10==s&&(i=ol[O(i,ol)]);let u=t,a=i*s;10==s&&(a=ol[O(a,ol)]);do{o.push(u),u+=i,10!=s||Te.has(u)||(u=Ee(u,Te.get(i))),a>u||(a=(i=u)*s,10==s&&(a=ol[O(a,ol)]))}while(n>=u);return o}function Ul(e,l,t,n,i){let o=e.scales[e.axes[l].scale].asinh,s=n>o?jl(e,l,se(o,t),n,i):[o],r=0>n||t>0?[]:[0];return(-o>t?jl(e,l,se(o,-n),-t,i):[o]).reverse().map((e=>-e)).concat(r,s)}const Bl=/./,Vl=/[12357]/,$l=/[125]/,Jl=/1/,ql=(e,l,t,n)=>e.map(((e,i)=>4==l&&0==e||i%n==0&&t.test(e.toExponential()[0>e?1:0])?e:null));function Kl(e,l,t){let n=e.axes[t],i=n.scale,o=e.scales[i],s=e.valToPos,r=n._space,u=s(10,i),a=s(9,i)-u<r?s(7,i)-u<r?s(5,i)-u<r?Jl:$l:Vl:Bl;if(a==Jl){let e=le(s(1,i)-u);if(r>e)return ql(l.slice().reverse(),o.distr,a,ie(r/e)).reverse()}return ql(l,o.distr,a,1)}function Xl(e,l,t){let n=e.axes[t],i=n.scale,o=n._space,s=e.valToPos,r=le(s(1,i)-s(2,i));return o>r?ql(l.slice().reverse(),3,Bl,ie(o/r)).reverse():l}function Zl(e,l,t,n){return null==n?w:null==l?"":Z(l)}const Ql={show:!0,scale:"y",stroke:u,space:30,gap:5,size:50,labelGap:0,labelSize:30,labelFont:Gl,side:3,grid:Cl,ticks:Fl,border:Hl,font:Rl,lineGap:1.5,rotate:0},et={scale:null,auto:!0,sorted:0,min:he,max:-he},lt=(e,l,t,n,i)=>i,tt={show:!0,auto:!0,sorted:0,gaps:lt,alpha:1,facets:[Le({},et,{scale:"x"}),Le({},et,{scale:"y"})]},nt={scale:"y",auto:!0,sorted:0,show:!0,spanGaps:!1,gaps:lt,alpha:1,points:{show:function(e,l){let{scale:t,idxs:n}=e.series[0],i=e._data[0],o=e.valToPos(i[n[0]],t,!0),s=e.valToPos(i[n[1]],t,!0);return le(s-o)/(e.series[l].points.space*y)>=n[1]-n[0]},filter:null},values:null,min:he,max:-he,idxs:[],path:null,clip:null};function it(e,l,t){return t/10}const ot={time:!0,auto:!0,distr:1,log:10,asinh:1,min:null,max:null,dir:1,ori:0},st=Le({},ot,{time:!1,ori:1}),rt={};function ut(e){let l=rt[e];return l||(l={key:e,plots:[],sub(e){l.plots.push(e)},unsub(e){l.plots=l.plots.filter((l=>l!=e))},pub(e,t,n,i,o,s,r){for(let u=0;l.plots.length>u;u++)l.plots[u]!=t&&l.plots[u].pub(e,t,n,i,o,s,r)}},null!=e&&(rt[e]=l)),l}function at(e,l,t){const n=e.mode,i=e.series[l],o=2==n?e._data[l]:e._data,s=e.scales,r=e.bbox;let u=o[0],a=2==n?o[1]:o[l],f=2==n?s[i.facets[0].scale]:s[e.series[0].scale],c=2==n?s[i.facets[1].scale]:s[i.scale],h=r.left,d=r.top,p=r.width,m=r.height,g=e.valToPosH,x=e.valToPosV;return 0==f.ori?t(i,u,a,f,c,g,x,h,d,p,m,xt,_t,vt,yt,St):t(i,u,a,f,c,x,g,d,h,m,p,wt,bt,kt,Mt,Et)}function ft(e,l){let t=0,n=0,i=q(e.bands,Ae);for(let e=0;i.length>e;e++){let o=i[e];o.series[0]==l?t=o.dir:o.series[1]==l&&(n|=1==o.dir?1:2)}return[t,1==n?-1:2==n?1:3==n?2:0]}function ct(e,l,t,n,i){let o=e.series[l],s=e.scales[2==e.mode?o.facets[1].scale:o.scale];return-1==i?s.min:1==i?s.max:3==s.distr?1==s.dir?s.min:s.max:0}function ht(e,l,t,n,i,o){return at(e,l,((e,l,s,r,u,a,f,c,h,d,p)=>{let m=e.pxRound;const g=0==r.ori?_t:bt;let x,w;1==r.dir*(0==r.ori?1:-1)?(x=t,w=n):(x=n,w=t);let _=m(a(l[x],r,d,c)),b=m(f(s[x],u,p,h)),v=m(a(l[w],r,d,c)),k=m(f(1==o?u.max:u.min,u,p,h)),y=new Path2D(i);return g(y,v,k),g(y,_,k),g(y,_,b),y}))}function dt(e,l,t,n,i,o){let s=null;if(e.length>0){s=new Path2D;const r=0==l?vt:kt;let u=t;for(let l=0;e.length>l;l++){let t=e[l];if(t[1]>t[0]){let e=t[0]-u;e>0&&r(s,u,n,e,n+o),u=t[1]}}let a=t+i-u,f=10;a>0&&r(s,u,n-f/2,a,n+o+f)}return s}function pt(e,l,t,n,i,o,s){let r=[],u=e.length;for(let a=1==i?t:n;a>=t&&n>=a;a+=i)if(null===l[a]){let f=a,c=a;if(1==i)for(;++a<=n&&null===l[a];)c=a;else for(;--a>=t&&null===l[a];)c=a;let h=o(e[f]),d=c==f?h:o(e[c]),p=f-i;h=s>0||0>p||p>=u?h:o(e[p]);let m=c+i;d=0>s||0>m||m>=u?d:o(e[m]),h>d||r.push([h,d])}return r}function mt(e){return 0==e?ge:1==e?ne:l=>ye(l,e)}function gt(e){let l=0==e?xt:wt,t=0==e?(e,l,t,n,i,o)=>{e.arcTo(l,t,n,i,o)}:(e,l,t,n,i,o)=>{e.arcTo(t,l,i,n,o)},n=0==e?(e,l,t,n,i)=>{e.rect(l,t,n,i)}:(e,l,t,n,i)=>{e.rect(t,l,i,n)};return(e,i,o,s,r,u=0,a=0)=>{0==u&&0==a?n(e,i,o,s,r):(u=oe(u,s/2,r/2),a=oe(a,s/2,r/2),l(e,i+u,o),t(e,i+s,o,i+s,o+r,u),t(e,i+s,o+r,i,o+r,a),t(e,i,o+r,i,o,a),t(e,i,o,i+s,o,u),e.closePath())}}const xt=(e,l,t)=>{e.moveTo(l,t)},wt=(e,l,t)=>{e.moveTo(t,l)},_t=(e,l,t)=>{e.lineTo(l,t)},bt=(e,l,t)=>{e.lineTo(t,l)},vt=gt(0),kt=gt(1),yt=(e,l,t,n,i,o)=>{e.arc(l,t,n,i,o)},Mt=(e,l,t,n,i,o)=>{e.arc(t,l,n,i,o)},St=(e,l,t,n,i,o,s)=>{e.bezierCurveTo(l,t,n,i,o,s)},Et=(e,l,t,n,i,o,s)=>{e.bezierCurveTo(t,l,i,n,s,o)};function Tt(){return(e,l,t,n,i)=>at(e,l,((l,o,s,r,u,a,f,c,h,d,p)=>{let m,g,{pxRound:x,points:w}=l;0==r.ori?(m=xt,g=yt):(m=wt,g=Mt);const _=Ee(w.width*y,3);let b=(w.size-w.width)/2*y,v=Ee(2*b,3),k=new Path2D,M=new Path2D,{left:S,top:E,width:T,height:z}=e.bbox;vt(M,S-v,E-v,T+2*v,z+2*v);const D=e=>{if(null!=s[e]){let l=x(a(o[e],r,d,c)),t=x(f(s[e],u,p,h));m(k,l+b,t),g(k,l,t,b,0,2*ee)}};if(i)i.forEach(D);else for(let e=t;n>=e;e++)D(e);return{stroke:_>0?k:null,fill:k,clip:M,flags:3}}))}function zt(e){return(l,t,n,i,o,s)=>{n!=i&&(o!=n&&s!=n&&e(l,t,n),o!=i&&s!=i&&e(l,t,i),e(l,t,s))}}const Dt=zt(_t),Pt=zt(bt);function At(e){const l=q(e?.alignGaps,0);return(e,t,n,i)=>at(e,t,((o,s,r,u,a,f,c,h,d,p,m)=>{let g,x,w=o.pxRound,_=e=>w(f(e,u,p,h)),b=e=>w(c(e,a,m,d));0==u.ori?(g=_t,x=Dt):(g=bt,x=Pt);const v=u.dir*(0==u.ori?1:-1),k={stroke:new Path2D,fill:null,clip:null,band:null,gaps:null,flags:1},y=k.stroke;let M,S,E,T=he,z=-he,D=_(s[1==v?n:i]),P=L(r,n,i,1*v),A=L(r,n,i,-1*v),W=_(s[P]),Y=_(s[A]),C=!1;for(let e=1==v?n:i;e>=n&&i>=e;e+=v){let l=_(s[e]),t=r[e];l==D?null!=t?(S=b(t),T==he&&(g(y,l,S),M=S),T=oe(S,T),z=se(S,z)):null===t&&(C=!0):(T!=he&&(x(y,D,T,z,M,S),E=D),null!=t?(S=b(t),g(y,l,S),T=z=M=S):(T=he,z=-he,null===t&&(C=!0)),D=l)}T!=he&&T!=z&&E!=D&&x(y,D,T,z,M,S);let[F,H]=ft(e,t);if(null!=o.fill||0!=F){let l=k.fill=new Path2D(y),n=b(o.fillTo(e,t,o.min,o.max,F));g(l,Y,n),g(l,W,n)}if(!o.spanGaps){let a=[];C&&a.push(...pt(s,r,n,i,v,_,l)),k.gaps=a=o.gaps(e,t,n,i,a),k.clip=dt(a,u.ori,h,d,p,m)}return 0!=H&&(k.band=2==H?[ht(e,t,n,i,y,-1),ht(e,t,n,i,y,1)]:ht(e,t,n,i,y,H)),k}))}function Wt(e,l,t,n,i,o,s=he){if(e.length>1){let r=null;for(let u=0,a=1/0;e.length>u;u++)if(void 0!==l[u]){if(null!=r){let l=le(e[u]-e[r]);a>l&&(a=l,s=le(t(e[u],n,i,o)-t(e[r],n,i,o)))}r=u}}return s}function Yt(e,l,t,n,i){const o=e.length;if(2>o)return null;const s=new Path2D;if(t(s,e[0],l[0]),2==o)n(s,e[1],l[1]);else{let t=Array(o),n=Array(o-1),r=Array(o-1),u=Array(o-1);for(let t=0;o-1>t;t++)r[t]=l[t+1]-l[t],u[t]=e[t+1]-e[t],n[t]=r[t]/u[t];t[0]=n[0];for(let e=1;o-1>e;e++)0===n[e]||0===n[e-1]||n[e-1]>0!=n[e]>0?t[e]=0:(t[e]=3*(u[e-1]+u[e])/((2*u[e]+u[e-1])/n[e-1]+(u[e]+2*u[e-1])/n[e]),isFinite(t[e])||(t[e]=0));t[o-1]=n[o-2];for(let n=0;o-1>n;n++)i(s,e[n]+u[n]/3,l[n]+t[n]*u[n]/3,e[n+1]-u[n]/3,l[n+1]-t[n+1]*u[n]/3,e[n+1],l[n+1])}return s}const Ct=new Set;function Ft(){for(let e of Ct)e.syncRect(!0)}_&&(G("resize",v,Ft),G("scroll",v,Ft,!0),G(x,v,(()=>{Kt.pxRatio=y})));const Ht=At(),Rt=Tt();function Gt(e,l,t,n){return(n?[e[0],e[1]].concat(e.slice(2)):[e[0]].concat(e.slice(1))).map(((e,n)=>It(e,n,l,t)))}function It(e,l,t,n){return Le({},0==l?t:n,e)}function Ot(e,l,t){return null==l?We:[l,t]}const Lt=Ot;function Nt(e,l,t){return null==l?We:J(l,t,U,!0)}function jt(e,l,t,n){return null==l?We:N(l,t,e.scales[n].log,!1)}const Ut=jt;function Bt(e,l,t,n){return null==l?We:j(l,t,e.scales[n].log,!1)}const Vt=Bt;function $t(e,l,t,n,i){let o=se(de(e),de(l)),s=l-e,r=O(i/n*s,t);do{let e=t[r],l=n*e/s;if(l>=i&&17>=o+(5>e?Te.get(e):0))return[e,l]}while(++r<t.length);return[0,0]}function Jt(e){let l,t;return[e=e.replace(/(\d+)px/,((e,n)=>(l=ne((t=+n)*y))+"px")),l,t]}function qt(e){e.show&&[e.font,e.labelFont].forEach((e=>{let l=Ee(e[2]*y,1);e[0]=e[0].replace(/[0-9.]+px/,l+"px"),e[1]=l}))}function Kt(u,g,_){const k={mode:q(u.mode,1)},M=k.mode;function P(e,l){return((3==l.distr?ae(e>0?e:l.clamp(k,e,l.min,l.max,l.key)):4==l.distr?ce(e,l.asinh):100==l.distr?l.fwd(e):e)-l._min)/(l._max-l._min)}function W(e,l,t,n){let i=P(e,l);return n+t*(-1==l.dir?1-i:i)}function C(e,l,t,n){let i=P(e,l);return n+t*(-1==l.dir?i:1-i)}function H(e,l,t,n){return 0==l.ori?W(e,l,t,n):C(e,l,t,n)}k.valToPosH=W,k.valToPosV=C;let R=!1;k.status=0;const L=k.root=D("uplot");null!=u.id&&(L.id=u.id),S(L,u.class),u.title&&(D("u-title",L).textContent=u.title);const V=z("canvas"),$=k.ctx=V.getContext("2d"),K=D("u-wrap",L);G("click",K,(e=>{e.target===Z&&(Hn!=Wn||Rn!=Yn)&&Vn.click(k,e)}),!0);const X=k.under=D("u-under",K);K.appendChild(V);const Z=k.over=D("u-over",K),te=+q((u=Oe(u)).pxAlign,1),ue=mt(te);(u.plugins||[]).forEach((e=>{e.opts&&(u=e.opts(k,u)||u)}));const fe=u.ms||.001,de=k.series=1==M?Gt(u.series||[],Ol,nt,!1):function(e,l){return e.map(((e,t)=>0==t?{}:Le({},l,e)))}(u.series||[null],tt),ge=k.axes=Gt(u.axes||[],Il,Ql,!0),ve=k.scales={},ke=k.bands=u.bands||[];ke.forEach((e=>{e.fill=me(e.fill||null),e.dir=q(e.dir,-1)}));const Me=2==M?de[1].facets[0].scale:de[0].scale,Se={axes:function(){for(let e=0;ge.length>e;e++){let l=ge[e];if(!l.show||!l._show)continue;let t,n,u=l.side,a=u%2,f=l.stroke(k,e),c=0==u||3==u?-1:1;if(l.label){let e=ne((l._lpos+l.labelGap*c)*y);dn(l.labelFont[0],f,"center",2==u?i:o),$.save(),1==a?(t=n=0,$.translate(e,ne($l+ql/2)),$.rotate((3==u?-ee:ee)/2)):(t=ne(Vl+Jl/2),n=e),$.fillText(l.label,t,n),$.restore()}let[h,d]=l._found;if(0==d)continue;let p=ve[l.scale],m=0==a?Jl:ql,g=0==a?Vl:$l,x=ne(l.gap*y),w=l._splits,_=2==p.distr?w.map((e=>un[e])):w,b=2==p.distr?un[w[1]]-un[w[0]]:h,v=l.ticks,M=l.border,S=v.show?ne(v.size*y):0,E=l._rotate*-ee/180,T=ue(l._pos*y),z=T+(S+x)*c;n=0==a?z:0,t=1==a?z:0,dn(l.font[0],f,1==l.align?s:2==l.align?r:E>0?s:0>E?r:0==a?"center":3==u?r:s,E||1==a?"middle":2==u?i:o);let D=l.font[1]*l.lineGap,P=w.map((e=>ue(H(e,p,m,g)))),A=l._values;for(let e=0;A.length>e;e++){let l=A[e];if(null!=l){0==a?t=P[e]:n=P[e],l=""+l;let i=-1==l.indexOf("\n")?[l]:l.split(/\n/gm);for(let e=0;i.length>e;e++){let l=i[e];E?($.save(),$.translate(t,n+e*D),$.rotate(E),$.fillText(l,0,0),$.restore()):$.fillText(l,t,n+e*D)}}}v.show&&kn(P,v.filter(k,_,e,d,b),a,u,T,S,Ee(v.width*y,3),v.stroke(k,e),v.dash,v.cap);let W=l.grid;W.show&&kn(P,W.filter(k,_,e,d,b),a,0==a?2:1,0==a?$l:Vl,0==a?ql:Jl,Ee(W.width*y,3),W.stroke(k,e),W.dash,W.cap),M.show&&kn([T],[1],0==a?1:0,0==a?1:2,1==a?$l:Vl,1==a?ql:Jl,Ee(M.width*y,3),M.stroke(k,e),M.dash,M.cap)}zi("drawAxes")},series:function(){Wt>0&&(de.forEach(((e,l)=>{if(l>0&&e.show&&(gn(l,!1),gn(l,!0),null==e._paths)){rn!=e.alpha&&($.globalAlpha=rn=e.alpha);let t=2==M?[0,g[l][0].length-1]:function(e){let l=pe(Yt-1,0,Wt-1),t=pe(Ft+1,0,Wt-1);for(;null==e[l]&&l>0;)l--;for(;null==e[t]&&Wt-1>t;)t++;return[l,t]}(g[l]);e._paths=e.paths(k,l,t[0],t[1]),1!=rn&&($.globalAlpha=rn=1)}})),de.forEach(((e,l)=>{if(l>0&&e.show){rn!=e.alpha&&($.globalAlpha=rn=e.alpha),null!=e._paths&&xn(l,!1);{let t=null!=e._paths?e._paths.gaps:null,n=e.points.show(k,l,Yt,Ft,t),i=e.points.filter(k,l,n,t);(n||i)&&(e.points._paths=e.points.paths(k,l,Yt,Ft,i),xn(l,!0))}1!=rn&&($.globalAlpha=rn=1),zi("drawSeries",l)}})))}},De=(u.drawOrder||["axes","series"]).map((e=>Se[e]));function Ce(e){let l=ve[e];if(null==l){let t=(u.scales||Pe)[e]||Pe;if(null!=t.from)Ce(t.from),ve[e]=Le({},ve[t.from],t,{key:e});else{l=ve[e]=Le({},e==Me?ot:st,t),l.key=e;let n=l.time,i=l.range,o=Ye(i);if((e!=Me||2==M&&!n)&&(!o||null!=i[0]&&null!=i[1]||(i={min:null==i[0]?B:{mode:1,hard:i[0],soft:i[0]},max:null==i[1]?B:{mode:1,hard:i[1],soft:i[1]}},o=!1),!o&&He(i))){let e=i;i=(l,t,n)=>null==t?We:J(t,n,e)}l.range=me(i||(n?Lt:e==Me?3==l.distr?Ut:4==l.distr?Vt:Ot:3==l.distr?jt:4==l.distr?Bt:Nt)),l.auto=me(!o&&l.auto),l.clamp=me(l.clamp||it),l._min=l._max=null}}}Ce("x"),Ce("y"),1==M&&de.forEach((e=>{Ce(e.scale)})),ge.forEach((e=>{Ce(e.scale)}));for(let e in u.scales)Ce(e);const Ge=ve[Me],Ie=Ge.distr;let Ne,Ue;0==Ge.ori?(S(L,"u-hz"),Ne=W,Ue=C):(S(L,"u-vt"),Ne=C,Ue=W);const Be={};for(let e in ve){let l=ve[e];null==l.min&&null==l.max||(Be[e]={min:l.min,max:l.max},l.min=l.max=null)}const Ve=u.tzDate||(e=>new Date(ne(e/fe))),$e=u.fmtDate||Ze,Je=1==fe?_l(Ve):kl(Ve),qe=Ml(Ve,yl(1==fe?wl:vl,$e)),Ke=Tl(Ve,El("{YYYY}-{MM}-{DD} {h}:{mm}{aa}",$e)),Xe=[],Qe=k.legend=Le({},zl,u.legend),el=Qe.show,ll=Qe.markers;let tl,nl,sl;Qe.idxs=Xe,ll.width=me(ll.width),ll.dash=me(ll.dash),ll.stroke=me(ll.stroke),ll.fill=me(ll.fill);let rl,ul=[],al=[],fl=!1,cl={};if(Qe.live){const e=de[1]?de[1].values:null;fl=null!=e,rl=fl?e(k,1,0):{_:0};for(let e in rl)cl[e]=w}if(el)if(tl=z("table","u-legend",L),sl=z("tbody",null,tl),Qe.mount(k,tl),fl){nl=z("thead",null,tl,sl);let e=z("tr",null,nl);for(var hl in z("th",null,e),rl)z("th",l,e).textContent=hl}else S(tl,"u-inline"),Qe.live&&S(tl,"u-live");const dl={show:!0},pl={show:!1},ml=new Map;function gl(e,l,t,n=!0){const i=ml.get(l)||{},o=xt.bind[e](k,l,t,n);o&&(G(e,l,i[e]=o),ml.set(l,i))}function Sl(e,l){const t=ml.get(l)||{};for(let n in t)null!=e&&n!=e||(I(n,l,t[n]),delete t[n]);null==e&&ml.delete(l)}let Dl=0,Pl=0,Al=0,Yl=0,Cl=0,Fl=0,Hl=Cl,Rl=Fl,Gl=Al,Bl=Yl,Vl=0,$l=0,Jl=0,ql=0;k.bbox={};let et=!1,lt=!1,rt=!1,at=!1,ft=!1,ht=!1;function dt(e,l,t){(t||e!=k.width||l!=k.height)&&pt(e,l),Sn(!1),rt=!0,lt=!0,Nn()}function pt(e,l){k.width=Dl=Al=e,k.height=Pl=Yl=l,Cl=Fl=0,function(){let e=!1,l=!1,t=!1,n=!1;ge.forEach((i=>{if(i.show&&i._show){let{side:o,_size:s}=i,r=s+(null!=i.label?i.labelSize:0);r>0&&(o%2?(Al-=r,3==o?(Cl+=r,n=!0):t=!0):(Yl-=r,0==o?(Fl+=r,e=!0):l=!0))}})),zt[0]=e,zt[1]=t,zt[2]=l,zt[3]=n,Al-=At[1]+At[3],Cl+=At[3],Yl-=At[2]+At[0],Fl+=At[0]}(),function(){let e=Cl+Al,l=Fl+Yl,t=Cl,n=Fl;function i(i,o){switch(i){case 1:return e+=o,e-o;case 2:return l+=o,l-o;case 3:return t-=o,t+o;case 0:return n-=o,n+o}}ge.forEach((e=>{if(e.show&&e._show){let l=e.side;e._pos=i(l,e._size),null!=e.label&&(e._lpos=i(l,e.labelSize))}}))}();let t=k.bbox;Vl=t.left=ye(Cl*y,.5),$l=t.top=ye(Fl*y,.5),Jl=t.width=ye(Al*y,.5),ql=t.height=ye(Yl*y,.5)}const gt=3;k.setSize=function({width:e,height:l}){dt(e,l)};const xt=k.cursor=Le({},Wl,{drag:{y:2==M}},u.cursor);if(null==xt.dataIdx){let e=xt.hover,l=e.skip=new Set(e.skip??[]);l.add(void 0);let t=e.prox=me(e.prox),n=e.bias??=0;xt.dataIdx=(e,i,o,s)=>{if(0==i)return o;let r=o,u=t(e,i,o,s)??he,a=u>=0&&he>u,f=0==Ge.ori?Al:Yl,c=xt.left,h=g[0],d=g[i];if(l.has(d[o])){r=null;let e,t=null,i=null;if(0==n||-1==n)for(e=o;null==t&&e-- >0;)l.has(d[e])||(t=e);if(0==n||1==n)for(e=o;null==i&&e++<d.length;)l.has(d[e])||(i=e);if(null!=t||null!=i)if(a){let e=c-(null==t?-1/0:Ne(h[t],Ge,f,0)),l=(null==i?1/0:Ne(h[i],Ge,f,0))-c;e>l?l>u||(r=i):e>u||(r=t)}else r=null==i?t:null==t||o-t>i-o?i:t}else a&&le(c-Ne(h[o],Ge,f,0))>u&&(r=null);return r}}const wt=e=>{xt.event=e};xt.idxs=Xe,xt._lock=!1;let _t=xt.points;_t.show=me(_t.show),_t.size=me(_t.size),_t.stroke=me(_t.stroke),_t.width=me(_t.width),_t.fill=me(_t.fill);const bt=k.focus=Le({},u.focus||{alpha:.3},xt.focus),vt=bt.prox>=0,kt=vt&&_t.one;let yt=[],Mt=[],St=[];function Et(e,l){let t=_t.show(k,l);if(t)return S(t,"u-cursor-pt"),S(t,e.class),A(t,-10,-10,Al,Yl),Z.insertBefore(t,yt[l]),t}function Tt(t,n){if(1==M||n>0){let e=1==M&&ve[t.scale].time,l=t.value;t.value=e?Fe(l)?Tl(Ve,El(l,$e)):l||Ke:l||Zl,t.label=t.label||(e?"Time":"Value")}if(kt||n>0){t.width=null==t.width?1:t.width,t.paths=t.paths||Ht||we,t.fillTo=me(t.fillTo||ct),t.pxAlign=+q(t.pxAlign,te),t.pxRound=mt(t.pxAlign),t.stroke=me(t.stroke||null),t.fill=me(t.fill||null),t._stroke=t._fill=t._paths=t._focus=null;let e=function(e){return Ee(1*(3+2*(e||1)),3)}(se(1,t.width)),l=t.points=Le({},{size:e,width:se(1,.2*e),stroke:t.stroke,space:2*e,paths:Rt,_stroke:null,_fill:null},t.points);l.show=me(l.show),l.filter=me(l.filter),l.fill=me(l.fill),l.stroke=me(l.stroke),l.paths=me(l.paths),l.pxAlign=t.pxAlign}if(el){let i=function(t,n){if(0==n&&(fl||!Qe.live||2==M))return We;let i=[],o=z("tr","u-series",sl,sl.childNodes[n]);S(o,t.class),t.show||S(o,e);let s=z("th",null,o);if(ll.show){let e=D("u-marker",s);if(n>0){let l=ll.width(k,n);l&&(e.style.border=l+"px "+ll.dash(k,n)+" "+ll.stroke(k,n)),e.style.background=ll.fill(k,n)}}let r=D(l,s);for(var u in r.textContent=t.label,n>0&&(ll.show||(r.style.color=t.width>0?ll.stroke(k,n):ll.fill(k,n)),gl("click",s,(e=>{if(xt._lock)return;wt(e);let l=de.indexOf(t);if((e.ctrlKey||e.metaKey)!=Qe.isolate){let e=de.some(((e,t)=>t>0&&t!=l&&e.show));de.forEach(((t,n)=>{n>0&&Qn(n,e?n==l?dl:pl:dl,!0,Pi.setSeries)}))}else Qn(l,{show:!t.show},!0,Pi.setSeries)}),!1),vt&&gl(d,s,(e=>{xt._lock||(wt(e),Qn(de.indexOf(t),ni,!0,Pi.setSeries))}),!1)),rl){let e=z("td","u-value",o);e.textContent="--",i.push(e)}return[o,i]}(t,n);ul.splice(n,0,i[0]),al.splice(n,0,i[1]),Qe.values.push(null)}if(xt.show){Xe.splice(n,0,null);let e=null;kt?0==n&&(e=Et(t,n)):n>0&&(e=Et(t,n)),yt.splice(n,0,e),Mt.splice(n,0,0),St.splice(n,0,0)}zi("addSeries",n)}k.addSeries=function(e,l){l=null==l?de.length:l,e=1==M?It(e,l,Ol,nt):It(e,l,{},tt),de.splice(l,0,e),Tt(de[l],l)},k.delSeries=function(e){if(de.splice(e,1),el){Qe.values.splice(e,1),al.splice(e,1);let l=ul.splice(e,1)[0];Sl(null,l.firstChild),l.remove()}xt.show&&(Xe.splice(e,1),yt.splice(e,1)[0].remove(),Mt.splice(e,1),St.splice(e,1)),zi("delSeries",e)};const zt=[!1,!1,!1,!1];function Dt(e,l,t){let[n,i,o,s]=t,r=l%2,u=0;return 0==r&&(s||i)&&(u=0==l&&!n||2==l&&!o?ne(Il.size/3):0),1==r&&(n||o)&&(u=1==l&&!i||3==l&&!s?ne(Ql.size/2):0),u}const Pt=k.padding=(u.padding||[Dt,Dt,Dt,Dt]).map((e=>me(q(e,Dt)))),At=k._padding=Pt.map(((e,l)=>e(k,l,zt,0)));let Wt,Yt=null,Ft=null;const Kt=1==M?de[0].idxs:null;let Xt,Zt,Qt,en,ln,tn,nn,on,sn,rn,un=null,an=!1;function fn(e,l){if(k.data=k._data=g=null==e?[]:e,2==M){Wt=0;for(let e=1;de.length>e;e++)Wt+=g[e][0].length}else{0==g.length&&(k.data=k._data=g=[[]]),un=g[0],Wt=un.length;let e=g;if(2==Ie){e=g.slice();let l=e[0]=Array(Wt);for(let e=0;Wt>e;e++)l[e]=e}k._data=g=e}if(Sn(!0),zi("setData"),2==Ie&&(rt=!0),!1!==l){let e=Ge;e.auto(k,an)?cn():Zn(Me,e.min,e.max),at=at||xt.left>=0,ht=!0,Nn()}}function cn(){let e,l;an=!0,1==M&&(Wt>0?(Yt=Kt[0]=0,Ft=Kt[1]=Wt-1,e=g[0][Yt],l=g[0][Ft],2==Ie?(e=Yt,l=Ft):e==l&&(3==Ie?[e,l]=N(e,e,Ge.log,!1):4==Ie?[e,l]=j(e,e,Ge.log,!1):Ge.time?l=e+ne(86400/fe):[e,l]=J(e,l,U,!0))):(Yt=Kt[0]=e=null,Ft=Kt[1]=l=null)),Zn(Me,e,l)}function hn(e,l,t,n,i,o){e??=a,t??=Ae,n??="butt",i??=a,o??="round",e!=Xt&&($.strokeStyle=Xt=e),i!=Zt&&($.fillStyle=Zt=i),l!=Qt&&($.lineWidth=Qt=l),o!=ln&&($.lineJoin=ln=o),n!=tn&&($.lineCap=tn=n),t!=en&&$.setLineDash(en=t)}function dn(e,l,t,n){l!=Zt&&($.fillStyle=Zt=l),e!=nn&&($.font=nn=e),t!=on&&($.textAlign=on=t),n!=sn&&($.textBaseline=sn=n)}function pn(e,l,t,n,i=0){if(n.length>0&&e.auto(k,an)&&(null==l||null==l.min)){let l=q(Yt,0),o=q(Ft,n.length-1),s=null==t.min?3==e.distr?function(e,l,t){let n=he,i=-he;for(let o=l;t>=o;o++){let l=e[o];null!=l&&l>0&&(n>l&&(n=l),l>i&&(i=l))}return[n,i]}(n,l,o):function(e,l,t,n){let i=he,o=-he;if(1==n)i=e[l],o=e[t];else if(-1==n)i=e[t],o=e[l];else for(let n=l;t>=n;n++){let l=e[n];null!=l&&(i>l&&(i=l),l>o&&(o=l))}return[i,o]}(n,l,o,i):[t.min,t.max];e.min=oe(e.min,t.min=s[0]),e.max=se(e.max,t.max=s[1])}}k.setData=fn;const mn={min:null,max:null};function gn(e,l){let t=l?de[e].points:de[e];t._stroke=t.stroke(k,e),t._fill=t.fill(k,e)}function xn(e,l){let t=l?de[e].points:de[e],{stroke:n,fill:i,clip:o,flags:s,_stroke:r=t._stroke,_fill:u=t._fill,_width:a=t.width}=t._paths;a=Ee(a*y,3);let f=null,c=a%2/2;l&&null==u&&(u=a>0?"#fff":r);let h=1==t.pxAlign&&c>0;if(h&&$.translate(c,c),!l){let e=Vl-a/2,l=$l-a/2,t=Jl+a,n=ql+a;f=new Path2D,f.rect(e,l,t,n)}l?_n(r,a,t.dash,t.cap,u,n,i,s,o):function(e,l,t,n,i,o,s,r,u,a,f){let c=!1;0!=u&&ke.forEach(((h,d)=>{if(h.series[0]==e){let e,p=de[h.series[1]],m=g[h.series[1]],x=(p._paths||Pe).band;Ye(x)&&(x=1==h.dir?x[0]:x[1]);let w=null;p.show&&x&&function(e,l,t){for(l=q(l,0),t=q(t,e.length-1);t>=l;){if(null!=e[l])return!0;l++}return!1}(m,Yt,Ft)?(w=h.fill(k,d)||o,e=p._paths.clip):x=null,_n(l,t,n,i,w,s,r,u,a,f,e,x),c=!0}})),c||_n(l,t,n,i,o,s,r,u,a,f)}(e,r,a,t.dash,t.cap,u,n,i,s,f,o),h&&$.translate(-c,-c)}const wn=3;function _n(e,l,t,n,i,o,s,r,u,a,f,c){hn(e,l,t,n,i),(u||a||c)&&($.save(),u&&$.clip(u),a&&$.clip(a)),c?(r&wn)==wn?($.clip(c),f&&$.clip(f),vn(i,s),bn(e,o,l)):2&r?(vn(i,s),$.clip(c),bn(e,o,l)):1&r&&($.save(),$.clip(c),f&&$.clip(f),vn(i,s),$.restore(),bn(e,o,l)):(vn(i,s),bn(e,o,l)),(u||a||c)&&$.restore()}function bn(e,l,t){t>0&&(l instanceof Map?l.forEach(((e,l)=>{$.strokeStyle=Xt=l,$.stroke(e)})):null!=l&&e&&$.stroke(l))}function vn(e,l){l instanceof Map?l.forEach(((e,l)=>{$.fillStyle=Zt=l,$.fill(e)})):null!=l&&e&&$.fill(l)}function kn(e,l,t,n,i,o,s,r,u,a){let f=s%2/2;1==te&&$.translate(f,f),hn(r,s,u,a,r),$.beginPath();let c,h,d,p,m=i+(0==n||3==n?-o:o);0==t?(h=i,p=m):(c=i,d=m);for(let n=0;e.length>n;n++)null!=l[n]&&(0==t?c=d=e[n]:h=p=e[n],$.moveTo(c,h),$.lineTo(d,p));$.stroke(),1==te&&$.translate(-f,-f)}function yn(e){let l=!0;return ge.forEach(((t,n)=>{if(!t.show)return;let i=ve[t.scale];if(null==i.min)return void(t._show&&(l=!1,t._show=!1,Sn(!1)));t._show||(l=!1,t._show=!0,Sn(!1));let o=t.side,s=o%2,{min:r,max:u}=i,[a,f]=function(e,l,t,n){let i,o=ge[e];if(n>0){let s=o._space=o.space(k,e,l,t,n);i=$t(l,t,o._incrs=o.incrs(k,e,l,t,n,s),n,s)}else i=[0,0];return o._found=i}(n,r,u,0==s?Al:Yl);if(0==f)return;let c=t._splits=t.splits(k,n,r,u,a,f,2==i.distr),h=2==i.distr?c.map((e=>un[e])):c,d=2==i.distr?un[c[1]]-un[c[0]]:a,p=t._values=t.values(k,t.filter(k,h,n,f,d),n,f,d);t._rotate=2==o?t.rotate(k,p,n,f):0;let m=t._size;t._size=ie(t.size(k,p,n,e)),null!=m&&t._size!=m&&(l=!1)})),l}function Mn(e){let l=!0;return Pt.forEach(((t,n)=>{let i=t(k,n,zt,e);i!=At[n]&&(l=!1),At[n]=i})),l}function Sn(e){de.forEach(((l,t)=>{t>0&&(l._paths=null,e&&(1==M?(l.min=null,l.max=null):l.facets.forEach((e=>{e.min=null,e.max=null}))))}))}let En,Tn,zn,Dn,Pn,An,Wn,Yn,Cn,Fn,Hn,Rn,Gn=!1,In=!1,On=[];function Ln(){In=!1;for(let e=0;On.length>e;e++)zi(...On[e]);On.length=0}function Nn(){Gn||(je(jn),Gn=!0)}function jn(){if(et&&(function(){for(let e in ve){let l=ve[e];null==Be[e]&&(null==l.min||null!=Be[Me]&&l.auto(k,an))&&(Be[e]=mn)}for(let e in ve){let l=ve[e];null==Be[e]&&null!=l.from&&null!=Be[l.from]&&(Be[e]=mn)}null!=Be[Me]&&Sn(!0);let e={};for(let l in Be){let t=Be[l];if(null!=t){let n=e[l]=Oe(ve[l],Re);if(null!=t.min)Le(n,t);else if(l!=Me||2==M)if(0==Wt&&null==n.from){let e=n.range(k,null,null,l);n.min=e[0],n.max=e[1]}else n.min=he,n.max=-he}}if(Wt>0){de.forEach(((l,t)=>{if(1==M){let n=l.scale,i=Be[n];if(null==i)return;let o=e[n];if(0==t){let e=o.range(k,o.min,o.max,n);o.min=e[0],o.max=e[1],Yt=O(o.min,g[0]),Ft=O(o.max,g[0]),Ft-Yt>1&&(o.min>g[0][Yt]&&Yt++,g[0][Ft]>o.max&&Ft--),l.min=un[Yt],l.max=un[Ft]}else l.show&&l.auto&&pn(o,i,l,g[t],l.sorted);l.idxs[0]=Yt,l.idxs[1]=Ft}else if(t>0&&l.show&&l.auto){let[n,i]=l.facets,o=n.scale,s=i.scale,[r,u]=g[t],a=e[o],f=e[s];null!=a&&pn(a,Be[o],n,r,n.sorted),null!=f&&pn(f,Be[s],i,u,i.sorted),l.min=i.min,l.max=i.max}}));for(let l in e){let t=e[l],n=Be[l];if(null==t.from&&(null==n||null==n.min)){let e=t.range(k,t.min==he?null:t.min,t.max==-he?null:t.max,l);t.min=e[0],t.max=e[1]}}}for(let l in e){let t=e[l];if(null!=t.from){let n=e[t.from];if(null==n.min)t.min=t.max=null;else{let e=t.range(k,n.min,n.max,l);t.min=e[0],t.max=e[1]}}}let l={},t=!1;for(let n in e){let i=e[n],o=ve[n];if(o.min!=i.min||o.max!=i.max){o.min=i.min,o.max=i.max;let e=o.distr;o._min=3==e?ae(o.min):4==e?ce(o.min,o.asinh):100==e?o.fwd(o.min):o.min,o._max=3==e?ae(o.max):4==e?ce(o.max,o.asinh):100==e?o.fwd(o.max):o.max,l[n]=t=!0}}if(t){de.forEach(((e,t)=>{2==M?t>0&&l.y&&(e._paths=null):l[e.scale]&&(e._paths=null)}));for(let e in l)rt=!0,zi("setScale",e);xt.show&&xt.left>=0&&(at=ht=!0)}for(let e in Be)Be[e]=null}(),et=!1),rt&&(function(){let e=!1,l=0;for(;!e;){l++;let t=yn(l),n=Mn(l);e=l==gt||t&&n,e||(pt(k.width,k.height),lt=!0)}}(),rt=!1),lt){if(T(X,s,Cl),T(X,i,Fl),T(X,t,Al),T(X,n,Yl),T(Z,s,Cl),T(Z,i,Fl),T(Z,t,Al),T(Z,n,Yl),T(K,t,Dl),T(K,n,Pl),V.width=ne(Dl*y),V.height=ne(Pl*y),ge.forEach((({_el:l,_show:t,_size:n,_pos:i,side:o})=>{if(null!=l)if(t){let t=o%2==1;T(l,t?"left":"top",i-(3===o||0===o?n:0)),T(l,t?"width":"height",n),T(l,t?"top":"left",t?Fl:Cl),T(l,t?"height":"width",t?Yl:Al),E(l,e)}else S(l,e)})),Xt=Zt=Qt=ln=tn=nn=on=sn=en=null,rn=1,di(!0),Cl!=Hl||Fl!=Rl||Al!=Gl||Yl!=Bl){Sn(!1);let e=Al/Gl,l=Yl/Bl;if(xt.show&&!at&&xt.left>=0){xt.left*=e,xt.top*=l,zn&&A(zn,ne(xt.left),0,Al,Yl),Dn&&A(Dn,0,ne(xt.top),Al,Yl);for(let t=0;yt.length>t;t++){let n=yt[t];null!=n&&(Mt[t]*=e,St[t]*=l,A(n,ie(Mt[t]),ie(St[t]),Al,Yl))}}if(qn.show&&!ft&&qn.left>=0&&qn.width>0){qn.left*=e,qn.width*=e,qn.top*=l,qn.height*=l;for(let e in gi)T(Kn,e,qn[e])}Hl=Cl,Rl=Fl,Gl=Al,Bl=Yl}zi("setSize"),lt=!1}Dl>0&&Pl>0&&($.clearRect(0,0,V.width,V.height),zi("drawClear"),De.forEach((e=>e())),zi("draw")),qn.show&&ft&&(Xn(qn),ft=!1),xt.show&&at&&(ci(null,!0,!1),at=!1),Qe.show&&Qe.live&&ht&&(ai(),ht=!1),R||(R=!0,k.status=1,zi("ready")),an=!1,Gn=!1}function Un(e,l){let t=ve[e];if(null==t.from){if(0==Wt){let n=t.range(k,l.min,l.max,e);l.min=n[0],l.max=n[1]}if(l.min>l.max){let e=l.min;l.min=l.max,l.max=e}if(Wt>1&&null!=l.min&&null!=l.max&&1e-16>l.max-l.min)return;e==Me&&2==t.distr&&Wt>0&&(l.min=O(l.min,g[0]),l.max=O(l.max,g[0]),l.min==l.max&&l.max++),Be[e]=l,et=!0,Nn()}}k.batch=function(e,l=!1){Gn=!0,In=l,e(k),jn(),l&&On.length>0&&queueMicrotask(Ln)},k.redraw=(e,l)=>{rt=l||!1,!1!==e?Zn(Me,Ge.min,Ge.max):Nn()},k.setScale=Un;let Bn=!1;const Vn=xt.drag;let $n=Vn.x,Jn=Vn.y;xt.show&&(xt.x&&(En=D("u-cursor-x",Z)),xt.y&&(Tn=D("u-cursor-y",Z)),0==Ge.ori?(zn=En,Dn=Tn):(zn=Tn,Dn=En),Hn=xt.left,Rn=xt.top);const qn=k.select=Le({show:!0,over:!0,left:0,width:0,top:0,height:0},u.select),Kn=qn.show?D("u-select",qn.over?Z:X):null;function Xn(e,l){if(qn.show){for(let l in e)qn[l]=e[l],l in gi&&T(Kn,l,e[l]);!1!==l&&zi("setSelect")}}function Zn(e,l,t){Un(e,{min:l,max:t})}function Qn(l,t,n,i){null!=t.focus&&function(e){if(e!=ti){let l=null==e,t=1!=bt.alpha;de.forEach(((n,i)=>{if(1==M||i>0){let o=l||0==i||i==e;n._focus=l?null:o,t&&function(e,l){de[e].alpha=l,xt.show&&yt[e]&&(yt[e].style.opacity=l),el&&ul[e]&&(ul[e].style.opacity=l)}(i,o?1:bt.alpha)}})),ti=e,t&&Nn()}}(l),null!=t.show&&de.forEach(((n,i)=>{0>=i||l!=i&&null!=l||(n.show=t.show,function(l){let t=el?ul[l]:null;de[l].show?t&&E(t,e):(t&&S(t,e),A(kt?yt[0]:yt[l],-10,-10,Al,Yl))}(i),2==M?(Zn(n.facets[0].scale,null,null),Zn(n.facets[1].scale,null,null)):Zn(n.scale,null,null),Nn())})),!1!==n&&zi("setSeries",l,t),i&&Yi("setSeries",k,l,t)}let ei,li,ti;k.setSelect=Xn,k.setSeries=Qn,k.addBand=function(e,l){e.fill=me(e.fill||null),e.dir=q(e.dir,-1),ke.splice(l=null==l?ke.length:l,0,e)},k.setBand=function(e,l){Le(ke[e],l)},k.delBand=function(e){null==e?ke.length=0:ke.splice(e,1)};const ni={focus:!0};function ii(e,l,t){let n=ve[l];t&&(e=e/y-(1==n.ori?Fl:Cl));let i=Al;1==n.ori&&(i=Yl,e=i-e),-1==n.dir&&(e=i-e);let o=n._min,s=o+e/i*(n._max-o),r=n.distr;return 3==r?re(10,s):4==r?((e,l=1)=>Q.sinh(e)*l)(s,n.asinh):100==r?n.bwd(s):s}function oi(e,l){T(Kn,s,qn.left=e),T(Kn,t,qn.width=l)}function si(e,l){T(Kn,i,qn.top=e),T(Kn,n,qn.height=l)}el&&vt&&gl(p,tl,(e=>{xt._lock||(wt(e),null!=ti&&Qn(null,ni,!0,Pi.setSeries))})),k.valToIdx=e=>O(e,g[0]),k.posToIdx=function(e,l){return O(ii(e,Me,l),g[0],Yt,Ft)},k.posToVal=ii,k.valToPos=(e,l,t)=>0==ve[l].ori?W(e,ve[l],t?Jl:Al,t?Vl:0):C(e,ve[l],t?ql:Yl,t?$l:0),k.setCursor=(e,l,t)=>{Hn=e.left,Rn=e.top,ci(null,l,t)};let ri=0==Ge.ori?oi:si,ui=1==Ge.ori?oi:si;function ai(e,l){if(null!=e&&(e.idxs?e.idxs.forEach(((e,l)=>{Xe[l]=e})):(e=>void 0===e)(e.idx)||Xe.fill(e.idx),Qe.idx=Xe[0]),el&&Qe.live){for(let e=0;de.length>e;e++)(e>0||1==M&&!fl)&&fi(e,Xe[e]);!function(){if(el&&Qe.live)for(let e=2==M?1:0;de.length>e;e++){if(0==e&&fl)continue;let l=Qe.values[e],t=0;for(let n in l)al[e][t++].firstChild.nodeValue=l[n]}}()}ht=!1,!1!==l&&zi("setLegend")}function fi(e,l){let t,n=de[e],i=0==e&&2==Ie?un:g[e];fl?t=n.values(k,e,l)??cl:(t=n.value(k,null==l?null:i[l],e,l),t=null==t?cl:{_:t}),Qe.values[e]=t}function ci(e,l,t){let n;Cn=Hn,Fn=Rn,[Hn,Rn]=xt.move(k,Hn,Rn),xt.left=Hn,xt.top=Rn,xt.show&&(zn&&A(zn,ne(Hn),0,Al,Yl),Dn&&A(Dn,0,ne(Rn),Al,Yl)),ei=he,li=null;let i=0==Ge.ori?Al:Yl,o=1==Ge.ori?Al:Yl;if(0>Hn||0==Wt||Yt>Ft){n=xt.idx=null;for(let e=0;de.length>e;e++){let l=yt[e];null!=l&&A(l,-10,-10,Al,Yl)}vt&&Qn(null,ni,!0,null==e&&Pi.setSeries),Qe.live&&(Xe.fill(n),ht=!0)}else{let e,l,t;1==M&&(e=0==Ge.ori?Hn:Rn,l=ii(e,Me),n=xt.idx=O(l,g[0],Yt,Ft),t=Ne(g[0][n],Ge,i,0));let s=-10,r=-10,u=0,a=0,f=!0,c="",h="";for(let e=2==M?1:0;de.length>e;e++){let d=de[e],p=Xe[e],m=null==p?null:1==M?g[e][p]:g[e][1][p],x=xt.dataIdx(k,e,n,l),w=null==x?null:1==M?g[e][x]:g[e][1][x];ht=ht||w!=m||x!=p,Xe[e]=x;let _=x==n?t:Ne(1==M?g[0][x]:g[e][0][x],Ge,i,0);if(e>0&&d.show){let l=null==w?-10:Ue(w,1==M?ve[d.scale]:ve[d.facets[1].scale],o,0);if(vt&&null!=w){let t=1==Ge.ori?Hn:Rn,n=le(bt.dist(k,e,x,l,t));if(ei>n){let l=bt.bias;if(0!=l){let i=ii(t,d.scale),o=0>i?-1:1;o!=(0>w?-1:1)||(1==o?1==l?i>w:w>i:1==l?w>i:i>w)||(ei=n,li=e)}else ei=n,li=e}}if(ht||kt){let t,n;0==Ge.ori?(t=_,n=l):(t=l,n=_);let i,o,d,p,m,g,x=!0,w=_t.bbox;if(null!=w){x=!1;let l=w(k,e);d=l.left,p=l.top,i=l.width,o=l.height}else d=t,p=n,i=o=_t.size(k,e);if(g=_t.fill(k,e),m=_t.stroke(k,e),kt)e!=li||ei>bt.prox||(s=d,r=p,u=i,a=o,f=x,c=g,h=m);else{let l=yt[e];null!=l&&(Mt[e]=d,St[e]=p,F(l,i,o,x),Y(l,g,m),A(l,ie(d),ie(p),Al,Yl))}}}}if(kt){let e=bt.prox;if(ht||(null==ti?e>=ei:ei>e||li!=ti)){let e=yt[0];Mt[0]=s,St[0]=r,F(e,u,a,f),Y(e,c,h),A(e,ie(s),ie(r),Al,Yl)}}}if(qn.show&&Bn)if(null!=e){let[l,t]=Pi.scales,[n,s]=Pi.match,[r,u]=e.cursor.sync.scales,a=e.cursor.drag;if($n=a._x,Jn=a._y,$n||Jn){let a,f,c,h,d,{left:p,top:m,width:g,height:x}=e.select,w=e.scales[r].ori,_=e.posToVal,b=null!=l&&n(l,r),v=null!=t&&s(t,u);b&&$n?(0==w?(a=p,f=g):(a=m,f=x),c=ve[l],h=Ne(_(a,r),c,i,0),d=Ne(_(a+f,r),c,i,0),ri(oe(h,d),le(d-h))):ri(0,i),v&&Jn?(1==w?(a=p,f=g):(a=m,f=x),c=ve[t],h=Ue(_(a,u),c,o,0),d=Ue(_(a+f,u),c,o,0),ui(oe(h,d),le(d-h))):ui(0,o)}else xi()}else{let e=le(Cn-Pn),l=le(Fn-An);if(1==Ge.ori){let t=e;e=l,l=t}$n=Vn.x&&e>=Vn.dist,Jn=Vn.y&&l>=Vn.dist;let t,n,s=Vn.uni;null!=s?$n&&Jn&&($n=e>=s,Jn=l>=s,$n||Jn||(l>e?Jn=!0:$n=!0)):Vn.x&&Vn.y&&($n||Jn)&&($n=Jn=!0),$n&&(0==Ge.ori?(t=Wn,n=Hn):(t=Yn,n=Rn),ri(oe(t,n),le(n-t)),Jn||ui(0,o)),Jn&&(1==Ge.ori?(t=Wn,n=Hn):(t=Yn,n=Rn),ui(oe(t,n),le(n-t)),$n||ri(0,i)),$n||Jn||(ri(0,0),ui(0,0))}if(Vn._x=$n,Vn._y=Jn,null==e){if(t){if(null!=Ai){let[e,l]=Pi.scales;Pi.values[0]=null!=e?ii(0==Ge.ori?Hn:Rn,e):null,Pi.values[1]=null!=l?ii(1==Ge.ori?Hn:Rn,l):null}Yi(f,k,Hn,Rn,Al,Yl,n)}if(vt){let e=t&&Pi.setSeries,l=bt.prox;null==ti?ei>l||Qn(li,ni,!0,e):ei>l?Qn(null,ni,!0,e):li!=ti&&Qn(li,ni,!0,e)}}ht&&(Qe.idx=n,ai()),!1!==l&&zi("setCursor")}k.setLegend=ai;let hi=null;function di(e=!1){e?hi=null:(hi=Z.getBoundingClientRect(),zi("syncRect",hi))}function pi(e,l,t,n,i,o){xt._lock||Bn&&null!=e&&0==e.movementX&&0==e.movementY||(mi(e,l,t,n,i,o,0,!1,null!=e),null!=e?ci(null,!0,!0):ci(l,!0,!1))}function mi(e,l,t,n,i,o,s,r,u){if(null==hi&&di(!1),wt(e),null!=e)t=e.clientX-hi.left,n=e.clientY-hi.top;else{if(0>t||0>n)return Hn=-10,void(Rn=-10);let[e,s]=Pi.scales,r=l.cursor.sync,[u,a]=r.values,[f,c]=r.scales,[h,d]=Pi.match,p=l.axes[0].side%2==1,m=0==Ge.ori?Al:Yl,g=1==Ge.ori?Al:Yl,x=p?o:i,w=p?i:o,_=p?n:t,b=p?t:n;if(t=null!=f?h(e,f)?H(u,ve[e],m,0):-10:m*(_/x),n=null!=c?d(s,c)?H(a,ve[s],g,0):-10:g*(b/w),1==Ge.ori){let e=t;t=n,n=e}}u&&(t>1&&Al-1>t||(t=ye(t,Al)),n>1&&Yl-1>n||(n=ye(n,Yl))),r?(Pn=t,An=n,[Wn,Yn]=xt.move(k,t,n)):(Hn=t,Rn=n)}Object.defineProperty(k,"rect",{get:()=>(null==hi&&di(!1),hi)});const gi={width:0,height:0,left:0,top:0};function xi(){Xn(gi,!1)}let wi,_i,bi,vi;function ki(e,l,t,n,i,o){Bn=!0,$n=Jn=Vn._x=Vn._y=!1,mi(e,l,t,n,i,o,0,!0,!1),null!=e&&(gl(h,b,yi,!1),Yi(c,k,Wn,Yn,Al,Yl,null));let{left:s,top:r,width:u,height:a}=qn;wi=s,_i=r,bi=u,vi=a,xi()}function yi(e,l,t,n,i,o){Bn=Vn._x=Vn._y=!1,mi(e,l,t,n,i,o,0,!1,!0);let{left:s,top:r,width:u,height:a}=qn,f=u>0||a>0,c=wi!=s||_i!=r||bi!=u||vi!=a;if(f&&c&&Xn(qn),Vn.setScale&&f&&c){let e=s,l=u,t=r,n=a;if(1==Ge.ori&&(e=r,l=a,t=s,n=u),$n&&Zn(Me,ii(e,Me),ii(e+l,Me)),Jn)for(let e in ve){let l=ve[e];e!=Me&&null==l.from&&l.min!=he&&Zn(e,ii(t+n,e),ii(t,e))}xi()}else xt.lock&&(xt._lock=!xt._lock,ci(null,!0,!1));null!=e&&(Sl(h,b),Yi(h,k,Hn,Rn,Al,Yl,null))}function Mi(e){xt._lock||(wt(e),cn(),xi(),null!=e&&Yi(m,k,Hn,Rn,Al,Yl,null))}function Si(){ge.forEach(qt),dt(k.width,k.height,!0)}G(x,v,Si);const Ei={};Ei.mousedown=ki,Ei.mousemove=pi,Ei.mouseup=yi,Ei.dblclick=Mi,Ei.setSeries=(e,l,t,n)=>{-1!=(t=(0,Pi.match[2])(k,l,t))&&Qn(t,n,!0,!1)},xt.show&&(gl(c,Z,ki),gl(f,Z,pi),gl(d,Z,(e=>{wt(e),di(!1)})),gl(p,Z,(function(e){if(xt._lock)return;wt(e);let l=Bn;if(Bn){let e,l,t=!0,n=!0,i=10;0==Ge.ori?(e=$n,l=Jn):(e=Jn,l=$n),e&&l&&(t=i>=Hn||Hn>=Al-i,n=i>=Rn||Rn>=Yl-i),e&&t&&(Hn=Wn>Hn?0:Al),l&&n&&(Rn=Yn>Rn?0:Yl),ci(null,!0,!0),Bn=!1}Hn=-10,Rn=-10,ci(null,!0,!0),l&&(Bn=l)})),gl(m,Z,Mi),Ct.add(k),k.syncRect=di);const Ti=k.hooks=u.hooks||{};function zi(e,l,t){In?On.push([e,l,t]):e in Ti&&Ti[e].forEach((e=>{e.call(null,k,l,t)}))}(u.plugins||[]).forEach((e=>{for(let l in e.hooks)Ti[l]=(Ti[l]||[]).concat(e.hooks[l])}));const Di=(e,l,t)=>t,Pi=Le({key:null,setSeries:!1,filters:{pub:_e,sub:_e},scales:[Me,de[1]?de[1].scale:null],match:[be,be,Di],values:[null,null]},xt.sync);2==Pi.match.length&&Pi.match.push(Di),xt.sync=Pi;const Ai=Pi.key,Wi=ut(Ai);function Yi(e,l,t,n,i,o,s){Pi.filters.pub(e,l,t,n,i,o,s)&&Wi.pub(e,l,t,n,i,o,s)}function Ci(){zi("init",u,g),fn(g||u.data,!1),Be[Me]?Un(Me,Be[Me]):cn(),ft=qn.show&&(qn.width>0||qn.height>0),at=ht=!0,dt(u.width,u.height)}return Wi.sub(k),k.pub=function(e,l,t,n,i,o,s){Pi.filters.sub(e,l,t,n,i,o,s)&&Ei[e](null,l,t,n,i,o,s)},k.destroy=function(){Wi.unsub(k),Ct.delete(k),ml.clear(),I(x,v,Si),L.remove(),tl?.remove(),zi("destroy")},de.forEach(Tt),ge.forEach((function(e,l){if(e._show=e.show,e.show){let t=ve[e.scale];null==t&&(e.scale=e.side%2?de[1].scale:Me,t=ve[e.scale]);let n=t.time;e.size=me(e.size),e.space=me(e.space),e.rotate=me(e.rotate),Ye(e.incrs)&&e.incrs.forEach((e=>{!Te.has(e)&&Te.set(e,ze(e))})),e.incrs=me(e.incrs||(2==t.distr?il:n?1==fe?xl:bl:ol)),e.splits=me(e.splits||(n&&1==t.distr?Je:3==t.distr?jl:4==t.distr?Ul:Nl)),e.stroke=me(e.stroke),e.grid.stroke=me(e.grid.stroke),e.ticks.stroke=me(e.ticks.stroke),e.border.stroke=me(e.border.stroke);let i=e.values;e.values=Ye(i)&&!Ye(i[0])?me(i):n?Ye(i)?Ml(Ve,yl(i,$e)):Fe(i)?function(e,l){let t=Ze(l);return(l,n)=>n.map((l=>t(e(l))))}(Ve,i):i||qe:i||Ll,e.filter=me(e.filter||(3>t.distr||10!=t.log?3==t.distr&&2==t.log?Xl:xe:Kl)),e.font=Jt(e.font),e.labelFont=Jt(e.labelFont),e._size=e.size(k,null,l,0),e._space=e._rotate=e._incrs=e._found=e._splits=e._values=null,e._size>0&&(zt[l]=!0,e._el=D("u-axis",K))}})),_?_ instanceof HTMLElement?(_.appendChild(L),Ci()):_(k,Ci):Ci(),k}Kt.assign=Le,Kt.fmtNum=Z,Kt.rangeNum=J,Kt.rangeLog=N,Kt.rangeAsinh=j,Kt.orient=at,Kt.pxRatio=y,Kt.join=function(e,l){if(function(e){let l=e[0][0],t=l.length;for(let n=1;e.length>n;n++){let i=e[n][0];if(i.length!=t)return!1;if(i!=l)for(let e=0;t>e;e++)if(i[e]!=l[e])return!1}return!0}(e)){let l=e[0].slice();for(let t=1;e.length>t;t++)l.push(...e[t].slice(1));return function(e,l=100){const t=e.length;if(1>=t)return!0;let n=0,i=t-1;for(;i>=n&&null==e[n];)n++;for(;i>=n&&null==e[i];)i--;if(n>=i)return!0;const o=se(1,te((i-n+1)/l));for(let l=e[n],t=n+o;i>=t;t+=o){const n=e[t];if(null!=n){if(l>=n)return!1;l=n}}return!0}(l[0])||(l=function(e){let l=e[0],t=l.length,n=Array(t);for(let e=0;n.length>e;e++)n[e]=e;n.sort(((e,t)=>l[e]-l[t]));let i=[];for(let l=0;e.length>l;l++){let o=e[l],s=Array(t);for(let e=0;t>e;e++)s[e]=o[n[e]];i.push(s)}return i}(l)),l}let t=new Set;for(let l=0;e.length>l;l++){let n=e[l][0],i=n.length;for(let e=0;i>e;e++)t.add(n[e])}let n=[Array.from(t).sort(((e,l)=>e-l))],i=n[0].length,o=new Map;for(let e=0;i>e;e++)o.set(n[0][e],e);for(let t=0;e.length>t;t++){let s=e[t],r=s[0];for(let e=1;s.length>e;e++){let u=s[e],a=Array(i).fill(void 0),f=l?l[t][e]:1,c=[];for(let e=0;u.length>e;e++){let l=u[e],t=o.get(r[e]);null===l?0!=f&&(a[t]=l,2==f&&c.push(t)):a[t]=l}Ne(a,c,i),n.push(a)}}return n},Kt.fmtDate=Ze,Kt.tzDate=function(e,l){let t;return"UTC"==l||"Etc/UTC"==l?t=new Date(+e+6e4*e.getTimezoneOffset()):l==Qe?t=e:(t=new Date(e.toLocaleString("en-US",{timeZone:l})),t.setMilliseconds(e.getMilliseconds())),t},Kt.sync=ut;{Kt.addGap=function(e,l,t){let n=e[e.length-1];n&&n[0]==l?n[1]=t:e.push([l,t])},Kt.clipGaps=dt;let e=Kt.paths={points:Tt};e.linear=At,e.stepped=function(e){const l=q(e.align,1),t=q(e.ascDesc,!1),n=q(e.alignGaps,0),i=q(e.extend,!1);return(e,o,s,r)=>at(e,o,((u,a,f,c,h,d,p,m,g,x,w)=>{let _=u.pxRound,{left:b,width:v}=e.bbox,k=e=>_(d(e,c,x,m)),M=e=>_(p(e,h,w,g)),S=0==c.ori?_t:bt;const E={stroke:new Path2D,fill:null,clip:null,band:null,gaps:null,flags:1},T=E.stroke,z=c.dir*(0==c.ori?1:-1);s=L(f,s,r,1),r=L(f,s,r,-1);let D=M(f[1==z?s:r]),P=k(a[1==z?s:r]),A=P,W=P;i&&-1==l&&(W=b,S(T,W,D)),S(T,P,D);for(let e=1==z?s:r;e>=s&&r>=e;e+=z){let t=f[e];if(null==t)continue;let n=k(a[e]),i=M(t);1==l?S(T,n,D):S(T,A,i),S(T,n,i),D=i,A=n}let Y=A;i&&1==l&&(Y=b+v,S(T,Y,D));let[C,F]=ft(e,o);if(null!=u.fill||0!=C){let l=E.fill=new Path2D(T),t=M(u.fillTo(e,o,u.min,u.max,C));S(l,Y,t),S(l,W,t)}if(!u.spanGaps){let i=[];i.push(...pt(a,f,s,r,z,k,n));let h=u.width*y/2,d=t||1==l?h:-h,p=t||-1==l?-h:h;i.forEach((e=>{e[0]+=d,e[1]+=p})),E.gaps=i=u.gaps(e,o,s,r,i),E.clip=dt(i,c.ori,m,g,x,w)}return 0!=F&&(E.band=2==F?[ht(e,o,s,r,T,-1),ht(e,o,s,r,T,1)]:ht(e,o,s,r,T,F)),E}))},e.bars=function(e){const l=q((e=e||Pe).size,[.6,he,1]),t=e.align||0,n=e.gap||0;let i=e.radius;i=null==i?[0,0]:"number"==typeof i?[i,0]:i;const o=me(i),s=1-l[0],r=q(l[1],he),u=q(l[2],1),a=q(e.disp,Pe),f=q(e.each,(()=>{})),{fill:c,stroke:h}=a;return(e,l,i,d)=>at(e,l,((p,m,g,x,w,_,b,v,k,M,S)=>{let E,T,z=p.pxRound,D=t,P=n*y,A=r*y,W=u*y;0==x.ori?[E,T]=o(e,l):[T,E]=o(e,l);const Y=x.dir*(0==x.ori?1:-1);let C,F,H,R=0==x.ori?vt:kt,G=0==x.ori?f:(e,l,t,n,i,o,s)=>{f(e,l,t,i,n,s,o)},I=q(e.bands,Ae).find((e=>e.series[0]==l)),O=p.fillTo(e,l,p.min,p.max,null!=I?I.dir:0),L=z(b(O,w,S,k)),N=M,j=z(p.width*y),U=!1,B=null,V=null,$=null,J=null;null==c||0!=j&&null==h||(U=!0,B=c.values(e,l,i,d),V=new Map,new Set(B).forEach((e=>{null!=e&&V.set(e,new Path2D)})),j>0&&($=h.values(e,l,i,d),J=new Map,new Set($).forEach((e=>{null!=e&&J.set(e,new Path2D)}))));let{x0:K,size:X}=a;if(null!=K&&null!=X){D=1,m=K.values(e,l,i,d),2==K.unit&&(m=m.map((l=>e.posToVal(v+l*M,x.key,!0))));let t=X.values(e,l,i,d);F=2==X.unit?t[0]*M:_(t[0],x,M,v)-_(0,x,M,v),N=Wt(m,g,_,x,M,v,N),H=N-F+P}else N=Wt(m,g,_,x,M,v,N),H=N*s+P,F=N-H;1>H&&(H=0),F/2>j||(j=0),5>H&&(z=ge);let Z=H>0;F=z(pe(N-H-(Z?j:0),W,A)),C=(0==D?F/2:D==Y?0:F)-D*Y*((0==D?P/2:0)+(Z?j/2:0));const Q={stroke:null,fill:null,clip:null,band:null,gaps:null,flags:0},ee=U?null:new Path2D;let le=null;if(null!=I)le=e.data[I.series[1]];else{let{y0:t,y1:n}=a;null!=t&&null!=n&&(g=n.values(e,l,i,d),le=t.values(e,l,i,d))}let ne=E*F,ie=T*F;for(let t=1==Y?i:d;t>=i&&d>=t;t+=Y){let n=g[t];if(null==n)continue;if(null!=le){let e=le[t]??0;if(n-e==0)continue;L=b(e,w,S,k)}let i=_(2!=x.distr||null!=a?m[t]:t,x,M,v),o=b(q(n,O),w,S,k),s=z(i-C),r=z(se(o,L)),u=z(oe(o,L)),f=r-u;if(null!=n){let i=0>n?ie:ne,o=0>n?ne:ie;U?(j>0&&null!=$[t]&&R(J.get($[t]),s,u+te(j/2),F,se(0,f-j),i,o),null!=B[t]&&R(V.get(B[t]),s,u+te(j/2),F,se(0,f-j),i,o)):R(ee,s,u+te(j/2),F,se(0,f-j),i,o),G(e,l,t,s-j/2,u,F+j,f)}}return j>0?Q.stroke=U?J:ee:U||(Q._fill=0==p.width?p._fill:p._stroke??p._fill,Q.width=0),Q.fill=U?V:ee,Q}))},e.spline=function(e){return function(e,l){const t=q(l?.alignGaps,0);return(l,n,i,o)=>at(l,n,((s,r,u,a,f,c,h,d,p,m,g)=>{let x,w,_,b=s.pxRound,v=e=>b(c(e,a,m,d)),k=e=>b(h(e,f,g,p));0==a.ori?(x=xt,_=_t,w=St):(x=wt,_=bt,w=Et);const y=a.dir*(0==a.ori?1:-1);i=L(u,i,o,1),o=L(u,i,o,-1);let M=v(r[1==y?i:o]),S=M,E=[],T=[];for(let e=1==y?i:o;e>=i&&o>=e;e+=y)if(null!=u[e]){let l=v(r[e]);E.push(S=l),T.push(k(u[e]))}const z={stroke:e(E,T,x,_,w,b),fill:null,clip:null,band:null,gaps:null,flags:1},D=z.stroke;let[P,A]=ft(l,n);if(null!=s.fill||0!=P){let e=z.fill=new Path2D(D),t=k(s.fillTo(l,n,s.min,s.max,P));_(e,S,t),_(e,M,t)}if(!s.spanGaps){let e=[];e.push(...pt(r,u,i,o,y,v,t)),z.gaps=e=s.gaps(l,n,i,o,e),z.clip=dt(e,a.ori,d,p,m,g)}return 0!=A&&(z.band=2==A?[ht(l,n,i,o,D,-1),ht(l,n,i,o,D,1)]:ht(l,n,i,o,D,A)),z}))}(Yt,e)}}return Kt}();
+
+      /* ↑↑↑ 内联结束 ↑↑↑ */
+      if (typeof uPlot !== 'function') throw new Error('uPlot 内联后未产出构造函数')
+      uplotLib = uPlot
+      return uplotLib
+    }
+
+    /** 统一入口：保持 Promise 形状（调用点不用改），但不再有网络加载。 */
     function loadUPlot() {
-      if (typeof window !== 'undefined' && typeof window.uPlot === 'function') return Promise.resolve(window.uPlot)
-      if (uplotPromise !== null) return uplotPromise
-      uplotPromise = Promise.resolve()
-        .then(() => require.async(UPLOT_CHUNK))
-        .then((mod) => {
-          const lib = mod !== null && typeof mod?.default === 'function' ? mod.default : (window.uPlot || mod)
-          if (typeof lib !== 'function') throw new Error('uPlot 模块未导出构造函数')
-          return lib
-        })
-        .catch((error) => {
-          uplotPromise = null
-          throw error
-        })
-      return uplotPromise
+      try {
+        return Promise.resolve(uplotInline())
+      } catch (error) {
+        return Promise.reject(error)
+      }
     }
 
     const AXIS_STROKE = '#8b949e'
@@ -847,11 +905,26 @@ window.__ModuleLoader__.load({
         [lines],
       )
       const pointCount = Array.isArray(dates) ? dates.length : 0
+
+      /* ⚠ 关键：effect 只按「数据签名」重建，不按数组身份。
+         父组件（ConsoleView）每秒轮询 /status 会整树重渲染 ⇒ 传入的 lines/dates 每次都是新数组；
+         若依赖它们，uPlot 会被每秒销毁重建（实测累积 72 个实例），十字光标刚出现就被清掉。 */
+      const sig = useMemo(
+        () => pointCount + '#' + usable.map((l) => (l.key ?? l.name) + ':' + l.values.length).join('|'),
+        [usable, pointCount],
+      )
+
+      /* 渲染期最新值放 ref：effect 里用 ref 读，hooks 里也读 ref，永远拿到当前数据 */
+      const viewRef = useRef({ usable, dates, pointCount })
+      viewRef.current = { usable, dates, pointCount }
+
       const data = useMemo(() => {
         const xs = new Array(pointCount)
         for (let i = 0; i < pointCount; i += 1) xs[i] = i
         return [xs, ...usable.map((l) => l.values.map((v) => (Number.isFinite(v) ? v : null)))]
       }, [usable, pointCount])
+      const dataRef = useRef(data)
+      dataRef.current = data
 
       useEffect(() => {
         const el = hostRef.current
@@ -863,9 +936,16 @@ window.__ModuleLoader__.load({
         return () => ro.disconnect()
       }, [])
 
+      /* 换数据（换 run / 加减线）时清掉残留读数 */
+      useEffect(() => {
+        setHover(null)
+        setRange(null)
+      }, [sig])
+
       useEffect(() => {
         let alive = true
-        if (width === 0 || usable.length === 0 || pointCount < 2) return undefined
+        const view = viewRef.current
+        if (width === 0 || view.usable.length === 0 || view.pointCount < 2) return undefined
         loadUPlot().then((uPlot) => {
           if (!alive || hostRef.current === null) return
           if (chartRef.current !== null) {
@@ -892,8 +972,7 @@ window.__ModuleLoader__.load({
                 font: '11px -apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif',
                 size: 26,
                 values: (_u, splits) => splits.map((i) => {
-                  const idx = Math.round(i)
-                  const label = dates[idx]
+                  const label = viewRef.current.dates[Math.round(i)]
                   return label === undefined ? '' : String(label).slice(0, 10)
                 }),
               },
@@ -908,7 +987,7 @@ window.__ModuleLoader__.load({
             ],
             series: [
               {},
-              ...usable.map((l) => ({
+              ...view.usable.map((l) => ({
                 label: l.name,
                 stroke: l.color,
                 width: l.dash === true ? 1.2 : 1.7,
@@ -920,20 +999,23 @@ window.__ModuleLoader__.load({
             hooks: {
               setCursor: [((u) => {
                 const idx = u.cursor.idx
+                const current = viewRef.current
                 if (idx === null || idx === undefined) {
                   setHover(null)
                   return
                 }
-                const row = { i: idx, date: dates[idx] === undefined ? '' : String(dates[idx]).slice(0, 10) }
-                row.values = usable.map((l) => l.values[idx])
+                const row = { i: idx, date: current.dates[idx] === undefined ? '' : String(current.dates[idx]).slice(0, 10) }
+                row.names = current.usable.map((l) => l.name)
+                row.values = current.usable.map((l) => l.values[idx])
                 setHover(row)
               })],
               setScale: [((u) => {
                 const x = u.scales.x
+                const count = viewRef.current.pointCount
                 if (x === undefined || !Number.isFinite(x.min) || !Number.isFinite(x.max)) return
                 const from = Math.max(0, Math.round(x.min))
-                const to = Math.min(pointCount - 1, Math.round(x.max))
-                if (to - from < 1 || (from === 0 && to === pointCount - 1)) {
+                const to = Math.min(count - 1, Math.round(x.max))
+                if (to - from < 1 || (from === 0 && to === count - 1)) {
                   setRange(null)
                   return
                 }
@@ -941,8 +1023,14 @@ window.__ModuleLoader__.load({
               })],
             },
           }
-          const chart = new uPlot(opts, data, hostRef.current)
+          const chart = new uPlot(opts, dataRef.current, hostRef.current)
           chartRef.current = chart
+          /* 调试用：最近一个实例（只读，便于在 GUI 里核对 cursor.idx / scales） */
+          try {
+            window.__adcLastChart = chart
+          } catch {
+            /* 某些沙箱禁写 window，忽略 */
+          }
           setFailed(null)
           /* 滚轮缩放（以光标位置为锚点）＋ 双击复位 */
           const over = chart.over
@@ -951,16 +1039,17 @@ window.__ModuleLoader__.load({
               event.preventDefault()
               const x = chart.scales.x
               if (x === undefined) return
+              const count = viewRef.current.pointCount
               const span = x.max - x.min
               const box = over.getBoundingClientRect()
               const ratio = box.width > 0 ? Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)) : 0.5
               const center = x.min + span * ratio
               const factor = event.deltaY > 0 ? 1.18 : 1 / 1.18
               const nextMin = Math.max(0, center - (center - x.min) * factor)
-              const nextMax = Math.min(pointCount - 1, center + (x.max - center) * factor)
+              const nextMax = Math.min(count - 1, center + (x.max - center) * factor)
               if (nextMax - nextMin > 3) chart.setScale('x', { min: nextMin, max: nextMax })
             }, { passive: false })
-            over.addEventListener('dblclick', () => chart.setScale('x', { min: 0, max: pointCount - 1 }))
+            over.addEventListener('dblclick', () => chart.setScale('x', { min: 0, max: viewRef.current.pointCount - 1 }))
           }
         }).catch((error) => {
           if (alive) setFailed(String(error && error.message !== undefined ? error.message : error))
@@ -972,7 +1061,7 @@ window.__ModuleLoader__.load({
             chartRef.current = null
           }
         }
-      }, [width, height, data, usable, dates, pointCount, percent])
+      }, [sig, width, height, percent])
 
       if (usable.length === 0) {
         return h('div', { className: 'adc-empty' }, emptyHint ?? '—')
@@ -995,13 +1084,13 @@ window.__ModuleLoader__.load({
 
       const readout = hover === null
         ? '移动光标看具体日期与各线数值 · 滚轮缩放 · 拖拽框选一段'
-        : hover.date + '　' + usable.map((l) => {
-          const v = hover.values[usable.indexOf(l)]
-          return l.name + ' ' + (Number.isFinite(v) ? v.toFixed(4) : '—')
+        : hover.date + '　' + (hover.names === undefined ? usable.map((l) => l.name) : hover.names).map((name, i) => {
+          const v = hover.values[i]
+          return name + ' ' + (Number.isFinite(v) ? v.toFixed(4) : '—')
         }).join('　') + (() => {
           const base = hover.values[0]
-          const cur = hover.values[usable.length - 1]
-          if (usable.length < 2 || !Number.isFinite(base) || !Number.isFinite(cur) || base === 0) return ''
+          const cur = hover.values[hover.values.length - 1]
+          if (hover.values.length < 2 || !Number.isFinite(base) || !Number.isFinite(cur) || base === 0) return ''
           const excess = cur / base - 1
           return '　超额 ' + (excess >= 0 ? '+' : '') + (excess * 100).toFixed(2) + '%'
         })()
@@ -1304,20 +1393,44 @@ window.__ModuleLoader__.load({
     }
 
     /** 左栏一行：家族（可折叠，显示成员数 + run 合计）或策略。 */
-    function TreeRow({ item, onToggle, onSelect, t }) {
+    function TreeRow({ item, onToggle, onPin, onSelect, t }) {
       if (item.kind === 'family') {
-        return h('button', {
-          type: 'button',
+        /* 家族行用 div + role=button：里面要塞「置顶」按钮，button 里不能再套 button */
+        return h('div', {
           className: 'adc-vrow',
           'data-kind': 'family',
           'data-family': item.label,
+          'data-pinned': item.pinned === true ? 'true' : 'false',
+          role: 'button',
+          tabIndex: 0,
+          title: item.label + ' · ' + item.count + ' 个策略 · ' + item.runs + ' runs'
+            + (item.lastActive === '' || item.lastActive === undefined ? '' : ' · 最近 ' + fmtWhen(item.lastActive)),
           onClick: () => onToggle(item.groupKey === undefined ? item.label : item.groupKey),
-          title: item.label + ' · ' + item.count + ' 个策略 · ' + item.runs + ' runs',
+          onKeyDown: (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              onToggle(item.groupKey === undefined ? item.label : item.groupKey)
+            }
+          },
         }, [
           h('span', { key: 'c', className: 'adc-chev' }, item.expanded ? '▾' : '▸'),
           h('span', { key: 'n', className: 'adc-vname' }, item.label),
           h('span', { key: 'k', className: 'adc-famcount' }, String(item.count)),
           h('span', { key: 'r', className: 'adc-vmeta' }, item.runs + ' run'),
+          h('button', {
+            key: 'pin',
+            type: 'button',
+            className: 'adc-pin',
+            'data-pin': item.groupKey,
+            'aria-pressed': item.pinned === true ? 'true' : 'false',
+            title: item.pinned === true ? '取消置顶' : '置顶这个家族（记在本地，刷新后还在）',
+            onClick: (event) => {
+              event.stopPropagation()
+              if (typeof onPin === 'function') onPin(item.groupKey)
+            },
+          }, item.pinned === true ? '📌' : '☆'),
+          h('span', { key: 't', className: 'adc-vmeta adc-vdate' },
+            item.lastActive === '' || item.lastActive === undefined ? '—' : fmtWhen(item.lastActive).slice(0, 10)),
         ])
       }
       const row = item.row
@@ -1342,10 +1455,17 @@ window.__ModuleLoader__.load({
     }
 
     /** 右栏 Run 表：可排序表头 + 区间/模式筛选；行点击切详情，右侧按钮加入对比。 */
+    /**
+     * 右栏 Run 列表（老板 2026-12-03 口径）：
+     * 默认**只显示两列（时间 + 收益）**，不再横向拖动；鼠标悬停弹浮窗给全部字段
+     * （年化 / 夏普 / 回撤 / 成交 / 胜率 / 区间 / mode / sha8 / best·latest）。
+     * 浮窗用 position:fixed 跟随鼠标，不受容器 overflow 裁切。
+     */
     function RunTable({ runs, currentRun, onPick, onCompare, compare, t }) {
       const [sortKey, setSortKey] = useState('when')
       const [sortDesc, setSortDesc] = useState(true)
       const [filter, setFilter] = useState('')
+      const [hover, setHover] = useState(null)
       const sorted = useMemo(() => {
         const list = Array.isArray(runs) ? runs.slice() : []
         const key = sortKey
@@ -1364,8 +1484,20 @@ window.__ModuleLoader__.load({
         return q === '' ? list : list.filter((r) => String(r.run ?? '').toLowerCase().includes(q)
           || String(r.when ?? '').toLowerCase().includes(q))
       }, [runs, sortKey, sortDesc, filter])
-      const head = (key, label) => h('th', {
+      const bestRun = useMemo(() => {
+        const list = Array.isArray(runs) ? runs : []
+        let best = null
+        for (const row of list) {
+          const value = Number(row.total_return)
+          if (!Number.isFinite(value)) continue
+          if (best === null || value > best.value) best = { run: row.run, value }
+        }
+        return best
+      }, [runs])
+      const latestRun = (Array.isArray(runs) ? runs : [])[0]?.run
+      const head = (key, label, cls) => h('th', {
         key,
+        className: cls ?? '',
         'data-sorted': sortKey === key ? 'true' : 'false',
         onClick: () => {
           if (sortKey === key) setSortDesc((v) => !v)
@@ -1375,6 +1507,37 @@ window.__ModuleLoader__.load({
           }
         },
       }, label + (sortKey === key ? (sortDesc ? ' ↓' : ' ↑') : ''))
+      const showHover = (run, event) => {
+        const box = event.currentTarget.getBoundingClientRect()
+        setHover({ run, x: box.left, y: box.bottom + 6 })
+      }
+      const card = hover === null ? null : h('div', {
+        className: 'adc-hovercard',
+        style: {
+          position: 'fixed',
+          left: Math.min(Math.max(8, hover.x), Math.max(8, (window.innerWidth ?? 1200) - 300)) + 'px',
+          top: Math.min(hover.y, Math.max(8, (window.innerHeight ?? 800) - 240)) + 'px',
+          zIndex: 60,
+        },
+        'data-role': 'run-hover',
+      }, [
+        h('div', { className: 'adc-hoverrun', key: 'r' }, hover.run.run),
+        h('div', { className: 'adc-kv', key: 'kv' }, [
+          h('span', { key: 'a' }, '时间'), h('b', { key: 'av' }, fmtWhen(hover.run.when)),
+          h('span', { key: 'b' }, '总收益'), h('b', { key: 'bv', className: signClass(hover.run.total_return) }, fmtPct(hover.run.total_return)),
+          h('span', { key: 'c' }, '年化'), h('b', { key: 'cv' }, fmtPct(hover.run.annualized)),
+          h('span', { key: 'd' }, '夏普'), h('b', { key: 'dv' }, fmtNum(hover.run.sharpe, 2)),
+          h('span', { key: 'e' }, '最大回撤'), h('b', { key: 'ev', className: 'adc-num' }, fmtDrawdown(hover.run.max_drawdown)),
+          h('span', { key: 'f' }, '成交'), h('b', { key: 'fv' }, fmtInt(hover.run.trades)),
+          h('span', { key: 'g' }, '胜率'), h('b', { key: 'gv' }, fmtPctPlain(hover.run.win_rate)),
+          h('span', { key: 'h' }, '区间'), h('b', { key: 'hv' }, (hover.run.start ?? '—') + '~' + (hover.run.end ?? '—')),
+          h('span', { key: 'i' }, '模式'), h('b', { key: 'iv' }, hover.run.mode ?? '—'),
+          h('span', { key: 'j' }, 'sha8'), h('b', { key: 'jv' }, hover.run.strategy_sha256 === undefined ? '—' : String(hover.run.strategy_sha256).slice(0, 8)),
+          h('span', { key: 'k' }, '标记'), h('b', { key: 'kv' },
+            [hover.run.run === latestRun ? '最新' : '', bestRun !== null && bestRun.run === hover.run.run ? '最佳' : '']
+              .filter((row) => row !== '').join(' · ') || '—'),
+        ]),
+      ])
       return h('div', null, [
         h('div', { className: 'adc-runfilter', key: 'f' }, h('input', {
           key: 'q',
@@ -1384,13 +1547,10 @@ window.__ModuleLoader__.load({
           onChange: (event) => setFilter(event.target.value),
           'data-role': 'run-filter',
         })),
-        h('div', { key: 'w', className: 'adc-tablewrap' }, h('table', { className: 'adc-runtable' }, [
+        h('div', { key: 'w' }, h('table', { className: 'adc-runtable adc-runtable-2' }, [
           h('thead', { key: 'h' }, h('tr', { key: 'r' }, [
             head('when', '时间'),
             head('total_return', '收益'),
-            head('sharpe', '夏普'),
-            head('max_drawdown', '回撤'),
-            head('trades', '成交'),
             h('th', { key: 'x', title: '加入对比（选两个）' }, '对比'),
           ])),
           h('tbody', { key: 'b' }, sorted.map((run) => {
@@ -1401,13 +1561,13 @@ window.__ModuleLoader__.load({
               'data-run': run.run,
               'data-selected': currentRun === run.run ? 'true' : 'false',
               onClick: () => onPick(run),
+              onMouseEnter: (event) => showHover(run, event),
+              onMouseMove: (event) => showHover(run, event),
+              onMouseLeave: () => setHover(null),
             }, [
               h('td', { key: 'w' }, fmtWhen(run.when)),
               h('td', { key: 'r', className: bad ? 'adc-neg' : signClass(run.total_return) },
                 bad ? t('metricsBad') : fmtPct(run.total_return)),
-              h('td', { key: 's' }, bad ? '—' : fmtNum(run.sharpe, 2)),
-              h('td', { key: 'd', className: 'adc-num' }, bad ? '—' : fmtDrawdown(run.max_drawdown)),
-              h('td', { key: 't' }, bad ? '—' : fmtInt(run.trades)),
               h('td', { key: 'c' }, h('button', {
                 type: 'button',
                 className: 'adc-btn',
@@ -1421,6 +1581,7 @@ window.__ModuleLoader__.load({
             ])
           })),
         ])),
+        card,
       ])
     }
 
@@ -1581,6 +1742,9 @@ window.__ModuleLoader__.load({
     function RunDetail({ detail, t, strategies }) {
       const [extraLines, setExtraLines] = useState([])
       const [hiddenLines, setHiddenLines] = useState([])
+      /* 删除是「真移除」，与隐藏分开；最近一次删除可撤回（按钮 / Ctrl+Z） */
+      const [deletedKeys, setDeletedKeys] = useState([])
+      const [lastDeleted, setLastDeleted] = useState(null)
       const [addError, setAddError] = useState(null)
       const [addBusy, setAddBusy] = useState(null)
       const [pickStrategy, setPickStrategy] = useState('')
@@ -1594,15 +1758,50 @@ window.__ModuleLoader__.load({
       const stats = detail?.stats
       const run = detail?.run ?? {}
       const bad = detail !== null && detail.metricsState !== 'ok'
+      /* 可叠加的标的序列（BTC/ETH/SOL…）：清单来自 /api/benchmarks，内容走 /api/raw 只读 */
+      const [instruments, setInstruments] = useState([])
+      const [addNote, setAddNote] = useState(null)
+
+      useEffect(() => {
+        let alive = true
+        apiGet('/benchmarks')
+          .then((data) => {
+            if (!alive) return
+            const items = Array.isArray(data?.items) ? data.items.filter((row) => row.usable === true) : []
+            setInstruments(items)
+          })
+          .catch(() => {
+            if (alive) setInstruments([])
+          })
+        return () => {
+          alive = false
+        }
+      }, [])
 
       /* 换 run 时清空叠加线与成交级指标（避免把上一个 run 的线留在图上） */
       useEffect(() => {
         setExtraLines([])
         setHiddenLines([])
+        setDeletedKeys([])
+        setLastDeleted(null)
         setAddError(null)
         setTradeStats(null)
         setTradeError(null)
       }, [detailDir])
+
+      /* Ctrl+Z 撤回最近一次删除 */
+      useEffect(() => {
+        if (lastDeleted === null) return undefined
+        const onKeyDown = (event) => {
+          if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === 'z') {
+            event.preventDefault()
+            setDeletedKeys((prev) => prev.filter((key) => key !== lastDeleted.line.key))
+            setLastDeleted(null)
+          }
+        }
+        window.addEventListener('keydown', onKeyDown)
+        return () => window.removeEventListener('keydown', onKeyDown)
+      }, [lastDeleted])
 
       /* 成交级明细：trades.json 走 /api/raw（同源只读；读不到就如实报，不假装有数） */
       useEffect(() => {
@@ -1711,14 +1910,54 @@ window.__ModuleLoader__.load({
         setExtraLines((prev) => (prev.some((line) => line.key === hit.key) ? prev : [...prev, { ...hit }]))
       }, [benchLines])
 
+      /**
+       * 叠加**任意标的**的同时段序列（BTC / ETH / …）：
+       * 读 CSV → 按本 run 的日期轴前值填充 → 归一到 1；取不到就报缺，不造假线。
+       * 同时在 addNote 里给出「对齐后首个/最后一个日期与原始值」，便于核对时间轴。
+       */
+      const addInstrument = useCallback(async (label) => {
+        const item = instruments.find((row) => row.label === label)
+        if (item === undefined) return
+        setAddBusy(label)
+        setAddError(null)
+        setAddNote(null)
+        try {
+          const res = await fetch('/adata-console/api/raw?path=' + encodeURIComponent(item.path), { credentials: 'same-origin' })
+          if (!res.ok) throw new Error('读取序列失败 HTTP ' + res.status)
+          const points = parseSeriesCsv(await res.text())
+          if (points.length < 2) throw new Error('这个文件没有可用序列（缺 ts/close 列）')
+          const key = 'inst:' + item.label
+          const first = points[0]
+          const inRange = points.filter(([date]) => dates.length === 0 || (date >= dates[0] && date <= dates[dates.length - 1]))
+          const lastIn = inRange.length > 0 ? inRange[inRange.length - 1] : first
+          setExtraLines((prev) => (prev.some((line) => line.key === key) ? prev : [...prev, {
+            key,
+            name: item.label,
+            color: COLORS[(prev.length + 2) % COLORS.length],
+            source: 'instrument',
+            values: alignEquity(points),
+          }]))
+          setAddNote(item.label + '：序列 ' + first[0] + ' ~ ' + points[points.length - 1][0] + '（' + points.length + ' 根）'
+            + '；与本 run 区间重叠 ' + inRange.length + ' 根，末值 ' + lastIn[0] + ' = ' + lastIn[1])
+        } catch (error) {
+          setAddError(String(error && error.message !== undefined ? error.message : error))
+        } finally {
+          setAddBusy(null)
+        }
+      }, [instruments, dates, alignEquity])
+
       if (detail === null) return h('div', { className: 'adc-empty' }, t('loading'))
       if (detail.ready === false) return h('div', { className: 'adc-empty' }, t('building') + '…')
 
-      /* 可用的线 = 策略 + 全部基准 + 手加的线；可见性：策略+第 1 条基准默认开，其余按需 */
+      /* 可用的线 = 策略 + 全部基准 + 手加的线（**已删除的不再进 allLines**）；
+         可见性：策略 + 第 1 条基准默认开，其余按需 */
       const allLines = []
       if (strategyLine !== null) allLines.push(strategyLine)
-      for (const line of benchLines) allLines.push(line)
+      for (const line of benchLines) {
+        if (!deletedKeys.includes(line.key)) allLines.push(line)
+      }
       for (const line of extraLines) {
+        if (deletedKeys.includes(line.key)) continue
         if (!allLines.some((row) => row.key === line.key)) allLines.push(line)
       }
       const defaultVisible = (line) => {
@@ -1738,6 +1977,18 @@ window.__ModuleLoader__.load({
         if (defaultVisible(allLines.find((line) => line.key === key) ?? { source: 'other' })
           && (allLines.filter((line) => defaultVisible(line)).length <= 1)) return
         setHiddenLines([...hiddenLines, key])
+      }
+      /* 删除（真移除）：策略主线不让删，其余可删；记下最后一个供撤回 */
+      const deleteLine = (line) => {
+        if (line.source === 'strategy') return
+        setLastDeleted({ line })
+        setDeletedKeys((prev) => (prev.includes(line.key) ? prev : [...prev, line.key]))
+        setHiddenLines((prev) => prev.filter((row) => row !== line.key))
+      }
+      const undoDelete = () => {
+        if (lastDeleted === null) return
+        setDeletedKeys((prev) => prev.filter((key) => key !== lastDeleted.line.key))
+        setLastDeleted(null)
       }
 
       const peak = Array.isArray(equity?.points) && equity.points.length > 0
@@ -1771,47 +2022,95 @@ window.__ModuleLoader__.load({
         ['配对笔数', tradeStats === null ? '—' : fmtInt(tradeStats.paired)],
       ]
 
-      const benchNames = benchLines.map((line) => line.name)
-      const hasBtc = benchNames.some((name) => /btc/i.test(name))
-      const btcNote = benchNames.length === 0
-        ? '这个 run 没有 benchmark_curve.csv ⇒ 只有策略一条线'
-        : (hasBtc ? '' : '此 run 的基准只有 ' + benchNames.join(' / ') + '，没有 BTC 序列 ⇒ BTC 同时段无法叠加（不造线）')
+      const instNames = instruments.map((row) => row.label)
+      const hasBtcInst = instNames.some((name) => /btc/i.test(name))
+      const btcNote = instruments.length === 0
+        ? '缺 BTC/ETH 序列：报告\\仪表台\\基准\\ 下没有可用 CSV（生成命令见 README）'
+        : (hasBtcInst ? '' : '标的序列里没有 BTC（现有 ' + instNames.join(' / ') + '）')
 
-      const legend = h('div', { className: 'adc-legend', key: 'legend' }, allLines.map((line) => {
-        const off = hiddenLines.includes(line.key) || !defaultVisible(line)
-        return h('button', {
-          key: line.key,
-          type: 'button',
-          className: 'adc-linemat',
-          'data-off': off ? 'true' : 'false',
-          'data-line': line.key,
-          title: off ? '点一下显示这条线' : '点一下隐藏这条线',
-          onClick: () => (off && !defaultVisible(line) ? setExtraLines((prev) => [...prev, { ...line }]) : toggleLine(line.key)),
-        }, [
-          h('span', { key: 's', className: 'adc-swatch', style: { background: line.color } }),
-          h('span', { key: 'n' }, line.name),
-          h('span', { key: 'x', style: { opacity: 0.7 } }, off ? '＋' : '✓'),
-        ])
-      }))
+      /* 图例：眼睛 = 隐藏/显示（线还在）；× = 真删除（可撤回）。策略主线只可隐藏、不可删。 */
+      const legend = h('div', { className: 'adc-legend', key: 'legend' }, [
+        ...allLines.map((line) => {
+          const off = hiddenLines.includes(line.key) || !defaultVisible(line)
+          return h('span', {
+            key: line.key,
+            className: 'adc-linemat',
+            'data-off': off ? 'true' : 'false',
+            'data-line': line.key,
+          }, [
+            h('span', { key: 's', className: 'adc-swatch', style: { background: line.color } }),
+            h('button', {
+              key: 'eye',
+              type: 'button',
+              className: 'adc-eyebtn',
+              'data-toggle-line': line.key,
+              title: off ? '显示这条线（不删除）' : '隐藏这条线（数据还在）',
+              onClick: () => {
+                if (off && !defaultVisible(line)) {
+                  setExtraLines((prev) => (prev.some((row) => row.key === line.key) ? prev : [...prev, { ...line }]))
+                  return
+                }
+                toggleLine(line.key)
+              },
+            }, off ? '🚫' : '👁'),
+            h('span', { key: 'n' }, line.name),
+            line.source === 'strategy'
+              ? null
+              : h('button', {
+                key: 'del',
+                type: 'button',
+                className: 'adc-delbtn',
+                'data-delete-line': line.key,
+                title: '删除这条线（鼠标/⌘/Ctrl+Z 可撤回）',
+                onClick: () => deleteLine(line),
+              }, '×'),
+          ])
+        }),
+        lastDeleted === null
+          ? null
+          : h('span', { key: 'undo', className: 'adc-undo', 'data-role': 'undo-delete' }, [
+            '已删除 ' + lastDeleted.line.name + '　',
+            h('button', {
+              key: 'b',
+              type: 'button',
+              className: 'adc-btn',
+              onClick: undoDelete,
+            }, '撤回删除（Ctrl+Z）'),
+          ]),
+      ])
 
       const addBar = h('div', { className: 'adc-addline', key: 'addbar' }, [
         h('span', { key: 'l', className: 'adc-inline-note' }, '加线：'),
         h('select', {
+          key: 'i',
+          className: 'adc-input',
+          style: { width: '160px' },
+          value: '',
+          'data-role': 'add-instrument',
+          onChange: (event) => {
+            if (event.target.value !== '') void addInstrument(event.target.value)
+          },
+        }, [
+          h('option', { key: '', value: '' }, instruments.length === 0 ? '缺标的序列' : '＋ 标的（BTC…）'),
+          ...instruments.map((row) => h('option', { key: row.label, value: row.label },
+            row.label + '（' + (row.first ?? '?') + '~' + (row.last ?? '?') + '）')),
+        ]),
+        h('select', {
           key: 'b',
           className: 'adc-input',
-          style: { width: '170px' },
+          style: { width: '150px' },
           value: '',
           onChange: (event) => {
             if (event.target.value !== '') addBenchmark(event.target.value)
           },
         }, [
-          h('option', { key: '', value: '' }, '＋ 基准线…'),
+          h('option', { key: '', value: '' }, benchLines.length === 0 ? '本 run 无基准' : '＋ 本 run 基准…'),
           ...benchLines.map((line) => h('option', { key: line.key, value: line.key }, line.name)),
         ]),
         h('select', {
           key: 's',
           className: 'adc-input',
-          style: { width: '210px' },
+          style: { width: '200px' },
           value: pickStrategy,
           onChange: (event) => setPickStrategy(event.target.value),
         }, [
@@ -1829,6 +2128,7 @@ window.__ModuleLoader__.load({
           onClick: () => { void addStrategyRun(pickStrategy) },
         }, addBusy === null ? '加该策略最新 run' : '加载 ' + addBusy + '…'),
         btcNote === '' ? null : h('span', { key: 'btc', className: 'adc-inline-note' }, btcNote),
+        addNote === null ? null : h('span', { key: 'note', className: 'adc-inline-note', 'data-role': 'add-note' }, addNote),
         addError === null ? null : h('span', { key: 'err', className: 'adc-neg' }, '加线失败：' + addError),
       ])
 
@@ -3688,8 +3988,18 @@ function LiveMonitorSection({ t }) {
       const [compareData, setCompareData] = useState(null)
       const [compareError, setCompareError] = useState(null)
       const [tick, setTick] = useState(0)
-      /* 家族树：折叠状态 + 精确分类覆盖表（Javes 产出 group_overrides.json ⇒ /api/groups） */
-      const [collapsedFamilies, setCollapsedFamilies] = useState(() => new Set())
+      /* 家族树：展开集合（**默认空 = 全部收起**，老板 12-03 口径）+ 置顶（localStorage）
+         + 精确分类覆盖表（Javes 产出 group_overrides.json ⇒ /api/groups） */
+      const [expandedFamilies, setExpandedFamilies] = useState(() => new Set())
+      const [pinnedFamilies, setPinnedFamilies] = useState(() => {
+        try {
+          const raw = window.localStorage.getItem('adata-console:family-pins')
+          const parsed = raw === null ? [] : JSON.parse(raw)
+          return Array.isArray(parsed) ? parsed.filter((row) => typeof row === 'string') : []
+        } catch {
+          return []
+        }
+      })
       const [overrides, setOverrides] = useState(null)
       const [groupSource, setGroupSource] = useState(null)
       /* 右栏 Run 表选中的 run（null = 该版本的最新 run） */
@@ -3921,34 +4231,61 @@ function LiveMonitorSection({ t }) {
         for (const [key, members] of groups) {
           const single = key.startsWith('\u0000single\u0000')
           let runs = 0
-          for (const name of members) runs += Number(rowByName.get(name)?.runs ?? 0)
-          out.push({ key, label: single ? members[0] : key, members, runs, single })
+          let lastActive = ''
+          for (const name of members) {
+            const row = rowByName.get(name)
+            runs += Number(row?.runs ?? 0)
+            const when = String(row?.latest?.when ?? '')
+            if (when > lastActive) lastActive = when
+          }
+          out.push({ key, label: single ? members[0] : key, members, runs, single, lastActive })
         }
+        /* 排序（老板 12-03）：置顶家族最前，其余按**家族最新活跃时间**倒序（不是 run 数） */
         out.sort((a, b) => {
+          const pinA = pinnedFamilies.indexOf(a.key)
+          const pinB = pinnedFamilies.indexOf(b.key)
+          const hasA = pinA >= 0
+          const hasB = pinB >= 0
+          if (hasA !== hasB) return hasA ? -1 : 1
+          if (hasA && hasB) return pinA - pinB
+          if (a.lastActive !== b.lastActive) return a.lastActive < b.lastActive ? 1 : -1
           if (a.single !== b.single) return a.single ? 1 : -1
-          return b.members.length - a.members.length || a.label.localeCompare(b.label)
+          return a.label.localeCompare(b.label)
         })
         return out
-      }, [strategyRows, overrides, rowByName])
+      }, [strategyRows, overrides, rowByName, pinnedFamilies])
 
       /* 选中策略所在家族自动展开，别让选中项藏在折叠里 */
       useEffect(() => {
         if (selected === null || familyGroups.length === 0) return
         const hit = familyGroups.find((group) => !group.single && group.members.includes(selected))
         if (hit === undefined) return
-        setCollapsedFamilies((prev) => {
-          if (!prev.has(hit.key)) return prev
+        setExpandedFamilies((prev) => {
+          if (prev.has(hit.key)) return prev
           const next = new Set(prev)
-          next.delete(hit.key)
+          next.add(hit.key)
           return next
         })
       }, [selected, familyGroups])
 
       const toggleFamily = useCallback((groupKey) => {
-        setCollapsedFamilies((prev) => {
+        setExpandedFamilies((prev) => {
           const next = new Set(prev)
           if (next.has(groupKey)) next.delete(groupKey)
           else next.add(groupKey)
+          return next
+        })
+      }, [])
+
+      /** 置顶/取消置顶（写 localStorage，刷新后还在）。 */
+      const togglePinFamily = useCallback((groupKey) => {
+        setPinnedFamilies((prev) => {
+          const next = prev.includes(groupKey) ? prev.filter((row) => row !== groupKey) : [...prev, groupKey]
+          try {
+            window.localStorage.setItem('adata-console:family-pins', JSON.stringify(next))
+          } catch {
+            /* 隐私模式下写不了 localStorage 就算了，不影响本次会话 */
+          }
           return next
         })
       }, [])
@@ -3962,7 +4299,8 @@ function LiveMonitorSection({ t }) {
             if (row !== undefined) out.push({ key: 's:' + group.key, kind: 'strategy', row, selected })
             continue
           }
-          const expanded = searching || !collapsedFamilies.has(group.key)
+          /* 默认全部收起（老板 12-03）；搜索时自动展开命中家族 */
+          const expanded = searching || expandedFamilies.has(group.key)
           out.push({
             key: 'f:' + group.key,
             kind: 'family',
@@ -3970,6 +4308,8 @@ function LiveMonitorSection({ t }) {
             label: group.label,
             count: group.members.length,
             runs: group.runs,
+            lastActive: group.lastActive,
+            pinned: pinnedFamilies.includes(group.key),
             expanded,
           })
           if (!expanded) continue
@@ -3979,7 +4319,7 @@ function LiveMonitorSection({ t }) {
           }
         }
         return out
-      }, [familyGroups, collapsedFamilies, rowByName, selected, query])
+      }, [familyGroups, expandedFamilies, pinnedFamilies, rowByName, selected, query])
 
       const familyCount = familyGroups.filter((group) => !group.single).length
 
@@ -4034,6 +4374,7 @@ function LiveMonitorSection({ t }) {
                 key: item.key,
                 item,
                 onToggle: toggleFamily,
+                onPin: togglePinFamily,
                 onSelect: setSelected,
                 t,
               }),

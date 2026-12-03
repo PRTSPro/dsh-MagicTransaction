@@ -62,9 +62,8 @@
     document.getElementById('root').append(el)
   }
 
-  /* 插件包内 chunk：id → 静态 URL（与 DSH 侧 require.async 的 id 一致） */
+  /* 第三方模块：id → 静态 URL（K 线看板的包内 chunk） */
   function moduleUrl(id) {
-    if (id === './client.vendor-uplot.js') return '/ui-chunks/client.vendor-uplot.js'
     if (id === '@local/dsh-chart-board-ui') return '/chartboard-static/client.js'
     if (id === './client.vendor-klinecharts.js') return '/chartboard-static/client.vendor-klinecharts.js'
     if (id === './client.indicators.js') return '/chartboard-static/client.indicators.js'

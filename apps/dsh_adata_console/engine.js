@@ -461,6 +461,7 @@ function readRunRecord(strategy, runName, meta, dir, sig) {
     max_drawdown: null,
     sharpe: null,
     trades: null,
+    win_rate: null,
     converged: null,
     inputs_dirty: null,
     obs: null,
@@ -505,6 +506,7 @@ function readRunRecord(strategy, runName, meta, dir, sig) {
     rec.sharpe = numOrNull(perf.sharpe)
     rec.obs = numOrNull(perf.obs)
     rec.trades = numOrNull(stats.trades)
+    rec.win_rate = numOrNull(stats.win_rate)
     rec.converged = manage === null ? null : (manage.converged === true)
     rec.inputs_dirty = m.inputs_dirty === undefined ? null : m.inputs_dirty
     if (rec.total_return === null && rec.sharpe === null && rec.max_drawdown === null) {
@@ -752,6 +754,7 @@ export async function start(ctx, config = {}) {
     max_drawdown: run.max_drawdown,
     sharpe: run.sharpe,
     trades: run.trades,
+    win_rate: run.win_rate,
     obs: run.obs,
     converged: run.converged,
     inputs_dirty: run.inputs_dirty,
@@ -2482,6 +2485,53 @@ export async function start(ctx, config = {}) {
           overrides: {},
           source: 'auto（没有覆盖表，用自动聚类）',
         })
+      }
+
+      /* ---- 可叠加的「标的序列」（老板 2026-12-03：BTC/ETH 等同时段）----
+         数据源 = 预生成好的日线 CSV（报告\仪表台\基准\*.csv），一次生成、运行期零依赖：
+           报告\仪表台\基准\BTCUSDT_1d.csv
+           生成：md_tools crypto query --symbol BTCUSDT --freq 1d --start 2022-01-01 --end 2026-12-31
+                 --out 报告\仪表台\基准\BTCUSDT_1d.csv
+         前端按权益曲线日期轴前值填充 + 归一到 1；本路由只给**目录清单**（不读全量、不换算）。 */
+      if (action === 'benchmarks') {
+        const dir = path.join(path.dirname(canvasRoot), '基准')
+        const out = { schema: 1, ok: true, dir, exists: existsSync(dir), items: [] }
+        if (out.exists) {
+          let names = []
+          try {
+            names = readdirSync(dir).filter((name) => name.toLowerCase().endsWith('.csv'))
+          } catch (error) {
+            out.error = '目录读不了: ' + String(error)
+            names = []
+          }
+          names.sort()
+          for (const name of names) {
+            const full = path.join(dir, name)
+            try {
+              const stat = statSync(full)
+              const text = readFileSync(full, 'utf8')
+              const rows = text.split(/\r?\n/).filter((row) => row.trim() !== '')
+              const header = (rows[0] ?? '').split(',').map((cell) => cell.trim().toLowerCase())
+              const iTs = header.findIndex((cell) => cell === 'ts' || cell === 'date' || cell === 'time')
+              const iClose = header.findIndex((cell) => cell === 'close' || cell === 'value' || cell === 'price' || cell === 'equity')
+              const firstRow = (rows[1] ?? '').split(',')
+              const lastRow = (rows[rows.length - 1] ?? '').split(',')
+              out.items.push({
+                name,
+                label: name.replace(/\.csv$/i, ''),
+                path: full,
+                bytes: stat.size,
+                rows: Math.max(0, rows.length - 1),
+                usable: iTs >= 0 && iClose >= 0,
+                first: iTs >= 0 ? String(firstRow[iTs] ?? '').slice(0, 10) : null,
+                last: iTs >= 0 ? String(lastRow[iTs] ?? '').slice(0, 10) : null,
+              })
+            } catch (error) {
+              out.items.push({ name, label: name, path: full, usable: false, error: String(error) })
+            }
+          }
+        }
+        return sendJson(res, 200, out)
       }
 
       /* ---- P1-2：数据健康（GET 纯读缓存，POST 才采集）---- */
