@@ -75,7 +75,7 @@ def main() -> int:
     print("=== ⑰ 静态：调用方必须把 bars 的最后一根当 as_of 传进来（漏传 ⇒ 这条红）===")
     src = Path(M.__file__).read_text(encoding="utf-8")
     _check("⑰j `targets_from_decisions(dec_pq, as_of_ms=` 出现在调用点",
-           "targets_from_decisions(dec_pq, as_of_ms=_asof_ms)" in src,
+           "targets_from_decisions(dec_pq, as_of_ms=_asof_ms" in src,
            "调用点没传 as_of")
     _check("⑰k as_of 取自 bars 的 time 列最大值",
            '.Timestamp(bars_df["time"].max())' in src, "没从 bars 取 as_of")

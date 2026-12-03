@@ -1177,7 +1177,8 @@ def _size_basis(con, dec_pq: str) -> dict:
 
 def targets_from_decisions(dec_pq: str, *,
                            max_age_s: float | None = None,
-                           as_of_ms: int | None = None) -> dict:
+                           as_of_ms: int | None = None,
+                           stale_policy: str | None = None) -> dict:
     """**决策 parquet（策略输出）→ 目标权重**（纯读盘；不跑策略、不联网 ⇒ 可离线测）。
 
     DEF-20261102-10 的修复面就在这里（2026-11-04）：
@@ -1281,24 +1282,59 @@ def targets_from_decisions(dec_pq: str, *,
     # 🔴 DEF-20261031-04 新鲜度闸：来源时刻过老 ⇒ 目标置 0（见 `apply_freshness` docstring）
     w_times = {str(r[0]): r[3] for r in rows if r[3] is not None}
     max_age = _max_weight_age_s() if max_age_s is None else float(max_age_s)
+    _pol = _stale_policy(stale_policy)
     if latest is None:
         # as_of 之前**一条决策都没有** ⇒ 目标必须为空（fail-closed），且显式标记原因。
         targets, expired = {}, {}
     else:
-        targets, expired = apply_freshness(targets, w_times, as_of=latest, max_age_s=max_age)
+        targets, expired = apply_freshness(targets, w_times, as_of=latest,
+                                           max_age_s=max_age, policy=_pol)
+    # 两类陈旧处置**必须分开**（2026-12-03 Leader 判据 ③）：
+    #   expire = 引擎把目标置 0（会产生平仓单）｜hold = 引擎不动（等策略自己表态）
+    stale = {k: v for k, v in expired.items()
+             if isinstance(v, dict) and v.get("action") == STALE_POLICY_HOLD}
+    if stale:
+        expired = {k: v for k, v in expired.items() if k not in stale}
+        # 不动 = 执行层按"策略未表态"处理（plan_orders(absent="skip") ⇒ 不开不平）
+        absent = sorted(set(absent) | set(stale))
+
+    # 🔴 2026-12-03（补一个**真洞**）：上面那道闸比的是"权重 vs 最新决策"，
+    #    数据面**整条停摆**时 `latest` 跟着冻住 ⇒ age 恒 0 ⇒ 永远不报警（假绿）。
+    #    所以 hold 口径再加一道**墙钟闸**：最新决策比"最后一根可用 bar"落后超过 `max_age`
+    #    ⇒ 整批一律不动（不新开、不平仓），只告警 —— 即「数据陈旧 ⇒ fail-closed 停止
+    #    新开仓 + 显式告警，但不得把持仓置 0 平仓」。
+    #    `expire` 口径**不加**这道闸（缺省行为逐字不变，r5e 不受影响）。
+    feed_lag_s = None
+    feed_stale = False
+    if asof_ts is not None and latest is not None:
+        feed_lag_s = _secs_between(asof_ts, latest)
+    if (_pol == STALE_POLICY_HOLD and feed_lag_s is not None
+            and feed_lag_s > float(max_age)):
+        feed_stale = True
+        _why = {"reason": (f"数据面停摆：最新决策 {latest} 落后最后一根 bar {asof_ts}"
+                           f"（{feed_lag_s / 3600:.1f}h > 上限 {float(max_age) / 3600:.1f}h）"
+                           "⇒ 不新开、不平仓"),
+                "action": STALE_POLICY_HOLD, "feed_lag_s": round(feed_lag_s, 1)}
+        for _sym in list(targets):
+            stale.setdefault(_sym, dict(_why))
+        targets = {}
+        absent = sorted(set(absent) | set(stale))
     # 🔴 DEF-20261116-03 边界：frac 口径若**只在开仓行给 frac**，持仓期会撞 24h 新鲜度闸
     #    ⇒ 目标被置 0。闸本身不放宽（fail-closed 不变），但必须在 reason 显式标
     #    `frac_stale` —— 否则下游只看到「权重过期」，分不清是策略没给新目标，
     #    还是 frac 口径「只在开仓行给值」的固有形态（不许静默平仓）。
-    if expired and size_col == "frac":
-        for _sym, _info in expired.items():
-            if isinstance(_info, dict):
-                _info["sizing"] = SIZING_FRAC_X_LEV
-                _reason = str(_info.get("reason") or "")
-                if "frac_stale" not in _reason:
-                    _info["reason"] = "frac_stale：" + _reason
+    if (expired or stale) and size_col == "frac":
+        for _d in (expired, stale):
+            for _sym, _info in _d.items():
+                if isinstance(_info, dict):
+                    _info["sizing"] = SIZING_FRAC_X_LEV
+                    _reason = str(_info.get("reason") or "")
+                    if "frac_stale" not in _reason:
+                        _info["reason"] = "frac_stale：" + _reason
     return {"targets": targets, "stops": stops, "absent": absent, "as_of": str(latest),
-            "expired": expired, "max_weight_age_s": max_age,
+            "expired": expired, "stale": stale, "stale_policy": _pol,
+            "feed_lag_s": feed_lag_s, "feed_stale": feed_stale,
+            "max_weight_age_s": max_age,
             "sizing": SIZING_WEIGHT if size_col == "weight" else SIZING_FRAC_X_LEV,
             "size_basis": basis,
             "gross": round(sum(abs(v) for v in targets.values()), 6),
@@ -1604,7 +1640,8 @@ def _signal_cols(strat, bars_pq: str) -> list[str]:
 
 def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
                       allow_short: bool = True,
-                      params: "dict | None" = None) -> dict:
+                      params: "dict | None" = None,
+                      stale_policy: str | None = None) -> dict:
     """bars → `run_to_parquet` → 最新 time 那批目标权重。
 
     `params`：**参数注入通道**（2026-12-03）。走 `strategy.loader.apply_params_override`
@@ -1676,7 +1713,7 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
         # 不许静默：拿不到 as_of 就显式告警（此时退化为旧口径，但**会留下可见痕迹**）
         print(f"⚠ as_of 取不到（{type(_e).__name__}: {_e}）⇒ 本轮按旧口径取 max(time)，"
               f"未来戳决策**可能被执行**（DEF-20261117-02）", file=sys.stderr)
-    out = targets_from_decisions(dec_pq, as_of_ms=_asof_ms)
+    out = targets_from_decisions(dec_pq, as_of_ms=_asof_ms, stale_policy=stale_policy)
     # 诊断键（只加不改）：本轮到底用了哪种开关、信号 SQL 有哪些列。
     out["weight_rebalance"] = bool(_weight_rebalance)
     # 🔴 2026-11-11 老板令（实盘=回测同语义）：`stop_px` **与目标权重同一行同源**取出
@@ -1728,6 +1765,36 @@ def map_targets(rows) -> "tuple[dict[str, float], list[str]]":
 #:    24h 是"两者之间、且是自然日"的选择 —— 不是拍的：要改它走 env，别改缺省。
 DEFAULT_MAX_WEIGHT_AGE_S = 86_400.0
 
+#: 陈旧权重的**处置策略**（2026-12-03 老板原则：「实盘的执行以策略的真实语义为第一标准」）
+#:
+#: * `expire`（**缺省，行为与 2026-12-03 之前逐字相同**）：陈旧 ⇒ 目标置 0 ⇒ 执行层给平仓单。
+#:   适合"策略每根 bar 都重新表态"的形态。
+#: * `hold`（**持仓型策略专用**）：陈旧 ⇒ **不动**（不从 targets 里给 0，也不新开仓）
+#:   ⇒ 执行层按"未表态 ⇒ 跳过"处理，只有告警和轮明细留痕。
+#:   为什么必须有这一档：`crypto_lsr_acd_4h` 这类策略的语义是"持仓到止损/出场"
+#:   （最长持仓 336 根 ≈56 天），若按 `expire` 跑，实盘会在持仓满 24h 时**因为数据没更新而平仓**
+#:   —— 那不是策略的出场，是引擎替策略做的决定。
+#:
+#: 🔴 缺省值不动 = `crypto_magic_r5e`（在跑）行为不变；持仓型必须**显式声明**才切换。
+STALE_POLICY_EXPIRE = "expire"
+STALE_POLICY_HOLD = "hold"
+STALE_POLICIES = (STALE_POLICY_EXPIRE, STALE_POLICY_HOLD)
+
+
+def _stale_policy(explicit: str | None = None) -> str:
+    """解析陈旧权重的处置策略：**策略声明 > env > 缺省 expire**。
+
+    非法值 ⇒ 抛错，**不静默退化成缺省** —— 否则一个拼写错误就会把"持仓型"
+    悄悄变回"陈旧即平仓"，而那正是这条闸要防的灾难。
+    """
+    raw = explicit if explicit is not None else os.environ.get("ADATA_MAGIC_STALE_POLICY")
+    v = str(raw or "").strip().lower()
+    if not v:
+        return STALE_POLICY_EXPIRE
+    if v not in STALE_POLICIES:
+        raise ValueError(f"stale_policy 非法：{raw!r}（可选 {STALE_POLICIES}）")
+    return v
+
 
 def _secs_between(later, earlier) -> float | None:
     """两个时间戳相差秒数；不可比 ⇒ None（**不猜**）。"""
@@ -1738,48 +1805,65 @@ def _secs_between(later, earlier) -> float | None:
 
 
 def apply_freshness(targets: dict[str, float], w_times: dict[str, object], *,
-                    as_of, max_age_s: float = DEFAULT_MAX_WEIGHT_AGE_S
+                    as_of, max_age_s: float = DEFAULT_MAX_WEIGHT_AGE_S,
+                    policy: str = STALE_POLICY_EXPIRE
                     ) -> "tuple[dict[str, float], dict[str, dict]]":
-    """目标权重的**新鲜度闸**（DEF-20261031-04）。纯函数。
+    """目标权重的**新鲜度闸**（DEF-20261031-04；2026-12-03 加 `policy`）。纯函数。
 
     对每个**非零**目标，检查它来源的那根 bar 距 `as_of`（本轮最新 bar）多久：
 
-    | 情形 | 产出 |
-    |:--|:--|
-    | 年龄 ≤ `max_age_s` | 保留原权重（ac ②"窗口内仍须按该权重执行"） |
-    | 年龄 > `max_age_s` | **置 0**（ac ①"目标必须为 0"） |
-    | 找不到来源时刻 | **置 0**（fail-closed：拿不到新鲜度证据就不建仓） |
-    | 目标本来就是 0（显式平仓） | 原样保留 —— 平仓**不需要**新鲜度证据 |
+    | 情形 | `policy="expire"`（缺省） | `policy="hold"`（持仓型） |
+    |:--|:--|:--|
+    | 年龄 ≤ `max_age_s` | 保留原权重 | 保留原权重 |
+    | 年龄 > `max_age_s` | **置 0** ⇒ 平仓单 | **从 targets 移除** ⇒ 执行层按未表态跳过（不新开、不平仓） |
+    | 找不到来源时刻 | **置 0**（fail-closed） | 同左（从 targets 移除） |
+    | 目标本来就是 0（显式平仓） | 原样保留 | 原样保留（**策略的出场不受影响**） |
 
-    ⚠️ 这里改的是**目标**，不是"要不要平仓"：置 0 之后执行层会给出平仓单，
-    这正是"过期信号不许继续持有"的语义。
+    返回的第二个字典**两类都记、用 `action` 分开**：`"expire"` = 被置 0 平掉的，
+    `"hold"` = 只是不动、等策略自己表态的。下游（`targets_from_decisions`）据此分裂成
+    `expired` / `stale` 两份，轮明细里分别记 `exit_by.stale_halt` 与 `stale_halt`，
+    不许混成一格（2026-12-03 Leader 判据 ③）。
+
+    ⚠️ `hold` 不是"放宽守门"：陈旧数据依然**不许新开仓**（移除 ⇒ absent ⇒ 跳过），
+    只是不再让引擎替策略决定平仓 —— 依据是老板 2026-12-03 的「实盘的执行以策略的
+    真实语义为第一标准」。缺省仍是 `expire`，在跑的 `crypto_magic_r5e` 行为逐字不变。
     """
     if max_age_s is None:
         max_age_s = DEFAULT_MAX_WEIGHT_AGE_S
     if float(max_age_s) <= 0:
         # 不许"关掉闸"：这是安全边界，非法配置直接报错而不是静默放宽
         raise ValueError(f"max_weight_age_s 必须 > 0，收到 {max_age_s!r}（新鲜度闸不许关）")
+    pol = _stale_policy(policy)
     out: dict[str, float] = dict(targets)
     expired: dict[str, dict] = {}
+
+    def _mark(sym: str, info: dict) -> None:
+        """记一条陈旧处置：`expire` 置 0（平仓），`hold` 直接移出（不动）。"""
+        if pol == STALE_POLICY_HOLD:
+            out.pop(sym, None)
+            expired[sym] = {**info, "action": STALE_POLICY_HOLD}
+        else:
+            out[sym] = 0.0
+            expired[sym] = {**info, "action": STALE_POLICY_EXPIRE}
+
     for sym, w in targets.items():
         if abs(float(w)) <= 1e-9:            # 显式平仓：不需要新鲜度
             continue
         t = w_times.get(sym)
         if t is None:
-            out[sym] = 0.0
-            expired[sym] = {"reason": "no_weight_time（拿不到来源时刻 ⇒ fail-closed 不建仓）"}
+            _mark(sym, {"reason": "no_weight_time（拿不到来源时刻 ⇒ fail-closed 不建仓）"})
             continue
         age = _secs_between(as_of, t)
         if age is None:
-            out[sym] = 0.0
-            expired[sym] = {"reason": "weight_time 不可比 ⇒ fail-closed",
-                            "weight_time": str(t)}
+            _mark(sym, {"reason": "weight_time 不可比 ⇒ fail-closed",
+                        "weight_time": str(t)})
             continue
         if age > float(max_age_s):
-            out[sym] = 0.0
-            expired[sym] = {"weight_time": str(t), "age_s": round(age, 1),
-                            "max_age_s": float(max_age_s),
-                            "reason": "目标权重过期（信号太老）⇒ 置 0"}
+            _mark(sym, {"weight_time": str(t), "age_s": round(age, 1),
+                        "max_age_s": float(max_age_s),
+                        "reason": "目标权重过期（信号太老）" +
+                                  ("⇒ 不动，等策略自己表态" if pol == STALE_POLICY_HOLD
+                                   else "⇒ 置 0")})
     return out, expired
 
 
@@ -1960,7 +2044,8 @@ def _filter_tradable(client: Any, symbols: list[str]) -> tuple[list[str], list[s
 def run_round(*, env: str = "testnet", strategy_path: str | None = None,
               dry_run: bool = False, limit: int = DEFAULT_LIMIT,
               now_ms: int | None = None,
-              params: "dict | None" = None) -> dict:
+              params: "dict | None" = None,
+              stale_policy: str | None = None) -> dict:
     """一轮完整执行：拉 bars → 算目标 → 差额下单 → 台账 → 对账。
 
     与 `tick.run_round` 的分工：**目标来源不同**（这里调策略自己的 `signals()`，
@@ -2218,7 +2303,8 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     #    入参第一次真的变成 None ⇒ 线上（testnet）连续报错、preflight P3/P4/P8 判 BLOCKED。
     try:
         res = targets_from_bars(win, str(spec["path"]), st / "magic_work",
-                                params=params)
+                                params=params,
+                                stale_policy=stale_policy or spec.get("stale_policy"))
     except BadArgs as e:
         # 参数注入非法（未知键／类型不对）：**本轮不算目标、不下单**，以 rc≠0 让调度器看见。
         # 不在这里吞掉 —— 静默用默认参数跑 = "注入拼错了却按另一套参数交易"。
@@ -2250,10 +2336,29 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                              "symbols": (res.get("absent") or [])[:10]}
     # 🔴 DEF-20261031-04：过期权重的标的必须能被**看见**（C 类判据/告警靠这一行）
     _exp = res.get("expired") or {}
+    _stale = res.get("stale") or {}
+    _pol = res.get("stale_policy") or STALE_POLICY_EXPIRE
     out["targets_expired"] = {"n": len(_exp), "max_weight_age_s": res.get("max_weight_age_s"),
                               "sizing": res.get("sizing"),
+                              "policy": _pol,
                               "symbols": sorted(_exp)[:10],
                               "detail": {k: _exp[k] for k in sorted(_exp)[:5]}}
+    # 🔴 2026-12-03（老板原则「实盘的执行以策略的真实语义为第一标准」）：
+    #    `stale_halt` = 数据陈旧导致**引擎不动**的标的（持仓型策略，不新开、不平仓）；
+    #    `exit_by`   = 出场原因的**分格**记账 —— `signal` 是策略自己说的平仓，
+    #                  `stale_halt` 只可能在 `expire` 口径下非空（hold 口径下恒空 = 证据）。
+    out["stale_halt"] = {"policy": _pol, "n": len(_stale),
+                         "symbols": sorted(_stale)[:10],
+                         "detail": {k: _stale[k] for k in sorted(_stale)[:5]},
+                         "note": ("陈旧 ⇒ 不新开、不平仓，等策略自己表态"
+                                  if _pol == STALE_POLICY_HOLD else "陈旧 ⇒ 置 0（缺省口径）")}
+    out["exit_by"] = {
+        "signal": sorted(s for s, w in (res.get("targets") or {}).items()
+                         if abs(float(w or 0.0)) <= 1e-9),
+        "stale_halt": sorted(_exp) if _pol == STALE_POLICY_EXPIRE else [],
+        "policy": _pol,
+        "note": "signal=策略显式平仓；stale_halt=引擎因数据陈旧置 0 平仓（hold 口径下必为空）",
+    }
 
     # `led` 已在上面（台账句柄段，2026-11-15 上移）创建 —— 这里**不再重建**：
     # 两个句柄指向同一个 duckdb 文件时，DuckDB 会为同一进程开两条连接，
