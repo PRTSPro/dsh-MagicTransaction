@@ -1603,8 +1603,16 @@ def _signal_cols(strat, bars_pq: str) -> list[str]:
 
 
 def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
-                      allow_short: bool = True) -> dict:
+                      allow_short: bool = True,
+                      params: "dict | None" = None) -> dict:
     """bars → `run_to_parquet` → 最新 time 那批目标权重。
+
+    `params`：**参数注入通道**（2026-12-03）。走 `strategy.loader.apply_params_override`
+    ── 那是全链路唯一合法的覆盖口（写回模块 `CONFIG["params"]` 本体；未知键 ⇒ `BadArgs`，
+    防拼错静默失效）。为什么需要它：策略文件不许写死绝对路径（D1 / 自包含契约），
+    而 LSR 这类「信号表外置」的策略必须由调用方给出 `signal_path`；容器里若靠改部署副本
+    那一行，注册件的 sha 就与部署件对不上了（admission 核不过）。有了这条通道，
+    部署件 = 注册件**原字节**，路径只在运行期注入。
 
     `weight_rebalance` 由信号 SQL 的列**自动判定**（`_signal_cols`）：有 `weight`
     ⇒ True（每根 bar 都出目标）；只有 `frac` ⇒ False（边沿出决策，下游仍取
@@ -1625,6 +1633,13 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
     bars_df.to_parquet(bars_pq, index=False)
 
     strat = load(str(strategy_path))
+    # 🔴 参数注入（2026-12-03）：必须在 `_signal_cols` / `run_to_parquet` **之前**写回
+    #    `CONFIG["params"]` 本体 —— 策略的 `signals()` 就是在那一刻读 `signal_path` 的。
+    #    失败（未知键/非 dict）由 `apply_params_override` 抛 `BadArgs`，本轮直接红，不静默。
+    _params_applied: dict = {}
+    if params:
+        from strategy.loader import apply_params_override       # noqa: PLC0415
+        _params_applied = apply_params_override(strat, dict(params))
     # 🔴 尺寸口径探测（DEF-20261116-03）：frac 口径没有 weight 列，传 True 必被
     #    runner 的守卫挡死；有 weight 才开再平衡（旧行为逐行不变）。
     try:
@@ -1670,6 +1685,8 @@ def targets_from_bars(bars_df, strategy_path: str, work_dir: Path, *,
     #    `out["stops"]` 已由 `targets_from_decisions` 给出（无需二次读盘 —— 二次读盘用过
     #    "最近一条非空"口径，会让无价位的腿继承旧止损，见该函数注释）
     out["seconds"] = round(time.time() - t0, 2)
+    # 注入留痕（只加不改）：本轮到底覆盖了哪几个参数键（值可能含路径，进台账便于复核部署件）
+    out["params_applied"] = dict(_params_applied)
     return out
 
 
@@ -1942,7 +1959,8 @@ def _filter_tradable(client: Any, symbols: list[str]) -> tuple[list[str], list[s
 @_single_flight_magic
 def run_round(*, env: str = "testnet", strategy_path: str | None = None,
               dry_run: bool = False, limit: int = DEFAULT_LIMIT,
-              now_ms: int | None = None) -> dict:
+              now_ms: int | None = None,
+              params: "dict | None" = None) -> dict:
     """一轮完整执行：拉 bars → 算目标 → 差额下单 → 台账 → 对账。
 
     与 `tick.run_round` 的分工：**目标来源不同**（这里调策略自己的 `signals()`，
@@ -1963,6 +1981,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     from .binance_um import UmConfigError               # noqa: PLC0415  —— 免账户分支要接住"没 key"
     from .intraday import _iso, _reconcile, _utc_date, fetch_bars, load_spec  # noqa: PLC0415
     from .tick import _price_of, liquidity_whitelist, sync_fills, sync_funding  # noqa: PLC0415
+    from strategy.loader import BadArgs                 # noqa: PLC0415  参数注入的 fail-closed 用
 
     t0 = time.time()
     st = _state()
@@ -2198,7 +2217,17 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     #    这个坑一直潜伏到 2026-10-28 才炸：那天把调度器里"env 提升成 --strategy"去掉后，
     #    入参第一次真的变成 None ⇒ 线上（testnet）连续报错、preflight P3/P4/P8 判 BLOCKED。
     try:
-        res = targets_from_bars(win, str(spec["path"]), st / "magic_work")
+        res = targets_from_bars(win, str(spec["path"]), st / "magic_work",
+                                params=params)
+    except BadArgs as e:
+        # 参数注入非法（未知键／类型不对）：**本轮不算目标、不下单**，以 rc≠0 让调度器看见。
+        # 不在这里吞掉 —— 静默用默认参数跑 = "注入拼错了却按另一套参数交易"。
+        out.update(ok=False, code="bad_args", reason=str(e)[:300])
+        out["params_applied"] = {}
+        out["seconds"] = round(time.time() - t0, 2)
+        print(f"[fail] 参数注入被拒（本轮不交易）：{str(e)[:240]}", file=sys.stderr)
+        _append_round_log(st, out, cur_bar_ms=cur_bar_ms, exec_on=exec_on, dry_run=dry_run)
+        return out
     except SizingUnavailable as e:
         # 🔴 DEF-20261102-10（2026-11-04）：决策表里没有任何一列带真实尺寸
         #    ⇒ **本轮不产出目标、不下单、不推进 bar 闸**，并以 rc≠0 让调度器/预检看见。
@@ -2212,7 +2241,9 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
                 "gross": res["gross"], "targets_seconds": res["seconds"],
                 # 🔴 尺寸口径必须进轮明细（2026-11-04）：`frac_x_lev` = frac 已乘杠杆，
                 #    与 `weight` 不通用；`size_basis` 给"为什么选这一列"（两列都有真值时可见）。
-                "sizing": res.get("sizing"), "size_basis": res.get("size_basis")})
+                "sizing": res.get("sizing"), "size_basis": res.get("size_basis"),
+                # 参数注入留痕（2026-12-03）：部署件 = 注册件原字节，路径只在运行期注入
+                "params_applied": res.get("params_applied") or {}})
     # 「策略没表态」的标的（signal IS NULL / 回溯不到真实权重）——**不是零目标**。
     # 它们若有持仓，本轮不会动（fail-closed），且这个数必须进轮明细让判据看见。
     out["targets_absent"] = {"n": len(res.get("absent") or []),
@@ -2685,11 +2716,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limit", type=int, default=DEFAULT_LIMIT,
                     help=f"每只标的拉多少根 5m（默认 {DEFAULT_LIMIT}，币安上限 1500）")
     ap.add_argument("--dry-run", action="store_true", help="只算目标，不下单、不推进 bar 闸")
+    # 参数注入通道（2026-12-03）：容器里不许改策略文件（注册件 sha 要对得上 admission），
+    # 路径类参数一律运行期注入。缺省读 env，便于 compose 用 env_file 注入而命令行保持干净。
+    ap.add_argument("--params", default=None,
+                    help="参数覆盖 JSON（例：'{\"signal_path\": \"/data/signal.parquet\"}'）；"
+                         "缺省读 ADATA_CRYPTO_STRATEGY_PARAMS；未知键 ⇒ bad_args rc=2")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
+    _raw = a.params if a.params is not None else os.environ.get("ADATA_CRYPTO_STRATEGY_PARAMS")
+    _params: dict | None = None
+    if _raw:
+        try:
+            _params = json.loads(_raw)
+        except json.JSONDecodeError as e:
+            print(f"[bad_args] 参数覆盖不是合法 JSON：{e}｜原文 {_raw[:200]!r}", file=sys.stderr)
+            return 2
+        if not isinstance(_params, dict):
+            print(f"[bad_args] 参数覆盖须为 JSON 对象，得到 {type(_params).__name__}", file=sys.stderr)
+            return 2
+
     res = run_round(env=a.env, strategy_path=a.strategy,
-                    dry_run=a.dry_run, limit=a.limit)
+                    dry_run=a.dry_run, limit=a.limit, params=_params)
     if a.json:
         print(json.dumps(res, ensure_ascii=False, default=str))
     else:
