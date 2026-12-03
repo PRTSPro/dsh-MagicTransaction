@@ -18,10 +18,11 @@ services:
     container_name: adata-console
     restart: unless-stopped
     ports:
-      # 双绑定：127.0.0.1 给本机（DSH 里的 iframe 从这里发请求）；Tailscale IP 给 tailnet 内设备。
-      # 🔴 不用 0.0.0.0（会暴露到局域网 192.168.1.100）。
-      - "127.0.0.1:${ADATA_CONSOLE_HOST_PORT:-8787}:8787"
-      - "${ADATA_CONSOLE_TAILSCALE_IP:-192.0.2.11}:${ADATA_CONSOLE_HOST_PORT:-8787}:8787"
+      # 🔴 2026-12-03 定稿：单一发布 0.0.0.0:8787（不写具体 IP）。
+      # 原因：Docker Desktop 发布到「具体 IP」时会在内部回环端口（127.0.0.1:32xxx）bind 失败
+      #       （failed to bind host port ... address already in use，连试多次复现），换成默认发布即稳定。
+      # 访问控制靠 Windows 防火墙（Private 放行 TCP 8787，见 README §局域网访问），不靠 IP 绑定。
+      - "${ADATA_CONSOLE_HOST_PORT:-8787}:8787"
     environment:
       ADATA_CONSOLE_HOST: "0.0.0.0"
       ADATA_CONSOLE_PORT: "8787"

@@ -14,130 +14,97 @@ docker compose -f compose.yml ps          # 等 healthy
 
 宿主端口被占时用 `ADATA_CONSOLE_HOST_PORT=8788 docker compose -f compose.yml up -d`。
 
-## Tailscale 访问（2026-12-03）
+## 局域网 / tailnet 访问（2026-12-03 定稿）
 
-### 绑了哪些地址
-
-`ports` 是**双发布**（不是替换）：
+### 最终形态：单一发布 0.0.0.0:8787
 
 ```yaml
 ports:
-  - "127.0.0.1:${ADATA_CONSOLE_HOST_PORT:-8787}:8787"                              # 本机 / DSH iframe
-  - "${ADATA_CONSOLE_TAILSCALE_IP:-192.0.2.11}:${ADATA_CONSOLE_HOST_PORT:-8787}:8787"  # tailnet
+  - "${ADATA_CONSOLE_HOST_PORT:-8787}:8787"
 ```
 
-- **为什么不能只绑 Tailscale**：DSH 里的「仪表台·独立」tab 是**浏览器从本机 `127.0.0.1` 发起**的 iframe；
-  只绑 `192.0.2.11` 会让浏览器连 `127.0.0.1:8787` 被拒 ⇒ DSH 那个 tab 直接挂。
-- **为什么局域网没暴露**：端口显式绑到两个**具体 IP**，没有 `0.0.0.0`。
-  实测监听只有 `127.0.0.1:8787` 与 `192.0.2.11:8787`；`http://192.168.1.100:8787/` **连接被拒**。
+- `docker port` = `8787/tcp -> 0.0.0.0:8787` + `[::]:8787`；监听在 `::`（双栈，IPv4 一样进得来）。
+- 本机 `127.0.0.1:8787`、局域网 `192.168.1.100:8787`、tailnet `192.0.2.11:8787` 三条实测都 **200**。
+- **为什么不用具体 IP 发布**：Docker Desktop 发布到具体 IP 时会在内部回环端口 bind 失败
+  （`failed to bind host port 127.0.0.1:32xxx/tcp: address already in use`，32778/32788/32798/32819 连续复现，
+  容器卡在 `Created`）；改成默认发布后一次成功。⇒ **访问控制交给 Windows 防火墙，不靠 IP 绑定**。
 
-### 查/换 IP
+### 访问地址
+
+| 场景 | URL | 前提 |
+|:--|:--|:--|
+| 本机 / DSH iframe | `http://127.0.0.1:8787/` | 无 |
+| 局域网另一台电脑 | `http://192.168.1.100:8787/` | 同一 WiFi 网段（192.168.1.x）+ 防火墙 Private 放行 |
+| tailnet 设备（IP） | `http://192.0.2.11:8787/` | 防火墙 Private 放行（该规则不限网卡，覆盖 Tailscale） |
+| tailnet 设备（MagicDNS） | `http://console.tailnet.example:8788/` | `tailscale serve --http=8788` 代理（无需防火墙） |
+
+### 防火墙（关键：IP 绑了不等于能进）
+
+Windows 防火墙按网络 profile 判定；`WLAN` 与 `Tailscale` 都是 **Private**，而 Docker Desktop 自带规则
+只覆盖 **Public** ⇒ 不放行就默认挡。需要一条（**管理员** PowerShell，已建好）：
 
 ```powershell
-tailscale ip -4          # 例：192.0.2.11
+New-NetFirewallRule -DisplayName "A-data Console (LAN)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8787 -Profile Private
+# 回滚
+Remove-NetFirewallRule -DisplayName "A-data Console (LAN)"
 ```
 
-IP 变了（换机、重装、tailnet 重新分配）就改 `compose.yml` 的默认值，或用 env 覆盖后重建：
+- 不带 `-InterfaceAlias` ⇒ 覆盖**所有 Private 网卡**（WLAN + Tailscale），这正是要的。
+- 不碰 Public、不开其他端口。
+- ⚠️ 不要把网卡 profile 改成 Public 来迁就 Docker 的旧规则（暴露面更大）。
+
+### 排障：外部机器打不开时按这个顺序查
+
+1. 本机自测：`curl.exe -s --noproxy '*' -o NUL -w "%{http_code}" http://192.168.1.100:8787/healthz`
+   ⇒ 必须 **200**（不是 200 说明容器/发布有问题，不是防火墙）。
+2. 防火墙规则在不在、是不是 Private、有没有网卡限制：
+   `Get-NetFirewallRule -DisplayName 'A-data Console (LAN)' | Get-NetFirewallPortFilter`
+3. 网络类别：`Get-NetConnectionProfile` —— 如果这台机器的 WiFi 被判成 **Public**，Private 规则不生效 ⇒ 访问不到。
+   处理：把该 WiFi 改成 Private（管理员 `Set-NetConnectionProfile -InterfaceAlias 'WLAN' -NetworkCategory Private`），
+   或另开一条 Public 规则（不推荐，暴露面更大）。
+4. 两台机器是否同一网段（都在 `192.168.1.x`）；跨网段 / 开着 AP 隔离则不通。
+
+### DHCP：IP 变了怎么办
+
+`192.168.1.100` 是路由器 DHCP 分的，重连 WiFi 可能变。**因为发布是 `0.0.0.0`，容器不需要改**；
+只有「访问哪个 IP」变：
 
 ```powershell
-$env:ADATA_CONSOLE_TAILSCALE_IP='100.x.y.z'
-docker compose -f compose.yml up -d
-docker port adata-console     # 必须能看到 100.x.y.z:8787 与 127.0.0.1:8787 两条
+Get-NetIPAddress -AddressFamily IPv4 -InterfaceAlias 'WLAN' | Select-Object IPAddress
 ```
 
-`docker compose config` 会显式打印两行 `host_ip`，改完先校验再 `up`。
+防火墙规则按端口（8787）不按 IP ⇒ 也不用改。建议在路由器上给这台机做 DHCP 保留。
 
-### 安全边界（必须知道）
-
-- 绑到 Tailscale 后，**tailnet 内任何设备**（workstation / prst / ubuntu-vm / 手机 …）都能访问本服务，
-  **包括 `POST /api/reindex`、`POST /api/monitor/once`、`POST /api/monitor/start` 这类写/操控接口**。
-- **当前默认无鉴权**（`ADATA_CONSOLE_TOKEN` 为空）：安全完全依赖「tailnet 边界」。
-  要开鉴权只需设环境变量后重建（默认关，避免把本机 DSH iframe 挡在外面）：
-
-  ```powershell
-  $env:ADATA_CONSOLE_TOKEN='<足够长的随机串>'
-  docker compose -f compose.yml up -d
-  ```
-
-  开启后访问方式：首次 `http://<ip>:8787/?token=<串>`（服务端种 `adata_console_token` cookie），
-  或请求头 `x-adata-console-token: <串>`。`/healthz` 永久免鉴权（容器 healthcheck 用，只回存活）。
-- 不要把 `ports` 改成 `0.0.0.0:8787`：那会把服务暴露到局域网，且没有任何额外收益。
-
-### 实测（2026-12-03）
-
-| 访问 | 结果 |
-|:--|:--|
-| `http://127.0.0.1:8787/` | 200 / 3,922 B（DSH iframe 不破） |
-| `http://192.0.2.11:8787/` | 200 / 3,922 B；`/api/status` 200，520 策略 / 4,870 run |
-| `http://192.168.1.100:8787/` | **连接被拒**（预期，未暴露局域网） |
-| `docker port adata-console` | `8787/tcp -> 192.0.2.11:8787` + `8787/tcp -> 127.0.0.1:8787` |
-
-### 实际可用的 tailnet 路径（2026-12-03 追加：Windows 防火墙拦住了 Docker 发布口）
-
-**现象**：本机三条都对，但**另一台登录同一 Tailscale 账号的电脑打不开** `http://192.0.2.11:8787`。
-
-**根因（不是端口没绑）**：Windows 防火墙 profile 不匹配 ——
-Docker Desktop 的入站放行规则只覆盖 **Public** profile，而 **Tailscale 网卡是 Private**，
-Private 下没有放行 `com.docker.backend.exe` ⇒ 外部入站被默认阻止。
-（监听正常：`com.docker.backend` 在 `192.0.2.11:8787` 听着；`tailscale status` 的 `ShieldsUp` 为空。）
-
-**解决（不需要管理员）：`tailscale serve` 反向代理到本机 8787**
+### tailnet 的另一条路（serve，已配置）
 
 ```powershell
 tailscale serve --bg --http=8788 http://127.0.0.1:8787
 tailscale serve status
+tailscale serve --http=8788 off     # 关闭
 ```
 
-- ⚠️ **不能用 8787**：Docker 已经发布了 `192.0.2.11:8787`（IPv4），tailscaled 只能拿到 IPv6；
-  而 MagicDNS 只发 **A 记录**（`console.tailnet.example → 192.0.2.11`）⇒ 远端仍会连到 Docker 的口、继续被防火墙挡。
-  换到空闲的 **8788** 后，tailscaled 才真正拿到 `192.0.2.11:8788`（netstat 可证）。
-- ⚠️ **serve 按 MagicDNS 主机名匹配**：用 `http://192.0.2.11:8788/` 访问会 **404**（tailscaled 默认 404），
-  必须用主机名 URL。
-- 为什么不受防火墙影响：入站是 **WireGuard（UDP）由 tailscaled 接收**，HTTP 在 tailscaled 内终止后
-  **本地转发到 `127.0.0.1:8787`** ⇒ 没有新增外部 TCP 监听，不经过 Docker 那条被拦的入站规则。
+- 端口用 **8788**：serve 只按 MagicDNS 主机名匹配，`http://192.0.2.11:8788/` 会 404。
+- 好处：流量在 tailscaled 内终止后本地转发，**不依赖防火墙**；跨网络也能用。
 
-**老板在另一台设备上访问的确切 URL**：
+### 备用方案（如果 0.0.0.0 发布也起不来）
+
+容器只绑 `127.0.0.1:8787` + Windows 端口转发（**管理员**，本机已有同类规则）：
 
 ```
-http://console.tailnet.example:8788/
+netsh interface portproxy add v4tov4 listenaddress=192.168.1.100 listenport=8787 connectaddress=127.0.0.1 connectport=8787
+netsh interface portproxy show v4tov4
+:: 回滚
+netsh interface portproxy delete v4tov4 listenaddress=192.168.1.100 listenport=8787
 ```
 
-（该设备需开着 Tailscale 且 MagicDNS 开启 —— Tailscale 客户端默认开启。`tailscale status --json` 里
-`Self.DNSName` 就是这个名字；换机后重新取。）
+### 安全边界（必须知道）
 
-**要不要撤掉 Docker 的 Tailscale 发布？** 两条路，二选一：
-
-| 方案 | 改动 | 访问 URL | 备注 |
-|:--|:--|:--|:--|
-| A（现状，零改动） | 无 | `http://console.tailnet.example:8788/` | 已验证页面 200、`/api/status` 520 策略/4,870 run、`/api/strategies` 200 |
-| B（更干净，需一次 compose 改动） | 删掉 compose 里 `192.0.2.11:8787` 那条 → `up -d`；`tailscale serve --http=8788 off` 后改 `--http=8787` | `http://console.tailnet.example:8787/` | 消除「Docker 一条 + serve 一条」两套并存；**没有 Leader 批准不要自己删** |
-
-**如果一定要 IP 直连**（`http://192.0.2.11:8787`，不依赖 MagicDNS）：需要**管理员**加一条精确防火墙规则
-（保留 Docker 的 Tailscale 发布）：
-
-```powershell
-# 需以管理员身份执行
-New-NetFirewallRule -DisplayName "A-data Console (Tailscale)" -Direction Inbound -Action Allow `
-  -Protocol TCP -LocalPort 8787 -Profile Private -InterfaceAlias "Tailscale"
-
-# 回滚
-Remove-NetFirewallRule -DisplayName "A-data Console (Tailscale)"
-```
-
-⚠️ 不要把 Tailscale 网卡改成 Public profile（会把一堆 Public 规则一次性套上，面更大）；
-`-InterfaceAlias "Tailscale"` 保证只对 Tailscale 网卡生效，不会放行局域网。
-
-**换机 / IP 变了**
-
-```powershell
-tailscale ip -4                       # Tailscale IPv4
-tailscale status --json | Select-String DNSName   # MagicDNS 名
-```
-
-- 只换 IP：改 `compose.yml` 默认值或 env `ADATA_CONSOLE_TAILSCALE_IP`，`up -d`；
-- 换主机名（重装/重新登录）：`tailscale serve` 配置按主机名走，重新执行一次 `--bg --http=8788` 即可覆盖。
-
-
+- `0.0.0.0` = 所有网卡监听；**访问控制完全靠防火墙那条 Private 规则**。
+- 因此 **同一 WiFi 下任何设备**都能访问，包括 `POST /api/reindex`、`POST /api/monitor/once` 这类写接口。
+- 当前 `ADATA_CONSOLE_TOKEN` 为空 ⇒ **无鉴权**，依赖网络边界。要开：
+  `$env:ADATA_CONSOLE_TOKEN='<随机串>'; docker compose -f compose.yml up -d`；
+  首次 `/?token=` 种 cookie，或带 `x-adata-console-token` 头；`/healthz` 免鉴权。
+- 若 Windows 把当前网络判成 Public，Public 侧没有规则 ⇒ 默认挡（这是好事）。
 
 ## 设计取舍：代码烘镜像 + 数据只读挂载
 
