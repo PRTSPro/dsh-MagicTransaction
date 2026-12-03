@@ -1604,6 +1604,30 @@ def _max_weight_age_s() -> float:
     return min(v, DEFAULT_MAX_WEIGHT_AGE_S)
 
 
+def _feed_tag(params: "dict | None") -> str:
+    """信号表指纹（mtime_ns）——bar 幂等闸的第二把钥匙（见 `run_round` 的 bar 闸注释）。
+
+    取 `<signal_path>` 的 `st_mtime_ns`：refresh 用 `os.replace` 原子替换 ⇒ 每次重算都会改它。
+    取不到（策略没有 `signal_path` / 文件不在）⇒ `"0"`，即退回"只看 bar"的老语义。
+    """
+    sp = ""
+    if isinstance(params, dict):
+        sp = str(params.get("signal_path") or "")
+    if not sp:
+        try:
+            _env = json.loads(os.environ.get("ADATA_CRYPTO_STRATEGY_PARAMS") or "{}")
+            if isinstance(_env, dict):
+                sp = str(_env.get("signal_path") or "")
+        except Exception:                                   # noqa: BLE001
+            sp = ""
+    if not sp:
+        return "0"
+    try:
+        return str(Path(sp).stat().st_mtime_ns)
+    except OSError:
+        return "0"
+
+
 def _signal_cols(strat, bars_pq: str) -> list[str]:
     """探测策略信号 SQL 的输出列（**只编译 / DESCRIBE，不执行数据**）。
 
@@ -2152,12 +2176,34 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     out["cur_bar"] = {"open_ms": cur_bar_ms, "iso": _iso(cur_bar_ms) if cur_bar_ms else None}
 
     # ── bar 幂等闸 ──
+    # 🔴 2026-12-03：印记从"只有 bar 时间戳"扩成 `bar:信号表指纹`。病灶：这一根 bar 在
+    #    **数据不全时**被处理过之后，信号表随后重算（新的边沿落在同一根 bar 上）却被
+    #    永久跳过 —— 实测只能手工 `rm <state>/magic_last_bar` 才拿到真读数。
+    #    现在信号表一变（refresh 的原子替换会改 mtime）⇒ 同一根 bar 会重算；
+    #    没有 `signal_path` 的策略指纹恒为 "0" ⇒ 行为与改前逐字一致。
     stamp = st / "magic_last_bar"
+    _tag = _feed_tag(params)
     try:
-        last = int(stamp.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        last = 0
-    if cur_bar_ms and cur_bar_ms <= last and not dry_run:
+        _raw = stamp.read_text(encoding="utf-8").strip()
+    except OSError:
+        _raw = ""
+    if ":" in _raw:
+        _bar_s, _last_tag = _raw.split(":", 1)
+        try:
+            last = int(_bar_s)
+        except ValueError:
+            last = 0
+        _same_feed = (_last_tag == _tag)
+    else:
+        try:
+            last = int(_raw or 0)
+        except ValueError:
+            last = 0
+        # 旧格式（只有 bar）：**指纹未知 ⇒ 不认为同源**，本轮重算一次并写入新格式。
+        # 安全性：bar 闸是省算力、不是防重复下单的闸 —— plan_orders 按"当前持仓差额"下单，
+        # 重算一次只会得到同一份目标，不会造成重复成交。
+        _same_feed = False
+    if cur_bar_ms and cur_bar_ms <= last and _same_feed and not dry_run:
         # 🔴 **早退也要写心跳**（2026-10-27 实测）：`selfcheck` 的 C1 判「台账 `equity`
         #    两条记录的间隔」，而本函数原先在早退时不写 equity ⇒ 心跳变成**每 5 分钟一条**
         #    （只有新 bar 才写）⇒ C1 恒红（实测 273s > 180s）。
@@ -2552,7 +2598,7 @@ def run_round(*, env: str = "testnet", strategy_path: str | None = None,
     out["fills_sync"] = sync_fills(client, led, [s for s in syms if s], days=1)
 
     if not dry_run:
-        stamp.write_text(str(cur_bar_ms), encoding="utf-8")
+        stamp.write_text(f"{cur_bar_ms}:{_tag}", encoding="utf-8")
     try:
         out["reconcile"] = _reconcile(client, led, spec, env=env,
                                       symbols=sorted(tgts), engine="magic")

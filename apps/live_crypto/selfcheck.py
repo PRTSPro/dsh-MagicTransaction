@@ -241,7 +241,10 @@ def check(state_dir: Path | None = None, *, now_ms: int | None = None) -> dict:
     stale_limit_ms = int(bar_ms) + STALE_TOLERANCE_MS
     for cand in (sd / "intraday_last_bar", sd / "magic_last_bar"):
         try:
-            v = int(cand.read_text(encoding="utf-8").strip())
+            # 2026-12-03：印记格式扩成 `bar:信号表指纹`（见 magic.run_round 的 bar 闸）；
+            # 兼容旧格式（纯整数）。取冒号前那段 = bar 时间戳。
+            _raw = cand.read_text(encoding="utf-8").strip()
+            v = int(_raw.split(":", 1)[0])
         except (OSError, ValueError):
             continue
         if v > best:

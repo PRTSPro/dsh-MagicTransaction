@@ -50,6 +50,35 @@ from typing import Any
 GEN_OUT_NAME = "signal_H_T_w095.parquet"
 
 
+def _attach_source_db(source_db: str):
+    """把 `lakedb.lake_attach` 换成"挂本地最小缓存库"的版本（2026-12-03 老板令）。
+
+    运行期**不再碰 lake**：数据来自容器卷里的 `market.duckdb`（构建期离线播种 + 交易所 API
+    增量）。`ro=True`/`use=True` 的语义保持不变 ⇒ 生成器 `load()` 的 SQL 一行都不用改。
+    """
+    import sys as _sys                                     # noqa: PLC0415
+    _sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "v2"))
+    import lakedb                                          # noqa: PLC0415
+
+    src = Path(source_db)
+    if not src.exists():
+        raise RuntimeError(f"本地行情缓存不存在：{src}（先跑 live_crypto.market_cache）")
+    orig = lakedb.lake_attach
+
+    def _patched(con, key, *, ro=True, use=False, catalog_override=None,
+                 data_override=None):                       # noqa: ANN001
+        if str(key) == "crypto":
+            con.execute(f"ATTACH '{src.as_posix()}' AS crypto (READ_ONLY)")
+            if use:
+                con.execute("USE crypto")
+            return str(src)
+        return orig(con, key, ro=ro, use=use,
+                    catalog_override=catalog_override, data_override=data_override)
+
+    lakedb.lake_attach = _patched                          # 生成器 import 时即绑定
+    return src
+
+
 def lake_metrics_max_ts() -> "Any":
     """只读查 crypto lake 最后一条可用的 metrics_5m 时间戳（= 诚实的数据上界）。
 
@@ -124,6 +153,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expect-coins", type=int, default=None, help="期望币数（不符 ⇒ 拒替换）")
     ap.add_argument("--check-only", action="store_true",
                     help="只报 lake 上界与现有表的新鲜度，不重算")
+    ap.add_argument("--source-db", default="/state/market.duckdb",
+                    help="本地最小行情缓存（构建期播种 + API 增量）；运行期不读 lake")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
@@ -133,6 +164,9 @@ def main(argv: list[str] | None = None) -> int:
                            "generator": str(a.generator)}
 
     try:
+        if a.source_db:
+            _attach_source_db(a.source_db)
+            out["source_db"] = a.source_db
         t_end = lake_metrics_max_ts()
         if t_end is None:
             raise RuntimeError("metrics_5m 没有数据 ⇒ 无法确定数据上界")

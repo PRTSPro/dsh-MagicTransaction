@@ -87,7 +87,7 @@ def _run(tmp: Path, gen_src: str, out: Path, *, expect=2) -> int:
     g = tmp / f"gen_{abs(hash(gen_src))%9999}.py"
     g.write_text(gen_src, encoding="utf-8")
     return RS.main(["--generator", str(g), "--out", str(out),
-                    "--expect-coins", str(expect), "--json"])
+                    "--expect-coins", str(expect), "--json", "--source-db", ""])
 
 
 def main() -> int:
