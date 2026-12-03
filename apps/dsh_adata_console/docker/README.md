@@ -72,6 +72,72 @@ docker port adata-console     # 必须能看到 100.x.y.z:8787 与 127.0.0.1:878
 | `http://192.168.1.100:8787/` | **连接被拒**（预期，未暴露局域网） |
 | `docker port adata-console` | `8787/tcp -> 192.0.2.11:8787` + `8787/tcp -> 127.0.0.1:8787` |
 
+### 实际可用的 tailnet 路径（2026-12-03 追加：Windows 防火墙拦住了 Docker 发布口）
+
+**现象**：本机三条都对，但**另一台登录同一 Tailscale 账号的电脑打不开** `http://192.0.2.11:8787`。
+
+**根因（不是端口没绑）**：Windows 防火墙 profile 不匹配 ——
+Docker Desktop 的入站放行规则只覆盖 **Public** profile，而 **Tailscale 网卡是 Private**，
+Private 下没有放行 `com.docker.backend.exe` ⇒ 外部入站被默认阻止。
+（监听正常：`com.docker.backend` 在 `192.0.2.11:8787` 听着；`tailscale status` 的 `ShieldsUp` 为空。）
+
+**解决（不需要管理员）：`tailscale serve` 反向代理到本机 8787**
+
+```powershell
+tailscale serve --bg --http=8788 http://127.0.0.1:8787
+tailscale serve status
+```
+
+- ⚠️ **不能用 8787**：Docker 已经发布了 `192.0.2.11:8787`（IPv4），tailscaled 只能拿到 IPv6；
+  而 MagicDNS 只发 **A 记录**（`console.tailnet.example → 192.0.2.11`）⇒ 远端仍会连到 Docker 的口、继续被防火墙挡。
+  换到空闲的 **8788** 后，tailscaled 才真正拿到 `192.0.2.11:8788`（netstat 可证）。
+- ⚠️ **serve 按 MagicDNS 主机名匹配**：用 `http://192.0.2.11:8788/` 访问会 **404**（tailscaled 默认 404），
+  必须用主机名 URL。
+- 为什么不受防火墙影响：入站是 **WireGuard（UDP）由 tailscaled 接收**，HTTP 在 tailscaled 内终止后
+  **本地转发到 `127.0.0.1:8787`** ⇒ 没有新增外部 TCP 监听，不经过 Docker 那条被拦的入站规则。
+
+**老板在另一台设备上访问的确切 URL**：
+
+```
+http://console.tailnet.example:8788/
+```
+
+（该设备需开着 Tailscale 且 MagicDNS 开启 —— Tailscale 客户端默认开启。`tailscale status --json` 里
+`Self.DNSName` 就是这个名字；换机后重新取。）
+
+**要不要撤掉 Docker 的 Tailscale 发布？** 两条路，二选一：
+
+| 方案 | 改动 | 访问 URL | 备注 |
+|:--|:--|:--|:--|
+| A（现状，零改动） | 无 | `http://console.tailnet.example:8788/` | 已验证页面 200、`/api/status` 520 策略/4,870 run、`/api/strategies` 200 |
+| B（更干净，需一次 compose 改动） | 删掉 compose 里 `192.0.2.11:8787` 那条 → `up -d`；`tailscale serve --http=8788 off` 后改 `--http=8787` | `http://console.tailnet.example:8787/` | 消除「Docker 一条 + serve 一条」两套并存；**没有 Leader 批准不要自己删** |
+
+**如果一定要 IP 直连**（`http://192.0.2.11:8787`，不依赖 MagicDNS）：需要**管理员**加一条精确防火墙规则
+（保留 Docker 的 Tailscale 发布）：
+
+```powershell
+# 需以管理员身份执行
+New-NetFirewallRule -DisplayName "A-data Console (Tailscale)" -Direction Inbound -Action Allow `
+  -Protocol TCP -LocalPort 8787 -Profile Private -InterfaceAlias "Tailscale"
+
+# 回滚
+Remove-NetFirewallRule -DisplayName "A-data Console (Tailscale)"
+```
+
+⚠️ 不要把 Tailscale 网卡改成 Public profile（会把一堆 Public 规则一次性套上，面更大）；
+`-InterfaceAlias "Tailscale"` 保证只对 Tailscale 网卡生效，不会放行局域网。
+
+**换机 / IP 变了**
+
+```powershell
+tailscale ip -4                       # Tailscale IPv4
+tailscale status --json | Select-String DNSName   # MagicDNS 名
+```
+
+- 只换 IP：改 `compose.yml` 默认值或 env `ADATA_CONSOLE_TAILSCALE_IP`，`up -d`；
+- 换主机名（重装/重新登录）：`tailscale serve` 配置按主机名走，重新执行一次 `--bg --http=8788` 即可覆盖。
+
+
 
 ## 设计取舍：代码烘镜像 + 数据只读挂载
 
