@@ -523,11 +523,15 @@ def raw_file_count(domain: str) -> tuple[int, int]:
 
 
 def ann_complete_days(start: date, end: date) -> tuple[list[str], list[str]]:
-    """公告域：窗口内**已完整落盘**（meta `partial=false`）与不完整/缺失的日子（DEF-20261130-01）。
+    """公告域：窗口内**已完整落盘**与不完整/缺失的日子（DEF-20261130-01）。
 
-    为什么需要（2026-11-30 实测）：源侧分页语义变了 —— 11-24/27 现在只回 51/46 页，
-    而落盘 meta 是旧分页下的 95/121 片且 `partial=false` ⇒ 每晚重抓必然触发
-    「拒绝覆盖」（落盘那份更全，保护正确），告警永远重复。跳过已完整日 = 只补真不完整的日子。
+    "完整" = `partial=false` ∧ 片数 > 0 ∧ **落盘时刻在凌晨补拉窗口（00:00~07:59）**。
+
+    🔴 2026-12-02 加严（本单实测，原口径只看 partial=false，会**永久跳过残缺件**）：
+    17:00 的日更 ingest 落的那份 `partial=false` 也可能被源侧 `totalpages` 少算截断 ——
+    实测 11-24 落盘 1,381 条 / 实际 1,544 条（少 164）、11-27 落盘 1,194 条 / 实际 1,394 条（少 200）。
+    凌晨 03:30 这一轮是**完整性通道**（源侧索引那时已收敛，且能补到前一晚发布的公告），
+    所以"17:xx 落的盘"必须当晚复检一次；复检落盘后 `landed_at` 变成 03:xx，之后才会被跳过。
     """
     d = RAW.RAW_ROOT / "ann"
     complete: list[str] = []
@@ -542,6 +546,12 @@ def ann_complete_days(start: date, end: date) -> tuple[list[str], list[str]]:
             try:
                 m = json.loads(meta.read_text(encoding="utf-8"))
                 ok = m.get("partial") is False and int(m.get("chunks_n") or 0) > 0
+                if ok:
+                    stamp = str(m.get("landed_at") or "")
+                    try:
+                        ok = int(stamp[11:13]) < 8      # 只认凌晨补拉窗口落的盘
+                    except (ValueError, IndexError):
+                        ok = False
             except Exception:                                    # noqa: BLE001
                 ok = False
         (complete if ok else incomplete).append(iso)
@@ -620,16 +630,18 @@ def run_domain(domain: str, *, lookback: int | None, dry_run: bool,
     # （各脚本参数格式不同：公告 `--起/--止` 要 `YYYYMMDD`，东财 `--date` 要 `YYYY-MM-DD`）
     fmt = dict(PY=PY, DAYS=n, END=end, START=start,
                END8=end.replace("-", ""), START8=start.replace("-", ""))
-    # DEF-20261130-01（2026-12-01）：公告补拉**跳过已完整落盘日** —— 源侧分页语义变了
-    #   （11-24/27 现回 51/46 页，落盘 meta 是旧分页下 95/121 片且 partial=false），
-    #   每晚重抓必然「拒绝覆盖」；跳过已完整日 = 只补真不完整的日子，告警不再重复。
+    # DEF-20261130-01（2026-12-01 首版 / 2026-12-02 加严）：公告补拉**跳过已由凌晨轮落盘的日子**。
+    #   2026-11-30 首版只认 `partial=false` ⇒ 实测会**永久跳过残缺件**（17:00 落的那份
+    #   partial=false 但被源侧 totalpages 少算截断：11-24 少 164 条、11-27 少 200 条）；
+    #   现口径 = partial=false ∧ 片数>0 ∧ landed_at 在 00~07 点（凌晨完整性通道落过盘）。
+    #   17:xx 落的盘当晚必复检一次，复检后 landed_at 变 03:xx 才会被跳过。
     _ann_skip_all = False
     if domain == "ann":
         _comp, _inc = ann_complete_days(date.fromisoformat(start), date.fromisoformat(end))
         rec["ann_complete_days"] = len(_comp)
         if _comp and not _inc:
-            _log(f"    ⏭ 窗口 {len(_comp)} 天均已完整落盘（partial=false）⇒ 跳过重抓"
-                 f"（源侧分页语义变化，落盘更全；DEF-20261130-01）")
+            _log(f"    ⏭ 窗口 {len(_comp)} 天均已由凌晨轮完整落盘 ⇒ 跳过重抓"
+                 f"（DEF-20261130-01）")
             _ann_skip_all = True
         elif _comp and _inc:
             _log(f"    ⏭ 跳过 {len(_comp)} 个已完整落盘日；窗口收窄 "

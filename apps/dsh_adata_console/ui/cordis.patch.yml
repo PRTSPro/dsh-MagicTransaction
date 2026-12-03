@@ -1,6 +1,6 @@
 # @local/dsh-adata-console-ui — bundle patch layer.
 #
-# 只有一行 Host 占位（apply 为空）：这个包的实质是**浏览器半边**（会话顶部「仪表台」tab），
+# 只有一行 Host 占位（apply 为空）：这个包的实质是**浏览器半边**（左侧栏「仪表台」入口 + 全页面），
 # 由 package.json 的 `dsh.client` 声明，不需要为 Client 半单独写一行。
 # 数据全部来自 @local/dsh-adata-console 已经跑通的 Host 路由：
 #   GET  /adata-console/api/status       索引状态 + 建索引进度

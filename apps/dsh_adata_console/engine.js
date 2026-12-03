@@ -41,6 +41,54 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+/* ------------------------------------------------------------------ 进程树 */
+
+/**
+ * 整树 kill（跨平台）。
+ *
+ * - Windows：`taskkill /T /F`（沿用原行为，逐字节语义不变）。
+ * - POSIX：子进程一律以 `detached: true` 启动 ⇒ 它就是进程组组长，`kill(-pid)` 一次带走整棵树
+ *   （python 子进程树必须整棵杀，否则留孤儿）。组不在（ESRCH）时退回单 pid，不抛异常。
+ *
+ * 返回 `{ ok, rc, stdout, stderr }`，与原来 taskkill 的返回形状一致（路由层直接透传）。
+ */
+export function killTreePid(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return Promise.resolve({ ok: false, rc: -1, stdout: '', stderr: 'bad_pid' })
+  }
+  if (process.platform === 'win32') {
+    return new Promise((resolve) => {
+      let out = ''
+      let err = ''
+      let child
+      try {
+        child = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true })
+      } catch (error) {
+        resolve({ ok: false, rc: -1, stdout: out, stderr: String(error) })
+        return
+      }
+      child.stdout?.on('data', (chunk) => { out += chunk.toString('utf8') })
+      child.stderr?.on('data', (chunk) => { err += chunk.toString('utf8') })
+      child.on('error', (error) => resolve({ ok: false, rc: -1, stdout: out, stderr: String(error) }))
+      child.on('close', (code) => resolve({ ok: true, rc: code ?? -1, stdout: out, stderr: err }))
+    })
+  }
+  try {
+    process.kill(-pid, 'SIGKILL')
+    return Promise.resolve({ ok: true, rc: 0, stdout: `process-group SIGKILL pid=${pid}`, stderr: '' })
+  } catch (error) {
+    if (error?.code === 'ESRCH') {
+      return Promise.resolve({ ok: true, rc: 0, stdout: `SIGKILL pid=${pid}（组已不存在）`, stderr: '' })
+    }
+    try {
+      process.kill(pid, 'SIGKILL')
+    } catch {
+      /* 已退出 */
+    }
+    return Promise.resolve({ ok: true, rc: 0, stdout: `single SIGKILL pid=${pid}`, stderr: String(error) })
+  }
+}
+
 /* ------------------------------------------------------------------ 常量 */
 
 /** 索引缓存 schema；字段语义变了就 +1（旧缓存会被丢弃重建）。 */
@@ -521,21 +569,29 @@ function scanStrategyFiles(roots) {
  */
 export async function start(ctx, config = {}) {
   const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
-  const stateDir = path.join(dshHome, 'storages', 'adata-console')
+  /* 独立服务（standalone.mjs）用 ADATA_CONSOLE_STATE_DIR 把索引缓存放进容器卷；
+     不设该变量时（DSH 插件）路径与原来逐字节一致。 */
+  const stateDir = process.env.ADATA_CONSOLE_STATE_DIR
+    ? path.resolve(String(process.env.ADATA_CONSOLE_STATE_DIR))
+    : path.join(dshHome, 'storages', 'adata-console')
   mkdirSync(stateDir, { recursive: true })
   const indexFile = path.join(stateDir, 'index.json')
   const tokenFile = path.join(stateDir, 'control.token')
   const logFile = path.join(stateDir, 'console.log')
 
   const packageDir = path.dirname(fileURLToPath(import.meta.url))
-  const reportRoot = path.resolve(String(config.reportRoot || 'E:\\A-data\\报告\\回测'))
-  const canvasRoot = path.resolve(String(config.canvasRoot || 'E:\\A-data\\报告\\仪表台\\自定义'))
+  /* 数据根默认值全部可被 env 覆盖（独立服务/容器用；DSH 插件不设 env ⇒ 行为不变）。 */
+  const REPORT_DEFAULT = 'E:\\A-data\\报告\\回测'
+  const CANVAS_DEFAULT = 'E:\\A-data\\报告\\仪表台\\自定义'
+  const REPO_DEFAULT = String(process.env.ADATA_CONSOLE_REPO_ROOT || 'E:\\A-data')
+  const reportRoot = path.resolve(String(config.reportRoot || process.env.ADATA_CONSOLE_REPORT_ROOT || REPORT_DEFAULT))
+  const canvasRoot = path.resolve(String(config.canvasRoot || process.env.ADATA_CONSOLE_CANVAS_ROOT || CANVAS_DEFAULT))
   const refreshMs = Math.max(60_000, Number(config.refreshMinutes ?? 15) * 60_000 || DEFAULT_REFRESH_MS)
   const fileRoots = Array.isArray(config.fileRoots) && config.fileRoots.length > 0
     ? config.fileRoots.map((row) => ({ root: path.resolve(String(row.root)), maxDepth: Number(row.maxDepth ?? 3) }))
     : [
-      { root: path.resolve('E:\\A-data\\工作区'), maxDepth: 3 },
-      { root: path.resolve('E:\\A-data\\apps\\strategy'), maxDepth: 6 },
+      { root: path.resolve(REPO_DEFAULT, '工作区'), maxDepth: 3 },
+      { root: path.resolve(REPO_DEFAULT, 'apps', 'strategy'), maxDepth: 6 },
     ]
 
   const log = (level, message) => {
@@ -1129,13 +1185,20 @@ export async function start(ctx, config = {}) {
 
   /* ------------------------------------------- P1-2 数据健康 / 门禁 / 实盘 */
 
-  const pythonBin = String(config.python || 'E:\\A-data\\.venv\\Scripts\\python.exe')
-  const mdToolsBin = String(config.mdTools || 'E:\\A-data\\scripts\\md_tools\\target\\release\\md_tools.exe')
-  const gateScript = String(config.gateScript || 'E:\\A-data\\scripts\\v2\\质检\\门禁.py')
-  const appsDir = path.resolve(String(config.appsDir || 'E:\\A-data\\apps'))
-  const repoRoot = path.resolve(String(config.repoRoot || 'E:\\A-data'))
+  const pythonBin = String(config.python || process.env.ADATA_CONSOLE_PYTHON || 'E:\\A-data\\.venv\\Scripts\\python.exe')
+  const mdToolsBin = String(config.mdTools || process.env.ADATA_CONSOLE_MDTOOLS || 'E:\\A-data\\scripts\\md_tools\\target\\release\\md_tools.exe')
+  const gateScript = String(config.gateScript || process.env.ADATA_CONSOLE_GATE_SCRIPT || 'E:\\A-data\\scripts\\v2\\质检\\门禁.py')
+  const appsDir = path.resolve(String(config.appsDir || process.env.ADATA_CONSOLE_APPS_DIR || 'E:\\A-data\\apps'))
+  const repoRoot = path.resolve(String(config.repoRoot || process.env.ADATA_CONSOLE_REPO_ROOT || 'E:\\A-data'))
 
   const healthFile = path.join(stateDir, 'health.json')
+  /* 数据健康两种模式：cli（宿主直跑 md_tools.exe）/ hostbridge（容器内没 Windows 二进制，走宿主 agent） */
+  const hostBridgeDir = process.env.ADATA_CONSOLE_HOSTBRIDGE
+    ? path.resolve(String(process.env.ADATA_CONSOLE_HOSTBRIDGE))
+    : null
+  const healthMode = process.env.ADATA_CONSOLE_HEALTH_MODE === 'hostbridge' && hostBridgeDir !== null
+    ? 'hostbridge'
+    : 'cli'
   const gateDomainsFile = path.join(stateDir, 'gate-domains.json')
   const gateStateFile = path.join(stateDir, 'gate-state.json')
 
@@ -1155,6 +1218,8 @@ export async function start(ctx, config = {}) {
       child = spawn(file, args, {
         cwd,
         windowsHide: true,
+        /* POSIX：自成进程组（组长 = child.pid）⇒ 超时/停止时 kill(-pid) 一次带走整棵树 */
+        detached: process.platform !== 'win32',
         env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', ...env },
       })
     } catch (error) {
@@ -1163,8 +1228,9 @@ export async function start(ctx, config = {}) {
     }
     const timer = setTimeout(() => {
       timedOut = true
+      /* 跨平台整树 kill：POSIX 走进程组 SIGKILL（detached 组长），Windows 仍 taskkill /T /F */
       try {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true })
+        void killTreePid(child.pid)
       } catch {
         /* 忽略 */
       }
@@ -1239,6 +1305,65 @@ export async function start(ctx, config = {}) {
     healthState.running = true
     healthState.startedAt = nowMs()
     healthState.lastError = null
+
+    /* 宿主桥模式（容器用）：md_tools.exe 是 Windows 二进制，Linux 容器跑不了。
+       host 侧 agent 轮询 /data/hostbridge/status.request、执行 md_tools status --json、
+       把结果原子写到 /data/hostbridge/status.json；这里写请求文件并等新结果。 */
+    if (healthMode === 'hostbridge') {
+      const bridge = hostBridgeDir
+      const statusFile = path.join(bridge, 'status.json')
+      const requestFile = path.join(bridge, 'status.request')
+      const startedMs = nowMs()
+      try {
+        writeFileSync(requestFile, JSON.stringify({ at: isoLocal(startedMs), pid: process.pid }), 'utf8')
+      } catch (error) {
+        healthState.lastError = '宿主桥请求写失败：' + String(error)
+        healthState.running = false
+        healthState.startedAt = null
+        return { ok: false, started: false, error: 'hostbridge_unwritable' }
+      }
+      void (async () => {
+        let payload = null
+        for (let i = 0; i < 140; i += 1) { /* 最多等 ~70s（md_tools status 实测 ~28s） */
+          await new Promise((resolve) => setTimeout(resolve, 500))
+          try {
+            const raw = readFileSync(statusFile, 'utf8').replace(/^\uFEFF/, '')
+            const obj = JSON.parse(raw)
+            if (Number(obj?.builtAtMs ?? 0) >= startedMs) {
+              payload = obj
+              break
+            }
+          } catch {
+            /* agent 还没写出来 */
+          }
+        }
+        if (payload === null) {
+          /* 没等到新结果：有旧的就先用旧的，但把错误如实记上 */
+          const stale = readJsonFile(statusFile)
+          if (stale && stale.data) {
+            healthState.data = stale.data
+            healthState.cachedAtMs = Number(stale.builtAtMs ?? 0) || null
+            healthState.source = { cmd: 'hostbridge(旧缓存): md_tools status --json', rc: 0, ms: null }
+          }
+          healthState.lastError = '宿主桥 70s 内没有新结果：hostbridge agent 是否在跑？（' + bridge + '）'
+        } else {
+          healthState.data = payload.data ?? null
+          healthState.cachedAtMs = nowMs()
+          healthState.lastMs = Number(payload.ms ?? 0) || null
+          healthState.source = { cmd: 'hostbridge: md_tools status --json', rc: 0, ms: healthState.lastMs }
+          saveJson(healthFile, {
+            data: healthState.data,
+            cachedAtMs: healthState.cachedAtMs,
+            lastMs: healthState.lastMs,
+            source: healthState.source,
+          })
+        }
+        healthState.running = false
+        healthState.startedAt = null
+      })()
+      return { ok: true, started: true, mode: 'hostbridge' }
+    }
+
     void (async () => {
       const r = await runCli(mdToolsBin, ['status', '--json'], { cwd: repoRoot, timeoutMs: 180_000 })
       const env = parseEnvelope(r.stdout)
@@ -1593,11 +1718,11 @@ export async function start(ctx, config = {}) {
     }
   }
 
-  /** 整树 kill（Windows：taskkill /T /F；python 子进程树必须整棵杀，否则留孤儿）。 */
+  /** 整树 kill（Windows：taskkill /T /F；POSIX：进程组 SIGKILL —— 见 killTreePid）。 */
   const killTree = async (pid) => {
     if (!Number.isInteger(pid) || pid <= 0) return { ok: false, reason: 'bad_pid' }
-    const r = await runCli('taskkill', ['/pid', String(pid), '/T', '/F'], { cwd: repoRoot, timeoutMs: 20_000 })
-    return { ok: true, rc: r.rc, stdout: r.stdout.trim(), stderr: r.stderr.trim() }
+    const r = await killTreePid(pid)
+    return { ok: true, rc: r.rc, stdout: String(r.stdout ?? '').trim(), stderr: String(r.stderr ?? '').trim() }
   }
 
   /**
@@ -1845,6 +1970,13 @@ export async function start(ctx, config = {}) {
     if (!meta.engines.includes(engine)) {
       return { ok: false, error: 'bad_args', message: `engine 必须是 ${meta.engines.join(' | ')}` }
     }
+    /* fail-closed：容器里没有 python 时明确拒绝，不报「已启动」却什么都没跑 */
+    if (!existsSync(pythonBin)) {
+      return {
+        ok: false, error: 'python_missing',
+        message: `监测引擎需要 python，但 ${pythonBin} 不存在（P0 容器内不含 python；请用宿主 Node 跑 standalone.mjs）`,
+      }
+    }
     const interval = Number(body?.interval ?? 300)
     if (!Number.isFinite(interval) || interval < 30) {
       return { ok: false, error: 'bad_args', message: 'interval 必须 ≥ 30 秒' }
@@ -1879,6 +2011,7 @@ export async function start(ctx, config = {}) {
       child = spawn(pythonBin, args, {
         cwd: appsDir,
         windowsHide: true,
+        detached: process.platform !== 'win32',
         stdio: ['ignore', out, out],
         env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
       })
@@ -1993,12 +2126,33 @@ export async function start(ctx, config = {}) {
     if (!meta.engines.includes(engine)) {
       return { ok: false, error: 'bad_args', message: `engine 必须是 ${meta.engines.join(' | ')}` }
     }
+    if (!existsSync(pythonBin)) {
+      return {
+        ok: false, error: 'python_missing',
+        message: `monitor/once 需要 python，但 ${pythonBin} 不存在（P0 容器内不含 python；请用宿主 Node 跑 standalone.mjs）`,
+      }
+    }
     const paths = monitorPaths(market, slug)
     mkdirSync(paths.root, { recursive: true })
     const args = ['-m', meta.module, '--strategy', strategy, '--once', '--json', '--root', paths.root]
     if (market === 'crypto') args.push('--engine', engine)
     const r = await runCli(pythonBin, args, { cwd: appsDir, timeoutMs: 300_000 })
     const env = parseEnvelope(r.stdout)
+    /* stdout 有内容却解析不出 envelope ⇒ 多半是上游输出了非标准 JSON（Python 的 NaN/Infinity）。
+       如实回传错误，不假装 record=null 是「没跑」。 */
+    const envelopeError = env === null && r.stdout.trim() !== ''
+      ? 'stdout 不是合法 JSON（上游可能输出了 NaN/Infinity 等非标准 JSON）'
+      : null
+    const debug = process.env.ADATA_CONSOLE_DEBUG === '1'
+      ? {
+        python: pythonBin,
+        cwd: appsDir,
+        stdoutLen: r.stdout.length,
+        stdoutTail: r.stdout.slice(-400),
+        stderrLen: r.stderr.length,
+        stderrTail: r.stderr.slice(-400),
+      }
+      : undefined
     return {
       ok: env?.ok === true,
       rc: r.rc,
@@ -2006,8 +2160,10 @@ export async function start(ctx, config = {}) {
       timedOut: r.timedOut,
       slug,
       record: env?.record ?? null,
+      envelopeError,
       stderrTail: r.stderr.trim().split(/\r?\n/).slice(-4).join('\n'),
       paths: { root: paths.root, jsonl: paths.jsonl },
+      ...(debug === undefined ? {} : { debug }),
     }
   }
 
@@ -2057,7 +2213,7 @@ export async function start(ctx, config = {}) {
   })
 
   /** 路径栅栏：只允许 `报告\回测` 与 `报告\仪表台` 两个根下的真实文件。 */
-  const allowedRoots = () => [reportRoot, path.resolve('E:\\A-data\\报告\\仪表台')]
+  const allowedRoots = () => [reportRoot, path.resolve(repoRoot, '报告', '仪表台')]
   const insideAllowed = (full) => {
     const normalized = path.resolve(full)
     return allowedRoots().some((root) => normalized === root || normalized.startsWith(root + path.sep))
@@ -2270,6 +2426,62 @@ export async function start(ctx, config = {}) {
         }
         const type = CONTENT_TYPES[path.extname(full).toLowerCase()] ?? 'application/octet-stream'
         return send(res, 200, type, buf, { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" })
+      }
+
+      /* ---- 策略家族精确分类覆盖表（Javes 产出；读不到 ⇒ found:false，前端自动聚类兜底） ----
+         这是「只读一个外部 JSON」的最小读取机制：不硬编码任何分组，换表不用改代码。 */
+      if (action === 'groups') {
+        const candidates = []
+        const explicit = String(process.env.ADATA_CONSOLE_GROUP_OVERRIDES ?? '').trim()
+        if (explicit !== '') candidates.push(path.resolve(explicit))
+        candidates.push(path.join(repoRoot, '工作区', '策略家族分类_20261203', 'group_overrides.json'))
+        if (typeof stateDir === 'string' && stateDir !== '') candidates.push(path.join(stateDir, 'group_overrides.json'))
+        const tried = []
+        for (const file of candidates) {
+          tried.push(file)
+          if (!existsSync(file)) continue
+          try {
+            const doc = readJsonUtf8(file)
+            const raw = doc !== null && typeof doc === 'object' && doc.overrides !== undefined && doc.overrides !== null
+              && typeof doc.overrides === 'object'
+              ? doc.overrides
+              : (doc !== null && typeof doc === 'object' ? doc : {})
+            const overrides = {}
+            for (const [key, value] of Object.entries(raw)) {
+              if (typeof value === 'string' && value !== '') overrides[key] = value
+            }
+            return sendJson(res, 200, {
+              schema: 1,
+              ok: true,
+              found: true,
+              path: file,
+              source: (doc !== null && typeof doc === 'object' && doc.source) ? String(doc.source) : 'group_overrides.json',
+              generatedAt: (doc !== null && typeof doc === 'object' && doc.generated_at) ? String(doc.generated_at) : null,
+              count: Object.keys(overrides).length,
+              overrides,
+            })
+          } catch (error) {
+            return sendJson(res, 200, {
+              schema: 1,
+              ok: false,
+              found: true,
+              path: file,
+              error: 'parse_failed',
+              message: 'group_overrides.json 解析失败：' + String(error),
+              count: 0,
+              overrides: {},
+            })
+          }
+        }
+        return sendJson(res, 200, {
+          schema: 1,
+          ok: true,
+          found: false,
+          tried,
+          count: 0,
+          overrides: {},
+          source: 'auto（没有覆盖表，用自动聚类）',
+        })
       }
 
       /* ---- P1-2：数据健康（GET 纯读缓存，POST 才采集）---- */

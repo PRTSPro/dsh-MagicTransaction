@@ -32,6 +32,30 @@ fn norm(v: &mut Value) {
     }
 }
 
+/// 把 fixture 目录之前的绝对前缀统一成 `<FIXTURE>`（2026-12-02，worktree 并行 MVP-2）。
+///
+/// 值级归一 = **与仓根、与分隔符（`\\` `/`）都无关**：golden 内嵌生成机路径
+/// `E:\\A-data\\apps\\...`，在 `E:\\A-data-wt\\<lane>` 下必红 —— 假红，不是回归。
+/// 只在测试侧归一，生产输出不动。
+fn scrub_str(s: &str) -> Option<String> {
+    let fwd = s.replace('\\', "/");
+    let i = fwd.find("tests/fixtures/")?;
+    Some(format!("<FIXTURE>/{}", &fwd[i..]))
+}
+
+fn scrub(v: &mut Value) {
+    match v {
+        Value::String(s) => {
+            if let Some(n) = scrub_str(s) {
+                *s = n;
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(scrub),
+        Value::Object(m) => m.values_mut().for_each(scrub),
+        _ => {}
+    }
+}
+
 fn canon(v: Value) -> String {
     let mut v = v;
     norm(&mut v);
@@ -121,11 +145,11 @@ fn run_case(case: &str) {
             .expect("read stdout.golden"),
     )
     .expect("stdout.golden json");
-    assert_eq!(
-        canon(Value::Array(gots)),
-        exp_stdout.to_string(),
-        "[{case}] stdout diff"
-    );
+    let mut gv = Value::Array(gots);
+    scrub(&mut gv);
+    let mut ev = exp_stdout;
+    scrub(&mut ev);
+    assert_eq!(canon(gv), canon(ev), "[{case}] stdout diff");
 
     let got_f = canon(build_state(&work));
     let exp_f: Value = serde_json::from_str(
@@ -133,7 +157,11 @@ fn run_case(case: &str) {
             .expect("read files.golden"),
     )
     .expect("files.golden json");
-    assert_eq!(got_f, exp_f.to_string(), "[{case}] state files diff");
+    let mut gf = serde_json::from_str::<Value>(&got_f).expect("state json");
+    scrub(&mut gf);
+    let mut ef = exp_f;
+    scrub(&mut ef);
+    assert_eq!(gf.to_string(), ef.to_string(), "[{case}] state files diff");
 }
 
 #[test]

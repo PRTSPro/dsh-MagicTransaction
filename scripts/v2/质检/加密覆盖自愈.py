@@ -433,15 +433,25 @@ def mark_step(cur: dict, day: str, step: str, **extra) -> None:
     cur.setdefault(day, {})[step] = {"at": _now_iso(), **extra}
 
 
-def build_day_jobs(k: dict, s: dict, todo_days: list, *, today: date) -> tuple[list, dict]:
+def build_day_jobs(k: dict, s: dict, todo_days: list, *, today: date,
+                   raw_has=None) -> tuple[list, dict]:
     """把缺口排成**按天**的作业（最老优先，每天内部固定步序）。
 
     每天 steps 顺序：`vision`(kline 8 档，静态站) → `rest_stats`(统计族 1h，REST) →
     `metrics_chain`(5m：metrics 原始层 → metrics_5m 事实层 → 三族 5m 事实层) →
     `fact`(事实层落当日档) → `land`(业务层 load-day)。
     后两步是修「只补原始层、复检读业务层 ⇒ 永远看不到改善」的结构性缺陷。
+
+    🔴 2026-12-02（DEF-20261120-06，Datafix 提案 A）：`raw_has(day) -> bool` 给定时，
+    5m 链改为**只查不取**：
+      · 原始层**没有** metrics 档 ⇒ 不排 `metrics_raw/metrics_fact/stats_fact`，
+        记 `deferred_raw`（**仍算缺口 ⇒ 复检照旧 rc=1**），交同相位的 b5 补；
+      · 原始层**有** ⇒ 只排 `metrics_fact/stats_fact`（b5 每天已下同一批 522 个文件，
+        b6 再下一遍是重复；今天 14:00 实测 b5 rc=1 时 b6 只跑 24s 就是这个依赖）。
+    `raw_has=None` ⇒ **逐字保持旧行为**（自检/旧调用不受影响）。
     """
-    plan = {"vision": [], "rest_stats": [], "metrics_chain": [], "land": [], "unrecoverable": []}
+    plan = {"vision": [], "rest_stats": [], "metrics_chain": [], "land": [],
+            "unrecoverable": [], "deferred_raw": []}
     jobs = []
     for d in todo_days:
         steps: list[dict] = []
@@ -471,11 +481,17 @@ def build_day_jobs(k: dict, s: dict, todo_days: list, *, today: date) -> tuple[l
                 plan["unrecoverable"].append({"day": d, "dataset": t, "period": "5m",
                                               "why": "超 30 天墙（源侧已删）⇒ 永久不可补"})
         if ok5:
-            steps.append({"step": "metrics_raw", "day": d, "datasets": ["metrics"]})
-            steps.append({"step": "metrics_fact", "day": d, "datasets": ["metrics_5m"]})
-            steps.append({"step": "stats_fact", "day": d, "datasets": ok5})
-            plan["metrics_chain"].append({"day": d, "datasets": ok5})
-            ds_touch.add("metrics_5m")
+            if raw_has is not None and not raw_has(d):
+                # 原始层没有 metrics 档 ⇒ **只查不取**：不排三件套，记缺口，交 b5 补
+                plan["deferred_raw"].append({"day": d, "datasets": ok5,
+                                             "why": "原始层无 metrics 档 ⇒ 交同相位 b5（只查不取）"})
+            else:
+                if raw_has is None:
+                    steps.append({"step": "metrics_raw", "day": d, "datasets": ["metrics"]})
+                steps.append({"step": "metrics_fact", "day": d, "datasets": ["metrics_5m"]})
+                steps.append({"step": "stats_fact", "day": d, "datasets": ok5})
+                plan["metrics_chain"].append({"day": d, "datasets": ok5})
+                ds_touch.add("metrics_5m")
         if steps:
             steps.append({"step": "fact", "day": d, "datasets": sorted(ds_touch)})
             steps.append({"step": "land", "day": d})
@@ -619,6 +635,24 @@ def _selftest() -> int:
                          "datasets": ["open_interest"]}, budget_left=300)
     chk.append(("5m 派生链调的是**既有资产**（归档源 + 统计族派生）",
                 (ARCHIVE in _a1) and (DERIVE_STATS in _a2) and (JOIN not in _a1), (_a1[:2], _a2[:2])))
+    # 🔴 2026-12-02（DEF-20261120-06 方案 A）：`raw_has` 三向 —— 缺 raw / 有 raw / 兼容旧行为。
+    #    负例化身：把分支写反（缺 raw 仍排 metrics_raw，或有 raw 也排 metrics_raw）⇒ 下面立刻红。
+    _k5 = {("open_interest", "2026-11-18", "5m"): 0}
+    _j_off, _p_off = build_day_jobs(_k5 and {}, _k5, ["2026-11-18"], today=date(2026, 11, 19),
+                                    raw_has=lambda d: False)
+    _s_off = [x["step"] for x in (_j_off[0]["steps"] if _j_off else [])]
+    chk.append(("方案A：原始层**缺** ⇒ 不排 metrics_raw/fact/stats_fact、记 deferred_raw（该日无活可干 ⇒ steps 空）",
+                ("metrics_raw" not in _s_off) and ("metrics_fact" not in _s_off)
+                and len(_p_off.get("deferred_raw") or []) == 1 and _s_off == [],
+                (_s_off, len(_p_off.get("deferred_raw") or []))))
+    _j_on, _p_on = build_day_jobs(_k5 and {}, _k5, ["2026-11-18"], today=date(2026, 11, 19),
+                                  raw_has=lambda d: True)
+    _s_on = [x["step"] for x in (_j_on[0]["steps"] if _j_on else [])]
+    chk.append(("方案A：原始层**有** ⇒ 只排 fact/stats（**不**再下 metrics_raw，b5 已下同一批）",
+                ("metrics_raw" not in _s_on) and _s_on[:2] == ["metrics_fact", "stats_fact"]
+                and not (_p_on.get("deferred_raw") or []), _s_on))
+    chk.append(("方案A：`raw_has=None` ⇒ 逐字保持旧步序（自检/旧调用不受影响）",
+                _steps[:3] == ["metrics_raw", "metrics_fact", "stats_fact"], _steps[:3]))
     # 游标：证据在 ⇒ 认；证据没了 ⇒ 不认（陈旧 done 是这个方案唯一的风险，必须能红）
     _cur = {}
     mark_step(_cur, "2026-11-18", "vision", datasets=["kline"])
@@ -857,7 +891,13 @@ def _run(argv: list) -> int:
     todo_days = all_days[:max_days]
     log(f"  本轮处理 {len(todo_days)} 天（共 {len(all_days)} 天待补）：{todo_days}")
 
-    jobs, plan = build_day_jobs(k, _s_run, todo_days, today=today)
+    # 🔴 2026-12-02（DEF-20261120-06）：5m 链**只查不取** —— 原始层没有 metrics 档就不排
+    #    metrics_raw/fact/stats_fact（记 deferred_raw，仍算缺口），有就只排派生两步。
+    #    紧急回旧行为：环境变量 `ADATA_REFETCH_RAW=1`（等价提案里的 `--refetch-raw`，
+    #    不走 CLI 是为了不动 guard_argv 的白名单）。
+    _refetch_raw = __import__("os").environ.get("ADATA_REFETCH_RAW", "").strip() not in ("", "0", "false")
+    jobs, plan = build_day_jobs(k, _s_run, todo_days, today=today,
+                                raw_has=(None if _refetch_raw else (lambda d: _raw_has(d, "metric"))))
     if not land:                       # `--no-land`：手动指定"只补原始层/派生层，不入库"
         for _j in jobs:
             _j["steps"] = [x for x in _j["steps"] if x["step"] not in LAND_STEPS]
@@ -865,7 +905,8 @@ def _run(argv: list) -> int:
         log("  ⚠ --no-land：本轮**不**跑 fact/land ⇒ 复检（读业务层）不会看到改善，属预期")
     log(f"  计划：vision {len(plan['vision'])} 组｜REST 1h {len(plan['rest_stats'])} 项"
         f"｜5m 派生链 {len(plan['metrics_chain'])} 天｜落地 {len(plan['land'])} 天"
-        f"｜不可补 {len(plan['unrecoverable'])} 项")
+        + (f"｜**5m 延后(原始层缺→b5) {len(plan['deferred_raw'])} 天**" if plan.get("deferred_raw") else "")
+        + f"｜不可补 {len(plan['unrecoverable'])} 项")
     if dry:
         log(json.dumps(plan, ensure_ascii=False, indent=1))
         if as_json:

@@ -51,7 +51,7 @@
 | CLI 接口规范（envelope schema=1 / 退出码 0-3 / status 口径） | `.agents/docs/CLI接口规范.md`（§6 = 帮助与参数守卫现状） |
 | **★ CLI 清单（有哪些 CLI、怎么调、有没有 `--help`/`--json`）** | `.agents/docs/CLI清单.md`（机械生成：`质检\CLI体检.py --write-doc`；判据 = 门禁「CLI 契约」域）。**统一入口 = `%PY% scripts\v2\adata.py <域> <动词>`**（`adata help` 列出全部；域/命令唯一真相 = `scripts\v2\CLI注册表.py`，判据 = 门禁「CLI 注册表」域） |
 | **契约冻结清单**（envelope / 挂载层 / 语义契约，**只许加不许改**；判据门禁「契约兼容性」域） | `.agents/docs/契约冻结清单.md` |
-| **已知陷阱**（**规则版**：13 节 / 201 条可执行约束（`grep -c '^- \*\*'` 实测），命中场景先按节查；台账判据 = 门禁「陷阱台账」域） | `.agents/docs/已知陷阱.md`（历史事故叙事 → `.agents/docs/history\`）|
+| **已知陷阱**（**规则版**：13 节 / 202 条可执行约束（`grep -c '^- \*\*'` 实测），命中场景先按节查；台账判据 = 门禁「陷阱台账」域） | `.agents/docs/已知陷阱.md`（历史事故叙事 → `.agents/docs/history\`）|
 | **历史档**（域演进/结案/迁移方案与调研/早期决策留档；**不是现行口径**）· 时间线索引 | `.agents/docs/history/README.md` |
 | **★ 全项目门禁 / 交付前自检**（**分档**：默认 `--affect P`；全量=`--full --yes`（无旗标/单独 `--fast`/非 tty 无 `--yes` ⇒ rc=2 拒绝）；域数/耗时见 `--dry-run --full`；任一域硬失败即 rc=1）🔴 **全量不是"保险"，见 5b** | `%PY% scripts\v2\质检\门禁.py --affect P\|--sec\|--dev\|--only 名\|--full --yes`；域清单 → `.agents/docs/门禁域清单与演进.md` |
 | **门禁域清单**（每域叫什么 / 判据 / 抓什么 / 演进）· **B0~B4 结案** | `.agents/docs/门禁域清单与演进.md` + `.agents/docs/history/门禁重构_B0-B4_结案.md` |
@@ -75,7 +75,7 @@
 | **ETF 域**（迁移口径 / 单位归一 / 池族 / 池调参 / 已知缺陷） | `.agents/docs/ETF域迁移与池子系统.md` |
 | **期货域**（6 表 / 夜盘归属 / 1 万元档品种 / 源事实与硬限制 / F1~F9） | `.agents/docs/期货域.md` |
 | **研报域**（东财全市场枚举 / PDF→markdown / 5 派生表 / R1~R10） | `.agents/docs/研报系统.md` |
-| **实盘信号台**（apps\live：候选清单 / 持仓台账 / manage 退出建议 / T+1 复盘）· **实盘容器化**（Docker + 腾讯云两容器；**加密 5m 事件引擎** `ADATA_CRYPTO_MODE=intraday`，风控档 `intraday` = **testnet-only** 5x/3.80；**策略外置 `<state>/strategies` + `deploy-strategy` 一条命令换策略**）。🔴 **信号=建议、持仓=事实、不自动下单** | `.agents/docs/实盘系统设计.md` + `.agents/docs/实盘容器化.md` |
+| **实盘信号台**（apps\live：候选清单 / 持仓台账 / manage 退出建议 / T+1 复盘）· **实盘容器化**（🔴 **一策略一容器**：PID 1 = 决策进程、刷新是容器内守护；healthcheck 同时判决策轮 / 信号表 mtime / 刷新进程存活；**运行期不依赖 lake** —— 数据面 = 卷里 `market.duckdb`（构建期 4.24MB 快照 + 交易所 API 增量，多空比/持仓量**只能回溯 30 天**）；`stale_policy=hold` 陈旧只停新开仓、不平仓；**服务器 crypto 容器已删、只剩 ashare**；换策略 = `<state>/strategies` + `deploy-strategy` 一条命令）。🔴 **信号=建议、持仓=事实、不自动下单** | `.agents/docs/实盘系统设计.md` + `.agents/docs/实盘容器化.md` |
 | **★ 系统定义：投资系统总纲**（系统 / 铁律 / 资产类别 / 七层链路 / **三模式设计§6**）—— 改结构、加资产类别、接手项目**先读它** | `.agents/docs/投资系统总纲.md` |
 | 技能：数据层 `data-cli` / 备份 `backup-cli` / 策略文件 `strategy-dev` / 回测 `backtest-cli` / 股票池 `pool-cli` / 加密 `crypto-cli` / 公告 `ann-cli` / 研报 `rep-cli` / 期货 `fut-cli` / 因子 `alpha-cli` / 实盘 `live-cli` / 投研台 `investment-desk` / 日志 `log-cli` / 数据源 `free-source-data` / 文档同步 `doc-sync` / 深度审查 `deep-review` / 每日复盘 `daily-review` / 预设 `mode-preset` / 岗位 `staff-mode`/`dev-mode`/`prod-mode` / 协作 `team-collab` / `/mtw` | `.agents/skills/<名字>/SKILL.md` |
 | **★ 缺陷单库**（`工作区\缺陷单\<YYYYMMDD>-NN>\`；载体 `scripts\v2\缺陷单.py`；判据门禁「缺陷单域」D1~D8，**D6 = 验收判据指纹被改即判红**） | `工作区\缺陷单\README.md` + 技能 `team-collab` §4 |
@@ -288,7 +288,7 @@ A 股分钟级行情库：**后复权 1min（35 亿行级 × 4,300+ 交易日；
 ### Rust 引擎（`scripts\md_tools\`）
 
 - 判据：长期重复运行的计算/写入 → Rust，单二进制制品模式，日更运维永不触发编译。
-- 高频子命令（12 条，全清单见 `CLI清单.md` §1）：`status` · `build-biz` / `build-ind` / `query-ind` · `lake-maintain` · `backup` · `alpha` · `crypto` · `kb` · `rep`。
+- 高频子命令（**11 在役 + 1 退役（`mirror`，登记在册、调用即 rejected）**，全清单见 `CLI清单.md` §1）：`status` · `build-biz` / `build-ind` / `query-ind` · `lake-maintain` · `backup` · `alpha` · `crypto` · `kb` · `rep`。
   ⚠️ `strategy pool|backtest` 是独立二进制 `strategy.exe`；`派生频率落地` 是 Python（`scripts\v2\落地\`）— 都不在 `md_tools` 里。
   全部支持 `--json`（envelope `schema=1` 走 stdout）
   + 退出码 `0/1/2/3`（bad_args→2 / rejected·db_locked→1）；未知参数 fail fast；子命令级 `--help` 可用。

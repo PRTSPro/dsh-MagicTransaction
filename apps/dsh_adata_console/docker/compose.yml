@@ -1,0 +1,51 @@
+# A-data 仪表台 · 独立前端服务（P0）
+#
+# 用法（在 apps/dsh_adata_console/docker 下）：
+#   docker compose -f compose.yml up -d --build
+#   浏览器打开 http://127.0.0.1:8787
+#
+# 数据只读挂载：报告 / 工作区 / apps\strategy（DSH 插件里用来定位「当前工作区策略文件」）。
+# 索引缓存走命名卷 adata-console-state，容器重启后自动重建索引。
+# 端口可在宿主侧用 ADATA_CONSOLE_HOST_PORT 覆盖（避免和本机原生服务抢 8787）。
+name: adata-console
+
+services:
+  console:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: adata-console:dev
+    container_name: adata-console
+    restart: unless-stopped
+    ports:
+      # 🔴 2026-12-03 定稿：单一发布 0.0.0.0:8787（不写具体 IP）。
+      # 原因：Docker Desktop 发布到「具体 IP」时会在内部回环端口（127.0.0.1:32xxx）bind 失败
+      #       （failed to bind host port ... address already in use，连试多次复现），换成默认发布即稳定。
+      # 访问控制靠 Windows 防火墙（Private 放行 TCP 8787，见 README §局域网访问），不靠 IP 绑定。
+      - "${ADATA_CONSOLE_HOST_PORT:-8787}:8787"
+    environment:
+      ADATA_CONSOLE_HOST: "0.0.0.0"
+      ADATA_CONSOLE_PORT: "8787"
+      ADATA_CONSOLE_TOKEN: "${ADATA_CONSOLE_TOKEN:-}"
+      ADATA_CONSOLE_REPO_ROOT: "/data/repo"
+      ADATA_CONSOLE_STATE_DIR: "/data/state"
+      # 监测实例根放可写卷（容器里没有 python ⇒ 会返回缺解释器，但至少不因只读目录 500）
+      ADATA_CONSOLE_MONITOR_ROOT: "/data/state/console_monitor"
+    volumes:
+      - ../../../报告:/data/repo/报告:ro
+      - ../../../工作区:/data/repo/工作区:ro
+      # 整包 apps + scripts 只读挂载：门禁.py / live CLI 要按仓内相对路径找模块与数据
+      - ../../../apps:/data/repo/apps:ro
+      - ../../../scripts:/data/repo/scripts:ro
+      # 数据健康宿主桥：host 侧 hostbridge.ps1 写 status.json，容器写 status.request（双向）
+      - ../../../_state/console_hostbridge:/data/hostbridge
+      - adata-console-state:/data/state
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+volumes:
+  adata-console-state:

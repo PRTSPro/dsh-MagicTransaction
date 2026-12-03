@@ -480,7 +480,11 @@ def case_C1i_pagination_depth_guard() -> list:
     finally:
         mod.fetch_page = orig
 
-    # ② 上限由首页推出：声明 60 条（2 页）但每页都返回**新**数据 ⇒ 应在 max_pages=4 处停下
+    # ② 上限由首页推出：声明 60 条（2 页）但每页都返回**新**数据 ⇒ 应在 max_pages 处停下。
+    #   🔴 2026-12-02（DEF-20261130-01）：余量由模块常量 `PAGE_MARGIN` 决定，**不再写死 2** ——
+    #   实测 11-24/27 首页声明少算 7/8 页 ⇒ 余量 2 会静默丢 164/200 条。判据仍是同一条
+    #   「上限由首页声明推出、不随 page 增长」，只是把"余量"从字面量改成**可审计的常量**
+    #   （常量被人改回 2 ⇒ 本条仍绿，但取值断言会跟着变 —— 所以同时断言它 ≥ 覆盖实测缺口所需的 8）。
     calls2 = []
 
     def fake_never_dup(day, page, retries=3, plate=""):
@@ -493,13 +497,17 @@ def case_C1i_pagination_depth_guard() -> list:
     finally:
         mod.fetch_page = orig
 
+    _margin = int(getattr(mod, "PAGE_MARGIN", 2))
     return [
         ("C-1i 越界页整页重复 ⇒ 立即停（不再白翻到 4000 页）",
          len(rows1) == 60 and sizes1 == [30, 30, 30] and max(calls1) == 3,
          f"rows={len(rows1)} sizes={sizes1} 最大页={max(calls1)}（期望 60 / [30,30,30] / 3）"),
         ("C-1i 页数上限由首页声明推出、不随 page 增长",
-         max(calls2) == 4,
-         f"最大页={max(calls2)}（期望 4 = ceil(60/30)+2；旧实现永不触发）"),
+         max(calls2) == 2 + _margin,
+         f"最大页={max(calls2)}（期望 {2 + _margin} = ceil(60/30)+PAGE_MARGIN({_margin})；"
+         f"旧实现永不触发）"),
+        ("C-1i 页数余量 ≥ 8（覆盖 11-24/27 实测少算的 7/8 页；改回 2 会静默丢 164/200 条）",
+         _margin >= 8, f"PAGE_MARGIN={_margin}"),
         ("C-1i 分流阈值存在（接口单查询上限 3000 条/100 页）",
          getattr(mod, "PLATE_SPLIT_MIN", 0) > 0,
          f"PLATE_SPLIT_MIN={getattr(mod, 'PLATE_SPLIT_MIN', None)}"),

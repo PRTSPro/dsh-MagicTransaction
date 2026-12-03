@@ -6516,8 +6516,8 @@ def main(argv: list) -> int:
                         log(f"  funding {m:%Y-%m} 标记价**后置补值**：补上 {_mp_fix['filled']} 行"
                             f"（对 {_mp_fix['pairs']} 个(标的,日)、仍无效 {_mp_fix['still_bad']}；"
                             f"原始层缺档 {_mp_fix['no_raw']}、解析失败 {_mp_fix['bad']}）")
-                    for _k in ("filled", "still_bad", "no_raw", "bad"):
-                        agg2["mp_raw_" + _k] = agg2.get("mp_raw_" + _k, 0) + int(_mp_fix.get(_k) or 0)
+                    for _mpk in ("filled", "still_bad", "no_raw", "bad"):
+                        agg2["mp_raw_" + _mpk] = agg2.get("mp_raw_" + _mpk, 0) + int(_mp_fix.get(_mpk) or 0)
                 except Exception as _e:                            # noqa: BLE001
                     # 后置补值失败**不许**抹掉 funding 已落库的成果（与 daily 兜底同族）
                     log(f"  ⚠️ funding {m:%Y-%m} 标记价后置补值异常（funding 已落库，不回滚）："

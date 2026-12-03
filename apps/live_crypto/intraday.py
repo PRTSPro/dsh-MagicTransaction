@@ -410,6 +410,9 @@ def load_spec(strategy_path: str | None = None, *,
             "max_positions": int((live.get("risk") or {}).get("max_positions")
                                  or len(symbols)),
             "depth_prio": int(prm.get("depth_prio", 0)),
+            # 🔴 2026-12-03：策略可声明「持仓型」的陈旧处置口径（见 magic._stale_policy）。
+            #    缺省 None ⇒ 引擎按 expire（= 2026-12-03 之前的行为）——**默认不许变**。
+            "stale_policy": (str((live or {}).get("stale_policy") or "").strip().lower() or None),
             "layer_of": {}, "layers": {},
             "params": prm, "mode": "target_weight",
             "legs": legs,

@@ -4,7 +4,87 @@
 P0 只做「**策略研发**」这一页（策略清单 / 版本链 / 回测可视化 / 画布）。
 
 本包是 **Host 半**：进程内**只读**扫描 `报告\回测` 产物、建索引缓存、经 `/adata-console` 路由供数。
-界面（会话顶部「仪表台」tab）在独立包 `@local/dsh-adata-console-ui`（原因见 `ui/README.md`）。
+界面（**左侧栏「仪表台」入口 + 全页面**）在独立包 `@local/dsh-adata-console-ui`（原因见 `ui/README.md`）。
+
+## 独立前端服务（P0，2026-12-03）
+
+同一份代码可以在 **DSH 之外**跑成独立 HTTP 服务（老板 2026-12-03 令：独立端口打开 + DSH 以插件打开同一端口）：
+
+```powershell
+# 本机（Windows）：默认 http://127.0.0.1:8787
+node apps\dsh_adata_console\standalone.mjs
+
+# 容器（Docker）：docker/ 下有 Dockerfile + compose.yml
+cd apps\dsh_adata_console\docker
+docker compose -f compose.yml up -d --build
+```
+
+- **一份后端**：`standalone.mjs` 给 `engine.js` 一个最小假 ctx（`logger` / `effect` / `webServer.register` /
+  `connection.requestRejection`），路由与 API 与 DSH 插件**完全相同** —— 不存在两套后端。
+- **一份前端**：`ui/standalone.html` + 平台垫片把 `ui/client.js`（原本走 `window.__ModuleLoader__` + `ctx.slots`）
+  原样跑在普通页面里；React 19 由 `ui/vendor/react-dom-bundle.min.js` 自带（esbuild 打包，见 `ui/vendor/` 的 LICENSE）。
+- **端口/鉴权**：默认只绑 `127.0.0.1:8787`；设 `ADATA_CONSOLE_TOKEN` 后所有请求要带令牌
+  （`x-adata-console-token` 头 / `adata_console_token` cookie / 首次 `?token=` 进门，`/healthz` 永远免鉴权）。
+- **访问入口**：compose 单一发布 `0.0.0.0:8787`（访问控制靠 Windows 防火墙 Private 放行，不靠 IP 绑定）——
+  本机 `http://127.0.0.1:8787/`、局域网 `http://192.168.1.100:8787/`、tailnet `http://192.0.2.11:8787/`；
+  MagicDNS 备用 `http://console.tailnet.example:8788/`（`tailscale serve`，不依赖防火墙）。
+  细节与排障见 `docker/README.md` §局域网 / tailnet 访问。
+- **DSH 侧（2026-12-03 定稿）**：`ui/client.js` 用 `sidebar.panellist` 注册左侧栏入口（id `adata-console`），
+  并用 `main` 槽位挂整页组件 —— **原生渲染、不是 iframe**；顶部 `conversation.view` tab（含旧的「仪表台·独立」）
+  **已全部移除**。日常迭代只走这个原生入口；Docker 独立服务定位为**最终产品**，不再被 DSH 引用。
+- **数据**：容器里代码烘进镜像（版本化资产）、数据只读挂载（`报告` / `工作区` / `apps\strategy`），
+  索引缓存走命名卷 `/data/state`；容器重启后先载缓存、缓存失效自动重建。
+- **容器运行时（2026-12-03 补）**：基底换成 `adata-py-probe:1`（Python 3.13 + duckdb/pandas）并拷入 Node，
+  数据健康 / 门禁 / 实盘三页在容器内**真出读数**；`md_tools.exe` 是 Windows 二进制、容器里跑不了 ⇒
+  走**宿主桥**（宿主跑 `md_tools status --json` 写 `_state/console_hostbridge`，容器读结果）。
+
+## 策略研发页（2026-12-03 改造：家族树 / 交互图 / 绩效图）
+
+老板 2026-12-03 的口径：「这个页面承载的功能就是查看回测和绩效，把它做好」——主动功能（发起回测等）**冻结**，
+本轮只强化「看」。全部改动在 `ui/client.js`（DSH 插件与独立服务共用同一份），**不新增后端数据依赖**。
+
+**三栏**（`--adc-col-left` 320 / 中栏弹性 / `--adc-col-right` 356）：
+
+| 栏 | 内容 |
+|:--|:--|
+| 左 | **可折叠家族树**（家族行显示成员数 + run 合计；搜索时自动全展开），虚拟滚动（`VirtualList`，520 条不卡） |
+| 中 | **关键 6 数**（收益/年化/回撤/夏普/成交/胜率）→ 主图（多线 + 十字光标）→ 回撤三要素 → 月度热力图/收益分布 → 滚动指标 → 报告与产物 |
+| 右 | 版本链（保留原样）+ **Run 表**（列：时间/收益/夏普/回撤/成交，表头可排序、可筛 run） |
+
+**家族分组**：默认**自动聚类** = 去掉市场前缀（`crypto_`/`btc_`/`etf_`/`fut_`/`ashare_`/`idx_`）后按
+**token 对齐的最长公共前缀**聚类，前缀覆盖 ≥2 个成员才算家族，否则算单例
+（实测 526 个策略目录 → 158 族 / 27 单例；Javes 用 520 个策略得 156 族 / 27 单例）。
+精确分类走覆盖表，**代码里不硬编码任何分组**：
+
+- 路由 `GET /adata-console/api/groups`（只读一个 JSON，返回 `{found, path, source, count, overrides}`）；
+- 查找顺序：`ADATA_CONSOLE_GROUP_OVERRIDES` → `工作区/策略家族分类_20261203/group_overrides.json` → `<stateDir>/group_overrides.json`；
+- 覆盖值：`策略名 → 家族名` 或 `策略名 → "__single__"`（判为独立）。读不到就 `found:false`，前端用自动聚类。
+
+**交互图**：`ui/client.js` 的 `InteractiveChart`，渲染用 **uPlot 1.6.31**（MIT，随包 vendor、**不走 npm**）：
+`ui/client.vendor-uplot.js` = `vendor/uPlot.iife.min.js` 的逐字节包装（第三方 UMD + `__ModuleLoader__` 外壳，
+与 K 线看板的 `client.vendor-klinecharts.js` 同一形态），由 `require.async('./client.vendor-uplot.js')` 首次画图才加载；
+样式内联进 `client.js` 的 CSS（DSH 侧没有外链 css），独立服务由 `standalone.mjs` 的 `/ui-chunks/*` 供给同一文件。
+**加载失败会退回手写 SVG（`LineChart`）**：十字光标/缩放降级，但绝不白屏。
+
+- 十字光标：吸附最近 bar，读数行显示「日期 + 每条线数值 + 相对第一条的超额」；
+- 缩放/平移/框选：滚轮以光标为锚点缩放、拖拽框选区间，松手显示该区间「收益 / 区间回撤」并可一键复位；
+- 多线叠加：默认「策略净值 + 第 1 条基准（等权）」，可加其它基准线、**其他策略的最新 run**（按本 run 日期轴前值填充、
+  各自归一到 1）；图例逐条开关。BTC 同时段只在基准里真有 BTC 序列时才能加 —— 没有就明说缺什么，**不造假线**。
+
+**绩效衍生指标（全部前端算，不新增后端字段）**：
+
+| 指标 | 口径 |
+|:--|:--|
+| 月度收益 | 月内末值 / 上月末值 − 1（首月用月内首值做基） |
+| 回撤段 | 连续 `dd<0` 一段 = 一次回撤；深度取段内最小 dd，恢复天数 = 谷底→回到 0 的自然日（未恢复记 null） |
+| 平均回撤 / 最长恢复 / 平均恢复 | 对回撤段取均值 / 最大 |
+| 滚动夏普 / 滚动波动 | 窗口 20/30/60/120 根 bar，年化 √252 |
+| 收益分布 | 21 个等宽箱的逐 bar 收益直方图 + 最好/最差单根 |
+| 权益峰值 / 距峰值 | `max(equity)` 与 `末值/峰值 − 1` |
+| 最好/最差/平均每笔、最长/平均持仓 | 读同一 run 目录的 `trades.json`（经 `/api/raw` 只读）；持仓用 FIFO 把 buy/sell 按标的配对 |
+
+⚠ `trades.json` 的 `pnl` 有 `null`（未实现）：**不能 `Number(null)`**（= 0，会把未实现盈亏混进平均），
+必须跳过 null —— 这个坑是离线对拍（同一 run 独立 Python 复算）抓到的。
 
 ## 它做什么 / 不做什么
 
@@ -33,7 +113,7 @@ P0 只做「**策略研发**」这一页（策略清单 / 版本链 / 回测可�
 | `GET /adata-console/api/monitor/runs?market=crypto` | **全部监测实例**（多策略并行）：slug / 策略 / 引擎 / 节奏 / running / pid / lastBar / lastTs / rounds / health；含旧根 `''`，按 lastTs 降序 |
 | `GET /adata-console/api/monitor/strategies?market=` | 可监测策略清单（按文件 mtime 降序，**mtime 相同时按 name 兜底**） |
 | `POST /adata-console/api/monitor/start` | 启动监测（body `{market,strategy,engine,interval,slug?}`）；`slug` 缺省 = 策略名（去 `.py`）；**同 slug 在跑、或同一策略已在别的 slug 跑 ⇒ fail-closed 返 `busy`**；同时运行上限 `ADATA_MONITOR_MAX_RUNS`（默认 4）。**带已停止实例的原 `slug` = 「继续」**：沿用同一目录/缓存，轮次从 `rounds` 接着算，不是新建 |
-| `POST /adata-console/api/monitor/stop` | 停掉一个实例（body `{market,slug}`；`slug` 省略时仅当恰好一个在跑才停，否则报 `bad_args` 并列出候选）；`taskkill /T /F` 整棵进程树 + 复核 pid 消失 |
+| `POST /adata-console/api/monitor/stop` | 停掉一个实例（body `{market,slug}`；`slug` 省略时仅当恰好一个在跑才停，否则报 `bad_args` 并列出候选）；**整棵进程树 kill**（Windows `taskkill /T /F`；POSIX 子进程以 `detached` 启动、`kill(-pid)` 进程组 SIGKILL）+ 复核 pid 消失 |
 | `POST /adata-console/api/monitor/once` | 只跑一轮（不常驻；body 同上，`slug` 决定用哪个实例的目录/状态）。**纯预览**：不写 `monitor.jsonl` / `monitor_prev.json` / `monitor_status.json`（2026-11-19 修，旧版会把实例改成 stopped） |
 | `POST /adata-console/api/monitor/remove` | **删除一个已停止的实例**（body `{market,slug}`）：连实例目录（缓存/日志/账本）一起删，返回 `{removed,files,bytes}`。**在跑的实例拒删（409 busy，先 stop）**；`slug` 必须非空且不越界（`../` 之类返 `bad_args`）；目录已不在 ⇒ `removed:false` 幂等 |
 | `GET /adata-console/api/health` · `gate/domains` · `gate/state` · `live` · `live/report` | 数据健康 / 门禁域清单与状态 / 实盘台账只读视图（`gate/run` 与 `health/refresh` 是显式 POST 动作） |
@@ -79,7 +159,7 @@ plugin_manager action=install_bundle target=E:\A-data\apps\dsh_adata_console\ui
 plugin_manager action=set_bundle target=@local/dsh-adata-console    enabled=false
 plugin_manager action=set_bundle target=@local/dsh-adata-console    enabled=true
 
-# 停用 / 恢复（Client 半 = 会话顶部那个 tab）
+# 停用 / 恢复（Client 半 = 左侧栏那个「仪表台」入口）
 plugin_manager action=set_bundle target=@local/dsh-adata-console-ui enabled=false
 plugin_manager action=set_bundle target=@local/dsh-adata-console-ui enabled=true
 

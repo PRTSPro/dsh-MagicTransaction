@@ -33,6 +33,8 @@
  *     `codeVersion` = 写这条记录的引擎代码版本（2026-11-20 起；**旧记录没有它 ⇒ 读侧 fail-open**）。
  *   · `runs.jsonl` = **终态**：一次 runTask 结束（或重启对账判为 `interrupted`）后一行，
  *     带 status / exitCode / endedAt / durationMs。⑫ 的「触发」口径以它为准。
+ *     2026-12-01（P2，Lead 批）起**每行都带 `engineId` / `enginePid`**（写这条终态的引擎实例），
+ *     事后归因不必再 join `runs_started.jsonl`；旧记录没有这两个字段 ⇒ 读侧 fail-open。
  */
 import {
   appendFileSync,
@@ -49,6 +51,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { execFile } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -170,6 +173,231 @@ function writeJsonAtomic(file, value) {
   const tmp = file + '.' + process.pid + '.tmp'
   writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8')
   renameSync(tmp, file)
+}
+
+/* ------------------------------------------------ 跨进程单例锁（2026-12-01） */
+
+/**
+ * 单例锁文件名 / 语义（DEF-20261201-08，Lead 2026-12-01 批）。
+ *
+ * 为什么需要它：两个 DSH host（desktop 与 `dsh web`，或排障时另起一份）共用同一
+ * `DSH_HOME` 并都启用本插件时，两个引擎各自 1s tick、按**同一份** `tasks.json` 触发
+ * 同一槽位 ⇒ 真双跑；后启动者还会覆盖 `state.json`、把先启动者的 `inFlight` 对账成
+ * `interrupted`。README §7.2 原先把「单实例」当架构假设 —— 这里把它变成机制。
+ *
+ * 判据（缺一条即红，测试见 test/engine-lock.test.mjs）：
+ *   · 无锁 ⇒ 建锁（`tmp+rename` 原子写）；
+ *   · 有锁、`pid` 活着且 `engineId` 不是自己 ⇒ **fail-closed 拒绝启动**（不写 `state.json`、不装调度）；
+ *   · 有锁但 `pid` 已死 ⇒ 接管：旧锁改名 `engine.lock.stale-<ts>` 留证，`tookOverFrom` 记旧值；
+ *   · stop/dispose 只删**自己持有**的锁（换手不误删）；
+ *   · **PID 复用**（pid 活着但不是本插件）按 fail-closed 拒绝 + 人工处置，**不自动接管**。
+ */
+const ENGINE_LOCK_NAME = 'engine.lock'
+
+function engineLockPath(stateDir) {
+  return path.join(stateDir, ENGINE_LOCK_NAME)
+}
+
+/** pid 是否活着：`kill(pid,0)`；Windows 上无权限（EPERM）同样说明进程存在。 */
+function pidAlive(pid) {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 0) return false
+  if (n === process.pid) return true
+  try {
+    process.kill(n, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+/* ---------------------------------------------------- 终止归因（DEF-20261130-05） */
+
+/** 本仓 CLI 的合法退出码语义；**其余一律视为异常终止**（只用于取证，不参与任何判定）。 */
+const NORMAL_EXIT_CODES = new Set([0, 1, 2, 3, 4])
+
+/**
+ * 是不是**异常终止**（Windows NTSTATUS 区间 0xC0000000+，或 -1/0xFFFFFFFF）。
+ *
+ * 🔴 只认这两种：`ADATA_SKIP` 的跳过码可以是**任意正整数**（实测 75 = memory/disk skip），
+ * 把"非 0~4"一律当异常会在每次正常跳过时都跑一次 OS 事件探针 —— 实测直接让 memory-skip ③
+ * 超时变红。异常终止的形状是**无符号值落在 NTSTATUS 段**，与跳过码不重叠。
+ */
+export function isAbnormalTermination(code) {
+  if (!Number.isInteger(code)) return false
+  const u = code >>> 0
+  return code === -1 || u >= 0xC0000000
+}
+
+/** 已知异常码的人读标签（只是注释性信息；判据只认"不在 NORMAL_EXIT_CODES"）。 */
+const ABNORMAL_RC_LABEL = new Map([
+  [4294967295, '0xFFFFFFFF（有符号 -1）'],
+  [-1, '0xFFFFFFFF（有符号 -1）'],
+  [3221225477, '0xC0000005（访问冲突）'],
+  [-1073741819, '0xC0000005（访问冲突）'],
+  [3221225786, '0xC000013A（控制台中断）'],
+])
+
+/** 引擎是否正在停用/收尾（dispose 路径会 terminate 所有在跑子进程）—— 归因用。 */
+let engineStopping = false
+
+/**
+ * 异常退出码 → **终止归因**（DEF-20261130-05，2026-12-02）。
+ *
+ * 病灶：11-24/11-29/11-30 三次「进程族无终态终止」，其中 11-30 那轮只留下
+ * `exitCode=4294967295`，**没有任何一方记下"谁杀的"** ⇒ 本单要求复现时台账能指认终止者
+ * （父进程退出码 / OS 事件 / job 对象三者之一）。
+ *
+ * 纯函数（可自检、不碰 IO）：`ctx` 里的证据由调用方采集。
+ * 判定顺序 = 更具体的证据优先：超时（自己杀的）→ 引擎收尾（自己杀的）→ OS 事件 →
+ * 父链已死 → 未知异常（**如实说不知道**，不猜）。
+ *
+ * @param {object} record - run 记录（用 exitCode/signal/timedOut）
+ * @param {object} ctx - `{enginePid, engineParentPid, engineStopping, engineParentAlive, windowsEvents}`
+ * @returns {{verdict: string, why: string, exitCode: number|null, exitCodeHex: string|null, ...}}
+ */
+export function classifyTerminator(record, ctx = {}) {
+  const code = Number.isInteger(record?.exitCode) ? record.exitCode : null
+  const hex = code === null ? null : '0x' + (code >>> 0).toString(16).toUpperCase().padStart(8, '0')
+  const events = Array.isArray(ctx.windowsEvents) ? ctx.windowsEvents.slice(0, 5) : []
+  const ev = {
+    exitCode: code,
+    exitCodeHex: hex,
+    knownLabel: code === null ? null : (ABNORMAL_RC_LABEL.get(code) ?? null),
+    signal: record?.signal ?? null,
+    timedOut: record?.timedOut === true,
+    enginePid: ctx.enginePid ?? null,
+    engineParentPid: ctx.engineParentPid ?? null,
+    engineStopping: ctx.engineStopping === true,
+    engineParentAlive: ctx.engineParentAlive ?? null,
+    windowsEvents: events,
+  }
+  if (code !== null && NORMAL_EXIT_CODES.has(code)) {
+    return { verdict: 'normal', why: '退出码在本仓 0/1/2/3/4 语义内，无需归因', ...ev }
+  }
+  if (ev.timedOut) {
+    return { verdict: 'timeout_self', why: '引擎自己的 timeoutSec 到点杀树（timedOut=true）', ...ev }
+  }
+  if (ev.engineStopping) {
+    return { verdict: 'engine_shutdown', why: '引擎停用/收尾时终止进程树（dispose 路径）', ...ev }
+  }
+  if (events.length) {
+    return { verdict: 'os_event', why: 'OS 事件日志命中该进程（见 windowsEvents）', ...ev }
+  }
+  if (ev.engineParentAlive === false) {
+    return { verdict: 'ancestor_died', why: '引擎的父进程已不在 ⇒ 疑父链/Job 随杀（引擎仍活才能记这条）', ...ev }
+  }
+  return {
+    verdict: 'unknown_abnormal',
+    why: '异常退出码，但无 OS 事件、父链仍活 ⇒ 需 Job 对象或 4689 审计（本机默认未开）',
+    ...ev,
+  }
+}
+
+/**
+ * 采「OS 事件」证据：近 5 分钟 Application 日志里提到该进程（pid 或镜像名）的条目。
+ *
+ * 只读、best-effort：非 Windows / 无权限 / 超时 6s / 解析失败 ⇒ 一律返回 `[]`（不许把
+ * 取证失败变成任务失败）。事件 ID 1000（应用崩溃）/1001（WER）最常见，不按 ID 过滤是为了
+ * 不漏掉别的终止迹象；条目上限 5 条。
+ */
+export async function probeWindowsEvents(atMs, { pid = null, image = null } = {}) {
+  if (process.platform !== 'win32') return []
+  const since = new Date(Number(atMs || Date.now()) - 5 * 60 * 1000)
+  const sinceIso = since.toISOString().slice(0, 19).replace('T', ' ')
+  const needles = []
+  if (Number.isInteger(Number(pid)) && Number(pid) > 0) needles.push(String(Number(pid)))
+  if (image) needles.push(String(image))
+  if (!needles.length) return []
+  const match = needles.map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
+  const ps = [
+    "$ErrorActionPreference='SilentlyContinue';",
+    `$s=[datetime]::ParseExact('${sinceIso}','yyyy-MM-dd HH:mm:ss',$null);`,
+    "$e=Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=$s} -MaxEvents 60;",
+    `$e | Where-Object { $_.Message -match '${match}' } | Select-Object -First 5 |`,
+    "ForEach-Object { $m=($_.Message -replace '\\s+',' ');",
+    "[pscustomobject]@{ts=$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss');id=$_.Id;",
+    "provider=$_.ProviderName;msg=$m.Substring(0,[Math]::Min(160,$m.Length))} } |",
+    'ConvertTo-Json -Compress',
+  ].join(' ')
+  return await new Promise((resolve) => {
+    try {
+      execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps],
+        { timeout: 6000, windowsHide: true, maxBuffer: 256 * 1024 },
+        (error, stdout) => {
+          if (error || !stdout || !String(stdout).trim()) return resolve([])
+          try {
+            const v = JSON.parse(String(stdout))
+            resolve(Array.isArray(v) ? v : [v])
+          } catch {
+            resolve([])
+          }
+        })
+    } catch {
+      resolve([])
+    }
+  })
+}
+
+
+/**
+ * 取单例锁 ⇒ `{ ok: true, tookOverFrom }` 或 `{ ok: false, holder }`。
+ *
+ * 坏锁文件（半截/非法 JSON）按**僵尸**处理：改名留证后接管 —— 否则一个坏文件就能让日更永久停摆。
+ */
+function acquireEngineLock({ stateDir, engineId, pid = process.pid, startedAt = nowMs(),
+  codeVersion = ENGINE_CODE_VERSION, log = () => {} } = {}) {
+  mkdirSync(stateDir, { recursive: true })
+  const file = engineLockPath(stateDir)
+  const meta = { engineId, pid, startedAt, codeVersion }
+  let existing
+  try {
+    existing = readJsonFile(file)
+  } catch (error) {
+    log('warn', 'engine.lock 解析失败（按僵尸锁处理）: ' + String(error))
+    existing = undefined
+  }
+  if (existing && typeof existing === 'object' && Number(existing.pid) > 0) {
+    if (existing.engineId === engineId) {
+      writeJsonAtomic(file, meta)          // 同一实例重复 start：刷新心跳，不判冲突
+      return { ok: true, tookOverFrom: null }
+    }
+    if (pidAlive(existing.pid)) {
+      log('error', 'engine.lock 被另一实例占用：pid=' + existing.pid + ' engineId=' + existing.engineId +
+        ' startedAt=' + isoLocal(Number(existing.startedAt) || 0) + ' codeVersion=' + existing.codeVersion +
+        ' ⇒ 本实例拒绝启动调度（fail-closed，不写 state.json）')
+      return { ok: false, holder: existing }
+    }
+    const stale = file + '.stale-' + nowMs()
+    try {
+      renameSync(file, stale)
+      log('warn', '接管僵尸锁：旧 pid=' + existing.pid + '（已不存在）⇒ 旧锁留档 ' + stale)
+    } catch (error) {
+      log('error', '僵尸锁留档失败（继续接管）: ' + String(error))
+    }
+    writeJsonAtomic(file, meta)
+    return { ok: true, tookOverFrom: existing, staleFile: stale }
+  }
+  writeJsonAtomic(file, meta)
+  return { ok: true, tookOverFrom: null }
+}
+
+/** 只删**自己**持有的锁；换手后调用返回 false（不误删新主）。 */
+function releaseEngineLock(stateDir, engineId) {
+  const file = engineLockPath(stateDir)
+  let cur
+  try {
+    cur = readJsonFile(file)
+  } catch {
+    return false
+  }
+  if (!cur || typeof cur !== 'object' || cur.engineId !== engineId) return false
+  try {
+    unlinkSync(file)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** 逐行读 JSONL（坏行跳过并计数，不阻断调度；`bad` > 0 会进 scheduler.log）。 */
@@ -387,6 +615,27 @@ function normalizeTask(raw, index) {
 /* ---------------------------------------------------------------- 引擎 */
 
 /**
+ * P2（2026-12-01 Lead 批）：给**终态**记录打上「哪个引擎实例写的」。
+ *
+ * 为什么加：`runs_started.jsonl` 的启动态一直有 engineId/enginePid，终态却没有 ⇒
+ * 2026-12-01 14:00 排查「两个 orchestrator 实例」时只能 join 两个账本，而 venv 转向器
+ * 让一次 python 调用出现两个同 argv 的 pid，差点把「一次运行」误判成「双跑」。
+ *
+ * 语义（append-only，只加字段）：
+ *   · `engineId` = **写这条终态的引擎实例**（`state.engine.id`；停用→启用会换实例，不是 pid）；
+ *   · `enginePid` = 该实例所在 DSH 进程 pid；
+ *   · `interrupted` 行的「起跑者」仍记在 `interrupted.engineIdAtStart`（可能是上一台引擎），
+ *     与顶层「写这条终态的实例」是两个不同的语义，别混。
+ * ⚠️ 兼容：旧记录没有这两个字段，**读侧必须 fail-open**（缺字段 = 纳入，不许因此排除记录）。
+ */
+export function stampEngineFields(record, engineId, enginePid) {
+  if (!record || typeof record !== 'object') return record
+  record.engineId = engineId
+  record.enginePid = enginePid
+  return record
+}
+
+/**
  * 起引擎。所有资源都用 ctx.effect 注册，插件停用即整树撤掉（定时器 / 路由 / 子进程）。
  * @param ctx - Cordis 上下文（已 inject webServer / connection / subprocess）
  * @param config - 行配置（`tasksFile` 覆盖 tasks.json 路径）
@@ -425,6 +674,29 @@ export async function start(ctx, config = {}) {
     else logger?.info?.('data-daily: ' + message)
   }
 
+  /* -------------------------------------------- 单例锁（跨进程，DEF-20261201-08） */
+  // 🔴 取锁必须在**任何状态写入之前**：拿不到锁 ⇒ 一个字节都不写、不装调度（fail-closed）。
+  const lock = acquireEngineLock({ stateDir, engineId, log })
+  if (!lock.ok) {
+    log('error', '本实例拒绝启动：同一 DSH_HOME 已有活着的调度引擎（见上一条 engine.lock 日志）。' +
+      '处置：确认那个 DSH host 是否还该跑；若确属残留，先停掉它、删除 ' + engineLockPath(stateDir) +
+      ' 后重启本插件（PID 复用也按此人工处置，不自动接管）')
+    return { refused: true, reason: 'engine_locked', holder: lock.holder, stop() {} }
+  }
+
+  /**
+   * 终态账本的**唯一写入口**（P2，2026-12-01）：先断言两个归因字段，再 append。
+   * 缺字段只记 error 不抛 —— 账本不能因为一条断言就丢掉终态；但 error 会让它
+   * 在 `scheduler.log` 里可查（真发生时 = 有新的写入口绕过了 `stampEngineFields`）。
+   */
+  const appendTerminalRecord = (record) => {
+    if (!record?.engineId || !record?.enginePid) {
+      log('error', `终态记录缺 engineId/enginePid（task=${record?.task} run=${record?.runId}）`
+        + ' —— 违反 P2 契约：归因字段必须由 stampEngineFields 写入')
+    }
+    appendFileSync(runsLedger, JSON.stringify(record) + '\n', 'utf8')
+  }
+
   /* ---- 控制令牌（给 CLI/Agent 的第二把钥匙；浏览器侧仍走 cookie+fence）---- */
   let token = ''
   try {
@@ -461,6 +733,8 @@ export async function start(ctx, config = {}) {
     startedAt: nowMs(),
     codeVersion: ENGINE_CODE_VERSION,
   }
+  // 僵尸锁接管留痕：旧持有者是谁（谁把引擎留在了半路），供人工判读，不进业务账本
+  if (lock.tookOverFrom) state.engine.tookOverFrom = lock.tookOverFrom
   const persist = () => {
     state.updatedAt = nowMs()
     try {
@@ -837,6 +1111,8 @@ export async function start(ctx, config = {}) {
       stdoutTail: '',
       stderrTail: '',
     }
+    // P2（2026-12-01）：终态也要能自证「哪台引擎写的」——不再依赖 join 启动态账本。
+    stampEngineFields(record, engineId, process.pid)
     let handle = null
     let executable = task.command.exe
     try {
@@ -928,6 +1204,26 @@ export async function start(ctx, config = {}) {
       if (out?.spillPath) record.spillStdout = out.spillPath
       if (err?.spillPath) record.spillStderr = err.spillPath
     }
+    // 🔴 2026-12-02（DEF-20261130-05）：**异常终止必须留下"谁杀的"证据**。
+    //    11-30 那轮只记了 `exitCode=4294967295`，事后无从归因 ⇒ 本单要求复现时台账能指认
+    //    终止者（父进程退出码 / OS 事件 / job 对象三者之一）。只在 `isAbnormalTermination`
+    //    （NTSTATUS 段 / -1）时采证据并写进终态 `terminator`；**ADATA_SKIP 的跳过码不取证**
+    //    （实测：把"非 0~4"全当异常会让 memory-skip ③ 因探针超时变红）。
+    if (record.spawnError === null && isAbnormalTermination(record.exitCode)) {
+      const parentPid = process.ppid
+      const events = await probeWindowsEvents(Date.now(), {
+        image: (() => { try { return path.basename(executable) } catch { return null } })(),
+      })
+      record.terminator = classifyTerminator(record, {
+        enginePid: process.pid,
+        engineParentPid: parentPid,
+        engineStopping,
+        engineParentAlive: pidAlive(parentPid),
+        windowsEvents: events,
+      })
+      log('warn', `${task.id}(${runId}) 异常退出码 ${record.exitCode}（${record.terminator.exitCodeHex}）`
+        + ` ⇒ 终止归因=${record.terminator.verdict}：${record.terminator.why}`)
+    }
     // 🔴 终态 + 理由**先算出来**再写 run 日志：人读日志里也要能看到 status/reason
     //    （否则出了问题只能去 runs.jsonl 里翻，而 runs.jsonl 是机器格式）。
     const verdict = classifyOutcome(record)
@@ -996,7 +1292,7 @@ export async function start(ctx, config = {}) {
       else if (record.status === 'skipped_memory') st.counters.skipped += 1   // 机器状态问题，不算业务失败
       else st.counters.fail += 1
       try {
-        appendFileSync(runsLedger, JSON.stringify(record) + '\n', 'utf8')
+        appendTerminalRecord(record)
       } catch (error) {
         log('error', 'runs.jsonl 追加失败: ' + String(error))
       }
@@ -1145,8 +1441,11 @@ export async function start(ctx, config = {}) {
           note: '引擎重启时该次运行有 start 记录、无终态（子进程随旧引擎/DSH 进程一起被杀）',
         },
       }
+      // P2（2026-12-01）：顶层 engineId/enginePid = **写这条终态的**本实例；
+      // 起跑者是上一台引擎这件事仍由 `interrupted.engineIdAtStart` 表达（两个语义别混）。
+      stampEngineFields(record, engineId, process.pid)
       try {
-        appendFileSync(runsLedger, JSON.stringify(record) + '\n', 'utf8')
+        appendTerminalRecord(record)
       } catch (error) {
         log('error', `${taskId}(${start.runId}) 中断终态写 runs.jsonl 失败: ` + String(error))
       }
@@ -1672,6 +1971,8 @@ export async function start(ctx, config = {}) {
   }, 'dsh-data-daily: scheduler tick')
 
   ctx.effect(() => () => {
+    // 停用/收尾：先置旗标再杀子进程 —— 归因要能区分「引擎自己杀的」与「外部杀的」。
+    engineStopping = true
     for (const handle of activeHandles) {
       log('warn', '插件停用时仍有子进程在跑，终止其进程树')
       try {
@@ -1682,6 +1983,15 @@ export async function start(ctx, config = {}) {
     }
     activeHandles.clear()
   }, 'dsh-data-daily: terminate children on dispose')
+
+  // 单例锁：停用时只删**自己持有**的那把（换手后不误删新主）
+  ctx.effect(() => () => {
+    try {
+      releaseEngineLock(stateDir, engineId)
+    } catch {
+      /* 停用清理失败不改变其它清理 */
+    }
+  }, 'dsh-data-daily: release engine.lock on dispose')
 
   log('info', `调度引擎启动：${tasks.length} 条任务，状态目录 ${stateDir}`)
   log('info', '引擎代码版本: ' + ENGINE_CODE_VERSION + '（启动态账本 ' + STARTS_LEDGER_NAME + '）')
@@ -1695,6 +2005,12 @@ export async function start(ctx, config = {}) {
         } catch {
           /* 忽略 */
         }
+      }
+      // 单例锁：stop 也放锁（只删自己那份）；dispose 里的同名调用是幂等兜底
+      try {
+        releaseEngineLock(stateDir, engineId)
+      } catch {
+        /* 放锁失败不改变 stop 语义 */
       }
     },
   }
