@@ -191,7 +191,7 @@ frac 策略若**只在开仓行**给 frac，持仓超过新鲜度闸（`ADATA_MA
 ## 11. 回归（改动必跑）
 
 - `%PY% apps\live_crypto\tests\test_monitor_anchor.py`：12 例（开仓 bar/价、做空盈亏符号、pending_entry、truncated、`240min` 别名、零目标、漏 bar/漏开仓、切策略 prev_reset、日志轮转、行数统计、orders_block 带 anchor、窗口持仓余量）。
-- `%PY% apps\live_crypto\tests\test_virtual_account.py`：61 例（虚拟账户：下一根 open 成交 / 10bp 双边 / 权重变化才下单 / 拿不到 open 挂起不用 close / 倒序拒绝 / 删根重建 / signal 历史不参与建账 / `computed=false` 不推进 / 读数与换手费用拖累）。
+- `%PY% apps\live_crypto\tests\test_virtual_account.py`：**65 例**（虚拟账户：下一根 open 成交 / 10bp 双边 / 权重变化才下单 / 拿不到 open 挂起不用 close / 倒序拒绝 / 删根重建 / signal 历史不参与建账 / `computed=false` 不推进 / 同根换策略 `STRATEGY_MISMATCH` / 读数与换手费用拖累）。
 - `%PY% apps\live_crypto\tests\run_all.py`：实盘侧全量（2026-12-03 实测 **70 个文件全绿，103.1s**）。
 - 改了 `engine.js` / `ui/client.js` 后：`node --check` 两个文件；插件停用→启用即热更新（`index.js` 用 `?v=<ts>` 重新 import），**不用重启 DSH**。
 - 页面回归：`node apps\dsh_adata_console\tools\verify-monitor-ui.mjs --json`（15 判据 A1~A12；A10 = 已停止实例有「删除」入口而在跑实例没有，A11 = 删除第一下只上膛、Host runs 数不变，A12 = 已停止实例有「继续」入口而在跑实例没有）。**零副作用**：只点导航/改下拉，不点启动/停止/重启/继续/跑一轮。
