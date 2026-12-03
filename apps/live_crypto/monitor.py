@@ -2117,6 +2117,54 @@ def release_lock(lock: Path) -> None:
         pass
 
 
+def _virtual_block(*, rec: dict[str, Any], state_dir: Path, root: Path, interval: int,
+                   initial_cash: float, commit: bool) -> dict[str, Any]:
+    """把这一轮的 `targets` 喂给**虚拟账户**（`mode=virtual`）。
+
+    🔴 三条纪律：
+    ① **引擎没算出目标就不推进**（`computed is not True`）—— 否则空 targets 会被当成"全部平仓"，
+       这是最危险的一类假成交；② 只读本实例隔离根里的 bars 缓存，**不碰任何生产路径**；
+    ③ 虚拟账户自己的任何异常都不许把本轮信号记录弄丢 ⇒ 捕获后返回 `ok=false` 的块。
+    """
+    try:
+        try:
+            from . import virtual_account as va             # noqa: PLC0415
+        except ImportError:                                 # pragma: no cover
+            from live_crypto import virtual_account as va   # noqa: PLC0415
+    except Exception as e:                                  # noqa: BLE001
+        return {"schema": 1, "mode": "virtual", "ok": False, "code": "VIRTUAL_IMPORT_FAILED",
+                "why": f"{type(e).__name__}: {e}"[:300]}
+    if rec.get("computed") is not True:
+        return {"schema": 1, "mode": "virtual", "ok": False, "code": "ROUND_NOT_COMPUTED",
+                "why": f"本轮引擎没算出目标（code={rec.get('code')}）⇒ 虚拟账户不推进（防拿空 targets 当平仓）"}
+    bar_ms = rec.get("bar_open_ms")
+    if not bar_ms:
+        return {"schema": 1, "mode": "virtual", "ok": False, "code": "NO_BAR",
+                "why": "本轮没有 bar_open_ms ⇒ 不知道该在哪根 bar 上决策"}
+    iv = rec.get("interval") or interval
+    try:
+        try:
+            from . import bars_cache as bc                  # noqa: PLC0415
+        except ImportError:                                 # pragma: no cover
+            from live_crypto import bars_cache as bc        # noqa: PLC0415
+        label = _interval_label(iv)
+        cache = bc.cache_path(state_dir, label)
+        if not cache.exists():
+            return {"schema": 1, "mode": "virtual", "ok": False, "code": "BARS_UNAVAILABLE",
+                    "why": f"bars 缓存不存在（{cache.name}）⇒ 无法取下一根开盘价"}
+        bars = bc.load(cache, bar_ms=int(va.interval_ms(label) or 300_000))
+    except Exception as e:                                  # noqa: BLE001
+        return {"schema": 1, "mode": "virtual", "ok": False, "code": "BARS_UNAVAILABLE",
+                "why": f"读 bars 缓存失败（{type(e).__name__}: {e}）"[:300]}
+    try:
+        return va.round_step(root, targets=rec.get("targets") or {}, bar_ms=int(bar_ms),
+                             bar=rec.get("bar"), bars=bars, interval=label,
+                             initial_cash=float(initial_cash), commit=bool(commit))
+    except Exception as e:                                  # noqa: BLE001
+        return {"schema": 1, "mode": "virtual", "ok": False, "code": "VIRTUAL_STEP_FAILED",
+                "why": f"{type(e).__name__}: {e}"[:300]}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="live_crypto.monitor",
                                  description="本机隔离的加密信号监测会话（只产出信号，不下单/不读账户）")
@@ -2132,6 +2180,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed-budget", type=float, default=240.0,
                     help="每轮给「自动补历史」的墙钟预算秒（缺省 240；--once 手动补历史时给大一点，如 1800）")
     ap.add_argument("--no-seed", action="store_true", help="关掉自动补历史（只跑引擎，缓存不足就照实报 BARS_UNAVAILABLE）")
+    # ── 两种运行方式（2026-12-03 老板令：一个策略一个卡片，两种模式）────────────────
+    #   signal  = 现有行为：只算目标/信号，不持仓、不记账（缺省，行为**一个字都不变**）
+    #   virtual = 按 targets 模拟成交，维护虚拟持仓/现金/权益（账本在 <root>/virtual/）
+    ap.add_argument("--mode", default="signal", choices=["signal", "virtual"],
+                    help="signal=只出信号（缺省）；virtual=虚拟账户按目标模拟成交并记账")
+    ap.add_argument("--virtual-cash", type=float, default=10000.0,
+                    help="virtual 模式新建账本时的初始现金（USDT，缺省 10000；已有账本不受影响）")
+    ap.add_argument("--virtual-commit", action="store_true",
+                    help="--once + --mode virtual 时把这一轮**写进**虚拟账本（缺省只预览、不落盘）")
     a = ap.parse_args(argv)
 
     root = Path(a.root)
@@ -2151,6 +2208,11 @@ def main(argv: list[str] | None = None) -> int:
                         engine_env=a.env, limit=a.limit, timeout_s=a.timeout,
                         seed_budget_s=a.seed_budget, allow_seed=not a.no_seed,
                         prev_targets=_pt, prev_record=_prev)
+        rec["mode"] = a.mode
+        if a.mode == "virtual":
+            rec["virtual"] = _virtual_block(rec=rec, state_dir=paths["state"], root=root,
+                                            interval=a.interval, initial_cash=a.virtual_cash,
+                                            commit=True)
         append_jsonl(paths["jsonl"], rec)
         write_json_atomic(paths["prev"], rec)
         status = read_json(paths["status"]) or {}
@@ -2162,7 +2224,12 @@ def main(argv: list[str] | None = None) -> int:
             "schema": 1, "running": not a.once, "pid": os.getpid(),
             "strategy": rec["strategy"], "strategy_path": rec["strategy_path"],
             "engine": a.engine, "interval": a.interval, "root": str(root),
+            "mode": a.mode,
             "state_dir": str(paths["state"]),
+            "virtual": ({k: (rec.get("virtual") or {}).get(k) for k in
+                         ("ok", "equity", "ret_pct", "positions_n", "cash",
+                          "fills", "pending", "code")}
+                        if a.mode == "virtual" else None),
             "last_round": {k: rec.get(k) for k in
                            ("ts", "bar", "ok", "code", "triggered", "rc", "ms", "gross", "cache_ok")},
             "last_ok": bool(rec.get("ok")),
@@ -2196,6 +2263,13 @@ def main(argv: list[str] | None = None) -> int:
                             engine_env=a.env, limit=a.limit, timeout_s=a.timeout,
                             seed_budget_s=a.seed_budget, allow_seed=not a.no_seed,
                             prev_targets=_pt, prev_record=_prev)
+            rec["mode"] = a.mode
+            if a.mode == "virtual":
+                # 试跑仍不写 monitor 历史（上面那条纪律不变）；虚拟账本**默认也不写**，
+                # 只有显式 `--virtual-commit` 才推进 —— 否则"点一下看看"会悄悄改账本。
+                rec["virtual"] = _virtual_block(rec=rec, state_dir=paths["state"], root=root,
+                                                interval=a.interval, initial_cash=a.virtual_cash,
+                                                commit=bool(a.virtual_commit))
         finally:
             release_lock(paths["lock"])
         if a.json:
