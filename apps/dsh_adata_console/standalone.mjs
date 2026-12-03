@@ -34,7 +34,7 @@
 import { createServer } from 'node:http'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { timingSafeEqual } from 'node:crypto'
 import { start } from './engine.js'
 
@@ -69,6 +69,7 @@ const config = {
 /* ------------------------------------------------------------ 假 ctx（最小面） */
 
 let routeHandler = null
+const handlers = new Map()
 const noop = () => {}
 const fakeCtx = {
   logger: {
@@ -85,8 +86,10 @@ const fakeCtx = {
     }
   },
   webServer: {
-    register({ handler }) {
-      routeHandler = handler
+    register({ path: prefix, handler }) {
+      /* 插件按前缀注册；这里收进表里，HTTP 层再按前缀分发（仪表台 /chart-board 可共存） */
+      handlers.set(String(prefix ?? ''), handler)
+      if (String(prefix) === '/adata-console') routeHandler = handler
       return noop
     },
   },
@@ -182,6 +185,23 @@ if (typeof routeHandler !== 'function') {
   process.exit(1)
 }
 
+/* ---- K 线看板：把 @local/dsh-chart-board 的 Host 半也挂上来（同一进程、同一端口） ---- */
+const CHART_UI_DIR = ENV.ADATA_CONSOLE_CHARTBOARD_UI || path.join(REPO_ROOT, 'apps', 'dsh_chart_board', 'ui')
+const CHART_ENGINE = ENV.ADATA_CONSOLE_CHARTBOARD_ENGINE || path.join(REPO_ROOT, 'apps', 'dsh_chart_board', 'engine.js')
+let chartMounted = false
+try {
+  if (existsSync(CHART_ENGINE)) {
+    const chartMod = await import(pathToFileURL(CHART_ENGINE).href)
+    await chartMod.start(fakeCtx, { mdTools: ENV.ADATA_CONSOLE_MDTOOLS || undefined })
+    chartMounted = handlers.has('/chart-board')
+    log('info', chartMounted ? 'K 线看板 Host 半已挂载：/chart-board' : 'K 线看板 Host 半未注册 /chart-board')
+  } else {
+    log('warn', '未找到 K 线看板引擎（跳过）：' + CHART_ENGINE)
+  }
+} catch (error) {
+  log('error', 'K 线看板挂载失败：' + String(error && error.stack ? error.stack : error))
+}
+
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1')
   const pathname = url.pathname
@@ -250,10 +270,35 @@ const server = createServer((req, res) => {
     return
   }
 
+  /* K 线看板 Client 半（client.js / vendor chunk / indicators chunk）静态供给 */
+  if (pathname.startsWith('/chartboard-static/')) {
+    const name = pathname.slice('/chartboard-static/'.length)
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) {
+      send(res, 400, 'text/plain; charset=utf-8', 'bad chartboard path\n')
+      return
+    }
+    if (!sendFile(res, path.join(CHART_UI_DIR, name))) send(res, 404, 'text/plain; charset=utf-8', 'not found\n')
+    return
+  }
+
   /* API 与降级页：与 DSH 插件同一条路由 */
   if (pathname === '/adata-console' || pathname.startsWith('/adata-console/')) {
     Promise.resolve(routeHandler(req, res)).catch((error) => {
       log('error', '路由未捕获异常: ' + String(error))
+      if (!res.headersSent) sendJson(res, 500, { schema: 1, ok: false, error: 'internal' })
+    })
+    return
+  }
+
+  /* K 线看板 Host 半（/chart-board/api/*） */
+  if (pathname === '/chart-board' || pathname.startsWith('/chart-board/')) {
+    const chartHandler = handlers.get('/chart-board')
+    if (typeof chartHandler !== 'function') {
+      sendJson(res, 503, { schema: 1, ok: false, error: 'chartboard_unmounted', message: 'K 线看板 Host 半未挂载（缺 engine.js 或启动失败）' })
+      return
+    }
+    Promise.resolve(chartHandler(req, res)).catch((error) => {
+      log('error', 'K 线看板路由异常: ' + String(error))
       if (!res.headersSent) sendJson(res, 500, { schema: 1, ok: false, error: 'internal' })
     })
     return

@@ -4,7 +4,7 @@
 P0 只做「**策略研发**」这一页（策略清单 / 版本链 / 回测可视化 / 画布）。
 
 本包是 **Host 半**：进程内**只读**扫描 `报告\回测` 产物、建索引缓存、经 `/adata-console` 路由供数。
-界面（会话顶部「仪表台」tab）在独立包 `@local/dsh-adata-console-ui`（原因见 `ui/README.md`）。
+界面（**左侧栏「仪表台」入口 + 全页面**）在独立包 `@local/dsh-adata-console-ui`（原因见 `ui/README.md`）。
 
 ## 独立前端服务（P0，2026-12-03）
 
@@ -29,8 +29,9 @@ docker compose -f compose.yml up -d --build
   本机 `http://127.0.0.1:8787/`、局域网 `http://192.168.1.100:8787/`、tailnet `http://192.0.2.11:8787/`；
   MagicDNS 备用 `http://console.tailnet.example:8788/`（`tailscale serve`，不依赖防火墙）。
   细节与排障见 `docker/README.md` §局域网 / tailnet 访问。
-- **DSH 侧**：`ui/client.js` 多注册一个 `conversation.view`（id `adata-console-standalone`，order 21），
-  内容是一个指向 `http://127.0.0.1:8787/` 的 **iframe**；原生「仪表台」tab 保留作回退。
+- **DSH 侧（2026-12-03 定稿）**：`ui/client.js` 用 `sidebar.panellist` 注册左侧栏入口（id `adata-console`），
+  并用 `main` 槽位挂整页组件 —— **原生渲染、不是 iframe**；顶部 `conversation.view` tab（含旧的「仪表台·独立」）
+  **已全部移除**。日常迭代只走这个原生入口；Docker 独立服务定位为**最终产品**，不再被 DSH 引用。
 - **数据**：容器里代码烘进镜像（版本化资产）、数据只读挂载（`报告` / `工作区` / `apps\strategy`），
   索引缓存走命名卷 `/data/state`；容器重启后先载缓存、缓存失效自动重建。
 - **容器内没有 python/md_tools**：数据健康 / 门禁 / 实盘 / 监测控制会返回明确的 `spawn ENOENT`
@@ -109,7 +110,7 @@ plugin_manager action=install_bundle target=E:\A-data\apps\dsh_adata_console\ui
 plugin_manager action=set_bundle target=@local/dsh-adata-console    enabled=false
 plugin_manager action=set_bundle target=@local/dsh-adata-console    enabled=true
 
-# 停用 / 恢复（Client 半 = 会话顶部那个 tab）
+# 停用 / 恢复（Client 半 = 左侧栏那个「仪表台」入口）
 plugin_manager action=set_bundle target=@local/dsh-adata-console-ui enabled=false
 plugin_manager action=set_bundle target=@local/dsh-adata-console-ui enabled=true
 

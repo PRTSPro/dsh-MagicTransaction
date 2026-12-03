@@ -34,7 +34,11 @@ services:
     volumes:
       - ../../../报告:/data/repo/报告:ro
       - ../../../工作区:/data/repo/工作区:ro
-      - ../../../apps/strategy:/data/repo/apps/strategy:ro
+      # 整包 apps + scripts 只读挂载：门禁.py / live CLI 要按仓内相对路径找模块与数据
+      - ../../../apps:/data/repo/apps:ro
+      - ../../../scripts:/data/repo/scripts:ro
+      # 数据健康宿主桥：host 侧 hostbridge.ps1 写 status.json，容器写 status.request（双向）
+      - ../../../_state/console_hostbridge:/data/hostbridge
       - adata-console-state:/data/state
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]

@@ -24,17 +24,15 @@ window.__ModuleLoader__.load({
 
     /** 本插件的 locale 命名空间（字典 + 槽位文案都走它）。 */
     const NS = 'adata-console'
-    /** 会话视图 tab 的 id（与 Host 无关，仅用于 slot entry）。 */
-    const VIEW_ID = 'adata-console'
+    /** 左侧栏面板 id（sidebar.panellist 的 id 与 main 的 key 都用它；选中即整页渲染）。 */
+    const PANEL_ID = 'adata-console'
     /** Host 路由前缀。 */
     const API = '/adata-console/api'
     /** 建索引时的状态轮询间隔。 */
     const POLL_MS = 1000
 
     const zh = {
-      'view.label': '仪表台',
-      'view.standaloneLabel': '仪表台·独立',
-      'standalone.hint': '独立前端服务（同一份 UI/API，iframe 嵌入）：原生「仪表台」tab 保留作回退。',
+      'panel.label': '仪表台',
       title: '策略研发仪表台',
       subtitle: '只读回测产物 · 版本链按 strategy_sha256 · 数值与 runs list 同源',
       refresh: '刷新',
@@ -114,9 +112,7 @@ window.__ModuleLoader__.load({
     }
 
     const en = {
-      'view.label': 'Console',
-      'view.standaloneLabel': 'Console · Standalone',
-      'standalone.hint': 'Standalone frontend (same UI/API embedded via iframe); the native Console tab stays as fallback.',
+      'panel.label': 'Console',
       title: 'Strategy research console',
       subtitle: 'Read-only backtest artifacts · version chain by strategy_sha256 · numbers from the same source as runs list',
       refresh: 'Refresh',
@@ -369,6 +365,12 @@ window.__ModuleLoader__.load({
   .adc-col{border-right:0;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));max-height:46vh}
   .adc-col.collapsed{max-height:none;padding:6px 0}
   .adc-collapsed-label{writing-mode:horizontal-tb}}
+/* 可读性收敛（2026-12-03 老板：「好多数字都淡到看不清」）——只调对比度/字号/字重，不动版面。
+   深色主题下把次级/说明文字统一提到 label-secondary（DSH 主题里比 caption 更亮），
+   数值单元格加一档字重；对比度见 README 的「UI 可读性对照」。 */
+.adc-sub,.adc-colhead,.adc-mlabel,.adc-note,.adc-rmeta,.adc-empty,.adc-signal-none,
+.adc-cmp-table th,.adc-cmp-table td,.adc-runrow{color:var(--dsw-alias-label-secondary,#c9d1d9)}
+.adc-num,.adc-cmp-table td{font-weight:500}
 `
 
     /* ------------------------------------------------------------ 工具 */
@@ -491,13 +493,13 @@ window.__ModuleLoader__.load({
         })),
         ...ticks.map((t, i) => h('text', {
           key: 't' + i,
-          x: PAD.l - 6, y: t.y + 3.5, textAnchor: 'end', fontSize: 10,
-          fill: 'currentColor', opacity: 0.62,
+          x: PAD.l - 6, y: t.y + 3.5, textAnchor: 'end', fontSize: 11,
+          fill: 'currentColor', opacity: 0.85,
         }, percent ? (t.value * 100).toFixed(0) + '%' : t.value.toFixed(2))),
         ...xTicks.map((i) => h('text', {
           key: 'x' + i,
           x: xAt(i), y: CHART_H - 6, textAnchor: i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle'),
-          fontSize: 10, fill: 'currentColor', opacity: 0.62,
+          fontSize: 11, fill: 'currentColor', opacity: 0.85,
         }, (dates && dates[i]) || ('#' + i))),
         ...paths.map((p) => (p.area !== null ? h('path', {
           key: 'a' + p.key, d: p.area, fill: p.color, opacity: 0.13, stroke: 'none',
@@ -2485,32 +2487,26 @@ function LiveMonitorSection({ t }) {
     }
 
     /**
-     * 独立前端服务（P0）：薄 iframe 壳。
-     *
-     * 背景（老板 2026-12-03）：仪表台要能**脱离 DSH** 用独立端口打开；DSH 侧则以插件形式打开同一端口。
-     * 实现：`standalone.mjs` 把同一份 `engine.js`（Host 半）跑成 `http://127.0.0.1:8787`，
-     * 页面复用本文件（Client 半）的渲染 —— 所以这里**只放一个 iframe**，不复制任何 UI 代码。
-     * 原生「仪表台」tab（VIEW_ID）保留不删，作为回退与对照。
+     * 左侧栏面板图标：九宫格 + 上升折线（纯装饰，无障碍标签由侧栏提供）。
+     * 老板 2026-12-03 决定：仪表台从会话顶部 tab 移到左侧栏，做成独立全页面（原生渲染）。
      */
-    function StandaloneFrameView() {
-      const url = 'http://127.0.0.1:8787/'
-      return h('div', {
-        className: 'adc-root',
-        'data-slot': 'adata-console-standalone',
-        style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: '520px' },
-      }, [
-        h('div', {
-          className: 'adc-banner info',
-          key: 'hint',
-          style: { margin: '6px 14px', flex: '0 0 auto' },
-        }, t('standalone.hint') + ' ' + url),
-        h('iframe', {
-          key: 'frame',
-          src: url,
-          title: 'A-data 仪表台 · 独立服务',
-          style: { flex: '1', width: '100%', border: '0', background: '#0d1117', minHeight: '460px' },
-        }),
-      ])
+    function PanelIcon(props) {
+      const size = props && props.size ? props.size : 18
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.7,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+      },
+      h('rect', { x: 3, y: 4, width: 7, height: 7, rx: 1.5 }),
+      h('rect', { x: 14, y: 4, width: 7, height: 7, rx: 1.5 }),
+      h('rect', { x: 3, y: 13, width: 7, height: 7, rx: 1.5 }),
+      h('path', { d: 'M14 19l2.5-3 2 1.5L22 14' }))
     }
 
     function ConsoleView() {
@@ -2977,23 +2973,21 @@ function LiveMonitorSection({ t }) {
 
         const t = ctx.locale.bind(NS)
 
-        /* 会话级视图 tab：与「对话」「轨迹」同一行（conversation.view, kind:list, scope:session） */
-        ctx.slots.inject('conversation.view', () => ctx.slots.register({
-          name: 'conversation.view',
-          id: VIEW_ID,
-          order: 20,
+        /* 左侧栏「面板列表」一行：点击 ⇒ ctx.layout.selectPanel(PANEL_ID)（照 dsh_data_daily 样板） */
+        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+          name: 'sidebar.panellist',
+          id: PANEL_ID,
+          order: 16,
           locale: NS,
-          label: () => t('view.label'),
-        }, ConsoleView))
+          label: () => t('panel.label'),
+        }, PanelIcon))
 
-        /* 独立前端服务（iframe 壳）：同一个端口 http://127.0.0.1:8787，与原生 tab 并存 */
-        ctx.slots.inject('conversation.view', () => ctx.slots.register({
-          name: 'conversation.view',
-          id: 'adata-console-standalone',
-          order: 21,
+        /* 主区整页：entryKey 与面板 id 相同，选中时渲染（原生渲染，不是 iframe） */
+        ctx.slots.inject('main', () => ctx.slots.register({
+          name: 'main',
+          key: PANEL_ID,
           locale: NS,
-          label: () => t('view.standaloneLabel'),
-        }, StandaloneFrameView))
+        }, ConsoleView))
       },
     }
   },

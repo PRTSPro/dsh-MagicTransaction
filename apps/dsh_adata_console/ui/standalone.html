@@ -5,10 +5,33 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>A-data 仪表台 · 独立服务</title>
 <style>
+  /* 深色主题变量：client.js 的 CSS 用 var(--dsw-alias-…) 并带浅色 fallback，
+     独立页若不给变量就会退到 #1f2328/#6b7280 这类深灰 ⇒ 深底上几乎看不清。
+     这里给出 WCAG AA 的深色值（正文 #e6edf3≈14.9:1、次级 #c9d1d9≈11.0:1、说明 #9aa7b4≈7.0:1）。 */
+  :root {
+    color-scheme: dark;
+    --dsw-alias-bg-base: #0d1117;
+    --dsw-alias-bg-layer-1: #161b22;
+    --dsw-alias-bg-layer-2: #1c2128;
+    --dsw-alias-border-l2: #30363d;
+    --dsw-alias-brand-primary: #58a6ff;
+    --dsw-alias-interactive-bg-hover: #1f2937;
+    --dsw-alias-interactive-bg-active: #263041;
+    --dsw-alias-label-primary: #e6edf3;
+    --dsw-alias-label-secondary: #c9d1d9;
+    --dsw-alias-label-caption: #9aa7b4;
+  }
   html, body, #root { height: 100%; margin: 0; }
-  body { background: #0d1117; color: #e6edf3; font: 13px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  body { background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: 13px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
   #root { overflow: hidden; }
-  .adc-standalone-error { padding: 24px; color: #f85149; white-space: pre-wrap; }
+  .adc-standalone-error { padding: 24px; color: #ff7b72; white-space: pre-wrap; }
+  /* 深色底上把语义色提到可读档（只影响独立服务；DSH 里由它的主题变量/原有样式负责） */
+  .adc-chip.active, .adc-chip.ok, .adc-signal-yes, .adc-pos { color: #3fb950 !important; }
+  .adc-chip.dormant { color: #d29922 !important; }
+  .adc-chip.experiment { color: #f0883e !important; }
+  .adc-chip.retired, .adc-chip.unknown { color: #9aa7b4 !important; }
+  .adc-chip.bad, .adc-banner.bad, .adc-neg { color: #ff7b72 !important; }
+  .adc-banner.warn { color: #d29922 !important; }
 </style>
 </head>
 <body>
@@ -19,16 +42,18 @@
  * 独立服务的「平台垫片」：把 DSH 的 `window.__ModuleLoader__` + ctx（slots / locale / effect）
  * 用最小实现补上，让 `ui/client.js` 这份渲染代码原样跑在普通页面里。
  *
- * 只实现 client.js 真正用到的三面：
+ * 实现四面：
  *   - require('react')                        → 页面里 vendor 的 React
+ *   - require.async(id)                       → 懒加载 K 线看板模块（client / klinecharts chunk / 指标库）
  *   - ctx.slots.inject / register             → 捕获它注册的视图组件
  *   - ctx.locale.register / bind              → 用它自带的 zh/en 字典
- * `require.async(...)`（K 线看板插件）在 P0 独立服务里未接线 ⇒ 明确 reject，界面显示「未就绪」。
  */
 (function () {
   var dictionaries = {}
   var views = []
-  var currentNs = null
+  var registry = {}
+  var scriptCache = {}
+  var currentBatch = null
 
   function badge(text) {
     var el = document.createElement('div')
@@ -37,13 +62,46 @@
     document.getElementById('root').append(el)
   }
 
+  /* K 线看板模块：id → 静态 URL（由 standalone.mjs 的 /chartboard-static/ 供给） */
+  function moduleUrl(id) {
+    if (id === '@local/dsh-chart-board-ui') return '/chartboard-static/client.js'
+    if (id === './client.vendor-klinecharts.js') return '/chartboard-static/client.vendor-klinecharts.js'
+    if (id === './client.indicators.js') return '/chartboard-static/client.indicators.js'
+    return null
+  }
+
+  function loadScriptModule(url) {
+    if (scriptCache[url]) return scriptCache[url]
+    scriptCache[url] = new Promise(function (resolve, reject) {
+      var batch = []
+      currentBatch = batch
+      var tag = document.createElement('script')
+      tag.src = url
+      tag.async = true
+      tag.onload = function () {
+        currentBatch = null
+        var mod = batch.length > 0 ? batch[batch.length - 1] : null
+        if (mod === null) reject(new Error('模块未注册：' + url))
+        else resolve(mod)
+      }
+      tag.onerror = function () {
+        currentBatch = null
+        reject(new Error('脚本加载失败：' + url))
+      }
+      document.head.appendChild(tag)
+    })
+    return scriptCache[url]
+  }
+
   function makeRequire() {
     var req = function (id) {
       if (id === 'react') return window.React
       throw new Error('独立服务未提供模块：' + id)
     }
     req.async = function (id) {
-      return Promise.reject(new Error('P0 独立服务未接线模块：' + id + '（K 线看板仍走 DSH 插件）'))
+      var url = moduleUrl(id)
+      if (url === null) return Promise.reject(new Error('独立服务未接线模块：' + id))
+      return loadScriptModule(url)
     }
     return req
   }
@@ -59,7 +117,6 @@
         return function () {}
       },
       bind: function (ns) {
-        currentNs = ns
         var dict = dictionaries[ns] || {}
         var table = dict.zh || {}
         return function (key) {
@@ -85,7 +142,12 @@
     load: function (spec) {
       try {
         var mod = spec.factory(makeRequire())
-        if (mod && typeof mod.apply === 'function') mod.apply(ctx)
+        registry[spec.id] = mod
+        if (currentBatch !== null) currentBatch.push(mod)
+        /* 只有仪表台自己是「插件」：它的 apply 要挂 tab；看板的 apply 是空实现，不重复调 */
+        if (spec.id === '@local/dsh-adata-console-ui' && mod && typeof mod.apply === 'function') {
+          mod.apply(ctx)
+        }
       } catch (error) {
         console.error('[standalone] 客户端模块加载失败', error)
         badge('客户端模块加载失败：' + (error && error.message ? error.message : error))

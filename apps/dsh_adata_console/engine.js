@@ -1192,6 +1192,13 @@ export async function start(ctx, config = {}) {
   const repoRoot = path.resolve(String(config.repoRoot || process.env.ADATA_CONSOLE_REPO_ROOT || 'E:\\A-data'))
 
   const healthFile = path.join(stateDir, 'health.json')
+  /* 数据健康两种模式：cli（宿主直跑 md_tools.exe）/ hostbridge（容器内没 Windows 二进制，走宿主 agent） */
+  const hostBridgeDir = process.env.ADATA_CONSOLE_HOSTBRIDGE
+    ? path.resolve(String(process.env.ADATA_CONSOLE_HOSTBRIDGE))
+    : null
+  const healthMode = process.env.ADATA_CONSOLE_HEALTH_MODE === 'hostbridge' && hostBridgeDir !== null
+    ? 'hostbridge'
+    : 'cli'
   const gateDomainsFile = path.join(stateDir, 'gate-domains.json')
   const gateStateFile = path.join(stateDir, 'gate-state.json')
 
@@ -1298,6 +1305,65 @@ export async function start(ctx, config = {}) {
     healthState.running = true
     healthState.startedAt = nowMs()
     healthState.lastError = null
+
+    /* 宿主桥模式（容器用）：md_tools.exe 是 Windows 二进制，Linux 容器跑不了。
+       host 侧 agent 轮询 /data/hostbridge/status.request、执行 md_tools status --json、
+       把结果原子写到 /data/hostbridge/status.json；这里写请求文件并等新结果。 */
+    if (healthMode === 'hostbridge') {
+      const bridge = hostBridgeDir
+      const statusFile = path.join(bridge, 'status.json')
+      const requestFile = path.join(bridge, 'status.request')
+      const startedMs = nowMs()
+      try {
+        writeFileSync(requestFile, JSON.stringify({ at: isoLocal(startedMs), pid: process.pid }), 'utf8')
+      } catch (error) {
+        healthState.lastError = '宿主桥请求写失败：' + String(error)
+        healthState.running = false
+        healthState.startedAt = null
+        return { ok: false, started: false, error: 'hostbridge_unwritable' }
+      }
+      void (async () => {
+        let payload = null
+        for (let i = 0; i < 140; i += 1) { /* 最多等 ~70s（md_tools status 实测 ~28s） */
+          await new Promise((resolve) => setTimeout(resolve, 500))
+          try {
+            const raw = readFileSync(statusFile, 'utf8').replace(/^\uFEFF/, '')
+            const obj = JSON.parse(raw)
+            if (Number(obj?.builtAtMs ?? 0) >= startedMs) {
+              payload = obj
+              break
+            }
+          } catch {
+            /* agent 还没写出来 */
+          }
+        }
+        if (payload === null) {
+          /* 没等到新结果：有旧的就先用旧的，但把错误如实记上 */
+          const stale = readJsonFile(statusFile)
+          if (stale && stale.data) {
+            healthState.data = stale.data
+            healthState.cachedAtMs = Number(stale.builtAtMs ?? 0) || null
+            healthState.source = { cmd: 'hostbridge(旧缓存): md_tools status --json', rc: 0, ms: null }
+          }
+          healthState.lastError = '宿主桥 70s 内没有新结果：hostbridge agent 是否在跑？（' + bridge + '）'
+        } else {
+          healthState.data = payload.data ?? null
+          healthState.cachedAtMs = nowMs()
+          healthState.lastMs = Number(payload.ms ?? 0) || null
+          healthState.source = { cmd: 'hostbridge: md_tools status --json', rc: 0, ms: healthState.lastMs }
+          saveJson(healthFile, {
+            data: healthState.data,
+            cachedAtMs: healthState.cachedAtMs,
+            lastMs: healthState.lastMs,
+            source: healthState.source,
+          })
+        }
+        healthState.running = false
+        healthState.startedAt = null
+      })()
+      return { ok: true, started: true, mode: 'hostbridge' }
+    }
+
     void (async () => {
       const r = await runCli(mdToolsBin, ['status', '--json'], { cwd: repoRoot, timeoutMs: 180_000 })
       const env = parseEnvelope(r.stdout)

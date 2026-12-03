@@ -14,6 +14,11 @@ docker compose -f compose.yml ps          # 等 healthy
 
 宿主端口被占时用 `ADATA_CONSOLE_HOST_PORT=8788 docker compose -f compose.yml up -d`。
 
+## 定位（2026-12-03 老板定）
+
+- **DSH 日常迭代** = `apps/dsh_adata_console` 的原生插件（左侧栏「仪表台」入口 + 全页面，原生渲染）；
+- **本目录的容器** = **最终产品形态**（交付/上线用），不被 DSH 引用，但必须保持可起、healthy。
+
 ## 局域网 / tailnet 访问（2026-12-03 定稿）
 
 ### 最终形态：单一发布 0.0.0.0:8787
