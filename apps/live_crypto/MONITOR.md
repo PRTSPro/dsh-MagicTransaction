@@ -107,6 +107,7 @@ frac 策略若**只在开仓行**给 frac，持仓超过新鲜度闸（`ADATA_MA
     monitor.stdout.log   引擎子进程 stdout/stderr
     archive/             轮转归档（见 §10）
     state/               ADATA_STATE_DIR：magic_work/、ledger.duckdb、funding_cache...
+    virtual/             mode=virtual 的虚拟账本（见 §12；signal 模式不创建）
 ```
 
 - `slug` 只允许 `[A-Za-z0-9_.-]`（其余换 `_`，截 80 字符）；空 slug 视为非法。
@@ -190,6 +191,99 @@ frac 策略若**只在开仓行**给 frac，持仓超过新鲜度闸（`ADATA_MA
 ## 11. 回归（改动必跑）
 
 - `%PY% apps\live_crypto\tests\test_monitor_anchor.py`：12 例（开仓 bar/价、做空盈亏符号、pending_entry、truncated、`240min` 别名、零目标、漏 bar/漏开仓、切策略 prev_reset、日志轮转、行数统计、orders_block 带 anchor、窗口持仓余量）。
-- `%PY% apps\live_crypto\tests\run_all.py`：实盘侧全量（2026-11-18 实测 53 个文件全绿，约 129s）。
+- `%PY% apps\live_crypto\tests\test_virtual_account.py`：61 例（虚拟账户：下一根 open 成交 / 10bp 双边 / 权重变化才下单 / 拿不到 open 挂起不用 close / 倒序拒绝 / 删根重建 / signal 历史不参与建账 / `computed=false` 不推进 / 读数与换手费用拖累）。
+- `%PY% apps\live_crypto\tests\run_all.py`：实盘侧全量（2026-12-03 实测 **70 个文件全绿，103.1s**）。
 - 改了 `engine.js` / `ui/client.js` 后：`node --check` 两个文件；插件停用→启用即热更新（`index.js` 用 `?v=<ts>` 重新 import），**不用重启 DSH**。
 - 页面回归：`node apps\dsh_adata_console\tools\verify-monitor-ui.mjs --json`（15 判据 A1~A12；A10 = 已停止实例有「删除」入口而在跑实例没有，A11 = 删除第一下只上膛、Host runs 数不变，A12 = 已停止实例有「继续」入口而在跑实例没有）。**零副作用**：只点导航/改下拉，不点启动/停止/重启/继续/跑一轮。
+
+## 12. 两种运行方式：`mode=signal` / `mode=virtual`（2026-12-03）
+
+老板 2026-12-03：「**一个策略一个卡片，有两种运行方式**，一种是和实盘部署的类似，只是不接入模拟账户，自己虚拟账户运行；一种就是信号扫描。」
+
+| | `mode=signal`（缺省） | `mode=virtual` |
+|:--|:--|:--|
+| 干什么 | 只算目标权重/信号，不持仓、不记账 | 按 `targets` 模拟成交，维护虚拟持仓/现金/权益 |
+| 落什么 | `monitor.jsonl` / `monitor_prev.json` / `monitor_status.json` | 上面这些 + `<root>/virtual/` 账本 |
+| 状态 | 无状态（只留轮记录） | 有状态（**可删可重建**） |
+| 用途 | 这策略此刻想干什么 | 这策略真跑下去会怎样 |
+
+```powershell
+python -m live_crypto.monitor --strategy <名> --engine magic --mode virtual --root <隔离根>
+python -m live_crypto.monitor --strategy <名> --mode signal      # 缺省，行为与改造前一致
+```
+
+### 12.1 成交口径（与回测对齐；改这里 = 改判据，先问老板）
+
+| 项 | 口径 | 为什么 |
+|:--|:--|:--|
+| 成交价 | **下一根 bar 的开盘价**（`fill_mode=next_open`） | 与回测同口径；决策只看已收盘 bar，不许拿当根 close 当成交价 |
+| 成本 | **手续费 10bp / 边**（买、卖各按名义额收） | 与项目回测同成本；回测无滑点，这里也不加 |
+| 计价 | 持仓按最后一根**已收盘** bar 的 `close` 标记 | 与回测逐 bar 收盘计价一致 |
+| 数量 | 小数、不按交易所 `stepSize` 量化 | 简化。⚠️ **回测实际会按 `stepSize` 量化**（NEAR 实测 488 vs 小数 488.65）⇒ 已知偏差；5 年累计实测 **−0.35%**（见 §12.6） |
+| 杠杆 | **不放大名义**：目标名义 = 权重 × 权益 | 项目口径里杠杆只管保证金（见 `.agents\docs\交易口径统一.md`） |
+
+⚠️ 下一根 bar 的 `open` 要等它**收盘**才拿得到（交易所 K 线只回已收盘 bar）⇒ 账本里的成交**时点** = 那根 bar 的 `open_ms`，**记账时刻** = 它收盘后的第一轮。拿不到就**挂起**（`pending`），超过 `MAX_WAIT_BARS=20` 根仍未成交 ⇒ 作废并记 `expired_no_next_bar`，**绝不用 close 冒充 open**。
+
+### 12.2 只有「权重变化」才下单（边沿语义）
+
+虚拟账户比的是 **本轮 `targets` vs 上一轮决策权重**，不是 vs 持仓市值。理由：
+
+- magic / lsr 都是**边沿型**策略（信号变了才动作），回测也只在信号变化时换仓；
+- 若每根 bar 按价格漂移再平衡，10bp/边会被磨死（5m 策略一天 288 根）。
+
+持仓后的价格漂移**不**触发再平衡；`weight=0` 才是平仓。持仓里有、本轮 `targets` 没提到的标的 ⇒ **持有不动**（与引擎 `absent="skip"` 同语义，绝不擅自平仓）。
+
+### 12.3 账本布局（全部在隔离根内）
+
+```
+<root>/virtual/
+    account.json     现金 / 持仓 / 累计费用 / 已实现盈亏 / 待成交意图 / 上一轮决策权重 / 口径自述
+    equity.jsonl     权益曲线：每根新 bar 一行（bar / equity / cash / gross / net / positions_n / ret_pct）
+    fills.jsonl      每笔模拟成交（决策 bar、成交 bar、价、量、名义、费用、方向、原因、滞后根数）
+    readout.json     给前端的快照（与 CLI 输出同源）
+```
+
+- **删掉 = 从零重建**：`python -m live_crypto.virtual_account --root <根> --reset --yes`（只删 `<root>/virtual`，不丢任何生产数据）。
+- **两种模式不串数据**：`mode=signal` 的历史轮次**不**参与建账；同一个根先 signal 后改 virtual，账本从初始现金空仓开始。
+
+### 12.4 读数接口（给 Host 半 / 卡片）
+
+```powershell
+python -m live_crypto.virtual_account --root <根> --json     # envelope {schema, ok, data}
+```
+
+`data` 关键字段：`exists` / `spec` + `basis`（**口径自述**，卡片要原样展示）/ `account`（cash / equity / realized_pnl / unrealized_pnl / fees_paid / turnover_usdt / n_fills / n_rounds）/ `positions[]`（qty / avg_entry / mark_px / notional / upnl / weight_pct / opened_bar）/ `pending[]` / `metrics`（total_return_pct / max_drawdown_pct / turnover_x / fee_drag_pct）/ `equity_curve[]`（默认最多 600 点，等距下采样）/ `fills_tail[]`（最近 20 笔）。
+
+- `monitor_status.json` 增加 `mode` 与 `virtual{ok,equity,ret_pct,positions_n,cash,fills,pending,code}`；
+- 每轮 record 增加 `mode`；virtual 轮再带 `virtual{...}`（成功：`equity/cash/fills/pending/created/at_target/held_absent`；失败：`ok=false + code + why`）；
+- **试跑（`--once`）默认只预览虚拟账户**（不落盘），`--virtual-commit` 才推进 —— 与「试跑不写监测历史」同一条纪律；
+- `monitor/start` 若要支持模式，Host 半需把 `mode` 透传成 `--mode`（`apps\dsh_adata_console` 不归实盘车道，本模块只保证 **CLI + 账本契约**）。
+
+### 12.5 已知边界（别当成交易所仿真）
+
+- 只读本实例 `state/magic_work/bars_cache*.parquet`；**不**读 lake、**不**读账户、**不**下单（`EXEC` 恒 off）。
+- **不含**资金费 / 借币利息 / 强平模拟 —— 它回答"按策略目标跑下去权益怎么走"，不是撮合级仿真。
+- 5m 缓存文件名固定 `bars_cache.parquet`，其它周期 `bars_cache_<iv>.parquet`（`bars_cache.cache_path` 既有约定）。
+
+### 12.6 与回测的实测对照（2026-12-03，判据②）
+
+同一份回测 run（`报告\回测\crypto_lsr_acd_4h_ex1_lev\20261203_143533_20220101-20261118_full`，
+lsr4h 10 币、4h、`fill_mode=next_open`、capital 100k、2912 条决策），用**同一批 4h 库 K 线**逐步喂虚拟账户：
+
+| | 回测 | 虚拟账户（重放） | 差异 |
+|:--|--:|--:|--:|
+| 末期权益 | 1,937,537.18 | 1,930,708.62 | **−6,828.56（−0.35%）** |
+| 累计收益 | +1837.54% | +1830.71% | −6.83pp |
+| 换手 | 2042.9x | 2024.6x | −0.9% |
+| 费用 | 102,144（taker 5bp） | 202,463（10bp/边） | 见下 |
+
+- **成本口径其实一致**：回测成交价 = 原始 open ×（1±0.05%），实测 NEAR +0.0527% / ETH −0.05%
+  ⇒ taker 5bp + 滑点 5bp = **每边 10bp**，与虚拟账户的 10bp 手续费同量级。
+- **−0.35% 的来源（未逐项拆开）**：① 回测计入**资金费**（`crypto_funding_mode=real`），虚拟账户不计；
+  ② 回测按 **stepSize 量化**数量，虚拟账户用小数；③ 虚拟账户权益只在决策点标记（回测逐 bar），
+  资金费的中间结算点因此不同。方向一致、量级一致 ⇒ 判据②成立。
+- **踩过的坑（第一版重放 −85%）**：`decisions_final` 里 `action` 是**方向**（buy=做多方向 / sell=做空方向），
+  `note=sig:close` 才是平仓 —— 第一版把 `frac×leverage` 一律当正权重，空腿被算成多腿、
+  成交数只有 995（决策行 2912）。修正成带符号权重后 2884 笔成交、差异 −0.35%。
+  任何读 `decisions*.parquet` 做重放的脚本都必须按这个语义取符号。
+- 重放脚本（工作区过程件，可整体清理）：`工作区\监测虚拟账户_20261203\_parity_replay.py`。
