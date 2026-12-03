@@ -62,8 +62,9 @@
     document.getElementById('root').append(el)
   }
 
-  /* K 线看板模块：id → 静态 URL（由 standalone.mjs 的 /chartboard-static/ 供给） */
+  /* 插件包内 chunk：id → 静态 URL（与 DSH 侧 require.async 的 id 一致） */
   function moduleUrl(id) {
+    if (id === './client.vendor-uplot.js') return '/ui-chunks/client.vendor-uplot.js'
     if (id === '@local/dsh-chart-board-ui') return '/chartboard-static/client.js'
     if (id === './client.vendor-klinecharts.js') return '/chartboard-static/client.vendor-klinecharts.js'
     if (id === './client.indicators.js') return '/chartboard-static/client.indicators.js'
@@ -155,6 +156,28 @@
     },
   }
 
+  /* 从注册表里挑「整页」视图：client.js 现在注册两个（sidebar.panellist 的图标 + main 的全页面），
+     盲取 views[0] 会拿到图标 ⇒ 页面只剩左上角一个小图标（2026-12-03 白屏事故）。
+     规则：优先 entry.name === 'main'；同名多个时优先 key/id === 'adata-console'。 */
+  function pickMainView() {
+    var mains = []
+    for (var i = 0; i < views.length; i++) {
+      var entry = views[i].entry || {}
+      if (entry.name === 'main') mains.push(views[i])
+    }
+    for (var j = 0; j < mains.length; j++) {
+      var e = mains[j].entry || {}
+      if (e.key === 'adata-console' || e.id === 'adata-console') return mains[j]
+    }
+    if (mains.length > 0) return mains[0]
+    /* 兜底：没有 main 槽位时，退到第一个「不是图标」的注册（有 component 且不是 panellist） */
+    for (var k = 0; k < views.length; k++) {
+      var fallback = views[k].entry || {}
+      if (fallback.name !== 'sidebar.panellist') return views[k]
+    }
+    return views[0] || null
+  }
+
   window.__ADATA_STANDALONE__ = {
     render: function () {
       var root = document.getElementById('root')
@@ -162,11 +185,13 @@
         badge('React 未加载：/vendor/react-dom-bundle.min.js 缺失或损坏')
         return
       }
-      var view = views[0]
+      var view = pickMainView()
       if (!view) {
         badge('Client 半没有注册任何视图：检查 /ui/client.js 是否 200')
         return
       }
+      /* 便于排查：把挑中的视图名打到 DOM 上（不渲染任何内容，只是可观测） */
+      root.setAttribute('data-standalone-view', String((view.entry || {}).name || 'unknown'))
       window.ReactDOM.createRoot(root).render(window.React.createElement(view.component))
     },
   }

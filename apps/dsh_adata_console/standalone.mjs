@@ -260,6 +260,17 @@ const server = createServer((req, res) => {
     return
   }
 
+  /* 仪表台自己的包内 chunk（uPlot）：与 DSH 侧 require.async('./client.vendor-uplot.js') 同一文件 */
+  if (pathname.startsWith('/ui-chunks/')) {
+    const name = pathname.slice('/ui-chunks/'.length)
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) {
+      send(res, 400, 'text/plain; charset=utf-8', 'bad chunk path\n')
+      return
+    }
+    if (!sendFile(res, path.join(UI_DIR, name))) send(res, 404, 'text/plain; charset=utf-8', 'not found\n')
+    return
+  }
+
   if (pathname.startsWith('/vendor/')) {
     const name = pathname.slice('/vendor/'.length)
     if (!/^[A-Za-z0-9._-]+$/.test(name)) {

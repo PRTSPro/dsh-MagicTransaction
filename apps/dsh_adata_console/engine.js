@@ -2428,6 +2428,62 @@ export async function start(ctx, config = {}) {
         return send(res, 200, type, buf, { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" })
       }
 
+      /* ---- 策略家族精确分类覆盖表（Javes 产出；读不到 ⇒ found:false，前端自动聚类兜底） ----
+         这是「只读一个外部 JSON」的最小读取机制：不硬编码任何分组，换表不用改代码。 */
+      if (action === 'groups') {
+        const candidates = []
+        const explicit = String(process.env.ADATA_CONSOLE_GROUP_OVERRIDES ?? '').trim()
+        if (explicit !== '') candidates.push(path.resolve(explicit))
+        candidates.push(path.join(repoRoot, '工作区', '策略家族分类_20261203', 'group_overrides.json'))
+        if (typeof stateDir === 'string' && stateDir !== '') candidates.push(path.join(stateDir, 'group_overrides.json'))
+        const tried = []
+        for (const file of candidates) {
+          tried.push(file)
+          if (!existsSync(file)) continue
+          try {
+            const doc = readJsonUtf8(file)
+            const raw = doc !== null && typeof doc === 'object' && doc.overrides !== undefined && doc.overrides !== null
+              && typeof doc.overrides === 'object'
+              ? doc.overrides
+              : (doc !== null && typeof doc === 'object' ? doc : {})
+            const overrides = {}
+            for (const [key, value] of Object.entries(raw)) {
+              if (typeof value === 'string' && value !== '') overrides[key] = value
+            }
+            return sendJson(res, 200, {
+              schema: 1,
+              ok: true,
+              found: true,
+              path: file,
+              source: (doc !== null && typeof doc === 'object' && doc.source) ? String(doc.source) : 'group_overrides.json',
+              generatedAt: (doc !== null && typeof doc === 'object' && doc.generated_at) ? String(doc.generated_at) : null,
+              count: Object.keys(overrides).length,
+              overrides,
+            })
+          } catch (error) {
+            return sendJson(res, 200, {
+              schema: 1,
+              ok: false,
+              found: true,
+              path: file,
+              error: 'parse_failed',
+              message: 'group_overrides.json 解析失败：' + String(error),
+              count: 0,
+              overrides: {},
+            })
+          }
+        }
+        return sendJson(res, 200, {
+          schema: 1,
+          ok: true,
+          found: false,
+          tried,
+          count: 0,
+          overrides: {},
+          source: 'auto（没有覆盖表，用自动聚类）',
+        })
+      }
+
       /* ---- P1-2：数据健康（GET 纯读缓存，POST 才采集）---- */
 
       if (action === 'health') {
