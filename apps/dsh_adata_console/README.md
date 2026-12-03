@@ -6,6 +6,32 @@ P0 只做「**策略研发**」这一页（策略清单 / 版本链 / 回测可�
 本包是 **Host 半**：进程内**只读**扫描 `报告\回测` 产物、建索引缓存、经 `/adata-console` 路由供数。
 界面（会话顶部「仪表台」tab）在独立包 `@local/dsh-adata-console-ui`（原因见 `ui/README.md`）。
 
+## 独立前端服务（P0，2026-12-03）
+
+同一份代码可以在 **DSH 之外**跑成独立 HTTP 服务（老板 2026-12-03 令：独立端口打开 + DSH 以插件打开同一端口）：
+
+```powershell
+# 本机（Windows）：默认 http://127.0.0.1:8787
+node apps\dsh_adata_console\standalone.mjs
+
+# 容器（Docker）：docker/ 下有 Dockerfile + compose.yml
+cd apps\dsh_adata_console\docker
+docker compose -f compose.yml up -d --build
+```
+
+- **一份后端**：`standalone.mjs` 给 `engine.js` 一个最小假 ctx（`logger` / `effect` / `webServer.register` /
+  `connection.requestRejection`），路由与 API 与 DSH 插件**完全相同** —— 不存在两套后端。
+- **一份前端**：`ui/standalone.html` + 平台垫片把 `ui/client.js`（原本走 `window.__ModuleLoader__` + `ctx.slots`）
+  原样跑在普通页面里；React 19 由 `ui/vendor/react-dom-bundle.min.js` 自带（esbuild 打包，见 `ui/vendor/` 的 LICENSE）。
+- **端口/鉴权**：默认只绑 `127.0.0.1:8787`；设 `ADATA_CONSOLE_TOKEN` 后所有请求要带令牌
+  （`x-adata-console-token` 头 / `adata_console_token` cookie / 首次 `?token=` 进门，`/healthz` 永远免鉴权）。
+- **DSH 侧**：`ui/client.js` 多注册一个 `conversation.view`（id `adata-console-standalone`，order 21），
+  内容是一个指向 `http://127.0.0.1:8787/` 的 **iframe**；原生「仪表台」tab 保留作回退。
+- **数据**：容器里代码烘进镜像（版本化资产）、数据只读挂载（`报告` / `工作区` / `apps\strategy`），
+  索引缓存走命名卷 `/data/state`；容器重启后先载缓存、缓存失效自动重建。
+- **容器内没有 python/md_tools**：数据健康 / 门禁 / 实盘 / 监测控制会返回明确的 `spawn ENOENT`
+  （不假绿）；策略研发页与 `/api/reindex` 完全可用。宿主 Node 跑同一份 `standalone.mjs` 则全套可用。
+
 ## 它做什么 / 不做什么
 
 | 做 | 不做 |
@@ -33,7 +59,7 @@ P0 只做「**策略研发**」这一页（策略清单 / 版本链 / 回测可�
 | `GET /adata-console/api/monitor/runs?market=crypto` | **全部监测实例**（多策略并行）：slug / 策略 / 引擎 / 节奏 / running / pid / lastBar / lastTs / rounds / health；含旧根 `''`，按 lastTs 降序 |
 | `GET /adata-console/api/monitor/strategies?market=` | 可监测策略清单（按文件 mtime 降序，**mtime 相同时按 name 兜底**） |
 | `POST /adata-console/api/monitor/start` | 启动监测（body `{market,strategy,engine,interval,slug?}`）；`slug` 缺省 = 策略名（去 `.py`）；**同 slug 在跑、或同一策略已在别的 slug 跑 ⇒ fail-closed 返 `busy`**；同时运行上限 `ADATA_MONITOR_MAX_RUNS`（默认 4）。**带已停止实例的原 `slug` = 「继续」**：沿用同一目录/缓存，轮次从 `rounds` 接着算，不是新建 |
-| `POST /adata-console/api/monitor/stop` | 停掉一个实例（body `{market,slug}`；`slug` 省略时仅当恰好一个在跑才停，否则报 `bad_args` 并列出候选）；`taskkill /T /F` 整棵进程树 + 复核 pid 消失 |
+| `POST /adata-console/api/monitor/stop` | 停掉一个实例（body `{market,slug}`；`slug` 省略时仅当恰好一个在跑才停，否则报 `bad_args` 并列出候选）；**整棵进程树 kill**（Windows `taskkill /T /F`；POSIX 子进程以 `detached` 启动、`kill(-pid)` 进程组 SIGKILL）+ 复核 pid 消失 |
 | `POST /adata-console/api/monitor/once` | 只跑一轮（不常驻；body 同上，`slug` 决定用哪个实例的目录/状态）。**纯预览**：不写 `monitor.jsonl` / `monitor_prev.json` / `monitor_status.json`（2026-11-19 修，旧版会把实例改成 stopped） |
 | `POST /adata-console/api/monitor/remove` | **删除一个已停止的实例**（body `{market,slug}`）：连实例目录（缓存/日志/账本）一起删，返回 `{removed,files,bytes}`。**在跑的实例拒删（409 busy，先 stop）**；`slug` 必须非空且不越界（`../` 之类返 `bad_args`）；目录已不在 ⇒ `removed:false` 幂等 |
 | `GET /adata-console/api/health` · `gate/domains` · `gate/state` · `live` · `live/report` | 数据健康 / 门禁域清单与状态 / 实盘台账只读视图（`gate/run` 与 `health/refresh` 是显式 POST 动作） |

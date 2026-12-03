@@ -33,6 +33,8 @@ window.__ModuleLoader__.load({
 
     const zh = {
       'view.label': '仪表台',
+      'view.standaloneLabel': '仪表台·独立',
+      'standalone.hint': '独立前端服务（同一份 UI/API，iframe 嵌入）：原生「仪表台」tab 保留作回退。',
       title: '策略研发仪表台',
       subtitle: '只读回测产物 · 版本链按 strategy_sha256 · 数值与 runs list 同源',
       refresh: '刷新',
@@ -113,6 +115,8 @@ window.__ModuleLoader__.load({
 
     const en = {
       'view.label': 'Console',
+      'view.standaloneLabel': 'Console · Standalone',
+      'standalone.hint': 'Standalone frontend (same UI/API embedded via iframe); the native Console tab stays as fallback.',
       title: 'Strategy research console',
       subtitle: 'Read-only backtest artifacts · version chain by strategy_sha256 · numbers from the same source as runs list',
       refresh: 'Refresh',
@@ -2480,6 +2484,35 @@ function LiveMonitorSection({ t }) {
       return h(state.mod.ChartBoardPanel, { key: 'board' })
     }
 
+    /**
+     * 独立前端服务（P0）：薄 iframe 壳。
+     *
+     * 背景（老板 2026-12-03）：仪表台要能**脱离 DSH** 用独立端口打开；DSH 侧则以插件形式打开同一端口。
+     * 实现：`standalone.mjs` 把同一份 `engine.js`（Host 半）跑成 `http://127.0.0.1:8787`，
+     * 页面复用本文件（Client 半）的渲染 —— 所以这里**只放一个 iframe**，不复制任何 UI 代码。
+     * 原生「仪表台」tab（VIEW_ID）保留不删，作为回退与对照。
+     */
+    function StandaloneFrameView() {
+      const url = 'http://127.0.0.1:8787/'
+      return h('div', {
+        className: 'adc-root',
+        'data-slot': 'adata-console-standalone',
+        style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: '520px' },
+      }, [
+        h('div', {
+          className: 'adc-banner info',
+          key: 'hint',
+          style: { margin: '6px 14px', flex: '0 0 auto' },
+        }, t('standalone.hint') + ' ' + url),
+        h('iframe', {
+          key: 'frame',
+          src: url,
+          title: 'A-data 仪表台 · 独立服务',
+          style: { flex: '1', width: '100%', border: '0', background: '#0d1117', minHeight: '460px' },
+        }),
+      ])
+    }
+
     function ConsoleView() {
       const [status, setStatus] = useState(null)
       const [statusError, setStatusError] = useState(null)
@@ -2952,6 +2985,15 @@ function LiveMonitorSection({ t }) {
           locale: NS,
           label: () => t('view.label'),
         }, ConsoleView))
+
+        /* 独立前端服务（iframe 壳）：同一个端口 http://127.0.0.1:8787，与原生 tab 并存 */
+        ctx.slots.inject('conversation.view', () => ctx.slots.register({
+          name: 'conversation.view',
+          id: 'adata-console-standalone',
+          order: 21,
+          locale: NS,
+          label: () => t('view.standaloneLabel'),
+        }, StandaloneFrameView))
       },
     }
   },

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A-data 仪表台 · 独立服务</title>
+<style>
+  html, body, #root { height: 100%; margin: 0; }
+  body { background: #0d1117; color: #e6edf3; font: 13px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  #root { overflow: hidden; }
+  .adc-standalone-error { padding: 24px; color: #f85149; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script src="/vendor/react-dom-bundle.min.js"></script>
+<script>
+/**
+ * 独立服务的「平台垫片」：把 DSH 的 `window.__ModuleLoader__` + ctx（slots / locale / effect）
+ * 用最小实现补上，让 `ui/client.js` 这份渲染代码原样跑在普通页面里。
+ *
+ * 只实现 client.js 真正用到的三面：
+ *   - require('react')                        → 页面里 vendor 的 React
+ *   - ctx.slots.inject / register             → 捕获它注册的视图组件
+ *   - ctx.locale.register / bind              → 用它自带的 zh/en 字典
+ * `require.async(...)`（K 线看板插件）在 P0 独立服务里未接线 ⇒ 明确 reject，界面显示「未就绪」。
+ */
+(function () {
+  var dictionaries = {}
+  var views = []
+  var currentNs = null
+
+  function badge(text) {
+    var el = document.createElement('div')
+    el.className = 'adc-standalone-error'
+    el.textContent = text
+    document.getElementById('root').append(el)
+  }
+
+  function makeRequire() {
+    var req = function (id) {
+      if (id === 'react') return window.React
+      throw new Error('独立服务未提供模块：' + id)
+    }
+    req.async = function (id) {
+      return Promise.reject(new Error('P0 独立服务未接线模块：' + id + '（K 线看板仍走 DSH 插件）'))
+    }
+    return req
+  }
+
+  var ctx = {
+    effect: function (fn) {
+      try { return fn() } catch (error) { console.error('[standalone] effect 失败', error) }
+      return function () {}
+    },
+    locale: {
+      register: function (ns, dicts) {
+        dictionaries[ns] = dicts || {}
+        return function () {}
+      },
+      bind: function (ns) {
+        currentNs = ns
+        var dict = dictionaries[ns] || {}
+        var table = dict.zh || {}
+        return function (key) {
+          var value = table[key]
+          if (value === undefined && dict.en) value = dict.en[key]
+          return value === undefined ? key : value
+        }
+      },
+    },
+    slots: {
+      inject: function (_name, fn) {
+        try { fn() } catch (error) { console.error('[standalone] slots.inject 失败', error) }
+        return function () {}
+      },
+      register: function (entry, component) {
+        views.push({ entry: entry, component: component })
+        return function () {}
+      },
+    },
+  }
+
+  window.__ModuleLoader__ = {
+    load: function (spec) {
+      try {
+        var mod = spec.factory(makeRequire())
+        if (mod && typeof mod.apply === 'function') mod.apply(ctx)
+      } catch (error) {
+        console.error('[standalone] 客户端模块加载失败', error)
+        badge('客户端模块加载失败：' + (error && error.message ? error.message : error))
+      }
+    },
+  }
+
+  window.__ADATA_STANDALONE__ = {
+    render: function () {
+      var root = document.getElementById('root')
+      if (!window.React || !window.ReactDOM || !window.ReactDOM.createRoot) {
+        badge('React 未加载：/vendor/react-dom-bundle.min.js 缺失或损坏')
+        return
+      }
+      var view = views[0]
+      if (!view) {
+        badge('Client 半没有注册任何视图：检查 /ui/client.js 是否 200')
+        return
+      }
+      window.ReactDOM.createRoot(root).render(window.React.createElement(view.component))
+    },
+  }
+})()
+</script>
+<script src="/ui/client.js"></script>
+<script>
+  if (window.__ADATA_STANDALONE__) window.__ADATA_STANDALONE__.render()
+</script>
+</body>
+</html>
