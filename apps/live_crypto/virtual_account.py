@@ -230,6 +230,8 @@ def _fresh_account(initial_cash: float) -> dict[str, Any]:
         "created_at": _now_iso(),
         "updated_at": _now_iso(),
         "spec": spec_block(initial_cash=initial_cash),
+        # 这个账本属于哪个策略（同 slug 换策略时必须显式重置，见 round_step 的 STRATEGY_MISMATCH）
+        "strategy": None,
         "initial_cash": float(initial_cash),
         "cash": float(initial_cash),
         "realized_pnl": 0.0,
@@ -448,7 +450,7 @@ def _exposures(acct: dict[str, Any], equity: float) -> tuple[float, float]:
 
 def round_step(root: Path | str, *, targets: dict[str, Any], bar_ms: int, bar: str | None,
                bars: Any, interval: Any = "5m", initial_cash: float = DEFAULT_CASH,
-               commit: bool = True) -> dict[str, Any]:
+               commit: bool = True, strategy: str | None = None) -> dict[str, Any]:
     """推进一轮：**先按上一轮意图成交，再按本轮 targets 生成新意图，最后按最新 close 计价**。
 
     `commit=False` = 纯预览（不写任何文件、不改账本）。
@@ -464,6 +466,15 @@ def round_step(root: Path | str, *, targets: dict[str, Any], bar_ms: int, bar: s
 
     acct = load_account(root, initial_cash=initial_cash)
     first_round = int(acct.get("n_rounds") or 0) == 0
+    # 🔴 同一隔离根换了策略 ⇒ **拒绝推进**（旧账本的持仓/目标属于上一个策略，混在一起读数无法解释）。
+    #    要换策略就新建 slug 实例，或显式 `--reset` 清空虚拟账本。
+    if strategy and acct.get("strategy") and str(acct["strategy"]) != str(strategy):
+        return {"schema": SCHEMA, "mode": MODE, "ok": False, "code": "STRATEGY_MISMATCH",
+                "why": f"该隔离根的虚拟账本属于 {acct['strategy']}，本轮是 {strategy} ⇒ 不推进"
+                       f"（换策略请新建实例，或 --reset 清空虚拟账本）",
+                "equity": acct.get("last_equity"), "ledger_strategy": acct.get("strategy")}
+    if strategy and not acct.get("strategy"):
+        acct["strategy"] = str(strategy)          # 首轮建账 OR 老账本补记（同策略不覆盖）
     if int(acct.get("last_bar_ms") or 0) > bar_ms:
         return {"schema": SCHEMA, "mode": MODE, "ok": False, "code": "OUT_OF_ORDER",
                 "why": f"本轮 bar {bar} 早于账本最后一根 {acct.get('last_bar')} ⇒ 不推进（防倒序污染）",
@@ -689,6 +700,7 @@ def readout(root: Path | str, *, curve_limit: int = READOUT_CURVE_LIMIT,
         "spec": acct.get("spec") or spec_block(),
         "basis": basis_text(),
         "account": {
+            "strategy": acct.get("strategy"),
             "initial_cash": round(float(acct.get("initial_cash") or DEFAULT_CASH), 6),
             "cash": round(float(acct.get("cash") or 0.0), 6),
             "equity": round(equity, 6),

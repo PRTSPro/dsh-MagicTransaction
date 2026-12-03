@@ -2159,7 +2159,8 @@ def _virtual_block(*, rec: dict[str, Any], state_dir: Path, root: Path, interval
     try:
         return va.round_step(root, targets=rec.get("targets") or {}, bar_ms=int(bar_ms),
                              bar=rec.get("bar"), bars=bars, interval=label,
-                             initial_cash=float(initial_cash), commit=bool(commit))
+                             initial_cash=float(initial_cash), commit=bool(commit),
+                             strategy=str(rec.get("strategy") or "") or None)
     except Exception as e:                                  # noqa: BLE001
         return {"schema": 1, "mode": "virtual", "ok": False, "code": "VIRTUAL_STEP_FAILED",
                 "why": f"{type(e).__name__}: {e}"[:300]}

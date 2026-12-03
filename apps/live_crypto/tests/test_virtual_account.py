@@ -313,6 +313,28 @@ def case_readout(tmp: Path) -> None:
           near(ro["metrics"]["fee_drag_pct"], 0.075, 1e-6), f"{ro['metrics']['fee_drag_pct']}")
 
 
+def case_strategy_guard(tmp: Path) -> None:
+    print("[10] 负例：同一隔离根换策略 ⇒ 拒绝推进（要显式 reset）")
+    root = _root(tmp) / "swap"
+    va.round_step(root, targets={"AAAUSDT": 0.5}, bar_ms=BASE_MS, bar="b0",
+                  bars=_bars_upto(0), interval="5m", initial_cash=10000.0,
+                  commit=True, strategy="strat_a")
+    before = json.loads(va.paths(root)["account"].read_text(encoding="utf-8"))
+    s = va.round_step(root, targets={"AAAUSDT": 0.9}, bar_ms=BASE_MS + STEP, bar="b1",
+                      bars=_bars_upto(1), interval="5m", initial_cash=10000.0,
+                      commit=True, strategy="strat_b")
+    after = json.loads(va.paths(root)["account"].read_text(encoding="utf-8"))
+    check("换策略被拒", s.get("code") == "STRATEGY_MISMATCH", f"{s.get('code')}")
+    check("账本一个字节都没动", before == after)
+    check("账本记了自己的策略名", after.get("strategy") == "strat_a", f"{after.get('strategy')}")
+    va.reset(root)
+    s2 = va.round_step(root, targets={"AAAUSDT": 0.9}, bar_ms=BASE_MS + STEP, bar="b1",
+                       bars=_bars_upto(1), interval="5m", initial_cash=10000.0,
+                       commit=True, strategy="strat_b")
+    check("reset 后可换策略、从 10000 起",
+          s2.get("ok") is True and near(s2["equity"], 10000.0), f"{s2.get('code')} {s2.get('equity')}")
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="virtual_acct_"))
     try:
@@ -325,6 +347,7 @@ def main() -> int:
         case_mode_isolation(tmp)
         case_monitor_wiring(tmp)
         case_readout(tmp)
+        case_strategy_guard(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n==> {'PASS' if FAIL == 0 else 'FAIL'} {PASS} 例通过 / {FAIL} 例失败")
