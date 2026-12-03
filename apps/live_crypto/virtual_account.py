@@ -237,6 +237,9 @@ def _fresh_account(initial_cash: float) -> dict[str, Any]:
         "n_rounds": 0,
         "positions": {},
         "pending": {},
+        # 上一轮**决策的权重**（不是持仓权重）：虚拟账户只在权重变化时下单，
+        # 与边沿型策略 + 回测的语义一致 —— 否则每根 bar 都按价格漂移再平衡，会被 10bp 手续费磨死。
+        "targets": {},
         "last_bar_ms": 0,
         "last_bar": None,
         "last_equity": float(initial_cash),
@@ -507,19 +510,20 @@ def round_step(root: Path | str, *, targets: dict[str, Any], bar_ms: int, bar: s
     created: list[dict[str, Any]] = []
     tgt = {str(k): float(v) for k, v in targets.items()
            if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    last_w: dict[str, float] = dict(acct.get("targets") or {})
     for sym in sorted(tgt):
         w = tgt[sym]
         px = _last_close(idx.get(sym))
         if px is None:
             created.append({"symbol": sym, "skipped": "no_mark", "target_weight": w})
             continue
-        want_notional = w * equity
-        pos_qty = float((acct["positions"].get(sym) or {}).get("qty") or 0.0)
-        delta = want_notional - pos_qty * px
-        if abs(delta) <= max(AT_TARGET_TOL, AT_TARGET_TOL * abs(equity)):
+        w0 = float(last_w.get(sym, 0.0) or 0.0)
+        # 🔴 **只在权重变化时下单**（边沿型语义）：权重没变就持有不动，
+        #    不按价格漂移做再平衡 —— 回测就是这样，且每根 bar 再平衡会被 10bp 磨死。
+        if abs(w - w0) <= AT_TARGET_TOL:
             at_target.append(sym)
-            acct["pending"].pop(sym, None)                      # 目标没变 ⇒ 撤掉未成交意图
             continue
+        want_notional = w * equity
         acct["pending"][sym] = {
             "symbol": sym,
             "target_weight": float(w),
@@ -530,9 +534,10 @@ def round_step(root: Path | str, *, targets: dict[str, Any], bar_ms: int, bar: s
             "decision_bar_ms": bar_ms,
             "created_at": _now_iso(),
         }
-        created.append({"symbol": sym, "target_weight": float(w),
-                        "target_notional": round(float(want_notional), 6),
-                        "delta_notional": round(float(delta), 6)})
+        last_w[sym] = float(w)
+        created.append({"symbol": sym, "target_weight": float(w), "weight_from": w0,
+                        "target_notional": round(float(want_notional), 6)})
+    acct["targets"] = last_w
     # 持仓里有的标的，本轮 targets 没提到 ⇒ **持有不动**（与引擎 absent=skip 同语义，绝不擅自平仓）
     for sym in sorted(acct["positions"]):
         if sym not in tgt:
@@ -696,6 +701,7 @@ def readout(root: Path | str, *, curve_limit: int = READOUT_CURVE_LIMIT,
             "last_bar": acct.get("last_bar"),
         },
         "positions": positions,
+        "targets": {str(k): round(float(v), 10) for k, v in (acct.get("targets") or {}).items()},
         "pending": [dict(v) for _, v in sorted((acct.get("pending") or {}).items())],
         "metrics": metrics,
         "equity_curve": _downsample(curve, int(curve_limit or 0)),
