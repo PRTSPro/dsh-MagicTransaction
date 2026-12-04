@@ -483,6 +483,41 @@ window.__ModuleLoader__.load({
   margin-bottom:4px;word-break:break-all;color:var(--dsw-alias-label-primary,#e6edf3)}
 .adc-hovercard .adc-kv{grid-template-columns:auto 1fr;gap:1px 10px;color:var(--dsw-alias-label-secondary,#c9d1d9)}
 .adc-hovercard .adc-kv b{color:var(--dsw-alias-label-primary,#e6edf3)}
+/* ── 实盘卡片制（老板 2026-12-04：一个策略一张卡）── */
+.adc-liverule{margin:8px 14px 0}
+.adc-cards-wrap{margin:0 14px 10px}
+.adc-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:10px}
+.adc-mcard{border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));border-radius:10px;
+  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.04));padding:10px 12px;
+  display:flex;flex-direction:column;gap:6px}
+.adc-mcard.is-running{border-color:rgba(63,185,80,.42);box-shadow:inset 0 0 0 1px rgba(63,185,80,.12)}
+.adc-mcardhead{display:flex;align-items:center;gap:6px;min-width:0}
+.adc-mcardname{font-weight:600;font-size:12.5px;font-family:ui-monospace,Consolas,monospace;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px}
+.adc-dot{width:8px;height:8px;border-radius:50%;background:#6b7280;flex:0 0 auto}
+.adc-dot[data-run-dot="on"]{background:#3fb950;box-shadow:0 0 0 3px rgba(63,185,80,.18)}
+.adc-modechip{font-size:10.5px;line-height:16px;padding:0 6px;border-radius:999px;white-space:nowrap;
+  border:1px solid rgba(127,127,127,.45);color:var(--dsw-alias-label-secondary,#c9d1d9)}
+.adc-modechip[data-monitor-mode-chip="virtual"]{border-color:rgba(139,92,246,.55);color:#a78bfa}
+.adc-mcardmeta{font-size:11px;color:var(--dsw-alias-label-caption,#9aa7b4)}
+.adc-mcardnums{display:grid;grid-template-columns:repeat(auto-fit,minmax(72px,1fr));gap:4px 10px}
+.adc-mcardnum{display:flex;flex-direction:column;gap:1px;min-width:0}
+.adc-mcardnum .adc-mlabel{font-size:10.5px}
+.adc-mcardnum b{font-size:14px;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.adc-mcardspark{display:flex;align-items:center;min-height:26px}
+.adc-spark{width:100px;height:26px;flex:0 0 auto}
+.adc-mcardfoot{display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+  border-top:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.14));padding-top:6px}
+.adc-basisbtn{font-size:11px;padding:0 6px}
+.adc-basisbox{margin-top:4px;padding:6px 8px;border-radius:8px;font-size:11px;line-height:1.6;
+  background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.10));color:var(--dsw-alias-label-secondary,#c9d1d9)}
+.adc-danger{border-color:rgba(255,123,114,.6);color:#ff7b72}
+.adc-mcard .adc-spacer{flex:1 1 auto}
+/* 新建实例：收成一条工具条，不要大框（老板 2026-12-04） */
+.adc-livecat[data-monitor-new]{background:transparent;border:0;padding:0 14px;margin:0 0 6px}
+.adc-livecat[data-monitor-new] .adc-livecathead{margin-bottom:4px}
+.adc-livecat[data-monitor-new] .adc-tools{margin-bottom:0;align-items:center;flex-wrap:wrap}
+.adc-livecat[data-monitor-new] .adc-tools .adc-input{height:30px;flex:0 1 auto}
 
 /* uPlot 1.6.31 发行样式内联（DSH 侧没有外链 css；与 uPlot.min.css 等值） */
 .uplot, .uplot *, .uplot *::before, .uplot *::after {box-sizing: border-box;}.uplot {font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";line-height: 1.5;width: min-content;}.u-title {text-align: center;font-size: 18px;font-weight: bold;}.u-wrap {position: relative;user-select: none;}.u-over, .u-under {position: absolute;}.u-under {overflow: hidden;}.uplot canvas {display: block;position: relative;width: 100%;height: 100%;}.u-axis {position: absolute;}.u-legend {font-size: 14px;margin: auto;text-align: center;}.u-inline {display: block;}.u-inline * {display: inline-block;}.u-inline tr {margin-right: 16px;}.u-legend th {font-weight: 600;}.u-legend th > * {vertical-align: middle;display: inline-block;}.u-legend .u-marker {width: 1em;height: 1em;margin-right: 4px;background-clip: padding-box !important;}.u-inline.u-live th::after {content: ":";vertical-align: middle;}.u-inline:not(.u-live) .u-value {display: none;}.u-series > * {padding: 4px;}.u-series th {cursor: pointer;}.u-legend .u-off > * {opacity: 0.3;}.u-select {background: rgba(0,0,0,0.07);position: absolute;pointer-events: none;}.u-cursor-x, .u-cursor-y {position: absolute;left: 0;top: 0;pointer-events: none;will-change: transform;}.u-hz .u-cursor-x, .u-vt .u-cursor-y {height: 100%;border-right: 1px dashed #607D8B;}.u-hz .u-cursor-y, .u-vt .u-cursor-x {width: 100%;border-bottom: 1px dashed #607D8B;}.u-cursor-pt {position: absolute;top: 0;left: 0;border-radius: 50%;border: 0 solid;pointer-events: none;will-change: transform;background-clip: padding-box !important;}.u-axis.u-off, .u-select.u-off, .u-cursor-x.u-off, .u-cursor-y.u-off, .u-cursor-pt.u-off {display: none;}
@@ -2901,6 +2936,10 @@ function LiveMonitorSection({ t }) {
       const [removeArmed, setRemoveArmed] = useState(null)
       /* 折算本金（只影响本页显示，不影响策略）：默认 1000 USDT，改过就记在 localStorage */
       const [notional, setNotional] = useState(readStoredNotional)
+      /* 卡片制（老板 2026-12-04）：新建实例的运行方式 / 展开详情的实例 / 口径 ⓘ */
+      const [mode, setMode] = useState('signal')
+      const [openSlug, setOpenSlug] = useState(null)
+      const [basisOpen, setBasisOpen] = useState(null)
 
       const refreshRuns = useCallback(() => {
         let alive = true
@@ -2980,6 +3019,7 @@ function LiveMonitorSection({ t }) {
               strategy: target.strategy ?? chosenStrategy,
               engine: target.engine ?? engine,
               interval: target.interval ?? intervalSec,
+              mode: target.mode ?? mode,
             })
             if (res.json?.ok !== true) throw fail('启动失败：', res.json, res.ok)
             setNotice('已启动 ' + String(res.json.strategy) + '（pid ' + String(res.json.pid)
@@ -2994,6 +3034,8 @@ function LiveMonitorSection({ t }) {
               engine: target.engine ?? engine,
               interval: Number(target.interval) || intervalSec,
               slug: target.slug,
+              /* 「继续该实例」必须按该实例自己的 mode 重传，否则会静默回落成 signal（Leader 2026-12-04） */
+              mode: target.mode ?? 'signal',
             })
             if (res.json?.ok !== true) throw fail('继续失败：', res.json, res.ok)
             setNotice('已继续实例 ' + String(res.json.slug) + '（pid ' + String(res.json.pid)
@@ -3009,6 +3051,7 @@ function LiveMonitorSection({ t }) {
               strategy: target.strategy ?? chosenStrategy,
               engine: target.engine ?? engine,
               interval: target.interval ?? intervalSec,
+              mode: target.mode ?? mode,
             })
             if (res.json?.ok !== true) throw fail('重启失败（启动阶段）：', res.json, res.ok)
             setNotice('已重启 ' + String(res.json.strategy) + '（pid ' + String(res.json.pid) + '，实例 ' + String(res.json.slug) + '）')
@@ -3417,11 +3460,12 @@ function LiveMonitorSection({ t }) {
           onClick: () => setMarket(id),
         }, label + (id === 'crypto' ? '（默认）' : ''))))
 
-      const rule = h('div', { className: 'adc-banner warn', key: 'rule', 'data-role': 'live-rule' }, [
-        h('div', { key: 'a' }, '🔴 本机信号监测：只产出信号 · 不读账户 · 不下单 · 不写事实表'),
-        h('div', { className: 'adc-note', key: 'b' },
-          'EXEC 恒 off；每策略独立隔离根（_state\\console_monitor\\<market>\\<slug>），与生产 state（容器 /srv/adata、本机 apps\\live\\data）零共享。台账/持仓仍是事实，但不在本页改动。'),
-      ])
+      /* 顶部只留一行「这是建议、不会下单」；完整边界说明进 title 与每张卡的 ⓘ/详情抽屉 */
+      const rule = h('div', {
+        className: 'adc-note adc-liverule', key: 'rule', 'data-role': 'live-rule',
+        title: '只产出信号：EXEC 恒 off；每策略独立隔离根（_state\\console_monitor\\<market>\\<slug>），'
+          + '与生产 state（容器 /srv/adata、本机 apps\\live\\data）零共享；台账/持仓仍是事实，但不在本页改动。',
+      }, '★ 建议，不会下单 · EXEC=off · 不读账户 · 不写事实表')
 
       if (market === 'fut') {
         return h('div', { className: 'adc-section', 'data-section': 'live', 'data-live-market': 'fut' }, [
@@ -3500,6 +3544,14 @@ function LiveMonitorSection({ t }) {
             value: String(intervalSec),
             onChange: (event) => setIntervalSec(Number(event.target.value)),
           }, [60, 300, 900, 1800].map((sec) => h('option', { key: sec, value: String(sec) }, sec + 's'))),
+          h('select', {
+            key: 'm', className: 'adc-input', style: { maxWidth: '132px' },
+            'data-monitor-mode-select': 'true',
+            title: '运行方式：信号扫描=只出信号；虚拟账户=按目标模拟成交并记账（需后端 wt/live 已合入）',
+            value: mode,
+            onChange: (event) => setMode(event.target.value),
+          }, [['signal', '信号扫描'], ['virtual', '虚拟账户']].map(([id, label]) =>
+            h('option', { key: id, value: id }, label))),
           h('button', {
             type: 'button', className: 'adc-btn', key: 'start',
             'data-monitor-primary': 'true',
@@ -3589,27 +3641,175 @@ function LiveMonitorSection({ t }) {
         ])
       })
 
-      const runsBlock = h('div', { className: 'adc-livecat', key: 'runs', 'data-monitor-runs': market }, [
-        h('div', { className: 'adc-livecathead', key: 'h' }, [
-          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '监测实例'),
+      /* ── 监测实例：卡片制（老板 2026-12-04：「一个策略一个卡片」）────────────────
+         一张卡 = 一个实例；主界面只放 策略名 / 模式 / 轮数 / 关键数 / 状态徽章（只出现一次）/ 按钮，
+         技术细节（隔离目录、jsonl 大小、rc/耗时、逐轮记录、怎么买怎么卖）全部进「详情」抽屉。 */
+      const modeChip = (md) => {
+        const isVirtual = String(md ?? 'signal') === 'virtual'
+        return h('span', {
+          className: 'adc-modechip',
+          'data-monitor-mode-chip': isVirtual ? 'virtual' : 'signal',
+          title: isVirtual
+            ? '虚拟账户：按目标模拟成交并记账（不接交易所账户、不下单）'
+            : '信号扫描：只算目标权重与操作单，不记账',
+        }, isVirtual ? '虚拟账户' : '信号扫描')
+      }
+      /* 迷你权益曲线（虚拟账户卡）：points 来自账本 equity_curve，SVG 折线，不做插值 */
+      const sparkOf = (points) => {
+        const nums = (Array.isArray(points) ? points : []).map((row) => {
+          if (Array.isArray(row)) return Number(row[1] ?? row[0])
+          if (row !== null && typeof row === 'object') return Number(row.equity ?? row.value ?? row.y ?? NaN)
+          return Number(row)
+        }).filter((v) => Number.isFinite(v))
+        if (nums.length < 2) return null
+        const min = Math.min(...nums)
+        const max = Math.max(...nums)
+        const span = max - min || 1
+        const w = 100
+        const hgt = 26
+        const d = nums.map((v, i) => (i === 0 ? 'M' : 'L')
+          + (i / (nums.length - 1) * w).toFixed(1) + ' ' + (hgt - (v - min) / span * hgt).toFixed(1)).join(' ')
+        const up = nums[nums.length - 1] >= nums[0]
+        return h('svg', { className: 'adc-spark', viewBox: '0 0 ' + w + ' ' + hgt, 'aria-hidden': true },
+          h('path', { d, fill: 'none', stroke: up ? '#3fb950' : '#ff7b72', strokeWidth: '1.4' }))
+      }
+      const cardOf = (run) => {
+        const key = String(run.slug ?? '')
+        const running = run.running === true
+        const virtual = run.virtual ?? null
+        const isVirtual = String(run.mode ?? '') === 'virtual' || virtual !== null
+        const hlt = run.health ?? null
+        const showHealth = hlt !== null && hlt.level !== undefined && ['bad', 'warn'].includes(String(hlt.level))
+        const rounds = Number(run.rounds ?? 0)
+        const nums = isVirtual && virtual !== null
+          ? [
+            ['权益 (USDT)', fmtNum(virtual.equity, 2)],
+            ['收益率', virtual.ret_pct === null || virtual.ret_pct === undefined
+              ? '—' : (Number(virtual.ret_pct) >= 0 ? '+' : '') + Number(virtual.ret_pct).toFixed(2) + '%'],
+            ['敞口', virtual.exposure === null || virtual.exposure === undefined ? '—' : Number(virtual.exposure).toFixed(2) + 'x'],
+            ['现金', fmtNum(virtual.cash, 2)],
+            ['持仓', String(virtual.positions_n ?? 0) + ' 只'],
+          ]
+          : (isVirtual
+            ? [
+              ['虚拟账户', '账本未生成'],
+              ['轮数', String(rounds)],
+              ['本轮目标', (run.targetsN === null || run.targetsN === undefined) ? '—' : String(run.targetsN) + ' 只'],
+              ['本轮要下', (run.ordersN === null || run.ordersN === undefined) ? '—'
+                : (run.ordersN === 0 ? '无' : String(run.ordersN) + ' 笔')],
+            ]
+            : [
+            ['本轮目标', (run.targetsN === null || run.targetsN === undefined) ? '—' : String(run.targetsN) + ' 只'],
+            ['总敞口 gross', (run.gross === null || run.gross === undefined) ? '—' : Number(run.gross).toFixed(2)],
+            ['本轮要下', (run.ordersN === null || run.ordersN === undefined) ? '—'
+              : (run.ordersN === 0 ? '无' : String(run.ordersN) + ' 笔')],
+            ['轮数', String(rounds)],
+          ])
+        return h('div', {
+          className: 'adc-mcard' + (running ? ' is-running' : ''),
+          key: 'card:' + key,
+          'data-monitor-card': 'true',
+          'data-monitor-run': key,
+          'data-monitor-run-status': running ? 'running' : 'stopped',
+          'data-monitor-mode': isVirtual ? 'virtual' : 'signal',
+        }, [
+          h('div', { className: 'adc-mcardhead', key: 'h' }, [
+            h('span', { className: 'adc-dot', key: 'd', 'data-run-dot': running ? 'on' : 'off' }),
+            h('span', { className: 'adc-mcardname', key: 'n', title: key }, String(run.strategy ?? '') || '(旧单策略根)'),
+            modeChip(isVirtual ? 'virtual' : 'signal'),
+            h('span', { className: 'adc-chip ' + (running ? 'ok' : 'unknown'), key: 's' },
+              running ? '在跑' : '已停止'),
+            showHealth
+              ? h('span', { className: 'adc-chip ' + (String(hlt.level) === 'bad' ? 'bad' : 'dormant'), key: 'hl', 'data-monitor-health': String(hlt.level) },
+                String(hlt.level) === 'bad' ? '健康异常' : '健康注意')
+              : null,
+            h('span', { className: 'adc-spacer', key: 'sp' }),
+            h('button', {
+              type: 'button', className: 'adc-btn adc-basisbtn', key: 'i',
+              'data-monitor-basis': key,
+              title: '口径说明（成交价 / 成本 / 计价）',
+              onClick: () => setBasisOpen(basisOpen === key ? null : key),
+            }, 'ⓘ'),
+          ]),
+          h('div', { className: 'adc-mcardmeta', key: 'm' },
+            [String(run.engine ?? '—'),
+              (run.interval === null || run.interval === undefined ? '—' : String(run.interval) + 's'),
+              String(rounds) + ' 轮',
+              isVirtual ? '虚拟账户' : '信号扫描'].join(' · ')),
+          h('div', { className: 'adc-mcardnums', key: 'num' },
+            nums.map(([label, value], i) => h('div', { className: 'adc-mcardnum', key: i }, [
+              h('span', { className: 'adc-mlabel', key: 'l' }, label),
+              h('b', { key: 'v' }, value),
+            ]))),
+          isVirtual
+            ? h('div', { className: 'adc-mcardspark', key: 'spk' },
+              sparkOf(virtual?.spark) ?? h('span', { className: 'adc-note' }, '还没有权益曲线（跑够两轮才有）'))
+            : null,
+          h('div', { className: 'adc-mcardfoot', key: 'f' }, [
+            h('span', { className: 'adc-note', key: 't' },
+              '上轮 ' + (run.lastTs === null || run.lastTs === undefined
+                ? '—' : String(run.lastTs).slice(5, 16).replace('T', ' ')) + '（北京）'
+              + (run.lastMs === null || run.lastMs === undefined ? '' : ' · ' + String(run.lastMs) + 'ms')),
+            h('span', { className: 'adc-spacer', key: 'sp' }),
+            running
+              ? h('button', {
+                type: 'button', className: 'adc-btn', key: 'restart',
+                'data-monitor-restart': key, disabled: busy !== null,
+                onClick: () => act('restart', run),
+              }, '重启')
+              : h('button', {
+                type: 'button', className: 'adc-btn', key: 'resume',
+                'data-monitor-resume': key, disabled: busy !== null,
+                onClick: () => act('resume', run),
+              }, '继续'),
+            h('button', {
+              type: 'button', className: 'adc-btn', key: 'once',
+              'data-monitor-once-card': key, disabled: busy !== null,
+              onClick: () => act('once', { slug: key, strategy: run.strategy, engine: run.engine }),
+            }, '跑一轮'),
+            running
+              ? null
+              : (removeArmed === key
+                ? h('button', {
+                  type: 'button', className: 'adc-btn adc-danger', key: 'rm2',
+                  'data-monitor-remove-confirm': key, disabled: busy !== null,
+                  onClick: () => act('remove', { slug: key }),
+                }, '确认删除')
+                : h('button', {
+                  type: 'button', className: 'adc-btn', key: 'rm',
+                  'data-monitor-remove': key, disabled: busy !== null,
+                  onClick: () => setRemoveArmed(key),
+                }, '删除')),
+            h('button', {
+              type: 'button', className: 'adc-btn', key: 'detail',
+              'data-monitor-detail': key,
+              'aria-pressed': openSlug === key ? 'true' : 'false',
+              onClick: () => {
+                setPick(key)
+                setOpenSlug(openSlug === key ? null : key)
+              },
+            }, openSlug === key ? '收起' : '详情'),
+          ]),
+          basisOpen === key
+            ? h('div', { className: 'adc-basisbox', key: 'basis', 'data-monitor-basis-box': key },
+              virtual?.basis ?? (isVirtual
+                ? '虚拟账本还没写出 basis（口径说明不可用）'
+                : '信号扫描：只算目标权重与操作单，不记账、不模拟成交。'))
+            : null,
+        ])
+      }
+      const runsBlock = h('div', { className: 'adc-cards-wrap', key: 'runs', 'data-monitor-runs': market }, [
+        h('div', { className: 'adc-colhead', key: 'h' }, [
+          h('span', { key: 't' }, '监测实例'),
           h('span', { className: 'adc-chip ' + (runningRuns.length > 0 ? 'ok' : 'unknown'), key: 'c' },
             '运行中 ' + String(runningRuns.length) + ' / ' + String(runList.length)),
           h('span', { className: 'adc-spacer', key: 'sp' }),
-          h('span', { className: 'adc-note', key: 'n' }, '点一行看该实例的轮次与操作单 · 已停止的点「继续」接着上次跑，不想要的可直接删除'),
+          h('span', { className: 'adc-note', key: 'n' }, '点「详情」看技术细节、逐轮记录与怎么买怎么卖'),
         ]),
         runList.length === 0
           ? h('div', { className: 'adc-empty', key: 'e', 'data-monitor-runs-empty': 'true' },
             '还没有监测实例 —— 在上面选好策略点「启动监测」')
-          : h('div', { className: 'adc-tablewrap', key: 'tw' },
-            h('table', { className: 'adc-cmp-table', key: 'tb', 'data-table': 'monitor-runs' }, [
-              h('thead', { key: 'th' }, h('tr', { key: 'r' }, [
-                h('th', { key: 's' }, '策略'), h('th', { key: 'e' }, '引擎'), h('th', { key: 'i' }, '节奏'),
-                h('th', { key: 'r' }, '状态'), h('th', { key: 'h' }, '健康'),
-                h('th', { key: 'b' }, '上次 bar（北京）'), h('th', { key: 't' }, '上次轮次'),
-                h('th', { key: 'n' }, '轮数'), h('th', { key: 'a' }, '操作'),
-              ])),
-              h('tbody', { key: 'b' }, runRows),
-            ])),
+          : h('div', { className: 'adc-cards', key: 'cards' }, runList.map(cardOf)),
       ])
 
       /* ── 选中实例的详情 ─────────────────────────────────────────────────── */
@@ -3878,16 +4078,31 @@ function LiveMonitorSection({ t }) {
       /* 页面顺序（老板 2026-06 排版意见 + 2026-11-17 新增操作单 + 2026-11-18 多实例）：
          实例总览 → 状态 → **怎么买/怎么卖（操作单，主位）** → 最近一轮目标 → 信号流 → 为什么没触发（沉底）。
          操作单提到目标前面：老板要的是"我该做什么"，目标权重是它背后的证据。 */
+      /* 详情抽屉：技术细节只在这里出现（隔离目录 / jsonl / rc·耗时 / 逐轮 / 怎么买怎么卖） */
+      const drawer = openSlug === null
+        ? null
+        : h('div', { className: 'adc-drawer', key: 'drawer', 'data-monitor-drawer': openSlug }, [
+          h('div', { className: 'adc-drawerhead', key: 'h' }, [
+            h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '实例详情：' + selectedTitle),
+            h('span', { className: 'adc-spacer', key: 'sp' }),
+            h('button', {
+              type: 'button', className: 'adc-btn', key: 'x', 'data-monitor-drawer-close': 'true',
+              onClick: () => setOpenSlug(null),
+            }, '收起详情'),
+          ]),
+          selectedRun === null ? h('div', { className: 'adc-empty', key: 'e' }, '这个实例已经不在列表里') : statusBar,
+          selectedRun !== null && lastComputed ? renderOrders(last, 'orders-last') : null,
+          selectedRun === null ? null : targetBlock,
+          selectedRun === null ? null : flow,
+          selectedRun === null ? null : whyBlock,
+        ])
+
       return h('div', { className: 'adc-section', 'data-section': 'live', 'data-live-market': market }, [
         rule,
         marketTabs,
         newBar,
         runsBlock,
-        selectedRun === null ? null : statusBar,
-        selectedRun !== null && lastComputed ? renderOrders(last, 'orders-last') : null,
-        selectedRun === null ? null : targetBlock,
-        selectedRun === null ? null : flow,
-        selectedRun === null ? null : whyBlock,
+        drawer,
       ])
     }
 

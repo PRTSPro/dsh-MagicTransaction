@@ -1704,8 +1704,22 @@ export async function start(ctx, config = {}) {
     for (const line of lines.slice(-limit)) {
       try {
         rounds.push(JSON.parse(line))
+        continue
       } catch {
-        /* 坏行跳过 */
+        /* 落到下面的宽容解析 */
+      }
+      /* 🔴 2026-12-04 实测：后端 `json.dumps` 默认 allow_nan=True，会把 `NaN`/`Infinity` 原样写进 jsonl
+         ⇒ 整行不是合法 JSON（浏览器 JSON.parse 同样炸），页面「轮次」全空、卡片也没有目标数。
+         这里做**最小宽容**：只把 `: NaN / : Infinity / : -Infinity` 换成 null 再解析一次，
+         成功就打个 `__lenient` 标记（页面知道这行被修过），绝不去改后端文件。 */
+      const fixed = line.replace(/:\s*(NaN|-?Infinity)(?=\s*[,}])/g, ': null')
+      if (fixed === line) continue
+      try {
+        const row = JSON.parse(fixed)
+        if (row !== null && typeof row === 'object') row.__lenient = true
+        rounds.push(row)
+      } catch {
+        /* 真坏行跳过 */
       }
     }
     return { rounds, total: lines.length, bytes: tail.bytes, truncated: tail.truncated }
@@ -1780,6 +1794,79 @@ export async function start(ctx, config = {}) {
     return { paths, status, rounds, last, total, bytes, truncated, child, pid, running }
   }
 
+  /**
+   * 虚拟账户账本读数（`<root>/virtual/readout.json`，由 `live_crypto.virtual_account` 写）。
+   * 只读 + 投影成卡片要的字段；**不做任何换算/补点**（口径正本在账本里，这里只排版）。
+   */
+  const readVirtualReadout = (root) => {
+    try {
+      const file = path.join(root, 'virtual', 'readout.json')
+      if (!existsSync(file)) return null
+      const ro = readJsonUtf8(file)
+      if (ro === null || typeof ro !== 'object') return null
+      const positions = Array.isArray(ro.positions) ? ro.positions : []
+      const equity = Number(ro.account?.equity)
+      const cash = Number(ro.account?.cash)
+      let notionalSum = 0
+      let upnlSum = 0
+      for (const row of positions) {
+        const n = Number(row?.notional)
+        const u = Number(row?.upnl)
+        if (Number.isFinite(n)) notionalSum += Math.abs(n)
+        if (Number.isFinite(u)) upnlSum += u
+      }
+      const exposure = Number.isFinite(equity) && equity > 0 ? notionalSum / equity : null
+      const curve = Array.isArray(ro.equity_curve) ? ro.equity_curve : []
+      const step = Math.max(1, Math.ceil(curve.length / 80))
+      const spark = []
+      for (let i = 0; i < curve.length; i += step) spark.push(curve[i])
+      if (curve.length > 0 && spark[spark.length - 1] !== curve[curve.length - 1]) spark.push(curve[curve.length - 1])
+      return {
+        exists: ro.exists !== false,
+        mode: String(ro.mode ?? 'virtual'),
+        equity: Number.isFinite(equity) ? equity : null,
+        ret_pct: Number.isFinite(Number(ro.metrics?.total_return_pct))
+          ? Number(ro.metrics.total_return_pct)
+          : (Number.isFinite(Number(ro.metrics?.ret_pct)) ? Number(ro.metrics.ret_pct) : null),
+        max_drawdown_pct: Number.isFinite(Number(ro.metrics?.max_drawdown_pct)) ? Number(ro.metrics.max_drawdown_pct) : null,
+        turnover_x: Number.isFinite(Number(ro.metrics?.turnover_x)) ? Number(ro.metrics.turnover_x) : null,
+        unrealized_pnl: Number.isFinite(Number(ro.account?.unrealized_pnl)) ? Number(ro.account.unrealized_pnl) : null,
+        fees_paid: Number.isFinite(Number(ro.account?.fees_paid)) ? Number(ro.account.fees_paid) : null,
+        n_fills: Number.isFinite(Number(ro.account?.n_fills)) ? Number(ro.account.n_fills) : null,
+        cash: Number.isFinite(cash) ? cash : null,
+        positions_n: positions.length,
+        notional_sum: notionalSum,
+        upnl_sum: upnlSum,
+        exposure,
+        positions: positions.slice(0, 8).map((row) => ({
+          symbol: String(row?.symbol ?? ''),
+          side: String(row?.side ?? ''),
+          side_zh: String(row?.side_zh ?? ''),
+          qty: Number(row?.qty ?? NaN),
+          avg_entry: Number(row?.avg_entry ?? NaN),
+          mark_px: Number(row?.mark_px ?? NaN),
+          notional: Number(row?.notional ?? NaN),
+          upnl: Number(row?.upnl ?? NaN),
+          weight_pct: Number(row?.weight_pct ?? NaN),
+        })),
+        targets_n: ro.targets === undefined || ro.targets === null ? null : Object.keys(ro.targets).length,
+        pending_n: Array.isArray(ro.pending) ? ro.pending.length : null,
+        basis: typeof ro.basis === 'string' ? ro.basis : null,
+        spec: ro.spec !== null && typeof ro.spec === 'object' ? {
+          fill_mode: ro.spec.fill_mode ?? null,
+          fee_bps: ro.spec.fee_bps ?? null,
+          mark: ro.spec.mark ?? null,
+          qty: ro.spec.qty ?? null,
+          initial_cash: ro.spec.initial_cash ?? null,
+        } : null,
+        spark,
+        curve_n: curve.length,
+      }
+    } catch {
+      return null
+    }
+  }
+
   /** 一个监测实例的**摘要**（多策略总览表用；不含整轮记录，避免 N 个策略 × 60 轮）。 */
   const monitorRunSummary = (market, slug) => {
     const s = readRunSummary(market, slug, 1)
@@ -1797,6 +1884,21 @@ export async function start(ctx, config = {}) {
       rounds: Number(s.status?.rounds ?? s.total ?? 0),
       root: s.paths.root,
       health: monitorHealth(s.status, s.last, s.running),
+      /* 卡片制要的：运行方式 + 上轮耗时/rc + 本轮目标摘要 + 虚拟账本读数（读不到就是 null，不装） */
+      mode: String(s.status?.mode ?? '') || null,
+      lastMs: s.last?.ms ?? null,
+      lastRc: s.last?.rc ?? null,
+      lastComputed: s.last?.computed ?? null,
+      targetsN: s.last?.targets !== undefined && s.last?.targets !== null ? Object.keys(s.last.targets).length : null,
+      gross: Number.isFinite(Number(s.last?.gross)) ? Number(s.last.gross) : null,
+      ordersN: (() => {
+        const o = s.last?.orders
+        if (o === null || o === undefined || typeof o !== 'object') return null
+        const buy = Array.isArray(o.buy) ? o.buy.length : 0
+        const sell = Array.isArray(o.sell) ? o.sell.length : 0
+        return buy + sell
+      })(),
+      virtual: readVirtualReadout(s.paths.root),
     }
   }
 
@@ -1960,6 +2062,16 @@ export async function start(ctx, config = {}) {
     return { market, dir: meta.strategiesDir, strategies }
   }
 
+  /** 后端 monitor.py 是否认 `--mode`（wt/live 合并前后能力不同；探测一次，进程内缓存）。 */
+  let monitorModeSupport = null
+  const monitorSupportsMode = async (meta) => {
+    if (monitorModeSupport !== null) return monitorModeSupport
+    const r = await runCli(pythonBin, ['-m', meta.module, '--help'], { cwd: appsDir, timeoutMs: 45_000 })
+    const text = String(r.stdout ?? '') + String(r.stderr ?? '')
+    monitorModeSupport = r.rc === 0 && text.includes('--mode')
+    return monitorModeSupport
+  }
+
   const startMonitor = async (market, body) => {
     const meta = MONITOR_MARKETS[market]
     if (meta.module === null) {
@@ -1984,6 +2096,22 @@ export async function start(ctx, config = {}) {
     if (!Number.isFinite(interval) || interval < 30) {
       return { ok: false, error: 'bad_args', message: 'interval 必须 ≥ 30 秒' }
     }
+    /* 运行方式（老板 2026-12-03 卡片制的两种模式）：signal=只出信号（缺省，行为不变）；virtual=虚拟账户记账。
+       ⚠️ virtual 要后端 `monitor.py --mode` 支持（wt/live 分支）；不支持就**明确拒绝**，不许起一个静默回落成 signal 的实例。 */
+    const mode = String(body?.mode ?? 'signal').trim() || 'signal'
+    if (mode !== 'signal' && mode !== 'virtual') {
+      return { ok: false, error: 'bad_args', message: 'mode 必须是 signal | virtual' }
+    }
+    if (mode === 'virtual') {
+      const supported = await monitorSupportsMode(meta)
+      if (!supported) {
+        return {
+          ok: false, error: 'backend_outdated',
+          message: '后端 monitor.py 还不认 --mode（wt/live 分支未合入 main）⇒ 虚拟账户起不来；先合后端或改用 signal',
+        }
+      }
+    }
+    const virtualCash = Number(body?.virtualCash ?? 0)
     const paths = monitorPaths(market, slug)
     const current = monitorStatus(market, slug, 1)
     if (current.running) {
@@ -2008,6 +2136,10 @@ export async function start(ctx, config = {}) {
     const args = ['-m', meta.module, '--strategy', strategy, '--interval', String(Math.round(interval)),
       '--root', paths.root]
     if (market === 'crypto') args.push('--engine', engine)
+    if (mode === 'virtual') {
+      args.push('--mode', 'virtual')
+      if (Number.isFinite(virtualCash) && virtualCash > 0) args.push('--virtual-cash', String(virtualCash))
+    }
     const out = openSync(paths.log, 'a')
     let child
     try {
@@ -2028,7 +2160,7 @@ export async function start(ctx, config = {}) {
     log('info', `监测启动 ${market}/${slug} pid=${child.pid} ${strategy} ${engine} ${Math.round(interval)}s`)
     return {
       ok: true, started: true, pid: child.pid, market, slug, strategy, engine,
-      interval: Math.round(interval), root: paths.root,
+      interval: Math.round(interval), root: paths.root, mode,
     }
   }
 
@@ -2633,6 +2765,23 @@ export async function start(ctx, config = {}) {
       }
 
       /* ---- P3：本机信号监测（GET 只读缓存/落盘；启动·停止·跑一轮只接受 POST）---- */
+
+      if (action === 'monitor/virtual') {
+        const market = normalizeMarket(url.searchParams.get('market'))
+        if (market === null) return sendJson(res, 200, { schema: 1, ok: false, error: 'bad_market', message: 'market 必须是 crypto | ashare | fut' })
+        const slug = String(url.searchParams.get('slug') ?? '')
+        const paths = monitorPaths(market, slug)
+        const virtual = readVirtualReadout(paths.root)
+        return sendJson(res, 200, {
+          schema: 1,
+          ok: virtual !== null,
+          market,
+          slug,
+          root: paths.root,
+          virtual,
+          message: virtual === null ? '该实例没有虚拟账本（<root>/virtual/readout.json 不存在）' : null,
+        })
+      }
 
       if (action === 'monitor/status') {
         const market = normalizeMarket(url.searchParams.get('market') ?? 'crypto')
