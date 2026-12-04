@@ -79,7 +79,7 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
   | 文件 | 内容 |
   |:--|:--|
   | `state.json` | 每任务：paused / lastScheduledAt / 最近一次 run / 计数器 / **inFlight（在飞）** / **interrupted（最近一次中断）** / **deferred（内存守卫延后的补跑，2026-11-19 加）**；顶层另有 `engine{id,pid,startedAt,codeVersion}`（原子写） |
-  | `runs.jsonl` | **终态**审计流水：一次 runTask 结束（成功/失败/超时/spawn_error/`interrupted`/`skipped_memory`）一行，带 `runId/trigger/rc/耗时/当日 catchUpFor/日志路径/输出尾/**reason**`。**只在收尾时写** —— "起跑了但没跑完"在这里**没有**记录（见下一行）。🔴 非 success 行**必须**有 `reason{code,msg}`，code 是封闭枚举 `spawn_error/timeout/exit_nonzero/memory_guard/interrupted`（DEF-20261118-07） |
+  | `runs.jsonl` | **终态**审计流水：一次 runTask 结束（成功/失败/超时/spawn_error/`interrupted`/`skipped_memory`）一行，带 `runId/trigger/rc/耗时/当日 catchUpFor/日志路径/输出尾/reason` + **`engineId` / `enginePid`**（2026-12-01 P2：**写这条终态的**引擎实例；`interrupted` 行的起跑者另记在 `interrupted.engineIdAtStart`；旧记录没有这两个字段 ⇒ 读侧 fail-open）。**只在收尾时写** —— "起跑了但没跑完"在这里**没有**记录（见下一行）。🔴 非 success 行**必须**有 `reason{code,msg}`，code 是封闭枚举 `spawn_error/timeout/exit_nonzero/memory_guard/interrupted`（DEF-20261118-07） |
   | `runs_started.jsonl` | **启动态**账本（2026-11-11 加）：一次 attempt 起跑即一行 `kind:'start'`（`runId/task/trigger/startedAt/engineId/enginePid/catchUpFor/logPath`）。用来证明"槽位确实起跑过"；**有 start ≠ 跑完** |
   | `alerts.jsonl` | 失败告警流水（`alertOn: ["fail"]`），带 `status/reason/exitCode/timedOut/logPath/stderrTail`；`skipped_memory` **首末各一条**（中间静默，runs.jsonl 照落账） |
   | `runs\<ts>-<task>-<runId>.log` | 单次运行的完整输出（argv / cwd / **status+reason 头** / stdout / stderr / spawnError） |
@@ -208,7 +208,7 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
     `state.deferred.forSlot` 指回该槽位时算"在飞"（延后重试在等），不判红。
 - **重启恢复**：调度状态全在 `state.json`；DSH 重启后插件重新激活，按"加载定义 → 读状态 →
   **在飞对账 → 续补延后** → 算下次 → 补跑判定"恢复。
-- **单实例**：状态目录是单一真源，两个 DSH 实例同时挂同一 profile 会互相覆盖 `state.json`（见"已知限制"）。
+- **单实例（已机制化，2026-12-01）**：状态目录仍是单一真源；`stateDir/engine.lock` 把「单实例」从架构假设变成**跨进程锁** —— 活 pid 持有 ⇒ 第二个实例 **fail-closed 拒绝启动**（不写 `state.json`、不装调度）；死 pid ⇒ 接管并在 `state.engine.tookOverFrom` 留痕（详见 §7.2）。
 
 ## 6. 安全边界
 
@@ -220,15 +220,22 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
 
 1. **DSH 没起就没人跑**（架构事实）。兜底链**已存在**：计划任务 `dsh-lan-proxy-watchdog`（每分钟，脚本 `C:/Users/<user>/.dsh/lan-proxy/watchdog.ps1`）负责「proxy 死了拉起 / 8090 `/__health` 连续 3 次不响应就重启 / proxy 活但 dsh 连续 10 分钟未就绪就重启整套 / 升级中跳过」。
    🔴 **已知限制（老板 2026-11-03 已接受）**：这条兜底链是 **Interactive（需用户登录）**，而原 10 条 A-data 计划任务是 **S4U（不需登录）** ⇒ **机器重启但没人登录时，插件化的日更不会自己跑**。要改这条得动系统级任务，需老板单独点头。
-2. 单实例假设：没有跨进程文件锁（两个 DSH 实例会抢 `state.json`）。
+2. ~~单实例假设：没有跨进程文件锁（两个 DSH 实例会抢 `state.json`）。~~ → **已实现**
+   **DEF-20261201-08（2026-12-01，Lead 批）**：`stateDir/engine.lock`（`{engineId,pid,startedAt,codeVersion}`，tmp+rename 原子写）。
+   语义：无锁⇒建锁；**活 pid 且 engineId 不同 ⇒ 拒绝启动**（不写 `state.json`、不装调度，`start()` 返回 `refused:true`）；
+   死 pid ⇒ 接管，旧锁改名 `engine.lock.stale-<ts>` 留证、`state.engine.tookOverFrom` 记旧持有者；
+   stop/dispose **只删自己持有的锁**（换手不误删）。**PID 复用**按 fail-closed 拒绝 + 人工处置（日志给锁路径与持锁方 pid），
+   **不自动接管**。回归 = `test/engine-lock.test.mjs`（4 例：拒绝/接管/起停不留锁/换手不误删；摘掉拒绝分支 ⇒ 必红）。
+   取证口径不变：判「有没有双跑」看 `runs_started.jsonl` 的 `(task, 槽位)` 计数 + `runs.jsonl` 的 runId 唯一性，
+   **不要数进程**（`C:\adata-venv\Scripts\python.exe` 是 venv 转向器，一次调用显示两个同 argv 的 pid）。
 3. `dependsOn` 只看"上游最近一次结果"，不做"今日第 N 次成功"这类日历语义。
 4. 告警只落 `alerts.jsonl` + 仪表盘红行，没接通知渠道（后续可接 DSH 的 webhook/schedule）。
 5. ~~没有 Client 半~~ → **已补**：`ui\` 子包在 DSH GUI 左侧栏提供「数据日更」入口（整页调度台）。仍是"全局页面"形态，**没有**做"聊天窗格里的小卡片"，也没有右侧栏 tab（见 §3 的理由）。
 6. **在飞对账的边界（2026-11-11）**：只能证明"有起点、没有终点"，不能证明子进程真的死了（seam 不暴露 pid）。
    若极端情况下子进程在引擎重启后仍存活，补跑会与它并发 —— 真日更有跨进程写锁兜底（后到者让路/rc=3），
    不会写坏数据。插件热重载期间正在跑的任务也可能被记成 interrupted（旧实例 dispose 会终止其进程树）
-   ⇒ **换代码尽量选空闲窗口**。⚠️ 多实例共享同一 `state.json` 时（见 §7.2），第二个实例启动会对账出
-   "对方在飞"⇒ 把别人的运行判成 interrupted；**单实例是硬前提**，多开前先隔离状态目录。
+   ⇒ **换代码尽量选空闲窗口**。⚠️ 多实例共享同一 `state.json` 时（见 §7.2），第二个实例会被 `engine.lock`
+   **挡住不启动**（2026-12-01 起）；若确需多开，仍应隔离 `DSH_HOME`（锁只能防"同一状态目录双跑"，防不了两个状态目录各跑一遍）。
 
 ## 8. 文件
 
@@ -238,6 +245,7 @@ plugin_manager  action=remove_bundle  target=@local/dsh-data-daily
 | `engine.js` | 引擎：cron 匹配 / 调度 tick / spawn 与超时 / 状态机 / 路由（页面、state、log、ui 自证、action）与 HTML 渲染 |
 | `tasks.json` | **任务定义唯一真源**（入仓、可版本化） |
 | `test\inflight.test.mjs` | 在飞/中断记账回归（`node --test apps\dsh_data_daily\test\inflight.test.mjs`；跑临时 DSH_HOME，不碰真实状态） |
+| `test\terminal-engine.test.mjs` | 终态归因字段回归（P2，2026-12-01）：正常/中断终态都必须带 `engineId/enginePid`，且中断行的起跑者仍是旧引擎 |
 | `cordis.patch.yml` | bundle 补丁：插入一行 `data-daily`，`config.tasksFile` 指向上面的文件 |
 | `locale/{zh,en}.json` / `icon.svg` | 插件管理页的标题/说明/图标 |
 | `ui/` | **UI 半（独立 bundle `@local/dsh-data-daily-ui`）**：`client.js` 手写零构建，注册 `sidebar.panellist`（左侧栏入口）+ `main`（整页）；数据全部走上面那套 `/data-daily/api/*` |

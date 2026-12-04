@@ -575,6 +575,41 @@
       ],
       "stdoutTailKiB": 128,
       "doc": "🔴 2026-11-19（Lead 派单，插件迁移后断线）：`回看.py ingest` 原来的载体是 Windows 计划任务「A-data review ingest」（`schtasks` 里 Disabled、next=N/A，last_run 2026/11/3 15:57）⇒ 插件 `tasks.json` 15 个任务里**没有任何 review-ingest 载体**，台账 16 天没更新、`日志质检.py` 的 O1「台账滞后 11h」是真的（不是抖动）。挂插件侧每 30 分钟 `ingest --source all`：catchUp=skip（ingest 自身按 since 增量扫，补跑无意义）；timeoutSec=600（历史手工跑秒级~十秒级）。`A-data *` 的 Windows 任务保持 Disabled，**不重建**（双跑会互相覆盖台账）。"
+    },
+    {
+      "id": "runs-archive-plan",
+      "title": "回测 runs 归档计划（每日 02:20，只读记数；不 apply）",
+      "createdAt": "2026-12-01T09:22:00+08:00",
+      "enabled": true,
+      "schedule": {
+        "kind": "cron",
+        "expr": "20 2 * * *"
+      },
+      "command": {
+        "exe": "C:\\adata-venv\\Scripts\\python.exe",
+        "args": [
+          "E:\\A-data\\scripts\\v2\\质检\\runs归档计划.py",
+          "--json"
+        ],
+        "cwd": "E:\\A-data"
+      },
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSec": 900,
+      "retries": 1,
+      "retryDelaySec": 120,
+      "catchUp": "skip",
+      "maxCatchUpMinutes": 240,
+      "memoryRetryMinutes": 15,
+      "memoryRetryMax": 4,
+      "dependsOn": [],
+      "alertOn": [
+        "fail"
+      ],
+      "stdoutTailKiB": 128,
+      "doc": "DEF-20261103-01 ③ 防复发（2026-12-01，老板批「归档不删」的只读档）：`runs prune` 原先零自动化载体 ⇒ 目录清完还会长回来且无人知道长到多少（12-01 归档 262 个后仍有 978 个，7 天内新建 608 个按门槛不可搬）。本任务每晚 02:20 **只跑 `runs prune --plan`**（一个字节都不动），把候选数/可回收 MB/跳过理由/总目录数落 `_state\\回测runs\\归档计划.jsonl`；计划步 rc≠0 / 输出空或非 JSON / 缺键 ⇒ rc=1（fail-closed，不许静默当 0 候选）。**不含 --apply**：白天不自动归档，自动搬要老板另批；判据改动（磁盘水位只数已完成 run）同样等签。"
     }
   ]
 }

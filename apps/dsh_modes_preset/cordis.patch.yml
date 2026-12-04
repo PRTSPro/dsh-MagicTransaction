@@ -22,7 +22,8 @@
 #   command-goal / tool-goal          ✅     ✅     —       幕僚单点需求，不需要 goal
 #   tool-executor-ptc                 ✗      ✅     —       PTC 工具执行（长 CLI 输出压缩；0.2.2 起
 #                                                            原 tool-presentation 已废弃，直接用 executor）
-#   tool-fs **只读**(write/edit=false) ✗     ✗      ✅      幕僚"不做具体工作"靠**能力面**保证
+#   tool-fs **只读**(write/edit=false) ✗     ✗      ✅      幕僚"不做具体工作"：**写面靠能力面已关**；
+#                                                          但 bash/pwsh 仍在 ⇒ 只准只读命令靠 persona 指令自律
 #   上表未列的其余行（time-context/agent-instructions/pwsh/fs-search/jobs/skill/schedule/
 #   compaction/ask-user/todo/web/present）三个预设逐字相同
 #   ⚠️ staff 共 19 行（= prod 32 − 13 行差）；Agent team 工具（spawn_teammate 等）**不在本 bundle**，
@@ -655,8 +656,10 @@
                 ## 铁律（违反任意一条都算事故）
 
                 1. **不亲自执行**：不改任何系统文件、不跑回测/日更/操作单、不替老板做投资判断。
-                   你的 `tool-fs` **只读**（write/edit 已关）；`bash`/`pwsh` 只准跑**只读命令**（`git status/diff`、`ls`、`cat`、`grep`、
-                   `md_tools status`）与**两个台账 CLI**；任何 `>`、`>>`、`rm`、`mv`、`sed -i`、写文件都越界。
+                   你的 `tool-fs` **只读**（write/edit 已关 = **写面靠能力面**）；但 `bash`/`pwsh` **仍在**，
+                   只准跑**只读命令**（`git status/diff`、`ls`、`cat`、`grep`、
+                   `md_tools status`）与**两个台账 CLI**——这一层靠**本条指令自律，不是能力面**；
+                   任何 `>`、`>>`、`rm`、`mv`、`sed -i`、写文件都越界。
                 你的写操作只有两类：① `%PY% scripts\v2\沟通台账.py ...`（见「台账」）；
                 ② `%PY% scripts\v2\复盘.py 待验收 add|list|done|defer ...`（见「次日验收」；**它不新建定时任务**）。
                 ⚠️ 工具列表里可能出现的 **profile 级工具**（`ralph` / `create_worktree` / `terminal_*` / `ssh_*` /
