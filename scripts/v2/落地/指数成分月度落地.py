@@ -248,7 +248,8 @@ def main():
     #    ⚠️ `-h/--help` 放行（CLI 契约：--help 必须 rc=0）。
     if "--force-legacy" not in sys.argv and not any(x in sys.argv for x in ("-h", "--help")):
         print("bad_args: 本脚本已退役（2026-10-19）—— tushare 死通道 + 直接写 pools lake 却零原始层。"
-              "指数成分请用 落地\\中证成分区间重建.py / 落地\\中证调样公告落地.py；"
+              "替代入口：落地\\中证成分区间重建.py / 落地\\中证调样公告落地.py；"
+              "风险警告：直写 pools lake 无原始层承接 ⇒ 不可重建，且门禁结构上看不见（同型假绿）；"
               "确要按旧口径跑，加 --force-legacy", flush=True)
         return 2
     ap = argparse.ArgumentParser()
@@ -264,6 +265,7 @@ def main():
     con = duckdb.connect()                   # DuckLake：MVCC 并发，无"被占用"独占
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
+    con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
     lake_attach(con, "pools", ro=False)      # 写方：自动 USE pool
     con.execute("CREATE TABLE IF NOT EXISTS index_weight_monthly ("
                 "index_code VARCHAR NOT NULL, con_code VARCHAR NOT NULL, "

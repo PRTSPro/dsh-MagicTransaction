@@ -2685,6 +2685,24 @@ def _self_test() -> int:
     _b, _f, _c = daily_cumulative_gate(set(), set(), 0)
     ck("⑦e 分母 ≤0（名录/事实层本身坏了）⇒ 不判红，交别的判据报", not _b)
     ck(f"⑦f 阈值没被放宽（MIN_SUCCESS_FRAC={MIN_SUCCESS_FRAC} ≥ 0.9）", MIN_SUCCESS_FRAC >= 0.9)
+    # ⑦j/⑦k（DEF-20261103-02 ③，2026-12-01）：**熔断 / 部分成功闸门的收口必须点名失败标的代码**。
+    #    出单现场：每晚只差 7~9 只，但**一个代码都拿不到**（只有计数）⇒ 无法判断是标的问题还是主机问题
+    #    （本单 §③ 的验收判据）。
+    #    负例化身：① 把 `fail_buckets` 的 `codes` 从返回值删掉 ⇒ ⑦j 红；
+    #              ② 删掉任一收口里的「失败标的代码：」行 ⇒ ⑦k 红。
+    _fbf = fail_buckets([("510880.SH", "challenge", "HTTP 501（web.ifzq.gtimg.cn）",
+                         "web.ifzq.gtimg.cn", 501),
+                         ("159519.SZ", "http", "HTTP 502"),
+                         ("510880.SH", "challenge", "x")])
+    ck("⑦j fail_buckets 点名失败标的（去重+排序）+ 主机/状态/原因分桶",
+       _fbf["codes"] == ["159519.SZ", "510880.SH"]
+       and _fbf["hosts"].get("web.ifzq.gtimg.cn") == 1
+       and _fbf["status"].get("501") == 1 and _fbf["status"].get("502") == 1)
+    # ⚠️ 只在 `def _selftest(` **之前**数：否则本条自己的字面量会把计数刷上去 ⇒ 恒绿（首版踩到）。
+    _own_src = open(__file__, encoding="utf-8").read()
+    _prod_src = _own_src.split("def _selftest(")[0]
+    ck("⑦k 两个收口（熔断 / 部分成功闸门）都把**标的代码**打进输出"
+       "（删任一行 ⇒ 本条红）", _prod_src.count("失败标的代码：{_fb['codes']") >= 2)
     # ⑦g 来源可区分（老板批 A 的"主备切换要能在判据里区分来源"）：四类槽位必须都在，未知槽位单列
     _mix = source_mix({"a": "tx", "b": "em", "c": "batch", "d": "raw", "e": "zzz"})
     ck(f"⑦g 来源构成可区分且未知槽位单列：{_mix} ⇒ tx/em/batch/raw 各 1 + unknown 1",

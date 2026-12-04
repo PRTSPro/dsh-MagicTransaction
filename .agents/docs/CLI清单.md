@@ -12,7 +12,7 @@
 - 机器输出：`--json` → stdout 末行 envelope `{schema:1, ok, command, data|error}`；退出码 0/1/2/3
 - 人读输出：一般走 stdout（Rust 侧 stderr）；`--help` 打用法退 0；未知旗标退 2
 
-## 1. md_tools 子命令（12 个，Rust）
+## 1. md_tools 子命令（11 个在役 + 1 个已退役（调用即 rejected），Rust）
 
 | 子命令 | 怎么发现 |
 |:--|:--|
@@ -74,11 +74,11 @@
 | land | 工作台 | `scripts/v2/落地/加密维持保证金档位.py` | `%PY% scripts\v2\落地\加密维持保证金档位.py` | argparse | — | ✓ | ✓ | ✓ | 加密维持保证金档位.py —— 生成**逐符号**维持保证金档位 + 强平清算费率 |
 | land | 工作台 | `scripts/v2/落地/加密重建.py` | `%PY% scripts\v2\落地\加密重建.py` | argparse | W | ✓ | ✓ | ✓ | 加密业务层 v2 批量重建器（P3）—— 事实层 → `ducklake_crypto_v2`， |
 | land | 稳定 | `scripts/v2/落地/加密静态站补数.py` | `%PY% scripts\v2\落地\加密静态站补数.py` | guard | W | ✓ | — | — | 用 vision 静态站把 kline 原始层补齐（**只落原始层，不写库**；B 方案）。 |
-| land | 稳定 | `scripts/v2/落地/复权因子xdxr.py` | `%PY% scripts\v2\落地\复权因子xdxr.py` | argparse | — | — | — | — | T3b · 落地_复权因子xdxr(免费源自算) |
+| land | 稳定 | `scripts/v2/落地/复权因子xdxr.py` | `%PY% scripts\v2\落地\复权因子xdxr.py` | argparse | — | — | ✓ | ✓ | T3b · 落地_复权因子xdxr(免费源自算) |
 | land | 一次性 | `scripts/v2/落地/复权因子落地.py` | `%PY% scripts\v2\落地\复权因子落地.py` | guard | — | — | ✓ | ✓ | T3 · 落地_复权因子 |
 | land | 工作台 | `scripts/v2/落地/实时快照.py` | `%PY% scripts\v2\落地\实时快照.py` | guard | — | — | ✓ | ✓ | 实时快照通道 —— A 股**当日快照**（协议正本；apps\live 只调用、不重写协议）。 |
 | land | 工作台 | `scripts/v2/落地/快讯日更.py` | `%PY% scripts\v2\落地\快讯日更.py` | argparse | — | ✓ | ✓ | ✓ | 快讯日更.py —— **消息面（快讯/新闻）拉取**：源原样字节 → 原始层 → 事实层 pa |
-| land | 一次性 | `scripts/v2/落地/指数成分月度落地.py` | `%PY% scripts\v2\落地\指数成分月度落地.py` | argparse | W | — | — | — | 指数成分月度快照落地(tushare index_weight → ducklake_pools |
+| land | 一次性 | `scripts/v2/落地/指数成分月度落地.py` | `%PY% scripts\v2\落地\指数成分月度落地.py` | argparse | — | — | — | — | 指数成分月度快照落地(tushare index_weight → ducklake_pools |
 | land | 稳定 | `scripts/v2/落地/指数日线腾讯.py` | `%PY% scripts\v2\落地\指数日线腾讯.py` | argparse | — | ✓ | ✓ | ✓ | T4i · 落地_指数日线腾讯(免费源) |
 | land | 一次性 | `scripts/v2/落地/日切片落地.py` | `%PY% scripts\v2\落地\日切片落地.py` | argparse | — | ✓ | — | — | T1 · 落地_日切片 |
 | land | 稳定 | `scripts/v2/落地/期货日更.py` | `%PY% scripts\v2\落地\期货日更.py` | argparse | W | ✓ | ✓ | ✓ | 期货日更落地（新浪分钟/日线 + 东财合约清单 → ducklake_fut） |
@@ -93,7 +93,7 @@
 | land | 工作台 | `scripts/v2/落地/补落调样公告.py` | `%PY% scripts\v2\落地\补落调样公告.py` | guard | — | ✓ | — | — | 把"中证调样公告链"的**源数据**落进原始层（域 `pool`）—— 7 个 csi 池的重建 |
 | land | 工作台 | `scripts/v2/落地/财务东财补期.py` | `%PY% scripts\v2\落地\财务东财补期.py` | guard | W | — | ✓ | ✓ | 财务 gpcw **缺期 / 空壳期** 的东财补源（2026-11-19，配套 T2 判据收严 |
 | land | 稳定 | `scripts/v2/落地/财务免费源日更.py` | `%PY% scripts\v2\落地\财务免费源日更.py` | guard | W | ✓ | ✓ | ✓ | ⑨ 落地_财务免费源日更(通达信 gpcw 期文件 → ducklake_fin) |
-| land | 一次性 | `scripts/v2/落地/财务公告流.py` | `%PY% scripts\v2\落地\财务公告流.py` | guard | W | — | ✓ | ✓ | ⑪ 落地_财务公告流【已退役 2026-10-05】 |
+| land | 一次性 | `scripts/v2/落地/财务公告流.py` | `%PY% scripts\v2\落地\财务公告流.py` | guard | — | — | ✓ | ✓ | ⑪ 落地_财务公告流【已退役 2026-10-05】 |
 | land | 稳定 | `scripts/v2/落地/财务指标工厂.py` | `%PY% scripts\v2\落地\财务指标工厂.py` | guard | W | ✓ | ✓ | ✓ | ⑩ 财务指标工厂:gpcw 三大报表 → fina_indicator 派生指标(ind_cal |
 | land | 一次性 | `scripts/v2/落地/财务数据落地.py` | `%PY% scripts\v2\落地\财务数据落地.py` | guard | — | ✓ | — | — | T6 · 落地_财务数据 |
 | land | 稳定 | `scripts/v2/落地/财务时点事件落地.py` | `%PY% scripts\v2\落地\财务时点事件落地.py` | guard | W | ✓ | ✓ | ✓ | 财务时点事件落地 —— 把口径正本 fin_point_views.sql 物化进 duckla |
@@ -104,6 +104,7 @@
 | qc | 稳定 | `scripts/v2/质检/lake元数据体检.py` | `%PY% scripts\v2\质检\lake元数据体检.py` | argparse | — | — | ✓ | ✓ | lake 元数据体检：9 个在役 lake 的 **catalog 元数据**必须与"在役形态" |
 | qc | 稳定 | `scripts/v2/质检/lake视图路径.py` | `%PY% scripts\v2\质检\lake视图路径.py` | guard | — | — | ✓ | ✓ | lake 视图路径门禁：在役 lake 的视图定义 / 数据文件路径必须只引用本仓（E:\A-d |
 | qc | 稳定 | `scripts/v2/质检/run_all.py` | `%PY% scripts\v2\质检\run_all.py` | literal | — | — | — | — | v2 质检汇总:顺序执行 T1~T10,汇总 PASS/WARN/FAIL/SKIP |
+| qc | 工作台 | `scripts/v2/质检/runs归档计划.py` | `%PY% scripts\v2\质检\runs归档计划.py` | argparse | W | — | ✓ | ✓ | 回测 runs **归档计划**：每晚只跑 `runs prune --plan`、记数、判红（ |
 | qc | 工作台 | `scripts/v2/质检/t10_统计异常.py` | `%PY% scripts\v2\质检\t10_统计异常.py` | guard | W | — | ✓ | ✓ | T10 统计异常:不可能收益 / 量额矛盾 / OHLC 关系(2026-09-27 数据库优化 |
 | qc | 工作台 | `scripts/v2/质检/t1_结构完整性.py` | `%PY% scripts\v2\质检\t1_结构完整性.py` | guard | — | — | ✓ | ✓ | T1 结构完整性:事实层文件级体检 |
 | qc | 工作台 | `scripts/v2/质检/t2_全量对账.py` | `%PY% scripts\v2\质检\t2_全量对账.py` | guard | — | — | ✓ | ✓ | T2 全量对账:v2 总行数 = v1 冻结基准行数 + v2 源覆盖之后新增的切片行数 |
@@ -136,6 +137,7 @@
 | qc | 工作台 | `scripts/v2/质检/加密口径对拍.py` | `%PY% scripts\v2\质检\加密口径对拍.py` | guard | — | — | ✓ | ✓ | 加密市场规则口径 oracle + Rust 金标生成器（2026-10-02，加密支持 阶段  |
 | qc | 稳定 | `scripts/v2/质检/加密文档断言.py` | `%PY% scripts\v2\质检\加密文档断言.py` | guard | — | — | ✓ | ✓ | 加密域文档断言 —— 把「文档说'尚未修'、代码其实早修好了」这类**过期断言**变成能红的判据 |
 | qc | 稳定 | `scripts/v2/质检/加密生产就绪验收.py` | `%PY% scripts\v2\质检\加密生产就绪验收.py` | guard | — | — | ✓ | ✓ | 加密域**生产就绪验收**（一条命令跑完全部判据，出判决）。 |
+| qc | 稳定 | `scripts/v2/质检/加密结算次数对拍.py` | `%PY% scripts\v2\质检\加密结算次数对拍.py` | argparse | — | — | ✓ | ✓ | `加密结算次数对拍.py` —— **单标的单日资金费结算次数 vs 源**（DEF-20261 |
 | qc | 稳定 | `scripts/v2/质检/加密覆盖自愈.py` | `%PY% scripts\v2\质检\加密覆盖自愈.py` | guard | W | ✓ | ✓ | ✓ | 加密**覆盖缺口自愈**：找「某天某档只覆盖了部分标的」的日子，把原始层补齐。 |
 | qc | 稳定 | `scripts/v2/质检/加密账本新鲜度.py` | `%PY% scripts\v2\质检\加密账本新鲜度.py` | literal | — | — | ✓ | ✓ | 加密账本新鲜度 —— **`day_source` 是不是比 `source_conflicts |
 | qc | 稳定 | `scripts/v2/质检/加密质检.py` | `%PY% scripts\v2\质检\加密质检.py` | guard | — | — | ✓ | ✓ | 加密域质检（ducklake_crypto_v2，2026-10-02 新增；2026-10-2 |
@@ -155,8 +157,10 @@
 | qc | 稳定 | `scripts/v2/质检/因子统计.py` | `%PY% scripts\v2\质检\因子统计.py` | argparse | — | — | ✓ | ✓ | 因子统计（C1/C2）—— IC 半衰期/推荐调仓周期/衰减门控 + Fama-MacBeth  |
 | qc | 稳定 | `scripts/v2/质检/因子诊断.py` | `%PY% scripts\v2\质检\因子诊断.py` | argparse | — | — | ✓ | ✓ | 因子诊断（C3 regime 分层 + C5 分组缩尾）—— 只做**条件诊断**，不做择时。 |
 | qc | 稳定 | `scripts/v2/质检/备份体检.py` | `%PY% scripts\v2\质检\备份体检.py` | argparse | — | — | ✓ | ✓ | 备份域体检：备份**到底在不在工作**（不是"配置得对不对"）。 |
+| qc | 工作台 | `scripts/v2/质检/夜间轮心跳.py` | `%PY% scripts\v2\质检\夜间轮心跳.py` | argparse | W | — | ✓ | ✓ | 夜间轮**心跳台账**：开工写 `started`、收尾写 `finished`、下一轮 `ch |
 | qc | 稳定 | `scripts/v2/质检/契约兼容性.py` | `%PY% scripts\v2\质检\契约兼容性.py` | argparse | — | — | ✓ | ✓ | 契约兼容性门禁（2026-10-04 新增，AGENTS.md 契约冻结约定的机器判据） |
 | qc | 稳定 | `scripts/v2/质检/孤儿进程.py` | `%PY% scripts\v2\质检\孤儿进程.py` | argparse | — | — | ✓ | ✓ | 孤儿进程 —— 抓「**跑了很多小时却什么都没在干**」的 python/md_tools 进程 |
+| qc | 工作台 | `scripts/v2/质检/定时卡执行台账.py` | `%PY% scripts\v2\质检\定时卡执行台账.py` | argparse | W | — | ✓ | ✓ | 定时卡**投递级执行台账**：投递 ≠ 执行，别再让"已投递"冒充"跑过了"。 |
 | qc | 稳定 | `scripts/v2/质检/实盘容器体检.py` | `%PY% scripts\v2\质检\实盘容器体检.py` | argparse | — | — | ✓ | ✓ | 实盘容器体检 —— 容器里的 Linux 制品**是不是当前源码编出来的**。 |
 | qc | 稳定 | `scripts/v2/质检/客户端插件形态.py` | `%PY% scripts\v2\质检\客户端插件形态.py` | argparse | — | — | ✓ | ✓ | 客户端插件形态 —— 门禁域载体：apps 下每个声明 `dsh.client` 的包，导出形态 |
 | qc | 稳定 | `scripts/v2/质检/宽度对拍.py` | `%PY% scripts\v2\质检\宽度对拍.py` | argparse | — | — | ✓ | ✓ | 显示宽度对拍（**DEF-20261110-67 的判据**）—— Python ⟷ Rust  |
@@ -265,7 +269,7 @@
 
 ## 3c. 写数据层命令 × `--dry-run`（机械生成；判据 = W11）
 
-写数据层命令 **31** 个：已有 `--dry-run` **22** · 登记豁免 **6** · **待补 3**。
+写数据层命令 **32** 个：已有 `--dry-run` **22** · 登记豁免 **4** · **待补 6**。
 
 口径：`--dry-run` 必须**短路在第一次写入之前**（只读挂载算计划 → 打印 → rc=0），**不写 lake / 不写原始层 / 不落文件**。已验证方式见 `.agents\docs\CLI接口规范.md` §6.4。
 
@@ -293,14 +297,15 @@
 | ✅ 有 | `scripts/v2/落地/财务视图重铸.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/质检/加密事实层自愈.py` | `--dry-run` 只出计划、不写库 |
 | ✅ 有 | `scripts/v2/质检/加密覆盖自愈.py` | `--dry-run` 只出计划、不写库 |
-| ⬜ 豁免 | `scripts/v2/落地/指数成分月度落地.py` | 已退役（2026-10-19 缺陷单 DEF-20261019-04：tushare 死通道 + 直接写 pools lake 却零原始层 + 不在任何执行链），默认 rc=2 拒跑 ⇒ 不补 dry-run |
-| ⬜ 豁免 | `scripts/v2/落地/财务公告流.py` | 已退役（默认 rc=2 拒跑），不补 dry-run |
 | ⬜ 豁免 | `scripts/v2/质检/t10_统计异常.py` | 只读 SQL 体检 |
 | ⬜ 豁免 | `scripts/v2/质检/原始层开关一致性.py` | 只读两档对照 |
 | ⬜ 豁免 | `scripts/v2/质检/原始层接入.py` | 只读核对（SQL 里含 CREATE 字样触发误判） |
 | ⬜ 豁免 | `scripts/v2/质检/跨域写登记.py` | 只读登记表核对（同上） |
 | 🔴 待补 | `scripts/v2/实盘数据面.py` | W11 告警中 |
 | 🔴 待补 | `scripts/v2/落地/财务东财补期.py` | W11 告警中 |
+| 🔴 待补 | `scripts/v2/质检/runs归档计划.py` | W11 告警中 |
+| 🔴 待补 | `scripts/v2/质检/夜间轮心跳.py` | W11 告警中 |
+| 🔴 待补 | `scripts/v2/质检/定时卡执行台账.py` | W11 告警中 |
 | 🔴 待补 | `scripts/v2/质检/陷阱台账.py` | W11 告警中 |
 
 ## 4. 已知边界

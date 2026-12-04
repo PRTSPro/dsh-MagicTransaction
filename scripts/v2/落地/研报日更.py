@@ -1098,6 +1098,7 @@ def main() -> int:
         con = __import__("duckdb").connect()
         con.execute("SET threads=4")
         con.execute("SET memory_limit='4GB'")
+        con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
         if args.status or args.verify:
             lake_attach(con, LAKE_KEY, ro=False, create=True)
             ensure_tables(con)

@@ -208,7 +208,8 @@ def board_missing_fail(b: int, a: int, registered: bool) -> bool:
 #: 🔴 2026-10-28（DEF-20261028-03）：**老板已签字的整板缺口**，带**到期日** —— 到期自动恢复判红。
 #    KE-004（`_state\判据\已知异常.json`）：北交所（.BJ）分钟数据 2026-09-21 起整板断更 =
 #    **源侧能力缺口**（腾讯 m1 不覆盖 BJ / `east_m1` 连接被拒 / `tdx_bars` 协议失效），
-#    老板 2026-10-23 签 `accepted`，复查日 **2026-11-22**。
+#    老板 2026-10-23 签 `accepted`，复查日 **2027-02-28**（原 2026-11-22 到期后，老板
+#    2026-11-30 拍板「北交所豁免」⇒ 与 KE-004 / BIZGAP-20260921 同步顺延）。
 #    为什么必须在这里接（而不是让它天天 FAIL）：
 #      ① 每轮都红 ⇒ `5g` 失败 ⇒ 编排器把 `7/7b/7g/9/9b` 全跳 ⇒ **指标与快照永久停摆**
 #         （2026-10-28 02:16 实测：T5 红后 ⑦ 被 skip，只能人工补跑）；
@@ -217,7 +218,7 @@ def board_missing_fail(b: int, a: int, registered: bool) -> bool:
 #    ⇒ 语义 = 「已知且已签字的事实」报 WARN（带 KE 号与复查日），不是静默放过。
 #    ⚠️ 与 `量级合理性._ledger_known` 的 `KNOWN = {"M3:2026-09-21": "2026-11-22"}` 同一口径
 #       （同一件事、同一签字、同一复查日），改期时两处一起改。
-_BOARD_SIGNED = {".BJ": ("KE-004", "2026-11-22")}
+_BOARD_SIGNED = {".BJ": ("KE-004", "2027-02-28")}
 
 
 def board_signed_ok(mkt: str, today=None) -> tuple:
@@ -342,12 +343,12 @@ def self_test():
         f"零/已登记={board_missing_fail(343, 0, True)}、60/已登记="
         f"{board_missing_fail(343, 60, True)}、60/未登记={board_missing_fail(343, 60, False)}")
     # ⑥h DEF-20261028-03：**老板已签字的整板缺口**只报 WARN，且到期自动恢复判红
-    _d_ok, _d_late = _date(2026, 10, 28), _date(2026, 11, 23)
+    _d_ok, _d_late = _date(2026, 10, 28), _date(2027, 3, 1)
     _s1 = board_signed_ok("BJ", _d_ok)
-    chk("⑥h 签字豁免：KE-004 未到期 ⇒ 豁免（老板 2026-10-23 签 accepted）",
+    chk("⑥h 签字豁免：KE-004 未到期 ⇒ 豁免（老板 2026-10-23 签 accepted，2026-11-30 顺延）",
         _s1[0] is True and "KE-004" in _s1[1], f"{_s1}")
     _s2 = board_signed_ok("BJ", _d_late)
-    chk("⑥h 签字豁免：**过了复查日 2026-11-22 ⇒ 自动不豁免**（复查权在老板）",
+    chk("⑥h 签字豁免：**过了复查日 2027-02-28 ⇒ 自动不豁免**（复查权在老板）",
         _s2[0] is False and "到期" in _s2[1], f"{_s2}")
     chk("⑥h 签字豁免：只认 .BJ，其他板块不沾光；未签字的整板归零仍判红",
         board_signed_ok("SH", _d_ok)[0] is False

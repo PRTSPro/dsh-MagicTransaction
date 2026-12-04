@@ -763,7 +763,8 @@ def main():
     #    ⇒ 默认拒绝执行（rc=2）；确要按旧口径跑加 `--force-legacy`。
     if "--force-legacy" not in sys.argv:
         log("bad_args: 本脚本已退役（2026-10-19）—— tushare 死通道且不在任何执行链。"
-            "财务九表请用 落地\\财务免费源日更.py（已落原始层 gpcw）+ 落地\\财务时点事件落地.py；"
+            "替代入口：落地\\财务免费源日更.py（已落原始层 gpcw）+ 落地\\财务时点事件落地.py；"
+            "风险警告：本脚本 register_views() 绕开派生链直接建 biz 视图，跑一次就改口径；"
             "确要按旧口径跑，加 --force-legacy")
         return 2
     STATE_DIR.mkdir(parents=True, exist_ok=True)

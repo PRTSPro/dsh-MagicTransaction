@@ -879,12 +879,6 @@ def _declared_of(dom, declared, key, d):
     return declared.get((ds, fq, d))
 
 
-def _is_underfilled(dom, declared, key, d, actual):
-    """现算行数 < 源声明行数 ⇒ 数据还没长齐（未定稿），不该进基线。"""
-    dec = _declared_of(dom, declared, key, d)
-    return dec is not None and actual < dec
-
-
 #: 「未定稿」具名清单最多留多少条（`--all` 下 6 键 × 2,620 日 = 15,720 条，不能无界堆内存）。
 #: 计数不受此限（`underfilled` 字段是全量计数）。
 _UNDER_KEEP = 200
@@ -1299,6 +1293,7 @@ def main() -> int:
         con = duckdb.connect()
         con.execute("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false")
         con.execute("SET memory_limit='4GB'; SET threads=4")
+        con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
         lake_attach(con, name, ro=bool(a.no_write), use=True)
         r = run_domain(con, name, a, quiet=bool(a.json))
         con.close()

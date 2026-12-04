@@ -125,6 +125,7 @@ def connect():
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
+    con.execute("SET temp_directory='" + (_ROOT / "_state" / "tmp").as_posix() + "'")
     lake_attach(con, LAKE_KEY, ro=True, use=True)
     return con
 
@@ -854,10 +855,15 @@ def _self_test_r5() -> list:
 def emit(as_json, rep, t0):
     dt = time.time() - t0
     if as_json:
-        print(json.dumps({"schema": 1, "ok": rep.failed == 0, "command": "研报质检",
-                          "data": {"verdict": rep.verdict, "checks": rep.checks,
-                                   "failed": rep.failed, "warned": rep.warned,
-                                   "notes": rep.notes, "elapsed_s": round(dt, 2)}}))
+        # 2026-12-01（DEF-20261110-37）：走共享层正本（此前是本文件私拼的一份）。
+        # `elapsed_s` 留在 `data` 里（**位置不变**）、`ensure_ascii=True` 保历史转义形态
+        # ⇒ 改动前后 stdout 逐字节一致（有对拍）。
+        from _cli import emit_envelope                                # noqa: PLC0415
+        emit_envelope("研报质检", rep.failed == 0,
+                      data={"verdict": rep.verdict, "checks": rep.checks,
+                            "failed": rep.failed, "warned": rep.warned,
+                            "notes": rep.notes, "elapsed_s": round(dt, 2)},
+                      ensure_ascii=True)
         return
     print("研报域质检（ducklake_rep）")
     for c in rep.checks:

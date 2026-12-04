@@ -422,7 +422,10 @@ def cmd_status(con, as_json: bool) -> int:
             "derived": derived,
             "summaries": sums[-10:]}
     if as_json:
-        print(json.dumps({"schema": 1, "ok": True, "command": "研报汇总 --status", "data": data}))
+        # 2026-12-01（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope` ——
+        # 逐字节等价（含 `ensure_ascii=True`：本命令历史输出是 `\uXXXX` 转义）。
+        from _cli import emit_envelope                             # noqa: PLC0415
+        emit_envelope("研报汇总 --status", True, data=data, ensure_ascii=True)
         return 0
     print("研报域派生与汇总：")
     for k, v in derived.items():
@@ -575,11 +578,14 @@ def dry_run(days: list, args) -> int:
 
     n_ok = sum(1 for x in plan["days"] if x["status"] == "ok")
     if args.json:
-        env = {"schema": 1, "ok": n_ok > 0, "command": "研报汇总 --dry-run",
-               "data": dict(plan, dry_run=True)}
-        if n_ok == 0:
-            env["error"] = {"code": "no_data", "message": "计划窗口内 rep_master 无数据"}
-        print(json.dumps(env, default=str, ensure_ascii=False), flush=True)
+        # 2026-12-01（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope` ——
+        # 成功态逐字节等价；`no_data` 子态按契约 §1.A 额外补扁平 `code`/`msg`
+        # （旧形态已有的 `error{code,message}` 与 `data` 都保留）。
+        from _cli import emit_envelope                              # noqa: PLC0415
+        emit_envelope("研报汇总 --dry-run", n_ok > 0,
+                      data=dict(plan, dry_run=True),
+                      code="no_data" if n_ok == 0 else "",
+                      msg="计划窗口内 rep_master 无数据" if n_ok == 0 else "")
         return 0
     print("== 研报汇总 --dry-run（只出计划：不建表 / 不写派生 / 不落汇总文件）==")
     print("  目标库：rep（本次只读挂载；真跑是 ro=False 写挂载 + 研报规则.DDL ×%d 条 "
@@ -679,10 +685,12 @@ def main() -> int:
         if any(x["status"] == "ok" for x in report["days"]):
             notify_backup()
         if args.json:
-            env = {"schema": 1, "ok": ok, "command": "研报汇总", "data": report}
-            if not ok:
-                env["error"] = {"code": "no_data", "message": "部分日期无数据"}
-            print(json.dumps(env, ensure_ascii=False))
+            # 2026-12-01（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope` ——
+            # 成功态逐字节等价；`no_data` 子态按契约 §1.A 额外补扁平 `code`/`msg`。
+            from _cli import emit_envelope                          # noqa: PLC0415
+            emit_envelope("研报汇总", ok, data=report,
+                          code="no_data" if not ok else "",
+                          msg="部分日期无数据" if not ok else "")
         else:
             for x in report["days"]:
                 print("%s：%d 篇（%s）" % (x["date"], x["n"], x["status"]))

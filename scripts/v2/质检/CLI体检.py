@@ -60,6 +60,10 @@ r"""CLI 体检 —— 门禁域「CLI 契约」/「CLI 契约（自检）」
                            （有在役脚本在用它 ⇒ FAIL「退役旗标复活」）；
                            `LEGACY_CJK` 里所属入口全已退役的词条 ⇒ FAIL「该迁 RETIRED_CJK」
                            （否则退场机制空转，词表只增不减）。
+  F23 **帮助里不许教已退役旗标**（2026-11-30，DEF-20261110-18）
+                            `--help` 提到 `RETIRED_FLAGS` 里的退役旗标 ⇒ **FAIL**，除非该脚本
+                            就是退役通道本体（`RETIRED_FLAG_HOME`）。来由：帮助里教退役命令/旗标
+                            ⇒ Agent 照 help 走回退役链路；"登记即放行"的豁免属登记型假绿。
   W2 无说明（docstring 首行为空）⇒ WARN（清单/可发现性）
 
 为什么"判据自己不能是事故源"写在判据里
@@ -935,6 +939,8 @@ _SUB_USAGE = re.compile(r"\{[^{}]*, *[^{}]*\}")
 #: 帮助里"提到但脚本不接受"的**允许**情形（登记制，每条要有理由）：
 #: ① 子命令式 CLI：旗标定义在各子命令解析器里，顶层白名单看不到（→ 由 F13 `help --json` 管）；
 #: ② 帮助里举例说明了**别的命令**的旗标（如 `lake-maintain --compact`、`日更机械 --with-lock`）。
+#: ⚠️ 2026-11-30（DEF-20261110-18）：原来的 4 条「退役族」条目已删，**已改判红，不再登记放行**
+#:    （F23：帮助里教 `--force-legacy` ⇒ FAIL，仅退役通道本体可说明自己的逃生口）。
 HELP_SCOPE_EXEMPT: dict[str, str] = {
     "scripts/v2/远端部署.py": "argparse 子命令式（bootstrap/ssh/put/load/key-check/proxy-install）——"
                               "`--remote-dir`/`--timeout`/`--bin` 只出现在**子命令**的 help 里，"
@@ -953,7 +959,6 @@ HELP_SCOPE_EXEMPT: dict[str, str] = {
     "scripts/v2/备份删除窗口.py": "帮助里提到 `md_tools lake-maintain --compact`（别的命令）",
     "scripts/v2/日更机械.py": "帮助里提到 `--with-lock` 等**包装命令**的旗标；`--with-` 是行内断词",
     "scripts/v2/落地/中证成分区间重建.py": "帮助里提到 `业务层重建.py --domain`（别的命令）",
-    "scripts/v2/落地/公告日更.py": "帮助里提到已退役 `财务公告流.py --force-legacy`（别的命令）",
     "scripts/v2/落地/加密日更.py": "帮助里提到 `日更机械 --with-lock`（别的命令）",
     "scripts/v2/落地/加密维持保证金档位.py": "帮助里给的是**输出文件字段**与上游命令参数",
     "scripts/v2/落地/复权因子落地.py": "帮助里说明 `--date` 是**别名/历史写法**（本脚本只收 `--日期`）",
@@ -963,10 +968,13 @@ HELP_SCOPE_EXEMPT: dict[str, str] = {
     "scripts/v2/质检/暖机声明同步.py": "已按 W10 修正：帮助不再承诺 --json（保留登记防回归）",
     "scripts/v2/质检/门禁可信度.py": "帮助里说的是**门禁运行档**（--fast/--only 属 门禁.py），本脚本不接受",
     "scripts/v2/质检/加密重建对拍.py": "帮助里的 `--verify` 是**传给 加密重建.py** 的旗标（本脚本内部调用它），不是本脚本参数；`--full` 已接受（与缺省等价）",
-    "scripts/v2/落地/指数成分月度落地.py": "`--force-legacy` 是退役通道，**故意不写进帮助**（防诱导使用）",
-    "scripts/v2/落地/日切片落地.py": "同上：`--force-legacy` 退役通道不写进帮助",
-    "scripts/v2/落地/财务数据落地.py": "同上：`--force-legacy` 退役通道不写进帮助",
 }
+
+#: 已退役旗标：**只在退役通道本体**允许出现在帮助里（2026-11-30，DEF-20261110-18）。
+#: 来由：把"帮助里教退役旗标"登记进 HELP_SCOPE_EXEMPT = 登记型假绿；
+#: 现在由 F23 判红，例外只留"退役脚本说明自己的逃生口"这一种。
+RETIRED_FLAGS: frozenset[str] = frozenset({"--force-legacy"})
+RETIRED_FLAG_HOME: frozenset[str] = frozenset({"scripts/v2/落地/财务公告流.py"})
 
 #: 「未知旗标被拒」的证据：**报错里点名了那个旗标**，或明确说"不认/未知"。
 #: ⚠️ 不能只看 `bad_args` —— 本仓 `bad_args` 也用于"缺必填值"，rc=2 可能来自别的原因
@@ -993,6 +1001,10 @@ def probe_entry(path: Path, root: Path, timeout: float, subcommands=()) -> dict:
                        #    argparse 生成的首行是 `usage: …`，docstring 式帮助必须自己写「用法：」。
                        has_usage=bool(_USAGE_PAT.search(hello)),
                        mentioned=sorted(set(_FLAG_TOKEN.findall(hello))),
+                       # `head` = 前 600 字符：只有它能看见 argparse 多行 usage 里的
+                       # `{a,b,c}` 子命令组（2026-11-30，DEF-20261110-11：远端实盘的组名在第二行，
+                       # 只看首行会把它误判成"单层 CLI 缺 --json"）。
+                       head=hello[:600] if hello else "",
                        sample=hello.splitlines()[0][:120] if hello else "")
     r2 = _run([PY, str(path), "--bogus-flag-cli-check"], timeout, root)
     btxt = (r2["err"] or r2["out"]).strip()
@@ -1515,6 +1527,16 @@ def judge(root: Path, jobs: int = 8, timeout: float = 45.0, static_only: bool = 
                     _w9.append(f"{rel} {_undoc[:4]}")
                 if _stale:
                     _w10.append(f"{rel} {_stale[:4]}")
+            # ── F23：帮助里不许教**已退役旗标**（2026-11-30，DEF-20261110-18）──
+            # 不计 HELP_SCOPE_EXEMPT：豁免表只放行"结构性看不到/指的别的命令"，
+            # 不能放行"帮助里教退役通道"——那是把 Agent 领回退役链路。
+            # 唯一例外 = 退役通道本体（财务公告流.py）说明自己的逃生口。
+            if not _e.get("parse_error"):
+                _ment_ret = sorted(f for f in (h.get("mentioned") or []) if f in RETIRED_FLAGS)
+                if _ment_ret and rel not in RETIRED_FLAG_HOME:
+                    fails.append(f"F23 帮助里教已退役旗标 {rel}：{_ment_ret} —— "
+                                 f"退役通道不进帮助（防诱导使用）；改为指向替代入口，"
+                                 f"或让退役脚本本体自己说明")
             # ── F13：声明了 SUBCOMMANDS ⇒ 必须能 `help --json` 枚举（机器发现面）──
             _subs_decl = by_rel.get(rel, {}).get("subcommands") or []
             _sh = d.get("sub_help")
@@ -1712,7 +1734,7 @@ def judge(root: Path, jobs: int = 8, timeout: float = 45.0, static_only: bool = 
             # `--json`，`inspect --help` 有。这种人必须**明说"需逐子命令核对"**，不能判红（假阳性），
             # 也不能静默放过（那样 F21 就成了摆设）。
             _is_sub = bool(((dyn.get(_rel) or {}).get("sub_help") or {}).get("commands")) \
-                or bool(_SUB_USAGE.search(str(_h.get("sample") or "")))
+                or bool(_SUB_USAGE.search(str(_h.get("head") or _h.get("sample") or "")))
             if _cap.get("dry") and "--dry-run" not in _has:
                 (_ambiguous if _is_sub else _dry_lie).append(_rel)
             elif (not _cap.get("dry")) and not static_only and "--dry-run" in _has:
@@ -1821,32 +1843,17 @@ DRY_EXEMPT: dict[str, str] = {
         " + 不在任何执行链），默认 rc=2 拒跑 ⇒ 不补 dry-run",
 }
 
-#: `machine=True` 但**确实还没有** `--json` 的入口（2026-11-11，DEF-20261110-11）。
+#: `machine=True` 但**确实还没有** `--json` 的入口（2026-11-11 建立，**2026-11-30 清零**，DEF-20261110-11）。
 #:
 #: 🔴 这是**分期债务**，不是豁免：每条必须写清「谁补（owner 分片）」+「为什么这一批补不了」，
 #: 补完旗标就**必须摘除**（摘除后 F21 自动把该行判绿）。没登记的 machine=True 缺 --json 一律 F21 红。
-#: 为什么不分给"自己这一批"：这 4 个入口全在 data/eng 分片的写权之外，本轮只做登记与可见化。
-MACHINE_JSON_DEBT: dict[str, dict] = {
-    "scripts/v2/落地/加密杠杆与下单规则.py":
-        dict(owner="data 分片（scripts/v2/落地）",
-             why="规则表校验器：只被人读调用，`--json` 待补 envelope（DEF-20261110-11 遗留）"),
-    "scripts/v2/落地/复权因子xdxr.py":
-        dict(owner="data 分片（scripts/v2/落地）",
-             why="复权因子自算入口：`--json` 待补（它已是日更链在役步，补时要连带对拍）"),
-    "scripts/v2/落地/加密静态站补数.py":
-        dict(owner="data 分片（scripts/v2/落地）",
-             why="`machine`/`dry` 两栏都失真：既无 `--json` 也无 `--dry-run`（本轮已把 `dry` 改回 False）"),
-    "scripts/v2/质检/因子算子金标生成.py":
-        dict(owner="data 分片（scripts/v2/质检）",
-             why="金标生成器：`--json` 待补（产物是 parquet，机器侧只能靠退出码）"),
-    # 单层 CLI（usage 里没有 `{a,b}` 子命令组）实测 `--help` 无 `--json`：登记债务而非改
-    # `machine=False` —— 它是运维入口，**政策上就该有机器接口**，只是本批写权够不到。
-    "scripts/v2/远端实盘.py":
-        dict(owner="scripts/v2 根（本批写权外）",
-             why="远端实盘运维入口（部署/回滚）：`--json` 待补，现在只有人读文本"),
-    # ⚠️ 本条之外的"根 help 无 --json 但属**子命令式** CLI"（回看/复盘/实盘数据同步/远端实盘）
-    # 不进本表：它们由 W22 点名"需逐子命令核对"，不列为债务 —— 债务表只收**单层 CLI 的确定缺口**。
-}
+#: 清零方式（2026-11-30）：① `复权因子xdxr` 补 `--json`（envelope schema=1，日志进 data.log_tail）；
+#: ② `加密杠杆与下单规则` / `加密静态站补数` / `因子算子金标生成` 三处注册表改 `machine=False`
+#:   （人读输出，机器侧读产物文件/退出码 —— F21 的判词本就允许「改 False 并说清理由」）；
+#: ③ `远端实盘` 的 `{...}` 子命令组在 usage **第二行**，改用 head 识别为子命令式 CLI
+#:   （各子命令均有 `--json`），归 W22 待核而不是债务。
+#: 表留空 = 机制保留：以后再分期，必须在这里登记并写 owner/why，不许静默放过。
+MACHINE_JSON_DEBT: dict[str, dict] = {}
 
 #: F15 英文别名豁免（登记制）：**已退役脚本**任何参数都 rc=2「已退役」，给它加别名没有意义
 #: （补上反而是假能力：用户以为能跑）。⚠️ 这只是"事实登记"，不是把合格线放松 ——
@@ -2017,7 +2024,10 @@ def render_doc(j: dict) -> str:
         "- 机器输出：`--json` → stdout 末行 envelope `{schema:1, ok, command, data|error}`；退出码 0/1/2/3",
         "- 人读输出：一般走 stdout（Rust 侧 stderr）；`--help` 打用法退 0；未知旗标退 2",
         "",
-        f"## 1. md_tools 子命令（{len(j['md_tools']['arms'])} 个，Rust）",
+        # DEF-20261110-29（2026-11-30）：退役项不许平铺成"在役 N 个" —— 分列在役/退役，
+        # 数字从分派臂派生（与 md_tools help --json 的 n_active 同源）。
+        f"## 1. md_tools 子命令（{len(j['md_tools']['arms']) - len([a for a in j['md_tools']['arms'] if a in DEPRECATED_SUBCOMMANDS])} 个在役"
+        f" + {len([a for a in j['md_tools']['arms'] if a in DEPRECATED_SUBCOMMANDS])} 个已退役（调用即 rejected），Rust）",
         "",
         "| 子命令 | 怎么发现 |",
         "|:--|:--|",

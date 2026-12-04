@@ -45,6 +45,7 @@ def main():
     ph = ",".join(f"'{c}'" for c in CODES)
     con = duckdb.connect()
     con.execute("SET memory_limit='4GB'")
+    con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
     lake_attach(con, "biz", ro=True, use=False)
     lake_attach(con, "ind", ro=True, use=False)
     sql = f"""

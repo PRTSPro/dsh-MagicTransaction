@@ -715,6 +715,7 @@ def _connect(ro: bool):
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")          # 本机 31.9GB，按 4GB 级起步（AGENTS §硬约束 8）
+    con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
     from lakedb import lake_attach
     lake_attach(con, "fin", alias="fin2", ro=ro)
     return con

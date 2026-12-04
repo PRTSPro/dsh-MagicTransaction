@@ -147,6 +147,7 @@ def from_index(code: str = "") -> list[dict]:
     from lakedb import lake_attach
     con = duckdb.connect()
     con.execute("SET memory_limit='4GB'; SET threads=4")
+    con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
     lake_attach(con, "idx", ro=True, use=True)
     if not code:
         code = con.execute("SELECT ts_code FROM idx.idx_day GROUP BY 1 "

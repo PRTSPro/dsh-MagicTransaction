@@ -586,11 +586,12 @@ def main() -> int:
 
     def emit(ok, data=None, code="", msg=""):
         if as_json:
-            env = {"schema": 1, "ok": ok, "command": "知识库入库"}
-            env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
-            # ⚠️ **不带 ensure_ascii=False**（CLI 接口规范第 1 节）：Windows 管道按 locale 编码，
-            # ASCII 转义零编码歧义，json.loads 后中文自动还原。
-            print(json.dumps(env, default=str), flush=True)
+            # 2026-12-01（DEF-20261110-37）：走共享层正本。
+            # ⚠️ `ensure_ascii=True` **刻意保留**（CLI 接口规范第 1 节）：Windows 管道按 locale 编码，
+            # ASCII 转义零编码歧义，json.loads 后中文自动还原。成功路径逐字节一致；
+            # 失败路径按契约 §1.A 多出扁平 code/msg（旧形态只有 error{code,message}）。
+            from _cli import emit_envelope                          # noqa: PLC0415
+            emit_envelope("知识库入库", ok, data=data, code=code, msg=msg, ensure_ascii=True)
 
     def val(flag, default=None):
         return argv[argv.index(flag) + 1] if flag in argv else default

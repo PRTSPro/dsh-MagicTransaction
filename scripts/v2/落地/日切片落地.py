@@ -201,7 +201,8 @@ def main():
     #       守卫必须自己让路，否则顺手 `--help` 会拿到 rc=2、被误读成"参数写错了"。
     if "--force-legacy" not in sys.argv and not any(x in sys.argv for x in ("-h", "--help")):
         log("bad_args: 本脚本已退役（2026-10-19）—— tushare 凭据双死（40101 / token 已过期）"
-            "且不在任何执行链。1min 事实层请用 落地\\分钟腾讯日更.py（已落原始层 ashare_minute）；"
+            "且不在任何执行链。替代入口：落地\\分钟腾讯日更.py（1min 事实层，已落原始层 ashare_minute）；"
+            "风险警告：跑通即重开死通道，且与腾讯口径混源；"
             "确要按旧口径跑，加 --force-legacy")
         return 2
     ap = argparse.ArgumentParser()

@@ -124,6 +124,35 @@ H13_BASELINE_FILE = Path(__file__).with_name("内存守卫基线.json")
 # 判据照旧按「同文件字面量」数（不缩窄、不加豁免），只在读数里区分两类。
 FACTORY_HINTS = ("from _common import duck", "from _common import duck,", "_common.duck(",
                  "lake_ro_open(", "duck_rw(", "lakedb_open(")
+#: H79「短查询无需溢写」登记（DEF-20261110-79）：文件 → 理由。
+#: 只许登记**确实短**的查询（单日 / 单标的 / 小表 / 应用查询 / 测试）；落地与质检的重活必须配
+#: `temp_directory`。🔴 这不是放宽：H79 从「只报」升级为「**未登记即判红**」（变严），
+#: 登记项逐条打印在 `tempdir_registered` 里，摘除登记请连带把脚本补上溢写目录。
+TEMP_DIR_REGISTRY: dict[str, str] = {
+    # —— 应用层（每轮小窗口查询，不是长窗口排序）——
+    "apps/live/store.py": "实盘台账读写（小表、单日）",
+    "apps/live/realtime.py": "实盘实时行情查询（单日/小窗口）",
+    "apps/live/news.py": "新闻查询（按日取数）",
+    "apps/live/market.py": "行情查询（单日/小窗口）",
+    "apps/live/feeds.py": "取数入口（小批）",
+    "apps/live/tests/run_all.py": "测试跑批（逐用例短查询）",
+    "apps/live_crypto/magic.py": "实盘信号装配（按轮小窗口查询）",
+    "apps/strategy/returns_oracle.py": "报告层（读单次回测产物）",
+    "apps/strategy/tests/test_etf_factor_parity.py": "测试夹具（短查询）",
+    "apps/strategy/tests/test_universe_crypto_symbols.py": "测试夹具（短查询）",
+    # —— v2 小表/按日落地（无长窗口排序）——
+    "scripts/v2/策略契约/决策转订单.py": "决策→订单小表转换",
+    "scripts/v2/落地/东财落地.py": "单日/单表落盘（查询带日期谓词）",
+    "scripts/v2/落地/分钟单位修正_688.py": "单标的分钟修正（按日窗口）",
+    "scripts/v2/落地/加密维持保证金档位.py": "档位表小表",
+    "scripts/v2/落地/研报汇总.py": "按日聚合（窗口 ≤1 天）",
+    "scripts/v2/落地/财务视图重铸.py": "视图重铸（DDL，不排序大窗）",
+    "scripts/v2/落地/财务时点事件落地.py": "按事件日落小表",
+    "scripts/v2/落地/行业分类.py": "行业分类小表",
+    "scripts/v2/落地/筹码分布.py": "单标的逐日递推（内存 O(1)）",
+    "scripts/v2/落地/财务免费源日更.py": "按日拉取 + 小批 upsert（无长窗口排序）",
+    "scripts/v2/落地/财务公告流.py": "公告流分页小批写入",
+}
 _SIZE_RE = re.compile(
     r"memory_limit\s*[=:]\s*['\"]?\s*([0-9]+(?:\.[0-9]+)?)\s*(TB|GB|MB|KB|T|G|M|K)?",
     re.I,
@@ -258,7 +287,8 @@ def static_scan(root: Path, max_gb: float = MAX_GB_DEFAULT,
     oversize: list[dict] = []
     registered: list[dict] = []
     unbounded: list[dict] = []
-    no_tempdir: list[str] = []
+    no_tempdir: list[dict] = []
+    tempdir_registered: list[dict] = []
     n_files = 0
     for p in _iter_py(root):
         n_files += 1
@@ -272,7 +302,14 @@ def static_scan(root: Path, max_gb: float = MAX_GB_DEFAULT,
         has_limit = "memory_limit" in low
         if has_limit and not has_tempdir:
             via = any(h in text for h in FACTORY_HINTS)
-            no_tempdir.append({"file": rel, "via_factory": via})
+            why = TEMP_DIR_REGISTRY.get(rel)
+            row = {"file": rel, "via_factory": via}
+            if why:
+                tempdir_registered.append({**row, "why": why})
+            elif via:
+                tempdir_registered.append({**row, "why": "公共连接工厂（temp 由被调方设置）"})
+            else:
+                no_tempdir.append(row)
         lines = text.splitlines()
         doc = _docstring_lines(text)
         for i, line in enumerate(lines):
@@ -301,6 +338,7 @@ def static_scan(root: Path, max_gb: float = MAX_GB_DEFAULT,
     return {"root": str(root), "n_files": n_files, "max_gb": max_gb,
             "oversize": oversize, "oversize_registered": registered,
             "unbounded_reads": unbounded, "no_tempdir": no_tempdir,
+            "tempdir_registered": tempdir_registered,
             "h13_ratchet": judge_h13(unbounded, baseline)}
 
 
@@ -309,11 +347,14 @@ def static_verdict(r: dict, strict_reads: bool) -> tuple[bool, bool, bool]:
 
     H13 判红的两条路：① `--strict-reads` 且有任何一处（清零冲刺用）；
     ② **棘轮**：某文件计数超基线 / 基线缺失（2026-11-18 起，DEF-20261110-70）。
+    H79（2026-11-30，DEF-20261110-79）**并入 `ok`**：`memory_limit` 无 `temp_directory`
+    且未登记「短查询无需溢写」⇒ 判红（原口径"只报"= 没有牙齿）。
     """
     h12_bad = bool(r["oversize"])
     rat = r.get("h13_ratchet") or {"bad": True}
     h13_bad = (strict_reads and bool(r["unbounded_reads"])) or bool(rat.get("bad"))
-    return (not h12_bad and not h13_bad), h12_bad, h13_bad
+    h79_bad = bool(r.get("no_tempdir"))
+    return (not h12_bad and not h13_bad and not h79_bad), h12_bad, h13_bad
 
 
 def print_static(r: dict, strict_reads: bool) -> None:
@@ -327,16 +368,15 @@ def print_static(r: dict, strict_reads: bool) -> None:
     for x in r["oversize_registered"]:
         print(f"    ○ {x['file']}:{x['line']}  {x['literal']}（{x['gb']:.1f} GB）"
               f" 登记理由：{x['why']}")
-    print(f"  H79 用 limit 却没 temp_directory：{len(r['no_tempdir'])} 个文件"
-          f"{'（只报）' if r['no_tempdir'] else ''}")
-    _via = [x["file"] for x in r["no_tempdir"] if x["via_factory"]]
-    if _via:
-        print(f"    其中 {len(_via)} 个走公共连接工厂（temp 由被调方设置，静态同文件看不见）："
-              + "、".join(_via[:3]) + ("…" if len(_via) > 3 else ""))
+    print(f"  H79 用 limit 却没 temp_directory：未登记 {len(r['no_tempdir'])} 个 / "
+          f"已登记 {len(r.get('tempdir_registered') or [])} 个"
+          f"{'（未登记 ⇒ 判红）' if r['no_tempdir'] else ''}")
     for x in r["no_tempdir"][:8]:
-        print(f"    · {x['file']}" + ("  [工厂]" if x["via_factory"] else ""))
+        print(f"    ✗ {x['file']}" + ("  [工厂]" if x["via_factory"] else ""))
     if len(r["no_tempdir"]) > 8:
         print(f"    … 其余 {len(r['no_tempdir']) - 8} 个见 --json")
+    for x in (r.get("tempdir_registered") or [])[:5]:
+        print(f"    ○ {x['file']}  登记理由：{x.get('why')}")
     rat = r.get("h13_ratchet") or {}
     if strict_reads:
         print(f"  H13 read_parquet 附近无 WHERE：{len(r['unbounded_reads'])} 处"
@@ -365,6 +405,9 @@ def print_static(r: dict, strict_reads: bool) -> None:
     if not ok:
         if h12_bad:
             print("  判定：✗ H12 有未登记的超限档位")
+        elif r.get("no_tempdir"):
+            print("  判定：✗ H79 有 `memory_limit` 却没 `temp_directory` 且未登记"
+                  "（短查询请登记 `TEMP_DIR_REGISTRY`；落地/质检重活必须配溢写目录）")
         elif strict_reads:
             print("  判定：✗ H13 无界读（strict）")
         else:
@@ -374,7 +417,7 @@ def print_static(r: dict, strict_reads: bool) -> None:
               "④ 无界读加日期/键谓词（走 zonemap）或换成有界聚合")
     else:
         tail = "／H13 全绿" if strict_reads else "／H13 棘轮内（只许减）"
-        print("  判定：✓ H12 全绿" + tail)
+        print("  判定：✓ H12 全绿" + tail + "／H79 未登记 0")
 
 
 def static_report(r: dict, as_json: bool, strict_reads: bool) -> int:
@@ -387,6 +430,7 @@ def static_report(r: dict, as_json: bool, strict_reads: bool) -> int:
             "h13_unbounded_reads": r["unbounded_reads"],
             "h13_ratchet": r.get("h13_ratchet") or {},
             "h79_no_tempdir": r["no_tempdir"],
+            "h79_registered": r.get("tempdir_registered") or [],
             "strict_reads": strict_reads})
         return 0 if ok else 1
     print_static(r, strict_reads)
@@ -415,6 +459,7 @@ def combined_report(m: dict, run_ok: bool, why: list[str], r: dict, as_json: boo
                        "h13_unbounded_reads": r["unbounded_reads"],
                        "h13_ratchet": r.get("h13_ratchet") or {},
                        "h79_no_tempdir": r["no_tempdir"],
+                       "h79_registered": r.get("tempdir_registered") or [],
                        "strict_reads": strict_reads}})
         return 0 if ok else 1
     report_head(m, run_ok, why, limit)
@@ -643,6 +688,33 @@ def self_test() -> int:
             os.environ["ADATA_COMMIT_GUARD"] = _osave
     chk("⑬ `ADATA_COMMIT_GUARD=0` 能关该条（关闭后同一事故快照不再红 ⇒ 红确实来自它）",
         _ok is True)
+
+    # ⑭~⑮ H79（DEF-20261110-79，2026-11-30）：`memory_limit` 无 `temp_directory` ⇒ 未登记即红；
+    #      登记「短查询无需溢写」后不红。夹具两个文件，只差登记状态 ⇒ 红必须来自登记，不是文件名。
+    _LIM = "SET memory_limit=" + "'4GB'"
+    with tempfile.TemporaryDirectory() as td79:
+        root79 = Path(td79)
+        (root79 / "scripts").mkdir()
+        (root79 / "apps").mkdir()
+        for nm in ("bad.py", "ok.py"):
+            (root79 / "scripts" / nm).write_text(
+                "import duckdb\n"
+                f"c = duckdb.connect()\n"
+                f"c.execute(\"{_LIM}\")\n",
+                encoding="utf-8")
+        TEMP_DIR_REGISTRY["scripts/ok.py"] = "夹具：短查询无需溢写"
+        try:
+            r79 = static_scan(root79, baseline={})
+        finally:
+            TEMP_DIR_REGISTRY.pop("scripts/ok.py", None)
+        chk("⑭ H79：未登记 ⇒ 判红；已登记 ⇒ 只进 registered（`ok` 为 False 只因 bad.py）",
+            [x["file"] for x in r79["no_tempdir"]] == ["scripts/bad.py"]
+            and [x["file"] for x in r79["tempdir_registered"]] == ["scripts/ok.py"]
+            and static_verdict(r79, False)[0] is False)
+        r79b = static_scan(root79, baseline={})
+        chk("⑮ 摘掉登记 ⇒ 同一文件也进未登记（红来自登记状态，不是文件名）",
+            {x["file"] for x in r79b["no_tempdir"]} == {"scripts/bad.py", "scripts/ok.py"}
+            and static_verdict(r79b, False)[0] is False)
 
     print(f"[内存守卫] 自检 {ok_n}/{ok_n + len(fails)} PASS"
           + ("" if not fails else "；失败：" + "；".join(fails)))

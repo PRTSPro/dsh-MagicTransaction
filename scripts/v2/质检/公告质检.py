@@ -503,6 +503,7 @@ def a5_derivation(con, rep: Report, days: int = 3) -> None:
     con2 = duckdb.connect()
     con2.execute("SET threads=4")
     con2.execute("SET memory_limit='4GB'")
+    con2.execute("SET temp_directory='" + (_ROOT / "_state" / "tmp").as_posix() + "'")
     lake_attach(con2, "ann", alias="ann", ro=True, use=True)     # USE ann：投影函数用无前缀名
     lake_attach(con2, "fin", alias="fin", ro=True, use=False)
     parts = derive.project(con2, ws, we)
@@ -998,11 +999,15 @@ def emit(as_json: bool, rep: Report, t0: float) -> int:
     out(f"判读：{'PASS —— 公告域 8 条判据通过（A1~A7 + A7b）' if rc == 0 and not rep.warned else 'WARN/FAIL 见上'}"
         + (f"（{skip} 条 SKIP 未验）" if skip else ""))
     if as_json:
-        print(json.dumps({"schema": 1, "ok": rc == 0, "command": CMD,
-                          "data": {"verdict": rep.verdict, "checks": rep.checks,
-                                   "failed": rep.failed, "warned": rep.warned,
-                                   "notes": notes},
-                          "elapsed_s": round(time.time() - t0, 1)}, default=str), flush=True)
+        # 2026-12-01（DEF-20261110-37）：envelope 只有**一份实现**（共享层 `_cli.emit_envelope`）。
+        # `extra=` 保住 `elapsed_s` 的**顶层位置与顺序**，`ensure_ascii=True` 保住历史字节形态
+        # （本脚本 stdout 一直是 `\uXXXX` 转义）⇒ 改动前后 stdout **逐字节一致**（有对拍）。
+        from _cli import emit_envelope                                # noqa: PLC0415
+        emit_envelope(CMD, rc == 0,
+                      data={"verdict": rep.verdict, "checks": rep.checks,
+                            "failed": rep.failed, "warned": rep.warned, "notes": notes},
+                      extra={"elapsed_s": round(time.time() - t0, 1)},
+                      ensure_ascii=True)
     return rc
 
 

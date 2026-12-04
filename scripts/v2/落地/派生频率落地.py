@@ -471,9 +471,10 @@ def main():
     def emit(ok, data=None, code="", msg=""):
         if not args.json:
             return
-        env = {"schema": 1, "ok": ok, "command": "派生频率落地"}
-        env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
-        print(json.dumps(env, default=str), flush=True)
+        # 2026-12-01（DEF-20261110-37）：走共享层正本；成功路径逐字节一致
+        # （`{schema,ok,command,data}`、ensure_ascii=True），失败路径按契约 §1.A 多扁平 code/msg。
+        from _cli import emit_envelope                              # noqa: PLC0415
+        emit_envelope("派生频率落地", ok, data=data, code=code, msg=msg, ensure_ascii=True)
 
     if args.self_test:
         return self_test()

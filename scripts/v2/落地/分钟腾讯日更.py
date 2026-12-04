@@ -124,11 +124,10 @@ def emit_json(args, ok, data=None, code="", msg=""):
     """机器接口:--json 时末尾输出 envelope schema=1(与 apps 侧逐字段对齐,退出码由调用方定)"""
     if not getattr(args, "json", False):
         return
-    env = {"schema": 1, "ok": ok, "command": "分钟腾讯日更"}
-    env["data" if ok else "error"] = (
-        data if ok else {"code": code, "message": msg}
-    )
-    print(json.dumps(env, default=str), flush=True)
+    # 2026-12-01（DEF-20261110-37）：改走共享层正本 `_cli.emit_envelope` ——
+    # 成功态**逐字节一致**；失败态按契约 §1.A 补 `error{code,message}` + 扁平 `code`/`msg`。
+    from _cli import emit_envelope                              # noqa: PLC0415
+    emit_envelope("分钟腾讯日更", ok, data=data, code=code, msg=msg, ensure_ascii=True)
 
 
 def session():

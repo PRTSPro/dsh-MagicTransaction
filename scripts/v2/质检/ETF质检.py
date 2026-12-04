@@ -340,6 +340,7 @@ def last_auto_fallback(runs) -> dict | None:
 def probe(sample: int = 20) -> dict:
     con = duckdb.connect()
     con.execute("SET memory_limit='4GB'; SET threads=4")
+    con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
     out: dict = {"checks": [], "fail": 0, "warn": 0}
 
     def chk(name: str, ok: bool, detail: str = "", warn: bool = False) -> None:

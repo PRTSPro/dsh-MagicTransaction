@@ -9,7 +9,7 @@
 >
 > 子命令：
 >   new   --title T [--area A] [--severity S] [--owner O] [--acceptance A] [--evidence F ...]
->   list  [--status open|fixing|closed|accepted|all] [--json]
+>   list  [--status open|fixing|closed|accepted|all] [--json]   # --json 行含 review_by/opened（2026-12-04 补）
 >   show  <id>
 >   close <id> --note T [--commit SHA]
 >   reopen <id> --note T        重开（判据侧关了但数据面没解决 / 结论被新读数推翻）
@@ -300,6 +300,22 @@ def cmd_new(args: list[str]) -> int:
     return 0
 
 
+def list_row(t: dict) -> dict:
+    """`list --json` 的一行（纯函数，自检直接喂夹具）。
+
+    🔴 2026-12-04 补 `review_by` / `opened`（02:40 轮实测踩到）：原来 `--json` 不输出
+    `review_by`，而任务书要求「按 `缺陷单.py list --status open --json` 里 `review_by ≤ today`
+    的单逐条 triage」⇒ **读不到字段 ⇒ 每轮都静默漏掉到期复核项**（2026-12-03 到期的
+    `DEF-20261111-20` 就是这样漏的，直到门禁 D7 判红才发现）。**只加字段，不改老字段**。
+    """
+    f = t.get("front") or {}
+    return {"id": f.get("id", "?"), "status": f.get("status", "?"),
+            "severity": f.get("severity", "?"), "title": f.get("title", ""),
+            "area": f.get("area", ""), "review_by": f.get("review_by", ""),
+            "opened": f.get("opened", ""), "missing_sections": t.get("missing_sections"),
+            "errors": t.get("errors"), "path": t.get("path")}
+
+
 def cmd_list(args: list[str], as_json: bool) -> int:
     opt = _parse_opts(args, {"--status": str})
     want = opt.get("--status", "all")
@@ -310,10 +326,7 @@ def cmd_list(args: list[str], as_json: bool) -> int:
             return 2
         tickets = [t for t in tickets if t["front"].get("status") == want]
     tickets.sort(key=sort_key)
-    rows = [{"id": t["front"].get("id", "?"), "status": t["front"].get("status", "?"),
-             "severity": t["front"].get("severity", "?"), "title": t["front"].get("title", ""),
-             "area": t["front"].get("area", ""), "missing_sections": t["missing_sections"],
-             "errors": t["errors"], "path": t["path"]} for t in tickets]
+    rows = [list_row(t) for t in tickets]
     if as_json:
         print(json.dumps({"schema": 1, "ok": not problems, "n": len(rows), "tickets": rows,
                           "problems": problems}, ensure_ascii=False))
@@ -335,6 +348,12 @@ def cmd_list(args: list[str], as_json: bool) -> int:
           f"fixing {sum(1 for r in rows if r['status'] == 'fixing')} / "
           f"closed {sum(1 for r in rows if r['status'] == 'closed')} / "
           f"accepted {sum(1 for r in rows if r['status'] == 'accepted')}）")
+    _today = date.today().isoformat()
+    _due = [r for r in rows if r["status"] in ("open", "fixing")
+            and r.get("review_by") and r["review_by"] <= _today]
+    if _due:
+        print(f"  🔴 review_by 已过（{len(_due)} 张，必须本轮 triage）："
+              + "、".join(f"{r['id']}({r['review_by']})" for r in _due[:8]))
     return 0 if not problems else 1
 
 
@@ -544,6 +563,17 @@ def self_test() -> int:
         g = {"status": "closed", "severity": "low", "id": "DEF-20261016-09"}
         cases.append(("排序：open·high 在 closed·low 之前", sort_key({"front": f}) < sort_key({"front": g}),
                       f"{sort_key({'front': f})} < {sort_key({'front': g})}"))
+        # 🔴 2026-12-04：`list --json` 必须暴露 review_by / opened（任务书按 review_by triage；
+        #    漏字段 ⇒ 每轮到期的复核项被静默跳过，实测 DEF-20261111-20 到期未 triage 直到门禁 D7 判红）
+        _lr = list_row({"front": {"id": "DEF-x", "title": "t", "status": "open",
+                                  "review_by": "2026-12-03", "opened": "2026-11-11"},
+                        "path": "p", "missing_sections": [], "errors": []})
+        cases.append(("列表行暴露 review_by/opened（缺字段=静默漏 triage）",
+                      _lr.get("review_by") == "2026-12-03" and _lr.get("opened") == "2026-11-11",
+                      str({k: _lr.get(k) for k in ("review_by", "opened")})))
+        cases.append(("列表行缺 review_by ⇒ 给空串（不是 KeyError）",
+                      list_row({"front": {"id": "DEF-y"}, "path": "p"}).get("review_by") == "",
+                      ""))
         # next_dirname 不复用
         n1 = next_dirname(tmp, "20261016")
         cases.append(("new 序号不复用", n1 == "20261016-03", n1))

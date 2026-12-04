@@ -11,7 +11,7 @@
 """
 _KNOWN_FLAGS = ("--json",)   # CLI 参数白名单（2026-09-30 审计 P0-2）
 
-from _common import duck, out, attach_lake
+from _common import STATE, duck, out, attach_lake
 
 WARN_PCT = 0.305    # 北交所 ±30% 涨停的浮点边界(实测 0.30000000/0.3016)不报警
 ULP = 1e-6
@@ -22,6 +22,7 @@ def main():
     con = duck()
     attach_lake(con)   # 业务层 lake(2026-09-28 起;READ_ONLY 只够扫描)
     con.execute("SET memory_limit='4GB'")
+    con.execute("SET temp_directory='" + (STATE / "tmp").as_posix() + "'")
     fails, warns = [], []
 
     # 1) 日收益异常(逐标的 LAG;前 5 个 bar 豁免新股无涨跌幅期)

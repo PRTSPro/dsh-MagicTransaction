@@ -14,7 +14,8 @@ r"""磁盘水位：工作区 / 回测中间件 / 缓存 / 盘可用空间的**�
 
 | 指标 | 采集方式 | WARN | FAIL |
 |:--|:--|--:|--:|
-| `工作区\回测\runs` 目录数 | `os.scandir` **一层** | > 300 | > 600 |
+| **已完成 run 数**（`run.marker.json` 判 success；**2026-12-01 起判它**） | `runs_lifecycle`（与 prune 同一口径） | > 300 | > 600 |
+| `工作区\回测\runs` **总目录数**（2026-12-01 降为信息行） | `os.scandir` **一层** | 不判红（**信息行**） | — |
 | **`工作区\回测\runs` 可回收量**（2026-11-04） | `runs_lifecycle.plan()` **只读**（不删） | 不判红（**信息行**） | — |
 | **已完成** run（有 `metrics.json`）的 `inputs\` **最大**体积 | 枚举全部 run，逐个 `st_size` | 任一个 > 20 MB | 任一个 > 40 MB |
 | **未完成** run（无 `metrics.json`）带 `inputs\` 的**个数 / 总量** | 同上（体积量到 `MEASURE_CAP`=50 个） | > 20 个 / > 2 GB | > 50 个 / > 5 GB |
@@ -27,6 +28,14 @@ r"""磁盘水位：工作区 / 回测中间件 / 缓存 / 盘可用空间的**�
 | **归档区总量**（2026-11-05 新增；根 = `路径.py::ARCHIVE_ROOT`） | 递归 `st_size`（跳过 junction，条目闸 `TREE_CAP`） | > 600 GB | > 1200 GB |
 | E 盘可用 | `shutil.disk_usage` | < 80 GB | < 50 GB |
 | `工作区` 根下**游离** `回测runs` 之类误落点名 | 一层 + junction 判定 | 存在即 WARN | — |
+
+## 2026-12-01（DEF-20261103-01 ③ / 老板批 A：runs 规模改判**已完成 run 数**）
+
+实测（12-01 归档 262 个之后）：`runs` **978** 个目录，其中 `protected_no_artifact` **230** +
+`protected_no_report` **110** 是**按设计保留**的（失败 run 的 `inputs\` 是唯一副本）⇒
+**数总目录永远 > 600**（恒红 ⇒ 判据腐烂、训练人忽略告警）。改为判 `runs_lifecycle` 的
+`n_success`（**582**），阈值 `300/600` **一个都没动**；总目录数降为**信息行**。
+能红：把判据改回"数总目录" ⇒ 自检 ②c（总目录 1200 / 已完成 299 ⇒ PASS）立刻红。
 
 ## 2026-11-04（一次性补齐 5 张缺陷单的盲区，DEF-20261104-04 / -03 / 12 / 14 / DEF-20261103-01）
 
@@ -134,7 +143,7 @@ ROOT = Path(r"E:\A-data")
 COMMAND = "磁盘水位"
 
 # ── 阈值（**唯一来源**；`--self-test` 里写死期望值 ⇒ 谁想调大必须同时改自检并留 diff）──
-RUNS_WARN, RUNS_FAIL = 300, 600                      # `工作区\回测\runs` 目录数
+RUNS_WARN, RUNS_FAIL = 300, 600                      # **已完成** run 数（2026-12-01 改口径；总目录仅信息行）
 #: 体积递归的**上限**（不是抽样窗）：枚举是**全量**（`scan_inputs` 看每一个 run 有没有 inputs\），
 #: 只有"量体积"这一步限量。为什么还要限：真出现几百个囤数据的 run 时递归会到秒级，而门禁每轮都跑。
 MEASURE_CAP = 50
@@ -673,6 +682,27 @@ def collect(root: Path) -> dict:
     }
 
 
+def judge_runs_scale(dirs: int, completed: int) -> tuple[str, str]:
+    """**runs 规模判据**（2026-12-01 改口径，DEF-20261103-01 ③ / 老板批 A）→ `(verdict, row_note)`。
+
+    🔴 判的是**已完成 run 数**（`runs_lifecycle` 的 marker 口径：`reclaim.n_success`），
+    **不是**总目录数。为什么（实测，2026-12-01）：
+      · 总目录里有一部分是**按设计保留**的（失败 run 的 `inputs\\` 是唯一副本 ⇒ `protected_no_artifact`；
+        无正式产物的 run ⇒ `protected_no_report`）。972 个里这类占 340+ ⇒ **数总目录必然恒红**
+        （长期恒红 = 判据腐烂，训练人忽略告警）；
+      · 已完成 run 才是"该归档没归档"的信号：它 > 600 说明 `runs prune` 没跟上。
+    ⚠️ 阈值**一个都没动**（仍是 `RUNS_WARN=300 / RUNS_FAIL=600`），只把被数的对象换掉；
+    `dirs` 降为**信息行**继续展示（不判红）。
+    """
+    n = int(completed or 0)
+    if n > RUNS_FAIL:
+        return "FAIL", (f"已完成 run **{n}** 个 > {RUNS_FAIL} ⇒ 回测中间件失控"
+                        f"（总目录 {dirs}，其中失败/无报告 run 按设计保留，不计入）")
+    if n > RUNS_WARN:
+        return "WARN", (f"已完成 run **{n}** 个 > {RUNS_WARN}（硬线 {RUNS_FAIL}；总目录 {dirs}）⇒ 该 prune 了")
+    return "PASS", f"已完成 run {n} 个（总目录 {dirs}）"
+
+
 def judge(facts: dict) -> dict:
     """判读（**纯函数**，自检直接喂合成事实）。返回 {verdict, fails, warns, skips, rows}。"""
     fails: list[str] = []
@@ -680,25 +710,36 @@ def judge(facts: dict) -> dict:
     skips: list[str] = []
     rows: list[tuple[str, str, str, str]] = []          # (指标, 读数, 阈值, PASS/WARN/FAIL/SKIP)
 
-    # ① runs 目录数
+    # ① runs 规模 —— **判「已完成 run 数」**（2026-12-01 改口径，DEF-20261103-01 ③ / 老板批 A）。
+    #    总目录数降为**信息行**：失败/无报告 run 是**按设计保留**的（inputs 是唯一副本），
+    #    数它必然恒红 ⇒ 判据腐烂。判据本体见 `judge_runs_scale()`（纯函数，自检直接喂合成值）。
     r = facts.get("runs") or {}
+    _rc0 = facts.get("reclaim") or {}
     if r.get("error"):
         fails.append(f"`{RUNS_DIR}` 数不出来：{r['error']}（读不到 ≠ 没膨胀）")
-        rows.append(("runs 目录数", "读取失败", f"> {RUNS_WARN} / > {RUNS_FAIL}", "FAIL"))
+        rows.append(("runs 总目录数", "读取失败", "不判红（信息行）", "FAIL"))
     else:
         n = int(r.get("dirs") or 0)
-        v = "FAIL" if n > RUNS_FAIL else ("WARN" if n > RUNS_WARN else "PASS")
-        rows.append(("runs 目录数", str(n) if r.get("exists") else "目录不存在",
-                     f"> {RUNS_WARN} / > {RUNS_FAIL}", "SKIP" if not r.get("exists") else v))
-        if v == "FAIL":
-            fails.append(f"`{RUNS_DIR}` 有 {n} 个目录 > {RUNS_FAIL} ⇒ 回测中间件失控"
-                         f"（**能收多少见下一行「runs 可回收量」**；入口："
-                         f"`{PRUNE_FULL}` / `工作区归档.py --plan`）")
-        elif v == "WARN":
-            warns.append(f"`{RUNS_DIR}` 有 {n} 个目录 > {RUNS_WARN}（硬线 {RUNS_FAIL}）⇒ 该 prune 了"
-                         f"（入口：`{PRUNE_FULL}`）")
+        rows.append(("runs 总目录数",
+                     str(n) if r.get("exists") else "目录不存在",
+                     "不判红（**信息行**；判据 = 下一行「已完成 run 数」）",
+                     "SKIP" if not r.get("exists") else "PASS"))
         if not r.get("exists"):
             skips.append(f"`{RUNS_DIR}` 不存在（没跑过回测？）—— 本项没验")
+    _done = _rc0.get("n_success")
+    if isinstance(_done, int):
+        v, _why = judge_runs_scale(int(r.get("dirs") or 0), _done)
+        rows.append(("已完成 run 数", f"{_done}（总目录 {r.get('dirs')}）",
+                     f"> {RUNS_WARN} / > {RUNS_FAIL}", v))
+        if v == "FAIL":
+            fails.append(_why + f"（**能收多少见下一行「runs 可回收量」**；入口："
+                                f"`{PRUNE_FULL}` / `工作区归档.py --plan`）")
+        elif v == "WARN":
+            warns.append(_why + f"（入口：`{PRUNE_FULL}`）")
+    elif r.get("exists"):
+        rows.append(("已完成 run 数", "读不出来", f"> {RUNS_WARN} / > {RUNS_FAIL}", "SKIP"))
+        skips.append("runs 已完成数没验成（`runs_lifecycle` 不可用）—— 不许当 0 报绿；"
+                     f"按 `{PRUNE_FULL}` 手查")
 
     # ①b **可回收量**（2026-11-04，DEF-20261104-03 ③ / DEF-20261103-01 ③）：
     #     为什么必须与目录数**同屏**：实测默认策略恒 0 候选（1000 个 run 全部 < 7 天 +
@@ -721,11 +762,12 @@ def judge(facts: dict) -> dict:
                      f" · 探针：{_lad_s}"
                      f" · 三桶：完成 {rc.get('n_success', 0)} / 无报告 {rc.get('n_no_report', 0)}"
                      f" / 无 marker {rc.get('n_unknown', 0)}",
-                     "不判红（**信息行**：红由目录数判）", "PASS"))
+                     "不判红（**信息行**：红由「已完成 run 数」判）", "PASS"))
         _why = rc.get("advice") or ""
-        if not _d.get("candidates") and rc.get("dirs", 0) > RUNS_WARN:
-            warns.append(f"`{RUNS_DIR}` {rc.get('dirs')} 个目录**数多但默认策略可回收 0 个** ⇒ "
-                         f"{_why}。⚠️ 处置要老板拍板（删数据），判据侧只给读数与命令")
+        if not _d.get("candidates") and int(rc.get("n_success") or 0) > RUNS_FAIL:
+            warns.append(f"已完成 run 数多（{rc.get('n_success')} 个；总目录 {rc.get('dirs')}）"
+                         f"但默认策略可回收 0 个 ⇒ {_why}。"
+                         f"⚠️ 处置要老板拍板（删数据），判据侧只给读数与命令")
 
     # ② run 的 inputs 体积 —— **两个桶**（DEF-20261027-02；阈值一个都没动）
     #    已完成（有 metrics.json）：成功路径该 prune ⇒ 用**最大**判，> 40 MB 即 FAIL（比旧"均值"更严）；
@@ -966,7 +1008,8 @@ def _self_test() -> int:
             "inputs": _inp(),
             # 2026-11-04 新增三块面的**健康态**夹具（不加进 base ⇒ 老用例会被新行拖成 SKIP/WARN，
             # 那不是判据变严，是夹具缺字段 —— 自检必须只测一条口径）
-            "reclaim": {"ok": True, "error": None, "dirs": 10,
+            "reclaim": {"ok": True, "error": None, "dirs": 10, "n_success": 10,
+                        "n_no_report": 0, "n_unknown": 0,
                         "default": {"candidates": 0, "mb": 0.0, "gb": 0.0,
                                     "keep_last": 20, "older_than_days": 7.0,
                                     "protect_hours": 24.0,
@@ -987,10 +1030,23 @@ def _self_test() -> int:
 
     chk("① 全部正常 ⇒ PASS", judge(base)["verdict"] == "PASS", judge(base)["verdict"])
 
-    # ① runs 目录数：299 / 301 / 601（阈值 300 / 600）
+    # ① runs 规模（**2026-12-01 改口径**，DEF-20261103-01 ③ / 老板批 A）：判**已完成 run 数**，
+    #    阈值 300/600 一个都没动。能红：把判据改回"数总目录" ⇒ 下面 ②b（总目录 1200 但完成 582）
+    #    会从 PASS 变 FAIL。
     for n, want in ((RUNS_WARN - 1, "PASS"), (RUNS_WARN + 1, "WARN"), (RUNS_FAIL + 1, "FAIL")):
-        j = judge({**base, "runs": {**base["runs"], "dirs": n}})
-        chk(f"② runs 目录数 {n} ⇒ {want}", j["verdict"] == want, j["verdict"])
+        j = judge({**base, "runs": {**base["runs"], "dirs": 978},
+                   "reclaim": {**base["reclaim"], "dirs": 978, "n_success": n}})
+        chk(f"② 已完成 run {n} 个 ⇒ {want}", j["verdict"] == want, j["verdict"])
+    j = judge({**base, "runs": {**base["runs"], "dirs": 1200},
+               "reclaim": {**base["reclaim"], "dirs": 1200, "n_success": 582}})
+    chk("②b 总目录 1200 但已完成 582 ⇒ **不判红**（WARN 带 300~600；阈值没动 ⇒ 域 rc=0）",
+        j["verdict"] == "WARN" and not j["fails"],
+        (j["verdict"], [r for r in j["rows"] if "已完成 run 数" in r[0]]))
+    j = judge({**base, "runs": {**base["runs"], "dirs": 1200},
+               "reclaim": {**base["reclaim"], "dirs": 1200, "n_success": RUNS_WARN - 1}})
+    chk("②c 总目录 1200 但已完成 299 ⇒ PASS（口径=已完成 run，**不是放宽阈值**）",
+        j["verdict"] == "PASS",
+        (j["verdict"], [r for r in j["rows"] if "已完成 run 数" in r[0]]))
 
     # ② **已完成** run（有 metrics.json）的**最大** inputs：19.9 / 20.1 / 45（阈值 20 / 40）
     #    🔴 DEF-20261027-02 验收判据 ①：已完成 run 带 45 MB inputs ⇒ **FAIL**。
@@ -1058,10 +1114,11 @@ def _self_test() -> int:
     chk("⑯d `_state\\tmp` 不存在 ⇒ SKIP 不判红（不假装验过）",
         j["verdict"] == "SKIP" and not j["fails"], j["verdict"])
 
-    # ⑰ 🔴 **DEF-20261104-03 ⑥③ 的负例**：`目录数 601 但可回收 0` ⇒ 判据必须**说清"数多但无可回收"**，
+    # ⑰ 🔴 **DEF-20261104-03 ⑥③ 的负例**：`已完成 601 但默认可回收 0` ⇒ 判据必须**说清"数多但无可回收"**，
     #    而不是只丢一句 FAIL。能红：把 ①b 那段"可回收量/全保护原因"删掉 ⇒ 本用例立刻红。
     j = judge({**base, "runs": {**base["runs"], "dirs": RUNS_FAIL + 1},
-               "reclaim": {"ok": True, "dirs": RUNS_FAIL + 1,
+               "reclaim": {"ok": True, "dirs": RUNS_FAIL + 1, "n_success": RUNS_FAIL + 1,
+                           "n_no_report": 0, "n_unknown": 0,
                            "default": {"candidates": 0, "mb": 0.0, "gb": 0.0,
                                        "keep_last": 20, "older_than_days": 7.0,
                                        "protect_hours": 24.0,
@@ -1168,9 +1225,11 @@ def _self_test() -> int:
             made.append(d)
             for k in range(cnt):
                 (d / f"run_{k:04d}").mkdir(exist_ok=True)
-            j = judge({**base, "runs": count_subdirs(d), "inputs": _inp()})
-            chk(f"⑮ 真目录树 {cnt} 个目录 ⇒ {want}",
-                j["rows"][0][3] == want, f"实测行={j['rows'][0]}")
+            j = judge({**base, "runs": count_subdirs(d), "inputs": _inp(),
+                       "reclaim": {**base["reclaim"], "dirs": cnt, "n_success": cnt}})
+            chk(f"⑮ 真目录树 {cnt} 个目录 / 已完成 {cnt} ⇒ {want}（信息行显示总目录数）",
+                j["verdict"] == want and j["rows"][0][1] == str(cnt),
+                f"verdict={j['verdict']} 行={j['rows'][0]}")
         blob = b"x" * 1024
         for idx, (label, with_done, nfiles, want) in enumerate((
                 ("已完成 run 真造 45 MB inputs", True, 45 * 1000, "FAIL"),

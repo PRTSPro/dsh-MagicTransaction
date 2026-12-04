@@ -231,6 +231,7 @@ def check_ic(window: dict) -> tuple[bool, dict]:
 
     con = duckdb.connect()
     con.execute("SET threads=4; SET memory_limit='4GB'")
+    con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
     p = con.execute(f"SELECT ts_code, CAST(date AS DATE) AS dt, * EXCLUDE(ts_code, date) "
                     f"FROM read_csv_auto('{panel_csv}', header=true)").fetchdf()
     m = con.execute(f"SELECT ts_code, CAST(date AS DATE) AS dt, value AS rust_v "

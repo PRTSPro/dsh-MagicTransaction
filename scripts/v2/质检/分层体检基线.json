@@ -137,6 +137,8 @@
   "scripts/v2/质检/原始层开关一致性.py": "测试与质检",
   "scripts/v2/质检/原始层接入.py": "测试与质检",
   "scripts/v2/质检/原始层质检.py": "测试与质检",
+  "scripts/v2/质检/夜间轮心跳.py": "测试与质检（夜间轮心跳台账，DEF-20261113-01）",
+  "scripts/v2/质检/定时卡执行台账.py": "测试与质检（定时卡投递级执行台账，DEF-20261120-07）",
   "scripts/v2/质检/反模式扫描.py": "测试与质检",
   "scripts/v2/质检/发现回归.py": "测试与质检",
   "scripts/v2/质检/台账体检.py": "测试与质检",
@@ -207,7 +209,9 @@
   "scripts/v2/路径.py": "根",
   "scripts/v2/进程树.py": "根",
   "scripts/v2/远端实盘.py": "根",
-  "scripts/v2/远端部署.py": "根"
+  "scripts/v2/远端部署.py": "根",
+  "scripts/v2/质检/加密结算次数对拍.py": "测试与质检（DEF-20261128-02 ④：单标的单日 funding 结算次数 vs 源 API，缺一次即红）",
+  "scripts/v2/质检/runs归档计划.py": "测试与质检（DEF-20261103-01 ③ 防复发：夜间只读跑 runs prune --plan 并记数，计划缺失/坏输出判红）"
  },
  "B_fin_names": {
   "scripts/v2/落地/财务数据落地.py": 9,

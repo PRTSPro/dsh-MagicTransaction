@@ -40,6 +40,8 @@ r"""业务层「可从原始层+事实层重建」——**可复现的验证载�
              `fut_import_log`（账本）**显式豁免**。事实层同样**当前为空** ⇒ 报 SKIP。
 
   **未实现（传了就 rc=2 fail-closed，不静默当通过）** —— 2026-10-18 逐域查清的**卡点**：
+  ⚠️ 例外：**已登记为「不适用（无业务层）」的域**（`etf` / `news`）传 `--domain` ⇒ **rc=0 +
+  明确结论**（`not_applicable`），不是 bad_args（DEF-20261110-97）；未知域名仍 rc=2。
 
   | 域 | 卡在哪 |
   |:--|:--|
@@ -1101,6 +1103,22 @@ def main(argv: list) -> int:
     for n, verdict, why in skipped:
         print(f"[not-implemented] 域 {n}：{verdict} —— {why}", file=sys.stderr)
     if not todo:
+        # 已登记的「不适用（无业务层）」= **明确结论**，不是 bad_args（DEF-20261110-97）：
+        #   `--domain etf` 必须给出机器可读结论并 rc=0；**未知域名仍 rc=2**（fail-closed 不放宽）。
+        if names and all(n in DOMAIN_NOT_APPLICABLE for n in names):
+            if a.json:
+                from _cli import emit_envelope      # 共享层正本（门禁「跨域写登记」D3）
+                emit_envelope(CMD, True, {
+                    "not_applicable": [
+                        {"domain": n, "verdict": "不适用（无业务层）",
+                         "why": DOMAIN_NOT_APPLICABLE[n]} for n in names],
+                })
+            else:
+                for n in names:
+                    print(f"[not-applicable] 域 {n}：不适用（无业务层） —— "
+                          f"{DOMAIN_NOT_APPLICABLE[n]}")
+                print("⇒ 明确不做（已登记），不是 bad_args；口径见 .agents/docs/投资系统总纲.md")
+            return 0
         print(f"[bad_args] 本次请求的域都没有可执行载体（{', '.join(n for n, *_ in skipped)}）；"
               f"已实现：{sorted(DOMAINS)}。逐域结论：`--list-domains`", file=sys.stderr)
         return 2

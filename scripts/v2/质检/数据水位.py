@@ -239,6 +239,7 @@ class _Conns:
         try:
             self.con.execute("SET enable_progress_bar=false")
             self.con.execute("SET memory_limit='2GB'")
+            self.con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
             self.con.execute("SET threads=2")
         except Exception:  # noqa: BLE001
             pass

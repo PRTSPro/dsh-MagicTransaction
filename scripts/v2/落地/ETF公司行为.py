@@ -65,6 +65,7 @@ ORDER BY ts_code, trade_date
 def build() -> "duckdb.DuckDBPyRelation":
     con = duckdb.connect()
     con.execute("SET memory_limit='4GB'; SET threads=4")
+    con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
     df = con.execute(SQL.format(glob=str(ETF_DAY / "*.parquet").replace("\\", "/"), tol=TOL)).fetchdf()
     con.close()
     import pandas as pd

@@ -1017,7 +1017,28 @@ def main():
     ap.add_argument("--限", type=int, default=0, help="只处理前 N 只（测试用，0=全部）")
     ap.add_argument("--样本数", type=int, default=120)
     ap.add_argument("--每标的", type=int, default=6)
+    ap.add_argument("--json", action="store_true",
+                    help="机器接口：stdout 只输出 JSON envelope（schema=1），运行日志放进 data.log_tail")
     args = ap.parse_args()
+    if args.json:
+        # 机器接口（DEF-20261110-11）：stdout 只能有 envelope —— 人读日志本就全部走 print，
+        # 这里把它们重定向进缓冲区，最后以 data.log_tail 随 envelope 返回（失败时也能看到卡在哪句）。
+        import contextlib, io
+        from _cli import emit_envelope
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = _dispatch(args)
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        mode = ("self-test" if args.self_test else "校准" if args.校准
+                else "落地事件" if args.落地事件 else "extend")
+        emit_envelope("复权因子xdxr", rc == 0,
+                      data={"mode": mode, "rc": rc, "n_log_lines": len(lines),
+                            "log_tail": lines[-20:]})
+        return rc
+    return _dispatch(args)
+
+
+def _dispatch(args):
     if args.self_test:
         return _self_test()
     if args.校准:

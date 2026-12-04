@@ -400,9 +400,10 @@ def dry_run(con_ann, ws: str, we: str, anchor: str, as_json: bool,
         con_fin.close()
 
     if as_json:
-        env = {"schema": 1, "ok": True, "command": "公告事件派生 --dry-run",
-               "data": dict(plan, dry_run=True)}
-        print(json.dumps(env, ensure_ascii=False, default=str), flush=True)
+        # 2026-12-01（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`（成功态**逐字节等价**）。
+        from _cli import emit_envelope                              # noqa: PLC0415
+        emit_envelope("公告事件派生 --dry-run", True,
+                      data=dict(plan, dry_run=True), ensure_ascii=False)
         return 0
     print("== 公告事件派生 --dry-run（只出计划：不写库 / 不写状态 / 不落文件）==")
     print("  目标库：fin（本次只读挂载；真跑是 ro=False 写挂载 + USE fin2）")
@@ -427,10 +428,13 @@ def main() -> int:
     as_json = "--json" in argv
 
     def emit(ok, data=None, code="", msg=""):
-        if as_json:
-            env = {"schema": 1, "ok": ok, "command": "公告事件派生"}
-            env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
-            print(json.dumps(env, ensure_ascii=False, default=str), flush=True)
+        # 2026-12-01（DEF-20261110-37）：改走共享层正本 `_cli.emit_envelope` ——
+        # 「JSON envelope」只许一份实现；失败路径按契约 §1.A 补 `error{code,message}` + 扁平 `code`/`msg`，
+        # 并**保留 data**（旧私有副本在失败时把 data 丢掉）。`ensure_ascii=False` 与旧形态一致。
+        if not as_json:
+            return
+        from _cli import emit_envelope                              # noqa: PLC0415
+        emit_envelope("公告事件派生", ok, data=data, code=code, msg=msg, ensure_ascii=False)
 
     def val(flag, default=None):
         return argv[argv.index(flag) + 1] if flag in argv else default
@@ -502,6 +506,7 @@ def main() -> int:
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
+    con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
     lake_attach(con, "fin", alias="fin2", ro=False)      # 写方：自动 USE fin2
     for t, ddl in TABLE_DDL.items():
         con.execute(f"CREATE TABLE IF NOT EXISTS {t} {ddl}")

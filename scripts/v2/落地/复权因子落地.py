@@ -126,9 +126,10 @@ def emit_json(as_json, ok, data=None, code="", msg=""):
     """机器接口:--json 时末尾输出 envelope schema=1(参数名零改动,只加不改)"""
     if not as_json:
         return
-    env = {"schema": 1, "ok": ok, "command": "复权因子落地"}
-    env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
-    print(json.dumps(env, default=str), flush=True)
+    # 2026-12-01（DEF-20261110-37）：改走共享层正本 `_cli.emit_envelope` ——
+    # 成功态**逐字节一致**；失败态按契约 §1.A 补 `error{code,message}` + 扁平 `code`/`msg`。
+    from _cli import emit_envelope                              # noqa: PLC0415
+    emit_envelope("复权因子落地", ok, data=data, code=code, msg=msg, ensure_ascii=True)
 
 
 def get_pro():
@@ -203,7 +204,9 @@ def main(limit=0, patch=False, by_date="", as_json=False):
     #    ⇒ 默认拒绝执行（rc=2）；确要按旧口径跑加 `--force-legacy`。
     if "--force-legacy" not in sys.argv:
         log("bad_args: 本脚本已退役（2026-10-19）—— tushare 死通道 + 与 复权因子xdxr.py 写同一目录"
-            "（会混源）。复权因子请用 落地\\复权因子xdxr.py；确要按旧口径跑，加 --force-legacy")
+            "（会混源）。替代入口：落地\\复权因子xdxr.py；"
+            "风险警告：旧口径与 xdxr 因子混源进同一年 parquet，判据只看事件、看不见混源；"
+            "确要按旧口径跑，加 --force-legacy")
         return 2
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     if by_date:

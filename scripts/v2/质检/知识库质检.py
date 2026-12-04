@@ -919,12 +919,14 @@ def emit(as_json: bool, rep: Report, t0: float, root: Path) -> int:
         out("判读：vault 可读 · 三分计数一致（纳入/排除/解析失败 0） · 无来源卡片 0 · "
             "decide 签字状态已统计 · CLI 与磁盘逐项一致 · id 唯一")
     if as_json:
-        print(json.dumps({"schema": 1, "ok": rc == 0, "command": CMD,
-                          "data": {"verdict": rep.verdict, "checks": rep.checks,
-                                   "failed": rep.failed, "warned": rep.warned,
-                                   "vault": str(root), "notes": notes},
-                          "elapsed_s": round(time.time() - t0, 1)}, ensure_ascii=False, default=str),
-              flush=True)
+        # 2026-12-01（DEF-20261110-37）：envelope 走共享层正本；`extra=` 保 `elapsed_s` 的
+        # 顶层位置 ⇒ 改动前后 stdout 逐字节一致（有对拍）。
+        from _cli import emit_envelope                                # noqa: PLC0415
+        emit_envelope(CMD, rc == 0,
+                      data={"verdict": rep.verdict, "checks": rep.checks,
+                            "failed": rep.failed, "warned": rep.warned,
+                            "vault": str(root), "notes": notes},
+                      extra={"elapsed_s": round(time.time() - t0, 1)})
     return rc
 
 

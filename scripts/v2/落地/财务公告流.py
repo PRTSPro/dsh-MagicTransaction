@@ -296,11 +296,13 @@ def main() -> int:
     as_json = "--json" in sys.argv
 
     def emit(ok, data=None, code="", msg=""):
+        # 2026-12-01（DEF-20261110-37）：改走共享层正本 `_cli.emit_envelope` ——
+        # 「JSON envelope」只许一份实现；失败路径按契约 §1.A 补 `error{code,message}` + 扁平 `code`/`msg`，
+        # 并**保留 data**。`ensure_ascii=True` 与旧形态一致（本脚本历史输出是 `\uXXXX` 转义）。
         if not as_json:
             return
-        env = {"schema": 1, "ok": ok, "command": "财务公告流"}
-        env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
-        print(json.dumps(env, default=str), flush=True)
+        from _cli import emit_envelope                              # noqa: PLC0415
+        emit_envelope("财务公告流", ok, data=data, code=code, msg=msg, ensure_ascii=True)
 
     # 🔴 2026-10-05 退役守卫：公告事件的事实源已唯一化到 `ducklake_ann.ann_master`
     # （公告日更.py 拉全量），fin 三表改由 `公告事件派生.py` 从 ann_master 投影。
@@ -308,9 +310,10 @@ def main() -> int:
     # 且覆盖不如图层（实测 2026 前三季度预告：东财口径 50 家，本脚本只命中 4 家）。
     # 故默认拒绝执行（rc=2），仅作口径回溯留档。
     if "--force-legacy" not in sys.argv:
-        msg = ("bad_args: 本脚本已退役（2026-10-05）——公告事件请用 "
+        msg = ("bad_args: 本脚本已退役（2026-10-05）——替代入口："
                "落地\\公告日更.py（全量 → ducklake_ann）+ 落地\\公告事件派生.py（→ ducklake_fin 三表）；"
-               "确要按旧关键词口径覆盖 fin 三表，加 --force-legacy（会抹掉派生结果）")
+               "风险警告：旧关键词口径会覆盖派生结果（实测预告 50 家只命中 4 家）；"
+               "确要按旧口径覆盖 fin 三表，加 --force-legacy（会抹掉派生结果）")
         log(msg)
         emit(False, code="deprecated", msg=msg)
         return 2

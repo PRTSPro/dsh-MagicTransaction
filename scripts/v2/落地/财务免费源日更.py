@@ -828,9 +828,11 @@ def dry_run(argv) -> int:
             n_write += len(plan["periods"][k])
 
     if as_json:
-        env = {"schema": 1, "ok": True, "command": "财务免费源日更 --dry-run",
-               "data": dict(plan, dry_run=True, periods_to_write=n_write)}
-        print(json.dumps(env, ensure_ascii=False, default=str), flush=True)
+        # 2026-12-01（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`（成功态**逐字节等价**）。
+        from _cli import emit_envelope                              # noqa: PLC0415
+        emit_envelope("财务免费源日更 --dry-run", True,
+                      data=dict(plan, dry_run=True, periods_to_write=n_write),
+                      ensure_ascii=False)
         return 0
 
     print("== 财务免费源日更 --dry-run（只出计划：不下载 / 不写库 / 不写原始层 / 不落文件）==")
@@ -920,9 +922,11 @@ def main() -> int:
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
-    # 🔴 `--out <dir>`（2026-10-18 加）：把财务九表（`tsh_*`）物化到**别处**的 DuckLake 目录，
-    #   供 J3「业务层可从原始层+事实层重建」的逐值对拍用（不覆盖生产库）。
-    #   这是 `fin` 域重建的**第一步** —— 第二步 `财务时点事件落地.py --out` 从这些 `tsh_*` 派生事件表。
+    # 🔴 `--out <dir>`（2026-10-18 加）：把本步的产物 **`src_gpcw`（+ `fin_import_log` / `v_gpcw_core`）**
+    #   物化到**别处**的 DuckLake 目录，供 J3「业务层可从原始层+事实层重建」的逐值对拍用（不覆盖生产库）。
+    #   这是 `fin` 域重建的**第一步**；第二步 `财务时点事件落地.py --out` 物化两张事件表
+    #   （`fin_ttm_ev` / `fin_share_ev`）—— 注意它读的 `tsh_*` 九表是 **tushare 死通道遗留、
+    #   不可重建**（`财务库DDL.py::LEGACY_TSH`），不由本步 `--out` 产物生成。
     #   不传 ⇒ 与改前逐字节相同（照旧写 `ducklake_fin`）。
     _out = None
     if "--out" in sys.argv:
@@ -941,11 +945,16 @@ def main() -> int:
         lake_attach(con, "fin", alias="fin2", ro=False)  # 写方：自动 USE fin2
 
     def emit(ok, data=None, code="", msg=""):
+        # 2026-12-01（DEF-20261110-37）：改走共享层正本 `_cli.emit_envelope` ——
+        # 「JSON envelope」只许一份实现；失败路径按契约 §1.A 补 `error{code,message}` + 扁平 `code`/`msg`。
+        # ⚠️ 口径变化（已记单）：本脚本两处调用会在 ok=False 时**带 data**（`--重建视图` 的 rc 汇总、
+        # 逐期失败汇总）——旧私有副本把该 dict 塞进 `error` 键，现在按共享实现归位到 `data`
+        # （`error` 只装 code/message）。消费方若按 `error` 读读数需改读 `data`。
+        # `ensure_ascii=True` 与旧形态一致。
         if "--json" not in sys.argv:
             return
-        env = {"schema": 1, "ok": ok, "command": "财务免费源日更"}
-        env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
-        print(json.dumps(env, default=str), flush=True)
+        from _cli import emit_envelope                              # noqa: PLC0415
+        emit_envelope("财务免费源日更", ok, data=data, code=code, msg=msg, ensure_ascii=True)
 
     if "--重建视图" in sys.argv:
         rebuild_core_view(con)                 # fin 库内的 v_gpcw_core

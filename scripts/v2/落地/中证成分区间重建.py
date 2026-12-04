@@ -752,6 +752,7 @@ def main():
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
+    con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
     if args.db:                       # 重建验证：写到调用方指定的（临时）lake
         _p = Path(args.db)
         (_p / "data").mkdir(parents=True, exist_ok=True)

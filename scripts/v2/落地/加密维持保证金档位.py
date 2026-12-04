@@ -105,6 +105,12 @@ CMD = "加密维持保证金档位"
 REPO = Path(__file__).resolve().parents[3]                              # E:\A-data
 OUT_DEFAULT = REPO / "报告" / "元数据" / "crypto" / "mmr_tiers.json"
 CACHE_DEFAULT = REPO / "_state" / "mmr_tiers"
+#: Binance 前端 bapi 的逐档杠杆/维持保证金缓存（2026-11-30，DEF-20261130-0x）：
+#: 结构 = `{"data": {"brackets": [{"symbol":…, "riskBrackets":[{bracketNotionalCap,
+#: bracketMaintenanceMarginRate, cumFastMaintenanceAmount, …}]}]}}`。
+#: 这是**非官方 API 契约**（页面前端接口，字段可能变），已在
+#: `.agents/docs/加密域数据源与完整性.md` §28.1 登记；缺失/解析失败 ⇒ 回退 OKX/Bybit。
+BAPI_BRACKETS_DEFAULT = REPO / "_state" / "leverage_rules" / "brackets.json"
 #: TTL 内二次跑的耗时上限（秒）。超了就判红：命中缓存还慢说明 TTL 没生效，
 #: 而"每天重新拉 200 只 × ~1.5s"会把这步按死在步超时里（2026-11-19 b0d 实测 300.3s）。
 CACHE_HIT_BUDGET_S = 30.0
@@ -143,6 +149,7 @@ _KNOWN_FLAGS = (
     "--refresh", "--offline", "--allow-partial", "--recompute-existing",
     "--symbols", "--symbols-file", "--out", "--cache-dir",
     "--max-age-days", "--budget", "--min-coverage", "--families", "--tier-sources",
+    "--bapi-brackets",
 )
 
 
@@ -381,9 +388,66 @@ def target_symbols(con, extra: list[str]) -> list[str]:
 
 
 def fetch_all(cache: Cache, syms: list[str], http, families_only: int | None,
-              tier_sources: tuple = ("okx", "bybit")) -> dict:
-    """取数并组装本轮条目。返回 dict：`{new, uncovered, fetch_failed, structural, src_meta}`。"""
+              tier_sources: tuple = ("bapi", "okx", "bybit"),
+              bapi_path: str | None = None) -> dict:
+    """取数并组装本轮条目。返回 dict：`{new, uncovered, fetch_failed, structural, src_meta}`。
+
+    `tier_sources` 顺序 = 优先级：**bapi（Binance live 逐档）→ okx → bybit**。
+    bapi 只读本地缓存（`_state/leverage_rules/brackets.json`），不联网；缺失/解析失败 ⇒ 自动降级。
+    """
     src_meta: dict = {}
+    new: dict = {}
+    uncovered: dict = {}
+    fetch_failed: list = []
+    structural: list = []
+
+    # ── 第 0 遍：Binance bapi 逐档（live 本所；2026-11-30）─────────────────
+    # 为什么放最前：OKX/Bybit 是**跨所近似**，档界/档数/费率都可能与本所不同；bapi 的
+    # `bracketMaintenanceMarginRate` 是 Binance live 读数（前端接口，非官方 API 契约）。
+    bapi_covered = 0
+    if "bapi" in tier_sources and bapi_path and Path(bapi_path).is_file():
+        p = Path(bapi_path)
+        try:
+            bj = json.loads(p.read_text(encoding="utf-8"))
+            brows = {}
+            _raw_rows = (bj.get("data") or {}).get("brackets") or []
+            for row in _raw_rows:
+                s = str(row.get("symbol") or "")
+                if SYM_RE.match(s):
+                    brows[s] = row.get("riskBrackets") or []
+            for sym in syms:
+                if sym not in brows:
+                    continue
+                tiers, why = tiers_from_bapi(brows[sym])
+                if why:
+                    structural.append(f"{sym}(bapi): {why}")
+                    continue
+                entry = {"tiers": tiers, "n_tiers": len(tiers),
+                         "first_rate": tiers[0]["maintenance_rate"],
+                         "last_real_rate": last_real_rate(tiers),
+                         "source": "binance_bapi_leverage_brackets(local_cache)"}
+                new[sym] = entry
+                bapi_covered += 1
+            src_meta["bapi"] = {
+                "path": str(p), "mtime": datetime.fromtimestamp(p.stat().st_mtime).strftime(
+                    "%Y-%m-%d %H:%M:%S"),
+                # 🔴 DEF-20261130-08 复核（2026-11-30）：这两个数**不是一回事**，别混读 ——
+                #   `n_entries` = 缓存里的**全部**条目（含 USDC/BUSD 计价与 `XXXUSDT_YYMMDD` 交割合约）；
+                #   `n_symbols` = 经 `SYM_RE`（`^[A-Z0-9]{2,}USDT$`）过滤后的 USDT 永续符号数，
+                #   也是本表实际可能覆盖的面。实测同日缓存：1094 条 / 1094 唯一 / 912 个 USDT 永续。
+                #   此前只写 `n_symbols` 且无标注 ⇒ 读者把 912 当成"缓存符号数"（本单 §1 就写错过）。
+                "n_entries": len(_raw_rows),
+                "n_symbols": len(brows),
+                "symbol_filter": SYM_RE.pattern,
+                "covered": bapi_covered,
+                "contract": "非官方 API 契约（Binance 前端 bapi 缓存）；字段变更见 "
+                            ".agents/docs/加密域数据源与完整性.md §28.1"}
+        except Exception as e:                                   # noqa: BLE001
+            structural.append(f"bapi: {type(e).__name__}: {str(e)[:160]}")
+            src_meta["bapi"] = {"path": str(p), "error": f"{type(e).__name__}: {str(e)[:160]}"}
+    else:
+        src_meta["bapi"] = {"enabled": False,
+                            "why": "不在 --tier-sources 或缓存文件不存在"}
 
     instr, st = cache.get("okx-instruments-SWAP",
                           lambda: okx_json(http, OKX_INSTR, {"instType": "SWAP"},
@@ -422,13 +486,17 @@ def fetch_all(cache: Cache, syms: list[str], http, families_only: int | None,
         f = liq_fee_of(r.get("liquidationFee"))
         if f is not None:
             fee_by_sym[str(r.get("symbol"))] = f
+    # bapi 条目在强平费取数之前就建好了 ⇒ 这里统一补（OKX/Bybit 条目各自已补，幂等）
+    for _sym, _e in new.items():
+        if "liq_fee_rate" not in _e:
+            _lf = fee_by_sym.get(_sym)
+            if _lf is not None:
+                _e["liq_fee_rate"] = _lf
 
-    new: dict = {}
-    uncovered: dict = {}
-    fetch_failed: list = []
-    structural: list = []
     fams: dict = {}
     for sym in syms:
+        if sym in new:                       # bapi 已覆盖 ⇒ 不再走 OKX 档位（避免跨所覆盖 live）
+            continue
         fam = sym_to_family(sym, fam_index)
         if fam:
             fams.setdefault(fam, []).append(sym)
@@ -471,7 +539,8 @@ def fetch_all(cache: Cache, syms: list[str], http, families_only: int | None,
         if i % 25 == 0:
             print(f"  …OKX 档位进度 {i}/{len(fam_list)}（{fam}）", flush=True)
     src_meta["okx"] = {"n_families": len(fam_list), "n_families_requested": len(fams),
-                       "covered": len(new)}
+                       "covered": sum(1 for v in new.values()
+                                      if str(v.get("source", "")).startswith("okx"))}
 
     # ── 第二遍：OKX 没有的符号 → Bybit 公开 risk-limit（免签名）兜底 ────────────
     # 为什么需要它：OKX live USDT 家族 489 个，本库 528 个符号里只对得上 260 ——
@@ -622,6 +691,50 @@ def tiers_from_bybit(rows: list, rel_tol: float = 1e-3) -> tuple[list, str, floa
     return tiers, "", max_rel
 
 
+def tiers_from_bapi(rows: list) -> tuple[list, str]:
+    """Binance bapi `riskBrackets` → 引擎档位表（**逐档 live 本所 mmr**）。返回 `(tiers, 失败原因)`。
+
+    bapi 直接给 USDT 名义额档界（无需 ctVal/价格折算），每档带
+    `bracketMaintenanceMarginRate`（live）与 `cumFastMaintenanceAmount`。
+    引擎契约（`load_maint_tiers`）：cap 严格递增、0 ≤ rate < 1、末档覆盖到 1e12。
+    ⚠️ 只吃**连续档**：首档 floor 必须是 0、后续 floor 必须等于上一档 cap（不连续 ⇒ 拒，
+    否则 0~cap1 段会被套上错误费率）。
+    """
+    out: list[dict] = []
+    prev_raw = 0.0
+    for row in sorted(rows or [], key=lambda r: int(r.get("bracketSeq") or 0)):
+        try:
+            floor = float(row.get("bracketNotionalFloor") or 0.0)
+            cap = float(row["bracketNotionalCap"])
+            rate = float(row["bracketMaintenanceMarginRate"])
+        except Exception:                                       # noqa: BLE001
+            continue
+        if not (cap > 0) or not (0.0 <= rate < 1.0):
+            continue
+        rounded = _round_cap(cap)
+        if rounded <= 0:
+            continue
+        if out and rounded <= out[-1]["notional_cap"]:
+            continue
+        if abs(floor - prev_raw) > max(1e-9, abs(prev_raw) * 1e-6):
+            return [], (f"档位不连续：第 {row.get('bracketSeq')} 档 floor={floor:g} "
+                        f"≠ 上档 cap={prev_raw:g}（引擎按连续区间积分）")
+        try:
+            cum = float(row.get("cumFastMaintenanceAmount") or 0.0)
+        except Exception:                                       # noqa: BLE001
+            cum = 0.0
+        out.append({"notional_cap": rounded, "maintenance_rate": round(rate, 8),
+                    "cumulative_maintenance_amount": round(cum, 8)})
+        prev_raw = cap
+    if not out:
+        return [], "bapi 档位行全被过滤（cap/rate 不合格）"
+    last_real = out[-1]["maintenance_rate"]
+    if out[-1]["notional_cap"] < CAP_CEILING:
+        out.append({"notional_cap": CAP_CEILING, "maintenance_rate": last_real,
+                    "cumulative_maintenance_amount": 0.0})
+    return out, ""
+
+
 def _progressive_mm(tiers: list, cap: float, rate: float) -> float:
     """累进式 MM：已接受档位逐段积分 + 本档 `(cap − 上档界) × rate`。"""
     total = 0.0
@@ -644,11 +757,15 @@ def build_payload(merged: dict, carried: list, vanished: list,
             "sources": res["src_meta"],
             "unit": "notional_cap = USDT 名义额（取数时刻价折算）；maintenance_rate/liq_fee_rate = 小数",
             "tier_semantics": "progressive（累进）—— 每档只对该档区间乘自己的率",
-            "venue_caveat": ("档位取自 OKX 公开 position-tiers（Binance /fapi/v1/leverageBracket 需签名、"
-                             "公开读不到，2026-10-16 三处候选 bapi 复查 404）；强平费取自 Binance 本所 "
-                             "/fapi/v1/exchangeInfo 的 liquidationFee ⇒ **跨所近似**，两所档界/档数不完全相同"),
+            "venue_caveat": ("档位**优先**取自 Binance 前端 bapi 逐档（live 本所；"
+                             "非官方 API 契约，缓存 `_state\\leverage_rules\\brackets.json`，"
+                             "字段变更见 加密域数据源与完整性.md §28.1）；bapi 缺失/解析失败的符号"
+                             "回退 OKX 公开 position-tiers，再回退 Bybit risk-limit ⇒ **跨所近似**，"
+                             "两所档界/档数不完全相同。强平费取自 Binance 本所 "
+                             "/fapi/v1/exchangeInfo 的 liquidationFee"),
             "liq_fee_source": "binance_fapi_exchangeInfo.liquidationFee（逐符号）",
-            "price_source": "okx_public_mark_price（instType=SWAP，一次调用拿全）",
+            "price_source": ("bapi 档界直接是 USDT 名义额（无需 mark price）；"
+                             "OKX 兜底符号用 okx_public_mark_price 折算"),
             "target_symbols_n": len(syms),
             "n_symbols": len(merged),
             "n_with_liq_fee": n_fee,
@@ -681,8 +798,10 @@ def main(argv: list) -> int:
     ap.add_argument("--budget", type=float, default=3600.0)
     ap.add_argument("--min-coverage", type=int, default=0)
     ap.add_argument("--families", type=int, default=0, help="只取前 N 个 OKX 家族（冒烟用；0=全部）")
-    ap.add_argument("--tier-sources", default="okx,bybit",
-                    help="档位来源顺序（缺省 okx,bybit：OKX 优先、Bybit 兜底；smoke 时可只留 okx）")
+    ap.add_argument("--tier-sources", default="bapi,okx,bybit",
+                    help="档位来源顺序（缺省 bapi,okx,bybit：Binance live bapi 优先、OKX/Bybit 兜底）")
+    ap.add_argument("--bapi-brackets", default=str(BAPI_BRACKETS_DEFAULT),
+                    help="Binance 前端 bapi 逐档缓存（JSON；默认 _state\\leverage_rules\\brackets.json）")
     ap.add_argument("--refresh", action="store_true")
     ap.add_argument("--offline", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -739,7 +858,8 @@ def main(argv: list) -> int:
     t0 = time.time()
     try:
         res = fetch_all(cache, syms, http, a.families or None,
-                        tuple(s.strip() for s in a.tier_sources.split(",") if s.strip()))
+                        tuple(s.strip() for s in a.tier_sources.split(",") if s.strip()),
+                        bapi_path=a.bapi_brackets)
     except Exception as e:                                   # noqa: BLE001
         # 全局源（instruments / mark-price / exchangeInfo / bybit instruments）拿不到 ⇒
         # **明确失败、不写盘**（判据④）：宁可产物旧，也不落半份或空文件。
@@ -959,6 +1079,35 @@ def self_test() -> int:
     dt, dw, _drel = tiers_from_bybit(dup)
     ck("⑨ 档界非递增 ⇒ 重复档被丢、结果仍严格递增",
        dw == "" and [x["notional_cap"] for x in dt] == [25000.0, CAP_CEILING])
+
+    # ⑩ Binance bapi（live 逐档）：档界直接是 USDT 名义额；连续性/严格递增/末档补齐
+    brows = [
+        {"bracketSeq": 1, "bracketNotionalFloor": 0, "bracketNotionalCap": 100000,
+         "bracketMaintenanceMarginRate": 0.025, "cumFastMaintenanceAmount": 0},
+        {"bracketSeq": 2, "bracketNotionalFloor": 100000, "bracketNotionalCap": 500000,
+         "bracketMaintenanceMarginRate": 0.0333, "cumFastMaintenanceAmount": 830},
+        {"bracketSeq": 3, "bracketNotionalFloor": 500000, "bracketNotionalCap": 2000000,
+         "bracketMaintenanceMarginRate": 0.05, "cumFastMaintenanceAmount": 9180},
+    ]
+    tb, whyb = tiers_from_bapi(brows)
+    ck("⑩ bapi 三档接受 + 末档补 1e12", whyb == "" and [x["notional_cap"] for x in tb]
+       == [100000.0, 500000.0, 2000000.0, CAP_CEILING])
+    ck("⑩ 逐档 live 率原样保留", [x["maintenance_rate"] for x in tb[:3]] == [0.025, 0.0333, 0.05])
+    ck("⑩ cumFastMaintenanceAmount 随档保留（第 2 档 = 830）",
+       tb[1]["cumulative_maintenance_amount"] == 830.0)
+    # 连续性：首档 floor != 0 / 后档 floor != 上档 cap ⇒ 拒（否则 0~cap 段费率错）
+    ck("⑩ 首档 floor>0 ⇒ 拒", tiers_from_bapi([dict(brows[0], bracketNotionalFloor=1)])[1] != "")
+    ck("⑩ 档间不连续 ⇒ 拒", tiers_from_bapi(
+        [brows[0], dict(brows[1], bracketNotionalFloor=99999)])[1] != "")
+    # 过滤：率越界/非递增 ⇒ 丢该档；全丢 ⇒ 明确失败
+    ck("⑩ 率越界档被丢", [x["notional_cap"] for x in tiers_from_bapi(
+        [brows[0], brows[1], dict(brows[2], bracketMaintenanceMarginRate=1.5)])[0]]
+       == [100000.0, 500000.0, CAP_CEILING])
+    ck("⑩ 全被过滤 ⇒ 拒", tiers_from_bapi(
+        [dict(brows[0], bracketMaintenanceMarginRate=2.0)])[1] != "")
+    # 名义 1,362,539 在 5x 单档 10% 表上 = 136,253.9（Javes 的 live 读数口径）
+    ck("⑩ 1,362,539 名义按 live 10% ⇒ 136,253.9（不是 26.281%）",
+       abs(_progressive_mm([], 1362539.0, 0.10) - 136253.9) < 0.01)
 
     if fails:
         print(f"❌ 自检失败 {len(fails)}/{n} 例：")

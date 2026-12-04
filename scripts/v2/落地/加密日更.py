@@ -278,9 +278,11 @@ def emit_json(ok: bool, data=None, code: str = "", msg: str = "") -> None:
     """
     if not JSON_MODE:
         return
-    env = {"schema": 1, "ok": ok, "command": CMD}
-    env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
-    print(json.dumps(env, default=str), flush=True)
+    # 2026-12-01（DEF-20261110-37）：改走共享层正本 `_cli.emit_envelope` ——
+    # 成功态**逐字节一致**（`ensure_ascii=True` = 历史形态，CJK 仍 `\uXXXX`，下游按行 grep 不受影响）；
+    # 失败态按契约 §1.A 补 `error{code,message}` + 扁平 `code`/`msg`（兼容至 2027-02-28）。
+    from _cli import emit_envelope                              # noqa: PLC0415
+    emit_envelope(CMD, ok, data=data, code=code, msg=msg, ensure_ascii=True)
 
 
 def _sum_rows(summary: dict) -> int:

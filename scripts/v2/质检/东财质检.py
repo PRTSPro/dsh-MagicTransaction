@@ -760,6 +760,7 @@ def main(as_json: bool = False) -> int:
 
     con = duckdb.connect()
     con.execute("SET memory_limit='4GB'")
+    con.execute("SET temp_directory='" + (_ROOT / "_state" / "tmp").as_posix() + "'")
     lake_attach(con, "biz", ro=True, use=True)
     items, fails, warns = [], [], []
 

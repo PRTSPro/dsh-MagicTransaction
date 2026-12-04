@@ -22,7 +22,7 @@ _KNOWN_FLAGS = ("--json", "--self-test")   # CLI 参数白名单（2026-09-30 �
 import numpy as np
 import pandas as pd
 
-from _common import LAKES, duck, lake_attach, out
+from _common import LAKES, STATE, duck, lake_attach, out
 
 # 业务层 = DuckLake(2026-09-28 切换)：DSN 由统一挂载层拼装（DEF-20261110-68），
 # 本文件不再持有任何带盘符的字面量。
@@ -226,6 +226,7 @@ def main(allow_partial=False):
     # threads=2 + 4GB ⇒ OutOfMemoryException（门禁两次复跑同报）；6GB ⇒ PASS 32.9s、峰值 4,535MB。
     # 该站点登记在 `scripts\v2\内存守卫.py::OVERSIZE_REGISTRY`（登记 ≠ 豁免：H12 仍逐条打印它）。
     con.execute("SET memory_limit='6GB'")
+    con.execute("SET temp_directory='" + (STATE / "tmp").as_posix() + "'")
     # lake 化后 day_adj 全表窗口(compare_market_day)在 threads=6 下超 6GB OOM
     # (2026-09-28 首个 lake 日更实测;探针实测 threads=2 + 关顺序保持 5.8s 通过)
     con.execute("SET threads=2")

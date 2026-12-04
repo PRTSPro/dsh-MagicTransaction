@@ -197,13 +197,17 @@ def dry_run(as_json: bool = False) -> int:
         con.close()
 
     if as_json:
-        env = {"schema": 1, "ok": not plan["missing_sql"],
-               "command": "财务指标工厂 --dry-run",
-               "data": dict(plan, dry_run=True)}
-        if plan["missing_sql"]:
-            env["error"] = {"code": "missing_sql",
-                            "message": "注册表字段缺 SQL 实现（真跑会 rc=1）: %s" % plan["missing_sql"]}
-        print(json.dumps(env, default=str, ensure_ascii=False), flush=True)
+        # 2026-12-01（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`。
+        # ⚠️ 口径变化（已记单）：`missing_sql` 子态旧形态只有 `error{code,message}`，
+        # 共享实现按契约 §1.A **额外补扁平 `code`/`msg`**（兼容到 2027-02-28）；
+        # 无缺失（正常态）时逐字节一致。
+        from _cli import emit_envelope                              # noqa: PLC0415
+        _miss = plan["missing_sql"]
+        emit_envelope("财务指标工厂 --dry-run", not _miss,
+                      data=dict(plan, dry_run=True),
+                      code="missing_sql" if _miss else "",
+                      msg=("注册表字段缺 SQL 实现（真跑会 rc=1）: %s" % _miss) if _miss else "",
+                      ensure_ascii=False)
         return 0
     cur = plan["current_ind_calc_rows"]
     print("== 财务指标工厂 --dry-run（只出计划：不写库 / 不建视图 / 不落文件）==")
@@ -256,11 +260,13 @@ def main() -> int:
     as_json = "--json" in sys.argv
 
     def emit(ok, data=None, code="", msg=""):
+        # 2026-12-01（DEF-20261110-37）：改走共享层正本 `_cli.emit_envelope` ——
+        # 「JSON envelope」只许一份实现；失败路径按契约 §1.A 补 `error{code,message}` + 扁平 `code`/`msg`，
+        # 并**保留 data**。`ensure_ascii=True` 与旧形态一致。
         if not as_json:
             return
-        env = {"schema": 1, "ok": ok, "command": "财务指标工厂"}
-        env["data" if ok else "error"] = data if ok else {"code": code, "message": msg}
-        print(json.dumps(env, default=str), flush=True)
+        from _cli import emit_envelope                              # noqa: PLC0415
+        emit_envelope("财务指标工厂", ok, data=data, code=code, msg=msg, ensure_ascii=True)
 
     # 🔴 `--dry-run` 短路（2026-10-21 批 C）：**必须在建连写挂载/建视图之前**，
     #    否则"试跑"就已经把视图写进 catalog 了（视图 = 写，不是只读）。

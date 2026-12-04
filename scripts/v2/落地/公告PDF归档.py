@@ -462,9 +462,11 @@ def main() -> int:
     def emit(ok_, data=None, code="", msg=""):
         if not as_json:
             return
-        env = {"schema": 1, "ok": ok_, "command": "公告PDF归档"}
-        env["data" if ok_ else "error"] = data if ok_ else {"code": code, "message": msg}
-        print(json.dumps(env, default=str), flush=True)
+        # 2026-12-01（DEF-20261110-37）：改走共享层正本 `_cli.emit_envelope`。
+        # 成功路径与旧形态**逐字节一致**（`{schema,ok,command,data}`、ensure_ascii=True）；
+        # 失败路径按契约 §1.A 多出扁平 `code`/`msg` 两个兼容键（旧形态只有 `error{code,message}`）。
+        from _cli import emit_envelope                              # noqa: PLC0415
+        emit_envelope("公告PDF归档", ok_, data=data, code=code, msg=msg, ensure_ascii=True)
 
     # 🔴 `--self-test` / `--gate` / `--coverage` 三个入口都在**任何写挂载之前**
     #    （DEF-20261110-86：日更链走 `--gate`，未启用必须秒退且不碰 lake）。
@@ -504,6 +506,7 @@ def main() -> int:
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.execute("SET memory_limit='4GB'")
+    con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
     lake_attach(con, "fin", alias="fin2", ro=False)      # 写方：自动 USE fin2
     con.execute(DDL)
 
