@@ -397,7 +397,7 @@ window.__ModuleLoader__.load({
 .adc-uplot{width:100%;position:relative}
 .adc-uplot .u-over{cursor:crosshair}
 .adc-xhair{font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-secondary,#c9d1d9);
-  font-variant-numeric:tabular-nums;margin:2px 0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  font-variant-numeric:tabular-nums;margin:2px 0 4px;white-space:normal;overflow-wrap:anywhere}
 .adc-xhair[data-cursor="idle"]{color:var(--dsw-alias-label-caption,#8b949e)}
 .adc-rangestat{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:11.5px;
   padding:4px 8px;margin-top:4px;border-radius:6px;background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.10))}
@@ -1995,7 +1995,8 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
                   ticks: { stroke: GRID_STROKE, width: 1 },
                   font: '11px -apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif',
                   size: 56,
-                  values: (_u, splits) => splits.map((v) => fmtAxisValue(v)),
+                  /* 右轴也是**倍数**（首日=1），与左轴同一量纲语言 —— 老板 2026-12-04 更正口径 */
+                  values: (_u, splits) => splits.map((v) => (percent ? (v * 100).toFixed(1) + '%' : v.toFixed(2))),
                 }]
                 : []),
             ],
@@ -2106,18 +2107,20 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
         : hover.date + '　' + (hover.names === undefined ? usable.map((l) => l.name) : hover.names).map((name, i) => {
           const v = hover.values[i]
           const right = hover.axes !== undefined && hover.axes[i] === 'right'
+          /* 两边都是倍数（首日=1），所以统一 4 位小数 */
           return name + (right ? '（右轴）' : '') + ' '
-            + (Number.isFinite(v) ? (right ? fmtAxisValue(v) : v.toFixed(4)) : '—')
+            + (Number.isFinite(v) ? v.toFixed(4) : '—')
         }).join('　') + (() => {
-          /* 超额只在**左轴**的归一曲线之间算：右轴是原始价格，拿它比会得出天文数字 */
-          const axes = hover.axes ?? []
-          const leftIdx = hover.values.map((_, i) => (axes[i] === 'right' ? -1 : i)).filter((i) => i >= 0)
-          if (leftIdx.length < 2) return ''
-          const base = hover.values[leftIdx[0]]
-          const cur = hover.values[leftIdx[leftIdx.length - 1]]
+          /* 超额 = 对照线倍数 ÷ 策略倍数 − 1；括号里给「倍数差」，两种口径都摆出来免得歧义。
+             两边都按首日归一到 1，这个比值才有意义（一边价钱一边倍数时它是假的）。 */
+          const names = hover.names ?? []
+          if (names.length < 2) return ''
+          const base = hover.values[0]
+          const cur = hover.values[hover.values.length - 1]
           if (!Number.isFinite(base) || !Number.isFinite(cur) || base === 0) return ''
           const excess = cur / base - 1
-          return '　超额 ' + (excess >= 0 ? '+' : '') + (excess * 100).toFixed(2) + '%'
+          return '　超额(vs ' + names[names.length - 1] + ') ' + (excess >= 0 ? '+' : '') + (excess * 100).toFixed(2) + '%'
+            + '（倍数差 ' + (cur - base >= 0 ? '+' : '') + (cur - base).toFixed(4) + '）'
         })()
 
       const rangeStats = (() => {
@@ -2977,14 +2980,14 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
             name: item.label,
             color: COLORS[(prev.length + 2) % COLORS.length],
             source: 'instrument',
-            /* 标的序列是**原始价格**（8 万量级），默认挂右轴 —— 否则会被归一的权益压成贴底直线。
-               注意与权益线不同：这里**不归一**（normalize=false），右轴上看到的就是真实价格。 */
+            /* 标的序列**按首日归一到 1**（老板 2026-12-04 16:35：左右两边都用归一，叠加多少条都能直接比高低）。
+               之前那版画原始价格（BTC 8 万）是上一单的口径，已被老板本句作废。 */
             axis: 'right',
-            values: alignEquity(points, false),
+            values: alignEquity(points),
           }]))
           setAddNote(item.label + '：序列 ' + first[0] + ' ~ ' + points[points.length - 1][0] + '（' + points.length + ' 根）'
             + '；与本 run 区间重叠 ' + inRange.length + ' 根，末值 ' + lastIn[0] + ' = ' + lastIn[1]
-            + '；按**原始价格**挂右轴（不归一）')
+            + '；按**首日归一**挂右轴（起点 1.00）')
         } catch (error) {
           setAddError(String(error && error.message !== undefined ? error.message : error))
         } finally {
@@ -3237,6 +3240,10 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
           ]),
           legend,
           addBar,
+          h('div', {
+            className: 'adc-inline-note', key: 'axishint', 'data-role': 'axis-hint',
+          }, '两侧同为「倍数」口径（首日 = 1.00）：主策略/基准走左轴，标的默认走右轴，可逐线切换；'
+            + '多条标的同时叠加时它们都在 1 附近起，能直接比高低。超额 = 对照线倍数 ÷ 策略倍数 − 1（括号内是倍数差）。'),
           bad
             ? h('div', { className: 'adc-empty', key: 'e' }, t('metricsBad'))
             : h(InteractiveChart, {
