@@ -1768,6 +1768,19 @@ def build_record(*, engine: str, strategy_arg: str, strategy_path: Path, res: di
     return rec
 
 
+def _data_root() -> Path:
+    r"""**数据根**（台账/报告/回测产物所在）—— worktree 双根姿势的唯一入口。
+
+    🔴 工作树里 `路径.py::ROOT` 指向工作树自己，而 `报告\回测\...` 在**主仓**。
+    群规：`ADATA_CODE_ROOT=<worktree>` + `ADATA_ROOT=E:\A-data`（跑工作树代码、读主仓台账），
+    所以这里优先读 `ADATA_ROOT`；没设就按仓根（主仓/单根场景都对）。
+    """
+    env = os.environ.get("ADATA_ROOT")
+    if env:
+        return Path(env)
+    return _repo_root()
+
+
 def last_run_params(strategy_path: Path | str, *, base: Path | None = None) -> dict[str, Any]:
     """该策略**最近一次回测** `run.json` 里的 `params`（2026-12-04 老板令）。
 
@@ -1779,7 +1792,7 @@ def last_run_params(strategy_path: Path | str, *, base: Path | None = None) -> d
     返回 `{ok, params, run_dir, why, strategy_sha256}`。
     """
     stem = Path(str(strategy_path)).stem
-    root = Path(base) if base else (_repo_root() / "报告" / "回测")
+    root = Path(base) if base else (_data_root() / "报告" / "回测")
     d = root / stem
     if not d.is_dir():
         return {"ok": False, "params": None, "run_dir": None,
@@ -1911,9 +1924,14 @@ def run_round(*, engine: str, strategy_path: Path, state_dir: Path, engine_env: 
     if (not applied and isinstance(res, dict) and res.get('code') == 'bad_args'
             and _looks_like_params_error(res)):
         # 仍然缺参数 ⇒ 把"没算"标成它真正的原因，别让页面以为只是普通 bad_args
+        searched = f"报告\\回测\\{Path(str(strategy_path)).stem}\\*\\run.json"
+        why = (res.get('params_missing') or {}).get('why') or (
+            "未传 --params，且已禁用历史 run 兜底（--no-params-fallback）"
+            if not allow_last_run_params else "未传 --params，且没有可用的历史 run params")
+        res.setdefault('params_missing', {'why': why, 'searched': searched})
         res['code'] = 'params_missing'
-        res['reason'] = (f"{res.get('reason') or ''}｜未传 --params，且该策略没有可用的历史 run params "
-                         f"⇒ fail-closed（不跑空目标；请用 --params 注入或先跑一次回测）")
+        res['reason'] = (f"{res.get('reason') or ''}｜{why} ⇒ fail-closed"
+                         f"（不跑空目标；请用 --params 注入或先跑一次回测）")
 
     stderr_tail = "\n".join([ln for ln in stderr.strip().splitlines() if ln.strip()][-4:])[:600]
     # 2026-11-19 老板要求「按频率算浮盈」：每轮取一次现价（公开 ticker），失败退回 bar 收盘价。
@@ -1933,6 +1951,8 @@ def run_round(*, engine: str, strategy_path: Path, state_dir: Path, engine_env: 
     rec['params_applied'] = applied
     rec['params_source'] = source                 # None（策略自带）| "cli" | "last_run"
     rec['params_run_dir'] = run_dir
+    if isinstance(res, dict) and isinstance(res.get('params_missing'), dict):
+        rec['params_missing'] = res['params_missing']
     if retry:
         rec['params_retry'] = retry
     if seed_info is not None and seed_info.get('needed') is True:

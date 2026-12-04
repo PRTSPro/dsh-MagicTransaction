@@ -192,6 +192,7 @@ frac 策略若**只在开仓行**给 frac，持仓超过新鲜度闸（`ADATA_MA
 
 - `%PY% apps\live_crypto\tests\test_monitor_anchor.py`：12 例（开仓 bar/价、做空盈亏符号、pending_entry、truncated、`240min` 别名、零目标、漏 bar/漏开仓、切策略 prev_reset、日志轮转、行数统计、orders_block 带 anchor、窗口持仓余量）。
 - `%PY% apps\live_crypto\tests\test_virtual_account.py`：**65 例**（虚拟账户：下一根 open 成交 / 10bp 双边 / 权重变化才下单 / 拿不到 open 挂起不用 close / 倒序拒绝 / 删根重建 / signal 历史不参与建账 / `computed=false` 不推进 / 同根换策略 `STRATEGY_MISMATCH` / 读数与换手费用拖累）。
+- `%PY% apps\live_crypto\tests\test_monitor_params.py`：**25 例**（参数注入：last_run 三态 / `ADATA_ROOT` 双根 / bad_args 分类 / 显式注入进命令行 / 兜底重跑 / `params_missing` fail-closed / 别的 bad_args 不许改写 / `--params` 非 JSON 对象拒绝）。
 - `%PY% apps\live_crypto\tests\run_all.py`：实盘侧全量（2026-12-03 实测 **70 个文件全绿，103.1s**）。
 - 改了 `engine.js` / `ui/client.js` 后：`node --check` 两个文件；插件停用→启用即热更新（`index.js` 用 `?v=<ts>` 重新 import），**不用重启 DSH**。
 - 页面回归：`node apps\dsh_adata_console\tools\verify-monitor-ui.mjs --json`（15 判据 A1~A12；A10 = 已停止实例有「删除」入口而在跑实例没有，A11 = 删除第一下只上膛、Host runs 数不变，A12 = 已停止实例有「继续」入口而在跑实例没有）。**零副作用**：只点导航/改下拉，不点启动/停止/重启/继续/跑一轮。
@@ -287,3 +288,48 @@ lsr4h 10 币、4h、`fill_mode=next_open`、capital 100k、2912 条决策），�
   成交数只有 995（决策行 2912）。修正成带符号权重后 2884 笔成交、差异 −0.35%。
   任何读 `decisions*.parquet` 做重放的脚本都必须按这个语义取符号。
 - 重放脚本（工作区过程件，可整体清理）：`工作区\监测虚拟账户_20261203\_parity_replay.py`。
+
+## 13. 参数注入（`--params`，2026-12-04）
+
+老板截图：新建实例 `crypto_lsr_acd_4h_ex1_trim` 连续 2 轮
+`未计算（bad_args）· signals(ctx) 执行失败: params.signal_path 未提供`。
+根因：该策略把 `params` 当**硬性必填**（`signal_path` 缺省为空，L41-43），而 monitor 之前**没有注入入口**
+（只有 `_load_params()` 读策略自带 CONFIG）⇒ 监测实例永远拿不到 `signal_path`。
+
+### 13.1 用法
+
+```powershell
+python -m live_crypto.monitor --strategy <名> --params '{"signal_path":"E:/.../signal.parquet","weight":0.15}' ...
+```
+
+- 逐键覆盖策略 `CONFIG.params`（透传 magic 的 `--params` → `strategy.loader.apply_params_override`），
+  **未传的键保持策略自带值**；
+- `--params` 必须是 JSON **对象**；非法 JSON / 数组当场拒绝（不静默）。
+
+### 13.2 不传参数时：最近一次回测兜底（可追溯）
+
+- 引擎回 `bad_args` 且错误**像缺参数**（含 `param` / `signal_path`）⇒ 读
+  `<数据根>\报告\回测\<策略名>\*\run.json` 里**最近一次**的 `params`，重跑一次；
+- 轮记录写：`params_source="last_run"`、`params_run_dir=<哪次 run>`、
+  `params_retry={first_code, first_reason, params_run_dir}`；
+- **数据根 = `ADATA_ROOT`**（worktree 双根：跑工作树代码、读主仓 `报告\回测`），没设才退回仓根。
+
+### 13.3 取不到 ⇒ fail-closed `params_missing`
+
+- 不传参数 + 没有历史 run + 引擎仍缺参数 ⇒ `code="params_missing"`、`computed=false`，
+  `params_missing={why, searched}` 写明**查过哪里**；
+- **绝不自己发明路径**，也不静默跑出空目标；`--no-params-fallback` 可显式关掉兜底（排查/测试用）。
+
+### 13.4 记录与状态字段
+
+`monitor.jsonl` 每轮 + `monitor_status.json` 都有：
+`params_source`（`null`=策略自带 / `"cli"` / `"last_run"`）、`params_applied`（注入的 dict）、
+`params_run_dir`、`params_retry`、`params_missing`。
+
+### 13.5 已知边界（2026-12-04 实测，别误判成"注入没生效"）
+
+- `crypto_lsr_acd_4h_ex1_trim` 注入后 **rc=0 / computed=true / params_source 正确**，但**目标仍为 0**：
+  它的信号表 `signal_4h_fix.parquet` 只到 **2026-11-18**，最后一条边沿是 **11-17 平仓**（策略空仓）；
+- 且 magic 的新鲜度闸 `DEFAULT_MAX_WEIGHT_AGE_S=86400`（1 天）⇒ **只出边沿、不逐 bar 重发状态**的
+  信号表在实盘监测里超过 1 天就过期。要让这类策略真出目标，必须像 lsr4h 那样**每轮重算信号表**
+  （`refresh_signal.py` 模式）—— 属策略/数据管线，**不在 monitor 里造边沿**。
