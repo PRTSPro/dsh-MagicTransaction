@@ -411,6 +411,7 @@ window.__ModuleLoader__.load({
   font-family:ui-monospace,Consolas,monospace}
 .adc-vmeta{flex:0 0 auto;font-size:11px;color:var(--dsw-alias-label-caption,#9aa7b4);
   font-variant-numeric:tabular-nums}
+.adc-vdate{max-width:86px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .adc-famcount{flex:0 0 auto;font-size:10.5px;border-radius:999px;padding:0 6px;line-height:16px;
   border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));color:var(--dsw-alias-label-caption,#9aa7b4)}
 .adc-indent{width:14px;flex:0 0 14px}
@@ -455,6 +456,134 @@ window.__ModuleLoader__.load({
 .adc-inline-note{font-size:11px;color:var(--dsw-alias-label-caption,#9aa7b4);margin-top:3px}
 .adc-two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 @media (max-width:1320px){.adc-two{grid-template-columns:1fr}}
+/* 家族置顶按钮 + 家族行 */
+.adc-pin{border:0;background:transparent;cursor:pointer;font-size:11px;line-height:1;padding:1px 4px;
+  border-radius:4px;color:var(--dsw-alias-label-caption,#9aa7b4);flex:0 0 auto}
+.adc-pin:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.16));
+  color:var(--dsw-alias-label-primary,#e6edf3)}
+.adc-pin[aria-pressed="true"]{color:#d29922}
+.adc-vrow[data-pinned="true"]{box-shadow:inset 2px 0 0 #d29922}
+/* 图例：眼睛（隐藏）/ ×（删除）；删除可撤回 */
+.adc-eyebtn,.adc-delbtn{border:0;background:transparent;cursor:pointer;font-size:11px;line-height:1;
+  padding:1px 3px;border-radius:4px;color:inherit;opacity:.9}
+.adc-eyebtn:hover,.adc-delbtn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.2))}
+.adc-delbtn{color:#ff7b72;font-size:13px;font-weight:700;opacity:.55}
+.adc-delbtn:hover{opacity:1}
+.adc-undo{display:inline-flex;align-items:center;gap:6px;font-size:11px;padding:1px 6px;border-radius:999px;
+  border:1px dashed rgba(127,127,127,.5);color:var(--dsw-alias-label-secondary,#c9d1d9)}
+/* 右栏 Run 列表：两列（时间 / 收益）+ 悬停浮窗；不再横向滚动 */
+.adc-runtable-2{table-layout:auto;width:100%}
+.adc-runtable-2 th:first-child,.adc-runtable-2 td:first-child{width:56%}
+.adc-runtable-2 th:nth-child(3),.adc-runtable-2 td:nth-child(3){width:56px;text-align:center}
+.adc-hovercard{background:var(--dsw-alias-bg-layer-1,#161b22);
+  border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.45));border-radius:8px;
+  box-shadow:0 8px 24px rgba(0,0,0,.45);padding:8px 10px;min-width:230px;max-width:300px;
+  pointer-events:none;font-size:11.5px}
+.adc-hoverrun{font-family:ui-monospace,Consolas,monospace;font-size:11px;font-weight:600;
+  margin-bottom:4px;word-break:break-all;color:var(--dsw-alias-label-primary,#e6edf3)}
+.adc-hovercard .adc-kv{grid-template-columns:auto 1fr;gap:1px 10px;color:var(--dsw-alias-label-secondary,#c9d1d9)}
+.adc-hovercard .adc-kv b{color:var(--dsw-alias-label-primary,#e6edf3)}
+/* ── 实盘卡片制（老板 2026-12-04：一个策略一张卡）── */
+.adc-liverule{margin:8px 14px 0}
+.adc-cards-wrap{margin:0 14px 10px}
+.adc-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:10px}
+.adc-mcard{border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));border-radius:10px;
+  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.04));padding:10px 12px;
+  display:flex;flex-direction:column;gap:6px}
+.adc-mcard.is-running{border-color:rgba(63,185,80,.42);box-shadow:inset 0 0 0 1px rgba(63,185,80,.12)}
+.adc-mcardhead{display:flex;align-items:center;gap:6px;min-width:0}
+.adc-mcardname{font-weight:600;font-size:12.5px;font-family:ui-monospace,Consolas,monospace;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px}
+.adc-dot{width:8px;height:8px;border-radius:50%;background:#6b7280;flex:0 0 auto}
+.adc-dot[data-run-dot="on"]{background:#3fb950;box-shadow:0 0 0 3px rgba(63,185,80,.18)}
+.adc-modechip{font-size:10.5px;line-height:16px;padding:0 6px;border-radius:999px;white-space:nowrap;
+  border:1px solid rgba(127,127,127,.45);color:var(--dsw-alias-label-secondary,#c9d1d9)}
+.adc-modechip[data-monitor-mode-chip="virtual"]{border-color:rgba(139,92,246,.55);color:#a78bfa}
+.adc-mcardmeta{font-size:11px;color:var(--dsw-alias-label-caption,#9aa7b4)}
+.adc-mcardnums{display:grid;grid-template-columns:repeat(auto-fit,minmax(72px,1fr));gap:4px 10px}
+.adc-mcardnum{display:flex;flex-direction:column;gap:1px;min-width:0}
+.adc-mcardnum .adc-mlabel{font-size:10.5px}
+.adc-mcardnum b{font-size:14px;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.adc-mcardspark{display:flex;align-items:center;min-height:26px}
+.adc-spark{width:100px;height:26px;flex:0 0 auto}
+.adc-mcardfoot{display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+  border-top:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.14));padding-top:6px}
+.adc-basisbtn{font-size:11px;padding:0 6px}
+.adc-basisbox{margin-top:4px;padding:6px 8px;border-radius:8px;font-size:11px;line-height:1.6;
+  background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.10));color:var(--dsw-alias-label-secondary,#c9d1d9)}
+.adc-danger{border-color:rgba(255,123,114,.6);color:#ff7b72}
+.adc-mcard .adc-spacer{flex:1 1 auto}
+/* 新建实例：默认收成**一条工具条**（老板 2026-12-04：面板把「监测实例 N/M」标题压住了）。
+   收起 = 只有「＋ 新建监测实例」按钮 + 将创建摘要；展开才出四个下拉与两个按钮，且**走正常文档流**
+   （把列表往下推），不用绝对定位/浮层盖住列表。 */
+.adc-newbar{margin:0 14px 14px;padding:0;border:0;background:transparent}
+.adc-newbar[data-monitor-new-expanded="true"]{border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.30));
+  border-radius:10px;padding:8px 12px 10px;background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.04))}
+.adc-newbar .adc-livecathead{margin-bottom:0;gap:8px;align-items:center}
+.adc-newbar[data-monitor-new-expanded="true"] .adc-livecathead{margin-bottom:6px}
+.adc-newbar-summary{font-variant-numeric:tabular-nums}
+.adc-newbar-body{display:flex;flex-direction:column;gap:6px;margin-top:6px}
+.adc-newbar-body .adc-tools{margin-bottom:0;align-items:center;flex-wrap:wrap;gap:6px}
+.adc-newbar-body .adc-tools .adc-input{height:30px;flex:0 1 auto}
+/* 列表标题：与上面的工具条**明确分开**（分隔线 + 加粗），不再像是面板的一部分 */
+.adc-cards-wrap > .adc-colhead{margin:0 0 8px;padding-top:8px;font-size:13px;font-weight:600;
+  border-top:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.18))}
+.adc-chip.slow{color:#b45309;background:rgba(234,179,8,.18);border-color:rgba(234,179,8,.45);font-weight:600}
+.adc-chip.lag{color:#8a6d1f;background:rgba(234,179,8,.10);border-color:rgba(234,179,8,.28)}
+
+/* ---- 交易复盘：成交明细表（虚拟滚动）+ 单笔 K 线弹窗（老板 2026-12-04）---- */
+.adc-tradetable{--adc-trade-cols:140px 104px 58px 96px 88px 100px 76px 92px 84px;min-width:836px}
+.adc-tradetoolbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:4px 0 8px}
+.adc-tradetoolbar .adc-input{width:auto;min-width:86px;height:28px;padding:2px 6px;font-size:11.5px}
+.adc-tradewrap{overflow-x:auto;max-width:100%}
+.adc-tradehead,.adc-traderow{display:grid;grid-template-columns:var(--adc-trade-cols);align-items:center;
+  font-variant-numeric:tabular-nums}
+.adc-tradehead{font-size:11px;color:var(--dsw-alias-label-caption,#8b949e);
+  border-bottom:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));padding:0 2px 4px}
+.adc-tradehead > button{border:0;background:transparent;color:inherit;font:inherit;text-align:left;
+  padding:0 4px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.adc-tradehead > button[data-dir]{color:var(--dsw-alias-brand-primary,#3b82f6);font-weight:600}
+.adc-tradescroll{overflow-y:auto;overflow-x:hidden;position:relative}
+.adc-traderow{position:absolute;left:0;right:0;font-size:11.5px;cursor:pointer;
+  border-bottom:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.10));padding:0 2px}
+.adc-traderow:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12))}
+.adc-traderow[data-sel="true"]{background:rgba(59,130,246,.16);box-shadow:inset 2px 0 0 #3b82f6}
+.adc-traderow > span{padding:0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.adc-traderow > span.num{text-align:right}
+.adc-tradesym{font-family:ui-monospace,Consolas,monospace;font-size:11px}
+.adc-tradebadge{display:inline-block;border-radius:4px;padding:0 5px;font-size:10.5px;line-height:16px;
+  border:1px solid transparent;white-space:nowrap}
+.adc-tradebadge.long{color:#0a7f43;background:rgba(16,185,129,.16);border-color:rgba(16,185,129,.38)}
+.adc-tradebadge.short{color:#b45309;background:rgba(249,115,22,.16);border-color:rgba(249,115,22,.38)}
+.adc-tradebadge.closing{opacity:.8;border-style:dashed}
+/* 弹窗（position:fixed —— 与右栏悬停浮窗同一姿势，不受容器 overflow 裁切）。
+   配色不靠主题变量猜：用 body[data-ds-dark-theme] 两个明确分支，
+   避免浅色主题下「浅字 + 透明白底」看不清（2026-12-04 实测踩过）。 */
+.adc-mask{position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.56);display:flex;
+  align-items:center;justify-content:center;padding:16px}
+.adc-modal{width:min(1180px,96vw);max-height:92vh;overflow:auto;border-radius:12px;padding:12px 14px 14px;
+  border:1px solid rgba(127,127,127,.45);background:#fff;color:#1f2328;
+  box-shadow:0 18px 60px rgba(0,0,0,.45)}
+body[data-ds-dark-theme] .adc-modal{background:#161b22;color:#e6edf3;border-color:rgba(127,127,127,.42)}
+.adc-modalhead{display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap}
+.adc-modaltitle{font-size:14px;font-weight:700}
+.adc-modalnav{display:flex;gap:6px;margin-left:auto;align-items:center}
+.adc-modaldetail{display:flex;gap:14px;flex-wrap:wrap;font-size:11.5px;margin-top:4px;
+  color:var(--dsw-alias-label-secondary,#8b949e);font-variant-numeric:tabular-nums}
+.adc-modaltools{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:8px 0 6px}
+.adc-candlewrap{position:relative;width:100%;border-radius:8px;overflow:hidden;
+  border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));
+  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.05))}
+.adc-candlewrap canvas{display:block}
+.adc-candlelegend{display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:11px;margin-top:6px;
+  color:var(--dsw-alias-label-secondary,#6b7280)}
+.adc-candletip{position:absolute;pointer-events:none;z-index:3;padding:4px 7px;border-radius:6px;
+  font-size:11px;line-height:1.5;white-space:pre;font-variant-numeric:tabular-nums;
+  background:rgba(13,17,23,.95);color:#e6edf3;border:1px solid rgba(127,127,127,.45)}
+.adc-candlecross{position:absolute;top:0;bottom:0;width:1px;pointer-events:none;z-index:2;
+  background:rgba(139,148,158,.6)}
+.adc-modaljson{margin-top:8px;font-size:11.5px}
+.adc-modaljson summary{cursor:pointer;color:var(--dsw-alias-label-secondary,#6b7280)}
 
 /* uPlot 1.6.31 发行样式内联（DSH 侧没有外链 css；与 uPlot.min.css 等值） */
 .uplot, .uplot *, .uplot *::before, .uplot *::after {box-sizing: border-box;}.uplot {font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";line-height: 1.5;width: min-content;}.u-title {text-align: center;font-size: 18px;font-weight: bold;}.u-wrap {position: relative;user-select: none;}.u-over, .u-under {position: absolute;}.u-under {overflow: hidden;}.uplot canvas {display: block;position: relative;width: 100%;height: 100%;}.u-axis {position: absolute;}.u-legend {font-size: 14px;margin: auto;text-align: center;}.u-inline {display: block;}.u-inline * {display: inline-block;}.u-inline tr {margin-right: 16px;}.u-legend th {font-weight: 600;}.u-legend th > * {vertical-align: middle;display: inline-block;}.u-legend .u-marker {width: 1em;height: 1em;margin-right: 4px;background-clip: padding-box !important;}.u-inline.u-live th::after {content: ":";vertical-align: middle;}.u-inline:not(.u-live) .u-value {display: none;}.u-series > * {padding: 4px;}.u-series th {cursor: pointer;}.u-legend .u-off > * {opacity: 0.3;}.u-select {background: rgba(0,0,0,0.07);position: absolute;pointer-events: none;}.u-cursor-x, .u-cursor-y {position: absolute;left: 0;top: 0;pointer-events: none;will-change: transform;}.u-hz .u-cursor-x, .u-vt .u-cursor-y {height: 100%;border-right: 1px dashed #607D8B;}.u-hz .u-cursor-y, .u-vt .u-cursor-x {width: 100%;border-bottom: 1px dashed #607D8B;}.u-cursor-pt {position: absolute;top: 0;left: 0;border-radius: 50%;border: 0 solid;pointer-events: none;will-change: transform;background-clip: padding-box !important;}.u-axis.u-off, .u-select.u-off, .u-cursor-x.u-off, .u-cursor-y.u-off, .u-cursor-pt.u-off {display: none;}
@@ -799,30 +928,920 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /* ============================================ 交易复盘：明细表 + 单笔 K 线 ============================================
+       老板 2026-12-04：不只是「什么时候买了什么」，而是点一行就能看到**那根 K 线长什么样**、
+       开仓/平仓标在哪、持仓区间多久。
+
+       数据：`<run>\trades.json` 走 `/api/raw`（只读）；K 线走 `/api/kline`（宿主 spawn md_tools）。
+       ⚠️ 语义陷阱（做错整张图就废）：`side` 是**成交方向**、不是持仓方向 ——
+          open+buy=开多、open+sell=开空、close+sell=平多、close+buy=平空。
+          按「sell=卖」画，空头会被画成低位卖出的多头，因果全反。 */
+
+    /** "YYYY-MM-DD HH:MM:SS"（加密域 UTC naive）→ epoch ms；**不经过本地时区**。 */
+    const parseNaiveMs = (text) => {
+      const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/.exec(String(text ?? ''))
+      if (m === null) return null
+      const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]),
+        Number(m[4]), Number(m[5]), Number(m[6] ?? '0'))
+      return Number.isFinite(ms) ? ms : null
+    }
+    const pad2 = (n) => String(n).padStart(2, '0')
+    const utcDay = (ms) => {
+      const d = new Date(ms)
+      return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate())
+    }
+    const utcStamp = (ms) => {
+      const d = new Date(ms)
+      return utcDay(ms) + ' ' + pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes())
+    }
+    const TRADE_FREQ_MS = {
+      '1m': 60000, '5m': 300000, '15m': 900000, '30m': 1800000,
+      '1h': 3600000, '4h': 14400000, '1d': 86400000,
+    }
+    const TRADE_FREQS = ['1d', '4h', '1h']
+    const TRADE_PAD_OPTIONS = [30, 60, 120]
+
+    const fmtTick = (v) => {
+      const n = Number(v)
+      if (!Number.isFinite(n)) return '—'
+      const abs = Math.abs(n)
+      if (abs >= 1000) return n.toFixed(1)
+      if (abs >= 1) return n.toFixed(3)
+      return Number(n.toPrecision(4)).toString()
+    }
+    const fmtTradePx = (v) => {
+      if (v === null || v === undefined) return '—'
+      const n = Number(v)
+      if (!Number.isFinite(n)) return '—'
+      return Math.abs(n) >= 100 ? n.toFixed(2) : n.toFixed(6)
+    }
+    const fmtTradeQty = (v) => (v === null || v === undefined
+      ? '—'
+      : Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 4 }))
+    const fmtHold = (ms) => {
+      if (ms === null || ms === undefined) return '—'
+      const days = ms / 86400000
+      if (days >= 1) return days.toFixed(days >= 10 ? 0 : 1) + ' 天'
+      const hours = ms / 3600000
+      if (hours >= 1) return hours.toFixed(0) + ' 小时'
+      return Math.max(1, Math.round(ms / 60000)) + ' 分钟'
+    }
+    /** run.json 的 `bars`（bars.crypto.4h.parquet）→ 默认周期；读不到再从策略名兜底。 */
+    const freqFromBars = (barsName, strategyName) => {
+      const fromBars = /\.(1m|5m|15m|30m|1h|4h|1d)\./.exec(String(barsName ?? ''))
+      if (fromBars !== null) return fromBars[1]
+      const fromName = /_(1m|5m|15m|30m|1h|4h|1d)(?:_|$)/.exec(String(strategyName ?? ''))
+      if (fromName !== null) return fromName[1]
+      return '4h'
+    }
+
+    /**
+     * trades.json → 逐笔（含方向语义）+ 开平配对。
+     * 配对用**同标的 FIFO**（同一标的同一时刻只可能有一个持仓）；配不上的平仓单独保留（不硬配）。
+     */
+    function buildTradeBook(rows) {
+      const input = Array.isArray(rows) ? rows : []
+      const seq = []
+      let skipped = 0
+      for (const raw of input) {
+        const symbol = String(raw?.symbol ?? raw?.ts_code ?? raw?.code ?? '').trim().toUpperCase()
+        const action = String(raw?.action ?? '').trim().toLowerCase()
+        const side = String(raw?.side ?? '').trim().toLowerCase()
+        const time = String(raw?.time ?? '').trim()
+        const ms = parseNaiveMs(time)
+        if (symbol === '' || ms === null) {
+          skipped += 1
+          continue
+        }
+        let kind = null
+        let dir = null
+        if (action === 'open' && side === 'buy') {
+          kind = 'open'
+          dir = 'long'
+        } else if (action === 'open' && side === 'sell') {
+          kind = 'open'
+          dir = 'short'
+        } else if (action === 'close' && side === 'sell') {
+          kind = 'close'
+          dir = 'long'
+        } else if (action === 'close' && side === 'buy') {
+          kind = 'close'
+          dir = 'short'
+        } else {
+          skipped += 1
+          continue
+        }
+        const price = Number(raw?.price)
+        const size = Number(raw?.size)
+        const fee = Number(raw?.fee)
+        const pnlRaw = raw?.pnl
+        const pnl = pnlRaw === null || pnlRaw === undefined || pnlRaw === '' ? null : Number(pnlRaw)
+        seq.push({
+          symbol,
+          action,
+          side,
+          kind,
+          dir,
+          time,
+          ms,
+          decisionTime: raw?.decision_time ?? null,
+          price: Number.isFinite(price) ? price : null,
+          size: Number.isFinite(size) ? size : null,
+          notional: Number.isFinite(price) && Number.isFinite(size) ? Math.abs(price * size) : null,
+          fee: Number.isFinite(fee) ? fee : null,
+          pnl: Number.isFinite(pnl) ? pnl : null,
+          note: raw?.note ?? '',
+          label: (kind === 'open' ? '开' : '平') + (dir === 'long' ? '多' : '空'),
+          raw,
+          trip: null,
+        })
+      }
+      seq.sort((a, b) => a.ms - b.ms)
+      seq.forEach((row, index) => { row.seq = index })
+
+      const openQueues = new Map()
+      const trips = []
+      for (const row of seq) {
+        if (row.kind === 'open') {
+          const queue = openQueues.get(row.symbol) ?? []
+          queue.push(row)
+          openQueues.set(row.symbol, queue)
+          continue
+        }
+        const queue = openQueues.get(row.symbol) ?? []
+        const at = queue.findIndex((cand) => cand.dir === row.dir)
+        if (at < 0) continue
+        const openRow = queue.splice(at, 1)[0]
+        const sign = row.dir === 'long' ? 1 : -1
+        const priceRet = openRow.price !== null && openRow.price > 0 && row.price !== null
+          ? (sign * (row.price - openRow.price)) / openRow.price
+          : null
+        const trip = {
+          id: 'T' + trips.length,
+          symbol: row.symbol,
+          dir: row.dir,
+          openRow,
+          closeRow: row,
+          openMs: openRow.ms,
+          closeMs: row.ms,
+          holdMs: row.ms - openRow.ms,
+          openPx: openRow.price,
+          closePx: row.price,
+          size: row.size ?? openRow.size,
+          fee: (openRow.fee ?? 0) + (row.fee ?? 0),
+          pnl: row.pnl,
+          priceRet,
+        }
+        openRow.trip = trip
+        row.trip = trip
+        trips.push(trip)
+      }
+      return { rows: seq, trips, skipped, openQueues }
+    }
+
+    const TRADE_COLS = [
+      ['time', '时间', 'left'],
+      ['symbol', '标的', 'left'],
+      ['label', '动作', 'left'],
+      ['price', '价格', 'right'],
+      ['size', '数量', 'right'],
+      ['notional', '名义额', 'right'],
+      ['fee', '手续费', 'right'],
+      ['pnl', '盈亏', 'right'],
+      ['hold', '持仓时长', 'right'],
+    ]
+    const TRADE_ROW_H = 26
+    const TRADE_VIEW_H = 336
+
+    /** 成交明细表：筛选 + 排序 + 虚拟滚动（2,500+ 行只渲染可视区）。 */
+    function TradePanel({ book, error, defaultFreq }) {
+      const [symbol, setSymbol] = useState('')
+      const [label, setLabel] = useState('')
+      const [pnlFilter, setPnlFilter] = useState('')
+      const [from, setFrom] = useState('')
+      const [to, setTo] = useState('')
+      const [sort, setSort] = useState({ key: 'time', dir: -1 })
+      const [scrollTop, setScrollTop] = useState(0)
+      const [openIndex, setOpenIndex] = useState(-1)
+      const rows = book === null || book === undefined ? [] : book.rows
+
+      const symbols = useMemo(() => {
+        const set = new Set()
+        for (const row of rows) set.add(row.symbol)
+        return Array.from(set).sort()
+      }, [rows])
+
+      const list = useMemo(() => {
+        let out = rows
+        if (symbol !== '') out = out.filter((row) => row.symbol === symbol)
+        if (label !== '') out = out.filter((row) => row.label === label)
+        if (pnlFilter === 'win') out = out.filter((row) => row.pnl !== null && row.pnl > 0)
+        else if (pnlFilter === 'loss') out = out.filter((row) => row.pnl !== null && row.pnl < 0)
+        if (from !== '') out = out.filter((row) => String(row.time).slice(0, 10) >= from)
+        if (to !== '') out = out.filter((row) => String(row.time).slice(0, 10) <= to)
+        const dir = sort.dir
+        const keyOf = (row) => {
+          if (sort.key === 'time') return row.ms
+          if (sort.key === 'symbol') return row.symbol
+          if (sort.key === 'label') return row.label
+          if (sort.key === 'hold') return row.trip === null || row.trip === undefined ? -1 : row.trip.holdMs
+          const v = row[sort.key]
+          return v === null || v === undefined ? -Infinity : v
+        }
+        return out.slice().sort((a, b) => {
+          const av = keyOf(a)
+          const bv = keyOf(b)
+          if (typeof av === 'string' || typeof bv === 'string') {
+            return dir * String(av).localeCompare(String(bv), 'zh-CN')
+          }
+          if (av === bv) return 0
+          return dir * (av < bv ? -1 : 1)
+        })
+      }, [rows, symbol, label, pnlFilter, from, to, sort])
+
+      const total = list.length
+      const first = Math.max(0, Math.floor(scrollTop / TRADE_ROW_H) - 4)
+      const visibleCount = Math.ceil(TRADE_VIEW_H / TRADE_ROW_H) + 8
+      const slice = list.slice(first, first + visibleCount)
+      const current = openIndex >= 0 && openIndex < total ? list[openIndex] : null
+
+      const toggleSort = (key) => {
+        setSort((prev) => (prev.key === key
+          ? { key, dir: -prev.dir }
+          : { key, dir: key === 'time' ? -1 : 1 }))
+      }
+
+      const cellOf = (row, key) => {
+        if (key === 'time') return String(row.time).slice(0, 16)
+        if (key === 'symbol') {
+          return h('span', { className: 'adc-tradesym', key: 's' }, row.symbol)
+        }
+        if (key === 'label') {
+          const cls = 'adc-tradebadge ' + (row.dir === 'long' ? 'long' : 'short')
+            + (row.kind === 'close' ? ' closing' : '')
+          return h('span', { className: cls, key: 'b', 'data-trade-label': row.label }, row.label)
+        }
+        if (key === 'price') return fmtTradePx(row.price)
+        if (key === 'size') return fmtTradeQty(row.size)
+        if (key === 'notional') return fmtMoney(row.notional)
+        if (key === 'fee') return fmtMoney(row.fee)
+        if (key === 'pnl') return row.pnl === null ? '—' : (row.pnl >= 0 ? '+' : '') + fmtMoney(row.pnl)
+        if (key === 'hold') return row.trip === null || row.trip === undefined ? '—' : fmtHold(row.trip.holdMs)
+        return ''
+      }
+
+      const filters = h('div', { className: 'adc-tradetoolbar', key: 'filters' }, [
+        h('select', {
+          key: 'sym',
+          className: 'adc-input',
+          value: symbol,
+          'data-role': 'trade-filter-symbol',
+          onChange: (event) => { setSymbol(event.target.value); setOpenIndex(-1) },
+        }, [
+          h('option', { key: '', value: '' }, '全部标的'),
+          ...symbols.map((name) => h('option', { key: name, value: name }, name)),
+        ]),
+        h('select', {
+          key: 'act',
+          className: 'adc-input',
+          value: label,
+          'data-role': 'trade-filter-label',
+          onChange: (event) => { setLabel(event.target.value); setOpenIndex(-1) },
+        }, [
+          h('option', { key: '', value: '' }, '全部动作'),
+          ...['开多', '开空', '平多', '平空'].map((name) => h('option', { key: name, value: name }, name)),
+        ]),
+        h('select', {
+          key: 'pnl',
+          className: 'adc-input',
+          value: pnlFilter,
+          'data-role': 'trade-filter-pnl',
+          onChange: (event) => { setPnlFilter(event.target.value); setOpenIndex(-1) },
+        }, [
+          h('option', { key: '', value: '' }, '盈亏：全部'),
+          h('option', { key: 'win', value: 'win' }, '只看盈利'),
+          h('option', { key: 'loss', value: 'loss' }, '只看亏损'),
+        ]),
+        h('input', {
+          key: 'from',
+          type: 'date',
+          className: 'adc-input',
+          value: from,
+          'data-role': 'trade-filter-from',
+          onChange: (event) => { setFrom(event.target.value); setOpenIndex(-1) },
+        }),
+        h('span', { key: 'dash', className: 'adc-inline-note' }, '~'),
+        h('input', {
+          key: 'to',
+          type: 'date',
+          className: 'adc-input',
+          value: to,
+          'data-role': 'trade-filter-to',
+          onChange: (event) => { setTo(event.target.value); setOpenIndex(-1) },
+        }),
+        h('button', {
+          key: 'clear',
+          type: 'button',
+          className: 'adc-btn',
+          onClick: () => {
+            setSymbol('')
+            setLabel('')
+            setPnlFilter('')
+            setFrom('')
+            setTo('')
+            setOpenIndex(-1)
+          },
+        }, '清除筛选'),
+        h('span', { key: 'count', className: 'adc-inline-note', 'data-role': 'trade-count' },
+          '显示 ' + fmtInt(total) + ' / 全部 ' + fmtInt(rows.length)
+          + (book !== null && book !== undefined && book.trips.length > 0
+            ? '　配对 ' + fmtInt(book.trips.length) + ' 个持仓'
+            : '')),
+      ])
+
+      const header = h('div', { className: 'adc-tradehead', key: 'head' },
+        TRADE_COLS.map(([key, title, align]) => h('button', {
+          key,
+          type: 'button',
+          'data-sort': key,
+          'data-dir': sort.key === key ? (sort.dir > 0 ? 'asc' : 'desc') : undefined,
+          style: align === 'right' ? { textAlign: 'right' } : undefined,
+          onClick: () => toggleSort(key),
+        }, title + (sort.key === key ? (sort.dir > 0 ? ' ↑' : ' ↓') : ''))))
+
+      const body = total === 0
+        ? h('div', { className: 'adc-empty', key: 'empty', style: { padding: '18px 4px', fontSize: '12px' } },
+          rows.length === 0 ? '（这个 run 没有 trades.json 明细）' : '筛选后没有成交（清一下筛选试试）')
+        : h('div', {
+          key: 'scroll',
+          className: 'adc-tradescroll',
+          style: { height: TRADE_VIEW_H + 'px' },
+          'data-role': 'trade-scroll',
+          onScroll: (event) => setScrollTop(event.currentTarget.scrollTop),
+        }, [
+          h('div', { key: 'inner', style: { height: (total * TRADE_ROW_H) + 'px', position: 'relative' } },
+            slice.map((row, offset) => {
+              const index = first + offset
+              return h('div', {
+                key: row.seq,
+                className: 'adc-traderow',
+                'data-trade-row': String(row.seq),
+                'data-trade-sym': row.symbol,
+                'data-trade-label': row.label,
+                'data-sel': current !== null && current.seq === row.seq ? 'true' : undefined,
+                style: { top: (index * TRADE_ROW_H) + 'px', height: TRADE_ROW_H + 'px' },
+                onClick: () => setOpenIndex(index),
+              }, TRADE_COLS.map(([key, , align]) => h('span', {
+                key,
+                className: align === 'right' ? 'num' : (key === 'pnl' ? signClass(row.pnl) : undefined),
+              }, cellOf(row, key))))
+            })),
+        ])
+
+      return h('div', { className: 'adc-chart', key: 'trades', 'data-role': 'trade-panel' }, [
+        h('div', { className: 'adc-charthead', key: 'h' }, [
+          h('span', { key: 't' }, '成交明细（点一行看它在 K 线上的位置）'),
+          h('span', { className: 'adc-note', key: 'n' },
+            error === null ? '来源 trades.json · 只读' : '读取失败：' + error),
+        ]),
+        filters,
+        h('div', { className: 'adc-tradewrap', key: 'wrap' }, h('div', { className: 'adc-tradetable' }, [header, body])),
+        current === null ? null : h(TradeKlineModal, {
+          key: 'modal',
+          row: current,
+          index: openIndex,
+          total,
+          defaultFreq,
+          onStep: (delta) => setOpenIndex((prev) => Math.max(0, Math.min(total - 1, prev + delta))),
+          onClose: () => setOpenIndex(-1),
+        }),
+      ])
+    }
+
+    /**
+     * 蜡烛图（Canvas 手绘）。
+     * 为什么不用 uPlot：uPlot 不原生支持蜡烛，而标注（三角/方块/持仓区间）本来就是自定义绘制 ——
+     * 自绘更可控，也不会破坏已有的十字光标逻辑。
+     */
+    function CandleCanvas({ bars, freq, markers, height }) {
+      const hostRef = useRef(null)
+      const geoRef = useRef(null)
+      const [tip, setTip] = useState(null)
+      const geomKey = bars.length === 0 ? '0' : bars[0].t + '|' + bars[bars.length - 1].t + '|' + bars.length
+
+      useEffect(() => {
+        const host = hostRef.current
+        if (host === null) return undefined
+        const canvas = host.querySelector('canvas')
+        if (canvas === null) return undefined
+
+        const draw = () => {
+          const dpr = window.devicePixelRatio || 1
+          const width = Math.max(320, Math.round(host.clientWidth || 960))
+          canvas.width = Math.round(width * dpr)
+          canvas.height = Math.round(height * dpr)
+          canvas.style.width = width + 'px'
+          canvas.style.height = height + 'px'
+          const ctx = canvas.getContext('2d')
+          if (ctx === null) return
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+          ctx.clearRect(0, 0, width, height)
+
+          const padL = 6
+          const padR = 64
+          const padT = 10
+          const padB = 24
+          const plotW = Math.max(60, width - padL - padR)
+          const plotH = Math.max(60, height - padT - padB)
+          const n = bars.length
+          if (n === 0) return
+          const stepMs = TRADE_FREQ_MS[freq] ?? 14400000
+          const firstMs = parseNaiveMs(bars[0].t) ?? 0
+
+          let min = Infinity
+          let max = -Infinity
+          for (const bar of bars) {
+            if (Number.isFinite(bar.l) && bar.l < min) min = bar.l
+            if (Number.isFinite(bar.h) && bar.h > max) max = bar.h
+          }
+          for (const mark of markers) {
+            if (Number.isFinite(mark.price)) {
+              if (mark.price < min) min = mark.price
+              if (mark.price > max) max = mark.price
+            }
+          }
+          if (!Number.isFinite(min) || !Number.isFinite(max)) return
+          if (max <= min) {
+            min -= 1
+            max += 1
+          }
+          const span = max - min
+          min -= span * 0.07
+          max += span * 0.07
+          const yAt = (price) => padT + ((max - price) / (max - min)) * plotH
+          const barW = plotW / n
+          const xAt = (i) => padL + (i + 0.5) * barW
+          const bodyW = Math.max(1, Math.min(barW * 0.62, 12))
+
+          /* 持仓区间：开→平整段打浅色底 + 两侧虚线 */
+          const trip = markers.length === 2 && markers[0].kind === 'open' && markers[1].kind === 'close'
+            ? { openMs: markers[0].ms, closeMs: markers[1].ms }
+            : null
+          if (trip !== null) {
+            const i0 = Math.max(0, Math.min(n - 1, Math.floor((trip.openMs - firstMs) / stepMs)))
+            const i1 = Math.max(0, Math.min(n - 1, Math.ceil((trip.closeMs - firstMs) / stepMs)))
+            const x0 = padL + i0 * barW
+            const x1 = padL + (i1 + 1) * barW
+            ctx.fillStyle = 'rgba(59,130,246,.13)'
+            ctx.fillRect(x0, padT, Math.max(2, x1 - x0), plotH)
+            ctx.strokeStyle = 'rgba(59,130,246,.6)'
+            ctx.setLineDash([3, 3])
+            ctx.beginPath()
+            ctx.moveTo(x0, padT)
+            ctx.lineTo(x0, padT + plotH)
+            ctx.moveTo(x1, padT)
+            ctx.lineTo(x1, padT + plotH)
+            ctx.stroke()
+            ctx.setLineDash([])
+          }
+
+          /* 网格 + 价格刻度 */
+          ctx.strokeStyle = GRID_STROKE
+          ctx.fillStyle = AXIS_STROKE
+          ctx.font = '10px ui-monospace, Consolas, monospace'
+          ctx.textAlign = 'right'
+          ctx.textBaseline = 'middle'
+          for (let k = 0; k <= 4; k += 1) {
+            const price = max - ((max - min) * k) / 4
+            const y = yAt(price)
+            ctx.beginPath()
+            ctx.moveTo(padL, y)
+            ctx.lineTo(padL + plotW, y)
+            ctx.stroke()
+            ctx.fillText(fmtTick(price), width - 4, y)
+          }
+
+          /* 蜡烛 */
+          for (let i = 0; i < n; i += 1) {
+            const bar = bars[i]
+            const up = bar.c >= bar.o
+            const color = up ? '#10b981' : '#ef4444'
+            const x = xAt(i)
+            ctx.strokeStyle = color
+            ctx.fillStyle = color
+            ctx.beginPath()
+            ctx.moveTo(x, yAt(bar.h))
+            ctx.lineTo(x, yAt(bar.l))
+            ctx.stroke()
+            const yO = yAt(bar.o)
+            const yC = yAt(bar.c)
+            ctx.fillRect(x - bodyW / 2, Math.min(yO, yC), bodyW, Math.max(1, Math.abs(yC - yO)))
+          }
+
+          /* 时间刻度（首尾刻度改成贴边对齐，避免标签被裁成「0-27 16:00」） */
+          const ticks = Math.min(6, n)
+          ctx.textBaseline = 'top'
+          ctx.fillStyle = AXIS_STROKE
+          for (let k = 0; k < ticks; k += 1) {
+            const i = Math.round(((n - 1) * k) / Math.max(1, ticks - 1))
+            const label = freq === '1d' ? String(bars[i].t).slice(0, 10) : String(bars[i].t).slice(5, 16)
+            ctx.textAlign = k === 0 ? 'left' : (k === ticks - 1 ? 'right' : 'center')
+            const x = k === 0
+              ? padL
+              : (k === ticks - 1 ? padL + plotW : Math.max(padL, Math.min(padL + plotW, xAt(i))))
+            ctx.fillText(label, x, padT + plotH + 6)
+          }
+
+          /* 标注：开仓三角（开多朝上、开空朝下）+ 平仓方块（盈绿亏红） */
+          for (const mark of markers) {
+            if (!Number.isFinite(mark.price)) continue
+            const i = Math.max(0, Math.min(n - 1, Math.floor((mark.ms - firstMs) / stepMs + 0.0001)))
+            const x = xAt(i)
+            const y = yAt(mark.price)
+            if (mark.kind === 'open') {
+              const color = mark.dir === 'long' ? '#3b82f6' : '#f59e0b'
+              ctx.fillStyle = color
+              ctx.strokeStyle = 'rgba(0,0,0,.55)'
+              ctx.lineWidth = 1
+              ctx.beginPath()
+              if (mark.dir === 'long') {
+                ctx.moveTo(x, y + 4)
+                ctx.lineTo(x - 6, y + 14)
+                ctx.lineTo(x + 6, y + 14)
+              } else {
+                ctx.moveTo(x, y - 4)
+                ctx.lineTo(x - 6, y - 14)
+                ctx.lineTo(x + 6, y - 14)
+              }
+              ctx.closePath()
+              ctx.fill()
+              ctx.stroke()
+              ctx.font = '10px ui-monospace, Consolas, monospace'
+              ctx.textAlign = 'center'
+              ctx.textBaseline = mark.dir === 'long' ? 'top' : 'bottom'
+              ctx.fillText(mark.dir === 'long' ? '开多' : '开空', x, mark.dir === 'long' ? y + 16 : y - 16)
+            } else {
+              const isWin = mark.pnl === null || mark.pnl === undefined ? null : mark.pnl >= 0
+              const color = isWin === null ? '#8b949e' : (isWin ? '#10b981' : '#ef4444')
+              ctx.fillStyle = color
+              ctx.strokeStyle = 'rgba(0,0,0,.55)'
+              ctx.beginPath()
+              ctx.rect(x - 4, y - 4, 8, 8)
+              ctx.fill()
+              ctx.stroke()
+              ctx.font = '10px ui-monospace, Consolas, monospace'
+              ctx.textAlign = 'center'
+              ctx.textBaseline = 'top'
+              ctx.fillStyle = color
+              ctx.fillText('平', x, y + 7)
+            }
+          }
+
+          geoRef.current = { padL, plotW, barW, n, bars, width }
+        }
+
+        draw()
+        let observer = null
+        if (typeof ResizeObserver === 'function') {
+          observer = new ResizeObserver(() => draw())
+          observer.observe(host)
+        }
+        return () => {
+          if (observer !== null) observer.disconnect()
+        }
+      }, [geomKey, markers, freq, height])
+
+      const onMove = (event) => {
+        const geo = geoRef.current
+        if (geo === null) return
+        const rect = event.currentTarget.getBoundingClientRect()
+        const x = event.clientX - rect.left
+        const i = Math.floor((x - geo.padL) / geo.barW)
+        if (i < 0 || i >= geo.n) {
+          setTip(null)
+          return
+        }
+        const bar = geo.bars[i]
+        const text = [String(bar.t).slice(0, 16),
+          '开 ' + fmtTick(bar.o) + '　高 ' + fmtTick(bar.h),
+          '低 ' + fmtTick(bar.l) + '　收 ' + fmtTick(bar.c),
+          bar.v === null ? null : '量 ' + Number(bar.v).toLocaleString('zh-CN', { maximumFractionDigits: 2 }),
+        ].filter((line) => line !== null).join('\n')
+        setTip({ x: geo.padL + (i + 0.5) * geo.barW, text, width: geo.width })
+      }
+
+      /* 自证钩子：标注落在**第几根** K 线上、什么价 —— 供 CDP/审计逐项核对，不靠肉眼。 */
+      const markerInfo = useMemo(() => {
+        if (bars.length === 0) return ''
+        const stepMs = TRADE_FREQ_MS[freq] ?? 14400000
+        const firstMs = parseNaiveMs(bars[0].t) ?? 0
+        return JSON.stringify(markers.map((mark) => {
+          const raw = Math.floor((mark.ms - firstMs) / stepMs + 0.0001)
+          const i = Math.max(0, Math.min(bars.length - 1, raw))
+          return {
+            kind: mark.kind,
+            dir: mark.dir,
+            price: mark.price,
+            ms: mark.ms,
+            i,
+            bar: bars[i].t,
+            barOpen: bars[i].o,
+          }
+        }))
+      }, [bars, markers, freq])
+
+      return h('div', {
+        className: 'adc-candlewrap',
+        ref: hostRef,
+        onMouseMove: onMove,
+        onMouseLeave: () => setTip(null),
+        'data-kline-bars': String(bars.length),
+        'data-kline-markers': markerInfo,
+      }, [
+        h('canvas', { key: 'c' }),
+        tip === null ? null : h('div', {
+          key: 'cross',
+          className: 'adc-candlecross',
+          style: { left: Math.round(tip.x) + 'px' },
+        }),
+        tip === null ? null : h('div', {
+          key: 'tip',
+          className: 'adc-candletip',
+          style: {
+            left: Math.round(Math.min(tip.x + 12, Math.max(8, tip.width - 190))) + 'px',
+            top: '8px',
+          },
+        }, tip.text),
+      ])
+    }
+
+    /** 单笔交易复盘弹窗：该标的的蜡烛图 + 开/平标注 + 持仓区间高亮 + 周期切换 + 上/下一笔。 */
+    function TradeKlineModal({ row, index, total, defaultFreq, onStep, onClose }) {
+      const trip = row?.trip ?? null
+      const [freq, setFreq] = useState(defaultFreq)
+      const [pad, setPad] = useState(60)
+      const [state, setState] = useState({ loading: true, error: null, payload: null, bars: [] })
+      /* 三个常用周期 + 策略自己的周期（1m/5m 策略不会被硬拽到 1h） */
+      const freqChoices = useMemo(() => {
+        const list = TRADE_FREQS.slice()
+        if (!list.includes(defaultFreq)) list.push(defaultFreq)
+        return list
+      }, [defaultFreq])
+
+      const win = useMemo(() => {
+        const barMs = TRADE_FREQ_MS[freq] ?? 14400000
+        const openMs = trip === null ? row.ms : trip.openMs
+        const closeMs = trip === null ? (row.kind === 'close' ? row.ms : null) : trip.closeMs
+        const spanBars = closeMs === null ? 0 : Math.max(0, Math.ceil((closeMs - openMs) / barMs))
+        let padBars = pad
+        if (spanBars + padBars * 2 > 1400) padBars = Math.max(8, Math.floor((1400 - spanBars) / 2))
+        const startMs = Math.floor(openMs / barMs) * barMs - padBars * barMs
+        const endMs = closeMs === null
+          ? openMs + padBars * barMs
+          : Math.ceil(closeMs / barMs) * barMs + padBars * barMs
+        return { startMs, endMs, start: utcDay(startMs), end: utcDay(endMs), barMs }
+      }, [row, trip, freq, pad])
+
+      useEffect(() => {
+        let alive = true
+        setState({ loading: true, error: null, payload: null, bars: [] })
+        const query = '/kline?symbol=' + encodeURIComponent(row.symbol) + '&freq=' + freq
+          + '&start=' + win.start + '&end=' + win.end + '&limit=1500'
+        apiGet(query)
+          .then((payload) => {
+            if (!alive) return
+            const all = Array.isArray(payload?.bars) ? payload.bars : []
+            const bars = all.filter((bar) => {
+              const ms = parseNaiveMs(bar.t)
+              return ms !== null && ms >= win.startMs && ms <= win.endMs + win.barMs
+            })
+            setState({ loading: false, error: null, payload, bars })
+          })
+          .catch((error) => {
+            if (!alive) return
+            setState({
+              loading: false,
+              error: String(error && error.message !== undefined ? error.message : error),
+              payload: error?.payload ?? null,
+              bars: [],
+            })
+          })
+        return () => { alive = false }
+      }, [row.symbol, freq, win.start, win.end])
+
+      useEffect(() => {
+        const onKey = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            onClose()
+          } else if (event.key === 'ArrowLeft') {
+            event.preventDefault()
+            onStep(-1)
+          } else if (event.key === 'ArrowRight') {
+            event.preventDefault()
+            onStep(1)
+          }
+        }
+        window.addEventListener('keydown', onKey)
+        return () => window.removeEventListener('keydown', onKey)
+      }, [onClose, onStep])
+
+      const markers = useMemo(() => {
+        if (trip === null) {
+          return [{
+            ms: row.ms,
+            price: row.price,
+            kind: row.kind,
+            dir: row.dir,
+            pnl: row.pnl,
+          }]
+        }
+        return [
+          { ms: trip.openMs, price: trip.openPx, kind: 'open', dir: trip.dir, pnl: null },
+          { ms: trip.closeMs, price: trip.closePx, kind: 'close', dir: trip.dir, pnl: trip.pnl },
+        ]
+      }, [row, trip])
+
+      const closeLabel = row.kind === 'close' ? '平' : '开'
+      const pnlText = (() => {
+        if (trip !== null && trip.pnl !== null) {
+          return (trip.pnl >= 0 ? '+' : '') + fmtMoney(trip.pnl)
+            + (trip.priceRet === null ? '' : '（价差 ' + fmtPct(trip.priceRet) + '）')
+        }
+        if (row.pnl !== null) return (row.pnl >= 0 ? '+' : '') + fmtMoney(row.pnl)
+        return '—'
+      })()
+
+      const body = () => {
+        if (state.loading) {
+          return h('div', { className: 'adc-empty', key: 'loading', style: { padding: '28px 4px' } }, '正在取 K 线…')
+        }
+        if (state.error !== null) {
+          return h('div', { key: 'err', 'data-role': 'kline-error' }, [
+            h('div', { className: 'adc-banner bad', key: 'b' }, [
+              h('div', { key: 'a' }, '缺 K 线：' + row.symbol + ' ' + freq + '（' + win.start + ' ~ ' + win.end + '）'),
+              h('div', { key: 'c' }, state.error),
+            ]),
+            h('div', { key: 'cmd', className: 'adc-note' }, '取数命令（本机可直接跑）：'),
+            h('pre', { key: 'p', className: 'adc-pre' },
+              'md_tools crypto query --symbol ' + row.symbol + ' --freq ' + freq
+              + ' --start ' + win.start + ' --end ' + win.end + ' --out 报告\\仪表台\\基准\\'
+              + row.symbol + '_' + freq + '.csv'),
+            h('div', { key: 'n', className: 'adc-note' }, '没有画假蜡烛 —— 缺就是缺。'),
+          ])
+        }
+        if (state.bars.length === 0) {
+          return h('div', { className: 'adc-empty', key: 'none', style: { padding: '28px 4px' }, 'data-role': 'kline-error' },
+            '这段区间没有 K 线（源数据只到 ' + (state.payload?.first ?? '?') + ' 附近）')
+        }
+        return h(CandleCanvas, {
+          key: 'c',
+          bars: state.bars,
+          freq,
+          markers,
+          height: 380,
+        })
+      }
+
+      return h('div', {
+        className: 'adc-mask',
+        key: 'mask',
+        'data-role': 'trade-kline-modal',
+        onMouseDown: (event) => {
+          if (event.target === event.currentTarget) onClose()
+        },
+      }, h('div', { className: 'adc-modal' }, [
+        h('div', { className: 'adc-modalhead', key: 'head' }, [
+          h('div', { key: 'l' }, [
+            h('div', { className: 'adc-modaltitle', key: 't' },
+              '交易复盘 · ' + row.symbol + ' · ' + row.label),
+            h('div', { className: 'adc-modaldetail', key: 'd' }, [
+              h('span', { key: 'a' }, '开 ' + (trip === null && row.kind === 'close' ? '（无配对开仓）' : '')
+                + (trip === null ? (row.kind === 'open' ? String(row.time).slice(0, 16) : '—') : utcStamp(trip.openMs))
+                + ' @ ' + fmtTradePx(trip === null ? (row.kind === 'open' ? row.price : null) : trip.openPx)),
+              h('span', { key: 'b' }, '平 ' + (trip === null
+                ? (row.kind === 'close' ? String(row.time).slice(0, 16) + ' @ ' + fmtTradePx(row.price) : '仍未平（数据终点）')
+                : utcStamp(trip.closeMs) + ' @ ' + fmtTradePx(trip.closePx))),
+              h('span', { key: 'c' }, '数量 ' + fmtTradeQty(trip === null ? row.size : trip.size)),
+              h('span', { key: 'e' }, '费 ' + fmtMoney(trip === null ? row.fee : trip.fee)),
+              h('span', { key: 'f' }, '盈亏 ' + pnlText),
+              h('span', { key: 'g' }, '持仓 ' + fmtHold(trip === null ? null : trip.holdMs)),
+            ]),
+          ]),
+          h('div', { className: 'adc-modalnav', key: 'nav' }, [
+            h('span', { key: 'pos', className: 'adc-inline-note' }, (index + 1) + ' / ' + total),
+            h('button', {
+              key: 'prev',
+              type: 'button',
+              className: 'adc-btn',
+              disabled: index <= 0,
+              onClick: () => onStep(-1),
+            }, '← 上一笔'),
+            h('button', {
+              key: 'next',
+              type: 'button',
+              className: 'adc-btn',
+              disabled: index >= total - 1,
+              onClick: () => onStep(1),
+            }, '下一笔 →'),
+            h('button', { key: 'x', type: 'button', className: 'adc-btn', onClick: onClose }, '关闭（Esc）'),
+          ]),
+        ]),
+        h('div', { className: 'adc-modaltools', key: 'tools' }, [
+          h('span', { key: 'l', className: 'adc-inline-note' }, '周期：'),
+          ...freqChoices.map((name) => h('button', {
+            key: name,
+            type: 'button',
+            className: 'adc-btn',
+            'aria-pressed': freq === name ? 'true' : 'false',
+            'data-kline-freq': name,
+            onClick: () => setFreq(name),
+          }, name)),
+          h('span', { key: 'p', className: 'adc-inline-note', style: { marginLeft: '10px' } }, '前后各：'),
+          ...TRADE_PAD_OPTIONS.map((n) => h('button', {
+            key: String(n),
+            type: 'button',
+            className: 'adc-btn',
+            'aria-pressed': pad === n ? 'true' : 'false',
+            onClick: () => setPad(n),
+          }, n + ' 根')),
+          h('span', { key: 'cov', className: 'adc-inline-note', style: { marginLeft: 'auto' } },
+            state.payload === null || state.error !== null
+              ? ''
+              : '图上 ' + state.bars.length + ' 根 · 源 ' + state.payload.count + ' 根 · '
+                + String(state.payload.first ?? '').slice(0, 16)
+                + ' ~ ' + String(state.payload.last ?? '').slice(0, 16)
+                + (state.payload.cached === true ? ' · 缓存命中' : '')),
+        ]),
+        body(),
+        h('div', { className: 'adc-candlelegend', key: 'legend' }, [
+          h('span', { key: 'a' }, '▲ 开多（蓝）　▼ 开空（橙）'),
+          h('span', { key: 'b' }, '■ 平仓（盈绿 / 亏红）'),
+          h('span', { key: 'c' }, '浅蓝底 = 持仓区间（开→平）'),
+          h('span', { key: 'd' }, 'K 线涨绿跌红 · 时间轴为 UTC（加密域口径）'),
+        ]),
+        h('details', { className: 'adc-modaljson', key: 'json' }, [
+          h('summary', { key: 's' }, '原始 trades.json 记录（逐项核对用）'),
+          h('pre', { key: 'p', className: 'adc-pre' },
+            JSON.stringify(trip === null ? [row.raw] : [trip.openRow.raw, trip.closeRow.raw], null, 1)),
+        ]),
+      ]))
+    }
+
     const COLORS = ['#3b82f6', '#f59e0b', '#8b5cf6', '#10b981', '#ef4444']
 
-    /* --------------------------------------------- 交互图（uPlot，按需加载） */
+    /**
+     * 解析「标的日线」CSV（engine 的 /api/benchmarks 列出的文件）：取 `ts`/`date` 列与 `close` 列。
+     * 不做插值、不补点：缺的日子交给对齐逻辑用前值填充（与老板口径一致）。
+     */
+    function parseSeriesCsv(text) {
+      const rows = String(text ?? '').split(/\r?\n/).filter((row) => row.trim() !== '')
+      if (rows.length < 2) return []
+      const header = rows[0].split(',').map((cell) => cell.trim().toLowerCase())
+      const iTs = header.findIndex((cell) => cell === 'ts' || cell === 'date' || cell === 'time')
+      const iValue = header.findIndex((cell) => cell === 'close' || cell === 'value' || cell === 'price' || cell === 'equity')
+      if (iTs < 0 || iValue < 0) return []
+      const out = []
+      for (let i = 1; i < rows.length; i += 1) {
+        const cells = rows[i].split(',')
+        const date = String(cells[iTs] ?? '').slice(0, 10)
+        const value = Number(cells[iValue])
+        if (date.length === 10 && Number.isFinite(value)) out.push([date, value])
+      }
+      return out
+    }
 
-    /** uPlot 的包内 chunk（与 K 线看板同样是「UMD + __ModuleLoader__ 外壳」，不走 npm）。 */
-    const UPLOT_CHUNK = './client.vendor-uplot.js'
-    let uplotPromise = null
+    /* --------------------------------------------------- 交互图（uPlot 内联） */
 
-    /** 懒加载 uPlot：首次画图才拉 chunk；失败可重试，且调用方会退回手写 SVG。 */
+    /**
+     * uPlot 1.6.31 直接内联（MIT，见 `ui/vendor/LICENSE-uplot.txt`）。
+     *
+     * 为什么不再走 `require.async('./client.vendor-uplot.js')`：DSH 的 client module loader 会把这个
+     * 文件当 bundle 拉下来，但要求 bundle 用**包全名 id**（`@local/dsh-adata-console-ui/client.vendor-uplot.js`）
+     * 经 `__ModuleLoader__.load` 注册；相对 id 注册不进去 ⇒ 运行时报
+     * 「loaded without registering … via __ModuleLoader__.load」并退回静态曲线（老板 2026-12-03 截图即此）。
+     * 内联后没有第二份文件、没有 id 解析，DSH 与独立服务行为完全一致。
+     */
+    let uplotLib = null
+    function uplotInline() {
+      if (uplotLib !== null) return uplotLib
+      /* ↓↓↓ 以下为 vendor/uPlot.iife.min.js 原样内联（只多包一层函数作用域） ↓↓↓ */
+/*! https://github.com/leeoniya/uPlot (v1.6.31) */
+var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="height",i="top",o="bottom",s="left",r="right",u="#000",a=u+"0",f="mousemove",c="mousedown",h="mouseup",d="mouseenter",p="mouseleave",m="dblclick",g="change",x="dppxchange",w="--",_="undefined"!=typeof window,b=_?document:null,v=_?window:null,k=_?navigator:null;let y,M;function S(e,l){if(null!=l){let t=e.classList;!t.contains(l)&&t.add(l)}}function E(e,l){let t=e.classList;t.contains(l)&&t.remove(l)}function T(e,l,t){e.style[l]=t+"px"}function z(e,l,t,n){let i=b.createElement(e);return null!=l&&S(i,l),null!=t&&t.insertBefore(i,n),i}function D(e,l){return z("div",e,l)}const P=new WeakMap;function A(l,t,n,i,o){let s="translate("+t+"px,"+n+"px)";s!=P.get(l)&&(l.style.transform=s,P.set(l,s),0>t||0>n||t>i||n>o?S(l,e):E(l,e))}const W=new WeakMap;function Y(e,l,t){let n=l+t;n!=W.get(e)&&(W.set(e,n),e.style.background=l,e.style.borderColor=t)}const C=new WeakMap;function F(e,l,t,n){let i=l+""+t;i!=C.get(e)&&(C.set(e,i),e.style.height=t+"px",e.style.width=l+"px",e.style.marginLeft=n?-l/2+"px":0,e.style.marginTop=n?-t/2+"px":0)}const H={passive:!0},R={...H,capture:!0};function G(e,l,t,n){l.addEventListener(e,t,n?R:H)}function I(e,l,t){l.removeEventListener(e,t,H)}function O(e,l,t,n){let i;t=t||0;let o=2147483647>=(n=n||l.length-1);for(;n-t>1;)i=o?t+n>>1:te((t+n)/2),e>l[i]?t=i:n=i;return e-l[t]>l[n]-e?n:t}function L(e,l,t,n){for(let i=1==n?l:t;i>=l&&t>=i;i+=n)if(null!=e[i])return i;return-1}function N(e,l,t,n){let i=ue(e),o=ue(l);e==l&&(-1==i?(e*=t,l/=t):(e/=t,l*=t));let s=10==t?ae:fe,r=1==o?ie:te,u=(1==i?te:ie)(s(le(e))),a=r(s(le(l))),f=re(t,u),c=re(t,a);return 10==t&&(0>u&&(f=Ee(f,-u)),0>a&&(c=Ee(c,-a))),n||2==t?(e=f*i,l=c*o):(e=Se(e,f),l=Me(l,c)),[e,l]}function j(e,l,t,n){let i=N(e,l,t,n);return 0==e&&(i[0]=0),0==l&&(i[1]=0),i}_&&function e(){let l=devicePixelRatio;y!=l&&(y=l,M&&I(g,M,e),M=matchMedia(`(min-resolution: ${y-.001}dppx) and (max-resolution: ${y+.001}dppx)`),G(g,M,e),v.dispatchEvent(new CustomEvent(x)))}();const U=.1,B={mode:3,pad:U},V={pad:0,soft:null,mode:0},$={min:V,max:V};function J(e,l,t,n){return He(t)?K(e,l,t):(V.pad=t,V.soft=n?0:null,V.mode=n?3:0,K(e,l,$))}function q(e,l){return null==e?l:e}function K(e,l,t){let n=t.min,i=t.max,o=q(n.pad,0),s=q(i.pad,0),r=q(n.hard,-he),u=q(i.hard,he),a=q(n.soft,he),f=q(i.soft,-he),c=q(n.mode,0),h=q(i.mode,0),d=l-e,p=ae(d),m=se(le(e),le(l)),g=ae(m),x=le(g-p);(1e-24>d||x>10)&&(d=0,0!=e&&0!=l||(d=1e-24,2==c&&a!=he&&(o=0),2==h&&f!=-he&&(s=0)));let w=d||m||1e3,_=ae(w),b=re(10,te(_)),v=Ee(Se(e-w*(0==d?0==e?.1:1:o),b/10),24),k=a>e||1!=c&&(3!=c||v>a)&&(2!=c||a>v)?he:a,y=se(r,k>v&&e>=k?k:oe(k,v)),M=Ee(Me(l+w*(0==d?0==l?.1:1:s),b/10),24),S=l>f||1!=h&&(3!=h||f>M)&&(2!=h||M>f)?-he:f,E=oe(u,M>S&&S>=l?S:se(S,M));return y==E&&0==y&&(E=100),[y,E]}const X=new Intl.NumberFormat(_?k.language:"en-US"),Z=e=>X.format(e),Q=Math,ee=Q.PI,le=Q.abs,te=Q.floor,ne=Q.round,ie=Q.ceil,oe=Q.min,se=Q.max,re=Q.pow,ue=Q.sign,ae=Q.log10,fe=Q.log2,ce=(e,l=1)=>Q.asinh(e/l),he=1/0;function de(e){return 1+(0|ae((e^e>>31)-(e>>31)))}function pe(e,l,t){return oe(se(e,l),t)}function me(e){return"function"==typeof e?e:()=>e}const ge=e=>e,xe=(e,l)=>l,we=()=>null,_e=()=>!0,be=(e,l)=>e==l,ve=/\.\d*?(?=9{6,}|0{6,})/gm,ke=e=>{if(Ce(e)||Te.has(e))return e;const l=""+e,t=l.match(ve);if(null==t)return e;let n=t[0].length-1;if(-1!=l.indexOf("e-")){let[e,t]=l.split("e");return+`${ke(e)}e${t}`}return Ee(e,n)};function ye(e,l){return ke(Ee(ke(e/l))*l)}function Me(e,l){return ke(ie(ke(e/l))*l)}function Se(e,l){return ke(te(ke(e/l))*l)}function Ee(e,l=0){if(Ce(e))return e;let t=10**l;return ne(e*t*(1+Number.EPSILON))/t}const Te=new Map;function ze(e){return((""+e).split(".")[1]||"").length}function De(e,l,t,n){let i=[],o=n.map(ze);for(let s=l;t>s;s++){let l=le(s),t=Ee(re(e,s),l);for(let r=0;n.length>r;r++){let u=10==e?+`${n[r]}e${s}`:n[r]*t,a=(0>s?l:0)+(o[r]>s?o[r]:0),f=10==e?u:Ee(u,a);i.push(f),Te.set(f,a)}}return i}const Pe={},Ae=[],We=[null,null],Ye=Array.isArray,Ce=Number.isInteger;function Fe(e){return"string"==typeof e}function He(e){let l=!1;if(null!=e){let t=e.constructor;l=null==t||t==Object}return l}function Re(e){return null!=e&&"object"==typeof e}const Ge=Object.getPrototypeOf(Uint8Array),Ie="__proto__";function Oe(e,l=He){let t;if(Ye(e)){let n=e.find((e=>null!=e));if(Ye(n)||l(n)){t=Array(e.length);for(let n=0;e.length>n;n++)t[n]=Oe(e[n],l)}else t=e.slice()}else if(e instanceof Ge)t=e.slice();else if(l(e)){t={};for(let n in e)n!=Ie&&(t[n]=Oe(e[n],l))}else t=e;return t}function Le(e){let l=arguments;for(let t=1;l.length>t;t++){let n=l[t];for(let l in n)l!=Ie&&(He(e[l])?Le(e[l],Oe(n[l])):e[l]=Oe(n[l]))}return e}function Ne(e,l,t){for(let n,i=0,o=-1;l.length>i;i++){let s=l[i];if(s>o){for(n=s-1;n>=0&&null==e[n];)e[n--]=null;for(n=s+1;t>n&&null==e[n];)e[o=n++]=null}}}const je="undefined"==typeof queueMicrotask?e=>Promise.resolve().then(e):queueMicrotask,Ue=["January","February","March","April","May","June","July","August","September","October","November","December"],Be=["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];function Ve(e){return e.slice(0,3)}const $e=Be.map(Ve),Je=Ue.map(Ve),qe={MMMM:Ue,MMM:Je,WWWW:Be,WWW:$e};function Ke(e){return(10>e?"0":"")+e}const Xe={YYYY:e=>e.getFullYear(),YY:e=>(e.getFullYear()+"").slice(2),MMMM:(e,l)=>l.MMMM[e.getMonth()],MMM:(e,l)=>l.MMM[e.getMonth()],MM:e=>Ke(e.getMonth()+1),M:e=>e.getMonth()+1,DD:e=>Ke(e.getDate()),D:e=>e.getDate(),WWWW:(e,l)=>l.WWWW[e.getDay()],WWW:(e,l)=>l.WWW[e.getDay()],HH:e=>Ke(e.getHours()),H:e=>e.getHours(),h:e=>{let l=e.getHours();return 0==l?12:l>12?l-12:l},AA:e=>12>e.getHours()?"AM":"PM",aa:e=>12>e.getHours()?"am":"pm",a:e=>12>e.getHours()?"a":"p",mm:e=>Ke(e.getMinutes()),m:e=>e.getMinutes(),ss:e=>Ke(e.getSeconds()),s:e=>e.getSeconds(),fff:e=>function(e){return(10>e?"00":100>e?"0":"")+e}(e.getMilliseconds())};function Ze(e,l){l=l||qe;let t,n=[],i=/\{([a-z]+)\}|[^{]+/gi;for(;t=i.exec(e);)n.push("{"==t[0][0]?Xe[t[1]]:t[0]);return e=>{let t="";for(let i=0;n.length>i;i++)t+="string"==typeof n[i]?n[i]:n[i](e,l);return t}}const Qe=(new Intl.DateTimeFormat).resolvedOptions().timeZone,el=e=>e%1==0,ll=[1,2,2.5,5],tl=De(10,-32,0,ll),nl=De(10,0,32,ll),il=nl.filter(el),ol=tl.concat(nl),sl="{YYYY}",rl="\n"+sl,ul="{M}/{D}",al="\n"+ul,fl=al+"/{YY}",cl="{aa}",hl="{h}:{mm}"+cl,dl="\n"+hl,pl=":{ss}",ml=null;function gl(e){let l=1e3*e,t=60*l,n=60*t,i=24*n,o=30*i,s=365*i;return[(1==e?De(10,0,3,ll).filter(el):De(10,-3,0,ll)).concat([l,5*l,10*l,15*l,30*l,t,5*t,10*t,15*t,30*t,n,2*n,3*n,4*n,6*n,8*n,12*n,i,2*i,3*i,4*i,5*i,6*i,7*i,8*i,9*i,10*i,15*i,o,2*o,3*o,4*o,6*o,s,2*s,5*s,10*s,25*s,50*s,100*s]),[[s,sl,ml,ml,ml,ml,ml,ml,1],[28*i,"{MMM}",rl,ml,ml,ml,ml,ml,1],[i,ul,rl,ml,ml,ml,ml,ml,1],[n,"{h}"+cl,fl,ml,al,ml,ml,ml,1],[t,hl,fl,ml,al,ml,ml,ml,1],[l,pl,fl+" "+hl,ml,al+" "+hl,ml,dl,ml,1],[e,pl+".{fff}",fl+" "+hl,ml,al+" "+hl,ml,dl,ml,1]],function(l){return(r,u,a,f,c,h)=>{let d=[],p=c>=s,m=c>=o&&s>c,g=l(a),x=Ee(g*e,3),w=Sl(g.getFullYear(),p?0:g.getMonth(),m||p?1:g.getDate()),_=Ee(w*e,3);if(m||p){let t=m?c/o:0,n=p?c/s:0,i=x==_?x:Ee(Sl(w.getFullYear()+n,w.getMonth()+t,1)*e,3),r=new Date(ne(i/e)),u=r.getFullYear(),a=r.getMonth();for(let o=0;f>=i;o++){let s=Sl(u+n*o,a+t*o,1),r=s-l(Ee(s*e,3));i=Ee((+s+r)*e,3),i>f||d.push(i)}}else{let o=i>c?c:i,s=_+(te(a)-te(x))+Me(x-_,o);d.push(s);let p=l(s),m=p.getHours()+p.getMinutes()/t+p.getSeconds()/n,g=c/n,w=h/r.axes[u]._space;for(;s=Ee(s+c,1==e?0:3),f>=s;)if(g>1){let e=te(Ee(m+g,6))%24,t=l(s).getHours()-e;t>1&&(t=-1),s-=t*n,m=(m+g)%24,.7>Ee((s-d[d.length-1])/c,3)*w||d.push(s)}else d.push(s)}return d}}]}const[xl,wl,_l]=gl(1),[bl,vl,kl]=gl(.001);function yl(e,l){return e.map((e=>e.map(((t,n)=>0==n||8==n||null==t?t:l(1==n||0==e[8]?t:e[1]+t)))))}function Ml(e,l){return(t,n,i,o,s)=>{let r,u,a,f,c,h,d=l.find((e=>s>=e[0]))||l[l.length-1];return n.map((l=>{let t=e(l),n=t.getFullYear(),i=t.getMonth(),o=t.getDate(),s=t.getHours(),p=t.getMinutes(),m=t.getSeconds(),g=n!=r&&d[2]||i!=u&&d[3]||o!=a&&d[4]||s!=f&&d[5]||p!=c&&d[6]||m!=h&&d[7]||d[1];return r=n,u=i,a=o,f=s,c=p,h=m,g(t)}))}}function Sl(e,l,t){return new Date(e,l,t)}function El(e,l){return l(e)}function Tl(e,l){return(t,n,i,o)=>null==o?w:l(e(n))}De(2,-53,53,[1]);const zl={show:!0,live:!0,isolate:!1,mount:()=>{},markers:{show:!0,width:2,stroke:function(e,l){let t=e.series[l];return t.width?t.stroke(e,l):t.points.width?t.points.stroke(e,l):null},fill:function(e,l){return e.series[l].fill(e,l)},dash:"solid"},idx:null,idxs:null,values:[]},Dl=[0,0];function Pl(e,l,t,n=!0){return e=>{0==e.button&&(!n||e.target==l)&&t(e)}}function Al(e,l,t,n=!0){return e=>{(!n||e.target==l)&&t(e)}}const Wl={show:!0,x:!0,y:!0,lock:!1,move:function(e,l,t){return Dl[0]=l,Dl[1]=t,Dl},points:{one:!1,show:function(e,l){let i=e.cursor.points,o=D(),s=i.size(e,l);T(o,t,s),T(o,n,s);let r=s/-2;T(o,"marginLeft",r),T(o,"marginTop",r);let u=i.width(e,l,s);return u&&T(o,"borderWidth",u),o},size:function(e,l){return e.series[l].points.size},width:0,stroke:function(e,l){let t=e.series[l].points;return t._stroke||t._fill},fill:function(e,l){let t=e.series[l].points;return t._fill||t._stroke}},bind:{mousedown:Pl,mouseup:Pl,click:Pl,dblclick:Pl,mousemove:Al,mouseleave:Al,mouseenter:Al},drag:{setScale:!0,x:!0,y:!1,dist:0,uni:null,click:(e,l)=>{l.stopPropagation(),l.stopImmediatePropagation()},_x:!1,_y:!1},focus:{dist:(e,l,t,n,i)=>n-i,prox:-1,bias:0},hover:{skip:[void 0],prox:null,bias:0},left:-10,top:-10,idx:null,dataIdx:null,idxs:null,event:null},Yl={show:!0,stroke:"rgba(0,0,0,0.07)",width:2},Cl=Le({},Yl,{filter:xe}),Fl=Le({},Cl,{size:10}),Hl=Le({},Yl,{show:!1}),Rl='12px system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji"',Gl="bold "+Rl,Il={show:!0,scale:"x",stroke:u,space:50,gap:5,size:50,labelGap:0,labelSize:30,labelFont:Gl,side:2,grid:Cl,ticks:Fl,border:Hl,font:Rl,lineGap:1.5,rotate:0},Ol={show:!0,scale:"x",auto:!1,sorted:1,min:he,max:-he,idxs:[]};function Ll(e,l){return l.map((e=>null==e?"":Z(e)))}function Nl(e,l,t,n,i,o,s){let r=[],u=Te.get(i)||0;for(let e=t=s?t:Ee(Me(t,i),u);n>=e;e=Ee(e+i,u))r.push(Object.is(e,-0)?0:e);return r}function jl(e,l,t,n,i){const o=[],s=e.scales[e.axes[l].scale].log,r=te((10==s?ae:fe)(t));i=re(s,r),10==s&&(i=ol[O(i,ol)]);let u=t,a=i*s;10==s&&(a=ol[O(a,ol)]);do{o.push(u),u+=i,10!=s||Te.has(u)||(u=Ee(u,Te.get(i))),a>u||(a=(i=u)*s,10==s&&(a=ol[O(a,ol)]))}while(n>=u);return o}function Ul(e,l,t,n,i){let o=e.scales[e.axes[l].scale].asinh,s=n>o?jl(e,l,se(o,t),n,i):[o],r=0>n||t>0?[]:[0];return(-o>t?jl(e,l,se(o,-n),-t,i):[o]).reverse().map((e=>-e)).concat(r,s)}const Bl=/./,Vl=/[12357]/,$l=/[125]/,Jl=/1/,ql=(e,l,t,n)=>e.map(((e,i)=>4==l&&0==e||i%n==0&&t.test(e.toExponential()[0>e?1:0])?e:null));function Kl(e,l,t){let n=e.axes[t],i=n.scale,o=e.scales[i],s=e.valToPos,r=n._space,u=s(10,i),a=s(9,i)-u<r?s(7,i)-u<r?s(5,i)-u<r?Jl:$l:Vl:Bl;if(a==Jl){let e=le(s(1,i)-u);if(r>e)return ql(l.slice().reverse(),o.distr,a,ie(r/e)).reverse()}return ql(l,o.distr,a,1)}function Xl(e,l,t){let n=e.axes[t],i=n.scale,o=n._space,s=e.valToPos,r=le(s(1,i)-s(2,i));return o>r?ql(l.slice().reverse(),3,Bl,ie(o/r)).reverse():l}function Zl(e,l,t,n){return null==n?w:null==l?"":Z(l)}const Ql={show:!0,scale:"y",stroke:u,space:30,gap:5,size:50,labelGap:0,labelSize:30,labelFont:Gl,side:3,grid:Cl,ticks:Fl,border:Hl,font:Rl,lineGap:1.5,rotate:0},et={scale:null,auto:!0,sorted:0,min:he,max:-he},lt=(e,l,t,n,i)=>i,tt={show:!0,auto:!0,sorted:0,gaps:lt,alpha:1,facets:[Le({},et,{scale:"x"}),Le({},et,{scale:"y"})]},nt={scale:"y",auto:!0,sorted:0,show:!0,spanGaps:!1,gaps:lt,alpha:1,points:{show:function(e,l){let{scale:t,idxs:n}=e.series[0],i=e._data[0],o=e.valToPos(i[n[0]],t,!0),s=e.valToPos(i[n[1]],t,!0);return le(s-o)/(e.series[l].points.space*y)>=n[1]-n[0]},filter:null},values:null,min:he,max:-he,idxs:[],path:null,clip:null};function it(e,l,t){return t/10}const ot={time:!0,auto:!0,distr:1,log:10,asinh:1,min:null,max:null,dir:1,ori:0},st=Le({},ot,{time:!1,ori:1}),rt={};function ut(e){let l=rt[e];return l||(l={key:e,plots:[],sub(e){l.plots.push(e)},unsub(e){l.plots=l.plots.filter((l=>l!=e))},pub(e,t,n,i,o,s,r){for(let u=0;l.plots.length>u;u++)l.plots[u]!=t&&l.plots[u].pub(e,t,n,i,o,s,r)}},null!=e&&(rt[e]=l)),l}function at(e,l,t){const n=e.mode,i=e.series[l],o=2==n?e._data[l]:e._data,s=e.scales,r=e.bbox;let u=o[0],a=2==n?o[1]:o[l],f=2==n?s[i.facets[0].scale]:s[e.series[0].scale],c=2==n?s[i.facets[1].scale]:s[i.scale],h=r.left,d=r.top,p=r.width,m=r.height,g=e.valToPosH,x=e.valToPosV;return 0==f.ori?t(i,u,a,f,c,g,x,h,d,p,m,xt,_t,vt,yt,St):t(i,u,a,f,c,x,g,d,h,m,p,wt,bt,kt,Mt,Et)}function ft(e,l){let t=0,n=0,i=q(e.bands,Ae);for(let e=0;i.length>e;e++){let o=i[e];o.series[0]==l?t=o.dir:o.series[1]==l&&(n|=1==o.dir?1:2)}return[t,1==n?-1:2==n?1:3==n?2:0]}function ct(e,l,t,n,i){let o=e.series[l],s=e.scales[2==e.mode?o.facets[1].scale:o.scale];return-1==i?s.min:1==i?s.max:3==s.distr?1==s.dir?s.min:s.max:0}function ht(e,l,t,n,i,o){return at(e,l,((e,l,s,r,u,a,f,c,h,d,p)=>{let m=e.pxRound;const g=0==r.ori?_t:bt;let x,w;1==r.dir*(0==r.ori?1:-1)?(x=t,w=n):(x=n,w=t);let _=m(a(l[x],r,d,c)),b=m(f(s[x],u,p,h)),v=m(a(l[w],r,d,c)),k=m(f(1==o?u.max:u.min,u,p,h)),y=new Path2D(i);return g(y,v,k),g(y,_,k),g(y,_,b),y}))}function dt(e,l,t,n,i,o){let s=null;if(e.length>0){s=new Path2D;const r=0==l?vt:kt;let u=t;for(let l=0;e.length>l;l++){let t=e[l];if(t[1]>t[0]){let e=t[0]-u;e>0&&r(s,u,n,e,n+o),u=t[1]}}let a=t+i-u,f=10;a>0&&r(s,u,n-f/2,a,n+o+f)}return s}function pt(e,l,t,n,i,o,s){let r=[],u=e.length;for(let a=1==i?t:n;a>=t&&n>=a;a+=i)if(null===l[a]){let f=a,c=a;if(1==i)for(;++a<=n&&null===l[a];)c=a;else for(;--a>=t&&null===l[a];)c=a;let h=o(e[f]),d=c==f?h:o(e[c]),p=f-i;h=s>0||0>p||p>=u?h:o(e[p]);let m=c+i;d=0>s||0>m||m>=u?d:o(e[m]),h>d||r.push([h,d])}return r}function mt(e){return 0==e?ge:1==e?ne:l=>ye(l,e)}function gt(e){let l=0==e?xt:wt,t=0==e?(e,l,t,n,i,o)=>{e.arcTo(l,t,n,i,o)}:(e,l,t,n,i,o)=>{e.arcTo(t,l,i,n,o)},n=0==e?(e,l,t,n,i)=>{e.rect(l,t,n,i)}:(e,l,t,n,i)=>{e.rect(t,l,i,n)};return(e,i,o,s,r,u=0,a=0)=>{0==u&&0==a?n(e,i,o,s,r):(u=oe(u,s/2,r/2),a=oe(a,s/2,r/2),l(e,i+u,o),t(e,i+s,o,i+s,o+r,u),t(e,i+s,o+r,i,o+r,a),t(e,i,o+r,i,o,a),t(e,i,o,i+s,o,u),e.closePath())}}const xt=(e,l,t)=>{e.moveTo(l,t)},wt=(e,l,t)=>{e.moveTo(t,l)},_t=(e,l,t)=>{e.lineTo(l,t)},bt=(e,l,t)=>{e.lineTo(t,l)},vt=gt(0),kt=gt(1),yt=(e,l,t,n,i,o)=>{e.arc(l,t,n,i,o)},Mt=(e,l,t,n,i,o)=>{e.arc(t,l,n,i,o)},St=(e,l,t,n,i,o,s)=>{e.bezierCurveTo(l,t,n,i,o,s)},Et=(e,l,t,n,i,o,s)=>{e.bezierCurveTo(t,l,i,n,s,o)};function Tt(){return(e,l,t,n,i)=>at(e,l,((l,o,s,r,u,a,f,c,h,d,p)=>{let m,g,{pxRound:x,points:w}=l;0==r.ori?(m=xt,g=yt):(m=wt,g=Mt);const _=Ee(w.width*y,3);let b=(w.size-w.width)/2*y,v=Ee(2*b,3),k=new Path2D,M=new Path2D,{left:S,top:E,width:T,height:z}=e.bbox;vt(M,S-v,E-v,T+2*v,z+2*v);const D=e=>{if(null!=s[e]){let l=x(a(o[e],r,d,c)),t=x(f(s[e],u,p,h));m(k,l+b,t),g(k,l,t,b,0,2*ee)}};if(i)i.forEach(D);else for(let e=t;n>=e;e++)D(e);return{stroke:_>0?k:null,fill:k,clip:M,flags:3}}))}function zt(e){return(l,t,n,i,o,s)=>{n!=i&&(o!=n&&s!=n&&e(l,t,n),o!=i&&s!=i&&e(l,t,i),e(l,t,s))}}const Dt=zt(_t),Pt=zt(bt);function At(e){const l=q(e?.alignGaps,0);return(e,t,n,i)=>at(e,t,((o,s,r,u,a,f,c,h,d,p,m)=>{let g,x,w=o.pxRound,_=e=>w(f(e,u,p,h)),b=e=>w(c(e,a,m,d));0==u.ori?(g=_t,x=Dt):(g=bt,x=Pt);const v=u.dir*(0==u.ori?1:-1),k={stroke:new Path2D,fill:null,clip:null,band:null,gaps:null,flags:1},y=k.stroke;let M,S,E,T=he,z=-he,D=_(s[1==v?n:i]),P=L(r,n,i,1*v),A=L(r,n,i,-1*v),W=_(s[P]),Y=_(s[A]),C=!1;for(let e=1==v?n:i;e>=n&&i>=e;e+=v){let l=_(s[e]),t=r[e];l==D?null!=t?(S=b(t),T==he&&(g(y,l,S),M=S),T=oe(S,T),z=se(S,z)):null===t&&(C=!0):(T!=he&&(x(y,D,T,z,M,S),E=D),null!=t?(S=b(t),g(y,l,S),T=z=M=S):(T=he,z=-he,null===t&&(C=!0)),D=l)}T!=he&&T!=z&&E!=D&&x(y,D,T,z,M,S);let[F,H]=ft(e,t);if(null!=o.fill||0!=F){let l=k.fill=new Path2D(y),n=b(o.fillTo(e,t,o.min,o.max,F));g(l,Y,n),g(l,W,n)}if(!o.spanGaps){let a=[];C&&a.push(...pt(s,r,n,i,v,_,l)),k.gaps=a=o.gaps(e,t,n,i,a),k.clip=dt(a,u.ori,h,d,p,m)}return 0!=H&&(k.band=2==H?[ht(e,t,n,i,y,-1),ht(e,t,n,i,y,1)]:ht(e,t,n,i,y,H)),k}))}function Wt(e,l,t,n,i,o,s=he){if(e.length>1){let r=null;for(let u=0,a=1/0;e.length>u;u++)if(void 0!==l[u]){if(null!=r){let l=le(e[u]-e[r]);a>l&&(a=l,s=le(t(e[u],n,i,o)-t(e[r],n,i,o)))}r=u}}return s}function Yt(e,l,t,n,i){const o=e.length;if(2>o)return null;const s=new Path2D;if(t(s,e[0],l[0]),2==o)n(s,e[1],l[1]);else{let t=Array(o),n=Array(o-1),r=Array(o-1),u=Array(o-1);for(let t=0;o-1>t;t++)r[t]=l[t+1]-l[t],u[t]=e[t+1]-e[t],n[t]=r[t]/u[t];t[0]=n[0];for(let e=1;o-1>e;e++)0===n[e]||0===n[e-1]||n[e-1]>0!=n[e]>0?t[e]=0:(t[e]=3*(u[e-1]+u[e])/((2*u[e]+u[e-1])/n[e-1]+(u[e]+2*u[e-1])/n[e]),isFinite(t[e])||(t[e]=0));t[o-1]=n[o-2];for(let n=0;o-1>n;n++)i(s,e[n]+u[n]/3,l[n]+t[n]*u[n]/3,e[n+1]-u[n]/3,l[n+1]-t[n+1]*u[n]/3,e[n+1],l[n+1])}return s}const Ct=new Set;function Ft(){for(let e of Ct)e.syncRect(!0)}_&&(G("resize",v,Ft),G("scroll",v,Ft,!0),G(x,v,(()=>{Kt.pxRatio=y})));const Ht=At(),Rt=Tt();function Gt(e,l,t,n){return(n?[e[0],e[1]].concat(e.slice(2)):[e[0]].concat(e.slice(1))).map(((e,n)=>It(e,n,l,t)))}function It(e,l,t,n){return Le({},0==l?t:n,e)}function Ot(e,l,t){return null==l?We:[l,t]}const Lt=Ot;function Nt(e,l,t){return null==l?We:J(l,t,U,!0)}function jt(e,l,t,n){return null==l?We:N(l,t,e.scales[n].log,!1)}const Ut=jt;function Bt(e,l,t,n){return null==l?We:j(l,t,e.scales[n].log,!1)}const Vt=Bt;function $t(e,l,t,n,i){let o=se(de(e),de(l)),s=l-e,r=O(i/n*s,t);do{let e=t[r],l=n*e/s;if(l>=i&&17>=o+(5>e?Te.get(e):0))return[e,l]}while(++r<t.length);return[0,0]}function Jt(e){let l,t;return[e=e.replace(/(\d+)px/,((e,n)=>(l=ne((t=+n)*y))+"px")),l,t]}function qt(e){e.show&&[e.font,e.labelFont].forEach((e=>{let l=Ee(e[2]*y,1);e[0]=e[0].replace(/[0-9.]+px/,l+"px"),e[1]=l}))}function Kt(u,g,_){const k={mode:q(u.mode,1)},M=k.mode;function P(e,l){return((3==l.distr?ae(e>0?e:l.clamp(k,e,l.min,l.max,l.key)):4==l.distr?ce(e,l.asinh):100==l.distr?l.fwd(e):e)-l._min)/(l._max-l._min)}function W(e,l,t,n){let i=P(e,l);return n+t*(-1==l.dir?1-i:i)}function C(e,l,t,n){let i=P(e,l);return n+t*(-1==l.dir?i:1-i)}function H(e,l,t,n){return 0==l.ori?W(e,l,t,n):C(e,l,t,n)}k.valToPosH=W,k.valToPosV=C;let R=!1;k.status=0;const L=k.root=D("uplot");null!=u.id&&(L.id=u.id),S(L,u.class),u.title&&(D("u-title",L).textContent=u.title);const V=z("canvas"),$=k.ctx=V.getContext("2d"),K=D("u-wrap",L);G("click",K,(e=>{e.target===Z&&(Hn!=Wn||Rn!=Yn)&&Vn.click(k,e)}),!0);const X=k.under=D("u-under",K);K.appendChild(V);const Z=k.over=D("u-over",K),te=+q((u=Oe(u)).pxAlign,1),ue=mt(te);(u.plugins||[]).forEach((e=>{e.opts&&(u=e.opts(k,u)||u)}));const fe=u.ms||.001,de=k.series=1==M?Gt(u.series||[],Ol,nt,!1):function(e,l){return e.map(((e,t)=>0==t?{}:Le({},l,e)))}(u.series||[null],tt),ge=k.axes=Gt(u.axes||[],Il,Ql,!0),ve=k.scales={},ke=k.bands=u.bands||[];ke.forEach((e=>{e.fill=me(e.fill||null),e.dir=q(e.dir,-1)}));const Me=2==M?de[1].facets[0].scale:de[0].scale,Se={axes:function(){for(let e=0;ge.length>e;e++){let l=ge[e];if(!l.show||!l._show)continue;let t,n,u=l.side,a=u%2,f=l.stroke(k,e),c=0==u||3==u?-1:1;if(l.label){let e=ne((l._lpos+l.labelGap*c)*y);dn(l.labelFont[0],f,"center",2==u?i:o),$.save(),1==a?(t=n=0,$.translate(e,ne($l+ql/2)),$.rotate((3==u?-ee:ee)/2)):(t=ne(Vl+Jl/2),n=e),$.fillText(l.label,t,n),$.restore()}let[h,d]=l._found;if(0==d)continue;let p=ve[l.scale],m=0==a?Jl:ql,g=0==a?Vl:$l,x=ne(l.gap*y),w=l._splits,_=2==p.distr?w.map((e=>un[e])):w,b=2==p.distr?un[w[1]]-un[w[0]]:h,v=l.ticks,M=l.border,S=v.show?ne(v.size*y):0,E=l._rotate*-ee/180,T=ue(l._pos*y),z=T+(S+x)*c;n=0==a?z:0,t=1==a?z:0,dn(l.font[0],f,1==l.align?s:2==l.align?r:E>0?s:0>E?r:0==a?"center":3==u?r:s,E||1==a?"middle":2==u?i:o);let D=l.font[1]*l.lineGap,P=w.map((e=>ue(H(e,p,m,g)))),A=l._values;for(let e=0;A.length>e;e++){let l=A[e];if(null!=l){0==a?t=P[e]:n=P[e],l=""+l;let i=-1==l.indexOf("\n")?[l]:l.split(/\n/gm);for(let e=0;i.length>e;e++){let l=i[e];E?($.save(),$.translate(t,n+e*D),$.rotate(E),$.fillText(l,0,0),$.restore()):$.fillText(l,t,n+e*D)}}}v.show&&kn(P,v.filter(k,_,e,d,b),a,u,T,S,Ee(v.width*y,3),v.stroke(k,e),v.dash,v.cap);let W=l.grid;W.show&&kn(P,W.filter(k,_,e,d,b),a,0==a?2:1,0==a?$l:Vl,0==a?ql:Jl,Ee(W.width*y,3),W.stroke(k,e),W.dash,W.cap),M.show&&kn([T],[1],0==a?1:0,0==a?1:2,1==a?$l:Vl,1==a?ql:Jl,Ee(M.width*y,3),M.stroke(k,e),M.dash,M.cap)}zi("drawAxes")},series:function(){Wt>0&&(de.forEach(((e,l)=>{if(l>0&&e.show&&(gn(l,!1),gn(l,!0),null==e._paths)){rn!=e.alpha&&($.globalAlpha=rn=e.alpha);let t=2==M?[0,g[l][0].length-1]:function(e){let l=pe(Yt-1,0,Wt-1),t=pe(Ft+1,0,Wt-1);for(;null==e[l]&&l>0;)l--;for(;null==e[t]&&Wt-1>t;)t++;return[l,t]}(g[l]);e._paths=e.paths(k,l,t[0],t[1]),1!=rn&&($.globalAlpha=rn=1)}})),de.forEach(((e,l)=>{if(l>0&&e.show){rn!=e.alpha&&($.globalAlpha=rn=e.alpha),null!=e._paths&&xn(l,!1);{let t=null!=e._paths?e._paths.gaps:null,n=e.points.show(k,l,Yt,Ft,t),i=e.points.filter(k,l,n,t);(n||i)&&(e.points._paths=e.points.paths(k,l,Yt,Ft,i),xn(l,!0))}1!=rn&&($.globalAlpha=rn=1),zi("drawSeries",l)}})))}},De=(u.drawOrder||["axes","series"]).map((e=>Se[e]));function Ce(e){let l=ve[e];if(null==l){let t=(u.scales||Pe)[e]||Pe;if(null!=t.from)Ce(t.from),ve[e]=Le({},ve[t.from],t,{key:e});else{l=ve[e]=Le({},e==Me?ot:st,t),l.key=e;let n=l.time,i=l.range,o=Ye(i);if((e!=Me||2==M&&!n)&&(!o||null!=i[0]&&null!=i[1]||(i={min:null==i[0]?B:{mode:1,hard:i[0],soft:i[0]},max:null==i[1]?B:{mode:1,hard:i[1],soft:i[1]}},o=!1),!o&&He(i))){let e=i;i=(l,t,n)=>null==t?We:J(t,n,e)}l.range=me(i||(n?Lt:e==Me?3==l.distr?Ut:4==l.distr?Vt:Ot:3==l.distr?jt:4==l.distr?Bt:Nt)),l.auto=me(!o&&l.auto),l.clamp=me(l.clamp||it),l._min=l._max=null}}}Ce("x"),Ce("y"),1==M&&de.forEach((e=>{Ce(e.scale)})),ge.forEach((e=>{Ce(e.scale)}));for(let e in u.scales)Ce(e);const Ge=ve[Me],Ie=Ge.distr;let Ne,Ue;0==Ge.ori?(S(L,"u-hz"),Ne=W,Ue=C):(S(L,"u-vt"),Ne=C,Ue=W);const Be={};for(let e in ve){let l=ve[e];null==l.min&&null==l.max||(Be[e]={min:l.min,max:l.max},l.min=l.max=null)}const Ve=u.tzDate||(e=>new Date(ne(e/fe))),$e=u.fmtDate||Ze,Je=1==fe?_l(Ve):kl(Ve),qe=Ml(Ve,yl(1==fe?wl:vl,$e)),Ke=Tl(Ve,El("{YYYY}-{MM}-{DD} {h}:{mm}{aa}",$e)),Xe=[],Qe=k.legend=Le({},zl,u.legend),el=Qe.show,ll=Qe.markers;let tl,nl,sl;Qe.idxs=Xe,ll.width=me(ll.width),ll.dash=me(ll.dash),ll.stroke=me(ll.stroke),ll.fill=me(ll.fill);let rl,ul=[],al=[],fl=!1,cl={};if(Qe.live){const e=de[1]?de[1].values:null;fl=null!=e,rl=fl?e(k,1,0):{_:0};for(let e in rl)cl[e]=w}if(el)if(tl=z("table","u-legend",L),sl=z("tbody",null,tl),Qe.mount(k,tl),fl){nl=z("thead",null,tl,sl);let e=z("tr",null,nl);for(var hl in z("th",null,e),rl)z("th",l,e).textContent=hl}else S(tl,"u-inline"),Qe.live&&S(tl,"u-live");const dl={show:!0},pl={show:!1},ml=new Map;function gl(e,l,t,n=!0){const i=ml.get(l)||{},o=xt.bind[e](k,l,t,n);o&&(G(e,l,i[e]=o),ml.set(l,i))}function Sl(e,l){const t=ml.get(l)||{};for(let n in t)null!=e&&n!=e||(I(n,l,t[n]),delete t[n]);null==e&&ml.delete(l)}let Dl=0,Pl=0,Al=0,Yl=0,Cl=0,Fl=0,Hl=Cl,Rl=Fl,Gl=Al,Bl=Yl,Vl=0,$l=0,Jl=0,ql=0;k.bbox={};let et=!1,lt=!1,rt=!1,at=!1,ft=!1,ht=!1;function dt(e,l,t){(t||e!=k.width||l!=k.height)&&pt(e,l),Sn(!1),rt=!0,lt=!0,Nn()}function pt(e,l){k.width=Dl=Al=e,k.height=Pl=Yl=l,Cl=Fl=0,function(){let e=!1,l=!1,t=!1,n=!1;ge.forEach((i=>{if(i.show&&i._show){let{side:o,_size:s}=i,r=s+(null!=i.label?i.labelSize:0);r>0&&(o%2?(Al-=r,3==o?(Cl+=r,n=!0):t=!0):(Yl-=r,0==o?(Fl+=r,e=!0):l=!0))}})),zt[0]=e,zt[1]=t,zt[2]=l,zt[3]=n,Al-=At[1]+At[3],Cl+=At[3],Yl-=At[2]+At[0],Fl+=At[0]}(),function(){let e=Cl+Al,l=Fl+Yl,t=Cl,n=Fl;function i(i,o){switch(i){case 1:return e+=o,e-o;case 2:return l+=o,l-o;case 3:return t-=o,t+o;case 0:return n-=o,n+o}}ge.forEach((e=>{if(e.show&&e._show){let l=e.side;e._pos=i(l,e._size),null!=e.label&&(e._lpos=i(l,e.labelSize))}}))}();let t=k.bbox;Vl=t.left=ye(Cl*y,.5),$l=t.top=ye(Fl*y,.5),Jl=t.width=ye(Al*y,.5),ql=t.height=ye(Yl*y,.5)}const gt=3;k.setSize=function({width:e,height:l}){dt(e,l)};const xt=k.cursor=Le({},Wl,{drag:{y:2==M}},u.cursor);if(null==xt.dataIdx){let e=xt.hover,l=e.skip=new Set(e.skip??[]);l.add(void 0);let t=e.prox=me(e.prox),n=e.bias??=0;xt.dataIdx=(e,i,o,s)=>{if(0==i)return o;let r=o,u=t(e,i,o,s)??he,a=u>=0&&he>u,f=0==Ge.ori?Al:Yl,c=xt.left,h=g[0],d=g[i];if(l.has(d[o])){r=null;let e,t=null,i=null;if(0==n||-1==n)for(e=o;null==t&&e-- >0;)l.has(d[e])||(t=e);if(0==n||1==n)for(e=o;null==i&&e++<d.length;)l.has(d[e])||(i=e);if(null!=t||null!=i)if(a){let e=c-(null==t?-1/0:Ne(h[t],Ge,f,0)),l=(null==i?1/0:Ne(h[i],Ge,f,0))-c;e>l?l>u||(r=i):e>u||(r=t)}else r=null==i?t:null==t||o-t>i-o?i:t}else a&&le(c-Ne(h[o],Ge,f,0))>u&&(r=null);return r}}const wt=e=>{xt.event=e};xt.idxs=Xe,xt._lock=!1;let _t=xt.points;_t.show=me(_t.show),_t.size=me(_t.size),_t.stroke=me(_t.stroke),_t.width=me(_t.width),_t.fill=me(_t.fill);const bt=k.focus=Le({},u.focus||{alpha:.3},xt.focus),vt=bt.prox>=0,kt=vt&&_t.one;let yt=[],Mt=[],St=[];function Et(e,l){let t=_t.show(k,l);if(t)return S(t,"u-cursor-pt"),S(t,e.class),A(t,-10,-10,Al,Yl),Z.insertBefore(t,yt[l]),t}function Tt(t,n){if(1==M||n>0){let e=1==M&&ve[t.scale].time,l=t.value;t.value=e?Fe(l)?Tl(Ve,El(l,$e)):l||Ke:l||Zl,t.label=t.label||(e?"Time":"Value")}if(kt||n>0){t.width=null==t.width?1:t.width,t.paths=t.paths||Ht||we,t.fillTo=me(t.fillTo||ct),t.pxAlign=+q(t.pxAlign,te),t.pxRound=mt(t.pxAlign),t.stroke=me(t.stroke||null),t.fill=me(t.fill||null),t._stroke=t._fill=t._paths=t._focus=null;let e=function(e){return Ee(1*(3+2*(e||1)),3)}(se(1,t.width)),l=t.points=Le({},{size:e,width:se(1,.2*e),stroke:t.stroke,space:2*e,paths:Rt,_stroke:null,_fill:null},t.points);l.show=me(l.show),l.filter=me(l.filter),l.fill=me(l.fill),l.stroke=me(l.stroke),l.paths=me(l.paths),l.pxAlign=t.pxAlign}if(el){let i=function(t,n){if(0==n&&(fl||!Qe.live||2==M))return We;let i=[],o=z("tr","u-series",sl,sl.childNodes[n]);S(o,t.class),t.show||S(o,e);let s=z("th",null,o);if(ll.show){let e=D("u-marker",s);if(n>0){let l=ll.width(k,n);l&&(e.style.border=l+"px "+ll.dash(k,n)+" "+ll.stroke(k,n)),e.style.background=ll.fill(k,n)}}let r=D(l,s);for(var u in r.textContent=t.label,n>0&&(ll.show||(r.style.color=t.width>0?ll.stroke(k,n):ll.fill(k,n)),gl("click",s,(e=>{if(xt._lock)return;wt(e);let l=de.indexOf(t);if((e.ctrlKey||e.metaKey)!=Qe.isolate){let e=de.some(((e,t)=>t>0&&t!=l&&e.show));de.forEach(((t,n)=>{n>0&&Qn(n,e?n==l?dl:pl:dl,!0,Pi.setSeries)}))}else Qn(l,{show:!t.show},!0,Pi.setSeries)}),!1),vt&&gl(d,s,(e=>{xt._lock||(wt(e),Qn(de.indexOf(t),ni,!0,Pi.setSeries))}),!1)),rl){let e=z("td","u-value",o);e.textContent="--",i.push(e)}return[o,i]}(t,n);ul.splice(n,0,i[0]),al.splice(n,0,i[1]),Qe.values.push(null)}if(xt.show){Xe.splice(n,0,null);let e=null;kt?0==n&&(e=Et(t,n)):n>0&&(e=Et(t,n)),yt.splice(n,0,e),Mt.splice(n,0,0),St.splice(n,0,0)}zi("addSeries",n)}k.addSeries=function(e,l){l=null==l?de.length:l,e=1==M?It(e,l,Ol,nt):It(e,l,{},tt),de.splice(l,0,e),Tt(de[l],l)},k.delSeries=function(e){if(de.splice(e,1),el){Qe.values.splice(e,1),al.splice(e,1);let l=ul.splice(e,1)[0];Sl(null,l.firstChild),l.remove()}xt.show&&(Xe.splice(e,1),yt.splice(e,1)[0].remove(),Mt.splice(e,1),St.splice(e,1)),zi("delSeries",e)};const zt=[!1,!1,!1,!1];function Dt(e,l,t){let[n,i,o,s]=t,r=l%2,u=0;return 0==r&&(s||i)&&(u=0==l&&!n||2==l&&!o?ne(Il.size/3):0),1==r&&(n||o)&&(u=1==l&&!i||3==l&&!s?ne(Ql.size/2):0),u}const Pt=k.padding=(u.padding||[Dt,Dt,Dt,Dt]).map((e=>me(q(e,Dt)))),At=k._padding=Pt.map(((e,l)=>e(k,l,zt,0)));let Wt,Yt=null,Ft=null;const Kt=1==M?de[0].idxs:null;let Xt,Zt,Qt,en,ln,tn,nn,on,sn,rn,un=null,an=!1;function fn(e,l){if(k.data=k._data=g=null==e?[]:e,2==M){Wt=0;for(let e=1;de.length>e;e++)Wt+=g[e][0].length}else{0==g.length&&(k.data=k._data=g=[[]]),un=g[0],Wt=un.length;let e=g;if(2==Ie){e=g.slice();let l=e[0]=Array(Wt);for(let e=0;Wt>e;e++)l[e]=e}k._data=g=e}if(Sn(!0),zi("setData"),2==Ie&&(rt=!0),!1!==l){let e=Ge;e.auto(k,an)?cn():Zn(Me,e.min,e.max),at=at||xt.left>=0,ht=!0,Nn()}}function cn(){let e,l;an=!0,1==M&&(Wt>0?(Yt=Kt[0]=0,Ft=Kt[1]=Wt-1,e=g[0][Yt],l=g[0][Ft],2==Ie?(e=Yt,l=Ft):e==l&&(3==Ie?[e,l]=N(e,e,Ge.log,!1):4==Ie?[e,l]=j(e,e,Ge.log,!1):Ge.time?l=e+ne(86400/fe):[e,l]=J(e,l,U,!0))):(Yt=Kt[0]=e=null,Ft=Kt[1]=l=null)),Zn(Me,e,l)}function hn(e,l,t,n,i,o){e??=a,t??=Ae,n??="butt",i??=a,o??="round",e!=Xt&&($.strokeStyle=Xt=e),i!=Zt&&($.fillStyle=Zt=i),l!=Qt&&($.lineWidth=Qt=l),o!=ln&&($.lineJoin=ln=o),n!=tn&&($.lineCap=tn=n),t!=en&&$.setLineDash(en=t)}function dn(e,l,t,n){l!=Zt&&($.fillStyle=Zt=l),e!=nn&&($.font=nn=e),t!=on&&($.textAlign=on=t),n!=sn&&($.textBaseline=sn=n)}function pn(e,l,t,n,i=0){if(n.length>0&&e.auto(k,an)&&(null==l||null==l.min)){let l=q(Yt,0),o=q(Ft,n.length-1),s=null==t.min?3==e.distr?function(e,l,t){let n=he,i=-he;for(let o=l;t>=o;o++){let l=e[o];null!=l&&l>0&&(n>l&&(n=l),l>i&&(i=l))}return[n,i]}(n,l,o):function(e,l,t,n){let i=he,o=-he;if(1==n)i=e[l],o=e[t];else if(-1==n)i=e[t],o=e[l];else for(let n=l;t>=n;n++){let l=e[n];null!=l&&(i>l&&(i=l),l>o&&(o=l))}return[i,o]}(n,l,o,i):[t.min,t.max];e.min=oe(e.min,t.min=s[0]),e.max=se(e.max,t.max=s[1])}}k.setData=fn;const mn={min:null,max:null};function gn(e,l){let t=l?de[e].points:de[e];t._stroke=t.stroke(k,e),t._fill=t.fill(k,e)}function xn(e,l){let t=l?de[e].points:de[e],{stroke:n,fill:i,clip:o,flags:s,_stroke:r=t._stroke,_fill:u=t._fill,_width:a=t.width}=t._paths;a=Ee(a*y,3);let f=null,c=a%2/2;l&&null==u&&(u=a>0?"#fff":r);let h=1==t.pxAlign&&c>0;if(h&&$.translate(c,c),!l){let e=Vl-a/2,l=$l-a/2,t=Jl+a,n=ql+a;f=new Path2D,f.rect(e,l,t,n)}l?_n(r,a,t.dash,t.cap,u,n,i,s,o):function(e,l,t,n,i,o,s,r,u,a,f){let c=!1;0!=u&&ke.forEach(((h,d)=>{if(h.series[0]==e){let e,p=de[h.series[1]],m=g[h.series[1]],x=(p._paths||Pe).band;Ye(x)&&(x=1==h.dir?x[0]:x[1]);let w=null;p.show&&x&&function(e,l,t){for(l=q(l,0),t=q(t,e.length-1);t>=l;){if(null!=e[l])return!0;l++}return!1}(m,Yt,Ft)?(w=h.fill(k,d)||o,e=p._paths.clip):x=null,_n(l,t,n,i,w,s,r,u,a,f,e,x),c=!0}})),c||_n(l,t,n,i,o,s,r,u,a,f)}(e,r,a,t.dash,t.cap,u,n,i,s,f,o),h&&$.translate(-c,-c)}const wn=3;function _n(e,l,t,n,i,o,s,r,u,a,f,c){hn(e,l,t,n,i),(u||a||c)&&($.save(),u&&$.clip(u),a&&$.clip(a)),c?(r&wn)==wn?($.clip(c),f&&$.clip(f),vn(i,s),bn(e,o,l)):2&r?(vn(i,s),$.clip(c),bn(e,o,l)):1&r&&($.save(),$.clip(c),f&&$.clip(f),vn(i,s),$.restore(),bn(e,o,l)):(vn(i,s),bn(e,o,l)),(u||a||c)&&$.restore()}function bn(e,l,t){t>0&&(l instanceof Map?l.forEach(((e,l)=>{$.strokeStyle=Xt=l,$.stroke(e)})):null!=l&&e&&$.stroke(l))}function vn(e,l){l instanceof Map?l.forEach(((e,l)=>{$.fillStyle=Zt=l,$.fill(e)})):null!=l&&e&&$.fill(l)}function kn(e,l,t,n,i,o,s,r,u,a){let f=s%2/2;1==te&&$.translate(f,f),hn(r,s,u,a,r),$.beginPath();let c,h,d,p,m=i+(0==n||3==n?-o:o);0==t?(h=i,p=m):(c=i,d=m);for(let n=0;e.length>n;n++)null!=l[n]&&(0==t?c=d=e[n]:h=p=e[n],$.moveTo(c,h),$.lineTo(d,p));$.stroke(),1==te&&$.translate(-f,-f)}function yn(e){let l=!0;return ge.forEach(((t,n)=>{if(!t.show)return;let i=ve[t.scale];if(null==i.min)return void(t._show&&(l=!1,t._show=!1,Sn(!1)));t._show||(l=!1,t._show=!0,Sn(!1));let o=t.side,s=o%2,{min:r,max:u}=i,[a,f]=function(e,l,t,n){let i,o=ge[e];if(n>0){let s=o._space=o.space(k,e,l,t,n);i=$t(l,t,o._incrs=o.incrs(k,e,l,t,n,s),n,s)}else i=[0,0];return o._found=i}(n,r,u,0==s?Al:Yl);if(0==f)return;let c=t._splits=t.splits(k,n,r,u,a,f,2==i.distr),h=2==i.distr?c.map((e=>un[e])):c,d=2==i.distr?un[c[1]]-un[c[0]]:a,p=t._values=t.values(k,t.filter(k,h,n,f,d),n,f,d);t._rotate=2==o?t.rotate(k,p,n,f):0;let m=t._size;t._size=ie(t.size(k,p,n,e)),null!=m&&t._size!=m&&(l=!1)})),l}function Mn(e){let l=!0;return Pt.forEach(((t,n)=>{let i=t(k,n,zt,e);i!=At[n]&&(l=!1),At[n]=i})),l}function Sn(e){de.forEach(((l,t)=>{t>0&&(l._paths=null,e&&(1==M?(l.min=null,l.max=null):l.facets.forEach((e=>{e.min=null,e.max=null}))))}))}let En,Tn,zn,Dn,Pn,An,Wn,Yn,Cn,Fn,Hn,Rn,Gn=!1,In=!1,On=[];function Ln(){In=!1;for(let e=0;On.length>e;e++)zi(...On[e]);On.length=0}function Nn(){Gn||(je(jn),Gn=!0)}function jn(){if(et&&(function(){for(let e in ve){let l=ve[e];null==Be[e]&&(null==l.min||null!=Be[Me]&&l.auto(k,an))&&(Be[e]=mn)}for(let e in ve){let l=ve[e];null==Be[e]&&null!=l.from&&null!=Be[l.from]&&(Be[e]=mn)}null!=Be[Me]&&Sn(!0);let e={};for(let l in Be){let t=Be[l];if(null!=t){let n=e[l]=Oe(ve[l],Re);if(null!=t.min)Le(n,t);else if(l!=Me||2==M)if(0==Wt&&null==n.from){let e=n.range(k,null,null,l);n.min=e[0],n.max=e[1]}else n.min=he,n.max=-he}}if(Wt>0){de.forEach(((l,t)=>{if(1==M){let n=l.scale,i=Be[n];if(null==i)return;let o=e[n];if(0==t){let e=o.range(k,o.min,o.max,n);o.min=e[0],o.max=e[1],Yt=O(o.min,g[0]),Ft=O(o.max,g[0]),Ft-Yt>1&&(o.min>g[0][Yt]&&Yt++,g[0][Ft]>o.max&&Ft--),l.min=un[Yt],l.max=un[Ft]}else l.show&&l.auto&&pn(o,i,l,g[t],l.sorted);l.idxs[0]=Yt,l.idxs[1]=Ft}else if(t>0&&l.show&&l.auto){let[n,i]=l.facets,o=n.scale,s=i.scale,[r,u]=g[t],a=e[o],f=e[s];null!=a&&pn(a,Be[o],n,r,n.sorted),null!=f&&pn(f,Be[s],i,u,i.sorted),l.min=i.min,l.max=i.max}}));for(let l in e){let t=e[l],n=Be[l];if(null==t.from&&(null==n||null==n.min)){let e=t.range(k,t.min==he?null:t.min,t.max==-he?null:t.max,l);t.min=e[0],t.max=e[1]}}}for(let l in e){let t=e[l];if(null!=t.from){let n=e[t.from];if(null==n.min)t.min=t.max=null;else{let e=t.range(k,n.min,n.max,l);t.min=e[0],t.max=e[1]}}}let l={},t=!1;for(let n in e){let i=e[n],o=ve[n];if(o.min!=i.min||o.max!=i.max){o.min=i.min,o.max=i.max;let e=o.distr;o._min=3==e?ae(o.min):4==e?ce(o.min,o.asinh):100==e?o.fwd(o.min):o.min,o._max=3==e?ae(o.max):4==e?ce(o.max,o.asinh):100==e?o.fwd(o.max):o.max,l[n]=t=!0}}if(t){de.forEach(((e,t)=>{2==M?t>0&&l.y&&(e._paths=null):l[e.scale]&&(e._paths=null)}));for(let e in l)rt=!0,zi("setScale",e);xt.show&&xt.left>=0&&(at=ht=!0)}for(let e in Be)Be[e]=null}(),et=!1),rt&&(function(){let e=!1,l=0;for(;!e;){l++;let t=yn(l),n=Mn(l);e=l==gt||t&&n,e||(pt(k.width,k.height),lt=!0)}}(),rt=!1),lt){if(T(X,s,Cl),T(X,i,Fl),T(X,t,Al),T(X,n,Yl),T(Z,s,Cl),T(Z,i,Fl),T(Z,t,Al),T(Z,n,Yl),T(K,t,Dl),T(K,n,Pl),V.width=ne(Dl*y),V.height=ne(Pl*y),ge.forEach((({_el:l,_show:t,_size:n,_pos:i,side:o})=>{if(null!=l)if(t){let t=o%2==1;T(l,t?"left":"top",i-(3===o||0===o?n:0)),T(l,t?"width":"height",n),T(l,t?"top":"left",t?Fl:Cl),T(l,t?"height":"width",t?Yl:Al),E(l,e)}else S(l,e)})),Xt=Zt=Qt=ln=tn=nn=on=sn=en=null,rn=1,di(!0),Cl!=Hl||Fl!=Rl||Al!=Gl||Yl!=Bl){Sn(!1);let e=Al/Gl,l=Yl/Bl;if(xt.show&&!at&&xt.left>=0){xt.left*=e,xt.top*=l,zn&&A(zn,ne(xt.left),0,Al,Yl),Dn&&A(Dn,0,ne(xt.top),Al,Yl);for(let t=0;yt.length>t;t++){let n=yt[t];null!=n&&(Mt[t]*=e,St[t]*=l,A(n,ie(Mt[t]),ie(St[t]),Al,Yl))}}if(qn.show&&!ft&&qn.left>=0&&qn.width>0){qn.left*=e,qn.width*=e,qn.top*=l,qn.height*=l;for(let e in gi)T(Kn,e,qn[e])}Hl=Cl,Rl=Fl,Gl=Al,Bl=Yl}zi("setSize"),lt=!1}Dl>0&&Pl>0&&($.clearRect(0,0,V.width,V.height),zi("drawClear"),De.forEach((e=>e())),zi("draw")),qn.show&&ft&&(Xn(qn),ft=!1),xt.show&&at&&(ci(null,!0,!1),at=!1),Qe.show&&Qe.live&&ht&&(ai(),ht=!1),R||(R=!0,k.status=1,zi("ready")),an=!1,Gn=!1}function Un(e,l){let t=ve[e];if(null==t.from){if(0==Wt){let n=t.range(k,l.min,l.max,e);l.min=n[0],l.max=n[1]}if(l.min>l.max){let e=l.min;l.min=l.max,l.max=e}if(Wt>1&&null!=l.min&&null!=l.max&&1e-16>l.max-l.min)return;e==Me&&2==t.distr&&Wt>0&&(l.min=O(l.min,g[0]),l.max=O(l.max,g[0]),l.min==l.max&&l.max++),Be[e]=l,et=!0,Nn()}}k.batch=function(e,l=!1){Gn=!0,In=l,e(k),jn(),l&&On.length>0&&queueMicrotask(Ln)},k.redraw=(e,l)=>{rt=l||!1,!1!==e?Zn(Me,Ge.min,Ge.max):Nn()},k.setScale=Un;let Bn=!1;const Vn=xt.drag;let $n=Vn.x,Jn=Vn.y;xt.show&&(xt.x&&(En=D("u-cursor-x",Z)),xt.y&&(Tn=D("u-cursor-y",Z)),0==Ge.ori?(zn=En,Dn=Tn):(zn=Tn,Dn=En),Hn=xt.left,Rn=xt.top);const qn=k.select=Le({show:!0,over:!0,left:0,width:0,top:0,height:0},u.select),Kn=qn.show?D("u-select",qn.over?Z:X):null;function Xn(e,l){if(qn.show){for(let l in e)qn[l]=e[l],l in gi&&T(Kn,l,e[l]);!1!==l&&zi("setSelect")}}function Zn(e,l,t){Un(e,{min:l,max:t})}function Qn(l,t,n,i){null!=t.focus&&function(e){if(e!=ti){let l=null==e,t=1!=bt.alpha;de.forEach(((n,i)=>{if(1==M||i>0){let o=l||0==i||i==e;n._focus=l?null:o,t&&function(e,l){de[e].alpha=l,xt.show&&yt[e]&&(yt[e].style.opacity=l),el&&ul[e]&&(ul[e].style.opacity=l)}(i,o?1:bt.alpha)}})),ti=e,t&&Nn()}}(l),null!=t.show&&de.forEach(((n,i)=>{0>=i||l!=i&&null!=l||(n.show=t.show,function(l){let t=el?ul[l]:null;de[l].show?t&&E(t,e):(t&&S(t,e),A(kt?yt[0]:yt[l],-10,-10,Al,Yl))}(i),2==M?(Zn(n.facets[0].scale,null,null),Zn(n.facets[1].scale,null,null)):Zn(n.scale,null,null),Nn())})),!1!==n&&zi("setSeries",l,t),i&&Yi("setSeries",k,l,t)}let ei,li,ti;k.setSelect=Xn,k.setSeries=Qn,k.addBand=function(e,l){e.fill=me(e.fill||null),e.dir=q(e.dir,-1),ke.splice(l=null==l?ke.length:l,0,e)},k.setBand=function(e,l){Le(ke[e],l)},k.delBand=function(e){null==e?ke.length=0:ke.splice(e,1)};const ni={focus:!0};function ii(e,l,t){let n=ve[l];t&&(e=e/y-(1==n.ori?Fl:Cl));let i=Al;1==n.ori&&(i=Yl,e=i-e),-1==n.dir&&(e=i-e);let o=n._min,s=o+e/i*(n._max-o),r=n.distr;return 3==r?re(10,s):4==r?((e,l=1)=>Q.sinh(e)*l)(s,n.asinh):100==r?n.bwd(s):s}function oi(e,l){T(Kn,s,qn.left=e),T(Kn,t,qn.width=l)}function si(e,l){T(Kn,i,qn.top=e),T(Kn,n,qn.height=l)}el&&vt&&gl(p,tl,(e=>{xt._lock||(wt(e),null!=ti&&Qn(null,ni,!0,Pi.setSeries))})),k.valToIdx=e=>O(e,g[0]),k.posToIdx=function(e,l){return O(ii(e,Me,l),g[0],Yt,Ft)},k.posToVal=ii,k.valToPos=(e,l,t)=>0==ve[l].ori?W(e,ve[l],t?Jl:Al,t?Vl:0):C(e,ve[l],t?ql:Yl,t?$l:0),k.setCursor=(e,l,t)=>{Hn=e.left,Rn=e.top,ci(null,l,t)};let ri=0==Ge.ori?oi:si,ui=1==Ge.ori?oi:si;function ai(e,l){if(null!=e&&(e.idxs?e.idxs.forEach(((e,l)=>{Xe[l]=e})):(e=>void 0===e)(e.idx)||Xe.fill(e.idx),Qe.idx=Xe[0]),el&&Qe.live){for(let e=0;de.length>e;e++)(e>0||1==M&&!fl)&&fi(e,Xe[e]);!function(){if(el&&Qe.live)for(let e=2==M?1:0;de.length>e;e++){if(0==e&&fl)continue;let l=Qe.values[e],t=0;for(let n in l)al[e][t++].firstChild.nodeValue=l[n]}}()}ht=!1,!1!==l&&zi("setLegend")}function fi(e,l){let t,n=de[e],i=0==e&&2==Ie?un:g[e];fl?t=n.values(k,e,l)??cl:(t=n.value(k,null==l?null:i[l],e,l),t=null==t?cl:{_:t}),Qe.values[e]=t}function ci(e,l,t){let n;Cn=Hn,Fn=Rn,[Hn,Rn]=xt.move(k,Hn,Rn),xt.left=Hn,xt.top=Rn,xt.show&&(zn&&A(zn,ne(Hn),0,Al,Yl),Dn&&A(Dn,0,ne(Rn),Al,Yl)),ei=he,li=null;let i=0==Ge.ori?Al:Yl,o=1==Ge.ori?Al:Yl;if(0>Hn||0==Wt||Yt>Ft){n=xt.idx=null;for(let e=0;de.length>e;e++){let l=yt[e];null!=l&&A(l,-10,-10,Al,Yl)}vt&&Qn(null,ni,!0,null==e&&Pi.setSeries),Qe.live&&(Xe.fill(n),ht=!0)}else{let e,l,t;1==M&&(e=0==Ge.ori?Hn:Rn,l=ii(e,Me),n=xt.idx=O(l,g[0],Yt,Ft),t=Ne(g[0][n],Ge,i,0));let s=-10,r=-10,u=0,a=0,f=!0,c="",h="";for(let e=2==M?1:0;de.length>e;e++){let d=de[e],p=Xe[e],m=null==p?null:1==M?g[e][p]:g[e][1][p],x=xt.dataIdx(k,e,n,l),w=null==x?null:1==M?g[e][x]:g[e][1][x];ht=ht||w!=m||x!=p,Xe[e]=x;let _=x==n?t:Ne(1==M?g[0][x]:g[e][0][x],Ge,i,0);if(e>0&&d.show){let l=null==w?-10:Ue(w,1==M?ve[d.scale]:ve[d.facets[1].scale],o,0);if(vt&&null!=w){let t=1==Ge.ori?Hn:Rn,n=le(bt.dist(k,e,x,l,t));if(ei>n){let l=bt.bias;if(0!=l){let i=ii(t,d.scale),o=0>i?-1:1;o!=(0>w?-1:1)||(1==o?1==l?i>w:w>i:1==l?w>i:i>w)||(ei=n,li=e)}else ei=n,li=e}}if(ht||kt){let t,n;0==Ge.ori?(t=_,n=l):(t=l,n=_);let i,o,d,p,m,g,x=!0,w=_t.bbox;if(null!=w){x=!1;let l=w(k,e);d=l.left,p=l.top,i=l.width,o=l.height}else d=t,p=n,i=o=_t.size(k,e);if(g=_t.fill(k,e),m=_t.stroke(k,e),kt)e!=li||ei>bt.prox||(s=d,r=p,u=i,a=o,f=x,c=g,h=m);else{let l=yt[e];null!=l&&(Mt[e]=d,St[e]=p,F(l,i,o,x),Y(l,g,m),A(l,ie(d),ie(p),Al,Yl))}}}}if(kt){let e=bt.prox;if(ht||(null==ti?e>=ei:ei>e||li!=ti)){let e=yt[0];Mt[0]=s,St[0]=r,F(e,u,a,f),Y(e,c,h),A(e,ie(s),ie(r),Al,Yl)}}}if(qn.show&&Bn)if(null!=e){let[l,t]=Pi.scales,[n,s]=Pi.match,[r,u]=e.cursor.sync.scales,a=e.cursor.drag;if($n=a._x,Jn=a._y,$n||Jn){let a,f,c,h,d,{left:p,top:m,width:g,height:x}=e.select,w=e.scales[r].ori,_=e.posToVal,b=null!=l&&n(l,r),v=null!=t&&s(t,u);b&&$n?(0==w?(a=p,f=g):(a=m,f=x),c=ve[l],h=Ne(_(a,r),c,i,0),d=Ne(_(a+f,r),c,i,0),ri(oe(h,d),le(d-h))):ri(0,i),v&&Jn?(1==w?(a=p,f=g):(a=m,f=x),c=ve[t],h=Ue(_(a,u),c,o,0),d=Ue(_(a+f,u),c,o,0),ui(oe(h,d),le(d-h))):ui(0,o)}else xi()}else{let e=le(Cn-Pn),l=le(Fn-An);if(1==Ge.ori){let t=e;e=l,l=t}$n=Vn.x&&e>=Vn.dist,Jn=Vn.y&&l>=Vn.dist;let t,n,s=Vn.uni;null!=s?$n&&Jn&&($n=e>=s,Jn=l>=s,$n||Jn||(l>e?Jn=!0:$n=!0)):Vn.x&&Vn.y&&($n||Jn)&&($n=Jn=!0),$n&&(0==Ge.ori?(t=Wn,n=Hn):(t=Yn,n=Rn),ri(oe(t,n),le(n-t)),Jn||ui(0,o)),Jn&&(1==Ge.ori?(t=Wn,n=Hn):(t=Yn,n=Rn),ui(oe(t,n),le(n-t)),$n||ri(0,i)),$n||Jn||(ri(0,0),ui(0,0))}if(Vn._x=$n,Vn._y=Jn,null==e){if(t){if(null!=Ai){let[e,l]=Pi.scales;Pi.values[0]=null!=e?ii(0==Ge.ori?Hn:Rn,e):null,Pi.values[1]=null!=l?ii(1==Ge.ori?Hn:Rn,l):null}Yi(f,k,Hn,Rn,Al,Yl,n)}if(vt){let e=t&&Pi.setSeries,l=bt.prox;null==ti?ei>l||Qn(li,ni,!0,e):ei>l?Qn(null,ni,!0,e):li!=ti&&Qn(li,ni,!0,e)}}ht&&(Qe.idx=n,ai()),!1!==l&&zi("setCursor")}k.setLegend=ai;let hi=null;function di(e=!1){e?hi=null:(hi=Z.getBoundingClientRect(),zi("syncRect",hi))}function pi(e,l,t,n,i,o){xt._lock||Bn&&null!=e&&0==e.movementX&&0==e.movementY||(mi(e,l,t,n,i,o,0,!1,null!=e),null!=e?ci(null,!0,!0):ci(l,!0,!1))}function mi(e,l,t,n,i,o,s,r,u){if(null==hi&&di(!1),wt(e),null!=e)t=e.clientX-hi.left,n=e.clientY-hi.top;else{if(0>t||0>n)return Hn=-10,void(Rn=-10);let[e,s]=Pi.scales,r=l.cursor.sync,[u,a]=r.values,[f,c]=r.scales,[h,d]=Pi.match,p=l.axes[0].side%2==1,m=0==Ge.ori?Al:Yl,g=1==Ge.ori?Al:Yl,x=p?o:i,w=p?i:o,_=p?n:t,b=p?t:n;if(t=null!=f?h(e,f)?H(u,ve[e],m,0):-10:m*(_/x),n=null!=c?d(s,c)?H(a,ve[s],g,0):-10:g*(b/w),1==Ge.ori){let e=t;t=n,n=e}}u&&(t>1&&Al-1>t||(t=ye(t,Al)),n>1&&Yl-1>n||(n=ye(n,Yl))),r?(Pn=t,An=n,[Wn,Yn]=xt.move(k,t,n)):(Hn=t,Rn=n)}Object.defineProperty(k,"rect",{get:()=>(null==hi&&di(!1),hi)});const gi={width:0,height:0,left:0,top:0};function xi(){Xn(gi,!1)}let wi,_i,bi,vi;function ki(e,l,t,n,i,o){Bn=!0,$n=Jn=Vn._x=Vn._y=!1,mi(e,l,t,n,i,o,0,!0,!1),null!=e&&(gl(h,b,yi,!1),Yi(c,k,Wn,Yn,Al,Yl,null));let{left:s,top:r,width:u,height:a}=qn;wi=s,_i=r,bi=u,vi=a,xi()}function yi(e,l,t,n,i,o){Bn=Vn._x=Vn._y=!1,mi(e,l,t,n,i,o,0,!1,!0);let{left:s,top:r,width:u,height:a}=qn,f=u>0||a>0,c=wi!=s||_i!=r||bi!=u||vi!=a;if(f&&c&&Xn(qn),Vn.setScale&&f&&c){let e=s,l=u,t=r,n=a;if(1==Ge.ori&&(e=r,l=a,t=s,n=u),$n&&Zn(Me,ii(e,Me),ii(e+l,Me)),Jn)for(let e in ve){let l=ve[e];e!=Me&&null==l.from&&l.min!=he&&Zn(e,ii(t+n,e),ii(t,e))}xi()}else xt.lock&&(xt._lock=!xt._lock,ci(null,!0,!1));null!=e&&(Sl(h,b),Yi(h,k,Hn,Rn,Al,Yl,null))}function Mi(e){xt._lock||(wt(e),cn(),xi(),null!=e&&Yi(m,k,Hn,Rn,Al,Yl,null))}function Si(){ge.forEach(qt),dt(k.width,k.height,!0)}G(x,v,Si);const Ei={};Ei.mousedown=ki,Ei.mousemove=pi,Ei.mouseup=yi,Ei.dblclick=Mi,Ei.setSeries=(e,l,t,n)=>{-1!=(t=(0,Pi.match[2])(k,l,t))&&Qn(t,n,!0,!1)},xt.show&&(gl(c,Z,ki),gl(f,Z,pi),gl(d,Z,(e=>{wt(e),di(!1)})),gl(p,Z,(function(e){if(xt._lock)return;wt(e);let l=Bn;if(Bn){let e,l,t=!0,n=!0,i=10;0==Ge.ori?(e=$n,l=Jn):(e=Jn,l=$n),e&&l&&(t=i>=Hn||Hn>=Al-i,n=i>=Rn||Rn>=Yl-i),e&&t&&(Hn=Wn>Hn?0:Al),l&&n&&(Rn=Yn>Rn?0:Yl),ci(null,!0,!0),Bn=!1}Hn=-10,Rn=-10,ci(null,!0,!0),l&&(Bn=l)})),gl(m,Z,Mi),Ct.add(k),k.syncRect=di);const Ti=k.hooks=u.hooks||{};function zi(e,l,t){In?On.push([e,l,t]):e in Ti&&Ti[e].forEach((e=>{e.call(null,k,l,t)}))}(u.plugins||[]).forEach((e=>{for(let l in e.hooks)Ti[l]=(Ti[l]||[]).concat(e.hooks[l])}));const Di=(e,l,t)=>t,Pi=Le({key:null,setSeries:!1,filters:{pub:_e,sub:_e},scales:[Me,de[1]?de[1].scale:null],match:[be,be,Di],values:[null,null]},xt.sync);2==Pi.match.length&&Pi.match.push(Di),xt.sync=Pi;const Ai=Pi.key,Wi=ut(Ai);function Yi(e,l,t,n,i,o,s){Pi.filters.pub(e,l,t,n,i,o,s)&&Wi.pub(e,l,t,n,i,o,s)}function Ci(){zi("init",u,g),fn(g||u.data,!1),Be[Me]?Un(Me,Be[Me]):cn(),ft=qn.show&&(qn.width>0||qn.height>0),at=ht=!0,dt(u.width,u.height)}return Wi.sub(k),k.pub=function(e,l,t,n,i,o,s){Pi.filters.sub(e,l,t,n,i,o,s)&&Ei[e](null,l,t,n,i,o,s)},k.destroy=function(){Wi.unsub(k),Ct.delete(k),ml.clear(),I(x,v,Si),L.remove(),tl?.remove(),zi("destroy")},de.forEach(Tt),ge.forEach((function(e,l){if(e._show=e.show,e.show){let t=ve[e.scale];null==t&&(e.scale=e.side%2?de[1].scale:Me,t=ve[e.scale]);let n=t.time;e.size=me(e.size),e.space=me(e.space),e.rotate=me(e.rotate),Ye(e.incrs)&&e.incrs.forEach((e=>{!Te.has(e)&&Te.set(e,ze(e))})),e.incrs=me(e.incrs||(2==t.distr?il:n?1==fe?xl:bl:ol)),e.splits=me(e.splits||(n&&1==t.distr?Je:3==t.distr?jl:4==t.distr?Ul:Nl)),e.stroke=me(e.stroke),e.grid.stroke=me(e.grid.stroke),e.ticks.stroke=me(e.ticks.stroke),e.border.stroke=me(e.border.stroke);let i=e.values;e.values=Ye(i)&&!Ye(i[0])?me(i):n?Ye(i)?Ml(Ve,yl(i,$e)):Fe(i)?function(e,l){let t=Ze(l);return(l,n)=>n.map((l=>t(e(l))))}(Ve,i):i||qe:i||Ll,e.filter=me(e.filter||(3>t.distr||10!=t.log?3==t.distr&&2==t.log?Xl:xe:Kl)),e.font=Jt(e.font),e.labelFont=Jt(e.labelFont),e._size=e.size(k,null,l,0),e._space=e._rotate=e._incrs=e._found=e._splits=e._values=null,e._size>0&&(zt[l]=!0,e._el=D("u-axis",K))}})),_?_ instanceof HTMLElement?(_.appendChild(L),Ci()):_(k,Ci):Ci(),k}Kt.assign=Le,Kt.fmtNum=Z,Kt.rangeNum=J,Kt.rangeLog=N,Kt.rangeAsinh=j,Kt.orient=at,Kt.pxRatio=y,Kt.join=function(e,l){if(function(e){let l=e[0][0],t=l.length;for(let n=1;e.length>n;n++){let i=e[n][0];if(i.length!=t)return!1;if(i!=l)for(let e=0;t>e;e++)if(i[e]!=l[e])return!1}return!0}(e)){let l=e[0].slice();for(let t=1;e.length>t;t++)l.push(...e[t].slice(1));return function(e,l=100){const t=e.length;if(1>=t)return!0;let n=0,i=t-1;for(;i>=n&&null==e[n];)n++;for(;i>=n&&null==e[i];)i--;if(n>=i)return!0;const o=se(1,te((i-n+1)/l));for(let l=e[n],t=n+o;i>=t;t+=o){const n=e[t];if(null!=n){if(l>=n)return!1;l=n}}return!0}(l[0])||(l=function(e){let l=e[0],t=l.length,n=Array(t);for(let e=0;n.length>e;e++)n[e]=e;n.sort(((e,t)=>l[e]-l[t]));let i=[];for(let l=0;e.length>l;l++){let o=e[l],s=Array(t);for(let e=0;t>e;e++)s[e]=o[n[e]];i.push(s)}return i}(l)),l}let t=new Set;for(let l=0;e.length>l;l++){let n=e[l][0],i=n.length;for(let e=0;i>e;e++)t.add(n[e])}let n=[Array.from(t).sort(((e,l)=>e-l))],i=n[0].length,o=new Map;for(let e=0;i>e;e++)o.set(n[0][e],e);for(let t=0;e.length>t;t++){let s=e[t],r=s[0];for(let e=1;s.length>e;e++){let u=s[e],a=Array(i).fill(void 0),f=l?l[t][e]:1,c=[];for(let e=0;u.length>e;e++){let l=u[e],t=o.get(r[e]);null===l?0!=f&&(a[t]=l,2==f&&c.push(t)):a[t]=l}Ne(a,c,i),n.push(a)}}return n},Kt.fmtDate=Ze,Kt.tzDate=function(e,l){let t;return"UTC"==l||"Etc/UTC"==l?t=new Date(+e+6e4*e.getTimezoneOffset()):l==Qe?t=e:(t=new Date(e.toLocaleString("en-US",{timeZone:l})),t.setMilliseconds(e.getMilliseconds())),t},Kt.sync=ut;{Kt.addGap=function(e,l,t){let n=e[e.length-1];n&&n[0]==l?n[1]=t:e.push([l,t])},Kt.clipGaps=dt;let e=Kt.paths={points:Tt};e.linear=At,e.stepped=function(e){const l=q(e.align,1),t=q(e.ascDesc,!1),n=q(e.alignGaps,0),i=q(e.extend,!1);return(e,o,s,r)=>at(e,o,((u,a,f,c,h,d,p,m,g,x,w)=>{let _=u.pxRound,{left:b,width:v}=e.bbox,k=e=>_(d(e,c,x,m)),M=e=>_(p(e,h,w,g)),S=0==c.ori?_t:bt;const E={stroke:new Path2D,fill:null,clip:null,band:null,gaps:null,flags:1},T=E.stroke,z=c.dir*(0==c.ori?1:-1);s=L(f,s,r,1),r=L(f,s,r,-1);let D=M(f[1==z?s:r]),P=k(a[1==z?s:r]),A=P,W=P;i&&-1==l&&(W=b,S(T,W,D)),S(T,P,D);for(let e=1==z?s:r;e>=s&&r>=e;e+=z){let t=f[e];if(null==t)continue;let n=k(a[e]),i=M(t);1==l?S(T,n,D):S(T,A,i),S(T,n,i),D=i,A=n}let Y=A;i&&1==l&&(Y=b+v,S(T,Y,D));let[C,F]=ft(e,o);if(null!=u.fill||0!=C){let l=E.fill=new Path2D(T),t=M(u.fillTo(e,o,u.min,u.max,C));S(l,Y,t),S(l,W,t)}if(!u.spanGaps){let i=[];i.push(...pt(a,f,s,r,z,k,n));let h=u.width*y/2,d=t||1==l?h:-h,p=t||-1==l?-h:h;i.forEach((e=>{e[0]+=d,e[1]+=p})),E.gaps=i=u.gaps(e,o,s,r,i),E.clip=dt(i,c.ori,m,g,x,w)}return 0!=F&&(E.band=2==F?[ht(e,o,s,r,T,-1),ht(e,o,s,r,T,1)]:ht(e,o,s,r,T,F)),E}))},e.bars=function(e){const l=q((e=e||Pe).size,[.6,he,1]),t=e.align||0,n=e.gap||0;let i=e.radius;i=null==i?[0,0]:"number"==typeof i?[i,0]:i;const o=me(i),s=1-l[0],r=q(l[1],he),u=q(l[2],1),a=q(e.disp,Pe),f=q(e.each,(()=>{})),{fill:c,stroke:h}=a;return(e,l,i,d)=>at(e,l,((p,m,g,x,w,_,b,v,k,M,S)=>{let E,T,z=p.pxRound,D=t,P=n*y,A=r*y,W=u*y;0==x.ori?[E,T]=o(e,l):[T,E]=o(e,l);const Y=x.dir*(0==x.ori?1:-1);let C,F,H,R=0==x.ori?vt:kt,G=0==x.ori?f:(e,l,t,n,i,o,s)=>{f(e,l,t,i,n,s,o)},I=q(e.bands,Ae).find((e=>e.series[0]==l)),O=p.fillTo(e,l,p.min,p.max,null!=I?I.dir:0),L=z(b(O,w,S,k)),N=M,j=z(p.width*y),U=!1,B=null,V=null,$=null,J=null;null==c||0!=j&&null==h||(U=!0,B=c.values(e,l,i,d),V=new Map,new Set(B).forEach((e=>{null!=e&&V.set(e,new Path2D)})),j>0&&($=h.values(e,l,i,d),J=new Map,new Set($).forEach((e=>{null!=e&&J.set(e,new Path2D)}))));let{x0:K,size:X}=a;if(null!=K&&null!=X){D=1,m=K.values(e,l,i,d),2==K.unit&&(m=m.map((l=>e.posToVal(v+l*M,x.key,!0))));let t=X.values(e,l,i,d);F=2==X.unit?t[0]*M:_(t[0],x,M,v)-_(0,x,M,v),N=Wt(m,g,_,x,M,v,N),H=N-F+P}else N=Wt(m,g,_,x,M,v,N),H=N*s+P,F=N-H;1>H&&(H=0),F/2>j||(j=0),5>H&&(z=ge);let Z=H>0;F=z(pe(N-H-(Z?j:0),W,A)),C=(0==D?F/2:D==Y?0:F)-D*Y*((0==D?P/2:0)+(Z?j/2:0));const Q={stroke:null,fill:null,clip:null,band:null,gaps:null,flags:0},ee=U?null:new Path2D;let le=null;if(null!=I)le=e.data[I.series[1]];else{let{y0:t,y1:n}=a;null!=t&&null!=n&&(g=n.values(e,l,i,d),le=t.values(e,l,i,d))}let ne=E*F,ie=T*F;for(let t=1==Y?i:d;t>=i&&d>=t;t+=Y){let n=g[t];if(null==n)continue;if(null!=le){let e=le[t]??0;if(n-e==0)continue;L=b(e,w,S,k)}let i=_(2!=x.distr||null!=a?m[t]:t,x,M,v),o=b(q(n,O),w,S,k),s=z(i-C),r=z(se(o,L)),u=z(oe(o,L)),f=r-u;if(null!=n){let i=0>n?ie:ne,o=0>n?ne:ie;U?(j>0&&null!=$[t]&&R(J.get($[t]),s,u+te(j/2),F,se(0,f-j),i,o),null!=B[t]&&R(V.get(B[t]),s,u+te(j/2),F,se(0,f-j),i,o)):R(ee,s,u+te(j/2),F,se(0,f-j),i,o),G(e,l,t,s-j/2,u,F+j,f)}}return j>0?Q.stroke=U?J:ee:U||(Q._fill=0==p.width?p._fill:p._stroke??p._fill,Q.width=0),Q.fill=U?V:ee,Q}))},e.spline=function(e){return function(e,l){const t=q(l?.alignGaps,0);return(l,n,i,o)=>at(l,n,((s,r,u,a,f,c,h,d,p,m,g)=>{let x,w,_,b=s.pxRound,v=e=>b(c(e,a,m,d)),k=e=>b(h(e,f,g,p));0==a.ori?(x=xt,_=_t,w=St):(x=wt,_=bt,w=Et);const y=a.dir*(0==a.ori?1:-1);i=L(u,i,o,1),o=L(u,i,o,-1);let M=v(r[1==y?i:o]),S=M,E=[],T=[];for(let e=1==y?i:o;e>=i&&o>=e;e+=y)if(null!=u[e]){let l=v(r[e]);E.push(S=l),T.push(k(u[e]))}const z={stroke:e(E,T,x,_,w,b),fill:null,clip:null,band:null,gaps:null,flags:1},D=z.stroke;let[P,A]=ft(l,n);if(null!=s.fill||0!=P){let e=z.fill=new Path2D(D),t=k(s.fillTo(l,n,s.min,s.max,P));_(e,S,t),_(e,M,t)}if(!s.spanGaps){let e=[];e.push(...pt(r,u,i,o,y,v,t)),z.gaps=e=s.gaps(l,n,i,o,e),z.clip=dt(e,a.ori,d,p,m,g)}return 0!=A&&(z.band=2==A?[ht(l,n,i,o,D,-1),ht(l,n,i,o,D,1)]:ht(l,n,i,o,D,A)),z}))}(Yt,e)}}return Kt}();
+
+      /* ↑↑↑ 内联结束 ↑↑↑ */
+      if (typeof uPlot !== 'function') throw new Error('uPlot 内联后未产出构造函数')
+      uplotLib = uPlot
+      return uplotLib
+    }
+
+    /** 统一入口：保持 Promise 形状（调用点不用改），但不再有网络加载。 */
     function loadUPlot() {
-      if (typeof window !== 'undefined' && typeof window.uPlot === 'function') return Promise.resolve(window.uPlot)
-      if (uplotPromise !== null) return uplotPromise
-      uplotPromise = Promise.resolve()
-        .then(() => require.async(UPLOT_CHUNK))
-        .then((mod) => {
-          const lib = mod !== null && typeof mod?.default === 'function' ? mod.default : (window.uPlot || mod)
-          if (typeof lib !== 'function') throw new Error('uPlot 模块未导出构造函数')
-          return lib
-        })
-        .catch((error) => {
-          uplotPromise = null
-          throw error
-        })
-      return uplotPromise
+      try {
+        return Promise.resolve(uplotInline())
+      } catch (error) {
+        return Promise.reject(error)
+      }
     }
 
     const AXIS_STROKE = '#8b949e'
@@ -847,11 +1866,26 @@ window.__ModuleLoader__.load({
         [lines],
       )
       const pointCount = Array.isArray(dates) ? dates.length : 0
+
+      /* ⚠ 关键：effect 只按「数据签名」重建，不按数组身份。
+         父组件（ConsoleView）每秒轮询 /status 会整树重渲染 ⇒ 传入的 lines/dates 每次都是新数组；
+         若依赖它们，uPlot 会被每秒销毁重建（实测累积 72 个实例），十字光标刚出现就被清掉。 */
+      const sig = useMemo(
+        () => pointCount + '#' + usable.map((l) => (l.key ?? l.name) + ':' + l.values.length).join('|'),
+        [usable, pointCount],
+      )
+
+      /* 渲染期最新值放 ref：effect 里用 ref 读，hooks 里也读 ref，永远拿到当前数据 */
+      const viewRef = useRef({ usable, dates, pointCount })
+      viewRef.current = { usable, dates, pointCount }
+
       const data = useMemo(() => {
         const xs = new Array(pointCount)
         for (let i = 0; i < pointCount; i += 1) xs[i] = i
         return [xs, ...usable.map((l) => l.values.map((v) => (Number.isFinite(v) ? v : null)))]
       }, [usable, pointCount])
+      const dataRef = useRef(data)
+      dataRef.current = data
 
       useEffect(() => {
         const el = hostRef.current
@@ -863,9 +1897,16 @@ window.__ModuleLoader__.load({
         return () => ro.disconnect()
       }, [])
 
+      /* 换数据（换 run / 加减线）时清掉残留读数 */
+      useEffect(() => {
+        setHover(null)
+        setRange(null)
+      }, [sig])
+
       useEffect(() => {
         let alive = true
-        if (width === 0 || usable.length === 0 || pointCount < 2) return undefined
+        const view = viewRef.current
+        if (width === 0 || view.usable.length === 0 || view.pointCount < 2) return undefined
         loadUPlot().then((uPlot) => {
           if (!alive || hostRef.current === null) return
           if (chartRef.current !== null) {
@@ -892,8 +1933,7 @@ window.__ModuleLoader__.load({
                 font: '11px -apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif',
                 size: 26,
                 values: (_u, splits) => splits.map((i) => {
-                  const idx = Math.round(i)
-                  const label = dates[idx]
+                  const label = viewRef.current.dates[Math.round(i)]
                   return label === undefined ? '' : String(label).slice(0, 10)
                 }),
               },
@@ -908,7 +1948,7 @@ window.__ModuleLoader__.load({
             ],
             series: [
               {},
-              ...usable.map((l) => ({
+              ...view.usable.map((l) => ({
                 label: l.name,
                 stroke: l.color,
                 width: l.dash === true ? 1.2 : 1.7,
@@ -920,20 +1960,23 @@ window.__ModuleLoader__.load({
             hooks: {
               setCursor: [((u) => {
                 const idx = u.cursor.idx
+                const current = viewRef.current
                 if (idx === null || idx === undefined) {
                   setHover(null)
                   return
                 }
-                const row = { i: idx, date: dates[idx] === undefined ? '' : String(dates[idx]).slice(0, 10) }
-                row.values = usable.map((l) => l.values[idx])
+                const row = { i: idx, date: current.dates[idx] === undefined ? '' : String(current.dates[idx]).slice(0, 10) }
+                row.names = current.usable.map((l) => l.name)
+                row.values = current.usable.map((l) => l.values[idx])
                 setHover(row)
               })],
               setScale: [((u) => {
                 const x = u.scales.x
+                const count = viewRef.current.pointCount
                 if (x === undefined || !Number.isFinite(x.min) || !Number.isFinite(x.max)) return
                 const from = Math.max(0, Math.round(x.min))
-                const to = Math.min(pointCount - 1, Math.round(x.max))
-                if (to - from < 1 || (from === 0 && to === pointCount - 1)) {
+                const to = Math.min(count - 1, Math.round(x.max))
+                if (to - from < 1 || (from === 0 && to === count - 1)) {
                   setRange(null)
                   return
                 }
@@ -941,8 +1984,14 @@ window.__ModuleLoader__.load({
               })],
             },
           }
-          const chart = new uPlot(opts, data, hostRef.current)
+          const chart = new uPlot(opts, dataRef.current, hostRef.current)
           chartRef.current = chart
+          /* 调试用：最近一个实例（只读，便于在 GUI 里核对 cursor.idx / scales） */
+          try {
+            window.__adcLastChart = chart
+          } catch {
+            /* 某些沙箱禁写 window，忽略 */
+          }
           setFailed(null)
           /* 滚轮缩放（以光标位置为锚点）＋ 双击复位 */
           const over = chart.over
@@ -951,16 +2000,17 @@ window.__ModuleLoader__.load({
               event.preventDefault()
               const x = chart.scales.x
               if (x === undefined) return
+              const count = viewRef.current.pointCount
               const span = x.max - x.min
               const box = over.getBoundingClientRect()
               const ratio = box.width > 0 ? Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)) : 0.5
               const center = x.min + span * ratio
               const factor = event.deltaY > 0 ? 1.18 : 1 / 1.18
               const nextMin = Math.max(0, center - (center - x.min) * factor)
-              const nextMax = Math.min(pointCount - 1, center + (x.max - center) * factor)
+              const nextMax = Math.min(count - 1, center + (x.max - center) * factor)
               if (nextMax - nextMin > 3) chart.setScale('x', { min: nextMin, max: nextMax })
             }, { passive: false })
-            over.addEventListener('dblclick', () => chart.setScale('x', { min: 0, max: pointCount - 1 }))
+            over.addEventListener('dblclick', () => chart.setScale('x', { min: 0, max: viewRef.current.pointCount - 1 }))
           }
         }).catch((error) => {
           if (alive) setFailed(String(error && error.message !== undefined ? error.message : error))
@@ -972,7 +2022,7 @@ window.__ModuleLoader__.load({
             chartRef.current = null
           }
         }
-      }, [width, height, data, usable, dates, pointCount, percent])
+      }, [sig, width, height, percent])
 
       if (usable.length === 0) {
         return h('div', { className: 'adc-empty' }, emptyHint ?? '—')
@@ -995,13 +2045,13 @@ window.__ModuleLoader__.load({
 
       const readout = hover === null
         ? '移动光标看具体日期与各线数值 · 滚轮缩放 · 拖拽框选一段'
-        : hover.date + '　' + usable.map((l) => {
-          const v = hover.values[usable.indexOf(l)]
-          return l.name + ' ' + (Number.isFinite(v) ? v.toFixed(4) : '—')
+        : hover.date + '　' + (hover.names === undefined ? usable.map((l) => l.name) : hover.names).map((name, i) => {
+          const v = hover.values[i]
+          return name + ' ' + (Number.isFinite(v) ? v.toFixed(4) : '—')
         }).join('　') + (() => {
           const base = hover.values[0]
-          const cur = hover.values[usable.length - 1]
-          if (usable.length < 2 || !Number.isFinite(base) || !Number.isFinite(cur) || base === 0) return ''
+          const cur = hover.values[hover.values.length - 1]
+          if (hover.values.length < 2 || !Number.isFinite(base) || !Number.isFinite(cur) || base === 0) return ''
           const excess = cur / base - 1
           return '　超额 ' + (excess >= 0 ? '+' : '') + (excess * 100).toFixed(2) + '%'
         })()
@@ -1304,20 +2354,44 @@ window.__ModuleLoader__.load({
     }
 
     /** 左栏一行：家族（可折叠，显示成员数 + run 合计）或策略。 */
-    function TreeRow({ item, onToggle, onSelect, t }) {
+    function TreeRow({ item, onToggle, onPin, onSelect, t }) {
       if (item.kind === 'family') {
-        return h('button', {
-          type: 'button',
+        /* 家族行用 div + role=button：里面要塞「置顶」按钮，button 里不能再套 button */
+        return h('div', {
           className: 'adc-vrow',
           'data-kind': 'family',
           'data-family': item.label,
+          'data-pinned': item.pinned === true ? 'true' : 'false',
+          role: 'button',
+          tabIndex: 0,
+          title: item.label + ' · ' + item.count + ' 个策略 · ' + item.runs + ' runs'
+            + (item.lastActive === '' || item.lastActive === undefined ? '' : ' · 最近 ' + fmtWhen(item.lastActive)),
           onClick: () => onToggle(item.groupKey === undefined ? item.label : item.groupKey),
-          title: item.label + ' · ' + item.count + ' 个策略 · ' + item.runs + ' runs',
+          onKeyDown: (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              onToggle(item.groupKey === undefined ? item.label : item.groupKey)
+            }
+          },
         }, [
           h('span', { key: 'c', className: 'adc-chev' }, item.expanded ? '▾' : '▸'),
           h('span', { key: 'n', className: 'adc-vname' }, item.label),
           h('span', { key: 'k', className: 'adc-famcount' }, String(item.count)),
           h('span', { key: 'r', className: 'adc-vmeta' }, item.runs + ' run'),
+          h('button', {
+            key: 'pin',
+            type: 'button',
+            className: 'adc-pin',
+            'data-pin': item.groupKey,
+            'aria-pressed': item.pinned === true ? 'true' : 'false',
+            title: item.pinned === true ? '取消置顶' : '置顶这个家族（记在本地，刷新后还在）',
+            onClick: (event) => {
+              event.stopPropagation()
+              if (typeof onPin === 'function') onPin(item.groupKey)
+            },
+          }, item.pinned === true ? '📌' : '☆'),
+          h('span', { key: 't', className: 'adc-vmeta adc-vdate' },
+            item.lastActive === '' || item.lastActive === undefined ? '—' : fmtWhen(item.lastActive).slice(0, 10)),
         ])
       }
       const row = item.row
@@ -1342,10 +2416,17 @@ window.__ModuleLoader__.load({
     }
 
     /** 右栏 Run 表：可排序表头 + 区间/模式筛选；行点击切详情，右侧按钮加入对比。 */
+    /**
+     * 右栏 Run 列表（老板 2026-12-03 口径）：
+     * 默认**只显示两列（时间 + 收益）**，不再横向拖动；鼠标悬停弹浮窗给全部字段
+     * （年化 / 夏普 / 回撤 / 成交 / 胜率 / 区间 / mode / sha8 / best·latest）。
+     * 浮窗用 position:fixed 跟随鼠标，不受容器 overflow 裁切。
+     */
     function RunTable({ runs, currentRun, onPick, onCompare, compare, t }) {
       const [sortKey, setSortKey] = useState('when')
       const [sortDesc, setSortDesc] = useState(true)
       const [filter, setFilter] = useState('')
+      const [hover, setHover] = useState(null)
       const sorted = useMemo(() => {
         const list = Array.isArray(runs) ? runs.slice() : []
         const key = sortKey
@@ -1364,8 +2445,20 @@ window.__ModuleLoader__.load({
         return q === '' ? list : list.filter((r) => String(r.run ?? '').toLowerCase().includes(q)
           || String(r.when ?? '').toLowerCase().includes(q))
       }, [runs, sortKey, sortDesc, filter])
-      const head = (key, label) => h('th', {
+      const bestRun = useMemo(() => {
+        const list = Array.isArray(runs) ? runs : []
+        let best = null
+        for (const row of list) {
+          const value = Number(row.total_return)
+          if (!Number.isFinite(value)) continue
+          if (best === null || value > best.value) best = { run: row.run, value }
+        }
+        return best
+      }, [runs])
+      const latestRun = (Array.isArray(runs) ? runs : [])[0]?.run
+      const head = (key, label, cls) => h('th', {
         key,
+        className: cls ?? '',
         'data-sorted': sortKey === key ? 'true' : 'false',
         onClick: () => {
           if (sortKey === key) setSortDesc((v) => !v)
@@ -1375,6 +2468,37 @@ window.__ModuleLoader__.load({
           }
         },
       }, label + (sortKey === key ? (sortDesc ? ' ↓' : ' ↑') : ''))
+      const showHover = (run, event) => {
+        const box = event.currentTarget.getBoundingClientRect()
+        setHover({ run, x: box.left, y: box.bottom + 6 })
+      }
+      const card = hover === null ? null : h('div', {
+        className: 'adc-hovercard',
+        style: {
+          position: 'fixed',
+          left: Math.min(Math.max(8, hover.x), Math.max(8, (window.innerWidth ?? 1200) - 300)) + 'px',
+          top: Math.min(hover.y, Math.max(8, (window.innerHeight ?? 800) - 240)) + 'px',
+          zIndex: 60,
+        },
+        'data-role': 'run-hover',
+      }, [
+        h('div', { className: 'adc-hoverrun', key: 'r' }, hover.run.run),
+        h('div', { className: 'adc-kv', key: 'kv' }, [
+          h('span', { key: 'a' }, '时间'), h('b', { key: 'av' }, fmtWhen(hover.run.when)),
+          h('span', { key: 'b' }, '总收益'), h('b', { key: 'bv', className: signClass(hover.run.total_return) }, fmtPct(hover.run.total_return)),
+          h('span', { key: 'c' }, '年化'), h('b', { key: 'cv' }, fmtPct(hover.run.annualized)),
+          h('span', { key: 'd' }, '夏普'), h('b', { key: 'dv' }, fmtNum(hover.run.sharpe, 2)),
+          h('span', { key: 'e' }, '最大回撤'), h('b', { key: 'ev', className: 'adc-num' }, fmtDrawdown(hover.run.max_drawdown)),
+          h('span', { key: 'f' }, '成交'), h('b', { key: 'fv' }, fmtInt(hover.run.trades)),
+          h('span', { key: 'g' }, '胜率'), h('b', { key: 'gv' }, fmtPctPlain(hover.run.win_rate)),
+          h('span', { key: 'h' }, '区间'), h('b', { key: 'hv' }, (hover.run.start ?? '—') + '~' + (hover.run.end ?? '—')),
+          h('span', { key: 'i' }, '模式'), h('b', { key: 'iv' }, hover.run.mode ?? '—'),
+          h('span', { key: 'j' }, 'sha8'), h('b', { key: 'jv' }, hover.run.strategy_sha256 === undefined ? '—' : String(hover.run.strategy_sha256).slice(0, 8)),
+          h('span', { key: 'k' }, '标记'), h('b', { key: 'kv' },
+            [hover.run.run === latestRun ? '最新' : '', bestRun !== null && bestRun.run === hover.run.run ? '最佳' : '']
+              .filter((row) => row !== '').join(' · ') || '—'),
+        ]),
+      ])
       return h('div', null, [
         h('div', { className: 'adc-runfilter', key: 'f' }, h('input', {
           key: 'q',
@@ -1384,13 +2508,10 @@ window.__ModuleLoader__.load({
           onChange: (event) => setFilter(event.target.value),
           'data-role': 'run-filter',
         })),
-        h('div', { key: 'w', className: 'adc-tablewrap' }, h('table', { className: 'adc-runtable' }, [
+        h('div', { key: 'w' }, h('table', { className: 'adc-runtable adc-runtable-2' }, [
           h('thead', { key: 'h' }, h('tr', { key: 'r' }, [
             head('when', '时间'),
             head('total_return', '收益'),
-            head('sharpe', '夏普'),
-            head('max_drawdown', '回撤'),
-            head('trades', '成交'),
             h('th', { key: 'x', title: '加入对比（选两个）' }, '对比'),
           ])),
           h('tbody', { key: 'b' }, sorted.map((run) => {
@@ -1401,13 +2522,13 @@ window.__ModuleLoader__.load({
               'data-run': run.run,
               'data-selected': currentRun === run.run ? 'true' : 'false',
               onClick: () => onPick(run),
+              onMouseEnter: (event) => showHover(run, event),
+              onMouseMove: (event) => showHover(run, event),
+              onMouseLeave: () => setHover(null),
             }, [
               h('td', { key: 'w' }, fmtWhen(run.when)),
               h('td', { key: 'r', className: bad ? 'adc-neg' : signClass(run.total_return) },
                 bad ? t('metricsBad') : fmtPct(run.total_return)),
-              h('td', { key: 's' }, bad ? '—' : fmtNum(run.sharpe, 2)),
-              h('td', { key: 'd', className: 'adc-num' }, bad ? '—' : fmtDrawdown(run.max_drawdown)),
-              h('td', { key: 't' }, bad ? '—' : fmtInt(run.trades)),
               h('td', { key: 'c' }, h('button', {
                 type: 'button',
                 className: 'adc-btn',
@@ -1421,6 +2542,7 @@ window.__ModuleLoader__.load({
             ])
           })),
         ])),
+        card,
       ])
     }
 
@@ -1581,10 +2703,14 @@ window.__ModuleLoader__.load({
     function RunDetail({ detail, t, strategies }) {
       const [extraLines, setExtraLines] = useState([])
       const [hiddenLines, setHiddenLines] = useState([])
+      /* 删除是「真移除」，与隐藏分开；最近一次删除可撤回（按钮 / Ctrl+Z） */
+      const [deletedKeys, setDeletedKeys] = useState([])
+      const [lastDeleted, setLastDeleted] = useState(null)
       const [addError, setAddError] = useState(null)
       const [addBusy, setAddBusy] = useState(null)
       const [pickStrategy, setPickStrategy] = useState('')
-      const [tradeStats, setTradeStats] = useState(null)
+      /* 成交明细：原始 trades.json 行（推导指标 + 配对 + 明细表 + K 线弹窗都吃它） */
+      const [tradeRows, setTradeRows] = useState(null)
       const [tradeError, setTradeError] = useState(null)
       const detailDir = detail?.dir ?? null
       const equity = detail?.equity
@@ -1594,15 +2720,50 @@ window.__ModuleLoader__.load({
       const stats = detail?.stats
       const run = detail?.run ?? {}
       const bad = detail !== null && detail.metricsState !== 'ok'
+      /* 可叠加的标的序列（BTC/ETH/SOL…）：清单来自 /api/benchmarks，内容走 /api/raw 只读 */
+      const [instruments, setInstruments] = useState([])
+      const [addNote, setAddNote] = useState(null)
+
+      useEffect(() => {
+        let alive = true
+        apiGet('/benchmarks')
+          .then((data) => {
+            if (!alive) return
+            const items = Array.isArray(data?.items) ? data.items.filter((row) => row.usable === true) : []
+            setInstruments(items)
+          })
+          .catch(() => {
+            if (alive) setInstruments([])
+          })
+        return () => {
+          alive = false
+        }
+      }, [])
 
       /* 换 run 时清空叠加线与成交级指标（避免把上一个 run 的线留在图上） */
       useEffect(() => {
         setExtraLines([])
         setHiddenLines([])
+        setDeletedKeys([])
+        setLastDeleted(null)
         setAddError(null)
-        setTradeStats(null)
+        setTradeRows(null)
         setTradeError(null)
       }, [detailDir])
+
+      /* Ctrl+Z 撤回最近一次删除 */
+      useEffect(() => {
+        if (lastDeleted === null) return undefined
+        const onKeyDown = (event) => {
+          if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === 'z') {
+            event.preventDefault()
+            setDeletedKeys((prev) => prev.filter((key) => key !== lastDeleted.line.key))
+            setLastDeleted(null)
+          }
+        }
+        window.addEventListener('keydown', onKeyDown)
+        return () => window.removeEventListener('keydown', onKeyDown)
+      }, [lastDeleted])
 
       /* 成交级明细：trades.json 走 /api/raw（同源只读；读不到就如实报，不假装有数） */
       useEffect(() => {
@@ -1616,11 +2777,11 @@ window.__ModuleLoader__.load({
             return res.json()
           })
           .then((rows) => {
-            if (alive) setTradeStats(tradeStatsFrom(rows))
+            if (alive) setTradeRows(Array.isArray(rows) ? rows : [])
           })
           .catch((error) => {
             if (alive) {
-              setTradeStats(null)
+              setTradeRows(null)
               setTradeError(String(error && error.message !== undefined ? error.message : error))
             }
           })
@@ -1628,6 +2789,12 @@ window.__ModuleLoader__.load({
           alive = false
         }
       }, [detailDir])
+
+      /* 成交级指标 + 开平配对（同一份 trades.json，不重复取数） */
+      const tradeStats = useMemo(() => (tradeRows === null ? null : tradeStatsFrom(tradeRows)), [tradeRows])
+      const book = useMemo(() => (tradeRows === null ? null : buildTradeBook(tradeRows)), [tradeRows])
+      /* K 线弹窗默认周期 = run 自己的 bars（bars.crypto.4h.parquet ⇒ 4h），读不到按策略名兜底 */
+      const tradeFreq = useMemo(() => freqFromBars(detail?.bars, detail?.strategy), [detail])
 
       const dates = useMemo(
         () => (Array.isArray(equity?.points) ? equity.points.map(([d]) => String(d).slice(0, 10)) : []),
@@ -1711,14 +2878,54 @@ window.__ModuleLoader__.load({
         setExtraLines((prev) => (prev.some((line) => line.key === hit.key) ? prev : [...prev, { ...hit }]))
       }, [benchLines])
 
+      /**
+       * 叠加**任意标的**的同时段序列（BTC / ETH / …）：
+       * 读 CSV → 按本 run 的日期轴前值填充 → 归一到 1；取不到就报缺，不造假线。
+       * 同时在 addNote 里给出「对齐后首个/最后一个日期与原始值」，便于核对时间轴。
+       */
+      const addInstrument = useCallback(async (label) => {
+        const item = instruments.find((row) => row.label === label)
+        if (item === undefined) return
+        setAddBusy(label)
+        setAddError(null)
+        setAddNote(null)
+        try {
+          const res = await fetch('/adata-console/api/raw?path=' + encodeURIComponent(item.path), { credentials: 'same-origin' })
+          if (!res.ok) throw new Error('读取序列失败 HTTP ' + res.status)
+          const points = parseSeriesCsv(await res.text())
+          if (points.length < 2) throw new Error('这个文件没有可用序列（缺 ts/close 列）')
+          const key = 'inst:' + item.label
+          const first = points[0]
+          const inRange = points.filter(([date]) => dates.length === 0 || (date >= dates[0] && date <= dates[dates.length - 1]))
+          const lastIn = inRange.length > 0 ? inRange[inRange.length - 1] : first
+          setExtraLines((prev) => (prev.some((line) => line.key === key) ? prev : [...prev, {
+            key,
+            name: item.label,
+            color: COLORS[(prev.length + 2) % COLORS.length],
+            source: 'instrument',
+            values: alignEquity(points),
+          }]))
+          setAddNote(item.label + '：序列 ' + first[0] + ' ~ ' + points[points.length - 1][0] + '（' + points.length + ' 根）'
+            + '；与本 run 区间重叠 ' + inRange.length + ' 根，末值 ' + lastIn[0] + ' = ' + lastIn[1])
+        } catch (error) {
+          setAddError(String(error && error.message !== undefined ? error.message : error))
+        } finally {
+          setAddBusy(null)
+        }
+      }, [instruments, dates, alignEquity])
+
       if (detail === null) return h('div', { className: 'adc-empty' }, t('loading'))
       if (detail.ready === false) return h('div', { className: 'adc-empty' }, t('building') + '…')
 
-      /* 可用的线 = 策略 + 全部基准 + 手加的线；可见性：策略+第 1 条基准默认开，其余按需 */
+      /* 可用的线 = 策略 + 全部基准 + 手加的线（**已删除的不再进 allLines**）；
+         可见性：策略 + 第 1 条基准默认开，其余按需 */
       const allLines = []
       if (strategyLine !== null) allLines.push(strategyLine)
-      for (const line of benchLines) allLines.push(line)
+      for (const line of benchLines) {
+        if (!deletedKeys.includes(line.key)) allLines.push(line)
+      }
       for (const line of extraLines) {
+        if (deletedKeys.includes(line.key)) continue
         if (!allLines.some((row) => row.key === line.key)) allLines.push(line)
       }
       const defaultVisible = (line) => {
@@ -1738,6 +2945,18 @@ window.__ModuleLoader__.load({
         if (defaultVisible(allLines.find((line) => line.key === key) ?? { source: 'other' })
           && (allLines.filter((line) => defaultVisible(line)).length <= 1)) return
         setHiddenLines([...hiddenLines, key])
+      }
+      /* 删除（真移除）：策略主线不让删，其余可删；记下最后一个供撤回 */
+      const deleteLine = (line) => {
+        if (line.source === 'strategy') return
+        setLastDeleted({ line })
+        setDeletedKeys((prev) => (prev.includes(line.key) ? prev : [...prev, line.key]))
+        setHiddenLines((prev) => prev.filter((row) => row !== line.key))
+      }
+      const undoDelete = () => {
+        if (lastDeleted === null) return
+        setDeletedKeys((prev) => prev.filter((key) => key !== lastDeleted.line.key))
+        setLastDeleted(null)
       }
 
       const peak = Array.isArray(equity?.points) && equity.points.length > 0
@@ -1771,47 +2990,95 @@ window.__ModuleLoader__.load({
         ['配对笔数', tradeStats === null ? '—' : fmtInt(tradeStats.paired)],
       ]
 
-      const benchNames = benchLines.map((line) => line.name)
-      const hasBtc = benchNames.some((name) => /btc/i.test(name))
-      const btcNote = benchNames.length === 0
-        ? '这个 run 没有 benchmark_curve.csv ⇒ 只有策略一条线'
-        : (hasBtc ? '' : '此 run 的基准只有 ' + benchNames.join(' / ') + '，没有 BTC 序列 ⇒ BTC 同时段无法叠加（不造线）')
+      const instNames = instruments.map((row) => row.label)
+      const hasBtcInst = instNames.some((name) => /btc/i.test(name))
+      const btcNote = instruments.length === 0
+        ? '缺 BTC/ETH 序列：报告\\仪表台\\基准\\ 下没有可用 CSV（生成命令见 README）'
+        : (hasBtcInst ? '' : '标的序列里没有 BTC（现有 ' + instNames.join(' / ') + '）')
 
-      const legend = h('div', { className: 'adc-legend', key: 'legend' }, allLines.map((line) => {
-        const off = hiddenLines.includes(line.key) || !defaultVisible(line)
-        return h('button', {
-          key: line.key,
-          type: 'button',
-          className: 'adc-linemat',
-          'data-off': off ? 'true' : 'false',
-          'data-line': line.key,
-          title: off ? '点一下显示这条线' : '点一下隐藏这条线',
-          onClick: () => (off && !defaultVisible(line) ? setExtraLines((prev) => [...prev, { ...line }]) : toggleLine(line.key)),
-        }, [
-          h('span', { key: 's', className: 'adc-swatch', style: { background: line.color } }),
-          h('span', { key: 'n' }, line.name),
-          h('span', { key: 'x', style: { opacity: 0.7 } }, off ? '＋' : '✓'),
-        ])
-      }))
+      /* 图例：眼睛 = 隐藏/显示（线还在）；× = 真删除（可撤回）。策略主线只可隐藏、不可删。 */
+      const legend = h('div', { className: 'adc-legend', key: 'legend' }, [
+        ...allLines.map((line) => {
+          const off = hiddenLines.includes(line.key) || !defaultVisible(line)
+          return h('span', {
+            key: line.key,
+            className: 'adc-linemat',
+            'data-off': off ? 'true' : 'false',
+            'data-line': line.key,
+          }, [
+            h('span', { key: 's', className: 'adc-swatch', style: { background: line.color } }),
+            h('button', {
+              key: 'eye',
+              type: 'button',
+              className: 'adc-eyebtn',
+              'data-toggle-line': line.key,
+              title: off ? '显示这条线（不删除）' : '隐藏这条线（数据还在）',
+              onClick: () => {
+                if (off && !defaultVisible(line)) {
+                  setExtraLines((prev) => (prev.some((row) => row.key === line.key) ? prev : [...prev, { ...line }]))
+                  return
+                }
+                toggleLine(line.key)
+              },
+            }, off ? '🚫' : '👁'),
+            h('span', { key: 'n' }, line.name),
+            line.source === 'strategy'
+              ? null
+              : h('button', {
+                key: 'del',
+                type: 'button',
+                className: 'adc-delbtn',
+                'data-delete-line': line.key,
+                title: '删除这条线（鼠标/⌘/Ctrl+Z 可撤回）',
+                onClick: () => deleteLine(line),
+              }, '×'),
+          ])
+        }),
+        lastDeleted === null
+          ? null
+          : h('span', { key: 'undo', className: 'adc-undo', 'data-role': 'undo-delete' }, [
+            '已删除 ' + lastDeleted.line.name + '　',
+            h('button', {
+              key: 'b',
+              type: 'button',
+              className: 'adc-btn',
+              onClick: undoDelete,
+            }, '撤回删除（Ctrl+Z）'),
+          ]),
+      ])
 
       const addBar = h('div', { className: 'adc-addline', key: 'addbar' }, [
         h('span', { key: 'l', className: 'adc-inline-note' }, '加线：'),
         h('select', {
+          key: 'i',
+          className: 'adc-input',
+          style: { width: '160px' },
+          value: '',
+          'data-role': 'add-instrument',
+          onChange: (event) => {
+            if (event.target.value !== '') void addInstrument(event.target.value)
+          },
+        }, [
+          h('option', { key: '', value: '' }, instruments.length === 0 ? '缺标的序列' : '＋ 标的（BTC…）'),
+          ...instruments.map((row) => h('option', { key: row.label, value: row.label },
+            row.label + '（' + (row.first ?? '?') + '~' + (row.last ?? '?') + '）')),
+        ]),
+        h('select', {
           key: 'b',
           className: 'adc-input',
-          style: { width: '170px' },
+          style: { width: '150px' },
           value: '',
           onChange: (event) => {
             if (event.target.value !== '') addBenchmark(event.target.value)
           },
         }, [
-          h('option', { key: '', value: '' }, '＋ 基准线…'),
+          h('option', { key: '', value: '' }, benchLines.length === 0 ? '本 run 无基准' : '＋ 本 run 基准…'),
           ...benchLines.map((line) => h('option', { key: line.key, value: line.key }, line.name)),
         ]),
         h('select', {
           key: 's',
           className: 'adc-input',
-          style: { width: '210px' },
+          style: { width: '200px' },
           value: pickStrategy,
           onChange: (event) => setPickStrategy(event.target.value),
         }, [
@@ -1829,6 +3096,7 @@ window.__ModuleLoader__.load({
           onClick: () => { void addStrategyRun(pickStrategy) },
         }, addBusy === null ? '加该策略最新 run' : '加载 ' + addBusy + '…'),
         btcNote === '' ? null : h('span', { key: 'btc', className: 'adc-inline-note' }, btcNote),
+        addNote === null ? null : h('span', { key: 'note', className: 'adc-inline-note', 'data-role': 'add-note' }, addNote),
         addError === null ? null : h('span', { key: 'err', className: 'adc-neg' }, '加线失败：' + addError),
       ])
 
@@ -1863,7 +3131,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'adc-mval adc-num', key: 'v' }, value),
           ]))),
         tradeError === null ? null : h('div', { className: 'adc-inline-note', key: 'tradeerr' },
-          '成交级指标读不到 trades.json（' + tradeError + '）⇒ 最好/最差/持仓时长显示 —，没有拿别的口径凑数。'),
+          '读不到 trades.json（' + tradeError + '）⇒ 成交明细不显示、最好/最差/持仓时长显示 —，没有拿别的口径凑数。'),
         h('div', { className: 'adc-chart', key: 'eq' }, [
           h('div', { className: 'adc-charthead', key: 'h' }, [
             h('span', { key: 't' }, t('equityCurve') + '（归一到 1）'),
@@ -1884,6 +3152,13 @@ window.__ModuleLoader__.load({
               emptyHint: '没有可画的权益曲线',
             }),
         ]),
+        /* 老板 2026-12-04：交易复盘 —— 成交明细 + 点一行看它在标的 K 线上的位置 */
+        h(TradePanel, {
+          key: 'trades',
+          book,
+          error: tradeError,
+          defaultFreq: tradeFreq,
+        }),
         h('div', { className: 'adc-chart', key: 'dd' }, [
           h('div', { className: 'adc-charthead', key: 'h' }, [
             h('span', { key: 't' }, t('drawdownCurve')),
@@ -2601,12 +3876,21 @@ function LiveMonitorSection({ t }) {
       const [removeArmed, setRemoveArmed] = useState(null)
       /* 折算本金（只影响本页显示，不影响策略）：默认 1000 USDT，改过就记在 localStorage */
       const [notional, setNotional] = useState(readStoredNotional)
+      /* 卡片制（老板 2026-12-04）：新建实例的运行方式 / 展开详情的实例 / 口径 ⓘ */
+      const [mode, setMode] = useState('signal')
+      const [openSlug, setOpenSlug] = useState(null)
+      const [basisOpen, setBasisOpen] = useState(null)
+      /* 新建面板默认收起（老板 2026-12-04：展开态把「监测实例」标题压住了） */
+      const [newOpen, setNewOpen] = useState(false)
 
       const refreshRuns = useCallback(() => {
         let alive = true
+        /* ⚠️ 成功时**不要** setError(null)：`act()` 的 finally 会调本函数，
+           于是「启动失败：后端还不认 --mode …」这类人话提示刚设上就被清掉（2026-12-04 实测）。
+           错误只在「动作开始」或「本次读取失败」时更新。 */
         apiGet('/monitor/runs?market=' + market)
-          .then((data) => { if (alive) { setRuns(data); setError(null) } })
-          .catch((err) => { if (alive) setError(String(err.message || err)) })
+          .then((data) => { if (alive) setRuns(data) })
+          .catch((err) => { if (alive) setError('读取实例列表失败：' + String(err.message || err)) })
         apiGet('/monitor/strategies?market=' + market)
           .then((data) => { if (alive) setStrategies(data) })
           .catch(() => { if (alive) setStrategies(null) })
@@ -2666,6 +3950,7 @@ function LiveMonitorSection({ t }) {
         const target = opts ?? {}
         setBusy(kind + ':' + String(target.slug ?? target.strategy ?? ''))
         setNotice(null)
+        setError(null)
         const post = (path, payload) => fetch(API + path, {
           method: 'POST',
           credentials: 'same-origin',
@@ -2680,6 +3965,7 @@ function LiveMonitorSection({ t }) {
               strategy: target.strategy ?? chosenStrategy,
               engine: target.engine ?? engine,
               interval: target.interval ?? intervalSec,
+              mode: target.mode ?? mode,
             })
             if (res.json?.ok !== true) throw fail('启动失败：', res.json, res.ok)
             setNotice('已启动 ' + String(res.json.strategy) + '（pid ' + String(res.json.pid)
@@ -2694,6 +3980,8 @@ function LiveMonitorSection({ t }) {
               engine: target.engine ?? engine,
               interval: Number(target.interval) || intervalSec,
               slug: target.slug,
+              /* 「继续该实例」必须按该实例自己的 mode 重传，否则会静默回落成 signal（Leader 2026-12-04） */
+              mode: target.mode ?? 'signal',
             })
             if (res.json?.ok !== true) throw fail('继续失败：', res.json, res.ok)
             setNotice('已继续实例 ' + String(res.json.slug) + '（pid ' + String(res.json.pid)
@@ -2709,6 +3997,7 @@ function LiveMonitorSection({ t }) {
               strategy: target.strategy ?? chosenStrategy,
               engine: target.engine ?? engine,
               interval: target.interval ?? intervalSec,
+              mode: target.mode ?? mode,
             })
             if (res.json?.ok !== true) throw fail('重启失败（启动阶段）：', res.json, res.ok)
             setNotice('已重启 ' + String(res.json.strategy) + '（pid ' + String(res.json.pid) + '，实例 ' + String(res.json.slug) + '）')
@@ -3117,11 +4406,12 @@ function LiveMonitorSection({ t }) {
           onClick: () => setMarket(id),
         }, label + (id === 'crypto' ? '（默认）' : ''))))
 
-      const rule = h('div', { className: 'adc-banner warn', key: 'rule', 'data-role': 'live-rule' }, [
-        h('div', { key: 'a' }, '🔴 本机信号监测：只产出信号 · 不读账户 · 不下单 · 不写事实表'),
-        h('div', { className: 'adc-note', key: 'b' },
-          'EXEC 恒 off；每策略独立隔离根（_state\\console_monitor\\<market>\\<slug>），与生产 state（容器 /srv/adata、本机 apps\\live\\data）零共享。台账/持仓仍是事实，但不在本页改动。'),
-      ])
+      /* 顶部只留一行「这是建议、不会下单」；完整边界说明进 title 与每张卡的 ⓘ/详情抽屉 */
+      const rule = h('div', {
+        className: 'adc-note adc-liverule', key: 'rule', 'data-role': 'live-rule',
+        title: '只产出信号：EXEC 恒 off；每策略独立隔离根（_state\\console_monitor\\<market>\\<slug>），'
+          + '与生产 state（容器 /srv/adata、本机 apps\\live\\data）零共享；台账/持仓仍是事实，但不在本页改动。',
+      }, '★ 建议，不会下单 · EXEC=off · 不读账户 · 不写事实表')
 
       if (market === 'fut') {
         return h('div', { className: 'adc-section', 'data-section': 'live', 'data-live-market': 'fut' }, [
@@ -3171,55 +4461,96 @@ function LiveMonitorSection({ t }) {
         }, text)
       }
 
-      /* ── 新建监测实例：策略 / 引擎 / 节奏 ─────────────────────────────────── */
-      const newBar = h('div', { className: 'adc-livecat', key: 'new', 'data-monitor-new': market }, [
+      /* ── 新建监测实例：默认收成一条工具条（点「＋ 新建监测实例」才展开） ────────────
+         老板 2026-12-04：展开态的高面板把下面「监测实例 N/M」标题压住了，看着像"实例没了"。
+         现在收起时只有按钮 + 将创建摘要；展开时四个下拉与两个按钮走**正常文档流**，把列表往下推。 */
+      const newSummary = (chosenStrategy === '' ? '未选策略' : chosenStrategy)
+        + ' · ' + String(engine || '—')
+        + ' · ' + String(intervalSec) + 's · ' + (mode === 'virtual' ? '虚拟账户' : '信号扫描')
+      const newBar = h('div', {
+        className: 'adc-newbar',
+        key: 'new',
+        'data-monitor-new': market,
+        'data-monitor-new-expanded': newOpen ? 'true' : 'false',
+      }, [
         h('div', { className: 'adc-livecathead', key: 'h' }, [
-          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '新建监测实例'),
+          h('button', {
+            type: 'button', className: 'adc-btn', key: 'toggle',
+            'data-monitor-new-toggle': 'true',
+            'aria-expanded': newOpen ? 'true' : 'false',
+            title: newOpen ? '收起新建面板（列表回到原位）' : '展开新建面板：选策略 / 引擎 / 节奏 / 运行方式',
+            onClick: () => setNewOpen((prev) => !prev),
+          }, newOpen ? '▾ 收起' : '＋ 新建监测实例'),
+          h('span', {
+            className: 'adc-note adc-newbar-summary', key: 'sum', 'data-monitor-new-summary': 'true',
+          }, '将创建：' + newSummary),
+          h('span', { className: 'adc-spacer', key: 'sp' }),
           h('span', { className: 'adc-note', key: 'n' },
-            '策略 ' + String(list.length) + ' 个 · 引擎 ' + ((runs?.engines ?? []).join(' / ') || '—')
-            + ' · 同一策略只允许一份 · 最多 ' + String(runs?.maxRuns ?? 4) + ' 份'),
+            '策略 ' + String(list.length) + ' 个 · 同一策略只允许一份 · 最多 ' + String(runs?.maxRuns ?? 4) + ' 份'),
         ]),
-        h('div', { className: 'adc-tools', key: 'row' }, [
-          h('select', {
-            key: 's', className: 'adc-input', style: { maxWidth: '340px' },
-            'data-monitor-strategy': 'true',
-            value: chosenStrategy,
-            onChange: (event) => pickStrategy(event.target.value),
-          }, list.slice(0, 200).map((item) => h('option', { key: item.name, value: item.name }, item.name))),
-          market === 'crypto'
-            ? h('select', {
-              key: 'e', className: 'adc-input', style: { maxWidth: '140px' },
-              'data-monitor-engine': 'true',
-              value: engine,
-              onChange: (event) => setEngine(event.target.value),
-            }, ['magic', 'intraday'].map((name) => h('option', { key: name, value: name }, name)))
-            : null,
-          h('select', {
-            key: 'i', className: 'adc-input', style: { maxWidth: '120px' },
-            'data-monitor-interval': 'true',
-            value: String(intervalSec),
-            onChange: (event) => setIntervalSec(Number(event.target.value)),
-          }, [60, 300, 900, 1800].map((sec) => h('option', { key: sec, value: String(sec) }, sec + 's'))),
-          h('button', {
-            type: 'button', className: 'adc-btn', key: 'start',
-            'data-monitor-primary': 'true',
-            'data-monitor-start': primaryKind,
-            disabled: busy !== null || chosenStrategy === '',
-            onClick: () => (chosenRunning !== null
-              ? act('restart', { slug: chosenRunning.slug })
-              : (chosenStopped !== null ? act('resume', chosenStopped) : act('start'))),
-          }, primaryLabel),
-          h('button', {
-            type: 'button', className: 'adc-btn', key: 'once',
-            'data-monitor-once': 'new',
-            disabled: busy !== null || chosenStrategy === '',
-            onClick: () => act('once', { slug: undefined }),
-          }, busyOnce ? '跑一轮中…（约 10~60s）' : '试跑一轮'),
-        ]),
-        duplicateRun !== null && chosenRunning === null
-          ? h('div', { className: 'adc-note', key: 'dup', 'data-monitor-duplicate': duplicateRun.slug },
-            '⚠ 策略 ' + chosenStrategy + ' 已在运行（实例 ' + (duplicateRun.slug || '旧单策略根') + '）——点下面那一行查看，不用再起一份。')
+        newOpen
+          ? h('div', { className: 'adc-newbar-body', key: 'body', 'data-monitor-new-body': 'true' }, [
+            h('div', { className: 'adc-tools', key: 'row' }, [
+              h('select', {
+                key: 's', className: 'adc-input', style: { maxWidth: '340px' },
+                'data-monitor-strategy': 'true',
+                value: chosenStrategy,
+                onChange: (event) => pickStrategy(event.target.value),
+              }, [
+                /* 记忆里的策略可能已经不在策略库（挪去 versions/ 或 _retired/）——
+                   不补这个 option，<select> 会**显示成第一个选项**，于是「显示的策略」和「真会启动的策略」不是同一个
+                   （2026-12-04 实测：显示 crypto_lsr_acd_4h_ex1_trim，实际还是 crypto_panic_rev_5m_2layer）。 */
+                ...(chosenStrategy !== '' && !list.some((item) => item.name === chosenStrategy)
+                  ? [h('option', { key: '__stale', value: chosenStrategy },
+                    chosenStrategy + '（不在策略库：已退役或已挪走）')]
+                  : []),
+                ...list.slice(0, 200).map((item) => h('option', { key: item.name, value: item.name }, item.name)),
+              ]),
+              market === 'crypto'
+                ? h('select', {
+                  key: 'e', className: 'adc-input', style: { maxWidth: '140px' },
+                  'data-monitor-engine': 'true',
+                  value: engine,
+                  onChange: (event) => setEngine(event.target.value),
+                }, ['magic', 'intraday'].map((name) => h('option', { key: name, value: name }, name)))
+                : null,
+              h('select', {
+                key: 'i', className: 'adc-input', style: { maxWidth: '120px' },
+                'data-monitor-interval': 'true',
+                value: String(intervalSec),
+                onChange: (event) => setIntervalSec(Number(event.target.value)),
+              }, [60, 300, 900, 1800].map((sec) => h('option', { key: sec, value: String(sec) }, sec + 's'))),
+              h('select', {
+                key: 'm', className: 'adc-input', style: { maxWidth: '132px' },
+                'data-monitor-mode-select': 'true',
+                title: '运行方式：信号扫描=只出信号；虚拟账户=按目标模拟成交并记账（需后端 wt/live 已合入）',
+                value: mode,
+                onChange: (event) => setMode(event.target.value),
+              }, [['signal', '信号扫描'], ['virtual', '虚拟账户']].map(([id, label]) =>
+                h('option', { key: id, value: id }, label))),
+              h('button', {
+                type: 'button', className: 'adc-btn', key: 'start',
+                'data-monitor-primary': 'true',
+                'data-monitor-start': primaryKind,
+                disabled: busy !== null || chosenStrategy === '',
+                onClick: () => (chosenRunning !== null
+                  ? act('restart', { slug: chosenRunning.slug })
+                  : (chosenStopped !== null ? act('resume', chosenStopped) : act('start'))),
+              }, primaryLabel),
+              h('button', {
+                type: 'button', className: 'adc-btn', key: 'once',
+                'data-monitor-once': 'new',
+                disabled: busy !== null || chosenStrategy === '',
+                onClick: () => act('once', { slug: undefined }),
+              }, busyOnce ? '跑一轮中…（约 10~60s）' : '试跑一轮'),
+            ]),
+            duplicateRun !== null && chosenRunning === null
+              ? h('div', { className: 'adc-note', key: 'dup', 'data-monitor-duplicate': duplicateRun.slug },
+                '⚠ 策略 ' + chosenStrategy + ' 已在运行（实例 ' + (duplicateRun.slug || '旧单策略根') + '）——点下面那一行查看，不用再起一份。')
+              : null,
+          ])
           : null,
+        /* 提示 / 错误 / 结果：折叠时也必须看得见（否则改完下拉就不知道结果） */
         h('div', {
           className: 'adc-note', key: 'hint',
           'data-monitor-switch-hint': switchHint.kind,
@@ -3289,27 +4620,231 @@ function LiveMonitorSection({ t }) {
         ])
       })
 
-      const runsBlock = h('div', { className: 'adc-livecat', key: 'runs', 'data-monitor-runs': market }, [
-        h('div', { className: 'adc-livecathead', key: 'h' }, [
-          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '监测实例'),
+      /* ── 监测实例：卡片制（老板 2026-12-04：「一个策略一个卡片」）────────────────
+         一张卡 = 一个实例；主界面只放 策略名 / 模式 / 轮数 / 关键数 / 状态徽章（只出现一次）/ 按钮，
+         技术细节（隔离目录、jsonl 大小、rc/耗时、逐轮记录、怎么买怎么卖）全部进「详情」抽屉。 */
+      const modeChip = (md, inferred) => {
+        const isVirtual = String(md ?? 'signal') === 'virtual'
+        /* 旧实例的 mode 是 null：页面按「信号扫描」展示，但必须**标明这是推断**，
+           不许让人以为它当初就是按信号扫描建的（Leader 2026-12-04）。 */
+        if (inferred === true) {
+          return h('span', {
+            className: 'adc-chip unknown',
+            'data-monitor-mode-chip': 'signal',
+            'data-monitor-mode-inferred': 'true',
+            title: '该实例创建时没有记录运行方式（旧版本创建的），页面按「信号扫描」展示 —— '
+              + '不代表当初就是按信号扫描建的；它没有账本，所以也读不到虚拟账户数据。',
+          }, '信号扫描·未记录')
+        }
+        return h('span', {
+          className: 'adc-modechip',
+          'data-monitor-mode-chip': isVirtual ? 'virtual' : 'signal',
+          title: isVirtual
+            ? '虚拟账户：按目标模拟成交并记账（不接交易所账户、不下单）'
+            : '信号扫描：只算目标权重与操作单，不记账',
+        }, isVirtual ? '虚拟账户' : '信号扫描')
+      }
+      /* 单轮耗时分级（相对节奏 + 绝对阈值）：
+         · 慢（橙）：≥ 节奏 80%（一轮跑不完一个节奏，会被压轮）或 ≥2 分钟
+         · 偏慢（灰黄）：≥ 节奏 25% 或 ≥1 分钟 —— 1m 策略 15.7s/60s = 26% 属于这一档 */
+      const slowInfoOf = (run) => {
+        const ms = Number(run?.lastMs)
+        if (!Number.isFinite(ms) || ms <= 0) return null
+        const intervalSec = Number(run?.interval)
+        const ratio = Number.isFinite(intervalSec) && intervalSec > 0 ? ms / (intervalSec * 1000) : null
+        let tier = null
+        if ((ratio !== null && ratio >= 0.8) || ms >= 120_000) tier = 'slow'
+        else if ((ratio !== null && ratio >= 0.25) || ms >= 60_000) tier = 'lag'
+        if (tier === null) return null
+        const seconds = ms >= 60_000 ? Math.round(ms / 1000) + 's' : (ms / 1000).toFixed(0) + 's'
+        const label = (tier === 'slow' ? '慢 ' : '偏慢 ') + seconds
+        const title = '本轮耗时 ' + (ms / 1000).toFixed(1) + 's'
+          + (ratio === null ? '' : '（节奏 ' + String(intervalSec) + 's 的 ' + (ratio * 100).toFixed(0) + '%）')
+          + (tier === 'slow' ? '；一轮跑不完一个节奏，会被压轮/顺延' : '；单轮吃掉的节奏比例偏高')
+          + '。常见原因：策略频率高、预热根数多、标的数多、数据量大 —— 点「详情」看 rc 与逐轮耗时。'
+        return { label, title, ms, ratio, tier }
+      }
+      const slowNoteOf = (run) => {
+        const info = slowInfoOf(run)
+        if (info === null) return null
+        return h('div', {
+          className: 'adc-banner warn', key: 'slownote', 'data-monitor-slow-note': info.tier,
+        }, (info.tier === 'slow' ? '慢：' : '偏慢：') + '本轮耗时 ' + (info.ms / 1000).toFixed(1) + 's'
+          + (info.ratio === null ? '' : '（节奏 ' + String(run.interval) + 's 的 ' + (info.ratio * 100).toFixed(0) + '%）')
+          + (info.tier === 'slow' ? ' —— 一轮跑不完一个节奏，会被压轮/顺延。' : ' —— 单轮吃掉的节奏比例偏高。')
+          + '常见原因：策略频率高、预热根数多、标的数多、数据量大。')
+      }
+      /* 迷你权益曲线（虚拟账户卡）：points 来自账本 equity_curve，SVG 折线，不做插值 */
+      const sparkOf = (points) => {
+        const nums = (Array.isArray(points) ? points : []).map((row) => {
+          if (Array.isArray(row)) return Number(row[1] ?? row[0])
+          if (row !== null && typeof row === 'object') return Number(row.equity ?? row.value ?? row.y ?? NaN)
+          return Number(row)
+        }).filter((v) => Number.isFinite(v))
+        if (nums.length < 2) return null
+        const min = Math.min(...nums)
+        const max = Math.max(...nums)
+        const span = max - min || 1
+        const w = 100
+        const hgt = 26
+        const d = nums.map((v, i) => (i === 0 ? 'M' : 'L')
+          + (i / (nums.length - 1) * w).toFixed(1) + ' ' + (hgt - (v - min) / span * hgt).toFixed(1)).join(' ')
+        const up = nums[nums.length - 1] >= nums[0]
+        return h('svg', { className: 'adc-spark', viewBox: '0 0 ' + w + ' ' + hgt, 'aria-hidden': true },
+          h('path', { d, fill: 'none', stroke: up ? '#3fb950' : '#ff7b72', strokeWidth: '1.4' }))
+      }
+      const cardOf = (run) => {
+        const key = String(run.slug ?? '')
+        const running = run.running === true
+        const virtual = run.virtual ?? null
+        const modeRecorded = run.mode === 'virtual' || run.mode === 'signal'
+        const isVirtual = run.mode === 'virtual' || virtual !== null
+        /* 推断：mode 没记录、也没有账本 ⇒ 页面按信号扫描展示，但要标明是推断 */
+        const modeInferred = !modeRecorded && virtual === null
+        const slow = slowInfoOf(run)
+        const hlt = run.health ?? null
+        const showHealth = hlt !== null && hlt.level !== undefined && ['bad', 'warn'].includes(String(hlt.level))
+        const rounds = Number(run.rounds ?? 0)
+        const nums = isVirtual && virtual !== null
+          ? [
+            ['权益 (USDT)', fmtNum(virtual.equity, 2)],
+            ['收益率', virtual.ret_pct === null || virtual.ret_pct === undefined
+              ? '—' : (Number(virtual.ret_pct) >= 0 ? '+' : '') + Number(virtual.ret_pct).toFixed(2) + '%'],
+            ['敞口', virtual.exposure === null || virtual.exposure === undefined ? '—' : Number(virtual.exposure).toFixed(2) + 'x'],
+            ['现金', fmtNum(virtual.cash, 2)],
+            ['持仓', String(virtual.positions_n ?? 0) + ' 只'],
+          ]
+          : (isVirtual
+            ? [
+              ['虚拟账户', '账本未生成'],
+              ['轮数', String(rounds)],
+              ['本轮目标', (run.targetsN === null || run.targetsN === undefined) ? '—' : String(run.targetsN) + ' 只'],
+              ['本轮要下', (run.ordersN === null || run.ordersN === undefined) ? '—'
+                : (run.ordersN === 0 ? '无' : String(run.ordersN) + ' 笔')],
+            ]
+            : [
+            ['本轮目标', (run.targetsN === null || run.targetsN === undefined) ? '—' : String(run.targetsN) + ' 只'],
+            ['总敞口 gross', (run.gross === null || run.gross === undefined) ? '—' : Number(run.gross).toFixed(2)],
+            ['本轮要下', (run.ordersN === null || run.ordersN === undefined) ? '—'
+              : (run.ordersN === 0 ? '无' : String(run.ordersN) + ' 笔')],
+            ['轮数', String(rounds)],
+          ])
+        return h('div', {
+          className: 'adc-mcard' + (running ? ' is-running' : ''),
+          key: 'card:' + key,
+          'data-monitor-card': 'true',
+          'data-monitor-run': key,
+          'data-monitor-run-status': running ? 'running' : 'stopped',
+          'data-monitor-mode': isVirtual ? 'virtual' : 'signal',
+        }, [
+          h('div', { className: 'adc-mcardhead', key: 'h' }, [
+            h('span', { className: 'adc-dot', key: 'd', 'data-run-dot': running ? 'on' : 'off' }),
+            h('span', { className: 'adc-mcardname', key: 'n', title: key }, String(run.strategy ?? '') || '(旧单策略根)'),
+            modeChip(isVirtual ? 'virtual' : 'signal', modeInferred),
+            h('span', { className: 'adc-chip ' + (running ? 'ok' : 'unknown'), key: 's' },
+              running ? '在跑' : '已停止'),
+            showHealth
+              ? h('span', { className: 'adc-chip ' + (String(hlt.level) === 'bad' ? 'bad' : 'dormant'), key: 'hl', 'data-monitor-health': String(hlt.level) },
+                String(hlt.level) === 'bad' ? '健康异常' : '健康注意')
+              : null,
+            h('span', { className: 'adc-spacer', key: 'sp' }),
+            h('button', {
+              type: 'button', className: 'adc-btn adc-basisbtn', key: 'i',
+              'data-monitor-basis': key,
+              title: '口径说明（成交价 / 成本 / 计价）',
+              onClick: () => setBasisOpen(basisOpen === key ? null : key),
+            }, 'ⓘ'),
+          ]),
+          h('div', { className: 'adc-mcardmeta', key: 'm' },
+            [String(run.engine ?? '—'),
+              (run.interval === null || run.interval === undefined ? '—' : String(run.interval) + 's'),
+              String(rounds) + ' 轮',
+              isVirtual ? '虚拟账户' : (modeInferred ? '信号扫描（未记录模式）' : '信号扫描')].join(' · ')),
+          h('div', { className: 'adc-mcardnums', key: 'num' },
+            nums.map(([label, value], i) => h('div', { className: 'adc-mcardnum', key: i }, [
+              h('span', { className: 'adc-mlabel', key: 'l' }, label),
+              h('b', { key: 'v' }, value),
+            ]))),
+          isVirtual
+            ? h('div', { className: 'adc-mcardspark', key: 'spk' },
+              sparkOf(virtual?.spark) ?? h('span', { className: 'adc-note' }, '还没有权益曲线（跑够两轮才有）'))
+            : null,
+          h('div', { className: 'adc-mcardfoot', key: 'f' }, [
+            h('span', { className: 'adc-note', key: 't' },
+              '上轮 ' + (run.lastTs === null || run.lastTs === undefined
+                ? '—' : String(run.lastTs).slice(5, 16).replace('T', ' ')) + '（北京）'
+              + (run.lastMs === null || run.lastMs === undefined ? '' : ' · ' + String(run.lastMs) + 'ms')),
+            slow === null
+              ? null
+              : h('span', {
+                className: 'adc-chip ' + (slow.tier === 'slow' ? 'slow' : 'lag'), key: 'slow',
+                'data-monitor-slow': slow.tier,
+                'data-monitor-slow-slug': key,
+                title: slow.title,
+              }, slow.label),
+            h('span', { className: 'adc-spacer', key: 'sp' }),
+            running
+              ? h('button', {
+                type: 'button', className: 'adc-btn', key: 'restart',
+                'data-monitor-restart': key, disabled: busy !== null,
+                onClick: () => act('restart', run),
+              }, '重启')
+              : h('button', {
+                type: 'button', className: 'adc-btn', key: 'resume',
+                'data-monitor-resume': key, disabled: busy !== null,
+                onClick: () => act('resume', run),
+              }, '继续'),
+            h('button', {
+              type: 'button', className: 'adc-btn', key: 'once',
+              'data-monitor-once-card': key, disabled: busy !== null,
+              onClick: () => act('once', { slug: key, strategy: run.strategy, engine: run.engine }),
+            }, '跑一轮'),
+            running
+              ? null
+              : (removeArmed === key
+                ? h('button', {
+                  type: 'button', className: 'adc-btn adc-danger', key: 'rm2',
+                  'data-monitor-remove-confirm': key, disabled: busy !== null,
+                  onClick: () => act('remove', { slug: key }),
+                }, '确认删除')
+                : h('button', {
+                  type: 'button', className: 'adc-btn', key: 'rm',
+                  'data-monitor-remove': key, disabled: busy !== null,
+                  onClick: () => setRemoveArmed(key),
+                }, '删除')),
+            h('button', {
+              type: 'button', className: 'adc-btn', key: 'detail',
+              'data-monitor-detail': key,
+              'aria-pressed': openSlug === key ? 'true' : 'false',
+              onClick: () => {
+                setPick(key)
+                setOpenSlug(openSlug === key ? null : key)
+              },
+            }, openSlug === key ? '收起' : '详情'),
+          ]),
+          basisOpen === key
+            ? h('div', { className: 'adc-basisbox', key: 'basis', 'data-monitor-basis-box': key },
+              virtual?.basis ?? (isVirtual
+                ? '虚拟账本还没写出 basis（口径说明不可用）'
+                : '信号扫描：只算目标权重与操作单，不记账、不模拟成交。'
+                  + (modeInferred
+                    ? '\n⚠ 这个实例创建时没有记录运行方式（旧版本），页面按「信号扫描」展示 —— 不代表当初就是按信号扫描建的。'
+                    : '')))
+            : null,
+        ])
+      }
+      const runsBlock = h('div', { className: 'adc-cards-wrap', key: 'runs', 'data-monitor-runs': market }, [
+        h('div', { className: 'adc-colhead', key: 'h', 'data-monitor-runs-head': 'true' }, [
+          h('span', { key: 't' }, '监测实例'),
           h('span', { className: 'adc-chip ' + (runningRuns.length > 0 ? 'ok' : 'unknown'), key: 'c' },
             '运行中 ' + String(runningRuns.length) + ' / ' + String(runList.length)),
           h('span', { className: 'adc-spacer', key: 'sp' }),
-          h('span', { className: 'adc-note', key: 'n' }, '点一行看该实例的轮次与操作单 · 已停止的点「继续」接着上次跑，不想要的可直接删除'),
+          h('span', { className: 'adc-note', key: 'n' }, '点「详情」看技术细节、逐轮记录与怎么买怎么卖'),
         ]),
         runList.length === 0
           ? h('div', { className: 'adc-empty', key: 'e', 'data-monitor-runs-empty': 'true' },
             '还没有监测实例 —— 在上面选好策略点「启动监测」')
-          : h('div', { className: 'adc-tablewrap', key: 'tw' },
-            h('table', { className: 'adc-cmp-table', key: 'tb', 'data-table': 'monitor-runs' }, [
-              h('thead', { key: 'th' }, h('tr', { key: 'r' }, [
-                h('th', { key: 's' }, '策略'), h('th', { key: 'e' }, '引擎'), h('th', { key: 'i' }, '节奏'),
-                h('th', { key: 'r' }, '状态'), h('th', { key: 'h' }, '健康'),
-                h('th', { key: 'b' }, '上次 bar（北京）'), h('th', { key: 't' }, '上次轮次'),
-                h('th', { key: 'n' }, '轮数'), h('th', { key: 'a' }, '操作'),
-              ])),
-              h('tbody', { key: 'b' }, runRows),
-            ])),
+          : h('div', { className: 'adc-cards', key: 'cards' }, runList.map(cardOf)),
       ])
 
       /* ── 选中实例的详情 ─────────────────────────────────────────────────── */
@@ -3578,16 +5113,32 @@ function LiveMonitorSection({ t }) {
       /* 页面顺序（老板 2026-06 排版意见 + 2026-11-17 新增操作单 + 2026-11-18 多实例）：
          实例总览 → 状态 → **怎么买/怎么卖（操作单，主位）** → 最近一轮目标 → 信号流 → 为什么没触发（沉底）。
          操作单提到目标前面：老板要的是"我该做什么"，目标权重是它背后的证据。 */
+      /* 详情抽屉：技术细节只在这里出现（隔离目录 / jsonl / rc·耗时 / 逐轮 / 怎么买怎么卖） */
+      const drawer = openSlug === null
+        ? null
+        : h('div', { className: 'adc-drawer', key: 'drawer', 'data-monitor-drawer': openSlug }, [
+          h('div', { className: 'adc-drawerhead', key: 'h' }, [
+            h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '实例详情：' + selectedTitle),
+            h('span', { className: 'adc-spacer', key: 'sp' }),
+            h('button', {
+              type: 'button', className: 'adc-btn', key: 'x', 'data-monitor-drawer-close': 'true',
+              onClick: () => setOpenSlug(null),
+            }, '收起详情'),
+          ]),
+          selectedRun === null ? h('div', { className: 'adc-empty', key: 'e' }, '这个实例已经不在列表里') : statusBar,
+          selectedRun === null ? null : slowNoteOf(selectedRun),
+          selectedRun !== null && lastComputed ? renderOrders(last, 'orders-last') : null,
+          selectedRun === null ? null : targetBlock,
+          selectedRun === null ? null : flow,
+          selectedRun === null ? null : whyBlock,
+        ])
+
       return h('div', { className: 'adc-section', 'data-section': 'live', 'data-live-market': market }, [
         rule,
         marketTabs,
         newBar,
         runsBlock,
-        selectedRun === null ? null : statusBar,
-        selectedRun !== null && lastComputed ? renderOrders(last, 'orders-last') : null,
-        selectedRun === null ? null : targetBlock,
-        selectedRun === null ? null : flow,
-        selectedRun === null ? null : whyBlock,
+        drawer,
       ])
     }
 
@@ -3688,8 +5239,18 @@ function LiveMonitorSection({ t }) {
       const [compareData, setCompareData] = useState(null)
       const [compareError, setCompareError] = useState(null)
       const [tick, setTick] = useState(0)
-      /* 家族树：折叠状态 + 精确分类覆盖表（Javes 产出 group_overrides.json ⇒ /api/groups） */
-      const [collapsedFamilies, setCollapsedFamilies] = useState(() => new Set())
+      /* 家族树：展开集合（**默认空 = 全部收起**，老板 12-03 口径）+ 置顶（localStorage）
+         + 精确分类覆盖表（Javes 产出 group_overrides.json ⇒ /api/groups） */
+      const [expandedFamilies, setExpandedFamilies] = useState(() => new Set())
+      const [pinnedFamilies, setPinnedFamilies] = useState(() => {
+        try {
+          const raw = window.localStorage.getItem('adata-console:family-pins')
+          const parsed = raw === null ? [] : JSON.parse(raw)
+          return Array.isArray(parsed) ? parsed.filter((row) => typeof row === 'string') : []
+        } catch {
+          return []
+        }
+      })
       const [overrides, setOverrides] = useState(null)
       const [groupSource, setGroupSource] = useState(null)
       /* 右栏 Run 表选中的 run（null = 该版本的最新 run） */
@@ -3921,34 +5482,61 @@ function LiveMonitorSection({ t }) {
         for (const [key, members] of groups) {
           const single = key.startsWith('\u0000single\u0000')
           let runs = 0
-          for (const name of members) runs += Number(rowByName.get(name)?.runs ?? 0)
-          out.push({ key, label: single ? members[0] : key, members, runs, single })
+          let lastActive = ''
+          for (const name of members) {
+            const row = rowByName.get(name)
+            runs += Number(row?.runs ?? 0)
+            const when = String(row?.latest?.when ?? '')
+            if (when > lastActive) lastActive = when
+          }
+          out.push({ key, label: single ? members[0] : key, members, runs, single, lastActive })
         }
+        /* 排序（老板 12-03）：置顶家族最前，其余按**家族最新活跃时间**倒序（不是 run 数） */
         out.sort((a, b) => {
+          const pinA = pinnedFamilies.indexOf(a.key)
+          const pinB = pinnedFamilies.indexOf(b.key)
+          const hasA = pinA >= 0
+          const hasB = pinB >= 0
+          if (hasA !== hasB) return hasA ? -1 : 1
+          if (hasA && hasB) return pinA - pinB
+          if (a.lastActive !== b.lastActive) return a.lastActive < b.lastActive ? 1 : -1
           if (a.single !== b.single) return a.single ? 1 : -1
-          return b.members.length - a.members.length || a.label.localeCompare(b.label)
+          return a.label.localeCompare(b.label)
         })
         return out
-      }, [strategyRows, overrides, rowByName])
+      }, [strategyRows, overrides, rowByName, pinnedFamilies])
 
       /* 选中策略所在家族自动展开，别让选中项藏在折叠里 */
       useEffect(() => {
         if (selected === null || familyGroups.length === 0) return
         const hit = familyGroups.find((group) => !group.single && group.members.includes(selected))
         if (hit === undefined) return
-        setCollapsedFamilies((prev) => {
-          if (!prev.has(hit.key)) return prev
+        setExpandedFamilies((prev) => {
+          if (prev.has(hit.key)) return prev
           const next = new Set(prev)
-          next.delete(hit.key)
+          next.add(hit.key)
           return next
         })
       }, [selected, familyGroups])
 
       const toggleFamily = useCallback((groupKey) => {
-        setCollapsedFamilies((prev) => {
+        setExpandedFamilies((prev) => {
           const next = new Set(prev)
           if (next.has(groupKey)) next.delete(groupKey)
           else next.add(groupKey)
+          return next
+        })
+      }, [])
+
+      /** 置顶/取消置顶（写 localStorage，刷新后还在）。 */
+      const togglePinFamily = useCallback((groupKey) => {
+        setPinnedFamilies((prev) => {
+          const next = prev.includes(groupKey) ? prev.filter((row) => row !== groupKey) : [...prev, groupKey]
+          try {
+            window.localStorage.setItem('adata-console:family-pins', JSON.stringify(next))
+          } catch {
+            /* 隐私模式下写不了 localStorage 就算了，不影响本次会话 */
+          }
           return next
         })
       }, [])
@@ -3962,7 +5550,8 @@ function LiveMonitorSection({ t }) {
             if (row !== undefined) out.push({ key: 's:' + group.key, kind: 'strategy', row, selected })
             continue
           }
-          const expanded = searching || !collapsedFamilies.has(group.key)
+          /* 默认全部收起（老板 12-03）；搜索时自动展开命中家族 */
+          const expanded = searching || expandedFamilies.has(group.key)
           out.push({
             key: 'f:' + group.key,
             kind: 'family',
@@ -3970,6 +5559,8 @@ function LiveMonitorSection({ t }) {
             label: group.label,
             count: group.members.length,
             runs: group.runs,
+            lastActive: group.lastActive,
+            pinned: pinnedFamilies.includes(group.key),
             expanded,
           })
           if (!expanded) continue
@@ -3979,7 +5570,7 @@ function LiveMonitorSection({ t }) {
           }
         }
         return out
-      }, [familyGroups, collapsedFamilies, rowByName, selected, query])
+      }, [familyGroups, expandedFamilies, pinnedFamilies, rowByName, selected, query])
 
       const familyCount = familyGroups.filter((group) => !group.single).length
 
@@ -4034,6 +5625,7 @@ function LiveMonitorSection({ t }) {
                 key: item.key,
                 item,
                 onToggle: toggleFamily,
+                onPin: togglePinFamily,
                 onSelect: setSelected,
                 t,
               }),

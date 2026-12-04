@@ -26,6 +26,7 @@ import {
   closeSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
@@ -461,6 +462,7 @@ function readRunRecord(strategy, runName, meta, dir, sig) {
     max_drawdown: null,
     sharpe: null,
     trades: null,
+    win_rate: null,
     converged: null,
     inputs_dirty: null,
     obs: null,
@@ -505,6 +507,7 @@ function readRunRecord(strategy, runName, meta, dir, sig) {
     rec.sharpe = numOrNull(perf.sharpe)
     rec.obs = numOrNull(perf.obs)
     rec.trades = numOrNull(stats.trades)
+    rec.win_rate = numOrNull(stats.win_rate)
     rec.converged = manage === null ? null : (manage.converged === true)
     rec.inputs_dirty = m.inputs_dirty === undefined ? null : m.inputs_dirty
     if (rec.total_return === null && rec.sharpe === null && rec.max_drawdown === null) {
@@ -752,6 +755,7 @@ export async function start(ctx, config = {}) {
     max_drawdown: run.max_drawdown,
     sharpe: run.sharpe,
     trades: run.trades,
+    win_rate: run.win_rate,
     obs: run.obs,
     converged: run.converged,
     inputs_dirty: run.inputs_dirty,
@@ -900,6 +904,25 @@ export async function start(ctx, config = {}) {
       reportMd: null,
       reportTruncated: false,
       artifacts: [],
+      /* 交易复盘弹窗的默认周期：run.json 的 `bars`（如 bars.crypto.4h.parquet ⇒ 4h）。
+         读不到就是 null，前端按策略名兜底，不猜。 */
+      bars: null,
+      fillMode: null,
+      capital: null,
+    }
+    const runJsonPath = path.join(dir, 'run.json')
+    if (existsSync(runJsonPath)) {
+      try {
+        const runDoc = readJsonUtf8(runJsonPath)
+        if (runDoc !== null && typeof runDoc === 'object') {
+          detail.bars = typeof runDoc.bars === 'string' ? runDoc.bars : null
+          detail.fillMode = typeof runDoc.fill_mode === 'string' ? runDoc.fill_mode : null
+          const cap = Number(runDoc.capital)
+          detail.capital = Number.isFinite(cap) ? cap : null
+        }
+      } catch {
+        /* run.json 读不到不影响详情（周期留 null，前端兜底） */
+      }
     }
     const metricsPath = path.join(dir, 'metrics.json')
     if (existsSync(metricsPath)) {
@@ -1701,8 +1724,22 @@ export async function start(ctx, config = {}) {
     for (const line of lines.slice(-limit)) {
       try {
         rounds.push(JSON.parse(line))
+        continue
       } catch {
-        /* 坏行跳过 */
+        /* 落到下面的宽容解析 */
+      }
+      /* 🔴 2026-12-04 实测：后端 `json.dumps` 默认 allow_nan=True，会把 `NaN`/`Infinity` 原样写进 jsonl
+         ⇒ 整行不是合法 JSON（浏览器 JSON.parse 同样炸），页面「轮次」全空、卡片也没有目标数。
+         这里做**最小宽容**：只把 `: NaN / : Infinity / : -Infinity` 换成 null 再解析一次，
+         成功就打个 `__lenient` 标记（页面知道这行被修过），绝不去改后端文件。 */
+      const fixed = line.replace(/:\s*(NaN|-?Infinity)(?=\s*[,}])/g, ': null')
+      if (fixed === line) continue
+      try {
+        const row = JSON.parse(fixed)
+        if (row !== null && typeof row === 'object') row.__lenient = true
+        rounds.push(row)
+      } catch {
+        /* 真坏行跳过 */
       }
     }
     return { rounds, total: lines.length, bytes: tail.bytes, truncated: tail.truncated }
@@ -1777,6 +1814,95 @@ export async function start(ctx, config = {}) {
     return { paths, status, rounds, last, total, bytes, truncated, child, pid, running }
   }
 
+  /**
+   * 虚拟账户账本读数（`<root>/virtual/readout.json`，由 `live_crypto.virtual_account` 写）。
+   * 只读 + 投影成卡片要的字段；**不做任何换算/补点**（口径正本在账本里，这里只排版）。
+   */
+  const readVirtualReadout = (root) => {
+    try {
+      const file = path.join(root, 'virtual', 'readout.json')
+      if (!existsSync(file)) return null
+      const ro = readJsonUtf8(file)
+      if (ro === null || typeof ro !== 'object') return null
+      const positions = Array.isArray(ro.positions) ? ro.positions : []
+      const equity = Number(ro.account?.equity)
+      const cash = Number(ro.account?.cash)
+      let notionalSum = 0
+      let upnlSum = 0
+      for (const row of positions) {
+        const n = Number(row?.notional)
+        const u = Number(row?.upnl)
+        if (Number.isFinite(n)) notionalSum += Math.abs(n)
+        if (Number.isFinite(u)) upnlSum += u
+      }
+      const exposure = Number.isFinite(equity) && equity > 0 ? notionalSum / equity : null
+      const curve = Array.isArray(ro.equity_curve) ? ro.equity_curve : []
+      const step = Math.max(1, Math.ceil(curve.length / 80))
+      const spark = []
+      for (let i = 0; i < curve.length; i += step) spark.push(curve[i])
+      if (curve.length > 0 && spark[spark.length - 1] !== curve[curve.length - 1]) spark.push(curve[curve.length - 1])
+      return {
+        exists: ro.exists !== false,
+        mode: String(ro.mode ?? 'virtual'),
+        equity: Number.isFinite(equity) ? equity : null,
+        ret_pct: Number.isFinite(Number(ro.metrics?.total_return_pct))
+          ? Number(ro.metrics.total_return_pct)
+          : (Number.isFinite(Number(ro.metrics?.ret_pct)) ? Number(ro.metrics.ret_pct) : null),
+        max_drawdown_pct: Number.isFinite(Number(ro.metrics?.max_drawdown_pct)) ? Number(ro.metrics.max_drawdown_pct) : null,
+        turnover_x: Number.isFinite(Number(ro.metrics?.turnover_x)) ? Number(ro.metrics.turnover_x) : null,
+        unrealized_pnl: Number.isFinite(Number(ro.account?.unrealized_pnl)) ? Number(ro.account.unrealized_pnl) : null,
+        fees_paid: Number.isFinite(Number(ro.account?.fees_paid)) ? Number(ro.account.fees_paid) : null,
+        n_fills: Number.isFinite(Number(ro.account?.n_fills)) ? Number(ro.account.n_fills) : null,
+        cash: Number.isFinite(cash) ? cash : null,
+        positions_n: positions.length,
+        notional_sum: notionalSum,
+        upnl_sum: upnlSum,
+        exposure,
+        positions: positions.slice(0, 8).map((row) => ({
+          symbol: String(row?.symbol ?? ''),
+          side: String(row?.side ?? ''),
+          side_zh: String(row?.side_zh ?? ''),
+          qty: Number(row?.qty ?? NaN),
+          avg_entry: Number(row?.avg_entry ?? NaN),
+          mark_px: Number(row?.mark_px ?? NaN),
+          notional: Number(row?.notional ?? NaN),
+          upnl: Number(row?.upnl ?? NaN),
+          weight_pct: Number(row?.weight_pct ?? NaN),
+        })),
+        targets_n: ro.targets === undefined || ro.targets === null ? null : Object.keys(ro.targets).length,
+        pending_n: Array.isArray(ro.pending) ? ro.pending.length : null,
+        basis: typeof ro.basis === 'string' ? ro.basis : null,
+        spec: ro.spec !== null && typeof ro.spec === 'object' ? {
+          fill_mode: ro.spec.fill_mode ?? null,
+          fee_bps: ro.spec.fee_bps ?? null,
+          mark: ro.spec.mark ?? null,
+          qty: ro.spec.qty ?? null,
+          initial_cash: ro.spec.initial_cash ?? null,
+        } : null,
+        spark,
+        curve_n: curve.length,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 本控制台自己起的实例，把「当时选的运行方式」记在实例根下的 `console_meta.json`。
+   * 为什么需要：main 上的 `monitor.py` 还不写 `mode`（`--mode` 属 wt/live）⇒ `monitor_status.json` 里没有 mode，
+   * 卡片只能标「信号扫描·未记录」。而**刚从这里启动**的实例，控制台自己知道用户选的是什么 —— 记下来，
+   * 列表就按**记录值**显示；旧实例没有这个文件，才退回「未记录」。
+   */
+  const readConsoleMode = (root) => {
+    try {
+      const doc = readJsonUtf8(path.join(root, 'console_meta.json'))
+      const mode = String(doc?.mode ?? '').trim()
+      return mode === 'virtual' || mode === 'signal' ? mode : null
+    } catch {
+      return null
+    }
+  }
+
   /** 一个监测实例的**摘要**（多策略总览表用；不含整轮记录，避免 N 个策略 × 60 轮）。 */
   const monitorRunSummary = (market, slug) => {
     const s = readRunSummary(market, slug, 1)
@@ -1794,6 +1920,23 @@ export async function start(ctx, config = {}) {
       rounds: Number(s.status?.rounds ?? s.total ?? 0),
       root: s.paths.root,
       health: monitorHealth(s.status, s.last, s.running),
+      /* 卡片制要的：运行方式 + 上轮耗时/rc + 本轮目标摘要 + 虚拟账本读数（读不到就是 null，不装）
+         mode 优先取后端状态（wt/live 合并后会写），否则读本控制台启动时记的 console_meta.json，
+         两者都没有才是 null（前端标「信号扫描·未记录」）。 */
+      mode: String(s.status?.mode ?? '') || readConsoleMode(s.paths.root),
+      lastMs: s.last?.ms ?? null,
+      lastRc: s.last?.rc ?? null,
+      lastComputed: s.last?.computed ?? null,
+      targetsN: s.last?.targets !== undefined && s.last?.targets !== null ? Object.keys(s.last.targets).length : null,
+      gross: Number.isFinite(Number(s.last?.gross)) ? Number(s.last.gross) : null,
+      ordersN: (() => {
+        const o = s.last?.orders
+        if (o === null || o === undefined || typeof o !== 'object') return null
+        const buy = Array.isArray(o.buy) ? o.buy.length : 0
+        const sell = Array.isArray(o.sell) ? o.sell.length : 0
+        return buy + sell
+      })(),
+      virtual: readVirtualReadout(s.paths.root),
     }
   }
 
@@ -1929,32 +2072,96 @@ export async function start(ctx, config = {}) {
     }
   }
 
+  /**
+   * 可监测策略清单 —— 必须按**策略库布局**扫（`apps\strategy\layout.py` 是单一真相），
+   * 不能只 `readdirSync(<domain>)`：2026-11-22 起策略改为 `<domain>/<家族>/<name>.py`，
+   * 域根下已经没有 .py ⇒ 旧实现返回 **0 个**（老板 2026-12-04「新建监测实例：策略 0 个」的根因）。
+   *
+   * 位置 ⇔ 身份（与 layout.classify 一致）：
+   *   `<domain>/<家族>/<name>.py`           = 正式注册（formal）
+   *   `<domain>/<家族>/versions/<name>.py`  = 迭代版本（version）
+   *   `<domain>/<name>.py`                  = 扁平遗留（legacy，仍可跑）
+   *   `<domain>/_retired/`                  = 退役（**不给选**，反面证据；门禁不扫、loader 可读）
+   * 同名多份 ⇒ 后端 `strategy.layout.find()` 会报「重名」 ⇒ 这里只留身份最高的一份（formal > version > legacy），
+   * 并在 `counts.duplicates` 里记账，不悄悄丢。
+   */
   const monitorStrategies = (market) => {
     const meta = MONITOR_MARKETS[market]
-    if (meta.strategiesDir === null) return { market, dir: null, strategies: [] }
-    let names = []
-    try {
-      names = readdirSync(meta.strategiesDir).filter((name) => name.endsWith('.py') && !name.startsWith('_'))
-    } catch {
-      names = []
-    }
-    const strategies = names.map((name) => {
-      const full = path.join(meta.strategiesDir, name)
-      let mtime = null
+    if (meta.strategiesDir === null) return { market, dir: null, strategies: [], counts: null }
+    const rank = { formal: 0, version: 1, legacy: 2 }
+    const found = []
+    const push = (full, kind) => {
       try {
-        mtime = statSync(full).mtime.toISOString()
+        const st = statSync(full)
+        if (!st.isFile()) return
+        found.push({
+          name: path.basename(full, '.py'),
+          path: full,
+          kind,
+          mtime: st.mtime.toISOString(),
+          mtimeMs: st.mtimeMs,
+        })
       } catch {
-        mtime = null
+        /* 读不到就跳过（不编） */
       }
-      return { name: name.replace(/\.py$/, ''), path: full, mtime }
-      /* 排序 = mtime 降序（新的在前），同 mtime 再按名字升序 ——
-         ⚠️ 2026-11-17 事故里 `crypto_magic_r4b` 与 `crypto_bear_rally_fade_4h` 的 mtime 只差 1ms，
-         只按 mtime 排会让"默认选中谁"取决于写盘顺序（同一秒内并列时不稳定）；加二次键才是确定性的。 */
-    }).sort((a, b) => {
-      const byMtime = String(b.mtime ?? '').localeCompare(String(a.mtime ?? ''))
-      return byMtime !== 0 ? byMtime : a.name.localeCompare(b.name)
-    })
-    return { market, dir: meta.strategiesDir, strategies }
+    }
+    const isPy = (name) => name.endsWith('.py') && !name.startsWith('_')
+    let topLevel = []
+    try {
+      topLevel = readdirSync(meta.strategiesDir, { withFileTypes: true })
+    } catch {
+      topLevel = []
+    }
+    for (const entry of topLevel) {
+      if (!entry.isDirectory()) {
+        if (isPy(entry.name)) push(path.join(meta.strategiesDir, entry.name), 'legacy')
+        continue
+      }
+      /* 退役 / 缓存不列 */
+      if (entry.name === '_retired' || entry.name === '__pycache__' || entry.name.startsWith('.')) continue
+      const familyDir = path.join(meta.strategiesDir, entry.name)
+      let inner = []
+      try {
+        inner = readdirSync(familyDir, { withFileTypes: true })
+      } catch {
+        inner = []
+      }
+      for (const item of inner) {
+        if (!item.isDirectory() && isPy(item.name)) push(path.join(familyDir, item.name), 'formal')
+        if (item.isDirectory() && item.name === 'versions') {
+          let versions = []
+          try {
+            versions = readdirSync(path.join(familyDir, 'versions'))
+          } catch {
+            versions = []
+          }
+          for (const name of versions) {
+            if (isPy(name)) push(path.join(familyDir, 'versions', name), 'version')
+          }
+        }
+      }
+    }
+    const best = new Map()
+    for (const row of found) {
+      const prev = best.get(row.name)
+      if (prev === undefined || rank[row.kind] < rank[prev.kind]) best.set(row.name, row)
+    }
+    const strategies = Array.from(best.values())
+      .sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.name.localeCompare(b.name))
+      .map((row) => ({ name: row.name, path: row.path, mtime: row.mtime, kind: row.kind }))
+    const counts = { total: strategies.length, duplicates: found.length - strategies.length }
+    for (const row of strategies) counts[row.kind] = (counts[row.kind] ?? 0) + 1
+    return { market, dir: meta.strategiesDir, strategies, counts }
+  }
+
+  /** 后端 monitor.py 是否认 `--mode`（wt/live 合并前后能力不同；探测一次，进程内缓存）。 */
+  let monitorModeSupport = null
+  const monitorSupportsMode = async (meta) => {
+    if (monitorModeSupport !== null) return monitorModeSupport
+    const r = await runCli(pythonBin, ['-m', meta.module, '--help'], { cwd: appsDir, timeoutMs: 45_000 })
+    const text = String(r.stdout ?? '') + String(r.stderr ?? '')
+    monitorModeSupport = r.rc === 0 && text.includes('--mode')
+    return monitorModeSupport
   }
 
   const startMonitor = async (market, body) => {
@@ -1981,6 +2188,22 @@ export async function start(ctx, config = {}) {
     if (!Number.isFinite(interval) || interval < 30) {
       return { ok: false, error: 'bad_args', message: 'interval 必须 ≥ 30 秒' }
     }
+    /* 运行方式（老板 2026-12-03 卡片制的两种模式）：signal=只出信号（缺省，行为不变）；virtual=虚拟账户记账。
+       ⚠️ virtual 要后端 `monitor.py --mode` 支持（wt/live 分支）；不支持就**明确拒绝**，不许起一个静默回落成 signal 的实例。 */
+    const mode = String(body?.mode ?? 'signal').trim() || 'signal'
+    if (mode !== 'signal' && mode !== 'virtual') {
+      return { ok: false, error: 'bad_args', message: 'mode 必须是 signal | virtual' }
+    }
+    if (mode === 'virtual') {
+      const supported = await monitorSupportsMode(meta)
+      if (!supported) {
+        return {
+          ok: false, error: 'backend_outdated',
+          message: '后端 monitor.py 还不认 --mode（wt/live 分支未合入 main）⇒ 虚拟账户起不来；先合后端或改用 signal',
+        }
+      }
+    }
+    const virtualCash = Number(body?.virtualCash ?? 0)
     const paths = monitorPaths(market, slug)
     const current = monitorStatus(market, slug, 1)
     if (current.running) {
@@ -2002,9 +2225,21 @@ export async function start(ctx, config = {}) {
       }
     }
     mkdirSync(paths.root, { recursive: true })
+    /* 记下「这次是按什么模式起的」——后端（main）还不写 mode，卡片否则只能标「未记录」 */
+    try {
+      writeFileSync(path.join(paths.root, 'console_meta.json'), JSON.stringify({
+        mode, strategy, engine, interval: Math.round(interval), at: new Date().toISOString(),
+      }, null, 1) + '\n', 'utf8')
+    } catch {
+      /* 写不进去不影响启动（最坏就是卡片回到「未记录」） */
+    }
     const args = ['-m', meta.module, '--strategy', strategy, '--interval', String(Math.round(interval)),
       '--root', paths.root]
     if (market === 'crypto') args.push('--engine', engine)
+    if (mode === 'virtual') {
+      args.push('--mode', 'virtual')
+      if (Number.isFinite(virtualCash) && virtualCash > 0) args.push('--virtual-cash', String(virtualCash))
+    }
     const out = openSync(paths.log, 'a')
     let child
     try {
@@ -2025,7 +2260,7 @@ export async function start(ctx, config = {}) {
     log('info', `监测启动 ${market}/${slug} pid=${child.pid} ${strategy} ${engine} ${Math.round(interval)}s`)
     return {
       ok: true, started: true, pid: child.pid, market, slug, strategy, engine,
-      interval: Math.round(interval), root: paths.root,
+      interval: Math.round(interval), root: paths.root, mode,
     }
   }
 
@@ -2226,6 +2461,226 @@ export async function start(ctx, config = {}) {
     '.json': 'application/json; charset=utf-8',
     '.csv': 'text/csv; charset=utf-8',
     '.txt': 'text/plain; charset=utf-8',
+  }
+
+  /* ============================ 交易复盘：标的 K 线（宿主侧 md_tools 桥） ============================
+     `trades.json` 里有价、有量、有时间，**缺的是标的 K 线本身**。K 线走现成命令：
+       md_tools crypto query --symbol BTCUSDT --freq 4h --start 2022-01-01 --end 2022-02-01 --out <temp.csv>
+     DSH 插件跑在宿主 Node 上 ⇒ 直接 spawn，不需要走容器桥（容器里没有 md_tools 是有意如此）。
+     只读：临时 CSV 落在系统 temp、读完即删；**绝不写 `报告\回测`、不碰容器与 8787**。
+     fail-closed：二进制缺失 / 执行失败 / 空区间一律给明确错误码，前端如实报「缺 K 线」，不画假蜡烛。 */
+
+  const KLINE_FREQ_MS = {
+    '1m': 60_000,
+    '5m': 300_000,
+    '15m': 900_000,
+    '30m': 1_800_000,
+    '1h': 3_600_000,
+    '4h': 14_400_000,
+    '1d': 86_400_000,
+  }
+  const KLINE_MAX_BARS = 1500
+  const KLINE_TTL_MS = 10 * 60 * 1000
+  const KLINE_CACHE_MAX = 60
+  const KLINE_CONCURRENCY = 2
+  const klineCache = new Map()
+  const klineInflight = new Map()
+
+  /** `YYYY-MM-DD` → UTC 起的 epoch ms（不做本地时区换算）。 */
+  const parseDateOnly = (text) => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(text ?? '').trim())
+    if (m === null) return null
+    const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+    return Number.isFinite(ms) ? ms : null
+  }
+
+  /** md_tools 可执行文件：环境变量 > 仓内 release（Windows 优先 .exe）。找不到返回 null，不猜。 */
+  const findMdTools = () => {
+    const candidates = []
+    const explicit = String(process.env.ADATA_CONSOLE_MD_TOOLS ?? '').trim()
+    if (explicit !== '') candidates.push(path.resolve(explicit))
+    const dir = path.join(repoRoot, 'scripts', 'md_tools', 'target', 'release')
+    candidates.push(path.join(dir, process.platform === 'win32' ? 'md_tools.exe' : 'md_tools'))
+    candidates.push(path.join(dir, 'md_tools.exe'))
+    candidates.push(path.join(dir, 'md_tools'))
+    for (const file of candidates) {
+      try {
+        if (existsSync(file)) return file
+      } catch {
+        /* 没有权限之类的读不到 —— 继续试下一个 */
+      }
+    }
+    return null
+  }
+
+  /**
+   * md_tools crypto query 的 CSV → `[{t,o,h,l,c,v}]`。
+   * 列名按实测：symbol,freq,ts,open,high,low,close,volume,quote_volume,trades,...
+   * 非法行跳过（不补 0、不插值）—— 画出来的每根蜡烛都必须有源数据。
+   */
+  const parseKlineCsv = (text) => {
+    const lines = String(text ?? '').split(/\r?\n/).filter((row) => row.trim() !== '')
+    if (lines.length < 2) return []
+    const header = lines[0].split(',').map((cell) => cell.trim().toLowerCase())
+    const pick = (names) => {
+      for (const name of names) {
+        const at = header.indexOf(name)
+        if (at >= 0) return at
+      }
+      return -1
+    }
+    const iTs = pick(['ts', 'time', 'date'])
+    const iO = pick(['open'])
+    const iH = pick(['high'])
+    const iL = pick(['low'])
+    const iC = pick(['close'])
+    const iV = pick(['volume'])
+    if (iTs < 0 || iO < 0 || iH < 0 || iL < 0 || iC < 0) return []
+    const out = []
+    for (let i = 1; i < lines.length; i += 1) {
+      const cells = lines[i].split(',')
+      const t = String(cells[iTs] ?? '').trim()
+      const o = Number(cells[iO])
+      const h = Number(cells[iH])
+      const l = Number(cells[iL])
+      const c = Number(cells[iC])
+      if (t.length < 10 || !Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c)) continue
+      const v = iV >= 0 ? Number(cells[iV]) : Number.NaN
+      out.push({ t, o, h, l, c, v: Number.isFinite(v) ? v : null })
+    }
+    return out
+  }
+
+  /* md_tools 并发上限：连点「周期切换」不能把机器拖死（每台北 2 个查询并行）。 */
+  let klineRunning = 0
+  const klineWaiters = []
+  const klineAcquire = () => new Promise((resolve) => {
+    if (klineRunning < KLINE_CONCURRENCY) {
+      klineRunning += 1
+      resolve()
+    } else {
+      klineWaiters.push(resolve)
+    }
+  })
+  const klineRelease = () => {
+    const next = klineWaiters.shift()
+    if (next !== undefined) next()
+    else klineRunning -= 1
+  }
+
+  /** 跑一个子进程并收 stdout/stderr/rc（带超时；不抛，交给调用方判）。 */
+  const runChild = (bin, args, timeoutMs) => new Promise((resolve) => {
+    const out = { rc: -1, stdout: '', stderr: '', timedOut: false }
+    let settled = false
+    const finish = (extra) => {
+      if (settled) return
+      settled = true
+      resolve({ ...out, ...extra })
+    }
+    let child
+    try {
+      child = spawn(bin, args, { windowsHide: true })
+    } catch (error) {
+      finish({ error: String(error && error.message ? error.message : error) })
+      return
+    }
+    const timer = setTimeout(() => {
+      out.timedOut = true
+      try {
+        child.kill()
+      } catch {
+        /* 已经退出 */
+      }
+    }, timeoutMs)
+    child.stdout?.on('data', (chunk) => { out.stdout += String(chunk) })
+    child.stderr?.on('data', (chunk) => { out.stderr += String(chunk) })
+    child.on('error', (error) => {
+      clearTimeout(timer)
+      finish({ error: String(error && error.message ? error.message : error) })
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      out.rc = Number.isInteger(code) ? code : -1
+      finish({})
+    })
+  })
+
+  /**
+   * 取一段 K 线（带缓存 + 同参数去重 + 并发闸）。
+   * 抛出的 error 带 `code`（md_tools_missing / md_tools_timeout / md_tools_failed / symbol_not_found / empty_range）。
+   */
+  const klineFetch = (symbol, freq, start, end, command) => {
+    const key = [symbol, freq, start, end].join('|')
+    const pending = klineInflight.get(key)
+    if (pending !== undefined) return pending
+    const task = (async () => {
+      const bin = findMdTools()
+      if (bin === null) {
+        const error = new Error('宿主上没有 md_tools（找不到 scripts\\md_tools\\target\\release\\md_tools[.exe]）⇒ K 线取不到。生成命令：' + command)
+        error.code = 'md_tools_missing'
+        throw error
+      }
+      await klineAcquire()
+      let tmpDir = null
+      try {
+        tmpDir = mkdtempSync(path.join(os.tmpdir(), 'adata-kline-'))
+        const outFile = path.join(tmpDir, 'kline.csv')
+        const args = ['crypto', 'query', '--symbol', symbol, '--freq', freq, '--start', start, '--end', end, '--out', outFile]
+        const result = await runChild(bin, args, 60_000)
+        if (result.timedOut) {
+          const error = new Error('md_tools 60s 未返回：' + command)
+          error.code = 'md_tools_timeout'
+          throw error
+        }
+        if (result.rc !== 0) {
+          const detail = String(result.stderr || result.stdout || result.error || '').trim().slice(0, 500)
+          const error = new Error('md_tools rc=' + result.rc + (detail === '' ? '' : '：' + detail))
+          error.code = /symbol/i.test(detail) && /(not\s*found|no\s*data|unknown|不存在)/i.test(detail) ? 'symbol_not_found' : 'md_tools_failed'
+          throw error
+        }
+        if (!existsSync(outFile)) {
+          const error = new Error('md_tools 返回成功但没产出文件（' + outFile + '）')
+          error.code = 'md_tools_failed'
+          throw error
+        }
+        const bars = parseKlineCsv(readFileSync(outFile, 'utf8'))
+        /* md_tools 的读数一般打在 stderr（rc=0）：「AAAABBB kline 4h：0 行，-- ~ --」 */
+        const said = [String(result.stdout ?? ''), String(result.stderr ?? '')]
+          .join('\n').trim().split(/\r?\n/).filter((row) => row !== '').pop() ?? ''
+        if (bars.length === 0) {
+          const looksEmpty = /0\s*行/.test(said)
+          const error = new Error('这个区间没有 K 线：' + symbol + ' ' + freq + ' ' + start + '~' + end
+            + (looksEmpty ? '（md_tools 返回 0 行 —— 标的可能不存在，或该周期在这个区间没有数据）' : '')
+            + (said === '' ? '' : '；md_tools 原话：' + said))
+          error.code = 'empty_range'
+          error.symbolSuspected = looksEmpty
+          throw error
+        }
+        return {
+          symbol,
+          freq,
+          start,
+          end,
+          count: bars.length,
+          first: bars[0].t,
+          last: bars[bars.length - 1].t,
+          bars,
+          mdTools: bin,
+          mdToolsSay: said,
+        }
+      } finally {
+        klineRelease()
+        if (tmpDir !== null) {
+          try {
+            rmSync(tmpDir, { recursive: true, force: true })
+          } catch {
+            /* 临时目录删不掉不影响结果 */
+          }
+        }
+      }
+    })()
+    klineInflight.set(key, task)
+    return task.finally(() => { klineInflight.delete(key) })
   }
 
   const routeHandler = async (req, res) => {
@@ -2484,6 +2939,137 @@ export async function start(ctx, config = {}) {
         })
       }
 
+      /* ---- 可叠加的「标的序列」（老板 2026-12-03：BTC/ETH 等同时段）----
+         数据源 = 预生成好的日线 CSV（报告\仪表台\基准\*.csv），一次生成、运行期零依赖：
+           报告\仪表台\基准\BTCUSDT_1d.csv
+           生成：md_tools crypto query --symbol BTCUSDT --freq 1d --start 2022-01-01 --end 2026-12-31
+                 --out 报告\仪表台\基准\BTCUSDT_1d.csv
+         前端按权益曲线日期轴前值填充 + 归一到 1；本路由只给**目录清单**（不读全量、不换算）。 */
+      if (action === 'benchmarks') {
+        const dir = path.join(path.dirname(canvasRoot), '基准')
+        const out = { schema: 1, ok: true, dir, exists: existsSync(dir), items: [] }
+        if (out.exists) {
+          let names = []
+          try {
+            names = readdirSync(dir).filter((name) => name.toLowerCase().endsWith('.csv'))
+          } catch (error) {
+            out.error = '目录读不了: ' + String(error)
+            names = []
+          }
+          names.sort()
+          for (const name of names) {
+            const full = path.join(dir, name)
+            try {
+              const stat = statSync(full)
+              const text = readFileSync(full, 'utf8')
+              const rows = text.split(/\r?\n/).filter((row) => row.trim() !== '')
+              const header = (rows[0] ?? '').split(',').map((cell) => cell.trim().toLowerCase())
+              const iTs = header.findIndex((cell) => cell === 'ts' || cell === 'date' || cell === 'time')
+              const iClose = header.findIndex((cell) => cell === 'close' || cell === 'value' || cell === 'price' || cell === 'equity')
+              const firstRow = (rows[1] ?? '').split(',')
+              const lastRow = (rows[rows.length - 1] ?? '').split(',')
+              out.items.push({
+                name,
+                label: name.replace(/\.csv$/i, ''),
+                path: full,
+                bytes: stat.size,
+                rows: Math.max(0, rows.length - 1),
+                usable: iTs >= 0 && iClose >= 0,
+                first: iTs >= 0 ? String(firstRow[iTs] ?? '').slice(0, 10) : null,
+                last: iTs >= 0 ? String(lastRow[iTs] ?? '').slice(0, 10) : null,
+              })
+            } catch (error) {
+              out.items.push({ name, label: name, path: full, usable: false, error: String(error) })
+            }
+          }
+        }
+        return sendJson(res, 200, out)
+      }
+
+      /* ---- 交易复盘：单笔成交弹窗要的标的 K 线（老板 2026-12-04）----
+         GET /adata-console/api/kline?symbol=BTCUSDT&freq=4h&start=2022-01-01&end=2022-02-01
+         错误码：bad_args / bad_freq / range_too_large / md_tools_missing / md_tools_timeout /
+                 md_tools_failed / symbol_not_found / empty_range —— 前端逐条翻成人话，
+                 **取不到就是取不到，绝不画假蜡烛**。 */
+      if (action === 'kline') {
+        const symbol = String(url.searchParams.get('symbol') ?? '').trim().toUpperCase()
+        const freq = String(url.searchParams.get('freq') ?? '').trim().toLowerCase()
+        const start = String(url.searchParams.get('start') ?? '').trim()
+        const end = String(url.searchParams.get('end') ?? '').trim()
+        const rawLimit = Number(url.searchParams.get('limit') ?? KLINE_MAX_BARS)
+        const limit = Math.min(KLINE_MAX_BARS, Math.max(1, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : KLINE_MAX_BARS))
+        if (!/^[A-Z0-9]{2,24}$/.test(symbol)) {
+          return sendJson(res, 400, {
+            schema: 1, ok: false, error: 'bad_args',
+            message: 'symbol 不合法（大写字母/数字，2~24 位）：' + JSON.stringify(symbol),
+          })
+        }
+        if (!Object.prototype.hasOwnProperty.call(KLINE_FREQ_MS, freq)) {
+          return sendJson(res, 400, {
+            schema: 1, ok: false, error: 'bad_freq',
+            message: 'freq 只支持 ' + Object.keys(KLINE_FREQ_MS).join(' / ') + '（收到 ' + JSON.stringify(freq) + '）',
+          })
+        }
+        const startMs = parseDateOnly(start)
+        const endMs = parseDateOnly(end)
+        if (startMs === null || endMs === null) {
+          return sendJson(res, 400, {
+            schema: 1, ok: false, error: 'bad_args',
+            message: 'start/end 必须是 YYYY-MM-DD（收到 ' + JSON.stringify(start) + ' / ' + JSON.stringify(end) + '）',
+          })
+        }
+        if (startMs > endMs) {
+          return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'start 不能晚于 end' })
+        }
+        const expected = Math.ceil((endMs - startMs) / KLINE_FREQ_MS[freq]) + 1
+        if (expected > limit) {
+          return sendJson(res, 400, {
+            schema: 1, ok: false, error: 'range_too_large',
+            message: '区间约 ' + expected + ' 根，超过 limit=' + limit + '（逐笔窗口只需成交前后各若干根）',
+          })
+        }
+        const command = 'md_tools crypto query --symbol ' + symbol + ' --freq ' + freq
+          + ' --start ' + start + ' --end ' + end + ' --out <temp.csv>'
+        const cacheKey = [symbol, freq, start, end].join('|')
+        const cached = klineCache.get(cacheKey)
+        if (cached !== undefined && nowMs() - cached.at < KLINE_TTL_MS) {
+          return sendJson(res, 200, { schema: 1, ok: true, cached: true, command, ...cached.payload })
+        }
+        try {
+          const payload = await klineFetch(symbol, freq, start, end, command)
+          if (klineCache.size >= KLINE_CACHE_MAX) {
+            let oldestKey = null
+            let oldestAt = Infinity
+            for (const [key, value] of klineCache) {
+              if (value.at < oldestAt) {
+                oldestAt = value.at
+                oldestKey = key
+              }
+            }
+            if (oldestKey !== null) klineCache.delete(oldestKey)
+          }
+          klineCache.set(cacheKey, { at: nowMs(), payload })
+          return sendJson(res, 200, { schema: 1, ok: true, cached: false, command, ...payload })
+        } catch (error) {
+          const code = typeof error?.code === 'string' ? error.code : 'md_tools_failed'
+          const status = code === 'md_tools_missing' ? 503 : (code === 'empty_range' ? 200 : 502)
+          return sendJson(res, status, {
+            schema: 1,
+            ok: false,
+            error: code,
+            message: String(error && error.message ? error.message : error),
+            symbolSuspected: Boolean(error && error.symbolSuspected),
+            command,
+            symbol,
+            freq,
+            start,
+            end,
+            bars: [],
+            count: 0,
+          })
+        }
+      }
+
       /* ---- P1-2：数据健康（GET 纯读缓存，POST 才采集）---- */
 
       if (action === 'health') {
@@ -2583,6 +3169,23 @@ export async function start(ctx, config = {}) {
       }
 
       /* ---- P3：本机信号监测（GET 只读缓存/落盘；启动·停止·跑一轮只接受 POST）---- */
+
+      if (action === 'monitor/virtual') {
+        const market = normalizeMarket(url.searchParams.get('market'))
+        if (market === null) return sendJson(res, 200, { schema: 1, ok: false, error: 'bad_market', message: 'market 必须是 crypto | ashare | fut' })
+        const slug = String(url.searchParams.get('slug') ?? '')
+        const paths = monitorPaths(market, slug)
+        const virtual = readVirtualReadout(paths.root)
+        return sendJson(res, 200, {
+          schema: 1,
+          ok: virtual !== null,
+          market,
+          slug,
+          root: paths.root,
+          virtual,
+          message: virtual === null ? '该实例没有虚拟账本（<root>/virtual/readout.json 不存在）' : null,
+        })
+      }
 
       if (action === 'monitor/status') {
         const market = normalizeMarket(url.searchParams.get('market') ?? 'crypto')

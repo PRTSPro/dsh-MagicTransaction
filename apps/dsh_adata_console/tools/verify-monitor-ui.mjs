@@ -322,7 +322,17 @@ const READ_STATE = `(() => {
     hasStrategyColumn: headers.includes('策略'),
     roundCells: roundCells.length,
     /* 多实例（2026-11-18）：实例总览表 / 健康 chip / 持仓锚点 */
-    runsRows: document.querySelectorAll('[data-table="monitor-runs"] tbody tr').length,
+    runsRows: document.querySelectorAll('[data-monitor-card]').length,
+    cardModes: [...document.querySelectorAll('[data-monitor-card]')].map((e) => e.getAttribute('data-monitor-mode')),
+    drawerOpen: document.querySelector('[data-monitor-drawer]') !== null,
+    networkLeaks: (() => {
+      const section = document.querySelector('[data-section="live"]')
+      if (section === null) return []
+      const drawer = document.querySelector('[data-monitor-drawer]')
+      const text = section.innerText || ''
+      const needles = ['monitor.jsonl', '隔离目录', 'console_monitor', ' rc ']
+      return needles.filter((needle) => text.includes(needle) && drawer === null)
+    })(),
     runSlugs: [...document.querySelectorAll('[data-monitor-run]')].map((e) => e.getAttribute('data-monitor-run')),
     runningRunSlugs: [...document.querySelectorAll('[data-monitor-run-status="running"]')].map((e) => e.getAttribute('data-monitor-run')),
     stoppedRunSlugs: [...document.querySelectorAll('[data-monitor-run-status="stopped"]')].map((e) => e.getAttribute('data-monitor-run')),
@@ -908,6 +918,11 @@ async function main() {
     record('A8 实例总览表列出全部监测实例（与 Host runs 同数）',
       state2.runsRows === host.runs.length && state2.runsRows > 0,
       `页面行=${state2.runsRows} host runs=${host.runs.length} slugs=${JSON.stringify(state2.runSlugs)}`)
+
+    /* A13 卡片制：主界面不许出现技术细节（隔离目录 / monitor.jsonl / rc），详情抽屉没开时也不许 */
+    record('A13 主界面不暴露技术细节（隔离目录 / monitor.jsonl / rc）',
+      state2.networkLeaks.length === 0 && state2.drawerOpen === false,
+      `泄漏=${JSON.stringify(state2.networkLeaks)} drawerOpen=${String(state2.drawerOpen)}`)
 
     /* A9 持仓锚点：Host 说 anchor.available 时，页面「持有锚点」列必须真有内容（不是 —） */
     const hostOrders2 = await ordersOfHost()

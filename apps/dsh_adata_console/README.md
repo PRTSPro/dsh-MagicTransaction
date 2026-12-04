@@ -6,6 +6,61 @@ P0 只做「**策略研发**」这一页（策略清单 / 版本链 / 回测可�
 本包是 **Host 半**：进程内**只读**扫描 `报告\回测` 产物、建索引缓存、经 `/adata-console` 路由供数。
 界面（**左侧栏「仪表台」入口 + 全页面**）在独立包 `@local/dsh-adata-console-ui`（原因见 `ui/README.md`）。
 
+## 实盘页（2026-12-04 卡片制：一个策略一张卡）
+
+老板 2026-12-04：「这个实盘检测部分也要重构，做成卡片制，一个策略一个卡片，有两种运行方式
+（虚拟账户运行 / 信号扫描），要向专业性演进，也要兼顾美观排版」。
+
+**主界面**：一条工具条（策略 / 引擎 / 节奏 / **运行方式** + 主按钮 + 试跑一轮）+ **卡片网格**；每张卡只放：
+
+| 位置 | 内容 |
+|:--|:--|
+| 卡头 | `●` 运行灯 + 策略名 + **模式徽章**（虚拟账户 / 信号扫描）+ **状态徽章（只出现一次）** + 健康徽章（仅异常时出现）+ `ⓘ` |
+| 副行 | 引擎 · 节奏 · 轮数 · 模式 |
+| 关键数 | 虚拟账户：权益 / 收益率 / 敞口 / 现金 / 持仓数 + **迷你权益曲线**；信号扫描：本轮目标数 / gross / 本轮要下几笔 / 轮数 |
+| 卡脚 | 上轮时间（北京）· 耗时 ms + 按钮：继续/重启 · 跑一轮 · 删除（二次确认）· 详情 |
+| `ⓘ` | 口径自述 —— 直接取账本 `virtual.basis`（成交价=下一根 bar 开盘、成本 10bp/边、按最后已收盘 close 计价…） |
+
+**技术细节只在「详情」抽屉**：隔离目录、state 目录、`monitor.jsonl` 大小、`rc`/耗时、逐轮信号流、
+怎么买/怎么卖长说明、为什么没触发。主界面一条都不出现（回归脚本 A13 判据盯着这条）。
+
+**接口（Host 半）**
+
+- `GET /monitor/runs` 每项新增卡片字段：`mode` / `lastMs` / `lastRc` / `lastComputed` / `targetsN` / `gross` / `ordersN` / `virtual{...}`；
+  `virtual` 来自 `<隔离根>/virtual/readout.json`（权益/收益率/敞口/现金/持仓/迷你曲线/basis/口径 spec），读不到就是 `null`（不编数）。
+- `GET /monitor/virtual?market=&slug=` 单实例账本读数（同一投影，给详情/排障用）。
+- `POST /monitor/start` 新增 `mode: signal|virtual`：**virtual 会先探测后端 `monitor.py` 是否认 `--mode`**，
+  不认就明确返回 `backend_outdated`（wt/live 分支未合入时不许起一个静默回落成 signal 的实例）；
+  「继续该实例」按**该实例自己的 mode** 重传（否则会静默回落 signal）。
+
+**⚠ 后端依赖与已知缺陷（归 Magic 车道，这里只做读取侧防御）**
+
+1. 虚拟账户的**启动**需要 `apps/live_crypto/monitor.py --mode`（`wt/live` 分支 7 个提交），**未合入 main 前起不来**；
+   读账本、看读数不受影响（账本文件已在盘上）。
+2. `monitor.jsonl` 里有 `"leverage": NaN`（Python `json.dumps` 默认 `allow_nan=True`）⇒ **整行不是合法 JSON**，
+   浏览器 `JSON.parse` 直接失败 ⇒ 页面轮次全空、卡片没有目标数。Host 读取侧已做**最小宽容**：
+   只把 `: NaN / : Infinity / -Infinity` 换成 `null` 再解析，并给该行打 `__lenient` 标记；**不改后端文件**。
+
+### 2026-12-04 二改：新建面板收起 + 慢标记 + 模式推断 + 策略清单按库布局扫
+
+老板反馈「新建监测实例后，这里看不到其他实例」。实测**数据没问题**（`/monitor/runs` 4 个、目录 4 个、卡片 4 张），
+问题是**排版**：新建面板展开态高 72px、下沿与「监测实例 N/M」标题只隔 6px，标题是灰色小字 ⇒ 看着像被面板压住、实例"没了"。
+
+| 改动 | 判据 / 读数 |
+|:--|:--|
+| **新建面板默认收起**成一条工具条（`＋ 新建监测实例` + 「将创建：策略·引擎·节奏·模式」）；点开才出四个下拉与两个按钮 | `data-monitor-new-expanded` / `data-monitor-new-body`；面板高 72 → **45px** |
+| 展开走**正常文档流**，把列表往下推（不用绝对定位/浮层） | 首卡 top 209 → **265px**，与标题重叠 0px（收起/展开两态都量过） |
+| 列表标题与工具条之间加**分隔线 + 加粗 13px** | `data-monitor-runs-head`；`overlapWithHead=0` |
+| **单轮耗时分级**：`≥节奏80%` 或 `≥2min` = 「慢」（橙）；`≥节奏25%` 或 `≥1min` = 「偏慢」（灰黄） | 实测 `crypto_hw1m_tp` `慢 302s`（302s/60s=504%）、`crypto_panic_rev_5m_2layer` `偏慢 16s`（26%）；详情抽屉另有 `data-monitor-slow-note` 说明 |
+| **mode 推断要说清**：旧实例 `mode=null` ⇒ 徽章 `信号扫描·未记录` + 副行 `信号扫描（未记录模式）` + ⓘ 里写明「不代表当初就是按信号扫描建的」 | `data-monitor-mode-inferred="true"`，实测 2 张卡命中（`crypto_bear_rally_fade_4h_d1_2x`、`crypto_magic_r5e`） |
+| **策略清单按策略库布局递归扫**：`<domain>/<家族>/<name>.py`（正式）+ `<家族>/versions/*.py`（迭代）+ 域根 `*.py`（遗留），跳过 `_retired/`；同名取身份最高的一份 | 修前 **0 个**（域根已无 .py，`readdirSync` 只扫顶层）→ 修后 **37 个**（formal 21 / version 16 / 重复 0） |
+| 记忆里的策略若已不在库（挪去 `versions/`/`_retired/`），下拉补一条「（不在策略库：已退役或已挪走）」 | 否则 `<select>` 会**显示成第一个选项**，显示的策略 ≠ 真会启动的策略 |
+| **失败提示不再被轮询清掉**：`refreshRuns()` 成功时不再 `setError(null)`（`act()` 的 finally 会调它，原来提示只在 set 后几毫秒内可见） | 实测虚拟账户启动失败会稳定显示：`启动失败：后端 monitor.py 还不认 --mode（wt/live 分支未合入 main）⇒ 虚拟账户起不来；先合后端或改用 signal` |
+
+**新建链路实测**（本机真跑，非只读）：信号扫描 → `count 4 → 5`，提示「已启动 crypto_lsr_acd_4h_ex1_trim（pid 5808，每 300s）」；
+虚拟账户 → `count` 仍是 4，给出上表那句人话失败原因。**验完已 stop + remove 掉测试实例**（10 文件 / 2.1 MB，只删它自己的隔离目录），
+列表回到 4 个 —— 没有留下垃圾实例。
+
 ## 独立前端服务（P0，2026-12-03）
 
 同一份代码可以在 **DSH 之外**跑成独立 HTTP 服务（老板 2026-12-03 令：独立端口打开 + DSH 以插件打开同一端口）：
@@ -47,9 +102,9 @@ docker compose -f compose.yml up -d --build
 
 | 栏 | 内容 |
 |:--|:--|
-| 左 | **可折叠家族树**（家族行显示成员数 + run 合计；搜索时自动全展开），虚拟滚动（`VirtualList`，520 条不卡） |
+| 左 | **家族树**：默认**全部收起**（只列家族行：`▸ 名字 [成员数] N run ☆ ★ 最近活跃日`）、虚拟滚动；排序=**家族最新活跃时间**倒序，**置顶家族排最前**（点 ☆ 置顶，键 `adata-console:family-pins` 存 localStorage，刷新不丢）；搜索时自动展开命中家族 |
 | 中 | **关键 6 数**（收益/年化/回撤/夏普/成交/胜率）→ 主图（多线 + 十字光标）→ 回撤三要素 → 月度热力图/收益分布 → 滚动指标 → 报告与产物 |
-| 右 | 版本链（保留原样）+ **Run 表**（列：时间/收益/夏普/回撤/成交，表头可排序、可筛 run） |
+| 右 | 版本链 + **Run 表（默认只有两列：时间 / 收益 + 对比）**，不横向拖动；**悬停浮窗**给全部字段（年化/夏普/回撤/成交/胜率/区间/mode/sha8/最新·最佳），`position:fixed` 跟随鼠标、不被容器裁切 |
 
 **家族分组**：默认**自动聚类** = 去掉市场前缀（`crypto_`/`btc_`/`etf_`/`fut_`/`ashare_`/`idx_`）后按
 **token 对齐的最长公共前缀**聚类，前缀覆盖 ≥2 个成员才算家族，否则算单例
@@ -60,16 +115,30 @@ docker compose -f compose.yml up -d --build
 - 查找顺序：`ADATA_CONSOLE_GROUP_OVERRIDES` → `工作区/策略家族分类_20261203/group_overrides.json` → `<stateDir>/group_overrides.json`；
 - 覆盖值：`策略名 → 家族名` 或 `策略名 → "__single__"`（判为独立）。读不到就 `found:false`，前端用自动聚类。
 
-**交互图**：`ui/client.js` 的 `InteractiveChart`，渲染用 **uPlot 1.6.31**（MIT，随包 vendor、**不走 npm**）：
-`ui/client.vendor-uplot.js` = `vendor/uPlot.iife.min.js` 的逐字节包装（第三方 UMD + `__ModuleLoader__` 外壳，
-与 K 线看板的 `client.vendor-klinecharts.js` 同一形态），由 `require.async('./client.vendor-uplot.js')` 首次画图才加载；
-样式内联进 `client.js` 的 CSS（DSH 侧没有外链 css），独立服务由 `standalone.mjs` 的 `/ui-chunks/*` 供给同一文件。
-**加载失败会退回手写 SVG（`LineChart`）**：十字光标/缩放降级，但绝不白屏。
+**交互图**：`ui/client.js` 的 `InteractiveChart`，渲染用 **uPlot 1.6.31**（MIT，见 `ui/vendor/LICENSE-uplot.txt`），
+**以内联方式**放在 `client.js` 里（`uplotInline()`，源码来自 `vendor/uPlot.iife.min.js`，只多包一层函数作用域），
+样式内联进 CSS。**不再走 `require.async` 的包内 chunk**：DSH 的 client module loader 会把
+`<包名>/client.vendor-uplot.js` 当 bundle 拉下来，但要求它用**包全名 id** 经 `__ModuleLoader__.load` 注册，
+相对 id 注册不进去 ⇒ 运行时报「loaded without registering …」并退回静态曲线（老板 2026-12-03 截图即此）。
+内联后没有第二份文件、没有 id 解析，DSH 与独立服务行为一致。加载失败仍会退回手写 SVG（不白屏）。
 
 - 十字光标：吸附最近 bar，读数行显示「日期 + 每条线数值 + 相对第一条的超额」；
 - 缩放/平移/框选：滚轮以光标为锚点缩放、拖拽框选区间，松手显示该区间「收益 / 区间回撤」并可一键复位；
-- 多线叠加：默认「策略净值 + 第 1 条基准（等权）」，可加其它基准线、**其他策略的最新 run**（按本 run 日期轴前值填充、
-  各自归一到 1）；图例逐条开关。BTC 同时段只在基准里真有 BTC 序列时才能加 —— 没有就明说缺什么，**不造假线**。
+- **图例：👁 = 隐藏（数据还在）／× = 真删除（图例项消失）**；删除可**撤回**（图例里的「撤回删除（Ctrl+Z）」或键盘 Ctrl/⌘+Z，至少最近一次）；策略主线只可隐藏不可删；
+- 多线叠加：默认「策略净值 + 第 1 条基准」，可加其它基准线、**其他策略的最新 run**、**任意标的序列（BTC/ETH/SOL…）**；
+  一律按本 run 的日期轴**前值填充**、各自归一到 1；取不到就明说缺什么，**不造假线**。
+
+**标的序列（BTC 同时段）**：数据源选**预生成 CSV**（一次生成、运行期零依赖、不动 lake）：
+
+```
+报告\仪表台\基准\BTCUSDT_1d.csv / ETHUSDT_1d.csv / SOLUSDT_1d.csv
+生成：md_tools crypto query --symbol BTCUSDT --freq 1d --start 2022-01-01 --end 2026-12-31 \
+      --out 报告\仪表台\基准\BTCUSDT_1d.csv
+```
+
+- 路由 `GET /adata-console/api/benchmarks` 只列目录（文件名/行数/首末日/是否可用），文件内容前端用 `/api/raw` 只读拉；
+- 前端解析 `ts` + `close` 两列，按权益曲线日期前值填充、归一到首个可用值；
+- 实测：`BTCUSDT_1d` 1796 根（2022-01-01 ~ 2026-12-01），与本 run（322 根）重叠 322 根，末值 2026-11-18 = 63036.8。
 
 **绩效衍生指标（全部前端算，不新增后端字段）**：
 
@@ -85,6 +154,53 @@ docker compose -f compose.yml up -d --build
 
 ⚠ `trades.json` 的 `pnl` 有 `null`（未实现）：**不能 `Number(null)`**（= 0，会把未实现盈亏混进平均），
 必须跳过 null —— 这个坑是离线对拍（同一 run 独立 Python 复算）抓到的。
+
+### 交易复盘：成交明细 + 点一行看 K 线（2026-12-04 老板需求）
+
+**成交明细表**（中栏权益曲线下方，`data-role="trade-panel"`）
+
+- 列：时间 / 标的 / 动作 / 价格 / 数量 / 名义额 / 手续费 / 盈亏 / 持仓时长；表头 9 列都可排序。
+- 筛选：标的、动作（开多/开空/平多/平空）、盈亏正负、日期区间；计数显示「显示 N / 全部 M　配对 K 个持仓」。
+- **虚拟滚动**：`TRADE_ROW_H=26`，只渲染可视区 ~21 行（2,500+ 行时内层高度 = 行数×26，不卡）。
+- 开平配对：**同标的 FIFO**，`open+buy/close+sell` 与 `open+sell/close+buy` 互配；配不上的平仓单独保留（不硬配）。
+  持仓时长 = 平仓时间 − 开仓时间。
+
+⚠ **语义陷阱（做错整张图就废）**：`side` 是**成交方向、不是持仓方向** ——
+`open`+`buy`=开多、`open`+`sell`=开空、`close`+`sell`=平多、`close`+`buy`=平空。
+按「sell=卖」画，空头会被画成低位卖出的多头，因果全反。
+
+**K 线弹窗**（点任意一行打开，`data-role="trade-kline-modal"`）
+
+- Canvas 手绘蜡烛（不用 uPlot：uPlot 不原生支持蜡烛，标注本来就要自定义绘制）。
+- 标注：开仓**三角**（开多向上=蓝 / 开空向下=橙）、平仓**方块**（盈绿/亏红）、开→平**浅蓝底纹 + 两侧虚线**=持仓区间。
+- 周期 `1d/4h/1h`（默认取 `run.json` 的 `bars`，如 `bars.crypto.4h.parquet ⇒ 4h`；1m/5m 策略会把自身周期也列出来）。
+- 窗口：成交前后各 30/60/120 根（默认 60）；持仓跨度过长时自动收缩 padding，保证 ≤1400 根。
+- 逐笔导航：上一笔/下一笔（←/→）、Esc 关闭；标题栏给开/平时间·价·量·费·盈亏·持仓时长。
+- 展开「原始 trades.json 记录」= 该笔（或该配对的两笔）**原样 JSON**，便于逐项核对。
+- **取不到就明说**：报「缺 K 线」+ 错误原因 + 生成命令，**绝不画假蜡烛**。
+
+**路由** `GET /adata-console/api/kline?symbol=&freq=&start=&end=&limit=`
+
+- 后端 spawn `md_tools crypto query --symbol … --freq … --start … --end … --out <temp.csv>`（DSH 插件跑宿主 Node，
+  不需要容器桥；临时 CSV 落系统 temp、读完即删，**不写 `报告\回测`**）。
+- 缓存：同参数 10 分钟内直接回（`cached:true`），最多 60 条；同参数并发去重 + 全局并发闸 2。
+- `limit` 默认 1500 根；区间超限返 `range_too_large`（防止一次拉全历史）。
+- 错误码：`bad_args` / `bad_freq` / `range_too_large` / `md_tools_missing`(503) / `md_tools_timeout` /
+  `md_tools_failed` / `empty_range`（附 `symbolSuspected` 表示「md_tools 返回 0 行，标的可能不存在」）。
+
+**成交价 vs K 线开盘价（对拍口径，别当成 bug）**：回测 `run.json` 里记 `slippage=0.0005`，
+成交价 = **下一根 bar 开盘价 × (1 ∓ 5bp)**（买 ×1.0005、卖 ×0.9995），手续费另记在 `fee`。
+实测两笔逐位吻合：ETHUSDT `2229.59×0.9995=2228.475205`、BTCUSDT `86050.2×1.0005=86093.22510`。
+⇒ 标注点与蜡烛开盘价会差 0.05%（图上不可见），**这是成本口径，不是错位**。
+
+**本轮修的两个真 bug（都是实测抓到的）**
+
+1. **十字光标刚出现就被清掉**：`ConsoleView` 每秒轮询 `/status` 会整树重渲染，`InteractiveChart` 的 effect 依赖
+   `lines/dates` 数组身份 ⇒ **每秒销毁重建 4 张图**（实测累积 72 个实例、DOM 里只剩 4 个），光标状态每次都被重置。
+   修法：effect 只依赖**数据签名**（`点数#每条线 key:长度`），渲染期最新数据放 `viewRef` 给 hooks 读。
+2. **胜率进不了 Run 表**：索引 `run` 记录原先不存 `win_rate`，悬停浮窗只能显示 `—`；已给索引加 `win_rate`
+   （`rec.win_rate` + `runBrief`）。⚠ 索引有复用逻辑，改字段后要**删掉派生缓存 `<stateDir>/index.json` 再重载 Host 插件**
+   才会全量重扫（否则旧记录被原样复用）。
 
 ## 它做什么 / 不做什么
 
