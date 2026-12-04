@@ -1768,10 +1768,55 @@ def build_record(*, engine: str, strategy_arg: str, strategy_path: Path, res: di
     return rec
 
 
+def last_run_params(strategy_path: Path | str, *, base: Path | None = None) -> dict[str, Any]:
+    """该策略**最近一次回测** `run.json` 里的 `params`（2026-12-04 老板令）。
+
+    🔴 三条纪律：
+    ① **不发明路径**：只读 `run.json["params"]`（回测实际用的那份），读不到就 `ok=False`；
+    ② **可追溯**：把 `run_dir` 一起带回去，轮记录里能写清"这份参数是哪次回测的"；
+    ③ **三态分开说**：没有目录 / 没有 run.json / run 里没有非空 params —— 不合并成一句"没找到"。
+
+    返回 `{ok, params, run_dir, why, strategy_sha256}`。
+    """
+    stem = Path(str(strategy_path)).stem
+    root = Path(base) if base else (_repo_root() / "报告" / "回测")
+    d = root / stem
+    if not d.is_dir():
+        return {"ok": False, "params": None, "run_dir": None,
+                "why": f"没有该策略的回测记录目录（{d}）"}
+    runs = [p for p in d.iterdir() if p.is_dir() and (p / "run.json").is_file()]
+    if not runs:
+        return {"ok": False, "params": None, "run_dir": None,
+                "why": f"回测目录里没有 run.json（{d}）"}
+    # 目录名 = `<YYYYmmdd>_<HHMMSS>_<窗口>_<mode>` ⇒ 按名字降序即"最近一次"
+    runs.sort(key=lambda p: p.name, reverse=True)
+    for run in runs:
+        try:
+            j = json.loads((run / "run.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        p = j.get("params")
+        if isinstance(p, dict) and p:
+            return {"ok": True, "params": p, "run_dir": str(run), "why": None,
+                    "strategy_sha256": j.get("strategy_sha256")}
+    return {"ok": False, "params": None, "run_dir": None,
+            "why": f"最近 {len(runs)} 个 run 的 run.json 里都没有非空 params"}
+
+
+def _looks_like_params_error(res: dict[str, Any] | None) -> bool:
+    """引擎的 `bad_args` 是不是**缺参数**这一类（而不是参数名/策略路径写错）。"""
+    if not isinstance(res, dict):
+        return False
+    txt = f"{res.get('reason') or ''} {res.get('code') or ''}".lower()
+    return ("param" in txt) or ("signal_path" in txt)
+
+
 def run_round(*, engine: str, strategy_path: Path, state_dir: Path, engine_env: str,
               limit: int, timeout_s: int, seed_budget_s: float = 240.0,
               allow_seed: bool = True, prev_targets: dict[str, float] | None = None,
-              prev_record: dict[str, Any] | None = None) -> dict[str, Any]:
+              prev_record: dict[str, Any] | None = None,
+              params: dict[str, Any] | None = None,
+              allow_last_run_params: bool = True) -> dict[str, Any]:
     """跑**一轮**：先保证 bars 缓存够（不够就自动 seed），再子进程调引擎 dry 路径 -> 解析 -> record。
 
     缓存不足时**不跑引擎**（跑了也是 BARS_UNAVAILABLE 的无用功）：本轮记 code=SEEDING +
@@ -1804,29 +1849,72 @@ def run_round(*, engine: str, strategy_path: Path, state_dir: Path, engine_env: 
 
     py = sys.executable
     if engine == 'magic':
-        cmd = [py, '-m', 'live_crypto.magic', '--strategy', str(strategy_path),
-               '--env', engine_env, '--limit', str(limit), '--dry-run', '--json']
+        base_cmd = [py, '-m', 'live_crypto.magic', '--strategy', str(strategy_path),
+                    '--env', engine_env, '--limit', str(limit), '--dry-run', '--json']
     elif engine == 'intraday':
-        cmd = [py, '-m', 'live_crypto.intraday', '--strategy', str(strategy_path),
-               '--env', engine_env, '--state', str(state_dir), '--dry-run', '--no-reconcile', '--json']
+        base_cmd = [py, '-m', 'live_crypto.intraday', '--strategy', str(strategy_path),
+                    '--env', engine_env, '--state', str(state_dir), '--dry-run',
+                    '--no-reconcile', '--json']
     else:
         raise SystemExit(f'[monitor] 未知引擎：{engine}（只支持 magic | intraday）')
 
-    t0 = time.time()
-    timed_out = False
-    try:
-        proc = subprocess.run(cmd, cwd=str(APPS_DIR), env=child_env(state_dir),
-                              capture_output=True, timeout=timeout_s)
-        stdout = proc.stdout.decode('utf-8', 'replace')
-        stderr = proc.stderr.decode('utf-8', 'replace')
-        rc = proc.returncode
-    except subprocess.TimeoutExpired as e:
-        timed_out = True
-        stdout = (e.stdout or b'').decode('utf-8', 'replace') if isinstance(e.stdout, bytes) else str(e.stdout or '')
-        stderr = (e.stderr or b'').decode('utf-8', 'replace') if isinstance(e.stderr, bytes) else str(e.stderr or '')
-        rc = -9
-    ms = int((time.time() - t0) * 1000)
-    res = _parse_last_json(stdout)
+    def _exec(cmd: list[str]):
+        """跑一次引擎子进程 → `(res, rc, ms, stdout, stderr, timed_out)`。"""
+        t0 = time.time()
+        timed_out = False
+        try:
+            proc = subprocess.run(cmd, cwd=str(APPS_DIR), env=child_env(state_dir),
+                                  capture_output=True, timeout=timeout_s)
+            out = proc.stdout.decode('utf-8', 'replace')
+            err = proc.stderr.decode('utf-8', 'replace')
+            rc = proc.returncode
+        except subprocess.TimeoutExpired as e:
+            timed_out = True
+            out = ((e.stdout or b'').decode('utf-8', 'replace')
+                   if isinstance(e.stdout, bytes) else str(e.stdout or ''))
+            err = ((e.stderr or b'').decode('utf-8', 'replace')
+                   if isinstance(e.stderr, bytes) else str(e.stderr or ''))
+            rc = -9
+        return _parse_last_json(out), rc, int((time.time() - t0) * 1000), out, err, timed_out
+
+    applied = dict(params) if params else None
+    source = ('cli' if params else None)
+    run_dir = None
+    retry = None
+    cmd = list(base_cmd)
+    if applied:
+        cmd += ['--params', json.dumps(applied, ensure_ascii=False)]
+    res, rc, ms, stdout, stderr, timed_out = _exec(cmd)
+
+    # 🔴 参数兜底（2026-12-04 老板令）：策略把某些 params 当**硬性必填**（如 `signal_path`）时，
+    #   不传参数跑出来是 `bad_args` 而不是"算了但没信号"。此时先用**该策略最近一次回测**的
+    #   `run.json.params` 重跑一次（可追溯：带上 run_dir）；取不到就 **fail-closed 报 `params_missing`**，
+    #   绝不自己发明路径、也不静默跑出空目标。
+    if (not applied and engine == 'magic' and allow_last_run_params
+            and isinstance(res, dict) and res.get('code') == 'bad_args'
+            and _looks_like_params_error(res)):
+        last = last_run_params(strategy_path)
+        if last.get('ok'):
+            applied = dict(last.get('params') or {})
+            source = 'last_run'
+            run_dir = last.get('run_dir')
+            retry = {'first_code': 'bad_args',
+                     'first_reason': str(res.get('reason') or '')[:300],
+                     'params_run_dir': run_dir}
+            res, rc, ms, stdout, stderr, timed_out = _exec(
+                base_cmd + ['--params', json.dumps(applied, ensure_ascii=False)])
+        else:
+            res['params_missing'] = {
+                'why': last.get('why'),
+                'searched': f"报告\\回测\\{Path(str(strategy_path)).stem}\\*\\run.json",
+            }
+    if (not applied and isinstance(res, dict) and res.get('code') == 'bad_args'
+            and _looks_like_params_error(res)):
+        # 仍然缺参数 ⇒ 把"没算"标成它真正的原因，别让页面以为只是普通 bad_args
+        res['code'] = 'params_missing'
+        res['reason'] = (f"{res.get('reason') or ''}｜未传 --params，且该策略没有可用的历史 run params "
+                         f"⇒ fail-closed（不跑空目标；请用 --params 注入或先跑一次回测）")
+
     stderr_tail = "\n".join([ln for ln in stderr.strip().splitlines() if ln.strip()][-4:])[:600]
     # 2026-11-19 老板要求「按频率算浮盈」：每轮取一次现价（公开 ticker），失败退回 bar 收盘价。
     live_px: dict[str, float] = {}
@@ -1841,6 +1929,12 @@ def run_round(*, engine: str, strategy_path: Path, state_dir: Path, engine_env: 
                        res=res, rc=rc, ms=ms, stderr_tail=stderr_tail, timeout=timed_out,
                        state_dir=state_dir, prev_targets=prev_targets, prev_record=prev_record,
                        live_px=live_px, live_ts=live_ts, live_why=live_why)
+    # 参数溯源（前端要显示"本轮用的是哪份参数/哪份信号表"）
+    rec['params_applied'] = applied
+    rec['params_source'] = source                 # None（策略自带）| "cli" | "last_run"
+    rec['params_run_dir'] = run_dir
+    if retry:
+        rec['params_retry'] = retry
     if seed_info is not None and seed_info.get('needed') is True:
         rec['seed'] = {k: seed_info.get(k) for k in
                        ('needed', 'ok', 'interval', 'need_bars', 'min_before', 'min_after',
@@ -2190,7 +2284,24 @@ def main(argv: list[str] | None = None) -> int:
                     help="virtual 模式新建账本时的初始现金（USDT，缺省 10000；已有账本不受影响）")
     ap.add_argument("--virtual-commit", action="store_true",
                     help="--once + --mode virtual 时把这一轮**写进**虚拟账本（缺省只预览、不落盘）")
+    # ── 参数注入（2026-12-04 老板令）────────────────────────────────────────────
+    #   有些策略把 params 当硬性必填（如 `signal_path`），不注入就跑 `bad_args` ⇒ 监测永远"未计算"。
+    #   不传时由 run_round 从**该策略最近一次回测**的 run.json.params 兜底（可追溯），取不到 fail-closed。
+    ap.add_argument("--params", default=None,
+                    help="注入策略参数（JSON 对象字符串，逐键覆盖 CONFIG.params；如 '{\"signal_path\": \"...\"}'）")
+    ap.add_argument("--no-params-fallback", action="store_true",
+                    help="不许从最近一次回测的 run.json 取参数（缺参数就直接 params_missing）")
     a = ap.parse_args(argv)
+
+    params_injected: dict[str, Any] | None = None
+    if a.params:
+        try:
+            _p = json.loads(a.params)
+        except json.JSONDecodeError as e:
+            raise SystemExit(f"[monitor] --params 不是合法 JSON：{e}") from e
+        if not isinstance(_p, dict):
+            raise SystemExit("[monitor] --params 必须是 JSON 对象（键=参数名，值=参数值）")
+        params_injected = {str(k): v for k, v in _p.items()}
 
     root = Path(a.root)
     paths = isolated_paths(root)
@@ -2208,7 +2319,9 @@ def main(argv: list[str] | None = None) -> int:
         rec = run_round(engine=a.engine, strategy_path=strategy_path, state_dir=paths["state"],
                         engine_env=a.env, limit=a.limit, timeout_s=a.timeout,
                         seed_budget_s=a.seed_budget, allow_seed=not a.no_seed,
-                        prev_targets=_pt, prev_record=_prev)
+                        prev_targets=_pt, prev_record=_prev,
+                        params=params_injected,
+                        allow_last_run_params=not a.no_params_fallback)
         rec["mode"] = a.mode
         if a.mode == "virtual":
             rec["virtual"] = _virtual_block(rec=rec, state_dir=paths["state"], root=root,
@@ -2226,6 +2339,10 @@ def main(argv: list[str] | None = None) -> int:
             "strategy": rec["strategy"], "strategy_path": rec["strategy_path"],
             "engine": a.engine, "interval": a.interval, "root": str(root),
             "mode": a.mode,
+            # 参数溯源（前端显示"本轮用的是哪份参数/哪份信号表"；None = 策略自带）
+            "params_source": rec.get("params_source"),
+            "params_applied": rec.get("params_applied"),
+            "params_run_dir": rec.get("params_run_dir"),
             "state_dir": str(paths["state"]),
             "virtual": ({k: (rec.get("virtual") or {}).get(k) for k in
                          ("ok", "equity", "ret_pct", "positions_n", "cash",
@@ -2263,7 +2380,9 @@ def main(argv: list[str] | None = None) -> int:
             rec = run_round(engine=a.engine, strategy_path=strategy_path, state_dir=paths["state"],
                             engine_env=a.env, limit=a.limit, timeout_s=a.timeout,
                             seed_budget_s=a.seed_budget, allow_seed=not a.no_seed,
-                            prev_targets=_pt, prev_record=_prev)
+                            prev_targets=_pt, prev_record=_prev,
+                            params=params_injected,
+                            allow_last_run_params=not a.no_params_fallback)
             rec["mode"] = a.mode
             if a.mode == "virtual":
                 # 试跑仍不写 monitor 历史（上面那条纪律不变）；虚拟账本**默认也不写**，
