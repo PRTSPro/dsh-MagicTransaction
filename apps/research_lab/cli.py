@@ -343,6 +343,30 @@ def cmd_native_parity(_: argparse.Namespace) -> int:
     return _sh([str(PY), str(APP / "native_parity.py")], cwd=str(ROOT))
 
 
+def _evaluator_of(a: argparse.Namespace) -> str:
+    """`--evaluator` 缺省解析（D12）：**显式 > `--resume` 的 state.json > xs**。
+
+    ts 的 run 续跑时漏传 `--evaluator ts` 会拿横截面口径接着跑（频率守门会挡下 1h 面板，
+    但报错文案是「频率口径不一致」，容易误判）⇒ 这里按 state.json 自动恢复。
+    """
+    k = (getattr(a, "evaluator", "") or "").strip().lower()
+    if k in ("xs", "ts"):
+        return k
+    rp = getattr(a, "resume", "") or ""
+    if rp:
+        p = Path(rp)
+        p = p / "state.json" if p.is_dir() else p
+        try:
+            st = json.loads(p.read_text(encoding="utf-8"))
+            k2 = str(st.get("evaluator") or "").strip().lower()
+            if k2 in ("xs", "ts"):
+                print(f"⊙ --evaluator 留空 ⇒ 按 {p.name} 恢复为 {k2}（D12）")
+                return k2
+        except Exception:                                      # noqa: BLE001 - 读不到就按缺省
+            pass
+    return "xs"
+
+
 def cmd_native_run(a: argparse.Namespace) -> int:
     """挖掘多轮（>5min，必须后台跑）；内存闸 fail-closed。
 
@@ -362,7 +386,12 @@ def cmd_native_run(a: argparse.Namespace) -> int:
         print(f"✗ --engine 只接受 narrow|rd|serve|legacy，收到 {engine!r}")
         return 2
     # 🔴 缺省面板随引擎走：rd = 评分卡口径的流动性闸门池；其余后端保持旧 92 只面板逐位不变。
-    _def_panel = PANEL_LIQ20 if engine == "rd" else PANEL_4H_DEFAULT
+    #    2026-12-04：`--evaluator ts` 用多币赛道 1h 面板（时序栈原有面板，列契约不同）。
+    _ev = _evaluator_of(a)
+    if engine == "rd" and _ev == "ts":
+        _def_panel = TS_PANEL_DEFAULT
+    else:
+        _def_panel = PANEL_LIQ20 if engine == "rd" else PANEL_4H_DEFAULT
     panel = Path(a.panel) if getattr(a, "panel", None) else _def_panel
     if not panel.exists():
         print(f"缺全窗口面板：{panel}"
@@ -398,6 +427,8 @@ def cmd_native_run(a: argparse.Namespace) -> int:
             ("out_dir", "--out-dir", str),
             ("template", "--template", str),
             ("direction", "--direction", str),
+            ("evaluator", "--evaluator", str),
+            ("ts_task_timeout", "--ts-task-timeout", str),
         )
         for _attr, _flag, _cast in _opt_map:
             _v = getattr(a, _attr, None)
@@ -503,6 +534,8 @@ def cmd_gate(a: argparse.Namespace) -> int:
 TS_NATIVE_ASSETS = [
     "ts_core_eval.py", "ts_gate.py", "ts_oracle.py", "ts_verify.py",
     "ts_native_driver.py", "ts_selftest.py", "TASK_TMPL_TS",
+    # 2026-12-04（W9）：本地 API 赛道的两件新资产 —— 单因子执行器（超时闸载体）+ 无工具版模板
+    "ts_task_runner.py", "TASK_TMPL_TS_NOTOOLS",
 ]
 
 
@@ -531,7 +564,14 @@ def cmd_ts_native_doctor(_: argparse.Namespace) -> int:
 
 
 def cmd_ts_native_run(a: argparse.Namespace) -> int:
-    """时序栈原生多轮 driver（>5min 必须后台跑）；面板默认多币赛道 1h 全窗口。"""
+    """时序栈原生多轮 driver（>5min 必须后台跑）；面板默认多币赛道 1h 全窗口。
+
+    🔴 2026-12-04：**已不是默认通道** —— 时序已迁到 rd_loop 骨架 + 本地 API：
+    `cli.py native-run --engine rd --evaluator ts`。本命令保留为 **OpenCode 回退通道**，
+    跑前会打印提示（老板：「LLM 不是 OpenCode API，是本地 API」）。
+    """
+    print("⚠ 注意：该命令 = OpenCode 回退通道（非默认）。默认请用 "
+          "`cli.py native-run --engine rd --evaluator ts`（rd_loop 骨架 + 本地 API）。")
     panel = Path(a.panel) if getattr(a, "panel", None) else TS_PANEL_DEFAULT
     if not panel.exists():
         print(f"缺全窗口面板：{panel}（--panel 指定 1h 面板 parquet）")
@@ -658,7 +698,8 @@ def main() -> int:
                         " / serve=常驻 opencode serve（1858s/轮，**非默认入口·遗留**）"
                         " / legacy=冷启 opencode run（**非默认入口·遗留**）")
     p.add_argument("--model", default="",
-                   help="仅在 --engine narrow 下生效；留空=model_picker 自动选（免费优先、配额满降级）")
+                   help="narrow 引擎：留空=model_picker 自动选（免费优先）；serve|legacy 引擎："
+                        "留空=启动探活自动选免费 OpenCode 模型（model_select，全不可用则 fail-closed）")
     p.add_argument("--timeout", type=int, default=2400,
                    help="单轮 agent 超时秒（仅 serve/legacy 用；默认 2400=40min —— 老板 2026-11-24 令"
                         "「因子挖掘本身就是一个长时间任务」；超时只跳过本轮，不毁整批）")
@@ -681,9 +722,16 @@ def main() -> int:
     p.add_argument("--no-seed", action="store_true",
                    help="仅 rd：不用任何种子文件（= 给 rd_loop 传空的 --seed）；2026-11-28 老板令")
     p.add_argument("--template", default=None, choices=("long", "short", "ls"),
-                   help="仅 rd：回测模板（缺省 ls=多空；long/short 为单向模板，持仓仍按 10%/5%）")
+                   help="仅 rd：回测模板（缺省 ls=多空；long/short 为单向模板，持仓仍按 10%%/5%%）")
     p.add_argument("--legacy-gates", action="store_true",
                    help="仅 rd：退回旧九闸 + 单指标排序（老 run 逐位比对用；缺省走点3 评分卡三闸）")
+    p.add_argument("--evaluator", default="", choices=("xs", "ts"),
+                   help="仅 rd：评价器 xs=横截面（缺省，逐位不变）/ ts=时序"
+                        "（ts_core_eval + 四门；面板自动切 dev；缺省面板换成多币赛道 1h 面板）。"
+                        "留空 + `--resume` 时按 state.json 的 evaluator 自动恢复（D12）")
+    p.add_argument("--ts-task-timeout", dest="ts_task_timeout", type=float, default=None,
+                   help="仅 rd+ts：**单因子**墙钟秒（因子在独立进程里跑、到点 kill；0=不设闸）；"
+                        "缺省 rd_loop.TS_TASK_TIMEOUT=600（env ADATA_TS_TASK_TIMEOUT）")
     p.add_argument("--rank-l1", action="store_true",
                    help="仅 rd：排序/判据用 L1 因子分（factor_metrics），并把 metric 切到「L1分」")
     p.add_argument("--l1-start", default=None, help="仅 rd+--rank-l1：L1/L2 评估窗口起")
@@ -722,33 +770,35 @@ def main() -> int:
     p.set_defaults(fn=cmd_gate)
 
     # ---- 时序多空栈（第二赛道；代码 apps/research_lab/ts\，产物落工作区）----
-    # ⏸ **2026-11-25 老板令：时序栈暂时沉默，不要管，后面再改造。**
-    #    子命令全部保留（不删代码、不动判据），但**不主动跑**；下次改造前不投入产能。
-    sub.add_parser("ts-native-doctor", help="⏸冻结｜时序栈依赖体检（只读，不花钱）").set_defaults(fn=cmd_ts_native_doctor)
-    p = sub.add_parser("ts-native-run", help="⏸冻结｜时序栈原生多轮（OpenCode，>5min 必须后台跑）")
+    # ✅ **2026-12-03 已解冻**（老板「按推荐走」）：11-25 冻结令撤销，时序栈恢复在役。
+    #    本次同时补齐**资金费口径**（ts_core_eval `bt_lev(..., fund=)`；G4 用含资金费的净年化）。
+    #    跑轮必须走本入口（`--timeout` 默认 2400）；单轮超时只跳本轮，不毁整批。
+    sub.add_parser("ts-native-doctor", help="时序栈依赖体检（只读，不花钱）").set_defaults(fn=cmd_ts_native_doctor)
+    p = sub.add_parser("ts-native-run", help="时序栈原生多轮（OpenCode，>5min 必须后台跑）")
     p.add_argument("--rounds", type=int, default=6)
     p.add_argument("--panel", default="", help="1h 全窗口面板 parquet；默认多币赛道 _panel2")
-    p.add_argument("--model", default="", help="OpenCode 模型（默认用 driver 内 ADATA_TS_MODEL）")
+    p.add_argument("--model", default="", help="OpenCode 模型；留空 = 启动探活自动选免费模型"
+                                               "（model_select；全不可用则 fail-closed）")
     p.add_argument("--timeout", type=int, default=2400,
                    help="单轮 agent 超时秒（默认 2400=40min —— 老板 2026-11-24 令；超时只跳过本轮）")
     p.add_argument("--ignore-memory", action="store_true", help="跳过内存红线自检（留痕用，别当默认）")
     p.set_defaults(fn=cmd_ts_native_run)
-    p = sub.add_parser("ts-native-verify", help="⏸冻结｜时序栈终验：全窗口 + ts_gate 四门")
+    p = sub.add_parser("ts-native-verify", help="时序栈终验：全窗口 + ts_gate 四门")
     p.add_argument("--run", default="latest")
     p.add_argument("--panel", default="", help="1h 全窗口面板 parquet")
     p.set_defaults(fn=cmd_ts_native_verify)
-    p = sub.add_parser("ts-native-selftest", help="⏸冻结｜时序栈四控+driver 自检（不烧 OpenCode）")
+    p = sub.add_parser("ts-native-selftest", help="时序栈四控+driver 自检（不烧 OpenCode）")
     p.add_argument("--panel", default="", help="1h 全窗口面板 parquet")
     p.set_defaults(fn=cmd_ts_native_selftest)
-    p = sub.add_parser("ts-gate", help="⏸冻结｜时序栈四门判档汇总（读 verdicts.jsonl）")
+    p = sub.add_parser("ts-gate", help="时序栈四门判档汇总（读 verdicts.jsonl）")
     p.add_argument("--run", default="latest")
     p.set_defaults(fn=cmd_ts_gate)
-    p = sub.add_parser("ts-parity", help="⏸冻结｜时序栈 heldout↔侧账本逐位对拍（可证伪）")
+    p = sub.add_parser("ts-parity", help="时序栈 heldout↔侧账本逐位对拍（可证伪）")
     p.add_argument("--panel", default="", help="1h 全窗口面板 parquet")
     p.add_argument("--syms", type=int, default=None, help="只取前 N 标的（快速烟测）")
     p.add_argument("--self-test", action="store_true", help="判据自检（含能变红例，不读面板）")
     p.set_defaults(fn=cmd_ts_parity)
-    p = sub.add_parser("ts-perf", help="⏸冻结｜时序栈 evaluate_factor 分段计时基线（诊断）")
+    p = sub.add_parser("ts-perf", help="时序栈 evaluate_factor 分段计时基线（诊断）")
     p.add_argument("--panel", default="", help="1h 全窗口面板 parquet")
     p.add_argument("--syms", type=int, default=None, help="只取前 N 标的（快速烟测）")
     p.set_defaults(fn=cmd_ts_perf)

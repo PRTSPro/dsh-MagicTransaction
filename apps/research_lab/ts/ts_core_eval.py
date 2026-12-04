@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -26,7 +27,17 @@ BARS_YEAR = 8760
 COST_MAKER = 0.0004
 COST_TAKER = 0.0010
 COST = COST_MAKER                      # V1 round_trips 默认费率
-FUNDING_ANN = 0.10
+# ---- 资金费（2026-12-03 老板批「补资金费口径」）----
+# 口径：把资金费计入**净年化**（收与支都算），旧 `TS_ann` 保留为**价格口径**（不含资金费）。
+# 🔴 面板列语义（实测，别混）：
+#   `$funding_sum` = 该 bar 内**结算费率之和**（`sum(funding_rate)`，panel_crypto 出）⇒ 直接乘权重；
+#   `$fund`        = **ffill 后的单次结算费率**（`multi_panel2.py:135,172`：
+#                    `date_trunc('hour', funding_time)` 落桶后按标的 ffill 到每根 bar）
+#                    ⇒ 每根 bar 只能按 1/周期 折算，否则会按 8 倍重复计费。
+# 结算周期逐标的实测（2026-12-03，`crypto.funding` 全库 663 只）：
+#   4h = 479 只 / 8h = 184 只（mode = median，逐标的稳定）⇒ **必须逐标的取周期**，
+#   用常数 8h 会让 4h 标的少收一半。取不到周期时回落本常量并在 `TS_fund_note` 记明。
+FUNDING_PERIOD_H = 8.0
 
 LEV = 2.0
 MAX_HOLD = 10
@@ -103,6 +114,81 @@ def to_wide(panel: pd.DataFrame, col: str) -> pd.DataFrame:
 def forward_ret(panel: pd.DataFrame) -> pd.DataFrame:
     c = to_wide(panel, "$close")
     return (c.shift(-1) / c - 1.0).fillna(0.0)
+
+
+# ---------------------------------------------------------------- 资金费（2026-12-03 补口径）
+_FUND_PERIOD_CACHE: dict = {}
+
+
+def _funding_period_map(symbols) -> tuple[dict, str]:
+    """逐标的结算周期（小时）：从 `crypto.funding` 现算一次并缓存。
+
+    自包含例外（已登记）：本模块其余部分只吃面板，但 `_panel2` 面板**没有** `$funding_period_h`，
+    而 `$fund` 是 ffill 后的**单次结算费率** ⇒ 不折算周期就会按 8 倍重复计费。周期只能回数据层取。
+    取不到（无库 / 无 duckdb / 标的不在表里）⇒ 返回空 dict，调用方回落 `FUNDING_PERIOD_H` 并记 note。
+    """
+    syms = tuple(sorted({str(s) for s in symbols}))
+    if syms in _FUND_PERIOD_CACHE:
+        return _FUND_PERIOD_CACHE[syms]
+    out: dict = {}
+    note = ""
+    try:
+        import duckdb
+        sys.path.insert(0, str(_ROOT / "scripts" / "v2"))
+        from lakedb import lake_attach  # noqa: E402  （只读挂载；非横截面 eval，不破坏两赛道零耦合）
+        con = duckdb.connect()
+        con.execute("SET autoinstall_known_extensions=false")
+        con.execute("SET autoload_known_extensions=false")
+        lake_attach(con, "crypto", ro=True, use=True)
+        q = """
+        WITH t AS (
+          SELECT symbol, funding_time,
+                 lag(funding_time) OVER (PARTITION BY symbol ORDER BY funding_time) AS prev
+          FROM crypto.funding
+          WHERE src = 'raw'
+        )
+        SELECT symbol, mode(date_diff('minute', prev, funding_time)) AS m
+        FROM t WHERE prev IS NOT NULL GROUP BY 1
+        """
+        for sym, m in con.execute(q).fetchall():
+            if m:
+                out[str(sym)] = float(m) / 60.0
+        con.close()
+        if not out:
+            note = "周期表为空"
+    except Exception as e:                                    # noqa: BLE001
+        note = f"周期表不可用({type(e).__name__})"
+    _FUND_PERIOD_CACHE[syms] = (out, note)
+    return out, note
+
+
+def funding_cost_rate(panel: pd.DataFrame) -> tuple[pd.DataFrame | None, str]:
+    """每根 bar / 每个标的的**资金费率**（多头应付为正；×权重即成本）。
+
+    三种面板三种口径（都由列语义决定，不猜）：
+      1. `$funding_sum` = 该 bar 内结算费率**之和**（`panel_crypto` 的 `sum(funding_rate)`）⇒ 原样用；
+      2. `$fund` + `$funding_period_h` ⇒ 逐 bar 周期折算（4h/日面板）；
+      3. `$fund` only（`_panel2` 1h）⇒ `$fund` 是 ffill 后的单次费率，按**逐标的周期**折算；
+         周期取不到时回落 `FUNDING_PERIOD_H` 并在 note 里写明（不静默）。
+    返回 (宽表, 口径说明)；面板无资金费列 ⇒ (None, "…")，评测视为无资金费。
+    """
+    if "$funding_sum" in panel.columns:
+        return to_wide(panel, "$funding_sum").fillna(0.0), "bar 内结算费率之和（$funding_sum）"
+    if "$fund" not in panel.columns:
+        return None, "面板无资金费列（$fund/$funding_sum 均缺）⇒ 净口径 = 价格口径"
+    rate = to_wide(panel, "$fund")
+    if "$funding_period_h" in panel.columns:
+        per = to_wide(panel, "$funding_period_h").replace(0.0, np.nan).ffill().fillna(FUNDING_PERIOD_H)
+        return rate.div(per), "逐 bar 结算周期折算（$funding_period_h）"
+    pmap, pnote = _funding_period_map(rate.columns)
+    miss = [c for c in rate.columns if c not in pmap]
+    per = pd.Series({c: float(pmap.get(c, FUNDING_PERIOD_H)) for c in rate.columns})
+    if not miss:
+        note = "逐标的结算周期折算（crypto.funding 实测：4h/8h）"
+    else:
+        note = (f"周期表覆盖 {len(rate.columns) - len(miss)}/{len(rate.columns)} 只，"
+                f"缺者按 {FUNDING_PERIOD_H:g}h" + (f"；{pnote}" if pnote else ""))
+    return rate.div(per, axis=1), note
 
 
 def _mask(idx: pd.DatetimeIndex, lo, hi) -> np.ndarray:
@@ -243,8 +329,13 @@ def cap_slots(exp: np.ndarray, score: np.ndarray, k: int = MAX_HOLD,
 
 # ---------------------------------------------------------------- 2× 复利引擎
 def bt_lev(W: pd.DataFrame, r: pd.DataFrame, cost: float = COST_MAKER,
-           lev: float | None = None) -> dict:
-    """满仓 × lev 倍杠杆、逐仓、复利（逐位对齐 v5）。"""
+           lev: float | None = None, fund: pd.DataFrame | None = None) -> dict:
+    """满仓 × lev 倍杠杆、逐仓、复利（逐位对齐 v5）。
+
+    `fund` = 每 bar 资金费率（多头应付为正，见 `funding_cost_rate`）。给了就**同时**算净口径：
+      `ann_net` / `mdd_net` / `fund_ann`（资金费腿年化，负=支出）/ `fund_sum`（累计净值占比）。
+    🔴 **价格口径的 ann/mdd/shp/liq 一字不变**（闸用它们，2026-12-03 老板只批补口径、没批改闸）。
+    """
     lev = LEV if lev is None else lev
     Wn = W * lev
     Rn = r.reindex_like(Wn).fillna(0.0)
@@ -253,6 +344,10 @@ def bt_lev(W: pd.DataFrame, r: pd.DataFrame, cost: float = COST_MAKER,
     liq = slot <= -margin
     pnl = slot.clip(lower=-margin).sum(axis=1) - Wn.diff().abs().sum(axis=1) * cost
     pnl = pnl.fillna(0.0)
+    fpnl = None
+    if fund is not None:
+        fr = fund.reindex_like(Wn).fillna(0.0)
+        fpnl = (-(Wn * fr).sum(axis=1)).fillna(0.0)
     logp = np.log1p(pnl.clip(lower=-0.9999))
     s_log = logp.cumsum()
     eq = np.exp(s_log.clip(upper=700.0))
@@ -260,7 +355,8 @@ def bt_lev(W: pd.DataFrame, r: pd.DataFrame, cost: float = COST_MAKER,
     blew = bool((eq <= 0).any())
     if len(pnl) == 0:
         return dict(ann=0.0, mdd=0.0, shp=0.0, cal=0.0, expo=0.0, turn=0.0,
-                    flip=0, liq=0, blew=False, eq_min=1.0, first_liq=None)
+                    flip=0, liq=0, blew=False, eq_min=1.0, first_liq=None,
+                    ann_net=0.0, mdd_net=0.0, fund_ann=0.0, fund_sum=0.0)
     first_liq = None
     if bool(liq.any().any()):
         pos = np.argwhere(liq.to_numpy())
@@ -271,13 +367,31 @@ def bt_lev(W: pd.DataFrame, r: pd.DataFrame, cost: float = COST_MAKER,
     sd = pnl.std(ddof=0)
     shp = float(pnl.mean() / sd * np.sqrt(BARS_YEAR)) if sd > 0 else 0.0
     turn = float(Wn.diff().abs().sum(axis=1).mean() * BARS_YEAR)
-    return dict(ann=ann, mdd=mdd, shp=shp,
-                cal=ann / abs(mdd) if mdd < 0 else 0.0,
-                expo=float(Wn.abs().sum(axis=1).mean()),
-                turn=turn,
-                flip=int((np.sign(Wn).diff().abs() > 0).sum().sum()),
-                liq=int(liq.to_numpy().sum()), blew=blew, eq_min=eq_min,
-                first_liq=first_liq)
+    out = dict(ann=ann, mdd=mdd, shp=shp,
+               cal=ann / abs(mdd) if mdd < 0 else 0.0,
+               expo=float(Wn.abs().sum(axis=1).mean()),
+               turn=turn,
+               flip=int((np.sign(Wn).diff().abs() > 0).sum().sum()),
+               liq=int(liq.to_numpy().sum()), blew=blew, eq_min=eq_min,
+               first_liq=first_liq)
+    # —— 净口径（含资金费；只在给了 fund 时与价格口径分叉）——
+    if fpnl is None:
+        out.update(ann_net=ann, mdd_net=mdd, fund_ann=0.0, fund_sum=0.0)
+    else:
+        net = pnl + fpnl
+        nlog = np.log1p(net.clip(lower=-0.9999)).cumsum()
+        eqn = np.exp(nlog.clip(upper=700.0))
+        tot_n = float(nlog.iloc[-1])
+        ann_net = (float(np.expm1(min(tot_n * BARS_YEAR / len(net), 20.0)))
+                   if tot_n > -20.0 else -1.0)
+        mdd_net = float((eqn / eqn.cummax() - 1.0).min()) if (eqn > 0).all() else -1.0
+        flog = np.log1p(fpnl.clip(lower=-0.9999)).cumsum()
+        tot_f = float(flog.iloc[-1])
+        fund_ann = (float(np.expm1(max(min(tot_f * BARS_YEAR / len(fpnl), 20.0), -20.0)))
+                    if len(fpnl) else 0.0)
+        out.update(ann_net=ann_net, mdd_net=mdd_net, fund_ann=fund_ann,
+                   fund_sum=float(fpnl.sum()))
+    return out
 
 
 # ---------------------------------------------------------------- 基准回撤
@@ -329,14 +443,16 @@ def _empty_metrics() -> dict:
         "TS_expo_mean TS_nhold_mean TS_nhold_max TS_turnover TS_fee_drag TS_flips "
         "TS_blowups TS_first_liq TS_eq_min TS_holdout_pass TS_qualified "
         "TS_cost_drag TS_bars TS_cov TS_nan_frac TS_out_frac TS_min_perm_pct "
-        "TS_dd_base TS_dd_ratio").split()}
+        "TS_dd_base TS_dd_ratio TS_net_ann TS_mdd_net TS_fund_ann").split()}
     for pre in ("s1", "s2", "s3"):
         met.update({f"{pre}_ann": 0.0, f"{pre}_mdd": 0.0, f"{pre}_shp": 0.0,
                     f"{pre}_calmar": 0.0, f"{pre}_perm_pct": 0.0,
-                    f"{pre}_const_ann": 0.0, f"{pre}_excess_ann": 0.0})
+                    f"{pre}_const_ann": 0.0, f"{pre}_excess_ann": 0.0,
+                    f"{pre}_net_ann": 0.0, f"{pre}_fund_ann": 0.0})
     met["TS_expo_mean"] = 0.0
     met["TS_fail_segs"] = ""
     met["TS_holdout_note"] = ""
+    met["TS_fund_note"] = ""
     met["factor_name"] = ""
     return met
 
@@ -356,6 +472,8 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
     r = forward_ret(panel)
     hi, lo, cl = to_wide(panel, "$high"), to_wide(panel, "$low"), to_wide(panel, "$close")
     met = _empty_metrics()
+    fund_w, fund_note = funding_cost_rate(panel)
+    met["TS_fund_note"] = fund_note
 
     ev, sv = split_factor(f, panel.index)
     E = pd.Series(ev, index=panel.index).unstack("instrument").sort_index()
@@ -387,7 +505,7 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
     ok_segs, perms, fail = 0, [], []
     for i, (name, _, _) in enumerate(SCORE_SEGMENTS):
         w0, rr = seg_rows[name]
-        s = bt_lev(w0, rr)
+        s = bt_lev(w0, rr, fund=(fund_w.loc[w0.index] if fund_w is not None else None))
         trip = trip_stats(round_trips(w0, hi.loc[w0.index], lo.loc[w0.index],
                                       cl.loc[w0.index], rr, cost))
         p = perm_pct(w0, S.loc[w0.index], rr, s["ann"])
@@ -398,6 +516,8 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
         pre = f"s{i+1}"
         met[f"{pre}_perm_pct"] = p
         met[f"{pre}_ann"] = s["ann"]
+        met[f"{pre}_net_ann"] = s["ann_net"]
+        met[f"{pre}_fund_ann"] = s["fund_ann"]
         met[f"{pre}_mdd"] = s["mdd"]
         met[f"{pre}_shp"] = s["shp"]
         met[f"{pre}_calmar"] = s["cal"]
@@ -417,6 +537,9 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
                         "TS_mae_worst": trip["mae_worst"],
                         "TS_ann": s["ann"], "TS_mdd": s["mdd"], "TS_cal": s["cal"],
                         "TS_shp": s["shp"], "TS_expo_mean": s["expo"],
+                        # 净口径（2026-12-03）：含资金费；价格口径的 TS_ann/TS_mdd 保留不动
+                        "TS_net_ann": s["ann_net"], "TS_mdd_net": s["mdd_net"],
+                        "TS_fund_ann": s["fund_ann"],
                         "TS_turnover": s["turn"], "TS_fee_drag": fee,
                         "TS_flips": s["flip"],
                         "TS_blowups": float(s["liq"]), "TS_eq_min": s["eq_min"],
@@ -434,7 +557,7 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
             hnote.append(f"{name}:无样本")
             hp = False
             continue
-        sh = bt_lev(w0, rr)
+        sh = bt_lev(w0, rr, fund=(fund_w.loc[w0.index] if fund_w is not None else None))
         tr = trip_stats(round_trips(w0, hi.loc[w0.index], lo.loc[w0.index],
                                     cl.loc[w0.index], rr, cost))
         ph = perm_pct(w0, S.loc[w0.index], rr, sh["ann"])
@@ -442,7 +565,8 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
             and (tr["mae_p95"] <= MAE_GATE)
         hp = hp and good
         hnote.append(f"{name}:{'P' if good else 'F'}")
-        _holdout_dump({"seg": name, "ann": sh["ann"], "mdd": sh["mdd"], "shp": sh["shp"],
+        _holdout_dump({"seg": name, "ann": sh["ann"], "ann_net": sh["ann_net"],
+                       "fund_ann": sh["fund_ann"], "mdd": sh["mdd"], "shp": sh["shp"],
                        "expc": tr["expc"], "win": tr["win_rate"], "pl": tr["pl_ratio"],
                        "n": tr["n_trades"], "perm": ph, "expo": sh["expo"],
                        "fee": sh["turn"] * cost, "turn": sh["turn"],
@@ -528,6 +652,9 @@ def evaluate_factor(f, panel: pd.DataFrame, cost: float = COST_MAKER):
                  f"中位持有 {met['TS_hold_med']:.0f}h / 年换手 {met['TS_turnover']:.0f}")
     lines.append(f"费用：{met['TS_fee_drag']:.1%} 净值/年（上限 {FEE_CAP:.0%}）"
                  f" · MAE95 {met['TS_mae_p95']:.2%}")
+    lines.append(f"资金费：{met['TS_fund_ann']:+.1%}/年（负=支出）· 含资金费净年化 "
+                 f"{met['TS_net_ann']:+.2%}（价格口径 {met['TS_ann']:+.2%}）"
+                 f"｜口径：{met['TS_fund_note']}")
     lines.append(f"逐仓强平 {int(met['TS_blowups'])} 次 / 权益最低 {met['TS_eq_min']:.3f}"
                  + (f" / 首次强平 {met['TS_first_liq']}" if met["TS_first_liq"] else ""))
     lines.append(f"HOLDOUT（2025H2 + 2026）：{'PASS' if hp else 'FAIL'} —— {met['TS_holdout_note']}")
@@ -545,10 +672,61 @@ def baseline_metrics(panel: pd.DataFrame):
     return pd.Series(met, name="0")
 
 
+def _selftest_funding() -> int:
+    """资金费口径自检：**手工可复算**（Σ exposure×费率），容差 1e-9。
+
+    用例：
+      ① 常数费率两标的（一正一负）：逐 bar 净值变动 = −Σ(w×lev×f)，手算与实现比；
+      ② 不给 fund ⇒ 净口径必须逐位等于价格口径，资金费腿 = 0；
+      ③ `funding_cost_rate` 的三种列语义：`$funding_sum` 原样 / `$fund`+周期折算 / 无列 ⇒ None。
+    """
+    fails = []
+
+    def chk(name: str, cond: bool, detail: str = "") -> None:
+        print(f"  {'PASS' if cond else 'FAIL'}  {name}{('  ' + detail) if detail else ''}")
+        if not cond:
+            fails.append(name)
+
+    idx = pd.date_range("2024-01-01", periods=8, freq="1h")
+    cols = ["AUSDT", "BUSDT"]
+    W = pd.DataFrame(1.0, index=idx, columns=cols)
+    zeros = pd.DataFrame(0.0, index=idx, columns=cols)
+    fr = pd.DataFrame({"AUSDT": 0.0002, "BUSDT": -0.0001}, index=idx)
+    out = bt_lev(W, zeros, cost=0.0, fund=fr)
+    bar = -float((W * LEV * fr).sum(axis=1).iloc[0])            # 手算：每根净值变动
+    want = (1.0 + bar) ** BARS_YEAR - 1.0                       # 手算：几何年化
+    chk("① 净年化 = (1+每根变动)^BARS_YEAR−1", abs(out["ann_net"] - want) <= 1e-9,
+        f"impl={out['ann_net']:.12g} hand={want:.12g} bar={bar:.6g}")
+    chk("① 资金费腿年化 = 同一手算值", abs(out["fund_ann"] - want) <= 1e-9,
+        f"impl={out['fund_ann']:.12g}")
+    chk("① 资金费累计 = Σ(每根变动)", abs(out["fund_sum"] - bar * len(idx)) <= 1e-12,
+        f"impl={out['fund_sum']:.12g} hand={bar * len(idx):.12g}")
+    chk("① 价格口径不受资金费影响", abs(out["ann"]) <= 1e-12, f"ann={out['ann']:.12g}")
+
+    out0 = bt_lev(W, zeros, cost=0.0)
+    chk("② 无 fund ⇒ ann_net==ann 且 fund_ann==0",
+        out0["ann_net"] == out0["ann"] and out0["fund_ann"] == 0.0 and out0["fund_sum"] == 0.0)
+
+    mi = pd.MultiIndex.from_product([["AUSDT"], idx], names=["instrument", "datetime"])
+    r1, n1 = funding_cost_rate(pd.DataFrame({"$fund": 0.0008, "$funding_period_h": 4.0}, index=mi))
+    chk("③ $fund + 4h 周期 ⇒ ÷4", r1 is not None and abs(float(r1.iloc[0, 0]) - 0.0002) <= 1e-15,
+        f"{float(r1.iloc[0, 0]):.6g}｜{n1}")
+    r2, n2 = funding_cost_rate(pd.DataFrame({"$funding_sum": 0.0008}, index=mi))
+    chk("③ $funding_sum ⇒ 原样（已是 bar 内之和）",
+        r2 is not None and abs(float(r2.iloc[0, 0]) - 0.0008) <= 1e-15, f"{float(r2.iloc[0, 0]):.6g}｜{n2}")
+    r3, n3 = funding_cost_rate(pd.DataFrame({"$close": 1.0}, index=mi))
+    chk("③ 无资金费列 ⇒ None（净=价格口径）", r3 is None, n3)
+
+    print(f"SELFTEST: {'ALL PASS' if not fails else 'FAILED'}  ({6} 例)")
+    return 0 if not fails else 1
+
+
 if __name__ == "__main__":
     import sys
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if "--self-test" in sys.argv[1:]:
+        raise SystemExit(_selftest_funding())
     print("ts_core_eval: 口径层已加载。常量:",
           "LEV", LEV, "MAX_HOLD", MAX_HOLD, "DD_IMPROVE_GATE", DD_IMPROVE_GATE,
-          "FEE_CAP", FEE_CAP, "PERM_N", PERM_N)
+          "FEE_CAP", FEE_CAP, "PERM_N", PERM_N, "FUNDING_PERIOD_H", FUNDING_PERIOD_H)
     print("默认面板:", DEFAULT_PANEL, "exists=", os.path.exists(DEFAULT_PANEL))

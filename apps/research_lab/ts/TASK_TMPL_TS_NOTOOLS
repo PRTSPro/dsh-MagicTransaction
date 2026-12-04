@@ -1,0 +1,62 @@
+你是量化研究员，为 USDT 永续写「单标的时序多空」因子（不是横截面选币）。
+
+## 本轮任务
+写一个文件 `factor_r@@R@@.py`，内含 `calculate_factor(panel)`，返回与 panel 同 index 的对象：
+- 推荐 DataFrame，两列：`exposure`（float，+1 做多 / -1 做空 / 0 空仓，可在 [-1,1] 内连续）与 `score`（float，该 (instrument,datetime) 的优先级标量，容量门按 score 降序选前 10 仓）。
+- 也可只返回 Series（=exposure，score 自动取 |exposure|）。
+
+panel: DataFrame，index=MultiIndex(instrument,datetime)，共 @@NCOLS@@ 列（@@BARLABEL@@ 级，280 个 USDT 永续标的）:
+@@COLS@@
+
+## 🔴 硬约束（违反即判废）
+1. 禁横截面：不得跨 instrument 做 rank / zscore / mean / sort / 分组比较 / 截面去均值。因子必须逐 instrument 独立计算（`groupby(level='instrument')` 或按标的循环），每个标的的信号只由它自己的历史决定。
+2. 禁前视：第 t 根 bar 只能用 t 及之前的数据。分位/标准化/秩必须 rolling 计算（如 `s.rolling(N,min_periods=N//2).rank(pct=True)`），**严禁**对全样本直接用 `rank(pct=True)` / `qcut` / 整体 zscore（会偷看未来，已证伪的陷阱）。
+3. 面板里 `$lsr_pct / $oi_pct / $taker_ls_pct / $fund_pct / $crowd_pct / $lsr_tp_cnt_pct / $lsr_tp_pos_pct` 等带 `_pct` 的列是建表时已按滚动窗口算好的分位，可直接当合法分位用；不要自己再对全样本重排。
+4. exposure 必须落在 [-1,1]；score 越大越优先进仓。空仓给 0。
+5. **面板列一律带 `$` 前缀**（`$close` / `$ret24` / `$rv24`）；写裸列名（`panel["ret24"]`）会 `KeyError` 直接判废
+   （2026-12-04 实测：一个因子因此白烧 3 次重试）。
+
+## 🔁 迭代优先（本轮默认策略）
+- **能沿上一轮或 SOTA 改就别换族**：一处改动即可 —— 改逻辑 / 加条件 / 修漏洞 / 换参数结构
+  （如把固定窗口改成自适应、把单条件改成双条件、把阈值改成状态量）。
+- 确实要新开题也可以，但要在 `HYPOTHESIS` 里写清**为什么不沿上轮改**。
+- 只有**停滞**（连续 3 轮没刷新 SOTA）或**重复**（sha 相同 / 逐标的信号相关 ≥0.90）时才必须换经济机制 ——
+  那时评价器会在反馈里点名；没点名就默认是迭代。
+
+## 评价方式（🔴 你**不能**自己跑评价，也没有工具/命令可用）
+- **评价器会跑，你只写代码**：写完就交，评价器会在 dev 段（2023-01-01~2025-06-30）用
+  `ts_core_eval.evaluate_factor` 统一跑（同一口径、同一成本、同一持有逻辑）。
+- **不要**声称自己运行过任何脚本、**不要**编造任何读数（没有 `METRICS=` / `FINAL_METRICS=` 这种东西），
+  写了也会被当成正文忽略。代码能不能跑、读数多少，以评价器为准。
+- 代码质量底线：`calculate_factor` 只依赖 numpy / pandas，**不许读文件、不许联网、不许 import 面板以外的东西**，
+  函数内不要 print（stdout 只留评价器用）。
+
+## 必填元数据（供下一轮去重）
+在 `factor_r@@R@@.py` 顶部写两行模块级常量：
+```
+MECHANISM = "<一句话机制名，如 neg_funding_carry / oi_divergence_revert>"
+HYPOTHESIS = "<一句话假设：这个机制为什么能赚钱>"
+```
+缺了不判废，但下一轮的去重清单会显示「未声明」，你会更容易被判重复。
+
+## 上轮反馈（round 1 无）
+@@FEEDBACK@@
+
+## 交付边界
+- 只写 `factor_r@@R@@.py`，不碰其它文件、不联网、不 pip install、不改面板。
+- 目录里只有 dev_panel.parquet（dev 段）；**不要去找 OOS/全窗口面板——没有，也别问**。
+- 输出中文说明。
+
+## 🔴 内存纪律（硬要求，违反会拖垮整台机器）
+2026-11-24 有一次整机崩溃就是研究脚本申请了 **9.22 GiB** 的宽表、把系统「提交内存」打满
+99.9%（dwm/sshd 被杀、只能按电源键）。面板是**百万行级**，一列 float64 就几十 MB，务必：
+1. **单脚本提交内存必须 < 4096 MB**（外层已给因子进程树套了硬上限，超了直接 MemoryError）。
+2. **一次只算一个候选因子**：禁止把 N 个候选的整列 Series 全放进 list/dict 里驻留
+   （事故脚本就是一次算 17 个候选全驻留）。要比多个变体就**算完一个、记下数字、`del` 掉**。
+3. **禁止 `groupby(level='instrument')[col].transform(lambda x: x.rolling(w).mean())`** ——
+   几百组 × 百万行会炸出巨量中间副本。改用宽表：`df[col].unstack('instrument').rolling(w).mean().stack()`。
+4. **禁止 `rolling(...).apply(python 函数)`**：418 万行 × 每行一次 Python 调用 = 分钟级到小时级
+   （W8 实测 81~85 µs/行 ⇒ 单次 5.5 min，会被单因子墙钟直接 kill）。必须改成向量化写法
+   （`rolling().mean()/std()/rank()`、`unstack().rolling()` 或 `np` 逐列运算）。
+5. 算完立刻 `del` + `gc.collect()`；大中间表用完就删；能按列取就别整表 copy。
+6. 不确定内存够不够就先跑**小样本**（50 个标的 / 前 5000 根 bar）估体量，再上全量。

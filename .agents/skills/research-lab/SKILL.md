@@ -91,7 +91,7 @@ description: 'A-data 研究工场（假说产能流水线）驱动手册(E:\A-da
   评价口径逐字不变（`eval_core.py` 复刻 `crypto_runner`），事件流 step_finish 直接记账。**默认后端 = 原生栈。**
 - 🔴 **原生栈内部：缺省入口 = `rd_loop.py`（RD-Agent 骨架，`--engine rd`，2026-11-27 老板令）**；
   `narrow_loop.py`（`--engine narrow`）**降为库/次级入口**（`rd_loop` 仍调它的 `_call`/`evaluate`/闸），
-  `serve|legacy`（`native_driver.py`）为**非默认入口·遗留**，`ts\`（时序栈）**冻结**。
+  `serve|legacy`（`native_driver.py`）为**非默认入口·遗留**，`ts\`（时序栈）**已于 2026-12-03 解冻**（在役）。
   判据 = `tests/test_rd_default_entry.py`（11 例，E6 = cli 缺省面板按引擎取 liq20）+ 门禁「研究工场域」**F20**；若 `--engine` 缺省被改回 narrow、或 cli 把 rd 的缺省面板覆盖成 `_panel_4h_92`，F20 立刻变红。
 - 🔴 **评分口径（2026-11-28 老板点3，取代旧九闸）= `scorecard.py` 三闸 + 三模板 + 10% 持仓**：
   `--template {long,short,ls}`（**缺省 `ls`**）/ 方向由训练段 RankIC 符号定 / 每腿 `max(3, round(5%×当日可交易只数))`（纯多纯空 10%）/
@@ -136,13 +136,64 @@ description: 'A-data 研究工场（假说产能流水线）驱动手册(E:\A-da
 |:--|:--|:--|
 | 代码 | `apps\research_lab\`（正式资产，主目录） | `apps\research_lab\ts\`（正式资产，独立子目录；2026-11-23 老板拍板扶正归位，零耦合） |
 | oracle | `_oracle.py` | `ts\ts_oracle.py` |
-| METRICS key | `IC/ICIR/net_ann/mdd/days/coverage` | `TS_*`（57 键） |
+| METRICS key | `IC/ICIR/net_ann/mdd/days/coverage` | `TS_*`（含 `TS_net_ann`/`TS_fund_ann` 等资金费净口径键） |
 | 面板 | `_panel\daily_pv.parquet` | 工作区 `_panel2\daily_pv.parquet`（1h / 280 标的） |
 | 产物 | `工作区\研究工场\runs\` | `工作区\研究工场_时序栈\runs\`（**都不进 apps**） |
-| 评价 / 守门 | `eval_core`+`oos_gate`（IC 四门） | `ts_core_eval`+`ts_gate`（净年化 / MAE / 费用 / 回撤改善四门） |
+| 评价 / 守门 | `eval_core`+`oos_gate`（IC 四门） | `ts_core_eval`+`ts_gate`（净年化 / MAE / 费用 / 回撤改善四门；**G4 用含资金费的 `{seg}_net_ann`**） |
 | cli | `native-run` / `native-verify` / `gate` | `ts-native-run` / `ts-native-verify` / `ts-gate` / `ts-native-doctor` / `ts-native-selftest` |
 
+> **骨架与 API（2026-12-04 起）**：两条赛道共用 **`rd_loop.py`（RD-Agent / IDH 骨架）**：
+> `--evaluator xs`（缺省，横截面，行为逐位不变）/ `--evaluator ts`（时序，`ts/ts_evaluator.py`）。
+> LLM 一律走**本地 API**（`narrow_loop._call` → `model_picker` → `ADATA_LLM_BASE`）；
+> OpenCode（`ts-native-run` / `--engine serve|legacy`）**只作显式回退、非默认**。
+> 跑法：`cli.py native-run --engine rd --evaluator ts --rounds 3`。
+> 时序换皮 = sha 相同 + 逐标的信号相关 ≥0.90 ⇒ 标 `dup_like`，**只报不判**。
+>
+> **ts 侧现行口径（2026-12-04 W9，D1~D12 修补后）**：
+> ① **单因子墙钟** `--ts-task-timeout`（缺省 600 s，env `ADATA_TS_TASK_TIMEOUT`）——
+> 因子在**独立进程**（`ts/ts_task_runner.py`）跑、到点 kill，超时该因子记 failed、不重试、整批继续；
+> ② **无 SOTA 也会落终验账**：dev 全灭时对最好因子跑全窗口，记 `partial=true / reason="no SOTA" /
+> verdict="partial"`（不进 SOTA/不进库/**不计入** 候选·观察·淘汰 计数）；
+> ③ **两版任务模板**：本地 API（无工具）缺省 `TASK_TMPL_TS_NOTOOLS`（**不要求模型自验**）；
+> OpenCode 回退通道仍用 `TASK_TMPL_TS`（含 `ts_oracle.py` 自验段）；
+> ④ **缺省值**：ts 的面板=1h `_panel2`、种子=空（内置种子是横截面口径）、
+> out-dir=`工作区\研究工场_时序栈\runs\rd-ts-*`、code 预算=24000（xs 仍 16000）；
+> ⑤ `state.json` 记 `evaluator` + `dev_rows/rows_full`；`--resume` 省略 `--evaluator` 时按 state 恢复，
+> 赛道不一致 ⇒ `EvaluatorMismatch` rc=3。
+> ⑥ **记账口径（2026-12-04 W11）**：ts 的逐轮汇总行说「dev判据」（xs 仍是「七闸」）；
+> `summary.scorecard` 在 ts run 里是 **ts 口径**（evaluator=ts / dev 窗 / G1~G4 / 墙钟 / 预算），
+> 不再出现 RankIC/ICIR/2026-10-31；**每轮完整 prompt 落 `prompts/r{N}.txt`**（失败轮也写）
+> + `prompts/index.jsonl`（bytes/status），`ADATA_RD_PROMPTS=0` 可关。
+> ⑦ `ts-gate --run <rd run>` 可用；**partial 不计入** 候选/观察/淘汰（只认那三个 verdict 值）。
+> ⑧ **反馈是「迭代优先」（2026-12-04 W13）**：默认让模型在**上一轮/SOTA 上做一处改进**（`parent=last|sota`），
+> 只有 `stall>=3` 或本轮 sha 重复/`dup_like`(ρ≥0.90) 才**必须换经济机制**；有 SOTA 时反馈会带 SOTA 机制+源码。
+> 别再写「每轮必须换机制」——那会压制迭代（W12 实测 6 轮 6 族、0 次改进）。
+> ⑨ **反馈基准与历史记全（2026-12-04 W15，F1/F2）**：反馈的「上轮」段贴的是**上一轮 best**
+> （旧实现 `history[-2]` 贴的是**本轮倒数第二个**因子）；**best 不再用 `TS_score` 排序**
+> （dev 全灭时它恒 −1000 ⇒ 等于取第一个），改 `BEST_RULE`：0 成交垫底 → `dev_pass` → `pass_seg`
+> → `net_ann` → `ann` → `mae95`；**同轮全部因子的 9 项读数进下一轮 trace**（`best.group`）。
+> xs 路径逐字冻结。判据 = `tests\test_ts_migration_fixes.py`（W15 段 16 条）、`test_ts_evaluator.py`、xs 133 例。
+> ⑩ **stall 口径（2026-12-04 W17）**：无 SOTA 阶段，「本轮 best 的 `BEST_RULE` 键**严格优于历史最好**」也算没停滞
+> （`stall=0`）⇒ 不再「第 4 轮起永久换族」。只改反馈档位，不动四门；xs 不变。
+> 另：24 个因子全亏的归因是**单位换手 alpha 只有成本的 37%**（毛腿中位 +25.1% / 费用 90.4%，
+> `corr(换手,毛腿)=0.969` ⇒ 降频救不了），不是方向反了。
+>
+> **时序栈口径（2026-12-03 起）**：`TS_ann`/`s*_ann` = **价格口径（不含资金费）**；`TS_net_ann`/`s*_net_ann`/`{seg}_net_ann`
+> = **含资金费净年化**（收与支都算）；`TS_fund_ann` = 资金费腿（负=支出）；`TS_fund_note` = 折算口径说明。
+> **11-23 及更早的读数按价格口径读**，与解冻后不可直接比。折算规则：`$funding_sum` 原样用、
+> `$fund`（ffill 的单次费率）必须 ÷ 逐标的结算周期（实测 4h/8h 两种）。
+>
+> **模型（2026-12-04 起）**：两个 driver 的 `--model` 留空 = 启动**探活**自动挑免费模型
+> （`model_select.py`：hy4 → iceman → beam → hungerg，全不可用 ⇒ fail-closed，**绝不回落付费**）。
+> `hy4-flash-free` 已于 2026-12-04 从 OpenCode Go 套餐下线（`opencode models` 仍列它，别信目录）。
+>
+> **重复检测（2026-12-04 起）**：每轮 `factor_rN.py` 与历史任一轮 sha256 相同 ⇒ 判 `duplicate`
+> （不计产出）→ 带「必须换机制」重试一次 → 仍重复则 `duplicate_stop` 并 **rc=3**（后续轮次不跑）。
+> 因子文件顶部应写 `MECHANISM = "…"` / `HYPOTHESIS = "…"` 供下一轮去重。
+
 - 🔴 **踩过**：时序任务模板明明要求 `ts_oracle.py`，agent 加载本 skill 后被横截面语境带偏，**跨目录去跑横截面 `_oracle.py`**；而 driver 只查 `METRICS` 能否解析、不校验 key 集，于是跑错还当成功。
+- 🔴 **踩过（2026-12-04 W12）**：模型会写**裸列名**（`panel["ret24"]`），而 1h 面板的列**一律带 `$`**（`$ret24`）⇒
+  `KeyError: missing columns` → 自愈重试 3 次全废、该因子记 failed（轮次继续）。因子文件里取列一律用 `$` 前缀。
 - **铁律**：跑哪个赛道，就用那个赛道**自己目录里的 oracle**（按任务模板给的**绝对路径**），不许跨栈调用。
 - **driver 必须校验 METRICS key 集与赛道匹配**：横截面必含 `IC/days`（`native_driver.py::ORACLE_KEYS`），时序必含 `TS_score`（`ts\ts_native_driver.py::TS_ORACLE_KEYS` = `{TS_score,TS_ann,TS_pass_seg}`，两侧均已实现）。缺键 / 跑错 ⇒ 判该轮自验无效。
 - 两赛道均只对拍/单元级验证，**真实 OpenCode 多轮未起**（花钱且耗时 >5min，交生产模式错开起轮）。归位自检：`cli.py ts-native-doctor` / `ts-native-selftest`。

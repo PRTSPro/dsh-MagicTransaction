@@ -10,14 +10,16 @@ y2026）读数，供四门 judge 使用。若两者对同一 factor/panel 的公
 对拍」验证项。
 
 对拍键（两边都产出；侧账本 _holdout_dump 字段 ↔ heldout_metrics 的 f'{seg}_{k}'）：
-  ann  ↔ net_ann
-  expc ↔ expc
-  fee  ↔ fee
-  blew ↔ blew
+  ann      ↔ ann       （价格口径，不含资金费）
+  ann_net  ↔ net_ann   （🔴 2026-12-03 起 = 含资金费的净年化）
+  fund_ann ↔ fund_ann  （资金费腿年化，负=支出）
+  expc     ↔ expc
+  fee      ↔ fee
+  blew     ↔ blew
 （mdd / perm / expo / turn / liq / n / win / pl 只在侧账本；mae_p95 / bars /
   dd_ratio 只在 heldout_metrics —— 非公共键，不纳入逐位对拍。）
 
-判据：每个 HOLDOUT_SEGMENT 的 4 个公共键 max_abs_diff <= 1e-12（blew 整数相等）。
+判据：每个 HOLDOUT_SEGMENT 的 6 个公共键 max_abs_diff <= 1e-12（blew 整数相等）。
 任一超阈 ⇒ rc=1。`--self-test` 用合成变异验证判据能变红（不碰生产代码）。
 
 不写生产台账、不改 apps/ 现有模块、不 import 横截面 eval。
@@ -46,7 +48,8 @@ import ts_gate as G  # noqa: E402
 
 TOL = 1e-12
 # 侧账本字段 → heldout_metrics 字段后缀
-KEYMAP = {"ann": "net_ann", "expc": "expc", "fee": "fee", "blew": "blew"}
+KEYMAP = {"ann": "ann", "ann_net": "net_ann", "fund_ann": "fund_ann",
+          "expc": "expc", "fee": "fee", "blew": "blew"}
 
 
 def make_probe_factor(panel: pd.DataFrame) -> pd.DataFrame:
@@ -86,17 +89,19 @@ def _compare(recs: list[dict], ho: dict) -> tuple[bool, list[str]]:
 def self_test() -> int:
     """判据自检：一致例必须 PASS；任一键变异必须 FAIL（能变红）。"""
     segs = [s for s, _, _ in T.HOLDOUT_SEGMENTS]
-    base_recs = [{"seg": seg, "ann": 0.12, "expc": 0.003, "fee": 0.05, "blew": 0}
+    base_recs = [{"seg": seg, "ann": 0.12, "ann_net": 0.09, "fund_ann": -0.03,
+                  "expc": 0.003, "fee": 0.05, "blew": 0}
                  for seg in segs]
     ho = {}
     for seg in segs:
-        ho.update({f"{seg}_net_ann": 0.12, f"{seg}_expc": 0.003,
-                   f"{seg}_fee": 0.05, f"{seg}_blew": 0})
+        ho.update({f"{seg}_ann": 0.12, f"{seg}_net_ann": 0.09, f"{seg}_fund_ann": -0.03,
+                   f"{seg}_expc": 0.003, f"{seg}_fee": 0.05, f"{seg}_blew": 0})
     ok, lines = _compare(base_recs, ho)
     cases = [("完全一致→PASS", ok, True)]
 
     for seg in segs:
-        for key, ho_key, delta in (("ann", "net_ann", 1e-6), ("expc", "expc", 1e-9),
+        for key, ho_key, delta in (("ann", "ann", 1e-6), ("ann_net", "net_ann", 1e-6),
+                                   ("fund_ann", "fund_ann", 1e-6), ("expc", "expc", 1e-9),
                                    ("fee", "fee", 1e-7), ("blew", "blew", 1)):
             mut_ho = dict(ho)
             mut_ho[f"{seg}_{ho_key}"] = ho[f"{seg}_{ho_key}"] + delta
@@ -108,7 +113,7 @@ def self_test() -> int:
         good = bool(got) == want
         all_ok &= good
         print(f"  {'PASS' if good else 'FAIL'}  {name}")
-    print(f"SELFTEST: {'ALL PASS' if all_ok else 'FAILED'}  ({len(cases)} 例，含 4 个能变红例)")
+    print(f"SELFTEST: {'ALL PASS' if all_ok else 'FAILED'}  ({len(cases)} 例，含 6 个能变红例)")
     return 0 if all_ok else 1
 
 

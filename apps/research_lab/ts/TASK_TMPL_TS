@@ -21,6 +21,14 @@ panel: DataFrame，index=MultiIndex(instrument,datetime)，共 @@NCOLS@@ 列（@
 判据：`DEV_OK=1`（TS_ann>0 且 TS_pass_seg>=1 且无强平）。
 若不满足，改因子重跑，最多试 3 次。最后输出一行：`FINAL_METRICS={...}` 和一句中文因子逻辑说明。
 
+## 必填元数据（供下一轮去重）
+在 `factor_r@@R@@.py` 顶部写两行模块级常量：
+```
+MECHANISM = "<一句话机制名，如 neg_funding_carry / oi_divergence_revert>"
+HYPOTHESIS = "<一句话假设：这个机制为什么能赚钱>"
+```
+缺了不判废，但下一轮的去重清单会显示「未声明」，你会更容易被判重复。
+
 ## 上轮反馈（round 1 无）
 @@FEEDBACK@@
 

@@ -112,6 +112,15 @@ REQUIRED = [
     # 2026-11-28 老板令：m02308「四闸改成扣资金费」+ 半衰期兜底 12 根 ⇒ m02675 改为三闸（年化>0）。
     # 静默风险：判据偷偷退回全口径夏普 ⇒ 靠 carry 撑起来的曲线过闸，看起来一切正常。
     "tests/test_gate_funding.py",
+    # 2026-12-04 新增：**时序栈基础能力**（老板「优先做基础能力的修补」）。三处静默风险：
+    # ① 缺省模型已从 OpenCode 套餐下线、而 `opencode models` 仍列它（目录可见≠可用）⇒ 起轮即失败；
+    # ② 反馈只回灌 metrics ⇒ 下一轮把上轮代码原样重交（实测 R1=R2 字节相同）；
+    # ③ 终验 glob 全部 factor ⇒ 超时半成品被计入判档（第二批「淘汰 6」= 5 有效 + 1 半成品）。
+    "model_select.py", "tests/test_ts_feedback.py",
+    "tests/test_ts_driver_loop.py", "tests/test_ts_verify_partial.py",
+    # 2026-12-04（W10）：W9 的 12 条 ts 迁移缺陷回归（D1~D12，46 条断言）
+    "tests/test_ts_migration_fixes.py",
+    "ts/ts_task_runner.py", "ts/TASK_TMPL_TS_NOTOOLS",
 ]
 # F2：feedback 契约的 5 个必键（少一个，第 2 轮假设生成就 UndefinedError）
 CONTRACT_KEYS = [
@@ -785,6 +794,75 @@ def check_factor_index() -> tuple[bool, str]:
     return True, summary
 
 
+def check_ts_basics() -> tuple[bool, str]:
+    r"""F23：**时序栈基础能力**三件回归（2026-12-04 加，判据变严）。
+
+    为什么进门禁：这三处都能「看起来跑通、结论却不可信」——
+      ① 缺省模型 `hy4-flash-free` 已从 OpenCode Go 套餐下线，而 `opencode models` **仍列出它**
+         （目录可见 ≠ 套餐可用）⇒ 起轮即 400/failed，或被人手改成付费模型还不自知；
+      ② 反馈只回灌 metrics ⇒ 每轮全新 agent 把上轮代码**原样重交**（实测 `R1=R2` 字节相同）；
+      ③ 终验 `glob("factor_r*.py")` ⇒ **超时半成品**也被计入判档（第二批「淘汰 6」= 5 有效 + 1 半成品）。
+    本检查真跑三套回归（**都不烧 LLM**）：`model_select.py --self-test`（模型解析 5 例）、
+    `tests/test_ts_feedback.py`（反馈含机制/源码/硬约束 + sha 去重）、
+    `tests/test_ts_driver_loop.py`（主循环 dry：重复→重试→停止）、
+    `tests/test_ts_verify_partial.py`（终验只评 completed 轮）。
+    变异实测：削弱「必须换经济机制」/ `_is_duplicate` 恒 None / `resolve` 回落付费 /
+    终验退回评全部 ⇒ 对应回归逐一变红（`工作区\研究工场_时序栈_20261203\_mutation_check.py`）。
+    """
+    probes = [
+        (APP / "model_select.py", ["--self-test"], 180),
+        (APP / "tests" / "test_ts_feedback.py", [], 180),
+        (APP / "tests" / "test_ts_driver_loop.py", [], 300),
+        (APP / "tests" / "test_ts_verify_partial.py", [], 180),
+    ]
+    bad: list[str] = []
+    for p, args, to in probes:
+        if not p.exists():
+            bad.append(f"缺 {p.name}")
+            continue
+        try:
+            r = subprocess.run([str(PY), str(p), *args], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=to, cwd=str(ROOT))
+        except Exception as e:                      # noqa: BLE001
+            bad.append(f"{p.name} 跑不起来：{e}")
+            continue
+        if r.returncode != 0:
+            tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+            bad.append(f"{p.name} rc={r.returncode}：" + "；".join(tail[-2:]))
+    if bad:
+        return False, "；".join(bad[:3])
+    return True, "模型解析 5 例 / 反馈+去重 T1~T7 / 主循环 dry L1~L4 / 终验 partial P1~P5 全绿"
+
+
+def check_ts_migration() -> tuple[bool, str]:
+    r"""F24：W9 的 **12 条 ts 迁移缺陷** + W11 报告元数据回归（2026-12-04；判据变严）。
+
+    为什么单独一条（而不是塞进 F23）：F23 管的是「调度/模型/终验账」的**运行时**三条，
+    这条管的是「迁到 rd_loop 时丢/串了口径」的 12 处 —— 两类病灶、两类修法，分开才好定位。
+
+    覆盖（`tests/test_ts_migration_fixes.py`，**65 条断言**）：
+      D1 plan/code 字段卡（ts 用 1h 列、不是横截面 4h 卡）；D2 不提「等权合成」；
+      D3 启动行打四门不是三闸；D4 单因子墙钟（子进程 kill + 不重试）；D5 无 SOTA 的 partial 终验账；
+      D6 probe 只跑一次；D7 code 输出预算 24000/16000；D8 `TS_score=0` 不被当缺失；
+      D9 反馈重贴禁横截面/禁前视；D10 无工具版模板；D11 metrics 白名单；D12 state 记赛道 + 指纹分口径；
+      A ts 的逐轮行/summary 走 ts 口径（xs 逐字冻结）；B prompt 每轮落盘（失败轮也写、无密钥）；
+      B' ts-gate 混合账（正常「淘汰」+ partial ⇒ partial 不计入；负例：partial=true 但 verdict=淘汰 必须计入）。
+    每条都能变红：证据 = `工作区\研究工场_时序栈_20261203\_mutation_check_w9.py`（**15/15** 变红）。
+    """
+    p = APP / "tests" / "test_ts_migration_fixes.py"
+    if not p.exists():
+        return False, f"缺 {p.name}"
+    try:
+        r = subprocess.run([str(PY), str(p)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=300, cwd=str(ROOT))
+    except Exception as e:                          # noqa: BLE001
+        return False, f"{p.name} 跑不起来：{e}"
+    if r.returncode != 0:
+        tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+        return False, f"{p.name} rc={r.returncode}：" + "；".join(tail[-2:])
+    return True, "D1~D12 + 报告元数据/prompt 落盘/混合账 共 65 条断言全绿（变异 15/15 可证伪）"
+
+
 CHECKS = [
     ("F1 资产文件齐备", check_files),
     ("F2 Runner 契约回归", check_runner),
@@ -808,6 +886,8 @@ CHECKS = [
     ("F20 默认入口=rd", check_rd_default_entry),
  ("F21 面板契约/P·T·O 切分", check_panel_contract),
     ("F22 评分卡/三闸/10%持仓", check_scorecard),
+    ("F23 时序栈基础能力", check_ts_basics),
+    ("F24 ts 迁移缺陷回归", check_ts_migration),
 ]
 
 

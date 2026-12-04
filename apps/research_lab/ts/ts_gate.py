@@ -2,10 +2,13 @@
 """时序多空栈 · OOS 守门（移植横截面四门思想到时序读数）。
 
 四门（读 ts_core_eval 主读数 + held-out 数值）：
-  G1 样本内统计：TS_pass_seg==3 且 TS_expectancy>0 且无强平
+  G1 样本内统计：TS_pass_seg==3 且 TS_expectancy>0 且无强平（**价格口径**，与 11-23 读数可比）
   G2 OOS 有样本：oos_h2 / y2026 两段都有足够 bar
-  G3 时序健康：MAE95 / 年费用 / 回撤改善倍数，样本内 + 两段 held-out 全过
+  G3 时序健康：MAE95 / 年费用 / 回撤改善倍数，样本内 + 两段 held-out 全过（**价格口径**）
   G4 OOS 净年化：oos_h2_net_ann>0 且 y2026_net_ann>0
+     🔴 2026-12-03 老板批「补资金费口径」：`{seg}_net_ann` 现为**含资金费**的净年化
+     （`bt_lev(..., fund=)` 的 `ann_net`）；价格口径另存 `{seg}_ann`，资金费腿存 `{seg}_fund_ann`。
+     同日之前的历史读数（如 ts-20261123-170110）**不含资金费**，按「价格口径」读。
 
 判定优先级（对齐 oos_gate）：
   !G1→淘汰；G1过!G2→观察；G1G2过!G4→淘汰；G1G2G4过!G3→观察；全过→候选。
@@ -31,7 +34,7 @@ import ts_core_eval as T
 # judge 读取的完整键集（主读数 + held-out）——缺一即 fail-closed
 MAIN_KEYS = ("TS_pass_seg", "TS_expectancy", "TS_blowups",
              "TS_mae_p95", "TS_fee_drag", "TS_dd_ratio")
-SEG_KEYS = ("bars", "net_ann", "mae_p95", "fee", "dd_ratio", "expc", "blew")
+SEG_KEYS = ("bars", "ann", "net_ann", "fund_ann", "mae_p95", "fee", "dd_ratio", "expc", "blew")
 REQUIRED_KEYS = tuple(MAIN_KEYS) + tuple(
     f"{seg}_{k}" for seg, _, _ in T.HOLDOUT_SEGMENTS for k in SEG_KEYS
 )
@@ -55,6 +58,7 @@ def heldout_metrics(f, panel: pd.DataFrame, cost: float = T.COST_MAKER) -> dict:
         for k in SEG_KEYS:
             out[f"{seg}_{k}"] = (0 if k in ("bars", "blew") else float("nan"))
     r = T.forward_ret(panel)
+    fund_w, _fund_note = T.funding_cost_rate(panel)
     hi_w = T.to_wide(panel, "$high")
     lo_w = T.to_wide(panel, "$low")
     cl_w = T.to_wide(panel, "$close")
@@ -72,11 +76,13 @@ def heldout_metrics(f, panel: pd.DataFrame, cost: float = T.COST_MAKER) -> dict:
         out[f"{seg}_bars"] = int(len(w0))
         if w0.abs().sum().sum() == 0 or len(w0) < 200:
             continue  # 无样本：保持 nan / 0
-        sh = T.bt_lev(w0, rr)
+        sh = T.bt_lev(w0, rr, fund=(fund_w.loc[w0.index] if fund_w is not None else None))
         tr = T.trip_stats(T.round_trips(w0, hi_w.loc[w0.index], lo_w.loc[w0.index],
                                        cl_w.loc[w0.index], rr, cost))
         base_m = _seg_baseline_dd(panel, a, b)
-        out[f"{seg}_net_ann"] = float(sh["ann"])
+        out[f"{seg}_ann"] = float(sh["ann"])
+        out[f"{seg}_net_ann"] = float(sh["ann_net"])
+        out[f"{seg}_fund_ann"] = float(sh["fund_ann"])
         out[f"{seg}_mae_p95"] = float(tr["mae_p95"])
         out[f"{seg}_fee"] = float(sh["turn"] * cost)
         out[f"{seg}_dd_ratio"] = (abs(base_m) / abs(sh["mdd"])) if sh["mdd"] < 0 else 99.0
@@ -137,7 +143,8 @@ def _perfect_met() -> dict:
     met = {"TS_pass_seg": 3, "TS_expectancy": 0.2, "TS_blowups": 0,
            "TS_mae_p95": 0.05, "TS_fee_drag": 0.05, "TS_dd_ratio": 2.0}
     for s in ("oos_h2", "y2026"):
-        met.update({f"{s}_bars": 3000, f"{s}_net_ann": 0.5, f"{s}_mae_p95": 0.05,
+        met.update({f"{s}_bars": 3000, f"{s}_ann": 0.6, f"{s}_net_ann": 0.5,
+                    f"{s}_fund_ann": -0.1, f"{s}_mae_p95": 0.05,
                     f"{s}_fee": 0.05, f"{s}_dd_ratio": 2.0, f"{s}_expc": 0.2,
                     f"{s}_blew": 0})
     return met

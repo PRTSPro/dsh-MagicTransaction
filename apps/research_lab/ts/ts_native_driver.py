@@ -22,9 +22,11 @@ PERM_N 全量 = 30（ts_core_eval 默认，置换检验强度与历史正本一�
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -53,13 +55,19 @@ def _find_repo_root() -> Path:
 
 
 ROOT = _find_repo_root()
+# 模型解析（免费优先 + 探活 + fail-closed）：`model_select.py` 在上级 research_lab/
+sys.path.insert(0, str(HERE.parent))
+import model_select  # noqa: E402
 # 🔴 归位 apps 后必须把 run 产物落到工作区（临时产物不许留系统本体）。
 # 代码在 apps\research_lab\ts\，运行产物在 工作区\研究工场_时序栈\；HERE 只用于找 oracle/模板。
 WORK = Path(os.environ.get("ADATA_TS_WORK", str(ROOT / "工作区" / "研究工场_时序栈")))
 RUNS = WORK / "runs"
 OPENCODE = os.environ.get("ADATA_OPENCODE_CMD",
                           r"C:\Users/<user>\AppData\Roaming\npm\opencode.cmd")
-MODEL = os.environ.get("ADATA_TS_MODEL", "opencode-go/hy4-flash-free")
+# 🔴 2026-12-04 缺省模型失效修复：不再写死 `hy4-flash-free`（已不在 OpenCode Go 套餐）。
+#   空串 = 启动时用 `model_select.resolve()` 逐候选探活挑一个**免费**模型；
+#   显式 `--model` / `ADATA_TS_MODEL` 优先且不探活；全不可用 ⇒ fail-closed（rc=2），不回落付费。
+MODEL = os.environ.get("ADATA_TS_MODEL", "")
 # 🔴 2026-11-24 驱动形态切换（对齐横截面）：serve（默认）= 常驻 serve 多轮复用；
 #   legacy = 旧每轮冷启（供可证伪对拍/回滚）。签名与返回结构两路径一致，判据零改。
 DRIVER = os.environ.get("ADATA_TS_DRIVER", "serve").strip().lower()
@@ -93,6 +101,104 @@ def _fill_tmpl(r: int, cols_str: str, n_cols: int, feedback: str) -> str:
     for k, v in repl.items():
         s = s.replace(k, v)
     return s
+
+
+# ---------------------------------------------------------------- 反馈环 / 重复检测（2026-12-04 修）
+# 背景（第一轮实测）：R1 与 R2 的 factor 文件 **sha256 完全相同** —— 原反馈只带 metrics、
+# 不带机制名与源码，每轮又是全新 agent，于是它把上一轮代码原样再交一次。修法三条：
+#   ① 反馈带上轮**机制名/假设 + 源码全文（截断到 6000 字符）+ sha**；
+#   ② 带上**已探索机制清单**（逐轮 mechanism + sha 前 16 位）；
+#   ③ 加**硬约束**「必须换经济机制」，并在 driver 侧做 sha 重复检测（重复 ⇒ 重试一次，仍重复则停）。
+SRC_EXCERPT_LIMIT = 6000
+
+
+def _sha256_file(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def _meta_of(p: Path, key: str) -> str:
+    """读模块级 `MECHANISM = "…"` / `HYPOTHESIS = "…"`；MECHANISM 缺失时回落 docstring 首行。"""
+    try:
+        src = p.read_text(encoding="utf-8", errors="replace")
+    except Exception:                                        # noqa: BLE001
+        return "(读不到源码)"
+    m = re.search(rf"^{key}\s*=\s*[\"'](.+?)[\"']", src, re.M)
+    if m:
+        return m.group(1).strip()[:160]
+    if key == "MECHANISM":
+        m = re.search(r'^\s*"""(.*?)"""', src, re.M | re.S)
+        if m:
+            return m.group(1).strip().splitlines()[0].strip()[:160]
+    return "(未声明)"
+
+
+def _source_excerpt(p: Path, limit: int = SRC_EXCERPT_LIMIT) -> tuple[str, int]:
+    src = p.read_text(encoding="utf-8", errors="replace")
+    if len(src) <= limit:
+        return src, len(src)
+    return src[:limit] + "\n# …（已截断）", len(src)
+
+
+def _is_duplicate(sha: str, seen: dict) -> int | None:
+    """sha 命中历史轮次则返回那一轮的轮号，否则 None。"""
+    return seen.get(sha)
+
+
+def _feedback_block(r: int, prev: dict | None, history: list,
+                    dup_of: int | None = None, dup_sha: str = "") -> str:
+    """第 r 轮反馈段：上轮机制/源码 + 已探索清单 + 硬约束「必须换机制」。"""
+    if prev is None:
+        head = "（首轮，无上轮反馈）"
+    else:
+        src, total = _source_excerpt(Path(prev["path"]))
+        head = "\n".join([
+            f"## 上轮（r{prev['round']}）机制与代码 —— **本轮必须换掉**",
+            f"- 机制名：{prev['mechanism']}",
+            f"- 假设：{prev['hypothesis']}",
+            f"- 源码 sha256：`{prev['sha']}`",
+            f"- dev 读数：{json.dumps(prev.get('metrics') or {}, ensure_ascii=False)}",
+            f"- 上轮源码（{len(src)}/{total} 字符）：",
+            "```python",
+            src,
+            "```",
+        ])
+    lines = ["## 已探索机制（禁止重复）"]
+    if history:
+        for h in history:
+            lines.append(f"- r{h['round']}: {h['mechanism']} · sha `{h['sha'][:16]}…`")
+    else:
+        lines.append("- （无：首轮）")
+    dup_line = ""
+    if dup_of is not None:
+        dup_line = (f"\n🔴 上一次提交与 r{dup_of} **字节相同**（sha `{dup_sha[:16]}…`），"
+                    f"已判 duplicate 并作废。本轮必须换一个**经济机制**，不要再交同一份代码。\n")
+    hard = "\n".join([
+        "## 🔴 本轮硬约束（违反即判 duplicate，不计产出）",
+        "1. **必须换经济机制**：不得提交与上面任一轮**相同或近似**的代码。",
+        "   「近似」= 只改常数 / 窗口长度 / 阈值 / 变量名 / 等价重排 —— 这些不算换机制。",
+        f"2. 提交前自检：`sha256(factor_r{r}.py)` 必须不等于上面列出的任一轮 sha。",
+        "3. 若上轮不过：先写清「这个机制为什么不行」，再说明本轮换成哪一类机制；不要在同一个机制上调参。",
+        "4. 文件顶部必须写两行元数据：`MECHANISM = \"<一句话机制名>\"` 与 "
+        "`HYPOTHESIS = \"<一句话假设>\"`（供下一轮去重）。",
+    ])
+    return head + "\n" + dup_line + "\n".join(lines) + "\n\n" + hard
+
+
+def _one_round_call(r: int, run: Path, prompt: str, model: str, timeout: int,
+                    ledger: Path, log: Path, factor_file: Path, label: str = "") -> tuple:
+    """跑一轮 agent + 记 llm_calls + 判本轮是否产出（主调用与重复重试共用）。"""
+    info = _call_agent(prompt, run, r, model, timeout=timeout)
+    usage = _summarize_events(info["out"])
+    _emit(log, f"R{r}{label} agent status={info['status']} rc={info['exit_code']} "
+               f"pid={info['pid']} elapsed={info['elapsed']:.1f}s "
+               f"usage={json.dumps(usage, ensure_ascii=False)}")
+    with ledger.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"round": r, "label": label.strip() or "main", "model": model,
+                             "elapsed_s": round(info["elapsed"], 1),
+                             "status": info["status"], "exit_code": info["exit_code"],
+                             "pid": info["pid"], **usage}, ensure_ascii=False) + "\n")
+    ok, reason = _round_outcome(info, factor_file)
+    return info, ok, reason
 
 
 def _memory_gate(ignore: bool) -> int:
@@ -375,7 +481,9 @@ def main(argv=None) -> int:
     ap.add_argument("--rounds", type=int, default=6)
     ap.add_argument("--panel", required=True, help="全窗口面板 parquet（dev+held-out）")
     ap.add_argument("--ignore-memory", action="store_true")
-    ap.add_argument("--model", default=MODEL)
+    ap.add_argument("--model", default=MODEL,
+                    help="OpenCode 模型；留空 = 启动时探活自动选**免费**模型"
+                         "（model_select.resolve；全不可用则 fail-closed，不回落付费）")
     ap.add_argument("--timeout", type=int, default=1200,
                     help="单轮 agent 超时秒数（超时只跳本轮，不毁整批）")
     ap.add_argument("--self-test", action="store_true", help="本地自检，不烧 OpenCode")
@@ -392,6 +500,13 @@ def main(argv=None) -> int:
     if rc != 0:
         return rc
     _warn_prod_window()
+
+    # 🔴 2026-12-04 缺省模型失效修复：启动时探活（fail-closed：无免费可用就退出，绝不回落付费）
+    try:
+        a.model = model_select.resolve(a.model or None, log=lambda m: print(m))
+    except model_select.ModelUnavailable as e:
+        print(f"✗ 无可用免费模型，拒绝启动（不回落付费模型）：\n{e}")
+        return 2
 
     full = T.load_panel(str(panel))
     dev = full.loc[(slice(None), slice(DEV_START, DEV_END)), :]
@@ -412,23 +527,40 @@ def main(argv=None) -> int:
     _emit(log, f"=== ts native driver start rounds={a.rounds} model={a.model} timeout={a.timeout}s ===")
     _emit(log, f"run={run} panel={panel} full={full.shape} dev={dev.shape} "
                f"dev_end={dev.index.get_level_values(1).max()} PERM_N={T.PERM_N}")
-    feedback = "（首轮，无上轮反馈）"
+    feedback = _feedback_block(1, None, [])
     ok_rounds = 0
+    stop_reason = ""                       # 非空 = 因重复而提前停（老板 §4 停下规则）
+    seen: dict = {}                        # sha256 -> 轮号
+    history: list = []                     # [{round, sha, mechanism, hypothesis, path, metrics}]
     for r in range(1, a.rounds + 1):
         _emit(log, f"--- ROUND {r} start ---")
         prompt = _fill_tmpl(r, cols_str, len(full.columns), feedback)
-        info = _call_agent(prompt, run, r, a.model, timeout=a.timeout)
-        usage = _summarize_events(info["out"])
-        _emit(log, f"R{r} agent status={info['status']} rc={info['exit_code']} "
-                   f"pid={info['pid']} elapsed={info['elapsed']:.1f}s "
-                   f"usage={json.dumps(usage, ensure_ascii=False)}")
-        with ledger.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"round": r, "model": a.model, "elapsed_s": round(info["elapsed"], 1),
-                                 "status": info["status"], "exit_code": info["exit_code"],
-                                 "pid": info["pid"], **usage}, ensure_ascii=False) + "\n")
-        # 🔴 缺陷修复：单轮超时/失败只标记、跳过，不毁整批（R1–R3 成果照常收口）
         factor_file = run / f"factor_r{r}.py"
-        ok, reason = _round_outcome(info, factor_file)
+        info, ok, reason = _one_round_call(r, run, prompt, a.model, a.timeout,
+                                           ledger, log, factor_file)
+
+        # 🔴 2026-12-04 重复检测：与本轮之前的任一 factor 字节相同 ⇒ 不算产出，重试一次
+        sha = _sha256_file(factor_file) if ok else ""
+        dup_of = _is_duplicate(sha, seen) if ok else None
+        if ok and dup_of is not None:
+            archive = run / f"dup_r{r}_{sha[:8]}.py"
+            shutil.copy2(factor_file, archive)
+            _emit(log, f"R{r} DUPLICATE（与 r{dup_of} 字节相同 sha={sha[:16]}）"
+                       f"⇒ 存档 {archive.name}，带「必须换机制」重试一次")
+            with status_f.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"round": r, "status": "duplicate", "ok": False,
+                                     "dup_of": dup_of, "sha256": sha,
+                                     "elapsed_s": round(info["elapsed"], 1)},
+                                    ensure_ascii=False) + "\n")
+            retry_feedback = _feedback_block(
+                r, history[-1] if history else None, history, dup_of=dup_of, dup_sha=sha)
+            info, ok, reason = _one_round_call(
+                r, run, _fill_tmpl(r, cols_str, len(full.columns), retry_feedback),
+                a.model, a.timeout, ledger, log, factor_file, label=" retry")
+            if ok:
+                sha = _sha256_file(factor_file)
+                dup_of = _is_duplicate(sha, seen)
+
         if not ok:
             with status_f.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"round": r, "status": info["status"], "ok": False,
@@ -437,24 +569,38 @@ def main(argv=None) -> int:
             _emit(log, f"R{r} SKIP（{info['status']}: {reason}）→ 继续下一轮，不毁整批")
             feedback = f"上轮(r{r})失败（{reason}），本轮先保证可执行、index 对齐。"
             continue
+
+        if dup_of is not None:
+            # 重试后仍与历史字节相同 ⇒ 按老板 §4 停下规则立即停，不烧后面的轮次
+            stop_reason = f"r{r} 与 r{dup_of} 字节相同（sha={sha[:16]}），重试后仍重复"
+            with status_f.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"round": r, "status": "duplicate_stop", "ok": False,
+                                     "dup_of": dup_of, "sha256": sha,
+                                     "elapsed_s": round(info["elapsed"], 1)},
+                                    ensure_ascii=False) + "\n")
+            _emit(log, f"R{r} DUPLICATE-STOP：{stop_reason} ⇒ 停止后续轮次")
+            break
+
         metrics = _oracle_verify(factor_file.name, run)
         _emit(log, f"R{r} oracle_dev={json.dumps(metrics, ensure_ascii=False)}")
+        mech = _meta_of(factor_file, "MECHANISM")
+        hyp = _meta_of(factor_file, "HYPOTHESIS")
         with status_f.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"round": r, "status": "completed", "ok": True,
-                                 "has_metrics": bool(metrics),
+                                 "has_metrics": bool(metrics), "sha256": sha,
+                                 "mechanism": mech,
                                  "elapsed_s": round(info["elapsed"], 1)}, ensure_ascii=False) + "\n")
         with rounds_f.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"round": r, "dev_metrics": metrics,
                                  "status": info["status"], "exit_code": info["exit_code"],
+                                 "sha256": sha, "mechanism": mech, "hypothesis": hyp,
                                  "elapsed_s": round(info["elapsed"], 1)}, ensure_ascii=False) + "\n")
-        if metrics:
-            feedback = (f"上轮(r{r}) dev 读数: {json.dumps(metrics, ensure_ascii=False)}。"
-                        f"本轮改进：若 TS_ann>0 且过段≥1，尝试提升 TS_score/DD改善、"
-                        f"降低 MAE95/换手；若不过，诊断原因换方向。别照抄上轮。")
-        else:
-            feedback = f"上轮(r{r})未产出合法读数（无 METRICS），本轮先保证可执行、index 对齐。"
+        seen[sha] = r
+        history.append({"round": r, "sha": sha, "mechanism": mech, "hypothesis": hyp,
+                        "path": str(factor_file), "metrics": metrics})
+        feedback = _feedback_block(r + 1, history[-1], history)
         ok_rounds += 1
-        _emit(log, f"--- ROUND {r} done ---")
+        _emit(log, f"--- ROUND {r} done ---（sha={sha[:16]} mechanism={mech}）")
 
     _emit(log, f"=== 各轮完成 {ok_rounds}/{a.rounds}；进入终验 ===")
 
@@ -479,12 +625,16 @@ def main(argv=None) -> int:
         print(f"\nrun={run}\n✗ verdicts.jsonl 缺失/空，禁止当成功交付")
         return 1
     _emit(log, "=== ts native driver done ===")
+    if stop_reason:
+        _emit(log, f"⚠ 因重复提前停止：{stop_reason}（后续轮次未跑）")
     print(f"\nrun={run}\n判档见 {verdicts}")
+    if stop_reason:
+        print(f"⚠ 因重复提前停止：{stop_reason}（rc=3；已跑轮次的终验读数仍有效）")
     if DRIVER == "serve":
         sys.path.insert(0, str(HERE.parent))
         from serve_bridge import close_server
         close_server()
-    return 0
+    return 3 if stop_reason else 0
 
 
 if __name__ == "__main__":

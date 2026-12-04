@@ -91,6 +91,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import re
 import sys
 import threading
@@ -111,6 +112,23 @@ WORK = ROOT / "工作区" / "研究工场"
 PANEL = WORK / "_panel_4h_liq20" / "daily_pv.parquet"
 PANEL_TOP92 = WORK / "_panel_4h_92" / "daily_pv.parquet"
 SEED = APP / "seeds" / "crypto_xs_4h_ls_v1.md"
+
+# 🔴 2026-12-04（W9/D4+D7）：ts 赛道的两个新缺省值 —— 都能被 CLI / 环境变量覆盖，**xs 不受影响**。
+#: · `TS_TASK_TIMEOUT`：**单因子**墙钟（秒；0=不设闸）。因子代码是模型写的，可能有病态实现：
+#:   W8 实测一个 `rolling.apply(python 函数)` = 81~85 µs/行 × 418 万行 ≈ 5.5 min，被 code()/run()
+#:   各跑一次 ⇒ 单轮拖到 2132 s（占整批 75%）。线程/信号杀不掉 pandas 里的 C 计算，
+#:   所以真跑时把因子放进**独立进程**，到点 kill（`ts/ts_task_runner.py`）。
+TS_TASK_TIMEOUT = float(os.environ.get("ADATA_TS_TASK_TIMEOUT", "600") or 600)
+#: · `CODE_MAX_TOKENS_TS`：ts 的 code() 初始输出预算。W8 实测 7 次 `finish_reason=length`
+#:   （16k 不够，最长一次 61k 字符，靠 `_call` 翻倍到 32k 才拿到正文）⇒ 初始提到 24k。
+CODE_MAX_TOKENS_TS = int(os.environ.get("ADATA_CODE_MAX_TOKENS_TS", "24000") or 24000)
+#: ts 的工作根（与 `ts/ts_native_driver.py` 同一个环境变量；缺省 `工作区/研究工场_时序栈`）
+TS_WORK = Path(os.environ.get("ADATA_TS_WORK", str(WORK.parent / "研究工场_时序栈")))
+#: ts 的缺省面板（与 `cli.TS_PANEL_DEFAULT` 同一份；rd_loop 直接调用时也不许回落到 4h 横截面面板）
+TS_PANEL = WORK.parent / "研究工场_多币赛道_20261119" / "_panel2" / "daily_pv.parquet"
+#: B（W11）：每轮把**完整 prompt** 落盘（`prompts/r{N}.txt`，失败轮也写）；`ADATA_RD_PROMPTS=0` 可关。
+LOG_PROMPTS = os.environ.get("ADATA_RD_PROMPTS", "1").strip().lower() not in (
+    "0", "false", "no", "off")
 
 # 🔴 频率自适应必须在 `import eval_core` **之前**（`eval_core.BARS_YEAR/H_MAIN/H_ALT` 在模块导入时
 # 求值；顺序反了会静默按日频 365 根/年算，4h 面板的年化与夏普全错 6 倍 —— 2026-11-26 冒烟第一次
@@ -145,6 +163,9 @@ import dedup  # noqa: E402
 import narrow_loop as NL  # noqa: E402
 import factor_metrics as FM  # noqa: E402
 import scorecard as SC  # noqa: E402
+# 🔴 2026-12-04：**评价器协议**（老板「同一套 IDH/RD-Agent 骨架跑两条赛道」）。
+# 缺省 `xs` ⇒ 下面的全部代码路径原样不动（协议只在 `--evaluator ts` 时接进分支）。
+import evaluator as EV  # noqa: E402
 
 #: 与旧栈 `QLIB_FACTOR_EVOLVING_N=2` 对齐：最近 N 轮在 trace 里给全文，更早只给一行摘要。
 EVOLVING_N = 2
@@ -298,6 +319,26 @@ class PanelMismatch(RuntimeError):
         tail = "" if c.get("sha256") else "（当前没加载面板 ⇒ 无法校验）"
         return (f"✗ --resume 的面板指纹不是同一个（state={sha_s}… rows={s.get('rows')}, "
                 f"当前={sha_c}… rows={c.get('rows')}）{tail}")
+
+
+class EvaluatorMismatch(RuntimeError):
+    """`--resume` 的 evaluator 与 `state.json` 不一致（D12，fail-closed ⇒ rc=3）。
+
+    为什么必须拦：横截面与时间序列是两条赛道（判据、面板切分、产物都不一样）。
+    拿 ts 的 run 用 xs 续跑，等于用错口径继续写账 —— 宁可拒跑。
+    正常用法下不会撞到：`--evaluator` 省略时 main() 会**按 state.json 自动恢复**。
+    """
+
+    def __init__(self, saved: str, cur: str) -> None:
+        self.saved = saved or ""
+        self.cur = cur or ""
+        super().__init__("evaluator mismatch")
+
+    def message(self) -> str:
+        return (f"✗ --resume 的赛道不一致：state.json 记的是 evaluator={self.saved!r}，"
+                f"本次运行是 {self.cur!r}。\n"
+                f"  续跑同一个 run 必须用同一条赛道：加 `--evaluator {self.saved}`，"
+                f"或者干脆省略 `--evaluator`（缺省会按 state.json 恢复）。")
 
 
 # --------------------------------------------------- 软失败 vs 硬失败（P3，2026-11-26）
@@ -457,6 +498,23 @@ def _num(x) -> str:
     return "n/a" if x is None else (f"{float(x):+.4f}" if isinstance(x, (int, float)) else str(x))
 
 
+#: W15（F2）：同轮因子的关键读数（工单指定的 9 项）。只对 **ts 口径**渲染 ——
+#: 判据是 `metrics` 里有没有 `TS_` 键，xs 的 metrics 没有，所以 xs 的 trace 逐字不变。
+TS_GROUP_KEYS = ("TS_net_ann", "TS_ann", "TS_fund_ann", "TS_pass_seg", "TS_expectancy",
+                 "TS_fee_drag", "TS_dd_ratio", "TS_mae_p95", "TS_blowups")
+
+
+def _fmt_ts(v) -> str:
+    """紧凑数值（`0.0`→`0`、`-0.545774`→`-0.545774`、`None`→`n/a`）。"""
+    if v is None:
+        return "n/a"
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, (int, float)):
+        return f"{float(v):g}"
+    return str(v)
+
+
 def _hyp_text(h: Hypothesis) -> str:
     return (f"{h.hypothesis}\n（机制 {h.mechanism}；父本 {h.parent}；改动 {h.mutation or '—'}；"
             f"推理 {h.reason or '—'}）")
@@ -472,8 +530,17 @@ def _exp_text(e: Experiment, *, with_code: bool = False, code_limit: int = 2500)
         rows.append("软失败（能跑但差，仍然评了）：" + "；".join(e.soft_issues)[:400])
     if e.group:
         rows.append("本轮全部因子（一轮出多个，只有最好的那条决定 SOTA）：")
-        rows += [f"  - {x.hypothesis.mechanism or x.tasks[0].name if x.tasks else '?'}"
-                 f"：排序指标 {_num(x.metric)} / ok={x.ok}" for x in e.group]
+        for x in e.group:
+            _name = x.hypothesis.mechanism or (x.tasks[0].name if x.tasks else "?")
+            rows.append(f"  - {_name}：排序指标 {_num(x.metric)} / ok={x.ok}")
+            # W15（F2）：ts 的「排序指标」恒 −1000，只给这一列等于没信息（下一轮看不到同轮
+            # 另外两个因子的实际读数）。这里逐因子补关键读数。
+            # 判据用**数据**（metrics 里有没有 `TS_` 键）而不是赛道名：xs 的 metrics 没有
+            # `TS_*` ⇒ xs 的 trace 渲染**逐字不变**（冻结契约）。
+            _m = x.metrics or {}
+            if any(str(k).startswith("TS_") for k in _m):
+                rows.append("    " + " · ".join(
+                    f"{k}={_fmt_ts(_m.get(k))}" for k in TS_GROUP_KEYS if k in _m))
     if e.composite:
         rows.append("与因子库合成：" + json.dumps(
             {k: (round(v, 6) if isinstance(v, float) else v) for k, v in e.composite.items()},
@@ -912,7 +979,9 @@ class RdLoop:
                  rank_score: bool = False, lineage: str = "sota",
                  rank_l1: bool = False, l1_start: str = L1_START, l1_end: str = L1_END,
                  panel_path: Path | str | None = None,
-                 template: str = SC.DEFAULT_TEMPLATE, legacy_gates: bool = False) -> None:
+                 template: str = SC.DEFAULT_TEMPLATE, legacy_gates: bool = False,
+                 evaluator: str = "xs",
+                 ts_task_timeout: float = TS_TASK_TIMEOUT) -> None:
         self.panel = panel
         #: ★P1 面板文件路径（指纹用**文件字节**；不给就只能哈希内存对象 —— 回归测试那条路）
         self.panel_path = Path(panel_path) if panel_path else None
@@ -977,7 +1046,16 @@ class RdLoop:
         self._soft_by_path: dict[str, list[str]] = {}
         # 并发写代码时保护 cost / 错误知识库（★5）
         self._lock = threading.Lock()
+        #: B（W11）：prompt 落盘开关与序号（默认开；`ADATA_RD_PROMPTS=0` 关）
+        self.log_prompts = LOG_PROMPTS
+        self._prompt_n = 0
         self.out.mkdir(parents=True, exist_ok=True)
+        # 🔴 2026-12-04 评价器（缺省 xs = 原路径逐位不变；ts = 时序口径走协议）
+        #: D4（W9）：ts 的单因子墙钟（秒；0=不设闸）。ts_evaluator 看到这个属性才会走子进程。
+        self.ts_task_timeout = float(ts_task_timeout or 0)
+        self.ev = EV.make_evaluator(evaluator)
+        self.evaluator = self.ev.kind
+        self.ev.prepare(self)
 
     @property
     def fields_text(self) -> str:
@@ -987,6 +1065,13 @@ class RdLoop:
         的 prompt 里，否则模型以为面板只有 16 列、那 5 个新维度永远没人用（点2 白接）。
         """
         return NL.FIELDS if self.legacy_gates else FIELDS_CARD
+
+    @property
+    def fields_text_for(self) -> str:
+        """按评价器取字段表（ts 走协议；xs 与 `fields_text` 逐字相同）。"""
+        if self.ev.kind != "xs":
+            return self.ev.fields_text(self)
+        return self.fields_text
 
 
     # -- LLM ---------------------------------------------------------
@@ -1004,7 +1089,13 @@ class RdLoop:
                 + float(self.cost["tokens_out"]) * float(price[1])) / 1e6
 
     def _ask(self, prompt: str, *, max_tokens: int) -> tuple[str, float]:
-        """一次 LLM 调用；429 / 超时 / 5xx 做两次指数退避（★5，原版 loop 自带重试）。"""
+        """一次 LLM 调用；429 / 超时 / 5xx 做两次指数退避（★5，原版 loop 自带重试）。
+
+        B（2026-12-04 W11）：调用前先把**完整 prompt** 落盘（`prompts/r{N}.txt`）——
+        失败轮也能留下证据（W10 之前 prompt 不落盘，只能靠"行为旁证"复核模板有没有生效）。
+        """
+        if self.log_prompts:
+            self._log_prompt(prompt, max_tokens)
         t0 = time.time()
         last: Exception | None = None
         txt = None
@@ -1032,6 +1123,27 @@ class RdLoop:
             self.cost["usd"] = self._usd_of()  # 表里没单价 ⇒ None（诚实留空，不编数）
         return text, dt
 
+    def _log_prompt(self, prompt: str, max_tokens: int) -> dict:
+        """把一次 LLM 的**完整 prompt** 追加进 `prompts/r{N}.txt`（B：可复现、失败轮也写）。
+
+        · 一轮一个文件（`r{loop_no}.txt`），同一轮里多次调用按出现顺序追加、带分隔头；
+        · 只写 prompt 正文 —— 里面**没有**任何 key/token（密钥在 `model_picker` 的环境里，不进 prompt）；
+        · `ADATA_RD_PROMPTS=0` 可关（默认开）。
+        """
+        d = Path(self.out) / "prompts"
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / f"r{max(1, int(self.loop_no))}.txt"
+        with self._lock:
+            self._prompt_n += 1
+            seq = self._prompt_n
+        head = (f"\n\n########## prompt #{seq} · round {self.loop_no} · "
+                f"{time.strftime('%F %T')} · max_tokens={int(max_tokens)} "
+                f"· chars={len(prompt)} ##########\n")
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write(head + prompt + "\n")
+        return {"file": f"prompts/r{max(1, int(self.loop_no))}.txt",
+                "bytes": int(p.stat().st_size)}
+
     # -- ① propose ---------------------------------------------------
     def propose(self) -> Hypothesis:
         rag = ("先试**最简单、最快能算**的因子（一两个 rolling/rank 就够），先把链路跑通。"
@@ -1042,14 +1154,18 @@ class RdLoop:
                  f"（可以回到简单因子，别再在同一个机制上微调）。"
                  if self.trace.stall >= STALL_ROUNDS else
                  "优先在 **SOTA 或上一轮** 上做**一处改动**（新开题也可以，但要说明为什么不沿着 SOTA 改）。")
-        parts = ([scenario_card(self.template, (self.l1_start, self.l1_end))
-                  if not self.legacy_gates else scenario(self.side, self.objective)])
+        if self.ev.kind != "xs":
+            # 时序：场景段 = TASK_TMPL_TS（含 MECHANISM/HYPOTHESIS/自验闭环/内存纪律）
+            parts = [self.ev.scenario_block(self)]
+        else:
+            parts = ([scenario_card(self.template, (self.l1_start, self.l1_end))
+                      if not self.legacy_gates else scenario(self.side, self.objective)])
         if self.side == "short":
             parts.append("# 🔴 本轮是「空头腿」候选（做法 B）\n"
                          "多头腿已固定、不归你选；你的分数**越大越该做空**（下游取最高分做空）。\n"
                          "不许把多头分数取负号；资金费单独排序已证伪，只能当辅助项。\n"
                          "目标是让「多空组合的同池超额」高于「空头腿用多头分数镜像」。\n")
-        parts += [f"# 面板字段\n{FIELDS_CARD if not self.legacy_gates else NL.FIELDS}\n",
+        parts += [f"# 面板字段\n{self.fields_text_for}\n",
                   f"# 历史实验（全量 trace）\n{self.trace.render_all(self.evolving_n)}\n",
                   f"# 上一轮（重点参考）\n{self.trace.render_last()}\n",
                   f"# SOTA（当前最优，重点参考；可以在这上面改）\n{self.trace.render_sota()}\n"]
@@ -1071,9 +1187,17 @@ class RdLoop:
                     f"（此时 `mutation` 写清交叉的是哪两处；`parent` 仍填 sota/last/new）。\n")
                 if ob_idx not in parents:
                     parents.append(ob_idx)
-        parts += [f"# 因子库（已超过历史 SOTA 的因子；新因子会与它们**等权合成**后再比）\n"
-                  f"{self.trace.library_text()}\n",
-                  f"# 本轮策略\n{stall}\n{rag}\n"]
+        # D2（W9）：xs 的「因子库**等权合成**后再比」是横截面口径（ts 的 run() 从不算 composite）
+        # ⇒ ts 分支只把它当「已探索机制清单」用，不许提示模型去优化一个不存在的合成口径。
+        # xs 分支的两段文本**逐字不变**（冻结口径）。
+        if self.ev.kind != "xs":
+            parts += [f"# 已探索机制（同一机制不要重复提；本赛道**不做因子合成**，"
+                      f"每个因子独立评价）\n{self.trace.library_text()}\n",
+                      f"# 本轮策略\n{stall}\n{rag}\n"]
+        else:
+            parts += [f"# 因子库（已超过历史 SOTA 的因子；新因子会与它们**等权合成**后再比）\n"
+                      f"{self.trace.library_text()}\n",
+                      f"# 本轮策略\n{stall}\n{rag}\n"]
         if self.seed_text:
             parts.append(f"# 方向参考（种子，不是必须照做）\n{self.seed_text[:2500]}\n")
         if self.direction:
@@ -1118,7 +1242,7 @@ class RdLoop:
         parts = [f"# 任务\n把下面这条**假设**拆成 {self.tasks_per_round} 个**互相独立**的因子实现"
                  f"（每个因子一个文件、各自算分；不是同一公式换参数）。\n",
                  f"# 假设\n{_hyp_text(hyp)}\n",
-                 f"# 面板字段\n{self.fields_text}\n",
+                 f"# 面板字段\n{self.fields_text_for}\n",
                  f"# 已经试过的机制（名字不要再撞）\n"
                  + ("、".join(sorted(seen)) if seen else "（还没有）") + "\n",
                  f"# 失败记录（跑不起来 / 被闸挡掉的；同名机制还能重试 {retry_left} 次）\n"
@@ -1156,7 +1280,8 @@ class RdLoop:
 
     # -- ③ code（CoSTEER 式自愈；**每个 task 各出一份代码**）-------------
     def code(self, hyp: Hypothesis, task: Task, idx: int) -> tuple[str, str, Path]:
-        contract = NL.CONTRACT_SHORT if self.side == "short" else NL.CONTRACT
+        contract = (self.ev.contract(self) if self.ev.kind != "xs"
+                    else (NL.CONTRACT_SHORT if self.side == "short" else NL.CONTRACT))
         parent_code = ""
         if hyp.parent in ("sota", "last"):
             src = self.trace.sota if hyp.parent == "sota" else (
@@ -1181,7 +1306,7 @@ class RdLoop:
                      f"# 因子规格\n名称 {task.name}\n机制 {task.mechanism}\n"
                      f"怎么算 {task.formulation or task.description}\n变量 {task.variables}\n",
                      f"# 所属假设（方向）\n{_hyp_text(hyp)}\n",
-                     f"# 面板字段\n{self.fields_text}\n"]
+                     f"# 面板字段\n{self.fields_text_for}\n"]
             if parent_code:
                 parts.append(parent_code)
             if self.trace.err_kb:                       # ★3：跨轮错误知识库
@@ -1194,7 +1319,10 @@ class RdLoop:
             if err_hist:
                 parts.append("# 上一次的错误（原样给你，改掉它）\n" + "\n".join(err_hist[-2:]) + "\n")
             parts.append(f"# 代码契约\n{contract}")
-            txt, _ = self._ask("\n".join(parts), max_tokens=16000)
+            # D7（W9）：ts 的代码输出更长（DataFrame+注释+防御式取列），16k 实测 7 次被截断；
+            # 提到 24k（仍保留 `NL._call` 内层的翻倍重试到 32k）。xs 保持 16000 逐位不变。
+            _mt = CODE_MAX_TOKENS_TS if self.ev.kind != "xs" else 16000
+            txt, _ = self._ask("\n".join(parts), max_tokens=_mt)
             try:
                 code = NL._code_of(txt)
             except ValueError as e:
@@ -1208,13 +1336,21 @@ class RdLoop:
                 self._variants[str(vpath)] = kept
                 self._soft_by_path[str(vpath)] = []
                 return code, "", vpath
-            _s, err = NL.probe_exec(vpath, self.panel)
+            if self.ev.kind != "xs":
+                _s, err = self.ev.probe(vpath, self.panel)
+            else:
+                _s, err = NL.probe_exec(vpath, self.panel)
             if _s is not None:
                 kept.append({"path": str(vpath), "issues": [], "metric": None})
                 self._variants[str(vpath)] = kept
                 self._soft_by_path[str(vpath)] = []
                 return code, "", vpath
             issues = _soft_issues(err)
+            if err.startswith("timeout："):
+                # D4（W9）：单因子墙钟到点（子进程被 kill）⇒ **不再重试**。
+                # 老逻辑会连试 3 次 ⇒ 3×600 s 全烧在同一个病态因子上，整批还是被拖死。
+                err_hist.append(f"第 {attempt} 次超时：{err}")
+                break
             if not issues:                              # 硬失败 ⇒ 继续自愈（老行为）
                 err_hist.append(f"第 {attempt} 次运行失败：{err[-1200:]}")
                 continue
@@ -1347,6 +1483,8 @@ class RdLoop:
             exp.metrics["L2模板"] = {"err": f"{type(e).__name__}: {e}"}
 
     def run(self, hyp: Hypothesis, task: Task, code: str, idx: int, path: Path) -> Experiment:
+        if self.ev.kind != "xs":
+            return self.ev.run(self, hyp, task, code, idx, path)
         # ★P3：软失败短板由 `code()` 按「因子文件路径」暂存（不改 run() 的签名，
         # 老调用方/T15 那种打桩 run 的回归都还在用 5 参数版本）
         soft = list(self._soft_by_path.pop(str(path), []) or [])
@@ -1465,6 +1603,8 @@ class RdLoop:
 
     # -- ⑤ feedback（5 字段 + 客观 decision；一轮多个因子时按"最好那条"判）----
     def feedback(self, hyp: Hypothesis, exps: list[Experiment]) -> Feedback:
+        if self.ev.kind != "xs":
+            return self.ev.feedback(self, hyp, exps)
         if not self.legacy_gates:
             return self._feedback_card(hyp, exps)
         sota_m = self.trace.sota_metric
@@ -1713,7 +1853,17 @@ class RdLoop:
         exps = self._code_and_run(hyp, tasks)
         fb = self.feedback(hyp, exps)
         ok_exps = [e for e in exps if e.ok and e.metric is not None]
-        best = max(ok_exps, key=lambda e: e.metric) if ok_exps else exps[0]
+        # W15（F2）：ts 的 `TS_score` 在 dev 段几乎恒 −1000 ⇒ 旧的 `max(key=metric)` 等价于
+        # 「取列表第一个」，同轮另外两个因子的读数等于白跑（W12 R1 的 +2.1132 就是这样被埋的）。
+        # ts 走自己的 `BEST_RULE`；**xs 的表达式逐字不变**（缺省路径冻结）。
+        if ok_exps and self.ev.kind != "xs" and hasattr(self.ev, "pick_best"):
+            best = self.ev.pick_best(ok_exps)
+        else:
+            best = max(ok_exps, key=lambda e: e.metric) if ok_exps else exps[0]
+        if self.ev.kind != "xs":
+            # F2 的另一半：把同轮**全部**因子挂在 best 上，`_exp_text` 才会把它们的读数
+            # 渲进下一轮的 trace。xs 不设 `group` ⇒ xs 的 prompt 保持逐字不变。
+            best.group = list(exps)
         self.trace.hist.append((hyp, best, fb))
         # SOTA / 因子库 / 停滞计数（只看本轮最好的那条；`--rank-l1` 下 = 过闸池里的赢家）
         if fb.decision and best.ok:
@@ -1721,6 +1871,16 @@ class RdLoop:
             self.trace.sota = winner
             self.trace.sota_metric = winner.metric
             self.trace.library.append(winner)
+            self.trace.stall = 0
+        elif (self.ev.kind != "xs" and hasattr(self.ev, "is_improvement")
+              and self.ev.is_improvement(best, [e for (_h, e, _f) in self.trace.hist[:-1]])):
+            # W17（stall 口径）：**还没有 SOTA 的阶段**，「本轮 best 严格优于历史最好」也算没停滞。
+            # 旧口径只在刷新 SOTA 时归零 —— ts 至今 0 个因子过 dev 门 ⇒ 没有 SOTA ⇒ stall
+            # 单调上升 ⇒ 第 4 轮起**永久**落「必须换新机制」，迭代最多连续 2 轮
+            # （W15 实测 R1~R3 = new/last/last，R4~R8 全换族）。
+            # 「更好」的判据 = `ts_evaluator.BEST_RULE` 排序键**严格变大**（见其常量说明）。
+            # ⚠️ 它**只改反馈档位**（迭代优先 vs 必须换族），不放宽四门、不改 ts_gate 计数；
+            # xs 不走这条分支（`kind != "xs"`）⇒ 缺省路径行为逐字不变（冻结）。
             self.trace.stall = 0
         else:
             self.trace.stall += 1
@@ -1741,7 +1901,7 @@ class RdLoop:
                                  "attribution": fb.attribution, "notes": fb.notes,
                                  "vs_sota": fb.vs_sota, "verdict": fb.verdict,
                                  "model_decision": fb.model_decision}})
-        if not self.legacy_gates:
+        if not self.legacy_gates and self.ev.kind == "xs":
             # 口径自述 + 本轮评分卡（SOTA / near-miss 一并入账，回看时能读出"当时跟谁比"）
             rec["scorecard"] = {"template": self.template,
                                 "legs_rule": SC.legs_rule_text(self.template),
@@ -1782,9 +1942,44 @@ class RdLoop:
         return exps
 
     def _append(self, rec: dict) -> None:
+        # B（W11）：prompt 文件账单独落 `prompts/index.jsonl`（**不碰 rounds.jsonl 的键集**，
+        # xs 的记账因此逐字不变）：{round, file, bytes, status}。
+        if self.log_prompts:
+            rn = max(1, int(self.loop_no))
+            pf = Path(self.out) / "prompts" / f"r{rn}.txt"
+            idx = Path(self.out) / "prompts" / "index.jsonl"
+            idx.parent.mkdir(parents=True, exist_ok=True)
+            with idx.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"round": rn, "file": f"prompts/r{rn}.txt",
+                                     "bytes": int(pf.stat().st_size) if pf.is_file() else 0,
+                                     "status": rec.get("status")},
+                                    ensure_ascii=False) + "\n")
         p = self.out / "rounds.jsonl"
         with p.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def _panel_fp(self) -> dict:
+        """面板指纹（`--resume` 的闸）。
+
+        D12（W9）：ts 的 `self.panel` 是 **dev 段**（全窗口在 `ev.full`），直接调
+        `panel_fingerprint` 会写出「rows=418 万（dev）+ sha/bytes=全窗口文件」的**混口径**指纹。
+        这里给 ts 补 `dev_rows` / `rows_full`，并把 `rows` 归到**全窗口**（读 parquet 元数据，
+        不读数据）；xs 分支原样返回（冻结口径）。
+        """
+        fp = panel_fingerprint(self.panel, self.panel_path)
+        if self.ev.kind == "xs":
+            return fp
+        fp["dev_rows"] = int(len(self.panel)) if self.panel is not None else None
+        p = Path(self.panel_path) if self.panel_path is not None else None
+        if p is not None and p.is_file():
+            try:
+                import pyarrow.parquet as pq
+                fp["rows_full"] = int(pq.ParquetFile(str(p)).metadata.num_rows)
+            except Exception:                                  # noqa: BLE001 - 读不到就留空，不编数
+                fp["rows_full"] = None
+            if fp.get("rows_full"):
+                fp["rows"] = int(fp["rows_full"])
+        return fp
 
     # -- ★2 断点续跑：每步把 Trace/SOTA/库/stall/失败账本/错误知识库写进 state.json ----
     def save_state(self) -> Path:
@@ -1812,6 +2007,9 @@ class RdLoop:
 
         keys = {id(e): i for i, (_h, e, _f) in enumerate(self.trace.hist)}
         state = {"version": 3, "loop_no": self.loop_no, "side": self.side,
+                 # D12（W9）：赛道必须入账 —— 否则 `--resume` 只能靠命令行重复指定，
+                 # 一旦漏传就会拿另一条赛道的口径接着跑（频率守门会拦 xs↔1h，但报错文案误导）。
+                 "evaluator": self.ev.kind,
                  # 🔴 2026-11-28 记账补齐：**这次到底怎么跑的**必须能从产物里读出来
                  # （老 state 只记 loop_no/cost，出了"用的哪个模型/哪个模板/哪个面板"查不到）
                  "argv": list(sys.argv[1:]),
@@ -1828,7 +2026,7 @@ class RdLoop:
                  "sota_card": self.sota_card, "near_card": self.near_card,
                  "tasks_per_round": self.tasks_per_round, "cost": self.cost,
                  # ★P1：面板指纹（`--resume` 时对不上就拒跑，rc=3 —— 见 `load_state`）
-                 "panel": panel_fingerprint(self.panel, self.panel_path),
+                 "panel": self._panel_fp(),
                  # ★P2：谱系口径自述（读 summary/state 就知道这次是不是多分支）
                  "lineage": self.lineage,
                  "stall": self.trace.stall, "seen": sorted(self.trace.seen),
@@ -1866,8 +2064,12 @@ class RdLoop:
         if not p.is_file():
             return False
         st = json.loads(p.read_text(encoding="utf-8"))
+        # D12（W9）：赛道也要对得上 —— 拿 ts 的 run 用 xs 续跑 = 用错口径接着写账。
+        saved_ev = str(st.get("evaluator") or "").strip().lower()
+        if saved_ev and saved_ev != self.ev.kind:
+            raise EvaluatorMismatch(saved_ev, self.ev.kind)
         saved = st.get("panel") or {}
-        cur = panel_fingerprint(self.panel, self.panel_path)
+        cur = self._panel_fp()
         if saved.get("sha256"):
             same = (saved.get("sha256") == cur.get("sha256")
                     and saved.get("rows") == cur.get("rows"))
@@ -1942,7 +2144,11 @@ class RdLoop:
             for exp in exps:
                 pp = Path(exp.path) if exp.path else None
                 if pp is not None and pp.is_file():
-                    s, _err = NL.probe_exec(pp, self.panel)
+                    # D12（W9）：ts 的因子返回 DataFrame / 口径是逐标的时序，走 `NL.probe_exec`
+                    # （要求 Series + 逐 bar ≥3 个不同值）会把**所有** ts 因子判成加载失败 ⇒
+                    # 续跑后 dedup/OOS 全退化。非 xs 一律走评价器自己的 probe（xs 原样不动）。
+                    s, _err = (self.ev.probe(pp, self.panel) if self.ev.kind != "xs"
+                               else NL.probe_exec(pp, self.panel))
                     if s is not None:
                         exp.scores = s
         idx = st.get("sota_idx")
@@ -1955,6 +2161,8 @@ class RdLoop:
 
     def oos(self) -> dict:
         """循环结束后只对 SOTA 跑一次 OOS（绝不进反馈）。"""
+        if self.ev.kind != "xs":
+            return self.ev.oos(self)
         sota = self.trace.sota
         if sota is None or sota.scores is None or self.panel is None:
             return {}
@@ -2007,9 +2215,11 @@ class RdLoop:
             ok7 = _gates_all(g)
             best = rec.get("best") or {}
             nf = len(rec.get("factors") or [])
+            # A（W11）：逐轮汇总行的口径标签 —— xs 保持「七闸」逐字不变；ts 说「dev判据」（G1/G3 预判）
+            _gate_lab = "七闸" if self.ev.kind == "xs" else "dev判据"
             print(f"[{i}/{n}] {rec.get('status')} 假设={rec.get('hyp', {}).get('mechanism')} "
                   f"因子数={nf} 最好={best.get('mechanism') or '—'} "
-                  f"指标={_num(rec.get('metric'))} 七闸={'全过' if ok7 else '未过'} "
+                  f"指标={_num(rec.get('metric'))} {_gate_lab}={'全过' if ok7 else '未过'} "
                   f"SOTA={rec.get('decision')} "
                   f"stall={rec.get('stall')} 用时={time.time() - t0:.0f}s", flush=True)
         sota = self.trace.sota
@@ -2043,7 +2253,29 @@ class RdLoop:
             # 否则过几天回看会把它当成老口径 run。缺省关 ⇒ summary 与老 run 逐字一致。
             summary["rank_l1"] = {"window": f"{self.l1_start}~{self.l1_end}",
                                   "l2_templates": sorted(L2_TEMPLATES)}
-        if not self.legacy_gates:
+        if self.ev.kind != "xs":
+            # A（W11）：ts 的 summary 必须自述 **ts 口径** —— 之前这里照抄横截面三闸
+            #（RankIC/ICIR/窗口 2023-01-01~2026-10-31），读账的人会以为 ts 走三闸。
+            import ts_core_eval as _TS
+            import ts_evaluator as _TE
+            summary["scorecard"] = {
+                "evaluator": "ts",
+                "window": f"{_TE.DEV_START}~{_TE.DEV_END}",       # dev 预判窗
+                "final": "全窗口 + held-out（终验 ev.oos()）",
+                "gates": {
+                    "G1": "样本内统计（pass_seg=3 / 期望>0 / 无强平）",
+                    "G2": "held-out 有足够样本（≥200 根）",
+                    "G3": f"MAE95≤{_TS.MAE_GATE:.0%} · 年费用≤{_TS.FEE_CAP:.0%} · "
+                          f"回撤改善≥{_TS.DD_IMPROVE_GATE:.1f}×",
+                    "G4": "held-out 净年化双正（含资金费）",
+                },
+                "task_timeout_s": float(self.ts_task_timeout),
+                "code_max_tokens": int(CODE_MAX_TOKENS_TS),
+                "model": self.sel.get("model"),
+                "argv": list(sys.argv[1:]),
+                "panel": str(self.panel_path) if self.panel_path else None,
+            }
+        elif not self.legacy_gates:
             # 🔴 2026-11-28 记账补齐：模板/持仓规则/三闸阈值/评分权重/参照物全写进 summary
             # （否则过一周读这轮产物，只能看到"分数 0.4"，读不出怎么算的、跟谁比的）
             summary["scorecard"] = {
@@ -2071,15 +2303,42 @@ class RdLoop:
 
 
 # ------------------------------------------------------------------ CLI
+def _resolve_evaluator(explicit: str | None, resume: str) -> str:
+    """`--evaluator` 缺省解析（D12）：**显式 > `--resume` 的 state.json > xs**。
+
+    为什么要有：ts 的 run 续跑时若漏传 `--evaluator ts`，会拿横截面口径接着跑
+    （频率守门会挡下 1h 面板，但报错文案是「频率口径不一致」，容易误判）。
+    """
+    k = (explicit or "").strip().lower()
+    if k in ("xs", "ts"):
+        return k
+    rp = Path(resume) if resume else None
+    if rp is not None:
+        sp = rp / "state.json" if rp.is_dir() else rp
+        try:
+            st = json.loads(sp.read_text(encoding="utf-8"))
+            k2 = str(st.get("evaluator") or "").strip().lower()
+            if k2 in ("xs", "ts"):
+                print(f"⊙ --evaluator 留空 ⇒ 按 {sp} 恢复为 {k2}（D12）", flush=True)
+                return k2
+        except Exception:                                      # noqa: BLE001 - 读不到就按缺省
+            pass
+    return "xs"
+
+
 def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(
         prog="rd_loop", description="RD-Agent 骨架：全量 trace + SOTA 演进 + 因子库组合 + 5 字段判词")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--model", default="", help="留空=自动选（免费优先）")
-    ap.add_argument("--panel", default=str(PANEL))
-    ap.add_argument("--seed", default=str(SEED),
-                    help="种子文件（只做方向参考）；传空串 = 不用种子（2026-11-28 老板令）")
+    ap.add_argument("--panel", default="",
+                    help=f"全窗口面板 parquet；留空=按赛道取缺省"
+                         f"（xs={PANEL.name} / ts={TS_PANEL.name}）")
+    ap.add_argument("--seed", default=None,
+                    help="种子文件（只做方向参考）；传空串 = 不用种子（2026-11-28 老板令）。"
+                         "留空=按赛道取缺省：xs 用内置 4h 横截面种子；"
+                         "**ts 不用种子**（内置种子是横截面口径，与 ts 的「禁横截面」硬约束冲突）")
     ap.add_argument("--direction", default="",
                     help="初始探索方向（自由文本，只进提假设的 prompt；与 --seed 独立，可单独用）")
     ap.add_argument("--out-dir", default="")
@@ -2109,24 +2368,42 @@ def main(argv: list[str] | None = None) -> int:
                     help="★P2 谱系口径：sota=老行为（只参考 SOTA）；multi=额外喂「另一条成功分支」")
     ap.add_argument("--template", default=SC.DEFAULT_TEMPLATE, choices=SC.TEMPLATES,
                     help=f"🔴 2026-11-28 老板点3：模板（缺省 {SC.DEFAULT_TEMPLATE}="
-                         "多空组合；long=纯做多 / short=纯做空）。持仓 = 可交易标的×10%/侧")
+                         "多空组合；long=纯做多 / short=纯做空）。持仓 = 可交易标的×10%%/侧")
+    ap.add_argument("--evaluator", default="", choices=("xs", "ts"),
+                    help="评价器：xs=横截面（缺省，行为逐位不变）/ ts=时序"
+                         "（ts_core_eval + 四门；面板自动切 dev 2023-01-01~2025-06-30）。"
+                         "留空 + `--resume` 时按 state.json 的 evaluator 自动恢复（D12）")
+    ap.add_argument("--ts-task-timeout", type=float, default=TS_TASK_TIMEOUT,
+                    help=f"仅 ts：**单因子**墙钟秒 — 因子在独立进程里跑、到点 kill（0=不设闸）。"
+                         f"缺省 {TS_TASK_TIMEOUT:g}s（env ADATA_TS_TASK_TIMEOUT）")
     ap.add_argument("--legacy-gates", action="store_true",
                     help="退回旧口径：九条反向闸 + 单指标排序（与 2026-11-27 及更早的 run 逐位可比）")
     ap.add_argument("--dry-run", action="store_true", help="只跑假设+代码，不评价")
     a = ap.parse_args(argv)
-
-    panel_path = Path(a.panel)
+    # 🔴 2026-12-04 双赛道：`--evaluator ts` 用 ts 的面板加载器（列契约不同），且**不跑**横截面频率守门。
+    #    D12：`--evaluator` 留空时按 `--resume` 的 state.json 恢复（否则缺省 xs）。
+    ev_kind = _resolve_evaluator(a.evaluator, a.resume)
+    # D12/缺省收口：面板缺省随赛道走 —— ts 绝不回落到 4h 横截面面板（列契约不同，会静默算错）
+    panel_path = Path(a.panel) if a.panel else (TS_PANEL if ev_kind != "xs" else PANEL)
     if not panel_path.is_file() and not a.dry_run:
         print(f"✗ 面板不存在：{panel_path}")
         return 2
-    if panel_path.is_file():
-        info = freq_adapt.infer(panel_path)
-        want = {"bars_year": info["bars_year"], "h": info["h"], "h5": info["h5"]}
-        got = {"bars_year": eval_core.BARS_YEAR, "h": eval_core.H_MAIN, "h5": eval_core.H_ALT}
-        if want != got:
-            print(f"✗ 频率口径不一致：面板 {want} vs eval_core {got} ⇒ 拒绝运行")
-            return 2
-    panel = None if a.dry_run else eval_core.load_panel(panel_path)
+    if ev_kind in ("xs", "cross", "cross_section"):
+        if panel_path.is_file():
+            info = freq_adapt.infer(panel_path)
+            want = {"bars_year": info["bars_year"], "h": info["h"], "h5": info["h5"]}
+            got = {"bars_year": eval_core.BARS_YEAR, "h": eval_core.H_MAIN, "h5": eval_core.H_ALT}
+            if want != got:
+                print(f"✗ 频率口径不一致：面板 {want} vs eval_core {got} ⇒ 拒绝运行")
+                return 2
+        panel = None if a.dry_run else eval_core.load_panel(panel_path)
+    else:
+        if a.dry_run:
+            panel = None
+        else:
+            sys.path.insert(0, str(Path(__file__).resolve().parent / "ts"))
+            import ts_core_eval as _T
+            panel = _T.load_panel(str(panel_path))
     long_s = None
     side = "long"
     if a.long_factor:
@@ -2140,21 +2417,43 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"✗ 固定多头因子跑不起来：\n{lerr}")
                 return 2
         side = "short"
-    out = Path(a.out_dir) if a.out_dir else WORK / "runs" / f"rd-{time.strftime('%Y%m%d-%H%M%S')}"
+    _stamp = time.strftime("%Y%m%d-%H%M%S")
+    if a.out_dir:
+        out = Path(a.out_dir)
+    elif ev_kind != "xs":
+        # 缺省收口：ts 的 run 落 ts 工作区（不再混进横截面 `工作区\研究工场\runs\`）
+        out = TS_WORK / "runs" / f"rd-ts-{_stamp}"
+    else:
+        out = WORK / "runs" / f"rd-{_stamp}"
     sel = ({"model": a.model, "credit": None, "reason": "手动指定", "chain": [a.model], "quota": None}
            if a.model else model_picker.choose(need_tools=False))
     # 2026-11-28：`--seed ""` 是合法入参（老板要「不用种子、只给方向」）⇒ 空串必须跳过读文件，
     # 否则 `Path("")` 解析成当前目录、`exists()` 为真、`read_text` 抛 IsADirectoryError。
+    # D12/缺省收口：`--seed` 留空时按赛道取缺省 —— xs 用内置 4h 横截面种子；**ts 不用种子**
+    # （内置种子开头就要求「给全市场每个币打分」，与 ts 的「禁横截面」硬约束冲突）。
+    if a.seed is None:
+        a.seed = str(SEED) if ev_kind == "xs" else ""
     seed_text = (Path(a.seed).read_text(encoding="utf-8")
                  if (a.seed and Path(a.seed).exists()) else "")
     if a.long_factor and not a.legacy_gates:
         print("✗ --long-factor（做法 B）与评分卡模板互斥：要跑做法 B 请加 --legacy-gates")
         return 2
+    _ev_tail = "" if ev_kind == "xs" else f" evaluator={ev_kind}"
     print(f"=== RD 骨架 rounds={a.rounds} 每轮因子={a.tasks_per_round} side={side} "
           f"模板={a.template if not a.legacy_gates else 'legacy'} "
-          f"lineage={a.lineage} model={sel['model']} panel={panel_path.name} out={out} ===",
+          f"lineage={a.lineage} model={sel['model']} panel={panel_path.name} out={out}"
+          f"{_ev_tail} ===",
           flush=True)
-    if not a.legacy_gates:
+    if ev_kind != "xs":
+        # D3（W9）：ts 走的是**四门 + dev 窗**，不许再打印横截面三闸（W8 日志里就印错了口径）
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "ts"))
+        import ts_core_eval as _TS
+        import ts_evaluator as _TE
+        print(f"    时序四门：MAE95≤{_TS.MAE_GATE:.0%} · 年费用≤{_TS.FEE_CAP:.0%} · "
+              f"回撤改善≥{_TS.DD_IMPROVE_GATE:.1f}× · held-out 净年化双正；"
+              f"dev 窗 {_TE.DEV_START}~{_TE.DEV_END}（终验用全窗口 + held-out）· "
+              f"单因子墙钟 {a.ts_task_timeout:g}s", flush=True)
+    elif not a.legacy_gates:
         print(f"    持仓规则：{SC.legs_rule_text(a.template)}；窗口 {a.l1_start}~{a.l1_end}；"
               f"三闸 RankIC>{SC.GATE_RANK_IC} / ICIR(逐bar)>{SC.GATE_ICIR} / 年化>{SC.GATE_ANN}"
               f"（口径 {SC.GATE_ANN_BASIS}）· 参考线 夏普>{SC.GATE_SHARPE} / 半衰期>{SC.GATE_HL} 根", flush=True)
@@ -2168,7 +2467,8 @@ def main(argv: list[str] | None = None) -> int:
                   evolving_n=a.evolving_n, dry_run=a.dry_run,
                   rank_l1=a.rank_l1, l1_start=a.l1_start, l1_end=a.l1_end,
                   tasks_per_round=a.tasks_per_round, concurrency=a.concurrency,
-                  template=a.template, legacy_gates=a.legacy_gates)
+                  template=a.template, legacy_gates=a.legacy_gates, evaluator=ev_kind,
+                  ts_task_timeout=a.ts_task_timeout)
     if a.resume:
         rp = Path(a.resume)
         if rp.is_dir():
@@ -2177,6 +2477,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             restored = loop.load_state(rp)
         except PanelMismatch as e:                 # ★P1：面板换了就拒跑（rc=3，不许静默继续）
+            print(e.message())
+            return 3
+        except EvaluatorMismatch as e:             # D12：赛道不一致也拒跑（rc=3）
             print(e.message())
             return 3
         if not restored:

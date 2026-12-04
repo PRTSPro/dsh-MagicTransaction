@@ -3,7 +3,8 @@
 
 > ⚠️ **非默认入口·遗留通道**（2026-11-27 老板令）：P0 默认入口 = `rd_loop.py`（RD-Agent 骨架）。
 > 本文件只在 `cli.py native-run --engine serve|legacy` 时被显式调用，用于保留 OpenCode 通道；
-> 它的 LLM 走 OpenCode 命名空间（`native_driver.py:39` 缺省 `opencode-go/hy4-flash-free`），
+> 它的 LLM 走 OpenCode 命名空间（缺省**空**= 启动时 `model_select.resolve()` 探活挑一个免费模型；
+> 2026-12-04 之前写死的 `opencode-go/hy4-flash-free` 已不在 OpenCode Go 套餐），
 > 与 rd 主链的本地 API（`model_picker.BASE`）**不是同一条**。
 
 四层架构：
@@ -34,6 +35,8 @@ from datetime import datetime
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import model_select  # noqa: E402  （同目录；免费优先 + 探活 + fail-closed）
 
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / "apps" / "research_lab"
@@ -41,7 +44,9 @@ WORK = Path(os.environ.get("ADATA_RESEARCH_WORK", str(ROOT / "工作区" / "研�
 RUNS = WORK / "runs"
 OPENCODE = os.environ.get("ADATA_OPENCODE_CMD",
                           r"C:\Users/<user>\AppData\Roaming\npm\opencode.cmd")
-MODEL = os.environ.get("ADATA_RESEARCH_MODEL", "opencode-go/hy4-flash-free")
+# 🔴 2026-12-04 缺省模型失效修复：不再写死 `hy4-flash-free`（已不在 OpenCode Go 套餐）。
+#   空串 = main() 里用 `model_select.resolve()` 探活挑一个**免费**模型；全不可用 ⇒ fail-closed。
+MODEL = os.environ.get("ADATA_RESEARCH_MODEL", "")
 # 🔴 2026-11-24 驱动形态切换（老板令：常驻 serve 多轮复用，去每轮冷启）：
 #   ADATA_RESEARCH_DRIVER=serve（默认）→ 常驻一个 opencode serve，每轮新建 session；
 #   =legacy → 旧 `opencode run` 每轮冷启子进程（完整保留，供可证伪对拍/回滚）。
@@ -322,11 +327,14 @@ def _round_gate(r: int, log: Path) -> bool:
 
 
 def main(argv=None) -> int:
+    global MODEL                     # 缺省模型在下面探活解析后回写（_call_agent 读模块级 MODEL）
     ap = argparse.ArgumentParser(description="研究工场 · 原生多轮 driver")
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--panel", required=True, help="全窗口面板 parquet（dev+OOS）")
     ap.add_argument("--ignore-memory", action="store_true")
-    ap.add_argument("--model", default=MODEL)
+    ap.add_argument("--model", default=MODEL,
+                    help="OpenCode 模型；留空 = 启动时探活自动选**免费**模型"
+                         "（model_select.resolve；全不可用则 fail-closed，不回落付费）")
     ap.add_argument("--seed-file", default="",
                     help="种子文件（已探索机制排除清单 + 建议方向），首轮即注入；"
                          "缺省 = 完全盲评（旧行为）。文件会复制进 run 目录留痕")
@@ -342,6 +350,14 @@ def main(argv=None) -> int:
     if not panel.exists():
         print(f"缺全窗口面板：{panel}")
         return 2
+
+    # 🔴 2026-12-04 缺省模型失效修复：启动探活（fail-closed，绝不回落付费模型）
+    try:
+        a.model = model_select.resolve(a.model or None, log=lambda m: print(m))
+    except model_select.ModelUnavailable as e:
+        print(f"✗ 无可用免费模型，拒绝启动（不回落付费模型）：\n{e}")
+        return 2
+    MODEL = a.model
     seed_text = ""
     seed_path = Path(a.seed_file) if a.seed_file else None
     if seed_path is not None:
