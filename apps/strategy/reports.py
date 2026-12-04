@@ -1072,12 +1072,23 @@ def write_run_artifacts(
         "run_id": run_dir.name,
         "report_dir": str(run_dir),
     }
+    # 🔴 **权益穿零标记：三域共有**（DEF-20261110-85，2026-11-30）。
+    # 病灶：`bankrupt` 只有加密域写（见下），而 A 股/ETF 与加密**共用同一套** `perf::metrics`
+    # ⇒ 穿零后同样产出 `annualized` 天文数 / `max_drawdown > 100%` 的垃圾读数，
+    # 报告里却没有任何提示（与 CE-CR-02 修前的加密域同型）。
+    # 口径：`equity_negative` 取**引擎 perf 块**的字段（`perf.equity_negative`，唯一装配点
+    # `perf_json()` 产出，三域逐字同名）；缺键（旧引擎产物）⇒ None，**不臆造 False** ——
+    # "没穿零"与"这个 run 的引擎还没这个字段"必须可区分。
+    _pn = (perf or {}).get("equity_negative")
+    run_meta["equity_negative"] = (None if _pn is None else bool(_pn))
     if _is_crypto:
         # 🔴 `crypto.bankrupt`（权益**曾穿零**）**写进 run.json**（2026-10-03 review
         # CE-CR-02）：该字段此前**零消费方**（全仓 grep 只有生产者 + 测试名 + 文档）⇒
         # 实测出现过 `annualized −521.08` / `max_drawdown 142.76%` / `sharpe 0.0` 这种
         # **穿零垃圾数**照打进报告与人读视图，读的人拿不到任何提示。A 股 run 无此键
         # （schema 逐字不变）。显式记 `false` 而不是缺键 —— "没穿零"与"没这个字段"必须可区分。
+        # ⚠️ 2026-11-30（DEF-20261110-85）：**保留**这个键（历史 run 的消费方仍读它），
+        #    新口径看 `equity_negative`（三域同名，来源 = `perf.equity_negative`）。
         run_meta["bankrupt"] = bool((result.get("crypto") or {}).get("bankrupt"))
     # ---- 成本口径进 run.json（DEF-20261110-99，2026-11-11）----
     # 病灶：`run.json` 是**复现五件套的元数据载体**，却只记引擎/行情/策略哈希与参数，

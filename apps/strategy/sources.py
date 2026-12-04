@@ -378,7 +378,10 @@ CRYPTO_OPT_COLS = ("funding_last", "funding_n", "age_bars", "qv_pct",
                     #   （大户账户多空比；asof `ts < cut`，**只向后看**）；
                     # - `qv20` = 20 根滚动均成交额（**绝对值**，USD 计价），用于复刻
                     #   研究层「`qv_20d > 20e6` 才进池」的绝对闸（`qv_pct` 只是名次）。
-                    "top_lsr_last", "qv20")
+                    "top_lsr_last", "qv20",
+                    # 2026-11-29: LSR self-contained cols (DEF-20261128-04).
+                    # lsr_last = latest metrics_5m.count_long_short_ratio; oi_last = latest sum_open_interest.
+                    "lsr_last", "oi_last")
 #: 各周期一个 bar 的跨度（分钟）—— `cut = ts + 跨度`（派生资金费列）、
 #: `CONFIG.freq` 名、以及"哪个周期被放行"的**唯一正本**。
 #: 🔴 键集必须与 `CRYPTO_FREQS` 逐键相等（判据同下）；值与源侧 `_cryptosrc.INTERVAL_MS`
@@ -459,7 +462,7 @@ CRYPTO_WARMUP_MAX_BARS = 25000
 
 
 def crypto_exclude_symbols(explicit: Any = None, *, config: Any = None,
-                           params: Any = None) -> dict:
+                           params: Any = None, lake_ok=None) -> dict:
     r"""解析「加密标的排除」声明 → `{"symbols": [...], "source": explicit|config|params|none}`。
 
     DEF-20261022-22 交付。**为什么要这个机制**：`crypto:ALL` 全池里天然混着"上市即缺
@@ -477,10 +480,36 @@ def crypto_exclude_symbols(explicit: Any = None, *, config: Any = None,
     from .universe import crypto_symbol_list
     for src, spec in (("explicit", explicit), ("config", config), ("params", params)):
         if spec:  # None / 空 list / 空串 = 没声明
-            syms = crypto_symbol_list(spec, what="exclude_symbols")
+            syms = crypto_symbol_list(spec, what="exclude_symbols", lake_ok=lake_ok)
             if syms:
                 return {"symbols": syms, "source": src}
     return {"symbols": [], "source": "none"}
+
+
+def crypto_symbol_exists(sym: str) -> bool:
+    """sym 是否真的在 crypto lake 里（symbol_meta 或 kline 任一有它）。
+
+    DEF-20261117-05 第③①条的白名单实现：非 ASCII 标的只有**查得到**才允许进 xclude_symbols。
+    🔴 **fail-closed**：查询本身失败（库没挂上/表读不到）⇒ **抛**，调用方一律按"非法"拒跑 ——
+    "查不到就放过"会让拼错项静默通过，那正是排除表原本要防的事。
+    """
+    import duckdb as _dd
+    from . import dblink
+
+    con = _dd.connect()
+    try:
+        dblink.attach_crypto(con)
+        r = con.execute(
+            "SELECT 1 FROM crypto.symbol_meta WHERE symbol = ? LIMIT 1", [str(sym)]
+        ).fetchone()
+        if r:
+            return True
+        r = con.execute(
+            "SELECT 1 FROM crypto.kline WHERE symbol = ? LIMIT 1", [str(sym)]
+        ).fetchone()
+        return bool(r)
+    finally:
+        con.close()
 
 
 def apply_symbol_exclusions(syms: list, excl: list) -> dict:
@@ -624,9 +653,11 @@ def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: s
     need_ntr = "n_trades" in cols
     need_tbr = "taker_buy_ratio" in cols
     need_tl = "top_lsr_last" in cols
+    need_lsr = "lsr_last" in cols
+    need_oi = "oi_last" in cols
     #: `cut` = 信息上界（bar 时刻 + 一个 bar 跨度）：资金费派生列与「最近一笔大户多空比」
     #: 都靠它做 asof 上界 ⇒ 任一方需要就得在 `k` 里造出来。
-    need_cut = need_fund or need_tl
+    need_cut = need_fund or need_tl or need_lsr or need_oi
     # qv 预热：窗口要 20 根，故扫描区间在 t0 之前多要 19 根（按月 min 数换算，别按"天"）
     warm_min = (CRYPTO_QV_WINDOW - 1) * span
 
@@ -711,6 +742,29 @@ def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: s
             AND ts < TIMESTAMP {_q(t1)} + INTERVAL '{span} minutes'
         )""")
 
+    if need_lsr:
+        # 全市场账户数多空比（5m 采样）——**按 bar 窗口取桶内最后一笔**（arg_max），
+        # 不是"最近一笔已知值"：这两个序列是 5m 密集采样，桶内没有采样 = 数据缺口，
+        # 沿用旧值会把缺口填平、研究层（相同口径的离线表）复现不出来。
+        ctes.append(f"""lsr_c AS (
+          SELECT symbol,
+                 CAST(time_bucket(INTERVAL '{span} minutes', ts) AS TIMESTAMP) AS bar_ts,
+                 arg_max(count_long_short_ratio, ts) AS v
+          FROM {lsr_src}
+          WHERE symbol IN ({sym_lit}) AND count_long_short_ratio IS NOT NULL
+          GROUP BY 1, 2
+        )""")
+    if need_oi:
+        # 合约总持仓量（同口径，桶内最后一笔）
+        ctes.append(f"""oi_c AS (
+          SELECT symbol,
+                 CAST(time_bucket(INTERVAL '{span} minutes', ts) AS TIMESTAMP) AS bar_ts,
+                 arg_max(sum_open_interest, ts) AS v
+          FROM {lsr_src}
+          WHERE symbol IN ({sym_lit}) AND sum_open_interest IS NOT NULL
+          GROUP BY 1, 2
+        )""")
+
     if need_age:
         # ⑦ ab：输出区间**之前**的 bar 数（age_bars = 它 + 区间内序号）。
         #
@@ -779,6 +833,12 @@ def _crypto_cols_sql(*, freq: str, sym_lit: str, t0: str, t1: str, tail_guard: s
     if need_tl:
         sel.append("lt.v AS top_lsr_last")
         joins.append("ASOF LEFT JOIN lsr lt ON o2.symbol = lt.symbol AND o2.cut > lt.ts")
+    if need_lsr:
+        sel.append("lc.v AS lsr_last")
+        joins.append("LEFT JOIN lsr_c lc ON lc.symbol = o2.symbol AND lc.bar_ts = o2.ts")
+    if need_oi:
+        sel.append("oc.v AS oi_last")
+        joins.append("LEFT JOIN oi_c oc ON oc.symbol = o2.symbol AND oc.bar_ts = o2.ts")
     if need_qv20:
         # 绝对口径的流动性（20 根均成交额）；`qv_pct` 是同一 `qv20` 的名次版本
         sel.append("o2.qv20 AS qv20")
@@ -851,6 +911,7 @@ def materialize_funding_crypto(out_dir: Path, codes: list, *,
     dest.mkdir(parents=True, exist_ok=True)
     out = str(dest / "funding.parquet")
     sym_lit = ",".join(_q(str(c).strip().upper()) for c in codes)
+    _charset_skipped: list = []
     con = duckdb.connect(":memory:")
     con.execute("SET threads=4; SET memory_limit='4GB'")
     con.execute(f"SET temp_directory='{dest / 'tmp'}'")
@@ -1075,7 +1136,7 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     meta 记 `excluded_symbols` / `exclude_unmatched`（>0 才写，故不开关时既有 run 逐字节不变）。
     """
     from . import dblink
-    from .universe import crypto_symbols_of
+    from .universe import crypto_symbols_of, is_crypto_symbol
 
     # 标的来源优先级：调用侧 codes > CONFIG.crypto_symbols > CONFIG.universe 里的 crypto: 项
     spec_codes = codes or strat.config.get("crypto_symbols") or crypto_symbols_of(
@@ -1139,13 +1200,9 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     from .loader import sql_window_need_bars, strategy_source_text
     _sql_need = sql_window_need_bars(strategy_source_text(strat))
 
-    # ---- 标的排除（DEF-20261022-22）：在这里**解析一次**，等 `crypto:ALL` 展开后再过滤 ----
-    # 为什么不能就地过滤：全池模式下 `syms` 是在下面 SQL 段里按库内行情现解析的
-    # （`if all_mode:` 那个块），此刻还是字面量 `["ALL"]`。
-    _excl_decl = crypto_exclude_symbols(
-        excl,
-        config=_cfg.get("exclude_symbols"),
-        params=_prm.get("exclude_symbols"))
+    # ---- 标的排除（DEF-20261022-22）：**解析推迟到挂库之后**（DEF-20261117-05）----
+    # 推迟理由：第③①条允许非 ASCII 真实标的进排除表，但必须用 **lake 白名单**兜底
+    # （查不到就拒 = fail-closed）⇒ 解析时手上要有连接。过滤仍在 crypto:ALL 展开之后。
 
     # 🔴 **默认排除"未走完的当日"**（2026-10-02 交付评估 D2）：库里的当日 bar 是
     # 日更时刻的**残缺快照**（实测 1h 只 8/24 根、1m 396/1440、1d 中位仅 23.3% 日量），
@@ -1171,6 +1228,11 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
     _zpred = crypto_zero_vol_sql(freq)          # 非空 = 本周期要剔除零量持平 bar（只 1d）
     try:
         dblink.attach_crypto(con)
+        _excl_decl = crypto_exclude_symbols(
+            excl,
+            config=_cfg.get("exclude_symbols"),
+            params=_prm.get("exclude_symbols"),
+            lake_ok=crypto_symbol_exists)
         if all_mode:
             # 全池 = 该周期在**本区间内**有 bar 的标的（口径可见：只认有行情的符号）。
             # 少了这一段，横截面策略只能把 500+ 个符号硬编码进策略文件。
@@ -1187,6 +1249,18 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
                 raise BadArgs(
                     f'crypto:ALL 全池为空：freq={freq} × [{t0_eff} ~ {t1}] 没有任何 K 线 —— '
                     f'检查该周期是否已落库（`md_tools crypto status`）与区间是否落在覆盖内')
+        # 🔴 DEF-20261117-05（2026-11-30，老板批「A全按推荐」第①步）：库里有 5 只**非 ASCII**
+        # 的合法标的（龙虾USDT 等，币安真实上架），它们没有 D-MMR 档位覆盖 ⇒ 一旦进池就在
+        # 引擎里 fail-closed 把整轮打停（实测 rc=3、零产物）。这里按规范字符集**显式跳过**并
+        # 记账 —— **D-MMR 一个字没改**（老板只批 ③①，明确不批「跳过未覆盖标的」那条）。
+        _charset_skipped = [c for c in syms if not is_crypto_symbol(c)]
+        if _charset_skipped:
+            syms = [c for c in syms if is_crypto_symbol(c)]
+            if not syms:
+                raise BadArgs(
+                    f"标的集在字符集过滤后为空：候选里非规范符号 {len(_charset_skipped)} 只 "
+                    f"{_charset_skipped[:10]}（规范 = [A-Z0-9]{{2,20}}；它们无档位覆盖，"
+                    f"跳过会变成空池 ⇒ 直接拒跑，别让空回测冒充成功）")
         # ---- 标的排除（DEF-20261022-22）：全池展开之后、拼 SQL 之前过滤 ----
         # 三处同源（bars / 决策 / 资金费表）全靠这一处：`syms` 下游只被用来拼
         # `sym_lit`、写 meta、以及给 pipeline 导出资金费表（`symbols_resolved`）。
@@ -1411,6 +1485,16 @@ def materialize_bars_crypto(strat, out_dir: Path, *,
               f"修法：CONFIG['bars_warmup_bars'] ≥ {int(_sql_need['need_bars'])}"
               f"（或 --params '{{\"bars_warmup_bars\": {int(_sql_need['need_bars'])}}}'）。"
               f"详见产物 metrics.json 的 bars_source['sql_window_check']", file=sys.stderr)
+    # ---- 字符集跳过的留痕（DEF-20261117-05）：被跳过必须可见（产物 + stderr）----
+    if _charset_skipped:
+        meta["symbol_charset_skipped"] = {
+            "reason": "symbol_charset_unsupported",
+            "n": len(_charset_skipped),
+            "symbols": list(_charset_skipped),
+        }
+        print(f"[crypto] 标的字符集过滤：跳过 {len(_charset_skipped)} 只非规范符号 "
+              f"{_charset_skipped[:10]}"
+              f"（D-MMR 档位表无覆盖；显式跳过+记账，fail-closed 未改）", file=sys.stderr)
     # ---- 标的排除的**留痕**（DEF-20261022-22）------
     # 判据：被排除/被豁免的标的必须能在产物里查到（不许静默）。**只在声明了才写** ⇒
     # 不声明时既有 run 的 meta 逐字节不变（判据④：既有读数逐位不变）。

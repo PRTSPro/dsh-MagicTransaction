@@ -522,6 +522,11 @@ class CryptoManageCtx:
         """把该标的的**目标权重**（市值 ÷ 权益）调到 `weight`：**正 = 目标做多，负 = 目标做空**，
         `0` = 清仓。
 
+        取值域：**weight ∈ [-1, 1]**（越界 ⇒ BadArgs）；落地字段：契约 v7 的 **weight** 列
+        （`frac=None`、`weight=abs(w)`，支持小数）、**不产 `qty`**。
+        ⚠️ 与 A 股 `ManageCtx.target_weight` 的口径差异（DEF-20261110-72）：A 股取值域 [0, 1]、
+        落地 **qty**（整数股、整手取整）；两者在「目标名义额 ÷ 权益」这一层等价（0.3 ⇒ 约 0.3×权益）。
+
         走契约 v7 的 `weight` 列（引擎 `engine_crypto::open_by_weight`：按
         「权益×weight − 同向市值」补买/补空）。与 `frac` 的差别：分母是**权益**、且是
         **目标值**（不是增量）⇒ K 只等权直接写 `1/K`，且**支持小数**（BTC 一手 ≈ 6 万美元

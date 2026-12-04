@@ -64,6 +64,37 @@ impl Market {
     }
 }
 
+/// 保证金模式（**只有加密域有这个概念**；DEF-20261110-76）。
+///
+/// 分母 = 2 种模式：`isolated`（逐仓，**已实现**）与 `cross`（全仓，**未实现**）。
+/// 全仓需要「跨标的共享保证金池 + 账户级强平」，与逐仓的**逐符号强平**是两套口径
+/// ⇒ 未实现前 `--margin-mode cross` **fail-closed**（rejected），绝不静默按逐仓算
+/// （那会让全仓策略的回测强平次数/亏损与实盘不可比）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarginMode {
+    Isolated,
+    Cross,
+}
+
+impl MarginMode {
+    fn parse(s: &str) -> Result<MarginMode, String> {
+        match s {
+            "isolated" => Ok(MarginMode::Isolated),
+            "cross" => Ok(MarginMode::Cross),
+            other => Err(format!(
+                "bad_args: --margin-mode 须为 isolated|cross，得到 {other:?}"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            MarginMode::Isolated => "isolated",
+            MarginMode::Cross => "cross",
+        }
+    }
+}
+
 const USAGE: &str = "\
 strategy —— A-data 策略层（阶段 3：撮合引擎）
 
@@ -99,9 +130,12 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
                   年化 = rate × (24/period_h) × 365
   --funding-periods JSON
                   逐符号资金费结算周期（小时）：`{symbol: 小时}`（可带 `_meta`）。
-                  pipeline 从 `crypto.funding_effective.period_h` 取逐符号中位数后写出（B4c）
+                  pipeline 从 `crypto.funding_effective.period_h` 取逐符号中位数后写出（B4c）。
+                  🔴 **只在固定费率路径生效**：与 `--funding` 同时给 ⇒ bad_args（DEF-20261110-74）
   --funding-interval-h H
-                  **全局**周期覆盖（压过逐符号表）；`8` = 一行回到旧口径（`g1`）
+                  **全局**周期覆盖（压过逐符号表）；`8` = 一行回到旧口径（`g1`）。
+                  🔴 同上：**只在固定费率路径生效**；与 `--funding` 同时给 ⇒ bad_args
+                  （真实费率按表里实际结算时刻逐笔结，与周期假设无关 —— 旧版静默忽略）
   --no-funding    关掉资金费（做「只测价格」的对照实验用）
   --taker-rate R  taker 费率覆盖（缺省 0.0005）—— 传 0 做无成本对拍
   --maker-rate R  maker 费率覆盖（缺省 0.0002）
@@ -125,6 +159,9 @@ strategy —— A-data 策略层（阶段 3：撮合引擎）
                   `costs.maint_tiers.symbols_uncovered` 里**点名**（不静默）；缺省不传 ⇒
                   管线自动带该文件（payload 键 maint_tiers 可覆盖，置空串关闭）。
   --no-liquidation 关闭强平检查（对拍用：无约束场景不该被强平打断）
+  --margin-mode M 保证金模式（DEF-20261110-76）：`isolated`（缺省，逐仓，**唯一已实现**）/
+                  `cross`（全仓，**未实现** ⇒ 引擎入口 rejected，绝不静默按逐仓算；
+                  实盘容器已强制 ISOLATED 并回读校验，老板 2026-11-10 按 P-4 选项 A 拍板）
   --no-margin-check 关闭「保证金 ≥ 维持保证金」校验（**只为重跑历史口径做对照**；
                   缺省**不关** = 开仓前若 维持保证金 ≥ 初始保证金 就拒单，
                   reason 前缀「保证金不足拒单」，进独立桶 crypto.margin_short）
@@ -427,6 +464,11 @@ struct BacktestArgs {
     /// `保证金不足拒单`，进独立桶 `crypto.margin_short`，**不并入** `leverage_caps`）。
     /// 本开关只为"重跑历史口径做对照"存在 —— **不许把它设成缺省**。
     no_margin_check: bool,
+    /// 加密：**保证金模式**（`--margin-mode isolated|cross`，DEF-20261110-76）。
+    ///
+    /// 缺省 `Isolated` = 既有行为（逐仓，逐符号强平，读数不变）；`Cross`（全仓）**未实现**
+    /// ⇒ 引擎入口 fail-closed（`rejected`），不静默按逐仓算。
+    margin_mode: MarginMode,
     /// 加密：**逐标的杠杆档位表**（P0-2；JSON）
     leverage_brackets: String,
     /// 加密：**逐标的下单过滤器**（P1-2；step/tick/minNotional，JSON）
@@ -610,6 +652,8 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
         max_gross_ratio: None,
         max_margin_ratio: None,
         no_margin_check: false,
+        // DEF-20261110-76：缺省逐仓 = 既有行为；全仓未实现（显式给人会 rejected）
+        margin_mode: MarginMode::Isolated,
         leverage_brackets: String::new(),
         symbol_filters: String::new(),
         // B1（2026-11-10）：缺省不给 ⇒ 引擎侧全 Unknown（不猜"是不是策略选的"）
@@ -993,6 +1037,11 @@ fn parse_backtest(args: &[String]) -> Result<BacktestArgs, String> {
             // DEF-20261109-03：关掉"保证金 ≥ 维持保证金"校验（**只为对照**，缺省不关）
             "--no-margin-check" => {
                 a.no_margin_check = true;
+            }
+            // DEF-20261110-76：保证金模式（只有加密域；isolated 已实现，cross 显式给人会 rejected）
+            "--margin-mode" => {
+                let v = take(&mut i, "--margin-mode")?;
+                a.margin_mode = MarginMode::parse(&v)?;
             }
             "--liq-partial-buffer" => {
                 let v = take(&mut i, "--liq-partial-buffer")?;
@@ -1711,6 +1760,19 @@ static FLAG_SPECS: &[FlagSpec] = &[
         pre: &[],
         note: "（只用于重跑历史口径做对照；缺省 = 校验开启）",
     },
+    // DEF-20261110-76（保证金模式）：只有加密域有这个概念。
+    // `isolated`（缺省）= 既有行为、逐符号强平；`cross`（全仓）**未实现** ⇒ 引擎入口 rejected，
+    // 不是静默按逐仓算（见 run_backtest_crypto 开头那段）。
+    FlagSpec {
+        name: "--margin-mode",
+        names: &["--margin-mode"],
+        ashare: false,
+        crypto: true,
+        fut: false,
+        probe: Some("isolated"),
+        pre: &[],
+        note: "isolated = 逐仓已实现；cross = 全仓未实现，显式给了会 rejected，不会静默按逐仓算",
+    },
     // B1（加密域重构 W0，2026-11-10）：成本/资金费**来源回显**。
     // 加密专属 —— 这三个成本模型（maker/taker、逐符号档位、按结算时刻的资金费）只有加密域有；
     // A 股/期货的成本走 `--commission-rate` 那一套（`fees`），没有"来源是哪一档"这个维度。
@@ -1869,10 +1931,27 @@ fn flag_guard_tail(m: Market) -> &'static str {
     }
 }
 
-/// **域守卫**：本市场域不支持、但用户显式给了的旗标 ⇒ `bad_args`（rc=2）。
+/// **账户续跑 / 模拟盘五件**（P3 `--resume-from`/`--emit-account`、P6 `--as-of`/`--pending-*`）：
+/// 语义在四个域都成立，但**只在 A 股/ETF 实现**（`Pf` 全精度快照与加密/期货的账本不通用）。
 ///
-/// 判据（穷举测试逐格钉住）：**要么生效、要么 bad_args，不存在第三种结果**。
-/// 允许的第三种结果是"rc=0 但没生效" —— 那正是 2026-10-26 实测到的 `--maint-tiers`。
+/// DEF-20261110-93：这些旗标在 crypto/fut 上**不是"参数用法错"**，是"本域未实现" ⇒ 必须
+/// fail-closed 报 `rejected`（rc=1）并点名缺什么能力，**不许**退化 `bad_args`（rc=2 会让人
+/// 以为旗标名/取值写错了），更不许静默忽略。
+pub const ACCOUNT_LOOP_FLAGS: &[&str] = &[
+    "--resume-from",
+    "--emit-account",
+    "--as-of",
+    "--pending-in",
+    "--pending-out",
+];
+
+/// **域守卫**：本市场域不支持、但用户显式给了的旗标 ⇒ 默认 `bad_args`（rc=2）。
+///
+/// 例外（DEF-20261110-93）：[`ACCOUNT_LOOP_FLAGS`] 是**能力缺口**（语义成立、本域未实现）
+/// ⇒ `rejected`（rc=1），文案说清"未实现"而不是"专属旗标"。
+///
+/// 判据（穷举测试逐格钉住）：**要么生效、要么 fail-closed**（bad_args 或 rejected），
+/// 不存在第三种结果"rc=0 但没生效" —— 那正是 2026-10-26 实测到的 `--maint-tiers`。
 fn check_flag_domains(a: &BacktestArgs) -> Result<(), String> {
     let bad: Vec<&FlagSpec> = FLAG_SPECS
         .iter()
@@ -1881,6 +1960,28 @@ fn check_flag_domains(a: &BacktestArgs) -> Result<(), String> {
     if bad.is_empty() {
         return Ok(());
     }
+    // ① 纯能力缺口（全是账户续跑五件）⇒ rejected（rc=1），不是 bad_args。
+    let unimplemented: Vec<&FlagSpec> = bad
+        .iter()
+        .copied()
+        .filter(|s| ACCOUNT_LOOP_FLAGS.contains(&s.name))
+        .collect();
+    if unimplemented.len() == bad.len() {
+        let names = unimplemented
+            .iter()
+            .map(|s| s.name)
+            .collect::<Vec<_>>()
+            .join(" / ");
+        return Err(format!(
+            "rejected: {names} 在 {} 域（`--market {}`）**未实现账户续跑**（不是参数错误）：\
+             P3 全精度账户快照 / P6 逐日模拟盘（挂单跨日）目前只落地在 A 股/ETF —— `Pf` 快照与\
+             加密/期货的账本（保证金 / 资金费 / 批次 / 强平）格式不通用。要跑这个域请去掉这些旗标；\
+             补齐能力见缺陷单 DEF-20261110-93。",
+            market_label(a.market),
+            market_flag_value(a.market)
+        ));
+    }
+    // ② 混合（另有真正的语义不适用）⇒ 仍按 bad_args 报全部，避免"只差能力"的误读。
     // 按「谁支持它」分组：一次报清（而不是报第一个就返回 —— 否则用户改一个跑一次）
     let mut groups: Vec<(&'static str, Vec<String>)> = Vec::new();
     for s in &bad {
@@ -1998,6 +2099,11 @@ fn perf_json(m: &sim_core::perf::Metrics) -> serde_json::Value {
         "max_drawdown": sim_core::fmt::round_n(m.max_drawdown, 6),
         "sharpe": sim_core::fmt::round_n(m.sharpe, 4),
         "annual_days": m.annual_days, "obs": m.obs,
+        // 🔴 DEF-20261110-85（2026-11-30）：**三域共有**的"权益曾穿零"标记。
+        //    此前只有加密域在 `crypto.bankrupt` 里报（A 股/ETF 拿不到任何提示，而它们与
+        //    加密共用同一套 `perf::metrics` ⇒ 穿零后 annualized/MDD 同样会变成垃圾数）。
+        //    本字段在**唯一装配点**加 ⇒ 三域产物逐字同名（判据 `perf_block_is_assembled_once`）。
+        "equity_negative": m.equity_negative,
     })
 }
 
@@ -2496,13 +2602,119 @@ fn funding_interval_warning(intervals: &BTreeMap<String, f64>, mode: &str) -> se
 /// 刻意保持同形的原因：下游（`pipeline.py` 的产物封装、`reports.py` 的复现三枚 sha）
 /// 只需读同一批字段名；差异体现在**取值口径**（年化 365、`qty` 为小数、
 /// `config.market="crypto"`）与额外的 `crypto` 块，而不是换一套 schema。
+/// `--funding`（真实费率表）与**结算周期旗标**互斥的判定 → 冲突时返回 `bad_args:` 文案。
+///
+/// 🔴 DEF-20261110-74（2026-11-30）：`--funding-interval-h` / `--funding-periods` 只在
+/// **固定费率路径**（`--funding-rate`）被读：`engine_crypto.rs::apply_funding()` 的
+/// `Some(table) = funding` 分支按表里**实际结算时刻**逐笔结（`st <= t` 且 `st > last_t`），
+/// 与"周期假设"无关 ⇒ 真实费率路径下这两个旗标**收下不改行为**，且旧实现连提示都没有。
+/// 那与本项目"静默忽略即缺陷"的纪律相反（先例 DEF-20261026-07：`--maint-tiers` 喂 A 股曾 rc=0），
+/// 而资金费在加密策略里是**可交易收益来源** ⇒ "以为改了周期其实没改"的读数代价高。
+///
+/// 口径（**fail-closed**，与跨域守卫同款）：真实费率 + 任一周期旗标 ⇒ `bad_args`（rc=2），
+/// 文案里点名是哪个旗标、为什么无效、两条合法路径各是什么。
+/// 纯函数 ⇒ 单测直接钉（`tests::funding_period_flags_conflict_with_real_rate_path`）。
+/// `pipeline.py` 不会踩到：周期旗标只在 `elif _frate is not None`（固定费率）分支拼进 argv
+/// （`apps/strategy/pipeline.py:2154-2184`）。
+fn funding_period_flag_conflict(
+    funding: &str,
+    funding_interval_h: Option<f64>,
+    funding_periods: &str,
+) -> Option<String> {
+    if funding.is_empty() {
+        return None; // 固定费率/无资金费路径：周期旗标**就在这里生效**，不拦
+    }
+    let mut bad: Vec<&str> = Vec::new();
+    if funding_interval_h.is_some() {
+        bad.push("--funding-interval-h");
+    }
+    if !funding_periods.is_empty() {
+        bad.push("--funding-periods");
+    }
+    if bad.is_empty() {
+        return None;
+    }
+    let names = bad.join(" / ");
+    Some(format!(
+        "bad_args: {names} 与 --funding（真实费率表）同时给出 —— 真实费率路径按表里的\
+         **实际结算时刻**逐笔结（`funding_time` 游标，(last_t, t] 半开区间），与结算周期假设无关\
+         ⇒ {names} 在该路径下**没有任何效果**（旧版本静默忽略，DEF-20261110-74 起拒跑）。\
+         二选一：① 去掉 {names}（用库内真实费率，最准）；\
+         ② 去掉 --funding、改给 --funding-rate <每次结算的费率>（固定费率敏感性分析，\
+         此时周期旗标才被读取；不给周期则自动用 crypto.funding_effective.period_h 的逐符号中位数）。\
+         产物侧光谱：真实费率路径的 crypto.funding_interval.source 恒为 not_applicable。"
+    ))
+}
+
+/// `data.risk_switches`：**风控关闭开关**的实际状态回显（DEF-20261110-96，2026-11-30）。
+///
+/// 病灶（缺陷单原文）：`--no-margin-check` / `--no-liquidation` 能把「初始保证金 ≥ 维持保证金」
+/// 的校验和**强平本身**关掉，而旧产物只在 `crypto.margin_check.enabled` / `crypto.liquidation.*`
+/// 两格里有痕迹、`strategy verdict` 也不看它们 ⇒ 一份"关掉风控"的漂亮读数与交付读数**同形**，
+/// 事后无法从 run 目录区分 —— 那正是"把已知缺陷登记成豁免"的入口。
+///
+/// 口径（**只加回显与判据，不动任何阈值/规则**）：
+///   · 两个开关各自给 `given`（调用方是否**显式**给过该旗标）与 `enabled`（该风控**是否生效**）；
+///   · `caliber`：任一开关打开 ⇒ `control`（对照口径，**不得作为交付依据**）；否则 `delivery`；
+///   · `deliverable`：`caliber == "delivery"` 的布尔镜像（消费侧读一个键就够）。
+fn risk_switches_json(
+    cfg: &engine_crypto::CryptoCfg,
+    seen: &std::collections::BTreeSet<String>,
+) -> serde_json::Value {
+    let control = cfg.no_margin_check || !cfg.liquidation_enabled;
+    json!({
+        "no_margin_check": {
+            "given": seen.contains("--no-margin-check"),
+            // `enabled` = **该风控生效中**（旗标打开 ⇒ enabled=false）
+            "enabled": !cfg.no_margin_check,
+            "flag": "--no-margin-check",
+            "rule": "初始保证金(名义额/杠杆) ≥ 维持保证金 ⇒ 拒单（开仓即强平）",
+        },
+        "no_liquidation": {
+            "given": seen.contains("--no-liquidation"),
+            "enabled": cfg.liquidation_enabled,
+            "flag": "--no-liquidation",
+            "rule": "触及强平价 ⇒ 强制平仓",
+        },
+        "caliber": if control { "control" } else { "delivery" },
+        "deliverable": !control,
+        "note": if control {
+            "对照口径：本轮关掉了风控校验/强平 ⇒ 读数只用于敏感性/对照，**不得作为交付依据**\
+             （交付读数须两个 enabled 均为 true）"
+        } else {
+            "交付口径：两个风控开关均未打开"
+        },
+    })
+}
+
 fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
+    // 🔴 DEF-20261110-76：全仓（cross）**未实现** ⇒ fail-closed（`rejected`，rc=1）。
+    //    绝不静默按逐仓算 —— 那会让全仓策略的强平次数/亏损与实盘不可比，而产物里看不出来。
+    //    为什么不做 cross：实盘容器已强制 ISOLATED 并回读校验（`apps\live_crypto\binance_um.py`），
+    //    老板 2026-11-10 按 P-4 选项 A 拍板"只建模逐仓"；建模一个跑不到的模式 = 假口径。
+    if a.margin_mode == MarginMode::Cross {
+        return Err(
+            "rejected: 全仓（cross）保证金模式未实现：本引擎只建模逐仓（isolated）—— 全仓需要\
+             「跨标的共享保证金池 + 账户级强平」，与逐仓的逐符号强平是两套口径；且实盘容器已强制 \
+             ISOLATED（`apps\\live_crypto\\binance_um.py` 回读校验，老板 2026-11-10 按 P-4 选项 A 拍板）。\
+             未实现前**不会**静默按逐仓算（那会让全仓策略的强平次数/亏损与实盘不可比）：\
+             去掉 `--margin-mode cross` 或改 `isolated`；能力/口径见缺陷单 DEF-20261110-76。"
+                .into(),
+        );
+    }
     if !a.bars_intraday.is_empty() {
         return Err(
             "bad_args: crypto 路径不支持 --bars-intraday（加密只有一层快照；\
              分钟粒度请直接物化 bars 为该频率）"
                 .into(),
         );
+    }
+    // 🔴 DEF-20261110-74：真实费率路径 + 结算周期旗标 ⇒ **fail-closed**（旧行为是静默忽略）。
+    //    放在 Store 打开**之前**：参数错就该立刻 rc=2，不该先去读盘/建内存。
+    if let Some(msg) =
+        funding_period_flag_conflict(&a.funding, a.funding_interval_h, &a.funding_periods)
+    {
+        return Err(msg);
     }
     // 加密状态三件套**已支持**（2026-10-02）：走单开的 `state_crypto.rs`
     // —— 列契约与 A 股不同（`size` 为 f64、有 `direction`、无 T+1/整手/涨跌停/复权）。
@@ -2727,7 +2939,15 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
     //    全仓（cross）**没有建模**，而实盘容器已经强制 ISOLATED 并回读校验
     //    （`apps\live_crypto\binance_um.py`）⇒ 这条"未建模"是**关于 cross 的事实**，不是缺口。
     //    改口在 `crypto.margin_model` 里写明（"cross 未建模且不打算建模"）。
-    unmodeled_items.push("margin_mode_cross_isolated");
+    //    DEF-20261110-76：把「含原因」补全 —— 不只是名字，还要说清为什么不算、代价是什么、
+    //    以及 `--margin-mode cross` 已被 CLI 显式 fail-closed（不再只是"没有这个旗标"）。
+    unmodeled_items.push(
+        "margin_mode_cross_isolated（全仓 cross 未建模、且按拍板 P-4 选项 A **不做**）：\
+         本引擎只实现逐仓 isolated（逐符号保证金 + 逐符号强平）。全仓需要「跨标的共享保证金池 + \
+         账户级强平」，与逐仓是两套口径；实盘容器已强制 ISOLATED 并回读校验 ⇒ 回测与实盘同口径。\
+         代价：跨标的风险互抵的全仓策略无法在回测里表达（若将来要用，需先改实盘容器口径）。\
+         现网行为：`--margin-mode cross` 在 CLI 入口 fail-closed（rejected），绝不静默按逐仓算。",
+    );
     if !(cfg.symbol_filters.is_some() && s.order_filters_uncovered.is_empty()) {
         unmodeled_items.push("step_tick_min_notional");
     }
@@ -2810,6 +3030,11 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             "equity_points": s.equity.len() as u64,
             "codes": store.codes().len() as u64,
         },
+        // 🔴 DEF-20261110-96（2026-11-30）：**风控关闭开关的交付判据回显** —— 键名
+        //    `risk_switches`（刻意**不叫** `effective_params`：那个名字已被 pipeline 的
+        //    "生效口径与缺省清单"占用，同名会被后写者覆盖 —— 2026-11-30 实测踩到）。
+        //    pipeline 的 `_eff_params()` 把这两格并进产物 `effective_params`（交付读数读那一格）。
+        "risk_switches": risk_switches_json(&cfg, &a.seen),
         "crypto": {
             // 🔴 **口径世代标记**（B1 · 加密域重构 W0；**B2/B3/B4c 落地即换代，2026-11-10**）：
             //    1977 个 run 混在同一个 `报告\回测\` 里、口径各不相同却可被直接比较。
@@ -2841,13 +3066,14 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
             // 全仓（cross）**不建模**（`unmodeled` 里 `margin_mode_cross_isolated` 保留，不许删）。
             // 为什么不做 cross：实盘容器已强制 ISOLATED 并回读校验
             // （`apps\live_crypto\binance_um.py`），建模一个跑不到的模式只会制造"看着有其实没用"的口径。
-            "margin_mode": "isolated",
+            "margin_mode": a.margin_mode.as_str(),
             "margin_model": {
                 "mode": "isolated",
                 "cross_supported": false,
                 "liq_judge": "pos_margin + unrealized <= notional * mmr（左边 = 逐仓保证金，不是按杠杆重算）",
                 "funding_hits": "pos_margin（该仓保证金），不动 cash ⇒ equity 只掉 1×payment",
-                "unmodeled_kept": "margin_mode_cross_isolated（cross 未建模，保留登记）",
+                "unmodeled_kept": "margin_mode_cross_isolated（cross 未建模、按拍板 P-4 选项 A 不做；\
+                                   `--margin-mode cross` 在入口 rejected，不静默按逐仓算）",
                 "why_no_cross": "实盘容器已强制 ISOLATED 并回读校验（apps\\live_crypto\\binance_um.py）；\
                                  建模一个跑不到的模式 = 制造假口径（老板 2026-11-10 按 P-4 选项 A 拍板）",
                 "note": "资金费推近强平价是**逐仓的正确方向**；没付过资金费的仓位与 B7 之前**逐位相同**",
@@ -3362,7 +3588,7 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 "basis": "exchange_usdm",
                 "notional_price": "mark(bar close)",
                 "denominator": "equity = cash + Σ(margin + unrealized)",
-                "margin_mode": "isolated",
+                "margin_mode": a.margin_mode.as_str(),
                 "n_obs": s.book.n_obs() as u64,
                 "gross_peak": sim_core::fmt::round_n(s.book.gross_peak(), 6),
                 "gross_mean": sim_core::fmt::round_n(s.book.gross_mean(), 6),
@@ -3964,7 +4190,9 @@ mod fmt {
         }
 
         /// **DEF-20261026-07 判据（穷举矩阵）**：每个「旗标 × 市场」组合只能是
-        /// 「支持（能解析 + 守卫放行）」或「`bad_args`」，**不允许第三种结果"rc=0 但没生效"**。
+        /// 「支持（能解析 + 守卫放行）」或「fail-closed 拒绝」，**不允许第三种结果"rc=0 但没生效"**。
+        /// 拒绝分两档：语义不适用 ⇒ `bad_args`（rc=2）；语义成立但本域未实现 ⇒ `rejected`（rc=1，
+        /// 见 [`crate::ACCOUNT_LOOP_FLAGS`]，DEF-20261110-93）。
         ///
         /// 修前实测（2026-10-26，同一台机）：`--maint-tiers` 喂 A 股 / 期货两格 ⇒ **rc=0 静默忽略**
         /// （期货侧 `perf`/`stats`/`fut` 与不带该旗标逐位相同），而同族的 `--liq-order` 守住了。
@@ -4023,6 +4251,20 @@ mod fmt {
                             spec.name,
                             got.expect_err("is_ok")
                         );
+                    } else if crate::ACCOUNT_LOOP_FLAGS.contains(&spec.name) {
+                        // DEF-20261110-93：账户续跑五件 = **能力缺口**（语义成立、本域未实现）
+                        // ⇒ 必须 fail-closed 报 `rejected`（rc=1），不是 bad_args（rc=2）。
+                        let e = got.expect_err("本域未实现 ⇒ 必须 rejected（fail-closed）");
+                        assert!(
+                            e.starts_with("rejected:"),
+                            "{} 在 {mname}：能力缺口必须报 rejected（rc=1）：{e}",
+                            spec.name
+                        );
+                        assert!(
+                            e.contains(spec.names[0]) && e.contains(mname) && e.contains("未实现"),
+                            "{} 在 {mname}：文案要点名旗标 + 市场 + 「未实现」：{e}",
+                            spec.name
+                        );
                     } else {
                         let e = got.expect_err("本域不支持 ⇒ 必须 bad_args（静默忽略 = 假读数）");
                         assert!(
@@ -4060,6 +4302,155 @@ mod fmt {
                 checked >= 150,
                 "矩阵规模缩水到 {checked} 格 —— 表被删条目了？"
             );
+        }
+
+        /// **DEF-20261110-76 判据**：保证金模式分母 = 2（isolated / cross）。
+        /// · `--margin-mode isolated` ⇒ 解析 + 域守卫都过（既有行为，读数不变）；
+        /// · `--margin-mode cross` ⇒ **引擎入口 fail-closed**（rejected / rc=1），**不许静默按逐仓算**；
+        /// · 别的域给 `--margin-mode` ⇒ bad_args（表驱动守卫）。
+        ///
+        /// **能变红**：删掉 `run_backtest_crypto` 开头那段 `MarginMode::Cross` 分支 ⇒ 本用例红；
+        /// 把 `FLAG_SPECS` 里 `--margin-mode` 的 `crypto` 改成 false ⇒ isolated 被域守卫拒 ⇒ 红。
+        #[test]
+        fn margin_mode_cross_is_fail_closed_not_silent_isolated() {
+            fn argv(m: &str, mode: &str) -> Vec<String> {
+                [
+                    "--bars",
+                    "x.parquet",
+                    "--decisions",
+                    "y.parquet",
+                    "--market",
+                    m,
+                    "--margin-mode",
+                    mode,
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+            }
+            // ① isolated：解析成 Isolated、守卫放行
+            let a = crate::parse_backtest(&argv("crypto", "isolated")).expect("isolated 应能解析");
+            assert_eq!(a.margin_mode, crate::MarginMode::Isolated);
+            assert!(
+                crate::check_flag_domains(&a).is_ok(),
+                "isolated 是加密域已实现的模式"
+            );
+            // ② cross：解析成 Cross，域守卫放行（域支持该旗标），**引擎入口**必须 rejected
+            let c = crate::parse_backtest(&argv("crypto", "cross")).expect("cross 应能解析");
+            assert_eq!(c.margin_mode, crate::MarginMode::Cross);
+            assert!(
+                crate::check_flag_domains(&c).is_ok(),
+                "域守卫只管域，不管模式"
+            );
+            let e = crate::run_backtest_crypto(&c)
+                .err()
+                .unwrap_or_else(|| panic!("cross 必须 fail-closed（不许静默按逐仓算）"));
+            assert!(
+                e.starts_with("rejected:"),
+                "cross 是能力缺口 ⇒ rejected(rc=1)：{e}"
+            );
+            assert!(
+                e.contains("全仓") && e.contains("未实现") && e.contains("cross"),
+                "文案要点名 全仓/未实现/cross：{e}"
+            );
+            assert_eq!(crate::emit::classify(&e), ("rejected", 1));
+            // ③ 非法取值 ⇒ bad_args（不是 panic、不是静默）
+            let bad = crate::parse_backtest(&argv("crypto", "portfolio"))
+                .err()
+                .expect("非法保证金模式必须 bad_args");
+            assert!(
+                bad.starts_with("bad_args:") && bad.contains("isolated|cross"),
+                "{bad}"
+            );
+            // ④ 非加密域：bad_args（表驱动守卫）
+            for m in ["ashare", "fut"] {
+                let x = crate::parse_backtest(&argv(m, "isolated")).expect("解析不归域守卫管");
+                let e = crate::check_flag_domains(&x)
+                    .err()
+                    .unwrap_or_else(|| panic!("{m} 不该认识保证金模式"));
+                assert!(
+                    e.starts_with("bad_args:") && e.contains("--margin-mode"),
+                    "{m}：{e}"
+                );
+            }
+        }
+
+        /// 「未实现账户续跑」，**不是** `bad_args`（rc=2）；A 股仍放行。
+        ///
+        /// 为什么单独一条：上一条穷举用例只断言"fail-closed"，分不出"参数写错"与"本域没这能力"。
+        /// 本单要求的正是**分级**——能力缺口要让人看到「去补能力/换域」，而不是去改旗标名。
+        ///
+        /// **能变红**：把 `check_flag_domains` 的 `rejected` 分支删掉（退回 bad_args）⇒ 立刻红；
+        /// 把 `ACCOUNT_LOOP_FLAGS` 里任一条从 `FLAG_SPECS` 删掉 ⇒ 本用例找不到矩阵条目 ⇒ 红。
+        #[test]
+        fn account_loop_flags_are_unimplemented_not_bad_args_in_crypto_and_fut() {
+            for flag in crate::ACCOUNT_LOOP_FLAGS {
+                let spec = crate::FLAG_SPECS
+                    .iter()
+                    .find(|s| s.name == *flag)
+                    .unwrap_or_else(|| panic!("{flag} 不在 FLAG_SPECS 里（矩阵缺条目）"));
+                assert!(spec.ashare, "{flag} 在 A 股必须支持（本单不动 A 股）");
+                assert!(!spec.crypto && !spec.fut, "{flag} 当前只落地 A 股/ETF");
+                for (mkt, mname) in [
+                    (crate::Market::Crypto, "crypto"),
+                    (crate::Market::Fut, "fut"),
+                ] {
+                    let mut argv: Vec<String> = vec![flag.to_string()];
+                    if let Some(v) = spec.probe {
+                        argv.push(v.to_string());
+                    }
+                    for s in [
+                        "--bars",
+                        "x.parquet",
+                        "--decisions",
+                        "y.parquet",
+                        "--market",
+                        mname,
+                    ] {
+                        argv.push(s.to_string());
+                    }
+                    let a = crate::parse_backtest(&argv).expect("argv 应能解析");
+                    assert_eq!(a.market, mkt);
+                    let e = crate::check_flag_domains(&a)
+                        .err()
+                        .unwrap_or_else(|| panic!("{flag} 在 {mname} 应被拒（不许静默忽略）"));
+                    assert!(
+                        e.starts_with("rejected:"),
+                        "{flag} 在 {mname} 必须以 rejected 开头（rc=1，能力缺口）：{e}"
+                    );
+                    assert!(
+                        e.contains(flag) && e.contains(mname) && e.contains("未实现账户续跑"),
+                        "{flag} 在 {mname}：文案要点名旗标 + 市场 + 「未实现账户续跑」：{e}"
+                    );
+                    // rc 由 emit::classify 从文案前缀推出 ⇒ 这里把最终退出码也钉住
+                    let (code, rc) = crate::emit::classify(&e);
+                    assert_eq!(code, "rejected");
+                    assert_eq!(
+                        rc, 1,
+                        "{flag} 在 {mname}：rc 必须是 1（业务失败，不是用法错）"
+                    );
+                }
+                // A 股：同 argv 下必须放行（负对照 —— 别把能力守卫扩到已实现域）
+                let mut argv_ok: Vec<String> = vec![flag.to_string()];
+                if let Some(v) = spec.probe {
+                    argv_ok.push(v.to_string());
+                }
+                for s in [
+                    "--bars",
+                    "x.parquet",
+                    "--decisions",
+                    "y.parquet",
+                    "--market",
+                    "ashare",
+                ] {
+                    argv_ok.push(s.to_string());
+                }
+                let a_ok = crate::parse_backtest(&argv_ok).expect("argv 应能解析");
+                assert!(
+                    crate::check_flag_domains(&a_ok).is_ok(),
+                    "{flag} 在 ashare 必须放行"
+                );
+            }
         }
 
         /// **DEF-20261026-07 判据（结构性对拍）**：支持矩阵必须与**引擎接线**一致 ——
@@ -4259,6 +4650,12 @@ mod fmt {
                 // 答：维持保证金表（`--maint-tiers`）只有加密域有，A 股/期货没有这个概念，
                 // 所以只能在加密域有意义（喂给别的域 = bad_args，由表驱动守卫保证）。
                 "--no-margin-check|C",
+                // DEF-20261110-76（2026-12-01）：保证金模式 —— 加密专属。
+                // 加到冻结指纹**是因为要显式问一句**："它凭什么是加密专属？"
+                // 答：A 股是现货（无保证金/强平/逐仓概念），期货是双向 T+0 但保证金由交易所品种
+                // 规则决定（无"逐仓 vs 全仓"这个账户模式开关）；只有加密永续有 isolated/cross 两套模式。
+                // 且 `cross` 未实现 ⇒ 显式给 cross 走 rejected（不是 bad_args、更不是静默按逐仓）。
+                "--margin-mode|C",
                 // B1（加密域重构 W0，2026-11-10）：成本/资金费**来源回显** —— 加密专属。
                 // 加到冻结指纹**是因为要显式问一句**："它凭什么是加密专属？"
                 // 答：maker/taker 费率模型、逐符号维持保证金档位、按结算时刻收付的资金费
@@ -4305,7 +4702,9 @@ mod fmt {
             // 2026-11-10 B1（加密域重构 W0）：59 → 60（新增 `--cost-provenance|C`，理由同上）
             // 2026-11-10 B4c（加密域重构 W1）：60 → 62（新增 `--funding-periods|C` 与
             // `--funding-interval-h|C`，理由见上面 FROZEN 里那两条的注释）
-            assert_eq!(want.len(), 63, "冻结矩阵条目数变了");
+            // 2026-12-01 DEF-20261110-76：63 → 64（新增 `--margin-mode|C`，保证金模式只有加密域有；
+            // cross 未实现 ⇒ 显式给 cross 走 rejected）
+            assert_eq!(want.len(), 64, "冻结矩阵条目数变了");
         }
 
         /// **反漂移判据（另一半）**：解析层 match 臂里出现的每个 `--flag` 字面量都必须
@@ -4351,6 +4750,121 @@ mod fmt {
             assert!(
                 missing.is_empty(),
                 "这些旗标解析层认、却没登记进 FLAG_SPECS（守卫看不见 ⇒ 异域静默忽略）：{missing:?}"
+            );
+        }
+
+        /// **DEF-20261110-74 判据**：真实费率路径（`--funding`）与结算周期旗标**互斥**。
+        ///
+        /// 病灶：`--funding-interval-h` / `--funding-periods` 只被**固定费率**路径读
+        /// （`engine_crypto.rs::apply_funding()` 的 `Some(table) = funding` 分支按表里真实
+        /// 结算时刻逐笔结），真实费率路径下它们**收下不改行为**且旧实现零提示。
+        ///
+        /// **能变红**：删掉 `run_backtest_crypto` 里那次 `funding_period_flag_conflict(...)`
+        /// 调用 ⇒ ①③ 两条立刻红（返回值又变成"收下不吭声"）。
+        /// 也能抓"文案漏旗标名"：若哪条分支忘了 push 旗标名，①②里的 `contains` 会红。
+        #[test]
+        fn funding_period_flags_conflict_with_real_rate_path() {
+            // ① 真实费率 + 全局周期覆盖 ⇒ bad_args，且**点名** --funding-interval-h
+            let m1 = crate::funding_period_flag_conflict("f.parquet", Some(4.0), "")
+                .expect("--funding + --funding-interval-h 必须 fail-closed");
+            assert!(
+                m1.starts_with("bad_args: "),
+                "文案必须以 bad_args 开头：{m1}"
+            );
+            assert!(
+                m1.contains("--funding-interval-h") && m1.contains("没有任何效果"),
+                "文案要点名旗标 + 说明为什么无效：{m1}"
+            );
+            // ② 真实费率 + 逐符号周期表 ⇒ 同样拦（同一类静默忽略）
+            let m2 = crate::funding_period_flag_conflict("f.parquet", None, "p.json")
+                .expect("--funding + --funding-periods 必须 fail-closed");
+            assert!(m2.contains("--funding-periods"), "{m2}");
+            // 两个都给 ⇒ 文案里两个都得点名（只报一个 = 用户改完还得再撞一次）
+            let m3 = crate::funding_period_flag_conflict("f.parquet", Some(8.0), "p.json")
+                .expect("两个周期旗标同时给也必须拦");
+            assert!(
+                m3.contains("--funding-interval-h") && m3.contains("--funding-periods"),
+                "{m3}"
+            );
+            // ③ 固定费率路径（无 --funding）⇒ **不拦**：周期旗标在这里就是生效的那个
+            assert!(
+                crate::funding_period_flag_conflict("", Some(4.0), "p.json").is_none(),
+                "固定费率路径必须放行（周期旗标在该路径生效）"
+            );
+            // ④ 真实费率但没给周期旗标 ⇒ 正常路径，不拦
+            assert!(
+                crate::funding_period_flag_conflict("f.parquet", None, "").is_none(),
+                "真实费率路径不带周期旗标必须照常跑"
+            );
+            // ⑤ 源码接线：run_backtest_crypto 真的调用了它（防"函数写了没人用"）
+            let src = include_str!("main.rs");
+            let start = src
+                .find("fn run_backtest_crypto(")
+                .expect("找不到 run_backtest_crypto");
+            let body = &src[start..];
+            let end = body
+                .find("\nfn ")
+                .expect("run_backtest_crypto 之后没有顶层 fn");
+            assert!(
+                body[..end].contains("funding_period_flag_conflict("),
+                "run_backtest_crypto 没有调用 funding_period_flag_conflict ⇒ 旗标又被静默收下"
+            );
+        }
+
+        /// **DEF-20261110-96 判据**：两个风控关闭开关必须在 `data.risk_switches` 里回显，
+        /// 且任一打开 ⇒ `caliber=control / deliverable=false`（对照口径不得当交付）。
+        ///
+        /// **能变红**：把 `caliber` 的判定从 `no_margin_check || !liquidation_enabled` 改成恒
+        /// `"delivery"` ⇒ ②③ 两条立刻红（那正是"关掉风控也能当交付"的老状态）。
+        #[test]
+        fn effective_params_echoes_both_switches_and_flags_control_caliber() {
+            let mut seen = std::collections::BTreeSet::new();
+            let base = crate::engine_crypto::CryptoCfg::default();
+            // ① 交付口径（两个开关都没给）：两个 enabled 均 true、deliverable=true
+            let j = crate::risk_switches_json(&base, &seen);
+            assert_eq!(j["caliber"].as_str(), Some("delivery"));
+            assert_eq!(j["deliverable"].as_bool(), Some(true));
+            assert_eq!(j["no_margin_check"]["enabled"].as_bool(), Some(true));
+            assert_eq!(j["no_liquidation"]["enabled"].as_bool(), Some(true));
+            assert_eq!(j["no_margin_check"]["given"].as_bool(), Some(false));
+            // ② `--no-margin-check`：该格 enabled=false、given=true，整轮降为对照口径
+            seen.insert("--no-margin-check".to_string());
+            let mut c = crate::engine_crypto::CryptoCfg::default();
+            c.no_margin_check = true;
+            let j2 = crate::risk_switches_json(&c, &seen);
+            assert_eq!(j2["no_margin_check"]["given"].as_bool(), Some(true));
+            assert_eq!(j2["no_margin_check"]["enabled"].as_bool(), Some(false));
+            assert_eq!(j2["no_liquidation"]["enabled"].as_bool(), Some(true));
+            assert_eq!(j2["caliber"].as_str(), Some("control"));
+            assert_eq!(j2["deliverable"].as_bool(), Some(false));
+            assert!(
+                j2["note"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("不得作为交付依据")
+            );
+            // ③ `--no-liquidation`：同样降档（关的是**另一个**开关，判据不许只认一个）
+            let mut seen2 = std::collections::BTreeSet::new();
+            seen2.insert("--no-liquidation".to_string());
+            let mut c2 = crate::engine_crypto::CryptoCfg::default();
+            c2.liquidation_enabled = false;
+            let j3 = crate::risk_switches_json(&c2, &seen2);
+            assert_eq!(j3["no_liquidation"]["enabled"].as_bool(), Some(false));
+            assert_eq!(j3["no_margin_check"]["enabled"].as_bool(), Some(true));
+            assert_eq!(j3["caliber"].as_str(), Some("control"));
+            assert_eq!(j3["deliverable"].as_bool(), Some(false));
+            // ④ 源码接线：crypto 产物真的带这个键（防"函数写了没人用"）
+            let src = include_str!("main.rs");
+            let start = src
+                .find("fn run_backtest_crypto(")
+                .expect("找不到 run_backtest_crypto");
+            let body = &src[start..];
+            let end = body
+                .find("\nfn ")
+                .expect("run_backtest_crypto 之后没有顶层 fn");
+            assert!(
+                body[..end].contains("\"risk_switches\": risk_switches_json("),
+                "crypto 产物没接 `risk_switches` ⇒ 开关状态又不可判"
             );
         }
     }
@@ -4568,6 +5082,8 @@ mod stats_interface_tests {
             sharpe: 1.5,
             obs: 42,
             annual_days: 244.0,
+            // DEF-20261110-85：三域共有字段（穿零标记）—— 冻结键集里也有它
+            equity_negative: false,
         };
         let v = perf_json(&m);
         let mut keys: Vec<&str> = v
@@ -4582,12 +5098,13 @@ mod stats_interface_tests {
             vec![
                 "annual_days",
                 "annualized",
+                "equity_negative",
                 "max_drawdown",
                 "obs",
                 "sharpe",
                 "total_return"
             ],
-            "perf 键集变了 ⇒ 三域又分叉了"
+            "perf 键集变了 ⇒ 三域又分叉了（2026-11-30 DEF-20261110-85 显式加 equity_negative）"
         );
         // 同一份 Metrics 两次装配必须**逐字节**相同（无隐藏状态）
         assert_eq!(v.to_string(), perf_json(&m).to_string());
@@ -4652,6 +5169,7 @@ mod stats_interface_tests {
             "perf": perf_json(&sim_core::perf::Metrics {
                 total_return: 0.05, annualized: 0.10, max_drawdown: 0.02,
                 sharpe: 1.25, obs: 100, annual_days: 244.0,
+                equity_negative: false,
             }),
             "stats": stats,
             "fut": {"realized_pnl": 1234.5, "liquidations": 0u64,

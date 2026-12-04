@@ -1,0 +1,107 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_lsr_acd_4h_ex1_trimw_oi85",
+    "status": "candidate",
+    "date": "2026-12-04",
+    "code_sha256": "3271307962acda39656a737e17847b635e8a918fbb8a83c990b2d7d3d74ca33a",
+    "note": "2026-12-04 空头端消融试验的胜出变体（老板令「做空头消融」并批准迭代注册）。父版 = 正式件 crypto_lsr_acd_4h_ex1_trimw（自包含版）。唯一差异 = 开仓判定的空头 OI 分位闸 0.90 → 0.85；其余参数与代码一字不动。⚠️ 常量 SHORT_ENTER_OI=0.90 保持不变，它只被 _edge_score（季度排除评分）使用，改它会连带改变品种池与多头信号。"
+  },
+  "logic": "与父版完全相同：账户数多空比（lsr）300 根 4h 滚动分位极值开仓，lsr/oi 阈值退场 + 2.5xATR14 硬止损 + 每季排除 1 币（策略内重算），仓位按入场时刻 MA7/21/60 排列分档（空头排列 0.18 / 其余 0.15，保证金恒 7.5%），浮盈 +2.17% 一次性减 1/3。本版只把空头开仓的 OI 分位闸从 0.90 放宽到 0.85 —— 消融实测这道闸是真约束但 0.90 过严，放宽后空头笔数由 7,096 行增至 8,282 行。",
+  "entry": [
+    "数据来源 = bars（4h）+ CONFIG.crypto_columns 的 lsr_last / oi_last；指标全部在策略内重算，不读外部 parquet",
+    "多头：lsr_pct <= 0.15 且该币当季未被排除",
+    "空头：lsr_pct >= 0.80 且 **oi_pct >= 0.85**（本版差异，父版 0.90）且 oi_chg24 > 0，且 ATR / BTC 24h / BTC 均线三道闸全过",
+    "开仓 target weight：st=1（MA7<MA21<MA60）取 weight_bear=0.18；st=0/2 取 weight=0.15"
+  ],
+  "exit": [
+    "多头：lsr_pct >= 0.55；空头：oi_pct <= 0.55 或按浮盈/浮亏切换的 0.30/0.65",
+    "硬止损：2.5 x ATR14(4h) 逆向，在策略状态机内判定",
+    "减档：manage() 内浮盈 >= trim_at（0.0217）时 ctx.reduce 一次性减 trim_frac（1/3），每笔仅一次"
+  ],
+  "params": {
+    "weight": {
+      "type": "float",
+      "default": 0.15,
+      "desc": "多头排列与中间态的开仓目标权重（2 倍名义，保证金 7.5%）"
+    },
+    "weight_bear": {
+      "type": "float",
+      "default": 0.18,
+      "desc": "空头排列时的开仓目标权重，即 2.4 倍名义。0.18 是能落进 20.41% 硬线的最大档（0.19 时 20.77% 破线）"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 2,
+      "desc": "保证金效率档，不改名义"
+    },
+    "trim_at": {
+      "type": "float",
+      "default": 0.0217,
+      "desc": "减档触发线（浮动收益率），取「曾浮盈后回吐」样本的 MFE 中位数"
+    },
+    "trim_frac": {
+      "type": "float",
+      "default": 0.3333333333,
+      "desc": "减档一次性平掉的份额比例，定稿 1/3（三档统一）"
+    },
+    "lookback": {
+      "type": "int",
+      "default": 720,
+      "desc": "季度排除评分的回看根数（4h），720 = 120 天"
+    },
+    "exclude_n": {
+      "type": "int",
+      "default": 1,
+      "desc": "每季度从 score<0 的币里排除几只（只禁新开仓）"
+    },
+    "short_enter_lsr": {
+      "type": "float",
+      "default": 0.8,
+      "desc": "空头开仓的 LSR 分位下限。消融：0.80→0.75 时 IS 夏普 2.310→2.287、OOS 2.207→2.091，变差"
+    },
+    "short_enter_oi": {
+      "type": "float",
+      "default": 0.85,
+      "desc": "空头开仓的 OI 分位下限（**本版唯一改动，父版 0.90**）。消融：0.85 时 IS 2.387912 / OOS 2.385565；0.80 时 IS 2.435213 但 MDD 21.56% 破线"
+    },
+    "short_require_oi_chg": {
+      "type": "bool",
+      "default": true,
+      "desc": "是否要求 oi_chg24>0。消融：关掉后 IS 2.310→2.298，略差"
+    },
+    "short_atr_max": {
+      "type": "float",
+      "default": 0.0592,
+      "desc": "空头 ATR 闸（ATR% 超此值不开空）。消融实测为空闸：去掉只多 33 行信号、读数逐位不变"
+    },
+    "short_btc_ret24_max": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "空头 BTC 24h 涨幅闸。消融实测为空闸：去掉只多 1 行信号"
+    },
+    "short_btc_ma_max": {
+      "type": "float",
+      "default": 0.1,
+      "desc": "空头 BTC 距 300 均线偏离闸。消融实测为真闸：去掉后 IS 夏普 2.310→2.256"
+    }
+  },
+  "data": [
+    "bars：crypto:4h，bars_warmup_bars=800",
+    "引擎可选列：crypto_columns = [lsr_last, oi_last]",
+    "资金费 funding=live；撮合 next_open + taker",
+    "不依赖任何外部 parquet"
+  ],
+  "risk": {
+    "仓位分档": "保证金恒 7.5%；空头排列 0.18（2.4 倍名义）、其余 0.15（2 倍）",
+    "减档": "常数 1/3，每笔仅一次；写成连续量会让 converge 不收敛",
+    "止损": "2.5 x ATR14(4h)",
+    "预热": "bars_warmup_bars=800，覆盖季度评分 720+6 根回看",
+    "已知脆弱点": "1) IS MDD 19.99%，距 20.41% 硬线仅 0.42pp（父版 0.53pp），余量更薄；2) OOS 单窗口存在预热起点伪影（2025 年季度排除算不出），与父版同口径可横比；3) 引擎口径夏普被预热段平坦段拉低，读窗口口径；4) 与父版共用同一套逻辑，上线只能二选一"
+  },
+  "monitor": {
+    "预期成交": "IS 2,808 回合 / 全窗 3,472 回合（父版 2,679 / 3,301）",
+    "关键告警": "1) manage converge 不收敛 => 读数不可用；2) MDD 超 20.41% 即视为失败；3) bars 缺 lsr_last/oi_last => 信号全 NaN（0 成交）"
+  },
+  "notes": "自包含版口径（本金 1000 USDT，fill=next_open / taker / crypto-anchor prev / converge=4）：IS 2022-01-01~2025-12-31 +3538.68% / 夏普 2.387912 / MDD 19.99% / 2,808 回合；OOS 2026-01-01~11-18 +92.89% / 2.385565 / 13.47% / 708 回合；全窗 2022-01-01~2026-11-18 +7111.52% / 2.399793 / 19.99% / 3,472 回合。父版同口径：IS +3080.35%/2.310229/19.88%、OOS +83.10%/2.207006/14.12%、全窗 +5919.34%/2.309322/19.88%。三段 verdict 全合格。"
+}

@@ -257,7 +257,7 @@ def main() -> int:
        "1 个非法符号" in m and "其余 1 个合法" in m, m)
     ok("R3 文案写明计数口径（读的人不用猜）", "计数口径 = 符号去重后的个数" in m, m)
 
-    print("== 6. 真库交叉核对（非 ASCII 符号是真的、且能被 ALL 路装配）==")
+    print("== 6. 真库交叉核对（非 ASCII 符号是真的；ALL 路显式跳过并记账，DEF-20261117-05）==")
     if not CRYPTO_CATALOG.exists():
         # 2026-10-21（D2）：原为 `[SKIP] … 库内核对未执行` + `return 1 if FAIL else 0`
         # ⇒ rc=0，本缺陷单最关键的落点判据（真符号存在 + ALL 路装配）静默消失。
@@ -303,8 +303,16 @@ def _library_check() -> None:
 
     df = pd.read_parquet(bars)
     got = set(df["ts_code"].unique())
-    ok("crypto:ALL 装配出的标的集**包含**全部非 ASCII 符号（逃生门真的通）",
-       set(bad) <= got, f"缺 {sorted(set(bad) - got)}；装配 {meta['codes']} 只")
+    # 🔴 DEF-20261117-05（2026-11-30，老板批「A全按推荐」第①步）：这 5 只非 ASCII 标的
+    # **不再进 ALL 装配**（它们没有 D-MMR 档位覆盖，进池会把整轮打停 rc=3）——但**必须显式记账**：
+    # meta 里点名 + 计数，且 bars 里真的没有它们。⚠️ 这是"多一条可见的跳过"，不是放宽：
+    # D-MMR 的 fail-closed 一字未改（跳过 = 不进本轮，不是"未覆盖也硬算"）。
+    _sk = meta.get("symbol_charset_skipped") or {}
+    ok("crypto:ALL 装配把非 ASCII 符号**显式跳过并记账**（D-MMR 一字未改）",
+       sorted(_sk.get("symbols") or []) == sorted(set(bad))
+       and _sk.get("reason") == "symbol_charset_unsupported"
+       and not (set(bad) & got),
+       f"skip={_sk.get('symbols')}；进 bars 的={sorted(set(bad) & got)}；装配 {meta.get('codes')} 只")
     ok("装配 meta 自报符号数一致", meta["codes"] == len(got), (meta["codes"], len(got)))
 
 

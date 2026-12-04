@@ -1,46 +1,51 @@
 # -*- coding: utf-8 -*-
 """crypto_lsr_hyst_pnl_exit_1h — 多空比滞回 + 空头条件触发 + 按盈亏切换出场（10 币 / 1h）
 
-派生自 RD-Agent 多币赛道第二轮（run `20261120-070646`），因子源码
-`RD-Agent_workspace/1819626bbed243c1ab29e3497f6b3568/factor.py::calculate_lsr_hyst_shortpnl_tight_v6`。
-与第一轮那条线的三点不同 —— 这三点是它值得单独注册的理由：
+派生自 RD-Agent 多币赛道第二轮（run 20261120-070646），因子源码
+RD-Agent_workspace/1819626bbed243c1ab29e3497f6b3568/factor.py::calculate_lsr_hyst_shortpnl_tight_v6。
 
-1. **多空不对称**：多头几乎总在场（进场门槛很低），空头是**条件触发**
-   （`$lsr_pct ≥ 0.80` 且 `$oi_pct ≥ 0.90`，即散户极度看多 *且* 杠杆确实堆上去了）
-2. **出场按盈亏状态切换**：空头浮盈时等更深的回撤才平（阈值 0.30），
-   浮亏时更早认输（阈值 0.65）—— 相当于「让利润跑、把亏损截断」的阈值化写法
-3. 止损用 **2.5×ATR14**（主推版 3.5×）
+多空不对称
+----------
+1. 多头几乎长期在场（进场门槛很低：分位 ≤ 0.18），吃永续的长期正漂移；
+2. 空头**条件触发**（lsr_pct ≥ 0.80 且 oi_pct ≥ 0.90，即散户极度看多 *且* 杠杆确实堆上去了）；
+3. 空头出场按**浮动盈亏**切换阈值：浮盈时等更深回撤（0.30，让利润跑），浮亏时更早认输（0.65）。
 
-参数（源码常量）
-----------------
+参数（研究员常量，全部在信号生成脚本里；本文件只消费成品信号）
+------------------------------------------------------------
     LONG_ENTER 0.18   LONG_EXIT 0.55
     SHORT_ENTER_LSR 0.80   SHORT_ENTER_OI 0.90   SHORT_EXIT_OI 0.55
     SHORT_EXIT_LSR_PROFIT 0.30   SHORT_EXIT_LSR_UNDERWATER 0.65
     ATR_MULT 2.5
 
-信号来源 / 口径
-----------------
-信号由 `工作区/研究工场_多币赛道_20261119/_export_signals.py` 预计算，落
-`E:/A-data/_state/LSR信号/signal_lsr_hyst_shortpnl_tight_v6.parquet`（列 `ts_code/time/signal`）。
-该因子的敞口取值是 **{−1, 0, +1}**（不是 ±0.75），组合按 1/10 归一 ⇒ 引擎侧 `weight = 0.10`。
-
-已知读数（历史读数，不构成未来预期）
+信号来源 / 口径（2026-11-28 改造后）
 ------------------------------------
-研究层（maker 单边 2bp，2022-01~2026-11-18，10 币等权）：
-    1× 敞口 年化 54.33% / MDD −24.33% / Calmar 2.23 / 盈亏比 5.48 / 胜率 21.7% / 每笔期望 +0.703% / n=3,934
-    压到 −20.41% 风险预算后年化 **45.6%**（主推版同一算法下是 53.6%）
+信号由 工作区/LSR_hyst改造_20261128/_生成信号.py 从 **lake 一键复现**（此前是研究工场一次性脚本），
+列 ts_code/time/signal，取值 **{-1, 0, +1}**（目标敞口序列，不是边沿）⇒ 本文件负责压成边沿。
+组合按 1/10 归一 ⇒ 引擎侧 weight = 0.10（10 币等权满仓）。
 
-⇒ **它没有超过第一轮的主推版**。注册它是因为它代表另一条设计路线（条件做空 + 按盈亏调出场），
-   而第二轮 6 轮 21 个因子**全部**长在这个家族上、没有一个超过第一轮 —— 这是「继续加轮次
-   不会更好」的证据之一，不是「又找到一个更好的」。
+1h bar 口径：ts = 桶起点；LSR/OI 取桶内最后一笔 5m 观测（≈ :55，无未来）；分位 = rolling(720, min_periods=240)。
+
+🔴 ATR 硬止损曾失效（2026-11-28 实测，已修正）
+-----------------------------------------------
+v6 因子写 a_rel = ATR14(%) / close，把已按价格归一过的 ATR 再除一次价格 ⇒ 阈值 ≈ 5e-5（0.005%），
+实测多头 1463 次止损中位持仓 **2 根**（≈「任何逆向跳动就止损」），且严重依赖币价：BTC/ETH/BNB 触发、
+DOGE/ADA/XRP/NEAR/LINK 因币价低而**一次都不触发**。修正口径 = a_rel = ATR14 / close（ATR 本身即价格比）
+⇒ 2.5×ATR14 ≈ 2.4% 价格。两版信号都保留：signal_asis.parquet（复刻 v6）与 signal_atrfix.parquet（修正）。
+本文件不参与该判断，两种输入都能跑 —— 换 --params '{"signal_path": ...}' 即换输入。
 
 已知边界
 --------
-1. **胜率只有 21.7%**，靠 5.48 的盈亏比赚钱 —— 持仓体验会很差（连续小亏、偶尔大赚），
-   实际执行时容易在中途放弃，这一点必须在选它之前想清楚。
-2. 空头腿带 `$oi_pct ≥ 0.90` 条件，而 OI 历史在库里只有 75 天（本策略用的是研究期自建面板，
-   不依赖 lake 的 OI）⇒ **实盘时要自己维护 OI 序列**，不能只靠库里的 `metrics_5m`。
-3. 与主推版高度相关（同一 `$lsr_pct` 家族），不要两条一起上。
+1. 胜率低（研究层 21.7%），靠盈亏比赚钱 ⇒ 持仓体验差，执行时易中途放弃；
+2. 空头腿依赖 OI 序列（crypto.metrics_5m.sum_open_interest，实测 10 币自 2021-12-01 起覆盖率 ~100%）；
+   旧文档写「库内 OI 只有 75 天」指的是 crypto.open_interest 表，该结论对 metrics_5m 不成立；
+3. 与主推版 crypto_lsr_step_reversal_1h 同一 lsr_pct 家族、高度相关，不要两条一起上。
+
+运行期守卫（2026-11-28 新增，全部 fail-closed）
+-----------------------------------------------
+* weight ∈ (0, 1]、leverage > 0；signal_path 必填（空 ⇒ bad_args）；
+* 信号表覆盖校验：币数必须等于 CONFIG.universe、min(time) ≤ period[0]、max(time) ≥ period[1]，
+  signal_rows > 0 时还核对行数 —— 换错信号表/缺币/区间不符会**立刻拒跑**，
+  而不是静默按 0 成交出一份假读数（strict_coverage=false 可关，但会把这类错误降级为静默）。
 """
 CONFIG = {
     "name": "crypto_lsr_hyst_pnl_exit_1h",
@@ -55,24 +60,47 @@ CONFIG = {
         "ADAUSDT,LINKUSDT,NEARUSDT,ZECUSDT",
     ],
     "params": {
-        "weight": 0.10,      # 1.0 敞口 / 10 只
+        "weight": 0.10,          # 1.0 敞口 / 10 只
         "leverage": 1.0,
         "signal_path": "",
+        "signal_rows": 0,        # >0 时核对信号表行数（换表必填，防「同名不同内容」）
+        "strict_coverage": True, # 信号表覆盖校验开关（关掉只是把错误变静默，不建议）
     },
 }
 
 REQUIRES = {"fields": [], "warmup_bars": 0}
 
-# 🔴 自包含契约（门禁「策略契约」④）+ D1：策略文件里**不许** import / `__file__` / 绝对路径字面量。
-#    信号表路径一律由调用方注入：`CONFIG["params"]["signal_path"]`，或 CLI `--params '{"signal_path": "..."}'`。
+# 🔴 自包含契约（门禁「策略契约」④）+ D1：策略文件里**不许** import / __file__ / 绝对路径字面量。
+#    信号表路径一律由调用方注入：CONFIG["params"]["signal_path"]，或 CLI --params。
 DEFAULT_SIGNAL = ""
+
+
+def _universe_symbols():
+    """CONFIG.universe 的 "crypto:A,B,C" 形式 → 币列表。"""
+    out = []
+    for item in CONFIG.get("universe") or []:
+        s = str(item)
+        if ":" in s:
+            s = s.split(":", 1)[1]
+        out.extend([x.strip() for x in s.split(",") if x.strip()])
+    return out
+
+
+def _check_params():
+    w = float(CONFIG["params"]["weight"])
+    lev = float(CONFIG["params"]["leverage"])
+    if not (0.0 < w <= 1.0):
+        raise ValueError(f"bad_args: params.weight 须在 (0, 1]，得到 {w}")
+    if lev <= 0:
+        raise ValueError(f"bad_args: params.leverage 须 > 0，得到 {lev}")
+    return w, lev
 
 
 def signals(ctx):
     r"""JOIN 预计算敞口表 → **边沿信号**（只在仓位变化那根发一条）。
 
     引擎语义是「逐 bar 动作」不是「目标仓位」：同一段持仓里每根都发 ±1 会被当成反复加仓
-    （实测可用现金 1.3 万时试图开 27 万名义的单、拒单率 50%）。这里用 `lag()` 把
+    （实测可用现金 1.3 万时试图开 27 万名义的单、拒单率 50%）。这里用 lag() 把
     「目标仓位序列」压成边沿：建仓 ±1 / 平仓 0 / 直接翻向发反向 ±1 / 其余 NULL。
     """
     fp = str(CONFIG["params"].get("signal_path") or "").replace("\\", "/") or DEFAULT_SIGNAL
@@ -82,17 +110,49 @@ def signals(ctx):
             "（回测/实盘用 --params '{\"signal_path\": \"<...>.parquet\"}'）；"
             "策略文件写死绝对路径会同时违反 D1 与「策略自包含」契约"
         )
+    w0, lev = _check_params()
+
+    # ---- 覆盖守卫（fail-closed）：换错表/缺币/区间不符 ⇒ 拒跑，不静默按 0 成交出假读数 ----
+    if bool(CONFIG["params"].get("strict_coverage", True)):
+        chk = ctx.sql(
+            "SELECT count(*) AS n_rows, count(DISTINCT ts_code) AS n_sym,"
+            " min(time) AS t0, max(time) AS t1,"
+            " count(DISTINCT signal) AS n_val FROM read_parquet('%s')" % (fp.replace("'", "''"),)
+        )
+        r = chk.iloc[0]
+        want = _universe_symbols()
+        p0, p1 = str(CONFIG["period"][0]), str(CONFIG["period"][1])
+
+        def _d8(d):
+            return "-".join([d[0:4], d[4:6], d[6:8]])
+
+        t0, t1 = str(r["t0"])[:10], str(r["t1"])[:10]
+        if int(r["n_sym"]) != len(want):
+            raise ValueError(
+                "bad_args: 信号表币数 %d != CONFIG.universe %d（缺币会静默少腿）: %s"
+                % (int(r["n_sym"]), len(want), fp)
+            )
+        if t0 > _d8(p0) or t1 < _d8(p1):
+            raise ValueError(
+                "bad_args: 信号表区间 [%s, %s] 未覆盖 period [%s, %s]: %s"
+                % (t0, t1, _d8(p0), _d8(p1), fp)
+            )
+        want_rows = int(CONFIG["params"].get("signal_rows") or 0)
+        if want_rows > 0 and int(r["n_rows"]) != want_rows:
+            raise ValueError(
+                "bad_args: 信号表行数 %d != params.signal_rows %d（同名不同内容？）: %s"
+                % (int(r["n_rows"]), want_rows, fp)
+            )
+        if int(r["n_val"]) > 3:
+            raise ValueError("bad_args: 信号表取值超出 {-1,0,+1}: %s" % (fp,))
+
     fp = fp.replace("'", "''")
-    w0 = float(CONFIG["params"]["weight"])
-    lev = float(CONFIG["params"]["leverage"])
     return ctx.sql_signal(f"""
     WITH s AS (
       SELECT ts_code, time, CAST(signal AS INTEGER) AS sig
       FROM read_parquet('{fp}')
       -- 🔴 键完整性守卫（2026-11-24）：ts_code / time 正是下一段 PARTITION BY / ORDER BY
-      --    的键，出现 NULL 会把行划进 NULL 组 ⇒ 边沿信号静默错位。信号表 427,920 行 ×
-      --    3 列（1.2MB）本身无内存风险，这条只拦脏数据；实测该表 0 行被过滤，
-      --    edges 输出与不加谓词逐行相同（工作区/_devmem_20261124/_parity_lsr_sql.py）。
+      --    的键，出现 NULL 会把行划进 NULL 组 ⇒ 边沿信号静默错位。实测该表 0 个 NULL 键。
       WHERE ts_code IS NOT NULL AND time IS NOT NULL
     ), seq AS (
       SELECT ts_code, time, sig,

@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_lsr_k1e_1h",
+    "status": "candidate",
+    "date": "2026-11-29",
+    "code_sha256": "fd6bc3868c993717d8fd0d50542b31b66f1b28125823998ec83043070ae9b2eb",
+    "note": "2026-11-29 老板令「注册吧」⇒ 把两线对比实验的胜出过滤版 K1e 注册为家族 lsr 的**迭代版**（versions/，status=candidate，不是正式注册版）。代码与正式版 crypto_lsr_acd_1h 逐字相同，只换输入信号表 signal_K1e.parquet（入场追加 24h LSR 变化分位同向确认，FLOW_LONG=0.35 / FLOW_SHORT=0.75）。三条合格线全过（夏普 1.5898 / MDD −17.91% / alpha +45.41% t=3.80）。🔴 当前不可部署：信号来自外部 parquet，容器部署只传单 .py。"
+  },
+  "logic": "同族拥挤度 + 滞回状态机，在正式版 ACD 的入场条件上再叠一道「变化方向」确认：账户数多空比的 720 根 1h 滚动分位衡量多头拥挤度（低位开多吃永续正漂移），并额外要求过去 24 小时多空比变化的滚动分位同向（多头要变化也处在低位 = 拥挤在退潮，空头要变化处在高位 = 拥挤在加速）。空头另有三道闸（高波动、BTC 急涨、BTC 相对均线过热都不空）与 OI 高位条件。出场按浮动盈亏切换阈值并叠加 2.5×ATR14 逆向硬止损。超额来源：拥挤度极值处的均值回复 + 多头长期吃永续正漂移；K1e 相对 ACD 的改善主要来自把出手频次降到 2,483 笔（开仓数），而不是筛掉亏钱单（被拦下的单实测均值 +992 元/笔、反而更赚）。失效环境：震荡市里多头腿被反复磨（胜率 ~33%），OI 断供时空头腿退化为纯多头。",
+  "entry": [
+    "信号不由本文件计算：signals() 只读外部预计算表 read_parquet('{signal_path}') 的 ts_code/time/signal 三列（生成脚本 = 工作区/核心信号_20261129/_核心_生成.py，K1 模式，FLOW_LONG=0.35 / FLOW_SHORT=0.75）",
+    "多头进场（信号 +1）：多空比分位 ≤ 0.18（LONG_ENTER）且 dl24 分位 ≤ 0.35（FLOW_LONG）",
+    "空头进场（信号 −1）：多空比分位 ≥ 0.80 且 持仓量分位 ≥ 0.90 且 oi_chg24 > 0，且 dl24 分位 ≥ 0.75（FLOW_SHORT），且三道闸全过：ATR14/close < 3%、BTC 24h 涨幅 ≤ 5%、BTC 相对 720 根均线偏离 ≤ +10%",
+    "dl24 = (lsr − lsr.shift(24)) 再做 rolling(720, min_periods=240).rank(pct=True)；lsr_pct / oi_pct 同为 rolling(720, min_periods=240).rank(pct=True)",
+    "引擎只认边沿：sig <> 0 AND (prev IS NULL OR prev = 0 OR sign(sig) <> sign(prev))；每标的在 min(time) 发一行 0 仓初始化"
+  ],
+  "exit": [
+    "多头出场：多空比分位回升到 ≥ 0.55（LONG_EXIT）⇒ 清仓",
+    "空头出场：持仓量分位回落到 ≤ 0.55；浮盈时多空比分位阈值收紧到 0.30、浮亏时放宽到 0.65（盈亏切换出场线）",
+    "硬止损：2.5 × ATR14 逆向（ATR_MULT），量纲 = ATR14/close ⇒ 阈值 ≈ 2.4% 价格",
+    "本文件 manage() 不参与出场计算；出场全部由信号表 + 引擎边沿规则决定"
+  ],
+  "params": {
+    "weight": {
+      "type": "float",
+      "default": 0.1,
+      "desc": "单标的仓位权重（占权益比例）。0.10 = 单币满仓 10% 权益（10 只等权）。K1e 实测 MDD −17.91%，风险线内仍有余量 2.50pp"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 2,
+      "desc": "交易所杠杆倍数（币安语义，只压保证金占用、不改名义敞口）。2.0 把满仓时保证金峰值压到 ~50%，避免拒单"
+    },
+    "signal_path": {
+      "type": "str",
+      "default": "",
+      "desc": "外部预计算信号表（parquet）路径，默认空串 ⇒ signals() 直接 raise bad_args（fail-closed）。本版输入 = 工作区/核心信号_20261129/signal_K1e.parquet"
+    },
+    "signal_rows": {
+      "type": "int",
+      "default": 0,
+      "desc": ">0 时校核信号表行数（覆盖守卫的一部分）；换表必填，防同名不同内容。signal_K1e 实测 427,920 行"
+    },
+    "strict_coverage": {
+      "type": "bool",
+      "default": true,
+      "desc": "覆盖守卫开关：币数 == CONFIG.universe、min(time) ≤ period[0]、max(time) ≥ period[1]、可选行数、|distinct signal| ≤ 3；关掉等于把换错表降级为静默 0 成交"
+    }
+  },
+  "data": [
+    "信号来源（硬依赖）：外部 parquet（ts_code/time/signal），文件缺失 ⇒ bad_args",
+    "底层因子数据（生成脚本侧）：ducklake_crypto_v2 的 metrics_5m（count_long_short_ratio + sum_open_interest）+ kline(freq=1h，算 ATR14 与 BTC 趋势闸)",
+    "K 线时间轴：bars=crypto:1h（UTC naive、ts = 桶起点），warmup_bars=0",
+    "资金费：funding=live（全周期净支出约 12,284 元 @ w0.10）",
+    "标的集：CONFIG.universe 10 币显式清单（裸代码、pit=false ⇒ 有存活偏差）；窗口 period=[20220101, 20261118]"
+  ],
+  "risk": {
+    "止损": "2.5 × ATR14 逆向（ATR14/close ⇒ ≈2.4% 价格）+ 盈亏切换出场线；在信号生成脚本内实现，引擎侧无止损列",
+    "杠杆": "leverage=2.0 只压保证金占用（gross_mean 0.427 / margin_mean 0.201）；研究期 1× 敞口评 alpha",
+    "资金费": "funding=live 按真实资金费入账（12,283.65 元全周期净支出）",
+    "保证金": "isolated（逐仓），强平口径见引擎加密档位表（末档上限 5,000,000 USDT/单笔名义）",
+    "已知脆弱点": "胜率 33%；闸门拦下的是赚钱单（均值 +992 元/笔），收益下降 85.3pp 换 3.81pp 回撤；MDD 改善集中在单一回撤窗（样本=1）；宇宙存活偏差；单窗口无样本外"
+  },
+  "monitor": {
+    "预期持有": "多头腿数天~数十根 1h（回撤窗内被止损打散），空头腿数小时~数天",
+    "预期成交": "全周期 4,961 笔成交 / 开仓 2,483 笔；月均约 42 笔开仓",
+    "关键告警": "① signal_path 未提供或覆盖校验不过 ⇒ bad_args；② 空头信号长期为 0 ⇒ 查 OI 断供；③ 胜率 33% 是设计形态；④ 保证金峰值接近 100% 会触发拒单"
+  },
+  "notes": "全周期回测（20220101~20261118，fill_mode=next_open、capital 100k、converge 4、exit_fill=taker、含资金费；2026-11-29 实测）：**+935,443.66 元（+935.44%）/ 夏普 1.5898 / MDD −17.91% / 成交 4,961 / 胜率 33.09%**；alpha 对同池等权 +45.41%(t=3.80)、对 BTC +46.84%(t=3.60)，beta 0.311/0.347 ⇒ 三条线全过（本族首个）。run = `报告/回测/crypto_lsr_k1e/20261129_121736_20220101-20261118_full`。对照：正式版 ACD 同口径 +1,020,173.96 元（+1,020.17%）/ 1.6184 / MDD −21.72%（不合格）。"
+}

@@ -8,8 +8,8 @@ r"""数据库挂载正本 —— 直连消费模式的统一连接层（2026-09-
 - attach_fin(con)   财务库 ducklake_fin（只读；2026-09-29 由 financial.duckdb 迁入，MVCC 无写时独占）
 - attach_idx(con)   指数日线库 ducklake_idx（只读；2026-09-29 由 index.duckdb 迁入）
 - index_attach_sql()  同上，但返回可拼进多语句 SQL 串的 ATTACH 语句（study 等批量 SQL 用）
-- attach_ind(con)   指标库 ducklake_ind（只读；2026-09-29 由 indicators.duckdb 迁入，
-  旧只读镜像 mirror\indicators.duckdb 随之退役）；形态解析见 ind_spec()
+- attach_ind(con)   指标库 ducklake_ind（只读；2026-09-29 由 indicators.duckdb 迁入（旧单体库 2026-09-29 已删），
+  旧只读镜像 mirror\indicators.duckdb 随之退役；旧单体库 indicators.duckdb 2026-09-29 已删，legacy 回落不可用）；形态解析见 ind_spec()
 - ~~attach_bt / bt_spec~~  **已删除**（2026-10-01 全项目 review）：回测冻结 K 线库
   ducklake_bt 已于 2026-09-29 退役删除，`bars="kline"` 现 fail fast（文案指向 `bars="lake"`）；
   原 docstring 与 sources.py 仍引用这两个不存在的函数（悬空引用，已一并清理）。
@@ -43,7 +43,7 @@ POINT_REBUILD_CMD = r'E:\A-data\.venv\Scripts\python.exe E:\A-data\scripts\v2\�
 
 # ---- 指数日线库（ducklake_idx，2026-09-29 由 index.duckdb 迁入）----
 # 元数据单一来源 = v2 共享层 lakedb（scripts\v2\lakedb.py，只读引用不改它）：
-# 路径写两处必然有一处漏改；顺带继承它的 ADATA_DB_MODE=legacy 回落开关（回滚一行）。
+# 路径写两处必然有一处漏改；顺带继承它的 ADATA_DB_MODE=legacy 回落开关（🔴 旧库 2026-09-29 已删，通道停用）。
 def _lakedb():
     """取 v2 共享层 lakedb（该目录不在包路径内，按需入 sys.path；import 有模块缓存）。"""
     import sys
@@ -58,23 +58,23 @@ def _lakedb():
 _IDX = _lakedb().LAKES["idx"]
 IDX_CATALOG = str(_IDX.catalog).replace("\\", "/")
 IDX_DATA = str(_IDX.data).replace("\\", "/")
-IDX_LEGACY = str(_IDX.legacy).replace("\\", "/")   # 旧 E:\A-data\index.duckdb —— 保留作回滚，勿删
+IDX_LEGACY = str(_IDX.legacy).replace("\\", "/")   # 旧 E:\A-data\index.duckdb —— 2026-09-29 已删，legacy 回落停用
 
 # ---- 财务库（ducklake_fin，2026-09-29 由 financial.duckdb 迁入）----
 _FIN = _lakedb().LAKES["fin"]
 FIN_CATALOG = str(_FIN.catalog).replace("\\", "/")
 FIN_DATA = str(_FIN.data).replace("\\", "/")
-FIN_DB = _FIN.legacy        # 旧 E:\A-data\financial.duckdb —— 保留作回滚，勿删
+FIN_DB = _FIN.legacy        # 旧 E:\A-data\financial.duckdb —— 2026-09-29 已删，legacy 回落停用
 
-# ---- 指标库（ducklake_ind，2026-09-29 由 indicators.duckdb 迁入）----
-# 旧口径：消费侧连 ⑨b 手工刷新的只读镜像 mirror\indicators.duckdb —— 那是"单体库写时独占、
+# ---- 指标库（ducklake_ind，2026-09-29 由 indicators.duckdb 迁入；旧单体库 2026-09-29 已删）----
+# 旧口径：消费侧连 ⑨b 手工刷新的只读镜像 mirror\indicators.duckdb（旧单体库 indicators.duckdb 2026-09-29 已删，通道停用）—— 那是"单体库写时独占、
 # 常驻读者会挡住 build-ind"的绕行方案；DuckLake 原生 MVCC 读写并发，镜像失去存在理由，
-# 消费侧默认改挂权威 lake（镜像目录退役；旧单体库 indicators.duckdb 保留作回滚，勿删）。
+# 消费侧默认改挂权威 lake（镜像目录退役；旧单体库 indicators.duckdb 2026-09-29 已删，legacy 回落停用）。
 _IND = _lakedb().LAKES["ind"]
 IND_LAKE_DIR = str(_IND.catalog.parent).replace("\\", "/")   # E:/A-data/ducklake_ind
 IND_CATALOG = str(_IND.catalog).replace("\\", "/")
 IND_DATA = str(_IND.data).replace("\\", "/")
-IND_LEGACY = str(_IND.legacy).replace("\\", "/")   # E:/A-data/indicators.duckdb
+IND_LEGACY = str(_IND.legacy).replace("\\", "/")   # E:/A-data/indicators.duckdb（2026-09-29 已删，legacy 回落停用）
 # 消费侧覆盖开关：以 .duckdb 结尾 → 旧单体库（回滚/对拍）；否则视为 DuckLake 目录；未设 → 权威 lake
 IND_DB_ENV = "STRATEGY_IND_DB"
 
@@ -113,8 +113,8 @@ def attach_fin(con) -> None:
 def attach_idx(con, alias: str = "idx") -> str:
     """指数日线库（ducklake_idx）只读挂载（AS idx；查询用 idx.idx_day 前缀）。
 
-    2026-09-29 由单体 index.duckdb 迁入 DuckLake；ADATA_DB_MODE=legacy 时由 lakedb
-    自动回落旧 index.duckdb（回滚一行；旧库保留勿删）。已挂则跳过（幂等）。
+    2026-09-29 由单体 index.duckdb 迁入 DuckLake；ADATA_DB_MODE=legacy（🔴 已停用：旧库 2026-09-29 已删）时由 lakedb
+    自动回落旧 index.duckdb（🔴 旧库 2026-09-29 已删，通道停用）。已挂则跳过（幂等）。
     """
     return _lakedb().lake_attach(con, "idx", alias=alias, ro=True)
 
@@ -125,7 +125,7 @@ def index_attach_sql(alias: str = "idx", catalog: str | None = None,
 
     默认挂权威库 lakedb.LAKES["idx"]；显式给 catalog（+可选 data）时挂指定 lake
     —— 对拍/临时 lake 用（data 省略则取 catalog 同级的 data\）。
-    ADATA_DB_MODE=legacy 且未显式指定 catalog → 回落旧 index.duckdb（回滚一行）。
+    ADATA_DB_MODE=legacy 且未显式指定 catalog → 回落旧 index.duckdb（🔴 旧库 2026-09-29 已删，通道停用）。
     """
     if catalog is not None:
         cat = os.fspath(catalog).replace("\\", "/")
@@ -148,8 +148,8 @@ def _q(s: str) -> str:
 def ind_spec() -> tuple[str, str, str | None]:
     """指标库形态**运行时**解析 → (mode, target, data)；mode ∈ {"lake", "legacy"}。
 
-    - `STRATEGY_IND_DB` 未设 → 权威 lake `ducklake_ind`（`ADATA_DB_MODE=legacy` 时回落旧单体库）；
-    - 以 `.duckdb` 结尾 → 单体库文件（旧形态，只读挂载；回滚/对拍用，如 indicators.duckdb）；
+    - `STRATEGY_IND_DB` 未设 → 权威 lake `ducklake_ind`（`ADATA_DB_MODE=legacy` 通道已停用：旧单体库 2026-09-29 已删）；
+    - 以 `.duckdb` 结尾 → 单体库文件（旧形态，只读挂载；🔴 该回滚/对拍通道已停用——旧单体库 2026-09-29 已删（如 indicators.duckdb））；
     - 其它 → 视为 DuckLake 目录（目录内须有 `catalog.db` + `data\\`）。
 
     每次调用读环境变量（不缓存），环境变量在进程内后设也生效。

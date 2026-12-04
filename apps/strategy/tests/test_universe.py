@@ -2,8 +2,8 @@
 r"""universe 测试（方案 §5.7）：语法校验 / 解析与指纹 / loader 集成 / Rust 规则对拍。
 
 跑法：%PY% E:\A-data\apps\strategy\tests\test_universe.py
-池库（2026-09-29 起 DuckLake：E:\A-data\ducklake_pools\catalog.db；ADATA_DB_MODE=legacy
-回落旧 pools.duckdb）缺席时相关用例打印 SKIP（语法用例不依赖库）。
+池库（2026-09-29 起 DuckLake：E:\A-data\ducklake_pools\catalog.db；ADATA_DB_MODE=legacy（🔴 已停用：旧库 2026-09-29 已删）
+回落旧 pools.duckdb；旧库 2026-09-29 已删，通道停用）缺席时相关用例打印 SKIP（语法用例不依赖库）。
 """
 from __future__ import annotations
 
@@ -141,11 +141,11 @@ def main() -> int:
 
         expect_bad("池不存在", lambda: resolve(["pool:ghost"], "20200101", "20210101"), "池不存在")
 
-    print("[3b] legacy 回落路径（ADATA_DB_MODE=legacy 走旧 pools.duckdb）")
+    print("[3b] legacy 回落路径（ADATA_DB_MODE=legacy 走旧 pools.duckdb；旧库 2026-09-29 已删 ⇒ 预期 SKIP）")
     if not (has_db and os.path.exists(POOLS_LEGACY)):
         # 2026-10-01 全项目 review #29：原为 `[SKIP] 旧池库不存在`，而 `pools.duckdb`
         # 已于 2026-09-29 随 DuckLake 迁移**删除** → 该用例永久 SKIP，
-        # `ADATA_DB_MODE=legacy` 形态开关名义存在、实际零覆盖（坏了没人知道）。
+        # `ADATA_DB_MODE=legacy` 形态开关名义存在、实际零覆盖（坏了没人知道）。旧库 2026-09-29 已删 ⇒ 该通道彻底不可用。
         # 改为显式断言「旧库已退役、该形态不再支持」—— 覆盖从"没有"变成"锁住退役事实"：
         # 若哪天有人把旧库恢复回来却没同步这里，本断言会失败提醒复核。
         # 显式验证"设了形态开关也不会去读已删的旧库"（lakedb 的 legacy 分支已随旧库删除失效）

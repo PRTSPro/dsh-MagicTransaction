@@ -56,6 +56,13 @@ pub struct Metrics {
     pub sharpe: f64,       // mean/std × √ANNUAL_DAYS（rf=0）
     pub obs: usize,        // 收益观测数（权益点数 − 1）
     pub annual_days: f64,
+    /// 权益是否**曾经穿零**（≤0）—— 三域共有标记（DEF-20261110-85，2026-11-30）。
+    ///
+    /// 为什么进 `Metrics` 而不只留 `ever_nonpositive()` 这个自由函数：加密域一直有
+    /// `bankrupt` 标记，A 股/ETF 用**同一套** `perf::metrics` 却拿不到任何提示 ——
+    /// 穿零后 `annualized` / `max_drawdown` 会给出天文数/大于 100% 的垃圾读数，
+    /// 而报告里看不出该不该信。字段化后三域产物逐字同名（`perf.equity_negative`）。
+    pub equity_negative: bool,
 }
 
 /// 由日级权益序列（升序，含首点）与初始资金计算绩效指标。
@@ -77,6 +84,9 @@ pub fn metrics_with_days(equity: &[f64], initial: f64, annual_days: f64) -> Metr
         annual_days,
         ..Default::default()
     };
+    // 🔴 DEF-20261110-85：**先判穿零**，再做任何收益计算 —— 短序列（<2 点）也要有这个标记
+    //    （那时其余指标全是缺省 0，唯独"权益穿零"是**已知事实**，不能因为早退就丢掉）。
+    m.equity_negative = ever_nonpositive(equity);
     if equity.len() < 2 || initial <= 0.0 {
         return m;
     }
@@ -128,8 +138,7 @@ mod tests {
 
     #[test]
     fn nonpositive_equity_is_detected() {
-        // F-02 的守门判据：加密域用它把"已穿零"标出来（A 股恒 false）
-        assert!(ever_nonpositive(&[100.0, -1.0, 50.0]));
+        // F-02 的守门判据：加密域用它把"已穿零"标出来（A 股恒 false）        assert!(ever_nonpositive(&[100.0, -1.0, 50.0]));
         assert!(ever_nonpositive(&[100.0, 0.0]));
         assert!(!ever_nonpositive(&[100.0, 1e-9, 50.0]));
     }
@@ -175,5 +184,31 @@ mod tests {
             "夏普应按 √(365/244) 缩放，实际比值 {ratio}"
         );
         assert!((c.annualized / a.annualized - 365.0 / 244.0).abs() < 1e-12);
+    }
+
+    /// **DEF-20261110-85 判据**：穿零标记必须是 `Metrics` 的**字段**（不是只有自由函数），
+    /// 三域共用同一装配点 ⇒ 产物里 `perf.equity_negative` 逐字同名。
+    ///
+    /// **能变红**：把 `m.equity_negative = ever_nonpositive(equity);` 删掉（退回"只有
+    /// 加密有 bankrupt"的老状态）⇒ 第一条断言立刻红。
+    #[test]
+    fn equity_negative_is_a_metrics_field_for_all_domains() {
+        // ① 权益穿零（加密域实测形态：1e6 → −425,000 → 1e6）⇒ 字段为真
+        let eq_bad = [1_000_000.0, -425_000.0, 1_000_000.0];
+        assert!(
+            metrics(&eq_bad, 1_000_000.0).equity_negative,
+            "穿零必须为真"
+        );
+        assert!(metrics_with_days(&eq_bad, 1_000_000.0, 365.0).equity_negative);
+        // ② 恰好在 0（也属穿零，不是"接近"）
+        assert!(metrics(&[100.0, 0.0], 100.0).equity_negative);
+        // ③ A 股/ETF 的正常曲线恒假（否则每个 run 都被标脏）
+        assert!(!metrics(&[100.0, 101.0, 99.5, 103.0], 100.0).equity_negative);
+        // ④ 短序列（<2 点，早退回缺省）也必须带着这个已知事实
+        assert!(
+            metrics(&[-1.0], 100.0).equity_negative,
+            "早退不许丢掉穿零标记"
+        );
+        assert!(!metrics(&[100.0], 100.0).equity_negative);
     }
 }

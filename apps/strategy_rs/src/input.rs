@@ -470,7 +470,8 @@ pub const DECISION_FIELD_SPECS: &[DecisionFieldSpec] = &[
         //    语义对期货是成立的（名义额 / 权益），所以不是"不适用"而是**能力缺口**；
         //    补实现要先定保证金口径，属功能单，本格保持 false（fail-closed 而不是静默忽略）。
         fut: false,
-        hint: "期货暂未实现 `weight`（要先定「保证金占用 vs 名义额/权益」的口径，属功能单）；\
+        hint: "期货暂未实现 `weight`，且**已登记为不做**（DEF-20261110-95；理由/重新开启条件见\
+               `.agents\\docs\\策略层契约.md` §8.1：口径未定 = 名义/权益 vs 保证金/权益）；\
                本域请用 `qty`（整手）或 `frac`（占可用资金的保证金比例）",
     },
     DecisionFieldSpec {

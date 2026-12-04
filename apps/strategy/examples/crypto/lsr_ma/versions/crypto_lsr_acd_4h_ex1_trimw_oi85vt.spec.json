@@ -1,0 +1,127 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_lsr_acd_4h_ex1_trimw_oi85vt",
+    "status": "candidate",
+    "date": "2026-12-04",
+    "code_sha256": "e29743e7673504234111af082c7ebbe71f38597e9034f518ac7fd19d2aa86c22",
+    "note": "2026-12-04 老板令「自由迭代、目标夏普 3、可改任何环节」后的探索胜出件。父版 = 迭代件 crypto_lsr_acd_4h_ex1_trimw_oi85（其父版 = 正式件 crypto_lsr_acd_4h_ex1_trimw）。相对父版只有一处改动：新增市场波动率目标化 _vol_scale，按 k(t)=clip(ref/vol60, 0.5, 1.35) 缩放每个信号行给的 weight；入场/出场判定一字不动（信号边沿 2808/708/3472 与父版逐位相同）。⚠️ 常量 SHORT_ENTER_OI=0.90 保持不变，它只被 _edge_score（季度排除评分）使用。⚠️ 本件 IS/全窗 MDD 25.35% 超出现行 20.41% 硬线；老板 2026-12-04 明确批准把 MDD 门槛放宽到约 26% 后注册。判据正式演进记录（原值→新值→实测依据→回滚命令）属于 .agents/docs 文档域，须由开发模式补登 .agents/docs/history/域演进与审查记录.md。"
+  },
+  "logic": "与父版完全相同（LSR 拥挤度极值反转 + OI 闸 + 三道空头闸 + 季度排除 + MA 排列分档 + 浮盈减档 + 2.5ATR 止损），新增一层组合波动率目标化：把等权 10 币 4h 篮子按 UTC 日聚合成日收益，取 60 日已实现波动 vol60 与其扩张中位数 ref，令 k=clip(ref/vol60, 0.5, 1.35)，再把每行信号的 weight 乘上 k。全序列只向后看（vol/ref 只用完整日，且序列 shift(1) 后索引再后移一天 ⇒ 实际滞后 2 个完整日）。目的：低波动期加仓、高波动期减仓，把夏普从 2.388 抬到 2.541。",
+  "entry": [
+    "数据来源 = bars（4h）+ CONFIG.crypto_columns 的 lsr_last / oi_last；指标全部在策略内重算，不读外部 parquet",
+    "多头：lsr_pct <= 0.15 且该币当季未被排除",
+    "空头：lsr_pct >= 0.80 且 oi_pct >= 0.85 且 oi_chg24 > 0，且 ATR / BTC 24h / BTC 均线三道闸全过",
+    "开仓 target weight =（st=1 取 weight_bear=0.18，其余取 weight=0.15）× k(t)"
+  ],
+  "exit": [
+    "多头：lsr_pct >= 0.55；空头：oi_pct <= 0.55 或按浮盈/浮亏切换的 0.30/0.65",
+    "硬止损：2.5 x ATR14(4h) 逆向，在策略状态机内判定",
+    "减档：manage() 内浮盈 >= trim_at（0.0217）时 ctx.reduce 一次性减 trim_frac（1/3），每笔仅一次"
+  ],
+  "params": {
+    "weight": {
+      "type": "float",
+      "default": 0.15,
+      "desc": "多头排列与中间态的基础开仓目标权重（再乘 k(t)）"
+    },
+    "weight_bear": {
+      "type": "float",
+      "default": 0.18,
+      "desc": "空头排列时的基础开仓目标权重（再乘 k(t)）"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 2,
+      "desc": "保证金效率档，不改名义"
+    },
+    "trim_at": {
+      "type": "float",
+      "default": 0.0217,
+      "desc": "减档触发线（浮动收益率）"
+    },
+    "trim_frac": {
+      "type": "float",
+      "default": 0.3333333333,
+      "desc": "减档一次性平掉的份额比例，定稿 1/3"
+    },
+    "lookback": {
+      "type": "int",
+      "default": 720,
+      "desc": "季度排除评分的回看根数（4h），720 = 120 天"
+    },
+    "exclude_n": {
+      "type": "int",
+      "default": 1,
+      "desc": "每季度从 score<0 的币里排除几只（只禁新开仓）"
+    },
+    "short_enter_lsr": {
+      "type": "float",
+      "default": 0.8,
+      "desc": "空头开仓的 LSR 分位下限"
+    },
+    "short_enter_oi": {
+      "type": "float",
+      "default": 0.85,
+      "desc": "空头开仓的 OI 分位下限（承自父版 oi85；0.90 为正式件值）"
+    },
+    "short_require_oi_chg": {
+      "type": "bool",
+      "default": true,
+      "desc": "是否要求 oi_chg24>0"
+    },
+    "short_atr_max": {
+      "type": "float",
+      "default": 0.0592,
+      "desc": "空头 ATR 闸（ATR% 超此值不开空）；实测为空闸"
+    },
+    "short_btc_ret24_max": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "空头 BTC 24h 涨幅闸；实测为空闸"
+    },
+    "short_btc_ma_max": {
+      "type": "float",
+      "default": 0.1,
+      "desc": "空头 BTC 距 300 均线偏离闸；实测为真闸"
+    },
+    "vt_on": {
+      "type": "float",
+      "default": 1,
+      "desc": "波动率目标化开关（1 = 开，0 = 关且 weight 退回父版行为）"
+    },
+    "vt_win": {
+      "type": "float",
+      "default": 60,
+      "desc": "波动率估计窗（日），60 = 60 个 UTC 日"
+    },
+    "vt_lo": {
+      "type": "float",
+      "default": 0.5,
+      "desc": "缩放下限。放宽下限到 0.5 不改变读数（实测 0.5 与 0.7 逐位同值），保留余量"
+    },
+    "vt_hi": {
+      "type": "float",
+      "default": 1.35,
+      "desc": "缩放上限。前沿实测：[1.25] 夏普 2.524/MDD 24.24%；[1.35] 2.541/25.35%；[1.45] 2.549/25.97%，取 1.35 为「MDD≈26% 预算」内的点"
+    }
+  },
+  "data": [
+    "bars：crypto:4h，bars_warmup_bars=800",
+    "引擎可选列：crypto_columns = [lsr_last, oi_last]",
+    "资金费 funding=live；撮合 next_open + taker",
+    "不依赖任何外部 parquet"
+  ],
+  "risk": {
+    "仓位分档": "基础保证金 7.5%；weight 0.15 / weight_bear 0.18，再乘 k(t) ∈ [0.5, 1.35]",
+    "减档": "常数 1/3，每笔仅一次",
+    "止损": "2.5 x ATR14(4h)",
+    "预热": "bars_warmup_bars=800，覆盖季度评分 720+6 根回看",
+    "已知脆弱点": "1) IS 与全窗 MDD 25.35%，**超出现行 20.41% 硬线 4.94pp**，是老板 2026-12-04 批准放宽到约 26% 后注册的；2) 回撤恶化集中在 2023-04-16→2023-06-06（父版同期 -19.98%），根因是低波动末期放大仓位后遇波动骤升；3) 引擎 WARN「下单兑现率 status=unusable（DEF-20261023-03）」在父版同样出现，属已知伪警，但意味着逐 bar 改权重这一形态未被引擎精确表达，绝对读数有建模误差；4) OOS 单窗口存在预热起点伪影（2025 年季度排除算不出），与父版同口径可横比；5) 引擎口径夏普被预热段拉低，读窗口口径"
+  },
+  "monitor": {
+    "预期成交": "IS 2,808 回合 / 全窗 3,472 回合（与父版逐位相同，证明只改了规模没改信号）",
+    "关键告警": "1) 信号边沿数偏离 1092（IS）即说明入场逻辑被动过；2) MDD 超 26% 即视为失败；3) bars 缺 lsr_last/oi_last => 信号全 NaN（0 成交）"
+  },
+  "notes": "口径（本金 1000 USDT，fill=next_open / taker / crypto-anchor prev / converge=4，窗口口径）：IS 2022-01-01~2025-12-31 +4793.28% / 夏普 2.541130 / MDD 25.35% / 2,808 回合；OOS 2026-01-01~11-18 +116.99% / 2.648444 / 13.05% / 708 回合；全窗 2022-01-01~2026-11-18 +10960.93% / 2.576288 / 25.35% / 3,472 回合。父版（oi85）同口径：IS +3538.68%/2.387912/19.99%；OOS +92.89%/2.385565/13.47%；全窗 +7111.52%/2.399793/19.99%。verdict：OOS 三条线全合格；IS 与全窗仅 MDD 一条不合格（25.35% vs 20.41%，老板已批准放宽到约 26%），夏普与两条 alpha 线均合格（IS alpha +95.35% t=5.79 / 对 BTC +93.73% t=5.24）。"
+}

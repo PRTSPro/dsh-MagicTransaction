@@ -1,0 +1,143 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_lsr_acd_4h_ex1_trimw_oi85vt_s85_atr25",
+    "status": "candidate",
+    "date": "2026-12-04",
+    "code_sha256": "8bdbbcd9157a5eec6db69a8d065e9c5fb462a44c12bf8f0de0f36dc19f5ae1be",
+    "note": "2026-12-04 老板令「s85 做上线前测试」→ 参数邻域扫描发现 new_atr_mult 2.0→2.5 在 IS 与 OOS 两个窗口同时变好，老板令「试试」后注册。父版 = versions/crypto_lsr_acd_4h_ex1_trimw_oi85vt_s85（唯一差异：新空腿止损 2.0ATR → 2.5ATR）。★ IS/全窗 MDD 24.84%，落在老板批准的约 26% 预算内。"
+  },
+  "logic": "与父版 s85 完全一致（多头 = LSR 拥挤度反转 + OI 闸 0.85 + 季度排除 + MA 分档 + 浮盈减档 + 2.5ATR 止损 + 波动率目标化；空头 = 单一拥挤度空腿 lsr≥0.85 开、≤0.60 平）。唯一差异：新空腿的硬止损倍数 2.0 → 2.5 ATR，与多头腿的止损口径对齐。",
+  "entry": [
+    "多头：lsr_pct <= 0.15 且该币当季未被排除",
+    "空头：lsr_pct >= 0.85",
+    "开仓 weight =（st=1 取 0.18，其余 0.15）× k(t)，k = clip(ref/vol60, 0.5, 1.35)"
+  ],
+  "exit": [
+    "多头：lsr_pct >= 0.55；2.5xATR14 止损；浮盈 +2.17% 减 1/3（每笔一次）",
+    "空头：lsr_pct <= 0.60；**2.5xATR14 止损**（父版 2.0）"
+  ],
+  "params": {
+    "weight": {
+      "type": "float",
+      "default": 0.15,
+      "desc": "多头排列与中间态基础权重（再乘 k(t)）"
+    },
+    "weight_bear": {
+      "type": "float",
+      "default": 0.18,
+      "desc": "空头排列基础权重（再乘 k(t)）"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 2,
+      "desc": "保证金效率档"
+    },
+    "trim_at": {
+      "type": "float",
+      "default": 0.0217,
+      "desc": "减档触发线"
+    },
+    "trim_frac": {
+      "type": "float",
+      "default": 0.3333333333,
+      "desc": "减档份额（每笔一次）"
+    },
+    "lookback": {
+      "type": "int",
+      "default": 720,
+      "desc": "季度排除评分回看根数"
+    },
+    "exclude_n": {
+      "type": "int",
+      "default": 1,
+      "desc": "每季排除币数"
+    },
+    "short_mode": {
+      "type": "float",
+      "default": 1,
+      "desc": "空头腿形态：0=旧空腿、1=只用新空腿（默认）、2=两条并集"
+    },
+    "new_enter_lsr": {
+      "type": "float",
+      "default": 0.85,
+      "desc": "新空腿开仓 LSR 下限。邻域实测 0.80→2.676 / 0.85→2.677 / 0.88→2.521，0.80~0.85 是平台"
+    },
+    "new_exit_lsr": {
+      "type": "float",
+      "default": 0.6,
+      "desc": "新空腿平仓 LSR 上限"
+    },
+    "new_atr_mult": {
+      "type": "float",
+      "default": 2.5,
+      "desc": "新空腿止损 ATR 倍数（**本件唯一改动**）。2.0 时 IS 2.677283 / OOS 2.741901；2.5 时 IS 2.692712 / OOS 2.827224，两窗同时变好且 MDD 略降"
+    },
+    "short_enter_lsr": {
+      "type": "float",
+      "default": 0.8,
+      "desc": "旧空腿参数（short_mode=0/2 时生效，本件不生效）"
+    },
+    "short_enter_oi": {
+      "type": "float",
+      "default": 0.85,
+      "desc": "旧空腿参数（本件不生效）"
+    },
+    "short_require_oi_chg": {
+      "type": "bool",
+      "default": true,
+      "desc": "旧空腿参数（本件不生效）"
+    },
+    "short_atr_max": {
+      "type": "float",
+      "default": 0.0592,
+      "desc": "旧空腿参数（本件不生效）"
+    },
+    "short_btc_ret24_max": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "旧空腿参数（本件不生效）"
+    },
+    "short_btc_ma_max": {
+      "type": "float",
+      "default": 0.1,
+      "desc": "旧空腿参数（本件不生效）"
+    },
+    "vt_on": {
+      "type": "float",
+      "default": 1,
+      "desc": "波动率目标化开关"
+    },
+    "vt_win": {
+      "type": "float",
+      "default": 60,
+      "desc": "波动率估计窗（日）"
+    },
+    "vt_lo": {
+      "type": "float",
+      "default": 0.5,
+      "desc": "缩放下限"
+    },
+    "vt_hi": {
+      "type": "float",
+      "default": 1.35,
+      "desc": "缩放上限。🔴 硬边界：实测 1.5 时 manage 两遍管线 4/4 轮不收敛、fail-closed 读数不可用，**不得超过 1.35**"
+    }
+  },
+  "data": [
+    "bars：crypto:4h，bars_warmup_bars=800",
+    "引擎可选列：crypto_columns = [lsr_last, oi_last]",
+    "资金费 funding=live；撮合 next_open + taker",
+    "不依赖任何外部 parquet（已用隔离目录实跑验证逐位一致）"
+  ],
+  "risk": {
+    "仓位": "基础权重 0.15 / 0.18，再乘 k(t) ∈ [0.5, 1.35]",
+    "最小资金": "实测 capital 500 时拒单 0、300 时 22 笔（0.45%）⇒ 建议 ≥500 USDT",
+    "已知脆弱点": "1) verdict 按旧 20.41% 硬线判不合格（MDD 24.84%），但落在老板新批准的约 26% 内；2) 成交 4,871（IS），费用 6,411，换手高；3) OOS 仅 321 天；4) 滚动 12 个月夏普最差 0.131；5) 引擎 WARN 下单兑现率 unusable（DEF-20261023-03）与全族同形"
+  },
+  "monitor": {
+    "预期成交": "IS 4,871 / OOS 1,081 / 全窗 5,894",
+    "关键告警": "1) MDD 超 26% 即视为失效；2) manage 不收敛（converged=false）⇒ 读数不可用，不得当成通过；3) vt_hi 超过 1.35 会直接不收敛"
+  },
+  "notes": "口径（1000 USDT，next_open / taker / crypto-anchor prev / converge 4，窗口口径）：IS +9663.71% / 2.692712 / MDD 24.84% / 4,871 回合；OOS +137.40% / 2.827224 / 15.42% / 1,081 回合；全窗 +23349.48% / 2.714313 / 24.84% / 5,894 回合。父版 s85：2.677283 / 2.741901 / 2.691725（MDD 24.95%）。alpha 对同池 +121.04%（t=5.28）/ 对 BTC +120.78%（t=5.24）；beta 0.124。"
+}

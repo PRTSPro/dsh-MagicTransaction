@@ -124,6 +124,13 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("backup", "快照 / 恢复 / 锚点"),
 ];
 
+/// **已退役但仍登记**的子命令（DEF-20261110-29，2026-11-30）。
+///
+/// 保留登记的理由：老脚本/文档调 `md_tools mirror` 应得到明确的 `rejected` 说明，而不是
+/// "未知子命令"。但**不许**把退役项算进"在役子命令数"——`help --json` 里 `retired=true`，
+/// `data.n_active` 只数在役；`.agents\docs\CLI清单.md` §1 据此分列（11 在役 + 1 退役）。
+const RETIRED_SUBCOMMANDS: &[&str] = &["mirror"];
+
 fn usage_first_line() -> String {
     let names: Vec<&str> = SUBCOMMANDS.iter().map(|(n, _)| *n).collect();
     format!("usage: md_tools <{}> [...]", names.join(" | "))
@@ -308,12 +315,23 @@ pub(crate) fn n_lakes_in_service() -> usize {
 }
 
 /// `help --json` 的 data（机器可枚举子命令；2026-10-20 新增，**只加不改**）。
+///
+/// DEF-20261110-29（2026-11-30）：每条加 `retired`，并给 `n_active`（只数在役）——
+/// 此前退役的 `mirror` 与 11 个在役命令**平铺**在 `commands`/`n` 里，下游和文档只能靠
+/// summary 里的中文"（已退役）"猜；`n=12` 被读成"12 个可用功能"（CLI清单 §1 就那么写的）。
 fn commands_json() -> serde_json::Value {
     let rows: Vec<serde_json::Value> = SUBCOMMANDS
         .iter()
-        .map(|(name, summary)| serde_json::json!({"name": name, "summary": summary}))
+        .map(|(name, summary)| {
+            serde_json::json!({"name": name, "summary": summary,
+                               "retired": RETIRED_SUBCOMMANDS.contains(name)})
+        })
         .collect();
-    serde_json::json!({"commands": rows, "n": rows.len(), "usage_first": usage_first_line()})
+    let n_active = RETIRED_SUBCOMMANDS
+        .iter()
+        .fold(rows.len(), |acc, _r| acc.saturating_sub(1));
+    serde_json::json!({"commands": rows, "n": rows.len(), "n_active": n_active,
+                       "usage_first": usage_first_line()})
 }
 
 /// T0 历史迁移:按标的 5841 个 parquet → 月分区 + 当月按日
@@ -1376,11 +1394,13 @@ fn cmd_archive_month(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
 }
 
 /// mirror:生成业务库只读镜像,解耦"写时独占"与消费查询(2026-09-27 数据库优化 P0-1)。
-/// 独占窗口内 CHECKPOINT 落盘 → 持连接拷贝 .duckdb(.wal 残留则一并) → 原子上位;
-/// --verify 对拍 minute_1_adj 行数。镜像期间独占源库(连接全程持有),完成后立刻释放。
 /// 2026-09-29 退役：指标库已 DuckLake 化，消费侧直连 `ducklake_ind`（MVCC 并发读），
 /// 只读镜像失去存在理由。子命令名保留（旧脚本/文档仍可能调用），但一律 fail fast、
-/// 不再读写任何文件；退役前的实现保留在 `cmd_mirror_legacy` 备查（不参与分发）。
+/// 不再读写任何文件。
+/// 🔴 DEF-20261110-29（2026-11-30）：退役前的 ~137 行实现（`cmd_mirror_legacy`）**已删除**
+/// —— 它带着 `#[allow(dead_code)]` 被 clippy 放过、却永远不可达；git 有历史，不必留在源码里
+/// 当"备查"。退役状态改为**机器可判读**：`RETIRED_SUBCOMMANDS` + `help --json` 的 `retired`
+/// 字段 / `n_active` 计数（下游不必靠中文括注猜）。
 fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         out(
@@ -1394,142 +1414,6 @@ fn cmd_mirror(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 。指标库维护请用 md_tools lake-maintain,如需强制重建镜像请说明用途"
             .into(),
     )
-}
-
-/// 退役前的 mirror 实现（2026-09-29 起不再分发调用，保留备查）
-#[allow(dead_code)]
-fn cmd_mirror_legacy(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    // 2026-09-28 DuckLake 切换:minute_v2 镜像退役(lake 原生并发,无需副本);
-    // mirror 保留唯一职责 = indicators.duckdb 镜像(sim_train/strategy 只读长连接解耦 build-ind 写窗口)
-    let mut db = String::from("E:/A-data/indicators.duckdb");
-    let mut outp = String::from("E:/A-data/mirror/indicators.duckdb");
-    let mut verify = false;
-    let mut as_json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--db" => {
-                i += 1;
-                db = take_val(args, i, "--db")?;
-            }
-            "--out" => {
-                i += 1;
-                outp = take_val(args, i, "--out")?;
-            }
-            "--verify" => verify = true,
-            "--json" => as_json = true,
-            other => return Err(format!("bad_args: mirror 未知参数 {other}").into()),
-        }
-        i += 1;
-    }
-    if !Path::new(&db).exists() {
-        return Err(format!("rejected: 源库不存在: {db}").into());
-    }
-    let t0 = std::time::Instant::now();
-    // 独占检测:若源库被其他进程占用,open 即报锁错(db_locked)
-    let conn = Connection::open(&db)?;
-    harden(&conn)?;
-    conn.execute("CHECKPOINT", [])?;
-    // 必须先关连接再拷贝:rw 连接持有期间 DuckDB 的 Windows 文件句柄无共享位,
-    // 同进程 fs::copy 也会报 error 32(2026-09-27 实测)。拷贝窗口内若有写者闯入,
-    // --verify 的行数对拍会以不一致暴露 → 重跑即可。
-    drop(conn);
-    let parent = Path::new(&outp)
-        .parent()
-        .ok_or_else(|| format!("bad_args: --out 无父目录: {outp}"))?
-        .to_path_buf();
-    std::fs::create_dir_all(&parent)?;
-    let tmp = format!("{outp}.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(format!("{tmp}.wal"));
-    let bytes = std::fs::copy(&db, &tmp)?;
-    let mut wal_bytes: u64 = 0;
-    let src_wal = format!("{db}.wal");
-    if Path::new(&src_wal).exists() {
-        wal_bytes = std::fs::copy(&src_wal, format!("{tmp}.wal"))?;
-    }
-    // 原子上位:旧镜像先挪 .bak → tmp 上正 → 清 .bak(镜像被只读占用时 rename 报错 → db_locked)
-    let bak = format!("{outp}.bak");
-    let _ = std::fs::remove_file(&bak);
-    let _ = std::fs::remove_file(format!("{bak}.wal"));
-    if Path::new(&outp).exists() {
-        std::fs::rename(&outp, &bak)?;
-    }
-    std::fs::rename(&tmp, &outp)?;
-    if wal_bytes > 0 {
-        std::fs::rename(format!("{tmp}.wal"), format!("{outp}.wal"))?;
-    }
-    let _ = std::fs::remove_file(&bak);
-    let _ = std::fs::remove_file(format!("{bak}.wal"));
-    // 指标库镜像(2026-09-27 下游升级):同目录 indicators.duckdb 一并刷新,
-    // sim_train/strategy 的只读长连接从此与 build-ind 写入解耦;源不存在或源即指标库则跳过。
-    let mut ind_bytes: u64 = 0;
-    let ind_src = Path::new(&db)
-        .parent()
-        .map(|p| p.join("indicators.duckdb"))
-        .unwrap_or_default();
-    let ind_out = Path::new(&outp)
-        .parent()
-        .map(|p| p.join("indicators.duckdb"))
-        .unwrap_or_default();
-    if ind_src.exists() && ind_src != Path::new(&db) {
-        let ind_tmp = format!("{}.tmp", ind_out.to_string_lossy());
-        let ind_bak = format!("{}.bak", ind_out.to_string_lossy());
-        let _ = std::fs::remove_file(&ind_tmp);
-        let _ = std::fs::remove_file(&ind_bak);
-        if ind_out.exists() {
-            std::fs::rename(&ind_out, &ind_bak)?;
-        }
-        ind_bytes = std::fs::copy(&ind_src, &ind_tmp)?;
-        std::fs::rename(&ind_tmp, &ind_out)?;
-        let _ = std::fs::remove_file(&ind_bak);
-    }
-    let secs = t0.elapsed().as_secs_f64();
-    out(&format!(
-        "{} [mirror] {db} -> {outp} ({:.1} GB) + indicators({:.1} GB), {secs:.0}s, wal={wal_bytes}B",
-        ts(),
-        bytes as f64 / 2f64.powf(30.0),
-        ind_bytes as f64 / 2f64.powf(30.0)
-    ));
-    let rows = if verify {
-        // 对拍表随源库选择:indicators → ind_day,其余(如历史 minute_v2)→ minute_1_adj
-        let vtab = if db.ends_with("indicators.duckdb") {
-            "ind_day"
-        } else {
-            "minute_1_adj"
-        };
-        let cfg = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
-        let m = Connection::open_with_flags(&outp, cfg)?;
-        harden(&m)?;
-        let n_mir: i64 = m.query_row(&format!("SELECT COUNT(*) FROM {vtab}"), [], |r| r.get(0))?;
-        drop(m);
-        let cfg2 = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
-        let s = Connection::open_with_flags(&db, cfg2)?;
-        harden(&s)?;
-        let n_src: i64 = s.query_row(&format!("SELECT COUNT(*) FROM {vtab}"), [], |r| r.get(0))?;
-        drop(s);
-        if n_mir != n_src {
-            return Err(format!(
-                "rejected: 镜像对拍不一致 mirror={n_mir} src={n_src}(源库在镜像后有新写入?重跑 mirror)"
-            )
-            .into());
-        }
-        out(&format!("{} [mirror] verify: {vtab} {n_mir} 行一致", ts()));
-        n_mir
-    } else {
-        0
-    };
-    if as_json {
-        let data = json!({
-            "mode": "mirror", "out": outp, "bytes": bytes as i64,
-            "ind_bytes": ind_bytes as i64,
-            "wal_bytes": wal_bytes as i64, "seconds": secs, "verified": verify,
-            "rows_verified": rows,
-            "elapsed_ms": t0.elapsed().as_millis() as i64,
-        });
-        println!("{}", emit::ok("mirror", &data));
-    }
-    Ok(())
 }
 
 /// 进程入口：**先接统一日志**（契约 .agents\docs\日志系统.md §4.2）。

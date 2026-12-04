@@ -1,0 +1,108 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_lsr_acd_4h_ex1_trimw",
+    "status": "registered",
+    "date": "2026-12-04",
+    "code_sha256": "a3fd75ed54397d3fd7fea9f92455a63c75373383c1e3c9b8f314584e51a13b8c",
+    "note": "2026-12-04 经老板令（「正式上线的策略一定要是自包含的」）改为**自包含版**：不再读任何外部 parquet，信号全部在策略内由 bars + 引擎可选列 lsr_last/oi_last 重算。同日早先版本依赖外部 signal_4h_fix_st.parquet（sha 0ff4f592…），已由本版取代。自包含改造的对拍结果：IS 与全窗读数与原外部表版**逐位一致**（+3080.35%/2.310229/2679 笔；+5919.34%/2.309322/3301 笔）；OOS 单窗口因预热起点看不到 2025 年的季度排除，读数与原版有差异（+83.10% vs +89.12%），见 risk.已知脆弱点 ②。"
+  },
+  "logic": "信号全部在策略内重算：账户数多空比（lsr）的 300 根 4h 滚动分位极值开仓（多头 <=0.15；空头 >=0.80 且 OI 分位 >=0.90 且 oi_chg24>0，并过 ATR / BTC 24h / BTC 均线三道闸），lsr/oi 阈值退场 + 2.5xATR14 硬止损 + 每季排除 1 币（排除集也在策略内重算）。仓位按入场时刻 MA7/21/60 排列状态分档：空头排列（逆市做多或顺势做空）0.18（2.4 倍名义），多头排列与中间态 0.15（2 倍），保证金恒 7.5%。减档：浮盈达 +2.17% 一次性减 1/3，每笔一次。",
+  "entry": [
+    "数据来源 = bars（4h close/high/low）+ CONFIG.crypto_columns 声明的 lsr_last / oi_last 两列（引擎从 metrics_5m 取最近一笔已知值），不再读外部 parquet",
+    "指标在策略内算：lsr_pct / oi_pct = 各自 300 根 rolling rank(pct=True)（min_periods=100）；oi_chg24 = oi/oi.shift(6)-1；atr_frac = ATR14/close；btc_ret24 = btc/btc.shift(6)-1；btc_ma = btc/btc.rolling(300).mean()-1",
+    "季度排除在策略内算：每季度从 2022-01-01 起，回看 720 根、前瞻 6 根，score = long_edge + 0.5*short_edge；score<0 的最差 1 币当季不开新仓（实测与 排除台账.json 8/8 一致）",
+    "开仓 target weight：st=1（MA7<MA21<MA60 空头排列）取 weight_bear=0.18；st=0/2 取 weight=0.15。多头 lsr_pct<=0.15；空头 lsr_pct>=0.80 且 oi_pct>=0.90 且 oi_chg24>0 且三道闸全过"
+  ],
+  "exit": [
+    "多头：lsr_pct >= 0.55；空头：oi_pct <= 0.55 或按浮盈/浮亏切换的 0.30/0.65",
+    "硬止损：2.5 x ATR14(4h) 逆向（约 5.9% 价格），在策略状态机内判定",
+    "减档：manage() 内浮盈 >= trim_at（0.0217）时 ctx.reduce 一次性减 trim_frac（定稿 1/3，三档统一），每笔仅一次"
+  ],
+  "params": {
+    "weight": {
+      "type": "float",
+      "default": 0.15,
+      "desc": "多头排列与中间态的开仓目标权重（2 倍名义，保证金 7.5%）。上限约 0.15~0.18：再大则单币名义额越过交易所档位表末档 5,000,000 USDT，引擎 fail-closed"
+    },
+    "weight_bear": {
+      "type": "float",
+      "default": 0.18,
+      "desc": "空头排列（MA7<MA21<MA60）时的开仓目标权重，即 2.4 倍名义。IS 调参：0.18 时 +3087%/19.88%；0.19 时 20.77% 破线；0.225 时 +4380%/23.63% 破线。0.18 是能落进 20.41% 硬线的最大档"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 2,
+      "desc": "保证金效率档，不改名义（名义由 weight 决定）"
+    },
+    "trim_at": {
+      "type": "float",
+      "default": 0.0217,
+      "desc": "减档触发线（浮动收益率）。IS 实测 1.0%/1.5%/2.17% 三档夏普几乎相同，3%/4% 变差；2.17% 是「曾浮盈后回吐」样本的 MFE 中位数"
+    },
+    "trim_frac": {
+      "type": "float",
+      "default": 0.3333333333,
+      "desc": "减档一次性平掉的份额比例，定稿 1/3（三档统一）。曾对多头排列用 2/3：IS 收益 +2430%→+1382%、OOS +74.57%→+65.26%，因削掉右尾被否决"
+    },
+    "lookback": {
+      "type": "int",
+      "default": 720,
+      "desc": "季度排除评分的回看根数（4h 根）。720 根 = 120 天，与历史台账生成口径一致"
+    },
+    "exclude_n": {
+      "type": "int",
+      "default": 1,
+      "desc": "每季度从 score<0 的币里排除几只（只禁新开仓，不强制平仓）。定稿 1"
+    },
+    "short_enter_lsr": {
+      "type": "float",
+      "default": 0.8,
+      "desc": "空头开仓的 LSR 分位下限。消融：0.80→0.75 时 IS 夏普 2.310→2.287、OOS 2.207→2.091，变差"
+    },
+    "short_enter_oi": {
+      "type": "float",
+      "default": 0.9,
+      "desc": "空头开仓的 OI 分位下限。消融：0.90→0.85 时 IS 2.310→2.388、OOS 2.207→2.386（两窗均改善，但 IS MDD 升到 19.99%）；→0.80 时夏普 2.435 但 IS MDD 21.56% 破线 ⇒ 本版维持 0.90，放宽版见 iterations/…_oi85"
+    },
+    "short_require_oi_chg": {
+      "type": "bool",
+      "default": true,
+      "desc": "是否要求 oi_chg24>0。消融：关掉后 IS 2.310→2.298，略差"
+    },
+    "short_atr_max": {
+      "type": "float",
+      "default": 0.0592,
+      "desc": "空头 ATR 闸（ATR% 超此值不开空）。消融实测为空闸：去掉只多 33 行信号、读数逐位不变"
+    },
+    "short_btc_ret24_max": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "空头 BTC 24h 涨幅闸。消融实测为空闸：去掉只多 1 行信号"
+    },
+    "short_btc_ma_max": {
+      "type": "float",
+      "default": 0.1,
+      "desc": "空头 BTC 距 300 均线偏离闸。消融实测为真闸：去掉后 IS 夏普 2.310→2.256"
+    }
+  },
+  "data": [
+    "bars：crypto:4h 的 ts_code/time/open/high/low/close（引擎按 bars_warmup_bars=800 前伸预热，2022-01-01 起点实得 800 根）",
+    "引擎可选列：CONFIG.crypto_columns = [lsr_last, oi_last]（最近一笔 metrics_5m 的 count_long_short_ratio / sum_open_interest）",
+    "资金费：funding=live；撮合 next_open + taker",
+    "⚠️ 不依赖任何外部 parquet：策略可在实盘容器里直接部署"
+  ],
+  "risk": {
+    "仓位分档": "保证金恒 7.5%；空头排列 0.18（2.4 倍名义）、其余 0.15（2 倍）",
+    "减档": "常数 1/3，每笔仅一次（ctx.st 标记 symbol+entry_time）。比例写成 1-tgt/cur 这类连续量会让 converge 不收敛、引擎 fail-closed 拒跑",
+    "止损": "2.5 x ATR14(4h)；减档后剩余仓位沿用同一止损价",
+    "预热": "bars_warmup_bars=800。季度评分的回看 720 根 + 前瞻 6 根 需要 726 根，800 够用；但**短窗口回测时预热起点会决定能看到几个季度**",
+    "已知脆弱点": "1) MDD 19.88%，距 20.41% 硬线仅 0.53pp；2) **OOS 单窗口读数偏低**：单独跑 2026 时预热只能前伸到 2024 年末，2025 年的季度排除算不出来 ⇒ 年初多开 45 笔，读数 +83.10%/2.207 而非全窗口径的 +89.12%/2.369；判 OOS 时以全窗产物的 2026 段或接受此偏差；3) 引擎口径夏普被预热段（1594 天 vs 1461 天）的平坦段拉低，**读窗口口径**；4) weight_bear 上限受交易所档位表约束；5) 策略内每次 signals() 都要重算全历史指标，回测比外部表版慢约 20%",
+    "消融可调": "空头六个条件已全部参数化（2026-12-04），可用 --params 直接跑消融；本版取全开基线值"
+  },
+  "monitor": {
+    "预期成交": "IS 2,679 回合 / 全窗 3,301 回合",
+    "关键告警": "1) manage converge 不收敛 => 读数不可用；2) 引擎口径与窗口口径夏普不一致属预期（预热段），以窗口口径为准；3) MDD 超 20.41% 即视为失败；4) bars 缺 lsr_last/oi_last 列 => crypto_columns 未生效，信号会全 NaN（表现为 0 成交）"
+  },
+  "notes": "自包含版三段（本金 1000 USDT，fill=next_open / taker / crypto-anchor prev / converge=4）：IS（2022-01-01~2025-12-31）+3080.35% / 窗口夏普 2.310229 / MDD 19.88% / 2,679 回合；OOS（2026-01-01~11-18）+83.10% / 2.207006 / 14.12% / 661 回合；全窗 +5919.34% / 2.309322 / 19.88% / 3,301 回合。三段 verdict 全合格（alpha 对同池与 BTC 的 t 值均显著）。外部表前身版同口径：IS +3080.35%/2.310229、OOS +89.12%/2.369、全窗 +5919.34%/2.309322。"
+}

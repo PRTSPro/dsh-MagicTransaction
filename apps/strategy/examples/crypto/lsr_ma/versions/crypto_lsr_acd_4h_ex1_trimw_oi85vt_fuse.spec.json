@@ -1,0 +1,145 @@
+{
+  "schema": 1,
+  "registration": {
+    "strategy": "crypto_lsr_acd_4h_ex1_trimw_oi85vt_fuse",
+    "status": "candidate",
+    "date": "2026-12-04",
+    "code_sha256": "6a448e617cd48c6c9f41739b2d3e8c67199039aeb7c8e401630fbdb63ea0ab6c",
+    "note": "2026-12-04 老板令「新腿与已迭代的 oi85vt 相结合，两个方向：直接融合 / 替换原策略空腿」。本件 = 直接融合的结果（short_mode=2，两条空腿取并集），是单账户联合回测。父版 = versions/crypto_lsr_acd_4h_ex1_trimw_oi85vt（short_mode=0 时逐位复现其读数 2.541/-25.35%/+4793%）。⚠️ IS 与全窗 MDD 26.62%，比老板批准的约 26% 高 0.62pp；若要严格守住 26%，把 short_mode 改成 1（替换空腿）即得 MDD 24.75%/夏普 2.566/收益 +6911%。"
+  },
+  "logic": "父版全部逻辑不变（LSR 拥挤度反转 + OI 闸 0.85 + 三道空头闸 + 季度排除 + MA 排列分档 + 浮盈减档 + 2.5ATR 止损 + 波动率目标化），新增一条**独立的新空头子系统**并联运行：lsr_pct>=0.90 开空、lsr_pct<=0.60 平、2.0xATR14 止损。两条空头腿各自维护状态机，最终信号 = 多头状态 - (旧空 OR 新空)。多头判定的每一行都与父版逐位相同。",
+  "entry": [
+    "多头：lsr_pct <= 0.15 且该币当季未被排除（与父版一致）",
+    "旧空头：lsr_pct >= 0.80 且 oi_pct >= 0.85 且 oi_chg24 > 0，且 ATR / BTC 24h / BTC 均线三道闸全过（与父版一致）",
+    "新空头：lsr_pct >= 0.90（单一条件，不看 OI、不看 BTC 闸）",
+    "开仓 weight =（st=1 取 0.18，其余 0.15）× k(t) 波动率目标系数"
+  ],
+  "exit": [
+    "多头：lsr_pct >= 0.55；2.5xATR14 止损；浮盈 +2.17% 减 1/3（每笔一次）",
+    "旧空头：oi_pct <= 0.55 或按浮盈/浮亏切换的 0.30/0.65；2.5xATR14 止损",
+    "新空头：lsr_pct <= 0.60；2.0xATR14 止损",
+    "两腿各自独立判定，任一腿仍持有时该币保持空头状态"
+  ],
+  "params": {
+    "weight": {
+      "type": "float",
+      "default": 0.15,
+      "desc": "多头排列与中间态的基础开仓权重（再乘 k(t)）"
+    },
+    "weight_bear": {
+      "type": "float",
+      "default": 0.18,
+      "desc": "空头排列时的基础开仓权重（再乘 k(t)）"
+    },
+    "leverage": {
+      "type": "float",
+      "default": 2,
+      "desc": "保证金效率档，不改名义"
+    },
+    "trim_at": {
+      "type": "float",
+      "default": 0.0217,
+      "desc": "减档触发线"
+    },
+    "trim_frac": {
+      "type": "float",
+      "default": 0.3333333333,
+      "desc": "减档份额（每笔一次）"
+    },
+    "lookback": {
+      "type": "int",
+      "default": 720,
+      "desc": "季度排除评分回看根数"
+    },
+    "exclude_n": {
+      "type": "int",
+      "default": 1,
+      "desc": "每季排除币数"
+    },
+    "short_enter_lsr": {
+      "type": "float",
+      "default": 0.8,
+      "desc": "旧空腿 LSR 下限"
+    },
+    "short_enter_oi": {
+      "type": "float",
+      "default": 0.85,
+      "desc": "旧空腿 OI 分位下限"
+    },
+    "short_require_oi_chg": {
+      "type": "bool",
+      "default": true,
+      "desc": "旧空腿是否要求 oi_chg24>0"
+    },
+    "short_atr_max": {
+      "type": "float",
+      "default": 0.0592,
+      "desc": "旧空腿 ATR 闸（实测空闸）"
+    },
+    "short_btc_ret24_max": {
+      "type": "float",
+      "default": 0.05,
+      "desc": "旧空腿 BTC 24h 闸（实测空闸）"
+    },
+    "short_btc_ma_max": {
+      "type": "float",
+      "default": 0.1,
+      "desc": "旧空腿 BTC 均线闸（实测真闸）"
+    },
+    "vt_on": {
+      "type": "float",
+      "default": 1,
+      "desc": "波动率目标化开关"
+    },
+    "vt_win": {
+      "type": "float",
+      "default": 60,
+      "desc": "波动率估计窗（日）"
+    },
+    "vt_lo": {
+      "type": "float",
+      "default": 0.5,
+      "desc": "缩放下限"
+    },
+    "vt_hi": {
+      "type": "float",
+      "default": 1.35,
+      "desc": "缩放上限"
+    },
+    "short_mode": {
+      "type": "float",
+      "default": 2,
+      "desc": "空头腿形态：0=只用旧空腿（父版口径）、1=换成新空腿、2=两条并集（**本件默认**）。实测 IS：0→2.541/-25.35%/+4793%；1→2.566/-24.75%/+6911%；2→2.602/-26.62%/+7322%"
+    },
+    "new_enter_lsr": {
+      "type": "float",
+      "default": 0.9,
+      "desc": "新空腿 LSR 分位下限"
+    },
+    "new_exit_lsr": {
+      "type": "float",
+      "default": 0.6,
+      "desc": "新空腿平仓 LSR 分位上限"
+    },
+    "new_atr_mult": {
+      "type": "float",
+      "default": 2,
+      "desc": "新空腿止损 ATR 倍数"
+    }
+  },
+  "data": [
+    "bars：crypto:4h，bars_warmup_bars=800",
+    "引擎可选列：crypto_columns = [lsr_last, oi_last]",
+    "资金费 funding=live；撮合 next_open + taker",
+    "不依赖任何外部 parquet（单文件可拷走重跑）"
+  ],
+  "risk": {
+    "仓位": "基础权重 0.15 / 0.18，再乘 k(t) ∈ [0.5, 1.35]；多空共用同一权益基数",
+    "已知脆弱点": "1) IS 与全窗 MDD 26.62%，比老板批准的约 26% 高 0.62pp；short_mode=1 可回到 24.75%；2) 成交数从 2,808 涨到 4,425（IS），费用 2,261→4,692，换手明显上升；3) 引擎 WARN 下单兑现率 unusable（DEF-20261023-03）与父版同形，属已知伪警但意味着逐 bar 改权重有建模误差；4) OOS 仅 322 天"
+  },
+  "monitor": {
+    "预期成交": "IS 4,425 / OOS 1,031 / 全窗 5,396（父版 2,808 / 708 / 3,472）",
+    "关键告警": "1) 新空腿若与旧空腿高度重合，融合就没有增量（当前只多 27 笔）；2) MDD 超 26.62% 即视为该形态失效；3) 两条空腿同时失效时回撤会同步放大"
+  },
+  "notes": "口径（1000 USDT，next_open / taker / crypto-anchor prev / converge 4，窗口口径）：IS 2022-01-01~2025-12-31 +7321.90% / 夏普 2.601574 / MDD 26.62% / 4,425 回合；OOS 2026-01-01~11-18 +144.81% / 2.922776 / 14.42% / 1,031 回合；全窗 +18086.99% / 2.648982 / 26.62% / 5,396 回合。父版 oi85vt：2.541130 / 2.648444 / 2.576288。verdict：OOS 三条线全合格；IS 与全窗仅 MDD 一条不合格。beta 从父版 0.388 降到 0.156（空头腿对冲），alpha +113.00%（t=5.12）/ 对 BTC +112.58%（t=5.05）。"
+}

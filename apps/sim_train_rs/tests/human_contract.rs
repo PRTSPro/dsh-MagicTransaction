@@ -79,7 +79,10 @@ fn data_root() -> String {
         .map(|v| v.trim().trim_end_matches(['/', '\\']).to_string())
         .unwrap_or_else(|| {
             let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-            let root = manifest.ancestors().nth(2).expect("仓根不存在（apps/sim_train_rs 上两级）");
+            let root = manifest
+                .ancestors()
+                .nth(2)
+                .expect("仓根不存在（apps/sim_train_rs 上两级）");
             root.to_string_lossy().replace('\\', "/")
         })
 }

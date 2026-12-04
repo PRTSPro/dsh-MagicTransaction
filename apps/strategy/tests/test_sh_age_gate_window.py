@@ -229,6 +229,7 @@ def _signal_rows(bars_path: str, sql: str, t0: str, t1: str) -> list:
     con = duckdb.connect()
     try:
         con.execute("SET threads=2; SET memory_limit='2GB'")
+        con.execute("SET temp_directory='" + (ROOT / "_state" / "tmp").as_posix() + "'")
         con.execute(f"CREATE VIEW bars AS SELECT * FROM read_parquet('{bars_path}')")
         rows = con.execute(
             "SELECT ts_code, time, signal, frac, weight, prio FROM (" + sql + ") q "

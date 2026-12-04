@@ -343,6 +343,46 @@ def main() -> int:
         ok("对照：run.json 显式记 false（不是缺键）", rj_f.get("bankrupt") is False,
            rj_f.get("bankrupt"))
 
+    print("[2d] 权益穿零标记**三域同名**：run.json.equity_negative（DEF-20261110-85）")
+    # 口径（2026-11-30）：字段取引擎 `perf` 块（三域唯一装配点 `perf_json()` 产出，逐字同名）；
+    # 旧引擎缺键 ⇒ **None**（不臆造 False）—— "没穿零"与"这个 run 的引擎还没这个字段"必须可区分。
+    # 这两条是 [2c] 的补集：`bankrupt` 是**加密专属**（历史消费方仍读），`equity_negative` 才是三域共有的。
+    with tempfile.TemporaryDirectory() as root_eq:
+        sfile_eq = os.path.join(root_eq, "s.py")
+        with open(sfile_eq, "w", encoding="utf-8", newline="") as f:
+            f.write("CONFIG={}\n")
+
+        def _res_eq(flag, with_key=True):
+            perf = {"total_return": 0.5, "annualized": 0.2, "max_drawdown": 0.1,
+                    "sharpe": 1.0, "annual_days": 244.0, "obs": 10}
+            if with_key:
+                perf["equity_negative"] = flag
+            return {"perf": perf,
+                    "stats": {"trades": 3, "rejects": 0, "win_rate": 0.5,
+                              "equity_final": 150000.0, "total_fees": 1.0},
+                    "trades_all": [],
+                    "equity": [["2024-01-16", 100000.0], ["2026-08-28", 150000.0]],
+                    "decisions": None}
+
+        kw_eq = dict(strategy_path=sfile_eq, out_dir=root_eq, report_root=root_eq,
+                     start="20240116", end="20260828", mode="full", market="ashare",
+                     capital=100000.0, fill_mode="next_open")
+        rd_eq = write_run_artifacts(_res_eq(True), strategy_name="t_eqneg", **kw_eq)
+        rj_eq = json.load(open(os.path.join(rd_eq, "run.json"), encoding="utf-8"))
+        ok("🔴 A股 perf.equity_negative=True ⇒ run.json 记 true（三域共有字段）",
+           rj_eq.get("equity_negative") is True, rj_eq.get("equity_negative"))
+        ok("对照：A 股 run 仍**没有** bankrupt 键（加密专属 schema 不变）",
+           "bankrupt" not in rj_eq, sorted(rj_eq.keys())[:8])
+        rd_eqo = write_run_artifacts(_res_eq(False, with_key=False),
+                                     strategy_name="t_eqneg_old", **kw_eq)
+        rj_eqo = json.load(open(os.path.join(rd_eqo, "run.json"), encoding="utf-8"))
+        ok("旧引擎（perf 缺该键）⇒ run.json 记 None，**不臆造 False**",
+           rj_eqo.get("equity_negative") is None, rj_eqo.get("equity_negative"))
+        rd_eqf = write_run_artifacts(_res_eq(False), strategy_name="t_eqneg_f", **kw_eq)
+        rj_eqf = json.load(open(os.path.join(rd_eqf, "run.json"), encoding="utf-8"))
+        ok("对照：equity_negative=False ⇒ 记 false（有键且为假，与 None 可区分）",
+           rj_eqf.get("equity_negative") is False, rj_eqf.get("equity_negative"))
+
     print("[1c] 拒单分类：不可执行的决策不得污染执行拒单率（2026-10-14 缺陷单 F-6）")
     # 症状：`fut_trend_ma`（1 万元，2024-01-02~2026-10-12）**155 条拒单里 77 条**是
     # `reduce_only 决策只允许平反向仓（当前空仓）⇒ 拒单` —— "没持仓时的反向信号"，

@@ -115,11 +115,14 @@ pub struct CryptoCfg {
     /// 🔴 **只在固定费率路径（`--funding-rate`）生效** —— 真实费率路径（`--funding`）
     /// 按表里**实际结算时刻**逐笔结，天然与周期无关（那是它的正确性来源）。
     /// 空 map（旧调用形态）⇒ 周期恒 8h ⇒ 与引入前**逐位相同**。
+    /// ⚠️ **与 `--funding` 同时给 = bad_args**（`main.rs::funding_period_flag_conflict`，
+    /// DEF-20261110-74：旧版静默收下、产物不说，研究者会拿到"以为改了周期其实没改"的读数）。
     pub funding_periods: BTreeMap<String, f64>,
     /// **全局结算周期覆盖**（`--funding-interval-h`）：显式给定 ⇒ **压过**逐符号表。
     ///
     /// 用途 = 复现旧口径（`--funding-interval-h 8` 一行回到"全年按 8h 结"）。
     /// `None`（缺省）= 用逐符号观测值，取不到则退回 8h 并在产物里出声。
+    /// ⚠️ 同样**只在固定费率路径生效**；与 `--funding` 同时给 = bad_args（DEF-20261110-74）。
     pub funding_interval_h: Option<f64>,
     /// 关掉资金费（做"只测价格"的对照实验用）
     pub funding_enabled: bool,

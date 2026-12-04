@@ -623,6 +623,13 @@ class ManageCtx:
                       reason: str = "", at: str | None = None) -> None:
         """按**权益比例**调仓：目标金额 = `equity_now()` × weight（weight=0 ⇒ 清仓）。
 
+        取值域：**weight ∈ [0, 1]**（A 股不支持做空；越界 ⇒ BadArgs）。
+        落地字段：**qty**（整数股）—— 经 `target_value`（就近取整到整手 `lot`，缺省 100 股）
+        → `target_qty`，产出决策带 `qty`、**不带 `weight`**。
+        ⚠️ 与加密 `CryptoManageCtx.target_weight` 的口径差异（DEF-20261110-72）：
+        加密取值域 **[-1, 1]**（正多 / 负空）、落地字段是契约 v7 的 **weight** 列（支持小数）；
+        两者在「目标名义额 ÷ 权益」这一层等价（0.3 ⇒ 约 0.3×权益）。
+
         这是"等权 K 只 / 风险平价 / 波动率目标"的通用表达 —— 组合侧只需给出权重。
         """
         self.used_primitives.add("target_weight")

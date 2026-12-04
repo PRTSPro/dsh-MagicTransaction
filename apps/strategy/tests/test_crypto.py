@@ -294,7 +294,8 @@ def _derived_cols() -> None:
     # 加项时**必须**同改本行 + 下游 `test_decision_cols` 之类契约测试，不许静默扩充。
     ok("固定列名清单与预期逐项一致（防「改了名字测试还绿」）",
        tuple(CRYPTO_OPT_COLS) == ("funding_last", "funding_n", "age_bars", "qv_pct",
-                                  "n_trades", "taker_buy_ratio", "top_lsr_last", "qv20"),
+                                  "n_trades", "taker_buy_ratio", "top_lsr_last", "qv20",
+                                  "lsr_last", "oi_last"),
        CRYPTO_OPT_COLS)
 
     # ---- 5c.2 开列装配（真库）----
@@ -886,7 +887,8 @@ def main() -> int:
                    "period": ("20260101", "20261002")}),
                "混了两个市场")
 
-    freq_strat = Path(tempfile.gettempdir()) / "_crypto_freq.py"
+    # 天然夹具：写到系统临时目录，不落仓（包根曾出现同名 stub 残留，见 DEF-20261110-34）
+    freq_strat = Path(tempfile.gettempdir()) / "_crypto_freq_fixture.py"
     freq_strat.write_text(
         "CONFIG = {'name':'x','freq':'day','period':['20260101','20261002'],"
         "'universe':['crypto:BTCUSDT']}\n"

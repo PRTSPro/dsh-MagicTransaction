@@ -16,7 +16,7 @@ r"""股票池引用解析 —— CONFIG.universe 的语法、解析与指纹（�
   解析走 v2 共享层 `scripts\v2\lakedb.py` 的 `LAKES["pools"]`（元数据单一来源，勿另抄路径）——
   内存库 → LOAD ducklake/sqlite → 只读 ATTACH → `USE pool`（无前缀表名，AGENTS.md 硬约束 1）；
   连接打开→查→关，**不驻留**。
-  `ADATA_DB_MODE=legacy` 时由 lakedb 回落旧 `E:\A-data\pools.duckdb`（回滚/新旧对拍用，**勿删**）。
+  `ADATA_DB_MODE=legacy` 时由 lakedb 回落旧 `E:\A-data\pools.duckdb`（🔴 通道已停用：旧库 2026-09-29 已删；回滚只能走快照恢复 + 重建业务层）。
 - **只读、只查不写**：DuckLake 不支持 PRIMARY KEY/UNIQUE/CHECK/SEQUENCE，
   `pools` / `pool_members`（pool,ts_code,valid_from）/ `pool_log.seq` 的唯一性由应用层
   （Rust `strategy pool` CLI，已改造）保证；本模块没有任何池写逻辑。
@@ -47,7 +47,7 @@ def _pool_cli() -> str:
 
 # ---- 池库路径（元数据单一来源 = v2 共享层 lakedb；2026-09-29 DuckLake 化）----
 # 路径写两处必然有一处漏改，故只从 lakedb.LAKES["pools"] 取；顺带继承它的
-# ADATA_DB_MODE=legacy 回落开关（回滚一行）。_lakedb() 与 dblink 同构（不改 dblink）。
+# ADATA_DB_MODE=legacy 回落开关（🔴 旧库 2026-09-29 已删，通道停用）。_lakedb() 与 dblink 同构（不改 dblink）。
 def _lakedb():
     """取 v2 共享层 lakedb（该目录不在包路径内，按需入 sys.path；import 有模块缓存）。"""
     import sys
@@ -62,13 +62,13 @@ _POOLS = _lakedb().LAKES["pools"]
 POOLS_LAKE_DIR = str(_POOLS.catalog.parent).replace("\\", "/")   # E:/A-data/ducklake_pools
 POOLS_CATALOG = str(_POOLS.catalog).replace("\\", "/")           # …/ducklake_pools/catalog.db
 POOLS_DATA = str(_POOLS.data).replace("\\", "/")                 # …/ducklake_pools/data
-# 旧单体库 E:/A-data/pools.duckdb —— ADATA_DB_MODE=legacy 回落到它，保留作回滚，勿删
+# 旧单体库 E:/A-data/pools.duckdb —— 2026-09-29 已删除；ADATA_DB_MODE=legacy 回滚通道随之停用
 POOLS_LEGACY = str(_POOLS.legacy).replace("\\", "/")
 POOLS_DB = POOLS_LEGACY   # 旧名兼容（注意：语义 = legacy 回落库，非在用库）
 
 
 def pools_db_path() -> str:
-    """当前形态下池库的存在性判据路径：lake → catalog.db；legacy → 旧 pools.duckdb。"""
+    """当前形态下池库的存在性判据路径：lake → catalog.db；legacy → 旧 pools.duckdb（2026-09-29 已删，通道停用）。"""
     return POOLS_LEGACY if _lakedb().db_mode() == "legacy" else POOLS_CATALOG
 
 
@@ -87,6 +87,17 @@ _CRYPTO_SYM_MIN, _CRYPTO_SYM_MAX = 2, 20
 _CRYPTO_SYM = rf"[A-Z0-9]{{{_CRYPTO_SYM_MIN},{_CRYPTO_SYM_MAX}}}"
 _CRYPTO_SYM_RE = re.compile(rf"^{_CRYPTO_SYM}$")
 _CRYPTO_RE = re.compile(rf"^crypto:({_CRYPTO_SYM}(?:,{_CRYPTO_SYM})*)$")
+
+
+def is_crypto_symbol(tok: object) -> bool:
+    """符号是否匹配加密域的**规范形态**（`[A-Z0-9]{2,20}`，大写）。
+
+    用途：装配前把"库里有、但不是规范形态"的标的（DEF-20261117-05 的 5 只非 ASCII 标的：
+    `龙虾USDT` 等，币安真实上架）**显式跳过并记账**，而不是让它们一路走到引擎里 fail-closed
+    把整轮打停。⚠️ 这条**不是**放宽：D-MMR 的 fail-closed 一个字没改，被跳过的标的从
+    "隐含崩掉"变成"显式可见的跳过计数"。
+    """
+    return bool(_CRYPTO_SYM_RE.match(str(tok or "")))
 
 # 点名时最多列出的非法符号数：清单可能**整串**都不合法（如全中文），
 # 报错是给人定位问题用的，不是把清单再打印一遍（旧行为实测 254 只清单 ⇒ 2374 字符）。
@@ -244,7 +255,8 @@ def validate_universe(universe: object) -> list[str]:
     return out
 
 
-def crypto_symbol_list(spec: object, *, what: str = "exclude_symbols") -> list[str]:
+def crypto_symbol_list(spec: object, *, what: str = "exclude_symbols",
+                       lake_ok: "Callable[[str], bool] | None" = None) -> list[str]:
     r"""把"一串加密符号"规范成**去重保序**的清单（DEF-20261022-22 交付）。
 
     为什么要它：`exclude_symbols` 这类"点名"声明必须与 `universe` 的 `crypto:` 清单用
@@ -273,6 +285,14 @@ def crypto_symbol_list(spec: object, *, what: str = "exclude_symbols") -> list[s
     seen: set[str] = set()
     for t in toks:
         if not _CRYPTO_SYM_RE.match(t):
+            # 🔴 DEF-20261117-05 第③①条（老板 2026-11-30 批「A全按推荐」）：允许**非 ASCII 的
+            # 真实标的**（龙虾USDT 等 5 只，币安正规上架）进排除表，但**必须**能在 lake 里
+            # 查到（白名单兜底）。ASCII 拼错（btcusdt / BTCCUSDT）仍然照旧拒跑 ——
+            # "拼错的排除项等于没排除"这条守门一个字没松。
+            if (lake_ok is not None and not t.isascii() and t not in seen and lake_ok(t)):
+                seen.add(t)
+                out.append(t)
+                continue
             if t not in bad:
                 bad.append(t)
             continue
@@ -349,7 +369,7 @@ def _resolve_pool(name: str, start: str, end: str,
     """区间重叠解析（与 strategy pool resolve --from/--to 同一 SQL）→ (排序代码, pit, 区间)。
 
     2026-09-29 起池库 = DuckLake（内存库 + 只读挂 lake + `USE pool`，无前缀表名）；
-    只读查询，不驻留连接。ADATA_DB_MODE=legacy 时由 lakedb 回落旧 pools.duckdb。
+    只读查询，不驻留连接。ADATA_DB_MODE=legacy 通道已停用（旧 pools.duckdb 2026-09-29 已删）。
 
     `with_intervals=True`（universe_mode="daily" 用，2026-09-30 池资产化）：
     **同一次查询顺带返回区间级明细** `[(ts_code, valid_from, valid_to|None), …]`
@@ -360,7 +380,7 @@ def _resolve_pool(name: str, start: str, end: str,
     if not os.path.exists(need):
         raise BadArgs(
             f"池库不存在（{mode} 形态）：{need}"
-            f" —— lake 形态先迁移/{_pool_cli()} init；回滚可设 ADATA_DB_MODE=legacy"
+            f" —— lake 形态先迁移/{_pool_cli()} init；回滚只能走快照恢复（md_tools backup restore）+ 重建业务层（旧单体库 2026-09-29 已删，ADATA_DB_MODE=legacy 已停用）"
             f" 走旧库 {POOLS_LEGACY}")
     con = duckdb.connect()
     try:
@@ -565,7 +585,7 @@ def pool_attach_sql(alias: str = "poolsdb") -> str:
 
     与 `pool_join_sql` 配套：片段里的 `poolsdb.` 前缀由本函数挂出的别名提供。
     形态随 lakedb：默认挂 `ducklake_pools`（DATA_PATH + READ_ONLY），
-    `ADATA_DB_MODE=legacy` 时回落旧 `pools.duckdb`（回滚一行）。
+    `ADATA_DB_MODE=legacy` 时回落旧 `pools.duckdb`（🔴 旧库 2026-09-29 已删，通道停用）。
     """
     _check_alias(alias)
     if _lakedb().db_mode() == "legacy":
@@ -582,7 +602,7 @@ def pool_join_sql(pool: str, bars_alias: str, date_col: str,
 
     契约不变：片段引用 `<alias>.pool_members`，执行方须先把池库只读挂到该别名
     （2026-09-29 起池库是 DuckLake —— 挂载 SQL 取 `pool_attach_sql(alias)`；
-    ADATA_DB_MODE=legacy 时它回落旧 pools.duckdb，片段本身两种形态通用）。
+    ADATA_DB_MODE=legacy 通道已停用（旧 pools.duckdb 2026-09-29 已删），片段本身两种形态通用）。
     pool 名已过 validate（[A-Za-z0-9_-]，可安全内插）；alias 走 _check_alias 白名单。
     （当前仓内无生产调用方，仅 tests 调用 —— 保留既有契约不动。）
     """

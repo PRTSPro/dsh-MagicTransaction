@@ -40,8 +40,7 @@ SCHEMA = 1
 #: 本文件 USAGE / `scripts\v2\CLI注册表.py`（= CLI清单.md 的生成源）/ `.agents\docs\回测产物规范.md`。
 ROLLING_IS_LABEL_ONLY = True
 
-USAGE = r"""
-strategy —— A-data 策略层 CLI（阶段 5：研发循环）
+USAGE = r"""strategy —— A-data 策略层 CLI（阶段 5：研发循环）
 
 ⚠ 运行位置：须在 E:\A-data\apps 目录下执行（或设 PYTHONPATH=E:\A-data\apps），
    否则报 "No module named strategy"（2026-09-30 CLI 审计 P2-4 登记）。

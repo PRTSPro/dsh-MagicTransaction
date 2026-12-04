@@ -5,7 +5,8 @@ r"""模拟盘（P6，第三档）—— **逐日推进的连续账户**。
 所以「跑 N 天」的终态必须与「一次跑 N 天」等价（判据见 `_P6_逐日重放.py`：
 严格档逐位一致 / 接近档 ≤2 笔且现金差 ≤0.5% 初始资金）。
 
-用法（Python API；CLI 入口待接）：
+用法（CLI 入口：`python -m strategy paper --strategy … --start … --end … --dir …`；
+也可直接调 Python API）：
 
     from strategy.paper import run_paper
     res = run_paper(
@@ -29,13 +30,37 @@ r"""模拟盘（P6，第三档）—— **逐日推进的连续账户**。
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
 from .managed import ManageResult, bars_time_type, merge, write_decisions, write_parquet_atomic
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """原子写 JSON（`.tmp` + `os.replace`）—— 状态载体不许半截（DEF-20261110-73）。"""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _last_completed_day(days_dir: Path, before: str | None = None) -> str | None:
+    """`days/<日>/result.json` 存在的那些日子里最大的一个（= 真正做完的最后一天）。
+
+    `before` 给了就只取**严格早于它**的日子 —— 游标指向的那天自己没做完时，回退必须退到它
+    **前面**，不能取"全局最大"（那会跨过窟窿：实测 01-05 缺 result.json、01-06/07 有的话，
+    取全局最大会退到 01-07 而把 01-05 永久跳过）。
+    """
+    if not days_dir.exists():
+        return None
+    done = {p.parent.name for p in days_dir.glob("*/result.json")}
+    if before is not None:
+        done = {d for d in done if d < before}
+    return max(done) if done else None
 
 
 def _run_exe(exe: str, bars: str, decisions: str, fill_mode: str, defer_max: int,
@@ -101,6 +126,22 @@ def run_paper(
 
     cur = json.loads(cursor_p.read_text(encoding="utf-8")) if cursor_p.exists() else {}
     done_until = cur.get("last_day")
+    # 🔴 DEF-20261110-73（2026-11-30）：cursor 是**续跑的唯一真相** ⇒ 它记的那一天必须真有
+    #    "做完"的证据（`days/<日>/result.json`）。中途被杀 / 落盘失败会留下"推进了但没做完"的
+    #    游标，重跑就会从那天之后接着走 —— 那一天的账户/持仓是残片，而且**不会有任何一层报错**。
+    #    这里回退到最后一天**真的有** result.json 的日子；一天都没有 ⇒ 从头开始。
+    if done_until:
+        _want = days_dir / str(done_until) / "result.json"
+        if not _want.exists():
+            _fb = _last_completed_day(days_dir, before=str(done_until))
+            print(f"[paper] ⚠️ cursor.last_day={done_until} 但 {_want} 不存在 ⇒ "
+                  f"视为**未完成**，回退到 {_fb or '（无）'} 重做该日（DEF-20261110-73）",
+                  file=sys.stderr)
+            done_until = _fb
+            cur = {"last_day": _fb,
+                   "days_done": len(list(days_dir.glob("*/result.json"))) if days_dir.exists() else 0,
+                   "capital": cur.get("capital")}
+            _atomic_write_json(cursor_p, cur)
 
     eb = pd.read_parquet(entries_parquet)
     eb = eb.loc[eb["action"] == "buy"].copy() if "action" in eb.columns else eb
@@ -137,6 +178,7 @@ def run_paper(
 
     last_result = None
     n_trades = 0
+    _done_n = int(cur.get("days_done") or 0)      # 已确认完成的天数（滚回时已按实际目录数重算）
     for d in todo:
         day_dir = days_dir / d
         day_dir.mkdir(parents=True, exist_ok=True)
@@ -202,10 +244,20 @@ def run_paper(
         # ④ state 滚动：把本日 state 作为下一日 manage 的输入
         shutil.rmtree(state_dir, ignore_errors=True)
         shutil.copytree(new_state, state_dir)
-        cursor_p.write_text(json.dumps(
-            {"last_day": d, "days_done": int(cur.get("days_done", 0)) + todo.index(d) + 1,
-             "capital": capital, "strategy": str(strategy)}, ensure_ascii=False),
-            encoding="utf-8")
+        # ⑤ **提交点 = cursor**（DEF-20261110-73，2026-11-30）：
+        #    此前 `cursor_p.write_text(...)` 与 `todo.index(d)` 并用 ⇒ ① 非原子（半截 JSON 让
+        #    下次启动直接抛 JSONDecodeError）；② 只要在写游标之后、下一日之前任何一步抛错/被杀，
+        #    游标就已经指向"没做完"的那天，重跑跳过它。现在：**先校验本日产物齐**，再**原子写**，
+        #    而且一定是循环体最后一步；失败时异常向上抛，游标留在上一个已完成日 ⇒ 重跑会重做该日。
+        if not (day_dir / "result.json").exists() or not state_dir.exists():
+            raise RuntimeError(
+                f"paper 第 {d} 天产物不齐（result.json/state 缺失）⇒ 拒绝推进游标；"
+                f"重跑会重做该日")
+        _done_n += 1
+        _atomic_write_json(cursor_p, {
+            "last_day": d, "days_done": _done_n,
+            "capital": capital, "strategy": str(strategy)})
+        cur = {"last_day": d, "days_done": _done_n, "capital": capital}
         last_result = r
 
     return {
