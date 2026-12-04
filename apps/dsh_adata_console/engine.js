@@ -26,6 +26,7 @@ import {
   closeSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
@@ -903,6 +904,25 @@ export async function start(ctx, config = {}) {
       reportMd: null,
       reportTruncated: false,
       artifacts: [],
+      /* 交易复盘弹窗的默认周期：run.json 的 `bars`（如 bars.crypto.4h.parquet ⇒ 4h）。
+         读不到就是 null，前端按策略名兜底，不猜。 */
+      bars: null,
+      fillMode: null,
+      capital: null,
+    }
+    const runJsonPath = path.join(dir, 'run.json')
+    if (existsSync(runJsonPath)) {
+      try {
+        const runDoc = readJsonUtf8(runJsonPath)
+        if (runDoc !== null && typeof runDoc === 'object') {
+          detail.bars = typeof runDoc.bars === 'string' ? runDoc.bars : null
+          detail.fillMode = typeof runDoc.fill_mode === 'string' ? runDoc.fill_mode : null
+          const cap = Number(runDoc.capital)
+          detail.capital = Number.isFinite(cap) ? cap : null
+        }
+      } catch {
+        /* run.json 读不到不影响详情（周期留 null，前端兜底） */
+      }
     }
     const metricsPath = path.join(dir, 'metrics.json')
     if (existsSync(metricsPath)) {
@@ -2363,6 +2383,226 @@ export async function start(ctx, config = {}) {
     '.txt': 'text/plain; charset=utf-8',
   }
 
+  /* ============================ 交易复盘：标的 K 线（宿主侧 md_tools 桥） ============================
+     `trades.json` 里有价、有量、有时间，**缺的是标的 K 线本身**。K 线走现成命令：
+       md_tools crypto query --symbol BTCUSDT --freq 4h --start 2022-01-01 --end 2022-02-01 --out <temp.csv>
+     DSH 插件跑在宿主 Node 上 ⇒ 直接 spawn，不需要走容器桥（容器里没有 md_tools 是有意如此）。
+     只读：临时 CSV 落在系统 temp、读完即删；**绝不写 `报告\回测`、不碰容器与 8787**。
+     fail-closed：二进制缺失 / 执行失败 / 空区间一律给明确错误码，前端如实报「缺 K 线」，不画假蜡烛。 */
+
+  const KLINE_FREQ_MS = {
+    '1m': 60_000,
+    '5m': 300_000,
+    '15m': 900_000,
+    '30m': 1_800_000,
+    '1h': 3_600_000,
+    '4h': 14_400_000,
+    '1d': 86_400_000,
+  }
+  const KLINE_MAX_BARS = 1500
+  const KLINE_TTL_MS = 10 * 60 * 1000
+  const KLINE_CACHE_MAX = 60
+  const KLINE_CONCURRENCY = 2
+  const klineCache = new Map()
+  const klineInflight = new Map()
+
+  /** `YYYY-MM-DD` → UTC 起的 epoch ms（不做本地时区换算）。 */
+  const parseDateOnly = (text) => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(text ?? '').trim())
+    if (m === null) return null
+    const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+    return Number.isFinite(ms) ? ms : null
+  }
+
+  /** md_tools 可执行文件：环境变量 > 仓内 release（Windows 优先 .exe）。找不到返回 null，不猜。 */
+  const findMdTools = () => {
+    const candidates = []
+    const explicit = String(process.env.ADATA_CONSOLE_MD_TOOLS ?? '').trim()
+    if (explicit !== '') candidates.push(path.resolve(explicit))
+    const dir = path.join(repoRoot, 'scripts', 'md_tools', 'target', 'release')
+    candidates.push(path.join(dir, process.platform === 'win32' ? 'md_tools.exe' : 'md_tools'))
+    candidates.push(path.join(dir, 'md_tools.exe'))
+    candidates.push(path.join(dir, 'md_tools'))
+    for (const file of candidates) {
+      try {
+        if (existsSync(file)) return file
+      } catch {
+        /* 没有权限之类的读不到 —— 继续试下一个 */
+      }
+    }
+    return null
+  }
+
+  /**
+   * md_tools crypto query 的 CSV → `[{t,o,h,l,c,v}]`。
+   * 列名按实测：symbol,freq,ts,open,high,low,close,volume,quote_volume,trades,...
+   * 非法行跳过（不补 0、不插值）—— 画出来的每根蜡烛都必须有源数据。
+   */
+  const parseKlineCsv = (text) => {
+    const lines = String(text ?? '').split(/\r?\n/).filter((row) => row.trim() !== '')
+    if (lines.length < 2) return []
+    const header = lines[0].split(',').map((cell) => cell.trim().toLowerCase())
+    const pick = (names) => {
+      for (const name of names) {
+        const at = header.indexOf(name)
+        if (at >= 0) return at
+      }
+      return -1
+    }
+    const iTs = pick(['ts', 'time', 'date'])
+    const iO = pick(['open'])
+    const iH = pick(['high'])
+    const iL = pick(['low'])
+    const iC = pick(['close'])
+    const iV = pick(['volume'])
+    if (iTs < 0 || iO < 0 || iH < 0 || iL < 0 || iC < 0) return []
+    const out = []
+    for (let i = 1; i < lines.length; i += 1) {
+      const cells = lines[i].split(',')
+      const t = String(cells[iTs] ?? '').trim()
+      const o = Number(cells[iO])
+      const h = Number(cells[iH])
+      const l = Number(cells[iL])
+      const c = Number(cells[iC])
+      if (t.length < 10 || !Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c)) continue
+      const v = iV >= 0 ? Number(cells[iV]) : Number.NaN
+      out.push({ t, o, h, l, c, v: Number.isFinite(v) ? v : null })
+    }
+    return out
+  }
+
+  /* md_tools 并发上限：连点「周期切换」不能把机器拖死（每台北 2 个查询并行）。 */
+  let klineRunning = 0
+  const klineWaiters = []
+  const klineAcquire = () => new Promise((resolve) => {
+    if (klineRunning < KLINE_CONCURRENCY) {
+      klineRunning += 1
+      resolve()
+    } else {
+      klineWaiters.push(resolve)
+    }
+  })
+  const klineRelease = () => {
+    const next = klineWaiters.shift()
+    if (next !== undefined) next()
+    else klineRunning -= 1
+  }
+
+  /** 跑一个子进程并收 stdout/stderr/rc（带超时；不抛，交给调用方判）。 */
+  const runChild = (bin, args, timeoutMs) => new Promise((resolve) => {
+    const out = { rc: -1, stdout: '', stderr: '', timedOut: false }
+    let settled = false
+    const finish = (extra) => {
+      if (settled) return
+      settled = true
+      resolve({ ...out, ...extra })
+    }
+    let child
+    try {
+      child = spawn(bin, args, { windowsHide: true })
+    } catch (error) {
+      finish({ error: String(error && error.message ? error.message : error) })
+      return
+    }
+    const timer = setTimeout(() => {
+      out.timedOut = true
+      try {
+        child.kill()
+      } catch {
+        /* 已经退出 */
+      }
+    }, timeoutMs)
+    child.stdout?.on('data', (chunk) => { out.stdout += String(chunk) })
+    child.stderr?.on('data', (chunk) => { out.stderr += String(chunk) })
+    child.on('error', (error) => {
+      clearTimeout(timer)
+      finish({ error: String(error && error.message ? error.message : error) })
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      out.rc = Number.isInteger(code) ? code : -1
+      finish({})
+    })
+  })
+
+  /**
+   * 取一段 K 线（带缓存 + 同参数去重 + 并发闸）。
+   * 抛出的 error 带 `code`（md_tools_missing / md_tools_timeout / md_tools_failed / symbol_not_found / empty_range）。
+   */
+  const klineFetch = (symbol, freq, start, end, command) => {
+    const key = [symbol, freq, start, end].join('|')
+    const pending = klineInflight.get(key)
+    if (pending !== undefined) return pending
+    const task = (async () => {
+      const bin = findMdTools()
+      if (bin === null) {
+        const error = new Error('宿主上没有 md_tools（找不到 scripts\\md_tools\\target\\release\\md_tools[.exe]）⇒ K 线取不到。生成命令：' + command)
+        error.code = 'md_tools_missing'
+        throw error
+      }
+      await klineAcquire()
+      let tmpDir = null
+      try {
+        tmpDir = mkdtempSync(path.join(os.tmpdir(), 'adata-kline-'))
+        const outFile = path.join(tmpDir, 'kline.csv')
+        const args = ['crypto', 'query', '--symbol', symbol, '--freq', freq, '--start', start, '--end', end, '--out', outFile]
+        const result = await runChild(bin, args, 60_000)
+        if (result.timedOut) {
+          const error = new Error('md_tools 60s 未返回：' + command)
+          error.code = 'md_tools_timeout'
+          throw error
+        }
+        if (result.rc !== 0) {
+          const detail = String(result.stderr || result.stdout || result.error || '').trim().slice(0, 500)
+          const error = new Error('md_tools rc=' + result.rc + (detail === '' ? '' : '：' + detail))
+          error.code = /symbol/i.test(detail) && /(not\s*found|no\s*data|unknown|不存在)/i.test(detail) ? 'symbol_not_found' : 'md_tools_failed'
+          throw error
+        }
+        if (!existsSync(outFile)) {
+          const error = new Error('md_tools 返回成功但没产出文件（' + outFile + '）')
+          error.code = 'md_tools_failed'
+          throw error
+        }
+        const bars = parseKlineCsv(readFileSync(outFile, 'utf8'))
+        /* md_tools 的读数一般打在 stderr（rc=0）：「AAAABBB kline 4h：0 行，-- ~ --」 */
+        const said = [String(result.stdout ?? ''), String(result.stderr ?? '')]
+          .join('\n').trim().split(/\r?\n/).filter((row) => row !== '').pop() ?? ''
+        if (bars.length === 0) {
+          const looksEmpty = /0\s*行/.test(said)
+          const error = new Error('这个区间没有 K 线：' + symbol + ' ' + freq + ' ' + start + '~' + end
+            + (looksEmpty ? '（md_tools 返回 0 行 —— 标的可能不存在，或该周期在这个区间没有数据）' : '')
+            + (said === '' ? '' : '；md_tools 原话：' + said))
+          error.code = 'empty_range'
+          error.symbolSuspected = looksEmpty
+          throw error
+        }
+        return {
+          symbol,
+          freq,
+          start,
+          end,
+          count: bars.length,
+          first: bars[0].t,
+          last: bars[bars.length - 1].t,
+          bars,
+          mdTools: bin,
+          mdToolsSay: said,
+        }
+      } finally {
+        klineRelease()
+        if (tmpDir !== null) {
+          try {
+            rmSync(tmpDir, { recursive: true, force: true })
+          } catch {
+            /* 临时目录删不掉不影响结果 */
+          }
+        }
+      }
+    })()
+    klineInflight.set(key, task)
+    return task.finally(() => { klineInflight.delete(key) })
+  }
+
   const routeHandler = async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const p = url.pathname
@@ -2664,6 +2904,90 @@ export async function start(ctx, config = {}) {
           }
         }
         return sendJson(res, 200, out)
+      }
+
+      /* ---- 交易复盘：单笔成交弹窗要的标的 K 线（老板 2026-12-04）----
+         GET /adata-console/api/kline?symbol=BTCUSDT&freq=4h&start=2022-01-01&end=2022-02-01
+         错误码：bad_args / bad_freq / range_too_large / md_tools_missing / md_tools_timeout /
+                 md_tools_failed / symbol_not_found / empty_range —— 前端逐条翻成人话，
+                 **取不到就是取不到，绝不画假蜡烛**。 */
+      if (action === 'kline') {
+        const symbol = String(url.searchParams.get('symbol') ?? '').trim().toUpperCase()
+        const freq = String(url.searchParams.get('freq') ?? '').trim().toLowerCase()
+        const start = String(url.searchParams.get('start') ?? '').trim()
+        const end = String(url.searchParams.get('end') ?? '').trim()
+        const rawLimit = Number(url.searchParams.get('limit') ?? KLINE_MAX_BARS)
+        const limit = Math.min(KLINE_MAX_BARS, Math.max(1, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : KLINE_MAX_BARS))
+        if (!/^[A-Z0-9]{2,24}$/.test(symbol)) {
+          return sendJson(res, 400, {
+            schema: 1, ok: false, error: 'bad_args',
+            message: 'symbol 不合法（大写字母/数字，2~24 位）：' + JSON.stringify(symbol),
+          })
+        }
+        if (!Object.prototype.hasOwnProperty.call(KLINE_FREQ_MS, freq)) {
+          return sendJson(res, 400, {
+            schema: 1, ok: false, error: 'bad_freq',
+            message: 'freq 只支持 ' + Object.keys(KLINE_FREQ_MS).join(' / ') + '（收到 ' + JSON.stringify(freq) + '）',
+          })
+        }
+        const startMs = parseDateOnly(start)
+        const endMs = parseDateOnly(end)
+        if (startMs === null || endMs === null) {
+          return sendJson(res, 400, {
+            schema: 1, ok: false, error: 'bad_args',
+            message: 'start/end 必须是 YYYY-MM-DD（收到 ' + JSON.stringify(start) + ' / ' + JSON.stringify(end) + '）',
+          })
+        }
+        if (startMs > endMs) {
+          return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'start 不能晚于 end' })
+        }
+        const expected = Math.ceil((endMs - startMs) / KLINE_FREQ_MS[freq]) + 1
+        if (expected > limit) {
+          return sendJson(res, 400, {
+            schema: 1, ok: false, error: 'range_too_large',
+            message: '区间约 ' + expected + ' 根，超过 limit=' + limit + '（逐笔窗口只需成交前后各若干根）',
+          })
+        }
+        const command = 'md_tools crypto query --symbol ' + symbol + ' --freq ' + freq
+          + ' --start ' + start + ' --end ' + end + ' --out <temp.csv>'
+        const cacheKey = [symbol, freq, start, end].join('|')
+        const cached = klineCache.get(cacheKey)
+        if (cached !== undefined && nowMs() - cached.at < KLINE_TTL_MS) {
+          return sendJson(res, 200, { schema: 1, ok: true, cached: true, command, ...cached.payload })
+        }
+        try {
+          const payload = await klineFetch(symbol, freq, start, end, command)
+          if (klineCache.size >= KLINE_CACHE_MAX) {
+            let oldestKey = null
+            let oldestAt = Infinity
+            for (const [key, value] of klineCache) {
+              if (value.at < oldestAt) {
+                oldestAt = value.at
+                oldestKey = key
+              }
+            }
+            if (oldestKey !== null) klineCache.delete(oldestKey)
+          }
+          klineCache.set(cacheKey, { at: nowMs(), payload })
+          return sendJson(res, 200, { schema: 1, ok: true, cached: false, command, ...payload })
+        } catch (error) {
+          const code = typeof error?.code === 'string' ? error.code : 'md_tools_failed'
+          const status = code === 'md_tools_missing' ? 503 : (code === 'empty_range' ? 200 : 502)
+          return sendJson(res, status, {
+            schema: 1,
+            ok: false,
+            error: code,
+            message: String(error && error.message ? error.message : error),
+            symbolSuspected: Boolean(error && error.symbolSuspected),
+            command,
+            symbol,
+            freq,
+            start,
+            end,
+            bars: [],
+            count: 0,
+          })
+        }
       }
 
       /* ---- P1-2：数据健康（GET 纯读缓存，POST 才采集）---- */

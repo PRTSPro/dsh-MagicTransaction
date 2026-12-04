@@ -519,6 +519,60 @@ window.__ModuleLoader__.load({
 .adc-livecat[data-monitor-new] .adc-tools{margin-bottom:0;align-items:center;flex-wrap:wrap}
 .adc-livecat[data-monitor-new] .adc-tools .adc-input{height:30px;flex:0 1 auto}
 
+/* ---- 交易复盘：成交明细表（虚拟滚动）+ 单笔 K 线弹窗（老板 2026-12-04）---- */
+.adc-tradetable{--adc-trade-cols:140px 104px 58px 96px 88px 100px 76px 92px 84px;min-width:836px}
+.adc-tradetoolbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:4px 0 8px}
+.adc-tradetoolbar .adc-input{width:auto;min-width:86px;height:28px;padding:2px 6px;font-size:11.5px}
+.adc-tradewrap{overflow-x:auto;max-width:100%}
+.adc-tradehead,.adc-traderow{display:grid;grid-template-columns:var(--adc-trade-cols);align-items:center;
+  font-variant-numeric:tabular-nums}
+.adc-tradehead{font-size:11px;color:var(--dsw-alias-label-caption,#8b949e);
+  border-bottom:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));padding:0 2px 4px}
+.adc-tradehead > button{border:0;background:transparent;color:inherit;font:inherit;text-align:left;
+  padding:0 4px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.adc-tradehead > button[data-dir]{color:var(--dsw-alias-brand-primary,#3b82f6);font-weight:600}
+.adc-tradescroll{overflow-y:auto;overflow-x:hidden;position:relative}
+.adc-traderow{position:absolute;left:0;right:0;font-size:11.5px;cursor:pointer;
+  border-bottom:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.10));padding:0 2px}
+.adc-traderow:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12))}
+.adc-traderow[data-sel="true"]{background:rgba(59,130,246,.16);box-shadow:inset 2px 0 0 #3b82f6}
+.adc-traderow > span{padding:0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.adc-traderow > span.num{text-align:right}
+.adc-tradesym{font-family:ui-monospace,Consolas,monospace;font-size:11px}
+.adc-tradebadge{display:inline-block;border-radius:4px;padding:0 5px;font-size:10.5px;line-height:16px;
+  border:1px solid transparent;white-space:nowrap}
+.adc-tradebadge.long{color:#0a7f43;background:rgba(16,185,129,.16);border-color:rgba(16,185,129,.38)}
+.adc-tradebadge.short{color:#b45309;background:rgba(249,115,22,.16);border-color:rgba(249,115,22,.38)}
+.adc-tradebadge.closing{opacity:.8;border-style:dashed}
+/* 弹窗（position:fixed —— 与右栏悬停浮窗同一姿势，不受容器 overflow 裁切）。
+   配色不靠主题变量猜：用 body[data-ds-dark-theme] 两个明确分支，
+   避免浅色主题下「浅字 + 透明白底」看不清（2026-12-04 实测踩过）。 */
+.adc-mask{position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.56);display:flex;
+  align-items:center;justify-content:center;padding:16px}
+.adc-modal{width:min(1180px,96vw);max-height:92vh;overflow:auto;border-radius:12px;padding:12px 14px 14px;
+  border:1px solid rgba(127,127,127,.45);background:#fff;color:#1f2328;
+  box-shadow:0 18px 60px rgba(0,0,0,.45)}
+body[data-ds-dark-theme] .adc-modal{background:#161b22;color:#e6edf3;border-color:rgba(127,127,127,.42)}
+.adc-modalhead{display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap}
+.adc-modaltitle{font-size:14px;font-weight:700}
+.adc-modalnav{display:flex;gap:6px;margin-left:auto;align-items:center}
+.adc-modaldetail{display:flex;gap:14px;flex-wrap:wrap;font-size:11.5px;margin-top:4px;
+  color:var(--dsw-alias-label-secondary,#8b949e);font-variant-numeric:tabular-nums}
+.adc-modaltools{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:8px 0 6px}
+.adc-candlewrap{position:relative;width:100%;border-radius:8px;overflow:hidden;
+  border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));
+  background:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.05))}
+.adc-candlewrap canvas{display:block}
+.adc-candlelegend{display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:11px;margin-top:6px;
+  color:var(--dsw-alias-label-secondary,#6b7280)}
+.adc-candletip{position:absolute;pointer-events:none;z-index:3;padding:4px 7px;border-radius:6px;
+  font-size:11px;line-height:1.5;white-space:pre;font-variant-numeric:tabular-nums;
+  background:rgba(13,17,23,.95);color:#e6edf3;border:1px solid rgba(127,127,127,.45)}
+.adc-candlecross{position:absolute;top:0;bottom:0;width:1px;pointer-events:none;z-index:2;
+  background:rgba(139,148,158,.6)}
+.adc-modaljson{margin-top:8px;font-size:11.5px}
+.adc-modaljson summary{cursor:pointer;color:var(--dsw-alias-label-secondary,#6b7280)}
+
 /* uPlot 1.6.31 发行样式内联（DSH 侧没有外链 css；与 uPlot.min.css 等值） */
 .uplot, .uplot *, .uplot *::before, .uplot *::after {box-sizing: border-box;}.uplot {font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";line-height: 1.5;width: min-content;}.u-title {text-align: center;font-size: 18px;font-weight: bold;}.u-wrap {position: relative;user-select: none;}.u-over, .u-under {position: absolute;}.u-under {overflow: hidden;}.uplot canvas {display: block;position: relative;width: 100%;height: 100%;}.u-axis {position: absolute;}.u-legend {font-size: 14px;margin: auto;text-align: center;}.u-inline {display: block;}.u-inline * {display: inline-block;}.u-inline tr {margin-right: 16px;}.u-legend th {font-weight: 600;}.u-legend th > * {vertical-align: middle;display: inline-block;}.u-legend .u-marker {width: 1em;height: 1em;margin-right: 4px;background-clip: padding-box !important;}.u-inline.u-live th::after {content: ":";vertical-align: middle;}.u-inline:not(.u-live) .u-value {display: none;}.u-series > * {padding: 4px;}.u-series th {cursor: pointer;}.u-legend .u-off > * {opacity: 0.3;}.u-select {background: rgba(0,0,0,0.07);position: absolute;pointer-events: none;}.u-cursor-x, .u-cursor-y {position: absolute;left: 0;top: 0;pointer-events: none;will-change: transform;}.u-hz .u-cursor-x, .u-vt .u-cursor-y {height: 100%;border-right: 1px dashed #607D8B;}.u-hz .u-cursor-y, .u-vt .u-cursor-x {width: 100%;border-bottom: 1px dashed #607D8B;}.u-cursor-pt {position: absolute;top: 0;left: 0;border-radius: 50%;border: 0 solid;pointer-events: none;will-change: transform;background-clip: padding-box !important;}.u-axis.u-off, .u-select.u-off, .u-cursor-x.u-off, .u-cursor-y.u-off, .u-cursor-pt.u-off {display: none;}
 `
@@ -860,6 +914,866 @@ window.__ModuleLoader__.load({
         avgHold: holds.length === 0 ? null : holds.reduce((acc, v) => acc + v, 0) / holds.length,
         paired: holds.length,
       }
+    }
+
+    /* ============================================ 交易复盘：明细表 + 单笔 K 线 ============================================
+       老板 2026-12-04：不只是「什么时候买了什么」，而是点一行就能看到**那根 K 线长什么样**、
+       开仓/平仓标在哪、持仓区间多久。
+
+       数据：`<run>\trades.json` 走 `/api/raw`（只读）；K 线走 `/api/kline`（宿主 spawn md_tools）。
+       ⚠️ 语义陷阱（做错整张图就废）：`side` 是**成交方向**、不是持仓方向 ——
+          open+buy=开多、open+sell=开空、close+sell=平多、close+buy=平空。
+          按「sell=卖」画，空头会被画成低位卖出的多头，因果全反。 */
+
+    /** "YYYY-MM-DD HH:MM:SS"（加密域 UTC naive）→ epoch ms；**不经过本地时区**。 */
+    const parseNaiveMs = (text) => {
+      const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/.exec(String(text ?? ''))
+      if (m === null) return null
+      const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]),
+        Number(m[4]), Number(m[5]), Number(m[6] ?? '0'))
+      return Number.isFinite(ms) ? ms : null
+    }
+    const pad2 = (n) => String(n).padStart(2, '0')
+    const utcDay = (ms) => {
+      const d = new Date(ms)
+      return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate())
+    }
+    const utcStamp = (ms) => {
+      const d = new Date(ms)
+      return utcDay(ms) + ' ' + pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes())
+    }
+    const TRADE_FREQ_MS = {
+      '1m': 60000, '5m': 300000, '15m': 900000, '30m': 1800000,
+      '1h': 3600000, '4h': 14400000, '1d': 86400000,
+    }
+    const TRADE_FREQS = ['1d', '4h', '1h']
+    const TRADE_PAD_OPTIONS = [30, 60, 120]
+
+    const fmtTick = (v) => {
+      const n = Number(v)
+      if (!Number.isFinite(n)) return '—'
+      const abs = Math.abs(n)
+      if (abs >= 1000) return n.toFixed(1)
+      if (abs >= 1) return n.toFixed(3)
+      return Number(n.toPrecision(4)).toString()
+    }
+    const fmtTradePx = (v) => {
+      if (v === null || v === undefined) return '—'
+      const n = Number(v)
+      if (!Number.isFinite(n)) return '—'
+      return Math.abs(n) >= 100 ? n.toFixed(2) : n.toFixed(6)
+    }
+    const fmtTradeQty = (v) => (v === null || v === undefined
+      ? '—'
+      : Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 4 }))
+    const fmtHold = (ms) => {
+      if (ms === null || ms === undefined) return '—'
+      const days = ms / 86400000
+      if (days >= 1) return days.toFixed(days >= 10 ? 0 : 1) + ' 天'
+      const hours = ms / 3600000
+      if (hours >= 1) return hours.toFixed(0) + ' 小时'
+      return Math.max(1, Math.round(ms / 60000)) + ' 分钟'
+    }
+    /** run.json 的 `bars`（bars.crypto.4h.parquet）→ 默认周期；读不到再从策略名兜底。 */
+    const freqFromBars = (barsName, strategyName) => {
+      const fromBars = /\.(1m|5m|15m|30m|1h|4h|1d)\./.exec(String(barsName ?? ''))
+      if (fromBars !== null) return fromBars[1]
+      const fromName = /_(1m|5m|15m|30m|1h|4h|1d)(?:_|$)/.exec(String(strategyName ?? ''))
+      if (fromName !== null) return fromName[1]
+      return '4h'
+    }
+
+    /**
+     * trades.json → 逐笔（含方向语义）+ 开平配对。
+     * 配对用**同标的 FIFO**（同一标的同一时刻只可能有一个持仓）；配不上的平仓单独保留（不硬配）。
+     */
+    function buildTradeBook(rows) {
+      const input = Array.isArray(rows) ? rows : []
+      const seq = []
+      let skipped = 0
+      for (const raw of input) {
+        const symbol = String(raw?.symbol ?? raw?.ts_code ?? raw?.code ?? '').trim().toUpperCase()
+        const action = String(raw?.action ?? '').trim().toLowerCase()
+        const side = String(raw?.side ?? '').trim().toLowerCase()
+        const time = String(raw?.time ?? '').trim()
+        const ms = parseNaiveMs(time)
+        if (symbol === '' || ms === null) {
+          skipped += 1
+          continue
+        }
+        let kind = null
+        let dir = null
+        if (action === 'open' && side === 'buy') {
+          kind = 'open'
+          dir = 'long'
+        } else if (action === 'open' && side === 'sell') {
+          kind = 'open'
+          dir = 'short'
+        } else if (action === 'close' && side === 'sell') {
+          kind = 'close'
+          dir = 'long'
+        } else if (action === 'close' && side === 'buy') {
+          kind = 'close'
+          dir = 'short'
+        } else {
+          skipped += 1
+          continue
+        }
+        const price = Number(raw?.price)
+        const size = Number(raw?.size)
+        const fee = Number(raw?.fee)
+        const pnlRaw = raw?.pnl
+        const pnl = pnlRaw === null || pnlRaw === undefined || pnlRaw === '' ? null : Number(pnlRaw)
+        seq.push({
+          symbol,
+          action,
+          side,
+          kind,
+          dir,
+          time,
+          ms,
+          decisionTime: raw?.decision_time ?? null,
+          price: Number.isFinite(price) ? price : null,
+          size: Number.isFinite(size) ? size : null,
+          notional: Number.isFinite(price) && Number.isFinite(size) ? Math.abs(price * size) : null,
+          fee: Number.isFinite(fee) ? fee : null,
+          pnl: Number.isFinite(pnl) ? pnl : null,
+          note: raw?.note ?? '',
+          label: (kind === 'open' ? '开' : '平') + (dir === 'long' ? '多' : '空'),
+          raw,
+          trip: null,
+        })
+      }
+      seq.sort((a, b) => a.ms - b.ms)
+      seq.forEach((row, index) => { row.seq = index })
+
+      const openQueues = new Map()
+      const trips = []
+      for (const row of seq) {
+        if (row.kind === 'open') {
+          const queue = openQueues.get(row.symbol) ?? []
+          queue.push(row)
+          openQueues.set(row.symbol, queue)
+          continue
+        }
+        const queue = openQueues.get(row.symbol) ?? []
+        const at = queue.findIndex((cand) => cand.dir === row.dir)
+        if (at < 0) continue
+        const openRow = queue.splice(at, 1)[0]
+        const sign = row.dir === 'long' ? 1 : -1
+        const priceRet = openRow.price !== null && openRow.price > 0 && row.price !== null
+          ? (sign * (row.price - openRow.price)) / openRow.price
+          : null
+        const trip = {
+          id: 'T' + trips.length,
+          symbol: row.symbol,
+          dir: row.dir,
+          openRow,
+          closeRow: row,
+          openMs: openRow.ms,
+          closeMs: row.ms,
+          holdMs: row.ms - openRow.ms,
+          openPx: openRow.price,
+          closePx: row.price,
+          size: row.size ?? openRow.size,
+          fee: (openRow.fee ?? 0) + (row.fee ?? 0),
+          pnl: row.pnl,
+          priceRet,
+        }
+        openRow.trip = trip
+        row.trip = trip
+        trips.push(trip)
+      }
+      return { rows: seq, trips, skipped, openQueues }
+    }
+
+    const TRADE_COLS = [
+      ['time', '时间', 'left'],
+      ['symbol', '标的', 'left'],
+      ['label', '动作', 'left'],
+      ['price', '价格', 'right'],
+      ['size', '数量', 'right'],
+      ['notional', '名义额', 'right'],
+      ['fee', '手续费', 'right'],
+      ['pnl', '盈亏', 'right'],
+      ['hold', '持仓时长', 'right'],
+    ]
+    const TRADE_ROW_H = 26
+    const TRADE_VIEW_H = 336
+
+    /** 成交明细表：筛选 + 排序 + 虚拟滚动（2,500+ 行只渲染可视区）。 */
+    function TradePanel({ book, error, defaultFreq }) {
+      const [symbol, setSymbol] = useState('')
+      const [label, setLabel] = useState('')
+      const [pnlFilter, setPnlFilter] = useState('')
+      const [from, setFrom] = useState('')
+      const [to, setTo] = useState('')
+      const [sort, setSort] = useState({ key: 'time', dir: -1 })
+      const [scrollTop, setScrollTop] = useState(0)
+      const [openIndex, setOpenIndex] = useState(-1)
+      const rows = book === null || book === undefined ? [] : book.rows
+
+      const symbols = useMemo(() => {
+        const set = new Set()
+        for (const row of rows) set.add(row.symbol)
+        return Array.from(set).sort()
+      }, [rows])
+
+      const list = useMemo(() => {
+        let out = rows
+        if (symbol !== '') out = out.filter((row) => row.symbol === symbol)
+        if (label !== '') out = out.filter((row) => row.label === label)
+        if (pnlFilter === 'win') out = out.filter((row) => row.pnl !== null && row.pnl > 0)
+        else if (pnlFilter === 'loss') out = out.filter((row) => row.pnl !== null && row.pnl < 0)
+        if (from !== '') out = out.filter((row) => String(row.time).slice(0, 10) >= from)
+        if (to !== '') out = out.filter((row) => String(row.time).slice(0, 10) <= to)
+        const dir = sort.dir
+        const keyOf = (row) => {
+          if (sort.key === 'time') return row.ms
+          if (sort.key === 'symbol') return row.symbol
+          if (sort.key === 'label') return row.label
+          if (sort.key === 'hold') return row.trip === null || row.trip === undefined ? -1 : row.trip.holdMs
+          const v = row[sort.key]
+          return v === null || v === undefined ? -Infinity : v
+        }
+        return out.slice().sort((a, b) => {
+          const av = keyOf(a)
+          const bv = keyOf(b)
+          if (typeof av === 'string' || typeof bv === 'string') {
+            return dir * String(av).localeCompare(String(bv), 'zh-CN')
+          }
+          if (av === bv) return 0
+          return dir * (av < bv ? -1 : 1)
+        })
+      }, [rows, symbol, label, pnlFilter, from, to, sort])
+
+      const total = list.length
+      const first = Math.max(0, Math.floor(scrollTop / TRADE_ROW_H) - 4)
+      const visibleCount = Math.ceil(TRADE_VIEW_H / TRADE_ROW_H) + 8
+      const slice = list.slice(first, first + visibleCount)
+      const current = openIndex >= 0 && openIndex < total ? list[openIndex] : null
+
+      const toggleSort = (key) => {
+        setSort((prev) => (prev.key === key
+          ? { key, dir: -prev.dir }
+          : { key, dir: key === 'time' ? -1 : 1 }))
+      }
+
+      const cellOf = (row, key) => {
+        if (key === 'time') return String(row.time).slice(0, 16)
+        if (key === 'symbol') {
+          return h('span', { className: 'adc-tradesym', key: 's' }, row.symbol)
+        }
+        if (key === 'label') {
+          const cls = 'adc-tradebadge ' + (row.dir === 'long' ? 'long' : 'short')
+            + (row.kind === 'close' ? ' closing' : '')
+          return h('span', { className: cls, key: 'b', 'data-trade-label': row.label }, row.label)
+        }
+        if (key === 'price') return fmtTradePx(row.price)
+        if (key === 'size') return fmtTradeQty(row.size)
+        if (key === 'notional') return fmtMoney(row.notional)
+        if (key === 'fee') return fmtMoney(row.fee)
+        if (key === 'pnl') return row.pnl === null ? '—' : (row.pnl >= 0 ? '+' : '') + fmtMoney(row.pnl)
+        if (key === 'hold') return row.trip === null || row.trip === undefined ? '—' : fmtHold(row.trip.holdMs)
+        return ''
+      }
+
+      const filters = h('div', { className: 'adc-tradetoolbar', key: 'filters' }, [
+        h('select', {
+          key: 'sym',
+          className: 'adc-input',
+          value: symbol,
+          'data-role': 'trade-filter-symbol',
+          onChange: (event) => { setSymbol(event.target.value); setOpenIndex(-1) },
+        }, [
+          h('option', { key: '', value: '' }, '全部标的'),
+          ...symbols.map((name) => h('option', { key: name, value: name }, name)),
+        ]),
+        h('select', {
+          key: 'act',
+          className: 'adc-input',
+          value: label,
+          'data-role': 'trade-filter-label',
+          onChange: (event) => { setLabel(event.target.value); setOpenIndex(-1) },
+        }, [
+          h('option', { key: '', value: '' }, '全部动作'),
+          ...['开多', '开空', '平多', '平空'].map((name) => h('option', { key: name, value: name }, name)),
+        ]),
+        h('select', {
+          key: 'pnl',
+          className: 'adc-input',
+          value: pnlFilter,
+          'data-role': 'trade-filter-pnl',
+          onChange: (event) => { setPnlFilter(event.target.value); setOpenIndex(-1) },
+        }, [
+          h('option', { key: '', value: '' }, '盈亏：全部'),
+          h('option', { key: 'win', value: 'win' }, '只看盈利'),
+          h('option', { key: 'loss', value: 'loss' }, '只看亏损'),
+        ]),
+        h('input', {
+          key: 'from',
+          type: 'date',
+          className: 'adc-input',
+          value: from,
+          'data-role': 'trade-filter-from',
+          onChange: (event) => { setFrom(event.target.value); setOpenIndex(-1) },
+        }),
+        h('span', { key: 'dash', className: 'adc-inline-note' }, '~'),
+        h('input', {
+          key: 'to',
+          type: 'date',
+          className: 'adc-input',
+          value: to,
+          'data-role': 'trade-filter-to',
+          onChange: (event) => { setTo(event.target.value); setOpenIndex(-1) },
+        }),
+        h('button', {
+          key: 'clear',
+          type: 'button',
+          className: 'adc-btn',
+          onClick: () => {
+            setSymbol('')
+            setLabel('')
+            setPnlFilter('')
+            setFrom('')
+            setTo('')
+            setOpenIndex(-1)
+          },
+        }, '清除筛选'),
+        h('span', { key: 'count', className: 'adc-inline-note', 'data-role': 'trade-count' },
+          '显示 ' + fmtInt(total) + ' / 全部 ' + fmtInt(rows.length)
+          + (book !== null && book !== undefined && book.trips.length > 0
+            ? '　配对 ' + fmtInt(book.trips.length) + ' 个持仓'
+            : '')),
+      ])
+
+      const header = h('div', { className: 'adc-tradehead', key: 'head' },
+        TRADE_COLS.map(([key, title, align]) => h('button', {
+          key,
+          type: 'button',
+          'data-sort': key,
+          'data-dir': sort.key === key ? (sort.dir > 0 ? 'asc' : 'desc') : undefined,
+          style: align === 'right' ? { textAlign: 'right' } : undefined,
+          onClick: () => toggleSort(key),
+        }, title + (sort.key === key ? (sort.dir > 0 ? ' ↑' : ' ↓') : ''))))
+
+      const body = total === 0
+        ? h('div', { className: 'adc-empty', key: 'empty', style: { padding: '18px 4px', fontSize: '12px' } },
+          rows.length === 0 ? '（这个 run 没有 trades.json 明细）' : '筛选后没有成交（清一下筛选试试）')
+        : h('div', {
+          key: 'scroll',
+          className: 'adc-tradescroll',
+          style: { height: TRADE_VIEW_H + 'px' },
+          'data-role': 'trade-scroll',
+          onScroll: (event) => setScrollTop(event.currentTarget.scrollTop),
+        }, [
+          h('div', { key: 'inner', style: { height: (total * TRADE_ROW_H) + 'px', position: 'relative' } },
+            slice.map((row, offset) => {
+              const index = first + offset
+              return h('div', {
+                key: row.seq,
+                className: 'adc-traderow',
+                'data-trade-row': String(row.seq),
+                'data-trade-sym': row.symbol,
+                'data-trade-label': row.label,
+                'data-sel': current !== null && current.seq === row.seq ? 'true' : undefined,
+                style: { top: (index * TRADE_ROW_H) + 'px', height: TRADE_ROW_H + 'px' },
+                onClick: () => setOpenIndex(index),
+              }, TRADE_COLS.map(([key, , align]) => h('span', {
+                key,
+                className: align === 'right' ? 'num' : (key === 'pnl' ? signClass(row.pnl) : undefined),
+              }, cellOf(row, key))))
+            })),
+        ])
+
+      return h('div', { className: 'adc-chart', key: 'trades', 'data-role': 'trade-panel' }, [
+        h('div', { className: 'adc-charthead', key: 'h' }, [
+          h('span', { key: 't' }, '成交明细（点一行看它在 K 线上的位置）'),
+          h('span', { className: 'adc-note', key: 'n' },
+            error === null ? '来源 trades.json · 只读' : '读取失败：' + error),
+        ]),
+        filters,
+        h('div', { className: 'adc-tradewrap', key: 'wrap' }, h('div', { className: 'adc-tradetable' }, [header, body])),
+        current === null ? null : h(TradeKlineModal, {
+          key: 'modal',
+          row: current,
+          index: openIndex,
+          total,
+          defaultFreq,
+          onStep: (delta) => setOpenIndex((prev) => Math.max(0, Math.min(total - 1, prev + delta))),
+          onClose: () => setOpenIndex(-1),
+        }),
+      ])
+    }
+
+    /**
+     * 蜡烛图（Canvas 手绘）。
+     * 为什么不用 uPlot：uPlot 不原生支持蜡烛，而标注（三角/方块/持仓区间）本来就是自定义绘制 ——
+     * 自绘更可控，也不会破坏已有的十字光标逻辑。
+     */
+    function CandleCanvas({ bars, freq, markers, height }) {
+      const hostRef = useRef(null)
+      const geoRef = useRef(null)
+      const [tip, setTip] = useState(null)
+      const geomKey = bars.length === 0 ? '0' : bars[0].t + '|' + bars[bars.length - 1].t + '|' + bars.length
+
+      useEffect(() => {
+        const host = hostRef.current
+        if (host === null) return undefined
+        const canvas = host.querySelector('canvas')
+        if (canvas === null) return undefined
+
+        const draw = () => {
+          const dpr = window.devicePixelRatio || 1
+          const width = Math.max(320, Math.round(host.clientWidth || 960))
+          canvas.width = Math.round(width * dpr)
+          canvas.height = Math.round(height * dpr)
+          canvas.style.width = width + 'px'
+          canvas.style.height = height + 'px'
+          const ctx = canvas.getContext('2d')
+          if (ctx === null) return
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+          ctx.clearRect(0, 0, width, height)
+
+          const padL = 6
+          const padR = 64
+          const padT = 10
+          const padB = 24
+          const plotW = Math.max(60, width - padL - padR)
+          const plotH = Math.max(60, height - padT - padB)
+          const n = bars.length
+          if (n === 0) return
+          const stepMs = TRADE_FREQ_MS[freq] ?? 14400000
+          const firstMs = parseNaiveMs(bars[0].t) ?? 0
+
+          let min = Infinity
+          let max = -Infinity
+          for (const bar of bars) {
+            if (Number.isFinite(bar.l) && bar.l < min) min = bar.l
+            if (Number.isFinite(bar.h) && bar.h > max) max = bar.h
+          }
+          for (const mark of markers) {
+            if (Number.isFinite(mark.price)) {
+              if (mark.price < min) min = mark.price
+              if (mark.price > max) max = mark.price
+            }
+          }
+          if (!Number.isFinite(min) || !Number.isFinite(max)) return
+          if (max <= min) {
+            min -= 1
+            max += 1
+          }
+          const span = max - min
+          min -= span * 0.07
+          max += span * 0.07
+          const yAt = (price) => padT + ((max - price) / (max - min)) * plotH
+          const barW = plotW / n
+          const xAt = (i) => padL + (i + 0.5) * barW
+          const bodyW = Math.max(1, Math.min(barW * 0.62, 12))
+
+          /* 持仓区间：开→平整段打浅色底 + 两侧虚线 */
+          const trip = markers.length === 2 && markers[0].kind === 'open' && markers[1].kind === 'close'
+            ? { openMs: markers[0].ms, closeMs: markers[1].ms }
+            : null
+          if (trip !== null) {
+            const i0 = Math.max(0, Math.min(n - 1, Math.floor((trip.openMs - firstMs) / stepMs)))
+            const i1 = Math.max(0, Math.min(n - 1, Math.ceil((trip.closeMs - firstMs) / stepMs)))
+            const x0 = padL + i0 * barW
+            const x1 = padL + (i1 + 1) * barW
+            ctx.fillStyle = 'rgba(59,130,246,.13)'
+            ctx.fillRect(x0, padT, Math.max(2, x1 - x0), plotH)
+            ctx.strokeStyle = 'rgba(59,130,246,.6)'
+            ctx.setLineDash([3, 3])
+            ctx.beginPath()
+            ctx.moveTo(x0, padT)
+            ctx.lineTo(x0, padT + plotH)
+            ctx.moveTo(x1, padT)
+            ctx.lineTo(x1, padT + plotH)
+            ctx.stroke()
+            ctx.setLineDash([])
+          }
+
+          /* 网格 + 价格刻度 */
+          ctx.strokeStyle = GRID_STROKE
+          ctx.fillStyle = AXIS_STROKE
+          ctx.font = '10px ui-monospace, Consolas, monospace'
+          ctx.textAlign = 'right'
+          ctx.textBaseline = 'middle'
+          for (let k = 0; k <= 4; k += 1) {
+            const price = max - ((max - min) * k) / 4
+            const y = yAt(price)
+            ctx.beginPath()
+            ctx.moveTo(padL, y)
+            ctx.lineTo(padL + plotW, y)
+            ctx.stroke()
+            ctx.fillText(fmtTick(price), width - 4, y)
+          }
+
+          /* 蜡烛 */
+          for (let i = 0; i < n; i += 1) {
+            const bar = bars[i]
+            const up = bar.c >= bar.o
+            const color = up ? '#10b981' : '#ef4444'
+            const x = xAt(i)
+            ctx.strokeStyle = color
+            ctx.fillStyle = color
+            ctx.beginPath()
+            ctx.moveTo(x, yAt(bar.h))
+            ctx.lineTo(x, yAt(bar.l))
+            ctx.stroke()
+            const yO = yAt(bar.o)
+            const yC = yAt(bar.c)
+            ctx.fillRect(x - bodyW / 2, Math.min(yO, yC), bodyW, Math.max(1, Math.abs(yC - yO)))
+          }
+
+          /* 时间刻度（首尾刻度改成贴边对齐，避免标签被裁成「0-27 16:00」） */
+          const ticks = Math.min(6, n)
+          ctx.textBaseline = 'top'
+          ctx.fillStyle = AXIS_STROKE
+          for (let k = 0; k < ticks; k += 1) {
+            const i = Math.round(((n - 1) * k) / Math.max(1, ticks - 1))
+            const label = freq === '1d' ? String(bars[i].t).slice(0, 10) : String(bars[i].t).slice(5, 16)
+            ctx.textAlign = k === 0 ? 'left' : (k === ticks - 1 ? 'right' : 'center')
+            const x = k === 0
+              ? padL
+              : (k === ticks - 1 ? padL + plotW : Math.max(padL, Math.min(padL + plotW, xAt(i))))
+            ctx.fillText(label, x, padT + plotH + 6)
+          }
+
+          /* 标注：开仓三角（开多朝上、开空朝下）+ 平仓方块（盈绿亏红） */
+          for (const mark of markers) {
+            if (!Number.isFinite(mark.price)) continue
+            const i = Math.max(0, Math.min(n - 1, Math.floor((mark.ms - firstMs) / stepMs + 0.0001)))
+            const x = xAt(i)
+            const y = yAt(mark.price)
+            if (mark.kind === 'open') {
+              const color = mark.dir === 'long' ? '#3b82f6' : '#f59e0b'
+              ctx.fillStyle = color
+              ctx.strokeStyle = 'rgba(0,0,0,.55)'
+              ctx.lineWidth = 1
+              ctx.beginPath()
+              if (mark.dir === 'long') {
+                ctx.moveTo(x, y + 4)
+                ctx.lineTo(x - 6, y + 14)
+                ctx.lineTo(x + 6, y + 14)
+              } else {
+                ctx.moveTo(x, y - 4)
+                ctx.lineTo(x - 6, y - 14)
+                ctx.lineTo(x + 6, y - 14)
+              }
+              ctx.closePath()
+              ctx.fill()
+              ctx.stroke()
+              ctx.font = '10px ui-monospace, Consolas, monospace'
+              ctx.textAlign = 'center'
+              ctx.textBaseline = mark.dir === 'long' ? 'top' : 'bottom'
+              ctx.fillText(mark.dir === 'long' ? '开多' : '开空', x, mark.dir === 'long' ? y + 16 : y - 16)
+            } else {
+              const isWin = mark.pnl === null || mark.pnl === undefined ? null : mark.pnl >= 0
+              const color = isWin === null ? '#8b949e' : (isWin ? '#10b981' : '#ef4444')
+              ctx.fillStyle = color
+              ctx.strokeStyle = 'rgba(0,0,0,.55)'
+              ctx.beginPath()
+              ctx.rect(x - 4, y - 4, 8, 8)
+              ctx.fill()
+              ctx.stroke()
+              ctx.font = '10px ui-monospace, Consolas, monospace'
+              ctx.textAlign = 'center'
+              ctx.textBaseline = 'top'
+              ctx.fillStyle = color
+              ctx.fillText('平', x, y + 7)
+            }
+          }
+
+          geoRef.current = { padL, plotW, barW, n, bars, width }
+        }
+
+        draw()
+        let observer = null
+        if (typeof ResizeObserver === 'function') {
+          observer = new ResizeObserver(() => draw())
+          observer.observe(host)
+        }
+        return () => {
+          if (observer !== null) observer.disconnect()
+        }
+      }, [geomKey, markers, freq, height])
+
+      const onMove = (event) => {
+        const geo = geoRef.current
+        if (geo === null) return
+        const rect = event.currentTarget.getBoundingClientRect()
+        const x = event.clientX - rect.left
+        const i = Math.floor((x - geo.padL) / geo.barW)
+        if (i < 0 || i >= geo.n) {
+          setTip(null)
+          return
+        }
+        const bar = geo.bars[i]
+        const text = [String(bar.t).slice(0, 16),
+          '开 ' + fmtTick(bar.o) + '　高 ' + fmtTick(bar.h),
+          '低 ' + fmtTick(bar.l) + '　收 ' + fmtTick(bar.c),
+          bar.v === null ? null : '量 ' + Number(bar.v).toLocaleString('zh-CN', { maximumFractionDigits: 2 }),
+        ].filter((line) => line !== null).join('\n')
+        setTip({ x: geo.padL + (i + 0.5) * geo.barW, text, width: geo.width })
+      }
+
+      /* 自证钩子：标注落在**第几根** K 线上、什么价 —— 供 CDP/审计逐项核对，不靠肉眼。 */
+      const markerInfo = useMemo(() => {
+        if (bars.length === 0) return ''
+        const stepMs = TRADE_FREQ_MS[freq] ?? 14400000
+        const firstMs = parseNaiveMs(bars[0].t) ?? 0
+        return JSON.stringify(markers.map((mark) => {
+          const raw = Math.floor((mark.ms - firstMs) / stepMs + 0.0001)
+          const i = Math.max(0, Math.min(bars.length - 1, raw))
+          return {
+            kind: mark.kind,
+            dir: mark.dir,
+            price: mark.price,
+            ms: mark.ms,
+            i,
+            bar: bars[i].t,
+            barOpen: bars[i].o,
+          }
+        }))
+      }, [bars, markers, freq])
+
+      return h('div', {
+        className: 'adc-candlewrap',
+        ref: hostRef,
+        onMouseMove: onMove,
+        onMouseLeave: () => setTip(null),
+        'data-kline-bars': String(bars.length),
+        'data-kline-markers': markerInfo,
+      }, [
+        h('canvas', { key: 'c' }),
+        tip === null ? null : h('div', {
+          key: 'cross',
+          className: 'adc-candlecross',
+          style: { left: Math.round(tip.x) + 'px' },
+        }),
+        tip === null ? null : h('div', {
+          key: 'tip',
+          className: 'adc-candletip',
+          style: {
+            left: Math.round(Math.min(tip.x + 12, Math.max(8, tip.width - 190))) + 'px',
+            top: '8px',
+          },
+        }, tip.text),
+      ])
+    }
+
+    /** 单笔交易复盘弹窗：该标的的蜡烛图 + 开/平标注 + 持仓区间高亮 + 周期切换 + 上/下一笔。 */
+    function TradeKlineModal({ row, index, total, defaultFreq, onStep, onClose }) {
+      const trip = row?.trip ?? null
+      const [freq, setFreq] = useState(defaultFreq)
+      const [pad, setPad] = useState(60)
+      const [state, setState] = useState({ loading: true, error: null, payload: null, bars: [] })
+      /* 三个常用周期 + 策略自己的周期（1m/5m 策略不会被硬拽到 1h） */
+      const freqChoices = useMemo(() => {
+        const list = TRADE_FREQS.slice()
+        if (!list.includes(defaultFreq)) list.push(defaultFreq)
+        return list
+      }, [defaultFreq])
+
+      const win = useMemo(() => {
+        const barMs = TRADE_FREQ_MS[freq] ?? 14400000
+        const openMs = trip === null ? row.ms : trip.openMs
+        const closeMs = trip === null ? (row.kind === 'close' ? row.ms : null) : trip.closeMs
+        const spanBars = closeMs === null ? 0 : Math.max(0, Math.ceil((closeMs - openMs) / barMs))
+        let padBars = pad
+        if (spanBars + padBars * 2 > 1400) padBars = Math.max(8, Math.floor((1400 - spanBars) / 2))
+        const startMs = Math.floor(openMs / barMs) * barMs - padBars * barMs
+        const endMs = closeMs === null
+          ? openMs + padBars * barMs
+          : Math.ceil(closeMs / barMs) * barMs + padBars * barMs
+        return { startMs, endMs, start: utcDay(startMs), end: utcDay(endMs), barMs }
+      }, [row, trip, freq, pad])
+
+      useEffect(() => {
+        let alive = true
+        setState({ loading: true, error: null, payload: null, bars: [] })
+        const query = '/kline?symbol=' + encodeURIComponent(row.symbol) + '&freq=' + freq
+          + '&start=' + win.start + '&end=' + win.end + '&limit=1500'
+        apiGet(query)
+          .then((payload) => {
+            if (!alive) return
+            const all = Array.isArray(payload?.bars) ? payload.bars : []
+            const bars = all.filter((bar) => {
+              const ms = parseNaiveMs(bar.t)
+              return ms !== null && ms >= win.startMs && ms <= win.endMs + win.barMs
+            })
+            setState({ loading: false, error: null, payload, bars })
+          })
+          .catch((error) => {
+            if (!alive) return
+            setState({
+              loading: false,
+              error: String(error && error.message !== undefined ? error.message : error),
+              payload: error?.payload ?? null,
+              bars: [],
+            })
+          })
+        return () => { alive = false }
+      }, [row.symbol, freq, win.start, win.end])
+
+      useEffect(() => {
+        const onKey = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            onClose()
+          } else if (event.key === 'ArrowLeft') {
+            event.preventDefault()
+            onStep(-1)
+          } else if (event.key === 'ArrowRight') {
+            event.preventDefault()
+            onStep(1)
+          }
+        }
+        window.addEventListener('keydown', onKey)
+        return () => window.removeEventListener('keydown', onKey)
+      }, [onClose, onStep])
+
+      const markers = useMemo(() => {
+        if (trip === null) {
+          return [{
+            ms: row.ms,
+            price: row.price,
+            kind: row.kind,
+            dir: row.dir,
+            pnl: row.pnl,
+          }]
+        }
+        return [
+          { ms: trip.openMs, price: trip.openPx, kind: 'open', dir: trip.dir, pnl: null },
+          { ms: trip.closeMs, price: trip.closePx, kind: 'close', dir: trip.dir, pnl: trip.pnl },
+        ]
+      }, [row, trip])
+
+      const closeLabel = row.kind === 'close' ? '平' : '开'
+      const pnlText = (() => {
+        if (trip !== null && trip.pnl !== null) {
+          return (trip.pnl >= 0 ? '+' : '') + fmtMoney(trip.pnl)
+            + (trip.priceRet === null ? '' : '（价差 ' + fmtPct(trip.priceRet) + '）')
+        }
+        if (row.pnl !== null) return (row.pnl >= 0 ? '+' : '') + fmtMoney(row.pnl)
+        return '—'
+      })()
+
+      const body = () => {
+        if (state.loading) {
+          return h('div', { className: 'adc-empty', key: 'loading', style: { padding: '28px 4px' } }, '正在取 K 线…')
+        }
+        if (state.error !== null) {
+          return h('div', { key: 'err', 'data-role': 'kline-error' }, [
+            h('div', { className: 'adc-banner bad', key: 'b' }, [
+              h('div', { key: 'a' }, '缺 K 线：' + row.symbol + ' ' + freq + '（' + win.start + ' ~ ' + win.end + '）'),
+              h('div', { key: 'c' }, state.error),
+            ]),
+            h('div', { key: 'cmd', className: 'adc-note' }, '取数命令（本机可直接跑）：'),
+            h('pre', { key: 'p', className: 'adc-pre' },
+              'md_tools crypto query --symbol ' + row.symbol + ' --freq ' + freq
+              + ' --start ' + win.start + ' --end ' + win.end + ' --out 报告\\仪表台\\基准\\'
+              + row.symbol + '_' + freq + '.csv'),
+            h('div', { key: 'n', className: 'adc-note' }, '没有画假蜡烛 —— 缺就是缺。'),
+          ])
+        }
+        if (state.bars.length === 0) {
+          return h('div', { className: 'adc-empty', key: 'none', style: { padding: '28px 4px' }, 'data-role': 'kline-error' },
+            '这段区间没有 K 线（源数据只到 ' + (state.payload?.first ?? '?') + ' 附近）')
+        }
+        return h(CandleCanvas, {
+          key: 'c',
+          bars: state.bars,
+          freq,
+          markers,
+          height: 380,
+        })
+      }
+
+      return h('div', {
+        className: 'adc-mask',
+        key: 'mask',
+        'data-role': 'trade-kline-modal',
+        onMouseDown: (event) => {
+          if (event.target === event.currentTarget) onClose()
+        },
+      }, h('div', { className: 'adc-modal' }, [
+        h('div', { className: 'adc-modalhead', key: 'head' }, [
+          h('div', { key: 'l' }, [
+            h('div', { className: 'adc-modaltitle', key: 't' },
+              '交易复盘 · ' + row.symbol + ' · ' + row.label),
+            h('div', { className: 'adc-modaldetail', key: 'd' }, [
+              h('span', { key: 'a' }, '开 ' + (trip === null && row.kind === 'close' ? '（无配对开仓）' : '')
+                + (trip === null ? (row.kind === 'open' ? String(row.time).slice(0, 16) : '—') : utcStamp(trip.openMs))
+                + ' @ ' + fmtTradePx(trip === null ? (row.kind === 'open' ? row.price : null) : trip.openPx)),
+              h('span', { key: 'b' }, '平 ' + (trip === null
+                ? (row.kind === 'close' ? String(row.time).slice(0, 16) + ' @ ' + fmtTradePx(row.price) : '仍未平（数据终点）')
+                : utcStamp(trip.closeMs) + ' @ ' + fmtTradePx(trip.closePx))),
+              h('span', { key: 'c' }, '数量 ' + fmtTradeQty(trip === null ? row.size : trip.size)),
+              h('span', { key: 'e' }, '费 ' + fmtMoney(trip === null ? row.fee : trip.fee)),
+              h('span', { key: 'f' }, '盈亏 ' + pnlText),
+              h('span', { key: 'g' }, '持仓 ' + fmtHold(trip === null ? null : trip.holdMs)),
+            ]),
+          ]),
+          h('div', { className: 'adc-modalnav', key: 'nav' }, [
+            h('span', { key: 'pos', className: 'adc-inline-note' }, (index + 1) + ' / ' + total),
+            h('button', {
+              key: 'prev',
+              type: 'button',
+              className: 'adc-btn',
+              disabled: index <= 0,
+              onClick: () => onStep(-1),
+            }, '← 上一笔'),
+            h('button', {
+              key: 'next',
+              type: 'button',
+              className: 'adc-btn',
+              disabled: index >= total - 1,
+              onClick: () => onStep(1),
+            }, '下一笔 →'),
+            h('button', { key: 'x', type: 'button', className: 'adc-btn', onClick: onClose }, '关闭（Esc）'),
+          ]),
+        ]),
+        h('div', { className: 'adc-modaltools', key: 'tools' }, [
+          h('span', { key: 'l', className: 'adc-inline-note' }, '周期：'),
+          ...freqChoices.map((name) => h('button', {
+            key: name,
+            type: 'button',
+            className: 'adc-btn',
+            'aria-pressed': freq === name ? 'true' : 'false',
+            'data-kline-freq': name,
+            onClick: () => setFreq(name),
+          }, name)),
+          h('span', { key: 'p', className: 'adc-inline-note', style: { marginLeft: '10px' } }, '前后各：'),
+          ...TRADE_PAD_OPTIONS.map((n) => h('button', {
+            key: String(n),
+            type: 'button',
+            className: 'adc-btn',
+            'aria-pressed': pad === n ? 'true' : 'false',
+            onClick: () => setPad(n),
+          }, n + ' 根')),
+          h('span', { key: 'cov', className: 'adc-inline-note', style: { marginLeft: 'auto' } },
+            state.payload === null || state.error !== null
+              ? ''
+              : '图上 ' + state.bars.length + ' 根 · 源 ' + state.payload.count + ' 根 · '
+                + String(state.payload.first ?? '').slice(0, 16)
+                + ' ~ ' + String(state.payload.last ?? '').slice(0, 16)
+                + (state.payload.cached === true ? ' · 缓存命中' : '')),
+        ]),
+        body(),
+        h('div', { className: 'adc-candlelegend', key: 'legend' }, [
+          h('span', { key: 'a' }, '▲ 开多（蓝）　▼ 开空（橙）'),
+          h('span', { key: 'b' }, '■ 平仓（盈绿 / 亏红）'),
+          h('span', { key: 'c' }, '浅蓝底 = 持仓区间（开→平）'),
+          h('span', { key: 'd' }, 'K 线涨绿跌红 · 时间轴为 UTC（加密域口径）'),
+        ]),
+        h('details', { className: 'adc-modaljson', key: 'json' }, [
+          h('summary', { key: 's' }, '原始 trades.json 记录（逐项核对用）'),
+          h('pre', { key: 'p', className: 'adc-pre' },
+            JSON.stringify(trip === null ? [row.raw] : [trip.openRow.raw, trip.closeRow.raw], null, 1)),
+        ]),
+      ]))
     }
 
     const COLORS = ['#3b82f6', '#f59e0b', '#8b5cf6', '#10b981', '#ef4444']
@@ -1783,7 +2697,8 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
       const [addError, setAddError] = useState(null)
       const [addBusy, setAddBusy] = useState(null)
       const [pickStrategy, setPickStrategy] = useState('')
-      const [tradeStats, setTradeStats] = useState(null)
+      /* 成交明细：原始 trades.json 行（推导指标 + 配对 + 明细表 + K 线弹窗都吃它） */
+      const [tradeRows, setTradeRows] = useState(null)
       const [tradeError, setTradeError] = useState(null)
       const detailDir = detail?.dir ?? null
       const equity = detail?.equity
@@ -1820,7 +2735,7 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
         setDeletedKeys([])
         setLastDeleted(null)
         setAddError(null)
-        setTradeStats(null)
+        setTradeRows(null)
         setTradeError(null)
       }, [detailDir])
 
@@ -1850,11 +2765,11 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
             return res.json()
           })
           .then((rows) => {
-            if (alive) setTradeStats(tradeStatsFrom(rows))
+            if (alive) setTradeRows(Array.isArray(rows) ? rows : [])
           })
           .catch((error) => {
             if (alive) {
-              setTradeStats(null)
+              setTradeRows(null)
               setTradeError(String(error && error.message !== undefined ? error.message : error))
             }
           })
@@ -1862,6 +2777,12 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
           alive = false
         }
       }, [detailDir])
+
+      /* 成交级指标 + 开平配对（同一份 trades.json，不重复取数） */
+      const tradeStats = useMemo(() => (tradeRows === null ? null : tradeStatsFrom(tradeRows)), [tradeRows])
+      const book = useMemo(() => (tradeRows === null ? null : buildTradeBook(tradeRows)), [tradeRows])
+      /* K 线弹窗默认周期 = run 自己的 bars（bars.crypto.4h.parquet ⇒ 4h），读不到按策略名兜底 */
+      const tradeFreq = useMemo(() => freqFromBars(detail?.bars, detail?.strategy), [detail])
 
       const dates = useMemo(
         () => (Array.isArray(equity?.points) ? equity.points.map(([d]) => String(d).slice(0, 10)) : []),
@@ -2198,7 +3119,7 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
             h('div', { className: 'adc-mval adc-num', key: 'v' }, value),
           ]))),
         tradeError === null ? null : h('div', { className: 'adc-inline-note', key: 'tradeerr' },
-          '成交级指标读不到 trades.json（' + tradeError + '）⇒ 最好/最差/持仓时长显示 —，没有拿别的口径凑数。'),
+          '读不到 trades.json（' + tradeError + '）⇒ 成交明细不显示、最好/最差/持仓时长显示 —，没有拿别的口径凑数。'),
         h('div', { className: 'adc-chart', key: 'eq' }, [
           h('div', { className: 'adc-charthead', key: 'h' }, [
             h('span', { key: 't' }, t('equityCurve') + '（归一到 1）'),
@@ -2219,6 +3140,13 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
               emptyHint: '没有可画的权益曲线',
             }),
         ]),
+        /* 老板 2026-12-04：交易复盘 —— 成交明细 + 点一行看它在标的 K 线上的位置 */
+        h(TradePanel, {
+          key: 'trades',
+          book,
+          error: tradeError,
+          defaultFreq: tradeFreq,
+        }),
         h('div', { className: 'adc-chart', key: 'dd' }, [
           h('div', { className: 'adc-charthead', key: 'h' }, [
             h('span', { key: 't' }, t('drawdownCurve')),

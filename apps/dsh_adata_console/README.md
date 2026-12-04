@@ -135,6 +135,44 @@ docker compose -f compose.yml up -d --build
 ⚠ `trades.json` 的 `pnl` 有 `null`（未实现）：**不能 `Number(null)`**（= 0，会把未实现盈亏混进平均），
 必须跳过 null —— 这个坑是离线对拍（同一 run 独立 Python 复算）抓到的。
 
+### 交易复盘：成交明细 + 点一行看 K 线（2026-12-04 老板需求）
+
+**成交明细表**（中栏权益曲线下方，`data-role="trade-panel"`）
+
+- 列：时间 / 标的 / 动作 / 价格 / 数量 / 名义额 / 手续费 / 盈亏 / 持仓时长；表头 9 列都可排序。
+- 筛选：标的、动作（开多/开空/平多/平空）、盈亏正负、日期区间；计数显示「显示 N / 全部 M　配对 K 个持仓」。
+- **虚拟滚动**：`TRADE_ROW_H=26`，只渲染可视区 ~21 行（2,500+ 行时内层高度 = 行数×26，不卡）。
+- 开平配对：**同标的 FIFO**，`open+buy/close+sell` 与 `open+sell/close+buy` 互配；配不上的平仓单独保留（不硬配）。
+  持仓时长 = 平仓时间 − 开仓时间。
+
+⚠ **语义陷阱（做错整张图就废）**：`side` 是**成交方向、不是持仓方向** ——
+`open`+`buy`=开多、`open`+`sell`=开空、`close`+`sell`=平多、`close`+`buy`=平空。
+按「sell=卖」画，空头会被画成低位卖出的多头，因果全反。
+
+**K 线弹窗**（点任意一行打开，`data-role="trade-kline-modal"`）
+
+- Canvas 手绘蜡烛（不用 uPlot：uPlot 不原生支持蜡烛，标注本来就要自定义绘制）。
+- 标注：开仓**三角**（开多向上=蓝 / 开空向下=橙）、平仓**方块**（盈绿/亏红）、开→平**浅蓝底纹 + 两侧虚线**=持仓区间。
+- 周期 `1d/4h/1h`（默认取 `run.json` 的 `bars`，如 `bars.crypto.4h.parquet ⇒ 4h`；1m/5m 策略会把自身周期也列出来）。
+- 窗口：成交前后各 30/60/120 根（默认 60）；持仓跨度过长时自动收缩 padding，保证 ≤1400 根。
+- 逐笔导航：上一笔/下一笔（←/→）、Esc 关闭；标题栏给开/平时间·价·量·费·盈亏·持仓时长。
+- 展开「原始 trades.json 记录」= 该笔（或该配对的两笔）**原样 JSON**，便于逐项核对。
+- **取不到就明说**：报「缺 K 线」+ 错误原因 + 生成命令，**绝不画假蜡烛**。
+
+**路由** `GET /adata-console/api/kline?symbol=&freq=&start=&end=&limit=`
+
+- 后端 spawn `md_tools crypto query --symbol … --freq … --start … --end … --out <temp.csv>`（DSH 插件跑宿主 Node，
+  不需要容器桥；临时 CSV 落系统 temp、读完即删，**不写 `报告\回测`**）。
+- 缓存：同参数 10 分钟内直接回（`cached:true`），最多 60 条；同参数并发去重 + 全局并发闸 2。
+- `limit` 默认 1500 根；区间超限返 `range_too_large`（防止一次拉全历史）。
+- 错误码：`bad_args` / `bad_freq` / `range_too_large` / `md_tools_missing`(503) / `md_tools_timeout` /
+  `md_tools_failed` / `empty_range`（附 `symbolSuspected` 表示「md_tools 返回 0 行，标的可能不存在」）。
+
+**成交价 vs K 线开盘价（对拍口径，别当成 bug）**：回测 `run.json` 里记 `slippage=0.0005`，
+成交价 = **下一根 bar 开盘价 × (1 ∓ 5bp)**（买 ×1.0005、卖 ×0.9995），手续费另记在 `fee`。
+实测两笔逐位吻合：ETHUSDT `2229.59×0.9995=2228.475205`、BTCUSDT `86050.2×1.0005=86093.22510`。
+⇒ 标注点与蜡烛开盘价会差 0.05%（图上不可见），**这是成本口径，不是错位**。
+
 **本轮修的两个真 bug（都是实测抓到的）**
 
 1. **十字光标刚出现就被清掉**：`ConsoleView` 每秒轮询 `/status` 会整树重渲染，`InteractiveChart` 的 effect 依赖
