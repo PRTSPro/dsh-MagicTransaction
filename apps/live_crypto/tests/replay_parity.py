@@ -211,10 +211,22 @@ def compare(bars: dict, times: list[int], *, start: str = "?", end: str = "?") -
     first_t = {}
     for d in base:
         first_t.setdefault(d["ts_code"], d["time"])
-    b_trig = {(d["ts_code"], _ms(d["time"])) for d in base
-              if d["signal"] == 1 and d["weight"] is not None}
-    b_exit = {(d["ts_code"], _ms(d["time"])) for d in base
-              if d["signal"] == 0 and d["time"] > first_t[d["ts_code"]]}
+    # 🔴 2026-12-04：**基准可能把事件算到窗口末根之后**（策略 SQL 按 entry+hold 直接加时间，
+    #    不需要那根 bar 存在；而引擎只能在**已喂进去的 bar** 上动作）。
+    #    这类事件不是逻辑差异、是窗口边界 —— 单独列 `beyond_window` 计数留痕，**不静默丢**。
+    last_ms = max(times) if times else None
+    b_trig_all = {(d["ts_code"], _ms(d["time"])) for d in base
+                  if d["signal"] == 1 and d["weight"] is not None}
+    b_exit_all = {(d["ts_code"], _ms(d["time"])) for d in base
+                  if d["signal"] == 0 and d["time"] > first_t[d["ts_code"]]}
+    if last_ms is None:
+        b_trig, b_exit = b_trig_all, b_exit_all
+        b_trig_beyond, b_exit_beyond = set(), set()
+    else:
+        b_trig = {t for t in b_trig_all if t[1] <= last_ms}
+        b_exit = {t for t in b_exit_all if t[1] <= last_ms}
+        b_trig_beyond = b_trig_all - b_trig
+        b_exit_beyond = b_exit_all - b_exit
     mine = replay(bars, times)
     m_trig = {(e["symbol"], e["trig_bar"]) for e in mine}
     m_exit = {(e["symbol"], e["exit_bar"]) for e in mine if e["exit_bar"] is not None}
@@ -231,6 +243,10 @@ def compare(bars: dict, times: list[int], *, start: str = "?", end: str = "?") -
         "diff": {"n_trig": len(d_trig), "n_exit": len(d_exit),
                  "trig": [{"symbol": s, "bar": I._iso(t)} for s, t in d_trig[:20]],
                  "exit": [{"symbol": s, "bar": I._iso(t)} for s, t in d_exit[:20]]},
+        # 基准算到窗口末根之后的事件（引擎按定义无法在窗口内执行）—— 只留痕，不算差异
+        "beyond_window": {"n_trig": len(b_trig_beyond), "n_exit": len(b_exit_beyond),
+                          "trig": [{"symbol": s, "bar": I._iso(t)} for s, t in sorted(b_trig_beyond)[:20]],
+                          "exit": [{"symbol": s, "bar": I._iso(t)} for s, t in sorted(b_exit_beyond)[:20]]},
         "ok": (not d_trig) and (not d_exit),
     }
 
@@ -358,33 +374,9 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
 
-    base = benchmark(bars, times)
-    # 基准事件：signal=1 是触发（trig），signal=0 且不是该标的**首行**的是出场（ex）
-    first_t = {}
-    for d in base:
-        first_t.setdefault(d["ts_code"], d["time"])
-    b_trig = {(d["ts_code"], _ms(d["time"])) for d in base
-              if d["signal"] == 1 and d["weight"] is not None}
-    b_exit = {(d["ts_code"], _ms(d["time"])) for d in base
-              if d["signal"] == 0 and d["time"] > first_t[d["ts_code"]]}
-    mine = replay(bars, times)
-    m_trig = {(e["symbol"], e["trig_bar"]) for e in mine}
-    m_exit = {(e["symbol"], e["exit_bar"]) for e in mine if e["exit_bar"] is not None}
-    m_open_end = {(e["symbol"], e["trig_bar"]) for e in mine if e["exit_bar"] is None}
-
-    d_trig = sorted(b_trig ^ m_trig)
-    d_exit = sorted(b_exit ^ m_exit)
-    res = {
-        "window": {"start": start, "end": end, "bars": len(times),
-                   "symbols": len(bars), "warm_bars_skipped": 121},
-        "benchmark": {"n_trig": len(b_trig), "n_exit": len(b_exit)},
-        "engine": {"n_trig": len(m_trig), "n_exit": len(m_exit),
-                   "n_open_at_end": len(m_open_end)},
-        "diff": {"n_trig": len(d_trig), "n_exit": len(d_exit),
-                 "trig": [{"symbol": s, "bar": I._iso(t)} for s, t in d_trig[:20]],
-                 "exit": [{"symbol": s, "bar": I._iso(t)} for s, t in d_exit[:20]]},
-        "ok": (not d_trig) and (not d_exit),
-    }
+    # 🔴 2026-12-04：这里原来**复制了一份** compare() 的比对逻辑 —— 两份口径会漂移
+    #   （本轮修窗口边界时就发现：改一处、另一处还是红的）。统一走 compare()。
+    res = compare(bars, times, start=start, end=end)
     if a.json:
         print(json.dumps({"schema": 1, **res}, ensure_ascii=False))
         return 0 if res["ok"] else 1
@@ -400,6 +392,13 @@ def main(argv: list[str] | None = None) -> int:
         for k in ("trig", "exit"):
             for d in res["diff"][k][:10]:
                 print(f"   [{k}] {d['symbol']} {d['bar']}")
+    bw = res.get("beyond_window") or {}
+    if bw.get("n_trig") or bw.get("n_exit"):
+        # 窗口边界：基准按 entry+hold 加出来的事件落在窗口末根之后，引擎按定义执行不到
+        print(f"  ℹ 窗口外事件（不计差异）：触发 {bw.get('n_trig', 0)} / 出场 {bw.get('n_exit', 0)}")
+        for k in ("trig", "exit"):
+            for d in (bw.get(k) or [])[:5]:
+                print(f"     [{k}] {d['symbol']} {d['bar']}（> 窗口末根）")
     return 0 if res["ok"] else 1
 
 

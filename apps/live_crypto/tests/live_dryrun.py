@@ -47,8 +47,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 #: 公开只读端点白名单（**签名=false**）
+#: 🔴 2026-12-03 补 `/fapi/v1/time`：magic 每轮对时（`-1021` 根因修复）会采样这个端点，
+#:    它是**公开只读**的（`binance_um.server_time_offset` 用 signed=False），
+#:    之前不在白名单 ⇒ `--with-parity` 把它记成"访问非只读端点"报红（判据假阳）。
 PUBLIC = ("/fapi/v1/klines", "/fapi/v1/ticker/24hr", "/fapi/v1/ticker/price",
-          "/fapi/v1/exchangeInfo")
+          "/fapi/v1/exchangeInfo", "/fapi/v1/time")
 
 
 def _make_client(equity: float, pretend: dict[str, float] | None = None,
@@ -81,6 +84,13 @@ def _make_client(equity: float, pretend: dict[str, float] | None = None,
                 return []          # 只读但**需签名**；演练里桩掉（对账"多余挂单"恒 0）
             if path == "/fapi/v1/userTrades":
                 return []
+            if method == "GET" and path == "/fapi/v1/order":
+                # 只读**查单**（`executor.fill_price` 的回退路径）：桩成"已成交、无均价"，
+                # 让下游按 ticker.price 回退。它不改变任何交易所状态 ⇒ 不属于"写操作"。
+                pairs_d = dict(pairs)
+                return {"orderId": pairs_d.get("orderId"), "status": "FILLED",
+                        "avgPrice": "0", "executedQty": "0",
+                        "origClientOrderId": pairs_d.get("origClientOrderId")}
             rec["blocked"].append({"method": method, "path": path})
             raise AssertionError(f"live_dryrun: 拒绝访问非只读端点 {method} {path}")
 
