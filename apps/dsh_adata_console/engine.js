@@ -1887,6 +1887,22 @@ export async function start(ctx, config = {}) {
     }
   }
 
+  /**
+   * 本控制台自己起的实例，把「当时选的运行方式」记在实例根下的 `console_meta.json`。
+   * 为什么需要：main 上的 `monitor.py` 还不写 `mode`（`--mode` 属 wt/live）⇒ `monitor_status.json` 里没有 mode，
+   * 卡片只能标「信号扫描·未记录」。而**刚从这里启动**的实例，控制台自己知道用户选的是什么 —— 记下来，
+   * 列表就按**记录值**显示；旧实例没有这个文件，才退回「未记录」。
+   */
+  const readConsoleMode = (root) => {
+    try {
+      const doc = readJsonUtf8(path.join(root, 'console_meta.json'))
+      const mode = String(doc?.mode ?? '').trim()
+      return mode === 'virtual' || mode === 'signal' ? mode : null
+    } catch {
+      return null
+    }
+  }
+
   /** 一个监测实例的**摘要**（多策略总览表用；不含整轮记录，避免 N 个策略 × 60 轮）。 */
   const monitorRunSummary = (market, slug) => {
     const s = readRunSummary(market, slug, 1)
@@ -1904,8 +1920,10 @@ export async function start(ctx, config = {}) {
       rounds: Number(s.status?.rounds ?? s.total ?? 0),
       root: s.paths.root,
       health: monitorHealth(s.status, s.last, s.running),
-      /* 卡片制要的：运行方式 + 上轮耗时/rc + 本轮目标摘要 + 虚拟账本读数（读不到就是 null，不装） */
-      mode: String(s.status?.mode ?? '') || null,
+      /* 卡片制要的：运行方式 + 上轮耗时/rc + 本轮目标摘要 + 虚拟账本读数（读不到就是 null，不装）
+         mode 优先取后端状态（wt/live 合并后会写），否则读本控制台启动时记的 console_meta.json，
+         两者都没有才是 null（前端标「信号扫描·未记录」）。 */
+      mode: String(s.status?.mode ?? '') || readConsoleMode(s.paths.root),
       lastMs: s.last?.ms ?? null,
       lastRc: s.last?.rc ?? null,
       lastComputed: s.last?.computed ?? null,
@@ -2207,6 +2225,14 @@ export async function start(ctx, config = {}) {
       }
     }
     mkdirSync(paths.root, { recursive: true })
+    /* 记下「这次是按什么模式起的」——后端（main）还不写 mode，卡片否则只能标「未记录」 */
+    try {
+      writeFileSync(path.join(paths.root, 'console_meta.json'), JSON.stringify({
+        mode, strategy, engine, interval: Math.round(interval), at: new Date().toISOString(),
+      }, null, 1) + '\n', 'utf8')
+    } catch {
+      /* 写不进去不影响启动（最坏就是卡片回到「未记录」） */
+    }
     const args = ['-m', meta.module, '--strategy', strategy, '--interval', String(Math.round(interval)),
       '--root', paths.root]
     if (market === 'crypto') args.push('--engine', engine)
