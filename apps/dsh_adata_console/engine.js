@@ -2054,32 +2054,86 @@ export async function start(ctx, config = {}) {
     }
   }
 
+  /**
+   * 可监测策略清单 —— 必须按**策略库布局**扫（`apps\strategy\layout.py` 是单一真相），
+   * 不能只 `readdirSync(<domain>)`：2026-11-22 起策略改为 `<domain>/<家族>/<name>.py`，
+   * 域根下已经没有 .py ⇒ 旧实现返回 **0 个**（老板 2026-12-04「新建监测实例：策略 0 个」的根因）。
+   *
+   * 位置 ⇔ 身份（与 layout.classify 一致）：
+   *   `<domain>/<家族>/<name>.py`           = 正式注册（formal）
+   *   `<domain>/<家族>/versions/<name>.py`  = 迭代版本（version）
+   *   `<domain>/<name>.py`                  = 扁平遗留（legacy，仍可跑）
+   *   `<domain>/_retired/`                  = 退役（**不给选**，反面证据；门禁不扫、loader 可读）
+   * 同名多份 ⇒ 后端 `strategy.layout.find()` 会报「重名」 ⇒ 这里只留身份最高的一份（formal > version > legacy），
+   * 并在 `counts.duplicates` 里记账，不悄悄丢。
+   */
   const monitorStrategies = (market) => {
     const meta = MONITOR_MARKETS[market]
-    if (meta.strategiesDir === null) return { market, dir: null, strategies: [] }
-    let names = []
-    try {
-      names = readdirSync(meta.strategiesDir).filter((name) => name.endsWith('.py') && !name.startsWith('_'))
-    } catch {
-      names = []
-    }
-    const strategies = names.map((name) => {
-      const full = path.join(meta.strategiesDir, name)
-      let mtime = null
+    if (meta.strategiesDir === null) return { market, dir: null, strategies: [], counts: null }
+    const rank = { formal: 0, version: 1, legacy: 2 }
+    const found = []
+    const push = (full, kind) => {
       try {
-        mtime = statSync(full).mtime.toISOString()
+        const st = statSync(full)
+        if (!st.isFile()) return
+        found.push({
+          name: path.basename(full, '.py'),
+          path: full,
+          kind,
+          mtime: st.mtime.toISOString(),
+          mtimeMs: st.mtimeMs,
+        })
       } catch {
-        mtime = null
+        /* 读不到就跳过（不编） */
       }
-      return { name: name.replace(/\.py$/, ''), path: full, mtime }
-      /* 排序 = mtime 降序（新的在前），同 mtime 再按名字升序 ——
-         ⚠️ 2026-11-17 事故里 `crypto_magic_r4b` 与 `crypto_bear_rally_fade_4h` 的 mtime 只差 1ms，
-         只按 mtime 排会让"默认选中谁"取决于写盘顺序（同一秒内并列时不稳定）；加二次键才是确定性的。 */
-    }).sort((a, b) => {
-      const byMtime = String(b.mtime ?? '').localeCompare(String(a.mtime ?? ''))
-      return byMtime !== 0 ? byMtime : a.name.localeCompare(b.name)
-    })
-    return { market, dir: meta.strategiesDir, strategies }
+    }
+    const isPy = (name) => name.endsWith('.py') && !name.startsWith('_')
+    let topLevel = []
+    try {
+      topLevel = readdirSync(meta.strategiesDir, { withFileTypes: true })
+    } catch {
+      topLevel = []
+    }
+    for (const entry of topLevel) {
+      if (!entry.isDirectory()) {
+        if (isPy(entry.name)) push(path.join(meta.strategiesDir, entry.name), 'legacy')
+        continue
+      }
+      /* 退役 / 缓存不列 */
+      if (entry.name === '_retired' || entry.name === '__pycache__' || entry.name.startsWith('.')) continue
+      const familyDir = path.join(meta.strategiesDir, entry.name)
+      let inner = []
+      try {
+        inner = readdirSync(familyDir, { withFileTypes: true })
+      } catch {
+        inner = []
+      }
+      for (const item of inner) {
+        if (!item.isDirectory() && isPy(item.name)) push(path.join(familyDir, item.name), 'formal')
+        if (item.isDirectory() && item.name === 'versions') {
+          let versions = []
+          try {
+            versions = readdirSync(path.join(familyDir, 'versions'))
+          } catch {
+            versions = []
+          }
+          for (const name of versions) {
+            if (isPy(name)) push(path.join(familyDir, 'versions', name), 'version')
+          }
+        }
+      }
+    }
+    const best = new Map()
+    for (const row of found) {
+      const prev = best.get(row.name)
+      if (prev === undefined || rank[row.kind] < rank[prev.kind]) best.set(row.name, row)
+    }
+    const strategies = Array.from(best.values())
+      .sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.name.localeCompare(b.name))
+      .map((row) => ({ name: row.name, path: row.path, mtime: row.mtime, kind: row.kind }))
+    const counts = { total: strategies.length, duplicates: found.length - strategies.length }
+    for (const row of strategies) counts[row.kind] = (counts[row.kind] ?? 0) + 1
+    return { market, dir: meta.strategiesDir, strategies, counts }
   }
 
   /** 后端 monitor.py 是否认 `--mode`（wt/live 合并前后能力不同；探测一次，进程内缓存）。 */
