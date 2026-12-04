@@ -311,6 +311,12 @@ window.__ModuleLoader__.load({
 .adc-legend{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;font-weight:400;
   color:var(--dsw-alias-label-secondary,#6b7280);margin-top:2px}
 .adc-swatch{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px}
+/* 每条线挂哪根轴（左/右）：小胶囊按钮，点一下切换 */
+.adc-axisbtn{border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.35));background:transparent;
+  color:var(--dsw-alias-label-secondary,#6b7280);border-radius:9px;font-size:10px;line-height:15px;
+  padding:0 5px;cursor:pointer;margin-left:2px}
+.adc-axisbtn[data-axis="right"]{color:#7c3aed;border-color:rgba(139,92,246,.55);background:rgba(139,92,246,.12)}
+.adc-axisbtn:hover{filter:brightness(1.15)}
 .adc-note{font-size:11px;color:var(--dsw-alias-label-caption,#8b949e);margin-top:2px}
 .adc-img{max-width:100%;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));
   display:block;background:#fff}
@@ -1856,13 +1862,25 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
     const AXIS_STROKE = '#8b949e'
     const GRID_STROKE = 'rgba(127,127,127,.20)'
 
+    /** 右轴刻度：按量级缩写（BTC 这种 8 万的价格写全就挤满了）。 */
+    const fmtAxisValue = (v) => {
+      const n = Number(v)
+      if (!Number.isFinite(n)) return ''
+      const abs = Math.abs(n)
+      if (abs >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M'
+      if (abs >= 10_000) return (n / 1000).toFixed(0) + 'k'
+      if (abs >= 1000) return (n / 1000).toFixed(1) + 'k'
+      if (abs >= 10) return n.toFixed(1)
+      return n.toFixed(2)
+    }
+
     /**
      * 交互式多线图。
      * 功能：十字光标（吸附到最近 bar，读数精确到日）+ 滚轮缩放 + 拖拽平移 + 框选区间统计 +
      * 图例逐条开关（由父组件管可见性，这里只画传入的线）。
      * uPlot 加载失败时退回手写 SVG（`LineChart`）：功能降级，但绝不白屏。
      */
-    function InteractiveChart({ lines, dates, height = 320, percent = false, ariaLabel, emptyHint }) {
+    function InteractiveChart({ lines, dates, height = 320, percent = false, ariaLabel, emptyHint, chartId }) {
       const hostRef = useRef(null)
       const chartRef = useRef(null)
       const [width, setWidth] = useState(0)
@@ -1880,9 +1898,12 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
          父组件（ConsoleView）每秒轮询 /status 会整树重渲染 ⇒ 传入的 lines/dates 每次都是新数组；
          若依赖它们，uPlot 会被每秒销毁重建（实测累积 72 个实例），十字光标刚出现就被清掉。 */
       const sig = useMemo(
-        () => pointCount + '#' + usable.map((l) => (l.key ?? l.name) + ':' + l.values.length).join('|'),
+        () => pointCount + '#' + usable.map((l) => (l.key ?? l.name) + ':' + l.values.length
+          + ':' + (l.axis === 'right' ? 'R' : 'L')).join('|'),
         [usable, pointCount],
       )
+      /* 有没有线挂右轴（决定要不要画第二根纵轴）。 */
+      const hasRight = useMemo(() => usable.some((l) => l.axis === 'right'), [usable])
 
       /* 渲染期最新值放 ref：effect 里用 ref 读，hooks 里也读 ref，永远拿到当前数据 */
       const viewRef = useRef({ usable, dates, pointCount })
@@ -1933,9 +1954,17 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
               points: { size: 5 },
               focus: { prox: 24 },
             },
-            scales: { x: { time: false }, y: { auto: true } },
+            /* 双纵轴（老板 2026-12-04）：叠加序列（BTC 这种 8 万量级）与归一的权益差几万倍，
+               共用左轴会被压成贴底直线 ⇒ 叠加线挂 'y2'，右轴按它自己的量级自动定刻度。
+               🔴 只改轴、不改数：序列值原样，绝不为贴左轴再归一化。 */
+            scales: {
+              x: { time: false },
+              y: { auto: true },
+              ...(hasRight ? { y2: { auto: true } } : {}),
+            },
             axes: [
               {
+                scale: 'x',
                 stroke: AXIS_STROKE,
                 grid: { stroke: GRID_STROKE, width: 1 },
                 ticks: { stroke: GRID_STROKE, width: 1 },
@@ -1947,6 +1976,8 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
                 }),
               },
               {
+                scale: 'y',
+                side: 1,
                 stroke: AXIS_STROKE,
                 grid: { stroke: GRID_STROKE, width: 1 },
                 ticks: { stroke: GRID_STROKE, width: 1 },
@@ -1954,6 +1985,19 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
                 size: 58,
                 values: (_u, splits) => splits.map((v) => (percent ? (v * 100).toFixed(1) + '%' : v.toFixed(2))),
               },
+              ...(hasRight
+                ? [{
+                  scale: 'y2',
+                  side: 3,
+                  stroke: AXIS_STROKE,
+                  /* 不画第二套横向网格：两套刻度线叠在一起会糊成一片 */
+                  grid: { show: false },
+                  ticks: { stroke: GRID_STROKE, width: 1 },
+                  font: '11px -apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif',
+                  size: 56,
+                  values: (_u, splits) => splits.map((v) => fmtAxisValue(v)),
+                }]
+                : []),
             ],
             series: [
               {},
@@ -1964,6 +2008,7 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
                 dash: l.dash === true ? [5, 4] : undefined,
                 points: { show: false },
                 spanGaps: false,
+                scale: l.axis === 'right' ? 'y2' : 'y',
               })),
             ],
             hooks: {
@@ -1977,6 +2022,8 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
                 const row = { i: idx, date: current.dates[idx] === undefined ? '' : String(current.dates[idx]).slice(0, 10) }
                 row.names = current.usable.map((l) => l.name)
                 row.values = current.usable.map((l) => l.values[idx])
+                /* 读数要能分辨哪个数是哪根轴的口径（老板 2026-12-04） */
+                row.axes = current.usable.map((l) => (l.axis === 'right' ? 'right' : 'left'))
                 setHover(row)
               })],
               setScale: [((u) => {
@@ -1995,9 +2042,11 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
           }
           const chart = new uPlot(opts, dataRef.current, hostRef.current)
           chartRef.current = chart
-          /* 调试用：最近一个实例（只读，便于在 GUI 里核对 cursor.idx / scales） */
+          /* 调试用：最近一个实例 + 按 id 存一份（页面有多张图：权益/回撤，靠 id 取才对） */
           try {
             window.__adcLastChart = chart
+            window.__adcCharts = window.__adcCharts ?? {}
+            window.__adcCharts[chartId ?? 'default'] = chart
           } catch {
             /* 某些沙箱禁写 window，忽略 */
           }
@@ -2056,11 +2105,17 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
         ? '移动光标看具体日期与各线数值 · 滚轮缩放 · 拖拽框选一段'
         : hover.date + '　' + (hover.names === undefined ? usable.map((l) => l.name) : hover.names).map((name, i) => {
           const v = hover.values[i]
-          return name + ' ' + (Number.isFinite(v) ? v.toFixed(4) : '—')
+          const right = hover.axes !== undefined && hover.axes[i] === 'right'
+          return name + (right ? '（右轴）' : '') + ' '
+            + (Number.isFinite(v) ? (right ? fmtAxisValue(v) : v.toFixed(4)) : '—')
         }).join('　') + (() => {
-          const base = hover.values[0]
-          const cur = hover.values[hover.values.length - 1]
-          if (hover.values.length < 2 || !Number.isFinite(base) || !Number.isFinite(cur) || base === 0) return ''
+          /* 超额只在**左轴**的归一曲线之间算：右轴是原始价格，拿它比会得出天文数字 */
+          const axes = hover.axes ?? []
+          const leftIdx = hover.values.map((_, i) => (axes[i] === 'right' ? -1 : i)).filter((i) => i >= 0)
+          if (leftIdx.length < 2) return ''
+          const base = hover.values[leftIdx[0]]
+          const cur = hover.values[leftIdx[leftIdx.length - 1]]
+          if (!Number.isFinite(base) || !Number.isFinite(cur) || base === 0) return ''
           const excess = cur / base - 1
           return '　超额 ' + (excess >= 0 ? '+' : '') + (excess * 100).toFixed(2) + '%'
         })()
@@ -2712,6 +2767,8 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
     function RunDetail({ detail, t, strategies }) {
       const [extraLines, setExtraLines] = useState([])
       const [hiddenLines, setHiddenLines] = useState([])
+      /* 每条线挂哪根轴（老板 2026-12-04）：key → 'left' | 'right'。未登记 ⇒ 按线的默认值。 */
+      const [axisMap, setAxisMap] = useState({})
       /* 删除是「真移除」，与隐藏分开；最近一次删除可撤回（按钮 / Ctrl+Z） */
       const [deletedKeys, setDeletedKeys] = useState([])
       const [lastDeleted, setLastDeleted] = useState(null)
@@ -2753,6 +2810,7 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
       useEffect(() => {
         setExtraLines([])
         setHiddenLines([])
+        setAxisMap({})
         setDeletedKeys([])
         setLastDeleted(null)
         setAddError(null)
@@ -2835,7 +2893,13 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
       })), [bench])
 
       /* 把别的 run 的权益按本 run 的日期轴对齐（前值填充）并归一到 1 —— 叠加对比的唯一公平口径 */
-      const alignEquity = useCallback((points) => {
+      /**
+       * 把序列按本 run 的日期轴对齐（前值填充）。
+       * normalize=true（默认）：归一到首个可用值 —— 权益/其它 run 的净值曲线用它才能同轴比。
+       * normalize=false：**保留原始值** —— 标的（BTC 这类）要按真实价格画在右轴上，
+       *   再归一就会变成「贴在 1 附近的一条线」，右轴也失去意义（老板 2026-12-04）。
+       */
+      const alignEquity = useCallback((points, normalize = true) => {
         const map = new Map()
         for (const [d, v] of points) map.set(String(d).slice(0, 10), v)
         let last = null
@@ -2845,6 +2909,7 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
           if (Number.isFinite(v)) last = v
           out.push(last)
         }
+        if (normalize !== true) return out.map((v) => (Number.isFinite(v) ? v : null))
         const first = out.find((v) => Number.isFinite(v) && v > 0)
         return out.map((v) => (Number.isFinite(v) && Number.isFinite(first) && first > 0 ? v / first : null))
       }, [dates])
@@ -2912,10 +2977,14 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
             name: item.label,
             color: COLORS[(prev.length + 2) % COLORS.length],
             source: 'instrument',
-            values: alignEquity(points),
+            /* 标的序列是**原始价格**（8 万量级），默认挂右轴 —— 否则会被归一的权益压成贴底直线。
+               注意与权益线不同：这里**不归一**（normalize=false），右轴上看到的就是真实价格。 */
+            axis: 'right',
+            values: alignEquity(points, false),
           }]))
           setAddNote(item.label + '：序列 ' + first[0] + ' ~ ' + points[points.length - 1][0] + '（' + points.length + ' 根）'
-            + '；与本 run 区间重叠 ' + inRange.length + ' 根，末值 ' + lastIn[0] + ' = ' + lastIn[1])
+            + '；与本 run 区间重叠 ' + inRange.length + ' 根，末值 ' + lastIn[0] + ' = ' + lastIn[1]
+            + '；按**原始价格**挂右轴（不归一）')
         } catch (error) {
           setAddError(String(error && error.message !== undefined ? error.message : error))
         } finally {
@@ -2945,7 +3014,9 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
         }
         return true
       }
-      const visibleLines = allLines.filter((line) => defaultVisible(line) && !hiddenLines.includes(line.key))
+      const visibleLines = allLines
+        .filter((line) => defaultVisible(line) && !hiddenLines.includes(line.key))
+        .map((line) => ({ ...line, axis: axisMap[line.key] ?? line.axis ?? 'left' }))
       const toggleLine = (key) => {
         if (hiddenLines.includes(key)) {
           setHiddenLines(hiddenLines.filter((row) => row !== key))
@@ -3031,6 +3102,22 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
               },
             }, off ? '🚫' : '👁'),
             h('span', { key: 'n' }, line.name),
+            line.source === 'strategy'
+              ? null
+              : h('button', {
+                key: 'axis',
+                type: 'button',
+                className: 'adc-axisbtn',
+                'data-axis-toggle': line.key,
+                'data-axis': axisMap[line.key] ?? line.axis ?? 'left',
+                title: (axisMap[line.key] ?? line.axis ?? 'left') === 'right'
+                  ? '当前挂右轴（按它自己的量级画）。点一下改回左轴（与权益同尺度）'
+                  : '当前挂左轴（与权益同尺度）。点一下改到右轴 —— BTC 这类原始价格必须走右轴，否则会被压成贴底直线',
+                onClick: () => setAxisMap((prev) => ({
+                  ...prev,
+                  [line.key]: (prev[line.key] ?? line.axis ?? 'left') === 'right' ? 'left' : 'right',
+                })),
+              }, (axisMap[line.key] ?? line.axis ?? 'left') === 'right' ? '右轴' : '左轴'),
             line.source === 'strategy'
               ? null
               : h('button', {
@@ -3154,6 +3241,7 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
             ? h('div', { className: 'adc-empty', key: 'e' }, t('metricsBad'))
             : h(InteractiveChart, {
               key: 'c',
+              chartId: 'equity',
               lines: visibleLines,
               dates,
               height: 340,
@@ -3178,6 +3266,7 @@ var uPlot=function(){"use strict";const e="u-off",l="u-label",t="width",n="heigh
             : h('div', { key: 'body' }, [
               h(InteractiveChart, {
                 key: 'c',
+                chartId: 'drawdown',
                 lines: dd && Array.isArray(dd.points) && dd.points.length > 1
                   ? [{ name: t('drawdownCurve'), color: COLORS[4], values: dd.points.map(([, v]) => v) }]
                   : [],
