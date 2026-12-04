@@ -1611,14 +1611,19 @@ export async function start(ctx, config = {}) {
       module: 'live_crypto.monitor',
       engines: ['magic', 'intraday'],
       strategiesDir: path.join(appsDir, 'strategy', 'examples', 'crypto'),
+      reportSubdir: reportRoot,
     },
     ashare: {
       label: 'A 股',
       module: 'live.monitor',
       engines: ['live-signals'],
       strategiesDir: path.join(appsDir, 'strategy', 'examples', 'ashare'),
+      reportSubdir: reportRoot,
     },
-    fut: { label: '期货', module: null, engines: [], strategiesDir: null, placeholder: '暂无期货实盘（占位）' },
+    fut: {
+      label: '期货', module: null, engines: [], strategiesDir: null, reportSubdir: null,
+      placeholder: '暂无期货实盘（占位）',
+    },
   }
 
   /** 本进程启动的子进程（`market:slug` → child）；停止时优先杀它，其次按 status.json 的 pid 杀。 */
@@ -1893,19 +1898,110 @@ export async function start(ctx, config = {}) {
    * 卡片只能标「信号扫描·未记录」。而**刚从这里启动**的实例，控制台自己知道用户选的是什么 —— 记下来，
    * 列表就按**记录值**显示；旧实例没有这个文件，才退回「未记录」。
    */
-  const readConsoleMode = (root) => {
+  const readConsoleMeta = (root) => {
     try {
       const doc = readJsonUtf8(path.join(root, 'console_meta.json'))
-      const mode = String(doc?.mode ?? '').trim()
-      return mode === 'virtual' || mode === 'signal' ? mode : null
+      return doc !== null && typeof doc === 'object' ? doc : null
     } catch {
       return null
     }
   }
 
+  /** 本控制台启动时记的 mode（后端不写时的兜底；旧实例没有这个文件 ⇒ null）。 */
+  const readConsoleMode = (root) => {
+    const doc = readConsoleMeta(root)
+    const mode = String(doc?.mode ?? '').trim()
+    return mode === 'virtual' || mode === 'signal' ? mode : null
+  }
+
+  /**
+   * 某策略**最近一次回测**的 params（给「新建监测实例」的默认参数用）。
+   *
+   * 为什么从回测取：`signal_path` 这类参数由调用方注入，策略文件的 `DEFAULT_SIGNAL` 是空串；
+   * 而最近一次回测的 `run.json.params` 就是**这份策略上次真正跑通的参数**（可追溯，不猜）。
+   * 取不到就 `found:false`，前端留空并提示 —— **绝不自己拼一个默认 signal 路径**。
+   */
+  const monitorParams = (market, strategy) => {
+    const meta = MONITOR_MARKETS[market]
+    const base = {
+      market,
+      strategy,
+      found: false,
+      run: null,
+      params: null,
+      paramsSource: null,
+      signalPath: null,
+      signalFile: null,
+      signalRows: null,
+      signalExists: null,
+      candidates: 0,
+      hint: null,
+    }
+    if (meta.reportSubdir === null) {
+      return { ...base, hint: `${meta.label}没有回测产物目录，取不到默认参数` }
+    }
+    if (strategy === '') return { ...base, hint: '缺少 strategy 参数' }
+    const dir = path.join(meta.reportSubdir, strategy)
+    let names = []
+    try {
+      names = readdirSync(dir).filter((name) => /^\d{8}_\d{6}_/.test(name))
+    } catch {
+      return { ...base, hint: '该策略没有回测产物目录（报告\\回测\\' + strategy + '）⇒ 没有可追溯的默认参数' }
+    }
+    names.sort().reverse()
+    base.candidates = names.length
+    for (const name of names) {
+      const runJson = path.join(dir, name, 'run.json')
+      if (!existsSync(runJson)) continue
+      let doc = null
+      try {
+        doc = readJsonUtf8(runJson)
+      } catch {
+        continue
+      }
+      const params = doc !== null && typeof doc.params === 'object' && doc.params !== null ? doc.params : null
+      if (params === null) continue
+      const signalPath = typeof params.signal_path === 'string' && params.signal_path !== '' ? params.signal_path : null
+      let signalExists = null
+      let signalRows = null
+      if (signalPath !== null) {
+        try {
+          signalExists = existsSync(signalPath)
+        } catch {
+          signalExists = null
+        }
+        const rows = Number(params.signal_rows)
+        signalRows = Number.isFinite(rows) && rows > 0 ? rows : null
+      }
+      return {
+        ...base,
+        found: true,
+        run: name,
+        params,
+        paramsSource: 'last_run',
+        signalPath,
+        signalFile: signalPath === null ? null : path.basename(String(signalPath).replace(/\\/g, '/')),
+        signalRows,
+        signalExists,
+        hint: signalPath !== null && signalExists === false
+          ? '最近回测用的信号表现在不在盘上（' + signalPath + '）—— 照抄路径启动会失败，请确认新位置'
+          : null,
+      }
+    }
+    return { ...base, hint: '该策略有 ' + String(names.length) + ' 个回测目录，但都没有 run.json.params ⇒ 没有可追溯的默认参数' }
+  }
+
   /** 一个监测实例的**摘要**（多策略总览表用；不含整轮记录，避免 N 个策略 × 60 轮）。 */
   const monitorRunSummary = (market, slug) => {
     const s = readRunSummary(market, slug, 1)
+    const consoleMeta = readConsoleMeta(s.paths.root)
+    const consoleMetaMode = (() => {
+      const mode = String(consoleMeta?.mode ?? '').trim()
+      return mode === 'virtual' || mode === 'signal' ? mode : null
+    })()
+    const consoleParams = consoleMeta !== null && typeof consoleMeta.params === 'object' && consoleMeta.params !== null
+      ? consoleMeta.params
+      : null
     return {
       slug,
       strategy: String(s.status?.strategy ?? (s.last?.strategy ?? '')),
@@ -1923,7 +2019,15 @@ export async function start(ctx, config = {}) {
       /* 卡片制要的：运行方式 + 上轮耗时/rc + 本轮目标摘要 + 虚拟账本读数（读不到就是 null，不装）
          mode 优先取后端状态（wt/live 合并后会写），否则读本控制台启动时记的 console_meta.json，
          两者都没有才是 null（前端标「信号扫描·未记录」）。 */
-      mode: String(s.status?.mode ?? '') || readConsoleMode(s.paths.root),
+      mode: String(s.status?.mode ?? '') || consoleMetaMode,
+      /* 本次用的是哪份参数（老板 2026-12-04：同一策略不同信号表必须能分辨）
+         优先后端（Magic 在 wt/live 加的 params_source/signal_path/signal_rows），否则读控制台记的参数。 */
+      paramsSource: String(s.status?.params_source ?? '') || (consoleParams !== null ? 'console_start' : null),
+      signalPath: String(s.status?.signal_path ?? '')
+        || (typeof consoleParams?.signal_path === 'string' ? consoleParams.signal_path : null),
+      signalRows: Number.isFinite(Number(s.status?.signal_rows))
+        ? Number(s.status.signal_rows)
+        : (Number.isFinite(Number(consoleParams?.signal_rows)) ? Number(consoleParams.signal_rows) : null),
       lastMs: s.last?.ms ?? null,
       lastRc: s.last?.rc ?? null,
       lastComputed: s.last?.computed ?? null,
@@ -2154,14 +2258,14 @@ export async function start(ctx, config = {}) {
     return { market, dir: meta.strategiesDir, strategies, counts }
   }
 
-  /** 后端 monitor.py 是否认 `--mode`（wt/live 合并前后能力不同；探测一次，进程内缓存）。 */
-  let monitorModeSupport = null
-  const monitorSupportsMode = async (meta) => {
-    if (monitorModeSupport !== null) return monitorModeSupport
+  /** 后端 monitor.py 认不认 `--mode` / `--params`（wt/live 合并前后能力不同；探测一次，进程内缓存）。 */
+  let monitorCliSupport = null
+  const monitorSupports = async (meta) => {
+    if (monitorCliSupport !== null) return monitorCliSupport
     const r = await runCli(pythonBin, ['-m', meta.module, '--help'], { cwd: appsDir, timeoutMs: 45_000 })
     const text = String(r.stdout ?? '') + String(r.stderr ?? '')
-    monitorModeSupport = r.rc === 0 && text.includes('--mode')
-    return monitorModeSupport
+    monitorCliSupport = { ok: r.rc === 0, mode: r.rc === 0 && text.includes('--mode'), params: r.rc === 0 && text.includes('--params') }
+    return monitorCliSupport
   }
 
   const startMonitor = async (market, body) => {
@@ -2195,12 +2299,46 @@ export async function start(ctx, config = {}) {
       return { ok: false, error: 'bad_args', message: 'mode 必须是 signal | virtual' }
     }
     if (mode === 'virtual') {
-      const supported = await monitorSupportsMode(meta)
-      if (!supported) {
+      const support = await monitorSupports(meta)
+      if (!support.mode) {
         return {
           ok: false, error: 'backend_outdated',
           message: '后端 monitor.py 还不认 --mode（wt/live 分支未合入 main）⇒ 虚拟账户起不来；先合后端或改用 signal',
         }
+      }
+    }
+    /* 参数注入（老板 2026-12-04：signal_path 这类参数必须由调用方给）：
+       传了 params 就**逐键覆盖**策略自带 CONFIG.params；后端不认 --params 时明确拒绝，
+       不许"收下参数却不用"——那会跑成 bad_args 并让人以为参数已经生效。 */
+    let params = null
+    if (body?.params !== undefined && body?.params !== null) {
+      const raw = body.params
+      if (typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, error: 'bad_args', message: 'params 必须是 JSON 对象（键 → 值）' }
+      }
+      const clean = {}
+      for (const [key, value] of Object.entries(raw)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(key)) {
+          return { ok: false, error: 'bad_args', message: 'params 键名不合法：' + JSON.stringify(key) }
+        }
+        const t = typeof value
+        if (t !== 'string' && t !== 'number' && t !== 'boolean' && value !== null) {
+          return { ok: false, error: 'bad_args', message: 'params[' + key + '] 只能是字符串/数字/布尔（收到 ' + t + '）' }
+        }
+        if (t === 'string' && value === '') continue
+        if (value === null) continue
+        clean[key] = value
+      }
+      if (Object.keys(clean).length > 0) {
+        const support = await monitorSupports(meta)
+        if (!support.params) {
+          return {
+            ok: false, error: 'backend_outdated',
+            message: '后端 monitor.py 还不认 --params（Magic 正在 wt/live 分支加）⇒ 参数注入不了，'
+              + '硬起会跑成 bad_args: params.signal_path 未提供。先合后端，或改用不带参数的策略。',
+          }
+        }
+        params = clean
       }
     }
     const virtualCash = Number(body?.virtualCash ?? 0)
@@ -2225,10 +2363,10 @@ export async function start(ctx, config = {}) {
       }
     }
     mkdirSync(paths.root, { recursive: true })
-    /* 记下「这次是按什么模式起的」——后端（main）还不写 mode，卡片否则只能标「未记录」 */
+    /* 记下「这次是按什么模式/参数起的」——后端（main）还不写 mode，卡片否则只能标「未记录」 */
     try {
       writeFileSync(path.join(paths.root, 'console_meta.json'), JSON.stringify({
-        mode, strategy, engine, interval: Math.round(interval), at: new Date().toISOString(),
+        mode, strategy, engine, interval: Math.round(interval), params, at: new Date().toISOString(),
       }, null, 1) + '\n', 'utf8')
     } catch {
       /* 写不进去不影响启动（最坏就是卡片回到「未记录」） */
@@ -2240,6 +2378,7 @@ export async function start(ctx, config = {}) {
       args.push('--mode', 'virtual')
       if (Number.isFinite(virtualCash) && virtualCash > 0) args.push('--virtual-cash', String(virtualCash))
     }
+    if (params !== null) args.push('--params', JSON.stringify(params))
     const out = openSync(paths.log, 'a')
     let child
     try {
@@ -3215,6 +3354,20 @@ export async function start(ctx, config = {}) {
           return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'market 必须是 crypto | ashare | fut' })
         }
         return sendJson(res, 200, { schema: 1, ok: true, ...monitorStrategies(market) })
+      }
+
+      /* 新建监测实例的**默认参数**：该策略最近一次回测的 run.json.params（可追溯，不猜）。
+         前端用它把 signal_path 等填进输入框并标来源；取不到就 found:false + hint，让用户别点了启动才发现。 */
+      if (action === 'monitor/params') {
+        const market = normalizeMarket(url.searchParams.get('market') ?? 'crypto')
+        if (market === null) {
+          return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'market 必须是 crypto | ashare | fut' })
+        }
+        const strategy = String(url.searchParams.get('strategy') ?? '').trim()
+        if (strategy === '') {
+          return sendJson(res, 400, { schema: 1, ok: false, error: 'bad_args', message: 'monitor/params 需要 strategy' })
+        }
+        return sendJson(res, 200, { schema: 1, ok: true, ...monitorParams(market, strategy) })
       }
 
       if (action === 'monitor/start') {

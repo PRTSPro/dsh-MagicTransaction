@@ -525,6 +525,15 @@ window.__ModuleLoader__.load({
 .adc-newbar-body{display:flex;flex-direction:column;gap:6px;margin-top:6px}
 .adc-newbar-body .adc-tools{margin-bottom:0;align-items:center;flex-wrap:wrap;gap:6px}
 .adc-newbar-body .adc-tools .adc-input{height:30px;flex:0 1 auto}
+/* 参数区：折叠时一行摘要，展开才出键值输入 */
+.adc-parambox{border-top:1px dashed var(--dsw-alias-border-l2,rgba(127,127,127,.28));padding-top:6px}
+.adc-paramhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.adc-paramhead .adc-note{font-variant-numeric:tabular-nums}
+.adc-paramrows{display:flex;flex-direction:column;gap:4px;margin-top:6px}
+.adc-paramrow{display:grid;grid-template-columns:150px minmax(0,1fr);gap:8px;align-items:center}
+.adc-paramkey{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.adc-paramrow .adc-input{height:26px;font-size:11.5px}
+.adc-paramline{font-variant-numeric:tabular-nums}
 /* 列表标题：与上面的工具条**明确分开**（分隔线 + 加粗），不再像是面板的一部分 */
 .adc-cards-wrap > .adc-colhead{margin:0 0 8px;padding-top:8px;font-size:13px;font-weight:600;
   border-top:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.18))}
@@ -3882,6 +3891,11 @@ function LiveMonitorSection({ t }) {
       const [basisOpen, setBasisOpen] = useState(null)
       /* 新建面板默认收起（老板 2026-12-04：展开态把「监测实例」标题压住了） */
       const [newOpen, setNewOpen] = useState(false)
+      /* 参数（老板 2026-12-04）：默认值来自该策略最近一次回测的 run.json.params */
+      const [paramInfo, setParamInfo] = useState(null)
+      const [paramDraft, setParamDraft] = useState({})
+      const [paramOpen, setParamOpen] = useState(false)
+      const [paramBusy, setParamBusy] = useState(false)
 
       const refreshRuns = useCallback(() => {
         let alive = true
@@ -3932,6 +3946,88 @@ function LiveMonitorSection({ t }) {
         storeStrategy(market, name)
       }
 
+      /* 参数默认值 = 该策略**最近一次回测**的 run.json.params（老板 2026-12-04：
+         signal_path 这类参数必须由调用方注入，策略自带的 DEFAULT_SIGNAL 是空串）。
+         取不到就 found:false + hint —— 前端留空并提前提示，不让用户点了启动才发现。 */
+      useEffect(() => {
+        if (chosenStrategy === '') {
+          setParamInfo(null)
+          setParamDraft({})
+          return undefined
+        }
+        let alive = true
+        setParamBusy(true)
+        apiGet('/monitor/params?market=' + market + '&strategy=' + encodeURIComponent(chosenStrategy))
+          .then((data) => {
+            if (!alive) return
+            setParamInfo(data)
+            setParamDraft(data?.found === true && data.params !== null && typeof data.params === 'object'
+              ? { ...data.params }
+              : {})
+          })
+          .catch(() => {
+            if (!alive) return
+            setParamInfo(null)
+            setParamDraft({})
+          })
+          .finally(() => { if (alive) setParamBusy(false) })
+        return () => { alive = false }
+      }, [chosenStrategy, market])
+
+      /** 草稿里的值都是输入框字符串：按原值类型还原（数字/布尔），空串视为没填。 */
+      const buildParams = () => {
+        const out = {}
+        for (const [key, raw] of Object.entries(paramDraft)) {
+          const original = paramInfo?.params?.[key]
+          let value = raw
+          if (typeof original === 'number') {
+            const n = Number(raw)
+            value = Number.isFinite(n) ? n : raw
+          } else if (typeof original === 'boolean') {
+            const text = String(raw).trim().toLowerCase()
+            if (text === 'true') value = true
+            else if (text === 'false') value = false
+          }
+          if (typeof value === 'string' && value.trim() === '') continue
+          out[key] = value
+        }
+        return out
+      }
+      /** 这个策略是否「必须给 signal_path」：最近回测用过它就说明是硬参数。 */
+      const needsSignalPath = paramInfo?.found === true
+        && paramInfo?.params !== null && typeof paramInfo?.params === 'object'
+        && Object.prototype.hasOwnProperty.call(paramInfo.params, 'signal_path')
+      const signalDraft = typeof paramDraft.signal_path === 'string' ? paramDraft.signal_path.trim() : ''
+      /* 用户是否**改过**参数：改过才在「继续/重启」时带参数（没改就按实例原来的跑法，不擅自改变语义）。 */
+      const paramDirty = (() => {
+        try {
+          return JSON.stringify(paramDraft) !== JSON.stringify(paramInfo?.params ?? {})
+        } catch {
+          return true
+        }
+      })()
+      /** 启动前的拦截：缺硬参数就别发请求（发了也只会跑成 bad_args）。 */
+      const startBlocked = needsSignalPath && signalDraft === ''
+        ? '这个策略必须提供 signal_path（最近回测 ' + String(paramInfo.run) + ' 用的是 '
+          + String(paramInfo.signalFile ?? '—') + (paramInfo.signalRows ? '，' + paramInfo.signalRows + ' 行' : '')
+          + '），现在为空 ⇒ 启动会直接 bad_args。展开「参数」填上，或点「用最近回测的值」恢复。'
+        : null
+      /** 参数区的摘要（折叠时也要能看清「这次会用哪份 signal」）。 */
+      const paramSummaryText = (() => {
+        if (paramBusy) return '参数：正在读该策略最近一次回测…'
+        if (chosenStrategy === '') return '参数：选好策略后自动带出（默认取最近一次回测）'
+        if (paramInfo === null) return '参数：读不到（/monitor/params 失败）—— 启动前请展开手动填'
+        if (paramInfo.found !== true) return '⚠ 没找到回测参数：' + String(paramInfo.hint ?? '未知原因')
+        const file = paramInfo.signalFile === null || paramInfo.signalFile === undefined
+          ? (signalDraft === '' ? null : String(signalDraft).replace(/\\/g, '/').split('/').pop())
+          : paramInfo.signalFile
+        const rows = paramInfo.signalRows ? '（' + paramInfo.signalRows + ' 行）' : ''
+        const source = '默认取自最近回测 ' + String(paramInfo.run)
+        if (file === null) return source + '（该回测没有 signal_path）'
+        return 'signal_path = ' + file + rows + ' · ' + source
+          + (signalDraft === '' ? ' · ⚠ 已清空，启动会被拦下' : '')
+      })()
+
       /* 选中实例的逐轮明细：只在 slug/市场变了时重建轮询，避免 10s 内重复建定时器 */
       useEffect(() => {
         if (slug === null) { setDetail(null); return undefined }
@@ -3966,6 +4062,7 @@ function LiveMonitorSection({ t }) {
               engine: target.engine ?? engine,
               interval: target.interval ?? intervalSec,
               mode: target.mode ?? mode,
+              ...(Object.keys(buildParams()).length > 0 ? { params: buildParams() } : {}),
             })
             if (res.json?.ok !== true) throw fail('启动失败：', res.json, res.ok)
             setNotice('已启动 ' + String(res.json.strategy) + '（pid ' + String(res.json.pid)
@@ -3982,6 +4079,8 @@ function LiveMonitorSection({ t }) {
               slug: target.slug,
               /* 「继续该实例」必须按该实例自己的 mode 重传，否则会静默回落成 signal（Leader 2026-12-04） */
               mode: target.mode ?? 'signal',
+              /* 用户**改过参数**才重传（没改就按原样继续，不擅自改变它的跑法） */
+              ...(target.params !== undefined && Object.keys(target.params).length > 0 ? { params: target.params } : {}),
             })
             if (res.json?.ok !== true) throw fail('继续失败：', res.json, res.ok)
             setNotice('已继续实例 ' + String(res.json.slug) + '（pid ' + String(res.json.pid)
@@ -3998,6 +4097,7 @@ function LiveMonitorSection({ t }) {
               engine: target.engine ?? engine,
               interval: target.interval ?? intervalSec,
               mode: target.mode ?? mode,
+              ...(target.params !== undefined && Object.keys(target.params).length > 0 ? { params: target.params } : {}),
             })
             if (res.json?.ok !== true) throw fail('重启失败（启动阶段）：', res.json, res.ok)
             setNotice('已重启 ' + String(res.json.strategy) + '（pid ' + String(res.json.pid) + '，实例 ' + String(res.json.slug) + '）')
@@ -4533,9 +4633,19 @@ function LiveMonitorSection({ t }) {
                 'data-monitor-primary': 'true',
                 'data-monitor-start': primaryKind,
                 disabled: busy !== null || chosenStrategy === '',
-                onClick: () => (chosenRunning !== null
-                  ? act('restart', { slug: chosenRunning.slug })
-                  : (chosenStopped !== null ? act('resume', chosenStopped) : act('start'))),
+                onClick: () => {
+                  /* 缺硬参数就别发请求：后端只会跑成 bad_args，用户还以为是系统坏了。
+                     新建 / 继续 / 重启三种动作都要过这一关（2026-12-04 实测：继续会绕过它）。 */
+                  if (startBlocked !== null) {
+                    setError(startBlocked)
+                    setParamOpen(true)
+                    return
+                  }
+                  const edited = paramDirty ? buildParams() : undefined
+                  if (chosenRunning !== null) return act('restart', { slug: chosenRunning.slug, params: edited })
+                  if (chosenStopped !== null) return act('resume', { ...chosenStopped, params: edited })
+                  return act('start')
+                },
               }, primaryLabel),
               h('button', {
                 type: 'button', className: 'adc-btn', key: 'once',
@@ -4548,6 +4658,45 @@ function LiveMonitorSection({ t }) {
               ? h('div', { className: 'adc-note', key: 'dup', 'data-monitor-duplicate': duplicateRun.slug },
                 '⚠ 策略 ' + chosenStrategy + ' 已在运行（实例 ' + (duplicateRun.slug || '旧单策略根') + '）——点下面那一行查看，不用再起一份。')
               : null,
+            /* 参数区（老板 2026-12-04）：signal_path 这类参数必须由调用方注入，默认取该策略最近一次回测 */
+            h('div', { className: 'adc-parambox', key: 'params', 'data-monitor-params': 'true' }, [
+              h('div', { className: 'adc-paramhead', key: 'h' }, [
+                h('button', {
+                  type: 'button', className: 'adc-btn', key: 't',
+                  'data-monitor-param-toggle': 'true',
+                  'aria-expanded': paramOpen ? 'true' : 'false',
+                  onClick: () => setParamOpen((prev) => !prev),
+                }, paramOpen ? '▾ 收起参数' : '▴ 参数'),
+                h('span', {
+                  className: 'adc-note', key: 'sum', 'data-monitor-param-summary': 'true',
+                }, paramSummaryText),
+                paramInfo !== null && paramInfo.found === true
+                  ? h('button', {
+                    type: 'button', className: 'adc-btn', key: 'reset',
+                    'data-monitor-param-reset': 'true',
+                    title: '把参数恢复成该策略最近一次回测用的值',
+                    onClick: () => setParamDraft({ ...paramInfo.params }),
+                  }, '用最近回测的值')
+                  : null,
+              ]),
+              paramOpen
+                ? h('div', { className: 'adc-paramrows', key: 'rows', 'data-monitor-param-rows': 'true' },
+                  Object.keys(paramDraft).length === 0
+                    ? h('div', { className: 'adc-note', key: 'none' },
+                      '没有可填的参数（该策略不需要注入；或没找到该策略的回测参数）')
+                    : Object.keys(paramDraft).map((key) => h('label', {
+                      className: 'adc-paramrow', key, 'data-monitor-param-key': key,
+                    }, [
+                      h('span', { className: 'adc-paramkey', key: 'k' }, key),
+                      h('input', {
+                        className: 'adc-input', key: 'v',
+                        'data-monitor-param-input': key,
+                        value: String(paramDraft[key] ?? ''),
+                        onChange: (event) => setParamDraft((prev) => ({ ...prev, [key]: event.target.value })),
+                      }),
+                    ])))
+                : null,
+            ]),
           ])
           : null,
         /* 提示 / 错误 / 结果：折叠时也必须看得见（否则改完下拉就不知道结果） */
@@ -4674,6 +4823,46 @@ function LiveMonitorSection({ t }) {
           + (info.tier === 'slow' ? ' —— 一轮跑不完一个节奏，会被压轮/顺延。' : ' —— 单轮吃掉的节奏比例偏高。')
           + '常见原因：策略频率高、预热根数多、标的数多、数据量大。')
       }
+      /** 详情里「本次用的是哪份参数」。后端还没写就如实说未记录，不编。 */
+      const paramsLineOf = (run) => {
+        const source = run?.paramsSource ?? null
+        const file = typeof run?.signalPath === 'string' && run.signalPath !== ''
+          ? String(run.signalPath).replace(/\\/g, '/').split('/').pop()
+          : null
+        const rows = run?.signalRows ? '（' + run.signalRows + ' 行）' : ''
+        if (file === null && source === null) {
+          return h('div', { className: 'adc-note', key: 'pl', 'data-monitor-params-line': 'none' },
+            '本次参数：未记录（后端还没写 params_source / signal_path —— 该能力在 wt/live 分支）')
+        }
+        const sourceText = source === 'last_run'
+          ? '取自最近回测'
+          : (source === 'console_start' ? '控制台启动时填的' : String(source ?? '来源未标注'))
+        if (file === null) {
+          return h('div', {
+            className: 'adc-note adc-paramline', key: 'pl', 'data-monitor-params-line': source ?? 'unknown',
+          }, '本次参数：来源『' + sourceText + '』；signal_path 未记录（后端还没把信号表路径写进状态 —— 该能力在 wt/live 分支）')
+        }
+        return h('div', {
+          className: 'adc-note adc-paramline', key: 'pl', 'data-monitor-params-line': source ?? 'unknown',
+        }, '本次参数：signal_path = ' + file + rows + ' · ' + sourceText)
+      }
+      /** 失败要能指导操作：缺什么 + 去哪填 + 该策略最近回测用的是什么（老板 2026-12-04）。 */
+      const failureHintOf = (rec) => {
+        if (rec === null || rec === undefined) return null
+        const text = String(rec.reason ?? '') + ' ' + String(rec.code ?? '')
+        if (!/(signal_path|params_missing|bad_args|params)/i.test(text)) return null
+        const same = paramInfo !== null && selectedRun !== null && paramInfo.strategy === selectedRun.strategy
+        return h('div', {
+          className: 'adc-banner warn', key: 'gh', 'data-monitor-failure-hint': String(rec.code ?? 'params'),
+        }, [
+          h('div', { key: 'a' }, '怎么修：展开「＋ 新建监测实例」→「参数」→ 填 signal_path（或点「用最近回测的值」），再启动。'),
+          h('div', { key: 'b', className: 'adc-note' },
+            same && paramInfo.found === true
+              ? '该策略最近回测 ' + String(paramInfo.run) + ' 用的是 ' + String(paramInfo.signalPath ?? '—')
+                + (paramInfo.signalRows ? '（' + paramInfo.signalRows + ' 行）' : '')
+              : '在策略下拉里选「' + String(selectedRun?.strategy ?? '该策略') + '」，参数会自动带出它最近一次回测的值。'),
+        ])
+      }
       /* 迷你权益曲线（虚拟账户卡）：points 来自账本 equity_curve，SVG 折线，不做插值 */
       const sparkOf = (points) => {
         const nums = (Array.isArray(points) ? points : []).map((row) => {
@@ -4702,6 +4891,10 @@ function LiveMonitorSection({ t }) {
         /* 推断：mode 没记录、也没有账本 ⇒ 页面按信号扫描展示，但要标明是推断 */
         const modeInferred = !modeRecorded && virtual === null
         const slow = slowInfoOf(run)
+        /* 本次用的是哪份信号表（老板 2026-12-04：同一策略不同参数必须能分辨） */
+        const signalName = typeof run.signalPath === 'string' && run.signalPath !== ''
+          ? String(run.signalPath).replace(/\\/g, '/').split('/').pop()
+          : null
         const hlt = run.health ?? null
         const showHealth = hlt !== null && hlt.level !== undefined && ['bad', 'warn'].includes(String(hlt.level))
         const rounds = Number(run.rounds ?? 0)
@@ -4755,11 +4948,12 @@ function LiveMonitorSection({ t }) {
               onClick: () => setBasisOpen(basisOpen === key ? null : key),
             }, 'ⓘ'),
           ]),
-          h('div', { className: 'adc-mcardmeta', key: 'm' },
+          h('div', { className: 'adc-mcardmeta', key: 'm', 'data-monitor-card-meta': signalName ?? '' },
             [String(run.engine ?? '—'),
               (run.interval === null || run.interval === undefined ? '—' : String(run.interval) + 's'),
               String(rounds) + ' 轮',
-              isVirtual ? '虚拟账户' : (modeInferred ? '信号扫描（未记录模式）' : '信号扫描')].join(' · ')),
+              isVirtual ? '虚拟账户' : (modeInferred ? '信号扫描（未记录模式）' : '信号扫描'),
+              signalName === null ? null : 'signal ' + signalName].filter((part) => part !== null).join(' · ')),
           h('div', { className: 'adc-mcardnums', key: 'num' },
             nums.map(([label, value], i) => h('div', { className: 'adc-mcardnum', key: i }, [
               h('span', { className: 'adc-mlabel', key: 'l' }, label),
@@ -5076,6 +5270,7 @@ function LiveMonitorSection({ t }) {
         ]),
         lastComputed ? null : h('div', { className: 'adc-banner bad', key: 'nc' },
           '本轮**未计算**：' + String(last?.reason ?? '原因未给') + '　—— 这不是"算了但没信号"，是根本没算出目标。'),
+        lastComputed ? null : failureHintOf(last),
         blocked.length > 0
           ? h('div', { className: 'adc-note', key: 'bl', 'data-monitor-blocked': 'true' },
             '被挡：' + blocked.map((b) => b.code + (b.symbols && b.symbols.length ? '(' + b.symbols.join(',') + ')' : '')).join(' · '))
@@ -5127,6 +5322,7 @@ function LiveMonitorSection({ t }) {
           ]),
           selectedRun === null ? h('div', { className: 'adc-empty', key: 'e' }, '这个实例已经不在列表里') : statusBar,
           selectedRun === null ? null : slowNoteOf(selectedRun),
+          selectedRun === null ? null : paramsLineOf(selectedRun),
           selectedRun !== null && lastComputed ? renderOrders(last, 'orders-last') : null,
           selectedRun === null ? null : targetBlock,
           selectedRun === null ? null : flow,

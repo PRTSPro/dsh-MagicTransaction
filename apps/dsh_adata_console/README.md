@@ -61,6 +61,26 @@ P0 只做「**策略研发**」这一页（策略清单 / 版本链 / 回测可�
 虚拟账户 → `count` 仍是 4，给出上表那句人话失败原因。**验完已 stop + remove 掉测试实例**（10 文件 / 2.1 MB，只删它自己的隔离目录），
 列表回到 4 个 —— 没有留下垃圾实例。
 
+### 2026-12-04 三改：参数注入（`signal_path` 这类硬参数）
+
+老板截图：新建的 `crypto_lsr_acd_4h_ex1_trim` 跑挂 `bad_args: params.signal_path 未提供`。
+根因不在前端 —— 但**前端要负责"让用户在点启动之前就知道缺什么"**：
+
+| 改动 | 说明 |
+|:--|:--|
+| 新路由 `GET /monitor/params?market=&strategy=` | 读该策略**最近一次回测** `run.json.params`（可追溯，不猜）；返回 `{found, run, params, paramsSource:'last_run', signalPath, signalFile, signalRows, signalExists, hint}` |
+| 新建区新增「参数」区（默认收起，摘要常显） | 摘要形如 `signal_path = signal_4h_fix.parquet（106980 行）· 默认取自最近回测 20261204_124806…`；展开是逐键输入框（weight/leverage/trim_at/… 全部可改） |
+| 取不到默认值 | `found:false` + `hint` 原文显示，输入框留空并提示「没找到回测参数」，不拼默认路径 |
+| **启动前拦截** | 该策略最近回测用过 `signal_path` ⇒ 视为硬参数；为空时**前端直接拦住**（新建/继续/重启三种动作都拦），把人话写进错误条并自动展开参数区 |
+| 参数怎么传 | 新建：总是带（空值不传）；**继续/重启**：只有用户**改过**参数才带（没改就按原样继续，不擅自改变实例的跑法） |
+| 后端不认 `--params` | 返 `backend_outdated` + 人话「Magic 正在 wt/live 分支加 ⇒ 硬起会跑成 bad_args…」，**不假装成功** |
+| 卡片/详情显示用了哪份信号表 | 卡片副行加 `signal <文件名>`；详情加 `data-monitor-params-line`（来源 + 文件名 + 行数）；后端没写就如实说"未记录" |
+| 失败可指导操作 | 「未计算」banner 下加 `data-monitor-failure-hint`：缺什么 + 去哪填 + 该策略最近回测用的是什么 |
+
+实测（8090 真机）：摘要 `signal_path = signal_4h_fix.parquet（106980 行）· 默认取自最近回测 20261204_124806_20220101-20251231_full`；
+清空 `signal_path` 后点启动 → 被拦下且 `runs` 数量不变（1 → 1）；
+换一个无实例的策略带参启动 → `启动失败：后端 monitor.py 还不认 --params（Magic 正在 wt/live 分支加）⇒ 参数注入不了…`。
+
 ## 独立前端服务（P0，2026-12-03）
 
 同一份代码可以在 **DSH 之外**跑成独立 HTTP 服务（老板 2026-12-03 令：独立端口打开 + DSH 以插件打开同一端口）：
