@@ -2961,15 +2961,25 @@ def judge_memory_consistency(records: dict, *, since=None, limit: int = 5,
          带 `requireGb` 且 `availGb < requireGb` 的记录**形状自洽**，不是矛盾（旧 docstring 断言"只有一种
          形状" ⇒ 真·require 拒绝会被误判成矛盾 = 潜在假红）。历史 17 条都不带 `requireGb`，不受影响。
       ③ 两个数字缺失（老文案只给 `内存已超红线` 提示、没有自检行）⇒ **不算矛盾**（没数字谈不上自洽）。
+      ④ **第三种拒绝形状 = 提交内存（commit）超线**（2026-12-06 02:40 轮实测假红）：
+         `内存守卫.judge()` 自 2026-11-24 起同时判「提交内存 > 95%」。该形状下**物理占用可以低于 85%**
+         而整条自检仍打 `✗`（判断题合格与否，不是占用量本身），生产端打的 `ADATA_SKIP … mem=84.4
+         limit=85` 里也只有物理占用 ⇒ 按 ①②③ 的口径会被判成"自相矛盾"。实例：2026-12-05 22:43:49
+         research 记录（占用 84.4% ≤ 85%，但 stdout 明写 `提交内存 97.8% > 红线 95%`）。
+         判定：先看结构化 `commitPct/commitLimitPct`，再看 `stdoutTail` 里的
+         `提交内存 X% > 红线 Y%`（X>Y 才算）；命中 ⇒ 记 `commit_shortfall`、**不算矛盾**。
+         🔴 这不是放宽：**没有提交内存证据时照旧判红**（⑭b-6 负例钉死），真回归（通过行 ✓ 被当拒绝）
+         仍然抓得住；改的只是"哪种拒绝形状算自洽"。
 
     - `since` 由调用方给（main 里 = `max(REASON_SINCE_STR, now - SLOT_WINDOW_DAYS)`）：
       存量靠窗口滚出去自愈，不做永久红。
     返回 dict（进 `info["memory_consistency"]`）：`checked_since` / `fix_at` / `records`（窗口内带数字的
     条数）/ `contradictions`（**修复后**回归条数，判红）/ `legacy`（修复前存量条数，WARN）/
-    `require_shortfall` / `offenders` / `legacy_offenders` / `skipped_no_number`。
+    `require_shortfall` / `commit_shortfall` / `offenders` / `legacy_offenders` / `skipped_no_number`。
     """
     mc: dict = {"checked_since": REASON_SINCE_STR, "fix_at": "", "records": 0,
                 "contradictions": 0, "legacy": 0, "require_shortfall": 0,
+                "commit_shortfall": 0,
                 "offenders": [], "legacy_offenders": [], "skipped_no_number": 0}
     try:
         from datetime import datetime as _dt_mc2                       # noqa: PLC0415
@@ -2995,6 +3005,20 @@ def judge_memory_consistency(records: dict, *, since=None, limit: int = 5,
             if (isinstance(_req, (int, float)) and isinstance(_avg, (int, float))
                     and float(_avg) < float(_req)):
                 mc["require_shortfall"] += 1        # 形状自洽：可用不足本次要求（不是"超红线被拒"）
+                continue
+            # ④ 提交内存（commit）拒绝形状：物理占用可低于 85%，整条自检仍 ✗（见 docstring ④）。
+            #   证据优先级：结构化字段 > stdoutTail 原文（生产端 ADATA_SKIP 只带物理占用）。
+            _cp, _cl = rsn.get("commitPct"), rsn.get("commitLimitPct")
+            _commit_hit = (isinstance(_cp, (int, float)) and isinstance(_cl, (int, float))
+                           and float(_cp) > float(_cl))
+            if not _commit_hit:
+                _tail = r.get("stdoutTail") or r.get("stdout_tail") or ""
+                if isinstance(_tail, str) and _tail:
+                    _m = re.search(r"提交内存\s*([\d.]+)%\s*>\s*红线\s*([\d.]+)%", _tail)
+                    if _m:
+                        _commit_hit = float(_m.group(1)) > float(_m.group(2))
+            if _commit_hit:
+                mc["commit_shortfall"] += 1         # 形状自洽：commit 超线触发拒绝，不是通过行被当拒绝
                 continue
             if float(mp) <= float(lp):
                 _line = ("%s %s（占用 %s%% ≤ 红线 %s%%，rc=%s）" % (
@@ -3851,6 +3875,30 @@ def self_test() -> int:
        "不算矛盾（记 require_shortfall；不把守卫的第二种拒绝形状误判成 bug）",
        _mc4["contradictions"] == 0 and _mc4["require_shortfall"] == 1
        and _mc4["legacy"] == 0)
+    # ⑭b-5/6：**提交内存（commit）拒绝形状**（2026-12-06 实测假红：research 2026-12-05 22:43:49）。
+    #   占用 84.4% ≤ 85% 但整条自检 ✗ —— 因为 commit 97.8% > 95%。生产端 ADATA_SKIP 只带物理占用，
+    #   证据在 stdoutTail 原文里。有证据 ⇒ 形状自洽；**无证据 ⇒ 照旧判红**（真回归不许被洗白）。
+    _rec_commit = dict(_rec_contra, reason={"code": "memory_guard", "memPct": 84.4,
+                                            "limitPct": 85, "availGb": 4.9},
+                       stdoutTail=("内存自检：占用 84.4% / 红线 85%（可用 4.9 GB） ✗\n"
+                                   "     - 提交内存 97.8% > 红线 95%（剩余可提交仅 2.0 GB / 上限 87.9 GB）\n"
+                                   "ADATA_SKIP code=memory_guard mem=84.4 limit=85 avail_gb=4.9"))
+    _mc5 = judge_memory_consistency({"research": [_rec_commit]}, since=_since14)
+    ck("⑭b-5 提交内存形状（占用 84.4% ≤ 85%，但 stdout 明写 `提交内存 97.8% > 红线 95%`）"
+       "⇒ **形状自洽**、不算矛盾（记 commit_shortfall；消除实测假红）",
+       _mc5["contradictions"] == 0 and _mc5["commit_shortfall"] == 1
+       and _mc5["legacy"] == 0)
+    _rec_noev = dict(_rec_commit, stdoutTail="内存自检：占用 84.4% / 红线 85%（可用 4.9 GB） ✓\n"
+                                            "ADATA_SKIP code=memory_guard mem=84.4 limit=85 avail_gb=4.9")
+    _mc6 = judge_memory_consistency({"research": [_rec_noev]}, since=_since14)
+    ck("⑭b-6 🔴 **无 commit 证据**（通过行 ✓、无 `提交内存 … > 红线`）⇒ 照旧判**矛盾**"
+       "（真回归=通过行被当拒绝，不许被本修正洗白）",
+       _mc6["contradictions"] == 1 and _mc6["commit_shortfall"] == 0)
+    _rec_cf = dict(_rec_contra, reason={"code": "memory_guard", "memPct": 70.0, "limitPct": 85,
+                                        "commitPct": 96.2, "commitLimitPct": 95})
+    _mc7 = judge_memory_consistency({"加密重建": [_rec_cf]}, since=_since14)
+    ck("⑭b-7 结构化 commit 字段（commitPct 96.2 > commitLimitPct 95）⇒ 形状自洽、不算矛盾",
+       _mc7["contradictions"] == 0 and _mc7["commit_shortfall"] == 1)
 
 
     ck("⑫v **变异闸**：`classify_due_slot` 对该夹具必须返回 interrupted"
@@ -5419,6 +5467,12 @@ def main() -> int:
             "红线是真读数，「被拒绝」才是错的）：%s —— 复现与订正口径见 `工作区\\P0_内存假绿_20261119\\`"
             % (_mc["legacy"], _mc.get("fix_at") or MEM_GUARD_ENGINE_FIX_AT, SLOT_WINDOW_DAYS,
                "; ".join(_mc["legacy_offenders"][:3])))
+    if _mc.get("commit_shortfall"):
+        warns.append(
+            "⑭b %d 条 `memory_guard` 是**提交内存超线**拒绝（物理占用可 ≤85%%，形状自洽）："
+            "证据 = stdout 的 `提交内存 … > 红线 …` 或结构化 commitPct/commitLimitPct"
+            "（2026-11-24 起守卫同时判 commit 95%%；2026-12-06 02:40 轮实测假红已修）"
+            % _mc["commit_shortfall"])
     if _mc["contradictions"]:
         fails.append(
             "⑭b %d 条 `reason.code=memory_guard` 的**数字自相矛盾**（占用 ≤ 红线却判"
@@ -5487,8 +5541,9 @@ def main() -> int:
         print("  ⑭b 内存判据自洽：%s" % (
             "红（%d 条占用 ≤ 红线却记 memory_guard）" % _mci.get("contradictions")
             if _mci.get("contradictions") else
-            "绿（%d 条带数字的 memory_guard 全 > 红线；%d 条只有提示没数字）"
-            % (_mci.get("records") or 0, _mci.get("skipped_no_number") or 0)))
+            "绿（%d 条带数字的 memory_guard 全 > 红线；%d 条只有提示没数字；%d 条为提交内存超线）"
+            % (_mci.get("records") or 0, _mci.get("skipped_no_number") or 0,
+               _mci.get("commit_shortfall") or 0)))
         _nt = info.get("node_tests") or {}
         print("  ⑬ 引擎单测 node --test：%s" % (
             ("绿（%s 例 / %.1f s）" % (_nt.get("tests"), _nt.get("seconds") or 0.0))
