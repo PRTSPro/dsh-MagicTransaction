@@ -69,6 +69,14 @@ E:\A-data\.venv\Scripts\python.exe -m strategy backtest ^
   alts  : weight 0.15 x 最多 4 仓 = 名义预算 0.60  (= 60%)
   => 合计 6 仓 / 1.00 预算；山寨永远吃不到非山寨那 40%。
 两层各自一套事件参数（drop_thr / bb_w / bb_k / hold / sl / arm / trail）。
+## 2026-12-06 语义修正（Leader 签，已登记 `域演进与审查记录.md`）
+
+基准 SQL 里「逐标的不重叠」原跑在「层并发封顶」**之前**，且用**所有候选**（含随后被 cap 丢弃的）
+推进 `last_exit` ⇒ 一个**从未开仓**的事件会挡住同标的的下一笔，与 `_cap_cte` 自己 docstring 写的
+「只依赖**已发生**的出场」自相矛盾。现改为**一次递归扫描**（`_cap_cte(name, cap, syms)`）：
+只在**接受**时更新 `last_exit` 与层内未平表，与引擎 `intraday.select_entries` 逐条等价。
+全期影响（2024-02 起）：触发 1780 → 1811（净 +31，对称差 99 条）。
+回归：`apps/live_crypto/tests/test_cap_walk_semantics.py`（修前红、修后绿）。
 """
 CONFIG = {
     "name": "crypto_panic_rev_5m_2layer",
@@ -164,44 +172,59 @@ def _layer_cte(name, syms, drop, bbw, bbk, hold, sl, arm, trail, start, bar_minu
       SELECT ts_code, trig_time, entry_px, drop_r,
              coalesce(least(coalesce(t_sl, exit_max_time), coalesce(t_tr, exit_max_time)), exit_max_time) AS ex_time
       FROM {n}_agg
-    ), {n}_numbered AS (
-      SELECT *, row_number() OVER (PARTITION BY ts_code ORDER BY trig_time) AS rn FROM {n}_solved
-    ), {n}_walk AS (
-      SELECT ts_code, rn, trig_time, entry_px, drop_r, ex_time, ex_time AS last_exit, TRUE AS kept
-      FROM {n}_numbered WHERE rn = 1
-      UNION ALL
-      SELECT n.ts_code, n.rn, n.trig_time, n.entry_px, n.drop_r, n.ex_time,
-             CASE WHEN n.trig_time > w.last_exit THEN n.ex_time ELSE w.last_exit END,
-             (n.trig_time > w.last_exit)
-      FROM {n}_walk w JOIN {n}_numbered n ON n.ts_code = w.ts_code AND n.rn = w.rn + 1
-    ), {n}_final AS (
-      SELECT ts_code, trig_time, entry_px, drop_r, ex_time FROM {n}_walk WHERE kept
     )""".format(n=name, W=W, WR=WR, bw=bbw - 1, hold=hold, hold_m=hold * bar_minutes, sl=sl, arm=arm, trail=trail,
                 drop=drop, bbk=bbk, start=start,
                 syms=",".join("'%s'" % s for s in syms))
 
 
-def _cap_cte(name, cap):
-    """把某层的事件按时间序做**并发封顶**（只依赖已发生的出场，无前视）。"""
+def _cap_cte(name, cap, syms):
+    """层并发封顶 + 逐标的不重叠 —— **一次递归扫描，只有被接受的事件才推进状态**。
+
+    🔴 2026-12-06 修正（Leader 签，见 `.agents/docs/history/域演进与审查记录.md`）：
+    原实现把「逐标的不重叠」(`_walk`) 跑在封顶 (`_cap_cte`) **之前**，并用**所有候选**
+    （含随后被 cap 丢弃的）推进 `last_exit` ⇒ 一个**从未开仓**的事件会挡住同标的的下一笔，
+    与下一行 docstring 自己写的「只依赖**已发生**的出场」自相矛盾。
+    引擎（`intraday.select_entries`）只按**真正接受**的事件挡单，2026-12-04 ATOM/CRV 的 4 条差异即此。
+
+    现在：按 `(trig_time, ts_code)` 顺序扫；**接受**条件 = 该标的上一笔**已接受**事件已出场
+    且 层内未平 < cap；接受才更新 `last_exit` 与未平表 —— 与引擎逐条等价。
+
+    状态：`last_exit` = 按 `syms` 顺序的一维秒表；`open_exits` = 层内已接受、尚未出场的出场秒。
+    """
+    zeros = ",".join("0.0" for _ in syms)
+    symlist = ",".join("'%s'" % s for s in syms)
+    cond = ("({n}_ok)")
     return """, {n}_tag AS (
-      SELECT *, row_number() OVER (ORDER BY trig_time, ts_code) AS grn FROM {n}_final
-    ), {n}_cap AS (
-      WITH RECURSIVE cw(rn, open_exits, accepted) AS (
-        SELECT CAST(0 AS BIGINT), CAST([] AS DOUBLE[]), FALSE
+      SELECT *, row_number() OVER (ORDER BY trig_time, ts_code) AS grn,
+             list_position([{symlist}], ts_code) AS sym_idx
+      FROM {n}_solved
+    ), {n}_cw AS (
+      WITH RECURSIVE cw(grn, last_exit, open_exits, accepted) AS (
+        SELECT CAST(0 AS BIGINT), CAST([{zeros}] AS DOUBLE[]), CAST([] AS DOUBLE[]), FALSE
         UNION ALL
         SELECT t.grn,
-               CASE WHEN len(list_filter(cw.open_exits, x -> x > epoch(t.trig_time))) < {cap}
-                    THEN list_append(list_filter(cw.open_exits, x -> x > epoch(t.trig_time)), epoch(t.ex_time))
+               CASE WHEN {ok}
+                    THEN list_concat(list_slice(cw.last_exit, 1, coalesce(t.sym_idx, 1) - 1),
+                                     [epoch(t.ex_time)],
+                                     list_slice(cw.last_exit, coalesce(t.sym_idx, 1) + 1,
+                                                len(cw.last_exit)))
+                    ELSE cw.last_exit END,
+               CASE WHEN {ok}
+                    THEN list_append(list_filter(cw.open_exits, x -> x > epoch(t.trig_time)),
+                                     epoch(t.ex_time))
                     ELSE list_filter(cw.open_exits, x -> x > epoch(t.trig_time)) END,
-               CASE WHEN len(list_filter(cw.open_exits, x -> x > epoch(t.trig_time))) >= {cap}
-                    THEN FALSE ELSE TRUE END
-        FROM cw JOIN {n}_tag t ON t.grn = cw.rn + 1
+               {ok}
+        FROM cw JOIN {n}_tag t ON t.grn = cw.grn + 1
       )
-      SELECT rn FROM cw WHERE accepted
+      SELECT grn FROM cw WHERE accepted
     ), {n}_kept AS (
       SELECT t.ts_code, t.trig_time, t.entry_px, t.drop_r, t.ex_time
-      FROM {n}_tag t JOIN {n}_cap c ON c.rn = t.grn
-    )""".format(n=name, cap=cap)
+      FROM {n}_tag t JOIN {n}_cw c ON c.grn = t.grn
+    )""".format(
+        n=name, cap=cap, zeros=zeros, symlist=symlist,
+        ok=("t.sym_idx IS NOT NULL"
+            " AND list_extract(cw.last_exit, coalesce(t.sym_idx, 1)) < epoch(t.trig_time)"
+            f" AND len(list_filter(cw.open_exits, x -> x > epoch(t.trig_time))) < {cap}"))
 
 
 def _sql(p):
@@ -218,8 +241,8 @@ def _sql(p):
     parts.append(_layer_cte("alt", alt_list, float(p["alts_drop_thr"]), int(p["alts_bb_w"]), float(p["alts_bb_k"]),
                             int(p["alts_hold_bars"]), float(p["alts_sl"]), float(p["alts_arm"]),
                             float(p["alts_trail"]), start))
-    parts.append(_cap_cte("maj", int(p["majors_cap"])))
-    parts.append(_cap_cte("alt", int(p["alts_cap"])))
+    parts.append(_cap_cte("maj", int(p["majors_cap"]), maj_list))
+    parts.append(_cap_cte("alt", int(p["alts_cap"]), alt_list))
     parts.append("""
     , ev AS (
       SELECT ts_code, trig_time, entry_px, drop_r, ex_time, CAST(%(wm)s AS DOUBLE) AS wcol,
