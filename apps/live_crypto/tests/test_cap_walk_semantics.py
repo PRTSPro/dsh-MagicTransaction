@@ -34,12 +34,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))       # apps/
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts" / "v2"))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import duckdb                                                        # noqa: E402
 import pandas as pd                                                  # noqa: E402
 
-STRATEGY = Path(r"E:\A-data\apps\strategy\examples\crypto\_retired\crypto_panic_rev_5m_2layer.py")
+from 路径 import ROOT as REPO_ROOT                                   # noqa: E402 —— 路径单一来源，不写盘符
+
+STRATEGY = (REPO_ROOT / "apps" / "strategy" / "examples" / "crypto" / "_retired"
+            / "crypto_panic_rev_5m_2layer.py")
 BAR = 5 * 60_000
 T0 = datetime(2026, 1, 1)   # naive UTC（DuckDB 转 TIMESTAMP 需要；tz-aware 会依赖 pytz）
 WARM = 130                    # 布林带 120 根 + 余量
