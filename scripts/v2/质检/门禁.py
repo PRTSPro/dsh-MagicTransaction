@@ -1862,6 +1862,32 @@ def _bootstrap_stdout(run_id: str, argv: list) -> bool:
         return False
 
 
+def _run_guarded(fn=None, *, _write=None, quiet: bool = False) -> int:
+    """把「stdout 断管」在**日志记账层之前**收口：写 abort + 一行提示 + rc=3。
+
+    🔴 为什么需要（2026-12-07 复盘实测）：`_LOG.run(main)` 会把任何异常记成
+    `未捕获异常` + 全栈 **ERROR**，且**不写 run.finish** ⇒ 12-06 一天 7 条假 ERROR、
+    3 条「未收尾」，全是消费方提前关管道（`| Select-Object -First N` / `| head`）导致的。
+    断管是**消费方行为**、不是门禁缺陷，必须与真崩点分开记账；**判据一个字不放宽**：
+    返回码仍是 3（既不是 0 也不是「跑完」），abort 记录照写。
+    """
+    _w = _write or _write_abort
+    try:
+        return (fn or main)()
+    except _StdoutDead as e:
+        ap = _w(_current_run_id(), "stdout_dead", "runtime", str(e), sys.argv[1:])
+        if not quiet:
+            try:
+                sys.__stderr__.write(
+                    f"[门禁] 运行中 stdout 断管（{e}）—— abort 记录 {ap}；rc=3。\n"
+                    "        常见原因：消费方提前关闭管道（Windows 上 `| Select-Object -First N`"
+                    " / `| head` 会杀写端）⇒ 这个 rc **不是门禁结论**；要结论就别截断输出。\n")
+                sys.__stderr__.flush()
+            except Exception:                          # noqa: BLE001
+                pass
+        return 3
+
+
 def _progress_path(run_id: str) -> "Path | None":
     if os.environ.get(_PROGRESS_ENV) == "0":
         return None
@@ -3840,6 +3866,32 @@ def _self_test(verbose: bool = False) -> list:
     chk("⑭e 复用域拿不到上一次日志 ⇒ 人读写「复用，无本轮输出」（不打路径行、也不编路径）",
         ("复用，无本轮输出" in _rout) and ("完整输出：" not in _rout), _rout[-140:])
 
+    # ⑮ stdout 断管收口（2026-12-07 复盘实测）：断管必须在**进日志记账层之前**变 rc=3。
+    #    事故：12-06 有 7 条 `门禁` ERROR「未捕获异常」+ 3 条「未收尾」，全是消费方
+    #    （`| Select-Object -First N`）提前关管道 ⇒ `日志.run` 把 `_StdoutDead` 当崩溃记全栈。
+    #    判据不变：rc 仍是 3（不是 0、不是绿），abort 记录照写。
+    _calls15 = []
+
+    def _boom_dead():
+        raise _StdoutDead("[Errno 22] Invalid argument")
+
+    def _boom_real():
+        raise RuntimeError("real bug")
+
+    def _fake_abort(run_id, reason, phase, detail, argv):
+        _calls15.append((reason, phase))
+        return None
+
+    _rc15 = _run_guarded(_boom_dead, _write=_fake_abort, quiet=True)
+    chk("⑮ stdout 断管 ⇒ 收口为 rc=3（不冒泡、写 abort=stdout_dead/runtime）",
+        _rc15 == 3 and _calls15 == [("stdout_dead", "runtime")], (_rc15, _calls15))
+    try:
+        _run_guarded(_boom_real, _write=_fake_abort, quiet=True)
+        _swallowed = True
+    except RuntimeError:
+        _swallowed = False
+    chk("⑮b 普通异常仍必须冒泡（不许把真崩点也吞成 rc=3）", _swallowed is False, _swallowed)
+
     _FAIL_LOGS.clear()
     _REUSED_NO_LOG.clear()
     if _dlg_old is None:
@@ -5194,7 +5246,9 @@ if __name__ == "__main__":
     try:
         if _IS_PROBE:                     # 探测型：不写 run.start / run.finish（见 _PROBE_TOKENS 注释）
             sys.exit(main())
-        sys.exit(_LOG.run(main))          # rc 落账（run.finish）；日志见 logs\<日期>\<run_id>.jsonl
+        # rc 落账（run.finish）；断管由 `_run_guarded` 在记账层**内**收口成 rc=3
+        #（2026-12-07：放在记账层之外会让 日志.run 记成「未捕获异常」+ 无 finish）
+        sys.exit(_LOG.run(_run_guarded))
     except _StdoutDead as _e:
         _ap = _write_abort(_current_run_id(), "stdout_dead", "runtime", str(_e), sys.argv[1:])
         try:
