@@ -4279,6 +4279,23 @@ function LiveMonitorSection({ t }) {
         : Number(v).toLocaleString('zh-CN', { maximumFractionDigits: digits === undefined ? 2 : digits })
       const pxTxt = (v) => (v === null || v === undefined || !Number.isFinite(Number(v))) ? '—' : String(v)
       const levTxt = (v) => (v === null || v === undefined || !Number.isFinite(Number(v))) ? '—' : (String(v) + 'x')
+      /* 🔴 2026-12-06（Magic 口径变更，合并 287f47ff）：操作单行的 `leverage` 现在是**执行层真实杠杆**，
+         策略设计杠杆在 `leverage_strategy`；`margin_usdt` 的折算口径在 `margin_basis`。
+         这里只把口径写进 title（鼠标悬停可见），**不动任何数据、不改列内容**。 */
+      const levTitle = (r) => {
+        const exec = (r && r.leverage !== null && r.leverage !== undefined) ? String(r.leverage) : ''
+        const strat = (r && r.leverage_strategy !== null && r.leverage_strategy !== undefined) ? String(r.leverage_strategy) : ''
+        if (exec === '') return '杠杆：本行未记录'
+        return (strat !== '' && strat !== exec)
+          ? ('执行杠杆 ' + exec + 'x（策略设计 ' + strat + 'x；本列按执行层显示）')
+          : ('杠杆 ' + exec + 'x')
+      }
+      const marginTitle = (r) => {
+        const b = (r && typeof r.margin_basis === 'string') ? r.margin_basis : ''
+        if (b === 'exec_leverage') return '保证金 = 名义 ÷ 执行杠杆（真实保证金占用口径）'
+        if (b === 'unknown') return '保证金：读不到执行杠杆 ⇒ 未折算（不凭空给数）'
+        return '保证金 USDT'
+      }
       const stopTxt = (r) => (r.stop_px === null || r.stop_px === undefined)
         ? '—'
         : (pxTxt(r.stop_px) + (r.stop_pct === null || r.stop_pct === undefined ? '' : '（' + String(r.stop_pct) + '%）'))
@@ -4431,14 +4448,14 @@ function LiveMonitorSection({ t }) {
               title: sideTitle + '：' + String(r.order_side ?? '—'),
             }, String(r.intent_zh ?? r.intent ?? '—') + (withSide ? '（' + String(r.order_side ?? '—') + '）' : '')),
             h('td', { key: 'e' }, r.exposure_pct === undefined ? '—' : String(r.exposure_pct) + '%'),
-            h('td', { key: 'l' }, levTxt(r.leverage)),
+            h('td', { key: 'l', title: levTitle(r) }, levTxt(r.leverage)),
             h('td', { key: 'p' }, pxTxt(r.ref_px)),
             withAnchor
               ? h('td', { key: 'an', 'data-monitor-anchor': String(r.symbol ?? '') }, anchorCell(r.anchor, r.exit_state, r.side))
               : null,
             h('td', { key: 'n' }, numTxt(r.notional_usdt === null || r.notional_usdt === undefined ? null : Number(r.notional_usdt) * sc, 2)),
             h('td', { key: 'q' }, numTxt(r.qty === null || r.qty === undefined ? null : Number(r.qty) * sc, 6)),
-            h('td', { key: 'm' }, numTxt(r.margin_usdt === null || r.margin_usdt === undefined ? null : Number(r.margin_usdt) * sc, 2)),
+            h('td', { key: 'm', title: marginTitle(r) }, numTxt(r.margin_usdt === null || r.margin_usdt === undefined ? null : Number(r.margin_usdt) * sc, 2)),
             h('td', { key: 'st' }, stopTxt(r)),
             h('td', { key: 'nt', className: 'adc-note' }, String(r.note ?? '')),
           ]))),
@@ -4447,13 +4464,13 @@ function LiveMonitorSection({ t }) {
 
       const renderOrders = (rec, key) => {
         const o = ordersOf(rec)
-        const head = h('div', { className: 'adc-livecathead', key: 'h' }, [
-          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '怎么买 / 怎么卖'),
-          h('span', { className: 'adc-note', key: 'n' }, o === null ? '该轮无操作单' : String(o.summary ?? '')),
-        ])
+        const headNote = o === null ? '该轮无操作单' : String(o.summary ?? '')
         if (o === null) {
           return h('div', { className: 'adc-livecat', key, 'data-monitor-orders': 'missing' }, [
-            head,
+            h('div', { className: 'adc-livecathead', key: 'h' }, [
+              h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '怎么买 / 怎么卖'),
+              h('span', { className: 'adc-note', key: 'n' }, headNote),
+            ]),
             h('div', { className: 'adc-banner info', key: 'b' },
               '该轮记录是**旧格式**（没有 orders 字段）⇒ 只有目标权重，不编操作单；下一轮起自动带上。'),
           ])
@@ -4462,6 +4479,25 @@ function LiveMonitorSection({ t }) {
         const positions = o.positions ?? []
         const buys = o.buy ?? []
         const sells = o.sell ?? []
+        /* 🔴 2026-12-06（Magic 口径变更）：每行有 `executable`（这批单会不会真发给交易所）与 `exec_basis`
+           （为什么不会）。这里**只做展示层汇总**成一个徽章；旧记录没有这两个键 ⇒ 徽章不出现，页面与以前一模一样。
+           数据一个字段都不改（`summary` 里那整句仍原样显示）。 */
+        const allOrders = buys.concat(sells)
+        const execFlag = allOrders.length === 0 ? null
+          : allOrders.some((r) => r !== null && r !== undefined && r.executable === true)
+        const execBasis = (allOrders.find((r) => r !== null && r !== undefined
+          && typeof r.exec_basis === 'string' && r.exec_basis !== '') || {}).exec_basis || ''
+        const execBadge = execFlag === null ? null : h('span', {
+          className: 'adc-note', key: 'xb',
+          'data-monitor-exec-badge': execFlag ? 'exec' : 'signal',
+          title: execBasis || (execFlag ? '这些单会发给交易所' : '这些只是建议，不会发给交易所'),
+          style: { color: execFlag ? '' : '#d97706', fontWeight: '600' },
+        }, execFlag ? '可执行' : ('仅信号' + (execBasis === '' ? '' : '（不产生订单）')))
+        const head = h('div', { className: 'adc-livecathead', key: 'h' }, [
+          h('span', { className: 'adc-title', key: 't', style: { fontSize: '13px' } }, '怎么买 / 怎么卖'),
+          execBadge,
+          h('span', { className: 'adc-note', key: 'n' }, headNote),
+        ])
         const skips = o.skip ?? []
         const exit = o.exit ?? null
         const anchor = o.anchor ?? null
