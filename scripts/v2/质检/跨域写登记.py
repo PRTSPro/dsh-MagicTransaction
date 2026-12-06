@@ -153,6 +153,10 @@ DOMAIN_OF_MODULE = {
     "_futsrc": "fut", "期货日更": "fut", "期货质检": "fut", "期货规则": "fut",
     "公告日更": "ann", "公告质检": "ann", "公告规则": "ann", "公告事件派生": "ann",
     "公告PDF归档": "ann", "中证调样公告落地": "ann", "补落调样公告": "ann", "快讯日更": "ann",
+    # TradFi 域：只登记质检（只读两库）；落地脚本 `TradFi日更.py` 复用 `_cryptosrc` 的 HTTP 骨架，
+    # 一旦在这里登记「tradfi」就会被 D1 判跨域 import（tradfi→crypto）。阶段 B 把取数骨架抽到
+    # 共享层后再登记，当前保持未归属（D1/D2 跳过；写入目标只有本域 tradfi，无跨域写）。
+    "TradFi质检": "tradfi",
     "研报日更": "rep", "研报汇总": "rep", "研报质检": "rep", "研报规则": "rep",
     "财务数据落地": "fin", "财务免费源日更": "fin", "财务指标工厂": "fin",
     "财务时点事件落地": "fin", "财务质检": "fin", "财务公告流": "fin",
@@ -165,7 +169,7 @@ DOMAIN_OF_MODULE = {
 
 #: lake 键 → 归属域（biz/ind 属 A 股业务层；pools 单列）
 LAKE_DOMAIN = {"crypto": "crypto", "fut": "fut", "ann": "ann", "rep": "rep",
-               "fin": "fin", "idx": "idx", "pools": "pools",
+               "fin": "fin", "idx": "idx", "pools": "pools", "tradfi": "tradfi",
                "biz": "astock", "ind": "astock", "bt": "astock"}
 
 # ──────────────────────────────────────────────────────────── D2 登记表（存量，只减不增）

@@ -52,7 +52,9 @@ MD = ROOT / "scripts" / "md_tools" / "target" / "release" / "md_tools.exe"
 EXPECT_VERSION = "1.0"
 # 允许加，不许减（2026-10-05 加 `ann`：公告域成为第 7 个在役库，消费方按这些列编程）
 #                （2026-10-12 加 `rep`；2026-10-13 加 `fut`：期货域第 9 个在役库）
-FROZEN_LAKE_KEYS = {"biz", "fin", "idx", "pools", "ind", "crypto", "bt", "ann", "rep", "fut"}
+#                （2026-12-05 加 `tradfi`：TradFi 永续第 10 个在役库，独立域；只加不减）
+FROZEN_LAKE_KEYS = {"biz", "fin", "idx", "pools", "ind", "crypto", "bt", "ann", "rep", "fut",
+                    "tradfi"}
 FROZEN_COLS = {
     ("biz", "minute_1_adj"): ["ts_code", "trade_time", "open", "high", "low", "close", "vol", "amount"],
     ("biz", "day_adj"): ["ts_code", "trade_date", "open", "high", "low", "close", "vol", "amount"],

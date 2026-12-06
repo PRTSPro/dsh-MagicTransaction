@@ -470,6 +470,40 @@ RULES: list[dict] = [
         "note": "全量快照（非日频）⇒ 逐日对照无意义；新鲜度由 加密质检 C19 判",
         "spec": "合约元数据快照的源响应体（exchange_info，一次全市场）",
     },
+    # ── TradFi 永续（2026-12-05 新增，DEF-20261205-01 阶段 A）：独立域，**不塞 crypto** ──
+    #
+    # ⚠️ 历史区间（最早 2025-12-11 ~ 2026-12-04）由**一次全历史回补**的响应覆盖：
+    #    字节归档在**各标的 onboard 日的目录**里，是"一次回补"而不是"每天一份" ⇒
+    #    `lake_since` 从阶段 A 上线日起算，**存量历史不按日要求**（不许把一次回补
+    #    硬拗成逐日文件）。上线日之后日更按「最近窗口」归档（请求起点日），
+    #    `cover_back_days` 认邻日 —— 两条路的字节都在原始层，判据按"覆盖"认领。
+    {
+        "name": "tradfi.kline",
+        "domain": "tradfi",
+        "key": "tradfi",
+        "table": "tradfi_kline_1d",
+        "date_col": "date",
+        "lake_since": "2026-12-05",
+        "id_col": "symbol",
+        "ident_lag": "{symbol}.klines.1d",
+        "cover_semantics": True,
+        "cover_probe": "binance_json",
+        "cover_back_days": 60,
+        "spec": "每个有日线的 (UTC 日 × 标的) 都要有一份覆盖它的 kline 响应字节"
+                "（上线日前历史由 2026-12-05 全历史回补一次性覆盖，不逐日要求）",
+    },
+    {
+        "name": "tradfi.symbol_meta",
+        "domain": "tradfi",
+        "key": "",
+        "table": "tradfi_symbol_meta",
+        "date_col": "",
+        "lake_since": "2026-12-05",
+        "ident_lag": "exchangeInfo",
+        "period_keyed": True,
+        "note": "全量快照（非日频）⇒ 逐日对照无意义；新鲜度由 TradFi质检 T1 判（要求当日快照）",
+        "spec": "TradFi 元数据快照的源响应体（exchangeInfo，一次全市场）",
+    },
     # ── 公告：按 ann_date（源分组日）────────────────────────────────────────
     {
         "name": "ann.master",
@@ -682,6 +716,9 @@ INIT_HINT: dict[str, str] = {
     # ⇒ 接入前的窗口字节**物理不可再生**（与 index 同口径）。
     "etf": "2026-10-19",
     "index": "2026-10-19",
+    # TradFi（2026-12-05 接入）：阶段 A 上线日；此前历史以"一次全历史回补"覆盖，
+    # 不按日要求原始层（本域没有"逐日重取"的历史窗口）。
+    "tradfi": "2026-12-05",
 }
 
 #: 补拉任务的每域预算（秒）与回看天数（避免凌晨跑不完）

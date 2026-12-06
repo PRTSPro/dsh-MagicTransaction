@@ -102,8 +102,8 @@ LEGACY_FACT_DIR: Path = ROOT / "parquet_v2"
 ARCHIVE_ROOT: Path = Path(os.environ.get("ADATA_ARCHIVE_ROOT") or r"G:\A-data_archive")
 LEGACY_FACT_DIR_BAK: Path = ROOT / "_old_parquet_v2_20261017"
 
-#: 业务层九个在役 lake 仍在仓根下（**2026-10-17 迁移不动**；catalog.db 里硬绑绝对路径）
-LAKE_KEYS = ("biz", "fin", "idx", "pools", "ind", "crypto", "ann", "rep", "fut")
+#: 业务层十个在役 lake 仍在仓根下（**2026-10-17 迁移不动**；catalog.db 里硬绑绝对路径）
+LAKE_KEYS = ("biz", "fin", "idx", "pools", "ind", "crypto", "ann", "rep", "fut", "tradfi")
 
 
 def lake_dir(key: str) -> Path:
@@ -291,7 +291,7 @@ def check() -> dict:
         and not r["raw_is_junction"]
         and not r["fact_is_junction"]
         and not r["legacy_junction_dirs"]
-        and len(r["ducklake_present"]) >= 9
+        and len(r["ducklake_present"]) >= 10
     )
     return r
 
@@ -315,7 +315,7 @@ def _main() -> int:
         print(f"  仓根     {r['root']}")
         print(f"  原始层   {r['raw_root']}  存在={'✓' if r['raw_exists'] else '✗'}  junction={'是(✗)' if r['raw_is_junction'] else '否(✓)'}")
         print(f"  事实层   {r['fact_root']}  存在={'✓' if r['fact_exists'] else '✗'}  junction={'是(✗)' if r['fact_is_junction'] else '否(✓)'}")
-        print(f"  业务层   {len(r['ducklake_present'])}/9 个 lake 在仓根下")
+        print(f"  业务层   {len(r['ducklake_present'])}/10 个 lake 在仓根下")
         if r["legacy_junction_dirs"]:
             print(f"  ✗ E 侧遗留 junction {len(r['legacy_junction_dirs'])} 个（终态不得有）：{r['legacy_junction_dirs'][:5]}")
         print(f"  结论 {'OK' if r['ok'] else 'FAIL'}")

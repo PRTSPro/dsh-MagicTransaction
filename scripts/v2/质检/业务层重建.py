@@ -925,6 +925,12 @@ DOMAIN_VERDICTS: dict[str, tuple[str, str]] = {
             "2026-11-11 解：事实层 `fact/fut/{kline,main,oi_daily}` 由 `期货日更.py` 落（DEF-62），"
             " 重建按 `trading_day`（夜盘归属已在写时算好）逐值对拍三表；快照两表 + 账本 = 显式豁免。"
             " ⚠️ 事实层当前 **0 天** ⇒ 现在跑出 SKIP（不是通过）。"),
+    "tradfi": ("明确不做（未实现）",
+               "阶段 A（DEF-20261205-01）只落事实层 `fact/tradfi/{symbol_meta,kline_1d}` 与业务层两张表，"
+               "**尚未写 `rebuild_tradfi` 载体**：事实层两份 parquet 就在 D 盘、物理上可逐值重建，"
+               "但本域还没接判据。下一步 = 阶段 B 加 `rebuild_tradfi`（读 fact → 临时 lake → 按 "
+               "symbol/date 对拍；账本 `tradfi_import_log` 显式豁免）。"
+               "⚠️ 这张表是声明不是证据：`--domain tradfi` 现在会走「未实现」分支，不是通过。"),
     "rep": ("明确不做（未实现）",
             "业务层 8 张表里 5 张是派生（`研报汇总.py`）、主表来自东财 reportapi；"
             "缺「从 PDF/正文重建」的载体。下一步 = 先只重建派生表（成本低、可逐值对拍）。"),
