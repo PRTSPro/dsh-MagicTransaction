@@ -21,6 +21,7 @@ import importlib.util
 import os
 import sys
 from collections import namedtuple
+from datetime import date
 from pathlib import Path
 
 # 子进程编码自洽（2026-10-12）：本套件用 encoding="utf-8" 解码子进程输出，故**必须**让子进程也按
@@ -4002,13 +4003,16 @@ def case_CRYPTOSTATS01_derive_plan_contract() -> list:
                  ok1, f"rc={rc} days={d.get('days_total')}/{d.get('days_with_src')}"
                       f"/{d.get('days_missing_src')} rows={d.get('rows')} err={err}"))
 
-    # ② 缺源月：2026-12（事实层还没这天）⇒ 31 天全进 days_missing_src、三表 0 行（不造数）
-    rc, env, err = _plan("2026-12")
+    # ② 缺源月：**动态取「明年 1 月」**（永远在未来、固定 31 天）⇒ 31 天全进 days_missing_src、三表 0 行（不造数）
+    #    ⚠️ 不许写死年份：原写死 `2026-12`，到 2026-12 有了源数据后本用例每天假红
+    #    （2026-12-07 实测 264/265，days_with_src=3/missing=28）—— 那是**用例腐烂**，不是落地脚本回归。
+    future_month = f"{date.today().year + 1}-01"
+    rc, env, err = _plan(future_month)
     d = env.get("data") or {}
     ok2 = (rc == 0 and env.get("ok") is True and d.get("days_total") == 31
            and d.get("days_with_src") == 0 and d.get("days_missing_src") == 31
            and all(int(v or 0) == 0 for v in (d.get("rows") or {}).values()))
-    rows.append(("CRYPTOSTATS-01b 缺源月 plan：31 天全进跳过桶、三表 0 行（不造数据）",
+    rows.append((f"CRYPTOSTATS-01b 缺源月 plan（{future_month}）：31 天全进跳过桶、三表 0 行（不造数据）",
                  ok2, f"rc={rc} days_with_src={d.get('days_with_src')} "
                       f"missing={d.get('days_missing_src')} rows={d.get('rows')}"))
 
@@ -4021,11 +4025,31 @@ def case_CRYPTOSTATS01_derive_plan_contract() -> list:
     return rows
 
 
+# ---------------------------------------------------------------- TRADFI-01
+def case_TRADFI01_daily_selftest() -> list:
+    """TRADFI-01：TradFi 永续日更（阶段 A：元数据+日线）的纯函数自检进回归网。
+
+    🔴 2026-12-07 补：新域 `ducklake_tradfi` 的落地脚本 `TradFi日更.py` 于 2026-12-05 新增，
+    没补用例也没登记 ⇒ TE-01 覆盖守门当场判「名单外」⇒ 每天 264/265。
+    本用例离线跑 `--self-test`（不联网、不写盘），断言 rc=0 + 「判读：PASS」，
+    覆盖 session_marker 四形态 / onboardDate 日零点 / 只收 TRADIFI_PERPETUAL / weekend 行不丢。
+    """
+    import subprocess
+    mod = LANDING / "TradFi日更.py"
+    r = subprocess.run([sys.executable, str(mod), "--self-test"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    last = txt.splitlines()[-1] if txt else ""
+    return [("TRADFI-01 TradFi日更 --self-test 全过（session_marker/日零点/元数据解析/weekend 行）",
+             r.returncode == 0 and "判读：PASS" in txt, last[:140])]
+
+
 CASES = {
     "CRYPTORE-01 加密 v2 重建器（11 表 DDL 契约 / 质量标记 4 列 / 参数守卫）":
         case_CRYPTORE01_rebuild_ddl_and_guards,
     "CRYPTOSTATS-01 加密统计族派生（plan 契约 / no_source 跳过桶 / 口径自检入口）":
         case_CRYPTOSTATS01_derive_plan_contract,
+    "TRADFI-01 TradFi 永续日更（阶段 A 元数据+日线；--self-test 纯函数）": case_TRADFI01_daily_selftest,
     "CRYPTO-07 加密杠杆与下单规则（杠杆档位/下单过滤器生成器，自检）": case_CRYPTO07_leverage_rules_selftest,
     # 🔴 2026-11-11（DEF-20261110-30）：这个用例 **2026-10-30 就写好了、却漏登记** ⇒
     #    从写下那天起一次都没跑过（"甲绿"：定义在、用例永不执行）。
