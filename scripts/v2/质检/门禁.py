@@ -2542,7 +2542,13 @@ DOMAIN_INPUTS: dict = {
     #    它由 `CLI注册表.py` 登记为 data 域命令，故必须进「CLI 契约」输入面（改它要跑 CLI 契约域）。
     #    `CLI 注册表` 域判"注册表 ↔ 文件双向一致" ⇒ 新增脚本 + 注册行同样要能触发它。
     "CLI 契约": ["scripts/v2/adata.py", "scripts/v2/CLI注册表.py",
-               "scripts/v2/沟通台账.py", ".agents/docs/CLI接口规范.md",
+               "scripts/v2/沟通台账.py",
+               # 🔴 2026-12-06（DEF-20261203-04 ① 收尾）：`实盘数据面.py` 是 app 域 CLI（`--json` 走
+               #    `_cli.emit_envelope`），但此前**不在任何输入面** ⇒ 白天只跑 `--affect` 时，改它
+               #    （哪怕把别名 `as _emit_env` 加回去）根本触发不到本域，F12 判据等于不设防。
+               #    实测（修前）：`--affect scripts/v2/实盘数据面.py` 只命中「跨盘一致性 / 分层体检」。
+               #    ⚠️ 只加这一个文件（方案 a）；把 189 个 CLI 入口全加进来会让每次改动 +137s。
+               "scripts/v2/实盘数据面.py", ".agents/docs/CLI接口规范.md",
                # 🔴 2026-11-03：`CLI清单.md` 是 `CLI体检.py --write-doc` 的**产物**，也是 F1~F15/W-Rule
                #    的对外解释面（`--check-doc` 逐字节比对它）⇒ 它变了必须重跑本域，否则"清单改了没人验"。
                ".agents/docs/CLI清单.md"],
