@@ -115,6 +115,12 @@ LAKES: dict[str, Lake] = {
     #    （节假日一致），但**日盘/夜盘边界不能套 A 股的 09:30~15:00 语义**。
     "fut": Lake("fut", LAKE_ROOT / "ducklake_fut" / "catalog.db", LAKE_ROOT / "ducklake_fut" / "data",
                 "fut", None),
+    # tradfi：币安 TradFi 永续（美股/港股/商品/外汇；2026-12-05 新增，第 10 个在役库）。
+    # 独立成域，**不塞 crypto**（否则 C16/C4b/C20 按 symbol 集合算的参考基数会被污染）。
+    # 阶段 A 只有两张数据表 + 一张账本：symbol_meta / kline_1d / import_log；
+    # 与 crypto 同口径用 UTC naive 日，但底层资产是股票/商品，**不接回测引擎**。
+    "tradfi": Lake("tradfi", LAKE_ROOT / "ducklake_tradfi" / "catalog.db",
+                   LAKE_ROOT / "ducklake_tradfi" / "data", "tradfi", None),
     # bt：注册项暂留、目录 2026-09-29 已删（挂载即失败）；保留供退役检测与错误文案引用
     "bt": Lake("bt", LAKE_ROOT / "ducklake_bt" / "catalog.db", LAKE_ROOT / "ducklake_bt" / "data",
                "bt", ROOT / "backtest_kline.duckdb"),

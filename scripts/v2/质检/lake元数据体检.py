@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-r"""lake 元数据体检：9 个在役 lake 的 **catalog 元数据**必须与"在役形态"一致（2026-10-22 新增）。
+r"""lake 元数据体检：10 个在役 lake 的 **catalog 元数据**必须与"在役形态"一致（2026-10-22 新增）。
 
 ## 为什么需要（这一族在已知陷阱里只剩"文档"，没有判据）
 
 `journal_mode` 全仓只有 `lakedb.py::ensure_catalog_wal`（建库那一刻跑一次）与
-`业务层重建.py:157` 在检查 ⇒ **"9 个 lake 全是 WAL"这件事从来没被跨库断言过**。
+`业务层重建.py:157` 在检查 ⇒ **"10 个 lake 全是 WAL"这件事从来没被跨库断言过**。
 同理 `catalog.db` 里记的 `data_path` 是**绝对路径**，迁盘（2026-10-09 迁 E、**2026-10-17 迁 D**）
 不会自动改写 —— 已知陷阱「视图/文件里的绝对路径不会随迁移自动改写」就是同一族，
 而那一族的判据（`lake视图路径.py`）只看**视图 SQL**，**不看 catalog 自己的 data_path**。
@@ -51,7 +51,7 @@ for _s in (sys.stdout, sys.stderr):
 COMMAND = "lake元数据体检"
 ROOT = Path(r"E:\A-data")
 #: 在役 lake（与 `lakedb.LAKES` 同源；`bt` 已退役，单列进 SKIP 名单）
-LAKES = ["biz", "fin", "idx", "pools", "ind", "crypto", "ann", "rep", "fut"]
+LAKES = ["biz", "fin", "idx", "pools", "ind", "crypto", "ann", "rep", "fut", "tradfi"]
 RETIRED = ["bt"]
 
 

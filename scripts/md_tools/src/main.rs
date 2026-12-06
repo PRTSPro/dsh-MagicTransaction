@@ -749,6 +749,14 @@ pub(crate) const LAKES: &[LakeSpec] = &[
         alias: "fut",
         legacy: None,
     },
+    // tradfi：币安 TradFi 永续（2026-12-05 新增，第 10 个在役库；独立成域，**不塞 crypto**）。
+    // 时间口径 = **UTC naive**（与 crypto 同口径）；阶段 A 只有元数据 + 日线，不接回测引擎。
+    LakeSpec {
+        key: "tradfi",
+        dir: "ducklake_tradfi",
+        alias: "tradfi",
+        legacy: None,
+    },
 ];
 
 pub(crate) fn lake_spec(key: &str) -> Result<&'static LakeSpec, Box<dyn std::error::Error>> {
@@ -1598,6 +1606,7 @@ mod tests {
             ("ann", "ducklake_ann"),
             ("rep", "ducklake_rep"),
             ("fut", "ducklake_fut"),
+            ("tradfi", "ducklake_tradfi"),
         ];
         assert_eq!(
             super::LAKES.len(),

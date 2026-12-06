@@ -161,6 +161,7 @@ const EXCLUDE_PREFIXES: &[&str] = &[
     "ducklake_ann",       // 公告（从 raw/ann + ann_md 重建）
     "ducklake_rep",       // 研报（从 raw/rep + rep_md 重建）
     "ducklake_fut",       // 期货（从 raw/fut 重建）
+    "ducklake_tradfi",    // TradFi 永续（2026-12-05 新增；从 raw/tradfi + fact/tradfi 重建）
     "ducklake_bt",        // 已退役（目录不存在；条目保留防再被建出）
     // 🔴 2026-10-17 迁移过渡期的旧数据副本（三层架构迁移：E→D 复制完成后 E 侧改名保留，
     //    验收后才删）。**必须排除**：它是 52 GB 的**重复数据**，进快照等于把备份量翻倍。
@@ -3503,6 +3504,8 @@ const LAKE_DIRS: &[(&str, &str)] = &[
     ("ann", "ducklake_ann"),
     ("rep", "ducklake_rep"),
     ("fut", "ducklake_fut"),
+    // tradfi：2026-12-05 新增（币安 TradFi 永续，阶段 A）。业务层 ⇒ 必须进 EXCLUDE_PREFIXES。
+    ("tradfi", "ducklake_tradfi"),
     ("bt", "ducklake_bt"),
 ];
 
