@@ -16,6 +16,7 @@ r"""test_admission.py —— **部署准入门**（三条合格线）的变红�
 | T6 OLS 可证伪 | 造 `rs = a + b*rb`，回归**还原** a/b（≤1e-9），年化对得上 | 把斜率/截距写反 ⇒ 红 |
 | T7 选最新 run | 两个 batch ⇒ 取时间戳更大的那个 | 改成取字典序最小 ⇒ 红 |
 | T8 坏 CSV 不崩 | 乱码行 ⇒ unknown + reasons，不抛 | 让它抛 ⇒ 红 |
+| T10 成本口径只认 taker | `exit_fill=maker/maker_no_slip` ⇒ fail；字段缺席 ⇒ fail（fail-closed）；非加密 ⇒ 不适用；把 `maker` 临时写进 `ALLOWED_EXIT_FILL` ⇒ 同一 run 变 pass（证明是这条判据在挡） | 删掉 `cost_caliber` 调用 / 把缺席当通过 ⇒ 红 |
 """
 from __future__ import annotations
 
@@ -245,9 +246,78 @@ def test_bar_level_benchmark() -> None:
                f"{r2['verdict']} {r2.get('reasons')}")
 
 
+def _add_run_json(d: Path, *, exit_fill: object, bars: str = "bars.crypto.4h.parquet",
+                  with_crypto_costs: bool = True) -> None:
+    """给 `_mk_run` 造的 run 补 `run.json`（成本口径的权威来源）。`exit_fill=None` = 字段缺席。"""
+    rj: dict = {"bars": bars, "start": "20250801", "end": "20261130",
+                "strategy_sha256": "0" * 64}
+    if with_crypto_costs:
+        crypto = {"taker_rate": 0.0005, "maker_rate": 0.0002, "slippage": 0.0005}
+        if exit_fill is not None:
+            crypto["exit_fill"] = exit_fill
+        rj["costs"] = {"crypto": crypto}
+    (d / "run.json").write_text(json.dumps(rj), encoding="utf-8")
+
+
+def test_cost_caliber() -> None:
+    print("=== T10 成本口径：只有 taker 能当部署证据（maker 系列与字段缺席一律拒）===")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        d = _mk_run(root, "c_taker", "20260101_000000_a", sharpe=1.66, mdd=0.15)
+        _add_run_json(d, exit_fill="taker")
+        r = adm.evaluate("c_taker", root=root)
+        _check("T10a exit_fill=taker + 三条全过 ⇒ pass",
+               r["verdict"] == "pass" and r["checks"].get("exit_fill") is True,
+               f"{r['verdict']} {r.get('checks')}")
+        _check("T10a2 成本口径读数可读",
+               (r.get("cost_caliber") or {}).get("value") == "taker",
+               str(r.get("cost_caliber")))
+
+        for val in ("maker", "maker_no_slip"):
+            name = f"c_{val}"
+            d = _mk_run(root, name, "20260101_000000_a", sharpe=1.66, mdd=0.15)
+            _add_run_json(d, exit_fill=val)
+            rr = adm.evaluate(name, root=root)
+            _check(f"T10b {val} ⇒ fail（三条线本来全过也被挡）",
+                   rr["verdict"] == "fail" and rr["checks"].get("exit_fill") is False,
+                   f"{rr['verdict']} {rr.get('checks')}")
+            _check(f"T10b2 reasons 点名 {val}",
+                   any(val in x for x in rr["reasons"]), str(rr["reasons"]))
+
+        d = _mk_run(root, "c_absent", "20260101_000000_a", sharpe=1.66, mdd=0.15)
+        _add_run_json(d, exit_fill=None)
+        r3 = adm.evaluate("c_absent", root=root)
+        _check("T10c 字段缺席 ⇒ fail-closed（不把没记录当没问题）",
+               r3["verdict"] == "fail" and r3["checks"].get("exit_fill") is False, r3["verdict"])
+        _check("T10c2 reasons 说清是未记录", any("未记录" in x for x in r3["reasons"]),
+               str(r3["reasons"]))
+
+        d = _mk_run(root, "c_noncrypto", "20260101_000000_a", sharpe=1.66, mdd=0.15)
+        _add_run_json(d, exit_fill=None, bars="bars.day.1d.parquet",
+                      with_crypto_costs=False)
+        r4 = adm.evaluate("c_noncrypto", root=root)
+        _check("T10d 非加密 run ⇒ 不适用（不进 checks、照常判 pass）",
+               r4["verdict"] == "pass" and "exit_fill" not in r4["checks"],
+               f"{r4['verdict']} {r4.get('checks')}")
+
+        # 变红机制：把允许集合临时放宽 ⇒ 同一个 maker run 会变绿（证明挡住它的就是这条判据）
+        old = adm.ALLOWED_EXIT_FILL
+        try:
+            adm.ALLOWED_EXIT_FILL = ("taker", "maker")
+            r5 = adm.evaluate("c_maker", root=root)
+            _check("T10e 把 maker 写进允许集合 ⇒ 同一 run 变 pass（判据在起作用）",
+                   r5["verdict"] == "pass", r5["verdict"])
+        finally:
+            adm.ALLOWED_EXIT_FILL = old
+        r6 = adm.evaluate("c_maker", root=root)
+        _check("T10f 恢复允许集合 ⇒ 重新 fail", r6["verdict"] == "fail", r6["verdict"])
+
+
 def main() -> int:
     print(f"=== admission 回归 · python {sys.version.split()[0]} ===\n")
-    for fn in (test_thresholds, test_unknown_and_ols, test_bar_level_benchmark):
+    for fn in (test_thresholds, test_unknown_and_ols, test_bar_level_benchmark,
+               test_cost_caliber):
         fn()
         print()
     print(f"=== {PASS} PASS / {FAIL} FAIL ===")
