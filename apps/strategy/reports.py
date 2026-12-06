@@ -28,7 +28,10 @@
                             `工作区\\缺陷单清理_20261026\\bench-fix\\判据_基准口径.py`）。
     performance.png         绩效曲线图（策略 vs 基准，区间首日归一；matplotlib 缺失则跳过）
     decisions_final.parquet 决策序列（复核核心；含 qty/frac/note）
-    state/                  试跑/终跑状态三件套（manage 审计：trades/positions/equity）
+    state/                  **终态 manage 状态（真实本金）**：trades/positions/equity
+                            + equity_bar（bar 级权益；P3，DEF-20261204-05）
+                            + README/state_check（equity↔csv 最大相对差、positions 空年）
+                            —— 旧版才回退 out_dir/manage_state 幻想试跑态（README 会标注）
 
 批量/调试产物: `<策略名>\\_debug\\<批次>\\`（下划线机制目录，检索不展示，可整体删）
 策略级结论正本: `<策略名>\\NOTES.md`
@@ -40,6 +43,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -975,6 +979,124 @@ def _costs_meta(result: dict) -> dict:
     }
 
 
+def _manage_state_dir(result: dict) -> str | None:
+    """终态 manage 状态目录（真实本金口径）—— 不是 `out_dir/manage_state` 的幻想试跑态。"""
+    mg = result.get("manage") or {}
+    sd = mg.get("state_dir")
+    if sd and os.path.isdir(str(sd)) and os.path.exists(os.path.join(str(sd), "equity.parquet")):
+        return str(sd)
+    return None
+
+
+def _state_looks_real(state_dir: str, capital: float | None) -> bool:
+    """用首日权益与 run 声明 capital 的比值判断是不是真实本金态（防把 1e9 试跑当真实）。"""
+    try:
+        import pandas as pd  # noqa: PLC0415
+        eq = pd.read_parquet(os.path.join(state_dir, "equity.parquet"))
+        if eq.empty:
+            return False
+        eq0 = float(eq["equity"].iloc[0])
+    except Exception:  # noqa: BLE001
+        return False
+    if capital is not None and float(capital) > 0:
+        return abs(eq0 / float(capital) - 1.0) <= 0.5
+    return True
+
+
+def _select_state(result: dict, out_dir: str, capital: float | None) -> tuple[str | None, str | None]:
+    """优先终态真实 state；旧行为（`out_dir/manage_state` 幻想试跑）只作回退。"""
+    mg = _manage_state_dir(result)
+    if mg and _state_looks_real(mg, capital):
+        return mg, "manage.state_dir"
+    trial = os.path.join(str(out_dir), "manage_state")
+    if os.path.isdir(trial):
+        return trial, "out_dir/manage_state(trial)"
+    return None, None
+
+
+def _bar_perf_from_state(state_dir: str | None, annual_days: float) -> dict | None:
+    """从 `equity_bar.parquet` 复算 bar 频夏普；口径与 `sim_core::perf` 一致。
+
+    只认正分母（`w[0] > 0`）、mean/std 用总体标准差、`√annual_days_bar` 年化。
+    `annual_days_bar = annual_days × (bar 数 / 日数)`（4h = 365×6 = 2190）。
+    """
+    if not state_dir:
+        return None
+    p = os.path.join(state_dir, "equity_bar.parquet")
+    if not os.path.exists(p):
+        return None
+    try:
+        import pandas as pd  # noqa: PLC0415
+        df = pd.read_parquet(p)
+        if "time" not in df.columns or "equity" not in df.columns:
+            return None
+        df = df[["time", "equity"]].copy()
+        df["time"] = df["time"].astype(str)
+        df = df.drop_duplicates("time", keep="last").sort_values("time")
+        vals = [float(x) for x in df["equity"].tolist()]
+        rets = [vals[i] / vals[i - 1] - 1.0
+                for i in range(1, len(vals)) if vals[i - 1] > 0.0]
+        if len(rets) < 2:
+            return None
+        mean = sum(rets) / len(rets)
+        var = sum((r - mean) ** 2 for r in rets) / len(rets)
+        std = math.sqrt(var)
+        dates = pd.to_datetime(df["time"], errors="coerce").dt.normalize()
+        if dates.notna().any():
+            n_days = int(dates.nunique())
+        else:
+            n_days = len({t[:10] for t in df["time"]})
+        if n_days <= 0:
+            return None
+        annual_days_bar = float(annual_days) * len(vals) / n_days
+        sharpe_bar = (mean / std * math.sqrt(annual_days_bar)) if std > 0 else 0.0
+        return {
+            "sharpe_bar": round(sharpe_bar, 6),
+            "annual_days_bar": round(annual_days_bar, 6),
+            "obs_bar": len(rets),
+            "bars_bar": len(vals),
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _state_audit(state_dir: str, eq: list, run_start: str, run_end: str,
+                 source: str) -> dict:
+    """写后自检（P1 权益同源 <0.01% + P2 持仓无空年），结果进 run.json/metrics。"""
+    out: dict = {"source": source, "ok": False, "warnings": []}
+    try:
+        import pandas as pd  # noqa: PLC0415
+        eqs = pd.read_parquet(os.path.join(state_dir, "equity.parquet"))
+        pos = pd.read_parquet(os.path.join(state_dir, "positions.parquet"))
+        state_eq = {str(d)[:10]: float(v) for d, v in zip(eqs["date"], eqs["equity"])}
+        diffs = []
+        for d, v in eq:
+            d10 = str(d)[:10]
+            if d10 in state_eq and state_eq[d10] != 0:
+                diffs.append(abs(float(v) - state_eq[d10]) / abs(state_eq[d10]))
+        out["equity_vs_csv_max_rel_diff"] = max(diffs) if diffs else None
+        out["equity_points_compared"] = len(diffs)
+        years = sorted({int(y) for y in pd.to_datetime(
+            pos["date"], errors="coerce").dt.year.dropna().tolist()})
+        y0, y1 = int(str(run_start)[:4]), int(str(run_end)[:4])
+        out["positions_years"] = years
+        out["positions_rows"] = int(len(pos))
+        out["empty_position_years"] = [y for y in range(y0, y1 + 1) if y not in years]
+        out["equity_bar"] = os.path.exists(os.path.join(state_dir, "equity_bar.parquet"))
+        if out["equity_vs_csv_max_rel_diff"] is None:
+            out["warnings"].append("权益同源自检没找到可比日期")
+        elif out["equity_vs_csv_max_rel_diff"] > 1e-4:
+            out["warnings"].append(
+                f"equity.parquet 与 equity_curve.csv 最大相对差 {out['equity_vs_csv_max_rel_diff']:.3e} > 1e-4")
+        if out["empty_position_years"]:
+            out["warnings"].append(f"positions 空年 {out['empty_position_years']}")
+        out["ok"] = not out["warnings"]
+    except Exception as e:  # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {e}"
+        out["warnings"].append(f"state 自检失败：{out['error']}")
+    return out
+
+
 def write_run_artifacts(
     result: dict, *, strategy_path: str, strategy_name: str, out_dir: str,
     report_root: str | None = None, bars_path: str | None = None,
@@ -1025,7 +1147,7 @@ def write_run_artifacts(
     slim = {k: v for k, v in (result or {}).items()
             if k not in ("trades_all", "trades_head", "equity")}   # 逐笔/曲线各归其位（见 8 件套）
     # ---- 绩效口径提前到产物落盘之前（2026-10-07）：窗口口径块与人读报告共用同一份定义 ----
-    perf = result.get("perf") or {}
+    perf = dict(result.get("perf") or {})
     stats = result.get("stats") or {}
     mg = result.get("manage") or {}
     pct = lambda v: f"{v * 100:+.2f}%" if isinstance(v, (int, float)) else "—"  # noqa: E731
@@ -1035,6 +1157,14 @@ def write_run_artifacts(
     _annual_days = perf.get("annual_days") or _md.annual_days
     if isinstance(_annual_days, float) and _annual_days.is_integer():
         _annual_days = int(_annual_days)
+    # DEF-20261204-05：终态 state（真实本金）优先；`out_dir/manage_state` 只是幻想试跑回退。
+    _state_src, _state_source = _select_state(result, out_dir, capital)
+    # P3：bar 频夏普只从真实终态算；没有 equity_bar（旧 state）就不加这两个字段。
+    if _state_src and _state_source == "manage.state_dir":
+        _bar_perf = _bar_perf_from_state(_state_src, float(_annual_days))
+        if _bar_perf:
+            perf.update(_bar_perf)
+            slim["perf"] = perf
     window_perf = _window_perf(eq, _annual_days, perf.get("obs"))   # 窗口口径（新增）
     funnel = _funnel(result)                                        # 信号漏斗（新增）
     # 段标注（DEF-20261022-09，2026-10-22）：**只新增一个顶层 `sample` 键**，
@@ -1111,6 +1241,46 @@ def write_run_artifacts(
                        json.dumps(result.get("trades_all", []), ensure_ascii=False, indent=1))
     _write_text_atomic(run_dir / "equity_curve.csv",
                        "date,equity\n" + "".join(f"{d},{v}\n" for d, v in eq))
+    # ---- 终态 state 审计（DEF-20261204-05）----
+    # 🔴 修前复制的是 `out_dir/manage_state` = **幻想试跑**（1e9 本金），与 equity_curve.csv
+    #    差 3 万倍；终态真实本金在 `result["manage"]["state_dir"]`。这里优先复制终态，
+    #    只有取不到/不像真实本金时才回退旧路径并保留 README 警告。
+    state_check = None
+    if _state_src:
+        dst = run_dir / "state"
+        dst.mkdir(exist_ok=True)
+        for fn in ("trades.parquet", "positions.parquet", "equity.parquet",
+                   "equity_bar.parquet"):
+            src_fn = os.path.join(_state_src, fn)
+            if os.path.exists(src_fn):
+                shutil.copy2(src_fn, dst / fn)
+        state_check = _state_audit(_state_src, eq, run_start, run_end, str(_state_source))
+        run_meta["state_check"] = state_check
+        if _state_source == "manage.state_dir":
+            readme = (
+                "本目录 = **终态 manage 状态**（真实本金口径；DEF-20261204-05 修）。\n"
+                "\n"
+                "· equity.parquet 与 equity_curve.csv 同源（日频），首值锚 = run.json 的 capital；\n"
+                "· positions.parquet = 持有期逐 bar 快照，覆盖整个回测区间；\n"
+                "· equity_bar.parquet = bar 级权益（每根 bar 一行；P3，4h 夏普复算用）。\n"
+                "· 写后自检结果见 run.json / metrics.json 的 `state_check`：\n"
+                "  equity 与 csv 的最大相对差、positions 的年覆盖/空年。\n"
+            )
+        else:
+            readme = (
+                "本目录 = 回退的 `out_dir/manage_state`（**幻想试跑**状态，manage 契约 §2），\n"
+                "不是本 run 的真实账本。\n"
+                "\n"
+                "· 试跑参数：--capital 1e9 + --size-fraction 0.0001 + 不限槽位（见 pipeline.py）；\n"
+                "· 因此 equity.parquet 首行 cash≈10 亿、positions.parquet 的 qty 按 1e9 算，\n"
+                "  与本 run 的真实资金（run.json 的 capital）不同量级，不要拿它当持仓/权益依据；\n"
+                "· 想看真实绩效：metrics.json / equity_curve.csv / trades.json（终跑产物）；\n"
+                "· 想看真实持仓：trades.json（终跑成交序列）。\n"
+                "· 本次未能取到终态 `manage.state_dir`，自检见 run.json 的 `state_check`。\n"
+            )
+        (dst / "README.txt").write_text(readme, encoding="utf-8")
+        if not state_check.get("ok"):
+            print(f"[warn] state 自检未过：{state_check.get('warnings')}", file=sys.stderr)
     bc: list = []
     ic: list = []
     bc_basis = ""
@@ -1256,34 +1426,10 @@ def write_run_artifacts(
     except Exception:  # noqa: BLE001 —— 绘图失败不阻断产物
         pass
 
-    # ---- 决策序列 + 状态三件套（manage 审计）----
+    # ---- 决策序列（state 已在 equity_curve 之后复制并自检）----
     dec = result.get("decisions")
     if dec and os.path.exists(dec):
         shutil.copy2(dec, run_dir / "decisions_final.parquet")
-    st = os.path.join(out_dir, "manage_state")
-    if os.path.isdir(st):
-        dst = run_dir / "state"
-        dst.mkdir(exist_ok=True)
-        for fn in ("trades.parquet", "positions.parquet", "equity.parquet"):
-            if os.path.exists(os.path.join(st, fn)):
-                shutil.copy2(os.path.join(st, fn), dst / fn)
-        # 2026-10-01 全项目 review #41：这三件套是**幻想试跑**的状态（1e9 资金 + 极小仓位 +
-        # 不限槽位，只为给每笔入场决策一个"若成交"事实），其现金/权益/持仓规模与本 run 的
-        # 真实资金口径（run.json 的 capital）**完全不同** —— 此前无任何字段标注，审计/复核的
-        # 人或 Agent 读 state/ 会以为那是真实持仓。此处落一份 README 就地说明。
-        (dst / "README.txt").write_text(
-            "本目录 = 两遍管线的**幻想试跑**状态三件套（manage 契约 §2），不是本 run 的真实账本。\n"
-            "\n"
-            "· 试跑参数：--capital 1e9 + --size-fraction 0.0001 + 不限槽位（见 pipeline.py）\n"
-            "  目的：让每笔入场决策都拿到'若成交'的价格/日期事实，且权益近乎平坦、风控自然惰性。\n"
-            "· 因此 equity.parquet 的首行 cash≈10 亿、positions.parquet 的 qty 也是按 1e9 算的，\n"
-            f"  与本 run 的真实资金（run.json 的 capital）**不同量级** —— 不要拿它当持仓/权益依据。\n"
-            "· 想看真实绩效：metrics.json / equity_curve.csv / trades.json（终跑产物）。\n"
-            "· 想看真实持仓：trades.json（终跑成交序列）。\n"
-            "\n"
-            "（2026-10-01 全项目 review #41 新增此说明：此前 state/ 无任何标注，"
-            "读到的 10 亿权益与本 run 的 10 万资金容易混淆。）\n",
-            encoding="utf-8")
 
     # ---- 人读报告（perf/stats/mg/pct/_annual_days 已在产物落盘前定义，两处共用同一份）----
     # 🔴 权益曾穿零（`crypto.bankrupt`，2026-10-03 review CE-CR-02）—— **加密 run 专属**：

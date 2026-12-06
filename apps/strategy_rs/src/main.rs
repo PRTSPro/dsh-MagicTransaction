@@ -3623,6 +3623,8 @@ fn run_backtest_crypto(a: &BacktestArgs) -> Result<serde_json::Value, String> {
                 "trades": si.trades as u64,
                 "positions": si.positions as u64,
                 "equity_days": si.equity_days as u64,
+                // DEF-20261204-05 P3：bar 级权益行数（0 = 旧 state 或未收集）
+                "equity_bars": si.equity_bars as u64,
             }),
             None => serde_json::Value::Null,
         },

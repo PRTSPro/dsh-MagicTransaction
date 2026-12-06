@@ -2434,8 +2434,9 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     // （`ctr` 里的观测都是"事件驱动"的，敞口是"状态驱动"的）。
     let mut book = BookSeries::default();
     // 上一个时刻的完整账本快照（等时刻切换时才落，见循环内注释）。
-    // 元组 = (时刻, 权益, 敞口名义, 保证金, 持仓数)
-    let mut last_book: Option<(String, f64, f64, f64, usize)> = None;
+    // 元组 = (时刻, 日期, 现金, 权益, 敞口名义, 保证金, 浮盈, 持仓数)
+    type LastBook = (String, String, f64, f64, f64, f64, f64, usize);
+    let mut last_book: Option<LastBook> = None;
     // **旧口径必须出声**（老板 2026-10-24：错误口径可以留着复现旧 run，但不许静默）
     if cfg.liq_order.is_deprecated() {
         eprintln!(
@@ -2488,6 +2489,9 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     // 加密 1m × 多标的 × 长区间会爆量，故先过 `check_scale` 再收集（见 `state_crypto`）。
     let mut pos_snaps: Vec<crate::state_crypto::PosSnap> = Vec::new();
     let mut day_snaps: Vec<crate::state_crypto::DaySnap> = Vec::new();
+    // P3（DEF-20261204-05）：bar 级权益序列。仅在 `emit_state` 时收集；与 `pos_snaps`
+    // 同源（每个时刻最后一根 bar 处理完的账本），供 `perf.sharpe_bar` 与下游复算。
+    let mut bar_snaps: Vec<crate::state_crypto::BarSnap> = Vec::new();
     let mut state_info: Option<crate::state_crypto::CryptoStateInfo> = None;
     // 「上一根 bar 处理完」的现金与权益 —— 日切时回填**那一天**的值（见 ④ 的说明）。
     // 初值 0 只用于 `cur_date` 为空的首根（那时不会 push）。
@@ -3151,12 +3155,33 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
                 .sum();
             let margin_now: f64 = pf.positions.values().map(|p| p.margin).sum();
             let n_now = pf.positions.len();
-            if let Some((pt, pe, pg, pm, pn)) = last_book.take()
+            let cash_now = pf.cash;
+            let unreal_now = pf.unrealized(&marks);
+            if let Some((pt, pd, pc, pe, pg, pm, pu, pn)) = last_book.take()
                 && pt.as_str() != t.as_str()
             {
                 book.observe(&pt, pe, pg, pm, pn);
+                if cfg.emit_state.is_some() {
+                    bar_snaps.push(crate::state_crypto::BarSnap {
+                        time: pt,
+                        date: pd,
+                        equity: pe,
+                        cash: pc,
+                        margin_used: pm,
+                        unrealized: pu,
+                    });
+                }
             }
-            last_book = Some((t.to_string(), eq_now, gross_now, margin_now, n_now));
+            last_book = Some((
+                t.to_string(),
+                date.to_string(),
+                cash_now,
+                eq_now,
+                gross_now,
+                margin_now,
+                unreal_now,
+                n_now,
+            ));
         }
         if !cur_date.is_empty() && date != cur_date {
             equity.push((cur_date.clone(), prev_cash, prev_eq));
@@ -3189,8 +3214,18 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     }
     // **敞口序列的收尾**：最后一个时刻没有"下一个时刻"来触发落盘，这里补一次
     // （与上面的持仓快照 flush 同一形态；漏了它 = 末段敞口永远不进统计）。
-    if let Some((pt, pe, pg, pm, pn)) = last_book.take() {
+    if let Some((pt, pd, pc, pe, pg, pm, pu, pn)) = last_book.take() {
         book.observe(&pt, pe, pg, pm, pn);
+        if cfg.emit_state.is_some() {
+            bar_snaps.push(crate::state_crypto::BarSnap {
+                time: pt,
+                date: pd,
+                equity: pe,
+                cash: pc,
+                margin_used: pm,
+                unrealized: pu,
+            });
+        }
     }
     // flush 最后一个时刻的持仓快照（循环内只在**时刻推进**时落，末时刻没有"下一个"）
     if cfg.emit_state.is_some() && !snap_t.is_empty() {
@@ -3222,7 +3257,7 @@ pub fn run(store: &Store, cfg: &CryptoCfg) -> Result<CryptoSummary, String> {
     if let Some(dir) = cfg.emit_state.as_deref() {
         crate::state_crypto::sort_snaps(&mut pos_snaps);
         state_info = Some(crate::state_crypto::emit(
-            &trades, &pos_snaps, &day_snaps, dir,
+            &trades, &pos_snaps, &day_snaps, &bar_snaps, dir,
         )?);
     }
 

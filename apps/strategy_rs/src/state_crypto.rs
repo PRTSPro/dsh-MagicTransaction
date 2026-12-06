@@ -1,4 +1,5 @@
-//! 加密试跑状态输出（manage 契约 · **加密版**）：trades / positions / equity 三件套。
+//! 加密试跑状态输出（manage 契约 · **加密版**）：trades / positions / equity 三件套
+//! + `equity_bar.parquet`（P3 bar 级权益，DEF-20261204-05）。
 //!
 //! ## 🔴 为什么单开一份、不复用 A 股 `state.rs`
 //!
@@ -31,6 +32,11 @@
 //! - 比 A 股多 `margin_used` / `unrealized` —— 加密有杠杆与浮盈浮亏，
 //!   风控只看 cash/equity 会漏掉"保证金占用逼近上限"
 //!
+//! **equity_bar.parquet**（DEF-20261204-05，2026-12-06：P3 bar 级权益）
+//! `time, date, equity, cash, margin_used, unrealized`
+//! - 每根 bar / 每个时刻一行（不是日频）；供 `perf.sharpe_bar` 与下游独立复算 4h 夏普
+//! - 与 `equity.parquet` 同源、同口径；日频三件套的契约不变（本文件是**新增**第四件）
+//!
 //! ## ⚠️ 本文件是**引擎账本的快照**，不是独立重放
 //!
 //! A 股那版 `build_positions` 是**从成交重放**（独立于引擎内部状态）。加密这边
@@ -52,6 +58,8 @@ pub struct CryptoStateInfo {
     pub trades: usize,
     pub positions: usize,
     pub equity_days: usize,
+    /// `equity_bar.parquet` 行数（P3；旧版 state 没有这个文件时为 0）
+    pub equity_bars: usize,
 }
 
 /// 持仓快照（引擎逐 bar 收集；仅在 `emit_state` 时收集，不占常态内存）。
@@ -81,6 +89,17 @@ pub struct DaySnap {
     pub unrealized: f64,
 }
 
+/// bar 级权益快照（P3，DEF-20261204-05）：每根 bar / 每个时刻一行。
+#[derive(Debug, Clone)]
+pub struct BarSnap {
+    pub time: String,
+    pub date: String,
+    pub equity: f64,
+    pub cash: f64,
+    pub margin_used: f64,
+    pub unrealized: f64,
+}
+
 fn dir_name(d: i32) -> &'static str {
     if d >= 0 { "long" } else { "short" }
 }
@@ -90,6 +109,7 @@ pub fn emit(
     trades: &[CryptoTrade],
     positions: &[PosSnap],
     days: &[DaySnap],
+    bars: &[BarSnap],
     dir: &str,
 ) -> Result<CryptoStateInfo, String> {
     // 🔴 **唯一性断言**（2026-10-02 全项目审查加的纵深防御）：
@@ -229,14 +249,41 @@ pub fn emit(
         }
     }
 
-    for name in ["trades", "positions", "equity"] {
+    // ---------- equity_bar（P3，DEF-20261204-05）：每根 bar 一行 ----------
+    con.execute(
+        "CREATE TABLE b_out(time VARCHAR, date VARCHAR, equity DOUBLE, cash DOUBLE, \
+         margin_used DOUBLE, unrealized DOUBLE)",
+        [],
+    )
+    .map_err(|e| format!("error: 建 equity_bar 表失败: {e}"))?;
+    {
+        let mut app = con
+            .appender("b_out")
+            .map_err(|e| format!("error: equity_bar appender 失败: {e}"))?;
+        for b in bars {
+            app.append_row(params![
+                b.time.as_str(),
+                b.date.as_str(),
+                b.equity,
+                b.cash,
+                b.margin_used,
+                b.unrealized,
+            ])
+            .map_err(|e| format!("error: equity_bar 写入失败: {e}"))?;
+        }
+    }
+
+    // 表名不能用 `name[..1]` 推导：`equity_bar` 的首字母也是 e，会与 `equity` 撞表。
+    for (name, table) in [
+        ("trades", "t_out"),
+        ("positions", "p_out"),
+        ("equity", "e_out"),
+        ("equity_bar", "b_out"),
+    ] {
         let path = std::path::Path::new(dir).join(format!("{name}.parquet"));
         let p = path.to_string_lossy().replace('\'', "''");
         con.execute(
-            &format!(
-                "COPY (SELECT * FROM {}_out) TO '{p}' (FORMAT PARQUET)",
-                &name[..1]
-            ),
+            &format!("COPY (SELECT * FROM {table}) TO '{p}' (FORMAT PARQUET)"),
             [],
         )
         .map_err(|e| format!("error: 导出 {name}.parquet 失败: {e}"))?;
@@ -313,12 +360,26 @@ pub fn emit(
         &["date", "cash", "equity", "margin_used", "unrealized"],
         days.len(),
     )?;
+    crate::state::verify_parquet(
+        &std::path::Path::new(dir).join("equity_bar.parquet"),
+        "equity_bar",
+        &[
+            "time",
+            "date",
+            "equity",
+            "cash",
+            "margin_used",
+            "unrealized",
+        ],
+        bars.len(),
+    )?;
 
     Ok(CryptoStateInfo {
         dir: dir.to_string(),
         trades: trades.len(),
         positions: positions.len(),
         equity_days: days.len(),
+        equity_bars: bars.len(),
     })
 }
 
@@ -859,8 +920,8 @@ mod tests {
         }
     }
 
-    /// **正例**：三件套落盘后能读回，且**无腿** run 的 trades 列集恰好 12 列
-    /// （走新增的写后读回；`leg` 是条件列 —— 列集错一位就红）。
+    /// **正例**：三件套 + `equity_bar.parquet` 落盘后能读回，且**无腿** run 的 trades
+    /// 列集恰好 12 列（走写后读回；`leg` 是条件列 —— 列集错一位就红）。
     #[test]
     fn emit_writes_three_parquet_and_reads_them_back() {
         let dir = tmp_dir("ok");
@@ -874,11 +935,27 @@ mod tests {
                 margin_used: 33.33,
                 unrealized: 1.0,
             }],
+            &[BarSnap {
+                time: "2026-10-13 15:00:00".into(),
+                date: "2026-10-13".into(),
+                equity: 100100.0,
+                cash: 100000.0,
+                margin_used: 33.33,
+                unrealized: 1.0,
+            }],
             dir.to_str().unwrap(),
         )
         .expect("emit 应成功");
-        assert_eq!((info.trades, info.positions, info.equity_days), (0, 1, 1));
-        for name in ["trades", "positions", "equity"] {
+        assert_eq!(
+            (
+                info.trades,
+                info.positions,
+                info.equity_days,
+                info.equity_bars
+            ),
+            (0, 1, 1, 1)
+        );
+        for name in ["trades", "positions", "equity", "equity_bar"] {
             assert!(
                 dir.join(format!("{name}.parquet")).exists(),
                 "{name}.parquet 必须落盘"
