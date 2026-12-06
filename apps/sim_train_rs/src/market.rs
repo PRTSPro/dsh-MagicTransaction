@@ -402,7 +402,12 @@ mod tests {
             1,
             "DSN 里 lake 根出现多次（疑似又写回字面量）"
         );
-        if std::env::var("ADATA_LAKE_ROOT").is_err() {
+        // 🔴 DEF-20261203-03（2026-12-06）：门禁会给子进程注入 `ADATA_ROOT=E:\A-data`（反斜杠形态）。
+        // 这条「与 ROOT 字面量逐字比」的断言只在**两个覆盖变量都没设**时才应成立 —— 否则
+        // `lake_root()` 合法地返回注入值，分隔符形态不同并不代表 DSN 被写死。
+        // ⚠️ 只收窄**这条**断言的条件；上面三条「由 lake 根现拼 / 只出现 1 次」的断言原样保留，
+        //    把 `biz_attach()` 改回写死字面量仍然必红（负例见缺陷单 acceptance ②）。
+        if std::env::var("ADATA_LAKE_ROOT").is_err() && std::env::var("ADATA_ROOT").is_err() {
             assert_eq!(
                 biz_attach(),
                 format!("ducklake:sqlite:{ROOT}/{BIZ_LAKE_DIR}/catalog.db")

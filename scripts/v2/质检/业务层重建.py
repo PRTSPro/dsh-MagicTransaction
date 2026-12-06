@@ -1166,6 +1166,27 @@ def main(argv: list) -> int:
     return rc
 
 
+def _selftest_out_conflict(out: Path) -> str:
+    """自检临时目录必须与在役 lake 隔离（DEF-20261203-05）。返回冲突描述；空串 = 无冲突。
+
+    为什么要有它：自检会**真写**一个临时 lake（rebuild → 对拍）。若落点在在役 lake 目录下，
+    轻则与并发域抢写、重则把在役数据写坏 —— 这类冲突必须 fail-closed 并点名，不能靠"刚好
+    用了 mkdtemp"来保证。
+    """
+    try:
+        o = out.resolve()
+    except OSError:
+        return ""
+    for lk in sorted(Path(ROOT).glob("ducklake*")):
+        try:
+            lr = lk.resolve()
+        except OSError:
+            continue
+        if o == lr or lr in o.parents:
+            return f"落在在役 lake 目录 {lk.name} 下（自检会往那儿写）"
+    return ""
+
+
 def self_test() -> int:
     """判据自证：**故意把重建结果改坏，判据必须判红**（不然它就是摆设）。
 
@@ -1176,9 +1197,19 @@ def self_test() -> int:
     # 而 `自检覆盖.py::WRITE_BASELINE_WHY` 里那条豁免的理由却写「`out` 由 `mkdtemp()` 派生」
     # ⇒ 理由与代码不符（豁免理由造假）。改到 mkdtemp 后该豁免已删除，并把"改回 ROOT 必红"
     # 做成 `自检覆盖.py` 的回归（那一域的 C5 棘轮会当场点名）。
+    import os as _os                                          # noqa: PLC0415
     import tempfile as _tf                                     # noqa: PLC0415
 
-    out = Path(_tf.mkdtemp(prefix="biz_rebuild_selftest_"))
+    # 🔴 2026-12-06（DEF-20261203-05）：临时目录可被**显式注入**（负例用），注入后先过隔离闸；
+    #    冲突 ⇒ 不写、不跑，直接 rc=1 并点名（fail-closed，不静默改用别的目录）。
+    _inj = _os.environ.get("ADATA_BIZ_REBUILD_SELFTEST_OUT", "").strip()
+    out = Path(_inj) if _inj else Path(_tf.mkdtemp(prefix="biz_rebuild_selftest_"))
+    _conf = _selftest_out_conflict(out)
+    print(f"  自检临时目录：{out}" + ("（环境变量注入）" if _inj else ""))
+    if _conf:
+        print(f"  ✗ 自检临时目录与在役路径冲突：{_conf} ⇒ fail-closed（不写、不跑）")
+        print("自检结论 FAIL（隔离不足：临时目录必须与在役 lake 分离）")
+        return 1
     chk = ("D1_tables_equal", "D2_rows_equal", "D3_watermark_equal",
            "D4_pk_unique", "D5_no_value_diff", "D6_ledger_md5_in_history")
 
@@ -1239,6 +1270,13 @@ def self_test() -> int:
     _rc_empty = main(["--domain", " ", "--json"])
     ok_all = _chk("未知域 / 空域名 ⇒ fail-closed rc=2（不静默跳过）",
                   _rc_bad == 2 and _rc_empty == 2, f"fni={_rc_bad} 空={_rc_empty}") and ok_all
+
+    # 🔴 2026-12-06（DEF-20261203-05 ②）：隔离判据自身的负例 —— 把自检落点指到在役 lake 下，
+    #    必须判红并**点名**冲突（证明"临时目录与在役 lake 分离"这条判据活着，不是恒真）。
+    _probe_conf = _selftest_out_conflict(Path(ROOT) / "ducklake" / "_selftest_conflict_probe")
+    ok_all = _chk("负例：自检临时目录指到在役 lake ⇒ 必须判红并点名冲突",
+                  bool(_probe_conf) and "ducklake" in _probe_conf,
+                  _probe_conf or "未判红（隔离判据失效）") and ok_all
 
     _sp = (_split_domains("idx,pools"), _split_domains("idx pools"), _split_domains("idx，pools"))
     ok_all = _chk("多域分隔符等价（半角逗号 / 空格 / 全角逗号）",

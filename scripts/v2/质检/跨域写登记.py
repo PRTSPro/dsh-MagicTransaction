@@ -220,7 +220,21 @@ D3_PROBES: dict[str, str] = {
 }
 #: **边界豁免**（行为识别的误报逃生门）：文件 → {why, 复核}。仍会被**看见**（每次报告列出），
 #: 只是不计入棘轮/基线。🔴 当前为空：正解是收敛，不是豁免；新增条目必须写清"为什么它不是实现"。
-D3_ENVELOPE_EXEMPT: dict[str, dict] = {}
+D3_ENVELOPE_EXEMPT: dict[str, dict] = {
+    # 🔴 2026-12-06（DEF-20261203-04 ②）：门禁 `--json` 打的是**本轮运行记录**
+    #    （`run_id / generated_at / argv / tier / exit / counts / domains / failed / warned`），
+    #    键集里**没有** `ok` / `command` / `data` —— 不是 `契约冻结清单 §1.A` 的 CLI envelope，
+    #    `schema: 1` 只是这份落盘记录的版本号（`_state\门禁\*.json`，由 `--status` 与复盘消费）。
+    #    按行为识别（dict 字面量含 schema=1 + 有输出调用）它被算成第 2 份实现，属**误报**：
+    #    真正的 CLI envelope 正本仍只有 `_cli.py` 一份（S1）。
+    #    ⚠️ 这不是放宽阈值/口径：只把这一处**记录文档**排除出棘轮，它仍每次报告可见；
+    #    若将来要给机器消费者统一形态，走「契约冻结清单」变更，不在这里改。
+    "质检/门禁.py": {
+        "why": "门禁 `--json` 输出的是运行记录（无 ok/command/data 三键），不是 CLI envelope；"
+               "schema=1 是记录版本号，消费方是 `--status`/复盘，不是命令机器接口",
+        "复核": "2027-03-06",
+    },
+}
 
 #: **注册表口径冲突棘轮**：`CLI注册表.py` 标 `machine=False` 却自带 envelope 的存量（只减不增）。
 #: 新增（不在本表）⇒ 判红：改注册表标 `machine=True`，或改用 `_cli.emit_envelope`。
