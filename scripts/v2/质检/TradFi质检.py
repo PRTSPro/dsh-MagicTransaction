@@ -18,7 +18,7 @@ r"""TradFi 域质检（DEF-20261205-01 阶段 A 的判据执行体）
 用法：
     python 质检\TradFi质检.py            # 人读报告（rc=0/1）
     python 质检\TradFi质检.py --json     # envelope schema=1
-    python 质检\TradFi质检.py --self-test # 纯函数自证（6 例，含"改坏必红"）
+    python 质检\TradFi质检.py --self-test # 纯函数自证（12 例，含"改坏必红"）
 """
 from __future__ import annotations
 
@@ -199,16 +199,28 @@ def check_weekends(krows: list[dict], trading_symbols: set[str], global_end: dat
 
 
 def check_crypto(crypto_rows: list[dict], tradfi_symbols: set[str]) -> dict:
-    """T5：crypto 域不被污染。"""
+    """T5：crypto 域不被污染。
+
+    ⚠️ 口径（2026-12-06 实测修正，不是放宽）：`crypto.symbol_meta` 是**全历史**表，
+    保留 `DELISTED_ARCHIVED` 行；币安把退市加密币的 ticker 复用给 TradFi（实测
+    `ANTUSDT` / `NUUSDT`：crypto 侧 `DELISTED_ARCHIVED`、源侧 `TRADIFI_PERPETUAL/EQUITY/TRADING`）
+    ⇒ 同名归档行不是污染。判据 = **在役加密行**与 TradFi 标的集合交集必须为 0；
+    归档复用单列 `archived_reuse`（可见，不判红）。
+    """
     errs: list[str] = []
+    active_status = {"TRADING", "SETTLING", "PENDING_TRADING", "PRE_TRADING"}
+    active = {r["symbol"] for r in crypto_rows if str(r.get("status")) in active_status}
+    archived = {r["symbol"] for r in crypto_rows if str(r.get("status")) not in active_status}
+    inter = sorted(active & tradfi_symbols)
+    reuse = sorted(archived & tradfi_symbols)
     cts = sorted({str(r.get("contract_type")) for r in crypto_rows})
-    inter = sorted({r["symbol"] for r in crypto_rows} & tradfi_symbols)
     if cts != ["PERPETUAL"]:
         errs.append(f"crypto.symbol_meta 的 contract_type 集合 = {cts}（期望只有 PERPETUAL）")
     if inter:
-        errs.append(f"crypto.symbol_meta 混入 TradFi 标的 {len(inter)} 只：{inter[:8]}")
+        errs.append(f"crypto 在役标的混入 TradFi {len(inter)} 只：{inter[:8]}")
     return {"n_crypto_meta": len(crypto_rows), "contract_types": cts,
-            "intersection": inter[:20], "errors": errs}
+            "intersection": inter[:20], "archived_reuse": reuse[:20],
+            "n_archived_reuse": len(reuse), "errors": errs}
 
 
 def check_schema(meta_rows: list[dict], krows: list[dict]) -> dict:
@@ -335,10 +347,16 @@ def self_test() -> int:
     fd2 = check_first_dates({"A": "2025-12-11"}, {"A": "2025-12-11"}, samples=("A",))
     case("T2 干净基线：首根相等", fd2["n_bad"] == 0, json.dumps(fd2, ensure_ascii=False))
 
-    cr = check_crypto([{"symbol": "BTCUSDT", "contract_type": "PERPETUAL"}], {"A"})
+    cr = check_crypto([{"symbol": "BTCUSDT", "contract_type": "PERPETUAL",
+                        "status": "TRADING"}], {"A"})
     case("T5 干净基线：crypto 只有 PERPETUAL 且无交集", not cr["errors"])
-    cr2 = check_crypto([{"symbol": "A", "contract_type": "PERPETUAL"}], {"A"})
-    case("T5 crypto 混入 TradFi 标的 ⇒ 必红", bool(cr2["errors"]), json.dumps(cr2, ensure_ascii=False))
+    cr2 = check_crypto([{"symbol": "A", "contract_type": "PERPETUAL",
+                         "status": "TRADING"}], {"A"})
+    case("T5 crypto 在役标的混入 TradFi ⇒ 必红", bool(cr2["errors"]), json.dumps(cr2, ensure_ascii=False))
+    cr3 = check_crypto([{"symbol": "A", "contract_type": "PERPETUAL",
+                         "status": "DELISTED_ARCHIVED"}], {"A"})
+    case("T5 历史归档同名（ticker 复用）≠ 污染", not cr3["errors"] and cr3["n_archived_reuse"] == 1,
+         json.dumps(cr3, ensure_ascii=False))
 
     ok = sum(1 for _n, c, _d in ck if c)
     for n, c, d in ck:
@@ -372,6 +390,7 @@ def main(argv: list[str]) -> int:
         raw, snap_day = read_raw_exchange_info()
         src = source_rows(raw)
         lake_attach(con, "tradfi", ro=True, use=False)
+        lake_attach(con, "crypto", ro=True, use=False)   # T5：只读核对，不写一个字节
         meta_cols = ("symbol", "contract_type", "underlying_type", "status",
                      "onboard_date", "snapshot_date", "src")
         meta_rows = [dict(zip(meta_cols, r)) for r in con.execute(
@@ -380,8 +399,8 @@ def main(argv: list[str]) -> int:
                  "quote_volume", "trades", "src", "session_marker")
         krows = [dict(zip(kcols, r)) for r in con.execute(
             f"SELECT {', '.join(kcols)} FROM tradfi.tradfi_kline_1d").fetchall()]
-        crypto_rows = [dict(zip(("symbol", "contract_type"), r)) for r in con.execute(
-            "SELECT symbol, contract_type FROM crypto.symbol_meta").fetchall()]
+        crypto_rows = [dict(zip(("symbol", "contract_type", "status"), r)) for r in con.execute(
+            "SELECT symbol, contract_type, status FROM crypto.symbol_meta").fetchall()]
     except Exception as e:  # noqa: BLE001
         msg = f"{type(e).__name__}: {e}"
         print(f"判据无法执行：{msg}", file=sys.stderr)
@@ -436,7 +455,8 @@ def main(argv: list[str]) -> int:
     print(f"  T3 周末：检查 {t3['n_weekend_rows_checked']} 个周末行，坏 {t3['n_weekend_bad']}；"
           f"缺口 {t3['n_gaps']}")
     print(f"  T4 marker：{t4['markers']}；零成交写成 normal {t4['n_zero_volume_as_normal']}")
-    print(f"  T5 crypto：{t5['n_crypto_meta']} 行 / {t5['contract_types']} / 交集 {t5['intersection']}")
+    print(f"  T5 crypto：{t5['n_crypto_meta']} 行 / {t5['contract_types']} / "
+          f"在役交集 {t5['intersection']} / 归档复用 {t5['n_archived_reuse']} 只（不判红）")
     print(f"  T6 结构：meta {t6['n_meta']} / kline {t6['n_kline']}；"
           f"空 marker {t6['null_marker']} / 空 src {t6['null_src']}")
     if errs:

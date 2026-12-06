@@ -74,6 +74,7 @@
 | **加密订单流数据方案**（可行性 · 体量 · 链路改造 · **未实施**） | `.agents/docs/加密订单流数据方案.md` |
 | **ETF 域**（迁移口径 / 单位归一 / 池族 / 池调参 / 已知缺陷） | `.agents/docs/ETF域迁移与池子系统.md` |
 | **期货域**（6 表 / 夜盘归属 / 1 万元档品种 / 源事实与硬限制 / F1~F9） | `.agents/docs/期货域.md` |
+| **TradFi 域**（币安 TradFi 永续：美股/港股/商品/外汇；阶段 A 元数据+日线、不接回测引擎；`session_marker` 零成交语义 / 新 lake 注册点） | `.agents/docs/TradFi域.md` |
 | **研报域**（东财全市场枚举 / PDF→markdown / 5 派生表 / R1~R10） | `.agents/docs/研报系统.md` |
 | **实盘信号台**（apps\live：候选清单 / 持仓台账 / manage 退出建议 / T+1 复盘）· **实盘容器化**（🔴 **一策略一容器**：PID 1 = 决策进程、刷新是容器内守护；healthcheck 同时判决策轮 / 信号表 mtime / 刷新进程存活；**运行期不依赖 lake** —— 数据面 = 卷里 `market.duckdb`（构建期 4.24MB 快照 + 交易所 API 增量，多空比/持仓量**只能回溯 30 天**）；`stale_policy=hold` 陈旧只停新开仓、不平仓；**服务器 crypto 容器已删、只剩 ashare**；换策略 = `<state>/strategies` + `deploy-strategy` 一条命令）。🔴 **信号=建议、持仓=事实、不自动下单** | `.agents/docs/实盘系统设计.md` + `.agents/docs/实盘容器化.md` |
 | **★ 系统定义：投资系统总纲**（系统 / 铁律 / 资产类别 / 七层链路 / **三模式设计§6**）—— 改结构、加资产类别、接手项目**先读它** | `.agents/docs/投资系统总纲.md` |
@@ -97,9 +98,10 @@ A 股分钟级行情库：**后复权 1min（35 亿行级 × 4,300+ 交易日；
 （逐域卡点正本 = `scripts\v2\质检\业务层重建.py` docstring；`etf`/`news` 不适用）。
 `lakedb.lake_attach(catalog_override=…, data_override=…)` 可挂到别处目录（省略时行为不变；细节见其 docstring）。
 
-**在役 9 个 lake**（`ducklake*\`，各自 `catalog.db` + `data\*.parquet`，MVCC 读写并发）：
+**在役 10 个 lake**（`ducklake*\`，各自 `catalog.db` + `data\*.parquet`，MVCC 读写并发）：
 `biz`（业务层 A 股）/ `fin`（财务）/ `idx`（指数）/ `pools`（股票池）/ `ind`（指标）/
-`crypto` / `ann`（公告）/ `rep`（研报）/ `fut`（期货）。`bt`（冻结库）**已退役删除**（注册项暂留、挂载即失败）。
+`crypto` / `ann`（公告）/ `rep`（研报）/ `fut`（期货）/ `tradfi`（TradFi 永续：币安美股/港股/商品/外汇，
+2026-12-05 新增、独立域；**阶段 A 只有元数据+日线，不接回测引擎**）。`bt`（冻结库）**已退役删除**（注册项暂留、挂载即失败）。
 统一挂载层 = `scripts\v2\lakedb.py`（Python）/ `main.rs::LakeSpec`（Rust）；`ADATA_DB_MODE=legacy` 只为"从快照恢复出旧单体库"的形态开关（旧库 2026-09-29 已删）。
 
 - **业务层 biz**：事实层 parquet（D 盘 `fact\1min\`）→ 复权入库（`build-biz`）→ 5/15/30min 物化 + 日K + 视图。
@@ -144,10 +146,10 @@ A 股分钟级行情库：**后复权 1min（35 亿行级 × 4,300+ 交易日；
 > **应用层 apps（10：live / live_core / live_crypto / strategy / strategy_rs / sim_train_rs / dsh_adata_console / dsh_data_daily / dsh_modes_preset / dsh_chart_board）→ `apps/README.md`**。
 
 **配套整仓快照备份** `G:\A-data_snapshots\`（`md_tools backup snapshot|list|prune|verify|restore|anchor|auto|hook`）：
-硬链接去重 + 时间桶保留 + 空间守卫；🔴 **业务层 9 个 `ducklake*` 不进任何档**（`backup.rs::EXCLUDE_PREFIXES`）—— **恢复 = 回拷 + 重建业务层**；
+硬链接去重 + 时间桶保留 + 空间守卫；🔴 **业务层 10 个 `ducklake*` 不进任何档**（`backup.rs::EXCLUDE_PREFIXES`）—— **恢复 = 回拷 + 重建业务层**；
 挂日更第 ⑨ 步（走 `auto` 节流）；自动备份 = 写方挂钩 `notify_backup()` 为主 + 计划任务兜底。
 **节奏 🔴 1440 分钟 = 一天一份（老板 2026-10-20 令；旧 480 分钟/≤3 份/天作废）· `cmd_auto` 有策略下限（`--min-interval` 只能更保守、`ADATA_BACKUP_MIN_INTERVAL_FLOOR=0` 可关）· 手动立刻打一份用 `backup snapshot`（不受节流）· 删除走周末夜间窗口**；代价 = **RPO 8h→24h**（老板拍板）。
-判据 = 门禁「备份域」`%PY% scripts\v2\质检\备份体检.py`（**B1~B8 + B10 + B11，无 B9**；61 例自检）；正本 → `.agents/docs/备份体系.md`（§9.1 = 「恢复演练尚未按在役 9 lake 形态重跑」）。
+判据 = 门禁「备份域」`%PY% scripts\v2\质检\备份体检.py`（**B1~B8 + B10 + B11，无 B9**；61 例自检）；正本 → `.agents/docs/备份体系.md`（§9.1 = 「恢复演练尚未按在役 10 lake 形态重跑」）。
 
 > **v1 冻结层已于 2026-09-22 退役删除**；现行只有 v2 一层。
 
@@ -196,7 +198,7 @@ A 股分钟级行情库：**后复权 1min（35 亿行级 × 4,300+ 交易日；
    `scripts\v2\lakedb.py`（Python）/ `main.rs::LakeSpec`（Rust）：
    ```python
    import sys; sys.path.insert(0, r"E:\A-data\scripts\v2")
-   from lakedb import lake_attach                    # LAKES：biz/fin/idx/pools/ind/crypto/ann/rep/fut
+   from lakedb import lake_attach                    # LAKES：biz/fin/idx/pools/ind/crypto/ann/rep/fut/tradfi
    con = duckdb.connect()                            # 内部 LOAD ducklake + LOAD sqlite
    lake_attach(con, "biz", ro=True, use=True)        # 业务层 → USE biz
    lake_attach(con, "ind", ro=True, use=False)       # 指标库 → ind.<表> 前缀访问
@@ -212,9 +214,9 @@ A 股分钟级行情库：**后复权 1min（35 亿行级 × 4,300+ 交易日；
    经过清洗之后，再存入 DuckLake**。
    - **原始层** `D:\A-data\raw\<域>\<日或期>\<自然键>.gz`（gzip 只是容器，**`gunzip` 后严格等于源字节**）；
      **任何数据第一步只能落这里**。模块正本 `scripts\v2\原始层.py`（`write/read/verify/missing/patch/stats`），
-     覆盖规则与补拉入口 `scripts\v2\原始层规则.py`；**在役域 13 个**（2026-10-19 实测 `原始层.DOMAINS`）：
+     覆盖规则与补拉入口 `scripts\v2\原始层规则.py`；**在役域 14 个**（2026-12-05 实测 `原始层.DOMAINS`）：
      `crypto` · `ashare_minute` · `ann` · `rep` · `eastmoney` · `gpcw` · `pool` · `industry`（派生不落）·
-     `fut` · `index` · `xdxr`（**请求日制**）· `news`（只落事实层 ⇒ 规则表**显式豁免**）· `etf`。
+     `fut` · `index` · `xdxr`（**请求日制**）· `news`（只落事实层 ⇒ 规则表**显式豁免**）· `etf` · `tradfi`。
    - **事实层** `D:\A-data\fact\`（`1min`/`etf`/`xdxr`/`news`/财务九表…）：从原始层**初步清洗**的 parquet。
    - **业务层** `E:\A-data\ducklake*\`：从事实层进一步清洗/计算，**计算直接取自此处**。
    - 🔴 **路径单一来源 = `scripts\v2\路径.py`**（Python）/ `scripts\md_tools\src\paths.rs` + `apps\strategy_rs\src\paths.rs`（Rust）：
@@ -230,7 +232,7 @@ A 股分钟级行情库：**后复权 1min（35 亿行级 × 4,300+ 交易日；
      lake 里的视图（`raw_1min`/`raw_adj_factor`/财务九表/`disclosure_date`/`raw_index_day`… **共 12 个**）
      用 `CREATE VIEW IF NOT EXISTS` ⇒ **存量永不更新** ⇒ 删 junction 后视图全断、却可能 T1~T10 全绿。
      判据 = 门禁「lake 视图路径」域 `%PY% scripts\v2\质检\lake视图路径.py`。
-4. **MVCC 互斥边界**：9 个 lake 读者可在写入期间并发查询；**唯一残留约束 = catalog.db 是 SQLite WAL 单写者**
+4. **MVCC 互斥边界**：10 个 lake 读者可在写入期间并发查询；**唯一残留约束 = catalog.db 是 SQLite WAL 单写者**
    —— **两个写入方不要并发跑**（如 `build-biz` × `派生频率落地`、`strategy pool refresh` × 池库维护）。
    被锁时**不杀他人进程**，记「未入库」，下次运行按待处理日集合 `P = D ∪ (事实层有 − import_log 缺)` 自愈补做
    （`build-biz --auto` 幂等补做；`status` 报中段缺日）。
