@@ -195,6 +195,13 @@ STEP_WRITES: dict[str, tuple[str, ...]] = {
     #    ⇒ **每晚都轮不到** ⇒ `em_margin` 连续空批（DEF 见 报告_每日质检_20261029 §3.10 /
     #    2026-10-30 §3.2）。写的是 biz 湖 ⇒ 归 `ashare` 键，与 ④⑤⑦ 同域互斥，不引入新锁。
     "6d":  ("biz",),           # ⑥d 东财数据中心六族 → ducklake_biz
+    # 🔴 2026-12-06 加（**DEF-20261205-01 阶段 A 挂链**）：⑥e TradFi 永续日更 → **`ducklake_tradfi`**
+    #    （第 10 个 lake，独立 catalog.db；同时写 原始层 raw/tradfi + 事实层 fact/tradfi）。
+    #    为什么 `ashare` 键能覆盖它：TradFi 的**唯一 lake 写方**就是这一步（无别的 phase/脚本写
+    #    ducklake_tradfi）⇒ 任何两个 tradfi 写者必然同持 `ashare`（main/ingest/derive 同键）或
+    #    `global`（rawbackfill 等）⇒ 天然互斥。⚠️ 这不是"它和 biz 共库"，只是锁键覆盖面的事实登记
+    #    （判据 = 自检 ⑬t-tradfi：把 tradfi 从 `_KEY_COVERS["ashare"]` 拿掉 ⇒ V3 判红）。
+    "6e":  ("tradfi",),        # ⑥e TradFi 永续日更 → ducklake_tradfi
     "7":   ("ind",),           # ⑦build-ind day → ducklake_ind
     "7b":  ("ind",),           # ⑦build-ind 30min → ducklake_ind
     "8a":  ("fin",),           # ⑧财务免费源日更 → ducklake_fin
@@ -232,7 +239,9 @@ CROSS_POLL_S = 3.0
 
 #: 域键 → 它能覆盖的写集（`global` 覆盖一切）。**这就是"锁键是不是配得上写集"的判据表。**
 _KEY_COVERS: dict[str, frozenset[str]] = {
-    "ashare": frozenset({"biz", "fin", "idx", "pools", "ind", "ann", "fact"}),
+    # 2026-12-06（DEF-20261205-01 挂链）：`tradfi` 纳入 `ashare` 覆盖面 —— 依据见 `STEP_WRITES["6e"]`
+    # 上方注释（tradfi lake 的唯一写方就在 ashare 族里，故互斥成立）。
+    "ashare": frozenset({"biz", "fin", "idx", "pools", "ind", "ann", "fact", "tradfi"}),
     "crypto": frozenset({"crypto", "raw"}),
     "fut": frozenset({"fut"}),
     "rep": frozenset({"rep"}),
@@ -436,7 +445,7 @@ PHASE_CARRIERS: dict[str, tuple[str, str]] = {
 #:   （不碰 lake）⇒ 归 **`derive` 族**：那是**每日 7/7** 的族（01:30 / 18:30），
 #:   而 `ingest` 族只在**工作日 17:00** 跑 ⇒ 挂 ingest 的话每个周末都有 72h 断采、O1 必红
 #:   （实测周末确有会话活动；详见 `steps` 表里该步上方的三条依据）。与 `main` 同投影 ⇒ 自检 ③c 仍成立。
-_INGEST_IDS = ("0", "1", "2", "3", "3g", "6", "6c", "6d", "8a", "8a2", "8c", "8d", "8f", "8g")
+_INGEST_IDS = ("0", "1", "2", "3", "3g", "6", "6c", "6d", "6e", "8a", "8a2", "8c", "8d", "8f", "8g")
 #: 🔴 2026-12-02（**DEF-20261202-08**）：**不往本族里塞 8d** —— 自检 ③a 钉着
 #:   「ingest/derive 不重复归属（除前置检查 0）」，重复归属会让同一个非幂等步在两族各跑一次。
 #:   8d 的"紧跟 ann_master 推进"改挂在 **rawbackfill 族的 `b1d`**（见该步注释）：03:30 的
@@ -501,6 +510,10 @@ WRITERS = (
     "加密日更.py", "加密事实层.py", "加密重建.py", "加密归档源.py",
     "ETF日更.py", "指数日线腾讯.py", "公告日更.py", "公告事件派生.py",
     "财务免费源日更.py", "财务指标工厂.py", "财务时点事件落地.py",
+    # 🔴 2026-12-06 加（DEF-20261205-01 挂链）：TradFi 永续日更写 `ducklake_tradfi`（第 10 个 lake）。
+    #    默认命令**真写库**（元数据 + 日线 + import_log + notify_backup）⇒ 必须能被别的会话看见；
+    #    只读形态见 `WRITERS_NOUNLOCK`（--plan/--status/--self-test/--dry-run 不建写连接）。
+    "TradFi日更.py",
     "build-biz", "build-ind",
 )
 # 🔴 2026-10-19 摘除 **`日切片落地.py`**（幽灵写方）：它**不在任何执行链**（`日更机械.py` 的步骤表里
@@ -528,6 +541,10 @@ WRITERS_NOUNLOCK = (
     ("加密重建.py", "--verify"), ("加密重建.py", "--status"), ("加密重建.py", "--audit"),
     ("加密重建.py", "--print-ddl"), ("加密重建.py", "--self-test"),
     ("加密重建.py", "--self-test-ledger"), ("加密重建.py", "--dry-run"),
+    # 2026-12-06（DEF-20261205-01 挂链）：`TradFi日更.py` 的只读入口 —— 都不写 raw/fact/lake
+    # （`--plan/--status/--self-test` 只读；`--dry-run` 是任何动作的空跑），按写方算会造成假阳性。
+    ("TradFi日更.py", "--plan"), ("TradFi日更.py", "--status"),
+    ("TradFi日更.py", "--self-test"), ("TradFi日更.py", "--dry-run"),
 )
 
 
@@ -1851,6 +1868,11 @@ DOMAIN_CARRIERS: dict[str, tuple[str, ...]] = {
     "index": ("指数日线腾讯.py",),
     "xdxr": ("复权因子xdxr.py",),
     "etf": ("ETF日更.py",),
+    # 🔴 2026-12-06 加（**DEF-20261205-01 阶段 A 挂链**）：新域 `tradfi` 的载体 = `TradFi日更.py`
+    #    （第 10 个 lake + 原始层域；载体步 = ingest 族 `6e`，见步骤表）。
+    #    ⚠️ 不登记这一条 ⇒ 自检 ⑳f 判「新登记但无载体：tradfi」红 —— 这正是"漏登记能被判据抓到"
+    #    的那条（实测：先加步、不加本行 ⇒ 自检 FAIL；两处齐 ⇒ PASS）。
+    "tradfi": ("TradFi日更.py",),
 }
 
 #: **显式豁免**：在 `DOMAINS` 里但在三层的口径上「不落原始层」的域（理由必须写清，别只写"不用"）
@@ -4356,6 +4378,22 @@ def build_steps(phase: str, day: str, today: str, *, gate: bool = True,
         #    脚本内部 `_day_candidates` 再回退到上一交易日拿 T+1 发布的两融。
         ("6d",  "⑥d 东财数据中心六族",
          P("落地", "东财落地.py") + ["--date", "{day}"], [], False, 1200),
+        # 🔴 2026-12-06 加（**DEF-20261205-01 阶段 A 挂链**；老板 2026-12-05「TradFi 加进日更」）：
+        #    TradFi 永续（币安 U 本位：美股/港股/商品/外汇）是**新域 `tradfi`（第 10 个 lake）**，
+        #    落地 CLI = `落地\TradFi日更.py`，默认命令 = 元数据快照 + 最近 7 天日线（raw→fact→lake）。
+        #    **为什么挂 ingest 而不是 derive**：
+        #      · 它是**取数 + 落地**（原始层 raw/tradfi → 事实层 fact/tradfi → ducklake_tradfi），
+        #        与 ⑥/⑥c/⑥d 同族；derive 是"从已在库的数据算派生"，语义不符。
+        #      · 默认命令自带 **7 天回看窗口**（`--days 7`）⇒ 周末不跑**也不会漏日**：周一 17:00
+        #        那轮会把周六/周日一起补齐（不像 O1 水位那样要求 24h 推进，故不适用 ⓪d 的族选择理由）。
+        #    **预算**：ingest 族**没有共享时间池**（每步只有自己的 timeout）⇒ 本步不占别人墙钟；
+        #      900s 的余量口径见下方 ⑬t-tradfi 自检（plan 实测 504 请求、默认 pause 0.02）。
+        #    **依赖 `deps=[]`**：只写自己的 lake（独立 catalog.db），不读 A 股/加密任何库，
+        #      与 crypto 写锁无关（不调用 `加密日更.py` / `_cryptosrc` 的写链）。
+        #    **失败不阻塞主链**：`crit=False` + `deps=[]`（同 ⓪d / ③c 口径：只写 crit=False 不够，
+        #      得没人依赖它才真正不连累）；失败在台账 `steps[]` 里点名（state=fail + tail），不静默。
+        ("6e",  "⑥e TradFi 永续日更（ducklake_tradfi · 阶段 A 元数据+日线）",
+         P("落地", "TradFi日更.py"), [], False, 900),
         # 🔴 2026-12-01（DEF-20261112-10 ①，重签后）：`5g` 只是**软依赖 `~5g`** —— ⑤门禁 T5 红了，
         #    ⑦指标仍按自己的前置（⑤派生数据）执行。**清单里仍保留 5g、顺序不变**，不违反 §7 的
         #    `❌ 7 deps ["5g"]→["5"]` 禁令（那条禁的是把门禁换成数据步 5，不是禁止软化）。
@@ -7140,6 +7178,43 @@ def _selftest() -> int:
     chk("㉔e-4 b1d 跑的就是 公告事件派生.py（不是别的派生脚本）",
         "b1d" in _rb_map and "公告事件派生.py" in " ".join(_rb_map["b1d"][2] or []),
         f"实得 cmd={_rb_map.get('b1d', (None,) * 6)[2]}")
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ⑬t-tradfi ⑥e TradFi 永续日更已挂进 ingest 族（**DEF-20261205-01 阶段 A**，2026-12-06）
+    #   老板 2026-12-05「币安 TradFi 永续的数据要补，**加进日更**」的兑现点 ——
+    #   没有这一步，`ducklake_tradfi` 只有手工/外部调度，日更链永远不碰它。
+    #   四条断言（任一条被改回即红）：
+    #     ① `6e` 在 ingest 投影里（摘掉 `_INGEST_IDS` 的 "6e" ⇒ 红）；
+    #     ② 写集声明 = ("tradfi",) 且 `ashare` 键覆盖它 ⇒ `audit_step_writes` V1~V3 全绿
+    #        （把 "tradfi" 从 `_KEY_COVERS["ashare"]` 拿掉 ⇒ V3 判红，见负例）；
+    #     ③ 断言不是恒真：`fut` 键盖不住 tradfi（反向对照）；
+    #     ④ 命令指向 落地\TradFi日更.py、deps=[]、crit=False（失败不连累主链）。
+    #   另核 ⑤：脚本在 `WRITERS` 里（写方卫兵能看见），只读入口进 `WRITERS_NOUNLOCK`（不吃假阳性）。
+    #   负例实测见交付回传：去掉 `_KEY_COVERS` 的 tradfi ⇒ ②红；去掉 `_INGEST_IDS` 的 6e ⇒ ①红。
+    # ══════════════════════════════════════════════════════════════════════════
+    _ing6 = {s[0]: s for s in build_steps("ingest", "20260101", "2026-01-01")}
+    _ing6_v = audit_step_writes("ingest", build_steps("ingest", "20260101", "2026-01-01"))
+    chk("⑬t-tradfi ⑥e 在 ingest 族里（摘掉 _INGEST_IDS 的 6e 即红）",
+        "6e" in _ing6, f"ingest 步={sorted(_ing6)}")
+    chk("⑬t-tradfi-2 ⑥e 声明写集=(tradfi,) 且 ashare 键覆盖它（V1~V3 全绿；拿掉覆盖面即 V3 红）",
+        STEP_WRITES.get("6e") == ("tradfi",)
+        and key_covers(_key_of("ingest"), STEP_WRITES["6e"])
+        and _ing6_v == [],
+        (STEP_WRITES.get("6e"), sorted(_KEY_COVERS["ashare"]), _ing6_v))
+    chk("⑬t-tradfi-3 断言不是恒真：fut 键盖不住 tradfi（反向对照必为 False）",
+        not key_covers("fut", ("tradfi",)))
+    chk("⑬t-tradfi-4 ⑥e 命令指向 落地\\TradFi日更.py、deps=[]、crit=False（失败不连累主链）",
+        "TradFi日更.py" in " ".join(_ing6.get("6e", (None, None, []))[2] or [])
+        and _ing6["6e"][3] == [] and _ing6["6e"][4] is False,
+        f"cmd={_ing6.get('6e', (None,) * 6)[2]} deps={_ing6.get('6e', (None,) * 6)[3]} "
+        f"crit={_ing6.get('6e', (None,) * 6)[4]}")
+    chk("⑬t-tradfi-5 TradFi日更.py 在 WRITERS 里（写方卫兵能看见），只读入口已豁免",
+        any(w == "TradFi日更.py" for w in WRITERS)
+        and ("TradFi日更.py", "--plan") in WRITERS_NOUNLOCK
+        and ("TradFi日更.py", "--status") in WRITERS_NOUNLOCK
+        and ("TradFi日更.py", "--self-test") in WRITERS_NOUNLOCK,
+        f"in_WRITERS={any(w == 'TradFi日更.py' for w in WRITERS)} "
+        f"nounlock={[x for x in WRITERS_NOUNLOCK if x[0] == 'TradFi日更.py']}")
 
     # ══════════════════════════════════════════════════════════════════════════
     # ㉕ b4「全项目门禁」步超时必须按**实测整轮 p95** 定（**DEF-20261103-09**，2026-11-05）
