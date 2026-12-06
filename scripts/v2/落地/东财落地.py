@@ -93,7 +93,7 @@ sys.path.insert(0, r"E:\A-data\scripts\v2")
 sys.path.insert(0, r"E:\A-data\scripts\v2\落地")     # `_原始层助手` 与落地脚本同目录
 from _原始层助手 import raw_scope, set_raw, raw_state            # noqa: E402
 from _cli import _w as _disp_w          # 显示宽度（东亚宽字符算 2；硬性约定三），与 _cli 同源
-from _cli import emit_envelope as _emit_env  # 2026-12-01（DEF-20261110-37）：envelope 只许一份实现
+from _cli import emit_envelope  # 2026-12-01（DEF-20261110-37）：envelope 只许一份实现；2026-12-06 起不许起别名（判据按 AST 名认）
 from 宽度 import ljust as _wljust, rjust as _wrjust  # noqa: E402  中文列按显示宽度补位（DEF-20261110-78）
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
@@ -924,7 +924,7 @@ def plan(names: list[str], start: str, end: str, *, as_json: bool = False,
     }
     if as_json:
         # 2026-12-01（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`（逐字节等价）。
-        _emit_env("dry-run", True, data=doc)
+        emit_envelope("dry-run", True, data=doc)
         return 0
 
     w_ds, w_tb, w_win, w_cur, w_est = 10, 15, 30, 11, 11
@@ -1045,7 +1045,7 @@ def show_status(as_json: bool = False) -> int:
                         "api_count": api_n, "table_rows": real, "fetched_at": str(at)[:19]})
         if as_json:
             # 2026-12-01（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`（逐字节等价）。
-            _emit_env("status", True, data=out)
+            emit_envelope("status", True, data=out)
         else:
             print(f"{_wljust('数据集', 10)}{_wljust('批次', 26)}{_wljust('状态', 7)}"
                   f"{_wrjust('账本行数', 9)}{_wrjust('接口声明', 9)}{_wrjust('表实存', 8)}  时刻")
@@ -1362,7 +1362,7 @@ def main(argv: list[str] | None = None) -> int:
         good, bad = verify()
         if args.json:
             # 2026-12-01（DEF-20261110-37）：走共享层正本（`ok=False` 也带 data，与旧形态一致）。
-            _emit_env("verify", good, data={"bad": bad})
+            emit_envelope("verify", good, data={"bad": bad})
         else:
             print(("对账 PASS" if good else "对账 FAIL") + (f"：{bad}" if bad else "（账本 == 实存 == 接口声明）"))
         return 0 if good else 1
@@ -1393,7 +1393,7 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     if args.json:
         # 2026-12-01（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`（逐字节等价）。
-        _emit_env("land", True, data=res)
+        emit_envelope("land", True, data=res)
     else:
         print(f"完成：{len(res)} 族，" + "，".join(f"{r['dataset']} {r['rows']} 行" for r in res))
         print("（账本 em_import_log 已更新；对账用 --verify）")

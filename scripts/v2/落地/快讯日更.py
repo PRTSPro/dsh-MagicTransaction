@@ -68,7 +68,7 @@ import pandas as pd
 ROOT = Path(r"E:\A-data")
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 from 路径 import RAW_ROOT, FACT_ROOT  # noqa: E402  (2026-10-17 三层架构迁移)
-from _cli import emit_envelope as _emit_env  # noqa: E402  2026-12-02（DEF-20261110-37）
+from _cli import emit_envelope  # noqa: E402  2026-12-02（DEF-20261110-37）；2026-12-06 起不许起别名（判据按 AST 名认）
 
 import 原始层 as RAW                                              # noqa: E402
 
@@ -389,7 +389,7 @@ def check_gate(as_json: bool = False) -> bool:
         return True
     if as_json:
         # 2026-12-02（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`（逐字节等价）。
-        _emit_env("快讯日更 --gate", True,
+        emit_envelope("快讯日更 --gate", True,
                   data={"enabled": False, "why": why,
                         "gate_file": str(GATE_FILE), "skipped": True})
     else:
@@ -449,7 +449,7 @@ def check_freshness(today: str = "", max_lag: int = FRESH_MAX_LAG_DAYS,
     ok, lag, why = news_freshness(latest, t, max_lag)
     if as_json:
         # 2026-12-02（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`（逐字节等价）。
-        _emit_env("快讯日更 --check", ok,
+        emit_envelope("快讯日更 --check", ok,
                   data={"today": t, "fact_dir": str(FACT_DIR), "files": len(days),
                         "latest": latest, "lag_days": lag,
                         "max_lag_days": max_lag, "why": why})
@@ -623,7 +623,7 @@ def main() -> int:
           f"事实层 {finfo.get('before', 0)} → {finfo.get('after', 0)} 行 ｜ {time.time() - t0:.1f}s")
     if a.json:
         # 2026-12-02（DEF-20261110-37）：走共享层正本 `_cli.emit_envelope`（逐字节等价）。
-        _emit_env("快讯日更", ok_n == len(want),
+        emit_envelope("快讯日更", ok_n == len(want),
                   data={"day": day, "sources": out, "raw_files": n_raw,
                         "records": len(all_recs), "fact": finfo,
                         "elapsed_s": round(time.time() - t0, 1)})

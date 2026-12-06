@@ -495,7 +495,7 @@ def load_landed_baseline(path: Path = LANDED_BASELINE) -> dict[str, dict]:
 def check_landed(tickets: list[dict], dirty: dict[str, str], root: Path,
                  today: date, days: int = LANDED_DAYS,
                  exempt: dict[str, str] | None = None,
-                 known: dict[str, dict] | None = None,
+                 known_map: dict[str, dict] | None = None,
                  last: dict[str, str] | None = None,
                  touched: dict[str, set[str]] | None = None) -> tuple[list[str], int, list[str], list[str]]:
     """D9 判定：近 N 天 closed 单点到的实现文件仍 `M`/`??` ⇒ 点红或记为存量。
@@ -506,7 +506,7 @@ def check_landed(tickets: list[dict], dirty: dict[str, str], root: Path,
       · 其余 ⇒ `FAIL`（新漏）。
     纯函数（`dirty` 由调用方一次取好）⇒ 自检可喂合成数据。
     """
-    ex, kn = exempt or {}, known or {}
+    ex, kn = exempt or {}, known_map or {}
     fails: list[str] = []
     hits: set[str] = set()
     exempted: list[str] = []
@@ -770,12 +770,12 @@ def self_test() -> int:
                       str(_d2b[:1])))
         # 棘轮（2026-12-02 首次实测 51 单/66 条存量、主仓 113 个脏文件 ⇒ 存量登记、新增判红）
         _d2c, _h2c, _, _k2c = check_landed(_t9, {_real: " M"}, ROOT, date(2026, 12, 2),
-                                           known={f"DEF-20261202-09|{_real}": {"status": " M"}})
+                                           known_map={f"DEF-20261202-09|{_real}": {"status": " M"}})
         cases.append(("D9 棘轮正例：存量基线里的命中 ⇒ 不判红，但进 known（可见、只许减）",
                       _d2c == [] and _h2c == 0 and _k2c == [f"DEF-20261202-09|{_real}"],
                       f"{_d2c[:1]} {_k2c[:1]}"))
         _d2d, _, _, _k2d = check_landed(_t9, {_real: " M"}, ROOT, date(2026, 12, 2),
-                                        known={"DEF-20261202-08|别的.py": {}})
+                                        known_map={"DEF-20261202-08|别的.py": {}})
         cases.append(("D9 棘轮负例：**没登记**的新命中 ⇒ 必红（棘轮只挡存量、不挡新增）",
                       len(_d2d) == 1 and _k2d == [], str(_d2d[:1])))
         # 棘轮只许减（Leader 2026-12-02 拍 a 案）：已有基线时重铸**不许新增条目**
@@ -969,7 +969,7 @@ def main() -> int:
                                     for s in _COMMIT_RE.findall(str(t.get("text") or ""))})
     d9_fails, d9_hits, d9_exempted, d9_known = check_landed(
         tickets, _dirty, ROOT, date.today(), days=landed_days,
-        exempt=load_landed_exempt(), known=_known, last=_last, touched=_touched)
+        exempt=load_landed_exempt(), known_map=_known, last=_last, touched=_touched)
     fails.extend(d9_fails)
     warns.extend(d9_exempted)
     if d9_known:
@@ -1031,8 +1031,10 @@ if __name__ == "__main__":
     for _d_q in (_here_q, _os_q.path.dirname(_here_q)):
         if _d_q not in _sys_q.path:
             _sys_q.path.insert(0, _d_q)
-    from _cli import guard_argv as _guard_q
-    _guard_q(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
+    # 🔴 2026-12-06（DEF-20261203-04 ①）：**不许起别名**（原 `as _guard_q`）。F2 按 AST 调用名认
+    #    `_cli.guard_argv`，别名 ⇒ 被判成"无 --help 路径"。改回规范名，行为与输出不变。
+    from _cli import guard_argv
+    guard_argv(_KNOWN_FLAGS, __doc__, value_flags=_VALUE_FLAGS,
               command="缺陷单体检", allow_positional=False,
               # DEF-20261201-06：签字通道允许多个 ID（check_fingerprints 本来就按集合工作）
               multi_flags=("--accept",))

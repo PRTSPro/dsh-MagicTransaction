@@ -51,7 +51,9 @@ ROOT = Path(os.environ.get("ADATA_ROOT") or r"E:\A-data")
 CFG = ROOT / "_state" / "远端实盘.json"
 
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
-from _cli import emit_envelope as _emit_env  # noqa: E402
+from _cli import emit_envelope  # noqa: E402
+# 🔴 2026-12-06（DEF-20261203-04 ①）：**不许起别名**（原 `as _emit_env`）。判据按 AST 调用名
+#    认共享实现（`CLI体检.py` 白名单），别名 ⇒ F12 误判成裸 JSON。改回规范名，输出的 envelope 逐字节不变。
 # 2026-12-02（DEF-20261110-37）：envelope 只许一份实现，本文件 8 处私有 print 全部走共享层正本。
 
 # 当前子命令名：`_fail()` 在子命令内部被调用（拿不到 argv），由 `main()` 解析后写入。
@@ -89,7 +91,7 @@ def _fail(code: str, msg: str, as_json: bool, rc: int) -> None:
     if as_json:
         # 旧形态 = `{schema, ok:false, error:{code,message}}`；`error` 段逐字节保持，
         # 新增 command/code/msg 三键（additive，登记在 DEF-20261110-37）。
-        _emit_env(_CUR_CMD, False, code=code, msg=msg)
+        emit_envelope(_CUR_CMD, False, code=code, msg=msg)
     else:
         print(f"[{code}] {msg}", file=sys.stderr)
     raise SystemExit(rc)
@@ -152,7 +154,7 @@ def cmd_bootstrap(a) -> int:
         cli.close()
     ok = all(s["rc"] == 0 for s in steps)
     if a.json:
-        _emit_env("bootstrap", ok, extra={"steps": steps})
+        emit_envelope("bootstrap", ok, extra={"steps": steps})
     else:
         print("=== bootstrap ===")
         for s in steps:
@@ -173,7 +175,7 @@ def cmd_ssh(a) -> int:
     finally:
         cli.close()
     if a.json:
-        _emit_env("ssh", rc == 0, extra={"rc": rc, "out": o})
+        emit_envelope("ssh", rc == 0, extra={"rc": rc, "out": o})
     else:
         print(o.rstrip())
     return 0 if rc == 0 else 3
@@ -220,7 +222,7 @@ def cmd_put(a) -> int:
     finally:
         cli.close()
     if a.json:
-        _emit_env("put", True, extra={"remote_dir": a.remote_dir, "files": done})
+        emit_envelope("put", True, extra={"remote_dir": a.remote_dir, "files": done})
     return 0
 
 
@@ -232,7 +234,7 @@ def cmd_load(a) -> int:
     finally:
         cli.close()
     if a.json:
-        _emit_env("load", rc == 0, extra={"rc": rc, "out": o})
+        emit_envelope("load", rc == 0, extra={"rc": rc, "out": o})
     else:
         print(o.rstrip())
     return 0 if rc == 0 else 1
@@ -276,7 +278,7 @@ def cmd_key_check(a) -> int:
             out.append({"env": env, "ok": False, "error": f"{type(e).__name__}: {str(e)[:80]}"})
     ok = bool(hits)
     if a.json:
-        _emit_env("key-check", ok, extra={"envs": hits, "detail": out})
+        emit_envelope("key-check", ok, extra={"envs": hits, "detail": out})
     else:
         print(f"key 指纹 len={len(key)} prefix={key[:4]}***  代理={proxy}")
         for d in out:
@@ -334,7 +336,7 @@ def cmd_proxy_install(a) -> int:
         cli.close()
     ok = "serverTime" in (o2 or "")
     if a.json:
-        _emit_env("proxy-install", ok,
+        emit_envelope("proxy-install", ok,
                   extra={"service": o.strip()[-80:], "probe": o2.strip()[:120]})
     else:
         print(f"  mihomo: {o.strip()[-80:]}")
@@ -382,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
         raise
     except Exception as e:                                        # noqa: BLE001
         if a.json:
-            _emit_env(_CUR_CMD, False, code="error", msg=f"{type(e).__name__}: {e}")
+            emit_envelope(_CUR_CMD, False, code="error", msg=f"{type(e).__name__}: {e}")
         else:
             print(f"[error] {type(e).__name__}: {e}", file=sys.stderr)
         return 3
