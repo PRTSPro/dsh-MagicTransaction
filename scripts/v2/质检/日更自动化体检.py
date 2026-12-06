@@ -2942,6 +2942,22 @@ def judge_reason_coverage(records: dict, engine: dict, *, started_map=None,
     return rq
 
 
+def fmt_commit_shortfall(n: int) -> str:
+    """⑭b「提交内存超线」告警文案（**单独成函数**：2026-12-06 这行 `%` 转义写错、命中分支必崩）。
+
+    🔴 为什么单独可调用：原先把文案内联在 `main()` 的 `warns.append(... % n)`，而
+    `judge_memory_consistency` 有自证、**文案没有** ⇒ 一个 `%` 转义错误直到当天真有 3 条 commit
+    超线、命中该分支时才以 `TypeError: not enough arguments for format string` 崩掉整个体检脚本
+    （2026-12-06 02:50 / 02:51 一晚崩两次，两轮都拿不到 verdict）。自证 ⑭b-8 直接调本函数 ⇒ 文案坏了当场红。
+    """
+    return (
+        "⑭b %d 条 `memory_guard` 是**提交内存超线**拒绝（物理占用可 ≤85%%，形状自洽）："
+        "证据 = stdout 的 `提交内存 … > 红线 …` 或结构化 commitPct/commitLimitPct"
+        "（2026-11-24 起守卫同时判 commit 95%%；2026-12-06 02:40 轮实测假红已修）"
+        % n
+    )
+
+
 def judge_memory_consistency(records: dict, *, since=None, limit: int = 5,
                              fix_at=None) -> dict:
     """⑭b 的判据本体：`reason.code == 'memory_guard'` 却 `memPct <= limitPct` ⇒ **自相矛盾**。
@@ -3899,6 +3915,12 @@ def self_test() -> int:
     _mc7 = judge_memory_consistency({"加密重建": [_rec_cf]}, since=_since14)
     ck("⑭b-7 结构化 commit 字段（commitPct 96.2 > commitLimitPct 95）⇒ 形状自洽、不算矛盾",
        _mc7["contradictions"] == 0 and _mc7["commit_shortfall"] == 1)
+    # ⑭b-8 🔴 2026-12-07 补：**文案本身也要自证**。12-06 02:50/02:51 两次崩在
+    #   `warns.append("… 95%% …" % n)` 的 `%` 转义上，而 ⑭b-5/7 只测了判据 dict、没测渲染 ⇒
+    #   判据绿、脚本死。这里直接调渲染函数：坏了（TypeError / 数字没落进正文）当场红。
+    _w8 = fmt_commit_shortfall(3)
+    ck("⑭b-8 告警文案可格式化：数字落进正文、`%` 原样保留（12-06 两次崩在这行）",
+       ("⑭b 3 条" in _w8) and ("≤85%" in _w8) and ("95%" in _w8) and ("%d" not in _w8))
 
 
     ck("⑫v **变异闸**：`classify_due_slot` 对该夹具必须返回 interrupted"
@@ -5468,11 +5490,7 @@ def main() -> int:
             % (_mc["legacy"], _mc.get("fix_at") or MEM_GUARD_ENGINE_FIX_AT, SLOT_WINDOW_DAYS,
                "; ".join(_mc["legacy_offenders"][:3])))
     if _mc.get("commit_shortfall"):
-        warns.append(
-            "⑭b %d 条 `memory_guard` 是**提交内存超线**拒绝（物理占用可 ≤85%%，形状自洽）："
-            "证据 = stdout 的 `提交内存 … > 红线 …` 或结构化 commitPct/commitLimitPct"
-            "（2026-11-24 起守卫同时判 commit 95%%；2026-12-06 02:40 轮实测假红已修）"
-            % _mc["commit_shortfall"])
+        warns.append(fmt_commit_shortfall(_mc["commit_shortfall"]))
     if _mc["contradictions"]:
         fails.append(
             "⑭b %d 条 `reason.code=memory_guard` 的**数字自相矛盾**（占用 ≤ 红线却判"
