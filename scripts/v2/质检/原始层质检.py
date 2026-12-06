@@ -3970,9 +3970,20 @@ def _self_test() -> int:
                                 "id_col": None, "ident_lag": None,
                                 "night_session_label": True, "spec": "selftest"})
             _real_lake18 = _me.lake_days
+            # 🔴 2026-12-06（Builder 定位、Cleaner B 修）：**夹具隔离** —— `check_rw1` 的
+            #    `have` 取自 `raw_days_of(domain)`，而同一个自检进程里别的用例也会往
+            #    crypto 临时根写目录（⑰ 写 `f"{d1[:7]}-01"`；夹具日又由**真实规则表**的
+            #    `lake_since` 推导，2026-12-05 新增的 `tradfi.symbol_meta` 把夹具日推到
+            #    12-06/12-07）⇒ `have` 里混进 2026-12-01 / 2026-12-07，`max(have)` 变成
+            #    12-07 > 2026-11-16 ⇒ `split_night_label` 条件②（必须是 max(have) 之后
+            #    第一个开市日）不成立 ⇒ 该摘的没摘、⑱e 假红。
+            #    ⇒ 本用例把 `raw_days_of` 钉死成它自己写的那两天：**自检与生产数据状态解耦**，
+            #       判据强度不动（`split_night_label` 本体与 ⑱a~⑱d 一条没改）。
+            _real_raw18 = _me.raw_days_of
             try:
                 _me._ONLY_RULE = "SELFTEST.night"
                 _me._open_days_cal = lambda: _od18
+                _me.raw_days_of = lambda _domain: ["2026-11-12", "2026-11-13"]
                 _me.lake_days = lambda con, key, table, date_col, since=None, **_kw: [
                     "2026-11-12", "2026-11-13", "2026-11-16"]
                 for _d18 in ("2026-11-12", "2026-11-13"):
@@ -3986,6 +3997,7 @@ def _self_test() -> int:
                          and _e18.get("accepted_excluded") == 0)
             finally:
                 _me.lake_days = _real_lake18
+                _me.raw_days_of = _real_raw18
                 _me._ONLY_RULE = _rel18
                 _me._open_days_cal = _od_real18
                 RULES.RULES.pop()
