@@ -988,14 +988,31 @@ def _manage_state_dir(result: dict) -> str | None:
     return None
 
 
+def _iso_day(s: str) -> str:
+    """`20261118` / `2026-11-18` → `2026-11-18`（state 审计的日期谓词用）。"""
+    t = str(s).replace("-", "")
+    return f"{t[:4]}-{t[4:6]}-{t[6:8]}"
+
+
 def _state_looks_real(state_dir: str, capital: float | None) -> bool:
-    """用首日权益与 run 声明 capital 的比值判断是不是真实本金态（防把 1e9 试跑当真实）。"""
+    """用首日权益与 run 声明 capital 的比值判断是不是真实本金态（防把 1e9 试跑当真实）。
+
+    H13：只取首日一行（`WHERE` + `LIMIT 1`），不把 state 小表整表读进内存。
+    """
     try:
-        import pandas as pd  # noqa: PLC0415
-        eq = pd.read_parquet(os.path.join(state_dir, "equity.parquet"))
-        if eq.empty:
+        import duckdb  # noqa: PLC0415
+        con = duckdb.connect(":memory:")
+        try:
+            row = con.execute(
+                "SELECT equity FROM read_parquet(?) "
+                "WHERE equity IS NOT NULL ORDER BY date LIMIT 1",
+                [os.path.join(state_dir, "equity.parquet")],
+            ).fetchone()
+        finally:
+            con.close()
+        if not row:
             return False
-        eq0 = float(eq["equity"].iloc[0])
+        eq0 = float(row[0])
     except Exception:  # noqa: BLE001
         return False
     if capital is not None and float(capital) > 0:
@@ -1026,8 +1043,17 @@ def _bar_perf_from_state(state_dir: str | None, annual_days: float) -> dict | No
     if not os.path.exists(p):
         return None
     try:
+        import duckdb  # noqa: PLC0415
         import pandas as pd  # noqa: PLC0415
-        df = pd.read_parquet(p)
+        con = duckdb.connect(":memory:")
+        try:
+            df = con.execute(
+                "SELECT time, equity FROM read_parquet(?) "
+                "WHERE time IS NOT NULL AND equity IS NOT NULL",
+                [p],
+            ).df()
+        finally:
+            con.close()
         if "time" not in df.columns or "equity" not in df.columns:
             return None
         df = df[["time", "equity"]].copy()
@@ -1065,22 +1091,44 @@ def _state_audit(state_dir: str, eq: list, run_start: str, run_end: str,
     """写后自检（P1 权益同源 <0.01% + P2 持仓无空年），结果进 run.json/metrics。"""
     out: dict = {"source": source, "ok": False, "warnings": []}
     try:
+        import duckdb  # noqa: PLC0415
         import pandas as pd  # noqa: PLC0415
-        eqs = pd.read_parquet(os.path.join(state_dir, "equity.parquet"))
-        pos = pd.read_parquet(os.path.join(state_dir, "positions.parquet"))
-        state_eq = {str(d)[:10]: float(v) for d, v in zip(eqs["date"], eqs["equity"])}
-        diffs = []
-        for d, v in eq:
-            d10 = str(d)[:10]
-            if d10 in state_eq and state_eq[d10] != 0:
-                diffs.append(abs(float(v) - state_eq[d10]) / abs(state_eq[d10]))
-        out["equity_vs_csv_max_rel_diff"] = max(diffs) if diffs else None
-        out["equity_points_compared"] = len(diffs)
-        years = sorted({int(y) for y in pd.to_datetime(
-            pos["date"], errors="coerce").dt.year.dropna().tolist()})
+        con = duckdb.connect(":memory:")
+        try:
+            # P1：state 权益与 csv 逐日比 —— 只回读聚合值（1m 长 run 也不整表入内存）。
+            eq_df = pd.DataFrame([(str(d)[:10], float(v)) for d, v in eq],
+                                 columns=["d", "v"])
+            con.register("csv_eq", eq_df)
+            rel = con.execute(
+                "SELECT max(abs(s.equity - c.v) / abs(s.equity)), count(*) "
+                "FROM read_parquet(?) s JOIN csv_eq c "
+                "ON substr(CAST(s.date AS VARCHAR), 1, 10) = c.d "
+                "WHERE s.equity IS NOT NULL AND s.equity <> 0",
+                [os.path.join(state_dir, "equity.parquet")],
+            ).fetchone()
+            out["equity_vs_csv_max_rel_diff"] = None if rel[0] is None else float(rel[0])
+            out["equity_points_compared"] = int(rel[1])
+            # P2：只取本 run 区间内的持仓年份/行数（按区间过滤而不是把 positions 全表读成 df）。
+            d0, d1 = _iso_day(run_start), _iso_day(run_end)
+            pos_path = os.path.join(state_dir, "positions.parquet")
+            prow = con.execute(
+                "SELECT DISTINCT year(CAST(date AS DATE)) AS y FROM read_parquet(?) "
+                "WHERE date IS NOT NULL AND CAST(date AS DATE) >= CAST(? AS DATE) "
+                "AND CAST(date AS DATE) <= CAST(? AS DATE) ORDER BY y",
+                [pos_path, d0, d1],
+            ).fetchall()
+            years = sorted({int(r[0]) for r in prow if r[0] is not None})
+            n_pos = con.execute(
+                "SELECT count(*) FROM read_parquet(?) "
+                "WHERE date IS NOT NULL AND CAST(date AS DATE) >= CAST(? AS DATE) "
+                "AND CAST(date AS DATE) <= CAST(? AS DATE)",
+                [pos_path, d0, d1],
+            ).fetchone()[0]
+        finally:
+            con.close()
         y0, y1 = int(str(run_start)[:4]), int(str(run_end)[:4])
         out["positions_years"] = years
-        out["positions_rows"] = int(len(pos))
+        out["positions_rows"] = int(n_pos)
         out["empty_position_years"] = [y for y in range(y0, y1 + 1) if y not in years]
         out["equity_bar"] = os.path.exists(os.path.join(state_dir, "equity_bar.parquet"))
         if out["equity_vs_csv_max_rel_diff"] is None:
