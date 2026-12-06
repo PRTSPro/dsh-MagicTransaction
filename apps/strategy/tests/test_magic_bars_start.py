@@ -164,14 +164,30 @@ def judge(*, sql: str, config: dict, stale_legs: bool) -> tuple[str, str]:
 
 
 # ─────────────────────────── 读文件 ───────────────────────────
+class _NoSqlPanel(Exception):
+    """Python 计算型策略调 `ctx.sql(...)` 取面板时抛这个：静态采集**不提供数据**。
+
+    为什么用它区分两类策略（DEF-20261206-02）：
+    · **SQL 装配型**（r5e/r4b 及合成样例）：`signals(ctx)` 通过 `ctx.sql_signal(...)` **返回 SQL 文本**
+      ⇒ 我们能截到 SQL、照旧判行号门槛；
+    · **Python 计算型**（crypto_magic_isoI_v1 / _momo_v1）：`signals(ctx)` 调 `ctx.sql(...)` 取面板
+      再用 pandas 算 ⇒ 没有 SQL 文本可采。以前给它一个 `sql=None` 的 cap，会在 `ctx.sql()`
+      上 `TypeError: 'NoneType' object is not callable`，被误判成"策略坏了"。
+    ⚠️ 只吞这一个异常：其它异常一律照旧 FAIL（fail-closed，真坏了不许读成"不适用"）。
+    """
+
+
 class _Cap:
     """截 `signals()` 产出的 SQL 文本（不执行 SQL、不连库）。"""
 
-    sql = None
+    sql_text: str | None = None
 
     def sql_signal(self, sql: str) -> str:
-        self.sql = sql
+        self.sql_text = sql
         return sql
+
+    def sql(self, *_a, **_k):
+        raise _NoSqlPanel()
 
 
 def load_composite(path: Path) -> tuple[str, dict, str]:
@@ -188,9 +204,16 @@ def load_composite(path: Path) -> tuple[str, dict, str]:
                 "pd": pd, "np": np}
     exec(compile(raw, str(path), "exec"), ns)  # noqa: S102 —— 本仓策略文件的既定执行方式
     cap = _Cap()
-    ns["signals"](cap)
+    # 🔴 DEF-20261206-02（2026-12-06）：两类策略分开采集（详见 `_NoSqlPanel` 的 docstring）——
+    #    SQL 装配型照旧截 SQL；Python 计算型在 `ctx.sql(...)` 上抛 `_NoSqlPanel` ⇒ sql=""（无可判门槛）。
+    #    ⚠️ 只吞这一个异常：别的异常照旧往上抛 ⇒ scan_dir 判 FAIL（fail-closed）。
+    try:
+        ns["signals"](cap)
+        sql = cap.sql_text or ""
+    except _NoSqlPanel:
+        sql = ""
     doc = ast.get_docstring(ast.parse(raw), clean=False) or ""
-    return (cap.sql or ""), (ns.get("CONFIG") or {}), doc
+    return sql, (ns.get("CONFIG") or {}), doc
 
 
 def meta_legs(doc: str) -> list | None:
@@ -291,6 +314,25 @@ def signals(ctx):
 
 _CUR_SHA = "deadbeefdeadbeef"          # 占位：真值在 main 里替换成"当前腿 sha"
 _STALE_SHA = "0000000000000000"
+
+#: 🔴 DEF-20261206-02 夹具：**Python 计算型**策略（无 `SQL_TEMPLATE`）。
+#: `signals()` 故意写成"一被调用就炸"——静态采集器本就不该调它。
+#: 把 `load_composite` 改回"一律调 signals()"⇒ 扫出来的判读变 FAIL ⇒ 本用例立刻红。
+_PY_SYNTH = '''# -*- coding: utf-8 -*-
+"""合成：Python 计算型（`signals` 调 `ctx.sql(...)` 取面板，无 SQL 文本可采）。"""
+
+CONFIG = {
+    "name": "crypto_magic_zz_pycalc",
+    "market": "crypto",
+    "bars": "crypto:5m",
+    "period": ["20240201", "20261030"],
+}
+
+
+def signals(ctx):
+    b = ctx.sql("SELECT ts_code, time, close FROM bars ORDER BY ts_code, time")
+    return b[["ts_code", "time"]]
+'''
 
 
 def synth(name: str, *, gate: str = "rn >= 2400", bars_start: str | None = None,
@@ -399,6 +441,16 @@ def main() -> int:  # noqa: PLR0915
             m = mrows.get(dst.name, {})
             ok(f"真实在役组合 {src_f.name} 的『删掉 bars_start』副本 ⇒ **FAIL**（r5 当时就是这个状态）",
                m.get("verdict") == "FAIL", m.get("detail"))
+
+        # 2c. **Python 计算型**（无 SQL_TEMPLATE）：采集器不许去调 signals()，判据判「不适用」。
+        #     改了这里就等于把两类策略混为一谈 —— 真那两类文件会重新变红。
+        pyd = tmp / "pycalc"
+        pyd.mkdir(exist_ok=True)
+        (pyd / "crypto_magic_zz_pycalc.py").write_text(_PY_SYNTH, encoding="utf-8")
+        prow = {r["name"]: r for r in scan_dir(pyd, leg_shas)}
+        p = prow.get("crypto_magic_zz_pycalc.py", {})
+        ok("Python 计算型（无 SQL_TEMPLATE）⇒ 采集器不调 signals()，判 PASS/不适用",
+           p.get("verdict") == "PASS" and "无装载窗口内行号门槛" in str(p.get("detail")), p)
     finally:
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)

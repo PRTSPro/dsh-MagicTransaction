@@ -574,6 +574,13 @@ def _pool_rot(b, idx, er_win, er_enter, er_exit, qv_min, fill=0.0):
     QVv = QV[cols].to_numpy(float)
     pos = {s: i for i, s in enumerate(cols)}
     cand_idx = [pos[s] for s in CAND if s in pos]
+    # 🔴 DEF-20261206-02（2026-12-06）：`_pool_rot` 里这两个名字原先**没定义**
+    #    （`fixed_idx` 全文件从未定义；`allc` 只是 `_pool_rot_qv` 的局部变量，这里不可见）
+    #    ⇒ 一进入 `FLOAT_N` 分支就 NameError。只补作用域内的定义，**不改池语义**：
+    #    · `fixed_idx`：FIXED5 在本帧列里的下标（与 `_pool_rot_qv` 同一口径）
+    #    · `allc`：本帧实际存在的标的（返回列仍按 SYMS 排序，`base[[c for c in allc]]` 要用）
+    fixed_idx = [pos[s] for s in FIXED5 if s in pos]
+    allc = [s for s in SYMS if s in cl.columns]
     n = ERv.shape[0]
     act = np.zeros((n, len(cols)), dtype=bool)
     cur = []
