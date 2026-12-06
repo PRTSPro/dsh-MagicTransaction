@@ -42,9 +42,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "v2"))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-from _cli import emit_envelope as _emit_env                     # noqa: E402  2026-12-02（DEF-20261110-37）
-
-SCHEMA = 1
+from _cli import emit_envelope                              # noqa: E402  2026-12-02（DEF-20261110-37）
+# 🔴 2026-12-06（DEF-20261203-04 的 F12 项）：**不许用别名**（原先 `as _emit_env`）。
+#    判据 F12（`质检\CLI体检.py`）判的是「`--json` 是否给了 envelope」：要么源码里有结构性
+#    `"schema"` 字面，要么**调用共享实现**（`emit_envelope` / `_emit` / `emit_json` … 在白名单里）。
+#    alias 之后判据只看到 `_emit_env`，认不出来 ⇒ 误判成裸 JSON。改回规范名 = 让它看见
+#    "envelope 由唯一共享实现打出"，**不是豁免、也没有放宽**（F12 的判据一个字未动）。
 
 #: 迷你 lake 的键（**不复用** `lakedb.LAKES` 的路径 —— 这里是目标侧的独立目录）
 #: 每项 = (lake 键, 源库别名, 需要的表清单)
@@ -140,7 +143,7 @@ def cmd_inspect(a) -> int:
     if a.json:
         # 2026-12-02（DEF-20261110-37）：走共享层正本；payload 键用 `extra=` 原样保留
         # （本脚本的输出是 `{schema,ok,plan}` 这种**非标准形状**，`command` 是新增键，已记单）。
-        _emit_env("inspect", True, extra={"plan": out})
+        emit_envelope("inspect", True, extra={"plan": out})
     else:
         print("=== 实盘最小数据集盘点（源 = 本机生产 lake）===")
         for key, info in out.items():
@@ -174,7 +177,7 @@ def cmd_init(a) -> int:
         con.execute(f"DETACH src_{key}")
     if a.json:
         # 2026-12-02（DEF-20261110-37）：payload 键 `dest`/`tables` 用 `extra=` 原样保留（新增 `command`）。
-        _emit_env("init", True, extra={"dest": str(dest), "tables": made})
+        emit_envelope("init", True, extra={"dest": str(dest), "tables": made})
     else:
         print(f"✓ 已建迷你 lake：{dest}")
         for k, v in made.items():
@@ -273,7 +276,7 @@ def cmd_sync(a) -> int:
 
     if a.json:
         # 2026-12-02（DEF-20261110-37）：payload 键 `dest`/`date`/`stat` 用 `extra=` 原样保留（新增 `command`）。
-        _emit_env("sync", True, extra={"dest": str(dest), "date": d8, "stat": stat})
+        emit_envelope("sync", True, extra={"dest": str(dest), "date": d8, "stat": stat})
     else:
         print(f"✓ 已同步到 {dest} @ {d8}")
         for k, v in stat.items():
@@ -330,7 +333,7 @@ def cmd_verify(a) -> int:
     ok = not fails
     if a.json:
         # 2026-12-02（DEF-20261110-37）：payload 键 `dest`/`tables`/`fails` 用 `extra=` 原样保留（新增 `command`）。
-        _emit_env("verify", ok, extra={"dest": str(dest), "tables": info, "fails": fails})
+        emit_envelope("verify", ok, extra={"dest": str(dest), "tables": info, "fails": fails})
     else:
         print(f"{'✓' if ok else '✗'} 校验 {dest}")
         for k, v in info.items():
@@ -350,7 +353,7 @@ def _fail(cmd: str, msg: str, as_json: bool, rc: int) -> int:
     if as_json:
         # 2026-12-02（DEF-20261110-37）：走正本。⚠️ 口径变化（已记单）：旧形态 `error` 是**字符串**，
         # 现在按契约 §1.A 变成 `error{code,message}` + 扁平 `code`/`msg`（仓内无程序化消费方）。
-        _emit_env(cmd, False, code="error", msg=msg)
+        emit_envelope(cmd, False, code="error", msg=msg)
     else:
         print(f"[{cmd}] {msg}", file=sys.stderr)
     return rc
