@@ -4499,6 +4499,43 @@ C13_STALL = 3           # 连续 N 轮完成量不增 ⇒ FAIL（"续跑"必须�
 C13_ROUND_MAX_S = 1800.0        # 小时链单轮墙钟上限（本单验收 ③）
 C13_ROUND_MAX_SINCE = "2026-10-27T13:30"   # 超时判据的存量/增量分界（= 收紧锁等待的落地时刻）
 
+# 🔴 2026-12-06（DEF-20261203-01）：**按步集分类量墙钟**，不是按 phase 名字。
+#    现场：`机械_crypto_20261201-151504`（phase=crypto、11 步 b0..b9、2779.3s）与
+#    `20261203-151505`（同形、2370.5s）是**闸开重试轮**（跑的是批处理步集），
+#    旧实现只按 `phase != "cryptobatch"` 过滤 ⇒ 它们被 1800s 的小时链上限量 ⇒ 恒红（假红）。
+#    ⇒ 判据：**步集覆盖全部批处理步**（或 phase 就是 cryptobatch）⇒ 归「批处理类」，
+#      上限 = `C13_BATCH_ROUND_MAX_S`（= `tasks.json` 的 crypto-batch `timeoutSec` 9000）；
+#      其余（小时链 c1 轮 / b5 独立补跑轮）仍按 1800s。
+#    ⚠️ 这是**修正分类口径**、不是放宽：上限值仍分别写在两条常量里，谁都没被调大；
+#      且「步集少一半的轮按 1800s 判」是负例（见自检 ㉞b），防止用"贴个批处理标签"洗白。
+C13_BATCH_ROUND_MAX_S = 9000.0
+C13_BATCH_STEPS = frozenset({"b0", "b0b", "b0c", "b0d", "b1", "b2", "b3", "b4",
+                             "b7", "b8", "b9"})
+
+
+def c13_is_batch_class(round_: dict) -> bool:
+    """这一轮是不是**批处理类**（跑的是 b0..b9 全步集，或 phase 就是 cryptobatch）。"""
+    if (round_.get("phase") or "") == "cryptobatch":
+        return True
+    return C13_BATCH_STEPS.issubset(set(round_.get("step_ids") or []))
+
+
+def c13_wall_over(rounds: list, *, max_hourly: float = C13_ROUND_MAX_S,
+                  max_batch: float = C13_BATCH_ROUND_MAX_S) -> tuple:
+    """按类分派上限，返回 `(小时链超线轮, 批处理类超线轮)`（纯函数，自检直接调）。"""
+    over_h: list = []
+    over_b: list = []
+    for r in rounds:
+        el = r.get("elapsed_s")
+        if el is None:
+            continue
+        if c13_is_batch_class(r):
+            if el > max_batch:
+                over_b.append(r)
+        elif el > max_hourly:
+            over_h.append(r)
+    return over_h, over_b
+
 # 🔴 2026-11-22（**C13 假绿**修复，判据变严）：形态判定的**深扫窗口**（份台账）。
 #   假绿现场：11-21T15:15 的 11 步全量批处理轮 `verdict=FAIL`（b1 事实层失败、b2/b3/b4/b7 全 skipped），
 #   随后 11-21T15:37 / 11-22T11:29 / 11:40 三个 0 步轮把它挤出 `allr[-stall:]` ⇒ 前置分支
@@ -5015,13 +5052,20 @@ def c13_c1_progress(rep: Report, *, rounds: int = C13_ROUNDS, stall: int = C13_S
     #    `日更机械.py` 的 b0 argv）。拿小时链上限去量批处理轮 ⇒ **每个批处理日必红** ⇒ 会被无视的判据。
     #    ⚠️ 本轮**不改阈值**：这条判据自 2026-10-27 落地起，窗口里就只有 `机械_crypto_*`
     #    （批处理台账当时根本不进窗口）⇒ 这里只是**保住原来就有的作用域**，不是放宽。
-    _wall = [r for r in allr if (r.get("phase") or "") != "cryptobatch"]
-    over_new = [r for r in _wall
-                if r.get("elapsed_s") is not None and r["elapsed_s"] > max_round_s
-                and r["ts"] >= since]
-    over_old = [r for r in _wall
-                if r.get("elapsed_s") is not None and r["elapsed_s"] > max_round_s
-                and r["ts"] < since]
+    # 2026-12-06（DEF-20261203-01）：按步集分类（见 `c13_is_batch_class`）——
+    #   批处理类的轮按 `C13_BATCH_ROUND_MAX_S` 量，小时链轮仍按 `max_round_s`（1800s）。
+    _oh, _ob = c13_wall_over(allr, max_hourly=max_round_s)
+    _wall = [r for r in allr if not c13_is_batch_class(r)]
+    over_new = [r for r in _oh if r["ts"] >= since]
+    over_old = [r for r in _oh if r["ts"] < since]
+    over_batch = _ob
+    if over_batch:
+        rep.add("C13", "日更 c1 推进量", "FAIL",
+                f"{len(over_batch)} 轮**批处理类**墙钟超 {C13_BATCH_ROUND_MAX_S:.0f}s"
+                f"（= crypto-batch 超时上限）："
+                + "、".join(f"{r['ts'][5:16]} {r['elapsed_s']:.0f}s" for r in over_batch[:4])
+                + f"｜{det}")
+        return
     if over_new:
         rep.add("C13", "日更 c1 推进量", "FAIL",
                 f"{len(over_new)} 轮墙钟超 {max_round_s:.0f}s（分界 {since} 之后 ⇒ 真回归）："
@@ -8067,6 +8111,23 @@ def _selftest_c13_cases() -> list:
     cases.append(("C13⑦ 连续 3 轮**根本没跑 c1**（撞锁 busy 台账）+ **库内该日不齐** ⇒ FAIL"
                   "（不许当稳态；2026-11-02 改：只看「跑没跑」会误伤批处理窗口内的让路，故改问库内齐不齐）",
                   s7 == "FAIL" and "不齐" in d7, f"{s7}｜{d7[:120]}"))
+    # 🔴 2026-12-06（DEF-20261203-01）：**按步集分类**量墙钟 —— 一绿一红一上限。
+    #    绿：全批处理步集 + 2779s（真现场 12-01T15:15）⇒ 走 9000s 档，不算小时链超线。
+    #    红：步集少一半 + 同一 2779s ⇒ 仍按 1800s 判红（不许贴"批处理"标签洗白）。
+    #    上限：批处理类真超 9000s 仍要红（不然等于把闸关掉）。
+    _b_steps = sorted(C13_BATCH_STEPS)
+    _oh1, _ob1 = c13_wall_over([{"ts": "2026-12-01T15:15", "phase": "crypto",
+                                 "step_ids": _b_steps, "elapsed_s": 2779.3}])
+    cases.append(("C13㉞a 全批处理步集（b0..b9）+ 2779s、phase=crypto ⇒ 按 9000s 档量，**不算**小时链超线",
+                  _oh1 == [] and _ob1 == [], f"hourly={len(_oh1)} batch={len(_ob1)}"))
+    _oh2, _ob2 = c13_wall_over([{"ts": "2026-12-01T15:15", "phase": "crypto",
+                                 "step_ids": _b_steps[:5], "elapsed_s": 2779.3}])
+    cases.append(("C13㉞b 负例：步集**少一半** + 同一 2779s ⇒ 仍按小时链 1800s 判红（不许贴标签洗白）",
+                  len(_oh2) == 1 and _ob2 == [], f"hourly={len(_oh2)} batch={len(_ob2)}"))
+    _oh3, _ob3 = c13_wall_over([{"ts": "2026-12-06T08:30", "phase": "cryptobatch",
+                                 "step_ids": _b_steps, "elapsed_s": 9100.0}])
+    cases.append(("C13㉞c 批处理类真超 9000s ⇒ 仍判红（上限不是把闸关掉）",
+                  len(_ob3) == 1 and _oh3 == [], f"batch={len(_ob3)} hourly={len(_oh3)}"))
     cases.append((f"C13⑧ 阈值没被放宽（单轮上限 {C13_ROUND_MAX_S:.0f}s / 连续 {C13_STALL} 轮）",
                   C13_ROUND_MAX_S <= 1800.0 and C13_STALL <= 3,
                   f"max_round={C13_ROUND_MAX_S}s stall={C13_STALL}"))

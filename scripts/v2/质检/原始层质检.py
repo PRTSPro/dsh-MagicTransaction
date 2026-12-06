@@ -2628,6 +2628,39 @@ def ledger_stale(ledger: dict, con=None, *, full: bool = False,
     return out
 
 
+def prune_apply_violations(before: dict, after: dict, *, ledger_name: str,
+                           plan_name: str, ckpt_name: str) -> dict:
+    """`--prune-ledger --apply` 的**越界自证**（纯函数，DEF-20261203-02）。
+
+    🔴 为什么必须修（2026-12-06 实测）：旧实现把**改写**里除账本外的任何文件都算越界
+    ⇒ `--apply` 每轮都会写 checkpoint（`_write_json(ckpt_path, …)`）与 `.plan.json`，
+    还会轮转自己的 `.bak-<时间戳>`（`save_ledger` 保留 5 份、删最旧）⇒ **永远 rc=1**（假红），
+    谁也验不了「只动台账」这条自证。
+
+    ⇒ 可写面（与 `--apply` 语义一致，**不扩大**）：
+        · 账本本身 `ledger_name`；
+        · 账本备份轮转 `ledger_name.bak-YYYYMMDD-HHMMSS(-N)`（允许改写与删除 = 轮转）；
+        · 计划 `plan_name`、断点 `ckpt_name`、`<ckpt stem>.plan.json`（允许新增/改写）；
+      其余**新增/改写/删除**一律算越界并列进 `violations`（负例靠它变红）。
+    """
+    import re as _re
+    _led = _re.escape(ledger_name)
+    _write_ok = _re.compile(r"^(?:" + _led + r")"
+                            r"|(?:" + _led + r"\.bak-\d{8}-\d{6}(?:-\d+)?)$"
+                            r"|(?:" + _re.escape(plan_name) + r")"
+                            r"|(?:" + _re.escape(ckpt_name) + r")"
+                            r"|(?:" + _re.escape(PRUNE_CKPT.stem + ".plan.json") + r")$")
+    _bak_ok = _re.compile(r"^(?:" + _led + r"\.bak-\d{8}-\d{6}(?:-\d+)?)$")
+    added = sorted(k for k in after if k not in before)
+    removed = sorted(k for k in before if k not in after)
+    changed = sorted(k for k in before if k in after and before[k] != after[k])
+    bad = ([f"新增 {x}" for x in added if not _write_ok.match(x)]
+           + [f"删除 {x}" for x in removed if not _bak_ok.match(x)]
+           + [f"改写 {x}" for x in changed if not _write_ok.match(x)])
+    return {"ok": not bad, "added": added, "removed": removed, "changed": changed,
+            "violations": bad}
+
+
 def prune_ledger(ledger: dict, con=None, *, dry: bool = True,
                  rule: str | None = None, days: list[str] | None = None,
                  plan_path: Path | None = None,
@@ -2835,23 +2868,14 @@ def prune_ledger(ledger: dict, con=None, *, dry: bool = True,
     if not dry:
         _sig_after = _dir_sig(_guard_dir)
         _led_name = Path(ledger_path).name if ledger_path else LEDGER.name
-        _allowed_new = re.compile(r"^(?:" + re.escape(_led_name) + r")"
-                                 r"|(?:" + re.escape(_led_name) + r"\.bak-\d{8}-\d{6}(?:-\d+)?)$"
-                                 r"|(?:" + re.escape(Path(plan_path).name) + r")"
-                                 r"|(?:" + re.escape(Path(ckpt_path).name) + r")"
-                                 r"|(?:" + re.escape(PRUNE_CKPT.stem + ".plan.json") + r")$")
-        _added = sorted(k for k in _sig_after if k not in _sig_before)
-        _removed = sorted(k for k in _sig_before if k not in _sig_after)
-        _changed = sorted(k for k in _sig_before
-                          if k in _sig_after and _sig_before[k] != _sig_after[k])
-        _bad = ([f"新增 {x}" for x in _added if not _allowed_new.match(x)]
-                + [f"删除 {x}" for x in _removed]
-                + [f"改写 {x}" for x in _changed if x != _led_name])
+        _g = prune_apply_violations(_sig_before, _sig_after, ledger_name=_led_name,
+                                    plan_name=Path(plan_path).name,
+                                    ckpt_name=Path(ckpt_path).name)
         out["apply_guard"] = {
-            "dir": str(_guard_dir), "ok": not _bad,
-            "ledger": _led_name, "changed": _changed,
-            "added": _added, "removed": _removed, "violations": _bad,
-            "note": "`--apply` 只动台账：除账本/其 .bak/计划/断点外，该目录不许有增删改。",
+            "dir": str(_guard_dir), "ok": _g["ok"],
+            "ledger": _led_name, "changed": _g["changed"],
+            "added": _g["added"], "removed": _g["removed"], "violations": _g["violations"],
+            "note": "`--apply` 只动台账：除账本/其 .bak 轮转/计划/断点外，该目录不许有增删改。",
         }
     if dry:
         _write_json(plan_path, {"at": when_iso(now_fn()), "dry": True, "rule": rule,
