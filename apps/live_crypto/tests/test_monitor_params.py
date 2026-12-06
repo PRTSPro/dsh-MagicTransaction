@@ -106,9 +106,12 @@ def case_last_run_params(tmp: Path) -> None:
 def case_data_root() -> None:
     print("[2] _data_root：ADATA_ROOT 优先（worktree 双根）")
     old = os.environ.get("ADATA_ROOT")
+    # 不写盘符字面量（门禁「跨盘一致性」D1）：用临时目录下必然不等于仓根的探针路径，
+    # 仍能证明"ADATA_ROOT 优先"（相等只会发生在读了环境变量时）。
+    probe = str(Path(tempfile.gettempdir()) / "adata-root-probe")
     try:
-        os.environ["ADATA_ROOT"] = r"E:\A-data"
-        check("ADATA_ROOT 生效", str(mon._data_root()) == r"E:\A-data", str(mon._data_root()))
+        os.environ["ADATA_ROOT"] = probe
+        check("ADATA_ROOT 生效", str(mon._data_root()) == probe, str(mon._data_root()))
         os.environ.pop("ADATA_ROOT", None)
         check("没设时退回仓根", mon._data_root() == mon._repo_root(), str(mon._data_root()))
     finally:
